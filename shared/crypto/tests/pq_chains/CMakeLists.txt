@@ -21,6 +21,16 @@ enable_testing()
 add_test(NAME pq_provenance COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/check_provenance.py")
 add_executable(test_pq_chains test_pq_chains.c existing_dsa_probe.c test_boundaries.c)
 target_link_libraries(test_pq_chains PRIVATE qgp_algorand_falcon qgp_tidecoin_falcon qgp_ckb_sphincs qgp_mldsa dsa)
+# ML-DSA-87 RNG-failure and compatibility checks of the in-tree dsa library.
+# The test supplies its own qgp_randombytes (a failing RNG), so it is linked
+# from qgp_dilithium.c and the dsa library only, never with qgp_random.c.
+if(NOT EMSCRIPTEN)
+  add_executable(test_mldsa_rng_failure
+    "${CRYPTO}/sign/dsa/test/test_rng_failure.c"
+    "${CRYPTO}/sign/qgp_dilithium.c")
+  target_link_libraries(test_mldsa_rng_failure PRIVATE dsa)
+  add_test(NAME mldsa_rng_failure COMMAND test_mldsa_rng_failure)
+endif()
 set(FIXTURES algorand tidecoin tidecoin-historical slhdsa-nist ckb mldsa-nist existing-dsa87
   soqucoin-mldsa qtc-mldsa qtc-slhdsa qtc-nist circl-1.6.3-mldsa circl-1.6.5-mldsa
   circl-1.6.5-slhdsa asentum-noble redteam-algorand redteam-tidecoin redteam-slhdsa redteam-mldsa ckb-hash)

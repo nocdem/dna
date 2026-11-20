@@ -1,4 +1,6 @@
-/* Standalone regression test. From the repository root (bash):
+/* Regression test, registered as `mldsa_rng_failure` in
+ * shared/crypto/tests/pq_chains/CMakeLists.txt (ctest there). Standalone,
+ * from the repository root (bash):
  * cc -O3 -Wall -Wextra -Werror -Ishared \
  *   shared/crypto/sign/dsa/test/test_rng_failure.c \
  *   shared/crypto/sign/qgp_dilithium.c \
@@ -69,7 +71,10 @@ int main(int argc, char **argv) {
   uint8_t pk[CRYPTO_PUBLICKEYBYTES], sk[CRYPTO_SECRETKEYBYTES];
   uint8_t pk2[CRYPTO_PUBLICKEYBYTES], sk2[CRYPTO_SECRETKEYBYTES];
   uint8_t saved_sk[CRYPTO_SECRETKEYBYTES];
-  uint8_t sig[CRYPTO_BYTES], sm[CRYPTO_BYTES+32], opened[32];
+  /* crypto_sign_open's bad-signature branch zeroes smlen bytes of its output
+   * buffer, so `opened` is sized for the whole signed message, not just the
+   * 32-byte message of the success path. */
+  uint8_t sig[CRYPTO_BYTES], sm[CRYPTO_BYTES+32], opened[CRYPTO_BYTES+32];
   uint8_t msg[32] = {3}, ctx[255] = {4};
   size_t n, opened_len;
   int mode;
@@ -128,6 +133,14 @@ int main(int argc, char **argv) {
   CHECK(crypto_sign(sm, &n, sm, sizeof(msg), NULL, 0, sk) == 0);
   CHECK(crypto_sign_open(opened, &opened_len, sm, n, NULL, 0, pk) == 0);
   CHECK(opened_len == sizeof(msg) && memcmp(opened, msg, sizeof(msg)) == 0);
+  /* The error path: a corrupted signed message is refused, the reported
+   * message length is 0 and the output buffer is zeroed over smlen bytes —
+   * which only fits because `opened` holds the whole signed message. */
+  sm[0] ^= 1;
+  memset(opened, 0xA5, sizeof(opened));
+  CHECK(crypto_sign_open(opened, &opened_len, sm, n, NULL, 0, pk) == -1);
+  CHECK(opened_len == 0 && all_zero(opened, n));
+  sm[0] ^= 1;
   n = 123; rng_calls = 0;
   CHECK(crypto_sign_signature(sig, &n, msg, sizeof(msg), ctx, 256, sk) == -1);
   CHECK(n == 0 && rng_calls == 0);
