@@ -209,21 +209,27 @@ int main(void) {
     CHECK(memcmp(base_hash, h, DNAC_TX_HASH_SIZE) == 0);
 
     /* ──────────────────────────────────────────────────────────────────
-     * Part 4: deserialize rejects unknown TX type (type byte > 10).
+     * Part 4: deserialize rejects a TX type this decoder does not carry
+     * (the `tx->type > 11` branch in serialize.c): 12 (DNAC_TX_SHIELD,
+     * V3-only) and 0xFF (undefined). Type 11 (DNAC_TX_SHIELDED) is a
+     * supported type, so it is not used here.
      * ────────────────────────────────────────────────────────────────── */
     {
-        dnac_transaction_t tx;
-        build_signed_chain_config(&tx, 5);
-        compute_hash_or_die(&tx, tx.tx_hash);
-        uint8_t buf[64 * 1024];
-        size_t written = 0;
-        CHECK_OK(dnac_tx_serialize(&tx, buf, sizeof(buf), &written));
-        /* Corrupt type byte — header layout: version(1) || type(1) || ... */
-        buf[1] = (uint8_t)(DNAC_TX_CHAIN_CONFIG + 1);  /* 11 — unknown */
-        dnac_transaction_t *bad = NULL;
-        int rc = dnac_tx_deserialize(buf, written, &bad);
-        CHECK(rc != DNAC_SUCCESS);
-        CHECK(bad == NULL);
+        static const uint8_t rejected_types[] = { (uint8_t)DNAC_TX_SHIELD, 0xFF };
+        for (size_t t = 0; t < sizeof(rejected_types); t++) {
+            dnac_transaction_t tx;
+            build_signed_chain_config(&tx, 5);
+            compute_hash_or_die(&tx, tx.tx_hash);
+            uint8_t buf[64 * 1024];
+            size_t written = 0;
+            CHECK_OK(dnac_tx_serialize(&tx, buf, sizeof(buf), &written));
+            /* Corrupt type byte — header layout: version(1) || type(1) || ... */
+            buf[1] = rejected_types[t];
+            dnac_transaction_t *bad = NULL;
+            int rc = dnac_tx_deserialize(buf, written, &bad);
+            CHECK(rc == DNAC_ERROR_INVALID_PARAM);
+            CHECK(bad == NULL);
+        }
     }
 
     /* ──────────────────────────────────────────────────────────────────
