@@ -647,8 +647,9 @@ int nodus_committee_bootstrap_for_epoch(nodus_witness_t *w,
      * DNAC_CFG_TARGET_ACTIVE_COUNT, the only id
      * committee_target_for_epoch reads (:81-83), so the conclusion is
      * unchanged — it just no longer rests on the table being empty.
-     * e_start is otherwise unused here: bootstrap always seeds its
-     * tiebreak from the genesis block's state_root.
+     * e_start is otherwise unused here: bootstrap seeds its tiebreak from
+     * the height-0 block's state_root, or all zeros when that block has no
+     * row (see the state_seed block below).
      *
      * O15J A2: same fail-closed rule as the post-lookback path. Note
      * this does NOT make a pre-genesis node fail — an EMPTY (or not yet
@@ -659,10 +660,14 @@ int nodus_committee_bootstrap_for_epoch(nodus_witness_t *w,
         if (target < max_entries) max_entries = target;
     }
 
-    /* state_seed from genesis block. If genesis block is not present
-     * (fresh DB / pre-genesis state) fall back to an all-zero seed —
-     * any committee we compute in that state is advisory and will be
-     * discarded once the real genesis commits. */
+    /* state_seed from the block at height 0 when nodus_witness_block_get
+     * finds one, else an all-zero seed. On a version-3 chain no block has
+     * height 0 (genesis is height 1), so the all-zero branch is the one
+     * that runs, on every node and every replay. The committee computed
+     * with it is not discarded: nodus_witness_vset_commit_genesis stores
+     * it as the epoch-0 and first-boundary validator-set snapshots
+     * (nodus_witness_vset.c), so the same seed, hence the same seating,
+     * must be reproduced everywhere. */
     uint8_t state_seed[64];
     nodus_witness_block_t genesis_block;
     int rc = nodus_witness_block_get(w, 0, &genesis_block);

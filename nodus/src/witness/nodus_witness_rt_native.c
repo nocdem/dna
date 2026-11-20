@@ -43,8 +43,9 @@
  *      is one of the VERIFIED signers (verify.c:740-751) — or, since
  *      general multisig (auth_kind 3), a carried M-of-N address whose
  *      >= M keys signed (rtn_input_owned, the ONE predicate), output
- *      identity = SHA3-512(owner_fp_128 ‖ seed_32) (the shipped
- *      update_utxo_set derivation, nodus_witness_bft.c:852-860), fee =
+ *      identity = SHA3-512(owner_fp_128 ‖ seed_32) (the update_utxo_set
+ *      derivation of the retired legacy lane, whose source file no longer
+ *      exists; no chain id in the preimage), fee =
  *      Σnative_in − Σnative_out, must equal the envelope's committed
  *      fee_amount and satisfy BOTH shipped floors (DNAC_MIN_FEE_RAW,
  *      verify.c:540; NODUS_W_BASE_TX_FEE, verify.c:833 — equal today,
@@ -2810,8 +2811,9 @@ static int rtn_owners_all_used(const rtn_owners_t *o) {
 }
 
 /* Deterministic output identities — the SOURCE derivation
- * SHA3-512(fp_128hex ‖ seed_32) (the shipped update_utxo_set rule,
- * nodus_witness_bft.c:850-861) — plus the duplicate-identity reject
+ * SHA3-512(fp_128hex ‖ seed_32) (the update_utxo_set rule of the retired
+ * legacy lane, whose source file no longer exists; the preimage carries
+ * no chain id) — plus the duplicate-identity reject
  * (fail-closed divergence: legacy utxo_add dropped duplicates silently).
  * Fills nul[o] per output and sorted[] (output indices ascending by id).
  * @return 0 / -1 duplicate / -2 hash backend fault. */

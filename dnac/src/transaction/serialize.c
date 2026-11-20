@@ -721,20 +721,29 @@ int dnac_tx_deserialize(const uint8_t *buffer,
         uint8_t has_cd;
         READ_U8(ptr, has_cd);
         if (has_cd) {
-            if (ptr + 4 > end) { free(tx); return DNAC_ERROR_INVALID_PARAM; }
+            /* dnac_tx_free, not free: a shielded TX read above already owns
+             * a separate fri_proof allocation. */
+            if (ptr + 4 > end) { dnac_tx_free(tx); return DNAC_ERROR_INVALID_PARAM; }
             uint32_t cd_len = (uint32_t)ptr[0]
                             | ((uint32_t)ptr[1] << 8)
                             | ((uint32_t)ptr[2] << 16)
                             | ((uint32_t)ptr[3] << 24);
             ptr += 4;
-            if (ptr + cd_len > end) { free(tx); return DNAC_ERROR_INVALID_PARAM; }
+            if (ptr + cd_len > end) { dnac_tx_free(tx); return DNAC_ERROR_INVALID_PARAM; }
             if (dnac_chain_def_decode(ptr, cd_len, &tx->chain_def) != 0) {
-                free(tx);
+                dnac_tx_free(tx);
                 return DNAC_ERROR_INVALID_PARAM;
             }
             tx->has_chain_def = true;
             ptr += cd_len;
         }
+    }
+
+    /* The whole buffer is one transaction: bytes left after the last field
+     * are not tolerated (serialize writes exactly what is read above). */
+    if (ptr != end) {
+        dnac_tx_free(tx);
+        return DNAC_ERROR_INVALID_PARAM;
     }
 
     *tx_out = tx;

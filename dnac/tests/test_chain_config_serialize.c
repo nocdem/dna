@@ -3,6 +3,8 @@
  * Verifies:
  *   - Round-trip identity: serialize → deserialize → fields match
  *   - Unknown TX type (11+) rejected at deserialize (CC-AUDIT rejection path)
+ *   - Bytes left after the last field (one trailing byte, 0x00 or 0x01)
+ *     rejected at deserialize
  *   - Compute_hash binds every chain_config_fields member (mutating any
  *     field changes tx_hash)
  *   - Committee_votes trailing padded slots are NOT hashed
@@ -222,6 +224,34 @@ int main(void) {
         int rc = dnac_tx_deserialize(buf, written, &bad);
         CHECK(rc != DNAC_SUCCESS);
         CHECK(bad == NULL);
+    }
+
+    /* ──────────────────────────────────────────────────────────────────
+     * Part 5: deserialize rejects bytes left after the last field. The
+     * exact serialized length round-trips (Part 1); the same buffer with
+     * one extra byte — zero (a plausible padding byte) or non-zero — is
+     * refused with INVALID_PARAM and no transaction handed out.
+     * ────────────────────────────────────────────────────────────────── */
+    {
+        dnac_transaction_t tx;
+        build_signed_chain_config(&tx, 5);
+        compute_hash_or_die(&tx, tx.tx_hash);
+        uint8_t buf[64 * 1024];
+        size_t written = 0;
+        CHECK_OK(dnac_tx_serialize(&tx, buf, sizeof(buf) - 1, &written));
+
+        dnac_transaction_t *ok = NULL;
+        CHECK_OK(dnac_tx_deserialize(buf, written, &ok));
+        CHECK(ok != NULL);
+        dnac_tx_free(ok);
+
+        for (int pad = 0; pad < 2; pad++) {
+            buf[written] = (uint8_t)pad;       /* 0x00, then 0x01 */
+            dnac_transaction_t *extra = NULL;
+            int rc = dnac_tx_deserialize(buf, written + 1, &extra);
+            CHECK(rc == DNAC_ERROR_INVALID_PARAM);
+            CHECK(extra == NULL);
+        }
     }
 
     printf("test_chain_config_serialize: ALL CHECKS PASSED\n");
