@@ -2294,6 +2294,28 @@ static int cmd_chain_config_propose(const char *server_ip, uint16_t server_port,
         goto done;
     }
     uint64_t tip = committee->block_height - 1;
+    /* The seats and the set_hash below must be the committee at the node's
+     * TIP: every responder, and the node-side collection, resolve it there
+     * (nodus_witness_chain_config.c cc_appr_resolve; decision
+     * 2026-09-26-cc-approval-via-own-node.md (3)). The RPC answers for
+     * tip+1, and a committee is a function of the epoch alone
+     * (nodus_committee_get_for_block: e_start = height / EPOCH_LENGTH *
+     * EPOCH_LENGTH), so the two sets differ exactly when tip+1 is the first
+     * block of a new epoch — the RPC's epoch_start then equals its
+     * block_height. Hashing that set would make every responder refuse on
+     * set_hash and index the seats of another committee, so refuse here and
+     * let the next block pass. The RPC carries no height argument and has no
+     * way to hand out the committee at tip. */
+    if (committee->epoch_start == committee->block_height) {
+        fprintf(stderr, "the next block (%llu) is the first block of a new "
+                        "epoch, so the committee the node reports is not the "
+                        "one that approves at its tip (%llu) — nothing "
+                        "proposed; run the command again after the next "
+                        "block\n",
+                (unsigned long long)committee->block_height,
+                (unsigned long long)tip);
+        goto done;
+    }
     int      N   = committee->count;
     /* ⚠ HF-2 (design docs/plans/2026-09-30-gov-weight-netzero-design.md
      * rev 2): from the HF-2 height the chain weighs approvals by VOTING
