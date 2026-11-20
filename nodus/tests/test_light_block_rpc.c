@@ -32,8 +32,17 @@
  *        commit ↔ header), with header height = the resolved height and a
  *        full signature list;
  *      · h above the tip answers NODUS_ERR_HEIGHT_TOO_HIGH (22);
- *      · a deleted C:3 row answers NOT_FOUND; after PruneBlocks(3) heights
- *        1 and 2 (below the base) answer NOT_FOUND;
+ *      · a deleted C:3 row answers NOT_FOUND "commit not held"; after
+ *        PruneBlocks(3) heights 1 and 2 (below the base) answer NOT_FOUND;
+ *      · BUGS.md Z-45 (coverage pins; the mapping is as approved — decision
+ *        2026-10-16-dnac-light-block-rpc.md B3 / §4 and its 2026-11-20
+ *        operator clarification: a row missing INSIDE the stored range is
+ *        NOT_FOUND, only a read fault is INTERNAL_ERROR): at a held height
+ *        a deleted block-meta row ("H:3") answers NOT_FOUND "block not
+ *        held" and a deleted validator-set row ("validatorsKey:4", tip and
+ *        h = 0) answers NOT_FOUND "validator set not held" — each pinned by
+ *        the answer's message as well as its code, so a failure is
+ *        attributable to the handler line that produced it (see t_server);
  *      · a malformed request (no args map, "h" not a uint, "h" twice, no
  *        "h") answers PROTOCOL_ERROR; an open transaction on the
  *        connection answers INTERNAL_ERROR;
@@ -46,6 +55,28 @@
  *        fifth answers RATE_LIMITED with no frame: it never reached the
  *        store; a NULL store behind an empty bucket answers RATE_LIMITED
  *        too; after ROLLBACK and one interval a request is served whole.
+ *  t_client_net — nodus_client_dnac_light_block's network half (send,
+ *    wait, decode, the height-match refusal, the copy) and the pinned
+ *    provider over it, against a node thread that serves the fixture store
+ *    through nodus_witness_light_block_build: a client in READY state whose
+ *    connection is one end of an AF_UNIX socketpair (the harness of
+ *    test_committee_query_rpc.c / test_hf6_readers.c: a bare
+ *    nodus_tcp_conn_t on the fd); the node thread reads the request FRAME
+ *    off the other end, builds the answer from the store and hands the
+ *    reply to the client's own frame callback. Asserted end to end:
+ *      · h = 0 returns the tip (4) and bytes identical to the node's own
+ *        build for h = 4; h = 2 returns height 2 and the C:2 bytes;
+ *      · h = 5 (tip + 1) returns NODUS_ERR_HEIGHT_TOO_HIGH with the same
+ *        server error code, no light block;
+ *      · a reply whose height is NOT the one asked (the node thread serves
+ *        3 for an ask of 2) is REFUSED with NODUS_ERR_PROTOCOL_ERROR and
+ *        server error 0 (http.go:70-74), no light block;
+ *      · through the pinned provider (nodus_light_provider.c:40-66):
+ *        h = 2 decodes into the buffer (header height 2); HEIGHT_TOO_HIGH →
+ *        CMT_LIGHT_PROVIDER_ERR_HEIGHT_TOO_HIGH; the height skew →
+ *        BAD_LIGHT_BLOCK with reason CMT_REJECT; a deleted C:3 row (h = 3)
+ *        and a deleted validator-set row (tip) → NODUS_ERR_NOT_FOUND on the
+ *        wire → CMT_LIGHT_PROVIDER_ERR_LIGHT_BLOCK_NOT_FOUND.
  *  t_limiter — nodus_witness_light_block_admit alone: the rate is 4/s
  *    (operator decision 2026-10-19); a burst of exactly 4 at one `now`,
  *    the 5th refused and the refusal leaves the bucket unchanged; one
@@ -74,11 +105,15 @@
  * ── WHAT IT REQUIRES ────────────────────────────────────────────────────
  * Compile flags: none beyond a default build (NODUS_WITNESS_INTERNAL_API
  * is set by the CMake target, as for test_v3_block_query). Environment:
- * none. SQLite >= 3.35.0. No network, no port.
+ * none. SQLite >= 3.35.0. No network, no port (t_client_net uses an
+ * AF_UNIX socketpair and one thread of its own, joined before it returns;
+ * the CMake target already links pthread).
  *
  * ── WHAT IT LEAVES BEHIND ───────────────────────────────────────────────
  * One `/tmp/test_lbrpc_*` directory per fixture, removed at close. A case
- * that aborts through CHECK leaves its directory behind.
+ * that aborts through CHECK leaves its directory behind (and, in
+ * t_client_net, a node thread blocked on its socket until the process
+ * exits).
  *
  * ── HOW IT CAN LIE ──────────────────────────────────────────────────────
  *  1. The handler's own layer (the w->cmt_node lookup, the "no version-3
@@ -86,14 +121,29 @@
  *     the send) is NOT driven: the builder and the serve seam are called
  *     with the fixture's store and the test's own limiter and `now`. The
  *     front-door charge (nodus_server.c) is not driven either.
- *  2. nodus_client_dnac_light_block's network half (send, wait, the
- *     height-match refusal, the copy) is NOT driven — no socket; only its
- *     "not ready" exit is. Its decoder and encoder are driven directly.
+ *  2. t_client_net drives the client's request send (nodus_tcp_send onto a
+ *     real fd), its wait, decode, height-match and copy, and the provider —
+ *     but NOT the transport's READ side: the node thread hands the reply to
+ *     the client's frame callback (tcp->on_frame, the function the read path
+ *     calls) instead of writing it to a socket the client polls, because a
+ *     bare connection is not in the transport's pool. The node thread is
+ *     the test's, not the witness handler: the node's send, limiter and
+ *     front-door charge are not on this path. The client runs in its
+ *     local-tool configuration (no secret connection, no read thread) with
+ *     a pin list set only so the provider accepts it. A framing or
+ *     encryption fault on the real 4001 session is not caught here.
  *  3. The tip's seen commit is written by the TEST (a real signed commit
  *     through nodus_cmt_bs_save_seen_commit), not by consensus; the
- *     missing C:3 is a row the test DELETED. The blocks are empty.
- *  4. A validator set that is absent at a held height (ErrNoValSetForHeight
- *     → NOT_FOUND) is not constructed here.
+ *     missing C:3, H:3 and validatorsKey:4 rows are rows the test DELETED
+ *     from a healthy store, not a store a crash or a prune left that way.
+ *     The blocks are empty.
+ *  4. The Z-45 message checks pin a handler's message text: a reword of
+ *     "block not held" / "commit not held" / "validator set not held" fails
+ *     them although the classification is unchanged — a deliberate pin of
+ *     which branch answered, not of the wording's merit. "validatorsKey:4"
+ *     is the row nodus_cmt_ss_load_validators(4) reads (the tip answers
+ *     before the delete, so a different key would show as a failed
+ *     "answers before" check, not as a pass).
  *  5. "No store read" on a refusal is shown by OUTCOME (RATE_LIMITED, not
  *     the INTERNAL_ERROR the store's first check would answer), not by a
  *     counter of store calls.
@@ -112,6 +162,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <inttypes.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <sys/socket.h>
+#include <fcntl.h>
 #include <sqlite3.h>
 
 #include "crypto/hash/qgp_sha3.h"
@@ -130,6 +185,9 @@
 #include "witness/nodus_witness_handlers.h"
 #include "server/nodus_server.h"
 #include "protocol/nodus_cbor.h"
+#include "protocol/nodus_tier2.h"
+#include "protocol/nodus_wire.h"
+#include "transport/nodus_tcp.h"
 #include "client/nodus_light_provider.h"
 
 #include "dnac/dnac.h"
@@ -611,6 +669,30 @@ static int ask(nodus_cmt_store_t *store, uint64_t h, uint8_t **frame,
                                            sizeof(emsg));
 }
 
+/** As ask(), keeping the node's refusal message (which handler branch
+ *  answered). Used only where a refusal is expected: a frame, if the build
+ *  unexpectedly answers one, is freed and rc 0 returned for the caller's
+ *  CHECK to refuse. */
+static int ask_msg(nodus_cmt_store_t *store, uint64_t h, int *ecode,
+                   char *emsg, size_t emsg_cap)
+{
+    uint8_t  req[512];
+    size_t   req_len = 0;
+    uint8_t *frame = NULL;
+    size_t   frame_len = 0;
+    int      rc;
+
+    *ecode = 0;
+    emsg[0] = '\0';
+    if (nodus_dnac_light_block_request_encode(7, TOKEN, h, req, sizeof(req),
+                                              &req_len) != 0)
+        return -2;
+    rc = nodus_witness_light_block_build(store, req, req_len, 7, &frame,
+                                         &frame_len, ecode, emsg, emsg_cap);
+    free(frame);
+    return rc;
+}
+
 /** As ask(), through the admission seam with the caller's limiter. */
 static int serve(nodus_light_block_limiter_t *lim, int64_t now_ns,
                  nodus_cmt_store_t *store, uint64_t h, uint8_t **frame,
@@ -727,6 +809,7 @@ static int t_server(void)
     uint8_t               *f = NULL;
     size_t                 fl = 0;
     int                    ecode = 0;
+    char                   emsg[128];
     bool                   found = false;
     uint64_t               pruned = 0;
     int64_t                evp = 0;
@@ -871,6 +954,10 @@ static int t_server(void)
           "C:3 deleted");
     CHECK(ask(x.store, 3, &f, &fl, &ecode) != 0 &&
           ecode == NODUS_ERR_NOT_FOUND, "absent commit is NOT_FOUND");
+    CHECK(ask_msg(x.store, 3, &ecode, emsg, sizeof(emsg)) != 0 &&
+          ecode == NODUS_ERR_NOT_FOUND &&
+          strcmp(emsg, "commit not held") == 0,
+          "absent commit: NOT_FOUND from the commit-not-held branch");
 
     /* pruned: below the base → NOT_FOUND (env.go:183-187) */
     CHECK(nodus_cmt_bs_prune_blocks(x.store, 3, x.state, &pruned, &evp)
@@ -884,11 +971,333 @@ static int t_server(void)
     free(f);
     f = NULL;
 
+    /* BUGS.md Z-45 — a row missing INSIDE the stored range (base 3 <= h <=
+     * tip 4) is NOT_FOUND, not INTERNAL_ERROR (decision 2026-10-16-dnac-
+     * light-block-rpc.md B3 / §4; operator 2026-11-20 "Z45 tamam olur").
+     * The two cases below answer today; they fail if the classification
+     * changes:
+     *   · block meta: handler `!found` branch after nodus_cmt_bs_load_block_
+     *     meta ("block not held", nodus_witness_handlers.c ~:5640-5643).
+     *     Re-classing that lbk_fail to NODUS_ERR_INTERNAL_ERROR fails the
+     *     ecode check; making the branch fall through (so the commit and
+     *     validator reads run on a missing header) fails the message check.
+     *   · validator set: handler `crc == CMT_REJECT` branch after nodus_cmt_
+     *     ss_load_validators ("validator set not held", ~:5673-5677).
+     *     Re-classing it to INTERNAL_ERROR fails the ecode check; deleting
+     *     the branch drops CMT_REJECT into the `crc != CMT_OK` branch
+     *     ("validator set unreadable", INTERNAL_ERROR) and fails both.
+     * The message pins WHICH branch answered: H:3 is deleted on top of the
+     * already deleted C:3, and meta is read first, so "block not held" (not
+     * "commit not held") shows the meta branch. */
+    CHECK(nodus_cmt_store_delete(x.store, false, "H:3") == CMT_OK,
+          "H:3 (block meta) deleted");
+    CHECK(ask_msg(x.store, 3, &ecode, emsg, sizeof(emsg)) != 0 &&
+          ecode == NODUS_ERR_NOT_FOUND &&
+          strcmp(emsg, "block not held") == 0,
+          "absent block meta at a held height is NOT_FOUND (block not held)");
+    CHECK(ask(x.store, 4, &f, &fl, &ecode) == 0,
+          "the tip answers before its validator set is deleted");
+    free(f);
+    f = NULL;
+    CHECK(nodus_cmt_store_delete(x.store, true, "validatorsKey:4") == CMT_OK,
+          "validatorsKey:4 (validator set) deleted");
+    CHECK(ask_msg(x.store, 4, &ecode, emsg, sizeof(emsg)) != 0 &&
+          ecode == NODUS_ERR_NOT_FOUND &&
+          strcmp(emsg, "validator set not held") == 0,
+          "absent validator set at a held height is NOT_FOUND");
+    CHECK(ask_msg(x.store, 0, &ecode, emsg, sizeof(emsg)) != 0 &&
+          ecode == NODUS_ERR_NOT_FOUND &&
+          strcmp(emsg, "validator set not held") == 0,
+          "h = 0 resolves to that tip: the same refusal");
+
     free(f0);
     free(ftip);
     free(ftip2);
     free(f2);
     free(c3sigs);
+    cmt_light_block_buf_free(buf);
+    exec_free(&x);
+    gfx_close(&g);
+    return 0;
+}
+
+/* ══ t_client_net — the client's network half over a socketpair ═══════
+ *
+ * What it proves, how it can lie, what it leaves: the file header
+ * (t_client_net; HOW IT CAN LIE 2). The "node" is a thread that reads one
+ * request frame at a time off its end of the socketpair, decodes the txn
+ * id, builds the answer from the fixture store with the node's own
+ * builder (an error answer through nodus_t2_error, as send_error does) and
+ * hands it to the client's frame callback. skew_h != 0 makes it build the
+ * answer for THAT height whatever was asked — the hostile / buggy node the
+ * client's height-match refusal exists for. */
+
+#define NODE_RX_CAP 4096u
+
+typedef struct {
+    int                  fd;         /* the node's end of the socketpair   */
+    nodus_cmt_store_t   *store;
+    nodus_client_t      *client;
+    atomic_uint_fast64_t skew_h;     /* 0 = honest                         */
+    atomic_int           served;     /* requests answered                  */
+    atomic_int           bad;        /* harness faults (never expected)    */
+} fake_node_t;
+
+static void fake_node_answer(fake_node_t *n, const uint8_t *payload,
+                             size_t plen)
+{
+    nodus_tier2_msg_t  msg;
+    uint8_t            skew_req[512];
+    uint8_t            errbuf[256];
+    const uint8_t     *req = payload;
+    size_t             req_len = plen, errlen = 0, frame_len = 0;
+    uint8_t           *frame = NULL;
+    uint32_t           txn;
+    bool               is_lb;
+    int                ecode = 0;
+    char               emsg[128];
+    uint64_t           skew = (uint64_t)atomic_load(&n->skew_h);
+    nodus_tcp_t       *tcp = (nodus_tcp_t *)n->client->tcp;
+
+    memset(&msg, 0, sizeof(msg));
+    if (nodus_t2_decode(payload, plen, &msg) != 0) {
+        atomic_fetch_add(&n->bad, 1);
+        return;
+    }
+    txn   = msg.txn_id;
+    is_lb = strcmp(msg.method, "dnac_light_block") == 0;
+    nodus_t2_msg_free(&msg);
+    if (!is_lb) {
+        atomic_fetch_add(&n->bad, 1);
+        return;
+    }
+    /* counted BEFORE the reply is delivered: the client returns the moment
+     * it is, and the test reads the count right after its last call */
+    atomic_fetch_add(&n->served, 1);
+    if (skew != 0) {
+        if (nodus_dnac_light_block_request_encode(txn, TOKEN, skew, skew_req,
+                                                  sizeof(skew_req),
+                                                  &req_len) != 0) {
+            atomic_fetch_add(&n->bad, 1);
+            return;
+        }
+        req = skew_req;
+    }
+    if (nodus_witness_light_block_build(n->store, req, req_len, txn, &frame,
+                                        &frame_len, &ecode, emsg,
+                                        sizeof(emsg)) == 0) {
+        tcp->on_frame(NULL, frame, frame_len, tcp->cb_ctx);
+    } else if (nodus_t2_error(txn, ecode ? ecode : NODUS_ERR_INTERNAL_ERROR,
+                              emsg, errbuf, sizeof(errbuf), &errlen) == 0) {
+        tcp->on_frame(NULL, errbuf, errlen, tcp->cb_ctx);
+    } else {
+        atomic_fetch_add(&n->bad, 1);
+    }
+    free(frame);
+}
+
+static void *fake_node_thread(void *arg)
+{
+    fake_node_t *n = (fake_node_t *)arg;
+    uint8_t     *rx = malloc(NODE_RX_CAP);
+    size_t       have = 0;
+
+    if (!rx) {
+        atomic_fetch_add(&n->bad, 1);
+        return NULL;
+    }
+    for (;;) {
+        nodus_frame_t fr;
+        int           used = nodus_frame_decode(rx, have, &fr);
+        ssize_t       r;
+
+        if (used < 0 || (used == 0 && have == NODE_RX_CAP)) {
+            atomic_fetch_add(&n->bad, 1);
+            break;
+        }
+        if (used > 0) {
+            fake_node_answer(n, fr.payload, fr.payload_len);
+            memmove(rx, rx + used, have - (size_t)used);
+            have -= (size_t)used;
+            continue;
+        }
+        r = read(n->fd, rx + have, NODE_RX_CAP - have);
+        if (r > 0) {
+            have += (size_t)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;                          /* EOF: the test shut us down */
+        }
+    }
+    free(rx);
+    return NULL;
+}
+
+/** The lb bytes of the node's own answer for `h` (what the client must
+ *  hand back byte for byte). `*frame` is heap; `*lb` points into it. */
+static int node_lb_bytes(nodus_cmt_store_t *store, uint64_t h,
+                         uint8_t **frame, const uint8_t **lb, size_t *lb_len)
+{
+    size_t   fl = 0;
+    int      ecode = 0;
+    uint64_t dh = 0;
+
+    if (ask(store, h, frame, &fl, &ecode) != 0) return -1;
+    if (nodus_dnac_light_block_decode(*frame, fl, &dh, lb, lb_len) != 0 ||
+        dh != h)
+        return -1;
+    return 0;
+}
+
+static int t_client_net(void)
+{
+    gfx_t                  g;
+    exec_t                 x;
+    fake_node_t            node;
+    pthread_t              tid;
+    nodus_client_t        *c = calloc(1, sizeof(*c));
+    nodus_identity_t      *id = calloc(1, sizeof(*id));
+    nodus_client_config_t  cfg;
+    nodus_tcp_conn_t      *conn = calloc(1, sizeof(*conn));
+    nodus_key_t            pins[1];
+    nodus_light_provider_t p;
+    cmt_light_provider_t   t;
+    cmt_light_provider_error_t perr;
+    cmt_light_block_buf_t *buf = cmt_light_block_buf_new();
+    int                    sv[2] = { -1, -1 };
+    uint64_t               h = 0;
+    uint8_t               *lb = NULL, *nframe = NULL;
+    const uint8_t         *nlb = NULL;
+    size_t                 lb_len = 0, nlb_len = 0;
+    int                    serr = 0;
+
+    CHECK(c && id && conn && buf, "allocations");
+    CHECK(gfx_open(&g, "net") == 0, "fixture opens");
+    CHECK(exec_init(&x, &g) == 0, "executor initialises");
+    for (int64_t k = 1; k <= 4; k++)
+        CHECK(commit_height(&x, k, 0) == 0, "an empty block commits");
+    CHECK(exec_make_last_commit(&x, 4, &x.bid) == 0, "tip commit signed");
+    CHECK(nodus_cmt_bs_save_seen_commit(x.store, 4, &x.last_commit,
+                                        x.save_scratch, x.save_cap) == CMT_OK,
+          "tip seen commit saved");
+
+    /* the client: local-tool configuration (no secret connection, no read
+     * thread); the pin list is only what nodus_light_provider_init asks of
+     * a client — nothing dials it */
+    memset(&cfg, 0, sizeof(cfg));
+    memset(pins, 0x44, sizeof(pins));
+    cfg.local_tool_sock        = "/nonexistent/test_lbrpc_never_dialled";
+    cfg.pinned_server_fps      = pins;
+    cfg.pinned_server_fp_count = 1;
+    cfg.request_timeout_ms     = 5000;
+    CHECK(nodus_client_init(c, &cfg, id) == 0, "client initialises");
+    CHECK(nodus_light_provider_init(&p, c, g.chain32, sizeof(g.chain32),
+                                    CMT_BLOCK_PROTOCOL, &t) == CMT_OK,
+          "pinned provider");
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
+    CHECK(fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0, "client end non-blocking");
+    conn->fd    = sv[0];
+    conn->state = NODUS_CONN_CONNECTED;
+    c->conn     = conn;
+    c->state    = NODUS_CLIENT_READY;
+
+    memset(&node, 0, sizeof(node));
+    node.fd     = sv[1];
+    node.store  = x.store;
+    node.client = c;
+    atomic_store(&node.skew_h, 0);
+    CHECK(pthread_create(&tid, NULL, fake_node_thread, &node) == 0,
+          "node thread starts");
+
+    /* h = 0 → the latest (4); the bytes are the node's own build for 4 */
+    CHECK(nodus_client_dnac_light_block(c, 0, &h, &lb, &lb_len, &serr) == 0 &&
+          serr == 0 && lb != NULL, "h=0: the client call succeeds");
+    CHECK(h == 4, "h=0: the reply is for the tip");
+    CHECK(node_lb_bytes(x.store, 4, &nframe, &nlb, &nlb_len) == 0 &&
+          lb_len == nlb_len && memcmp(lb, nlb, lb_len) == 0,
+          "h=0: the client's bytes are the node's light block for the tip");
+    free(lb); lb = NULL;
+    free(nframe); nframe = NULL;
+
+    /* a middle height */
+    CHECK(nodus_client_dnac_light_block(c, 2, &h, &lb, &lb_len, &serr) == 0 &&
+          serr == 0 && lb != NULL && h == 2, "h=2: the client call succeeds");
+    CHECK(node_lb_bytes(x.store, 2, &nframe, &nlb, &nlb_len) == 0 &&
+          lb_len == nlb_len && memcmp(lb, nlb, lb_len) == 0,
+          "h=2: the client's bytes are the node's light block for 2");
+    free(lb); lb = NULL;
+    free(nframe); nframe = NULL;
+
+    /* through the provider: decodes, header height as asked */
+    memset(&perr, 0x7F, sizeof(perr));
+    CHECK(t.light_block(t.ctx, 2, buf, &perr) == CMT_OK &&
+          perr.code == CMT_LIGHT_PROVIDER_ERR_NONE &&
+          buf->lb.signed_header != NULL &&
+          buf->lb.signed_header->header->height == 2,
+          "provider h=2: a decoded light block for height 2");
+
+    /* tip + 1 → HEIGHT_TOO_HIGH, end to end */
+    CHECK(nodus_client_dnac_light_block(c, 5, &h, &lb, &lb_len, &serr)
+              == NODUS_ERR_HEIGHT_TOO_HIGH &&
+          serr == NODUS_ERR_HEIGHT_TOO_HIGH && lb == NULL && lb_len == 0 &&
+          h == 0, "h=5: HEIGHT_TOO_HIGH, no light block");
+    CHECK(t.light_block(t.ctx, 5, buf, &perr) == CMT_REJECT &&
+          perr.code == CMT_LIGHT_PROVIDER_ERR_HEIGHT_TOO_HIGH,
+          "provider h=5: HEIGHT_TOO_HIGH");
+
+    /* a reply for another height than asked: refused (http.go:70-74) */
+    atomic_store(&node.skew_h, 3);
+    CHECK(nodus_client_dnac_light_block(c, 2, &h, &lb, &lb_len, &serr)
+              == NODUS_ERR_PROTOCOL_ERROR &&
+          serr == 0 && lb == NULL && lb_len == 0 && h == 0,
+          "asked 2, answered 3: the height-match refusal");
+    memset(&perr, 0x7F, sizeof(perr));
+    CHECK(t.light_block(t.ctx, 2, buf, &perr) == CMT_REJECT &&
+          perr.code == CMT_LIGHT_PROVIDER_ERR_BAD_LIGHT_BLOCK &&
+          perr.reason == CMT_REJECT,
+          "provider: a height-skewed reply is BAD_LIGHT_BLOCK");
+    atomic_store(&node.skew_h, 0);
+
+    /* NOT_FOUND on the wire → LIGHT_BLOCK_NOT_FOUND (provider.c:40-66):
+     * a held non-tip height whose commit row is gone, then the tip whose
+     * validator-set row is gone (the Z-45 cases, end to end) */
+    CHECK(nodus_cmt_store_delete(x.store, false, "C:3") == CMT_OK,
+          "C:3 deleted");
+    CHECK(nodus_client_dnac_light_block(c, 3, &h, &lb, &lb_len, &serr)
+              == NODUS_ERR_NOT_FOUND && serr == NODUS_ERR_NOT_FOUND &&
+          lb == NULL, "h=3, commit row gone: NOT_FOUND on the wire");
+    memset(&perr, 0x7F, sizeof(perr));
+    CHECK(t.light_block(t.ctx, 3, buf, &perr) == CMT_REJECT &&
+          perr.code == CMT_LIGHT_PROVIDER_ERR_LIGHT_BLOCK_NOT_FOUND &&
+          perr.reason == CMT_OK,
+          "provider h=3: LIGHT_BLOCK_NOT_FOUND");
+    CHECK(nodus_cmt_store_delete(x.store, true, "validatorsKey:4") == CMT_OK,
+          "validatorsKey:4 deleted");
+    memset(&perr, 0x7F, sizeof(perr));
+    CHECK(t.light_block(t.ctx, 0, buf, &perr) == CMT_REJECT &&
+          perr.code == CMT_LIGHT_PROVIDER_ERR_LIGHT_BLOCK_NOT_FOUND &&
+          perr.reason == CMT_OK,
+          "provider h=0, validator set gone: LIGHT_BLOCK_NOT_FOUND");
+
+    /* every request was answered by the node thread, and it never faulted */
+    CHECK(atomic_load(&node.served) == 10, "ten requests reached the node");
+    CHECK(atomic_load(&node.bad) == 0, "the node thread never faulted");
+
+    /* teardown: client off the connection first, then the thread */
+    c->state = NODUS_CLIENT_DISCONNECTED;
+    c->conn  = NULL;
+    shutdown(sv[0], SHUT_RDWR);
+    pthread_join(tid, NULL);
+    close(sv[0]);
+    close(sv[1]);
+    free(conn->wbuf);
+    free(conn->rbuf);
+    free(conn);
+    nodus_client_close(c);
+    free(c);
+    free(id);
     cmt_light_block_buf_free(buf);
     exec_free(&x);
     gfx_close(&g);
@@ -1256,7 +1665,8 @@ int main(void)
         int (*fn)(void);
     } cases[] = {
         { "server",          t_server },
-        { "limiter",         t_limiter },
+        { "client_net",      t_client_net },
+        { "limiter",        t_limiter },
         { "decoder",         t_decoder },
         { "provider_pin",    t_provider_pin },
         { "provider_errors", t_provider_errors },
