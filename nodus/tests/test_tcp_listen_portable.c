@@ -16,13 +16,17 @@
  *   3. NODUS_MAX_CONNS_PER_IP + 1 connections from 127.0.0.1: the server
  *      runs on_accept exactly NODUS_MAX_CONNS_PER_IP times, and exactly one
  *      client connection is closed by the server
+ *   4. a second nodus_tcp_listen on the same transport returns -1 and the
+ *      first listener (listen_fd, port, accepting) is unchanged
  *
  * Requires: a default build; no environment, no fixed port (the kernel
  * picks it), no files. Leaves nothing behind.
  *
  * How it can lie: every wait is bounded by a count of poll rounds
  * (MAX_ROUNDS), not by time; if a round count is exhausted the case FAILS,
- * it never passes silently. Case 3 counts connections by callbacks, so it
+ * it never passes silently. Case 4 does not observe a leaked socket
+ * directly: it checks that the first listener survives a refused second
+ * call. Case 3 counts connections by callbacks, so it
  * does not prove WHICH connection was refused — only that the limit held.
  */
 
@@ -246,11 +250,62 @@ static void test_per_ip_limit(void) {
     nodus_tcp_close(&srv);
 }
 
+/* 4 — a second listen on the same transport is refused and leaves the first
+ * listener (descriptor, port, accepting) untouched. Before the refusal the
+ * second call overwrote listen_fd and leaked the first socket. Can lie: a
+ * leak is not observed directly, only that the first descriptor and port
+ * survive and still accept. */
+static void test_second_listen_refused(void) {
+    TEST("second listen refused, first listener untouched");
+    nodus_tcp_t srv, cli;
+    side_t ss, cs;
+    setup(&srv, &ss);
+    setup(&cli, &cs);
+
+    if (nodus_tcp_listen(&srv, "127.0.0.1", 0) != 0) {
+        FAIL("first listen");
+        nodus_tcp_close(&srv);
+        nodus_tcp_close(&cli);
+        return;
+    }
+    int      fd0   = srv.listen_fd;
+    uint16_t port0 = srv.port;
+
+    if (nodus_tcp_listen(&srv, "127.0.0.1", 0) == 0) {
+        FAIL("second listen succeeded");
+        nodus_tcp_close(&srv);
+        nodus_tcp_close(&cli);
+        return;
+    }
+    if (srv.listen_fd != fd0 || srv.port != port0) {
+        FAIL("second listen changed listen_fd or port");
+        nodus_tcp_close(&srv);
+        nodus_tcp_close(&cli);
+        return;
+    }
+
+    nodus_tcp_conn_t *c = nodus_tcp_connect(&cli, "127.0.0.1", port0);
+    int r;
+    for (r = 0; c && r < MAX_ROUNDS && ss.accepted == 0; r++)
+        pump(&srv, &cli);
+    if (!c || ss.accepted != 1) {
+        FAIL("the first listener no longer accepts");
+        nodus_tcp_close(&cli);
+        nodus_tcp_close(&srv);
+        return;
+    }
+
+    PASS();
+    nodus_tcp_close(&cli);
+    nodus_tcp_close(&srv);
+}
+
 int main(void) {
     printf("Nodus portable TCP listener tests\n");
     test_listen_ephemeral();
     test_accept_frames_close();
     test_per_ip_limit();
+    test_second_listen_refused();
     printf("\n  %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

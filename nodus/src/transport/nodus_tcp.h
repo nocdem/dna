@@ -467,7 +467,9 @@ int nodus_tcp_init(nodus_tcp_t *tcp, int shared_epoll_fd);
  * pool cap NODUS_TCP_MAX_CONNS, at most NODUS_MAX_CONNS_PER_IP per peer IP.
  * Windows binds with SO_EXCLUSIVEADDRUSE (never SO_REUSEADDR, which on
  * Winsock lets another socket take over a listening port); Linux sets
- * SO_REUSEADDR.
+ * SO_REUSEADDR. A transport listens on one plain socket: a second call while
+ * the first listener is open returns -1 and leaves it untouched (nodus_tcp_close
+ * releases it).
  */
 int nodus_tcp_listen(nodus_tcp_t *tcp, const char *bind_ip, uint16_t port);
 

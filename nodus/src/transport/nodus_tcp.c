@@ -39,6 +39,8 @@
 
 #define LOG_TAG_TCP "NODUS_TCP"
 
+#include <limits.h>
+
 #ifdef _WIN32
   #include <winsock2.h>
   #include <ws2tcpip.h>
@@ -154,6 +156,33 @@ _Static_assert(FD_SETSIZE >= NODUS_TCP_MAX_CONNS + 1,
 #endif
 
 #define MAX_EVENTS 64
+
+/* The pool, the epoll data and the fd_set bookkeeping carry a socket as an
+ * int. A Winsock SOCKET is a 64-bit handle, so a bare (int) cast of what
+ * socket()/accept() return would wrap a handle above INT_MAX into a negative
+ * number (or into another valid one) and leak the real socket. sock_fit() is
+ * the one narrowing point: INVALID_SOCKET or a handle that does not fit in an
+ * int is closed here and answered -1, so the caller sees a plain failure and
+ * nothing is left open. On Linux/Android/Emscripten the call already returns
+ * an int and this is the identity. */
+#ifdef _WIN32
+typedef SOCKET sock_raw_t;
+#else
+typedef int sock_raw_t;
+#endif
+
+static int sock_fit(sock_raw_t s) {
+#ifdef _WIN32
+    if (s == INVALID_SOCKET) return -1;
+    if (s > (SOCKET)INT_MAX) {
+        closesocket(s);
+        return -1;
+    }
+    return (int)s;
+#else
+    return s;
+#endif
+}
 
 /* ── O15B §8: one classification of every socket I/O outcome ─────────
  *
@@ -1327,7 +1356,7 @@ static void handle_connect_complete(nodus_tcp_t *tcp, nodus_tcp_conn_t *conn) {
 static void handle_accept(nodus_tcp_t *tcp) {
     struct sockaddr_in addr;
     socklen_t addr_len = sizeof(addr);
-    int fd = (int)accept(tcp->listen_fd, (struct sockaddr *)&addr, &addr_len);
+    int fd = sock_fit(accept(tcp->listen_fd, (struct sockaddr *)&addr, &addr_len));
     if (fd < 0) return;
 
     if (tcp->count >= NODUS_TCP_MAX_CONNS) {
@@ -2135,7 +2164,16 @@ int nodus_tcp_listen(nodus_tcp_t *tcp, const char *bind_ip, uint16_t port) {
 #else
     if (!tcp) return -1;
 
-    int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
+    /* A second listen would overwrite listen_fd and leak the first socket
+     * (and its epoll registration). Refuse; the open listener stays as it
+     * is until nodus_tcp_close releases it. */
+    if (tcp->listen_fd >= 0) {
+        QGP_LOG_ERROR(LOG_TAG_TCP, "listen: this transport already listens "
+                      "(fd %d)", tcp->listen_fd);
+        return -1;
+    }
+
+    int fd = sock_fit(socket(AF_INET, SOCK_STREAM, 0));
     if (fd < 0) return -1;
 
 #ifdef NODUS_TCP_EPOLL
@@ -2516,7 +2554,7 @@ static nodus_tcp_conn_t *connect_pinned(nodus_tcp_t *tcp,
      * socket exists (D4); the two forms are never mixed. */
     if (tcp->session_mode && !expected && (!trusted || !trusted_count)) return NULL;
 
-    int fd = (int)socket(AF_INET, SOCK_STREAM, 0);
+    int fd = sock_fit(socket(AF_INET, SOCK_STREAM, 0));
     if (fd < 0) return NULL;
 
     set_nonblocking(fd);
