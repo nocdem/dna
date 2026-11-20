@@ -107,7 +107,8 @@ gold_fp_t gold_fp_neg(gold_fp_t a) {
  *   x mod p ≡ x_lo + NEG_ORDER * x_hi_lo - x_hi_hi   (mod p)
  *
  * Because 2^96 ≡ -1 (mod p), the high-high 32 bits become a subtraction.
- * Result fits in u64 but may be non-canonical (>= p, < 2^64).
+ * The folded sum t2 fits in u64 but may be non-canonical (>= p, < 2^64);
+ * reduce128 returns it after canonicalize_u64, so its result is canonical.
  * ========================================================================== */
 
 static gold_fp_t reduce128(__uint128_t x) {
@@ -196,8 +197,9 @@ bool gold_fp_is_zero(gold_fp_t a) {
  * Two-adic generator
  *
  * Goldilocks has p - 1 = 2^32 · (2^32 - 1).
- * Plonky3 commits 7 as a 2^32-th primitive root of unity.
- * A 2^bits-th root is then 7^(2^(32 - bits)) mod p.
+ * The order-2^32 generator is g32 = 7^((p-1)/2^32) mod p, the constant
+ * 1753635133440165772 below (7 itself is not a root of unity of that order).
+ * A 2^bits-th root is then g32^(2^(32 - bits)) mod p.
  *
  * COMPLETE + oracle-validated: test_two_adic_gens byte-matches Plonky3
  * two_adic_generator for all bits (33/33 cases). (Earlier "STUB" note was stale.)

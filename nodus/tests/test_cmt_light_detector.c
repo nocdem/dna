@@ -58,7 +58,16 @@
  *   · (F3) a record whose store write failed (SQLITE_BUSY) is written by
  *     the next locked call, and the clear refuses until then;
  *   · (F2) a second client object on the same prefix cannot save after
- *     the first locked; a store with only cleared records does not lock.
+ *     the first locked; a store with only cleared records does not lock;
+ *   · (BUGS Z-46, rows 16-18) several witnesses found bad in one call —
+ *     two with a conflicting block no trace backs, one with a block the
+ *     client refuses — are all removed by that call, the matching one
+ *     stays; a BAD_LIGHT_BLOCK witness (a validator set that does not hash
+ *     to the header, a block at another height) is removed, or kept as the
+ *     last one with NO_WITNESSES; with unequal voting power (2, 5, 8, 11,
+ *     14) the evidence builder names the byzantine validators power
+ *     descending and reports the total of the set its branch reads
+ *     (equivocation: trusted, lunatic: common).
  *
  * ── WHAT IT REQUIRES ───────────────────────────────────────────────────
  * A default build. No compile flags, no environment variables, no
@@ -109,6 +118,12 @@
  *     test_cmt_light_store.c's t_commit_fails probes on this build; this
  *     row does not probe it again, and fails (not passes) if the COMMIT
  *     succeeds, at "locked, NOT durable".
+ * 12. Rows 16-17 show a witness gone and the call successful, not WHY each
+ *     witness was removed (the log carries that); the row-16 witnesses
+ *     are told apart by their ids only. Row 18 calls the evidence builder
+ *     directly with hand-signed blocks over a custom set; the signatures
+ *     are never verified there (no client runs), so it does not show that
+ *     such blocks would pass the verifier.
  *
  * ── REFERENCE CASES (light/detector_test.go) ───────────────────────────
  * PORTED: TestLightClientAttackEvidence_Lunatic (:21-91),
@@ -127,7 +142,11 @@
  * (bounds) row, the wait-gating row, the direct evidence-builder rows,
  * the unknown-signer row (12), the behind-removes-bad row (13), the
  * attack-lock rows (14, and the clear inside the forward-lunatic row),
- * the moving-target Update row (15).
+ * the moving-target Update row (15), the several-bad-witnesses row (16),
+ * the BAD_LIGHT_BLOCK row (17), the unequal-power evidence row (18).
+ * None of rows 16-18 changes what the detector does; they pin its current
+ * behaviour (rows 16 and 17 follow detector.go:77-82 and :98-100; row 18
+ * follows types/evidence.go:252-298 and types/validator_set.go:906-911).
  *
  * @file test_cmt_light_detector.c
  */
@@ -2171,11 +2190,267 @@ out:
     return ret;
 }
 
+/* ══ 16-18. PROJECT — gaps the first rows left (BUGS Z-46) ═══════════ */
+
+/* A copy of chain A up to 9 whose block 10 is chain B's: a conflicting
+ * header its own chain cannot back (the case-4 witness, detector.go:74-75). */
+static void mock_other_ten(tmock_t *m)
+{
+    int64_t h;
+
+    mock_init(m);
+    for (h = 1; h <= 9; h++) {
+        mock_add(m, h, &F->a.sh[h], &F->a.vals[h].vs);
+    }
+    mock_add(m, 10, &F->b.sh[10], &F->b.vals[10].vs);
+}
+
+/* A copy of chain A up to 9 whose answer for height 10 the CLIENT refuses
+ * (provider_light_block, cmt_light_client.c): kind 0 serves block 10 with
+ * block 9's validator set (the set's hash is not the header's
+ * ValidatorsHash, types/light.go:36-41), kind 1 serves block 9 for the
+ * request for height 10 (http.go:80-84). Either is BAD_LIGHT_BLOCK. */
+static void mock_bad_light_block(tmock_t *m, int kind)
+{
+    int64_t h;
+
+    mock_init(m);
+    for (h = 1; h <= 9; h++) {
+        mock_add(m, h, &F->a.sh[h], &F->a.vals[h].vs);
+    }
+    if (kind == 0) {
+        mock_add(m, 10, &F->a.sh[10], &F->a.vals[9].vs);
+    } else {
+        mock_add(m, 10, &F->a.sh[9], &F->a.vals[9].vs);
+    }
+}
+
+static bool only_witness_is(cmt_light_client_t *c, const char *name)
+{
+    const uint8_t *id = NULL;
+    size_t         id_len = 0u;
+
+    return cmt_light_client_witness_count(c) == 1 &&
+           cmt_light_client_witness_id(c, 0, &id, &id_len) == CMT_OK &&
+           id_len == strlen(name) && memcmp(id, name, id_len) == 0;
+}
+
+/*
+ * 16. PROVES: several witnesses found bad in ONE detection are all removed
+ * by that call (detector.go:98-100, removeWitnesses over the whole list),
+ * while the matching one stays and the call succeeds. Four witnesses:
+ *   0 "bad-a"   a conflicting block 10 no trace backs   (handleConflicting
+ *               Headers returns nil, :247-250 → removed)
+ *   1 "match"   the primary's chain
+ *   2 "bad-b"   the same kind as 0
+ *   3 "bad-blk" block 10 the client refuses (BAD_LIGHT_BLOCK, errBadWitness
+ *               → removed)
+ * Removal swaps the last witness into each freed slot (Q7): the three
+ * indexes 0, 2, 3 leave "match" alone. No evidence is sent (DD4) and no
+ * attack record exists. Before the Z-46 rows only ONE bad witness left per
+ * call was pinned (rows 3, 4, 13).
+ */
+static int t_removes_several_bad(void)
+{
+    tmock_t                    p, ws[4];
+    tstore_t                   s;
+    cmt_light_client_options_t o;
+    cmt_light_client_t        *c = NULL;
+    cmt_light_client_error_t   e;
+    const char                *wid[4] = { "bad-a", "match", "bad-b", "bad-blk" };
+    size_t                     i;
+    int                        ret = 1;
+
+    if (store_open(&s) != 0) {
+        return 1;
+    }
+    mock_chain(&p, &F->a, 10);
+    mock_other_ten(&ws[0]);
+    mock_chain(&ws[1], &F->a, 10);
+    mock_other_ten(&ws[2]);
+    mock_bad_light_block(&ws[3], 0);
+    opts_default(&o);
+    T(new_client(&p, "primary", ws, wid, 4, &o, &s, &c, &e) == CMT_OK, "init");
+    T(cmt_light_client_witness_count(c) == 4, "four witnesses");
+
+    T(cmt_light_client_verify_light_block_at_height(c, 10, t_at(HOUR), g_out,
+                                                    &e) == CMT_OK, "verified");
+    T(last_h(&s) == 10, "10 saved");
+    T(only_witness_is(c, "match"), "the three bad witnesses are gone");
+    T(cmt_light_client_attack_record(c) == NULL, "no attack record");
+    for (i = 0; i < 4; i++) {
+        T(ws[i].evidence_calls == 0, "no evidence sent");
+    }
+    T(p.evidence_calls == 0, "no evidence sent by the primary's provider");
+    ret = 0;
+out:
+    cmt_light_client_free(c);
+    store_close(&s);
+    return ret;
+}
+
+/*
+ * 17. PROVES: a witness whose answer the client refuses as BAD_LIGHT_BLOCK
+ * (errBadWitness, detector.go:77-82 — both ways a provider can refuse a
+ * block here: a validator set that does not hash to the header's
+ * ValidatorsHash, and a block at another height than asked) is removed
+ * and adds nothing to the match; with a matching witness left the call
+ * succeeds, and when it is the only witness removal is refused and the
+ * call fails with NO_WITNESSES with the witness kept and nothing saved
+ * (Q-D3).
+ */
+static int bad_light_block_case(int kind, bool with_match)
+{
+    tmock_t                    p, ws[2];
+    tstore_t                   s;
+    cmt_light_client_options_t o;
+    cmt_light_client_t        *c = NULL;
+    cmt_light_client_error_t   e;
+    const char                *wid[2] = { "bad-blk", "match" };
+    int                        ret = 1;
+
+    if (store_open(&s) != 0) {
+        return 1;
+    }
+    mock_chain(&p, &F->a, 10);
+    mock_bad_light_block(&ws[0], kind);
+    mock_chain(&ws[1], &F->a, 10);
+    opts_default(&o);
+    T(new_client(&p, "primary", ws, wid, with_match ? 2u : 1u, &o, &s, &c,
+                 &e) == CMT_OK, "init");
+    if (with_match) {
+        T(cmt_light_client_verify_light_block_at_height(c, 10, t_at(HOUR),
+                                                        g_out, &e) == CMT_OK,
+          "verified through the matching witness");
+        T(last_h(&s) == 10, "10 saved");
+        T(only_witness_is(c, "match"), "the bad-block witness is gone");
+    } else {
+        T(cmt_light_client_verify_light_block_at_height(c, 10, t_at(HOUR),
+                                                        g_out, &e) == CMT_REJECT &&
+          e.code == CMT_LIGHT_CLIENT_ERR_NO_WITNESSES, "last witness: error");
+        T(last_h(&s) == 1, "nothing saved");
+        T(only_witness_is(c, "bad-blk"), "the last witness stays");
+    }
+    T(cmt_light_client_attack_record(c) == NULL, "no attack record");
+    ret = 0;
+out:
+    cmt_light_client_free(c);
+    store_close(&s);
+    return ret;
+}
+
+static int t_bad_light_block(void)
+{
+    int kind;
+
+    for (kind = 0; kind < 2; kind++) {
+        if (bad_light_block_case(kind, true) != 0) {
+            fprintf(stderr, "bad light block: kind %d with a match\n", kind);
+            return 1;
+        }
+        if (bad_light_block_case(kind, false) != 0) {
+            fprintf(stderr, "bad light block: kind %d alone\n", kind);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * 18. PROVES: with UNEQUAL voting power the evidence builder names the
+ * byzantine validators in ValidatorsByVotingPower order (power descending,
+ * types/validator_set.go:906-911) and reports the total power of the set
+ * the branch reads, where every other row has five validators of power 2.
+ * The set U is keys 6..10 with powers 2, 5, 8, 11, 14 (total 40).
+ *   equivocation  trusted and conflicting 6 over U, same round, four of
+ *                 the five signed (powers 2, 5, 8, 11): the four are named
+ *                 as 11, 8, 5, 2; the total is the TRUSTED set's, 40;
+ *                 common height 6; no unknown signer.
+ *   lunatic       the invalid block lun[10] (signed by keys 7, 8, 17, 18,
+ *                 19) against `common` = block 6 over U: only 7 and 8 are
+ *                 in U, named as 8, 5; the total is the COMMON set's, 40;
+ *                 common height 6.
+ * It builds the evidence directly (as row 11 does), so it shows the
+ * ordering and the total, not an attack through a client.
+ */
+static int t_unequal_power(void)
+{
+    static const int KEYS[VALSZ] = { 6, 7, 8, 9, 10 };
+    tvals_t                    *u    = calloc(1, sizeof(*u));
+    tsh_t                      *trs  = calloc(1, sizeof(*trs));
+    tsh_t                      *conf = calloc(1, sizeof(*conf));
+    cmt_light_block_t           cb, tb, mb;
+    cmt_light_attack_evidence_t ev;
+    cmt_pb_bytes_t              tx;
+    cmt_data_t                  txs;
+    int64_t                     total = 0;
+    int                         ret = 1;
+
+    memset(&ev, 0, sizeof(ev));
+    if (u == NULL || trs == NULL || conf == NULL) {
+        goto out;
+    }
+    T(make_vals(u, KEYS, VALSZ, 2, 3) == 0, "set U");
+    T(cmt_validator_set_total_voting_power(&u->vs, &total) == CMT_OK &&
+      total == 40, "total power of U is 40");
+    tx.data     = (const uint8_t *)"abcd";
+    tx.len      = 4;
+    txs.txs     = &tx;
+    txs.txs_cap = 1;
+    txs.txs_len = 1;
+    T(gen_sh(trs, 6, t_at(6 * MINUTE), NULL, u, u, KEYS, VALSZ, 0, VALSZ - 1,
+             NULL, "app_hash") == 0, "trusted 6 over U");
+    T(gen_sh(conf, 6, t_at(6 * MINUTE), &txs, u, u, KEYS, VALSZ, 0, VALSZ - 1,
+             NULL, "app_hash") == 0, "conflicting 6 over U");
+    T(!cmt_light_conflicting_header_is_invalid(&trs->h, &conf->h),
+      "same sets and hashes: not invalid");
+
+    /* Equivocation. */
+    cb.signed_header = &conf->sh;
+    cb.validator_set = &u->vs;
+    tb.signed_header = &trs->sh;
+    tb.validator_set = &u->vs;
+    mb.signed_header = &trs->sh;
+    mb.validator_set = &u->vs;
+    T(cmt_light_attack_evidence_build(&cb, &tb, &mb, &ev) == CMT_OK &&
+      ev.attack == CMT_LIGHT_ATTACK_EQUIVOCATION && ev.common_height == 6 &&
+      ev.n_byzantine == 4 && ev.n_unknown_signers == 0 &&
+      ev.total_voting_power == 40, "equivocation: 4 named, total 40");
+    T(ev.byzantine_validators[0].voting_power == 11 &&
+      ev.byzantine_validators[1].voting_power == 8 &&
+      ev.byzantine_validators[2].voting_power == 5 &&
+      ev.byzantine_validators[3].voting_power == 2,
+      "equivocation: power descending 11, 8, 5, 2");
+    cmt_light_attack_evidence_release(&ev);
+
+    /* Lunatic over the same set. */
+    cb.signed_header = &F->lun[10].sh;
+    cb.validator_set = &F->lun_vals.vs;
+    tb.signed_header = &F->a.sh[10].sh;
+    tb.validator_set = &F->a.vals[10].vs;
+    T(cmt_light_conflicting_header_is_invalid(&F->a.sh[10].h, &F->lun[10].h),
+      "lunatic header is invalid");
+    T(cmt_light_attack_evidence_build(&cb, &tb, &mb, &ev) == CMT_OK &&
+      ev.attack == CMT_LIGHT_ATTACK_LUNATIC && ev.common_height == 6 &&
+      ev.n_byzantine == 2 && ev.total_voting_power == 40,
+      "lunatic: 2 named, total of the common set");
+    T(ev.byzantine_validators[0].voting_power == 8 &&
+      ev.byzantine_validators[1].voting_power == 5,
+      "lunatic: power descending 8, 5");
+    ret = 0;
+out:
+    cmt_light_attack_evidence_release(&ev);
+    free(u);
+    free(trs);
+    free(conf);
+    return ret;
+}
+
 int main(void)
 {
     int rc = 1;
 
-    g_scratch = (cmt_valset_scratch_t *)malloc(sizeof(*g_scratch));
+    g_scratch =(cmt_valset_scratch_t *)malloc(sizeof(*g_scratch));
     g_out     = cmt_light_block_buf_new();
     F         = (tfix_t *)calloc(1, sizeof(*F));
     if (g_scratch == NULL || g_out == NULL || F == NULL) {
@@ -2202,6 +2477,9 @@ int main(void)
     if (t_missing_evidence() != 0) goto out;
     if (t_attack_not_durable() != 0) goto out;
     if (t_two_clients_one_prefix() != 0) goto out;
+    if (t_removes_several_bad() != 0) goto out;
+    if (t_bad_light_block() != 0) goto out;
+    if (t_unequal_power() != 0) goto out;
 
     printf("test_cmt_light_detector: %d checks OK\n", g_checks);
     rc = 0;

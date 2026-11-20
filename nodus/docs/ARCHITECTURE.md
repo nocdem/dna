@@ -10774,8 +10774,16 @@ across its sleep — save it on success, and clear the record whatever the verdi
 next `Update` moves to the latest. Keying the wait per witness instead was rejected: a
 per-witness `since` taken at an earlier target gives a new target no `2*drift + lag`
 margin (`cmt_light_detector.h:119-142`). DD5: a cap reached inside the detector fails
-closed — nothing saved, the witness NOT removed. DD7: witnesses in index order (the
-reference: arrival order).
+closed. On the forward examination (`handle_conflicting_headers`, the witness's
+conflicting header against the primary's trace, `shared/dnac/cmt_light_detector.c`
+`is_cap`) the call returns the cap's code, nothing is saved and the witness is NOT
+removed, so a later call can make the same examination again. On the reverse
+examination (the primary as the source of truth, run only once the attack is
+established) there is no such distinction: any non-fault failure, a cap included, leaves
+the evidence against the witness unbuilt and `LIGHT_CLIENT_ATTACK` is returned (the
+reference does the same for a failed reverse examination, detector.go:276-279), with no
+witness removed and no cap code surfaced. DD7: witnesses in index order (the reference:
+arrival order).
 
 **The attack lock (K25-10, operator 2026-10-19, "1"; BUGS Z-43).** The reference has no
 latch: its attack error ends one call (detector.go:72, client.go:820-821), so after an
