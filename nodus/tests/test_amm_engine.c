@@ -504,7 +504,10 @@ static void pool_set(env_t *e, uint64_t n, uint64_t u) {
     amm_journal_pool_put(e->j, &p);
 }
 
-static void env_open(env_t *e) {
+static void env_open_with(env_t *e, int with_pool);
+static void env_open(env_t *e) { env_open_with(e, 1); }
+
+static void env_open_with(env_t *e, int with_pool) {
     ensure_id();
     memset(e, 0, sizeof(*e));
     memset(&W, 0, sizeof(W));
@@ -523,7 +526,7 @@ static void env_open(env_t *e) {
     e->cfg.eth_reorg_window_blocks = 96;
     e->cfg.held_keeps_room = 0;
     if (amm_journal_open(e->jpath, &e->j) != 0) { printf("FATAL: journal\n"); exit(2); }
-    pool_set(e, 3000000000000000ULL, 3000000000ULL);
+    if (with_pool) pool_set(e, 3000000000000000ULL, 3000000000ULL);
     amm_journal_cursor_reset(e->j, "eth_tip", 1000);
     build(e);
 }
@@ -4218,6 +4221,95 @@ static void e49_one_transfer_and_rehold(void) {
     env_close(&f);
 }
 
+/* E50 (BUGS.md AMM-01 first part; operator 2026-11-21): the pool's own addresses
+ * never add, and the Foundation's start money is booked once by the opening.
+ * Proves: (a) an add whose Ethereum address is foundation_eth, or whose Nodus
+ * address is foundation_nodus, is refused with AMM_ACC_POOL_ADDRESS and the add
+ * stays `approved` (nothing written), while the same add from other addresses is
+ * received (positive control); (b) the opening refuses an unreadable balance and
+ * a balance below either start amount without writing anything, books exactly
+ * pool_start_nodus / pool_start_usdt and gives the units to the position
+ * (foundation_eth, foundation_nodus) when both balances cover them (equal is
+ * enough), refuses a second opening (also after a restart), and refuses on a
+ * journal that already holds a pool. No compile flags, no environment; leaves
+ * nothing (mkdtemp directories removed). It could pass falsely only if the
+ * position lookup used other address text than the opening wrote: the check reads
+ * it with the same 40 lowercase hex / foundation_nodus text the engine uses. */
+static void e50_pool_address_and_opening(void) {
+    printf("E50 the pool's own addresses never add; the pool is opened once\n");
+    amm_add_t row;
+
+    /* (a) the refusal */
+    env_t e;
+    env_open(&e);
+    char pool_eth[41];
+    for (int i = 0; i < 20; i++) snprintf(pool_eth + 2 * i, 3, "%02x", e.foundation[i]);
+    amm_add_answer_t aa;
+    W.rq[0] = 0x50010101; W.rq_n = 1; W.rq_i = 0;
+    CHECK(amm_engine_add_question(e.eng, AMM_SIDE_NODUS, 10000000000000ULL, 0, &aa) == AMM_AQ_OK,
+          "add question answered");
+    amm_req_liq_add_t lr = add_req(&aa, 'a', 'c', 'a');
+    memcpy(lr.ethereum_address, pool_eth, 40);
+    CHECK(amm_engine_accept_add(e.eng, &lr, NULL) == AMM_ACC_POOL_ADDRESS,
+          "the pool's Ethereum address is refused");
+    lr = add_req(&aa, 'a', 'c', 'a');
+    memcpy(lr.nodus_address, e.cfg.foundation_nodus, 128);
+    CHECK(amm_engine_accept_add(e.eng, &lr, NULL) == AMM_ACC_POOL_ADDRESS,
+          "the pool's Nodus address is refused");
+    CHECK(amm_journal_add_by_botreq(e.j, aa.request_number, &row) == 0 && !strcmp(row.state, "approved") &&
+          row.eth_addr[0] == '\0', "  nothing written: the add is still approved");
+    lr = add_req(&aa, 'a', 'c', 'a');
+    CHECK(amm_engine_accept_add(e.eng, &lr, NULL) == AMM_ACC_RECEIVED,
+          "control: the same add from other addresses is received");
+
+    /* a journal that already holds a pool is never opened */
+    W.nodus_balance = e.cfg.pool_start_nodus; W.usdt_balance = e.cfg.pool_start_usdt;
+    evm_u256 units;
+    CHECK(amm_engine_open_pool(e.eng, 0, NULL, NULL) == AMM_OPEN_DONE_BEFORE &&
+          amm_journal_position_get(e.j, pool_eth, e.cfg.foundation_nodus, &units) == 1 &&
+          pool_is(&e, 3000000000000000ULL, 3000000000ULL),
+          "opening refused on a journal that holds a pool; no position written");
+    env_close(&e);
+
+    /* (b) the opening on an empty journal */
+    env_open_with(&e, 0);
+    const uint64_t SN = e.cfg.pool_start_nodus, SU = e.cfg.pool_start_usdt;
+    amm_pool_t p;
+    W.nodus_balance_rc = AMM_NODE_ERR;
+    CHECK(amm_engine_open_pool(e.eng, 0, NULL, NULL) == AMM_OPEN_UNAVAILABLE &&
+          amm_journal_pool_get(e.j, &p) == 1, "an unreadable NODUS balance: refused, nothing written");
+    W.nodus_balance_rc = 0;
+    W.erc20_fail = 1;
+    CHECK(amm_engine_open_pool(e.eng, 0, NULL, NULL) == AMM_OPEN_UNAVAILABLE &&
+          amm_journal_pool_get(e.j, &p) == 1, "an unreadable USDT balance: refused, nothing written");
+    W.erc20_fail = 0;
+    W.nodus_balance = SN; W.usdt_balance = SU - 1;
+    CHECK(amm_engine_open_pool(e.eng, 0, NULL, NULL) == AMM_OPEN_SHORT &&
+          amm_journal_pool_get(e.j, &p) == 1, "USDT one raw unit short: refused, nothing written");
+    W.nodus_balance = SN - 1; W.usdt_balance = SU;
+    CHECK(amm_engine_open_pool(e.eng, 0, NULL, NULL) == AMM_OPEN_SHORT &&
+          amm_journal_pool_get(e.j, &p) == 1, "NODUS one raw unit short: refused, nothing written");
+    W.nodus_balance = SN; W.usdt_balance = SU;
+    uint64_t ub = 0, nb = 0;
+    CHECK(amm_engine_open_pool(e.eng, 0, &ub, &nb) == AMM_OPEN_OK && ub == SU && nb == SN,
+          "both balances equal the start amounts: opened");
+    uint64_t pu = 0, pos = 0;
+    CHECK(pool_is(&e, SN, SU) && amm_journal_pool_get(e.j, &p) == 0 && amm_to_u64(&pu, &p.units) == 0 &&
+          pu > 0, "  the pool holds exactly the start amounts and has units");
+    CHECK(amm_journal_position_get(e.j, pool_eth, e.cfg.foundation_nodus, &units) == 0 &&
+          amm_to_u64(&pos, &units) == 0 && pos == pu, "  the Foundation's position holds all the units");
+    W.nodus_balance = 10 * SN; W.usdt_balance = 10 * SU;
+    CHECK(amm_engine_open_pool(e.eng, 0, NULL, NULL) == AMM_OPEN_DONE_BEFORE && pool_is(&e, SN, SU),
+          "a second opening is refused; the pool is unchanged");
+    env_restart(&e);
+    CHECK(amm_engine_open_pool(e.eng, 0, NULL, NULL) == AMM_OPEN_DONE_BEFORE && pool_is(&e, SN, SU),
+          "  after a restart: still refused, still unchanged");
+    W.rq[0] = 0x50010102; W.rq_n = 1; W.rq_i = 0;
+    CHECK(amm_engine_add_question(e.eng, AMM_SIDE_NODUS, 10000000000000ULL, 0, &aa) == AMM_AQ_OK &&
+          aa.usdt_amount == 10000000ULL, "  an add question after the opening is priced at the pool's ratio");
+    env_close(&e);
+}
+
 int main(void) {
     printf("test_amm_engine\n");
     e1_quote();
@@ -4268,6 +4360,7 @@ int main(void) {
     e47_one_sided_adds();
     e48_unlinked_counterpart();
     e49_one_transfer_and_rehold();
+    e50_pool_address_and_opening();
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

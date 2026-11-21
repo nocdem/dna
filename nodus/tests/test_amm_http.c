@@ -640,6 +640,10 @@ static void h6_liquidity(void) {
     CHECK(route(&c, "POST", "/amm/liquidity/add", body, big, 16384) == 200 &&
           !strcmp(big, "{\"received\":false,\"reason\":\"open_approval\",\"openRequestNumber\":\"55\"}"),
           "an open swap or add: open_approval with its request number");
+    g_ac_rc = AMM_HS_POOL_ADDRESS;
+    CHECK(route(&c, "POST", "/amm/liquidity/add", body, big, 16384) == 200 &&
+          !strcmp(big, "{\"received\":false,\"reason\":\"pool_address\"}"),
+          "an add from the pool's own address (BUGS.md AMM-01): pool_address");
     /* a missing key and a short Ethereum address are 400 and never reach the backend */
     g_ac_calls = 0;
     char *shorte = malloc(2 * (2 * NODUS_PK_BYTES + 2 * NODUS_SIG_BYTES) + 1024);

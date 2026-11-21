@@ -412,6 +412,7 @@ const REFUSALS = {
   open_approval: 'You already have an open swap for the same amount.',
   approval_expired: 'The price has expired. Get a new price.',
   no_position: 'There is no liquidity position for these two addresses.',
+  pool_address: 'The pool\'s own address cannot add liquidity. Add from another address.',
   not_found: 'The bot does not know that page.',
   // the bot's answer to a NODUS -> USDT question in the old two-key shape: a page script cached from before the bot changed
   page_out_of_date: 'This page is out of date. Reload it and ask for a price again.',

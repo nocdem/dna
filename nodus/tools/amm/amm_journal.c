@@ -3457,6 +3457,47 @@ done:
     return op_end(j, rc);
 }
 
+int amm_journal_pool_open(amm_journal_t *j, uint64_t usdt, uint64_t nodus,
+                          const char *eth_addr, const char *nodus_addr, evm_u256 *units_out) {
+    if (!j || !eth_addr || !nodus_addr) return -1;
+    if (usdt == 0 || nodus == 0 || usdt > (uint64_t)INT64_MAX || nodus > (uint64_t)INT64_MAX ||
+        strlen(eth_addr) != 40 || strlen(nodus_addr) != 128)
+        return AMM_J_RANGE;
+    if (op_begin(j) != 0) return -1;
+    int rc = -1;
+    int opened = 0;
+    if (flag_get_locked(j, "pool_opened", &opened) != 0) goto done;
+    amm_pool_t pool;
+    int pg = amm_journal_pool_get(j, &pool);     /* recursive lock: same transaction */
+    if (pg < 0) goto done;
+    int64_t npos = 0;
+    {
+        sqlite3_stmt *st;
+        if (prep(j, "SELECT COUNT(*) FROM positions", NULL, 0, &st) != 0) goto done;
+        int ok = sqlite3_step(st) == SQLITE_ROW && col_i64(st, 0, &npos) == 0;
+        sqlite3_finalize(st);
+        if (!ok) goto done;
+    }
+    /* once only, and only on a journal that has never held a ledger or a position */
+    if (opened || pg == 0 || npos != 0) { rc = AMM_J_ILLEGAL; goto done; }
+    memset(&pool, 0, sizeof(pool));              /* empty pool: units = the NODUS side */
+    evm_u256 r, u, s;
+    evm_u256_from_u64(&r, nodus);
+    evm_u256_from_u64(&u, usdt);
+    if (amm_pool_apply_add(&pool, &r, &u, &s) != AMM_OK) { rc = AMM_J_RANGE; goto done; }
+    if (pool_put_locked(j, &pool) != 0) goto done;
+    uint8_t ub[32];
+    u256_be(&s, ub);
+    if (run(j, "INSERT INTO positions(eth_addr, nodus_addr, units) VALUES(?1, ?2, ?3)",
+            (arg_t[]){AT(eth_addr), AT(nodus_addr), AB(ub, 32)}, 3, NULL) != 0) goto done;
+    if (run(j, "INSERT INTO flags(name, value) VALUES('pool_opened', 1)", NULL, 0, NULL) != 0)
+        goto done;
+    if (units_out) *units_out = s;
+    rc = AMM_J_OK;
+done:
+    return op_end(j, rc);
+}
+
 int amm_journal_add_expire(amm_journal_t *j, int64_t seq) {
     if (!j) return -1;
     if (op_begin(j) != 0) return -1;

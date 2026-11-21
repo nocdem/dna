@@ -265,6 +265,8 @@ typedef enum {
     AMM_ACC_NO_POSITION = 9, /* withdraw: the two addresses are not a stored
                               * position with units                          */
     AMM_ACC_UNAVAILABLE = 10,/* withdraw: the Ethereum tip is not readable   */
+    AMM_ACC_POOL_ADDRESS = 11,/* add: its Ethereum or Nodus address is the
+                              * pool's own address (BUGS.md AMM-01)          */
     AMM_ACC_ERR       = -1
 } amm_acc_rc_t;
 
@@ -312,9 +314,35 @@ int amm_engine_add_question(amm_engine_t *e, amm_side_t side, uint64_t amount,
 
 /** The signed pair of an add (both halves verified and agreeing: amm_req).
  *  `open_req` (may be NULL) = the open swap's or add's request number for
- *  AMM_ACC_OPEN. */
+ *  AMM_ACC_OPEN. An add whose Ethereum address is foundation_eth or whose Nodus
+ *  address is foundation_nodus is refused with AMM_ACC_POOL_ADDRESS, nothing
+ *  written: the pool's own addresses never add (operator 2026-11-21, BUGS.md
+ *  AMM-01 first part). A NODUS transfer from the pool's address to itself is
+ *  change to the node's address index (nodus_witness_addr_index.c), so its row
+ *  never reaches the watcher and the add could never count; the Foundation's
+ *  start money enters once through amm_engine_open_pool. */
 int amm_engine_accept_add(amm_engine_t *e, const amm_req_liq_add_t *r,
                           uint32_t *open_req);
+
+typedef enum {
+    AMM_OPEN_OK          = 0,  /* the pool and the Foundation's position written */
+    AMM_OPEN_DONE_BEFORE = 1,  /* opened before, or the journal already holds a
+                                * pool or a position: nothing written           */
+    AMM_OPEN_UNAVAILABLE = 2,  /* a balance cannot be read (below quorum)       */
+    AMM_OPEN_SHORT       = 3,  /* a real balance is below its opening amount    */
+    AMM_OPEN_ERR         = -1
+} amm_open_rc_t;
+
+/** The pool's one-time opening (operator 2026-11-21, BUGS.md AMM-01 first part):
+ *  the opening amounts are the settings' pool_start_usdt and pool_start_nodus
+ *  (givens items 20, 109). Both real balances of the pool's addresses are read
+ *  (USDT: the smallest answer of a quorum of providers; NODUS: the node), each
+ *  must cover its amount, then amm_journal_pool_open books the pool and gives
+ *  the units to the position (foundation_eth, foundation_nodus). Nothing is
+ *  paid, signed or sent. `usdt_bal` / `nodus_bal` (may be NULL) = the balances
+ *  read. */
+int amm_engine_open_pool(amm_engine_t *e, uint64_t deadline_ms, uint64_t *usdt_bal,
+                         uint64_t *nodus_bal);
 
 /** The signed withdrawal (amm_req_liquidity_withdraw_verify: format, chain id,
  *  signature, basis points 1..10000, the per-signer request-number reuse). Refused:

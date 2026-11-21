@@ -165,7 +165,8 @@ typedef enum {
     AMM_HS_ERR,
     AMM_HS_PAUSED,           /* liquidity paused (withdraw)                     */
     AMM_HS_NO_POSITION,      /* withdraw: not a stored position with units      */
-    AMM_HS_UNAVAILABLE       /* withdraw: the Ethereum tip cannot be read       */
+    AMM_HS_UNAVAILABLE,      /* withdraw: the Ethereum tip cannot be read       */
+    AMM_HS_POOL_ADDRESS      /* add: an address of the add is the pool's own    */
 } amm_hs_t;
 
 typedef struct {

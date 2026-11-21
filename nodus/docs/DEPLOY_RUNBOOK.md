@@ -2178,9 +2178,14 @@ forwards `/faucet/` to it); decide and record it as part of this step, not here.
 **6. Verify** (read-only): `curl -s http://127.0.0.1:<http_port>/amm/status` on the host answers JSON with `"swapsPaused":false`,
 `"stopped":false`, the `settings` (with `ethChainId` 11155111, `usdtContract` the test USDT, `liquidityMinNodus`), the two Foundation
 addresses and the Nodus chain id. Then the same through the site: `curl -s https://swap.nodusnetwork.io/amm/status` (route and
-forwarding verified end to end). Until the Foundation's first liquidity add has committed, `reserves` is `null` and every price
-question answers `{"approved":false,"reason":"unavailable"}` — by design (`amm_main.c:441`, givens item 91), not a fault. Do not
-send a real swap as a test.
+forwarding verified end to end). Until the pool is opened, `reserves` is `null` and every price question answers
+`{"approved":false,"reason":"unavailable"}` — by design, not a fault. Do not send a real swap as a test.
+
+**6a. Open the pool once** (operator 2026-11-21, BUGS.md AMM-01). The pool's own addresses never use the liquidity add (refused
+with `pool_address`). With the start money already at the two Foundation addresses: `systemctl stop nodus-amm`, then
+`sudo -u nodus-amm /usr/local/bin/nodus-amm --config /etc/nodus-amm.conf --open-pool`. It reads both balances, refuses when either is below
+`pool_start_usdt` / `pool_start_nodus`, books those amounts as the pool and the Foundation's position, prints the result and
+exits; nothing is sent. A second run is refused. Then `systemctl start nodus-amm` and check `reserves` in `/amm/status`.
 
 **7. Stop / rollback.** `systemctl stop nodus-amm` is always safe: every state is in the journal
 (`/var/lib/nodus-amm/journal.db`) and resumes at the next start (stored payouts are looked up and resent as the SAME bytes, never

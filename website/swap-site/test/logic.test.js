@@ -342,7 +342,7 @@ test('refusalText: every word of amm_http.h has plain words, "busy" included; an
   const words = ['paused', 'stopped', 'below_minimum', 'above_maximum', 'inflight_full', 'no_liquidity', 'cannot_pay',
     'unavailable', 'busy', 'bad_request', 'internal', 'bad_format', 'bad_chain', 'bad_address', 'bad_signature',
     'number_reused', 'unknown_number', 'amount_mismatch', 'number_used', 'open_approval', 'approval_expired', 'no_position',
-    'page_out_of_date'];
+    'pool_address', 'page_out_of_date'];
   for (const w of words) {
     const t = refusalText(w);
     assert.ok(t.length > 10, w);

@@ -198,6 +198,7 @@ static int be_add_accept(void *c, const amm_req_liq_eth_in_t *eth, const amm_req
     case AMM_ACC_USED:      return AMM_HS_USED;
     case AMM_ACC_EXPIRED:   return AMM_HS_EXPIRED;
     case AMM_ACC_DUP_TRANSFER: return AMM_HS_USED;
+    case AMM_ACC_POOL_ADDRESS: return AMM_HS_POOL_ADDRESS;
     default:                return AMM_HS_ERR;
     }
 }
@@ -337,11 +338,23 @@ int main(int argc, char **argv) {
         printf("%s\n", cr == 0 ? "OK" : "NOT OK");
         return cr == 0 ? 0 : 1;
     }
+    /* `--open-pool` with `--config <file>`: the pool's one-time opening (operator 2026-11-21, BUGS.md
+     * AMM-01): reads both balances of the pool's addresses, books pool_start_usdt and pool_start_nodus
+     * as the pool and the Foundation's position, prints the result and exits. No HTTP, no worker,
+     * nothing paid or sent. Exit 0 opened, 1 refused or failed. */
+    int open_pool = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--config") && i + 1 < argc) cfg_path = argv[++i];
-        else { fprintf(stderr, "usage: %s --config <file> | --check-journal <file>\n", argv[0]); return 2; }
+        else if (!strcmp(argv[i], "--open-pool")) open_pool = 1;
+        else {
+            fprintf(stderr, "usage: %s --config <file> [--open-pool] | --check-journal <file>\n", argv[0]);
+            return 2;
+        }
     }
-    if (!cfg_path) { fprintf(stderr, "usage: %s --config <file> | --check-journal <file>\n", argv[0]); return 2; }
+    if (!cfg_path) {
+        fprintf(stderr, "usage: %s --config <file> [--open-pool] | --check-journal <file>\n", argv[0]);
+        return 2;
+    }
     umask(077);
 
     amm_cfg_t cfg;
@@ -496,13 +509,41 @@ int main(int argc, char **argv) {
     eng = amm_engine_new(&ec);
     if (!eng) { QGP_LOG_ERROR(LOG_TAG, "the engine refused its configuration"); goto done; }
 
+    if (open_pool) {
+        uint64_t ub = 0, nb = 0;
+        const int orc = amm_engine_open_pool(eng, (uint64_t)cfg.rpc_timeout_ms, &ub, &nb);
+        switch (orc) {
+        case AMM_OPEN_OK:
+            printf("pool opened: %llu USDT raw, %llu NODUS raw (balances %llu, %llu); nothing was sent\n",
+                   (unsigned long long)cfg.pool_start_usdt, (unsigned long long)cfg.pool_start_nodus,
+                   (unsigned long long)ub, (unsigned long long)nb);
+            rc = 0;
+            break;
+        case AMM_OPEN_DONE_BEFORE:
+            printf("refused: the journal was opened before or already holds a pool or a position\n");
+            break;
+        case AMM_OPEN_UNAVAILABLE:
+            printf("refused: a balance of the pool's addresses cannot be read\n");
+            break;
+        case AMM_OPEN_SHORT:
+            printf("refused: the pool's addresses hold %llu USDT raw and %llu NODUS raw, the opening needs "
+                   "%llu and %llu\n", (unsigned long long)ub, (unsigned long long)nb,
+                   (unsigned long long)cfg.pool_start_usdt, (unsigned long long)cfg.pool_start_nodus);
+            break;
+        default:
+            printf("failed: the journal could not be written\n");
+            break;
+        }
+        goto done;
+    }
+
     amm_pool_t pool;
     int pg = amm_journal_pool_get(journal, &pool);
     if (pg < 0) goto done;
     if (pg == 1)
         QGP_LOG_WARN(LOG_TAG, "the journal holds no ledger: every price question answers "
-                     "unavailable until the Foundation's first liquidity add has committed "
-                     "(plan section 14, givens item 91)");
+                     "unavailable until the pool is opened once with --open-pool "
+                     "(the pool's own addresses never add, BUGS.md AMM-01)");
 
     app.eng = eng; app.cfg = &cfg; app.j = journal;
     memset(&hctx, 0, sizeof(hctx));

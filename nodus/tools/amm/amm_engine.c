@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "amm_eth_tx.h"
 #include "crypto/utils/qgp_log.h"
@@ -579,6 +580,18 @@ int amm_engine_accept_add(amm_engine_t *e, const amm_req_liq_add_t *r, uint32_t 
         return u == 0 ? AMM_ACC_EXPIRED : AMM_ACC_NO_NUMBER;
     }
     if (e->c.now_unix(e->c.now_ctx) > cur.expiry) return AMM_ACC_EXPIRED;
+    /* the pool's own addresses never add (operator 2026-11-21, BUGS.md AMM-01):
+     * their NODUS half is change to the node's address index and is never seen */
+    {
+        char pool_eth[41];
+        hex_to(e->cfg.foundation_eth, 20, pool_eth);
+        if (strcasecmp(r->ethereum_address, pool_eth) == 0 ||
+            strcasecmp(r->nodus_address, e->cfg.foundation_nodus) == 0) {
+            QGP_LOG_WARN(LOG_TAG, "add request number %llu refused: an address of the add is "
+                         "the pool's own address", (unsigned long long)r->request_number);
+            return AMM_ACC_POOL_ADDRESS;
+        }
+    }
     char tid[AMM_TID_MAX];
     snprintf(tid, sizeof(tid), "nodus:%s", r->transfer_id);
     amm_add_accept_t a;
@@ -606,6 +619,42 @@ int amm_engine_accept_add(amm_engine_t *e, const amm_req_liq_add_t *r, uint32_t 
     case AMM_J_DUP_TRANSFER: return AMM_ACC_DUP_TRANSFER;
     default:                 return AMM_ACC_ERR;
     }
+}
+
+/* ── 2b'. the pool's one-time opening ────────────────────────────────── */
+
+int amm_engine_open_pool(amm_engine_t *e, uint64_t deadline_ms, uint64_t *usdt_bal,
+                         uint64_t *nodus_bal) {
+    if (!e) return AMM_OPEN_ERR;
+    const uint64_t usdt = e->cfg.pool_start_usdt, nodus = e->cfg.pool_start_nodus;
+    uint64_t ub = 0, nb = 0;
+    if (read_usdt_balance(e, deadline_ms, &ub) != 0 ||
+        read_nodus_balance(e, deadline_ms, &nb) != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "pool opening: a balance of the pool's addresses cannot be read");
+        return AMM_OPEN_UNAVAILABLE;
+    }
+    if (usdt_bal) *usdt_bal = ub;
+    if (nodus_bal) *nodus_bal = nb;
+    if (ub < usdt || nb < nodus) {
+        QGP_LOG_ERROR(LOG_TAG, "pool opening refused: the pool's addresses hold %llu USDT raw and "
+                      "%llu NODUS raw, the opening needs %llu and %llu",
+                      (unsigned long long)ub, (unsigned long long)nb,
+                      (unsigned long long)usdt, (unsigned long long)nodus);
+        return AMM_OPEN_SHORT;
+    }
+    char eth[41];
+    hex_to(e->cfg.foundation_eth, 20, eth);
+    evm_u256 units;
+    int jr = amm_journal_pool_open(e->c.journal, usdt, nodus, eth, e->cfg.foundation_nodus, &units);
+    if (jr == AMM_J_ILLEGAL) {
+        QGP_LOG_ERROR(LOG_TAG, "pool opening refused: the journal was opened before or already "
+                      "holds a pool or a position");
+        return AMM_OPEN_DONE_BEFORE;
+    }
+    if (jr != AMM_J_OK) return AMM_OPEN_ERR;
+    QGP_LOG_INFO(LOG_TAG, "pool opened: %llu USDT raw and %llu NODUS raw booked to the Foundation's "
+                 "position; nothing was sent", (unsigned long long)usdt, (unsigned long long)nodus);
+    return AMM_OPEN_OK;
 }
 
 /* ── 2c. the liquidity withdraw ──────────────────────────────────────── */

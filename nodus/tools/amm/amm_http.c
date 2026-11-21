@@ -307,6 +307,7 @@ static const char *s_word(int rc) {
     case AMM_HS_PAUSED:     return "paused";
     case AMM_HS_NO_POSITION: return "no_position";
     case AMM_HS_UNAVAILABLE: return "unavailable";
+    case AMM_HS_POOL_ADDRESS: return "pool_address";
     default:                return "internal";
     }
 }

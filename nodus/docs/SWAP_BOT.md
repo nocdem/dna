@@ -223,9 +223,17 @@ WITHDRAW"): others add and withdraw without stake. An add carries at least
 `liquidity_min_nodus` (100,000 NODUS) with the USDT at the pool's ratio. Both
 halves must arrive and count (USDT after `liquidity_wait_eth_blocks` Ethereum
 blocks, NODUS after `liquidity_wait_nodus_blocks` Nodus blocks); then the add
-commits in one journal transaction. The Foundation's start pool enters through
-the first add: until an add has committed, every price question answers
-`unavailable` (`amm_main.c:441`, givens item 91). A withdrawal pays only to
+commits in one journal transaction. The pool's own addresses (`foundation_eth`,
+`foundation_nodus`) never add: such an add is refused with `pool_address`
+(operator 2026-11-21, BUGS.md AMM-01). Their NODUS half would go from the
+pool's address to itself, which the node's address index records as change, so
+the bot could never see it. The Foundation's start pool enters once through
+`nodus-amm --config <file> --open-pool`, run while the service is stopped: it
+reads both balances of the pool's addresses, refuses when either is below
+`pool_start_usdt` / `pool_start_nodus`, then books those amounts as the pool and
+the Foundation's position in one journal transaction. Nothing is sent. A second
+opening, or an opening on a journal that already holds a pool or a position, is
+refused. Until the pool is opened every price question answers `unavailable`. A withdrawal pays only to
 the stored address pair; a withdrawal where either side is nothing after its
 network fee is refused whole.
 

@@ -1154,6 +1154,20 @@ int amm_journal_add_link_nodus(amm_journal_t *j, int64_t seq, uint64_t height);
  *  0 / AMM_J_ILLEGAL / AMM_J_DUP_TRANSFER / AMM_J_RANGE (the units cannot be
  *  computed) / -1. */
 int amm_journal_add_commit(amm_journal_t *j, int64_t seq, evm_u256 *units_out);
+
+/** The pool's one-time opening (BUGS.md AMM-01 first part; operator 2026-11-21:
+ *  the pool's own addresses never use the liquidity add, the Foundation's start
+ *  money already at those addresses is booked once). In ONE transaction: when the
+ *  journal has never been opened (flag `pool_opened`), holds no pool row and no
+ *  position, the pool is set from `usdt` and `nodus` with the units of an empty
+ *  pool (the NODUS side, as amm_journal_add_commit), the position (eth_addr 40
+ *  lowercase hex, nodus_addr 128 hex) gets those units, and `pool_opened` is set
+ *  for ever. Nothing is paid or moved; the caller has checked that the real
+ *  balances cover the amounts. `units_out` may be NULL. 0 / AMM_J_ILLEGAL
+ *  (opened before, a pool row or a position exists: nothing written) /
+ *  AMM_J_RANGE / -1. */
+int amm_journal_pool_open(amm_journal_t *j, uint64_t usdt, uint64_t nodus,
+                          const char *eth_addr, const char *nodus_addr, evm_u256 *units_out);
 /** The add moves to expired (no deposit linked, state approved or signed).
  *  0 / AMM_J_ILLEGAL / -1. */
 int amm_journal_add_expire(amm_journal_t *j, int64_t seq);

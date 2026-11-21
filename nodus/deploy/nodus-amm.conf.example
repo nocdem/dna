@@ -151,8 +151,9 @@ held_keeps_room = REPLACE_WITH_0_OR_1
 # inflight_max_usdt = 500000000
 # swap_min_usdt = 1000000
 
-# Start pool ratio for the first liquidity add into an empty pool (givens item
-# 20): 3,000 USDT : 30,000,000 NODUS. The bot never writes it into the ledger.
+# Start pool (givens item 20): 3,000 USDT : 30,000,000 NODUS. The ratio of an add
+# into an empty pool, and the amounts `nodus-amm --open-pool` books once as the
+# pool and the Foundation's position (the pool's own addresses never add).
 # pool_start_usdt = 3000000000
 # pool_start_nodus = 3000000000000000
 
