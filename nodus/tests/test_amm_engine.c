@@ -4232,9 +4232,12 @@ static void e49_one_transfer_and_rehold(void) {
  * (foundation_eth, foundation_nodus) when both balances cover them (equal is
  * enough), refuses a second opening (also after a restart), and refuses on a
  * journal that already holds a pool. No compile flags, no environment; leaves
- * nothing (mkdtemp directories removed). It could pass falsely only if the
- * position lookup used other address text than the opening wrote: the check reads
- * it with the same 40 lowercase hex / foundation_nodus text the engine uses. */
+ * nothing (mkdtemp directories removed).
+ * FALSE PASS / GAPS: the balance mocks ignore the deadline, so the command's
+ * deadline (amm_main.c, compiled only) is not covered here; the HTTP word is
+ * covered in test_amm_http with a stubbed backend, not through be_add_accept; the
+ * `pool_opened` flag cannot be told apart from the pool-row guard because a pool
+ * row is never deleted, so "a second opening is refused" holds with either guard. */
 static void e50_pool_address_and_opening(void) {
     printf("E50 the pool's own addresses never add; the pool is opened once\n");
     amm_add_t row;
@@ -4256,8 +4259,18 @@ static void e50_pool_address_and_opening(void) {
     memcpy(lr.nodus_address, e.cfg.foundation_nodus, 128);
     CHECK(amm_engine_accept_add(e.eng, &lr, NULL) == AMM_ACC_POOL_ADDRESS,
           "the pool's Nodus address is refused");
-    CHECK(amm_journal_add_by_botreq(e.j, aa.request_number, &row) == 0 && !strcmp(row.state, "approved") &&
-          row.eth_addr[0] == '\0', "  nothing written: the add is still approved");
+    {
+        evm_u256 none;
+        char other_eth[41];
+        memset(other_eth, 'a', 40); other_eth[40] = '\0';
+        CHECK(amm_journal_add_by_botreq(e.j, aa.request_number, &row) == 0 && !strcmp(row.state, "approved") &&
+              row.eth_addr[0] == '\0' && row.nodus_addr[0] == '\0' && row.transfer_id[0] == '\0' &&
+              amm_journal_position_get(e.j, pool_eth, e.cfg.foundation_nodus, &none) == 1 &&
+              amm_journal_position_get(e.j, other_eth, e.cfg.foundation_nodus, &none) == 1 &&
+              pool_is(&e, 3000000000000000ULL, 3000000000ULL),
+              "  nothing written: the add is still approved, no address or transfer on it, "
+              "no position, the pool unchanged");
+    }
     lr = add_req(&aa, 'a', 'c', 'a');
     CHECK(amm_engine_accept_add(e.eng, &lr, NULL) == AMM_ACC_RECEIVED,
           "control: the same add from other addresses is received");
@@ -4295,7 +4308,7 @@ static void e50_pool_address_and_opening(void) {
           "both balances equal the start amounts: opened");
     uint64_t pu = 0, pos = 0;
     CHECK(pool_is(&e, SN, SU) && amm_journal_pool_get(e.j, &p) == 0 && amm_to_u64(&pu, &p.units) == 0 &&
-          pu > 0, "  the pool holds exactly the start amounts and has units");
+          pu == SN, "  the pool holds exactly the start amounts; units = the NODUS side (an empty pool's add)");
     CHECK(amm_journal_position_get(e.j, pool_eth, e.cfg.foundation_nodus, &units) == 0 &&
           amm_to_u64(&pos, &units) == 0 && pos == pu, "  the Foundation's position holds all the units");
     W.nodus_balance = 10 * SN; W.usdt_balance = 10 * SU;

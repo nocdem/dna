@@ -511,7 +511,10 @@ int main(int argc, char **argv) {
 
     if (open_pool) {
         uint64_t ub = 0, nb = 0;
-        const int orc = amm_engine_open_pool(eng, (uint64_t)cfg.rpc_timeout_ms, &ub, &nb);
+        /* an ABSOLUTE monotonic deadline (amm_node.h): one rpc_timeout_ms for each of the two
+         * balance reads, made one after the other */
+        const uint64_t dl = amm_now_ms() + 2 * (uint64_t)cfg.rpc_timeout_ms;
+        const int orc = amm_engine_open_pool(eng, dl, &ub, &nb);
         switch (orc) {
         case AMM_OPEN_OK:
             printf("pool opened: %llu USDT raw, %llu NODUS raw (balances %llu, %llu); nothing was sent\n",
