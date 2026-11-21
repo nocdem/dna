@@ -301,13 +301,27 @@ static nodus_tcp_conn_t *ipc_session_conn(ipc_backend_t *ib,
     return c;
 }
 
+/* Hand one answer to a client connection. A refused answer (the client's
+ * output is over the transport's ceiling, nodus_tcp.h out_ceiling_bytes, or
+ * the connection is already closing) is never lost quietly: it is logged and
+ * the client is condemned — the client's own transport closes it at the end
+ * of its next poll (nodus_tcp_request_close; closing it here would run
+ * on_disconnect inside this transport's callback, BUGS.md D-24). BUGS.md D-17. */
+static void ipc_send_client(nodus_tcp_conn_t *client, const uint8_t *buf,
+                            size_t len) {
+    if (nodus_tcp_send(client, buf, len) == 0) return;
+    QGP_LOG_WARN(LOG_TAG, "answer for client slot=%d refused by its "
+                 "transport (%zu bytes) — closing the client", client->slot, len);
+    nodus_tcp_request_close(client);
+}
+
 static void ipc_no_witness(nodus_tcp_conn_t *client, uint32_t txn_id) {
     uint8_t buf[256];
     size_t rlen = 0;
     if (nodus_t2_error(txn_id, NODUS_ERR_PROTOCOL_ERROR,
                        NODUS_CHAIN_NO_WITNESS_MSG,
                        buf, sizeof(buf), &rlen) == 0)
-        nodus_tcp_send(client, buf, rlen);
+        ipc_send_client(client, buf, rlen);
 }
 
 static void ipc_forward(ipc_backend_t *ib, nodus_tcp_conn_t *client,
@@ -369,7 +383,7 @@ static void ipc_on_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
     }
     if (cs >= 0 && ib->sess[cs].ipc == conn) {
         /* The witness's reply, to the client, unchanged. */
-        nodus_tcp_send(ib->sess[cs].client, payload, len);
+        ipc_send_client(ib->sess[cs].client, payload, len);
     }
 }
 

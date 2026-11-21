@@ -424,6 +424,59 @@ static bool conn_has_unsent(nodus_tcp_t *tcp, nodus_tcp_conn_t *conn) {
     return unsent;
 }
 
+/* ── Output limits (nodus_tcp_t.out_pause_bytes / out_ceiling_bytes) ─
+ *
+ * A peer that does not read its answers must not make the node hold more and
+ * more of them (BUGS.md D-17). Unsent = bytes in wbuf not yet written plus
+ * the pending FIFO. Two limits, both off (0) except on the client port:
+ *   pause   — at or above it the connection is not read and none of its
+ *             frames is dispatched (back-pressure: the kernel's receive
+ *             window closes and the peer stalls instead of the node);
+ *   ceiling — a frame that would pass it condemns the connection. Closing
+ *             is never done here: a send runs inside callbacks of both this
+ *             and other transports (BUGS.md D-24), so the connection is
+ *             only flagged and nodus_tcp_poll closes it when its batch ends.
+ * The unsent count is read without the write lock: the limits are armed on
+ * the client server transport only, which has none. */
+
+static size_t conn_unsent_bytes(const nodus_tcp_conn_t *conn) {
+    return (conn->wlen - conn->wpos) + conn->pending_bytes;
+}
+
+static bool conn_out_gated(const nodus_tcp_t *tcp, const nodus_tcp_conn_t *conn) {
+    return tcp->out_pause_bytes && conn_unsent_bytes(conn) >= tcp->out_pause_bytes;
+}
+
+static void conn_mark_overflow(nodus_tcp_t *tcp, nodus_tcp_conn_t *conn,
+                               const char *why) {
+    if (!tcp || conn->out_overflow || conn->close_pending) return;
+    conn->out_overflow = true;
+    tcp->out_overflow_count++;
+    QGP_LOG_WARN(LOG_TAG_TCP,
+                 "output blocked, connection will be closed (%s): peer=%s:%u "
+                 "slot=%d unsent=%zu",
+                 why, conn->ip, (unsigned)conn->port, conn->slot,
+                 conn_unsent_bytes(conn));
+}
+
+/* True when a frame of `add` wire bytes may not be queued: the connection is
+ * condemned, or it already holds unsent bytes and the frame would take it
+ * above the ceiling. Condemns it in the second case. */
+static bool conn_out_refuses(nodus_tcp_conn_t *conn, size_t add) {
+    nodus_tcp_t *tcp = conn->tcp_parent;
+    if (!tcp || !tcp->out_ceiling_bytes) return false;
+    if (conn->out_overflow) return true;
+    size_t unsent = conn_unsent_bytes(conn);
+    if (unsent == 0 || unsent + add <= tcp->out_ceiling_bytes) return false;
+    conn_mark_overflow(tcp, conn, "unsent bytes over the ceiling");
+    return true;
+}
+
+void nodus_tcp_request_close(nodus_tcp_conn_t *conn) {
+    if (!conn || !conn->tcp_parent) return;
+    conn_mark_overflow(conn->tcp_parent, conn, "closed by its owner");
+}
+
 void nodus_tcp_set_write_lock(nodus_tcp_t *tcp,
                               void (*fn)(void *ctx, bool lock), void *ctx) {
     if (!tcp) return;
@@ -471,6 +524,10 @@ static void conn_free(nodus_tcp_t *tcp, nodus_tcp_conn_t *conn) {
     tcp->decrypt_fail_total += conn->decrypt_skip_count;
 
     tcp->count--;
+    if (conn->out_overflow) {      /* condemned: no longer waiting to be closed */
+        conn->out_overflow = false;
+        tcp->out_overflow_count--;
+    }
     read_pending_del(tcp, conn);   /* read budget: never service a closed conn */
     pending_free_all(conn);   /* Phase 3: drop any queued frames */
 
@@ -663,6 +720,18 @@ static size_t session_sealed_size(size_t n) {
     return ((n + CMT_P2P_SC_DATA_MAX_SIZE - 1) / CMT_P2P_SC_DATA_MAX_SIZE) *
             CMT_P2P_SC_SEALED_FRAME_SIZE;
 }
+
+/* The client-port ceiling must admit PAUSE worth of unsent bytes plus one
+ * sealed frame of the largest payload (what conn_write_cap allows, with the
+ * WebSocket header). */
+_Static_assert(NODUS_CLIENT_OUT_CEILING_BYTES >=
+               NODUS_CLIENT_OUT_PAUSE_BYTES +
+               (((size_t)NODUS_MAX_FRAME_TCP + NODUS_FRAME_HEADER_SIZE + 4096 +
+                 CMT_P2P_SC_DATA_MAX_SIZE - 1) / CMT_P2P_SC_DATA_MAX_SIZE) *
+                   CMT_P2P_SC_SEALED_FRAME_SIZE + 10,
+               "the client output ceiling must cover the pause limit plus one maximal sealed frame");
+_Static_assert(NODUS_CLIENT_OUT_CEILING_BYTES < NODUS_PENDING_MAX_BYTES,
+               "the client output ceiling is below the per-connection pending cap it replaces");
 
 /* Largest server->client WebSocket frame header (RFC 6455 section 5.2:
  * 2 bytes + 8-byte extended length). A session connection on the WebSocket
@@ -865,6 +934,12 @@ static parse_rc_t try_parse_frames(nodus_tcp_t *tcp, nodus_tcp_conn_t *conn,
         /* Read budget: a complete, valid frame is waiting but this call
          * may take no more. It stays in rbuf for the next call. */
         if (budgeted && conn->read_frames_left <= 0)
+            return PARSE_MORE;
+        /* Output limit: the peer is not reading its answers. No further
+         * request is dispatched; handle_read parks the connection (it is not
+         * left on the read list) and handle_write resumes it. Unbudgeted
+         * (terminal) parses still run — there is no later call. */
+        if (budgeted && conn_out_gated(tcp, conn))
             return PARSE_MORE;
         conn->read_frames_left--;
 
@@ -1130,6 +1205,16 @@ static read_rc_t read_session(nodus_tcp_t *tcp, nodus_tcp_conn_t *conn) {
 static void handle_read(nodus_tcp_t *tcp, nodus_tcp_conn_t *conn) {
     if (conn->close_pending) return;   /* closed by a callback in this batch */
 
+    /* Output limit: the peer holds unread output at or above the pause
+     * limit. Read nothing, and leave the read list — a connection kept on it
+     * would make every poll wait 0 ms. handle_write puts it back when its
+     * output drains. */
+    if (conn_out_gated(tcp, conn)) {
+        conn->read_paused = true;
+        read_pending_del(tcp, conn);
+        return;
+    }
+
     /* Already serviced by this poll call, or its read is running further up
      * the stack (a callback polled again): queue it, never skip it — under
      * EPOLLET a skipped event would not be reported again. */
@@ -1155,6 +1240,12 @@ static void handle_read(nodus_tcp_t *tcp, nodus_tcp_conn_t *conn) {
     conn->read_active = false;
     if (rc == READ_CLOSED)
         return;                          /* conn_free already unlinked it */
+    if (rc == READ_MORE && conn_out_gated(tcp, conn)) {
+        /* a dispatch in this call left the output over the pause limit */
+        conn->read_paused = true;
+        read_pending_del(tcp, conn);
+        return;
+    }
     if (rc == READ_MORE)
         read_pending_add(tcp, conn);
     else
@@ -1265,13 +1356,19 @@ static bool handle_write_locked(nodus_tcp_t *tcp, nodus_tcp_conn_t *conn) {
         }
     }
 
+    /* Output limit: the peer read enough. Under EPOLLET the kernel reports no
+     * new edge for the bytes it already holds for us, so the connection goes
+     * back on the read list — that is what makes handle_read run again. */
+    if (conn->read_paused && !conn_out_gated(tcp, conn)) {
+        conn->read_paused = false;
+        read_pending_add(tcp, conn);
+    }
+
 #ifdef NODUS_TCP_EPOLL
     if (conn->wlen == 0 && conn->pending_head == NULL) {
         uint32_t ev = EPOLLIN | EPOLLRDHUP | (tcp->level_triggered ? 0 : EPOLLET);
         epoll_mod(tcp->epoll_fd, conn->fd, ev, conn);
     }
-#else
-    (void)tcp;
 #endif
     return true;
 }
@@ -2885,6 +2982,12 @@ static int send_session_locked(nodus_tcp_conn_t *conn, const uint8_t *payload,
     if (conn->is_ws) hdr = nodus_ws_frame_header_len(sealed_size);
 #endif
     size_t out_size = hdr + sealed_size;
+    /* Output limits: refused before anything is allocated or sealed, so no
+     * counter advances for a frame that is never written. */
+    if (conn_out_refuses(conn, out_size)) {
+        conn->send_full_count++;
+        return -1;
+    }
     if (conn->wpos) {
         memmove(conn->wbuf, conn->wbuf + conn->wpos, conn->wlen - conn->wpos);
         conn->wlen -= conn->wpos; conn->wpos = 0;
@@ -2954,6 +3057,10 @@ static int send_session_locked(nodus_tcp_conn_t *conn, const uint8_t *payload,
     if (io == NTCP_IO_PROGRESS || io == NTCP_IO_WOULDBLOCK) return 0;
     conn->send_error_count++; return -1;
 full:
+    /* On a transport with an output ceiling a frame that cannot be queued is
+     * never dropped quietly: the connection is condemned (D-17). */
+    if (conn->tcp_parent->out_ceiling_bytes)
+        conn_mark_overflow(conn->tcp_parent, conn, "frame could not be queued");
     if (conn->tcp_parent->on_pending_full) {
         conn->tcp_parent->on_pending_full(conn, payload, len, conn->tcp_parent->pending_full_ctx);
         conn->pending_hint_fallback_count++; return 0;
@@ -3056,6 +3163,14 @@ static int send_progress_locked(nodus_tcp_conn_t *conn,
 
     size_t frame_size = conn_wire_size(conn, send_len);
 
+    /* Output limits (the same rule as the session path): refused before it is
+     * queued; the connection is closed at the end of the poll. */
+    if (conn_out_refuses(conn, frame_size)) {
+        conn->send_full_count++;
+        free(enc_buf);
+        return -1;
+    }
+
     /* Compact: reclaim space from already-sent bytes before growing */
     if (conn->wpos > 0) {
         size_t remaining = conn->wlen - conn->wpos;
@@ -3123,7 +3238,11 @@ static int send_progress_locked(nodus_tcp_conn_t *conn,
             return 0;
         }
 
-        /* No callback — legacy drop with diagnostic log. */
+        /* No callback — legacy drop with diagnostic log. On a transport with
+         * an output ceiling the connection is condemned instead of left open
+         * without its answer (D-17). */
+        if (tcp && tcp->out_ceiling_bytes)
+            conn_mark_overflow(tcp, conn, "frame could not be queued");
         char head[33] = {0};
         size_t hlen = len < 16 ? len : 16;
         for (size_t i = 0; i < hlen; i++)
@@ -3528,9 +3647,28 @@ static int tcp_poll_io(nodus_tcp_t *tcp, int timeout_ms) {
 
 #endif /* _WIN32 / __EMSCRIPTEN__ / epoll */
 
+/* Close the connections condemned since the last call (conn->out_overflow:
+ * output over the ceiling, an unqueueable frame, nodus_tcp_request_close).
+ * Runs at the end of a poll, outside every send, so a callback that ran
+ * on_disconnect here cannot be a send's caller. */
+static void out_overflow_reap(nodus_tcp_t *tcp) {
+    for (int i = 0; tcp->out_overflow_count > 0 && i < NODUS_TCP_MAX_CONNS; i++) {
+        nodus_tcp_conn_t *c = tcp->pool[i];
+        if (!c || !c->out_overflow || c->close_pending) continue;
+        QGP_LOG_WARN(LOG_TAG_TCP, "closing blocked connection: peer=%s:%u slot=%d",
+                     c->ip, (unsigned)c->port, c->slot);
+        tcp->out_overflow_closed++;
+        nodus_tcp_disconnect(tcp, c);
+    }
+}
+
 int nodus_tcp_poll(nodus_tcp_t *tcp, int timeout_ms) {
     if (!tcp) return -1;
-    if (!tcp->session_mode) return tcp_poll_io(tcp, timeout_ms);
+    if (!tcp->session_mode) {
+        int prc = tcp_poll_io(tcp, timeout_ms);
+        out_overflow_reap(tcp);
+        return prc;
+    }
     /* Completion/deadline callbacks get the same deferred-close scope as
      * socket callbacks, including passes with no readiness events. */
     tcp->poll_depth++;
@@ -3538,6 +3676,7 @@ int nodus_tcp_poll(nodus_tcp_t *tcp, int timeout_ms) {
     timeout_ms = nodus_inter_session_poll_timeout(tcp->session_mode, timeout_ms);
     int rc = tcp_poll_io(tcp, timeout_ms);
     nodus_inter_session_poll(tcp->session_mode);
+    out_overflow_reap(tcp);
     tcp->poll_depth--;
     if (!tcp->poll_depth) conn_release_deferred(tcp);
     return rc;

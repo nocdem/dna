@@ -1327,6 +1327,35 @@ wait in between. Only these two transports are checked.
 `tests/test_tcp_read_budget.c` pins the budget, in-order delivery of the rest across
 later calls, and removal of a pending connection closed inside and outside a poll.
 
+**Output limits (client port 4001 and its WebSocket entry; BUGS.md D-17).** A peer that
+stops reading its answers must not make the node hold more of them, nor lose them
+silently (decision `2026-10-14-kurultay-20-summary.md` item 4: disconnect only for failed
+auth and persistently blocked output). Two opt-in fields of `nodus_tcp_t`, both 0 (off)
+except on `srv->tcp` (`nodus_server.c`): `out_pause_bytes` = `NODUS_CLIENT_OUT_PAUSE_BYTES`
+(1 MiB) and `out_ceiling_bytes` = `NODUS_CLIENT_OUT_CEILING_BYTES` (12 MiB, `nodus_types.h`,
+with the basis). Unsent = the write buffer not yet written + the pending queue. At or above
+the pause limit the connection is not read and no frame of it is dispatched
+(`try_parse_frames` stops, `handle_read` parks it OFF the read list — a listed connection
+would make every poll wait 0 ms); `handle_write` puts it back on the read list when its
+output drains (under `EPOLLET` no new edge comes for the bytes the kernel already holds).
+A frame that would take a connection that already holds unsent bytes above the ceiling —
+or that cannot be queued at all — is refused (`nodus_tcp_send` returns -1) and the
+connection is condemned (`out_overflow`); it is never closed inside the send, because
+sends run inside callbacks of this and of other transports (BUGS.md D-24). The end of
+`nodus_tcp_poll` closes it (`out_overflow_reap`, `on_disconnect` once).
+`nodus_tcp_request_close` condemns a connection from a place where a direct close is
+unsafe: the core's relay of a witness answer to a client (`ipc_send_client`,
+`nodus_chain_backend_ipc.c`) uses it when the client's transport refuses the answer, and
+logs it. Back-pressure is also what the existing 180 s idle sweep rides on: a paused
+connection is not read, so its `last_activity` stops and `idle_timeout_sweep` closes it
+once it has been silent that long even if the ceiling is never reached. The inter-node
+transport (4002, hint-table fallback `on_pending_full`), the IPC sockets and the client
+library set neither field and behave as before. The ceiling holds PAUSE + one maximal sealed
+frame (`NODUS_MAX_FRAME_TCP`, `_Static_assert` in `nodus_tcp.c`); a connection used to hold up
+to one such frame in `wbuf` plus `NODUS_PENDING_MAX_BYTES` (32 MiB) pending.
+`tests/test_tcp_out_limit.c` pins pause, resume, ceiling close, the limits-off control and
+`nodus_tcp_request_close` on the plain and the sealed-session transport.
+
 **Channel sessions** (TCP 4003) are managed separately by `nodus_channel_server_t`:
 - Client sessions (`nodus_ch_client_session_t`): auth state, channel subscriptions, rate limiting
 - Node sessions (`nodus_ch_node_session_t`): inter-node replication connections
@@ -6254,7 +6283,20 @@ per request, matches or not (`handlers.c:4578`); a reply that stops before `th` 
 `c` skips no match and repeats none. **One per-height work budget for every `evm_*` read**
 (red-team 1 F4; no clock): `NODUS_RT_EVM_SIM_GAS_PER_HEIGHT` = 2 × the per-tx cap = 60 000 000
 gas per committed tip height, reset when the tip moves (`runtime.h:598-604`; `evm_work_left` /
-`evm_work_charge`, `handlers.c:4600-4622`). Every request that passes the gate pays one row
+`evm_work_charge`, `handlers.c:4600-4622`). **Each session also has its own share**
+(`EVM_SESSION_GAS_PER_HEIGHT` = `NODUS_RT_EVM_TX_GAS_CAP` + 1 000 000 = 31 000 000, BUGS.md
+Z-37): a session is one client connection — the core opens one witness socket per client
+session — named at the witness by its transport slot and the accept serial the witness IPC
+listener stamps into `conn->user_data`. A request is charged to the total and to its session
+and refused `RATE_LIMITED` when either is too small, so one session that really consumes work
+leaves the others about 29 000 000 (a call asking `g` up to that is still served; the default
+`g` = 30 000 000 is refused until the next block) while the node total above still bounds
+all sessions together. The share is a chosen value: it must pay one default `evm_call` plus
+the gate's base gas (statically asserted), one full `evm_logs` page, and stay below the total.
+A reconnect or another key starts a fresh share, so several sessions can still use the whole
+total between them. A connection without a serial (none issued once the listener's counter is
+spent) is held to the total only. `test_v2_evm` section 16 runs the real handler over loopback
+connections. Every request that passes the gate pays one row
 (`EVM_RPC_BASE_GAS` = `NODUS_EVM_RPC_GAS_PER_ROW` = 2 100 gas — the cold storage read); bytes
 cost `NODUS_EVM_RPC_GAS_PER_BYTE` = 8 gas (the log data byte), statically asserted
 (`handlers.c:4579-4598`); `evm_code` / `evm_receipt` pay their rows and bytes BEFORE copying or

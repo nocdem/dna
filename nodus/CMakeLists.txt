@@ -1954,6 +1954,14 @@ add_executable(test_tcp_read_budget tests/test_tcp_read_budget.c)
 target_link_libraries(test_tcp_read_budget nodus dsa nodus)
 add_test(NAME test_tcp_read_budget COMMAND test_tcp_read_budget)
 
+# Client-port output limits (BUGS.md D-17): a peer that does not read its
+# answers is paused, then closed at the ceiling; plain and sealed-session
+# transports, limits-off controls, nodus_tcp_request_close. Kernel-chosen
+# loopback ports, no files, no fixed port. See its header.
+add_executable(test_tcp_out_limit tests/test_tcp_out_limit.c)
+target_link_libraries(test_tcp_out_limit nodus dsa kem nodus crypto pthread)
+add_test(NAME test_tcp_out_limit COMMAND test_tcp_out_limit)
+
 # Portable TCP listener (bandwidth role, Windows light node): listen on
 # 127.0.0.1:0 with the bound port read back, accept, one frame each way,
 # close; and the plain listener's per-IP limit (NODUS_MAX_CONNS_PER_IP)

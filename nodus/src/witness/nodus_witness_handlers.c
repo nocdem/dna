@@ -6166,7 +6166,12 @@ void nodus_witness_handle_cc_collect(nodus_witness_t *w,
  * CheckTx is inline too) — a request runs to completion before the loop
  * serves anything else, consensus messages included. ONE per-HEIGHT gas
  * budget (NODUS_RT_EVM_SIM_GAS_PER_HEIGHT) covers EVERY evm_* read: it
- * belongs to the committed tip height and resets when the tip moves.
+ * belongs to the committed tip height and resets when the tip moves. Inside
+ * it every session (client connection) has its own share
+ * (EVM_SESSION_GAS_PER_HEIGHT, the witness socket the core opened for it):
+ * a request is charged to both and refused when either has too little, so
+ * one session that really consumes work cannot use the whole budget and
+ * RATE_LIMIT every other session (BUGS.md Z-37).
  *   - every request that passes the gate pays EVM_RPC_BASE_GAS (one
  *     examined row) — a miss, an absent account, a refusal included;
  *   - evm_code pays its chunk rows and code bytes, evm_receipt its row
@@ -6224,28 +6229,105 @@ _Static_assert((uint64_t)EVM_LOGS_MAX_EXAMINED * NODUS_EVM_RPC_GAS_PER_ROW +
                NODUS_RT_EVM_SIM_GAS_PER_HEIGHT,
                "one full evm_logs page fits the per-height budget");
 
+/* The per-session share of the per-height budget (BUGS.md Z-37, decision
+ * 2026-10-14-kurultay-20-summary.md item 4 "per session"). A session is one
+ * client connection: the core opens one witness socket per client session
+ * (nodus_chain_backend_ipc.c), so the witness's own connection IS the
+ * session — slot plus the accept serial the IPC listener issues, never
+ * reused.
+ * Basis of the value: a fresh session must be able to pay one default
+ * evm_call (g = NODUS_RT_EVM_TX_GAS_CAP, charged up front) and the gate's
+ * EVM_RPC_BASE_GAS; 1 000 000 more allows about 476 further base-gas reads
+ * in the same height. The remainder of the total (about 29 M) is what one
+ * session leaves the others — below one default call, so a call asking for
+ * a smaller g is still served; the total bound is unchanged. */
+#define EVM_SESSION_GAS_PER_HEIGHT \
+    ((uint64_t)NODUS_RT_EVM_TX_GAS_CAP + 1000000u)
+
+_Static_assert(EVM_SESSION_GAS_PER_HEIGHT >=
+               (uint64_t)NODUS_RT_EVM_TX_GAS_CAP + EVM_RPC_BASE_GAS,
+               "a fresh session's share pays a default evm_call and the gate");
+_Static_assert(EVM_SESSION_GAS_PER_HEIGHT >=
+               (uint64_t)EVM_LOGS_MAX_EXAMINED * NODUS_EVM_RPC_GAS_PER_ROW +
+               (uint64_t)EVM_LOGS_REPLY_BUDGET * NODUS_EVM_RPC_GAS_PER_BYTE,
+               "a session's share holds one full evm_logs page");
+_Static_assert(EVM_SESSION_GAS_PER_HEIGHT < NODUS_RT_EVM_SIM_GAS_PER_HEIGHT,
+               "a share below the total, or one session could still take it all");
+
 /* The per-height work budget (WORK BOUND above): the committed tip height
- * it belongs to and the gas charged against it so far. File-static and
- * unlocked because the witness is single-threaded — every evm_* handler
- * runs on its one event loop. Node-local. */
+ * it belongs to and the gas charged against it so far, and one share per
+ * session. File-static and unlocked because the witness is single-threaded —
+ * every evm_* handler runs on its one event loop. Node-local: no block, vote
+ * or root reads any of it. */
 static uint64_t g_evm_work_tip = 0;
 static uint64_t g_evm_work_charged = 0;
 
-/* The budget left at `tip` (a new tip: a new budget). */
-static uint64_t evm_work_left(uint64_t tip) {
+/* A session's charge at one tip. Valid for (serial, tip) only: a new
+ * connection in the same slot, or a new tip, starts at 0. Indexed by the
+ * transport slot (< NODUS_TCP_MAX_CONNS). The identity is the serial the
+ * witness IPC listener stamps into conn->user_data at accept
+ * (nodus_witness_ipc.c, as the state-proof service names its asker,
+ * nodus_state_proof_conn_id_of); the transport's own generation stays 0 on
+ * that socket (it is not in session mode). */
+typedef struct {
+    uint64_t serial;    /* conn->user_data of the session; 0 = unused */
+    uint64_t tip;
+    uint64_t charged;
+} evm_session_work_t;
+static evm_session_work_t g_evm_sess[NODUS_TCP_MAX_CONNS];
+
+/* The session's entry at `tip`, reset when it belongs to another connection
+ * or another tip. NULL when the connection carries no identity (no
+ * connection, a slot outside the pool, no serial — the listener issues none
+ * once its counter is spent): then only the total applies. */
+static evm_session_work_t *evm_session(uint64_t tip,
+                                       const struct nodus_tcp_conn *conn) {
+    if (!conn || conn->slot < 0 || conn->slot >= NODUS_TCP_MAX_CONNS)
+        return NULL;
+    const uint64_t serial = (uint64_t)(uintptr_t)conn->user_data;
+    if (serial == 0) return NULL;
+    evm_session_work_t *s = &g_evm_sess[conn->slot];
+    if (s->serial != serial || s->tip != tip) {
+        s->serial = serial;
+        s->tip = tip;
+        s->charged = 0;
+    }
+    return s;
+}
+
+/* The budget left at `tip` (a new tip: a new budget) for this session: the
+ * smaller of the node's total left and the session's own share left. */
+static uint64_t evm_work_left(uint64_t tip, const struct nodus_tcp_conn *conn) {
     if (tip != g_evm_work_tip) {
         g_evm_work_tip = tip;
         g_evm_work_charged = 0;
     }
-    return NODUS_RT_EVM_SIM_GAS_PER_HEIGHT - g_evm_work_charged;
+    uint64_t left = NODUS_RT_EVM_SIM_GAS_PER_HEIGHT - g_evm_work_charged;
+    const evm_session_work_t *s = evm_session(tip, conn);
+    if (s) {
+        uint64_t mine = EVM_SESSION_GAS_PER_HEIGHT - s->charged;
+        if (mine < left) left = mine;
+    }
+    return left;
 }
 
-/* Charge `gas` at `tip`. @return 0 charged / 1 it does not fit (nothing
- * charged). */
-static int evm_work_charge(uint64_t tip, uint64_t gas) {
-    if (gas > evm_work_left(tip)) return 1;
+/* Charge `gas` at `tip` to the total and to the session. @return 0 charged /
+ * 1 it does not fit (nothing charged). */
+static int evm_work_charge(uint64_t tip, const struct nodus_tcp_conn *conn,
+                           uint64_t gas) {
+    if (gas > evm_work_left(tip, conn)) return 1;
     g_evm_work_charged += gas;
+    evm_session_work_t *s = evm_session(tip, conn);
+    if (s) s->charged += gas;
     return 0;
+}
+
+/* Give back `gas` charged earlier in the same request (same tip). */
+static void evm_work_refund(uint64_t tip, const struct nodus_tcp_conn *conn,
+                            uint64_t gas) {
+    g_evm_work_charged -= gas;
+    evm_session_work_t *s = evm_session(tip, conn);
+    if (s) s->charged -= gas;
 }
 
 /* The arguments every evm_* method may carry (§18 keys). Unknown keys are
@@ -6355,7 +6437,7 @@ static int evm_gate(nodus_witness_t *w, struct nodus_tcp_conn *conn,
                    "the EVM domain is not active on this chain");
         return -1;
     }
-    if (evm_work_charge(*tip, EVM_RPC_BASE_GAS) != 0) {
+    if (evm_work_charge(*tip, conn, EVM_RPC_BASE_GAS) != 0) {
         send_error(conn, txn_id, NODUS_ERR_RATE_LIMITED, EVM_SIM_BUDGET_MSG);
         return -1;
     }
@@ -6489,8 +6571,9 @@ static void handle_evm_code(nodus_witness_t *w, struct nodus_tcp_conn *conn,
          * (cs <= EVM_MAX_CODE_SIZE, evm_acct_row) */
         uint64_t rows = ((uint64_t)cs + NODUS_RT_EVM_CODE_CHUNK - 1) /
                         NODUS_RT_EVM_CODE_CHUNK;
-        if (evm_work_charge(tip, rows * NODUS_EVM_RPC_GAS_PER_ROW +
-                                 (uint64_t)cs * NODUS_EVM_RPC_GAS_PER_BYTE)
+        if (evm_work_charge(tip, conn,
+                            rows * NODUS_EVM_RPC_GAS_PER_ROW +
+                            (uint64_t)cs * NODUS_EVM_RPC_GAS_PER_BYTE)
             != 0) {
             send_error(conn, txn_id, NODUS_ERR_RATE_LIMITED,
                        EVM_SIM_BUDGET_MSG);
@@ -6651,13 +6734,14 @@ static void handle_evm_ticket(nodus_witness_t *w,
  * `tip` is the committed tip the request was gated at.
  * @return as nodus_rt_evm_simulate, or 1 when the budget refused it (it
  * did not run; *res untouched). */
-static int evm_sim_once(nodus_witness_t *w, const nodus_domain_runtime_t *ert,
+static int evm_sim_once(nodus_witness_t *w, const struct nodus_tcp_conn *conn,
+                        const nodus_domain_runtime_t *ert,
                         uint64_t tip, nodus_rt_evm_sim_req_t *rq,
                         uint64_t gas, nodus_rt_evm_sim_res_t *res) {
     /* gas <= NODUS_RT_EVM_TX_GAS_CAP (the caller's bound), charged <=
      * the budget: no overflow */
-    if (evm_work_charge(tip, gas) != 0) return 1;   /* up front: no pre-
-                                                     * emption           */
+    if (evm_work_charge(tip, conn, gas) != 0) return 1;   /* up front: no pre-
+                                                           * emption         */
     rq->gas_limit = gas;
     int rc = nodus_rt_evm_simulate(ert, (struct nodus_witness *)w, rq, res);
     /* keep the work it did, refund the rest:
@@ -6686,7 +6770,7 @@ static int evm_sim_once(nodus_witness_t *w, const nodus_domain_runtime_t *ert,
         used = gas;
     if (used == 0) used = NODUS_EVM_RPC_GAS_PER_ROW;
     if (used > gas) used = gas;
-    g_evm_work_charged -= gas - used;
+    evm_work_refund(tip, conn, gas - used);
     return rc;
 }
 
@@ -6762,7 +6846,7 @@ static void handle_evm_call(nodus_witness_t *w, struct nodus_tcp_conn *conn,
 
     nodus_rt_evm_sim_res_t at_g, best;
     memset(&best, 0, sizeof(best));
-    int rc = evm_sim_once(w, ert, tip, &rq, gas, &at_g);
+    int rc = evm_sim_once(w, conn, ert, tip, &rq, gas, &at_g);
     if (rc == 1) {
         send_error(conn, txn_id, NODUS_ERR_RATE_LIMITED, EVM_SIM_BUDGET_MSG);
         return;
@@ -6792,7 +6876,7 @@ static void handle_evm_call(nodus_witness_t *w, struct nodus_tcp_conn *conn,
         int probes = 0, fault = 0;
         if (first > 0 && first < gas) {
             nodus_rt_evm_sim_res_t r;
-            int prc = evm_sim_once(w, ert, tip, &rq, first, &r);
+            int prc = evm_sim_once(w, conn, ert, tip, &rq, first, &r);
             probes++;
             if (prc == 1) {
                 fault = 2;                  /* did not run: r untouched  */
@@ -6809,7 +6893,7 @@ static void handle_evm_call(nodus_witness_t *w, struct nodus_tcp_conn *conn,
                hi - lo > (hi / 64 > 1 ? hi / 64 : 1)) {
             uint64_t mid = lo + (hi - lo) / 2;
             nodus_rt_evm_sim_res_t r;
-            int prc = evm_sim_once(w, ert, tip, &rq, mid, &r);
+            int prc = evm_sim_once(w, conn, ert, tip, &rq, mid, &r);
             probes++;
             if (prc == 1) { fault = 2; break; }
             if (prc == 0 && r.executed && r.success) {
@@ -6940,8 +7024,8 @@ static void handle_evm_receipt(nodus_witness_t *w,
             item = (uint64_t)sqlite3_column_int64(st, 1);
             rc_len = (size_t)sqlite3_column_int64(st, 2);
             memcpy(dg, sqlite3_column_blob(st, 3), 64);
-            if (evm_work_charge(tip, (uint64_t)rc_len *
-                                     NODUS_EVM_RPC_GAS_PER_BYTE) != 0)
+            if (evm_work_charge(tip, conn, (uint64_t)rc_len *
+                                           NODUS_EVM_RPC_GAS_PER_BYTE) != 0)
                 over = 1;
             else
                 found = 1;
@@ -7075,7 +7159,7 @@ static void handle_evm_logs(nodus_witness_t *w, struct nodus_tcp_conn *conn,
      * (EVM_LOGS_MAX_EXAMINED rows + EVM_LOGS_REPLY_BUDGET bytes); below
      * a minimal page (one height seek, one receipt, one log, its data
      * read) nothing is scanned */
-    const uint64_t left = evm_work_left(tip);
+    const uint64_t left = evm_work_left(tip, conn);
     if (left < 4u * (uint64_t)NODUS_EVM_RPC_GAS_PER_ROW) {
         send_error(conn, txn_id, NODUS_ERR_RATE_LIMITED, EVM_SIM_BUDGET_MSG);
         return;
@@ -7096,7 +7180,7 @@ static void handle_evm_logs(nodus_witness_t *w, struct nodus_tcp_conn *conn,
     int src = nodus_witness_evm_logs_scan(w, &q, &pg);
     /* the work is charged whatever the outcome (gas <= left by the scan's
      * own bound) */
-    (void)evm_work_charge(tip, pg.gas <= left ? pg.gas : left);
+    (void)evm_work_charge(tip, conn, pg.gas <= left ? pg.gas : left);
     if (src != 0) {
         send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
                    "EVM log index unreadable");

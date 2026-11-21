@@ -265,8 +265,9 @@
  *    value to the engine is the code path (nodus_witness_v2_apply.c
  *    nodus_witness_v2_env_dry_run_ex, blk->timestamp).
  *  - The §18 RPC per-height simulation budget (nodus_witness_handlers.c
- *    evm_sim_once) is not reached here: it is a static of the handler
- *    file behind a TCP connection.
+ *    evm_sim_once) is reached only by section 16 (the per-session share,
+ *    BUGS.md Z-37, through the real handler over loopback connections);
+ *    sections 8 / 8c restate the handler and do not model the budget.
  *  - Section 7 drives the seam, not nodus_cmt_app_prepare_proposal: the
  *    pack's gas skip (nodus_witness_cmt_app.c app_prep_pack) is not
  *    exercised here.
@@ -356,6 +357,9 @@
 #include "witness/nodus_witness_domreg.h"
 #include "witness/nodus_witness_roots_v2.h"
 #include "witness/nodus_witness_v2_adapter.h"
+#include "witness/nodus_witness_handlers.h"     /* 16: the RPC handler    */
+#include "protocol/nodus_cbor.h"                /* 16: its request        */
+#include "transport/nodus_tcp.h"                /* 16: real connections   */
 #include "witness/nodus_witness_rt_native.h"    /* 11: the describer      */
 #include "witness/nodus_witness_addr_index.h"   /* 11: the address index  */
 #include "witness/nodus_witness_host.h"         /* 11: the index flag     */
@@ -5825,6 +5829,179 @@ static int test_mldsa_restart_twin(void) {
     return 0;
 }
 
+/* ══ 16. the RPC work budget is per session (BUGS.md Z-37) ════════════ */
+
+/*
+ * The real nodus_witness_handle_dnac, "evm_call", over real loopback
+ * connections (the handler answers through nodus_tcp_send, so it needs a
+ * live connection). Three connections = three sessions: the witness IPC
+ * listener stamps a distinct accept serial into conn->user_data of each
+ * socket the core opens for a client session (nodus_witness_ipc.c); the
+ * test's accept callback does the same, and that serial is the identity the
+ * budget keys on.
+ *
+ * The contract is a JUMPDEST / PUSH1 0 / JUMP loop: a call to it burns
+ * EVERY unit of gas it is given (OOG), so the work is real — a call that
+ * only asked for gas would be refunded (evm_sim_once keeps the engine's
+ * work, refunds the rest). Each call asks g = 10 000 000.
+ *
+ * What it proves (it fails on the single shared budget):
+ *   A. session 1 calls until the node refuses it (RATE_LIMITED, the budget
+ *      message). With one shared 60 M budget it gets FIVE calls (5 x
+ *      10 002 100 gas incl. the gate's base gas) — it has used the whole
+ *      node; with its own share (30 M + 1 M) it gets THREE.
+ *   B. session 2 then asks the same: it is SERVED (one shared budget would
+ *      refuse it — the Z-37 defect), at least once.
+ *   C. the node total still holds: sessions 1 and 2 together are served at
+ *      most 5 calls (6 x 10 M > 60 M), and session 3, fresh share, is then
+ *      refused because the node's budget is spent.
+ *   D. a new tip (one idle block) is a new budget: session 3 is served.
+ * Not covered: that the core opens one witness socket per client session
+ * (nodus_chain_backend_ipc.c ipc_session_conn, read, not run here); the
+ * serial the IPC listener really stamps (test_hf9_proof_service E2 runs the
+ * real listener); the other evm_* methods' charges (the same
+ * evm_work_charge / evm_work_left, section 8c's request shapes).
+ * How it can falsely pass: if the burner returned early the calls would
+ * cost little and A would never be refused — A's refusal is asserted, so
+ * that fails instead. A refused reply is recognised by the budget message
+ * text (EVM_SIM_BUDGET_MSG); any other error reply fails the test.
+ */
+static const uint8_t RT_BURN[] = { 0x5b, 0x60, 0x00, 0x56 };
+
+typedef struct {
+    nodus_tcp_t tcp;
+    unsigned    frames;
+    uint8_t     last[2048];
+    size_t      last_len;
+} budget_client_t;
+
+static nodus_tcp_t         g_bs_srv;
+static nodus_tcp_conn_t   *g_bs_conn[3];
+static unsigned            g_bs_accepted;
+static budget_client_t     g_bs_cli[3];
+
+static void bs_on_accept(nodus_tcp_conn_t *c, void *ctx) {
+    (void)ctx;
+    if (g_bs_accepted < 3) {
+        c->user_data = (void *)(uintptr_t)(1000u + g_bs_accepted + 1u);
+        g_bs_conn[g_bs_accepted] = c;
+    }
+    g_bs_accepted++;
+}
+
+static void bs_on_frame(nodus_tcp_conn_t *c, const uint8_t *p, size_t n,
+                        void *ctx) {
+    (void)c;
+    budget_client_t *b = ctx;
+    b->frames++;
+    b->last_len = n < sizeof(b->last) ? n : sizeof(b->last);
+    memcpy(b->last, p, b->last_len);
+}
+
+static int bs_has(const uint8_t *r, size_t n, const char *s) {
+    const size_t sl = strlen(s);
+    for (size_t i = 0; i + sl <= n; i++)
+        if (memcmp(r + i, s, sl) == 0) return 1;
+    return 0;
+}
+
+/* One evm_call of `gas` to `to` from session `k`: 1 served, 0 refused for
+ * the work budget, -1 anything else (the reply is printed). */
+static int bs_call(nodus_witness_t *w, int k, const uint8_t from[32],
+                   const uint8_t to[32], uint64_t gas) {
+    uint8_t req[256];
+    cbor_encoder_t enc;
+    cbor_encoder_init(&enc, req, sizeof(req));
+    cbor_encode_map(&enc, 4);
+    cbor_encode_cstr(&enc, "t");  cbor_encode_uint(&enc, 7);
+    cbor_encode_cstr(&enc, "y");  cbor_encode_cstr(&enc, "q");
+    cbor_encode_cstr(&enc, "q");  cbor_encode_cstr(&enc, "evm_call");
+    cbor_encode_cstr(&enc, "a");  cbor_encode_map(&enc, 4);
+    cbor_encode_cstr(&enc, "f");  cbor_encode_bstr(&enc, from, 32);
+    cbor_encode_cstr(&enc, "t");  cbor_encode_bstr(&enc, to, 32);
+    cbor_encode_cstr(&enc, "d");  cbor_encode_bstr(&enc, (const uint8_t *)"", 0);
+    cbor_encode_cstr(&enc, "g");  cbor_encode_uint(&enc, gas);
+    size_t rl = cbor_encoder_len(&enc);
+    if (rl == 0) return -1;
+    const unsigned before = g_bs_cli[k].frames;
+    nodus_witness_handle_dnac(w, g_bs_conn[k], req, rl, "evm_call", 7);
+    for (int i = 0; i < 5000 && g_bs_cli[k].frames == before; i++) {
+        nodus_tcp_poll(&g_bs_srv, 1);
+        for (int j = 0; j < 3; j++) nodus_tcp_poll(&g_bs_cli[j].tcp, 0);
+    }
+    if (g_bs_cli[k].frames == before) return -1;
+    const uint8_t *r = g_bs_cli[k].last;
+    const size_t n = g_bs_cli[k].last_len;
+    if (bs_has(r, n, "read budget")) return 0;
+    if (bs_has(r, n, "evm_call")) return 1;   /* the answer's own q field */
+    fprintf(stderr, "bs_call: session %d got an unexpected reply (%zu bytes): ",
+            k, n);
+    for (size_t i = 0; i < n; i++)
+        fprintf(stderr, "%c", (r[i] >= 32 && r[i] < 127) ? r[i] : '.');
+    fprintf(stderr, "\n");
+    return -1;
+}
+
+static int test_rpc_session_budget(void) {
+    fixture_t fx;
+    CHECK(fx_evm_ready(&fx, "rpcsess") == 0, "EVM chain"); OK();
+    uint8_t burn[32];
+    CHECK(deploy(&fx, 0, 0, RT_BURN, sizeof(RT_BURN), burn) == 0,
+          "deploy the burner"); OK();
+
+    CHECK(nodus_tcp_init(&g_bs_srv, -1) == 0, "server transport");
+    g_bs_srv.on_accept = bs_on_accept;
+    CHECK(nodus_tcp_listen(&g_bs_srv, "127.0.0.1", 0) == 0, "listen"); OK();
+    for (int k = 0; k < 3; k++) {
+        memset(&g_bs_cli[k], 0, sizeof(g_bs_cli[k]));
+        CHECK(nodus_tcp_init(&g_bs_cli[k].tcp, -1) == 0, "client transport");
+        g_bs_cli[k].tcp.on_frame = bs_on_frame;
+        g_bs_cli[k].tcp.cb_ctx = &g_bs_cli[k];
+        CHECK(nodus_tcp_connect(&g_bs_cli[k].tcp, "127.0.0.1",
+                                g_bs_srv.port) != NULL, "connect");
+    }
+    g_bs_accepted = 0;
+    for (int i = 0; i < 5000 && g_bs_accepted < 3; i++) {
+        nodus_tcp_poll(&g_bs_srv, 1);
+        for (int j = 0; j < 3; j++) nodus_tcp_poll(&g_bs_cli[j].tcp, 0);
+    }
+    CHECK(g_bs_accepted == 3 && g_bs_conn[0] && g_bs_conn[1] && g_bs_conn[2],
+          "three sessions accepted"); OK();
+    const uint64_t g = 10000000ull;
+    const uint8_t *from = sender_of(1);
+
+    /* A: session 1 until refused */
+    int a_ok = 0, rc;
+    while ((rc = bs_call(fx.w, 0, from, burn, g)) == 1 && a_ok < 10) a_ok++;
+    CHECK(rc == 0, "session 1 is refused once its work is spent"); OK();
+    CHECK(a_ok >= 1, "session 1 is served before that"); OK();
+    CHECK(a_ok <= 3, "session 1 gets its own share only (3 calls), not the "
+          "node's whole budget (5)"); OK();
+
+    /* B: session 2 is served although session 1 spent its share */
+    int b_ok = 0;
+    while ((rc = bs_call(fx.w, 1, from, burn, g)) == 1 && b_ok < 10) b_ok++;
+    CHECK(rc == 0 || rc == 1, "session 2 gets a budget answer");
+    CHECK(b_ok >= 1, "session 2 is served: one session cannot use up the "
+          "others' budget"); OK();
+
+    /* C: the node total still holds */
+    CHECK((uint64_t)(a_ok + b_ok) * g <= NODUS_RT_EVM_SIM_GAS_PER_HEIGHT,
+          "the two sessions together stay within the node's budget"); OK();
+    CHECK(bs_call(fx.w, 2, from, burn, g) == 0,
+          "a fresh session is refused once the node's budget is spent"); OK();
+
+    /* D: a new tip is a new budget */
+    CHECK(fx_to(&fx, fx.h + 1) == 0, "one idle block"); OK();
+    CHECK(bs_call(fx.w, 2, from, burn, g) == 1,
+          "after the next block the budget is new"); OK();
+
+    for (int k = 0; k < 3; k++) nodus_tcp_close(&g_bs_cli[k].tcp);
+    nodus_tcp_close(&g_bs_srv);
+    fx_close(&fx);
+    return 0;
+}
+
 int main(void) {
     if (E_LEN <= 64) {
         fprintf(stderr, "test_v2_evm: needs DNAC_EPOCH_LENGTH > 64 (this "
@@ -5858,6 +6035,7 @@ int main(void) {
     fails += test_mldsa_activation();
     fails += test_mldsa_vote_block_path();
     fails += test_mldsa_restart_twin();
+    fails += test_rpc_session_budget();
     if (fails) {
         fprintf(stderr, "test_v2_evm: %d section(s) FAILED (%d checks "
                 "passed)\n", fails, g_checks);

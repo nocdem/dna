@@ -2194,6 +2194,12 @@ int nodus_server_init_ex(nodus_server_t *srv, const nodus_server_config_t *confi
     srv->tcp.on_frame = on_tcp_frame;
     srv->tcp.on_disconnect = on_tcp_disconnect;
     srv->tcp.cb_ctx = srv;
+    /* Client port only (BUGS.md D-17, decision 2026-10-14-kurultay-20-summary.md
+     * item 4): a connection that does not read its answers is paused, then
+     * closed — never left open with answers dropped. The inter-node
+     * transport below keeps its hint-table fallback and sets neither. */
+    srv->tcp.out_pause_bytes   = NODUS_CLIENT_OUT_PAUSE_BYTES;
+    srv->tcp.out_ceiling_bytes = NODUS_CLIENT_OUT_CEILING_BYTES;
 
     /* Init UDP transport (own epoll — udp_poll uses non-blocking recvfrom) */
     if (nodus_udp_init(&srv->udp, -1) != 0)

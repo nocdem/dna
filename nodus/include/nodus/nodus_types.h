@@ -160,6 +160,25 @@ extern "C" {
 #define NODUS_PENDING_MAX_FRAMES   20                     /* per-conn frame queue cap */
 #define NODUS_PENDING_MAX_BYTES    (32ULL * 1024 * 1024)  /* per-conn bytes queue cap (32 MB) */
 #define NODUS_DRAIN_PER_CALL       10                     /* max pending frames promoted per handle_write */
+
+/* Client port (4001, 4001 WebSocket entry) output limits, set on that
+ * transport only (nodus_server.c; nodus_tcp_t.out_pause_bytes /
+ * out_ceiling_bytes, BUGS.md D-17, decision 2026-10-14-kurultay-20-summary.md
+ * item 4). Unsent = wbuf not yet written + pending queue.
+ *   PAUSE:   at 1 MiB unsent a connection is no longer read and none of its
+ *            requests is dispatched. 1 MiB is the largest dnac_v3_block
+ *            answer (the record); a client that reads normally is below it.
+ *   CEILING: past 12 MiB (a connection that already holds unsent bytes) the
+ *            frame is refused and the connection closed. Basis: once paused,
+ *            no request adds an answer, so what can still arrive is the
+ *            answer being built when the limit was crossed — at most one
+ *            frame of NODUS_MAX_FRAME_TCP (5 MiB, sealed about 5.4 MiB) — plus
+ *            pushes the client subscribed to; 1 + 5.4 MiB leaves the rest as
+ *            room for them. A connection used to hold up to 5 MiB + 32 MiB
+ *            (this file's NODUS_PENDING_MAX_BYTES). The _Static_assert in
+ *            nodus_tcp.c keeps the ceiling above PAUSE + one maximal frame. */
+#define NODUS_CLIENT_OUT_PAUSE_BYTES    ((size_t)1 * 1024 * 1024)
+#define NODUS_CLIENT_OUT_CEILING_BYTES  ((size_t)12 * 1024 * 1024)
 #define NODUS_HINT_OFFLINE_SKIP_SEC 3600   /* 1 hour — skip hinted handoff for long-offline peers */
 #define NODUS_REPLICATION_MIN      3      /* Min successful sends before skipping hinted handoff */
 

@@ -324,6 +324,17 @@ typedef struct nodus_tcp_conn {
      * cap on accept and clears it at auth success (nodus_server.c,
      * nodus_auth.c). */
     uint32_t               max_payload;
+
+    /* Output limits (nodus_tcp_t.out_pause_bytes / out_ceiling_bytes; both
+     * stay false on a transport that sets neither).
+     * read_paused: reads stopped because the unsent output reached
+     *   out_pause_bytes; handle_write resumes them when it drains.
+     * out_overflow: the connection is condemned — its output passed the
+     *   ceiling or a frame could not be queued, or the owner asked
+     *   (nodus_tcp_request_close). It takes no further send and is closed at
+     *   the end of the current nodus_tcp_poll, never inside the send path. */
+    bool                   read_paused;
+    bool                   out_overflow;
 } nodus_tcp_conn_t;
 
 /* ── Callbacks ───────────────────────────────────────────────────── */
@@ -451,6 +462,30 @@ typedef struct nodus_tcp {
      * on their loop; worker threads touch only self-contained job copies. */
     struct nodus_inter_session_module *session_mode;
     uint64_t                  conn_generation;
+
+    /* Output limits for a transport that serves clients (BUGS.md D-17;
+     * decision 2026-10-14-kurultay-20-summary.md item 4). 0 = off, which is
+     * every transport except the client port (nodus_server.c): the
+     * inter-node, IPC and client-library transports keep their behaviour.
+     * Set before listen; for an edge-triggered transport WITHOUT a write
+     * lock only (the unsent count is read without it, and a paused
+     * connection of a level-triggered one would be reported readable on
+     * every poll).
+     *   out_pause_bytes:   a connection holding at least this many unsent
+     *     bytes (wbuf + pending queue) is not read and no frame of it is
+     *     dispatched, so a peer that does not read its answers cannot make
+     *     the node build more of them. Reads resume when the output drains
+     *     below it.
+     *   out_ceiling_bytes: a frame that would take a connection's unsent
+     *     bytes above this (with some already unsent) is refused (send
+     *     returns -1) and the connection is closed at the end of the poll.
+     *     A frame arriving at an empty queue is always taken.
+     * out_overflow_count: connections condemned and not yet closed;
+     * out_overflow_closed: lifetime count of connections closed this way. */
+    size_t                    out_pause_bytes;
+    size_t                    out_ceiling_bytes;
+    int                       out_overflow_count;
+    uint64_t                  out_overflow_closed;
 } nodus_tcp_t;
 
 /**
@@ -674,6 +709,16 @@ bool nodus_tcp_read_pending(const nodus_tcp_t *tcp);
  * further work on it.
  */
 void nodus_tcp_disconnect(nodus_tcp_t *tcp, nodus_tcp_conn_t *conn);
+
+/**
+ * Condemn a connection from a place where nodus_tcp_disconnect is unsafe —
+ * inside the send path or in a callback of ANOTHER transport (the core's
+ * relay of a witness answer to a client, nodus_chain_backend_ipc.c). The
+ * connection takes no further send; the transport closes it, running
+ * on_disconnect once, at the end of its next nodus_tcp_poll. Idempotent;
+ * a closed or NULL connection is ignored.
+ */
+void nodus_tcp_request_close(nodus_tcp_conn_t *conn);
 
 /** D2.4 gate: cumulative post-established AEAD decrypt failures on this
  *  transport, surviving conn teardown (live conns + all freed ones). MUST be 0
