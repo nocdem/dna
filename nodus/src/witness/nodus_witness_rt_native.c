@@ -2199,9 +2199,10 @@ static int rtn_name_owner(const dna_env_view_t *env, uint16_t leg,
  *
  * NATIVE-ONLY (LABELED NARROWING): every change output must carry the
  * all-zero native token id. The legacy staking applies were token-BLIND
- * — apply_stake / apply_delegate / apply_undelegate all derive their
- * amounts through sum_native_dnac_in_out (nodus_witness_bft.c@17a89f929:1391,
- * 1548) and simply ignore any other token that rode along, so a custom
+ * — apply_delegate and apply_stake derive their amounts through
+ * sum_native_dnac_in_out (nodus_witness_bft.c@17a89f929:1389, 1549),
+ * apply_undelegate reads its amount from the appended bytes (:1831-1841)
+ * and none of them looks at any other token that rode along, so a custom
  * token could enter or leave a staking transaction unaccounted. The four
  * staking identities are native-only by construction; carrying a foreign
  * token here is fail-closed rather than silently unbalanced. (Inputs are
