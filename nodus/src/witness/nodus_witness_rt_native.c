@@ -1,7 +1,7 @@
 /**
  * @file nodus_witness_rt_native.c
  * @brief Ledger V2 — native authorization + the first PRODUCTION
- *        SYSTEM/DNA_CORE runtime vertical slices (INACTIVE).
+ *        SYSTEM/DNA_CORE runtime vertical slices.
  *
  * ═══ STATUS: LIVE ═══════════════════════════════════════════════════════
  * The compiled production runtime table binds these hooks
@@ -10,6 +10,11 @@
  * (nodus_witness_v2_apply.c:2704 `rt->exec`, in exec_one_env ←
  * nodus_witness_v2_apply_block ← nodus_witness_cmt_app.c:2731).
  * ════════════════════════════════════════════════════════════════════════
+ *
+ * LEGACY CITATIONS: nodus_witness_bft.c (the legacy apply lane) was deleted
+ * in e72d8cb5c. Every `nodus_witness_bft.c@17a89f929:<line>` below cites
+ * that file as it stood at commit 17a89f929 (read it with
+ * `git show 17a89f929:nodus/src/witness/nodus_witness_bft.c`).
  *
  * WHAT IS IMPLEMENTED (source-existing operations only — the burn season
  * added 3 and 4, O11 added 5-7, O12 S1 adds 8):
@@ -60,7 +65,7 @@
  *      explicit native destruction. The legacy lane has NO type-2
  *      branch anywhere — verify runs the SAME SPEND balance path
  *      (nodus_witness_verify.c:791-866) and apply the SAME
- *      update_utxo_set + route_tx_fee (nodus_witness_bft.c:752-921),
+ *      update_utxo_set + route_tx_fee (nodus_witness_bft.c@17a89f929:752-921),
  *      so a legacy "burn" IS a fee-shaped destruction into the ONE
  *      committed counter supply_tracking.total_burned. The V2 call
  *      splits the DECLARATION (explicit burn_amount, >= 1) from the
@@ -75,7 +80,7 @@
  *   4. DNA_CORE / DNA_CORERULE_TOKEN_CREATE (runtime_op 3, legacy
  *      tx 3): custom-token registration. Source semantics preserved:
  *      output[0] is the token genesis output and the registry commits
- *      exactly its (token_id, amount, fp) (nodus_witness_bft.c:
+ *      exactly its (token_id, amount, fp) (nodus_witness_bft.c@17a89f929:
  *      2243-2281); the creation fee must meet the governed floor —
  *      chain_config param 6 at the block's height, handed in by the
  *      engine as ctx->token_create_fee (final pre-testnet wipe W-C;
@@ -98,7 +103,8 @@
  *
  *   5. SYSTEM / DNA_SYSRULE_STAKE (runtime_op 1, legacy tx 4 — O11):
  *      validator registration. Source semantics preserved from
- *      apply_stake (nodus_witness_bft.c:1505-1620) with ONE narrowing:
+ *      apply_stake (nodus_witness_bft.c@17a89f929:1505-1620) with ONE
+ *      narrowing:
  *      the bond must EQUAL DNAC_SELF_STAKE_AMOUNT (the legacy floor
  *      :1568 was `>=`; final pre-testnet wipe W-B, decision
  *      2026-09-28-treasury-pools-and-exact-self-stake.md item 5), a new
@@ -158,7 +164,8 @@
  *   8. SYSTEM / DNA_SYSRULE_VALIDATOR_UPDATE (runtime_op 5, legacy tx 9
  *      — O12 S1): the validator's own commission change. Source
  *      semantics preserved from apply_validator_update
- *      (nodus_witness_bft.c:1934-2003): the row must exist and be in an
+ *      (nodus_witness_bft.c@17a89f929:1934-2003): the row must exist and
+ *      be in an
  *      updatable status (ACTIVE / ELIGIBLE / RETIRING — UNSTAKED and
  *      AUTO_RETIRED have frozen stake, :1970-1976); an INCREASE is
  *      DEFERRED one full epoch of delegator notice
@@ -1996,7 +2003,7 @@ typedef struct {
 
 /* Registry text rule: printable ASCII (0x20..0x7e) minus ':'. Grounded
  * two ways: the legacy carrier was the memo string "name:symbol:decimals"
- * parsed with strchr (nodus_witness_bft.c:2264-2272), so a ':' or NUL
+ * parsed with strchr (nodus_witness_bft.c@17a89f929:2264-2272), so a ':' or NUL
  * inside either field was UNREPRESENTABLE; and the token merkle-leaf
  * loader reads both columns via strlen (nodus_witness_roots_v2.c:96-98),
  * so an embedded NUL would silently truncate what the root commits.
@@ -2013,7 +2020,7 @@ static int rtn_tc_text_ok(const uint8_t *p, size_t n) {
  *   token_id[64] ‖ name_len u8 (1..32) ‖ name ‖ sym_len u8 (1..8) ‖ sym
  *   ‖ decimals u8 (0..18) ‖ transfer section (in 1..14, out 1..16)
  * output[0] IS the token genesis output — the legacy apply registers
- * exactly output[0]'s (token_id, amount, fp) (nodus_witness_bft.c:
+ * exactly output[0]'s (token_id, amount, fp) (nodus_witness_bft.c@17a89f929:
  * 2243-2281) — so its token_id must equal the declared new token, and
  * every OTHER output must be native change: a second output carrying
  * the new token would inflate the token's UTXO sum above the registered
@@ -2193,7 +2200,7 @@ static int rtn_name_owner(const dna_env_view_t *env, uint16_t leg,
  * NATIVE-ONLY (LABELED NARROWING): every change output must carry the
  * all-zero native token id. The legacy staking applies were token-BLIND
  * — apply_stake / apply_delegate / apply_undelegate all derive their
- * amounts through sum_native_dnac_in_out (nodus_witness_bft.c:1391,
+ * amounts through sum_native_dnac_in_out (nodus_witness_bft.c@17a89f929:1391,
  * 1548) and simply ignore any other token that rode along, so a custom
  * token could enter or leave a staking transaction unaccounted. The four
  * staking identities are native-only by construction; carrying a foreign
@@ -2936,7 +2943,7 @@ int nodus_rt_core_utxo_create_eff(dna_effect_in_t *eff, uint8_t *value,
  * reward pool (sel 3), and ONLY an explicit BURN's burn_amount is still
  * destroyed into total_burned (sel 2). Before P2 both went to the ONE
  * burned counter (the legacy route_tx_fee accounting,
- * nodus_witness_bft.c:731-733). @return 0 / -1 verdict / -2 fault. */
+ * nodus_witness_bft.c@17a89f929:731-733). @return 0 / -1 verdict / -2 fault. */
 static int rtn_supply_add_eff(dna_effect_in_t *eff, uint8_t supv[8],
                               const nodus_rt_read_res_t *r,
                               uint64_t delta, uint8_t sel) {
@@ -3132,7 +3139,7 @@ static int rtn_xfer_exec(const rtn_spend_call_t *c, uint64_t burn_amount,
  * token_create.c:98-123 — a non-native input is fail-closed here,
  * where the legacy verify summed it blindly); output[0] is the token
  * genesis output whose (token_id, amount, fp) the registry commits
- * (nodus_witness_bft.c:2243-2281: supply = output[0].amount,
+ * (nodus_witness_bft.c@17a89f929:2243-2281: supply = output[0].amount,
  * creator_fp = output[0].fp); the creation fee must meet the governed
  * floor ctx->token_create_fee (W-C: chain_config param 6 at the block's
  * height, engine-read; the legacy verify.c:776-789 checked BOTH
@@ -3457,7 +3464,7 @@ static int rtn_name_exec(const rtn_name_call_t *nc, const uint8_t *owner,
 
 /* The release UTXO's provenance constants — the SOURCE synthetic-UTXO
  * derivation of the legacy UNDELEGATE payout (emit_synthetic_utxo,
- * nodus_witness_bft.c:1720-1729 + the call site at :1873-1877): kind
+ * nodus_witness_bft.c@17a89f929:1720-1729 + the call site at :1873-1877): kind
  * byte 0x01 = "principal", output_index 100 = the high base that can
  * never collide with a wire output index (which start at 0 and are
  * bounded by RTN_SPEND_MAX_OUT). */
@@ -6806,7 +6813,7 @@ static int rtn_del_rec_ok(const uint8_t *v, const uint8_t *key);
 /**
  * DNA_SYSRULE_STAKE (O11) — validator registration.
  *
- * Source semantics preserved from apply_stake (nodus_witness_bft.c:
+ * Source semantics preserved from apply_stake (nodus_witness_bft.c@17a89f929:
  * 1505-1620): the bond is what the transaction actually locked and must
  * EQUAL DNAC_SELF_STAKE_AMOUNT — the legacy source's floor (:1568, `>=`)
  * NARROWED to an exact amount by the final pre-testnet wipe, W-B
@@ -7071,7 +7078,8 @@ static int rtn_stake_exec(const dna_env_view_t *env, uint16_t leg_index,
 /**
  * DNA_SYSRULE_DELEGATE (O11) — bond stake to a validator.
  *
- * Source semantics preserved from apply_delegate (nodus_witness_bft.c:
+ * Source semantics preserved from apply_delegate
+ * (nodus_witness_bft.c@17a89f929:
  * 1336-1495) with ONE removal: the legacy Rule S (self-delegation
  * refused by comparing the two pubkeys, :1356) is GONE — final
  * pre-testnet wipe, W-B (decision 2026-09-28-treasury-pools-and-exact-
@@ -7324,7 +7332,7 @@ static int rtn_delegate_exec(const dna_env_view_t *env, uint16_t leg_index,
 /**
  * DNA_SYSRULE_UNSTAKE (O11) — request retirement.
  *
- * Source semantics preserved from apply_unstake (nodus_witness_bft.c:
+ * Source semantics preserved from apply_unstake (nodus_witness_bft.c@17a89f929:
  * 1637-1694): the requester IS the validator; the row must exist and be
  * BONDED (ACTIVE or ELIGIBLE — a validator without a seat this epoch
  * must still be able to exit, :1661-1666); and exactly two columns
@@ -7412,7 +7420,8 @@ static int rtn_unstake_exec(const dna_env_view_t *env, uint16_t leg_index,
 /**
  * DNA_SYSRULE_UNDELEGATE (O11) — withdraw delegated principal.
  *
- * Source semantics preserved from apply_undelegate (nodus_witness_bft.c:
+ * Source semantics preserved from apply_undelegate
+ * (nodus_witness_bft.c@17a89f929:
  * 1820-1908): the delegation must exist and 0 < amount <= its amount
  * (:1851-1858) — and, tokenomics-v3 P3-5, a partial withdrawal must leave
  * 0 or >= DNAC_MIN_DELEGATION on the row (rtn_delegate_exec's header
@@ -7556,7 +7565,7 @@ _Static_assert((uint64_t)DNAC_EPOCH_LENGTH > 0,
  * commission.
  *
  * Source semantics preserved from apply_validator_update
- * (nodus_witness_bft.c:1934-2003):
+ * (nodus_witness_bft.c@17a89f929:1934-2003):
  *   - the row must EXIST (:1959-1965 — a missing validator is a
  *     deterministic reject, never a create);
  *   - and be UPDATABLE: ACTIVE / ELIGIBLE / RETIRING (:1966-1976).
