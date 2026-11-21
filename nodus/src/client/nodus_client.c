@@ -9034,7 +9034,10 @@ static int ch_conn_do_auth(nodus_ch_conn_t *ch) {
         return -1;
     }
 
-    /* Step 2: Sign nonce and send AUTH (C2: domain-tagged, channel client always outbound) */
+    /* Step 2: sign the nonce and send AUTH (the channel client is always
+     * the outbound side). Purpose AUTH_CHALLENGE (0x01) is not in the
+     * strict set (nodus_sign_purpose_is_strict), so nodus_sign_tagged
+     * signs the raw nonce WITHOUT the NDS1 domain tag. */
     nodus_sig_t sig;
     nodus_sign_auth_challenge(&sig, resp->nonce, &ch->identity.sk);
     ch_conn_free_pending(ch, req);

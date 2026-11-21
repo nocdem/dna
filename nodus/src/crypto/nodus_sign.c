@@ -182,11 +182,12 @@ int nodus_sign_tagged(nodus_sig_t *sig_out,
 
     /* COMPAT (NON-STRICT PURPOSES ONLY): sign raw (no NDS1 domain tag) so
      * pre-11467980 clients (e.g. shipped Flutter libdna) can verify
-     * server-produced signatures. The paired nodus_verify_tagged() still
-     * prefers tagged verify and only falls back to raw, so client→server
-     * sigs from new clients continue to use the stronger domain-tagged
-     * path. Net effect: symmetric compat with old clients at the cost of
-     * reopening C2 cross-domain reuse for signatures THIS node emits.
+     * server-produced signatures. This branch is the only signer for a
+     * non-strict purpose, so EVERY signature made here — node or client,
+     * new or old build — is raw. The paired nodus_verify_tagged() tries
+     * the tagged preimage first and then falls back to raw. Net effect:
+     * compat with old clients at the cost of C2 cross-domain reuse for
+     * every non-strict purpose.
      * REMOVE this bypass once all deployed clients ship commit 11467980
      * or later. */
     size_t siglen = 0;
@@ -241,12 +242,14 @@ int nodus_verify_tagged(const nodus_sig_t *sig,
     if (nodus_sign_purpose_is_strict(purpose)) return -1;
 
     /* Compat fallback (NON-STRICT PURPOSES ONLY) — accept raw
-     * (pre-11467980) client signatures. The domain separation closes C2
-     * (cross-domain sig reuse) for new clients; this bridge lets
-     * Flutter/mobile builds still shipped with the old libdna connect until
-     * they update. Keep gated by the auth_initiated_by_us rule (H8 oracle
-     * stays closed either way). REMOVE once all deployed clients ship
-     * commit 11467980 or later. */
+     * signatures. nodus_sign_tagged() signs every non-strict purpose raw
+     * (new and old builds alike), so this fallback is the path those
+     * signatures normally verify on, and C2 (cross-domain sig reuse)
+     * stays open for non-strict purposes; it was also the bridge for
+     * Flutter/mobile builds still shipped with the old libdna. Keep gated
+     * by the auth_initiated_by_us rule (H8 oracle stays closed either
+     * way). Remove it only after nodus_sign_tagged() signs these purposes
+     * tagged and every deployed signer runs such a build. */
     return qgp_dsa87_verify(sig->bytes, NODUS_SIG_BYTES, data, data_len, pk->bytes);
 }
 

@@ -202,7 +202,8 @@ static void handle_client_auth(nodus_channel_server_t *cs,
         return;
     }
 
-    /* Verify signature over nonce (C2: domain-tagged AUTH_CHALLENGE) */
+    /* Verify signature over nonce (purpose AUTH_CHALLENGE, not strict:
+     * nodus_verify_tagged accepts the NDS1-tagged form or the raw form) */
     if (nodus_verify_auth_challenge(&msg->sig, sess->nonce,
                                      &sess->client_pk) != 0) {
         size_t len = 0;
@@ -271,7 +272,8 @@ static void handle_node_auth(nodus_channel_server_t *cs,
         return;
     }
 
-    /* Verify signature over nonce (C2: domain-tagged AUTH_CHALLENGE) */
+    /* Verify signature over nonce (purpose AUTH_CHALLENGE, not strict:
+     * nodus_verify_tagged accepts the NDS1-tagged form or the raw form) */
     if (nodus_verify_auth_challenge(&msg->sig, sess->nonce,
                                      &sess->node_pk) != 0) {
         size_t len = 0;
