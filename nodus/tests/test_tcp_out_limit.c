@@ -37,6 +37,13 @@
  *   3. nodus_tcp_request_close: condemns a healthy connection from outside
  *      the poll; it is closed by the next nodus_tcp_poll, on_disconnect runs
  *      once, a repeat call and a call on the closed connection are no-ops.
+ *   3b. A condemned connection refuses sends whatever the ceiling, on a
+ *      transport with the limits OFF too. 3 also calls request_close on a
+ *      REAL connection already closed inside the poll: a no-op.
+ *   3c. The pre-open session queue (a session connection whose handshake never
+ *      completes, NODUS_TCP_PENDING_MAX 5 MiB): the 6th 1 MB frame fails; on an
+ *      armed transport that condemns the connection and the next poll closes
+ *      it, on an unarmed one it stays open as before.
  *   4. A peer that reads normally is neither paused nor closed: 40 answers of
  *      100 KiB to a reading peer all arrive, out_overflow_closed stays 0.
  *   5. The production constants: PAUSE 1 MiB, CEILING 12 MiB, both below the
@@ -95,6 +102,7 @@ typedef struct {
     nodus_tcp_conn_t *conn;
     unsigned accepts, connects, authenticated, closed, frames, refused_answers;
     size_t answer_len;                   /* != 0: answer every frame with this many bytes */
+    bool close_in_frame;                 /* on a frame: disconnect, then request_close the closed conn */
 } ep_t;
 
 static void on_accept(nodus_tcp_conn_t *c, void *ctx) { ep_t *e = ctx; e->conn = c; e->accepts++; progress++; }
@@ -110,6 +118,14 @@ static void on_authed(nodus_tcp_conn_t *c, const nodus_pubkey_t *pk, void *ctx) 
 static void on_frame(nodus_tcp_conn_t *c, const uint8_t *p, size_t n, void *ctx) {
     ep_t *e = ctx; (void)p; (void)n;
     e->frames++; progress++;
+    if (e->close_in_frame) {
+        /* the memory of a connection closed inside a poll lives until the
+         * poll returns, so a request_close on it is legal — and must be a
+         * no-op (not condemn, not count) */
+        nodus_tcp_disconnect(&e->tcp, c);
+        nodus_tcp_request_close(c);
+        return;
+    }
     if (e->answer_len) {
         uint8_t *a = calloc(1, e->answer_len); CHECK(a);
         if (nodus_tcp_send(c, a, e->answer_len) != 0) e->refused_answers++;
@@ -299,9 +315,72 @@ static void request_close(bool session) {
     CHECK(srv.tcp.out_overflow_count == 1 && srv.closed == 0);
     CHECK(nodus_tcp_poll(&srv.tcp, 0) >= 0);
     CHECK(srv.closed == 1 && srv.conn == NULL && srv.tcp.out_overflow_count == 0);
-    nodus_tcp_request_close(NULL);                    /* no-ops */
+    nodus_tcp_request_close(NULL);                    /* no-op */
     CHECK(nodus_tcp_poll(&srv.tcp, 0) >= 0);
     CHECK(srv.closed == 1);
+    ep_free(&srv); ep_free(&cli);
+
+    /* a REAL closed connection: disconnected inside a poll (its memory is
+     * still ours until the poll returns), then request_close on it */
+    open_pair(session, TEST_PAUSE, BIG_CEIL, &srv, &cli);
+    srv.close_in_frame = true;
+    client_requests(&cli, 1);
+    WAIT_WHILE(srv.closed == 0) step(&srv, &cli);
+    CHECK(srv.closed == 1 && srv.frames == 1);
+    CHECK(srv.tcp.out_overflow_count == 0 && srv.tcp.out_overflow_closed == 0);
+    CHECK(nodus_tcp_poll(&srv.tcp, 0) >= 0);
+    CHECK(srv.closed == 1);                           /* on_disconnect ran once */
+    ep_free(&srv); ep_free(&cli);
+}
+
+/* 3b: a condemned connection refuses sends whatever the ceiling — also on a
+ * transport with the limits OFF (nodus_tcp.h: request_close "takes no
+ * further send"). */
+static void request_close_unarmed(bool session) {
+    ep_t srv, cli;
+    open_pair(session, 0, 0, &srv, &cli);
+    nodus_tcp_conn_t *c = srv.conn;
+    uint8_t one = 0;
+    CHECK(nodus_tcp_send(c, &one, 1) == 0);           /* before: accepted */
+    nodus_tcp_request_close(c);
+    CHECK(nodus_tcp_send(c, &one, 1) != 0);           /* after: refused */
+    CHECK(srv.closed == 0 && srv.tcp.out_overflow_count == 1);
+    CHECK(nodus_tcp_poll(&srv.tcp, 0) >= 0);
+    CHECK(srv.closed == 1 && srv.tcp.out_overflow_count == 0);
+    ep_free(&srv); ep_free(&cli);
+}
+
+/* 3c: the pre-open queue. A session connection whose handshake never
+ * completes holds its frames in the pre-open queue (NODUS_TCP_PENDING_MAX,
+ * 5 MiB); a frame it cannot take condemns the connection on an ARMED
+ * transport and leaves it open on an unarmed one (the old behaviour). The
+ * peer is a plain dialer that never speaks, so the gate never opens. */
+static void preopen_queue(bool armed) {
+    ep_t srv, cli;
+    ep_init(&srv, true, &ids[1], false);
+    ep_init(&cli, false, NULL, false);
+    if (armed) { srv.tcp.out_pause_bytes = TEST_PAUSE; srv.tcp.out_ceiling_bytes = TEST_CEIL; }
+    CHECK(nodus_tcp_listen(&srv.tcp, "127.0.0.1", 0) == 0);
+    cli.conn = nodus_tcp_connect(&cli.tcp, "127.0.0.1", srv.tcp.port);
+    CHECK(cli.conn != NULL);
+    WAIT_WHILE(!srv.accepts || !cli.connects) step(&srv, &cli);
+    CHECK(srv.accepts == 1 && srv.conn != NULL);
+    nodus_tcp_conn_t *c = srv.conn;
+    CHECK(!nodus_inter_session_is_open(c));
+    uint8_t *f = calloc(1, 1000000); CHECK(f);
+    unsigned ok = 0;
+    while (ok < 20 && nodus_tcp_send(c, f, 1000000) == 0) ok++;
+    free(f);
+    CHECK(ok == 5);                                   /* 5 x 1 000 007 fit 5 MiB, the 6th does not */
+    if (armed) {
+        CHECK(c->out_overflow && srv.tcp.out_overflow_count == 1 && srv.closed == 0);
+        CHECK(nodus_tcp_poll(&srv.tcp, 0) >= 0);
+        CHECK(srv.closed == 1 && srv.tcp.out_overflow_closed == 1);
+    } else {
+        CHECK(!c->out_overflow && srv.tcp.out_overflow_count == 0);
+        CHECK(nodus_tcp_poll(&srv.tcp, 0) >= 0);
+        CHECK(srv.closed == 0 && srv.conn == c);      /* left open: unchanged */
+    }
     ep_free(&srv); ep_free(&cli);
 }
 
@@ -336,8 +415,11 @@ int main(void) {
         backpressure(session);
         backpressure_off(session);
         request_close(session);
+        request_close_unarmed(session);
         reader_untouched(session);
     }
+    preopen_queue(true);
+    preopen_queue(false);
     /* 5: the production constants */
     CHECK(NODUS_CLIENT_OUT_PAUSE_BYTES == (size_t)1 * 1024 * 1024);
     CHECK(NODUS_CLIENT_OUT_CEILING_BYTES == (size_t)12 * 1024 * 1024);

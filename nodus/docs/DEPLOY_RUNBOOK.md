@@ -89,7 +89,13 @@ this layout since 2026-10-09 (nodus 0.25.8; EU-5 since 2026-10-03, the other six
 one at a time with the steps below; operator "evet", 2026-10-08).** `nodus.service` is
 disabled on every live node: an update stops the three units together, installs the
 five binaries and starts the three together (the DECIDED restart rule below) — a
-`systemctl restart nodus` on such a host would start the COMBINED server instead. The two
+`systemctl restart nodus` on such a host would start the COMBINED server instead.
+**Upgrade `nodus-core` and `nodus-witness` together (BUGS.md Z-37):** the core's
+`ipc_hello` carries the client address in a fourth map entry (`"ip"`), and a witness
+older than that change refuses the hello (its parser accepts at most three entries), so a
+new core against an old witness gets no answers for client sessions. The restart rule
+above (all three units, same release) already guarantees it; never leave one of the two
+on the old binary. The new witness accepts a hello without `"ip"`. The two
 OPEN items at the end of this section stayed open; the operator chose to switch with them
 open. The rollback to the combined unit stays available per host.
 

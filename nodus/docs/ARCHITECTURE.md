@@ -1333,13 +1333,18 @@ silently (decision `2026-10-14-kurultay-20-summary.md` item 4: disconnect only f
 auth and persistently blocked output). Two opt-in fields of `nodus_tcp_t`, both 0 (off)
 except on `srv->tcp` (`nodus_server.c`): `out_pause_bytes` = `NODUS_CLIENT_OUT_PAUSE_BYTES`
 (1 MiB) and `out_ceiling_bytes` = `NODUS_CLIENT_OUT_CEILING_BYTES` (12 MiB, `nodus_types.h`,
-with the basis). Unsent = the write buffer not yet written + the pending queue. At or above
+with the basis). Unsent = the write buffer not yet written + the pending queue. A single
+answer can exceed the pause limit (a DHT value up to `NODUS_MAX_VALUE_SIZE` = 4 MiB goes out
+whole, frame at most `NODUS_MAX_FRAME_TCP` = 5 MiB); it is still accepted at an empty queue
+and the connection then waits, paused, until it drains below 1 MiB — requests are served one
+at a time, not refused. At or above
 the pause limit the connection is not read and no frame of it is dispatched
 (`try_parse_frames` stops, `handle_read` parks it OFF the read list — a listed connection
 would make every poll wait 0 ms); `handle_write` puts it back on the read list when its
 output drains (under `EPOLLET` no new edge comes for the bytes the kernel already holds).
 A frame that would take a connection that already holds unsent bytes above the ceiling —
-or that cannot be queued at all — is refused (`nodus_tcp_send` returns -1) and the
+or that cannot be queued at all, including by the pre-open session queue
+(`pending_queue_append`) — is refused (`nodus_tcp_send` returns -1) and the
 connection is condemned (`out_overflow`); it is never closed inside the send, because
 sends run inside callbacks of this and of other transports (BUGS.md D-24). The end of
 `nodus_tcp_poll` closes it (`out_overflow_reap`, `on_disconnect` once).

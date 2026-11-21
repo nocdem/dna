@@ -359,6 +359,7 @@
 #include "witness/nodus_witness_v2_adapter.h"
 #include "witness/nodus_witness_handlers.h"     /* 16: the RPC handler    */
 #include "protocol/nodus_cbor.h"                /* 16: its request        */
+#include "protocol/nodus_tier2.h"               /* 16: its decoded reply  */
 #include "transport/nodus_tcp.h"                /* 16: real connections   */
 #include "witness/nodus_witness_rt_native.h"    /* 11: the describer      */
 #include "witness/nodus_witness_addr_index.h"   /* 11: the address index  */
@@ -5948,8 +5949,21 @@ static int bs_call(nodus_witness_t *w, int k, const uint8_t from[32],
     if (g_bs_cli[k].frames == before) return -1;
     const uint8_t *r = g_bs_cli[k].last;
     const size_t n = g_bs_cli[k].last_len;
-    if (bs_has(r, n, "read budget")) return 0;
-    if (bs_has(r, n, "evm_call")) return 1;   /* the answer's own q field */
+    /* the reply, decoded: type 'r' with q "evm_call" = served; type 'e' with
+     * code RATE_LIMITED and the budget message = refused for the budget */
+    nodus_tier2_msg_t m;
+    memset(&m, 0, sizeof(m));
+    int cls = -1;
+    if (nodus_t2_decode(r, n, &m) == 0 && m.txn_id == 7) {
+        if (m.type == 'r' && strcmp(m.method, "evm_call") == 0)
+            cls = 1;
+        else if (m.type == 'e' && m.error_code == NODUS_ERR_RATE_LIMITED &&
+                 bs_has((const uint8_t *)m.error_msg,
+                        strlen(m.error_msg), "read budget"))
+            cls = 0;
+    }
+    nodus_t2_msg_free(&m);
+    if (cls >= 0) return cls;
     fprintf(stderr, "bs_call: session %d got an unexpected reply (%zu bytes): ",
             k, n);
     for (size_t i = 0; i < n; i++)
@@ -5991,9 +6005,11 @@ static int test_rpc_session_budget(void) {
     int a_ok = 0, rc;
     while ((rc = bs_call(fx.w, 0, from, burn, g)) == 1 && a_ok < 10) a_ok++;
     CHECK(rc == 0, "the address is refused once its work is spent"); OK();
-    CHECK(a_ok >= 1, "it is served before that"); OK();
-    CHECK(a_ok <= 3, "one address gets its own share only (3 calls), not "
-          "the node's whole budget (5)"); OK();
+    /* each served call costs g + the gate's NODUS_EVM_RPC_GAS_PER_ROW (the
+     * burner uses all its gas): 3 x 10 002 100 = 30 006 300 fit the 31 M
+     * share, a 4th (40 008 400) does not; a shared 60 M budget gives 5 */
+    CHECK(a_ok == 3, "one address gets exactly its own share (3 calls), not "
+          "the node's whole budget (5), not less"); OK();
 
     /* A2: a second session from the SAME address shares that budget: opening
      * sessions does not multiply it */
@@ -6003,13 +6019,19 @@ static int test_rpc_session_budget(void) {
     /* B: another address is served although the first spent its share */
     int b_ok = 0;
     while ((rc = bs_call(fx.w, 2, from, burn, g)) == 1 && b_ok < 10) b_ok++;
-    CHECK(rc == 0 || rc == 1, "address 2 gets a budget answer");
-    CHECK(b_ok >= 1, "address 2 is served: one address cannot use up the "
-          "others' budget"); OK();
+    CHECK(rc == 0, "address 2 is refused in the end");
+    /* the node had 60 M: address 1 used 3 x 10 002 100 and two gate charges
+     * of its refused attempts (2 x 2 100); address 2's 1st call -> 40 012 600,
+     * 2nd -> 50 014 700, a 3rd would need 60 016 800 > 60 M: refused by the
+     * NODE total although its own share (31 M) had room for a third */
+    CHECK(b_ok == 2, "address 2 is served exactly until the node total "
+          "ends (2 calls)"); OK();
 
-    /* C: the node total still holds */
-    CHECK((uint64_t)(a_ok + b_ok) * g <= NODUS_RT_EVM_SIM_GAS_PER_HEIGHT,
-          "the two addresses together stay within the node's budget"); OK();
+    /* C: the node total still holds, gate charges included */
+    CHECK((uint64_t)(a_ok + b_ok) * (g + NODUS_EVM_RPC_GAS_PER_ROW) <=
+          NODUS_RT_EVM_SIM_GAS_PER_HEIGHT,
+          "the served calls, gate charges included, stay within the node's "
+          "budget"); OK();
     CHECK(bs_call(fx.w, 3, from, burn, g) == 0,
           "a fresh address is refused once the node's budget is spent"); OK();
 

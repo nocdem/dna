@@ -464,8 +464,8 @@ static void conn_mark_overflow(nodus_tcp_t *tcp, nodus_tcp_conn_t *conn,
  * above the ceiling. Condemns it in the second case. */
 static bool conn_out_refuses(nodus_tcp_conn_t *conn, size_t add) {
     nodus_tcp_t *tcp = conn->tcp_parent;
+    if (conn->out_overflow) return true;   /* condemned, whatever the ceiling */
     if (!tcp || !tcp->out_ceiling_bytes) return false;
-    if (conn->out_overflow) return true;
     size_t unsent = conn_unsent_bytes(conn);
     if (unsent == 0 || unsent + add <= tcp->out_ceiling_bytes) return false;
     conn_mark_overflow(tcp, conn, "unsent bytes over the ceiling");
@@ -2729,8 +2729,18 @@ nodus_tcp_conn_t *nodus_tcp_connect_trusted(nodus_tcp_t *tcp, const char *ip,
 
 /* ── Auth pending queue ─────────────────────────────────────────── */
 
+/* A frame the pre-open / pre-auth queue cannot take: -1, and on a transport
+ * with an output ceiling the connection is condemned like any other frame
+ * that cannot be queued (D-17), never left open without its answer. */
+static int pending_fail(nodus_tcp_conn_t *conn, const char *why) {
+    nodus_tcp_t *tcp = conn->tcp_parent;
+    if (tcp && tcp->out_ceiling_bytes) conn_mark_overflow(tcp, conn, why);
+    return -1;
+}
+
 static int pending_queue_append(nodus_tcp_conn_t *conn,
                                  const uint8_t *payload, size_t len) {
+    if (conn->out_overflow) return -1;   /* condemned: nothing more is queued */
     if (conn->tcp_parent && conn->tcp_parent->session_mode &&
         (!payload || conn->state == NODUS_CONN_CLOSED || len > NODUS_MAX_FRAME_TCP)) return -1;
     if (conn_ws_not_open(conn)) return -1;
@@ -2740,7 +2750,7 @@ static int pending_queue_append(nodus_tcp_conn_t *conn,
     if (!conn->pending_buf) {
         conn->pending_cap = NODUS_TCP_BUF_INIT;
         conn->pending_buf = malloc(conn->pending_cap);
-        if (!conn->pending_buf) return -1;
+        if (!conn->pending_buf) return pending_fail(conn, "pre-open queue allocation");
         conn->pending_len = 0;
     }
 
@@ -2748,7 +2758,7 @@ static int pending_queue_append(nodus_tcp_conn_t *conn,
     if (conn->pending_len + frame_size > NODUS_TCP_PENDING_MAX) {
         QGP_LOG_WARN(LOG_TAG_TCP, "pending queue full (%zu + %zu > %d), dropping frame",
                      conn->pending_len, frame_size, NODUS_TCP_PENDING_MAX);
-        return -1;
+        return pending_fail(conn, "pre-open queue full");
     }
 
     /* Grow if needed */
@@ -2757,7 +2767,7 @@ static int pending_queue_append(nodus_tcp_conn_t *conn,
         while (new_cap < conn->pending_len + frame_size) new_cap *= 2;
         if (new_cap > NODUS_TCP_PENDING_MAX) new_cap = NODUS_TCP_PENDING_MAX;
         uint8_t *nb = realloc(conn->pending_buf, new_cap);
-        if (!nb) return -1;
+        if (!nb) return pending_fail(conn, "pre-open queue allocation");
         conn->pending_buf = nb;
         conn->pending_cap = new_cap;
     }
