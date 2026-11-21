@@ -279,14 +279,26 @@ static nodus_tcp_conn_t *ipc_session_conn(ipc_backend_t *ib,
                                                  NODUS_TCP_UNIX_UID_SELF);
     if (!c) return NULL;
 
-    uint8_t buf[NODUS_PK_BYTES + NODUS_SESSION_TOKEN_LEN + 64];
+    /* The client's address (the real client for a WebSocket connection:
+     * conn->ip is the Upgrade's real address) goes to the witness so it can
+     * share its EVM read work per address instead of per connection — a
+     * client cannot multiply an address by opening sessions (BUGS.md Z-37).
+     * Sent only when it parses as the witness will parse it. */
+    nodus_ws_ip_bucket_t probe;
+    const bool send_ip = client->ip[0] &&
+                         strlen(client->ip) < 64 &&
+                         nodus_ws_ip_bucket(client->ip, &probe) == 0;
+    uint8_t buf[NODUS_PK_BYTES + NODUS_SESSION_TOKEN_LEN + 128];
     cbor_encoder_t enc;
     cbor_encoder_init(&enc, buf, sizeof(buf));
-    cbor_encode_map(&enc, 3);
+    cbor_encode_map(&enc, send_ip ? 4 : 3);
     cbor_encode_cstr(&enc, "q");  cbor_encode_cstr(&enc, NODUS_WITNESS_IPC_Q_HELLO);
     cbor_encode_cstr(&enc, "pk"); cbor_encode_bstr(&enc, pk, NODUS_PK_BYTES);
     cbor_encode_cstr(&enc, "tk"); cbor_encode_bstr(&enc, token,
                                                    NODUS_SESSION_TOKEN_LEN);
+    if (send_ip) {
+        cbor_encode_cstr(&enc, "ip"); cbor_encode_cstr(&enc, client->ip);
+    }
     size_t n = cbor_encoder_len(&enc);
     if (n == 0 || nodus_tcp_send(c, buf, n) != 0) {
         nodus_tcp_disconnect(&ib->tcp, c);

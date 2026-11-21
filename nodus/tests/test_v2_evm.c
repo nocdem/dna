@@ -5829,16 +5829,16 @@ static int test_mldsa_restart_twin(void) {
     return 0;
 }
 
-/* ══ 16. the RPC work budget is per session (BUGS.md Z-37) ════════════ */
+/* ══ 16. the RPC work budget is per client address (BUGS.md Z-37) ═════ */
 
 /*
  * The real nodus_witness_handle_dnac, "evm_call", over real loopback
  * connections (the handler answers through nodus_tcp_send, so it needs a
- * live connection). Three connections = three sessions: the witness IPC
- * listener stamps a distinct accept serial into conn->user_data of each
- * socket the core opens for a client session (nodus_witness_ipc.c); the
- * test's accept callback does the same, and that serial is the identity the
- * budget keys on.
+ * live connection). Four connections = four sessions of THREE client
+ * addresses (sessions 0 and 1 share one). The witness IPC listener sets
+ * conn->client_bucket from the ipc_hello "ip" the core sends (and stamps an
+ * accept serial into conn->user_data); the test's accept callback does the
+ * same, and the address is the identity the budget keys on.
  *
  * The contract is a JUMPDEST / PUSH1 0 / JUMP loop: a call to it burns
  * EVERY unit of gas it is given (OOG), so the work is real — a call that
@@ -5846,20 +5846,27 @@ static int test_mldsa_restart_twin(void) {
  * work, refunds the rest). Each call asks g = 10 000 000.
  *
  * What it proves (it fails on the single shared budget):
- *   A. session 1 calls until the node refuses it (RATE_LIMITED, the budget
- *      message). With one shared 60 M budget it gets FIVE calls (5 x
- *      10 002 100 gas incl. the gate's base gas) — it has used the whole
- *      node; with its own share (30 M + 1 M) it gets THREE.
- *   B. session 2 then asks the same: it is SERVED (one shared budget would
- *      refuse it — the Z-37 defect), at least once.
- *   C. the node total still holds: sessions 1 and 2 together are served at
- *      most 5 calls (6 x 10 M > 60 M), and session 3, fresh share, is then
- *      refused because the node's budget is spent.
- *   D. a new tip (one idle block) is a new budget: session 3 is served.
- * Not covered: that the core opens one witness socket per client session
- * (nodus_chain_backend_ipc.c ipc_session_conn, read, not run here); the
- * serial the IPC listener really stamps (test_hf9_proof_service E2 runs the
- * real listener); the other evm_* methods' charges (the same
+ *   A. session 0 (address 1) calls until the node refuses it
+ *      (RATE_LIMITED, the budget message). With one shared 60 M budget it
+ *      gets FIVE calls (5 x 10 002 100 gas incl. the gate's base gas) — it
+ *      has used the whole node; with its address's share (30 M + 1 M) it
+ *      gets THREE.
+ *   A2. session 1, the same address, is refused at once: opening a session
+ *      does not buy a new budget (a per-socket share would serve it).
+ *   B. session 2 (address 2) then asks the same: it is SERVED (one shared
+ *      budget would refuse it — the Z-37 defect), at least once.
+ *   C. the node total still holds: addresses 1 and 2 together are served at
+ *      most 5 calls (6 x 10 M > 60 M), and session 3, a fresh address, is
+ *      then refused because the node's budget is spent.
+ *   D. a new tip (one idle block) is a new budget: session 3 and session 1
+ *      are served.
+ * Not covered: that the core opens one witness socket per client session and
+ * puts the client's address in its ipc_hello (nodus_chain_backend_ipc.c
+ * ipc_session_conn) and that the witness listener sets conn->client_bucket
+ * from it (nodus_witness_ipc.c ipc_on_first_frame) — read, not run: the test
+ * sets the field the way that listener does; the serial the IPC listener
+ * stamps (test_hf9_proof_service E2 runs the real listener); an unparsable
+ * "ip" refusing the connection; the other evm_* methods' charges (the same
  * evm_work_charge / evm_work_left, section 8c's request shapes).
  * How it can falsely pass: if the burner returned early the calls would
  * cost little and A would never be refused — A's refusal is asserted, so
@@ -5876,14 +5883,23 @@ typedef struct {
 } budget_client_t;
 
 static nodus_tcp_t         g_bs_srv;
-static nodus_tcp_conn_t   *g_bs_conn[3];
+#define BS_N 4
+static nodus_tcp_conn_t   *g_bs_conn[BS_N];
 static unsigned            g_bs_accepted;
-static budget_client_t     g_bs_cli[3];
+static budget_client_t     g_bs_cli[BS_N];
+/* the address each accepted socket stands for: sessions 0 and 1 are the same
+ * client address, 2 and 3 are others */
+static const char *const   g_bs_ip[BS_N] = { "10.0.0.1", "10.0.0.1",
+                                             "10.0.0.2", "10.0.0.3" };
 
 static void bs_on_accept(nodus_tcp_conn_t *c, void *ctx) {
     (void)ctx;
-    if (g_bs_accepted < 3) {
+    if (g_bs_accepted < BS_N) {
+        /* what the witness IPC listener does for an ipc_hello: the accept
+         * serial, and the client's address from the hello's "ip" */
         c->user_data = (void *)(uintptr_t)(1000u + g_bs_accepted + 1u);
+        if (nodus_ws_ip_bucket(g_bs_ip[g_bs_accepted], &c->client_bucket) == 0)
+            c->client_bucket_set = true;
         g_bs_conn[g_bs_accepted] = c;
     }
     g_bs_accepted++;
@@ -5927,7 +5943,7 @@ static int bs_call(nodus_witness_t *w, int k, const uint8_t from[32],
     nodus_witness_handle_dnac(w, g_bs_conn[k], req, rl, "evm_call", 7);
     for (int i = 0; i < 5000 && g_bs_cli[k].frames == before; i++) {
         nodus_tcp_poll(&g_bs_srv, 1);
-        for (int j = 0; j < 3; j++) nodus_tcp_poll(&g_bs_cli[j].tcp, 0);
+        for (int j = 0; j < BS_N; j++) nodus_tcp_poll(&g_bs_cli[j].tcp, 0);
     }
     if (g_bs_cli[k].frames == before) return -1;
     const uint8_t *r = g_bs_cli[k].last;
@@ -5952,51 +5968,59 @@ static int test_rpc_session_budget(void) {
     CHECK(nodus_tcp_init(&g_bs_srv, -1) == 0, "server transport");
     g_bs_srv.on_accept = bs_on_accept;
     CHECK(nodus_tcp_listen(&g_bs_srv, "127.0.0.1", 0) == 0, "listen"); OK();
-    for (int k = 0; k < 3; k++) {
+    g_bs_accepted = 0;
+    for (int k = 0; k < BS_N; k++) {   /* one at a time: accept order = index */
         memset(&g_bs_cli[k], 0, sizeof(g_bs_cli[k]));
         CHECK(nodus_tcp_init(&g_bs_cli[k].tcp, -1) == 0, "client transport");
         g_bs_cli[k].tcp.on_frame = bs_on_frame;
         g_bs_cli[k].tcp.cb_ctx = &g_bs_cli[k];
         CHECK(nodus_tcp_connect(&g_bs_cli[k].tcp, "127.0.0.1",
                                 g_bs_srv.port) != NULL, "connect");
+        for (int i = 0; i < 5000 && g_bs_accepted < (unsigned)k + 1u; i++) {
+            nodus_tcp_poll(&g_bs_srv, 1);
+            nodus_tcp_poll(&g_bs_cli[k].tcp, 0);
+        }
+        CHECK(g_bs_accepted == (unsigned)k + 1u && g_bs_conn[k],
+              "session accepted");
     }
-    g_bs_accepted = 0;
-    for (int i = 0; i < 5000 && g_bs_accepted < 3; i++) {
-        nodus_tcp_poll(&g_bs_srv, 1);
-        for (int j = 0; j < 3; j++) nodus_tcp_poll(&g_bs_cli[j].tcp, 0);
-    }
-    CHECK(g_bs_accepted == 3 && g_bs_conn[0] && g_bs_conn[1] && g_bs_conn[2],
-          "three sessions accepted"); OK();
+    OK();
     const uint64_t g = 10000000ull;
     const uint8_t *from = sender_of(1);
 
-    /* A: session 1 until refused */
+    /* A: sessions 0 (address 1) until refused */
     int a_ok = 0, rc;
     while ((rc = bs_call(fx.w, 0, from, burn, g)) == 1 && a_ok < 10) a_ok++;
-    CHECK(rc == 0, "session 1 is refused once its work is spent"); OK();
-    CHECK(a_ok >= 1, "session 1 is served before that"); OK();
-    CHECK(a_ok <= 3, "session 1 gets its own share only (3 calls), not the "
-          "node's whole budget (5)"); OK();
+    CHECK(rc == 0, "the address is refused once its work is spent"); OK();
+    CHECK(a_ok >= 1, "it is served before that"); OK();
+    CHECK(a_ok <= 3, "one address gets its own share only (3 calls), not "
+          "the node's whole budget (5)"); OK();
 
-    /* B: session 2 is served although session 1 spent its share */
+    /* A2: a second session from the SAME address shares that budget: opening
+     * sessions does not multiply it */
+    CHECK(bs_call(fx.w, 1, from, burn, g) == 0,
+          "a second session of the same address is refused at once"); OK();
+
+    /* B: another address is served although the first spent its share */
     int b_ok = 0;
-    while ((rc = bs_call(fx.w, 1, from, burn, g)) == 1 && b_ok < 10) b_ok++;
-    CHECK(rc == 0 || rc == 1, "session 2 gets a budget answer");
-    CHECK(b_ok >= 1, "session 2 is served: one session cannot use up the "
+    while ((rc = bs_call(fx.w, 2, from, burn, g)) == 1 && b_ok < 10) b_ok++;
+    CHECK(rc == 0 || rc == 1, "address 2 gets a budget answer");
+    CHECK(b_ok >= 1, "address 2 is served: one address cannot use up the "
           "others' budget"); OK();
 
     /* C: the node total still holds */
     CHECK((uint64_t)(a_ok + b_ok) * g <= NODUS_RT_EVM_SIM_GAS_PER_HEIGHT,
-          "the two sessions together stay within the node's budget"); OK();
-    CHECK(bs_call(fx.w, 2, from, burn, g) == 0,
-          "a fresh session is refused once the node's budget is spent"); OK();
+          "the two addresses together stay within the node's budget"); OK();
+    CHECK(bs_call(fx.w, 3, from, burn, g) == 0,
+          "a fresh address is refused once the node's budget is spent"); OK();
 
     /* D: a new tip is a new budget */
     CHECK(fx_to(&fx, fx.h + 1) == 0, "one idle block"); OK();
-    CHECK(bs_call(fx.w, 2, from, burn, g) == 1,
+    CHECK(bs_call(fx.w, 3, from, burn, g) == 1,
           "after the next block the budget is new"); OK();
+    CHECK(bs_call(fx.w, 1, from, burn, g) == 1,
+          "and the first address's other session is served again"); OK();
 
-    for (int k = 0; k < 3; k++) nodus_tcp_close(&g_bs_cli[k].tcp);
+    for (int k = 0; k < BS_N; k++) nodus_tcp_close(&g_bs_cli[k].tcp);
     nodus_tcp_close(&g_bs_srv);
     fx_close(&fx);
     return 0;

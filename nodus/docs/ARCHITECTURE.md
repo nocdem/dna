@@ -6283,20 +6283,27 @@ per request, matches or not (`handlers.c:4578`); a reply that stops before `th` 
 `c` skips no match and repeats none. **One per-height work budget for every `evm_*` read**
 (red-team 1 F4; no clock): `NODUS_RT_EVM_SIM_GAS_PER_HEIGHT` = 2 × the per-tx cap = 60 000 000
 gas per committed tip height, reset when the tip moves (`runtime.h:598-604`; `evm_work_left` /
-`evm_work_charge`, `handlers.c:4600-4622`). **Each session also has its own share**
+`evm_work_charge`, `handlers.c:4600-4622`). **Each client ADDRESS also has its own share**
 (`EVM_SESSION_GAS_PER_HEIGHT` = `NODUS_RT_EVM_TX_GAS_CAP` + 1 000 000 = 31 000 000, BUGS.md
-Z-37): a session is one client connection — the core opens one witness socket per client
-session — named at the witness by its transport slot and the accept serial the witness IPC
-listener stamps into `conn->user_data`. A request is charged to the total and to its session
-and refused `RATE_LIMITED` when either is too small, so one session that really consumes work
-leaves the others about 29 000 000 (a call asking `g` up to that is still served; the default
-`g` = 30 000 000 is refused until the next block) while the node total above still bounds
-all sessions together. The share is a chosen value: it must pay one default `evm_call` plus
-the gate's base gas (statically asserted), one full `evm_logs` page, and stay below the total.
-A reconnect or another key starts a fresh share, so several sessions can still use the whole
-total between them. A connection without a serial (none issued once the listener's counter is
-spent) is held to the total only. `test_v2_evm` section 16 runs the real handler over loopback
-connections. Every request that passes the gate pays one row
+Z-37; decision `2026-10-14-kurultay-20-summary.md` item 4 "per node / IP / session"). The core
+opens one witness socket per client session and sends the client's address (the real client
+for a WebSocket connection) in the `ipc_hello` `ip` field; the witness listener turns it into
+`conn->client_bucket` (`nodus_ws_ip_bucket`: IPv4 whole, IPv6 by its /64). The share is keyed
+on that address, NOT on the socket: a session costs a client one fresh key, an address is what
+it cannot multiply, and the core already limits connections per address
+(`NODUS_MAX_CONNS_PER_IP` = 20 plain, `NODUS_WS_MAX_CONNS_PER_IP` on the WebSocket entry). A request is charged to the total and to its address and refused `RATE_LIMITED`
+when either is too small, so one address that really consumes work — through any number of
+sessions — leaves the others about 29 000 000 (a call asking `g` up to that is still served;
+the default `g` = 30 000 000 is refused until the next block) while the node total above still
+bounds all addresses together. The share is a chosen value: it must pay one default
+`evm_call` plus the gate's base gas (statically asserted), one full `evm_logs` page, and stay
+below the total. **Residual:** two addresses can still spend the whole total, and so can an
+attacker with many addresses; a share small enough to stop that would be below one default
+call (30 000 000) and refuse it for everyone. A socket whose hello carried no `ip` is keyed by
+its own accept serial (`conn->user_data`); a connection with neither is held to the total only;
+more than 4096 distinct addresses asking in one height are refused (fail closed).
+`test_v2_evm` section 16 runs the real handler over loopback connections with the address
+set the way the listener sets it. Every request that passes the gate pays one row
 (`EVM_RPC_BASE_GAS` = `NODUS_EVM_RPC_GAS_PER_ROW` = 2 100 gas — the cold storage read); bytes
 cost `NODUS_EVM_RPC_GAS_PER_BYTE` = 8 gas (the log data byte), statically asserted
 (`handlers.c:4579-4598`); `evm_code` / `evm_receipt` pay their rows and bytes BEFORE copying or

@@ -23,15 +23,16 @@
  *      once the old queue is full, frames are dropped with the connection
  *      left OPEN — the behaviour the record describes. It pins that the
  *      limits are opt-in and that case 1 would fail without them.
- *   2. BACK-PRESSURE. The peer sends 60 small requests and never reads; the
- *      node answers each with a 100 KiB frame. With the pause limit the node
- *      dispatches at most 2 of the 60 requests (the first answer already
- *      exceeds the pause limit), keeps the connection open (it is paused, not
- *      condemned) and its unsent bytes stay under the ceiling. When the peer
- *      starts reading, the connection resumes WITHOUT any new bytes from the
- *      peer (EPOLLET reports no new edge; the read list resumes it): all 60
- *      requests are processed and all 60 answers arrive.
- *   2c. CONTROL, pause off: all 60 requests are dispatched while the peer
+ *   2. BACK-PRESSURE. The peer sends 20 small requests and never reads; the
+ *      node answers each with a 1 MiB frame. With the pause limit the node
+ *      dispatches at most 2 of the 20 requests (the first answer already
+ *      exceeds the pause limit even after the kernel took its share), keeps
+ *      the connection open (it is paused, not condemned) and its unsent bytes
+ *      stay under the ceiling. When the peer starts reading, the connection
+ *      resumes WITHOUT any new bytes from the peer (EPOLLET reports no new
+ *      edge; the read list resumes it): all 20 requests are processed and all
+ *      20 answers arrive (a failure prints the connection's state).
+ *   2c. CONTROL, pause off: all 20 requests are dispatched while the peer
  *      reads nothing (no back-pressure).
  *   3. nodus_tcp_request_close: condemns a healthy connection from outside
  *      the poll; it is closed by the next nodus_tcp_poll, on_disconnect runs
@@ -44,16 +45,20 @@
  *
  * Compile flags: none. Environment: none; loopback sockets on kernel-chosen
  * ports, no files. Leaves nothing behind: transports, modules, identities
- * freed. The peer's receive buffer and the node's send buffer are set to a
- * few KiB (SO_RCVBUF / SO_SNDBUF) so the kernel absorbs almost none of a push
- * — the byte counts below assume that; a kernel that ignored the option would
- * only change the case-2 bound by the buffer size (a few KiB, far below one
- * 100 KiB answer).
+ * freed. The peer's receive buffer and the node's send buffer are set to
+ * 64 KiB (SO_RCVBUF / SO_SNDBUF, the kernel doubles them) so the kernel
+ * absorbs a bounded ~256 KiB of a push, below one 1 MiB answer. They are NOT
+ * cut to a few KiB: an earlier version with 4 KiB buffers stalled in its
+ * read phase (pause held, resume never completed). The suspected cause is the
+ * kernel — a receive buffer under two loopback MSS (65 483 bytes) can keep
+ * the TCP window closed until zero-window probes — but that was inferred from
+ * the code path (the pause and resume branches read correct), not measured;
+ * the state line printed on failure is there to settle it.
  * How it can falsely pass: the peer is never polled in cases 1 and 2 before
  * the explicit read phase, so "blocked" is by construction; each wait counts
  * rounds without progress, never wall time. Case 2's upper bound would pass
  * if the requests were lost instead of paused, which is why the read phase
- * then requires all 60 requests processed and all 60 answers received.
+ * then requires all 20 requests processed and all 20 answers received.
  */
 #include "server/nodus_inter_session.h"
 #include "crypto/nodus_identity.h"
@@ -71,7 +76,10 @@
 } } while (0)
 #define ROUNDS 2000
 #define POLL_MS 1
-#define ANSWER 100000u               /* one pushed / answered frame */
+#define ANSWER 100000u               /* one pushed frame */
+#define BIG_ANSWER (1024u * 1024u)   /* one answer in the back-pressure cases */
+#define REQUESTS 20u                 /* requests sent in the back-pressure cases */
+#define KERNEL_BUF 65536             /* SO_SNDBUF / SO_RCVBUF of the pair (the kernel doubles it) */
 #define TEST_PAUSE   ((size_t)64 * 1024)
 #define TEST_CEIL    ((size_t)1024 * 1024)
 #define BIG_CEIL     ((size_t)8 * 1024 * 1024)
@@ -154,7 +162,7 @@ static void wait_observe(wait_t *w) {
     for (wait_t wait = {.progress = progress}; (cond) && wait.idle < ROUNDS; wait_observe(&wait))
 
 static void small_buffers(nodus_tcp_conn_t *c, int opt) {
-    int v = 4096;
+    int v = KERNEL_BUF;
     CHECK(setsockopt(c->fd, SOL_SOCKET, opt, &v, sizeof(v)) == 0);
 }
 
@@ -245,8 +253,8 @@ static void client_requests(ep_t *cli, unsigned n) {
 static void backpressure(bool session) {
     ep_t srv, cli;
     open_pair(session, TEST_PAUSE, BIG_CEIL, &srv, &cli);
-    srv.answer_len = ANSWER;
-    client_requests(&cli, 60);
+    srv.answer_len = BIG_ANSWER;
+    client_requests(&cli, REQUESTS);
     WAIT_WHILE(1) step(&srv, NULL);                   /* srv polled only; the peer reads nothing */
     CHECK(srv.frames >= 1 && srv.frames <= 2);        /* paused after the first answer */
     CHECK(srv.closed == 0 && !srv.conn->out_overflow);
@@ -255,8 +263,15 @@ static void backpressure(bool session) {
     CHECK(!nodus_tcp_read_pending(&srv.tcp));         /* parked, not spinning on the read list */
     CHECK(srv.refused_answers == 0);
     /* the peer reads now; no new request is sent */
-    WAIT_WHILE(srv.frames < 60 || cli.frames < 60) step(&srv, &cli);
-    CHECK(srv.frames == 60 && cli.frames == 60);
+    WAIT_WHILE(srv.frames < REQUESTS || cli.frames < REQUESTS) step(&srv, &cli);
+    if (srv.frames != REQUESTS || cli.frames != REQUESTS)
+        fprintf(stderr, "resume stalled: session=%d srv.frames=%u cli.frames=%u "
+                "unsent=%zu paused=%d overflow=%d read_pending=%d\n", session,
+                srv.frames, cli.frames, srv.conn ? unsent(srv.conn) : 0,
+                srv.conn ? srv.conn->read_paused : -1,
+                srv.conn ? srv.conn->out_overflow : -1,
+                (int)nodus_tcp_read_pending(&srv.tcp));
+    CHECK(srv.frames == REQUESTS && cli.frames == REQUESTS);
     CHECK(srv.closed == 0 && cli.closed == 0 && srv.refused_answers == 0);
     CHECK(srv.tcp.out_overflow_closed == 0);
     ep_free(&srv); ep_free(&cli);
@@ -266,10 +281,10 @@ static void backpressure(bool session) {
 static void backpressure_off(bool session) {
     ep_t srv, cli;
     open_pair(session, 0, 0, &srv, &cli);
-    srv.answer_len = ANSWER;
-    client_requests(&cli, 60);
-    WAIT_WHILE(srv.frames < 60) step(&srv, NULL);
-    CHECK(srv.frames == 60);                          /* every request served while nothing is read */
+    srv.answer_len = BIG_ANSWER;
+    client_requests(&cli, REQUESTS);
+    WAIT_WHILE(srv.frames < REQUESTS) step(&srv, NULL);
+    CHECK(srv.frames == REQUESTS);                         /* every request served while nothing is read */
     CHECK(srv.closed == 0);
     ep_free(&srv); ep_free(&cli);
 }

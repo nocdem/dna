@@ -15,8 +15,15 @@
  *
  *   session (one per core client session that has sent a `dnac_*`):
  *     first frame  {"q":"ipc_hello","pk":<bstr NODUS_PK_BYTES>,
- *                   "tk":<bstr NODUS_SESSION_TOKEN_LEN>}
- *                  — the client session's key and session token;
+ *                   "tk":<bstr NODUS_SESSION_TOKEN_LEN>,
+ *                   "ip":<tstr, optional, the client's address as core saw it>}
+ *                  — the client session's key and session token, and the
+ *                  address its connection came from (the real client for a
+ *                  WebSocket one). The witness names the session by that
+ *                  address (conn->client_bucket) for its per-address EVM read
+ *                  work share (BUGS.md Z-37); without "ip" it falls back to
+ *                  the socket's own serial. A text that does not parse as an
+ *                  IPv4 / IPv6 address refuses the connection;
  *     then         the client's tier-2 `dnac_*` payloads, unchanged; each
  *                  is decoded with nodus_t2_decode (the decoder the
  *                  server's dispatch_t2 uses) and handed to the witness

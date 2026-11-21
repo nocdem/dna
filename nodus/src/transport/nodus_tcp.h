@@ -335,6 +335,14 @@ typedef struct nodus_tcp_conn {
      *   the end of the current nodus_tcp_poll, never inside the send path. */
     bool                   read_paused;
     bool                   out_overflow;
+
+    /* Witness IPC socket of one core client session: the per-IP key of the
+     * client's address, taken from the ipc_hello "ip" field by the witness
+     * IPC listener (nodus_witness_ipc.c). Names the session for the EVM read
+     * work share (nodus_witness_handlers.c, BUGS.md Z-37). Unset on every
+     * other connection. */
+    nodus_ws_ip_bucket_t   client_bucket;
+    bool                   client_bucket_set;
 } nodus_tcp_conn_t;
 
 /* ── Callbacks ───────────────────────────────────────────────────── */

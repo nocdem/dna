@@ -225,24 +225,27 @@ static void ipc_slot_reset(ipc_slot_t *s) {
     memset(s, 0, sizeof(*s));
 }
 
-/* Parse a control-plane frame: a CBOR map of at most three entries with
+/* Parse a control-plane frame: a CBOR map of at most four entries with
  * "q" (text) and, for ipc_hello, "pk" and "tk" (byte strings of exactly
- * their sizes). Any other key, a repeated key, a wrong type or size, or
+ * their sizes) and optionally "ip" (text, NUL-free, under 64 bytes: the
+ * client's address). Any other key, a repeated key, a wrong type or size, or
  * trailing bytes refuse the frame.
  * @return 0 and `q` (NUL-terminated) set; -1 refused. */
 static int ipc_parse_ctl(const uint8_t *p, size_t len,
                          char q[32], bool *has_pk, uint8_t pk[NODUS_PK_BYTES],
                          bool *has_tk,
-                         uint8_t tk[NODUS_SESSION_TOKEN_LEN]) {
+                         uint8_t tk[NODUS_SESSION_TOKEN_LEN],
+                         bool *has_ip, char ip[64]) {
     cbor_decoder_t dec;
     cbor_decoder_init(&dec, p, len);
 
     cbor_item_t m = cbor_decode_next(&dec);
-    if (m.type != CBOR_ITEM_MAP || m.count == 0 || m.count > 3) return -1;
+    if (m.type != CBOR_ITEM_MAP || m.count == 0 || m.count > 4) return -1;
 
     bool has_q = false;
     *has_pk = false;
     *has_tk = false;
+    *has_ip = false;
     for (size_t i = 0; i < m.count; i++) {
         cbor_item_t k = cbor_decode_next(&dec);
         if (k.type != CBOR_ITEM_TSTR) return -1;
@@ -266,6 +269,13 @@ static int ipc_parse_ctl(const uint8_t *p, size_t len,
                 return -1;
             memcpy(tk, v.bstr.ptr, NODUS_SESSION_TOKEN_LEN);
             *has_tk = true;
+        } else if (k.tstr.len == 2 && memcmp(k.tstr.ptr, "ip", 2) == 0) {
+            if (*has_ip || v.type != CBOR_ITEM_TSTR || v.tstr.len == 0 ||
+                v.tstr.len >= 64 || memchr(v.tstr.ptr, '\0', v.tstr.len))
+                return -1;
+            memcpy(ip, v.tstr.ptr, v.tstr.len);
+            ip[v.tstr.len] = '\0';
+            *has_ip = true;
         } else {
             return -1;
         }
@@ -288,9 +298,17 @@ static void ipc_on_first_frame(nodus_witness_ipc_t *ipc, ipc_slot_t *s,
     bool has_pk = false, has_tk = false;
     uint8_t pk[NODUS_PK_BYTES];
     uint8_t tk[NODUS_SESSION_TOKEN_LEN];
+    bool has_ip = false;
+    char ip[64];
 
-    if (ipc_parse_ctl(payload, len, q, &has_pk, pk, &has_tk, tk) != 0) {
+    if (ipc_parse_ctl(payload, len, q, &has_pk, pk, &has_tk, tk,
+                      &has_ip, ip) != 0) {
         ipc_refuse(ipc, conn, "first frame is not an IPC preface");
+        return;
+    }
+    /* "ip" belongs to ipc_hello only. */
+    if (has_ip && strcmp(q, NODUS_WITNESS_IPC_Q_HELLO) != 0) {
+        ipc_refuse(ipc, conn, "only ipc_hello carries an address");
         return;
     }
     if (strcmp(q, NODUS_WITNESS_IPC_Q_TOOL) == 0 && !has_pk && !has_tk) {
@@ -327,6 +345,15 @@ static void ipc_on_first_frame(nodus_witness_ipc_t *ipc, ipc_slot_t *s,
         if (nodus_fingerprint(&pub, &fp) != 0) {
             ipc_refuse(ipc, conn, "preface key has no fingerprint");
             return;
+        }
+        /* The client's address, as core's transport saw it: the unit the
+         * witness shares its EVM read work by (BUGS.md Z-37). */
+        if (has_ip) {
+            if (nodus_ws_ip_bucket(ip, &conn->client_bucket) != 0) {
+                ipc_refuse(ipc, conn, "preface address does not parse");
+                return;
+            }
+            conn->client_bucket_set = true;
         }
         s->kind = IPC_KIND_SESSION;
         memcpy(s->pk, pk, NODUS_PK_BYTES);
@@ -384,10 +411,14 @@ static void ipc_on_ctl_frame(nodus_witness_ipc_t *ipc, nodus_tcp_conn_t *conn,
     bool has_pk = false, has_tk = false;
     uint8_t pk[NODUS_PK_BYTES];
     uint8_t tk[NODUS_SESSION_TOKEN_LEN];
+    bool has_ip = false;
+    char ip[64];
 
-    if (ipc_parse_ctl(payload, len, q, &has_pk, pk, &has_tk, tk) != 0 ||
+    if (ipc_parse_ctl(payload, len, q, &has_pk, pk, &has_tk, tk,
+                      &has_ip, ip) != 0 ||
         (strcmp(q, NODUS_WITNESS_IPC_Q_STATUS) != 0 &&
-         strcmp(q, NODUS_WITNESS_IPC_Q_ROLES) != 0) || has_pk || has_tk) {
+         strcmp(q, NODUS_WITNESS_IPC_Q_ROLES) != 0) ||
+        has_pk || has_tk || has_ip) {
         ipc_refuse(ipc, conn, "control frame is not ipc_status or ipc_roles");
         return;
     }

@@ -6167,11 +6167,11 @@ void nodus_witness_handle_cc_collect(nodus_witness_t *w,
  * serves anything else, consensus messages included. ONE per-HEIGHT gas
  * budget (NODUS_RT_EVM_SIM_GAS_PER_HEIGHT) covers EVERY evm_* read: it
  * belongs to the committed tip height and resets when the tip moves. Inside
- * it every session (client connection) has its own share
- * (EVM_SESSION_GAS_PER_HEIGHT, the witness socket the core opened for it):
- * a request is charged to both and refused when either has too little, so
- * one session that really consumes work cannot use the whole budget and
- * RATE_LIMIT every other session (BUGS.md Z-37).
+ * it every client ADDRESS has its own share (EVM_SESSION_GAS_PER_HEIGHT; the
+ * core names the address in the ipc_hello of each session socket): a request
+ * is charged to both and refused when either has too little, so one client
+ * that really consumes work cannot use the whole budget by opening sessions
+ * and RATE_LIMIT everyone else (BUGS.md Z-37).
  *   - every request that passes the gate pays EVM_RPC_BASE_GAS (one
  *     examined row) — a miss, an absent account, a refusal included;
  *   - evm_code pays its chunk rows and code bytes, evm_receipt its row
@@ -6229,18 +6229,25 @@ _Static_assert((uint64_t)EVM_LOGS_MAX_EXAMINED * NODUS_EVM_RPC_GAS_PER_ROW +
                NODUS_RT_EVM_SIM_GAS_PER_HEIGHT,
                "one full evm_logs page fits the per-height budget");
 
-/* The per-session share of the per-height budget (BUGS.md Z-37, decision
- * 2026-10-14-kurultay-20-summary.md item 4 "per session"). A session is one
- * client connection: the core opens one witness socket per client session
- * (nodus_chain_backend_ipc.c), so the witness's own connection IS the
- * session — slot plus the accept serial the IPC listener issues, never
- * reused.
- * Basis of the value: a fresh session must be able to pay one default
+/* The per-client share of the per-height budget (BUGS.md Z-37, decision
+ * 2026-10-14-kurultay-20-summary.md item 4 "per node / IP / session"). The
+ * core opens one witness socket per client session
+ * (nodus_chain_backend_ipc.c) and sends the client's ADDRESS in the
+ * ipc_hello; the witness keys the share on that address
+ * (conn->client_bucket: IPv4 whole, IPv6 by its /64, nodus_ws_ip_bucket), not
+ * on the socket: a session costs a client one fresh key, an address is what
+ * it cannot multiply, and core already caps one address at
+ * NODUS_MAX_CONNS_PER_IP connections. A socket whose hello carried no
+ * address falls back to its own accept serial (conn->user_data).
+ * Basis of the value: a fresh client must be able to pay one default
  * evm_call (g = NODUS_RT_EVM_TX_GAS_CAP, charged up front) and the gate's
  * EVM_RPC_BASE_GAS; 1 000 000 more allows about 476 further base-gas reads
- * in the same height. The remainder of the total (about 29 M) is what one
- * session leaves the others — below one default call, so a call asking for
- * a smaller g is still served; the total bound is unchanged. */
+ * in the same height. One address therefore cannot spend the whole total and
+ * leaves the others about 29 M — below one default call, so a call asking
+ * for a smaller g is still served; the total bound is unchanged.
+ * Residual: two addresses can still spend the whole total, and so can any
+ * number of addresses; a share small enough to stop that would be below one
+ * default call (30 M) and refuse it for everyone. */
 #define EVM_SESSION_GAS_PER_HEIGHT \
     ((uint64_t)NODUS_RT_EVM_TX_GAS_CAP + 1000000u)
 
@@ -6262,37 +6269,59 @@ _Static_assert(EVM_SESSION_GAS_PER_HEIGHT < NODUS_RT_EVM_SIM_GAS_PER_HEIGHT,
 static uint64_t g_evm_work_tip = 0;
 static uint64_t g_evm_work_charged = 0;
 
-/* A session's charge at one tip. Valid for (serial, tip) only: a new
- * connection in the same slot, or a new tip, starts at 0. Indexed by the
- * transport slot (< NODUS_TCP_MAX_CONNS). The identity is the serial the
- * witness IPC listener stamps into conn->user_data at accept
- * (nodus_witness_ipc.c, as the state-proof service names its asker,
- * nodus_state_proof_conn_id_of); the transport's own generation stays 0 on
- * that socket (it is not in session mode). */
+/* One client's charge at one tip. kind: 0 unused, 1 an address (key =
+ * family byte + the 8 key bytes of nodus_ws_ip_bucket_t), 2 a socket serial
+ * (key = the 8 serial bytes, the fallback). An entry is valid for its `tip`
+ * only; one of an older tip is free to reuse. The table holds more entries
+ * than the pool has connections, so a connection's address always finds a
+ * place unless more than EVM_SESSION_TABLE distinct addresses asked in one
+ * height — then the newcomer is refused (fail closed), see evm_session. */
+#define EVM_SESSION_TABLE 4096
 typedef struct {
-    uint64_t serial;    /* conn->user_data of the session; 0 = unused */
+    uint8_t  kind;
+    uint8_t  key[9];
     uint64_t tip;
     uint64_t charged;
 } evm_session_work_t;
-static evm_session_work_t g_evm_sess[NODUS_TCP_MAX_CONNS];
+static evm_session_work_t g_evm_sess[EVM_SESSION_TABLE];
+/* handed out when the table is full: a share already spent */
+static evm_session_work_t g_evm_sess_full;
 
-/* The session's entry at `tip`, reset when it belongs to another connection
- * or another tip. NULL when the connection carries no identity (no
- * connection, a slot outside the pool, no serial — the listener issues none
- * once its counter is spent): then only the total applies. */
+/* The client's entry at `tip`. NULL when the connection carries no identity
+ * (no connection, no address and no serial): then only the total applies. */
 static evm_session_work_t *evm_session(uint64_t tip,
                                        const struct nodus_tcp_conn *conn) {
-    if (!conn || conn->slot < 0 || conn->slot >= NODUS_TCP_MAX_CONNS)
-        return NULL;
-    const uint64_t serial = (uint64_t)(uintptr_t)conn->user_data;
-    if (serial == 0) return NULL;
-    evm_session_work_t *s = &g_evm_sess[conn->slot];
-    if (s->serial != serial || s->tip != tip) {
-        s->serial = serial;
-        s->tip = tip;
-        s->charged = 0;
+    if (!conn) return NULL;
+    uint8_t kind, key[9];
+    memset(key, 0, sizeof(key));
+    if (conn->client_bucket_set) {
+        kind = 1;
+        key[0] = conn->client_bucket.family;
+        memcpy(key + 1, conn->client_bucket.key, 8);
+    } else {
+        const uint64_t serial = (uint64_t)(uintptr_t)conn->user_data;
+        if (serial == 0) return NULL;
+        kind = 2;
+        memcpy(key + 1, &serial, 8);
     }
-    return s;
+    evm_session_work_t *spare = NULL;
+    for (size_t i = 0; i < EVM_SESSION_TABLE; i++) {
+        evm_session_work_t *s = &g_evm_sess[i];
+        if (s->kind == kind && memcmp(s->key, key, sizeof(key)) == 0) {
+            if (s->tip != tip) { s->tip = tip; s->charged = 0; }
+            return s;
+        }
+        if (!spare && (s->kind == 0 || s->tip != tip)) spare = &g_evm_sess[i];
+    }
+    if (!spare) {
+        g_evm_sess_full.charged = EVM_SESSION_GAS_PER_HEIGHT;
+        return &g_evm_sess_full;
+    }
+    spare->kind = kind;
+    memcpy(spare->key, key, sizeof(key));
+    spare->tip = tip;
+    spare->charged = 0;
+    return spare;
 }
 
 /* The budget left at `tip` (a new tip: a new budget) for this session: the
