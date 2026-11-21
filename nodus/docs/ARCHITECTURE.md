@@ -3581,7 +3581,7 @@ Tier 3 uses the same CBOR wire format as T1/T2 but with DNAC-specific method nam
 | `dnac_spend` | Client→Witness | Submit spend TX for BFT consensus |
 | `dnac_supply` | Client→Witness | Query supply state (version 3 adds `chain_id32`, `tip` and the supply buckets `reward_pool` / `treasury` / `unclaimed` — see "Supply buckets for Nodus Scan") |
 | `dnac_utxo` | Client→Witness | Query UTXOs by owner. `owner` = exactly 128 lowercase hex (else `PROTOCOL_ERROR`, never truncated) and == the session fingerprint (C11, else `NOT_AUTHENTICATED`); a coin-store or chain-height read fault is `INTERNAL_ERROR` ("coin list unreadable" / "chain height unreadable"), never an empty list or `block_height` 0 (BUGS.md Z-11). At most 100 coins (`max` 1..100, by design). Optional `tok` = exactly one 64-byte bstr token id (all-zero = native): only that token's coins, same order and cap (anything else, or a repeated `tok`, is `PROTOCOL_ERROR`; absent = every token, bytes unchanged). Read RPC, not consensus; a node that predates `tok` ignores it, so `nodus_client_dnac_utxo_token` refuses an answer holding another token's coin (`NODUS_CLIENT_ERR_TOKEN_FILTER_IGNORED`, -3), and an answer whose coin entry lacks a `tid`, carries more than one, holds a `tid` that is not a 64-byte bstr, or repeats any key (`NODUS_ERR_PROTOCOL_ERROR`; the unfiltered decode is unchanged) |
-| `dnac_msig_utxo` | Client→Witness | A multisig vault MEMBER's query of the vault address's coins: `dnac_utxo`'s answer plus `trunc`; with `"nul"` exactly the named coins plus the `"nul"` marker (see "Vault-member queries") |
+| `dnac_msig_utxo` | Client→Witness | A multisig vault MEMBER's query of the vault address's coins: `dnac_utxo`'s answer plus `trunc`; with `"nul"` exactly the named coins plus the `"nul"` marker; with `"tok"` one token's coins only (see "Vault-member queries") |
 | `dnac_msig_addr_history` | Client→Witness | A multisig vault MEMBER's query of the vault address's history: `dnac_addr_history`'s answer (see "Vault-member queries") |
 | `dnac_utxo_proof` | Client→Witness | Query UTXO existence proof |
 | `dnac_light_block` | Client→Witness | One cometbft `LightBlock` for the light client (decision `docs/plans/decisions/2026-10-16-dnac-light-block-rpc.md`, APPROVED B1-B4). Request `{"h": u64}`, 0 = the latest stored block; response `{"h": u64 resolved height (never 0), "lb": bstr — the `tendermint.types.LightBlock` proto, ≤ `NODUS_DNAC_LIGHT_BLOCK_MAX_BYTES` (1 MiB)}`; the commit is the SEEN commit at the latest height, the canonical one below it. Errors: `HEIGHT_TOO_HIGH` (22, above the latest stored block), `NOT_FOUND` (pruned / not held, or no version-3 chain), `INTERNAL_ERROR` (read or encode fault, or an unreadable monotonic clock), `PROTOCOL_ERROR` (malformed request), `RATE_LIMITED` (4, the node-wide limit of `NODUS_LIGHT_BLOCK_RATE_PER_SEC` = 4 builds per second, refused before any store read). Answered to any authenticated session; the pinned-only rule is the client provider's. A peer's word, not a proven RPC (see "Light client packages 2 and 3") |
@@ -9278,6 +9278,18 @@ had to scan every block from the vault's first one, which block pruning breaks.
   named — the marker `nodus_client_dnac_msig_utxo_nuls` requires (a node without
   the argument skips it and answers the page, which the client refuses). Without
   `"nul"` every byte is as before. Used by nodus-cli `msig sign`.
+- **One token — `"tok"` (2026-11-21, BUGS.md W-17).** `dnac_msig_utxo` also
+  takes `"tok"`: one 64-byte token id (all-zero = native), the key `dnac_utxo`
+  takes. The node pages that token's coins only (`nodus_witness_utxo_by_owner_token`,
+  same order, `max` and `trunc` applied to the filtered list), so another
+  token's coins with a larger raw amount cannot push the native coins out of
+  the 100-coin page. Exclusive with `"nul"`; decoded strictly in the same gate
+  (63 / 65 bytes, a text string or a repeat → `PROTOCOL_ERROR`). Client:
+  `nodus_client_dnac_msig_utxo_token`, which refuses a reply holding another
+  token's coin (`NODUS_CLIENT_ERR_TOKEN_FILTER_IGNORED`, what a node that
+  skips the unknown key sends). The web wallet's vault coin list
+  (`nsw_msig_coins`) uses it with the all-zero id and has no unfiltered
+  fallback, so it needs a node with `"tok"`.
 - **What it does not protect:** `dnac_v3_block` is ungated, so on a node that
   keeps old blocks anyone can still rebuild an address's coins from the blocks
   (§8.6 item 5): the gate keeps the FAST path for members, not the data secret.

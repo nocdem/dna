@@ -4060,12 +4060,49 @@ static bool dnac_msig_args_ok(const char *owner_hex, const uint8_t *msig,
     return true;
 }
 
+static int dnac_msig_utxo_request(nodus_client_t *client,
+                                  const char *owner_hex,
+                                  const uint8_t *msig, size_t msig_len,
+                                  const uint8_t *token_id, int max_results,
+                                  nodus_dnac_utxo_result_t *result_out,
+                                  bool *trunc_out);
+
 int nodus_client_dnac_msig_utxo(nodus_client_t *client,
                                 const char *owner_hex,
                                 const uint8_t *msig, size_t msig_len,
                                 int max_results,
                                 nodus_dnac_utxo_result_t *result_out,
                                 bool *trunc_out) {
+    return dnac_msig_utxo_request(client, owner_hex, msig, msig_len, NULL,
+                                  max_results, result_out, trunc_out);
+}
+
+int nodus_client_dnac_msig_utxo_token(nodus_client_t *client,
+                                      const char *owner_hex,
+                                      const uint8_t *msig, size_t msig_len,
+                                      const uint8_t token_id[64],
+                                      int max_results,
+                                      nodus_dnac_utxo_result_t *result_out,
+                                      bool *trunc_out) {
+    if (!token_id) {
+        if (result_out) memset(result_out, 0, sizeof(*result_out));
+        if (trunc_out) *trunc_out = false;
+        return -1;
+    }
+    return dnac_msig_utxo_request(client, owner_hex, msig, msig_len,
+                                  token_id, max_results, result_out,
+                                  trunc_out);
+}
+
+/* token_id NULL = the plain dnac_msig_utxo page (request bytes unchanged);
+ * non-NULL adds "tok" (bstr 64) and checks the reply is of that token
+ * only (dnac_utxo_token_only, the dnac_utxo "tok" check). */
+static int dnac_msig_utxo_request(nodus_client_t *client,
+                                  const char *owner_hex,
+                                  const uint8_t *msig, size_t msig_len,
+                                  const uint8_t *token_id, int max_results,
+                                  nodus_dnac_utxo_result_t *result_out,
+                                  bool *trunc_out) {
     bool trunc = false;
 
     if (!nodus_client_is_ready(client) || !result_out) return -1;
@@ -4083,13 +4120,18 @@ int nodus_client_dnac_msig_utxo(nodus_client_t *client,
     nodus_pending_t *req = alloc_pending(client, txn);
     if (!req) { free(buf); return -1; }
 
-    enc_dnac_query(&enc, txn, client->token, "dnac_msig_utxo", 3);
+    enc_dnac_query(&enc, txn, client->token, "dnac_msig_utxo",
+                   token_id ? 4 : 3);
     cbor_encode_cstr(&enc, "owner");
     cbor_encode_tstr(&enc, owner_hex, 128);
     cbor_encode_cstr(&enc, "msig");
     cbor_encode_bstr(&enc, msig, msig_len);
     cbor_encode_cstr(&enc, "max");
     cbor_encode_uint(&enc, (uint64_t)max_results);
+    if (token_id) {
+        cbor_encode_cstr(&enc, "tok");
+        cbor_encode_bstr(&enc, token_id, 64);
+    }
 
     size_t len = cbor_encoder_len(&enc);
     if (len == 0) { free_pending(client, req); free(buf); return -1; }
@@ -4112,6 +4154,8 @@ int nodus_client_dnac_msig_utxo(nodus_client_t *client,
     int prc = dnac_utxo_parse(req->raw_response, req->raw_response_len,
                               result_out, &trunc, NULL);
     free_pending(client, req);
+    if (prc == 0 && token_id)
+        prc = dnac_utxo_token_only(result_out, token_id);
     if (prc == 0 && trunc_out) *trunc_out = trunc;
     return prc;
 }
@@ -7818,6 +7862,28 @@ int nodus_client_test_parse_msig_utxo(const uint8_t *raw, size_t raw_len,
     memset(out, 0, sizeof(*out));
     *trunc_out = false;
     return dnac_utxo_parse(raw, raw_len, out, trunc_out, NULL);
+}
+
+/* tests/test_msig_query.c — decode + the token-only check of
+ * nodus_client_dnac_msig_utxo_token, over raw reply bytes. */
+int nodus_client_test_parse_msig_utxo_token(const uint8_t *raw,
+                                            size_t raw_len,
+                                            const uint8_t token_id[64],
+                                            nodus_dnac_utxo_result_t *out,
+                                            bool *trunc_out);
+
+int nodus_client_test_parse_msig_utxo_token(const uint8_t *raw,
+                                            size_t raw_len,
+                                            const uint8_t token_id[64],
+                                            nodus_dnac_utxo_result_t *out,
+                                            bool *trunc_out) {
+    bool trunc = false;
+    memset(out, 0, sizeof(*out));
+    *trunc_out = false;
+    int rc = dnac_utxo_parse(raw, raw_len, out, &trunc, NULL);
+    if (rc == 0) rc = dnac_utxo_token_only(out, token_id);
+    if (rc == 0) *trunc_out = trunc;
+    return rc;
 }
 
 /* tests/test_msig_query.c — the dnac_msig_utxo "nul" reply decode and the

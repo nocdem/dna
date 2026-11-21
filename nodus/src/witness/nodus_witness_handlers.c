@@ -879,7 +879,9 @@ static void dnac_utxo_answer_send(nodus_witness_t *w,
  *     a bad `msig` is refused, never treated as absent; dnac_msig_utxo's
  *     optional `nul` (2026-10-13, nodus-cli `msig sign`'s input check) an
  *     array of 1..NODUS_DNAC_MSIG_MAX_NULS strictly ascending 64-byte
- *     bstr, exclusive with `max` → PROTOCOL_ERROR;
+ *     bstr, exclusive with `max` → PROTOCOL_ERROR; dnac_msig_utxo's
+ *     optional `tok` (BUGS.md W-17, dnac_utxo's key) one 64-byte bstr,
+ *     exclusive with `nul` → PROTOCOL_ERROR;
  *  c. ONCE, after the loop: dna_msig_desc_parse(msig) == 0,
  *     dna_msig_address(msig) == owner (64 raw bytes), and the session's
  *     authenticated public key (conn->peer_pk: nodus_auth.c on the
@@ -912,6 +914,9 @@ typedef struct {
     bool           have_nul;
     uint32_t       n_nul;
     const uint8_t *nul[NODUS_DNAC_MSIG_MAX_NULS];
+    /* dnac_msig_utxo "tok" (BUGS.md W-17): points into the payload */
+    bool           have_tok;
+    const uint8_t *tok;
 } msig_query_args_t;
 
 /* THE GATE (a → b → c above). `history` selects the method's own keys:
@@ -1005,6 +1010,18 @@ static int msig_query_open(struct nodus_tcp_conn *conn,
             a->have_nul = true;
             continue;
         }
+        if (!history && key_match(&key, "tok")) {
+            val = cbor_decode_next(&dec);
+            if (a->have_tok || val.type != CBOR_ITEM_BSTR ||
+                val.bstr.len != 64) {
+                send_error(conn, txn_id, NODUS_ERR_PROTOCOL_ERROR,
+                           "tok must be one 64-byte token id");
+                return -1;
+            }
+            a->tok = val.bstr.ptr;
+            a->have_tok = true;
+            continue;
+        }
         if (!history && key_match(&key, "max")) {
             seen = &a->have_max;    slot = &a->max;
         } else if (history && key_match(&key, "limit")) {
@@ -1053,6 +1070,10 @@ static int msig_query_open(struct nodus_tcp_conn *conn,
     } else if (a->have_max && a->have_nul) {
         send_error(conn, txn_id, NODUS_ERR_PROTOCOL_ERROR,
                    "max and nul are exclusive");
+        return -1;
+    } else if (a->have_tok && a->have_nul) {
+        send_error(conn, txn_id, NODUS_ERR_PROTOCOL_ERROR,
+                   "tok and nul are exclusive");
         return -1;
     }
 
@@ -1189,9 +1210,11 @@ static void handle_dnac_msig_utxo(nodus_witness_t *w,
     int max_results = a.have_max ? (int)a.max : DNAC_MAX_UTXO_RESULTS;
 
     /* One more than the page: a (max + 1)-th row is what "trunc" means.
-     * nodus_witness_utxo_by_owner orders by (amount DESC, nullifier ASC),
-     * a total order, so the first `max` rows are the ones dnac_utxo would
-     * have answered with the same max. */
+     * nodus_witness_utxo_by_owner (and its "tok" form _token, BUGS.md
+     * W-17: the filter is applied before the page, so another token's
+     * coins cannot push this token's out of it) orders by (amount DESC,
+     * nullifier ASC), a total order, so the first `max` rows are the ones
+     * dnac_utxo would have answered with the same max and tok. */
     nodus_witness_utxo_entry_t *utxos =
         calloc((size_t)max_results + 1u, sizeof(nodus_witness_utxo_entry_t));
     if (!utxos) {
@@ -1201,8 +1224,11 @@ static void handle_dnac_msig_utxo(nodus_witness_t *w,
     }
 
     int count = 0;
-    if (nodus_witness_utxo_by_owner(w, a.owner, utxos, max_results + 1,
-                                    &count) != 0) {
+    if ((a.have_tok
+            ? nodus_witness_utxo_by_owner_token(w, a.owner, a.tok, utxos,
+                                                max_results + 1, &count)
+            : nodus_witness_utxo_by_owner(w, a.owner, utxos,
+                                          max_results + 1, &count)) != 0) {
         /* §8.6 item 7: a store fault is never an empty list here */
         free(utxos);
         send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,

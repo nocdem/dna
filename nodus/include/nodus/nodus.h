@@ -2514,8 +2514,17 @@ void nodus_client_free_addr_history_result(nodus_dnac_addr_history_result_t *res
  *                            coin that is missing, spent or another
  *                            owner's is simply absent — and "max" must be
  *                            absent (both → PROTOCOL_ERROR). Not given:
- *                            the page below, exactly as before (the web
- *                            wallet's request).
+ *                            the page below, exactly as before.
+ *                            "tok" bstr exactly 64 bytes (optional; the
+ *                            web wallet's vault coin list, BUGS.md W-17;
+ *                            the same key dnac_utxo takes, decision
+ *                            2026-10-22-testnet-test-tokens-faucet-dex.md
+ *                            answer 3): the page lists only coins of that
+ *                            token id (all-zero = native), same order,
+ *                            "max" and "trunc" applied to the filtered
+ *                            list. "tok" and "nul" are exclusive (both →
+ *                            PROTOCOL_ERROR). A node that predates "tok"
+ *                            skips it and answers every token.
  *   dnac_msig_addr_history:  "limit", "before", "bi", "bq" exactly as
  *                            dnac_addr_history above
  *   Each key at most once; a known key of the wrong type or out of
@@ -2600,6 +2609,27 @@ int nodus_client_dnac_msig_utxo(nodus_client_t *client,
                                 int max_results,
                                 nodus_dnac_utxo_result_t *result_out,
                                 bool *trunc_out);
+
+/**
+ * nodus_client_dnac_msig_utxo for ONE token: sends "tok" (bstr 64) and the
+ * node lists only the vault's coins of that token (all-zero = native),
+ * same order, page size and "trunc" (BUGS.md W-17: without it, a coin of
+ * another token with a larger raw amount pushes the native coins out of
+ * the 100-coin page). The reply is checked as nodus_client_dnac_utxo_token
+ * checks its own: a node that predates "tok" answers every token, and a
+ * reply holding a coin of another token is REFUSED (freed, result empty)
+ * with NODUS_CLIENT_ERR_TOKEN_FILTER_IGNORED.
+ * @param token_id  exactly 64 bytes
+ * @return as nodus_client_dnac_msig_utxo, plus
+ *         NODUS_CLIENT_ERR_TOKEN_FILTER_IGNORED.
+ */
+int nodus_client_dnac_msig_utxo_token(nodus_client_t *client,
+                                      const char *owner_hex,
+                                      const uint8_t *msig, size_t msig_len,
+                                      const uint8_t token_id[64],
+                                      int max_results,
+                                      nodus_dnac_utxo_result_t *result_out,
+                                      bool *trunc_out);
 
 /**
  * A vault member's view of NAMED coins of the multisig address

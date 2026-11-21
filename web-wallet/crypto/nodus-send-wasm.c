@@ -5230,8 +5230,14 @@ static int nsw_ms_query_fail(int rc, const char *what) {
 /* dnac_msig_utxo for the vault in use: its native coins with an amount,
  * amount descending (the node's order), at most NSW_MS_MAX_COINS; the
  * unlock height kept (nsw_msig_build drops a coin still locked at its tip).
- * A row owned by another address, or a repeated coin, makes the whole
- * answer invalid (nsw_list's rule).
+ * The request is the STRICT token-filtered call with the all-zero id
+ * (nodus.h dnac_msig_utxo "tok", BUGS.md W-17), nsw_list's rule: the node
+ * pages the native coins only, so coins of another token with a larger
+ * raw amount cannot push them out of the 100-coin page; a node that
+ * ignores "tok" answers every token and the call refuses that answer
+ * (-3) — no list, never a fallback to the unfiltered page.
+ * A row owned by another address, a coin of another token, or a repeated
+ * coin makes the whole answer invalid.
  * @return 0 (nsw_msig_coin_* / nsw_msig_coins_full), NSW_MS_UNSUPPORTED,
  *         or -1 (reason in nsw_error). The coins held before are dropped
  *         either way. */
@@ -5243,10 +5249,12 @@ int nsw_msig_coins(void) {
     nodus_dnac_utxo_result_t res;
     memset(&res, 0, sizeof(res));
     bool trunc = false;
-    int rc = nodus_client_dnac_msig_utxo(&g_client, g_ms.addr_hex, g_ms.desc,
-                                         g_ms.desc_len,
-                                         NODUS_DNAC_MAX_UTXO_RESULTS, &res,
-                                         &trunc);
+    static const uint8_t zero64[64] = {0};
+    int rc = nodus_client_dnac_msig_utxo_token(&g_client, g_ms.addr_hex,
+                                               g_ms.desc, g_ms.desc_len,
+                                               zero64,
+                                               NODUS_DNAC_MAX_UTXO_RESULTS,
+                                               &res, &trunc);
     if (g_cancel) {
         nodus_client_free_utxo_result(&res);
         return nsw_end(-1);
@@ -5255,17 +5263,17 @@ int nsw_msig_coins(void) {
         nodus_client_free_utxo_result(&res);
         return nsw_end(nsw_ms_query_fail(rc, "coins"));
     }
-    static const uint8_t zero64[64] = {0};
     int bad = res.count < 0 || res.count > (int)NODUS_DNAC_MAX_UTXO_RESULTS ||
               (res.count > 0 && !res.entries);
     int native = 0;
     for (int i = 0; !bad && i < res.count; i++) {
         const nodus_dnac_utxo_entry_t *e = &res.entries[i];
         if (strncmp(e->owner, g_ms.addr_hex, 128) != 0) { bad = 1; break; }
+        if (memcmp(e->token_id, zero64, 64) != 0) { bad = 1; break; }
         for (int k = 0; k < i; k++)
             if (memcmp(res.entries[k].nullifier, e->nullifier, 64) == 0) bad = 1;
         if (bad) break;
-        if (e->amount == 0 || memcmp(e->token_id, zero64, 64) != 0) continue;
+        if (e->amount == 0) continue;
         native++;
         if (g_ms.n_coins >= NSW_MS_MAX_COINS) continue;
         nsw_ms_coin_t *c = &g_ms.coins[g_ms.n_coins++];

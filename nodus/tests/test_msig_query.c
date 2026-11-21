@@ -119,6 +119,18 @@
  *                    truncated and lacks the smallest coin; "nul" naming
  *                    that coin answers it — the 100-coin cap no longer
  *                    hides an input.
+ *  t_msig_utxo_token dnac_msig_utxo "tok" (BUGS.md W-17): 101 token coins
+ *                    larger than the vault's two native coins fill the
+ *                    unfiltered page (truncated, no native coin in it);
+ *                    tok zero = both native coins, not truncated, and
+ *                    the client's token call accepts it; tok A = A's
+ *                    coins, "max" and "trunc" applied to the filtered
+ *                    list; another owner's native coin is absent; the
+ *                    client's token call REFUSES the unfiltered (mixed)
+ *                    answer with NODUS_CLIENT_ERR_TOKEN_FILTER_IGNORED and
+ *                    frees it; tok of 63 bytes / as a text string /
+ *                    repeated / together with "nul" → PROTOCOL_ERROR; a
+ *                    non-member with tok → NOT_AUTHENTICATED.
  *
  * ── WHAT IT REQUIRES ────────────────────────────────────────────────────
  * Compile flags: none beyond a default build (the target compiles
@@ -191,6 +203,11 @@ int nodus_client_test_parse_msig_utxo(const uint8_t *raw, size_t raw_len,
                                       nodus_dnac_utxo_result_t *out,
                                       bool *trunc_out);
 int nodus_client_test_msig_error_rc(const uint8_t *raw, size_t raw_len);
+int nodus_client_test_parse_msig_utxo_token(const uint8_t *raw,
+                                            size_t raw_len,
+                                            const uint8_t token_id[64],
+                                            nodus_dnac_utxo_result_t *out,
+                                            bool *trunc_out);
 int nodus_client_test_parse_utxo_token(const uint8_t *raw, size_t raw_len,
                                        const uint8_t token_id[64],
                                        nodus_dnac_utxo_result_t *out);
@@ -1877,6 +1894,149 @@ static void t_dnac_utxo_token_strict_tid(void)
           "unfiltered: a repeated tid is refused (last one does not win)");
 }
 
+/* dnac_msig_utxo "tok" (BUGS.md W-17). */
+static reply_t *msig_utxo_tok(fx_t *f, const char *owner, const desc_t *d,
+                              const void *tok, size_t tok_len, bool tok_bstr,
+                              bool with_max, uint64_t max)
+{
+    arg_t a[4];
+    size_t n = 0;
+    a[n++] = (arg_t)ARG_T("owner", owner, strlen(owner));
+    a[n++] = (arg_t)ARG_B("msig", d->d, d->len);
+    if (with_max) a[n++] = (arg_t)ARG_U("max", max);
+    if (tok) a[n++] = tok_bstr ? (arg_t)ARG_B("tok", tok, tok_len)
+                               : (arg_t)ARG_T("tok", tok, tok_len);
+    return call(f, "dnac_msig_utxo",
+                build_req("dnac_msig_utxo", a, n, false));
+}
+
+static void t_msig_utxo_token(void)
+{
+    fx_t f; desc_t d;
+    char other[129];
+    uint8_t tokA[64], tok0[64];
+    nodus_dnac_utxo_result_t res;
+    bool trunc = false;
+    reply_t *r;
+
+    fx_open(&f, "msigtok");
+    desc_make(&d, K012, 3);
+    memset(other, 'f', 128); other[128] = '\0';
+    memset(tokA, 0xA1, 64); memset(tok0, 0, 64);
+
+    plant_coin(&f, d.owner, 0xF1, 300);           /* native */
+    plant_coin(&f, d.owner, 0xF2, 200);           /* native */
+    for (int c = 1; c <= 101; c++)                /* token A, all larger */
+        plant_coin_tok(&f, d.owner, (uint8_t)c, 1000u + (uint64_t)c, 0xA1);
+    plant_coin(&f, other, 0xF3, 999999);          /* another owner's */
+    fx_session(&f, true, 1);
+
+    /* no tok: the unchanged page — 100 token coins, truncated, the
+     * native coins pushed out of it (the W-17 defect on the old call) */
+    r = msig_utxo_tok(&f, d.owner, &d, NULL, 0, true, false, 0);
+    CHECK(r->type == 'r' && r->rkeys == 4 && r->has_trunc,
+          "no tok: the unchanged four-key answer");
+    CHECK(nodus_client_test_parse_msig_utxo(r->payload, r->len, &res,
+                                            &trunc) == 0 &&
+          res.count == NODUS_DNAC_MAX_UTXO_RESULTS && trunc,
+          "no tok: a full, truncated page");
+    {
+        int native = 0;
+        for (int i = 0; i < res.count; i++)
+            if (memcmp(res.entries[i].token_id, tok0, 64) == 0) native++;
+        CHECK(native == 0, "no tok: no native coin is in the page");
+    }
+    nodus_client_free_utxo_result(&res);
+    trunc = true;
+    CHECK(nodus_client_test_parse_msig_utxo_token(r->payload, r->len, tok0,
+                                                  &res, &trunc)
+          == NODUS_CLIENT_ERR_TOKEN_FILTER_IGNORED &&
+          res.entries == NULL && res.count == 0 && !trunc,
+          "client: the mixed answer (a node that skips tok) is refused, "
+          "freed");
+
+    /* tok zero: both native coins, amount DESC, not truncated */
+    r = msig_utxo_tok(&f, d.owner, &d, tok0, 64, true, false, 0);
+    CHECK(r->type == 'r' && r->rkeys == 4 && r->has_trunc &&
+          strcmp(r->last_rkey, "trunc") == 0,
+          "tok: the same four-key shape, trunc LAST");
+    trunc = true;
+    CHECK(nodus_client_test_parse_msig_utxo_token(r->payload, r->len, tok0,
+                                                  &res, &trunc) == 0 &&
+          res.count == 2 && !trunc &&
+          res.entries[0].amount == 300 && res.entries[1].amount == 200 &&
+          strcmp(res.entries[0].owner, d.owner) == 0,
+          "tok zero: the vault's two native coins, not truncated "
+          "(another owner's coin absent)");
+    nodus_client_free_utxo_result(&res);
+    CHECK(nodus_client_test_parse_msig_utxo_token(r->payload, r->len, tokA,
+                                                  &res, &trunc)
+          == NODUS_CLIENT_ERR_TOKEN_FILTER_IGNORED,
+          "client: a native-only answer is refused for a token A request");
+
+    /* tok A: "max" and "trunc" apply to the filtered list */
+    r = msig_utxo_tok(&f, d.owner, &d, tokA, 64, true, true, 2);
+    CHECK(nodus_client_test_parse_msig_utxo_token(r->payload, r->len, tokA,
+                                                  &res, &trunc) == 0 &&
+          res.count == 2 && trunc &&
+          res.entries[0].amount == 1101 && res.entries[1].amount == 1100,
+          "tok A, max 2: the two largest A coins, truncated");
+    nodus_client_free_utxo_result(&res);
+    r = msig_utxo_tok(&f, d.owner, &d, tok0, 64, true, true, 1);
+    CHECK(nodus_client_test_parse_msig_utxo_token(r->payload, r->len, tok0,
+                                                  &res, &trunc) == 0 &&
+          res.count == 1 && trunc && res.entries[0].amount == 300,
+          "tok zero, max 1: the larger native coin, truncated");
+    nodus_client_free_utxo_result(&res);
+
+    /* refusals */
+    expect_err(msig_utxo_tok(&f, d.owner, &d, tokA, 63, true, false, 0),
+               NODUS_ERR_PROTOCOL_ERROR, "tok of 63 bytes refused");
+    expect_err(msig_utxo_tok(&f, d.owner, &d, d.owner, 64, false, false, 0),
+               NODUS_ERR_PROTOCOL_ERROR, "tok as a text string refused");
+    {
+        arg_t a[4] = { ARG_T("owner", d.owner, 128),
+                       ARG_B("msig", d.d, d.len),
+                       ARG_B("tok", tokA, 64), ARG_B("tok", tok0, 64) };
+        expect_err(call(&f, "dnac_msig_utxo",
+                        build_req("dnac_msig_utxo", a, 4, false)),
+                   NODUS_ERR_PROTOCOL_ERROR, "a repeated tok refused");
+    }
+    {
+        /* "nul" naming one native coin, plus "tok" */
+        cbor_encoder_t enc;
+        uint8_t el[64];
+        cbor_encoder_init(&enc, g_req, sizeof(g_req));
+        cbor_encode_map(&enc, 4);
+        cbor_encode_cstr(&enc, "t"); cbor_encode_uint(&enc, 77);
+        cbor_encode_cstr(&enc, "y"); cbor_encode_cstr(&enc, "q");
+        cbor_encode_cstr(&enc, "q"); cbor_encode_cstr(&enc, "dnac_msig_utxo");
+        cbor_encode_cstr(&enc, "a");
+        cbor_encode_map(&enc, 4);
+        cbor_encode_cstr(&enc, "owner");
+        cbor_encode_tstr(&enc, d.owner, 128);
+        cbor_encode_cstr(&enc, "msig");
+        cbor_encode_bstr(&enc, d.d, d.len);
+        cbor_encode_cstr(&enc, "nul");
+        cbor_encode_array(&enc, 1);
+        memset(el, 0xF1, sizeof(el));
+        cbor_encode_bstr(&enc, el, 64);
+        cbor_encode_cstr(&enc, "tok");
+        cbor_encode_bstr(&enc, tok0, 64);
+        size_t len = cbor_encoder_len(&enc);
+        CHECK(len > 0, "tok + nul request encodes");
+        expect_err(call(&f, "dnac_msig_utxo", len), NODUS_ERR_PROTOCOL_ERROR,
+                   "tok together with nul refused");
+    }
+
+    /* the member gate is unchanged with tok */
+    fx_session(&f, true, 3);
+    expect_err(msig_utxo_tok(&f, d.owner, &d, tok0, 64, true, false, 0),
+               NODUS_ERR_NOT_AUTHENTICATED,
+               "tok does not widen the gate: a non-member is refused");
+    fx_close(&f);
+}
+
 int main(void)
 {
     printf("=== dnac_msig_utxo / dnac_msig_addr_history (vault member) ===\n");
@@ -1895,6 +2055,7 @@ int main(void)
     t_error_mapping();
     t_nul();
     t_nul_beyond_page();
+    t_msig_utxo_token();
     printf("test_msig_query: ALL %d checks passed\n", g_checks);
     return 0;
 }
