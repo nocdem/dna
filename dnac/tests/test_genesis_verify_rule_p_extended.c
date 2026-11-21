@@ -47,6 +47,10 @@ static void build_valid_genesis(dnac_transaction_t *tx) {
 
     /* chain_def trailer with 7 distinct pubkeys. */
     tx->has_chain_def = true;
+    /* Rule P.2 reads the chain's committed supply from chain_def
+     * (initial_supply_raw, S1); the official DNA chain commits
+     * DNAC_DEFAULT_TOTAL_SUPPLY. */
+    tx->chain_def.initial_supply_raw = DNAC_DEFAULT_TOTAL_SUPPLY;
     tx->chain_def.initial_validator_count = DNAC_COMMITTEE_SIZE;
     for (int i = 0; i < DNAC_COMMITTEE_SIZE; i++) {
         for (int b = 0; b < DNAC_PUBKEY_SIZE; b++) {

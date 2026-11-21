@@ -22,7 +22,7 @@ int main(void) {
     /* Build an UNSTAKE TX with a signer and some chain_id — nothing else. */
     dnac_transaction_t tx;
     memset(&tx, 0, sizeof(tx));
-    tx.version = 1;
+    tx.version = DNAC_PROTOCOL_VERSION;
     tx.type = DNAC_TX_UNSTAKE;
     tx.timestamp = 1744812345ULL;
     for (int i = 0; i < 32; i++) tx.chain_id[i] = 0xC1;
@@ -37,15 +37,17 @@ int main(void) {
     size_t  len = 0;
     CHECK(dnac_tx_serialize(&tx, buf, sizeof(buf), &len) == DNAC_SUCCESS);
 
-    /* Expected size: header(74) + input_count(1)=0 + output_count(1)=0 +
-     * witness_count(1)=0 + signer_count(1) + 1×signer(2592+4627) +
-     * chain_def_flag(1) = 74 + 1 + 1 + 1 + 1 + 7219 + 1 = 7298
+    /* Expected size: header(82, DNAC_TX_HEADER_SIZE) + input_count(1)=0 +
+     * output_count(1)=0 + witness_count(1)=0 + signer_count(1) +
+     * 1×signer(2592+4627) + chain_def_flag(1) = 82 + 1 + 1 + 1 + 1 + 7219 + 1
+     * = 7306
      * (No appended fields. Any mismatch means someone added an UNSTAKE branch
      * that shouldn't exist.)
      *
      * Compute expected length programmatically and verify equality. */
     size_t expected = 0;
     expected += 1 + 1 + 8 + DNAC_TX_HASH_SIZE;                  /* version + type + timestamp + tx_hash */
+    expected += 8;                                               /* committed_fee (v2 header) */
     expected += 1;                                               /* input_count */
     expected += 1;                                               /* output_count */
     expected += 1;                                               /* witness_count */

@@ -25,7 +25,7 @@ static void fill_signer(dnac_transaction_t *tx) {
 
 static void common_fields(dnac_transaction_t *tx) {
     memset(tx, 0, sizeof(*tx));
-    tx->version = 1;
+    tx->version = DNAC_PROTOCOL_VERSION;
     tx->timestamp = 1744812345ULL;
     for (int i = 0; i < 32; i++) tx->chain_id[i] = 0xC1;
     fill_signer(tx);

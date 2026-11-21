@@ -18,7 +18,7 @@
 int main(void) {
     dnac_transaction_t tx;
     memset(&tx, 0, sizeof(tx));
-    tx.version = 1;
+    tx.version = DNAC_PROTOCOL_VERSION;
     tx.type = DNAC_TX_UNDELEGATE;
     tx.timestamp = 1744812347ULL;
     for (int i = 0; i < 32; i++) tx.chain_id[i] = 0xC3;

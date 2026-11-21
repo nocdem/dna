@@ -59,8 +59,12 @@ int main(void) {
     CHECK(count == 0);
 
     /* -----------------------------------------------------------------
-     * dnac_get_committee
+     * dnac_get_committee — out[] must hold DNAC_MAX_ACTIVE_VALIDATORS
+     * entries (dnac.h contract, ~336 KB): heap, never a stack array.
      * ---------------------------------------------------------------*/
+    dnac_validator_list_entry_t *committee =
+        calloc((size_t)DNAC_MAX_ACTIVE_VALIDATORS, sizeof(*committee));
+    CHECK(committee != NULL);
 
     /* NULL out → INVALID_PARAM. */
     count = 0xDEADBEEF;
@@ -68,14 +72,15 @@ int main(void) {
           == DNAC_ERROR_INVALID_PARAM);
 
     /* NULL count_out → INVALID_PARAM. */
-    CHECK(dnac_get_committee(NULL, entries, NULL)
+    CHECK(dnac_get_committee(NULL, committee, NULL)
           == DNAC_ERROR_INVALID_PARAM);
 
     /* No live witness → NOT_INITIALIZED; count zeroed. */
     count = 0xDEADBEEF;
-    rc = dnac_get_committee(NULL, entries, &count);
+    rc = dnac_get_committee(NULL, committee, &count);
     CHECK(rc == DNAC_ERROR_NOT_INITIALIZED);
     CHECK(count == 0);
+    free(committee);
 
     printf("test_validator_queries_stub: ALL CHECKS PASSED\n");
     return 0;

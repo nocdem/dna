@@ -1,8 +1,12 @@
-/* Test: DNAC version reflects stake v1 feature branch bump.
+/* Test: the DNAC version numbers and string agree with the release.
  *
- * This test locks the version numbers for Phase 1 completion.
- * When the feature lands on main and the suffix is dropped,
- * this test will be updated along with the release bump.
+ * What it proves: DNAC_VERSION_MAJOR / MINOR / PATCH in dnac/version.h are
+ * the released numbers below, and DNAC_VERSION_STRING spells exactly those
+ * numbers with no suffix. It locks the version: every DNAC release bump
+ * updates the expected numbers here in the same commit.
+ * Compile flags: none. Environment: none. Leaves nothing behind.
+ * False pass: none beyond a bump that edits this file to match a wrong
+ * header; it does not check dnac_get_version() at run time.
  */
 #include "dnac/version.h"
 #include <stdio.h>
@@ -18,15 +22,16 @@
 } while (0)
 
 int main(void) {
-    /* Phase 1 Task 4: DNAC bumped from 0.16.0 to 0.17.0-stake.wip */
     CHECK_EQ_INT(DNAC_VERSION_MAJOR, 0);
-    CHECK_EQ_INT(DNAC_VERSION_MINOR, 17);    /* bumped from 16 */
-    CHECK_EQ_INT(DNAC_VERSION_PATCH, 0);
+    CHECK_EQ_INT(DNAC_VERSION_MINOR, 22);
+    CHECK_EQ_INT(DNAC_VERSION_PATCH, 3);
 
-    /* String must contain -stake.wip suffix so debug logs make origin obvious */
-    if (strstr(DNAC_VERSION_STRING, "stake.wip") == NULL) {
-        fprintf(stderr, "test_version_bump: FAIL - VERSION_STRING '%s' missing 'stake.wip' suffix\n",
-                DNAC_VERSION_STRING);
+    char expect[32];
+    snprintf(expect, sizeof expect, "%d.%d.%d", DNAC_VERSION_MAJOR,
+             DNAC_VERSION_MINOR, DNAC_VERSION_PATCH);
+    if (strcmp(DNAC_VERSION_STRING, expect) != 0) {
+        fprintf(stderr, "test_version_bump: FAIL - VERSION_STRING '%s' != '%s'\n",
+                DNAC_VERSION_STRING, expect);
         return 1;
     }
 

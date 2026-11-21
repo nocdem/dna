@@ -1,7 +1,9 @@
 /* Verifies Task 17 — DELEGATE TX appended-field serialization.
  *
- * - Round-trip: serialize -> deserialize preserves validator_pubkey exactly.
- * - KAT byte layout: wire bytes at appended offset match validator_pubkey.
+ * - Round-trip: serialize -> deserialize preserves validator_pubkey and
+ *   delegation_amount exactly.
+ * - KAT byte layout: the appended block is validator_pubkey followed by
+ *   delegation_amount (u64 big-endian), then the chain_def flag byte 0.
  * - Hash binds validator_pubkey: mutating one byte changes tx_hash.
  */
 
@@ -18,7 +20,7 @@
 int main(void) {
     dnac_transaction_t tx;
     memset(&tx, 0, sizeof(tx));
-    tx.version = 1;
+    tx.version = DNAC_PROTOCOL_VERSION;
     tx.type = DNAC_TX_DELEGATE;
     tx.timestamp = 1744812346ULL;
     for (int i = 0; i < 32; i++) tx.chain_id[i] = 0xC2;
@@ -30,6 +32,9 @@ int main(void) {
     for (size_t i = 0; i < DNAC_PUBKEY_SIZE; i++) {
         tx.delegate_fields.validator_pubkey[i] = (uint8_t)(i & 0xff);
     }
+    /* delegation_amount (v0.17.1): 0x0102030405060708, so the BE wire
+     * must read 01 02 03 04 05 06 07 08. */
+    tx.delegate_fields.delegation_amount = 0x0102030405060708ULL;
 
     /* Compute hash (binds appended fields). */
     CHECK(dnac_tx_compute_hash(&tx, tx.tx_hash) == DNAC_SUCCESS);
@@ -48,13 +53,19 @@ int main(void) {
     CHECK(memcmp(round->delegate_fields.validator_pubkey,
                  tx.delegate_fields.validator_pubkey,
                  DNAC_PUBKEY_SIZE) == 0);
+    CHECK(round->delegate_fields.delegation_amount == 0x0102030405060708ULL);
 
-    /* KAT: validator_pubkey appended block sits immediately before the
-     * trailing chain_def flag byte (1, has_chain_def=false). */
-    size_t appended_start = len - 1 - DNAC_PUBKEY_SIZE;
+    /* KAT: the appended block validator_pubkey[2592] || delegation_amount
+     * (u64 BE) sits immediately before the trailing chain_def flag byte
+     * (1, has_chain_def=false). */
+    size_t appended_start = len - 1 - 8 - DNAC_PUBKEY_SIZE;
     for (size_t i = 0; i < DNAC_PUBKEY_SIZE; i++) {
         CHECK(buf[appended_start + i] == (uint8_t)(i & 0xff));
     }
+    for (size_t i = 0; i < 8; i++) {
+        CHECK(buf[appended_start + DNAC_PUBKEY_SIZE + i] == (uint8_t)(i + 1));
+    }
+    CHECK(buf[len - 1] == 0);
 
     /* Hash binds validator_pubkey. */
     dnac_transaction_t tx_mutated = tx;
