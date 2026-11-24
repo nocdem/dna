@@ -181,6 +181,14 @@ struct nodus_witness_p2p {
     bool                        lane_live;
     p2p_lane_slot_t             slots[CMT_CONR_MAX_PEERS];
     bool                        any_pending_stop;
+    /* BUGS.md P-03: block sync's StopPeerForError for a peer that holds
+     * NO index (a full table) — deferred by peer ID, since the peer has no
+     * slot to carry `pending_stop`. One entry per peer ID (a repeat keeps
+     * the first reason), so the list never outgrows the connected peers;
+     * grown on demand, emptied by process_pending_stops. */
+    char                      (*stop_ids)[CMT_P2P_ID_CAP];
+    int                        *stop_reasons;
+    size_t                      stop_n, stop_cap;
     /* A reactor call made from a p2p callback (receive, InitPeer,
      * AddPeer, RemovePeer) returned CMT_FAULT — node-local (W1.7). The
      * callback has no caller to hand it to, so it is kept here and
@@ -985,6 +993,18 @@ static void process_pending_stops(nodus_witness_p2p_t *p)
             cmt_p2p_switch_stop_peer_for_error(&p->host.sw, peer, reason);
         }
     }
+    /* P-03: the slotless peers, found again by ID (a peer that left in
+     * the meantime is skipped, as the slot rows skip a NULL peer) */
+    for (size_t k = 0; k < p->stop_n; k++) {
+        cmt_p2p_peer_t *peer = cmt_p2p_peer_set_get(
+                                   cmt_p2p_switch_peers(&p->host.sw),
+                                   p->stop_ids[k]);
+        if (peer != NULL) {
+            cmt_p2p_switch_stop_peer_for_error(&p->host.sw, peer,
+                                               p->stop_reasons[k]);
+        }
+    }
+    p->stop_n = 0;
 }
 
 /* CONSENSUS shim reactor (channels 0x20-0x23, cmt_conr_get_channels). */
@@ -1749,10 +1769,47 @@ static void bs_broadcast(void *ctx, const uint8_t *msg, size_t len)
     (void)cmt_p2p_switch_broadcast(&p->host.sw, CMT_BSYNC_CHANNEL, msg, len);
 }
 
+/* P-03: queue a stop for a connected peer with no index, by its ID. 0 /
+ * -1 (the ID does not fit, or the list could not grow). */
+static int bs_stop_by_id(nodus_witness_p2p_t *p, const char *peer_id,
+                         int reason)
+{
+    size_t idlen = strnlen(peer_id, CMT_P2P_ID_CAP);
+
+    if (idlen == 0 || idlen >= CMT_P2P_ID_CAP) {
+        return -1;
+    }
+    for (size_t k = 0; k < p->stop_n; k++) {
+        if (strcmp(p->stop_ids[k], peer_id) == 0) {
+            return 0;                       /* already queued */
+        }
+    }
+    if (p->stop_n == p->stop_cap) {
+        size_t cap = p->stop_cap ? p->stop_cap * 2u : 8u;
+        char (*ids)[CMT_P2P_ID_CAP] = realloc(p->stop_ids,
+                                              cap * sizeof(*ids));
+        if (ids == NULL) {
+            return -1;
+        }
+        p->stop_ids = ids;
+        int *rs = realloc(p->stop_reasons, cap * sizeof(*rs));
+        if (rs == NULL) {
+            return -1;
+        }
+        p->stop_reasons = rs;
+        p->stop_cap = cap;
+    }
+    memcpy(p->stop_ids[p->stop_n], peer_id, idlen + 1u);
+    p->stop_reasons[p->stop_n] = reason;
+    p->stop_n++;
+    return 0;
+}
+
 /* switch.go:336-359 StopPeerForError, DEFERRED like the other lane rows:
  * the peer by ID (a peer no longer connected is skipped — reactor.go:
- * 442-443, :661, :672), then its index. A connected peer with no
- * index cannot be deferred — logged (header). */
+ * 442-443, :661, :672), then its index. A connected peer with no index
+ * (block sync serves and reads such a peer too) is deferred by its ID
+ * instead (BUGS.md P-03) — the same stop, at the same point. */
 static void bs_stop_peer(void *ctx, const char *peer_id, int reason)
 {
     nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
@@ -1765,8 +1822,14 @@ static void bs_stop_peer(void *ctx, const char *peer_id, int reason)
     }
     i = lane_find(p, peer);
     if (i < 0) {
-        QGP_LOG_WARN(LOG_TAG, "blocksync asked to stop %s (reason %d) but the "
-                     "peer holds no index — not stopped", peer_id, reason);
+        if (bs_stop_by_id(p, peer_id, NODUS_P2P_STOP_BSYNC_BASE + reason)
+            != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "blocksync asked to stop %s (reason %d), "
+                          "a peer with no index, and the stop could not be "
+                          "queued — not stopped", peer_id, reason);
+            return;
+        }
+        p->any_pending_stop = true;
         return;
     }
     p->slots[i].pending_stop = NODUS_P2P_STOP_BSYNC_BASE + reason;
@@ -2238,6 +2301,8 @@ void nodus_witness_p2p_free(nodus_witness_p2p_t *p)
     free(p->ext_sigs);
     free(p->ext_load_arena.buf);
     free(p->part_arena.buf);
+    free(p->stop_ids);
+    free(p->stop_reasons);
     free(p);
 }
 
@@ -2354,6 +2419,14 @@ int nodus_witness_p2p_lane_index(const nodus_witness_p2p_t *p, const char *peer_
         return -1;
     }
     return lane_find(p, peer);
+}
+
+void nodus_witness_p2p_bsync_stop_peer(nodus_witness_p2p_t *p,
+                                       const char *peer_id, int reason)
+{
+    if (p != NULL && peer_id != NULL) {
+        bs_stop_peer(p, peer_id, reason);
+    }
 }
 
 bool nodus_witness_p2p_send(nodus_witness_p2p_t *p, const char *peer_id,

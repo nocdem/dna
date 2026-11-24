@@ -145,6 +145,9 @@
  *  (3b) A NON-VALIDATOR EVICTS NOBODY: the stopped filler dials B again, is
  *       admitted, holds NO index (today's behaviour, unchanged) and nobody
  *       is disconnected (129 peers, V and F0 keep theirs).
+ *  (3c) (BUGS.md P-03) block sync's StopPeerForError for that filler,
+ *       which holds no index, stops it at the next poll (asked twice, one
+ *       stop); every other peer stays.
  *
  * ── WHAT IT REQUIRES ───────────────────────────────────────────────────
  * Compile flags: none beyond a default build (CMT_SOFTWARE_VERSION, which
@@ -2041,6 +2044,12 @@ static bool pred_alone(void *ctx) {
     return nodus_witness_p2p_peer_count((nodus_witness_p2p_t *)ctx) == 0;
 }
 
+/* (3c) `id` is no longer connected to `p` */
+static bool pred_gone(void *ctx) {
+    has_t *x = (has_t *)ctx;
+    return !has_peer(x->p, x->id);
+}
+
 static int part3(void) {
     int rc = 0;
     gfx_t g;
@@ -2157,6 +2166,23 @@ static int part3(void) {
           nodus_witness_p2p_lane_index(B, idv) == 1 &&
           nodus_witness_p2p_lane_index(B, fid[0]) == 0,
           "(3b) nobody was disconnected for it");
+
+    /* (3c) BUGS.md P-03: block sync's StopPeerForError for that peer, which
+     * holds NO index, stops it — deferred by its ID (asked twice: one
+     * queued stop) and carried out at the next poll; nobody else is
+     * stopped. Before the fix it was only logged ("peer holds no index —
+     * not stopped") and the peer stayed connected. */
+    nodus_witness_p2p_bsync_stop_peer(B, fid[x], 1);
+    nodus_witness_p2p_bsync_stop_peer(B, fid[x], 1);
+    {
+        has_t h = { B, fid[x] };
+        CHECK(drive3(B, V, pred_gone, &h, WAIT_MS),
+              "(3c) the peer with no index is stopped by block sync's request");
+    }
+    CHECK(nodus_witness_p2p_peer_count(B) == N_FILL &&
+          nodus_witness_p2p_lane_index(B, idv) == 1 &&
+          nodus_witness_p2p_lane_index(B, fid[0]) == 0,
+          "(3c) only that peer was stopped; the indexed peers stay");
 
 out:
     nodus_witness_p2p_free(V);

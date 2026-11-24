@@ -157,7 +157,8 @@
  * and keeps SERVING (reactor.go:251-305 has no "switched" branch; 709fd12b; at v0.38.26: Receive :348-381 still has none — the new FilterMsgBytes :281-322 does, for a BlockResponse only).
  * Its StopPeerForError is deferred like the others (the peer is found by
  * ID, then by its index); a peer that holds no index (all
- * CMT_CONR_MAX_PEERS in use) cannot be deferred and is only logged.
+ * CMT_CONR_MAX_PEERS in use) is deferred by its peer ID instead and
+ * stopped at the same point (BUGS.md P-03).
  *
  * ── THE CONSENSUS SEAM ─────────────────────────────────────────────────
  * cmt_conr / cmt_memr name a peer by an INDEX (0 .. CMT_CONR_MAX_PEERS−1).
@@ -352,6 +353,13 @@ bool nodus_witness_p2p_has_peer(const nodus_witness_p2p_t *p, const char *peer_i
  *  peer `peer_id` holds, or -1 (not connected, or connected without an
  *  index — THE CONSENSUS SEAM's full table). Read-only (tests). */
 int  nodus_witness_p2p_lane_index(const nodus_witness_p2p_t *p, const char *peer_id);
+/** Block sync's StopPeerForError row (the `stop_peer_for_error` of
+ *  nodus_witness_p2p_bsync_host_fill), callable without a prepared lane:
+ *  defers the stop of the connected peer `peer_id` — by its index, or by
+ *  its ID when it holds none (BUGS.md P-03) — to the next point that
+ *  processes deferred stops (a poll, a lane tick). Tests. */
+void nodus_witness_p2p_bsync_stop_peer(nodus_witness_p2p_t *p,
+                                       const char *peer_id, int reason);
 /** Send `msg` to the connected peer `peer_id` on channel `ch` (Send ≡
  *  TrySend, R-P2P-19). @return true when the channel's queue took it. */
 bool nodus_witness_p2p_send(nodus_witness_p2p_t *p, const char *peer_id,
