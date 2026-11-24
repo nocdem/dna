@@ -258,9 +258,11 @@
  *      (CMT_LIGHT_ATTACK_MISSING_AGAINST_PRIMARY / _AGAINST_WITNESS) and
  *      logged; Q-D4 — the second examine REJECTING — stays what it is in
  *      the reference: `has_against_witness` false, nothing in `missing`.
- *      The one exception is an allocation failure of the record itself,
- *      which leaves nothing to keep or to write: the call is CMT_FAULT,
- *      and the client is still LOCKED, in memory only (DD9).
+ *      The record itself is allocated BEFORE the examination (BUGS.md
+ *      Z-47): its allocation failing is a CMT_FAULT before any attack is
+ *      established — no lock, nothing saved — so an established attack
+ *      always has a record, and the operator's clear always meets the
+ *      durability rule (DD9) instead of ending a lock nothing recorded.
  *
  * ── REFERENCE QUIRKS REPRODUCED AS-IS ──────────────────────────────────
  *  Q-D1 Before the sleep, an error from getTargetBlockOrLatest goes to the

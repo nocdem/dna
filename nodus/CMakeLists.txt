@@ -2260,6 +2260,9 @@ add_test(NAME test_cmt_light_client COMMAND test_cmt_light_client)
 # contract.
 add_executable(test_cmt_light_detector tests/test_cmt_light_detector.c)
 target_link_libraries(test_cmt_light_detector nodus dsa nodus crypto)
+# BUGS.md Z-47: -Wl,--wrap=calloc is the attack-record allocation seam
+# (t_attack_record_alloc_fails); unarmed, every call is the real calloc.
+target_link_options(test_cmt_light_detector PRIVATE -Wl,--wrap=calloc)
 add_test(NAME test_cmt_light_detector COMMAND test_cmt_light_detector)
 
 # nodus-light's start-up / trust-root paths — light client package L9

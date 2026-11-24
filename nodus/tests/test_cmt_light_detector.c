@@ -68,9 +68,14 @@
  *     14) the evidence builder names the byzantine validators power
  *     descending and reports the total of the set its branch reads
  *     (equivocation: trusted, lunatic: common).
+ *   · (BUGS Z-47, row 15b) the attack record's allocation failing is a
+ *     fault BEFORE any attack is claimed: not locked, no record, nothing
+ *     stored; the next call finds the attack normally.
  *
  * ── WHAT IT REQUIRES ───────────────────────────────────────────────────
- * A default build. No compile flags, no environment variables, no
+ * A default build linked with -Wl,--wrap=calloc (nodus/CMakeLists.txt; the
+ * row 15b seam, a pass-through while unarmed). No compile flags, no
+ * environment variables, no
  * network, NO CLOCK — every time is a fixed value after the reference's
  * bTime (2006-01-02T15:04:05Z). Keys come from `qgp_dsa87_keypair_derand`
  * with fixed seeds. Every large fixture is heap-allocated.
@@ -183,6 +188,24 @@ static int g_checks = 0;
     } \
     g_checks++; \
 } while (0)
+
+/* BUGS.md Z-47 — the allocation seam (-Wl,--wrap=calloc on this test only,
+ * nodus/CMakeLists.txt): while g_fail_rec_calloc is armed, the FIRST
+ * calloc(1, sizeof(cmt_light_attack_record_t)) returns NULL and disarms;
+ * every other call is the real calloc. */
+void *__real_calloc(size_t nmemb, size_t size);
+static volatile int g_fail_rec_calloc = 0;
+static volatile int g_rec_calloc_failed = 0;
+void *__wrap_calloc(size_t nmemb, size_t size)
+{
+    if (g_fail_rec_calloc && nmemb == 1u &&
+        size == sizeof(cmt_light_attack_record_t)) {
+        g_fail_rec_calloc = 0;
+        g_rec_calloc_failed = 1;
+        return NULL;
+    }
+    return __real_calloc(nmemb, size);
+}
 
 /*
  * Keys. genMockNodeWithKeys(chainID, n, 5, 2, bTime) (helpers_test.go:
@@ -2022,6 +2045,72 @@ out:
     return ret;
 }
 
+/* ══ 15b. BUGS.md Z-47 — the record cannot be allocated ══════════════ */
+
+/*
+ * PROVES (cmt_light_detector.h DD10, Z-47): the lunatic attack of
+ * t_attack_lock, with the attack record's allocation failing once (the
+ * calloc seam above). The detector allocates the record BEFORE it examines
+ * the witness, so the call is a FAULT with no attack claimed: the client
+ * is NOT locked, holds no record, the store holds none, and nothing is
+ * saved. The same call again (allocation working) finds the attack, locks
+ * and writes a durable record — the normal path — and the operator's clear
+ * then succeeds. Before the fix the failed allocation left the client
+ * locked in memory with NO record, and the clear (whose durability refusal
+ * needs a record) ended that lock. HOW IT CAN LIE: the seam matches the
+ * first calloc of exactly sizeof(cmt_light_attack_record_t); the check
+ * g_rec_calloc_failed proves it fired inside this call.
+ */
+static int t_attack_record_alloc_fails(void)
+{
+    tmock_t                          p, w[1];
+    tstore_t                         s;
+    cmt_light_client_options_t       o;
+    cmt_light_client_t              *c = NULL;
+    cmt_light_client_error_t         e;
+    const cmt_light_attack_record_t *r;
+    const char                      *wid[1] = { "witness" };
+    int                              ret = 1;
+
+    if (store_open(&s) != 0) {
+        return 1;
+    }
+    mock_chain(&w[0], &F->a, 10);
+    mock_lunatic_primary(&p);
+    opts_default(&o);
+    T(new_client(&p, "primary", w, wid, 1, &o, &s, &c, &e) == CMT_OK, "init");
+    T(!cmt_light_client_attack_locked(c) && records_are(&s, 0, 0),
+      "unlocked, no record");
+
+    g_rec_calloc_failed = 0;
+    g_fail_rec_calloc = 1;
+    T(cmt_light_client_verify_light_block_at_height(c, 10, t_at(HOUR), g_out,
+                                                    &e) == CMT_FAULT,
+      "the record's allocation fails → a fault");
+    g_fail_rec_calloc = 0;
+    T(g_rec_calloc_failed == 1, "the seam fired inside the call");
+    T(!cmt_light_client_attack_locked(c) &&
+      cmt_light_client_attack_record(c) == NULL && records_are(&s, 0, 0),
+      "no attack claimed: not locked, no record, none stored");
+
+    T(cmt_light_client_verify_light_block_at_height(c, 10, t_at(HOUR), g_out,
+                                                    &e) == CMT_REJECT &&
+      e.code == CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK,
+      "again, allocation working → the attack");
+    r = cmt_light_client_attack_record(c);
+    T(r != NULL && r->durable && cmt_light_client_attack_locked(c) &&
+      records_are(&s, 1, 1), "locked, one durable record");
+    T(cmt_light_client_attack_clear(c) == CMT_OK &&
+      !cmt_light_client_attack_locked(c) && records_are(&s, 1, 0),
+      "the operator's clear: unlocked, the record kept (cleared)");
+    ret = 0;
+out:
+    g_fail_rec_calloc = 0;
+    cmt_light_client_free(c);
+    store_close(&s);
+    return ret;
+}
+
 /* ══ 16. PROJECT — an established attack with missing evidence (DD10) ═ */
 
 /*
@@ -2473,6 +2562,7 @@ int main(void)
     if (t_equivocation_unknown_signer() != 0) goto out;
     if (t_behind_removes_bad() != 0) goto out;
     if (t_attack_lock() != 0) goto out;
+    if (t_attack_record_alloc_fails() != 0) goto out;
     if (t_update_moving_target() != 0) goto out;
     if (t_missing_evidence() != 0) goto out;
     if (t_attack_not_durable() != 0) goto out;

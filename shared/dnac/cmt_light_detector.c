@@ -856,7 +856,8 @@ static void copy_id(uint8_t *dst, size_t *dst_len, const cmt_light_peer_t *p)
  *         CMT_REJECT with LIGHT_CLIENT_ATTACK (:278, :288; the record in
  *         `c->attack`, kept whatever its evidence build did — DD10) or
  *         with a cap's code (DD5); CMT_FAULT before the attack is
- *         established, or when the record cannot be allocated (DD10).
+ *         established — the record's allocation, now the first step
+ *         (Z-47), included (DD10).
  */
 static int handle_conflicting_headers(cmt_light_client_t *c,
                                       const cmt_light_trace_t *primary_trace,
@@ -878,6 +879,22 @@ static int handle_conflicting_headers(cmt_light_client_t *c,
     wtrace.limit = c->o.max_trace_len;
     ptrace.limit = c->o.max_trace_len;
 
+    /* BUGS.md Z-47: the record is allocated BEFORE the attack can be
+     * established. Allocated after it, a failed allocation left the client
+     * locked in memory with no record at all, and the operator's clear
+     * (cmt_light_client_attack_clear), whose durability refusal needs a
+     * record, then ended a lock nothing had written down. Here a failed
+     * allocation is a plain fault before any examination: no attack is
+     * claimed, no lock is taken, nothing is saved (the caller's verify
+     * fails and can be retried). Freed at `out` on every path that does
+     * not keep it. */
+    rec = calloc(1, sizeof(*rec));
+    if (rec == NULL) {
+        QGP_LOG_ERROR(LOG_TAG, "witness #%zu: the attack record could not "
+                      "be allocated — nothing examined", witness_index);
+        return fault(err);
+    }
+
     rc = examine_trace(c, primary_trace, challenging, supporting, now, /* :240-246 */
                        &pool, &wtrace, &primary_block, &e);
     if (rc == CMT_FAULT) {
@@ -898,18 +915,8 @@ static int handle_conflicting_headers(cmt_light_client_t *c,
         goto out;
     }
     /* The witness's conflicting header verified (:240-250 passed): the
-     * attack is ESTABLISHED. From here every path keeps the record and
-     * returns LIGHT_CLIENT_ATTACK (DD10); only the record's own
-     * allocation failing is CMT_FAULT, and the client is locked anyway. */
-    rec = calloc(1, sizeof(*rec));
-    if (rec == NULL) {
-        c->locked = true;                                        /* DD9 */
-        QGP_LOG_ERROR(LOG_TAG, "ATTEMPTED ATTACK DETECTED: witness #%zu — "
-                      "the record could not be allocated; locked in memory "
-                      "only", witness_index);
-        rc = fault(err);
-        goto out;
-    }
+     * attack is ESTABLISHED. From here every path keeps the record
+     * (allocated above) and returns LIGHT_CLIENT_ATTACK (DD10). */
     rec->now           = now;
     rec->witness_index = witness_index;
     copy_id(rec->primary_id, &rec->primary_id_len, &c->primary);
