@@ -2174,6 +2174,10 @@ static int part3(void) {
      * not stopped") and the peer stayed connected. */
     nodus_witness_p2p_bsync_stop_peer(B, fid[x], 1);
     nodus_witness_p2p_bsync_stop_peer(B, fid[x], 1);
+    CHECK(nodus_witness_p2p_has_peer(B, fid[x]) &&
+          nodus_witness_p2p_lane_index(B, fid[x]) == -1,
+          "(3c) deferred: still connected, still without an index, until "
+          "the next poll");
     {
         has_t h = { B, fid[x] };
         CHECK(drive3(B, V, pred_gone, &h, WAIT_MS),

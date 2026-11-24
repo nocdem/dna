@@ -3953,8 +3953,11 @@ done:
 
 /* The optional "h" of a dnac_committee_query request (Z-13). 0 = absent
  * (*have_h false) or present and well formed (*have_h true, *h_out);
- * -1 = refused, the error already sent. An absent or malformed args map
- * is the old request: no "h" (this handler read no argument before). */
+ * -1 = refused, the error already sent. No "a", or an "a" that is not a
+ * map, is the old request: no "h" (this handler read no argument before).
+ * An "a" map whose contents are truncated or malformed is refused, as
+ * every other argument-reading query here refuses it (Sol verifier,
+ * 2026-11-24). */
 static int committee_query_h_arg(struct nodus_tcp_conn *conn,
                                  uint32_t txn_id,
                                  const uint8_t *payload, size_t len,
