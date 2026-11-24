@@ -11213,7 +11213,8 @@ only (`nodus/CMakeLists.txt`, the `nodus-light` block after `if(NOT NODUS_STANDA
 - the stderr line lock is `_lock_file` / `_unlock_file` on Windows (the C runtime has no
   `flockfile`): in `qgp_log_ring_add` (`src/nodus_log_shim.c`) and around the boundary
   leg-root line (`nodus_witness_cmt_app.c`); Linux keeps `flockfile`. The shim's opt-in
-  log file (`nodus_log_file_open`, used only by the swap bot) is not built on Windows:
+  log file (`nodus_log_file_open`; its program caller is the swap bot, and Linux unit tests
+  call it) is not built on Windows, where none of the three built programs calls it:
   there `nodus_log_file_open` returns -1 and `qgp_log_file_write` writes nothing. Both
   were added after the 2026-10-19 Windows build and broke it until 2026-11-24.
 - TCP keepalive: `set_keepalive` (`src/transport/nodus_tcp.c`) sets SO_KEEPALIVE and

@@ -71,8 +71,9 @@ void qgp_log_ring_add(qgp_log_level_t level, const char *tag, const char *fmt, .
 /* ── the opt-in log file ─────────────────────────────────────────────── */
 
 #ifdef _WIN32
-/* Its only caller is the swap bot (nodus/tools/amm), and a Windows configure
- * stops after nodus-light, so no Windows program opens it. The sink uses
+/* Its only program caller is the swap bot (nodus/tools/amm; Linux unit tests
+ * also call it), and a Windows configure builds only nodus-light,
+ * test_net_poll_win and test_seg_file_win, none of which opens it. The sink uses
  * POSIX file calls (O_CLOEXEC, the 2-argument mkdir, gmtime_r); on Windows
  * the open is refused and nothing is written, so the library still builds
  * for nodus-light. */
