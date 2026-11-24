@@ -1586,10 +1586,15 @@ then on every Commit prunes the blocks below `tip − N + 1` — on a storage no
 above the first block of its lowest assigned segment without a complete file, nor above
 the first block of the period not yet published: their parts, their FinalizeBlock
 responses and their seen commits. Block meta and commits stay until the evidence
-window has passed. The FIRST commit after enabling it on a node with long history
-walks every height from genesis up to `tip − N + 1` in one go (flushed every 1 000
-heights) — expect one slow block on that node. A prune error is logged
-(`failed to prune blocks: retain_height …`) and does not stop the node.
+window has passed. A backlog — the first Commit after enabling it on a node with long
+history, a storage node whose segment guard lifts, a restart after a long archive run —
+is no longer pruned in one go (BUGS.md N-05 / Z-20): each applied block prunes at most
+**1 000** blocks (`NODUS_CMT_PRUNE_STEP_BLOCKS`, the store's own flush batch) and the rest
+follows on the next blocks, so the node keeps voting and answering queries meanwhile;
+a 241 921-block backlog clears in about 243 blocks (1 000 pruned, one new block, per block). The start and the end of a backlog are
+logged at INFO: `pruning a block backlog: base B, retain height R (N blocks), at most
+1000 blocks per applied block` and `block backlog pruned: base R`. A prune error is
+logged (`failed to prune blocks: retain_height …`) and does not stop the node.
 
 **Exception: block 1's header row (`H:1`) is never pruned** (decision item 5). Every
 start runs a check (the V2 preflight) that compares the genesis document with block 1's

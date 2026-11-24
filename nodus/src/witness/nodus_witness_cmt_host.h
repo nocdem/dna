@@ -484,6 +484,13 @@ typedef struct {
     size_t max_evidence;   /* evidence items per block                    */
 } nodus_cmt_host_limits_t;
 
+/** The pruning step (prune_step_max's value after init; BUGS.md N-05,
+ *  Z-20): the reference block store's own flush batch (store/store.go
+ *  PruneBlocks writes every 1000 blocks, :425-432;
+ *  nodus_witness_cmt_store.c the same), so one block prunes at most one
+ *  batch. */
+#define NODUS_CMT_PRUNE_STEP_BLOCKS  1000
+
 /** One block slot's storage (cmt_cs.h "OWNERSHIP" (1)). */
 typedef struct {
     nodus_cmt_block_decode_t dec;    /* txs, both evidence arrays, both
@@ -523,6 +530,23 @@ typedef struct {
      *  then no clock is read; set with
      *  `nodus_cmt_blockexec_set_block_time_tolerance`. */
     int64_t block_time_tolerance;
+
+    /** Node-local pruning step (BUGS.md N-05, Z-20): the most blocks one
+     *  `nodus_cmt_blockexec_prune_blocks` call deletes. The application's
+     *  retain height can jump far above the block store's base in one
+     *  Commit — a storage member's guard lifting, retention switched on, a
+     *  restart after a long archive run — and the reference prunes the
+     *  whole range inside that block's applyBlock, so the witness loop
+     *  (blocks, votes, client queries) waits until it ends. With the step,
+     *  each block prunes at most this many and the rest follows on the next
+     *  blocks; the steady state (one new block, one pruned block) is never
+     *  capped. NODUS_CMT_PRUNE_STEP_BLOCKS after `nodus_cmt_blockexec_init`;
+     *  0 = no step (the reference's single call). No consensus byte: which
+     *  blocks a node keeps is node-local. */
+    int64_t prune_step_max;
+    /** true while a stepped prune has left blocks below the application's
+     *  retain height (the INFO start / finish lines). */
+    bool    prune_backlog;
 
     /* ticker.go as one pending deadline, on the `mono` clock */
     bool    timer_armed;
@@ -734,7 +758,12 @@ int nodus_cmt_exec_commit_block(nodus_cmt_blockexec_t *ctx, cmt_block_t *block,
                                 uint8_t out_app_hash[CMT_PB_HASH_MAX],
                                 size_t *out_app_hash_len);
 
-/** execution.go:804-820 `pruneBlocks`. */
+/** execution.go:804-820 `pruneBlocks`, with one node-local addition: the
+ *  height pruned to is min(retain_height, base + prune_step_max) when
+ *  prune_step_max > 0 (BUGS.md N-05, Z-20). The block store and the state
+ *  store are pruned to that same height, exactly as the reference prunes
+ *  to the application's answer; the remainder is pruned by the next calls.
+ *  *out_pruned = blocks deleted by THIS call. */
 int nodus_cmt_blockexec_prune_blocks(nodus_cmt_blockexec_t *ctx,
                                      int64_t retain_height,
                                      const cmt_state_t *state,

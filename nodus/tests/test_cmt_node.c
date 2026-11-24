@@ -3088,6 +3088,76 @@ static int t_retain_blocks_prunes(void)
     return 0;
 }
 
+/**
+ * BUGS.md N-05 / Z-20 — the pruning step, end to end through the REAL
+ * application's Commit and the REAL host's `pruneBlocks`. Blocks 1..6 are
+ * applied as an ARCHIVE node (retain_blocks 0: nothing pruned), then the
+ * node switches to retain_blocks 2 with the executor's step set to 2 —
+ * the application's retain height jumps from 0 to 6 in one Commit, the
+ * backlog the step exists for. Pins, block by block (app retain = H − 1):
+ *   H 7: retain 6, base 1 → stepped to 3 (2 blocks, not 5)
+ *   H 8: retain 7, base 3 → 5;  H 9: retain 8, base 5 → 7
+ *   H 10: retain 9, base 7 → 9 (the step no longer binds: backlog done)
+ *   H 11: retain 10 → base 10 — the steady state, one block per block.
+ * At every step the state store follows the SAME stepped height: the
+ * FinalizeBlock responses below base are gone and base..tip remain (the
+ * state store prune ran to the stepped height, not to the app's). Then
+ * the default step (NODUS_CMT_PRUNE_STEP_BLOCKS) is pinned as the init
+ * value. HOW IT CAN LIE: a step of 2 exercises the arithmetic and both
+ * stores, not the 1000-block magnitude; the INFO start / finish lines are
+ * not captured (they are logs only, no state).
+ */
+static int t_retain_prune_step(void)
+{
+    gfx_t   g;
+    bx_t    x;
+    int64_t h;
+    static const struct { int64_t h, base; } want[] = {
+        { 7, 3 }, { 8, 5 }, { 9, 7 }, { 10, 9 }, { 11, 10 }
+    };
+
+    CHECK(gfx_open(&g, "retain_step") == 0, "version-3 fixture");
+    CHECK(bx_init(&x, &g) == 0, "block fixture");
+    CHECK(x.be->prune_step_max == NODUS_CMT_PRUNE_STEP_BLOCKS &&
+          NODUS_CMT_PRUNE_STEP_BLOCKS == 1000,
+          "the executor's step after init is the store's flush batch");
+    g.w->config.retain_blocks = 0;
+    g.w->config.retain_blocks_auto = false;
+    for (h = 1; h <= 6; h++) {
+        CHECK(bx_advance(&x, h, true, true) == 0, "archive block applied");
+    }
+    CHECK(nodus_cmt_bs_base(x.store) == 1 && nodus_cmt_bs_height(x.store) == 6,
+          "archive: base 1, height 6, nothing pruned");
+
+    x.be->prune_step_max = 2;
+    g.w->config.retain_blocks = 2;
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        int64_t b = want[i].base, k;
+
+        CHECK(bx_advance(&x, want[i].h, true, true) == 0,
+              "retaining block applied");
+        CHECK(nodus_cmt_bs_height(x.store) == want[i].h &&
+              nodus_cmt_bs_base(x.store) == b,
+              "the base moved by at most the step");
+        CHECK(!x.be->prune_backlog == (want[i].h >= 10),
+              "the backlog flag is set while the step binds, cleared after");
+        for (k = 1; k < b; k++) {
+            CHECK(store_row_present(x.store, true, "abciResponsesKey:", k)
+                      == 0,
+                  "a FinalizeBlock response below the stepped base is gone");
+        }
+        for (k = b; k <= want[i].h; k++) {
+            CHECK(store_row_present(x.store, true, "abciResponsesKey:", k)
+                      == 1,
+                  "a FinalizeBlock response at or above the base stays");
+        }
+    }
+    g.w->config.retain_blocks = 0;
+    bx_free(&x);
+    gfx_close(&g);
+    return 0;
+}
+
 /* ══════════════════════════════════════════════════════════════════════ */
 
 int main(void)
@@ -3118,6 +3188,7 @@ int main(void)
         { "block_saved_hook_bound",   t_block_saved_hook_bound   },
 #endif
         { "retain_blocks_prunes",     t_retain_blocks_prunes     },
+        { "retain_prune_step",        t_retain_prune_step        },
     };
     size_t i;
 

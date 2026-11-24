@@ -11268,7 +11268,14 @@ pruning path was already ported and wired: the application's Commit returns
 answered 0. It now answers `nodus_cmt_app_retain_height(H, N)`: 0 when N = 0 or H ≤ N,
 else **H − N + 1**. `PruneBlocks(R)` deletes heights [base, R) and sets base = R, so
 exactly N blocks [H − N + 1, H] remain (pinned by `test_cmt_node`
-`retain_blocks_prunes`: N 2, five blocks → base 4, size 2). Recommended N = **120960**
+`retain_blocks_prunes`: N 2, five blocks → base 4, size 2). One node-local addition to the
+reference's `pruneBlocks` (BUGS.md N-05 / Z-20): the height pruned to is
+min(R, base + `prune_step_max`), `NODUS_CMT_PRUNE_STEP_BLOCKS` = 1 000 (the store's flush
+batch), and both the block store and the state store are pruned to that stepped height —
+a jump of R (a storage guard lifting, retention switched on) is worked off 1 000 blocks per
+applied block instead of inside one block's applyBlock, where it stopped the witness loop;
+INFO lines mark a backlog's start and end (`test_cmt_node` `retain_prune_step`).
+Recommended N = **120960**
 (7 paydays × 17280 blocks). H is the height of the last successful FinalizeBlock
 (`nodus_cmt_app_ledger_t.fb_height`) — a pure function of the committed height and the
 node's setting, no clock.

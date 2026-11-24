@@ -434,6 +434,7 @@ int nodus_cmt_blockexec_init(nodus_cmt_blockexec_t *ctx,
         return CMT_FAULT;
     }
     memset(ctx, 0, sizeof(*ctx));
+    ctx->prune_step_max = NODUS_CMT_PRUNE_STEP_BLOCKS;   /* N-05 / Z-20 */
     ctx->store = store;                                              /* :70 */
     ctx->app = app;                                                  /* :71 */
     ctx->mempool = mempool;                                          /* :73 */
@@ -1553,7 +1554,7 @@ int nodus_cmt_blockexec_prune_blocks(nodus_cmt_blockexec_t *ctx,
                                      const cmt_state_t *state,
                                      uint64_t *out_pruned)
 {
-    int64_t  base, pruned_header_height = -1;
+    int64_t  base, target, pruned_header_height = -1;
     uint64_t amount_pruned = 0;
     int      rc;
 
@@ -1563,7 +1564,30 @@ int nodus_cmt_blockexec_prune_blocks(nodus_cmt_blockexec_t *ctx,
     *out_pruned = 0;
     base = nodus_cmt_bs_base(ctx->store);                            /* :805 */
     if (retain_height <= base) {                                     /* :806-808 */
+        if (ctx->prune_backlog) {
+            /* the application's height came down to the base: no
+             * remainder is left */
+            QGP_LOG_INFO(LOG_TAG, "block backlog pruned: base %" PRId64,
+                         base);
+            ctx->prune_backlog = false;
+        }
         return CMT_OK;
+    }
+    /* N-05 / Z-20 (node-local, not a reference row): at most
+     * prune_step_max blocks per call; both stores are pruned to the same
+     * stepped height below, and the next blocks prune the rest.
+     * retain_height > base >= 0 here, so the difference cannot wrap. */
+    target = retain_height;
+    if (ctx->prune_step_max > 0 &&
+        retain_height - base > ctx->prune_step_max) {
+        retain_height = base + ctx->prune_step_max;
+        if (!ctx->prune_backlog) {
+            QGP_LOG_INFO(LOG_TAG, "pruning a block backlog: base %" PRId64
+                         ", retain height %" PRId64 " (%" PRId64 " blocks), "
+                         "at most %" PRId64 " blocks per applied block",
+                         base, target, target - base, ctx->prune_step_max);
+            ctx->prune_backlog = true;
+        }
     }
     rc = nodus_cmt_bs_prune_blocks(ctx->store, retain_height, state,
                                    &amount_pruned, &pruned_header_height); /* :810 */
@@ -1579,6 +1603,11 @@ int nodus_cmt_blockexec_prune_blocks(nodus_cmt_blockexec_t *ctx,
         return rc;                                                   /* :817 */
     }
     *out_pruned = amount_pruned;                                     /* :819 */
+    if (ctx->prune_backlog && retain_height == target) {
+        QGP_LOG_INFO(LOG_TAG, "block backlog pruned: base %" PRId64,
+                     retain_height);
+        ctx->prune_backlog = false;
+    }
     return CMT_OK;
 }
 

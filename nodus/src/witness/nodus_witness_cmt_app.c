@@ -3250,8 +3250,9 @@ int nodus_cmt_app_commit(void *vctx, nodus_abci_response_commit_t *resp)
     /* Node-local block retention (decisions 2026-10-03-block-pruning-7-
      * paydays.md, 2026-10-14-role-based-pruning.md): the block executor's
      * `pruneBlocks` (execution.go:340-347; nodus_witness_cmt_host.c
-     * `nodus_cmt_blockexec_prune_blocks`) keeps [retain_height, tip];
-     * with 0 it is not entered. Decided from this node's setting, its
+     * `nodus_cmt_blockexec_prune_blocks`) keeps [retain_height, tip] —
+     * reached at most NODUS_CMT_PRUNE_STEP_BLOCKS blocks per applied block
+     * when the height jumps (N-05 / Z-20); with 0 it is not entered. Decided from this node's setting, its
      * roles in the state just COMMITTED and — for a storage member — its
      * segment files (nodus_witness_role_prune.h). No clock, no consensus
      * byte; a read fault answers 0 (nothing pruned). */
