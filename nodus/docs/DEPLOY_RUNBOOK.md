@@ -2383,7 +2383,8 @@ step 7 in §2.2.
 
 **Owner read indexes (BUGS.md Z-36), no schema version change.** The build that adds `idx_utxo_owner_tok` and `idx_utxo_owner_amt`
 creates them `IF NOT EXISTS` at the first open of an S20 database (`nodus_witness_db_s20_reseed`), inside the open's transaction: that
-first start reads every `utxo_set` row once to build them, and the witness database grows by the two indexes (each entry holds the
+first start reads the whole `utxo_set` table once per index (two CREATE INDEX statements, two passes) to build them, and the witness
+database grows by the two indexes (each entry holds the
 128-character owner, the domain, the amount and the 64-byte nullifier; the first also the 64-byte token id and unlock height). No row
 and no root changes. The previous binary opens such a database unchanged (it inspects no `utxo_set` index list; SQLite keeps the extra
 indexes current on its writes), so this build alone needs no archive step and no coordinated rollout.

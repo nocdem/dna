@@ -9179,10 +9179,12 @@ version-3 lane never writes (`ledger_entries` has no writer).
   extended to a shielded pool. The sum reads the owner's coins from the
   covering index `idx_utxo_owner_tok` (owner, domain_id, token_id, amount DESC,
   nullifier, unlock_block) in its order — no sort, no table row visit — so it
-  stays linear in that owner's coin count (a total must read every coin) but
-  costs about a third of the earlier plan (BUGS.md Z-36,
-  `tests/test_utxo_owner_index.c`). There is no per-owner coin cap; only the
-  256-token answer bound.
+  stays linear in that owner's coin count (a total must read every coin);
+  measured by `tests/test_utxo_owner_index.c` at 20 000 coins of one owner:
+  120 086 VM instructions with the index against 340 088 with the earlier plan
+  (BUGS.md Z-36). The coin-count ceiling that decision 3a names beside the
+  index (`2026-09-28-scan-v3-query.md`, "index + coin-count ceiling + request
+  rate") is not implemented yet; today the only answer bound is 256 tokens.
 - **`dnac_supply`** gains an optional `tip` key.
 - **Explorer (`dna-explorerd` 0.2.0):** walks heights, one sqlite transaction
   per height, index schema v2 (rebuilt from height 1 on first start),
