@@ -9120,8 +9120,27 @@ version-3 lane never writes (`ledger_entries` has no writer).
   validator update / chain config). Effects come from the apply engine's own
   decoders through one read-only describer (`nodus_rt_native_describe_leg`); the
   UNDELEGATE release-coin derivation is one helper shared with the exec
-  (`rtn_sysfund_release_coin`). Pure read: no write, no clock, no cache; refused
-  while a ledger transaction is open; any store/decode fault fails the request.
+  (`rtn_sysfund_release_coin`). Pure read: no write, no clock; refused while a
+  ledger transaction is open; any store/decode fault fails the request, except
+  the one below. The one thing kept between requests is the last block's
+  DECODED BYTES (`w->v3b_cache`, one entry keyed by store, height, the
+  `v2_blocks` block id and the evidence limit; BUGS Z-35, 2026-11-24): a later page of the same block
+  reuses it instead of reloading and decoding up to `Block.MaxBytes`
+  (22 020 096 bytes) again. Every request still reads the tip, the ledger row,
+  the block store's held range, the BlockMeta (executor-limit and block-id
+  checks) and the stored FinalizeBlock response; the entry stands in for the
+  block load only while that meta sizes the same block and the block's `BH:`
+  row exists — block pruning and DeleteLatestBlock delete `BH:` together with
+  the parts; any doubt (row absent, its read failing) falls back to the fresh
+  load. So a pruned height answers NOT_FOUND, a missing response or a block
+  over the limits is refused, and a page answers the same bytes with or
+  without the entry. Exception: while the entry stands its parts are not
+  re-read — parts altered, corrupted, deleted outside the structured prune /
+  DeleteLatestBlock path or failing a transient read after the load still
+  answer from it, and allocation failures can differ. Requests that alternate between
+  blocks still load once each; bounding that total work is the read-worker /
+  total-budget work of BUGS Z-34, not this entry. Freed by
+  `nodus_witness_close`.
   An applied envelope's wire/intent ids are read with ONE indexed lookup per
   item: `v2_tx_index` by its (global_height, global_index) key, then
   `v2_intent_index` through its UNIQUE `tx_id` autoindex, with the position

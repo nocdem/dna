@@ -3369,6 +3369,9 @@ void nodus_witness_close(nodus_witness_t *witness) {
     nodus_witness_p2p_free(witness->p2p);
     witness->p2p = NULL;
 
+    /* Z-35 — the dnac_v3_block decode kept between requests (heap only). */
+    nodus_witness_v3_block_cache_free(witness);
+
     if (witness->db) {
         sqlite3_close(witness->db);
         witness->db = NULL;

@@ -49,6 +49,9 @@ typedef struct nodus_cc_collect nodus_cc_collect_t;
 struct nodus_stprobe_rt;
 /* The archive holder's runtime, opaque — nodus_witness_storage_holder.c. */
 struct nodus_sthold_rt;
+/* The dnac_v3_block decoded-block cache entry, opaque —
+ * nodus_witness_handlers.c. */
+struct nodus_v3b_cache;
 
 /** How long one approval collection waits for the seats it asked, from
  *  its start, in milliseconds of the MONOTONIC clock (nodus_p2p_mono_ns).
@@ -556,6 +559,21 @@ typedef struct nodus_witness {
      * ONLY — never a consensus input: it decides which files this node
      * keeps in its segment directory (design rev 4 §7 D4). */
     struct nodus_sthold_rt      *sthold;
+
+    /* Z-35 — the last block the dnac_v3_block client query loaded and
+     * decoded (nodus_witness_handlers.c, struct nodus_v3b_cache): the
+     * decoded block bytes, keyed by (store, height, the v2_blocks block
+     * id, the evidence limit). A later page of the same block reuses the decode instead of
+     * reloading up to Block.MaxBytes. Every request still reads the tip,
+     * the ledger row, the held range, the BlockMeta and the stored
+     * FinalizeBlock response, and uses the entry only while the block's
+     * BH: row exists (v3b_cache_usable). One entry, replaced by the next
+     * load; heap, freed by nodus_witness_close
+     * (nodus_witness_v3_block_cache_free). RUNTIME ONLY — never persisted,
+     * never a consensus input: only this client query reads it.
+     * `v3b_block_loads` counts the loads (a diagnostic the tests read). */
+    struct nodus_v3b_cache      *v3b_cache;
+    uint64_t                     v3b_block_loads;
 
     /* CC-OPS-004 / Q16 — chain_config_history lookup cache.
      *

@@ -4382,8 +4382,19 @@ static void handle_dnac_validator_list_query(nodus_witness_t *w,
  *                    dna_evm_call_decode; fr = the EVM leg's committed
  *                    signer fp [0..32] (nodus_rt_native_committed_signer_fp)
  *
- * PURE READ (G1): no write, no transaction, no clock, no cache — the
- * answer is a function of the committed stores at `h`. FAIL-CLOSED: any
+ * PURE READ (G1): no write, no transaction, no clock — the answer is a
+ * function of the committed stores at `h`. The one thing kept between
+ * requests (Z-35) is the last block's DECODED BYTES (w->v3b_cache, keyed
+ * by store, h and the v2_blocks block id). Every request still reads the
+ * tip, the ledger row, the block store's held range, the BlockMeta (with
+ * the executor-limit and block-id checks) and the stored FinalizeBlock
+ * response; the entry stands in for LoadBlock only while that meta sizes
+ * the same block and the block's BH: row (deleted with its parts) exists
+ * (v3b_cache_usable). Residual: while the entry stands its parts are not
+ * re-read, so parts altered, corrupted, deleted outside the structured
+ * prune / DeleteLatestBlock path, or failing a transient read after the
+ * load still answer from the entry, and allocation failures can differ.
+ * FAIL-CLOSED: any
  * store/decode fault, a stored row that contradicts another, or an
  * applied item this build cannot describe answers an ERROR, never a
  * partial or zeroed page (nodus/CLAUDE.md "A DB failure is never a
@@ -4427,18 +4438,67 @@ _Static_assert((int)NODUS_RT_DESC_REC_STAKE ==
                    NODUS_DNAC_V3_REC_CHAIN_CONFIG,
                "the wire's record kinds are the describer's");
 
-/** Everything one request allocates; released by v3b_free. */
-typedef struct {
-    nodus_witness_t               *w;
-    nodus_cmt_store_t             *store;
+/** One decoded block (LoadBlock's output) with every buffer it points
+ *  into, and the BlockMeta it was sized from. Built by v3b_load_block,
+ *  then owned by w->v3b_cache (Z-35); released by v3b_cache_entry_free.
+ *  Read only once built. Keyed by the store it was read from, the height,
+ *  the v2_blocks block id and the evidence limit it was decoded under. */
+struct nodus_v3b_cache {
+    const nodus_cmt_store_t       *store;
     uint64_t                       height;
-    /* the block */
+    uint8_t                        bid[64];   /* v2_blocks.block_id */
+    size_t                         max_evidence; /* the limit it was
+                                                  * decoded under */
     nodus_cmt_block_meta_t        *meta;
     uint8_t                       *dec_buf;
     cmt_pb_arena_t                 dec_arena;
     nodus_cmt_block_decode_t       dec;
     cmt_block_t                   *blk;
-    /* the stored FinalizeBlock response */
+};
+
+static void v3b_cache_entry_free(struct nodus_v3b_cache *b)
+{
+    if (!b) return;
+    free(b->meta);
+    free(b->dec_buf);
+    free(b->dec_arena.buf);
+    free(b->dec.txs);
+    free(b->dec.pb_evidence);
+    free(b->dec.evidence);
+    free(b->dec.pb_sigs);
+    free(b->dec.sigs);
+    free(b->blk);
+    free(b);
+}
+
+void nodus_witness_v3_block_cache_free(nodus_witness_t *w)
+{
+    if (!w) return;
+    v3b_cache_entry_free(w->v3b_cache);
+    w->v3b_cache = NULL;
+}
+
+uint64_t nodus_witness_v3_block_cache_height(const nodus_witness_t *w)
+{
+    return (w && w->v3b_cache) ? w->v3b_cache->height : 0;
+}
+
+/** Everything one request allocates; released by v3b_free. */
+typedef struct {
+    nodus_witness_t               *w;
+    nodus_cmt_store_t             *store;
+    uint64_t                       height;
+    /* the BlockMeta, read on EVERY request (owned here until a fresh
+     * block load hands it to its cache entry) */
+    nodus_cmt_block_meta_t        *meta;
+    bool                           meta_owned;
+    /* the decoded block — the entry `b`: this request's own load until it
+     * is handed to w->v3b_cache, or the cache's entry (b_owned false,
+     * never freed here) */
+    struct nodus_v3b_cache        *b;
+    bool                           b_owned;
+    cmt_block_t                   *blk;
+    /* the stored FinalizeBlock response, read on EVERY request */
     cmt_pb_response_finalize_block_t *resp;
     cmt_pb_rfb_storage_t           rst;
     cmt_pb_arena_t                 rst_arena;
@@ -4465,15 +4525,8 @@ static void v3b_free(v3b_ctx_t *c)
     if (c->st_claim)  sqlite3_finalize(c->st_claim);
     if (c->st_cbytes) sqlite3_finalize(c->st_cbytes);
     if (c->st_rcpt)   sqlite3_finalize(c->st_rcpt);
-    free(c->meta);
-    free(c->dec_buf);
-    free(c->dec_arena.buf);
-    free(c->dec.txs);
-    free(c->dec.pb_evidence);
-    free(c->dec.evidence);
-    free(c->dec.pb_sigs);
-    free(c->dec.sigs);
-    free(c->blk);
+    if (c->b_owned) v3b_cache_entry_free(c->b);
+    if (c->meta_owned) free(c->meta);
     free(c->resp);
     free(c->rst.events);
     free(c->rst.attributes);
@@ -4560,23 +4613,19 @@ static const char *v3b_op_name(const dna_env_view_t *v)
     return core;
 }
 
-/* The block, its meta and the stored response, sized from the block's
- * OWN meta and refused above this node's executor limits. */
-static int v3b_load(v3b_ctx_t *c, const nodus_cmt_host_limits_t *limits,
-                    const uint8_t v2_block_id[64])
+/* The block's meta at `c->height`, read on EVERY request (cached or
+ * not) and refused above this node's executor limits or when it names
+ * another block than the ledger row. The caller has checked that the
+ * block store holds `c->height`. */
+static int v3b_load_meta(v3b_ctx_t *c, const nodus_cmt_host_limits_t *limits,
+                         const uint8_t v2_block_id[64])
 {
-    bool   found = false;
-    size_t bsize, ntx;
-    int    rc;
-
-    if (c->height < (uint64_t)nodus_cmt_bs_base(c->store) ||
-        c->height > (uint64_t)nodus_cmt_bs_height(c->store))
-        return v3b_fail(c, NODUS_ERR_NOT_FOUND,
-                        "block not held by this node's block store");
+    bool found = false;
 
     c->meta = calloc(1, sizeof(*c->meta));
     if (!c->meta)
         return v3b_fail(c, NODUS_ERR_INTERNAL_ERROR, "allocation failed");
+    c->meta_owned = true;
     if (nodus_cmt_bs_load_block_meta(c->store, (int64_t)c->height, c->meta,
                                      &found) != CMT_OK || !found)
         return v3b_fail(c, NODUS_ERR_INTERNAL_ERROR,
@@ -4590,71 +4639,132 @@ static int v3b_load(v3b_ctx_t *c, const nodus_cmt_host_limits_t *limits,
         memcmp(c->meta->block_id.hash, v2_block_id, 64) != 0)
         return v3b_fail(c, NODUS_ERR_INTERNAL_ERROR,
                         "block store and ledger disagree on the block id");
-    bsize = (size_t)c->meta->block_size;
-    ntx   = (size_t)c->meta->num_txs;
+    return 0;
+}
+
+/* Z-35: may the kept entry stand in for a fresh LoadBlock of this
+ * request? Same store, height, ledger block id and evidence limit; the
+ * meta read just now sizes the same block (size, item count, part count);
+ * and the block's `BH:` row still exists. Block pruning deletes `BH:` and
+ * the block's parts in the same iteration of the same batch
+ * (nodus_cmt_bs_prune_blocks), and so does DeleteLatestBlock
+ * (nodus_cmt_bs_delete_latest_block), so `BH:` present means the parts a
+ * fresh load reads are present. Any doubt — the row absent, its read
+ * failing, an allocation failing — answers "load": the fresh LoadBlock
+ * then decides, exactly as without the entry. @return 1 use it / 0 load. */
+static int v3b_cache_usable(v3b_ctx_t *c, const nodus_cmt_host_limits_t *limits,
+                            const uint8_t v2_block_id[64])
+{
+    const struct nodus_v3b_cache *b = c->w->v3b_cache;
+    nodus_cmt_block_meta_t *bh;
+    bool found = false;
+    int  rc;
+
+    if (!b || b->store != c->store || b->height != c->height ||
+        memcmp(b->bid, v2_block_id, 64) != 0 ||
+        b->max_evidence != limits->max_evidence ||
+        b->meta->block_size != c->meta->block_size ||
+        b->meta->num_txs != c->meta->num_txs ||
+        b->meta->block_id.part_set_header.total !=
+            c->meta->block_id.part_set_header.total)
+        return 0;
+    bh = calloc(1, sizeof(*bh));
+    if (!bh)
+        return 0;
+    rc = nodus_cmt_bs_load_block_meta_by_hash(c->store, v2_block_id, 64, bh,
+                                              &found);
+    free(bh);
+    return (rc == CMT_OK && found) ? 1 : 0;
+}
+
+/* The block, sized from the meta just read, loaded into a new entry
+ * `c->b` (this request's own until handed to the cache); the entry takes
+ * the meta with it. */
+static int v3b_load_block(v3b_ctx_t *c, const nodus_cmt_host_limits_t *limits,
+                          const uint8_t v2_block_id[64])
+{
+    struct nodus_v3b_cache *b;
+    bool   found = false;
+    size_t bsize = (size_t)c->meta->block_size;
+    size_t ntx   = (size_t)c->meta->num_txs;
+
+    b = calloc(1, sizeof(*b));
+    if (!b)
+        return v3b_fail(c, NODUS_ERR_INTERNAL_ERROR, "allocation failed");
+    c->b = b;
+    c->b_owned = true;
+    b->store  = c->store;
+    b->height = c->height;
+    b->max_evidence = limits->max_evidence;
+    memcpy(b->bid, v2_block_id, 64);
+    b->meta = c->meta;            /* the entry owns the meta from here */
+    c->meta_owned = false;
 
     /* the LoadBlock storage — the handshaker's shape
      * (nodus_cmt_handshaker_init), sized to THIS block */
-    c->dec_buf           = malloc(bsize);
-    c->dec_arena.buf     = malloc(bsize);
-    c->dec_arena.cap     = bsize;
-    c->dec.arena         = &c->dec_arena;
-    c->dec.txs           = calloc(ntx ? ntx : 1, sizeof(cmt_pb_bytes_t));
-    c->dec.txs_cap       = ntx;
-    c->dec.pb_evidence   = calloc(limits->max_evidence ? limits->max_evidence
+    b->dec_buf           = malloc(bsize);
+    b->dec_arena.buf     = malloc(bsize);
+    b->dec_arena.cap     = bsize;
+    b->dec.arena         = &b->dec_arena;
+    b->dec.txs           = calloc(ntx ? ntx : 1, sizeof(cmt_pb_bytes_t));
+    b->dec.txs_cap       = ntx;
+    b->dec.pb_evidence   = calloc(limits->max_evidence ? limits->max_evidence
                                                        : 1,
                                   sizeof(cmt_pb_evidence_t));
-    c->dec.pb_evidence_cap = limits->max_evidence;
-    c->dec.evidence      = calloc(limits->max_evidence ? limits->max_evidence
+    b->dec.pb_evidence_cap = limits->max_evidence;
+    b->dec.evidence      = calloc(limits->max_evidence ? limits->max_evidence
                                                        : 1,
                                   sizeof(cmt_pb_evidence_t));
-    c->dec.evidence_cap  = limits->max_evidence;
-    c->dec.pb_sigs       = calloc(CMT_VALSET_MAX, sizeof(cmt_commit_sig_t));
-    c->dec.pb_sigs_cap   = CMT_VALSET_MAX;
-    c->dec.sigs          = calloc(CMT_VALSET_MAX, sizeof(cmt_commit_sig_t));
-    c->dec.sigs_cap      = CMT_VALSET_MAX;
-    c->blk               = calloc(1, sizeof(*c->blk));
-    if (!c->dec_buf || !c->dec_arena.buf || !c->dec.txs ||
-        !c->dec.pb_evidence || !c->dec.evidence || !c->dec.pb_sigs ||
-        !c->dec.sigs || !c->blk)
+    b->dec.evidence_cap  = limits->max_evidence;
+    b->dec.pb_sigs       = calloc(CMT_VALSET_MAX, sizeof(cmt_commit_sig_t));
+    b->dec.pb_sigs_cap   = CMT_VALSET_MAX;
+    b->dec.sigs          = calloc(CMT_VALSET_MAX, sizeof(cmt_commit_sig_t));
+    b->dec.sigs_cap      = CMT_VALSET_MAX;
+    b->blk               = calloc(1, sizeof(*b->blk));
+    if (!b->dec_buf || !b->dec_arena.buf || !b->dec.txs ||
+        !b->dec.pb_evidence || !b->dec.evidence || !b->dec.pb_sigs ||
+        !b->dec.sigs || !b->blk)
         return v3b_fail(c, NODUS_ERR_INTERNAL_ERROR, "allocation failed");
-    found = false;
-    if (nodus_cmt_bs_load_block(c->store, (int64_t)c->height, c->dec_buf,
-                                bsize, &c->dec, c->blk, &found) != CMT_OK ||
+    if (nodus_cmt_bs_load_block(c->store, (int64_t)c->height, b->dec_buf,
+                                bsize, &b->dec, b->blk, &found) != CMT_OK ||
         !found)
         return v3b_fail(c, NODUS_ERR_INTERNAL_ERROR,
                         "block unreadable at a committed height");
-    if (c->blk->data.txs_len != ntx)
+    if (b->blk->data.txs_len != ntx)
         return v3b_fail(c, NODUS_ERR_INTERNAL_ERROR,
                         "block and its meta disagree on the item count");
+    return 0;
+}
 
-    /* the stored response — nodus_cmt_mock_app_open's pool shape, sized
-     * to this block's item count */
-    {
-        size_t n_events = ntx + 8u;
-        size_t n_attrs  = 4u * n_events;
-        size_t acap     = (64u * 1024u) + (256u * ntx);
+/* The stored FinalizeBlock response, read on EVERY request —
+ * nodus_cmt_mock_app_open's pool shape, sized to this block's item
+ * count. */
+static int v3b_load_resp(v3b_ctx_t *c)
+{
+    size_t ntx      = (size_t)c->meta->num_txs;
+    size_t n_events = ntx + 8u;
+    size_t n_attrs  = 4u * n_events;
+    size_t acap     = (64u * 1024u) + (256u * ntx);
+    int    rc;
 
-        c->resp = calloc(1, sizeof(*c->resp));
-        c->rst.events = calloc(n_events, sizeof(cmt_pb_event_t));
-        c->rst.events_cap = n_events;
-        c->rst.attributes = calloc(n_attrs, sizeof(cmt_pb_event_attribute_t));
-        c->rst.attributes_cap = n_attrs;
-        c->rst.tx_results = calloc(ntx ? ntx : 1,
-                                   sizeof(cmt_pb_stored_exec_tx_result_t));
-        c->rst.tx_results_cap = ntx;
-        c->rst.validator_updates = calloc(CMT_VALSET_MAX,
-                                          sizeof(cmt_pb_validator_update_t));
-        c->rst.validator_updates_cap = CMT_VALSET_MAX;
-        c->rst_arena.buf = malloc(acap);
-        c->rst_arena.cap = acap;
-        c->rst.arena = &c->rst_arena;
-        if (!c->resp || !c->rst.events || !c->rst.attributes ||
-            !c->rst.tx_results || !c->rst.validator_updates ||
-            !c->rst_arena.buf)
-            return v3b_fail(c, NODUS_ERR_INTERNAL_ERROR,
-                            "allocation failed");
-    }
+    c->resp = calloc(1, sizeof(*c->resp));
+    c->rst.events = calloc(n_events, sizeof(cmt_pb_event_t));
+    c->rst.events_cap = n_events;
+    c->rst.attributes = calloc(n_attrs, sizeof(cmt_pb_event_attribute_t));
+    c->rst.attributes_cap = n_attrs;
+    c->rst.tx_results = calloc(ntx ? ntx : 1,
+                               sizeof(cmt_pb_stored_exec_tx_result_t));
+    c->rst.tx_results_cap = ntx;
+    c->rst.validator_updates = calloc(CMT_VALSET_MAX,
+                                      sizeof(cmt_pb_validator_update_t));
+    c->rst.validator_updates_cap = CMT_VALSET_MAX;
+    c->rst_arena.buf = malloc(acap);
+    c->rst_arena.cap = acap;
+    c->rst.arena = &c->rst_arena;
+    if (!c->resp || !c->rst.events || !c->rst.attributes ||
+        !c->rst.tx_results || !c->rst.validator_updates ||
+        !c->rst_arena.buf)
+        return v3b_fail(c, NODUS_ERR_INTERNAL_ERROR, "allocation failed");
     rc = nodus_cmt_ss_load_finalize_block_response(c->store,
                                                    (int64_t)c->height,
                                                    &c->rst, c->resp);
@@ -5255,7 +5365,33 @@ int nodus_witness_v3_block_build(nodus_witness_t *w, nodus_cmt_store_t *store,
         sqlite3_finalize(st);
     }
 
-    if (v3b_load(&c, limits, bid) != 0) goto done;
+    /* the block store must hold the height on EVERY request — a cached
+     * decode of a block pruned since is never an answer */
+    if (height < (uint64_t)nodus_cmt_bs_base(store) ||
+        height > (uint64_t)nodus_cmt_bs_height(store)) {
+        v3b_fail(&c, NODUS_ERR_NOT_FOUND,
+                 "block not held by this node's block store");
+        goto done;
+    }
+    /* Z-35: the meta and the stored response are read on every request;
+     * only the decoded block is kept (v3b_cache_usable says when it may
+     * stand in for a fresh LoadBlock) */
+    if (v3b_load_meta(&c, limits, bid) != 0) goto done;
+    {
+        if (v3b_cache_usable(&c, limits, bid) == 1) {
+            c.b       = w->v3b_cache;
+            c.b_owned = false;
+            c.blk     = c.b->blk;
+        } else {
+            if (v3b_load_block(&c, limits, bid) != 0) goto done;
+            w->v3b_block_loads++;
+            nodus_witness_v3_block_cache_free(w);
+            w->v3b_cache = c.b;
+            c.b_owned    = false;
+            c.blk        = c.b->blk;
+        }
+    }
+    if (v3b_load_resp(&c) != 0) goto done;
     n_items = (uint32_t)c.blk->data.txs_len;
     if (from_index > n_items || (n_items > 0 && from_index == n_items)) {
         v3b_fail(&c, NODUS_ERR_PROTOCOL_ERROR, "item index out of range");

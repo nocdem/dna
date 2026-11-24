@@ -34,6 +34,19 @@
  *      · paging at the smallest budget returns "nx" and the concatenation
  *        of the pages equals the one-page answer, byte for byte;
  *      · two calls answer byte-identical frames (Determinism);
+ *      · Z-35: a miss loads the block once and keeps its decode; the
+ *        same block again (another page included) is answered from it
+ *        without a load and byte-identically to the fresh load; another
+ *        height replaces the one entry; an index past the kept block is
+ *        still refused; after the block store prunes height 1 the query
+ *        answers NOT_FOUND although height 1's decode is still kept
+ *        (w->v3b_block_loads counts the loads). The entry never skips a
+ *        check a fresh load makes: a block over the executor limits is
+ *        refused while kept; with its stored response deleted the query is
+ *        refused on the hit path without a load (the response is read on
+ *        every request); with its BH: row deleted (pruning deletes it with
+ *        the parts) the block is loaded fresh; another evidence limit
+ *        loads it again.
  *      · h = 0 / h > tip / an index past the block are refused.
  *  t_intent_join_plan — EXPLAIN QUERY PLAN of the builder's "w"/"in"
  *    statement (a copy of its text, V3B_IDS_SQL) on the derived schema:
@@ -136,6 +149,18 @@
  *     plan wording it parses is SQLite's, which may change between
  *     versions (a reworded scan would read as "no scan" — the positive
  *     SEARCH check then fails instead).
+ *  8. Z-35: the kept decode is proven by the load counter
+ *     (w->v3b_block_loads) and byte equality on a three-item block; the
+ *     time and allocation saved on a full Block.MaxBytes block are NOT
+ *     measured. The BH: and response deletions are made directly with
+ *     nodus_cmt_store_delete, not by a faulted prune. A block whose PARTS
+ *     are corrupted on disk while its BH: row stays is NOT driven: the kept
+ *     decode would still answer where a fresh load fails (likewise a
+ *     transient part-read failure or an allocation failure). The same-height
+ *     different-block-id key and the store key are not driven (one store,
+ *     one chain); the per-request meta check refuses a ledger/meta id
+ *     mismatch either way. Only one thread calls the builder here, as on
+ *     the node (the witness loop).
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: MIT
@@ -381,6 +406,7 @@ static int gfx_open(gfx_t *g, const char *tag)
 static void gfx_close(gfx_t *g)
 {
     if (g->w) {
+        nodus_witness_v3_block_cache_free(g->w);
         if (g->w->db) sqlite3_close(g->w->db);
         free(g->w);
         g->w = NULL;
@@ -1407,6 +1433,171 @@ static int t_block_query(void)
         CHECK(query(&g, &x, 2, 3, 0, &p, &ecode) == -1 &&
               ecode == NODUS_ERR_PROTOCOL_ERROR, "an index past the block "
                                                  "refused");
+    }
+
+    /* ── Z-35: the decode kept between requests ───────────────────── */
+    {
+        uint8_t *f1 = NULL, *f2 = NULL;
+        size_t   l1 = 0, l2 = 0;
+        int      c1 = 0, c2 = 0;
+        char     m[128];
+        uint64_t n0;
+        nodus_dnac_v3_block_result_t p;
+
+        /* a miss and the hit right after it answer the same bytes */
+        nodus_witness_v3_block_cache_free(g.w);
+        CHECK(g.w->v3b_cache == NULL, "the cache entry is released");
+        n0 = g.w->v3b_block_loads;
+        CHECK(nodus_witness_v3_block_build(g.w, x.store, &x.lim, 9, 2, 0, 0,
+                                           &f1, &l1, &c1, m, sizeof(m)) == 0 &&
+              g.w->v3b_block_loads == n0 + 1 && g.w->v3b_cache != NULL,
+              "a miss loads the block once and keeps it");
+        CHECK(nodus_witness_v3_block_build(g.w, x.store, &x.lim, 9, 2, 0, 0,
+                                           &f2, &l2, &c2, m, sizeof(m)) == 0 &&
+              g.w->v3b_block_loads == n0 + 1,
+              "the same block again is answered without a load");
+        CHECK(l1 == l2 && memcmp(f1, f2, l1) == 0,
+              "the kept decode answers the bytes a fresh load answers");
+        free(f1);
+        free(f2);
+
+        /* a later page of the same block: no load, the tail of the answer */
+        CHECK(query(&g, &x, 2, 1, 0, &p, NULL) == 0 && p.count == 2 &&
+              memcmp(p.items, r2.items + 1, 2 * sizeof(*p.items)) == 0 &&
+              g.w->v3b_block_loads == n0 + 1,
+              "a page from index 1 reuses the decode");
+        nodus_client_free_v3_block_result(&p);
+
+        /* another height replaces the entry; coming back loads again */
+        CHECK(query(&g, &x, 1, 0, 0, &p, NULL) == 0 &&
+              g.w->v3b_block_loads == n0 + 2 &&
+              nodus_witness_v3_block_cache_height(g.w) == 1,
+              "height 1 loads and replaces the entry");
+        nodus_client_free_v3_block_result(&p);
+        CHECK(query(&g, &x, 2, 0, 0, &p, NULL) == 0 &&
+              g.w->v3b_block_loads == n0 + 3,
+              "back to height 2: loaded again (one entry)");
+        nodus_client_free_v3_block_result(&p);
+
+        /* a refusal leaves nothing cached that it did not load */
+        ecode = 0;
+        CHECK(query(&g, &x, 2, 3, 0, &p, &ecode) == -1 &&
+              ecode == NODUS_ERR_PROTOCOL_ERROR &&
+              g.w->v3b_block_loads == n0 + 3 && nodus_witness_v3_block_cache_height(g.w) == 2,
+              "an index past the cached block is still refused");
+
+        /* a pruned block is NOT_FOUND although its decode is kept */
+        {
+            uint64_t pruned = 0;
+            int64_t  evp = 0;
+
+            CHECK(query(&g, &x, 1, 0, 0, &p, NULL) == 0 &&
+                  nodus_witness_v3_block_cache_height(g.w) == 1, "height 1 is the entry");
+            nodus_client_free_v3_block_result(&p);
+            CHECK(nodus_cmt_bs_prune_blocks(x.store, 2, x.state, &pruned,
+                                            &evp) == CMT_OK && pruned == 1 &&
+                  nodus_cmt_bs_base(x.store) == 2,
+                  "the block store prunes height 1");
+            ecode = 0;
+            CHECK(query(&g, &x, 1, 0, 0, &p, &ecode) == -1 &&
+                  ecode == NODUS_ERR_NOT_FOUND &&
+                  nodus_witness_v3_block_cache_height(g.w) == 1,
+                  "a pruned height is NOT_FOUND, its kept decode unused");
+        }
+
+        /* the kept decode never skips a check a fresh load makes */
+        {
+            nodus_cmt_host_limits_t lim2 = x.lim;
+            uint8_t  b2[64], pb2[64], gr2[64];
+            uint64_t txc2 = 0;
+            char     key[NODUS_CMT_STORE_KEY_MAX];
+            static const char HX[] = "0123456789abcdef";
+            uint64_t n1;
+
+            CHECK(query(&g, &x, 2, 0, 0, &p, NULL) == 0 &&
+                  nodus_witness_v3_block_cache_height(g.w) == 2,
+                  "height 2 is the entry");
+            nodus_client_free_v3_block_result(&p);
+            n1 = g.w->v3b_block_loads;
+
+            /* executor limits: checked on the meta read every request */
+            lim2.max_txs = 2;              /* height 2 holds three items */
+            {
+                uint8_t *f = NULL;
+                size_t   l = 0;
+                int      cd = 0;
+                char     m[128];
+                CHECK(nodus_witness_v3_block_build(g.w, x.store, &lim2, 9, 2,
+                                                   0, 0, &f, &l, &cd, m,
+                                                   sizeof(m)) != 0 &&
+                      cd == NODUS_ERR_INTERNAL_ERROR &&
+                      g.w->v3b_block_loads == n1,
+                      "a block over the limits is refused although kept");
+                free(f);
+            }
+            CHECK(query(&g, &x, 2, 0, 0, &p, NULL) == 0 &&
+                  g.w->v3b_block_loads == n1,
+                  "the ordinary limits answer from the kept decode again");
+            nodus_client_free_v3_block_result(&p);
+
+            /* another evidence limit: the entry is not reused */
+            {
+                uint8_t *f = NULL;
+                size_t   l = 0;
+                int      cd = 0;
+                char     m[128];
+                uint64_t n2 = g.w->v3b_block_loads;
+                nodus_cmt_host_limits_t lim3 = x.lim;
+                lim3.max_evidence = x.lim.max_evidence + 1;
+                CHECK(nodus_witness_v3_block_build(g.w, x.store, &lim3, 9, 2,
+                                                   0, 0, &f, &l, &cd, m,
+                                                   sizeof(m)) == 0 &&
+                      g.w->v3b_block_loads == n2 + 1,
+                      "a different evidence limit loads the block again");
+                free(f);
+            }
+            /* back to the node's limits: loaded again, then kept */
+            CHECK(query(&g, &x, 2, 0, 0, &p, NULL) == 0,
+                  "height 2 under the node's limits");
+            nodus_client_free_v3_block_result(&p);
+            n1 = g.w->v3b_block_loads;
+            CHECK(query(&g, &x, 2, 0, 0, &p, NULL) == 0 &&
+                  g.w->v3b_block_loads == n1, "kept again");
+            nodus_client_free_v3_block_result(&p);
+
+            /* the stored response gone while the block is kept and its BH:
+             * row present: refused on the hit path (no load), so the
+             * response is never served from the entry */
+            snprintf(key, sizeof(key), "abciResponsesKey:%d", 2);
+            CHECK(nodus_cmt_store_delete(x.store, true, key) == CMT_OK,
+                  "delete height 2's stored response");
+            ecode = 0;
+            CHECK(query(&g, &x, 2, 0, 0, &p, &ecode) == -1 &&
+                  ecode == NODUS_ERR_INTERNAL_ERROR &&
+                  g.w->v3b_block_loads == n1,
+                  "no stored response: refused on the hit path (no load)");
+
+            /* the block's BH: row gone (what pruning deletes together with
+             * the parts): the entry is not used, the block is loaded again
+             * (then refused for the missing response) */
+            CHECK(ledger_row(g.w, 2, b2, pb2, gr2, &txc2) == 0,
+                  "the ledger row of height 2");
+            key[0] = 'B'; key[1] = 'H'; key[2] = ':';
+            for (int k = 0; k < 64; k++) {
+                key[3 + 2 * k]     = HX[b2[k] >> 4];
+                key[3 + 2 * k + 1] = HX[b2[k] & 15];
+            }
+            key[3 + 128] = '\0';
+            CHECK(nodus_cmt_store_delete(x.store, false, key) == CMT_OK,
+                  "delete height 2's BH: row");
+            ecode = 0;
+            CHECK(query(&g, &x, 2, 0, 0, &p, &ecode) == -1 &&
+                  ecode == NODUS_ERR_INTERNAL_ERROR &&
+                  g.w->v3b_block_loads == n1 + 1,
+                  "no BH: row: the block is loaded fresh, not taken from "
+                  "the entry");
+
+        }
     }
 
     nodus_client_free_v3_block_result(&r2);

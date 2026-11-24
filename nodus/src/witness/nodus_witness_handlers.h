@@ -59,7 +59,10 @@ void nodus_witness_handle_dnac(nodus_witness_t *w,
  * fail-closed rules: the block comment above handle_dnac_v3_block in
  * nodus_witness_handlers.c.
  *
- * Pure read: no write, no transaction, no clock, no cache.
+ * Pure read: no write, no transaction, no clock. Keeps the last block's
+ * decoded bytes in w->v3b_cache between requests (Z-35); the meta and the
+ * stored response are read on every request (the block comment above
+ * the builder in nodus_witness_handlers.c says when the entry is used).
  *
  * @param store   the node's cometbft store (block store + state store)
  *                over w->db — READ only.
@@ -81,6 +84,15 @@ int nodus_witness_v3_block_build(nodus_witness_t *w,
                                  uint8_t **out, size_t *out_len,
                                  int *err_code, char *err_msg,
                                  size_t err_cap);
+
+/**
+ * Z-35 — release the dnac_v3_block decoded-block cache entry
+ * (w->v3b_cache); nodus_witness_close calls it. Safe on NULL / no entry.
+ */
+void nodus_witness_v3_block_cache_free(nodus_witness_t *w);
+
+/** Z-35 — the height of the kept decode; 0 = no entry (diagnostic). */
+uint64_t nodus_witness_v3_block_cache_height(const nodus_witness_t *w);
 
 /**
  * scan-v3 — the `dnac_balance` answer WITHOUT its send (the handler adds
