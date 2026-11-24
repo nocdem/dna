@@ -7,8 +7,13 @@
  *
  *     Sum_{i=0..N-1} output_amount[i] + committed_fee == claimed_input_sum.
  *
- * Three constraints over Goldilocks (matching `uni-stark/tests/fib_air.rs`
- * boundary + transition + boundary AIR pattern verbatim):
+ * Three constraints over Goldilocks, written in the boundary + transition +
+ * boundary idiom of `uni-stark/tests/fib_air.rs`. What is taken from it is
+ * the row selection only, not the Fibonacci constraints: I holds on row 0
+ * (`when_first_row`), U on every row except the last with `next` = the
+ * following row (`when_transition`; `is_transition` is zero only on the
+ * last row, `air/src/builder.rs:70-71`), F on the last row
+ * (`when_last_row`). The constraints themselves are this module's:
  *
  *     I (first row):  acc[0] - amount[0] = 0
  *     U (transition): acc[next] - acc[local] - amount[next] = 0

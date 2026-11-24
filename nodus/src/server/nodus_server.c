@@ -988,7 +988,10 @@ static void idle_timeout_sweep(nodus_server_t *srv) {
                    "the 4002 pool's idle limit is the authenticated one");
     nodus_inter_pool_sweep(&srv->inter_tcp, now);
 
-    /* Witness TCP uses T3 w_ident auth — not covered by this sweep. */
+    /* Port 4004 is not in these pools: it is the witness's p2p host
+     * (nodus_witness_p2p.h), which authenticates every connection with
+     * its own handshake and manages its peers itself — not covered by
+     * this sweep. */
 
     /* Sweep orphaned pending_open inter-circuits (peer nodus never responded).
      * 10s matches NODUS_CIRCUIT_OPEN_TIMEOUT_MS with margin for scheduling.

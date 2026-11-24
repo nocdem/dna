@@ -138,8 +138,6 @@ extern "C" {
 
 /* Rate limiting defaults */
 #define NODUS_RATE_PUTS_PER_MIN  60
-#define NODUS_RATE_MAX_LISTENERS 100
-#define NODUS_RATE_MAX_CONNS     1000
 
 /* Cluster heartbeat */
 #define NODUS_CLUSTER_HEARTBEAT_SEC 10

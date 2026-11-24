@@ -27,10 +27,10 @@
 #       no grep) and the runner returns 1.
 #
 # ── WHAT IT DELIBERATELY DOES NOT DO ────────────────────────────────
-#   It does not glob tests/*.sh. The legacy runner does, and its own
-#   README then has to explain that the sweep includes a negative control
-#   whose failure is CORRECT and a script marked BROKEN — which makes its
-#   rc=1 not evidence on its own. The V2 list here is explicit, so a red
+#   It does not glob tests/*.sh. The deleted legacy runner
+#   (genesis_protocol.sh) did, and its README then had to explain that the
+#   sweep included a negative control whose failure was CORRECT and a
+#   script marked BROKEN — which made its rc=1 not evidence on its own. The V2 list here is explicit, so a red
 #   run means a red scenario.
 #
 # ── ORDER, AND WHY IT IS NOT ALPHABETICAL ANY MORE (R3 W3 C2d) ──────

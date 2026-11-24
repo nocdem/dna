@@ -1307,7 +1307,7 @@ typedef struct {
  *   - every PRE_ABSENT CREATE: once an earlier item created the key, it
  *     is PRESENT for the later item's precondition check — a true
  *     conflict for an op whose CREATE has no other shape. ONE known
- *     exception (nodus/BUGS.md, accepted): a DELEGATE picks its shape
+ *     exception, accepted and not yet changed: a DELEGATE picks its shape
  *     from its own read (nodus_witness_rt_native.c `rtn_delegate_exec`,
  *     `topup = dr->present`), so a second first-time DELEGATE from the
  *     same delegator to the same validator would apply in the block as
