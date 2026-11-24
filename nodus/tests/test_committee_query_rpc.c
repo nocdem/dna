@@ -23,6 +23,15 @@
  *      power / has_power; an older node's entry WITHOUT it decodes, every
  *      other field intact, has_power = 0 and power = 0; a repeated
  *      top-level key is refused.
+ *   6. (BUGS.md Z-13) the REAL handler's optional "h": on a chain at tip
+ *      5, h = 5 answers block 5's committee and h = 6 block 6's (each the
+ *      engine's own set and that block's epoch_start); no "h" and no "a"
+ *      at all answer block 6 as before; h = 4 / 7 / 0, a text "h" and a
+ *      repeated "h" get an error reply. HOW IT CAN LIE: tip and tip + 1
+ *      are in ONE epoch here (the bootstrap committee is the same set),
+ *      so the case proves the height routing and the refusals, not two
+ *      different sets across an epoch boundary — that is the short-epoch
+ *      stagef chain-config scenario's.
  *
  * ── WHAT IT REQUIRES ────────────────────────────────────────────────────
  * Compile flags: none beyond a default build (register_witness_test).
@@ -168,15 +177,51 @@ static uint8_t g_payload[1 << 20];
 static size_t  g_payload_len;
 static char    g_reply_type;
 
-/* {t:77, y:"q", q:"dnac_committee_query", a:{}} */
+/* The request's "a" (case 6, BUGS.md Z-13). */
+enum {
+    REQ_EMPTY = 0,     /* a: {}                          */
+    REQ_NO_A,          /* no "a" key at all               */
+    REQ_H,             /* a: {h: g_req_h}                 */
+    REQ_H_TSTR,        /* a: {h: "5"}                     */
+    REQ_H_TWICE,       /* a: {h: g_req_h, h: g_req_h}     */
+    REQ_H_AND_OTHER    /* a: {x: 1, h: g_req_h} — x skipped */
+};
+static int      g_req_mode = REQ_EMPTY;
+static uint64_t g_req_h;
+
+/* {t:77, y:"q", q:"dnac_committee_query", a:{...}} per g_req_mode */
 static size_t build_committee_req(void) {
     cbor_encoder_t enc;
     cbor_encoder_init(&enc, g_req, sizeof(g_req));
-    cbor_encode_map(&enc, 4);
+    cbor_encode_map(&enc, g_req_mode == REQ_NO_A ? 3 : 4);
     cbor_encode_cstr(&enc, "t"); cbor_encode_uint(&enc, 77);
     cbor_encode_cstr(&enc, "y"); cbor_encode_cstr(&enc, "q");
     cbor_encode_cstr(&enc, "q"); cbor_encode_cstr(&enc, "dnac_committee_query");
-    cbor_encode_cstr(&enc, "a"); cbor_encode_map(&enc, 0);
+    switch (g_req_mode) {
+    case REQ_NO_A:
+        break;
+    case REQ_H:
+        cbor_encode_cstr(&enc, "a"); cbor_encode_map(&enc, 1);
+        cbor_encode_cstr(&enc, "h"); cbor_encode_uint(&enc, g_req_h);
+        break;
+    case REQ_H_TSTR:
+        cbor_encode_cstr(&enc, "a"); cbor_encode_map(&enc, 1);
+        cbor_encode_cstr(&enc, "h"); cbor_encode_cstr(&enc, "5");
+        break;
+    case REQ_H_TWICE:
+        cbor_encode_cstr(&enc, "a"); cbor_encode_map(&enc, 2);
+        cbor_encode_cstr(&enc, "h"); cbor_encode_uint(&enc, g_req_h);
+        cbor_encode_cstr(&enc, "h"); cbor_encode_uint(&enc, g_req_h);
+        break;
+    case REQ_H_AND_OTHER:
+        cbor_encode_cstr(&enc, "a"); cbor_encode_map(&enc, 2);
+        cbor_encode_cstr(&enc, "x"); cbor_encode_uint(&enc, 1);
+        cbor_encode_cstr(&enc, "h"); cbor_encode_uint(&enc, g_req_h);
+        break;
+    default:
+        cbor_encode_cstr(&enc, "a"); cbor_encode_map(&enc, 0);
+        break;
+    }
     size_t len = cbor_encoder_len(&enc);
     CHECK(len > 0);
     return len;
@@ -330,7 +375,7 @@ static void case_rpc_power(void) {
                                 ? DNAC_VALIDATOR_RETIRING
                                 : DNAC_VALIDATOR_ACTIVE);
     }
-    fprintf(stderr, "[4/5] the handler's \"power\" = the engine's member "
+    fprintf(stderr, "[4/6] the handler's \"power\" = the engine's member "
             "power (7 + 3), six keys per entry OK\n");
 
     free(res);
@@ -409,8 +454,102 @@ static void case_decoder(void) {
     CHECK_EQ(res->count, 0);
 
     free(res);
-    fprintf(stderr, "[5/5] decoder: power, no power (older node), repeated "
+    fprintf(stderr, "[5/6] decoder: power, no power (older node), repeated "
             "key OK\n");
+}
+
+/* (6) BUGS.md Z-13: the optional "h". A chain database with tip 5 (legacy
+ * `blocks` rows 1..5; the bootstrap committee). No "h" — and no "a" at
+ * all, the form an older client may send — answers block 6 as before;
+ * h = 5 (the tip) answers block 5 and h = 6 block 6, each with that
+ * block's epoch_start and the engine's own committee for that block;
+ * h = 4, h = 7, a text "h" and a repeated "h" are refused with an error
+ * reply; an unknown key beside "h" is skipped. */
+static void case_rpc_height_arg(void) {
+    char dir[] = "/tmp/test_committee_query_rpc_XXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    nodus_witness_t *w = calloc(1, sizeof(*w));
+    CHECK(w != NULL);
+    snprintf(w->data_path, sizeof(w->data_path), "%s", dir);
+    w->cached_committee_epoch_start = UINT64_MAX;
+    uint8_t chain_id[16];
+    memset(chain_id, 0xC7, sizeof(chain_id));
+    CHECK_EQ(nodus_witness_create_chain_db(w, chain_id), 0);
+
+    dnac_validator_record_t va, vb;
+    init_validator(&va, 0x55, 1, 7ULL * DNAC_DECIMAL_UNIT,
+                   DNAC_VALIDATOR_ACTIVE);
+    init_validator(&vb, 0x66, 1, 3ULL * DNAC_DECIMAL_UNIT,
+                   DNAC_VALIDATOR_ACTIVE);
+    CHECK_EQ(nodus_validator_insert(w, &va), 0);
+    CHECK_EQ(nodus_validator_insert(w, &vb), 0);
+    uint8_t seed[64];
+    memset(seed, 0x5E, sizeof(seed));
+    for (uint64_t h = 1; h <= 5; h++) insert_block_row(w, h, seed);
+    CHECK_EQ(nodus_witness_block_height(w), 5);
+
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    CHECK(fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0 &&
+          fcntl(sv[1], F_SETFL, O_NONBLOCK) == 0);
+    nodus_tcp_conn_t *conn = calloc(1, sizeof(*conn));
+    CHECK(conn != NULL);
+    conn->fd = sv[0];
+    conn->state = NODUS_CONN_CONNECTED;
+    nodus_dnac_committee_result_t *res = calloc(1, sizeof(*res));
+    CHECK(res != NULL);
+
+    static const struct { int mode; uint64_t h; int ok; uint64_t bh; } T[] = {
+        { REQ_EMPTY,       0, 1, 6 },
+        { REQ_NO_A,        0, 1, 6 },
+        { REQ_H,           5, 1, 5 },
+        { REQ_H,           6, 1, 6 },
+        { REQ_H_AND_OTHER, 5, 1, 5 },
+        { REQ_H,           4, 0, 0 },
+        { REQ_H,           7, 0, 0 },
+        { REQ_H,           0, 0, 0 },
+        { REQ_H_TSTR,      0, 0, 0 },
+        { REQ_H_TWICE,     5, 0, 0 },
+    };
+    for (size_t t = 0; t < sizeof(T) / sizeof(T[0]); t++) {
+        g_req_mode = T[t].mode;
+        g_req_h = T[t].h;
+        call_committee(w, conn, sv[0], sv[1]);
+        if (!T[t].ok) {
+            CHECK(g_reply_type == 'e');
+            continue;
+        }
+        CHECK(g_reply_type == 'r');
+        CHECK_EQ(nodus_dnac_committee_decode(g_payload, g_payload_len, res),
+                 0);
+        CHECK_EQ(res->block_height, T[t].bh);
+        CHECK_EQ(res->epoch_start,
+                 (T[t].bh / (uint64_t)DNAC_EPOCH_LENGTH) *
+                     (uint64_t)DNAC_EPOCH_LENGTH);
+        nodus_committee_member_t ref[DNAC_COMMITTEE_SIZE];
+        int ref_n = 0;
+        CHECK_EQ(nodus_committee_get_for_block(w, T[t].bh, ref,
+                                               DNAC_COMMITTEE_SIZE, &ref_n),
+                 0);
+        CHECK_EQ(res->count, ref_n);
+        CHECK(ref_n == 2);
+        for (int i = 0; i < ref_n; i++)
+            CHECK(memcmp(res->entries[i].pubkey, ref[i].pubkey,
+                         DNAC_PUBKEY_SIZE) == 0);
+    }
+    g_req_mode = REQ_EMPTY;
+    fprintf(stderr, "[6/6] the optional \"h\": tip and tip + 1 served, "
+            "every other form refused, the old forms unchanged OK\n");
+
+    free(res);
+    free(conn->wbuf);
+    free(conn->rbuf);
+    free(conn);
+    close(sv[0]);
+    close(sv[1]);
+    sqlite3_close(w->db);
+    free(w);
+    rmrf(dir);
 }
 
 int main(void) {
@@ -440,7 +579,7 @@ int main(void) {
     /* target_h < EPOCH_LENGTH -> epoch_start = 0. */
     CHECK_EQ((50ULL / (uint64_t)DNAC_EPOCH_LENGTH) * (uint64_t)DNAC_EPOCH_LENGTH,
              0ULL);
-    fprintf(stderr, "[1/5] epoch_start math OK\n");
+    fprintf(stderr, "[1/6] epoch_start math OK\n");
 
     /* ── (2) committee member status resolution ───────────────────── */
     /* Seed two ACTIVE validators so bootstrap admits both, then flip one
@@ -486,7 +625,7 @@ int main(void) {
     }
     CHECK_EQ(seen_retiring, 1);
     CHECK_EQ(seen_active, 1);
-    fprintf(stderr, "[2/5] status resolution OK (cache frozen, status live)\n");
+    fprintf(stderr, "[2/6] status resolution OK (cache frozen, status live)\n");
 
     /* ── (3) endpoint lookup (P2P-PORT F5) ────────────────────────── */
     /* The transport roster this case used to seed is deleted: the RPC's
@@ -502,16 +641,16 @@ int main(void) {
                                              addr, sizeof(addr)));
         CHECK(addr[0] == '\0');
     }
-    fprintf(stderr, "[3/5] endpoint lookup (no p2p host → empty) OK\n");
+    fprintf(stderr, "[3/6] endpoint lookup (no p2p host → empty) OK\n");
 
-    (void)insert_block_row; /* reserved for future full-epoch lookback tests */
 
     sqlite3_close(w.db);
     rmrf(data_path);
 
     case_rpc_power();
     case_decoder();
+    case_rpc_height_arg();
 
-    fprintf(stderr, "test_committee_query_rpc: all 5 scenarios passed\n");
+    fprintf(stderr, "test_committee_query_rpc: all 6 scenarios passed\n");
     return 0;
 }

@@ -1195,6 +1195,21 @@ void nodus_client_free_utxo_result(nodus_dnac_utxo_result_t *result);
 int nodus_client_dnac_committee(nodus_client_t *client,
                                   nodus_dnac_committee_result_t *result_out);
 
+/**
+ * BUGS.md Z-13: the committee of block `height`, which must be the node's
+ * tip or tip + 1 (request "a": {"h": height}; any other height is refused
+ * by the node with NODUS_ERR_PROTOCOL_ERROR). `height` = tip is the set
+ * the chain-config approvals are signed and checked against (the
+ * responders resolve the committee at their tip; the engine checks a leg
+ * executed at H against the committee of H - 1). An OLDER node ignores
+ * the argument and answers the next block's committee: the caller MUST
+ * compare result_out->block_height with `height` before using the set.
+ *
+ * @return 0 on success, error code on failure (as nodus_client_dnac_committee)
+ */
+int nodus_client_dnac_committee_at(nodus_client_t *client, uint64_t height,
+                                   nodus_dnac_committee_result_t *result_out);
+
 /** Its raw-reply decoder, exported for tests (no network). Lenient as
  *  before (a key of the wrong type is ignored, unknown keys skipped,
  *  entries past the struct's capacity dropped); a repeated top-level key

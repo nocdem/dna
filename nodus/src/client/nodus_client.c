@@ -4870,8 +4870,10 @@ void nodus_client_free_token_list_result(nodus_dnac_token_list_result_t *result)
  * dnac_pending_rewards_query RPC. Settlement distributes rewards as
  * UTXOs so the client has no pending balance to query. */
 
-int nodus_client_dnac_committee(nodus_client_t *client,
-                                  nodus_dnac_committee_result_t *result_out) {
+/* One body for both request forms: `h` NULL = "a": {} (the next block's
+ * committee), else "a": {"h": *h} (BUGS.md Z-13; contract in nodus.h). */
+static int dnac_committee_req(nodus_client_t *client, const uint64_t *h,
+                              nodus_dnac_committee_result_t *result_out) {
     if (!nodus_client_is_ready(client) || !result_out) return -1;
 
     memset(result_out, 0, sizeof(*result_out));
@@ -4884,7 +4886,12 @@ int nodus_client_dnac_committee(nodus_client_t *client,
     nodus_pending_t *req = alloc_pending(client, txn);
     if (!req) { free(buf); return -1; }
 
-    enc_dnac_query(&enc, txn, client->token, "dnac_committee_query", 0);
+    enc_dnac_query(&enc, txn, client->token, "dnac_committee_query",
+                   h ? 1 : 0);
+    if (h) {
+        cbor_encode_cstr(&enc, "h");
+        cbor_encode_uint(&enc, *h);
+    }
 
     size_t len = cbor_encoder_len(&enc);
     if (len == 0) { free_pending(client, req); free(buf); return -1; }
@@ -4905,6 +4912,16 @@ int nodus_client_dnac_committee(nodus_client_t *client,
                                           req->raw_response_len, result_out);
     free_pending(client, req);
     return drc == 0 ? 0 : NODUS_ERR_PROTOCOL_ERROR;
+}
+
+int nodus_client_dnac_committee(nodus_client_t *client,
+                                  nodus_dnac_committee_result_t *result_out) {
+    return dnac_committee_req(client, NULL, result_out);
+}
+
+int nodus_client_dnac_committee_at(nodus_client_t *client, uint64_t height,
+                                   nodus_dnac_committee_result_t *result_out) {
+    return dnac_committee_req(client, &height, result_out);
 }
 
 int nodus_dnac_committee_decode(const uint8_t *raw, size_t raw_len,

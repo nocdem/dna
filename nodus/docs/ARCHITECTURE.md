@@ -4967,7 +4967,11 @@ inputs exist, are unspent and are the sender's at admission.
    Tip sources: chain-config propose — the committee query's
    `block_height − 1` (server: tip + 1 from the fail-open accessor,
    nodus_witness_handlers.c `handle_dnac_committee_query`; refused when
-   `block_height ≤ 1`); `v2-envelope chain-config` and `v2-envelope
+   `block_height ≤ 1`; when tip + 1 is the first block of a new epoch the
+   CLI then asks for the committee AT the tip with the query's optional
+   `"h"` = tip — the set every 0x71 responder and the node-side collection
+   resolve, `cc_appr_resolve` — and proposes nothing if the node answers
+   another block, an older node that ignores `"h"`; BUGS.md Z-13); `v2-envelope chain-config` and `v2-envelope
    stake` — the local read-only database's `nodus_witness_v2_tip_height`
    (a checked read; refused when 0 — a lagging copy only makes the
    expiry earlier); `v2-envelope spend` — the UTXO query's
@@ -12098,7 +12102,9 @@ peers and form the BFT consensus group for DNAC transaction processing.
 
 Shows the committee that governs the NEXT block (tip + 1), as the connected node's chain states it,
 over the `dnac_committee_query` RPC (`nodus-cli.c` `cmd_witness`; server
-`nodus_witness_handlers.c` `handle_dnac_committee_query`). Read-only. (The DHT `"nodus:pk"` roster this
+`nodus_witness_handlers.c` `handle_dnac_committee_query`; request `"a": {}` = the next block's
+committee, `"a": {"h": H}` with H = tip or tip + 1 only = block H's committee, any other H, a
+repeated or non-uint `"h"` refused; the reply's `block_height` names the block served). Read-only. (The DHT `"nodus:pk"` roster this
 command used to read is deleted — P2P-PORT F6.)
 
 ```bash

@@ -3827,8 +3827,28 @@ static void handle_dnac_token_info(nodus_witness_t *w,
  * witness in the server's roster we populate the address, otherwise
  * leave it empty so the client falls back to the DHT/roster path.
  *
- * Request:  "a": {}
- * Response: "r": {"block_height": u64,
+ * Request:  "a": {}                — the committee of the NEXT block,
+ *                                     tip + 1 (unchanged)
+ *           "a": {"h": u64}        — BUGS.md Z-13: the committee of
+ *                                     block h, h = tip or tip + 1 only.
+ *                                     h = tip is the set every 0x71
+ *                                     responder and the node-side
+ *                                     approval collection resolve
+ *                                     (nodus_witness_chain_config.c
+ *                                     cc_appr_resolve; decision
+ *                                     2026-09-26-cc-approval-via-own-
+ *                                     node.md (3) "the node resolves the
+ *                                     committee at its tip"), which the
+ *                                     chain-config proposer must hash.
+ *                                     Any other h, a repeated "h", a
+ *                                     non-uint "h" or an unreadable tip
+ *                                     is refused (PROTOCOL_ERROR /
+ *                                     INTERNAL_ERROR) — never the wrong
+ *                                     set. An older node ignores "h" and
+ *                                     answers tip + 1: the reply's
+ *                                     block_height says which set it is.
+ * Response: "r": {"block_height": u64  (the block whose committee this
+ *                                       is: tip + 1, or the requested h),
  *                 "epoch_start":  u64,
  *                 "committee": [
  *                   {"pk": bstr(2592), "stake": u64,
@@ -3931,11 +3951,81 @@ done:
     return ret;
 }
 
+/* The optional "h" of a dnac_committee_query request (Z-13). 0 = absent
+ * (*have_h false) or present and well formed (*have_h true, *h_out);
+ * -1 = refused, the error already sent. An absent or malformed args map
+ * is the old request: no "h" (this handler read no argument before). */
+static int committee_query_h_arg(struct nodus_tcp_conn *conn,
+                                 uint32_t txn_id,
+                                 const uint8_t *payload, size_t len,
+                                 bool *have_h, uint64_t *h_out) {
+    cbor_decoder_t dec;
+    size_t args_count = 0;
+
+    *have_h = false;
+    *h_out = 0;
+    if (!payload || decode_args(payload, len, &dec, &args_count) != 0)
+        return 0;
+    for (size_t k = 0; k < args_count; k++) {
+        cbor_item_t key = cbor_decode_next(&dec);
+        if (key.type == CBOR_ITEM_END || key.type == CBOR_ITEM_ERROR) {
+            send_error(conn, txn_id, NODUS_ERR_PROTOCOL_ERROR,
+                       "truncated args map");
+            return -1;
+        }
+        if (!key_match(&key, "h")) {
+            cbor_decode_skip(&dec);
+            continue;
+        }
+        cbor_item_t val = cbor_decode_next(&dec);
+        if (*have_h || val.type != CBOR_ITEM_UINT) {
+            send_error(conn, txn_id, NODUS_ERR_PROTOCOL_ERROR,
+                       "h must be one uint");
+            return -1;
+        }
+        *have_h = true;
+        *h_out = val.uint_val;
+    }
+    if (dec.error) {
+        send_error(conn, txn_id, NODUS_ERR_PROTOCOL_ERROR,
+                   "malformed args map");
+        return -1;
+    }
+    return 0;
+}
+
 static void handle_dnac_committee_query(nodus_witness_t *w,
                                           struct nodus_tcp_conn *conn,
+                                          const uint8_t *payload, size_t len,
                                           uint32_t txn_id) {
-    uint64_t height      = nodus_witness_block_height(w);
-    uint64_t target_h    = height + 1;   /* committee that signs next block */
+    bool     have_h = false;
+    uint64_t req_h = 0;
+    if (committee_query_h_arg(conn, txn_id, payload, len, &have_h,
+                              &req_h) != 0)
+        return;
+
+    uint64_t height, target_h;
+    if (!have_h) {
+        height   = nodus_witness_block_height(w);
+        target_h = height + 1;            /* committee that signs next block */
+    } else {
+        /* an explicit height is answered only from a READ tip (the
+         * fail-open 0 would accept h = 0 / 1 as "tip" of a node that
+         * cannot read its chain) and only for tip or tip + 1 — the two
+         * sets a client of this node can act on; an older epoch's set is
+         * not served here (no new lookup cost on a public query) */
+        if (nodus_witness_block_height_checked(w, &height) != 0) {
+            send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
+                       "chain height unreadable");
+            return;
+        }
+        if (req_h != height && req_h != height + 1) {
+            send_error(conn, txn_id, NODUS_ERR_PROTOCOL_ERROR,
+                       "h must be the tip or the tip + 1");
+            return;
+        }
+        target_h = req_h;
+    }
     uint64_t epoch_start = (target_h / (uint64_t)DNAC_EPOCH_LENGTH) *
                              (uint64_t)DNAC_EPOCH_LENGTH;
 
@@ -7473,7 +7563,7 @@ void nodus_witness_handle_dnac(nodus_witness_t *w,
     } else if (strcmp(method, "dnac_node_duties") == 0) {
         handle_dnac_node_duties(w, conn, txn_id);
     } else if (strcmp(method, "dnac_committee_query") == 0) {
-        handle_dnac_committee_query(w, conn, txn_id);
+        handle_dnac_committee_query(w, conn, payload, len, txn_id);
     } else if (strcmp(method, "dnac_validator_list_query") == 0) {
         handle_dnac_validator_list_query(w, conn, payload, len, txn_id);
     } else if (strncmp(method, "evm_", 4) == 0) {

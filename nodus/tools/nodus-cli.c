@@ -2303,18 +2303,30 @@ static int cmd_chain_config_propose(const char *server_ip, uint16_t server_port,
      * EPOCH_LENGTH), so the two sets differ exactly when tip+1 is the first
      * block of a new epoch — the RPC's epoch_start then equals its
      * block_height. Hashing that set would make every responder refuse on
-     * set_hash and index the seats of another committee, so refuse here and
-     * let the next block pass. The RPC carries no height argument and has no
-     * way to hand out the committee at tip. */
+     * set_hash and index the seats of another committee. In that case the
+     * committee AT the tip is asked for explicitly (BUGS.md Z-13,
+     * nodus_client_dnac_committee_at; "a": {"h": tip}). A node older than
+     * that argument ignores it and answers tip+1 again — its reply's
+     * block_height then is not `tip`, and nothing is proposed. */
     if (committee->epoch_start == committee->block_height) {
-        fprintf(stderr, "the next block (%llu) is the first block of a new "
-                        "epoch, so the committee the node reports is not the "
-                        "one that approves at its tip (%llu) — nothing "
-                        "proposed; run the command again after the next "
-                        "block\n",
-                (unsigned long long)committee->block_height,
-                (unsigned long long)tip);
-        goto done;
+        if (nodus_client_dnac_committee_at(&client, tip, committee) != 0) {
+            fprintf(stderr, "the next block (%llu) is the first block of a "
+                            "new epoch and the committee at the tip (%llu) "
+                            "could not be read — nothing proposed; run the "
+                            "command again after the next block\n",
+                    (unsigned long long)tip + 1, (unsigned long long)tip);
+            goto done;
+        }
+        if (committee->block_height != tip) {
+            fprintf(stderr, "the next block (%llu) is the first block of a "
+                            "new epoch and this node does not serve the "
+                            "committee at its tip (%llu): it answered block "
+                            "%llu (an older node) — nothing proposed; run the "
+                            "command again after the next block\n",
+                    (unsigned long long)tip + 1, (unsigned long long)tip,
+                    (unsigned long long)committee->block_height);
+            goto done;
+        }
     }
     int      N   = committee->count;
     /* ⚠ HF-2 (design docs/plans/2026-09-30-gov-weight-netzero-design.md
