@@ -2381,6 +2381,13 @@ capacity inside its transaction (rows copied aside, DROP, create, copy back). A 
 can replay every block committed since (step 2); whether a chain that has committed the param-24 vote can still go back is the HF-9 procedure's
 step 7 in §2.2.
 
+**Owner read indexes (BUGS.md Z-36), no schema version change.** The build that adds `idx_utxo_owner_tok` and `idx_utxo_owner_amt`
+creates them `IF NOT EXISTS` at the first open of an S20 database (`nodus_witness_db_s20_reseed`), inside the open's transaction: that
+first start reads every `utxo_set` row once to build them, and the witness database grows by the two indexes (each entry holds the
+128-character owner, the domain, the amount and the 64-byte nullifier; the first also the 64-byte token id and unlock height). No row
+and no root changes. The previous binary opens such a database unchanged (it inspects no `utxo_set` index list; SQLite keeps the extra
+indexes current on its writes), so this build alone needs no archive step and no coordinated rollout.
+
 If a step fails, stop and diagnose. Do not improvise a partial cluster.
 
 ---

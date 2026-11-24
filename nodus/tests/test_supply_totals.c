@@ -54,7 +54,9 @@
  *     from one real nodus_witness_v2_supply_check on a 1 000-row table; its
  *     EXPLAIN QUERY PLAN is exactly one row, `SCAN utxo_set USING COVERING
  *     INDEX idx_utxo_foreign` (a scan of the empty partial index, not a
- *     SEARCH); without the index it is `SCAN utxo_set`; the six production
+ *     SEARCH); without the index it is one full SCAN of utxo_set — of the
+ *     table, or of a covering owner index (idx_utxo_owner_amt, BUGS.md Z-36,
+ *     carries domain_id), every row either way; the six production
  *     statements that filter on domain_id (point read, DELETE, the two
  *     owner lists, the balance query, the msig read) never use the index
  *     and have the same plan with and without it.
@@ -767,7 +769,8 @@ static int test_guard_plan(v2x_chain_t *c) {
         "ASC LIMIT ?",
         /* S5 nodus_witness_utxo_balance_by_owner */
         "SELECT token_id, amount, unlock_block FROM utxo_set "
-        "WHERE owner = ?1 AND domain_id = ?2 ORDER BY token_id, nullifier",
+        "WHERE owner = ?1 AND domain_id = ?2 ORDER BY token_id, amount DESC, "
+        "nullifier",
         /* S6 msig_utxo_by_nuls */
         "SELECT nullifier, owner, amount, token_id, tx_hash, output_index, "
         "block_height, unlock_block FROM utxo_set "
@@ -794,9 +797,15 @@ static int test_guard_plan(v2x_chain_t *c) {
 
     CHECK(run_sql(db, "DROP INDEX idx_utxo_foreign") == 0,
           "T-17b: drop the index");
+    /* the control: a full scan — of the table, or since Z-36 of a covering
+     * owner index that carries domain_id (it holds one entry per row, so
+     * it is the same every-row read); never a SEARCH, never the partial
+     * index */
     CHECK(plan_text(db, g.sql, plan, sizeof(plan), &nrows) == 0 && nrows == 1 &&
-          strcmp(plan, "SCAN utxo_set\n") == 0,
-          "T-17b: without the index the guard is a scan of utxo_set");
+          (strcmp(plan, "SCAN utxo_set\n") == 0 ||
+           strcmp(plan, "SCAN utxo_set USING COVERING INDEX "
+                        "idx_utxo_owner_amt\n") == 0),
+          "T-17b: without the index the guard is a full scan of utxo_set");
     for (int i = 0; i < 6; i++)
         CHECK(plan_text(db, prod[i], without[i], sizeof(without[i]),
                         &nrows) == 0 && strcmp(with[i], without[i]) == 0,

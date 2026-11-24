@@ -141,8 +141,9 @@ typedef struct {
  * Per-token totals of `owner`'s unspent coins in `utxo_set`, CORE domain
  * only (DNA_DOMAIN_CORE — the transparent coins; a shielded pool's notes
  * live in v2_pools, never in utxo_set, and are never read here). Rows are
- * read ordered by (token_id, nullifier) and summed in C with checked
- * addition (dna_ck_add_u64): an overflow is a fault, never a wrap.
+ * read ordered by (token_id, amount DESC, nullifier) — the covering index
+ * idx_utxo_owner_tok's order — and summed in C with checked addition
+ * (dna_ck_add_u64): an overflow is a fault, never a wrap.
  *
  * `spend_h` is the height the spend rule is judged at: a coin counts as
  * spendable iff unlock_block < spend_h — the native exec's lock gate

@@ -4475,6 +4475,12 @@ add_test(NAME test_supply_invariant COMMAND test_supply_invariant)
 # environment, no compile flag.
 register_witness_test(test_supply_totals)
 
+# BUGS.md Z-36: the owner read indexes of utxo_set (idx_utxo_owner_tok,
+# idx_utxo_owner_amt) — schema at open, captured production plans with no
+# sort, answers equal to NOT INDEXED oracles, the LIMITed listing flat in
+# the coin count. A real derived chain; no environment, no compile flag.
+register_witness_test(test_utxo_owner_index)
+
 # HF-9 T-5, WP2 part (plan §5, §12): the eight keyed Patricia tries — S20
 # triggers, node store, flush, build from rows, capture checks, the
 # factored vset leaf. The trie is EVM-only (nodus_witness_v2_trie.c), so

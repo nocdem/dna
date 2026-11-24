@@ -9176,7 +9176,13 @@ version-3 lane never writes (`ledger_entries` has no writer).
   to floating point on overflow in some SQLite versions). No coin list, no
   history: `dnac_utxo` / `dnac_history` keep the C11 session-owner gate
   (`d40b89d1`; `dnac_history` itself is deleted since 2026-10-15). Never
-  extended to a shielded pool.
+  extended to a shielded pool. The sum reads the owner's coins from the
+  covering index `idx_utxo_owner_tok` (owner, domain_id, token_id, amount DESC,
+  nullifier, unlock_block) in its order — no sort, no table row visit — so it
+  stays linear in that owner's coin count (a total must read every coin) but
+  costs about a third of the earlier plan (BUGS.md Z-36,
+  `tests/test_utxo_owner_index.c`). There is no per-owner coin cap; only the
+  256-token answer bound.
 - **`dnac_supply`** gains an optional `tip` key.
 - **Explorer (`dna-explorerd` 0.2.0):** walks heights, one sqlite transaction
   per height, index schema v2 (rebuilt from height 1 on first start),
@@ -11717,6 +11723,13 @@ of the earlier plan text was removed (plan §9.2, decision D27). The ownership g
 (`SELECT COUNT(*) FROM utxo_set WHERE domain_id != 1`, `nodus_witness_v2_claims.c:1083-1090`) is served by the
 partial index `idx_utxo_foreign ON utxo_set(domain_id) WHERE domain_id != 1` (`nodus_witness_v2_schema.c:2540-2541`),
 created in the S20 rung and re-created `IF NOT EXISTS` at every open; the verdict is unchanged, only the query plan.
+The owner read indexes `idx_utxo_owner_tok` (owner, domain_id, token_id, amount DESC, nullifier, unlock_block) and
+`idx_utxo_owner_amt` (owner, domain_id, amount DESC, nullifier) are created the same way (`V2_S20_UTXO_OWNER_INDEX_DDL`,
+BUGS.md Z-36). They serve the node-local answers only — the `dnac_balance` sum (covering) and the two `dnac_utxo`
+listings, which now read in answer order and stop after their LIMIT instead of sorting every coin of the owner. No consensus
+read depends on them: the apply-path reads of `utxo_set` are point reads by nullifier, aggregates, or ORDER BY nullifier
+scans. Without `idx_utxo_foreign` the guard's count is a full scan either of the table or of the covering
+`idx_utxo_owner_amt`; the count is the same.
 
 **The eight legs (WP2, `nodus_witness_v2_trie.{c,h}`).** One SHA3-512 Patricia trie per leg, the root definition of
 `evm_trie.h` (execution-specs `merkle_patricia_trie.py` with its five substitutions: SHA3-512 node digest, inline

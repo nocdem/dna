@@ -253,10 +253,12 @@ static int utxo_domain_col_present(sqlite3 *db) {
  * coins, and the answer is the same rows in the same order on every call.
  * Node-local RPC answer only: no apply / consensus path calls this (its
  * callers are nodus_witness_handlers.c handle_dnac_utxo and
- * handle_dnac_msig_utxo, and tests/test_v2_gate.c). The only index on utxo_set(owner) is
- * idx_utxo_owner (nodus_witness.c), so SQLite reads the owner's rows by
- * that index and sorts them before the LIMIT — linear in that owner's
- * coin count. */
+ * handle_dnac_msig_utxo, and tests/test_v2_gate.c). On a version-3 chain
+ * (domain_id present) the statement is served by an index whose leading
+ * columns are its WHERE equalities and its ORDER BY (BUGS.md Z-36,
+ * nodus_witness_v2_schema.c): idx_utxo_owner_amt without a token,
+ * idx_utxo_owner_tok with one. SQLite reads the rows already in answer
+ * order and stops after LIMIT rows — no sort of every coin of the owner. */
 static int utxo_by_owner_impl(nodus_witness_t *w, const char *owner,
                               const uint8_t *token_id,
                               nodus_witness_utxo_entry_t *out,
@@ -403,7 +405,12 @@ static int utxo_by_owner_impl(nodus_witness_t *w, const char *owner,
  * TEXT value to an integer (sqlite3_value_numeric_type) and its overflow
  * behaviour has changed across releases, so the one checked addition this
  * answer rests on is dna_ck_add_u64 over rows whose types are verified
- * one by one. */
+ * one by one. The ORDER BY is idx_utxo_owner_tok's column order
+ * (nodus_witness_v2_schema.c, BUGS.md Z-36): the index covers the three
+ * columns read, so the owner's coins are read from it in this order with no
+ * sort and no table row visit. Only the grouping by token_id matters to the
+ * sum: the amounts are non-negative, so a checked addition overflows on the
+ * same total whatever the order within a token. */
 int nodus_witness_utxo_balance_by_owner(nodus_witness_t *w,
                                         const char *owner,
                                         uint64_t spend_h,
@@ -421,10 +428,10 @@ int nodus_witness_utxo_balance_by_owner(nodus_witness_t *w,
         has_dom
         ? "SELECT token_id, amount, unlock_block FROM utxo_set "
           "WHERE owner = ?1 AND domain_id = ?2 "
-          "ORDER BY token_id, nullifier"
+          "ORDER BY token_id, amount DESC, nullifier"
         : "SELECT token_id, amount, unlock_block FROM utxo_set "
           "WHERE owner = ?1 "
-          "ORDER BY token_id, nullifier", -1, &stmt, NULL);
+          "ORDER BY token_id, amount DESC, nullifier", -1, &stmt, NULL);
     if (rc != SQLITE_OK) return -1;
 
     sqlite3_bind_text(stmt, 1, owner, -1, SQLITE_STATIC);

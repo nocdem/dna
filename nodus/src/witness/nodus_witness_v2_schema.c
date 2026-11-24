@@ -2540,6 +2540,36 @@ static const char *V2_S20_UTXO_FOREIGN_INDEX_DDL =
     "CREATE INDEX IF NOT EXISTS idx_utxo_foreign "
     "ON utxo_set(domain_id) WHERE domain_id != 1";
 
+/* The owner read indexes (BUGS.md Z-36). Node-local answers only: the
+ * dnac_balance sum (nodus_witness_utxo_balance_by_owner) and the dnac_utxo
+ * listings (utxo_by_owner_impl, with and without a token), all in
+ * nodus_witness_db.c. Each statement's WHERE equalities and ORDER BY are
+ * this index's leading columns, so SQLite reads the owner's rows already in
+ * answer order: no temporary sort B-tree, and a LIMITed listing stops after
+ * LIMIT rows instead of reading and sorting every coin of the owner.
+ *   idx_utxo_owner_tok  (owner, domain_id, token_id, amount DESC, nullifier,
+ *                        unlock_block): the balance sum reads only
+ *                        token_id / amount / unlock_block, so the index
+ *                        covers it (no table row is visited); the
+ *                        token-filtered listing walks it in its order.
+ *   idx_utxo_owner_amt  (owner, domain_id, amount DESC, nullifier): the
+ *                        listing without a token.
+ * An index changes the plan, never the rows found or their order (every
+ * statement carries its own total ORDER BY ending in the unique
+ * nullifier), and no consensus read of utxo_set depends on a plan: the
+ * apply-path reads are point reads by nullifier, aggregates, or the
+ * ORDER BY nullifier scans of the roots. Created IF NOT EXISTS by the S20
+ * rung and at every open (nodus_witness_db_s20_reseed) — the only path to
+ * them for a database already at version 20; a same-name index of another
+ * definition is not refused (only that node's speed differs, DF-11). No
+ * user_version change. */
+static const char *V2_S20_UTXO_OWNER_INDEX_DDL =
+    "CREATE INDEX IF NOT EXISTS idx_utxo_owner_tok "
+    "ON utxo_set(owner, domain_id, token_id, amount DESC, nullifier, "
+    "unlock_block);"
+    "CREATE INDEX IF NOT EXISTS idx_utxo_owner_amt "
+    "ON utxo_set(owner, domain_id, amount DESC, nullifier)";
+
 /* The six supply triggers. A deleted or updated row leaves its token's
  * total with an UPDATE (the row exists: the insert created it); an insert
  * and the new side of an update UPSERT. An INSERT OR IGNORE that inserts
@@ -3204,6 +3234,8 @@ int nodus_witness_db_migrate_v2s20_ex(nodus_witness_t *w,
         if (exec_sql(w, V2_S20_SUPPLY_RESEED_SQL) != 0) break;
         /* HF-9 ownership guard: the partial index of foreign-domain rows */
         if (exec_sql(w, V2_S20_UTXO_FOREIGN_INDEX_DDL) != 0) break;
+        /* the owner read indexes (Z-36; plan only, no row moves) */
+        if (exec_sql(w, V2_S20_UTXO_OWNER_INDEX_DDL) != 0) break;
         /* HF-9 WP2: the keyed-trie tables, the registry index, the 24
          * dirty-capture triggers and the capture row at 0 */
         if (s20_trie_create(w) != 0) break;
@@ -3271,6 +3303,9 @@ int nodus_witness_db_s20_reseed(nodus_witness_t *w) {
          * returns at once at version 20). A same-name index of another
          * definition is not refused (DF-11). */
         if (exec_sql(w, V2_S20_UTXO_FOREIGN_INDEX_DDL) != 0) break;
+        /* the owner read indexes (Z-36): built here on the first open of a
+         * database that reached S20 without them, re-created when dropped */
+        if (exec_sql(w, V2_S20_UTXO_OWNER_INDEX_DDL) != 0) break;
         if (s20_supply_shape_ok(w) != 1) {
             QGP_LOG_ERROR(LOG_TAG, "%s", "S20 supply-totals schema shape "
                           "drift at open — refusing");
