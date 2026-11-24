@@ -3240,9 +3240,17 @@ int nodus_cmt_app_commit(void *vctx, nodus_abci_response_commit_t *resp)
                       ctx->w, (uint64_t)ctx->fb_height, line, sizeof(line));
 
         if (lr == 1) {
+#ifdef _WIN32
+            /* The Windows C runtime has no flockfile; _lock_file is its
+             * per-FILE lock, held the same way across stdio calls. */
+            _lock_file(stderr);
+            QGP_LOG_INFO(LOG_TAG, "%s", line);
+            _unlock_file(stderr);
+#else
             flockfile(stderr);
             QGP_LOG_INFO(LOG_TAG, "%s", line);
             funlockfile(stderr);
+#endif
         } else if (lr < 0)
             QGP_LOG_WARN(LOG_TAG, "boundary leg-root line for height %" PRId64
                          " not written: a read failed", ctx->fb_height);

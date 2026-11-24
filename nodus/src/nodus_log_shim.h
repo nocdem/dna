@@ -37,7 +37,8 @@
  * @param dir         existing or creatable directory, at most 200 bytes
  * @param max_bytes   rotation size, >= 1
  * @param keep_files  rotated files kept, >= 1
- * @return 0, or -1 (bad argument or the file cannot be opened; nothing opened)
+ * @return 0, or -1 (bad argument or the file cannot be opened; nothing opened;
+ *         always -1 on Windows, where the file sink is not built)
  */
 int nodus_log_file_open(const char *dir, size_t max_bytes, int keep_files);
 

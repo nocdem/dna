@@ -18,6 +18,11 @@
  *      client connection is closed by the server
  *   4. a second nodus_tcp_listen on the same transport returns -1 and the
  *      first listener (listen_fd, port, accepting) is unchanged
+ *   5. keepalive timing on both ends of a connection: SO_KEEPALIVE on and
+ *      TCP_KEEPIDLE / TCP_KEEPINTVL / TCP_KEEPCNT read back as
+ *      NODUS_TCP_KEEPIDLE / _KEEPINTVL / _KEEPCNT, on the accepted socket and
+ *      on the outgoing one. Windows used to set only SO_KEEPALIVE and left
+ *      the timing to the system default.
  *
  * Requires: a default build; no environment, no fixed port (the kernel
  * picks it), no files. Leaves nothing behind.
@@ -28,12 +33,26 @@
  * directly: it checks that the first listener survives a refused second
  * call. Case 3 counts connections by callbacks, so it
  * does not prove WHICH connection was refused — only that the limit held.
+ * Case 5 reads the options back with getsockopt; it proves what the socket
+ * reports, not that a probe is sent on the wire after that time. On Windows
+ * older than 10 1709, or under an emulator that does not implement the
+ * options, the read-back fails and the case FAILS (it does not skip): Wine 8
+ * refuses all three TCP_KEEP* options with WSAENOPROTOOPT (10042), so under
+ * Wine 8 case 5 fails and says nothing about real Windows.
  */
 
 #include "transport/nodus_tcp.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#ifdef _WIN32
+  #include <winsock2.h>
+  #include <ws2tcpip.h>
+#else
+  #include <sys/socket.h>
+  #include <netinet/in.h>
+  #include <netinet/tcp.h>
+#endif
 
 #define TEST(name) do { printf("  %-60s", name); fflush(stdout); } while (0)
 #define PASS()     do { printf("PASS\n"); passed++; } while (0)
@@ -300,12 +319,78 @@ static void test_second_listen_refused(void) {
     nodus_tcp_close(&srv);
 }
 
+/* 5 — keepalive timing on the accepted and on the outgoing socket */
+/* Winsock may return a boolean option in fewer bytes than an int (Wine 8
+ * reports SO_KEEPALIVE with length 1); v starts at 0, so a shorter
+ * little-endian value reads back correctly. -1 = the read failed. */
+static int keep_opt(int fd, int level, int name) {
+    int v = 0;
+    socklen_t len = (socklen_t)sizeof(v);
+    if (getsockopt(fd, level, name, (char *)&v, &len) != 0 ||
+        len == 0 || len > (socklen_t)sizeof(v))
+        return -1;
+    return v;
+}
+
+static int keepalive_ok(int fd, char *msg, size_t msz, const char *who) {
+    int on    = keep_opt(fd, SOL_SOCKET, SO_KEEPALIVE);
+    int idle  = keep_opt(fd, IPPROTO_TCP, TCP_KEEPIDLE);
+    int intvl = keep_opt(fd, IPPROTO_TCP, TCP_KEEPINTVL);
+    int cnt   = keep_opt(fd, IPPROTO_TCP, TCP_KEEPCNT);
+    if (on > 0 && idle == NODUS_TCP_KEEPIDLE && intvl == NODUS_TCP_KEEPINTVL &&
+        cnt == NODUS_TCP_KEEPCNT)
+        return 1;
+    snprintf(msg, msz, "%s: keepalive=%d idle=%d intvl=%d cnt=%d (want >0/%d/%d/%d)",
+             who, on, idle, intvl, cnt,
+             NODUS_TCP_KEEPIDLE, NODUS_TCP_KEEPINTVL, NODUS_TCP_KEEPCNT);
+    return 0;
+}
+
+static void test_keepalive_timing(void) {
+    TEST("keepalive idle/interval/count set on both ends");
+    nodus_tcp_t srv, cli;
+    side_t ss, cs;
+    setup(&srv, &ss);
+    setup(&cli, &cs);
+
+    if (nodus_tcp_listen(&srv, "127.0.0.1", 0) != 0) {
+        FAIL("listen");
+        nodus_tcp_close(&srv);
+        nodus_tcp_close(&cli);
+        return;
+    }
+    nodus_tcp_conn_t *c = nodus_tcp_connect(&cli, "127.0.0.1", srv.port);
+    int r;
+    for (r = 0; c && r < MAX_ROUNDS &&
+                (ss.accepted == 0 || c->state != NODUS_CONN_CONNECTED); r++)
+        pump(&srv, &cli);
+    if (!c || ss.accepted != 1 || !ss.last_accepted ||
+        c->state != NODUS_CONN_CONNECTED) {
+        FAIL("no accept / connect");
+        nodus_tcp_close(&cli);
+        nodus_tcp_close(&srv);
+        return;
+    }
+
+    char msg[200];
+    if (!keepalive_ok(ss.last_accepted->fd, msg, sizeof(msg), "accepted"))
+        FAIL(msg);
+    else if (!keepalive_ok(c->fd, msg, sizeof(msg), "outgoing"))
+        FAIL(msg);
+    else
+        PASS();
+
+    nodus_tcp_close(&cli);
+    nodus_tcp_close(&srv);
+}
+
 int main(void) {
     printf("Nodus portable TCP listener tests\n");
     test_listen_ephemeral();
     test_accept_frames_close();
     test_per_ip_limit();
     test_second_listen_refused();
+    test_keepalive_timing();
     printf("\n  %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

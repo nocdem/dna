@@ -2,7 +2,7 @@
 
 **Version:** 0.19.19 | **Language:** C (pure) | **License:** Proprietary | **Last Updated:** 2026-08-27 (header/deployment pass; foundational body from 2026-04-24)
 
-> **Note (2026-04-24):** This document captures Nodus's foundational architecture (motivation, two-tier protocol, wire format, storage). Features landed since v0.10.11 — F17 committee enforcement, stake-delegation v1, hard-fork mechanism (`DNAC_TX_CHAIN_CONFIG`), Genesis Protocol harness, inflation — are documented in their own design docs under `dnac/docs/plans/` and in `nodus/CLAUDE.md`. The architecture below still applies; those features extend it rather than replace it.
+> **Note (2026-04-24):** This document captures Nodus's foundational architecture (motivation, two-tier protocol, wire format, storage). Features landed since v0.10.11 — F17 committee enforcement, stake-delegation v1, hard-fork mechanism (`DNAC_TX_CHAIN_CONFIG`), Genesis Protocol harness, inflation — are documented in the later sections of this document (`dnac/docs/plans/` no longer exists, and `nodus/CLAUDE.md` is a local, git-ignored file that is not part of the repository). The architecture below still applies; those features extend it rather than replace it.
 
 ---
 
@@ -206,7 +206,7 @@ nodus/
 │   ├── test_channel_protocol.c  # Channel protocol message tests
 │   ├── test_tcp.c               # TCP transport tests
 │   ├── test_seg_file_win.c    # Windows-only (no ctest): nodus_fs + the segment reader / build on Windows over a Linux fixture (storage P-B4; exit 2 = not run, not a pass)
-│   ├── test_tcp_listen_portable.c # Plain listener through the public API only (127.0.0.1 port 0 read back, accept, one frame each way, close; NODUS_MAX_CONNS_PER_IP + 1 → one refused); same source meant for the Linux epoll and the mingw select loop
+│   ├── test_tcp_listen_portable.c # Plain listener through the public API only (127.0.0.1 port 0 read back, accept, one frame each way, close; NODUS_MAX_CONNS_PER_IP + 1 → one refused; a second listen refused; keepalive idle/interval/count read back on both ends); same source meant for the Linux epoll and the mingw select loop
 │   ├── test_client.c          # Client SDK tests
 │   ├── test_client_pin.c      # Client server-key pin (fail-closed matrix, ML-KEM only) + monotonic timeouts
 │   ├── test_client_spend_status.c # dnac_spend reply without a uint "status" -> PROTOCOL_ERROR, never APPROVED
@@ -11210,6 +11210,20 @@ only (`nodus/CMakeLists.txt`, the `nodus-light` block after `if(NOT NODUS_STANDA
 - a Windows configure `return()`s right after the `nodus-light` target: the ctest suite,
   benches, harness tools, `nodus-server` / `-witness` / `-storage` / `-core`, `nodus-cli`
   and the fuzz targets are Linux-only and are not generated.
+- the stderr line lock is `_lock_file` / `_unlock_file` on Windows (the C runtime has no
+  `flockfile`): in `qgp_log_ring_add` (`src/nodus_log_shim.c`) and around the boundary
+  leg-root line (`nodus_witness_cmt_app.c`); Linux keeps `flockfile`. The shim's opt-in
+  log file (`nodus_log_file_open`, used only by the swap bot) is not built on Windows:
+  there `nodus_log_file_open` returns -1 and `qgp_log_file_write` writes nothing. Both
+  were added after the 2026-10-19 Windows build and broke it until 2026-11-24.
+- TCP keepalive: `set_keepalive` (`src/transport/nodus_tcp.c`) sets SO_KEEPALIVE and
+  then `TCP_KEEPIDLE` / `TCP_KEEPINTVL` / `TCP_KEEPCNT` = `NODUS_TCP_KEEPIDLE` /
+  `_KEEPINTVL` / `_KEEPCNT` (30 s / 10 s / 3) on every platform; before 2026-11-24 Windows
+  set only SO_KEEPALIVE and kept the system timing. Winsock takes the three options as a
+  DWORD (seconds for idle and interval) from Windows 10 1709 (`TCP_KEEPCNT` 1703).
+  `test_tcp_listen_portable` case 5 reads them back; it passes on Linux. Under Wine 8 it
+  fails because Wine refuses the three options (WSAENOPROTOOPT); it has not been run on a
+  real Windows host.
 - two fixed-width byte arrays without a NUL got `__attribute__((nonstring))` (behind
   `__has_attribute(nonstring)`, empty elsewhere) because clang 21 warns on them:
   `TAG_E_DUPDPRV` in `shared/dnac/domain_wire.c` and `qgp_fp_hex_digits` in

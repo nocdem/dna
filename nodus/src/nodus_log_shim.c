@@ -48,18 +48,45 @@ void qgp_log_ring_add(qgp_log_level_t level, const char *tag, const char *fmt, .
 
     /* one line = three stdio calls; the stream lock is held across them so that
      * another thread's line (the bot's provider threads log concurrently) is
-     * never interleaved with this one (flockfile(3)). */
+     * never interleaved with this one (flockfile(3); on Windows the C runtime's
+     * per-FILE lock _lock_file). */
+#ifdef _WIN32
+    _lock_file(stderr);
+#else
     flockfile(stderr);
+#endif
     fprintf(stderr, "[%s/%s] ", level_str, tag);
     va_list args;
     va_start(args, fmt);
     vfprintf(stderr, fmt, args);
     va_end(args);
     fprintf(stderr, "\n");
+#ifdef _WIN32
+    _unlock_file(stderr);
+#else
     funlockfile(stderr);
+#endif
 }
 
 /* ── the opt-in log file ─────────────────────────────────────────────── */
+
+#ifdef _WIN32
+/* Its only caller is the swap bot (nodus/tools/amm), and a Windows configure
+ * stops after nodus-light, so no Windows program opens it. The sink uses
+ * POSIX file calls (O_CLOEXEC, the 2-argument mkdir, gmtime_r); on Windows
+ * the open is refused and nothing is written, so the library still builds
+ * for nodus-light. */
+int nodus_log_file_open(const char *dir, size_t max_bytes, int keep_files) {
+    (void)dir; (void)max_bytes; (void)keep_files;
+    return -1;
+}
+
+void nodus_log_file_close(void) {}
+
+void qgp_log_file_write(qgp_log_level_t level, const char *tag, const char *fmt, ...) {
+    (void)level; (void)tag; (void)fmt;
+}
+#else
 
 static atomic_int      g_file_on = 0;        /* set only between open and close */
 static pthread_mutex_t g_file_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -173,3 +200,4 @@ void qgp_log_file_write(qgp_log_level_t level, const char *tag, const char *fmt,
     }
     pthread_mutex_unlock(&g_file_mu);
 }
+#endif /* !_WIN32 */

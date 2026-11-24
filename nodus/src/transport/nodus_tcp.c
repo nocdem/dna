@@ -227,17 +227,23 @@ static ntcp_io_t ntcp_classify(ssize_t n) {
 
 /* ── Socket helpers ──────────────────────────────────────────────── */
 
+/* Keepalive on, then the same idle / interval / probe-count timing on every
+ * platform, so a half-open peer gives up its pool slot and its per-IP slot
+ * after the same time on Windows as on Linux. SO_KEEPALIVE is set first.
+ * Winsock declares the three TCP_KEEP* options in ws2ipdef.h under the same
+ * names, each a DWORD; idle and interval are seconds, as on Linux (Windows
+ * 10 1709 and later; TCP_KEEPCNT 1703 and later). A toolchain without them
+ * fails to compile here rather than silently keeping the system default. A
+ * system that refuses an option keeps its default for that option only. */
 static void set_keepalive(int fd) {
     int yes = 1;
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (const char *)&yes, sizeof(yes));
-#ifndef _WIN32
     int idle = NODUS_TCP_KEEPIDLE;
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, (const char *)&idle, sizeof(idle));
     int intvl = NODUS_TCP_KEEPINTVL;
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, (const char *)&intvl, sizeof(intvl));
     int cnt = NODUS_TCP_KEEPCNT;
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
-#endif
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, (const char *)&cnt, sizeof(cnt));
 }
 
 static void set_nodelay(int fd) {
