@@ -341,11 +341,17 @@ typedef struct {
  *    amount (operator 2026-11-26, "atlamak yok": no coin is skipped for
  *    being worth less than the fee it adds; before 2026-11-26 a coin at or
  *    below the marginal fee of one more input was skipped). The fee is then
- *    priced on the consolidated shape by the fixed point, so a coin worth
- *    less than its marginal fee lowers the change by the difference. The
- *    consolidated value goes to the native change (normal spend) or to the
- *    single output (amount_all). Only a coin whose addition would overflow
- *    the input sum is passed over.
+ *    priced on the consolidated shape by the fixed point; the coin's value
+ *    joins the change and the fee may rise, so the change grows by the
+ *    coin's amount minus any fee increase (it can shrink when the coin is
+ *    worth less than the increase). The consolidated value goes to the
+ *    native change (normal spend) or to the single output (amount_all).
+ *    Only a coin whose addition would overflow the input sum is passed over.
+ *    FALLBACK: if this plan ends in ERR_INSUFFICIENT, ERR_MAX_INPUTS,
+ *    ERR_FEE_BELOW_GAS or ERR_FEE_UNSETTLED, the plan is made once more with
+ *    every coin worth no more than its marginal fee left out (the pre-2026-
+ *    11-26 rule), so consolidation never refuses a spend that rule could
+ *    pay; any other result of the first plan is returned as it is.
  *  - ABSORB (not under fee_fixed, not under amount_all): a native change
  *    above 0 but NOT above the cost of spending it later — the marginal
  *    per-input fee of the plan's shape, or max(DNAC_MIN_FEE_RAW,

@@ -673,7 +673,7 @@ static int marginal_fee(v2s_shape_units_t *su, uint64_t gas_price, int n_in,
 static int consolidate(nodus_v2_coin_t *coins, int n_coins,
                       nodus_v2_spend_plan_t *p, int amount_all, int n_out,
                       uint64_t gas_price, v2s_shape_units_t *su,
-                      int *bad_n_in, int *bad_n_out) {
+                      int skip_sub_fee, int *bad_n_in, int *bad_n_out) {
     for (int hi = n_coins - 1; hi >= 0; ) {
         int lo = hi;
         while (lo > 0 && coins[lo - 1].amount == coins[hi].amount) lo--;
@@ -696,6 +696,9 @@ static int consolidate(nodus_v2_coin_t *coins, int n_coins,
                 *bad_n_out = n_out_after;
                 return -1;
             }
+            /* the fallback pass only (nodus_v2_spend_plan): a coin worth no
+             * more than the fee it adds is left out */
+            if (skip_sub_fee && coins[i].amount <= m) continue;
             if (p->native_in > UINT64_MAX - coins[i].amount) continue;
             p->idx[p->n_in++] = i;
             coins[i].used = 1;
@@ -708,10 +711,11 @@ static int consolidate(nodus_v2_coin_t *coins, int n_coins,
     return 0;
 }
 
-int nodus_v2_spend_plan(const nodus_v2_spend_plan_req_t *req,
-                        nodus_v2_coin_t *coins, int n_coins,
-                        nodus_v2_spend_plan_t **plans_out, long *count_out,
-                        uint64_t *fee_out, nodus_v2_spend_err_t *err) {
+static int plan_core(const nodus_v2_spend_plan_req_t *req,
+                     nodus_v2_coin_t *coins, int n_coins,
+                     nodus_v2_spend_plan_t **plans_out, long *count_out,
+                     uint64_t *fee_out, nodus_v2_spend_err_t *err,
+                     int skip_sub_fee) {
     err_reset(err);
     if (!req || !req->rs || !req->rs->meter_policy || !plans_out ||
         !count_out || !fee_out || n_coins < 0 || (n_coins > 0 && !coins) ||
@@ -852,7 +856,7 @@ int nodus_v2_spend_plan(const nodus_v2_spend_plan_req_t *req,
                       : base_out + tok_out + (p->native_change > 0 ? 1 : 0);
             int bad_in = 0, bad_out = 0;
             if (consolidate(coins, n_coins, p, amount_all, n_out, gas_price,
-                           su, &bad_in, &bad_out) != 0) {
+                           su, skip_sub_fee, &bad_in, &bad_out) != 0) {
                 if (err) { err->k = k; err->n_in = bad_in; err->n_out = bad_out; }
                 rc = NODUS_V2_SPEND_ERR_METER;
                 goto fail;
@@ -929,6 +933,32 @@ int nodus_v2_spend_plan(const nodus_v2_spend_plan_req_t *req,
 fail:
     free(su);
     free(plans);
+    return rc;
+}
+
+/* Consolidation takes every unused native coin, whatever its amount
+ * (operator 2026-11-26, "atlamak yok"). A coin worth less than the fee it
+ * adds raises the fee by more than it brings, so it can turn a spend the
+ * wallet could make into a refusal: the re-planned covering pick no longer
+ * fits the balance or the 15 inputs, or a fixed fee no longer covers the
+ * shape. Only then is the plan made once more with such coins left out,
+ * which is the plan the spend had before 2026-11-26. Any other outcome of
+ * the first plan is returned as it is. */
+int nodus_v2_spend_plan(const nodus_v2_spend_plan_req_t *req,
+                        nodus_v2_coin_t *coins, int n_coins,
+                        nodus_v2_spend_plan_t **plans_out, long *count_out,
+                        uint64_t *fee_out, nodus_v2_spend_err_t *err) {
+    int rc = plan_core(req, coins, n_coins, plans_out, count_out, fee_out,
+                       err, 0);
+    const int consolidating = req && !req->no_consolidation &&
+                              !req->count_all && req->count == 1;
+    if (consolidating &&
+        (rc == NODUS_V2_SPEND_ERR_INSUFFICIENT ||
+         rc == NODUS_V2_SPEND_ERR_MAX_INPUTS ||
+         rc == NODUS_V2_SPEND_ERR_FEE_BELOW_GAS ||
+         rc == NODUS_V2_SPEND_ERR_FEE_UNSETTLED))
+        rc = plan_core(req, coins, n_coins, plans_out, count_out, fee_out,
+                       err, 1);
     return rc;
 }
 

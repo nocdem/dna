@@ -859,6 +859,44 @@ static int t_sweep_cap(void) {
     return 0;
 }
 
+/* (b2) the fallback (nodus_v2_spend_plan): the balance is one big coin B
+ * plus a 1-raw coin. Near the edge of what B can pay, consolidating the 1-raw
+ * coin raises the fee by more than it brings. Property: for every amount in
+ * the swept range, if B alone can pay it, B + the 1-raw coin can pay it too
+ * (the 1-raw coin is left out only then). It must also actually happen at
+ * least once in the range (a plan that pays with B alone while the 1-raw
+ * coin is offered), else the test proves nothing. */
+static int t_consolidation_fallback(void) {
+    nodus_v2_ruleset_id_t tab;
+    table_ruleset(&tab);
+    int left_out = 0, alone_ok = 0;
+    for (uint64_t k = 900000ULL; k <= 3000000ULL; k += 997ULL) {
+        nodus_v2_coin_t one[1], two[2];
+        nodus_v2_spend_plan_t *pa = NULL, *pb = NULL;
+        long ca = 0, cb = 0;
+        uint64_t fa = 0, fb = 0;
+        syn_coin(&one[0], SB_BIG, 0xF0);
+        syn_coin(&two[0], SB_BIG, 0xF0);
+        syn_coin(&two[1], 1, 0x11);
+        const int ra = plan_q(&tab, one, 1, SB_BIG - k, 0, 1, SB_GP, 0, 0,
+                              &pa, &ca, &fa);
+        const int rb = plan_q(&tab, two, 2, SB_BIG - k, 0, 1, SB_GP, 0, 0,
+                              &pb, &cb, &fb);
+        if (ra == 0) {
+            alone_ok++;
+            if (rb != 0) {
+                free(pa); free(pb);
+                CHECK(0, "(b2) B alone pays but B + a 1-raw coin is refused");
+            }
+            if (pb[0].n_in == 1) left_out++;
+        }
+        free(pa); free(pb);
+    }
+    CHECK(alone_ok > 0, "(b2) the range contains amounts B alone can pay");
+    CHECK(left_out > 0, "(b2) the fallback left the 1-raw coin out at least once");
+    return 0;
+}
+
 /* (b) no amount threshold (operator 2026-11-26, "atlamak yok"): a coin worth
  * exactly the marginal fee, and a 1-raw coin worth far less than it, are both
  * consolidated; their value joins the change and the fee prices the larger
@@ -1614,6 +1652,7 @@ int main(void) {
     fails += t_refusals(&c);
     fails += t_sweep_cap();
     fails += t_sweep_threshold();
+    fails += t_consolidation_fallback();
     fails += t_sweep_count2();
     fails += t_sweep_amount_all();
     fails += t_sweep_flag();
