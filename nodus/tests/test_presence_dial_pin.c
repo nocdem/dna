@@ -27,6 +27,58 @@ static void config_file(const char *path,bool auth) {
 static void raw_file(const char *path,const char *json) {
     FILE *f=fopen(path,"w"); CHECK(f); CHECK(fputs(json,f)>=0); CHECK(fclose(f)==0);
 }
+/* Genesis pins are exactly 64 ASCII hex characters, not signed or
+ * whitespace-prefixed integers. Exercise the real public parser with and
+ * without its JSON re-parse pass. No node starts and no keys are loaded.
+ * The enclosing fixture removes its temporary JSON file. Valid byte checks
+ * prevent a parser that rejects everything from passing. */
+static int check_genesis_pins(const char *path) {
+    static const char *valid[] = {
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    };
+    static const uint8_t expected[] = {0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef};
+    static const char invalid[] = {'+', '-', ' ', '\t'};
+    static const size_t positions[] = {0, 32, 62};
+    int failures = 0, cases = 0;
+    for (int with_file = 0; with_file <= 1; with_file++) {
+        for (size_t v = 0; v < sizeof(valid)/sizeof(valid[0]); v++) {
+            char *args[] = {"nodus-core", "--v2-genesis-pin", (char *)valid[v],
+                            "-c", (char *)path, NULL};
+            nodus_server_config_t cfg = {0};
+            optind = 1;
+            CHECK(nodus_node_config_load_storage(with_file ? 5 : 3, args,
+                                                  "Nodus Core", &cfg) == -1);
+            CHECK(cfg.has_v2_genesis_pin);
+            for (size_t i = 0; i < 32; i++)
+                CHECK(cfg.v2_genesis_pin[i] == expected[i % sizeof(expected)]);
+            cases++;
+        }
+        for (size_t c = 0; c < sizeof(invalid); c++) {
+            for (size_t p = 0; p < sizeof(positions)/sizeof(positions[0]); p++) {
+                char pin[65];
+                memcpy(pin, valid[0], sizeof(pin));
+                pin[positions[p]] = invalid[c];
+                char *args[] = {"nodus-core", "--v2-genesis-pin", pin,
+                                "-c", (char *)path, NULL};
+                nodus_server_config_t cfg, before;
+                memset(&cfg, 0xa5, sizeof(cfg));
+                memcpy(&before, &cfg, sizeof(cfg));
+                optind = 1;
+                int rc = nodus_node_config_load_storage(with_file ? 5 : 3, args,
+                                                        "Nodus Core", &cfg);
+                cases++;
+                if (rc != 1 || memcmp(&cfg, &before, sizeof(cfg)) != 0) {
+                    fprintf(stderr, "pin accepted nonhex byte 0x%02x at %zu (JSON=%d)\n",
+                            (unsigned char)invalid[c], positions[p], with_file);
+                    failures++;
+                }
+            }
+        }
+    }
+    printf("Genesis pin grammar: %d cases, %d failures\n", cases, failures);
+    return failures;
+}
 int main(void) {
     char path[]="/tmp/nodus_inter_config_XXXXXX";
     int fd=mkstemp(path); CHECK(fd>=0); close(fd);
@@ -52,7 +104,10 @@ int main(void) {
     CHECK(nodus_node_config_load_storage(3,argv,"Nodus Core",&cfg)==1);
     optind=1;
     CHECK(nodus_core_entry(3,argv)==1);
-    CHECK(unlink(path)==0); return 0;
+    config_file(path,true);
+    int pin_failures=check_genesis_pins(path);
+    CHECK(unlink(path)==0);
+    CHECK(pin_failures==0); return 0;
 }
 #else
 /**

@@ -122,7 +122,9 @@ static const struct option g_longopts[] = {
  * genesis BLOCK to pin one to (D-19 rev 6), so the pin is the 32-byte
  * chain id instead. */
 static int parse_v2_pin(const char *hex, uint8_t out[32]) {
-    if (!hex || strlen(hex) != 64) return -1;
+    /* strtoul also accepts signs and leading whitespace; a pin is hex only. */
+    if (!hex || strlen(hex) != 64 ||
+        strspn(hex, "0123456789abcdefABCDEF") != 64) return -1;
     for (int i = 0; i < 32; i++) {
         unsigned v;
         char b[3] = { hex[i * 2], hex[i * 2 + 1], 0 };
