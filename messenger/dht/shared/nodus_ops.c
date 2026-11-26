@@ -758,17 +758,22 @@ int nodus_ops_presence_query(const char **fingerprints, int count,
 
     /* Convert hex fingerprints to binary keys */
     nodus_key_t *fps = calloc((size_t)count, sizeof(nodus_key_t));
-    if (!fps) return -1;
+    if (!fps) {
+        nodus_singleton_release();
+        return -1;
+    }
 
     for (int i = 0; i < count; i++) {
         if (!fingerprints[i] || strlen(fingerprints[i]) != 128) {
             free(fps);
+            nodus_singleton_release();
             return -1;
         }
         for (int j = 0; j < 64; j++) {
             unsigned int byte;
             if (sscanf(fingerprints[i] + (j * 2), "%02x", &byte) != 1) {
                 free(fps);
+                nodus_singleton_release();
                 return -1;
             }
             fps[i].bytes[j] = (uint8_t)byte;
