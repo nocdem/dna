@@ -895,9 +895,13 @@ dna_error_t dna_fingerprint_to_hex(
         return DNA_ERROR_INVALID_ARG;
     }
 
-    qgp_hash_t hash;
-    memcpy(hash.hash, fingerprint, 32);
-    qgp_hash_to_hex(&hash, hex_out, 65);
+    /* This legacy API takes 32 bytes, unlike the 64-byte chain fingerprint. */
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32; ++i) {
+        hex_out[2 * i] = digits[fingerprint[i] >> 4];
+        hex_out[2 * i + 1] = digits[fingerprint[i] & 0x0f];
+    }
+    hex_out[64] = '\0';
 
     return DNA_OK;
 }

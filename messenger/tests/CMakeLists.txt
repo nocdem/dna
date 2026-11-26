@@ -470,6 +470,11 @@ add_executable(test_fp_converter test_fp_converter.c)
 target_link_libraries(test_fp_converter ${TEST_LIBS})
 add_test(NAME test_fp_converter COMMAND test_fp_converter)
 
+# Legacy public API uses a 32-byte fingerprint and a 65-byte hex buffer.
+add_executable(test_dna_api_fingerprint test_dna_api_fingerprint.c)
+target_link_libraries(test_dna_api_fingerprint ${TEST_LIBS})
+add_test(NAME test_dna_api_fingerprint COMMAND test_dna_api_fingerprint)
+
 # =============================================================================
 # Phase 0 (dna-bench prereq): `dna send --bench` JSON output contract.
 # Subprocess-based test (forks dna-connect-cli). No library link needed.

@@ -318,7 +318,8 @@ dna_error_t dna_verify_message(
 // ============================================================================
 
 /**
- * Get key fingerprint (SHA256 hash)
+ * Get the legacy key fingerprint (first 32 bytes of SHA3-512).
+ * This is not the 64-byte Nodus chain fingerprint.
  *
  * @param key_data: Key data
  * @param key_len: Key length
