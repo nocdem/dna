@@ -67,8 +67,8 @@ if(NODUS_EVM_ENABLED)
 endif()
 
 # Cluster TPS bench — uses pthreads + fork/exec. Not run via ctest
-# (requires a running cluster); built for manual invocation by
-# tests/bench_run.sh (Phase 5 orchestrator).
+# (requires a running cluster); built for manual invocation. Its old
+# driver tests/bench_run.sh was removed on 2026-11-26.
 add_executable(bench_cluster_tps
     bench_cluster_tps.c
     ${BENCH_COMMON_SOURCES}

@@ -1,8 +1,8 @@
 # Perf Baselines
 
 Committed baseline JSON files from the Nodus benchmark harness. The executable
-workflow is defined by `nodus/tests/bench_run.sh`, `bench_diff.py` and the
-benchmark CMake targets.
+workflow is defined by `bench_diff.py` and the benchmark CMake targets; cluster
+throughput is measured with `nodus/tests/integration/stagef/bench_tps_v2.sh`.
 
 ## Current inventory
 
@@ -16,7 +16,8 @@ host-specific baseline before running a release regression gate.
 - `micro_v<VERSION>.json` — aggregated output of the Phase 1 micro
   benchmarks (primitives only, no cluster).
 - `cluster_v<VERSION>.json` — output of `bench_cluster_tps` against
-  the Stage F cluster (real throughput under load).
+  the Stage F cluster (real throughput under load). No current script
+  produces this file (its driver `bench_run.sh` was removed, 2026-11-26).
 
 Version in the filename is the nodus semver at capture time (e.g.
 `micro_v0.17.7.json`).
@@ -40,23 +41,14 @@ ctest --test-dir nodus/build -L bench --output-on-failure
   > nodus/docs/perf_baselines/micro_vX.Y.Z.json
 ```
 
-### Cluster baseline
+### Cluster measurement
 
-```bash
-cmake -S nodus -B nodus/build -DCMAKE_BUILD_TYPE=Release -DQGP_BENCH=ON
-cmake --build nodus/build -j"$(nproc)"
-
-bash nodus/tests/bench_run.sh \
-    --concurrency 4 --duration 60 \
-    --output /tmp/bench_run_$(date +%s)
-```
-
-Copy the produced `throughput.json` into this directory:
-
-```bash
-cp /tmp/bench_run_*/throughput.json \
-   nodus/docs/perf_baselines/cluster_vX.Y.Z.json
-```
+Cluster throughput is measured with `nodus/tests/integration/stagef/bench_tps_v2.sh`
+on the 7-node localhost Genesis Protocol cluster; the procedure, parameters and
+outputs are in `nodus/tests/integration/stagef/README.md`, section "The TPS bench".
+It writes `$BASE_DIR/bench/summary.txt` and `$BASE_DIR/bench/blocks.csv`, not the
+`cluster_v<VERSION>.json` that `bench_diff.py` reads, so `bench_diff.py` currently
+gates the micro baselines only.
 
 ## Threshold policy (bench_diff.py)
 
@@ -79,5 +71,5 @@ fields captured at baseline time. When moving to a different host,
 recapture the baseline — do NOT compare across hosts.
 
 Recommended practice: keep one reference host for baselines (the
-machine where the user runs `bench_run.sh` habitually), and name
+machine where the user runs `bench_tps_v2.sh` habitually), and name
 baselines after the nodus version rather than the host.
