@@ -847,6 +847,8 @@ cleanup_uuids:
         for (int i = 0; i < uuid_count; i++) free(uuids[i]);
         free(uuids);
     }
+    /* dna_free_task_params runs after the handler; nothing left to free. */
+    task->params.channel_get_batch.uuids = NULL;
 }
 
 void dna_handle_channel_delete(dna_engine_t *engine, dna_task_t *task) {

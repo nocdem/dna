@@ -122,6 +122,13 @@ Provides common includes and cross-platform utilities:
    }
    ```
 
+   `dna_submit_task` takes ownership of every heap pointer in `params`:
+   on success a worker frees them after the handler, and on a full queue
+   `dna_submit_task` frees them before returning `DNA_REQUEST_ID_INVALID`.
+   Do not free them in the wrapper after the call. A task type with heap
+   parameters needs a case in `dna_free_task_params()`; a handler that
+   frees them itself sets the pointer to NULL.
+
 5. **Add dispatch case** in `dna_execute_task()` (dna_engine.c):
    ```c
    case TASK_NEW_OPERATION:

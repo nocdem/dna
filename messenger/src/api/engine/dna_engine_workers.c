@@ -114,6 +114,15 @@ void dna_stop_workers(dna_engine_t *engine) {
         pthread_join(engine->worker_threads[i], NULL);
     }
 
+    /* Workers leave on shutdown even when tasks are still queued; those
+     * tasks never run, so free (and wipe) their heap parameters here. */
+    pthread_mutex_lock(&engine->task_mutex);
+    dna_task_t task;
+    while (dna_task_queue_pop(&engine->task_queue, &task)) {
+        dna_free_task_params(&task);
+    }
+    pthread_mutex_unlock(&engine->task_mutex);
+
     free(engine->worker_threads);
     engine->worker_threads = NULL;
     engine->worker_count = 0;

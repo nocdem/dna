@@ -949,7 +949,15 @@ dna_request_id_t dna_submit_task(
     }
     pthread_mutex_unlock(&engine->task_mutex);
 
-    return pushed ? task.request_id : DNA_REQUEST_ID_INVALID;
+    if (!pushed) {
+        /* A full queue rejects the task, so no worker will ever run its
+         * cleanup. The submitter handed ownership of heap parameters
+         * (passwords, seeds, message bodies) to this call; wipe and free
+         * them here exactly as a worker would after running the task. */
+        dna_free_task_params(&task);
+        return DNA_REQUEST_ID_INVALID;
+    }
+    return task.request_id;
 }
 
 /* ============================================================================
@@ -1026,6 +1034,24 @@ void dna_free_task_params(dna_task_t *task) {
             break;
         case TASK_MEDIA_UPLOAD:
             free(task->params.media_upload.data);
+            break;
+        case TASK_WALL_GET_ENGAGEMENT:
+            /* The handler frees and NULLs the array on its normal paths;
+             * this covers rejection, shutdown and its early returns. */
+            if (task->params.wall_get_engagement.post_uuids) {
+                for (int i = 0; i < task->params.wall_get_engagement.post_count; i++)
+                    free(task->params.wall_get_engagement.post_uuids[i]);
+                free(task->params.wall_get_engagement.post_uuids);
+                task->params.wall_get_engagement.post_uuids = NULL;
+            }
+            break;
+        case TASK_CHANNEL_GET_BATCH:
+            if (task->params.channel_get_batch.uuids) {
+                for (int i = 0; i < task->params.channel_get_batch.count; i++)
+                    free(task->params.channel_get_batch.uuids[i]);
+                free(task->params.channel_get_batch.uuids);
+                task->params.channel_get_batch.uuids = NULL;
+            }
             break;
         case TASK_DEBUG_LOG_SEND:
             if (task->params.debug_log_send.log_body) {

@@ -251,12 +251,7 @@ dna_request_id_t dna_engine_debug_log_send(
     }
 
     dna_task_callback_t cb = { .completion = callback };
-    dna_request_id_t id = dna_submit_task(engine, TASK_DEBUG_LOG_SEND,
-                                          &params, cb, user_data);
-    if (id == DNA_REQUEST_ID_INVALID) {
-        /* Submission failed — free payload ourselves since cleanup won't run */
-        qgp_secure_memzero(params.debug_log_send.log_body, log_len);
-        free(params.debug_log_send.log_body);
-    }
-    return id;
+    /* dna_submit_task owns log_body from here: a rejected submission wipes
+     * and frees it through dna_free_task_params, like a finished task. */
+    return dna_submit_task(engine, TASK_DEBUG_LOG_SEND, &params, cb, user_data);
 }

@@ -297,6 +297,22 @@ target_link_libraries(test_identity_autofingerprint ${TEST_LIBS})
 add_test(NAME identity_autofingerprint COMMAND test_identity_autofingerprint)
 set_tests_properties(identity_autofingerprint PROPERTIES TIMEOUT 30)
 
+# Rejected task submission frees the submitter's heap parameters once.
+# The test allocates dna_engine_t itself, whose task-queue layout depends on
+# NDEBUG, so it uses the library build's NDEBUG setting (read from its cache).
+add_executable(test_task_submit_rejected test_task_submit_rejected.c)
+target_include_directories(test_task_submit_rejected PRIVATE
+    ${DNA_ROOT}/blockchain/cellframe ${DNA_ROOT}/transport ${DNA_ROOT}/dht/shared)
+target_link_libraries(test_task_submit_rejected ${TEST_LIBS})
+file(STRINGS "${DNA_BUILD}/CMakeCache.txt" DNA_LIB_BUILD_TYPE_LINE
+     REGEX "^CMAKE_BUILD_TYPE:")
+string(REGEX REPLACE "^CMAKE_BUILD_TYPE:[^=]*=" "" DNA_LIB_BUILD_TYPE "${DNA_LIB_BUILD_TYPE_LINE}")
+if(DNA_LIB_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo|MinSizeRel)$")
+    target_compile_definitions(test_task_submit_rejected PRIVATE NDEBUG)
+endif()
+add_test(NAME task_submit_rejected COMMAND test_task_submit_rejected)
+set_tests_properties(task_submit_rejected PROPERTIES TIMEOUT 15)
+
 # =============================================================================
 # TSan suppression wiring (Phase 02-04 THR-03/SEC-04/SEC-05/THR-02)
 # =============================================================================
