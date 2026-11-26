@@ -24,6 +24,7 @@ turns the ones it cannot support into compile errors.
 | `build.sh` | clone v0.8.30, verify the commit hash, apply the patch, build `solc`, print `solc --version` |
 | `package.sh` | package a built `solc` as the downloadable `nodus-solc-0.8.30-nodus.addr256-linux-x86_64.tar.gz` + `.sha256` (see "Packaging") |
 | `tests/*.sol`, `tests/check.sh` | output checks (bytecode, IR, storage layout, ABI, diagnostics) — no execution |
+| `tests/test_package_source.py` | offline regression of the extracted tracked-source packaging gate in temporary Git fixtures; no compiler execution |
 | `tests/exec/*.sol`, `tests/exec/build.sh`, `tests/exec/out/` | execution evidence: sources, the 4-configuration compile script, the committed bytecode run by `shared/evm/tests/test_solc_exec.c` (see "Execution evidence") |
 
 ## Build
@@ -65,9 +66,14 @@ writes `<out-dir>/nodus-solc-0.8.30-nodus.addr256-linux-x86_64.tar.gz` and its `
 plus the bundled dependencies' notices).
 
 It refuses (exit 2) a binary whose `--version` lacks `nodus.addr256` or `commit.73712a01`, a
-non-x86-64 binary, and a source root that is not commit `73712a01…` with exactly this patch
-applied (its `git diff` and the patch must have the same `git patch-id --stable`) — so the
-source offer names the code the binary was built from. The run-time floor is measured from the
+non-x86-64 binary, and a source root whose HEAD is not commit `73712a01…` or whose
+tracked working-tree delta (`git diff HEAD`, including staged changes) has a different
+`git patch-id --stable` from this patch. Patch IDs use Git's normal normalization;
+this is not byte-exact source equality, and untracked/ignored files are outside the
+check. The independently supplied binary's version string and architecture do not
+prove it was built from that source root. The distributor must still ensure that the
+source offer corresponds to the binary; these checks do not authenticate that linkage.
+The run-time floor is measured from the
 binary at packaging time (the highest `GLIBC_` / `GLIBCXX_` / `CXXABI_` symbol version in
 `objdump -T`, the `NEEDED` libraries), never typed in. The archive is reproducible: sorted
 names, owner 0, fixed modes, mtime = the upstream commit time, `gzip -n`; two runs on one host
@@ -80,6 +86,12 @@ Measured (2026-10-06, the binary `0.8.30+nodus.addr256.commit.73712a01.Linux.g++
 `libc.so.6 libgcc_s.so.1 libm.so.6 libstdc++.so.6` (Boost is static). The archive's sha256 is
 in its `.sha256` file and on the Wiki page; this README does not repeat it. That binary
 re-compiles the committed `tests/exec/out/viair-opt/*.creation.hex` byte for byte.
+
+The focused source-gate regression can be run from this directory with
+`python3 -B tests/test_package_source.py`. It covers expected staged/unstaged
+patches and rejection of extra tracked changes or no patch in temporary synthetic
+repositories. It does not run the compiler, complete packager or real upstream
+checkout, and does not establish source/binary equivalence.
 
 ## Version string
 

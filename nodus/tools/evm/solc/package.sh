@@ -70,7 +70,8 @@ esac
 [ -f "$SRC/LICENSE.txt" ] || refuse "no LICENSE.txt in $SRC"
 head="$(git -C "$SRC" rev-parse HEAD)" || refuse "$SRC is not a git checkout"
 [ "$head" = "$SOLC_COMMIT" ] || refuse "$SRC is at $head, not $SOLC_COMMIT"
-tree_id="$(git -C "$SRC" diff | git patch-id --stable | cut -d' ' -f1)"
+# Compare all tracked changes to the pinned commit, including staged changes.
+tree_id="$(git -C "$SRC" diff HEAD | git patch-id --stable | cut -d' ' -f1)"
 patch_id="$(git patch-id --stable < "$PATCH" | cut -d' ' -f1)"
 [ -n "$patch_id" ] && [ "$tree_id" = "$patch_id" ] ||
 	refuse "the working tree of $SRC is not exactly $PATCH applied (patch-id $tree_id vs $patch_id)"
