@@ -168,7 +168,7 @@ const skipParity = !PARITY_OUT || !VECTOR_BIN
 const hex = bytes => Buffer.from(bytes).toString('hex');
 const fill = (length, start) => Uint8Array.from({ length }, (_, i) => (start + i * 7) & 0xff);
 // SYNTHETIC inputs. Largest-first selection covers 1.5 NODUS + fee with the
-// two 1-NODUS coins; then (planner dust sweep, nodus 0.25.2 / web 0.1.66) the
+// two 1-NODUS coins; then (planner consolidation, nodus 0.25.2 / web 0.1.66) the
 // 0.5-NODUS coin, worth far more than one more input's marginal fee, is swept
 // in too. So the envelope has 3 inputs and 2 outputs (recipient + change):
 // 64 bytes of output seeds, and one hedged signature = 32 bytes of signing

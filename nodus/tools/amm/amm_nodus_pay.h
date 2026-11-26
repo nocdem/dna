@@ -25,8 +25,8 @@
  * faucet_core.c do_plan_and_sign / do_settle, faucet_journal.h): whether the
  * bot shares code with the faucet is DEFERRED to the build package (plan line
  * 287) and is NOT decided here; the faucet is not edited. COIN JOINING IS
- * DEFERRED and is not built: the planner runs with its dust sweep and change
- * absorption OFF (no_dust_sweep = 1), so the inputs are exactly what the
+ * DEFERRED and is not built: the planner runs with its consolidation and change
+ * absorption OFF (no_consolidation = 1), so the inputs are exactly what the
  * payout needs; a payout that would need more than 15 inputs is refused
  * (AMM_NP_FUNDS, "the operator must consolidate", as the faucet).
  *

@@ -211,7 +211,7 @@ static uint64_t fee_floor(void) {
  * recipient gets net = gross - fee (saturating) and the planner's fee is paid
  * on top, so net + fee == gross. The coins picked cover amount + fee ==
  * gross in every pass, so the shape (and the fee) settle at once; the loop
- * is bounded. The dust sweep and change absorption are OFF (coin joining is
+ * is bounded. The consolidation and change absorption are OFF (coin joining is
  * DEFERRED, plan line 288). On OK b->plan, b->fee, b->net and b->work (the
  * array the plan indexes) are set. @return AMM_NP_OK / ZERO (net 0: b->fee
  * is the fee found, b->net 0) / FUNDS / UNKNOWN. */
@@ -240,7 +240,7 @@ static int plan_fixed(pctx_t *b, uint64_t gross, const nodus_v2_coin_t *coins,
         preq.fee_fixed     = 1;
         preq.gas_price     = b->gas_price;
         preq.count         = 1;
-        preq.no_dust_sweep = 1;
+        preq.no_consolidation = 1;
         nodus_v2_spend_plan_t *plans = NULL;
         long pcount = 0;
         uint64_t fee_out = 0;

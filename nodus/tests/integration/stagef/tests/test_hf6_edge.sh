@@ -26,7 +26,7 @@
 # sub-slice 3a/3b/3c/3d". TEMPLATE: test_storage_archive.sh — its vote
 # helpers are copied (cc_guard / propose / wait_cc_row / ruleset_info /
 # require_gen); the pump is stagef_env.sh's stagef_cmt_pump_to (1-in/1-out,
-# --no-dust-sweep); every new part is marked "hf6:".
+# --no-consolidation); every new part is marked "hf6:".
 #
 # WHY FIVE VOTES, NOT TWO: the generation-4 edge is triggered by the
 # param-18 row with DNAC_CFG_RULESET_GEN_ROLES_D (D4)
@@ -512,7 +512,7 @@ node_runs_srv() {
 }
 
 # hf6: the pump is stagef_env.sh's (funder node 3, submitted to node 1,
-# one input / one output at the fixed fee, --no-dust-sweep, each step
+# one input / one output at the fixed fee, --no-consolidation, each step
 # confirmed by its created utxo_set row) — reference DB node 1.
 pump_to() {
     local target="$1" h prc

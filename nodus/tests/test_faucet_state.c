@@ -437,7 +437,7 @@ int main(void) {
           "F11 a list at the cap whose listed coins cover the payout signs (dust does not stop the faucet)");
     attempt_of(&e, &cl, &at);
     CHECK(at.n_in >= 1 && at.n_in <= 15 && has_nul(&at, e.st.nat.c[0].nul),
-          "F11 ... spending the largest coin (the planner's dust sweep may add dust to it)");
+          "F11 ... spending the largest coin (the planner's consolidation may add dust to it)");
     faucet_attempt_free(&at);
     env_close(&e);
 

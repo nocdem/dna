@@ -53,17 +53,18 @@
  *      own units × 200 fit that fee, and the engine admits it.
  *  S6  Refusals: tip 0, expiry past tip + 100, expiry at tip, an unknown
  *      selection order, and an amount the coins cannot cover.
- *      S2-S6 run with req.no_dust_sweep = 1: they pin the pre-2026-10-07
+ *      S2-S6 run with req.no_consolidation = 1: they pin the pre-2026-10-07
  *      1-in/2-out shape (the default would also sweep coins B and C).
- *  S7  The dust sweep (operator 2026-10-07, nodus/BUGS.md), plan-level on
+ *  S7  The consolidation (operator 2026-10-07, nodus/BUGS.md), plan-level on
  *      synthetic coins: (a) after the covering pick, dust above the
  *      marginal fee is added smallest first, equal amounts by nullifier
  *      ascending, up to 15 inputs; change = in − amount − fee exactly and
  *      the fee is priced on the swept shape; (b) a coin at exactly the
- *      marginal fee (units(n+1)−units(n))×gas price is NOT added, one raw
- *      above is; at gas price 0 any coin above 0 is; (c) count 2 plans are
+ *      marginal fee and a 1-raw coin worth less than its marginal fee are
+ *      both added (no amount threshold since 2026-11-26), their value
+ *      joins the change and the fee prices the larger shape; (c) count 2 plans are
  *      the flag-off plans (no sweep); (d) --amount all sweeps into the one
- *      output; (e) no_dust_sweep = 1 gives the old shape, the default the
+ *      output; (e) no_consolidation = 1 gives the old shape, the default the
  *      swept one; (f) four permutations of one listing give the identical
  *      plan. Engine: a swept 3-input envelope of the seeded coins is
  *      admitted by CheckTx.
@@ -391,7 +392,7 @@ static void table_ruleset(nodus_v2_ruleset_id_t *rs) {
 }
 
 /* plan ONE native spend of `amount` at `gas_price`; `no_sweep` = 1 turns
- * the dust sweep and the change absorption off (the pre-2026-10-07 shape);
+ * the consolidation and the change absorption off (the pre-2026-10-07 shape);
  * 0 / rc */
 static int plan_one(const nodus_v2_ruleset_id_t *rs, nodus_v2_coin_t *coins,
                     int n, uint64_t amount, uint64_t gas_price, int no_sweep,
@@ -405,7 +406,7 @@ static int plan_one(const nodus_v2_ruleset_id_t *rs, nodus_v2_coin_t *coins,
     q.fee           = SB_FLOOR;
     q.gas_price     = gas_price;
     q.count         = 1;
-    q.no_dust_sweep = no_sweep;
+    q.no_consolidation = no_sweep;
     long cnt = 0;
     nodus_v2_spend_err_t e;
     return nodus_v2_spend_plan(&q, coins, n, plans, &cnt, fee, &e);
@@ -720,7 +721,7 @@ static int t_refusals(sb_chain_t *c) {
     return 0;
 }
 
-/* ══ S7 + S8 — the dust sweep and the change absorption ══════════════ */
+/* ══ S7 + S8 — the consolidation and the change absorption ══════════════ */
 
 #define SB_GP     200ULL
 #define SB_BIG    1000000000ULL
@@ -782,7 +783,7 @@ static int plan_q(const nodus_v2_ruleset_id_t *rs, nodus_v2_coin_t *coins,
     q.fee_fixed     = fee_fixed;
     q.gas_price     = gp;
     q.count         = count;
-    q.no_dust_sweep = no_sweep;
+    q.no_consolidation = no_sweep;
     nodus_v2_spend_err_t e;
     *plans = NULL;
     return nodus_v2_spend_plan(&q, coins, n, plans, cnt, fee, &e);
@@ -858,7 +859,10 @@ static int t_sweep_cap(void) {
     return 0;
 }
 
-/* (b) a coin at exactly the marginal fee is NOT swept; one raw above is */
+/* (b) no amount threshold (operator 2026-11-26, "atlamak yok"): a coin worth
+ * exactly the marginal fee, and a 1-raw coin worth far less than it, are both
+ * consolidated; their value joins the change and the fee prices the larger
+ * shape. Before 2026-11-26 a coin at or below the marginal fee was skipped. */
 static int t_sweep_threshold(void) {
     nodus_v2_ruleset_id_t tab;
     table_ruleset(&tab);
@@ -875,19 +879,21 @@ static int t_sweep_threshold(void) {
     syn_coin(&coins[0], SB_BIG, 0xF0);
     syn_coin(&coins[1], m, 0x11);
     CHECK(plan_q(&tab, coins, 2, SB_AMT10, 0, 1, SB_GP, 0, 0, &plans, &cnt,
-                 &fee) == 0 && plans[0].n_in == 1,
-          "(b) a coin worth exactly the marginal fee is not swept");
-    CHECK(plans[0].native_change == SB_BIG - SB_AMT10 - fee,
-          "(b) change of the big coin alone");
+                 &fee) == 0 && plans[0].n_in == 2,
+          "(b) a coin worth exactly the marginal fee is consolidated");
+    CHECK(plans[0].native_change == SB_BIG + m - SB_AMT10 - fee &&
+          fee == u64_max(SB_FLOOR, u22 * SB_GP),
+          "(b) its value joins the change; the fee prices 2-in/2-out");
     free(plans);
 
     syn_coin(&coins[0], SB_BIG, 0xF0);
-    syn_coin(&coins[1], m + 1, 0x11);
+    syn_coin(&coins[1], 1, 0x11);
+    CHECK(m > 1, "(b) the marginal fee is above 1 raw at this gas price");
     CHECK(plan_q(&tab, coins, 2, SB_AMT10, 0, 1, SB_GP, 0, 0, &plans, &cnt,
                  &fee) == 0 && plans[0].n_in == 2,
-          "(b) a coin one raw above the marginal fee is swept");
-    CHECK(plans[0].native_change == SB_BIG + m + 1 - SB_AMT10 - fee,
-          "(b) its value joins the change");
+          "(b) a 1-raw coin worth less than its fee is consolidated");
+    CHECK(plans[0].native_change == SB_BIG + 1 - SB_AMT10 - fee,
+          "(b) the 1 raw joins the change");
     free(plans);
 
     /* gas price 0: the marginal fee is 0, a 1-raw coin is swept */
@@ -976,7 +982,7 @@ static int t_sweep_flag(void) {
           plans[0].n_in == 1 && coins[plans[0].idx[0]].amount == SB_COIN_A &&
           plans[0].native_change == SB_COIN_A - SB_AMOUNT - SB_FLOOR &&
           fee == SB_FLOOR,
-          "(e) no_dust_sweep = 1: coin A alone, the old change");
+          "(e) no_consolidation = 1: coin A alone, the old change");
     free(plans);
 
     syn_coin(&coins[0], SB_COIN_A, 0x0A);
@@ -1112,7 +1118,7 @@ static int t_absorb(void) {
     syn_coin(&coin, SB_AMOUNT + SB_FLOOR + SB_D_CHANGE, 0x44);
     CHECK(plan_one(&tab, &coin, 1, SB_AMOUNT, 0, 1, &plans, &fee) == 0 &&
           plans[0].native_change == SB_D_CHANGE && fee == SB_FLOOR,
-          "(g) no_dust_sweep = 1: the change is kept");
+          "(g) no_consolidation = 1: the change is kept");
     free(plans);
     return 0;
 }

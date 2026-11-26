@@ -1310,7 +1310,7 @@ stagef_cmt_pump_ready() {
     return 0
 }
 
-# stagef_dust_flag CLI — prints `--no-dust-sweep` when CLI's `v2-envelope
+# stagef_consolidation_flag CLI — prints `--no-consolidation` when CLI's `v2-envelope
 # spend` accepts it, nothing otherwise. Since 0.25.2 the spend planner sweeps
 # the sender's small coins into an `--amount all --count 1` spend, so the
 # "one input, one output" shape a scenario measures or pumps with needs the
@@ -1318,12 +1318,13 @@ stagef_cmt_pump_ready() {
 # scenario) neither sweeps nor knows it, and an unknown option is a usage
 # error — so the flag is passed only to a binary that names it in its own
 # usage text (printed by a spend call with no arguments: no node is
-# contacted). Used as `$(stagef_dust_flag "$cli")`, unquoted: empty or one word.
-stagef_dust_flag() {
+# contacted). Used as `$(stagef_consolidation_flag "$cli")`, unquoted: empty or one word.
+stagef_consolidation_flag() {
     local out
     out=$("$1" v2-envelope spend 2>&1 < /dev/null) || true
     case "$out" in
-        *--no-dust-sweep*) printf '%s' --no-dust-sweep ;;
+        *--no-consolidation*) printf '%s' --no-consolidation ;;
+        *--no-dust-sweep*) printf '%s' --no-dust-sweep ;;  # its name before 2026-11-26
     esac
 }
 
@@ -1410,12 +1411,12 @@ stagef_cmt_pump_to() {
             fi
             continue                # the claim itself may have reached TARGET
         fi
-        # --no-dust-sweep: the step is 1-in/1-out at the fixed fee; since
+        # --no-consolidation: the step is 1-in/1-out at the fixed fee; since
         # 0.25.2 the planner would otherwise sweep the funder's small coins in.
         if ! out=$("$STAGEF_NODUSCLI_BIN" -s 127.0.0.1 -p "$port" \
                    v2-envelope spend --keys "$keys" --to "$fp" \
                    --amount "$(( amt - STAGEF_PUMP_FEE_RAW ))" \
-                   --fee "$STAGEF_PUMP_FEE_RAW" --no-dust-sweep \
+                   --fee "$STAGEF_PUMP_FEE_RAW" --no-consolidation \
                    --submit "127.0.0.1:$port" 2>&1); then
             echo "[pump] v2-envelope spend failed at tip $h:" >&2
             printf '%s\n' "$out" >&2

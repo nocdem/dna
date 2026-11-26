@@ -479,10 +479,10 @@ claim_leaf() {
 }
 
 # spend CLI KEYS NODE LOG [FEE] — one self-send of the identity's LARGEST
-# native coin (--amount all --count 1 --no-dust-sweep: one input, one output,
+# native coin (--amount all --count 1 --no-consolidation: one input, one output,
 # no change — without the flag the planner sweeps small coins in), submitted
 # to NODE. CLI may be the OLD binary: the flag is passed only to a CLI that
-# knows it (stagef_dust_flag; an older one neither sweeps nor accepts it).
+# knows it (stagef_consolidation_flag; an older one neither sweeps nor accepts it).
 # No FEE = the CLI's own default. Returns the CLI's rc; the output (stdout +
 # stderr) is in LOG.
 spend() {
@@ -491,7 +491,7 @@ spend() {
     local -a extra=()
     [ -z "$fee" ] || extra=(--fee "$fee")
     "$cli" -s 127.0.0.1 -p "$port" v2-envelope spend --keys "$keys" \
-        --to "$(fp_of "$keys")" --amount all --count 1 $(stagef_dust_flag "$cli") \
+        --to "$(fp_of "$keys")" --amount all --count 1 $(stagef_consolidation_flag "$cli") \
         ${extra[@]+"${extra[@]}"} \
         --submit "127.0.0.1:$port" > "$log" 2>&1
 }
@@ -715,7 +715,7 @@ stagef_cmt_diff_at_floor "OLD-chain-committing" || exit 2
 dry="$LOGD/units_dry_run.log"
 "$NEW_CLI" -s 127.0.0.1 -p "$(stagef_tcp_port 1)" v2-envelope spend \
     --keys "$PUMP_KEYS" --to "$(fp_of "$PUMP_KEYS")" --amount all --count 1 \
-    --no-dust-sweep \
+    --no-consolidation \
     --submit "127.0.0.1:$(stagef_tcp_port 1)" --dry-run > "$dry" 2>&1 \
     || { cat "$dry" >&2; die "the unit-count dry run failed"; }
 UNITS=$(spend_field "$dry" units)

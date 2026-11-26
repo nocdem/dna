@@ -45,7 +45,7 @@
 #        coin is waited for as a LEDGER EFFECT on node 1's DB AND on the 8th
 #        node's DB.
 #     3. Again only through that port: one SPEND self-send of that coin
-#        minus the fee (`v2-envelope spend --no-dust-sweep`, the pump's
+#        minus the fee (`v2-envelope spend --no-consolidation`, the pump's
 #        shape); its created utxo_set row (tx_hash = the intent_id) is
 #        waited for on node 1 AND on cand1 (progress- and height-bounded;
 #        "dropped" rc 2 reported distinctly from a stall rc 1).
@@ -467,7 +467,7 @@ fi
 [ "$amt" -gt "$FEE" ] || die "cand1 holds no spendable native coin above the fee $FEE (largest $amt)"
 info "submitting a spend of $(( amt - FEE )) (+ fee $FEE) to 127.0.0.1:$CAND_PORT (cand1) — not to any validator"
 out=$("$CLI" -s 127.0.0.1 -p "$CAND_PORT" v2-envelope spend --keys "$CAND_DIR/identity" --to "$CAND_FP" \
-        --amount "$(( amt - FEE ))" --fee "$FEE" --no-dust-sweep \
+        --amount "$(( amt - FEE ))" --fee "$FEE" --no-consolidation \
         --submit "127.0.0.1:$CAND_PORT" 2>&1) || {
     printf '%s\n' "$out" > "$BASE_DIR/nonval_spend.log"
     printf '%s\n' "$out" >&2

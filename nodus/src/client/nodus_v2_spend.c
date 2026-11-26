@@ -15,7 +15,7 @@
  * Since 2026-10-07 (operator, nodus/BUGS.md) a single-spend plan also
  * sweeps dust coins smallest first and folds a change not worth a later
  * input into the fee (nodus_v2_spend.h, nodus_v2_spend_plan;
- * req->no_dust_sweep restores the CLI's original shape).
+ * req->no_consolidation restores the CLI's original shape).
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: MIT
@@ -662,7 +662,7 @@ static int marginal_fee(v2s_shape_units_t *su, uint64_t gas_price, int n_in,
     return 0;
 }
 
-/* The dust sweep (contract: nodus_v2_spend.h, nodus_v2_spend_plan). The
+/* The consolidation (contract: nodus_v2_spend.h, nodus_v2_spend_plan). The
  * array is sorted largest first, equal amounts by nullifier ascending, so
  * it is walked from the END one equal-amount run at a time, each run
  * FORWARD: amount ascending, equal amounts by nullifier ascending — a
@@ -670,7 +670,7 @@ static int marginal_fee(v2s_shape_units_t *su, uint64_t gas_price, int n_in,
  * goes to native_change, or under amount_all only to native_in (the single
  * output is native_in − fee). A coin whose addition would overflow
  * native_in is skipped. 0 / -1 (the meter refused; *bad_* set). */
-static int dust_sweep(nodus_v2_coin_t *coins, int n_coins,
+static int consolidate(nodus_v2_coin_t *coins, int n_coins,
                       nodus_v2_spend_plan_t *p, int amount_all, int n_out,
                       uint64_t gas_price, v2s_shape_units_t *su,
                       int *bad_n_in, int *bad_n_out) {
@@ -685,6 +685,10 @@ static int dust_sweep(nodus_v2_coin_t *coins, int n_coins,
             const int n_out_after =
                 n_out + ((!amount_all && p->native_change == 0) ? 1 : 0);
             if (n_out_after > (int)NODUS_V2_SPEND_MAX_OUTS) return 0;
+            /* Every unused native coin is taken, whatever its amount, even
+             * one worth less than the fee it adds (operator 2026-11-26:
+             * "atlamak yok"). The meter is still asked about the larger
+             * shape so a shape it refuses is reported here, as before. */
             uint64_t m = 0;
             if (marginal_fee(su, gas_price, p->n_in, n_out, n_out_after,
                              &m) != 0) {
@@ -692,7 +696,6 @@ static int dust_sweep(nodus_v2_coin_t *coins, int n_coins,
                 *bad_n_out = n_out_after;
                 return -1;
             }
-            if (coins[i].amount <= m) continue;   /* not worth an input */
             if (p->native_in > UINT64_MAX - coins[i].amount) continue;
             p->idx[p->n_in++] = i;
             coins[i].used = 1;
@@ -730,7 +733,7 @@ int nodus_v2_spend_plan(const nodus_v2_spend_plan_req_t *req,
     const uint64_t native_amount = req->native_amount;  /* two-asset only */
     /* recipient outputs of the planned shape: 2 for the two-asset spend
      * ([recipient NODUS][recipient token]), else 1. The change outputs that
-     * follow are counted on top of it everywhere below (dust sweep,
+     * follow are counted on top of it everywhere below (consolidation,
      * absorption, pricing). */
     const int base_out = (!is_native && native_amount > 0) ? 2 : 1;
     const uint64_t gas_price = req->gas_price;
@@ -738,10 +741,10 @@ int nodus_v2_spend_plan(const nodus_v2_spend_plan_req_t *req,
     long count = req->count;
     nodus_v2_spend_plan_t *plans = NULL;
     int rc;
-    /* the dust sweep + change absorption (nodus_v2_spend.h): ONE planned
+    /* the consolidation + change absorption (nodus_v2_spend.h): ONE planned
      * spend only — with count > 1 the input sets must stay disjoint, later
      * spends must not be starved, and the batch shares one fee */
-    const int dust = !req->no_dust_sweep && !req->count_all && count == 1;
+    const int dust = !req->no_consolidation && !req->count_all && count == 1;
     v2s_shape_units_t *su = NULL;
     if (dust) {
         su = calloc(1, sizeof(*su));
@@ -760,7 +763,7 @@ int nodus_v2_spend_plan(const nodus_v2_spend_plan_req_t *req,
      * and plan again from scratch. One fee for the whole batch.
      * gas_price 0 (the rule is off): ONE pass, nothing is priced. A fixed
      * fee is never raised: below what the plan needs, it is refused.
-     * The dust sweep and the change absorption run INSIDE each pass,
+     * The consolidation and the change absorption run INSIDE each pass,
      * before pricing, so the priced shape is the one that will be built. */
     for (int pass = 0; ; pass++) {
         absorbed = 0;
@@ -848,7 +851,7 @@ int nodus_v2_spend_plan(const nodus_v2_spend_plan_req_t *req,
             int n_out = amount_all ? 1
                       : base_out + tok_out + (p->native_change > 0 ? 1 : 0);
             int bad_in = 0, bad_out = 0;
-            if (dust_sweep(coins, n_coins, p, amount_all, n_out, gas_price,
+            if (consolidate(coins, n_coins, p, amount_all, n_out, gas_price,
                            su, &bad_in, &bad_out) != 0) {
                 if (err) { err->k = k; err->n_in = bad_in; err->n_out = bad_out; }
                 rc = NODUS_V2_SPEND_ERR_METER;

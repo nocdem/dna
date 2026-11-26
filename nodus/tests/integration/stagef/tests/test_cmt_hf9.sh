@@ -1206,7 +1206,7 @@ wait_row_s() {             # DB SQL [STALL_INTERVALS] [MAX_HEIGHTS] — rc 0 row
 
 PUMP_TIP=-1
 # pump_s DB TARGET — rc 0 reached, 1 stall, 2 spend dropped, 3 pump fault (as stagef_cmt_pump_to); PUMP_TIP = the tip on exit.
-# The loop is stagef_cmt_pump_to's (claim of the funder's leaf at most once, one 1-in/1-out spend per step, --no-dust-sweep) with
+# The loop is stagef_cmt_pump_to's (claim of the funder's leaf at most once, one 1-in/1-out spend per step, --no-consolidation) with
 # (1) serve_queues at the top of every step and before every spend, (2) the inclusion wait = wait_row_s (3 idle intervals, the
 # default 20-height budget).
 pump_s() {
@@ -1234,7 +1234,7 @@ pump_s() {
         if ! out=$("$STAGEF_NODUSCLI_BIN" -s 127.0.0.1 -p "$port" \
                    v2-envelope spend --keys "$keys" --to "$fp" \
                    --amount "$(( amt - STAGEF_PUMP_FEE_RAW ))" \
-                   --fee "$STAGEF_PUMP_FEE_RAW" --no-dust-sweep \
+                   --fee "$STAGEF_PUMP_FEE_RAW" --no-consolidation \
                    --submit "127.0.0.1:$port" 2>&1); then
             echo "[pump] v2-envelope spend failed at tip $h:" >&2
             printf '%s\n' "$out" >&2

@@ -271,7 +271,7 @@ static int flood_build_invalid_spend(const nodus_identity_t *id,
     coin.kind   = 0;            /* native */
     coin.used   = 0;
 
-    /* plan (amount_all, count 1, no dust sweep): 1-in/1-out, fee sized */
+    /* plan (amount_all, count 1, no consolidation): 1-in/1-out, fee sized */
     nodus_v2_spend_plan_req_t preq;
     memset(&preq, 0, sizeof(preq));
     preq.rs         = rs;
@@ -284,7 +284,7 @@ static int flood_build_invalid_spend(const nodus_identity_t *id,
     preq.gas_price  = gas_price;
     preq.count      = 1;
     preq.count_all  = 0;
-    preq.no_dust_sweep = 1;
+    preq.no_consolidation = 1;
 
     nodus_v2_spend_plan_t *plans = NULL;
     long pcount = 0;

@@ -109,7 +109,7 @@ typedef enum {
  *  Smallest-first as the covering order is a PROPOSAL (docs/plans/
  *  decisions/2026-09-25-spend-inputs-64-smallest-first.md item 1; design §5
  *  item 13 — the operator's decision) and is refused until that decision
- *  is taken. The dust sweep (nodus_v2_spend_plan, operator 2026-10-07,
+ *  is taken. The consolidation (nodus_v2_spend_plan, operator 2026-10-07,
  *  nodus/BUGS.md) walks coins smallest first AFTER the covering pick; it
  *  is not a selectable order. */
 typedef enum {
@@ -317,7 +317,7 @@ typedef struct {
     uint64_t gas_price;      /* 0 = the rule is off                         */
     long     count;          /* spends to plan (ignored under count_all)    */
     int      count_all;      /* one spend per eligible coin (amount_all)    */
-    int      no_dust_sweep;  /* 0 (the zero-initialised default) = the dust
+    int      no_consolidation;  /* 0 (the zero-initialised default) = the dust
                               * sweep AND the change absorption below are
                               * ON; 1 = off, the exact pre-2026-10-07 shape */
 } nodus_v2_spend_plan_req_t;
@@ -330,21 +330,22 @@ typedef struct {
  * most 8 passes). gas_price 0: one pass. `coins[].kind` must be set by the
  * caller; `used` is overwritten.
  *
- * DUST (operator 2026-10-07, nodus/BUGS.md "dnac_utxo 100'den fazla…").
+ * CONSOLIDATION (operator 2026-10-07, nodus/BUGS.md "dnac_utxo 100'den fazla…";
+ * renamed and the amount threshold removed 2026-11-26).
  * Only when exactly ONE spend is planned (!count_all && count == 1) and
- * req->no_dust_sweep == 0, inside every fixed-point pass, before pricing:
- *  - SWEEP: after the covering pick, every unused native coin (kind 0) is
- *    visited SMALLEST amount first, equal amounts by nullifier ascending (a
- *    total order — independent of the listing order), and added while the
- *    plan has fewer than NODUS_V2_SPEND_MAX_IN inputs and the coin's amount
- *    is STRICTLY greater than the marginal fee of one more input:
- *      (units(n_in + 1, n_out') − units(n_in, n_out)) × gas_price
- *    (nodus_v2_spend_units_for_shape; n_out' = n_out + 1 when the coin
- *    creates the native change output, else n_out; amount_all keeps its
- *    single output). gas_price 0: the marginal fee is 0, so every coin
- *    above 0 qualifies. The swept value goes to the native change (normal
- *    spend) or to the single output (amount_all). A coin at or below the
- *    marginal fee is skipped, the walk continues.
+ * req->no_consolidation == 0, inside every fixed-point pass, before pricing:
+ *  - CONSOLIDATE: after the covering pick, every unused native coin (kind 0)
+ *    is visited SMALLEST amount first, equal amounts by nullifier ascending
+ *    (a total order — independent of the listing order), and added while
+ *    the plan has fewer than NODUS_V2_SPEND_MAX_IN inputs, whatever its
+ *    amount (operator 2026-11-26, "atlamak yok": no coin is skipped for
+ *    being worth less than the fee it adds; before 2026-11-26 a coin at or
+ *    below the marginal fee of one more input was skipped). The fee is then
+ *    priced on the consolidated shape by the fixed point, so a coin worth
+ *    less than its marginal fee lowers the change by the difference. The
+ *    consolidated value goes to the native change (normal spend) or to the
+ *    single output (amount_all). Only a coin whose addition would overflow
+ *    the input sum is passed over.
  *  - ABSORB (not under fee_fixed, not under amount_all): a native change
  *    above 0 but NOT above the cost of spending it later — the marginal
  *    per-input fee of the plan's shape, or max(DNAC_MIN_FEE_RAW,

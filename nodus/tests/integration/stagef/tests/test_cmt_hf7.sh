@@ -72,7 +72,7 @@
 #      own domain_height (the mirror the seed and phase 9 check); the
 #      (domain_id, last_upd_hash) list identical on 7/7.
 #   6. THE PUMP-PATH SPEND P (stagef_env.sh's CLI-SPEND step: node 3's
-#      largest coin back to itself, 1-in/1-out, --no-dust-sweep), submitted
+#      largest coin back to itself, 1-in/1-out, --no-consolidation), submitted
 #      at tip A−1 (built under generation 5): CheckTx admits it, it is
 #      applied at h_P >= A (printed; "AT A" only when h_P == A), its
 #      v2_replay row (tx_id = the submit's wire_id, intent_id, expiry) is
@@ -941,7 +941,7 @@ P_AMT=$(stagef_pump_largest "$(db_of 1)")
 p_log="$LOGD/spend_P.log"
 "$CLI" -s 127.0.0.1 -p "$(stagef_tcp_port "$STAGEF_PUMP_SUBMIT_NODE")" \
     v2-envelope spend --keys "$P_KEYS" --to "$P_FP" \
-    --amount "$(( P_AMT - STAGEF_PUMP_FEE_RAW ))" --fee "$STAGEF_PUMP_FEE_RAW" --no-dust-sweep \
+    --amount "$(( P_AMT - STAGEF_PUMP_FEE_RAW ))" --fee "$STAGEF_PUMP_FEE_RAW" --no-consolidation \
     --submit "127.0.0.1:$(stagef_tcp_port "$STAGEF_PUMP_SUBMIT_NODE")" > "$p_log" 2>&1 \
     || { cat "$p_log" >&2; die "P (the pump-path spend at tip A−1) was REFUSED"; }
 cat "$p_log"
