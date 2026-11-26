@@ -815,28 +815,27 @@ const char* dna_engine_error_string(int error) {
  * producer writes `head`, the consumer writes `tail`, and each reads the
  * other's index atomically.
  *
- * In this codebase, however, the queue is driven as MPSC-serialized-by-mutex:
+ * In this codebase, multiple producers and workers share the queue:
  * every caller of `dna_task_queue_push` goes through `dna_submit_task`
- * (see below around line 880), which takes `engine->task_mutex` around the
- * push. The consumer is the single engine worker thread which calls
- * `dna_task_queue_pop` without holding the mutex — the atomic tail store
- * is safe because there is exactly one consumer.
+ * below, which takes `engine->task_mutex` around the push. Each worker
+ * holds the same mutex around the empty check and `dna_task_queue_pop`,
+ * then releases it before executing the task (dna_engine_workers.c).
  *
  * INVARIANT: every call to `dna_task_queue_push` must be made while holding
- * `engine->task_mutex`. `dna_task_queue_pop` is called only from the single
- * worker thread. Violating either of these two rules is a data race.
+ * `engine->task_mutex`. Every worker pop holds that same mutex. The atomic
+ * indices alone do not make multiple producers or consumers safe.
  *
  * ENFORCEMENT (debug builds only): `dna_task_queue_t` carries a
  * `pthread_t task_mutex_owner` field under `#ifndef NDEBUG`. `dna_submit_task`
  * sets it to `pthread_self()` immediately after locking `engine->task_mutex`,
  * and `dna_task_queue_push` runs
- * `assert(pthread_equal(queue->task_mutex_owner, pthread_self()))`. A future
- * caller that bypasses `dna_submit_task` and pushes directly will trip the
- * assert and abort the debug build. Zero cost in release.
+ * `assert(pthread_equal(queue->task_mutex_owner, pthread_self()))`. This
+ * checks the recorded last submitter, not current mutex ownership: a direct
+ * push by that same thread after unlocking can pass. The field and assertion
+ * are omitted when NDEBUG is defined; callers must preserve the invariant.
  *
  * Do NOT convert to lock-free MPSC with CAS. Do NOT remove the mutex to
- * enforce SPSC. The current combination is correct under the above
- * invariant, and RC no-breaking-changes forbids reshaping it.
+ * enforce SPSC. Preserve the synchronization invariant when changing it.
  *
  * Future Flutter isolate / FFI work that submits tasks from multiple
  * threads is fine as long as every submission still goes through
@@ -862,11 +861,9 @@ bool dna_task_queue_push(dna_task_queue_t *queue, const dna_task_t *task) {
     /* THR-03: the caller must hold engine->task_mutex. dna_submit_task
      * sets queue->task_mutex_owner = pthread_self() under the mutex
      * immediately before calling us, so pthread_equal must return true
-     * here. If a future caller bypasses dna_submit_task and pushes
-     * directly without holding task_mutex, the owner will be a different
-     * thread (or zero-initialized) and this assert aborts the debug
-     * build. See CONCURRENCY.md L1 engine cluster and the contract
-     * comment block above dna_task_queue_init. */
+     * here. An owner mismatch aborts the debug build, but a recorded owner
+     * can match after unlocking; this does not prove mutex ownership.
+     * See CONCURRENCY.md L1 engine cluster and the contract above. */
     assert(pthread_equal(queue->task_mutex_owner, pthread_self()));
 #endif
     size_t head = atomic_load(&queue->head);

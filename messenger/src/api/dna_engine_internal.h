@@ -732,15 +732,13 @@ typedef struct {
 #ifndef NDEBUG
     /* THR-03 — Task Queue Concurrency Contract (CONCURRENCY.md L1 cluster).
      *
-     * The MPSC-via-task_mutex contract requires every call to
-     * dna_task_queue_push to happen while engine->task_mutex is held.
+     * The multiple-producer/multiple-consumer contract requires pushes
+     * and worker pops to happen while engine->task_mutex is held.
      * dna_submit_task sets this field to pthread_self() immediately after
      * locking task_mutex; dna_task_queue_push asserts via pthread_equal
-     * that the current thread matches. A future caller that bypasses
-     * dna_submit_task and pushes directly will either trip the assert
-     * (owner is a different thread) or trip it on first push (owner is
-     * zero-initialized). Zero cost in release builds — the field and the
-     * assert are both #ifndef NDEBUG-gated.
+     * that the current thread matches the last submitter. The field is
+     * not cleared at unlock, so equality does not prove mutex ownership.
+     * The field and assertion are omitted when NDEBUG is defined.
      *
      * Portable POSIX: pthread_t + pthread_self() + pthread_equal() are
      * available on pthreads-w32 / llvm-mingw winpthreads and Android NDK. */

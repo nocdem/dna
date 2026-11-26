@@ -261,12 +261,10 @@ add_test(NAME nodus_init_concurrent COMMAND test_nodus_init_concurrent)
 set_tests_properties(nodus_init_concurrent PROPERTIES TIMEOUT 30)
 
 # =============================================================================
-# Test: THR-03 — task queue MPSC-via-task_mutex contract regression (Phase 02-04)
+# Test: task queue delivery through multiple producers and workers
 # =============================================================================
-# Positive: N threads call public engine API that funnels through the
-# THR-03 assert under task_mutex. Negative: fork() child mirrors the
-# assert(pthread_equal(...)) pattern with a zero-initialized owner and
-# must abort with SIGABRT — proves the mechanism actually trips.
+# Real asynchronous requests check exact-once callbacks, IDs and results.
+# This does not claim that the debug last-submitter field proves lock ownership.
 add_executable(test_concurrency_task_queue_contract test_concurrency_task_queue_contract.c)
 target_link_libraries(test_concurrency_task_queue_contract ${TEST_LIBS} pthread)
 add_test(NAME concurrency_task_queue_contract COMMAND test_concurrency_task_queue_contract)
