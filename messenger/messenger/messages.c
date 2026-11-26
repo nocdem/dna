@@ -324,10 +324,10 @@ int messenger_send_message(
 /* ============================================================================
  * OUTBOX FLUSH — Build complete blob from messages.db, PUT to DHT
  *
- * Eliminates GET→append→PUT race condition. On each call, reads ALL PENDING
- * outgoing messages for the recipient from messages.db, re-encrypts each one,
- * serializes into a single blob, and PUTs. The blob always reflects the
- * complete set of pending messages — no stale reads possible.
+ * Rebuilds from local state instead of a DHT GET→append→PUT sequence. Reads
+ * PENDING, SENT and FAILED outgoing rows for the recipient so a later flush
+ * retains already-published messages until ACK. All selected rows must encode
+ * before the replacement blob is published; incomplete construction fails.
  * ============================================================================ */
 
 int messenger_flush_recipient_outbox(messenger_context_t *ctx, const char *recipient) {
@@ -346,7 +346,7 @@ int messenger_flush_recipient_outbox(messenger_context_t *ctx, const char *recip
         free(epk);
     }
 
-    /* 2. Get ALL pending outgoing messages for this recipient */
+    /* 2. Get all unacknowledged outgoing messages for this recipient. */
     backup_message_t *pending = NULL;
     int pending_count = 0;
     if (message_backup_get_pending_for_recipient(ctx->backup_ctx, recipient,
@@ -457,7 +457,12 @@ int messenger_flush_recipient_outbox(messenger_context_t *ctx, const char *recip
     }
 
     int built_count = 0;
+    bool build_failed = false;
     for (int i = 0; i < pending_count; i++) {
+        if (!pending[i].plaintext) {
+            build_failed = true;
+            break;
+        }
         uint8_t *ciphertext = NULL;
         size_t ciphertext_len = 0;
         uint64_t send_ts = (uint64_t)pending[i].timestamp;
@@ -472,8 +477,9 @@ int messenger_flush_recipient_outbox(messenger_context_t *ctx, const char *recip
         );
 
         if (enc_rc != 0) {
-            QGP_LOG_WARN(LOG_TAG, "[FLUSH] Re-encrypt failed for msg id=%d, skipping", pending[i].id);
-            continue;
+            QGP_LOG_WARN(LOG_TAG, "[FLUSH] Re-encrypt failed for msg id=%d, refusing incomplete outbox", pending[i].id);
+            build_failed = true;
+            break;
         }
 
         offline_msgs[built_count].seq_num = (uint64_t)pending[i].id;
@@ -484,6 +490,11 @@ int messenger_flush_recipient_outbox(messenger_context_t *ctx, const char *recip
         offline_msgs[built_count].ciphertext = ciphertext;
         offline_msgs[built_count].ciphertext_len = ciphertext_len;
         built_count++;
+        if (!offline_msgs[built_count - 1].sender ||
+            !offline_msgs[built_count - 1].recipient) {
+            build_failed = true;
+            break;
+        }
     }
 
     free(sender_enc_pk);
@@ -492,9 +503,11 @@ int messenger_flush_recipient_outbox(messenger_context_t *ctx, const char *recip
     free(recip_mlkem_pk);
     qgp_key_free(sender_sign_key);
 
-    if (built_count == 0) {
-        QGP_LOG_WARN(LOG_TAG, "[FLUSH] All re-encryptions failed");
-        free(offline_msgs);
+    /* A successful flush represents every queried row. Publishing a subset
+     * would let this function and its caller report omitted messages as SENT. */
+    if (build_failed || built_count != pending_count) {
+        QGP_LOG_WARN(LOG_TAG, "[FLUSH] Outbox construction failed; nothing published or marked SENT");
+        dht_offline_messages_free(offline_msgs, built_count);
         message_backup_free_messages(pending, pending_count);
         return -1;
     }

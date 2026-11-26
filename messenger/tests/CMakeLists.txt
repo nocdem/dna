@@ -272,6 +272,18 @@ target_link_libraries(test_concurrency_task_queue_contract ${TEST_LIBS} pthread)
 add_test(NAME concurrency_task_queue_contract COMMAND test_concurrency_task_queue_contract)
 set_tests_properties(concurrency_task_queue_contract PROPERTIES TIMEOUT 30)
 
+# The real shared-library outbox flush with deterministic external fixtures.
+add_executable(test_outbox_flush test_outbox_flush.c)
+target_link_libraries(test_outbox_flush ${TEST_LIBS})
+add_test(NAME outbox_flush COMMAND test_outbox_flush)
+set_tests_properties(outbox_flush PROPERTIES TIMEOUT 30)
+
+# Real database selection across publication, second send and recipient ACK.
+add_executable(test_outbox_retention test_outbox_retention.c)
+target_link_libraries(test_outbox_retention ${TEST_LIBS})
+add_test(NAME outbox_retention COMMAND test_outbox_retention)
+set_tests_properties(outbox_retention PROPERTIES TIMEOUT 30)
+
 # =============================================================================
 # TSan suppression wiring (Phase 02-04 THR-03/SEC-04/SEC-05/THR-02)
 # =============================================================================

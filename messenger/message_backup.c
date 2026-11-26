@@ -1251,7 +1251,7 @@ int message_backup_get_pending_for_recipient(message_backup_context_t *ctx,
         "SELECT id, sender, recipient, plaintext, sender_fingerprint, "
         "       timestamp, delivered, read, status, group_id, message_type, retry_count, deleted_by_sender "
         "FROM messages "
-        "WHERE is_outgoing = 1 AND status IN (0, 3) AND recipient = ? "
+        "WHERE is_outgoing = 1 AND status IN (0, 1, 3) AND recipient = ? "
         "ORDER BY timestamp ASC";
 
     sqlite3_stmt *stmt;
@@ -1305,7 +1305,7 @@ int message_backup_get_pending_for_recipient(message_backup_context_t *ctx,
     *messages_out = messages;
     *count_out = idx;
 
-    QGP_LOG_INFO(LOG_TAG, "Found %d pending messages for recipient %.20s...\n", idx, recipient);
+    QGP_LOG_INFO(LOG_TAG, "Found %d unacknowledged messages for recipient %.20s...\n", idx, recipient);
     return 0;
 }
 
