@@ -368,8 +368,10 @@ typedef struct {
  * never swept). Inputs stay <= NODUS_V2_SPEND_MAX_IN in total.
  * With count > 1 neither runs: the input sets must stay disjoint, later
  * spends must not be starved, and the batch shares ONE fee. Under fee_fixed
- * the sweep still runs and a swept shape the fixed fee cannot pay is
- * refused (NODUS_V2_SPEND_ERR_FEE_BELOW_GAS) — the fee is never lowered.
+ * consolidation still runs; a consolidated shape the fixed fee cannot pay
+ * goes to the FALLBACK above, and only if that shape too exceeds the fixed
+ * fee is the spend refused (NODUS_V2_SPEND_ERR_FEE_BELOW_GAS) — the fee is
+ * never lowered.
  * @param plans_out  heap array (caller frees) of *count_out plans
  * @param fee_out    the ONE fee every planned spend pays
  * @return NODUS_V2_SPEND_OK, NODUS_V2_SPEND_NONE_ELIGIBLE (count_all and no
