@@ -36,12 +36,13 @@ int db_derive_encryption_key(const uint8_t *secret_key, size_t sk_len,
 /**
  * Open an encrypted database.
  *
- * If the file exists and is unencrypted (legacy), it is deleted along with
- * any WAL/SHM files, and a new encrypted database is created.
- * If the file exists and is already encrypted, it is opened normally.
+ * If the file is confirmed readable without a key (legacy plaintext), it is
+ * deleted along with any WAL/SHM files, and a new encrypted database is created.
+ * If the file is already encrypted with the supplied key, it is opened normally.
+ * Other open/key/read errors return -1 without deleting the existing files.
  * If the file does not exist, a new encrypted database is created.
  *
- * Only performs open + sqlite3_key. Does NOT set busy_timeout, WAL mode,
+ * Opens, applies sqlite3_key and checks schema readability. Does NOT set busy_timeout, WAL mode,
  * or any other pragmas — each module handles its own setup.
  *
  * @param path      Path to the database file

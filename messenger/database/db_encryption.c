@@ -99,10 +99,8 @@ int dna_db_open_encrypted(const char *path, const char *hex_key, sqlite3 **db_ou
             SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, NULL);
         if (rc != SQLITE_OK) {
             if (test_db) sqlite3_close(test_db);
-            /* Cannot open at all — delete and recreate */
-            QGP_LOG_WARN(LOG_TAG, "Cannot open %s (rc=%d), deleting and recreating", path, rc);
-            delete_db_files(path);
-            goto create_new;
+            QGP_LOG_ERROR(LOG_TAG, "Cannot open %s (rc=%d), preserving existing file", path, rc);
+            return -1;
         }
 
         /* Try to apply key and read */
@@ -110,8 +108,7 @@ int dna_db_open_encrypted(const char *path, const char *hex_key, sqlite3 **db_ou
         if (rc != SQLITE_OK) {
             QGP_LOG_WARN(LOG_TAG, "sqlite3_key failed for %s (rc=%d)", path, rc);
             sqlite3_close(test_db);
-            delete_db_files(path);
-            goto create_new;
+            return -1;
         }
 
         rc = sqlite3_exec(test_db, "SELECT count(*) FROM sqlite_master;", NULL, NULL, NULL);
@@ -121,13 +118,31 @@ int dna_db_open_encrypted(const char *path, const char *hex_key, sqlite3 **db_ou
             return 0;
         }
 
-        /* SQLITE_NOTADB = unencrypted legacy DB, or wrong key */
-        QGP_LOG_WARN(LOG_TAG, "Legacy unencrypted DB detected: %s — deleting for fresh encrypted DB", path);
         sqlite3_close(test_db);
+
+        /* A wrong key also yields SQLITE_NOTADB. Replace only a confirmed
+         * plaintext legacy database; locks, I/O errors and unknown formats
+         * must never trigger deletion. Probe without a key and read-only. */
+        if (rc != SQLITE_NOTADB) {
+            QGP_LOG_ERROR(LOG_TAG, "Cannot read encrypted DB %s (rc=%d), preserving existing file", path, rc);
+            return -1;
+        }
+        sqlite3 *plain_db = NULL;
+        rc = sqlite3_open_v2(path, &plain_db,
+            SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, NULL);
+        if (rc == SQLITE_OK) {
+            rc = sqlite3_exec(plain_db, "SELECT count(*) FROM sqlite_master;", NULL, NULL, NULL);
+        }
+        if (plain_db) sqlite3_close(plain_db);
+        if (rc != SQLITE_OK) {
+            QGP_LOG_ERROR(LOG_TAG, "Cannot confirm legacy plaintext DB %s (rc=%d), preserving existing file", path, rc);
+            return -1;
+        }
+
+        QGP_LOG_WARN(LOG_TAG, "Legacy unencrypted DB confirmed: %s — deleting for fresh encrypted DB", path);
         delete_db_files(path);
     }
 
-create_new:
     /* Create new encrypted database */
     {
         int rc = sqlite3_open_v2(path, db_out,

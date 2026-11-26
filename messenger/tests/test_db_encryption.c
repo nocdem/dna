@@ -2,7 +2,8 @@
  * Unit tests for database encryption module (SQLCipher integration).
  *
  * Tests key derivation determinism, hex output validity, encrypted DB
- * open/reopen, legacy unencrypted DB handling, and NULL parameter rejection.
+ * open/reopen, legacy unencrypted DB handling, failure preservation,
+ * and NULL parameter rejection.
  *
  * @file test_db_encryption.c
  * @date 2026-04-02
@@ -16,12 +17,18 @@
 #include <assert.h>
 #include <ctype.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
-/* Test DB paths in /tmp */
-#define TEST_DB_ENCRYPTED   "/tmp/test_sqlcipher_encrypted.db"
-#define TEST_DB_REOPEN      "/tmp/test_sqlcipher_reopen.db"
-#define TEST_DB_LEGACY      "/tmp/test_sqlcipher_legacy.db"
-#define TEST_DB_NO_KEY      "/tmp/test_sqlcipher_nokey.db"
+/* Every invocation owns its fixtures, including failed-run cleanup. */
+static char test_dir[] = "/tmp/dna-db-encryption-XXXXXX";
+static char test_paths[7][256];
+#define TEST_DB_REOPEN      test_paths[0]
+#define TEST_DB_LEGACY      test_paths[1]
+#define TEST_DB_NO_KEY      test_paths[2]
+#define TEST_DB_PRESERVE    test_paths[3]
+#define TEST_DB_INVALID     test_paths[4]
+#define TEST_DB_DIRECTORY   test_paths[5]
+#define TEST_DB_NULL        test_paths[6]
 
 static int tests_passed = 0;
 static int tests_failed = 0;
@@ -347,13 +354,13 @@ static void test_null_parameters_rejected(void)
     }
 
     /* dna_db_open_encrypted: NULL hex_key */
-    if (dna_db_open_encrypted("/tmp/test_null.db", NULL, &db) != -1) {
+    if (dna_db_open_encrypted(TEST_DB_NULL, NULL, &db) != -1) {
         printf("    sub-fail: NULL hex_key not rejected\n");
         failures++;
     }
 
     /* dna_db_open_encrypted: NULL db_out */
-    if (dna_db_open_encrypted("/tmp/test_null.db", "aabbcc", NULL) != -1) {
+    if (dna_db_open_encrypted(TEST_DB_NULL, "aabbcc", NULL) != -1) {
         printf("    sub-fail: NULL db_out not rejected\n");
         failures++;
     }
@@ -367,10 +374,127 @@ static void test_null_parameters_rejected(void)
     }
 }
 
+/* Wrong keys and locks must not erase the existing encrypted data. The WAL
+ * case leaves committed data in a real WAL owned by the first connection. */
+static void test_encrypted_data_preserved(int wal, int locked)
+{
+    const char *name = locked ? "locked encrypted database is preserved" :
+        wal ? "wrong key preserves encrypted database and live WAL" :
+        "wrong key preserves encrypted database";
+    const char *path = TEST_DB_PRESERVE;
+    sqlite3 *owner = NULL, *attempt = NULL, *reopened = NULL;
+    sqlite3_stmt *stmt = NULL;
+    char key[129], wrong_key[129];
+    memset(key, 'a', 128); key[128] = '\0';
+    memset(wrong_key, 'b', 128); wrong_key[128] = '\0';
+    int rejected = 0, preserved = 0;
+    cleanup_db(path);
+
+    if (dna_db_open_encrypted(path, key, &owner) != 0 || !owner ||
+        sqlite3_exec(owner, wal ? "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;" :
+                     "PRAGMA journal_mode=DELETE;", NULL, NULL, NULL) != SQLITE_OK ||
+        sqlite3_exec(owner, "CREATE TABLE preserved (value TEXT);"
+                     "INSERT INTO preserved VALUES ('keep this data');",
+                     NULL, NULL, NULL) != SQLITE_OK) {
+        TEST_FAIL(name, "fixture creation failed");
+        goto done;
+    }
+    if (locked && sqlite3_exec(owner, "BEGIN EXCLUSIVE;", NULL, NULL, NULL) != SQLITE_OK) {
+        TEST_FAIL(name, "fixture exclusive lock failed");
+        goto done;
+    }
+    if (!wal && !locked) {
+        sqlite3_close(owner);
+        owner = NULL;
+    }
+    if (wal) {
+        char wal_path[280];
+        struct stat st;
+        snprintf(wal_path, sizeof(wal_path), "%s-wal", path);
+        if (stat(wal_path, &st) != 0 || st.st_size <= 32) {
+            TEST_FAIL(name, "fixture has no committed WAL frames");
+            goto done;
+        }
+    }
+
+    int rc = dna_db_open_encrypted(path, locked ? key : wrong_key, &attempt);
+    rejected = (rc == -1 && attempt == NULL);
+    if (attempt) { sqlite3_close(attempt); attempt = NULL; }
+    if (locked) sqlite3_exec(owner, "ROLLBACK;", NULL, NULL, NULL);
+
+    /* Reopen the path, not the original handle whose file may be unlinked. */
+    if (dna_db_open_encrypted(path, key, &reopened) == 0 && reopened &&
+        sqlite3_prepare_v2(reopened, "SELECT value FROM preserved;", -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char *value = sqlite3_column_text(stmt, 0);
+        preserved = value && strcmp((const char *)value, "keep this data") == 0;
+    }
+    if (rejected && preserved) TEST_PASS(name);
+    else TEST_FAIL(name, !rejected ? "open error was accepted instead of rejected" : "existing data was lost");
+
+done:
+    if (stmt) sqlite3_finalize(stmt);
+    if (reopened) sqlite3_close(reopened);
+    if (attempt) sqlite3_close(attempt);
+    if (owner) sqlite3_close(owner);
+    cleanup_db(path);
+}
+
+static void test_unrecognized_file_preserved(void)
+{
+    const char *name = "unrecognized file is preserved byte for byte";
+    unsigned char original[4096], after[4096];
+    memset(original, 0xA5, sizeof(original));
+    FILE *f = fopen(TEST_DB_INVALID, "wb");
+    if (!f) { TEST_FAIL(name, "fixture creation failed"); return; }
+    size_t written = fwrite(original, 1, sizeof(original), f);
+    int closed = fclose(f);
+    if (written != sizeof(original) || closed != 0) {
+        TEST_FAIL(name, "fixture write failed");
+        cleanup_db(TEST_DB_INVALID);
+        return;
+    }
+    sqlite3 *db = NULL;
+    int rc = dna_db_open_encrypted(TEST_DB_INVALID, "aabbcc", &db);
+    int rejected = rc == -1 && db == NULL;
+    if (db) sqlite3_close(db);
+    f = fopen(TEST_DB_INVALID, "rb");
+    int preserved = 0;
+    if (f) {
+        preserved = fread(after, 1, sizeof(after), f) == sizeof(after) &&
+            memcmp(original, after, sizeof(original)) == 0 && fgetc(f) == EOF;
+        fclose(f);
+    }
+    if (rejected && preserved) TEST_PASS(name);
+    else TEST_FAIL(name, "unrecognized input was accepted or changed");
+    cleanup_db(TEST_DB_INVALID);
+}
+
+static void test_open_failure_preserves_path(void)
+{
+    const char *name = "open failure preserves existing directory";
+    if (mkdir(TEST_DB_DIRECTORY, 0700) != 0) {
+        TEST_FAIL(name, "fixture directory creation failed");
+        return;
+    }
+    sqlite3 *db = NULL;
+    int rc = dna_db_open_encrypted(TEST_DB_DIRECTORY, "aabbcc", &db);
+    struct stat st;
+    int preserved = rc == -1 && db == NULL &&
+        stat(TEST_DB_DIRECTORY, &st) == 0 && S_ISDIR(st.st_mode);
+    if (db) sqlite3_close(db);
+    if (preserved) TEST_PASS(name);
+    else TEST_FAIL(name, "open failure replaced existing path");
+    cleanup_db(TEST_DB_DIRECTORY);
+}
+
 /* ========================================================================= */
 
 int main(void)
 {
+    if (!mkdtemp(test_dir)) { perror("mkdtemp"); return 1; }
+    for (size_t i = 0; i < sizeof(test_paths) / sizeof(test_paths[0]); i++)
+        snprintf(test_paths[i], sizeof(test_paths[i]), "%s/test-%zu.db", test_dir, i);
     printf("=== Database Encryption Tests (SQLCipher) ===\n\n");
 
     test_key_derivation_deterministic();
@@ -379,8 +503,15 @@ int main(void)
     test_encrypted_db_reopen();
     test_legacy_db_replaced();
     test_null_parameters_rejected();
+    test_encrypted_data_preserved(0, 0);
+    test_encrypted_data_preserved(1, 0);
+    test_encrypted_data_preserved(0, 1);
+    test_unrecognized_file_preserved();
+    test_open_failure_preserves_path();
 
     printf("\n=== Results: %d passed, %d failed ===\n", tests_passed, tests_failed);
-
+    for (size_t i = 0; i < sizeof(test_paths) / sizeof(test_paths[0]); i++)
+        cleanup_db(test_paths[i]);
+    if (rmdir(test_dir) != 0) { perror("rmdir"); return 1; }
     return tests_failed > 0 ? 1 : 0;
 }
