@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
     int port = EXPLORERD_DEFAULT_PORT;
     int once = 0;
     int verify_index = 0;
-    const char *pin_hex[EXPLORERD_PIN_MAX];
+    const char *pin_hex[EXPLORERD_PIN_MAX] = {0};
     int pin_count = 0;
     const char *chain_id_hex = NULL;
 
