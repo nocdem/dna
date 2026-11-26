@@ -539,7 +539,7 @@ typedef enum {
 /* ── DNAC Client Response Types ───────────────────────────────────── */
 
 /** Maximum UTXO entries per query */
-#define NODUS_DNAC_MAX_UTXO_RESULTS   100
+#define NODUS_DNAC_MAX_UTXO_RESULTS   1000
 
 /** DNAC spend status */
 typedef enum {

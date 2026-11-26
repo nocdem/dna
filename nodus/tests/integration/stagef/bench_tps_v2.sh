@@ -142,7 +142,7 @@
 #     confirmation poll, and a worker never has more than its share of
 #     the listing in flight.
 #   - **The 100-row listing cap bounds what is in flight.** dnac_utxo
-#     returns at most NODUS_DNAC_MAX_UTXO_RESULTS = 100 rows with no
+#     returns at most NODUS_DNAC_MAX_UTXO_RESULTS (100 when this was written; 1000 since 2026-11-26) rows with no
 #     ORDER BY before its LIMIT (nodus_witness_db.c
 #     nodus_witness_utxo_by_owner) — PER IDENTITY. The workers of one
 #     identity together see at most 100 of its coins per listing, and a
@@ -320,7 +320,7 @@ for j in $(seq 1 "$K"); do
     n_leaves=$(( n_leaves + PK_LEAVES[j] ))
 done
 # In-flight bound: one dnac_utxo listing returns at most
-# NODUS_DNAC_MAX_UTXO_RESULTS = 100 coins of ONE identity, and every
+# NODUS_DNAC_MAX_UTXO_RESULTS (100 when this was written; 1000 since 2026-11-26) coins of ONE identity, and every
 # worker of an identity lists that same identity — so the coins the
 # workers can see at once are Σ over USED identities of min(100, leaves).
 INFLIGHT_BOUND=0

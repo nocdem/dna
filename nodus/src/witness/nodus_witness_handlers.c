@@ -90,8 +90,14 @@
 
 #define LOG_TAG "WITNESS-DNAC"
 
-/* Max UTXOs per query response */
-#define DNAC_MAX_UTXO_RESULTS   100
+/* Max UTXOs per query response (dnac_utxo and dnac_msig_utxo). 100 until
+ * 2026-11-26; raised to 1000 by the operator ("3 icin her ikisi de"). An
+ * answer of 1000 coins is about 460 KB on the wire (dnac_utxo_answer_send
+ * reserves 2560 B per coin = 2.5 MB), below the 1 MiB output pause and the
+ * 5 MiB frame (nodus_types.h). Must equal NODUS_DNAC_MAX_UTXO_RESULTS. */
+#define DNAC_MAX_UTXO_RESULTS   1000
+_Static_assert(DNAC_MAX_UTXO_RESULTS == NODUS_DNAC_MAX_UTXO_RESULTS,
+               "server and client coin-list caps differ");
 
 /* Spend result status codes */
 #define DNAC_STATUS_APPROVED   0
@@ -607,10 +613,24 @@ static void handle_dnac_utxo(nodus_witness_t *w,
     int max_results = DNAC_MAX_UTXO_RESULTS;
     uint8_t tok[64];
     bool have_tok = false;
+    bool have_sp = false, spendable_only = false;
 
     for (size_t i = 0; i < args_count; i++) {
         cbor_item_t key = cbor_decode_next(&dec);
-        if (key_match(&key, "tok")) {
+        if (key_match(&key, "sp")) {
+            /* "sp" true = list only coins a spend in the next block may
+             * use (unlock_block <= the tip), and add "trunc" to the answer
+             * (operator 2026-11-26). An older node skips the key and
+             * answers the plain listing; the client still filters. */
+            cbor_item_t val = cbor_decode_next(&dec);
+            if (have_sp || val.type != CBOR_ITEM_BOOL) {
+                send_error(conn, txn_id, NODUS_ERR_PROTOCOL_ERROR,
+                            "sp must be one bool");
+                return;
+            }
+            have_sp = true;
+            spendable_only = val.bool_val;
+        } else if (key_match(&key, "tok")) {
             cbor_item_t val = cbor_decode_next(&dec);
             if (have_tok || val.type != CBOR_ITEM_BSTR || val.bstr.len != 64) {
                 send_error(conn, txn_id, NODUS_ERR_PROTOCOL_ERROR,
@@ -674,7 +694,25 @@ static void handle_dnac_utxo(nodus_witness_t *w,
         }
     }
 
-    nodus_witness_utxo_entry_t *utxos = calloc((size_t)max_results,
+    /* "sp": the coins a spend in block tip + 1 may use. The tip is read
+     * here, before the listing; the answer's block_height is read again
+     * by dnac_utxo_answer_send and is never lower, so every listed coin is
+     * also unlocked at the height the answer reports. One row more than
+     * the page decides "trunc" (as dnac_msig_utxo does). */
+    uint64_t spend_height = 0;
+    if (spendable_only) {
+        uint64_t tip = 0;
+        if (nodus_witness_block_height_checked(w, &tip) != 0 ||
+            tip >= (uint64_t)INT64_MAX) {
+            send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
+                        "chain height unreadable");
+            return;
+        }
+        spend_height = tip + 1;
+    }
+    const int fetch = spendable_only ? max_results + 1 : max_results;
+
+    nodus_witness_utxo_entry_t *utxos = calloc((size_t)fetch,
                                                   sizeof(nodus_witness_utxo_entry_t));
     if (!utxos) {
         send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
@@ -683,7 +721,12 @@ static void handle_dnac_utxo(nodus_witness_t *w,
     }
 
     int count = 0;
-    if ((have_tok
+    if ((spendable_only
+            ? nodus_witness_utxo_spendable_by_owner(w, owner,
+                                                    have_tok ? tok : NULL,
+                                                    spend_height, utxos,
+                                                    fetch, &count)
+            : have_tok
             ? nodus_witness_utxo_by_owner_token(w, owner, tok, utxos,
                                                 max_results, &count)
             : nodus_witness_utxo_by_owner(w, owner, utxos, max_results,
@@ -699,8 +742,10 @@ static void handle_dnac_utxo(nodus_witness_t *w,
         return;
     }
 
+    bool trunc = spendable_only && count > max_results;
+    if (trunc) count = max_results;
     dnac_utxo_answer_send(w, conn, txn_id, "dnac_utxo", utxos, count,
-                          false, false, -1);
+                          spendable_only, trunc, -1);
     free(utxos);
 }
 

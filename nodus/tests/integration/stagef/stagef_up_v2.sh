@@ -459,7 +459,7 @@ fi
 # pump identities, $BASE_DIR/v2pump2 .. v2pumpK, generated EXACTLY like
 # $BASE_DIR/v2pump above (a short-lived nodus-server spawn that writes
 # identity/nodus.pk + nodus.fp). Why several: the dnac_utxo listing
-# returns at most NODUS_DNAC_MAX_UTXO_RESULTS = 100 coins per identity,
+# returns at most NODUS_DNAC_MAX_UTXO_RESULTS (100 when this was written; 1000 since 2026-11-26) coins per identity,
 # so one pump identity can never keep more than ~100 spends in flight —
 # below trial B's 255-per-block unit cap. K identities lift that bound to
 # ~100 x K. Port blocks: past the probe (C+3) AND every candidate

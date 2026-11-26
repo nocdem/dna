@@ -201,7 +201,7 @@
 #     handshake + auth) across a real link, and a confirmation poll that
 #     is an ssh round trip from the controller to the node per second.
 #   - **The 100-row listing cap bounds what is in flight.** dnac_utxo
-#     returns at most NODUS_DNAC_MAX_UTXO_RESULTS = 100 rows per identity
+#     returns at most NODUS_DNAC_MAX_UTXO_RESULTS (100 when this was written; 1000 since 2026-11-26) rows per identity
 #     with no ORDER BY before its LIMIT; the in-flight bound is
 #     ≈ Σ over identities with a worker of min(100, N) (K = 9, N = 150:
 #     900) and the summary prints it, with a STRUCTURAL line when it is

@@ -25,7 +25,13 @@
  *     total / spendable / coin count, and the listings' nullifier order and
  *     amounts (ties on amount ordered by nullifier). The same answers come
  *     back with the indexes dropped: an index changes the plan, never the
- *     rows or their order.
+ *     rows or their order. The two "sp" listings (2026-11-26,
+ *     nodus_witness_utxo_spendable_by_owner, with and without a token) are
+ *     read the same way — served by idx_utxo_owner_amt / _tok without a
+ *     sort, equal to their oracle — and keep no coin with unlock_block >=
+ *     the spend height: their page of 100 holds no locked coin where the
+ *     plain listing's does, and the spendable counts are literal (400 of
+ *     600; 200 per token); spend height 0 is refused.
  *  I4 growth. Counted by the progress handler (every VM instruction of one
  *     whole production call): the listing with LIMIT 100 costs the same at
  *     100 and at 20 000 coins of the owner — the difference is below
@@ -196,7 +202,8 @@ static int trace_cb(unsigned mask, void *ctx, void *p, void *x) {
     return 0;
 }
 
-enum { R_BAL = 0, R_LIST = 1, R_LIST_TOK = 2 };
+enum { R_BAL = 0, R_LIST = 1, R_LIST_TOK = 2, R_SPEND = 3, R_SPEND_TOK = 4 };
+#define N_READERS 5
 
 static nodus_witness_balance_entry_t g_bal[NODUS_DNAC_BALANCE_MAX_TOKENS];
 static nodus_witness_utxo_entry_t    g_list[100];
@@ -212,9 +219,16 @@ static int call_reader(nodus_witness_t *w, int r, int *count) {
                    (int)NODUS_DNAC_BALANCE_MAX_TOKENS, count);
     case R_LIST:
         return nodus_witness_utxo_by_owner(w, OWNER, g_list, 100, count);
-    default:
+    case R_LIST_TOK:
         return nodus_witness_utxo_by_owner_token(w, OWNER, TOKEN_T, g_list,
                                                  100, count);
+    case R_SPEND:
+        return nodus_witness_utxo_spendable_by_owner(w, OWNER, NULL, SPEND_H,
+                                                     g_list, 100, count);
+    default:
+        return nodus_witness_utxo_spendable_by_owner(w, OWNER, TOKEN_T,
+                                                     SPEND_H, g_list, 100,
+                                                     count);
     }
 }
 
@@ -279,23 +293,26 @@ static int oracle_balance(sqlite3 *db, nodus_witness_balance_entry_t *o,
     return 0;
 }
 
-/* the listing oracle: nullifiers + amounts in answer order */
-static int oracle_list(sqlite3 *db, const uint8_t *tok,
+/* the listing oracle: nullifiers + amounts in answer order. `spendable`:
+ * only coins with 0 <= unlock_block < SPEND_H (the "sp" listing). */
+static int oracle_list(sqlite3 *db, const uint8_t *tok, int spendable,
                        nodus_witness_utxo_entry_t *o, int cap, int *count) {
     sqlite3_stmt *st = NULL;
     *count = 0;
-    if (sqlite3_prepare_v2(db, tok
-            ? "SELECT nullifier, amount FROM utxo_set NOT INDEXED "
-              "WHERE owner = ?1 AND domain_id = 1 AND token_id = ?3 "
-              "ORDER BY amount DESC, nullifier ASC LIMIT ?2"
-            : "SELECT nullifier, amount FROM utxo_set NOT INDEXED "
-              "WHERE owner = ?1 AND domain_id = 1 "
-              "ORDER BY amount DESC, nullifier ASC LIMIT ?2",
-            -1, &st, NULL) != SQLITE_OK)
+    char q[512];
+    int qn = snprintf(q, sizeof(q),
+        "SELECT nullifier, amount FROM utxo_set NOT INDEXED "
+        "WHERE owner = ?1 AND domain_id = 1%s%s "
+        "ORDER BY amount DESC, nullifier ASC LIMIT ?2",
+        tok ? " AND token_id = ?3" : "",
+        spendable ? " AND unlock_block >= 0 AND unlock_block < ?4" : "");
+    if (qn <= 0 || (size_t)qn >= sizeof(q)) return -1;
+    if (sqlite3_prepare_v2(db, q, -1, &st, NULL) != SQLITE_OK)
         return -1;
     sqlite3_bind_text(st, 1, OWNER, -1, SQLITE_STATIC);
     sqlite3_bind_int(st, 2, cap);
     if (tok) sqlite3_bind_blob(st, 3, tok, 64, SQLITE_STATIC);
+    if (spendable) sqlite3_bind_int64(st, 4, (sqlite3_int64)SPEND_H);
     int rc, n = 0;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW && n < cap) {
         if (sqlite3_column_bytes(st, 0) != NODUS_T3_NULLIFIER_LEN) {
@@ -331,7 +348,9 @@ static int answer_matches(nodus_witness_t *w, int r) {
         return 1;
     }
     static nodus_witness_utxo_entry_t o[100];
-    if (oracle_list(w->db, r == R_LIST_TOK ? TOKEN_T : NULL, o, 100, &m) != 0
+    const int tokd = (r == R_LIST_TOK || r == R_SPEND_TOK);
+    const int spend = (r == R_SPEND || r == R_SPEND_TOK);
+    if (oracle_list(w->db, tokd ? TOKEN_T : NULL, spend, o, 100, &m) != 0
         || m != n)
         return 0;
     for (int i = 0; i < n; i++)
@@ -339,7 +358,8 @@ static int answer_matches(nodus_witness_t *w, int r) {
                    NODUS_T3_NULLIFIER_LEN) != 0 ||
             o[i].amount != g_list[i].amount ||
             strcmp(g_list[i].owner, OWNER) != 0 ||
-            (r == R_LIST_TOK && memcmp(g_list[i].token_id, TOKEN_T, 64) != 0))
+            (tokd && memcmp(g_list[i].token_id, TOKEN_T, 64) != 0) ||
+            (spend && g_list[i].unlock_block >= SPEND_H))
             return 0;
     return 1;
 }
@@ -394,13 +414,15 @@ static int test_schema(v2x_chain_t *c) {
 static int test_plans_answers(v2x_chain_t *c) {
     sqlite3 *db = c->w->db;
     trace_t t;
-    char plan[3][2048], ctl[2048];
-    static const char *const want[3] = {
+    char plan[N_READERS][2048], ctl[2048];
+    static const char *const want[N_READERS] = {
         "SEARCH utxo_set USING COVERING INDEX idx_utxo_owner_tok",
+        "SEARCH utxo_set USING INDEX idx_utxo_owner_amt",
+        "SEARCH utxo_set USING INDEX idx_utxo_owner_tok",
         "SEARCH utxo_set USING INDEX idx_utxo_owner_amt",
         "SEARCH utxo_set USING INDEX idx_utxo_owner_tok"
     };
-    char sql[3][1024];
+    char sql[N_READERS][1024];
 
     /* 600 coins of OWNER (300 per token), 50 of the decoy, and 10 non-CORE
      * coins of OWNER that no reader may count */
@@ -408,7 +430,7 @@ static int test_plans_answers(v2x_chain_t *c) {
           plant(db, DECOY, 601, 650, 1) == 0 &&
           plant(db, OWNER, 651, 660, 7) == 0, "I2: plant the coins");
 
-    for (int r = 0; r < 3; r++) {
+    for (int r = 0; r < N_READERS; r++) {
         CHECK(capture(c->w, r, &t) == 0,
               "I2: one real call ran exactly one owner statement");
         snprintf(sql[r], sizeof(sql[r]), "%s", t.sql);
@@ -434,10 +456,44 @@ static int test_plans_answers(v2x_chain_t *c) {
     CHECK(call_reader(c->w, R_LIST, &n) == 0 && n == 100 &&
           g_list[0].amount == 37 && g_list[99].amount <= g_list[0].amount,
           "I3: the listing keeps the 100 largest coins, largest first");
+    /* the "sp" listing: i % 3 == 0 coins are LOCKED (unlock 5000 >= SPEND_H
+     * 1000), so of OWNER's 300 native coins 200 are spendable; the page of
+     * 100 holds none of the locked ones, which the plain listing does */
+    int locked_in_plain = 0;
+    CHECK(call_reader(c->w, R_LIST, &n) == 0, "I3: the plain listing again");
+    for (int i = 0; i < n; i++)
+        if (g_list[i].unlock_block >= SPEND_H) locked_in_plain++;
+    CHECK(locked_in_plain > 0,
+          "I3: the plain listing's page holds locked coins (the control)");
+    CHECK(call_reader(c->w, R_SPEND, &n) == 0 && n == 100,
+          "I3: the spendable listing fills its page with 100 coins");
+    int locked_in_sp = 0;
+    for (int i = 0; i < n; i++)
+        if (g_list[i].unlock_block >= SPEND_H) locked_in_sp++;
+    CHECK(locked_in_sp == 0, "I3: the spendable listing holds no locked coin");
+    {
+        static nodus_witness_utxo_entry_t big[400];
+        int all = -1;
+        CHECK(nodus_witness_utxo_spendable_by_owner(c->w, OWNER, NULL,
+                                                    SPEND_H, big, 400,
+                                                    &all) == 0 && all == 400,
+              "I3: 400 spendable CORE coins of OWNER over both tokens");
+        CHECK(nodus_witness_utxo_spendable_by_owner(c->w, OWNER, TOKEN_T,
+                                                    SPEND_H, big, 400,
+                                                    &all) == 0 && all == 200,
+              "I3: 200 of them are TOKEN_T coins");
+        CHECK(nodus_witness_utxo_spendable_by_owner(c->w, OWNER, NULL,
+                                                    LOCKED + 1u, big, 400,
+                                                    &all) == 0 && all == 400 &&
+              nodus_witness_utxo_spendable_by_owner(c->w, OWNER, NULL, 0u,
+                                                    big, 400, &all) == -1,
+              "I3: at a height past the lock every coin is listed (400 cap); "
+              "spend height 0 is refused");
+    }
 
     /* control: without the indexes every reader sorts, same answers */
     CHECK(drop_both(db) == 0, "I2: drop both indexes (control)");
-    for (int r = 0; r < 3; r++) {
+    for (int r = 0; r < N_READERS; r++) {
         CHECK(plan_text(db, sql[r], ctl, sizeof(ctl)) == 0 &&
               strstr(ctl, "TEMP B-TREE") != NULL,
               "I2: control — without the indexes the statement sorts");

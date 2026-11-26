@@ -817,7 +817,10 @@ static int nsw_build_core(const uint8_t *pk, const uint8_t *sk,
     if (nsw_ruleset(g->gen, &rs, &pol) != 0) return -1;
 
     /* the planner sorts in place: plan over a copy, the request stays */
-    nodus_v2_coin_t coins[2 * NSW_MAX_COINS];
+    /* static, not on the C stack: 2 x NODUS_DNAC_MAX_UTXO_RESULTS coins are
+     * 160 KB since the cap became 1000. Exports never overlap (nsw_begin's
+     * g_busy), so one buffer serves every call. */
+    static nodus_v2_coin_t coins[2 * NSW_MAX_COINS];
     memcpy(coins, g_req_coins, sizeof(coins[0]) * (size_t)g_req_n);
     if (n_tok > 0)
         memcpy(coins + g_req_n, g_req_tok, sizeof(coins[0]) * (size_t)n_tok);
@@ -3194,8 +3197,14 @@ int nsw_list(void) {
      * enter the native table. Any failure = no list; never a fallback to the
      * unfiltered call. */
     static const uint8_t zero64[64] = {0};
-    int rc = nodus_client_dnac_utxo_token(&g_client, g_fp_hex, zero64,
-                                          NODUS_DNAC_MAX_UTXO_RESULTS, &res);
+    /* The spendable listing ("sp", nodus.h): a node of 2026-11-26 or later
+     * lists only coins unlocked at its tip, so a locked coin no longer
+     * takes a row of the page, and says whether the page was cut. Against
+     * an older node the lock check below still removes locked coins. */
+    bool list_trunc = false;
+    int rc = nodus_client_dnac_utxo_spendable(&g_client, g_fp_hex, zero64,
+                                              NODUS_DNAC_MAX_UTXO_RESULTS,
+                                              &res, &list_trunc);
     if (rc != 0) {
         nodus_client_free_utxo_result(&res);
         return nsw_end(nsw_fail_rc(rc, "Your coin list is unavailable right "
@@ -3220,7 +3229,7 @@ int nsw_list(void) {
         nsw_fmt_u64(e->amount, g_list.amount_dec[g_list.n]);
         g_list.n++;
     }
-    g_list.truncated = res.count >= (int)NODUS_DNAC_MAX_UTXO_RESULTS;
+    g_list.truncated = list_trunc ? 1 : 0;
     nodus_client_free_utxo_result(&res);
     if (bad) {
         memset(&g_list, 0, sizeof(g_list));
@@ -3236,8 +3245,10 @@ int nsw_list(void) {
         if (g_pin_state[p] != 1 || nsw_pin_raw(p, praw) != 0) continue;
         nodus_dnac_utxo_result_t tres;
         memset(&tres, 0, sizeof(tres));
-        int trc = nodus_client_dnac_utxo_token(&g_client, g_fp_hex, praw,
-                                               NODUS_DNAC_MAX_UTXO_RESULTS, &tres);
+        bool tlist_trunc = false;
+        int trc = nodus_client_dnac_utxo_spendable(&g_client, g_fp_hex, praw,
+                                                   NODUS_DNAC_MAX_UTXO_RESULTS,
+                                                   &tres, &tlist_trunc);
         if (trc != 0) {
             nodus_client_free_utxo_result(&tres);
             g_list_tok.rc[p] = trc;
@@ -3261,7 +3272,7 @@ int nsw_list(void) {
             nsw_fmt_hex(e->nullifier, 64, g_list_tok.nul_hex[at]);
             nsw_fmt_u64(e->amount, g_list_tok.amount_dec[at]);
         }
-        const int trunc = tres.count >= (int)NODUS_DNAC_MAX_UTXO_RESULTS;
+        const int trunc = tlist_trunc ? 1 : 0;
         nodus_client_free_utxo_result(&tres);
         if (tbad) {
             g_list_tok.n = first;

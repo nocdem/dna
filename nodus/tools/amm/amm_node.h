@@ -86,7 +86,9 @@ static inline uint64_t amm_now_ms(void) {
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
 }
 
-/** The node lists at most NODUS_DNAC_MAX_UTXO_RESULTS (100) coins. */
+/** The coins asked per listing (this table's size). The node caps a
+ * listing at NODUS_DNAC_MAX_UTXO_RESULTS (1000 since 2026-11-26, 100
+ * before); this one asks for 100. */
 #define AMM_COINS_MAX  100
 
 typedef struct {

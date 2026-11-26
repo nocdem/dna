@@ -6194,8 +6194,14 @@ static int cmd_v2_spend(const char *server_ip, uint16_t server_port,
         gas_price = fi.gas_price;
     }
 
-    int urc = nodus_client_dnac_utxo(&client, sender_fp,
-                                     NODUS_DNAC_MAX_UTXO_RESULTS, &utxos);
+    /* The spendable listing ("sp", nodus.h): a node of 2026-11-26 or later
+     * lists only coins unlocked at its tip, so locked coins take no row of
+     * the page; an older node answers the plain listing and the lock check
+     * below removes them (counted as locked). */
+    bool list_trunc = false;
+    int urc = nodus_client_dnac_utxo_spendable(&client, sender_fp, NULL,
+                                               NODUS_DNAC_MAX_UTXO_RESULTS,
+                                               &utxos, &list_trunc);
     if (urc != 0) {
         fprintf(stderr, "dnac_utxo query failed (rc=%d)\n", urc);
         goto done;
@@ -6215,12 +6221,12 @@ static int cmd_v2_spend(const char *server_ip, uint16_t server_port,
                 "would be wrong\n");
         goto done;
     }
-    if (utxos.count >= (int)NODUS_DNAC_MAX_UTXO_RESULTS)
-        fprintf(stderr, "warning: the coin listing is capped at %d rows and "
-                "came back full — a node >= 0.25.2 lists the largest coins "
-                "first (an older node in no order); smaller coins beyond the "
-                "cap are invisible to this selection\n",
-                (int)NODUS_DNAC_MAX_UTXO_RESULTS);
+    if (list_trunc)
+        fprintf(stderr, "warning: the coin listing was cut at %d row(s) — "
+                "the node lists the largest coins first (a node older than "
+                "0.25.2 in no order, one older than 2026-11-26 at most 100 "
+                "rows, locked coins included); smaller coins beyond the "
+                "page are invisible to this selection\n", utxos.count);
 
     /* ── the spendable coin set, in the deterministic selection order ── */
     coins = calloc((size_t)(utxos.count > 0 ? utxos.count : 1),

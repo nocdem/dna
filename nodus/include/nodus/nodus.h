@@ -1095,7 +1095,9 @@ int nodus_client_dnac_fee_info_ex(nodus_client_t *client,
  * Caller must free result_out->entries when done.
  *
  * @param owner        Owner fingerprint string
- * @param max_results  Maximum entries to return (capped at 100)
+ * @param max_results  Maximum entries to return (capped at
+ *                     NODUS_DNAC_MAX_UTXO_RESULTS, 1000 since 2026-11-26;
+ *                     a node older than that caps at 100)
  * @param result_out   UTXO query result
  * @return 0 on success, error code on failure
  */
@@ -1108,7 +1110,7 @@ int nodus_client_dnac_utxo(nodus_client_t *client,
  * nodus_client_dnac_utxo for ONE token (operator 2026-10-22, decision
  * 2026-10-22-testnet-test-tokens-faucet-dex.md answer 3): sends "tok"
  * (bstr 64) and the node lists only coins of that token, same order and
- * 100-coin cap. token_id is exactly 64 bytes; all-zero = native.
+ * cap. token_id is exactly 64 bytes; all-zero = native.
  *
  * A node that predates "tok" skips the unknown key and answers every
  * token; the reply is then REFUSED (freed, result empty) with
@@ -1129,6 +1131,33 @@ int nodus_client_dnac_utxo_token(nodus_client_t *client,
                                  const uint8_t token_id[64],
                                  int max_results,
                                  nodus_dnac_utxo_result_t *result_out);
+
+/**
+ * The coin listing a spend uses (operator 2026-11-26): sends "sp" true, and
+ * a node of 2026-11-26 or later lists only coins a spend in the next block
+ * may use (0 <= unlock_block <= the tip it reports), so a locked coin no
+ * longer takes a row of the capped page. token_id NULL = every token (the
+ * nodus_client_dnac_utxo request), else exactly 64 bytes with the
+ * nodus_client_dnac_utxo_token checks.
+ *
+ * `trunc_out` (required): such a node adds "trunc" (bool, more spendable
+ * coins exist than were listed) and it is copied. An older node skips "sp",
+ * answers the plain listing (locked coins included, at most 100 rows) and
+ * sends no "trunc": the reply is accepted and *trunc_out is set true when
+ * the reply holds 100 or more coins or reaches max_results — it may have
+ * been cut. The caller keeps its own lock check (unlock_block > the
+ * reported tip = not spendable): against an older node it is what removes
+ * the locked coins.
+ *
+ * @return as nodus_client_dnac_utxo_token (a reply whose "trunc" is not a
+ *         bool is NODUS_ERR_PROTOCOL_ERROR)
+ */
+int nodus_client_dnac_utxo_spendable(nodus_client_t *client,
+                                     const char *owner,
+                                     const uint8_t *token_id,
+                                     int max_results,
+                                     nodus_dnac_utxo_result_t *result_out,
+                                     bool *trunc_out);
 /* A vault member reading a multisig address's coins:
  * nodus_client_dnac_msig_utxo (beside dnac_addr_history below). */
 
@@ -2517,7 +2546,7 @@ void nodus_client_free_addr_history_result(nodus_dnac_addr_history_result_t *res
  *                 MAX_DESC_LEN (shared/dnac/msig_wire.h layout:
  *                 tag ‖ M ‖ N ‖ N × pubkey, address = SHA3-512(it))
  *   dnac_msig_utxo:          "max" uint 1..NODUS_DNAC_MAX_UTXO_RESULTS
- *                            (optional; absent = 100)
+ *                            (optional; absent = the cap, 1000 since 2026-11-26)
  *                            "nul" array of 1..NODUS_DNAC_MSIG_MAX_NULS
  *                            bstr, each exactly 64 bytes, STRICTLY
  *                            ascending (optional; the input check of
@@ -2607,7 +2636,7 @@ void nodus_client_free_addr_history_result(nodus_dnac_addr_history_result_t *res
  * @param owner_hex    exactly 128 lowercase hex (checked before sending)
  * @param msig         the address's descriptor, 1..NODUS_DNAC_MSIG_MAX_
  *                     DESC_LEN bytes
- * @param max_results  page size; <= 0 or > 100 → 100 (as dnac_utxo)
+ * @param max_results  page size; <= 0 or > NODUS_DNAC_MAX_UTXO_RESULTS → that cap (as dnac_utxo)
  * @param trunc_out    receives "trunc" (may be NULL)
  * @return 0 and `result_out` filled; the NODUS_ERR_* code the node
  *         answered; NODUS_CLIENT_ERR_METHOD_UNSUPPORTED for a node
@@ -2630,7 +2659,7 @@ int nodus_client_dnac_msig_utxo(nodus_client_t *client,
  * node lists only the vault's coins of that token (all-zero = native),
  * same order, page size and "trunc" (BUGS.md W-17: without it, a coin of
  * another token with a larger raw amount pushes the native coins out of
- * the 100-coin page). The reply is checked as nodus_client_dnac_utxo_token
+ * the capped page). The reply is checked as nodus_client_dnac_utxo_token
  * checks its own: a node that predates "tok" answers every token, and a
  * reply holding a coin of another token is REFUSED (freed, result empty)
  * with NODUS_CLIENT_ERR_TOKEN_FILTER_IGNORED.

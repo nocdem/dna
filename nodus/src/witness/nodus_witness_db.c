@@ -261,13 +261,15 @@ static int utxo_domain_col_present(sqlite3 *db) {
  * order and stops after LIMIT rows — no sort of every coin of the owner. */
 static int utxo_by_owner_impl(nodus_witness_t *w, const char *owner,
                               const uint8_t *token_id,
+                              const uint64_t *spend_height,
                               nodus_witness_utxo_entry_t *out,
                               int max_entries, int *count_out);
 
 int nodus_witness_utxo_by_owner(nodus_witness_t *w, const char *owner,
                                    nodus_witness_utxo_entry_t *out,
                                    int max_entries, int *count_out) {
-    return utxo_by_owner_impl(w, owner, NULL, out, max_entries, count_out);
+    return utxo_by_owner_impl(w, owner, NULL, NULL, out, max_entries,
+                              count_out);
 }
 
 /* The same listing restricted to ONE token (operator 2026-10-22, decision
@@ -280,12 +282,33 @@ int nodus_witness_utxo_by_owner_token(nodus_witness_t *w, const char *owner,
                                       nodus_witness_utxo_entry_t *out,
                                       int max_entries, int *count_out) {
     if (!token_id) return -1;
-    return utxo_by_owner_impl(w, owner, token_id, out, max_entries,
+    return utxo_by_owner_impl(w, owner, token_id, NULL, out, max_entries,
                               count_out);
+}
+
+/* The same listing keeping only coins a spend included at `spend_height`
+ * may use: 0 <= unlock_block < spend_height, the chain's lock rule
+ * (nodus_witness_rt_native.c: an input with unlock >= H is refused). The
+ * dnac_utxo "sp" request (operator 2026-11-26) asks for it, so a locked
+ * coin no longer takes one of the listing's capped rows. A negative stored
+ * unlock_block is never listed here (the other listings report it as
+ * locked forever). `token_id` NULL = every token, else exactly 64 bytes.
+ * Order, cap, domain filter and fail-closed checks are the shared body's.
+ * Node-local RPC answer only; no apply path calls it. */
+int nodus_witness_utxo_spendable_by_owner(nodus_witness_t *w,
+                                          const char *owner,
+                                          const uint8_t *token_id,
+                                          uint64_t spend_height,
+                                          nodus_witness_utxo_entry_t *out,
+                                          int max_entries, int *count_out) {
+    if (spend_height == 0 || spend_height > (uint64_t)INT64_MAX) return -1;
+    return utxo_by_owner_impl(w, owner, token_id, &spend_height, out,
+                              max_entries, count_out);
 }
 
 static int utxo_by_owner_impl(nodus_witness_t *w, const char *owner,
                               const uint8_t *token_id,
+                              const uint64_t *spend_height,
                               nodus_witness_utxo_entry_t *out,
                               int max_entries, int *count_out) {
     if (!w || !w->db || !owner || !out || !count_out || max_entries <= 0)
@@ -316,10 +339,11 @@ static int utxo_by_owner_impl(nodus_witness_t *w, const char *owner,
          * was guaranteed to reject (Rule D, nodus_witness_verify.c:730). */
         "SELECT nullifier, owner, amount, token_id, tx_hash, output_index, "
         "block_height, unlock_block "
-        "FROM utxo_set WHERE owner = ?%s%s "
+        "FROM utxo_set WHERE owner = ?%s%s%s "
         "ORDER BY amount DESC, nullifier ASC LIMIT ?",
         has_dom ? " AND domain_id = ?" : "",
-        token_id ? " AND token_id = ?" : "");
+        token_id ? " AND token_id = ?" : "",
+        spend_height ? " AND unlock_block >= 0 AND unlock_block < ?" : "");
     if (sn < 0 || (size_t)sn >= sizeof(sql)) return -1;
 
     sqlite3_stmt *stmt;
@@ -335,6 +359,8 @@ static int utxo_by_owner_impl(nodus_witness_t *w, const char *owner,
         brc = sqlite3_bind_int64(stmt, bi++, (sqlite3_int64)DNA_DOMAIN_CORE);
     if (brc == SQLITE_OK && token_id)
         brc = sqlite3_bind_blob(stmt, bi++, token_id, 64, SQLITE_STATIC);
+    if (brc == SQLITE_OK && spend_height)
+        brc = sqlite3_bind_int64(stmt, bi++, (sqlite3_int64)*spend_height);
     if (brc == SQLITE_OK)
         brc = sqlite3_bind_int(stmt, bi, max_entries);
     if (brc != SQLITE_OK) {

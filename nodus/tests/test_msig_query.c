@@ -27,7 +27,7 @@
  *                    with the SAME message (nothing says which step).
  *  t_bad_args        owner uppercase / 127 / 129 chars / not a string,
  *                    owner or msig repeated, msig empty / oversize / a
- *                    text string / missing, max 0 / 101 / not a uint, a
+ *                    text string / missing, max 0 / cap + 1 / not a uint, a
  *                    non-text key → PROTOCOL_ERROR — each with a member
  *                    session, so the refusal is the argument's.
  *  t_unauth          peer_id_set false → NOT_AUTHENTICATED even for a
@@ -72,8 +72,10 @@
  *                    owner's A coins only (another owner's A coin absent),
  *                    amount DESC / nullifier ASC, same 3-key shape; the
  *                    zero id = native only; an unheld token = an empty
- *                    success; "max" applies to the filtered list; 101 coins
- *                    of one token → the 100 largest; tok of 63 / 65 bytes,
+ *                    success; "max" applies to the filtered list; cap + 1
+ *                    coins of one token → the cap largest (the cap is
+ *                    NODUS_DNAC_MAX_UTXO_RESULTS, 1000 since 2026-11-26;
+ *                    coins planted with plant_coin_idx); tok of 63 / 65 bytes,
  *                    a text string, a uint, a repeated tok → PROTOCOL_ERROR;
  *                    a foreign owner / no session → NOT_AUTHENTICATED; the
  *                    client seam (nodus_client_dnac_utxo_token's check)
@@ -84,6 +86,18 @@
  *                    not driven separately (the fault path is the shared
  *                    nodus_witness_utxo_by_owner body, driven by
  *                    t_dnac_utxo_strict without tok).
+ *  t_dnac_utxo_sp    dnac_utxo "sp" true (2026-11-26): only coins with
+ *                    unlock_block <= the tip (a spend in tip + 1 may use
+ *                    them), four "r" keys with "trunc" last; max and tok
+ *                    apply to the filtered list; "trunc" true exactly when
+ *                    more unlocked coins exist; cap + 1 unlocked coins and
+ *                    50 larger locked ones → a full page of unlocked
+ *                    coins (the plain listing's page starts with the
+ *                    locked ones — the control); sp false = the plain
+ *                    three-key listing; sp as a uint or repeated →
+ *                    PROTOCOL_ERROR; the client's sp decoder accepts the
+ *                    plain reply an older node sends and derives "trunc"
+ *                    from the page (the requested max or 100).
  *  t_dnac_utxo_token_strict_tid  hand-built replies to the token call: a
  *                    repeated tid (B then A for an A request), a missing
  *                    tid (native request), a 63-byte tid and a text-string
@@ -115,11 +129,11 @@
  *                    array / together with "max" / repeated →
  *                    PROTOCOL_ERROR, 15 entries accepted; a non-member →
  *                    NOT_AUTHENTICATED; a store fault → INTERNAL_ERROR.
- *  t_nul_beyond_page 101 vault coins: the page (100, amount DESC) is
- *                    truncated and lacks the smallest coin; "nul" naming
- *                    that coin answers it — the 100-coin cap no longer
- *                    hides an input.
- *  t_msig_utxo_token dnac_msig_utxo "tok" (BUGS.md W-17): 101 token coins
+ *  t_nul_beyond_page cap + 1 vault coins: the page (the cap, amount DESC)
+ *                    is truncated and lacks the smallest coin; "nul"
+ *                    naming that coin answers it — the capped page no
+ *                    longer hides an input.
+ *  t_msig_utxo_token dnac_msig_utxo "tok" (BUGS.md W-17): cap + 1 token coins
  *                    larger than the vault's two native coins fill the
  *                    unfiltered page (truncated, no native coin in it);
  *                    tok zero = both native coins, not truncated, and
@@ -211,6 +225,10 @@ int nodus_client_test_parse_msig_utxo_token(const uint8_t *raw,
 int nodus_client_test_parse_utxo_token(const uint8_t *raw, size_t raw_len,
                                        const uint8_t token_id[64],
                                        nodus_dnac_utxo_result_t *out);
+int nodus_client_test_parse_utxo_sp(const uint8_t *raw, size_t raw_len,
+                                    const uint8_t *token_id, int max_results,
+                                    nodus_dnac_utxo_result_t *out,
+                                    bool *trunc_out);
 int nodus_client_test_parse_msig_utxo_nuls(const uint8_t *raw,
                                            size_t raw_len,
                                            const uint8_t (*nuls)[64],
@@ -372,6 +390,54 @@ static void plant_coin_tok(fx_t *f, const char *owner, uint8_t nf_byte,
     sqlite3_finalize(st);
 }
 
+/* Plant coin number `idx` (0..65535) of `owner` in CORE: nullifier
+ * 0x80 + (idx >> 8), idx & 0xff, then 62 bytes 0x55 — never equal to a
+ * plant_coin_tok nullifier (64 equal bytes) — token `tok_byte` repeated,
+ * unlock_block `unlock` (0 = spendable at any tip). For pages larger than
+ * the 256 distinct one-byte nullifiers allow. */
+static void plant_coin_idx(fx_t *f, const char *owner, unsigned idx,
+                           uint64_t amount, uint8_t tok_byte,
+                           uint64_t unlock)
+{
+    sqlite3_stmt *ti = NULL;
+    bool has_dom = false;
+    CHECK(sqlite3_prepare_v2(f->w->db, "PRAGMA table_info(utxo_set)", -1,
+                             &ti, NULL) == SQLITE_OK, "table_info");
+    while (sqlite3_step(ti) == SQLITE_ROW) {
+        const unsigned char *nm = sqlite3_column_text(ti, 1);
+        if (nm && strcmp((const char *)nm, "domain_id") == 0)
+            has_dom = true;
+    }
+    sqlite3_finalize(ti);
+
+    sqlite3_stmt *st = NULL;
+    CHECK(sqlite3_prepare_v2(f->w->db, has_dom
+              ? "INSERT INTO utxo_set (nullifier, owner, amount, token_id, "
+                "tx_hash, output_index, block_height, created_at, "
+                "unlock_block, domain_id) "
+                "VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, 0, ?6, ?7)"
+              : "INSERT INTO utxo_set (nullifier, owner, amount, token_id, "
+                "tx_hash, output_index, block_height, created_at, "
+                "unlock_block) VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, 0, ?6)",
+              -1, &st, NULL) == SQLITE_OK, "prepare indexed coin insert");
+    uint8_t nf[64], tok[64], txh[64];
+    memset(nf, 0x55, sizeof(nf));
+    nf[0] = (uint8_t)(0x80u + ((idx >> 8) & 0x7fu));
+    nf[1] = (uint8_t)(idx & 0xffu);
+    memset(tok, tok_byte, sizeof(tok));
+    memcpy(txh, nf, sizeof(txh));
+    txh[2] ^= 0x5a;
+    sqlite3_bind_blob(st, 1, nf, 64, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, owner, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)amount);
+    sqlite3_bind_blob(st, 4, tok, 64, SQLITE_TRANSIENT);
+    sqlite3_bind_blob(st, 5, txh, 64, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 6, (sqlite3_int64)unlock);
+    if (has_dom) sqlite3_bind_int64(st, 7, (sqlite3_int64)DNA_DOMAIN_CORE);
+    CHECK(sqlite3_step(st) == SQLITE_DONE, "indexed coin planted");
+    sqlite3_finalize(st);
+}
+
 /* Plant one native CORE coin of `owner` (128 hex). */
 static void plant_coin(fx_t *f, const char *owner, uint8_t nf_byte,
                        uint64_t amount)
@@ -381,7 +447,7 @@ static void plant_coin(fx_t *f, const char *owner, uint8_t nf_byte,
 
 /* ── requests ───────────────────────────────────────────────────────── */
 
-typedef enum { A_TSTR, A_BSTR, A_UINT, A_UINTKEY } akind_t;
+typedef enum { A_TSTR, A_BSTR, A_UINT, A_UINTKEY, A_BOOL } akind_t;
 typedef struct {
     const char *key;      /* A_UINTKEY: ignored, the key is uint 7 */
     akind_t     kind;
@@ -413,6 +479,7 @@ static size_t build_req(const char *method, const arg_t *args, size_t n,
             case A_BSTR:    cbor_encode_bstr(&enc, args[i].p, args[i].len); break;
             case A_UINT:
             case A_UINTKEY: cbor_encode_uint(&enc, args[i].u); break;
+            case A_BOOL:    cbor_encode_bool(&enc, args[i].u != 0); break;
             }
         }
     }
@@ -424,6 +491,7 @@ static size_t build_req(const char *method, const arg_t *args, size_t n,
 #define ARG_T(k, s, l)  { (k), A_TSTR, (s), (l), 0 }
 #define ARG_B(k, b, l)  { (k), A_BSTR, (b), (l), 0 }
 #define ARG_U(k, v)     { (k), A_UINT, NULL, 0, (v) }
+#define ARG_BOOL(k, v)  { (k), A_BOOL, NULL, 0, (v) }
 
 /* ── replies ────────────────────────────────────────────────────────── */
 
@@ -449,10 +517,20 @@ static reply_t *call(fx_t *f, const char *method, size_t req_len)
     nodus_frame_t fr;
 
     nodus_witness_handle_dnac(f->w, f->conn, g_req, req_len, method, 77);
+    /* A reply larger than the socketpair's buffer (a page of 1000 coins is
+     * about 460 KB) stays partly in the connection's write buffer: there
+     * is no event loop here, so this loop writes the rest out itself, as
+     * the server's write handler would, while it reads. */
     for (;;) {
         ssize_t n = read(f->sv[1], g_rx + have, sizeof(g_rx) - have);
         if (n > 0) { have += (size_t)n; continue; }
         if (n < 0 && errno == EINTR) continue;
+        if (f->conn->wpos < f->conn->wlen) {     /* EAGAIN with output left */
+            ssize_t w = write(f->conn->fd, f->conn->wbuf + f->conn->wpos,
+                              f->conn->wlen - f->conn->wpos);
+            if (w > 0) { f->conn->wpos += (size_t)w; continue; }
+            if (w < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        }
         break;                                 /* EAGAIN: all read */
     }
     CHECK(have > 0, "the node answered");
@@ -588,7 +666,7 @@ static void t_trunc(void)
 
     r = msig_utxo(&f, d.owner, &d, false, 0);
     CHECK(nodus_client_test_parse_msig_utxo(r->payload, r->len, &r5, &t) == 0
-          && r5.count == 5 && !t, "no max = 100: all 5, not truncated");
+          && r5.count == 5 && !t, "no max = the cap: all 5, not truncated");
     nodus_client_free_utxo_result(&r5);
     fx_close(&f);
 }
@@ -666,8 +744,9 @@ static void t_bad_args(void)
     /* max out of bounds */
     expect_err(msig_utxo(&f, d.owner, &d, true, 0), NODUS_ERR_PROTOCOL_ERROR,
                "max 0");
-    expect_err(msig_utxo(&f, d.owner, &d, true, 101), NODUS_ERR_PROTOCOL_ERROR,
-               "max 101");
+    expect_err(msig_utxo(&f, d.owner, &d, true,
+                         NODUS_DNAC_MAX_UTXO_RESULTS + 1u),
+               NODUS_ERR_PROTOCOL_ERROR, "max above the cap");
 
     {   /* owner repeated (both copies valid) */
         arg_t a[3] = { ARG_T("owner", d.owner, 128),
@@ -1396,15 +1475,15 @@ static void t_nul(void)
     fx_close(&f);
 }
 
-/* the 100-coin page no longer hides an input: 101 coins, the named one
+/* the capped page no longer hides an input: cap + 1 coins, the named one
  * the SMALLEST (outside the amount-DESC page) */
 static void t_nul_beyond_page(void)
 {
     fx_t f; desc_t d;
     fx_open(&f, "nulpage");
     desc_make(&d, K012, 3);
-    for (int c = 0; c < 100; c++)
-        plant_coin(&f, d.owner, (uint8_t)(0x80 + c), 1000u + (uint64_t)c);
+    for (unsigned c = 0; c < NODUS_DNAC_MAX_UTXO_RESULTS; c++)
+        plant_coin_idx(&f, d.owner, c, 1000u + (uint64_t)c, 0, 0);
     plant_coin(&f, d.owner, 0x20, 1);                   /* the smallest   */
     fx_session(&f, true, 0);
 
@@ -1413,7 +1492,8 @@ static void t_nul_beyond_page(void)
     reply_t *r = msig_utxo(&f, d.owner, &d, false, 0);
     CHECK(nodus_client_test_parse_msig_utxo(r->payload, r->len, &res,
                                             &trunc) == 0 &&
-          res.count == 100 && trunc, "the page: 100 of 101, truncated");
+          res.count == NODUS_DNAC_MAX_UTXO_RESULTS && trunc,
+          "the page: cap of cap + 1, truncated");
     bool seen = false;
     for (int i = 0; i < res.count; i++)
         if (res.entries[i].nullifier[0] == 0x20) seen = true;
@@ -1570,18 +1650,182 @@ static void t_dnac_utxo_token(void)
                "tok without a session is refused");
     fx_close(&f);
 
-    /* the cap: 101 coins of one token → the 100 largest */
+    /* the cap: cap + 1 coins of one token → the cap largest */
     fx_open(&f, "utxotokcap");
     fx_session(&f, true, 2);
     memcpy(raw, f.conn->peer_id.bytes, 64);
     hex64(raw, me);
-    for (int c = 1; c <= 101; c++)
-        plant_coin_tok(&f, me, (uint8_t)c, (uint64_t)c, 0xA1);
+    for (unsigned c = 1; c <= NODUS_DNAC_MAX_UTXO_RESULTS + 1u; c++)
+        plant_coin_idx(&f, me, c, (uint64_t)c, 0xA1, 0);
     r = utxo_tok(&f, me, tokA, 64, false, 0);
     CHECK(nodus_client_test_parse_utxo_token(r->payload, r->len, tokA, &res)
           == 0 && res.count == NODUS_DNAC_MAX_UTXO_RESULTS &&
-          res.entries[0].amount == 101 && res.entries[99].amount == 2,
-          "tok: capped at 100, the largest coins kept");
+          res.entries[0].amount == NODUS_DNAC_MAX_UTXO_RESULTS + 1u &&
+          res.entries[NODUS_DNAC_MAX_UTXO_RESULTS - 1].amount == 2,
+          "tok: capped at the cap, the largest coins kept");
+    nodus_client_free_utxo_result(&res);
+    fx_close(&f);
+}
+
+/* dnac_utxo with "sp" (bool `sp`), optional "max" and "tok" */
+static reply_t *utxo_sp(fx_t *f, const char *owner, const void *tok,
+                        bool with_max, uint64_t max, bool sp)
+{
+    arg_t a[4];
+    size_t n = 0;
+    a[n++] = (arg_t)ARG_T("owner", owner, 128);
+    if (with_max) a[n++] = (arg_t)ARG_U("max", max);
+    if (tok) a[n++] = (arg_t)ARG_B("tok", tok, 64);
+    a[n++] = (arg_t)ARG_BOOL("sp", sp ? 1u : 0u);
+    return call(f, "dnac_utxo", build_req("dnac_utxo", a, n, false));
+}
+
+/* dnac_utxo "sp" (operator 2026-11-26): only coins a spend in block tip + 1
+ * may use, plus "trunc"; the client's sp decoder over that reply and over
+ * the plain reply an older node sends. */
+static void t_dnac_utxo_sp(void)
+{
+    fx_t f;
+    char me[129];
+    uint8_t raw[64], tokA[64];
+    nodus_dnac_utxo_result_t res;
+    bool trunc = true;
+    reply_t *r;
+
+    /* the operator's number (2026-11-26, "3 icin her ikisi de"): the cap is
+     * 1000 — pinned here, since every other cap case is derived from it;
+     * the node's own DNAC_MAX_UTXO_RESULTS is held equal by a
+     * _Static_assert in nodus_witness_handlers.c */
+    CHECK(NODUS_DNAC_MAX_UTXO_RESULTS == 1000, "the coin-list cap is 1000");
+
+    fx_open(&f, "utxosp");
+    fx_session(&f, true, 2);
+    memcpy(raw, f.conn->peer_id.bytes, 64);
+    hex64(raw, me);
+    memset(tokA, 0xA1, 64);
+    uint64_t tip = 0;
+    CHECK(nodus_witness_block_height_checked(f.w, &tip) == 0,
+          "sp: the fixture's tip reads");
+
+    /* native: amounts 10..14 unlocked at the tip (unlock = tip: a spend in
+     * tip + 1 may use it), 20..22 locked (unlock = tip + 1: refused there);
+     * token A: 30 unlocked, 40 locked */
+    for (unsigned c = 0; c < 5; c++)
+        plant_coin_idx(&f, me, c, 10u + c, 0, tip);
+    for (unsigned c = 5; c < 8; c++)
+        plant_coin_idx(&f, me, c, 15u + c, 0, tip + 1u);
+    plant_coin_idx(&f, me, 8, 30, 0xA1, 0);
+    plant_coin_idx(&f, me, 9, 40, 0xA1, tip + 1u);
+
+    r = utxo_sp(&f, me, NULL, false, 0, true);
+    CHECK(r->type == 'r' && strcmp(r->q, "dnac_utxo") == 0 &&
+          r->rkeys == 4 && r->has_trunc && strcmp(r->last_rkey, "trunc") == 0,
+          "sp: four keys, \"trunc\" last");
+    CHECK(nodus_client_test_parse_utxo_sp(r->payload, r->len, NULL,
+                                          NODUS_DNAC_MAX_UTXO_RESULTS, &res,
+                                          &trunc) == 0 &&
+          res.count == 6 && !trunc && res.block_height == tip &&
+          res.entries[0].amount == 30 && res.entries[1].amount == 14 &&
+          res.entries[5].amount == 10,
+          "sp: the six unlocked coins (both tokens), largest first, "
+          "not truncated");
+    for (int i = 0; i < res.count; i++)
+        CHECK(res.entries[i].unlock_block <= tip,
+              "sp: no listed coin is locked at the reported tip");
+    nodus_client_free_utxo_result(&res);
+
+    r = utxo_sp(&f, me, NULL, true, 4, true);
+    CHECK(nodus_client_test_parse_utxo_sp(r->payload, r->len, NULL, 4, &res,
+                                          &trunc) == 0 &&
+          res.count == 4 && trunc && res.entries[3].amount == 12,
+          "sp, max 4: the four largest unlocked coins, truncated");
+    nodus_client_free_utxo_result(&res);
+    r = utxo_sp(&f, me, NULL, true, 6, true);
+    CHECK(nodus_client_test_parse_utxo_sp(r->payload, r->len, NULL, 6, &res,
+                                          &trunc) == 0 &&
+          res.count == 6 && !trunc,
+          "sp, max 6 = every unlocked coin: not truncated");
+    nodus_client_free_utxo_result(&res);
+
+    static const uint8_t zero64[64] = {0};
+    r = utxo_sp(&f, me, tokA, false, 0, true);
+    CHECK(nodus_client_test_parse_utxo_sp(r->payload, r->len, tokA,
+                                          NODUS_DNAC_MAX_UTXO_RESULTS, &res,
+                                          &trunc) == 0 &&
+          res.count == 1 && res.entries[0].amount == 30 && !trunc,
+          "sp + tok A: the one unlocked A coin");
+    nodus_client_free_utxo_result(&res);
+    r = utxo_sp(&f, me, zero64, false, 0, true);
+    CHECK(nodus_client_test_parse_utxo_sp(r->payload, r->len, zero64,
+                                          NODUS_DNAC_MAX_UTXO_RESULTS, &res,
+                                          &trunc) == 0 &&
+          res.count == 5 && res.entries[0].amount == 14,
+          "sp + tok zero: the five unlocked native coins");
+    nodus_client_free_utxo_result(&res);
+
+    /* sp false and no sp: the plain listing, locked coins included */
+    r = utxo_sp(&f, me, NULL, false, 0, false);
+    CHECK(r->type == 'r' && r->rkeys == 3 && !r->has_trunc,
+          "sp false: the plain three-key answer");
+    CHECK(nodus_client_test_parse_utxo(r->payload, r->len, &res) == 0 &&
+          res.count == 10, "sp false: all ten coins, locked ones included");
+    nodus_client_free_utxo_result(&res);
+
+    /* the sp decoder over a plain reply (what a node that skips "sp"
+     * sends): accepted, trunc derived from the page */
+    r = utxo_tok(&f, me, NULL, 0, false, 0);
+    CHECK(nodus_client_test_parse_utxo_sp(r->payload, r->len, NULL,
+                                          NODUS_DNAC_MAX_UTXO_RESULTS, &res,
+                                          &trunc) == 0 &&
+          res.count == 10 && !trunc,
+          "client: an old node's plain reply below its 100 cap: accepted, "
+          "not truncated");
+    nodus_client_free_utxo_result(&res);
+    CHECK(nodus_client_test_parse_utxo_sp(r->payload, r->len, NULL, 10, &res,
+                                          &trunc) == 0 && trunc,
+          "client: a plain reply that fills the requested page may be cut");
+    nodus_client_free_utxo_result(&res);
+
+    /* "sp" malformed */
+    {
+        arg_t a[2] = { ARG_T("owner", me, 128), ARG_U("sp", 1) };
+        expect_err(call(&f, "dnac_utxo", build_req("dnac_utxo", a, 2, false)),
+                   NODUS_ERR_PROTOCOL_ERROR, "sp as a uint is refused");
+        arg_t b[3] = { ARG_T("owner", me, 128), ARG_BOOL("sp", 1),
+                       ARG_BOOL("sp", 1) };
+        expect_err(call(&f, "dnac_utxo", build_req("dnac_utxo", b, 3, false)),
+                   NODUS_ERR_PROTOCOL_ERROR, "a repeated sp is refused");
+    }
+
+    /* the cap applies after the lock filter: cap + 1 unlocked coins and
+     * 50 larger locked ones → a full page of unlocked coins, truncated */
+    fx_close(&f);
+    fx_open(&f, "utxospcap");
+    fx_session(&f, true, 2);
+    memcpy(raw, f.conn->peer_id.bytes, 64);
+    hex64(raw, me);
+    CHECK(nodus_witness_block_height_checked(f.w, &tip) == 0,
+          "sp cap: the tip reads");
+    for (unsigned c = 0; c < 50; c++)
+        plant_coin_idx(&f, me, c, 1000000u + c, 0, tip + 7u);
+    for (unsigned c = 50; c < 51u + NODUS_DNAC_MAX_UTXO_RESULTS; c++)
+        plant_coin_idx(&f, me, c, 1u + c, 0, 0);
+    r = utxo_sp(&f, me, NULL, false, 0, true);
+    CHECK(nodus_client_test_parse_utxo_sp(r->payload, r->len, NULL,
+                                          NODUS_DNAC_MAX_UTXO_RESULTS, &res,
+                                          &trunc) == 0 &&
+          res.count == NODUS_DNAC_MAX_UTXO_RESULTS && trunc &&
+          res.entries[0].unlock_block == 0 &&
+          res.entries[0].amount == 51u + NODUS_DNAC_MAX_UTXO_RESULTS,
+          "sp cap: the page is the cap largest UNLOCKED coins, truncated; "
+          "the larger locked coins take no row");
+    nodus_client_free_utxo_result(&res);
+    r = utxo_tok(&f, me, NULL, 0, false, 0);
+    CHECK(nodus_client_test_parse_utxo(r->payload, r->len, &res) == 0 &&
+          res.count == NODUS_DNAC_MAX_UTXO_RESULTS &&
+          res.entries[0].unlock_block == tip + 7u,
+          "sp cap (control): the plain listing's page starts with the "
+          "locked coins");
     nodus_client_free_utxo_result(&res);
     fx_close(&f);
 }
@@ -1926,12 +2170,13 @@ static void t_msig_utxo_token(void)
 
     plant_coin(&f, d.owner, 0xF1, 300);           /* native */
     plant_coin(&f, d.owner, 0xF2, 200);           /* native */
-    for (int c = 1; c <= 101; c++)                /* token A, all larger */
-        plant_coin_tok(&f, d.owner, (uint8_t)c, 1000u + (uint64_t)c, 0xA1);
+    for (unsigned c = 1; c <= NODUS_DNAC_MAX_UTXO_RESULTS + 1u; c++)
+        plant_coin_idx(&f, d.owner, c, 1000u + (uint64_t)c, 0xA1, 0);
+                                                  /* token A, all larger */
     plant_coin(&f, other, 0xF3, 999999);          /* another owner's */
     fx_session(&f, true, 1);
 
-    /* no tok: the unchanged page — 100 token coins, truncated, the
+    /* no tok: the unchanged page — a full page of token coins, truncated, the
      * native coins pushed out of it (the W-17 defect on the old call) */
     r = msig_utxo_tok(&f, d.owner, &d, NULL, 0, true, false, 0);
     CHECK(r->type == 'r' && r->rkeys == 4 && r->has_trunc,
@@ -1979,7 +2224,8 @@ static void t_msig_utxo_token(void)
     CHECK(nodus_client_test_parse_msig_utxo_token(r->payload, r->len, tokA,
                                                   &res, &trunc) == 0 &&
           res.count == 2 && trunc &&
-          res.entries[0].amount == 1101 && res.entries[1].amount == 1100,
+          res.entries[0].amount == 1000u + NODUS_DNAC_MAX_UTXO_RESULTS + 1u &&
+          res.entries[1].amount == 1000u + NODUS_DNAC_MAX_UTXO_RESULTS,
           "tok A, max 2: the two largest A coins, truncated");
     nodus_client_free_utxo_result(&res);
     r = msig_utxo_tok(&f, d.owner, &d, tok0, 64, true, true, 1);
@@ -2051,6 +2297,7 @@ int main(void)
     t_dnac_utxo_same();
     t_dnac_utxo_strict();
     t_dnac_utxo_token();
+    t_dnac_utxo_sp();
     t_dnac_utxo_token_strict_tid();
     t_error_mapping();
     t_nul();

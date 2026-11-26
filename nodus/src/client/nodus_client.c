@@ -3551,6 +3551,10 @@ int nodus_dnac_fee_info_decode_ex(const uint8_t *raw, size_t raw_len,
 static int dnac_utxo_parse(const uint8_t *raw, size_t raw_len,
                            nodus_dnac_utxo_result_t *result_out,
                            bool *trunc_out, uint64_t *nul_out);
+static int dnac_utxo_parse_ex(const uint8_t *raw, size_t raw_len,
+                              nodus_dnac_utxo_result_t *result_out,
+                              bool *trunc_out, uint64_t *nul_out,
+                              bool *trunc_seen);
 
 /* After a token-filtered dnac_utxo reply is decoded: refuse it, and free
  * it, if any coin is of another token. A node that predates "tok" skips
@@ -3570,13 +3574,27 @@ static int dnac_utxo_token_only(nodus_dnac_utxo_result_t *r,
 
 static int dnac_utxo_request(nodus_client_t *client, const char *owner,
                              const uint8_t *token_id, int max_results,
-                             nodus_dnac_utxo_result_t *result_out);
+                             nodus_dnac_utxo_result_t *result_out,
+                             bool *sp_trunc_out);
 
 int nodus_client_dnac_utxo(nodus_client_t *client,
                              const char *owner,
                              int max_results,
                              nodus_dnac_utxo_result_t *result_out) {
-    return dnac_utxo_request(client, owner, NULL, max_results, result_out);
+    return dnac_utxo_request(client, owner, NULL, max_results, result_out,
+                             NULL);
+}
+
+int nodus_client_dnac_utxo_spendable(nodus_client_t *client,
+                                     const char *owner,
+                                     const uint8_t *token_id,
+                                     int max_results,
+                                     nodus_dnac_utxo_result_t *result_out,
+                                     bool *trunc_out) {
+    if (!trunc_out) return -1;
+    *trunc_out = false;
+    return dnac_utxo_request(client, owner, token_id, max_results,
+                             result_out, trunc_out);
 }
 
 int nodus_client_dnac_utxo_token(nodus_client_t *client,
@@ -3586,14 +3604,26 @@ int nodus_client_dnac_utxo_token(nodus_client_t *client,
                                  nodus_dnac_utxo_result_t *result_out) {
     if (!token_id) return -1;
     return dnac_utxo_request(client, owner, token_id, max_results,
-                             result_out);
+                             result_out, NULL);
+}
+
+/* The reply of an "sp" request: "trunc" as sent, or — from a node that
+ * predates "sp" and sent none — true when the list may have been cut: it
+ * reached the request's page, or that node's own 100-row cap. */
+static bool dnac_utxo_sp_trunc(bool seen, bool trunc, int count,
+                               int max_results) {
+    if (seen) return trunc;
+    return count >= max_results || count >= 100;
 }
 
 /* token_id NULL = the plain dnac_utxo request (bytes unchanged); non-NULL
- * adds "tok" (bstr 64) and checks the reply is of that token only. */
+ * adds "tok" (bstr 64) and checks the reply is of that token only.
+ * sp_trunc_out non-NULL adds "sp" true (nodus_client_dnac_utxo_spendable)
+ * and receives the reply's truncation. */
 static int dnac_utxo_request(nodus_client_t *client, const char *owner,
                              const uint8_t *token_id, int max_results,
-                             nodus_dnac_utxo_result_t *result_out) {
+                             nodus_dnac_utxo_result_t *result_out,
+                             bool *sp_trunc_out) {
     if (!nodus_client_is_ready(client) || !owner || !result_out) {
         QGP_LOG_ERROR(LOG_TAG, "dnac_utxo: precondition fail: ready=%d owner=%p result=%p",
                 client ? nodus_client_is_ready(client) : 0, (void*)owner, (void*)result_out);
@@ -3617,7 +3647,8 @@ static int dnac_utxo_request(nodus_client_t *client, const char *owner,
     nodus_pending_t *req = alloc_pending(client, txn);
     if (!req) { free(buf); return -1; }
 
-    enc_dnac_query(&enc, txn, client->token, "dnac_utxo", token_id ? 3 : 2);
+    enc_dnac_query(&enc, txn, client->token, "dnac_utxo",
+                   2u + (token_id ? 1u : 0u) + (sp_trunc_out ? 1u : 0u));
 
     cbor_encode_cstr(&enc, "owner");
     cbor_encode_cstr(&enc, owner);
@@ -3626,6 +3657,10 @@ static int dnac_utxo_request(nodus_client_t *client, const char *owner,
     if (token_id) {
         cbor_encode_cstr(&enc, "tok");
         cbor_encode_bstr(&enc, token_id, 64);
+    }
+    if (sp_trunc_out) {
+        cbor_encode_cstr(&enc, "sp");
+        cbor_encode_bool(&enc, true);
     }
 
     size_t len = cbor_encoder_len(&enc);
@@ -3645,11 +3680,18 @@ static int dnac_utxo_request(nodus_client_t *client, const char *owner,
 
     QGP_LOG_DEBUG(LOG_TAG, "dnac_utxo: got response raw_len=%zu", req->raw_response_len);
 
-    int prc = dnac_utxo_parse(req->raw_response, req->raw_response_len,
-                              result_out, NULL, NULL);
+    bool trunc = false, seen = false;
+    int prc = sp_trunc_out
+        ? dnac_utxo_parse_ex(req->raw_response, req->raw_response_len,
+                             result_out, &trunc, NULL, &seen)
+        : dnac_utxo_parse(req->raw_response, req->raw_response_len,
+                          result_out, NULL, NULL);
     free_pending(client, req);
     if (prc == 0 && token_id)
         prc = dnac_utxo_token_only(result_out, token_id);
+    if (prc == 0 && sp_trunc_out)
+        *sp_trunc_out = dnac_utxo_sp_trunc(seen, trunc, result_out->count,
+                                           max_results);
     return prc;
 }
 
@@ -3736,10 +3778,23 @@ static bool utxo_strict_want(cbor_decoder_t *dec, cbor_item_type_t type,
 static int dnac_utxo_parse(const uint8_t *raw, size_t raw_len,
                            nodus_dnac_utxo_result_t *result_out,
                            bool *trunc_out, uint64_t *nul_out) {
+    return dnac_utxo_parse_ex(raw, raw_len, result_out, trunc_out, nul_out,
+                              NULL);
+}
+
+/* `trunc_seen` NULL = dnac_utxo_parse. Non-NULL (the "sp" listing, needs
+ * trunc_out): "trunc" is OPTIONAL — an older node does not send it — and
+ * *trunc_seen says whether it was there; present, it must be a bool. */
+static int dnac_utxo_parse_ex(const uint8_t *raw, size_t raw_len,
+                              nodus_dnac_utxo_result_t *result_out,
+                              bool *trunc_out, uint64_t *nul_out,
+                              bool *trunc_seen) {
     cbor_decoder_t dec;
     size_t mc;
     bool have_trunc = false, have_nul = false;
     if (nul_out && !trunc_out) return NODUS_ERR_PROTOCOL_ERROR;
+    if (trunc_seen && (!trunc_out || nul_out)) return NODUS_ERR_PROTOCOL_ERROR;
+    if (trunc_seen) *trunc_seen = false;
     if (find_response_map(raw, raw_len, &dec, &mc) != 0) {
         QGP_LOG_ERROR(LOG_TAG, "dnac_utxo: find_response_map failed");
         return NODUS_ERR_PROTOCOL_ERROR;
@@ -4012,7 +4067,9 @@ static int dnac_utxo_parse(const uint8_t *raw, size_t raw_len,
         return NODUS_ERR_PROTOCOL_ERROR;
     }
 
-    if (trunc_out && (!have_trunc || dec.error)) {
+    if (trunc_seen) {
+        *trunc_seen = have_trunc;
+    } else if (trunc_out && (!have_trunc || dec.error)) {
         QGP_LOG_WARN(LOG_TAG, "dnac_msig_utxo: reply without a valid "
                      "\"trunc\" — refused");
         nodus_client_free_utxo_result(result_out);
@@ -7863,6 +7920,29 @@ int nodus_client_test_parse_utxo(const uint8_t *raw, size_t raw_len,
                                  nodus_dnac_utxo_result_t *out) {
     memset(out, 0, sizeof(*out));
     return dnac_utxo_parse(raw, raw_len, out, NULL, NULL);
+}
+
+/* tests/test_msig_query.c — the "sp" reply path of
+ * nodus_client_dnac_utxo_spendable over raw reply bytes: the decode with
+ * "trunc" optional, the token-only check (token_id non-NULL) and the
+ * truncation rule, for a request with page `max_results`. */
+int nodus_client_test_parse_utxo_sp(const uint8_t *raw, size_t raw_len,
+                                    const uint8_t *token_id, int max_results,
+                                    nodus_dnac_utxo_result_t *out,
+                                    bool *trunc_out);
+
+int nodus_client_test_parse_utxo_sp(const uint8_t *raw, size_t raw_len,
+                                    const uint8_t *token_id, int max_results,
+                                    nodus_dnac_utxo_result_t *out,
+                                    bool *trunc_out) {
+    bool trunc = false, seen = false;
+    memset(out, 0, sizeof(*out));
+    *trunc_out = false;
+    int rc = dnac_utxo_parse_ex(raw, raw_len, out, &trunc, NULL, &seen);
+    if (rc == 0 && token_id) rc = dnac_utxo_token_only(out, token_id);
+    if (rc == 0)
+        *trunc_out = dnac_utxo_sp_trunc(seen, trunc, out->count, max_results);
+    return rc;
 }
 
 /* tests/test_msig_query.c — the dnac_msig_utxo reply decode (the

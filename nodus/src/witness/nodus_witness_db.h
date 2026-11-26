@@ -126,6 +126,17 @@ int  nodus_witness_utxo_by_owner_token(nodus_witness_t *w, const char *owner,
                                        nodus_witness_utxo_entry_t *out,
                                        int max_entries, int *count_out);
 
+/* The listing keeping only coins a spend at `spend_height` may use:
+ * 0 <= unlock_block < spend_height (the chain's input lock rule). `token_id`
+ * NULL = every token, else 64 bytes. Same order, cap, domain filter and
+ * fail-closed read. spend_height 0 or above INT64_MAX = -1. 0 / -1. */
+int  nodus_witness_utxo_spendable_by_owner(nodus_witness_t *w,
+                                           const char *owner,
+                                           const uint8_t *token_id,
+                                           uint64_t spend_height,
+                                           nodus_witness_utxo_entry_t *out,
+                                           int max_entries, int *count_out);
+
 /* scan-v3 (decision docs/plans/decisions/2026-09-28-scan-v3-query.md,
  * item 3a) — one owner's TRANSPARENT balance, per token. */
 typedef struct {
