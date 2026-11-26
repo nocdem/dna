@@ -17,10 +17,12 @@
 #
 # WHAT THIS CHECKS NOW
 #   Phase 1 (always, no wallet required) — AGREEMENT:
-#     every node UP, and every node reporting the SAME height AND the SAME
-#     state_root. Height alone is liveness; agreement is correctness.
+#     every supplied node UP, with matching heights and displayed state_root
+#     prefixes. Matching prefixes do not prove full-root or block-id equality.
 #   Phase 2 (opt-in, requires a funded wallet) — LIVENESS:
 #     submit a real TX, then re-assert agreement at the NEW height.
+#     This legacy phase uses the EOL Messenger CLI and is not a supported
+#     procedure for the current encrypted-session network.
 #
 # Usage:
 #     ./nodus/tests/smoke_post_deploy.sh <addr:port> <addr:port> ...
@@ -119,7 +121,7 @@ await_agreement() {
         out="$(sample_cluster)"
         set +e; check_agreement "$out"; rc=$?; set -e
         case "$rc" in
-            0) echo "   $label: 7/7 agree — height=$(echo "$out" | awk '$2=="UP"{print $3; exit}') state_root=$(echo "$out" | awk '$2=="UP"{print $8; exit}')"
+            0) echo "   $label: ${#CLUSTER[@]}/${#CLUSTER[@]} agree — height=$(echo "$out" | awk '$2=="UP"{print $3; exit}') state_root=$(echo "$out" | awk '$2=="UP"{print $8; exit}')"
                AGREED_HEIGHT="$(echo "$out" | awk '$2=="UP"{print $3; exit}')"
                return 0 ;;
             2) echo "smoke: FAIL — $label: nodes disagree on the same height" >&2
@@ -144,8 +146,8 @@ if [ -z "${SMOKE_SPEND_TO:-}" ]; then
     echo
     echo "2. Liveness phase SKIPPED — set SMOKE_SPEND_TO=<fingerprint> and"
     echo "   SMOKE_SPEND_AMOUNT=<raw base units, 10^8 per DNAC> to enable."
-    echo "   (Agreement above is the correctness check; this phase only adds"
-    echo "    proof that the cluster still produces blocks.)"
+    echo "   (The check above compares displayed root prefixes only. The legacy"
+    echo "    spend phase uses the EOL Messenger CLI.)"
     echo
     echo "smoke: PASS — ${#CLUSTER[@]}/${#CLUSTER[@]} agree at height $INITIAL_HEIGHT (agreement only)"
     exit 0
