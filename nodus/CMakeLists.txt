@@ -972,9 +972,10 @@ if(NODUS_EVM_ENABLED)
     set(EVM_GMP  ${EVM_DIR}/third_party/gmp)
     set(EVM_RMD  ${EVM_DIR}/third_party/ripemd160)
 
-    # The vendored precompile libraries (third_party/*/PINNED.md), each
-    # compiled with EXACTLY the flags shared/evm/Makefile gives it — never
-    # with nodus's. mcl is the ONE C++ dependency (decision k1 #5).
+    # The vendored precompile libraries (third_party/*/PINNED.md) receive
+    # shared/evm/Makefile's per-source options below. CMake's language and
+    # configuration flags and directory definitions still apply.
+    # mcl is the ONE C++ dependency (decision k1 #5).
     find_program(NODUS_XXD xxd)
     if(NOT NODUS_XXD)
         message(FATAL_ERROR "xxd is required to embed the KZG trusted "

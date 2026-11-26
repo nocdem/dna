@@ -17,7 +17,9 @@
 
 # ── required: the node, the chain, the files ──────────────────────────────
 
-# The bot talks to its OWN local node (plan section 11, the faucet's pattern).
+# The bot talks to the configured pinned node; loopback below is an example.
+# Givens 103/104 (2026-11-11) chose EU-6 for the test phase; use the chosen
+# node's host, port and fingerprint together (nodus/docs/SWAP_BOT.md section 1).
 node_host = 127.0.0.1
 node_port = 4001
 

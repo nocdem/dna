@@ -1,7 +1,7 @@
 /**
  * @file shared/dnac/env_wire.h
  * @brief Ledger V2 K1 — generic transaction ENVELOPE codec + commitment
- *        helpers (INACTIVE).
+ *        helpers.
  *
  * An envelope is the consumer-neutral outer container of a Ledger V2
  * transaction: fee/expiry/resource declarations plus an ordered list of
@@ -13,10 +13,11 @@
  * `auth_data` — it only frames, bounds, orders and commits to them. Every
  * domain-specific interpretation lives above this file.
  *
- * ACTIVATION: nothing in the live consensus path calls anything here. The
- * active chain keeps the legacy V2 wire (version byte 2), the v3 five-input
- * state_root and the V1 block hash byte-identical. This codec activates
- * only with the Ledger V2 devnet reset.
+ * SOURCE STATUS (2026-11-13): successor-transaction verification and the
+ * CometBFT CheckTx path call dna_env_decode. The original pre-reset
+ * INACTIVE description is historical. These source callers do not prove
+ * live deployment or activation. This generic envelope is distinct from
+ * the shielded transaction WireV3 described in shared/crypto/zk/RESUME.md.
  *
  * Conventions (identical discipline to vset_wire.h / domain_wire.h):
  *   - SHA3-512 everywhere (qgp_sha3_512);

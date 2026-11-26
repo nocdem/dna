@@ -207,11 +207,10 @@
  * `nodus_witness_v2_attendance_meets_bar` (below — tokenomics-v3 P1
  * round 3, operator 2026-09-23):
  *   P1 (50% bar)   signed_count * 10000 >= DNAC_EPOCH_LENGTH *
- *                  DNAC_LIVENESS_THRESHOLD_BPS  (8000 -> 5000, round 3 —
- *                  deliberately below cometbft's structural ~67-73%
- *                  attendance FLOOR — round 5 correction, see the
- *                  constant's own comment in dnac.h for the direction
- *                  fix and why 80% was unsafe)
+ *                  DNAC_LIVENESS_THRESHOLD_BPS  (8000 -> 5000, round 3).
+ *                  The old quorum/attendance explanation is historical;
+ *                  quorum counts voting power, not validator head count.
+ *                  See dnac.h for the scope of the old fixture evidence.
  *   P2 (recency)   last_signed_height > 0 &&
  *                  last_signed_height >= (H > W ? H - W : 0),
  *                  W = DNAC_SETTLEMENT_ATTENDANCE_WINDOW_BLOCKS

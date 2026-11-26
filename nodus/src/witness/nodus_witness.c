@@ -341,13 +341,12 @@ static const char *WITNESS_DB_SCHEMA =
      *                      2026-09-28-treasury-pools-and-exact-self-
      *                      stake.md item 6): a self-delegation's owner IS
      *                      the validator, so without it the bond and the
-     *                      delegation would share a key. OUT of every
-     *                      root — derived at the boundary from committed
-     *                      (rooted) tables; a node whose copy diverged
-     *                      pays a different accrual at the next boundary
-     *                      and is caught there by accrual_root. The H-2E,
-     *                      H-E and H copies are kept (tokenomics-v3
-     *                      P3-2). */
+     *                      delegation would share a key. Originally outside
+     *                      the roots; from generation 5 the bcopy_root leg
+     *                      commits this table in SYSTEM v6, retained in
+     *                      generation 6 SYSTEM v7. The root loader reads
+     *                      all rows; the H-2E, H-E and H copies are kept
+     *                      (tokenomics-v3 P3-2). */
     "CREATE TABLE IF NOT EXISTS v2_reward_accrual ("
     "  owner_fp BLOB PRIMARY KEY,"
     "  amount INTEGER NOT NULL"
@@ -425,11 +424,11 @@ static const char *WITNESS_DB_SCHEMA =
     "  pool_id INTEGER PRIMARY KEY,"
     "  balance INTEGER NOT NULL"
     ");"
-    /* ── Ledger V2 S3 — per-epoch validator-set snapshots (INACTIVE).
+    /* ── Ledger V2 S3 — per-epoch validator-set snapshots.
      * Rows are written by nodus_witness_vset_insert and read back by
-     * nodus_witness_vset_get / nodus_witness_vset_root. Nothing on the
-     * live consensus path writes or reads this table yet; a later wave
-     * wires the genesis/epoch-boundary calls. Creating it here (rather
+     * nodus_witness_vset_get / nodus_witness_vset_root. Genesis seeds the
+     * first two epochs; each boundary stores the next epoch's snapshot,
+     * and committee lookup reads the committed snapshot. Creating it here (rather
      * than lazily) keeps a node that made its DB before genesis from
      * silently having no such table — the class of bug the supply_tracking
      * comment above records.
@@ -446,7 +445,7 @@ static const char *WITNESS_DB_SCHEMA =
     "  created_at_height INTEGER NOT NULL"
     ");"
 
-    /* Ledger V2 S4 (INACTIVE until the V2 devnet reset) — domain registry.
+    /* Ledger V2 S4 — domain registry (introduced before the V2 devnet reset).
      *   record            the 223-byte canonical DomainRegistryRecord
      *                     (shared/dnac/domain_wire.h); decoded + validated
      *                     fail-closed on every read.

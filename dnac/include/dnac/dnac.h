@@ -299,36 +299,24 @@ extern "C" {
  *  was 80% — two different answers to one question; the shared predicate
  *  ends that divergence.
  *
- *  The value sits BELOW cometbft's structural attendance FLOOR on
- *  purpose (round 5 correction, decision file §3 2026-09-23 "ORCHESTRATOR
- *  DÜZELTMESİ" — the earlier text here had the direction backwards). A
- *  block commits on MORE than two-thirds of the committee's signatures,
- *  so average attendance across a healthy, block-producing epoch is AT
- *  LEAST ~67% (~73% in small sets) — a FLOOR, not a ceiling; the true
- *  ceiling is 100%. The number that matters for this constant is the
- *  WORST case: every block commits with exactly a quorum and the excluded
- *  members rotate, so every member sits near q/n ≈ 70%. 8000 (80%) is
- *  ABOVE that worst case, so a jittery-but-honest cluster could put its
- *  ENTIRE active set below the bar in the same epoch — two such epochs
- *  empty the validator list, and an empty list can build no next
- *  snapshot, produce no block and admit no governance transaction to fix
- *  it: an irreversible halt. Measured, not hypothetical: `test_v2_econ.c`
- *  `t_settlement_offline` (a 3-validator fixture, no crash, no missed
- *  block) produced "Rule N: auto-retired 3 validator(s)" then "epoch
- *  2160: committee is empty (count=0)" then a -2 FAULT at the next
- *  boundary, at the OLD 8000 value. 5000 sits below that ~70% worst case
- *  at every committee size, so the bar ALONE cannot fail the whole set —
- *  but the bar and the 120-block recency condition
- *  (DNAC_SETTLEMENT_ATTENDANCE_WINDOW_BLOCKS) can fail DIFFERENT members
- *  in the same boundary (measured: 5 of 7 in one worked example), which
- *  is why Rule N carries a floor — the operator's initial "no floor
- *  needed" call was reversed once that arithmetic was shown. Round 6
- *  (decision file §3 2026-09-23 "Rule N TABANI WEIGHT ÜZERİNDEN") made
- *  that floor a VOTING-POWER rule with no constant of its own: a
- *  boundary retires nobody unless the NEXT epoch's seatable set still
- *  commits with its largest member gone, (P - max) > P * 2 / 3 — see
- *  `v2ep_rule_n` and the "ROUND 6: THE WEIGHT FLOOR" contract in
- *  nodus_witness_v2_epoch.{c,h}. */
+ *  Quorum is MORE than two-thirds of VOTING POWER, not validator head
+ *  count (cometbft v0.38.26 types/vote_set.go:304-312 and its C port,
+ *  shared/dnac/cmt_vote_set.c). Equal-power sets need floor(2*n/3)+1
+ *  votes: 5 of 7, but 3 of 3. No universal ~70% per-validator attendance
+ *  bound follows across set sizes or unequal weights.
+ *
+ *  Historical evidence: the September 23 P1 record reported
+ *  `test_v2_econ.c` / `t_settlement_offline` logging "Rule N: auto-retired
+ *  3 validator(s)", then "epoch 2160: committee is empty (count=0)",
+ *  then a -2 FAULT with the old 8000 value. That dated fixture report
+ *  is not a current-run result or a proof about every committee.
+ *  The same record's worked example combined attendance and recency
+ *  failures; the adopted round-6 floor is a VOTING-POWER rule:
+ *  retire nobody unless the NEXT epoch's seatable set can commit with
+ *  its largest member gone, (P - max) > P * 2 / 3. The power helper is
+ *  nodus_witness_vset_powers: raw whole-coin power for ruleset 1,
+ *  counted (capped) power for ruleset 2 under HF-6 design §5. See
+ *  v2ep_rule_n and nodus_witness_v2_epoch.{c,h}. */
 #define DNAC_LIVENESS_THRESHOLD_BPS  5000
 
 /** Number of consecutive missed epochs before AUTO_RETIRED status (Rule N).
@@ -338,14 +326,14 @@ extern "C" {
 #define DNAC_AUTO_RETIRE_EPOCHS      2
 
 /** VALIDATOR_UPDATE freshness window: TX rejected if signed_at_block is older than this */
-#define DNAC_SIGN_FRESHNESS_WINDOW   32   /* blocks (~160s at 5s blocks) */
+#define DNAC_SIGN_FRESHNESS_WINDOW   32   /* blocks; no fixed elapsed time */
 
 /** Reward settlement attendance window — committee validator must have
  *  signed at least one block within the last N blocks before settlement
- *  runs, or its slot's pool is burned as offline. Decoupled from
+ *  runs, or its epoch reward share remains in the pool. Decoupled from
  *  EPOCH_LENGTH to avoid the "1 sig in 1 hour" loophole that would
- *  otherwise trivialize the offline penalty. 120 blocks = 10 min of
- *  recent liveness required.
+ *  otherwise trivialize the offline penalty. This is a block-height
+ *  window; its elapsed time depends on block production.
  *  tokenomics-v3 P1: read by the shared participation predicate
  *  (`nodus_witness_v2_attendance_meets_bar`, nodus_witness_v2_epoch.c) as
  *  the P2 term `last_signed_height >= (H > W ? H - W : 0)` against
