@@ -1,7 +1,18 @@
 # DNA Connect Mobile Porting Guide
 
-**Last Updated:** 2026-08-27 (status pass)
-**Status:** Android live via Flutter + dart:ffi (v1.0.0-rc241). ⚠ The "Java SDK
+**Historical status pass:** 2026-08-27
+
+> **Scope updated 2026-11-13:** This is a retained mobile-porting record with
+> abandoned Java SDK examples and cumulative phase history. The
+> [2026-10-01 EOL decision](../../docs/plans/decisions/2026-10-01-dna-connect-eol.md)
+> governs DNA Connect’s current product status. Android “live,” completion, binary
+> size, build, and rollout statements below are dated records, not a current
+> deployment check or release instruction. The Java SDK diagram and Phase 6
+> examples are the abandoned pre-Flutter plan; the phase-14 service history and
+> later WorkManager/P2P suggestions are not a current background-service contract.
+> See [FLUTTER_UI.md](FLUTTER_UI.md) for the frozen Flutter implementation scope.
+
+**Recorded status (2026-08-27):** Android live via Flutter + dart:ffi (v1.0.0-rc241). ⚠ The "Java SDK
 (io.cpunk.dna.DNAEngine)" layer described below **does not exist in the tree** —
 the shipped Android path is Flutter `dart:ffi` → `libdna.so`, plus a minimal
 Kotlin bridge (`DnaKeyStore.kt`, `MainActivity.kt`) and `jni/dna_jni.c` (TEE
@@ -13,9 +24,11 @@ sections below as the abandoned pre-Flutter plan.
 
 ## Executive Summary
 
-DNA Connect has been successfully ported to Android. The Android SDK provides JNI bindings for all core functionality, with a complete Java API and Gradle project structure ready for app development.
+The recorded Android application path is Flutter `dart:ffi` to the C library,
+with a limited Kotlin/JNI keystore bridge. The complete Java API described by
+the older plan below is not the shipped application architecture.
 
-### Current Status
+### Historical Phase Status
 
 | Phase | Description | Status |
 |-------|-------------|--------|
@@ -112,7 +125,7 @@ The engine API is designed for mobile:
 - **Async/callback-based** - Non-blocking operations
 - **Clean C interface** - Works with JNI (Android) and FFI (iOS)
 - **Opaque types** - Memory-safe, ABI-stable
-- **973 lines** of documented API
+- See the current header for the complete API; the historical 973-line count is obsolete
 
 Key functions:
 ```c
@@ -121,8 +134,8 @@ dna_engine_t* dna_engine_create(const char *data_dir);
 void dna_engine_destroy(dna_engine_t *engine);
 
 // Identity
-dna_request_id_t dna_engine_load_identity(engine, fingerprint, callback, user_data);
-dna_request_id_t dna_engine_create_identity(engine, signing_seed, encryption_seed, callback, user_data);
+dna_request_id_t dna_engine_load_identity(engine, fingerprint, password, callback, user_data);
+dna_request_id_t dna_engine_create_identity(engine, name, signing_seed, encryption_seed, callback, user_data);
 
 // Messaging
 dna_request_id_t dna_engine_send_message(engine, recipient, message, callback, user_data);
@@ -546,7 +559,7 @@ export ANDROID_NDK=/path/to/ndk
 
 | File | Purpose |
 |------|---------|
-| `include/dna/dna_engine.h` | Public C API (973 lines) |
+| `include/dna/dna_engine.h` | Public C API (consult current declarations) |
 | `crypto/utils/qgp_platform.h` | Platform abstraction API |
 | `crypto/utils/qgp_platform_android.c` | Android implementation |
 | `cmake/AndroidBuild.cmake` | Android CMake config |

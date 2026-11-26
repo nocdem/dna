@@ -9,7 +9,8 @@ explicit `RSVG_CONVERT` takes precedence on either platform. Packaging requires 
 `zipfile`; system `zip` and `unzip` are unnecessary.
 
 The orchestrator first builds and verifies the WASM inputs using the wallet's
-existing scripts and parity gates:
+existing scripts and parity gates. The table lists the original Nodus/legacy
+inputs; the additional required PQ inputs are listed below:
 
 | Input | Existing builder |
 | --- | --- |
@@ -65,8 +66,21 @@ implementations of buffer, events and process; the stream 3 process import is
 module-local, following the pinned MetaMask config's `ProvidePlugin` at
 `development/webpack/webpack.config.ts:220-225`.
 
-Only the three listed WASM binaries are copied, unchanged, to `wasm/`; their
-loaders receive `chrome.runtime.getURL()` paths during bundling. Vite copies
+The `wasm` map in `vite.extension.config.js` lists twelve distinct binary
+inputs, emitted unchanged under `wasm/` (one copy per source). Besides the
+three Nodus/legacy inputs above, it requires:
+
+- `src/pq/receive-keygen.wasm`
+- `src/pq/mldsa65-sign.wasm`
+- `src/pq/tidecoin-sign.wasm`
+- `src/pq/qtc-mldsa44-sign.wasm`
+- `src/pq/ckb-slh-sign.wasm`
+- `src/pq/mldsa44-sign.wasm`
+- `src/pq/algorand-sign.wasm`
+- `src/pq/mldsa87-sign.wasm`
+- `src/pq/ixios/mldsa87-verify.wasm`
+
+Their loaders receive `chrome.runtime.getURL()` paths during bundling. Vite copies
 `public/` (the existing logo, two Inter font files and font license) and emits
 the coin images and shared page code/styles reached by the three HTML entries.
 The extension source tree, tests and `site-sdk/` are not copied. The license
@@ -86,5 +100,8 @@ profile and server are cleaned up in `finally`.
 
 Coverage limit: the smoke test checks loading and local discovery, not WASM
 instantiation, signing, sending or browser-family interoperability. An old zip
-can contain stale bundled JavaScript, so rebuild immediately before the test;
-copied WASM and public assets are compared to current input bytes.
+can contain stale bundled JavaScript, so rebuild immediately before the test.
+The smoke test's byte-comparison loop covers six WASM inputs (`send`,
+`mldsa87`, `legacy-dilithium`, `receive-keygen`, `ckb-slh-sign`,
+`qtc-mldsa44-sign`) and the listed public assets. That loop does not establish
+byte equality for the other six binaries, nor source-to-WASM build parity.

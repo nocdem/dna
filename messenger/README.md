@@ -21,8 +21,9 @@
 ## DNA Connect is frozen
 
 As of 29 September 2026 DNA Connect gets **no new releases**. It is not shut
-down: no forced update is published, the Nodus nodes keep serving its data,
-and existing installations keep working. The next user product is
+down by that decision, but continued operation is not guaranteed: the
+1 October 2026 EOL decision permits network changes that break it.
+The next user product is
 **Nodus Connect** — web first, inside the Nodus Web Wallet
 (`web-wallet/connect/`), mobile and desktop later. The same 24-word recovery
 phrase opens the same identity in both.
@@ -222,10 +223,10 @@ cd messenger
 
 | Component | Version |
 |-----------|---------|
-| C Library (in this tree) | v0.11.32 |
+| C Library (in this tree) | v0.11.36 |
 | Flutter App (last version, frozen) | v1.0.0-rc241 |
-| Nodus | v0.23.5 |
-| DNAC | v0.19.3 |
+| Nodus | v0.26.35 |
+| DNAC | v0.22.3 |
 
 ---
 

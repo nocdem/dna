@@ -1,6 +1,6 @@
 # DNA Connect Function Reference
 
-**Library version:** 0.11.35 (entries are updated in the same commit as signature changes — see `git log -- messenger/docs/functions/` for deltas)
+**Library version:** 0.11.36 (entries are updated in the same commit as signature changes — see `git log -- messenger/docs/functions/` for deltas)
 **Last full audit sweep:** 2026-04-24 (triage via code-hit grep)
 **Scope:** Public + static/internal function signatures, organized by module.
 

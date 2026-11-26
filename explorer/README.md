@@ -304,7 +304,8 @@ nonzero exit is a failure and no group has a skip path.
 ## Running
 
 ```
-Usage: dna-explorerd [--config PATH] [--db PATH] [--rewards-db PATH] [--port N] [--once] [--verify-index] [--version]
+Usage: dna-explorerd [--config PATH] [--db PATH] [--rewards-db PATH] [--port N] [--once] [--verify-index]
+                    [--pin HEX128]... [--chain-id HEX64] [--version]
 
   --config PATH    witness server list, "host port" per line (default /etc/dna-explorer.conf)
   --db PATH        sqlite index db path (default /var/lib/dna-explorer/index.db)
@@ -317,8 +318,17 @@ Usage: dna-explorerd [--config PATH] [--db PATH] [--rewards-db PATH] [--port N] 
                     n_items and its applied envelopes equal applied_count;
                     every item has a block; every io/record/name/EVM row
                     belongs to an applied item; no refused item has effects.
+  --pin HEX128     replace the built-in trusted node list (repeat for each accepted node fingerprint)
+  --chain-id HEX64 replace the built-in chain id for this run
   --version        print version and exit
 ```
+
+The host/port config selects endpoints; it does not establish their trusted identity.
+By default the explorer uses the trusted node fingerprints and chain id compiled in
+`nodus/tools/nodus_light_checkpoint.h`. `--pin` replaces that fingerprint list and
+`--chain-id` replaces the chain id for the whole run; a node's answer does not replace
+either value. Use explicit values for another chain or a node outside the built-in
+trust list.
 
 ### Config file format
 

@@ -1,6 +1,22 @@
 > **⚠️ PARTIALLY IMPLEMENTED — DESIGN DOCUMENT**
 > Feature 1 (Remove Group Member with GEK rotation) has been IMPLEMENTED as of ~v0.6.49. The function `dna_engine_remove_group_member()` exists in the codebase. Feature 2 (Daily GEK Rotation) is still NOT IMPLEMENTED.
 
+> **Current source scope (2026-11-13):** This remains a historical design,
+> not a current security guarantee or implementation checklist. The remove-member
+> API is wired, but the legacy implementation mutates membership first, attempts
+> GEK rotation afterward, and can return success when that rotation fails. It
+> therefore does not guarantee a completed key transition on every successful
+> removal. This is a known legacy limitation, not an approved unconditional
+> security property. DNA Connect is EOL; the replacement's
+> [group decision](../../docs/plans/decisions/2026-10-04-connect-groups.md)
+> explicitly drops compatibility/migration with these unused groups. Its new
+> membership-transition design must not be attributed to this old code.
+>
+> The proposed daily-rotation symbols below were not found in the checked
+> Messenger source scope, and the current heartbeat contains no daily GEK
+> rotation call. Historical wire layouts, timings and checklist states below
+> remain dated design material, not a fresh implementation audit.
+
 ---
 
 # GEK Rotation Design Document

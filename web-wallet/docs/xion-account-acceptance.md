@@ -47,7 +47,19 @@ No signed transaction was sent to a public endpoint for this analysis.
   account and returned unknown account. It establishes endpoint reachability
   only, not authentication, fee adequacy, gas estimation, or inclusion.
 
-## Required before enabling
+## Required before enabling — completion evidence unresolved
+
+**Audit clarification (2026-11-13):** source enables the trusted extension's
+mainnet candidate, and the approved November 3
+[PQ send-parity plan](../../docs/plans/approved/2026-11-03-pq-send-parity.md)
+retains extension sending. Neither fact establishes that the checklist below
+was completed. The checked [local oracle record](../test/xion-reference/README.md) and
+approved parity plan do not establish completion of the independent
+oracle/lifecycle/security reviews or verification of the actual deployed fee
+policy. Keep those evidence gaps explicit; do not infer
+completion, retire the checklist as historical, or change the send gate from
+this documentation clarification. The preserved synthetic oracle results
+below establish their stated local scope only.
 
 Have the synthetic CheckTx oracle and lifecycle independently reviewed; verify current deployed
 fee and network policy and complete independent security review. Pinned SDK v0.55.0 ML-DSA-65 key-package Go tests passed locally. The isolated application/ante CheckTx oracle passed with a synthetic chain and

@@ -17,8 +17,11 @@ Governing records (local, not in git): `docs/plans/decisions/2026-10-22-testnet-
 
 One small Linux service, `nodus-faucet`, that runs on the operator's node
 (62.171.136.77), next to the witness but as its own user with its own key. It
-listens on **127.0.0.1 only**. The wallet's own site (EU-6) forwards `/faucet/…`
-to it; the faucet host opens no public port.
+listens on **127.0.0.1 only**. The original 2026-10-22 design had the wallet site
+(EU-6) forward `/faucet/` to it. The 2026-11-11 bridge-givens errata record both
+cross-host tunnels closed and prohibit restoring them. This audit did not
+establish a replacement faucet access path or current live availability; the
+old forwarding design is historical provenance, not current deployment proof.
 
 It pays two kinds of claim, from ONE dedicated faucet wallet (a new key,
 created at first start; the operator funds it):
@@ -62,7 +65,7 @@ required key = the service does not start). Full commented example:
 | `full_native` / `full_token` / `start_native` | no | 10^13 / 10^8 / 10^9 | raw amounts |
 | `fee_ceiling` | no | 10^7 | raw; above it a claim pauses |
 | `expiry_ahead` | no | 90 | envelope expiry = tip + this (10..90) |
-| `storage_ceiling` | no | 64 MiB | hard disk ceiling for the journal files: new claims stop when live pages + wal + the WAL margin + a 64 KiB reserve per open claim (and for the new one) reach it, or the on-disk size + the WAL margin does; a replacement attempt that would reach it is not signed; a ceiling below the margin plus two reserves is refused at open (section 6) |
+| `storage_ceiling` | no | 64 MiB | hard disk ceiling for the journal files: new claims stop when live pages + wal + the WAL margin + a 64 KiB reserve per open claim (and for the new one) reach it, or the on-disk size + the WAL margin does; a replacement attempt that would reach it is not committed to the journal or submitted (the check runs after building/signing); a ceiling below the margin plus two reserves is refused at open (section 6) |
 | `queue_cap` | no | 64 | open claims at once |
 | `conn_cap` / `request_timeout_ms` | no | 16 / 5000 | HTTP connections / per-connection deadline (it also bounds the node reads of a claim request) |
 | `poll_ms` | no | 4000 | worker cycle |
@@ -110,10 +113,10 @@ planned -> signed -> submitted -> confirmed
 - `planned` / `paused`: read tip, rule-set generation (the pinned generation whose tuple EQUALS the node's `dnac_ruleset_info`), gas price and the faucet's own coins per token (`dnac_utxo` with `tok`); plan; compare the planner's fee with the ceiling **before** building; build and sign with the shared builder (it checks the payout tuple before AND after signing); our own read-back checks the recipient, amounts, token, change owner, fee and expiry again; then the signed bytes, intent id, wire id, input nullifiers, build tip and expiry are stored (fsync) together with the coin reservations. Only then is anything submitted.
   - **Gas price.** The node's `dnac_fee_info` answer must CARRY a `gas_price` (one unsigned value) as a TOP-LEVEL key of the result map. A present `0` is a valid price (the rule is off). An absent or wrongly typed key (an older node) is "not reported": the claim pauses ("the node did not report a gas price") and nothing is built — the price is never guessed as 0. With the presence flag the decoder walks the map structurally: every key must be a text string, every value is consumed whole (a `gas_price` inside a nested value is never counted), a repeated known key, a non-text key or a truncated value refuses the whole reply.
   - **Coins.** The node lists at most 100 coins per token, largest amount first. A list that fills the 100 is not "incomplete" by itself: the faucet plans over the listed (largest) coins whenever they cover the payout plus the fee — dust sent to the faucet does not stop it. Only when they do NOT cover it and the list was full is the claim paused as "coin list incomplete"; a complete list that does not cover it is "funding short".
-- `signed` / `submitted`: submit the **same stored bytes** (again after every 3 blocks while the expiry is ahead); scan blocks from `build tip + 1` with `dnac_v3_block`, all pages. `confirmed` = the intent id found APPLIED. `expired` = the committed tip is past the expiry AND every block up to the expiry was scanned and did not apply it. A failed inclusion (no match) is not terminal. No submit answer ("duplicate", "CheckTx code N", timeout) moves a claim anywhere.
+- `signed` / `submitted`: submit the **same stored bytes** (again after every 3 blocks while the expiry is ahead); scan blocks from `build tip + 1` with `dnac_v3_block`, all pages. `confirmed` = the intent id found APPLIED. `expired` = the committed tip is past the expiry AND every block up to the expiry was scanned and did not apply it. A failed inclusion (no match) is not terminal. No submit answer ("duplicate", "CheckTx code N", timeout) proves payment or expiry. A submit result classified by the adapter as accepted or refused records the submission tip and can move `signed` to `submitted`; only complete block evidence decides `confirmed` or `expired`.
 - `unknown`: ANY required block that cannot be read completely — the node does not hold it, or the read times out, a page is malformed or missing, or the node answers an internal error. The claim is recorded `unknown` (the scan cursor stays BEFORE that block), new claims are refused (503) and `/status` is closed until the evidence is readable again (the worker retries the scan every cycle and moves the claim back to `submitted` by itself) or the operator resolves it (section 7). A transient node outage therefore closes admission for its duration — by design: while the settlement evidence is unreadable the faucet does not take on more claims.
 - A step is bounded in time (10 s of block scanning, then it resumes at the stored cursor) and one block-walk call has a 20 s budget, each page a 10 s deadline of its own (the worker's too: it never waits unboundedly for the session; a down session is rebuilt by its deadline-less calls between steps); a walk that runs out of time is an unreadable block, never "not found". The validated progress of the walk (next page offset + whether the intent was already seen) is kept IN MEMORY by the worker, keyed by (block height, intent id) and dropped on a chain-guard failure, so the next step RESUMES at the page where the walk stopped instead of restarting at page 0 — a block with more pages than one budget therefore completes across steps. A malformed page resets it to page 0. A process restart begins a fresh walk (nothing durable is needed: an incomplete walk decides nothing).
-- Replacement attempt only from `expired`, built from the old attempt's own coins first, and it must share at least one input with the expired attempt; with none of those coins left the claim pauses and nothing is signed. A replacement at the storage ceiling is not signed either (section 6).
+- Replacement attempt only from `expired`, built from the old attempt's own coins first, and it must share at least one input with the expired attempt; with none of those coins left the claim pauses and nothing is signed. A replacement that fails the journal storage check is not recorded or submitted (section 6); the builder has already signed its in-memory bytes before that check.
 - Restart: every state resumes from the journal — `planned` plans and signs; `signed`/`submitted` resubmit the same bytes and continue from the stored scan cursor; nothing is re-decided while a claim is open.
 
 ## 6. Journal and files
@@ -140,10 +143,11 @@ cannot hold that margin plus two claim reserves is refused at open.
 - A replacement attempt (a claim's second or later) first frees the envelope bytes
   of that claim's earlier, expired attempts — their wire id, intent id, inputs,
   expiry and scan cursor stay as evidence, and the paid markers are never touched —
-  and is refused when the live bytes are still at the ceiling, or the on-disk size
+  and the transaction is rolled back when the live bytes are still at the ceiling, or the on-disk size
   plus the WAL margin of that commit reaches it (the same disk test): the claim pauses
-  ("the claim history is full; replacement signing is paused for the operator")
-  and signs on its own once room returns. The envelope bytes of a `confirmed`
+  ("the claim history is full; replacement signing is paused for the operator").
+  The in-memory build/sign has already occurred; rejection prevents durable recording
+  and submission, then a later worker cycle retries. The envelope bytes of a `confirmed`
   claim are freed the same way.
 - Every journal read is checked: a column of the wrong type, a text that does not fit
   its field or a blob of the wrong length fails the read (the caller sees a fault,
@@ -164,7 +168,9 @@ cannot hold that margin plus two claim reserves is refused at open.
 
 - No consensus change, no new hash, tag or domain string; payouts are ordinary CORE SPENDs signed with ML-DSA-87 through the shared client builder.
 - No proof that the requester owns the address (the funds go TO the address; asking for someone else's only helps them), no captcha, no IP limit (accepted risk).
-- No TLS and no public port (the wallet site's server forwards to it).
+- The C service has no TLS and opens no public port. The old wallet-site
+  forwarding design is subject to the later no-cross-host-path decision (§1);
+  no current public access path was verified here.
 - No second instance, no clustering, no vault-owned names in the first version (operator: "İlk sürümde yok").
 - Never mints; never partial-pays a FULL (both assets in one transaction or none).
 - No retries that hide a failure: a failed read leaves the state unchanged and is logged; a node that cannot be read is never a "zero".

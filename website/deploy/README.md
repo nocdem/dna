@@ -4,20 +4,27 @@ Published on 14 September 2026 after explicit user approval. The user supplied
 Cloudflare DNS records; the assistant installed the three sites and certificates
 on the existing CPUNK Nginx host.
 
+Deployment observations below are dated records, not a fresh host, certificate,
+DNS or service-state check. The launch sections through DNS record the
+14 September installation unless a later date is named. Repository templates
+and commands remain references; inspect the actual host state before applying
+an authorised update under the root project permission rules.
+
 | Site | Document root | Certificate name |
 | --- | --- | --- |
 | https://nodusnetwork.io/ | `/var/www/nodusnetwork.io/public` | `nodusnetwork.io` (also www) |
 | https://wiki.nodusnetwork.io/ | `/var/www/wiki.nodusnetwork.io/public` | `wiki.nodusnetwork.io` |
 | https://scan.nodusnetwork.io/ | `/var/www/scan.nodusnetwork.io/public` | `scan.nodusnetwork.io` |
 
-Each has `/etc/nginx/sites-available/<domain>` and a matching enabled symlink.
-The installed configurations are nginx-https.conf, wiki-https.conf and
+At the September installation, each had `/etc/nginx/sites-available/<domain>`
+and a matching enabled symlink. The configuration copies are nginx-https.conf, wiki-https.conf and
 scan-https.conf in this directory. HTTP redirects to HTTPS; www redirects to the
 bare main domain, preserving paths and queries. Production needs no Node process.
 
 ## Host and API
 
-The host uses Nginx 1.26.3 and Certbot 4.0.0. Apache and Caddy are absent.
+The 14 September host inspection reported Nginx 1.26.3 and Certbot 4.0.0;
+Apache and Caddy were absent in that inspection.
 Addresses and credentials stay in local operational records, outside git.
 Existing CPUNK vhost files were backed up; their SHA-256 checksums remained
 identical after installation, and CPUNK HTTPS continued returning 200.
@@ -27,7 +34,8 @@ Scan proxies read-only requests under `/api/` to the existing indexer at
 database and native chain services were not changed. API responses use
 `Cache-Control: no-store`. The observed indexed height was 286; API availability
 is not evidence that the development chain is currently producing blocks.
-The current indexer accepts GET; its HEAD response is 405. Verify API health
+The launch inspection found that the indexer accepted GET and returned 405
+for HEAD. Verify API health
 with GET rather than `curl -I`. Nginx rejects write methods before proxying.
 
 Static responses use `public, max-age=0, must-revalidate, no-transform`. This
@@ -40,8 +48,9 @@ sitemap directives were verified to remain in each response.
 ## Certificates and renewal
 
 Let's Encrypt certificates were issued with webroot mode using the existing
-production ACME account. All three currently expire on 13 December 2026.
-`certbot.timer` is active and enabled. Each certificate records
+production ACME account. At the 14 September check, all three certificates
+had an expiry date of 13 December 2026, and `certbot.timer` was active and enabled.
+Each certificate then recorded
 `nginx -t && systemctl reload nginx` as its deploy hook, stored as `renew_hook`.
 All three certificate-specific dry runs passed, including the deploy hook.
 
@@ -106,7 +115,8 @@ updates need backups of the affected public files.
 
 ## DNS
 
-Porkbun is the registrar; Cloudflare is authoritative. User-supplied records:
+The 14 September record names Porkbun as registrar and Cloudflare as
+authoritative. User-supplied records at that installation:
 
 | Type | Host | Value |
 | --- | --- | --- |
@@ -115,8 +125,8 @@ Porkbun is the registrar; Cloudflare is authoritative. User-supplied records:
 | CNAME | wiki | nodusnetwork.io |
 | CNAME | scan | nodusnetwork.io |
 
-All four are proxied with automatic TTL. No AAAA record was added. Public DNS
-shows Cloudflare anycast addresses, not the configured origin value.
+All four were proxied with automatic TTL. No AAAA record was added. The
+public DNS check showed Cloudflare anycast addresses rather than the origin.
 
 ## Tokenomics removal — 15 September 2026
 
@@ -156,14 +166,18 @@ live hashes still match this deployment so later edits are not overwritten.
 
 Fresh SSH readback and public HTTPS matched all 41 new hashes. JS/CSS were
 requested with the content-version queries referenced by the generated pages;
-HTML/search JSON were checked at their normal URLs. Current public JS/CSS
-responses can be cached for four hours, while HTML/search JSON revalidate.
+HTML/search JSON were checked at their normal URLs. The 23 October public JS/CSS
+responses could be cached for four hours, while HTML/search JSON revalidate.
 Live Chromium checks passed at 390/1440px on all three sites, including language
 switch/reload; Wiki search/navigation and developers at 320px passed as well.
 There were no request, JavaScript or UI errors in these live checks. Review
 artifacts are in `/tmp/nodus-turkish-copy-aw9eXC/` in the operator workspace.
 
 ## swap.nodusnetwork.io — 10 November 2026
+
+This section records the initial visual draft deployment. For current repository
+integration and deployment preparation, see [the swap-site README](../swap-site/README.md);
+its source description does not prove what is deployed today.
 
 The operator added the Cloudflare record (proxied, like wiki and scan) and approved the install ("kur sen").
 On EU-6 (`nodus-eu-6`), same host as the other sites:
@@ -235,9 +249,14 @@ Install (on 62.171.136.77, as root; lego v5.6.0 is installed outside Debian 12's
    `ln -s /etc/nginx/sites-available/amm-62.171.136.77 /etc/nginx/sites-enabled/`, then `nginx -t && systemctl reload nginx`.
 5. Start the timer: `systemctl enable --now nodus-amm-cert.timer`. It runs the production `lego run` every 12 hours.
    The service runs lego's own renewal rule: a certificate not yet due is left alone (`cmd/cmd_run_renew.go:77-87`),
-   and for a 160-hour certificate it is due 80 hours before expiry (`:299-312`), so 12 hours is well inside the
-   window. After every run the service also runs the reload script (`ExecStartPost`), so nginx serves the certificate on
-   disk even if an earlier hook failed. Rationale and citations are in the comments of the two unit files.
+   following an ACME Renewal Information (ARI) renewal time when one is returned (`:237-271`).
+   For unchanged certificate configuration, without an ARI renewal time or forced renewal, the lifetime-based fallback
+   (`:281-308`) makes a 160-hour certificate due 80 hours before expiry. The 12-hour
+   timer interval is chosen within that fallback window; it is not a guarantee of the
+   CA's renewal schedule or successful renewal. After every successful lego run the
+   service also invokes the reload script (`ExecStartPost`); a failed lego run does
+   not invoke it. A successful reload loads the certificate on disk, including after
+   an earlier hook failure. Rationale and citations are in the two unit files.
 6. Check after the install:
    - the certificate actually served: `openssl s_client -connect 62.171.136.77:443 </dev/null 2>/dev/null | openssl x509 -noout -subject -dates`
      (names the IP address, the dates match the files under `/etc/lego-amm/certificates/`);

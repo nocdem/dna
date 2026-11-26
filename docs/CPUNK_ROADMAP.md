@@ -1,3 +1,14 @@
+> **Historical design provenance — status clarified 2026-11-13.** The dated
+> original below is preserved as written. The Ready for Implementation status, fixed dependencies and four-month schedule describe the March proposal; they are not a current work order. In particular, the retained testnet-wipe deployment recipe is historical.
+> For current source documentation use [Nodus README](../nodus/README.md),
+> [DNAC guidelines](../dnac/CLAUDE.md),
+> [architecture](../nodus/docs/ARCHITECTURE.md) and
+> [deployment/activation records](../nodus/docs/DEPLOY_RUNBOOK.md).
+> Governing decisions and current operator instructions determine authority;
+> do not re-open settled choices or execute old task, review, deployment or
+> wipe instructions from this document. This notice approves no historical
+> proposal and does not claim every item was implemented or independently verified.
+
 # CPUNK Implementation Roadmap
 
 **Version:** 1.0

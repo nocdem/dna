@@ -11,8 +11,10 @@ oracle only.
   (`src/ethereum/forks/prague/`) — `evm.h:6-8`, `tests/statetest.c:17-18`;
   every gas constant in `evm_gas.h` is copied from it with its source line.
 - **Status:** in the tree and wired into the node (`nodus/src/witness/nodus_witness_rt_evm.c`,
-  built when `NODUS_EVM_ENABLED`); no chain has activated the EVM domain. Chain
-  integration, activation and the node-side rules: `nodus/docs/ARCHITECTURE.md`
+  built when `NODUS_EVM_ENABLED`). The deployment runbook records testnet HF-5
+  activation at block 79,757 (`nodus/docs/DEPLOY_RUNBOOK.md`, "Live hard forks");
+  that recorded activation is not a fresh live-chain check. Chain integration,
+  activation and the node-side rules: `nodus/docs/ARCHITECTURE.md`
   "Nodus EVM (HF-5, v0.24.0)". Function reference:
   `messenger/docs/functions/evm.md`.
 

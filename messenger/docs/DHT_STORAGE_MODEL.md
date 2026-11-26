@@ -29,14 +29,17 @@ This document describes how each data type in DNA Connect is stored on the Nodus
 
 ## 1. Overview
 
-All persistent data in DNA Connect is stored on the Nodus DHT via the `nodus_ops` abstraction layer (`dht/shared/nodus_ops.c`). There is **no chunked storage layer** — each value is stored as a single DHT PUT (up to 4MB, `NODUS_MAX_VALUE_SIZE`).
+The DHT-backed data types below use the `nodus_ops` abstraction layer
+(`dht/shared/nodus_ops.c`); this is not a description of all local persistent
+data. Ordinary DHT values use individual PUTs (up to 4 MiB per value). Media
+uses a separate chunked `m_put` protocol, described in §7.
 
 ### Storage Strategies Used
 
 | Strategy | Description | Used By |
 |----------|-------------|---------|
-| **Daily Bucket** | Key includes a day number (`unix_time / 86400`). Each day gets its own DHT key. TTL handles cleanup — no manual pruning needed. | DM, Group Messages, Channel Posts, Channel Index |
-| **Single Key** | All data stored under one DHT key per entity. Read-modify-write on updates. | Wall Posts, Channel Metadata |
+| **Daily Bucket** | Key includes a day number or UTC date. Each day has its own key; expiration depends on the value type. | DM, Group Messages, Wall Posts, Channel Posts, Channel Index |
+| **Single Key** | Metadata or entity data has one key; updates can read-modify-write that value. | Wall metadata, Channel Metadata |
 | **Single-Owner** | Only one identity writes to the key. | DM outbox, Wall posts, Channel metadata |
 | **Multi-Owner** | Multiple identities write to the same key with different `value_id`. Retrieved via `nodus_ops_get_all()`. | Group messages, Wall comments, Channel posts, Channel index |
 
@@ -108,7 +111,9 @@ For each message:
 
 - Clock skew tolerance: ±1 day (tomorrow always included)
 - All contacts synced in parallel via thread pool (`threadpool_map`)
-- Listener rotates at midnight UTC (`dht_dm_outbox_check_day_rotation`)
+- The foreground heartbeat checks UTC day changes every 10 ticks (600 seconds
+  of configured intervals plus work); rotation is not an exact midnight timer
+  (`dht_dm_outbox_check_day_rotation`)
 
 ### ACK System
 
@@ -123,7 +128,16 @@ Delivery confirmation uses a separate key:
 
 ### Outbox Flush
 
-`messenger_flush_recipient_outbox()` rebuilds the complete blob from `messages.db` after each send. This eliminates the read-modify-write race condition — the per-message PUT is immediately overwritten by the flush.
+`messenger_flush_recipient_outbox()` rebuilds a replacement blob from the local
+unacknowledged outgoing rows (`PENDING=0`, `SENT=1`, `FAILED=3`), retaining published
+rows until acknowledgement (`RECEIVED=2`). It builds every selected row before
+PUT; an encoding/build failure aborts without publishing a partial blob or marking
+rows SENT. This avoids fetching and appending to a remote blob; it is not a proof
+that every concurrent scheduling race is impossible.
+
+The inclusion and failure behavior above reflects parent repairs verified locally
+on 2026-11-13: the actual database retention regression and shared-library flush
+regression passed together (2 tests, 10 cases). This is not a live delivery check.
 
 ---
 
@@ -180,7 +194,9 @@ Retrieved via `nodus_ops_get_all_str()` which returns all values at the key.
 
 - Day content hash cache: skips unchanged days (bandwidth optimization)
 - Dedup by `message_id` against `group_messages` SQLite table
-- Listener rotates at midnight UTC (`dna_group_outbox_check_day_rotation`)
+- The same foreground heartbeat detects UTC day changes every 10 ticks;
+  group listener rotation is not an exact midnight timer
+  (`dna_group_outbox_check_day_rotation`)
 
 ### Encryption Flow
 
@@ -196,9 +212,10 @@ Plaintext → AES-256-GCM(GEK) → Ciphertext + Nonce(12B) + Tag(16B)
 
 **Source:** `dht/client/dna_wall.c`, `dht/client/dna_wall.h`
 
-### Strategy: Single Key, Single-Owner
+### Strategy: Daily Buckets and Metadata, Single-Owner
 
-All posts for a user are stored as a single JSON array under one DHT key. No daily buckets.
+Each UTC date has a JSON post bucket. A separate metadata key lists the
+dates and tracks the total post count.
 
 ### Key Format
 
@@ -217,14 +234,14 @@ dna:wall:comments:<post_uuid>
 
 | Property | Value |
 |----------|-------|
-| **TTL** | 30 days (2,592,000 seconds) per bucket |
+| **TTL** | Current wall buckets and metadata are EXCLUSIVE values with TTL 0 (no automatic expiry); older ephemeral buckets retained their original 30-day TTL |
 | **Owner model** | Single-owner (wall buckets + meta), Multi-owner (comments) |
 | **Serialization** | JSON array (buckets), JSON object (meta) |
 | **Signature** | Each post signed with Dilithium5 |
-| **Max posts** | 50 per user (across all buckets, tracked in meta) |
-| **Max text** | 2,048 characters |
+| **Max posts** | 50 per user according to metadata; a new post is rejected when that total is reached |
+| **Max text** | Non-empty text shorter than 2,048 bytes (`strlen` bound) |
 | **Image support** | `image_json` field (v0.7.0+), base64-encoded |
-| **Refresh** | Only today's bucket fetched on refresh (not all 30 days) |
+| **Load APIs** | `dna_wall_load` aggregates the dates listed in metadata; `dna_wall_load_day` requests one date |
 | **Meta format** | `{"days":["YYYY-MM-DD",...],"total":N,"updated":epoch}` |
 
 ### JSON Format
@@ -252,13 +269,14 @@ Image hash is appended only when `image_json` is non-empty, maintaining backward
 
 ### CRUD Operations
 
-All wall operations use read-modify-write:
+Wall updates operate on the affected daily bucket:
 
-1. **Post**: Load existing wall → append new post → re-serialize → PUT
-2. **Delete**: Load existing wall → remove post by UUID → re-serialize → PUT
-3. **Load**: GET → parse JSON
+1. **Post**: Load today's bucket, check the metadata total, append, publish the bucket and update metadata.
+2. **Delete**: Select the date from the post timestamp (today if absent), remove the post from that bucket, republish it and update metadata.
+3. **Load**: Read one requested date or aggregate the dates listed in metadata.
 
-When at max capacity (50 posts), the oldest post by timestamp is removed before appending.
+At a metadata total of 50 posts, both text and image post paths return `-5`;
+they do not evict the oldest post to make room.
 
 ### Wall Comments
 
@@ -349,9 +367,10 @@ Each identity stores their follow list under a single DHT key.
 
 | Property | Value |
 |----------|-------|
-| **TTL** | 7 days |
+| **Expiry** | EXCLUSIVE DHT value has no automatic expiry; the signed blob carries a default 7-day expiry that fetch enforces |
 | **Owner model** | Single-owner (identity writes its own follow list) |
-| **Serialization** | JSON array of fingerprints |
+| **Serialization** | FLST binary blob containing signed, self-encrypted JSON with a `following` array |
+| **Encryption** | Publisher uses the owner's Kyber1024 key through the raw Seal API |
 | **Local DB** | `following_db.c/h` (SQLCipher-encrypted) |
 
 ---
@@ -368,10 +387,10 @@ Media files (images, avatars) are stored as binary blobs on Nodus using content-
 
 | Property | Value |
 |----------|-------|
-| **Storage** | `nodus_ops_media_put()` — binary blob, up to 4MB |
+| **Storage** | `nodus_ops_media_put()` — 512 KiB upload chunks; server total-size ceiling 64 MiB, protocol chunk ceiling 4 MiB, at most 256 chunks |
 | **Key** | Content hash (SHA3-512 of data) |
-| **Encryption** | Optional per-upload (Kyber1024 + AES-256-GCM) |
-| **TTL** | Configurable per upload |
+| **Encryption** | Caller supplies already-encrypted bytes when `encrypted` is true; this upload API does not encrypt them |
+| **TTL** | Non-zero seconds supplied by caller; server rejects zero |
 
 ---
 
@@ -414,21 +433,21 @@ DNAC does not use DHT PUT/GET for ledger data. The relationship with Nodus is th
 |-----------|:------------:|:-----------:|:---:|:-------------:|:--------------:|:----------:|
 | **DM** | Yes (`epoch/86400`) | Single | 7d | Binary (custom) | 50 msg/bucket | E2E (Kyber+AES) |
 | **Group Messages** | Yes (`epoch/86400`) | Multi | 7d | JSON | 8,192 char/msg | GEK (AES-256-GCM) |
-| **Wall Posts** | No | Single | 30d | JSON array | 50 posts/user | None (signed) |
+| **Wall Posts** | Yes (`YYYY-MM-DD`) | Single | No automatic expiry (EXCLUSIVE) | JSON buckets + metadata | 50 posts/user metadata gate | None (signed) |
 | **Wall Comments** | No | Multi | 30d | JSON | 2,000 char/comment | None (signed) |
 | **Channel Meta** | No | Single | 30d | JSON | 1 channel | None (signed) |
 | **Channel Posts** | Yes (`YYYYMMDD`) | Multi | 30d | JSON | 4,000 char/post | None (signed) |
 | **Channel Index** | Yes (`YYYYMMDD`) | Multi | 30d | JSON | N entries | None |
-| **Follow List** | No | Single | 7d | JSON array | N fingerprints | None |
-| **Media Blobs** | No | Single | Configurable | Binary | 4MB max | Optional (Kyber+AES) |
+| **Follow List** | No | Single | Default 7d embedded expiry; DHT EXCLUSIVE | FLST blob with encrypted JSON | N fingerprints | Owner self-encryption (Kyber+AES Seal) |
+| **Media Blobs** | No | Single | Non-zero | Binary, media chunks | 64 MiB total ceiling | Caller-provided encrypted bytes, if requested |
 | **Debug Log** | No | Single | 1h | Binary | N/A | E2E (Kyber+AES) |
 
 ### Key Observations
 
-- **No chunked storage**: Nodus supports up to 4MB per value natively. No chunking abstraction is used.
-- **Daily buckets vs single key**: High-volume or time-series data (messages, posts) uses daily buckets. Low-volume or entity-centric data (wall, metadata) uses single key.
+- **Value versus media storage**: ordinary values are individual PUTs of at most 4 MiB; media uses its separate chunked protocol.
+- **Daily buckets versus metadata**: Messages and wall posts use daily buckets; wall metadata uses a separate single key.
 - **Multi-owner via value_id**: Nodus stores multiple values per key (one per writer's `value_id`). `nodus_ops_get_all()` retrieves all writers' values.
-- **TTL-based cleanup**: No manual garbage collection. DHT entries expire automatically after their TTL.
+- **Expiration depends on value type**: Ephemeral values expire after their TTL; EXCLUSIVE wall buckets and metadata do not expire automatically.
 
 ---
 
@@ -436,7 +455,7 @@ DNAC does not use DHT PUT/GET for ledger data. The relationship with Nodus is th
 
 ### 11.1 Daily Bucket Pattern
 
-Used by: DM, Group Messages, Channel Posts, Channel Index.
+Used by: DM, Group Messages, Wall Posts, Channel Posts, Channel Index.
 
 ```
 Key = prefix + entity_id + day_number
@@ -456,7 +475,7 @@ Sync full:    [today-6 ... today+1]            → 8 GET calls
 
 ### 11.2 Single Key Pattern
 
-Used by: Wall Posts, Channel Metadata.
+Used by: Wall metadata, Channel Metadata.
 
 ```
 Key = prefix + entity_id
@@ -465,7 +484,7 @@ Write: GET existing → modify → PUT entire blob
 ```
 
 Appropriate when:
-- Data has a hard cap (e.g., 50 wall posts)
+- The individual value has an application-defined bound
 - Updates are infrequent
 - Read-modify-write race is acceptable
 

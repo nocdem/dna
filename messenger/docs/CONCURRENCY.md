@@ -211,17 +211,19 @@ L1..L4 that would require another audit).
 
 `dna_task_queue_t` in `messenger/src/api/dna_engine.c` (around lines
 800-900) looks like an SPSC ring buffer in isolation but is driven
-**MPSC-serialized-by-mutex**: every caller of `dna_task_queue_push` goes
-through `dna_submit_task` (around line 890), which holds
-`engine->task_mutex` (L1 cluster, the `task_mutex` member) around the
-push. `dna_task_queue_pop` is called only from the single engine worker
-thread.
+**multiple-producer/multiple-consumer, serialized by the engine mutex**:
+`dna_submit_task` holds `engine->task_mutex` (L1) around each push.
+Each `dna_worker_thread` also holds that mutex around the empty check and pop,
+then releases it before executing the task. The worker pool is sized to CPU
+cores + 4, clamped to 4–24 workers (`dna_engine_workers.c`). The ring-buffer
+functions alone do not provide a lock-free multi-consumer contract.
 
 ### INVARIANT
 
 1. Every call to `dna_task_queue_push` must be made while holding
    `engine->task_mutex`.
-2. `dna_task_queue_pop` is called only from the single worker thread.
+2. Every worker call to `dna_task_queue_pop` must hold the same
+   `engine->task_mutex`; task execution happens after releasing it.
 
 ### Enforcement (debug builds only)
 
@@ -232,25 +234,36 @@ locking `engine->task_mutex`. `dna_task_queue_push` runs
 `assert(pthread_equal(queue->task_mutex_owner, pthread_self()))` as its
 first statement.
 
-A future caller that bypasses `dna_submit_task` and pushes directly
-without holding `task_mutex` will trip the assert and abort the debug
-build — a real runtime trap, not a comment-only stub.
+This checks equality with the recorded last submitter, not mutex ownership.
+A direct push by a different thread can fail that assertion; a direct push by
+that same recorded thread after releasing the mutex can pass it. The mutex
+requirement therefore remains an invariant that callers must preserve.
 
-The mechanism is portable POSIX (`pthread_t`, `pthread_self()`,
-`pthread_equal()` — all available on pthreads-w32 / llvm-mingw winpthreads
-and Android NDK bionic) and zero-cost in release builds: verified with
-`nm libdna.so` on the Release build, which shows zero references to
-`task_mutex_owner`.
+The field and assertion are guarded by `#ifndef NDEBUG` and omitted when
+`NDEBUG` is defined. The earlier Phase 2 report cited an `nm libdna.so` check;
+absence of a struct field name in a symbol table does not establish its layout
+or runtime cost.
 
-The THR-03 contract test
-`messenger/tests/test_concurrency_task_queue_contract.c` exercises the
-mechanism and is part of the Phase 2 regression suite.
+`messenger/tests/test_concurrency_task_queue_contract.c` now exercises the real
+public asynchronous `dna_engine_get_contacts` path through `dna_submit_task`
+and the worker queue. Eight producers each submit eight requests in each of two
+batches, without a loaded identity; the handler completes with NO_IDENTITY
+before database or network work. The test checks accepted requests, unique IDs,
+one matching callback per request, result data and delivery across both batches.
+It does not claim that the recorded-owner assertion detects all unlocked pushes.
+
+Parent verification on 2026-11-13 rebuilt this target and ran its CTest entry
+in an isolated network namespace: 1/1 passed, with 64/64 accepted requests and
+64 unique callbacks in each batch. Evidence is recorded in
+`tasks/doc-audit-2026-11-13/parent/source-fixes/task-queue/ctest.log`.
 
 ### Hands off
 
 Do NOT convert to lock-free MPSC with CAS. Do NOT remove the mutex to
-enforce SPSC. The current combination is correct under the above invariant
-and RC no-breaking-changes rules forbid reshaping it.
+enforce SPSC. Preserve the queue synchronization invariant when changing this code. The
+former Messenger RC no-breaking-change rule is superseded by the approved
+[2026-10-01 EOL decision](../../docs/plans/decisions/2026-10-01-dna-connect-eol.md);
+continued operation of this frozen client is not guaranteed.
 
 Future Flutter isolate / FFI work that submits tasks from multiple threads
 is fine as long as every submission still goes through `dna_submit_task`

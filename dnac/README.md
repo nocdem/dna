@@ -1,6 +1,6 @@
 # DNAC — Nodus Chain Client Library
 
-**Version:** v0.21.0 (`dnac/include/dnac/version.h`)
+**Version:** v0.22.3 (`dnac/include/dnac/version.h`)
 
 DNAC is the **client side** of **Nodus Chain** (formerly "DNA Chain") — the
 post-quantum UTXO blockchain whose coin is NODUS, a public testnet since
@@ -211,7 +211,10 @@ The chain is implemented in three layers of the monorepo:
   `DNAC_CFG_PARAM_MAX_ID` 21 → 22. A build that overrides
   `DNAC_HF6_FOUNDATION_OWNER` must pass that owner's D5 as well
   (`-DDNAC_CFG_RULESET_GEN_ROOTS_D`, test builds only).
-  The read list is therefore ids 4 through 15 and 17 through 22), GENESIS
+  The read list is defined by `dnac_cfg_param_read_by_consensus` in
+  `dnac/include/dnac/dnac.h`; it includes later parameters 23 (`MLDSA_ACTIVE`),
+  24 (`RULESET_GEN_TRIE`) and 25 (`STORAGE_COPIES`). Check each parameter's
+  scalar and stateful rules before proposing a vote.
 - **Explicit committed fee** on the wire (v2 header) with a min-fee
   gate. **Since tokenomics-v3 P2 every fee goes to the chain's REWARD
   POOL** (`supply_tracking.reward_pool`) — it is neither burned nor paid
@@ -233,19 +236,23 @@ The chain is implemented in three layers of the monorepo:
   `payout_interval_epochs` boundaries (24 by default — a payday), including
   to a delegator that has since left. Every rounding remainder stays in
   the pool.
-- **Staking parameters (tokenomics-v3 P3, version-3 chain).** Self-stake
-  exactly 10M NODUS, neither less nor more; up to 32 validators are seated, chosen by the
+- **Staking parameters.** For rule-set generation 4 and later, the self-bond
+  must meet chain-config parameter 19 `STAKE_MIN` (compiled default 2M NODUS)
+  and not exceed `INT64_MAX` raw; up to 32 validators are seated, chosen by the
   highest self-stake + delegations as frozen one boundary earlier (status
   and the 2-epoch tenure read live); others wait bonded but unseated.
   A validator's bond is locked 84 epochs after it leaves the set, a
   delegator's withdrawal 12 epochs after its stake leaves voting power
   (the same lock for everyone). A validator may exit even with
   delegators — at graduation every delegation is returned automatically,
-  locked 12 epochs — and may stake again with the same key after it has
-  graduated. New delegations need at least 100 NODUS; a partial
+  locked 12 epochs. Under generation 4 and later, a consensus key is
+  permanently reserved after its first registration, including after
+  graduation; registering another validator requires a fresh consensus key.
+  New delegations need at least 100 NODUS; a partial
   withdrawal must leave 0 or at least 100 NODUS; up to 2048 delegators
   per validator. Commission is capped at 50%; an increase takes effect
-  two epochs later, a decrease at once.
+  at the first epoch boundary at least two epochs after the request block;
+  a decrease takes effect at once.
 - **Lock-aware coin selection** — the wallet skips UTXOs still inside
   their post-UNSTAKE cooldown (`unlock_block`), so it never builds a
   transaction consensus is guaranteed to reject
@@ -479,9 +486,10 @@ required, through ONE shared predicate
 
 **Only if it had a DUTY.** A validator is checked ONLY if it is
 `ACTIVE` AND an entry of the committee snapshot that governed the epoch
-just ending (the set flipped ACTIVE two epochs before this boundary,
-which cometbft has used since one epoch before it) — round 5 (2026-09-23
-decision record, verifier finding V-1). Every other bonded validator
+just ending: at boundary `H`, Rule N selects the authority snapshot for
+`H − DNAC_EPOCH_LENGTH` (`v2ep_rule_n`, `duty_epoch_start`). The older
+two-epochs/one-epoch explanation is superseded by this explicit lookup.
+Every other bonded validator
 (RETIRING is never scanned; ACTIVE without a duty — e.g. staked
 mid-epoch — or ELIGIBLE) has its miss counter RESET to 0 instead: an
 epoch without a duty breaks the chain of consecutive misses, so a
@@ -490,16 +498,18 @@ a stale counter from an unrelated earlier epoch can never combine with a
 later, unrelated miss to trigger a retirement.
 
 A validator that fails either condition in **two consecutive DUTY
-epochs** (`DNAC_AUTO_RETIRE_EPOCHS = 2`) is AUTO_RETIRED — removed from
-the active set at the epoch after next, its bond RETURNED in full (no
-cut to principal — only slashing, a separate mechanism not yet
-implemented, would ever cut a bond) — **unless the validators that
+epochs** (`DNAC_AUTO_RETIRE_EPOCHS = 2`) is marked AUTO_RETIRED — with
+no cut to principal by Rule N — **unless the validators that
 would be seated in the NEXT epoch could no longer commit a block
 without their single largest member**, in which case the boundary
 retires NOBODY that round: counters keep their incremented values so the
 retirement fires at the first boundary where the survivors can carry it,
 and the active set does not shrink. The check runs on voting power, the
-same unit cometbft is told (`total_stake / 10^8` per validator): take
+same unit cometbft is told, through `nodus_witness_vset_powers`: a
+ruleset-1 snapshot uses `total_stake / DNAC_DECIMAL_UNIT`; a ruleset-2
+snapshot uses counted (capped) power at that snapshot epoch
+([HF-6 design §5](../docs/plans/2026-10-03-hf5-validator-owner-stake-design.md),
+[K1/K2 decision](../docs/plans/decisions/2026-10-08-kurultay-14-hf6-summary.md)). Take
 the set the boundary is about to freeze for the next epoch with the
 retirements applied — only validators that set can actually seat, so a
 fresh staker still inside its two-epoch tenure does not count — add up
@@ -515,35 +525,36 @@ other even though the average attendance argument alone (below) says the
 bar can't fail everyone by itself — and it was moved from a head count
 ("at least 4 bonded") to this voting-power rule the same day, because
 the head count also counted stakers that could not yet be seated and
-ignored how stake is spread. Two questions stay open with the operator:
-the rule does not cap how MANY validators one boundary may retire in a
-large set (100 equal validators, 96 retired, 4 equal left — allowed),
-and if a single validator already holds a third or more of the next
-set's power it allows no retirement at all.
+ignored how stake is spread. The September 23 discussion also recorded
+questions about how many members
+one boundary could retire and about a dominant member blocking retirement.
+Its 100-member example was a historical illustration, not a currently
+seatable successor committee (the current successor cap is 32), and those
+questions are not current instructions to reopen the later adopted HF-6
+counted-power decisions. No current live committee distribution is claimed.
 Delegators' principal is never touched by Rule N regardless of their
 validator's outcome.
 
-**A retiring validator stays seated for one extra epoch.** RETIRING and
-AUTO_RETIRED validators graduate (bond release, row → UNSTAKED) only
-once their pubkey is no longer an entry of the committee snapshot taking
-effect at the graduating boundary — round 5, 2026-09-23. Before this, a
-validator that unstakes was still counted by cometbft as a voter for one
-more epoch than the ledger tracked, and graduating it immediately let it
-(and its operator) drop off the network while still owed a vote by
-cometbft — a coordinated exit of a third or more of the committee in one
-epoch could halt block production with no later boundary able to fix it.
-An exiting validator must therefore keep its node running and signing
-for one full extra epoch past requesting UNSTAKE; its bond's unlock
-height (and cooldown) starts counting from the epoch it actually
-graduates at, not the one in which UNSTAKE was sent.
+**Keep signing until removal takes effect.** At boundary `H`, graduation
+checks the authority snapshot for `H`: a RETIRING or AUTO_RETIRED row
+still present there is deferred. Generation 4 and later match its
+`validator_id`; earlier generations match its public key. The bond's
+cooldown starts at the actual graduation boundary, not at the UNSTAKE
+request. The boundary's validator updates are then applied by CometBFT at
+`H + 2`, through its separate two-block update delay. Keep the node running
+and signing until its consensus removal takes effect; an elapsed epoch
+alone is not a confirmation of removal. The September 23 P1 record
+introduced the graduation deferral after identifying the risk of operators
+shutting down while their validators were still required to vote.
 
 **The SAME predicate, at the SAME rate, decides epoch rewards — including
 epoch 0.** The reward distribution's participation bar
 (`nodus_witness_v2_econ.c`, tokenomics-v3 P2) calls
 `nodus_witness_v2_attendance_meets_bar` too, instead of a formula of its
-own — a validator's payout eligibility and its ACTIVE-set membership are
-now one question, not two (operator decision, 2026-09-22 record §1 line
-79's parenthetical "tek kural, iki tüketici" — one rule, two consumers).
+own. The attendance test is shared; payout eligibility and membership also
+have their own conditions, including duty, status and the retirement floor
+(operator decision, 2026-09-22 record §1: "tek kural, iki tüketici" —
+one rule, two consumers).
 Before this, the settlement bar carried an extra `× committee_count`
 factor left over from the retired PROPOSER-credit era, which made its
 EFFECTIVE rate ~11% while Rule N's was 80%. A genesis-epoch carve-out
@@ -553,30 +564,24 @@ proposer-credit counter, which really was zero at genesis for every
 honest validator, but signature-based attendance credits from block 2
 onward, so epoch 0 has real, checkable attendance like any other epoch.
 
-**Why 50%, not 80%, and why a floor rule after all.** A cometbft block
-commits on MORE than two-thirds of the committee's signatures, so
-average attendance across a healthy, block-producing epoch is AT LEAST
-roughly 67% (about 73% in small committees) — a FLOOR, not a ceiling; the
-true ceiling is 100%. What bounds `DNAC_LIVENESS_THRESHOLD_BPS` is the
-WORST case: every block committing on exactly a quorum with the excluded
-signers rotating, which puts every validator near ~70% by the end of the
-epoch. At 80% (ABOVE that worst case) a merely-jittery, otherwise-healthy
-cluster could put its ENTIRE active set below the bar in the same epoch;
-two such epochs AUTO_RETIRE every validator, leaving no set to build the
-next snapshot from, no block producible, and no governance transaction
-able to repair it — an irreversible halt. This was measured, not
-hypothesized: `test_v2_econ.c`'s `t_settlement_offline` (3 validators, no
-crash, no missed block) produced "Rule N: auto-retired 3 validator(s)"
-then "epoch 2160: committee is empty (count=0)" then a block FAULT, at
-the old 8000 bps value. At 50%, the bar sits below that ~70% worst case
-at every committee size, so the bar ALONE can no longer push the whole
-set below it in one epoch — a real outage still triggers AUTO_RETIRE.
-But the bar and the 120-block recency window are two DIFFERENT
-conditions and can fail two DIFFERENT sets of validators in the same
-boundary: a worked 7-validator example (two conditions, no crash, no
-missed block) fails 5 of 7 at once. That is why Rule N carries the
-voting-power floor described above — an initial "no floor needed" call,
-based on the 50%-alone argument only, was reversed once this was shown.
+**Why the historical change to 50% and the power floor.** A cometbft
+block needs voting power `floor(2 × total_power / 3) + 1`, not a fixed
+fraction of validator signatures by head count. Equal-weight seven-member
+sets need five votes; equal-weight three-member sets need all three.
+There is no universal ~70% per-validator attendance bound across committee
+sizes or unequal voting weights.
+
+The September 23 P1 record attributed the 80% → 50% change and restoration
+of a retirement floor to its then-observed test behavior. It reported
+`test_v2_econ.c`'s `t_settlement_offline` logging "Rule N: auto-retired
+3 validator(s)", then "epoch 2160: committee is empty (count=0)", then a
+block FAULT at the old 8000 bps value. That is retained historical test
+evidence, not a result reproduced by this documentation audit or a proof
+about every current committee configuration. The same record's worked
+seven-validator example combined attendance and recency failures. Current
+code keeps both conditions in the shared predicate and gates retirement
+with the next snapshot's voting-power check described above; the historical
+average-attendance explanation does not establish current liveness by itself.
 
 Per-block attendance counts (`v2_attendance`, keyed by the validator's
 32-byte cometbft address) live OUT OF the ledger's canonical validator
@@ -596,8 +601,9 @@ two older per-block counters this record used to carry
 ## Security
 
 - **Dilithium5 everywhere** — TX signers, witness attestations, BFT votes
-- **Nullifiers** (SHA3-512) — double-spend prevention without exposing
-  UTXO linkage
+- **Nullifiers** (SHA3-512) — double-spend prevention for transparent
+  UTXOs. Owners, amounts and output seeds are exposed in the transfer
+  encoding; these nullifiers do not hide UTXO linkage.
 - **Fail-closed verification** — DB errors are treated as "nullifier
   exists"; a witness that cannot compute its state does not vote
 - **Chain-ID binding** — all BFT messages are validated against the

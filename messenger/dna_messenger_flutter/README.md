@@ -4,8 +4,9 @@ Cross-platform UI for DNA Connect built with Flutter and Dart.
 
 **Last version:** v1.0.0-rc241 — **frozen**
 
-As of 29 September 2026 DNA Connect gets no new releases. It is not shut down:
-no forced update is published and existing installations keep working. The
+As of 29 September 2026 DNA Connect gets no new releases. That decision did not shut it down, but
+continued operation is not guaranteed: the 1 October 2026 EOL decision permits
+network changes that break existing installations. The
 next user product is Nodus Connect, web first (see `../README.md`, "DNA Connect
 is frozen").
 

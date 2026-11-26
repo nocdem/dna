@@ -1,6 +1,8 @@
 # DNA Connect - Git Workflow
 
-**Last Updated:** 2026-04-24
+**Historical guide date:** 2026-04-24 | **Current-rule reconciliation:** 2026-11-13
+
+Root `CLAUDE.md` governs Git authority and verification. DNA Connect and its Flutter app are frozen/EOL; the C library remains built for affected DNAC/shared work under `messenger/CLAUDE.md`. The historical example below is retained as an example of the former guide, not a current release procedure.
 
 ---
 
@@ -9,7 +11,7 @@
 DNA Connect is developed by a **collaborative team**. Our workflow prioritizes:
 - **Merge over rebase** - Preserve commit history for team visibility
 - **Clear communication** - Document changes thoroughly
-- **Dual-repo sync** - Always push to both GitLab and GitHub
+- **Authorised delivery** - Follow root `CLAUDE.md` ownership, permission and dual-repository delivery rules
 
 ---
 
@@ -42,14 +44,14 @@ Co-Authored-By: Claude <noreply@anthropic.com>
 
 **Commit Types:** `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `debug`
 
-**Tags:**
-- `[BUILD]` — **Required** for CI pipeline to trigger. Must be in commit message.
-- `[RELEASE]` — Triggers website deploy + DHT version publish (used with `release` command)
-- `[ENFORCED]` — Forces all users to update (used with `release enforced` command)
+**Tags and release scope:**
+- `[BUILD]` applies only to changes touching the messenger/app build under root `CLAUDE.md`; the CI workflow also has an explicit GitLab web-trigger path.
+- `[RELEASE]` / `[ENFORCED]` are legacy markers from the historical guide. `release` / `release enforced` commands are retired; these markers do not establish a supported release flow or permission to deploy.
+- A push is not a release. Nodus version-title convention is `release(nodus): <version>`; root `CLAUDE.md` states that a Nodus release flow is future work.
 
 **Version in Message:** Include version bump in parentheses: `feat: something (v0.11.5) [BUILD]`
 
-**Example:**
+**Historical example (preserved):**
 ```
 feat: Add GEK group encryption (v0.9.50) [BUILD]
 
@@ -66,17 +68,15 @@ Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
 
 ## Pre-Commit Checklist
 
-1. ✅ Test on Linux
-2. ✅ Cross-compile for Windows
-3. ✅ Remove debug `printf` statements
-4. ✅ Update documentation
-5. ✅ Check for memory leaks (valgrind)
+1. Select builds and tests from the changed behaviour and its affected callers/dependencies under root `CLAUDE.md` TESTS. Run a full suite only when the affected scope justifies it.
+2. Preserve the required consensus and memory-safety checks when the change affects those properties; Linux/Windows builds and Valgrind are not blanket requirements for every documentation or component change.
+3. Update affected documentation and record the checks actually run and remaining gaps before committing within existing authority.
 
 ---
 
-## Push to Both Repos (MANDATORY)
+## Push to Both Repos (Authorised Deliveries)
 
-DNA Connect must be pushed to **both** GitLab and GitHub. **GitLab FIRST** (CI runs there):
+For a delivery already authorised under root `CLAUDE.md` **PERMISSIONS AND BUDGET**, its authorised session pushes to **both** GitLab and GitHub, **GitLab FIRST** (CI runs there). Subagents never push. Existing permission remains valid within its stated scope; verify the outgoing commits belong to that delivery before pushing:
 
 ```bash
 git push gitlab main    # GitLab FIRST (primary: CI/CD, builds)
@@ -121,7 +121,7 @@ Each component has its own independent version. Only bump the version of the com
 | Component | Version File | Format |
 |-----------|-------------|--------|
 | C Library | `include/dna/version.h` | `MAJOR.MINOR.PATCH` |
-| Flutter App | `dna_messenger_flutter/pubspec.yaml` | `X.Y.Z+NNN` (NNN = versionCode) |
+| Flutter App (frozen/EOL; no new releases) | `dna_messenger_flutter/pubspec.yaml` | Historical `X.Y.Z+NNN` |
 | Nodus | `../nodus/include/nodus/nodus_types.h` | `MAJOR.MINOR.PATCH` |
 | DNAC | `../dnac/include/dnac/version.h` | `MAJOR.MINOR.PATCH` |
 
@@ -130,7 +130,7 @@ Each component has its own independent version. Only bump the version of the com
 - **MINOR**: Major new features, significant API changes
 - **MAJOR**: Breaking changes, production release
 
-**Flutter versionCode** (`+NNN` suffix) must always increase for Play Store.
+**Historical Flutter versionCode:** the `+NNN` suffix was required to increase for Play Store delivery. The app is now frozen with no new releases; this is not an instruction to resume delivery.
 
 ---
 
@@ -138,15 +138,15 @@ Each component has its own independent version. Only bump the version of the com
 
 **NEVER:**
 - ❌ Update git config without permission
-- ❌ Run destructive commands (`push --force`, hard reset)
+- ❌ Amend commits, force-push or run `git reset`; use corrective commits only
 - ❌ Skip hooks (`--no-verify`, `--no-gpg-sign`)
 - ❌ Force push to main/master
-- ❌ Amend other developers' commits
+- ❌ Treat authorship as an exception to the no-amend rule
 
 **ALWAYS:**
-- ✅ Check authorship before amending: `git log -1 --format='%an %ae'`
+- ✅ Make corrective commits; root `CLAUDE.md` prohibits amend regardless of authorship
 - ✅ Use heredoc for commit messages (proper formatting)
-- ✅ Only commit when user explicitly requests
+- ✅ Commit only within existing operator authority; root `CLAUDE.md` includes standing delivery permission for the specified extension/web-wallet scope
 
 ---
 

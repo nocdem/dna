@@ -21,7 +21,7 @@ Quick reference for cryptographic algorithm key and component sizes.
 | **ML-KEM-1024 (FIPS 203)** | KeyGen coins (d ‖ z) | 64 | `QGP_MLKEM1024_COINS_BYTES` |
 | **Dilithium5** | Public Key | 2592 | ML-DSA-87 |
 | **Dilithium5** | Private Key | 4896 | ML-DSA-87 |
-| **Dilithium5** | Signature | 4627 | Variable (max 4627) |
+| **Dilithium5** | Signature | 4627 | Fixed-size ML-DSA-87 signature |
 
 ## Symmetric Cryptography
 

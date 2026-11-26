@@ -61,8 +61,12 @@ Corpus:
 fixture data fail the run. Rejections must match the upstream expected result;
 negative cases do not count as skips. Exact signature comparisons require the
 same explicit randomness as the reference, not merely successful round trips.
-`fixtures/manifest.json` pins compressed and uncompressed SHA-256, byte lengths,
-record counts and per-parameter counts. The build verifies these before unpacking.
+`fixtures/manifest.json` pins compressed and uncompressed SHA-256, uncompressed
+byte lengths, record counts and per-parameter counts. During CMake configuration,
+`unpack_fixture.py` checks the compressed hash, decompresses the fixture, then
+checks the uncompressed hash/length, magic and positive overall header record
+count against the manifest before writing the expanded file. It does not parse
+the records to recount per-parameter totals.
 `check_provenance.py` checks copied and reused source hashes and completeness.
 For a WASM build that one provenance test runs on the host; the cryptographic
 fixture tests themselves run in WASM/Node.

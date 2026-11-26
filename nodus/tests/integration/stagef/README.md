@@ -1,25 +1,36 @@
 # Genesis Protocol — Stage F Multi-Node Integration Harness
 
+> **Reading scope, 2026-11-13:** This guide combines current harness instructions
+> with dated implementation and run reports. Historical PASS counts, timings,
+> node layouts and live observations below have not been rerun by this audit.
+> The runner currently lists 20 scenarios; a skip is missing coverage. Commands
+> using Messenger/libdna are retained legacy paths: the approved
+> [encrypted-session decision](../../../../docs/plans/approved/2026-10-28-encrypted-sessions.md)
+> excludes Messenger from the new trusted-list/session release. Building its CLI
+> does not restore transport compatibility. Use the supported nodus-cli paths
+> described below; no current successful harness run is claimed here.
+
 7-node localhost cluster for testing consensus-affecting changes
 **before** production deploy. Catches block-identity / global-root
 divergence bugs that single-node unit tests miss.
 
-Mandatory per `MEMORY/feedback_genesis_protocol.md` before ANY
-witness / consensus / Merkle / fee / validator / chain_config ship, and
-before any chain-wipe deploy.
+Select required coverage under the root [Test selection](../../../../CLAUDE.md#test-selection)
+rules and follow session ownership requirements. Consensus-affecting changes
+require the affected unit tests and this harness at production and short-epoch
+settings; report parameters and skipped scenarios.
 
 ## Quick start
 
 ```bash
 # Build prerequisites
 cd /opt/dna/nodus/build     && make -j$(nproc)
-cd /opt/dna/messenger/build && make -j$(nproc)   # dna-connect-cli (libdna)
 
 # The ONE runner — the cometbft lane at production constants
 bash /opt/dna/nodus/tests/integration/stagef/genesis_protocol_v2.sh
 
 # The epoch-boundary scenario needs a SHORT-EPOCH build (it SKIPS at the
 # shipped 720 — a skip is not a pass); see "Environment" below.
+cd /opt/dna
 cmake -S nodus -B nodus/build-shortepoch \
       -DCMAKE_C_FLAGS="-DDNAC_EPOCH_LENGTH=15 -DDNAC_BLOCKS_PER_YEAR=20 \
                        -DDNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS=15 \
@@ -308,7 +319,7 @@ Phases:
    identity = tx_hash). Behaviour a scenario inherits: a scenario that
    counts ALL of `utxo_set` sees one more row; only
    `test_cmt_multisig.sh` spends it.
-3. **Phase 3** — the nineteen Comet scenarios in the EXPLICIT order the script's
+3. **Phase 3** — the twenty Comet scenarios in the EXPLICIT order the script's
    own header gives (`test_cmt_empty_blocks.sh` first, `test_p2p_seam_faults.sh`
    last — see "Order matters on the Comet lane"). **It does not glob
    `tests/*.sh`**: the list is explicit, so a red run means a red scenario.
@@ -736,7 +747,7 @@ production (4000-4004) so both can run simultaneously.
 | Script | Purpose |
 |---|---|
 | `genesis_protocol_v2.sh` | The runner (above): `stagef_up_v2.sh` + twenty explicit scenarios (split S5b adds `test_split_storage_restart.sh` just before `test_p2p_seam_faults.sh`; round 2 adds `test_cmt_rule_n_retire.sh`, tokenomics-v3 P2 adds `test_v2_rewards.sh` before it, `test_cmt_token_create.sh` follows `test_cmt_env_flood.sh`, W-B's `test_cmt_self_delegate.sh` follows `test_cmt_token_create.sh`, general multisig's `test_cmt_multisig.sh` follows `test_cmt_self_delegate.sh`, the blocksync port adds `test_cmt_blocksync.sh` between `test_v2_rewards.sh` and `test_cmt_rule_n_retire.sh`) + teardown. `--scenarios` runs against an already-up cluster. Reports SKIPs separately and says in as many words that a skip is not a pass. **Leaf budget:** claim/stake consume single-use node/user leaves each; mempool_flood spends node 4/5/6/7's own leaves; `test_cmt_claim_flood.sh` (R3 W4 package C) is the only scenario that reaches for the PUMP batch, in one call; `test_v2_epoch_boundary.sh` runs after it and ordinarily finds nothing left. A second run against the SAME cluster fails on the leaf-spending scenarios — correctly. **CLI-SPEND:** `test_cmt_env_flood.sh` spends the PUMP identity's claimed coins (self-sends — it needs `test_cmt_claim_flood.sh` first and never claims the batch itself), and the height pump used by `test_v2_epoch_boundary.sh` / `test_cmt_rule_n_retire.sh` claims **node 3's** genesis leaf in its first pump step (`STAGEF_PUMP_FUNDER_NODE`) — a leaf nothing else in the list claims; a scenario that SKIPs claims nothing. `test_cmt_token_create.sh` claims **node 1's** leaf (only if node 1 is not already funded) — `test_cmt_self_delegate.sh` and `test_cmt_multisig.sh` are the only other scenarios that may, under the same "only if not already funded" rule. **Phase 4:** a FAILED sweep stops the processes but keeps `$BASE_DIR` for inspection; only an all-green sweep tears down. |
-| `stagef_up_v2.sh` | The version-3 (**cometbft**) ceremony: no transaction and no cluster. The generated config carries `config_version = 3`, one shared `genesis_time_ms` (UTC ms, computed ONCE and written into every node's identical copy — the chain id hashes the whole document) and `initial_height = 1`. Each node runs the OFFLINE one-shot `nodus-server --derive-v2-genesis` against that one shared file **before anything is listening**, and agreement is CHECKED (all 7 chain ids must be identical, 64 hex / 32 bytes) rather than negotiated. Then spawns the 7 and asserts, per node, bounded by ATTEMPTS not a bare sleep, **FOUR** anti-vacuity lines: `chain role: COMETBFT`, `cometbft startup table built`, `cometbft lane LIVE`, AND that its Comet tip reaches height 1 (`stagef_cmt_wait_height <db> 1 3`) — every node can show role+startup+LIVE and still never produce. Once all seven have their first block, ONE `stagef_cmt_diff_at_floor "bring-up"` proves the seven first blocks are identical BEFORE any scenario runs. A node that shows the role but never goes live, or never produces, is a FAIL. Writes `pids.txt`, the pointer file and `$BASE_DIR/v2_genesis.conf` / `v2_genesis_pin` (64 hex). The genesis config names no consensus parameter except, ONLY when `STAGEF_EVIDENCE_MAX_AGE_BLOCKS` / `_DURATION_NS` are set (block pruning harness, Environment), `evidence_max_age_num_blocks` / `evidence_max_age_duration_ns` — unset, the file is byte-identical to before. Its nine `[treasury]` blocks are `balance = 0` except, ONLY when `STAGEF_TREASURY_POOL1_RAW` is set (archive storage reward harness, Environment), pool 1, whose balance is also added to `total_supply_raw` — unset, byte-identical. **P2P-PORT F6:** also writes `$BASE_DIR/nodus.json` (4002 auth, `network_file`, the harness-only `allow_duplicate_ip` / `addr_book_strict=false`) and, on a p2p-aware server (its `-h` lists `--network-file`), `$BASE_DIR/network.json` with an EMPTY pin and the seven `<p2p id>@127.0.0.1:<witness port>` peers (IDs from `nodus-cli whoami`); every ceremony runs with `-c nodus.json` and the script ASSERTS pin-auto: exactly one ceremony printed `network-file … pin-written`, six printed `pin-already-equal`, and the file pins exactly the chain id — plus, per node, the `p2p on … 7 persistent peer(s)` start line (config evidence; the mesh itself is proven by every node reaching height 1). An older server gets no network file (and the script says so) and meshes through the `-s` seeds. **What it does NOT prove:** that the seven can commit a block together under demand — that is the scenario suite's job. A green bring-up is a green BIRTH, not a green Comet lane. **Split S3 (`STAGEF_MODE` splitw / mixedw, "Harness modes"):** records the mode in `$BASE_DIR/stagef_mode`; starts every node's `nodus-server` first (split nodes with `--witness-external` on the command line — never a `nodus.json` key, which the ceremony, the combined nodes and every restart also read), keeping `pids.txt` lines 1-7 = node 1-7's server; then, per split node, waits (attempt-bounded) for its identity files and starts `nodus-witness` with the same arguments — `--witness-external` included, which `nodus-witness` requires — into `node<N>/witness.log`, appending its pid. The four lines are read from `stagef_node_log`; a split node must also show a live witness, no `chain role: COMETBFT` in the core's `nodus.log`, and `<data>/witness.sock`. |
+| `stagef_up_v2.sh` | The version-3 (**cometbft**) ceremony: no transaction and no cluster. The generated config carries `config_version = 5`, one shared `genesis_time_ms` (UTC ms, computed ONCE and written into every node's identical copy — the chain id hashes the whole document) and `initial_height = 1`. Each node runs the OFFLINE one-shot `nodus-server --derive-v2-genesis` against that one shared file **before anything is listening**, and agreement is CHECKED (all 7 chain ids must be identical, 64 hex / 32 bytes) rather than negotiated. Then spawns the 7 and asserts, per node, bounded by ATTEMPTS not a bare sleep, **FOUR** anti-vacuity lines: `chain role: COMETBFT`, `cometbft startup table built`, `cometbft lane LIVE`, AND that its Comet tip reaches height 1 (`stagef_cmt_wait_height <db> 1 3`) — every node can show role+startup+LIVE and still never produce. Once all seven have their first block, ONE `stagef_cmt_diff_at_floor "bring-up"` proves the seven first blocks are identical BEFORE any scenario runs. A node that shows the role but never goes live, or never produces, is a FAIL. Writes `pids.txt`, the pointer file and `$BASE_DIR/v2_genesis.conf` / `v2_genesis_pin` (64 hex). The genesis config names no consensus parameter except, ONLY when `STAGEF_EVIDENCE_MAX_AGE_BLOCKS` / `_DURATION_NS` are set (block pruning harness, Environment), `evidence_max_age_num_blocks` / `evidence_max_age_duration_ns` — unset, the file is byte-identical to before. Its nine `[treasury]` blocks are `balance = 0` except, ONLY when `STAGEF_TREASURY_POOL1_RAW` is set (archive storage reward harness, Environment), pool 1, whose balance is also added to `total_supply_raw` — unset, byte-identical. **P2P-PORT F6:** also writes `$BASE_DIR/nodus.json` (4002 auth, `network_file`, the harness-only `allow_duplicate_ip` / `addr_book_strict=false`) and, on a p2p-aware server (its `-h` lists `--network-file`), `$BASE_DIR/network.json` with an EMPTY pin and the seven `<p2p id>@127.0.0.1:<witness port>` peers (IDs from `nodus-cli whoami`); every ceremony runs with `-c nodus.json` and the script ASSERTS pin-auto: exactly one ceremony printed `network-file … pin-written`, six printed `pin-already-equal`, and the file pins exactly the chain id — plus, per node, the `p2p on … 7 persistent peer(s)` start line (config evidence; the mesh itself is proven by every node reaching height 1). An older server gets no network file (and the script says so) and meshes through the `-s` seeds. **What it does NOT prove:** that the seven can commit a block together under demand — that is the scenario suite's job. A green bring-up is a green BIRTH, not a green Comet lane. **Split S3 (`STAGEF_MODE` splitw / mixedw, "Harness modes"):** records the mode in `$BASE_DIR/stagef_mode`; starts every node's `nodus-server` first (split nodes with `--witness-external` on the command line — never a `nodus.json` key, which the ceremony, the combined nodes and every restart also read), keeping `pids.txt` lines 1-7 = node 1-7's server; then, per split node, waits (attempt-bounded) for its identity files and starts `nodus-witness` with the same arguments — `--witness-external` included, which `nodus-witness` requires — into `node<N>/witness.log`, appending its pid. The four lines are read from `stagef_node_log`; a split node must also show a live witness, no `chain role: COMETBFT` in the core's `nodus.log`, and `<data>/witness.sock`. |
 | `stagef_down.sh` | Kill PIDs + rm -rf the run dir. Kills EVERY line of `pids.txt`, so every process of a split node (`nodus-server` + `nodus-witness`, split S3; `nodus-server` + `nodus-storage`, split S5b, including a `nodus-storage` a scenario restarted; `nodus-core` + `nodus-witness` + `nodus-storage`, split S6, including every process `stagef_spawn_node` restarted) goes with the same loop. |
 | `stagef_diff.sh` | Read `global_root` + `block_id` from each node's witness DB (`v2_blocks`), assert identical across the 7, print. `--expect-height N` additionally requires each node's OWN latest height to equal N. **`--at-height N`** compares the ROW AT height N instead of each node's current latest — necessary because CreateEmptyBlocks means the chain keeps committing on its own, so "each node's own latest" races that ongoing production (seven sequential reads spanning even a fraction of a second can catch one node one idle block ahead of another and misreport it as divergence). Every scenario calls this through `stagef_env.sh`'s `stagef_cmt_diff_at_floor` wrapper, never bare. The legacy `blocks`/`state_root` branch is gone (R3 W4). **The comparison is always the 64 bytes** (B-08; before it only `--full` compared them): every call reads `hex(global_root)` and `hex(block_id)` whole, FAILs a node whose row is not exactly two 128-hex (64-byte) fields (the engine stores both as 64-byte BLOBs), and compares the full strings. **`--full`** (HF-9 WP7, plan §12 T-14; combines with every flag above) is still accepted and now only changes what is PRINTED: the whole 128-hex fields, where the default prints the first 8 bytes of each (the text it always printed). `test_cmt_hf9.sh` keeps calling `--full` on every comparison. It reads what is STORED, it recomputes no root. |
 | `stagef_env.sh` | Sourced by other scripts; exports `BASE_DIR`, ports, pubkey file paths, `STAGEF_*` overrides, the `stagef_dna` / `stagef_user_*` wrappers, `stagef_wait_ready`, and the **Comet-lane section**: `STAGEF_CMT_EMPTY_INTERVAL_MS` / `STAGEF_CMT_TIMEOUT_COMMIT_MS` (the two D-4 timing overrides, read from their exact source lines rather than hand-copied); `stagef_cmt_tip`; `stagef_cmt_wait_height` (a progress-bounded wait — a stall is N consecutive empty-block intervals with NO height increase, never a bare wall-clock cap); `stagef_cmt_wait_row DB SQL [N] [MAX_HEIGHTS]` — waits for a ledger EFFECT (a `COUNT(*)`-shaped SQL expression) to appear, with the SAME stall bound as `stagef_cmt_wait_height` (the chain's tip, not the row, is what must keep moving) AND a second, independent `MAX_HEIGHTS` bound (default 20): the stall bound alone waits FOREVER against a chain that keeps healthily committing while the awaited row never appears (measured: 34 minutes) — exceeding `MAX_HEIGHTS` past the call's starting tip returns a THIRD outcome (rc=2, "dropped, not delayed") distinct from a stall (rc=1); `stagef_cmt_diff_at_floor` (the race-free `stagef_diff.sh` wrapper). **CLI-SPEND pump:** `stagef_cmt_pump_ready DB` (a PURE feasibility check — submits nothing; call it directly, never in `$(...)`, it sets `STAGEF_PUMP_READY`), `stagef_pump_claim DB` (claims the funder node's genesis leaf and waits for the claimed coin as a ledger effect — `stagef_cmt_pump_to`'s first step when the funder holds no coin above the fee, once per call), `stagef_cmt_pump_to DB TARGET [N]` (drives the tip to TARGET with `nodus-cli v2-envelope spend` self-sends of the funder's largest coin minus `STAGEF_PUMP_FEE_RAW` — one input, one output, no dust; it passes `--no-consolidation`, because since nodus 0.25.2 the spend planner otherwise adds the funder's small native coins to a single spend, the 2-input shape then costs more than the fixed fee at the HF-1 gas price, and the CLI refuses the step — ONE in flight, each confirmed by its created `utxo_set` row via `stagef_cmt_wait_row` before the next; rc 0 reached / 1 stall / 2 dropped / 3 pump fault, never retried), `stagef_cmt_advance_to DB TARGET [N]` (the pump when ready, `stagef_cmt_wait_height` otherwise — what scenarios call), `stagef_consolidation_flag CLI` (prints `--no-consolidation` when that CLI's `v2-envelope spend` names the flag in its usage text, nothing otherwise — the OLD side of an upgrade scenario neither sweeps nor accepts it; the upgrade scenarios' own `--amount all --count 1` spends use it, B-05), `STAGEF_CMT_PUMP_BLOCK_S` (15 s — a JUDGMENT per-block pace for SKIP budgets only, derived in the file, not measured). The legacy PBFT leader-derivation helpers (`stagef_leader_entry`, `running_nodes`, `node_view`, `cluster_view_max`, `log_count`, the `VSET_*` constants) are gone with the lane (R3 W4). **P2P-PORT F6 section "THE 4004 MESH":** `stagef_network_file` (the path), `stagef_server_has_network_file BIN` (its `-h` lists `--network-file`), `stagef_p2p_id IDENTITY_DIR` (the `P2P ID:` line of `nodus-cli whoami`; FAILS on a CLI that prints none), `stagef_write_network_file PIN [DIR PORT ...]` (temp + rename; default the 7 nodes), `stagef_write_nodus_json`, `stagef_network_file_pin`. **Split S3 section "HARNESS MODES":** `STAGEF_MODE`, `STAGEF_NODUSWITNESS_BIN`, `stagef_mode` (the recorded `$BASE_DIR/stagef_mode`, else `$STAGEF_MODE`), `stagef_node_is_split N`, `stagef_node_witness_log N`, `stagef_node_log N` (the log carrying node N's witness lines — EVERY witness-line read goes through it), `stagef_node_witness_pid N` (pgrep on node N's data dir filtered by `/proc/<pid>/exe` = `STAGEF_NODUSWITNESS_BIN`), `stagef_split_skip_if NODE...` (SKIP 99 with the one-line reason when any named node is split — its witness or, split S5b, its storage). **Split S5b:** `STAGEF_NODUSSTORAGE_BIN`, `STAGEF_MIXEDS_SPLIT_NODES`, `stagef_node_is_storage_split N`, `stagef_node_storage_log N`, `stagef_node_storage_pid N` (`/proc/<pid>/exe` = `STAGEF_NODUSSTORAGE_BIN`), `stagef_node_core_pid N` (`/proc/<pid>/exe` = `STAGEF_NODUS_BIN`; exactly one or it fails), `stagef_spawn_storage N` (the bring-up's storage spawn line, appending to `storage.log`; prints the pid). **Block pruning, section "PER-NODE CONFIG":** `stagef_node_config N` — the ONE place a node's `-c` file is chosen: `$BASE_DIR/node<N>/nodus.json` when it exists, else the shared `$BASE_DIR/nodus.json` (the exact string every spawn passed before — no per-node file, no change); used by `stagef_core_cmd` (a CONFIG equal to the shared path is resolved through it, so `stagef_spawn_core` and `test_v2_partial_wipe.sh`'s `try_boot` follow it), `stagef_spawn_witness` and `stagef_spawn_storage`. `stagef_write_node_config N RETAIN` writes that file = the shared one + `"retain_blocks": RETAIN` (bare integer; temp + rename; refuses a non-integer, a shared file not ending in `}` or already naming the key; no jq). `stagef_remove_node_config N` returns the node to the shared file. All four binaries read the file through the same loader: a valid `retain_blocks` matters only where the witness runs, a MALFORMED one refuses the start of nodus-core / nodus-storage too. The derive ceremony and the out-of-sweep OLD/NEW and grow scenarios' inline spawns pass the shared path directly and never see a per-node file. **HF-6 6f-2:** `stagef_sha3_512_hex FILE` — the full SHA3-512 (128 lowercase hex, openssl, `stagef_voter_id`'s call) of a file's raw bytes: a kind-1 owner_fp and a `v2_consensus_keys.consensus_pk_hash` are exactly this over a `nodus.pk` (used by `stagef_hf6_owner.sh`; `test_hf6_edge.sh`'s rotation phase that also used it was deleted by HF-6 D1). A fault in this file breaks every scenario, not one. |
@@ -1446,7 +1457,7 @@ witness load stayed below the waiting run's.
 
 #### Order matters on the Comet lane too (R3 W3, C2d)
 
-The nineteen Comet scenarios are order-INDEPENDENT of each other's LEAVES
+The twenty Comet scenarios are order-INDEPENDENT of each other's LEAVES
 by construction (each spends only its own genesis allocation), but not of
 each other's TIMING or LOG STATE. `genesis_protocol_v2.sh`'s list is an
 explicit order for exactly these reasons — see its own header for the
@@ -1584,7 +1595,7 @@ set -euo pipefail
 # 1. baseline at a floor every node has already reached
 stagef_cmt_diff_at_floor "pre-<label>"
 
-# 2. submit via nodus-cli (v2-claim / v2-envelope) or dna-connect-cli;
+# 2. submit via supported nodus-cli (v2-claim / v2-envelope);
 #    the answer is the CheckTx verdict, NOT a block receipt
 "$STAGEF_NODUSCLI_BIN" ... v2-claim ...
 
@@ -1632,8 +1643,8 @@ compiled with small values in place of the shipped ones:
 
 | Parameter | Production | Harness | Why the override exists |
 |---|---|---|---|
-| `DNAC_EPOCH_LENGTH` | **720** (~72 min at the measured ≈ 6 s/block) | 15 | 720 blocks is a ~72 min wait before the first boundary; the runner's budget for the scenario is 30 min |
-| `DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS` | **17280** (~29 h) | 15 | no governance change could ever take effect inside a test run |
+| `DNAC_EPOCH_LENGTH` | **720** (blocks; elapsed time depends on block production) | 15 | The first boundary needs 720 blocks; the scenario defaults to a 30 min reachability budget (`STAGEF_EPOCH_BOUNDARY_BUDGET_S`) |
+| `DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS` | **17280** (blocks) | 15 | no governance change could ever take effect inside a test run |
 | `DNAC_BLOCKS_PER_YEAR` | **6307200** | 20 | the first halving sits 6.3 M blocks out — unreachable |
 | `DNA_V2_SEGMENT_BLOCKS` (archive segment P = 24 × `DNAC_EPOCH_LENGTH`, not a flag of its own) | **17280** | 360 (follows E = 15) | the first archive segment would be published at 17 280 + 1 440 — unreachable; at 720 the 17 280 is a compile-time assert (`shared/dnac/ledger_roots_v2.c`) |
 
@@ -1758,14 +1769,12 @@ short-epoch build). FIVE MORE things a green run does not say:
 2. **One machine, one validator paused at a time.** `test_cmt_dead_proposer.sh`
    stops exactly one of seven; nothing here exercises a genuine network
    partition, an f=2 Byzantine minority, or two validators down at once.
-3. **The CLI's own submit-confirmation print is not just unused here —
-   it is WRONG on this lane, unconditionally**, and no amount of
-   harness-side care changes that: `nodus-cli.c`'s `committed:
-   height=... index=...` line prints from response fields that are
-   always zero (see "What flips on the Comet lane", item 3, and "THE
-   CLI PRINTS LIE" above). A green Comet-lane run proves this harness
-   never trusted that line; it does not mean the line stopped printing,
-   and an operator reading raw CLI output by hand would still be misled.
+3. **Admission is not inclusion.** The old `committed: height=... index=...`
+   print was corrected in R3 W4-C delta 4: current `t6_submit_on` prints
+   `accepted: mempool CheckTx approved (inclusion follows in a later block)`.
+   That message still provides no committed height; scenarios must read the
+   transaction's ledger effect. The earlier defective print remains historical
+   context in the recorded reports above.
 4. **Block sync is exercised over a MODEST gap only.** Since the
    blocksync port (decision `2026-09-29-blocksync-before-testnet.md`) a
    restarted or joining node that is not the only validator starts with
@@ -1816,14 +1825,13 @@ short-epoch build). FIVE MORE things a green run does not say:
   own header for the order constraints (`test_cmt_empty_blocks.sh`
   first, `test_p2p_seam_faults.sh` last, `test_cmt_mempool_flood.sh`
   before `test_v2_epoch_boundary.sh`).
-- The chain produces a block every ≈ 6 s whether or not there is demand
-  (every block is a proof block — see "What flips" rule 1). A scenario
-  CAN reach a future height by waiting alone (`test_cmt_empty_blocks.sh`
-  is built entirely on this), but a wait must still be bounded by
-  PROGRESS (`stagef_cmt_wait_height`'s stall detection), never a bare
-  `sleep` for a fixed duration — the fact that waiting alone eventually
-  works is not permission to stop bounding how long it is allowed to
-  take.
+- Current node configuration sets `timeout_commit` to 4,000 ms and
+  `create_empty_blocks_interval` to 60,000 ms. Round-zero waiting depends on
+  pending work and `needProofBlock`; these settings do not promise a fixed
+  observed cadence or that every block is a proof block. The old ≈6 s result
+  above is a dated measurement. Continue to bound waits by the harness's
+  progress checks; no future-height or elapsed-time guarantee follows from
+  the configured interval alone.
 
 ## When the runner reports FAIL
 
@@ -1859,5 +1867,7 @@ check circular. Only end-to-end genesis + `test_cc_block_interval`
 + `test_cc_inflation` at 7/7 actually exercised the libdna ↔
 libnodus wire boundary.
 
-Rule: **Stage F genesis commit is the only real libdna ↔ libnodus
-parity proof.** Unit tests are necessary but not sufficient.
+The original rule referred to the historical libdna ↔ libnodus parity
+failure above. It does not establish current Messenger compatibility: that
+client is excluded by the approved encrypted-session decision. Current
+nodus-cli harness runs must report their own parameters, assertions and skips.

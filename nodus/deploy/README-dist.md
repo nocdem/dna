@@ -9,6 +9,7 @@ Built by `nodus/deploy/make-dist.sh` from one build directory. Contents:
 | `nodus-cli` | command-line client |
 | `nodus.service`, `nodus-core.service`, `nodus-storage.service`, `nodus-witness.service` | systemd units |
 | `install.sh` | the installer |
+| `README` | this installer guide |
 | `VERSION` | nodus version, arch, source commit, build type |
 | `SHA256SUMS` | SHA-256 of every file above |
 
@@ -21,7 +22,7 @@ No config, no identity and no address of any node is in this tarball.
 sha256sum -c SHA256SUMS            # install.sh checks it again before anything
 sudo ./install.sh --layout combined --dry-run     # print the plan
 sudo ./install.sh --layout combined               # nodus.service
-sudo ./install.sh --layout split                  # core + storage + witness
+sudo ./install.sh --layout split                  # first split install: all three; existing split: keep enabled packages
 sudo ./install.sh --layout split --no-witness     # core + storage
 sudo ./install.sh --layout split --no-storage     # core + witness
 ```
@@ -41,7 +42,15 @@ readable — `/etc/nodus.conf` as this installer writes it is mode 0600, so use 
 only. A host installed with another `--prefix` must keep using `install.sh` for
 every update — those two would put the new binaries where the units do not look.
 
-The installer refuses — changing nothing — when (in the order it checks):
+Before staging binaries/configuration or changing units, the installer checks the
+conditions below. A real run first checks arguments, payload and host binary
+compatibility, then root/systemctl availability, and acquires the exclusive
+`/run/lock/nodus-admin.lock` before reading configuration and unit state. It may
+create that root-owned 0600 lock file even if a later check refuses installation;
+the held lock is released on process exit. `--dry-run` skips lock acquisition,
+so its state observations do not reserve the host for a later install.
+
+The installer refuses when:
 - the arguments are wrong: no `--layout`, `--no-storage` / `--no-witness` with
   `--layout combined`, both of them together, a `--config` that is not a file;
 - `readlink -m` does not work on this host (GNU coreutils needed — the symlink
@@ -77,6 +86,10 @@ The installer refuses — changing nothing — when (in the order it checks):
   unless `--allow-downgrade` is given;
 - both layouts are enabled (`nodus` and a split unit), or `nodus-storage` /
   `nodus-witness` is enabled without `nodus-core`;
+- an existing split host has only core enabled, with no explicit package choice;
+- combined is requested on a split host with storage or witness removed: add the
+  missing package first with `nodus-cli package add storage` and/or
+  `nodus-cli package add witness` as the refusal message directs;
 - a split service is enabled but not asked for (it never removes one);
 - `nodus.addr_seq` exists both in the identity and the data directory.
 
@@ -102,12 +115,15 @@ hard fork voted on the chain — check §2.2's "Live hard forks" table first.
 
 ## Back to the combined server
 
-```
-systemctl disable --now nodus-core nodus-storage nodus-witness
-systemctl enable --now nodus
-```
+Use `install.sh --layout combined` so the installer checks the enabled package
+set before switching units. The combined server runs both storage and witness.
+If either package was removed from a split host, first restore it through
+`nodus-cli package add storage` and/or `nodus-cli package add witness`, as the
+installer directs. Do not bypass that package check by directly disabling the
+split units and enabling `nodus.service`.
 
-or run `install.sh --layout combined`. The binaries stay the version last
-installed; for an older version run that release's `install.sh --layout combined
---allow-downgrade`, under the hard-fork rule above. Full procedure:
+`install.sh` installs the binaries from its package. For a layout-only switch,
+use the same release currently installed. To install an older release, run that
+release's `install.sh --layout combined --allow-downgrade`, under the hard-fork
+rule above and the same package precondition. Full procedure:
 `nodus/docs/DEPLOY_RUNBOOK.md`, "tar.gz installer".

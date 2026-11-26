@@ -22,7 +22,7 @@ Internal DNA engine implementation with async task queue.
 | Function | Description |
 |----------|-------------|
 | `int dna_start_workers(dna_engine_t*)` | Start worker threads |
-| `void dna_stop_workers(dna_engine_t*)` | Stop worker threads |
+| `void dna_stop_workers(dna_engine_t*)` | Stop worker threads, then free the parameters of tasks still queued |
 | `void* dna_worker_thread(void*)` | Worker thread entry point |
 | `void* dna_engine_setup_listeners_thread(void*)` | Background thread for DHT listener setup (avoids deadlock) |
 
@@ -32,7 +32,7 @@ Internal DNA engine implementation with async task queue.
 |----------|-------------|
 | `void dna_execute_task(dna_engine_t*, dna_task_t*)` | Execute task |
 | `dna_request_id_t dna_next_request_id(dna_engine_t*)` | Generate next request ID |
-| `dna_request_id_t dna_submit_task(dna_engine_t*, dna_task_type_t, ...)` | Submit task to queue |
+| `dna_request_id_t dna_submit_task(dna_engine_t*, dna_task_type_t, ...)` | Submit task to queue; takes ownership of heap parameters and frees them (via `dna_free_task_params`) if the full queue rejects the task |
 | `void dna_dispatch_event(dna_engine_t*, const dna_event_t*)` | Dispatch event to callback |
 
 ### Task Handlers - Identity
@@ -280,4 +280,4 @@ Backup/restore run on joinable worker threads joined in `dna_engine_destroy` (th
 
 ---
 
-*Module coverage: all 22 engine modules in `src/api/engine/` are represented above. Last reconciled against source 2026-07-08.*
+*The current library build lists 23 `dna_engine_*` modules plus four support files in `src/api/engine/`. See that directory's [module inventory](../../src/api/engine/README.md) and the authoritative shared/static source lists in `messenger/CMakeLists.txt`. This page is not an exhaustive API reference; call-control functions are documented in [calls.md](calls.md). The preceding historical reconciliation date was 2026-07-08.*

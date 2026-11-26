@@ -293,12 +293,15 @@ Types: `nodus_v2_evm_req_t`, `nodus_v2_evm_built_t`, `nodus_v2_evm_err_t`,
 
 ### 6.1 Schema S17 and the log scan (`nodus/src/witness/nodus_witness_v2_schema.h`)
 
-S17 is the live rung: one atomic migration creating, empty, `evm_accounts`,
+S17 introduced the EVM tables: one atomic migration creating, empty, `evm_accounts`,
 `evm_slots`, `evm_code`, `evm_code_refs`, `evm_tickets`, `evm_meta` (row
 created by `state_init`, not the rung), `v2_evm_reserve` (row `(1, 0)`
 written by the rung), `evm_trie_nodes`, and the NODE-LOCAL receipt / log
 index `evm_receipts` / `evm_logs` (no root reads them). An S16 version-3
-DB is migrated in place at open; version 18+ fails closed. The §18
+DB is now migrated through the later rungs to S20 at open. The standalone
+S17 migration rejects later schema versions; this is not the current database
+open policy. The at-open S20 migration accepts S16–S19 and cascades through
+the intervening rungs. The §18
 `evm_logs` cursor scan walks indexes in (global_height, item_index,
 log_index) order with an examined-row and gas work bound. Design:
 integration design rev 3 §4-§7, §18; red-team 1 F4.
@@ -307,7 +310,7 @@ integration design rev 3 §4-§7, §18; red-team 1 F4.
 |----------|-------------|
 | `int nodus_witness_db_migrate_v2s17(nodus_witness_t *w)` | Atomic S17 migration; below 16 runs the S9…S16 chain first, then 16 → 17 with the in-transaction revalidation. `0` migrated or already 17 (idempotent) / `-1` failure with full rollback of the running stage, incl. an unknown user_version (18+). |
 | `int nodus_witness_db_migrate_v2s17_ex(nodus_witness_t *w, nodus_v2s17_mig_fail_t fail_at)` | Test variant: deterministic abort inside the 16 → 17 transaction (`V2S17MIG_FAIL_*`). |
-| `int nodus_witness_db_ensure_v2s17_indexes(nodus_witness_t *w)` | Create the scan indexes `evm_receipts_by_pos` and `evm_logs_by_addr` on a DB AT S17 when absent (one BEGIN IMMEDIATE, version re-read inside); other versions: nothing. Indexes only — never a table, column, row or user_version change. Called at open after the S17 rung. `0` present / created / not S17; `-1` fault or a same-named index with other key columns. |
+| `int nodus_witness_db_ensure_v2s17_indexes(nodus_witness_t *w)` | Create the scan indexes `evm_receipts_by_pos` and `evm_logs_by_addr` on a DB at S17–S20 when absent (one BEGIN IMMEDIATE, version re-read inside); other versions: nothing. Indexes only — never a table, column, row or user_version change. Called at open after the current schema migration. `0` present / created / outside S17–S20; `-1` fault or a same-named index with other key columns. |
 | `int nodus_witness_evm_logs_scan(nodus_witness_t *w, const nodus_evm_logs_scan_t *q, nodus_evm_logs_page_t *out)` | The §18 `evm_logs` cursor scan. Each `sqlite3_step` is one examined row; a step runs only within `max_examined` and `gas_cap` (gas = examined × `NODUS_EVM_RPC_GAS_PER_ROW` 2100 + bytes × `NODUS_EVM_RPC_GAS_PER_BYTE` 8). Topic filters compared in C. A scan stopping before `th` returns `truncated = 1` and `next`; resuming skips no match and repeats none. Pure read, no clock; fail-closed on a row outside its shape. `0` (free with `_page_free`) / `-1` (rows freed; `examined` / `gas` still report the work). |
 | `void nodus_witness_evm_logs_page_free(nodus_evm_logs_page_t *p)` | Free a scan page's rows. |
 

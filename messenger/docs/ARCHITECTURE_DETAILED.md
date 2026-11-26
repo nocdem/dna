@@ -1,6 +1,17 @@
 # DNA Connect - Comprehensive Architecture Documentation
 
-**Version:** 0.11.18 | **Nodus:** v0.19.19 | **Flutter:** v1.0.0-rc241 | **Last Updated:** 2026-08-27 (audit pass) | **Phase:** 7 (Flutter UI)
+**Versions reported at 2026-08-27 sync:** library 0.11.18 | Nodus v0.19.19 | Flutter v1.0.0-rc241 | **Phase at sync:** 7 (Flutter UI)
+
+> **Current scope (2026-11-13):** DNA Connect is EOL. This reference mixes
+> dated architecture snapshots with later updates; it is not a fully synchronized
+> description of the current tree or a fresh deployment observation. Use
+> [the component instructions](../CLAUDE.md), [function reference](functions/README.md)
+> and [current Nodus reference](../../nodus/README.md) for their respective scope.
+> The frozen Messenger caller does not supply the mandatory trust configuration
+> for current 4001 sessions and fails client initialization, as explicitly intended
+> by the approved session migration; see [DHT functions](functions/dht.md).
+> The historical deployment commands and cluster tables below do not establish
+> current availability or authorize a deployment.
 
 > ⚠ **STALE-ZONE WARNING (2026-08-27 doc-vs-code audit).** The security-relevant
 > errors in this document were fixed (SQLCipher rows, dead `dht_context` API,
@@ -11,10 +22,10 @@
 > §8.1/§12.2 per-fingerprint `<fp>/keys/<fp>.dsa` layout (real layout is flat
 > `keys/identity.dsa`), §9.1 wallet `.json` file table (removed v1.7.0), §9.9
 > roster paragraph (stake-delegation-v1 MERGED long ago; committee is chain-derived,
-> self-stake is >=10M since Ledger V2 S3), §10.4 function counts, §12.1 "Try P2P
+> the pre-HF-6 stake figure is historical; the generation-4-or-later minimum is governed by parameter 19), §10.4 function counts, §12.1 "Try P2P
 > Send" flow (removed v0.4.62). A full rewrite is queued as its own doc season.
 
-This document provides a complete technical architecture reference for DNA Connect, derived entirely from source code analysis.
+This document retains architecture descriptions and historical source-analysis notes for DNA Connect. The warning above identifies known stale sections; remaining details require verification before use.
 
 ---
 
@@ -778,7 +789,12 @@ typedef struct {
 
 > **Note (v0.9.0+):** Presence is tracked natively by Nodus server. No DHT PUT for presence. Connected clients are tracked server-side and queried via batch TCP call (60s heartbeat). Status transitions fire C events (`DNA_EVENT_CONTACT_ONLINE`/`OFFLINE`) directly to Flutter -- no Dart-side polling (v0.9.10+).
 >
-> **Note (v0.5.6 / v0.9.12):** Nodus client SDK now runs an internal read thread that handles all TCP reading via blocking `epoll_wait`. Push notifications (value_changed, ch_ntf, offline messages) are delivered instantly via callbacks. `nodus_client_poll()` is a no-op when the read thread is running. Zero battery impact (kernel wait queue, no CPU spin).
+> **Current SDK scheduling:** A successful native connection attempts to start
+> a read thread; the ready loop requests 100 ms TCP polls and checks keepalive.
+> External `nodus_client_poll()` returns without polling while that thread runs.
+> The browser build uses no read thread and drives maintenance through
+> `nodus_client_tick()`. Neither zero battery cost nor instantaneous delivery is
+> established by this scheduling; see [Nodus integration](DNA_NODUS.md).
 
 ### 6.4 Core Operations
 
@@ -1314,7 +1330,15 @@ Minimal transaction builder for DNA name registration and token transfers.
 
 ### 9.9 DNAC Witness Consensus (Chain-State-Authoritative Roster)
 
-DNAC (DNA Chain) is the project's own UTXO chain. Double-spend prevention uses BFT witnessing embedded in `nodus-server` (not a separate binary). Since stake-delegation-v1 merged (2026-04) the voting authority on `main` IS the **stake-weighted committee derived from on-chain state** — since Ledger V2 S3 (v0.19.0) served from per-epoch persisted validator-set snapshots, with governance-driven size (`TARGET_ACTIVE_COUNT`, 7 default) and self-stake **>= 10M DNAC** (not exactly 10M). The paragraph below describes that design as it was written pre-merge:
+DNAC (DNA Chain) is the project's own UTXO chain. Its chain witness can run
+inside `nodus-server` or as the separate `nodus-witness` process; process
+availability does not itself register a validator or grant a committee seat.
+Voting authority comes from persisted, chain-derived committee snapshots,
+with size governed by `TARGET_ACTIVE_COUNT`. Under generation 4 or later,
+a new self-bond must meet chain-config parameter 19 `STAKE_MIN` (compiled
+default 2M NODUS), with node consent and the applicable chain-name requirement.
+The paragraphs below preserve the pre-HF-6 design history rather than current
+bond, process-layout or transaction-format requirements.
 
 Historically (pre-merge framing): on the `stake-delegation-v1` feature branch this was **replaced with a stake-weighted deterministic top-7 committee derived from on-chain state**. The witness roster and the client-side discovery path (`dnac_discover_witnesses()`) both consult the committee snapshot committed to chain via Merkle `state_root` — not DHT registrations, not TCP 4002 peer lists, not any routing-derived heuristic. Consequences:
 
@@ -1511,8 +1535,8 @@ dna_request_id_t dna_engine_get_registered_name(engine, callback, user_data);
 
 ### 11.4 FFI Bindings
 
-Native library bindings generated via `ffigen`:
-- `lib/ffi/dna_bindings.dart` - Auto-generated bindings
+Native library bindings are hand-written from `dna_engine.h`:
+- `lib/ffi/dna_bindings.dart` - Hand-written bindings
 - `lib/ffi/dna_engine.dart` - High-level Dart wrapper
 
 ### 11.5 Theming

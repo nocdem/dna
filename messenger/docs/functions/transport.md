@@ -20,7 +20,7 @@ Transport layer providing offline message queue. Presence is handled natively by
 | `int transport_start(transport_t*)` | Start DHT bootstrap |
 | `void transport_stop(transport_t*)` | Stop transport layer |
 | `void transport_free(transport_t*)` | Free transport context |
-| `int transport_deliver_message(transport_t*, const uint8_t*, size_t)` | Deliver message via registered callback |
+| `int transport_deliver_message( transport_t *ctx, const uint8_t *peer_pubkey, const uint8_t *data, size_t len )` | Deliver message via registered callback |
 
 ### Presence System
 
@@ -41,7 +41,7 @@ Presence is handled natively by Nodus server (v0.9.0+). The legacy `transport_re
 
 | Function | Description |
 |----------|-------------|
-| `int messenger_transport_init(messenger_context_t*)` | Initialize transport for messenger (DHT bootstrap + presence registration) |
+| `int messenger_transport_init(messenger_context_t *ctx, bool minimal)` | Initialize and start messenger transport; minimal mode skips presence-cache initialization |
 | `void messenger_transport_shutdown(messenger_context_t*)` | Shutdown transport and release resources |
 
 ### Messaging
@@ -125,7 +125,7 @@ Net-layer package N1 (decision `docs/plans/decisions/2026-10-19-kurultay-26b-sum
 | `NODUS_NET_IS_EINPROGRESS(e)` | `EINPROGRESS` | `WSAEWOULDBLOCK` |
 | `NODUS_NET_IS_EINTR_IO(e)` | `EINTR` | never (`0 && (e)`; the sockets are non-blocking) |
 | `NODUS_NET_IS_PEER_GONE(e)` | `EPIPE`, `ECONNRESET`, `ENOTCONN`, `ESHUTDOWN` | `WSAECONNRESET`, `WSAECONNABORTED`, `WSAESHUTDOWN`, `WSAENOTCONN` |
-| `NODUS_NET_IS_CONNABORTED(e)` | `ECONNABORTED` (accept: retry) | `WSAECONNRESET` or `WSAECONNABORTED` — ⚠ NOT GROUNDED in this tree (no Windows accept path exists yet); not used by any Windows build in N1; since N3 (0.26.15) the 4004 host's accept path uses it (`nodus_p2p_host.c:753`) and that file compiles for Windows, while the header still says "re-read before N3" (`nodus_net_poll.h:281-285`) — no Windows program runs the host |
+| `NODUS_NET_IS_CONNABORTED(e)` | `ECONNABORTED` (accept: retry) | `WSAECONNRESET` or `WSAECONNABORTED` — current header documents the N3 Windows-build `io_accept` caller and explicitly labels this mapping unverified against Microsoft documentation. Matching errors retry within `NODUS_P2P_ACCEPT_BUDGET`; other errors end this pass. This source description does not establish native Windows runtime behavior. |
 
 ### Changed fields of the 4004 host's io seam (N1, 0.26.14; declared in `nodus/src/net/nodus_p2p_host.h` since N3, 0.26.15 — `nodus_witness_p2p.h` before)
 

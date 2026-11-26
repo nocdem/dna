@@ -183,8 +183,9 @@ files outside that allowlist. This server is for local previews.
   (`assets/artwork/extension-v3.webp` on the page, `extension-card-v3.webp` on the card).
 - `connect.html`, `wallet.html`, `identity.html`, `chain.html`, `evm.html`,
   `scan.html`: individual product pages; Connect also hosts features and
-  downloads. `evm.html` (Nodus EVM, added 2026-10-07) waits for the EVM
-  activation before publication — see the change record.
+  downloads. `evm.html` (Nodus EVM, added 2026-10-07) is in the public
+  preview/package manifest; its publication is recorded in the 2026-10-08
+  change record below.
 - `connect-soon.html`: the Nodus Connect coming-soon page (first to the web,
   inside the Nodus web wallet; same 24-word recovery phrase; DNA Connect apps no
   longer distributed), with a button to the web wallet. Reached from the
@@ -369,6 +370,10 @@ and live hash checks separately. Keep backups and deployment records outside
 public roots, and upload verified assets before the HTML that links to them.
 
 ## Validation
+
+For preview-server changes, `npm test` runs local HTTP regression tests against
+a loopback indexer stub, including Scan stake-release and EVM-contract reads.
+It makes no live-network requests.
 
 Before running checks, read this section in full. This is an isolated static
 website; the C/Flutter suites do not exercise it and are not needed for it.

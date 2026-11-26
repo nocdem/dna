@@ -27,16 +27,24 @@ This directory previously contained deprecated legacy code. All contents have be
 - Deleted: 2026-01-01
 - Functions migrated to appropriate modules
 
-## Current UI
+## Replacement UI recorded on 2026-01-08
 
-All UI development is done in **Flutter**:
+The January record directed UI work to **Flutter**:
 - Location: `dna_messenger_flutter/`
 - Build: `cd dna_messenger_flutter && flutter run`
 
-## CLI Tool
+## Replacement CLI recorded on 2026-01-08
 
-For testing and debugging, use:
+The January record directed testing and debugging to:
 - `dna-connect-cli` (built with main project)
+
+These are historical replacement directions, not current development or tool
+instructions. DNA Connect and its Flutter app are now EOL; see
+[messenger/CLAUDE.md](../CLAUDE.md) and the
+[2026-10-01 decision](../../docs/plans/decisions/2026-10-01-dna-connect-eol.md).
+Under current messenger instructions and the [root permission rules](../../CLAUDE.md), DNA Connect, libdna and
+`dna-connect-cli` are not used as operational tools; chain work uses
+`nodus/build/nodus-cli`. This notice does not re-verify the January deletion events.
 
 ---
 

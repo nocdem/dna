@@ -86,8 +86,8 @@ before calling it.
 
 | Function | Description |
 |----------|-------------|
-| `int messenger_delete_message_full(messenger_context_t*, const char *fp, const char *hash, bool is_outgoing)` | Delete single message: local delete + outbox rebuild (if sent) + DELETE notice |
-| `int messenger_delete_conversation_full(messenger_context_t*, const char *fp)` | Delete all messages with contact: batch delete + outbox rebuild + DELETE_CONVERSATION notice |
+| `int messenger_delete_message_full(messenger_context_t *ctx, int message_id, bool send_notices)` | Delete local message by ID; this function ignores `send_notices` (engine layer handles notices) |
+| `int messenger_delete_conversation_full(messenger_context_t*, const char *fp)` | Delete local conversation messages; return the deleted count or -1 on error |
 | `int messenger_delete_all_messages(messenger_context_t*)` | Delete all messages across all contacts |
 | `int messenger_send_delete_notice(messenger_context_t*, const char *recipient_fp, int action, const char **hashes, int hash_count)` | Send DELETE notice message via outbox (encrypted, signed) |
 
@@ -191,9 +191,9 @@ fetch and import, eliminating the need for per-device IKP extraction.
 
 | Function | Description |
 |----------|-------------|
-| `int gek_sync_to_dht(dht_ctx, identity, kyber_pub, kyber_priv, dilithium_pub, dilithium_priv)` | Export all local GEKs to DHT (self-encrypted) |
-| `int gek_sync_from_dht(dht_ctx, identity, kyber_priv, dilithium_pub, imported_out)` | Fetch GEKs from DHT and import missing entries |
-| `int gek_auto_sync(dht_ctx, identity, kyber_pub, kyber_priv, dilithium_pub, dilithium_priv)` | Auto-sync: fetch from DHT, then publish local |
+| `int gek_sync_to_dht( const char *identity, const uint8_t *kyber_pubkey, const uint8_t *kyber_privkey, const uint8_t *dilithium_pubkey, const uint8_t *dilithium_privkey )` | Export all local GEKs to DHT (self-encrypted) |
+| `int gek_sync_from_dht( const char *identity, const uint8_t *kyber_privkey, const uint8_t *dilithium_pubkey, int *imported_out )` | Fetch GEKs from DHT and import missing entries |
+| `int gek_auto_sync( const char *identity, const uint8_t *kyber_pubkey, const uint8_t *kyber_privkey, const uint8_t *dilithium_pubkey, const uint8_t *dilithium_privkey )` | Auto-sync: fetch from DHT, then publish local |
 | `int messenger_gek_auto_sync(void *ctx)` | High-level wrapper: loads keys internally, calls gek_auto_sync (v0.6.53+) |
 
 **Call Sites (v0.6.54+):**
@@ -230,14 +230,14 @@ Database-level encryption uses SQLCipher v4.6.1 (added in v0.9.160).
 
 | Function | Description |
 |----------|-------------|
-| `int message_backup_save(ctx, sender, recipient, plaintext, sender_fp, timestamp, is_outgoing, group_id, message_type, offline_seq)` | Save plaintext message to local backup (v14) |
+| `int message_backup_save(message_backup_context_t *ctx, const char *sender, const char *recipient, const char *plaintext, const char *sender_fingerprint, time_t timestamp, bool is_outgoing, int group_id, int message_type)` | Save plaintext message to local backup (v14) |
 | `bool message_backup_exists(ctx, content_hash)` | Check if message exists (v16: by SHA3-256 content hash) |
 | `int message_backup_delete(message_backup_context_t*, int)` | Delete message by ID |
 | `int message_backup_delete_conversation(ctx, fingerprint)` | Delete all messages with a specific contact |
 | `int message_backup_delete_all(message_backup_context_t*)` | Delete all messages |
 | `int message_backup_delete_by_content_hash(ctx, content_hash)` | Delete message by content hash |
 | `int message_backup_mark_deleted_by_sender(ctx, content_hash)` | Set deleted_by_sender flag for a message |
-| `char* message_backup_get_content_hash_by_id(ctx, message_id)` | Get content hash for a message by ID (caller frees) |
+| `int message_backup_get_content_hash_by_id(message_backup_context_t *ctx, int message_id, char *hash_out, size_t hash_out_size)` | Copy content hash into caller-provided buffer (at least 65 bytes); return 0 on success, -1 on error |
 | `int message_backup_get_all_content_hashes(ctx, fingerprint, hashes_out, count_out)` | Get all content hashes for a contact's messages |
 | `void message_backup_free_messages(backup_message_t*, int)` | Free message array |
 

@@ -52,22 +52,36 @@ One node at a time for a rolling deploy; all nodes at once for a stop-all.
 
 ### Choosing rolling vs stop-all
 
+**Current chain policy:** the final pre-testnet wipe was September 30, 2026;
+there are no further testnet wipes. Consensus changes use height-activated
+hard forks: ship the rule inert, upgrade every node in the observed deployment,
+then vote the activation height (§2.2). See
+[Kurultay #27 item 9](../../docs/plans/decisions/2026-10-20-kurultay-27-summary.md)
+and the [superseded September 26 wipe clause](../../docs/plans/decisions/2026-09-26-keyless-service-pools-and-no-wipe.md).
+A supported schema migration preserves the chain; a schema number alone does
+not select a wipe or stop-all. Use stop-all only for a specifically documented
+cutover, preserving chain data. Old chain-birth/wipe recipes below are historical.
+Node counts in dated hard-fork rows describe those recorded rollouts; a new
+rollout must cover every node in the observed current deployment.
+
 | Change | Deploy mode |
 |---|---|
-| Anything that changes **which blocks are valid** (verify/admission rules, fee gates, consensus checks) | **STOP-ALL** |
-| `state_root` format / wire format / DB schema | **STOP-ALL + chain wipe** |
-| Any consensus change (the cometbft port's `cmt_*`, the application's ABCI rows, the genesis document) | **STOP-ALL + fresh chain** — a version-3 chain has no migration; §2.1 explains why there is no `pbft_state` step any more |
+| A consensus validity change (verify/admission rules, fee gates, consensus checks) | Height-activated hard fork under §2.2; deploy the inert rule everywhere before activation. No fresh chain. |
+| `state_root` / consensus wire change, or a supported DB schema migration | Consensus changes follow the height-activated upgrade procedure; supported schema migrations use the documented backup/upgrade path (§4.1). No chain wipe. |
+| A specifically documented transport/process cutover requiring all nodes stopped | Follow that cutover’s stop-all procedure without replacing the chain (for example §2.3). A new genesis/fresh chain is not an ordinary upgrade. |
 | A **height-activated** rule that is inert until a chain-config vote turns it on (HF-1 gas price, nodus 0.19.80; HF-2 param 7; HF-3 param 8; HF-4 param 9 — the rule-set generation switch, nodus 0.23.10) | **Rolling** binary upgrade (the rule is byte-identical to the old binary while no row exists) — then the vote, ONLY after 7/7 run the new binary. §2.2 |
 | HF-5 Nodus EVM (nodus 0.24.1 — 0.24.0 was never deployed and votes a different D; param 14 `EVM_ACTIVE`, rule-set generation 3) — a release that also migrates the witness DB to schema **S17** at its first open | **Rolling**, one node at a time, but every node through **§4.1** (stop it, copy its data directory, only then start the new binary — the previous binary cannot open an S17 database). The `EVM_ACTIVE` vote is a §2.2 procedure, ONLY after 7/7 run the new binary |
 | HF-6 validator owner/node roles + storage (nodus 0.26.0; param 18 `RULESET_GEN_ROLES`, rule-set generation 4 — in force since 176100) — a binary that carries witness schema **S18** (the `v2_validator_roles` table the generation-4 edge requires) | **Rolling**, one node at a time, every node through **§4.1** as for HF-5 (S18 is a schema migration). The `RULESET_GEN_ROLES` vote is a §2.2 procedure, ONLY after 7/7 run the new binary, their startup D4 lines are identical and `chain_config_history` on 7/7 holds no param-16 row; **param 16 is never proposed** (an old binary accepts it, a new one refuses it — a split; a committed one blocks HF-6 for good) |
 | HF-7 the roots generation (nodus 0.26.17; param 22 `RULESET_GEN_ROOTS`, rule-set generation 5 — **in force since 282684**, voted in 281957) — a binary that carries witness schema **S19** (`v2_replay` + `v2_domain_heads.last_upd_hash`; the generation-5 edge refuses any other schema) | Expected: **Rolling**, one node at a time, every node through **§4.1** as for HF-5 / HF-6 (S19 is a schema migration). The `RULESET_GEN_ROOTS` vote is a §2.2 procedure, ONLY after 7/7 run the new binary and their D5 startup lines are identical: `HF-7 rule-set generation 5 vote D5 0x6f4c60640dd57094 (param 22 RULESET_GEN_ROOTS, switch spec v1), built from git commit …` (printed after the HF-6 D4 line by `nodus_witness.c`; an EVM-enabled build re-derives D5 at start and refuses to start on a mismatch) |
-| HF-9 the keyed-trie generation (rule-set generation 6; param 24 `RULESET_GEN_TRIE`, param 25 `STORAGE_COPIES`) — nodus 0.26.35 (operator 2026-11-08: "versiyonu güncelle") — **VOTED in 621821, effective 639200 — not yet in force** (operator 2026-11-09: "2 epoc sonra oylama yapip alalim canliya hf9 u", then "gönder onaylıyorum.") — a binary that carries witness schema **S20** (supply running totals, the keyed-trie tables, the 24 dirty-capture triggers, the retained-assignment tables; `nodus_witness_v2_schema.h`) | Expected: **Rolling**, one node at a time, every node through **§4.1** as for HF-5 / HF-6 / HF-7 (S20 is a schema migration: the previous binary does not open an S20 database, so each node needs its pre-S20 data-directory copy before the new binary starts). The `RULESET_GEN_TRIE` vote is a §2.2 procedure ("HF-9" below), ONLY after every node runs the new binary and their D6 startup lines are identical: `HF-9 rule-set generation 6 vote D6 0x1f12a7f0b824ae45 (param 24 RULESET_GEN_TRIE, switch spec v1), built from git commit …` (printed after the HF-7 D5 line by `nodus_witness.c`; an EVM-enabled build re-derives D6 at start and refuses to start on a mismatch), and after the shadow window below |
+| HF-9 the keyed-trie generation (rule-set generation 6; param 24 `RULESET_GEN_TRIE`, param 25 `STORAGE_COPIES`) — nodus 0.26.35 (operator 2026-11-08: "versiyonu güncelle") — **VOTED in 621821, IN FORCE from 639200** (edge at the end of 639199, 2026-11-10 10:59:48Z; edge line, roots 639198-639202 and the 639360 boundary line identical 8/8, read 2026-11-10 11:28Z) (operator 2026-11-09: "2 epoc sonra oylama yapip alalim canliya hf9 u", then "gönder onaylıyorum.") — a binary that carries witness schema **S20** (supply running totals, the keyed-trie tables, the 24 dirty-capture triggers, the retained-assignment tables; `nodus_witness_v2_schema.h`) | Expected: **Rolling**, one node at a time, every node through **§4.1** as for HF-5 / HF-6 / HF-7 (S20 is a schema migration: the previous binary does not open an S20 database, so each node needs its pre-S20 data-directory copy before the new binary starts). The `RULESET_GEN_TRIE` vote is a §2.2 procedure ("HF-9" below), ONLY after every node runs the new binary and their D6 startup lines are identical: `HF-9 rule-set generation 6 vote D6 0x1f12a7f0b824ae45 (param 24 RULESET_GEN_TRIE, switch spec v1), built from git commit …` (printed after the HF-7 D5 line by `nodus_witness.c`; an EVM-enabled build re-derives D6 at start and refuses to start on a mismatch), and after the shadow window below |
 | Logging, metrics, non-consensus tooling | Rolling, one node at a time |
 
-**Why stop-all for validity changes:** during a rolling window the cluster runs mixed
+**Why activation coordination matters:** during a rolling window the cluster runs mixed
 versions. If the new binary accepts a block the old one rejects (or vice versa), the
 disagreement *is* a chain split. This is not hypothetical — it is the failure mode the
-v0.18.17 fee-gate fix was written to remove.
+v0.18.17 fee-gate fix was written to remove. The current hard-fork procedure
+avoids changing validity during that window: activation follows the complete
+binary rollout; a historical stop-all rule does not authorize a wipe.
 
 ⚠ **The code will NOT stop you from getting this wrong.** The old mixed-version
 fail-fast lived in `nodus_witness_bootstrap.c`, which was deleted with the legacy lane
@@ -463,8 +477,11 @@ above), not in the installer.
 
 ## 1. Archive on-disk witness chain state
 
-Required before any **chain-wipe** deploy (state_root format change, witness chain
-format change). Not required for an ordinary code deploy.
+**Historical pre-testnet wipe procedure.** This archive-and-clear recipe is
+retained for provenance of old chain replacement, not as a current testnet
+deployment step. Current upgrades preserve chain data; use §4.1 for the required
+per-node pre-migration backup. A node-specific rejoin/recovery is a separate
+operation and does not replace the network chain.
 
 **First: find the real data directory. Do not assume it.**
 
@@ -511,7 +528,12 @@ ls -la "$DATA_DIR/archive/$TS/"     # MUST list .db and, if WAL was active, -wal
 
 ---
 
-## 1.5 Birth of the Ledger V2 chain — the one-time ceremony (v0.19.37)
+## 1.5 Birth of the Ledger V2 chain — historical one-time ceremony (v0.19.37)
+
+**Historical chain birth, not a current upgrade recipe.** The chain-replacement
+steps below do not authorize another testnet wipe. The later subsection
+"Joining a node to an existing V2 chain" describes a separate same-chain operation;
+it does not require repeating the chain-birth or fleet-wide removal steps.
 
 **This is a HARD CUTOVER.** There is no migration, no coexistence, no V1→V2
 path. Every node stops, its V1 chain files are removed, each node derives the V2
@@ -704,8 +726,19 @@ chain id — a version-3 chain has no genesis block to pin a BlockID to; the
 nodus-server --v2-genesis-pin <64 hex chars> -d "$DATA_DIR"
 ```
 
-It pulls the genesis bundle (format v3: the six base tables plus the genesis
-document) from peers and adopts it only if the bundle re-derives to the pinned
+It pulls the current genesis bundle (format v5, magic `NDS.GBUNDLE.v5\0\0`)
+from peers. It carries the manifest, six genesis-time base tables in fixed order
+(`validators`, `delegations`, `chain_config_history`, `supply_tracking`,
+`validator_stats`, `v2_treasury`), and the canonical genesis document. The
+root-layout K2 change removed `epoch_state` (v3 → v4); final pre-testnet W-A
+added `v2_treasury` (v4 → v5). Current code refuses the retired v3/v4 magics.
+See `nodus_witness_v2_bundle.{c,h}` and
+[`2026-09-28-final-wipe-package-design.md` W-A / F1](../../docs/plans/2026-09-28-final-wipe-package-design.md).
+This format history is not authorization for another network wipe.
+
+On a scratch database, the joiner runs the current S20 migration ladder and
+applies the bundle to replant genesis state. It adopts that state only if it
+re-derives to the pinned
 chain id AND its document's `app_hash` equals the ledger root the re-derivation
 actually produced; a 128-hex value is refused outright. `--derive-v2-genesis` and `--v2-genesis-pin` are
 mutually exclusive and the binary refuses both together — deriving and joining
@@ -730,7 +763,7 @@ are opposite intents.
    sudo systemctl stop nodus-core nodus-storage nodus-witness
    systemctl is-active nodus-core nodus-storage nodus-witness   # all "inactive"
    ```
-3. Chain wipe only: archive per §1.
+3. Preserve the chain data. Take the backups required by §4.1 for a schema migration; §1 is the historical wipe archive recipe.
 4. On each node, build the new version:
    ```bash
    cd /opt/dna && git pull && cd nodus/build && cmake .. && make -j$(nproc)
@@ -827,7 +860,7 @@ time; text names the vote block and the effective block), plus the Wiki fork lis
 | HF-8 delegation (and, rev 3, STAKE) requires an on-chain name; a vault may register one (**ACTIVE since block 300722** — voted 2026-10-21 in block 299994; 8/8 on nodus 0.26.19 before the vote; 300721/300722/300723 identical on 8/8) | a DELEGATE whose delegator is not exempt is refused unless the delegator's fingerprint owns a `v2_names` row (new delegations AND top-ups; UNDELEGATE, existing rows and payouts untouched). Under rule-set generation 4 and later (the testnet: generation 5) the rule is the SYSTEM DELEGATE leg's (decision D3, `2026-10-09-kurultay-16-hf6-storage-summary.md`; op 16 NAMEOWN2) and the exempt delegator is the validator row's OWNER (`delegator_fp == owner_fp`) — a node key is not the owner; the funding leg keeps 15 inputs. Under generations 1-3 it was the CORE SYSFUND leg's (exempt = same pubkey, funding leg ≤ 14 inputs). Rev 3 (decision amendment 2026-10-21; branch `hf8-stake-msig`): the same flag also refuses a generation-4/5 STAKE whose STAKER (`owner_fp`) owns no name (no exemption), and admits a NAME_REGISTER by a satisfied multisig (owner = the vault address, every input the vault's). No rule-set generation, no ruleset hash, no D moves | 17 `DELEGATE_NAME_REQUIRED` (number assigned in main merge order after storage's 16) | 1 | 299994 | 300722 | 0.26.19 (rev 3; the DELEGATE rule inert since 0.25.3) | — |
 | HF-7 the roots generation (**ACTIVE since block 282684** — nodus 0.26.17, voted in 281957; snapshot design `docs/plans/2026-09-11-nodus-ledger-snapshot-design.md` §10) | rule-set generation 5 (SYSTEM v11 / CORE v10 — generation 4's descriptors with only the version moved, so every pre-A SYSTEM / CORE leg and every pre-A EVM envelope (its CORE EVMFUND leg) fails preflight at A; EVM v2 unchanged), from generation 4 only: at the end of A−1 the registry switches 4 → 5 and every head's `last_upd_hash` is seeded; A−1's own roots are SYSTEM `NDS.SYS.v6` / DomainHead v2 / GLOBAL v2 over the EMPTY replay root; from A: the `v2_replay` relation is the only replay guard and an envelope with expiry 0 or outside [H, H + 720] makes the block INVALID (never a failed item). Grace ERGONOMIC 720 blocks (khan decision B, 2026-10-20). Requires witness schema **S19** at the edge. Harness: `nodus/tests/integration/stagef/tests/test_cmt_hf7.sh` (standalone, ONE short-epoch build — no OLD/NEW rolling upgrade; **PASS 2026-10-20** at E15 on `18d6892fe`; its README row lists what it does not cover) | 22 `RULESET_GEN_ROOTS` | 8019891019285098644 (D5 = 0x6f4c60640dd57094, `DNAC_CFG_RULESET_GEN_ROOTS_D`, from `shared/dnac/tests/hf7_vote_oracle.py`; binds the 720 window only — khan decision C) | 281957 | 282684 | 0.26.17 | — |
 | **HF EVM-ML-DSA** — the ML-DSA hard fork (**VOTED in 306182, effective 306911**, row identical 8/8; named by the operator 2026-10-22, "bunun adı da hf evm-ms-dsa olsun" — a name, not a number, so "HF-9" stays the keyed-tree fork; decision `docs/plans/decisions/2026-10-21-mldsa87-evm-precompile.md`) | from H a call to the tag address `0x66e24906…9cce` runs the ML-DSA-87 verification precompile (fixed context `nodus.evm.attest.v1`, 25 000 + 12 gas per 32-byte message word, message ≤ 65 536 B, output = the signer's 32-byte address or empty); below H the address is an ordinary account. Route B: the EVM rule-set tuple stays v2, no generation switch, no edge procedure. Grace ERGONOMIC 720 blocks (operator, 2026-10-21). Binaries on every node BEFORE the vote; the activation height is put to the operator first. Stateful vote rules (`nodus_witness_chain_config.c`, `CC_PARAM_MLDSA_ACTIVE`): (a) single use — any committed param-23 row refuses every further vote; (b) generation 3 (EVM) or later in force; (c) H − 1 not an epoch boundary. Every node logs `ML-DSA-87 precompile vote D 0x6994c9b548381d5c (param 23 MLDSA_ACTIVE)` at start-up after re-deriving D from its compiled precompile constants (it refuses to start on a mismatch) — compare that line 8/8 before the vote. Harness: `nodus/tests/integration/stagef/tests/test_cmt_mldsa.sh` (standalone, ONE short-epoch build; **PASS 2026-10-22** at E15; its README row lists what it does not cover — generation 3 only, no OLD/NEW rolling upgrade) | 23 `MLDSA_ACTIVE` | 7607927450973511004 (0x6994c9b548381d5c, `DNAC_CFG_MLDSA_ACTIVE_D`; tag `NDS.MLDSAACT.v1` and the 115-byte preimage DECIDED by the operator 2026-10-22; the oracle `shared/dnac/tests/nodus_mldsa_activation_oracle.py` is SELF-DERIVED, re-derived independently from the decision text 2026-10-22 — MATCH) | 306182 | 306911 | 0.26.22 | `884DAC93662229BE` |
-| **HF-9** — the keyed-trie generation (**VOTED in 621821, effective 639200 — not yet in force**, row identical 8/8, read 2026-11-09 12:34Z; operator 2026-11-09: "gönder onaylıyorum."; shadow-window acceptance record `docs/plans/2026-11-09-hf9-shadow-acceptance.md` (local); plan `docs/plans/approved/2026-11-04-hf9.md`; mechanism `ARCHITECTURE.md` "HF-9"; procedure "HF-9" below) | rule-set generation 6 (SYSTEM v12 / CORE v11 — generation 5's descriptors with only the version moved), from generation 5 only: at the end of A−1 the registry switches 5 → 6, the eight keyed Patricia tries (utxo, tokens, claims, names, registry, segments, validator-set snapshots, attendance) are built from the rows and the dirty capture is switched on; compositions `NDS.CORE.v4` / `NDS.SYS.v7` / `NDS.STOR.v3`; from the first storage boundary at or after A segment holders are chosen by rendezvous (highest SHA3-512 score), R copies from param 25 (default 4, range 4..16), member cap 1024 (256 before). Grace SAFETY (`DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS`, 17 280 in a production build). Requires witness schema **S20** at the edge. Harness: `nodus/tests/integration/stagef/tests/test_cmt_hf9.sh` (stagef README row states what it ran and what it does not cover). The vote is judged under generation EXACTLY 5, once, with HF-2 active, and neither `H−1` nor `H` an epoch boundary | 24 `RULESET_GEN_TRIE` (then 25 `STORAGE_COPIES`, votable only under generation 6, wait one epoch) | 2239036617079959109 (D6 = 0x1f12a7f0b824ae45, `DNAC_CFG_RULESET_GEN_TRIE_D` in `dnac.h`, from `shared/dnac/tests/hf9_vote_oracle.py`; binds the generation-6 pins, the 5 → 6 spec version 1, the compiled Foundation owner and the constants [1024, 4, 4, 16]) | 621821 | 639200 | 0.26.35 | `849FD420098EB9F6` |
+| **HF-9** — the keyed-trie generation (**VOTED in 621821, IN FORCE from 639200** (edge at the end of 639199, 2026-11-10 10:59:48Z; edge line, roots 639198-639202 and the 639360 boundary line identical 8/8, read 2026-11-10 11:28Z), row identical 8/8, read 2026-11-09 12:34Z; operator 2026-11-09: "gönder onaylıyorum."; shadow-window acceptance record `docs/plans/2026-11-09-hf9-shadow-acceptance.md` (local); plan `docs/plans/approved/2026-11-04-hf9.md`; mechanism `ARCHITECTURE.md` "HF-9"; procedure "HF-9" below) | rule-set generation 6 (SYSTEM v12 / CORE v11 — generation 5's descriptors with only the version moved), from generation 5 only: at the end of A−1 the registry switches 5 → 6, the eight keyed Patricia tries (utxo, tokens, claims, names, registry, segments, validator-set snapshots, attendance) are built from the rows and the dirty capture is switched on; compositions `NDS.CORE.v4` / `NDS.SYS.v7` / `NDS.STOR.v3`; from the first storage boundary at or after A segment holders are chosen by rendezvous (highest SHA3-512 score), R copies from param 25 (default 4, range 4..16), member cap 1024 (256 before). Grace SAFETY (`DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS`, 17 280 in a production build). Requires witness schema **S20** at the edge. Harness: `nodus/tests/integration/stagef/tests/test_cmt_hf9.sh` (stagef README row states what it ran and what it does not cover). The vote is judged under generation EXACTLY 5, once, with HF-2 active, and neither `H−1` nor `H` an epoch boundary | 24 `RULESET_GEN_TRIE` (then 25 `STORAGE_COPIES`, votable only under generation 6, wait one epoch) | 2239036617079959109 (D6 = 0x1f12a7f0b824ae45, `DNAC_CFG_RULESET_GEN_TRIE_D` in `dnac.h`, from `shared/dnac/tests/hf9_vote_oracle.py`; binds the generation-6 pins, the 5 → 6 spec version 1, the compiled Foundation owner and the constants [1024, 4, 4, 16]) | 621821 | 639200 | 0.26.35 | `849FD420098EB9F6` |
 Read 2026-10-20: HF-7 ACTIVE on 8/8 (the 7 Foundation nodes + the operator's node 62.171.136.77,
 all on nodus 0.26.17 `540b9238a`, rolled one at a time before the vote, schema S19 at open, no backups
 by the operator's choice) — before the vote the four newly rooted tables were compared read-only on
@@ -929,9 +962,14 @@ this section). Before the vote: the harness scenarios (`test_hf6_edge.sh`, `test
 — both vote param 18 with the CLI's D4), every client that builds generation-4 envelopes, and the
 roadmap / Wiki / Scan fork item.
 
-The HF-8 row is a PLACEHOLDER (design `docs/plans/2026-10-07-delegate-name-required-design.md`
+**Historical HF-8 pre-vote record (2026-10-21).** The following paragraphs and
+checklist retain the pre-vote state, including then-open client and harness items.
+The dated activation row above records the later vote in 299994 and activation
+from 300722; this checklist is not a current pending-activation status.
+
+At the time of this record, the HF-8 row was a PLACEHOLDER (design `docs/plans/2026-10-07-delegate-name-required-design.md`
 rev 2 §1, Kurultay #11; number: decision `2026-10-05-hf-numbering-evm-hf5.md` "Ek 2026-10-07"):
-nothing is voted; the code is in every node binary since 0.25.3 (135d1b2e) and INERT until a param-17 row exists (the
+nothing had been voted; the code was in every node binary since 0.25.3 (135d1b2e) and INERT until a param-17 row exists (the
 hooks plan, read and charge exactly as before). Since HF-6 the rule that would switch on is the generation-4 one
 (decision D3, `docs/plans/decisions/2026-10-09-kurultay-16-hf6-storage-summary.md`, operator "a"): the SYSTEM DELEGATE
 leg reads the delegator's name (`nodus_witness_rt_native.c` `rtn_deleg2_name_gate` / `rtn_delegate2_exec`, op 16
@@ -1260,7 +1298,7 @@ the nodus component split (item 13).
 **HF-9 — the same procedure for chain-config param 24 `RULESET_GEN_TRIE`** (plan
 `docs/plans/approved/2026-11-04-hf9.md` §5-§7, §11; amendment `docs/plans/approved/2026-11-05-hf9-amendment-ownership-guard.md`;
 scope decisions `docs/plans/decisions/2026-11-04-hf9-scope.md`; mechanism `ARCHITECTURE.md` "HF-9"; the table row above).
-**VOTED 2026-11-09: commit block 621821, effective `<H>` = 639200, not yet in force.** The release is nodus 0.26.35 (operator 2026-11-08: "versiyonu güncelle").
+**VOTED 2026-11-09: commit block 621821, effective `<H>` = 639200; IN FORCE since the end of 639199 (2026-11-10 10:59:48Z; edge line, full global roots and block ids at 639198-639202, the HF9-BOUNDARY-ROOTS line at 639360 and the param-24 row identical on 8/8; shadow run status STOPPED on 8/8; read 2026-11-10 11:28Z).** The release is nodus 0.26.35 (operator 2026-11-08: "versiyonu güncelle").
 The vote block and `<H>` were the operator's (2026-11-09: "2 epoc sonra oylama yapip alalim canliya hf9 u", then "gönder onaylıyorum.");
 sent from EU-5 (committee seat 3 of 8), round 1 8/8 approved, tx `849FD420098EB9F6…`, row identical on 8/8. The steps
 state what the source does and what the plan requires before the vote.
@@ -1374,9 +1412,9 @@ Handshaker at every start (`nodus_witness_cmt_node.c`, "ABCI replay blocks")
 would be the defect, not the fix.
 
 A `pbft_state` table left on disk by an older binary is inert: nothing reads
-it. A stop-all deploy of a consensus change on this lane is §2 exactly as
-written — stop every node, deploy, start; with a **fresh chain** (no V1/V2
-ancestor) the ceremony in §1.5 births it, and the harness's restart scenario
+it. A specifically documented stop-all cutover follows §2 without replacing
+the chain. Consensus rule changes follow §2.2's height-activated hard-fork
+process; the fresh-chain ceremony in §1.5 is historical. The harness's restart scenario
 (`test_v2_restart_convergence.sh`) is the model of what a correct restart
 looks like: `chain role: COMETBFT`, `cometbft startup table built`,
 `ABCI replay blocks: app H, store H, state H`, `cometbft lane LIVE`, then
@@ -2055,7 +2093,10 @@ Governing records (local): `docs/plans/decisions/2026-10-22-testnet-test-tokens-
 through the wallet site), `docs/plans/2026-10-22-testnet-faucet-design.md` section 6. What the service is and how
 it behaves: `nodus/docs/FAUCET.md`. It is a plain service of its own; it changes no consensus rule and needs no
 rolling / stop-all procedure. **Install, funding and the forwarding are the ORCHESTRATOR's steps on the operator's
-word (a node host is touched).** The EU-6 forwarding of `/faucet/…` is Wallet=Main's separate step (package D).
+word (a node host is touched).** The original 2026-10-22 plan put `/faucet/…` forwarding on EU-6. The 2026-11-11 bridge-givens
+errata record both cross-host tunnels closed; this audit did not establish a
+replacement faucet access path. Do not treat the older forwarding plan as current
+authority to restore a tunnel.
 
 **1. Binary and files** (the build produces `nodus/build/nodus-faucet`; it is not part of `make-dist.sh`'s five
 binaries; how the file reaches the host is the ORCHESTRATOR's deploy step and is not chosen here):
@@ -2119,11 +2160,12 @@ deleting journal rows. The key sits on a witness host: a root compromise reaches
 
 Governing records (local): `docs/plans/2026-11-08-swap-bot-plan.nodus1.md` (sections 4, 15, 16, 17) and the operator's
 answers `docs/plans/2026-11-06-bridge-givens.nodus1.md` (item 75: the bot runs on the operator's node machine
-62.171.136.77 next to the faucet; items 61 and 97: the swap site's server EU-6 forwards `/amm/` to it; item 77: Sepolia and a
-test USDT; item 98: the per-address question limit at the forwarding). What the service is and how it behaves:
+62.171.136.77; items 100–102 and 2026-11-11 errata supersede the EU-6 forwarding/tunnel
+reading: the static site remains on EU-6 while browser/extension connect directly
+to the bot host's HTTPS address; item 77: Sepolia/test USDT; items 99/102: the
+question limit on the bot host's web server). What the service is and how it behaves:
 `nodus/docs/SWAP_BOT.md`. It is a plain service of its own; it changes no consensus rule and needs no rolling / stop-all
-procedure. **Install, key placement and the forwarding are the ORCHESTRATOR's steps on the operator's word (a node host and the
-EU-6 server are touched).** The binary exists only when the build found libcurl (`nodus/CMakeLists.txt:4046-4050`).
+procedure. **Install, key placement and bot-host HTTPS/site deployment are the ORCHESTRATOR's steps on the operator's word.** The binary exists only when the build found libcurl (`nodus/CMakeLists.txt:4027-4031,4073-4077`).
 
 **1. Binary, user, directories, files** (the build produces `nodus/build/nodus-amm`; how the file reaches the host is the
 ORCHESTRATOR's deploy step and is not chosen here):
@@ -2155,7 +2197,9 @@ chown nodus-amm:nodus-amm /var/lib/nodus-amm/keys/eth.key && chmod 0600 /var/lib
 - No key material goes into this runbook, the config example, Git or a message.
 
 **3. Config.** Edit `/etc/nodus-amm.conf`; every `REPLACE_…` line must be written or the service refuses to start. Test-phase values:
-`node_fp` = the local node's `identity/nodus.fp`; `chain_id` = the testnet chain id (the node's `dnac_supply` `chain_id32`, 64 hex);
+`node_host`/`node_port`/`node_fp` identify the configured pinned Nodus node;
+givens 103/104 record EU-6 for the test phase, not necessarily a node local to the bot.
+`chain_id` = the intended testnet chain id (the node's `dnac_supply` `chain_id32`, 64 hex);
 `eth_chain_id = 11155111` (Sepolia, givens item 77); `usdt_contract` = the test USDT address, **written after the test USDT is
 deployed**; `foundation_eth` and `foundation_nodus` from step 2; `eth_providers`, `eth_quorum`, `eth_reorg_window_blocks`,
 `payout_final_depth_eth`, the HTTP and timing numbers and `held_keeps_room` are values the plan leaves DEFERRED (plan section
@@ -2173,24 +2217,33 @@ the key), another instance holding `/var/lib/nodus-amm/amm.lock`, a key file mis
 the key's, the node not answering or not the pinned one, or the node's address history off or starting above `nodus_start_height`.
 Enable at boot (`systemctl enable nodus-amm`) only on the operator's word.
 
-**5. Forwarding from EU-6, with the per-address limit (the operator's word; EU-6 is touched).** The swap site's server
-forwards `/amm/` to the bot's loopback port (givens items 61, 97); the bot opens no public port and has no TLS. **How EU-6 reaches
-a port that listens on 127.0.0.1 of 62.171.136.77 is not recorded in the sources read** (FAUCET.md says only that the wallet site
-forwards `/faucet/` to it); decide and record it as part of this step, not here.
-- Per-internet-address limit (givens item 98, the operator's answer "c": a limit in the bot AND a limit at the forwarding): the
-  forwarding allows at most **N price questions per minute per internet address** on `/amm/quote` and `/amm/liquidity/quote`.
-  **N: to be set by the operator. It is not decided and no number is proposed here.** The limit in the bot is `quote_open_max`
-  (default 2000, main's proposal; givens item 98 part (a)). Until N is set, this step is not complete.
-- Mechanism example only, as a labelled proposal for the server that serves the site (givens item 61 read `/etc/nginx/sites-enabled`
-  on EU-6; the existing site files were not re-read): an `nginx` `limit_req_zone` keyed on the client address with rate `<N>r/m`,
-  applied to the two question paths, and a `location /amm/ { proxy_pass <the bot's loopback port, reached as decided above>; }`.
-  Answers over the limit are the server's refusal (status 429 or 503), not a bot answer; the site must show it as "try again later".
+**5. Direct HTTPS on the bot host, with the per-address limit (operator's word).**
+Givens 100–102 and the 2026-11-11 errata revoke the cross-host tunnel/forwarding.
+The site is static on EU-6; the browser and extension call the bot directly at
+`https://62.171.136.77`. `website/swap-site/bot.js` supplies that same `BOT_ORIGIN`
+for site calls and the address given to the extension.
+
+Use `website/deploy/README.md` ("Swap bot on 62.171.136.77") and the source template
+`website/deploy/amm-https.conf` for the bot-host HTTPS/certificate procedure. The
+HTTPS server proxies only to its own loopback service (template: 127.0.0.1:4011;
+match the actual bot `http_port`); it is not a connection from EU-6 into that host.
+The template sets the fixed swap-site CORS origin and handles OPTIONS locally.
+`swap-https.conf` allows HTTPS connections from the static page.
+
+The operator's limit is 30 price questions/minute per client address, specifically
+one accepted question per 2 s without a burst (givens 99(3),102), shared by
+`/amm/quote` and `/amm/liquidity/quote`. The source template declares one
+`limit_req` zone at 30r/m and no burst, with a 429 busy response. N is decided;
+`quote_open_max` remains the separate cap inside the bot. Installation, certificate
+state and effective host configuration must be verified at deployment; none was
+observed live by this documentation audit.
 
 **6. Verify** (read-only): `curl -s http://127.0.0.1:<http_port>/amm/status` on the host answers JSON with `"swapsPaused":false`,
 `"stopped":false`, the `settings` (with `ethChainId` 11155111, `usdtContract` the test USDT, `liquidityMinNodus`), the two Foundation
-addresses and the Nodus chain id. Then the same through the site: `curl -s https://swap.nodusnetwork.io/amm/status` (route and
-forwarding verified end to end). Until the pool is opened, `reserves` is `null` and every price question answers
-`{"approved":false,"reason":"unavailable"}` — by design, not a fault. Do not send a real swap as a test.
+addresses and the Nodus chain id. Then check the public bot origin directly:
+`curl -s https://62.171.136.77/amm/status`, and the browser's cross-origin call
+from the swap site. The static EU-6 site is not the `/amm/` proxy. Until the pool is opened, `reserves` is `null` and every price
+question answers `{"approved":false,"reason":"unavailable"}` — by design, not a fault. Do not send a real swap as a test.
 
 **6a. Open the pool once** (operator 2026-11-21, BUGS.md AMM-01). The pool's own addresses never use the liquidity add (refused
 with `pool_address`). With the start money already at the two Foundation addresses: `systemctl stop nodus-amm`, then
@@ -2200,8 +2253,8 @@ exits; nothing is sent. A second run is refused. Then `systemctl start nodus-amm
 
 **7. Stop / rollback.** `systemctl stop nodus-amm` is always safe: every state is in the journal
 (`/var/lib/nodus-amm/journal.db`) and resumes at the next start (stored payouts are looked up and resent as the SAME bytes, never
-rebuilt). Never run two instances (the second refuses: `amm.lock`). To take the bot out of service at the site: remove or disable the
-`/amm/` forwarding first (nothing can then be approved), then stop the service. To pause without stopping: set `swaps_paused = 1`,
+rebuilt). Never run two instances (the second refuses: `amm.lock`). To take the bot out of public service: disable its public `/amm/` route on the
+bot host, then stop the service. No cross-host forwarding is part of this flow. To pause without stopping: set `swaps_paused = 1`,
 `liquidity_paused = 1` and/or `payouts_paused = 1` in `/etc/nodus-amm.conf` and restart. Never delete the journal while
 approvals, payouts or liquidity positions exist — it is the only record of what the bot owes and of the pool ledger. Never delete
 or replace `eth.key` or the identity files while funds sit at those addresses.
@@ -2280,8 +2333,12 @@ sqlite3 /var/lib/nodus/data/witness_*.db \
 - **every node reporting the SAME `global_root` and `block_id` at the same
   height** — a node that is up and advancing while disagreeing is exactly
   the failure a consensus deploy can introduce;
-- height advancing over successive samples — on this lane a block every
-  ≈ 6 s whether or not there is traffic (every block is a proof block).
+- height advancing over successive samples. The compiled node settings are
+  a 4 000 ms commit timeout and a 60 000 ms empty-block interval, not a fixed
+  6 s block guarantee. Round 0 waits for transactions/the empty-block timeout
+  when no proof block is needed; `needProofBlock` depends on the initial height,
+  availability of the preceding header and the app-hash comparison. Observe the
+  actual cadence on the deployed chain; this source audit measured none.
 
 Then check logs. A version-3 node that stops participating says so with
 `CMT_FAULT` (the W1.7 rule: log + stop, never a peer blame); a decided
@@ -2289,26 +2346,32 @@ block the engine refuses says `FinalizeBlock`; the readiness and
 quarantine lines keep their names:
 
 ```bash
+# Combined layout; use -u nodus-witness for the split layout's consensus log.
 journalctl -u nodus -n 200 | grep -i "CMT_FAULT\|FinalizeBlock\|SUPPLY\|QUARANTINED\|REFUSING START"
 ```
 
-The same checks are automated by `nodus/tests/smoke_post_deploy.sh`, **rewritten
-2026-07-28** (the previous version could not run at all, and would not have detected
-divergence if it had — see its header comment for the specifics):
+The displayed-prefix agreement check is automated by
+`nodus/tests/smoke_post_deploy.sh`, **rewritten 2026-07-28**. It does not
+automate the full-root and block-id comparison above (see the script header
+for the previous version's failures):
 
 ```bash
-# Agreement only — no wallet needed, safe to run any time:
+# Displayed-prefix agreement only — no wallet needed:
 ./nodus/tests/smoke_post_deploy.sh <host1:4001> <host2:4001> ...
 
-# Agreement + liveness (needs a funded wallet on this machine):
+# Historical spend invocation — uses the EOL Messenger CLI;
+# not a supported current encrypted-network procedure:
 SMOKE_SPEND_TO=<fingerprint> SMOKE_SPEND_AMOUNT=<raw base units> \
     ./nodus/tests/smoke_post_deploy.sh <host1:4001> ...
 ```
 
-It fails immediately on **same height with different `state_root`** (a real divergence,
-never retried) and retries while heights merely differ (a node catching up), so it is
-not flaky by construction. Verified against a live 7-node harness on 2026-07-28: 7/7
-agreement passes, and a single unreachable node fails it.
+It fails immediately when all reported heights match but the displayed
+`state_root` prefixes differ, and retries while heights differ or a node is down.
+The CLI displays only the first 8 bytes of the 64-byte root; matching prefixes
+are a smoke check, not proof of full-root or block-id equality. Use the database
+comparison above for the full values. The 2026-07-28 runbook record reports a
+live 7-node harness check: 7/7 agreement passed and a single unreachable node
+failed. That historical result was not reproduced in this documentation audit.
 
 ---
 
@@ -2400,10 +2463,14 @@ If a step fails, stop and diagnose. Do not improvise a partial cluster.
 
 ## 5. Known gaps (honest list, not a to-do disguised as procedure)
 
-- `smoke_post_deploy.sh` is broken and divergence-blind (§3).
-- There is no automated pre-deploy DB snapshot. §1 archiving is manual and only
-  happens on chain-wipe deploys, so an ordinary deploy has no DB safety net — which is
-  acceptable only because an ordinary deploy does not touch the DB.
+- The pre-2026-07-28 `smoke_post_deploy.sh` was broken and divergence-blind.
+  The rewritten agreement phase checks displayed root prefixes (§3); it does
+  not compare full roots or block ids. Its opt-in spend phase still calls the
+  legacy Messenger CLI, whose approved encrypted-session/EOL incompatibility
+  prevents treating it as a verified current-network liveness workflow.
+- Schema-migrating deployments require the stopped-node copy in §4.1 before
+  the new binary starts. §1's archive-and-clear recipe is historical and is not
+  the backup procedure for a current same-chain upgrade.
 - No health-check or rollback automation exists; every step here is manual.
 - The old `data_path` inconsistency (`nodus_witness_peer.c:558` naming
   `/var/lib/nodus/data/`) left with that file in 0.20.0; §1 still verifies the data

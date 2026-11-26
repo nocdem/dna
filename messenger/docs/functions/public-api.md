@@ -83,8 +83,8 @@ The main public API for DNA Connect. All UI/FFI bindings use these functions.
 | `dna_request_id_t dna_engine_check_offline_messages_from(...)` | Check offline messages from specific contact |
 | `int dna_engine_delete_message_sync(...)` | Delete message from local database |
 | `dna_request_id_t dna_engine_delete_message(engine, message_id, contact_fp, cb, ud)` | Delete single message with DHT cleanup + cross-device sync |
-| `dna_request_id_t dna_engine_delete_conversation(engine, contact_fp, cb, ud)` | Delete all messages with contact (conversation purge) |
-| `dna_request_id_t dna_engine_delete_all_messages(engine, cb, ud)` | Delete all messages across all contacts (purge everything) |
+| `dna_request_id_t dna_engine_delete_conversation( dna_engine_t *engine, const char *contact_fingerprint, bool send_notices, dna_completion_cb callback, void *user_data)` | Delete all messages with contact (conversation purge) |
+| `dna_request_id_t dna_engine_delete_all_messages( dna_engine_t *engine, bool send_notices, dna_completion_cb callback, void *user_data)` | Delete all messages across all contacts (purge everything) |
 | `int dna_engine_retry_pending_messages(...)` | Retry all pending/failed messages |
 | `int dna_engine_retry_message(...)` | Retry single failed message by ID |
 | `int dna_engine_get_unread_count(...)` | Get unread message count (sync) |
@@ -256,7 +256,7 @@ One-directional follow system. No approval needed, private to owner.
 
 | Function | Description |
 |----------|-------------|
-| `dna_request_id_t dna_engine_media_upload(engine, data, data_len, content_hash, media_type, encrypted, ttl, callback, user_data)` | Upload media to DHT. Computes SHA3-512 content hash, chunks (4MB), stores via Nodus. Max 64MB. |
+| `dna_request_id_t dna_engine_media_upload(engine, data, data_len, content_hash, media_type, encrypted, ttl, start_chunk, callback, user_data)` | Upload caller-provided bytes and caller-computed SHA3-512 hash through 512 KiB chunks. `encrypted` marks pre-encrypted data; `start_chunk` resumes by skipping earlier chunks (0 for a new upload). The server caps total size at 64 MiB, protocol chunks at 4 MiB and count at 256; TTL must be non-zero. |
 | `dna_request_id_t dna_engine_media_download(engine, content_hash, callback, user_data)` | Download media from DHT. Reassembles chunks into contiguous buffer. |
 | `dna_request_id_t dna_engine_media_exists(engine, content_hash, callback, user_data)` | Check if media exists on DHT (deduplication check). |
 
@@ -362,7 +362,7 @@ One-directional follow system. No approval needed, private to owner.
 | `int dna_engine_get_signing_public_key(engine, pubkey_out, pubkey_out_len)` | Get the loaded identity's Dilithium5 signing public key |
 
 **Notes:**
-- `signature_out` must be at least 4627 bytes (Dilithium5 max signature size)
+- `signature_out` must be at least 4627 bytes (ML-DSA-87 fixed signature size)
 - `pubkey_out` must be at least 2592 bytes (Dilithium5 public key size)
 - Used for QR-based authentication flows where app needs to prove identity to external services
 - `sign_data` returns 0 on success, `DNA_ENGINE_ERROR_NO_IDENTITY` if no identity loaded
@@ -398,7 +398,7 @@ One-directional follow system. No approval needed, private to owner.
 | Function | Description |
 |----------|-------------|
 | `dna_request_id_t dna_engine_dnac_get_balance(dna_engine_t *engine, dna_dnac_balance_cb callback, void *user_data)` | Get DNAC wallet balance (confirmed/pending/locked) |
-| `dna_request_id_t dna_engine_dnac_send(dna_engine_t *engine, const char *recipient_fingerprint, uint64_t amount, const char *memo, dna_completion_cb callback, void *user_data)` | Send DNAC payment |
+| `dna_request_id_t dna_engine_dnac_send( dna_engine_t *engine, const char *recipient_fingerprint, uint64_t amount, const char *memo, const uint8_t *token_id, dna_completion_cb callback, void *user_data )` | Send DNAC payment |
 | `dna_request_id_t dna_engine_dnac_sync(dna_engine_t *engine, dna_completion_cb callback, void *user_data)` | Sync wallet from witnesses |
 | `dna_request_id_t dna_engine_dnac_get_history(dna_engine_t *engine, dna_dnac_history_cb callback, void *user_data)` | Get transaction history from the local DB (no witness fetch since 2026-10-15 — the `dnac_history` RPC is deleted) |
 | `dna_request_id_t dna_engine_dnac_get_utxos(dna_engine_t *engine, dna_dnac_utxos_cb callback, void *user_data)` | Get UTXO list |

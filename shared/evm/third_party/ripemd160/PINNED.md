@@ -50,7 +50,11 @@ tests, its build system).
 
 ## Build configuration (shared/evm/Makefile, nodus/CMakeLists.txt)
 
-`ripemd160.c`, `memzero.c`: `cc -O2 -fPIC -std=gnu11 -Wall -Wextra`
+The Makefile's explicit `RMD_CFLAGS` for `ripemd160.c` and `memzero.c` are
+`-O2 -fPIC -std=gnu11 -Wall -Wextra` plus the local include path. CMake adds
+the same per-source options, while also inheriting the selected configuration's
+compiler flags and directory definitions; this is not an identical complete
+compiler invocation.
 
 - `-std=gnu11`: upstream's own (`crypto/Makefile` CFLAGS). `memzero.c` uses
   `explicit_bzero` on glibc >= 2.25, which glibc declares in GNU mode.
@@ -58,9 +62,13 @@ tests, its build system).
   other vendored C library here is built with (blst, secp256k1). Upstream's
   further warnings, `-Werror` and `-ftrivial-auto-var-init=zero` are not
   used; none changes the computed digest.
-- No `NDEBUG`: the `assert`s in `ripemd160.c` stay live, as upstream builds
-  them. `ripemd160_process` asserts `p != NULL` even for length 0, so the
-  caller (`evm_precompile.c` pc_ripemd160) never passes NULL.
+- The Makefile's explicit flags omit `NDEBUG`. CMake does not remove an
+  inherited `NDEBUG`: assertion availability depends on the selected build
+  configuration and supplied flags (the Release flags in the cache inspected
+  on 2026-11-13 include `-DNDEBUG`; that build selected Debug). The vendored
+  `ripemd160_process` contains an assertion that `p != NULL` even for length 0;
+  independently of assertions, `evm_precompile.c`'s `evm_ripemd160` wrapper
+  supplies `&g_empty_msg` for zero-length input.
 - Archived into `build/libevm_deps.a` (Makefile) / `nodus_evm_deps`
   (CMake) with blst, c-kzg-4844, mcl and libsecp256k1.
 

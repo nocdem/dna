@@ -74,9 +74,16 @@ development files (`libc6-dev-i386`) or i386 OpenSSL. With them installed,
 - **Anything past the decoder.** `nodus_client.c`'s handling of a decoded
   reply (request correlation, the three-outcome read of design §1.4 R0, auth
   and key exchange state) is not driven — it is static and bound to a live
-  socket. The web core's R0 will need its own harness once it exists (NC-2).
-- **The channel layer.** Frames are fuzzed after decryption; the AES-GCM
-  record layer (`nodus_channel_crypto.c`) and the ML-KEM handshake are not.
+  socket. The web core's R0 now exists in `web-wallet/connect/nc_read.c`;
+  its separate `test_nc_classify` (including C1–C10 for `nc_classify_one`)
+  and registered `test_nc_fault_matrix` targets are in
+  `web-wallet/connect/tests/`. Their existence does not add coverage to these
+  fuzz targets, and this note does not claim those tests were run or passed.
+- **Session and circuit encryption.** These targets consume post-decryption
+  frames/payloads. They do not drive the current 4001 shared SecretConnection
+  session (`nodus_inter_session.c` with `shared/dnac/cmt_p2p_secret.c`), its
+  ML-KEM handshake or encrypted records. They also do not drive the separate
+  circuit E2E record layer that still uses `nodus_channel_crypto.c`.
 - **Signature forgery.** `nodus_value_verify` runs on every decoded value, but
   a random signature does not verify, so code behind a successful verify gets
   coverage only from the seed values.

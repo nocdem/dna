@@ -1,6 +1,12 @@
 # DNA Connect CLI Testing Guide
 
-**Version:** 3.0.0
+**Guide revision:** 3.0.0 (historical command-guide label)
+
+> **Scope checked 2026-11-13:** This is the legacy DNA Connect CLI. The
+> [Messenger EOL decision](../../docs/plans/decisions/2026-10-01-dna-connect-eol.md)
+> governs its product status. Source inspection is not a successful current-network
+> test; the approved encrypted-session changeover excludes this legacy client.
+> Network timing and workflow examples below are historical, not measured service guarantees.
 **Purpose:** Command-line tool for automated testing and debugging of DNA Connect without GUI
 **Location:** `/opt/dna/messenger/build/cli/dna-connect-cli`
 
@@ -12,7 +18,7 @@ The `dna-connect-cli` tool allows Claude (or any automated system) to test DNA C
 
 **Key Features (v3.0.0):**
 - **Grouped subcommand structure**: All commands use `<group> <subcommand>` format
-- Auto-loads identity if only one exists
+- Auto-loads the single flat identity in the selected data directory
 - Waits for DHT connection before network operations
 - Includes propagation delays for DHT put operations
 - `message list` command resolves names to fingerprints via DHT
@@ -37,11 +43,11 @@ The executable will be at: `/opt/dna/messenger/build/cli/dna-connect-cli`
 CLI=/opt/dna/messenger/build/cli/dna-connect-cli
 
 # Identity
-$CLI identity create <name>                    # Create new identity (prompts for password)
+$CLI identity create <name>                    # Create new identity (no password prompt)
 $CLI identity restore <mnemonic...>            # Restore from 24 words
 $CLI identity delete <fingerprint>             # Delete an identity
 $CLI identity list                             # List identities
-$CLI identity load <fingerprint>               # Load identity (prompts for password if encrypted)
+$CLI identity load <fingerprint>               # Load flat identity (prompts if password required)
 $CLI identity whoami                           # Show current identity
 $CLI identity change-password                  # Change password for current identity
 $CLI identity register <name>                  # Register DHT name
@@ -172,17 +178,31 @@ $CLI debug export <file>                       # Export debug log to file
 | Option | Description |
 |--------|-------------|
 | `-d, --data-dir <path>` | Use custom data directory (default: `~/.dna`) |
-| `-i, --identity <fp>` | Use specific identity (fingerprint prefix) |
+| `-i, --identity <fp>` | Parsed for compatibility; ignored by auto-load |
 | `-q, --quiet` | Suppress initialization/shutdown messages |
 | `-h, --help` | Show help and exit |
 | `-v, --version` | Show version and exit |
 
 ### Auto-Load Behavior
 
-For commands that require an identity (everything except `identity create`, `identity restore`, `identity list`):
-- If `-i <fingerprint>` is provided, loads that identity
-- If only ONE identity exists, auto-loads it
-- If multiple identities exist, requires `-i` flag
+The CLI uses one flat identity per `-d` data directory; `-i` does not select
+another identity. Auto-load calls `cmd_load` without a fingerprint, which passes
+an empty string to compute it from the flat key file. It initially supplies no
+password; if the engine returns PASSWORD_REQUIRED, it prompts once and retries.
+
+`identity create`, `restore`, `delete`, and `list` skip auto-load. Most debug
+commands also skip it, except `debug send` and `debug inbox listen`. `version
+check` requires identity loading. Help/version options and the local `dna
+parse-tx`/`genesis-prepare` paths bypass engine initialization.
+
+**Password loading (parent-verified repair, 2026-11-13):** `cmd_load` prompts once
+when the engine requests a password, retries the existing load API, and clears its
+input buffer. Terminal input echo is disabled while reading and restored afterward.
+Wrong passwords and rejected submissions return errors; EOF, empty, or overlong
+input does not submit a truncated password. Identity creation still has no password
+prompt. The engine computes an encrypted flat identity’s fingerprint after its
+password-aware DSA key read. Parent offline regressions covered eight CLI cases and
+five actual encrypted/plain fingerprint cases; no live session/delivery was tested.
 
 ---
 
@@ -197,19 +217,16 @@ dna-connect-cli identity create alice
 ```
 
 **Output:**
-- Prompts for optional password (recommended for key encryption)
+- Does not prompt for a password
 - Generates 24-word BIP39 mnemonic (SAVE THIS!)
 - Creates Dilithium5 signing key
 - Creates Kyber1024 encryption key
-- Encrypts keys with password (PBKDF2-SHA256 + AES-256-GCM)
 - Registers name on DHT keyserver
 - Returns 128-character hex fingerprint
 
-**Password Protection:**
-- Password encrypts: `.dsa` key, `.kem` key, `mnemonic.enc`
-- Uses PBKDF2-SHA256 with 210,000 iterations (OWASP 2023)
-- Password is optional but strongly recommended
-- Wallet addresses are derived on-demand from mnemonic (no plaintext wallet files)
+**Password behavior:** The CLI creation command supplies no password. The engine's
+password-change API rewrites the private-key file wrappers; KEM-encrypted mnemonic
+blobs are not re-encrypted under the password. See the load behavior above.
 
 **Note:** Identity creation automatically registers the name on DHT.
 
@@ -231,17 +248,11 @@ dna-connect-cli identity restore abandon ability able about above absent absorb 
 
 ### `identity list` - List Identities
 
-Lists all available identities in the data directory.
+Checks whether the selected data directory contains its single flat identity.
+It reports identity existence; it does not enumerate multiple stored fingerprints.
 
 ```bash
 dna-connect-cli identity list
-```
-
-**Sample Output:**
-```
-Available identities (2):
-  1. db73e6091aef325e... (loaded)
-  2. 5a8f2c3d4e6b7a9c...
 ```
 
 ---
@@ -255,8 +266,9 @@ dna-connect-cli identity load db73e609
 ```
 
 **Notes:**
-- Fingerprint can be a prefix (at least 8 chars)
-- Prompts for password if keys are encrypted
+- Uses the selected data directory’s flat key files; a non-128-character input
+  causes internal fingerprint computation rather than prefix selection
+- Prompts once if the engine returns PASSWORD_REQUIRED; see the load behavior above
 - Loads keys, starts DHT, registers presence
 
 ---
@@ -281,12 +293,15 @@ dna-connect-cli identity change-password
 1. Prompts for current password (Enter for none)
 2. Prompts for new password (Enter to remove password)
 3. Confirms new password
-4. Re-encrypts all key files with new password
+4. Rewrites the private-key file wrappers with the new password
 
 **Files Updated:**
-- `~/.dna/<fingerprint>/keys/<fingerprint>.dsa`
-- `~/.dna/<fingerprint>/keys/<fingerprint>.kem`
-- `~/.dna/<fingerprint>/mnemonic.enc`
+- `<data-dir>/keys/identity.dsa`
+- `<data-dir>/keys/identity.kem`
+- `<data-dir>/keys/identity.mlkem`, if present
+
+KEM-encrypted mnemonic blobs retain their KEM protection. The implementation
+attempts key rollback after later failures; this is not a filesystem transaction.
 
 **Requirements:**
 - Identity must be loaded
@@ -640,7 +655,7 @@ Version Info from DHT:
 ```
 
 **Notes:**
-- Does not require identity loaded (read-only operation)
+- Requires identity loading in the CLI entry point, even though the query is read-only
 - Shows [UPDATE AVAILABLE] if newer version exists
 - Returns -2 if no version info has been published yet
 
@@ -924,14 +939,15 @@ $CLI -q contact list                     # Just contacts
 $CLI -q message list $BOB_FP             # Just conversation
 ```
 
-### Workflow 5: Specific Identity Selection
+### Workflow 5: Separate Identity Data Directories
 
 ```bash
-# With multiple identities, use -i flag
-$CLI -i db73e609 identity whoami
-$CLI -i db73e609 contact list
-$CLI -i 5a8f2c3d message send <FP> "Message from second identity"
+$CLI -d /tmp/user-a identity whoami
+$CLI -d /tmp/user-a contact list
+$CLI -d /tmp/user-b message send <FP> "Message from second identity"
 ```
+
+`-i` does not select another identity in the current flat-storage implementation.
 
 ---
 
@@ -952,8 +968,8 @@ $CLI -i 5a8f2c3d message send <FP> "Message from second identity"
 3. **Wait for DHT propagation** (~1 minute after register, ~30s after request)
 4. **Isolate tests** with `-d /tmp/unique-test-dir`
 5. **Check exit codes** - 0 = success, non-zero = failure
-6. **Auto-load works** when only one identity exists
-7. **Use `-i` flag** when multiple identities exist
+6. **Auto-load uses the single flat identity** in the selected data directory
+7. **Use separate `-d` directories** for separate identities
 
 ---
 
@@ -975,7 +991,7 @@ These warnings appear during normal operation and don't indicate errors:
 - **Single command per invocation**: Each call initializes and shuts down engine
 - **No real-time message receiving**: Use `message list` to poll conversation
 - **DHT propagation delay**: Network operations take time to propagate
-- **Auto-load requires single identity**: Use `-i` flag with multiple identities
+- **One identity per data directory**: `-i` is ignored by auto-load; select a separate `-d` directory
 
 ---
 

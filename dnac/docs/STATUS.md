@@ -1,7 +1,16 @@
 # DNAC Blockchain — Component Status
 
+> **Historical status record — scope clarified 2026-11-13.** This file combines
+> the April wholesale pass with dated August addenda. It is not a current
+> component inventory or a new verification result. Preserve the dated claims
+> and measurements as history; later source/runtime/schema/session behavior is
+> documented in [DNAC instructions](../CLAUDE.md), [Nodus instructions](../../nodus/CLAUDE.md)
+> and the [Nodus architecture reference](../../nodus/docs/ARCHITECTURE.md), whose
+> individual claim scopes still matter. This notice does not certify those
+> references wholesale or reproduce this file's old tests/deployments.
+
 > ⚠ **HEADER STALE (note added 2026-08-27):** the wholesale verification below is
-> the 2026-04-15 pass. Current source versions: **DNAC v0.18.6 / Nodus v0.19.19**
+> the 2026-04-15 pass. Source versions recorded at that Aug27 note: **DNAC v0.18.6 / Nodus v0.19.19**
 > (Ledger V2 era, branch `feat/ledger-v2-s1-s3`); the chain id below is long gone.
 > Only the dated addendum blocks have been re-verified since — treat everything
 > else as historical until the next full pass. Ledger V2 state: `nodus/CLAUDE.md`
@@ -12,9 +21,9 @@
 **Nodus version (then):** v0.12.12
 **Chain (then):** `4a68e14678400c693f1cfefe723d7fa5876c3d2d121048961a83b1a18cc1dcbb` (9 blocks, 7/7 consistent)
 
-This document is the **source of truth** for what DNAC has and what it lacks.
-`ROADMAP.md` and `TODO.md` are historical; consult them only for phase history,
-not current state.
+The former source-of-truth claim applies to the dated verification record,
+not current implementation. This file, `ROADMAP.md` and `TODO.md` retain phase
+history; use the current component references linked above for present guidance.
 
 > **Addendum 2026-08-05 — Ledger V2 Season 3 COMPLETE (DNAC v0.18.0-ledgerv2-s3 /
 > nodus v0.19.0).** The header block above still reports the 2026-04-15 wholesale
@@ -323,7 +332,7 @@ not current state.
 
 ---
 
-## Architecture (current)
+## Architecture (historical April wholesale pass)
 
 DNAC is a **witness-only post-quantum UTXO blockchain**. The standalone DHT
 transport was removed in v0.12.0; all consensus state lives in nodus-server's

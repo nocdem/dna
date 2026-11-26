@@ -2,7 +2,9 @@
 
 A **storage node** keeps a copy of the Nodus chain's block archive and is paid for it from
 the Storage pool. Anyone can run one. You need a Linux server that stays online, and a
-wallet holding the bond of **1 000 000 NODUS** plus a small fee. The bond is not spent:
+wallet holding the chain-governed storage bond (**1 000 000 NODUS** by default) plus a fee.
+The exact bond is parameter 21 `STORAGE_BOND` at registration height; governance can set
+it from 100 000 to 1 000 000 NODUS. The bond is not spent:
 you get it back when you leave.
 
 The role has been live on the testnet chain since block **176100** (2026-10-13). This page
@@ -58,7 +60,7 @@ it wherever a detail matters.
 | Disk | The whole chain plus the segment files you are given. The chain database was about **15 GB** in mid-October 2026 (measured: 15.2 GiB at height 201 809) and grows with every block until the node takes a role and prunes to 7 paydays. Required: at least **150 GB** free — 50 GB for the node and 100 GB for segment files; **200 GB recommended** (operator requirement 2026-10-15). One segment file was ≈ 0.7 GB in mid-October 2026 (17 280 blocks; EU-6: 11 files, 7.8 GB). |
 | Network | A public IP that stays the same. **TCP 4004** must be reachable from the internet: the witnesses talk to your node on that port. |
 | Clock | NTP must be on (`timedatectl` shows `System clock synchronized: yes`). A witness's question carries a deadline 10 s ahead; a node whose clock is off by a few seconds starts missing answers. |
-| Wallet | A Nodus wallet with **1 000 000 NODUS + the fee** (≈ 0.5 NODUS at today's gas price). [Nodus Connect](https://connect.nodusnetwork.io) does the registration for you. |
+| Wallet | A Nodus wallet with **the current `STORAGE_BOND` + the fee** (the compiled bond default is 1 000 000 NODUS). [Nodus Connect](https://connect.nodusnetwork.io) does the registration for you. |
 
 ## 2. Build the programs
 
@@ -203,7 +205,7 @@ the two are close (a few blocks apart).
    contains no secret.
 3. Paste the consent into the page. The page checks it and shows the node's fingerprint;
    it must be the fingerprint the command printed on the node. If it is not, cancel.
-4. Review and confirm. The wallet locks the bond (exactly 1 000 000 NODUS) and pays the fee.
+4. Review and confirm. The wallet locks exactly the current `STORAGE_BOND` (1 000 000 NODUS by default) and pays the fee.
 
 If the node answers that `consent` is an unknown command, its `nodus-cli` is older than this
 guide: rebuild from the current source (step 2).

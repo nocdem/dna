@@ -2,7 +2,7 @@
 
 **Directory:** `blockchain/`
 
-Modular blockchain interface for multi-chain wallet operations.
+Modular blockchain interface for the retained EOL DNA Connect client. See [current component scope](../../CLAUDE.md); these external-chain wallet APIs do not assert Nodus chain support or current service availability.
 
 > **API shift (since v0.7.x):** wallet lifecycle moved from file-based (`_create_from_seed` + `_save` + `_load` + `_get_address`) to pure seed-derivation. Each chain now exposes `_generate(seed, &wallet_t)` as the only wallet-lifecycle entry point; storage is caller-managed. The cross-chain entry points are `blockchain_derive_wallets_from_seed()` and `blockchain_send_tokens_with_seed()`. The legacy file-based API (`wallet_read_cellframe_*`, `eth_wallet_save/load`, `sol_wallet_save/load`, `trx_wallet_save/load`, `blockchain_create_*`, `blockchain_list_wallets`, `blockchain_send_tokens`) has been removed.
 
@@ -197,7 +197,7 @@ Seed-derived only. Save/load/get-from-file removed; caller holds `eth_wallet_t` 
 
 Solana blockchain with Ed25519 signatures.
 
-### 17.1 Solana Wallet (`sol_wallet.h`)
+### 17.1 Solana Wallet and RPC (`sol_wallet.h`, `sol_rpc.h`)
 
 Seed-derived only.
 
@@ -211,7 +211,7 @@ Seed-derived only.
 | `int sol_sign_message(const uint8_t*, size_t, const uint8_t*, const uint8_t*, uint8_t*)` | Sign message |
 | `void sol_rpc_set_endpoint(const char*)` | Set RPC endpoint |
 | `const char* sol_rpc_get_endpoint(void)` | Get RPC endpoint |
-| `int sol_rpc_get_transactions(const char*, sol_transaction_t**, int*)` | Get transaction history (with endpoint rotation) |
+| `int sol_rpc_get_transactions(const char *address, sol_transaction_t **txs_out, int *count_out, const char **known_hashes, int known_count)` | Get transaction history with endpoint rotation; matching known signatures are skipped before detail fetch. Pass `NULL, 0` to disable cache skipping. |
 | `void sol_rpc_free_transactions(sol_transaction_t*, int)` | Free transactions array |
 
 ### 17.2 Solana Transactions (`sol_tx.h`)

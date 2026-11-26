@@ -1,5 +1,15 @@
 # Witness Auto-Bootstrap
 
+> **Historical bootstrap reference (superseded for the version-3 chain).**
+> The T3 DISCOVER/FETCH_GENESIS/PBFT workflow and recovery procedures below
+> describe the legacy lane. Current source arms `nodus_witness_v2_join_arm`
+> from an operator-supplied genesis pin and drives the pinned joiner on a fresh
+> node; the old auto-bootstrap state machine was deleted. For current node
+> setup use [STORAGE_NODE.md](STORAGE_NODE.md), steps 2–5, and the current
+> [deployment runbook](DEPLOY_RUNBOOK.md). Keep this record as history,
+> including its dated test results; do not use its legacy wipe/CLI procedures
+> as current recovery instructions.
+
 A fresh nodus-server node — no chain DB on disk, only an identity file and an operator-supplied seed list — discovers the running chain by exchanging four T3 messages with peers, validates a chain_def_blob via cdh quorum, fetches the genesis block via legacy sync replay, and converges to the cluster's state_root.
 
 This document is the operator-facing reference for what happens, what each operator-facing log line means, and the two CLI escapes for unusual recovery scenarios.

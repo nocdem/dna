@@ -61,7 +61,7 @@ Low-level cryptographic API for message encryption/decryption with post-quantum 
 
 | Function | Description |
 |----------|-------------|
-| `dna_error_t dna_key_fingerprint(...)` | Get key fingerprint (SHA256) |
+| `dna_error_t dna_key_fingerprint(...)` | Legacy 32-byte fingerprint: first 32 bytes of SHA3-512 (not the 64-byte Nodus identity fingerprint) |
 | `dna_error_t dna_fingerprint_to_hex(...)` | Convert fingerprint to hex string |
 
 ## 2.9 Group Messaging (GEK)

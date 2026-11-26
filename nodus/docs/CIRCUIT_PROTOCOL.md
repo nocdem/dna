@@ -1,7 +1,12 @@
 # Nodus Circuit Protocol (VPN Mesh — Faz 1 + E2E)
 
-**Status:** Faz 1 + per-circuit E2E encryption (Kyber1024). Still: no per-hop
-onion mixing, no rate limits, auto-accept.
+**Scope checked 2026-11-13:** Cumulative circuit reference, including original Faz 1
+history and later KEM/keyed APIs. The compatibility `nodus_circuit_open_e2e()`
+wrapper uses round-3 Kyber1024; the algorithm-aware API also supports ML-KEM-1024.
+Session-hop encryption is a separate shared-session contract; see
+[../README.md](../README.md). No current live reachability or liveness test is
+claimed by this documentation pass. DNA Connect integration plans below are
+historical under the [EOL decision](../../docs/plans/decisions/2026-10-01-dna-connect-eol.md).
 **Introduced:** Nodus v0.10.0 (foundation); per-circuit E2E layer added in
 v0.10.2–v0.10.5 (commits `d474ba24`, `436f2b5b`, `37e813c9`)
 **Scope:** Peer-to-peer circuit relay through the Nodus cluster. Two authenticated
@@ -116,10 +121,10 @@ Encoders live in `nodus/src/protocol/nodus_tier2.c`; decoder populates
 
 | Method | Dir | Query/Resp | `a` arguments | Notes |
 |--------|-----|------------|----------------|-------|
-| `circ_open` | C→N | query | `{ cid: u64, fp: bytes(64), ect?: bytes(1568) }` | `fp` = target peer fingerprint. `cid` = client's own session-unique id. `ect` = optional Kyber1024 ciphertext for per-circuit E2E (present when opened via `nodus_circuit_open_e2e`). |
+| `circ_open` | C→N | query | `{ cid: u64, fp: bytes(64), ect?: bytes(1568), alg?: 1 }` | `fp` = target peer fingerprint. `cid` = client's own session-unique id. `ect` = optional per-circuit KEM ciphertext used by the E2E open APIs; `alg:1` selects ML-KEM-1024, otherwise round-3 Kyber1024. |
 | `circ_open_ok` | N→C | response | `{ cid: u64 }` | Echoes client's `cid`. |
 | `circ_open_err` | N→C | error | `{ cid: u64, code: int }` | `code` ∈ `NODUS_ERR_{CIRCUIT_LIMIT,PEER_OFFLINE,…}`. |
-| `circ_inbound` | N→C | query (push) | `{ cid: u64, fp: bytes(64), ect?: bytes(1568) }` | `cid` = server-assigned id on target's session. `fp` = originator. `ect` relayed opaquely from the originator's `circ_open`. Auto-accept in Faz 1. |
+| `circ_inbound` | N→C | query (push) | `{ cid: u64, fp: bytes(64), ect?: bytes(1568), alg?: 1 }` | `cid` = server-assigned id on target's session. `fp` = originator. `ect` relayed opaquely from the originator's `circ_open`. Delivered only to a registered inbound handler after local acceptance checks. |
 | `circ_data` | C↔N | query (no resp) | `{ cid: u64, d: bytes }` | `d` ≤ 64 KiB. Fire-and-forget. |
 | `circ_close` | C↔N | query (no resp) | `{ cid: u64 }` | Idempotent. |
 
@@ -135,7 +140,7 @@ circuit messages add no extra signing. Encoders live in the same
 
 | Method | Dir | Query/Resp | `a` arguments | Notes |
 |--------|-----|------------|----------------|-------|
-| `ri_open` | A→B | query | `{ ups: u64, src: bytes(64), dst: bytes(64), ect?: bytes(1568) }` | `ups` = A's upstream circuit id. `ect` relayed opaquely (E2E onion layer — neither server can decrypt it). |
+| `ri_open` | A→B | query | `{ ups: u64, src: bytes(64), dst: bytes(64), ect?: bytes(1568), alg?: 1 }` | `ups` = A's upstream circuit id. `ect` relayed opaquely (E2E onion layer — neither server can decrypt it). |
 | `ri_open_ok` | B→A | response | `{ ups: u64, dns: u64 }` | `dns` = B's downstream circuit id. |
 | `ri_open_err` | B→A | error | `{ ups: u64, code: int }` | Target session missing → `PEER_OFFLINE`. |
 | `ri_data` | A↔B | query (no resp) | `{ cid: u64, d: bytes }` | `cid` = the id the *receiver* stored as `our_cid`. |
@@ -200,12 +205,22 @@ When a circuit is opened with `nodus_circuit_open_e2e()`:
    client↔server / inter-node tunnel receive path (`nodus_tcp.c`), where a
    short frame previously reached the post-auth method dispatcher.
 
-If the target has no Kyber key or decapsulation fails, the inbound handle stays
-`e2e_active=false` and payloads are treated as cleartext — the initiator's
-encrypted frames will not decrypt, so the circuit is effectively unusable
-rather than silently downgraded.
+For a recognized E2E ciphertext (`has_e2e_ct`), if the target has no matching
+local KEM key or decapsulation fails, the client frees the allocated slot,
+attempts to send `circ_close`, and returns before
+calling the inbound handler. It never leaves that requested-E2E circuit available
+for plaintext replies. A client with no inbound handler, or a full circuit table,
+also refuses the circuit.
 
-**Test coverage:** both E2E paths are verified live.
+**Algorithm-aware E2E:** `nodus_circuit_open_e2e_alg(..., peer_pk, peer_alg, ...)`
+selects ML-KEM-1024 for `peer_alg == 1`, otherwise round-3 Kyber1024. The existing
+`nodus_circuit_open_e2e()` wrapper passes 0. Encoders emit `alg:1` only for ML-KEM;
+relay branches forward `ect` and its algorithm tag, and the receiving client
+selects its matching local key. This per-circuit choice is separate from the
+ML-KEM-only shared-session handshake on transport hops.
+
+**Historical test-coverage record:** this section records prior E2E reachability
+checks; neither path was rerun live during the 2026-11-13 documentation audit.
 `tests/test_circuit_live.c` covers same-nodus E2E; `tests/test_circuit_cross_live.c`
 covers cross-nodus E2E (v0.18.7) — the Kyber1024 handshake + AES-256-GCM
 round-trip surviving inter-node `ri_open`/`ri_data` forwarding of the opaque
@@ -409,9 +424,10 @@ trusted Nodus cluster. Known limitations:
 - **E2E is opt-in.** Circuits opened via `nodus_circuit_open_e2e` are end-to-end
   encrypted (Kyber1024 + AES-256-GCM, § 3.3) and the relay sees only ciphertext.
   Circuits opened via plain `nodus_circuit_open` carry cleartext payloads at the
-  relay. Transport hops are additionally encrypted since v0.10.2+: the client↔server
-  TCP 4001 tunnel and inter-node TCP 4002 both run Kyber1024 channel encryption
-  (commits `b0881f1a`, `3e858320`), with Dilithium5 mutual auth on 4002.
+  relay. The historical v0.10.2 hop layer used Kyber1024 channel encryption
+  (commits `b0881f1a`, `3e858320`). Current TCP 4001 and inter-node TCP 4002 use the
+  shared-session handshake: ML-KEM-1024, tagged ML-DSA-87 authentication, and
+  AES-256-GCM. The circuit's optional E2E layer remains a separate payload layer.
 - **No forward secrecy.** E2E encapsulates to the peer's long-lived static Kyber
   key; compromising it retroactively exposes recorded circuit traffic. Per-circuit
   ephemeral keys are future work.

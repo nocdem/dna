@@ -119,7 +119,10 @@ Circuit relay enables peer-to-peer data forwarding through Nodus nodes, forming 
 
 ## Kyber1024 Channel Encryption
 
-Channel traffic on TCP 4003 can be encrypted using Kyber1024 key encapsulation. After Dilithium5 authentication, the server's Kyber1024 public key (signed by its Dilithium5 identity) is used to establish an AES-256-GCM encrypted session, matching the transport encryption model on TCP 4001.
+The historical TCP 4003 channel design uses Kyber1024 key encapsulation after
+Dilithium5 authentication. Its signed-Kyber-key exchange must not be read as
+the current TCP 4001 node-session model; see "Transport encryption" below.
+Channel availability and this separate protocol require their own verification.
 
 ## Transport Ports
 
@@ -148,8 +151,25 @@ Client bootstrap order: **known_nodes → config → hardcoded fallback**.
 2. **Config file** — `bootstrap_nodes=` in dna_config (merged, dedup)
 3. **Hardcoded fallback** — 7 IPs compiled into `nodus_init.c` (last resort)
 
-**TOFU (Trust On First Use):** On each successful auth, the connected server's Kyber PK hash is cached. If the key changes on a subsequent connection, a warning is logged (possible MITM). The server's Kyber PK is Dilithium5-signed in AUTH_OK since v0.10.10, and the client verifies this signature before establishing the encrypted channel.
+**Historical TOFU model (Trust On First Use):** the pre-migration description
+cached a server Kyber-key hash after authentication and warned on a later change;
+it described a Dilithium5-signed Kyber key in `AUTH_OK` since v0.10.10. Those
+authentication details are superseded by the shared node-session contract below;
+the discovery/cache order above is a separate claim and is not established by
+that historical handshake description.
 
-## Transport Encryption (v0.10.10+)
+## Transport encryption (current node sessions)
 
-After Dilithium5 authentication, the server sends its Kyber1024 public key signed with its Dilithium5 identity key: `sig = Dilithium5_sign(kyber_pk || challenge_nonce)`. The client verifies this signature before performing KEM encapsulation, preventing MITM key substitution. The resulting shared secret is used to establish an AES-256-GCM encrypted channel with counter-based nonces.
+TCP 4001 and inter-node 4002 sessions use the shared node-session module
+`nodus_inter_session` and `cmt_p2p_secret`, with ML-KEM-1024 key agreement and
+AES-256-GCM records. The client creates an initiator session for protocol 4001;
+the server configures the same module for client 4001 and inter-node 4002.
+The older `AUTH_OK` / signed-Kyber-key / `KEY_INIT` exchange is not the current
+node-session handshake. See `nodus/README.md`, "Session Encryption", for the
+current contract and source references. This describes session implementation,
+not proof that a particular live node runs this build.
+
+The pre-migration v0.10.10 transport description was: after authentication, the
+server sent its Kyber1024 public key signed over `kyber_pk || challenge_nonce`;
+the client verified that signature, encapsulated, and derived an AES-GCM channel.
+That historical description does not govern the shared-session handshake.

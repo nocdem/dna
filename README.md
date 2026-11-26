@@ -43,8 +43,9 @@ metadata disappear.
 ### DNA Connect is frozen
 
 As of 29 September 2026 DNA Connect gets **no new releases**. It is not shut
-down: no forced update is published, the nodes keep serving its data, and
-existing installations keep working. The next user product is **Nodus Connect**,
+down by that decision, but continued operation is not guaranteed: the
+1 October 2026 EOL decision permits network changes that break it. The next
+user product is **Nodus Connect**,
 web first. The same 24-word recovery phrase opens the same identity in both.
 The C library under `messenger/` stays in the tree: Nodus Connect is built on
 its message codecs (`messenger/codec/`).
@@ -70,9 +71,10 @@ its message codecs (`messenger/codec/`).
 └──────────────────────────────────────┴───────────────────────────┘
 ```
 
-- Client connections (TCP 4001) are encrypted with AES-256-GCM after a KEM key
-  exchange: ML-KEM-1024 when the other side advertises a signed ML-KEM key,
-  Kyber1024 round-3 otherwise.
+- Client connections (TCP 4001 and the WebSocket entry) and inter-node
+  connections (TCP 4002) use the shared SecretConnection machine with
+  ML-KEM-1024 and ML-DSA-87 authentication. The former AUTH_OK / KEY_INIT
+  handshake and its Kyber round-3 session fallback are no longer accepted.
 - The WebSocket entry listens on `127.0.0.1` only; a local TLS proxy serves it
   to browsers (`nodus/README.md`, "Configuration").
 - TCP 4003 is the planned relay port of the bandwidth role (approved 2026-10-16),
@@ -91,7 +93,8 @@ its message codecs (`messenger/codec/`).
 - **Supply** — 1,000,000,000 NODUS, fixed; no coin is ever minted. Genesis sets
   aside a 200M reward pool and every fee goes back into it. Rewards are
   reckoned each epoch and paid out to the stakers every 24 epochs by default.
-- **Staking** — validator self-stake exactly 10M NODUS, up to 32 seated
+- **Staking** — validator self-stake is governed by `STAKE_MIN` (chain-config
+  parameter 19; compiled default 2M NODUS), up to 32 seated
   validators, minimum delegation 100 NODUS, commission capped at 50%.
 - **Upgrades** — the testnet is not wiped any more. A change to the chain's
   rules is a hard fork that takes effect at an agreed block height
@@ -110,8 +113,8 @@ validated cryptographic module.
 
 | Algorithm | Standard | Purpose |
 |-----------|----------|---------|
-| **ML-KEM-1024** | FIPS 203 (pq-crystals `standard` reference) — see `shared/crypto/enc/qgp_mlkem.h` | Key encapsulation, used whenever the peer has published an ML-KEM key |
-| **Kyber1024 round-3** | pre-FIPS-203, *not* interoperable with ML-KEM — see `shared/crypto/enc/qgp_kyber.h` | Legacy key encapsulation, kept as the fallback for peers without an ML-KEM key |
+| **ML-KEM-1024** | FIPS 203 (pq-crystals `standard` reference) — see `shared/crypto/enc/qgp_mlkem.h` | Key encapsulation for current encrypted node sessions |
+| **Kyber1024 round-3** | pre-FIPS-203, *not* interoperable with ML-KEM — see `shared/crypto/enc/qgp_kyber.h` | Legacy primitive retained in the tree; not the fallback for current node sessions |
 | **Dilithium5** | ML-DSA-87 (FIPS 204) | Digital signatures, chain votes |
 | **AES-256-GCM** | NIST | Symmetric encryption |
 | **SHA3-512** | NIST | Hashing, chain hashes |
@@ -204,8 +207,8 @@ Source identifiers keep their older `dna` / `dnac` names (`libdna`,
 |-----------|---------|--------------|
 | Nodus | v0.26.35 | `nodus/include/nodus/nodus_types.h` |
 | Nodus Chain client (DNAC) | v0.22.3 | `dnac/include/dnac/version.h` |
-| C library (libdna) | v0.11.35 | `messenger/include/dna/version.h` |
-| Nodus Web Wallet | v0.1.140 | `web-wallet/package.json` |
+| C library (libdna) | v0.11.36 | `messenger/include/dna/version.h` |
+| Nodus Web Wallet | v0.1.173 | `web-wallet/package.json` |
 | DNA Connect Flutter app (frozen) | v1.0.0-rc241 | `messenger/dna_messenger_flutter/pubspec.yaml` |
 
 ---
@@ -234,7 +237,9 @@ protocol metadata required to accept connections and operate the DHT.
 Deployments that require transport anonymity need an additional anonymity layer.
 
 The Nodus Chain testnet started on seven validator nodes. Becoming a validator
-takes a self-stake of exactly 10M NODUS.
+requires a self-stake meeting chain-config parameter 19 `STAKE_MIN` (compiled
+default 2M NODUS), node consent and an on-chain name under the applicable
+rules. Read the current chain parameters before registering.
 
 ---
 

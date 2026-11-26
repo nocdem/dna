@@ -1,7 +1,12 @@
 # DNA Connect Flutter UI
 
-**Last Updated:** 2026-08-27 (header pass) | **App:** v1.0.0-rc241 | **Library:** v0.11.18
-**Status:** Live on Android APK + Linux + Windows; iOS pending. (The phase tables below use the doc's own historical numbering — treat them as history, not as a current plan.)
+**Versions reported at 2026-08-27 sync:** App v1.0.0-rc241 | Library v0.11.18
+**Status:** DNA Connect is EOL; no new client release is planned and continued
+operation is not guaranteed under the [approved EOL decision](../../docs/plans/decisions/2026-10-01-dna-connect-eol.md).
+The earlier sync reported Android/Linux/Windows builds; this is not a fresh
+availability check. Phase tables, platform tasks and Next Steps below are
+historical records, not the current roadmap. The frozen caller lacks the trust
+configuration for current Nodus sessions; see [DHT functions](functions/dht.md).
 **Target:** Mobile-first, all platforms from single codebase
 
 ---
@@ -14,7 +19,7 @@ DNA Connect uses Flutter for cross-platform UI. Flutter was chosen for:
 - **Dart FFI**: Clean interop with existing C API (`dna_engine.h`)
 - **No Rust requirement**: Unlike Slint which requires Rust for Android
 
-### Current Status
+### Historical Phase Status
 
 | Phase | Description | Status |
 |-------|-------------|--------|
@@ -224,7 +229,7 @@ final conversationProvider = AsyncNotifierProviderFamily<ConversationNotifier, L
 - DHT connection state tracked and displayed
 
 **Presence (Online/Offline Status):**
-- C heartbeat thread (10s) queries Nodus server for all contacts' presence
+- C heartbeat uses a configured 60-second interval while presence is active (see `dna_engine_presence.c`)
 - Status transitions fire `DNA_EVENT_CONTACT_ONLINE`/`DNA_EVENT_CONTACT_OFFLINE` events
 - Flutter `EventHandler` receives events and calls `updateContactStatus()` on `contactsProvider`
 - No Dart-side polling — all presence logic is in C (v0.9.10+)
@@ -461,9 +466,8 @@ only the border strip (interior pixels `discard` early), uses a cyan → blue �
 lavender color ramp sourced from `DnaColors` with a white-hot core that
 emerges only at high heat, and gracefully falls back to the unstyled card if
 shader loading fails. Animation is driven by a `Ticker` inside
-`_CyberFireBorder`, off-screen tiles dispose automatically via
-`ListView.builder`, and `AppLifecycleState.paused` mutes the ticker so battery
-drain is effectively zero when the screen is off. See
+`_CyberFireBorder`; the ticker is disposed when the widget is disposed.
+Whole-app battery use is not measured by this widget code. See
 `lib/widgets/wall_post_tile.dart` (`_CyberFireBorder`,
 `_CyberFirePainter`, `heatValueForLikes`) and
 `shaders/cyber_fire.frag`.
@@ -526,24 +530,26 @@ To re-enable: define `DNA_CHANNELS_ENABLED` in CMake, restore Flutter channel sc
 
 ## Dependencies
 
+Selected declarations from `pubspec.yaml` (not a complete dependency list):
+
 ```yaml
 # pubspec.yaml
 dependencies:
   flutter:
     sdk: flutter
-  flutter_riverpod: ^2.4.0
-  riverpod_annotation: ^2.3.0
+  flutter_riverpod: 2.6.1
+  riverpod_annotation: 2.6.1
   ffi: ^2.1.0
   path_provider: ^2.1.0
   shared_preferences: ^2.2.0
   qr_flutter: ^4.1.0
   image_picker: ^1.0.0
-  emoji_picker_flutter: ^1.6.0
-  intl: ^0.19.0
+  emoji_picker_flutter: ^3.0.0
+  intl: ^0.20.2
 
 dev_dependencies:
   ffigen: ^9.0.0
-  riverpod_generator: ^2.3.0
+  riverpod_generator: 2.6.5
   build_runner: ^2.4.0
 ```
 
@@ -552,7 +558,8 @@ dev_dependencies:
 ## Building & Running
 
 **Prerequisites:**
-- Flutter SDK (3.11+)
+- Repository CI and Android build scripts select the Flutter `3.38` image;
+  `pubspec.yaml` requires Dart `^3.10.0`
 - Native library built for target platform
 
 **Development (Linux Desktop):**
@@ -635,7 +642,10 @@ class DnaTheme {
 
 1. **ffigen libclang**: On some systems, ffigen can't find libclang.so. Workaround: use manual bindings (already done).
 
-2. **Flutter SDK version**: Requires Flutter 3.11+ for latest ffi features. Check with `flutter --version`.
+2. **Toolchain declarations**: Check `pubspec.yaml` and repository build scripts;
+   CI selects Flutter image `3.38`, while the manifest declares Dart `^3.10.0`.
+   These are repository declarations, not a claim that an older Flutter version
+   is sufficient.
 
 ---
 

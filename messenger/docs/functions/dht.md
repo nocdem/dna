@@ -31,8 +31,8 @@ Thin wrappers that register subscriptions with Nodus under a messenger-specific 
 | Function | Description |
 |----------|-------------|
 | `int dht_keyserver_publish(const char *fingerprint, const char *name, const uint8_t *dilithium_pubkey, const uint8_t *kyber_pubkey, const uint8_t *dilithium_privkey, const char *wallet_address, const char *eth_address, const char *sol_address, const char *trx_address, const uint8_t *mlkem_pubkey)` | Publish identity to DHT. **CHANGED (KEM Faz 1):** gained trailing `mlkem_pubkey` (nullable — NULL if the identity has not migrated). Callers: `keygen.c:595` (passes local `identity.mlkem` ek when present), `keys.c:110` (passes NULL — predates ML-KEM, no local key available at that call site) |
-| `int dht_keyserver_publish_alias(dht_context_t*, const char*, const char*)` | Publish name → fingerprint alias |
-| `int dht_keyserver_lookup(dht_context_t*, const char*, dna_unified_identity_t**)` | Lookup identity by name or fingerprint |
+| `int dht_keyserver_publish_alias( const char *name, const char *fingerprint )` | Publish name → fingerprint alias |
+| `int dht_keyserver_lookup( const char *name_or_fingerprint, dna_unified_identity_t **identity_out )` | Lookup identity by name or fingerprint |
 | `int dht_keyserver_update(const char *identity, const uint8_t *new_dilithium_pubkey, const uint8_t *new_kyber_pubkey, const uint8_t *new_dilithium_privkey, const uint8_t *mlkem_pubkey)` | Update public keys (version-bump re-sign). **CHANGED (KEM Faz 1):** gained trailing `mlkem_pubkey` (nullable). Previously had ZERO callers in-tree; its first caller is the KEM Faz 1 migration path (`dna_engine_identity.c`, `dna_kem_f1_migrate_to_mlkem`) — passes the identity's OWN current Dilithium/Kyber pubkeys as "new" (no rotation, fingerprint unchanged) plus the freshly-derived `mlkem_pubkey`. Returns -2 if the identity has no published record yet (via its internal `dht_keyserver_lookup`) — the migration path treats that as non-fatal ("will attach on next normal publish") |
 | `int dht_keyserver_reverse_lookup(const char*, char**)` | Reverse lookup by fingerprint. Returns 0+name on success, -2 if no name, -3 if verification failed. `*identity_out` is NULL on any failure. |
 | `void dht_keyserver_reverse_lookup_async(const char*, void(*)(char*, void*), void*)` | Async reverse lookup. Callback receives NULL identity on any failure. |
@@ -43,13 +43,13 @@ Thin wrappers that register subscriptions with Nodus under a messenger-specific 
 | Function | Description |
 |----------|-------------|
 | `void dna_compute_fingerprint(const uint8_t*, char*)` | Compute SHA3-512 fingerprint |
-| `int dna_register_name(dht_context_t*, const char*, const char*, const char*, const char*, const uint8_t*)` | Register DNA name |
+| `int dna_register_name( const char *fingerprint, const char *name, const char *tx_hash, const char *network, const uint8_t *dilithium_privkey )` | Register DNA name |
 | `int dna_update_profile(const char *fingerprint, const dna_profile_t *profile, const uint8_t *dilithium_privkey, const uint8_t *dilithium_pubkey, const uint8_t *kyber_pubkey, const uint8_t *mlkem_pubkey)` | Update profile data. **CHANGED (D6, M1 delta 1b-2):** gained trailing `mlkem_pubkey` (nullable — sets identity->mlkem_pubkey/has_mlkem_pubkey on every branch when non-NULL, leaves the loaded record's field untouched when NULL). Note: this row previously showed a leading `dht_context_t*` parameter that does not exist in the actual header (`dht/core/dht_keyserver.h`) — pre-existing drift, corrected here along with the D6 param. |
-| `int dna_renew_name(dht_context_t*, const char*, const char*, const uint8_t*)` | Renew name registration |
-| `int dna_load_identity(dht_context_t*, const char*, dna_unified_identity_t**)` | Load identity from DHT |
-| `int dna_lookup_by_name(dht_context_t*, const char*, char**)` | Lookup fingerprint by name |
+| `int dna_renew_name( const char *fingerprint, const char *renewal_tx_hash, const uint8_t *dilithium_privkey )` | Renew name registration |
+| `int dna_load_identity( const char *fingerprint, dna_unified_identity_t **identity_out )` | Load identity from DHT |
+| `int dna_lookup_by_name( const char *name, char **fingerprint_out )` | Lookup fingerprint by name |
 | `bool dna_is_name_expired(const dna_unified_identity_t*)` | Check if name expired |
-| `int dna_resolve_address(dht_context_t*, const char*, const char*, char**)` | Resolve name to wallet address |
+| `int dna_resolve_address( const char *name, const char *network, char **address_out )` | Resolve name to wallet address |
 
 ---
 
@@ -101,7 +101,7 @@ Simple per-contact ACK timestamps for delivery confirmation. When recipient sync
 | `int dht_publish_ack(const char*, const char*, const uint8_t *salt)` | Publish ACK timestamp (salt-aware). The 8-byte value is `dht_ack_value_encode` (NC-1b, §14) |
 | `void dht_ack_value_encode(uint64_t, uint8_t[8])` / `uint64_t dht_ack_value_decode(const uint8_t[8])` | ACK value = unix time, 8 bytes big-endian (NC-1b; declared in `codec/offline_queue_codec.h`, §14). The listener checks the 8-byte length itself |
 | `size_t dht_listen_ack(const char*, const char*, const uint8_t *salt, dht_ack_callback_t, void*)` | Listen for ACK updates (salt-aware) |
-| `void dht_cancel_ack_listener(dht_context_t*, size_t)` | Cancel ACK listener |
+| `void dht_cancel_ack_listener( size_t token )` | Cancel ACK listener |
 
 **v15 Changes:** Removed watermark seq_num tracking. ACK uses simple timestamp (8 bytes). Per-contact, not per-message.
 
@@ -112,15 +112,15 @@ Simple per-contact ACK timestamps for delivery confirmation. When recipient sync
 | `int dht_groups_init(const char*, const char*)` | Initialize groups subsystem (identity, db_key) |
 | `void dht_groups_cleanup(void)` | Cleanup groups subsystem |
 | `int dht_groups_create(...)` | Create new group in DHT |
-| `int dht_groups_get(dht_context_t*, const char*, dht_group_metadata_t**)` | Get group metadata |
+| `int dht_groups_get( const char *group_uuid, dht_group_metadata_t **metadata_out )` | Get group metadata |
 | `int dht_groups_update(...)` | Update group metadata |
-| `int dht_groups_add_member(dht_context_t*, const char*, const char*, const char*)` | Add member to group |
-| `int dht_groups_remove_member(dht_context_t*, const char*, const char*, const char*)` | Remove member from group |
-| `int dht_groups_update_gek_version(dht_context_t*, const char*, uint32_t)` | Update GEK version in metadata |
-| `int dht_groups_delete(dht_context_t*, const char*, const char*)` | Delete group |
+| `int dht_groups_add_member( const char *group_uuid, const char *new_member, const char *adder )` | Add member to group |
+| `int dht_groups_remove_member( const char *group_uuid, const char *member, const char *remover )` | Remove member from group |
+| `int dht_groups_update_gek_version( const char *group_uuid, uint32_t new_gek_version )` | Update GEK version in metadata |
+| `int dht_groups_delete( const char *group_uuid, const char *deleter )` | Delete group |
 | `int dht_groups_list_for_user(const char*, dht_group_cache_entry_t**, int*)` | List user's groups |
 | `int dht_groups_get_uuid_by_local_id(const char*, int, char*)` | Get UUID from local ID |
-| `int dht_groups_sync_from_dht(dht_context_t*, const char*)` | Sync group from DHT |
+| `int dht_groups_sync_from_dht( const char *group_uuid )` | Sync group from DHT |
 | `int dht_groups_get_member_count(const char*, int*)` | Get member count |
 | `void dht_groups_free_metadata(dht_group_metadata_t*)` | Free metadata |
 | `void dht_groups_free_cache_entries(dht_group_cache_entry_t*, int)` | Free cache entries |
@@ -131,10 +131,10 @@ Simple per-contact ACK timestamps for delivery confirmation. When recipient sync
 |----------|-------------|
 | `void dht_generate_requests_inbox_key(const char*, uint8_t*)` | Generate requests inbox key. Defined in `codec/contact_request_codec.c` together with `dht_verify_contact_request`, `dht_serialize_contact_request`, `dht_deserialize_contact_request`, `dht_fingerprint_to_value_id` (NC-1, §14) |
 | `int dht_send_contact_request(..., const uint8_t *dht_salt)` | Send contact request (v2 with salt) |
-| `int dht_fetch_contact_requests(dht_context_t*, const char*, dht_contact_request_t**, size_t*)` | Fetch pending requests |
+| `int dht_fetch_contact_requests( const char *my_fingerprint, dht_contact_request_t **requests_out, size_t *count_out )` | Fetch pending requests |
 | `int dht_verify_contact_request(const dht_contact_request_t*)` | Verify request signature (over `dht_contact_request_signing_preimage`) |
 | `int dht_contact_request_signing_preimage(const dht_contact_request_t*, uint8_t **out, size_t *len_out)` | **NC-1b.** The exact bytes the request signature covers; the ONE builder both `dht_send_contact_request` (sign) and `dht_verify_contact_request` (verify) call. Declared in `codec/contact_request_codec.h` (§14) |
-| `int dht_cancel_contact_request(dht_context_t*, const char*, const char*)` | Cancel sent request |
+| `int dht_cancel_contact_request( const char *sender_fingerprint, const char *recipient_fingerprint )` | Cancel sent request |
 | `int dht_serialize_contact_request(const dht_contact_request_t*, uint8_t**, size_t*)` | Serialize request |
 | `int dht_deserialize_contact_request(const uint8_t*, size_t, dht_contact_request_t*)` | Deserialize request |
 | `void dht_contact_requests_free(dht_contact_request_t*, size_t)` | Free requests array |
@@ -146,9 +146,9 @@ Simple per-contact ACK timestamps for delivery confirmation. When recipient sync
 |----------|-------------|
 | `int dht_profile_init(void)` | Initialize profile subsystem |
 | `void dht_profile_cleanup(void)` | Cleanup profile subsystem |
-| `int dht_profile_publish(dht_context_t*, const char*, const dht_profile_t*, const uint8_t*)` | Publish profile to DHT |
-| `int dht_profile_fetch(dht_context_t*, const char*, dht_profile_t*)` | Fetch profile from DHT |
-| `int dht_profile_delete(dht_context_t*, const char*)` | Delete profile (best-effort) |
+| `int dht_profile_publish( const char *user_fingerprint, const dht_profile_t *profile, const uint8_t *dilithium_privkey )` | Publish profile to DHT |
+| `int dht_profile_fetch( const char *user_fingerprint, dht_profile_t *profile_out )` | Fetch profile from DHT |
+| `int dht_profile_delete( const char *user_fingerprint )` | Delete profile (best-effort) |
 | `bool dht_profile_validate(const dht_profile_t*)` | Validate profile data |
 | `void dht_profile_init_empty(dht_profile_t*)` | Create empty profile |
 
@@ -156,8 +156,8 @@ Simple per-contact ACK timestamps for delivery confirmation. When recipient sync
 
 | Function | Description |
 |----------|-------------|
-| `int dht_gek_publish(dht_context_t*, const char*, uint32_t, const uint8_t*, size_t)` | Publish GEK packet |
-| `int dht_gek_fetch(dht_context_t*, const char*, uint32_t, uint8_t**, size_t*)` | Fetch GEK packet |
+| `int dht_gek_publish(const char *group_uuid, uint32_t gek_version, const uint8_t *packet, size_t packet_size)` | Publish GEK packet |
+| `int dht_gek_fetch(const char *group_uuid, uint32_t gek_version, uint8_t **packet_out, size_t *packet_size_out)` | Fetch GEK packet |
 | `int dht_gek_make_chunk_key(const char*, uint32_t, uint32_t, char[65])` | Generate chunk key |
 | `int dht_gek_serialize_chunk(const dht_gek_chunk_t*, uint8_t**, size_t*)` | Serialize chunk |
 | `int dht_gek_deserialize_chunk(const uint8_t*, size_t, dht_gek_chunk_t*)` | Deserialize chunk |
@@ -190,8 +190,8 @@ Files removed:
 | `void dht_contactlist_free_contacts(char**, size_t)` | Free contacts array |
 | `void dht_contactlist_free_salts(uint8_t**, size_t)` | Free salts array from fetch |
 | `void dht_contactlist_free(dht_contactlist_t*)` | Free contact list structure |
-| `bool dht_contactlist_exists(dht_context_t*, const char*)` | Check if contact list exists |
-| `int dht_contactlist_get_timestamp(dht_context_t*, const char*, uint64_t*)` | Get contact list timestamp |
+| `bool dht_contactlist_exists( const char *identity )` | Check if contact list exists |
+| `int dht_contactlist_get_timestamp( const char *identity, uint64_t *timestamp_out )` | Get contact list timestamp |
 
 ### 11.3 Group List (`dht_grouplist.h`) — v0.5.26+
 
@@ -205,8 +205,8 @@ Per-identity encrypted group membership list storage in DHT.
 | `int dht_grouplist_fetch(dht_context_t*, const char*, char***, size_t*, ...)` | Fetch and decrypt group list |
 | `void dht_grouplist_free_groups(char**, size_t)` | Free groups array |
 | `void dht_grouplist_free(dht_grouplist_t*)` | Free group list structure |
-| `bool dht_grouplist_exists(dht_context_t*, const char*)` | Check if group list exists in DHT |
-| `int dht_grouplist_get_timestamp(dht_context_t*, const char*, uint64_t*)` | Get group list timestamp |
+| `bool dht_grouplist_exists( const char *identity )` | Check if group list exists in DHT |
+| `int dht_grouplist_get_timestamp( const char *identity, uint64_t *timestamp_out )` | Get group list timestamp |
 
 **DHT Key:** `SHA3-512(fingerprint + ":grouplist")`
 **Magic:** `GLST` (0x474C5354)
@@ -224,8 +224,8 @@ Per-identity encrypted GEK (Group Encryption Key) storage in DHT for multi-devic
 | `int dht_geks_fetch(dht_context_t*, const char*, dht_gek_entry_t**, size_t*, ...)` | Fetch and decrypt GEK cache. **CHANGED (D12):** gained trailing nullable `mlkem_privkey`, same source/reason as `dht_geks_publish` above. |
 | `void dht_geks_free_entries(dht_gek_entry_t*, size_t)` | Free entries array |
 | `void dht_geks_free_cache(dht_geks_cache_t*)` | Free cache structure |
-| `bool dht_geks_exists(dht_context_t*, const char*)` | Check if GEKs exist in DHT |
-| `int dht_geks_get_timestamp(dht_context_t*, const char*, uint64_t*)` | Get GEK cache timestamp |
+| `bool dht_geks_exists( const char *identity )` | Check if GEKs exist in DHT |
+| `int dht_geks_get_timestamp( const char *identity, uint64_t *timestamp_out )` | Get GEK cache timestamp |
 
 **DHT Key:** `SHA3-512(fingerprint + ":geks")`
 **Magic:** `GEKS` (0x47454B53)
@@ -278,7 +278,7 @@ Single-level threaded comment system for wall posts. Comments are stored as mult
 | Function | Description |
 |----------|-------------|
 | `int dna_wall_comment_add(dht_context_t *dht_ctx, const char *post_uuid, const char *parent_comment_uuid, const char *body, const char *author_fingerprint, const uint8_t *private_key, char *uuid_out)` | Add a comment to a wall post; parent_comment_uuid may be NULL for top-level comments |
-| `int dna_wall_comments_get(dht_context_t *dht_ctx, const char *post_uuid, dna_wall_comment_t **comments_out, size_t *count_out)` | Fetch all comments for a wall post from DHT; returns 0 on success, -2 if none found |
+| `int dna_wall_comments_get(const char *post_uuid, dna_wall_comment_t **comments_out, size_t *count_out)` | Fetch all comments for a wall post from DHT; returns 0 on success, -2 if none found |
 | `int dna_wall_comment_verify(const dna_wall_comment_t *comment, const uint8_t *public_key)` | Verify comment Dilithium5 signature (0=valid) |
 | `void dna_wall_comments_free(dna_wall_comment_t *comments, size_t count)` | Free comments array returned by dna_wall_comments_get |
 
@@ -297,12 +297,12 @@ Single-level threaded comment system for wall posts. Comments are stored as mult
 
 | Function | Description |
 |----------|-------------|
-| `int dna_group_outbox_send(dht_context_t*, const char*, const char*, const char*, const uint8_t*, char*)` | Send message to group outbox |
-| `int dna_group_outbox_fetch(dht_context_t*, const char*, uint64_t, dna_group_message_t**, size_t*)` | Fetch messages from group outbox |
-| `int dna_group_outbox_sync(dht_context_t*, const char*, size_t*)` | Sync all days since last sync |
-| `int dna_group_outbox_sync_all(dht_context_t*, const char*, size_t*)` | Sync all groups with smart sync (v0.5.22+) |
-| `int dna_group_outbox_sync_recent(dht_context_t*, const char*, size_t*)` | Sync 3 days: yesterday, today, tomorrow (v0.5.22+) |
-| `int dna_group_outbox_sync_full(dht_context_t*, const char*, size_t*)` | Sync 8 days: today-6 to today+1 (v0.5.22+) |
+| `int dna_group_outbox_send( const char *group_uuid, const char *sender_fingerprint, const char *plaintext, const uint8_t *dilithium_privkey, char *message_id_out )` | Send message to group outbox |
+| `int dna_group_outbox_fetch( const char *group_uuid, uint64_t day_bucket, dna_group_message_t **messages_out, size_t *count_out )` | Fetch messages from group outbox |
+| `int dna_group_outbox_sync( const char *group_uuid, size_t *new_message_count_out )` | Sync all days since last sync |
+| `int dna_group_outbox_sync_all( const char *my_fingerprint, size_t *total_new_messages_out )` | Sync all groups with smart sync (v0.5.22+) |
+| `int dna_group_outbox_sync_recent( const char *group_uuid, size_t *new_message_count_out )` | Sync 3 days: yesterday, today, tomorrow (v0.5.22+) |
+| `int dna_group_outbox_sync_full( const char *group_uuid, size_t *new_message_count_out )` | Sync 8 days: today-6 to today+1 (v0.5.22+) |
 
 #### Utility Functions
 
@@ -343,8 +343,8 @@ Single-level threaded comment system for wall posts. Comments are stored as mult
 | `void dht_message_backup_cleanup(void)` | Cleanup message backup subsystem |
 | `int dht_message_backup_publish(dht_context_t*, message_backup_context_t*, const char*, ...)` | Backup messages to DHT. **CHANGED (D12, M1 delta 1b-2):** gained trailing nullable `mlkem_pubkey` (session-loaded via `dna_load_mlkem_key(engine)` in `dna_engine_backup.c`) — self-encrypts alg 3 when non-NULL. No more by-path `identity.mlkem` load inside this file. |
 | `int dht_message_backup_restore(dht_context_t*, message_backup_context_t*, const char*, ...)` | Restore messages from DHT. **CHANGED (D12):** gained trailing nullable `mlkem_privkey`, same source/reason as `dht_message_backup_publish` above. |
-| `bool dht_message_backup_exists(dht_context_t*, const char*)` | Check if backup exists |
-| `int dht_message_backup_get_info(dht_context_t*, const char*, uint64_t*, int*)` | Get backup info |
+| `bool dht_message_backup_exists( const char *fingerprint )` | Check if backup exists |
+| `int dht_message_backup_get_info( const char *fingerprint, uint64_t *timestamp_out, int *message_count_out )` | Get backup info |
 
 ---
 
@@ -356,7 +356,7 @@ Convenience wrappers around the Nodus singleton for DHT operations, presence, an
 
 | Function | Description |
 |----------|-------------|
-| `int nodus_ops_presence_query(const char **fingerprints, size_t count, bool *results)` | Batch-query presence for multiple contacts via single TCP call to Nodus server. Returns online/offline status per fingerprint in `results` array. |
+| `int nodus_ops_presence_query(const char **fingerprints, int count, bool *online_out, uint64_t *last_seen_out)` | Batch-query presence for multiple contacts via single TCP call to Nodus server. Writes online/offline status to `online_out` and accepts an optional `last_seen_out` array. |
 
 ### 12.2 Batch Operations (v0.9.123+)
 
@@ -391,24 +391,36 @@ Replaces the removed `dht_chunked_*` API. Hashes chunks, distributes them across
 
 | Function | Description |
 |----------|-------------|
-| `int nodus_ops_media_put(const uint8_t content_hash[64], const uint8_t *data, size_t data_len, uint8_t media_type, bool encrypted, uint32_t ttl)` | Upload media to DHT. Chunks data (4MB max per chunk, 16 chunks max = 64MB). media_type: 0=image, 1=video, 2=audio. Returns 0 on success. |
+| `int nodus_ops_media_put(const uint8_t content_hash[64], const uint8_t *data, size_t data_len, uint8_t media_type, bool encrypted, uint32_t ttl, uint32_t start_chunk, nodus_ops_media_progress_cb progress_cb, void *progress_user_data)` | Upload media to DHT using `NODUS_OPS_MEDIA_CHUNK_SIZE` (512 KiB); accepts a resume chunk index and progress callback. Returns 0 on success. |
 | `int nodus_ops_media_get(const uint8_t content_hash[64], uint8_t **data_out, size_t *data_len_out)` | Download media from DHT. Fetches metadata + all chunks, reassembles into contiguous buffer. Caller frees `*data_out`. Returns 0 on success. |
 | `int nodus_ops_media_exists(const uint8_t content_hash[64], bool *exists)` | Check if media exists on DHT (deduplication). Returns 0 on success. |
 
 ### 12.6 Nodus client SDK — server-key pin, monotonic waits, browser build (`nodus/include/nodus/nodus.h`, `nodus/src/transport/nodus_tcp.h`)
 
-Web wallet NODUS send design, package (c1). Messenger (`nodus_init.c`) zeroes its
-`nodus_client_config_t`, so it runs unpinned and its handshake is unchanged.
+The initial Web wallet NODUS send package (c1) added optional pinning to the
+former handshake. Current network clients require a non-empty trusted-node
+fingerprint list and a chain ID at initialization; zero configuration is
+refused before any socket is opened. Local-tool Unix-socket mode is a separate
+exception. TCP 4001 and its WebSocket entry use the shared SecretConnection
+handshake (ML-KEM-1024 and ML-DSA-87).
+
+The frozen libdna / Messenger caller still omits those required inputs and
+fails initialization. This is the approved end-of-life incompatibility: the
+[encrypted-session design](../../../docs/plans/approved/2026-10-28-encrypted-sessions.md)
+§3.5 explicitly gives it no trusted list or release, and the
+[4001/WebSocket build plan](../../../docs/plans/approved/2026-11-02-4001-ws-session-build-plan.md)
+§1.6 and §7 retain that exclusion. It does not continue with an unpinned
+network session.
 Details: `nodus/docs/ARCHITECTURE.md` Client SDK → "Timeouts and the clock",
 "Server key pin", "Browser build".
 
 | Function / field | Description |
 |----------|-------------|
-| `const nodus_key_t *pinned_server_fps; int pinned_server_fp_count;` (fields of `nodus_client_config_t`) | **NEW (optional).** Fingerprints (SHA3-512 of the server's Dilithium5 pubkey, `nodus_fingerprint()`) the client accepts. NULL / 0 = no pin, handshake unchanged. Set: `do_auth` refuses unless AUTH_OK has `kpk` + `spk` + a verifying `kpk_sig`, fingerprint(`spk`) is in the list, and a verifying `mpk_sig` for `mpk` (ML-KEM-1024 only — no unsigned-kpk, cached-key, Kyber round-3 or unencrypted session). Caller-owned array, must outlive the client. `count < 0`, or `count > 0` with NULL → `nodus_client_init` returns -1. |
+| `const nodus_key_t *pinned_server_fps; int pinned_server_fp_count;` (fields of `nodus_client_config_t`) | Trusted server fingerprints (SHA3-512 of the ML-DSA-87 public key). Required and non-empty for network clients, together with `has_chain_id` / `chain_id`; absent trust or chain ID makes `nodus_client_init` return -1. The trusted list is installed before dialing; the shared session checks the remote identity against it. Caller-owned array must outlive the client. Local-tool mode does not need these network-session inputs. |
 | `int nodus_client_tick(nodus_client_t *client)` | **NEW.** For a client with no read thread (browser build): sends the 60 s keepalive ping when due, then `nodus_client_poll(client, 0)` (delivers input, runs a due reconnect). No-op returning 0 when a read thread runs; -1 on NULL client / no transport. `EMSCRIPTEN_KEEPALIVE` in the browser build, where it must be an async (Asyncify/JSPI) export. |
 | `uint64_t nodus_time_mono_ms(void)` | **NEW.** Monotonic milliseconds (`CLOCK_MONOTONIC`; Windows `GetTickCount64`). Intervals/deadlines only; never compared with `nodus_time_now*()`. |
 | `int nodus_client_poll(nodus_client_t *client, int timeout_ms)` | **CHANGED (browser build only):** `nodus_tcp_poll` does not wait there, so the requested wait is an `emscripten_sleep`. Native behaviour and signature unchanged. |
-| `static int pin_check_auth_ok(const nodus_client_t *client, const nodus_tier2_msg_t *resp)` (`nodus_client.c`) | **NEW (internal).** The pinned-client AUTH_OK gate: 0 = proceed, -1 = refuse (no kpk, no spk/kpk_sig, no mpk/mpk_sig, fingerprint not in list). |
+| `static bool pin_matches(nodus_tcp_conn_t *conn, const uint8_t *remote)` (`nodus/src/server/nodus_inter_session.c`) | The shared-session trusted-list check: hashes the remote ML-DSA-87 public key and compares its fingerprint with the installed list. An identity mismatch aborts before encapsulation. Replaces the former client AUTH_OK pin gate. |
 | `static void keepalive_if_due(nodus_client_t *client)` (`nodus_client.c`) | **NEW (internal).** The 60 s ping, shared by the read thread and `nodus_client_tick`. Caller holds `poll_mutex`. |
 | `static uint64_t elapsed_since(uint64_t start)`, `static bool deadline_passed(uint64_t start, int limit_ms)` (`nodus_client.c`) | **NEW (internal).** Monotonic deadline helpers for `wait_response`, `do_connect_one` and the channel-connection waits (was a count of loop turns). `limit_ms <= 0` has always passed. |
 | `static void client_yield(void)` (`nodus_client.c`, `__EMSCRIPTEN__` only) | **NEW (internal).** `emscripten_sleep(10)` after each poll in the thread-less loops so SOCKFS can deliver bytes. |

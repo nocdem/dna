@@ -6,7 +6,8 @@
 > 2-of-3 nodus replaced by 2f+1 BFT, multi-tx blocks added in v0.14.0,
 > Merkle state_root added in v0.11.0).
 >
-> **For the current open-gaps list, see [`STATUS.md`](STATUS.md).**
+> **For current component guidance, see [DNAC instructions](../CLAUDE.md) and
+> [Nodus instructions](../../nodus/CLAUDE.md). [`STATUS.md`](STATUS.md) is also a dated historical record.**
 >
 > Keep this file only for phase history.
 
@@ -16,7 +17,7 @@
 
 **Current Phase:** Phase 23 Complete - BFT-Anchored Proofs (v0.7.1)
 **Protocol Version:** v1 (Transparent amounts)
-**Updated:** 2026-01-22 (FROZEN — see STATUS.md for current state)
+**Updated:** 2026-01-22 (FROZEN — see the current-guidance links above)
 
 ---
 

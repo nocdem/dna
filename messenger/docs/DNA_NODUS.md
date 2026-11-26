@@ -1,6 +1,20 @@
 # DNA Nodus - Post-Quantum DHT Network
 
-**Current Version:** Nodus v0.19.19 | **Last Updated:** 2026-08-27 (version-history notes below are dated snapshots, not current state)
+**Version reported at last sync:** Nodus v0.19.19 | **Last Updated:** 2026-08-27
+
+> **Reference scope (2026-11-13):** The network topology, PBFT/mempool
+> descriptions, deployment commands and live-node/version statements retained
+> below describe earlier implementation or deployment snapshots. They are not
+> current operator instructions or fresh observations of any running cluster.
+> For the current Nodus reference, use [Nodus README](../../nodus/README.md)
+> and its linked architecture/runbook. The current 4001/4002 transport uses shared
+> encrypted sessions with trusted-node checks on outgoing connections and
+> chain-ID binding; see
+> [DHT functions](functions/dht.md)
+> for the source contract. DNA Connect is EOL; its unchanged caller does not
+> supply that trust configuration and fails current client initialization, as
+> explicitly intended by the approved session migration. This page does not
+> establish current node membership, service state or network availability.
 **Security:** FIPS 204 / ML-DSA-87 (Dilithium5) - NIST Category 5
 
 > **Since v0.10.30 (2026-04-10) Nodus shipped:**
@@ -111,7 +125,15 @@ The messenger integrates directly with Nodus -- no compatibility layer, no OpenD
 - `nodus/include/nodus/nodus.h` - Client SDK public API
 - `nodus/include/nodus/nodus_types.h` - Constants, version, crypto sizes
 
-**Internal Read Thread:** The Nodus client SDK runs an internal read thread after `nodus_client_connect()` that continuously reads TCP via blocking `epoll_wait`. Push notifications (value_changed, ch_ntf, offline messages) are delivered instantly via callbacks. `nodus_client_poll()` is a no-op when the read thread is running. Zero battery impact (kernel wait queue, no CPU spin).
+**Internal Read Thread:** After a successful native `nodus_client_connect()`,
+the SDK attempts to start an internal read thread. Its ready-connection loop
+calls `nodus_tcp_poll(tcp, 100)` and checks the 60-second keepalive; the transport
+also processes session completion/deadline work. On Linux/Android the I/O poll
+uses `epoll_wait` (with zero wait when buffered reads are pending). External
+`nodus_client_poll()` calls return without polling while that thread is running.
+The browser build has no read thread and drives maintenance through
+`nodus_client_tick()`. Callback delivery and timed polling do not establish zero
+battery cost or instantaneous end-to-end delivery; neither is measured here.
 
 **Channel Connection Pool (v0.8.0+, soft-disabled 2026-03-28):** infrastructure retained but the messenger no longer opens TCP 4003 connections for channel traffic. The pool / subscribe / ring-change reconnect paths are guarded by `DNA_CHANNELS_ENABLED` and compile to inert stubs.
 

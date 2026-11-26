@@ -2,10 +2,25 @@
 
 **Version:** 1.3
 **Last Updated:** 2026-09-23
-**Library:** v0.11.20 | **Nodus:** v0.19.64
+**Recorded source versions (2026-09-23):** Library v0.11.20 | Nodus v0.19.64
 **Security Level:** NIST Category 5 (256-bit quantum)
 
-This document specifies all wire formats and protocols used by DNA Connect.
+This is a cumulative reference for legacy DNA Connect formats, including dated
+migration and future-use material. It is not a complete current Nodus transport
+specification or a claim of current deployment. The
+[DNA Connect EOL decision](../../docs/plans/decisions/2026-10-01-dna-connect-eol.md)
+governs product status; current Nodus sessions are documented in
+[../../nodus/README.md](../../nodus/README.md). Retained phase/release wording is
+historical and does not reinstate retired release commands.
+
+**Checked 2026-11-13:** The Seal signature block below uses the actual serialized
+QGP wrapper. Other wire diagrams and claimed security properties are not thereby
+certified. In particular, the legacy member-removal path mutates membership and
+then attempts GEK rotation best effort; a rotation failure is logged non-fatal.
+The unconditional removal and forward-secrecy statements in §6 and Appendix C
+are historical design claims, not a guarantee of that failure path. See
+[GEK_ROTATION_DESIGN.md](GEK_ROTATION_DESIGN.md) for the dated limitation notice
+and governing replacement-group decision.
 
 ---
 
@@ -132,9 +147,11 @@ The Seal Protocol defines the wire format for encrypted messages. Each message i
   |   0    |   16   | tag[16] (AES-GCM authentication tag)                |
   +--------+--------+-----------------------------------------------------+
 
-  SIGNATURE (signature_size bytes, ~4627)
+  SIGNATURE (signature_size bytes, 4630 serialized)
   +--------+--------+-----------------------------------------------------+
-  |   0    |  var   | dilithium_signature (~4595-4627 bytes)              |
+  |   0    |    1   | QGP signature type = 1                              |
+  |   1    |    2   | raw signature size = 4627 (uint16_t BE)              |
+  |   3    | 4627   | raw ML-DSA-87 signature                              |
   +--------+--------+-----------------------------------------------------+
 ```
 
@@ -176,9 +193,9 @@ Example (1 recipient, 100-byte plaintext):
   Nonce:       12 bytes
   Encrypted:   172 bytes (64 + 8 + 100)
   Tag:         16 bytes
-  Signature:   ~4627 bytes
+  Signature:   4630 bytes (3-byte wrapper + 4627 raw)
   -----------------------
-  Total:       ~6455 bytes
+  Total:       6458 bytes
 ```
 
 ### 2.5 Encryption Process
@@ -638,7 +655,7 @@ Recipient Entry:
   | Offset |  Size  | Field                                               |
   +--------+--------+-----------------------------------------------------+
   |   0    |    1   | type = 1 (DILITHIUM)                                |
-  |   1    |    2   | signature_size (uint16_t, ~4627)                    |
+  |   1    |    2   | signature_size (uint16_t BE, 4627 raw bytes)         |
   |   3    |  var   | signature bytes                                     |
   +--------+--------+-----------------------------------------------------+
 
@@ -657,13 +674,18 @@ typedef enum {
 
 typedef struct {
     qgp_sig_type_t type;      // QGP_SIG_TYPE_DILITHIUM (1)
-    uint16_t public_key_size; // 0 in v0.07+ (pubkey not embedded)
-    uint16_t signature_size;  // ~4627 for Dilithium5
-    uint8_t *data;            // Signature bytes
+    uint16_t public_key_size; // In-memory public-key prefix length (not on wire)
+    uint16_t signature_size;  // 4627 raw bytes for ML-DSA-87
+    uint8_t *data;            // In-memory public_key || signature
 } qgp_signature_t;
 ```
 
-**Source:** `crypto/utils/qgp_types.h`
+`qgp_signature_t` is an in-memory allocation, not the serialized wire block.
+`qgp_signature_new(type, pkey_size, sig_size)` retains both lengths and allocates
+`pkey_size + sig_size` bytes. The serializer skips the public-key prefix and emits
+only type, the big-endian raw-signature length, and signature bytes (3 + 4627).
+
+**Source:** `shared/crypto/utils/qgp_types.h`, `shared/crypto/sign/qgp_signature.c`
 
 ---
 

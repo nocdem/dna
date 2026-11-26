@@ -1,4 +1,28 @@
-# RESUME — DNAC v3 ZK stack (CURRENT STATUS: 2026-08-06)
+# RESUME — DNAC ZK stack: dated checkpoints and session history
+
+> **Reading scope, checked 2026-11-13:** This file preserves successive historical
+> checkpoints. The final **S10 CLOSEOUT CHECKPOINT (2026-08-07)** supersedes the
+> August 6 opening status for the selected future direction and parking conditions;
+> its feasibility numbers are conditional design models, not measured E.2+ proofs.
+> Earlier pending work, test counts, review verdicts and instructions remain dated
+> records, not current execution orders or independently reproduced results.
+>
+> Current source still assigns legacy transaction types 11/12/13 to shielded
+> operations and rejects them in `rt_admit_common`; 14 remains unassigned and
+> reserved against reuse. A scoped repository C/header search finds no production
+> caller of `dnac_v3_native_verify_stateless` (definition/declarations and tests
+> remain). This does not establish complete crypto or activation conformance.
+>
+> The older statement that **every admission path gates on wire byte 2** is not
+> current: `nodus_witness_verify_transaction` routes successor chains to their
+> envelope verifier before the legacy version-byte gate; CheckTx also decodes the
+> generic `NDS.ENVWIRE.v1` envelope. That envelope is distinct from the S9 shielded
+> Wire V3 carrier. W0 ownership metadata and W4's rejection rule also persist in
+> current runtime descriptors; "nothing in W0–W5 is reachable" must be read as
+> the old inactive-shielded-substrate statement, not absence of runtime metadata
+> or rejection checks. No live deployment or successful shielded execution is
+> claimed here.
+
 
 ## ⛳ NEWEST LAYER — Ledger V2 S9 Gate 2 (2026-08-06), slices W0–W5. INACTIVE.
 

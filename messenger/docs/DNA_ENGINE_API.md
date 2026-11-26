@@ -43,7 +43,8 @@ The DNA Engine provides a unified async C API for DNA Connect core functionality
 ### Key Features
 
 - **Async operations** with callbacks (non-blocking)
-- **Engine-managed threading** (4 worker threads, lock-free queue)
+- **Engine-managed threading** (CPU cores + 4 workers, clamped to 4–24;
+  queue pushes and pops serialized by the engine task mutex)
 - **Event system** for pushed notifications
 - **Post-quantum cryptography** (Kyber1024, Dilithium5)
 - **Cellframe blockchain** wallet integration
@@ -66,7 +67,7 @@ The DNA Engine provides a unified async C API for DNA Connect core functionality
 ┌─────────────────────────────────────────────────────────┐
 │              DNA Engine API (C)                         │
 │  include/dna/dna_engine.h                               │
-│  - 4 worker threads (MPSC queue)                        │
+│  - Worker pool; mutex-serialized task queue             │
 │  - Request ID tracking                                  │
 │  - Event dispatch system                                │
 └─────────────────────────────────────────────────────────┘
@@ -117,7 +118,7 @@ void on_identity_loaded(dna_request_id_t req_id, int error, void* user_data) {
 }
 
 int main() {
-    // Create engine (initializes DHT, starts worker threads)
+    // Create engine (initializes local state and workers; Nodus init is deferred)
     dna_engine_t* engine = dna_engine_create(NULL);  // NULL = platform default
     if (!engine) {
         fprintf(stderr, "Failed to create engine\n");
@@ -127,7 +128,7 @@ int main() {
     // Check if identity exists (v0.3.0+ single-user model)
     if (dna_engine_has_identity(engine)) {
         // Load identity (async)
-        dna_engine_load_identity(engine, NULL, NULL, on_identity_loaded, NULL);
+        dna_engine_load_identity(engine, "", NULL, on_identity_loaded, NULL);
     } else {
         printf("No identity found, show onboarding\n");
     }
@@ -151,7 +152,7 @@ final bindings = DnaBindings(dylib);
 final engine = bindings.dna_engine_create(dataDir.toNativeUtf8());
 
 // Check if identity exists (single-user model)
-if (bindings.dna_engine_has_identity(engine, dataDir.toNativeUtf8())) {
+if (bindings.dna_engine_has_identity(engine)) {
     // Load identity (async with callback)
     bindings.dna_engine_load_identity(engine, fingerprint, password, callback, nullptr);
 }
@@ -204,9 +205,9 @@ Creates and initializes the DNA engine.
 1. Allocates engine structure
 2. Sets data directory via `qgp_platform_set_app_dirs()` (if `data_dir` is provided)
 3. Creates data directory if needed
-4. Initializes DHT singleton
-5. Spawns 4 worker threads
-6. Initializes lock-free task queue
+4. Initializes the task queue
+5. Registers the DHT status callback; Nodus initialization is deferred until identity setup
+6. Starts CPU cores + 4 worker threads, clamped to 4–24
 
 **Example:**
 ```c
@@ -313,7 +314,7 @@ Checks if an identity exists in the flat storage structure.
 ```c
 if (dna_engine_has_identity(engine)) {
     // Auto-load identity
-    dna_engine_load_identity(engine, NULL, NULL, callback, user_data);
+    dna_engine_load_identity(engine, "", NULL, callback, user_data);
 } else {
     // Show onboarding screen
 }
@@ -466,7 +467,9 @@ Loads and activates an identity.
 
 **Parameters:**
 - `engine` - Engine instance
-- `fingerprint` - Identity fingerprint (128 hex chars, or prefix)
+- `fingerprint` - Non-NULL string: 128-character fingerprint, or `""` to compute
+  it from the selected data directory’s flat identity key. A shorter string does
+  not select a different stored identity.
 - `password` - Password for encrypted keys (NULL if keys are unencrypted)
 - `callback` - Called on completion
 - `user_data` - User data for callback
@@ -616,9 +619,15 @@ Changes the password for the current identity's encrypted keys.
 1. Verifies old password is correct
 2. Re-encrypts `.dsa` key with new password
 3. Re-encrypts `.kem` key with new password
-4. Re-encrypts `mnemonic.enc` with new password
-5. Updates session password in engine
-6. Rolls back on failure (atomic operation)
+4. Re-encrypts `keys/identity.mlkem` if it exists
+5. Leaves KEM-encrypted mnemonic blobs under their existing KEM protection;
+   attempts repair of an older erroneous password wrapper on `mnemonic.enc`
+6. Updates the session password in the engine
+
+The key files use the flat `<data_dir>/keys/identity.*` paths. Later key failures
+trigger attempted rollback of earlier key writes; rollback results are not
+checked, so this is not an atomic filesystem transaction. Mnemonic-wrapper
+repair failure is logged and does not fail an otherwise completed key change.
 
 **Error Codes:**
 - `DNA_ENGINE_ERROR_WRONG_PASSWORD` - Old password is incorrect
@@ -1262,9 +1271,13 @@ for each message in pending_messages:
         // Stays FAILED, will retry on next trigger
 ```
 
-**Max Retries:** 10 attempts per message. After 10 failures, message remains FAILED and requires manual retry via UI.
+**Retry limit:** No attempt-count cutoff (`MESSAGE_RETRY_MAX_RETRIES = 0`).
+Automatic retry still requires a ready DHT and passes the backoff check; messages
+30 or more days old are marked FAILED and skipped by this automatic pass.
 
-**Source:** `src/api/dna_engine.c:4862-4920`, `message_backup.c:644-721`
+**Source:** `src/api/engine/dna_engine_messaging.c`
+(`dna_engine_retry_pending_messages`, retry constants and backoff helpers),
+`message_backup.c` (`message_backup_get_pending_messages`).
 
 ### dna_engine_delete_message
 
@@ -1740,16 +1753,23 @@ dna_request_id_t dna_engine_media_upload(
     dna_engine_t *engine,
     const uint8_t *data,
     size_t data_len,
-    uint8_t content_hash[64],    // OUT: SHA3-512 hash
+    const uint8_t content_hash[64], // IN: caller-computed SHA3-512 of data
     uint8_t media_type,          // 0=image, 1=video, 2=audio
     bool encrypted,
-    uint32_t ttl,                // seconds (0 = default 7 days)
+    uint32_t ttl,                // seconds; must be non-zero
+    uint32_t start_chunk,        // 0 for new upload; skip earlier chunks on resume
     dna_media_upload_cb callback,
     void *user_data
 );
 ```
 
-Uploads media to DHT. Computes SHA3-512 content hash, chunks data (4MB chunks, max 16), stores via Nodus `m_put`.
+Uploads the supplied bytes under the caller-computed hash. The Messenger
+wrapper splits data into 512 KiB chunks and sends Nodus `m_put` requests;
+`start_chunk` skips earlier chunks for resumption. `encrypted` indicates that
+the supplied bytes are already encrypted; this C API does not encrypt them.
+The server limits total media size to 64 MiB, each protocol chunk to 4 MiB
+and chunk count to 256, and rejects a zero TTL. Those protocol ceilings differ
+from this wrapper's 512 KiB upload chunk size.
 
 **Callback:** `void (*dna_media_upload_cb)(dna_request_id_t req_id, int error, const uint8_t *content_hash, void *user_data)`
 
@@ -1930,7 +1950,7 @@ void on_send_complete(dna_request_id_t id, int error, void* ud) {
 
 ## 7. P2P & Presence
 
-> **v0.9.0:** Presence is now tracked natively by the Nodus server. Connected clients are tracked server-side via `nodus_presence_add_local`/`remove_local`. Presence queries use a single batch TCP call (`pq` protocol) instead of per-contact DHT GET. Inter-node presence is broadcast via `p_sync`. The C heartbeat thread runs every 10s calling `dna_presence_batch_query()`. Status transitions fire `DNA_EVENT_CONTACT_ONLINE`/`DNA_EVENT_CONTACT_OFFLINE` events directly to Flutter — no Dart-side polling (v0.9.10+).
+> **v0.9.0:** Presence is now tracked natively by the Nodus server. Connected clients are tracked server-side via `nodus_presence_add_local`/`remove_local`. Presence queries use a single batch TCP call (`pq` protocol) instead of per-contact DHT GET. Inter-node presence is broadcast via `p_sync`. The C heartbeat uses a configured 60-second interval while presence is active, calling `dna_presence_batch_query()`. Status transitions fire `DNA_EVENT_CONTACT_ONLINE`/`DNA_EVENT_CONTACT_OFFLINE` events directly to Flutter — no Dart-side polling (v0.9.10+).
 
 ### dna_engine_refresh_presence
 
@@ -2615,12 +2635,12 @@ Use `dna_engine_error_string(error)` for human-readable messages.
 | `src/api/dna_engine.c` | Engine implementation |
 | `src/api/dna_engine_internal.h` | Internal structures |
 | `dna_messenger_flutter/lib/ffi/dna_engine.dart` | Flutter FFI wrapper |
-| `dna_messenger_flutter/lib/ffi/dna_bindings.dart` | Generated FFI bindings |
+| `dna_messenger_flutter/lib/ffi/dna_bindings.dart` | Hand-written FFI bindings |
 
 ---
 
 ## See Also
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) - System architecture
-- [MESSAGE_FORMATS.md](MESSAGE_FORMATS.md) - Wire protocol
-- [GEK_IMPLEMENTATION.md](GEK_IMPLEMENTATION.md) - Group encryption
+- [ARCHITECTURE_DETAILED.md](ARCHITECTURE_DETAILED.md) - System architecture
+- [MESSAGE_SYSTEM.md](MESSAGE_SYSTEM.md) - Message format
+- [MESSAGE_SYSTEM.md — GEK](MESSAGE_SYSTEM.md#7-gek-system-group-encryption-key) - Group encryption

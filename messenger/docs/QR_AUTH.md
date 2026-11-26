@@ -4,7 +4,11 @@
 **Versions covered:** v3 (stateful, session-backed) | v2, v1 (legacy)
 **Implementation:** `dna_messenger_flutter/lib/services/qr_auth_service.dart`
 
-> **Also see:** [QR_AUTH_V4.md](QR_AUTH_V4.md) — v4 stateless / CDN-scale flow, also live in the same service file. v3 and v4 coexist; the service picks the branch based on the presence of an `st` token in the QR payload.
+> **Also see:** [QR_AUTH_V4.md](QR_AUTH_V4.md) — the v4-shaped flow implemented
+> in the same frozen client service. Selection requires `v >= 4` and a non-empty
+> `st`; a request declaring version 4 or higher without that token fails the
+> required-field check. Lower versions use the flow below. This describes source
+> branches, not current production availability.
 
 ---
 

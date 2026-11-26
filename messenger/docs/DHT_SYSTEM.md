@@ -2,7 +2,16 @@
 
 **Last Updated:** 2026-09-23 (KEM Faz 1: identity record mlkem_pubkey, dht_keyserver_publish/_update signatures corrected + extended; body otherwise largely from the 2026-04-24 audit)
 **Phase:** 7 (Flutter UI)
-**Versions:** Messenger v0.11.20 | Nodus v0.19.64
+**Versions reported at 2026-09-23 sync:** Messenger v0.11.20 | Nodus v0.19.64
+
+> **Current scope (2026-11-13):** This reference contains older API/bootstrap
+> examples and a dated Phase 6 audit, alongside later updates. DNA Connect is
+> EOL; its unchanged caller lacks the mandatory trust configuration for current
+> Nodus 4001 sessions and fails client initialization, as intended by the approved
+> session migration. See [DHT functions](functions/dht.md) and the
+> [current Nodus reference](../../nodus/README.md). Deployment tables and commands
+> below are retained snapshots, not fresh live checks or current deployment
+> instructions; use the Nodus runbook for the current process layout.
 
 Comprehensive documentation of the DNA Connect DHT (Distributed Hash Table) system. The DHT layer is powered by **Nodus**, a pure C Kademlia DHT. OpenDHT has been completely removed.
 
@@ -29,7 +38,9 @@ Comprehensive documentation of the DNA Connect DHT (Distributed Hash Table) syst
 
 ### What is DHT in DNA Connect?
 
-The DHT is a distributed key-value store powered by Nodus (pure C, Kademlia + PBFT consensus). It provides:
+The DHT is a distributed key-value store powered by Nodus Kademlia routing.
+Chain consensus is a separate witness function (TCP 4004), not the DHT
+put/get consensus mechanism. It provides:
 
 - **Decentralized storage** - No central server; data replicated across nodes
 - **Post-quantum security** - Dilithium5 (ML-DSA-87) signatures, NIST Category 5
@@ -37,9 +48,10 @@ The DHT is a distributed key-value store powered by Nodus (pure C, Kademlia + PB
 - **Identity resolution** - Fingerprint-to-name lookups via keyserver
 - **Contact list backup** - Encrypted contact lists stored in DHT
 
-### Production Bootstrap Nodes
+### Earlier Deployment Snapshot
 
-Seven production Nodus servers:
+The earlier sync reported these seven Nodus endpoints; this table does not
+establish their current membership, availability or process layout:
 
 | Node | IP Address | UDP 4000 | TCP 4001 | TCP 4002 | TCP 4003 | TCP 4004 | Location |
 |------|-----------|----------|----------|----------|----------|----------|----------|
@@ -61,7 +73,10 @@ Seven production Nodus servers:
 | TCP 4003 | Channels | Channel/subscription system (currently idle/disabled) |
 | TCP 4004 | Witness BFT | DNAC witness consensus protocol |
 
-All connections use Kyber1024 channel encryption for post-quantum security.
+Current network sessions on client TCP 4001, the WebSocket entry and inter-node
+TCP 4002 use the shared ML-KEM-1024 / ML-DSA-87 authenticated encrypted-session
+machine. This is not a claim that UDP 4000 or local IPC uses that transport;
+4004 and circuit end-to-end encryption have their own contracts.
 
 ---
 
@@ -99,7 +114,7 @@ All connections use Kyber1024 channel encryption for post-quantum security.
 |  - 7 production nodes (US-1, EU-1 through EU-6)            |
 |  - UDP 4000 (Kademlia) + TCP 4001 (Client) + TCP 4002     |
 |    (Inter-node) + TCP 4003 (Channels) + TCP 4004 (Witness) |
-|  - Kyber1024 channel encryption on all connections          |
+|  - Current 4001/4002: shared ML-KEM-1024 sessions             |
 |  - Witness BFT consensus for DNAC (DNA Chain)               |
 |  - SQLite persistence for stored values                     |
 +-------------------------------------------------------------+
@@ -610,7 +625,7 @@ where DAY_BUCKET = unix_timestamp / 86400
 
 #### Features
 - **TTL-based cleanup**: 7-day auto-expire, no pruning needed
-- **Day rotation**: Listeners rotate at midnight UTC
+- **Day rotation**: The foreground heartbeat checks UTC day changes every 10 ticks (configured 600 seconds, plus work time)
 - **3-day sync**: Yesterday + today + tomorrow (clock skew tolerance)
 - **8-day full sync**: Complete DHT retention window for recovery
 - **Chunked storage**: Supports large message lists per day
@@ -993,16 +1008,17 @@ int dht_keyserver_reverse_lookup(
 
 ### 7.1 Overview
 
-Nodus is a pure C post-quantum DHT server with PBFT consensus:
+Nodus provides a Kademlia DHT and a separately hosted chain witness. Current
+standalone build and transport details are in the [Nodus README](../../nodus/README.md):
 
 - **UDP Port**: 4000 (Kademlia peer discovery)
-- **TCP Port**: 4001 (client connections + replication)
+- **TCP Ports**: 4001 client sessions; 4002 inter-node replication
 - **Crypto**: Dilithium5 (ML-DSA-87) mandatory
 - **Storage**: SQLite persistence in `/var/lib/nodus/`
 - **Source**: `/opt/dna/nodus/` (top-level in monorepo)
 - **Protocol**: CBOR over wire frames (7-byte header: magic `0x4E44` + version + length)
 
-**Note:** The old `dna-nodus` (OpenDHT-based, `vendor/opendht-pq/tools/dna-nodus.cpp`) has been removed from the codebase. All production servers now run the current Nodus binary.
+**Note:** The old `dna-nodus` (OpenDHT-based, `vendor/opendht-pq/tools/dna-nodus.cpp`) has been removed from the codebase. The earlier sync reported the Nodus replacement; current deployed binaries are not checked here.
 
 ### 7.2 Protocol Tiers
 
@@ -1013,7 +1029,10 @@ Nodus is a pure C post-quantum DHT server with PBFT consensus:
 
 ### 7.3 Deployment
 
-**One production cluster — the 7 nodes in §1** (US-1, EU-1..EU-6; there is no separate test cluster and no legacy cluster anymore). Config `/etc/nodus.conf`, data `/var/lib/nodus/`, systemd `nodus.service`.
+**Historical combined-layout example:** the earlier sync described the seven
+nodes in §1 with `/etc/nodus.conf`, `/var/lib/nodus/` and `nodus.service`.
+The current split-process procedure is in `nodus/docs/DEPLOY_RUNBOOK.md`; the
+retained example below does not establish the current layout or authorize a deploy.
 
 ```bash
 # Build
@@ -1090,12 +1109,16 @@ Media (images, video, audio) is stored on the DHT as chunked binary data, dedupl
 - Metadata: `media:<content_hash>:meta` — stores media type, size, chunk count, encryption flag
 - Chunks: `media:<content_hash>:chunk_0`, `media:<content_hash>:chunk_1`, ... — raw binary data
 
-**Content Hash:** SHA3-512 of the raw (unencrypted) media data. Used as the deduplication key — identical files produce identical hashes and are stored only once.
+**Content Hash:** Supplied by the caller. The Flutter media service hashes the
+bytes it uploads, after optional AES-GCM encryption; encrypted uploads therefore
+use a hash of ciphertext bytes. Identical plaintext files are not guaranteed to
+share a content hash when encryption produces different upload bytes.
 
 **Limits:**
-- Max file size: 64 MB
-- Chunk size: 4 MB
-- Max chunks: 16
+- Server total-size ceiling: 64 MiB
+- Messenger upload chunk size: 512 KiB (`NODUS_OPS_MEDIA_CHUNK_SIZE`)
+- Server protocol chunk ceiling: 4 MiB; at most 256 chunks
+- Upload TTL must be non-zero; the server rejects zero
 
 **Media Types:** image (0), video (1), audio (2)
 
@@ -1115,7 +1138,7 @@ Presence is tracked natively by the Nodus server. Connected clients are register
 
 **How it works:**
 1. When a client connects to a Nodus server, the server tracks it as "present"
-2. The C heartbeat thread runs every 10s, calling `dna_presence_batch_query()` which sends a single `pq` (presence query) TCP message to the Nodus server with all contact fingerprints
+2. The C heartbeat uses a configured 60-second interval while presence is active, calling `dna_presence_batch_query()` which sends a single `pq` (presence query) TCP message to the Nodus server with all contact fingerprints
 3. The server responds with online/offline status + last_seen timestamps for each queried fingerprint
 4. Results are stored in the local `presence_cache`; status transitions fire `DNA_EVENT_CONTACT_ONLINE`/`DNA_EVENT_CONTACT_OFFLINE` events
 5. Flutter UI receives these events directly — no Dart-side polling needed (v0.101.29+)
@@ -1139,7 +1162,7 @@ int dna_engine_lookup_presence(
 **Flutter Usage:**
 ```dart
 // Online/offline status driven by C events (CONTACT_ONLINE/CONTACT_OFFLINE)
-// No Dart-side polling — C heartbeat handles everything (10s interval)
+// C heartbeat queries presence at its configured 60-second foreground interval
 ```
 
 ### 8.3 Contact Requests
@@ -1270,13 +1293,15 @@ await engine.blockUser(fingerprint, "spam");
 #include "dht/shared/nodus_init.h"
 #include "dht/shared/nodus_ops.h"
 
-// Initialize Nodus connection (called by engine)
-nodus_init();
+// Lifecycle is owned by the engine through:
+// nodus_messenger_init(const nodus_identity_t *identity).
+// The frozen Messenger caller fails current session trust prerequisites;
+// this is an API-shape example, not a working current connection setup.
 
 // DHT operations via nodus_ops convenience wrappers
-nodus_ops_put(key, key_len, value, value_len, ttl);
+nodus_ops_put(key, key_len, value, value_len, ttl, nodus_ops_value_id());
 nodus_ops_get(key, key_len, &value_out, &value_len_out);
-nodus_ops_listen(key, key_len, callback, user_data);
+nodus_ops_listen(key, key_len, callback, user_data, NULL);
 ```
 
 ### Store Value
@@ -1289,7 +1314,7 @@ uint8_t *value = "Hello DHT";
 size_t value_len = strlen(value);
 
 // Store via nodus_ops
-nodus_ops_put(key, 64, value, value_len, 7 * 24 * 3600);  // 7-day TTL
+nodus_ops_put(key, 64, value, value_len, 7 * 24 * 3600, nodus_ops_value_id());  // 7-day TTL
 ```
 
 ### Retrieve Value
@@ -1307,12 +1332,22 @@ if (nodus_ops_get(key, 64, &value_out, &value_len_out) == 0) {
 ### Cleanup
 
 ```c
-nodus_cleanup();
+nodus_messenger_close();
 ```
 
 ---
 
 ## DHT Producer Audit (Phase 6)
+
+> **Historical audit scope / current-source note (2026-11-13):** The original
+> Phase 6 classifications and accepted-risk text below are retained as their
+> dated record. They are not a fresh audit. In particular, the current
+> `dht_followlist_publish` encrypts JSON to the owner's Kyber1024 key, wraps it in
+> an FLST blob and publishes an EXCLUSIVE value; `dht_followlist_fetch` decrypts
+> that blob and enforces its embedded expiry (default 7 days). Thus the old
+> "public follow graph" classification below does not describe the current
+> stored payload. This source observation does not rewrite historical operator
+> intent or certify the remaining classifications.
 
 **Status:** CORE-04 closed, 2026-04-14. Every file under `messenger/dht/` and
 `messenger/transport/` that calls `nodus_ops_put*` is enumerated below and

@@ -12,23 +12,30 @@ Install procedure: `nodus/docs/DEPLOY_RUNBOOK.md`, section 2.9 "Swap bot".
 Governing records (local, not in git): `docs/plans/2026-11-08-swap-bot-plan.nodus1.md`
 (the plan, sections 4, 15, 16, 17 for components, settings, pauses and restart
 recovery, section 20 for what is deferred) and the operator's answers
-`docs/plans/2026-11-06-bridge-givens.nodus1.md` (items 61, 75, 77, 97 and 98 for
-the host, forwarding and limits). This file describes the code as built.
+`docs/plans/2026-11-06-bridge-givens.nodus1.md` (items 61, 75, 77, 97–105 and the 2026-11-11 errata for
+the host, direct browser connection, pinned node and limits). This file describes the code as built.
 
 ## 1. What it is
 
 One Linux service, `nodus-amm`, that runs on the operator's node machine
 (62.171.136.77, givens item 75), next to the witness and the faucet but as its
 own user with its own keys. It listens on **127.0.0.1 only**
-(`nodus/tools/amm/amm_http.c:835`, log line `amm_main.c:457`). The swap site
-(swap.nodusnetwork.io, served by EU-6) forwards `/amm/…` to it (givens items 61,
-97); the bot host opens no public port. No TLS here.
+(`nodus/tools/amm/amm_http.c:892-932`, log line `amm_main.c:494`). The service itself is plain loopback HTTP. The later 2026-11-11 decision
+(givens 100–102, superseding the forwarding/tunnel reading of 75/99(3)) keeps the
+static site on EU-6 and has the browser and extension reach the bot directly at
+`https://62.171.136.77`. The bot host's HTTPS server proxies `/amm/` to its own
+loopback service; EU-6 does not forward to the bot. Source templates:
+`website/deploy/amm-https.conf` and `swap-https.conf`; site `BOT_ORIGIN` is in
+`website/swap-site/bot.js`. These are source/decision facts, not a fresh live
+server or certificate check.
 
-`nodus-amm --config <file>` (`amm_main.c:279-286`). It is the CMake target
-`amm_main` with output name `nodus-amm` (`nodus/CMakeLists.txt:4034-4045`), built
-only when libcurl is found (`nodus/CMakeLists.txt:4046-4050`). The program talks
-to: its own local Nodus node (pinned identity), the configured Ethereum
-JSON-RPC providers and the ETH price sources over HTTPS (libcurl).
+`nodus-amm --config <file>` (`amm_main.c:313-319`). It is the CMake target
+`amm_main` with output name `nodus-amm` (`nodus/CMakeLists.txt:4061-4072`), built
+only when libcurl is found (`nodus/CMakeLists.txt:4027-4031,4073-4077`). The program talks
+to: the configured Nodus node (pinned identity), the configured Ethereum
+JSON-RPC providers and the ETH price sources over HTTPS (libcurl). Givens 103/104
+record the 2026-11-11 test-phase choice of EU-6 as the pinned Nodus node; do not infer
+that it must be local to the bot or that its current deployment was checked.
 
 Each Ethereum provider has one kept connection: one libcurl handle per provider,
 used by one request at a time, with at most one cached connection
@@ -288,8 +295,8 @@ is one flat object of string values (at most 12 keys).
 
 ## 4. Where it runs, its files
 
-Test phase: the operator's node machine, 62.171.136.77, next to the faucet
-(givens item 75). Whether it stays there afterwards is not decided ("şu an
+The recorded test-phase host is the operator's machine, 62.171.136.77
+(givens 75, with its corrected "kayra" attribution in the 2026-11-11 errata). Whether it stays there afterwards is not decided ("şu an
 için").
 
 | Path | What |
@@ -384,11 +391,14 @@ no value is named here; the Foundation writes them.
 - No key creation, no key rotation, no print-address command: the keys are
   placed by the operator; key file handling and rotation are deferred.
 - No reconciliation of the ledger against the balances; no frozen-USDT handling.
-- No TLS and no public port: the forwarding on EU-6 is the install step
-  (runbook section 2.9), including the per-address limit of givens item 98.
-- A per-internet-address limit is NOT in the bot: only the cap on open unpaid
-  questions `quote_open_max` is (givens item 98 (a)); the per-address limit (b)
-  belongs to the EU-6 forwarding and its number N is not decided.
+- The C service has no TLS and listens on loopback. Direct public HTTPS is
+  provided by the web server on the bot's own host (runbook §2.9); no cross-host
+  forwarding/tunnel is authorised by this procedure.
+- The per-internet-address limit is in the bot-host web server, not the C
+  service: givens 99/102 set 30 price questions per minute as one per 2 s, no burst,
+  shared by `/amm/quote` and `/amm/liquidity/quote`. The source template sets
+  `rate=30r/m`, with no burst. The C service's open-question cap is separately
+  `quote_open_max` (givens 98(a)). No actual installed limit was re-observed.
 - No mainnet use: the test phase runs on Sepolia with a test USDT.
 
 ## 7. Tests (written by the build, run by the ORCHESTRATOR)

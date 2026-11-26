@@ -2,7 +2,14 @@
 
 **Directory:** `database/`
 
-Local SQLite databases for contacts, caching, and profiles. Per-identity databases are encrypted with SQLCipher v4.6.1.
+This reference describes local contacts, cache and profile storage in the EOL
+DNA Connect client; see [messenger/CLAUDE.md](../../CLAUDE.md). Its entries do not
+establish current Nodus Connect behavior.
+
+The identity-keyed database modules below use the shared SQLCipher helper.
+The Android build declares SQLCipher 4.6.1; the desktop dependency check requires
+`sqlcipher` through pkg-config without an exact version constraint
+(`cmake/AndroidBuild.cmake`, `cmake/Dependencies.cmake`).
 
 ---
 
@@ -11,7 +18,14 @@ Local SQLite databases for contacts, caching, and profiles. Per-identity databas
 | Function | Description |
 |----------|-------------|
 | `int db_derive_encryption_key(const uint8_t*, size_t, char*, size_t)` | Derive DB encryption key from DSA secret key via SHA3-512. Output: 128 hex chars + NUL. |
-| `int dna_db_open_encrypted(const char*, const char*, sqlite3**)` | Open encrypted database with SQLCipher PRAGMA key. Detects legacy unencrypted DBs and deletes them. |
+| `int dna_db_open_encrypted(const char*, const char*, sqlite3**)` | Open/create with `sqlite3_key` and a schema-read check. A correct-key existing DB is opened normally. A keyed `SQLITE_NOTADB` read permits a separate read-only, unkeyed schema probe; only a successful probe confirms legacy plaintext and permits deletion of the DB plus WAL/SHM before creating a fresh encrypted DB. Other open/key/read errors return -1 without explicit helper deletion. |
+
+The helper requires non-NULL path, key and output-handle arguments. It sets no
+busy timeout or journal mode; callers configure those after a successful open.
+This error handling was corrected during the 2026-11-13 audit against the
+existing legacy-plaintext replacement contract. It does not make the
+probe/delete sequence atomic against another process replacing the pathname,
+or promise byte-identical SQLite sidecar behavior on every failed open.
 
 ---
 
@@ -31,7 +45,7 @@ Local SQLite databases for contacts, caching, and profiles. Per-identity databas
 | `int contacts_db_clear_all(void)` | Clear all contacts |
 | `void contacts_db_free_list(contact_list_t*)` | Free contact list |
 | `void contacts_db_close(void)` | Close database |
-| ~~`contacts_db_migrate_from_global`~~ | **Removed** — legacy migration no longer needed (SQLCipher deletes old DBs) |
+| ~~`contacts_db_migrate_from_global`~~ | **Removed** — legacy migration no longer needed (confirmed plaintext replacement is described in §13.0) |
 
 ### Contact Requests
 
@@ -75,7 +89,7 @@ Local SQLite databases for contacts, caching, and profiles. Per-identity databas
 | `int profile_manager_delete_cached(const char*)` | Delete from cache |
 | `int profile_manager_get_stats(int*, int*)` | Get cache statistics |
 | `int profile_manager_prefetch_local_identities(const char*)` | Prefetch local identity profiles |
-| `int dna_get_display_name(dht_context_t*, const char*, char**)` | Get display name for fingerprint |
+| `int dna_get_display_name( const char *fingerprint, char **display_name_out )` | Get display name for fingerprint |
 | `void profile_manager_close(void)` | Close profile manager |
 
 ---
@@ -145,7 +159,7 @@ agree.
 
 | Function | Description |
 |----------|-------------|
-| `int cache_manager_init(const char*)` | Initialize all cache modules |
+| `int cache_manager_init(const char *identity, const char *db_key)` | Initialize all cache modules |
 | `void cache_manager_cleanup(void)` | Cleanup all cache modules |
 | `int cache_manager_evict_expired(void)` | Evict expired entries |
 | `int cache_manager_stats(cache_manager_stats_t*)` | Get aggregated statistics |
@@ -260,7 +274,7 @@ Per-identity SQLite database for channel subscriptions.
 | `int channel_subscriptions_db_unsubscribe(const char*)` | Unsubscribe from a channel |
 | `bool channel_subscriptions_db_is_subscribed(const char*)` | Check if subscribed to a channel |
 | `int channel_subscriptions_db_get_all(dna_channel_subscription_info_t**, size_t*)` | Get all subscriptions |
-| `int channel_subscriptions_db_mark_read(const char*)` | Mark a channel as read |
+| `int channel_subscriptions_db_mark_read(const char *channel_uuid, uint64_t timestamp)` | Mark a channel as read |
 
 ---
 

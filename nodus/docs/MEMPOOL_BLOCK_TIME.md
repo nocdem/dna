@@ -101,8 +101,10 @@ The reference lets the application reorder and drop in
 `PrepareProposal`; that is where the ledger's two ordering rules live now
 (`nodus_witness_cmt_app.c` `nodus_cmt_app_prepare_proposal`):
 
-1. a **stable fee-descending** sort (ties keep arrival order; a claim
-   carries no fee and sorts last);
+1. a **stable fee-per-declared-unit descending** sort (`fee_amount /
+   res_max_total_units`; equal ratios keep candidate order, and claims carry no
+   fee and sort after paying envelopes), as required by
+   [the 2026-09-25 mempool decision](../../docs/plans/decisions/2026-09-25-mempool-policy.md), item 2;
 2. **a chain_config transaction rides alone** in its block.
 
 **R3 W4-C delta 2 (operator "kaldır" 2026-09-18;
@@ -250,8 +252,11 @@ empty-block cadence (`test_cmt_empty_blocks.sh`).
   memory-ceiling resource bounds, `NODUS_V2_ENV_BATCH_MAX` /
   `NODUS_V2_APPLY_MAX_CLAIMS`) — W4-C delta 2, superseding the flat
   16-item cap delta 1 shipped as an interim fix.
-- `PrepareProposal`'s drop loop is O(`prep_bound`²) in the worst case on a
-  pool full of budget-exceeding envelopes (register R3-W3-C2a-11).
+- The old one-offender-per-full-validation drop loop was quadratic. Current
+  `PrepareProposal` permits at most 8 refill passes; later refusals remove an
+  entry and halve the remaining tail, bounding repeated validation runs. This
+  does not make the whole method linear: its stable insertion sort can still
+  take O(n²) comparisons.
 - Block sync (W4-B) is PORTED since 2026-09-29 (decision
   `2026-09-29-blocksync-before-testnet.md`; `shared/dnac/cmt_bsync_*`, channel
   0x40): a node that is not the only validator starts with the consensus

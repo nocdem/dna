@@ -289,8 +289,9 @@ the messenger library. Shared crypto code lives in `shared/crypto/` and is resol
 
 ## 3. Wire Protocol
 
-All Nodus communication uses a framed binary protocol. Every message — whether over TCP or
-UDP — is wrapped in a wire frame containing a CBOR payload.
+This ND/CBOR frame format is used by the DHT/client transports. The witness
+4004 transport uses the separate ported CometBFT p2p protocol; it is not an
+ND/CBOR tier-2 connection.
 
 ### Frame Format
 
@@ -298,18 +299,20 @@ UDP — is wrapped in a wire frame containing a CBOR payload.
 Offset  Size   Field        Description
 ──────  ────   ─────        ───────────
 0       2      Magic        0x4E44 ("ND") — big-endian
-2       1      Version      0x01
+2       1      Version      0x02 (encoder; legacy 0x01 also accepted by frame validation)
 3       4      Length       Payload length — little-endian uint32
 7       N      Payload      CBOR-encoded message
 ```
 
-Total header: 7 bytes. Maximum payload: 4 MB (TCP) or 1400 bytes (UDP, safe MTU).
+Total header: 7 bytes. Maximum frame payload: 5 MiB (TCP) or 1400 bytes
+(UDP). The separate DHT value-data limit is 4 MiB; it is not the TCP frame
+payload limit.
 
 **Encoding** (`nodus_wire.c:nodus_frame_encode`):
 ```c
 buf[0] = 0x4E;  // 'N'
 buf[1] = 0x44;  // 'D'
-buf[2] = 0x01;  // version
+buf[2] = NODUS_FRAME_VERSION;  // 0x02; frame validation also accepts 0x01
 buf[3..6] = payload_len (LE32)
 buf[7..] = payload
 ```
@@ -468,8 +471,22 @@ by the new peer.
 
 ## 5. Tier 2 Protocol — Client-to-Server
 
-Tier 2 handles all client-facing operations over TCP. Every T2 session begins with a
-Dilithium5 challenge-response authentication handshake.
+Tier 2 carries client operations, but the active client and inter-node TCP
+transports now establish the shared encrypted session first (checked 2026-11-13):
+ML-KEM-1024 and strict tagged ML-DSA-87 authentication with chain-id binding,
+followed by encrypted records. Outgoing connections require the configured
+trusted-node fingerprints. The legacy `hello`/`auth`/`key_init` exchange below
+is retained migration history; it is not the active outer TCP handshake.
+The WebSocket entry bridges browser records into that shared session. See
+`../README.md` for the current session contract and
+[the approved session plan](../../docs/plans/approved/2026-10-28-encrypted-sessions.md).
+
+### Historical tier-2 authentication and KEM migration
+
+The following authentication diagram, field examples and Faz1 coexistence rules
+describe the earlier migration protocol. Preserve their dated decisions and
+wire provenance; do not apply their Kyber/unsigned fallback rules to the current
+shared-session connection.
 
 ### Authentication Handshake
 
@@ -643,9 +660,14 @@ wire version bump:
   primitive. The Kyber round-3 HKDF derivation directly above it in
   `nodus_identity_from_seed()` is unchanged.
 
+The following operation reference is separate from the historical handshake above.
+
 ### Authenticated DHT Operations
 
-All operations below require a valid session token (`"tok"` field).
+Client operations below require an authenticated shared session. The current
+dispatcher uses the authenticated connection identity; it neither requires nor
+compares a request `"tok"`. Retained examples carrying that field show the legacy
+request shape, not a current authentication requirement.
 
 | Method | Direction | Description |
 |--------|-----------|-------------|
@@ -753,9 +775,13 @@ Response:
 }}
 ```
 
-### Pre-Auth Dispatch
+### Historical pre-auth dispatch
 
-The server allows certain messages without authentication:
+The following is the legacy tier-2 application-dispatch description. External
+client/inter-node TCP connections now pass the shared encrypted-session layer
+before application dispatch; these old verbs do not bypass that outer layer.
+
+The legacy dispatcher allowed certain messages without tier-2 authentication:
 
 - `hello` / `auth` — the handshake itself
 - `sv` — inter-node DHT value replication (verified by value signature)
@@ -764,7 +790,11 @@ The server allows certain messages without authentication:
 All other methods return `NODUS_ERR_NOT_AUTHENTICATED` (code 1) if the session is not
 authenticated.
 
-### Client port front door (2026-10-14, Kurultay #20 package 1, the operator's simple version)
+### Client port front door (2026-10-14 record, Kurultay #20 package 1)
+
+This dated package describes the front door before the shared-session change.
+Its `auth`/challenge and pre-auth-frame descriptions below retain that protocol
+context; they are not the current outer encrypted-session handshake.
 
 Four node-local limits on the client port (4001 and the WebSocket entry). None touches a consensus input;
 all are in core except the witness IPC read budget, which is a count.
@@ -806,7 +836,7 @@ The fundamental unit of DHT storage. Every value is cryptographically signed by 
 typedef struct {
     nodus_key_t     key_hash;       // SHA3-512 of the logical key (64 bytes)
     uint64_t        value_id;       // Writer-specific identifier
-    uint8_t        *data;           // Payload (up to 1 MB)
+    uint8_t        *data;           // Payload (configured value-data cap: 4 MiB)
     size_t          data_len;
     nodus_value_type_t type;        // EPHEMERAL (0x01), PERMANENT (0x02) or EXCLUSIVE (0x03)
     uint32_t        ttl;            // Seconds until expiry (0 = permanent)
@@ -855,11 +885,22 @@ typedef struct {
     nodus_seckey_t sk;                          // 4896 bytes
     nodus_key_t    node_id;                     // SHA3-512(pk) = 64 bytes
     char           fingerprint[129];            // Hex representation of node_id
+    uint8_t        kyber_pk[NODUS_KYBER_PK_BYTES];
+    uint8_t        kyber_sk[NODUS_KYBER_SK_BYTES];
+    bool           has_kyber;
+    uint8_t        mlkem_pk[NODUS_MLKEM_PK_BYTES];
+    uint8_t        mlkem_sk[NODUS_MLKEM_SK_BYTES];
+    bool           has_mlkem;
 } nodus_identity_t;
 ```
 
-Total size: 7,681 bytes. Identities can be generated randomly, derived deterministically
-from a 32-byte seed (BIP39 compatible), or loaded from files (`nodus.pk` + `nodus.sk`).
+The earlier 7,681-byte total omitted the KEM keypairs and flags and did not
+account for C struct padding. Use `nodus_identity_t` from `nodus_types.h` for the
+actual in-memory layout. Identities can be generated randomly, derived from a
+32-byte seed or loaded from the DSA and KEM files. The read-only loader requires
+all six binary key files, rejects missing or short reads, and checks the ML-KEM
+public key against the copy embedded in its secret key. It does not perform the
+same pair-consistency check for the DSA or legacy Kyber files.
 
 ### nodus_key_t
 
@@ -892,7 +933,6 @@ typedef struct {
 ```c
 typedef struct {
     uint8_t     channel_uuid[16];   // UUID v4
-    uint32_t    seq_id;             // Assigned by primary node
     uint8_t     post_uuid[16];      // UUID v4
     nodus_key_t author_fp;          // SHA3-512(author_pk)
     uint64_t    timestamp;          // Author's claimed time
@@ -911,7 +951,7 @@ typedef struct {
 | 2 | `NOT_FOUND` | Key not found in DHT |
 | 3 | `INVALID_SIGNATURE` | Dilithium5 verification failed |
 | 4 | `RATE_LIMITED` | Too many operations (60 puts/min) |
-| 5 | `TOO_LARGE` | Value exceeds 1 MB or post exceeds 4000 chars |
+| 5 | `TOO_LARGE` | Value exceeds the configured 4 MiB data cap, or a channel-post bound |
 | 6 | `TIMEOUT` | Operation timed out |
 | 7 | `PROTOCOL_ERROR` | Unknown method or malformed message |
 | 8 | `INTERNAL_ERROR` | Server-side failure |
@@ -930,9 +970,9 @@ All cryptographic operations use post-quantum algorithms from the `shared/crypto
 NIST Category 5 post-quantum digital signature scheme. Used for:
 
 - **Value signing** — every DHT value carries a Dilithium5 signature that proves ownership
-- **Client authentication** — 3-step challenge-response handshake
+- **Client authentication** — the active shared encrypted session uses strict tagged ML-DSA-87 authentication (§5); the challenge-response diagram there is history
 - **Channel post signing** — authors sign their posts
-- **Kyber PK binding** — server signs its Kyber public key in AUTH_OK to prevent MITM
+- **Historical Kyber PK binding** — the earlier AUTH_OK exchange bound the server’s Kyber public key; it is not the active shared-session handshake
 
 | Parameter | Size |
 |-----------|------|
@@ -951,7 +991,10 @@ Wraps `qgp_dsa87_sign()` / `qgp_dsa87_verify()` from `shared/crypto/`.
 
 ### SHA3-512
 
-Used for all hashing throughout the system:
+Used for the following identity and routing hashes. This is not an exhaustive
+list of hashes in the system: for example, DHT storage computes SHA3-256 of
+nonempty value data for its sequence-tie comparison (empty data uses a zero
+32-byte hash).
 
 - **Node IDs** — `node_id = SHA3-512(public_key)`
 - **Fingerprints** — human-readable hex of node_id (128 hex chars)
@@ -976,6 +1019,11 @@ Identity files on disk:
 - `nodus.pk` — public key (2,592 bytes, binary)
 - `nodus.sk` — secret key (4,896 bytes, binary)
 - `nodus.fp` — fingerprint (128 hex chars + newline)
+- `nodus.kyber_pk` / `nodus.kyber_sk` — legacy Kyber keypair
+- `nodus.mlkem_pk` / `nodus.mlkem_sk` — ML-KEM keypair
+
+`nodus_identity_save` writes each KEM pair when its `has_*` flag is set;
+`nodus_identity_load_readonly` requires both pairs and writes nothing.
 
 ### Shielded ZK verify stack (Phase-C C1, 2026-07-21 — linked, not yet called)
 
@@ -1370,11 +1418,12 @@ to one such frame in `wbuf` plus `NODUS_PENDING_MAX_BYTES` (32 MiB) pending.
 
 TCP frames are dispatched through `dispatch_t2()`:
 
-1. **Decode** the CBOR payload as a T2 message
-2. **Pre-auth check**: if session is not authenticated, only `hello`, `auth`, `sv`
-   (inter-node store, rate-limited: 200/s), and `fv` (inter-node FIND_VALUE, rate-limited: 100/s)
-   are allowed. Channel operations (`ch_rep`, `ch_post`, etc.) go through TCP 4003, not 4001.
-3. **Token verification**: authenticated requests must carry a valid session token
+1. **Authenticated session gate:** drop a frame before parsing unless the shared
+   session has authenticated its connection identity.
+2. **Decode** the CBOR payload as a T2 message; failure frees the message and
+   drops it. `hello`, `auth` and `key_init` are no longer client-port methods.
+3. **Connection identity:** the request token is neither required nor compared;
+   the authenticated connection key identifies the caller.
 4. **Handler dispatch**: method name → handler. Since split S4 the DHT methods (`put`,
    `get`, `get_all`, `get_batch`, `cnt_batch`, `listen`, `unlisten`, `ch_list`,
    `ch_search`, `ch_get`, `m_put`, `m_meta`, `m_chunk`) go to the DHT through
@@ -1383,8 +1432,8 @@ TCP frames are dispatched through `dispatch_t2()`:
    `handle_t2_put`, `handle_t2_get`, …, `nodus_dht_server.c:4264-4304`); `ping`,
    `servers`, `status` and `circ_*` stay in core (`nodus_server.c:2188-2199`).
 
-If T2 decode fails, a fallback T1 decode is attempted for inter-node `sv` (STORE_VALUE)
-messages that arrive on the TCP port.
+There is no T1 decode fallback on the client port. Inter-node traffic uses its
+own authenticated transport and dispatcher.
 
 ### Configuration
 
@@ -1520,9 +1569,10 @@ by `test_ws_frame` / `test_ws_upgrade`:
 | Per real IP | 20 open WebSocket connections (`NODUS_WS_MAX_CONNS_PER_IP`), counted after `X-Forwarded-For`. IPv4 by the whole address; IPv6 by its /64 prefix (one host owns a /64); an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) as the IPv4 it carries — `nodus_ws_ip_bucket`, stored per connection in `conn->ws_bucket`; `conn->ip` keeps the full normalised address for the logs. Plain TCP connections are counted separately (the 4001 CRIT-5 count skips `is_ws`) | `ws_try_upgrade`, `handle_accept` |
 | After the Upgrade | the ordinary client limits: 15 s unauthenticated / 180 s authenticated idle sweep, session rules | `idle_timeout_sweep` |
 
-After the Upgrade the connection is an ordinary tier-2 client connection: `hello` /
-`auth` / `key_init`, `dnac_*`, put/get — the same code; no tier-2 or consensus
-behaviour differs. The sweep only schedules this node's own connection housekeeping;
+After the Upgrade the connection runs the shared encrypted session before
+client operations (`dnac_*`, put/get). Legacy `hello` / `auth` / `key_init`
+do not establish that session; application dispatch uses the same authenticated
+connection identity as the TCP client port. The sweep only schedules this node's own connection housekeeping;
 nothing in it reaches block content, votes or state.
 
 **Logs** (tag `NODUS_TCP`, one line per event, never echoing request bytes):
@@ -1532,7 +1582,8 @@ connection refused`, `ws: N upgrades pending, new connection refused`, `ws: upgr
 <reason>`, `ws: peer closed`.
 
 End-to-end coverage: `test_ws_server` (real server with `ws_port`, loopback client:
-Upgrade, tier-2 `hello` → `challenge` inside WebSocket frames, ping/pong, an extension
+Upgrade, rejection/close of an old tier-2 `hello` inside a WebSocket frame,
+ping/pong, an extension
 Origin (`chrome-extension://…`) answered 101 and its connection leaving the pool after
 the client closes, the
 21st connection from one `X-Forwarded-For` address, the 21st address in one IPv6 /64
@@ -1545,7 +1596,12 @@ repeated Origin all accepted, the /64 bucket) and
 3000/4999 echoed, a 125-byte ping answered, invalid-UTF-8 close reason → 1007, every
 branch of the UTF-8 check).
 
-### Inter-node dialer authentication (TCP 4002, v0.18.11)
+### Historical inter-node dialer authentication (TCP 4002, v0.18.11)
+
+This account records the earlier challenge/response and Kyber-bind migration.
+Current 4002 connections use the shared encrypted session described in §5;
+apply neither the AUTH_OK fallback exchange nor the old 4004-no-crypto statement
+below as a current transport contract.
 
 The acceptor authenticates the dialer via a Dilithium5 challenge/response. The
 **dialer** in turn authenticates the acceptor's Kyber public key before
@@ -2982,6 +3038,16 @@ the gas-price fixed point; refusals).
 
 ### Shared staking envelope builder (`src/client/nodus_v2_stake.h`)
 
+**Scope:** The layout and fixed-bond description below record the original
+legacy-generation builder. Current source also builds generation >= 4 role
+layouts: STAKE uses the owner/node-consent form; its scalar bond bound is
+`1..INT64_MAX`, while the chain applies the governed `STAKE_MIN` floor.
+STORAGE_REGISTER uses the same integer bound in the builder and the exact
+governed `STORAGE_BOND` on the chain. The old equality with
+`DNAC_SELF_STAKE_AMOUNT` applies to the legacy STAKE branch, not every current
+STAKE. See `nodus_v2_stake.c:650–731` and the later HF-6 sections of this reference.
+This note does not verify all current builder layouts or test results.
+
 `src/client/nodus_v2_stake.c` builds the two-leg staking envelopes — leg0 SYSTEM record
 (STAKE op 1, call 2666 B; DELEGATE op 2 and UNDELEGATE op 4, call 5192 B; UNSTAKE op 3, call =
 the validator's own 2592-B key — `rtn_stake_parse`, `rtn_deleg_parse`,
@@ -3137,7 +3203,20 @@ a connection down while another thread is entering `send_request`. Regression:
 `test_client_concurrent_send` (4 threads × 16 × 4 rounds of 192 KB PUTs, each txn
 must reach the fake node exactly once; red 5/5 without the lock).
 
-### Server key pin
+### Current trusted-node requirement and historical server-key pin
+
+For network mode, current `nodus_client_init` requires a nonempty trusted
+fingerprint list and `has_chain_id`; a zeroed configuration fails initialization
+before opening a socket. Local-tool mode on the node's Unix socket is exempt.
+The network dial installs the trusted list before the connection can complete;
+the shared encrypted-session callback opens the session and records the verified
+responder key. See `nodus_client.c:773–800,965–1063` and §5.
+
+The AUTH_OK/Kyber table and pin-order discussion below describe the earlier
+2026-09-29 handshake. They are historical migration evidence, not optional-pin
+or fallback paths supported by the current network client.
+
+#### Historical AUTH_OK pin implementation (2026-09-29)
 
 `nodus_client_config_t` has an optional pin list:
 
@@ -3329,6 +3408,14 @@ startup sync operations (previously 9-31s delay on Android).
 
 ## 12. Messenger Integration
 
+**Legacy integration scope:** The operations/lifecycle descriptions below record
+the Messenger integration, not successful access to the current network.
+The approved [encrypted-session plan](../../docs/plans/approved/2026-10-28-encrypted-sessions.md#35-clients-that-need-a-trusted-node-list-d4)
+§3.5 explicitly gives libdna/Messenger no trusted list and no release; it cannot
+open 4001 after changeover. Its existing caller therefore fails current client
+initialization as intended EOL incompatibility. This is not an outage repair
+instruction or a claim that its historical networking examples still work.
+
 The DNA Connect integrates Nodus through two convenience layers that bridge the
 messenger's application-level concepts to the raw client SDK.
 
@@ -3505,7 +3592,7 @@ refuse, nothing changed. The layout's units are stopped, binaries installed atom
 | 4000 | UDP | Kademlia discovery (T1 PING/PONG/FIND_NODE) |
 | 4001 | TCP | Client connections (T2) + circuit relay |
 | 4002 | TCP | Inter-node: replication, heartbeat, circuit forwarding |
-| 4003 | TCP | Channels (soft-disabled 2026-03-28, port still listens) |
+| 4003 | TCP | Legacy channel service; listener compiled out by `NODUS_CHANNELS_DISABLED` in the repository CMake target |
 | 4004 | TCP | Witness BFT (T3) |
 
 ### Identity Management
@@ -4256,8 +4343,10 @@ per-epoch digest enters `system_state_root` through a NEW leg.
   meets_bar` (round 3, operator 2026-09-23) — P1 (bar)
   `signed_count * 10000 >= DNAC_EPOCH_LENGTH * DNAC_LIVENESS_THRESHOLD_BPS`
   AND P2 (recency)
-  `last_signed_height >= H - DNAC_SETTLEMENT_ATTENDANCE_WINDOW_BLOCKS`
-  (120 blocks, `dnac.h:275`) — ONLY if the row is `status = ACTIVE` AND
+  `last_signed_height > 0 && last_signed_height >= (H > W ? H - W : 0)`,
+  where `W = DNAC_SETTLEMENT_ATTENDANCE_WINDOW_BLOCKS` (120 blocks;
+  subtraction saturates at zero in the helper) — ONLY if the row is
+  `status = ACTIVE` AND
   an entry of the committed snapshot that governed the epoch just
   ending, `nodus_witness_v2_epoch_authority_for_epoch(w, H-E)` (round 5,
   decision file §3 2026-09-23; O6 verifier V-1). Every bonded row NOT
@@ -4265,26 +4354,21 @@ per-epoch digest enters `system_state_root` through a NEW leg.
   ELIGIBLE — has its counter RESET to 0: an epoch without a duty breaks
   the chain of consecutive misses. RETIRING rows are never scanned.
   `DNAC_LIVENESS_THRESHOLD_BPS` moved 8000 → 5000 (80% → 50%) the SAME
-  day (round 3), on a premise that was itself corrected round 5: a
-  cometbft block commits on MORE than two-thirds of the committee's
-  signatures, so average attendance across a healthy epoch is AT LEAST
-  ~67-73% — a FLOOR, not a ceiling (the earlier text here had the
-  direction backwards; see `dnac.h`'s `DNAC_LIVENESS_THRESHOLD_BPS`
-  comment for the correction). The number that actually bounds the
-  constant is the WORST case — every block committing on exactly a
-  quorum, excluded members rotating — where every member sits near
-  q/n ≈ 70%; 80% sat ABOVE that worst case, so a merely-jittery healthy
-  cluster could push its whole active set below the bar in one epoch,
-  and two such epochs empty the validator list irreversibly (measured:
-  `test_v2_econ.c` `t_settlement_offline` hit exactly this at 8000 —
-  "Rule N: auto-retired 3 validator(s)" then "committee is empty
-  (count=0)"). 50% sits below that worst case at every committee size,
-  so the bar ALONE cannot fail the whole set — but the bar and the
-  120-block recency window can fail DIFFERENT members in the same
-  boundary (round-5 red-team L3-2: 5 of 7 in one worked example), which
-  is why a floor was reinstated. **Round 6 (decision file §3 2026-09-23,
-  "Rule N TABANI WEIGHT ÜZERİNDEN", replacing round 5's count floor
-  `DNAC_RULE_N_MIN_BONDED` = 4, now deleted) measures it in VOTING
+  day (round 3). The September 23 P1 record attributed that change
+  to then-observed test behavior: `test_v2_econ.c`'s
+  `t_settlement_offline` reported "Rule N: auto-retired 3 validator(s)"
+  followed by "committee is empty (count=0)" at 8000 bps. This is
+  historical test evidence, not a result reproduced by this audit.
+  Its old universal ~70% head-count argument does not describe the
+  voting-power quorum: a block needs `floor(2 * total_power / 3) + 1`
+  power. Equal-weight seven-member sets need five votes; equal-weight
+  three-member sets need all three. Unequal weights and committee sizes
+  prevent a universal per-validator attendance bound by head count.
+  The record's worked seven-member example also combined bar and recency
+  failures; it is not a general liveness proof. **Round 6 (decision file
+  §3 2026-09-23, "Rule N TABANI WEIGHT ÜZERİNDEN", replacing round 5's
+  count floor `DNAC_RULE_N_MIN_BONDED` = 4, now deleted) measures it in
+  VOTING
   POWER of the next epoch's SEATABLE set:** inside a SAVEPOINT
   (`v2ep_rn_savepoint`, name `v2ep_rule_n_retire`), every ACTIVE row
   past `DNAC_AUTO_RETIRE_EPOCHS` is provisionally AUTO_RETIRED, then
@@ -4318,11 +4402,14 @@ per-epoch digest enters `system_state_root` through a NEW leg.
   `v2ep_rule_n`. `test_v2_epoch.c` §12g checks stored hash == preview
   hash over the SAME post-boundary state — it proves the builder is
   shared, not the per-input argument; a step later inserted between
-  Rule N and `commit_next` must re-walk that list. **Open with the operator, not this rule's job:** no cap
-  on how MANY one boundary may retire in a large set (100 equal → 96
-  retired → 4 equal left → allowed); and if one member already holds
-  ≥ 1/3 of the next set's power, no retirement is ever allowed (stake
-  concentration, the pre-testnet power-cap decision).
+  Rule N and `commit_next` must re-walk that list. The P1 discussion also
+  recorded questions about the number of
+  retirements per boundary and dominant-member power. Its 100-member
+  illustration was historical, not a currently seatable successor set
+  (the successor cap is 32). These questions do not reopen the later
+  adopted HF-6 counted-power/cap decisions: see §5 of
+  `docs/plans/2026-10-03-hf5-validator-owner-stake-design.md` and K1/K2 in
+  `docs/plans/decisions/2026-10-08-kurultay-14-hf6-summary.md`.
   `consecutive_missed_epochs` is SET (not conditionally incremented via
   two separate UPDATEs) to `miss ? +1 : 0` for evaluated rows, `0` for
   every other bonded row. Two consecutive misses
@@ -5461,7 +5548,7 @@ NOT exercise the capacity lift, the proposal checks, rule 4 or rule 5 (the unit 
 above do) and does not perform the pre-vote measurements; block size is reported, never
 asserted.
 
-### HF-4 — the rule-set generation switch at a height + on-chain names (CORE op 8 NAME_REGISTER), the fourth height-activated hard fork (2026-10-02, nodus 0.23.10 / dnac 0.19.5 — no RULESET_GEN2 vote yet)
+### HF-4 — the rule-set generation switch at a height + on-chain names (CORE op 8 NAME_REGISTER), the fourth height-activated hard fork (2026-10-02, nodus 0.23.10 / dnac 0.19.5 — initial pre-vote implementation record)
 
 **Governing records:** design `docs/plans/2026-10-02-onchain-names-design.md` rev 4
 (local; APPROVED by the operator 2026-10-02), decision
@@ -5933,7 +6020,7 @@ rule (a) is proven at the approval responder only, rules (b) and (c) not as refu
 cap is not asserted; it runs at the short-epoch / short-grace build (15 / 15) — the LOGIC only,
 nothing about the production 720-block grace.
 
-### Nodus EVM (HF-5, v0.24.0) — smart contracts as a third domain, rule-set generation 3 (live binary nodus 0.24.1 / dnac 0.20.1 — EVM_ACTIVE voted 2026-10-06, effective block 79 757)
+### Nodus EVM (HF-5, v0.24.0) — smart contracts as a third domain, rule-set generation 3 (recorded Oct6 binary nodus 0.24.1 / dnac 0.20.1 — EVM_ACTIVE voted 2026-10-06, effective block 79 757)
 
 **0.24.1 / dnac 0.20.1 (2026-10-06, Kurultay #9):** EVM ruleset v1 → v2 — the bridge sender-code refusal and the address width in D (both described below); new EVM ruleset hash and D. 0.24.0 was never deployed.
 
@@ -5951,15 +6038,24 @@ state commitment, one pending EVM transaction per sender, the EVM gas sum as the
 limit), `decisions/2026-10-05-nodus-evm-redteam1-operator.md` (D1 price 0 stops the EVM, D2
 vendored secp256k1 + GMP) with the red-team 1 / 2 Kurultay summaries, and
 `decisions/2026-10-05-hf-numbering-evm-hf5.md` (this fork is **HF-5**; the role-stake package
-is HF-6). **Status:** in the tree, ctest + harness green at the ORCHESTRATOR's last run (see
-Tests); no `EVM_ACTIVE` row exists on any chain. Without one the EVM path is inert: the
+is HF-6). **Historical initial implementation status (before the Oct6 vote recorded above):**
+in the tree, ctest + harness reported green at that implementation's last
+ORCHESTRATOR run (see Tests); the then-current note said no `EVM_ACTIVE` row
+existed. The following inertness and not-yet-written procedure descriptions
+belong to that pre-vote snapshot, not current chain observations. Without one the EVM path is inert: the
 activation phase 6b″ does nothing on a chain with no param-14 row (below), no registry names
 domain 2, admission refuses CORE op 9 under generations 1-2, and every `evm_*` query answers
 "not active" — evidence `test_v2_evm`'s inertness twin and the harness's mixed OLD/NEW fleet
 carrying real spends 7/7 (`test_cmt_evm.sh` step 3). The binary's first open does change the
 database (schema S17, below).
-The deploy / vote procedure is not written yet (`DEPLOY_RUNBOOK.md` has the host requirements
-at its top and §4.1 for the schema step; there is no HF-5 entry in §2.2).
+At that initial snapshot, the deploy/vote procedure was not yet written. The
+current `DEPLOY_RUNBOOK.md` §2.2 now contains the dated HF-5 activation record.
+Current source has a six-generation pins table; the generation-3 introduction
+below records HF-5's historical addition, not the present maximum generation.
+The initial S17 schema references likewise describe that milestone; current
+normal version-3 chain open migrates eligible S16–S19 databases to S20. This is
+source/record reconciliation, not a
+new fleet, schema-on-disk, conformance-suite or activation check.
 
 **The engine — `shared/evm/`** (C11; README `shared/evm/README.md`). An EVM interpreter written
 for this project against the pinned reference `ethereum/execution-specs @a87891f7`, fork
@@ -7281,8 +7377,9 @@ clients — "Clients" below).
 **⚠ Which rule runs depends on the rule-set generation (decision D3,
 `docs/plans/decisions/2026-10-09-kurultay-16-hf6-storage-summary.md` :105-108).** The gate, the
 table and the 14-input cap below are the rule of **generations 1-3** (the CORE SYSFUND leg,
-exempt = `delegator_pubkey == validator_pubkey`). From **generation 4** (HF-6; the testnet runs
-generation 5, which shares the arm through `rtn_gen_roles`, generation ≥ 4) the rule is the
+exempt = `delegator_pubkey == validator_pubkey`). From **generation 4** (HF-6; the generation-5 testnet statement recorded when this note was
+written shares the arm through `rtn_gen_roles`, generation ≥ 4; current source
+also compiles generation 6, without implying a fresh live-generation check) the rule is the
 **SYSTEM DELEGATE leg's**: `rtn_deleg2_name_gate` / `rtn_delegate2_exec`
 (`nodus_witness_rt_native.c`), one NAMEOWN2 read (SYSTEM op 16) keyed by the call's
 `delegator_fp`, and the exempt delegator is the validator row's **OWNER** (`delegator_fp ==
@@ -9406,8 +9503,9 @@ retirement (the id-1 treatment) was the rejected alternative.
 `nodus_witness_vset.c`) and `GAS_PRICE_RAW_PER_UNIT` (5; read by
 `env_gas_price_check`, `nodus_witness_v2_apply.c`, and the fee quote in
 `nodus_witness_handlers.c`) at 0.20.3; later packages appended 6 (W-C),
-7 (HF-2), 8 (HF-3) and 9-13 (HF-4), so today the list is
-{4, 5, 6, 7, 8, 9, 10, 11, 12, 13}. Ids 1 and 3 stay RETIRED; id 2
+7 (HF-2), 8 (HF-3) and 9-13 (HF-4); the list at that HF-4 milestone was
+{4, 5, 6, 7, 8, 9, 10, 11, 12, 13}. This is historical evolution, not the
+current exhaustive list; later packages below add and retire parameter IDs. Ids 1 and 3 stay RETIRED; id 2
 (`BLOCK_INTERVAL_SEC`) is off the list because the Comet lane's block
 pace is a compile-time node setting (`nodus_witness_cmt_node.c`, the
 consensus-config block: "has NO effect on this lane and is not read").
@@ -11052,8 +11150,10 @@ detector; it executes no block and keeps no state but its light store
 (`nodus-light.c:1-6`, `:16-27`). Governing records: Kurultay #25
 (`docs/plans/decisions/2026-10-16-kurultay-25-summary.md`: K25-1, K25-2, K25-10, items 8
 and 9) and the RPC decision `docs/plans/decisions/2026-10-16-dnac-light-block-rpc.md`.
-It is not a node-side caller: nothing in `nodus-server` / `nodus-core` / `nodus-witness`
-opens a light client, and the RPC it needs is on no live node yet (below).
+It is not a node-side caller: the separate program is distinct from a light
+client inside `nodus-server` / `nodus-core` / `nodus-witness`. The initial
+0.26.11 note that the RPC was not live is superseded by the dated 0.26.12/13
+deployment and root-selection records below, not freshly rechecked here.
 
 **Commands** (`nodus-light.c:8-14`, `main` `:1379-1395`):
 
@@ -11260,11 +11360,13 @@ USER32, ADVAPI32 and the UCRT `api-ms-win-crt-*` set). End to end on a local 7-n
 Genesis Protocol harness chain (bring-up only, production constants, combined mode):
 7 pinned sessions; trust root height 2 from operator input; advanced to height 5 in
 150 s; the stored hash at height 5 equals the nodes' `block_id`; no lock; 0 attack
-records. **Not verified:** the `.exe` was NOT run on Windows (no Windows host); no unit
-test covers `nodus-light.c` (none was in scope); the testnet nodes do not serve
-`dnac_light_block` yet, so the default node table has not been exercised against them.
+records. **Not verified at that Oct19 checkpoint:** the `.exe` was NOT run on Windows (no Windows host); no unit
+test covered `nodus-light.c` (none was in scope); the note recorded that the testnet
+nodes did not yet serve `dnac_light_block`, so that run had not exercised the
+default node table against them.
 
-**Still open for the light client.** The `dnac_light_block` RPC is deployed to no live
+**Historical initial 0.26.11 open items (superseded in part by the 0.26.12/13
+updates above):** The initial note said the `dnac_light_block` RPC was deployed to no live
 node, so against the testnet `nodus-light` cannot follow anything today; the release
 default checkpoint is empty (to be filled from a real block once the RPC is live,
 K25-1); the `.exe` has not been run on Windows; no node-side caller; the proof layer
@@ -11393,22 +11495,33 @@ this build are not swept by it (only by PruneBlocks on a pruned node). Pinned by
 *The SQLite file does not shrink*: deleted rows become free pages that later writes
 reuse; giving the space back to the filesystem needs a `VACUUM` with the node stopped.
 
-### Consensus flow (cometbft @709fd12b, the only lane)
+### Consensus flow (current lane)
+
+The governing reference pin for the ported packages is cometbft v0.38.26
+(`docs/plans/decisions/2026-09-30-cometbft-pin-v0.38.26.md`); the earlier
+709fd12b citations in dated implementation sections record the original port.
+
+The current transport is the 4004 p2p/MConnection stack described above;
+numbered T3 CBOR envelope verbs belong to the earlier transport history.
+The node configures `timeout_commit_ms = 4000` and
+`create_empty_blocks_interval_ms = 60000`. These settings do not guarantee a
+block cadence: transaction demand, proof-block need, rounds and quorum decide
+when commits occur. The empty-interval wait applies only to the no-demand,
+no-proof-block round-0 path. This is source behavior, not a live timing measurement.
 
 ```
 Client → any witness → CheckTx (mempool admission) → answered AT ONCE
                               │
-                              └─ mempool reactor floods the tx to every peer (verb 39)
+                              └─ mempool reactor gossips on p2p channel 0x30
 
-every ≈ 4-5 s with demand, or ≈ 60 s idle (tokenomics-v3 P1, D-4 — attendance
-is out-of-root, so an empty block no longer forces the ≈ 6 s "proof block"
-pace; see MEMPOOL_BLOCK_TIME.md), the round's PROPOSER (weighted round-robin over the frozen epoch validator set):
-  PrepareProposal (fee-descending, chain_config alone, byte budgets
+when a round proposes, its PROPOSER (weighted round-robin over the frozen
+epoch validator set):
+  PrepareProposal (fee per declared unit descending, chain_config alone, byte budgets
                    (max_tx_bytes + the policy's max_block_env_bytes —
                    the latter below HF-3's activation height only),
                    per-class caps: envelopes <= 3 075 (frozen literal),
                    claims <= 14 162 (cometbft byte ceiling), mixed <= 17 237)
-  → Proposal + BlockParts (verbs 35/36) → Prevote → Precommit (verb 37) → +2/3
+  → Proposal + BlockParts → Prevote → Precommit (p2p consensus channels 0x20–0x23) → +2/3
   → FinalizeBlock (the Ledger V2 apply engine, per-item SAVEPOINTs) → Commit (SQL COMMIT)
   → the next height
 ```
@@ -11969,19 +12082,24 @@ harness scenario `nodus/tests/integration/stagef/tests/test_cmt_hf9.sh` (stagef 
 
 ### Witness Database Schema
 
-SQLite tables managed by the witness module (`nodus_witness_db.c`):
+Selected witness tables and their historical introductions. The base DDL is in
+`nodus_witness.c`; later versioned tables/columns come from
+`nodus_witness_v2_schema.c`. This is not a complete catalog of a live database.
+Retained legacy tables do not establish that the version-3 lane still uses the
+old consensus/query paths; the deleted hub/spoke section below records that
+separation. Generation-specific root behavior matters independently of a table's
+original schema milestone.
 
 | Table | Purpose |
 |-------|---------|
-| `nullifiers` | Spent nullifier tracking (double-spend prevention) |
-| `ledger` | Transaction ledger with Merkle roots |
+| `nullifiers` | Retained legacy base-schema table (`nullifier`, `tx_hash`, `added_at`); not a description of the current version-3 spend/claim replay paths |
+| `ledger_entries` | Actual retained base-schema ledger table (`sequence`, `tx_hash`, `tx_type`, `epoch`, `timestamp`, `nullifier_count`) |
 | `utxo_set` | Shared UTXO set for balance validation |
-| `blocks` | Block chain (height → tx_hash mapping) |
-| `epochs` | BFT-signed epoch roots |
+| `blocks` | Retained legacy base-schema blocks (`height`, `tx_root`, `tx_count`, timestamps, proposer, previous/state roots and genesis definition); current version-3 block metadata is described in the Comet store sections |
 | `supply_tracking` | Genesis supply, `total_burned` (explicit burns only since tokenomics-v3 P2), `total_minted` (always 0), current supply, and `reward_pool` — the reserve every fee refills (P2). This row read `supply_state` / "burned fees" before P2; the table's name was always `supply_tracking` (`nodus_witness.c` base DDL). |
 | `v2_reward_accrual` | tokenomics-v3 P2: rewards credited at each boundary, one row per recipient fp, paid out and emptied at each payday; a leg of `core_state_root` |
 | `v2_treasury` | final pre-testnet wipe W-A: the nine keyless, locked treasury pools (pool_id 1..9 → balance), seeded from the genesis document; a leg of `system_state_root` and `system_payload_root`; a term of the supply equation; no exit rule (parked) |
-| `v2_balance_copy` | tokenomics-v3 P2/P3: the stake frozen at each boundary (three copies kept since P3: H−2E, H−E, H); read by the selection (okuma B) and the reward split; out of every root. PK `(epoch_start, validator_fp, owner_fp, kind)` — `kind` 0 the bond, 1 a delegation (W-B: a self-delegation shares its owner with the bond) |
+| `v2_balance_copy` | tokenomics-v3 P2/P3: the stake frozen at each boundary (three copies kept since P3: H−2E, H−E, H); read by selection (okuma B) and reward distribution. It was outside the roots before HF-7; from generation 5 its `bcopy_root` is included in SYSTEM v6, and generation 6 retains that leg in SYSTEM v7 (`nodus_rt_system_state_root` → `nodus_witness_system_root_v6` / `_v7` → `nodus_witness_bcopy_root`). PK `(epoch_start, validator_fp, owner_fp, kind)` — `kind` 0 the bond, 1 a delegation (W-B: a self-delegation shares its owner with the bond) |
 | `v2_validator_roles` | HF-6 sub-slice 3a (schema S18, branch `hf6` only): `validator_id` BLOB PK 64, `owner_fp` 64, `pending_consensus_pubkey` 2592 (all-zero = none), `consensus_key_effective_epoch` (0 = none); joined on `validators.pubkey_hash` = validator_id under the HF-6 generation; in the BASE schema; EMPTY until the HF-6 edge, where `nodus_witness_v2_roles_migrate` (3b) writes one row per validator; the generation-4 validator leaf (§6.3, the "NDS.SYS.v5" root since 3d) joins it; NOT a genesis-bundle table |
 | `v2_replay` | HF-7 P1b (schema S19, branch `hf7-p1b` only): `tx_id` BLOB PK 64, `intent_id` BLOB UNIQUE 64, `expiry_height` INTEGER ≥ 1 (typed CHECKs), index `v2_replay_by_expiry`; created by the S19 rung only (NOT the base schema); EMPTY and unread below rule-set generation 5 — from it (HF-7 P1c-2, branch `hf7-p1c2`) one row per applied envelope item, written inside the item's savepoint, pruned at `expiry_height <= H` in phase 12d, and the ONLY replay guard ("HF-7 P1c-2" above). S19 also adds the nullable `v2_domain_heads.last_upd_hash` (NULL until P1c); NOT a genesis-bundle table |
 | `v2_names` | HF-4: the on-chain names (`name` BLOB PK 3..36, `owner` BLOB UNIQUE 64, `registered_height` INTEGER ≥ 1, `WITHOUT ROWID`); in the BASE schema, its DDL checked byte-for-byte on every open; written only by CORE op 8 NAME_REGISTER (generation 2); the 5th leg of `core_state_root` (`name_root`, empty = `NDS.E.NAMES.v1`) |
@@ -11989,7 +12107,7 @@ SQLite tables managed by the witness module (`nodus_witness_db.c`):
 | `v2_storage_sets` / `v2_storage_set_members` | archive reward (package B2a, branch only): the frozen storage sets S(H) — header (`epoch_start` PK, `set_hash`, `member_count` 0..256 up to S19; rebuilt at S20 to 0..1024, the limit of a set being its generation's — 256 up to generation 5, 1024 from 6, HF-9) and members (`epoch_start`, `node_fp`; `fail_streak` as frozen at H, not hashed by S(H)); written by the storage boundary (freeze at every storage boundary, prune below B−2E); `sets_root` leg of `storage_root` |
 | `v2_storage_reports` | archive reward (B2a): committed STORAGE_REPORTs (`epoch_start`, `seat` PK; `set_hash`; `bitmap` 0..32 B up to S19; rebuilt at S20 to up to 128 B, the limit being the generation's — 32 up to generation 5, 128 from 6, HF-9); written by the STORAGE_REPORT exec, pruned by the storage boundary after settlement; `reports_root` leg |
 | `v2_storage_segments` | archive reward (B2a): the published segment list (`k` PK, `root` = Root(k) from `v2_blocks.block_id`, `published_height`); written by the storage boundary, never pruned; `segments_root` leg |
-| `committed_transactions` | Full serialized TX data (hub/spoke queries) |
+| `committed_transactions` | Retained base-schema serialized-TX table; §16 records retirement of its old hub/spoke writer/query lane. This is not a description of the current version-3 index |
 | `addr_history` | Node-local address history index (decision 2026-10-01): one row per owner effect (h, i, seq, raw owner, kind, amount, token, fee, peer, wire, ts), written in the block transaction only while `addr_history_index` is on; out of every root; read by `dnac_addr_history`. Created rung-free by `nodus_witness_addr_index_migrate` |
 | `addr_history_mark` | Its one marker row: `from_height` (first height of the current gap-free indexed run) and `last_height` |
 | `v2_supply_totals` / `v2_bond_total` | HF-9 WP1 (schema S20, the live rung): the supply running totals kept by six SQLite triggers — `v2_supply_totals(token_id BLOB PK, utxo_total INTEGER)` = Σ `utxo_set.amount` per token (native = 64 zero bytes), `v2_bond_total(id = 1, total)` = Σ bond over ACTIVE + EXITING `v2_storage_nodes`; seeded in the rung and re-seeded at every open; read by `nodus_rt_core_invariant`; in no root; the ownership guard's partial index `idx_utxo_foreign` |
@@ -12102,6 +12220,14 @@ For version-3 blocks use `dnac_v3_block`; for an address's history `dnac_addr_hi
 ---
 
 ## 17. DHT Pubkey Registry
+
+**Historical discovery model, superseded:** The publication/roster description
+below records the old DHT-based witness mesh. It does not describe current
+committee formation. The later 4004 p2p port removed that DHT roster; the current
+`witness` command queries `dnac_committee_query`, whose handler resolves the
+committee for tip + 1 through `nodus_committee_get_for_block_alloc` and returns
+its keys/powers. See §18 and the 4004 port section. The old TTL/publication claim
+below has not been independently re-established as a current discovery API.
 
 Every nodus server publishes its identity to the DHT key `"nodus:pk"` with a 10-minute TTL.
 This allows any client to discover all active nodus servers by calling `GET_ALL` on that key.

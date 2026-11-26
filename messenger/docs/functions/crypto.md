@@ -41,8 +41,10 @@ Wraps the pq-crystals/kyber `standard` @ d5b791c reference
 (`crypto/enc/kem/`, §6). FIPS 203 input-output conformant (Appendix C);
 NOT a FIPS 140-3 validated module. See
 `docs/plans/2026-09-23-mlkem-fips203-migration-design.md` and
-`docs/plans/decisions/2026-09-23-kem-mlkem-migration.md` for the migration
-this is Faz 0 of (port only — no caller uses this API yet).
+`docs/plans/decisions/2026-09-23-kem-mlkem-migration.md` for the
+migration history. The initial Faz 0 was a port-only stage; the current shared
+SecretConnection job runner calls this API for Nodus session encapsulation and
+decapsulation (see `shared/dnac/cmt_p2p_secret.c`).
 
 | Function | Description |
 |----------|-------------|

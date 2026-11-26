@@ -2,10 +2,15 @@
 
 **Version:** v0.14 (KEM Faz 1: dual-key ML-KEM-1024 rollout, backward compatible)
 **Last Updated:** 2026-09-23
-**Library:** v0.11.20 | **Nodus:** v0.19.64
+**Versions reported at 2026-09-23 sync:** library v0.11.20 | Nodus v0.19.64
 **Security Level:** NIST Category 5 (256-bit quantum)
 
-This document describes how the DNA Connect message system works, with all facts verified directly from source code.
+This reference combines dated message-system descriptions with later updates.
+DNA Connect is EOL; its frozen caller does not supply the mandatory trust
+configuration for current Nodus 4001 sessions and fails initialization, as
+intended by the approved session migration (see [DHT functions](functions/dht.md)).
+The retained flows and historical source-line citations below are not a blanket
+verification of the current tree, production availability or security properties.
 
 ---
 
@@ -88,7 +93,7 @@ This document describes how the DNA Connect message system works, with all facts
 | Algorithm | Standard | Purpose | Key/Output Size |
 |-----------|----------|---------|-----------------|
 | **Kyber1024** | Kyber **round-3** — *not* ML-KEM/FIPS 203 ⚠ | Key Encapsulation | Pub: 1568, Priv: 3168, CT: 1568, SS: 32 |
-| **Dilithium5** | ML-DSA-87 (FIPS 204) | Digital Signatures | Pub: 2592, Priv: 4896, Sig: ~4627 |
+| **Dilithium5** | ML-DSA-87 (FIPS 204) | Digital Signatures | Pub: 2592, Priv: 4896, Sig: 4627 |
 | **AES-256-GCM** | FIPS 197 + SP 800-38D | Symmetric Encryption | Key: 32, Nonce: 12, Tag: 16 |
 | **SHA3-512** | FIPS 202 | Fingerprints/Hashing | Output: 64 bytes |
 | **AES Key Wrap** | RFC 3394 | DEK Protection | KEK: 32, Wrapped: 40 |
@@ -277,58 +282,22 @@ User sends → PENDING(0) → DHT PUT
 
 **Source:** `message_backup.h` (backup_message_t), `dna_messenger_flutter/lib/ffi/dna_engine.dart`
 
-### 2.4 Bulletproof Message Delivery (Auto-Retry)
+### 2.4 Automatic Message Retry
 
-Messages are automatically retried when send fails. This ensures messages are never lost due to transient network issues.
+Eligible pending or failed messages can be retried when the DHT is ready.
+This mechanism does not guarantee lossless delivery; automatic retries skip
+messages at least 30 days old and apply the backoff check.
 
-```
-SEND ATTEMPT                     FAILURE                          RETRY TRIGGERS
-    │                               │                                  │
-    ▼                               │                                  │
-┌─────────────────┐                 │                                  │
-│ messenger_send  │                 │                                  │
-│   _message()    │                 │                                  │
-└────────┬────────┘                 │                                  │
-         │                          │                                  │
-         ▼                          │                                  │
-    DHT Queue ──────► FAILED ───────┼──────────────────────────────────┤
-         │                          │                                  │
-         │                          ▼                                  │
-         │               ┌───────────────────┐                         │
-         │               │ status = FAILED   │                         │
-         │               │ retry_count++     │                         │
-         │               └─────────┬─────────┘                         │
-         │                         │                                   │
-         │                         │    ┌───────────────────────────┐  │
-         │                         │    │ RETRY TRIGGERS:           │  │
-         │                         │    │ • Identity load (app start)│  │
-         │                         │    │ • DHT reconnect           │  │
-         │                         │    │ • Network change          │  │
-         │                         │    └─────────────┬─────────────┘  │
-         │                         │                  │                │
-         │                         │                  ▼                │
-         │                         │    ┌───────────────────────────┐  │
-         │                         └───►│ dna_engine_retry_pending  │  │
-         │                              │   _messages()             │  │
-         │                              │ Query: status IN (0,2)    │  │
-         │                              │        AND retry_count<10 │  │
-         │                              └─────────────┬─────────────┘  │
-         │                                            │                │
-         │                                            ▼                │
-         │                              ┌───────────────────────────┐  │
-         │                              │ For each pending message: │  │
-         │                              │   Re-queue to DHT (async) │  │
-         │                              │   Success → stays PENDING │  │
-         │                              │   Fail → retry_count++    │  │
-         │                              └───────────────────────────┘  │
-         │                                                             │
-         ▼                                                             │
-    SUCCESS (queued to DHT) ───────────────────────────────────────────┘
-    status = PENDING (until watermark confirms DELIVERED)
-```
+The automatic pass (`dna_engine_retry_pending_messages`) queries outgoing rows
+with status PENDING (0) or FAILED (3), without an attempt-count filter. It skips
+rows at least 30 days old (marking them FAILED) and rows not yet ready under the
+backoff helper. It then retries each remaining row. Success becomes SENT (1);
+ordinary send failures increment the retry count, while KEY_UNAVAILABLE leaves
+that count unchanged. ACK processing is a separate path.
+
 
 **Retry Logic (v15):**
-- **Max retries:** Unlimited (never give up, exponential backoff)
+- **Attempt-count limit:** None; readiness, age and backoff gates still apply
 - **Retry triggers:** Identity load, DHT reconnect, network state change
 - **Thread safety:** Mutex-protected to prevent concurrent retry calls
 - **Query:** `SELECT * FROM messages WHERE is_outgoing=1 AND (status=0 OR status=3)`
@@ -342,7 +311,8 @@ ALTER TABLE messages ADD COLUMN retry_count INTEGER DEFAULT 0;
 
 Note: v9 added GEK group tables (groups, group_members, group_geks, pending_invitations, group_messages).
 
-**Source:** `message_backup.c:644-721`, `src/api/dna_engine.c:4862-4920`
+**Source:** `src/api/engine/dna_engine_messaging.c` (retry pass and helpers),
+`message_backup.c` (`message_backup_get_pending_messages`).
 
 ---
 
@@ -401,10 +371,12 @@ Note: v9 added GEK group tables (groups, group_members, group_geks, pending_invi
 │  └──────┴─────────┴────────────────────────────────────────────────────┘    │
 │                                                                              │
 │  ┌─────────────────────────────────────────────────────────────────────┐    │
-│  │ SIGNATURE (signature_size bytes, ~4627)                              │    │
+│  │ SIGNATURE (signature_size = 4630 bytes)                              │    │
 │  │ Dilithium5 signature over plaintext                                  │    │
 │  ├──────┬─────────┬────────────────────────────────────────────────────┤    │
-│  │  0   │  var    │ signature (~4595-4627 bytes)                       │    │
+│  │  0   │    1    │ signature type                                     │    │
+│  │  1   │    2    │ raw signature length (4627, big-endian)            │    │
+│  │  3   │ 4627    │ fixed ML-DSA-87 signature over plaintext            │    │
 │  └──────┴─────────┴────────────────────────────────────────────────────┘    │
 │                                                                              │
 └──────────────────────────────────────────────────────────────────────────────┘
@@ -437,10 +409,17 @@ typedef struct {
 
 ### 3.4 Size Calculation
 
+The current Seal encoder stores a three-byte `qgp_signature` prefix
+(type u8, raw length u16 big-endian) before the fixed 4627-byte ML-DSA-87
+signature. `header.signature_size` therefore counts **4630 bytes**, not only
+the raw signature. See `codec/seal_multi_codec.c` and
+`shared/crypto/sign/qgp_signature.c`. The examples count wire recipient entries;
+the normal sender path also includes the sender as a recipient.
+
 For a message with N recipients:
 
 ```
-Total Size = Header(20) + Recipients(1608×N) + Nonce(12) + Encrypted(var) + Tag(16) + Signature(~4627)
+Total Size = Header(20) + Recipients(1608×N) + Nonce(12) + Encrypted(var) + Tag(16) + Serialized signature(3 + 4627 = 4630)
 
 Example for 1 recipient, 100-byte plaintext:
   Header:      20 bytes (sizeof(messenger_enc_header_t) — packs with no padding)
@@ -448,9 +427,9 @@ Example for 1 recipient, 100-byte plaintext:
   Nonce:       12 bytes
   Encrypted:   172 bytes (64 + 8 + 100)
   Tag:         16 bytes
-  Signature:   ~4627 bytes
+  Signature:   4630 bytes (3-byte prefix + 4627-byte raw signature)
   ─────────────────────
-  Total:       ~6455 bytes
+  Total:       6458 bytes
 ```
 
 ### 3.5 Version History
@@ -517,7 +496,7 @@ Messages containing media use `media_ref` type in the plaintext payload (JSON):
 │  STEP 2: Sign Plaintext                                                     │
 │  ───────────────────────                                                    │
 │  ┌────────────────────────────────────────┐                                 │
-│  │ qgp_dsa87_sign(plaintext,              │  → ~4627-byte signature         │
+│  │ qgp_dsa87_sign(plaintext,              │  → 4627-byte raw signature         │
 │  │                sender_privkey)          │                                 │
 │  └────────────────────────────────────────┘                                 │
 │  Source: messages.c:108-153                                                 │
@@ -783,8 +762,8 @@ execution restrictions make P2P connections unreliable.
 │  ───────────────────────                                                    │
 │  ┌────────────────────────────────────────────────────────────┐             │
 │  │ 1. Subscribe to contact's today bucket                     │             │
-│  │ 2. Heartbeat checks day rotation every 4 minutes           │             │
-│  │ 3. At midnight UTC: rotate to new day's bucket             │             │
+│  │ 2. Heartbeat checks day rotation every 10 active ticks           │             │
+│  │ 3. On detecting a new UTC day: rotate the bucket             │             │
 │  │ 4. Sync yesterday one more time (catch late messages)      │             │
 │  └────────────────────────────────────────────────────────────┘             │
 │                                                                             │
@@ -1081,7 +1060,7 @@ Group loaded
 #### Day Rotation (Midnight UTC)
 
 ```
-Every 4 minutes (heartbeat timer)
+Every 10 foreground heartbeat ticks (configured 600 seconds, plus work time)
          │
          ▼
 ┌─────────────────────────────────────┐
@@ -1568,7 +1547,7 @@ CREATE TABLE IF NOT EXISTS group_messages (
 |----------|----------------|--------|
 | **Confidentiality** | AES-256-GCM (256-bit key) | `crypto/utils/qgp_aes.h` |
 | **Integrity** | AES-GCM 128-bit auth tag | `crypto/utils/qgp_aes.h:9-11` |
-| **Authentication** | Dilithium5 signature (~4627 bytes) | `messages.c:121-127` |
+| **Authentication** | Dilithium5 signature (4627 raw bytes) | `messages.c:121-127` |
 | **Forward Secrecy** | Per-message random DEK | `messages.c:96-106` |
 | **Replay Protection** | Encrypted timestamp (v0.08) | `messages.c:174-175` |
 | **Identity Privacy** | Fingerprint (not pubkey) in payload | `messages.c:155-160` |
@@ -1668,9 +1647,9 @@ CREATE TABLE IF NOT EXISTS group_messages (
 
 | Scenario | Calculation | Total Size |
 |----------|-------------|------------|
-| 1 recipient, 100-char message | 20 + 1608 + 12 + 172 + 16 + 4627 | ~6,455 bytes |
-| 5 recipients, 100-char message | 20 + 8040 + 12 + 172 + 16 + 4627 | ~12,887 bytes |
-| 1 recipient, 1000-char message | 20 + 1608 + 12 + 1072 + 16 + 4627 | ~7,355 bytes |
+| 1 recipient, 100-byte plaintext | 20 + 1608 + 12 + 172 + 16 + 4630 | 6,458 bytes |
+| 5 recipients, 100-byte plaintext | 20 + 8040 + 12 + 172 + 16 + 4630 | 12,890 bytes |
+| 1 recipient, 1000-byte plaintext | 20 + 1608 + 12 + 1072 + 16 + 4630 | 7,358 bytes |
 
 ## Appendix B: Version History
 
@@ -1681,4 +1660,4 @@ CREATE TABLE IF NOT EXISTS group_messages (
 
 ---
 
-*Document generated from DNA Connect source code analysis. All line numbers and code references verified against codebase.*
+*Historical source-analysis reference; line numbers and unreviewed claims may be stale. The function reference and current source must be checked for each affected path.*

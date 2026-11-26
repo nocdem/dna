@@ -4,7 +4,13 @@
 **Version:** v4 (stateless) — coexists with v3 (stateful) documented in [QR_AUTH.md](QR_AUTH.md)
 **Implementation:** `dna_messenger_flutter/lib/services/qr_auth_service.dart`
 
-> **v4 vs v3 selection:** the service dispatches by payload shape — QR with an `st` token uses v4 stateless verify; QR without uses v3 stateful verify. Both branches are live in production.
+> **Implementation note (2026-11-13):** The frozen client selects the v4-shaped
+> flow for `v >= 4` with a non-empty `st`; a v4-or-higher request without that
+> token fails the required-field check. Lower versions use the older flow. Both
+> branches remain in source; current production operation is not established.
+> The v4-shaped response is currently posted to `/api/v5/verify`, as noted in
+> `QrAuthService._approveV4`; the response body still carries `v: 4`. This page
+> does not establish a deployed server's acceptance of that response.
 
 ---
 
@@ -17,7 +23,7 @@ v4 is a stateless QR authentication protocol designed for CDN-scale deployments.
 |--------|-----|-----|
 | Session state | Server-side | Stateless (in token) |
 | Callback URL | Required in QR | Not needed |
-| Verify endpoint | Custom callback | Fixed: `{origin}/api/v4/verify` |
+| Verify endpoint | Custom callback | Current client: `{origin}/api/v5/verify` (v4-shaped body) |
 | RP binding | Via `rp_id` + host checks | Inside `st` payload |
 | Scalability | Single server | CDN/load-balanced |
 
@@ -164,7 +170,7 @@ final pubkeyB64 = base64Encode(engine.signingPublicKey);
 ### Step 7: POST to Verify Endpoint
 
 ```
-POST {origin}/api/v4/verify
+POST {origin}/api/v5/verify
 Content-Type: application/json
 ```
 
@@ -320,9 +326,11 @@ The phone automatically selects v4 when:
 1. `v >= 4` in QR payload
 2. `st` field is present and non-empty
 
-Otherwise, falls back to v3/v2/v1 flow unchanged.
+A request with `v >= 4` and no non-empty `st` fails the earlier
+`hasRequiredAuthFields` check. Versions below 4 use the v3/v2/v1 flow.
 
 ```dart
+// hasRequiredAuthFields was checked before this selection.
 final pv = payload.v ?? 1;
 final isV4 = pv >= 4 && payload.st != null && payload.st!.trim().isNotEmpty;
 if (isV4) {

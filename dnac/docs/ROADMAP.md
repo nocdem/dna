@@ -5,7 +5,8 @@
 > transport was removed in v0.12.0; DNAC is now a witness-only PQ
 > blockchain on Nodus BFT.
 >
-> **For current component status, see [`STATUS.md`](STATUS.md).**
+> **For current component guidance, see [DNAC instructions](../CLAUDE.md) and
+> [Nodus instructions](../../nodus/CLAUDE.md). [`STATUS.md`](STATUS.md) is also a dated historical record.**
 >
 > Keep this file only for phase history (Phases 1–24).
 
@@ -14,7 +15,7 @@
 # DNAC Implementation Roadmap (HISTORICAL — frozen at v0.10.2)
 
 **Project:** DNAC - DNA Chain (post-quantum UTXO ledger)
-**Version:** v0.10.2 (FROZEN — current is v0.14.3, see STATUS.md)
+**Version:** v0.10.2 (FROZEN; the former v0.14.3 current-version pointer was historical)
 **Status:** Phase 24 Complete (P0 Security Audit)
 
 ---
