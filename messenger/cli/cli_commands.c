@@ -36,6 +36,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#ifndef _WIN32
+#include <termios.h>
+#endif
 #include "src/api/engine/dna_debug_log_wire.h"
 #include "crypto/utils/qgp_safe_string.h"   /* Phase 03: unsafe-string poison guard */
 
@@ -435,6 +438,62 @@ int cmd_list(dna_engine_t *engine) {
     return 0;
 }
 
+/* Use the existing asynchronous load API without waiting for a callback when
+ * submission itself was rejected. */
+static int cli_load_identity_once(dna_engine_t *engine, const char *fingerprint,
+                                  const char *password) {
+    cli_wait_t wait;
+    cli_wait_init(&wait);
+    dna_request_id_t request = dna_engine_load_identity(
+        engine, fingerprint, password, on_completion, &wait);
+    int result = request ? cli_wait_for(&wait) : DNA_ERROR_INTERNAL;
+    cli_wait_destroy(&wait);
+    return result;
+}
+
+/* Read one password without terminal echo. Piped input remains usable. Refuse
+ * an overlong line instead of submitting a silently truncated password. */
+static int cli_read_load_password(char *password, size_t capacity) {
+#ifdef _WIN32
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    bool terminal = GetConsoleMode(input, &mode) != 0;
+    if (terminal && !SetConsoleMode(input, mode & ~ENABLE_ECHO_INPUT)) return -1;
+#else
+    bool terminal = isatty(STDIN_FILENO) != 0;
+    struct termios mode;
+    if (terminal) {
+        if (tcgetattr(STDIN_FILENO, &mode) != 0) return -1;
+        struct termios hidden = mode;
+        hidden.c_lflag &= ~(ECHO | ECHONL);
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &hidden) != 0) return -1;
+    }
+#endif
+    printf("Enter identity password: ");
+    fflush(stdout);
+    int result = -1;
+    if (fgets(password, (int)capacity, stdin)) {
+        size_t len = strlen(password);
+        if (len > 0 && password[len - 1] == '\n') {
+            password[--len] = '\0';
+            result = len > 0 ? 0 : -1;
+        } else {
+            int next = getchar();
+            if (next == '\n' || next == EOF) result = len > 0 ? 0 : -1;
+            else while (next != '\n' && next != EOF) next = getchar();
+        }
+    }
+    if (terminal) {
+#ifdef _WIN32
+        if (!SetConsoleMode(input, mode)) result = -1;
+#else
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &mode) != 0) result = -1;
+#endif
+        putchar('\n');
+    }
+    return result;
+}
+
 int cmd_load(dna_engine_t *engine, const char *fingerprint) {
     if (!engine) {
         printf("Error: Engine not initialized\n");
@@ -449,12 +508,13 @@ int cmd_load(dna_engine_t *engine, const char *fingerprint) {
         fingerprint = "";  /* Pass empty string to trigger auto-compute */
     }
 
-    cli_wait_t wait;
-    cli_wait_init(&wait);
-
-    dna_engine_load_identity(engine, fingerprint, NULL, on_completion, &wait);
-    int result = cli_wait_for(&wait);
-    cli_wait_destroy(&wait);
+    int result = cli_load_identity_once(engine, fingerprint, NULL);
+    if (result == DNA_ENGINE_ERROR_PASSWORD_REQUIRED) {
+        char password[256] = {0};
+        if (cli_read_load_password(password, sizeof(password)) == 0)
+            result = cli_load_identity_once(engine, fingerprint, password);
+        qgp_secure_memzero(password, sizeof(password));
+    }
 
     if (result != 0) {
         printf("Error: Failed to load identity: %s\n", dna_engine_error_string(result));

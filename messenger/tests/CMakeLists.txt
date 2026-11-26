@@ -284,6 +284,21 @@ target_link_libraries(test_outbox_retention ${TEST_LIBS})
 add_test(NAME outbox_retention COMMAND test_outbox_retention)
 set_tests_properties(outbox_retention PROPERTIES TIMEOUT 30)
 
+# Actual CLI load and callback helpers; discard unrelated CLI commands.
+add_executable(test_cli_identity_load test_cli_identity_load.c ../cli/cli_commands.c)
+target_include_directories(test_cli_identity_load PRIVATE
+    ${DNA_ROOT}/transport ${DNA_ROOT}/dht/shared)
+target_compile_options(test_cli_identity_load PRIVATE -ffunction-sections -fdata-sections)
+set_property(TARGET test_cli_identity_load APPEND_STRING PROPERTY LINK_FLAGS " -Wl,--gc-sections")
+target_link_libraries(test_cli_identity_load ${TEST_LIBS})
+add_test(NAME cli_identity_load COMMAND test_cli_identity_load)
+set_tests_properties(cli_identity_load PROPERTIES TIMEOUT 15)
+
+add_executable(test_identity_autofingerprint test_identity_autofingerprint.c)
+target_link_libraries(test_identity_autofingerprint ${TEST_LIBS})
+add_test(NAME identity_autofingerprint COMMAND test_identity_autofingerprint)
+set_tests_properties(identity_autofingerprint PROPERTIES TIMEOUT 30)
+
 # =============================================================================
 # TSan suppression wiring (Phase 02-04 THR-03/SEC-04/SEC-05/THR-02)
 # =============================================================================

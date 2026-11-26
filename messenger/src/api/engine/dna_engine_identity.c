@@ -254,14 +254,23 @@ int dna_load_identity_internal(dna_engine_t *engine, const char *fingerprint,
 
     /* v0.3.0: Compute fingerprint from flat key file if not provided */
     char fingerprint_buf[129] = {0};
+    bool defer_fingerprint = false;
     if (!fingerprint || fingerprint[0] == '\0' || strlen(fingerprint) != 128) {
-        /* Compute from identity.dsa */
-        if (messenger_compute_identity_fingerprint(NULL, fingerprint_buf) != 0) {
-            QGP_LOG_ERROR(LOG_TAG, "No identity found - cannot compute fingerprint");
-            return DNA_ENGINE_ERROR_NO_IDENTITY;
+        char dsa_path[512];
+        snprintf(dsa_path, sizeof(dsa_path), "%s/keys/identity.dsa", engine->data_dir);
+        if (qgp_key_file_is_encrypted(dsa_path)) {
+            /* The no-password helper cannot read a DNAK signing key. First
+             * validate the supplied password below, then use the already
+             * decrypted DSA key to compute the fingerprint. */
+            defer_fingerprint = true;
+        } else {
+            if (messenger_compute_identity_fingerprint(NULL, fingerprint_buf) != 0) {
+                QGP_LOG_ERROR(LOG_TAG, "No identity found - cannot compute fingerprint");
+                return DNA_ENGINE_ERROR_NO_IDENTITY;
+            }
+            fingerprint = fingerprint_buf;
+            QGP_LOG_INFO(LOG_TAG, "v0.3.0: Computed fingerprint from flat key file");
         }
-        fingerprint = fingerprint_buf;
-        QGP_LOG_INFO(LOG_TAG, "v0.3.0: Computed fingerprint from flat key file");
     }
 
     /* v0.6.0+: Acquire identity lock (single-owner model)
@@ -378,6 +387,14 @@ int dna_load_identity_internal(dna_engine_t *engine, const char *fingerprint,
         }
 
         if (load_rc == 0 && dsa_key && dsa_key->private_key) {
+            if (defer_fingerprint) {
+                if (dsa_key->type != QGP_KEY_TYPE_DSA87 || !dsa_key->public_key) {
+                    qgp_key_free(dsa_key);
+                    return DNA_ENGINE_ERROR_NO_IDENTITY;
+                }
+                dna_compute_fingerprint(dsa_key->public_key, fingerprint_buf);
+                fingerprint = fingerprint_buf;
+            }
             if (db_derive_encryption_key(dsa_key->private_key, dsa_key->private_key_size,
                                          engine->db_encryption_key, sizeof(engine->db_encryption_key)) != 0) {
                 QGP_LOG_ERROR(LOG_TAG, "Failed to derive database encryption key");
