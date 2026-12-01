@@ -114,14 +114,14 @@ export function canStopWitness(v) {
   return !!v && UNSTAKE_STATUSES.includes(v.status);
 }
 // The stake Review's warning (operator 2026-12-01): a witness whose node
-// does not sign blocks is retired by the chain on its own (Rule N,
+// does not sign blocks can be retired by the chain on its own (Rule N,
 // nodus_witness_v2_epoch.c v2ep_rule_n) and the bond then comes back
 // locked for DNAC_VALIDATOR_UNBOND_EPOCHS epochs — so the node must run
 // before and after this is sent. `lock` is that lock in blocks (BigInt)
 // or null when the rule is not known.
 export function liveNodeText(lock) {
   const locked = typeof lock === 'bigint' && lock > 0n ? `locked for ${block(lock)} blocks` : 'locked for a while';
-  return `Keep your node running and connected to the network before you send this and afterwards. If the node does not sign blocks, the network removes this witness on its own, and the bond comes back ${locked} — it cannot be used until then.`;
+  return `Keep your node running and connected to the network before you send this and afterwards. If the node does not sign blocks, the network can remove this witness on its own, and the bond then comes back ${locked} — it cannot be used until then.`;
 }
 // A lock of `epochs` epochs as a block count (epochs × E, BigInt); null
 // without either constant.

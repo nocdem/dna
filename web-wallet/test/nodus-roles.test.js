@@ -151,7 +151,7 @@ test('roles: the taken-key line and the live-node warning tell a non-expert what
   assert.match(taken.detail, /\/var\/lib\/nodus\/identity/);
   assert.match(taken.detail, /step 1/);
   assert.match(liveNodeText(60480n), /locked for 60,480 blocks/);
-  assert.match(liveNodeText(60480n), /removes this witness on its own/);
+  assert.match(liveNodeText(60480n), /can remove this witness on its own/);
   assert.match(liveNodeText(null), /locked for a while/);
   assert.match(liveNodeText(0n), /locked for a while/);
 });

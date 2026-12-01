@@ -7597,6 +7597,8 @@ static void cli_consent_gate_explain(nodus_consent_gate_t g,
             : used_status == DNAC_VALIDATOR_ACTIVE ||
               used_status == DNAC_VALIDATOR_ELIGIBLE
                 ? "it is a validator now"
+            : used_status == DNAC_VALIDATOR_RETIRING
+                ? "it is leaving the validators"
                 : "it has left the validators",
             key_dir, key_dir, key_dir);
         break;
@@ -7605,8 +7607,8 @@ static void cli_consent_gate_explain(nodus_consent_gate_t g,
             "NOT SIGNED: this node did not answer (its key or its height "
             "could not be read).\n"
             "Check that it runs: sudo nodus-cli status\n"
-            "A validator whose node does not run is retired by the chain "
-            "after two epochs,\n"
+            "A validator whose node does not run can be retired by the "
+            "chain after two epochs,\n"
             "and the stake then stays locked for %u epochs.\n",
             (unsigned)DNAC_VALIDATOR_UNBOND_EPOCHS);
         break;
@@ -7633,9 +7635,9 @@ static void cli_consent_gate_explain(nodus_consent_gate_t g,
             "(this node: block %llu,\n"
             "network: block %llu). A validator must sign blocks from the "
             "start; one that\n"
-            "does not is retired by the chain after two epochs and its "
-            "stake stays locked\n"
-            "for %u epochs. Wait until `sudo nodus-cli status` shows "
+            "does not can be retired by the chain after two epochs, and "
+            "its stake then stays\n"
+            "locked for %u epochs. Wait until `sudo nodus-cli status` shows "
             "\"behind by\" with [OK],\n"
             "then run this command again (ask Connect for a new code if "
             "this one expired).\n",
@@ -7960,8 +7962,9 @@ static int st_chain_of(nodus_client_t *client, nodus_dnac_ruleset_info_t *ri,
  *
  * Operator 2026-12-01 ("biz bunu hiçbir şeyden anlamayan kişiler için
  * yaptık"): a node owner who signs a witness consent on a node that is not
- * running in step with the network stakes a validator the chain retires
- * two epochs later (Rule N), and the stake then waits the unbond lock; a
+ * running in step with the network stakes a validator the chain can retire
+ * two epochs later (Rule N; it keeps one only when retiring would break the
+ * weight floor), and the stake then waits the unbond lock; a
  * node key that was already a validator's is refused by the chain and by
  * Connect, with a message a non-expert cannot act on. So `consent <code>`
  * gathers four facts BEFORE anything is signed and lets the pure verdict
@@ -7984,9 +7987,9 @@ static int st_chain_of(nodus_client_t *client, nodus_dnac_ruleset_info_t *ri,
  * witness socket is set (every client made while g_cli_tool_sock is set
  * would go to the own socket). Restores both globals it uses. */
 static void cli_gate_restore_stderr(int saved) {
-    if (saved < 0) return;
+    if (saved < 0) return;          /* never redirected (see the caller) */
     fflush(stderr);
-    dup2(saved, STDERR_FILENO);
+    (void)dup2(saved, STDERR_FILENO);
     close(saved);
 }
 
@@ -8005,6 +8008,7 @@ static nodus_consent_gate_t cli_consent_witness_gate(
 
     /* the node's public key and node id; cleared at once */
     uint8_t node_pk[NODUS_PK_BYTES];
+    char own_p2p_id[CMT_P2P_ID_CAP] = "";
     {
         nodus_identity_t nk;
         memset(&nk, 0, sizeof(nk));
@@ -8015,6 +8019,8 @@ static nodus_consent_gate_t cli_consent_witness_gate(
             return NODUS_CONSENT_GATE_NODE_UNKNOWN;
         }
         memcpy(node_pk, nk.pk.bytes, sizeof(node_pk));
+        if (cmt_p2p_pubkey_to_id(node_pk, own_p2p_id) != CMT_OK)
+            own_p2p_id[0] = '\0';
         g_st_own_fp = nk.node_id;
         nodus_identity_clear(&nk);
     }
@@ -8029,13 +8035,14 @@ static nodus_consent_gate_t cli_consent_witness_gate(
     }
 
     /* the client library logs each session at INFO on stderr (see
-     * cmd_status); quiet while the facts are gathered */
+     * cmd_status); quiet while the facts are gathered — only when stderr
+     * could be saved first, so it can always be given back */
     fflush(stderr);
     const int saved_stderr = dup(STDERR_FILENO);
-    {
+    if (saved_stderr >= 0) {
         const int nul = open("/dev/null", O_WRONLY);
         if (nul >= 0) {
-            dup2(nul, STDERR_FILENO);
+            (void)dup2(nul, STDERR_FILENO);
             close(nul);
         }
     }
@@ -8064,10 +8071,18 @@ static nodus_consent_gate_t cli_consent_witness_gate(
             int asked = 0;
             for (int i = 0; i < nf->n_peers && asked < CLI_STATUS_REMOTE_MAX;
                  i++) {
+                /* this node's own entry ("<its p2p id>@…", the network
+                 * file may list it) is not "the network" (Sol verifier
+                 * 2026-12-01): skipped by id, and by address */
+                const size_t idl = strlen(own_p2p_id);
+                if (idl && strncmp(nf->peers[i], own_p2p_id, idl) == 0 &&
+                    nf->peers[i][idl] == '@')
+                    continue;
                 char host[128];
                 if (nodus_node_status_peer_host(nf->peers[i], host,
                                                 sizeof(host)) != 0)
                     continue;
+                if (strcmp(host, server_ip) == 0) continue;
                 asked++;
                 nodus_client_t rc;
                 char rerr[256];
@@ -8124,7 +8139,11 @@ static nodus_consent_gate_t cli_consent_witness_gate(
                         *used_status_out = r.entries[k].status;
                     }
                 off += r.count;
-                if (r.count <= 0 || off >= r.total) done = 1;
+                /* complete only when the rows read reach the total the
+                 * node names; an empty page before that is a fault, never
+                 * "the list ended" (Sol verifier 2026-12-01, C3) */
+                if (off >= r.total) done = 1;
+                else if (r.count <= 0) fault = 1;
                 nodus_client_free_validator_list_result(&r);
             }
             list_ok = done && !fault;
@@ -8135,6 +8154,9 @@ static nodus_consent_gate_t cli_consent_witness_gate(
     cli_gate_restore_stderr(saved_stderr);
     nodus_identity_clear(&identity);
     g_st_own_set = false;
+    memset(&g_st_own_fp, 0, sizeof(g_st_own_fp));
+    g_st_own_ip = NULL;
+    g_st_own_port = 0;
 
     *local_tip_out = local_tip;
     *net_best_out = net_best;
@@ -8193,7 +8215,7 @@ static int cmd_status(const char *server_ip, uint16_t server_port,
      * restored before returning. */
     fflush(stderr);
     const int saved_stderr = dup(STDERR_FILENO);
-    {
+    if (saved_stderr >= 0) {   /* only when it can be given back */
         const int nul = open("/dev/null", O_WRONLY);
         if (nul >= 0) {
             dup2(nul, STDERR_FILENO);

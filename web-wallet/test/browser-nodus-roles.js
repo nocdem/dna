@@ -215,7 +215,7 @@ try {
   // Review says the node must keep running, or the witness is removed and
   // the bond comes back locked
   assert.match(await root.locator('.roles-review').innerText(), /Keep your node running and connected/);
-  assert.match(await root.locator('.roles-review').innerText(), /removes this witness on its own, and the bond comes back locked for/);
+  assert.match(await root.locator('.roles-review').innerText(), /can remove this witness on its own, and the bond then comes back locked for/);
   await noSideways('witness review');
   await root.locator('[data-action="confirm"]').click();
   await root.locator('.roles-status').waitFor();
