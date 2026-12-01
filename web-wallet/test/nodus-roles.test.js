@@ -39,7 +39,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  suggestExpiry, EXPIRY_MARGIN, percentToBps, gateOpen, ownWitnesses, consentMarginLine, keyCheckLine, consentRequestCode, consentRequestCommand,
+  suggestExpiry, EXPIRY_MARGIN, percentToBps, gateOpen, ownWitnesses, consentMarginLine, keyCheckLine, KEY_TAKEN_TEXT, liveNodeText, consentRequestCode, consentRequestCommand,
   epochStartAtOrAfter, witnessJoinFrom, storageExitHeights, canStopWitness, lockBlocks, SCREEN_LISTS
 } from '../src/nodus-roles.js';
 import * as roles from '../src/nodus-roles.js';
@@ -137,6 +137,23 @@ test('roles: the node-key line is free only against the complete witness list', 
     assert.equal(line.state, 'unknown'); assert.equal(line.ok, false); assert.match(line.detail, /could not be checked/); assert.match(line.detail, why);
   }
   assert.equal(keyCheckLine({ rows, truncated: true, error: '' }, NODE).state, 'taken', 'a key found in a partial list is taken');
+});
+
+// Operator 2026-12-01 (people running nodes are not experts): a taken key
+// says what to do — a new key, how the node makes one, run step 1 again;
+// the stake Review warns that a node that does not sign loses the witness
+// role on its own and the bond comes back locked for the unbond lock.
+test('roles: the taken-key line and the live-node warning tell a non-expert what to do', () => {
+  const taken = keyCheckLine({ rows: [{ fingerprint: NODE }], truncated: false, error: '' }, NODE);
+  assert.equal(taken.detail, KEY_TAKEN_TEXT);
+  assert.match(taken.detail, /only once/);
+  assert.match(taken.detail, /new key/);
+  assert.match(taken.detail, /\/var\/lib\/nodus\/identity/);
+  assert.match(taken.detail, /step 1/);
+  assert.match(liveNodeText(60480n), /locked for 60,480 blocks/);
+  assert.match(liveNodeText(60480n), /removes this witness on its own/);
+  assert.match(liveNodeText(null), /locked for a while/);
+  assert.match(liveNodeText(0n), /locked for a while/);
 });
 
 // BUGS W-22, decision 2026-10-14-consent-request-code.md: the page gives one

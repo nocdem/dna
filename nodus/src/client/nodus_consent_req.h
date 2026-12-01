@@ -107,6 +107,46 @@ int nodus_consent_req_read_config_ex(const char *path, char *identity_path,
  */
 int nodus_consent_req_answer_yes(const char *line);
 
+/**
+ * The witness readiness check `nodus-cli consent <code>` runs before a
+ * `witness` consent is signed (operator 2026-12-01: the people running
+ * nodes are not experts; a stake whose node is not running locks the
+ * owner's stake for the unbond wait when the chain retires it, so the
+ * check refuses before anything is signed). Pure: the caller gathers the
+ * facts, this only judges them. A fact that could not be read refuses —
+ * never a pass.
+ */
+typedef enum {
+    NODUS_CONSENT_GATE_OK = 0,
+    /* this node's key is already the consensus key of a validator row
+     * (any status): the chain refuses a second STAKE with it */
+    NODUS_CONSENT_GATE_KEY_USED,
+    /* this node did not answer its own height */
+    NODUS_CONSENT_GATE_NODE_UNKNOWN,
+    /* the validator list could not be read in full */
+    NODUS_CONSENT_GATE_LIST_UNKNOWN,
+    /* no other node of the network file answered on the same chain */
+    NODUS_CONSENT_GATE_NETWORK_UNKNOWN,
+    /* this node is more than NODUS_NODE_STATUS_BEHIND_OK blocks below
+     * the highest answer of the network */
+    NODUS_CONSENT_GATE_BEHIND
+} nodus_consent_gate_t;
+
+/**
+ * @param list_ok     1 when every validator row was read
+ * @param key_used    1 when one of them carries this node's key (read only
+ *                    when list_ok)
+ * @param local_ok    1 when this node answered its height
+ * @param local_tip   that height
+ * @param net_answers how many other nodes answered on this node's chain
+ * @param net_best    the highest of their heights
+ */
+nodus_consent_gate_t nodus_consent_req_witness_gate(int list_ok, int key_used,
+                                                    int local_ok,
+                                                    uint64_t local_tip,
+                                                    int net_answers,
+                                                    uint64_t net_best);
+
 #ifdef __cplusplus
 }
 #endif

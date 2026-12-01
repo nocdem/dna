@@ -7561,6 +7561,92 @@ static void cli_consent_code_usage(void) {
  * readonly): under sudo it is the live node's identity_path, and only
  * nodus-core writes identity files (decision 2026-10-01-nodus-component-
  * split item 10). */
+static nodus_consent_gate_t cli_consent_witness_gate(
+        const char *config_path, const char *server_ip, uint16_t server_port,
+        const char *key_dir, uint64_t *local_tip_out, uint64_t *net_best_out,
+        uint8_t *used_status_out);
+
+/* The refusal a node owner reads when the witness gate says no: what is
+ * wrong, in plain words, and what to do — the people running nodes are
+ * not experts (operator 2026-12-01). stderr; nothing is signed. */
+static void cli_consent_gate_explain(nodus_consent_gate_t g,
+                                     const char *key_dir, uint64_t local_tip,
+                                     uint64_t net_best, uint8_t used_status) {
+    switch (g) {
+    case NODUS_CONSENT_GATE_KEY_USED:
+        fprintf(stderr,
+            "NOT SIGNED: this node's key was already used by a validator "
+            "(%s).\n"
+            "A node key can become a validator only once. To become a "
+            "validator again,\n"
+            "this node needs a NEW key. On this node:\n"
+            "  1. sudo systemctl stop nodus-witness nodus-storage nodus-core\n"
+            "  2. sudo mv %s %s.old     (keep it: it is the old key)\n"
+            "  3. sudo mkdir %s\n"
+            "  4. sudo systemctl start nodus-core     (it makes the new key)\n"
+            "  5. sudo systemctl start nodus-storage nodus-witness\n"
+            "  6. wait until `sudo nodus-cli status` shows \"behind by\" "
+            "with [OK],\n"
+            "     then ask Nodus Connect for a new code and run this "
+            "command again.\n"
+            "If this node is also a storage node: the new key is a new "
+            "node; the storage\n"
+            "registration stays with the old key.\n",
+            used_status == DNAC_VALIDATOR_AUTO_RETIRED
+                ? "the chain retired it because it did not sign blocks"
+            : used_status == DNAC_VALIDATOR_ACTIVE ||
+              used_status == DNAC_VALIDATOR_ELIGIBLE
+                ? "it is a validator now"
+                : "it has left the validators",
+            key_dir, key_dir, key_dir);
+        break;
+    case NODUS_CONSENT_GATE_NODE_UNKNOWN:
+        fprintf(stderr,
+            "NOT SIGNED: this node did not answer (its key or its height "
+            "could not be read).\n"
+            "Check that it runs: sudo nodus-cli status\n"
+            "A validator whose node does not run is retired by the chain "
+            "after two epochs,\n"
+            "and the stake then stays locked for %u epochs.\n",
+            (unsigned)DNAC_VALIDATOR_UNBOND_EPOCHS);
+        break;
+    case NODUS_CONSENT_GATE_LIST_UNKNOWN:
+        fprintf(stderr,
+            "NOT SIGNED: the validator list could not be read from this "
+            "node, so it is not\n"
+            "known whether this node's key was already used. Try again in "
+            "a minute;\n"
+            "check the node with: sudo nodus-cli status\n");
+        break;
+    case NODUS_CONSENT_GATE_NETWORK_UNKNOWN:
+        fprintf(stderr,
+            "NOT SIGNED: no other node of the network answered, so it is "
+            "not known whether\n"
+            "this node is in step with the network. Check this node's "
+            "internet connection\n"
+            "and the network_file in its config, then try again "
+            "(sudo nodus-cli status shows both).\n");
+        break;
+    case NODUS_CONSENT_GATE_BEHIND:
+        fprintf(stderr,
+            "NOT SIGNED: this node is not in step with the network yet "
+            "(this node: block %llu,\n"
+            "network: block %llu). A validator must sign blocks from the "
+            "start; one that\n"
+            "does not is retired by the chain after two epochs and its "
+            "stake stays locked\n"
+            "for %u epochs. Wait until `sudo nodus-cli status` shows "
+            "\"behind by\" with [OK],\n"
+            "then run this command again (ask Connect for a new code if "
+            "this one expired).\n",
+            (unsigned long long)local_tip, (unsigned long long)net_best,
+            (unsigned)DNAC_VALIDATOR_UNBOND_EPOCHS);
+        break;
+    case NODUS_CONSENT_GATE_OK:
+        break;
+    }
+}
+
 static int cmd_consent_code(const char *server_ip, uint16_t server_port,
                             int port_given, const char *identity_dir,
                             int argc, char **argv, int cmd_start) {
@@ -7618,6 +7704,26 @@ static int cmd_consent_code(const char *server_ip, uint16_t server_port,
         if (!port_given) server_port = cfg_port;
     }
     if (!server_ip) server_ip = "127.0.0.1";
+
+    /* A witness consent is signed only on a node that is in step with the
+     * network and whose key was never a validator's (cli_consent_witness_
+     * gate, operator 2026-12-01). Before the key and the witness socket are
+     * taken: the gate's sessions are its own. */
+    if (!req.storage) {
+        fprintf(stderr, "Checking this node before signing (its height, "
+                "the network's, the validator list)...\n");
+        uint64_t lt = 0, nb = 0;
+        uint8_t us = 0;
+        const nodus_consent_gate_t g = cli_consent_witness_gate(
+            config_path, server_ip, server_port, key_dir, &lt, &nb, &us);
+        if (g != NODUS_CONSENT_GATE_OK) {
+            cli_consent_gate_explain(g, key_dir, lt, nb, us);
+            return 1;
+        }
+        fprintf(stderr, "This node is in step with the network (block %llu, "
+                "network %llu) and its key was never a validator's.\n",
+                (unsigned long long)lt, (unsigned long long)nb);
+    }
 
     /* The consent runs as an own-node tool (design D9, A12): the node's key
      * asks its own node through <data_path>/witness.sock, not over 4001. */
@@ -7848,6 +7954,192 @@ static int st_chain_of(nodus_client_t *client, nodus_dnac_ruleset_info_t *ri,
         return -1;
     }
     return 0;
+}
+
+/* ── the witness readiness gate of `consent <code>` ──────────────────
+ *
+ * Operator 2026-12-01 ("biz bunu hiçbir şeyden anlamayan kişiler için
+ * yaptık"): a node owner who signs a witness consent on a node that is not
+ * running in step with the network stakes a validator the chain retires
+ * two epochs later (Rule N), and the stake then waits the unbond lock; a
+ * node key that was already a validator's is refused by the chain and by
+ * Connect, with a message a non-expert cannot act on. So `consent <code>`
+ * gathers four facts BEFORE anything is signed and lets the pure verdict
+ * nodus_consent_req_witness_gate (src/client/nodus_consent_req.c) judge
+ * them; any fact it cannot read refuses. The lower-level `validator
+ * consent` keeps no gate (it is the expert path).
+ *
+ * Facts, all read-only, on one throwaway session identity (cmd_status's
+ * reason: an auth with the node key would announce presence elsewhere):
+ *   - the network: dnac_ruleset_info tips of at most CLI_STATUS_REMOTE_MAX
+ *     witnesses of the config's network_file, counted only when their
+ *     chain id equals this node's — asked FIRST, so the network's height
+ *     is not newer than this node's by the time between the two reads;
+ *   - this node: its own tip and chain id (cmd_status's own-node trust);
+ *   - the validator list of this node, every row of every status: is this
+ *     node's public key one of them (the chain's "a used node key is never
+ *     staked again" rule, nodus_witness_rt_native.c, decision
+ *     2026-10-13-kurultay-18-summary.md).
+ * Called before the node key is loaded into `identity` and before the
+ * witness socket is set (every client made while g_cli_tool_sock is set
+ * would go to the own socket). Restores both globals it uses. */
+static void cli_gate_restore_stderr(int saved) {
+    if (saved < 0) return;
+    fflush(stderr);
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+}
+
+static nodus_consent_gate_t cli_consent_witness_gate(
+        const char *config_path, const char *server_ip, uint16_t server_port,
+        const char *key_dir, uint64_t *local_tip_out, uint64_t *net_best_out,
+        uint8_t *used_status_out) {
+    int list_ok = 0, key_used = 0, local_ok = 0, net_answers = 0;
+    uint64_t local_tip = 0, net_best = 0;
+    *local_tip_out = 0; *net_best_out = 0; *used_status_out = 0;
+
+    nodus_node_status_config_t cfg;
+    char err[512];
+    const int cfg_ok = nodus_node_status_read_config(config_path, &cfg, err,
+                                                     sizeof(err)) == 0;
+
+    /* the node's public key and node id; cleared at once */
+    uint8_t node_pk[NODUS_PK_BYTES];
+    {
+        nodus_identity_t nk;
+        memset(&nk, 0, sizeof(nk));
+        if (nodus_identity_load_readonly(key_dir, &nk) != 0) {
+            nodus_identity_clear(&nk);
+            /* reported as "this node did not answer" would mislead; the
+             * caller's own key load prints the real reason next */
+            return NODUS_CONSENT_GATE_NODE_UNKNOWN;
+        }
+        memcpy(node_pk, nk.pk.bytes, sizeof(node_pk));
+        g_st_own_fp = nk.node_id;
+        nodus_identity_clear(&nk);
+    }
+    g_st_own_ip = server_ip;
+    g_st_own_port = server_port;
+    g_st_own_set = true;
+
+    if (nodus_identity_generate(&identity) != 0) {
+        nodus_identity_clear(&identity);
+        g_st_own_set = false;
+        return NODUS_CONSENT_GATE_NODE_UNKNOWN;
+    }
+
+    /* the client library logs each session at INFO on stderr (see
+     * cmd_status); quiet while the facts are gathered */
+    fflush(stderr);
+    const int saved_stderr = dup(STDERR_FILENO);
+    {
+        const int nul = open("/dev/null", O_WRONLY);
+        if (nul >= 0) {
+            dup2(nul, STDERR_FILENO);
+            close(nul);
+        }
+    }
+
+    /* this node's chain id first (the network answers are matched on it),
+     * then the network, then this node's tip again */
+    bool l_has_chain = false;
+    uint8_t l_chain[32];
+    {
+        nodus_client_t lc;
+        char lerr[256];
+        nodus_dnac_ruleset_info_t lri;
+        if (st_session(&lc, server_ip, server_port, 5000, 10000, lerr,
+                       sizeof(lerr)) == 0) {
+            if (st_chain_of(&lc, &lri, &l_has_chain, l_chain, lerr,
+                            sizeof(lerr)) != 0)
+                l_has_chain = false;
+            nodus_client_close(&lc);
+        }
+    }
+
+#ifdef NODUS_HAS_JSONC
+    if (cfg_ok && l_has_chain && cfg.network_file[0]) {
+        nodus_network_file_t *nf = calloc(1, sizeof(*nf));
+        if (nf && nodus_network_file_load(cfg.network_file, nf) == 0) {
+            int asked = 0;
+            for (int i = 0; i < nf->n_peers && asked < CLI_STATUS_REMOTE_MAX;
+                 i++) {
+                char host[128];
+                if (nodus_node_status_peer_host(nf->peers[i], host,
+                                                sizeof(host)) != 0)
+                    continue;
+                asked++;
+                nodus_client_t rc;
+                char rerr[256];
+                if (st_session(&rc, host, NODUS_DEFAULT_TCP_PORT,
+                               CLI_STATUS_REMOTE_CONNECT_MS,
+                               CLI_STATUS_REMOTE_REQUEST_MS, rerr,
+                               sizeof(rerr)) != 0)
+                    continue;
+                nodus_dnac_ruleset_info_t rri;
+                bool r_has = false;
+                uint8_t r_chain[32];
+                const int ok = st_chain_of(&rc, &rri, &r_has, r_chain, rerr,
+                                           sizeof(rerr)) == 0;
+                nodus_client_close(&rc);
+                if (!ok || !r_has || memcmp(r_chain, l_chain, 32) != 0)
+                    continue;
+                net_answers++;
+                if (rri.tip > net_best) net_best = rri.tip;
+            }
+        }
+        free(nf);
+    }
+#else
+    (void)cfg_ok;
+#endif
+
+    {
+        nodus_client_t lc;
+        char lerr[256];
+        if (st_session(&lc, server_ip, server_port, 5000, 10000, lerr,
+                       sizeof(lerr)) == 0) {
+            nodus_dnac_ruleset_info_t lri;
+            bool has = false;
+            uint8_t ch[32];
+            if (st_chain_of(&lc, &lri, &has, ch, lerr, sizeof(lerr)) == 0 &&
+                has && l_has_chain && memcmp(ch, l_chain, 32) == 0) {
+                local_ok = 1;
+                local_tip = lri.tip;
+            }
+            /* every validator row, every status (filter -1), in pages */
+            int off = 0, done = 0, fault = 0;
+            while (!done && !fault) {
+                nodus_dnac_validator_list_result_t r;
+                memset(&r, 0, sizeof(r));
+                if (nodus_client_dnac_validator_list(&lc, -1, off, 50,
+                                                     &r) != 0) {
+                    fault = 1;
+                    break;
+                }
+                for (int k = 0; k < r.count; k++)
+                    if (memcmp(r.entries[k].pubkey, node_pk,
+                               sizeof(node_pk)) == 0) {
+                        key_used = 1;
+                        *used_status_out = r.entries[k].status;
+                    }
+                off += r.count;
+                if (r.count <= 0 || off >= r.total) done = 1;
+                nodus_client_free_validator_list_result(&r);
+            }
+            list_ok = done && !fault;
+            nodus_client_close(&lc);
+        }
+    }
+
+    cli_gate_restore_stderr(saved_stderr);
+    nodus_identity_clear(&identity);
+    g_st_own_set = false;
+
+    *local_tip_out = local_tip;
+    *net_best_out = net_best;
+    return nodus_consent_req_witness_gate(list_ok, key_used, local_ok,
+                                          local_tip, net_answers, net_best);
 }
 
 /* systemctl is-active / is-enabled <unit>; "" when systemctl did not run */

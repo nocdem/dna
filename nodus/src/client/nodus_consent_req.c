@@ -14,6 +14,9 @@
  */
 
 #include "client/nodus_consent_req.h"
+#include "client/nodus_node_status.h"   /* NODUS_NODE_STATUS_BEHIND_OK only:
+                                         * its .c is POSIX-only, this file is
+                                         * in every build */
 
 #include <errno.h>
 #include <stdarg.h>
@@ -315,4 +318,21 @@ int nodus_consent_req_answer_yes(const char *line) {
     }
     return (n == 1 && low[0] == 'y') ||
            (n == 3 && memcmp(low, "yes", 3) == 0);
+}
+
+nodus_consent_gate_t nodus_consent_req_witness_gate(int list_ok, int key_used,
+                                                    int local_ok,
+                                                    uint64_t local_tip,
+                                                    int net_answers,
+                                                    uint64_t net_best) {
+    /* the one definitive refusal first: no wait or retry changes it */
+    if (list_ok && key_used) return NODUS_CONSENT_GATE_KEY_USED;
+    if (!local_ok)           return NODUS_CONSENT_GATE_NODE_UNKNOWN;
+    if (!list_ok)            return NODUS_CONSENT_GATE_LIST_UNKNOWN;
+    if (net_answers <= 0)    return NODUS_CONSENT_GATE_NETWORK_UNKNOWN;
+    /* nodus_node_status_in_sync's rule, inline (see the include) */
+    if (local_tip < net_best &&
+        net_best - local_tip > (uint64_t)NODUS_NODE_STATUS_BEHIND_OK)
+        return NODUS_CONSENT_GATE_BEHIND;
+    return NODUS_CONSENT_GATE_OK;
 }

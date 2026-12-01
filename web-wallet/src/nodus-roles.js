@@ -113,6 +113,16 @@ export function ownWitnesses(validators, fingerprint) {
 export function canStopWitness(v) {
   return !!v && UNSTAKE_STATUSES.includes(v.status);
 }
+// The stake Review's warning (operator 2026-12-01): a witness whose node
+// does not sign blocks is retired by the chain on its own (Rule N,
+// nodus_witness_v2_epoch.c v2ep_rule_n) and the bond then comes back
+// locked for DNAC_VALIDATOR_UNBOND_EPOCHS epochs — so the node must run
+// before and after this is sent. `lock` is that lock in blocks (BigInt)
+// or null when the rule is not known.
+export function liveNodeText(lock) {
+  const locked = typeof lock === 'bigint' && lock > 0n ? `locked for ${block(lock)} blocks` : 'locked for a while';
+  return `Keep your node running and connected to the network before you send this and afterwards. If the node does not sign blocks, the network removes this witness on its own, and the bond comes back ${locked} — it cannot be used until then.`;
+}
 // A lock of `epochs` epochs as a block count (epochs × E, BigInt); null
 // without either constant.
 export function lockBlocks(epochs, E) {
@@ -150,11 +160,17 @@ export function consentMarginLine(consentExpiry, expiryHeight) {
 // `state`: 'taken' (the key is in the list), 'free' (the COMPLETE list does
 // not have it) or 'unknown' (the list is being read, could not be read, or
 // is only part of the witnesses) — 'unknown' fails, never passes.
+// What a node owner reads when the key is taken: what is wrong and what to
+// do, in plain words — the people running nodes are not experts (operator
+// 2026-12-01). The chain never stakes a used node key again (decision
+// 2026-10-13-kurultay-18-summary.md); nodus-core makes a new key on start
+// when the key folder holds none (nodus_server_identity_load_or_create).
+export const KEY_TAKEN_TEXT = 'This node already was a witness with this key, and a node key can be a witness only once. Your node needs a new key: stop the node, move its key folder (identity_path in /etc/nodus.conf, usually /var/lib/nodus/identity) somewhere else and keep it, create the folder again empty, and start the node — it makes a new key. When the node is running again, run the command in step 1 once more and paste the new consent.';
 export function keyCheckLine(witnesses, nodeFp) {
   const unknown = why => ({ id: 'key', ok: false, state: 'unknown', detail: `Whether this node key is already a witness’s key could not be checked: ${why}` });
   if (!witnesses) return unknown('the witness list is still being read.');
   if (witnesses.error) return unknown(`the witness list could not be read (${witnesses.error}).`);
-  if (Array.isArray(witnesses.rows) && witnesses.rows.some(v => v.fingerprint === nodeFp)) return { id: 'key', ok: false, state: 'taken', detail: 'This node key is already a witness’s key. Each witness needs its own node key.' };
+  if (Array.isArray(witnesses.rows) && witnesses.rows.some(v => v.fingerprint === nodeFp)) return { id: 'key', ok: false, state: 'taken', detail: KEY_TAKEN_TEXT };
   if (!Array.isArray(witnesses.rows) || witnesses.truncated !== false) return unknown('the network listed only part of the witnesses.');
   return { id: 'key', ok: true, state: 'free', detail: 'This node key is not a witness’s key yet.' };
 }
@@ -548,6 +564,7 @@ function reviewCard() {
     const join = witnessJoinFrom(t.tip, r.minTenureBlocks);
     items.push(join !== null ? `The node joins the witnesses at the first epoch start at or after block ${block(join)} — the earliest; later if this transaction is included later.` : 'The node joins the witnesses after the next epoch boundaries.');
     items.push('The bond stays locked while the node is a witness. To take it back later, use “My registered nodes” → Stop being a witness on this page.');
+    items.push(liveNodeText(lockBlocks(r.validatorUnbondEpochs, E)));
   } else if (kind === 'unstake') {
     // design "Timing facts" (UNSTAKE → bond back); the chain: the exec marks
     // the row RETIRING (rtn_unstake2_exec), the boundary that graduates it

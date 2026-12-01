@@ -11,7 +11,14 @@
  *   - the config reader takes identity_path + tcp_port, leaves the port
  *     alone when the key is absent, and refuses a missing identity_path,
  *     an out-of-range or non-integer port, non-JSON and a missing file;
- *   - the confirmation answer accepts only y / yes (any case).
+ *   - the confirmation answer accepts only y / yes (any case);
+ *   - the witness readiness gate (nodus_consent_req_witness_gate, operator
+ *     2026-12-01): a reused node key refuses first, then an unanswered own
+ *     height, an unread validator list, no network answer, and a node more
+ *     than NODUS_NODE_STATUS_BEHIND_OK (2) blocks behind; in step passes.
+ *     It is pure — a wrong order of the checks or an off-by-one at the
+ *     2-block edge fails here; that the CLI gathers the facts correctly is
+ *     not covered (needs a live node).
  * Temp files are created with mkstemp under /tmp and removed. No network.
  */
 
@@ -439,6 +446,32 @@ static void test_answer(void) {
     if (ok) PASS(); else FAIL("wrong answer");
 }
 
+/* ── Witness readiness gate ──────────────────────────────────────── */
+
+static void test_gate(void) {
+    TEST("gate: key used / unknowns / behind refuse; in step passes");
+    int ok = 1;
+    /* in step: equal, ahead, 1 and 2 behind */
+    ok &= nodus_consent_req_witness_gate(1, 0, 1, 1000, 3, 1000) == NODUS_CONSENT_GATE_OK;
+    ok &= nodus_consent_req_witness_gate(1, 0, 1, 1005, 1, 1000) == NODUS_CONSENT_GATE_OK;
+    ok &= nodus_consent_req_witness_gate(1, 0, 1, 999,  1, 1000) == NODUS_CONSENT_GATE_OK;
+    ok &= nodus_consent_req_witness_gate(1, 0, 1, 998,  1, 1000) == NODUS_CONSENT_GATE_OK;
+    /* 3 behind: refused */
+    ok &= nodus_consent_req_witness_gate(1, 0, 1, 997,  1, 1000) == NODUS_CONSENT_GATE_BEHIND;
+    ok &= nodus_consent_req_witness_gate(1, 0, 1, 0,    1, 1000) == NODUS_CONSENT_GATE_BEHIND;
+    /* a used key refuses even when everything else is unknown */
+    ok &= nodus_consent_req_witness_gate(1, 1, 0, 0,    0, 0)    == NODUS_CONSENT_GATE_KEY_USED;
+    ok &= nodus_consent_req_witness_gate(1, 1, 1, 1000, 3, 1000) == NODUS_CONSENT_GATE_KEY_USED;
+    /* key_used is ignored when the list was not read in full */
+    ok &= nodus_consent_req_witness_gate(0, 1, 1, 1000, 3, 1000) == NODUS_CONSENT_GATE_LIST_UNKNOWN;
+    /* unknowns refuse, in this order */
+    ok &= nodus_consent_req_witness_gate(0, 0, 0, 0,    0, 0)    == NODUS_CONSENT_GATE_NODE_UNKNOWN;
+    ok &= nodus_consent_req_witness_gate(0, 0, 1, 1000, 0, 0)    == NODUS_CONSENT_GATE_LIST_UNKNOWN;
+    ok &= nodus_consent_req_witness_gate(1, 0, 1, 1000, 0, 0)    == NODUS_CONSENT_GATE_NETWORK_UNKNOWN;
+    ok &= nodus_consent_req_witness_gate(1, 0, 1, 1000, -1, 0)   == NODUS_CONSENT_GATE_NETWORK_UNKNOWN;
+    if (ok) PASS(); else FAIL("wrong verdict");
+}
+
 int main(void) {
     fill_hex(OWNER, 128, 3);
     fill_hex(CHAIN, 64, 11);
@@ -467,6 +500,7 @@ int main(void) {
 #endif
     test_cfg_missing_file();
     test_answer();
+    test_gate();
 
     printf("\n%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

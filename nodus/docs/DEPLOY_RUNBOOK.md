@@ -1846,7 +1846,9 @@ It reads the node key directory from `identity_path` in `/etc/nodus.conf` (`--co
 another file, `-i <dir>` to name the directory; the key is only read, never written) and asks
 `127.0.0.1` on the config's `tcp_port` (default 4001; `-s` / `-p` override). Before signing it prints
 on stderr the role, the owner, the valid-until block, the chain id and THIS node's fingerprint, and
-asks `Sign this consent? [y/N]` — check that the owner is the wallet you are registering from; a
+asks `Sign this consent? [y/N]` (for a `witness` code only after checking that this node is in step with
+the network — at most 2 blocks behind the nodes of its `network_file` — and that its key was never a
+validator's; otherwise it says why and what to do, and signs nothing) — check that the owner is the wallet you are registering from; a
 pasted code from someone else would register the node under their owner. Then it signs exactly as
 `storage consent` (role `storage`) or `validator consent --op stake` (role `witness`) below, with the
 code's chain id pinned (a node on another chain signs nothing), and prints the consent text on stdout:

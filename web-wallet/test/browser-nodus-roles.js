@@ -18,6 +18,10 @@
 //   line (no Review); while the witness list is partial the node-key line
 //   says it could not be checked (no Review); when the bonds cannot be read
 //   the page says they are unknown (no Review) — BUGS W-20 / W-21;
+// - a consent whose node key already was a witness's fails the key line with
+//   what to do (a new key, how the node makes one, step 1 again) and no
+//   Review; the stake Review says the node must keep running or the witness
+//   is removed and the bond comes back locked (operator 2026-12-01);
 // - the Review shows the node key fingerprint the module read back from the
 //   signed bytes; Confirm records the transaction (the host
 //   recorder's broadcast runs BEFORE the submission) and says it is tracked;
@@ -110,7 +114,9 @@ try {
         // storage node 61 (its key fingerprint = the storage node's fp)
         witness('61'.repeat(64), '51'.repeat(64), OWN), witness('42'.repeat(64), '52'.repeat(64), OWN, 4),
         witness('43'.repeat(64), '53'.repeat(64), OTHER), witness('44'.repeat(64), '', ''),
-        witness('45'.repeat(64), '55'.repeat(64), OWN, 1)   // this wallet's, already leaving
+        witness('45'.repeat(64), '55'.repeat(64), OWN, 1),  // this wallet's, already leaving
+        // the consent's node key, already a (left) witness's: keyTaken
+        ...(window.__t.keyTaken ? [witness(NODE, '56'.repeat(64), OTHER, 2)] : [])
       ] }),
       storageByOwner: async () => ({ tip: window.__t.tip, total: '2', epochStart: '720', set: true, setCount: 3, nodes: [node('61'.repeat(64), 1), node('62'.repeat(64), 3)] }),
       hf6Build: async args => {
@@ -205,6 +211,11 @@ try {
   assert.match(await root.locator('.roles-review').innerText(), /Lock 1,500,000\.0 NODUS/, 'the bond built is the node\'s minimum');
   assert.match(await root.locator('.roles-review').innerText(), /Rewards go to this wallet/);
   assert.match(await root.locator('.roles-review').innerText(), /at or after block 2,441/);
+  // operator 2026-12-01 (people running nodes are not experts): the stake
+  // Review says the node must keep running, or the witness is removed and
+  // the bond comes back locked
+  assert.match(await root.locator('.roles-review').innerText(), /Keep your node running and connected/);
+  assert.match(await root.locator('.roles-review').innerText(), /removes this witness on its own, and the bond comes back locked for/);
   await noSideways('witness review');
   await root.locator('[data-action="confirm"]').click();
   await root.locator('.roles-status').waitFor();
@@ -273,6 +284,23 @@ try {
   assert.match(await root.locator('.roles-checks li[data-check="key"]').innerText(), /could not be checked/);
   assert.ok(await root.locator('[data-action="review"]').isDisabled(), 'Review is disabled while the node key is unchecked');
   await page.evaluate(() => { window.__t.truncated = false; });
+
+  // The consent's node key already was a witness's (operator 2026-12-01):
+  // the key line fails with what to do — a new key, how the node makes
+  // one, step 1 again — and Review stays disabled.
+  await page.evaluate(() => { window.__t.keyTaken = true; });
+  await root.locator('.roles-back').click();
+  await root.locator('[data-role="witness"]').click();
+  await root.locator('.roles-cmd').waitFor();
+  await root.locator('textarea.roles-paste').fill('nodus-valbind-consent v1\nexpiry 1700\n');
+  await root.locator('input[data-field="commission"]').fill('10');
+  await page.waitForFunction(() => /a node key can be a witness only once/.test(document.querySelector('.roles-checks li[data-check="key"]')?.innerText || ''));
+  assert.equal(await root.locator('.roles-checks li[data-check="key"]').getAttribute('data-ok'), 'false');
+  assert.match(await root.locator('.roles-checks li[data-check="key"]').innerText(), /Your node needs a new key/);
+  assert.match(await root.locator('.roles-checks li[data-check="key"]').innerText(), /run the command in step 1 once more/);
+  assert.ok(await root.locator('[data-action="review"]').isDisabled(), 'Review is disabled for a used node key');
+  await noSideways('used key');
+  await page.evaluate(() => { window.__t.keyTaken = false; });
 
   // The bonds cannot be read: the page says the amounts are unknown, and
   // neither becoming a witness nor a storage node offers Review (BUGS W-20).
