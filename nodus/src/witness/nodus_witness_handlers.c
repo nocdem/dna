@@ -4090,8 +4090,10 @@ static void handle_dnac_committee_query(nodus_witness_t *w,
 
     /* Z-30a: at key generation >= 4 every seat's status is read by its
      * validator_id before a byte is encoded (cq_v2_statuses); a read that
-     * fails is an error reply. Below it the legacy per-pubkey read in the
-     * loop is unchanged. */
+     * fails is an error reply. Below it the legacy per-pubkey read is done
+     * here too, before encoding: a row that is absent keeps the ACTIVE
+     * default, a read that FAILS is an error reply, never "ACTIVE"
+     * (BUGS.md Z-17 follow-up, Sol verifier 2026-12-03 C7). */
     int gen4 = 0;
     if (hf6_registry_roles(w, &gen4) != 0) {
         free(committee);
@@ -4110,6 +4112,29 @@ static void handle_dnac_committee_query(nodus_witness_t *w,
             send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
                         "committee status read failed");
             return;
+        }
+    } else if (count > 0) {
+        v2_status = calloc((size_t)count, sizeof(*v2_status));
+        if (!v2_status) {
+            free(committee);
+            send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
+                        "committee status read failed");
+            return;
+        }
+        for (int i = 0; i < count; i++) {
+            dnac_validator_record_t v_rec;
+            const int vrc = nodus_validator_get(w, committee[i].pubkey, &v_rec);
+            if (vrc == 0) {
+                v2_status[i] = v_rec.status;
+            } else if (vrc == 1) {
+                v2_status[i] = (uint8_t)DNAC_VALIDATOR_ACTIVE;
+            } else {
+                free(v2_status);
+                free(committee);
+                send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
+                            "committee status read failed");
+                return;
+            }
         }
     }
 
@@ -4147,17 +4172,8 @@ static void handle_dnac_committee_query(nodus_witness_t *w,
     cbor_encode_array(&enc, (size_t)count);
 
     for (int i = 0; i < count; i++) {
-        /* Generation 4: the status read by validator_id above. Below it:
-         * defaults to ACTIVE (0); pull real status from validator row. */
-        uint8_t status = (uint8_t)DNAC_VALIDATOR_ACTIVE;
-        if (v2_status) {
-            status = v2_status[i];
-        } else {
-            dnac_validator_record_t v_rec;
-            if (nodus_validator_get(w, committee[i].pubkey, &v_rec) == 0) {
-                status = v_rec.status;
-            }
-        }
+        /* Every seat's status was read before encoding (above). */
+        const uint8_t status = v2_status[i];
 
         /* Endpoint lookup (P2P-PORT F5): the roster's own rule
          * (witness_reply_addr) — this node's configured witness address

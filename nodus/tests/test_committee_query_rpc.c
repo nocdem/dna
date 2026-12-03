@@ -23,6 +23,9 @@
  *      power / has_power; an older node's entry WITHOUT it decodes, every
  *      other field intact, has_power = 0 and power = 0; a repeated
  *      top-level key is refused.
+ *   4b. (BUGS.md Z-17 follow-up) below generation 4, a seat whose
+ *      validator row cannot be read (table renamed, prepare fails) gets an
+ *      error reply naming the status read — never the ACTIVE default.
  *   6. (BUGS.md Z-13) the REAL handler's optional "h": on a chain at tip
  *      5, h = 5 answers block 5's committee and h = 6 block 6's (each the
  *      engine's own set and that block's epoch_start); no "h" and no "a"
@@ -377,6 +380,28 @@ static void case_rpc_power(void) {
     }
     fprintf(stderr, "[4/6] the handler's \"power\" = the engine's member "
             "power (7 + 3), six keys per entry OK\n");
+
+    /* (4b) BUGS.md Z-17 follow-up (Sol verifier 2026-12-03 C7): below
+     * generation 4 a seat whose validator row cannot be READ is an error
+     * reply, never the ACTIVE default. The table is renamed so
+     * nodus_validator_get's prepare fails (-1); the reply must be 'e'
+     * carrying the handler's own status-read message, which tells this
+     * refusal apart from a committee-computation failure. */
+    CHECK(sqlite3_exec(w->db, "ALTER TABLE validators RENAME TO validators_gone",
+                       NULL, NULL, NULL) == SQLITE_OK);
+    g_req_mode = REQ_EMPTY;
+    call_committee(w, conn, sv[0], sv[1]);
+    CHECK(g_reply_type == 'e');
+    {
+        static const char want[] = "committee status read failed";
+        int found = 0;
+        for (size_t k = 0; k + sizeof(want) - 1 <= g_payload_len; k++)
+            if (memcmp(g_payload + k, want, sizeof(want) - 1) == 0) { found = 1; break; }
+        CHECK(found);
+    }
+    CHECK(sqlite3_exec(w->db, "ALTER TABLE validators_gone RENAME TO validators",
+                       NULL, NULL, NULL) == SQLITE_OK);
+    fprintf(stderr, "[4b/6] a validator read failure is an error reply, not ACTIVE OK\n");
 
     free(res);
     free(conn->wbuf);
