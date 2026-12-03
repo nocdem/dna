@@ -331,14 +331,14 @@ try {
   assert.equal(await page.locator('#receive-address').innerText(), '0xF278cF59F82eDcf871d630F28EcC8056f25C1cdb');
   assert.equal(await page.locator('#nodus-address-status').isVisible(), false);
   // Account history (0.1.42): selecting Ethereum reads Blockscout once (txlist
-  // + one unfiltered tokentx), and the received transfer is shown with
+  // + one tokentx per listed token), and the received transfer is shown with
   // its sender and an explorer link; a second selection within 30 minutes
   // does not read again (the provider limits requests).
   await page.waitForFunction(() => /\+1\.5 ETH/.test(document.querySelector('#history').textContent));
   await openPage('wallet-activity');
   assert.match(await page.locator('#history').innerText(), /from 0x121212…121212/);
   assert.equal(await page.locator('#history a').getAttribute('href'), 'https://etherscan.io/tx/0x' + 'ab'.repeat(32));
-  assert.deepEqual(historySeen.filter(s => s.startsWith('ethereum')), ['ethereum:txlist', 'ethereum:tokentx']);
+  assert.deepEqual(historySeen.filter(s => s.startsWith('ethereum')), ['ethereum:txlist', 'ethereum:tokentx', 'ethereum:tokentx', 'ethereum:tokentx']);
   await walletView();
   await selectNetwork('bsc'); await selectNetwork('ethereum');
   assert.equal(historySeen.filter(s => s.startsWith('ethereum')).length, 2);

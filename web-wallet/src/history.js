@@ -6,7 +6,7 @@ import { bech32 } from '@scure/base';
 // Account history per network — incoming and outgoing transfers of this
 // wallet's addresses, read from the same sources the DNA Connect app uses
 // (messenger/src/api/engine/dna_engine_wallet.c dna_handle_get_transactions):
-//   ethereum  Blockscout txlist + one unfiltered tokentx, listed tokens kept (BUGS W-37, 2026-12-03)
+//   ethereum  Blockscout txlist + tokentx (messenger/blockchain/ethereum/eth_rpc.c:363-395, :650-660)
 //   tron      TronGrid /v1/accounts/<a>/transactions (+ /trc20) (messenger/blockchain/tron/trx_rpc.c:351)
 //   solana    getSignaturesForAddress + getTransaction, known signatures skipped (dna_engine_wallet.c:942-963)
 //   cellframe tx_history (messenger/blockchain/cellframe/cellframe_rpc.c:371-387), CPUNK rows only
@@ -19,7 +19,7 @@ import { bech32 } from '@scure/base';
 // does not check out is dropped. The page shows rows with textContent only.
 //
 // Requests are few because public providers limit them (operator
-// 2026-10-02): ethereum 2, tron 2, cellframe 1,
+// 2026-10-02): ethereum 1 + one per listed token, tron 2, cellframe 1,
 // solana 1 + one getTransaction per signature not seen before (paced by
 // rpc-transport.js). Ethereum HTTP 429 waits for the provider's reset within
 // the bounded read below (operator 2026-10-30); other refusals are reported.
@@ -60,7 +60,7 @@ function plainError(error) {
   return new HistoryUnavailable('History could not be read right now. Try again later.');
 }
 
-// ── Ethereum: Blockscout (native + the newest token transfers) ──────────
+// ── Ethereum: Blockscout (native + one per listed token) ────────────────
 export function parseBlockscout(native, tokens, address) {
   const self = getAddress(address).toLowerCase(), out = [];
   const listed = new Map(CHAINS.ethereum.tokens.map(t => [t.address.toLowerCase(), t]));
@@ -134,18 +134,12 @@ async function readEthereumHistory(address, options) {
   const a = getAddress(address).toLowerCase();
   const url = (action, contract = '') => `${BLOCKSCOUT}?module=account&action=${action}&address=${a}${contract ? `&contractaddress=${contract}` : ''}&startblock=0&endblock=99999999&page=1&offset=${HISTORY_LIMIT}&sort=desc`;
   // One after the other, not in parallel: one request in flight per provider.
-  // Token transfers: ONE tokentx without a contract filter, the newest
-  // HISTORY_LIMIT rows (so the answer stays far below the response bound),
-  // and parseBlockscout keeps only the wallet's listed tokens. Until
-  // 2026-12-03 one tokentx per listed contract was asked (the app's
-  // eth_rpc.c:650-660 shape); measured 2026-12-03 that filtered request got
-  // no answer within 40-60 s on every address tried, so the 15 s request
-  // timeout failed the whole Ethereum history (BUGS W-37), while the
-  // unfiltered one answered in about 1.5 s. Cost: on an address whose newest
-  // 50 token transfers are all other tokens, older listed-token rows are not
-  // shown here (the account explorer still has them).
+  // Tokens are asked per listed contract, as the app does (eth_rpc.c:650-660):
+  // an unfiltered tokentx of a busy address carries every spam token and
+  // passed the 256 KiB response bound (measured 2026-10-02).
   const native = await blockscout(url('txlist'), options);
-  const tokens = await blockscout(url('tokentx'), options);
+  const tokens = { result: [] };
+  for (const token of CHAINS.ethereum.tokens) tokens.result.push(...((await blockscout(url('tokentx', token.address), options)).result || []));
   return parseBlockscout(native, tokens, address);
 }
 // Blockscout answers "no transactions" with status "0"; core.js request()
