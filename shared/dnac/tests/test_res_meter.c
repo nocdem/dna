@@ -30,7 +30,7 @@
  * hi/lo-u64 wide-arithmetic model (no __int128, no shared helpers).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "dnac/res_meter.h"

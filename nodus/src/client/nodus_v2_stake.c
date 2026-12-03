@@ -48,7 +48,7 @@
  * files); the decoder reads both kinds. The kind-1 path is unchanged.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "client/nodus_v2_stake.h"

@@ -51,7 +51,7 @@
  *   Both preimages are 16 + 32 + 64 = 112 bytes.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef SHARED_DNAC_VALBIND_WIRE_H

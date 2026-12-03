@@ -180,7 +180,7 @@
  *          (nodus_witness_v2_bundle.c).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_WITNESS_V2_GEN_H

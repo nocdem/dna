@@ -52,7 +52,7 @@ Stages, fail-closed:
 Run:  python3 shared/dnac/tests/hf4_oracle.py
 
 Copyright (c) 2026 nocdem
-SPDX-License-Identifier: MIT
+SPDX-License-Identifier: Apache-2.0
 """
 
 import hashlib

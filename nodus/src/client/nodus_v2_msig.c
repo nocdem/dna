@@ -9,7 +9,7 @@
  * step each came from); the printing stayed in the CLI.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "client/nodus_v2_msig.h"

@@ -49,7 +49,7 @@
  *   *_publish / *_send / *_accept / *_cancel / *_add / *_sync function.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "nc_core.h"

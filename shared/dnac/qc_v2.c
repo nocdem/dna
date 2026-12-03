@@ -7,7 +7,7 @@
  * byte-identical. See qc_v2.h for the tag, preimage and wire layout.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "qc_v2.h"

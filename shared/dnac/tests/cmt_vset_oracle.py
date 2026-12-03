@@ -50,7 +50,7 @@ against the REV 3.2 golden values before emitting anything.
 Read-only: it opens nothing, writes nothing, and prints to stdout.
 
 Copyright (c) 2026 nocdem
-SPDX-License-Identifier: MIT
+SPDX-License-Identifier: Apache-2.0
 """
 
 import hashlib

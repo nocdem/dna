@@ -198,7 +198,7 @@
  * databases are in memory. Run time: the fixture builds 17 280 blocks.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "witness/nodus_witness.h"

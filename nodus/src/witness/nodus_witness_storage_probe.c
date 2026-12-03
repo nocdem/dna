@@ -11,7 +11,7 @@
  * submits to the mempool like any client would.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "witness/nodus_witness_storage_probe.h"

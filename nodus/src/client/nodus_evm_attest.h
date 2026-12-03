@@ -25,7 +25,7 @@
  * (the encoder's NODUS_EVM_ABI_MAX_ARGS = 16).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_EVM_ATTEST_H

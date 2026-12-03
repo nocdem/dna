@@ -1,7 +1,7 @@
 /* Nodus Connect core — the P1 rules' JSON dispatcher (nc_rules_json.h).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 #include "nc_rules_json.h"
 #include "nc_jsjson.h"

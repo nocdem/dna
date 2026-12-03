@@ -108,7 +108,7 @@
  * seed reservation, and distinctness of every voter_id and every pubkey.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef SHARED_DNAC_VSET_WIRE_H

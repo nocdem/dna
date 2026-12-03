@@ -27,7 +27,7 @@
  * root. The clock is read only for the child's deadline.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_NODE_PACKAGE_H

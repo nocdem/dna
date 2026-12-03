@@ -6,7 +6,7 @@
  * and pending spend tracking.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef DNAC_DB_H

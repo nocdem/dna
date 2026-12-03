@@ -12,7 +12,7 @@
  * half; p2p/transport.go / switch.go: what a host must do for them).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "witness/nodus_witness_p2p.h"

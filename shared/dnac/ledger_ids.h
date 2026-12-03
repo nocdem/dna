@@ -24,7 +24,7 @@
  * other versions. V3 activates only with the Ledger V2 devnet reset.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef SHARED_DNAC_LEDGER_IDS_H

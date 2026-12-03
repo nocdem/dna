@@ -9,7 +9,7 @@
  * draws randomness, touches a file or opens a socket.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "storage/nodus_light_hashlist.h"

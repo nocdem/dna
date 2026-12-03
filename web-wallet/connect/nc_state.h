@@ -163,7 +163,7 @@
  * MIGRATION (§2.2) = PROJECTION with the map {}.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 #ifndef NC_STATE_H
 #define NC_STATE_H

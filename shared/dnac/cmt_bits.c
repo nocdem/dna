@@ -3,7 +3,7 @@
  * @brief cometbft @v0.38.26 `libs/bits.BitArray` ported to C — see cmt_bits.h.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "dnac/cmt_bits.h"

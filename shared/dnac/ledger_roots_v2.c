@@ -7,7 +7,7 @@
  * exact tag table, preimages, and Merkle rules.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "ledger_roots_v2.h"

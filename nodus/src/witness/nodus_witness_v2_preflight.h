@@ -49,7 +49,7 @@
  * CHECK before the ingress block. Review R2 raised this drift hazard.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_WITNESS_V2_PREFLIGHT_H

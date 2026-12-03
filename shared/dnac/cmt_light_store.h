@@ -140,7 +140,7 @@
  * docs/plans/decisions/2026-09-30-cometbft-pin-v0.38.26.md.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef SHARED_DNAC_CMT_LIGHT_STORE_H

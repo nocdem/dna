@@ -9,7 +9,7 @@
  * swap in tests) must serialize with all readers out-of-band.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "dnac/trusted_state.h"

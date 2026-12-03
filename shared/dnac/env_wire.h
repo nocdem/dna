@@ -169,7 +169,7 @@
  *   - fee/resource declarations are framed and committed, never priced.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef SHARED_DNAC_ENV_WIRE_H

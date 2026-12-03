@@ -37,7 +37,7 @@
  * count). This header only bounds the shape.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef SHARED_DNAC_CHAIN_CONFIG_WIRE_H

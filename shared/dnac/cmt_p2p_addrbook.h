@@ -138,7 +138,7 @@
  * clock for the persisted timestamps (R-P2P-35).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef CMT_P2P_ADDRBOOK_H

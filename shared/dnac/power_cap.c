@@ -5,7 +5,7 @@
  *        Kurultay #14 K1, K2, K5). INERT: no consensus path calls it.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "power_cap.h"

@@ -7,7 +7,7 @@
  * integration harness (separate commit, 3-node loopback).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "nodus/nodus_chain_config.h"

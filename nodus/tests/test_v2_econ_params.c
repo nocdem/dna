@@ -52,7 +52,7 @@
  *   §4  the Faz 1 determinism twin still holds
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #define _DEFAULT_SOURCE   /* mkdtemp under -std=c11 */

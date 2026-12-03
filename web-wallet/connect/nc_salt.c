@@ -13,7 +13,7 @@
  * salt_agreement_fetch, which cannot unwrap an ML-KEM entry (design R3).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "nc_core.h"

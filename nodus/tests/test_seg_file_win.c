@@ -157,7 +157,7 @@
  *     Microsoft's documentation; a failure shows as an open failure.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef WIN32_LEAN_AND_MEAN

@@ -10,7 +10,7 @@
  *      that both libdna and libnodus now share
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "tx_wire.h"

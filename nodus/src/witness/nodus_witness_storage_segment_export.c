@@ -23,7 +23,7 @@
  * build's own (its segment file).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "witness/nodus_witness_storage_segment.h"

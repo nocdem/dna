@@ -99,7 +99,7 @@
  * (atlas-dec-b02c8de1f52854b20dbfd64f6c987b34).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef SHARED_DNAC_CMT_BITS_H

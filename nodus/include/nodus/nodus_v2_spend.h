@@ -43,7 +43,7 @@
  * wallet module (web-wallet/crypto/nodus-send-wasm.c) and nodus-cli.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_V2_SPEND_H

@@ -413,7 +413,7 @@
  * releases a bond UTXO, a genesis seat's to the Foundation multisig
  * address, so a graduate again implies CORE moved.)
  *
- * Copyright (c) 2026 nocdem — SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 nocdem — SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_WITNESS_V2_EPOCH_H

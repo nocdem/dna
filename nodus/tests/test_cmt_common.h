@@ -257,7 +257,7 @@
  * @file test_cmt_common.h
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_TESTS_TEST_CMT_COMMON_H

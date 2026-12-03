@@ -11,7 +11,7 @@
  * holds deep copies and is handed to the client (`c->attack`).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #define CMT_LIGHT_CLIENT_INTERNAL

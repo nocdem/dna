@@ -10,7 +10,7 @@
  * id against the node's own before anything is signed.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "client/nodus_consent_req.h"

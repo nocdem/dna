@@ -17,7 +17,7 @@
  * half; p2p/transport.go / switch.go: what a host must do for them).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)

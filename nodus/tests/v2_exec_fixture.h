@@ -26,7 +26,7 @@
  *   then the canonical effect-result bytes, copied VERBATIM to the
  *   engine's result buffer by v2x_exec.
  *
- * Copyright (c) 2026 nocdem — SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 nocdem — SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_TESTS_V2_EXEC_FIXTURE_H

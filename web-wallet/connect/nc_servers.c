@@ -3,7 +3,7 @@
  * list format leaves room for a second, non-validator kind — §8 NC-F2).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "nc_core.h"

@@ -6,7 +6,7 @@
  * with cli_dna_chain_impl.c so the messenger build owns its CLI surface.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef CLI_DNA_CHAIN_HELPERS_H

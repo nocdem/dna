@@ -26,7 +26,7 @@
  * buffer (empty when the refusal has no specific message).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_EVM_ABI_H

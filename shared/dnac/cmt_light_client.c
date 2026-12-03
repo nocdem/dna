@@ -15,7 +15,7 @@
  * the trusted / target block, which the caller of the step owns).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #define CMT_LIGHT_CLIENT_INTERNAL

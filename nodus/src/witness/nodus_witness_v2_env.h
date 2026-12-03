@@ -92,7 +92,7 @@
  * it does not discharge it.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_WITNESS_V2_ENV_H

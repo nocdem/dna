@@ -97,7 +97,7 @@
  *     re-derived in-test with 128-bit arithmetic); a design error shared
  *     by both would agree with itself.
  *
- * Copyright (c) 2026 nocdem — SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 nocdem — SPDX-License-Identifier: Apache-2.0
  */
 
 #include "witness/nodus_witness.h"

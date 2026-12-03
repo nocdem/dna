@@ -49,7 +49,7 @@
  * build below; rt_native.c rtn_name_owner_of / rtn_name_exec).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_V2_NAME_H

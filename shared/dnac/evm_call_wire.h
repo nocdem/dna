@@ -55,7 +55,7 @@
  * Every reject returns -1 and leaves *out zeroed / *written_out 0.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef DNA_EVM_CALL_WIRE_H

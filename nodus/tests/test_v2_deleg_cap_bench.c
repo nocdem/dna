@@ -69,7 +69,7 @@
  *  3. One machine, one run: the numbers are an order of magnitude, not a
  *     bound.
  *
- * Copyright (c) 2026 nocdem — SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 nocdem — SPDX-License-Identifier: Apache-2.0
  */
 
 #include "witness/nodus_witness.h"

@@ -9,7 +9,7 @@
  * verify_new_header_and_vals, freed before it returns.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "dnac/cmt_light_verifier.h"

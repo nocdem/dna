@@ -8,7 +8,7 @@
  * property, and the honest label on what decode does and does not check.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "env_wire.h"

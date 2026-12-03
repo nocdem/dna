@@ -30,7 +30,7 @@
  * invariant is tested directly instead.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <stdio.h>

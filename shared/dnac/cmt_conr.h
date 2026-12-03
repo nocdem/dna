@@ -343,7 +343,7 @@
  *     8c6e73fa3e5b00824a6b311b05d997c4d0e8039ec34d114421faa6c8418a85eb
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef SHARED_DNAC_CMT_CONR_H

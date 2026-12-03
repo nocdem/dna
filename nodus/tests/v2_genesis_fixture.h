@@ -70,7 +70,7 @@
  *     but every block after it runs with the equation OFF until the
  *     test disarms it again.
  *
- * Copyright (c) 2026 nocdem — SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 nocdem — SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_TESTS_V2_GENESIS_FIXTURE_H

@@ -81,7 +81,7 @@
  * nodus_tcp.h:38) and the core->witness IPC queue bound (nodus_witness_ipc.h).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #define _GNU_SOURCE

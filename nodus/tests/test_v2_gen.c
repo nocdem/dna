@@ -23,7 +23,7 @@
  * uniqueness the test does not have.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #define _DEFAULT_SOURCE   /* mkdtemp under -std=c11 */

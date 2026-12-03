@@ -15,7 +15,7 @@
  * 6. Transaction with WitnessProof is valid
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef DNAC_NODUS_H

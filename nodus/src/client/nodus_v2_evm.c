@@ -3,7 +3,7 @@
  * @brief The shared EVM envelope builder — contract: nodus_v2_evm.h.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "client/nodus_v2_evm.h"

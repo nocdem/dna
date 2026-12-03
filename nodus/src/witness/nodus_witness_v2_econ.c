@@ -45,7 +45,7 @@
  *  3. RETURN CONVENTION. The boundary's contract is 0/-2 with no verdict
  *     class.
  *
- * Copyright (c) 2026 nocdem — SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 nocdem — SPDX-License-Identifier: Apache-2.0
  */
 
 #include "witness/nodus_witness_v2_econ.h"

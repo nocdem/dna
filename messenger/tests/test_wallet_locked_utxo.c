@@ -44,7 +44,7 @@
  * worse than one that admits a gap, because the gap then goes unfilled.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <stdio.h>

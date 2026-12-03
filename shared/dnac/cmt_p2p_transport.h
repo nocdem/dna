@@ -142,7 +142,7 @@
  * here (the secret connection's nonces and Encaps coins are F1's, D4).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef CMT_P2P_TRANSPORT_H

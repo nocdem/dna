@@ -7,7 +7,7 @@
  * thread, after the COMMIT, outside any transaction.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "witness/nodus_witness_role_prune.h"

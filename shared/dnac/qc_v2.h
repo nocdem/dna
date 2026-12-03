@@ -50,7 +50,7 @@
  * weight; it does not read total_stake or self_bond from any entry.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef SHARED_DNAC_QC_V2_H

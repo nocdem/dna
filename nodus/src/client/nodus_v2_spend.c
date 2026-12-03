@@ -18,7 +18,7 @@
  * req->no_consolidation restores the CLI's original shape).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "nodus/nodus_v2_spend.h"

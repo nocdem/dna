@@ -177,7 +177,7 @@
  *   caller's (nodus-cli links the codec); only its WIDTHS are used here.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_V2_STAKE_H

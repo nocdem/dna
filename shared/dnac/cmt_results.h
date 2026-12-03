@@ -59,7 +59,7 @@
  * D-19 rev 6 (atlas-dec-d106407a31d7d16d49d51990b75c36c6).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef SHARED_DNAC_CMT_RESULTS_H

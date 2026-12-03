@@ -80,7 +80,7 @@
  *   reporter's own deadline) or any check failing = NOT OK.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_WITNESS_STORAGE_PROBE_H

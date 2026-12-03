@@ -194,7 +194,7 @@
  * p2p reads (D3). Randomness is transport-local OS randomness (D4).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_WITNESS_P2P_H

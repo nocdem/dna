@@ -145,7 +145,7 @@
  * float32 (:552, :563) — transport-local, allowed.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef CMT_P2P_MCONN_H

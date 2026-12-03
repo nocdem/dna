@@ -11,7 +11,7 @@
  * iteration. A malformed committed row is a FAULT, never "no data".
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "witness/nodus_witness_v2_storage.h"

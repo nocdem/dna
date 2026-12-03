@@ -10,7 +10,7 @@
  * (inside nodus_witness_p2p_poll on the same thread).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "witness/nodus_witness_storage_holder.h"

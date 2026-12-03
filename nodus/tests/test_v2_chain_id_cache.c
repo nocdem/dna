@@ -60,7 +60,7 @@
  *     motivated the cache is a local stack-sampling profile (capacity
  *     measurements §2c), not a live measurement.
  *
- * Copyright (c) 2026 nocdem — SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 nocdem — SPDX-License-Identifier: Apache-2.0
  */
 
 #define _DEFAULT_SOURCE 1

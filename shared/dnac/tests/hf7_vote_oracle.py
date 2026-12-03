@@ -158,7 +158,7 @@ Run:  python3 shared/dnac/tests/hf7_vote_oracle.py [--owner <128 hex>]
       (writes to stdout; the checked-in output is hf7_vote_oracle_out.txt)
 
 Copyright (c) 2026 nocdem
-SPDX-License-Identifier: MIT
+SPDX-License-Identifier: Apache-2.0
 """
 
 import argparse

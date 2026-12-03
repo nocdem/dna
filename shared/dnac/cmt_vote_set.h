@@ -128,7 +128,7 @@
  * clock POLICY (atlas-dec-4ac0423068085c100fdfa3e264ca16bc).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef SHARED_DNAC_CMT_VOTE_SET_H

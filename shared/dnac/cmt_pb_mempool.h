@@ -77,7 +77,7 @@
  * D-4 rev 3 (atlas-dec-d5ddcba654eb48d861c03a0ecd170718).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef SHARED_DNAC_CMT_PB_MEMPOOL_H

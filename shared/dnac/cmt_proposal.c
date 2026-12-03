@@ -4,7 +4,7 @@
  *        cmt_proposal.h for the contract and the taşınmadı list.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "dnac/cmt_proposal.h"

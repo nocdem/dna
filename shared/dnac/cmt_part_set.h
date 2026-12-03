@@ -82,7 +82,7 @@
  * K-1 rev 2 (atlas-dec-3ba8153088b0d60c63083028023b61be).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef SHARED_DNAC_CMT_PART_SET_H

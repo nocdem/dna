@@ -117,7 +117,7 @@
  *     the boundary itself (st_freeze) is not run here.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #define NODUS_WITNESS_INTERNAL_API 1

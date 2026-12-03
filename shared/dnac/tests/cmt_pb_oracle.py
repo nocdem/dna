@@ -67,7 +67,7 @@ signature 4627, public key 2592, address 32, chain id 32 raw bytes in the
 proto `string` field.
 
 Copyright (c) 2026 nocdem
-SPDX-License-Identifier: MIT
+SPDX-License-Identifier: Apache-2.0
 """
 
 import hashlib

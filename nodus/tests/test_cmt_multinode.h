@@ -329,7 +329,7 @@
  * @file test_cmt_multinode.h
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_TESTS_TEST_CMT_MULTINODE_H

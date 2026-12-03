@@ -6,7 +6,7 @@
  * See domain_wire.h for the exact layouts, tag table and validation rules.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "domain_wire.h"

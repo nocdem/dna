@@ -45,7 +45,7 @@
  * vector passes it) is in the node test, which runs store.js itself.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 #include "nc_state.h"
 #include "nc_jsjson.h"

@@ -15,7 +15,7 @@
  * called by the mempool reactor before the decode (cmt_memr.c).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "dnac/cmt_pb_mempool.h"

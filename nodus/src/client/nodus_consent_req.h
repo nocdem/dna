@@ -27,7 +27,7 @@
  *   - exactly five ':'-separated fields, no whitespace, nothing after.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_CONSENT_REQ_H

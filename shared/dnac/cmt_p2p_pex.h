@@ -118,7 +118,7 @@
  * enters a block, a vote or a root.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef CMT_P2P_PEX_H

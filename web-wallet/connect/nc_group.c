@@ -10,7 +10,7 @@
  * ML-DSA-87's randomized signing and the message_id (qgp_randombytes).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "nc_group.h"

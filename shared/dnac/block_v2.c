@@ -5,7 +5,7 @@
  * INACTIVE — see block_v2.h for the byte layout and BlockID preimages.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "block_v2.h"

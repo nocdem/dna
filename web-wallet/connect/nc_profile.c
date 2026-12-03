@@ -10,7 +10,7 @@
  * §1.2) — see the NC-2 report.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "nc_core.h"

@@ -67,7 +67,7 @@
  * is consensus state (p2p-port design §6 D1).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef CMT_P2P_NETADDR_H

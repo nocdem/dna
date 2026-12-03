@@ -154,7 +154,7 @@
  *   are cut off. Nothing is trusted because it is on disk.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef NODUS_WITNESS_STORAGE_SEGMENT_H

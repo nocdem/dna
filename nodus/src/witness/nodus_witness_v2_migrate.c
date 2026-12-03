@@ -15,7 +15,7 @@
  * block, never a verdict about it (the 6b'' precedent).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "witness/nodus_witness_v2_migrate.h"

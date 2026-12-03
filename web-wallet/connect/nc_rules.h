@@ -47,7 +47,7 @@
  * randomness, no global state, no network, no keys.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 #ifndef NC_RULES_H
 #define NC_RULES_H

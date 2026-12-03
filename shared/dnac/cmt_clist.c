@@ -7,7 +7,7 @@
  * describes; `elem_set_next` is the one place a `next` reference moves.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "dnac/cmt_clist.h"

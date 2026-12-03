@@ -6,7 +6,7 @@
  * integer overflow in uint64_t amount arithmetic.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef DNAC_SAFE_MATH_H

@@ -11,7 +11,7 @@
  * that ends a pass is marked at its site with the Go line.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "cmt_conr.h"

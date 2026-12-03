@@ -4,7 +4,7 @@
  *        the node consumers that decode through it (one codec).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "evm_call_wire.h"

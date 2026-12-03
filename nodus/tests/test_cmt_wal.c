@@ -61,7 +61,7 @@
  * ed299b4395ccc7f0d40e85321dcd54ba7ac9a25c997f878bb38f0b773a0d922b).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "dnac/cmt_wal.h"

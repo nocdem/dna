@@ -3,7 +3,7 @@
  * @brief DNAC Wallet internal types and functions
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef DNAC_WALLET_H

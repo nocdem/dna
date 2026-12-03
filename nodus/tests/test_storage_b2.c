@@ -262,7 +262,7 @@
  *  - "Twin" is two fixtures in one process, not a 7-machine run.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #define NODUS_WITNESS_INTERNAL_API 1

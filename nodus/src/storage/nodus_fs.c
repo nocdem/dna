@@ -94,7 +94,7 @@
  *    parent directory's ACL.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 /* 64-bit off_t on every POSIX ABI — BEFORE any include, the only place

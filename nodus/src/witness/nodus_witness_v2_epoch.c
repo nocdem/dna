@@ -7,7 +7,7 @@
  * nodus_witness_v2_epoch.h. Every source anchor cited here is a file:line
  * in THIS tree.
  *
- * Copyright (c) 2026 nocdem — SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 nocdem — SPDX-License-Identifier: Apache-2.0
  */
 
 #include "witness/nodus_witness_v2_epoch.h"

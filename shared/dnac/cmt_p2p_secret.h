@@ -168,7 +168,7 @@
  * nodus/tests/test_p2p_secret.c against the nodus constants themselves.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef CMT_P2P_SECRET_H

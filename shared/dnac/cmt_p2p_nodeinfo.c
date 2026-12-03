@@ -11,7 +11,7 @@
  * Packet codec; its scope comment names this file.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "dnac/cmt_p2p_nodeinfo.h"

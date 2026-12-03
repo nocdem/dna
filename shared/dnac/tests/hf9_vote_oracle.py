@@ -76,7 +76,7 @@ Run:  python3 -I -B shared/dnac/tests/hf9_vote_oracle.py [--owner <128 hex>]
       nodus/tests/vectors/hf9_kat_oracle.py puts in hf9_kat.json)
 
 Copyright (c) 2026 nocdem
-SPDX-License-Identifier: MIT
+SPDX-License-Identifier: Apache-2.0
 """
 
 import sys

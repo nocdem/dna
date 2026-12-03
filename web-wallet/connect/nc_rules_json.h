@@ -106,7 +106,7 @@
  * *out_json = NULL). Pure: no clock, no randomness, no session, no keys.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 #ifndef NC_RULES_JSON_H
 #define NC_RULES_JSON_H

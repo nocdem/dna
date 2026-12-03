@@ -7,7 +7,7 @@
  * is named in cmt_ps.h's substitution list rather than at each site.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "cmt_ps.h"

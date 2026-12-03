@@ -16,7 +16,7 @@
  * must not be prefixed with a module tag that means nothing to them.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "nodus_v2_gen_config.h"

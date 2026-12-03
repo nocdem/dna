@@ -62,7 +62,7 @@ here by hashlib.sha3_512 (FIPS 202) from the §8.1 text.
 Run:  python3 shared/dnac/tests/hf6_vote_oracle.py [--owner <128 hex>]
 
 Copyright (c) 2026 nocdem
-SPDX-License-Identifier: MIT
+SPDX-License-Identifier: Apache-2.0
 """
 
 import argparse

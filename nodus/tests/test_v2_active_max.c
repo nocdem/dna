@@ -38,7 +38,7 @@
  * unaffected — §1-§5 still enforce it at every write / seed / resolve
  * point, which is where the invariant actually lives.
  *
- * Copyright (c) 2026 nocdem — SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 nocdem — SPDX-License-Identifier: Apache-2.0
  */
 
 #define _DEFAULT_SOURCE   /* mkdtemp under -std=c11 */

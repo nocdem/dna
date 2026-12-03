@@ -17,7 +17,7 @@
  * store — is nodus_witness_storage_segment_export.c (Linux-only list).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "witness/nodus_witness_storage_segment.h"

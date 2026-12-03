@@ -5,7 +5,7 @@
  *        is made strictly canonical (Kurultay #40, Astra finding A1).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "client/nodus_evm_abi.h"

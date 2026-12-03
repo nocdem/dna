@@ -151,7 +151,7 @@
  *     expectation is an expectation.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #define NODUS_WITNESS_INTERNAL_API 1

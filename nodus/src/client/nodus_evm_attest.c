@@ -3,7 +3,7 @@
  * @brief The attested message and its signature (see nodus_evm_attest.h).
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "client/nodus_evm_attest.h"

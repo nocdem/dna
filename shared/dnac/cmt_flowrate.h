@@ -55,7 +55,7 @@
  * vote or any root.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef CMT_FLOWRATE_H

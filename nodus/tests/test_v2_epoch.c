@@ -53,7 +53,7 @@
  * is ENGINE-MANDATORY, not caller-declared, so an empty batch must still
  * run it.
  *
- * Copyright (c) 2026 nocdem — SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 nocdem — SPDX-License-Identifier: Apache-2.0
  */
 
 #include "witness/nodus_witness.h"

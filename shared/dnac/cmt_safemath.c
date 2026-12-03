@@ -3,7 +3,7 @@
  * @brief cometbft @v0.38.26 `libs/math/safemath.go` in C — see cmt_safemath.h.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "dnac/cmt_safemath.h"

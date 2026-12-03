@@ -11,7 +11,7 @@
  * call leaves both structures byte-identical to entry.
  *
  * Copyright (c) 2026 nocdem
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "res_meter.h"
