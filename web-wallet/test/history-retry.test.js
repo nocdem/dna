@@ -46,7 +46,7 @@ test('429 waits the reset milliseconds, counts down, and resumes only the failed
   const rows = await reading;
   assert.equal(rows.length, 1, 'native result survives a later token refusal');
   assert.equal(rows[0].amount, '1.0');
-  assert.equal(urls.length, 2 + CHAINS.ethereum.tokens.length);
+  assert.equal(urls.length, 3);   // txlist, the refused tokentx, its retry
   assert.equal(urls[1], urls[2], 'retry the same token URL');
   assert.equal(urls.filter(url => new URL(url).searchParams.get('action') === 'txlist').length, 1);
   assert.equal(statuses.at(-1), '');
@@ -108,11 +108,14 @@ test('successful token requests do not reset the whole-read retry count', async 
   t.mock.method(globalThis, 'fetch', async url => {
     calls++;
     const attempt = (perUrl.get(url) ?? 0) + 1; perUrl.set(url, attempt);
-    return attempt === 1 ? refusal('0') : ok();
+    return attempt <= 2 ? refusal('0') : ok();
   });
+  // Two requests per read (txlist, one tokentx — BUGS W-37). txlist uses two
+  // of the three retries and then succeeds; tokentx gets the last one and
+  // is refused again: with a per-request count it would have been retried.
   await assert.rejects(readHistory('ethereum', address), { message: limited });
-  assert.equal(calls, 7);
-  assert.deepEqual([...perUrl.values()], [2, 2, 2, 1]);
+  assert.equal(calls, 5);
+  assert.deepEqual([...perUrl.values()], [3, 2]);
 });
 
 test('missing or invalid resets do not invent a delay or retry; zero resets remain bounded', async t => {
@@ -158,7 +161,7 @@ test('concurrent Ethereum reads keep one Blockscout request in flight', async t 
   release.resolve();
   await Promise.all([first, second]);
   assert.equal(maximum, 1);
-  assert.equal(calls, 2 * (1 + CHAINS.ethereum.tokens.length));
+  assert.equal(calls, 2 * 2);   // two reads × (txlist + one tokentx)
 });
 
 test('another Ethereum read cannot bypass an active provider countdown', async t => {
@@ -178,7 +181,7 @@ test('another Ethereum read cannot bypass an active provider countdown', async t
   assert.equal(calls, 1);
   t.mock.timers.tick(1000);
   await Promise.all([first, second, secondStarted.promise]);
-  assert.equal(calls, 3 + 2 * CHAINS.ethereum.tokens.length);
+  assert.equal(calls, 1 + 2 + 2);   // one 429, then each read: txlist + one tokentx
 });
 
 test('429 from another history provider is not retried', async t => {

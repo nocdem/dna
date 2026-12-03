@@ -49,7 +49,8 @@ export async function historyRead(route, { ethereum = [], seen } = {}) {
   if (`${url.origin}${url.pathname}` === BLOCKSCOUT_API) {
     assert.equal(req.method(), 'GET'); assert.equal(url.searchParams.get('module'), 'account');
     const action = url.searchParams.get('action');
-    assert.ok(action === 'txlist' || (action === 'tokentx' && CHAINS.ethereum.tokens.some(t => t.address === url.searchParams.get('contractaddress'))));
+    // One txlist and one unfiltered tokentx (BUGS W-37: the contract-filtered tokentx got no answer).
+    assert.ok(action === 'txlist' || (action === 'tokentx' && !url.searchParams.has('contractaddress')));
     assert.match(url.searchParams.get('address'), /^0x[0-9a-f]{40}$/);
     seen?.push(`ethereum:${action}`);
     const rows = typeof ethereum === 'function' ? ethereum(url.searchParams.get('address')) : ethereum;
