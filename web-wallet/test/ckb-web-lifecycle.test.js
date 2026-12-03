@@ -88,7 +88,7 @@ async function tab(seedByte) {
   const withActivityLock = f => { const p = mutex.then(f); mutex = p.catch(() => {}); return p; };
   const wallet = { addresses: { ckb: address }, recoveryPhrase: fx.phrase };
   const counters = { proofCommits: 0 };
-  const c = { history: [], historyWrites: Promise.resolve(), activitySession: { id, key, vault: 'vault' }, wallet, localStorage: storage, VAULT_KEY: 'vault', ACTIVITY_KEY: 'activity', activityBlocked: false,
+  const c = { history: [], historyWrites: Promise.resolve(), activitySession: { id, key, vault: 'vault' }, wallet, localStorage: storage, VAULT_KEY: 'vault', ACTIVITY_KEY: 'activity', activityBlocked: false, ownsSession: () => true,
     submissionProofStorage: proofs, withActivityLock, parseActivity, recoverSubmissionProofs, serializeActivity, clearSubmissionProofs, terminal, refreshQuarantine: () => {}, quarantinedRows: [],
     recordActivity, createSubmissionProof, commitSubmissionProof: async (...a) => { counters.proofCommits++; return commitSubmissionProof(...a); },
     renderActivity() {}, trackActivity() {}, current: 1, revision: 1, transfer: undefined, record: undefined, submissionProof: undefined, error: undefined, Error };

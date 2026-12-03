@@ -100,7 +100,7 @@ test('origin-wide durable callback rejects another tab pending ALGO reservation'
  let writes=0;
  const session={id:'test',key:{},vault:'vault'},wallet={addresses:{algorand:address},locked:false};
  const candidate={...row,hash:'B'.repeat(52),status:'pending'};
- const context={activitySession:session,wallet,history:[candidate],historyWrites:Promise.resolve(),activityBlocked:false,VAULT_KEY:'vaultkey',ACTIVITY_KEY:'activitykey',quarantinedRows:[],
+ const context={activitySession:session,wallet,history:[candidate],historyWrites:Promise.resolve(),activityBlocked:false,ownsSession:()=>true,VAULT_KEY:'vaultkey',ACTIVITY_KEY:'activitykey',quarantinedRows:[],
   localStorage:{getItem:key=>key==='vaultkey'?'vault':'encrypted',setItem:()=>{writes++;}},
   terminal:status=>['confirmed','failed','expired','replaced','abandoned'].includes(status),
   withActivityLock:work=>work(),submissionProofStorage:{},recoverSubmissionProofs:async({rows})=>rows,clearSubmissionProofs:async()=>{},parseActivity:async()=>[{...row,status:'pending',savedStatus:'unknown'}],
