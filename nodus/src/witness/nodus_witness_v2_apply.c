@@ -1827,10 +1827,19 @@ static nodus_adapter_status_t effects_probe_only(
  *  PRE_ABSENT CREATE. Round 3: PRE_EXISTS_VHASH SETs are NOT claims —
  *  in a block each item re-reads the row after the earlier items'
  *  effects and derives its expected hash from that fresh read, so two
- *  such SETs of one row both apply. */
-static int dry_run_row_claim(const dna_effect_hdr_t *h) {
-    return h->effect_kind == DNA_EFFECT_DELETE ||
-           h->precond_tag == DNA_EFFECT_PRE_ABSENT;
+ *  such SETs of one row both apply. BUGS.md Z-15: nor is a CREATE of an
+ *  op the leg's adapter lists in `reshaping_create_ops` — the runtime
+ *  turns it into such a SET when its own read finds the row. */
+int nodus_v2_dry_run_row_claim(const dna_effect_hdr_t *h,
+                               const struct nodus_domain_adapter *ad) {
+    if (h->effect_kind == DNA_EFFECT_DELETE) return 1;
+    if (h->precond_tag != DNA_EFFECT_PRE_ABSENT) return 0;
+    if (h->effect_kind == DNA_EFFECT_CREATE && ad &&
+        ad->reshaping_create_ops) {
+        for (size_t k = 0; k < ad->n_reshaping_create_ops; k++)
+            if (ad->reshaping_create_ops[k] == h->op_id) return 0;
+    }
+    return 1;
 }
 
 /** CHECKTX-P1 — append every row-identity effect of one decoded leg
@@ -1838,10 +1847,11 @@ static int dry_run_row_claim(const dna_effect_hdr_t *h) {
  *  @return 0 / -1 alloc. */
 static int dry_run_note_rows(nodus_v2_env_dry_run_t *dry,
                              uint32_t domain_id,
+                             const nodus_domain_adapter_t *ad,
                              const dna_effect_view_t *ev) {
     size_t add = 0;
     for (uint16_t i = 0; i < ev->effect_count; i++)
-        if (dry_run_row_claim(&ev->eff[i])) add++;
+        if (nodus_v2_dry_run_row_claim(&ev->eff[i], ad)) add++;
     if (add == 0) return 0;
     nodus_v2_dry_run_row_t *grown =
         realloc(dry->rows, (dry->n_rows + add) * sizeof(*grown));
@@ -1850,7 +1860,7 @@ static int dry_run_note_rows(nodus_v2_env_dry_run_t *dry,
     for (uint16_t i = 0; i < ev->effect_count; i++) {
         const dna_effect_hdr_t *h = &ev->eff[i];
         nodus_v2_dry_run_row_t *r;
-        if (!dry_run_row_claim(h)) continue;
+        if (!nodus_v2_dry_run_row_claim(h, ad)) continue;
         if (h->key_len > DNA_EFFECT_MAX_KEY_LEN) return -1;  /* codec cap */
         r = &dry->rows[dry->n_rows++];
         memset(r, 0, sizeof(*r));
@@ -2739,7 +2749,8 @@ done:
  * unchanged EXCEPT the adapter application, which is replaced by
  * `effects_probe_only` (validate → probe → the ONE precondition table,
  * no mutate), and every row-identity effect of the decoded result
- * (every DELETE and every PRE_ABSENT CREATE — `dry_run_row_claim`) is
+ * (every DELETE and every PRE_ABSENT CREATE that is not a reshaping one
+ * — `nodus_v2_dry_run_row_claim`) is
  * recorded into `dry->rows`. The apply path's behaviour is byte-identical:
  * with `dry == NULL` the only new code is the branch that selects it.
  * Nodus EVM activation: an ABI-2 leg in the dry run runs probe-only (its
@@ -3131,7 +3142,8 @@ static int exec_one_env(nodus_witness_t *w, const nodus_v2_block_t *blk,
         if (dry) {
             /* CHECKTX-P1 dry run: the same decision, no mutation; the
              * row-identity rows are the mempool's conflict keys. */
-            if (dry_run_note_rows(dry, d->domain_id, &ev) != 0) {
+            if (dry_run_note_rows(dry, d->domain_id, rt->adapter,
+                                  &ev) != 0) {
                 V2AP_ENV_FAULT("env %u leg %u domain %u: allocation of the "
                                "dry run's row list failed",
                                (unsigned)env_index, (unsigned)l,

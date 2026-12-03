@@ -4905,14 +4905,19 @@ inputs exist, are unspent and are the sender's at admission.
    an envelope its `intent_id` and every ROW-IDENTITY row its dry-run
    effects claim (domain, adapter op, key — read generically from the
    decoded effect list, never from SPEND-specific parsing). EXACTLY two
-   classes are keyed, each a true conflict with ONE known exception
-   (below): every DELETE (once an earlier
+   classes are keyed, each a true conflict: every DELETE (once an earlier
    item in the block deleted the row, a later item's mediated read of it
    — taken inside the block transaction after the earlier item's
    effects, `exec_one_env`: read_one :1098-1099, exec :1149,
    effects_apply :1245 in nodus_witness_v2_apply.c — finds it absent)
    and every `PRE_ABSENT` CREATE (once created, the key is present for
-   the later item's precondition). SETs are NOT keyed, whatever their
+   the later item's precondition) — except a CREATE of an op its adapter
+   lists in `reshaping_create_ops` (`nodus_witness_v2_adapter.h`): the
+   generation-4 DELEGATE's delegation row (op 14), which the runtime
+   turns into a top-up SET when its own read finds the row, so a second
+   first-time DELEGATE of the same delegator and validator applies in
+   the block as a top-up and is admitted (BUGS.md Z-15, 2026-12-03;
+   rule `nodus_v2_dry_run_row_claim`, node-local, no block rule moves). SETs are NOT keyed, whatever their
    precondition: a `PRE_EXISTS_VHASH` SET derives its expected hash from
    its OWN read (`rtn_row_set_eff`, nodus_witness_rt_native.c:2904-2905),
    which sees the earlier items' writes, so two such SETs of one row both

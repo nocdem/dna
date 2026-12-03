@@ -1306,13 +1306,16 @@ typedef struct {
  *     cannot apply: a true conflict;
  *   - every PRE_ABSENT CREATE: once an earlier item created the key, it
  *     is PRESENT for the later item's precondition check — a true
- *     conflict for an op whose CREATE has no other shape. ONE known
- *     exception, still open (no decision record accepts it): a DELEGATE picks its shape
- *     from its own read (nodus_witness_rt_native.c `rtn_delegate_exec`,
- *     `topup = dr->present`), so a second first-time DELEGATE from the
- *     same delegator to the same validator would apply in the block as
- *     a top-up; keying its CREATE refuses it at CheckTx (false conflict,
- *     node-local, only that delegator is affected).
+ *     conflict for an op whose CREATE has no other shape. NOT reported:
+ *     a CREATE of an op its adapter lists in `reshaping_create_ops`
+ *     (nodus_witness_v2_adapter.h) — the runtime picks that shape from
+ *     its own read and turns it into a top-up SET when the row is
+ *     present (the generation-4 DELEGATE, nodus_witness_rt_native.c
+ *     `rtn_delegate2_exec`, `topup = dr->present`), so a second
+ *     first-time DELEGATE from the same delegator to the same validator
+ *     applies in the block as a top-up. Keying it was a false conflict
+ *     that refused the second one at CheckTx (BUGS.md Z-15, operator
+ *     2026-12-03 "Düzelt").
  *
  *  NOT reported: SETs of any precondition. A PRE_EXISTS_VHASH SET's
  *  expected hash is computed by the runtime from ITS OWN mediated read
@@ -1416,6 +1419,15 @@ int nodus_witness_v2_env_dry_run_ex(nodus_witness_t *w, const uint8_t *bytes,
 /** Free what nodus_witness_v2_env_dry_run allocated inside `out`
  *  (not `out` itself). NULL-safe. */
 void nodus_witness_v2_env_dry_run_free(nodus_v2_env_dry_run_t *out);
+
+struct nodus_domain_adapter;
+/** CHECKTX-P1 — is this effect, of a leg run by adapter `ad`, a
+ *  ROW-IDENTITY claim (the `nodus_v2_dry_run_row_t` rule above)? A DELETE
+ *  (any precondition), or a PRE_ABSENT CREATE whose op `ad` does not list
+ *  in `reshaping_create_ops`. Pure; `ad` may be NULL (no op exempt).
+ *  @return 1 claim / 0 not. */
+int nodus_v2_dry_run_row_claim(const dna_effect_hdr_t *h,
+                               const struct nodus_domain_adapter *ad);
 
 /**
  * THE HF-1 GAS-PRICE RULE, in its two halves (HF-3, design docs/plans/

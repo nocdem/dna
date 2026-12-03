@@ -9680,13 +9680,25 @@ static const nodus_adapter_op_t RTN_SYS_OPS[15] = {
       RTN_KEYRES_REC_LEN, RTN_KEYRES_REC_LEN }
 };
 
+/* CheckTx only (nodus_v2_dry_run_row_claim): the generation-4 DELEGATE
+ * CREATEs its op-14 row behind ABSENT only when its own read finds the row
+ * absent, and writes a top-up SET when present (rtn_delegate2_exec) — so
+ * its CREATE is no mempool conflict (BUGS.md Z-15). No other op CREATEs an
+ * op-14 row. The generations 1-3 delegation op (5) is not listed: its
+ * CheckTx behaviour under those generations stays as it was. */
+static const uint32_t RTN_SYS_RESHAPING_CREATE_OPS[1] = {
+    RTN_SYS_OP_DELEG2
+};
+
 const nodus_domain_adapter_t NODUS_RT_SYSTEM_ADAPTER = {
     .adapter_version = NODUS_DOMAIN_ADAPTER_V1,
     .ops = RTN_SYS_OPS,
     .n_ops = sizeof(RTN_SYS_OPS) / sizeof(RTN_SYS_OPS[0]),
     .probe = rtn_sys_probe,
     .mutate = rtn_sys_mutate,
-    .read = rtn_sys_read
+    .read = rtn_sys_read,
+    .reshaping_create_ops = RTN_SYS_RESHAPING_CREATE_OPS,
+    .n_reshaping_create_ops = 1
 };
 
 /* ══════════════════════════════════════════════════════════════════════

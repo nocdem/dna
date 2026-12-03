@@ -79,6 +79,13 @@
  *      the "every signer is a key" bit set; the same plus a foreign signer
  *      → still satisfied (CORE's fact unchanged) but the bit CLEAR; two
  *      descriptors each get their own bit.
+ *   A7 BUGS.md Z-15, the CheckTx row-claim rule (nodus_v2_dry_run_row_claim)
+ *      over the real SYSTEM adapter: the DELEGATE's op-14 CREATE is not a
+ *      claim (a second first-time DELEGATE of the same pair is a top-up in
+ *      the block), the drain's op-14 DELETE and an op-13 CREATE still are,
+ *      and with no adapter the op-14 CREATE is a claim. Hook level only:
+ *      CheckTx's pending conflict set itself (nodus_witness_cmt_app.c
+ *      app_check_envelope) is not driven here.
  *  B. ENGINE (one seeded chain, EVM-enabled build, HF-2 on from 1, param 9
  *     at 2, param 14 at 3, param 18 — the generation-4 vote (D4) — at
  *     6, every block through the cometbft host):
@@ -781,6 +788,16 @@ static int t_hooks(void) {
               ev.eff[1].precond_tag == DNA_EFFECT_PRE_EXISTS_VHASH &&
               ev.eff[1].value_len == V2_REC_LEN,
               "CREATE op 14 + SET op 13 — the new ops only");
+        /* BUGS.md Z-15: the CheckTx row-claim rule does not key this
+         * CREATE (a second first-time DELEGATE of the same pair is a
+         * top-up in the block), nor the VAL2 SET; without the adapter
+         * (no op exempt) the same CREATE is a claim. */
+        CHECK(nodus_v2_dry_run_row_claim(&ev.eff[0],
+                                         &NODUS_RT_SYSTEM_ADAPTER) == 0 &&
+              nodus_v2_dry_run_row_claim(&ev.eff[1],
+                                         &NODUS_RT_SYSTEM_ADAPTER) == 0 &&
+              nodus_v2_dry_run_row_claim(&ev.eff[0], NULL) == 1,
+              "Z-15: the DELEGATE's op-14 CREATE is no CheckTx row claim");
         CHECK(memcmp(ev_key(&ev, 0), g_k[KD].fp, 64) == 0 &&
               memcmp(ev_key(&ev, 0) + 64, vid, 64) == 0 &&
               memcmp(ev_val(&ev, 0), ev_key(&ev, 0), 128) == 0 &&
@@ -871,6 +888,21 @@ static int t_hooks(void) {
               ev.eff[1].effect_kind == DNA_EFFECT_DELETE &&
               ev.eff[1].op_id == OP_DELEG2,
               "drain: SET 13, DELETE 14");
+        CHECK(nodus_v2_dry_run_row_claim(&ev.eff[1],
+                                         &NODUS_RT_SYSTEM_ADAPTER) == 1,
+              "Z-15: the drain's op-14 DELETE stays a CheckTx row claim");
+        {
+            /* only op 14 is exempt: a PRE_ABSENT CREATE of op 13 (the
+             * generation-4 STAKE's validator row) stays a claim */
+            dna_effect_hdr_t hv;
+            memset(&hv, 0, sizeof(hv));
+            hv.op_id = OP_VAL2;
+            hv.effect_kind = DNA_EFFECT_CREATE;
+            hv.precond_tag = DNA_EFFECT_PRE_ABSENT;
+            CHECK(nodus_v2_dry_run_row_claim(&hv,
+                                             &NODUS_RT_SYSTEM_ADAPTER) == 1,
+                  "Z-15: an op-13 CREATE stays a CheckTx row claim");
+        }
         av_k1(KO);
         CHECK(sys_exec(s4, &e, 2, NULL) == -1,
               "the validator's owner is not the delegator");

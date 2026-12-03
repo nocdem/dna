@@ -292,6 +292,17 @@ typedef struct nodus_domain_adapter {
                                      * no mediated reads: a read request
                                      * against it fails closed
                                      * (ERR_NO_ADAPTER), never "absent".    */
+    /* OPTIONAL, node-local: read ONLY by the CheckTx dry run's row-claim
+     * rule (nodus_v2_dry_run_row_claim), never by validate / probe /
+     * mutate or anything that decides a block. The ops whose PRE_ABSENT
+     * CREATE the runtime chooses from its OWN mediated read of that row
+     * and replaces by a SET of the same row when the read finds it
+     * present (the generation-4 DELEGATE top-up). In a block a later item
+     * re-reads the row after the earlier items' effects and takes the SET
+     * shape, so such a CREATE is not a mempool conflict. NULL / 0 = none.
+     * Ascending is not required (a handful of ids, scanned linearly). */
+    const uint32_t *reshaping_create_ops;
+    size_t          n_reshaping_create_ops;
 } nodus_domain_adapter_t;
 
 /**
