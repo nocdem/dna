@@ -341,7 +341,7 @@ try {
   assert.deepEqual(historySeen.filter(s => s.startsWith('ethereum')), ['ethereum:txlist', 'ethereum:tokentx', 'ethereum:tokentx', 'ethereum:tokentx']);
   await walletView();
   await selectNetwork('bsc'); await selectNetwork('ethereum');
-  assert.equal(historySeen.filter(s => s.startsWith('ethereum')).length, 2);
+  assert.equal(historySeen.filter(s => s.startsWith('ethereum')).length, 4);
   await openPage('wallet-activity');
   assert.match(await page.locator('#history-status').innerText(), /As reported by Blockscout/);
   await page.locator('#history-refresh').click();
