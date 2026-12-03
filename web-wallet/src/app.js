@@ -232,10 +232,13 @@ let sessionRelease, sessionRequest, sessionClaims = 0, sessionConflictFlow, sess
 // its own. A write the old tab started before the takeover finishes before
 // the new mark is written (the lock orders them); one it reaches after the
 // takeover finds another tab's mark and writes nothing.
-// The mark is stored only beside a SAVED wallet (an unsaved wallet writes
-// nothing to the device, decision 2026-10-02-device-cache-only-when-saved):
-// with no saved wallet there is no Activity write to fence, and saving one
-// stores this tab's mark with it (saveVault).
+// The mark is stored only when this browser holds a saved wallet: with no
+// saved wallet there is no Activity to fence and nothing is written
+// (decision 2026-10-02-device-cache-only-when-saved), and saving one stores
+// this tab's mark with it (saveVault). When a saved wallet exists, a tab
+// that opens a wallet from its recovery words writes the mark too — a random
+// token, no wallet data — because that is what fences a tab that had the
+// saved wallet unlocked.
 const SESSION_OWNER_KEY = 'nodus.wallet.session-owner';
 let sessionOwner;
 function markSessionOwner() {
@@ -249,16 +252,20 @@ function requestSession({ steal = false } = {}) {
   if (sessionRequest && !steal) return sessionRequest;
   if (!navigator.locks) return Promise.reject(new Error('This browser cannot keep the wallet open in only one tab. Use a browser with Web Locks support.'));
   const request = sessionEnded.then(() => new Promise((granted, failed) => {
-    let mine;
+    let mine, lost = false;
     // steal cannot be combined with ifAvailable.
     sessionEnded = navigator.locks.request('nodus.wallet.session', steal ? { steal: true } : { ifAvailable: true }, held => {
       if (!held) { granted(undefined); return undefined; }
       return new Promise(release => {
-        mine = sessionRelease = release;
-        // The wallet opens only after this tab's owner mark is written.
-        markSessionOwner().then(() => granted(release), error => { if (sessionRelease === mine) sessionRelease = undefined; release(); failed(error); });
+        mine = release;
+        // The hold is published (sessionRelease) and handed to the caller only
+        // after this tab's owner mark is written: a concurrent open that finds
+        // sessionRelease set therefore never runs ahead of the mark. A hold
+        // stolen while the mark was being written is never published.
+        markSessionOwner().then(() => { if (lost) { release(); return; } sessionRelease = release; granted(release); }, error => { release(); failed(error); });
       });
     }).then(() => {}, error => {
+      lost = true;
       failed(error); // no-op once granted
       // A hold this tab still has can only end in a rejection when another tab stole it.
       if (mine && sessionRelease === mine) { sessionRelease = undefined; lock(); message('Wallet was opened in another tab. This tab was locked.'); }

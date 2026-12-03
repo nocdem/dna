@@ -374,7 +374,7 @@ export function mountReferenceWallet({ document, window, root, status, ui, run, 
         const hash = value.chain === 'nodus' ? await ui.confirmNodusSend(value.id)
           : isSolanaTron(value.chain) ? await ui.confirmSolanaTronSend(value.chain, value.id) : await ui.confirmEvmSend(value.id);
         message(`Transaction submitted; confirmation is pending. Transaction ID ${hash}.`);
-        if (value.chain === 'nodus' && NOTICE_NAMES[value.kind]) { notice.show(NOTICE_NAMES[value.kind], { hash, status: 'pending' }); noticeFollow.start(); }
+        if (value.chain === 'nodus' && NOTICE_NAMES[value.kind] && !disposed) { notice.show(NOTICE_NAMES[value.kind], { hash, status: 'pending' }); noticeFollow.start(); }
         if (!value.kind) { book.offer(value.chain, value.to, value.named?.name || value.recipientName); $('recipient').value = $('amount').value = ''; }
         if (['delegate', 'undelegate', 'stake'].includes(value.kind)) earn.sent();
         if (value.kind === 'name') names.sent();
