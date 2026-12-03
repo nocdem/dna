@@ -41,9 +41,9 @@
  * as either delegator_hash or validator_hash in the delegations table.
  * Pure function — wraps nodus_merkle_leaf_key with the delegation tag.
  */
-static void delegation_row_hash(const uint8_t *pubkey,
-                                uint8_t out_hash[NODUS_DELEGATION_HASH_LEN]) {
-    nodus_merkle_leaf_key(NODUS_TREE_TAG_DELEGATION,
+static int delegation_row_hash(const uint8_t *pubkey,
+                               uint8_t out_hash[NODUS_DELEGATION_HASH_LEN]) {
+    return nodus_merkle_leaf_key(NODUS_TREE_TAG_DELEGATION,
                           pubkey, NODUS_DELEGATION_PUBKEY_LEN, out_hash);
 }
 
@@ -55,8 +55,8 @@ int nodus_delegation_insert(nodus_witness_t *w,
 
     uint8_t delegator_hash[NODUS_DELEGATION_HASH_LEN];
     uint8_t validator_hash[NODUS_DELEGATION_HASH_LEN];
-    delegation_row_hash(d->delegator_pubkey, delegator_hash);
-    delegation_row_hash(d->validator_pubkey, validator_hash);
+    if (delegation_row_hash(d->delegator_pubkey, delegator_hash) != 0) return -1;
+    if (delegation_row_hash(d->validator_pubkey, validator_hash) != 0) return -1;
 
     sqlite3_stmt *stmt = NULL;
     const char *sql =
@@ -134,8 +134,8 @@ int nodus_delegation_get(nodus_witness_t *w,
 
     uint8_t delegator_hash[NODUS_DELEGATION_HASH_LEN];
     uint8_t validator_hash[NODUS_DELEGATION_HASH_LEN];
-    delegation_row_hash(delegator_pubkey, delegator_hash);
-    delegation_row_hash(validator_pubkey, validator_hash);
+    if (delegation_row_hash(delegator_pubkey, delegator_hash) != 0) return -1;
+    if (delegation_row_hash(validator_pubkey, validator_hash) != 0) return -1;
 
     sqlite3_stmt *stmt = NULL;
     const char *sql =
@@ -182,8 +182,8 @@ int nodus_delegation_delete(nodus_witness_t *w,
 
     uint8_t delegator_hash[NODUS_DELEGATION_HASH_LEN];
     uint8_t validator_hash[NODUS_DELEGATION_HASH_LEN];
-    delegation_row_hash(delegator_pubkey, delegator_hash);
-    delegation_row_hash(validator_pubkey, validator_hash);
+    if (delegation_row_hash(delegator_pubkey, delegator_hash) != 0) return -1;
+    if (delegation_row_hash(validator_pubkey, validator_hash) != 0) return -1;
 
     sqlite3_stmt *stmt = NULL;
     const char *sql =
@@ -222,7 +222,7 @@ int nodus_delegation_count_by_delegator(nodus_witness_t *w,
     if (!w || !w->db || !delegator_pubkey || !count_out) return -1;
 
     uint8_t delegator_hash[NODUS_DELEGATION_HASH_LEN];
-    delegation_row_hash(delegator_pubkey, delegator_hash);
+    if (delegation_row_hash(delegator_pubkey, delegator_hash) != 0) return -1;
 
     sqlite3_stmt *stmt = NULL;
     const char *sql =
@@ -262,7 +262,7 @@ int nodus_delegation_count_by_validator(nodus_witness_t *w,
     if (!w || !w->db || !validator_pubkey || !count_out) return -1;
 
     uint8_t validator_hash[NODUS_DELEGATION_HASH_LEN];
-    delegation_row_hash(validator_pubkey, validator_hash);
+    if (delegation_row_hash(validator_pubkey, validator_hash) != 0) return -1;
 
     sqlite3_stmt *stmt = NULL;
     const char *sql =
@@ -411,7 +411,7 @@ int nodus_delegation_list_by_delegator(nodus_witness_t *w,
                                         int *count_out) {
     if (!delegator_pubkey) return -1;
     uint8_t h[NODUS_DELEGATION_HASH_LEN];
-    delegation_row_hash(delegator_pubkey, h);
+    if (delegation_row_hash(delegator_pubkey, h) != 0) return -1;
     /* Filtered on the DELEGATOR, so validator_pubkey is the column that
      * varies across the result set and is therefore the total order. */
     return delegation_list_by_hash(w, "delegator_hash", "validator_pubkey",

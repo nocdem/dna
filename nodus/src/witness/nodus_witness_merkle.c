@@ -155,8 +155,10 @@ int nodus_witness_merkle_leaf_hash(const uint8_t *nullifier,
     /* Owner fingerprint is a null-terminated 128-char hex string. Hash
      * exactly 128 bytes so length is implicit in the preimage format.
      * Shorter owners are padded-hashed as stored (strncpy to 128). */
+    /* BUGS.md Z-17: an owner longer than the 128-byte field is refused,
+     * never cut short (a malformed row is not a value). */
     size_t owner_len = strlen(owner);
-    if (owner_len > 128) owner_len = 128;
+    if (owner_len > 128) return -1;
 
     uint8_t owner_buf[128];
     memset(owner_buf, 0, sizeof(owner_buf));
@@ -412,25 +414,30 @@ static void merkle_tag_hash_zero_on_fail(uint8_t out[64]) {
     memset(out, 0, 64);
 }
 
-void nodus_merkle_leaf_key(uint8_t tree_tag,
-                           const uint8_t *raw_key, size_t raw_len,
-                           uint8_t out_key[64]) {
-    if (!out_key) return;
+/* Returns 0 / -1 (BUGS.md Z-17: a digest failure is never a value — the
+ * zero-fill stays only so a dropped code still sees fixed bytes; every
+ * caller propagates the -1). */
+int nodus_merkle_leaf_key(uint8_t tree_tag,
+                          const uint8_t *raw_key, size_t raw_len,
+                          uint8_t out_key[64]) {
+    if (!out_key) return -1;
     EVP_MD_CTX *md = NULL;
     if (sha3_512_init(&md) != 0) {
         merkle_tag_hash_zero_on_fail(out_key);
-        return;
+        return -1;
     }
     if (EVP_DigestUpdate(md, &tree_tag, 1) != 1 ||
         (raw_len > 0 && raw_key != NULL &&
          EVP_DigestUpdate(md, raw_key, raw_len) != 1)) {
         EVP_MD_CTX_free(md);
         merkle_tag_hash_zero_on_fail(out_key);
-        return;
+        return -1;
     }
     if (sha3_512_final(md, out_key) != 0) {
         merkle_tag_hash_zero_on_fail(out_key);
+        return -1;
     }
+    return 0;
 }
 
 /* Returns 0 / -1 (2026-07-31). The zero-fill on failure is kept so a

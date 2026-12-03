@@ -34,9 +34,9 @@
 /* ── Helpers ────────────────────────────────────────────────────────── */
 
 /* Compute the 64-byte validator-tree leaf key for a given pubkey. */
-static void compute_pubkey_hash(const uint8_t *pubkey, uint8_t out[64]) {
-    nodus_merkle_leaf_key(NODUS_TREE_TAG_VALIDATOR, pubkey,
-                          DNAC_PUBKEY_SIZE, out);
+static int compute_pubkey_hash(const uint8_t *pubkey, uint8_t out[64]) {
+    return nodus_merkle_leaf_key(NODUS_TREE_TAG_VALIDATOR, pubkey,
+                                 DNAC_PUBKEY_SIZE, out);
 }
 
 /* Bind the 13 columns of the INSERT/UPDATE statement starting at
@@ -156,7 +156,7 @@ int nodus_validator_insert(nodus_witness_t *w,
     if (!w || !w->db || !v) return -1;
 
     uint8_t pubkey_hash[64];
-    compute_pubkey_hash(v->pubkey, pubkey_hash);
+    if (compute_pubkey_hash(v->pubkey, pubkey_hash) != 0) return -1;
 
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(w->db,
@@ -201,7 +201,7 @@ int nodus_validator_get(nodus_witness_t *w,
     if (!w || !w->db || !pubkey || !out) return -1;
 
     uint8_t pubkey_hash[64];
-    compute_pubkey_hash(pubkey, pubkey_hash);
+    if (compute_pubkey_hash(pubkey, pubkey_hash) != 0) return -1;
 
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(w->db,
@@ -246,7 +246,7 @@ int nodus_validator_update(nodus_witness_t *w,
     if (!w || !w->db || !v) return -1;
 
     uint8_t pubkey_hash[64];
-    compute_pubkey_hash(v->pubkey, pubkey_hash);
+    if (compute_pubkey_hash(v->pubkey, pubkey_hash) != 0) return -1;
 
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(w->db,

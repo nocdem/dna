@@ -138,11 +138,12 @@ int nodus_witness_merkle_tx_root(const uint8_t *tx_hashes, size_t n, uint8_t out
  * @param tree_tag  One of NODUS_TREE_TAG_{UTXO,VALIDATOR,DELEGATION,REWARD}
  * @param raw_key   Raw key bytes (e.g., validator pubkey, delegator fp)
  * @param raw_len   Length of raw_key in bytes (may be 0)
- * @param out_key   [out] 64-byte keyed hash
+ * @param out_key   [out] 64-byte keyed hash (zeroed on failure)
+ * @return 0, or -1 on a digest failure — never a value (BUGS.md Z-17)
  */
-void nodus_merkle_leaf_key(uint8_t tree_tag,
-                           const uint8_t *raw_key, size_t raw_len,
-                           uint8_t out_key[64]);
+int nodus_merkle_leaf_key(uint8_t tree_tag,
+                          const uint8_t *raw_key, size_t raw_len,
+                          uint8_t out_key[64]);
 
 /**
  * Produce the canonical "empty tree" root for a given subtree.

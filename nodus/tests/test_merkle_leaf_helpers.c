@@ -6,6 +6,10 @@
  * Uses explicit CHECK_BYTES (no assert()) for NDEBUG safety — nodus
  * tests must survive Release builds.
  *
+ * Also (BUGS.md Z-17): the leaf-key helper and the UTXO leaf hash return
+ * -1 instead of a value on a refusal (missing output, owner over 128
+ * characters). Compile flags: none. Leaves nothing behind.
+ *
  * KAT provenance: all expected outputs were computed with Python
  * hashlib.sha3_512(...) at development time. See the comment above
  * each `want_*` array for the exact preimage.
@@ -155,6 +159,36 @@ int main(void) {
     if (memcmp(out, want_empty_validator, 64) == 0) {
         fprintf(stderr, "test_merkle_leaf_helpers: FAIL - leaf_key(tag, NULL, 0) collides with empty_root\n");
         return 1;
+    }
+
+    /* ---- 5. BUGS.md Z-17 — the helpers report failure, never a value:
+     * leaf_key returns 0 on success and -1 for a missing output; the UTXO
+     * leaf hash takes a 128-character owner and refuses a 129-character one
+     * (it used to cut it to 128 and hash on). The digest-failure branch
+     * itself is not injected here (no OpenSSL fault hook); its return code
+     * is the same -1 this test pins for the reachable refusals. */
+    if (nodus_merkle_leaf_key(NODUS_TREE_TAG_VALIDATOR, pubkey_bytes, sizeof(pubkey_bytes), a) != 0) {
+        fprintf(stderr, "test_merkle_leaf_helpers: FAIL - leaf_key success did not return 0\n");
+        return 1;
+    }
+    if (nodus_merkle_leaf_key(NODUS_TREE_TAG_VALIDATOR, pubkey_bytes, sizeof(pubkey_bytes), NULL) != -1) {
+        fprintf(stderr, "test_merkle_leaf_helpers: FAIL - leaf_key NULL output did not return -1\n");
+        return 1;
+    }
+    {
+        uint8_t nul[64], tok[64], txh[64], leaf[64];
+        memset(nul, 1, sizeof nul); memset(tok, 0, sizeof tok); memset(txh, 2, sizeof txh);
+        char owner[130];
+        memset(owner, 'a', 128); owner[128] = '\0';
+        if (nodus_witness_merkle_leaf_hash(nul, owner, 5, tok, txh, 0, leaf, 0) != 0) {
+            fprintf(stderr, "test_merkle_leaf_helpers: FAIL - 128-char owner refused\n");
+            return 1;
+        }
+        owner[128] = 'a'; owner[129] = '\0';
+        if (nodus_witness_merkle_leaf_hash(nul, owner, 5, tok, txh, 0, leaf, 0) != -1) {
+            fprintf(stderr, "test_merkle_leaf_helpers: FAIL - 129-char owner was not refused\n");
+            return 1;
+        }
     }
 
     printf("test_merkle_leaf_helpers: PASS\n");

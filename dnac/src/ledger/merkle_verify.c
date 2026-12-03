@@ -123,9 +123,10 @@ int dnac_utxo_compute_leaf_hash(const uint8_t *nullifier,
     if (!nullifier || !owner || !token_id || !tx_hash || !out) return -1;
 
     /* Owner is a NUL-terminated 128-char hex fingerprint. Server hashes
-     * exactly 128 bytes with zero-padding — match that exactly. */
+     * exactly 128 bytes with zero-padding — match that exactly; an owner
+     * longer than the field is refused on both sides (BUGS.md Z-17). */
     size_t owner_len = strlen(owner);
-    if (owner_len > 128) owner_len = 128;
+    if (owner_len > 128) return -1;
 
     uint8_t owner_buf[128];
     memset(owner_buf, 0, sizeof(owner_buf));
