@@ -24,6 +24,13 @@
  *     under the empty context, a different context, or over a changed
  *     message; signing a message over 65536 bytes is refused and leaves the
  *     signature buffer zeroed.
+ *  4. the chain id `evm attest` signs under when a node was asked
+ *     (nodus_evm_attest_pick_chain, BUGS.md C-15): without --chain-id the
+ *     node's answer must equal the connection's chain id or nothing is
+ *     signed (MISMATCH), a node naming none refuses (NODE_SILENT), and the
+ *     id signed is the connection's — never the node's bytes; with
+ *     --chain-id that id is signed, and a different or missing node answer
+ *     only warns. The output buffer is not written on a refusal.
  *
  * ── REQUIRES ────────────────────────────────────────────────────────────
  * The EVM build. The fixture path is compiled in by CMake
@@ -408,6 +415,36 @@ static void test_sign_refusals(void) {
     PASS();
 }
 
+static void test_pick_chain(void) {
+    printf("  pick_chain (C-15)... ");
+    uint8_t sess[32], other[32], expl[32], out[32];
+    memset(sess, 0xa4, 32); memset(other, 0x5b, 32); memset(expl, 0x11, 32);
+    /* node agrees with the connection: the connection's id is signed */
+    memset(out, 0, 32);
+    uint8_t same[32]; memcpy(same, sess, 32);
+    if (nodus_evm_attest_pick_chain(NULL, sess, 1, same, out) != NODUS_EVM_ATTEST_CHAIN_OK ||
+        memcmp(out, sess, 32) != 0) { FAIL("agreeing node not accepted"); return; }
+    /* node names another chain: refused, out untouched */
+    memset(out, 0xee, 32);
+    if (nodus_evm_attest_pick_chain(NULL, sess, 1, other, out) != NODUS_EVM_ATTEST_CHAIN_MISMATCH) {
+        FAIL("a node naming another chain was not refused"); return; }
+    for (int i = 0; i < 32; i++) if (out[i] != 0xee) { FAIL("out written on MISMATCH"); return; }
+    /* node names none: refused */
+    if (nodus_evm_attest_pick_chain(NULL, sess, 0, other, out) != NODUS_EVM_ATTEST_CHAIN_NODE_SILENT) {
+        FAIL("a silent node was not refused"); return; }
+    for (int i = 0; i < 32; i++) if (out[i] != 0xee) { FAIL("out written on NODE_SILENT"); return; }
+    /* explicit id: signed as given; agreement = OK, otherwise a warning */
+    if (nodus_evm_attest_pick_chain(expl, sess, 1, expl, out) != NODUS_EVM_ATTEST_CHAIN_OK ||
+        memcmp(out, expl, 32) != 0) { FAIL("explicit id with an agreeing node"); return; }
+    memset(out, 0, 32);
+    if (nodus_evm_attest_pick_chain(expl, sess, 1, other, out) != NODUS_EVM_ATTEST_CHAIN_OK_WARN ||
+        memcmp(out, expl, 32) != 0) { FAIL("explicit id with a differing node"); return; }
+    memset(out, 0, 32);
+    if (nodus_evm_attest_pick_chain(expl, sess, 0, other, out) != NODUS_EVM_ATTEST_CHAIN_OK_WARN ||
+        memcmp(out, expl, 32) != 0) { FAIL("explicit id with a silent node"); return; }
+    PASS();
+}
+
 int main(void) {
     printf("test_evm_attest\n");
     test_fixture();
@@ -418,6 +455,7 @@ int main(void) {
     test_message_bound();
     test_signature();
     test_sign_refusals();
+    test_pick_chain();
     fx_free();
     printf("\n%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

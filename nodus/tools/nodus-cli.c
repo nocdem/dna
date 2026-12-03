@@ -11967,7 +11967,9 @@ static int evm_argv_has(int argc, char **argv, int from, const char *flag) {
  * §1.3, §1.6) with the --keys identity under the FIPS 204 context
  * "nodus.evm.attest.v1" and prints it for `evm send … <pubkey> <signature>`
  * by anyone. Offline when --chain-id is given and no node is; otherwise the
- * chain id is the node's (nodus_client_dnac_chain_id32). With both, the
+ * chain id is the one the node connection was opened for (built-in, or the
+ * global --chain-id), and the node's own answer (nodus_client_dnac_chain_id32)
+ * must equal it or nothing is signed (BUGS.md C-15). With both, the
  * explicit id is used and a mismatch with the node's is reported. Never
  * submits anything. The loaded secret keys are cleared on every exit. */
 static int evm_attest(const char *server_ip, uint16_t server_port,
@@ -12009,24 +12011,43 @@ static int evm_attest(const char *server_ip, uint16_t server_port,
         nodus_client_t client;
         if (t8_session(&client, server_ip, server_port) != 0) goto done;
         bool has_chain32 = false;
-        uint8_t node32[32];
+        uint8_t node32[32] = {0};
         const int crc = nodus_client_dnac_chain_id32(&client, &has_chain32,
                                                      node32);
         nodus_client_close(&client);
-        if (crc != 0 || !has_chain32) {
-            if (!chain_id_f) {
-                fprintf(stderr, "this node names no version-3 chain id "
-                        "(dnac_supply chain_id32) — nothing signed\n");
-                goto done;
-            }
-            fprintf(stderr, "WARNING: the node's chain id could not be read; "
-                    "using --chain-id\n");
-        } else if (!chain_id_f) {
-            memcpy(chain32, node32, 32);
-        } else if (memcmp(chain32, node32, 32) != 0) {
-            fprintf(stderr, "WARNING: --chain-id differs from the chain id "
-                    "this node names; using --chain-id\n");
+        /* BUGS.md C-15: without --chain-id the node's answer is only a
+         * cross-check against the chain id this connection was opened for
+         * (the built-in id, or the global --chain-id); that id is signed. */
+        uint8_t session32[32];
+        if (g_cli_chain_id_set) memcpy(session32, g_cli_chain_id, 32);
+        else if (cli_hex_n(NODUS_LIGHT_CHAIN_ID_HEX, session32, 32) != 0)
+            goto done;
+        const int node_ok = (crc == 0 && has_chain32) ? 1 : 0;
+        uint8_t pick32[32];
+        switch (nodus_evm_attest_pick_chain(chain_id_f ? chain32 : NULL,
+                                            session32, node_ok, node32,
+                                            pick32)) {
+        case NODUS_EVM_ATTEST_CHAIN_OK:
+            break;
+        case NODUS_EVM_ATTEST_CHAIN_OK_WARN:
+            fprintf(stderr, node_ok
+                    ? "WARNING: --chain-id differs from the chain id this "
+                      "node names; using --chain-id\n"
+                    : "WARNING: the node's chain id could not be read; "
+                      "using --chain-id\n");
+            break;
+        case NODUS_EVM_ATTEST_CHAIN_NODE_SILENT:
+            fprintf(stderr, "this node names no version-3 chain id "
+                    "(dnac_supply chain_id32) — nothing signed\n");
+            goto done;
+        case NODUS_EVM_ATTEST_CHAIN_MISMATCH:
+        default:
+            fprintf(stderr, "this node names a chain id other than the one "
+                    "this connection was opened for — nothing signed; give "
+                    "--chain-id to sign for another chain\n");
+            goto done;
         }
+        memcpy(chain32, pick32, 32);
     }
 
     uint8_t signer[32];

@@ -101,6 +101,38 @@ int nodus_evm_attest_sign(const uint8_t *msg, size_t msg_len,
                           const uint8_t *sk, const uint8_t *pk,
                           uint8_t sig[NODUS_EVM_ATTEST_SIG_LEN]);
 
+/** The chain id `evm attest` signs under, when a node was asked (BUGS.md
+ *  C-15). Pure: the caller gathers the facts, this only judges them. */
+typedef enum {
+    /* `out` holds the chain id to sign under */
+    NODUS_EVM_ATTEST_CHAIN_OK = 0,
+    /* same as OK, and the caller warns: the explicit id differs from the
+     * node's answer, or the node's answer could not be read */
+    NODUS_EVM_ATTEST_CHAIN_OK_WARN,
+    /* no explicit id and the node named none: nothing is signed */
+    NODUS_EVM_ATTEST_CHAIN_NODE_SILENT,
+    /* no explicit id and the node's answer differs from the chain id the
+     * connection itself was opened for: nothing is signed */
+    NODUS_EVM_ATTEST_CHAIN_MISMATCH
+} nodus_evm_attest_chain_t;
+
+/**
+ * @param explicit32  the command's own --chain-id, or NULL
+ * @param session32   the chain id the node connection was opened for (the
+ *                    built-in id or the global --chain-id); never NULL
+ * @param node_ok     1 when the node answered a chain id
+ * @param node32      that answer (read only when node_ok)
+ * @param out         the chain id to sign under (written only on OK / OK_WARN)
+ *
+ * Without an explicit id the node's answer is never taken on its word: it
+ * must equal session32, and session32 is what is signed.
+ */
+nodus_evm_attest_chain_t nodus_evm_attest_pick_chain(const uint8_t *explicit32,
+                                                     const uint8_t session32[32],
+                                                     int node_ok,
+                                                     const uint8_t node32[32],
+                                                     uint8_t out[32]);
+
 #ifdef __cplusplus
 }
 #endif

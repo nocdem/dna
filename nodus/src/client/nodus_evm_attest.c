@@ -177,3 +177,20 @@ int nodus_evm_attest_sign(const uint8_t *msg, size_t msg_len,
     }
     return 0;
 }
+
+nodus_evm_attest_chain_t nodus_evm_attest_pick_chain(const uint8_t *explicit32,
+                                                     const uint8_t session32[32],
+                                                     int node_ok,
+                                                     const uint8_t node32[32],
+                                                     uint8_t out[32]) {
+    if (explicit32) {
+        memcpy(out, explicit32, 32);
+        if (!node_ok || memcmp(explicit32, node32, 32) != 0)
+            return NODUS_EVM_ATTEST_CHAIN_OK_WARN;
+        return NODUS_EVM_ATTEST_CHAIN_OK;
+    }
+    if (!node_ok) return NODUS_EVM_ATTEST_CHAIN_NODE_SILENT;
+    if (memcmp(node32, session32, 32) != 0) return NODUS_EVM_ATTEST_CHAIN_MISMATCH;
+    memcpy(out, session32, 32);
+    return NODUS_EVM_ATTEST_CHAIN_OK;
+}
