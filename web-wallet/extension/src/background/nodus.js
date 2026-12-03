@@ -998,5 +998,13 @@ export function createNodus({ lockCoordinator, storage, getAddresses, getPqAddre
         ...(failure ? { error: failure.message } : keepError ? { error: keepError } : {}) };
     },
     getLocalHistory() { const s = active(); return localRows(s); },
+    // The state of this wallet's NODUS record with `hash`, as the tracker (track above) last stored it: the popup's
+    // transaction notice (src/tx-notice.js) reads it. Unlike getLocalHistory it also answers for a confirmed row the
+    // account history already lists; null when the session holds no such record.
+    getActivityStatus(hash) {
+      if (typeof hash !== 'string' || !hash) throw new Error('Invalid transaction ID.');
+      const s = active(), row = s.rows.find(row => row.chain === 'nodus' && row.address === s.addresses.nodus && row.hash === hash);
+      return row ? { hash: row.hash, status: row.status, note: row.note, kind: row.kind } : null;
+    },
   };
 }

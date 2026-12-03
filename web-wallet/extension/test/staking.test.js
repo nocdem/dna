@@ -23,6 +23,22 @@ test('staking review is decoded and its submitted input stays held', async t => 
   await lockCoordinator.lock(); await assert.rejects(nodus.confirmSend(review.id), /locked/);
 });
 
+// The popup's transaction notice (src/tx-notice.js, BUGS.md W-36) reads the
+// background's state of one submitted record by its hash. Proves the answer
+// carries the stored status and kind, is null for a hash the session does not
+// hold, and refuses a missing hash. It does not assert a particular status:
+// whether the tracker has already answered is not this test's concern, only
+// that the answer equals the status the same record shows in local history.
+test('getActivityStatus answers the stored state of a submitted staking record by hash', async t => {
+  const { nodus } = await walletSession(t, { module: stakingModule() });
+  const review = await nodus.prepareStake('delegate', { validator, amount: '100' });
+  const hash = await nodus.confirmSend(review.id);
+  const answer = nodus.getActivityStatus(hash);
+  assert.equal(answer.hash, hash); assert.equal(answer.kind, 'delegate'); assert.equal(answer.status, nodus.getLocalHistory()[0].status);
+  assert.equal(nodus.getActivityStatus('cd'.repeat(32)), null);
+  assert.throws(() => nodus.getActivityStatus(''), /Invalid transaction ID/);
+});
+
 // D: cancel a review still open, rather than a consumed id. The module's
 // submit log stays empty. No flags/network/artifacts; a previously sent id
 // would miss this path.

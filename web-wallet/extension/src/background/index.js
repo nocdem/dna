@@ -394,6 +394,7 @@ export async function createBackground({ storage = chrome.storage.local, alarms 
     cancelNodusSend: id => nodus.cancelSend(id),
     getNodusHistory: () => nodus.getHistory(),
     getNodusLocalHistory: () => nodus.getLocalHistory(),
+    getNodusActivityStatus: hash => nodus.getActivityStatus(hash),
     discardNodusActivity: () => nodus.discardActivity(),
     resubmitNodusSend: hash => nodus.resubmit(hash),
     abandonActivity: (chain, hash) => nodus.abandonActivity(chain, hash, networks.getState()[chain]),

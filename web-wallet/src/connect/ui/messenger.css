@@ -507,3 +507,11 @@ body:has(#wallet-open:not([hidden])) .app-toast { bottom: calc(var(--nav-h) + 12
   .home-wallet dd { font-size: 18px; }
   .start-card { padding: 18px; }
 }
+
+/* The transaction notice (src/tx-notice.js) sits where the status toast does; while the toast shows, it stacks above it. */
+body:has(#wallet-open:not([hidden])) .tx-notice { bottom: calc(var(--nav-h) + 12px); }
+body:has(.app-toast:not([data-dismissed="true"]) #wallet-status:not(:empty)) .tx-notice { bottom: calc(var(--nav-h) + 84px); }
+@media (min-width: 901px) {
+  body:has(#wallet-open:not([hidden])) .tx-notice { bottom: 16px; }
+  body:has(.app-toast:not([data-dismissed="true"]) #wallet-status:not(:empty)) .tx-notice { bottom: 84px; }
+}

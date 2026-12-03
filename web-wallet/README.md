@@ -1774,6 +1774,41 @@ answer rather than on every check. Tests: `test/activity.test.js`
 (submission status line), `test/nodus-send.test.js` (pending → confirmed at
 block N / expired through `watchActivity` and the mock module).
 
+## Live notice at the bottom after a role or staking transaction (unreleased)
+
+Operator 2026-10-30 (BUGS.md W-36): the line after a delegation stayed
+"confirmation is pending" although Activity showed it confirmed — "Yazı canlı
+güncellensin: ama asagida pop up olarak. pending confirmed denied vs diye."
+`src/tx-notice.js` is a small pop-up at the bottom of the screen
+(`role="status"`, `aria-live="polite"`, a Dismiss button; `.tx-notice` in
+`src/style.css`; above the Nodus Connect toast, `src/connect/ui/messenger.css`).
+It shows the state of ONE Activity record in plain words — "Delegation: waiting
+for confirmation…", "seen on the network, not final yet", "confirmed", or
+"failed / expired / was replaced / was marked abandoned" with the record's own
+note, "the outcome is not known yet. Check Activity." — and takes it from the
+record the existing tracker already updates; there is no second check.
+
+- Opened for a delegation, undelegation, witness bond, chain-name registration,
+  claim and the roles page's transactions (web wallet site and Nodus Connect:
+  `src/app.js` where the status line says "submitted", `src/nodus-roles.js`
+  through its Activity recorder). Refreshed in the tracker's change callback
+  (`trackActivity`). Plain sends keep the status line only.
+- Extension popup (`extension/src/ui/wallet-screen.js`): the tracker runs in the
+  background, so the popup asks it for the record's state every 4 s while the
+  notice is open (`getNodusActivityStatus`, `extension/src/background/nodus.js`
+  `getActivityStatus`). No new permission: the notice lives inside the wallet
+  page and is shown only while it is open; closing the popup ends it.
+- A confirmed notice hides after 10 s; a failure, an expiry or an unknown
+  outcome stays until dismissed. A new submission replaces the notice; locking
+  the wallet closes it. As with the status line, the web tracker follows only
+  the selected network's records.
+- `src/nodus-roles.js` no longer writes "confirmation is pending" on its page:
+  that line is written once and never changed.
+
+Tests: `test/tx-notice.test.js` (status to text, update by hash, dismiss and
+auto-hide, background follower) and `extension/test/staking.test.js`
+(`getActivityStatus`). Where it sits and how it looks is checked in a browser.
+
 ## "Become a validator" removed from the page (unreleased)
 
 Operator 2026-10-03: the "Become a validator" block of the Earn panel

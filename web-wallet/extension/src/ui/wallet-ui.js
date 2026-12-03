@@ -281,6 +281,7 @@ export function createWalletUi(client, { generatePhrase = newPhrase } = {}) {
     prepareNodusSend: fields => client.request('prepareNodusSend', [fields]),
     readNodusContract: fields => client.request('readNodusContract', [fields]),
     prepareNodusContract: fields => client.request('prepareNodusContract', [fields]),
+    getNodusActivityStatus: hash => client.request('getNodusActivityStatus', [hash]),
     confirmNodusSend: id => client.request('confirmNodusSend', [id]),
     cancelNodusSend: id => client.request('cancelNodusSend', [id]),
     discardNodusActivity: () => client.request('discardNodusActivity'),

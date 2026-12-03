@@ -641,7 +641,10 @@ async function confirmPrepared() {
     const hash = await t.confirm(details => record.broadcast(details));
     record.settled(true);
     if (c !== client) return;
-    const done = `${ACTIVITY_TITLES[kind]} submitted; confirmation is pending. Transaction ID ${hash}. Its status is tracked in Activity.`;
+    // This line is written once and stays on the page, so it does not say
+    // "pending": the live state is the notice at the bottom (src/tx-notice.js,
+    // opened by record.settled) and the Activity list.
+    const done = `${ACTIVITY_TITLES[kind]} submitted. Transaction ID ${hash}. Its status is tracked in Activity and shown live at the bottom of the screen.`;
     goto(screen, { kind: screen === 'witness' ? 'stake' : screen === 'storage' ? 'storageRegister' : null, status: done, bond: screen === 'witness' && bondsNow() ? formatUnits(bondsNow().stakeMin, NODUS_ASSET.decimals) : '' });
   } catch (error) {
     record.settled(false);

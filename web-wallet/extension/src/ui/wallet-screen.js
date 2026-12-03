@@ -22,6 +22,7 @@ import { mountContractsPage } from './contracts-page.js';
 import { mountVaultsPage } from './vaults-page.js';
 import { appIcon } from './presentation.js';
 import { renderQr } from '../../../src/qr.js';
+import { createTxNotice, followInBackground } from '../../../src/tx-notice.js';
 import { CHAIN_NETWORKS, chainNetwork } from '../constants/networks.js';
 import { EVM_NETWORKS, EVM_FAMILIES, evmKey } from '../constants/evm-networks.js';
 import { renderSites, renderSettings } from './views.js';
@@ -76,6 +77,12 @@ export function mountReferenceWallet({ document, window, root, status, ui, run, 
   let historyController;
   let selected = 'nodus', shownPage = null, disposed = false, readGeneration = 0, review, reviewTimer;
   let ixiosCapFill = null;
+  // The pop-up at the bottom of the screen after a delegation, bond, name or claim (src/tx-notice.js, BUGS.md W-36). The
+  // tracker runs in the background; the notice copies the state it stored for the record (getNodusActivityStatus) while
+  // this page is open.
+  const notice = createTxNotice({ document });
+  const noticeFollow = followInBackground({ notice, read: hash => ui.getNodusActivityStatus(hash) });
+  const NOTICE_NAMES = { delegate: 'Delegation', undelegate: 'Undelegation', stake: 'Witness bond', name: 'Chain name registration', claim: 'Claim' };
   let previousNetwork, previousTokens, previousAddress, walletScroll = 0, backgroundLog = { entries: [], running: [] };
   const networkVersions = new Map(), endpointVersions = new Map(), logSubscriptions = [];
   let book, earn, names, claim, contracts, vaults;
@@ -367,6 +374,7 @@ export function mountReferenceWallet({ document, window, root, status, ui, run, 
         const hash = value.chain === 'nodus' ? await ui.confirmNodusSend(value.id)
           : isSolanaTron(value.chain) ? await ui.confirmSolanaTronSend(value.chain, value.id) : await ui.confirmEvmSend(value.id);
         message(`Transaction submitted; confirmation is pending. Transaction ID ${hash}.`);
+        if (value.chain === 'nodus' && NOTICE_NAMES[value.kind]) { notice.show(NOTICE_NAMES[value.kind], { hash, status: 'pending' }); noticeFollow.start(); }
         if (!value.kind) { book.offer(value.chain, value.to, value.named?.name || value.recipientName); $('recipient').value = $('amount').value = ''; }
         if (['delegate', 'undelegate', 'stake'].includes(value.kind)) earn.sent();
         if (value.kind === 'name') names.sent();
@@ -566,6 +574,7 @@ export function mountReferenceWallet({ document, window, root, status, ui, run, 
     async loadBalances(force = false) { await initial; if (force && !disposed) await portfolio.refresh(); },
     dispose() {
       disposed = true; readGeneration++; cancelReview(); portfolio.setAutoRefresh(0); portfolio.clear();
+      noticeFollow.stop(); notice.dismiss();
       historyController?.abort(); pendingPqNetworks.clear(); pqStatus.textContent = '';
       $('receive-address').textContent = ''; $('receive-qr').replaceChildren();
       $('copy-address').disabled = $('quick-receive').disabled = true;

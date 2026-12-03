@@ -71,6 +71,7 @@ import { createSiteLock } from './site-lock.js';
 import { readAutoLock, writeAutoLock, parseAutoLock, autoLockNote, autoLockBarText } from './auto-lock.js';
 import { readBalanceRefresh, writeBalanceRefresh, parseBalanceRefresh, balanceRefreshNote } from './balance-refresh.js';
 import { showZeroNote } from './zero-balances.js';
+import { createTxNotice } from './tx-notice.js';
 const $ = id => document.getElementById(id);
 // Must equal the src/style.css media query that sets `.dashboard-grid` to one
 // column (`@media (max-width: 900px)`): below it the Send / Receive panel sits
@@ -731,7 +732,12 @@ const checkRowStatus = async (row, options) => {
   if (update.status === 'confirmed' && row.status !== 'confirmed') setTimeout(() => { if (wallet && nodusClient) void loadNodusHistory({ force: true }); }, 0);
   return update;
 };
-function trackActivity() { stopTracking(); renderActivity(); if (wallet) stopTracking = watchActivity(visibleActivity, () => { renderActivity(); followSubmission(); void reconcileQuarantine(); }, { check: checkRow }); }
+// The pop-up at the bottom of the screen after a role, staking, name or claim
+// transaction (src/tx-notice.js, BUGS.md W-36): opened where the status line
+// says "submitted", it reads the same Activity record the tracker updates
+// (no second check) and is refreshed in the tracker's change callback.
+const txNotice = createTxNotice({ document });
+function trackActivity() { stopTracking(); renderActivity(); if (wallet) stopTracking = watchActivity(visibleActivity, () => { renderActivity(); followSubmission(); txNotice.sync(history); void reconcileQuarantine(); }, { check: checkRow }); }
 const endpoints = Object.fromEntries(Object.entries(CHAINS).map(([key, chain]) => [key, chain.endpoint]));
 // Receive-only networks outside CHAINS, in asset-row order. Network choices,
 // badges and filters group these definitions by wallet key profile. None can
@@ -1648,6 +1654,7 @@ function recordRoleActivity(source, transfer, title) {
       trackActivity();
       submissionFollow = { record, what, idLabel: 'Transaction ID', link: false, shown: null };
       followSubmission();
+      if (ok) txNotice.show(what, record);
     }
   };
 }
@@ -2087,7 +2094,7 @@ function lock(event) {
   $('cellframe-address-status').textContent = '';
   stopIxiosAddress();
   stopPqAddresses();
-  revision++; vaultOperation++; activitySession = null; activityBlocked = false; latestKept = null; clearHistory(); clearAddressBook(); idleDeadline = 0; stopTracking(); closeReview(); disposeWallet(wallet); wallet = undefined; generatedPhrase = undefined;
+  revision++; vaultOperation++; activitySession = null; activityBlocked = false; latestKept = null; clearHistory(); clearAddressBook(); idleDeadline = 0; stopTracking(); txNotice.dismiss(); closeReview(); disposeWallet(wallet); wallet = undefined; generatedPhrase = undefined;
   releaseSession(); $('session-conflict').hidden = true;
   // Ixios is back on mainnet before the next opening's first selectChain (focusOpenWallet sets it again, as a no-op), so
   // an unlock reads neither the gas cap nor the history of the network chosen before locking.
@@ -2833,8 +2840,10 @@ $('confirm-send').onclick = async () => {
     // A plain transfer: offer to save its recipient (a chain name it was
     // sent to is the suggested name).
     if (!transfer.kind) offerSaveRecipient(transfer.chain, transfer.to, transfer.named?.name || transfer.recipientName);
-    if (transfer.kind) message(`${what} submitted; confirmation is pending. ${idLabel} ${hash}. Its status is tracked in Activity.`, { category: logCategoryFor(transfer.kind) });
-    else {
+    if (transfer.kind) {
+      message(`${what} submitted; confirmation is pending. ${idLabel} ${hash}. Its status is tracked in Activity.`, { category: logCategoryFor(transfer.kind) });
+      if (record) txNotice.show(what, record);
+    } else {
       message('Broadcast submitted; confirmation is pending. ', { category: 'send' });
       if (CHAINS[transfer.chain]) $('wallet-status').append(explorerLink(transfer.chain, hash));
       else $('wallet-status').append(`Transfer ID ${hash}. Its status is tracked in Activity.`);
@@ -2985,6 +2994,7 @@ async function resubmitRow(row) {
     if (!row.kind && row.tokenId === undefined && typeof row.wire === 'string') raise('nodusSent', { to: row.to, amount: row.amount, wire: row.wire, intentId: row.hash });
     if (STAKE_KINDS.includes(row.kind)) closeStakeRow();
     message(`${what} submitted; confirmation is pending. ${idLabel} ${row.hash}. Its status is tracked in Activity.`, { category: logCategoryFor(row.kind) });
+    if (row.kind) txNotice.show(what, row);
   } else if (result.outcome === 'refused') {
     const why = result.error?.message || `The Nodus network did not accept this ${row.kind ? 'transaction' : 'transfer'}.${result.message ? ` ${result.message}` : ''}`;
     message(`${why} The outcome is tracked in Activity; its coins stay held until it is included or its expiry block passes.`, { category: logCategoryFor(row.kind), error: true });
