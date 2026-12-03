@@ -187,6 +187,8 @@ try {
   // Waits for an unlock attempt to finish: the handler disables the button and
   // hides the conflict notice synchronously, before its first await.
   const unlockSettled = p => p.waitForFunction(() => !document.querySelector('#unlock-wallet').disabled && !document.querySelector('#session-conflict').hidden);
+  const firstMark = await page.evaluate(() => localStorage.getItem('nodus.wallet.session-owner'));
+  assert.ok(firstMark, 'the tab holding the session wrote its owner mark');
   const peer = await fresh();
   await peer.locator('#unlock-password').fill(password); await peer.locator('#restore').click();
   assert.equal(await peer.locator('#unlock-password').inputValue(), '');
@@ -215,6 +217,31 @@ try {
   await refused(page);
   assert.equal(await peer.locator('#wallet-open').isVisible(), true);
   assert.equal(broadcasts, 1);
+  // Owner mark (BUGS W-35): the takeover gave `peer` its own mark. A tab whose
+  // mark another tab has replaced — here written from `page`, as a later
+  // takeover whose abort has not reached `peer` yet would — saves no Activity.
+  const peerMark = await peer.evaluate(() => localStorage.getItem('nodus.wallet.session-owner'));
+  assert.ok(peerMark && peerMark !== firstMark, 'the takeover wrote a new owner mark');
+  // Every Activity save runs under the origin-wide `nodus.wallet.storage`
+  // lock, one after another; no such lock held or waiting means every save
+  // queued so far has finished. A chain switch saves Activity (selectChain →
+  // trackActivity → renderActivity), and every save re-encrypts, so a save
+  // that lands always changes the stored text.
+  const storageIdle = p => p.waitForFunction(async () => { const { held, pending } = await navigator.locks.query(); return ![...held, ...pending].some(lock => lock.name === 'nodus.wallet.storage'); });
+  await storageIdle(peer);
+  await page.evaluate(() => localStorage.setItem('nodus.wallet.session-owner', 'another-tab'));
+  const activityBefore = await peer.evaluate(() => localStorage.getItem('nodus.activity.v1'));
+  await peer.selectOption('#chain', 'nodus', { force: true }); await storageIdle(peer);
+  await peer.selectOption('#chain', 'ethereum', { force: true }); await storageIdle(peer);
+  assert.equal(await peer.evaluate(() => localStorage.getItem('nodus.activity.v1')), activityBefore, 'a tab without the owner mark saved Activity');
+  // (A send cannot be tried here: the 0.01 send above has no final result
+  // yet, so the wallet refuses a second one on this network by design. The
+  // send path saves through the same check — persistActivity({ required }).)
+  // Positive control: with its own mark back, the same tab's next save lands.
+  await page.evaluate(mark => localStorage.setItem('nodus.wallet.session-owner', mark), peerMark);
+  await peer.selectOption('#chain', 'nodus', { force: true });
+  await peer.waitForFunction(before => localStorage.getItem('nodus.activity.v1') !== before, activityBefore);
+  console.log('Owner mark: a tab whose session mark was replaced saves no Activity; with its mark back it saves again.');
   await peer.close();
   // Tab close and lock release are not ordered as seen from Playwright; wait
   // for the release itself rather than for time.

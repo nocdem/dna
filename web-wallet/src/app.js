@@ -223,6 +223,25 @@ function withActivityLock(write) {
 // lock, after the lock manager has released it — so a lock-then-reopen in this
 // tab never finds its own just-released hold still in place and refuses itself.
 let sessionRelease, sessionRequest, sessionClaims = 0, sessionConflictFlow, sessionEnded = Promise.resolve();
+// Owner mark (BUGS W-35): a takeover (steal) aborts the old tab's hold, but
+// the old tab may still be running — or be frozen in the middle of — an
+// Activity write. As soon as a tab holds the session it writes a fresh mark
+// here under the origin-wide storage lock, before the wallet can open, and
+// every Activity write checks under that same lock that the mark is still
+// its own. A write the old tab started before the takeover finishes before
+// the new mark is written (the lock orders them); one it reaches after the
+// takeover finds another tab's mark and writes nothing.
+// The mark is stored only beside a SAVED wallet (an unsaved wallet writes
+// nothing to the device, decision 2026-10-02-device-cache-only-when-saved):
+// with no saved wallet there is no Activity write to fence, and saving one
+// stores this tab's mark with it (saveVault).
+const SESSION_OWNER_KEY = 'nodus.wallet.session-owner';
+let sessionOwner;
+function markSessionOwner() {
+  const mark = crypto.randomUUID();
+  return withActivityLock(() => { sessionOwner = mark; if (localStorage.getItem(VAULT_KEY)) localStorage.setItem(SESSION_OWNER_KEY, mark); });
+}
+const ownsSession = () => sessionOwner !== undefined && localStorage.getItem(SESSION_OWNER_KEY) === sessionOwner;
 function releaseSession() { const release = sessionRelease; sessionRelease = undefined; release?.(); }
 function requestSession({ steal = false } = {}) {
   if (sessionRelease) return Promise.resolve(sessionRelease);
@@ -233,7 +252,11 @@ function requestSession({ steal = false } = {}) {
     // steal cannot be combined with ifAvailable.
     sessionEnded = navigator.locks.request('nodus.wallet.session', steal ? { steal: true } : { ifAvailable: true }, held => {
       if (!held) { granted(undefined); return undefined; }
-      return new Promise(release => { mine = sessionRelease = release; granted(release); });
+      return new Promise(release => {
+        mine = sessionRelease = release;
+        // The wallet opens only after this tab's owner mark is written.
+        markSessionOwner().then(() => granted(release), error => { if (sessionRelease === mine) sessionRelease = undefined; release(); failed(error); });
+      });
     }).then(() => {}, error => {
       failed(error); // no-op once granted
       // A hold this tab still has can only end in a rejection when another tab stole it.
@@ -266,7 +289,7 @@ function persistActivity({ required = false, expectedPreviousSubmissionId, expec
   const session = activitySession, source = wallet;
   if (!session || !source) return Promise.resolve();
   const rows = history.filter(row => row.address === source.addresses[row.chain]).map(row => ({ ...row }));
-  const current = () => session === activitySession && source === wallet && !source.locked && localStorage.getItem(VAULT_KEY) === session.vault;
+  const current = () => session === activitySession && source === wallet && !source.locked && localStorage.getItem(VAULT_KEY) === session.vault && ownsSession();
   const changed = () => { if (required) throw new Error('Wallet storage changed before broadcast. Review the transfer again.'); };
   // WARNING: a per-tab queue alone loses other tabs' signed transaction records.
   // Read, authenticate, merge and write under one origin-wide browser lock.
@@ -3162,7 +3185,8 @@ async function saveVault(change) {
     if (operation !== vaultOperation || wallet !== source || source.locked || localStorage.getItem(VAULT_KEY) !== previous) return;
     const stored = await withActivityLock(() => {
       if (operation !== vaultOperation || wallet !== source || source.locked || !$('vault-risk-confirm').checked || localStorage.getItem(VAULT_KEY) !== previous) return false;
-      localStorage.setItem(VAULT_KEY, encrypted); activitySession = { id: newId, key, balancesKey, historyKey, addressBookKey, identityKey, vault: encrypted }; return true;
+      localStorage.setItem(VAULT_KEY, encrypted); if (sessionOwner !== undefined) localStorage.setItem(SESSION_OWNER_KEY, sessionOwner);
+      activitySession = { id: newId, key, balancesKey, historyKey, addressBookKey, identityKey, vault: encrypted }; return true;
     });
     if (!stored) {
       if (operation === vaultOperation && wallet === source && !source.locked && !$('vault-risk-confirm').checked) saveResult('Save canceled. The storage risks were not accepted; no new copy was saved.');
@@ -3233,7 +3257,7 @@ $('vault-delete').onclick = async () => {
     if (previous) raise('vaultDeleting');
     const messages = await withActivityLock(async () => {
       if (localStorage.getItem(VAULT_KEY) !== previous) throw new Error('Saved wallet changed before deletion.');
-      localStorage.removeItem(VAULT_KEY); localStorage.removeItem(ACTIVITY_KEY); localStorage.removeItem(BALANCES_KEY); localStorage.removeItem(HISTORY_KEY); localStorage.removeItem(ADDRESS_BOOK_KEY); localStorage.removeItem(IDENTITY_KEY);
+      localStorage.removeItem(VAULT_KEY); localStorage.removeItem(ACTIVITY_KEY); localStorage.removeItem(BALANCES_KEY); localStorage.removeItem(HISTORY_KEY); localStorage.removeItem(ADDRESS_BOOK_KEY); localStorage.removeItem(IDENTITY_KEY); localStorage.removeItem(SESSION_OWNER_KEY);
       if (!previous) return 'none';
       if (!vaultId) return 'unknown';
       try { await deleteVaultHistory(vaultId, localStorage); return 'deleted'; }
