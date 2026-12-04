@@ -39,6 +39,9 @@
 
 #include "dnac/cmt_evpool.h"
 #include "dnac/cmt_evr.h"
+#include "protocol/nodus_cbor.h"
+#include "nodus/nodus_types.h"
+#include "witness/nodus_witness_handlers.h"
 
 #include "test_cmt_lca_fixture.h"
 
@@ -757,6 +760,114 @@ static int t_evr(mock_t *m)
     return 0;
 }
 
+/* ══ 8. the submission method (dnac_light_evidence) ════════════════════
+ * PROVES: admission comes before any decode or read (a refused request is
+ * RATE_LIMITED even with a garbage payload and touches no store); no pool
+ * -> NOT_FOUND; a malformed body is PROTOCOL_ERROR before the pool; a
+ * valid body is added (st 0); a local read failure answers st 2 (never an
+ * error, never a fault); an expired one st 1; an inert node answers st 0
+ * without adding. The frame's last byte is the uint value of "st".
+ * HOW IT CAN LIE: the limiter is driven with the test's own clock values,
+ * not the node's monotonic clock; the reply is checked by its last byte. */
+
+static int make_payload(uint8_t *buf, size_t cap, const uint8_t *ev, size_t n,
+                        size_t *out_len)
+{
+    cbor_encoder_t e;
+
+    cbor_encoder_init(&e, buf, cap);
+    cbor_encode_map(&e, 4);
+    cbor_encode_cstr(&e, "t");  cbor_encode_uint(&e, 7);
+    cbor_encode_cstr(&e, "y");  cbor_encode_cstr(&e, "q");
+    cbor_encode_cstr(&e, "q");  cbor_encode_cstr(&e, "dnac_light_evidence");
+    cbor_encode_cstr(&e, "a");  cbor_encode_map(&e, 1);
+    cbor_encode_cstr(&e, "ev"); cbor_encode_bstr(&e, ev, n);
+    *out_len = cbor_encoder_len(&e);
+    return *out_len == 0 ? 1 : 0;
+}
+
+static int t_submit(mock_t *m)
+{
+    static tl_block_t         eqv;
+    cmt_evpool_t              p;
+    cmt_pb_evidence_t         ev;
+    nodus_evidence_limiter_t  lim;
+    uint8_t                  *raw = NULL, *pay = (uint8_t *)malloc(1u << 20);
+    uint8_t                  *out = NULL;
+    size_t                    plen, olen;
+    int                       ecode;
+    char                      emsg[128];
+    int64_t                   now = 10000000000LL;
+    uint8_t                   h[CMT_TMHASH_SIZE];
+    bool                      f;
+
+    CHECK(pay && pool_init(&p, m) == 0, "init");
+    m->active = true; m->tip = CHAIN_LEN; m->n_age = 50;
+    CHECK(tl_block(&eqv, "test", 7, 0, 0, 5, 1, 5, T0 + 7, 0x21, 0x14) == 0, "eqv");
+    CHECK(mk_lca(m, &ev, &raw, &eqv, 7, 5, 5, T0 + 7) == 0, "lca");
+    CHECK(make_payload(pay, 1u << 20, raw, ev.light_client_attack_evidence.len,
+                       &plen) == 0, "payload");
+    CHECK(cmt_evidence_item_hash(&ev, h) == CMT_OK, "hash");
+    memset(&lim, 0, sizeof(lim));
+
+    /* valid: added */
+    CHECK(nodus_witness_evidence_submit(&lim, now, &p, pay, plen, 7, &out, &olen,
+                                        &ecode, emsg, sizeof(emsg)) == 0 &&
+          olen > 0 && out[olen - 1] == 0x00, "valid: st 0");
+    free(out); out = NULL;
+    CHECK(s_has(m, 7, h, &f) == CMT_OK && f, "and pending");
+
+    /* the bucket (1 token): a second request at the same instant is refused
+     * BEFORE any decode — a garbage payload still says RATE_LIMITED, and no
+     * store is read */
+    m->loads = 0;
+    CHECK(nodus_witness_evidence_submit(&lim, now, &p, (const uint8_t *)"\xff", 1,
+                                        7, &out, &olen, &ecode, emsg,
+                                        sizeof(emsg)) == -1 &&
+          ecode == NODUS_ERR_RATE_LIMITED && m->loads == 0,
+          "refused before decode and before any read");
+    now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
+    CHECK(nodus_witness_evidence_submit(&lim, now, NULL, pay, plen, 7, &out, &olen,
+                                        &ecode, emsg, sizeof(emsg)) == -1 &&
+          ecode == NODUS_ERR_NOT_FOUND, "no pool: not served");
+    now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
+    {
+        uint8_t  bad[8]; size_t bl;
+        CHECK(make_payload(bad, sizeof(bad), (const uint8_t *)"\x01\x02", 2, &bl) == 0 &&
+              nodus_witness_evidence_submit(&lim, now, &p, bad, bl, 7, &out, &olen,
+                                            &ecode, emsg, sizeof(emsg)) == -1 &&
+              ecode == NODUS_ERR_PROTOCOL_ERROR, "malformed body: PROTOCOL_ERROR");
+    }
+    now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
+    mock_clear_store(m);
+    m->fail_load = true;
+    CHECK(nodus_witness_evidence_submit(&lim, now, &p, pay, plen, 7, &out, &olen,
+                                        &ecode, emsg, sizeof(emsg)) == 0 &&
+          out[olen - 1] == 0x02 && m->n_ent == 0,
+          "a local read failure: st 2 (deferred), not an error");
+    free(out); out = NULL;
+    m->fail_load = false;
+    now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
+    m->n_age = 2;
+    CHECK(nodus_witness_evidence_submit(&lim, now, &p, pay, plen, 7, &out, &olen,
+                                        &ecode, emsg, sizeof(emsg)) == 0 &&
+          out[olen - 1] == 0x01, "expired: st 1 (invalid)");
+    free(out); out = NULL;
+    m->n_age = 50;
+    now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
+    m->active = false;
+    CHECK(nodus_witness_evidence_submit(&lim, now, &p, pay, plen, 7, &out, &olen,
+                                        &ecode, emsg, sizeof(emsg)) == 0 &&
+          out[olen - 1] == 0x00 && m->n_ent == 0,
+          "inert (rule set not in force): answered without adding");
+    free(out);
+    OK();
+    free(raw); free(pay);
+    mock_clear_store(m);
+    cmt_evpool_free(&p);
+    return 0;
+}
+
 int main(void)
 {
     static mock_t m;
@@ -781,6 +892,7 @@ int main(void)
     if (t_filter(&m) != 0) return 1;
     if (t_update_and_intake(&m) != 0) return 1;
     if (t_evr(&m) != 0) return 1;
+    if (t_submit(&m) != 0) return 1;
     free(m.chain);
     tl_free();
     printf("test_cmt_evpool: %d checks OK\n", g_checks);

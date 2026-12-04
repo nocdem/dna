@@ -1407,8 +1407,8 @@ int cmt_evidence_data_from_proto(const cmt_pb_evidence_t *items, size_t n,
          * type (cmt_evidence.h) and every step of the decode — VoteFromProto,
          * BlockIDFromProto — is the identity plus validation. So `ev` here
          * exists to be VALIDATED, not to be kept. Branch 2 is validated
-         * by its decode and by the canonical re-marshal (DV-21), and kept
-         * as its raw body. */
+         * by its decode, and kept as its raw body; hashes are over the
+         * canonical re-marshal. */
         rc = cmt_evidence_item_validate(&items[i]);
         if (rc != CMT_OK) {
             return rc;

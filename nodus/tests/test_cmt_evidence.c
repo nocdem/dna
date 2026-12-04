@@ -55,8 +55,9 @@
  *     the independent oracle of plan test T-1 is another author's file.
  *     Signatures are randomized, so commit bytes differ between runs and
  *     only same-run comparisons are made. `t_lca` checks decode, encode,
- *     the `Size-1` hash preimage, ValidateBasic, the canonical re-marshal
- *     rule (DV-21), the list hash and `Has` over branch 2, and
+ *     the `Size-1` hash preimage, ValidateBasic, hashing over the
+ *     canonical re-marshal (a non-canonical valid encoding is accepted and
+ *     hashes like its canonical form), the list hash and `Has`, and
  *     `NewDuplicateVoteEvidence`; it does NOT verify any signature or
  *     judge any evidence (cmt_evpool.c, test_cmt_evpool.c).
  *  4. The `cmt_ev_error_t` overflow value has no producer in this wave, so
@@ -717,9 +718,14 @@ static int t_lca(void)
         OK();
     }
 
-    /* DV-21: a body the reference would re-marshal differently is refused */
+    /* a non-canonical but valid encoding is ACCEPTED and hashes like its
+     * canonical form: the reference hashes Bytes(), the re-marshal of the
+     * decoded struct (types/evidence.go:223-231, :453-464) */
     {
         uint8_t *pad = (uint8_t *)malloc(raw_len + 2u);
+        uint8_t *cb  = (uint8_t *)malloc(raw_len + 2048u);
+        size_t   cb_len = 0;
+        uint8_t  r1[CMT_TMHASH_SIZE], r2[CMT_TMHASH_SIZE];
         cmt_pb_evidence_t w2;
 
         CHECK(pad != NULL, "alloc");
@@ -729,8 +735,20 @@ static int t_lca(void)
               "the generated decoder skips an unknown field");
         cmt_lca_release(&back);
         tl_wrap(&w2, pad, raw_len + 2u);
-        CHECK(cmt_evidence_item_validate(&w2) == CMT_REJECT,
-              "but the item is refused: it is not canonical (DV-21)");
+        CHECK(cmt_evidence_item_validate(&w2) == CMT_OK,
+              "and the item is accepted although it is not canonical");
+        CHECK(cmt_evidence_item_hash(&w2, got) == CMT_OK &&
+              memcmp(got, want, CMT_TMHASH_SIZE) == 0,
+              "its Hash() equals the canonical form's");
+        CHECK(cb != NULL &&
+              cmt_evidence_item_bytes(&w2, cb, raw_len + 2048u, &cb_len)
+              == CMT_OK && cb_len == raw_len && memcmp(cb, raw, raw_len) == 0,
+              "its Bytes() is the canonical re-marshal, not the received bytes");
+        CHECK(cmt_evidence_list_hash(&w2, 1, r1) == CMT_OK &&
+              cmt_evidence_list_hash(&w, 1, r2) == CMT_OK &&
+              memcmp(r1, r2, CMT_TMHASH_SIZE) == 0,
+              "its EvidenceList.Hash leaf is the canonical bytes");
+        free(cb);
         tl_wrap(&w2, raw, raw_len - 1u);
         CHECK(cmt_evidence_item_validate(&w2) == CMT_REJECT, "truncated");
         w2 = w;

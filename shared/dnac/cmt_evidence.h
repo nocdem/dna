@@ -30,10 +30,11 @@
  * ── LIGHT-CLIENT-ATTACK BYTES ──────────────────────────────────────────
  * The wrapper carries the RAW body of a LightClientAttackEvidence
  * (cmt_pb.h). `cmt_evidence_item_validate` decodes it, runs the
- * reference's ValidateBasic, re-marshals it and REQUIRES the result to
- * equal the received bytes. So a block's list hashes the received bytes
- * and every node hashes the same string; an encoding the reference would
- * re-marshal differently is refused (deviation DV-21, below).
+ * reference's ValidateBasic, and every hash (item hash, list leaf, the
+ * committed-set key) is over `Bytes()`, the canonical re-marshal of the
+ * decoded struct (evidence.go:223-231, :453-464), exactly as the reference
+ * does: a non-canonical but valid encoding is accepted and hashes like its
+ * canonical form. The wrapper keeps the received bytes only for the wire.
  *
  * ── TWO DIFFERENT BYTE STRINGS. DO NOT CONFUSE THEM ────────────────────
  * `DuplicateVoteEvidence.Bytes()` (evidence.go:95-103) marshals the BARE
@@ -387,8 +388,8 @@ int cmt_lca_hash(const cmt_lca_evidence_t *l, uint8_t out[CMT_TMHASH_SIZE]);
 
 /**
  * `EvidenceFromProto` (:530-543) for either branch, as validation: branch 1
- * through `cmt_dve_from_proto`; branch 2 through `cmt_lca_decode`, then a
- * re-marshal that must equal the received bytes (DV-21). An item with no
+ * through `cmt_dve_from_proto`; branch 2 through `cmt_lca_decode` (which
+ * ends in ValidateBasic) and a check that it re-encodes. An item with no
  * branch is "evidence is not recognized" (:540-541).
  * @return CMT_OK, CMT_REJECT, CMT_FAULT on NULL or allocation failure.
  */

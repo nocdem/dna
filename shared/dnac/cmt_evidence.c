@@ -576,8 +576,7 @@ int cmt_lca_decode(const uint8_t *in, size_t len, cmt_lca_evidence_t *out)
                 }
             }
             /* A repeated field REPLACES here, where the generated decoder
-             * merges; the re-marshal check of the caller refuses such a
-             * body anyway (DV-21). */
+             * merges (deviation noted: the port's decoder convention). */
             rc = cmt_light_block_decode(p, n, CMT_BLOCK_PROTOCOL,
                                         out->conflicting_block);
             if (rc != CMT_OK) {
@@ -834,13 +833,9 @@ int cmt_evidence_item_validate(const cmt_pb_evidence_t *ev)
     if (rc != CMT_OK) {
         return rc;
     }
+    /* the item must be re-encodable: every hash is over Bytes(), the
+     * canonical re-marshal of the decoded struct (evidence.go:223-231) */
     rc = cmt_lca_bytes(&l, &re, &re_len);
-    if (rc == CMT_OK &&
-        (re_len != ev->light_client_attack_evidence.len ||
-         (re_len != 0u && memcmp(re, ev->light_client_attack_evidence.data,
-                                 re_len) != 0))) {
-        rc = CMT_REJECT;                                     /* DV-21 */
-    }
     free(re);
     cmt_lca_release(&l);
     return rc;
@@ -912,7 +907,9 @@ size_t cmt_evidence_item_upper_bound(const cmt_pb_evidence_t *ev)
         return cmt_dve_upper_bound(&ev->duplicate_vote_evidence);
     }
     if (ev->has_light_client_attack_evidence) {
-        return ev->light_client_attack_evidence.len + 1u;
+        /* the canonical re-marshal is what is hashed; it can differ from
+         * the received bytes by a few omitted or added default fields */
+        return ev->light_client_attack_evidence.len + 1024u;
     }
     return 0u;
 }
@@ -930,15 +927,35 @@ int cmt_evidence_item_bytes(const cmt_pb_evidence_t *ev, uint8_t *out,
         ev->has_duplicate_vote_evidence) {
         return CMT_REJECT;
     }
-    if (ev->light_client_attack_evidence.len > cap) {
-        return CMT_REJECT;
+    /* Bytes() is the canonical re-marshal of the DECODED struct
+     * (types/evidence.go:223-231), not the received bytes */
+    {
+        cmt_lca_evidence_t l;
+        uint8_t           *re = NULL;
+        size_t             re_len = 0;
+        int                rc;
+
+        rc = cmt_lca_decode(ev->light_client_attack_evidence.data,
+                            ev->light_client_attack_evidence.len, &l);
+        if (rc != CMT_OK) {
+            return rc;
+        }
+        rc = cmt_lca_bytes(&l, &re, &re_len);
+        cmt_lca_release(&l);
+        if (rc != CMT_OK) {
+            return rc;
+        }
+        if (re_len > cap) {
+            free(re);
+            return CMT_REJECT;
+        }
+        if (re_len != 0u) {
+            memcpy(out, re, re_len);
+        }
+        *out_len = re_len;
+        free(re);
+        return CMT_OK;
     }
-    if (ev->light_client_attack_evidence.len != 0u) {
-        memcpy(out, ev->light_client_attack_evidence.data,
-               ev->light_client_attack_evidence.len);
-    }
-    *out_len = ev->light_client_attack_evidence.len;
-    return CMT_OK;
 }
 
 /* ══ errors ═══════════════════════════════════════════════════════════ */

@@ -556,6 +556,11 @@ typedef struct {
 
     /* node.go:379 — the evidence pool stand-in (state/services.go:57-68) */
     nodus_cmt_evpool_if_t ev_if;
+    /** HF-10 WP2: the evidence pool bound to this node's stores. NULL
+     *  until it is attached (after WP1's tables and the generation
+     *  reader); while NULL `ev_if` is the empty pool and the evidence
+     *  submission method answers "not served". Not owned here. */
+    nodus_cmt_evbind_t   *evbind;
 
     /* node.go:384-394 — the BlockExecutor and the host table */
     nodus_cmt_wal_t         wal;

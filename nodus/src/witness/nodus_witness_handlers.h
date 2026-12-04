@@ -197,6 +197,58 @@ int nodus_witness_light_block_serve(nodus_light_block_limiter_t *lim,
                                     int *err_code, char *err_msg,
                                     size_t err_cap);
 
+/* ── dnac_light_evidence — the evidence submission method (HF-10 WP2) ───
+ *
+ * Plan docs/plans/approved/2026-12-04-hf10.md §5.4, P-17. A light client
+ * (nodus-light) sends the light-client-attack evidence it detected over
+ * the pinned session. Request: "a": {"ev": bstr} — the BODY of the
+ * reference's LightClientAttackEvidence proto (the bytes of the Evidence
+ * wrapper's branch 2). Response: "r": {"st": u64}: 0 added, already known
+ * or the evidence rule set not in force (answered without adding, plan
+ * 4.4); 1 provably invalid; 2 not judgeable now / a local read failure
+ * (nobody is blamed, revision 2 A-1). A malformed body is
+ * PROTOCOL_ERROR. The method name is an implementation choice, beside
+ * dnac_light_block.
+ *
+ * Order: admission (the node-wide limiter, before ANY decode or read),
+ * decode of the request, ValidateBasic of the evidence (cheap), then the
+ * pool's AddEvidence. Intake never returns the FAULT class.
+ */
+
+/** The node-wide submission rate, per second; the bucket holds the same
+ *  number. PLACEHOLDER: main sets the value after measurement (two full
+ *  commit verifications per submission, plan 5.4). */
+#define NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC 1 /* set by measurement, plan §5.4 */
+#define NODUS_EVIDENCE_SUBMIT_INTERVAL_NS \
+    (1000000000LL / (int64_t)NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC)
+
+/** Token bucket in its theoretical-arrival-time form, like
+ *  nodus_light_block_limiter_t; zeroed = full. Node-local admission. */
+typedef struct {
+    int64_t tat_ns;
+} nodus_evidence_limiter_t;
+
+/** Take one token at `now_ns` (the node's MONOTONIC wait clock).
+ *  @return true admitted; false refused (limiter unchanged). */
+bool nodus_witness_evidence_admit(nodus_evidence_limiter_t *lim,
+                                  int64_t now_ns);
+
+/**
+ * Admission, decode, ValidateBasic, AddEvidence — what the handler runs.
+ * `pool` NULL = the node has no evidence service (NOT_FOUND). Nothing is
+ * decoded before admission.
+ * @return 0 and the complete T2 response frame in `*out` (malloc'd); -1
+ *         with `*err_code` / `err_msg` (RATE_LIMITED, PROTOCOL_ERROR,
+ *         NOT_FOUND, INTERNAL_ERROR).
+ */
+int nodus_witness_evidence_submit(nodus_evidence_limiter_t *lim,
+                                  int64_t now_ns, cmt_evpool_t *pool,
+                                  const uint8_t *payload, size_t len,
+                                  uint32_t txn_id,
+                                  uint8_t **out, size_t *out_len,
+                                  int *err_code, char *err_msg,
+                                  size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif
