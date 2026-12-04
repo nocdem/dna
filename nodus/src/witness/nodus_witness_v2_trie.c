@@ -596,38 +596,34 @@ static int g7_delegation_item(const nodus_v2_delegation_row_t *row,
     return 0;
 }
 
-/* L11 value (plan §6.2): SHA3-512(0x00 ‖ SHA3-512(TAG16 "NDS.SLASHREC.v1" ‖
- * fields BE)).
- *
- * NOT IMPLEMENTED — CRYPTO-01 open row, reported to the orchestrator. The
- * approved text (P-5; §6.2 "value PROPOSED SHA3-512(0x00 ‖ SHA3-512(TAG16
- * "NDS.SLASHREC.v1" ‖ fields BE))") lists the columns (validator_id, kind,
- * infraction_height, evidence_block, cut_boundary, q, status, cut_source,
- * cut_amount) and says "fields BE" but names no byte width for kind, status
- * and cut_source, no field order beyond the column list, and no value of
- * cut_source / cut_amount for a record not cut yet. A construction must not
- * be derived from memory or guessed (CRYPTO-01); a row of this leg is
- * therefore a node FAULT here, which cannot occur before the HF-10 writer
- * (WP3) exists. The empty leg (the edge's build, no row) is the trie's empty
- * root and needs no value. Once the layout is fixed this ONE function is
- * the place to write it. */
+/* L11 value (plan §6.2; widths: operator "a", answers item 8):
+ * SHA3-512(0x00 ‖ dna_v2_slashrec_leaf_hash(...)) — the D21 outer form over
+ * the 123-byte "NDS.SLASHREC.v1" record (ledger_roots_v2.h). The caller
+ * (rd_slash) has range-checked every column, so the narrowing casts below
+ * lose nothing; the leaf hash re-checks kind, status and cut_source. */
 static int slashrec_value(const uint8_t validator_id[64], int64_t kind,
                           int64_t infraction_height, int64_t evidence_block,
                           int64_t cut_boundary, int64_t q, int64_t status,
                           int64_t cut_source, int64_t cut_amount,
                           uint8_t out[64]) {
-    (void)validator_id; (void)kind; (void)infraction_height;
-    (void)evidence_block; (void)cut_boundary; (void)q; (void)status;
-    (void)cut_source; (void)cut_amount; (void)out;
-    QGP_LOG_ERROR(LOG_TAG, "%s", "v2_slash_record row: the \"NDS.SLASHREC.v1\" "
-                  "record layout is not pinned (HF-10 plan §6.2, CRYPTO-01) "
-                  "- the leg value cannot be computed");
-    return -1;
+    uint8_t inner[64], outer[65];
+    if (dna_v2_slashrec_leaf_hash(validator_id, (uint8_t)kind,
+            (uint64_t)infraction_height, (uint64_t)evidence_block,
+            (uint64_t)cut_boundary, (uint64_t)q, (uint8_t)status,
+            (uint8_t)cut_source, (uint64_t)cut_amount, inner) != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "v2_slash_record row: the slash-record "
+                      "leaf could not be computed");
+        return -1;
+    }
+    outer[0] = 0x00;
+    memcpy(outer + 1, inner, 64);
+    return qgp_sha3_512(outer, sizeof(outer), out) == 0 ? 0 : -1;
 }
 
 /* L11 slash records. Row checks: the storage class of every column
  * (typeof), a 64-byte validator_id, kind and status in their closed sets,
- * no negative number. */
+ * cut_source 0..2 (one byte in the record, answers item 8), no negative
+ * number. */
 static int rd_slash(sqlite3_stmt *st, v2t_item_t *it) {
     const int ncol = 9;
     for (int c = 0; c < ncol; c++) {
@@ -642,7 +638,8 @@ static int rd_slash(sqlite3_stmt *st, v2t_item_t *it) {
     int64_t v[8];
     for (int c = 1; c < ncol; c++) v[c - 1] = sqlite3_column_int64(st, c);
     int ok = vid && sqlite3_column_bytes(st, 0) == 64 &&
-             (v[0] == 1 || v[0] == 2) && (v[5] == 1 || v[5] == 2);
+             (v[0] == 1 || v[0] == 2) && (v[5] == 1 || v[5] == 2) &&
+             v[6] <= 2;
     for (int i = 0; ok && i < 8; i++) ok = v[i] >= 0;
     if (!ok) {
         QGP_LOG_ERROR(LOG_TAG, "%s", "v2_slash_record row malformed");

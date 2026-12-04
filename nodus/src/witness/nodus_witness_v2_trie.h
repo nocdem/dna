@@ -88,11 +88,11 @@ extern "C" {
  *   10   delegations                delegator_hash[64] ‖            SHA3-512(0x00 ‖ D),
  *                                   validator_hash[64] (128 raw)    D = SHA3-512(0x03 ‖
  *                                                                    the 144-byte body)
- *   11   v2_slash_record            validator_id, 64 raw            "NDS.SLASHREC.v1" —
- *                                                                    the layout is NOT
- *                                                                    pinned (header of
- *                                                                    slashrec_value in
- *                                                                    the .c): a row is -1
+ *   11   v2_slash_record            validator_id, 64 raw            SHA3-512(0x00 ‖ D),
+ *                                                                    D = dna_v2_slashrec_
+ *                                                                    leaf_hash ("NDS.
+ *                                                                    SLASHREC.v1", 123-
+ *                                                                    byte record)
  *   12   v2_evidence_committed      evidence hash, 64 raw           SHA3-512(0x00 ‖
  *                                                                    dna_v2_evcommit_leaf_hash)
  *   13   chain_config_history       param_id u8 ‖ effective_block   the chain-config leaf

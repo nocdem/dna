@@ -1281,6 +1281,27 @@ int dna_v2_evcommit_leaf_hash(const uint8_t hash[DNA_V2_ROOT_LEN],
                               uint64_t evidence_height,
                               uint8_t out[DNA_V2_ROOT_LEN]);
 
+/** HF-10 slash-record leaf (trie leg L11, plan §6.2, P-5; field widths:
+ *  operator "a", docs/plans/decisions/2026-12-04-hf10-blueteam-answers.md
+ *  item 8) = SHA3-512("NDS.SLASHREC.v1" zero-padded to 16 ‖ validator_id[64]
+ *  ‖ kind(1) ‖ infraction_height(8 BE) ‖ evidence_block(8 BE) ‖
+ *  cut_boundary(8 BE) ‖ q(8 BE) ‖ status(1) ‖ cut_source(1) ‖
+ *  cut_amount(8 BE)) — a 123-byte preimage in the §6.2 column order; the
+ *  three small fields are one byte as in the validator leaf
+ *  (nodus_witness_validator.c leaf encode), cut_source is 0 while the record
+ *  is not cut. This is the INNER hash D; the trie value is
+ *  SHA3-512(0x00 ‖ D), as for the committed-evidence leaf. kind and status
+ *  must be 1 or 2 and cut_source 0, 1 or 2; anything else is -1. Tag
+ *  collision scan (P-10, `git grep -nF` at be266a3c1): "NDS.SLASHREC.v1"
+ *  appears only in HF-10 comments and tests.
+ *  @return 0 / -1. */
+int dna_v2_slashrec_leaf_hash(const uint8_t validator_id[DNA_V2_ROOT_LEN],
+                              uint8_t kind, uint64_t infraction_height,
+                              uint64_t evidence_block, uint64_t cut_boundary,
+                              uint64_t q, uint8_t status, uint8_t cut_source,
+                              uint64_t cut_amount,
+                              uint8_t out[DNA_V2_ROOT_LEN]);
+
 /** S5 segment leaf v2 = SHA3-512("NDS.STSGLEAF.v2" ‖ k(8 BE) ‖
  *  root[64] ‖ published_height(8 BE)) — 96-byte preimage. k and
  *  published_height each 1..2^63−1. dna_v2_segment_leaf_hash (v1) is

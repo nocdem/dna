@@ -139,6 +139,7 @@ static const uint8_t TAG_STOR_V3[TAG_LEN]   = "NDS.STOR.v3\0\0\0\0";
  * scan: the tag table in ledger_roots_v2.h (dna_v2_system_root_v8). */
 static const uint8_t TAG_SYS_V8[TAG_LEN]    = "NDS.SYS.v8\0\0\0\0\0";
 static const uint8_t TAG_EVCOMMIT[TAG_LEN]  = "NDS.EVCOMMIT.v1";
+static const uint8_t TAG_SLASHREC[TAG_LEN]  = "NDS.SLASHREC.v1";
 
 static const uint8_t TAG_EMPTY[DNA_V2_EMPTY__COUNT][TAG_LEN] = {
     "NDS.E.VSET.v1\0\0",   /* DNA_V2_EMPTY_VSET     */
@@ -1442,6 +1443,34 @@ int dna_v2_evcommit_leaf_hash(const uint8_t hash[DNA_V2_ROOT_LEN],
     memcpy(pre, TAG_EVCOMMIT, TAG_LEN);
     memcpy(pre + TAG_LEN, hash, DNA_V2_ROOT_LEN);
     put_be64(evidence_height, pre + TAG_LEN + DNA_V2_ROOT_LEN);
+    return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -1;
+}
+
+int dna_v2_slashrec_leaf_hash(const uint8_t validator_id[DNA_V2_ROOT_LEN],
+                              uint8_t kind, uint64_t infraction_height,
+                              uint64_t evidence_block, uint64_t cut_boundary,
+                              uint64_t q, uint8_t status, uint8_t cut_source,
+                              uint64_t cut_amount,
+                              uint8_t out[DNA_V2_ROOT_LEN]) {
+    if (!validator_id || !out) return -1;
+    if ((kind != 1 && kind != 2) || (status != 1 && status != 2) ||
+        cut_source > 2)
+        return -1;
+    /* tag(16) ‖ vid(64) ‖ kind(1) ‖ 4 × BE8 ‖ status(1) ‖ cut_source(1) ‖
+     * cut_amount BE8 = 123 bytes, the plan §6.2 column order */
+    uint8_t pre[TAG_LEN + DNA_V2_ROOT_LEN + 1 + 4 * 8 + 1 + 1 + 8];
+    size_t  o = 0;
+    memcpy(pre, TAG_SLASHREC, TAG_LEN);                 o += TAG_LEN;
+    memcpy(pre + o, validator_id, DNA_V2_ROOT_LEN);     o += DNA_V2_ROOT_LEN;
+    pre[o++] = kind;
+    put_be64(infraction_height, pre + o);               o += 8;
+    put_be64(evidence_block, pre + o);                  o += 8;
+    put_be64(cut_boundary, pre + o);                    o += 8;
+    put_be64(q, pre + o);                               o += 8;
+    pre[o++] = status;
+    pre[o++] = cut_source;
+    put_be64(cut_amount, pre + o);                      o += 8;
+    if (o != sizeof(pre)) return -1;
     return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -1;
 }
 

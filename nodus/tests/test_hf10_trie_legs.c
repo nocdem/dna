@@ -64,11 +64,12 @@
  *     SUM(total_delegated) after inserts, updates (of those columns and of
  *     another one), a delete; a tampered total is repaired by the open-time
  *     re-seed, a dropped totals trigger is recreated by it.
- *  I. L11 (OPEN ROW, CRYPTO-01). The "NDS.SLASHREC.v1" layout is not pinned
- *     by the approved plan (header of slashrec_value in the module): the
- *     EMPTY leg is the empty root and the trigger captures a record's key,
- *     but a record row is -1 at the build and at the flush. This case
- *     documents the refusal; it is replaced when the layout is fixed.
+ *  I. L11 (layout: operator "a", answers item 8). The EMPTY leg is the
+ *     empty root; the trigger captures a record's key; a record row builds
+ *     and flushes, and its trie value equals SHA3-512(0x00 ‖ this test's own
+ *     123-byte "NDS.SLASHREC.v1" preimage); the incremental and the full
+ *     root agree; a cut_source outside 0..2 written behind the schema's
+ *     back is refused (-1) at the build. J6 pins the leaf hash itself.
  *  J. dna_v2_system_root_v8 / dna_v2_evcommit_leaf_hash: equal to this
  *     test's own preimage ("NDS.SYS.v8" zero-padded to 16 ‖ fourteen 64-byte
  *     legs; "NDS.EVCOMMIT.v1" ‖ hash ‖ height BE8), differ from v7 over the
@@ -1256,10 +1257,12 @@ static int test_edge(void) {
           "F4b: refused at step 1: nothing written, gate 0");
     CHECK(run_sql(db, "ROLLBACK TO s2b") == 0 &&
           run_sql(db, "RELEASE s2b") == 0, "F4b: back");
-    CHECK(run_sql(db, "SAVEPOINT s3") == 0 && slash_sql(db, 0x11) == 0,
-          "F5: a slash record row");
+    CHECK(run_sql(db, "SAVEPOINT s3") == 0 && slash_sql(db, 0x11) == 0 &&
+          run_sql(db, "UPDATE v2_slash_record SET cut_source = 3") == 0,
+          "F5: a slash record row the L11 reader refuses (cut_source 3 does "
+          "not fit its one-byte field, answers item 8)");
     CHECK(nodus_witness_v2_trie_g7_edge(fx.w) == -1,
-          "F5: an unbuildable leg (L11 layout open) refuses the edge");
+          "F5: an unbuildable leg refuses the edge");
     CHECK(q1(db, "SELECT COUNT(*) FROM v2_trie_roots WHERE leg > 8") == 0 &&
           nodus_witness_db_s21_trie_capture(fx.w, &cap) == 0 && cap == 0,
           "F5: refused inside the build, no root row written (the roots are "
@@ -1409,9 +1412,33 @@ static int test_totals(void) {
     return 0;
 }
 
-/* ── I: L11, the layout that is not pinned ────────────────────────── */
+/* ── I: L11, the slash-record leg ─────────────────────────────────── */
 
-static int test_l11_open_row(void) {
+/* This test's own preimage of the record slash_sql writes: kind 1,
+ * infraction 5, evidence block 6, cut boundary 720, q 1000, status 1,
+ * cut_source 1, cut_amount 0. */
+static int own_slashrec_value(const uint8_t vid[64], uint8_t out[64]) {
+    uint8_t pre[16 + 64 + 1 + 32 + 1 + 1 + 8], inner[64], outer[65];
+    size_t o = 0;
+    memset(pre, 0, 16);
+    memcpy(pre, "NDS.SLASHREC.v1", 15);                 o = 16;
+    memcpy(pre + o, vid, 64);                           o += 64;
+    pre[o++] = 1;
+    be64(5, pre + o);    o += 8;
+    be64(6, pre + o);    o += 8;
+    be64(720, pre + o);  o += 8;
+    be64(1000, pre + o); o += 8;
+    pre[o++] = 1;
+    pre[o++] = 1;
+    be64(0, pre + o);    o += 8;
+    if (o != 123 || o != sizeof(pre)) return -1;
+    if (qgp_sha3_512(pre, sizeof(pre), inner) != 0) return -1;
+    outer[0] = 0x00;
+    memcpy(outer + 1, inner, 64);
+    return qgp_sha3_512(outer, sizeof(outer), out);
+}
+
+static int test_l11_leg(void) {
     fx_t fx;
     CHECK(fx_open(&fx, 1) == 0, "I0: S21 fixture");
     sqlite3 *db = fx.w->db;
@@ -1426,12 +1453,33 @@ static int test_l11_open_row(void) {
     fill64(v, 0x11);
     CHECK(dirty_has_blob(db, "v2_trie_dirty", 11, v, 64, NULL, 0) == 1,
           "I2: the trigger captures the record's key (validator_id)");
+    CHECK(nodus_witness_v2_trie_build_leg(fx.w, 11, inc, full) == 0 &&
+          memcmp(inc, full, 64) == 0 && memcmp(inc, empty, 64) != 0,
+          "I3: a record row builds; incremental = full, not empty");
+    uint8_t val[64], key_root[64];
+    CHECK(own_slashrec_value(v, val) == 0, "I3: own preimage");
+    {
+        /* a one-entry secured trie of (validator_id, own value) must equal
+         * the leg (secured = the key is hashed with SHA3-512 first) */
+        evm_trie_full_kv one = { v, 64, val, 64 };
+        CHECK(evm_trie_full_root(&one, 1, 1, EVM_TRIE_FULL_SHA3_512,
+                                 key_root) == 0 &&
+              memcmp(key_root, full, 64) == 0,
+              "I3: the leg equals a secured trie of (validator_id, "
+              "SHA3-512(0x00 ‖ own 123-byte record))");
+    }
+    CHECK(nodus_witness_v2_trie_flush_ex(fx.w, 13) == 0,
+          "I4: the flush applies the record");
+    CHECK(rollback(&fx) == 0, "I4: rollback");
+    CHECK(q1(db, "SELECT COUNT(*) FROM v2_slash_record") == 0, "I4: gone");
+    /* a cut_source the one-byte field cannot hold, written behind the
+     * schema's back (CHECK is >= 0 only): the build refuses it */
+    CHECK(begin(&fx) == 0 && slash_sql(db, 0x12) == 0 &&
+          run_sql(db, "UPDATE v2_slash_record SET cut_source = 3") == 0,
+          "I5: cut_source 3");
     CHECK(nodus_witness_v2_trie_build_leg(fx.w, 11, inc, full) == -1,
-          "I2: a record row cannot be built (layout not pinned, CRYPTO-01)");
-    CHECK(nodus_witness_v2_trie_flush_ex(fx.w, 13) == -1,
-          "I2: nor flushed");
-    CHECK(rollback(&fx) == 0, "I2: rollback");
-    CHECK(q1(db, "SELECT COUNT(*) FROM v2_slash_record") == 0, "I2: gone");
+          "I5: refused at the build");
+    CHECK(rollback(&fx) == 0, "I5: rollback");
     fx_close(&fx);
     return 0;
 }
@@ -1475,6 +1523,34 @@ static int test_sys_v8(void) {
           memcmp(out, want, 64) == 0, "J5: the evidence leaf preimage");
     CHECK(dna_v2_evcommit_leaf_hash(NULL, 1, out) == -1 &&
           dna_v2_evcommit_leaf_hash(h, 1, NULL) == -1, "J5: NULL refused");
+
+    /* J6: the slash-record leaf (operator "a", answers item 8) */
+    uint8_t vid[64], pre3[123];
+    memset(vid, 0x7A, 64);
+    memset(pre3, 0, 16);
+    memcpy(pre3, "NDS.SLASHREC.v1", 15);
+    memcpy(pre3 + 16, vid, 64);
+    pre3[80] = 2;
+    be64(0x1111111111111111ULL, pre3 + 81);
+    be64(0x2222222222222222ULL, pre3 + 89);
+    be64(0x3333333333333333ULL, pre3 + 97);
+    be64(0x4444444444444444ULL, pre3 + 105);
+    pre3[113] = 2;
+    pre3[114] = 2;
+    be64(0x5555555555555555ULL, pre3 + 115);
+    CHECK(qgp_sha3_512(pre3, sizeof(pre3), want) == 0 &&
+          dna_v2_slashrec_leaf_hash(vid, 2, 0x1111111111111111ULL,
+              0x2222222222222222ULL, 0x3333333333333333ULL,
+              0x4444444444444444ULL, 2, 2, 0x5555555555555555ULL, out) == 0 &&
+          memcmp(out, want, 64) == 0,
+          "J6: 'NDS.SLASHREC.v1' ‖ vid ‖ kind(1) ‖ 4×BE8 ‖ status(1) ‖ "
+          "cut_source(1) ‖ cut_amount BE8 — 123 bytes");
+    CHECK(dna_v2_slashrec_leaf_hash(vid, 3, 1, 1, 1, 1, 1, 0, 0, out) == -1 &&
+          dna_v2_slashrec_leaf_hash(vid, 1, 1, 1, 1, 1, 3, 0, 0, out) == -1 &&
+          dna_v2_slashrec_leaf_hash(vid, 1, 1, 1, 1, 1, 1, 3, 0, out) == -1 &&
+          dna_v2_slashrec_leaf_hash(NULL, 1, 1, 1, 1, 1, 1, 0, 0, out) == -1 &&
+          dna_v2_slashrec_leaf_hash(vid, 1, 1, 1, 1, 1, 1, 0, 0, NULL) == -1,
+          "J6: kind / status / cut_source out of set, NULL refused");
     return 0;
 }
 
@@ -1752,7 +1828,7 @@ int main(void) {
     rc |= rc ? 0 : test_edge();
     rc |= rc ? 0 : test_gen6_identity();
     rc |= rc ? 0 : test_totals();
-    rc |= rc ? 0 : test_l11_open_row();
+    rc |= rc ? 0 : test_l11_leg();
     rc |= rc ? 0 : test_sys_v8();
     rc |= rc ? 0 : test_dirty_count();
     rc |= rc ? 0 : test_gate_generation();
