@@ -760,6 +760,58 @@ static int t_evr(mock_t *m)
     return 0;
 }
 
+typedef struct { int count[4]; size_t last_len; } bc_t;
+
+static bool bc_send(void *c, size_t idx, const uint8_t *msg, size_t len)
+{
+    bc_t *b = (bc_t *)c;
+
+    (void)msg;
+    b->count[idx]++;
+    b->last_len = len;
+    return true;
+}
+
+/* The broadcast pass: the send rule per peer, nothing below activation. */
+static int t_broadcast(mock_t *m)
+{
+    cmt_evpool_t      p;
+    cmt_pb_evidence_t ev, got[2];
+    uint8_t          *tmp = (uint8_t *)malloc(1u << 16), *ab = (uint8_t *)malloc(1u << 17);
+    uint8_t           h[CMT_TMHASH_SIZE];
+    size_t            len;
+    const int64_t     heights[4] = { -1, 0, 12, 200 };
+    bc_t              b;
+    cmt_pb_arena_t    ar;
+
+    CHECK(tmp && ab && pool_init(&p, m) == 0, "init");
+    m->active = true; m->tip = CHAIN_LEN; m->n_age = 50;
+    CHECK(mk_dve(m, &ev, 2, 10, 0, false) == 0, "dve");
+    hash_of(&ev, h);
+    CHECK(cmt_pb_evidence_marshal(&ev, tmp, 1u << 16, &len) == CMT_OK &&
+          s_put(m, 10, h, tmp, len) == CMT_OK, "pending");
+
+    memset(&b, 0, sizeof(b));
+    CHECK(cmt_evr_broadcast(&p, 50, heights, 4, bc_send, &b) == CMT_OK, "pass");
+    CHECK(b.count[0] == 0 && b.count[1] == 0 && b.count[2] == 1 && b.count[3] == 0,
+          "sent only to the peer inside the window: not to an empty slot, "
+          "not to an unknown height, not to a peer too far ahead");
+    ar.buf = ab; ar.cap = 1u << 17; ar.used = 0;
+    CHECK(b.last_len > 0 && cmt_evr_encode(&ev, tmp, 1u << 16, &len) == CMT_OK &&
+          len == b.last_len, "the message is the EvidenceList of the item");
+    (void)got; (void)ar;
+
+    m->active = false;
+    memset(&b, 0, sizeof(b));
+    CHECK(cmt_evr_broadcast(&p, 50, heights, 4, bc_send, &b) == CMT_OK &&
+          b.count[2] == 0, "below generation 7 nothing is sent");
+    OK();
+    free(tmp); free(ab);
+    mock_clear_store(m);
+    cmt_evpool_free(&p);
+    return 0;
+}
+
 /* ══ 8. the submission method (dnac_light_evidence) ════════════════════
  * PROVES: admission comes before any decode or read (a refused request is
  * RATE_LIMITED even with a garbage payload and touches no store); no pool
@@ -892,6 +944,7 @@ int main(void)
     if (t_filter(&m) != 0) return 1;
     if (t_update_and_intake(&m) != 0) return 1;
     if (t_evr(&m) != 0) return 1;
+    if (t_broadcast(&m) != 0) return 1;
     if (t_submit(&m) != 0) return 1;
     free(m.chain);
     tl_free();

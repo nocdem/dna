@@ -64,6 +64,28 @@ int cmt_evr_receive(cmt_evpool_t *pool, const uint8_t *msg, size_t len,
                     cmt_pb_evidence_t *items, size_t items_cap,
                     cmt_pb_arena_t *arena);
 
+/** One send: peer `peer_idx`, the EvidenceList message. Returns false when
+ *  the peer's queue is full (the reference then retries after 100 ms; here
+ *  the next pass does). */
+typedef bool (*cmt_evr_send_fn)(void *ctx, size_t peer_idx,
+                                const uint8_t *msg, size_t len);
+
+/**
+ * One broadcast pass (`broadcastEvidenceRoutine`, :115-165, in the
+ * event-loop form: the caller runs it every `broadcastEvidenceIntervalS`
+ * = 10 s, which is the reference's "start again from the beginning" tick).
+ * INERT below the activation generation: the pool's `active` row false
+ * sends nothing. Every pending item is offered to every peer whose height
+ * puts it inside `cmt_evr_send_rule`; `peer_heights[i]` < 0 marks a slot
+ * without a connected peer. A peer whose state is unknown (height 0) is
+ * never sent to (the rule waits).
+ * @return CMT_OK; CMT_FAULT on NULL or allocation failure. A store read
+ *         failure ends the pass quietly (node-local).
+ */
+int cmt_evr_broadcast(cmt_evpool_t *pool, int64_t max_age_blocks,
+                      const int64_t *peer_heights, size_t n_peers,
+                      cmt_evr_send_fn send, void *send_ctx);
+
 #ifdef __cplusplus
 }
 #endif

@@ -13,6 +13,7 @@
 #include "dnac/cmt_pb_wire.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 /* reactor.go:188-205 */
 int cmt_evr_send_rule(int64_t peer_height, int64_t ev_height,
@@ -102,4 +103,69 @@ int cmt_evr_receive(cmt_evpool_t *pool, const uint8_t *msg, size_t len,
         /* ADD_OK, ADD_DEFER: continue with the next item (:93-95) */
     }
     return CMT_OK;
+}
+
+/* reactor.go:115-165 broadcastEvidenceRoutine + :172-215 prepareEvidenceMessage */
+int cmt_evr_broadcast(cmt_evpool_t *pool, int64_t max_age_blocks,
+                      const int64_t *peer_heights, size_t n_peers,
+                      cmt_evr_send_fn send, void *send_ctx)
+{
+    bool     active = false, have_cursor = false;
+    int64_t  ch = 0;
+    uint8_t  chash[CMT_TMHASH_SIZE];
+    size_t   cap = (size_t)CMT_EVR_MAX_MSG_BYTES;
+    uint8_t *buf, *msg;
+    uint8_t *abuf;
+    int      rc = CMT_OK;
+
+    if (pool == NULL || send == NULL || (peer_heights == NULL && n_peers != 0u)) {
+        return CMT_FAULT;
+    }
+    if (pool->env.active == NULL ||
+        pool->env.active(pool->env.ctx, &active) != CMT_OK || !active) {
+        return CMT_OK;                       /* inert: nothing is sent */
+    }
+    buf  = (uint8_t *)malloc(cap);
+    msg  = (uint8_t *)malloc(cap + 64u);
+    abuf = (uint8_t *)malloc(cap);
+    if (buf == NULL || msg == NULL || abuf == NULL) {
+        free(buf); free(msg); free(abuf);
+        return CMT_FAULT;
+    }
+    for (;;) {
+        int64_t           he;
+        uint8_t           hash[CMT_TMHASH_SIZE];
+        size_t            len = 0, mlen = 0, i;
+        bool              found = false;
+        cmt_pb_evidence_t item;
+        cmt_pb_arena_t    ar;
+        int               r;
+
+        r = pool->store.next(pool->store.ctx, have_cursor, ch, chash, &he, hash,
+                             buf, cap, &len, &found);
+        if ((r != CMT_OK && r != CMT_REJECT) || !found) {
+            break;                           /* end, or a read failure */
+        }
+        have_cursor = true;
+        ch = he;
+        memcpy(chash, hash, CMT_TMHASH_SIZE);
+        if (r == CMT_REJECT) {
+            continue;                        /* longer than any message */
+        }
+        ar.buf = abuf; ar.cap = cap; ar.used = 0;
+        if (cmt_pb_evidence_unmarshal(buf, len, &item, &ar) != CMT_OK ||
+            cmt_evr_encode(&item, msg, cap + 64u, &mlen) != CMT_OK) {
+            continue;
+        }
+        for (i = 0; i < n_peers; i++) {
+            if (peer_heights[i] < 0 ||
+                cmt_evr_send_rule(peer_heights[i], he, max_age_blocks)
+                != CMT_EVR_SEND) {
+                continue;
+            }
+            (void)send(send_ctx, i, msg, mlen);
+        }
+    }
+    free(buf); free(msg); free(abuf);
+    return rc;
 }
