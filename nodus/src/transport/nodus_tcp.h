@@ -343,6 +343,14 @@ typedef struct nodus_tcp_conn {
      * other connection. */
     nodus_ws_ip_bucket_t   client_bucket;
     bool                   client_bucket_set;
+
+    /* The dnac_light_evidence per-connection submission bucket, in its
+     * theoretical-arrival-time form (nodus_witness_handlers.h,
+     * nodus_evidence_limiter_t). Zero = a full bucket. conn_alloc zeroes
+     * the object and conn_free frees it, so the bucket lives exactly as
+     * long as the connection — no table that an attacker can overflow to
+     * reset it. Node-local admission only. */
+    int64_t                evidence_tat_ns;
 } nodus_tcp_conn_t;
 
 /* ── Callbacks ───────────────────────────────────────────────────── */

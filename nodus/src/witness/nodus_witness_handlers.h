@@ -210,8 +210,9 @@ int nodus_witness_light_block_serve(nodus_light_block_limiter_t *lim,
  * PROTOCOL_ERROR. The method name is an implementation choice, beside
  * dnac_light_block.
  *
- * Order: the PER-CONNECTION bucket (before any decode), decode of the
- * request, ValidateBasic of the evidence, the cheap pool checks (rule set
+ * Order: the PER-CONNECTION bucket (kept in the connection object, before
+ * any decode), the node-wide PRE-DECODE cap (counts every submission that
+ * got that far), decode of the request, ValidateBasic of the evidence, the cheap pool checks (rule set
  * in force, not already pending or committed), and only THEN the
  * node-wide token — which stands in front of the expensive part, the
  * commit verification in the pool's AddEvidence (plan 5.4). So malformed,
@@ -225,6 +226,13 @@ int nodus_witness_light_block_serve(nodus_light_block_limiter_t *lim,
 #define NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC 1 /* set by measurement, plan §5.4 */
 #define NODUS_EVIDENCE_SUBMIT_INTERVAL_NS \
     (1000000000LL / (int64_t)NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC)
+
+/** A cheap node-wide cap that counts EVERY submission before any decode,
+ *  set high enough that honest traffic never meets it: it bounds the total
+ *  decode work whatever the number of connections. PLACEHOLDER. */
+#define NODUS_EVIDENCE_PREDECODE_RATE_PER_SEC 16 /* set by measurement, plan §5.4 */
+#define NODUS_EVIDENCE_PREDECODE_INTERVAL_NS \
+    (1000000000LL / (int64_t)NODUS_EVIDENCE_PREDECODE_RATE_PER_SEC)
 
 /** The per-connection rate in front of the cheap checks (a decode of up to
  *  1 MiB each). PLACEHOLDER, set by measurement like the node-wide one. */
@@ -245,6 +253,10 @@ bool nodus_witness_evidence_admit(nodus_evidence_limiter_t *lim,
 /** The same for one connection's bucket (NODUS_EVIDENCE_CONN_RATE_PER_SEC). */
 bool nodus_witness_evidence_conn_admit(nodus_evidence_limiter_t *lim,
                                        int64_t now_ns);
+/** The same for the node-wide pre-decode cap
+ *  (NODUS_EVIDENCE_PREDECODE_RATE_PER_SEC). */
+bool nodus_witness_evidence_predecode_admit(nodus_evidence_limiter_t *lim,
+                                            int64_t now_ns);
 
 /**
  * Per-connection admission, decode, ValidateBasic, the cheap pool checks,
@@ -257,6 +269,7 @@ bool nodus_witness_evidence_conn_admit(nodus_evidence_limiter_t *lim,
  *         NOT_FOUND, INTERNAL_ERROR).
  */
 int nodus_witness_evidence_submit(nodus_evidence_limiter_t *conn_lim,
+                                  nodus_evidence_limiter_t *predecode_lim,
                                   nodus_evidence_limiter_t *lim,
                                   int64_t now_ns, cmt_evpool_t *pool,
                                   const uint8_t *payload, size_t len,
@@ -264,6 +277,20 @@ int nodus_witness_evidence_submit(nodus_evidence_limiter_t *conn_lim,
                                   uint8_t **out, size_t *out_len,
                                   int *err_code, char *err_msg,
                                   size_t err_cap);
+
+struct nodus_tcp_conn;
+
+/** What the handler runs: `nodus_witness_evidence_submit` with the bucket
+ *  stored IN the connection object (nodus_tcp_conn_t.evidence_tat_ns — it
+ *  lives exactly as long as the connection) and the node's one pre-decode
+ *  and node-wide limiters. */
+int nodus_witness_evidence_submit_conn(struct nodus_tcp_conn *conn,
+                                       int64_t now_ns, cmt_evpool_t *pool,
+                                       const uint8_t *payload, size_t len,
+                                       uint32_t txn_id,
+                                       uint8_t **out, size_t *out_len,
+                                       int *err_code, char *err_msg,
+                                       size_t err_cap);
 
 #ifdef __cplusplus
 }
