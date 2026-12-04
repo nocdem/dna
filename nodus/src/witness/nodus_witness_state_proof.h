@@ -73,12 +73,15 @@ extern "C" {
 #endif
 
 #define NODUS_STATE_PROOF_MAX_KEYS   128u   /* D26 */
-#define NODUS_STATE_PROOF_KEY_MAX    64u
-#define NODUS_STATE_PROOF_LEGS       8
+/* HF-10 WP1 (plan §7.3): legs 9..13 exist from the SLASH generation, and leg
+ * 10's canonical key is two 64-byte hashes (128 bytes); the per-leg length is
+ * key_len_ok in the .c (legs 1-8 still hold at most 64 bytes there) */
+#define NODUS_STATE_PROOF_KEY_MAX    128u
+#define NODUS_STATE_PROOF_LEGS       13
 
 /** A decoded, validated request. */
 typedef struct {
-    int      leg;                                        /* 1..8            */
+    int      leg;                           /* 1..13 (9..13: generation >= 7) */
     size_t   n_keys;                                     /* 1..128          */
     size_t   key_len[NODUS_STATE_PROOF_MAX_KEYS];
     uint8_t  keys[NODUS_STATE_PROOF_MAX_KEYS][NODUS_STATE_PROOF_KEY_MAX];

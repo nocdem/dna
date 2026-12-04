@@ -332,6 +332,17 @@ extern "C" {
  *  field); a param-24 vote is refused unless the registry is at this
  *  generation (nodus_chain_config_stateful_rules_ex, param-24 rule (c)). */
 #define NODUS_RT_GEN_TRIE_BASE       NODUS_RT_GEN_ROOTS
+/** HF-10 (plan docs/plans/approved/2026-12-04-hf10.md §4.1, P-1 approved
+ *  2026-12-04): the SLASH generation, 7, built on the trie generation.
+ *  WP1 defines ONLY the number the generation-7 gates of the trie / schema
+ *  layer test (the second capture gate, the 8-pre flush ceiling, the SYS v8
+ *  composition, the proof service's v8 sequences); the descriptors
+ *  (SYSTEM 13 / CORE 12), the compiled table entry and NODUS_RT_GEN_MAX are
+ *  HF-10 WP4 / WP7's, so no registry can resolve to it yet and every test of
+ *  this number is false on every chain. */
+#define NODUS_RT_GEN_SLASH           ((uint32_t)7)
+/** The generation the SLASH generation is built on and switches FROM. */
+#define NODUS_RT_GEN_SLASH_BASE      NODUS_RT_GEN_TRIE
 #ifdef NODUS_EVM_ENABLED
 #define NODUS_RT_GEN_MAX             NODUS_RT_GEN_TRIE
 #else

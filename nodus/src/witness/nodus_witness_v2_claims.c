@@ -853,6 +853,15 @@ int nodus_rt_system_state_root(const nodus_domain_runtime_t *rt,
      * rule: the HF-9 edge rewrites the registry in phase 6b''''' of block
      * A-1, the 6c re-scan resolves the TRIE runtimes, so A-1's own SYSTEM
      * root is already v7. */
+    /* HF-10 WP1 (plan §7.3, P-5): the SLASH generation composes
+     * "NDS.SYS.v8" - the fourteen legs, validators / delegations /
+     * chain_config from the trie roots L9 / L10 / L13, slash records and
+     * committed evidence appended. The same edge rule: the HF-10 edge
+     * rewrites the registry in block A-1, so A-1's own SYSTEM root is
+     * already v8 (WP7 wires the edge; no registry resolves to generation 7
+     * before it). */
+    if (rt && rt->generation >= NODUS_RT_GEN_SLASH)
+        return nodus_witness_system_root_v8((nodus_witness_t *)w, out);
     if (rt && rt->generation >= NODUS_RT_GEN_TRIE)
         return nodus_witness_system_root_v7((nodus_witness_t *)w, out);
     if (rt && rt->generation >= NODUS_RT_GEN_ROOTS)

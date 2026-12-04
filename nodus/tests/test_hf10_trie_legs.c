@@ -74,6 +74,29 @@
  *     legs; "NDS.EVCOMMIT.v1" ‖ hash ‖ height BE8), differ from v7 over the
  *     same twelve legs, order-sensitive, NULL arguments refused.
  *  K. dirty_count: v2_trie_dirty only on an S20 database, both tables on S21.
+ *  L. THE GENERATION GATES (HF-10 continuation). nodus_witness_v2_trie_gate_
+ *     check / _flush_for_generation at generation 5, 6 and NODUS_RT_GEN_SLASH
+ *     (7): below S21 only generation 7 is refused; with the second gate 0 the
+ *     generations <= 6 agree and 7 is -1; after the edge only 7 agrees (the
+ *     first gate 1, the 42 triggers and a gate row are required too). The
+ *     8-pre flush is generation-aware and the gate must AGREE: generation 6
+ *     with the gate 1 and generation 7 with the gate 0 are -1 and flush
+ *     nothing, A-1 (edge, then 8-pre judged on generation 7) flushes legs
+ *     1-13 in one flush. THE CHOICE (recorded in the report): the ceiling
+ *     follows the generation as the plan says, the gate is an assertion.
+ *     The engine path cannot run at generation 7 before HF-10 WP7 adds the
+ *     compiled descriptors; here the generation is the function's argument.
+ *  M. nodus_rt_system_state_root: generation 6 -> SYS v7, generation >= 7 ->
+ *     SYS v8 (a synthetic runtime of that generation), v8 moves with a
+ *     validator write, a pending key is -1.
+ *  N. The proof composition sequences: legs 7-13 of "NDS.SYS.v8" at the
+ *     plan's positions (L9 0, L10 1, L11 12, L12 13, L13 2, L7 3, L8 6)
+ *     build, verify only in their generation's verifier, break on a changed
+ *     leg; legs 9-13 do not exist below generation 7; the generation-6 chain
+ *     (sys_v8 = 0) is the 12-leg "NDS.SYS.v7" one. Legs 1-6 / the STOR step
+ *     are the unchanged generation-6 ones (test_hf9_kat) and are not
+ *     re-proved here. A client or a service that cannot read 14-leg steps is
+ *     WP8's (nodus.h NODUS_DNAC_STATE_PROOF_MAX_LEGS 12).
  *
  * ── FLAGS / ENVIRONMENT ─────────────────────────────────────────────────
  *  register_witness_test (NODUS_WITNESS_INTERNAL_API); only where
@@ -120,12 +143,17 @@
 #include "witness/nodus_witness_v2_trie.h"
 #include "witness/nodus_witness_validator.h"
 #include "witness/nodus_witness_delegation.h"
+#include "witness/nodus_witness_roots_v2.h"
+#include "witness/nodus_witness_runtime.h"
+#include "witness/nodus_witness_v2_claims.h"
 
 #include "evm/trie/evm_trie.h"
 #include "evm/trie/evm_trie_full.h"
 
 #include "dnac/dnac.h"
 #include "dnac/ledger_roots_v2.h"
+#include "dnac/domain_wire.h"
+#include "dnac/ledger_ids.h"
 #include "crypto/hash/qgp_sha3.h"
 
 #include <stdio.h>
@@ -1346,6 +1374,217 @@ static int test_sys_v8(void) {
     return 0;
 }
 
+/* ── L: the generation-7 gate consistency and the flush ceiling ────── */
+
+static int test_gate_generation(void) {
+    const uint32_t G6 = NODUS_RT_GEN_TRIE, G7 = NODUS_RT_GEN_SLASH;
+    CHECK(G6 == 6 && G7 == 7 && NODUS_RT_GEN_SLASH_BASE == G6,
+          "L0: the SLASH generation is 7, built on the trie generation (P-1)");
+    fx_t a, fx;
+    /* a database below S21: no second gate, generation 7 impossible */
+    CHECK(fx_open(&a, 0) == 0, "L1: S20 fixture");
+    CHECK(nodus_witness_v2_trie_gate_check(a.w, G6) == 0 &&
+          nodus_witness_v2_trie_gate_check(a.w, 5) == 0 &&
+          nodus_witness_v2_trie_gate_check(a.w, G7) == -1,
+          "L1: below S21, generation 7 is -1, the others are fine");
+    fx_close(&a);
+
+    CHECK(fx_open(&fx, 1) == 0, "L2: S21 fixture");
+    sqlite3 *db = fx.w->db;
+    CHECK(nodus_witness_v2_trie_gate_check(fx.w, 5) == 0 &&
+          nodus_witness_v2_trie_gate_check(fx.w, G6) == 0 &&
+          nodus_witness_v2_trie_gate_check(fx.w, G7) == -1,
+          "L2: gate 0: generations <= 6 agree, generation 7 does not");
+    /* the generation-6 ceiling at gate 0 */
+    CHECK(begin(&fx) == 0 && nodus_witness_v2_trie_set_capture(fx.w, 1) == 0 &&
+          utxo_sql(db, 1, 5) == 0 && nodus_witness_v2_trie_build_all(fx.w) == 0,
+          "L3: old flag 1, a leg 1 write");
+    CHECK(nodus_witness_v2_trie_flush_for_generation(fx.w, G7) == -1 &&
+          q1(db, "SELECT COUNT(*) FROM v2_trie_dirty WHERE leg = 1") == 1,
+          "L3: a generation-7 flush with the gate 0 is -1 and flushes nothing");
+    CHECK(commit(&fx) == 0, "L3: commit");
+    CHECK(begin(&fx) == 0 && utxo_sql(db, 2, 6) == 0 &&
+          nodus_witness_v2_trie_flush_for_generation(fx.w, G6) == 0 &&
+          q1(db, "SELECT COUNT(*) FROM v2_trie_dirty") == 0 &&
+          commit(&fx) == 0, "L3: at generation 6 the flush is the 8-leg one");
+
+    /* the edge: block A-1 sets the gate; 8-pre then judges generation 7 */
+    CHECK(begin(&fx) == 0 && utxo_sql(db, 3, 7) == 0 &&
+          val_sql(db, 0x11, 1, 0) == 0 && roles_sql(db, 0x11) == 0,
+          "L4: block A-1");
+    CHECK(nodus_witness_v2_trie_g7_edge(fx.w) == 0, "L4: edge");
+    CHECK(val_sql(db, 0x12, 2, 0) == 0 && roles_sql(db, 0x12) == 0,
+          "L4: a write after the edge");
+    CHECK(nodus_witness_v2_trie_flush_for_generation(fx.w, G6) == -1 &&
+          q1(db, "SELECT COUNT(*) FROM v2_trie_dirty WHERE leg = 1") == 1 &&
+          q1(db, "SELECT COUNT(*) FROM v2_trie_dirty WHERE leg = 9") == 1,
+          "L4: the registry still at 6 with the gate 1 is -1 (the edge "
+          "switched one and not the other), nothing flushed");
+    CHECK(nodus_witness_v2_trie_flush_for_generation(fx.w, G7) == 0 &&
+          q1(db, "SELECT COUNT(*) FROM v2_trie_dirty") == 0,
+          "L4: A-1 at generation 7 flushes legs 1-13 in one flush");
+    CHECK(commit(&fx) == 0 && verify_legs(&fx, "L4") == 0,
+          "L4: legs 9-13 = oracle");
+    CHECK(nodus_witness_v2_trie_gate_check(fx.w, G7) == 0 &&
+          nodus_witness_v2_trie_gate_check(fx.w, G6) == -1,
+          "L5: the block-start check: gate 1 agrees with 7 only");
+    CHECK(begin(&fx) == 0 && nodus_witness_v2_trie_set_capture(fx.w, 0) == 0 &&
+          commit(&fx) == 0 &&
+          nodus_witness_v2_trie_gate_check(fx.w, G7) == -1,
+          "L5: generation 7 with the first gate 0 is -1");
+    CHECK(begin(&fx) == 0 && nodus_witness_v2_trie_set_capture(fx.w, 1) == 0 &&
+          commit(&fx) == 0 && run_sql(db, "DROP TRIGGER v2_trie_l12_del") == 0 &&
+          nodus_witness_v2_trie_gate_check(fx.w, G7) == -1,
+          "L5: generation 7 with one of the 42 triggers missing is -1");
+    CHECK(run_sql(db, "DELETE FROM v2_trie_state_g7") == 0 &&
+          nodus_witness_v2_trie_gate_check(fx.w, G6) == -1 &&
+          nodus_witness_v2_trie_gate_check(fx.w, G7) == -1,
+          "L5: a missing gate row is -1 at every generation");
+    fx_close(&fx);
+    return 0;
+}
+
+/* ── M: nodus_rt_system_state_root selects SYS v8 from generation 7 ── */
+
+static int test_rt_dispatch(void) {
+    fx_t fx;
+    CHECK(fx_open(&fx, 1) == 0, "M0: S21 fixture");
+    CHECK(begin(&fx) == 0 && nodus_witness_v2_trie_set_capture(fx.w, 1) == 0 &&
+          nodus_witness_v2_trie_build_all(fx.w) == 0 && commit(&fx) == 0,
+          "M0: legs 1-8");
+    CHECK(run_edge(&fx) == 0, "M0: legs 9-13");
+    nodus_domain_runtime_t *rt = calloc(1, sizeof(*rt));
+    CHECK(rt != NULL, "M0: runtime");
+    uint8_t v7[64], v8[64], r6[64], r7[64], r5[64];
+    rt->domain_id = DNA_DOMAIN_SYSTEM;
+    CHECK(nodus_witness_system_root_v7(fx.w, v7) == 0 &&
+          nodus_witness_system_root_v8(fx.w, v8) == 0 &&
+          memcmp(v7, v8, 64) != 0, "M1: both compositions read, and differ");
+    rt->generation = NODUS_RT_GEN_TRIE;
+    CHECK(nodus_rt_system_state_root(rt, fx.w, r6) == 0 &&
+          memcmp(r6, v7, 64) == 0, "M2: generation 6 composes SYS v7");
+    rt->generation = NODUS_RT_GEN_SLASH;
+    CHECK(nodus_rt_system_state_root(rt, fx.w, r7) == 0 &&
+          memcmp(r7, v8, 64) == 0, "M3: generation 7 composes SYS v8");
+    rt->generation = NODUS_RT_GEN_SLASH + 1;
+    CHECK(nodus_rt_system_state_root(rt, fx.w, r5) == 0 &&
+          memcmp(r5, v8, 64) == 0, "M3: and every later one");
+    /* the v8 root follows L9-L13: a validator write moves it */
+    CHECK(begin(&fx) == 0 && val_sql(fx.w->db, 0x11, 1, 0) == 0 &&
+          roles_sql(fx.w->db, 0x11) == 0 && flush13_commit(&fx) == 0,
+          "M4: a validator written");
+    uint8_t v8b[64], v7b[64];
+    CHECK(nodus_witness_system_root_v8(fx.w, v8b) == 0 &&
+          memcmp(v8, v8b, 64) != 0, "M4: v8 moved");
+    CHECK(nodus_witness_system_root_v7(fx.w, v7b) == 0, "M4: v7 still reads");
+    /* a pending key: never a stale root */
+    CHECK(begin(&fx) == 0 && evc_sql(fx.w->db, 0x31, 3) == 0 &&
+          nodus_witness_system_root_v8(fx.w, v8b) == -1, "M5: pending key");
+    CHECK(rollback(&fx) == 0, "M5: rollback");
+    free(rt);
+    fx_close(&fx);
+    return 0;
+}
+
+/* ── N: the proof composition sequences of generation 7 ─────────────── */
+
+static int test_proof_v8(void) {
+    uint8_t sys[14][64], core[7][64], stor[4][64];
+    for (int i = 0; i < 14; i++) memset(sys[i], 0x40 + i, 64);
+    for (int i = 0; i < 7; i++) memset(core[i], 0x10 + i, 64);
+    for (int i = 0; i < 4; i++) memset(stor[i], 0x20 + i, 64);
+    /* the plan's positions (§7.3), written here independently */
+    static const int pos8[14] = { 0, 0, 0, 0, 0, 0, 0, 3, 6, 0, 1, 12, 13, 2 };
+    /* index = leg; legs 7..13 are the SYSTEM-only ones */
+    uint8_t root8[64], root7[64];
+    CHECK(dna_v2_system_root_v8(sys[0], sys[1], sys[2], sys[3], sys[4],
+          sys[5], sys[6], sys[7], sys[8], sys[9], sys[10], sys[11], sys[12],
+          sys[13], root8) == 0 &&
+          dna_v2_system_root_v7(sys[0], sys[1], sys[2], sys[3], sys[4],
+          sys[5], sys[6], sys[7], sys[8], sys[9], sys[10], sys[11], root7) == 0,
+          "N0: the two SYSTEM roots");
+    dna_v2_domain_head_t head;
+    memset(&head, 0, sizeof(head));
+    head.domain_id = DNA_DOMAIN_SYSTEM;
+    head.domain_height = 5;
+    head.last_updated_global_height = 5;
+    head.ruleset_version = 13;
+    head.status = (uint8_t)DNA_DOMST_ACTIVE;
+    uint8_t luh[1][64];
+    memset(luh[0], 0x77, 64);
+
+    for (int v8 = 0; v8 <= 1; v8++) {
+        memcpy(head.domain_state_root, v8 ? root8 : root7, 64);
+        dna_v2_proof_legs_t in;
+        memset(&in, 0, sizeof(in));
+        in.core = (const uint8_t (*)[64])core;
+        in.stor = (const uint8_t (*)[64])stor;
+        in.sys = (const uint8_t (*)[64])sys;
+        in.heads = &head;
+        in.luh = (const uint8_t (*)[64])luh;
+        in.n_heads = 1;
+        memset(in.replay, 0x88, 64);
+        in.sys_v8 = v8;
+        uint8_t dr[64], want_app[64];
+        CHECK(dna_v2_domains_root_v2(&head, (const uint8_t (*)[64])luh, 1, dr)
+              == 0 && dna_v2_global_root_v2(dr, in.replay, want_app) == 0,
+              "N1: the expected AppHash, from the public functions");
+        const int top = v8 ? 13 : 8;
+        for (int leg = 7; leg <= top; leg++) {
+            dna_v2_proof_step_t *st = calloc(DNA_V2_PROOF_STEPS_MAX,
+                                             sizeof(*st));
+            CHECK(st != NULL, "N2: alloc");
+            size_t ns = 0;
+            uint8_t lr[64], app[64];
+            int pos = v8 ? pos8[leg] : (leg == 7 ? 3 : 6);
+            CHECK(dna_v2_state_proof_cp_build(leg, &in, st, &ns, lr, app) == 0 &&
+                  ns == 4 && memcmp(lr, sys[pos], 64) == 0 &&
+                  memcmp(app, want_app, 64) == 0 &&
+                  st[0].n_legs == (v8 ? 14u : 12u) && st[0].i == (uint64_t)pos,
+                  "N2: the chain starts at the plan's position and ends at "
+                  "the AppHash");
+            CHECK((v8 ? dna_v2_state_proof_cp_verify_v8(leg, lr, st, ns, app)
+                      : dna_v2_state_proof_cp_verify(leg, lr, st, ns, app))
+                      == 0, "N2: verifies in its own generation");
+            CHECK((v8 ? dna_v2_state_proof_cp_verify(leg, lr, st, ns, app)
+                      : dna_v2_state_proof_cp_verify_v8(leg, lr, st, ns, app))
+                      != 0, "N2: and in the other one it does not");
+            st[0].legs[pos][0] ^= 1;
+            CHECK((v8 ? dna_v2_state_proof_cp_verify_v8(leg, lr, st, ns, app)
+                      : dna_v2_state_proof_cp_verify(leg, lr, st, ns, app))
+                      != 0, "N2: a changed leg breaks it");
+            free(st);
+        }
+        if (!v8) {
+            dna_v2_proof_step_t *st = calloc(DNA_V2_PROOF_STEPS_MAX,
+                                             sizeof(*st));
+            size_t ns = 0;
+            CHECK(st && dna_v2_state_proof_cp_build(9, &in, st, &ns, NULL,
+                                                    NULL) == -1,
+                  "N3: legs 9-13 do not exist below generation 7");
+            free(st);
+        }
+    }
+    {
+        dna_v2_proof_legs_t in;
+        dna_v2_proof_step_t *st = calloc(DNA_V2_PROOF_STEPS_MAX, sizeof(*st));
+        size_t ns = 0;
+        memset(&in, 0, sizeof(in));
+        in.core = (const uint8_t (*)[64])core;
+        in.stor = (const uint8_t (*)[64])stor;
+        in.sys = (const uint8_t (*)[64])sys;
+        in.heads = &head;
+        in.luh = (const uint8_t (*)[64])luh;
+        in.n_heads = 1;
+        in.sys_v8 = 1;
+        CHECK(st && dna_v2_state_proof_cp_build(14, &in, st, &ns, NULL, NULL)
+                  == -1 && dna_v2_state_proof_cp_build(0, &in, st, &ns, NULL,
+                  NULL) == -1, "N4: leg 14 and leg 0 are refused");
+        free(st);
+    }
+    return 0;
+}
+
 /* ── K: dirty_count by schema rung ────────────────────────────────── */
 
 static int test_dirty_count(void) {
@@ -1381,6 +1620,9 @@ int main(void) {
     rc |= rc ? 0 : test_l11_open_row();
     rc |= rc ? 0 : test_sys_v8();
     rc |= rc ? 0 : test_dirty_count();
+    rc |= rc ? 0 : test_gate_generation();
+    rc |= rc ? 0 : test_rt_dispatch();
+    rc |= rc ? 0 : test_proof_v8();
     if (rc) {
         fprintf(stderr, "test_hf10_trie_legs: FAILED (%d checks passed before "
                 "the failure)\n", g_checks);

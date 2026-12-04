@@ -9,6 +9,7 @@
 #include "witness/nodus_witness_merkle.h"   /* nodus_witness_merkle_leaf_hash */
 #include "witness/nodus_witness_v2_schema.h"
 #include "witness/nodus_witness_v2_storage.h"   /* g_nodus_storage_work (T-9) */
+#include "witness/nodus_witness_runtime.h"      /* HF-10: NODUS_RT_GEN_SLASH */
 #include "witness/nodus_witness_validator.h"    /* HF-10: L9 v2 row reader   */
 #include "witness/nodus_witness_delegation.h"   /* HF-10: L10 v2 row reader  */
 
@@ -1523,6 +1524,66 @@ int nodus_witness_v2_trie_flush_ex(nodus_witness_t *w, int max_leg) {
 
 int nodus_witness_v2_trie_flush(nodus_witness_t *w) {
     return nodus_witness_v2_trie_flush_ex(w, NODUS_V2_TRIE_LEGS);
+}
+
+/* ── HF-10 WP1: the generation-7 gate consistency (plan §4.3) ──────────── */
+
+/* the cheap half: the second gate agrees with the generation (a read per
+ * call, no shape check); `full` adds the generation-7 half of the shape /
+ * first-gate check */
+static int gate_agrees(nodus_witness_t *w, uint32_t gen, int full) {
+    if (!w || !w->db) return -1;
+    uint32_t ver = 0;
+    if (nodus_witness_db_schema_version(w, &ver) != 0) return -1;
+    const int g7_gen = gen >= NODUS_RT_GEN_SLASH;
+    if (ver < NODUS_V2_SCHEMA_VERSION_S21) {
+        if (g7_gen) {
+            QGP_LOG_ERROR(LOG_TAG, "generation %u needs schema %u and the "
+                          "database is at %u", (unsigned)gen,
+                          (unsigned)NODUS_V2_SCHEMA_VERSION_S21,
+                          (unsigned)ver);
+            return -1;
+        }
+        return 0;                 /* no second gate below S21 */
+    }
+    int g7 = -1;
+    if (nodus_witness_db_s21_trie_capture(w, &g7) != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "the second capture gate is missing or "
+                      "unreadable");
+        return -1;
+    }
+    if (g7 != (g7_gen ? 1 : 0)) {
+        QGP_LOG_ERROR(LOG_TAG, "generation %u needs the second capture gate "
+                      "%d, it is %d", (unsigned)gen, g7_gen ? 1 : 0, g7);
+        return -1;
+    }
+    if (g7_gen && full) {
+        int g6 = -1;
+        if (nodus_witness_db_s20_trie_capture(w, &g6) != 0 || g6 != 1 ||
+            nodus_witness_db_s20_trie_shape_ok(w) != 1 ||
+            nodus_witness_db_s21_shape_ok(w) != 1) {
+            QGP_LOG_ERROR(LOG_TAG, "generation %u needs the first gate 1 and "
+                          "all 42 dirty-capture triggers with their tables",
+                          (unsigned)gen);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int nodus_witness_v2_trie_gate_check(nodus_witness_t *w, uint32_t gen) {
+    return gate_agrees(w, gen, 1);
+}
+
+int nodus_witness_v2_trie_flush_for_generation(nodus_witness_t *w,
+                                               uint32_t gen) {
+    if (!w || !w->db) return -1;
+    /* the ceiling follows the generation; the gate must AGREE (a mismatch
+     * is a FAULT, never a flush to the other ceiling) */
+    if (gate_agrees(w, gen, 0) != 0) return -1;
+    return nodus_witness_v2_trie_flush_ex(w, gen >= NODUS_RT_GEN_SLASH
+                                              ? NODUS_V2_TRIE_LEGS_G7
+                                              : NODUS_V2_TRIE_LEGS);
 }
 
 /* ── HF-10 WP1: the second capture gate, the build of legs 9-13, the

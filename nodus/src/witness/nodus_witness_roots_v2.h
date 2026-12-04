@@ -245,6 +245,18 @@ int nodus_witness_system_root_v6(nodus_witness_t *w, uint8_t out[64]);
  *  without NODUS_EVM_ENABLED answers -1. @return 0 / -1. */
 int nodus_witness_system_root_v7(nodus_witness_t *w, uint8_t out[64]);
 
+/** HF-10 WP1 (plan docs/plans/approved/2026-12-04-hf10.md §7.3, P-5):
+ *  system_state_root v8 ("NDS.SYS.v8", fourteen legs, dna_v2_system_root_v8):
+ *  the committed trie roots of L9 (validators), L10 (delegations) and L13
+ *  (chain_config_history) at the first three positions, the v7 legs as v7
+ *  reads them, then L11 (slash records) and L12 (committed evidence). PURE
+ *  reads of v2_trie_roots (a pending dirty key of a leg, a missing or
+ *  malformed row is -1, never a stale root). Selected ONLY by the SYSTEM
+ *  state-root hook of a runtime of generation >= NODUS_RT_GEN_SLASH
+ *  (nodus_rt_system_state_root). A build without NODUS_EVM_ENABLED answers
+ *  -1. @return 0 / -1. */
+int nodus_witness_system_root_v8(nodus_witness_t *w, uint8_t out[64]);
+
 /** HF-9 WP3: storage_root v3 ("NDS.STOR.v3"): registry_root (trie L5),
  *  sets_root, reports_root, segments_root (trie L6) — read by
  *  nodus_witness_system_root_v7 only. -1 as above. @return 0 / -1. */
@@ -408,7 +420,10 @@ int nodus_witness_global_root_v2_shadow(nodus_witness_t *w,
 typedef struct {
     uint8_t core[7][64];
     uint8_t stor[4][64];
-    uint8_t sys[12][64];
+    uint8_t sys[14][64];              /* 12 SYS v7 legs, or (sys_v8) 14 v8 legs */
+    int     sys_v8;                   /* HF-10: 1 = the SYSTEM root is "NDS.SYS.v8"
+                                       * (generation >= NODUS_RT_GEN_SLASH), sys[]
+                                       * holds 14 legs; 0 = v7, 12 legs */
     dna_v2_domain_head_t *heads;      /* malloc'd, n_heads entries */
     uint8_t (*luh)[64];               /* malloc'd, luh[j] belongs to heads[j] */
     size_t  n_heads;

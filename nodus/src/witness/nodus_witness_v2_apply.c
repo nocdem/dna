@@ -567,6 +567,16 @@ static int doms_roots_on(const dom_ctx_t *doms, size_t n) {
  * set, so block A-1 — whose registry the edge moved 5 -> 6 — already
  * flushes the writes that follow the edge (§7.3 "Tries" row). A SYSTEM
  * without a resolved runtime answers 0, doms_roots_on's own NULL rule. */
+/* HF-10 WP1: the generation of the working set's SYSTEM runtime (0 when
+ * there is none), the value the generation-aware phases judge on. */
+__attribute__((unused))     /* used by the EVM-only 8-pre flush */
+static uint32_t doms_system_generation(const dom_ctx_t *doms, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (doms[i].domain_id == DNA_DOMAIN_SYSTEM)
+            return doms[i].rt != NULL ? doms[i].rt->generation : 0;
+    return 0;
+}
+
 static int doms_trie_on(const dom_ctx_t *doms, size_t n) {
     for (size_t i = 0; i < n; i++)
         if (doms[i].domain_id == DNA_DOMAIN_SYSTEM)
@@ -5843,19 +5853,23 @@ static int v2_apply_block_body(nodus_witness_t *w, nodus_v2_block_t *blk) {
          * flush drains legs 1-8 only (and 13-bis would fault on the first
          * validator write), a missing row would leave the triggers' WHEN
          * NULL — silently off — so both are a node FAULT before any item
-         * runs. The generation >= 7 half (both gates 1 and all 42 triggers)
-         * needs the named generation 7 of HF-10 WP7 and is added there. */
-        if (ver >= NODUS_V2_SCHEMA_VERSION_S21 && gen <= NODUS_RT_GEN_TRIE) {
-            int g7 = -1;
-            if (nodus_witness_db_s21_trie_capture(w, &g7) != 0 || g7 != 0) {
-                V2AP_FAULT("cometbft lane: the second trie capture gate "
-                           "v2_trie_state_g7.capture is %s - generation %u "
-                           "needs it 0; nothing about the block was judged",
-                           g7 < 0 ? "missing or unreadable" : "1",
-                           (unsigned)gen);
-                return -2;
-            }
+         * runs. From the SLASH generation (7) BOTH gates must read 1 and all
+         * 42 dirty-capture triggers with the S21 tables must be intact, and
+         * the schema must be S21 (nodus_witness_v2_trie_gate_check, which
+         * holds the whole rule so it can be tested at both generations). */
+#ifdef NODUS_EVM_ENABLED
+        if (nodus_witness_v2_trie_gate_check(w, gen) != 0) {
+            V2AP_FAULT("cometbft lane: generation %u needs the second trie "
+                       "capture gate v2_trie_state_g7.capture %d (and, from "
+                       "generation %u, the first gate 1, schema S21 and all "
+                       "42 dirty-capture triggers); it is missing, "
+                       "unreadable or disagrees - reason in the log; "
+                       "nothing about the block was judged",
+                       (unsigned)gen, gen >= NODUS_RT_GEN_SLASH ? 1 : 0,
+                       (unsigned)NODUS_RT_GEN_SLASH);
+            return -2;
         }
+#endif
         /* The HOST owns the transaction (D-23 rev 5 (5)): this entry
          * issues no BEGIN, no COMMIT and no ROLLBACK, so being called
          * outside one would silently autocommit every statement below
@@ -7234,30 +7248,17 @@ cmt_claim_failed:
     if (doms_trie_on(doms, n_dom)) {
 #ifdef NODUS_EVM_ENABLED
         /* HF-10 WP1 (plan §4.3: "the flush leg loop becomes generation-
-         * aware"): the flush ceiling is 8 (the HF-9 legs) until the HF-10
-         * edge has turned the second capture gate on, and 13 from then on.
-         * The gate is the committed, in-transaction flag the edge sets in
-         * block A-1 BEFORE this phase (so A-1 already flushes legs 1-13,
-         * plan §4.2 step 5) and that only the edge or a generation >= 7
-         * genesis ever writes; below S21 there is no gate and the ceiling is
-         * 8. A gate that cannot be read is a node FAULT, never a default. */
-        int max_leg = NODUS_V2_TRIE_LEGS;
-        {
-            uint32_t sver = 0;
-            int g7 = 0;
-            if (nodus_witness_db_schema_version(w, &sver) != 0 ||
-                (sver >= NODUS_V2_SCHEMA_VERSION_S21 &&
-                 nodus_witness_db_s21_trie_capture(w, &g7) != 0)) {
-                V2AP_FAULT("phase 8-pre: the second trie capture gate "
-                           "(schema S21) is unreadable on this node at "
-                           "height %llu - the flush ceiling cannot be "
-                           "decided; nothing about the block was judged",
-                           (unsigned long long)blk->global_height);
-                goto fail_fault;
-            }
-            if (g7) max_leg = NODUS_V2_TRIE_LEGS_G7;
-        }
-        if (nodus_witness_v2_trie_flush_ex(w, max_leg) != 0) {
+         * aware"): the ceiling is 8 (the HF-9 legs) below the SLASH
+         * generation and 13 from it, judged on the generation of the POST-6c
+         * working set exactly like the rest of this phase (so block A-1,
+         * whose registry the HF-10 edge moved, already flushes legs 1-13,
+         * plan §4.2 step 5). The second capture gate must AGREE with that
+         * generation (0 below, 1 from it): a disagreement - an edge that
+         * switched the registry without turning the gate on, or the
+         * reverse - is a node FAULT here, never a flush to the other
+         * ceiling (nodus_witness_v2_trie_flush_for_generation). */
+        if (nodus_witness_v2_trie_flush_for_generation(
+                w, doms_system_generation(doms, n_dom)) != 0) {
             V2AP_FAULT("phase 8-pre: the keyed-trie flush failed on this "
                        "node at height %llu (an unreadable or malformed "
                        "row, a trie or store fault - reason in the log); "

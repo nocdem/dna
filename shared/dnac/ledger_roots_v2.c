@@ -1710,15 +1710,19 @@ typedef struct {
 #define CP_CORE(p) { DNA_V2_PROOF_STEP_COMPOSE, TAG_CORE_V4, CPSRC_CORE, 7,  p }
 #define CP_STOR(p) { DNA_V2_PROOF_STEP_COMPOSE, TAG_STOR_V3, CPSRC_STOR, 4,  p }
 #define CP_SYS(p)  { DNA_V2_PROOF_STEP_COMPOSE, TAG_SYS_V7,  CPSRC_SYS,  12, p }
+/* HF-10: the generation-7 SYSTEM composition, 14 legs */
+#define CP_SYS8(p) { DNA_V2_PROOF_STEP_COMPOSE, TAG_SYS_V8,  CPSRC_SYS,  14, p }
 #define CP_HEAD    { DNA_V2_PROOF_STEP_HEAD,    NULL,        0,          0,  0 }
 #define CP_MERKLE  { DNA_V2_PROOF_STEP_MERKLE,  TAG_DOMNODE, 0,          0,  0 }
 #define CP_GLOBAL  { DNA_V2_PROOF_STEP_COMPOSE, TAG_GLOBAL2, CPSRC_GLOBAL, 2, 0 }
 
-static const struct {
+typedef struct {
     size_t    n;
     uint32_t  domain;        /* the HEAD step's domain id                   */
     cp_spec_t s[DNA_V2_PROOF_STEPS_MAX];
-} CP_SEQ[9] = {
+} cp_seq_t;
+
+static const cp_seq_t CP_SEQ[9] = {
     [1] = { 4, DNA_DOMAIN_CORE,   { CP_CORE(0), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
     [2] = { 4, DNA_DOMAIN_CORE,   { CP_CORE(1), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
     [3] = { 4, DNA_DOMAIN_CORE,   { CP_CORE(3), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
@@ -1730,6 +1734,37 @@ static const struct {
     [7] = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS(3), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
     [8] = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS(6), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
 };
+
+/* HF-10 (plan §7.3): the sequences of generation 7. Legs 1-4 (CORE) and the
+ * STOR step of legs 5 / 6 are the generation-6 ones; every SYSTEM
+ * composition is "NDS.SYS.v8" (14 legs, positions of dna_v2_system_root_v8:
+ * validator 0, delegation 1, chain_config 2, validator_set 3, storage 8,
+ * attendance 6, slash_record 12, committed_evidence 13). */
+static const cp_seq_t CP_SEQ8[14] = {
+    [1]  = { 4, DNA_DOMAIN_CORE,   { CP_CORE(0), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [2]  = { 4, DNA_DOMAIN_CORE,   { CP_CORE(1), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [3]  = { 4, DNA_DOMAIN_CORE,   { CP_CORE(3), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [4]  = { 4, DNA_DOMAIN_CORE,   { CP_CORE(4), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [5]  = { 5, DNA_DOMAIN_SYSTEM, { CP_STOR(0), CP_SYS8(8), CP_HEAD,
+                                     CP_MERKLE, CP_GLOBAL } },
+    [6]  = { 5, DNA_DOMAIN_SYSTEM, { CP_STOR(3), CP_SYS8(8), CP_HEAD,
+                                     CP_MERKLE, CP_GLOBAL } },
+    [7]  = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS8(3), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [8]  = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS8(6), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [9]  = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS8(0), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [10] = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS8(1), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [11] = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS8(12), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [12] = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS8(13), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [13] = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS8(2), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+};
+
+/* the compiled sequence of `leg` for the SYSTEM composition in force, or NULL
+ * for a leg outside the generation's range (1..8 below the SLASH generation,
+ * 1..13 from it) */
+static const cp_seq_t *cp_seq_of(int leg, int v8) {
+    if (v8) return (leg >= 1 && leg <= 13) ? &CP_SEQ8[leg] : NULL;
+    return (leg >= 1 && leg <= 8) ? &CP_SEQ[leg] : NULL;
+}
 
 static int cp_compose_hash(const uint8_t *tag,
                            const uint8_t (*legs)[DNA_V2_ROOT_LEN], size_t n,
@@ -1759,10 +1794,11 @@ int dna_v2_state_proof_cp_build(int leg, const dna_v2_proof_legs_t *in,
                                 uint8_t lr_out[DNA_V2_ROOT_LEN],
                                 uint8_t app_hash_out[DNA_V2_ROOT_LEN]) {
     if (n_steps) *n_steps = 0;
-    if (leg < 1 || leg > 8 || !in || !steps || !n_steps || !in->core ||
+    const cp_seq_t *seq = in ? cp_seq_of(leg, in->sys_v8) : NULL;
+    if (!seq || !steps || !n_steps || !in->core ||
         !in->stor || !in->sys || !in->heads || !in->luh || in->n_heads == 0)
         return -1;
-    const size_t ns = CP_SEQ[leg].n;
+    const size_t ns = seq->n;
     /* the heads are the committed ones: SYSTEM first, strictly ascending id
      * (dna_v2_domains_root_v2's own preconditions) */
     if (in->heads[0].domain_id != DNA_DOMAIN_SYSTEM) return -1;
@@ -1777,7 +1813,7 @@ int dna_v2_state_proof_cp_build(int leg, const dna_v2_proof_legs_t *in,
     memset(steps, 0, ns * sizeof(*steps));
 
     for (size_t s = 0; s < ns; s++) {
-        const cp_spec_t *sp = &CP_SEQ[leg].s[s];
+        const cp_spec_t *sp = &seq->s[s];
         dna_v2_proof_step_t *st = &steps[s];
         st->t = sp->kind;
         if (sp->kind == DNA_V2_PROOF_STEP_COMPOSE) {
@@ -1810,7 +1846,7 @@ int dna_v2_state_proof_cp_build(int leg, const dna_v2_proof_legs_t *in,
             if (!have_x) goto done;
             size_t j = in->n_heads;
             for (size_t k = 0; k < in->n_heads; k++)
-                if (in->heads[k].domain_id == CP_SEQ[leg].domain) { j = k; break; }
+                if (in->heads[k].domain_id == seq->domain) { j = k; break; }
             if (j == in->n_heads) goto done;                 /* no such head  */
             if (memcmp(in->heads[j].domain_state_root, x, DNA_V2_ROOT_LEN) != 0)
                 goto done;          /* the head commits another state root    */
@@ -1851,17 +1887,17 @@ done:
     return rc;
 }
 
-int dna_v2_state_proof_cp_verify(int leg, const uint8_t lr[DNA_V2_ROOT_LEN],
-                                 const dna_v2_proof_step_t *steps,
-                                 size_t n_steps,
-                                 const uint8_t app_hash[DNA_V2_ROOT_LEN]) {
-    if (leg < 1 || leg > 8 || !lr || !steps || !app_hash) return -1;
-    if (n_steps != CP_SEQ[leg].n) return -1;       /* the compiled sequence  */
+static int cp_verify_impl(int leg, int v8, const uint8_t lr[DNA_V2_ROOT_LEN],
+                          const dna_v2_proof_step_t *steps, size_t n_steps,
+                          const uint8_t app_hash[DNA_V2_ROOT_LEN]) {
+    const cp_seq_t *seq = cp_seq_of(leg, v8);
+    if (!seq || !lr || !steps || !app_hash) return -1;
+    if (n_steps != seq->n) return -1;              /* the compiled sequence  */
     uint8_t x[DNA_V2_ROOT_LEN];
     memcpy(x, lr, DNA_V2_ROOT_LEN);
 
     for (size_t s = 0; s < n_steps; s++) {
-        const cp_spec_t *sp = &CP_SEQ[leg].s[s];
+        const cp_spec_t *sp = &seq->s[s];
         const dna_v2_proof_step_t *st = &steps[s];
         if (st->t != sp->kind) return -1;
         if (sp->kind == DNA_V2_PROOF_STEP_COMPOSE) {
@@ -1876,7 +1912,7 @@ int dna_v2_state_proof_cp_verify(int leg, const uint8_t lr[DNA_V2_ROOT_LEN],
             const uint32_t dom = ((uint32_t)st->head[0] << 24) |
                                  ((uint32_t)st->head[1] << 16) |
                                  ((uint32_t)st->head[2] << 8) | st->head[3];
-            if (dom != CP_SEQ[leg].domain) return -1;     /* the leg's domain */
+            if (dom != seq->domain) return -1;            /* the leg's domain */
             if (memcmp(st->head + 4, x, DNA_V2_ROOT_LEN) != 0) return -1;
             if (cp_head_hash(st->head, st->luh, x) != 0) return -1;
         } else {
@@ -1888,4 +1924,18 @@ int dna_v2_state_proof_cp_verify(int leg, const uint8_t lr[DNA_V2_ROOT_LEN],
         }
     }
     return memcmp(x, app_hash, DNA_V2_ROOT_LEN) == 0 ? 0 : -1;
+}
+
+int dna_v2_state_proof_cp_verify(int leg, const uint8_t lr[DNA_V2_ROOT_LEN],
+                                 const dna_v2_proof_step_t *steps,
+                                 size_t n_steps,
+                                 const uint8_t app_hash[DNA_V2_ROOT_LEN]) {
+    return cp_verify_impl(leg, 0, lr, steps, n_steps, app_hash);
+}
+
+int dna_v2_state_proof_cp_verify_v8(int leg, const uint8_t lr[DNA_V2_ROOT_LEN],
+                                    const dna_v2_proof_step_t *steps,
+                                    size_t n_steps,
+                                    const uint8_t app_hash[DNA_V2_ROOT_LEN]) {
+    return cp_verify_impl(leg, 1, lr, steps, n_steps, app_hash);
 }

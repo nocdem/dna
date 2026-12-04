@@ -1392,7 +1392,8 @@ int dna_v2_global_root_v2(const uint8_t domains_root[64],
 #define DNA_V2_PROOF_STEP_COMPOSE   1
 #define DNA_V2_PROOF_STEP_HEAD      2
 #define DNA_V2_PROOF_STEP_MERKLE    3
-#define DNA_V2_PROOF_LEGS_MAX       12   /* the widest composition: SYS v7 */
+#define DNA_V2_PROOF_LEGS_MAX       14   /* the widest composition: SYS v8
+                                          * (HF-10; SYS v7 has 12)          */
 #define DNA_V2_PROOF_STEPS_MAX      5    /* the longest sequence: L5 / L6   */
 #define DNA_V2_PROOF_SIB_MAX        64   /* ceil(log2(2^64)): n is a u64    */
 
@@ -1437,11 +1438,15 @@ int dna_v2_merkle_apply(const uint8_t node_tag[16],
 typedef struct {
     const uint8_t (*core)[DNA_V2_ROOT_LEN];      /* 7                       */
     const uint8_t (*stor)[DNA_V2_ROOT_LEN];      /* 4                       */
-    const uint8_t (*sys)[DNA_V2_ROOT_LEN];       /* 12                      */
+    const uint8_t (*sys)[DNA_V2_ROOT_LEN];       /* 12, or 14 when sys_v8   */
     const dna_v2_domain_head_t *heads;           /* n_heads, ascending id   */
     const uint8_t (*luh)[DNA_V2_ROOT_LEN];       /* luh[j] belongs to heads[j] */
     size_t  n_heads;
     uint8_t replay[DNA_V2_ROOT_LEN];
+    int     sys_v8;     /* HF-10: 1 = the SYSTEM composition is "NDS.SYS.v8"
+                         * (14 legs in `sys`) and legs 9..13 exist; 0 (a
+                         * zero-initialised struct) = "NDS.SYS.v7", legs
+                         * 1..8, exactly the generation-6 behaviour       */
 } dna_v2_proof_legs_t;
 
 /** Build the composition steps of leg `leg` (1..8) from `in`: the compiled
@@ -1470,6 +1475,20 @@ int dna_v2_state_proof_cp_verify(int leg, const uint8_t lr[DNA_V2_ROOT_LEN],
                                  const dna_v2_proof_step_t *steps,
                                  size_t n_steps,
                                  const uint8_t app_hash[DNA_V2_ROOT_LEN]);
+
+/** HF-10 (plan §7.3: "Proof service leg range 1..8 -> 1..13 and the compiled
+ *  step table gain SYS v8"): the same chain check over the SYSTEM generation-7
+ *  compiled sequences. Legs 1..13; legs 1-4 are the CORE sequences of
+ *  dna_v2_state_proof_cp_verify unchanged; legs 5-8 compose through
+ *  "NDS.SYS.v8" (14 legs; positions 8, 8, 3, 6 as in v7); leg 9 validators
+ *  SYS pos 0, leg 10 delegations pos 1, leg 11 slash records pos 12, leg 12
+ *  committed evidence pos 13, leg 13 chain_config_history pos 2. A chain
+ *  built with in->sys_v8 = 1 verifies ONLY here, one built with sys_v8 = 0
+ *  ONLY in dna_v2_state_proof_cp_verify. @return 0 / -1. */
+int dna_v2_state_proof_cp_verify_v8(int leg, const uint8_t lr[DNA_V2_ROOT_LEN],
+                                    const dna_v2_proof_step_t *steps,
+                                    size_t n_steps,
+                                    const uint8_t app_hash[DNA_V2_ROOT_LEN]);
 
 #ifdef __cplusplus
 }

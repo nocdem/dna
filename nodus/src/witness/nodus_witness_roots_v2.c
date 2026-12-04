@@ -1360,20 +1360,24 @@ int nodus_witness_system_root_v7_shadow(nodus_witness_t *w, uint8_t out[64]) {
  * committed_evidence_root (L12), are appended. Every trie root is read
  * through nodus_witness_v2_trie_leg_root, which refuses while a dirty key of
  * the leg is pending. Consensus mode only (no shadow form: the HF-9 shadow
- * keeps the eight HF-9 legs). The caller (the generation-7 dispatch of
- * nodus_rt_system_state_root) is HF-10 WP7's: nothing calls this yet. */
-int nodus_witness_system_root_v8(nodus_witness_t *w, uint8_t out[64]);
+ * keeps the eight HF-9 legs). Callers: the generation >= NODUS_RT_GEN_SLASH
+ * dispatch of nodus_rt_system_state_root and the proof service's leg loader
+ * (nodus_witness_proof_legs_load), both through system_legs_v8, so the
+ * proofs cannot drift from the root. */
 #ifndef NODUS_EVM_ENABLED
 /* the tries are EVM-only: a build without NODUS_EVM_ENABLED never reaches
  * generation 6, let alone 7 (trie_leg_root's rule) */
-int nodus_witness_system_root_v8(nodus_witness_t *w, uint8_t out[64]) {
-    (void)w; (void)out;
+static int system_legs_v8(nodus_witness_t *w, uint8_t l[14][64]) {
+    (void)w; (void)l;
     return -1;
 }
 #else
-int nodus_witness_system_root_v8(nodus_witness_t *w, uint8_t out[64]) {
-    if (!w || !out) return -1;
-    uint8_t l[14][64];
+/* The fourteen legs of "NDS.SYS.v8" in composition order (validator,
+ * delegation, chain_config, validator_set, domain_registry, manifest,
+ * attendance, treasury, storage, bcopy, vstat, stmem, slash_record,
+ * committed_evidence). */
+static int system_legs_v8(nodus_witness_t *w, uint8_t l[14][64]) {
+    if (!w || !l) return -1;
     if (trie_leg_root_m(w, 1, NODUS_V2_TRIE_LEG_VALIDATOR, l[0]) != 0)
         return -1;
     if (trie_leg_root_m(w, 1, NODUS_V2_TRIE_LEG_DELEGATION, l[1]) != 0)
@@ -1393,11 +1397,18 @@ int nodus_witness_system_root_v8(nodus_witness_t *w, uint8_t out[64]) {
     if (trie_leg_root_m(w, 1, NODUS_V2_TRIE_LEG_SLASH, l[12]) != 0) return -1;
     if (trie_leg_root_m(w, 1, NODUS_V2_TRIE_LEG_EVCOMMIT, l[13]) != 0)
         return -1;
+    return 0;
+}
+#endif
+
+int nodus_witness_system_root_v8(nodus_witness_t *w, uint8_t out[64]) {
+    if (!w || !out) return -1;
+    uint8_t l[14][64];
+    if (system_legs_v8(w, l) != 0) return -1;
     return dna_v2_system_root_v8(l[0], l[1], l[2], l[3], l[4], l[5], l[6],
                                  l[7], l[8], l[9], l[10], l[11], l[12],
                                  l[13], out);
 }
-#endif
 
 /* The body of both CORE root variants: `with_evm_reserve` 0 = every
  * generation before the EVM one (the supply leg exactly
@@ -1768,7 +1779,15 @@ int nodus_witness_proof_legs_load(nodus_witness_t *w,
 
     if (core_legs_impl(w, 1, 1, p->core) != 0) return -1;
     if (storage_legs_v3(w, 1, p->stor) != 0) return -1;
-    if (system_legs_v7(w, 1, p->sys) != 0) return -1;
+    /* HF-10 WP1 (plan §7.3): from the SLASH generation the SYSTEM root is
+     * "NDS.SYS.v8" (14 legs) and the proofs compose through it; below it
+     * the load is the unchanged generation-6 one (sys_v8 = 0, 12 legs) */
+    if (rt->generation >= NODUS_RT_GEN_SLASH) {
+        if (system_legs_v8(w, p->sys) != 0) return -1;
+        p->sys_v8 = 1;
+    } else if (system_legs_v7(w, 1, p->sys) != 0) {
+        return -1;
+    }
 
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(w->db,

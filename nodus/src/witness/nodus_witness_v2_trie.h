@@ -211,6 +211,27 @@ int nodus_witness_v2_trie_flush(nodus_witness_t *w);
  *  v2_trie_dirty2). @return 0 / -1. */
 int nodus_witness_v2_trie_flush_ex(nodus_witness_t *w, int max_leg);
 
+/** The block-start consistency of the second capture gate with the
+ *  generation `gen` that judges the block (HF-10 plan §4.3: "generation <= 5
+ *  -> both 0; generation 6 -> old 1, new 0; generation >= 7 -> both 1 and all
+ *  42 triggers present"; the old gate's own halves stay in nodus_witness_
+ *  v2_apply.c). On a schema below S21 every generation below
+ *  NODUS_RT_GEN_SLASH is fine and a generation >= it is -1. On S21 the gate
+ *  must read 0 below the SLASH generation, and from it 1 with the first gate
+ *  1, the S20 trie shape (24 triggers) and the S21 shape (the six tables, 18
+ *  + 3 triggers) all intact. A missing or unreadable gate row is -1.
+ *  @return 0 / -1 (reason in the log). */
+int nodus_witness_v2_trie_gate_check(nodus_witness_t *w, uint32_t gen);
+
+/** THE flush of phase 8-pre, generation-aware (plan §4.3): the ceiling is
+ *  NODUS_V2_TRIE_LEGS below the SLASH generation and NODUS_V2_TRIE_LEGS_G7
+ *  from it, judged on the generation `gen` of the post-6c working set. The
+ *  second gate must AGREE with `gen` (0 below, 1 from it; the cheap half of
+ *  nodus_witness_v2_trie_gate_check): a disagreement is -1 and flushes
+ *  nothing. @return 0 / -1. */
+int nodus_witness_v2_trie_flush_for_generation(nodus_witness_t *w,
+                                               uint32_t gen);
+
 /** The committed root of `leg` from v2_trie_roots (64 bytes), leg 1..13.
  *  Refuses (-1) while a dirty key of that leg is still pending: a root read
  *  with pending keys would be stale (plan §5.3, the head_activate guard).

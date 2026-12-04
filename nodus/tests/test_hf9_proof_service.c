@@ -848,7 +848,20 @@ static int test_request_decode(void) {
     if (dec_case("leg 4, 36 bytes", 4, 0, 2, 36, 0, 0, 1)) return 1;
     if (dec_case("leg 6, 8 bytes", 6, 0, 2, 8, 0, 0, 1)) return 1;
     if (dec_case("leg 0", 0, 0, 2, 64, 0, 0, 0)) return 1;
-    if (dec_case("leg 9", 9, 0, 2, 64, 0, 0, 0)) return 1;
+    /* HF-10 WP1 (plan §7.3): legs 9-13 decode (the node refuses them below
+     * generation 7 at BUILD time, nothing at decode knows the generation),
+     * each with its own key length; 14 and a leg-1 key above 64 bytes stay
+     * refused */
+    if (dec_case("leg 14", 14, 0, 2, 64, 0, 0, 0)) return 1;
+    if (dec_case("leg 9, 64 bytes", 9, 0, 2, 64, 0, 0, 1)) return 1;
+    if (dec_case("leg 9, 63 bytes", 9, 0, 2, 63, 0, 0, 0)) return 1;
+    if (dec_case("leg 10, 128 bytes", 10, 0, 2, 128, 0, 0, 1)) return 1;
+    if (dec_case("leg 10, 64 bytes", 10, 0, 2, 64, 0, 0, 0)) return 1;
+    if (dec_case("leg 11, 64 bytes", 11, 0, 2, 64, 0, 0, 1)) return 1;
+    if (dec_case("leg 12, 64 bytes", 12, 0, 2, 64, 0, 0, 1)) return 1;
+    if (dec_case("leg 13, 9 bytes", 13, 0, 2, 9, 0, 0, 1)) return 1;
+    if (dec_case("leg 13, 8 bytes", 13, 0, 2, 8, 0, 0, 0)) return 1;
+    if (dec_case("leg 1, 128 bytes", 1, 0, 2, 128, 0, 0, 0)) return 1;
     if (dec_case("no leg", -1, 0, 2, 64, 0, 0, 0)) return 1;
     if (dec_case("leg twice", 1, 1, 2, 64, 0, 0, 0)) return 1;
     if (dec_case("no keys", 1, 0, -1, 64, 0, 0, 0)) return 1;
