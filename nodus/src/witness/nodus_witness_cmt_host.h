@@ -242,7 +242,22 @@ typedef struct {
     int64_t                height;              /* 3 */
     cmt_time_t             time;                /* 4 */
     int64_t                total_voting_power;  /* 5 */
+    /** HF-10 (P-4 option 1, F-81): the CONFLICTING block height of a
+     *  light-client-attack entry, which the reference's Misbehavior does
+     *  not carry. 0 for a duplicate vote. The application resolves the
+     *  offender in the snapshot of `height` first and, when absent there,
+     *  in the snapshot of this height. */
+    int64_t                conflicting_height;
 } nodus_abci_misbehavior_t;
+
+/** HF-10 (DV-14): the hashes of the block's evidence items, in block
+ *  order, handed to the application beside the Misbehavior (the reference
+ *  passes only Misbehavior) so it can record each item in the rooted
+ *  committed-evidence set. `hash` points into the executor's storage. */
+typedef struct {
+    const uint8_t (*hash)[CMT_PB_HASH_MAX];
+    size_t          len;
+} nodus_abci_evidence_hashes_t;
 
 /** :76-83 RequestInitChain. */
 typedef struct {
@@ -275,6 +290,7 @@ typedef struct {
     nodus_abci_extended_commit_info_t local_last_commit;     /* 3 */
     const nodus_abci_misbehavior_t   *misbehavior;           /* 4 */
     size_t                            misbehavior_len;
+    nodus_abci_evidence_hashes_t      evidence_hashes;       /* HF-10 DV-14 */
     int64_t                           height;                /* 5 */
     cmt_time_t                        time;                  /* 6 */
     uint8_t                           next_validators_hash[CMT_PB_HASH_MAX]; /* 7 */
@@ -296,6 +312,7 @@ typedef struct {
     nodus_abci_commit_info_t        proposed_last_commit;   /* 2 */
     const nodus_abci_misbehavior_t *misbehavior;            /* 3 */
     size_t                          misbehavior_len;
+    nodus_abci_evidence_hashes_t    evidence_hashes;        /* HF-10 DV-14 */
     uint8_t                         hash[CMT_PB_HASH_MAX];  /* 4 */
     size_t                          hash_len;
     int64_t                         height;                 /* 5 */
@@ -329,6 +346,7 @@ typedef struct {
     nodus_abci_commit_info_t        proposed_last_commit;   /* 5 */
     const nodus_abci_misbehavior_t *misbehavior;            /* 6 */
     size_t                          misbehavior_len;
+    nodus_abci_evidence_hashes_t    evidence_hashes;        /* HF-10 DV-14 */
     uint8_t                         next_validators_hash[CMT_PB_HASH_MAX]; /* 7 */
     size_t                          next_validators_hash_len;
     uint8_t                         proposer_address[CMT_PB_ADDRESS_MAX];  /* 8 */
@@ -369,6 +387,7 @@ typedef struct {
     nodus_abci_commit_info_t        decided_last_commit;    /* 2 */
     const nodus_abci_misbehavior_t *misbehavior;            /* 3 */
     size_t                          misbehavior_len;
+    nodus_abci_evidence_hashes_t    evidence_hashes;        /* HF-10 DV-14 */
     uint8_t                         hash[CMT_PB_HASH_MAX];  /* 4 */
     size_t                          hash_len;
     int64_t                         height;                 /* 5 */
@@ -468,6 +487,12 @@ typedef struct {
                           size_t evl_len);                              /* :51 */
     int (*report_conflicting_votes)(void *ctx, const cmt_vote_t *vote_a,
                                     const cmt_vote_t *vote_b);          /* :68 */
+    /** HF-10 (not a reference row): is the evidence rule set (generation
+     *  >= 7) in force for the block being judged? NULL, or `*active`
+     *  false, means inert: the host then REFUSES any light-client-attack
+     *  item before `check_evidence` is asked, whatever the binding does
+     *  (plan 4.4, DV-6). CMT_FAULT = the registry read failed. */
+    int (*active)(void *ctx, bool *active);
 } nodus_cmt_evpool_if_t;
 
 /** state/services.go:57-68 — `EmptyEvidencePool`, row for row. W1's
@@ -566,6 +591,7 @@ typedef struct {
     nodus_abci_vote_info_t    *votes;           /* CommitInfo.Votes       */
     nodus_abci_extended_vote_info_t *ext_votes; /* ExtendedCommitInfo     */
     nodus_abci_misbehavior_t  *misbehavior;     /* EvidenceList.ToABCI    */
+    uint8_t                  (*evidence_hashes)[CMT_PB_HASH_MAX]; /* DV-14 */
     cmt_pb_bytes_t            *reap_txs;        /* ReapMaxBytesMaxGas     */
     cmt_pb_arena_t             reap_arena;
     cmt_block_t               *tmp_block;       /* the FIRST MakeBlock    */
@@ -841,11 +867,19 @@ int nodus_cmt_build_extended_commit_info(nodus_cmt_blockexec_t *ctx,
                                          cmt_abci_params_t ap,
                                          nodus_abci_extended_commit_info_t *out);
 
-/** types/evidence.go:486-492 `EvidenceList.ToABCI` into `ctx->misbehavior`. */
+/** types/evidence.go:486-492 `EvidenceList.ToABCI` into `ctx->misbehavior`,
+ *  for both branches (:81-92 duplicate vote, :225-237 light-client attack:
+ *  one entry per byzantine validator, in the evidence's order), plus the
+ *  hand-off of HF-10: the hash of every item into `hashes` (DV-14) and the
+ *  conflicting height into each light-client-attack entry (P-4 option 1).
+ *  All four request builders call this one function (F-83).
+ *  @return CMT_OK; CMT_REJECT above the count bound or for an item that
+ *          does not decode; CMT_FAULT on NULL or allocation failure. */
 int nodus_cmt_evidence_to_abci(nodus_cmt_blockexec_t *ctx,
                                const cmt_evidence_data_t *ev,
                                const nodus_abci_misbehavior_t **out,
-                               size_t *out_len);
+                               size_t *out_len,
+                               nodus_abci_evidence_hashes_t *hashes);
 
 /** types/tx.go:188-192 `ComputeProtoSizeForTxs` for one tx: the size
  *  of `Data{Txs: [tx]}` = 1 + uvarint(len) + len. */

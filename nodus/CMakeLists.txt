@@ -538,6 +538,8 @@ set(NODUS_SOURCES
     ${SHARED_DIR}/dnac/cmt_light_client.c
     ${SHARED_DIR}/dnac/cmt_light_detector.c
     ${SHARED_DIR}/dnac/cmt_evidence.c
+    # HF-10 WP2 — evidence/pool.go + verify.go (inert below generation 7)
+    ${SHARED_DIR}/dnac/cmt_evpool.c
     ${SHARED_DIR}/dnac/cmt_state.c
     # cometbft @709fd12b → C port, wave R2-A (FLEET-TM-R2): types/vote_set.go,
     # consensus/types/height_vote_set.go (+ block.go ToVoteSet family;

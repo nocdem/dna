@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "crypto/utils/qgp_log.h"
+#include "dnac/cmt_evidence.h"
 #include "dnac/cmt_validation.h"
 #include "dnac/cmt_vote.h"
 #include "dnac/cmt_part_set.h"
@@ -101,9 +102,18 @@ static int empty_report_conflicting_votes(void *ctx, const cmt_vote_t *a,
     return CMT_OK;
 }
 
+/* HF-10: the empty pool is never active, so the host refuses branch 2
+ * under it (nodus_cmt_evpool_if_t.active) */
+static int empty_active(void *ctx, bool *active)
+{
+    (void)ctx;
+    *active = false;
+    return CMT_OK;
+}
+
 const nodus_cmt_evpool_if_t nodus_cmt_empty_evpool = {
     NULL, empty_pending_evidence, empty_add_evidence, empty_update,
-    empty_check_evidence, empty_report_conflicting_votes
+    empty_check_evidence, empty_report_conflicting_votes, empty_active
 };
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -252,11 +262,12 @@ int nodus_cmt_pb2tm_validator_updates(const cmt_pb_validator_update_t *updates,
 int nodus_cmt_evidence_to_abci(nodus_cmt_blockexec_t *ctx,
                                const cmt_evidence_data_t *ev,
                                const nodus_abci_misbehavior_t **out,
-                               size_t *out_len)
+                               size_t *out_len,
+                               nodus_abci_evidence_hashes_t *hashes)
 {
-    size_t i;
+    size_t i, n = 0;
 
-    if (!ctx || !ev || !out || !out_len) {
+    if (!ctx || !ev || !out || !out_len || !hashes) {
         return CMT_FAULT;
     }
     if (ev->evidence_len > ctx->limits.max_evidence) {
@@ -264,28 +275,73 @@ int nodus_cmt_evidence_to_abci(nodus_cmt_blockexec_t *ctx,
     }
     for (i = 0; i < ev->evidence_len; i++) {
         const cmt_pb_evidence_t *e = &ev->evidence[i];
-        const cmt_pb_duplicate_vote_evidence_t *dve;
-        nodus_abci_misbehavior_t *m = &ctx->misbehavior[i];
 
+        if (cmt_evidence_item_hash(e, ctx->evidence_hashes[i]) != CMT_OK) {
+            return CMT_REJECT;            /* DV-14: every item has a hash */
+        }
+        if (e->has_light_client_attack_evidence) {
+            /* :225-237 — one Misbehavior per byzantine validator, in the
+             * evidence's order (already sorted by voting power and
+             * verified against the recomputed list by the pool). */
+            cmt_lca_evidence_t l;
+            size_t             k;
+            int                rc;
+
+            rc = cmt_lca_decode(e->light_client_attack_evidence.data,
+                                e->light_client_attack_evidence.len, &l);
+            if (rc != CMT_OK) {
+                return rc == CMT_FAULT ? CMT_FAULT : CMT_REJECT;
+            }
+            if (n + l.n_byzantine >
+                ctx->limits.max_evidence * (size_t)CMT_VALSET_MAX) {
+                cmt_lca_release(&l);
+                return CMT_REJECT;
+            }
+            for (k = 0; k < l.n_byzantine; k++) {
+                nodus_abci_misbehavior_t *m = &ctx->misbehavior[n++];
+                const cmt_validator_t    *v = &l.byzantine_validators[k];
+
+                memset(m, 0, sizeof(*m));
+                m->type = NODUS_ABCI_MISBEHAVIOR_LIGHT_CLIENT_ATTACK;
+                memcpy(m->validator.address, v->address, v->address_len);
+                m->validator.address_len = v->address_len;
+                m->validator.power       = v->voting_power;
+                m->height                = l.common_height;       /* :232 */
+                m->time                  = l.timestamp;           /* :233 */
+                m->total_voting_power    = l.total_voting_power;  /* :234 */
+                m->conflicting_height    =
+                    l.conflicting_block->lb.signed_header->header->height;
+            }
+            cmt_lca_release(&l);
+            continue;
+        }
         if (!e->has_duplicate_vote_evidence) {
             return CMT_FAULT;             /* the decoder admits no other */
         }
-        dve = &e->duplicate_vote_evidence;
-        if (!dve->has_vote_a) {
-            return CMT_FAULT;             /* :86 nil VoteA dereference */
+        {
+            const cmt_pb_duplicate_vote_evidence_t *dve =
+                &e->duplicate_vote_evidence;
+            nodus_abci_misbehavior_t *m = &ctx->misbehavior[n++];
+
+            if (!dve->has_vote_a) {
+                return CMT_FAULT;         /* :86 nil VoteA dereference */
+            }
+            memset(m, 0, sizeof(*m));
+            m->type = NODUS_ABCI_MISBEHAVIOR_DUPLICATE_VOTE;         /* :83 */
+            memcpy(m->validator.address, dve->vote_a.validator_address,
+                   dve->vote_a.validator_address_len);               /* :85 */
+            m->validator.address_len = dve->vote_a.validator_address_len;
+            m->validator.power = dve->validator_power;               /* :86 */
+            m->height = dve->vote_a.height;                          /* :89 */
+            m->time = dve->timestamp;                                /* :90 */
+            m->total_voting_power = dve->total_voting_power;         /* :91 */
         }
-        memset(m, 0, sizeof(*m));
-        m->type = NODUS_ABCI_MISBEHAVIOR_DUPLICATE_VOTE;             /* :83 */
-        memcpy(m->validator.address, dve->vote_a.validator_address,
-               dve->vote_a.validator_address_len);                   /* :85 */
-        m->validator.address_len = dve->vote_a.validator_address_len;
-        m->validator.power = dve->validator_power;                   /* :86 */
-        m->height = dve->vote_a.height;                              /* :89 */
-        m->time = dve->timestamp;                                    /* :90 */
-        m->total_voting_power = dve->total_voting_power;             /* :91 */
     }
-    *out = ev->evidence_len ? ctx->misbehavior : NULL;
-    *out_len = ev->evidence_len;
+    *out = n ? ctx->misbehavior : NULL;
+    *out_len = n;
+    hashes->hash = ev->evidence_len ?
+        (const uint8_t (*)[CMT_PB_HASH_MAX])ctx->evidence_hashes : NULL;
+    hashes->len  = ev->evidence_len;
     return CMT_OK;
 }
 
@@ -323,6 +379,7 @@ void nodus_cmt_blockexec_release(nodus_cmt_blockexec_t *ctx)
     free(ctx->votes);
     free(ctx->ext_votes);
     free(ctx->misbehavior);
+    free(ctx->evidence_hashes);
     free(ctx->reap_txs);
     free(ctx->reap_arena.buf);
     free(ctx->tmp_block);
@@ -476,9 +533,15 @@ int nodus_cmt_blockexec_init(nodus_cmt_blockexec_t *ctx,
         calloc(CMT_VALSET_MAX, sizeof(nodus_abci_vote_info_t));
     ctx->ext_votes = (nodus_abci_extended_vote_info_t *)
         calloc(CMT_VALSET_MAX, sizeof(nodus_abci_extended_vote_info_t));
+    /* one light-client-attack item yields one entry per byzantine
+     * validator, up to CMT_VALSET_MAX (plan 5.2) */
     ctx->misbehavior = (nodus_abci_misbehavior_t *)
-        calloc(limits->max_evidence ? limits->max_evidence : 1,
+        calloc((limits->max_evidence ? limits->max_evidence : 1) *
+                   (size_t)CMT_VALSET_MAX,
                sizeof(nodus_abci_misbehavior_t));
+    ctx->evidence_hashes = (uint8_t (*)[CMT_PB_HASH_MAX])
+        calloc(limits->max_evidence ? limits->max_evidence : 1,
+               CMT_PB_HASH_MAX);
     ctx->reap_txs = (cmt_pb_bytes_t *)
         calloc(limits->max_txs ? limits->max_txs : 1, sizeof(cmt_pb_bytes_t));
     ctx->reap_arena.buf = (uint8_t *)malloc(limits->tx_arena_cap ? limits->tx_arena_cap : 1);
@@ -504,7 +567,8 @@ int nodus_cmt_blockexec_init(nodus_cmt_blockexec_t *ctx,
 
     if (!ctx->state_storage || !ctx->valset_scratch || !ctx->block_scratch ||
         !ctx->vals_a || !ctx->vals_b || !ctx->changes || !ctx->votes ||
-        !ctx->ext_votes || !ctx->misbehavior || !ctx->reap_txs ||
+        !ctx->ext_votes || !ctx->misbehavior || !ctx->evidence_hashes ||
+        !ctx->reap_txs ||
         !ctx->reap_arena.buf || !ctx->tmp_block || !ctx->commit_sigs ||
         !ctx->seen_sigs || !ctx->ext_sigs || !ctx->ext_load_arena.buf ||
         !ctx->tocommit_sigs || !ctx->marshal_scratch ||
@@ -840,7 +904,8 @@ int nodus_cmt_host_create_proposal_block(void *vctx, int64_t height,
         return CMT_FAULT;
     }
     rc = nodus_cmt_evidence_to_abci(ctx, &ctx->tmp_block->evidence,
-                                    &req.misbehavior, &req.misbehavior_len); /* :147 */
+                                    &req.misbehavior, &req.misbehavior_len,
+                                    &req.evidence_hashes);           /* :147 */
     if (rc != CMT_OK) {
         return CMT_FAULT;
     }
@@ -928,7 +993,8 @@ int nodus_cmt_host_process_proposal(void *vctx, cmt_block_t *block,
         return CMT_FAULT;
     }
     rc = nodus_cmt_evidence_to_abci(ctx, &block->evidence, &req.misbehavior,
-                                    &req.misbehavior_len);          /* :184 */
+                                    &req.misbehavior_len,
+                                    &req.evidence_hashes);          /* :184 */
     if (rc != CMT_OK) {
         return CMT_FAULT;
     }
@@ -1252,6 +1318,50 @@ static int validate_block_and_check_evidence(
     rc = nodus_cmt_validate_block(ctx, state, block, &vopts);        /* :215 */
     if (rc != CMT_OK) {
         return rc;
+    }
+    /* HF-10 mandatory gate (plan 4.4, DV-6), independent of what the pool
+     * binding does: a light-client-attack item is REFUSED unless the
+     * evidence rule set (generation >= 7) is in force for this block, so a
+     * binding that accepts every list (the empty pool) can never let one
+     * through. Before generation 7 this is the refusal the decoder gave
+     * before branch 2 was decoded. Above it, validation also demands that
+     * execution can hand the item to the application (one entry per
+     * byzantine validator), so no accepted block fails later in the
+     * request builders. */
+    {
+        bool has_b2 = false;
+        size_t i;
+
+        for (i = 0; i < block->evidence.evidence_len; i++) {
+            if (block->evidence.evidence[i].has_light_client_attack_evidence) {
+                has_b2 = true;
+                break;
+            }
+        }
+        if (has_b2) {
+            bool active = false;
+            const nodus_abci_misbehavior_t *m;
+            size_t                          ml;
+            nodus_abci_evidence_hashes_t    hh;
+
+            if (ctx->evpool->active != NULL) {
+                rc = ctx->evpool->active(ctx->evpool->ctx, &active);
+                if (rc == CMT_FAULT) {
+                    return CMT_FAULT;
+                }
+                if (rc != CMT_OK) {
+                    return CMT_REJECT;
+                }
+            }
+            if (!active) {
+                return CMT_REJECT;
+            }
+            rc = nodus_cmt_evidence_to_abci(ctx, &block->evidence, &m, &ml,
+                                            &hh);
+            if (rc != CMT_OK) {
+                return rc == CMT_FAULT ? CMT_FAULT : CMT_REJECT;
+            }
+        }
     }
     rc = ctx->evpool->check_evidence(ctx->evpool->ctx, block->evidence.evidence,
                                      block->evidence.evidence_len);  /* :218 */
@@ -1641,7 +1751,8 @@ static int build_finalize_request(nodus_cmt_blockexec_t *ctx, cmt_block_t *block
         return CMT_FAULT;
     }
     rc = nodus_cmt_evidence_to_abci(ctx, &block->evidence, &req->misbehavior,
-                                    &req->misbehavior_len);          /* :262 */
+                                    &req->misbehavior_len,
+                                    &req->evidence_hashes);          /* :262 */
     if (rc != CMT_OK) {
         return CMT_FAULT;
     }
@@ -1998,7 +2109,8 @@ int nodus_cmt_host_extend_vote(void *vctx, const cmt_vote_t *vote,
         return CMT_FAULT;
     }
     rc = nodus_cmt_evidence_to_abci(ctx, &block->evidence, &req.misbehavior,
-                                    &req.misbehavior_len);          /* :375 */
+                                    &req.misbehavior_len,
+                                    &req.evidence_hashes);          /* :375 */
     if (rc != CMT_OK) {
         return CMT_FAULT;
     }

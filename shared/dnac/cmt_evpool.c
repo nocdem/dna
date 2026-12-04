@@ -1,0 +1,903 @@
+/**
+ * @file shared/dnac/cmt_evpool.c
+ * @brief cometbft @v0.38.26 evidence pool and verification in C — see
+ *        cmt_evpool.h for the contract and the deviations.
+ *
+ * NOTHING HERE READS A CLOCK OR DRAWS RANDOMNESS. A verdict is a function
+ * of the block height b, the item's own bytes, the rooted committed set
+ * and the stored headers, commits and validator sets at heights every node
+ * holds (plan 5.1). The pending store and the consensus buffer are
+ * node-local and never decide a verdict.
+ *
+ * Copyright (c) 2026 nocdem
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "dnac/cmt_evpool.h"
+
+#include "dnac/cmt_block.h"
+#include "dnac/cmt_light_detector.h"
+#include "dnac/cmt_light_verifier.h"
+#include "dnac/cmt_validation.h"
+#include "dnac/cmt_vote.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define MODE_FULL      0   /* every check                                    */
+#define MODE_SKIP_SIGS 1   /* a pending duplicate vote: no signature re-check */
+#define MODE_PREDICATE 2   /* rows 1-4 and expiry only (the proposer filter)  */
+
+/* ══ lifecycle ════════════════════════════════════════════════════════ */
+
+int cmt_evpool_init(cmt_evpool_t *p, const cmt_evpool_env_t *env,
+                    const cmt_evpool_store_t *store,
+                    const uint8_t *chain_id, size_t chain_id_len)
+{
+    if (p == NULL || env == NULL || store == NULL ||
+        (chain_id == NULL && chain_id_len != 0u) ||
+        chain_id_len > sizeof(p->chain_id)) {
+        return CMT_FAULT;
+    }
+    memset(p, 0, sizeof(*p));
+    p->env   = *env;
+    p->store = *store;
+    memcpy(p->chain_id, chain_id, chain_id_len);
+    p->chain_id_len = chain_id_len;
+    p->buffer = (cmt_evpool_pair_t *)calloc(CMT_EVPOOL_BUFFER_MAX,
+                                            sizeof(*p->buffer));
+    return p->buffer != NULL ? CMT_OK : CMT_FAULT;
+}
+
+void cmt_evpool_free(cmt_evpool_t *p)
+{
+    if (p == NULL) {
+        return;
+    }
+    free(p->buffer);
+    memset(p, 0, sizeof(*p));
+}
+
+/* ══ small helpers ════════════════════════════════════════════════════ */
+
+static int is_active(cmt_evpool_t *p, bool *active)
+{
+    *active = false;
+    if (p->env.active == NULL) {
+        return CMT_OK;
+    }
+    return p->env.active(p->env.ctx, active);
+}
+
+static bool time_equal(cmt_time_t a, cmt_time_t b)
+{
+    return a.seconds == b.seconds && a.nanos == b.nanos;
+}
+
+/* Load the parts of `want` at `height` into a fresh buffer. On CMT_OK
+ * `*have_all` says whether every wanted part exists. */
+static int load_parts(cmt_evpool_t *p, int64_t height, unsigned want,
+                      cmt_light_block_buf_t *buf, bool *have_all)
+{
+    unsigned have = 0;
+    int      rc;
+
+    if (cmt_light_block_buf_reset(buf) != CMT_OK) {
+        return CMT_FAULT;
+    }
+    rc = p->env.load(p->env.ctx, height, want, buf, &have);
+    if (rc != CMT_OK) {
+        return CMT_FAULT;
+    }
+    *have_all = (have & want) == want;
+    if (*have_all) {
+        buf->signed_header.header = &buf->header;
+        buf->signed_header.commit = (want & CMT_EVPOOL_LOAD_COMMIT) ?
+                                    &buf->commit : NULL;
+    }
+    return CMT_OK;
+}
+
+/* ══ VerifyDuplicateVote (evidence/verify.go:168-225) ═════════════════ */
+
+static int verify_dve(cmt_evpool_t *p, const cmt_pb_duplicate_vote_evidence_t *e,
+                      cmt_validator_set_t *vals, bool check_sigs, int *verdict)
+{
+    cmt_validator_t val;
+    int32_t         idx = -1;
+    uint8_t         addr[CMT_ADDRESS_SIZE];
+    int64_t         total;
+    int             rc;
+
+    *verdict = CMT_EVV_REJECT;
+    rc = cmt_validator_set_get_by_address(vals, e->vote_a.validator_address,
+                                          e->vote_a.validator_address_len,
+                                          &idx, &val);               /* :169 */
+    if (rc != CMT_OK) {
+        return CMT_FAULT;
+    }
+    if (idx == -1) {
+        return CMT_OK;                                               /* :171 */
+    }
+    if (e->vote_a.height != e->vote_b.height ||
+        e->vote_a.round != e->vote_b.round ||
+        e->vote_a.type != e->vote_b.type) {
+        return CMT_OK;                                               /* :177 */
+    }
+    if (e->vote_a.validator_address_len != e->vote_b.validator_address_len ||
+        memcmp(e->vote_a.validator_address, e->vote_b.validator_address,
+               e->vote_a.validator_address_len) != 0) {
+        return CMT_OK;                                               /* :186 */
+    }
+    if (cmt_block_id_equals(&e->vote_a.block_id, &e->vote_b.block_id)) {
+        return CMT_OK;                                               /* :194 */
+    }
+    if (!val.pub_key.present ||
+        cmt_pubkey_address(val.pub_key.key, addr) != CMT_OK ||
+        e->vote_a.validator_address_len != (size_t)CMT_ADDRESS_SIZE ||
+        memcmp(addr, e->vote_a.validator_address, CMT_ADDRESS_SIZE) != 0) {
+        return CMT_OK;                                               /* :202 */
+    }
+    if (val.voting_power != e->validator_power) {
+        return CMT_OK;                                               /* :210 */
+    }
+    if (cmt_validator_set_total_voting_power(vals, &total) != CMT_OK) {
+        return CMT_FAULT;
+    }
+    if (total != e->total_voting_power) {
+        return CMT_OK;                                               /* :214 */
+    }
+    if (check_sigs) {
+        rc = cmt_vote_verify(p->chain_id, p->chain_id_len, &e->vote_a,
+                             val.pub_key.key);                       /* :221 */
+        if (rc == CMT_FAULT) {
+            return CMT_FAULT;
+        }
+        if (rc != CMT_OK) {
+            return CMT_OK;
+        }
+        rc = cmt_vote_verify(p->chain_id, p->chain_id_len, &e->vote_b,
+                             val.pub_key.key);                       /* :224 */
+        if (rc == CMT_FAULT) {
+            return CMT_FAULT;
+        }
+        if (rc != CMT_OK) {
+            return CMT_OK;
+        }
+    }
+    *verdict = CMT_EVV_OK;
+    return CMT_OK;
+}
+
+/* ══ the light-client-attack verification (verify.go:111-160, :232-290) ═ */
+
+/* GetByzantineValidators (types/evidence.go:252-299): `out` holds
+ * CMT_VALSET_MAX slots. *verdict stays OK unless the item is malformed
+ * (a signer outside the conflicting set, where the reference panics). */
+static int byzantine_list(const cmt_lca_evidence_t *l,
+                          cmt_validator_set_t *common_vals,
+                          const cmt_header_t *trusted_h,
+                          const cmt_commit_t *trusted_c,
+                          cmt_validator_t *out, size_t *n_out, int *verdict)
+{
+    const cmt_light_block_t *lb = &l->conflicting_block->lb;
+    const cmt_commit_t      *cc = lb->signed_header->commit;
+    size_t                   i, j, n = 0;
+
+    *n_out = 0;
+    if (cmt_light_conflicting_header_is_invalid(
+            trusted_h, lb->signed_header->header)) {                 /* :257 */
+        for (i = 0; i < cc->signatures_len; i++) {
+            cmt_validator_t v;
+            int32_t         idx = -1;
+
+            if (cc->signatures[i].block_id_flag != (int32_t)CMT_BLOCK_ID_FLAG_COMMIT) {
+                continue;                                            /* :259 */
+            }
+            if (cmt_validator_set_get_by_address(
+                    common_vals, cc->signatures[i].validator_address,
+                    cc->signatures[i].validator_address_len, &idx, &v)
+                != CMT_OK) {
+                return CMT_FAULT;
+            }
+            if (idx == -1) {
+                continue;                                            /* :264 */
+            }
+            if (n >= (size_t)CMT_VALSET_MAX) {
+                *verdict = CMT_EVV_REJECT;
+                return CMT_OK;
+            }
+            out[n++] = v;
+        }
+    } else if (trusted_c->round == cc->round) {                      /* :272 */
+        for (i = 0; i < cc->signatures_len; i++) {
+            cmt_validator_t v;
+            int32_t         idx = -1;
+
+            if (cc->signatures[i].block_id_flag != (int32_t)CMT_BLOCK_ID_FLAG_COMMIT) {
+                continue;
+            }
+            if (i >= trusted_c->signatures_len) {
+                return CMT_FAULT;     /* stored commit and set disagree */
+            }
+            if (trusted_c->signatures[i].block_id_flag !=
+                (int32_t)CMT_BLOCK_ID_FLAG_COMMIT) {
+                continue;
+            }
+            if (cmt_validator_set_get_by_address(
+                    lb->validator_set, cc->signatures[i].validator_address,
+                    cc->signatures[i].validator_address_len, &idx, &v)
+                != CMT_OK) {
+                return CMT_FAULT;
+            }
+            if (idx == -1) {
+                /* the reference appends a nil validator and panics in the
+                 * sort (:288-291); here the item is refused (Z-42) */
+                *verdict = CMT_EVV_REJECT;
+                return CMT_OK;
+            }
+            if (n >= (size_t)CMT_VALSET_MAX) {
+                *verdict = CMT_EVV_REJECT;
+                return CMT_OK;
+            }
+            out[n++] = v;
+        }
+    } else {
+        return CMT_OK;                  /* amnesia: nobody named (:294-298) */
+    }
+    /* sort.Sort(ValidatorsByVotingPower): power desc, address asc — a
+     * total order, so insertion sort gives the one result */
+    for (i = 1; i < n; i++) {
+        cmt_validator_t key = out[i];
+
+        for (j = i; j > 0 && cmt_validators_by_voting_power_less(&key, &out[j - 1]);
+             j--) {
+            out[j] = out[j - 1];
+        }
+        out[j] = key;
+    }
+    *n_out = n;
+    return CMT_OK;
+}
+
+static int verify_lca(cmt_evpool_t *p, const cmt_lca_evidence_t *l,
+                      int64_t he, int64_t hc, bool *invalid_out)
+{
+    cmt_light_block_buf_t *common = NULL, *trusted = NULL;
+    cmt_validator_t       *byz = NULL;
+    size_t                 nb = 0, i;
+    bool                   have;
+    int64_t                total;
+    const cmt_light_block_t *cb = &l->conflicting_block->lb;
+    const cmt_header_t     *th;
+    const cmt_commit_t     *tc;
+    uint8_t                 h1[CMT_TMHASH_SIZE], h2[CMT_TMHASH_SIZE];
+    int                     verdict = CMT_EVV_OK;
+    int                     rc, out = CMT_EVV_FAULT;
+
+    (void)invalid_out;
+    common = cmt_light_block_buf_new();
+    byz    = (cmt_validator_t *)calloc(CMT_VALSET_MAX, sizeof(*byz));
+    if (common == NULL || byz == NULL) {
+        goto done;
+    }
+    rc = load_parts(p, he, CMT_EVPOOL_LOAD_HEADER | CMT_EVPOOL_LOAD_COMMIT |
+                           CMT_EVPOOL_LOAD_VALSET, common, &have);
+    if (rc != CMT_OK || !have) {
+        goto done;                      /* read failure / missing: FAULT */
+    }
+    if (hc == he) {
+        trusted = NULL;
+        th = &common->header;
+        tc = &common->commit;
+    } else {
+        trusted = cmt_light_block_buf_new();
+        if (trusted == NULL) {
+            goto done;
+        }
+        rc = load_parts(p, hc, CMT_EVPOOL_LOAD_HEADER | CMT_EVPOOL_LOAD_COMMIT,
+                        trusted, &have);
+        if (rc != CMT_OK || !have) {
+            goto done;
+        }
+        th = &trusted->header;
+        tc = &trusted->commit;
+    }
+    /* verify.go:27-35 — the evidence time must equal the stored header's */
+    if (!time_equal(l->timestamp, common->header.time)) {
+        out = CMT_EVV_REJECT;
+        goto done;
+    }
+    /* VerifyLightClientAttack (:111-160) */
+    if (he != cb->signed_header->header->height) {                   /* :121 */
+        rc = cmt_verify_commit_light_trusting_all_signatures(
+            th->chain_id, th->chain_id_len, &common->validator_set,
+            cb->signed_header->commit, CMT_LIGHT_DEFAULT_TRUST_LEVEL, NULL);
+        if (rc == CMT_FAULT) {
+            goto done;
+        }
+        if (rc != CMT_OK) {
+            out = CMT_EVV_REJECT;
+            goto done;
+        }
+    } else if (cmt_light_conflicting_header_is_invalid(
+                   th, cb->signed_header->header)) {                 /* :130 */
+        out = CMT_EVV_REJECT;
+        goto done;
+    }
+    rc = cmt_verify_commit_light_all_signatures(
+        th->chain_id, th->chain_id_len, cb->validator_set,
+        &cb->signed_header->commit->block_id,
+        cb->signed_header->header->height, cb->signed_header->commit,
+        NULL);                                                       /* :135 */
+    if (rc == CMT_FAULT) {
+        goto done;
+    }
+    if (rc != CMT_OK) {
+        out = CMT_EVV_REJECT;
+        goto done;
+    }
+    if (cmt_validator_set_total_voting_power(&common->validator_set, &total)
+        != CMT_OK) {
+        goto done;
+    }
+    if (l->total_voting_power != total) {                            /* :141 */
+        out = CMT_EVV_REJECT;
+        goto done;
+    }
+    if (cb->signed_header->header->height > th->height &&
+        cmt_time_after(cb->signed_header->header->time, th->time)) { /* :149 */
+        out = CMT_EVV_REJECT;
+        goto done;
+    }
+    if (cmt_header_hash(th, h1) != CMT_OK ||
+        cmt_header_hash(cb->signed_header->header, h2) != CMT_OK) {
+        goto done;
+    }
+    if (memcmp(h1, h2, CMT_TMHASH_SIZE) == 0) {                      /* :156 */
+        out = CMT_EVV_REJECT;
+        goto done;
+    }
+    /* validateABCIEvidence (:232-290) */
+    rc = byzantine_list(l, &common->validator_set, th, tc, byz, &nb, &verdict);
+    if (rc != CMT_OK) {
+        goto done;
+    }
+    if (verdict != CMT_EVV_OK) {
+        out = verdict;
+        goto done;
+    }
+    if (nb == 0u && l->n_byzantine != 0u) {                          /* :255 */
+        out = CMT_EVV_REJECT;
+        goto done;
+    }
+    if (nb != l->n_byzantine) {                                      /* :262 */
+        out = CMT_EVV_REJECT;
+        goto done;
+    }
+    for (i = 0; i < nb; i++) {
+        const cmt_validator_t *e = &l->byzantine_validators[i];
+        uint8_t                addr[CMT_ADDRESS_SIZE];
+
+        if (e->address_len != byz[i].address_len ||
+            memcmp(e->address, byz[i].address, e->address_len) != 0 ||
+            e->voting_power != byz[i].voting_power ||
+            !e->pub_key.present ||
+            cmt_pubkey_address(e->pub_key.key, addr) != CMT_OK ||
+            e->address_len != (size_t)CMT_ADDRESS_SIZE ||
+            memcmp(addr, e->address, CMT_ADDRESS_SIZE) != 0) {
+            out = CMT_EVV_REJECT;
+            goto done;
+        }
+    }
+    out = CMT_EVV_OK;
+done:
+    cmt_light_block_buf_free(common);
+    cmt_light_block_buf_free(trusted);
+    free(byz);
+    return out;
+}
+
+/* ══ the ordered verdict (plan 5.1) ═══════════════════════════════════ */
+
+static int judge(cmt_evpool_t *p, int64_t b, const cmt_pb_evidence_t *ev,
+                 int mode, int *verdict)
+{
+    cmt_lca_evidence_t     l;
+    bool                   is_lca, have;
+    int64_t                he, n = 0, hc = 0;
+    cmt_light_block_buf_t *buf = NULL;
+    int                    rc;
+
+    if (p == NULL || ev == NULL || verdict == NULL) {
+        return CMT_FAULT;
+    }
+    memset(&l, 0, sizeof(l));
+    *verdict = CMT_EVV_REJECT;
+    rc = cmt_evidence_item_validate(ev);
+    if (rc == CMT_FAULT) {
+        return CMT_FAULT;
+    }
+    if (rc != CMT_OK) {
+        return CMT_OK;                              /* malformed: REJECT */
+    }
+    if (cmt_evidence_item_height(ev, &he) != CMT_OK) {
+        return CMT_OK;
+    }
+    is_lca = ev->has_light_client_attack_evidence;
+    if (he >= b) {
+        *verdict = CMT_EVV_NOTYET;                  /* row 1 */
+        return CMT_OK;
+    }
+    if (p->env.max_age_blocks(p->env.ctx, &n) != CMT_OK) {
+        *verdict = CMT_EVV_FAULT;
+        return CMT_OK;
+    }
+    if ((b - 1) - he > n) {
+        return CMT_OK;                              /* row 2: expired */
+    }
+    if (is_lca) {
+        if (he == b - 1) {
+            *verdict = CMT_EVV_NOTYET;              /* row 3 */
+            return CMT_OK;
+        }
+        if (cmt_evpool_conflicting_height(ev, &hc) != CMT_OK) {
+            return CMT_OK;
+        }
+        if (hc >= b - 1) {
+            *verdict = CMT_EVV_NOTYET;              /* row 4 */
+            return CMT_OK;
+        }
+    }
+    if (mode == MODE_PREDICATE) {
+        *verdict = CMT_EVV_OK;
+        return CMT_OK;
+    }
+    /* row 5: the reference verification; a read failure is row 6 */
+    if (is_lca) {
+        rc = cmt_lca_decode(ev->light_client_attack_evidence.data,
+                            ev->light_client_attack_evidence.len, &l);
+        if (rc != CMT_OK) {
+            return rc == CMT_FAULT ? CMT_FAULT : CMT_OK;
+        }
+        *verdict = verify_lca(p, &l, he, hc, NULL);
+        cmt_lca_release(&l);
+        return CMT_OK;
+    }
+    buf = cmt_light_block_buf_new();
+    if (buf == NULL) {
+        return CMT_FAULT;
+    }
+    rc = load_parts(p, he, CMT_EVPOOL_LOAD_HEADER | CMT_EVPOOL_LOAD_VALSET,
+                    buf, &have);
+    if (rc != CMT_OK || !have) {
+        *verdict = CMT_EVV_FAULT;
+        cmt_light_block_buf_free(buf);
+        return CMT_OK;
+    }
+    if (!time_equal(ev->duplicate_vote_evidence.timestamp, buf->header.time)) {
+        *verdict = CMT_EVV_REJECT;                  /* verify.go:27-35 */
+        cmt_light_block_buf_free(buf);
+        return CMT_OK;
+    }
+    rc = verify_dve(p, &ev->duplicate_vote_evidence, &buf->validator_set,
+                    mode != MODE_SKIP_SIGS, verdict);
+    if (rc != CMT_OK) {
+        *verdict = CMT_EVV_FAULT;
+    }
+    cmt_light_block_buf_free(buf);
+    return CMT_OK;
+}
+
+int cmt_evpool_judge(cmt_evpool_t *p, int64_t b, const cmt_pb_evidence_t *ev,
+                     bool skip_sig_reverify, int *verdict)
+{
+    return judge(p, b, ev, skip_sig_reverify ? MODE_SKIP_SIGS : MODE_FULL,
+                 verdict);
+}
+
+int cmt_evpool_conflicting_height(const cmt_pb_evidence_t *ev, int64_t *out)
+{
+    cmt_lca_evidence_t l;
+    int                rc;
+
+    if (ev == NULL || out == NULL) {
+        return CMT_FAULT;
+    }
+    if (!ev->has_light_client_attack_evidence ||
+        ev->has_duplicate_vote_evidence) {
+        return CMT_REJECT;
+    }
+    rc = cmt_lca_decode(ev->light_client_attack_evidence.data,
+                        ev->light_client_attack_evidence.len, &l);
+    if (rc != CMT_OK) {
+        return rc;
+    }
+    *out = l.conflicting_block->lb.signed_header->header->height;
+    cmt_lca_release(&l);
+    return CMT_OK;
+}
+
+/* ══ pending-store helpers ════════════════════════════════════════════ */
+
+static int pending_put(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
+                       int64_t he, const uint8_t hash[CMT_TMHASH_SIZE])
+{
+    size_t   cap = cmt_evidence_item_upper_bound(ev) + 64u, n = 0;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    int      rc;
+
+    if (buf == NULL) {
+        return CMT_FAULT;
+    }
+    rc = cmt_pb_evidence_marshal(ev, buf, cap, &n);
+    if (rc == CMT_OK) {
+        rc = p->store.put(p->store.ctx, he, hash, buf, n);
+    }
+    free(buf);
+    return rc;
+}
+
+/* ══ CheckEvidence (pool.go:134-176) ══════════════════════════════════ */
+
+int cmt_evpool_check_evidence(cmt_evpool_t *p, int64_t b,
+                              const cmt_pb_evidence_t *evl, size_t n)
+{
+    uint8_t (*hashes)[CMT_TMHASH_SIZE] = NULL;
+    bool     active;
+    size_t   i, j;
+    int      rc, result = CMT_OK;
+
+    if (p == NULL || (evl == NULL && n != 0u)) {
+        return CMT_FAULT;
+    }
+    if (is_active(p, &active) != CMT_OK) {
+        return CMT_FAULT;
+    }
+    if (!active) {
+        /* below generation 7: today's behaviour (DV-6) */
+        for (i = 0; i < n; i++) {
+            if (evl[i].has_light_client_attack_evidence) {
+                return CMT_REJECT;
+            }
+        }
+        return CMT_OK;
+    }
+    if (n == 0u) {
+        return CMT_OK;
+    }
+    hashes = (uint8_t (*)[CMT_TMHASH_SIZE])malloc(n * CMT_TMHASH_SIZE);
+    if (hashes == NULL) {
+        return CMT_FAULT;
+    }
+    for (i = 0; i < n && result == CMT_OK; i++) {
+        const cmt_pb_evidence_t *ev = &evl[i];
+        bool    pending = false, committed = false;
+        int64_t he;
+        int     verdict;
+
+        if (cmt_evidence_item_hash(ev, hashes[i]) != CMT_OK ||
+            cmt_evidence_item_height(ev, &he) != CMT_OK) {
+            result = CMT_REJECT;
+            break;
+        }
+        rc = p->store.has(p->store.ctx, he, hashes[i], &pending);
+        if (rc != CMT_OK) {
+            pending = false;                 /* node-local: just re-verify */
+        }
+        /* DV-16: committed and expiry always from committed state */
+        if (p->env.committed_has(p->env.ctx, hashes[i], &committed) != CMT_OK) {
+            result = CMT_FAULT;
+            break;
+        }
+        if (committed) {
+            result = CMT_REJECT;
+            break;
+        }
+        rc = judge(p, b, ev,
+                   (pending && ev->has_duplicate_vote_evidence) ?
+                       MODE_SKIP_SIGS : MODE_FULL, &verdict);
+        if (rc != CMT_OK || verdict == CMT_EVV_FAULT) {
+            result = CMT_FAULT;
+            break;
+        }
+        if (verdict != CMT_EVV_OK) {
+            result = CMT_REJECT;
+            break;
+        }
+        if (!pending) {
+            (void)pending_put(p, ev, he, hashes[i]);   /* node-local */
+        }
+        for (j = 0; j < i; j++) {                      /* duplicate in block */
+            if (memcmp(hashes[j], hashes[i], CMT_TMHASH_SIZE) == 0) {
+                result = CMT_REJECT;
+                break;
+            }
+        }
+    }
+    free(hashes);
+    return result;
+}
+
+/* ══ AddEvidence (pool.go:106-131) ════════════════════════════════════ */
+
+int cmt_evpool_add_evidence(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
+                            int *result)
+{
+    uint8_t hash[CMT_TMHASH_SIZE];
+    bool    active, pending = false, committed = false;
+    int64_t he, tip;
+    int     verdict, rc;
+
+    if (p == NULL || ev == NULL || result == NULL) {
+        return CMT_FAULT;
+    }
+    *result = CMT_EVPOOL_ADD_DEFER;
+    if (is_active(p, &active) != CMT_OK) {
+        return CMT_OK;
+    }
+    if (!active) {
+        *result = CMT_EVPOOL_ADD_OK;                    /* inert: ignored */
+        return CMT_OK;
+    }
+    if (cmt_evidence_item_validate(ev) != CMT_OK) {
+        *result = CMT_EVPOOL_ADD_INVALID;               /* ValidateBasic */
+        return CMT_OK;
+    }
+    if (cmt_evidence_item_hash(ev, hash) != CMT_OK ||
+        cmt_evidence_item_height(ev, &he) != CMT_OK) {
+        *result = CMT_EVPOOL_ADD_INVALID;
+        return CMT_OK;
+    }
+    if (p->store.has(p->store.ctx, he, hash, &pending) == CMT_OK && pending) {
+        *result = CMT_EVPOOL_ADD_OK;                    /* :111-114 */
+        return CMT_OK;
+    }
+    if (p->env.committed_has(p->env.ctx, hash, &committed) != CMT_OK) {
+        return CMT_OK;                                  /* read failure: defer */
+    }
+    if (committed) {
+        *result = CMT_EVPOOL_ADD_OK;                    /* :118-122 */
+        return CMT_OK;
+    }
+    if (p->env.tip_height(p->env.ctx, &tip) != CMT_OK) {
+        return CMT_OK;
+    }
+    rc = judge(p, tip + 1, ev, MODE_FULL, &verdict);
+    if (rc != CMT_OK) {
+        return rc;
+    }
+    if (verdict == CMT_EVV_OK) {
+        *result = pending_put(p, ev, he, hash) == CMT_OK ?
+                  CMT_EVPOOL_ADD_OK : CMT_EVPOOL_ADD_DEFER;
+    } else if (verdict == CMT_EVV_REJECT) {
+        *result = CMT_EVPOOL_ADD_INVALID;
+    }   /* NOTYET, FAULT: defer — nobody is blamed */
+    return CMT_OK;
+}
+
+/* ══ PendingEvidence + the proposer filter ════════════════════════════ */
+
+int cmt_evpool_pending(cmt_evpool_t *p, int64_t b, int64_t max_bytes,
+                       size_t max_items, cmt_pb_evidence_t *out,
+                       size_t out_cap, cmt_pb_arena_t *arena, size_t *out_len,
+                       int64_t *out_size)
+{
+    uint8_t  *buf;
+    size_t    buf_cap, count = 0;
+    int64_t   size = 0, ch = 0;
+    uint8_t   chash[CMT_TMHASH_SIZE];
+    bool      have_cursor = false, active;
+    int       rc = CMT_OK;
+
+    if (p == NULL || out == NULL || arena == NULL || out_len == NULL ||
+        out_size == NULL) {
+        return CMT_FAULT;
+    }
+    *out_len = 0;
+    *out_size = 0;
+    if (is_active(p, &active) != CMT_OK) {
+        return CMT_FAULT;
+    }
+    if (!active) {
+        return CMT_OK;                  /* inert: PendingEvidence -> none */
+    }
+    if (max_items > out_cap) {
+        max_items = out_cap;
+    }
+    buf_cap = max_bytes > 0 ? (size_t)max_bytes + 32u : (size_t)(4u << 20);
+    buf = (uint8_t *)malloc(buf_cap);
+    if (buf == NULL) {
+        return CMT_FAULT;
+    }
+    while (count < max_items) {
+        int64_t           he;
+        uint8_t           hash[CMT_TMHASH_SIZE];
+        size_t            len = 0;
+        bool              found = false, committed = false;
+        cmt_pb_evidence_t item;
+        int               verdict;
+        int64_t           entry;
+
+        rc = p->store.next(p->store.ctx, have_cursor, ch, chash, &he, hash,
+                           buf, buf_cap, &len, &found);
+        if (rc != CMT_OK && rc != CMT_REJECT) {
+            rc = CMT_FAULT;
+            goto done;
+        }
+        if (!found) {
+            rc = CMT_OK;
+            goto done;
+        }
+        have_cursor = true;
+        ch = he;
+        memcpy(chash, hash, CMT_TMHASH_SIZE);
+        if (rc == CMT_REJECT) {                 /* longer than any block holds */
+            (void)p->store.del(p->store.ctx, he, hash);
+            rc = CMT_OK;
+            continue;
+        }
+        if (arena->used > arena->cap || len > arena->cap - arena->used) {
+            rc = CMT_OK;                        /* arena full: stop here */
+            goto done;
+        }
+        if (cmt_pb_evidence_unmarshal(buf, len, &item, arena) != CMT_OK) {
+            (void)p->store.del(p->store.ctx, he, hash);   /* undecodable */
+            continue;
+        }
+        /* DV-16: the SAME committed-state predicate as check_evidence */
+        if (judge(p, b, &item, MODE_PREDICATE, &verdict) != CMT_OK ||
+            verdict == CMT_EVV_FAULT) {
+            rc = CMT_FAULT;                     /* the proposer's own FAULT */
+            goto done;
+        }
+        if (verdict != CMT_EVV_OK) {
+            (void)p->store.del(p->store.ctx, he, hash);
+            continue;
+        }
+        if (p->env.committed_has(p->env.ctx, hash, &committed) != CMT_OK) {
+            rc = CMT_FAULT;
+            goto done;
+        }
+        if (committed) {
+            (void)p->store.del(p->store.ctx, he, hash);
+            continue;
+        }
+        /* the EvidenceList proto size the reference compares (:309-318):
+         * tag + uvarint(len) + len per item */
+        entry = 1 + (int64_t)cmt_pb_uvarint_size((uint64_t)len) + (int64_t)len;
+        if (max_bytes != -1 && size + entry > max_bytes) {
+            rc = CMT_OK;                        /* :318 stop */
+            goto done;
+        }
+        out[count++] = item;
+        size += entry;
+    }
+    rc = CMT_OK;
+done:
+    free(buf);
+    if (rc == CMT_OK) {
+        *out_len = count;
+        *out_size = size;
+    }
+    return rc;
+}
+
+/* ══ Update (pool.go:101-131, :459-538) ═══════════════════════════════ */
+
+static void flush_buffer(cmt_evpool_t *p, int64_t height)
+{
+    size_t                 i;
+    cmt_light_block_buf_t *buf = cmt_light_block_buf_new();
+
+    if (buf == NULL) {
+        p->buffer_len = 0;
+        return;
+    }
+    for (i = 0; i < p->buffer_len; i++) {
+        const cmt_evpool_pair_t       *pr = &p->buffer[i];
+        cmt_duplicate_vote_evidence_t  dve;
+        cmt_pb_evidence_t              ev;
+        uint8_t                        hash[CMT_TMHASH_SIZE];
+        bool                           have, pending = false, committed = false;
+        int64_t                        vh = pr->a.height;
+
+        if (vh <= 0 || vh > height) {
+            continue;                                           /* :508 */
+        }
+        if (load_parts(p, vh, CMT_EVPOOL_LOAD_HEADER | CMT_EVPOOL_LOAD_VALSET,
+                       buf, &have) != CMT_OK || !have) {
+            continue;                                           /* :488, :494 */
+        }
+        if (cmt_new_duplicate_vote_evidence(&pr->a, &pr->b, buf->header.time,
+                                            &buf->validator_set, &dve)
+            != CMT_OK) {
+            continue;                                           /* :517 */
+        }
+        if (cmt_evidence_to_proto(&dve, &ev) != CMT_OK ||
+            cmt_dve_hash(&dve, hash) != CMT_OK) {
+            continue;
+        }
+        if ((p->store.has(p->store.ctx, vh, hash, &pending) == CMT_OK &&
+             pending) ||
+            p->env.committed_has(p->env.ctx, hash, &committed) != CMT_OK ||
+            committed) {
+            continue;                                           /* :521-531 */
+        }
+        (void)pending_put(p, &ev, vh, hash);                    /* :533 */
+    }
+    cmt_light_block_buf_free(buf);
+    p->buffer_len = 0;                                          /* :537 */
+}
+
+int cmt_evpool_update(cmt_evpool_t *p, int64_t height,
+                      const cmt_pb_evidence_t *evl, size_t n)
+{
+    bool    active, have_cursor = false;
+    int64_t n_blocks = 0, ch = 0;
+    uint8_t chash[CMT_TMHASH_SIZE];
+    size_t  i;
+
+    if (p == NULL || (evl == NULL && n != 0u)) {
+        return CMT_FAULT;
+    }
+    if (is_active(p, &active) != CMT_OK || !active) {
+        p->buffer_len = 0;
+        return CMT_OK;
+    }
+    flush_buffer(p, height);                                    /* :111 */
+    for (i = 0; i < n; i++) {                                   /* :117 */
+        uint8_t hash[CMT_TMHASH_SIZE];
+        int64_t he;
+
+        if (cmt_evidence_item_hash(&evl[i], hash) == CMT_OK &&
+            cmt_evidence_item_height(&evl[i], &he) == CMT_OK) {
+            (void)p->store.del(p->store.ctx, he, hash);
+        }
+    }
+    /* prune expired pending evidence: the store lists by ascending height,
+     * so the expired ones come first (node-local hygiene) */
+    if (p->env.max_age_blocks(p->env.ctx, &n_blocks) != CMT_OK) {
+        return CMT_OK;
+    }
+    for (;;) {
+        int64_t he;
+        uint8_t hash[CMT_TMHASH_SIZE];
+        size_t  len = 0;
+        bool    found = false;
+        int     rc = p->store.next(p->store.ctx, have_cursor, ch, chash, &he,
+                                   hash, NULL, 0, &len, &found);
+
+        if ((rc != CMT_OK && rc != CMT_REJECT) || !found) {
+            break;
+        }
+        if (height - he <= n_blocks) {
+            break;                       /* the rest are younger */
+        }
+        (void)p->store.del(p->store.ctx, he, hash);
+        have_cursor = true;
+        ch = he;
+        memcpy(chash, hash, CMT_TMHASH_SIZE);
+    }
+    return CMT_OK;
+}
+
+int cmt_evpool_report_conflicting_votes(cmt_evpool_t *p, const cmt_vote_t *a,
+                                        const cmt_vote_t *b)
+{
+    bool active;
+
+    if (p == NULL || a == NULL || b == NULL) {
+        return CMT_FAULT;
+    }
+    if (is_active(p, &active) != CMT_OK || !active) {
+        return CMT_OK;
+    }
+    if (p->buffer_len >= CMT_EVPOOL_BUFFER_MAX) {
+        return CMT_OK;
+    }
+    p->buffer[p->buffer_len].a = *a;
+    p->buffer[p->buffer_len].b = *b;
+    p->buffer_len++;
+    return CMT_OK;
+}

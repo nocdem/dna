@@ -217,6 +217,8 @@
 #include "crypto/hash/qgp_sha3.h"
 #include "crypto/sign/qgp_dilithium.h"
 
+#include "test_cmt_lca_fixture.h"
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -6998,6 +7000,121 @@ static void mal_evidence_hash(cmt_block_t *b, const cmt_state_t *s) { (void)s; m
 static void mal_proposer_wrong(cmt_block_t *b, const cmt_state_t *s) { (void)s; pat(b->header.proposer_address, 32, 0xE1); }
 static void mal_proposer_invalid(cmt_block_t *b, const cmt_state_t *s) { (void)s; memcpy(b->header.proposer_address, "wrong size", 10); b->header.proposer_address_len = 10; }
 
+/* ══ HF-10 WP2: the branch-2 gate of ValidateBlock ═════════════════════
+ *
+ * WHAT IT PROVES. (a) a block whose evidence list carries a valid
+ * light-client-attack item is REFUSED by `nodus_cmt_host_validate_block`
+ * while the evidence rule set is not in force — with the empty pool (the
+ * binding the node has today) and with a binding that accepts every list;
+ * the same block without the item passes (control: the refusal is the
+ * item's); (b) with the rule set in force and a pool that accepts the
+ * list, the same block passes; (c) `nodus_cmt_evidence_to_abci` hands the
+ * application one Misbehavior per byzantine validator, in the evidence's
+ * order, with the common height as height, the conflicting height beside
+ * it and the item's hash in the hand-off; (d) a MALFORMED branch-2 item
+ * (truncated body) is refused even with the rule set in force.
+ * FLAGS / ENV: none. LEAVES BEHIND: the fixture's temp database, removed
+ * by env_free. CAN FALSELY PASS: the empty pool refuses nothing by itself;
+ * (a) passes only through the host's own gate, and the control block in
+ * (a) fails if the fixture block itself were invalid. Signatures in the
+ * fixture are randomized; no byte of one is asserted. */
+static int ev_active_true(void *c, bool *a) { (void)c; *a = true; return CMT_OK; }
+static int ev_check_all_ok(void *c, const cmt_pb_evidence_t *e, size_t n)
+{
+    (void)c; (void)e; (void)n;
+    return CMT_OK;
+}
+
+static int t_hf10_branch2_gate(void)
+{
+    static tl_block_t     conf;
+    const int             byz[2] = { 0, 1 };
+    cmt_lca_evidence_t    l;
+    cmt_pb_evidence_t     items[1];
+    t_env_t               e;
+    t_exec_t              x;
+    cmt_block_t          *b;
+    cmt_commit_t         *last_commit;
+    uint8_t              *raw = NULL;
+    size_t                raw_len = 0;
+    const nodus_abci_misbehavior_t *m = NULL;
+    size_t                ml = 0;
+    nodus_abci_evidence_hashes_t hh;
+    uint8_t               want[64];
+
+    CHECK(tl_init() == 0, "keys");
+    CHECK(tl_block(&conf, "test", 5, 0, 0, 5, 1, 5, 1700000000, 0x20, 0x14)
+          == 0, "conflicting block");
+    CHECK(tl_lca(&l, &conf, 5, byz, 2, 1, 5, 1700000000) == 0, "evidence");
+    CHECK(cmt_lca_bytes(&l, &raw, &raw_len) == CMT_OK, "bytes");
+    tl_wrap(&items[0], raw, raw_len);
+
+    CHECK(env_make_state(&e, 3, 1) == 0, "makeState(3,1)");
+    CHECK(exec_init(&x, &e) == 0, "executor");
+    b = (cmt_block_t *)calloc(1, sizeof(*b));
+    last_commit = (cmt_commit_t *)calloc(1, sizeof(*last_commit));
+    CHECK(b && last_commit, "alloc");
+    CHECK(env_make_block(&e, e.state, 1, last_commit, b) == 0, "block");
+
+    /* control: the same block with an empty list passes */
+    CHECK(nodus_cmt_host_validate_block(x.be, e.state, b) == CMT_OK,
+          "control block passes");
+
+    /* (a) generation < 7: the item is refused, under the empty pool and
+     * under a binding that would accept anything */
+    b->evidence.evidence     = items;
+    b->evidence.evidence_len = 1;
+    b->evidence.evidence_cap = 1;
+    b->evidence.byte_size    = 0;
+    CHECK(cmt_evidence_data_hash(&b->evidence, b->header.evidence_hash)
+          == CMT_OK, "evidence hash");
+    b->header.evidence_hash_len = 64;
+    CHECK(nodus_cmt_host_validate_block(x.be, e.state, b) == CMT_REJECT,
+          "(a) branch 2 under the empty pool: REJECT");
+    x.ev_if.check_evidence = ev_check_all_ok;
+    CHECK(nodus_cmt_host_validate_block(x.be, e.state, b) == CMT_REJECT,
+          "(a) branch 2 under an accept-all pool, rule set off: REJECT");
+
+    /* (b) rule set in force */
+    x.ev_if.active = ev_active_true;
+    CHECK(nodus_cmt_host_validate_block(x.be, e.state, b) == CMT_OK,
+          "(b) branch 2 with the rule set in force and a pool that accepts");
+
+    /* (c) the hand-off */
+    CHECK(nodus_cmt_evidence_to_abci(x.be, &b->evidence, &m, &ml, &hh)
+          == CMT_OK && ml == 2 && m != NULL && hh.len == 1,
+          "(c) hand-off");
+    CHECK(m[0].type == NODUS_ABCI_MISBEHAVIOR_LIGHT_CLIENT_ATTACK &&
+          m[0].height == 5 && m[0].conflicting_height == 5 &&
+          m[0].total_voting_power == 5 &&
+          m[0].validator.address_len == (size_t)CMT_ADDRESS_SIZE &&
+          memcmp(m[0].validator.address, l.byzantine_validators[0].address,
+                 CMT_ADDRESS_SIZE) == 0 &&
+          memcmp(m[1].validator.address, l.byzantine_validators[1].address,
+                 CMT_ADDRESS_SIZE) == 0 &&
+          m[0].validator.power == 1,
+          "(c) one entry per byzantine validator, in order");
+    CHECK(cmt_evidence_item_hash(&items[0], want) == CMT_OK &&
+          memcmp(hh.hash[0], want, 64) == 0, "(c) the item's hash");
+
+    /* (d) a malformed item is refused with the rule set in force */
+    tl_wrap(&items[0], raw, raw_len - 1u);
+    b->evidence.byte_size = 0;
+    CHECK(cmt_evidence_data_hash(&b->evidence, b->header.evidence_hash)
+          == CMT_OK, "evidence hash 2");
+    CHECK(nodus_cmt_host_validate_block(x.be, e.state, b) == CMT_REJECT,
+          "(d) malformed branch 2: REJECT");
+
+    b->evidence.evidence = NULL;
+    b->evidence.evidence_len = 0;
+    free(b); free(last_commit); free(raw);
+    cmt_lca_release(&l);
+    exec_free(&x);
+    env_free(&e);
+    tl_free();
+    return 0;
+}
+
 static int t_val_validate_block_header(void)
 {
     static const struct { const char *name; malleate_fn fn; } tcs[16] = {
@@ -7646,6 +7763,7 @@ int main(void)
         { "exec_prepare_proposal_serialization_overhead", t_exec_prepare_proposal_serialization_overhead },
         { "exec_prepare_proposal_app_error",       t_exec_prepare_proposal_app_error },
         { "exec_create_proposal_absent_vote_extensions", t_exec_create_proposal_absent_vote_extensions },
+        { "hf10_branch2_gate",                     t_hf10_branch2_gate },
         { "val_validate_block_header",             t_val_validate_block_header },
         { "val_validate_block_commit",             t_val_validate_block_commit },
         { "val_block_time_tolerance",              t_val_block_time_tolerance },
