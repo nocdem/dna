@@ -2623,3 +2623,321 @@ int nodus_cmt_host_build(cmt_cs_host_t *out, nodus_cmt_blockexec_t *ctx)
     out->timer_disarm                    = host_timer_disarm;
     return CMT_OK;
 }
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * HF-10 WP2 — the evidence pool bound to the node's stores
+ * ═══════════════════════════════════════════════════════════════════════ */
+
+int64_t nodus_cmt_hf10_max_age_blocks(int64_t epoch_length)
+{
+    return 83 * epoch_length - 1;                          /* plan 6.5, P-12 */
+}
+
+static int evb_active(void *c, bool *a)
+{
+    nodus_cmt_evbind_t *b = (nodus_cmt_evbind_t *)c;
+
+    *a = false;
+    return b->active ? b->active(b->active_ctx, a) : CMT_OK;
+}
+
+static int evb_age(void *c, int64_t *n)
+{
+    *n = ((nodus_cmt_evbind_t *)c)->max_age_blocks;
+    return CMT_OK;
+}
+
+static int evb_tip(void *c, int64_t *h)
+{
+    *h = nodus_cmt_bs_height(((nodus_cmt_evbind_t *)c)->store);
+    return CMT_OK;
+}
+
+/* the rooted committed-evidence set; a missing table or a failed step is a
+ * read failure (CMT_FAULT), never "not committed" */
+static int evb_committed(void *c, const uint8_t hash[CMT_TMHASH_SIZE], bool *f)
+{
+    nodus_cmt_evbind_t *b = (nodus_cmt_evbind_t *)c;
+    sqlite3_stmt       *st = NULL;
+    int                 rc;
+
+    *f = false;
+    if (sqlite3_prepare_v2(b->store->db,
+            "SELECT 1 FROM v2_evidence_committed WHERE hash = ?1", -1, &st,
+            NULL) != SQLITE_OK) {
+        return CMT_FAULT;
+    }
+    sqlite3_bind_blob(st, 1, hash, CMT_TMHASH_SIZE, SQLITE_STATIC);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc == SQLITE_ROW) {
+        *f = true;
+        return CMT_OK;
+    }
+    return rc == SQLITE_DONE ? CMT_OK : CMT_FAULT;
+}
+
+/* header, canonical commit and validator set of one height */
+static int evb_load(void *c, int64_t h, unsigned want,
+                    cmt_light_block_buf_t *out, unsigned *have)
+{
+    nodus_cmt_evbind_t *b = (nodus_cmt_evbind_t *)c;
+    bool                found = false;
+    int                 rc;
+
+    *have = 0;
+    if (want & CMT_EVPOOL_LOAD_HEADER) {
+        nodus_cmt_block_meta_t *meta =
+            (nodus_cmt_block_meta_t *)malloc(sizeof(*meta));
+
+        if (meta == NULL) {
+            return CMT_FAULT;
+        }
+        rc = nodus_cmt_bs_load_block_meta(b->store, h, meta, &found);
+        if (rc == CMT_OK && found) {
+            out->header = meta->header;
+            *have |= CMT_EVPOOL_LOAD_HEADER;
+        }
+        free(meta);
+        if (rc != CMT_OK) {
+            return CMT_FAULT;
+        }
+    }
+    if (want & CMT_EVPOOL_LOAD_COMMIT) {
+        found = false;
+        rc = nodus_cmt_bs_load_block_commit(b->store, h, out->sigs,
+                                            (size_t)CMT_VALSET_MAX,
+                                            &out->commit, &found);
+        if (rc != CMT_OK) {
+            return CMT_FAULT;
+        }
+        if (found) {
+            *have |= CMT_EVPOOL_LOAD_COMMIT;
+        }
+    }
+    if (want & CMT_EVPOOL_LOAD_VALSET) {
+        rc = nodus_cmt_ss_load_validators(b->store, h, &out->validator_set);
+        if (rc == CMT_OK) {
+            *have |= CMT_EVPOOL_LOAD_VALSET;
+        } else if (rc != CMT_REJECT) {
+            return CMT_FAULT;   /* REJECT = no set for the height: absent */
+        }
+    }
+    return CMT_OK;
+}
+
+/* the node-local pending pool */
+static int evb_pending_has(void *c, int64_t h,
+                           const uint8_t hash[CMT_TMHASH_SIZE], bool *f)
+{
+    nodus_cmt_evbind_t *b = (nodus_cmt_evbind_t *)c;
+    sqlite3_stmt       *st = NULL;
+    int                 rc;
+
+    *f = false;
+    if (sqlite3_prepare_v2(b->store->db,
+            "SELECT 1 FROM v2_evidence_pending WHERE height = ?1 AND hash = ?2",
+            -1, &st, NULL) != SQLITE_OK) {
+        return CMT_FAULT;
+    }
+    sqlite3_bind_int64(st, 1, h);
+    sqlite3_bind_blob(st, 2, hash, CMT_TMHASH_SIZE, SQLITE_STATIC);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    *f = (rc == SQLITE_ROW);
+    return (rc == SQLITE_ROW || rc == SQLITE_DONE) ? CMT_OK : CMT_FAULT;
+}
+
+static int evb_pending_put(void *c, int64_t h,
+                           const uint8_t hash[CMT_TMHASH_SIZE],
+                           const uint8_t *bytes, size_t len)
+{
+    nodus_cmt_evbind_t *b = (nodus_cmt_evbind_t *)c;
+    sqlite3_stmt       *st = NULL;
+    int                 rc;
+
+    if (sqlite3_prepare_v2(b->store->db,
+            "INSERT OR IGNORE INTO v2_evidence_pending(height, hash, bytes) "
+            "VALUES (?1, ?2, ?3)", -1, &st, NULL) != SQLITE_OK) {
+        return CMT_FAULT;
+    }
+    sqlite3_bind_int64(st, 1, h);
+    sqlite3_bind_blob(st, 2, hash, CMT_TMHASH_SIZE, SQLITE_STATIC);
+    sqlite3_bind_blob(st, 3, bytes, (int)len, SQLITE_STATIC);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? CMT_OK : CMT_FAULT;
+}
+
+static int evb_pending_del(void *c, int64_t h,
+                           const uint8_t hash[CMT_TMHASH_SIZE])
+{
+    nodus_cmt_evbind_t *b = (nodus_cmt_evbind_t *)c;
+    sqlite3_stmt       *st = NULL;
+    int                 rc;
+
+    if (sqlite3_prepare_v2(b->store->db,
+            "DELETE FROM v2_evidence_pending WHERE height = ?1 AND hash = ?2",
+            -1, &st, NULL) != SQLITE_OK) {
+        return CMT_FAULT;
+    }
+    sqlite3_bind_int64(st, 1, h);
+    sqlite3_bind_blob(st, 2, hash, CMT_TMHASH_SIZE, SQLITE_STATIC);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? CMT_OK : CMT_FAULT;
+}
+
+static int evb_pending_next(void *c, bool have_cursor, int64_t ch,
+                            const uint8_t chash[CMT_TMHASH_SIZE], int64_t *h,
+                            uint8_t hash[CMT_TMHASH_SIZE], uint8_t *buf,
+                            size_t cap, size_t *len, bool *found)
+{
+    nodus_cmt_evbind_t *b = (nodus_cmt_evbind_t *)c;
+    sqlite3_stmt       *st = NULL;
+    const char         *sql = have_cursor ?
+        "SELECT height, hash, bytes FROM v2_evidence_pending "
+        "WHERE height > ?1 OR (height = ?1 AND hash > ?2) "
+        "ORDER BY height, hash LIMIT 1" :
+        "SELECT height, hash, bytes FROM v2_evidence_pending "
+        "ORDER BY height, hash LIMIT 1";
+    int                 rc, out = CMT_OK;
+
+    *found = false;
+    if (sqlite3_prepare_v2(b->store->db, sql, -1, &st, NULL) != SQLITE_OK) {
+        return CMT_FAULT;
+    }
+    if (have_cursor) {
+        sqlite3_bind_int64(st, 1, ch);
+        sqlite3_bind_blob(st, 2, chash, CMT_TMHASH_SIZE, SQLITE_STATIC);
+    }
+    rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        int n = sqlite3_column_bytes(st, 2);
+
+        if (sqlite3_column_bytes(st, 1) != (int)CMT_TMHASH_SIZE) {
+            sqlite3_finalize(st);
+            return CMT_FAULT;
+        }
+        *found = true;
+        *h = sqlite3_column_int64(st, 0);
+        memcpy(hash, sqlite3_column_blob(st, 1), CMT_TMHASH_SIZE);
+        *len = (size_t)n;
+        if (buf == NULL || (size_t)n > cap) {
+            out = CMT_REJECT;
+        } else if (n > 0) {
+            memcpy(buf, sqlite3_column_blob(st, 2), (size_t)n);
+        }
+    } else if (rc != SQLITE_DONE) {
+        out = CMT_FAULT;
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+/* ── the nodus_cmt_evpool_if_t rows ─────────────────────────────────── */
+
+static int evi_pending(void *c, int64_t max_bytes, cmt_pb_evidence_t *out,
+                       size_t out_cap, size_t *out_len, int64_t *out_size)
+{
+    nodus_cmt_evbind_t *b = (nodus_cmt_evbind_t *)c;
+
+    b->arena.used = 0;       /* items live until the next call */
+    return cmt_evpool_pending(&b->pool,
+                              nodus_cmt_bs_height(b->store) + 1, max_bytes,
+                              out_cap, out, out_cap, &b->arena, out_len,
+                              out_size);
+}
+
+static int evi_add(void *c, const cmt_pb_evidence_t *ev)
+{
+    nodus_cmt_evbind_t *b = (nodus_cmt_evbind_t *)c;
+    int                 result;
+
+    return cmt_evpool_add_evidence(&b->pool, ev, &result);
+}
+
+static int evi_update(void *c, const cmt_state_t *state,
+                      const cmt_pb_evidence_t *evl, size_t n)
+{
+    nodus_cmt_evbind_t *b = (nodus_cmt_evbind_t *)c;
+
+    return cmt_evpool_update(&b->pool, state->last_block_height, evl, n);
+}
+
+static int evi_check(void *c, const cmt_pb_evidence_t *evl, size_t n)
+{
+    nodus_cmt_evbind_t *b = (nodus_cmt_evbind_t *)c;
+
+    /* the block being judged is the one after the last stored block */
+    return cmt_evpool_check_evidence(&b->pool,
+                                     nodus_cmt_bs_height(b->store) + 1, evl, n);
+}
+
+static int evi_report(void *c, const cmt_vote_t *a, const cmt_vote_t *v)
+{
+    return cmt_evpool_report_conflicting_votes(
+        &((nodus_cmt_evbind_t *)c)->pool, a, v);
+}
+
+int nodus_cmt_evbind_init(nodus_cmt_evbind_t *b, nodus_cmt_store_t *store,
+                          const uint8_t *chain_id, size_t chain_id_len,
+                          int64_t max_age_blocks,
+                          int (*active)(void *ctx, bool *active),
+                          void *active_ctx)
+{
+    cmt_evpool_env_t   env;
+    cmt_evpool_store_t st;
+    size_t             arena_cap = (size_t)2 << 20;
+
+    if (b == NULL || store == NULL || max_age_blocks <= 0) {
+        return CMT_FAULT;
+    }
+    memset(b, 0, sizeof(*b));
+    b->store          = store;
+    b->active         = active;
+    b->active_ctx     = active_ctx;
+    b->max_age_blocks = max_age_blocks;
+    b->arena_buf = (uint8_t *)malloc(arena_cap);
+    if (b->arena_buf == NULL) {
+        return CMT_FAULT;
+    }
+    b->arena.buf = b->arena_buf;
+    b->arena.cap = arena_cap;
+    memset(&env, 0, sizeof(env));
+    env.ctx = b; env.active = evb_active; env.max_age_blocks = evb_age;
+    env.tip_height = evb_tip; env.committed_has = evb_committed;
+    env.load = evb_load;
+    memset(&st, 0, sizeof(st));
+    st.ctx = b; st.has = evb_pending_has; st.put = evb_pending_put;
+    st.del = evb_pending_del; st.next = evb_pending_next;
+    if (cmt_evpool_init(&b->pool, &env, &st, chain_id, chain_id_len)
+        != CMT_OK) {
+        free(b->arena_buf);
+        b->arena_buf = NULL;
+        return CMT_FAULT;
+    }
+    b->iface.ctx                      = b;
+    b->iface.pending_evidence         = evi_pending;
+    b->iface.add_evidence             = evi_add;
+    b->iface.update                   = evi_update;
+    b->iface.check_evidence           = evi_check;
+    b->iface.report_conflicting_votes = evi_report;
+    b->iface.active                   = evb_active;
+    return CMT_OK;
+}
+
+void nodus_cmt_evbind_release(nodus_cmt_evbind_t *b)
+{
+    if (b == NULL) {
+        return;
+    }
+    cmt_evpool_free(&b->pool);
+    free(b->arena_buf);
+    memset(b, 0, sizeof(*b));
+}
+
+const nodus_cmt_evpool_if_t *nodus_cmt_evbind_if(nodus_cmt_evbind_t *b)
+{
+    return b ? &b->iface : NULL;
+}

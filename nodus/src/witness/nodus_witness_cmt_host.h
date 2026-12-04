@@ -180,6 +180,7 @@
 #include "dnac/cmt_results.h"
 #include "dnac/cmt_privval.h"
 #include "dnac/cmt_cs.h"
+#include "dnac/cmt_evpool.h"
 
 #include "witness/nodus_witness_cmt_store.h"
 #include "witness/nodus_witness_cmt_wal.h"
@@ -880,6 +881,49 @@ int nodus_cmt_evidence_to_abci(nodus_cmt_blockexec_t *ctx,
                                const nodus_abci_misbehavior_t **out,
                                size_t *out_len,
                                nodus_abci_evidence_hashes_t *hashes);
+
+/* ══ HF-10 WP2 — the evidence pool bound to the node's stores ═════════ */
+
+/**
+ * The evidence pool (cmt_evpool.c) over the node's SQLite stores. Three
+ * narrow accessors read tables that WP1's schema S21 creates; this file
+ * creates none:
+ *   `v2_evidence_committed(hash BLOB PRIMARY KEY, height INTEGER)` — the
+ *     ROOTED committed-evidence set (plan 5.5, DV-11), read only;
+ *   `v2_evidence_pending(height INTEGER, hash BLOB, bytes BLOB,
+ *     PRIMARY KEY (height, hash))` — the node-local pending pool.
+ * Headers, canonical commits and validator sets come from the CometBFT
+ * block and state stores. Every read is of committed state after the last
+ * committed block, outside any open block transaction (WP0 note U-15).
+ * `active` is supplied by the caller (it reads the committed rule-set
+ * registry); the pool is inert while it answers false.
+ */
+typedef struct {
+    nodus_cmt_store_t     *store;
+    int                  (*active)(void *ctx, bool *active);
+    void                  *active_ctx;
+    int64_t                max_age_blocks;
+    cmt_evpool_t           pool;
+    nodus_cmt_evpool_if_t  iface;
+    cmt_pb_arena_t         arena;       /* backs the items pending_evidence returns */
+    uint8_t               *arena_buf;
+} nodus_cmt_evbind_t;
+
+/** N = 83E - 1 blocks (plan 6.5, P-12; E the epoch length): the value the
+ *  vote-bound constant carries. WP7 binds the vote constant; until then
+ *  this is the approved number, computed from E. */
+int64_t nodus_cmt_hf10_max_age_blocks(int64_t epoch_length);
+
+/** @param active reads the committed rule-set registry (generation >= 7).
+ *  @return CMT_OK; CMT_FAULT on NULL or allocation failure. */
+int  nodus_cmt_evbind_init(nodus_cmt_evbind_t *b, nodus_cmt_store_t *store,
+                           const uint8_t *chain_id, size_t chain_id_len,
+                           int64_t max_age_blocks,
+                           int (*active)(void *ctx, bool *active),
+                           void *active_ctx);
+void nodus_cmt_evbind_release(nodus_cmt_evbind_t *b);
+/** The interface table for `nodus_cmt_blockexec_init`; valid while `b` is. */
+const nodus_cmt_evpool_if_t *nodus_cmt_evbind_if(nodus_cmt_evbind_t *b);
 
 /** types/tx.go:188-192 `ComputeProtoSizeForTxs` for one tx: the size
  *  of `Data{Txs: [tx]}` = 1 + uvarint(len) + len. */

@@ -38,6 +38,7 @@
  */
 
 #include "dnac/cmt_evpool.h"
+#include "dnac/cmt_evr.h"
 
 #include "test_cmt_lca_fixture.h"
 
@@ -698,6 +699,64 @@ static int t_update_and_intake(mock_t *m)
     return 0;
 }
 
+/* ══ 7. the reactor's message rules ═══════════════════════════════════ */
+
+static int t_evr(mock_t *m)
+{
+    cmt_evpool_t      p;
+    cmt_pb_evidence_t ev, bad, items[4];
+    uint8_t          *msg = (uint8_t *)malloc(1u << 16);
+    uint8_t          *abuf = (uint8_t *)malloc(1u << 17);
+    cmt_pb_arena_t    ar;
+    size_t            n;
+    uint8_t           h[CMT_TMHASH_SIZE];
+    bool              f;
+
+    CHECK(msg && abuf && pool_init(&p, m) == 0, "init");
+    m->active = true; m->tip = CHAIN_LEN; m->n_age = 50;
+    ar.buf = abuf; ar.cap = 1u << 17;
+
+    CHECK(cmt_evr_send_rule(100, 100, 50) == CMT_EVR_WAIT &&
+          cmt_evr_send_rule(100, 101, 50) == CMT_EVR_WAIT, "peer behind: wait");
+    CHECK(cmt_evr_send_rule(100, 99, 50) == CMT_EVR_SEND &&
+          cmt_evr_send_rule(100, 50, 50) == CMT_EVR_SEND, "inside the window");
+    CHECK(cmt_evr_send_rule(100, 49, 50) == CMT_EVR_TOO_OLD, "too old");
+    OK();
+
+    CHECK(mk_dve(m, &ev, 2, 10, 0, false) == 0, "dve");
+    CHECK(cmt_evr_encode(&ev, msg, 1u << 16, &n) == CMT_OK, "encode");
+    ar.used = 0;
+    CHECK(cmt_evr_receive(&p, msg, n, items, 4, &ar) == CMT_OK, "receive");
+    hash_of(&ev, h);
+    CHECK(s_has(m, 10, h, &f) == CMT_OK && f, "a received valid item is pending");
+    mock_clear_store(m);
+
+    bad = ev;
+    bad.duplicate_vote_evidence.timestamp.seconds += 1;
+    CHECK(cmt_evr_encode(&bad, msg, 1u << 16, &n) == CMT_OK, "encode bad");
+    ar.used = 0;
+    CHECK(cmt_evr_receive(&p, msg, n, items, 4, &ar) == CMT_REJECT,
+          "a provably invalid item: drop the peer");
+    CHECK(m->n_ent == 0, "and nothing was added");
+
+    m->tip = 9;                      /* the item is not below the next block */
+    ar.used = 0;
+    CHECK(cmt_evr_encode(&ev, msg, 1u << 16, &n) == CMT_OK &&
+          cmt_evr_receive(&p, msg, n, items, 4, &ar) == CMT_OK && m->n_ent == 0,
+          "an item that cannot be judged yet: skipped, the peer is not dropped");
+    m->tip = CHAIN_LEN;
+    ar.used = 0;
+    msg[0] = 0x0a; msg[1] = 0xff; msg[2] = 0xff; msg[3] = 0xff; msg[4] = 0x7f;
+    CHECK(cmt_evr_receive(&p, msg, 5, items, 4, &ar) == CMT_REJECT, "undecodable");
+    CHECK(cmt_evr_receive(&p, msg, CMT_EVR_MAX_MSG_BYTES + 1u, items, 4, &ar)
+          == CMT_REJECT, "over the message bound");
+    OK();
+    free(msg); free(abuf);
+    mock_clear_store(m);
+    cmt_evpool_free(&p);
+    return 0;
+}
+
 int main(void)
 {
     static mock_t m;
@@ -721,6 +780,7 @@ int main(void)
     if (t_check(&m) != 0) return 1;
     if (t_filter(&m) != 0) return 1;
     if (t_update_and_intake(&m) != 0) return 1;
+    if (t_evr(&m) != 0) return 1;
     free(m.chain);
     tl_free();
     printf("test_cmt_evpool: %d checks OK\n", g_checks);

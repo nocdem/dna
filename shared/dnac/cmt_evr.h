@@ -1,0 +1,71 @@
+/**
+ * @file shared/dnac/cmt_evr.h
+ * @brief cometbft @v0.38.26 `evidence/reactor.go` — the message rules of the
+ *        evidence reactor on channel 0x38, as pure functions over the pool.
+ *
+ * ═══ STATUS: HF-10 WP2 — NOT YET ATTACHED TO THE P2P SWITCH ════════════
+ * This file holds what the reactor DECIDES: which evidence a peer is sent,
+ * how a received list is decoded and judged, and the list wire bytes. The
+ * per-peer broadcast routine and the channel registration belong to
+ * nodus_witness_p2p.c and are not part of this file; see the WP2 report.
+ * ════════════════════════════════════════════════════════════════════════
+ *
+ * Reference @v0.38.26 evidence/reactor.go: channel :17, max message
+ * :19, Receive :72-97, prepareEvidenceMessage :172-215,
+ * evidenceListToProto / FromProto :217-250. Plan: 5.2 (send rule
+ * `peerHeight - maxAge <= evHeight < peerHeight`, errata 2026-11-26).
+ *
+ * Copyright (c) 2026 nocdem
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#ifndef SHARED_DNAC_CMT_EVR_H
+#define SHARED_DNAC_CMT_EVR_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#include "cmt_evpool.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** reactor.go:17 */
+#define CMT_EVR_CHANNEL        0x38
+/** reactor.go:19 — `maxMsgSize` (1 MiB). */
+#define CMT_EVR_MAX_MSG_BYTES  1048576u
+
+/** `prepareEvidenceMessage`'s height rule (:188-205) for one item. */
+#define CMT_EVR_SEND      1   /* evidence is inside the peer's window        */
+#define CMT_EVR_WAIT      0   /* peerHeight <= evHeight: the peer is behind  */
+#define CMT_EVR_TOO_OLD  -1   /* ageNumBlocks > maxAge: skip, never sent     */
+
+int cmt_evr_send_rule(int64_t peer_height, int64_t ev_height,
+                      int64_t max_age_blocks);
+
+/** `evidenceListToProto` for one item (:217-231): the marshal of an
+ *  EvidenceList holding it, into `out`. @return CMT_OK, CMT_REJECT, CMT_FAULT. */
+int cmt_evr_encode(const cmt_pb_evidence_t *ev, uint8_t *out, size_t cap,
+                   size_t *out_len);
+
+/**
+ * `Receive` (:72-97) with `evidenceListFromProto` (:233-250): decode the
+ * list (over the message bound), `ValidateBasic` every item, then offer
+ * each to `cmt_evpool_add_evidence`. An item that is provably invalid ends
+ * the message and tells the caller to drop the peer (the reference's
+ * `StopPeerForError`); an item that cannot be judged now, or a local read
+ * failure, is skipped and nobody is blamed (plan 5.1).
+ * @param items,arena storage for the decoded list (capacity `items_cap`).
+ * @return CMT_OK; CMT_REJECT = drop the peer (undecodable, over the bound,
+ *         invalid item); CMT_FAULT on NULL or allocation failure.
+ */
+int cmt_evr_receive(cmt_evpool_t *pool, const uint8_t *msg, size_t len,
+                    cmt_pb_evidence_t *items, size_t items_cap,
+                    cmt_pb_arena_t *arena);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SHARED_DNAC_CMT_EVR_H */
