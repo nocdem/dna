@@ -7045,7 +7045,9 @@ static int t_hf10_branch2_gate(void)
     CHECK(tl_init() == 0, "keys");
     CHECK(tl_block(&conf, "test", 5, 0, 0, 5, 1, 5, 1700000000, 0x20, 0x14)
           == 0, "conflicting block");
-    CHECK(tl_lca(&l, &conf, 5, byz, 2, 1, 5, 1700000000) == 0, "evidence");
+    /* common height 4 < conflicting height 5, so swapping one for the other
+     * in the hand-off fails the checks below */
+    CHECK(tl_lca(&l, &conf, 4, byz, 2, 1, 5, 1700000000) == 0, "evidence");
     CHECK(cmt_lca_bytes(&l, &raw, &raw_len) == CMT_OK, "bytes");
     tl_wrap(&items[0], raw, raw_len);
 
@@ -7085,7 +7087,7 @@ static int t_hf10_branch2_gate(void)
           == CMT_OK && ml == 2 && m != NULL && hh.len == 1,
           "(c) hand-off");
     CHECK(m[0].type == NODUS_ABCI_MISBEHAVIOR_LIGHT_CLIENT_ATTACK &&
-          m[0].height == 5 && m[0].conflicting_height == 5 &&
+          m[0].height == 4 && m[0].conflicting_height == 5 &&
           m[0].total_voting_power == 5 &&
           m[0].validator.address_len == (size_t)CMT_ADDRESS_SIZE &&
           memcmp(m[0].validator.address, l.byzantine_validators[0].address,

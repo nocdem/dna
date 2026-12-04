@@ -1329,24 +1329,55 @@ int cmt_evidence_data_byte_size(cmt_evidence_data_t *data, int64_t *out)
     if (data->evidence == NULL) {
         return CMT_FAULT;
     }
-    for (i = 0; i < data->evidence_len; i++) {
-        size_t item = cmt_evidence_item_upper_bound(&data->evidence[i]);
+    /* The size is of the DECODED list re-marshalled (the reference decodes
+     * with the generated Unmarshal, which drops unknown fields, and sizes
+     * the parsed struct: block.go:1461, evidence.pb.go:1206-1218), so a
+     * branch-2 body is measured at its CANONICAL form. The block's own
+     * wire bytes and id are not touched. */
+    {
+        cmt_pb_evidence_t *cv   = (cmt_pb_evidence_t *)calloc(
+            data->evidence_len, sizeof(*cv));
+        uint8_t          **cbs  = (uint8_t **)calloc(data->evidence_len,
+                                                     sizeof(*cbs));
 
-        if (item == 0u) {
-            return CMT_REJECT;                  /* no branch set */
+        rc = (cv != NULL && cbs != NULL) ? CMT_OK : CMT_FAULT;
+        for (i = 0; rc == CMT_OK && i < data->evidence_len; i++) {
+            size_t item;
+
+            rc = cmt_evidence_item_canonical(&data->evidence[i], &cbs[i],
+                                             &cv[i]);
+            if (rc != CMT_OK) {
+                break;
+            }
+            item = cmt_evidence_item_upper_bound(&cv[i]);
+            if (item == 0u) {
+                rc = CMT_REJECT;                /* no branch set */
+                break;
+            }
+            /* wrapper: tag + uvarint + bare body, then the list's frame */
+            bound += 22u + item;
         }
-        /* wrapper: tag + uvarint + bare body, then the list's own frame */
-        bound += 22u + item;
-    }
-    buf = (uint8_t *)malloc(bound);
-    if (buf == NULL) {
-        return CMT_FAULT;
-    }
-    evidence_list_view(data, &view);
-    rc = cmt_pb_evidence_list_marshal(&view, buf, bound, &len);
-    free(buf);
-    if (rc != CMT_OK) {
-        return rc;                                   /* :1398-1400 panics */
+        buf = NULL;
+        if (rc == CMT_OK) {
+            buf = (uint8_t *)malloc(bound);
+            if (buf == NULL) {
+                rc = CMT_FAULT;
+            }
+        }
+        if (rc == CMT_OK) {
+            view.evidence     = cv;
+            view.evidence_len = data->evidence_len;
+            rc = cmt_pb_evidence_list_marshal(&view, buf, bound, &len);
+        }
+        free(buf);
+        for (i = 0; cbs != NULL && i < data->evidence_len; i++) {
+            free(cbs[i]);
+        }
+        free(cbs);
+        free(cv);
+        if (rc != CMT_OK) {
+            return rc;                               /* :1398-1400 panics */
+        }
     }
     data->byte_size = (int64_t)len;                  /* :1401             */
     *out            = data->byte_size;

@@ -30,11 +30,15 @@
  * ── LIGHT-CLIENT-ATTACK BYTES ──────────────────────────────────────────
  * The wrapper carries the RAW body of a LightClientAttackEvidence
  * (cmt_pb.h). `cmt_evidence_item_validate` decodes it, runs the
- * reference's ValidateBasic, and every hash (item hash, list leaf, the
- * committed-set key) is over `Bytes()`, the canonical re-marshal of the
- * decoded struct (evidence.go:223-231, :453-464), exactly as the reference
- * does: a non-canonical but valid encoding is accepted and hashes like its
- * canonical form. The wrapper keeps the received bytes only for the wire.
+ * reference's ValidateBasic. Two different hashes exist, as in the
+ * reference. The IDENTITY hash of a light-client-attack item (`Hash()`,
+ * types/evidence.go:321-327, which is also the committed-set key) covers
+ * only the conflicting header's hash and the common height, so it does not
+ * depend on the encoding at all. The evidence-LIST leaf (`Bytes()`,
+ * :223-231, :453-464) is the canonical re-marshal of the decoded struct: a
+ * non-canonical but valid encoding is accepted and its list leaf (and its
+ * size accounting) equals its canonical form's. The wrapper keeps the
+ * received bytes only for the wire; the pool stores the canonical form.
  *
  * ── TWO DIFFERENT BYTE STRINGS. DO NOT CONFUSE THEM ────────────────────
  * `DuplicateVoteEvidence.Bytes()` (evidence.go:95-103) marshals the BARE

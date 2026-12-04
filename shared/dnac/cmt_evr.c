@@ -43,19 +43,16 @@ int cmt_evr_encode(const cmt_pb_evidence_t *ev, uint8_t *out, size_t cap,
 }
 
 /* reactor.go:72-97, :233-250 */
-int cmt_evr_receive(cmt_evpool_t *pool, const uint8_t *msg, size_t len,
-                    cmt_pb_evidence_t *items, size_t items_cap,
-                    cmt_pb_arena_t *arena)
+/* One walk over the list. pass 0: decode and ValidateBasic every item
+ * (evidenceListFromProto, :233-250); pass 1: offer every item to the pool
+ * (:80-93). Items are handled ONE AT A TIME in `item` (the arena is reset
+ * per item), so the list length is bounded only by the message size, as in
+ * the reference. */
+static int evr_walk(cmt_evpool_t *pool, const uint8_t *msg, size_t len,
+                    int pass, cmt_pb_evidence_t *item, cmt_pb_arena_t *arena)
 {
-    size_t i = 0, n = 0, k;
+    size_t i = 0;
 
-    if (pool == NULL || items == NULL || arena == NULL ||
-        (msg == NULL && len != 0u)) {
-        return CMT_FAULT;
-    }
-    if (len > CMT_EVR_MAX_MSG_BYTES) {
-        return CMT_REJECT;                         /* RecvMessageCapacity */
-    }
     while (i < len) {                              /* EvidenceList.Unmarshal */
         int32_t        fieldnum;
         uint32_t       wt;
@@ -66,43 +63,59 @@ int cmt_evr_receive(cmt_evpool_t *pool, const uint8_t *msg, size_t len,
         if (r_tag(msg, len, &i, &fieldnum, &wt) != CMT_OK) {
             return CMT_REJECT;
         }
-        if (fieldnum == 1) {
-            if (wt != 2u || r_ld(msg, len, &i, &p, &plen) != CMT_OK ||
-                n >= items_cap ||
-                cmt_pb_evidence_unmarshal(p, plen, &items[n], arena) != CMT_OK) {
-                return CMT_REJECT;
-            }
-            n++;
-        } else {
+        if (fieldnum != 1) {
             i = start;
             if (pb_skip(msg, len, &i) != CMT_OK) {
                 return CMT_REJECT;
             }
+            continue;
         }
-    }
-    for (k = 0; k < n; k++) {                      /* ValidateBasic, all first */
-        int rc = cmt_evidence_item_validate(&items[k]);
-
-        if (rc == CMT_FAULT) {
-            return CMT_FAULT;
-        }
-        if (rc != CMT_OK) {
+        arena->used = 0;
+        if (wt != 2u || r_ld(msg, len, &i, &p, &plen) != CMT_OK ||
+            cmt_pb_evidence_unmarshal(p, plen, item, arena) != CMT_OK) {
             return CMT_REJECT;
         }
-    }
-    for (k = 0; k < n; k++) {
-        int result = CMT_EVPOOL_ADD_DEFER;
-        int rc = cmt_evpool_add_evidence(pool, &items[k], &result);
+        if (pass == 0) {
+            int rc = cmt_evidence_item_validate(item);
 
-        if (rc != CMT_OK) {
-            return rc;
+            if (rc == CMT_FAULT) {
+                continue;     /* a local fault is not the sender's: skip */
+            }
+            if (rc != CMT_OK) {
+                return CMT_REJECT;
+            }
+        } else {
+            int result = CMT_EVPOOL_ADD_DEFER;
+
+            if (cmt_evpool_add_evidence(pool, item, &result) != CMT_OK) {
+                continue;     /* intake never FAULTs: deferred, go on */
+            }
+            if (result == CMT_EVPOOL_ADD_INVALID) {
+                return CMT_REJECT;                 /* StopPeerForError :88 */
+            }
+            /* ADD_OK (incl. already known), ADD_DEFER: next item (:93-95) */
         }
-        if (result == CMT_EVPOOL_ADD_INVALID) {
-            return CMT_REJECT;                     /* StopPeerForError :88 */
-        }
-        /* ADD_OK, ADD_DEFER: continue with the next item (:93-95) */
     }
     return CMT_OK;
+}
+
+int cmt_evr_receive(cmt_evpool_t *pool, const uint8_t *msg, size_t len,
+                    cmt_pb_evidence_t *scratch, cmt_pb_arena_t *arena)
+{
+    int rc;
+
+    if (pool == NULL || scratch == NULL || arena == NULL ||
+        (msg == NULL && len != 0u)) {
+        return CMT_FAULT;
+    }
+    if (len > CMT_EVR_MAX_MSG_BYTES) {
+        return CMT_REJECT;                         /* RecvMessageCapacity */
+    }
+    rc = evr_walk(pool, msg, len, 0, scratch, arena);
+    if (rc != CMT_OK) {
+        return rc;
+    }
+    return evr_walk(pool, msg, len, 1, scratch, arena);
 }
 
 /* reactor.go:115-165 broadcastEvidenceRoutine + :172-215 prepareEvidenceMessage */

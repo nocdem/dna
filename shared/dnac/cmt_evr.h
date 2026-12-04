@@ -52,17 +52,19 @@ int cmt_evr_encode(const cmt_pb_evidence_t *ev, uint8_t *out, size_t cap,
 /**
  * `Receive` (:72-97) with `evidenceListFromProto` (:233-250): decode the
  * list (over the message bound), `ValidateBasic` every item, then offer
- * each to `cmt_evpool_add_evidence`. An item that is provably invalid ends
- * the message and tells the caller to drop the peer (the reference's
- * `StopPeerForError`); an item that cannot be judged now, or a local read
- * failure, is skipped and nobody is blamed (plan 5.1).
- * @param items,arena storage for the decoded list (capacity `items_cap`).
+ * each to `cmt_evpool_add_evidence`. The whole list is walked, one item at
+ * a time: its length is bounded only by the 1 MiB message. An item that is
+ * provably invalid ends the message and tells the caller to drop the peer
+ * (the reference's `StopPeerForError`); an item that is already known, that
+ * cannot be judged now, or a LOCAL fault (allocation, store) is skipped and
+ * nobody is blamed (plan 5.1, rev 2 A-1: intake never FAULTs).
+ * @param scratch one item's storage; @param arena at least `len + 1` bytes
+ *        (reset for every item).
  * @return CMT_OK; CMT_REJECT = drop the peer (undecodable, over the bound,
- *         invalid item); CMT_FAULT on NULL or allocation failure.
+ *         invalid item); CMT_FAULT only on NULL arguments.
  */
 int cmt_evr_receive(cmt_evpool_t *pool, const uint8_t *msg, size_t len,
-                    cmt_pb_evidence_t *items, size_t items_cap,
-                    cmt_pb_arena_t *arena);
+                    cmt_pb_evidence_t *scratch, cmt_pb_arena_t *arena);
 
 /** One send: peer `peer_idx`, the EvidenceList message. Returns false when
  *  the peer's queue is full (the reference then retries after 100 ms; here

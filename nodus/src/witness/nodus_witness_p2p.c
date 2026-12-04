@@ -1641,7 +1641,7 @@ static void ev_receive(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
 {
     nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
     nodus_cmt_evbind_t  *b = evr_binding(p);
-    cmt_pb_evidence_t   *items;
+    cmt_pb_evidence_t   *item;
     uint8_t             *abuf;
     cmt_pb_arena_t       ar;
     int                  rc;
@@ -1650,16 +1650,18 @@ static void ev_receive(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
     if (!evr_active(b) || len > CMT_EVR_MAX_MSG_BYTES) {
         return;
     }
-    items = (cmt_pb_evidence_t *)calloc(16, sizeof(*items));
-    abuf  = (uint8_t *)malloc(len + 1u);
-    if (items == NULL || abuf == NULL) {
-        free(items);
+    /* one item's storage: the list is walked item by item, so its length
+     * is bounded only by the message (reactor.go:233-250) */
+    item = (cmt_pb_evidence_t *)calloc(1, sizeof(*item));
+    abuf = (uint8_t *)malloc(len + 1u);
+    if (item == NULL || abuf == NULL) {
+        free(item);
         free(abuf);
-        return;
+        return;                      /* a local fault: nobody is blamed */
     }
     ar.buf = abuf; ar.cap = len + 1u; ar.used = 0;
-    rc = cmt_evr_receive(&b->pool, msg, len, items, 16, &ar);
-    free(items);
+    rc = cmt_evr_receive(&b->pool, msg, len, item, &ar);
+    free(item);
     free(abuf);
     if (rc == CMT_REJECT) {
         QGP_LOG_WARN(LOG_TAG, "invalid 0x38 evidence from %s",

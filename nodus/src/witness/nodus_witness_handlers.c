@@ -6290,30 +6290,30 @@ int nodus_witness_evidence_submit(nodus_evidence_limiter_t *conn_lim,
     item.light_client_attack_evidence.data = ev_bytes;
     item.light_client_attack_evidence.len  = ev_len;
     rc = cmt_evidence_item_validate(&item);
-    if (rc == CMT_FAULT)
-        return evs_fail(err_code, err_msg, err_cap, NODUS_ERR_INTERNAL_ERROR,
-                        "internal error");
-    if (rc != CMT_OK)
+    if (rc != CMT_OK && rc != CMT_FAULT)
         return evs_fail(err_code, err_msg, err_cap, NODUS_ERR_PROTOCOL_ERROR,
                         "the evidence is not valid");
 
-    /* the cheap pool checks: an inert node or an item already pending /
-     * committed is answered without spending the node-wide token */
-    {
+    /* Intake never returns the FAULT class (plan rev 2 A-1): a LOCAL fault
+     * (allocation, store) answers "deferred" (st 2), never an error frame
+     * that blames the node or the sender. */
+    if (rc == CMT_FAULT) {
+        result = CMT_EVPOOL_ADD_DEFER;
+    } else {
+        /* the cheap pool checks: an inert node or an item already pending /
+         * committed is answered without spending the node-wide token */
         int pre = CMT_EVPOOL_PRE_FRESH;
 
-        if (cmt_evpool_precheck(pool, &item, &pre) != CMT_OK)
-            return evs_fail(err_code, err_msg, err_cap,
-                            NODUS_ERR_INTERNAL_ERROR, "internal error");
-        if (pre == CMT_EVPOOL_PRE_FRESH) {
+        if (cmt_evpool_precheck(pool, &item, &pre) != CMT_OK) {
+            result = CMT_EVPOOL_ADD_DEFER;
+        } else if (pre == CMT_EVPOOL_PRE_FRESH) {
             if (!nodus_witness_evidence_admit(lim, now_ns))
                 return evs_fail(err_code, err_msg, err_cap,
                                 NODUS_ERR_RATE_LIMITED,
                                 "evidence verification budget reached, "
                                 "ask another node");
             if (cmt_evpool_add_evidence(pool, &item, &result) != CMT_OK)
-                return evs_fail(err_code, err_msg, err_cap,
-                                NODUS_ERR_INTERNAL_ERROR, "internal error");
+                result = CMT_EVPOOL_ADD_DEFER;
         } else {
             result = CMT_EVPOOL_ADD_OK;       /* inert or already known */
         }

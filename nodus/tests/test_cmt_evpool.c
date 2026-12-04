@@ -75,7 +75,7 @@ typedef struct {
     bool        fail_load;        /* every load is a read failure          */
     int64_t     missing;          /* this height is not in the store       */
     int         loads;            /* how many loads were asked             */
-    uint8_t     committed[8][CMT_TMHASH_SIZE];
+    uint8_t     committed[32][CMT_TMHASH_SIZE];
     size_t      n_committed;
     ent_t       ent[MAXENT];
     size_t      n_ent;
@@ -730,7 +730,7 @@ static int t_evr(mock_t *m)
     CHECK(mk_dve(m, &ev, 2, 10, 0, false) == 0, "dve");
     CHECK(cmt_evr_encode(&ev, msg, 1u << 16, &n) == CMT_OK, "encode");
     ar.used = 0;
-    CHECK(cmt_evr_receive(&p, msg, n, items, 4, &ar) == CMT_OK, "receive");
+    CHECK(cmt_evr_receive(&p, msg, n, items, &ar) == CMT_OK, "receive");
     hash_of(&ev, h);
     CHECK(s_has(m, 10, h, &f) == CMT_OK && f, "a received valid item is pending");
     mock_clear_store(m);
@@ -739,23 +739,148 @@ static int t_evr(mock_t *m)
     bad.duplicate_vote_evidence.timestamp.seconds += 1;
     CHECK(cmt_evr_encode(&bad, msg, 1u << 16, &n) == CMT_OK, "encode bad");
     ar.used = 0;
-    CHECK(cmt_evr_receive(&p, msg, n, items, 4, &ar) == CMT_REJECT,
+    CHECK(cmt_evr_receive(&p, msg, n, items, &ar) == CMT_REJECT,
           "a provably invalid item: drop the peer");
     CHECK(m->n_ent == 0, "and nothing was added");
 
     m->tip = 9;                      /* the item is not below the next block */
     ar.used = 0;
     CHECK(cmt_evr_encode(&ev, msg, 1u << 16, &n) == CMT_OK &&
-          cmt_evr_receive(&p, msg, n, items, 4, &ar) == CMT_OK && m->n_ent == 0,
+          cmt_evr_receive(&p, msg, n, items, &ar) == CMT_OK && m->n_ent == 0,
           "an item that cannot be judged yet: skipped, the peer is not dropped");
     m->tip = CHAIN_LEN;
     ar.used = 0;
     msg[0] = 0x0a; msg[1] = 0xff; msg[2] = 0xff; msg[3] = 0xff; msg[4] = 0x7f;
-    CHECK(cmt_evr_receive(&p, msg, 5, items, 4, &ar) == CMT_REJECT, "undecodable");
-    CHECK(cmt_evr_receive(&p, msg, CMT_EVR_MAX_MSG_BYTES + 1u, items, 4, &ar)
+    CHECK(cmt_evr_receive(&p, msg, 5, items, &ar) == CMT_REJECT, "undecodable");
+    CHECK(cmt_evr_receive(&p, msg, CMT_EVR_MAX_MSG_BYTES + 1u, items, &ar)
           == CMT_REJECT, "over the message bound");
     OK();
     free(msg); free(abuf);
+    mock_clear_store(m);
+    cmt_evpool_free(&p);
+    return 0;
+}
+
+/* ══ 7b. plan T-2: 17 pending items over successive blocks; the reactor
+ *        with a long list; skipped candidates and the arena ═════════════
+ * PROVES: 17 valid pending items (and 2 expired ones that must never
+ * block) are all proposed over successive blocks, 8 at most per block,
+ * each exactly once, the chain-side Update removing what a block carried;
+ * a list of 17 valid items received on channel 0x38 is accepted and does
+ * not disconnect the sender, a repeat of it (already known) neither, and a
+ * LOCAL read failure while judging defers instead of disconnecting;
+ * candidates the proposer filter skips give their arena bytes back, so an
+ * arena that fits only a few items still lists the eligible ones.
+ * HOW IT CAN LIE: the "blocks" are calls of the pool, not a chain; the
+ * committed set is the mock's array. */
+static int t_long_lists(mock_t *m)
+{
+    cmt_evpool_t      p;
+    cmt_pb_evidence_t ev, out[8], list[17];
+    cmt_pb_evidence_list_t lv;
+    uint8_t          *tmp = (uint8_t *)malloc(1u << 16);
+    uint8_t          *buf = (uint8_t *)malloc(1u << 19);
+    uint8_t          *msg = (uint8_t *)malloc(1u << 20);
+    uint8_t          *abuf = (uint8_t *)malloc(1u << 20);
+    cmt_pb_arena_t    ar;
+    uint8_t           h[CMT_TMHASH_SIZE], seen[17][CMT_TMHASH_SIZE];
+    size_t            n, i, total = 0, mlen = 0, len = 0, blocks = 0;
+    int64_t           size, b = 21;
+    int32_t           r;
+    cmt_pb_evidence_t scratch;
+
+    CHECK(tmp && buf && msg && abuf && pool_init(&p, m) == 0, "init");
+    m->active = true; m->tip = CHAIN_LEN; m->n_age = 15;
+    for (r = 0; r < 2; r++) {                       /* expired (height 2) */
+        CHECK(mk_dve(m, &ev, 2, 2, r, false) == 0, "old");
+        hash_of(&ev, h);
+        CHECK(cmt_pb_evidence_marshal(&ev, tmp, 1u << 16, &len) == CMT_OK &&
+              s_put(m, 2, h, tmp, len) == CMT_OK, "put old");
+    }
+    for (r = 0; r < 17; r++) {                      /* live (height 10) */
+        CHECK(mk_dve(m, &list[r], 3, 10, r, false) == 0, "live");
+        hash_of(&list[r], h);
+        CHECK(cmt_pb_evidence_marshal(&list[r], tmp, 1u << 16, &len) == CMT_OK &&
+              s_put(m, 10, h, tmp, len) == CMT_OK, "put live");
+    }
+    while (blocks < 6) {
+        ar.buf = buf; ar.cap = (size_t)1 << 19; ar.used = 0;
+        CHECK(cmt_evpool_pending(&p, b, -1, 8, out, 8, &ar, &n, &size) == CMT_OK,
+              "pending");
+        if (n == 0) {
+            break;
+        }
+        CHECK(n <= 8, "at most 8 per block");
+        for (i = 0; i < n; i++) {
+            size_t j;
+
+            hash_of(&out[i], h);
+            for (j = 0; j < total; j++) {
+                CHECK(memcmp(seen[j], h, CMT_TMHASH_SIZE) != 0,
+                      "no item is proposed twice");
+            }
+            CHECK(total < 17, "no more than the 17 live items");
+            memcpy(seen[total++], h, CMT_TMHASH_SIZE);
+        }
+        CHECK(cmt_evpool_update(&p, b, out, n) == CMT_OK, "update with the block");
+        b++;
+        blocks++;
+        m->tip = b - 1;
+    }
+    CHECK(total == 17 && blocks == 3, "all 17 proposed over 3 blocks (8 + 8 + 1)");
+    CHECK(m->n_ent == 0, "nothing is left pending (the expired ones were dropped)");
+    OK();
+
+    /* the reactor: 17 valid items in one message */
+    m->tip = CHAIN_LEN; m->n_age = 50;
+    lv.evidence = list; lv.evidence_len = 17;
+    CHECK(cmt_pb_evidence_list_marshal(&lv, msg, 1u << 20, &mlen) == CMT_OK &&
+          mlen < CMT_EVR_MAX_MSG_BYTES, "17-item message");
+    ar.buf = abuf; ar.cap = mlen + 1u; ar.used = 0;
+    CHECK(cmt_evr_receive(&p, msg, mlen, &scratch, &ar) == CMT_OK && m->n_ent == 17,
+          "17 valid items: accepted, the sender is not disconnected");
+    ar.used = 0;
+    CHECK(cmt_evr_receive(&p, msg, mlen, &scratch, &ar) == CMT_OK && m->n_ent == 17,
+          "the same list again (already known): still a success");
+    mock_clear_store(m);
+    m->fail_load = true;
+    ar.used = 0;
+    CHECK(cmt_evr_receive(&p, msg, mlen, &scratch, &ar) == CMT_OK && m->n_ent == 0,
+          "a local read failure defers; the sender is not disconnected");
+    m->fail_load = false;
+    OK();
+
+    /* Skipped candidates give their arena bytes back. A light-client-attack
+     * body is copied into the arena, so 4 expired items would exhaust an
+     * arena that fits two and a half of them if their bytes stayed used. */
+    {
+        static tl_block_t blk[6];
+        uint8_t          *big = (uint8_t *)malloc(1u << 17), *raw = NULL;
+        size_t            wl = 0;
+        int               k;
+
+        CHECK(big != NULL, "alloc");
+        mock_clear_store(m);
+        m->n_age = 5; m->tip = CHAIN_LEN;
+        for (k = 0; k < 6; k++) {
+            int64_t ch = k < 4 ? 7 : 17;      /* 4 expired, 2 live */
+
+            CHECK(tl_block(&blk[k], "test", ch, 0, 0, 5, 1, 5, T0 + ch,
+                           (uint8_t)(0x30 + k), 0x14) == 0, "blk");
+            CHECK(mk_lca(m, &ev, &raw, &blk[k], ch, 5, 5, T0 + ch) == 0, "lca");
+            hash_of(&ev, h);
+            CHECK(cmt_pb_evidence_marshal(&ev, big, 1u << 17, &wl) == CMT_OK &&
+                  s_put(m, ch, h, big, wl) == CMT_OK, "put");
+            free(raw);
+        }
+        ar.buf = buf; ar.cap = wl * 5u / 2u; ar.used = 0;
+        CHECK(cmt_evpool_pending(&p, 21, -1, 8, out, 8, &ar, &n, &size) == CMT_OK &&
+              n == 2, "4 skipped candidates do not use up an arena that fits "
+                      "two and a half items");
+        free(big);
+    }
+    OK();
+    free(tmp); free(buf); free(msg); free(abuf);
     mock_clear_store(m);
     cmt_evpool_free(&p);
     return 0;
@@ -1100,6 +1225,7 @@ int main(void)
     if (t_filter(&m) != 0) return 1;
     if (t_update_and_intake(&m) != 0) return 1;
     if (t_evr(&m) != 0) return 1;
+    if (t_long_lists(&m) != 0) return 1;
     if (t_broadcast(&m) != 0) return 1;
     if (t_submit(&m) != 0) return 1;
     if (t_limits(&m) != 0) return 1;

@@ -748,6 +748,17 @@ static int t_lca(void)
               cmt_evidence_list_hash(&w, 1, r2) == CMT_OK &&
               memcmp(r1, r2, CMT_TMHASH_SIZE) == 0,
               "its EvidenceList.Hash leaf is the canonical bytes");
+        {
+            /* the block's evidence byte size is of the DECODED list: a body
+             * carrying an unknown field is counted at its canonical size */
+            cmt_pb_evidence_t   st1[1], st2[1];
+            cmt_evidence_data_t d1, d2;
+
+            CHECK(cmt_evidence_data_from_proto(&w2, 1, st1, 1, &d1) == CMT_OK &&
+                  cmt_evidence_data_from_proto(&w, 1, st2, 1, &d2) == CMT_OK &&
+                  d1.byte_size == d2.byte_size && d1.byte_size > 0,
+                  "an unknown field adds nothing to the evidence byte size");
+        }
         free(cb);
         tl_wrap(&w2, raw, raw_len - 1u);
         CHECK(cmt_evidence_item_validate(&w2) == CMT_REJECT, "truncated");

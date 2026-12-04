@@ -755,7 +755,7 @@ int cmt_evpool_pending(cmt_evpool_t *p, int64_t b, int64_t max_bytes,
     while (count < max_items) {
         int64_t           he;
         uint8_t           hash[CMT_TMHASH_SIZE];
-        size_t            len = 0;
+        size_t            len = 0, used0;
         bool              found = false, committed = false;
         cmt_pb_evidence_t item;
         int               verdict;
@@ -783,7 +783,11 @@ int cmt_evpool_pending(cmt_evpool_t *p, int64_t b, int64_t max_bytes,
             rc = CMT_OK;                        /* arena full: stop here */
             goto done;
         }
+        /* a skipped candidate gives its arena bytes back, so skipped items
+         * cannot stop the listing before the eligible ones (plan 5.5) */
+        used0 = arena->used;
         if (cmt_pb_evidence_unmarshal(buf, len, &item, arena) != CMT_OK) {
+            arena->used = used0;
             (void)p->store.del(p->store.ctx, he, hash);   /* undecodable */
             continue;
         }
@@ -794,6 +798,7 @@ int cmt_evpool_pending(cmt_evpool_t *p, int64_t b, int64_t max_bytes,
             goto done;
         }
         if (verdict != CMT_EVV_OK) {
+            arena->used = used0;
             (void)p->store.del(p->store.ctx, he, hash);
             continue;
         }
@@ -802,6 +807,7 @@ int cmt_evpool_pending(cmt_evpool_t *p, int64_t b, int64_t max_bytes,
             goto done;
         }
         if (committed) {
+            arena->used = used0;
             (void)p->store.del(p->store.ctx, he, hash);
             continue;
         }
@@ -809,6 +815,7 @@ int cmt_evpool_pending(cmt_evpool_t *p, int64_t b, int64_t max_bytes,
          * tag + uvarint(len) + len per item */
         entry = 1 + (int64_t)cmt_pb_uvarint_size((uint64_t)len) + (int64_t)len;
         if (max_bytes != -1 && size + entry > max_bytes) {
+            arena->used = used0;
             rc = CMT_OK;                        /* :318 stop */
             goto done;
         }
