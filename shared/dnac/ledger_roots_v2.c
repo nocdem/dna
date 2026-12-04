@@ -134,6 +134,11 @@ static const uint8_t TAG_GLOBAL2[TAG_LEN]   = "NDS.GLOBAL.v2\0\0";
 static const uint8_t TAG_CORE_V4[TAG_LEN]   = "NDS.CORE.v4\0\0\0\0";
 static const uint8_t TAG_SYS_V7[TAG_LEN]    = "NDS.SYS.v7\0\0\0\0\0";
 static const uint8_t TAG_STOR_V3[TAG_LEN]   = "NDS.STOR.v3\0\0\0\0";
+/* HF-10 WP1 (plan docs/plans/approved/2026-12-04-hf10.md §7.2, §7.3, P-5 /
+ * P-14): the SYSTEM composition v8 and the committed-evidence leaf. Collision
+ * scan: the tag table in ledger_roots_v2.h (dna_v2_system_root_v8). */
+static const uint8_t TAG_SYS_V8[TAG_LEN]    = "NDS.SYS.v8\0\0\0\0\0";
+static const uint8_t TAG_EVCOMMIT[TAG_LEN]  = "NDS.EVCOMMIT.v1";
 
 static const uint8_t TAG_EMPTY[DNA_V2_EMPTY__COUNT][TAG_LEN] = {
     "NDS.E.VSET.v1\0\0",   /* DNA_V2_EMPTY_VSET     */
@@ -1383,6 +1388,60 @@ int dna_v2_system_root_v7(const uint8_t validator_root[64],
     for (int i = 0; i < 12; i++)
         memcpy(pre + TAG_LEN + (size_t)i * DNA_V2_ROOT_LEN, parts[i],
                DNA_V2_ROOT_LEN);
+    return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -1;
+}
+
+/* ── HF-10 SYSTEM composition v8 ─────────────────────────────────────── */
+
+/* "NDS.SYS.v8" — fourteen legs: the twelve "NDS.SYS.v7" positions (legs 1-2
+ * the L9 / L10 roots, the chain-config position the L13 root, the rest as
+ * v7), then the L11 and L12 roots appended. dna_v2_system_root_v7 is
+ * untouched. */
+int dna_v2_system_root_v8(const uint8_t validator_root[64],
+                          const uint8_t delegation_root[64],
+                          const uint8_t chain_config_root[64],
+                          const uint8_t validator_set_root[64],
+                          const uint8_t domain_registry_root[64],
+                          const uint8_t manifest_root[64],
+                          const uint8_t attendance_root[64],
+                          const uint8_t treasury_root[64],
+                          const uint8_t storage_root[64],
+                          const uint8_t bcopy_root[64],
+                          const uint8_t vstat[64],
+                          const uint8_t stmem_root[64],
+                          const uint8_t slash_record_root[64],
+                          const uint8_t committed_evidence_root[64],
+                          uint8_t out[DNA_V2_ROOT_LEN]) {
+    if (!validator_root || !delegation_root ||
+        !chain_config_root || !validator_set_root || !domain_registry_root ||
+        !manifest_root || !attendance_root || !treasury_root ||
+        !storage_root || !bcopy_root || !vstat || !stmem_root ||
+        !slash_record_root || !committed_evidence_root || !out)
+        return -1;
+    uint8_t pre[TAG_LEN + 14 * DNA_V2_ROOT_LEN];
+    memcpy(pre, TAG_SYS_V8, TAG_LEN);
+    const uint8_t *parts[14] = {
+        validator_root, delegation_root, chain_config_root,
+        validator_set_root, domain_registry_root, manifest_root,
+        attendance_root, treasury_root, storage_root,
+        bcopy_root, vstat, stmem_root,
+        slash_record_root, committed_evidence_root
+    };
+    for (int i = 0; i < 14; i++)
+        memcpy(pre + TAG_LEN + (size_t)i * DNA_V2_ROOT_LEN, parts[i],
+               DNA_V2_ROOT_LEN);
+    return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -1;
+}
+
+/* HF-10 committed-evidence leaf (L12): the INNER hash, see the header. */
+int dna_v2_evcommit_leaf_hash(const uint8_t hash[DNA_V2_ROOT_LEN],
+                              uint64_t evidence_height,
+                              uint8_t out[DNA_V2_ROOT_LEN]) {
+    if (!hash || !out) return -1;
+    uint8_t pre[TAG_LEN + DNA_V2_ROOT_LEN + 8];
+    memcpy(pre, TAG_EVCOMMIT, TAG_LEN);
+    memcpy(pre + TAG_LEN, hash, DNA_V2_ROOT_LEN);
+    put_be64(evidence_height, pre + TAG_LEN + DNA_V2_ROOT_LEN);
     return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -1;
 }
 

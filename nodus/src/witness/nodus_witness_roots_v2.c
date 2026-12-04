@@ -1350,6 +1350,55 @@ int nodus_witness_system_root_v7_shadow(nodus_witness_t *w, uint8_t out[64]) {
     return system_root_v7_impl(w, 2, out);
 }
 
+/* HF-10 WP1 (plan docs/plans/approved/2026-12-04-hf10.md §7.2, §7.3, P-5
+ * approved): "NDS.SYS.v8" — the fourteen legs of dna_v2_system_root_v8.
+ * Read EXACTLY as the v7 legs are read except the five that move to the
+ * keyed tries: validator_root (L9), delegation_root (L10) and
+ * chain_config_root (L13) take the committed trie roots instead of the
+ * full-table scans (so no per-block scan of a table that grows with chain
+ * age, R26 / R27), and the two new legs, slash_record_root (L11) and
+ * committed_evidence_root (L12), are appended. Every trie root is read
+ * through nodus_witness_v2_trie_leg_root, which refuses while a dirty key of
+ * the leg is pending. Consensus mode only (no shadow form: the HF-9 shadow
+ * keeps the eight HF-9 legs). The caller (the generation-7 dispatch of
+ * nodus_rt_system_state_root) is HF-10 WP7's: nothing calls this yet. */
+int nodus_witness_system_root_v8(nodus_witness_t *w, uint8_t out[64]);
+#ifndef NODUS_EVM_ENABLED
+/* the tries are EVM-only: a build without NODUS_EVM_ENABLED never reaches
+ * generation 6, let alone 7 (trie_leg_root's rule) */
+int nodus_witness_system_root_v8(nodus_witness_t *w, uint8_t out[64]) {
+    (void)w; (void)out;
+    return -1;
+}
+#else
+int nodus_witness_system_root_v8(nodus_witness_t *w, uint8_t out[64]) {
+    if (!w || !out) return -1;
+    uint8_t l[14][64];
+    if (trie_leg_root_m(w, 1, NODUS_V2_TRIE_LEG_VALIDATOR, l[0]) != 0)
+        return -1;
+    if (trie_leg_root_m(w, 1, NODUS_V2_TRIE_LEG_DELEGATION, l[1]) != 0)
+        return -1;
+    if (trie_leg_root_m(w, 1, NODUS_V2_TRIE_LEG_CHAINCFG, l[2]) != 0)
+        return -1;
+    if (trie_leg_root_m(w, 1, NODUS_V2_TRIE_LEG_VSET, l[3]) != 0) return -1;
+    if (nodus_witness_domreg_root(w, l[4]) != 0) return -1;
+    if (nodus_witness_manifest_root_v2(w, l[5]) != 0) return -1;
+    if (trie_leg_root_m(w, 1, NODUS_V2_TRIE_LEG_ATTENDANCE, l[6]) != 0)
+        return -1;
+    if (nodus_witness_treasury_root_v2(w, l[7]) != 0) return -1;
+    if (storage_root_v3_impl(w, 1, l[8]) != 0) return -1;
+    if (nodus_witness_bcopy_root(w, l[9]) != 0) return -1;
+    if (nodus_witness_vstat_hash(w, l[10]) != 0) return -1;
+    if (nodus_witness_stmem_root(w, l[11]) != 0) return -1;
+    if (trie_leg_root_m(w, 1, NODUS_V2_TRIE_LEG_SLASH, l[12]) != 0) return -1;
+    if (trie_leg_root_m(w, 1, NODUS_V2_TRIE_LEG_EVCOMMIT, l[13]) != 0)
+        return -1;
+    return dna_v2_system_root_v8(l[0], l[1], l[2], l[3], l[4], l[5], l[6],
+                                 l[7], l[8], l[9], l[10], l[11], l[12],
+                                 l[13], out);
+}
+#endif
+
 /* The body of both CORE root variants: `with_evm_reserve` 0 = every
  * generation before the EVM one (the supply leg exactly
  * nodus_witness_supply_root_v2 — byte-identical to before Nodus EVM), 1 = the

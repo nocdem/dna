@@ -5042,11 +5042,15 @@ static int phase_6b_evm_activation(nodus_witness_t *w, nodus_v2_block_t *blk,
             (ver != NODUS_V2_SCHEMA_VERSION_S17 &&
              ver != NODUS_V2_SCHEMA_VERSION_S18 &&
              ver != NODUS_V2_SCHEMA_VERSION_S19 &&
-             ver != NODUS_V2_SCHEMA_VERSION_S20)) {   /* HF-9: the live
-                                                       * rung (S19 + the
-                                                       * supply totals) */
+             ver != NODUS_V2_SCHEMA_VERSION_S20 &&    /* HF-9: S19 + the
+                                                       * supply totals */
+             ver != NODUS_V2_SCHEMA_VERSION_S21)) {   /* HF-10: the live
+                                                       * rung (S20 + the
+                                                       * slash / evidence
+                                                       * tables, gate 2,
+                                                       * validator totals) */
             V2AP_FAULT("phase 6b'': the EVM edge needs schema S17, S18, "
-                       "S19 or S20; this node's database is at %u",
+                       "S19, S20 or S21; this node's database is at %u",
                        (unsigned)ver);
             return -2;
         }
@@ -5204,10 +5208,12 @@ static int phase_6b_gen4_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
         if (nodus_witness_db_schema_version(w, &ver) != 0 ||
             (ver != NODUS_V2_SCHEMA_VERSION_S18 &&
              ver != NODUS_V2_SCHEMA_VERSION_S19 &&
-             ver != NODUS_V2_SCHEMA_VERSION_S20)) {   /* HF-9: the live
+             ver != NODUS_V2_SCHEMA_VERSION_S20 &&    /* HF-9              */
+             ver != NODUS_V2_SCHEMA_VERSION_S21)) {   /* HF-10: the live
                                                        * rung */
             V2AP_FAULT("phase 6b''': the generation-4 edge needs schema "
-                       "S18, S19 or S20; this node's database is at %u",
+                       "S18, S19, S20 or S21; this node's database is at "
+                       "%u",
                        (unsigned)ver);
             return -2;
         }
@@ -5403,9 +5409,11 @@ static int phase_6b_gen5_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
          * "Every gate that accepts 19 also accepts 20") */
         if (nodus_witness_db_schema_version(w, &ver) != 0 ||
             (ver != NODUS_V2_SCHEMA_VERSION_S19 &&
-             ver != NODUS_V2_SCHEMA_VERSION_S20)) {
+             ver != NODUS_V2_SCHEMA_VERSION_S20 &&
+             ver != NODUS_V2_SCHEMA_VERSION_S21)) {   /* HF-10: the live
+                                                       * rung */
             V2AP_FAULT("phase 6b'''': the generation-5 edge needs schema "
-                       "S19 or S20; this node's database is at %u",
+                       "S19, S20 or S21; this node's database is at %u",
                        (unsigned)ver);
             return -2;
         }
@@ -5587,12 +5595,18 @@ static int phase_6b_gen6_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
 #else
     {
         uint32_t ver = 0;
-        /* EXACTLY S20 (plan §7.2 step 2): the keyed-trie tables and the
-         * 24 triggers exist from S20; a later rung is not built yet */
+        /* S20 or S21 (plan §7.2 step 2; HF-10 plan §4.3, F-60: "every gate
+         * that accepts S20 also accepts S21, INCLUDING the generation-6
+         * edge's 'S20 exactly' check, which would otherwise FAULT a replay
+         * from genesis on the new binary"): the keyed-trie tables and the
+         * 24 triggers exist from S20; S21 only adds objects this edge never
+         * touches (its second capture gate stays 0 here, so none of its 18
+         * triggers writes a key) */
         if (nodus_witness_db_schema_version(w, &ver) != 0 ||
-            ver != NODUS_V2_SCHEMA_VERSION_S20) {
+            (ver != NODUS_V2_SCHEMA_VERSION_S20 &&
+             ver != NODUS_V2_SCHEMA_VERSION_S21)) {
             V2AP_FAULT("phase 6b''''': the generation-6 edge needs schema "
-                       "S20 exactly; this node's database is at %u",
+                       "S20 or S21; this node's database is at %u",
                        (unsigned)ver);
             return -2;
         }
@@ -5738,11 +5752,15 @@ static int v2_apply_block_body(nodus_witness_t *w, nodus_v2_block_t *blk) {
              ver != NODUS_V2_SCHEMA_VERSION_S17 &&
              ver != NODUS_V2_SCHEMA_VERSION_S18 &&
              ver != NODUS_V2_SCHEMA_VERSION_S19 &&
-             ver != NODUS_V2_SCHEMA_VERSION_S20)) {   /* HF-9: the live
-                                                       * rung (S19 + the
-                                                       * supply totals) */
+             ver != NODUS_V2_SCHEMA_VERSION_S20 &&    /* HF-9: S19 + the
+                                                       * supply totals */
+             ver != NODUS_V2_SCHEMA_VERSION_S21)) {   /* HF-10: the live
+                                                       * rung (S20 + the
+                                                       * slash / evidence
+                                                       * tables, gate 2,
+                                                       * validator totals) */
             V2AP_FAULT("cometbft lane: this node's schema version is %u, "
-                       "not %u, %u, %u, %u or %u - the Comet block row "
+                       "not %u, %u, %u, %u, %u or %u - the Comet block row "
                        "cannot be written here; nothing about the block "
                        "was judged",
                        (unsigned)ver,
@@ -5750,7 +5768,8 @@ static int v2_apply_block_body(nodus_witness_t *w, nodus_v2_block_t *blk) {
                        (unsigned)NODUS_V2_SCHEMA_VERSION_S17,
                        (unsigned)NODUS_V2_SCHEMA_VERSION_S18,
                        (unsigned)NODUS_V2_SCHEMA_VERSION_S19,
-                       (unsigned)NODUS_V2_SCHEMA_VERSION_S20);
+                       (unsigned)NODUS_V2_SCHEMA_VERSION_S20,
+                       (unsigned)NODUS_V2_SCHEMA_VERSION_S21);
             return -2;
         }
         /* HF-9 WP2, plan §5.2 "capture consistency at every block start,
@@ -5814,6 +5833,26 @@ static int v2_apply_block_body(nodus_witness_t *w, nodus_v2_block_t *blk) {
                            "dirty-capture triggers, and one is missing, "
                            "altered or unreadable; nothing about the "
                            "block was judged", (unsigned)gen);
+                return -2;
+            }
+        }
+        /* HF-10 WP1 (plan §4.3, the block-start check): on an S21 database
+         * the SECOND capture gate v2_trie_state_g7.capture must read 0
+         * under every generation up to 6 (the old flag: 0 up to 5, 1 at 6).
+         * A 1 here would capture leg-9+ keys under a generation whose
+         * flush drains legs 1-8 only (and 13-bis would fault on the first
+         * validator write), a missing row would leave the triggers' WHEN
+         * NULL — silently off — so both are a node FAULT before any item
+         * runs. The generation >= 7 half (both gates 1 and all 42 triggers)
+         * needs the named generation 7 of HF-10 WP7 and is added there. */
+        if (ver >= NODUS_V2_SCHEMA_VERSION_S21 && gen <= NODUS_RT_GEN_TRIE) {
+            int g7 = -1;
+            if (nodus_witness_db_s21_trie_capture(w, &g7) != 0 || g7 != 0) {
+                V2AP_FAULT("cometbft lane: the second trie capture gate "
+                           "v2_trie_state_g7.capture is %s - generation %u "
+                           "needs it 0; nothing about the block was judged",
+                           g7 < 0 ? "missing or unreadable" : "1",
+                           (unsigned)gen);
                 return -2;
             }
         }
@@ -7194,7 +7233,31 @@ cmt_claim_failed:
      * functions below then only READ the flushed roots. */
     if (doms_trie_on(doms, n_dom)) {
 #ifdef NODUS_EVM_ENABLED
-        if (nodus_witness_v2_trie_flush(w) != 0) {
+        /* HF-10 WP1 (plan §4.3: "the flush leg loop becomes generation-
+         * aware"): the flush ceiling is 8 (the HF-9 legs) until the HF-10
+         * edge has turned the second capture gate on, and 13 from then on.
+         * The gate is the committed, in-transaction flag the edge sets in
+         * block A-1 BEFORE this phase (so A-1 already flushes legs 1-13,
+         * plan §4.2 step 5) and that only the edge or a generation >= 7
+         * genesis ever writes; below S21 there is no gate and the ceiling is
+         * 8. A gate that cannot be read is a node FAULT, never a default. */
+        int max_leg = NODUS_V2_TRIE_LEGS;
+        {
+            uint32_t sver = 0;
+            int g7 = 0;
+            if (nodus_witness_db_schema_version(w, &sver) != 0 ||
+                (sver >= NODUS_V2_SCHEMA_VERSION_S21 &&
+                 nodus_witness_db_s21_trie_capture(w, &g7) != 0)) {
+                V2AP_FAULT("phase 8-pre: the second trie capture gate "
+                           "(schema S21) is unreadable on this node at "
+                           "height %llu - the flush ceiling cannot be "
+                           "decided; nothing about the block was judged",
+                           (unsigned long long)blk->global_height);
+                goto fail_fault;
+            }
+            if (g7) max_leg = NODUS_V2_TRIE_LEGS_G7;
+        }
+        if (nodus_witness_v2_trie_flush_ex(w, max_leg) != 0) {
             V2AP_FAULT("phase 8-pre: the keyed-trie flush failed on this "
                        "node at height %llu (an unreadable or malformed "
                        "row, a trie or store fault - reason in the log); "
@@ -8217,12 +8280,16 @@ int nodus_witness_v2_genesis_cmt(nodus_witness_t *w,
          ver != NODUS_V2_SCHEMA_VERSION_S17 &&
          ver != NODUS_V2_SCHEMA_VERSION_S18 &&
          ver != NODUS_V2_SCHEMA_VERSION_S19 &&
-         ver != NODUS_V2_SCHEMA_VERSION_S20)) {   /* HF-9: the live rung
-                                                   * (S19 + the supply
-                                                   * totals) */
+         ver != NODUS_V2_SCHEMA_VERSION_S20 &&    /* HF-9: S19 + the supply
+                                                   * totals */
+         ver != NODUS_V2_SCHEMA_VERSION_S21)) {   /* HF-10: the live rung
+                                                   * (S20 + the slash /
+                                                   * evidence tables, the
+                                                   * second gate, the
+                                                   * validator totals) */
         QGP_LOG_ERROR(LOG_TAG, "cometbft genesis needs schema S16, S17, "
-                      "S18, S19 or S20, the database is at %u — refusing",
-                      (unsigned)ver);
+                      "S18, S19, S20 or S21, the database is at %u — "
+                      "refusing", (unsigned)ver);
         return -1;
     }
 

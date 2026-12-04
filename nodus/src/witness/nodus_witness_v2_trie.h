@@ -71,7 +71,47 @@ extern "C" {
 #define NODUS_V2_TRIE_LEG_SEGMENTS    6
 #define NODUS_V2_TRIE_LEG_VSET        7
 #define NODUS_V2_TRIE_LEG_ATTENDANCE  8
+/** The HF-9 legs: build_all, the shadow loops and every per-leg array of
+ *  the generation-6 code use THIS count. It does not grow with HF-10. */
 #define NODUS_V2_TRIE_LEGS            8
+
+/* ── HF-10 WP1 (plan docs/plans/approved/2026-12-04-hf10.md §7.2, P-5 /
+ *    P-13 / P-14 approved 2026-12-04): the five generation-7 legs. INERT
+ *    until the HF-10 edge turns the second capture gate on
+ *    (nodus_witness_v2_trie_g7_edge); every function below that reaches a
+ *    leg above 8 needs schema S21 (nodus_witness_v2_schema.h).
+ *
+ *   leg  table(s)                   key bytes                       value (64 B)
+ *   9    validators ⋈ v2_validator_ validator_id, 64 raw             SHA3-512(0x00 ‖ D),
+ *        roles                                                       D = SHA3-512(0x02 ‖
+ *                                                                    the 5389-byte v2 body)
+ *   10   delegations                delegator_hash[64] ‖            SHA3-512(0x00 ‖ D),
+ *                                   validator_hash[64] (128 raw)    D = SHA3-512(0x03 ‖
+ *                                                                    the 144-byte body)
+ *   11   v2_slash_record            validator_id, 64 raw            "NDS.SLASHREC.v1" —
+ *                                                                    the layout is NOT
+ *                                                                    pinned (header of
+ *                                                                    slashrec_value in
+ *                                                                    the .c): a row is -1
+ *   12   v2_evidence_committed      evidence hash, 64 raw           SHA3-512(0x00 ‖
+ *                                                                    dna_v2_evcommit_leaf_hash)
+ *   13   chain_config_history       param_id u8 ‖ effective_block   the chain-config leaf
+ *                                   BE8 (9 bytes)                   hash over the 33-byte
+ *                                                                    record, unchanged
+ *
+ * Keys of legs 10 and 13 are two columns (v2_trie_dirty2); legs 9, 11, 12
+ * are blob-keyed (v2_trie_dirty); legs 1-8 are as before. */
+#define NODUS_V2_TRIE_LEG_VALIDATOR   9
+#define NODUS_V2_TRIE_LEG_DELEGATION  10
+#define NODUS_V2_TRIE_LEG_SLASH       11
+#define NODUS_V2_TRIE_LEG_EVCOMMIT    12
+#define NODUS_V2_TRIE_LEG_CHAINCFG    13
+/** The highest leg of generation 7 (the flush ceiling from the edge on). */
+#define NODUS_V2_TRIE_LEGS_G7         13
+/** The longest canonical key of any leg (leg 10: two 64-byte hashes). Legs
+ *  1-8 keep their own limit (64 bytes), legs 9, 11, 12 are 64 bytes, leg 13
+ *  is 9 bytes: the limits are per leg, never this global. */
+#define NODUS_V2_TRIE_KEY_MAX_G7      128
 
 /** Build one leg's trie from the table's rows (plan §7.2 step 4, §7.4):
  *  scan ORDER BY primary key with the reader's row checks and a post-loop
@@ -92,13 +132,14 @@ int nodus_witness_v2_trie_build_leg(nodus_witness_t *w, int leg,
  *    NEVER touches v2_trie_nodes, v2_trie_roots, v2_trie_dirty or
  *    v2_trie_state. */
 
-/** One selected row of a leg: canonical key bytes (key_len 3..64) and the
- *  64-byte leaf value. Return nonzero to abort the scan (the scan is then
- *  -1). */
+/** One selected row of a leg: canonical key bytes (key_len 3..64 for legs
+ *  1-8; up to NODUS_V2_TRIE_KEY_MAX_G7 for the HF-10 legs) and the 64-byte
+ *  leaf value. Return nonzero to abort the scan (the scan is then -1). */
 typedef int (*nodus_v2_trie_row_fn)(void *ctx, const uint8_t *key,
                                     size_t key_len, const uint8_t val[64]);
 
-/** The sorted-list element of the shadow update: canonical key bytes. */
+/** The sorted-list element of the shadow update: canonical key bytes. The
+ *  shadow runs legs 1-8 only (HF-9), so this type keeps its 64-byte key. */
 typedef struct {
     uint8_t b[64];
     size_t  len;
@@ -160,14 +201,30 @@ int nodus_witness_v2_trie_build_all(nodus_witness_t *w);
  *  transaction (-1 outside one). @return 0 / -1. */
 int nodus_witness_v2_trie_flush(nodus_witness_t *w);
 
-/** The committed root of `leg` from v2_trie_roots (64 bytes). Refuses
- *  (-1) while v2_trie_dirty still holds a key of that leg: a root read
- *  with pending keys would be stale (plan §5.3, the head_activate
- *  guard). A missing or malformed row is -1. @return 0 / -1. */
+/** The generation-aware flush (HF-10 WP1, plan §4.3: "the flush leg loop
+ *  becomes generation-aware"): the same flush as nodus_witness_v2_trie_flush
+ *  over the legs 1..`max_leg`. `max_leg` is NODUS_V2_TRIE_LEGS (8) below
+ *  generation 7 — exactly nodus_witness_v2_trie_flush — and
+ *  NODUS_V2_TRIE_LEGS_G7 (13) from the HF-10 edge on (the caller decides
+ *  from the committed generation; this module names none). Any other value
+ *  is -1. A flush to 13 needs schema S21 (the legs 9-13 tables and
+ *  v2_trie_dirty2). @return 0 / -1. */
+int nodus_witness_v2_trie_flush_ex(nodus_witness_t *w, int max_leg);
+
+/** The committed root of `leg` from v2_trie_roots (64 bytes), leg 1..13.
+ *  Refuses (-1) while a dirty key of that leg is still pending: a root read
+ *  with pending keys would be stale (plan §5.3, the head_activate guard).
+ *  Legs 9-13 read BOTH dirty tables (v2_trie_dirty and v2_trie_dirty2: a
+ *  pending key in the table the leg does not use is as much a stale read
+ *  as one in its own; HF-10 plan §3.1 F-89, red team A note); legs 1-8
+ *  read v2_trie_dirty only, as before. A missing or malformed row is -1.
+ *  @return 0 / -1. */
 int nodus_witness_v2_trie_leg_root(nodus_witness_t *w, int leg,
                                    uint8_t root[64]);
 
-/** Number of rows in v2_trie_dirty (all legs). @return 0 with *n, -1. */
+/** Number of rows in v2_trie_dirty (all legs) plus, on a schema S21
+ *  database, in v2_trie_dirty2 (the phase 13-bis count, HF-10 plan §4.3:
+ *  "13-bis counts both dirty tables"). @return 0 with *n, -1. */
 int nodus_witness_v2_trie_dirty_count(nodus_witness_t *w, int64_t *n);
 
 /** Delete every row of v2_trie_dirty (all legs) — the activation edge's
@@ -181,6 +238,37 @@ int nodus_witness_v2_trie_dirty_clear(nodus_witness_t *w);
  *  Refused (-1) outside a transaction, for any value but 0 / 1 and when
  *  the row is missing. @return 0 / -1. */
 int nodus_witness_v2_trie_set_capture(nodus_witness_t *w, int capture);
+
+/** Write v2_trie_state_g7.capture, the SECOND capture gate (HF-10 plan
+ *  §4.3, P-13). Only the HF-10 edge (nodus_witness_v2_trie_g7_edge) and a
+ *  generation >= 7 genesis (deferred, plan §4.3) may call it. Refused (-1)
+ *  outside a transaction, for any value but 0 / 1 and when the row is
+ *  missing. @return 0 / -1. */
+int nodus_witness_v2_trie_set_capture_g7(nodus_witness_t *w, int capture);
+
+/** The one-time build of the five generation-7 legs (L9 .. L13) from their
+ *  tables (plan §4.2 step 4): for each leg ORDER BY primary key through the
+ *  leg's row readers, root_inc == root_full, then v2_trie_roots rows for
+ *  legs 9..13 (INSERT OR REPLACE). Nothing is written unless all five legs
+ *  agree. Writes no dirty row and does NOT touch legs 1-8. Needs S21.
+ *  @return 0 / -1 (a mismatch is -1). */
+int nodus_witness_v2_trie_build_g7(nodus_witness_t *w);
+
+/** The HF-10 edge's trie part (plan §4.2 steps 4-5; the phase wiring, the
+ *  registry switch, param 26 and D7 are HF-10 WP7's): inside the block
+ *  transaction (-1 outside one),
+ *    1. require the second gate at 0 and the S21 shape (the six tables and
+ *       all 18 + 3 triggers; nodus_witness_db_s21_shape_ok);
+ *    2. nodus_witness_v2_trie_build_g7 (L9 .. L13, inc == full, roots
+ *       written);
+ *    3. assert ZERO dirty rows of legs 9-13 in v2_trie_dirty and
+ *       v2_trie_dirty2 (their gate was 0 until now);
+ *    4. set the second gate to 1.
+ *  It does NOT call nodus_witness_v2_trie_dirty_clear — the unfiltered
+ *  DELETE would drop the L1-L8 keys captured earlier in block A-1, which
+ *  the 8-pre flush of A-1 must still apply (plan §4.2 step 5; F-58; Sol
+ *  row 3): rows of legs 1-8 stay exactly as they were. @return 0 / -1. */
+int nodus_witness_v2_trie_g7_edge(nodus_witness_t *w);
 
 #ifdef __cplusplus
 }

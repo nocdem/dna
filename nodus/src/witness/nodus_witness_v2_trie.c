@@ -9,6 +9,8 @@
 #include "witness/nodus_witness_merkle.h"   /* nodus_witness_merkle_leaf_hash */
 #include "witness/nodus_witness_v2_schema.h"
 #include "witness/nodus_witness_v2_storage.h"   /* g_nodus_storage_work (T-9) */
+#include "witness/nodus_witness_validator.h"    /* HF-10: L9 v2 row reader   */
+#include "witness/nodus_witness_delegation.h"   /* HF-10: L10 v2 row reader  */
 
 #include "evm/trie/evm_trie.h"
 #include "evm/trie/evm_trie_full.h"
@@ -142,8 +144,10 @@ static void store_of(nodus_witness_t *w, int shadow, ts_ctx_t *c,
 /* ── the legs: table, primary key, SELECT, row reader ─────────────────── */
 
 typedef struct {
-    uint8_t key[64];       /* canonical key bytes (names: 3..36, others
-                            * 64 or 8)                                    */
+    uint8_t key[NODUS_V2_TRIE_KEY_MAX_G7]; /* canonical key bytes (names:
+                            * 3..36, others 64 or 8; HF-10 leg 10: 128,
+                            * leg 13: 9) — the per-leg limits are the
+                            * readers' own, this is only the buffer       */
     size_t  key_len;
     uint8_t val[64];       /* the leg's leaf value                         */
     int     selected;      /* 0 = the row is not part of this leg (claims
@@ -155,10 +159,33 @@ static void put_be64(uint64_t v, uint8_t out[8]) {
 }
 
 /* an integer-keyed leg: the dirty key and the lookup parameter are INTEGER
- * (segments, vset, attendance); the others are BLOB */
-static int leg_int_keyed(int leg) { return leg >= 6; }
+ * (segments, vset, attendance); the others are BLOB. HF-10 (plan §3.1 F-89):
+ * PER LEG, no longer `leg >= 6` — legs 9, 11, 12 are blob-keyed and leg 13
+ * (two INTEGER columns, v2_trie_dirty2) is neither: it is leg_pair_keyed. */
+static int leg_int_keyed(int leg) {
+    return leg == NODUS_V2_TRIE_LEG_SEGMENTS ||
+           leg == NODUS_V2_TRIE_LEG_VSET ||
+           leg == NODUS_V2_TRIE_LEG_ATTENDANCE;
+}
 
+/* a two-column-key leg: its dirty keys are in v2_trie_dirty2 (HF-10 plan
+ * §4.3, P-13): L10 delegations (two 64-byte BLOBs) and L13
+ * chain_config_history (two INTEGERs) */
+static int leg_pair_keyed(int leg) {
+    return leg == NODUS_V2_TRIE_LEG_DELEGATION ||
+           leg == NODUS_V2_TRIE_LEG_CHAINCFG;
+}
+
+/* a leg that exists only from S21 (generation 7) */
+static int leg_is_g7(int leg) { return leg > NODUS_V2_TRIE_LEG_ATTENDANCE; }
+
+/* every leg this module can build / flush / read a root of: 1..13 */
 static int leg_valid(int leg) {
+    return leg >= NODUS_V2_TRIE_LEG_UTXO && leg <= NODUS_V2_TRIE_LEGS_G7;
+}
+
+/* the generation-6 legs only (the shadow run, build_all) */
+static int leg_valid_g6(int leg) {
     return leg >= NODUS_V2_TRIE_LEG_UTXO && leg <= NODUS_V2_TRIE_LEG_ATTENDANCE;
 }
 
@@ -166,8 +193,9 @@ static int leg_valid(int leg) {
  * column for the point lookup */
 static const struct {
     const char *select;
-    const char *pk;
-} LEG_SQL[NODUS_V2_TRIE_LEGS + 1] = {
+    const char *pk;        /* leg 13's second key column, effective_block,
+                            * is spelled in leg_where()                    */
+} LEG_SQL[NODUS_V2_TRIE_LEGS_G7 + 1] = {
     [0] = { NULL, NULL },
     [NODUS_V2_TRIE_LEG_UTXO] = {
         "SELECT nullifier, owner, amount, token_id, tx_hash, output_index, "
@@ -199,8 +227,43 @@ static const struct {
         "epoch_start" },
     [NODUS_V2_TRIE_LEG_ATTENDANCE] = {
         "SELECT epoch_start, digest FROM v2_attendance_epoch",
-        "epoch_start" }
+        "epoch_start" },
+    /* HF-10 legs 9 and 10 have no SELECT: their rows come through the v2
+     * validator / delegation readers (nodus_validator_v2_scan / _get,
+     * nodus_delegation_v2_scan / _get), which own those rows' checks. */
+    [NODUS_V2_TRIE_LEG_VALIDATOR] = { NULL, NULL },
+    [NODUS_V2_TRIE_LEG_DELEGATION] = { NULL, NULL },
+    [NODUS_V2_TRIE_LEG_SLASH] = {
+        "SELECT validator_id, kind, infraction_height, evidence_block, "
+        "cut_boundary, q, status, cut_source, cut_amount, "
+        "typeof(validator_id), typeof(kind), typeof(infraction_height), "
+        "typeof(evidence_block), typeof(cut_boundary), typeof(q), "
+        "typeof(status), typeof(cut_source), typeof(cut_amount) "
+        "FROM v2_slash_record", "validator_id" },
+    [NODUS_V2_TRIE_LEG_EVCOMMIT] = {
+        "SELECT hash, height, typeof(hash), typeof(height) "
+        "FROM v2_evidence_committed", "hash" },
+    /* the chain-config leaf's own columns (nodus_chain_config_compute_root,
+     * nodus_witness_chain_config.c:615-640) */
+    [NODUS_V2_TRIE_LEG_CHAINCFG] = {
+        "SELECT param_id, new_value, effective_block, commit_block, "
+        "proposal_nonce, typeof(param_id), typeof(new_value), "
+        "typeof(effective_block), typeof(commit_block), "
+        "typeof(proposal_nonce) FROM chain_config_history",
+        "param_id" }
 };
+
+/* The ORDER BY / WHERE tail of a leg's SELECT: the scan order is the
+ * primary key (leg 13: (param_id, effective_block), the table's PRIMARY
+ * KEY), the point lookup one `?1` per key column (leg 13: two). */
+static const char *leg_order_by(int leg) {
+    return leg == NODUS_V2_TRIE_LEG_CHAINCFG
+        ? " ORDER BY param_id ASC, effective_block ASC" : NULL;
+}
+static const char *leg_where(int leg) {
+    return leg == NODUS_V2_TRIE_LEG_CHAINCFG
+        ? " WHERE param_id = ?1 AND effective_block = ?2" : NULL;
+}
 
 /* L1 utxo. Mirror of load_utxo_leaves (nodus_witness_merkle.c:193-304):
  * the same columns, the negative-unlock check and the 64-byte checks; the
@@ -477,9 +540,190 @@ static int rd_attendance(sqlite3_stmt *st, v2t_item_t *it) {
     return 0;
 }
 
+/* ── HF-10 WP1: the generation-7 legs (plan §7.2) ────────────────────── */
+
+/* SHA3-512(0x00 ‖ SHA3-512(tag ‖ body)): the outer form of a tagged leaf
+ * (the D21 precedent of the utxo leg; for validators and delegations the
+ * inner SHA3-512(tag ‖ body) is exactly what the Merkle loaders feed to
+ * `leaf_hash`, nodus_witness_merkle.c merkle_v2_leaf_push / merkle_v2_root).
+ * body_len <= NODUS_V2_VALIDATOR_LEAF_BODY_LEN. @return 0 / -1. */
+static int outer_tagged_leaf(uint8_t tag, const uint8_t *body, size_t body_len,
+                             uint8_t out[64]) {
+    uint8_t pre[1 + NODUS_V2_VALIDATOR_LEAF_BODY_LEN];
+    if (body_len > NODUS_V2_VALIDATOR_LEAF_BODY_LEN) return -1;
+    pre[0] = tag;
+    memcpy(pre + 1, body, body_len);
+    uint8_t outer[65];
+    outer[0] = 0x00;
+    if (qgp_sha3_512(pre, 1 + body_len, outer + 1) != 0) return -1;
+    return qgp_sha3_512(outer, sizeof(outer), out);
+}
+
+/* L9 value of one v2 validator row (the row came from the strict v2 reader,
+ * which owns every row check: blob lengths, the roles join, both pending
+ * fields zero). Key = validator_id. */
+static int g7_validator_item(const nodus_v2_validator_row_t *row,
+                             v2t_item_t *it) {
+    uint8_t body[NODUS_V2_VALIDATOR_LEAF_BODY_LEN];
+    if (nodus_validator_v2_leaf_encode(row, body) != 0) return -1;
+    if (outer_tagged_leaf((uint8_t)NODUS_TREE_TAG_VALIDATOR, body,
+                          sizeof(body), it->val) != 0) return -1;
+    memcpy(it->key, row->validator_id, NODUS_V2_VALIDATOR_ID_LEN);
+    it->key_len = NODUS_V2_VALIDATOR_ID_LEN;
+    it->selected = 1;
+    return 0;
+}
+
+/* L10 value of one v2 delegation row. Key = delegator_hash ‖
+ * validator_hash (the PRIMARY KEY column order, = the leaf body's first two
+ * fields): 128 bytes. */
+static int g7_delegation_item(const nodus_v2_delegation_row_t *row,
+                              v2t_item_t *it) {
+    uint8_t body[NODUS_V2_DELEGATION_LEAF_BODY_LEN];
+    if (nodus_delegation_v2_leaf_encode(row, body) != 0) return -1;
+    if (outer_tagged_leaf((uint8_t)NODUS_TREE_TAG_DELEGATION, body,
+                          sizeof(body), it->val) != 0) return -1;
+    memcpy(it->key, row->delegator_fp, NODUS_V2_DELEGATION_KEY_LEN);
+    memcpy(it->key + NODUS_V2_DELEGATION_KEY_LEN, row->validator_id,
+           NODUS_V2_DELEGATION_KEY_LEN);
+    it->key_len = 2u * NODUS_V2_DELEGATION_KEY_LEN;
+    it->selected = 1;
+    return 0;
+}
+
+/* L11 value (plan §6.2): SHA3-512(0x00 ‖ SHA3-512(TAG16 "NDS.SLASHREC.v1" ‖
+ * fields BE)).
+ *
+ * NOT IMPLEMENTED — CRYPTO-01 open row, reported to the orchestrator. The
+ * approved text (P-5; §6.2 "value PROPOSED SHA3-512(0x00 ‖ SHA3-512(TAG16
+ * "NDS.SLASHREC.v1" ‖ fields BE))") lists the columns (validator_id, kind,
+ * infraction_height, evidence_block, cut_boundary, q, status, cut_source,
+ * cut_amount) and says "fields BE" but names no byte width for kind, status
+ * and cut_source, no field order beyond the column list, and no value of
+ * cut_source / cut_amount for a record not cut yet. A construction must not
+ * be derived from memory or guessed (CRYPTO-01); a row of this leg is
+ * therefore a node FAULT here, which cannot occur before the HF-10 writer
+ * (WP3) exists. The empty leg (the edge's build, no row) is the trie's empty
+ * root and needs no value. Once the layout is fixed this ONE function is
+ * the place to write it. */
+static int slashrec_value(const uint8_t validator_id[64], int64_t kind,
+                          int64_t infraction_height, int64_t evidence_block,
+                          int64_t cut_boundary, int64_t q, int64_t status,
+                          int64_t cut_source, int64_t cut_amount,
+                          uint8_t out[64]) {
+    (void)validator_id; (void)kind; (void)infraction_height;
+    (void)evidence_block; (void)cut_boundary; (void)q; (void)status;
+    (void)cut_source; (void)cut_amount; (void)out;
+    QGP_LOG_ERROR(LOG_TAG, "%s", "v2_slash_record row: the \"NDS.SLASHREC.v1\" "
+                  "record layout is not pinned (HF-10 plan §6.2, CRYPTO-01) "
+                  "- the leg value cannot be computed");
+    return -1;
+}
+
+/* L11 slash records. Row checks: the storage class of every column
+ * (typeof), a 64-byte validator_id, kind and status in their closed sets,
+ * no negative number. */
+static int rd_slash(sqlite3_stmt *st, v2t_item_t *it) {
+    const int ncol = 9;
+    for (int c = 0; c < ncol; c++) {
+        const char *t = (const char *)sqlite3_column_text(st, ncol + c);
+        if (!t || strcmp(t, c == 0 ? "blob" : "integer") != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "%s", "v2_slash_record row malformed "
+                          "(storage class)");
+            return -1;
+        }
+    }
+    const void *vid = sqlite3_column_blob(st, 0);
+    int64_t v[8];
+    for (int c = 1; c < ncol; c++) v[c - 1] = sqlite3_column_int64(st, c);
+    int ok = vid && sqlite3_column_bytes(st, 0) == 64 &&
+             (v[0] == 1 || v[0] == 2) && (v[5] == 1 || v[5] == 2);
+    for (int i = 0; ok && i < 8; i++) ok = v[i] >= 0;
+    if (!ok) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "v2_slash_record row malformed");
+        return -1;
+    }
+    if (slashrec_value(vid, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+                       it->val) != 0)
+        return -1;
+    memcpy(it->key, vid, 64);
+    it->key_len = 64;
+    it->selected = 1;
+    return 0;
+}
+
+/* L12 committed evidence (plan §5.5, §7.2): a 64-byte hash, an INTEGER
+ * height >= 0; value SHA3-512(0x00 ‖ dna_v2_evcommit_leaf_hash). */
+static int rd_evcommit(sqlite3_stmt *st, v2t_item_t *it) {
+    const char *t0 = (const char *)sqlite3_column_text(st, 2);
+    const char *t1 = (const char *)sqlite3_column_text(st, 3);
+    const void *h = sqlite3_column_blob(st, 0);
+    sqlite3_int64 ht = sqlite3_column_int64(st, 1);
+    if (!t0 || !t1 || strcmp(t0, "blob") != 0 || strcmp(t1, "integer") != 0 ||
+        !h || sqlite3_column_bytes(st, 0) != 64 || ht < 0) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "v2_evidence_committed row malformed");
+        return -1;
+    }
+    uint8_t inner[64], outer[65];
+    if (dna_v2_evcommit_leaf_hash(h, (uint64_t)ht, inner) != 0) return -1;
+    outer[0] = 0x00;
+    memcpy(outer + 1, inner, 64);
+    if (qgp_sha3_512(outer, sizeof(outer), it->val) != 0) return -1;
+    memcpy(it->key, h, 64);
+    it->key_len = 64;
+    it->selected = 1;
+    return 0;
+}
+
+/* L13 chain config (plan §7.2, R26): key = param_id (u8) ‖ effective_block
+ * (BE8); value = the leaf hash of nodus_chain_config_compute_root over the
+ * same 33-byte record, param_id u8 ‖ new_value ‖ effective_block ‖
+ * commit_block ‖ proposal_nonce (all BE8) — SHA3-512(0x00 ‖ record)
+ * (nodus_witness_chain_config.c cc_leaf_hash, :571-584). Row checks (the
+ * loader has none beyond the casts): every column an INTEGER, param_id one
+ * byte, the three heights / nonce non-negative. */
+static int rd_chaincfg(sqlite3_stmt *st, v2t_item_t *it) {
+    for (int c = 0; c < 5; c++) {
+        const char *t = (const char *)sqlite3_column_text(st, 5 + c);
+        if (!t || strcmp(t, "integer") != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "%s", "chain_config_history row "
+                          "malformed (storage class)");
+            return -1;
+        }
+    }
+    sqlite3_int64 pid = sqlite3_column_int64(st, 0);
+    sqlite3_int64 nv = sqlite3_column_int64(st, 1);
+    sqlite3_int64 eff = sqlite3_column_int64(st, 2);
+    sqlite3_int64 cb = sqlite3_column_int64(st, 3);
+    sqlite3_int64 nonce = sqlite3_column_int64(st, 4);
+    if (pid < 0 || pid > 255 || eff < 0 || cb < 0 || nonce < 0) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "chain_config_history row malformed "
+                      "(range)");
+        return -1;
+    }
+    uint8_t raw[1 + 8 * 4];
+    raw[0] = (uint8_t)pid;
+    put_be64((uint64_t)nv, raw + 1);
+    put_be64((uint64_t)eff, raw + 9);
+    put_be64((uint64_t)cb, raw + 17);
+    put_be64((uint64_t)nonce, raw + 25);
+    uint8_t pre[1 + sizeof(raw)];
+    pre[0] = 0x00;
+    memcpy(pre + 1, raw, sizeof(raw));
+    if (qgp_sha3_512(pre, sizeof(pre), it->val) != 0) return -1;
+    it->key[0] = (uint8_t)pid;
+    put_be64((uint64_t)eff, it->key + 1);
+    it->key_len = 9;
+    it->selected = 1;
+    return 0;
+}
+
 static int leg_read(int leg, sqlite3_stmt *st, v2t_item_t *it) {
     memset(it, 0, sizeof(*it));
     switch (leg) {
+    case NODUS_V2_TRIE_LEG_SLASH:      return rd_slash(st, it);
+    case NODUS_V2_TRIE_LEG_EVCOMMIT:   return rd_evcommit(st, it);
+    case NODUS_V2_TRIE_LEG_CHAINCFG:   return rd_chaincfg(st, it);
     case NODUS_V2_TRIE_LEG_UTXO:       return rd_utxo(st, it);
     case NODUS_V2_TRIE_LEG_TOKENS:     return rd_tokens(st, it);
     case NODUS_V2_TRIE_LEG_CLAIMS:     return rd_claims(st, it);
@@ -523,10 +767,41 @@ static int roots_read(nodus_witness_t *w, int shadow, int leg,
     return ret;
 }
 
+/* The dirty rows of `leg`. Legs 1-8 live in v2_trie_dirty only (the
+ * generation-6 statement, unchanged: an S20 database has no v2_trie_dirty2).
+ * Legs 9-13 count BOTH tables (HF-10 plan §3.1 F-89, red team A note): a
+ * leg-10 key in v2_trie_dirty or a leg-9 key in v2_trie_dirty2 is as much a
+ * pending key as one in the leg's own table, and a root read or a flush that
+ * ignored it would be stale. */
 static int count_leg_dirty(nodus_witness_t *w, int leg, int64_t *n) {
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(w->db,
-            "SELECT COUNT(*) FROM v2_trie_dirty WHERE leg = ?1", -1, &st,
+    if (sqlite3_prepare_v2(w->db, leg_is_g7(leg)
+            ? "SELECT (SELECT COUNT(*) FROM v2_trie_dirty WHERE leg = ?1) + "
+              "(SELECT COUNT(*) FROM v2_trie_dirty2 WHERE leg = ?1)"
+            : "SELECT COUNT(*) FROM v2_trie_dirty WHERE leg = ?1", -1, &st,
+            NULL) != SQLITE_OK)
+        return -1;
+    if (sqlite3_bind_int(st, 1, leg) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    int ret = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        *n = (int64_t)sqlite3_column_int64(st, 0);
+        ret = 0;
+    }
+    sqlite3_finalize(st);
+    return ret;
+}
+
+/* The dirty rows of `leg` in ONE table: v2_trie_dirty2 (pair = 1) or
+ * v2_trie_dirty (pair = 0). */
+static int count_leg_dirty_in(nodus_witness_t *w, int leg, int pair,
+                              int64_t *n) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db, pair
+            ? "SELECT COUNT(*) FROM v2_trie_dirty2 WHERE leg = ?1"
+            : "SELECT COUNT(*) FROM v2_trie_dirty WHERE leg = ?1", -1, &st,
             NULL) != SQLITE_OK)
         return -1;
     if (sqlite3_bind_int(st, 1, leg) != SQLITE_OK) {
@@ -544,8 +819,16 @@ static int count_leg_dirty(nodus_witness_t *w, int leg, int64_t *n) {
 
 int nodus_witness_v2_trie_dirty_count(nodus_witness_t *w, int64_t *n) {
     if (!w || !w->db || !n) return -1;
+    /* from S21 the count covers both dirty tables (plan §4.3: "13-bis
+     * counts both dirty tables"); below it v2_trie_dirty2 does not exist
+     * and the statement is the generation-6 one, byte for byte */
+    uint32_t ver = 0;
+    if (nodus_witness_db_schema_version(w, &ver) != 0) return -1;
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(w->db, "SELECT COUNT(*) FROM v2_trie_dirty", -1,
+    if (sqlite3_prepare_v2(w->db, ver >= NODUS_V2_SCHEMA_VERSION_S21
+            ? "SELECT (SELECT COUNT(*) FROM v2_trie_dirty) + "
+              "(SELECT COUNT(*) FROM v2_trie_dirty2)"
+            : "SELECT COUNT(*) FROM v2_trie_dirty", -1,
                            &st, NULL) != SQLITE_OK)
         return -1;
     int ret = -1;
@@ -586,7 +869,7 @@ int nodus_witness_v2_trie_leg_root(nodus_witness_t *w, int leg,
 
 int nodus_witness_v2_trie_shadow_leg_root(nodus_witness_t *w, int leg,
                                           uint8_t root[64]) {
-    if (!w || !w->db || !root || !leg_valid(leg)) return -1;
+    if (!w || !w->db || !root || !leg_valid_g6(leg)) return -1;
     return roots_read(w, 1, leg, root);
 }
 
@@ -610,8 +893,12 @@ int nodus_witness_v2_trie_set_capture(nodus_witness_t *w, int capture) {
 
 /* ── build from rows ─────────────────────────────────────────────────── */
 
+/* One selected row of the build. The key bytes live in the build's key
+ * arena (HF-10: keys are 64 bytes for most legs and 128 for leg 10, so a
+ * fixed 128-byte slot would add 64 bytes to every row of the big legs —
+ * utxo, claims — of the one-time build); `koff` is the offset there. */
 typedef struct {
-    uint8_t key[64];
+    size_t  koff;
     size_t  key_len;
     uint8_t val[64];
 } kv_t;
@@ -621,12 +908,49 @@ typedef struct {
  * the leg selects go to `fn` in that order. Used by the build (consensus
  * and shadow) and by the shadow's row comparison (plan §11), so both read
  * the rows through the one set of readers. */
+typedef struct {
+    nodus_v2_trie_row_fn fn;
+    void                *ctx;
+} g7_scan_ctx_t;
+
+static int g7_validator_visit(const nodus_v2_validator_row_t *row, void *ud) {
+    g7_scan_ctx_t *s = (g7_scan_ctx_t *)ud;
+    v2t_item_t it;
+    memset(&it, 0, sizeof(it));
+    if (g7_validator_item(row, &it) != 0) return -1;
+    return s->fn(s->ctx, it.key, it.key_len, it.val);
+}
+
+static int g7_delegation_visit(const nodus_v2_delegation_row_t *row,
+                               void *ud) {
+    g7_scan_ctx_t *s = (g7_scan_ctx_t *)ud;
+    v2t_item_t it;
+    memset(&it, 0, sizeof(it));
+    if (g7_delegation_item(row, &it) != 0) return -1;
+    return s->fn(s->ctx, it.key, it.key_len, it.val);
+}
+
 int nodus_witness_v2_trie_scan_leg(nodus_witness_t *w, int leg,
                                    nodus_v2_trie_row_fn fn, void *fn_ctx) {
     if (!w || !w->db || !fn || !leg_valid(leg)) return -1;
+    /* L9 / L10: the strict v2 scans (validators ORDER BY pubkey_hash,
+     * delegations ORDER BY validator_hash, delegator_hash - a total order
+     * over the primary key; the trie root does not depend on insertion
+     * order). Each owns its row checks, its orphan-roles-row refusal, its
+     * post-loop SQLITE_DONE check. */
+    if (leg == NODUS_V2_TRIE_LEG_VALIDATOR ||
+        leg == NODUS_V2_TRIE_LEG_DELEGATION) {
+        g7_scan_ctx_t s = { fn, fn_ctx };
+        int rc = leg == NODUS_V2_TRIE_LEG_VALIDATOR
+            ? nodus_validator_v2_scan(w, g7_validator_visit, &s)
+            : nodus_delegation_v2_scan(w, g7_delegation_visit, &s);
+        return rc == 0 ? 0 : -1;
+    }
     char sql[1100];
-    int nw = snprintf(sql, sizeof(sql), "%s ORDER BY %s ASC",
-                      LEG_SQL[leg].select, LEG_SQL[leg].pk);
+    const char *ob = leg_order_by(leg);
+    int nw = ob ? snprintf(sql, sizeof(sql), "%s%s", LEG_SQL[leg].select, ob)
+                : snprintf(sql, sizeof(sql), "%s ORDER BY %s ASC",
+                           LEG_SQL[leg].select, LEG_SQL[leg].pk);
     if (nw <= 0 || (size_t)nw >= sizeof(sql)) return -1;
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(w->db, sql, -1, &st, NULL) != SQLITE_OK) {
@@ -667,6 +991,8 @@ typedef struct {
     evm_trie_t *t;
     kv_t       *kv;
     size_t      n, cap;
+    uint8_t    *arena;              /* the keys of kv[0..n), back to back */
+    size_t      arena_n, arena_cap;
     nodus_v2_trie_row_fn sink;      /* the shadow seeding's row copy      */
     void                *sink_ctx;
 } build_ctx_t;
@@ -674,6 +1000,7 @@ typedef struct {
 static int build_row(void *vctx, const uint8_t *key, size_t key_len,
                      const uint8_t val[64]) {
     build_ctx_t *b = (build_ctx_t *)vctx;
+    if (key_len == 0 || key_len > NODUS_V2_TRIE_KEY_MAX_G7) return -1;
     if (b->n == b->cap) {
         size_t nc = b->cap ? b->cap * 2 : 64;
         kv_t *nk = realloc(b->kv, nc * sizeof(*b->kv));
@@ -681,7 +1008,17 @@ static int build_row(void *vctx, const uint8_t *key, size_t key_len,
         b->kv = nk;
         b->cap = nc;
     }
-    memcpy(b->kv[b->n].key, key, key_len);
+    if (b->arena_n + key_len > b->arena_cap) {
+        size_t nc = b->arena_cap ? b->arena_cap * 2 : 64 * 64;
+        while (nc < b->arena_n + key_len) nc *= 2;
+        uint8_t *na = realloc(b->arena, nc);
+        if (!na) return -1;
+        b->arena = na;
+        b->arena_cap = nc;
+    }
+    memcpy(b->arena + b->arena_n, key, key_len);
+    b->kv[b->n].koff = b->arena_n;
+    b->arena_n += key_len;
     b->kv[b->n].key_len = key_len;
     memcpy(b->kv[b->n].val, val, 64);
     if (evm_trie_set(b->t, key, key_len, val, 64) != 0) return -1;
@@ -697,7 +1034,9 @@ static int build_row(void *vctx, const uint8_t *key, size_t key_len,
 static int build_leg_impl(nodus_witness_t *w, int leg, int shadow,
                           nodus_v2_trie_row_fn sink, void *sink_ctx,
                           uint8_t root_inc[64], uint8_t root_full[64]) {
-    if (!w || !w->db || !root_inc || !root_full || !leg_valid(leg))
+    /* the shadow run keeps the eight HF-9 legs only */
+    if (!w || !w->db || !root_inc || !root_full ||
+        !(shadow ? leg_valid_g6(leg) : leg_valid(leg)))
         return -1;
     ts_ctx_t tctx;
     evm_trie_store_t store;
@@ -724,7 +1063,7 @@ static int build_leg_impl(nodus_witness_t *w, int leg, int shadow,
         fk = n ? malloc(n * sizeof(*fk)) : NULL;
         if (n == 0 || fk) {
             for (size_t i = 0; i < n; i++) {
-                fk[i].key = kv[i].key;
+                fk[i].key = b.arena + kv[i].koff;
                 fk[i].key_len = kv[i].key_len;
                 fk[i].val = kv[i].val;
                 fk[i].val_len = 64;
@@ -736,6 +1075,7 @@ static int build_leg_impl(nodus_witness_t *w, int leg, int shadow,
     }
     free(fk);
     free(kv);
+    free(b.arena);
     evm_trie_close(t);
     return ret;
 }
@@ -764,7 +1104,8 @@ int nodus_witness_v2_trie_shadow_build_leg(nodus_witness_t *w, int leg,
 static int g_test_corrupt_full_leg;
 int nodus_witness_v2_trie_test_corrupt_full(int leg);
 int nodus_witness_v2_trie_test_corrupt_full(int leg) {
-    if (leg < 0 || leg > NODUS_V2_TRIE_LEGS) return -1;
+    /* legs 1-8: build_all; legs 9-13 (HF-10 WP1): build_g7 */
+    if (leg < 0 || leg > NODUS_V2_TRIE_LEGS_G7) return -1;
     g_test_corrupt_full_leg = leg;
     return 0;
 }
@@ -816,13 +1157,58 @@ int nodus_witness_v2_trie_build_all(nodus_witness_t *w) {
  * an integer-keyed leg. The row is re-read with the reader's row checks:
  * present and selected -> evm_trie_set, absent or not selected ->
  * evm_trie_delete. @return 0 / -1. */
-static int apply_key(int leg, sqlite3_stmt *rq, evm_trie_t *t,
-                     const uint8_t *kb, size_t kl, sqlite3_int64 ikey) {
+static int apply_key(nodus_witness_t *w, int leg, sqlite3_stmt *rq,
+                     evm_trie_t *t, const uint8_t *kb, size_t kl,
+                     sqlite3_int64 ikey) {
+    /* HF-10 legs 9 / 10: the strict v2 point readers (0 found, 1 absent,
+     * -1 fault - a roles row without a validators row, or the reverse, is a
+     * FAULT here, never a delete). */
+    if (leg == NODUS_V2_TRIE_LEG_VALIDATOR ||
+        leg == NODUS_V2_TRIE_LEG_DELEGATION) {
+        v2t_item_t it;
+        int rc;
+        memset(&it, 0, sizeof(it));
+        if (leg == NODUS_V2_TRIE_LEG_VALIDATOR) {
+            if (kl != NODUS_V2_VALIDATOR_ID_LEN) return -1;
+            nodus_v2_validator_row_t *row = calloc(1, sizeof(*row)); /* 5.4 KB */
+            if (!row) return -1;
+            rc = nodus_validator_v2_get(w, kb, row);
+            if (rc == 0 && g7_validator_item(row, &it) != 0) rc = -1;
+            free(row);
+        } else {
+            if (kl != 2u * NODUS_V2_DELEGATION_KEY_LEN) return -1;
+            nodus_v2_delegation_row_t row;
+            rc = nodus_delegation_v2_get(w, kb,
+                                         kb + NODUS_V2_DELEGATION_KEY_LEN,
+                                         &row);
+            if (rc == 0 && g7_delegation_item(&row, &it) != 0) rc = -1;
+        }
+        if (rc == 0) {
+            if (it.key_len != kl || memcmp(it.key, kb, kl) != 0)
+                return -1;         /* the row's key is not the dirty key */
+            return evm_trie_set(t, kb, kl, it.val, 64) == 0 ? 0 : -1;
+        }
+        if (rc != 1) return -1;
+        return evm_trie_delete(t, kb, kl) == 0 ? 0 : -1;
+    }
+
     if (sqlite3_reset(rq) != SQLITE_OK ||
         sqlite3_clear_bindings(rq) != SQLITE_OK) return -1;
-    int bind_ok = leg_int_keyed(leg)
-        ? sqlite3_bind_int64(rq, 1, ikey) == SQLITE_OK
-        : sqlite3_bind_blob(rq, 1, kb, (int)kl, SQLITE_STATIC) == SQLITE_OK;
+    int bind_ok;
+    if (leg == NODUS_V2_TRIE_LEG_CHAINCFG) {
+        /* key = param_id (u8) ‖ effective_block (BE8): two INTEGER binds */
+        if (kl != 9) return -1;
+        uint64_t eff = 0;
+        for (int i = 1; i < 9; i++) eff = (eff << 8) | kb[i];
+        if (eff > (uint64_t)INT64_MAX) return -1;
+        bind_ok = sqlite3_bind_int(rq, 1, kb[0]) == SQLITE_OK &&
+                  sqlite3_bind_int64(rq, 2, (sqlite3_int64)eff) == SQLITE_OK;
+    } else {
+        bind_ok = leg_int_keyed(leg)
+            ? sqlite3_bind_int64(rq, 1, ikey) == SQLITE_OK
+            : sqlite3_bind_blob(rq, 1, kb, (int)kl, SQLITE_STATIC)
+                  == SQLITE_OK;
+    }
     if (!bind_ok) return -1;
 
     v2t_item_t it;
@@ -852,9 +1238,17 @@ static int apply_key(int leg, sqlite3_stmt *rq, evm_trie_t *t,
  * consensus flush and the shadow run differ ONLY in the key source and the
  * store selected by the arguments. @return 0 / -1; *root_out is the stored
  * root. */
+/* The key of one dirty row, in canonical bytes. Wider than the public
+ * nodus_v2_trie_key_t (64 B, the shadow's): leg 10's key is 128 bytes
+ * (HF-10 plan §3.1 F-89). */
+typedef struct {
+    uint8_t b[NODUS_V2_TRIE_KEY_MAX_G7];
+    size_t  len;
+} tkey_t;
+
 typedef struct {
     /* 1 = a key in *k / *ik, 0 = no more keys, -1 = fault */
-    int  (*next)(void *ctx, nodus_v2_trie_key_t *k, sqlite3_int64 *ik);
+    int  (*next)(void *ctx, tkey_t *k, sqlite3_int64 *ik);
     void  *ctx;
 } key_src_t;
 
@@ -867,26 +1261,42 @@ static int update_leg_core(nodus_witness_t *w, int leg, int shadow,
     evm_trie_t *t = NULL;
     if (evm_trie_open(&store, root_in, &t) != 0) return -1;
 
+    /* the point lookup: legs 9 / 10 read through the strict v2 readers
+     * (no statement); the others `SELECT ... WHERE <pk> = ?1` (leg 13:
+     * `WHERE param_id = ?1 AND effective_block = ?2`) */
+    const int via_reader = leg == NODUS_V2_TRIE_LEG_VALIDATOR ||
+                           leg == NODUS_V2_TRIE_LEG_DELEGATION;
     char sql[1200];
-    int nw = snprintf(sql, sizeof(sql), "%s WHERE %s = ?1",
-                      LEG_SQL[leg].select, LEG_SQL[leg].pk);
+    int nw = 0;
+    if (!via_reader) {
+        const char *wh = leg_where(leg);
+        nw = wh ? snprintf(sql, sizeof(sql), "%s%s", LEG_SQL[leg].select, wh)
+                : snprintf(sql, sizeof(sql), "%s WHERE %s = ?1",
+                           LEG_SQL[leg].select, LEG_SQL[leg].pk);
+    }
     sqlite3_stmt *rq = NULL;
     int ret = -1;
     do {
-        if (nw <= 0 || (size_t)nw >= sizeof(sql)) break;
-        if (sqlite3_prepare_v2(w->db, sql, -1, &rq, NULL) != SQLITE_OK) break;
+        if (!via_reader) {
+            if (nw <= 0 || (size_t)nw >= sizeof(sql)) break;
+            if (sqlite3_prepare_v2(w->db, sql, -1, &rq, NULL) != SQLITE_OK)
+                break;
+        }
         int got, bad = 0;
         for (;;) {
-            nodus_v2_trie_key_t k;
+            tkey_t k;
             sqlite3_int64 ik = 0;
             got = src->next(src->ctx, &k, &ik);
             if (got != 1) break;
-            if (apply_key(leg, rq, t, k.b, k.len, ik) != 0) { bad = 1; break; }
+            if (apply_key(w, leg, rq, t, k.b, k.len, ik) != 0) {
+                bad = 1;
+                break;
+            }
         }
         if (bad || got != 0) break;
         /* T-9 "rows read" (consensus only): the work EXAMINED by the
          * per-key row lookup; the key source adds its own */
-        if (!shadow)
+        if (!shadow && rq)
             g_nodus_storage_work.flush_source_vm_steps += (uint64_t)
                 sqlite3_stmt_status(rq, SQLITE_STMTSTATUS_VM_STEP, 0);
         sqlite3_finalize(rq); rq = NULL;
@@ -919,7 +1329,7 @@ typedef struct {
     size_t                     n, i;
 } arr_src_t;
 
-static int arr_next(void *vctx, nodus_v2_trie_key_t *k, sqlite3_int64 *ik) {
+static int arr_next(void *vctx, tkey_t *k, sqlite3_int64 *ik) {
     arr_src_t *a = (arr_src_t *)vctx;
     if (a->i >= a->n) return 0;
     const nodus_v2_trie_key_t *s = &a->keys[a->i++];
@@ -932,7 +1342,8 @@ static int arr_next(void *vctx, nodus_v2_trie_key_t *k, sqlite3_int64 *ik) {
     } else if (s->len < 1 || s->len > 64) {
         return -1;
     }
-    *k = *s;
+    memcpy(k->b, s->b, s->len);
+    k->len = s->len;
     return 1;
 }
 
@@ -946,7 +1357,7 @@ int nodus_witness_v2_trie_shadow_update_leg(nodus_witness_t *w, int leg,
                                             size_t n,
                                             const uint8_t root_in[64],
                                             uint8_t root_out[64]) {
-    if (!w || !w->db || !root_in || !root_out || !leg_valid(leg) ||
+    if (!w || !w->db || !root_in || !root_out || !leg_valid_g6(leg) ||
         (n && !keys))
         return -1;
     arr_src_t a = { leg, keys, n, 0 };
@@ -960,10 +1371,16 @@ int nodus_witness_v2_trie_shadow_update_leg(nodus_witness_t *w, int leg,
 /* key source of the consensus flush: the leg's dirty keys, ascending */
 typedef struct {
     sqlite3_stmt *dq;
+    int           leg;
     int           is_int;
+    int           is_pair;       /* a v2_trie_dirty2 row (k1, k2)           */
 } dirty_src_t;
 
-static int dirty_next(void *vctx, nodus_v2_trie_key_t *k, sqlite3_int64 *ik) {
+/* The key limits are PER LEG (HF-10 plan §3.1 F-89): legs 1-8 keep their
+ * historical 1..64-byte blob / 8-byte integer refusal; legs 9, 11, 12 are
+ * exactly 64 bytes; leg 10 is two 64-byte BLOBs (k1 ‖ k2, 128 bytes); leg 13
+ * is two INTEGERs (param_id 0..255, effective_block >= 0 -> 9 bytes). */
+static int dirty_next(void *vctx, tkey_t *k, sqlite3_int64 *ik) {
     dirty_src_t *d = (dirty_src_t *)vctx;
     int rc = sqlite3_step(d->dq);
     if (rc == SQLITE_DONE) {
@@ -972,8 +1389,36 @@ static int dirty_next(void *vctx, nodus_v2_trie_key_t *k, sqlite3_int64 *ik) {
         return 0;
     }
     if (rc != SQLITE_ROW) return -1;
-    const char *ty = (const char *)sqlite3_column_text(d->dq, 1);
     *ik = 0;
+    if (d->is_pair) {
+        const char *t1 = (const char *)sqlite3_column_text(d->dq, 1);
+        const char *t2 = (const char *)sqlite3_column_text(d->dq, 3);
+        if (!t1 || !t2) return -1;
+        if (d->leg == NODUS_V2_TRIE_LEG_DELEGATION) {
+            if (strcmp(t1, "blob") != 0 || strcmp(t2, "blob") != 0)
+                return -1;
+            const void *b1 = sqlite3_column_blob(d->dq, 0);
+            const void *b2 = sqlite3_column_blob(d->dq, 2);
+            if (!b1 || !b2 || sqlite3_column_bytes(d->dq, 0) != 64 ||
+                sqlite3_column_bytes(d->dq, 2) != 64) return -1;
+            memcpy(k->b, b1, 64);
+            memcpy(k->b + 64, b2, 64);
+            k->len = 128;
+        } else if (d->leg == NODUS_V2_TRIE_LEG_CHAINCFG) {
+            if (strcmp(t1, "integer") != 0 || strcmp(t2, "integer") != 0)
+                return -1;
+            sqlite3_int64 pid = sqlite3_column_int64(d->dq, 0);
+            sqlite3_int64 eff = sqlite3_column_int64(d->dq, 2);
+            if (pid < 0 || pid > 255 || eff < 0) return -1;
+            k->b[0] = (uint8_t)pid;
+            put_be64((uint64_t)eff, k->b + 1);
+            k->len = 9;
+        } else {
+            return -1;
+        }
+        return 1;
+    }
+    const char *ty = (const char *)sqlite3_column_text(d->dq, 1);
     if (d->is_int) {
         if (!ty || strcmp(ty, "integer") != 0) return -1;
         *ik = sqlite3_column_int64(d->dq, 0);
@@ -984,6 +1429,8 @@ static int dirty_next(void *vctx, nodus_v2_trie_key_t *k, sqlite3_int64 *ik) {
         int bl = sqlite3_column_bytes(d->dq, 0);
         const void *bp = sqlite3_column_blob(d->dq, 0);
         if (bl < 1 || bl > 64 || !bp) return -1;
+        /* legs 9, 11, 12 hold exactly a 64-byte hash */
+        if (leg_is_g7(d->leg) && bl != 64) return -1;
         memcpy(k->b, bp, (size_t)bl);
         k->len = (size_t)bl;
     }
@@ -994,6 +1441,20 @@ static int flush_leg(nodus_witness_t *w, int leg) {
     int64_t pending = 0;
     if (count_leg_dirty(w, leg, &pending) != 0) return -1;
     if (pending == 0) return 0;               /* nothing to change          */
+    const int pair = leg_pair_keyed(leg);
+    if (leg_is_g7(leg)) {
+        /* a dirty row of this leg in the table the leg does not use is a
+         * writer this leg's triggers cannot have produced: FAULT, never a
+         * key silently left behind */
+        int64_t own = 0;
+        if (count_leg_dirty_in(w, leg, pair, &own) != 0) return -1;
+        if (own != pending) {
+            QGP_LOG_ERROR(LOG_TAG, "leg %d has %lld dirty row(s) in the "
+                          "wrong dirty table", leg,
+                          (long long)(pending - own));
+            return -1;
+        }
+    }
 
     uint8_t root[64];
     if (roots_read(w, 0, leg, root) != 0) {
@@ -1004,22 +1465,25 @@ static int flush_leg(nodus_witness_t *w, int leg) {
     sqlite3_stmt *dq = NULL;
     int ret = -1;
     do {
-        if (sqlite3_prepare_v2(w->db,
-                "SELECT key, typeof(key) FROM v2_trie_dirty WHERE leg = ?1 "
-                "ORDER BY key ASC", -1, &dq, NULL) != SQLITE_OK) break;
+        if (sqlite3_prepare_v2(w->db, pair
+                ? "SELECT k1, typeof(k1), k2, typeof(k2) FROM "
+                  "v2_trie_dirty2 WHERE leg = ?1 ORDER BY k1 ASC, k2 ASC"
+                : "SELECT key, typeof(key) FROM v2_trie_dirty WHERE leg = ?1 "
+                  "ORDER BY key ASC", -1, &dq, NULL) != SQLITE_OK) break;
         if (sqlite3_bind_int(dq, 1, leg) != SQLITE_OK) break;
 
         /* the update, the commit and the root store: update_leg_core, the
          * code the shadow run shares (plan §5.3) */
-        dirty_src_t ds = { dq, leg_int_keyed(leg) };
+        dirty_src_t ds = { dq, leg, leg_int_keyed(leg), pair };
         key_src_t src = { dirty_next, &ds };
         uint8_t nroot[64];
         if (update_leg_core(w, leg, 0, root, &src, nroot) != 0) break;
         sqlite3_finalize(dq); dq = NULL;
 
         sqlite3_stmt *del = NULL;
-        if (sqlite3_prepare_v2(w->db,
-                "DELETE FROM v2_trie_dirty WHERE leg = ?1", -1, &del, NULL)
+        if (sqlite3_prepare_v2(w->db, pair
+                ? "DELETE FROM v2_trie_dirty2 WHERE leg = ?1"
+                : "DELETE FROM v2_trie_dirty WHERE leg = ?1", -1, &del, NULL)
             != SQLITE_OK) break;
         int ok = sqlite3_bind_int(del, 1, leg) == SQLITE_OK &&
                  sqlite3_step(del) == SQLITE_DONE;
@@ -1034,11 +1498,123 @@ static int flush_leg(nodus_witness_t *w, int leg) {
     return ret;
 }
 
-int nodus_witness_v2_trie_flush(nodus_witness_t *w) {
+int nodus_witness_v2_trie_flush_ex(nodus_witness_t *w, int max_leg) {
     if (!w || !w->db) return -1;
     if (sqlite3_get_autocommit(w->db)) return -1;      /* inside a txn only */
-    for (int leg = NODUS_V2_TRIE_LEG_UTXO; leg <= NODUS_V2_TRIE_LEG_ATTENDANCE;
-         leg++)
+    /* the two ceilings of the two generations; nothing in between */
+    if (max_leg != NODUS_V2_TRIE_LEGS && max_leg != NODUS_V2_TRIE_LEGS_G7)
+        return -1;
+    for (int leg = NODUS_V2_TRIE_LEG_UTXO; leg <= max_leg; leg++)
         if (flush_leg(w, leg) != 0) return -1;
     return 0;
+}
+
+int nodus_witness_v2_trie_flush(nodus_witness_t *w) {
+    return nodus_witness_v2_trie_flush_ex(w, NODUS_V2_TRIE_LEGS);
+}
+
+/* ── HF-10 WP1: the second capture gate, the build of legs 9-13, the
+ *    edge's trie part (plan §4.2 steps 4-5, §4.3) ──────────────────────── */
+
+int nodus_witness_v2_trie_set_capture_g7(nodus_witness_t *w, int capture) {
+    if (!w || !w->db || (capture != 0 && capture != 1)) return -1;
+    if (sqlite3_get_autocommit(w->db)) return -1;     /* inside a txn only */
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db,
+            "UPDATE v2_trie_state_g7 SET capture = ?1 WHERE id = 1", -1, &st,
+            NULL) != SQLITE_OK)
+        return -1;
+    if (sqlite3_bind_int(st, 1, capture) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE || sqlite3_changes(w->db) != 1) return -1;
+    return 0;
+}
+
+int nodus_witness_v2_trie_build_g7(nodus_witness_t *w) {
+    if (!w || !w->db) return -1;
+    const int n = NODUS_V2_TRIE_LEGS_G7 - NODUS_V2_TRIE_LEGS;       /* 5 */
+    uint8_t roots[NODUS_V2_TRIE_LEGS_G7 - NODUS_V2_TRIE_LEGS][64];
+    for (int i = 0; i < n; i++) {
+        const int leg = NODUS_V2_TRIE_LEGS + 1 + i;
+        uint8_t full[64];
+        if (nodus_witness_v2_trie_build_leg(w, leg, roots[i], full) != 0)
+            return -1;
+#ifdef QGP_FAULT_INJECT
+        if (g_test_corrupt_full_leg == leg) full[0] ^= 0x01;
+#endif
+        if (memcmp(roots[i], full, 64) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "leg %d: incremental root != full "
+                          "rebuild", leg);
+            return -1;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(w->db,
+                "INSERT OR REPLACE INTO v2_trie_roots (leg, root) "
+                "VALUES (?1, ?2)", -1, &st, NULL) != SQLITE_OK)
+            return -1;
+        if (sqlite3_bind_int(st, 1, NODUS_V2_TRIE_LEGS + 1 + i) != SQLITE_OK ||
+            sqlite3_bind_blob(st, 2, roots[i], 64, SQLITE_STATIC)
+                != SQLITE_OK) {
+            sqlite3_finalize(st);
+            return -1;
+        }
+        int rc = sqlite3_step(st);
+        sqlite3_finalize(st);
+        if (rc != SQLITE_DONE) return -1;
+    }
+    return 0;
+}
+
+int nodus_witness_v2_trie_g7_edge(nodus_witness_t *w) {
+    if (!w || !w->db) return -1;
+    if (sqlite3_get_autocommit(w->db)) return -1;      /* inside a txn only */
+    /* 1. the second gate is 0 (this edge runs once) and the S21 objects are
+     * exactly this build's */
+    int gate = -1;
+    if (nodus_witness_db_s21_trie_capture(w, &gate) != 0 || gate != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "g7 edge: the second capture gate is "
+                      "not a readable 0");
+        return -1;
+    }
+    if (nodus_witness_db_s21_shape_ok(w) != 1) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "g7 edge: the S21 tables or the 18 "
+                      "dirty-capture triggers are missing, altered or "
+                      "unreadable");
+        return -1;
+    }
+    /* 2. one-time build, incremental root == full rebuild, roots written */
+    if (nodus_witness_v2_trie_build_g7(w) != 0) return -1;
+    /* 3. legs 9-13 hold no dirty row in either table (their gate was 0).
+     * Only these legs are looked at: the L1-L8 keys captured earlier in the
+     * block stay for the 8-pre flush (plan §4.2 step 5, F-58). */
+    {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(w->db,
+                "SELECT (SELECT COUNT(*) FROM v2_trie_dirty WHERE leg > ?1) "
+                "     + (SELECT COUNT(*) FROM v2_trie_dirty2 WHERE leg > ?1)",
+                -1, &st, NULL) != SQLITE_OK)
+            return -1;
+        if (sqlite3_bind_int(st, 1, NODUS_V2_TRIE_LEGS) != SQLITE_OK) {
+            sqlite3_finalize(st);
+            return -1;
+        }
+        int64_t n = -1;
+        if (sqlite3_step(st) == SQLITE_ROW)
+            n = (int64_t)sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+        if (n != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "g7 edge: %lld dirty row(s) of legs 9-13 "
+                          "exist while their gate was 0 (or the count is "
+                          "unreadable)", (long long)n);
+            return -1;
+        }
+    }
+    /* 4. the gate */
+    return nodus_witness_v2_trie_set_capture_g7(w, 1);
 }

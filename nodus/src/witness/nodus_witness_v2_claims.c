@@ -21,6 +21,7 @@
 #include "witness/nodus_witness_domreg.h"
 #include "witness/nodus_witness_roots_v2.h"
 #include "witness/nodus_witness_v2_pools.h"
+#include "witness/nodus_witness_v2_schema.h" /* HF-10: the S21 rung        */
 #include "witness/nodus_witness_v2_gen.h"   /* the version-3 chain's
                                              * identity lives in its
                                              * stored genesis document
@@ -1270,10 +1271,32 @@ int nodus_rt_core_invariant(const nodus_domain_runtime_t *rt,
             "SELECT utxo_total, typeof(utxo_total) FROM v2_supply_totals "
             "WHERE token_id = ?1", native_zero, sizeof(native_zero),
             &utxo) != 0) return -1;
-    if (sum_q(w, "SELECT COALESCE(SUM(self_stake),0) FROM validators",
-              &bonds) != 0) return -1;
-    if (sum_q(w, "SELECT COALESCE(SUM(total_delegated),0) FROM validators",
-              &delegated) != 0) return -1;
+    /* HF-10 WP1 (plan §7.4, P-16 approved 2026-12-04): from S21 the two
+     * validator sums are the trigger-kept running totals of
+     * v2_validator_totals (the S20 precedent just above), read in O(1)
+     * instead of a SUM over the whole validators table — which keeps every
+     * validator ever staked (F-62) — each time the check runs. Below S21 the
+     * SUM is the unchanged statement; the two answers are equal by the
+     * triggers' construction (the open-time re-seed rebuilds them from the
+     * rows), and the check decides no proposal, root or vote, so the rung
+     * choice is not generation-gated. */
+    uint32_t sver = 0;
+    if (nodus_witness_db_schema_version(w, &sver) != 0) return -1;
+    if (sver >= NODUS_V2_SCHEMA_VERSION_S21) {
+        if (total_row_read(w,
+                "SELECT self_stake_total, typeof(self_stake_total) FROM "
+                "v2_validator_totals WHERE id = 1", NULL, 0, &bonds) != 0)
+            return -1;
+        if (total_row_read(w,
+                "SELECT delegated_total, typeof(delegated_total) FROM "
+                "v2_validator_totals WHERE id = 1", NULL, 0, &delegated) != 0)
+            return -1;
+    } else {
+        if (sum_q(w, "SELECT COALESCE(SUM(self_stake),0) FROM validators",
+                  &bonds) != 0) return -1;
+        if (sum_q(w, "SELECT COALESCE(SUM(total_delegated),0) FROM validators",
+                  &delegated) != 0) return -1;
+    }
     if (sum_q(w, "SELECT COALESCE(SUM(amount),0) FROM v2_reward_accrual",
               &accrued) != 0) return -1;
     if (nodus_witness_treasury_total(w, &treasury) != 0) return -1;

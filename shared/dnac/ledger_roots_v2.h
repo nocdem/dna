@@ -1236,6 +1236,51 @@ int dna_v2_system_root_v7(const uint8_t validator_root[64],
                           const uint8_t stmem_root[64],
                           uint8_t out[DNA_V2_ROOT_LEN]);
 
+/** HF-10 system_state_root v8 = SHA3-512("NDS.SYS.v8" ‖ fourteen legs) —
+ *  14 × 64 bytes after the tag (plan docs/plans/approved/2026-12-04-hf10.md
+ *  §7.3, P-5 approved 2026-12-04: "legs 1-2 become L9 / L10 roots (same
+ *  positions as system_legs_v4); the chain-config position takes the L13
+ *  root; L11 and L12 are appended after SYS v7's last"). The legs, in
+ *  order: validator_root (trie L9), delegation_root (L10),
+ *  chain_config_root (L13), validator_set_root (L7), domain_registry_root,
+ *  manifest_root, attendance_root (L8), treasury_root, storage_root
+ *  ("NDS.STOR.v3"), bcopy_root, vstat, stmem_root — the twelve legs of
+ *  "NDS.SYS.v7" in v7 order — then slash_record_root (L11) and
+ *  committed_evidence_root (L12). A NEW function: dna_v2_system_root_v7 is
+ *  unchanged. Each leg is an opaque 64-byte input. Tag collision scan
+ *  (P-10, HF-10 WP1, `git grep -nF` at aac567f48): "NDS.SYS.v8" 0 lines in
+ *  the tracked tree; docs/plans: the two HF-10 plan files only. SELF-
+ *  CONSISTENT, not externally referenced; the independent oracle (T-4) is
+ *  HF-10 WP7's, author != the C author. @return 0 / -1. */
+int dna_v2_system_root_v8(const uint8_t validator_root[64],
+                          const uint8_t delegation_root[64],
+                          const uint8_t chain_config_root[64],
+                          const uint8_t validator_set_root[64],
+                          const uint8_t domain_registry_root[64],
+                          const uint8_t manifest_root[64],
+                          const uint8_t attendance_root[64],
+                          const uint8_t treasury_root[64],
+                          const uint8_t storage_root[64],
+                          const uint8_t bcopy_root[64],
+                          const uint8_t vstat[64],
+                          const uint8_t stmem_root[64],
+                          const uint8_t slash_record_root[64],
+                          const uint8_t committed_evidence_root[64],
+                          uint8_t out[DNA_V2_ROOT_LEN]);
+
+/** HF-10 committed-evidence leaf (trie leg L12, plan §5.5, §7.2, P-14
+ *  approved) = SHA3-512("NDS.EVCOMMIT.v1" zero-padded to 16 ‖ hash[64] ‖
+ *  evidence_height(8 BE)) — an 88-byte preimage; `evidence_height` is the
+ *  evidence's OWN height, not the committing block's. This is the INNER
+ *  hash D; the trie value is SHA3-512(0x00 ‖ D) (the D21 outer form,
+ *  applied by nodus_witness_v2_trie.c as for the utxo leg). Tag collision
+ *  scan (P-10, `git grep -nF` at aac567f48): "NDS.EVCOMMIT.v1" 0 lines in
+ *  the tracked tree; docs/plans: the two HF-10 plan files only.
+ *  @return 0 / -1. */
+int dna_v2_evcommit_leaf_hash(const uint8_t hash[DNA_V2_ROOT_LEN],
+                              uint64_t evidence_height,
+                              uint8_t out[DNA_V2_ROOT_LEN]);
+
 /** S5 segment leaf v2 = SHA3-512("NDS.STSGLEAF.v2" ‖ k(8 BE) ‖
  *  root[64] ‖ published_height(8 BE)) — 96-byte preimage. k and
  *  published_height each 1..2^63−1. dna_v2_segment_leaf_hash (v1) is
