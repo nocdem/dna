@@ -86,8 +86,10 @@ export function parseBlockscout(native, tokens, address) {
   const listed = new Map(CHAINS.ethereum.tokens.map(t => [t.address.toLowerCase(), t]));
   const list = data => Array.isArray(data?.items) ? data.items.slice(0, 200) : [];
   for (const tx of list(native)) {
-    const hash = tx?.hash, time = isoMillis(tx?.timestamp), from = partyHash(tx?.from), to = partyHash(tx?.to);
-    if (typeof hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(hash) || time === null || !/^0x[0-9a-f]{40}$/.test(from) || !(to === '' || /^0x[0-9a-f]{40}$/.test(to)) ||
+    const hash = tx?.hash, time = isoMillis(tx?.timestamp), from = partyHash(tx?.from);
+    // Only an explicit `to: null` (contract creation) gives an empty peer; a missing or malformed `to` drops the row.
+    const to = tx?.to === null ? '' : partyHash(tx?.to);
+    if (typeof hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(hash) || time === null || !/^0x[0-9a-f]{40}$/.test(from) || !(tx?.to === null || /^0x[0-9a-f]{40}$/.test(to)) ||
         typeof tx.value !== 'string' || !DIGITS.test(tx.value) || (from !== self && to !== self)) continue;
     if (tx.value === '0') continue;             // a contract call (a token send is listed by token-transfers)
     out.push(row('ethereum', hash.toLowerCase(), time, direction(from, to, self), 'ETH', BigInt(tx.value), 18, from === self ? to : from, tx.status === 'error'));

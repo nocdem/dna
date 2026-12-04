@@ -52,6 +52,10 @@ test('ethereum (Blockscout v2): native and listed-token transfers of this addres
   assert.deepEqual(parseBlockscout({ result: [{ hash: h(1) }] }, { items: 'x' }, ME), [], 'the v1 shape and a malformed list give no rows');
   const many = { items: Array.from({ length: 300 }, (_, i) => ({ hash: h(100 + i), timestamp: iso(i), from: party(OTHER), to: party(me), value: '1', status: 'ok' })) };
   assert.equal(parseBlockscout(many, { items: [] }, ME).length, HISTORY_LIMIT, 'at most 200 items are considered, 50 rows kept');
+  // Only an explicit `to: null` is a contract creation; a missing, empty or malformed recipient drops the row
+  // (Sol verifier 2026-12-04, claim V2: these were accepted as an empty peer).
+  for (const to of [undefined, {}, { hash: '' }, { hash: '0x1234' }, 'x'])
+    assert.deepEqual(parseBlockscout({ items: [{ hash: h(20), timestamp: iso(1), from: party(me), to, value: '7', status: 'ok' }] }, { items: [] }, ME), [], `to ${JSON.stringify(to)}`);
 });
 
 test('tron: TRX TransferContract and listed TRC20 only', () => {
