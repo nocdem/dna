@@ -1,0 +1,728 @@
+/**
+ * Nodus — HF-10 WP2: the evidence pool and verification (shared/dnac/
+ * cmt_evpool.c), against an in-memory chain and an in-memory pending store.
+ *
+ * ── WHAT IT PROVES ─────────────────────────────────────────────────────
+ *  1. Duplicate vote: the ordered verdict of plan 5.1 — height >= b is
+ *     NOTYET (REJECT for a block); expiry is judged from N and the heights
+ *     alone, BEFORE any header lookup (a node whose store answers nothing
+ *     still says REJECT, not FAULT, for an expired item); a stored header
+ *     or set that cannot be read is FAULT; a bad time, bad power, a voter
+ *     outside the set and a bad signature are REJECT; the pending shortcut
+ *     skips ONLY the signature check.
+ *  2. Light-client attack: lunatic, equivocation and amnesia items verify
+ *     against the stored chain; a wrong byzantine list, order, total power
+ *     or evidence time is REJECT; a commit short of two thirds is REJECT;
+ *     an item at common height b-1, or with conflicting height >= b-1, is
+ *     NOTYET.
+ *  3. CheckEvidence: inert (below generation 7) it accepts any
+ *     duplicate-vote list and refuses branch 2; active, the committed set
+ *     refuses an item whether or not it is pending, a repeated hash inside
+ *     a block is REJECT, and a node with an empty pending store reaches
+ *     the same verdict as one holding the item.
+ *  4. The proposer filter: expired and committed candidates are skipped
+ *     and dropped, the item cap applies to the candidates that pass.
+ *  5. Update turns a buffered conflicting-vote pair into pending
+ *     duplicate-vote evidence with the stored block time, removes the
+ *     block's evidence and prunes the expired.
+ *  6. Intake: valid -> OK and pending; not yet judgeable, a read failure
+ *     -> DEFER (nobody blamed); expired or malformed -> INVALID.
+ *
+ * FLAGS / ENVIRONMENT: none. LEAVES BEHIND: heap only.
+ * HOW IT CAN LIE: the chain is a fixture of fixed-pattern headers; the
+ * mock store answers what the test tells it to. Whether the node's real
+ * loaders (nodus_witness_cmt_host.c) return the same bytes is not
+ * exercised here. Signatures are randomized; no byte of one is asserted.
+ *
+ * @file test_cmt_evpool.c
+ */
+
+#include "dnac/cmt_evpool.h"
+
+#include "test_cmt_lca_fixture.h"
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+        return 1; \
+    } \
+} while (0)
+
+static int g_checks = 0;
+#define OK() do { g_checks++; } while (0)
+
+#define CHAIN_LEN 20
+#define T0 1700000000
+#define MAXENT 64
+
+typedef struct {
+    int64_t  h;
+    uint8_t  hash[CMT_TMHASH_SIZE];
+    uint8_t *bytes;
+    size_t   len;
+} ent_t;
+
+typedef struct {
+    tl_block_t *chain;            /* chain[h-1] is height h               */
+    int64_t     tip;
+    bool        active;
+    int64_t     n_age;
+    bool        fail_load;        /* every load is a read failure          */
+    int64_t     missing;          /* this height is not in the store       */
+    int         loads;            /* how many loads were asked             */
+    uint8_t     committed[8][CMT_TMHASH_SIZE];
+    size_t      n_committed;
+    ent_t       ent[MAXENT];
+    size_t      n_ent;
+} mock_t;
+
+static int m_active(void *c, bool *a) { *a = ((mock_t *)c)->active; return CMT_OK; }
+static int m_age(void *c, int64_t *n) { *n = ((mock_t *)c)->n_age; return CMT_OK; }
+static int m_tip(void *c, int64_t *h) { *h = ((mock_t *)c)->tip; return CMT_OK; }
+static int m_committed(void *c, const uint8_t hash[CMT_TMHASH_SIZE], bool *f)
+{
+    mock_t *m = (mock_t *)c;
+    size_t  i;
+
+    *f = false;
+    for (i = 0; i < m->n_committed; i++) {
+        if (memcmp(m->committed[i], hash, CMT_TMHASH_SIZE) == 0) {
+            *f = true;
+        }
+    }
+    return CMT_OK;
+}
+
+static int m_load(void *c, int64_t h, unsigned want, cmt_light_block_buf_t *out,
+                  unsigned *have)
+{
+    mock_t     *m = (mock_t *)c;
+    tl_block_t *b;
+
+    m->loads++;
+    *have = 0;
+    if (m->fail_load) {
+        return CMT_FAULT;
+    }
+    if (h < 1 || h > CHAIN_LEN || h == m->missing) {
+        return CMT_OK;
+    }
+    b = &m->chain[h - 1];
+    if (want & CMT_EVPOOL_LOAD_HEADER) {
+        out->header = b->header;
+        *have |= CMT_EVPOOL_LOAD_HEADER;
+    }
+    /* the canonical commit of h exists only once block h+1 is saved */
+    if ((want & CMT_EVPOOL_LOAD_COMMIT) && h < m->tip) {
+        out->commit = b->commit.c;
+        memcpy(out->sigs, b->commit.sigs,
+               b->commit.c.signatures_len * sizeof(cmt_commit_sig_t));
+        out->commit.signatures     = out->sigs;
+        out->commit.signatures_cap = CMT_VALSET_MAX;
+        *have |= CMT_EVPOOL_LOAD_COMMIT;
+    }
+    if (want & CMT_EVPOOL_LOAD_VALSET) {
+        if (cmt_validator_set_copy(&b->vals.vs, &out->validator_set) != CMT_OK) {
+            return CMT_FAULT;
+        }
+        *have |= CMT_EVPOOL_LOAD_VALSET;
+    }
+    return CMT_OK;
+}
+
+static int ent_cmp(int64_t h1, const uint8_t *a, int64_t h2, const uint8_t *b)
+{
+    if (h1 != h2) {
+        return h1 < h2 ? -1 : 1;
+    }
+    return memcmp(a, b, CMT_TMHASH_SIZE);
+}
+
+static int s_has(void *c, int64_t h, const uint8_t hash[CMT_TMHASH_SIZE], bool *f)
+{
+    mock_t *m = (mock_t *)c;
+    size_t  i;
+
+    *f = false;
+    for (i = 0; i < m->n_ent; i++) {
+        if (ent_cmp(m->ent[i].h, m->ent[i].hash, h, hash) == 0) {
+            *f = true;
+        }
+    }
+    return CMT_OK;
+}
+
+static int s_put(void *c, int64_t h, const uint8_t hash[CMT_TMHASH_SIZE],
+                 const uint8_t *bytes, size_t len)
+{
+    mock_t *m = (mock_t *)c;
+    size_t  i, at;
+    bool    f;
+
+    s_has(c, h, hash, &f);
+    if (f) {
+        return CMT_OK;
+    }
+    if (m->n_ent >= MAXENT) {
+        return CMT_FAULT;
+    }
+    for (at = 0; at < m->n_ent &&
+                 ent_cmp(m->ent[at].h, m->ent[at].hash, h, hash) < 0; at++) {
+    }
+    for (i = m->n_ent; i > at; i--) {
+        m->ent[i] = m->ent[i - 1];
+    }
+    m->ent[at].h = h;
+    memcpy(m->ent[at].hash, hash, CMT_TMHASH_SIZE);
+    m->ent[at].bytes = (uint8_t *)malloc(len ? len : 1);
+    memcpy(m->ent[at].bytes, bytes, len);
+    m->ent[at].len = len;
+    m->n_ent++;
+    return CMT_OK;
+}
+
+static int s_del(void *c, int64_t h, const uint8_t hash[CMT_TMHASH_SIZE])
+{
+    mock_t *m = (mock_t *)c;
+    size_t  i;
+
+    for (i = 0; i < m->n_ent; i++) {
+        if (ent_cmp(m->ent[i].h, m->ent[i].hash, h, hash) == 0) {
+            free(m->ent[i].bytes);
+            for (; i + 1 < m->n_ent; i++) {
+                m->ent[i] = m->ent[i + 1];
+            }
+            m->n_ent--;
+            return CMT_OK;
+        }
+    }
+    return CMT_OK;
+}
+
+static int s_next(void *c, bool have_cursor, int64_t ch, const uint8_t chash[CMT_TMHASH_SIZE],
+                  int64_t *h, uint8_t hash[CMT_TMHASH_SIZE], uint8_t *buf, size_t cap,
+                  size_t *len, bool *found)
+{
+    mock_t *m = (mock_t *)c;
+    size_t  i;
+
+    *found = false;
+    for (i = 0; i < m->n_ent; i++) {
+        if (have_cursor &&
+            ent_cmp(m->ent[i].h, m->ent[i].hash, ch, chash) <= 0) {
+            continue;
+        }
+        *found = true;
+        *h = m->ent[i].h;
+        memcpy(hash, m->ent[i].hash, CMT_TMHASH_SIZE);
+        *len = m->ent[i].len;
+        if (m->ent[i].len > cap || buf == NULL) {
+            return CMT_REJECT;
+        }
+        memcpy(buf, m->ent[i].bytes, m->ent[i].len);
+        return CMT_OK;
+    }
+    return CMT_OK;
+}
+
+static void mock_clear_store(mock_t *m)
+{
+    size_t i;
+
+    for (i = 0; i < m->n_ent; i++) {
+        free(m->ent[i].bytes);
+    }
+    m->n_ent = 0;
+}
+
+static int pool_init(cmt_evpool_t *p, mock_t *m)
+{
+    cmt_evpool_env_t   env;
+    cmt_evpool_store_t st;
+
+    memset(&env, 0, sizeof(env));
+    env.ctx = m; env.active = m_active; env.max_age_blocks = m_age;
+    env.tip_height = m_tip; env.committed_has = m_committed; env.load = m_load;
+    memset(&st, 0, sizeof(st));
+    st.ctx = m; st.has = s_has; st.put = s_put; st.del = s_del; st.next = s_next;
+    return cmt_evpool_init(p, &env, &st, (const uint8_t *)"test", 4);
+}
+
+/* ══ fixtures ═════════════════════════════════════════════════════════ */
+
+static int mk_vote(cmt_vote_t *v, int key, int64_t h, int32_t round,
+                   uint8_t hash_seed, int64_t ts)
+{
+    uint8_t sb[CMT_VOTE_SIGN_BYTES_MAX];
+    size_t  n, sl;
+
+    cmt_pb_vote_init(v);
+    v->type   = (int32_t)CMT_PB_MSG_TYPE_PRECOMMIT;
+    v->height = h;
+    v->round  = round;
+    cmt_pb_block_id_init(&v->block_id);
+    tl_pat(v->block_id.hash, 64, hash_seed);
+    v->block_id.hash_len = 64u;
+    v->block_id.part_set_header.total = 7u;
+    tl_pat(v->block_id.part_set_header.hash, 64, 0x55);
+    v->block_id.part_set_header.hash_len = 64u;
+    v->timestamp.seconds = ts;
+    memcpy(v->validator_address, tl_addr[key], CMT_ADDRESS_SIZE);
+    v->validator_address_len = CMT_ADDRESS_SIZE;
+    v->validator_index       = 0;
+    if (cmt_vote_sign_bytes((const uint8_t *)"test", 4, v, sb, sizeof(sb), &n)
+        != CMT_OK || qgp_dsa87_sign(v->signature, &sl, sb, n, tl_sk[key]) != 0) {
+        return 1;
+    }
+    v->signature_len = sl;
+    return 0;
+}
+
+/* A duplicate vote of `key` at height h, round r (round varies the hash). */
+static int mk_dve(mock_t *m, cmt_pb_evidence_t *ev, int key, int64_t h,
+                  int32_t round, bool break_sig_b)
+{
+    cmt_vote_t                    a, b;
+    cmt_duplicate_vote_evidence_t d;
+    cmt_time_t                    t;
+
+    if (mk_vote(&a, key, h, round, 0x10, T0) != 0 ||
+        mk_vote(&b, key, h, round, 0x90, T0) != 0) {
+        return 1;
+    }
+    t.seconds = T0 + h;
+    t.nanos   = 0;
+    if (cmt_new_duplicate_vote_evidence(&a, &b, t, &m->chain[h - 1].vals.vs,
+                                        &d) != CMT_OK) {
+        return 1;
+    }
+    if (break_sig_b) {
+        d.vote_b.signature[3] ^= 0x5a;
+    }
+    return cmt_evidence_to_proto(&d, ev) == CMT_OK ? 0 : 1;
+}
+
+static void hash_of(const cmt_pb_evidence_t *ev, uint8_t out[CMT_TMHASH_SIZE])
+{
+    (void)cmt_evidence_item_hash(ev, out);
+}
+
+/* ══ 1. duplicate vote ═════════════════════════════════════════════════ */
+
+static int t_dve(mock_t *m)
+{
+    cmt_evpool_t      p;
+    cmt_pb_evidence_t ev, bad;
+    int               v;
+
+    CHECK(pool_init(&p, m) == 0, "init");
+    m->active = true; m->n_age = 5; m->tip = CHAIN_LEN;
+    CHECK(mk_dve(m, &ev, 2, 10, 0, false) == 0, "dve");
+
+    CHECK(cmt_evpool_judge(&p, 15, &ev, false, &v) == CMT_OK && v == CMT_EVV_OK,
+          "valid at age 4");
+    CHECK(cmt_evpool_judge(&p, 16, &ev, false, &v) == CMT_OK && v == CMT_EVV_OK,
+          "valid at age N = 5");
+    CHECK(cmt_evpool_judge(&p, 17, &ev, false, &v) == CMT_OK && v == CMT_EVV_REJECT,
+          "expired at age N + 1");
+    CHECK(cmt_evpool_judge(&p, 10, &ev, false, &v) == CMT_OK && v == CMT_EVV_NOTYET,
+          "height == b: nobody can hold it");
+    CHECK(cmt_evpool_judge(&p, 11, &ev, false, &v) == CMT_OK && v == CMT_EVV_OK,
+          "height b-1 is judgeable for a duplicate vote");
+    OK();
+
+    /* expiry is judged BEFORE any lookup: a dead store still says REJECT */
+    m->fail_load = true;
+    m->loads = 0;
+    CHECK(cmt_evpool_judge(&p, 17, &ev, false, &v) == CMT_OK && v == CMT_EVV_REJECT &&
+          m->loads == 0, "expired: REJECT with no load at all");
+    CHECK(cmt_evpool_judge(&p, 15, &ev, false, &v) == CMT_OK && v == CMT_EVV_FAULT,
+          "a read failure on a height every node holds is FAULT");
+    m->fail_load = false;
+    m->missing = 10;
+    CHECK(cmt_evpool_judge(&p, 15, &ev, false, &v) == CMT_OK && v == CMT_EVV_FAULT,
+          "a missing header inside the window is FAULT (broken invariant)");
+    m->missing = 0;
+    OK();
+
+    /* state checks */
+    bad = ev;
+    bad.duplicate_vote_evidence.timestamp.seconds += 1;
+    CHECK(cmt_evpool_judge(&p, 15, &bad, false, &v) == CMT_OK && v == CMT_EVV_REJECT,
+          "time differs from the stored header");
+    bad = ev;
+    bad.duplicate_vote_evidence.validator_power = 2;
+    CHECK(cmt_evpool_judge(&p, 15, &bad, false, &v) == CMT_OK && v == CMT_EVV_REJECT,
+          "power differs from the set");
+    bad = ev;
+    bad.duplicate_vote_evidence.total_voting_power = 6;
+    CHECK(cmt_evpool_judge(&p, 15, &bad, false, &v) == CMT_OK && v == CMT_EVV_REJECT,
+          "total power differs from the set");
+    CHECK(mk_dve(m, &bad, 6, 10, 0, false) == 1,
+          "(a voter outside the set cannot even be built by the constructor)");
+    OK();
+
+    /* signatures: full checks refuse a broken one; the pending shortcut
+     * skips ONLY that */
+    CHECK(mk_dve(m, &bad, 2, 10, 1, true) == 0, "dve with a broken signature");
+    CHECK(cmt_evpool_judge(&p, 15, &bad, false, &v) == CMT_OK && v == CMT_EVV_REJECT,
+          "broken signature: REJECT");
+    CHECK(cmt_evpool_judge(&p, 15, &bad, true, &v) == CMT_OK && v == CMT_EVV_OK,
+          "pending shortcut skips the signature re-verification");
+    bad.duplicate_vote_evidence.timestamp.seconds += 1;
+    CHECK(cmt_evpool_judge(&p, 15, &bad, true, &v) == CMT_OK && v == CMT_EVV_REJECT,
+          "but not the time check");
+    OK();
+    cmt_evpool_free(&p);
+    return 0;
+}
+
+/* ══ 2. light-client attack ═══════════════════════════════════════════ */
+
+/* Byzantine list = the conflicting set's members in set order (all power 1:
+ * address ascending, the reference's sort). */
+static int mk_lca(mock_t *m, cmt_pb_evidence_t *ev, uint8_t **raw,
+                  const tl_block_t *conf, int64_t common, size_t nbyz,
+                  int64_t total, int64_t ts)
+{
+    cmt_lca_evidence_t l;
+    int                idx[TL_NKEYS];
+    size_t             i, len;
+
+    (void)m;
+    for (i = 0; i < nbyz; i++) {
+        idx[i] = tl_key_of_address(conf->vals.vs.validators[i].address,
+                                   conf->vals.vs.validators[i].address_len);
+        if (idx[i] < 0) {
+            return 1;
+        }
+    }
+    if (tl_lca(&l, conf, common, idx, nbyz, 1, total, ts) != 0 ||
+        cmt_lca_bytes(&l, raw, &len) != CMT_OK) {
+        return 1;
+    }
+    cmt_lca_release(&l);
+    tl_wrap(ev, *raw, len);
+    return 0;
+}
+
+static int t_lca(mock_t *m)
+{
+    static tl_block_t lun, eqv, amn, weak;
+    cmt_evpool_t      p;
+    cmt_pb_evidence_t ev;
+    uint8_t          *raw = NULL;
+    int               v;
+    int64_t           hc;
+
+    CHECK(pool_init(&p, m) == 0, "init");
+    m->active = true; m->n_age = 50; m->tip = CHAIN_LEN;
+
+    /* lunatic: conflicting height 8 with a different app hash; the common
+     * height 6 differs, so the trusting check runs against the set at 6 */
+    CHECK(tl_block(&lun, "test", 8, 0, 0, 5, 1, 5, T0 + 8, 0x10, 0x99) == 0, "lun");
+    CHECK(mk_lca(m, &ev, &raw, &lun, 6, 5, 5, T0 + 6) == 0, "lca");
+    CHECK(cmt_evpool_judge(&p, 12, &ev, false, &v) == CMT_OK && v == CMT_EVV_OK,
+          "lunatic attack verifies");
+    CHECK(cmt_evpool_conflicting_height(&ev, &hc) == CMT_OK && hc == 8,
+          "the conflicting height is handed over");
+    CHECK(cmt_evpool_judge(&p, 9, &ev, false, &v) == CMT_OK && v == CMT_EVV_NOTYET,
+          "conflicting height 8 >= b-1 = 8: not yet");
+    CHECK(cmt_evpool_judge(&p, 7, &ev, false, &v) == CMT_OK && v == CMT_EVV_NOTYET,
+          "common height 6 == b-1: not yet");
+    CHECK(cmt_evpool_judge(&p, 6, &ev, false, &v) == CMT_OK && v == CMT_EVV_NOTYET,
+          "height >= b: not yet");
+    OK();
+    free(raw);
+
+    {   /* each field the verification compares */
+        struct { const char *what; size_t nbyz; int64_t total; int64_t ts; } c[] = {
+            { "a byzantine entry missing", 4, 5, T0 + 6 },
+            { "total power wrong", 5, 4, T0 + 6 },
+            { "evidence time wrong", 5, 5, T0 + 7 },
+        };
+        size_t i;
+
+        for (i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+            CHECK(mk_lca(m, &ev, &raw, &lun, 6, c[i].nbyz, c[i].total, c[i].ts) == 0,
+                  "variant");
+            CHECK(cmt_evpool_judge(&p, 12, &ev, false, &v) == CMT_OK &&
+                  v == CMT_EVV_REJECT, c[i].what);
+            free(raw);
+        }
+        OK();
+    }
+
+    /* a commit short of two thirds of the conflicting set */
+    CHECK(tl_block(&weak, "test", 8, 0, 0, 5, 1, 2, T0 + 8, 0x10, 0x99) == 0, "weak");
+    CHECK(mk_lca(m, &ev, &raw, &weak, 6, 2, 5, T0 + 6) == 0, "lca weak");
+    CHECK(cmt_evpool_judge(&p, 12, &ev, false, &v) == CMT_OK && v == CMT_EVV_REJECT,
+          "a commit under 2/3 is REJECT");
+    free(raw);
+    OK();
+
+    /* equivocation: same height 7, derived fields equal, same round */
+    CHECK(tl_block(&eqv, "test", 7, 0, 0, 5, 1, 5, T0 + 7, 0x21, 0x14) == 0, "eqv");
+    CHECK(mk_lca(m, &ev, &raw, &eqv, 7, 5, 5, T0 + 7) == 0, "lca eqv");
+    CHECK(cmt_evpool_judge(&p, 12, &ev, false, &v) == CMT_OK && v == CMT_EVV_OK,
+          "equivocation verifies");
+    free(raw);
+    CHECK(mk_lca(m, &ev, &raw, &eqv, 7, 3, 5, T0 + 7) == 0, "lca eqv short");
+    CHECK(cmt_evpool_judge(&p, 12, &ev, false, &v) == CMT_OK && v == CMT_EVV_REJECT,
+          "equivocation with a list that is not the recomputed one");
+    free(raw);
+    OK();
+
+    /* amnesia: a different commit round names nobody */
+    CHECK(tl_block(&amn, "test", 7, 1, 0, 5, 1, 5, T0 + 7, 0x21, 0x14) == 0, "amn");
+    CHECK(mk_lca(m, &ev, &raw, &amn, 7, 0, 5, T0 + 7) == 0, "lca amn");
+    CHECK(cmt_evpool_judge(&p, 12, &ev, false, &v) == CMT_OK && v == CMT_EVV_OK,
+          "amnesia with an empty list verifies");
+    free(raw);
+    CHECK(mk_lca(m, &ev, &raw, &amn, 7, 2, 5, T0 + 7) == 0, "lca amn named");
+    CHECK(cmt_evpool_judge(&p, 12, &ev, false, &v) == CMT_OK && v == CMT_EVV_REJECT,
+          "amnesia naming validators is REJECT");
+    free(raw);
+    OK();
+
+    /* a malformed body is REJECT */
+    CHECK(mk_lca(m, &ev, &raw, &eqv, 7, 5, 5, T0 + 7) == 0, "lca");
+    ev.light_client_attack_evidence.len -= 3;
+    CHECK(cmt_evpool_judge(&p, 12, &ev, false, &v) == CMT_OK && v == CMT_EVV_REJECT,
+          "malformed branch 2 at generation 7: REJECT");
+    free(raw);
+    OK();
+    cmt_evpool_free(&p);
+    return 0;
+}
+
+/* ══ 3. CheckEvidence ═════════════════════════════════════════════════ */
+
+static int t_check(mock_t *m)
+{
+    static tl_block_t eqv;
+    cmt_evpool_t      p;
+    cmt_pb_evidence_t ev[2], lca;
+    uint8_t          *raw = NULL;
+    uint8_t           h[CMT_TMHASH_SIZE];
+    bool              f;
+
+    CHECK(pool_init(&p, m) == 0, "init");
+    m->tip = CHAIN_LEN; m->n_age = 50;
+    CHECK(mk_dve(m, &ev[0], 2, 10, 0, false) == 0, "dve");
+    CHECK(tl_block(&eqv, "test", 7, 0, 0, 5, 1, 5, T0 + 7, 0x21, 0x14) == 0, "eqv");
+    CHECK(mk_lca(m, &lca, &raw, &eqv, 7, 5, 5, T0 + 7) == 0, "lca");
+
+    /* inert */
+    m->active = false;
+    CHECK(cmt_evpool_check_evidence(&p, 21, ev, 1) == CMT_OK, "inert: DVE list OK");
+    ev[1] = ev[0];
+    ev[1].duplicate_vote_evidence.timestamp.seconds += 9;
+    CHECK(cmt_evpool_check_evidence(&p, 21, ev, 2) == CMT_OK,
+          "inert: an unverified (invalid) DVE list is still OK, as today");
+    CHECK(cmt_evpool_check_evidence(&p, 21, &lca, 1) == CMT_REJECT,
+          "inert: branch 2 is REJECT");
+    CHECK(m->n_ent == 0, "inert adds nothing to the pending store");
+    OK();
+
+    /* active */
+    m->active = true;
+    CHECK(cmt_evpool_check_evidence(&p, 21, ev, 1) == CMT_OK, "valid");
+    hash_of(&ev[0], h);
+    CHECK(s_has(m, 10, h, &f) == CMT_OK && f, "verified evidence became pending");
+    CHECK(cmt_evpool_check_evidence(&p, 21, ev, 1) == CMT_OK,
+          "again, now pending: still OK");
+    ev[1] = ev[0];
+    CHECK(cmt_evpool_check_evidence(&p, 21, ev, 2) == CMT_REJECT,
+          "the same hash twice in a block");
+    CHECK(cmt_evpool_check_evidence(&p, 21, &ev[1], 1) == CMT_OK, "single copy");
+    memcpy(m->committed[m->n_committed++], h, CMT_TMHASH_SIZE);
+    CHECK(cmt_evpool_check_evidence(&p, 21, ev, 1) == CMT_REJECT,
+          "committed (rooted set) is REJECT although it is pending");
+    mock_clear_store(m);
+    CHECK(cmt_evpool_check_evidence(&p, 21, ev, 1) == CMT_REJECT,
+          "and the same on a node with an EMPTY pending store");
+    m->n_committed = 0;
+    CHECK(cmt_evpool_check_evidence(&p, 21, ev, 1) == CMT_OK,
+          "a node without the item pending reaches the same verdict");
+    CHECK(cmt_evpool_check_evidence(&p, 21, &lca, 1) == CMT_OK,
+          "branch 2 at generation 7 is verified and accepted");
+    m->fail_load = true;
+    CHECK(cmt_evpool_check_evidence(&p, 21, &lca, 1) == CMT_FAULT,
+          "an unreadable store is FAULT");
+    m->fail_load = false;
+    ev[1] = ev[0];
+    ev[1].duplicate_vote_evidence.timestamp.seconds += 9;
+    CHECK(cmt_evpool_check_evidence(&p, 21, &ev[1], 1) == CMT_REJECT,
+          "a bad item is REJECT");
+    OK();
+    free(raw);
+    mock_clear_store(m);
+    cmt_evpool_free(&p);
+    return 0;
+}
+
+/* ══ 4. the proposer filter ═══════════════════════════════════════════ */
+
+static int t_filter(mock_t *m)
+{
+    cmt_evpool_t      p;
+    cmt_pb_evidence_t ev, out[8];
+    uint8_t          *buf = (uint8_t *)malloc(1u << 19);
+    cmt_pb_arena_t    ar;
+    uint8_t           h[CMT_TMHASH_SIZE];
+    size_t            n, i, before;
+    int64_t           size;
+    int32_t           r;
+    uint8_t          *tmp = (uint8_t *)malloc(1u << 16);
+
+    CHECK(pool_init(&p, m) == 0 && tmp != NULL, "init");
+    m->active = true; m->tip = CHAIN_LEN; m->n_age = 15;
+    /* 3 expired (height 2), 12 live at height 10; the first live one is
+     * committed. All are put through the pool's own add path. */
+    for (r = 0; r < 3; r++) {
+        size_t len;
+
+        CHECK(mk_dve(m, &ev, 2, 2, r, false) == 0, "old");
+        hash_of(&ev, h);
+        CHECK(cmt_pb_evidence_marshal(&ev, tmp, 1u << 16, &len) == CMT_OK &&
+              s_put(m, 2, h, tmp, len) == CMT_OK, "put old");
+    }
+    for (r = 0; r < 12; r++) {
+        size_t len;
+
+        CHECK(mk_dve(m, &ev, 3, 10, r, false) == 0, "live");
+        hash_of(&ev, h);
+        CHECK(cmt_pb_evidence_marshal(&ev, tmp, 1u << 16, &len) == CMT_OK &&
+              s_put(m, 10, h, tmp, len) == CMT_OK, "put live");
+        if (r == 0) {
+            memcpy(m->committed[m->n_committed++], h, CMT_TMHASH_SIZE);
+        }
+    }
+    before = m->n_ent;
+    CHECK(before == 15, "15 pending");
+    CHECK(buf != NULL, "alloc");
+    ar.buf = buf; ar.cap = (size_t)1 << 19; ar.used = 0;
+    CHECK(cmt_evpool_pending(&p, 21, -1, 8, out, 8, &ar, &n, &size) == CMT_OK,
+          "pending");
+    CHECK(n == 8, "the cap of 8 is filled by candidates that PASS");
+    for (i = 0; i < n; i++) {
+        int64_t he;
+        CHECK(cmt_evidence_item_height(&out[i], &he) == CMT_OK && he == 10,
+              "no expired item is proposed");
+        hash_of(&out[i], h);
+        CHECK(memcmp(h, m->committed[0], CMT_TMHASH_SIZE) != 0,
+              "the committed one is not proposed");
+    }
+    CHECK(m->n_ent < before, "the expired and the committed candidates were dropped");
+    CHECK(size > 0, "list size reported");
+    OK();
+    free(tmp);
+    free(buf);
+    mock_clear_store(m);
+    cmt_evpool_free(&p);
+    return 0;
+}
+
+/* ══ 5. Update and the consensus buffer, 6. intake ════════════════════ */
+
+static int t_update_and_intake(mock_t *m)
+{
+    cmt_evpool_t      p;
+    cmt_pb_evidence_t ev;
+    cmt_vote_t        a, b;
+    cmt_duplicate_vote_evidence_t d;
+    cmt_pb_evidence_t dev;
+    cmt_time_t        t;
+    uint8_t           h[CMT_TMHASH_SIZE];
+    bool              f;
+    int               res;
+
+    CHECK(pool_init(&p, m) == 0, "init");
+    m->active = true; m->tip = CHAIN_LEN; m->n_age = 6;
+    CHECK(mk_vote(&a, 1, 15, 0, 0x10, T0) == 0 && mk_vote(&b, 1, 15, 0, 0x90, T0) == 0,
+          "votes");
+    CHECK(cmt_evpool_report_conflicting_votes(&p, &a, &b) == CMT_OK, "report");
+    CHECK(m->n_ent == 0, "nothing is pending before Update");
+    CHECK(cmt_evpool_update(&p, 16, NULL, 0) == CMT_OK, "update");
+    t.seconds = T0 + 15; t.nanos = 0;
+    CHECK(cmt_new_duplicate_vote_evidence(&a, &b, t, &m->chain[14].vals.vs, &d)
+          == CMT_OK, "reference constructor");
+    CHECK(cmt_dve_hash(&d, h) == CMT_OK && s_has(m, 15, h, &f) == CMT_OK && f,
+          "the pair became pending evidence with the STORED block time");
+    CHECK(cmt_evidence_to_proto(&d, &dev) == CMT_OK, "wrap");
+    CHECK(cmt_evpool_update(&p, 17, &dev, 1) == CMT_OK, "update with the block's evidence");
+    CHECK(s_has(m, 15, h, &f) == CMT_OK && !f, "the block's evidence left the pending store");
+    OK();
+
+    /* prune: height 15 is expired at tip 22 (age 7 > N = 6) */
+    CHECK(mk_dve(m, &ev, 1, 15, 3, false) == 0, "dve");
+    hash_of(&ev, h);
+    {
+        uint8_t *tmp = (uint8_t *)malloc(1u << 16);
+        size_t   len;
+        CHECK(tmp && cmt_pb_evidence_marshal(&ev, tmp, 1u << 16, &len) == CMT_OK &&
+              s_put(m, 15, h, tmp, len) == CMT_OK, "put");
+        free(tmp);
+    }
+    CHECK(cmt_evpool_update(&p, 21, NULL, 0) == CMT_OK && s_has(m, 15, h, &f) == CMT_OK && f,
+          "age 6: kept");
+    CHECK(cmt_evpool_update(&p, 22, NULL, 0) == CMT_OK && s_has(m, 15, h, &f) == CMT_OK && !f,
+          "age 7: pruned");
+    OK();
+
+    /* intake */
+    mock_clear_store(m);
+    CHECK(cmt_evpool_add_evidence(&p, &ev, &res) == CMT_OK && res == CMT_EVPOOL_ADD_OK &&
+          s_has(m, 15, h, &f) == CMT_OK && f, "valid: OK and pending");
+    mock_clear_store(m);
+    m->tip = 14;
+    CHECK(cmt_evpool_add_evidence(&p, &ev, &res) == CMT_OK && res == CMT_EVPOOL_ADD_DEFER,
+          "height not below the next block: DEFER, nobody blamed");
+    m->tip = CHAIN_LEN; m->n_age = 2;
+    CHECK(cmt_evpool_add_evidence(&p, &ev, &res) == CMT_OK && res == CMT_EVPOOL_ADD_INVALID,
+          "expired: INVALID");
+    m->n_age = 50; m->fail_load = true;
+    CHECK(cmt_evpool_add_evidence(&p, &ev, &res) == CMT_OK && res == CMT_EVPOOL_ADD_DEFER,
+          "a local read failure: DEFER, never a fault");
+    m->fail_load = false;
+    ev.duplicate_vote_evidence.timestamp.seconds += 1;
+    CHECK(cmt_evpool_add_evidence(&p, &ev, &res) == CMT_OK && res == CMT_EVPOOL_ADD_INVALID,
+          "a bad item: INVALID");
+    m->active = false;
+    CHECK(cmt_evpool_add_evidence(&p, &ev, &res) == CMT_OK && res == CMT_EVPOOL_ADD_OK &&
+          m->n_ent == 0, "inert: ignored");
+    OK();
+    mock_clear_store(m);
+    cmt_evpool_free(&p);
+    return 0;
+}
+
+int main(void)
+{
+    static mock_t m;
+    int           h;
+
+    if (tl_init() != 0) {
+        return 1;
+    }
+    m.chain = (tl_block_t *)calloc(CHAIN_LEN, sizeof(tl_block_t));
+    if (m.chain == NULL) {
+        return 1;
+    }
+    for (h = 1; h <= CHAIN_LEN; h++) {
+        if (tl_block(&m.chain[h - 1], "test", h, 0, 0, 5, 1, 5, T0 + h, 0x10, 0x14)
+            != 0) {
+            return 1;
+        }
+    }
+    if (t_dve(&m) != 0) return 1;
+    if (t_lca(&m) != 0) return 1;
+    if (t_check(&m) != 0) return 1;
+    if (t_filter(&m) != 0) return 1;
+    if (t_update_and_intake(&m) != 0) return 1;
+    free(m.chain);
+    tl_free();
+    printf("test_cmt_evpool: %d checks OK\n", g_checks);
+    return 0;
+}

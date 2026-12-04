@@ -2285,6 +2285,12 @@ add_executable(test_cmt_evidence tests/test_cmt_evidence.c)
 target_link_libraries(test_cmt_evidence nodus dsa nodus crypto)
 add_test(NAME test_cmt_evidence COMMAND test_cmt_evidence)
 
+# HF-10 WP2 — the evidence pool and verification against an in-memory chain
+# and pending store. Default build, no environment, `ctest -j` safe.
+add_executable(test_cmt_evpool tests/test_cmt_evpool.c)
+target_link_libraries(test_cmt_evpool nodus dsa nodus crypto)
+add_test(NAME test_cmt_evpool COMMAND test_cmt_evpool)
+
 add_executable(test_cmt_state tests/test_cmt_state.c)
 target_link_libraries(test_cmt_state nodus dsa nodus crypto)
 add_test(NAME test_cmt_state COMMAND test_cmt_state)
