@@ -380,21 +380,30 @@ typedef struct {
 /**
  * evidence.proto:11-16 — `Evidence`, the oneof wrapper.
  *
- * ONLY branch 1 (DuplicateVoteEvidence) is in scope. Branch 2
- * (LightClientAttackEvidence) belongs to the light client, which this
- * chain does not have and which the port map places out of scope (REV 3
- * "Kapsam kuralı"); the decoder REFUSES it rather than skipping it,
- * because silently dropping an evidence branch would let two nodes that
- * disagree about scope hash the same list differently.
+ * Branch 1 (DuplicateVoteEvidence) is decoded into its fields. Branch 2
+ * (LightClientAttackEvidence, HF-10) is kept as the RAW bytes of the
+ * message body, copied into the decode arena exactly like a vote
+ * extension: its payload is a whole light block (up to CMT_VALSET_MAX
+ * signatures and keys), which must not sit by value in a struct that
+ * callers allocate per evidence slot. The fields of the body are parsed
+ * by `cmt_lca_decode` (cmt_evidence.h). A wire item sets ONE branch: the
+ * reference's oneof, so a later branch replaces an earlier one.
+ *
+ * Whether branch 2 is acceptable in a block at a given height is not a
+ * wire question. The decoder stops refusing it (HF-10 §4.4); the
+ * evidence pool refuses it below the activation generation
+ * (nodus_witness_cmt_host.c).
  *
  * Note that this wrapper is used for the EvidenceList on the block wire,
  * NOT for hashing: `DuplicateVoteEvidence.Bytes()` (evidence.go:95-101)
- * and `EvidenceList.Hash()` (:453-464) both marshal the BARE
- * DuplicateVoteEvidence. Two different byte strings; do not confuse them.
+ * and `EvidenceList.Hash()` (:453-464) both marshal the BARE evidence
+ * message. Two different byte strings; do not confuse them.
  */
 typedef struct {
     bool                             has_duplicate_vote_evidence;
     cmt_pb_duplicate_vote_evidence_t duplicate_vote_evidence;
+    bool                             has_light_client_attack_evidence;
+    cmt_pb_bytes_t                   light_client_attack_evidence; /* raw body, arena */
 } cmt_pb_evidence_t;
 
 /**
