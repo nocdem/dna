@@ -576,7 +576,11 @@ static int g7_validator_item(const nodus_v2_validator_row_t *row,
 
 /* L10 value of one v2 delegation row. Key = delegator_hash ‖
  * validator_hash (the PRIMARY KEY column order, = the leaf body's first two
- * fields): 128 bytes. */
+ * fields): 128 bytes. NOTE: the build reads the rows through
+ * nodus_delegation_v2_scan, which orders by (validator_hash,
+ * delegator_hash) — the Merkle leaf order — not by this key's order; the
+ * trie root and the full-rebuild root do not depend on insertion order
+ * (evm_trie_full_root: "any order"), so the one-time build is unaffected. */
 static int g7_delegation_item(const nodus_v2_delegation_row_t *row,
                               v2t_item_t *it) {
     uint8_t body[NODUS_V2_DELEGATION_LEAF_BODY_LEN];
@@ -680,8 +684,16 @@ static int rd_evcommit(sqlite3_stmt *st, v2t_item_t *it) {
  * same 33-byte record, param_id u8 ‖ new_value ‖ effective_block ‖
  * commit_block ‖ proposal_nonce (all BE8) — SHA3-512(0x00 ‖ record)
  * (nodus_witness_chain_config.c cc_leaf_hash, :571-584). Row checks (the
- * loader has none beyond the casts): every column an INTEGER, param_id one
- * byte, the three heights / nonce non-negative. */
+ * loader has none beyond the casts; these are the bounds the WRITERS already
+ * guarantee, so an honest chain never trips them): every column an INTEGER;
+ * param_id one byte (the vote rules refuse every id outside the known set,
+ * 1..CC_PARAM_MAX_ID and the economic band 200..202 written at genesis,
+ * nodus_witness_chain_config.c default arm / nodus_chain_config.h:99-107; the
+ * loader's own cast is (uint8_t)); the
+ * effective block, the commit block and the proposal nonce non-negative
+ * (the int64 bound of docs/plans/decisions/2026-09-30-chain-config-int64-
+ * bounds.md, nodus_witness_chain_config.c:1008-1011; commit_block is a block
+ * height). new_value is cast exactly as the loader casts it. */
 static int rd_chaincfg(sqlite3_stmt *st, v2t_item_t *it) {
     for (int c = 0; c < 5; c++) {
         const char *t = (const char *)sqlite3_column_text(st, 5 + c);
@@ -1582,9 +1594,12 @@ int nodus_witness_v2_trie_g7_edge(nodus_witness_t *w) {
                       "not a readable 0");
         return -1;
     }
-    if (nodus_witness_db_s21_shape_ok(w) != 1) {
-        QGP_LOG_ERROR(LOG_TAG, "%s", "g7 edge: the S21 tables or the 18 "
-                      "dirty-capture triggers are missing, altered or "
+    /* all 42 dirty-capture triggers (24 of S20 + 18 of S21; plan §4.2 step
+     * 5) and the tables / indexes they need */
+    if (nodus_witness_db_s20_trie_shape_ok(w) != 1 ||
+        nodus_witness_db_s21_shape_ok(w) != 1) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "g7 edge: the S20 / S21 tables or the "
+                      "42 dirty-capture triggers are missing, altered or "
                       "unreadable");
         return -1;
     }

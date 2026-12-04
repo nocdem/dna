@@ -1064,12 +1064,16 @@ int nodus_witness_db_migrate_v2s19_ex(nodus_witness_t *w,
  * corruption (the invariant answers -1). No generation gates them: the
  * supply check decides no proposal, root or vote.
  *
- * REACHABILITY: S20 is THE LIVE RUNG. Every builder migrates to it and an
- * S16..S19 version-3 chain database is migrated in place at OPEN
- * (nodus_witness.c). Every gate that accepted 19 also accepts 20. The
- * previous binary does not accept version 20 (its gates take 16..19 and
- * its ladder fails closed above 19), so a rollback needs the pre-S20 copy
- * of the data directory. Version 21+ fails closed. */
+ * REACHABILITY: S20 was THE LIVE RUNG until HF-10 (S21 below). Every builder
+ * migrates to it and an S16..S19 version-3 chain database was migrated in
+ * place at OPEN (nodus_witness.c). Every gate that accepted 19 also accepts
+ * 20. The previous binary does not accept version 20 (its gates take 16..19
+ * and its ladder fails closed above 19), so a rollback needs the pre-S20
+ * copy of the data directory. The S20 RUNG itself fails closed over any
+ * version above 20 (HF-10 WP1: a lower rung never runs over a newer
+ * schema, as the S19 rung over S20), so only fresh databases and the
+ * derivation / join / bundle scratch databases call it; the at-open rung
+ * calls nodus_witness_db_migrate_v2s21. */
 #define NODUS_V2_SCHEMA_VERSION_S20  20u
 
 typedef enum {
@@ -1085,7 +1089,8 @@ typedef enum {
  *  then 19 -> 20 atomically with the in-transaction revalidation.
  *  @return 0 migrated or already at 20 (idempotent); -1 failure (full
  *  rollback of the running stage), including an UNKNOWN user_version
- *  (21+): fail closed. */
+ *  (21+, S21 included: the rung never runs over a newer schema): fail
+ *  closed. */
 int nodus_witness_db_migrate_v2s20(nodus_witness_t *w);
 
 /** Test variant: deterministic abort inside the 19 -> 20 transaction. */

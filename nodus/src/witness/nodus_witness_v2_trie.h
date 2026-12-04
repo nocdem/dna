@@ -257,8 +257,10 @@ int nodus_witness_v2_trie_build_g7(nodus_witness_t *w);
 /** The HF-10 edge's trie part (plan §4.2 steps 4-5; the phase wiring, the
  *  registry switch, param 26 and D7 are HF-10 WP7's): inside the block
  *  transaction (-1 outside one),
- *    1. require the second gate at 0 and the S21 shape (the six tables and
- *       all 18 + 3 triggers; nodus_witness_db_s21_shape_ok);
+ *    1. require the second gate at 0, the S20 trie shape (24 triggers,
+ *       nodus_witness_db_s20_trie_shape_ok) and the S21 shape (the six
+ *       tables, 18 + 3 triggers; nodus_witness_db_s21_shape_ok) — the 42
+ *       dirty-capture triggers of plan §4.2 step 5;
  *    2. nodus_witness_v2_trie_build_g7 (L9 .. L13, inc == full, roots
  *       written);
  *    3. assert ZERO dirty rows of legs 9-13 in v2_trie_dirty and

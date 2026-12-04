@@ -692,10 +692,24 @@ static int test_migration(void) {
     CHECK(q1(db, "SELECT self_stake_total FROM v2_validator_totals") == 3000 &&
           q1(db, "SELECT delegated_total FROM v2_validator_totals") == 100,
           "A2: the totals are seeded from the rows");
-    CHECK(nodus_witness_db_migrate_v2s21(fx.w) == 0 &&
-          nodus_witness_db_migrate_v2s20(fx.w) == 0,
-          "A3: a second run (and the S20 rung over S21) is a no-op");
+    CHECK(nodus_witness_db_migrate_v2s21(fx.w) == 0,
+          "A3: a second run of the S21 rung is a no-op");
+    CHECK(nodus_witness_db_migrate_v2s20(fx.w) == -1 &&
+          nodus_witness_db_schema_version(fx.w, &ver) == 0 &&
+          ver == NODUS_V2_SCHEMA_VERSION_S21,
+          "A3: the S20 rung over an S21 database fails closed (a lower rung "
+          "never runs over a newer schema), nothing moves");
     CHECK(nodus_witness_db_s20_reseed(fx.w) == 0, "A3: the open-time check");
+    fx_close(&fx);
+
+    /* an unknown version above 21 fails closed in the S21 rung */
+    CHECK(fx_open(&fx, 0) == 0 && run_sql(fx.w->db, "PRAGMA user_version = 22")
+          == 0, "A4: S20 fixture set to 22");
+    CHECK(nodus_witness_db_migrate_v2s21(fx.w) == -1 &&
+          nodus_witness_db_schema_version(fx.w, &ver) == 0 && ver == 22 &&
+          q1(fx.w->db, "SELECT COUNT(*) FROM sqlite_master WHERE name = "
+                       "'v2_trie_state_g7'") == 0,
+          "A4: version 22 fails closed, no object created");
     fx_close(&fx);
     return 0;
 }
@@ -1107,6 +1121,13 @@ static int test_edge(void) {
           "F4: a dropped generation-7 trigger refuses the edge");
     CHECK(run_sql(db, "ROLLBACK TO s2") == 0 && run_sql(db, "RELEASE s2") == 0,
           "F4: back");
+    CHECK(run_sql(db, "SAVEPOINT s2b") == 0 &&
+          run_sql(db, "DROP TRIGGER v2_trie_l4_upd") == 0,
+          "F4b: drop an S20 trigger");
+    CHECK(nodus_witness_v2_trie_g7_edge(fx.w) == -1,
+          "F4b: the edge verifies all 42 triggers, the S20 ones too");
+    CHECK(run_sql(db, "ROLLBACK TO s2b") == 0 &&
+          run_sql(db, "RELEASE s2b") == 0, "F4b: back");
     CHECK(run_sql(db, "SAVEPOINT s3") == 0 && slash_sql(db, 0x11) == 0,
           "F5: a slash record row");
     CHECK(nodus_witness_v2_trie_g7_edge(fx.w) == -1,

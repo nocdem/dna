@@ -3546,10 +3546,10 @@ int nodus_witness_db_migrate_v2s20_ex(nodus_witness_t *w,
     uint32_t ver = 0;
     if (nodus_witness_db_schema_version(w, &ver) != 0) return -1;
     if (ver == NODUS_V2_SCHEMA_VERSION_S20) return 0;    /* idempotent    */
-    /* HF-10 WP1: a database already at S21 holds every S20 object (S21 is a
-     * pure superset), so the S20 rung has nothing to do and must not walk
-     * the chain below it. Any other version above 20 fails closed. */
-    if (ver == NODUS_V2_SCHEMA_VERSION_S21) return 0;
+    /* A database ABOVE this rung (S21 since HF-10) fails closed here, as the
+     * S19 rung does over S20: a lower rung never runs over a newer schema.
+     * The only caller that meets an S21 database is the at-open rung, which
+     * calls migrate_v2s21 (idempotent at 21). */
     if (ver != NODUS_V2_SCHEMA_VERSION_S19) {
         /* the S9...S19 chain; an unknown version (21+) fails closed there */
         if (nodus_witness_db_migrate_v2s19(w) != 0) return -1;
