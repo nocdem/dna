@@ -1219,7 +1219,8 @@ static int test_block_start(void) {
     nodus_witness_t *w = c.w;
     uint32_t ver = 0;
     CHECK(nodus_witness_db_schema_version(w, &ver) == 0 &&
-          ver == NODUS_V2_SCHEMA_VERSION_S20, "H0: the chain is S20");
+          ver == NODUS_V2_SCHEMA_VERSION_S21, "H0: the chain is S21 (HF-10 "
+          "WP1: the production reopen climbs a seeded chain to S21)");
     CHECK(nodus_witness_db_s20_trie_shape_ok(w) == 1, "H0: trie shape ok");
 
     nodus_v2_block_t b;

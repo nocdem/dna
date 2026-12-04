@@ -2160,7 +2160,8 @@ int nodus_witness_db_ensure_v2s17_indexes(nodus_witness_t *w) {
     if (ver != NODUS_V2_SCHEMA_VERSION_S17 &&
         ver != NODUS_V2_SCHEMA_VERSION_S18 &&
         ver != NODUS_V2_SCHEMA_VERSION_S19 &&
-        ver != NODUS_V2_SCHEMA_VERSION_S20) return 0;   /* not this rung */
+        ver != NODUS_V2_SCHEMA_VERSION_S20 &&
+        ver != NODUS_V2_SCHEMA_VERSION_S21) return 0;   /* not this rung */
     int have = s17_log_indexes_ok(w);
     if (have < 0) return -1;
     if (have == 1) return 0;                            /* idempotent    */
@@ -3201,6 +3202,343 @@ int nodus_witness_db_s20_trie_capture(nodus_witness_t *w, int *capture) {
     return ret;
 }
 
+/* ── HF-10 WP1: S21 — the slash / committed-evidence tables, the second
+ *    capture gate, the two-column dirty table, the 18 generation-7 dirty-
+ *    capture triggers and the validator running totals (plan docs/plans/
+ *    approved/2026-12-04-hf10.md §4.3, §6.2, §5.5, §7.2, §7.4; contract:
+ *    nodus_witness_v2_schema.h). Every statement here is node-local DDL:
+ *    no root reads a table's text, only its rows (through the trie legs). */
+
+/* L11 (plan §6.2). Columns and their meanings are the plan's; the CHECKs
+ * pin the storage class and the closed value sets the plan names (kind 1
+ * DVE / 2 LCA; status 1 recorded / 2 cut). cut_source and cut_amount carry
+ * no value-set CHECK beyond the integer class: the plan names the values
+ * of a CUT row (1 self-stake, 2 bond coin) and is silent on a row not cut
+ * yet, which the writer (WP3) decides. */
+static const char *V2_S21_SLASH_RECORD_DDL =
+    "CREATE TABLE IF NOT EXISTS v2_slash_record ("
+    "  validator_id BLOB NOT NULL PRIMARY KEY CHECK(typeof(validator_id)="
+    "'blob' AND length(validator_id)=64),"
+    "  kind INTEGER NOT NULL CHECK(typeof(kind)='integer' AND kind IN "
+    "(1, 2)),"
+    "  infraction_height INTEGER NOT NULL CHECK(typeof(infraction_height)="
+    "'integer' AND infraction_height >= 0),"
+    "  evidence_block INTEGER NOT NULL CHECK(typeof(evidence_block)="
+    "'integer' AND evidence_block >= 0),"
+    "  cut_boundary INTEGER NOT NULL CHECK(typeof(cut_boundary)='integer' "
+    "AND cut_boundary >= 0),"
+    "  q INTEGER NOT NULL CHECK(typeof(q)='integer' AND q >= 0),"
+    "  status INTEGER NOT NULL CHECK(typeof(status)='integer' AND status "
+    "IN (1, 2)),"
+    "  cut_source INTEGER NOT NULL CHECK(typeof(cut_source)='integer' AND "
+    "cut_source >= 0),"
+    "  cut_amount INTEGER NOT NULL CHECK(typeof(cut_amount)='integer' AND "
+    "cut_amount >= 0)"
+    ") WITHOUT ROWID";
+
+/* L12 (plan §5.5, P-14): the evidence hash and the evidence's OWN height. */
+static const char *V2_S21_EVIDENCE_COMMITTED_DDL =
+    "CREATE TABLE IF NOT EXISTS v2_evidence_committed ("
+    "  hash BLOB NOT NULL PRIMARY KEY CHECK(typeof(hash)='blob' AND "
+    "length(hash)=64),"
+    "  height INTEGER NOT NULL CHECK(typeof(height)='integer' AND "
+    "height >= 0)"
+    ") WITHOUT ROWID";
+
+/* The pending pool (plan §5.2, DV-4): keyed like the reference's keySuffix
+ * (height, hash). Node-local, out of every root, never read by apply. */
+static const char *V2_S21_EVIDENCE_PENDING_DDL =
+    "CREATE TABLE IF NOT EXISTS v2_evidence_pending ("
+    "  height INTEGER NOT NULL,"
+    "  hash BLOB NOT NULL,"
+    "  bytes BLOB NOT NULL,"
+    "  PRIMARY KEY (height, hash)"
+    ") WITHOUT ROWID";
+
+/* The SECOND capture gate (plan §4.3, P-13): the existing one-row flag
+ * v2_trie_state cannot take a second value (F-57). */
+static const char *V2_S21_TRIE_STATE_G7_DDL =
+    "CREATE TABLE IF NOT EXISTS v2_trie_state_g7 ("
+    "  id INTEGER NOT NULL PRIMARY KEY CHECK(id = 1),"
+    "  capture INTEGER NOT NULL CHECK(capture IN (0, 1))"
+    ") WITHOUT ROWID";
+
+/* The dirty table of the two-column keys (plan §4.3, P-13): the two typed
+ * columns as they are stored; the flush builds the trie key bytes in C. */
+static const char *V2_S21_TRIE_DIRTY2_DDL =
+    "CREATE TABLE IF NOT EXISTS v2_trie_dirty2 ("
+    "  leg INTEGER NOT NULL,"
+    "  k1 NOT NULL,"
+    "  k2 NOT NULL,"
+    "  PRIMARY KEY (leg, k1, k2)"
+    ") WITHOUT ROWID";
+
+/* The running totals (plan §7.4, P-16). */
+static const char *V2_S21_VALIDATOR_TOTALS_DDL =
+    "CREATE TABLE IF NOT EXISTS v2_validator_totals ("
+    "  id INTEGER NOT NULL PRIMARY KEY CHECK(id = 1),"
+    "  self_stake_total INTEGER NOT NULL,"
+    "  delegated_total INTEGER NOT NULL"
+    ") WITHOUT ROWID";
+
+/* Three ungated triggers on validators (the S20 supply-trigger shape). An
+ * UPDATE that names the two columns takes the old row out and the new row
+ * in (net zero for an unchanged value). INSERT OR REPLACE is not used on
+ * validators by any writer (grep of nodus/src, shared/dnac), and a REPLACE
+ * would not fire the DELETE trigger unless recursive_triggers were on. */
+static const char *V2_S21_TOTALS_TRIGGERS_DDL =
+    "CREATE TRIGGER IF NOT EXISTS v2_valtot_ins AFTER INSERT ON validators "
+    "BEGIN "
+    "  UPDATE v2_validator_totals SET "
+    "    self_stake_total = self_stake_total + NEW.self_stake, "
+    "    delegated_total = delegated_total + NEW.total_delegated "
+    "    WHERE id = 1; "
+    "END;"
+    "CREATE TRIGGER IF NOT EXISTS v2_valtot_del AFTER DELETE ON validators "
+    "BEGIN "
+    "  UPDATE v2_validator_totals SET "
+    "    self_stake_total = self_stake_total - OLD.self_stake, "
+    "    delegated_total = delegated_total - OLD.total_delegated "
+    "    WHERE id = 1; "
+    "END;"
+    "CREATE TRIGGER IF NOT EXISTS v2_valtot_upd "
+    "AFTER UPDATE OF self_stake, total_delegated ON validators "
+    "BEGIN "
+    "  UPDATE v2_validator_totals SET "
+    "    self_stake_total = self_stake_total - OLD.self_stake "
+    "      + NEW.self_stake, "
+    "    delegated_total = delegated_total - OLD.total_delegated "
+    "      + NEW.total_delegated "
+    "    WHERE id = 1; "
+    "END;";
+
+static const char *const V2_S21_TOTALS_TRIGGER_NAMES[3] = {
+    "v2_valtot_ins", "v2_valtot_del", "v2_valtot_upd"
+};
+
+static const char *V2_S21_TOTALS_STUBS_DDL =
+    "CREATE TABLE validators(pubkey_hash BLOB, self_stake INTEGER, "
+    "  total_delegated INTEGER);"
+    "CREATE TABLE v2_validator_totals(id INTEGER PRIMARY KEY, "
+    "  self_stake_total INTEGER, delegated_total INTEGER) WITHOUT ROWID;";
+
+/* Re-seed: the sums from validators; the one row always exists after. */
+static const char *V2_S21_TOTALS_RESEED_SQL =
+    "DELETE FROM v2_validator_totals;"
+    "INSERT INTO v2_validator_totals(id, self_stake_total, delegated_total) "
+    "  SELECT 1, COALESCE(SUM(self_stake), 0), "
+    "            COALESCE(SUM(total_delegated), 0) FROM validators;";
+
+/* The six rooted source tables of the 18 generation-7 triggers, in the
+ * plan §7.2 order of the legs (L9 has two source tables: validators and its
+ * roles join). `two` = the key is two columns (dirty2). `name` is the
+ * trigger-name stem. The column of a single-key table is c1. */
+static const struct {
+    int         leg;
+    const char *name;
+    const char *table;
+    int         two;
+    const char *c1;
+    const char *c2;
+} V2_S21_TRIE_SRC[6] = {
+    { 9,  "l9v",  "validators",             0, "pubkey_hash",    NULL },
+    { 9,  "l9r",  "v2_validator_roles",     0, "validator_id",   NULL },
+    { 10, "l10",  "delegations",            1, "delegator_hash", "validator_hash" },
+    { 11, "l11",  "v2_slash_record",        0, "validator_id",   NULL },
+    { 12, "l12",  "v2_evidence_committed",  0, "hash",           NULL },
+    { 13, "l13",  "chain_config_history",   1, "param_id",       "effective_block" }
+};
+
+#define S21_TRIE_N_TRIGGERS 18
+#define S21_TRIE_TRIG_NAME_LEN 24
+#define S21_TRIE_DDL_CAP (S21_TRIE_N_TRIGGERS * 640 + 64)
+
+/* Build the 18 trigger statements (ins, del, upd for each of the six source
+ * tables, in the order of V2_S21_TRIE_SRC) into `ddl` and their names into
+ * `store` / `names`. Shape and gate are the S20 triggers' (s20_trie_triggers):
+ * an UPDATE records the OLD and the NEW key, a DELETE the OLD, an INSERT the
+ * NEW; INSERT OR IGNORE collapses duplicates; the gate is the SECOND flag. A
+ * missing state row makes the WHEN NULL (never true), which is why the block-
+ * start check reads the row and faults on its absence (nodus_witness_db_
+ * s21_trie_capture). @return 0 / -1 (buffer too small: never). */
+static int s21_trie_triggers(char *ddl, size_t ddl_cap,
+                             char store[][S21_TRIE_TRIG_NAME_LEN],
+                             const char **names) {
+    static const char *const when =
+        "WHEN (SELECT capture FROM v2_trie_state_g7 WHERE id = 1) = 1 ";
+    static const char *const kind[3] = { "ins", "del", "upd" };
+    size_t off = 0, ti = 0;
+    for (size_t i = 0; i < 6; i++) {
+        const int leg = V2_S21_TRIE_SRC[i].leg;
+        const char *stem = V2_S21_TRIE_SRC[i].name;
+        const char *tab = V2_S21_TRIE_SRC[i].table;
+        const char *c1 = V2_S21_TRIE_SRC[i].c1;
+        const char *c2 = V2_S21_TRIE_SRC[i].c2;
+        const int two = V2_S21_TRIE_SRC[i].two;
+        for (int k = 0; k < 3; k++) {
+            int nn = snprintf(store[ti], S21_TRIE_TRIG_NAME_LEN,
+                              "v2_trie_%s_%s", stem, kind[k]);
+            if (nn <= 0 || nn >= S21_TRIE_TRIG_NAME_LEN) return -1;
+            names[ti] = store[ti];
+            ti++;
+            char ins_new[200], ins_old[200];
+            if (two) {
+                snprintf(ins_new, sizeof(ins_new),
+                    "INSERT OR IGNORE INTO v2_trie_dirty2(leg, k1, k2) "
+                    "VALUES (%d, NEW.%s, NEW.%s); ", leg, c1, c2);
+                snprintf(ins_old, sizeof(ins_old),
+                    "INSERT OR IGNORE INTO v2_trie_dirty2(leg, k1, k2) "
+                    "VALUES (%d, OLD.%s, OLD.%s); ", leg, c1, c2);
+            } else {
+                snprintf(ins_new, sizeof(ins_new),
+                    "INSERT OR IGNORE INTO v2_trie_dirty(leg, key) "
+                    "VALUES (%d, NEW.%s); ", leg, c1);
+                snprintf(ins_old, sizeof(ins_old),
+                    "INSERT OR IGNORE INTO v2_trie_dirty(leg, key) "
+                    "VALUES (%d, OLD.%s); ", leg, c1);
+            }
+            int w;
+            if (k == 0) {
+                w = snprintf(ddl + off, ddl_cap - off,
+                    "CREATE TRIGGER IF NOT EXISTS v2_trie_%s_ins "
+                    "AFTER INSERT ON %s %sBEGIN %sEND;",
+                    stem, tab, when, ins_new);
+            } else if (k == 1) {
+                w = snprintf(ddl + off, ddl_cap - off,
+                    "CREATE TRIGGER IF NOT EXISTS v2_trie_%s_del "
+                    "AFTER DELETE ON %s %sBEGIN %sEND;",
+                    stem, tab, when, ins_old);
+            } else {
+                w = snprintf(ddl + off, ddl_cap - off,
+                    "CREATE TRIGGER IF NOT EXISTS v2_trie_%s_upd "
+                    "AFTER UPDATE ON %s %sBEGIN %s%sEND;",
+                    stem, tab, when, ins_old, ins_new);
+            }
+            if (w <= 0 || (size_t)w >= ddl_cap - off) return -1;
+            off += (size_t)w;
+        }
+    }
+    return 0;
+}
+
+/* Stub source tables for the reference database of the 18 triggers: the
+ * key columns each names, plus the gate and the two dirty tables. */
+static int s21_trie_stubs(char *out, size_t cap) {
+    int w = snprintf(out, cap,
+        "CREATE TABLE v2_trie_state_g7(id INTEGER PRIMARY KEY, capture "
+        "INTEGER);"
+        "CREATE TABLE v2_trie_dirty(leg INTEGER, key, PRIMARY KEY (leg, "
+        "key)) WITHOUT ROWID;"
+        "CREATE TABLE v2_trie_dirty2(leg INTEGER, k1, k2, PRIMARY KEY (leg, "
+        "k1, k2)) WITHOUT ROWID;");
+    if (w <= 0 || (size_t)w >= cap) return -1;
+    size_t off = (size_t)w;
+    for (size_t i = 0; i < 6; i++) {
+        if (V2_S21_TRIE_SRC[i].two)
+            w = snprintf(out + off, cap - off, "CREATE TABLE %s(%s, %s);",
+                         V2_S21_TRIE_SRC[i].table, V2_S21_TRIE_SRC[i].c1,
+                         V2_S21_TRIE_SRC[i].c2);
+        else
+            w = snprintf(out + off, cap - off, "CREATE TABLE %s(%s);",
+                         V2_S21_TRIE_SRC[i].table, V2_S21_TRIE_SRC[i].c1);
+        if (w <= 0 || (size_t)w >= cap - off) return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+/* 1 = the six S21 tables, the 18 trie triggers and the three running-total
+ * triggers are exactly this build's, 0 = drift, -1 = fault. */
+static int s21_shape_ok(nodus_witness_t *w) {
+    int r = table_ddl_exact(w, "v2_slash_record", V2_S21_SLASH_RECORD_DDL);
+    if (r != 1) return r;
+    r = table_ddl_exact(w, "v2_evidence_committed",
+                        V2_S21_EVIDENCE_COMMITTED_DDL);
+    if (r != 1) return r;
+    r = table_ddl_exact(w, "v2_evidence_pending",
+                        V2_S21_EVIDENCE_PENDING_DDL);
+    if (r != 1) return r;
+    r = table_ddl_exact(w, "v2_trie_state_g7", V2_S21_TRIE_STATE_G7_DDL);
+    if (r != 1) return r;
+    r = table_ddl_exact(w, "v2_trie_dirty2", V2_S21_TRIE_DIRTY2_DDL);
+    if (r != 1) return r;
+    r = table_ddl_exact(w, "v2_validator_totals",
+                        V2_S21_VALIDATOR_TOTALS_DDL);
+    if (r != 1) return r;
+    r = triggers_sql_exact(w, V2_S21_TOTALS_TRIGGER_NAMES, 3,
+                           V2_S21_TOTALS_STUBS_DDL,
+                           V2_S21_TOTALS_TRIGGERS_DDL);
+    if (r != 1) return r;
+    char *ddl = malloc(S21_TRIE_DDL_CAP);
+    char *stubs = malloc(2048);
+    char (*store)[S21_TRIE_TRIG_NAME_LEN] =
+        malloc(S21_TRIE_N_TRIGGERS * S21_TRIE_TRIG_NAME_LEN);
+    const char *names[S21_TRIE_N_TRIGGERS];
+    r = -1;
+    if (ddl && stubs && store &&
+        s21_trie_triggers(ddl, S21_TRIE_DDL_CAP, store, names) == 0 &&
+        s21_trie_stubs(stubs, 2048) == 0)
+        r = triggers_sql_exact(w, names, S21_TRIE_N_TRIGGERS, stubs, ddl);
+    free(ddl);
+    free(stubs);
+    free(store);
+    return r;
+}
+
+/* The rung's DDL: tables, the 18 triggers, the three totals triggers, the
+ * gate row at 0 and the first seed of the totals. @return 0 / -1. */
+static int s21_create(nodus_witness_t *w) {
+    if (exec_sql(w, V2_S21_SLASH_RECORD_DDL) != 0) return -1;
+    if (exec_sql(w, V2_S21_EVIDENCE_COMMITTED_DDL) != 0) return -1;
+    if (exec_sql(w, V2_S21_EVIDENCE_PENDING_DDL) != 0) return -1;
+    if (exec_sql(w, V2_S21_TRIE_STATE_G7_DDL) != 0) return -1;
+    if (exec_sql(w, V2_S21_TRIE_DIRTY2_DDL) != 0) return -1;
+    if (exec_sql(w, V2_S21_VALIDATOR_TOTALS_DDL) != 0) return -1;
+    char *ddl = malloc(S21_TRIE_DDL_CAP);
+    char (*store)[S21_TRIE_TRIG_NAME_LEN] =
+        malloc(S21_TRIE_N_TRIGGERS * S21_TRIE_TRIG_NAME_LEN);
+    const char *names[S21_TRIE_N_TRIGGERS];
+    int rc = -1;
+    if (ddl && store &&
+        s21_trie_triggers(ddl, S21_TRIE_DDL_CAP, store, names) == 0)
+        rc = exec_sql(w, ddl);
+    free(ddl);
+    free(store);
+    if (rc != 0) return -1;
+    if (exec_sql(w, V2_S21_TOTALS_TRIGGERS_DDL) != 0) return -1;
+    /* the second gate starts at 0 (consensus-off until the HF-10 edge) */
+    if (exec_sql(w, "INSERT INTO v2_trie_state_g7 (id, capture) "
+                    "VALUES (1, 0)") != 0) return -1;
+    return exec_sql(w, V2_S21_TOTALS_RESEED_SQL);
+}
+
+int nodus_witness_db_s21_shape_ok(nodus_witness_t *w) {
+    if (!w || !w->db) return -1;
+    return s21_shape_ok(w);
+}
+
+int nodus_witness_db_s21_trie_capture(nodus_witness_t *w, int *capture) {
+    if (!w || !w->db || !capture) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db,
+            "SELECT capture, typeof(capture) FROM v2_trie_state_g7 "
+            "WHERE id = 1", -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    int rc = sqlite3_step(st);
+    int ret = -1;
+    if (rc == SQLITE_ROW) {
+        const char *t = (const char *)sqlite3_column_text(st, 1);
+        sqlite3_int64 v = sqlite3_column_int64(st, 0);
+        if (t && strcmp(t, "integer") == 0 && (v == 0 || v == 1) &&
+            sqlite3_step(st) == SQLITE_DONE) {
+            *capture = (int)v;
+            ret = 0;
+        }
+    }
+    sqlite3_finalize(st);
+    return ret;
+}
+
 int nodus_witness_db_migrate_v2s20_ex(nodus_witness_t *w,
                                       nodus_v2s20_mig_fail_t fail_at) {
     if (!w || !w->db) return -1;
@@ -3208,6 +3546,10 @@ int nodus_witness_db_migrate_v2s20_ex(nodus_witness_t *w,
     uint32_t ver = 0;
     if (nodus_witness_db_schema_version(w, &ver) != 0) return -1;
     if (ver == NODUS_V2_SCHEMA_VERSION_S20) return 0;    /* idempotent    */
+    /* HF-10 WP1: a database already at S21 holds every S20 object (S21 is a
+     * pure superset), so the S20 rung has nothing to do and must not walk
+     * the chain below it. Any other version above 20 fails closed. */
+    if (ver == NODUS_V2_SCHEMA_VERSION_S21) return 0;
     if (ver != NODUS_V2_SCHEMA_VERSION_S19) {
         /* the S9...S19 chain; an unknown version (21+) fails closed there */
         if (nodus_witness_db_migrate_v2s19(w) != 0) return -1;
@@ -3328,6 +3670,25 @@ int nodus_witness_db_s20_reseed(nodus_witness_t *w) {
                           "missing or altered at open — refusing");
             break;
         }
+        /* HF-10 WP1 (plan §4.3, §7.4): from S21 the validator running
+         * totals are re-seeded here exactly like the supply totals (their
+         * three triggers re-created when absent), and the S21 tables and
+         * the 18 generation-7 dirty-capture triggers are only VERIFIED,
+         * never recreated (the S20 trie-trigger policy: a repaired trigger
+         * would hide that writes went uncaptured). */
+        if (ver >= NODUS_V2_SCHEMA_VERSION_S21) {
+            if (exec_sql(w, V2_S21_VALIDATOR_TOTALS_DDL) != 0) break;
+            if (exec_sql(w, V2_S21_TOTALS_TRIGGERS_DDL) != 0) break;
+            if (exec_sql(w, V2_S21_TOTALS_RESEED_SQL) != 0) break;
+            if (s21_shape_ok(w) != 1) {
+                QGP_LOG_ERROR(LOG_TAG, "%s", "S21 slash / committed-"
+                              "evidence tables, second capture gate, "
+                              "generation-7 dirty-capture triggers or "
+                              "validator running totals missing or "
+                              "altered at open — refusing");
+                break;
+            }
+        }
         ok = 1;
     } while (0);
     if (!ok) {
@@ -3339,6 +3700,73 @@ int nodus_witness_db_s20_reseed(nodus_witness_t *w) {
         return -1;
     }
     return 0;
+}
+
+int nodus_witness_db_migrate_v2s21_ex(nodus_witness_t *w,
+                                      nodus_v2s21_mig_fail_t fail_at) {
+    if (!w || !w->db) return -1;
+
+    uint32_t ver = 0;
+    if (nodus_witness_db_schema_version(w, &ver) != 0) return -1;
+    if (ver == NODUS_V2_SCHEMA_VERSION_S21) return 0;    /* idempotent    */
+    if (ver != NODUS_V2_SCHEMA_VERSION_S20) {
+        /* the S9...S20 chain; an unknown version (22+) fails closed there */
+        if (nodus_witness_db_migrate_v2s20(w) != 0) return -1;
+        ver = NODUS_V2_SCHEMA_VERSION_S20;
+    }
+
+    if (exec_sql(w, "BEGIN IMMEDIATE") != 0) return -1;
+
+    int ok = 0;
+    int already = 0;
+    do {
+        if (fail_at == V2S21MIG_FAIL_AFTER_BEGIN) break;
+
+        /* O15B discipline: the pre-BEGIN read decided nothing. */
+        int rv = mig_revalidate_version(w, NODUS_V2_SCHEMA_VERSION_S20,
+                                        NODUS_V2_SCHEMA_VERSION_S21, "S21");
+        if (rv < 0) break;
+        if (rv == 0) { already = 1; break; }
+        if (fail_at == V2S21MIG_FAIL_AFTER_REVALIDATE) break;
+
+        if (s21_create(w) != 0) break;
+        if (fail_at == V2S21MIG_FAIL_AFTER_TABLES) break;
+
+        /* Verify the whole stored definition of every table and the stored
+         * SQL of every trigger — a DDL that silently did nothing, or a
+         * pre-existing object of another shape, is not a migrated schema. */
+        if (s21_shape_ok(w) != 1) {
+            QGP_LOG_ERROR(LOG_TAG, "%s", "S21 slash / committed-evidence "
+                          "tables, second capture gate, generation-7 "
+                          "dirty-capture triggers or validator running "
+                          "totals schema shape drift — refusing");
+            break;
+        }
+        if (fail_at == V2S21MIG_FAIL_AFTER_VERIFY) break;
+
+        if (exec_sql(w, "PRAGMA user_version = 21") != 0) break;
+        if (fail_at == V2S21MIG_FAIL_BEFORE_COMMIT) break;
+
+        ok = 1;
+    } while (0);
+
+    if (already) {
+        (void)exec_sql(w, "ROLLBACK");
+        return 0;
+    }
+    if (!ok) {
+        (void)exec_sql(w, "ROLLBACK");
+        return -1;
+    }
+    if (exec_sql(w, "COMMIT") != 0) {
+        (void)exec_sql(w, "ROLLBACK");
+        return -1;
+    }
+    return 0;
+}
+
+int nodus_witness_db_migrate_v2s21(nodus_witness_t *w) {
+    return nodus_witness_db_migrate_v2s21_ex(w, V2S21MIG_FAIL_NONE);
 }
 
 /* ── the §18 evm_logs cursor scan (red-team 1 F4) ──────────────────────

@@ -188,7 +188,11 @@ static int shadow_fail(nodus_witness_t *w, int began, uint64_t height,
 static int generation_window(nodus_witness_t *w) {
     uint32_t ver = 0;
     if (nodus_witness_db_schema_version(w, &ver) != 0) return -1;
-    if (ver != NODUS_V2_SCHEMA_VERSION_S20) return 0;
+    /* HF-10 WP1 (plan §4.3, F-60 review): S21 is a pure superset of S20
+     * (the shadow reads none of its additions), so a database at either
+     * rung runs the shadow window as before. */
+    if (ver != NODUS_V2_SCHEMA_VERSION_S20 &&
+        ver != NODUS_V2_SCHEMA_VERSION_S21) return 0;
     const nodus_domain_runtime_t *rt = NULL;
     if (nodus_witness_v2_runtime_for(w, DNA_DOMAIN_SYSTEM, 0, &rt) != 0 ||
         !rt)

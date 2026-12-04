@@ -1116,6 +1116,88 @@ int nodus_witness_db_s20_trie_shape_ok(nodus_witness_t *w);
  *  a second row or any read fault — never a default. */
 int nodus_witness_db_s20_trie_capture(nodus_witness_t *w, int *capture);
 
+/* ── S21 migration: HF-10 WP1 — the slashing / committed-evidence / chain-
+ *    config / validator / delegation trie legs and the validator running
+ *    totals (plan docs/plans/approved/2026-12-04-hf10.md §4.3, §7.2, §7.4;
+ *    P-5, P-13, P-14, P-16 approved 2026-12-04) ───────────────────────────
+ *
+ * ONE rung, S21 = S20 + (consensus-inert until generation 7):
+ *
+ *   v2_slash_record (validator_id BLOB PK 64, kind, infraction_height,
+ *                    evidence_block, cut_boundary, q, status, cut_source,
+ *                    cut_amount) — rooted, trie leg L11 (plan §6.2). CREATED
+ *                    here; its WRITER is HF-10 WP3.
+ *   v2_evidence_committed (hash BLOB PK 64, height INTEGER) — rooted, trie
+ *                    leg L12 (plan §5.5). CREATED here; written by WP3.
+ *   v2_evidence_pending (height, hash, bytes) — node-local pool storage
+ *                    (plan §5.2, DV-4), in no root, never read by apply.
+ *   v2_trie_state_g7 (id = 1, capture) — the SECOND capture gate (plan
+ *                    §4.3, P-13): written 0 by this rung, 1 only by the
+ *                    HF-10 edge (nodus_witness_v2_trie_g7_edge) or a
+ *                    generation >= 7 genesis.
+ *   v2_trie_dirty2 (leg, k1, k2, PK (leg, k1, k2)) — the dirty table of the
+ *                    two-column keys (L10 delegations: two 64-byte BLOBs;
+ *                    L13 chain_config_history: two INTEGERs), no
+ *                    concatenation (plan §4.3, U-10).
+ *   18 triggers (3 per rooted source table: validators, v2_validator_roles,
+ *                    delegations, v2_slash_record, v2_evidence_committed,
+ *                    chain_config_history), gated by WHEN (SELECT capture
+ *                    FROM v2_trie_state_g7 WHERE id = 1) = 1, recording the
+ *                    OLD / NEW key in v2_trie_dirty (legs 9, 11, 12) or
+ *                    v2_trie_dirty2 (legs 10, 13). With the gate 0 (every
+ *                    generation up to 6) they write nothing.
+ *   v2_validator_totals (id = 1, self_stake_total, delegated_total) — the
+ *                    trigger-kept running totals of Σ validators.self_stake
+ *                    and Σ validators.total_delegated (plan §7.4, P-16; the
+ *                    S20 supply-totals precedent): three UNGATED triggers on
+ *                    validators, seeded in the rung and RE-SEEDED on every
+ *                    open of an S21 database (nodus_witness_db_s20_reseed),
+ *                    read in O(1) by the supply check. The accrual sum is not
+ *                    kept: v2_reward_accrual is emptied at every payday
+ *                    (nodus_witness_v2_econ.c:1695), so it does not grow with
+ *                    history (plan §7.4: "if it grows").
+ *
+ * REACHABILITY: S21 is THE LIVE RUNG. An S16..S20 version-3 chain database is
+ * migrated in place at OPEN (nodus_witness.c). Every gate that accepted 20
+ * also accepts 21. The previous binary does not accept version 21, so a
+ * rollback needs the pre-S21 copy of the data directory. Version 22+ fails
+ * closed. */
+#define NODUS_V2_SCHEMA_VERSION_S21  21u
+
+typedef enum {
+    V2S21MIG_FAIL_NONE = 0,
+    V2S21MIG_FAIL_AFTER_BEGIN,      /* after BEGIN, before any DDL        */
+    V2S21MIG_FAIL_AFTER_REVALIDATE, /* in-txn version re-read passed      */
+    V2S21MIG_FAIL_AFTER_TABLES,     /* tables, triggers and seeds made    */
+    V2S21MIG_FAIL_AFTER_VERIFY,     /* schema-shape verification passed   */
+    V2S21MIG_FAIL_BEFORE_COMMIT     /* user_version written, pre-COMMIT   */
+} nodus_v2s21_mig_fail_t;
+
+/** Atomic S21 migration. Versions below 20 run the S9...S20 chain first,
+ *  then 20 -> 21 atomically with the in-transaction revalidation.
+ *  @return 0 migrated or already at 21 (idempotent); -1 failure (full
+ *  rollback of the running stage), including an UNKNOWN user_version
+ *  (22+): fail closed. */
+int nodus_witness_db_migrate_v2s21(nodus_witness_t *w);
+
+/** Test variant: deterministic abort inside the 20 -> 21 transaction. */
+int nodus_witness_db_migrate_v2s21_ex(nodus_witness_t *w,
+                                      nodus_v2s21_mig_fail_t fail_at);
+
+/** 1 = the six S21 tables (v2_slash_record, v2_evidence_committed,
+ *  v2_evidence_pending, v2_trie_state_g7, v2_trie_dirty2,
+ *  v2_validator_totals), all 18 generation-7 dirty-capture triggers and the
+ *  three running-total triggers are present with the stored SQL this build
+ *  generates; 0 = something is absent or altered; -1 = fault. The open-time
+ *  re-seed refuses a database for a 0; the HF-10 edge calls it before the
+ *  second gate is set (plan §4.2 step 5). Reads only. */
+int nodus_witness_db_s21_shape_ok(nodus_witness_t *w);
+
+/** Read v2_trie_state_g7.capture (the second capture gate). @return 0 with
+ *  *capture in {0, 1}; -1 for a missing row, a stored value that is not the
+ *  INTEGER 0 or 1, a second row or any read fault — never a default. */
+int nodus_witness_db_s21_trie_capture(nodus_witness_t *w, int *capture);
+
 /* ── the §18 evm_logs CURSOR SCAN (Nodus EVM red-team 1 F4) ─────────────────
  *
  * ORDER: (global_height, item_index, log_index) — the block's own order.

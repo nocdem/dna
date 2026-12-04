@@ -1030,6 +1030,14 @@ static int witness_gate_table_has_rows(sqlite3 *db, const char *count_sql) {
  * nodus_witness_v2_schema.h) and runs on a version-3 chain at S16, S17,
  * S18 OR S19 — the S20 rung cascades through the others. S20 is a no-op.
  * No root moves (the totals are read only by the supply check).
+ *
+ * HF-10 WP1 (plan docs/plans/approved/2026-12-04-hf10.md §4.3): the at-open
+ * rung is now S21 (S20 + the slash / committed-evidence tables, the second
+ * capture gate, the two-column dirty table, the 18 generation-7 triggers
+ * and the validator running totals, nodus_witness_v2_schema.h) and runs on
+ * a version-3 chain at S16 ... S20 — the S21 rung cascades through the
+ * others. S21 is a no-op. No root moves: the second gate is 0 until the
+ * HF-10 edge, so none of the 18 triggers writes a key.
  * @return 0 (migrated, or nothing to do) / -1 refuse the database. */
 static int witness_open_migrate_s20(nodus_witness_t *witness,
                                     const char *db_path) {
@@ -1042,7 +1050,8 @@ static int witness_open_migrate_s20(nodus_witness_t *witness,
     if (ver != NODUS_V2_SCHEMA_VERSION_S16 &&
         ver != NODUS_V2_SCHEMA_VERSION_S17 &&
         ver != NODUS_V2_SCHEMA_VERSION_S18 &&
-        ver != NODUS_V2_SCHEMA_VERSION_S19) return 0;
+        ver != NODUS_V2_SCHEMA_VERSION_S19 &&
+        ver != NODUS_V2_SCHEMA_VERSION_S20) return 0;
     int st = witness_gate_table_exists(witness->db,
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cmt_state'");
     int bs = witness_gate_table_exists(witness->db,
@@ -1059,18 +1068,20 @@ static int witness_open_migrate_s20(nodus_witness_t *witness,
     if (nodus_witness_v2_gen_stored_chain_id(witness, id) != 0)
         return 0;                       /* no stored document: the role
                                          * gate below refuses it         */
-    if (nodus_witness_db_migrate_v2s20(witness) != 0) {
-        fprintf(stderr, "%s: the S%u -> S20 migration (Nodus EVM empty EVM "
+    if (nodus_witness_db_migrate_v2s21(witness) != 0) {
+        fprintf(stderr, "%s: the S%u -> S21 migration (Nodus EVM empty EVM "
                 "tables when below S17; HF-6 empty v2_validator_roles when "
                 "below S18; HF-7 empty v2_replay + nullable "
                 "v2_domain_heads.last_upd_hash when below S19; HF-9 supply "
+                "running totals when below S20; HF-10 slash / committed-"
+                "evidence tables, second capture gate and validator "
                 "running totals) FAILED for %s — rolled "
                 "back, refusing the database (fail closed)\n", LOG_TAG,
                 (unsigned)ver, db_path);
         return -1;
     }
-    fprintf(stderr, "%s: schema S%u -> S20 (empty tables and the seeded "
-            "supply totals; no root moves) for %s\n", LOG_TAG,
+    fprintf(stderr, "%s: schema S%u -> S21 (empty tables and the seeded "
+            "supply / validator totals; no root moves) for %s\n", LOG_TAG,
             (unsigned)ver, db_path);
     return 0;
 }

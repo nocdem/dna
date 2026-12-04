@@ -701,14 +701,16 @@ static int drop_s20_objects(sqlite3 *db) {
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db,
             "SELECT name FROM sqlite_master WHERE type='trigger' AND "
-            "(name LIKE 'v2_supply_%' OR name LIKE 'v2_trie_l%') "
+            "(name LIKE 'v2_supply_%' OR name LIKE 'v2_trie_l%' OR "
+            "name LIKE 'v2_valtot_%') "
             "ORDER BY name", -1, &st, NULL) != SQLITE_OK) return -1;
-    char names[40][40];
+    /* 6 supply + 24 S20 trie + 18 S21 trie + 3 S21 totals triggers = 51 */
+    char names[64][40];
     size_t n = 0;
     int rc;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
         const char *nm = (const char *)sqlite3_column_text(st, 0);
-        if (!nm || n >= 40 || strlen(nm) >= sizeof(names[0])) {
+        if (!nm || n >= 64 || strlen(nm) >= sizeof(names[0])) {
             sqlite3_finalize(st);
             return -1;
         }
@@ -731,6 +733,10 @@ static int drop_s20_objects(sqlite3 *db) {
      * rebuilds it. Rows are carried over (the fixture holds none beyond
      * the historical limits). */
     return sqlite3_exec(db,
+        /* HF-10 WP1: the S21 tables (their triggers went above) */
+        "DROP TABLE v2_slash_record; DROP TABLE v2_evidence_committed;"
+        "DROP TABLE v2_evidence_pending; DROP TABLE v2_trie_state_g7;"
+        "DROP TABLE v2_trie_dirty2; DROP TABLE v2_validator_totals;"
         "DROP INDEX v2_storage_nodes_by_status;"
         "DROP TABLE v2_supply_totals; DROP TABLE v2_bond_total;"
         "DROP TABLE v2_trie_nodes; DROP TABLE v2_trie_roots;"
@@ -1726,9 +1732,9 @@ static int test_edge(void) {
     {
         uint32_t ver = 0;
         CHECK(nodus_witness_db_schema_version(A.w, &ver) == 0 &&
-              ver == NODUS_V2_SCHEMA_VERSION_S20,
-              "the reopened seeded chain is S20 (the at-open rung since "
-              "HF-9; S19 since HF-7 P1b)"); OK();
+              ver == NODUS_V2_SCHEMA_VERSION_S21,
+              "the reopened seeded chain is S21 (the at-open rung since "
+              "HF-10 WP1; S20 since HF-9, S19 since HF-7 P1b)"); OK();
     }
 
     /* heights 1..3: the twins agree on everything the vote row is not */
@@ -3829,8 +3835,8 @@ static int test_upgrade(void) {
         CHECK(fx_reopen(&fx) == 0, "the production open path"); OK();
         uint32_t ver = 0;
         CHECK(nodus_witness_db_schema_version(fx.w, &ver) == 0 &&
-              ver == NODUS_V2_SCHEMA_VERSION_S20,
-              "migrated through S17, S18 and S19 to S20"); OK();
+              ver == NODUS_V2_SCHEMA_VERSION_S21,
+              "migrated through S17, S18, S19 and S20 to S21"); OK();
         CHECK(q1(fx.w, "SELECT COUNT(*) FROM v2_validator_roles") == 0,
               "v2_validator_roles exists, empty"); OK();
         CHECK(q1(fx.w, "SELECT COUNT(*) FROM v2_replay") == 0 &&
@@ -3896,7 +3902,7 @@ static int test_upgrade(void) {
         CHECK(fx_reopen(&fx) == 0, "the production open path"); OK();
         uint32_t ver = 0;
         CHECK(nodus_witness_db_schema_version(fx.w, &ver) == 0 &&
-              ver == NODUS_V2_SCHEMA_VERSION_S20, "climbed to S20"); OK();
+              ver == NODUS_V2_SCHEMA_VERSION_S21, "climbed to S21"); OK();
         CHECK(q1(fx.w, "SELECT COUNT(*) FROM pragma_index_info("
                        "'evm_receipts_by_pos')") == 2 &&
               q1(fx.w, "SELECT COUNT(*) FROM pragma_index_info("

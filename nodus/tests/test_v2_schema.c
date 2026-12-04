@@ -464,10 +464,13 @@ static int run_s12_apply_matrix(void) {
          * HF-6 3a moved it to S18 (+ the empty v2_validator_roles); HF-7
          * P1b to S19 (+ the empty v2_replay and last_upd_hash). S19
          * still carries the S12 claim tables this section checks. HF-9:
-         * the live rung is S20 (+ the supply running totals). */
+         * the live rung is S20 (+ the supply running totals); HF-10 WP1:
+         * S21 (+ the slash / committed-evidence tables, the second capture
+         * gate and the validator running totals — the production reopen
+         * inside v2x_seed_genesis climbs a seeded chain to it). */
         CHECK(nodus_witness_db_schema_version(fx.w, &sv) == 0 &&
-              sv == NODUS_V2_SCHEMA_VERSION_S20,
-              "fixture DB at the live rung S20"); OK();
+              sv == NODUS_V2_SCHEMA_VERSION_S21,
+              "fixture DB at the live rung S21"); OK();
         CHECK(has_table(fx.w->db, "v2_claim_bytes") == 1 &&
               has_table(fx.w->db, "v2_claim_counts") == 1,
               "S12 claim tables present"); OK();
@@ -1914,7 +1917,8 @@ static int run_s20_storage(void) {
         CHECK(fx_reopen(&fx) == 0,
               "the production open path accepts the seeded chain");
         CHECK(nodus_witness_db_schema_version(fx.w, &ver) == 0 &&
-              ver == NODUS_V2_SCHEMA_VERSION_S20, "at S20 after the open");
+              ver == NODUS_V2_SCHEMA_VERSION_S21, "at S21 after the open "
+              "(HF-10 WP1: the at-open rung climbs S20 -> S21)");
         CHECK(count_q(fx.w->db, "SELECT COUNT(*) FROM sqlite_master WHERE "
                       "name = 'v2_storage_sets' AND sql LIKE '%BETWEEN 0 "
                       "AND 1024%'", &n) == 0 && n == 1,

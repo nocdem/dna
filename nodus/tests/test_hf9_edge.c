@@ -98,8 +98,9 @@
  *  J. AN ACCEPTED OLDER SCHEMA (Sol verifier rows 1 and 4): the block-entry
  *     gate accepts S16-S20. (J1) Block A-1 on a database reporting S19
  *     (PRAGMA user_version = 19) passes the generation-5 block start and
- *     is refused by the EDGE's own exact-S20 check (a FAULT "needs schema
- *     S20 exactly", database byte-identical, capture 0, no root); at S20
+ *     is refused by the EDGE's own S20-or-S21 check (HF-10 WP1: it was
+ *     "S20 exactly" until S21; a FAULT "needs schema S20 or S21",
+ *     database byte-identical, capture 0, no root); at S20
  *     the same block commits. (J2) A block under generation 6 on a
  *     database reporting S19 is a node FAULT at the block start ("generation
  *     6 needs schema 20", before any item, database byte-identical); at S20
@@ -1012,7 +1013,7 @@ static int t_edge_older_schema_faults(void) {
           "the database reports schema S19");
     mk_block(&b, HA - 1u);
     CHECK(v2x_cmt_fault_why(fx.w, &b, V2X_FAULT,
-                            "needs schema S20 exactly") == 0,
+                            "needs schema S20 or S21") == 0,
           "A-1 on schema S19 is the edge's schema FAULT, the database "
           "byte-identical");
     CHECK(q1(fx.w->db, "SELECT capture FROM v2_trie_state") == 0 &&
