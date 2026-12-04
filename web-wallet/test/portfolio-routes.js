@@ -38,23 +38,27 @@ export async function cellframeRead(route, { balance = '10', fail = false } = {}
   return true;
 }
 // Account history (src/history.js, 0.1.42): every provider answered here,
-// shape-checked, never forwarded. `ethereum`: Blockscout txlist rows to
-// serve (default none); everything else answers "no transfers".
+// shape-checked, never forwarded. `ethereum`: Blockscout API v2 transaction items
+// to serve (default none; a function of the lowercase address); everything else
+// answers "no transfers". The fixture only checks request shape and serves
+// canned JSON: it does not model Blockscout's rate limits or HTTP 500s.
 // `seen` (optional array) collects 'chain:what' per request.
 // The PQ networks' read providers (src/pq/*.js), refused by the browser scripts whose fixture leaves them out.
 export const PQ_HOST = /(^|\.)(algonode\.cloud|soqu\.org|ckb\.dev|qtc\.events|burnt\.com|splendor\.org|asentum\.com)$/;
-export const BLOCKSCOUT_API = 'https://eth.blockscout.com/api';
+export const BLOCKSCOUT_API = 'https://eth.blockscout.com/api/v2/addresses/';
 export async function historyRead(route, { ethereum = [], seen } = {}) {
   const req = route.request(), url = new URL(req.url());
-  if (`${url.origin}${url.pathname}` === BLOCKSCOUT_API) {
-    assert.equal(req.method(), 'GET'); assert.equal(url.searchParams.get('module'), 'account');
-    const action = url.searchParams.get('action');
-    assert.ok(action === 'txlist' || (action === 'tokentx' && CHAINS.ethereum.tokens.some(t => t.address === url.searchParams.get('contractaddress'))));
-    assert.match(url.searchParams.get('address'), /^0x[0-9a-f]{40}$/);
-    seen?.push(`ethereum:${action}`);
-    const rows = typeof ethereum === 'function' ? ethereum(url.searchParams.get('address')) : ethereum;
-    const result = action === 'txlist' ? rows : [];
-    await route.fulfill({ json: { status: result.length ? '1' : '0', message: result.length ? 'OK' : 'No transactions found', result } }); return true;
+  const blockscout = `${url.origin}${url.pathname}`.startsWith(BLOCKSCOUT_API) && /^\/api\/v2\/addresses\/(0x[0-9a-f]{40})\/(transactions|token-transfers)$/.exec(url.pathname);
+  if (blockscout) {
+    assert.equal(req.method(), 'GET');
+    const [, address, what] = blockscout;
+    if (what === 'token-transfers') {
+      assert.equal(url.searchParams.get('type'), 'ERC-20');
+      assert.ok(CHAINS.ethereum.tokens.some(t => t.address === url.searchParams.get('token')));
+    }
+    seen?.push(`ethereum:${what}`);
+    const items = what === 'transactions' ? (typeof ethereum === 'function' ? ethereum(address) : ethereum) : [];
+    await route.fulfill({ headers: { 'access-control-allow-origin': '*' }, json: { items, next_page_params: null } }); return true;
   }
   if (url.origin === new URL(CHAINS.tron.endpoint).origin && /^\/v1\/accounts\/T[1-9A-HJ-NP-Za-km-z]{33}\/transactions(\/trc20)?$/.test(url.pathname)) {
     assert.equal(req.method(), 'GET'); assert.equal(url.searchParams.get('only_confirmed'), 'true');

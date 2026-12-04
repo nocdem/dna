@@ -6,7 +6,9 @@ import { bech32 } from '@scure/base';
 // Account history per network — incoming and outgoing transfers of this
 // wallet's addresses, read from the same sources the DNA Connect app uses
 // (messenger/src/api/engine/dna_engine_wallet.c dna_handle_get_transactions):
-//   ethereum  Blockscout txlist + tokentx (messenger/blockchain/ethereum/eth_rpc.c:363-395, :650-660)
+//   ethereum  Blockscout API v2 /addresses/<a>/transactions + /token-transfers per listed token
+//             (the app reads the v1 txlist + tokentx, messenger/blockchain/ethereum/eth_rpc.c:363-395, :650-660;
+//             v1 allows 10 anonymous requests per ~40 minutes, v2 180 per minute, measured 2026-12-04)
 //   tron      TronGrid /v1/accounts/<a>/transactions (+ /trc20) (messenger/blockchain/tron/trx_rpc.c:351)
 //   solana    getSignaturesForAddress + getTransaction, known signatures skipped (dna_engine_wallet.c:942-963)
 //   cellframe tx_history (messenger/blockchain/cellframe/cellframe_rpc.c:371-387), CPUNK rows only
@@ -22,7 +24,8 @@ import { bech32 } from '@scure/base';
 // 2026-10-02): ethereum 1 + one per listed token, tron 2, cellframe 1,
 // solana 1 + one getTransaction per signature not seen before (paced by
 // rpc-transport.js). Ethereum HTTP 429 waits for the provider's reset within
-// the bounded read below (operator 2026-10-30); other refusals are reported.
+// the bounded read below (operator 2026-10-30), a transient 5xx is retried
+// after a fixed wait within the same bound; other refusals are reported.
 import { readQtcHistory } from './pq/qtc.js';
 import { readAlgorandHistory } from './pq/algorand.js';
 import { getAddress, formatUnits } from 'ethers';
@@ -34,10 +37,20 @@ import { CPUNK_ENDPOINT, validateCellframeAddress, boundedJson } from './cpunk-p
 export const HISTORY_LIMIT = 50;           // rows per network kept and shown (the app's offset/limit 50)
 export const SOLANA_SIGNATURES = 20;       // newest signatures looked at per read
 export const HISTORY_SOURCES = { soqucoin: 'SOQ index + genesis-bound node: partial native net flows, outgoing fees included; mixed/confidential/unconfirmed/missing-prevout entries omitted', ethereum: 'Blockscout', tron: 'TronGrid', solana: 'Solana RPC', cellframe: 'Cellframe RPC', algorand: 'Algorand Indexer', qtc: 'QTC Explorer (net flows, including outgoing fees)', xion: 'XION indexed single-message native MsgSend only; excludes contracts, internal and multi-message transfers', splendor: 'Splendor indexed native transfers only; excludes contracts and tokens', ixios: 'IXOFlow indexer' };
-const BLOCKSCOUT = 'https://eth.blockscout.com/api';
+const BLOCKSCOUT = 'https://eth.blockscout.com/api/v2';
 // Dispatch 2026-10-30 allows a bound: two minutes including queue/network
 // time, and three retries across the whole read. Zero reset cannot loop.
 const BLOCKSCOUT_READ_MS = 120000, BLOCKSCOUT_RETRIES = 3;
+// Measured 2026-12-04: one v2 page of 50 items is 25 KB for a quiet address and
+// 514 057 B for a very busy one, above the transport's 256 KiB default. These
+// GET responses alone may be up to 1 MiB (rpc-transport.js boundedBytes); the
+// JSON depth, count and string guards still apply.
+const BLOCKSCOUT_MAX_BYTES = 1024 * 1024;
+// Measured provider behaviour (2026-12-04): Blockscout answers a transient
+// HTTP 500 ("Internal server error") and the same URL succeeds seconds later.
+// Its x-ratelimit-reset on that answer is the rate window (~60 s), not a retry
+// hint, so a fixed short wait is used for these statuses.
+const BLOCKSCOUT_TRANSIENT = new Set([500, 502, 503, 504]), BLOCKSCOUT_TRANSIENT_WAIT_MS = 2000;
 let blockscoutQueue = Promise.resolve();
 const DIGITS = /^(0|[1-9]\d{0,77})$/;
 
@@ -60,24 +73,32 @@ function plainError(error) {
   return new HistoryUnavailable('History could not be read right now. Try again later.');
 }
 
-// ── Ethereum: Blockscout (native + one per listed token) ────────────────
+// ── Ethereum: Blockscout API v2 (native + one per listed token) ─────────
+// Blockscout v2 timestamps are ISO 8601 UTC ("2025-12-25T23:21:23.000000Z"); anything else is dropped.
+const isoMillis = value => {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/.test(value)) return null;
+  return millis(Date.parse(value));
+};
+const partyHash = party => String(party?.hash || '').toLowerCase();
+// `native`: the /transactions page ({ items }); `tokens`: the /token-transfers pages of all listed tokens, concatenated ({ items }).
 export function parseBlockscout(native, tokens, address) {
   const self = getAddress(address).toLowerCase(), out = [];
   const listed = new Map(CHAINS.ethereum.tokens.map(t => [t.address.toLowerCase(), t]));
-  const list = data => Array.isArray(data?.result) ? data.result.slice(0, 200) : [];
+  const list = data => Array.isArray(data?.items) ? data.items.slice(0, 200) : [];
   for (const tx of list(native)) {
-    const hash = tx?.hash, time = seconds(tx?.timeStamp), from = String(tx?.from || '').toLowerCase(), to = String(tx?.to || '').toLowerCase();
+    const hash = tx?.hash, time = isoMillis(tx?.timestamp), from = partyHash(tx?.from), to = partyHash(tx?.to);
     if (typeof hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(hash) || time === null || !/^0x[0-9a-f]{40}$/.test(from) || !(to === '' || /^0x[0-9a-f]{40}$/.test(to)) ||
         typeof tx.value !== 'string' || !DIGITS.test(tx.value) || (from !== self && to !== self)) continue;
-    if (tx.value === '0') continue;             // a contract call (a token send is listed by tokentx)
-    out.push(row('ethereum', hash.toLowerCase(), time, direction(from, to, self), 'ETH', BigInt(tx.value), 18, from === self ? to : from, tx.isError === '1' || tx.txreceipt_status === '0'));
+    if (tx.value === '0') continue;             // a contract call (a token send is listed by token-transfers)
+    out.push(row('ethereum', hash.toLowerCase(), time, direction(from, to, self), 'ETH', BigInt(tx.value), 18, from === self ? to : from, tx.status === 'error'));
   }
   for (const tx of list(tokens)) {
-    const token = listed.get(String(tx?.contractAddress || '').toLowerCase());
-    const hash = tx?.hash, time = seconds(tx?.timeStamp), from = String(tx?.from || '').toLowerCase(), to = String(tx?.to || '').toLowerCase();
+    const token = listed.get(partyHash({ hash: tx?.token?.address_hash }));
+    const hash = tx?.transaction_hash, time = isoMillis(tx?.timestamp), from = partyHash(tx?.from), to = partyHash(tx?.to), value = tx?.total?.value;
     if (!token || typeof hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(hash) || time === null || !/^0x[0-9a-f]{40}$/.test(from) || !/^0x[0-9a-f]{40}$/.test(to) ||
-        typeof tx.value !== 'string' || !DIGITS.test(tx.value) || (from !== self && to !== self)) continue;
-    out.push(row('ethereum', hash.toLowerCase(), time, direction(from, to, self), token.symbol, BigInt(tx.value), token.decimals, from === self ? to : from, false));
+        typeof value !== 'string' || !DIGITS.test(value) || (from !== self && to !== self)) continue;
+    // The amount uses the wallet's own listed decimals, never total.decimals / token.decimals of the provider.
+    out.push(row('ethereum', hash.toLowerCase(), time, direction(from, to, self), token.symbol, BigInt(value), token.decimals, from === self ? to : from, false));
   }
   return sortRows(out);
 }
@@ -132,34 +153,45 @@ function waitBlockscout(delay, { signal, onStatus }) {
 }
 async function readEthereumHistory(address, options) {
   const a = getAddress(address).toLowerCase();
-  const url = (action, contract = '') => `${BLOCKSCOUT}?module=account&action=${action}&address=${a}${contract ? `&contractaddress=${contract}` : ''}&startblock=0&endblock=99999999&page=1&offset=${HISTORY_LIMIT}&sort=desc`;
+  const nativeUrl = `${BLOCKSCOUT}/addresses/${a}/transactions`;
+  const tokenUrl = contract => `${BLOCKSCOUT}/addresses/${a}/token-transfers?type=ERC-20&token=${contract}`;
   // One after the other, not in parallel: one request in flight per provider.
   // Tokens are asked per listed contract, as the app does (eth_rpc.c:650-660):
-  // an unfiltered tokentx of a busy address carries every spam token and
-  // passed the 256 KiB response bound (measured 2026-10-02).
-  const native = await blockscout(url('txlist'), options);
-  const tokens = { result: [] };
-  for (const token of CHAINS.ethereum.tokens) tokens.result.push(...((await blockscout(url('tokentx', token.address), options)).result || []));
+  // an unfiltered token list of a busy address carries every spam token and
+  // passed the 256 KiB default response bound (measured 2026-10-02). Only the
+  // first page (50 items) is read.
+  const native = await blockscout(nativeUrl, options);
+  const tokens = { items: [] };
+  for (const token of CHAINS.ethereum.tokens) tokens.items.push(...(await blockscout(tokenUrl(token.address), options)).items);
   return parseBlockscout(native, tokens, address);
 }
-// Blockscout answers "no transactions" with status "0"; core.js request()
-// would not refuse that, but the shape is checked here.
+// The wait before retrying a failed request, in milliseconds; null when the
+// refusal is not retried. 429: the provider's own reset. Transient 5xx: fixed.
+function blockscoutRetryDelay(error) {
+  if (error.status === 429) {
+    // Blockscout apps/block_scout_web/rate_limits.md, "Rate Limit Headers":
+    // X-RateLimit-Reset is the remaining time in milliseconds.
+    if (!/^\d+$/.test(error.rateLimitReset ?? '')) return null;
+    const delay = Number(error.rateLimitReset);
+    return Number.isSafeInteger(delay) ? delay : null;
+  }
+  return BLOCKSCOUT_TRANSIENT.has(error.status) ? BLOCKSCOUT_TRANSIENT_WAIT_MS : null;
+}
+// Blockscout v2 answers a page as { items: [...], next_page_params }; core.js
+// request() does not check that shape, so it is checked here.
 async function blockscout(url, options) {
   while (true) {
     let data;
-    try { data = await request(url, undefined, options); }
+    try { data = await request(url, undefined, { ...options, maxBytes: BLOCKSCOUT_MAX_BYTES }); }
     catch (error) {
       if (error.status === 429) options.retry.error = error;
-      if (error.status !== 429 || options.retry.remaining === 0 || !/^\d+$/.test(error.rateLimitReset ?? '')) throw error;
-      // Blockscout apps/block_scout_web/rate_limits.md, "Rate Limit Headers":
-      // X-RateLimit-Reset is the remaining time in milliseconds.
-      const delay = Number(error.rateLimitReset);
-      if (!Number.isSafeInteger(delay) || delay >= options.retry.deadline - Date.now()) throw error;
+      const delay = blockscoutRetryDelay(error);
+      if (delay === null || options.retry.remaining === 0 || delay >= options.retry.deadline - Date.now()) throw error;
       options.retry.remaining--;
       await waitBlockscout(delay, options);
       continue;
     }
-    if (!data || (data.status !== '1' && data.status !== '0') || !(Array.isArray(data.result) || data.result === null)) throw new Error('Unexpected history response.');
+    if (!data || !Array.isArray(data.items)) throw new Error('Unexpected history response.');
     return data;
   }
 }

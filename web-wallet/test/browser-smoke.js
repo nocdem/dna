@@ -17,7 +17,8 @@ import { CHAINS } from '../src/config.js';
 // at CHROMIUM_PATH, otherwise Playwright's own. jsqr and fixtures/nodus-addresses.json.
 // Leaves: SHOT_DIR/receive-page.png when SHOT_DIR is set; nothing else (fresh
 // browser context, closed with the server in finally).
-// Falsely passes: every provider and every broadcast is the script's mock; zero
+// Falsely passes: every provider and every broadcast is the script's mock (the Ethereum history fixture is
+// Blockscout API v2 shaped and models no rate limit or HTTP 500); zero
 // balances are forced visible by an init script (hiding is checked in
 // browser-portfolio.js); the footer version is compared with package.json, so a
 // dist built at another version fails, but a stale build of the same version passes.
@@ -52,7 +53,7 @@ await page.route('**/*', async route => {
   if (req.url().startsWith(url + '/')) return route.continue();
   if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': '*' } });
   // One received ETH transfer in the account history (Blockscout fixture).
-  if (await historyRead(route, { ethereum: address => [{ hash: '0x' + 'ab'.repeat(32), timeStamp: '1790000000', from: '0x' + '12'.repeat(20), to: address, value: '1500000000000000000', isError: '0', txreceipt_status: '1' }], seen: historySeen })) return;
+  if (await historyRead(route, { ethereum: address => [{ hash: '0x' + 'ab'.repeat(32), timestamp: '2026-09-21T10:13:20.000000Z', from: { hash: '0x' + '12'.repeat(20) }, to: { hash: address }, value: '1500000000000000000', status: 'ok', result: 'success' }], seen: historySeen })) return;
   if (await cellframeRead(route, { balance: cellframeBalance, fail: cellframeFail })) return;
   if (await portfolioRead(route, { ethereum: false })) return;
   if (await ixiosRead(route)) return;
@@ -330,15 +331,15 @@ try {
   await selectNetwork('ethereum');
   assert.equal(await page.locator('#receive-address').innerText(), '0xF278cF59F82eDcf871d630F28EcC8056f25C1cdb');
   assert.equal(await page.locator('#nodus-address-status').isVisible(), false);
-  // Account history (0.1.42): selecting Ethereum reads Blockscout once (txlist
-  // + one tokentx per listed token), and the received transfer is shown with
+  // Account history (0.1.42): selecting Ethereum reads Blockscout API v2 once (the
+  // address's transactions + one token-transfers per listed token), and the received transfer is shown with
   // its sender and an explorer link; a second selection within 30 minutes
   // does not read again (the provider limits requests).
   await page.waitForFunction(() => /\+1\.5 ETH/.test(document.querySelector('#history').textContent));
   await openPage('wallet-activity');
   assert.match(await page.locator('#history').innerText(), /from 0x121212…121212/);
   assert.equal(await page.locator('#history a').getAttribute('href'), 'https://etherscan.io/tx/0x' + 'ab'.repeat(32));
-  assert.deepEqual(historySeen.filter(s => s.startsWith('ethereum')), ['ethereum:txlist', 'ethereum:tokentx', 'ethereum:tokentx', 'ethereum:tokentx']);
+  assert.deepEqual(historySeen.filter(s => s.startsWith('ethereum')), ['ethereum:transactions', 'ethereum:token-transfers', 'ethereum:token-transfers', 'ethereum:token-transfers']);
   await walletView();
   await selectNetwork('bsc'); await selectNetwork('ethereum');
   assert.equal(historySeen.filter(s => s.startsWith('ethereum')).length, 4);

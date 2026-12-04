@@ -1,3 +1,7 @@
+// Security and bounds checks (node --test, no network, no browser; nothing left behind). The RT-05 cases prove the
+// RPC transport's response-size and JSON-shape bounds, including the per-request 1 MiB option used for Blockscout v2
+// history pages (src/core.js request maxBytes -> src/rpc-transport.js). They use mock fetchers only, so they do not
+// prove a live provider's sizes; a body of the right byte count but a different shape could falsely pass the size cases.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -60,6 +64,28 @@ test('RT-05 RPC bounds actual streams, declared sizes, JSON complexity and numer
   const body = JSON.stringify({ method: 'getTokenAccountsByOwner' });
   const largeValid = { value: Array.from({ length: 1000 }, () => ({ note: 'a'.repeat(400) })) };
   assert.ok((await rpcFetch(endpoint, { method: 'POST', body }, { fetcher: async () => Response.json(largeValid) })).ok);
+});
+// A valid JSON body of exactly `size` bytes (ASCII): 1000 small objects, within the JSON guards (4096 entries, 64 KiB strings).
+const jsonOfSize = size => {
+  const build = notes => JSON.stringify({ items: notes.map(note => ({ note })) });
+  const notes = Array(1000).fill('a'.repeat(Math.floor(size / 1000) - 20));
+  notes[0] += 'a'.repeat(size - build(notes).length);
+  const text = build(notes);
+  assert.equal(text.length, size);
+  return text;
+};
+test('RT-05 a per-request response bound (Blockscout v2, 1 MiB) widens only that request', async () => {
+  const mib = 1024 * 1024, maxBytes = mib;
+  // 1 MiB + 1 is refused even with the option; exactly 1 MiB and 600 KB pass with it.
+  await assert.rejects(request(endpoint, undefined, { fetcher: async () => new Response(jsonOfSize(mib + 1)), maxBytes }), /too large/);
+  assert.equal((await request(endpoint, undefined, { fetcher: async () => new Response(jsonOfSize(mib)), maxBytes })).items.length, 1000);
+  assert.equal((await request(endpoint, undefined, { fetcher: async () => new Response(jsonOfSize(600000)), maxBytes })).items.length, 1000);
+  // The same 300 KB body is refused without the option (default 256 KiB), and with an invalid option value.
+  await assert.rejects(request(endpoint, undefined, { fetcher: async () => new Response(jsonOfSize(300000)) }), /too large/);
+  for (const bad of [0, -1, 1.5, NaN, '1048576', Infinity]) await assert.rejects(request(endpoint, undefined, { fetcher: async () => new Response(jsonOfSize(300000)), maxBytes: bad }), /too large/, String(bad));
+  // The option also stops at the declared size and keeps the JSON guards.
+  await assert.rejects(rpcFetch(endpoint, {}, { fetcher: async () => new Response('{}', { headers: { 'content-length': String(mib + 1) } }), limit: maxBytes }), /too large/);
+  await assert.rejects(rpcFetch(endpoint, {}, { fetcher: async () => Response.json({ result: Array(4097).fill(1) }), limit: maxBytes }), /too many/);
 });
 test('RT-05 abort cancels a stalled response body', async () => {
   let cancelled = false;

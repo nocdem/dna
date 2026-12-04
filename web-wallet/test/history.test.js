@@ -1,6 +1,9 @@
 // Account history parsers (src/history.js): provider data is untrusted —
 // only well-formed transfers of THIS address in the wallet's listed assets
 // are kept; symbols and decimals come from the wallet's own config.
+// The Ethereum case feeds Blockscout API v2 fixtures (items[], ISO timestamps, from/to objects, total.value)
+// to parseBlockscout: pure functions, no network, nothing left behind. It can falsely pass if a fixture
+// drifts from the live v2 shape (checked by hand 2026-12-04, not by this file).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { TronWeb } from 'tronweb';
@@ -10,27 +13,45 @@ import { CHAINS } from '../src/config.js';
 const ME = '0xF278cF59F82eDcf871d630F28EcC8056f25C1cdb', me = ME.toLowerCase(), OTHER = '0x' + '12'.repeat(20);
 const h = n => '0x' + n.toString(16).padStart(64, '0');
 
-test('ethereum: native and listed-token transfers of this address, everything else dropped', () => {
-  const native = { result: [
-    { hash: h(1), timeStamp: '1790000000', from: OTHER, to: me, value: '1500000000000000000', isError: '0' },
-    { hash: h(2), timeStamp: '1790000100', from: me, to: OTHER, value: '1', isError: '1' },
-    { hash: h(3), timeStamp: '1790000200', from: me, to: OTHER, value: '0' },                 // contract call
-    { hash: h(4), timeStamp: '1790000300', from: OTHER, to: OTHER, value: '5' },              // not ours
-    { hash: 'x', timeStamp: '1790000400', from: OTHER, to: me, value: '5' },                  // bad hash
-    { hash: h(6), timeStamp: '1790000500', from: OTHER, to: me, value: '-5' },                // bad value
+test('ethereum (Blockscout v2): native and listed-token transfers of this address, everything else dropped', () => {
+  const party = hash => ({ hash });
+  const iso = n => new Date(1790000000000 + n * 1000).toISOString().replace('.000Z', '.000000Z');   // the provider's ISO form
+  const native = { items: [
+    { hash: h(1), timestamp: iso(0), from: party(OTHER), to: party(me), value: '1500000000000000000', status: 'ok', result: 'success' },       // in
+    { hash: h(2), timestamp: iso(100), from: party(me), to: party(OTHER), value: '1', status: 'error', result: 'out of gas' },                    // out, failed
+    { hash: h(3), timestamp: iso(200), from: party(me), to: party(OTHER), value: '0', status: 'ok' },                                              // contract call
+    { hash: h(4), timestamp: iso(300), from: party(OTHER), to: party(OTHER), value: '5', status: 'ok' },                                           // not ours
+    { hash: 'x', timestamp: iso(400), from: party(OTHER), to: party(me), value: '5', status: 'ok' },                                               // bad hash
+    { hash: h(6), timestamp: iso(500), from: party(OTHER), to: party(me), value: '-5', status: 'ok' },                                             // bad value
+    { hash: h(9), timestamp: iso(550), from: party(me), to: null, value: '7', status: 'ok' },                                                      // contract creation
+    { hash: h(10), timestamp: iso(560), from: party(me), to: party(me), value: '3', status: 'ok' },                                                // self
+    { hash: h(11), timestamp: 'yesterday', from: party(OTHER), to: party(me), value: '5', status: 'ok' },                                          // bad timestamp
+    { hash: h(12), timestamp: null, from: party(OTHER), to: party(me), value: '5', status: null },                                                 // pending: no time
+    { hash: h(13), timestamp: '2026-09-21T10:13:20+02:00', from: party(OTHER), to: party(me), value: '5', status: 'ok' },                          // not UTC ISO form
   ] };
   const usdt = CHAINS.ethereum.tokens.find(t => t.symbol === 'USDT');
-  const tokens = { result: [
-    { hash: h(7), timeStamp: '1790000600', from: OTHER, to: me, value: '2500000', contractAddress: usdt.address.toLowerCase(), tokenSymbol: 'FAKE', tokenDecimal: '18' },
-    { hash: h(8), timeStamp: '1790000700', from: OTHER, to: me, value: '9', contractAddress: '0x' + '99'.repeat(20) },   // unlisted token
+  const total = (value, decimals = '18') => ({ value, decimals });
+  const tokens = { items: [
+    { transaction_hash: h(7), timestamp: iso(600), from: party(OTHER), to: party(me), total: total('2500000'), token: { address_hash: usdt.address.toLowerCase(), symbol: 'FAKE', decimals: '18', type: 'ERC-20' }, log_index: 0 },
+    { transaction_hash: h(8), timestamp: iso(700), from: party(OTHER), to: party(me), total: total('9'), token: { address_hash: '0x' + '99'.repeat(20), symbol: 'USDT', decimals: '6', type: 'ERC-20' }, log_index: 1 },   // unlisted token
+    { transaction_hash: h(14), timestamp: iso(800), from: party(me), to: party(OTHER), total: total('1000000'), token: { address_hash: usdt.address.toUpperCase().replace('0X', '0x'), symbol: 'USDT' }, log_index: 2 },   // wrong-case contract
+    { transaction_hash: h(15), timestamp: 'x', from: party(OTHER), to: party(me), total: total('1000000'), token: { address_hash: usdt.address }, log_index: 3 },                                              // bad timestamp
+    { transaction_hash: h(16), timestamp: iso(900), from: party(OTHER), to: party(me), total: total('1.5'), token: { address_hash: usdt.address }, log_index: 4 },                                             // bad value
   ] };
   const rows = parseBlockscout(native, tokens, ME);
-  assert.deepEqual(rows.map(r => [r.hash, r.dir, r.symbol, r.amount, r.status]), [
-    [h(7), 'in', 'USDT', '2.5', 'confirmed'],
-    [h(2), 'out', 'ETH', '0.000000000000000001', 'failed'],
-    [h(1), 'in', 'ETH', '1.5', 'confirmed'],
+  assert.deepEqual(rows.map(r => [r.hash, r.dir, r.symbol, r.amount, r.status, r.time]), [
+    [h(14), 'out', 'USDT', '1.0', 'confirmed', 1790000800000],         // the wallet's own USDT decimals (6), not the provider's 18
+    [h(7), 'in', 'USDT', '2.5', 'confirmed', 1790000600000],
+    [h(10), 'self', 'ETH', '0.000000000000000003', 'confirmed', 1790000560000],
+    [h(9), 'out', 'ETH', '0.000000000000000007', 'confirmed', 1790000550000],
+    [h(2), 'out', 'ETH', '0.000000000000000001', 'failed', 1790000100000],
+    [h(1), 'in', 'ETH', '1.5', 'confirmed', 1790000000000],
   ]);
-  assert.equal(rows[2].peer, OTHER);
+  assert.equal(rows[5].peer, OTHER);
+  assert.equal(rows[3].peer, '', 'contract creation has no peer');
+  assert.deepEqual(parseBlockscout({ result: [{ hash: h(1) }] }, { items: 'x' }, ME), [], 'the v1 shape and a malformed list give no rows');
+  const many = { items: Array.from({ length: 300 }, (_, i) => ({ hash: h(100 + i), timestamp: iso(i), from: party(OTHER), to: party(me), value: '1', status: 'ok' })) };
+  assert.equal(parseBlockscout(many, { items: [] }, ME).length, HISTORY_LIMIT, 'at most 200 items are considered, 50 rows kept');
 });
 
 test('tron: TRX TransferContract and listed TRC20 only', () => {

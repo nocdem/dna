@@ -14,12 +14,14 @@ export function rawInteger(value) {
   if (!['string', 'number'].includes(typeof value) || !/^(0x[0-9a-f]{1,64}|\d{1,78})$/i.test(String(value))) throw new Error('RPC returned an invalid balance.');
   return BigInt(value);
 }
-export async function request(url, body, { signal, fetcher = fetch } = {}) {
+// `maxBytes` (optional): a larger response bound for this one request than the transport default
+// (rpc-transport.js); every other request keeps the default.
+export async function request(url, body, { signal, fetcher = fetch, maxBytes } = {}) {
   const timeout = AbortSignal.timeout(15000);
   const combined = signal ? AbortSignal.any([timeout, signal]) : timeout;
   let response;
   try {
-    response = await rpcFetch(url, { method: body ? 'POST' : 'GET', headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined, signal: combined }, { fetcher });
+    response = await rpcFetch(url, { method: body ? 'POST' : 'GET', headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined, signal: combined }, { fetcher, limit: maxBytes });
   } catch (error) {
     if (signal?.aborted) throw new Error('Request cancelled.');
     if (error.message?.startsWith('RPC response') || error.message === 'RPC returned invalid JSON.') throw error;

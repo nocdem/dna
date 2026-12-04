@@ -103,13 +103,15 @@ export async function rpcFetch(url, options = {}, config = {}) {
     throw error;
   }
 }
-async function fetchBounded(url, options = {}, { fetcher = fetch } = {}, note = {}) {
+// config.limit (optional, a positive safe integer): the response bound for this call instead of the default;
+// anything else is ignored and the default bound applies.
+async function fetchBounded(url, options = {}, { fetcher = fetch, limit } = {}, note = {}) {
   const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000);
   const endpoint = endpointUrl(url);
   await pacePublicRead(endpoint, options.body, signal);
   signal.throwIfAborted();
   const response = await fetcher(endpoint, { ...options, signal, redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer' });
-  const bytes = await boundedBytes(response, responseLimit(options.body), signal);
+  const bytes = await boundedBytes(response, Number.isSafeInteger(limit) && limit > 0 ? limit : responseLimit(options.body), signal);
   if (response.ok) {
     let data;
     try { data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
