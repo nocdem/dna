@@ -4492,6 +4492,14 @@ register_witness_test(test_utxo_owner_index)
 # compile flag; the generation >= 6 rows are deferred to WP3 (test header).
 if(NODUS_EVM_ENABLED)
     register_witness_test(test_hf9_trie_legs)
+    # HF-10 WP1 (plan docs/plans/approved/2026-12-04-hf10.md §4.3, §7.2,
+    # §7.4, §15 T-5 / T-16 module part): schema S21, the five generation-7
+    # trie legs (L9-L13), the second capture gate, v2_trie_dirty2, the
+    # generation-aware flush, the edge's trie part, the validator running
+    # totals, "NDS.SYS.v8". The trie is EVM-only; no environment, no
+    # compile flag; the engine-level rows (A-1 .. A through the real phases)
+    # are HF-10 WP7's (test header).
+    register_witness_test(test_hf10_trie_legs)
 endif()
 
 # HF-9 WP5, plan row T-10 (docs/plans/approved/2026-11-04-hf9.md §11, §12):
