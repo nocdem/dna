@@ -6201,13 +6201,6 @@ bool nodus_witness_evidence_admit(nodus_evidence_limiter_t *lim, int64_t now_ns)
                          NODUS_EVIDENCE_SUBMIT_INTERVAL_NS);
 }
 
-bool nodus_witness_evidence_predecode_admit(nodus_evidence_limiter_t *lim,
-                                            int64_t now_ns)
-{
-    return evidence_gcra(lim, now_ns, NODUS_EVIDENCE_PREDECODE_RATE_PER_SEC,
-                         NODUS_EVIDENCE_PREDECODE_INTERVAL_NS);
-}
-
 bool nodus_witness_evidence_conn_admit(nodus_evidence_limiter_t *lim,
                                        int64_t now_ns)
 {
@@ -6228,7 +6221,6 @@ static int evs_fail(int *err_code, char *err_msg, size_t err_cap, int code,
 }
 
 int nodus_witness_evidence_submit(nodus_evidence_limiter_t *conn_lim,
-                                  nodus_evidence_limiter_t *predecode_lim,
                                   nodus_evidence_limiter_t *lim,
                                   int64_t now_ns, cmt_evpool_t *pool,
                                   const uint8_t *payload, size_t len,
@@ -6250,7 +6242,7 @@ int nodus_witness_evidence_submit(nodus_evidence_limiter_t *conn_lim,
 
     if (out) *out = NULL;
     if (out_len) *out_len = 0;
-    if (!conn_lim || !predecode_lim || !lim || !out || !out_len || !err_code ||
+    if (!conn_lim || !lim || !out || !out_len || !err_code ||
         !err_msg || err_cap == 0)
         return -1;
     *err_code = 0;
@@ -6260,10 +6252,6 @@ int nodus_witness_evidence_submit(nodus_evidence_limiter_t *conn_lim,
      * below, only for a valid, new item (the commit verification it
      * guards), so malformed or duplicate submissions cannot spend it. */
     if (!nodus_witness_evidence_conn_admit(conn_lim, now_ns))
-        return evs_fail(err_code, err_msg, err_cap, NODUS_ERR_RATE_LIMITED,
-                        "evidence submission rate limit reached, ask another node");
-    /* the node-wide cap on decode work, whatever the number of connections */
-    if (!nodus_witness_evidence_predecode_admit(predecode_lim, now_ns))
         return evs_fail(err_code, err_msg, err_cap, NODUS_ERR_RATE_LIMITED,
                         "evidence submission rate limit reached, ask another node");
     if (!pool)
@@ -6352,12 +6340,10 @@ int nodus_witness_evidence_submit(nodus_evidence_limiter_t *conn_lim,
 
 static nodus_evidence_limiter_t g_evidence_limiter;
 
-/* The node-wide cap that counts every submission before any decode. The
- * per-connection bucket lives in the connection object itself
+/* The per-connection bucket lives in the connection object itself
  * (nodus_tcp_conn_t.evidence_tat_ns): it is created zeroed (a full bucket)
- * with the connection and freed with it, so opening many connections gives
- * each its own fresh bucket but the pre-decode cap bounds them all. */
-static nodus_evidence_limiter_t g_evidence_predecode;
+ * with the connection and freed with it. The transport's per-IP connection
+ * cap (NODUS_MAX_CONNS_PER_IP) bounds how many buckets one IP holds. */
 
 int nodus_witness_evidence_submit_conn(struct nodus_tcp_conn *conn,
                                        int64_t now_ns, cmt_evpool_t *pool,
@@ -6373,8 +6359,7 @@ int nodus_witness_evidence_submit_conn(struct nodus_tcp_conn *conn,
     if (!conn)
         return -1;
     conn_lim.tat_ns = conn->evidence_tat_ns;
-    rc = nodus_witness_evidence_submit(&conn_lim, &g_evidence_predecode,
-                                       &g_evidence_limiter, now_ns, pool,
+    rc = nodus_witness_evidence_submit(&conn_lim, &g_evidence_limiter, now_ns, pool,
                                        payload, len, txn_id, out, out_len,
                                        err_code, err_msg, err_cap);
     conn->evidence_tat_ns = conn_lim.tat_ns;   /* the bucket lives in conn */

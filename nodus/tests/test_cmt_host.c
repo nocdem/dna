@@ -7097,11 +7097,17 @@ static int t_hf10_branch2_gate(void)
     CHECK(cmt_evidence_item_hash(&items[0], want) == CMT_OK &&
           memcmp(hh.hash[0], want, 64) == 0, "(c) the item's hash");
 
-    /* (d) a malformed item is refused with the rule set in force */
+    /* (d) a malformed item is refused with the rule set in force. Its leaf
+     * is the canonical re-marshal of the decoded item, so an item that does
+     * not decode has no hash: the evidence hash itself answers REJECT (not
+     * FAULT), and the block keeps the header hash of the valid item. */
     tl_wrap(&items[0], raw, raw_len - 1u);
     b->evidence.byte_size = 0;
-    CHECK(cmt_evidence_data_hash(&b->evidence, b->header.evidence_hash)
-          == CMT_OK, "evidence hash 2");
+    {
+        uint8_t hx[64];
+        CHECK(cmt_evidence_data_hash(&b->evidence, hx) == CMT_REJECT,
+              "a malformed item has no evidence hash: REJECT, not FAULT");
+    }
     CHECK(nodus_cmt_host_validate_block(x.be, e.state, b) == CMT_REJECT,
           "(d) malformed branch 2: REJECT");
 

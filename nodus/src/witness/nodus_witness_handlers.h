@@ -227,15 +227,12 @@ int nodus_witness_light_block_serve(nodus_light_block_limiter_t *lim,
 #define NODUS_EVIDENCE_SUBMIT_INTERVAL_NS \
     (1000000000LL / (int64_t)NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC)
 
-/** A cheap node-wide cap that counts EVERY submission before any decode,
- *  set high enough that honest traffic never meets it: it bounds the total
- *  decode work whatever the number of connections. PLACEHOLDER. */
-#define NODUS_EVIDENCE_PREDECODE_RATE_PER_SEC 16 /* set by measurement, plan §5.4 */
-#define NODUS_EVIDENCE_PREDECODE_INTERVAL_NS \
-    (1000000000LL / (int64_t)NODUS_EVIDENCE_PREDECODE_RATE_PER_SEC)
-
 /** The per-connection rate in front of the cheap checks (a decode of up to
- *  1 MiB each). PLACEHOLDER, set by measurement like the node-wide one. */
+ *  1 MiB each). The transport already allows at most NODUS_MAX_CONNS_PER_IP
+ *  connections per peer IP (nodus_tcp.h), so the decode work one IP can
+ *  cause is bounded by that count times this rate. No node-wide bucket sits
+ *  in front of the decode: junk could drain it and refuse honest
+ *  submissions. PLACEHOLDER, set by measurement like the node-wide one. */
 #define NODUS_EVIDENCE_CONN_RATE_PER_SEC 2 /* set by measurement, plan §5.4 */
 #define NODUS_EVIDENCE_CONN_INTERVAL_NS \
     (1000000000LL / (int64_t)NODUS_EVIDENCE_CONN_RATE_PER_SEC)
@@ -253,10 +250,6 @@ bool nodus_witness_evidence_admit(nodus_evidence_limiter_t *lim,
 /** The same for one connection's bucket (NODUS_EVIDENCE_CONN_RATE_PER_SEC). */
 bool nodus_witness_evidence_conn_admit(nodus_evidence_limiter_t *lim,
                                        int64_t now_ns);
-/** The same for the node-wide pre-decode cap
- *  (NODUS_EVIDENCE_PREDECODE_RATE_PER_SEC). */
-bool nodus_witness_evidence_predecode_admit(nodus_evidence_limiter_t *lim,
-                                            int64_t now_ns);
 
 /**
  * Per-connection admission, decode, ValidateBasic, the cheap pool checks,
@@ -269,7 +262,6 @@ bool nodus_witness_evidence_predecode_admit(nodus_evidence_limiter_t *lim,
  *         NOT_FOUND, INTERNAL_ERROR).
  */
 int nodus_witness_evidence_submit(nodus_evidence_limiter_t *conn_lim,
-                                  nodus_evidence_limiter_t *predecode_lim,
                                   nodus_evidence_limiter_t *lim,
                                   int64_t now_ns, cmt_evpool_t *pool,
                                   const uint8_t *payload, size_t len,
@@ -282,8 +274,8 @@ struct nodus_tcp_conn;
 
 /** What the handler runs: `nodus_witness_evidence_submit` with the bucket
  *  stored IN the connection object (nodus_tcp_conn_t.evidence_tat_ns — it
- *  lives exactly as long as the connection) and the node's one pre-decode
- *  and node-wide limiters. */
+ *  lives exactly as long as the connection) and the node's one node-wide
+ *  limiter. */
 int nodus_witness_evidence_submit_conn(struct nodus_tcp_conn *conn,
                                        int64_t now_ns, cmt_evpool_t *pool,
                                        const uint8_t *payload, size_t len,

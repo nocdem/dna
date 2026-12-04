@@ -844,7 +844,7 @@ static int t_submit(mock_t *m)
     static tl_block_t         eqv;
     cmt_evpool_t              p;
     cmt_pb_evidence_t         ev;
-    nodus_evidence_limiter_t  lim, clim, pre;
+    nodus_evidence_limiter_t  lim, clim;
     uint8_t                  *raw = NULL, *pay = (uint8_t *)malloc(1u << 20);
     uint8_t                  *out = NULL;
     size_t                    plen, olen;
@@ -863,10 +863,9 @@ static int t_submit(mock_t *m)
     CHECK(cmt_evidence_item_hash(&ev, h) == CMT_OK, "hash");
     memset(&lim, 0, sizeof(lim));
     memset(&clim, 0, sizeof(clim));
-    memset(&pre, 0, sizeof(pre));
 
     /* valid: added */
-    CHECK(nodus_witness_evidence_submit(&clim, &pre, &lim, now, &p, pay, plen, 7, &out, &olen,
+    CHECK(nodus_witness_evidence_submit(&clim, &lim, now, &p, pay, plen, 7, &out, &olen,
                                         &ecode, emsg, sizeof(emsg)) == 0 &&
           olen > 0 && out[olen - 1] == 0x00, "valid: st 0");
     free(out); out = NULL;
@@ -877,27 +876,27 @@ static int t_submit(mock_t *m)
      * not RATE_LIMITED): malformed input never reaches, and never spends,
      * the node-wide budget; and no store is read */
     m->loads = 0;
-    CHECK(nodus_witness_evidence_submit(&clim, &pre, &lim, now, &p, (const uint8_t *)"\xff", 1,
+    CHECK(nodus_witness_evidence_submit(&clim, &lim, now, &p, (const uint8_t *)"\xff", 1,
                                         7, &out, &olen, &ecode, emsg,
                                         sizeof(emsg)) == -1 &&
           ecode == NODUS_ERR_PROTOCOL_ERROR && m->loads == 0,
           "malformed: cheap refusal, no read, node-wide budget untouched");
     now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
-    CHECK(nodus_witness_evidence_submit(&clim, &pre, &lim, now, NULL, pay, plen, 7, &out, &olen,
+    CHECK(nodus_witness_evidence_submit(&clim, &lim, now, NULL, pay, plen, 7, &out, &olen,
                                         &ecode, emsg, sizeof(emsg)) == -1 &&
           ecode == NODUS_ERR_NOT_FOUND, "no pool: not served");
     now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
     {
-        uint8_t  bad[8]; size_t bl;
+        uint8_t  bad[64]; size_t bl;   /* the whole request map, not just the body */
         CHECK(make_payload(bad, sizeof(bad), (const uint8_t *)"\x01\x02", 2, &bl) == 0 &&
-              nodus_witness_evidence_submit(&clim, &pre, &lim, now, &p, bad, bl, 7, &out, &olen,
+              nodus_witness_evidence_submit(&clim, &lim, now, &p, bad, bl, 7, &out, &olen,
                                             &ecode, emsg, sizeof(emsg)) == -1 &&
               ecode == NODUS_ERR_PROTOCOL_ERROR, "malformed body: PROTOCOL_ERROR");
     }
     now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
     mock_clear_store(m);
     m->fail_load = true;
-    CHECK(nodus_witness_evidence_submit(&clim, &pre, &lim, now, &p, pay, plen, 7, &out, &olen,
+    CHECK(nodus_witness_evidence_submit(&clim, &lim, now, &p, pay, plen, 7, &out, &olen,
                                         &ecode, emsg, sizeof(emsg)) == 0 &&
           out[olen - 1] == 0x02 && m->n_ent == 0,
           "a local read failure: st 2 (deferred), not an error");
@@ -905,14 +904,14 @@ static int t_submit(mock_t *m)
     m->fail_load = false;
     now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
     m->n_age = 2;
-    CHECK(nodus_witness_evidence_submit(&clim, &pre, &lim, now, &p, pay, plen, 7, &out, &olen,
+    CHECK(nodus_witness_evidence_submit(&clim, &lim, now, &p, pay, plen, 7, &out, &olen,
                                         &ecode, emsg, sizeof(emsg)) == 0 &&
           out[olen - 1] == 0x01, "expired: st 1 (invalid)");
     free(out); out = NULL;
     m->n_age = 50;
     now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
     m->active = false;
-    CHECK(nodus_witness_evidence_submit(&clim, &pre, &lim, now, &p, pay, plen, 7, &out, &olen,
+    CHECK(nodus_witness_evidence_submit(&clim, &lim, now, &p, pay, plen, 7, &out, &olen,
                                         &ecode, emsg, sizeof(emsg)) == 0 &&
           out[olen - 1] == 0x00 && m->n_ent == 0,
           "inert (rule set not in force): answered without adding");
@@ -938,7 +937,7 @@ static int t_limits(mock_t *m)
     static tl_block_t         e1, e2;
     cmt_evpool_t              p;
     cmt_pb_evidence_t         ev1, ev2;
-    nodus_evidence_limiter_t  gl, ca, cb, cc, pre;
+    nodus_evidence_limiter_t  gl, ca, cb, cc, cd;
     uint8_t                  *r1 = NULL, *r2 = NULL;
     uint8_t                  *p1 = (uint8_t *)malloc(1u << 20);
     uint8_t                  *p2 = (uint8_t *)malloc(1u << 20);
@@ -959,10 +958,10 @@ static int t_limits(mock_t *m)
           "payloads");
     memset(&gl, 0, sizeof(gl)); memset(&ca, 0, sizeof(ca));
     memset(&cb, 0, sizeof(cb)); memset(&cc, 0, sizeof(cc));
-    memset(&pre, 0, sizeof(pre));
+    memset(&cd, 0, sizeof(cd));
 
     for (i = 0; i < 10; i++) {                 /* the flood, one connection */
-        int rc = nodus_witness_evidence_submit(&ca, &pre, &gl, now, &p,
+        int rc = nodus_witness_evidence_submit(&ca, &gl, now, &p,
                      (const uint8_t *)"\xff", 1, 7, &out, &olen, &ecode, emsg,
                      sizeof(emsg));
         CHECK(rc == -1, "refused");
@@ -974,24 +973,24 @@ static int t_limits(mock_t *m)
           "the connection's own bucket cuts the flood off");
     CHECK(gl.tat_ns == 0, "and the node-wide bucket was never touched");
 
-    CHECK(nodus_witness_evidence_submit(&cb, &pre, &gl, now, &p, p1, l1, 7, &out, &olen,
+    CHECK(nodus_witness_evidence_submit(&cb, &gl, now, &p, p1, l1, 7, &out, &olen,
                                         &ecode, emsg, sizeof(emsg)) == 0 &&
           out[olen - 1] == 0x00, "a valid submission from another connection succeeds");
     free(out); out = NULL;
     tat = gl.tat_ns;
     CHECK(tat > now, "and it spent one node-wide token");
 
-    CHECK(nodus_witness_evidence_submit(&cc, &pre, &gl, now, &p, p1, l1, 7, &out, &olen,
+    CHECK(nodus_witness_evidence_submit(&cc, &gl, now, &p, p1, l1, 7, &out, &olen,
                                         &ecode, emsg, sizeof(emsg)) == 0 &&
           out[olen - 1] == 0x00 && gl.tat_ns == tat,
           "a duplicate is answered and NOT charged");
     free(out); out = NULL;
-    CHECK(nodus_witness_evidence_submit(&cc, &pre, &gl, now, &p, p2, l2, 7, &out, &olen,
+    CHECK(nodus_witness_evidence_submit(&cc, &gl, now, &p, p2, l2, 7, &out, &olen,
                                         &ecode, emsg, sizeof(emsg)) == -1 &&
           ecode == NODUS_ERR_RATE_LIMITED && gl.tat_ns == tat,
           "a fresh item with the node-wide budget spent: RATE_LIMITED");
-    m->active = false;
-    CHECK(nodus_witness_evidence_submit(&cc, &pre, &gl, now, &p, p2, l2, 7, &out, &olen,
+    m->active = false;   /* a fourth connection: cc has spent its own bucket */
+    CHECK(nodus_witness_evidence_submit(&cd, &gl, now, &p, p2, l2, 7, &out, &olen,
                                         &ecode, emsg, sizeof(emsg)) == 0 &&
           gl.tat_ns == tat, "an inert node answers without charging");
     free(out);
@@ -1002,10 +1001,12 @@ static int t_limits(mock_t *m)
     return 0;
 }
 
-/* ══ 10. the bucket lives in the connection, the pre-decode cap bounds all ═
- * PROVES: 64 connections that each send one garbage payload together get
- * exactly NODUS_EVIDENCE_PREDECODE_RATE_PER_SEC through to the decode — the
- * rest are RATE_LIMITED before any decode; a new connection object starts
+/* ══ 10. the bucket lives in the connection ═════════════════════════════
+ * PROVES: 64 connections that each send one garbage payload are each
+ * judged by their own bucket only — every one reaches the decode and is
+ * refused as PROTOCOL_ERROR, none is RATE_LIMITED by another connection's
+ * junk (no shared bucket in front of the decode that junk could drain; the
+ * transport's per-IP connection cap bounds the count); a new connection object starts
  * with its own full bucket (evidence_tat_ns == 0), spends it on its own,
  * and does not touch another connection's; a connection's bucket is a
  * field of the object, so it is gone with it (conn_alloc callocs, conn_free
@@ -1039,15 +1040,13 @@ static int t_conn(mock_t *m)
         if (ecode == NODUS_ERR_PROTOCOL_ERROR) n_proto++;
         if (ecode == NODUS_ERR_RATE_LIMITED) n_rate++;
     }
-    CHECK(n_proto == NODUS_EVIDENCE_PREDECODE_RATE_PER_SEC &&
-          n_rate == 64 - NODUS_EVIDENCE_PREDECODE_RATE_PER_SEC,
-          "64 connections of garbage reach the decode no more than the "
-          "pre-decode cap in total");
+    CHECK(n_proto == 64 && n_rate == 0,
+          "one connection's garbage never rate-limits another connection");
     for (i = 0; i < 64; i++) {
         free(c[i]);
     }
 
-    now += 10000000000LL;                      /* the caps have refilled */
+    now += 10000000000LL;                      /* the buckets have refilled */
     x = (nodus_tcp_conn_t *)calloc(1, sizeof(*x));
     y = (nodus_tcp_conn_t *)calloc(1, sizeof(*y));
     CHECK(x && y, "alloc");
