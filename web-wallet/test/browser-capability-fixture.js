@@ -12,7 +12,7 @@ export async function isolatedWallet(mode='web') {
  const extension=resolve(new URL('../dist-extension/unpacked',import.meta.url).pathname);
  const blocked=[],requests=[],errors=[],consoleErrors=[];
  const state={holdings:{'ethereum:USDT':'1000000','bsc:BNB':'1'},failures:['solana:SOL'],holdEthereum:false,pending:[],prepareEthereum:false,broadcasts:0};
- state.historyEthereum=address=>[{hash:'0x'+'c'.repeat(64),from:'0x0000000000000000000000000000000000000001',to:address,timeStamp:'1700000000',value:'314159000000000000',isError:'0',txreceipt_status:'1'}];
+ state.historyEthereum=address=>[{hash:'0x'+'c'.repeat(64),from:{hash:'0x0000000000000000000000000000000000000001'},to:{hash:address},timestamp:'2023-11-14T22:13:20.000000Z',value:'314159000000000000',status:'ok',result:'success'}];
  const server=createServer(async(req,res)=>{
   if(/^https?:\/\//.test(req.url)){blocked.push(req.url);res.writeHead(403);return res.end();}
   const path=resolve(root,'.'+decodeURIComponent(new URL(req.url,'http://localhost').pathname));

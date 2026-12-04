@@ -104,9 +104,11 @@ export async function rpcFetch(url, options = {}, config = {}) {
   }
 }
 // config.limit (optional, a positive safe integer): the response bound for this call instead of the default;
-// anything else is ignored and the default bound applies.
-async function fetchBounded(url, options = {}, { fetcher = fetch, limit } = {}, note = {}) {
-  const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000);
+// anything else is ignored and the default bound applies. config.timeout: the same rule for the
+// per-call time bound (default 15 s); only the Ethereum history reader passes it (history.js).
+async function fetchBounded(url, options = {}, { fetcher = fetch, limit, timeout } = {}, note = {}) {
+  const bound = AbortSignal.timeout(Number.isSafeInteger(timeout) && timeout > 0 ? timeout : 15000);
+  const signal = options.signal ? AbortSignal.any([options.signal, bound]) : bound;
   const endpoint = endpointUrl(url);
   await pacePublicRead(endpoint, options.body, signal);
   signal.throwIfAborted();

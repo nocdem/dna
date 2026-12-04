@@ -109,7 +109,7 @@ for(const mode of (process.env.CAPABILITY_BROWSER_MODE||'web,connect,extension')
   for(const id of ['nav-earn','nav-vaults','nav-evm'])assert.equal(await page.locator('#'+id).isVisible(),false);
   // The extension's Settings is a bottom-bar button (UI pack 2026-11-03); web and Connect keep the rail gear.
   await (mode==='extension'?page.locator('#extension-bottom-bar button[aria-label="Settings"]'):nav('settings')).click();assert.equal(await page.locator('#page-settings').isVisible(),true);
-  run.state.historyEthereum=address=>[{hash:'0x'+'c'.repeat(64),from:'0x0000000000000000000000000000000000000001',to:address,timeStamp:'1700000000',value:'314159000000000000',isError:'0',txreceipt_status:'1'}];
+  run.state.historyEthereum=address=>[{hash:'0x'+'c'.repeat(64),from:{hash:'0x0000000000000000000000000000000000000001'},to:{hash:address},timestamp:'2023-11-14T22:13:20.000000Z',value:'314159000000000000',status:'ok',result:'success'}];
   await select('ethereum');await nav('wallet-activity').click();await page.locator('#history-refresh').click();
   await page.waitForFunction(()=>document.querySelector('#history').textContent.includes('0.314159'));
   await nav('send').click();assert.equal(await page.locator('#page-send').isVisible(),true);assert.equal(await page.locator('#receive-panel').isVisible(),false);

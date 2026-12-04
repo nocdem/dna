@@ -182,7 +182,12 @@ function blockscoutRetryDelay(error) {
 async function blockscout(url, options) {
   while (true) {
     let data;
-    try { data = await request(url, undefined, { ...options, maxBytes: BLOCKSCOUT_MAX_BYTES }); }
+    // Per-request bound = the rest of the whole-read deadline, not the generic
+    // 15 s. Measured in Chromium 2026-12-04: a token-filtered transfer query
+    // took 9-15 s on an active address (0x9522…afe5: USDT 9.1-11.8 s, DAI
+    // 14.3 s and once over 15 s) and 47-104 s on vitalik.eth, so 15 s cut off
+    // ordinary reads. The two-minute read deadline above stays the bound.
+    try { data = await request(url, undefined, { ...options, maxBytes: BLOCKSCOUT_MAX_BYTES, timeoutMs: Math.max(1, options.retry.deadline - Date.now()) }); }
     catch (error) {
       if (error.status === 429) options.retry.error = error;
       const delay = blockscoutRetryDelay(error);
