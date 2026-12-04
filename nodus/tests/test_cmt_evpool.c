@@ -843,7 +843,7 @@ static int t_submit(mock_t *m)
     static tl_block_t         eqv;
     cmt_evpool_t              p;
     cmt_pb_evidence_t         ev;
-    nodus_evidence_limiter_t  lim;
+    nodus_evidence_limiter_t  lim, clim;
     uint8_t                  *raw = NULL, *pay = (uint8_t *)malloc(1u << 20);
     uint8_t                  *out = NULL;
     size_t                    plen, olen;
@@ -861,39 +861,41 @@ static int t_submit(mock_t *m)
                        &plen) == 0, "payload");
     CHECK(cmt_evidence_item_hash(&ev, h) == CMT_OK, "hash");
     memset(&lim, 0, sizeof(lim));
+    memset(&clim, 0, sizeof(clim));
 
     /* valid: added */
-    CHECK(nodus_witness_evidence_submit(&lim, now, &p, pay, plen, 7, &out, &olen,
+    CHECK(nodus_witness_evidence_submit(&clim, &lim, now, &p, pay, plen, 7, &out, &olen,
                                         &ecode, emsg, sizeof(emsg)) == 0 &&
           olen > 0 && out[olen - 1] == 0x00, "valid: st 0");
     free(out); out = NULL;
     CHECK(s_has(m, 7, h, &f) == CMT_OK && f, "and pending");
 
-    /* the bucket (1 token): a second request at the same instant is refused
-     * BEFORE any decode — a garbage payload still says RATE_LIMITED, and no
-     * store is read */
+    /* the node-wide bucket (1 token) is now spent; a garbage payload at the
+     * same instant is still answered by the CHEAP checks (PROTOCOL_ERROR,
+     * not RATE_LIMITED): malformed input never reaches, and never spends,
+     * the node-wide budget; and no store is read */
     m->loads = 0;
-    CHECK(nodus_witness_evidence_submit(&lim, now, &p, (const uint8_t *)"\xff", 1,
+    CHECK(nodus_witness_evidence_submit(&clim, &lim, now, &p, (const uint8_t *)"\xff", 1,
                                         7, &out, &olen, &ecode, emsg,
                                         sizeof(emsg)) == -1 &&
-          ecode == NODUS_ERR_RATE_LIMITED && m->loads == 0,
-          "refused before decode and before any read");
+          ecode == NODUS_ERR_PROTOCOL_ERROR && m->loads == 0,
+          "malformed: cheap refusal, no read, node-wide budget untouched");
     now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
-    CHECK(nodus_witness_evidence_submit(&lim, now, NULL, pay, plen, 7, &out, &olen,
+    CHECK(nodus_witness_evidence_submit(&clim, &lim, now, NULL, pay, plen, 7, &out, &olen,
                                         &ecode, emsg, sizeof(emsg)) == -1 &&
           ecode == NODUS_ERR_NOT_FOUND, "no pool: not served");
     now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
     {
         uint8_t  bad[8]; size_t bl;
         CHECK(make_payload(bad, sizeof(bad), (const uint8_t *)"\x01\x02", 2, &bl) == 0 &&
-              nodus_witness_evidence_submit(&lim, now, &p, bad, bl, 7, &out, &olen,
+              nodus_witness_evidence_submit(&clim, &lim, now, &p, bad, bl, 7, &out, &olen,
                                             &ecode, emsg, sizeof(emsg)) == -1 &&
               ecode == NODUS_ERR_PROTOCOL_ERROR, "malformed body: PROTOCOL_ERROR");
     }
     now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
     mock_clear_store(m);
     m->fail_load = true;
-    CHECK(nodus_witness_evidence_submit(&lim, now, &p, pay, plen, 7, &out, &olen,
+    CHECK(nodus_witness_evidence_submit(&clim, &lim, now, &p, pay, plen, 7, &out, &olen,
                                         &ecode, emsg, sizeof(emsg)) == 0 &&
           out[olen - 1] == 0x02 && m->n_ent == 0,
           "a local read failure: st 2 (deferred), not an error");
@@ -901,20 +903,97 @@ static int t_submit(mock_t *m)
     m->fail_load = false;
     now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
     m->n_age = 2;
-    CHECK(nodus_witness_evidence_submit(&lim, now, &p, pay, plen, 7, &out, &olen,
+    CHECK(nodus_witness_evidence_submit(&clim, &lim, now, &p, pay, plen, 7, &out, &olen,
                                         &ecode, emsg, sizeof(emsg)) == 0 &&
           out[olen - 1] == 0x01, "expired: st 1 (invalid)");
     free(out); out = NULL;
     m->n_age = 50;
     now += NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
     m->active = false;
-    CHECK(nodus_witness_evidence_submit(&lim, now, &p, pay, plen, 7, &out, &olen,
+    CHECK(nodus_witness_evidence_submit(&clim, &lim, now, &p, pay, plen, 7, &out, &olen,
                                         &ecode, emsg, sizeof(emsg)) == 0 &&
           out[olen - 1] == 0x00 && m->n_ent == 0,
           "inert (rule set not in force): answered without adding");
     free(out);
     OK();
     free(raw); free(pay);
+    mock_clear_store(m);
+    cmt_evpool_free(&p);
+    return 0;
+}
+
+/* ══ 9. the limiters: order and starvation ═════════════════════════════
+ * PROVES: a flood of malformed submissions from ONE connection is cut off
+ * by that connection's bucket and never touches the node-wide bucket, so a
+ * valid submission from ANOTHER connection still succeeds; a duplicate (or
+ * an inert node) is answered without spending the node-wide token, while a
+ * fresh item with the node-wide bucket spent is still RATE_LIMITED.
+ * HOW IT CAN LIE: the buckets are driven with the test's own instants; the
+ * per-connection table of the handler (keyed by connection object) is not
+ * exercised here, only the function it feeds. */
+static int t_limits(mock_t *m)
+{
+    static tl_block_t         e1, e2;
+    cmt_evpool_t              p;
+    cmt_pb_evidence_t         ev1, ev2;
+    nodus_evidence_limiter_t  gl, ca, cb, cc;
+    uint8_t                  *r1 = NULL, *r2 = NULL;
+    uint8_t                  *p1 = (uint8_t *)malloc(1u << 20);
+    uint8_t                  *p2 = (uint8_t *)malloc(1u << 20);
+    uint8_t                  *out = NULL;
+    size_t                    l1, l2, olen;
+    int                       ecode, i, n_proto = 0, n_rate = 0;
+    char                      emsg[128];
+    int64_t                   now = 50000000000LL, tat;
+
+    CHECK(p1 && p2 && pool_init(&p, m) == 0, "init");
+    m->active = true; m->tip = CHAIN_LEN; m->n_age = 50;
+    CHECK(tl_block(&e1, "test", 7, 0, 0, 5, 1, 5, T0 + 7, 0x21, 0x14) == 0 &&
+          tl_block(&e2, "test", 7, 0, 0, 5, 1, 5, T0 + 7, 0x22, 0x14) == 0, "blocks");
+    CHECK(mk_lca(m, &ev1, &r1, &e1, 7, 5, 5, T0 + 7) == 0 &&
+          mk_lca(m, &ev2, &r2, &e2, 7, 5, 5, T0 + 7) == 0, "lca");
+    CHECK(make_payload(p1, 1u << 20, r1, ev1.light_client_attack_evidence.len, &l1) == 0 &&
+          make_payload(p2, 1u << 20, r2, ev2.light_client_attack_evidence.len, &l2) == 0,
+          "payloads");
+    memset(&gl, 0, sizeof(gl)); memset(&ca, 0, sizeof(ca));
+    memset(&cb, 0, sizeof(cb)); memset(&cc, 0, sizeof(cc));
+
+    for (i = 0; i < 10; i++) {                 /* the flood, one connection */
+        int rc = nodus_witness_evidence_submit(&ca, &gl, now, &p,
+                     (const uint8_t *)"\xff", 1, 7, &out, &olen, &ecode, emsg,
+                     sizeof(emsg));
+        CHECK(rc == -1, "refused");
+        if (ecode == NODUS_ERR_PROTOCOL_ERROR) n_proto++;
+        if (ecode == NODUS_ERR_RATE_LIMITED) n_rate++;
+    }
+    CHECK(n_proto == NODUS_EVIDENCE_CONN_RATE_PER_SEC &&
+          n_rate == 10 - NODUS_EVIDENCE_CONN_RATE_PER_SEC,
+          "the connection's own bucket cuts the flood off");
+    CHECK(gl.tat_ns == 0, "and the node-wide bucket was never touched");
+
+    CHECK(nodus_witness_evidence_submit(&cb, &gl, now, &p, p1, l1, 7, &out, &olen,
+                                        &ecode, emsg, sizeof(emsg)) == 0 &&
+          out[olen - 1] == 0x00, "a valid submission from another connection succeeds");
+    free(out); out = NULL;
+    tat = gl.tat_ns;
+    CHECK(tat > now, "and it spent one node-wide token");
+
+    CHECK(nodus_witness_evidence_submit(&cc, &gl, now, &p, p1, l1, 7, &out, &olen,
+                                        &ecode, emsg, sizeof(emsg)) == 0 &&
+          out[olen - 1] == 0x00 && gl.tat_ns == tat,
+          "a duplicate is answered and NOT charged");
+    free(out); out = NULL;
+    CHECK(nodus_witness_evidence_submit(&cc, &gl, now, &p, p2, l2, 7, &out, &olen,
+                                        &ecode, emsg, sizeof(emsg)) == -1 &&
+          ecode == NODUS_ERR_RATE_LIMITED && gl.tat_ns == tat,
+          "a fresh item with the node-wide budget spent: RATE_LIMITED");
+    m->active = false;
+    CHECK(nodus_witness_evidence_submit(&cc, &gl, now, &p, p2, l2, 7, &out, &olen,
+                                        &ecode, emsg, sizeof(emsg)) == 0 &&
+          gl.tat_ns == tat, "an inert node answers without charging");
+    free(out);
+    OK();
+    free(r1); free(r2); free(p1); free(p2);
     mock_clear_store(m);
     cmt_evpool_free(&p);
     return 0;
@@ -946,6 +1025,7 @@ int main(void)
     if (t_evr(&m) != 0) return 1;
     if (t_broadcast(&m) != 0) return 1;
     if (t_submit(&m) != 0) return 1;
+    if (t_limits(&m) != 0) return 1;
     free(m.chain);
     tl_free();
     printf("test_cmt_evpool: %d checks OK\n", g_checks);

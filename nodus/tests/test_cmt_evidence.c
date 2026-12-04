@@ -760,6 +760,132 @@ static int t_lca(void)
         OK();
     }
 
+    /* parser differential (the reference MERGES a repeated singular message
+     * field, this port REPLACES it): a repeat is refused; fields in a
+     * different order decode identically, are accepted and normalised; a
+     * canonical form LARGER than the received one is sized from its real
+     * length */
+    {
+        struct { size_t off, len; int num; } sp[16];
+        size_t   n_sp = 0, i = 0, k, o;
+        uint8_t *b2 = (uint8_t *)malloc(raw_len * 2u + 64u);
+        uint8_t *cb = (uint8_t *)malloc(raw_len + 4096u);
+        size_t   b2_len, cb_len = 0, bound;
+        cmt_pb_evidence_t w2;
+        uint8_t  r1[CMT_TMHASH_SIZE], r2[CMT_TMHASH_SIZE];
+
+        CHECK(b2 != NULL && cb != NULL, "alloc");
+        /* the top-level fields of the canonical body (single-byte tags) */
+        while (i < raw_len && n_sp < 16) {
+            size_t start = i, l = 0, sh = 0;
+            int    wt = raw[i] & 7, num = raw[i] >> 3;
+
+            i++;
+            if (wt == 0) {
+                while (raw[i++] & 0x80) { }
+            } else {
+                for (;; ) {
+                    uint8_t c = raw[i++];
+                    l |= (size_t)(c & 0x7f) << sh;
+                    sh += 7;
+                    if (!(c & 0x80)) break;
+                }
+                i += l;
+            }
+            sp[n_sp].off = start; sp[n_sp].len = i - start; sp[n_sp].num = num;
+            n_sp++;
+        }
+        CHECK(i == raw_len && n_sp >= 4, "span scan");
+
+        /* a repeated singular message: field 1 twice, then field 5 twice */
+        for (k = 0; k < n_sp; k++) {
+            if (sp[k].num == 1 || sp[k].num == 5) {
+                memcpy(b2, raw, raw_len);
+                memcpy(b2 + raw_len, raw + sp[k].off, sp[k].len);
+                CHECK(cmt_lca_decode(b2, raw_len + sp[k].len, &back) == CMT_REJECT,
+                      "decode refuses a repeated singular message field");
+                tl_wrap(&w2, b2, raw_len + sp[k].len);
+                CHECK(cmt_evidence_item_validate(&w2) == CMT_REJECT,
+                      "and so does the item");
+            }
+        }
+        /* a known message field with the wrong wire type */
+        memcpy(b2, raw, raw_len);
+        b2[sp[0].off] = (uint8_t)((1 << 3) | 0);        /* field 1 as varint */
+        CHECK(cmt_lca_decode(b2, raw_len, &back) == CMT_REJECT, "wire type mismatch");
+        OK();
+
+        /* the same fields in another order: 5, 4, 2, 3.., 1 */
+        o = 0;
+        for (k = n_sp; k > 0; k--) {
+            if (sp[k - 1].num == 5 || sp[k - 1].num == 4 || sp[k - 1].num == 2) {
+                memcpy(b2 + o, raw + sp[k - 1].off, sp[k - 1].len);
+                o += sp[k - 1].len;
+            }
+        }
+        for (k = 0; k < n_sp; k++) {
+            if (sp[k].num == 3) {
+                memcpy(b2 + o, raw + sp[k].off, sp[k].len);
+                o += sp[k].len;
+            }
+        }
+        for (k = 0; k < n_sp; k++) {
+            if (sp[k].num == 1) {
+                memcpy(b2 + o, raw + sp[k].off, sp[k].len);
+                o += sp[k].len;
+            }
+        }
+        b2_len = o;
+        CHECK(b2_len == raw_len && memcmp(b2, raw, raw_len) != 0,
+              "a genuinely reordered body");
+        tl_wrap(&w2, b2, b2_len);
+        CHECK(cmt_evidence_item_validate(&w2) == CMT_OK, "reordered: accepted");
+        CHECK(cmt_evidence_item_hash(&w2, got) == CMT_OK &&
+              memcmp(got, want, CMT_TMHASH_SIZE) == 0, "same hash");
+        CHECK(cmt_evidence_item_bytes(&w2, cb, raw_len + 4096u, &cb_len) == CMT_OK &&
+              cb_len == raw_len && memcmp(cb, raw, raw_len) == 0,
+              "normalised to the canonical bytes");
+        {
+            uint8_t *canon = NULL;
+            cmt_pb_evidence_t c;
+
+            CHECK(cmt_evidence_item_canonical(&w2, &canon, &c) == CMT_OK &&
+                  c.light_client_attack_evidence.len == raw_len &&
+                  memcmp(c.light_client_attack_evidence.data, raw, raw_len) == 0,
+                  "the stored form is the canonical body");
+            free(canon);
+        }
+        OK();
+
+        /* a body whose canonical form is LARGER than its received form:
+         * the timestamp (field 5, ALWAYS written) is left out */
+        o = 0;
+        for (k = 0; k < n_sp; k++) {
+            if (sp[k].num != 5) {
+                memcpy(b2 + o, raw + sp[k].off, sp[k].len);
+                o += sp[k].len;
+            }
+        }
+        tl_wrap(&w2, b2, o);
+        CHECK(cmt_evidence_item_validate(&w2) == CMT_OK, "accepted");
+        bound = cmt_evidence_item_upper_bound(&w2);
+        CHECK(cmt_evidence_item_bytes(&w2, cb, raw_len + 4096u, &cb_len) == CMT_OK &&
+              cb_len > o, "the canonical form is larger than what was received");
+        CHECK(bound >= cb_len && bound > 0u,
+              "the size bound covers the real canonical length");
+        CHECK(cmt_evidence_list_hash(&w2, 1, r1) == CMT_OK, "list hash");
+        {
+            cmt_pb_evidence_t cw;
+
+            tl_wrap(&cw, cb, cb_len);
+            CHECK(cmt_evidence_list_hash(&cw, 1, r2) == CMT_OK &&
+                  memcmp(r1, r2, CMT_TMHASH_SIZE) == 0,
+                  "and the list leaf is the canonical form's");
+        }
+        OK();
+        free(b2); free(cb);
+    }
+
     /* the list hash takes the RAW bytes as the leaf, and Has finds it */
     {
         uint8_t          root[CMT_TMHASH_SIZE], root2[CMT_TMHASH_SIZE];

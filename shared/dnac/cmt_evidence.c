@@ -538,6 +538,88 @@ int cmt_lca_validate_basic(const cmt_lca_evidence_t *l)
                                           CMT_BLOCK_PROTOCOL);   /* :378 */
 }
 
+/* ── no repeated singular message field ────────────────────────────────
+ * The reference's generated decoder MERGES a repeated singular message
+ * field; this port's decoders REPLACE it (cmt_pb, cmt_light_block). A body
+ * with such a repeat could decode to different evidence here than in the
+ * reference, so it is REFUSED before any decoder runs: every singular
+ * message field of the evidence, light block, signed header, header,
+ * block id, commit, commit signature, validator set and validator may
+ * occur at most once, and a known message field must have wire type 2.
+ * Field numbers: evidence.proto:27-33, types.proto:27-41, :47-72, :106-120,
+ * :156-164, validator.proto:21-32. */
+enum { SC_LEAF = 0, SC_LCA, SC_LB, SC_SH, SC_HDR, SC_BID, SC_COMMIT, SC_CSIG,
+       SC_VS, SC_VAL };
+typedef struct { uint8_t field; uint8_t sub; uint8_t rep; } sc_field_t;
+
+static const sc_field_t SC_T_LCA[]    = { {1, SC_LB, 0}, {3, SC_VAL, 1},
+                                          {5, SC_LEAF, 0}, {0, 0, 0} };
+static const sc_field_t SC_T_LB[]     = { {1, SC_SH, 0}, {2, SC_VS, 0}, {0, 0, 0} };
+static const sc_field_t SC_T_SH[]     = { {1, SC_HDR, 0}, {2, SC_COMMIT, 0}, {0, 0, 0} };
+static const sc_field_t SC_T_HDR[]    = { {1, SC_LEAF, 0}, {4, SC_LEAF, 0},
+                                          {5, SC_BID, 0}, {0, 0, 0} };
+static const sc_field_t SC_T_BID[]    = { {2, SC_LEAF, 0}, {0, 0, 0} };
+static const sc_field_t SC_T_COMMIT[] = { {3, SC_BID, 0}, {4, SC_CSIG, 1}, {0, 0, 0} };
+static const sc_field_t SC_T_CSIG[]   = { {3, SC_LEAF, 0}, {0, 0, 0} };
+static const sc_field_t SC_T_VS[]     = { {1, SC_VAL, 1}, {2, SC_VAL, 0}, {0, 0, 0} };
+static const sc_field_t SC_T_VAL[]    = { {2, SC_LEAF, 0}, {0, 0, 0} };
+
+static int scan_singular(const uint8_t *in, size_t len, int msg)
+{
+    const sc_field_t *t;
+    uint32_t          seen = 0;
+    size_t            i = 0;
+
+    switch (msg) {
+    case SC_LCA:    t = SC_T_LCA; break;
+    case SC_LB:     t = SC_T_LB; break;
+    case SC_SH:     t = SC_T_SH; break;
+    case SC_HDR:    t = SC_T_HDR; break;
+    case SC_BID:    t = SC_T_BID; break;
+    case SC_COMMIT: t = SC_T_COMMIT; break;
+    case SC_CSIG:   t = SC_T_CSIG; break;
+    case SC_VS:     t = SC_T_VS; break;
+    case SC_VAL:    t = SC_T_VAL; break;
+    default:        return CMT_OK;
+    }
+    while (i < len) {
+        int32_t        fieldnum;
+        uint32_t       wt;
+        size_t         start = i, k;
+        const uint8_t *p;
+        size_t         n;
+
+        if (r_tag(in, len, &i, &fieldnum, &wt) != CMT_OK) {
+            return CMT_REJECT;
+        }
+        for (k = 0; t[k].field != 0u; k++) {
+            if ((int32_t)t[k].field != fieldnum) {
+                continue;
+            }
+            if (wt != 2u || r_ld(in, len, &i, &p, &n) != CMT_OK) {
+                return CMT_REJECT;           /* wire type mismatch */
+            }
+            if (!t[k].rep) {
+                if (seen & (1u << k)) {
+                    return CMT_REJECT;       /* repeated singular message */
+                }
+                seen |= 1u << k;
+            }
+            if (scan_singular(p, n, t[k].sub) != CMT_OK) {
+                return CMT_REJECT;
+            }
+            break;
+        }
+        if (t[k].field == 0u) {              /* not a message field here */
+            i = start;
+            if (pb_skip(in, len, &i) != CMT_OK) {
+                return CMT_REJECT;
+            }
+        }
+    }
+    return CMT_OK;
+}
+
 /* cometbft@v0.38.26 types/evidence.go:381-421 (the decode of the body) */
 int cmt_lca_decode(const uint8_t *in, size_t len, cmt_lca_evidence_t *out)
 {
@@ -547,6 +629,10 @@ int cmt_lca_decode(const uint8_t *in, size_t len, cmt_lca_evidence_t *out)
 
     if (out == NULL || (in == NULL && len != 0u)) {
         return CMT_FAULT;
+    }
+    if (scan_singular(in, len, SC_LCA) != CMT_OK) {
+        memset(out, 0, sizeof(*out));
+        return CMT_REJECT;
     }
     memset(out, 0, sizeof(*out));
     out->timestamp = CMT_TIME_ZERO;
@@ -575,8 +661,9 @@ int cmt_lca_decode(const uint8_t *in, size_t len, cmt_lca_evidence_t *out)
                     goto fail;
                 }
             }
-            /* A repeated field REPLACES here, where the generated decoder
-             * merges (deviation noted: the port's decoder convention). */
+            /* a repeat of this singular message never reaches here:
+             * scan_singular refuses it (the generated decoder would MERGE,
+             * this port's decoders REPLACE) */
             rc = cmt_light_block_decode(p, n, CMT_BLOCK_PROTOCOL,
                                         out->conflicting_block);
             if (rc != CMT_OK) {
@@ -907,11 +994,59 @@ size_t cmt_evidence_item_upper_bound(const cmt_pb_evidence_t *ev)
         return cmt_dve_upper_bound(&ev->duplicate_vote_evidence);
     }
     if (ev->has_light_client_attack_evidence) {
-        /* the canonical re-marshal is what is hashed; it can differ from
-         * the received bytes by a few omitted or added default fields */
-        return ev->light_client_attack_evidence.len + 1024u;
+        /* The bound is sized from the REAL canonical re-marshal, which is
+         * what is hashed and stored (it can be larger than the received
+         * bytes: an omitted field the canonical form writes), and never
+         * below the received length. 0 = the item does not decode. */
+        cmt_lca_evidence_t l;
+        uint8_t           *re = NULL;
+        size_t             re_len = 0, raw = ev->light_client_attack_evidence.len;
+        int                rc;
+
+        if (cmt_lca_decode(ev->light_client_attack_evidence.data, raw, &l)
+            != CMT_OK) {
+            return 0u;
+        }
+        rc = cmt_lca_bytes(&l, &re, &re_len);
+        cmt_lca_release(&l);
+        free(re);
+        if (rc != CMT_OK) {
+            return 0u;
+        }
+        return (re_len > raw ? re_len : raw) + 1u;
     }
     return 0u;
+}
+
+int cmt_evidence_item_canonical(const cmt_pb_evidence_t *ev, uint8_t **buf,
+                                cmt_pb_evidence_t *out)
+{
+    cmt_lca_evidence_t l;
+    size_t             n = 0;
+    int                rc;
+
+    if (ev == NULL || buf == NULL || out == NULL) {
+        return CMT_FAULT;
+    }
+    *buf = NULL;
+    *out = *ev;
+    if (!ev->has_light_client_attack_evidence ||
+        ev->has_duplicate_vote_evidence) {
+        return CMT_OK;                  /* branch 1 has one encoding */
+    }
+    rc = cmt_lca_decode(ev->light_client_attack_evidence.data,
+                        ev->light_client_attack_evidence.len, &l);
+    if (rc != CMT_OK) {
+        return rc;
+    }
+    rc = cmt_lca_bytes(&l, buf, &n);
+    cmt_lca_release(&l);
+    if (rc != CMT_OK) {
+        return rc;
+    }
+    out->light_client_attack_evidence.data = *buf;
+    out->light_client_attack_evidence.len  = n;
+    return CMT_OK;
 }
 
 int cmt_evidence_item_bytes(const cmt_pb_evidence_t *ev, uint8_t *out,

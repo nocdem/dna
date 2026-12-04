@@ -6175,21 +6175,37 @@ _Static_assert(NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC > 0 &&
                    1000000000LL % NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC == 0,
                "the evidence interval must be a whole number of nanoseconds");
 
-/* The same GCRA bucket as nodus_witness_light_block_admit. */
-bool nodus_witness_evidence_admit(nodus_evidence_limiter_t *lim, int64_t now_ns)
+_Static_assert(NODUS_EVIDENCE_CONN_RATE_PER_SEC > 0 &&
+                   1000000000LL % NODUS_EVIDENCE_CONN_RATE_PER_SEC == 0,
+               "the connection interval must be a whole number of nanoseconds");
+
+/* The same GCRA bucket as nodus_witness_light_block_admit, for a rate. */
+static bool evidence_gcra(nodus_evidence_limiter_t *lim, int64_t now_ns,
+                          int64_t rate, int64_t interval)
 {
-    const int64_t horizon = (int64_t)(NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC + 1) *
-                            NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
+    const int64_t horizon = (rate + 1) * interval;
     int64_t       tat;
 
     if (!lim || now_ns < 0 || now_ns > INT64_MAX - horizon)
         return false;
     tat = lim->tat_ns > now_ns ? lim->tat_ns : now_ns;
-    if (tat - now_ns > (int64_t)(NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC - 1) *
-                           NODUS_EVIDENCE_SUBMIT_INTERVAL_NS)
+    if (tat - now_ns > (rate - 1) * interval)
         return false;
-    lim->tat_ns = tat + NODUS_EVIDENCE_SUBMIT_INTERVAL_NS;
+    lim->tat_ns = tat + interval;
     return true;
+}
+
+bool nodus_witness_evidence_admit(nodus_evidence_limiter_t *lim, int64_t now_ns)
+{
+    return evidence_gcra(lim, now_ns, NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC,
+                         NODUS_EVIDENCE_SUBMIT_INTERVAL_NS);
+}
+
+bool nodus_witness_evidence_conn_admit(nodus_evidence_limiter_t *lim,
+                                       int64_t now_ns)
+{
+    return evidence_gcra(lim, now_ns, NODUS_EVIDENCE_CONN_RATE_PER_SEC,
+                         NODUS_EVIDENCE_CONN_INTERVAL_NS);
 }
 
 static int evs_fail(int *err_code, char *err_msg, size_t err_cap, int code,
@@ -6204,7 +6220,8 @@ static int evs_fail(int *err_code, char *err_msg, size_t err_cap, int code,
     return -1;
 }
 
-int nodus_witness_evidence_submit(nodus_evidence_limiter_t *lim,
+int nodus_witness_evidence_submit(nodus_evidence_limiter_t *conn_lim,
+                                  nodus_evidence_limiter_t *lim,
                                   int64_t now_ns, cmt_evpool_t *pool,
                                   const uint8_t *payload, size_t len,
                                   uint32_t txn_id,
@@ -6225,12 +6242,16 @@ int nodus_witness_evidence_submit(nodus_evidence_limiter_t *lim,
 
     if (out) *out = NULL;
     if (out_len) *out_len = 0;
-    if (!lim || !out || !out_len || !err_code || !err_msg || err_cap == 0)
+    if (!conn_lim || !lim || !out || !out_len || !err_code || !err_msg ||
+        err_cap == 0)
         return -1;
     *err_code = 0;
     err_msg[0] = '\0';
-    /* admission FIRST: a refused request reaches no decode and no store */
-    if (!nodus_witness_evidence_admit(lim, now_ns))
+    /* the PER-CONNECTION bucket FIRST: a refused request reaches no decode
+     * and no store. The node-wide token is NOT taken here: it is taken
+     * below, only for a valid, new item (the commit verification it
+     * guards), so malformed or duplicate submissions cannot spend it. */
+    if (!nodus_witness_evidence_conn_admit(conn_lim, now_ns))
         return evs_fail(err_code, err_msg, err_cap, NODUS_ERR_RATE_LIMITED,
                         "evidence submission rate limit reached, ask another node");
     if (!pool)
@@ -6276,9 +6297,27 @@ int nodus_witness_evidence_submit(nodus_evidence_limiter_t *lim,
         return evs_fail(err_code, err_msg, err_cap, NODUS_ERR_PROTOCOL_ERROR,
                         "the evidence is not valid");
 
-    if (cmt_evpool_add_evidence(pool, &item, &result) != CMT_OK)
-        return evs_fail(err_code, err_msg, err_cap, NODUS_ERR_INTERNAL_ERROR,
-                        "internal error");
+    /* the cheap pool checks: an inert node or an item already pending /
+     * committed is answered without spending the node-wide token */
+    {
+        int pre = CMT_EVPOOL_PRE_FRESH;
+
+        if (cmt_evpool_precheck(pool, &item, &pre) != CMT_OK)
+            return evs_fail(err_code, err_msg, err_cap,
+                            NODUS_ERR_INTERNAL_ERROR, "internal error");
+        if (pre == CMT_EVPOOL_PRE_FRESH) {
+            if (!nodus_witness_evidence_admit(lim, now_ns))
+                return evs_fail(err_code, err_msg, err_cap,
+                                NODUS_ERR_RATE_LIMITED,
+                                "evidence verification budget reached, "
+                                "ask another node");
+            if (cmt_evpool_add_evidence(pool, &item, &result) != CMT_OK)
+                return evs_fail(err_code, err_msg, err_cap,
+                                NODUS_ERR_INTERNAL_ERROR, "internal error");
+        } else {
+            result = CMT_EVPOOL_ADD_OK;       /* inert or already known */
+        }
+    }
     /* the pool answers ADD_OK / INVALID / DEFER; nothing else reaches the caller */
     frame = (uint8_t *)malloc(NODUS_EVIDENCE_ENVELOPE_MAX);
     if (!frame)
@@ -6300,6 +6339,39 @@ int nodus_witness_evidence_submit(nodus_evidence_limiter_t *lim,
 }
 
 static nodus_evidence_limiter_t g_evidence_limiter;
+
+/* Per-connection buckets, keyed by the connection object, in a small
+ * table on the witness loop's single thread. A full table replaces the
+ * least recently used entry, which is then a full bucket for its next
+ * request: the bound is on memory, and the node-wide budget (taken only
+ * after the cheap checks) still holds. A connection object freed and
+ * reused starts from whatever bucket its address holds — node-local
+ * admission only, nothing reaches a block, state or vote. */
+#define NODUS_EVIDENCE_CONN_SLOTS 32
+static struct {
+    const struct nodus_tcp_conn *conn;
+    nodus_evidence_limiter_t     lim;
+    int64_t                      used_ns;
+} g_evidence_conn[NODUS_EVIDENCE_CONN_SLOTS];
+
+static nodus_evidence_limiter_t *evidence_conn_limiter(
+    const struct nodus_tcp_conn *conn, int64_t now_ns)
+{
+    int lru = 0;
+
+    for (int i = 0; i < NODUS_EVIDENCE_CONN_SLOTS; i++) {
+        if (g_evidence_conn[i].conn == conn) {
+            g_evidence_conn[i].used_ns = now_ns;
+            return &g_evidence_conn[i].lim;
+        }
+        if (g_evidence_conn[i].used_ns < g_evidence_conn[lru].used_ns)
+            lru = i;
+    }
+    g_evidence_conn[lru].conn    = conn;
+    g_evidence_conn[lru].lim.tat_ns = 0;
+    g_evidence_conn[lru].used_ns = now_ns;
+    return &g_evidence_conn[lru].lim;
+}
 
 static void handle_dnac_light_evidence(nodus_witness_t *w,
                                        struct nodus_tcp_conn *conn,
@@ -6325,7 +6397,8 @@ static void handle_dnac_light_evidence(nodus_witness_t *w,
         send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR, "internal error");
         return;
     }
-    if (nodus_witness_evidence_submit(&g_evidence_limiter, now_ns,
+    if (nodus_witness_evidence_submit(evidence_conn_limiter(conn, now_ns),
+                                      &g_evidence_limiter, now_ns,
                                       n->evbind ? &n->evbind->pool : NULL,
                                       payload, len, txn_id, &frame,
                                       &frame_len, &ecode, emsg,

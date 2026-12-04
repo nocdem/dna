@@ -523,18 +523,28 @@ int cmt_evpool_conflicting_height(const cmt_pb_evidence_t *ev, int64_t *out)
 static int pending_put(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
                        int64_t he, const uint8_t hash[CMT_TMHASH_SIZE])
 {
-    size_t   cap = cmt_evidence_item_upper_bound(ev) + 64u, n = 0;
-    uint8_t *buf = (uint8_t *)malloc(cap);
-    int      rc;
+    /* what is stored is the CANONICAL form — the bytes that are hashed */
+    cmt_pb_evidence_t canon;
+    uint8_t          *cb = NULL, *buf;
+    size_t            cap, n = 0;
+    int               rc;
 
+    rc = cmt_evidence_item_canonical(ev, &cb, &canon);
+    if (rc != CMT_OK) {
+        return rc;
+    }
+    cap = cmt_evidence_item_upper_bound(&canon) + 64u;
+    buf = (uint8_t *)malloc(cap);
     if (buf == NULL) {
+        free(cb);
         return CMT_FAULT;
     }
-    rc = cmt_pb_evidence_marshal(ev, buf, cap, &n);
+    rc = cmt_pb_evidence_marshal(&canon, buf, cap, &n);
     if (rc == CMT_OK) {
         rc = p->store.put(p->store.ctx, he, hash, buf, n);
     }
     free(buf);
+    free(cb);
     return rc;
 }
 
@@ -617,6 +627,38 @@ int cmt_evpool_check_evidence(cmt_evpool_t *p, int64_t b,
     }
     free(hashes);
     return result;
+}
+
+/* ══ the cheap part of intake ═════════════════════════════════════════ */
+
+int cmt_evpool_precheck(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
+                        int *state)
+{
+    uint8_t hash[CMT_TMHASH_SIZE];
+    bool    active, known = false;
+    int64_t he;
+
+    if (p == NULL || ev == NULL || state == NULL) {
+        return CMT_FAULT;
+    }
+    *state = CMT_EVPOOL_PRE_FRESH;
+    if (is_active(p, &active) == CMT_OK && !active) {
+        *state = CMT_EVPOOL_PRE_INERT;
+        return CMT_OK;
+    }
+    if (cmt_evidence_item_hash(ev, hash) != CMT_OK ||
+        cmt_evidence_item_height(ev, &he) != CMT_OK) {
+        return CMT_OK;                     /* the caller validated; verify */
+    }
+    if (p->store.has(p->store.ctx, he, hash, &known) == CMT_OK && known) {
+        *state = CMT_EVPOOL_PRE_KNOWN;
+        return CMT_OK;
+    }
+    known = false;
+    if (p->env.committed_has(p->env.ctx, hash, &known) == CMT_OK && known) {
+        *state = CMT_EVPOOL_PRE_KNOWN;
+    }
+    return CMT_OK;
 }
 
 /* ══ AddEvidence (pool.go:106-131) ════════════════════════════════════ */

@@ -192,6 +192,21 @@ int cmt_evpool_check_evidence(cmt_evpool_t *p, int64_t b,
 int cmt_evpool_add_evidence(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
                             int *result);
 
+/** `cmt_evpool_precheck` states. */
+#define CMT_EVPOOL_PRE_INERT  0  /* the rule set is not in force: nothing to do */
+#define CMT_EVPOOL_PRE_KNOWN  1  /* already pending or in the committed set      */
+#define CMT_EVPOOL_PRE_FRESH  2  /* needs the full verification                  */
+
+/**
+ * The cheap part of intake, before any signature is verified: is the item
+ * moot (inert) or already known (pending / committed)? Used by the
+ * submission method to charge its node-wide budget only for work that costs
+ * a verification. A read failure answers FRESH (the caller then lets
+ * `cmt_evpool_add_evidence` defer). @return CMT_OK; CMT_FAULT on NULL.
+ */
+int cmt_evpool_precheck(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
+                        int *state);
+
 /**
  * `PendingEvidence` (pool.go:87-96) with the DV-16 proposer filter, for the
  * proposal of block `b`: candidates in (height, hash) order; each is

@@ -409,8 +409,21 @@ int cmt_evidence_item_height(const cmt_pb_evidence_t *ev, int64_t *out);
  *  @return CMT_OK, CMT_REJECT, CMT_FAULT. */
 int cmt_evidence_item_time(const cmt_pb_evidence_t *ev, cmt_time_t *out);
 
-/** Upper bound of the BARE marshal of the item (0 for an item with no
- *  branch). Branch 1: `cmt_dve_upper_bound`; branch 2: the raw length. */
+/**
+ * The item with its branch-2 body replaced by the CANONICAL re-marshal
+ * (what is hashed): pool storage, gossip and the committed-set key all use
+ * this form, so the stored bytes and the hashed bytes are identical. `*buf`
+ * is malloc'd for branch 2 (the caller frees; `out` points into it) and NULL
+ * for branch 1, where `out` is a plain copy.
+ * @return CMT_OK; CMT_REJECT when the body does not decode; CMT_FAULT.
+ */
+int cmt_evidence_item_canonical(const cmt_pb_evidence_t *ev, uint8_t **buf,
+                                cmt_pb_evidence_t *out);
+
+/** Upper bound of the BARE marshal of the item AND of the wrapper's raw
+ *  body (0 for an item with no branch or one that does not decode).
+ *  Branch 1: `cmt_dve_upper_bound`; branch 2: the larger of the received
+ *  length and the real canonical re-marshal length, plus one. */
 size_t cmt_evidence_item_upper_bound(const cmt_pb_evidence_t *ev);
 
 /** `Evidence.Bytes()`: the BARE marshal of either branch (never the

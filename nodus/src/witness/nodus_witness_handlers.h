@@ -210,9 +210,13 @@ int nodus_witness_light_block_serve(nodus_light_block_limiter_t *lim,
  * PROTOCOL_ERROR. The method name is an implementation choice, beside
  * dnac_light_block.
  *
- * Order: admission (the node-wide limiter, before ANY decode or read),
- * decode of the request, ValidateBasic of the evidence (cheap), then the
- * pool's AddEvidence. Intake never returns the FAULT class.
+ * Order: the PER-CONNECTION bucket (before any decode), decode of the
+ * request, ValidateBasic of the evidence, the cheap pool checks (rule set
+ * in force, not already pending or committed), and only THEN the
+ * node-wide token — which stands in front of the expensive part, the
+ * commit verification in the pool's AddEvidence (plan 5.4). So malformed,
+ * duplicate or inert submissions cannot use up the node-wide budget.
+ * Intake never returns the FAULT class.
  */
 
 /** The node-wide submission rate, per second; the bucket holds the same
@@ -222,26 +226,38 @@ int nodus_witness_light_block_serve(nodus_light_block_limiter_t *lim,
 #define NODUS_EVIDENCE_SUBMIT_INTERVAL_NS \
     (1000000000LL / (int64_t)NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC)
 
+/** The per-connection rate in front of the cheap checks (a decode of up to
+ *  1 MiB each). PLACEHOLDER, set by measurement like the node-wide one. */
+#define NODUS_EVIDENCE_CONN_RATE_PER_SEC 2 /* set by measurement, plan §5.4 */
+#define NODUS_EVIDENCE_CONN_INTERVAL_NS \
+    (1000000000LL / (int64_t)NODUS_EVIDENCE_CONN_RATE_PER_SEC)
+
 /** Token bucket in its theoretical-arrival-time form, like
  *  nodus_light_block_limiter_t; zeroed = full. Node-local admission. */
 typedef struct {
     int64_t tat_ns;
 } nodus_evidence_limiter_t;
 
-/** Take one token at `now_ns` (the node's MONOTONIC wait clock).
+/** Take one node-wide token at `now_ns` (the node's MONOTONIC wait clock).
  *  @return true admitted; false refused (limiter unchanged). */
 bool nodus_witness_evidence_admit(nodus_evidence_limiter_t *lim,
                                   int64_t now_ns);
+/** The same for one connection's bucket (NODUS_EVIDENCE_CONN_RATE_PER_SEC). */
+bool nodus_witness_evidence_conn_admit(nodus_evidence_limiter_t *lim,
+                                       int64_t now_ns);
 
 /**
- * Admission, decode, ValidateBasic, AddEvidence — what the handler runs.
+ * Per-connection admission, decode, ValidateBasic, the cheap pool checks,
+ * node-wide admission, AddEvidence — what the handler runs.
  * `pool` NULL = the node has no evidence service (NOT_FOUND). Nothing is
- * decoded before admission.
+ * decoded before the per-connection admission; the node-wide token is
+ * taken only for a valid, new item.
  * @return 0 and the complete T2 response frame in `*out` (malloc'd); -1
  *         with `*err_code` / `err_msg` (RATE_LIMITED, PROTOCOL_ERROR,
  *         NOT_FOUND, INTERNAL_ERROR).
  */
-int nodus_witness_evidence_submit(nodus_evidence_limiter_t *lim,
+int nodus_witness_evidence_submit(nodus_evidence_limiter_t *conn_lim,
+                                  nodus_evidence_limiter_t *lim,
                                   int64_t now_ns, cmt_evpool_t *pool,
                                   const uint8_t *payload, size_t len,
                                   uint32_t txn_id,
