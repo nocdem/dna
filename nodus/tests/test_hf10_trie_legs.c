@@ -93,9 +93,13 @@
  *     plan's positions (L9 0, L10 1, L11 12, L12 13, L13 2, L7 3, L8 6)
  *     build, verify only in their generation's verifier, break on a changed
  *     leg; legs 9-13 do not exist below generation 7; the generation-6 chain
- *     (sys_v8 = 0) is the 12-leg "NDS.SYS.v7" one. Legs 1-6 / the STOR step
- *     are the unchanged generation-6 ones (test_hf9_kat) and are not
- *     re-proved here. A client or a service that cannot read 14-leg steps is
+ *     (sys_v8 = 0) is the 12-leg "NDS.SYS.v7" one. Legs 5 and 6 (STOR v3 ->
+ *     SYS, five steps) are built with cp_build, the function the service
+ *     calls, and verified with the matching verifier, with a tampered
+ *     SYSTEM step and a tampered STOR step as negatives; the built service
+ *     path itself cannot run at generation 7 before WP4 / WP7. Legs 1-4
+ *     (CORE steps, identical in both tables) are the unchanged
+ *     generation-6 ones (test_hf9_kat) and are not re-proved here. A client or a service that cannot read 14-leg steps is
  *     WP8's (nodus.h NODUS_DNAC_STATE_PROOF_MAX_LEGS 12).
  *
  * ── FLAGS / ENVIRONMENT ─────────────────────────────────────────────────
@@ -659,6 +663,33 @@ static int flush13_commit(fx_t *fx) {
 
 /* ── A: the S21 migration ─────────────────────────────────────────── */
 
+/* what the migration rung executed, counted from the SQLite statement trace */
+typedef struct {
+    int begin, commit, rollback;   /* BEGIN IMMEDIATE / COMMIT / ROLLBACK     */
+    int uv_read;                   /* PRAGMA user_version (a read)            */
+    int uv_set;                    /* PRAGMA user_version = 21                */
+    int create_slash;              /* CREATE TABLE ... v2_slash_record        */
+    int gate_insert;               /* INSERT INTO v2_trie_state_g7            */
+    int trig_probe;                /* the shape check's sqlite_master probe   */
+} mig_trace_t;
+
+static int mig_trace_cb(unsigned t, void *ctx, void *p, void *x) {
+    (void)p;
+    mig_trace_t *m = (mig_trace_t *)ctx;
+    const char *sql = (const char *)x;
+    if (t != SQLITE_TRACE_STMT || !sql) return 0;
+    if (strncmp(sql, "BEGIN IMMEDIATE", 15) == 0) m->begin++;
+    else if (strncmp(sql, "COMMIT", 6) == 0) m->commit++;
+    else if (strncmp(sql, "ROLLBACK", 8) == 0) m->rollback++;
+    else if (strcmp(sql, "PRAGMA user_version") == 0) m->uv_read++;
+    else if (strstr(sql, "PRAGMA user_version = 21")) m->uv_set++;
+    if (strstr(sql, "CREATE TABLE IF NOT EXISTS v2_slash_record"))
+        m->create_slash++;
+    if (strstr(sql, "INSERT INTO v2_trie_state_g7")) m->gate_insert++;
+    if (strstr(sql, "type='trigger' AND name=")) m->trig_probe++;
+    return 0;
+}
+
 static int test_migration(void) {
     fx_t fx;
     CHECK(fx_open(&fx, 0) == 0, "A0: S20 fixture");
@@ -683,8 +714,51 @@ static int test_migration(void) {
         V2S21MIG_FAIL_BEFORE_COMMIT
     };
     for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
-        CHECK(nodus_witness_db_migrate_v2s21_ex(fx.w, stages[i]) == -1,
-              "A1: a staged failure is -1");
+        /* every stage must really be REACHED: the statements the rung ran
+         * are traced and each stage has its own marker (a rung that refused
+         * every nonzero fault option before its DDL would still return -1
+         * and leave S20 untouched, so the return value alone proves
+         * nothing) */
+        mig_trace_t tr;
+        memset(&tr, 0, sizeof(tr));
+        sqlite3_trace_v2(db, SQLITE_TRACE_STMT, mig_trace_cb, &tr);
+        int mrc = nodus_witness_db_migrate_v2s21_ex(fx.w, stages[i]);
+        sqlite3_trace_v2(db, 0, NULL, NULL);
+        CHECK(mrc == -1, "A1: a staged failure is -1");
+        CHECK(tr.begin == 1 && tr.rollback == 1 && tr.commit == 0,
+              "A1: one BEGIN IMMEDIATE, one ROLLBACK, no COMMIT");
+        switch (stages[i]) {
+        case V2S21MIG_FAIL_AFTER_BEGIN:
+            CHECK(tr.uv_read == 1 && tr.create_slash == 0,
+                  "A1: AFTER_BEGIN: only the pre-BEGIN version read, no DDL");
+            break;
+        case V2S21MIG_FAIL_AFTER_REVALIDATE:
+            CHECK(tr.uv_read == 2 && tr.create_slash == 0,
+                  "A1: AFTER_REVALIDATE: the in-transaction version re-read "
+                  "ran, no DDL");
+            break;
+        case V2S21MIG_FAIL_AFTER_TABLES:
+            CHECK(tr.uv_read == 2 && tr.create_slash == 1 &&
+                  tr.gate_insert == 1 && tr.trig_probe == 0 &&
+                  tr.uv_set == 0,
+                  "A1: AFTER_TABLES: the DDL and the gate row ran, the "
+                  "shape verification did not");
+            break;
+        case V2S21MIG_FAIL_AFTER_VERIFY:
+            CHECK(tr.create_slash == 1 && tr.gate_insert == 1 &&
+                  tr.trig_probe > 0 && tr.uv_set == 0,
+                  "A1: AFTER_VERIFY: the shape verification ran, the "
+                  "version was not written");
+            break;
+        case V2S21MIG_FAIL_BEFORE_COMMIT:
+            CHECK(tr.create_slash == 1 && tr.trig_probe > 0 &&
+                  tr.uv_set == 1,
+                  "A1: BEFORE_COMMIT: the version was written, then rolled "
+                  "back");
+            break;
+        default:
+            CHECK(0, "A1: unknown stage");
+        }
         CHECK(nodus_witness_db_schema_version(fx.w, &ver) == 0 &&
               ver == NODUS_V2_SCHEMA_VERSION_S20, "A1: still S20");
         CHECK(q1(db, "SELECT COUNT(*) FROM sqlite_master WHERE name IN "
@@ -1133,20 +1207,43 @@ static int test_edge(void) {
           q1(db, "SELECT COUNT(*) FROM v2_trie_dirty2") == 0,
           "F2: legs 9-13 captured nothing before the edge");
 
-    /* a refusal changes nothing (checked on a savepoint) */
+    /* A refused edge, run inside the test's own savepoint. Atomicity is the
+     * CALLER's rollback (comment of nodus_witness_v2_trie_g7_edge): the state
+     * is read BEFORE the savepoint, right after the refusal (`rows_during`
+     * = the root rows the refused edge left, the gate still 0) and AFTER the
+     * rollback, which must restore the node table, the roots and the gate
+     * exactly. */
+    uint8_t nd_before[64];
+    CHECK(nodes_digest(db, nd_before) == 0, "F3: node table dump");
     CHECK(run_sql(db, "SAVEPOINT s1") == 0, "F3: savepoint");
     CHECK(run_sql(db, "INSERT INTO v2_trie_dirty (leg, key) VALUES (9, "
                       "zeroblob(64))") == 0, "F3: a dirty row of leg 9");
     CHECK(nodus_witness_v2_trie_g7_edge(fx.w) == -1,
           "F3: a dirty row of a leg 9-13 refuses the edge");
+    CHECK(q1(db, "SELECT COUNT(*) FROM v2_trie_roots WHERE leg > 8") == 5 &&
+          nodus_witness_db_s21_trie_capture(fx.w, &cap) == 0 && cap == 0,
+          "F3: DURING the refusal the build's five root rows are written (the "
+          "dirty-row assertion is step 3) and the gate is still 0 - only the "
+          "caller's rollback makes the edge atomic");
     CHECK(run_sql(db, "ROLLBACK TO s1") == 0 && run_sql(db, "RELEASE s1") == 0,
           "F3: back");
-    CHECK(nodus_witness_db_s21_trie_capture(fx.w, &cap) == 0 && cap == 0,
-          "F3: the gate stayed 0");
+    {
+        uint8_t nd_after[64];
+        CHECK(nodus_witness_db_s21_trie_capture(fx.w, &cap) == 0 && cap == 0 &&
+              q1(db, "SELECT COUNT(*) FROM v2_trie_roots WHERE leg > 8") == 0 &&
+              q1(db, "SELECT COUNT(*) FROM v2_trie_dirty WHERE leg > 8") == 0 &&
+              nodes_digest(db, nd_after) == 0 &&
+              memcmp(nd_before, nd_after, 64) == 0,
+              "F3: AFTER the rollback: no root row of legs 9-13, no dirty "
+              "row, the gate 0, the node table byte-identical");
+    }
     CHECK(run_sql(db, "SAVEPOINT s2") == 0 &&
           run_sql(db, "DROP TRIGGER v2_trie_l13_ins") == 0, "F4: drop a trigger");
     CHECK(nodus_witness_v2_trie_g7_edge(fx.w) == -1,
           "F4: a dropped generation-7 trigger refuses the edge");
+    CHECK(q1(db, "SELECT COUNT(*) FROM v2_trie_roots WHERE leg > 8") == 0 &&
+          nodus_witness_db_s21_trie_capture(fx.w, &cap) == 0 && cap == 0,
+          "F4: refused at step 1: nothing written, gate 0");
     CHECK(run_sql(db, "ROLLBACK TO s2") == 0 && run_sql(db, "RELEASE s2") == 0,
           "F4: back");
     CHECK(run_sql(db, "SAVEPOINT s2b") == 0 &&
@@ -1154,12 +1251,19 @@ static int test_edge(void) {
           "F4b: drop an S20 trigger");
     CHECK(nodus_witness_v2_trie_g7_edge(fx.w) == -1,
           "F4b: the edge verifies all 42 triggers, the S20 ones too");
+    CHECK(q1(db, "SELECT COUNT(*) FROM v2_trie_roots WHERE leg > 8") == 0 &&
+          nodus_witness_db_s21_trie_capture(fx.w, &cap) == 0 && cap == 0,
+          "F4b: refused at step 1: nothing written, gate 0");
     CHECK(run_sql(db, "ROLLBACK TO s2b") == 0 &&
           run_sql(db, "RELEASE s2b") == 0, "F4b: back");
     CHECK(run_sql(db, "SAVEPOINT s3") == 0 && slash_sql(db, 0x11) == 0,
           "F5: a slash record row");
     CHECK(nodus_witness_v2_trie_g7_edge(fx.w) == -1,
           "F5: an unbuildable leg (L11 layout open) refuses the edge");
+    CHECK(q1(db, "SELECT COUNT(*) FROM v2_trie_roots WHERE leg > 8") == 0 &&
+          nodus_witness_db_s21_trie_capture(fx.w, &cap) == 0 && cap == 0,
+          "F5: refused inside the build, no root row written (the roots are "
+          "written only after all five legs agree), gate 0");
     CHECK(run_sql(db, "ROLLBACK TO s3") == 0 && run_sql(db, "RELEASE s3") == 0,
           "F5: back");
     CHECK(nodus_witness_db_s21_trie_capture(fx.w, &cap) == 0 && cap == 0 &&
@@ -1497,6 +1601,10 @@ static int test_proof_v8(void) {
     static const int pos8[14] = { 0, 0, 0, 0, 0, 0, 0, 3, 6, 0, 1, 12, 13, 2 };
     /* index = leg; legs 7..13 are the SYSTEM-only ones */
     uint8_t root8[64], root7[64];
+    /* legs 5 / 6: the SYSTEM storage leg (position 8) IS the STOR v3 root of
+     * the four storage legs, in both compositions */
+    CHECK(dna_v2_storage_root_v3(stor[0], stor[1], stor[2], stor[3], sys[8])
+          == 0, "N0: the STOR v3 root sits at SYSTEM position 8");
     CHECK(dna_v2_system_root_v8(sys[0], sys[1], sys[2], sys[3], sys[4],
           sys[5], sys[6], sys[7], sys[8], sys[9], sys[10], sys[11], sys[12],
           sys[13], root8) == 0 &&
@@ -1530,17 +1638,27 @@ static int test_proof_v8(void) {
               == 0 && dna_v2_global_root_v2(dr, in.replay, want_app) == 0,
               "N1: the expected AppHash, from the public functions");
         const int top = v8 ? 13 : 8;
-        for (int leg = 7; leg <= top; leg++) {
+        /* legs 5 / 6 start in the STOR composition (positions 0 / 3, 4
+         * legs, 5 steps) and enter SYSTEM at position 8 in step 1; the
+         * other legs start in SYSTEM (4 steps) */
+        for (int leg = 5; leg <= top; leg++) {
             dna_v2_proof_step_t *st = calloc(DNA_V2_PROOF_STEPS_MAX,
                                              sizeof(*st));
             CHECK(st != NULL, "N2: alloc");
             size_t ns = 0;
             uint8_t lr[64], app[64];
-            int pos = v8 ? pos8[leg] : (leg == 7 ? 3 : 6);
+            const int stor_leg = leg == 5 || leg == 6;
+            const int sidx = stor_leg ? 1 : 0;       /* the SYSTEM step */
+            const int spos = stor_leg ? (leg == 5 ? 0 : 3) : 0;
+            int pos = stor_leg ? 8 : (v8 ? pos8[leg] : (leg == 7 ? 3 : 6));
+            const uint8_t *want_lr = stor_leg ? stor[spos] : sys[pos];
             CHECK(dna_v2_state_proof_cp_build(leg, &in, st, &ns, lr, app) == 0 &&
-                  ns == 4 && memcmp(lr, sys[pos], 64) == 0 &&
+                  ns == (stor_leg ? 5u : 4u) && memcmp(lr, want_lr, 64) == 0 &&
                   memcmp(app, want_app, 64) == 0 &&
-                  st[0].n_legs == (v8 ? 14u : 12u) && st[0].i == (uint64_t)pos,
+                  st[sidx].n_legs == (v8 ? 14u : 12u) &&
+                  st[sidx].i == (uint64_t)pos &&
+                  (!stor_leg || (st[0].n_legs == 4u &&
+                                 st[0].i == (uint64_t)spos)),
                   "N2: the chain starts at the plan's position and ends at "
                   "the AppHash");
             CHECK((v8 ? dna_v2_state_proof_cp_verify_v8(leg, lr, st, ns, app)
@@ -1549,10 +1667,27 @@ static int test_proof_v8(void) {
             CHECK((v8 ? dna_v2_state_proof_cp_verify(leg, lr, st, ns, app)
                       : dna_v2_state_proof_cp_verify_v8(leg, lr, st, ns, app))
                       != 0, "N2: and in the other one it does not");
-            st[0].legs[pos][0] ^= 1;
+            st[sidx].legs[pos][0] ^= 1;
             CHECK((v8 ? dna_v2_state_proof_cp_verify_v8(leg, lr, st, ns, app)
                       : dna_v2_state_proof_cp_verify(leg, lr, st, ns, app))
                       != 0, "N2: a changed leg breaks it");
+            st[sidx].legs[pos][0] ^= 1;              /* restore */
+            CHECK((v8 ? dna_v2_state_proof_cp_verify_v8(leg, lr, st, ns, app)
+                      : dna_v2_state_proof_cp_verify(leg, lr, st, ns, app))
+                      == 0, "N2: restored, it verifies again (the negative "
+                      "above was the tamper, nothing else)");
+            if (stor_leg) {
+                /* the STOR -> SYS step: a changed sibling of the STOR
+                 * composition changes its root, which then no longer sits at
+                 * SYS position 8 */
+                const int sib = spos == 0 ? 1 : 0;
+                st[0].legs[sib][0] ^= 1;
+                CHECK((v8 ? dna_v2_state_proof_cp_verify_v8(leg, lr, st, ns,
+                                                            app)
+                          : dna_v2_state_proof_cp_verify(leg, lr, st, ns, app))
+                          != 0, "N2: a tampered STOR step breaks the STOR -> "
+                          "SYS chain");
+            }
             free(st);
         }
         if (!v8) {

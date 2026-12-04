@@ -1644,6 +1644,14 @@ int nodus_witness_v2_trie_build_g7(nodus_witness_t *w) {
     return 0;
 }
 
+/* ATOMICITY IS THE CALLER'S ROLLBACK. The steps run in plan order (checks,
+ * build and root rows, dirty-row assertion, gate); a refusal at step 3 (a
+ * dirty row of a leg 9-13) therefore returns -1 AFTER the five v2_trie_roots
+ * rows and the trie nodes of the build were written, with the gate still 0.
+ * Nothing here rolls back: the engine's block transaction is rolled back whole
+ * by the host on the node FAULT this -1 becomes (the same contract as
+ * nodus_witness_v2_trie_build_all). Never call it outside a transaction the
+ * caller rolls back on -1. */
 int nodus_witness_v2_trie_g7_edge(nodus_witness_t *w) {
     if (!w || !w->db) return -1;
     if (sqlite3_get_autocommit(w->db)) return -1;      /* inside a txn only */

@@ -1482,9 +1482,14 @@ int dna_v2_state_proof_cp_verify(int leg, const uint8_t lr[DNA_V2_ROOT_LEN],
  *  dna_v2_state_proof_cp_verify unchanged; legs 5-8 compose through
  *  "NDS.SYS.v8" (14 legs; positions 8, 8, 3, 6 as in v7); leg 9 validators
  *  SYS pos 0, leg 10 delegations pos 1, leg 11 slash records pos 12, leg 12
- *  committed evidence pos 13, leg 13 chain_config_history pos 2. A chain
- *  built with in->sys_v8 = 1 verifies ONLY here, one built with sys_v8 = 0
- *  ONLY in dna_v2_state_proof_cp_verify. @return 0 / -1. */
+ *  committed evidence pos 13, leg 13 chain_config_history pos 2. Legs 1-4
+ *  (CORE) have the SAME steps in both sequence tables (they never pass
+ *  through a SYSTEM composition), so a chain of legs 1-4 verifies under
+ *  either verifier. Every chain that passes through the SYSTEM composition
+ *  (legs 5-13; legs 5 / 6 through STOR v3 first) is bound to its generation:
+ *  one built with in->sys_v8 = 1 verifies ONLY here, one built with
+ *  sys_v8 = 0 (legs 5-8) ONLY in dna_v2_state_proof_cp_verify, because the
+ *  SYSTEM step's tag and leg count differ. @return 0 / -1. */
 int dna_v2_state_proof_cp_verify_v8(int leg, const uint8_t lr[DNA_V2_ROOT_LEN],
                                     const dna_v2_proof_step_t *steps,
                                     size_t n_steps,
