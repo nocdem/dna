@@ -1329,23 +1329,55 @@ int cmt_evidence_data_byte_size(cmt_evidence_data_t *data, int64_t *out)
     if (data->evidence == NULL) {
         return CMT_FAULT;
     }
-    for (i = 0; i < data->evidence_len; i++) {
-        if (!data->evidence[i].has_duplicate_vote_evidence) {
-            return CMT_REJECT;
+    /* The size is of the DECODED list re-marshalled (the reference decodes
+     * with the generated Unmarshal, which drops unknown fields, and sizes
+     * the parsed struct: block.go:1461, evidence.pb.go:1206-1218), so a
+     * branch-2 body is measured at its CANONICAL form. The block's own
+     * wire bytes and id are not touched. */
+    {
+        cmt_pb_evidence_t *cv   = (cmt_pb_evidence_t *)calloc(
+            data->evidence_len, sizeof(*cv));
+        uint8_t          **cbs  = (uint8_t **)calloc(data->evidence_len,
+                                                     sizeof(*cbs));
+
+        rc = (cv != NULL && cbs != NULL) ? CMT_OK : CMT_FAULT;
+        for (i = 0; rc == CMT_OK && i < data->evidence_len; i++) {
+            size_t item;
+
+            rc = cmt_evidence_item_canonical(&data->evidence[i], &cbs[i],
+                                             &cv[i]);
+            if (rc != CMT_OK) {
+                break;
+            }
+            item = cmt_evidence_item_upper_bound(&cv[i]);
+            if (item == 0u) {
+                rc = CMT_REJECT;                /* no branch set */
+                break;
+            }
+            /* wrapper: tag + uvarint + bare body, then the list's frame */
+            bound += 22u + item;
         }
-        /* wrapper: tag + uvarint + bare body, then the list's own frame */
-        bound += 22u + cmt_dve_upper_bound(
-                     &data->evidence[i].duplicate_vote_evidence);
-    }
-    buf = (uint8_t *)malloc(bound);
-    if (buf == NULL) {
-        return CMT_FAULT;
-    }
-    evidence_list_view(data, &view);
-    rc = cmt_pb_evidence_list_marshal(&view, buf, bound, &len);
-    free(buf);
-    if (rc != CMT_OK) {
-        return rc;                                   /* :1398-1400 panics */
+        buf = NULL;
+        if (rc == CMT_OK) {
+            buf = (uint8_t *)malloc(bound);
+            if (buf == NULL) {
+                rc = CMT_FAULT;
+            }
+        }
+        if (rc == CMT_OK) {
+            view.evidence     = cv;
+            view.evidence_len = data->evidence_len;
+            rc = cmt_pb_evidence_list_marshal(&view, buf, bound, &len);
+        }
+        free(buf);
+        for (i = 0; cbs != NULL && i < data->evidence_len; i++) {
+            free(cbs[i]);
+        }
+        free(cbs);
+        free(cv);
+        if (rc != CMT_OK) {
+            return rc;                               /* :1398-1400 panics */
+        }
     }
     data->byte_size = (int64_t)len;                  /* :1401             */
     *out            = data->byte_size;
@@ -1395,8 +1427,6 @@ int cmt_evidence_data_from_proto(const cmt_pb_evidence_t *items, size_t n,
         return CMT_REJECT;
     }
     for (i = 0; i < n; i++) {                        /* :1452-1459       */
-        cmt_duplicate_vote_evidence_t ev;
-
         /* :1454 — `EvidenceFromProto(&pb.Evidence[i])`, which ends in
          * evidence.go:199 ValidateBasic. An invalid item makes the whole
          * FromProto fail (:1455-1457).
@@ -1407,8 +1437,10 @@ int cmt_evidence_data_from_proto(const cmt_pb_evidence_t *items, size_t n,
          * type). The two carry the same bytes: the domain type IS the wire
          * type (cmt_evidence.h) and every step of the decode — VoteFromProto,
          * BlockIDFromProto — is the identity plus validation. So `ev` here
-         * exists to be VALIDATED, not to be kept. */
-        rc = cmt_evidence_from_proto(&items[i], &ev);
+         * exists to be VALIDATED, not to be kept. Branch 2 is validated
+         * by its decode, and kept as its raw body; hashes are over the
+         * canonical re-marshal. */
+        rc = cmt_evidence_item_validate(&items[i]);
         if (rc != CMT_OK) {
             return rc;
         }
@@ -1542,12 +1574,10 @@ int cmt_block_validate_basic(const cmt_block_t *b, uint64_t block_protocol)
      * predicate over the item's own fields — so the verdict is the
      * reference's, item for item. */
     for (size_t ei = 0; ei < b->evidence.evidence_len; ei++) {
-        cmt_duplicate_vote_evidence_t ev;
-
         if (b->evidence.evidence == NULL) {
             return CMT_FAULT;
         }
-        rc = cmt_evidence_from_proto(&b->evidence.evidence[ei], &ev);
+        rc = cmt_evidence_item_validate(&b->evidence.evidence[ei]);
         if (rc != CMT_OK) {
             return rc;                                         /* :94-96  */
         }

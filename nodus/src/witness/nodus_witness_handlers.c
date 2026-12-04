@@ -27,6 +27,7 @@
 /* dnac_light_block — the LightBlock proto codec (light client package 1)
  * and the block / state store accessors it is built from. */
 #include "dnac/cmt_light_block.h"
+#include "dnac/cmt_evr.h"          /* CMT_EVR_MAX_MSG_BYTES (dnac_light_evidence) */
 #include "witness/nodus_witness_cmt_store.h"
 #include "protocol/nodus_cbor.h"
 #include "protocol/nodus_tier2.h"
@@ -6159,6 +6160,250 @@ static void handle_dnac_light_block(nodus_witness_t *w,
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * dnac_light_evidence — the evidence submission method (HF-10 WP2, plan
+ * §5.4, P-17; contract in nodus_witness_handlers.h). Runs on the witness
+ * loop like dnac_light_block. A submission costs up to two full commit
+ * verifications, so the node-wide limiter sits in front of EVERY decode
+ * and read. Intake never returns the FAULT class and never blames the
+ * sender for "cannot judge" (revision 2, A-1): the pool maps a local read
+ * failure to DEFER.
+ * ════════════════════════════════════════════════════════════════════ */
+
+#define NODUS_EVIDENCE_ENVELOPE_MAX 128
+
+_Static_assert(NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC > 0 &&
+                   1000000000LL % NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC == 0,
+               "the evidence interval must be a whole number of nanoseconds");
+
+_Static_assert(NODUS_EVIDENCE_CONN_RATE_PER_SEC > 0 &&
+                   1000000000LL % NODUS_EVIDENCE_CONN_RATE_PER_SEC == 0,
+               "the connection interval must be a whole number of nanoseconds");
+
+/* The same GCRA bucket as nodus_witness_light_block_admit, for a rate. */
+static bool evidence_gcra(nodus_evidence_limiter_t *lim, int64_t now_ns,
+                          int64_t rate, int64_t interval)
+{
+    const int64_t horizon = (rate + 1) * interval;
+    int64_t       tat;
+
+    if (!lim || now_ns < 0 || now_ns > INT64_MAX - horizon)
+        return false;
+    tat = lim->tat_ns > now_ns ? lim->tat_ns : now_ns;
+    if (tat - now_ns > (rate - 1) * interval)
+        return false;
+    lim->tat_ns = tat + interval;
+    return true;
+}
+
+bool nodus_witness_evidence_admit(nodus_evidence_limiter_t *lim, int64_t now_ns)
+{
+    return evidence_gcra(lim, now_ns, NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC,
+                         NODUS_EVIDENCE_SUBMIT_INTERVAL_NS);
+}
+
+bool nodus_witness_evidence_conn_admit(nodus_evidence_limiter_t *lim,
+                                       int64_t now_ns)
+{
+    return evidence_gcra(lim, now_ns, NODUS_EVIDENCE_CONN_RATE_PER_SEC,
+                         NODUS_EVIDENCE_CONN_INTERVAL_NS);
+}
+
+static int evs_fail(int *err_code, char *err_msg, size_t err_cap, int code,
+                    const char *msg)
+{
+    *err_code = code;
+    snprintf(err_msg, err_cap, "%s", msg);
+    if (code == NODUS_ERR_INTERNAL_ERROR)
+        QGP_LOG_WARN(LOG_TAG, "dnac_light_evidence: %s", msg);
+    else
+        QGP_LOG_DEBUG(LOG_TAG, "dnac_light_evidence: %s", msg);
+    return -1;
+}
+
+int nodus_witness_evidence_submit(nodus_evidence_limiter_t *conn_lim,
+                                  nodus_evidence_limiter_t *lim,
+                                  int64_t now_ns, cmt_evpool_t *pool,
+                                  const uint8_t *payload, size_t len,
+                                  uint32_t txn_id,
+                                  uint8_t **out, size_t *out_len,
+                                  int *err_code, char *err_msg,
+                                  size_t err_cap)
+{
+    cbor_decoder_t    dec;
+    size_t            args_count = 0;
+    const uint8_t    *ev_bytes = NULL;
+    size_t            ev_len = 0;
+    bool              have_ev = false;
+    cmt_pb_evidence_t item;
+    uint8_t          *frame;
+    cbor_encoder_t    fe;
+    size_t            flen;
+    int               result = CMT_EVPOOL_ADD_DEFER, rc;
+
+    if (out) *out = NULL;
+    if (out_len) *out_len = 0;
+    if (!conn_lim || !lim || !out || !out_len || !err_code ||
+        !err_msg || err_cap == 0)
+        return -1;
+    *err_code = 0;
+    err_msg[0] = '\0';
+    /* the PER-CONNECTION bucket FIRST: a refused request reaches no decode
+     * and no store. The node-wide token is NOT taken here: it is taken
+     * below, only for a valid, new item (the commit verification it
+     * guards), so malformed or duplicate submissions cannot spend it. */
+    if (!nodus_witness_evidence_conn_admit(conn_lim, now_ns))
+        return evs_fail(err_code, err_msg, err_cap, NODUS_ERR_RATE_LIMITED,
+                        "evidence submission rate limit reached, ask another node");
+    if (!pool)
+        return evs_fail(err_code, err_msg, err_cap, NODUS_ERR_NOT_FOUND,
+                        "this node serves no evidence submission");
+    if (decode_args(payload, len, &dec, &args_count) != 0)
+        return evs_fail(err_code, err_msg, err_cap, NODUS_ERR_PROTOCOL_ERROR,
+                        "missing args map");
+    for (size_t k = 0; k < args_count; k++) {
+        cbor_item_t key = cbor_decode_next(&dec);
+        if (key.type == CBOR_ITEM_END || key.type == CBOR_ITEM_ERROR)
+            return evs_fail(err_code, err_msg, err_cap,
+                            NODUS_ERR_PROTOCOL_ERROR, "truncated args map");
+        if (key_match(&key, "ev")) {
+            cbor_item_t val = cbor_decode_next(&dec);
+            if (val.type != CBOR_ITEM_BSTR || have_ev || val.bstr.len == 0 ||
+                val.bstr.len > CMT_EVR_MAX_MSG_BYTES)
+                return evs_fail(err_code, err_msg, err_cap,
+                                NODUS_ERR_PROTOCOL_ERROR,
+                                "ev is not one evidence body");
+            ev_bytes = val.bstr.ptr;
+            ev_len = val.bstr.len;
+            have_ev = true;
+        } else {
+            cbor_decode_skip(&dec);
+        }
+    }
+    if (dec.error || !have_ev)
+        return evs_fail(err_code, err_msg, err_cap, NODUS_ERR_PROTOCOL_ERROR,
+                        "missing or invalid evidence");
+
+    /* ValidateBasic (cheap) before the pool: a body that does not decode
+     * or is not valid in itself is the sender's fault, not "cannot judge" */
+    cmt_pb_evidence_init(&item);
+    item.has_light_client_attack_evidence = true;
+    item.light_client_attack_evidence.data = ev_bytes;
+    item.light_client_attack_evidence.len  = ev_len;
+    rc = cmt_evidence_item_validate(&item);
+    if (rc != CMT_OK && rc != CMT_FAULT)
+        return evs_fail(err_code, err_msg, err_cap, NODUS_ERR_PROTOCOL_ERROR,
+                        "the evidence is not valid");
+
+    /* Intake never returns the FAULT class (plan rev 2 A-1): a LOCAL fault
+     * (allocation, store) answers "deferred" (st 2), never an error frame
+     * that blames the node or the sender. */
+    if (rc == CMT_FAULT) {
+        result = CMT_EVPOOL_ADD_DEFER;
+    } else {
+        /* the cheap pool checks: an inert node or an item already pending /
+         * committed is answered without spending the node-wide token */
+        int pre = CMT_EVPOOL_PRE_FRESH;
+
+        if (cmt_evpool_precheck(pool, &item, &pre) != CMT_OK) {
+            result = CMT_EVPOOL_ADD_DEFER;
+        } else if (pre == CMT_EVPOOL_PRE_FRESH) {
+            if (!nodus_witness_evidence_admit(lim, now_ns))
+                return evs_fail(err_code, err_msg, err_cap,
+                                NODUS_ERR_RATE_LIMITED,
+                                "evidence verification budget reached, "
+                                "ask another node");
+            if (cmt_evpool_add_evidence(pool, &item, &result) != CMT_OK)
+                result = CMT_EVPOOL_ADD_DEFER;
+        } else {
+            result = CMT_EVPOOL_ADD_OK;       /* inert or already known */
+        }
+    }
+    /* the pool answers ADD_OK / INVALID / DEFER; nothing else reaches the caller */
+    frame = (uint8_t *)malloc(NODUS_EVIDENCE_ENVELOPE_MAX);
+    if (!frame)
+        return evs_fail(err_code, err_msg, err_cap, NODUS_ERR_INTERNAL_ERROR,
+                        "allocation failed");
+    cbor_encoder_init(&fe, frame, NODUS_EVIDENCE_ENVELOPE_MAX);
+    enc_dnac_response(&fe, txn_id, "dnac_light_evidence", 1);
+    cbor_encode_cstr(&fe, "st");
+    cbor_encode_uint(&fe, (uint64_t)result);
+    flen = cbor_encoder_len(&fe);
+    if (flen == 0) {
+        free(frame);
+        return evs_fail(err_code, err_msg, err_cap, NODUS_ERR_INTERNAL_ERROR,
+                        "response buffer overflow");
+    }
+    *out = frame;
+    *out_len = flen;
+    return 0;
+}
+
+static nodus_evidence_limiter_t g_evidence_limiter;
+
+/* The per-connection bucket lives in the connection object itself
+ * (nodus_tcp_conn_t.evidence_tat_ns): it is created zeroed (a full bucket)
+ * with the connection and freed with it. The transport's per-IP connection
+ * cap (NODUS_MAX_CONNS_PER_IP) bounds how many buckets one IP holds. */
+
+int nodus_witness_evidence_submit_conn(struct nodus_tcp_conn *conn,
+                                       int64_t now_ns, cmt_evpool_t *pool,
+                                       const uint8_t *payload, size_t len,
+                                       uint32_t txn_id,
+                                       uint8_t **out, size_t *out_len,
+                                       int *err_code, char *err_msg,
+                                       size_t err_cap)
+{
+    nodus_evidence_limiter_t conn_lim;
+    int                      rc;
+
+    if (!conn)
+        return -1;
+    conn_lim.tat_ns = conn->evidence_tat_ns;
+    rc = nodus_witness_evidence_submit(&conn_lim, &g_evidence_limiter, now_ns, pool,
+                                       payload, len, txn_id, out, out_len,
+                                       err_code, err_msg, err_cap);
+    conn->evidence_tat_ns = conn_lim.tat_ns;   /* the bucket lives in conn */
+    return rc;
+}
+
+static void handle_dnac_light_evidence(nodus_witness_t *w,
+                                       struct nodus_tcp_conn *conn,
+                                       const uint8_t *payload, size_t len,
+                                       uint32_t txn_id)
+{
+    nodus_cmt_node_t *n = (nodus_cmt_node_t *)w->cmt_node;
+    uint8_t *frame = NULL;
+    size_t   frame_len = 0;
+    int      ecode = 0;
+    char     emsg[128];
+    int64_t  now_ns = 0;
+    int      rc_sub;
+
+    if (!w->v2_successor || !n || !n->store_ready) {
+        send_error(conn, txn_id, NODUS_ERR_NOT_FOUND,
+                   "this node serves no version-3 chain");
+        return;
+    }
+    /* the wait clock, never the wall clock (the light block's rule) */
+    if (!n->mono || n->mono(n->mono_ctx, &now_ns) != CMT_OK) {
+        QGP_LOG_WARN(LOG_TAG, "%s", "dnac_light_evidence: monotonic clock "
+                     "unreadable, request refused");
+        send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR, "internal error");
+        return;
+    }
+    rc_sub = nodus_witness_evidence_submit_conn(
+        conn, now_ns, n->evbind ? &n->evbind->pool : NULL, payload, len,
+        txn_id, &frame, &frame_len, &ecode, emsg, sizeof(emsg));
+    if (rc_sub != 0) {
+        send_error(conn, txn_id, ecode ? ecode : NODUS_ERR_INTERNAL_ERROR,
+                   ecode ? emsg : "internal error");
+        return;
+    }
+    nodus_tcp_send(conn, frame, frame_len);
+    free(frame);
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * dnac_state_proof - the batch proof and the composition proof to the
  * AppHash (HF-9 WP6, plan docs/plans/approved/2026-11-04-hf9.md §10)
  *
@@ -7598,6 +7843,8 @@ void nodus_witness_handle_dnac(nodus_witness_t *w,
         handle_dnac_v3_block(w, conn, payload, len, txn_id);
     } else if (strcmp(method, "dnac_light_block") == 0) {
         handle_dnac_light_block(w, conn, payload, len, txn_id);
+    } else if (strcmp(method, "dnac_light_evidence") == 0) {
+        handle_dnac_light_evidence(w, conn, payload, len, txn_id);
     } else if (strcmp(method, "dnac_state_proof") == 0) {
         handle_dnac_state_proof(w, conn, payload, len, txn_id);
     } else if (strcmp(method, "dnac_hf9_shadow") == 0) {

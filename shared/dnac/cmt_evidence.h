@@ -12,22 +12,33 @@
  * nodus/src/witness/nodus_witness_cmt_host.c:1003).
  * ════════════════════════════════════════════════════════════════════════
  *
- * ── ONE BRANCH, AND THE REASON ─────────────────────────────────────────
- * The reference's `Evidence` is an interface with two implementations. Only
- * `DuplicateVoteEvidence` (evidence.go:35-43) is in scope.
- * `LightClientAttackEvidence` (:204-445) is YOK by the port map's scope
- * rule (REV 3, "Kapsam kuralı"): its callers are `light/`, the evidence
- * pool and `blocksync/`, three packages this port does not build. R1-A's
- * wire wrapper already refuses branch 2 rather than skipping it
- * (cmt_pb.h:379-397), for the reason stated there — silently dropping a
- * branch would let two nodes that disagree about scope hash one list
- * differently.
+ * ── TWO BRANCHES (HF-10) ───────────────────────────────────────────────
+ * The reference's `Evidence` is an interface with two implementations:
+ * `DuplicateVoteEvidence` (evidence.go:35-43) and
+ * `LightClientAttackEvidence` (:204-445). The first wave ported only the
+ * first; the second is ported by HF-10 (operator, 2026-12-04, "1 hayir":
+ * light-client-attack evidence stays), so the evidence pool, the block
+ * validator and the host can judge both.
  *
- * Because there is one branch, the Go interface disappears: what the
- * reference does through dynamic dispatch, this module does directly on
- * `cmt_duplicate_vote_evidence_t`. That is a REPRESENTATION change, not a
- * behavioural one — every function below performs the same steps on the
- * same bytes as the reference's method for that branch.
+ * The Go interface still disappears: the first branch is
+ * `cmt_duplicate_vote_evidence_t` and its functions below; the second is
+ * `cmt_lca_evidence_t` and the `cmt_lca_*` functions, and the
+ * `cmt_evidence_item_*` functions dispatch on the wire wrapper
+ * (`cmt_pb_evidence_t`) the way `EvidenceFromProto` / `Evidence.Hash()`
+ * dispatch on the interface.
+ *
+ * ── LIGHT-CLIENT-ATTACK BYTES ──────────────────────────────────────────
+ * The wrapper carries the RAW body of a LightClientAttackEvidence
+ * (cmt_pb.h). `cmt_evidence_item_validate` decodes it, runs the
+ * reference's ValidateBasic. Two different hashes exist, as in the
+ * reference. The IDENTITY hash of a light-client-attack item (`Hash()`,
+ * types/evidence.go:321-327, which is also the committed-set key) covers
+ * only the conflicting header's hash and the common height, so it does not
+ * depend on the encoding at all. The evidence-LIST leaf (`Bytes()`,
+ * :223-231, :453-464) is the canonical re-marshal of the decoded struct: a
+ * non-canonical but valid encoding is accepted and its list leaf (and its
+ * size accounting) equals its canonical form's. The wrapper keeps the
+ * received bytes only for the wire; the pool stores the canonical form.
  *
  * ── TWO DIFFERENT BYTE STRINGS. DO NOT CONFUSE THEM ────────────────────
  * `DuplicateVoteEvidence.Bytes()` (evidence.go:95-103) marshals the BARE
@@ -69,17 +80,18 @@
  * same list produce the same root, byte for byte.
  *
  * ── taşınmadı (not ported), with the reason ────────────────────────────
- *   · :50-78  `NewDuplicateVoteEvidence` — YOK by the port map's REV 3.1
- *     override (map ~950): its callers are the evidence POOL, which is out
- *     of scope. It is the constructor that ORDERS a conflicting pair and
- *     reads TotalVotingPower from a validator set; if a later wave brings
- *     the evidence pool into scope, this is the row to port then.
+ *   · :50-78  `NewDuplicateVoteEvidence` — ported by HF-10
+ *     (`cmt_new_duplicate_vote_evidence`): the evidence pool is now in
+ *     scope and this is the constructor its consensus buffer needs.
  *   · :81-92  `DuplicateVoteEvidence.ABCI`, :486-492 `EvidenceList.ToABCI`
  *     — the ABCI application layer, which this chain does not have.
  *   · :116-118 `String`, :466-472 `EvidenceList.String` — display only.
- *   · :204-445 the whole `LightClientAttackEvidence` family, and the
- *     `:538-539` branch of `EvidenceFromProto` that decodes it — scope
- *     rule (light client); see "ONE BRANCH" above.
+ *   · :204-445 `LightClientAttackEvidence`: ported by HF-10 EXCEPT
+ *     `String` (:333-346), `ABCI` (:225-237, built per byzantine
+ *     validator by the host, nodus_cmt_evidence_to_abci), and
+ *     `GetByzantineValidators` / `ConflictingHeaderIsInvalid` (:252-310),
+ *     which the full-node verification (cmt_evpool.c) and the light
+ *     detector (cmt_light_detector.c) already carry.
  *   · :545-548 `init` — registers the two types with cmtjson; this port has
  *     no JSON layer.
  *   · :553-566 `ErrInvalidEvidence` / `NewErrInvalidEvidence` — YOK by the
@@ -116,6 +128,8 @@
 #include "cmt_pb.h"
 #include "cmt_block.h"   /* cmt_block_id_t, cmt_block_id_key             */
 #include "cmt_vote.h"    /* cmt_vote_t, validate_basic, from_proto       */
+#include "cmt_validator_set.h"  /* cmt_validator_t, cmt_validator_set_t  */
+#include "cmt_light_block.h"    /* cmt_light_block_buf_t (branch 2)      */
 
 #ifdef __cplusplus
 extern "C" {
@@ -305,6 +319,122 @@ int cmt_evidence_list_hash(const cmt_pb_evidence_t *items, size_t n,
  */
 int cmt_evidence_list_has(const cmt_pb_evidence_t *items, size_t n,
                           const cmt_pb_evidence_t *ev, bool *out);
+
+/**
+ * cometbft@v0.38.26 types/evidence.go:50-78 — `NewDuplicateVoteEvidence`.
+ * Orders the pair by `BlockID.Key()` (:65-71), and reads the total power
+ * and the offender's power from `val_set` (:73-77). `val_set` is not
+ * const because the total-power cache is written, as in the reference.
+ * @return CMT_OK; CMT_REJECT for a missing vote, a missing set or a voter
+ *         that is not in the set (:55-64); CMT_FAULT on NULL `out`.
+ */
+int cmt_new_duplicate_vote_evidence(const cmt_vote_t *vote1,
+                                    const cmt_vote_t *vote2,
+                                    cmt_time_t block_time,
+                                    cmt_validator_set_t *val_set,
+                                    cmt_duplicate_vote_evidence_t *out);
+
+/* ══ LightClientAttackEvidence (evidence.go:204-445) ═══════════════════ */
+
+/** cometbft@v0.38.26 types/evidence.go:208-216. Every pointer is owned;
+ *  release with `cmt_lca_release`. */
+typedef struct {
+    cmt_light_block_buf_t *conflicting_block;   /* :209 — heap, owned     */
+    int64_t                common_height;       /* :210                   */
+    cmt_validator_t       *byzantine_validators;/* :213 — owned, NULL if 0*/
+    size_t                 n_byzantine;
+    int64_t                total_voting_power;  /* :214                   */
+    cmt_time_t             timestamp;           /* :215                   */
+} cmt_lca_evidence_t;
+
+/** Free what `l` owns and zero it. NULL is a no-op. */
+void cmt_lca_release(cmt_lca_evidence_t *l);
+
+/**
+ * cometbft@v0.38.26 types/evidence.go:381-421 —
+ * `LightClientAttackEvidenceFromProto` over the RAW body of the wrapper's
+ * branch 2 (evidence.proto:27-33): the conflicting light block
+ * (`LightBlockFromProto`, :387-390), the byzantine validators
+ * (`ValidatorFromProto`, :392-399), the three scalars, and the
+ * `ValidateBasic` of :415-416. Unknown fields are skipped by wire type,
+ * as the generated decoder does. On any failure `out` holds nothing.
+ * @return CMT_OK; CMT_REJECT; CMT_FAULT on NULL or allocation failure.
+ */
+int cmt_lca_decode(const uint8_t *body, size_t len, cmt_lca_evidence_t *out);
+
+/**
+ * cometbft@v0.38.26 types/evidence.go:348-379 — `ValidateBasic`, in the
+ * reference's order. @return CMT_OK, CMT_REJECT, CMT_FAULT on NULL.
+ */
+int cmt_lca_validate_basic(const cmt_lca_evidence_t *l);
+
+/**
+ * cometbft@v0.38.26 types/evidence.go:223-231 + :381 `ToProto` followed by
+ * `Marshal()` — `Bytes()`: the BARE LightClientAttackEvidence message.
+ * `*out` is malloc'd on CMT_OK (free with free()), NULL otherwise.
+ * @return CMT_OK, CMT_REJECT (a field does not encode), CMT_FAULT.
+ */
+int cmt_lca_bytes(const cmt_lca_evidence_t *l, uint8_t **out, size_t *out_len);
+
+/**
+ * cometbft@v0.38.26 types/evidence.go:318-327 — `Hash()`:
+ * tmhash(conflicting header hash copied into `bz[:Size-1]` ‖ varint(common
+ * height)). The reference's `Size-1` copy is reproduced VERBATIM with the
+ * 64-byte hash: byte 63 of the preimage is zero and the signed (zigzag)
+ * varint of the common height starts at byte 64 (deviation DV-10, "the
+ * reference quirk kept"). Covers the conflicting header and the common
+ * height only, never the commit, the set or the byzantine list.
+ * @return CMT_OK, CMT_REJECT (no signed header), CMT_FAULT.
+ */
+int cmt_lca_hash(const cmt_lca_evidence_t *l, uint8_t out[CMT_TMHASH_SIZE]);
+
+/* ── dispatch on the wire wrapper (EvidenceFromProto / the interface) ── */
+
+/**
+ * `EvidenceFromProto` (:530-543) for either branch, as validation: branch 1
+ * through `cmt_dve_from_proto`; branch 2 through `cmt_lca_decode` (which
+ * ends in ValidateBasic) and a check that it re-encodes. An item with no
+ * branch is "evidence is not recognized" (:540-541).
+ * @return CMT_OK, CMT_REJECT, CMT_FAULT on NULL or allocation failure.
+ */
+int cmt_evidence_item_validate(const cmt_pb_evidence_t *ev);
+
+/** `Evidence.Hash()`: the flat hash of branch 1 (:106-108) or the
+ *  `Size-1` hash of branch 2 (:318-327). No validation beyond what the
+ *  hash needs. @return CMT_OK, CMT_REJECT, CMT_FAULT. */
+int cmt_evidence_item_hash(const cmt_pb_evidence_t *ev,
+                           uint8_t out[CMT_TMHASH_SIZE]);
+
+/** `Evidence.Height()`: the vote height, or the COMMON height (:331-333).
+ *  Branch 2 is decoded to read it. @return CMT_OK, CMT_REJECT, CMT_FAULT. */
+int cmt_evidence_item_height(const cmt_pb_evidence_t *ev, int64_t *out);
+
+/** `Evidence.Time()`: the evidence's own timestamp (:121-123, :336-338).
+ *  @return CMT_OK, CMT_REJECT, CMT_FAULT. */
+int cmt_evidence_item_time(const cmt_pb_evidence_t *ev, cmt_time_t *out);
+
+/**
+ * The item with its branch-2 body replaced by the CANONICAL re-marshal
+ * (what is hashed): pool storage, gossip and the committed-set key all use
+ * this form, so the stored bytes and the hashed bytes are identical. `*buf`
+ * is malloc'd for branch 2 (the caller frees; `out` points into it) and NULL
+ * for branch 1, where `out` is a plain copy.
+ * @return CMT_OK; CMT_REJECT when the body does not decode; CMT_FAULT.
+ */
+int cmt_evidence_item_canonical(const cmt_pb_evidence_t *ev, uint8_t **buf,
+                                cmt_pb_evidence_t *out);
+
+/** Upper bound of the BARE marshal of the item AND of the wrapper's raw
+ *  body (0 for an item with no branch or one that does not decode).
+ *  Branch 1: `cmt_dve_upper_bound`; branch 2: the larger of the received
+ *  length and the real canonical re-marshal length, plus one. */
+size_t cmt_evidence_item_upper_bound(const cmt_pb_evidence_t *ev);
+
+/** `Evidence.Bytes()`: the BARE marshal of either branch (never the
+ *  wrapper) into `out`. @return CMT_OK, CMT_REJECT (does not fit / no
+ *  branch), CMT_FAULT. */
+int cmt_evidence_item_bytes(const cmt_pb_evidence_t *ev, uint8_t *out,
+                            size_t cap, size_t *out_len);
 
 /* ── errors the reference carries as values ─────────────────────────── */
 

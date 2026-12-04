@@ -2077,16 +2077,47 @@ static int test_data_results_evidence(void)
               "the wrapper and the bare evidence must be DIFFERENT bytes");
         OK();
 
-        /* The light-client branch is out of scope and REFUSED, not
-         * skipped — silently dropping an evidence item would let two
-         * nodes hash the same list differently. */
+        /* HF-10: the light-client branch is DECODED as a raw body in the
+         * arena (the fields are parsed by cmt_lca_decode, not here) and
+         * written back byte for byte; it is a oneof, so a later branch
+         * replaces an earlier one; any other field number is still
+         * refused. */
         {
             static const uint8_t light[4] = { 0x12, 0x02, 0x08, 0x01 };
+            static const uint8_t both[8]  = { 0x0a, 0x00, 0x12, 0x02,
+                                              0x08, 0x01, 0x1a, 0x00 };
+            uint8_t              back2[8];
+            size_t               nb;
 
             arena_reset();
             CHECK(cmt_pb_evidence_unmarshal(light, sizeof(light), &ev,
+                                            &g_arena) == CMT_OK,
+                  "branch 2 decodes");
+            CHECK(ev.has_light_client_attack_evidence &&
+                  !ev.has_duplicate_vote_evidence &&
+                  ev.light_client_attack_evidence.len == 2u &&
+                  ev.light_client_attack_evidence.data[0] == 0x08 &&
+                  ev.light_client_attack_evidence.data[1] == 0x01,
+                  "the raw body is kept");
+            CHECK(cmt_pb_evidence_marshal(&ev, back2, sizeof(back2), &nb)
+                  == CMT_OK && nb == sizeof(light) &&
+                  memcmp(back2, light, nb) == 0,
+                  "and written back unchanged");
+            OK();
+
+            /* branch 1 then branch 2 then an unknown field 3: refused. */
+            arena_reset();
+            CHECK(cmt_pb_evidence_unmarshal(both, sizeof(both), &ev,
                                             &g_arena) == CMT_REJECT,
-                  "the LightClientAttackEvidence branch must REJECT");
+                  "an unknown oneof field number must REJECT");
+            arena_reset();
+            CHECK(cmt_pb_evidence_unmarshal(both, 6u, &ev, &g_arena)
+                  == CMT_OK && ev.has_light_client_attack_evidence &&
+                  !ev.has_duplicate_vote_evidence,
+                  "branch 2 after branch 1 replaces it (oneof)");
+            ev.has_duplicate_vote_evidence = true;
+            CHECK(cmt_pb_evidence_marshal(&ev, back2, sizeof(back2), &nb)
+                  == CMT_REJECT, "a struct holding both branches is refused");
             OK();
         }
     }

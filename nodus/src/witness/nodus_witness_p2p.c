@@ -19,6 +19,8 @@
 
 #include "witness/nodus_witness.h"
 #include "witness/nodus_witness_db.h"
+#include "witness/nodus_witness_cmt_node.h"          /* channel 0x38: the evidence binding */
+#include "dnac/cmt_evr.h"
 #include "witness/nodus_witness_committee.h"
 #include "witness/nodus_witness_v2_join.h"
 #include "witness/nodus_witness_v2_sync2.h"
@@ -108,6 +110,7 @@ typedef struct {
 #define NODUS_P2P_STOP_DECODE_0X71  421
 #define NODUS_P2P_STOP_DECODE_0X72  422
 #define NODUS_P2P_STOP_DECODE_0X73  423
+#define NODUS_P2P_STOP_EVIDENCE     424   /* evidence/reactor.go:88        */
 #define NODUS_P2P_STOP_BSYNC_BASE   430   /* + cmt_bsync_stop_reason_t     */
 /* Validator priority on a full index table (lane_slot_evict_for; operator
  * decision 2026-10-14, docs/plans/2026-10-14-dht-v2-design.md §2 "4004
@@ -129,6 +132,8 @@ struct nodus_witness_p2p {
     cmt_p2p_ch_desc_t           cc_desc[1];
     cmt_p2p_ch_desc_t           sp_desc[1];      /* 0x72 archive probe */
     cmt_p2p_ch_desc_t           sf_desc[1];      /* 0x73 segment fetch */
+    cmt_p2p_ch_desc_t           ev_desc[1];      /* 0x38 evidence (HF-10) */
+    int64_t                     evr_last_ns;     /* last broadcast pass (monotonic; 0 = none) */
 
     /* the bonded set (K2 / N5), sorted by ID (whether our own ID is in
      * it: host.self_bonded) */
@@ -1600,6 +1605,116 @@ static void sf_receive(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
     }
 }
 
+/* 0x38 — the evidence reactor (HF-10 WP2; the message rules are
+ * cmt_evr.c, the pool is the node's evbind). GATED: until the evidence
+ * pool is attached to the node AND the rule set (generation >= 7) is in
+ * force, nothing is accepted and nothing is sent — a message is dropped
+ * silently and its peer is not blamed. */
+static const cmt_p2p_ch_desc_t *ev_channels(void *ctx, int *n)
+{
+    *n = 1;
+    return ((nodus_witness_p2p_t *)ctx)->ev_desc;
+}
+
+static nodus_cmt_evbind_t *evr_binding(nodus_witness_p2p_t *p)
+{
+    nodus_cmt_node_t *n;
+
+    if (p->w == NULL) {
+        return NULL;
+    }
+    n = (nodus_cmt_node_t *)p->w->cmt_node;
+    return n != NULL ? n->evbind : NULL;
+}
+
+static bool evr_active(nodus_cmt_evbind_t *b)
+{
+    bool a = false;
+
+    return b != NULL && b->pool.env.active != NULL &&
+           b->pool.env.active(b->pool.env.ctx, &a) == CMT_OK && a;
+}
+
+/* Receive (reactor.go:72-97): provably invalid evidence stops the peer. */
+static void ev_receive(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
+                       const uint8_t *msg, size_t len)
+{
+    nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
+    nodus_cmt_evbind_t  *b = evr_binding(p);
+    cmt_pb_evidence_t   *item;
+    uint8_t             *abuf;
+    cmt_pb_arena_t       ar;
+    int                  rc;
+
+    (void)ch_id;
+    if (!evr_active(b) || len > CMT_EVR_MAX_MSG_BYTES) {
+        return;
+    }
+    /* one item's storage: the list is walked item by item, so its length
+     * is bounded only by the message (reactor.go:233-250) */
+    item = (cmt_pb_evidence_t *)calloc(1, sizeof(*item));
+    abuf = (uint8_t *)malloc(len + 1u);
+    if (item == NULL || abuf == NULL) {
+        free(item);
+        free(abuf);
+        return;                      /* a local fault: nobody is blamed */
+    }
+    ar.buf = abuf; ar.cap = len + 1u; ar.used = 0;
+    rc = cmt_evr_receive(&b->pool, msg, len, item, &ar);
+    free(item);
+    free(abuf);
+    if (rc == CMT_REJECT) {
+        QGP_LOG_WARN(LOG_TAG, "invalid 0x38 evidence from %s",
+                     cmt_p2p_peer_id(src));
+        cmt_p2p_switch_stop_peer_for_error(&p->host.sw, src,
+                                           NODUS_P2P_STOP_EVIDENCE);
+    }
+}
+
+static bool ev_send(void *ctx, size_t idx, const uint8_t *msg, size_t len)
+{
+    nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
+
+    if (idx >= CMT_CONR_MAX_PEERS || p->slots[idx].peer == NULL) {
+        return false;
+    }
+    /* a peer of an older build does not list 0x38 and is never sent to
+     * (cmt_p2p_peer.c peer_has_channel) */
+    return cmt_p2p_peer_send(p->slots[idx].peer, CMT_EVR_CHANNEL, msg, len);
+}
+
+/* The reference's broadcastEvidenceRoutine restarts from the front every
+ * broadcastEvidenceIntervalS = 10 s (reactor.go:22-25); one pass per
+ * interval, on the host's monotonic clock. The peer height is the
+ * consensus reactor's PeerState height. */
+#define NODUS_P2P_EVR_INTERVAL_NS 10000000000LL
+
+static void evr_tick(nodus_witness_p2p_t *p)
+{
+    nodus_cmt_evbind_t *b = evr_binding(p);
+    int64_t             hs[CMT_CONR_MAX_PEERS];
+    int64_t             now;
+    int                 i;
+
+    if (b == NULL || p->conr == NULL || p->conr->peers == NULL ||
+        !evr_active(b)) {
+        return;
+    }
+    now = (int64_t)nodus_p2p_mono_ns(NULL);
+    if (p->evr_last_ns != 0 && now - p->evr_last_ns < NODUS_P2P_EVR_INTERVAL_NS) {
+        return;
+    }
+    p->evr_last_ns = now;
+    for (i = 0; i < CMT_CONR_MAX_PEERS; i++) {
+        const cmt_conr_peer_slot_t *s = &p->conr->peers[i];
+
+        hs[i] = (p->slots[i].peer != NULL && s->in_set && s->started) ?
+                cmt_ps_get_height(&s->ps) : -1;
+    }
+    (void)cmt_evr_broadcast(&b->pool, b->max_age_blocks, hs,
+                            CMT_CONR_MAX_PEERS, ev_send, p);
+}
+
 /* ── the lane's host rows (cmt_conr_host_t, cmt_memr_host_t) ────────── */
 
 /* peer.go:258-268 Send / TrySend (R-P2P-19: Send ≡ TrySend). */
@@ -2159,6 +2274,14 @@ static void fill_descs(nodus_witness_p2p_t *p)
     p->sf_desc[0].send_queue_capacity = NODUS_P2P_STFETCH_SEND_QUEUE;
     p->sf_desc[0].recv_buffer_capacity = 0;
     p->sf_desc[0].recv_message_capacity = (int)NODUS_STFETCH_MSG_MAX;
+    /* 0x38 — evidence/reactor.go:56-65 GetChannels: priority 6, receive
+     * capacity maxMsgSize (1 MiB); the send queue and receive buffer are
+     * the reference's defaults (FillDefaults). */
+    p->ev_desc[0].id = CMT_EVR_CHANNEL;
+    p->ev_desc[0].priority = 6;
+    p->ev_desc[0].send_queue_capacity = 0;
+    p->ev_desc[0].recv_buffer_capacity = 0;
+    p->ev_desc[0].recv_message_capacity = (int)CMT_EVR_MAX_MSG_BYTES;
 }
 
 /* One reactor of this host, registered by the embedded host's _init in
@@ -2186,7 +2309,7 @@ static void no_peer_check(nodus_witness_p2p_t *p, bool at_start);   /* M4 */
 
 /* The seven reactors this host registers (CONSENSUS first — its InitPeer
  * assigns the index; header "the REACTORS"). */
-#define NODUS_W_P2P_N_REACTORS 7
+#define NODUS_W_P2P_N_REACTORS 8
 
 nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
                                            const nodus_witness_p2p_params_t *prm)
@@ -2220,6 +2343,7 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
     chans[n_chans++] = NODUS_P2P_CH_CC_APPR;
     chans[n_chans++] = NODUS_P2P_CH_STPROBE;
     chans[n_chans++] = NODUS_P2P_CH_STFETCH;
+    chans[n_chans++] = CMT_EVR_CHANNEL;
 
     make_reactor(p, &rs[0], "CONSENSUS", cons_channels, cons_init_peer,
                  cons_add_peer, cons_remove_peer, cons_receive);
@@ -2235,6 +2359,8 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
                  noop_remove, sp_receive);
     make_reactor(p, &rs[6], "STFETCH", sf_channels, noop_peer, noop_peer,
                  noop_remove, sf_receive);
+    make_reactor(p, &rs[7], "EVIDENCE", ev_channels, noop_peer, noop_peer,
+                 noop_remove, ev_receive);
 
     memset(&hp, 0, sizeof(hp));
     hp.identity = prm->identity;
@@ -2368,6 +2494,7 @@ void nodus_witness_p2p_poll(nodus_witness_p2p_t *p, int timeout_ms)
     bonded_maybe_refresh(p);
     nodus_p2p_host_own_record_check(&p->host);
     no_peer_check(p, false);
+    evr_tick(p);                    /* 0x38 broadcast pass (gated) */
     /* The node-side approval collection's deadline (tooling, not
      * consensus — the monotonic clock, nodus_witness.h
      * NODUS_CC_COLLECT_DEADLINE_MS). */

@@ -2945,6 +2945,9 @@ int cmt_pb_evidence_marshal(const cmt_pb_evidence_t *m, uint8_t *out,
         return CMT_FAULT;
     }
     w_init(&w, out, cap);
+    if (m->has_duplicate_vote_evidence && m->has_light_client_attack_evidence) {
+        return CMT_REJECT;       /* the oneof carries one branch */
+    }
     if (m->has_duplicate_vote_evidence) {
         size_t before = w.i;
 
@@ -2952,6 +2955,17 @@ int cmt_pb_evidence_marshal(const cmt_pb_evidence_t *m, uint8_t *out,
             return CMT_REJECT;
         }
         wf_close_msg(&w, 1, before);
+    }
+    if (m->has_light_client_attack_evidence) {
+        size_t before = w.i;
+
+        if (m->light_client_attack_evidence.len != 0u &&
+            m->light_client_attack_evidence.data == NULL) {
+            return CMT_REJECT;
+        }
+        w_raw(&w, m->light_client_attack_evidence.data,
+              m->light_client_attack_evidence.len);
+        wf_close_msg(&w, 2, before);
     }
     return w_finish(&w, out_len);
 }
@@ -2976,15 +2990,32 @@ int cmt_pb_evidence_unmarshal(const uint8_t *in, size_t len,
         if (r_tag(in, len, &i, &fieldnum, &wt) != CMT_OK) {
             return CMT_REJECT;
         }
-        /* Branch 2 (LightClientAttackEvidence) is out of scope and is
-         * REFUSED, not skipped — see cmt_pb.h. Any other field number is
-         * refused for the same reason: an evidence item nobody can decode
-         * must not silently vanish from a list that gets hashed. */
-        if (fieldnum != 1 || wt != 2u) {
+        /* Any field number but the two oneof branches is refused: an
+         * evidence item nobody can decode must not silently vanish from a
+         * list that gets hashed. */
+        if ((fieldnum != 1 && fieldnum != 2) || wt != 2u) {
             return CMT_REJECT;
         }
         if (r_ld(in, len, &i, &p, &n) != CMT_OK) {
             return CMT_REJECT;
+        }
+        if (fieldnum == 2) {
+            /* Branch 2: the body is kept raw (cmt_pb.h). A later branch
+             * replaces an earlier one, the generated oneof's behaviour
+             * (evidence.pb.go:723-842: `m.Sum = &Evidence_…`). */
+            cmt_pb_duplicate_vote_evidence_init(&m->duplicate_vote_evidence);
+            m->has_duplicate_vote_evidence = false;
+            if (r_copy_arena(arena, p, n, &m->light_client_attack_evidence)
+                != CMT_OK) {
+                return CMT_REJECT;
+            }
+            m->has_light_client_attack_evidence = true;
+            continue;
+        }
+        if (m->has_light_client_attack_evidence) {
+            m->has_light_client_attack_evidence = false;
+            m->light_client_attack_evidence.data = NULL;
+            m->light_client_attack_evidence.len  = 0;
         }
         if (!m->has_duplicate_vote_evidence) {
             cmt_pb_duplicate_vote_evidence_init(&m->duplicate_vote_evidence);
@@ -5742,12 +5773,25 @@ static int evidence_wr(pb_w_t *w, const cmt_pb_evidence_t *m)
 {
     size_t before;
 
+    if (m->has_duplicate_vote_evidence && m->has_light_client_attack_evidence) {
+        return CMT_REJECT;       /* the oneof carries one branch */
+    }
     if (m->has_duplicate_vote_evidence) {
         before = w->i;
         if (dve_wr(w, &m->duplicate_vote_evidence) != CMT_OK) {
             return CMT_REJECT;
         }
         wf_close_msg(w, 1, before);
+    }
+    if (m->has_light_client_attack_evidence) {
+        before = w->i;
+        if (m->light_client_attack_evidence.len != 0u &&
+            m->light_client_attack_evidence.data == NULL) {
+            return CMT_REJECT;
+        }
+        w_raw(w, m->light_client_attack_evidence.data,
+              m->light_client_attack_evidence.len);
+        wf_close_msg(w, 2, before);
     }
     return CMT_OK;
 }

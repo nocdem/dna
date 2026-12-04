@@ -197,6 +197,93 @@ int nodus_witness_light_block_serve(nodus_light_block_limiter_t *lim,
                                     int *err_code, char *err_msg,
                                     size_t err_cap);
 
+/* ── dnac_light_evidence — the evidence submission method (HF-10 WP2) ───
+ *
+ * Plan docs/plans/approved/2026-12-04-hf10.md §5.4, P-17. A light client
+ * (nodus-light) sends the light-client-attack evidence it detected over
+ * the pinned session. Request: "a": {"ev": bstr} — the BODY of the
+ * reference's LightClientAttackEvidence proto (the bytes of the Evidence
+ * wrapper's branch 2). Response: "r": {"st": u64}: 0 added, already known
+ * or the evidence rule set not in force (answered without adding, plan
+ * 4.4); 1 provably invalid; 2 not judgeable now / a local read failure
+ * (nobody is blamed, revision 2 A-1). A malformed body is
+ * PROTOCOL_ERROR. The method name is an implementation choice, beside
+ * dnac_light_block.
+ *
+ * Order: the PER-CONNECTION bucket (kept in the connection object, before
+ * any decode), the node-wide PRE-DECODE cap (counts every submission that
+ * got that far), decode of the request, ValidateBasic of the evidence, the cheap pool checks (rule set
+ * in force, not already pending or committed), and only THEN the
+ * node-wide token — which stands in front of the expensive part, the
+ * commit verification in the pool's AddEvidence (plan 5.4). So malformed,
+ * duplicate or inert submissions cannot use up the node-wide budget.
+ * Intake never returns the FAULT class.
+ */
+
+/** The node-wide submission rate, per second; the bucket holds the same
+ *  number. PLACEHOLDER: main sets the value after measurement (two full
+ *  commit verifications per submission, plan 5.4). */
+#define NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC 1 /* set by measurement, plan §5.4 */
+#define NODUS_EVIDENCE_SUBMIT_INTERVAL_NS \
+    (1000000000LL / (int64_t)NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC)
+
+/** The per-connection rate in front of the cheap checks (a decode of up to
+ *  1 MiB each). The transport already allows at most NODUS_MAX_CONNS_PER_IP
+ *  connections per peer IP (nodus_tcp.h), so the decode work one IP can
+ *  cause is bounded by that count times this rate. No node-wide bucket sits
+ *  in front of the decode: junk could drain it and refuse honest
+ *  submissions. PLACEHOLDER, set by measurement like the node-wide one. */
+#define NODUS_EVIDENCE_CONN_RATE_PER_SEC 2 /* set by measurement, plan §5.4 */
+#define NODUS_EVIDENCE_CONN_INTERVAL_NS \
+    (1000000000LL / (int64_t)NODUS_EVIDENCE_CONN_RATE_PER_SEC)
+
+/** Token bucket in its theoretical-arrival-time form, like
+ *  nodus_light_block_limiter_t; zeroed = full. Node-local admission. */
+typedef struct {
+    int64_t tat_ns;
+} nodus_evidence_limiter_t;
+
+/** Take one node-wide token at `now_ns` (the node's MONOTONIC wait clock).
+ *  @return true admitted; false refused (limiter unchanged). */
+bool nodus_witness_evidence_admit(nodus_evidence_limiter_t *lim,
+                                  int64_t now_ns);
+/** The same for one connection's bucket (NODUS_EVIDENCE_CONN_RATE_PER_SEC). */
+bool nodus_witness_evidence_conn_admit(nodus_evidence_limiter_t *lim,
+                                       int64_t now_ns);
+
+/**
+ * Per-connection admission, decode, ValidateBasic, the cheap pool checks,
+ * node-wide admission, AddEvidence — what the handler runs.
+ * `pool` NULL = the node has no evidence service (NOT_FOUND). Nothing is
+ * decoded before the per-connection admission; the node-wide token is
+ * taken only for a valid, new item.
+ * @return 0 and the complete T2 response frame in `*out` (malloc'd); -1
+ *         with `*err_code` / `err_msg` (RATE_LIMITED, PROTOCOL_ERROR,
+ *         NOT_FOUND, INTERNAL_ERROR).
+ */
+int nodus_witness_evidence_submit(nodus_evidence_limiter_t *conn_lim,
+                                  nodus_evidence_limiter_t *lim,
+                                  int64_t now_ns, cmt_evpool_t *pool,
+                                  const uint8_t *payload, size_t len,
+                                  uint32_t txn_id,
+                                  uint8_t **out, size_t *out_len,
+                                  int *err_code, char *err_msg,
+                                  size_t err_cap);
+
+struct nodus_tcp_conn;
+
+/** What the handler runs: `nodus_witness_evidence_submit` with the bucket
+ *  stored IN the connection object (nodus_tcp_conn_t.evidence_tat_ns — it
+ *  lives exactly as long as the connection) and the node's one node-wide
+ *  limiter. */
+int nodus_witness_evidence_submit_conn(struct nodus_tcp_conn *conn,
+                                       int64_t now_ns, cmt_evpool_t *pool,
+                                       const uint8_t *payload, size_t len,
+                                       uint32_t txn_id,
+                                       uint8_t **out, size_t *out_len,
+                                       int *err_code, char *err_msg,
+                                       size_t err_cap);
+
 #ifdef __cplusplus
 }
 #endif
