@@ -46,6 +46,12 @@ const BLOCKSCOUT_READ_MS = 120000, BLOCKSCOUT_RETRIES = 3;
 // GET responses alone may be up to 1 MiB (rpc-transport.js boundedBytes); the
 // JSON depth, count and string guards still apply.
 const BLOCKSCOUT_MAX_BYTES = 1024 * 1024;
+// Below Chrome's extension service-worker rule (the extension reads Ethereum
+// history in its worker, src/background/chain-history.js): "Chrome terminates
+// a service worker when ... a fetch() response takes more than 30 seconds to
+// arrive" (developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle,
+// read 2026-12-04). A slower Blockscout answer fails this read instead.
+const BLOCKSCOUT_REQUEST_MS = 25000;
 // Measured provider behaviour (2026-12-04): Blockscout answers a transient
 // HTTP 500 ("Internal server error") and the same URL succeeds seconds later.
 // Its x-ratelimit-reset on that answer is the rate window (~60 s), not a retry
@@ -184,12 +190,12 @@ function blockscoutRetryDelay(error) {
 async function blockscout(url, options) {
   while (true) {
     let data;
-    // Per-request bound = the rest of the whole-read deadline, not the generic
-    // 15 s. Measured in Chromium 2026-12-04: a token-filtered transfer query
-    // took 9-15 s on an active address (0x9522…afe5: USDT 9.1-11.8 s, DAI
-    // 14.3 s and once over 15 s) and 47-104 s on vitalik.eth, so 15 s cut off
-    // ordinary reads. The two-minute read deadline above stays the bound.
-    try { data = await request(url, undefined, { ...options, maxBytes: BLOCKSCOUT_MAX_BYTES, timeoutMs: Math.max(1, options.retry.deadline - Date.now()) }); }
+    // Per-request bound: BLOCKSCOUT_REQUEST_MS, or less when the whole-read
+    // deadline is nearer. Measured in Chromium 2026-12-04: a token-filtered
+    // transfer query took 9-15 s on an active address (0x9522…afe5: USDT
+    // 9.1-11.8 s, DAI 10-14.3 s and once over 15 s), so the generic 15 s cut
+    // off ordinary reads; vitalik.eth took 29-104 s per token.
+    try { data = await request(url, undefined, { ...options, maxBytes: BLOCKSCOUT_MAX_BYTES, timeoutMs: Math.max(1, Math.min(BLOCKSCOUT_REQUEST_MS, options.retry.deadline - Date.now())) }); }
     catch (error) {
       if (error.status === 429) options.retry.error = error;
       const delay = blockscoutRetryDelay(error);

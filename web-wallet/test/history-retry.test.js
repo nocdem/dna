@@ -299,23 +299,41 @@ test('a page without items is refused, a 600 KB page is accepted (Blockscout 1 M
 
 // Measured 2026-12-04: a token-filtered Blockscout query takes 9-15 s on an
 // active address, so the generic 15 s per-request bound cut off ordinary reads.
-// Proves: every Blockscout history request gets the rest of the two-minute
-// read deadline as its own bound, while other providers keep 15 s. It records
+// Proves: every Blockscout history request gets 25 s (below Chrome's 30 s
+// extension service-worker fetch rule) or the rest of the two-minute read
+// deadline when that is nearer, while other providers keep 15 s. It records
 // the value handed to AbortSignal.timeout; it does not wait in real time, so
 // it cannot show browser network behaviour.
-test('Blockscout requests are bounded by the remaining read deadline, others keep 15 s', async t => {
+test('Blockscout requests are bounded by 25 s or the nearer read deadline, others keep 15 s', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 100_000 });
   const bounds = [];
   const real = AbortSignal.timeout.bind(AbortSignal);
   t.mock.method(AbortSignal, 'timeout', ms => { bounds.push(ms); return real(ms); });
   t.mock.method(globalThis, 'fetch', async url => url.includes('blockscout') ? Response.json({ items: [] }) : Response.json({ data: [] }));
   assert.deepEqual(await readHistory('ethereum', address), []);
-  // Two bounds per request (core.js request() and rpc-transport.js fetchBounded), both the remaining deadline.
-  assert.deepEqual(bounds, Array(2 * (1 + CHAINS.ethereum.tokens.length)).fill(120000), 'fake clock stands still: each read gets the full remaining 120 s');
+  // Two bounds per request (core.js request() and rpc-transport.js fetchBounded).
+  assert.deepEqual(bounds, Array(2 * (1 + CHAINS.ethereum.tokens.length)).fill(25000), 'fake clock stands still: 25 s is nearer than the 120 s deadline');
   bounds.length = 0;
   await readHistory('tron', 'TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7').catch(() => {});
   assert.ok(bounds.length > 0 && bounds.every(ms => ms === 15000), `tron bounds ${bounds}`);
   bounds.length = 0;
   for (const timeoutMs of [0, -1, 1.5, NaN, '20000', Infinity]) await request('https://example.invalid/x', undefined, { timeoutMs, fetcher: async () => Response.json({ ok: 1 }) });
   assert.deepEqual(bounds, Array(12).fill(15000), 'invalid values keep the default in request() and the transport');
+});
+
+// Proves: after a provider wait the per-request bound shrinks to the time left
+// in the two-minute read (110 s wait -> 10 s), never past the read deadline.
+test('the Blockscout request bound shrinks to the time left after a reset wait', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 100_000 });
+  const bounds = [], waiting = deferred();
+  const real = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => { bounds.push(ms); return real(ms); });
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => { calls++; return calls === 1 ? refusal('110000') : Response.json({ items: [] }); });
+  const reading = readHistory('ethereum', address, { onStatus: text => { if (text) waiting.resolve(); } });
+  await waiting.promise;
+  t.mock.timers.tick(110000);
+  assert.deepEqual(await reading, []);
+  assert.deepEqual(bounds.slice(0, 2), [25000, 25000], 'first request: 25 s');
+  assert.ok(bounds.slice(2).length === 2 * (1 + CHAINS.ethereum.tokens.length) && bounds.slice(2).every(ms => ms === 10000), `after the wait: ${bounds.slice(2)}`);
 });
