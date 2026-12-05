@@ -1,0 +1,17 @@
+-- CONTROLS: generation 6 re-derived before D7 (all must be OK)
+  OK   SYSTEM v12 ruleset hash == NODUS_PIN_G6_SYS_RULESET_HASH_INIT
+  OK   CORE v11 ruleset hash == NODUS_PIN_G6_CORE_RULESET_HASH_INIT
+  OK   D6 re-derived == dnac.h DNAC_CFG_RULESET_GEN_TRIE_D 0x1f12a7f0b824ae45 (preimage 256 B)
+  OK   gen-7 SYSTEM descriptor differs from gen-6 only in ruleset_version bytes 60..63
+  OK   gen-7 DNA_CORE descriptor differs from gen-6 only in ruleset_version bytes 60..63
+
+-- D7 HF-10 generation-7 vote value (param 26)
+  owner: K8 (default, DNAC_HF6_FOUNDATION_OWNER)
+  SYSTEM v13 ruleset hash = 9610e9f473be3fc6bab76c46871af77149742512ea12eb2b556ade78377e98e81aeb0545c27ec3312f4502215fb270c3181dc97168fdedfadbccded38419e374
+  CORE   v12 ruleset hash = 9ae3677a1bfc4518428511aa24b33e932fbf80f7f98cacd2cadb8ed20aaf2fc4309f344b392358155cb1c5ab83ec49efbccd9451af71f84eb96b6e24673299c2
+  E = 720 constants [1, 100, 3, 84, 59759, 1]  preimage 272 B
+          D7 = 0x71dfb510f0efea1e
+  E = 15  constants [1, 100, 3, 84, 1244, 1]  preimage 272 B
+          D7 = 0x103c03900c6d770b
+  E = 30  constants [1, 100, 3, 84, 2489, 1]  preimage 272 B
+          D7 = 0x625ef29093bf70d9
