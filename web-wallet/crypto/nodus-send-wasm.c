@@ -740,7 +740,7 @@ int nsw_name_ok(const char *name) {
 #define NSW_MSG_ONLY_SUB_FEE \
     "Every one of your NODUS coins is worth less than the network fee, and the network takes the fee from one coin alone. Nothing can be sent or combined until a larger coin arrives."
 #define NSW_MSG_SUB_FEE_FIRST \
-    "Your balance covers this, but only with a coin worth less than the network fee that the network would charge the fee to. Send less, or receive a larger coin first."
+    "A coin that can pay the network fee exists, but this amount needs a coin worth less than the fee that would have to come first, and the network takes the fee from the first coin alone. That small coin is left for a later transaction. Send less, or receive a larger coin first."
 #define NSW_MSG_FEE_COIN \
     "The first coin of this transfer does not cover the network fee alone."
 
@@ -5646,16 +5646,23 @@ int nsw_msig_build(const char *to_hex, const char *amount_dec) {
         req.signers       = 0;                  /* K = M */
         req.rand          = nsw_rand_csprng;
         rc = nodus_v2_msig_build(&req, &b, &e);
-        /* HF-10 §12 (R32): every listed coin is spent, so a prefix whose
-         * first coin (smallest nullifier) cannot pay the fee alone is
-         * refused (FEE_COIN) — a longer prefix may add a coin that can */
+        /* HF-10 §12 (R32): from generation 7 the builder leaves out of this
+         * payment the prefix's coins that sort before the first coin able to
+         * pay the fee (never for their low value). A prefix whose remaining
+         * coins are short for the amount is SUB_FEE_FIRST (the balance
+         * covers it only with such a leading coin), one with no coin able to
+         * pay the fee is FEE_COIN; a longer prefix may fix either */
         if (rc != NODUS_V2_SPEND_ERR_INSUFFICIENT &&
-            rc != NODUS_V2_SPEND_ERR_FEE_COIN) break;
+            rc != NODUS_V2_SPEND_ERR_FEE_COIN &&
+            rc != NODUS_V2_SPEND_ERR_SUB_FEE_FIRST) break;
     }
     if (rc == NODUS_V2_SPEND_ERR_INSUFFICIENT)
         return nsw_end(nsw_fail("This vault does not have enough coins this "
                                 "page can use for that amount plus the "
                                 "network fee. Nothing was built."));
+    if (rc == NODUS_V2_SPEND_ERR_SUB_FEE_FIRST)
+        return nsw_end(nsw_fail("%s Nothing was built.",
+                                NSW_MSG_SUB_FEE_FIRST));
     if (rc == NODUS_V2_SPEND_ERR_FEE_COIN)
         return nsw_end(nsw_fail("%s Nothing was built.",
                                 "None of the vault coins this page can use "

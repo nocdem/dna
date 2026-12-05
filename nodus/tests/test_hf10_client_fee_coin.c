@@ -577,13 +577,28 @@ static int test_stake(void) {
     sel_t s;
 
     coins[0] = sc(0x01, 5000);
-    coins[1] = sc(0x20, 6000000ULL);
+    coins[1] = sc(0x20, 7000000ULL);        /* change 1 000 000 > 0 */
     coins[2] = sc(0x30, 6000000ULL);
     CHECK(stake_run(NULL, 1, coins, 3, 5000000ULL, &s, &b) == NODUS_V2_SPEND_OK,
           "K1 gen 7 build");
     {
         const uint8_t want[1] = { 0x20 };
         CHECK(sel_is(&s, 1, want), "K1: gen 7 skips the leading sub-fee coin");
+    }
+    /* Z-22 on the decode path: the change id of a generation-7 envelope is
+     * the chain-bound one — with the chain id; without it the decode refuses
+     * instead of returning the legacy id of a coin that does not exist */
+    {
+        nodus_v2_stake_decoded_t *d = calloc(1, sizeof(*d));
+        CHECK(d != NULL && b.dec.n_out == 1, "K1: a change output exists");
+        CHECK(nodus_v2_stake_decode_ex(b.env, b.env_len, g_chain, d) ==
+                  NODUS_V2_SPEND_OK &&
+              memcmp(d->change_id, b.dec.change_id, 64) == 0,
+              "K1: decode_ex with the chain id returns the built (chain-bound) id");
+        CHECK(nodus_v2_stake_decode(b.env, b.env_len, d) ==
+                  NODUS_V2_SPEND_ERR_ARG,
+              "K1: decode without the chain id refuses a generation-7 change");
+        free(d);
     }
     {
         nodus_v2_coin_t m[1];
@@ -706,18 +721,81 @@ static int test_vault(void) {
     r.amount = 1000;
     r.rand = ctr_rand;
 
-    /* the first coin by nullifier is below the fee: refused */
+    /* the first coin by nullifier is below the fee: it is left out of THIS
+     * payment (the coin that sorts before the first fee-capable one), the
+     * rest pays; the node holds over the envelope */
     coins[0] = mk(0x01, 5000);
     coins[1] = mk(0x20, 6000000ULL);
     memset(&b, 0, sizeof(b));
-    CHECK(nodus_v2_msig_build(&r, &b, &e) == NODUS_V2_SPEND_ERR_FEE_COIN,
-          "V1: gen 7, a vault set whose first coin is below the fee is refused");
-    /* the same coins at generation 6: built as before */
-    r.rs = &g_rs6;
+    memset(&v, 0, sizeof(v));
+    v.n_signers = 2;
+    memset(v.signer_fp[0], 0xE1, 64);
+    memset(v.signer_fp[1], 0xE2, 64);
+    v.n_msig = 1;
+    memcpy(v.msig_addr[0], addr, 64);
+    v.msig_satisfied[0] = 1;
+    v.msig_signers_in_desc = 1u;
     CHECK(nodus_v2_msig_build(&r, &b, &e) == NODUS_V2_SPEND_OK,
-          "V1: gen 6 builds the same set");
+          "V1: gen 7, the leading sub-fee vault coin is left out and the "
+          "payment builds");
+    CHECK(b.n_in == 1, "V1: only the fee-capable coin is spent");
+    CHECK(node_pfee(b.env, b.env_len, coins, 2, addr_hex, &v) == NODUS_RT_FEE_HOLDS,
+          "N1: the node's P_fee holds for the vault SPEND without the left-out coin");
+    nodus_v2_msig_built_free(&b);
+    /* the same coins at generation 6: both spent, as before */
+    r.rs = &g_rs6;
+    CHECK(nodus_v2_msig_build(&r, &b, &e) == NODUS_V2_SPEND_OK && b.n_in == 2,
+          "V1: gen 6 builds the same set, both coins");
     nodus_v2_msig_built_free(&b);
     r.rs = &g_rs7;
+
+    /* C-2 option (a): fee 1 000 000; nul20 3 000 000, nul01 999 900, nul60
+     * 800 000; pay 2 000 100 -> {nul20, nul60} */
+    {
+        nodus_v2_coin_t c3[3];
+        c3[0] = mk(0x20, 3000000ULL);
+        c3[1] = mk(0x01, 999900ULL);
+        c3[2] = mk(0x60, 800000ULL);
+        r.coins = c3;
+        r.n_coins = 3;
+        r.amount = 2000100ULL;
+        memset(&b, 0, sizeof(b));
+        CHECK(nodus_v2_msig_build(&r, &b, &e) == NODUS_V2_SPEND_OK && b.n_in == 2,
+              "V1: the verifier's example builds with two coins");
+        {
+            static dna_env_view_t vw;
+            nodus_v2_msig_export_t x;
+            nodus_v2_msig_leg_t lg;
+            memset(&x, 0, sizeof(x));
+            x.env = b.env;
+            x.env_len = b.env_len;
+            x.signers = b.signers;
+            CHECK(nodus_v2_msig_leg_open(&x, &vw, &lg) == NODUS_V2_SPEND_OK,
+                  "V1 leg");
+            const uint8_t *cl = vw.buf + vw.call_off[0];
+            CHECK(cl[0] == 2 && cl[1] == 0x20 && cl[1 + 64] == 0x60,
+                  "V1: the inputs are nul20 and nul60, nul01 is left out");
+        }
+        CHECK(node_pfee(b.env, b.env_len, c3, 3, addr_hex, &v) == NODUS_RT_FEE_HOLDS,
+              "N1: the node's P_fee holds (alternative selection)");
+        nodus_v2_msig_built_free(&b);
+        /* the amount needs the leading sub-fee coin: the distinct refusal */
+        r.n_coins = 2;
+        r.amount = 2900000ULL;                 /* needs nul20 + nul01: 3 900 000 */
+        c3[0] = mk(0x20, 3000000ULL);
+        c3[1] = mk(0x01, 999900ULL);
+        CHECK(nodus_v2_msig_build(&r, &b, &e) == NODUS_V2_SPEND_ERR_SUB_FEE_FIRST,
+              "V1: needing the first-sorting sub-fee coin is SUB_FEE_FIRST");
+        /* no coin can pay the fee: FEE_COIN */
+        c3[0] = mk(0x20, 500000ULL);
+        c3[1] = mk(0x01, 400000ULL);
+        r.amount = 1000;
+        CHECK(nodus_v2_msig_build(&r, &b, &e) == NODUS_V2_SPEND_ERR_FEE_COIN,
+              "V1: no coin able to pay the fee is FEE_COIN");
+        r.coins = coins;
+        r.n_coins = 2;
+        r.amount = 1000;
+    }
 
     /* the sub-fee coin sorting after the fee coin: built, node holds */
     coins[0] = mk(0x20, 6000000ULL);
@@ -784,6 +862,299 @@ static int test_mirror(void) {
     return 0;
 }
 
+/* ── P1b: the node's predicate over the SAME table the mirror is checked on ── */
+
+/* One CORE SPEND leg over `n` inputs (fills ascending, kinds / amounts as
+ * the reader serves them), the envelope's fee `fee`: the node's answer. */
+static int table_node(const uint8_t *fills, const uint8_t *kinds,
+                      const uint64_t *amts, int n, uint64_t fee) {
+    static uint8_t call[2 + 8 * 64 + 232], auth[1 + NODUS_RT_AUTH_SIGNER_LEN];
+    static uint8_t bytes[32768];
+    nodus_v2_coin_t rows[8];
+    nodus_rt_auth_verdict_t v;
+    dna_env_leg_in_t leg;
+    dna_env_in_t in;
+    size_t off = 0, len = 0;
+    call[off++] = (uint8_t)n;
+    for (int i = 0; i < n; i++) {
+        memset(call + off, fills[i], 64);
+        off += 64;
+        rows[i] = mk(fills[i], amts[i]);
+        rows[i].kind = kinds[i];
+    }
+    call[off++] = 1;
+    memcpy(call + off, g_own_hex, 128);
+    put64(call + off + 128, 1000);
+    memset(call + off + 136, 0, 64);
+    memset(call + off + 200, 0x07, 32);
+    off += 232;
+    memset(auth, 0, sizeof(auth));
+    memset(&leg, 0, sizeof(leg));
+    leg.hdr.domain_id = DNA_DOMAIN_CORE;
+    leg.hdr.runtime_op = DNA_CORERULE_SPEND;
+    leg.hdr.ruleset_version = g_rs7.core_ruleset_version;
+    leg.hdr.access_mode = DNA_ENV_ACCESS_INVOKE;
+    leg.hdr.auth_kind = NODUS_RT_AUTHKIND_DSA87_MULTI_V1;
+    leg.hdr.call_len = (uint32_t)off;
+    leg.hdr.auth_len = (uint32_t)sizeof(auth);
+    leg.hdr.res_max_effects = 40;
+    leg.hdr.res_max_effect_bytes = 16384;
+    leg.call_data = call;
+    leg.auth_data = auth;
+    memset(&in, 0, sizeof(in));
+    in.fee_amount = fee;
+    in.res_max_total_units = 400000;
+    in.leg_count = 1;
+    in.legs = &leg;
+    if (dna_env_encode(&in, bytes, sizeof(bytes), &len) != 0) return -60;
+    verdict_k1(&v);
+    return node_pfee(bytes, len, rows, n, g_own_hex, &v);
+}
+
+static int test_mirror_table(void) {
+    /* {fills, kinds (0 native, 1 token), amounts, fee, node answer} */
+    static const struct {
+        uint8_t f[2], k[2];
+        uint64_t a[2], fee;
+        int node, client;
+    } T[] = {
+        { {0x10, 0x20}, {0, 0}, {5000, 9000}, 5000, NODUS_RT_FEE_HOLDS, 1 },
+        { {0x10, 0x20}, {0, 0}, {5000, 9000}, 5001, NODUS_RT_FEE_NO, 0 },
+        { {0x10, 0x20}, {0, 0}, {5000, 9000}, 0, NODUS_RT_FEE_NONE, 1 },
+        { {0x10, 0x20}, {1, 0}, {5000, 9000}, 9000, NODUS_RT_FEE_HOLDS, 1 },
+        { {0x10, 0x20}, {1, 1}, {5000, 9000}, 1, NODUS_RT_FEE_NO, 0 },
+    };
+    for (size_t t = 0; t < sizeof(T) / sizeof(T[0]); t++) {
+        nodus_v2_coin_t c[2];
+        int idx[2] = { 0, 1 };
+        for (int i = 0; i < 2; i++) {
+            c[i] = mk(T[t].f[i], T[t].a[i]);
+            c[i].kind = T[t].k[i];
+        }
+        CHECK(table_node(T[t].f, T[t].k, T[t].a, 2, T[t].fee) == T[t].node,
+              "P1b: the node's answer over the table row");
+        CHECK(nodus_v2_fee_coin_holds(c, idx, 2, T[t].fee) == T[t].client,
+              "P1b: the client mirror agrees on the same row");
+    }
+    OK();
+    return 0;
+}
+
+/* ── the shared pick (token-create's and the name builder's) ──────────── */
+
+static int test_shared_pick(void) {
+    nodus_v2_coin_t c[3];
+    nodus_v2_spend_plan_t p;
+    uint64_t sum = 0;
+
+    c[0] = mk(0x20, 3000000ULL);
+    c[1] = mk(0x01, FLOOR_FEE - 100);
+    c[2] = mk(0x60, 800000ULL);
+    CHECK(nodus_v2_spend_sort_coins(c, 3, NODUS_V2_SPEND_ORDER_LARGEST_FIRST) == 0,
+          "sort");
+    memset(&p, 0, sizeof(p));
+    CHECK(nodus_v2_spend_pick_native_fee(c, 3, 3000100ULL, FLOOR_FEE, 1, &p,
+                                         &sum) == 0 && p.n_in == 2 &&
+          sum == 3800000ULL, "pick: gen 7 forces the fee coin and the next coin");
+    {
+        int has20 = 0, has60 = 0, has01 = 0;
+        for (int j = 0; j < p.n_in; j++) {
+            has20 |= c[p.idx[j]].nul[0] == 0x20;
+            has60 |= c[p.idx[j]].nul[0] == 0x60;
+            has01 |= c[p.idx[j]].nul[0] == 0x01;
+        }
+        CHECK(has20 && has60 && !has01, "pick: {nul20, nul60}, nul01 left out");
+    }
+    memset(&p, 0, sizeof(p));
+    CHECK(nodus_v2_spend_pick_native_fee(c, 3, 3000100ULL, FLOOR_FEE, 0, &p,
+                                         &sum) == 0 && p.n_in == 2 &&
+          sum == 3999900ULL, "pick: gen 6 is the earlier pick (A then S)");
+    memset(&p, 0, sizeof(p));
+    CHECK(nodus_v2_spend_pick_native_fee(c, 2, 3900000ULL, FLOOR_FEE, 1, &p,
+                                         &sum) == NODUS_V2_PICK_SUB_FEE_FIRST,
+          "pick: the need includes the first-sorting sub-fee coin -> SUB_FEE_FIRST");
+    c[0] = mk(0x01, 600000); c[1] = mk(0x02, 600000); c[2] = mk(0x03, 600000);
+    memset(&p, 0, sizeof(p));
+    CHECK(nodus_v2_spend_pick_native_fee(c, 3, 1001000ULL, FLOOR_FEE, 1, &p,
+                                         &sum) == NODUS_V2_PICK_ONLY_SUB_FEE,
+          "pick: every coin below the fee -> ONLY_SUB_FEE");
+    OK();
+    return 0;
+}
+
+/* ── a token spend and amount_all ─────────────────────────────────────── */
+
+static int test_token_and_all(void) {
+    nodus_v2_coin_t coins[3];
+    nodus_v2_spend_plan_req_t preq;
+    nodus_v2_spend_plan_t *plans = NULL;
+    nodus_v2_spend_err_t e;
+    nodus_v2_spend_built_t b;
+    nodus_rt_auth_verdict_t v;
+    long count = 0;
+    uint64_t fee = 0;
+    uint8_t tok[64];
+    sel_t s;
+    verdict_k1(&v);
+    memset(tok, 0x77, sizeof(tok));
+
+    /* token spend: the token coin sorts FIRST (skipped by P_fee), the native
+     * sub-fee coin sorts before the fee coin */
+    coins[0] = mk(0x00, 100); coins[0].kind = 1;
+    coins[1] = mk(0x01, 5000);
+    coins[2] = mk(0x20, 6000000000ULL);
+    memset(&preq, 0, sizeof(preq));
+    memset(&e, 0, sizeof(e));
+    preq.rs = &g_rs7;
+    preq.order = NODUS_V2_SPEND_ORDER_LARGEST_FIRST;
+    preq.is_native = 0;
+    preq.amount = 50;
+    preq.fee = FLOOR_FEE;
+    preq.count = 1;
+    CHECK(nodus_v2_spend_plan(&preq, coins, 3, &plans, &count, &fee, &e) ==
+              NODUS_V2_SPEND_OK && count == 1, "token plan");
+    {
+        nodus_v2_spend_build_req_t br;
+        memset(&br, 0, sizeof(br));
+        br.rs = &g_rs7; br.chain32 = g_chain; br.tip = TIP; br.expiry_height = EXPIRY;
+        br.pk = g_pk; br.sk = g_sk; br.to_fp = g_to; br.token = tok; br.amount = 50;
+        br.fee = fee; br.coins = coins; br.plan = &plans[0];
+        br.rand = ctr_rand; br.shard_m = 1;
+        memset(&b, 0, sizeof(b));
+        CHECK(nodus_v2_spend_build(&br, &b, &e) == NODUS_V2_SPEND_OK, "token build");
+    }
+    free(plans);
+    sel_from(&s, b.dec.n_in, (const uint8_t (*)[64])b.dec.in_nul, b.dec.fee);
+    {
+        const uint8_t want[2] = { 0x00, 0x20 };
+        CHECK(sel_is(&s, 2, want), "token spend: the token coin and the fee coin; the native sub-fee coin left out");
+    }
+    CHECK(node_pfee(b.env, b.env_len, coins, 3, g_own_hex, &v) == NODUS_RT_FEE_HOLDS,
+          "N1: the node's P_fee holds (token spend, token coin first is skipped)");
+    nodus_v2_spend_built_free(&b);
+
+    /* amount_all */
+    coins[0] = mk(0x01, 5000);
+    coins[1] = mk(0x20, 6000000000ULL);
+    memset(&preq, 0, sizeof(preq));
+    preq.rs = &g_rs7;
+    preq.order = NODUS_V2_SPEND_ORDER_LARGEST_FIRST;
+    preq.is_native = 1;
+    preq.amount_all = 1;
+    preq.fee = FLOOR_FEE;
+    preq.count = 1;
+    CHECK(nodus_v2_spend_plan(&preq, coins, 2, &plans, &count, &fee, &e) ==
+              NODUS_V2_SPEND_OK && count == 1, "amount_all plan");
+    {
+        nodus_v2_spend_build_req_t br;
+        memset(&br, 0, sizeof(br));
+        br.rs = &g_rs7; br.chain32 = g_chain; br.tip = TIP; br.expiry_height = EXPIRY;
+        br.pk = g_pk; br.sk = g_sk; br.to_fp = g_to; br.amount_all = 1;
+        br.fee = fee; br.coins = coins; br.plan = &plans[0];
+        br.rand = ctr_rand; br.shard_m = 1;
+        memset(&b, 0, sizeof(b));
+        CHECK(nodus_v2_spend_build(&br, &b, &e) == NODUS_V2_SPEND_OK, "amount_all build");
+    }
+    free(plans);
+    sel_from(&s, b.dec.n_in, (const uint8_t (*)[64])b.dec.in_nul, b.dec.fee);
+    {
+        const uint8_t want[1] = { 0x20 };
+        CHECK(sel_is(&s, 1, want), "amount_all: the sub-fee coin that sorts first is left out");
+    }
+    CHECK(node_pfee(b.env, b.env_len, coins, 2, g_own_hex, &v) == NODUS_RT_FEE_HOLDS,
+          "N1: the node's P_fee holds (amount_all)");
+    nodus_v2_spend_built_free(&b);
+    /* generation 6, the same coins: both swept */
+    preq.rs = &g_rs6;
+    CHECK(nodus_v2_spend_plan(&preq, coins, 2, &plans, &count, &fee, &e) ==
+              NODUS_V2_SPEND_OK && count == 1 && plans[0].n_in == 2,
+          "amount_all gen 6: both coins swept, as today");
+    free(plans);
+    /* every coin below the fee: amount_all has no eligible coin (accurate,
+     * distinct from ONLY_SUB_FEE: the code names "no coin above the fee") */
+    coins[0] = mk(0x01, 600000); coins[1] = mk(0x02, 600000);
+    preq.rs = &g_rs7;
+    CHECK(nodus_v2_spend_plan(&preq, coins, 2, &plans, &count, &fee, &e) ==
+              NODUS_V2_SPEND_ERR_NO_COIN_ALL, "amount_all: no coin above the fee");
+    OK();
+    return 0;
+}
+
+/* ── the vault NAME_REGISTER builder ──────────────────────────────────── */
+
+static int test_name_vault(void) {
+    uint8_t keys[2 * QGP_DSA87_PUBLICKEYBYTES];
+    uint8_t desc[DNA_MSIG_MAX_DESC_LEN], addr[64], addr_hex[128];
+    size_t dlen = 0;
+    nodus_v2_name_msig_req_t r;
+    nodus_v2_name_msig_built_t b;
+    nodus_v2_name_err_t e;
+    nodus_v2_coin_t coins[2];
+    nodus_rt_auth_verdict_t v;
+    memcpy(keys, g_pk, QGP_DSA87_PUBLICKEYBYTES);
+    memcpy(keys + QGP_DSA87_PUBLICKEYBYTES, g_pk2, QGP_DSA87_PUBLICKEYBYTES);
+    CHECK(nodus_v2_msig_desc_from_keys(2, 2, keys, desc, sizeof(desc), &dlen,
+                                       addr) == NODUS_V2_SPEND_OK, "NV desc");
+    hex_of(addr, 64, addr_hex);
+    memset(&r, 0, sizeof(r));
+    r.rs = &g_rs7; r.chain32 = g_chain; r.tip = TIP; r.expiry_height = EXPIRY;
+    r.desc = desc; r.desc_len = dlen; r.name = "testname"; r.price = 2000000ULL;
+    r.coins = coins; r.n_coins = 2; r.rand = ctr_rand;
+
+    /* the first coin by nullifier is below the fee: every listed coin is
+     * spent, so the set cannot satisfy P_fee -> FEE_COIN */
+    coins[0] = mk(0x01, 5000); coins[1] = mk(0x20, 6000000ULL);
+    memset(&b, 0, sizeof(b));
+    CHECK(nodus_v2_name_msig_build(&r, &b, &e) == NODUS_V2_SPEND_ERR_FEE_COIN,
+          "NV: gen 7, a vault name set whose first coin is below the fee is refused");
+    r.rs = &g_rs6;
+    CHECK(nodus_v2_name_msig_build(&r, &b, &e) == NODUS_V2_SPEND_OK,
+          "NV: gen 6 builds the same set");
+    nodus_v2_name_msig_built_free(&b);
+    r.rs = &g_rs7;
+
+    /* a sub-fee coin sorting after the fee coin: builds; the digest is the
+     * descriptor-bound one, the review re-derives it, the node holds */
+    coins[0] = mk(0x20, 6000000ULL); coins[1] = mk(0x70, 5000);
+    memset(&b, 0, sizeof(b));
+    CHECK(nodus_v2_name_msig_build(&r, &b, &e) == NODUS_V2_SPEND_OK, "NV gen 7 build");
+    memset(&v, 0, sizeof(v));
+    v.n_signers = 2;
+    memset(v.signer_fp[0], 0xE1, 64);
+    memset(v.signer_fp[1], 0xE2, 64);
+    v.n_msig = 1;
+    memcpy(v.msig_addr[0], addr, 64);
+    v.msig_satisfied[0] = 1;
+    v.msig_signers_in_desc = 1u;
+    CHECK(node_pfee(b.env, b.env_len, coins, 2, addr_hex, &v) == NODUS_RT_FEE_HOLDS,
+          "N1: the node's P_fee holds for the vault NAME_REGISTER");
+    {
+        static dna_env_preflight_t pf;
+        nodus_v2_msig_export_t x;
+        nodus_v2_name_msig_review_t rv;
+        uint8_t want[64];
+        memset(&x, 0, sizeof(x));
+        memcpy(x.chain32, g_chain, 32);
+        x.tip = TIP; x.signers = b.signers;
+        x.env = b.env; x.env_len = b.env_len;
+        memcpy(x.digest, b.digest, 64);
+        CHECK(nodus_v2_msig_digest(&x, g_rs7.core_ruleset_version,
+                                   g_rs7.core_ruleset_hash, &pf) == NODUS_V2_SPEND_OK,
+              "NV preflight");
+        CHECK(nodus_rt_msig_auth_digest(pf.auth_digest[0], 1,
+                                        (const uint8_t (*)[64])&addr, want) == 0 &&
+              memcmp(want, b.digest, 64) == 0 &&
+              memcmp(pf.auth_digest[0], b.digest, 64) != 0,
+              "NV: the exported digest is the node's descriptor-bound digest");
+        CHECK(nodus_v2_name_msig_review(&x, g_rs7.core_ruleset_version,
+                                        g_rs7.core_ruleset_hash, g_pk2, &pf, &rv) ==
+              NODUS_V2_SPEND_OK, "NV: the co-signer's review re-derives it and reads the call");
+    }
+    nodus_v2_name_msig_built_free(&b);
+    OK();
+    return 0;
+}
+
 int main(void) {
     if (setup() != 0) {
         fprintf(stderr, "setup failed\n");
@@ -792,7 +1163,8 @@ int main(void) {
     if (test_spend_order() || test_spend_fee_increase() ||
         test_spend_cover_and_refusal() || test_spend_dust_and_only_sub_fee() ||
         test_name() || test_stake() || test_evm() || test_vault() ||
-        test_mirror())
+        test_mirror() || test_mirror_table() || test_shared_pick() ||
+        test_token_and_all() || test_name_vault())
         return 1;
     printf("test_hf10_client_fee_coin: %d checks passed\n", g_checks);
     return 0;

@@ -390,6 +390,15 @@ int nodus_v2_msig_sign_digests(const uint8_t *env, size_t env_len,
                                const dna_env_preflight_t *pf,
                                uint8_t (*out)[64]);
 
+/** The id a DECODER derives for an output of a CORE leg at `core_version`:
+ *  nodus_v2_out_id with `chain32` from generation 7, without it below. A
+ *  generation-7 leg with `chain32` NULL is NODUS_V2_SPEND_ERR_ARG — an
+ *  envelope carries no chain id, and a legacy id for a generation-7 coin
+ *  would name a coin that does not exist. */
+int nodus_v2_core_leg_out_id(uint32_t core_version, const uint8_t *chain32,
+                             const uint8_t fp_hex[128], const uint8_t seed[32],
+                             uint8_t out[64]);
+
 /** The chain id a builder at `core_ruleset_version` mixes into output ids:
  *  `chain32` from generation 7, NULL below. */
 const uint8_t *nodus_v2_out_id_chain(uint32_t core_ruleset_version,
@@ -541,9 +550,11 @@ int nodus_v2_spend_decode(const uint8_t *env, size_t env_len,
 
 /** nodus_v2_spend_decode with the chain id: from generation 7 (the leg's own
  *  ruleset version) the derived out_id[] are the Z-22 ids that mix `chain32`
- *  in (nodus_v2_out_id); below it, and with `chain32` NULL, they are the
- *  pre-generation-7 ids — which is all nodus_v2_spend_decode can give, since
- *  an envelope does not carry its chain id. */
+ *  in (nodus_v2_out_id); below it they are the pre-generation-7 ids and
+ *  `chain32` is ignored. A generation-7 envelope with `chain32` NULL is
+ *  NODUS_V2_SPEND_ERR_ARG (nodus_v2_core_leg_out_id): an envelope does not
+ *  carry its chain id. nodus_v2_spend_decode (no chain id) is this with
+ *  NULL, so it refuses a generation-7 envelope. */
 int nodus_v2_spend_decode_ex(const uint8_t *env, size_t env_len,
                              const uint8_t *chain32,
                              nodus_v2_spend_decoded_t *out);

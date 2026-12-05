@@ -153,11 +153,14 @@ static int v2n_call_read(const dna_env_view_t *v, const uint8_t *chain32,
         if (memcmp(r + 136, zero64, 64) != 0)
             return NODUS_V2_SPEND_ERR_DECODE;    /* native only */
         /* Z-22: from generation 7 the id mixes the chain id in */
-        if (nodus_v2_out_id(r, r + 200,
-                            nodus_v2_out_id_chain(v->leg[0].ruleset_version,
-                                                  chain32),
-                            out->change_id) != NODUS_V2_SPEND_OK)
-            return NODUS_V2_SPEND_ERR_HASH;
+        {
+            const int irc = nodus_v2_core_leg_out_id(
+                v->leg[0].ruleset_version, chain32, r, r + 200,
+                out->change_id);
+            if (irc != NODUS_V2_SPEND_OK)
+                return irc == NODUS_V2_SPEND_ERR_ARG ? NODUS_V2_SPEND_ERR_ARG
+                                                     : NODUS_V2_SPEND_ERR_HASH;
+        }
     }
     uint32_t eff = 0, effb = 0;
     nodus_v2_name_effect_decl((uint32_t)nin, (uint32_t)nout, (uint32_t)nl,
@@ -259,7 +262,7 @@ static int v2n_readback(const v2n_rb_t *rb, const uint8_t *env, size_t len,
     const nodus_v2_name_req_t *req = rb->req;
     const uint8_t *oid_chain =
         nodus_v2_out_id_chain(req->rs->core_ruleset_version, req->chain32);
-    int rc = nodus_v2_name_decode_ex(env, len, oid_chain, d);
+    int rc = nodus_v2_name_decode_ex(env, len, req->chain32, d);
     if (rc != NODUS_V2_SPEND_OK) return rc;
     /* HF-10 §12 (R32): from generation 7 the first native input must cover
      * the fee alone (P_fee) — checked on the decoded inputs */
@@ -776,8 +779,8 @@ int nodus_v2_name_msig_build(const nodus_v2_name_msig_req_t *req,
     if (dna_env_decode(env_bytes, env_len, v) != 0 || v->leg_count != 1)
         goto done;
     {
-        /* the vault builder never reads the change id: no chain id needed */
-        const int crc = v2n_call_read(v, NULL, dec);
+        /* the change id is derived with the chain id from generation 7 */
+        const int crc = v2n_call_read(v, req->chain32, dec);
         if (crc != NODUS_V2_SPEND_OK) { rc = crc; goto done; }
     }
     rc = NODUS_V2_SPEND_ERR_DECODE;
@@ -886,7 +889,7 @@ int nodus_v2_name_msig_review(const nodus_v2_msig_export_t *x,
         goto done;
     }
     {
-        const int crc = v2n_call_read(v, NULL, dec);
+        const int crc = v2n_call_read(v, x->chain32, dec);
         if (crc == NODUS_V2_SPEND_ERR_HASH) { rc = crc; goto done; }
         if (crc != NODUS_V2_SPEND_OK) {
             rc = NODUS_V2_MSIG_ERR_CALL;

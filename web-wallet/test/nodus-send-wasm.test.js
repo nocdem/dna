@@ -596,6 +596,41 @@ test('staking, generation 7: a wallet whose coins are all below the fee gets the
   assert.doesNotMatch(str('nsw_error'), /Not enough spendable NODUS|Insufficient/);
 });
 
+// Vault payment, generation 7 (C-2 option (a), the verifier's example): fee
+// 1 000 000 (gas 0); vault coins nul20 3 000 000, nul01 999 900, nul60
+// 800 000; pay 2 000 100. nul01 is worth less than the fee and sorts before
+// the first coin that can pay it, so it is left out of THIS payment and the
+// envelope spends nul20 + nul60; at generation 6 all three are spent as
+// today. Synthetic keys and ids; TEST wasm (fixed randomness); what it
+// proves: the shipped C selection rule inside the wallet module. The node's
+// own P_fee over the same selection is test_hf10_client_fee_coin.c (V1).
+test('vault payment, generation 7: the sub-fee coin that sorts first is left out; generation 6 spends all three', { skip: skipParity }, async () => {
+  const { M, num, str } = await loadParity('send-test-node.mjs', true);
+  const CH = '44'.repeat(32), TO2 = '5a'.repeat(64);
+  assert.equal(num('nsw_net_set_chain', ['string'], [CH]), 0, str('nsw_error'));
+  num('nsw_msig_member_reset');
+  for (const seed of ['a1'.repeat(32), 'b2'.repeat(32)])
+    assert.equal(num('nsw_test_msig_member_add_pk', ['string'], [str('nsw_test_msig_seed_pk', ['string'], [seed])]), 0, str('nsw_error'));
+  assert.equal(num('nsw_msig_create', ['number'], [2]), 0, str('nsw_error'));
+  const build = (gen, coins, amount) => {
+    num('nsw_msig_coins_reset');
+    for (const [id, a] of coins) assert.equal(num('nsw_msig_coin_add', ['string', 'string', 'string', 'string'], [id, a, '0', '7']), 0, str('nsw_error'));
+    M.HEAPU8.set(Uint8Array.from({ length: 256 }, (_, i) => i), num('nsw_test_random_buf'));
+    assert.equal(num('nsw_test_random_load', ['number'], [256]), 0);
+    return num('nsw_test_msig_build', ['string', 'string', 'string', 'number', 'string', 'string', 'string'], [CH, '5000', '0', gen, TO2, amount, '5090']);
+  };
+  const COINS = [['20'.repeat(64), '3000000'], ['01'.repeat(64), '999900'], ['60'.repeat(64), '800000']];
+  assert.equal(build(7, COINS, '2000100'), 0, str('nsw_error'));
+  const env7 = str('nsw_msig_prop_env');
+  assert.ok(env7.includes('20'.repeat(64)) && env7.includes('60'.repeat(64)), 'nul20 and nul60 are spent');
+  assert.ok(!env7.includes('01'.repeat(64)), 'nul01 is left out of the payment');
+  assert.equal(build(6, COINS, '2000100'), 0, str('nsw_error'));
+  const env6 = str('nsw_msig_prop_env');
+  assert.ok(['20', '01', '60'].every(b => env6.includes(b.repeat(64))), 'generation 6 spends all three, as today');
+  // no coin can pay the fee: refused, nothing built
+  assert.notEqual(build(7, [['20'.repeat(64), '500000'], ['01'.repeat(64), '400000']], '1000'), 0);
+});
+
 // Generation 3 (the last before HF-6): the legacy layout, unchanged by
 // slice 7b — delegator_pk ‖ validator_pk ‖ amount (5192 bytes), no
 // validator_id. What this proves: the generation-3 build is the legacy

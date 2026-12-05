@@ -271,10 +271,14 @@ typedef struct {
  * is never raised). The digest is the pass-1 preflight's leg auth digest
  * below generation 7; from generation 7 (HF-10 Z-32) it is the
  * descriptor-bound digest of it (nodus_v2_msig_auth_digest) — what the
- * node's kind-3 hook verifies the signatures against. The caller's coins are
- * all spent, so from generation 7 the first one by nullifier must cover the
- * final fee alone (the node's P_fee, plan §12) or the build is refused with
- * NODUS_V2_SPEND_ERR_FEE_COIN.
+ * node's kind-3 hook verifies the signatures against. From generation 7 the
+ * first input by nullifier must cover the final fee alone (the node's P_fee,
+ * plan §12): the caller's coins that sort before the first coin able to pay
+ * the fee are left out of THIS payment (and stay in the vault); if the
+ * remaining coins are short for the amount the build is refused with
+ * NODUS_V2_SPEND_ERR_SUB_FEE_FIRST (the balance covers it only with such a
+ * leading coin), and with NODUS_V2_SPEND_ERR_FEE_COIN when no listed coin
+ * can pay the fee.
  * @return NODUS_V2_SPEND_OK or a refusal (`err` may be NULL).
  */
 int nodus_v2_msig_build(const nodus_v2_msig_build_req_t *req,

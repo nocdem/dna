@@ -386,10 +386,11 @@ static const char *plan_refusal(int prc, int truncated, char *buf, size_t cap) {
         return "the faucet's funding is short; waiting for funding";
     case NODUS_V2_SPEND_ERR_MAX_INPUTS:
         return "the payout would need more than 15 coins; the operator must consolidate";
+    /* HF-10 §12: the chain takes the fee from the first input alone */
     case NODUS_V2_SPEND_ERR_ONLY_SUB_FEE:
+        return "every coin of the faucet is worth less than the fee; the operator must fund it with a larger coin";
     case NODUS_V2_SPEND_ERR_SUB_FEE_FIRST:
-        /* HF-10 §12: the chain takes the fee from the first input alone */
-        return "the faucet's coins that could be the first input are all below the fee; the operator must fund it with a larger coin";
+        return "a coin that can pay the fee exists, but the payout needs a coin worth less than the fee that would come first; that coin is left for a later transaction, the operator must fund the faucet with a larger coin";
     default:
         snprintf(buf, cap, "the planner refused the payout (rc %d)", prc);
         return buf;

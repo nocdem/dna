@@ -497,12 +497,15 @@ int nodus_v2_stake_decode_ex(const uint8_t *env, size_t env_len,
         if (memcmp(r + 136, zero64, 64) != 0) goto done;   /* native only */
         /* Z-22: the funding leg is a CORE leg; from generation 7 its
          * output id mixes the chain id in */
-        if (nodus_v2_out_id(r, r + 200,
-                            nodus_v2_out_id_chain(v->leg[1].ruleset_version,
-                                                  chain32),
-                            out->change_id) != NODUS_V2_SPEND_OK) {
-            rc = NODUS_V2_SPEND_ERR_HASH;
-            goto done;
+        {
+            const int irc = nodus_v2_core_leg_out_id(
+                v->leg[1].ruleset_version, chain32, r, r + 200,
+                out->change_id);
+            if (irc != NODUS_V2_SPEND_OK) {
+                rc = irc == NODUS_V2_SPEND_ERR_ARG ? NODUS_V2_SPEND_ERR_ARG
+                                                   : NODUS_V2_SPEND_ERR_HASH;
+                goto done;
+            }
         }
     }
     out->op                   = op;
@@ -569,9 +572,7 @@ static int v2k_readback(const v2k_rb_t *rb, const uint8_t *env, size_t len,
               is_stake2 = rb->is_stake2, is_unstake = rb->is_unstake,
               is_stexit = rb->is_stexit, is_vupd = rb->is_vupd,
               is_role2 = rb->is_role2, is_consented = rb->is_consented;
-    int rc = nodus_v2_stake_decode_ex(
-        env, len,
-        nodus_v2_out_id_chain(req->rs->core_ruleset_version, req->chain32), d);
+    int rc = nodus_v2_stake_decode_ex(env, len, req->chain32, d);
     if (rc != NODUS_V2_SPEND_OK) return rc;
     /* HF-10 §12 (R32): from generation 7 the funding leg's first input —
      * the nodes' fee coin (P_fee) — must cover the fee alone. The inputs

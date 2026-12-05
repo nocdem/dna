@@ -252,17 +252,20 @@ int nodus_v2_msig_build(const nodus_v2_msig_build_req_t *req,
 
     /* inputs: strictly ascending for the wire, no duplicate, >= 1 each */
     nodus_v2_coin_t ins[NODUS_V2_SPEND_MAX_IN];
-    const int n_in = req->n_coins;
-    uint64_t sum_in = 0;
-    memcpy(ins, req->coins, (size_t)n_in * sizeof(ins[0]));
-    for (int i = 0; i < n_in; i++) {
+    const int n_all = req->n_coins;
+    int n_in = n_all;                  /* spent: ins[start .. n_all)       */
+    int start = 0;
+    uint64_t sum_all = 0, sum_in = 0;
+    memcpy(ins, req->coins, (size_t)n_all * sizeof(ins[0]));
+    for (int i = 0; i < n_all; i++) {
         if (ins[i].amount == 0) return NODUS_V2_MSIG_ERR_COIN;
-        if (sum_in > UINT64_MAX - ins[i].amount)
+        if (sum_all > UINT64_MAX - ins[i].amount)
             return NODUS_V2_SPEND_ERR_INPUT_SUM;
-        sum_in += ins[i].amount;
+        sum_all += ins[i].amount;
     }
-    qsort(ins, (size_t)n_in, sizeof(ins[0]), nodus_v2_nul_cmp);
-    for (int i = 1; i < n_in; i++)
+    sum_in = sum_all;
+    qsort(ins, (size_t)n_all, sizeof(ins[0]), nodus_v2_nul_cmp);
+    for (int i = 1; i < n_all; i++)
         if (memcmp(ins[i - 1].nul, ins[i].nul, 64) == 0)
             return NODUS_V2_MSIG_ERR_COIN;
 
@@ -297,17 +300,41 @@ int nodus_v2_msig_build(const nodus_v2_msig_build_req_t *req,
     dna_env_in_t env_in;
     uint64_t change = 0, units = 0;
     int n_out = 0;
+    const int gen7 = nodus_v2_core_version_is_gen7(req->rs->core_ruleset_version);
     for (int pass = 0; ; pass++) {
+        /* HF-10 §12 (R32), generation 7: the first native input — the
+         * smallest nullifier of the set — must cover the fee alone (P_fee).
+         * Leave out of THIS transaction the coins that sort before the first
+         * coin that can pay the fee (exactly the coins that can be in no
+         * valid set; never a coin for its low value); the fee of this pass
+         * decides which those are. No coin can pay it: FEE_COIN. */
+        if (gen7) {
+            start = 0;
+            while (start < n_all && ins[start].amount < fee) start++;
+            if (start == n_all) {
+                if (err) { err->fee = fee; err->n_in = n_all; err->pass = pass; }
+                rc = NODUS_V2_SPEND_ERR_FEE_COIN;
+                goto done;
+            }
+            n_in = n_all - start;
+            sum_in = 0;
+            for (int i = start; i < n_all; i++) sum_in += ins[i].amount;
+        }
         if (req->amount > sum_in || fee > sum_in - req->amount) {
             if (err) { err->fee = fee; err->pass = pass; }
-            rc = NODUS_V2_SPEND_ERR_INSUFFICIENT;
+            /* the balance covers it, but only with a leading coin worth
+             * less than the fee: not "insufficient" */
+            rc = (start > 0 && req->amount <= sum_all &&
+                  fee <= sum_all - req->amount)
+                     ? NODUS_V2_SPEND_ERR_SUB_FEE_FIRST
+                     : NODUS_V2_SPEND_ERR_INSUFFICIENT;
             goto done;
         }
         change = sum_in - req->amount - fee;
         size_t off = 0;
         call[off++] = (uint8_t)n_in;
         for (int i = 0; i < n_in; i++, off += 64)
-            memcpy(call + off, ins[i].nul, 64);
+            memcpy(call + off, ins[start + i].nul, 64);
         n_out = change > 0 ? 2 : 1;
         call[off++] = (uint8_t)n_out;
         for (int o = 0; o < n_out; o++) {
@@ -364,13 +391,9 @@ int nodus_v2_msig_build(const nodus_v2_msig_build_req_t *req,
         fee = need;
     }
 
-    /* HF-10 §12 (R32), generation 7: every coin the caller listed is
-     * spent, so the set is the caller's — the first native input (the
-     * smallest nullifier, `ins` is sorted) must cover the final fee alone
-     * (P_fee), or the node would refuse the envelope at admission. Refused
-     * here, before anything is exported for co-signers. */
-    if (nodus_v2_core_version_is_gen7(req->rs->core_ruleset_version) &&
-        ins[0].amount < fee) {
+    /* generation 7: the set of the FINAL pass starts at a fee-capable coin
+     * (checked in the loop at that pass's fee) */
+    if (gen7 && ins[start].amount < fee) {
         if (err) { err->fee = fee; err->n_in = n_in; }
         rc = NODUS_V2_SPEND_ERR_FEE_COIN;
         goto done;
@@ -1205,7 +1228,8 @@ int nodus_v2_msig_review2(const nodus_v2_msig_export2_t *x,
     /* the owner operation, read back from its bytes (the decision: the
      * co-signer sees the SYSTEM call decoded and the CORE funding) */
     {
-        const int drc = nodus_v2_stake_decode(x->env, x->env_len, &out->op);
+        const int drc = nodus_v2_stake_decode_ex(x->env, x->env_len,
+                                                 x->chain32, &out->op);
         if (drc == NODUS_V2_SPEND_ERR_HASH || drc == NODUS_V2_SPEND_ERR_ALLOC) {
             rc = drc;
             goto done;

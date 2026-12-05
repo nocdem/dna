@@ -136,9 +136,10 @@ static int cli_print_fee_coin_error(int brc) {
                 "until a larger coin arrives — nothing was submitted\n");
         return 1;
     case NODUS_V2_SPEND_ERR_SUB_FEE_FIRST:
-        fprintf(stderr, "the balance covers it, but only with a coin worth "
-                "less than the fee that would be the first input; the chain "
-                "takes the fee from the first input alone — nothing was "
+        fprintf(stderr, "a coin that can pay the fee exists, but the amount "
+                "needs a coin worth less than the fee that would come "
+                "first; the chain takes the fee from the first input alone, "
+                "so that coin is left for a later transaction — nothing was "
                 "submitted\n");
         return 1;
     case NODUS_V2_SPEND_ERR_FEE_COIN:
@@ -3943,28 +3944,9 @@ done:
  * wallet package (c2)); `v2-envelope stake`, `spend`, `token-create` and
  * `spend --msig` call it from there. */
 
-/* The one-key two-pass signature (nodus_v2_env_sign_one_key) against the
- * --keys identity, printing the reason of a refusal as the builders did
- * before the move. @return 0 / -1. */
-static int cli_sign_one_key(const dna_env_in_t *env_in, uint8_t *const *auths,
-                            const dna_env_leg_ctx_t *lctx,
-                            const uint8_t chain32[DNA_CHAIN_ID_LEN],
-                            uint64_t tip, const nodus_identity_t *key,
-                            uint8_t **env_out, size_t *env_len_out,
-                            dna_env_preflight_t *pf) {
-    nodus_v2_spend_err_t e;
-    memset(&e, 0, sizeof(e));
-    int rc = nodus_v2_env_sign_one_key(env_in, auths, lctx, chain32, tip,
-                                       key->pk.bytes, key->sk.bytes, env_out,
-                                       env_len_out, pf, &e);
-    if (rc == NODUS_V2_SPEND_ERR_PREFLIGHT1)
-        fprintf(stderr, "pass-1 preflight failed\n");
-    else if (rc == NODUS_V2_SPEND_ERR_SIGN)
-        fprintf(stderr, "leg %d signature failed\n", e.leg);
-    else if (rc == NODUS_V2_SPEND_ERR_PREFLIGHT2)
-        fprintf(stderr, "pass-2 preflight (self-check) failed\n");
-    return rc == NODUS_V2_SPEND_OK ? 0 : -1;
-}
+/* token-create signs through nodus_v2_env_sign_one_key_checked with its own
+ * pre-sign check (tc_presign_check, HF-10 §12); it prints the reason of a
+ * refusal itself. */
 
 /* The shared builder's randomness source for this CLI: the platform
  * CSPRNG (nodus_random), exactly the source the builders drew output
@@ -6388,10 +6370,11 @@ static int cmd_v2_spend(const char *server_ip, uint16_t server_port,
                     (unsigned long long)pe.fee, n_coins);
             goto done;
         case NODUS_V2_SPEND_ERR_SUB_FEE_FIRST:
-            fprintf(stderr, "spend %ld/%ld: the balance covers it, but only "
-                    "with a coin worth less than the fee %llu raw that "
-                    "would be the first input, and the chain takes the fee "
-                    "from the first input alone — send less, or receive a "
+            fprintf(stderr, "spend %ld/%ld: a coin that can pay the fee %llu "
+                    "raw exists, but the amount needs a coin worth less "
+                    "than the fee that would come first, and the chain takes "
+                    "the fee from the first input alone — that coin is left "
+                    "for a later transaction; send less, or receive a "
                     "larger coin first — nothing was submitted\n",
                     pe.k + 1, count, (unsigned long long)pe.fee);
             goto done;
@@ -6666,6 +6649,59 @@ static int t6_tc_text_ok(const char *s, size_t n) {
         if (c < 0x20 || c > 0x7e || c == ':') return 0;
     }
     return 1;
+}
+
+/* HF-10 §12 (R32): the pre-sign check of token-create, as the shared
+ * builders' read-back does for spend / name / stake / evm — on the DECODED
+ * bytes, before any signature. The TOKEN_CREATE call is token[64] ‖ name_len
+ * ‖ name ‖ sym_len ‖ symbol ‖ decimals ‖ in_count ‖ in_count × nullifier[64]
+ * ‖ …; every input is a native coin of the request, ascending, and the first
+ * one covers the envelope's fee alone (the node's P_fee). */
+typedef struct {
+    const nodus_v2_coin_t *coins;
+    int                    n_coins;
+} tc_presign_t;
+
+static int tc_presign_check(const uint8_t *env, size_t len, void *ctx) {
+    const tc_presign_t *t = (const tc_presign_t *)ctx;
+    dna_env_view_t *v = calloc(1, sizeof(*v));
+    int ok = 0;
+    if (!v) return -1;
+    if (dna_env_decode(env, len, v) == 0 && v->leg_count == 1 &&
+        v->leg[0].runtime_op == DNA_CORERULE_TOKEN_CREATE) {
+        const uint8_t *c = v->buf + v->call_off[0];
+        const size_t cl = v->leg[0].call_len;
+        size_t off = 64;
+        if (cl > off + 1) {
+            off += 1 + (size_t)c[off];                       /* name   */
+            if (cl > off) off += 1 + (size_t)c[off];         /* symbol */
+            off += 1;                                        /* decimals */
+        }
+        if (off < cl) {
+            const int nin = c[off++];
+            if (nin >= 1 && cl >= off + (size_t)nin * 64) {
+                int first_ok = -1;
+                ok = 1;
+                for (int i = 0; i < nin && ok; i++) {
+                    const uint8_t *nul = c + off + (size_t)i * 64;
+                    const nodus_v2_coin_t *k = NULL;
+                    for (int j = 0; j < t->n_coins && !k; j++)
+                        if (memcmp(t->coins[j].nul, nul, 64) == 0)
+                            k = &t->coins[j];
+                    if (!k || k->kind != 0 ||
+                        (i > 0 && memcmp(nul - 64, nul, 64) >= 0))
+                        ok = 0;
+                    else if (first_ok < 0)
+                        first_ok = k->amount >= v->fee_amount;
+                }
+                if (ok && nodus_v2_core_version_is_gen7(
+                              v->leg[0].ruleset_version) && first_ok != 1)
+                    ok = 0;
+            }
+        }
+    }
+    free(v);
+    return ok ? 0 : -1;
 }
 
 static int cmd_v2_token_create(const char *server_ip, uint16_t server_port,
@@ -7009,14 +7045,18 @@ static int cmd_v2_token_create(const char *server_ip, uint16_t server_port,
             &plan.native_in);
         if (prc == 0 && plan.n_in > (int)T6_TC_MAX_IN) prc = -2;
         if (prc != 0) {
-            if (prc == NODUS_V2_PICK_ONLY_SUB_FEE ||
-                prc == NODUS_V2_PICK_SUB_FEE_FIRST)
-                fprintf(stderr, "every native coin that could be the first "
-                        "input is worth less than the fee %llu raw, and the "
-                        "chain takes the fee from the first input alone — "
-                        "no coin can pay it; %d spendable native coin(s) "
-                        "listed — nothing was submitted\n",
-                        (unsigned long long)fee, n_coins);
+            if (prc == NODUS_V2_PICK_ONLY_SUB_FEE)
+                fprintf(stderr, "every native coin is worth less than the "
+                        "fee %llu raw, and the chain takes the fee from the "
+                        "first input alone — no coin can pay it; %d "
+                        "spendable native coin(s) listed — nothing was "
+                        "submitted\n", (unsigned long long)fee, n_coins);
+            else if (prc == NODUS_V2_PICK_SUB_FEE_FIRST)
+                fprintf(stderr, "a coin that can pay the fee %llu raw "
+                        "exists, but the fee needs a coin worth less than "
+                        "the fee that would come first; that coin is left "
+                        "for a later transaction — nothing was submitted\n",
+                        (unsigned long long)fee);
             else if (prc == -2)
                 fprintf(stderr, "the fee %llu raw needs more than %u native "
                         "inputs (the chain's RTN_TC_MAX_IN; selection is "
@@ -7151,9 +7191,28 @@ static int cmd_v2_token_create(const char *server_ip, uint16_t server_port,
 
     uint8_t *auths[1] = { auth };
     size_t env_len = 0;
-    if (cli_sign_one_key(&env_in, auths, &lctx, chain32, tip, &keys[0],
-                            &env_bytes, &env_len, pf) != 0)
-        goto done;
+    {
+        /* the pre-sign check on the decoded bytes (HF-10 §12), then the
+         * same two-pass signature cli_sign_one_key runs */
+        tc_presign_t pctx = { coins, n_coins };
+        nodus_v2_spend_err_t se;
+        memset(&se, 0, sizeof(se));
+        int src = nodus_v2_env_sign_one_key_checked(
+            &env_in, auths, &lctx, chain32, tip, keys[0].pk.bytes,
+            keys[0].sk.bytes, &env_bytes, &env_len, pf, &se,
+            tc_presign_check, &pctx);
+        if (src == NODUS_V2_SPEND_ERR_PRESIGN_CHECK)
+            fprintf(stderr, "the built token-create does not read back as "
+                    "planned (inputs, order or the fee coin) — nothing was "
+                    "signed\n");
+        else if (src == NODUS_V2_SPEND_ERR_PREFLIGHT1)
+            fprintf(stderr, "pass-1 preflight failed\n");
+        else if (src == NODUS_V2_SPEND_ERR_SIGN)
+            fprintf(stderr, "leg %d signature failed\n", se.leg);
+        else if (src == NODUS_V2_SPEND_ERR_PREFLIGHT2)
+            fprintf(stderr, "pass-2 preflight (self-check) failed\n");
+        if (src != NODUS_V2_SPEND_OK) goto done;
+    }
 
     printf("v2-envelope token-create: %zu bytes, inputs=%d native_in=%llu "
            "fee=%llu native_change=%llu supply=%llu decimals=%lu "

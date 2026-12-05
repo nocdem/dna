@@ -62,6 +62,7 @@
 #include "nodus/nodus_v2_spend.h"
 #include "nodus/nodus_ruleset_pins.h"
 #include "client/nodus_v2_name.h"
+#include "client/nodus_v2_stake.h"
 #include "client/nodus_v2_msig.h"
 #include "witness/nodus_witness_runtime.h"
 #include "witness/nodus_witness_rt_native.h"
@@ -231,9 +232,14 @@ static int test_built_ids(void) {
         CHECK(memcmp(old.created[0].id, b.dec.out_id[0], 64) != 0,
               "I2: the old-style id would name a coin that does not exist");
         nodus_v2_spend_decoded_t nochain;
-        CHECK(nodus_v2_spend_decode(b.env, b.env_len, &nochain) == NODUS_V2_SPEND_OK &&
-              memcmp(nochain.out_id[0], old.created[0].id, 64) == 0,
-              "I2: nodus_v2_spend_decode (no chain id) still reports the old-style id");
+        CHECK(nodus_v2_spend_decode(b.env, b.env_len, &nochain) ==
+                  NODUS_V2_SPEND_ERR_ARG,
+              "I2: a generation-7 envelope decoded WITHOUT the chain id is "
+              "refused, never given the old-style id");
+        CHECK(nodus_v2_spend_decode_ex(b.env, b.env_len, g_chain, &nochain) ==
+                  NODUS_V2_SPEND_OK &&
+              memcmp(nochain.out_id[0], desc.created[0].id, 64) == 0,
+              "I2: decode_ex with the chain id returns the node's id");
     }
     nodus_v2_spend_built_free(&b);
 
@@ -273,6 +279,18 @@ static int test_built_ids(void) {
         CHECK(desc.n_created == 1 && nb.dec.n_out == 1 &&
               memcmp(desc.created[0].id, nb.dec.change_id, 64) == 0,
               "I2: the name builder's change id == the node's describer id");
+        {
+            nodus_v2_name_decoded_t *nd = calloc(1, sizeof(*nd));
+            CHECK(nd != NULL, "alloc");
+            CHECK(nodus_v2_name_decode(nb.env, nb.env_len, nd) ==
+                      NODUS_V2_SPEND_ERR_ARG,
+                  "I2: name decode without the chain id refuses a generation-7 change");
+            CHECK(nodus_v2_name_decode_ex(nb.env, nb.env_len, g_chain, nd) ==
+                      NODUS_V2_SPEND_OK &&
+                  memcmp(nd->change_id, desc.created[0].id, 64) == 0,
+                  "I2: name decode_ex with the chain id returns the node's id");
+            free(nd);
+        }
         nodus_v2_name_built_free(&nb);
     }
     OK();
@@ -433,8 +451,184 @@ static int test_vault_digest(void) {
                                 (const uint8_t (*)[NODUS_V2_MSIG_SIG_LEN])sigs, 2,
                                 &pf, &bad) != NODUS_V2_SPEND_OK,
           "Z2: signatures over the OLD digest are refused by the combine at generation 7");
+    /* the NODE's hook, not only the client's combine, refuses them: write the
+     * old-digest signatures into the blob directly and run the node's
+     * generation-7 hook; the same bytes under the generation-6 hook verify
+     * (so the signatures themselves are good: only the digest differs) */
+    {
+        static dna_env_view_t vw, vn;
+        nodus_v2_msig_leg_t lg;
+        nodus_rt_auth_verdict_t vd;
+        nodus_rt_exec_ctx_t ctx;
+        CHECK(nodus_v2_msig_leg_open(&x, &vw, &lg) == NODUS_V2_SPEND_OK, "Z2 leg");
+        CHECK(nodus_v2_msig_assemble(&x, &vw,
+                  (const uint8_t (*)[NODUS_V2_MSIG_PK_LEN])pks,
+                  (const uint8_t (*)[NODUS_V2_MSIG_SIG_LEN])sigs, 2) ==
+              NODUS_V2_SPEND_OK, "Z2 assemble the old-digest signatures");
+        CHECK(dna_env_decode(x.env, x.env_len, &vn) == 0, "Z2 decode");
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.leg_auth_digest = raw;
+        memset(&vd, 0, sizeof(vd));
+        CHECK(nodus_rt_auth_dsa87_v1(&c7, &vn, 0, &ctx, &vd) != 0,
+              "Z2: the NODE's generation-7 hook refuses signatures over the old digest");
+        memset(&vd, 0, sizeof(vd));
+        CHECK(nodus_rt_auth_dsa87_v1(c6, &vn, 0, &ctx, &vd) == 0 &&
+              vd.n_msig == 1 && vd.msig_satisfied[0] == 1,
+              "Z2: the same signatures verify under the generation-6 hook (control)");
+    }
     nodus_v2_msig_export_free(&x);
     nodus_v2_msig_built_free(&b);
+    OK();
+    return 0;
+}
+
+/* ── Z3: the vault's two-leg owner operation (stake-msig, v2 export) ─────
+ * An UNDELEGATE of the vault at generation 7: leg 0 SYSTEM, leg 1 CORE
+ * SYSFUND, both kind 3. PROVES: each exported leg digest is the NODE's
+ * descriptor-bound digest of that leg's raw digest; the co-signer's v2 review
+ * re-derives them; two members' signatures over both digests combine; the
+ * node's hook (SYSTEM and CORE runtime copies at generation 7) accepts both
+ * legs of the combined envelope; the funding leg's change id is the
+ * chain-bound id when decoded with the chain id and refused without it; and
+ * the leading sub-fee vault coin is left out of the funding. */
+static int test_stake_vault_v2(void) {
+    uint8_t keys[2 * QGP_DSA87_PUBLICKEYBYTES];
+    uint8_t desc[DNA_MSIG_MAX_DESC_LEN], addr[64], vid[64];
+    size_t dlen = 0;
+    nodus_v2_stake_ruleset_t sr;
+    nodus_v2_stake_req_t r;
+    nodus_v2_stake_built_t b;
+    nodus_v2_stake_err_t e;
+    nodus_v2_stake_coin_t coins[2];
+    dna_env_leg_ctx_t lctx[2];
+    static dna_env_preflight_t pf;
+    nodus_v2_msig_export2_t x;
+
+    memcpy(keys, g_pk[0], QGP_DSA87_PUBLICKEYBYTES);
+    memcpy(keys + QGP_DSA87_PUBLICKEYBYTES, g_pk[1], QGP_DSA87_PUBLICKEYBYTES);
+    CHECK(nodus_v2_msig_desc_from_keys(2, 2, keys, desc, sizeof(desc), &dlen,
+                                       addr) == NODUS_V2_SPEND_OK, "Z3 desc");
+    CHECK(nodus_v2_stake_ruleset_from_pins_gen(7, &sr) == NODUS_V2_SPEND_OK, "Z3 pins");
+    memset(vid, 0x41, sizeof(vid));
+    memset(coins, 0, sizeof(coins));
+    memset(coins[0].nul, 0x01, 64); coins[0].amount = 5000;       /* sub-fee, first */
+    memset(coins[1].nul, 0x20, 64); coins[1].amount = 6000000ULL;
+    memset(&r, 0, sizeof(r));
+    memset(&e, 0, sizeof(e));
+    memset(&b, 0, sizeof(b));
+    r.rs = &sr;
+    r.op = NODUS_V2_STAKE_OP_UNDELEGATE;
+    r.chain32 = g_chain;
+    r.tip = TIP;
+    r.expiry_height = EXPIRY;
+    r.amount = 1000;
+    r.validator_id = vid;
+    r.generation = NODUS_RT_GEN_SLASH;
+    r.msig_desc = desc;
+    r.msig_desc_len = dlen;
+    r.msig_signers = 2;
+    r.coins = coins;
+    r.n_coins = 2;
+    CHECK(nodus_v2_stake_build(&r, &b, &e) == NODUS_V2_SPEND_OK, "Z3 build");
+    CHECK(b.n_in == 1 && b.dec.in_nul[0][0] == 0x20,
+          "Z3: the leading sub-fee vault coin is left out of the funding");
+
+    memset(lctx, 0, sizeof(lctx));
+    lctx[0].domain_id = DNA_DOMAIN_SYSTEM;
+    lctx[0].ruleset_version = sr.sys_ruleset_version;
+    memcpy(lctx[0].ruleset_hash, sr.sys_ruleset_hash, 64);
+    lctx[1].domain_id = DNA_DOMAIN_CORE;
+    lctx[1].ruleset_version = sr.core_ruleset_version;
+    memcpy(lctx[1].ruleset_hash, sr.core_ruleset_hash, 64);
+
+    memset(&x, 0, sizeof(x));
+    memcpy(x.chain32, g_chain, 32);
+    x.tip = TIP;
+    x.signers = 2;
+    x.n_digests = 2;
+    x.leg_index[0] = 0;
+    x.leg_index[1] = 1;
+    memcpy(x.digest[0], b.leg_digest[0], 64);
+    memcpy(x.digest[1], b.leg_digest[1], 64);
+    x.env = malloc(b.env_len);
+    CHECK(x.env != NULL, "alloc");
+    memcpy(x.env, b.env, b.env_len);
+    x.env_len = b.env_len;
+    CHECK(nodus_v2_msig_digests2(&x, lctx, 2, &pf) == NODUS_V2_SPEND_OK, "Z3 preflight");
+    uint8_t raw[2][64];
+    for (int L = 0; L < 2; L++) {
+        uint8_t want[64];
+        memcpy(raw[L], pf.auth_digest[L], 64);
+        CHECK(nodus_rt_msig_auth_digest(raw[L], 1, (const uint8_t (*)[64])&addr,
+                                        want) == 0 &&
+              memcmp(want, b.leg_digest[L], 64) == 0 &&
+              memcmp(raw[L], b.leg_digest[L], 64) != 0,
+              "Z3: each exported leg digest is the node's descriptor-bound digest");
+    }
+    {
+        nodus_v2_msig_review2_t *rv = calloc(1, sizeof(*rv));
+        CHECK(rv != NULL, "alloc");
+        CHECK(nodus_v2_msig_review2(&x, lctx, 2, g_pk[1], &pf, rv) ==
+              NODUS_V2_SPEND_OK, "Z3: the co-signer's v2 review re-derives both digests");
+        CHECK(memcmp(rv->op.change_id, b.dec.change_id, 64) == 0,
+              "Z3: the review's decoded change id is the chain-bound id (chain id passed)");
+        free(rv);
+    }
+    {
+        nodus_v2_stake_decoded_t *d = calloc(1, sizeof(*d));
+        CHECK(d != NULL, "alloc");
+        CHECK(nodus_v2_stake_decode(b.env, b.env_len, d) == NODUS_V2_SPEND_ERR_ARG,
+              "Z3: decode without the chain id refuses a generation-7 change");
+        free(d);
+    }
+    {
+        nodus_v2_msig_sig2_t *s0 = calloc(1, sizeof(*s0)), *s1 = calloc(1, sizeof(*s1));
+        const nodus_v2_msig_sig2_t *sg[2];
+        int bad = -1;
+        CHECK(s0 && s1, "alloc");
+        for (int w = 0; w < 2; w++) {
+            nodus_v2_msig_sig2_t *s = w ? s1 : s0;
+            memcpy(s->pk, g_pk[w], NODUS_V2_MSIG_PK_LEN);
+            s->n = 2;
+            for (uint32_t j = 0; j < 2; j++) {
+                size_t sl = 0;
+                s->leg_index[j] = (uint16_t)j;
+                memcpy(s->digest[j], b.leg_digest[j], 64);
+                CHECK(qgp_dsa87_sign(s->sig[j], &sl, b.leg_digest[j], 64, g_sk[w]) == 0 &&
+                      sl == NODUS_V2_MSIG_SIG_LEN, "Z3 sign");
+            }
+            sg[w] = s;
+        }
+        CHECK(nodus_v2_msig_combine2(&x, lctx, 2, sg, 2, &pf, &bad) ==
+              NODUS_V2_SPEND_OK, "Z3: the two signatures over both digests combine");
+        free(s0);
+        free(s1);
+    }
+    {
+        static dna_env_view_t vw;
+        nodus_domain_runtime_t sys7, core7;
+        const nodus_domain_runtime_t *s6 =
+            nodus_runtime_for_generation(NODUS_RT_GEN_TRIE, DNA_DOMAIN_SYSTEM);
+        const nodus_domain_runtime_t *c6 =
+            nodus_runtime_for_generation(NODUS_RT_GEN_TRIE, DNA_DOMAIN_CORE);
+        CHECK(s6 && c6, "Z3 runtimes");
+        sys7 = *s6; sys7.generation = NODUS_RT_GEN_SLASH;
+        core7 = *c6; core7.generation = NODUS_RT_GEN_SLASH;
+        CHECK(dna_env_decode(x.env, x.env_len, &vw) == 0 && vw.leg_count == 2, "Z3 decode");
+        for (uint16_t L = 0; L < 2; L++) {
+            nodus_rt_auth_verdict_t av;
+            nodus_rt_exec_ctx_t ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.leg_auth_digest = pf.auth_digest[L];     /* the RAW digest */
+            memset(&av, 0, sizeof(av));
+            CHECK(nodus_rt_auth_dsa87_v1(L == 0 ? &sys7 : &core7, &vw, L, &ctx, &av) == 0 &&
+                  av.n_msig == 1 && av.msig_satisfied[0] == 1 &&
+                  memcmp(av.msig_addr[0], addr, 64) == 0,
+                  "Z3: the NODE's generation-7 hook accepts the combined leg");
+        }
+    }
+    nodus_v2_msig_export2_free(&x);
+    nodus_v2_stake_built_free(&b);
     OK();
     return 0;
 }
@@ -444,7 +638,8 @@ int main(void) {
         fprintf(stderr, "setup failed\n");
         return 1;
     }
-    if (test_out_id() || test_built_ids() || test_digest_fn() || test_vault_digest())
+    if (test_out_id() || test_built_ids() || test_digest_fn() ||
+        test_vault_digest() || test_stake_vault_v2())
         return 1;
     printf("test_hf10_client_ids: %d checks passed\n", g_checks);
     return 0;

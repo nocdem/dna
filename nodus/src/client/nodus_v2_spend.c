@@ -669,6 +669,21 @@ int nodus_v2_out_id(const uint8_t fp_hex[128], const uint8_t seed[32],
                ? NODUS_V2_SPEND_OK : NODUS_V2_SPEND_ERR_HASH;
 }
 
+/* The id a DECODER derives for an output of a CORE leg at `core_version`:
+ * the chain-bound id from generation 7, the earlier one below it. An
+ * envelope does not carry its chain id, so a generation-7 leg decoded
+ * without one has no derivable id — refused (never a legacy id for a
+ * generation-7 coin). */
+int nodus_v2_core_leg_out_id(uint32_t core_version, const uint8_t *chain32,
+                             const uint8_t fp_hex[128], const uint8_t seed[32],
+                             uint8_t out[64]) {
+    if (nodus_v2_core_version_is_gen7(core_version)) {
+        if (!chain32) return NODUS_V2_SPEND_ERR_ARG;
+        return nodus_v2_out_id(fp_hex, seed, chain32, out);
+    }
+    return nodus_v2_out_id(fp_hex, seed, NULL, out);
+}
+
 const uint8_t *nodus_v2_out_id_chain(uint32_t core_ruleset_version,
                                      const uint8_t *chain32) {
     return nodus_v2_core_version_is_gen7(core_ruleset_version) ? chain32 : NULL;
@@ -1381,12 +1396,15 @@ int nodus_v2_spend_decode_ex(const uint8_t *env, size_t env_len,
         memcpy(out->out_token[o], r + 136, 64);
         /* Z-22: from generation 7 the id mixes the chain id in (the leg's
          * own ruleset version decides, an envelope carries no chain id) */
-        if (nodus_v2_out_id(r, r + 200,
-                            nodus_v2_out_id_chain(v->leg[0].ruleset_version,
-                                                  chain32),
-                            out->out_id[o]) != NODUS_V2_SPEND_OK) {
-            rc = NODUS_V2_SPEND_ERR_HASH;
-            goto done;
+        {
+            const int irc = nodus_v2_core_leg_out_id(
+                v->leg[0].ruleset_version, chain32, r, r + 200,
+                out->out_id[o]);
+            if (irc != NODUS_V2_SPEND_OK) {
+                rc = irc == NODUS_V2_SPEND_ERR_ARG ? NODUS_V2_SPEND_ERR_ARG
+                                                   : NODUS_V2_SPEND_ERR_HASH;
+                goto done;
+            }
         }
     }
     /* the derived view: out[0] native followed by a non-native out[1] is the
@@ -1763,7 +1781,7 @@ int nodus_v2_spend_build(const nodus_v2_spend_build_req_t *req,
     rb.native_change   = p->native_change;
     rb.token_change    = is_native ? 0 : p->token_change;
     rb.n_recipient_out = two_asset ? 2 : 1;
-    rb.chain32         = oid_chain;
+    rb.chain32         = req->chain32;      /* the decoder gates on the leg */
     rb.check_fee_coin  = nodus_v2_core_version_is_gen7(
                              req->rs->core_ruleset_version);
     rb.coins           = req->coins;
