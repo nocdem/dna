@@ -59,6 +59,16 @@
  *     param-24 row absent); one of the 18 S21 triggers dropped (the 42
  *     check). The build-without-generation-7 branch and the unreadable
  *     param-26 row are not reachable here (see HOW IT CAN LIE).
+ *  G. THE REAL SECOND VOTE (T-9, WP9): on a generation-6 S21 chain whose
+ *     param-26 row is committed (planted at A7, below the vote's block), a
+ *     REALLY signed SYSTEM CHAIN_CONFIG envelope proposing param 26 again
+ *     is refused ERR_EXEC through the engine's exec path, the fact the
+ *     engine handed the exec (ctx.ruleset_gen_slash_voted) is 1 (read from
+ *     the committed row), the row count stays 1 and the registry stays at
+ *     generation 6. CONTROL on a chain without the row: the first vote
+ *     applies (fact 0), a second one in the same block is refused (fact
+ *     1), a third in the next block is refused (fact 1), one row.
+ *     Runs where the chain sections run (E > A7 + 3), else SKIP.
  *  F. THE PENALTY PHASE 6d' ON GENERATION 7 (T-3 / T-13 rows WP3 could not
  *     reach): a block at A7 + 1 carrying a duplicate-vote Misbehavior of a
  *     genesis validator and its evidence item writes ONE v2_slash_record
@@ -89,11 +99,15 @@
  *    the table, the constructor and the compiled literal with each other
  *    (the hex literals and the independent oracle are test_hf10_kat.c /
  *    WP9).
- *  - The single-use rule of param 26 is tested on the pure rule with a
- *    hand-set fact (section C); that the engine derives the fact
- *    (env_ruleset_gen_slash_voted) and the SYSTEM exec transfers it is
- *    the source read, not this file (test_hf9_edge case L is the
- *    block-path shape for param 24).
+ *  - Section C tests the single-use rule on the pure rule with a hand-set
+ *    fact; section G (WP9) drives it through the real exec path with REAL
+ *    signed envelopes. G wraps the generation-6 SYSTEM exec to record the
+ *    fact and to lift the committee quorum (the probe of test_hf9_edge
+ *    case L); the vote's own rules, the single-use read and the
+ *    transfer of the fact into them are the production code. The wrapper
+ *    changes only the quorum, so a refusal in G1 could in principle come
+ *    from another rule: G2 is the false-pass guard (the same envelope
+ *    shape applies on a chain with no row).
  *  - The evidence-parameter update itself (nodus_witness_cmt_app.c,
  *    FinalizeBlock answers has_consensus_param_updates for N, D) is driven
  *    by the engine flag asserted in D(b); the app function is not called
@@ -116,6 +130,7 @@
 #include "witness/nodus_witness.h"
 #include "witness/nodus_witness_db.h"
 #include "witness/nodus_witness_runtime.h"
+#include "witness/nodus_witness_domreg.h"
 #include "witness/nodus_witness_roots_v2.h"
 #include "witness/nodus_witness_v2_apply.h"
 #include "witness/nodus_witness_v2_claims.h"
@@ -128,9 +143,12 @@
 #include "dnac/dnac.h"
 #include "dnac/cmt_pb.h"
 #include "dnac/domain_wire.h"
+#include "dnac/env_wire.h"
+#include "dnac/env_preflight.h"
 #include "dnac/ledger_ids.h"
 #include "dnac/ledger_roots_v2.h"
 #include "crypto/hash/qgp_sha3.h"
+#include "crypto/sign/qgp_dilithium.h"
 
 #include "v2_genesis_fixture.h"
 
@@ -982,7 +1000,270 @@ static int t_penalty_gate(void) {
     return 0;
 }
 
+/* ══ G. the param-26 vote's single use on the BLOCK path (T-9) ═════════
+ * test_hf9_edge.c case L's shape (cc_env_build, probe_exec, probe_install),
+ * copied: two or three REALLY signed SYSTEM CHAIN_CONFIG envelopes through
+ * the engine's exec path on a generation-6 chain. */
+
+static void put64(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (56 - 8 * i));
+}
+
+/* the param-26 single-use fact the ENGINE handed each probed exec, in call
+ * order */
+#define PROBE_MAX 8
+static uint8_t g_seen[PROBE_MAX];
+static int     g_n_seen;
+
+/* The compiled generation-6 SYSTEM exec, wrapped: it records the fact the
+ * engine put into the context (ctx->ruleset_gen_slash_voted), lifts the
+ * committee quorum (the vote's rules are the system under test, not the
+ * committee) and runs nodus_rt_system_exec itself, which copies the fact
+ * into the stateful rules (nodus_witness_rt_native.c). */
+static int probe_exec(const nodus_domain_runtime_t *rt,
+                      const dna_env_view_t *env, uint16_t leg_index,
+                      const nodus_rt_exec_ctx_t *ctx,
+                      const nodus_rt_read_res_t *reads, uint16_t n_reads,
+                      uint8_t *res_out, size_t res_cap, size_t *res_len_out) {
+    if (!ctx || !ctx->auth) return -2;
+    if (g_n_seen < PROBE_MAX)
+        g_seen[g_n_seen++] = ctx->ruleset_gen_slash_voted;
+    nodus_rt_auth_verdict_t av = *ctx->auth;
+    av.n_approvals = 7;
+    av.committee_n = 7;
+    av.approved_power = 7;
+    av.committee_power = 7;
+    nodus_rt_exec_ctx_t c2 = *ctx;
+    c2.auth = &av;
+    return nodus_rt_system_exec(rt, env, leg_index, &c2, reads, n_reads,
+                                res_out, res_cap, res_len_out);
+}
+
+static nodus_domain_runtime_t *g_probe = NULL;
+
+/* the compiled table, copied, with ONLY the generation-`gen` SYSTEM exec
+ * replaced; every tuple unchanged, so the committed registry resolves onto
+ * the same entries */
+static int probe_install(nodus_witness_t *w, uint32_t gen) {
+    size_t n = 0;
+    const nodus_domain_runtime_t *all = nodus_runtime_all_table(&n);
+    if (!all || n == 0) return -1;
+    free(g_probe);
+    g_probe = malloc(n * sizeof(*g_probe));
+    if (!g_probe) return -1;
+    memcpy(g_probe, all, n * sizeof(*g_probe));
+    int hit = 0;
+    for (size_t i = 0; i < n; i++)
+        if (g_probe[i].generation == gen &&
+            g_probe[i].domain_id == DNA_DOMAIN_SYSTEM) {
+            g_probe[i].exec = probe_exec;
+            hit++;
+        }
+    if (hit != 1) return -1;
+    w->v2_runtime_table = g_probe;
+    w->v2_runtime_table_n = n;
+    g_n_seen = 0;
+    return 0;
+}
+
+#define CC_CALL_LEN 41u
+#define K1_AUTH_LEN (1u + NODUS_RT_AUTH_SIGNER_LEN)
+
+typedef struct {
+    uint8_t  call[CC_CALL_LEN];
+    uint8_t  auth[K1_AUTH_LEN];
+    uint8_t *bytes;
+    size_t   len;
+} cc_env_t;
+
+static uint8_t g_pk[QGP_DSA87_PUBLICKEYBYTES], g_sk[QGP_DSA87_SECRETKEYBYTES];
+
+/* One SYSTEM CHAIN_CONFIG envelope REALLY signed by g_sk over the
+ * engine-derived leg digest at candidate `height` (test_hf9_edge.c
+ * cc_env_build). @return 0 / -1. */
+static int cc_env_build(nodus_witness_t *w, uint64_t height, uint8_t param,
+                        uint64_t value, uint64_t effective, uint64_t nonce,
+                        cc_env_t *e) {
+    dna_domain_manifest_t sys;
+    memset(e, 0, sizeof(*e));
+    if (nodus_witness_domreg_get(w, DNA_DOMAIN_SYSTEM, NULL, &sys, NULL) != 0)
+        return -1;
+    e->call[0] = param;
+    put64(e->call + 1, value);
+    put64(e->call + 9, effective);
+    put64(e->call + 17, nonce);
+    put64(e->call + 25, height);                /* signed_at              */
+    put64(e->call + 33, effective + 1000u);     /* valid_before           */
+
+    dna_env_leg_in_t leg;
+    memset(&leg, 0, sizeof(leg));
+    leg.hdr.domain_id            = DNA_DOMAIN_SYSTEM;
+    leg.hdr.runtime_op           = DNA_SYSRULE_CHAIN_CONFIG;
+    leg.hdr.ruleset_version      = sys.ruleset_version;
+    leg.hdr.access_mode          = DNA_ENV_ACCESS_INVOKE;
+    leg.hdr.auth_kind            = NODUS_RT_AUTHKIND_DSA87_MULTI_V1;
+    leg.hdr.call_len             = CC_CALL_LEN;
+    leg.hdr.auth_len             = K1_AUTH_LEN;
+    leg.hdr.res_max_effects      = 4;
+    leg.hdr.res_max_effect_bytes = 4096;
+    leg.call_data = e->call;
+    leg.auth_data = e->auth;
+
+    dna_env_in_t in;
+    memset(&in, 0, sizeof(in));
+    in.expiry_height       = height + 5u;       /* inside the D2 window   */
+    in.fee_amount          = 0;
+    in.res_max_total_units = 200000;
+    in.leg_count           = 1;
+    in.legs                = &leg;
+
+    dna_env_leg_ctx_t lctx;
+    memset(&lctx, 0, sizeof(lctx));
+    lctx.domain_id       = DNA_DOMAIN_SYSTEM;
+    lctx.ruleset_version = sys.ruleset_version;
+    memcpy(lctx.ruleset_hash, sys.ruleset_hash, 64);
+
+    if (dna_env_encoded_size(&leg, 1, &e->len) != 0) return -1;
+    e->bytes = malloc(e->len);
+    if (!e->bytes) return -1;
+    dna_env_preflight_t *pf = calloc(1, sizeof(*pf));
+    if (!pf) return -1;
+    size_t used = 0;
+    int ok = -1;
+    do {
+        if (dna_env_encode(&in, e->bytes, e->len, &used) != 0 ||
+            used != e->len) break;
+        if (dna_env_preflight(e->bytes, e->len, w->v2_chain32, height,
+                              &lctx, 1, pf) != DNA_ENV_PF_OK) break;
+        e->auth[0] = 1;
+        memcpy(e->auth + 1, g_pk, QGP_DSA87_PUBLICKEYBYTES);
+        size_t sl = 0;
+        if (qgp_dsa87_sign(e->auth + 1 + QGP_DSA87_PUBLICKEYBYTES, &sl,
+                           pf->auth_digest[0], 64, g_sk) != 0) break;
+        if (dna_env_encode(&in, e->bytes, e->len, &used) != 0 ||
+            used != e->len) break;
+        ok = 0;
+    } while (0);
+    free(pf);
+    return ok;
+}
+
+/* one block at `h` carrying `envs` (the COMMIT votes of build_block too) */
+static int apply_envs(fixture_t *fx, uint64_t h,
+                      const nodus_v2_envelope_t *envs, size_t n,
+                      blk_t *bx) {
+    if (build_block(fx, bx, h, NULL, 0, NULL, 0) != 0) return -1;
+    bx->b.envs = envs;
+    bx->b.n_envs = n;
+    g_n_seen = 0;
+    return v2x_cmt_apply(fx->w, &bx->b);
+}
+
+static int t_param26_single_use_block_path(void) {
+    const uint8_t P = (uint8_t)DNAC_CFG_RULESET_GEN_SLASH;
+    const uint64_t D7 = (uint64_t)DNAC_CFG_RULESET_GEN_SLASH_D;
+    const uint64_t h = HA + 1u;             /* judged under generation 6;
+                                             * below A7 - 1 = HA + 2       */
+    fixture_t fx;
+    cc_env_t e1, e2, e3;
+    blk_t *bx = calloc(1, sizeof(*bx));
+    CHECK(bx != NULL, "alloc");
+    CHECK(E_LEN > A7 + 3u, "the chain sections fit below the first boundary");
+
+    /* ── G1. a param-26 row is COMMITTED (planted at A7, as section D) ── */
+    CHECK(fx_open(&fx, "once26", 1, D7, 1) == 0,
+          "seeded S21 ladder chain with a committed param-26 row");
+    CHECK(apply_to(&fx, h - 1u) == 0, "blocks 1 .. h-1 commit");
+    CHECK(gen_of(fx.w) == (int)NODUS_RT_GEN_TRIE,
+          "the registry is generation 6 (the only one whose exec accepts a "
+          "param-26 vote, rule (c))");
+    CHECK(q1(fx.w->db, "SELECT COUNT(*) FROM chain_config_history WHERE "
+                       "param_id = 26") == 1, "one committed param-26 row");
+    CHECK(probe_install(fx.w, NODUS_RT_GEN_TRIE) == 0,
+          "probe runtime table (gen-6 SYSTEM)");
+    {
+        /* the same effective rule as the control in G2 */
+        const uint64_t e_ok = eff_ok(h + GRACE_S);
+        CHECK(cc_env_build(fx.w, h, P, D7, e_ok, 51, &e1) == 0,
+              "a second param-26 envelope, really signed");
+        nodus_v2_envelope_t envs[1] = { { e1.bytes, e1.len } };
+        CHECK(apply_envs(&fx, h, envs, 1, bx) == 0, "block h commits");
+        CHECK(bx->b.cmt.results[0].code == NODUS_V2_TX_ERR_EXEC,
+              "the second vote is refused in exec on a chain whose "
+              "param-26 row is committed");
+        CHECK(g_n_seen == 1 && g_seen[0] == 1,
+              "the engine filled ctx.ruleset_gen_slash_voted from the "
+              "committed row (1)");
+        CHECK(q1(fx.w->db, "SELECT COUNT(*) FROM chain_config_history "
+                           "WHERE param_id = 26") == 1,
+              "still exactly the one planted row");
+        CHECK(gen_of(fx.w) == (int)NODUS_RT_GEN_TRIE,
+              "no switch: still generation 6");
+    }
+    free(e1.bytes);
+    fx_close(&fx);
+
+    /* ── G2. the CONTROL (the false-pass guard): the same envelope shape
+     * on a chain with NO param-26 row applies, and only then the
+     * second one — in the same block and in a later one — is refused ── */
+    CHECK(fx_open(&fx, "once26c", 1, 0, 1) == 0,
+          "seeded S21 ladder chain, no param-26 row");
+    CHECK(apply_to(&fx, h - 1u) == 0, "control: blocks 1 .. h-1 commit");
+    CHECK(q1(fx.w->db, "SELECT COUNT(*) FROM chain_config_history WHERE "
+                       "param_id = 26") == 0, "control: no param-26 row");
+    CHECK(probe_install(fx.w, NODUS_RT_GEN_TRIE) == 0, "control: probe");
+    {
+        const uint64_t eff1 = eff_ok(h + GRACE_S);
+        const uint64_t eff2 = eff_ok(eff1 + 3u);
+        const uint64_t eff3 = eff_ok(eff2 + 3u);
+        CHECK(cc_env_build(fx.w, h, P, D7, eff1, 41, &e1) == 0,
+              "control: first envelope");
+        CHECK(cc_env_build(fx.w, h, P, D7, eff2, 42, &e2) == 0,
+              "control: second envelope");
+        nodus_v2_envelope_t envs[2] = { { e1.bytes, e1.len },
+                                        { e2.bytes, e2.len } };
+        CHECK(apply_envs(&fx, h, envs, 2, bx) == 0, "control: block h");
+        CHECK(bx->b.cmt.results[0].code == NODUS_V2_TX_OK,
+              "control: the first param-26 vote applies");
+        CHECK(bx->b.cmt.results[1].code == NODUS_V2_TX_ERR_EXEC,
+              "control: the second vote in the same block is refused "
+              "(rule (a))");
+        CHECK(g_n_seen == 2 && g_seen[0] == 0 && g_seen[1] == 1,
+              "control: the engine filled the fact per item (0, then 1)");
+        CHECK(q1(fx.w->db, "SELECT COUNT(*) FROM chain_config_history "
+                           "WHERE param_id = 26") == 1,
+              "control: exactly one param-26 row");
+        /* a vote in a LATER block */
+        CHECK(cc_env_build(fx.w, h + 1u, P, D7, eff3, 43, &e3) == 0,
+              "control: third envelope");
+        nodus_v2_envelope_t envs3[1] = { { e3.bytes, e3.len } };
+        CHECK(apply_envs(&fx, h + 1u, envs3, 1, bx) == 0,
+              "control: block h+1");
+        CHECK(bx->b.cmt.results[0].code == NODUS_V2_TX_ERR_EXEC,
+              "control: a vote after a committed row is refused");
+        CHECK(g_n_seen == 1 && g_seen[0] == 1,
+              "control: the engine handed the exec the committed row's fact");
+        CHECK(q1(fx.w->db, "SELECT COUNT(*) FROM chain_config_history "
+                           "WHERE param_id = 26") == 1,
+              "control: still exactly one param-26 row");
+    }
+    free(e1.bytes);
+    free(e2.bytes);
+    free(e3.bytes);
+    fx_close(&fx);
+    free(bx);
+    return 0;
+}
+
 int main(void) {
+    {
+        uint8_t seed[32];
+        memset(seed, 0x5E, sizeof(seed));
+        if (qgp_dsa87_keypair_derand(g_pk, g_sk, seed) != 0) {
+            fprintf(stderr, "test_hf10_activation: key generation failed\n");
+            return 1;
+        }
+    }
     int rc = t_table();
     if (!rc) rc = t_literal();
     if (!rc) rc = t_param26();
@@ -990,12 +1271,14 @@ int main(void) {
         rc = t_edge();
         if (!rc) rc = t_faults();
         if (!rc) rc = t_penalty_gate();
+        if (!rc) rc = t_param26_single_use_block_path();
     } else if (!rc) {
-        printf("test_hf10_activation: SKIP the chain sections D-F: epoch "
+        printf("test_hf10_activation: SKIP the chain sections D-G: epoch "
                "length %llu <= A7 + 3 = %llu (missing coverage at this "
                "setting)\n", (unsigned long long)E_LEN,
                (unsigned long long)(A7 + 3u));
     }
+    free(g_probe);
     if (rc) {
         fprintf(stderr, "test_hf10_activation: FAILED\n");
         return 1;
