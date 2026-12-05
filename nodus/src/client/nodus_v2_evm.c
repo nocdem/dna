@@ -309,6 +309,14 @@ static int v2e_readback(const v2e_rb_t *rb, const uint8_t *env, size_t len,
                 if (dna_ck_add_u64(in_sum, req->coins[k].amount,
                                    &in_sum) != 0)
                     ok = 0;
+                /* HF-10 §12 (R32), generation 7: the first input (ascending
+                 * on the wire) is the fee coin of the funding leg (P_fee)
+                 * and must cover the fee alone */
+                if (i == 0 &&
+                    nodus_v2_core_version_is_gen7(
+                        req->rs->core_ruleset_version) &&
+                    req->coins[k].amount < rb->fee)
+                    ok = 0;
             }
         if (!found) ok = 0;
     }
@@ -316,11 +324,12 @@ static int v2e_readback(const v2e_rb_t *rb, const uint8_t *env, size_t len,
         const uint8_t *r = dfc.outs;
         uint64_t amt = 0;
         for (int b = 0; b < 8; b++) amt = (amt << 8) | r[128 + b];
-        uint8_t pre[160], id[64];
-        memcpy(pre, r, 128);
-        memcpy(pre + 128, r + 200, 32);
+        uint8_t id[64];
         if (memcmp(r, rb->own_hex, 128) != 0 ||
-            qgp_sha3_512(pre, sizeof(pre), id) != 0 ||
+            nodus_v2_out_id(r, r + 200,
+                            nodus_v2_out_id_chain(
+                                req->rs->core_ruleset_version, req->chain32),
+                            id) != NODUS_V2_SPEND_OK ||
             memcmp(id, rb->change_id, 64) != 0)
             ok = 0;
         d_change = amt;
@@ -426,7 +435,7 @@ int nodus_v2_evm_build(const nodus_v2_evm_req_t *req,
      * their initialisation (it did — GCC -Wmaybe-uninitialized, CI) */
     uint64_t units = req->units, fee = 0, sum_in = 0, change = 0;
     uint64_t final_min = 0;
-    int n_in = 0, shape_in = 1, shape_out = 1, settled = 0;
+    int n_in = 0, shape_in = 1, shape_out = 1, settled = 0, in_first = 0;
     if (qgp_sha3_512(req->pk, V2E_PK_LEN, own_raw) != 0) {
         rc = NODUS_V2_SPEND_ERR_HASH;
         goto done;
@@ -472,8 +481,26 @@ int nodus_v2_evm_build(const nodus_v2_evm_req_t *req,
         err->need = need;
         n_in = 0;
         sum_in = 0;
-        for (int i = 0; i < req->n_coins && sum_in < need &&
-                        n_in < (int)DNA_EVMFUND_MAX_IN; i++) {
+        /* HF-10 §12 (R32), generation 7: the first input is the fee coin of
+         * the funding leg (P_fee) and must cover the fee alone. The pick is
+         * ascending by nullifier, so the coins to leave out are exactly the
+         * leading ones worth less than the fee; the rest are taken as
+         * before and a left-out coin stays in the wallet. */
+        int first = 0;
+        uint64_t all_in = 0;
+        if (nodus_v2_core_version_is_gen7(core_v)) {
+            for (int i = 0; i < req->n_coins; i++)
+                if (all_in <= UINT64_MAX - coins[i].amount)
+                    all_in += coins[i].amount;
+            while (first < req->n_coins && coins[first].amount < fee) first++;
+            if (first == req->n_coins) {
+                err->fee = fee;
+                rc = NODUS_V2_SPEND_ERR_ONLY_SUB_FEE;
+                goto done;
+            }
+        }
+        for (int i = first; i < req->n_coins && sum_in < need &&
+                            n_in < (int)DNA_EVMFUND_MAX_IN; i++) {
             if (dna_ck_add_u64(sum_in, coins[i].amount, &sum_in) != 0) {
                 rc = NODUS_V2_SPEND_ERR_INPUT_SUM;
                 goto done;
@@ -486,9 +513,13 @@ int nodus_v2_evm_build(const nodus_v2_evm_req_t *req,
             rc = (n_in >= (int)DNA_EVMFUND_MAX_IN &&
                   req->n_coins > (int)DNA_EVMFUND_MAX_IN)
                      ? NODUS_V2_SPEND_ERR_MAX_INPUTS
+                 : (first > 0 && all_in >= need)
+                     ? NODUS_V2_SPEND_ERR_SUB_FEE_FIRST
                      : NODUS_V2_SPEND_ERR_INSUFFICIENT;
             goto done;
         }
+        /* the final input array of this pass starts at `first` */
+        in_first = first;
         change = sum_in - need;
         const int n_out = change > 0 ? 1 : 0;
         rc = nodus_v2_evm_min_units(pol, core_v, op, ecall_len, eff, effb,
@@ -523,21 +554,23 @@ int nodus_v2_evm_build(const nodus_v2_evm_req_t *req,
 
     /* ── the CORE EVMFUND call ── */
     const int n_out = change > 0 ? 1 : 0;
-    for (int i = 0; i < n_in; i++) memcpy(out->in_nul[i], coins[i].nul, 64);
+    for (int i = 0; i < n_in; i++)
+        memcpy(out->in_nul[i], coins[in_first + i].nul, 64);
     uint8_t outrec[DNA_EVMFUND_OUT_LEN];
     if (n_out) {
         /* deterministic change seed = SHA3-512(input nullifiers)[0..32]
          * (nodus_v2_stake.c, the same rule) */
-        uint8_t seed_full[64], pre[160];
+        uint8_t seed_full[64];
         if (qgp_sha3_512((const uint8_t *)out->in_nul, (size_t)n_in * 64,
                          seed_full) != 0) {
             rc = NODUS_V2_SPEND_ERR_HASH;
             goto done;
         }
         nodus_v2_xfer_out_put(outrec, own_hex, change, NULL, seed_full);
-        memcpy(pre, outrec, 128);
-        memcpy(pre + 128, seed_full, 32);
-        if (qgp_sha3_512(pre, sizeof(pre), out->change_id) != 0) {
+        /* Z-22: from generation 7 the id mixes the chain id in */
+        if (nodus_v2_out_id(outrec, seed_full,
+                            nodus_v2_out_id_chain(core_v, req->chain32),
+                            out->change_id) != NODUS_V2_SPEND_OK) {
             rc = NODUS_V2_SPEND_ERR_HASH;
             goto done;
         }

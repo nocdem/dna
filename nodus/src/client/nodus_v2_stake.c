@@ -269,6 +269,12 @@ int nodus_v2_stake_ruleset_from_pins(nodus_v2_stake_ruleset_t *out) {
 
 int nodus_v2_stake_decode(const uint8_t *env, size_t env_len,
                           nodus_v2_stake_decoded_t *out) {
+    return nodus_v2_stake_decode_ex(env, env_len, NULL, out);
+}
+
+int nodus_v2_stake_decode_ex(const uint8_t *env, size_t env_len,
+                             const uint8_t *chain32,
+                             nodus_v2_stake_decoded_t *out) {
     if (!env || !out) return NODUS_V2_SPEND_ERR_ARG;
     memset(out, 0, sizeof(*out));
     dna_env_view_t *v = calloc(1, sizeof(*v));
@@ -489,10 +495,12 @@ int nodus_v2_stake_decode(const uint8_t *env, size_t env_len,
         out->change_amount = get_u64(r + 128);
         if (out->change_amount == 0) goto done;
         if (memcmp(r + 136, zero64, 64) != 0) goto done;   /* native only */
-        uint8_t pre[160];
-        memcpy(pre, r, 128);
-        memcpy(pre + 128, r + 200, 32);
-        if (qgp_sha3_512(pre, sizeof(pre), out->change_id) != 0) {
+        /* Z-22: the funding leg is a CORE leg; from generation 7 its
+         * output id mixes the chain id in */
+        if (nodus_v2_out_id(r, r + 200,
+                            nodus_v2_out_id_chain(v->leg[1].ruleset_version,
+                                                  chain32),
+                            out->change_id) != NODUS_V2_SPEND_OK) {
             rc = NODUS_V2_SPEND_ERR_HASH;
             goto done;
         }
@@ -538,6 +546,9 @@ typedef struct {
     uint8_t        out_count;
     uint64_t       change;
     const uint8_t *change_id;                /* 64 bytes                    */
+    int            check_fee_coin;           /* generation >= 7: P_fee      */
+    uint64_t       first_in_amount;          /* the first (smallest-nullifier)
+                                              * funding input's amount      */
 } v2k_rb_t;
 
 /* THE read-back predicate: decode `env` and refuse unless it is what the
@@ -558,8 +569,15 @@ static int v2k_readback(const v2k_rb_t *rb, const uint8_t *env, size_t len,
               is_stake2 = rb->is_stake2, is_unstake = rb->is_unstake,
               is_stexit = rb->is_stexit, is_vupd = rb->is_vupd,
               is_role2 = rb->is_role2, is_consented = rb->is_consented;
-    int rc = nodus_v2_stake_decode(env, len, d);
+    int rc = nodus_v2_stake_decode_ex(
+        env, len,
+        nodus_v2_out_id_chain(req->rs->core_ruleset_version, req->chain32), d);
     if (rc != NODUS_V2_SPEND_OK) return rc;
+    /* HF-10 §12 (R32): from generation 7 the funding leg's first input —
+     * the nodes' fee coin (P_fee) — must cover the fee alone. The inputs
+     * compared below are exactly the request's, in the wire's order. */
+    if (rb->check_fee_coin && rb->first_in_amount < d->fee)
+        return NODUS_V2_SPEND_ERR_FEE_COIN;
     rc = NODUS_V2_SPEND_ERR_DECODE;
     if (d->op != (uint32_t)rb->op || d->fee != rb->fee ||
         d->units != rb->units ||
@@ -776,7 +794,7 @@ int nodus_v2_stake_build(const nodus_v2_stake_req_t *req,
      *    used; cmd_v2_stake kept it) ─────────────────────────────────── */
     uint8_t nulls[NODUS_V2_SPEND_MAX_IN][64];
     int n_in = 0;
-    uint64_t sum_in = 0;
+    uint64_t sum_in = 0, first_in_amount = 0;
     /* HF-8: a non-self legacy DELEGATE funds from at most 14 coins; a
      * generation-4 DELEGATE's funding leg is never gated (above) */
     const int max_in =
@@ -799,13 +817,48 @@ int nodus_v2_stake_build(const nodus_v2_stake_req_t *req,
             n_coins++;
         }
         qsort(coins, (size_t)n_coins, sizeof(*coins), nodus_v2_nul_cmp);
-        for (int i = 0; i < n_coins && sum_in < need &&
+        /* HF-10 §12 (R32), generation 7: the first input is the fee coin of
+         * the funding leg (P_fee) and must cover the fee alone. The pick is
+         * ascending by nullifier, so the coins to leave out are exactly the
+         * leading ones worth less than the fee; the rest are taken as
+         * before. A left-out coin stays in the wallet. */
+        int first = 0;
+        if (nodus_v2_core_version_is_gen7(req->rs->core_ruleset_version)) {
+            uint64_t all = 0;
+            for (int i = 0; i < n_coins; i++)
+                if (all <= UINT64_MAX - coins[i].amount)
+                    all += coins[i].amount;
+            while (first < n_coins && coins[first].amount < fee) first++;
+            if (first == n_coins && n_coins > 0) {
+                if (err) {
+                    err->fee = fee; err->need = need; err->sum_in = 0;
+                    err->n_in = 0;
+                }
+                rc = NODUS_V2_SPEND_ERR_ONLY_SUB_FEE;
+                goto done;
+            }
+            /* only the leading coins are left out: enough value remains? */
+            uint64_t rest = 0;
+            for (int i = first; i < n_coins; i++)
+                if (rest <= UINT64_MAX - coins[i].amount)
+                    rest += coins[i].amount;
+            if (first > 0 && rest < need && all >= need) {
+                if (err) {
+                    err->fee = fee; err->need = need; err->sum_in = rest;
+                    err->n_in = 0;
+                }
+                rc = NODUS_V2_SPEND_ERR_SUB_FEE_FIRST;
+                goto done;
+            }
+        }
+        for (int i = first; i < n_coins && sum_in < need &&
                         n_in < max_in; i++) {
             if (sum_in > UINT64_MAX - coins[i].amount) {
                 rc = NODUS_V2_SPEND_ERR_INPUT_SUM;
                 goto done;
             }
             memcpy(nulls[n_in], coins[i].nul, 64);
+            if (n_in == 0) first_in_amount = coins[i].amount;
             sum_in += coins[i].amount;
             n_in++;
         }
@@ -953,10 +1006,10 @@ int nodus_v2_stake_build(const nodus_v2_stake_req_t *req,
         }
         nodus_v2_xfer_out_put(fcall + off, signer_fp, change, NULL /* native */,
                               seed_full);
-        uint8_t pre[160];
-        memcpy(pre, fcall + off, 128);
-        memcpy(pre + 128, seed_full, 32);
-        if (qgp_sha3_512(pre, sizeof(pre), change_id) != 0) {
+        if (nodus_v2_out_id(fcall + off, seed_full,
+                            nodus_v2_out_id_chain(
+                                req->rs->core_ruleset_version, req->chain32),
+                            change_id) != NODUS_V2_SPEND_OK) {
             rc = NODUS_V2_SPEND_ERR_HASH;
             goto done;
         }
@@ -1058,6 +1111,9 @@ int nodus_v2_stake_build(const nodus_v2_stake_req_t *req,
     rb.out_count    = out_count;
     rb.change       = change;
     rb.change_id    = change_id;
+    rb.check_fee_coin = nodus_v2_core_version_is_gen7(
+                            req->rs->core_ruleset_version);
+    rb.first_in_amount = first_in_amount;
 
     if (is_msig) {
         /* HF-6 kind-3 owner: NOTHING is signed here. The unsigned
@@ -1077,8 +1133,13 @@ int nodus_v2_stake_build(const nodus_v2_stake_req_t *req,
             rc = NODUS_V2_SPEND_ERR_PREFLIGHT1;
             goto done;
         }
-        memcpy(out->leg_digest[0], pf->auth_digest[0], 64);
-        memcpy(out->leg_digest[1], pf->auth_digest[1], 64);
+        /* what the co-signers sign (HF-10 Z-32: descriptor-bound from
+         * generation 7; the raw leg digests below it) */
+        uint8_t sd[DNA_ENV_MAX_LEGS][64];
+        rc = nodus_v2_msig_sign_digests(env_bytes, env_len, pf, sd);
+        if (rc != NODUS_V2_SPEND_OK) goto done;
+        memcpy(out->leg_digest[0], sd[0], 64);
+        memcpy(out->leg_digest[1], sd[1], 64);
     } else {
         /* one key signs BOTH legs: it is the record identity AND the
          * owner of the funding inputs */

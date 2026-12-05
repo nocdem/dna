@@ -206,6 +206,18 @@ int nodus_v2_msig_unsigned_auth(uint32_t signers, const uint8_t *desc,
     return NODUS_V2_SPEND_OK;
 }
 
+/* What the co-signers of `env`'s single kind-3 leg sign (HF-10 Z-32): the leg
+ * digest below generation 7, the descriptor-bound digest from it
+ * (nodus_v2_msig_sign_digests). `pf` is the envelope's preflight, whose raw
+ * leg digest is what the node's auth hook wants and is left as it is. */
+static int v2m_sign_digest0(const uint8_t *env, size_t len,
+                            const dna_env_preflight_t *pf, uint8_t out[64]) {
+    uint8_t d[DNA_ENV_MAX_LEGS][64];
+    const int rc = nodus_v2_msig_sign_digests(env, len, pf, d);
+    if (rc == NODUS_V2_SPEND_OK) memcpy(out, d[0], 64);
+    return rc;
+}
+
 void nodus_v2_msig_built_free(nodus_v2_msig_built_t *b) {
     if (!b) return;
     free(b->env);
@@ -352,6 +364,18 @@ int nodus_v2_msig_build(const nodus_v2_msig_build_req_t *req,
         fee = need;
     }
 
+    /* HF-10 §12 (R32), generation 7: every coin the caller listed is
+     * spent, so the set is the caller's — the first native input (the
+     * smallest nullifier, `ins` is sorted) must cover the final fee alone
+     * (P_fee), or the node would refuse the envelope at admission. Refused
+     * here, before anything is exported for co-signers. */
+    if (nodus_v2_core_version_is_gen7(req->rs->core_ruleset_version) &&
+        ins[0].amount < fee) {
+        if (err) { err->fee = fee; err->n_in = n_in; }
+        rc = NODUS_V2_SPEND_ERR_FEE_COIN;
+        goto done;
+    }
+
     /* ── pass 1: the unsigned envelope and its leg digest ──────────────── */
     size_t env_len = 0, used = 0;
     rc = NODUS_V2_SPEND_ERR_ENCODE;
@@ -373,10 +397,11 @@ int nodus_v2_msig_build(const nodus_v2_msig_build_req_t *req,
                                   req->rs->core_ruleset_hash, pf);
         if (rc != NODUS_V2_SPEND_OK) goto done;
     }
+    rc = v2m_sign_digest0(env_bytes, env_len, pf, out->digest);
+    if (rc != NODUS_V2_SPEND_OK) goto done;
     out->env = env_bytes;
     env_bytes = NULL;
     out->env_len = env_len;
-    memcpy(out->digest, pf->auth_digest[0], 64);
     memcpy(out->intent_id, pf->intent_id, 64);
     memcpy(out->addr, addr, sizeof(addr));
     out->m = m;
@@ -582,12 +607,20 @@ int nodus_v2_msig_review(const nodus_v2_msig_export_t *x,
         rc = NODUS_V2_MSIG_ERR_NOT_MEMBER;
         goto done;
     }
-    /* never sign a digest you did not derive yourself */
+    /* never sign a digest you did not derive yourself (from generation 7
+     * the digest binds the descriptors: a co-signer on an older client
+     * re-derives the old digest, so it refuses instead of signing bytes
+     * the chain would reject) */
     rc = nodus_v2_msig_digest(x, core_version, core_hash, pf);
     if (rc != NODUS_V2_SPEND_OK) goto done;
-    if (memcmp(pf->auth_digest[0], x->digest, 64) != 0) {
-        rc = NODUS_V2_MSIG_ERR_DIGEST;
-        goto done;
+    {
+        uint8_t sd[64];
+        rc = v2m_sign_digest0(x->env, x->env_len, pf, sd);
+        if (rc != NODUS_V2_SPEND_OK) goto done;
+        if (memcmp(sd, x->digest, 64) != 0) {
+            rc = NODUS_V2_MSIG_ERR_DIGEST;
+            goto done;
+        }
     }
     /* a request that never expires, or one valid longer than any builder
      * makes it, is not signed (F3) */
@@ -798,9 +831,14 @@ int nodus_v2_msig_combine_op(nodus_v2_msig_export_t *x, uint32_t runtime_op,
     }
     rc = nodus_v2_msig_digest(x, core_version, core_hash, pf);
     if (rc != NODUS_V2_SPEND_OK) goto done;
-    if (memcmp(pf->auth_digest[0], x->digest, 64) != 0) {
-        rc = NODUS_V2_MSIG_ERR_DIGEST;
-        goto done;
+    {
+        uint8_t sd[64];
+        rc = v2m_sign_digest0(x->env, x->env_len, pf, sd);
+        if (rc != NODUS_V2_SPEND_OK) goto done;
+        if (memcmp(sd, x->digest, 64) != 0) {
+            rc = NODUS_V2_MSIG_ERR_DIGEST;
+            goto done;
+        }
     }
     for (int i = 0; i < n_sig; i++) {
         rc = nodus_v2_msig_sig_check(x, &leg, digests[i], pks[i], sigs[i]);
@@ -1116,8 +1154,13 @@ int nodus_v2_msig_digests2(const nodus_v2_msig_export2_t *x,
 /* Every exported digest equals the re-derived one of its leg. */
 static int v2m_digests_equal(const nodus_v2_msig_export2_t *x,
                              const dna_env_preflight_t *pf) {
+    /* what is signed (Z-32: descriptor-bound from generation 7), per leg */
+    uint8_t d[DNA_ENV_MAX_LEGS][64];
+    if (nodus_v2_msig_sign_digests(x->env, x->env_len, pf, d) !=
+        NODUS_V2_SPEND_OK)
+        return 0;
     for (uint32_t j = 0; j < x->n_digests; j++)
-        if (memcmp(pf->auth_digest[x->leg_index[j]], x->digest[j], 64) != 0)
+        if (memcmp(d[x->leg_index[j]], x->digest[j], 64) != 0)
             return 0;
     return 1;
 }

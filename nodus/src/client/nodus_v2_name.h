@@ -218,6 +218,13 @@ int nodus_v2_name_build(const nodus_v2_name_req_t *req,
 int nodus_v2_name_decode(const uint8_t *env, size_t env_len,
                          nodus_v2_name_decoded_t *out);
 
+/** nodus_v2_name_decode with the chain id: from generation 7 (the leg's own
+ *  ruleset version) `change_id` is the Z-22 id mixing `chain32` in; below it,
+ *  or with `chain32` NULL, the pre-generation-7 id (nodus_v2_spend_decode_ex). */
+int nodus_v2_name_decode_ex(const uint8_t *env, size_t env_len,
+                            const uint8_t *chain32,
+                            nodus_v2_name_decoded_t *out);
+
 /** Free what nodus_v2_name_build allocated inside `b`. NULL-safe. */
 void nodus_v2_name_built_free(nodus_v2_name_built_t *b);
 

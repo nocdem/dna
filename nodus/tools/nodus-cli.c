@@ -10995,10 +10995,17 @@ static int cmd_msig_combine(const char *server_ip, uint16_t server_port,
                 "%d signature file(s) given\n", (unsigned)x.signers, n_sig);
         goto done;
     }
-    if (msig_digest(&x, pf) != 0 ||
-        memcmp(pf->auth_digest[0], x.digest, 64) != 0) {
-        fprintf(stderr, "the export's digest does not re-derive\n");
-        goto done;
+    {
+        /* what the signers signed: the leg digest, or from generation 7 the
+         * descriptor-bound digest (HF-10 Z-32) */
+        uint8_t sd[DNA_ENV_MAX_LEGS][64];
+        if (msig_digest(&x, pf) != 0 ||
+            nodus_v2_msig_sign_digests(x.env, x.env_len, pf, sd) !=
+                NODUS_V2_SPEND_OK ||
+            memcmp(sd[0], x.digest, 64) != 0) {
+            fprintf(stderr, "the export's digest does not re-derive\n");
+            goto done;
+        }
     }
     for (int i = 0; i < n_sig; i++) {
         uint8_t *raw = NULL;
@@ -11044,7 +11051,10 @@ static int cmd_msig_combine(const char *server_ip, uint16_t server_port,
         memset(&ctx, 0, sizeof(ctx));
         ctx.chain_id = x.chain32;
         ctx.global_height = x.tip + 1;
-        ctx.leg_auth_digest = x.digest;
+        /* the node's hook takes the RAW leg digest and, from generation 7,
+         * binds the descriptors itself (HF-10 Z-32) — never x.digest, which
+         * is already the bound value there */
+        ctx.leg_auth_digest = pf->auth_digest[0];
         if (!core_rt || dna_env_decode(x.env, x.env_len, vp) != 0 ||
             nodus_rt_auth_dsa87_v1(core_rt, vp, 0, &ctx, &av) != 0 ||
             av.n_msig != 1 || !av.msig_satisfied[0]) {

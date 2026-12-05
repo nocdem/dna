@@ -630,6 +630,151 @@ int nodus_v2_ruleset_from_pins(nodus_v2_ruleset_id_t *out,
     return nodus_v2_ruleset_from_pins_gen(1, out, policy_storage);
 }
 
+/* ── HF-10 generation 7 client semantics ───────────────────────────── */
+
+/* The CORE / SYSTEM ruleset versions rise with the generation (4, 5, 6, 9,
+ * 10, 11, 12 / 6, 7, 8, 10, 11, 12, 13 in nodus_ruleset_pins.h), so a
+ * version comparison is a generation comparison. */
+int nodus_v2_core_version_is_gen7(uint32_t core_ruleset_version) {
+    return core_ruleset_version >= NODUS_PIN_G7_CORE_RULESET_VERSION;
+}
+
+int nodus_v2_leg_is_gen7(uint32_t domain_id, uint32_t ruleset_version) {
+    if (domain_id == DNA_DOMAIN_CORE)
+        return ruleset_version >= NODUS_PIN_G7_CORE_RULESET_VERSION;
+    if (domain_id == DNA_DOMAIN_SYSTEM)
+        return ruleset_version >= NODUS_PIN_G7_SYS_RULESET_VERSION;
+    return 0;
+}
+
+/* The node's nodus_rt_core_wire_out_id (nodus_witness_rt_native.c, plan §8.2
+ * P-2): TAG16 = the 12 ASCII tag bytes then four zero bytes. */
+int nodus_v2_out_id(const uint8_t fp_hex[128], const uint8_t seed[32],
+                    const uint8_t *chain32, uint8_t out[64]) {
+    if (!fp_hex || !seed || !out) return NODUS_V2_SPEND_ERR_ARG;
+    if (!chain32) {
+        uint8_t pre[128 + 32];
+        memcpy(pre, fp_hex, 128);
+        memcpy(pre + 128, seed, 32);
+        return qgp_sha3_512(pre, sizeof(pre), out) == 0
+                   ? NODUS_V2_SPEND_OK : NODUS_V2_SPEND_ERR_HASH;
+    }
+    uint8_t pre[16 + DNA_CHAIN_ID_LEN + 128 + 32];
+    memset(pre, 0, 16);
+    memcpy(pre, "NDS.OUTID.v1", 12);
+    memcpy(pre + 16, chain32, DNA_CHAIN_ID_LEN);
+    memcpy(pre + 16 + DNA_CHAIN_ID_LEN, fp_hex, 128);
+    memcpy(pre + 16 + DNA_CHAIN_ID_LEN + 128, seed, 32);
+    return qgp_sha3_512(pre, sizeof(pre), out) == 0
+               ? NODUS_V2_SPEND_OK : NODUS_V2_SPEND_ERR_HASH;
+}
+
+const uint8_t *nodus_v2_out_id_chain(uint32_t core_ruleset_version,
+                                     const uint8_t *chain32) {
+    return nodus_v2_core_version_is_gen7(core_ruleset_version) ? chain32 : NULL;
+}
+
+/* HF-10 Z-32 (plan §8.1, P-3): the digest a kind-3 signer signs from
+ * generation 7,
+ *   SHA3-512(TAG16 "NDS.MSIGAUTH.v1" ‖ leg_auth_digest[64] ‖ dcount u8 ‖
+ *            addr[64] × dcount)
+ * TAG16 = the 15 ASCII tag bytes then one zero byte; addr = SHA3-512 of each
+ * carried descriptor, in the carried (strictly ascending) order. The node's
+ * nodus_rt_msig_auth_digest (nodus_witness_rt_native.c) is the reference
+ * implementation; this is its client mirror (the witness cannot be linked
+ * into the wallet module) and the tests pin both to the same vectors. */
+int nodus_v2_msig_auth_digest(const uint8_t leg_auth_digest[64],
+                              uint8_t dcount, const uint8_t addr[][64],
+                              uint8_t out[64]) {
+    if (!leg_auth_digest || !addr || !out || dcount < 1 ||
+        dcount > NODUS_RT_MSIG_MAX_DESC)
+        return NODUS_V2_SPEND_ERR_ARG;
+    uint8_t pre[16 + 64 + 1 + (size_t)NODUS_RT_MSIG_MAX_DESC * 64];
+    size_t off = 0;
+    memset(pre, 0, 16);
+    memcpy(pre, "NDS.MSIGAUTH.v1", 15);
+    off = 16;
+    memcpy(pre + off, leg_auth_digest, 64);
+    off += 64;
+    pre[off++] = dcount;
+    for (uint8_t i = 0; i < dcount; i++) {
+        memcpy(pre + off, addr[i], 64);
+        off += 64;
+    }
+    return qgp_sha3_512(pre, off, out) == 0 ? NODUS_V2_SPEND_OK
+                                            : NODUS_V2_SPEND_ERR_HASH;
+}
+
+/* The digest to sign for leg `leg` of the decoded envelope: the leg's auth
+ * digest itself below generation 7 and for every non-kind-3 leg; from
+ * generation 7 a kind-3 leg's descriptor-bound digest. The descriptors are
+ * read from the leg's own auth blob (count K ‖ K × (pk ‖ sig-slot) ‖ dcount
+ * ‖ dcount × (dlen u16 BE ‖ descriptor)), exactly as the node's
+ * rtn_auth_msig walks it; the generation comes from the leg's own header. */
+static int msig_leg_digest(const dna_env_view_t *v, uint16_t leg,
+                           const uint8_t leg_digest[64], uint8_t out[64]) {
+    const dna_env_leg_hdr_t *h = &v->leg[leg];
+    if (h->auth_kind != NODUS_RT_AUTHKIND_DSA87_MSIG_V1 ||
+        !nodus_v2_leg_is_gen7(h->domain_id, h->ruleset_version)) {
+        memcpy(out, leg_digest, 64);
+        return NODUS_V2_SPEND_OK;
+    }
+    const uint8_t *a = v->buf + v->auth_off[leg];
+    const uint32_t alen = h->auth_len;
+    if (alen < 1u) return NODUS_V2_SPEND_ERR_DECODE;
+    const uint64_t k = a[0];
+    uint64_t off = 1u + k * (uint64_t)NODUS_RT_AUTH_SIGNER_LEN;
+    if (off >= (uint64_t)alen) return NODUS_V2_SPEND_ERR_DECODE;
+    const uint8_t dc = a[off++];
+    if (dc < 1 || dc > NODUS_RT_MSIG_MAX_DESC) return NODUS_V2_SPEND_ERR_DECODE;
+    uint8_t addr[NODUS_RT_MSIG_MAX_DESC][64];
+    for (uint8_t i = 0; i < dc; i++) {
+        if ((uint64_t)alen - off < 2u) return NODUS_V2_SPEND_ERR_DECODE;
+        const uint32_t dlen = ((uint32_t)a[off] << 8) | a[off + 1];
+        off += 2;
+        if ((uint64_t)alen - off < dlen) return NODUS_V2_SPEND_ERR_DECODE;
+        if (qgp_sha3_512(a + off, dlen, addr[i]) != 0)
+            return NODUS_V2_SPEND_ERR_HASH;
+        off += dlen;
+    }
+    if (off != (uint64_t)alen) return NODUS_V2_SPEND_ERR_DECODE;
+    return nodus_v2_msig_auth_digest(leg_digest, dc,
+                                     (const uint8_t (*)[64])addr, out);
+}
+
+int nodus_v2_msig_sign_digests(const uint8_t *env, size_t env_len,
+                               const dna_env_preflight_t *pf,
+                               uint8_t (*out)[64]) {
+    if (!env || !pf || !out) return NODUS_V2_SPEND_ERR_ARG;
+    dna_env_view_t *v = calloc(1, sizeof(*v));
+    if (!v) return NODUS_V2_SPEND_ERR_ALLOC;
+    int rc = NODUS_V2_SPEND_ERR_DECODE;
+    if (dna_env_decode(env, env_len, v) == 0) {
+        rc = NODUS_V2_SPEND_OK;
+        for (uint16_t L = 0; L < v->leg_count && rc == NODUS_V2_SPEND_OK; L++)
+            rc = msig_leg_digest(v, L, pf->auth_digest[L], out[L]);
+    }
+    free(v);
+    return rc;
+}
+
+/* P_fee over a chosen input set (nodus_rt_core_fee_coin, the first-native
+ * walk): ascending nullifier order, a token input skipped, the first native
+ * input alone must cover `fee`. The coins are located by index so the
+ * caller's array is not reordered. */
+int nodus_v2_fee_coin_holds(const nodus_v2_coin_t *coins, const int *idx,
+                            int n, uint64_t fee) {
+    if (fee == 0) return 1;
+    if (!coins || !idx || n < 0) return 0;
+    const nodus_v2_coin_t *first = NULL;
+    for (int j = 0; j < n; j++) {
+        const nodus_v2_coin_t *c = &coins[idx[j]];
+        if (c->kind != 0) continue;
+        if (!first || memcmp(c->nul, first->nul, 64) < 0) first = c;
+    }
+    return first != NULL && first->amount >= fee;
+}
+
 /* ── plan ───────────────────────────────────────────────────────────── */
 
 /* The chain's fee floor (the same expression nodus-cli cmd_v2_spend's
@@ -731,6 +876,253 @@ static int consolidate(nodus_v2_coin_t *coins, int n_coins,
     return 0;
 }
 
+/* ── one plan (the former body of plan_core's per-spend loop) ───────────
+ * Generation 7 adds the first-native-input rule (plan §8.3 P_fee, §12, R32;
+ * operator "a" 2026-12-04): the FINAL input set of a plan must have its
+ * first native input in ascending nullifier order cover the fee alone.
+ *
+ * Why this is exact: a sub-fee native coin (amount < fee) that sorts before
+ * every fee-capable coin (amount >= fee) can be in no valid set, because it
+ * would be the first native input. Every other coin can. So a plan is made
+ * as before (attempt 0, byte for byte the earlier selection) and judged;
+ * only when its first native input is a sub-fee coin is it made again
+ * (attempt 1) with the fee-capable coin of the smallest nullifier forced in
+ * and exactly the coins that cannot be in any valid set left out. A left-out
+ * coin stays in the wallet; none is left out for its low value. */
+
+#define V2S_RETRY_ANCHOR 1000        /* internal: make this plan again       */
+#define V2S_COIN_EXCLUDED 2          /* coins[].used: left out of THIS plan  */
+
+typedef struct {
+    const nodus_v2_spend_plan_req_t *req;
+    int            n_coins;
+    v2s_shape_units_t *su;
+    int            is_native, amount_all, dust, skip_sub_fee, gen7;
+    uint64_t       amount, native_need, fee, gas_price;
+    int            base_out;
+} v2s_pc_t;
+
+/* The native coin of the smallest nullifier among those that cover `fee`
+ * (and are unused); -1 none. */
+static int anchor_find(const nodus_v2_coin_t *coins, int n, uint64_t fee) {
+    int best = -1;
+    for (int i = 0; i < n; i++) {
+        if (coins[i].used || coins[i].kind != 0 || coins[i].amount < fee)
+            continue;
+        if (best < 0 || memcmp(coins[i].nul, coins[best].nul, 64) < 0)
+            best = i;
+    }
+    return best;
+}
+
+/* The first native input (smallest nullifier) of a plan; NULL none. */
+static const nodus_v2_coin_t *plan_first_native(const nodus_v2_coin_t *coins,
+                                                const nodus_v2_spend_plan_t *p) {
+    const nodus_v2_coin_t *first = NULL;
+    for (int j = 0; j < p->n_in; j++) {
+        const nodus_v2_coin_t *c = &coins[p->idx[j]];
+        if (c->kind != 0) continue;
+        if (!first || memcmp(c->nul, first->nul, 64) < 0) first = c;
+    }
+    return first;
+}
+
+static void exclusions_restore(nodus_v2_coin_t *coins, int n) {
+    for (int i = 0; i < n; i++)
+        if (coins[i].used == V2S_COIN_EXCLUDED) coins[i].used = 0;
+}
+
+static int plan_one(const v2s_pc_t *pc, nodus_v2_coin_t *coins,
+                    nodus_v2_spend_plan_t *p, long k, int anchor,
+                    uint64_t *absorbed_out, nodus_v2_spend_err_t *err) {
+    const int n_coins = pc->n_coins;
+    const uint64_t fee = pc->fee;
+    const int amount_all = pc->amount_all, is_native = pc->is_native;
+    int rc = NODUS_V2_SPEND_OK;
+    uint64_t absorbed = 0;
+
+    memset(p, 0, sizeof(*p));
+    p->n_coins = n_coins;       /* the array this plan's idx refer to */
+    *absorbed_out = 0;
+
+    uint64_t all_native = 0;    /* every unused native coin (error class)   */
+    if (anchor) {
+        const int a = anchor_find(coins, n_coins, fee);
+        for (int i = 0; i < n_coins; i++)
+            if (!coins[i].used && coins[i].kind == 0 &&
+                all_native <= UINT64_MAX - coins[i].amount)
+                all_native += coins[i].amount;
+        if (a < 0) {
+            if (err) { err->k = k; err->fee = fee; }
+            return NODUS_V2_SPEND_ERR_ONLY_SUB_FEE;
+        }
+        /* leave out what can be in no valid set */
+        for (int i = 0; i < n_coins; i++)
+            if (!coins[i].used && coins[i].kind == 0 &&
+                coins[i].amount < fee &&
+                memcmp(coins[i].nul, coins[a].nul, 64) < 0)
+                coins[i].used = V2S_COIN_EXCLUDED;
+        p->idx[p->n_in++] = a;
+        p->native_in = coins[a].amount;
+        coins[a].used = 1;
+    }
+
+    int prc = 0;
+    if (amount_all) {
+        /* largest unused eligible coin first (the sort order); a forced
+         * fee coin that itself leaves a positive output is the one */
+        int pick = -1;
+        if (anchor && p->native_in > fee) pick = p->idx[0];
+        else
+            for (int i = 0; i < n_coins; i++)
+                if (!coins[i].used && coins[i].kind == 0 &&
+                    coins[i].amount > fee) { pick = i; break; }
+        if (pick < 0) {
+            if (err) { err->k = k; err->fee = fee; }
+            rc = NODUS_V2_SPEND_ERR_NO_COIN_ALL;
+            goto out;
+        }
+        if (!anchor || pick != p->idx[0]) {
+            p->idx[p->n_in++] = pick;
+            p->native_in += coins[pick].amount;
+            coins[pick].used = 1;
+        }
+        p->native_change = 0;
+    } else {
+        if (!is_native) {
+            prc = nodus_v2_spend_pick(coins, n_coins, 1, pc->amount, p,
+                                      &p->token_in);
+            if (prc == 0) p->token_change = p->token_in - pc->amount;
+        }
+        if (prc == 0) {
+            /* the forced fee coin counts towards the need */
+            const uint64_t seeded = anchor ? p->native_in : 0;
+            uint64_t more = 0;
+            prc = nodus_v2_spend_pick(coins, n_coins, 0,
+                                      pc->native_need > seeded
+                                          ? pc->native_need - seeded : 0,
+                                      p, &more);
+            if (prc == 0) {
+                if (p->native_in > UINT64_MAX - more) prc = -3;
+                else {
+                    p->native_in += more;
+                    p->native_change = p->native_in - pc->native_need;
+                }
+            }
+        }
+        if (prc != 0) {
+            if (err) { err->k = k; err->fee = fee; }
+            rc = prc == -2 ? NODUS_V2_SPEND_ERR_MAX_INPUTS
+               : prc == -3 ? NODUS_V2_SPEND_ERR_INPUT_SUM
+               : (anchor && all_native >= pc->native_need)
+                     ? NODUS_V2_SPEND_ERR_SUB_FEE_FIRST
+                     : NODUS_V2_SPEND_ERR_INSUFFICIENT;
+            goto out;
+        }
+        for (int j = 0; j < p->n_in; j++) coins[p->idx[j]].used = 1;
+    }
+
+    if (pc->dust) {
+        /* the plan covers its need; sweep the dust into it */
+        const int tok_out = (!is_native && p->token_change > 0) ? 1 : 0;
+        int n_out = amount_all ? 1
+                  : pc->base_out + tok_out + (p->native_change > 0 ? 1 : 0);
+        int bad_in = 0, bad_out = 0;
+        if (consolidate(coins, n_coins, p, amount_all, n_out, pc->gas_price,
+                        pc->su, pc->skip_sub_fee, &bad_in, &bad_out) != 0) {
+            if (err) { err->k = k; err->n_in = bad_in; err->n_out = bad_out; }
+            rc = NODUS_V2_SPEND_ERR_METER;
+            goto out;
+        }
+
+        /* a native change not worth a later input becomes fee: drop the
+         * change output, the fee rises by exactly its value (native_in
+         * = outputs + fee stays exact) */
+        if (!pc->req->fee_fixed && !amount_all && p->native_change != 0) {
+            n_out = pc->base_out + tok_out + 1;
+            uint64_t thr = V2S_FEE_FLOOR;
+            if (pc->gas_price != 0) {
+                const int a = p->n_in < (int)NODUS_V2_SPEND_MAX_IN
+                            ? p->n_in : p->n_in - 1;
+                if (marginal_fee(pc->su, pc->gas_price, a, n_out, n_out,
+                                 &thr) != 0) {
+                    if (err) { err->k = k; err->n_in = a + 1; err->n_out = n_out; }
+                    rc = NODUS_V2_SPEND_ERR_METER;
+                    goto out;
+                }
+            }
+            /* generation 7: the absorbed change raises the fee, and the
+             * first native input must still cover it alone — otherwise the
+             * change stays a change output */
+            const nodus_v2_coin_t *fc = pc->gen7 ? plan_first_native(coins, p)
+                                                 : NULL;
+            if (p->native_change <= thr &&
+                (!pc->gen7 ||
+                 (fc && fc->amount >= fee &&
+                  fc->amount - fee >= p->native_change))) {
+                absorbed = p->native_change;
+                p->native_change = 0;
+            }
+        }
+    }
+
+    /* generation 7: P_fee on the FINAL set at the fee it will pay */
+    if (pc->gen7 &&
+        !nodus_v2_fee_coin_holds(coins, p->idx, p->n_in, fee + absorbed)) {
+        rc = anchor ? NODUS_V2_SPEND_ERR_FEE_COIN : V2S_RETRY_ANCHOR;
+        goto out;
+    }
+    *absorbed_out = absorbed;
+out:
+    exclusions_restore(coins, n_coins);
+    return rc;
+}
+
+/* The covering pick of a builder that takes native coins in `coins` order
+ * (nodus_v2_name.c, largest first), under the same rule as plan_one:
+ * attempt 0 is nodus_v2_spend_pick; only a covered set whose first native
+ * input is a sub-fee coin is made again with the fee-capable coin of the
+ * smallest nullifier forced in and the coins that cannot be in any valid set
+ * left out. */
+int nodus_v2_spend_pick_native_fee(nodus_v2_coin_t *coins, int n_coins,
+                                   uint64_t need, uint64_t fee, int gen7,
+                                   nodus_v2_spend_plan_t *plan,
+                                   uint64_t *sum_out) {
+    const int base_n = plan->n_in;
+    int rc = nodus_v2_spend_pick(coins, n_coins, 0, need, plan, sum_out);
+    if (!gen7 || rc != 0 ||
+        nodus_v2_fee_coin_holds(coins, plan->idx, plan->n_in, fee))
+        return rc;
+
+    plan->n_in = base_n;
+    uint64_t all_native = 0;
+    for (int i = 0; i < n_coins; i++)
+        if (!coins[i].used && coins[i].kind == 0 &&
+            all_native <= UINT64_MAX - coins[i].amount)
+            all_native += coins[i].amount;
+    const int a = anchor_find(coins, n_coins, fee);
+    if (a < 0) return NODUS_V2_PICK_ONLY_SUB_FEE;
+    for (int i = 0; i < n_coins; i++)
+        if (!coins[i].used && coins[i].kind == 0 && coins[i].amount < fee &&
+            memcmp(coins[i].nul, coins[a].nul, 64) < 0)
+            coins[i].used = V2S_COIN_EXCLUDED;
+    plan->idx[plan->n_in++] = a;
+    coins[a].used = 1;
+    uint64_t more = 0;
+    rc = nodus_v2_spend_pick(coins, n_coins, 0,
+                             need > coins[a].amount ? need - coins[a].amount : 0,
+                             plan, &more);
+    exclusions_restore(coins, n_coins);
+    coins[a].used = 0;
+    if (rc == 0) {
+        if (coins[a].amount > UINT64_MAX - more) return -3;
+        *sum_out = coins[a].amount + more;
+        return 0;
+    }
+    if (rc == -1 && all_native >= need) return NODUS_V2_PICK_SUB_FEE_FIRST;
+    return rc;
+}
+
 static int plan_core(const nodus_v2_spend_plan_req_t *req,
                      nodus_v2_coin_t *coins, int n_coins,
                      nodus_v2_spend_plan_t **plans_out, long *count_out,
@@ -830,78 +1222,27 @@ static int plan_core(const nodus_v2_spend_plan_req_t *req,
         if (!plans) { rc = NODUS_V2_SPEND_ERR_ALLOC; goto fail; }
         for (long k = 0; k < count; k++) {
             nodus_v2_spend_plan_t *p = &plans[k];
-            p->n_coins = n_coins;   /* the array this plan's idx refer to */
-            int prc = 0;
-            if (amount_all) {
-                /* largest unused eligible coin first (the sort order) */
-                int pick = -1;
-                for (int i = 0; i < n_coins; i++)
-                    if (!coins[i].used && coins[i].kind == 0 &&
-                        coins[i].amount > fee) { pick = i; break; }
-                if (pick < 0) {
-                    if (err) { err->k = k; err->fee = fee; }
-                    rc = NODUS_V2_SPEND_ERR_NO_COIN_ALL;
-                    goto fail;
-                }
-                p->idx[p->n_in++] = pick;
-                p->native_in      = coins[pick].amount;
-                p->native_change  = 0;
-                coins[pick].used  = 1;
-            } else {
-                if (!is_native) {
-                    prc = nodus_v2_spend_pick(coins, n_coins, 1, amount, p,
-                                              &p->token_in);
-                    if (prc == 0) p->token_change = p->token_in - amount;
-                }
-                if (prc == 0) {
-                    prc = nodus_v2_spend_pick(coins, n_coins, 0, native_need,
-                                              p, &p->native_in);
-                    if (prc == 0)
-                        p->native_change = p->native_in - native_need;
-                }
-                if (prc != 0) {
-                    if (err) { err->k = k; err->fee = fee; }
-                    rc = prc == -2 ? NODUS_V2_SPEND_ERR_MAX_INPUTS
-                       : prc == -3 ? NODUS_V2_SPEND_ERR_INPUT_SUM
-                                   : NODUS_V2_SPEND_ERR_INSUFFICIENT;
-                    goto fail;
-                }
-                for (int j = 0; j < p->n_in; j++) coins[p->idx[j]].used = 1;
+            v2s_pc_t pc;
+            memset(&pc, 0, sizeof(pc));
+            pc.req = req; pc.n_coins = n_coins; pc.su = su;
+            pc.is_native = is_native; pc.amount_all = amount_all;
+            pc.dust = dust; pc.skip_sub_fee = skip_sub_fee;
+            pc.gen7 = nodus_v2_core_version_is_gen7(
+                          req->rs->core_ruleset_version);
+            pc.amount = amount; pc.native_need = native_need;
+            pc.fee = fee; pc.gas_price = gas_price; pc.base_out = base_out;
+            uint64_t abs_k = 0;
+            /* attempt 0 is the selection of every earlier generation; only
+             * when the FINAL set of a generation-7 plan breaks P_fee is the
+             * plan made again with a fee-capable coin forced in and the
+             * sub-fee coins that would sort before it left out (§12) */
+            rc = plan_one(&pc, coins, p, k, 0, &abs_k, err);
+            if (rc == V2S_RETRY_ANCHOR) {
+                for (int j = 0; j < p->n_in; j++) coins[p->idx[j]].used = 0;
+                rc = plan_one(&pc, coins, p, k, 1, &abs_k, err);
             }
-            if (!dust) continue;
-
-            /* the plan covers its need; sweep the dust into it */
-            const int tok_out = (!is_native && p->token_change > 0) ? 1 : 0;
-            int n_out = amount_all ? 1
-                      : base_out + tok_out + (p->native_change > 0 ? 1 : 0);
-            int bad_in = 0, bad_out = 0;
-            if (consolidate(coins, n_coins, p, amount_all, n_out, gas_price,
-                           su, skip_sub_fee, &bad_in, &bad_out) != 0) {
-                if (err) { err->k = k; err->n_in = bad_in; err->n_out = bad_out; }
-                rc = NODUS_V2_SPEND_ERR_METER;
-                goto fail;
-            }
-
-            /* a native change not worth a later input becomes fee: drop the
-             * change output, the fee rises by exactly its value (native_in
-             * = outputs + fee stays exact) */
-            if (req->fee_fixed || amount_all || p->native_change == 0)
-                continue;
-            n_out = base_out + tok_out + 1;
-            uint64_t thr = V2S_FEE_FLOOR;
-            if (gas_price != 0) {
-                const int a = p->n_in < (int)NODUS_V2_SPEND_MAX_IN
-                            ? p->n_in : p->n_in - 1;
-                if (marginal_fee(su, gas_price, a, n_out, n_out, &thr) != 0) {
-                    if (err) { err->k = k; err->n_in = a + 1; err->n_out = n_out; }
-                    rc = NODUS_V2_SPEND_ERR_METER;
-                    goto fail;
-                }
-            }
-            if (p->native_change <= thr) {
-                absorbed = p->native_change;
-                p->native_change = 0;
-            }
+            if (rc != NODUS_V2_SPEND_OK) goto fail;
+            if (abs_k) absorbed = abs_k;
         }
 
         if (gas_price == 0) break;          /* rule off: one pass */
@@ -993,6 +1334,12 @@ static int hex_lower_ok(const uint8_t *s, size_t n) {
 
 int nodus_v2_spend_decode(const uint8_t *env, size_t env_len,
                           nodus_v2_spend_decoded_t *out) {
+    return nodus_v2_spend_decode_ex(env, env_len, NULL, out);
+}
+
+int nodus_v2_spend_decode_ex(const uint8_t *env, size_t env_len,
+                             const uint8_t *chain32,
+                             nodus_v2_spend_decoded_t *out) {
     if (!env || !out) return NODUS_V2_SPEND_ERR_ARG;
     memset(out, 0, sizeof(*out));
     dna_env_view_t *v = calloc(1, sizeof(*v));
@@ -1032,10 +1379,12 @@ int nodus_v2_spend_decode(const uint8_t *env, size_t env_len,
         if (amt == 0) goto done;
         out->out_amount[o] = amt;
         memcpy(out->out_token[o], r + 136, 64);
-        uint8_t pre[160];
-        memcpy(pre, r, 128);
-        memcpy(pre + 128, r + 200, 32);
-        if (qgp_sha3_512(pre, sizeof(pre), out->out_id[o]) != 0) {
+        /* Z-22: from generation 7 the id mixes the chain id in (the leg's
+         * own ruleset version decides, an envelope carries no chain id) */
+        if (nodus_v2_out_id(r, r + 200,
+                            nodus_v2_out_id_chain(v->leg[0].ruleset_version,
+                                                  chain32),
+                            out->out_id[o]) != NODUS_V2_SPEND_OK) {
             rc = NODUS_V2_SPEND_ERR_HASH;
             goto done;
         }
@@ -1096,7 +1445,30 @@ typedef struct {
     uint64_t       sum_native_in, sum_token_in;   /* from the request's coins */
     uint64_t       native_change, token_change;   /* 0 = no such output       */
     int            n_recipient_out;               /* 1, or 2 (two-asset)      */
+    const uint8_t *chain32;                       /* Z-22: the decoder's ids  */
+    int            check_fee_coin;                /* generation >= 7: P_fee   */
+    const nodus_v2_coin_t *coins;                 /* the request's coin array */
+    int            n_coins;
 } v2s_rb_t;
+
+/* P_fee over the DECODED inputs: the wire lists them ascending, so the first
+ * input whose coin is native (kind 0) is the fee coin; it must cover the
+ * fee alone. An input that is no coin of the request fails (the equality
+ * check below refuses it as well). */
+static int v2s_fee_coin_ok(const v2s_rb_t *rb,
+                           const nodus_v2_spend_decoded_t *dec) {
+    if (dec->fee == 0) return 1;
+    for (int i = 0; i < dec->n_in; i++) {
+        const nodus_v2_coin_t *c = NULL;
+        for (int k = 0; k < rb->n_coins && !c; k++)
+            if (memcmp(rb->coins[k].nul, dec->in_nul[i], 64) == 0)
+                c = &rb->coins[k];
+        if (!c) return 0;
+        if (c->kind != 0) continue;                  /* a token input: skipped */
+        return c->amount >= dec->fee;
+    }
+    return 0;
+}
 
 /* THE read-back predicate: decode `env` and refuse unless it is exactly what
  * the request asked for. It runs on the UNSIGNED bytes before any signature
@@ -1120,8 +1492,14 @@ typedef struct {
  * @return NODUS_V2_SPEND_OK / _ERR_DECODE (mismatch) / the decoder's code. */
 static int v2s_readback(const v2s_rb_t *rb, const uint8_t *env, size_t len,
                         nodus_v2_spend_decoded_t *dec) {
-    int rc = nodus_v2_spend_decode(env, len, dec);
+    int rc = nodus_v2_spend_decode_ex(env, len, rb->chain32, dec);
     if (rc != NODUS_V2_SPEND_OK) return rc;
+    /* HF-10 §12 (R32): from generation 7 the first native input of the
+     * built envelope must cover its own fee alone (P_fee) — the same
+     * predicate the node's CheckTx and charge apply. Checked on the bytes
+     * that are signed, not on the plan that produced them. */
+    if (rb->check_fee_coin && !v2s_fee_coin_ok(rb, dec))
+        return NODUS_V2_SPEND_ERR_FEE_COIN;
     if (dec->n_in != rb->n_in || dec->n_out != rb->n_out ||
         dec->fee != rb->fee || dec->units != rb->units ||
         dec->expiry_height != rb->expiry_height ||
@@ -1269,6 +1647,8 @@ int nodus_v2_spend_build(const nodus_v2_spend_build_req_t *req,
     }
     call[off++] = (uint8_t)n_out;
     uint8_t out_id[NODUS_V2_SPEND_MAX_OUTS][64];
+    const uint8_t *oid_chain =
+        nodus_v2_out_id_chain(req->rs->core_ruleset_version, req->chain32);
     const uint64_t shard_m = req->shard_m;
     for (int o = 0; o < n_out; o++) {
         /* shard: re-draw the seed until the output id (= the new coin's
@@ -1284,11 +1664,10 @@ int nodus_v2_spend_build(const nodus_v2_spend_build_req_t *req,
             }
             nodus_v2_xfer_out_put(call + off, o_owner[o], o_amt[o], o_tok[o],
                                   seed);
-            /* the output id the chain will derive (rtn_out_ids) */
-            uint8_t pre[160];
-            memcpy(pre, call + off, 128);
-            memcpy(pre + 128, seed, 32);
-            if (qgp_sha3_512(pre, sizeof(pre), out_id[o]) != 0) {
+            /* the output id the chain will derive (rtn_out_ids): from
+             * generation 7 it mixes the chain id in (Z-22) */
+            if (nodus_v2_out_id(call + off, seed, oid_chain, out_id[o]) !=
+                NODUS_V2_SPEND_OK) {
                 rc = NODUS_V2_SPEND_ERR_HASH;
                 goto done;
             }
@@ -1384,6 +1763,11 @@ int nodus_v2_spend_build(const nodus_v2_spend_build_req_t *req,
     rb.native_change   = p->native_change;
     rb.token_change    = is_native ? 0 : p->token_change;
     rb.n_recipient_out = two_asset ? 2 : 1;
+    rb.chain32         = oid_chain;
+    rb.check_fee_coin  = nodus_v2_core_version_is_gen7(
+                             req->rs->core_ruleset_version);
+    rb.coins           = req->coins;
+    rb.n_coins         = p->n_coins;
 
     uint8_t *auths[1] = { auth };
     rc = nodus_v2_env_sign_one_key_checked(&env_in, auths, &lctx, req->chain32,
