@@ -7914,6 +7914,11 @@ static int hyb_digest(sqlite3 *db, uint8_t out[64])
  * then node A, which stops after its COMMIT when `a_stop` is set.
  * @return A's apply rc (CMT_OK / CMT_FAULT), -2 on a setup failure, -3
  * when node B's save or apply failed. */
+/* The step's own setup failures (allocation, last commit, block build, part
+ * set, A's save) return HYB_STEP_SETUP_FAIL, never CMT_FAULT (-2): a caller
+ * that expects CMT_FAULT from A's stopped apply must not mistake a failed
+ * setup for the stop. -3 = node B could not save or apply the block. */
+#define HYB_STEP_SETUP_FAIL (-4)
 static int hyb_pair_step(hyb_t *A, hyb_t *B, int64_t height, int a_stop)
 {
     exec_t        *x = &A->x;
@@ -7921,9 +7926,9 @@ static int hyb_pair_step(hyb_t *A, hyb_t *B, int64_t height, int a_stop)
     uint8_t       *save_scratch = malloc(save_cap);
     cmt_part_set_t ps;
     cmt_commit_t   seen;
-    int            rc = -2;
+    int            rc = HYB_STEP_SETUP_FAIL;
 
-    if (!save_scratch) return -2;
+    if (!save_scratch) return HYB_STEP_SETUP_FAIL;
     if (height > 1 && exec_make_last_commit(x, height - 1, &A->bid) != 0)
         goto done;
     {
@@ -10330,8 +10335,8 @@ static int hyb7_case(int64_t stop_h, int64_t ev_blk, int want,
     g_blk_evidence = &ev->data;
     rc = hyb_pair_step(A, Bn, ev_blk, ev_blk == stop_h);
     g_blk_evidence = NULL;
-    CHECK(rc != -3 && rc != -2, "H1 the evidence block was built and "
-          "node B applied it");
+    CHECK(rc != -3 && rc != HYB_STEP_SETUP_FAIL, "H1 the evidence block "
+          "was built and node B applied it");
     if (ev_blk < stop_h) {
         CHECK(rc == CMT_OK, "H1 the evidence block applies on node A");
         CHECK(hyb_pair_to(A, Bn, ev_blk, stop_h - 1) == 0,
