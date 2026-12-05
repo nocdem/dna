@@ -4523,6 +4523,15 @@ if(NODUS_EVM_ENABLED)
     # compiled DNAC_EPOCH_LENGTH (default 720); the short-epoch run is the
     # whole-build flag -DDNAC_EPOCH_LENGTH=15 (no per-target define).
     register_witness_test(test_v2_slash)
+    # HF-10 WP3, plan row T-3 (the rows test_v2_slash cannot reach): step 1d
+    # inside the REAL epoch boundary of a generation-6 ladder chain with the
+    # generation handed in (generation 7 has no registry entry before WP4 /
+    # WP7): the cut, the snapshot built for the next epoch, the supply
+    # equation, all members slashed -> the boundary fails, and the same
+    # record under the production entry (generation 6) untouched. Epoch
+    # length: the compiled DNAC_EPOCH_LENGTH (720, or the whole-build
+    # -DDNAC_EPOCH_LENGTH=15).
+    register_witness_test(test_v2_slash_chain)
 endif()
 
 # HF-9 WP5, plan row T-10 (docs/plans/approved/2026-11-04-hf9.md §11, §12):

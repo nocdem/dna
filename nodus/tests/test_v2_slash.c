@@ -60,8 +60,10 @@
  *     the same way: its block-start generation is 6).
  *
  * ── FLAGS / ENVIRONMENT ─────────────────────────────────────────────────
- *  register_witness_test (NODUS_WITNESS_INTERNAL_API); built only where
- *  NODUS_EVM_ENABLED (the S21 rung and the tries are EVM-only). The cases
+ *  register_witness_test (NODUS_WITNESS_INTERNAL_API); registered under
+ *  NODUS_EVM_ENABLED beside test_hf10_trie_legs, whose S21 fixture it
+ *  reuses (the trie module the S21 triggers feed is EVM-only; nothing in
+ *  slash.c is). The cases
  *  are written in terms of the COMPILED DNAC_EPOCH_LENGTH: the default build
  *  runs them at E = 720; the short-epoch run is the whole-build flag
  *  -DDNAC_EPOCH_LENGTH=15 (there is no per-target define — the library and
@@ -579,9 +581,11 @@ static int test_record(void) {
         CHECK(rec_one(&fx, 9 * E + 5, mk_mis(1, 1, (int64_t)(9 * E), 0, P, T),
                       &rows) == -2, "B9: the snapshot of the epoch holding "
               "m - 2 is absent: a fault, never a skip");
-        m = mk_mis(1, 5, 1, 0, P, T);                 /* v5: no validators row,
-                                                       * not in any snapshot */
-        CHECK(rec_one(&fx, 100, m, &rows) == -2, "B9: unknown validator");
+        m = mk_mis(1, 5, 1, 0, P, T);                 /* v5 has a validators
+                                                       * row but is in no
+                                                       * snapshot */
+        CHECK(rec_one(&fx, 100, m, &rows) == -2, "B9: a validator that is "
+              "in no snapshot entry cannot be resolved");
         m = mk_mis(1, 2, 1, 0, P, T); m.address_len = 31;
         CHECK(rec_one(&fx, 100, m, &rows) == -2, "B9: address_len != 32");
         m = mk_mis(0, 2, 1, 0, P, T);
