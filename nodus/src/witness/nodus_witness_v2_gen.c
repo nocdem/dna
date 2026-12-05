@@ -496,6 +496,20 @@ static uint64_t gen_reward_pool(const nodus_v2_gen_config_t *cfg) {
     return cfg->reward_pool_initial;
 }
 
+/* The two document versions this build derives: 5, and 6 (HF-10 — the
+ * version-5 document whose genesis-output entries carry unlock_block). */
+static int gen_version_ok(uint32_t v) {
+    return v == NODUS_V2_GEN_CONFIG_VERSION_V5 ||
+           v == NODUS_V2_GEN_CONFIG_VERSION_V6;
+}
+
+/* Width of one genesis-output entry in the document: owner[64] ‖ amount
+ * u64 (72 bytes) under version 5; plus unlock_block u64 (80) under 6. */
+static size_t gen_genout_enc_len(uint32_t config_version) {
+    return (config_version == NODUS_V2_GEN_CONFIG_VERSION_V6)
+               ? (64 + 8 + 8) : (64 + 8);
+}
+
 static int gen_plan_build(const nodus_v2_gen_config_t *cfg, gen_plan_t *p) {
     if (!cfg || !p) return -1;
     memset(p, 0, sizeof(*p));
@@ -510,11 +524,11 @@ static int gen_plan_build(const nodus_v2_gen_config_t *cfg, gen_plan_t *p) {
      * (decision 2026-09-29-general-multisig.md ONAY 2): version 5 — the
      * version-4 layout plus the genesis outputs — and version 4 is
      * refused the same way. */
-    if (cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V5) {
-        QGP_LOG_ERROR(LOG_TAG, "config_version %u is not 5 — the version-5 "
-                      "(cometbft + treasury pools + genesis outputs) genesis "
-                      "document is the only config this build derives; "
-                      "refusing",
+    if (!gen_version_ok(cfg->config_version)) {
+        QGP_LOG_ERROR(LOG_TAG, "config_version %u is not 5 or 6 — the "
+                      "version-5/6 (cometbft + treasury pools + genesis "
+                      "outputs) genesis document is the only config this "
+                      "build derives; refusing",
                       (unsigned)cfg->config_version);
         return -1;
     }
@@ -868,6 +882,27 @@ static int gen_plan_build(const nodus_v2_gen_config_t *cfg, gen_plan_t *p) {
             QGP_LOG_ERROR(LOG_TAG, "genesis output %u: amount %llu outside "
                           "1 .. INT64_MAX", (unsigned)i,
                           (unsigned long long)o->amount);
+            gen_plan_free(p);
+            return -1;
+        }
+        /* HF-10 vesting lock: 0 .. INT64_MAX (the utxo_set INTEGER
+         * column), and only a version-6 document has a place to carry
+         * it — a nonzero lock under version 5 would be silently dropped
+         * by the encoding, so it is refused here instead. */
+        if (o->unlock_block > (uint64_t)INT64_MAX) {
+            QGP_LOG_ERROR(LOG_TAG, "genesis output %u: unlock_block %llu "
+                          "above INT64_MAX", (unsigned)i,
+                          (unsigned long long)o->unlock_block);
+            gen_plan_free(p);
+            return -1;
+        }
+        if (o->unlock_block != 0 &&
+            cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V6) {
+            QGP_LOG_ERROR(LOG_TAG, "genesis output %u: unlock_block %llu "
+                          "needs config_version 6 (version %u has no field "
+                          "for it)", (unsigned)i,
+                          (unsigned long long)o->unlock_block,
+                          (unsigned)cfg->config_version);
             gen_plan_free(p);
             return -1;
         }
@@ -1515,6 +1550,11 @@ int nodus_witness_v2_gen_seed_outputs(
         if (o->amount < 1 || o->amount > (uint64_t)INT64_MAX ||
             add_u64(want_sum, o->amount, &want_sum) != 0)
             return -1;
+        /* Same two lock rules gen_plan_build enforces on the document. */
+        if (o->unlock_block > (uint64_t)INT64_MAX ||
+            (o->unlock_block != 0 &&
+             cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V6))
+            return -1;
         uint8_t nul[64];
         char owner_hex[QGP_FP_HEX_BUFFER];
         if (nodus_witness_v2_gen_output_nullifier(source_commit, i,
@@ -1526,7 +1566,7 @@ int nodus_witness_v2_gen_seed_outputs(
                 "INSERT INTO utxo_set (nullifier, owner, amount, token_id, "
                 "tx_hash, output_index, block_height, created_at, "
                 "unlock_block, domain_id) VALUES "
-                "(?1, ?2, ?3, zeroblob(64), ?1, 0, 0, 0, 0, ?4)",
+                "(?1, ?2, ?3, zeroblob(64), ?1, 0, 0, 0, ?5, ?4)",
                 -1, &st, NULL) != SQLITE_OK) {
             QGP_LOG_ERROR(LOG_TAG, "genesis output insert prepare failed: %s",
                           sqlite3_errmsg(w->db));
@@ -1536,6 +1576,7 @@ int nodus_witness_v2_gen_seed_outputs(
         sqlite3_bind_text(st, 2, owner_hex, 128, SQLITE_TRANSIENT);
         sqlite3_bind_int64(st, 3, (sqlite3_int64)o->amount);
         sqlite3_bind_int64(st, 4, (sqlite3_int64)DNA_DOMAIN_CORE);
+        sqlite3_bind_int64(st, 5, (sqlite3_int64)o->unlock_block);
         int rc = sqlite3_step(st);
         sqlite3_finalize(st);
         if (rc != SQLITE_DONE || sqlite3_changes(w->db) != 1) {
@@ -1702,8 +1743,8 @@ static uint64_t v3_u64(v3rd_t *r) {
  * be written at all, or could be written two ways. */
 static int gen_v3_shape_ok(const nodus_v2_gen_config_t *cfg) {
     if (!cfg) return -1;
-    if (cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V5) {
-        QGP_LOG_ERROR(LOG_TAG, "config_version %u is not the version-5 "
+    if (!gen_version_ok(cfg->config_version)) {
+        QGP_LOG_ERROR(LOG_TAG, "config_version %u is not the version-5/6 "
                       "document's", (unsigned)cfg->config_version);
         return -1;
     }
@@ -1771,7 +1812,8 @@ static int gen_v3_tail_len(const nodus_v2_gen_config_t *cfg, size_t *out) {
     n += 8 + 8 + 8;                          /* the tokenomics fields    */
     n += (size_t)NODUS_V2_GEN_TREASURY_POOLS * (4 + 8); /* W-A treasury  */
     n += 8 + 8;                              /* W-C gas price, TC fee    */
-    n += 4 + (size_t)cfg->n_genesis_outputs * (64 + 8);   /* v5 outputs  */
+    n += 4 + (size_t)cfg->n_genesis_outputs *
+             gen_genout_enc_len(cfg->config_version);  /* v5/v6 outputs */
     *out = n;
     return 0;
 }
@@ -1891,6 +1933,12 @@ static int gen_v3_encode_planned(const nodus_v2_gen_config_t *cfg,
     for (uint32_t i = 0; i < cfg->n_genesis_outputs; i++) {
         memcpy(p, cfg->genesis_outputs[i].owner, 64);            p += 64;
         put_be64(p, cfg->genesis_outputs[i].amount);             p += 8;
+        /* HF-10 (config_version 6): the vesting lock, appended at the end
+         * of the entry. Under version 5 nothing is written, so a
+         * version-5 document keeps its exact bytes. */
+        if (cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V6) {
+            put_be64(p, cfg->genesis_outputs[i].unlock_block);   p += 8;
+        }
     }
 
     if ((size_t)(p - buf) != body_len + tail_len) {  /* the invariant */
@@ -1910,7 +1958,7 @@ static int gen_v3_encode_flags(const nodus_v2_gen_config_t *cfg,
     if (!out || !out_len) return -1;
     *out = NULL;
     *out_len = 0;
-    if (!cfg || cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V5)
+    if (!cfg || !gen_version_ok(cfg->config_version))
         return -1;
     gen_plan_t plan;
     if (gen_plan_build(cfg, &plan) != 0) return -1;
@@ -1988,9 +2036,9 @@ int nodus_witness_v2_gen_v3_decode(const uint8_t *buf, size_t len,
 
     cfg_out->config_version = v3_u32(&r);
     if (r.err) return -1;
-    if (cfg_out->config_version != NODUS_V2_GEN_CONFIG_VERSION_V5) {
+    if (!gen_version_ok(cfg_out->config_version)) {
         QGP_LOG_ERROR(LOG_TAG, "genesis document: config_version %u is not "
-                      "5 — a version-4 (or older) encoding is not a "
+                      "5 or 6 — a version-4 (or older) encoding is not a "
                       "prefix of this document",
                       (unsigned)cfg_out->config_version);
         return -1;
@@ -2227,6 +2275,13 @@ int nodus_witness_v2_gen_v3_decode(const uint8_t *buf, size_t len,
             if (r.err || !ow) { free(allocs); return -1; }
             memcpy(cfg_out->genesis_outputs[i].owner, ow, 64);
             cfg_out->genesis_outputs[i].amount = amt;
+            /* HF-10: the version-6 entry carries its lock (RANGE is
+             * gen_plan_build's); a version-5 entry has none. */
+            if (cfg_out->config_version == NODUS_V2_GEN_CONFIG_VERSION_V6) {
+                uint64_t ub = v3_u64(&r);
+                if (r.err) { free(allocs); return -1; }
+                cfg_out->genesis_outputs[i].unlock_block = ub;
+            }
         }
     }
 
@@ -2346,9 +2401,10 @@ int nodus_witness_v2_gen_v3_fill_comet_rows(nodus_v2_gen_config_t *cfg) {
 
 int nodus_witness_v2_gen_v3_validate(const nodus_v2_gen_config_t *cfg) {
     if (!cfg) return -1;
-    if (cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V5) {
-        QGP_LOG_ERROR(LOG_TAG, "config_version %u is not 5 — this is not a "
-                      "version-5 config", (unsigned)cfg->config_version);
+    if (!gen_version_ok(cfg->config_version)) {
+        QGP_LOG_ERROR(LOG_TAG, "config_version %u is not 5 or 6 — this is "
+                      "not a version-5/6 config",
+                      (unsigned)cfg->config_version);
         return -1;
     }
     /* THE SHARED RULES FIRST, through their one authority. */

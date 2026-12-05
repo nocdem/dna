@@ -1565,12 +1565,166 @@ static int test_wc_fee_keys(void) {
     return 0;
 }
 
+/* ════════════════════════════════════════════════════════════════════
+ * §HF-10 — config_version 6: the optional `unlock_block` on genesis
+ * outputs (plan docs/plans/approved/2026-12-04-hf10.md §10, T-10;
+ * decision docs/plans/decisions/2026-12-04-hf10-blueteam-answers.md
+ * item 9: only direct genesis outputs carry a lock).
+ *
+ * PROVES (parser + the shared builder rules it feeds, no database):
+ *   - a version-6 file with NO unlock_block parses to the same outputs
+ *     as the version-5 reference, every unlock_block 0, and validates;
+ *   - an `unlock_block` on [genesis_output] blocks is carried per block
+ *     in file order (0 .. INT64_MAX inclusive) and validates;
+ *   - REFUSED: unlock_block in a version-5 file (even 0 — the version
+ *     has no field, a silent drop would be a different chain), in an
+ *     [allocation] block, above INT64_MAX, beyond u64, malformed
+ *     (letters, sign, hex prefix, empty), and duplicated.
+ * COMPILE FLAGS: none. ENVIRONMENT: none. LEAVES: its mkdtemp dir,
+ * removed on exit (left only if a CHECK aborts the run).
+ * HOW IT COULD LIE: a needle that is absent makes expect_refusal fail
+ * loudly (never pass); a refusal for the WRONG reason would still pass —
+ * each mutant therefore changes exactly one thing against a version-6
+ * file that parses (the positive case above them proves that baseline).
+ * ══════════════════════════════════════════════════════════════════ */
+
+static int test_vesting_keys(void) {
+    printf("§HF-10 config_version 6: unlock_block on genesis outputs\n");
+
+    cfgbox_t ref5, ref6;
+    CHECK(cfg_make_v3(&ref5) == 0 && cfg_make_v3(&ref6) == 0, "references");
+    OK();
+    ref6.cfg->config_version = NODUS_V2_GEN_CONFIG_VERSION_V6;
+    char dir[128];
+    CHECK(mkdir_tmp(dir, "vesting") == 0, "tmpdir");
+    OK();
+    char *t5 = golden_text(ref5.cfg);
+    char *t6 = golden_text(ref6.cfg);
+    CHECK(t5 && t6, "serialise");
+    OK();
+
+    char path[256];
+    snprintf(path, sizeof(path), "%s/vesting.conf", dir);
+
+    /* the two [genesis_output] blocks of the golden text, by their
+     * amount line (each is unique in the file) */
+    char amt0[64], amt1[64], amt0u[96], amt1u[96], ub[64];
+    snprintf(amt0, sizeof(amt0), "amount = %llu\n",
+             (unsigned long long)GENOUT_RAW(0));
+    snprintf(amt1, sizeof(amt1), "amount = %llu\n",
+             (unsigned long long)GENOUT_RAW(1));
+
+    /* (1) version 6, no unlock_block anywhere */
+    CHECK(write_text(path, t6) == 0, "write");
+    nodus_v2_gen_config_t *got = NULL;
+    CHECK(nodus_v2_gen_config_parse_file(path, &got) == 0 && got,
+          "a version-6 file without unlock_block parses");
+    OK();
+    CHECK(got->config_version == NODUS_V2_GEN_CONFIG_VERSION_V6 &&
+          got->n_genesis_outputs == GENOUT_N, "version 6, two outputs");
+    for (uint32_t g = 0; g < GENOUT_N; g++)
+        CHECK(got->genesis_outputs[g].unlock_block == 0 &&
+              got->genesis_outputs[g].amount == GENOUT_RAW(g) &&
+              memcmp(got->genesis_outputs[g].owner,
+                     ref5.cfg->genesis_outputs[g].owner, 64) == 0,
+              "default 0; the same outputs as the version-5 reference");
+    CHECK(nodus_witness_v2_gen_v3_validate(got) == 0,
+          "the version-6 config is derivable");
+    nodus_v2_gen_config_free(got);
+    got = NULL;
+    OK();
+
+    /* (2) per-block locks, file order, the bound itself */
+    snprintf(ub, sizeof(ub), "%s", "unlock_block = 3153600\n");
+    snprintf(amt0u, sizeof(amt0u), "%s%s", amt0, ub);
+    snprintf(amt1u, sizeof(amt1u), "%sunlock_block = 9223372036854775807\n",
+             amt1);
+    {
+        char *m = replace_first(t6, amt0, amt0u);
+        char *m2 = m ? replace_first(m, amt1, amt1u) : NULL;
+        CHECK(m && m2, "needles present");
+        OK();
+        CHECK(write_text(path, m2) == 0, "write");
+        CHECK(nodus_v2_gen_config_parse_file(path, &got) == 0 && got,
+              "unlock_block on both outputs parses");
+        OK();
+        CHECK(got->genesis_outputs[0].unlock_block == 3153600ULL &&
+              got->genesis_outputs[1].unlock_block ==
+                  (uint64_t)INT64_MAX, "each block keeps its own lock");
+        CHECK(nodus_witness_v2_gen_v3_validate(got) == 0,
+              "locked outputs are derivable");
+        nodus_v2_gen_config_free(got);
+        got = NULL;
+        free(m2); free(m);
+    }
+
+    /* (3) refusals — each against the version-6 text */
+    static const struct { const char *val, *what; } bad[] = {
+        { "9223372036854775808", "unlock_block INT64_MAX + 1 REFUSES" },
+        { "18446744073709551616", "unlock_block beyond u64 REFUSES" },
+        { "abc",   "a non-numeric unlock_block REFUSES" },
+        { "-1",    "a signed unlock_block REFUSES" },
+        { "0x10",  "a hex-prefixed unlock_block REFUSES" },
+        { "12x",   "a trailing byte after the digits REFUSES" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char repl[160];
+        snprintf(repl, sizeof(repl), "%sunlock_block = %s\n", amt1,
+                 bad[i].val);
+        expect_refusal(dir, t6, amt1, repl, bad[i].what);
+    }
+    {
+        char repl[160];
+        snprintf(repl, sizeof(repl), "%sunlock_block = 5\nunlock_block = 5\n",
+                 amt1);
+        expect_refusal(dir, t6, amt1, repl,
+                       "a duplicate unlock_block REFUSES");
+        snprintf(repl, sizeof(repl), "%sunlock_block = \n", amt1);
+        expect_refusal(dir, t6, amt1, repl,
+                       "an empty unlock_block REFUSES");
+    }
+    /* version 5 has no field for it — even 0 is refused, not dropped */
+    {
+        char repl[160];
+        snprintf(repl, sizeof(repl), "%sunlock_block = 0\n", amt1);
+        expect_refusal(dir, t5, amt1, repl,
+                       "unlock_block in a version-5 file REFUSES");
+        snprintf(repl, sizeof(repl), "%sunlock_block = 100\n", amt1);
+        expect_refusal(dir, t5, amt1, repl,
+                       "a nonzero unlock_block in a version-5 file "
+                       "REFUSES");
+    }
+    /* claimable allocations cannot be locked (decision item 9) */
+    {
+        char aline[64], repl[160];
+        snprintf(aline, sizeof(aline), "amount = %llu\n",
+                 (unsigned long long)ref6.cfg->allocs[0].amount);
+        snprintf(repl, sizeof(repl), "%sunlock_block = 5\n", aline);
+        expect_refusal(dir, t6, aline, repl,
+                       "unlock_block in an [allocation] block REFUSES "
+                       "even under version 6");
+    }
+    /* version 7 is no schema of this build */
+    expect_refusal(dir, t6, "config_version = 6\n", "config_version = 7\n",
+                   "config_version 7 REFUSES");
+
+    free(t6);
+    free(t5);
+    cfg_free(&ref6);
+    cfg_free(&ref5);
+    rmrf(dir);
+    OK();
+    printf("  ok: version 6 carries the lock on genesis outputs only\n");
+    return 0;
+}
+
 /* ════════════════════════════════════════════════════════════════════ */
 
 int main(void) {
     printf("=== test_v2_gen_config — the V2 genesis config text form ===\n");
     if (test_golden_roundtrip()) goto fail;
     if (test_wc_fee_keys()) goto fail;
+    if (test_vesting_keys()) goto fail;
     if (test_determinism_twin()) goto fail;
     if (test_refusals()) goto fail;
     if (test_payout_fp_derivation()) goto fail;

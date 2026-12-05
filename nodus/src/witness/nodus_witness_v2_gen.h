@@ -220,6 +220,17 @@ extern "C" {
  *  exactly as W-A retired 3. `_v3_defaults` writes 5. */
 #define NODUS_V2_GEN_CONFIG_VERSION_V5   5u
 
+/** HF-10 vesting lock mechanism (plan 2026-12-04-hf10.md §10; operator
+ *  decision "b evet", docs/plans/decisions/2026-12-04-hf10-blueteam-
+ *  answers.md item 9): the version-5 document whose GENESIS OUTPUT entries
+ *  each carry an `unlock_block` u64 appended after `amount`
+ *  (owner[64] | amount u64BE | unlock_block u64BE, 80 bytes instead of 72).
+ *  Nothing else changes: the allocations (claimable) cannot be locked, and
+ *  a version-5 document keeps its exact bytes. The document starts with
+ *  config_version, so a decoder knows the entry width before it reads one.
+ *  `_v3_defaults` still writes 5 — version 6 is chosen by the config. */
+#define NODUS_V2_GEN_CONFIG_VERSION_V6   6u
+
 /** Upper bound on genesis outputs (a release bound of this builder, not a
  *  protocol value): the Foundation's pools need a handful; refuse rather
  *  than carry an unbounded list inside a ~255 KB config struct. */
@@ -253,6 +264,14 @@ extern "C" {
 typedef struct {
     uint8_t  owner[64];
     uint64_t amount;
+    /** HF-10 (config_version 6 only): the first height at which the coin
+     *  is NOT locked is unlock_block + 1 (the existing executor rule
+     *  refuses a coin with unlock_block >= height). 0 = never locked.
+     *  Range 0 .. INT64_MAX (an INTEGER column). MUST be 0 under
+     *  config_version 5, whose encoding has no place for it (refused by
+     *  gen_plan_build, never silently dropped). Not part of the coin's
+     *  identity (index-based). */
+    uint64_t unlock_block;
 } nodus_v2_gen_output_t;
 
 /** RETIRED (W-A): the version-3 value. NO path of this build accepts
@@ -453,7 +472,7 @@ typedef struct {
  * nodus_witness_t does, and it does so sooner than before.
  */
 typedef struct {
-    uint32_t config_version;     /* NODUS_V2_GEN_CONFIG_VERSION_V5      */
+    uint32_t config_version;     /* NODUS_V2_GEN_CONFIG_VERSION_V5 or V6 */
     uint64_t total_supply_raw;   /* == Σ allocations + Σ self_stake
                                   * + reward_pool_initial + Σ treasury
                                   * (Rule P.2, tokenomics-v3 P2 + W-A)  */
@@ -841,8 +860,9 @@ int nodus_witness_v2_gen_v3_encode(const nodus_v2_gen_config_t *cfg,
  * The STRICT inverse of the encoder: exact length, every count and
  * length bound checked, no trailing byte, every treasury pool_id equal
  * to its index + 1, the genesis-output count within its bound, and a
- * version field that must read 5 — a version-4 (or older) encoding is
- * REFUSED here rather than read as a prefix.
+ * version field that must read 5 or 6 (6: each genesis-output entry is
+ * 80 bytes, owner | amount | unlock_block; 5: 72 bytes) — a version-4 (or
+ * older) encoding is REFUSED here rather than read as a prefix.
  *
  * @param buf/len     the encoded document.
  * @param cfg_out     caller-allocated (~240 KB — calloc it, never a

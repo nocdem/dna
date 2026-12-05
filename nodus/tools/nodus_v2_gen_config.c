@@ -158,6 +158,9 @@ enum {
     /* NV2GC_SCOPE_GENOUT (general multisig) */
     NV2GC_K_GO_OWNER       = 1u << 0,
     NV2GC_K_GO_AMOUNT      = 1u << 1,
+    /* HF-10 (config_version 6 only), OPTIONAL: the vesting lock. Absent
+     * is 0 (never locked). Not in NV2GC_GENOUT_REQUIRED. */
+    NV2GC_K_GO_UNLOCK      = 1u << 2,
     NV2GC_GENOUT_REQUIRED  = NV2GC_K_GO_OWNER | NV2GC_K_GO_AMOUNT
 };
 
@@ -671,10 +674,12 @@ static int nv2gc_assign_top(nv2gc_state_t *st, const char *key,
          * RETIRED as well (no genesis outputs); 5 is the only schema this
          * build derives. */
         if (nv2gc_u64(val, &v) != 0 ||
-            v != (uint64_t)NODUS_V2_GEN_CONFIG_VERSION_V5) {
+            (v != (uint64_t)NODUS_V2_GEN_CONFIG_VERSION_V5 &&
+             v != (uint64_t)NODUS_V2_GEN_CONFIG_VERSION_V6)) {
             nv2gc_bad_value(lineno, key,
-                "expected 5 (the cometbft genesis document with the nine "
-                "[treasury] pools and the [genesis_output] blocks). Version "
+                "expected 5 or 6 (the cometbft genesis document with the "
+                "nine [treasury] pools and the [genesis_output] blocks; 6 "
+                "adds the optional per-output `unlock_block`). Version "
                 "4 (no genesis outputs), 3 (no treasury) and 2 (the pure-V2 "
                 "chain) are not schemas this build derives.");
             return -1;
@@ -901,6 +906,29 @@ static int nv2gc_assign_genout(nv2gc_state_t *st, const char *key,
                 "expected a base-10 unsigned 64-bit integer (raw units).");
             return -1;
         }
+        return 0;
+    }
+    if (strcmp(key, "unlock_block") == 0) {
+        /* HF-10 vesting lock. The top-level section (config_version
+         * included) is complete before the first block header, so the
+         * version is known here. */
+        if (st->cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V6) {
+            nv2gc_bad_value(lineno, key,
+                "`unlock_block` exists only under config_version = 6; a "
+                "version-5 document has no field for it and would drop it "
+                "silently.");
+            return -1;
+        }
+        if (nv2gc_mark(st, NV2GC_K_GO_UNLOCK, key, lineno) != 0) return -1;
+        uint64_t ub = 0;
+        if (nv2gc_u64(val, &ub) != 0 || ub > (uint64_t)INT64_MAX) {
+            nv2gc_bad_value(lineno, key,
+                "expected a base-10 unsigned integer 0 .. 9223372036854775807 "
+                "(the block height up to which the coin is locked; it is "
+                "spendable from unlock_block + 1).");
+            return -1;
+        }
+        o->unlock_block = ub;
         return 0;
     }
     return 1;                                /* not a genesis-output key */
@@ -1196,7 +1224,8 @@ int nodus_v2_gen_config_parse_file(const char *path,
      * explicit statement of which document this block completes. (The
      * "version-2 file carrying a version-3 key" refusal that stood before
      * this block is gone with version 2, tokenomics-v3 P4.) */
-    if (st.cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V5) {
+    if (st.cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V5 ||
+        st.cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V6) {
         if ((st.top_seen & NV2GC_V3_REQUIRED) != NV2GC_V3_REQUIRED) {
             fprintf(stderr,
                     "genesis config: a version-3 document must name BOTH "
@@ -1267,7 +1296,8 @@ int nodus_v2_gen_config_parse_file(const char *path,
          * that is not the default's (index + 1). The two are ASSERTED
          * equal to the builder's instead of overwritten, so a file can
          * never be silently "corrected" into a different chain. */
-        if (st.cfg->config_version != dflt->config_version) {
+        if (st.cfg->config_version != dflt->config_version &&
+            st.cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V6) {
             fprintf(stderr, "genesis config: internal — config_version %u "
                     "is not the builder's %u.\n",
                     (unsigned)st.cfg->config_version,
