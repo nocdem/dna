@@ -33,14 +33,16 @@
 #   BlockID, which is no evidence. The evidence submission method
 #   (nodus_witness_handlers.c:6237) takes a light-client-attack body only.
 #   MISSING COVERAGE, printed in the [PASS] text and never a pass: the
-#   nodus-light attack clause. A light-client-attack body names EVERY signer
-#   of the conflicting commit as byzantine (cmt_evpool.c byzantine_list,
-#   :177-200) and a commit that verifies against the common-height set needs
-#   more than 1/3 of its power, so staging it on this harness cuts and
-#   retires at least 3 of the 7 validators; it cannot share a cluster with
-#   the steps after it and needs its own scenario and tool (a header and
-#   commit built from the node databases and signed with the harness keys,
-#   submitted through dnac_light_evidence). It is not built in this package.
+#   nodus-light attack clause — NOT ATTEMPTED in this package. It needs a new
+#   test tool: a conflicting header and commit built from the node databases
+#   (the common-height header, commit and validator set the pool loads,
+#   cmt_evpool.c load_parts) and signed with the harness keys, submitted
+#   through dnac_light_evidence. Its verified body names every commit signer
+#   as byzantine (cmt_evpool.c byzantine_list, :177-200) and a lunatic-form
+#   commit must verify against the common-height set at the light trust
+#   level (cmt_evpool.c:312-317; CMT_LIGHT_DEFAULT_TRUST_LEVEL = 1/3,
+#   cmt_light_verifier.h:220-221), i.e. at least 3 of the 7 validators would
+#   be slashed: it would have to be the last step or its own scenario.
 #
 # Governing records: the approved plan (§4.1-§4.4 the vote, the edge and the
 # boundary table, §5.5 the evidence parameters N = 83 E - 1 and D = 1 ns,
@@ -1022,7 +1024,7 @@ if [ "$FI_BUILD" = 1 ]; then
     NODUS_FAULT_DOUBLE_SIGN_HEIGHT="$H_DS" stagef_spawn_node "$OFFENDER" \
         || die "node$OFFENDER did not come back with the fault environment (the [FAIL] line above names the process)"
     off_pid="${STAGEF_NODE_PIDS%% *}"
-    tr '\0' '\n' < "/proc/$off_pid/environ" | grep -qx "NODUS_FAULT_DOUBLE_SIGN_HEIGHT=$H_DS" \
+    grep -qzxF "NODUS_FAULT_DOUBLE_SIGN_HEIGHT=$H_DS" "/proc/$off_pid/environ" \
         || die "node$OFFENDER's process $off_pid does not carry NODUS_FAULT_DOUBLE_SIGN_HEIGHT=$H_DS in its environment"
     for lg in "$(stagef_node_dir "$OFFENDER")/nodus.log" "$(node_log "$OFFENDER")"; do
         if grep -q 'REFUSING START' "$lg"; then tail -20 "$lg" >&2; die "node$OFFENDER logged REFUSING START ($lg)"; fi
@@ -1200,5 +1202,5 @@ else
     echo "       (v2_evidence_committed count > 0); a v2_slash_record row; the cut at X = the first boundary above the carrying block and 7/7 roots at"
     echo "       X, X+E, X+2E; the offender absent from the next set. Build with -DQGP_FAULT_INJECT=ON -DCMAKE_BUILD_TYPE=Debug to run them."
 fi
-echo "       MISSING COVERAGE (plan T-11, every build): the nodus-light attack scenario — it names every signer of the conflicting commit as byzantine"
-echo "       (more than 1/3 of the set, at least 3 of 7), so it cannot share this cluster with the steps above; it needs its own scenario and tool (header)."
+echo "       MISSING COVERAGE (plan T-11, every build): the nodus-light attack scenario — NOT ATTEMPTED: it needs a new tool building the conflicting"
+echo "       header and commit from the node databases and the harness keys, and would slash at least 3 of 7 validators (header of this file)."

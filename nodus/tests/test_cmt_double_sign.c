@@ -127,14 +127,27 @@ static void ds_release(tc_t *tc)
     g_tc_checks++;                                                        \
 } while (0)
 
-/** Run height 1 round 0 to the point where this node has voted. */
+/** Run height 1 round 0 until the node's own prevote is in the vote set and
+ *  the machine has entered the precommit step — and STOP there. A full
+ *  drain would commit height 1 (one validator is its own +2/3, see
+ *  test_cmt_cs.c s_full_round1) and reset `rs.votes` for height 2, where
+ *  `tc_own_vote` finds nothing. */
 static int ds_run_height1(tc_t *tc)
 {
     if (cmt_cs_enter_new_round(tc->cs, 1, 0) != CMT_OK) {
         fprintf(stderr, "ds_run_height1: enter_new_round failed\n");
         return 1;
     }
-    return tc_drain(tc);
+    if (tc_step_until_step(tc, CMT_ROUND_STEP_PRECOMMIT) != 0) {
+        return 1;
+    }
+    if (tc->cs->rs.height != 1 || tc->cs->rs.step != CMT_ROUND_STEP_PRECOMMIT) {
+        fprintf(stderr, "ds_run_height1: stopped at height %lld step %d, "
+                "expected height 1 at the precommit step\n",
+                (long long)tc->cs->rs.height, (int)tc->cs->rs.step);
+        return 1;
+    }
+    return 0;
 }
 
 /** env value at which the hook must stay silent. */
