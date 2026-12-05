@@ -1453,6 +1453,11 @@ done:
  * state/execution.go:451-455) and must already have been built by
  * `exec_make_last_commit` for any height above it.
  */
+/* HF-10 WP9 (T-13): the evidence list of the NEXT block exec_make_block
+ * builds; NULL (every other case) = an empty list, exactly as before. Set
+ * and cleared by hyb7_pair_step only. */
+static const cmt_evidence_data_t *g_blk_evidence = NULL;
+
 static int exec_make_block(exec_t *x, int64_t height, size_t n)
 {
     cmt_data_t data;
@@ -1469,7 +1474,7 @@ static int exec_make_block(exec_t *x, int64_t height, size_t n)
     }
     memset(x->blk, 0, sizeof(*x->blk));
     return cmt_state_make_block(x->state, height, &data, &x->last_commit,
-                                NULL,
+                                g_blk_evidence,
                                 x->state->validators.proposer.address,
                                 x->state->validators.proposer.address_len,
                                 x->bscratch, x->blk)
@@ -10060,6 +10065,443 @@ static int t_hybrid_storage_writers_probe(void)
     free(H);
     return 0;
 }
+
+/* ══ HF-10 WP9 — T-13: recovery after commit, before the consensus-state
+ *    save, on the HYBRID generation-7 chain (plan §15 T-13) ═════════════
+ *
+ * WHAT IT PROVES. The HF-9 T-15 shape (hyb_case: stop with
+ * test_fail_after_commit, S1 the stop is at the intended height with the
+ * COMMIT run and the saved State one behind, S2 the twin applied the same
+ * block, S3 the handshake replays exactly one block and the ledger digest
+ * is unchanged, S4 every leg root equals its incremental and its full
+ * rebuild, S5 the next block applies on both nodes with identical tables
+ * and global root) on a chain that climbs to generation 7 (param 26 planted
+ * at A7 = HYB_A_GEN6 + 3, schema S21), with a REAL signed duplicate-vote
+ * evidence (two ML-DSA-87 prevotes of one genesis validator at height
+ * HYB7_INF_H, different BlockIDs, built by cmt_new_duplicate_vote_evidence)
+ * in the block list:
+ *   (i)   the stop is the EDGE block A7-1 and it carries the evidence: the
+ *         block is judged by the generation at its START (6), phase 6d'
+ *         writes NOTHING — no v2_slash_record row, no v2_evidence_committed
+ *         row — before the stop, on the twin, and after the replay (plan
+ *         §4.2 boundary row, T-3 / T-13);
+ *   (ii)  the stop is the first generation-7 block that carries it (A7+1,
+ *         phase 6d'): one slash record (kind 1, status 1) and one committed
+ *         evidence row (the item's hash, its own height) exist before the
+ *         replay and are byte-identical after it and on the twin; the
+ *         replayed node REFUSES the same evidence offered again
+ *         (the pool's check_evidence, committed -> REJECT), and a control
+ *         item (another validator, never committed) is ACCEPTED by the
+ *         same call, so the refusal is the committed row and not a
+ *         malformed item;
+ *   (iii) the stop is the first CUT boundary X (the first boundary above
+ *         the carrying block): the record is status 2 (cut) before the
+ *         replay, identical after it and on the twin.
+ * FLAGS / ENV: NODUS_EVM_ENABLED only (the same as every hybrid case). Not
+ * the QGP_FAULT_INJECT gate: test_fail_after_commit is a plain member of
+ * nodus_cmt_blockexec_t (nodus_witness_cmt_host.h:642), as the HF-9 rows
+ * use it. Block counts: A7+1 = 18 blocks per node and per case at every
+ * epoch length; case (iii) runs X = hyb_boundary_above(A7) blocks per node
+ * (30 at E = 15, 720 at production — the run time is main's to measure).
+ * LEAVES: /tmp/test_cmt_app_hyb_XXXXXX per node and case (removed).
+ * CAN FALSELY PASS: the digest hashes the listed tables plus the two HF-10
+ * tables compared below, not the whole database; the item is NOT run
+ * through the ValidateBlock / evidence verification path before it is
+ * applied (apply_verified_block is, by its name, past that), so what (i)
+ * proves is the 6d' generation gate, not the A-1 intake; the proposer
+ * filter ("not re-proposed by the replayed node", plan T-13) is the
+ * evidence pool's pending listing and is NOT driven here (test_cmt_evpool,
+ * WP2). The cut's money effect (coin cut, supply equation) is test_v2_slash
+ * / test_v2_slash_chain's; here only the rows and the tables the digest
+ * names are compared. */
+#define HYB7_A      (HYB_A_GEN6 + 3u)     /* param 26's effective block; A-1 = 16 */
+#define HYB7_INF_H  10                    /* the infraction height               */
+#define HYB7_KEY    2                     /* the offender: genesis key 2         */
+#define HYB7_KEY2   3                     /* the control item's validator        */
+
+typedef struct {
+    cmt_pb_evidence_t   item;
+    cmt_evidence_data_t data;
+    uint8_t             hash[CMT_TMHASH_SIZE];
+} hyb7_ev_t;
+
+/* a real, signed DuplicateVoteEvidence of g_ks[key] at HYB7_INF_H */
+static int hyb7_make_dve(hyb_t *h, int key, hyb7_ev_t *ev)
+{
+    cmt_validator_set_t     vals;
+    cmt_validator_t        *storage = calloc(CMT_VALSET_MAX, sizeof(*storage));
+    cmt_vote_t             *v[2] = { calloc(1, sizeof(cmt_vote_t)),
+                                     calloc(1, sizeof(cmt_vote_t)) };
+    nodus_cmt_block_meta_t *meta = calloc(1, sizeof(*meta));
+    bool                    found = false;
+    int                     idx = -1, rc = -1;
+
+    memset(ev, 0, sizeof(*ev));
+    if (!storage || !v[0] || !v[1] || !meta) goto done;
+    if (cmt_validator_set_init(&vals, storage, CMT_VALSET_MAX) != CMT_OK ||
+        nodus_cmt_ss_load_validators(h->x.store, HYB7_INF_H, &vals) != CMT_OK)
+        goto done;
+    for (size_t i = 0; i < vals.validators_len; i++)
+        if (memcmp(g_ks[key].voter, vals.validators[i].address, 32) == 0)
+            idx = (int)i;
+    if (idx < 0) goto done;
+    if (nodus_cmt_bs_load_block_meta(h->x.store, HYB7_INF_H, meta, &found)
+        != CMT_OK || !found)
+        goto done;
+    for (int t = 0; t < 2; t++) {
+        bool recoverable = false;
+
+        memcpy(v[t]->validator_address, g_ks[key].voter, 32);
+        v[t]->validator_address_len = 32;
+        v[t]->validator_index = (int32_t)idx;
+        v[t]->height = HYB7_INF_H;
+        v[t]->round = 0;
+        v[t]->type = (int32_t)CMT_PB_MSG_TYPE_PREVOTE;
+        v[t]->timestamp = meta->header.time;
+        memset(v[t]->block_id.hash, 0xA0 + t, CMT_TMHASH_SIZE);
+        v[t]->block_id.hash_len = CMT_TMHASH_SIZE;
+        v[t]->block_id.part_set_header.total = 1;
+        memset(v[t]->block_id.part_set_header.hash, 0xB0 + t,
+               CMT_TMHASH_SIZE);
+        v[t]->block_id.part_set_header.hash_len = CMT_TMHASH_SIZE;
+        if (cmt_sign_and_check_vote(v[t], app_sign_vote, (void *)&g_ks[key],
+                                    h->x.chain_id, 32, false, &recoverable)
+            != CMT_OK)
+            goto done;
+    }
+    if (cmt_new_duplicate_vote_evidence(v[0], v[1], meta->header.time, &vals,
+                                        &ev->item.duplicate_vote_evidence)
+        != CMT_OK)
+        goto done;
+    ev->item.has_duplicate_vote_evidence = true;
+    if (cmt_dve_hash(&ev->item.duplicate_vote_evidence, ev->hash) != CMT_OK)
+        goto done;
+    ev->data.evidence = &ev->item;
+    ev->data.evidence_cap = 1;
+    ev->data.evidence_len = 1;
+    rc = 0;
+done:
+    free(storage); free(v[0]); free(v[1]); free(meta);
+    return rc;
+}
+
+/* the generation-7 hybrid chain: hyb_open's ladder (unfunded) plus the
+ * param-26 row at HYB7_A, then the S21 migration after the genesis (the
+ * order a live node follows: binary first, schema climbed at open) */
+static int hyb7_open(hyb_t *h)
+{
+    v2x_cfgbox_t hb;
+    uint8_t      file16[16];
+
+    memset(h, 0, sizeof(*h));
+    memset(&hb, 0, sizeof(hb));
+    snprintf(h->g.dir, sizeof(h->g.dir), "/tmp/test_cmt_app_hyb_XXXXXX");
+    CHECK(mkdtemp(h->g.dir) != NULL, "hyb7: a temp directory");
+    g_v2x_cfg_hook = hyb_cfg_hook;
+    CHECK(v2x_cfg_make(&hb, 0) == 0, "hyb7: the config builds");
+    h->g.box.cfg    = hb.cfg;
+    h->g.box.allocs = hb.allocs;
+    h->g.w   = calloc(1, sizeof(*h->g.w));
+    h->g.srv = calloc(1, sizeof(*h->g.srv));
+    CHECK(h->g.w && h->g.srv, "hyb7: heap");
+    snprintf(h->g.w->data_path, sizeof(h->g.w->data_path), "%s", h->g.dir);
+    memset(file16, 0x5A, sizeof(file16));
+    CHECK(v2x_seed_prepare(h->g.w, file16, 0) == 0, "hyb7: seed_prepare");
+    CHECK(hyb_cc_row(h->g.w, DNAC_CFG_HF2_ACTIVE, DNAC_CFG_HF2_ACTIVE_ON, 1,
+                     11) == 0 &&
+          hyb_cc_row(h->g.w, DNAC_CFG_RULESET_GEN2,
+                     (uint64_t)DNAC_CFG_RULESET_GEN2_D2, 3, 12) == 0 &&
+          hyb_cc_row(h->g.w, DNAC_CFG_EVM_ACTIVE,
+                     (uint64_t)DNAC_CFG_EVM_ACTIVE_D, 5, 14) == 0 &&
+          hyb_cc_row(h->g.w, DNAC_CFG_RULESET_GEN_ROLES,
+                     (uint64_t)DNAC_CFG_RULESET_GEN_ROLES_D, 8, 13) == 0 &&
+          hyb_cc_row(h->g.w, DNAC_CFG_RULESET_GEN_ROOTS,
+                     (uint64_t)DNAC_CFG_RULESET_GEN_ROOTS_D, 11, 15) == 0 &&
+          hyb_cc_row(h->g.w, DNAC_CFG_RULESET_GEN_TRIE,
+                     (uint64_t)DNAC_CFG_RULESET_GEN_TRIE_D, HYB_A_GEN6,
+                     16) == 0 &&
+          hyb_cc_row(h->g.w, DNAC_CFG_RULESET_GEN_SLASH,
+                     (uint64_t)DNAC_CFG_RULESET_GEN_SLASH_D, HYB7_A, 17)
+              == 0,
+          "hyb7: the ladder rows before the genesis, param 26 at HYB7_A");
+    CHECK(v2x_seed_genesis(h->g.w, file16, 0, NULL, 0, h->g.chain32) == 0,
+          "hyb7: the seeded genesis");
+    g_v2x_cfg_hook = NULL;
+    {
+        uint32_t ver = 0;
+
+        CHECK(nodus_witness_db_migrate_v2s21(h->g.w) == 0 &&
+              nodus_witness_db_schema_version(h->g.w, &ver) == 0 &&
+              ver == NODUS_V2_SCHEMA_VERSION_S21, "hyb7: schema S21");
+    }
+    h->g.w->cached_committee_epoch_start = UINT64_MAX;
+    h->g.w->v2_ingress_armed = true;
+    memcpy(h->g.w->v2_chain32, h->g.chain32, 32);
+    memcpy(h->g.srv->identity.pk.bytes, g_ks[0].pk, NODUS_PK_BYTES);
+    memcpy(h->g.srv->identity.sk.bytes, g_ks[0].sk, QGP_DSA87_SECRETKEYBYTES);
+    memcpy(h->g.srv->identity.node_id.bytes, g_ks[0].voter, 32);
+    nodus_server_witness_host(h->g.srv, &h->g.host);
+    h->g.w->host = &h->g.host;
+    memcpy(h->g.w->my_id, g_ks[0].voter, 32);
+    CHECK(exec_init(&h->x, &h->g) == 0, "hyb7: exec_init");
+    h->x.vote_ts_step_ns = 1;   /* strictly increasing block times */
+    return 0;
+}
+
+/* one text of the two HF-10 rooted tables (slash records, committed
+ * evidence rows) — compared byte for byte between the replayed node and the
+ * twin; '-' for an empty table */
+static int hyb7_rows(sqlite3 *db, char *out, size_t cap)
+{
+    sqlite3_stmt *st = NULL;
+    int           rc;
+
+    if (sqlite3_prepare_v2(db,
+            "SELECT COALESCE((SELECT group_concat(lower(hex(validator_id)) "
+            "|| ':' || kind || ':' || infraction_height || ':' || "
+            "evidence_block || ':' || cut_boundary || ':' || q || ':' || "
+            "status || ':' || cut_source || ':' || cut_amount, ',') FROM "
+            "(SELECT * FROM v2_slash_record ORDER BY validator_id)), '-') "
+            "|| '#' || COALESCE((SELECT group_concat(lower(hex(hash)) || "
+            "':' || height, ',') FROM (SELECT * FROM v2_evidence_committed "
+            "ORDER BY hash)), '-')", -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) {
+        snprintf(out, cap, "%s", (const char *)sqlite3_column_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_ROW ? 0 : -1;
+}
+
+/* legs 11 (slash records) and 12 (committed evidence): the stored roots are
+ * the empty-leg root SHA3-512(0x80) (plan §4.1 substitution 4) */
+static int hyb7_legs_empty_ok(nodus_witness_t *w)
+{
+    static const uint8_t marker = 0x80;
+    uint8_t              empty[64], root[64];
+
+    if (qgp_sha3_512(&marker, 1, empty) != 0) return -1;
+    for (int leg = 11; leg <= 12; leg++)
+        if (nodus_witness_v2_trie_leg_root(w, leg, root) != 0 ||
+            memcmp(root, empty, 64) != 0)
+            return -1;
+    return 0;
+}
+
+static int hyb7_active(void *c, bool *a)
+{
+    (void)c;
+    *a = true;
+    return CMT_OK;
+}
+
+/* stop_h: the block the apply stops after COMMIT; ev_blk: the block that
+ * carries the evidence (<= stop_h); want: 0 no record / row expected, 1 a
+ * recorded row (status 1), 2 a cut row (status 2) */
+static int hyb7_case(int64_t stop_h, int64_t ev_blk, int want,
+                     const char *what)
+{
+    hyb_t     *A = calloc(1, sizeof(*A)), *Bn = calloc(1, sizeof(*Bn));
+    hyb7_ev_t *ev = calloc(1, sizeof(*ev)), *ctl = calloc(1, sizeof(*ctl));
+    uint8_t    d1a[64], d1b[64], d2a[64], d3a[64], d3b[64], ra[64], rb[64];
+    char      *rows_a = calloc(1, 1u << 16), *rows_b = calloc(1, 1u << 16);
+    char      *rows_a1 = calloc(1, 1u << 16);
+    int        nb = -1, rc;
+
+    CHECK(A && Bn && ev && ctl && rows_a && rows_b && rows_a1, "alloc");
+    CHECK(ev_blk >= (int64_t)(HYB_A_GEN6 + 1) && ev_blk <= stop_h &&
+          stop_h > HYB7_INF_H,
+          "the evidence block lies in [10 < ..., stop], after the ladder");
+    CHECK(hyb7_open(A) == 0, "H0 node A (stops) opens");
+    CHECK(hyb7_open(Bn) == 0, "H0 node B (never stops) opens");
+    CHECK(hyb_pair_to(A, Bn, 0, ev_blk - 1) == 0,
+          "H0 both nodes reach the block before the evidence block, same "
+          "blocks");
+    CHECK(hyb7_make_dve(A, HYB7_KEY, ev) == 0,
+          "H0 a real signed duplicate-vote evidence of genesis key 2");
+    CHECK(q1(A->g.w->db, "SELECT COUNT(*) FROM v2_slash_record") == 0 &&
+          q1(A->g.w->db, "SELECT COUNT(*) FROM v2_evidence_committed") == 0,
+          "H0 no slash record and no committed evidence before the block");
+
+    /* the evidence block: made ONCE by A, applied to both; A stops after its
+     * COMMIT when it is also the stop block */
+    g_blk_evidence = &ev->data;
+    rc = hyb_pair_step(A, Bn, ev_blk, ev_blk == stop_h);
+    g_blk_evidence = NULL;
+    CHECK(rc != -3 && rc != -2, "H1 the evidence block was built and "
+          "node B applied it");
+    if (ev_blk < stop_h) {
+        CHECK(rc == CMT_OK, "H1 the evidence block applies on node A");
+        CHECK(hyb_pair_to(A, Bn, ev_blk, stop_h - 1) == 0,
+              "H1 both nodes reach the block before the stop");
+        rc = hyb_pair_step(A, Bn, stop_h, 1);
+        CHECK(rc != -3, "H1 node B applied the stop block");
+    }
+
+    /* S1 — the stop */
+    CHECK(rc == CMT_FAULT,
+          "S1a the apply stops with CMT_FAULT in the post-commit window");
+    CHECK(sqlite3_get_autocommit(A->g.w->db) != 0, "S1b the COMMIT had run");
+    CHECK(q1(A->g.w->db, "SELECT MAX(global_height) FROM v2_blocks") ==
+              stop_h,
+          "S1c the ledger tip is the intended stop height");
+    CHECK(nodus_cmt_bs_height(A->x.store) == stop_h,
+          "S1d the block store holds the stopped block");
+    {
+        cmt_state_storage_t *stor = calloc(1, sizeof(*stor));
+        cmt_state_t         *st = calloc(1, sizeof(*st));
+
+        CHECK(stor && st && cmt_state_init(st, stor) == CMT_OK &&
+              nodus_cmt_ss_load(A->x.store, st) == CMT_OK,
+              "S1e the saved State loads");
+        CHECK(st->last_block_height == stop_h - 1,
+              "S1f the saved State still names the previous height");
+        free(st);
+        free(stor);
+    }
+    CHECK(hyb_digest(A->g.w->db, d1a) == 0 &&
+          hyb_digest(Bn->g.w->db, d1b) == 0 && memcmp(d1a, d1b, 64) == 0,
+          "S2 the stopped node's ledger = the node that never stopped");
+    CHECK(hyb7_rows(A->g.w->db, rows_a1, 1u << 16) == 0 &&
+          hyb7_rows(Bn->g.w->db, rows_b, 1u << 16) == 0 &&
+          strcmp(rows_a1, rows_b) == 0,
+          "S2 the slash / committed-evidence rows of A = those of the twin");
+
+    /* the case's own claim about the rows (the false-pass guard) */
+    if (want == 0) {
+        CHECK(strcmp(rows_a1, "-#-") == 0 &&
+              q1(A->g.w->db, "SELECT COUNT(*) FROM v2_slash_record") == 0 &&
+              q1(A->g.w->db,
+                 "SELECT COUNT(*) FROM v2_evidence_committed") == 0,
+              "R1 the block judged by generation 6 wrote NO slash record "
+              "and NO committed-evidence row");
+        CHECK(hyb7_legs_empty_ok(A->g.w) == 0,
+              "R1b legs 11 and 12 are the empty-leg roots");
+    } else {
+        char hexh[2 * CMT_TMHASH_SIZE + 1];
+        char want_ev[256];
+
+        for (int i = 0; i < CMT_TMHASH_SIZE; i++)
+            snprintf(hexh + 2 * i, 3, "%02x", ev->hash[i]);
+        snprintf(want_ev, sizeof(want_ev), "%s:%d", hexh, HYB7_INF_H);
+        CHECK(q1(A->g.w->db, "SELECT COUNT(*) FROM v2_slash_record") == 1 &&
+              q1(A->g.w->db,
+                 "SELECT COUNT(*) FROM v2_evidence_committed") == 1,
+              "R1 exactly one slash record and one committed-evidence row");
+        CHECK(strstr(rows_a1, want_ev) != NULL,
+              "R2 the committed-evidence row carries the item's hash and "
+              "its OWN height");
+        CHECK(q1(A->g.w->db, "SELECT kind FROM v2_slash_record") == 1 &&
+              q1(A->g.w->db, "SELECT infraction_height FROM v2_slash_record")
+                  == HYB7_INF_H &&
+              q1(A->g.w->db, "SELECT evidence_block FROM v2_slash_record")
+                  == ev_blk &&
+              q1(A->g.w->db, "SELECT cut_boundary FROM v2_slash_record") ==
+                  (int64_t)hyb_boundary_above((uint64_t)ev_blk) &&
+              q1(A->g.w->db, "SELECT status FROM v2_slash_record") == want,
+              "R3 kind 1, the infraction height, the carrying block, the "
+              "first boundary above it as the cut boundary, the status");
+    }
+
+    /* S3 — the replay */
+    CHECK(hyb_handshake(A, &nb) == CMT_OK, "S3a the handshake heals");
+    CHECK(nb == 1, "S3b exactly one block replayed");
+    CHECK(hyb_digest(A->g.w->db, d2a) == 0 && memcmp(d1a, d2a, 64) == 0,
+          "S3c the ledger tables are byte-identical after the replay: not "
+          "applied twice");
+    CHECK(hyb7_rows(A->g.w->db, rows_a, 1u << 16) == 0 &&
+          strcmp(rows_a, rows_a1) == 0 && strcmp(rows_a, rows_b) == 0,
+          "S3d the slash records and committed-evidence rows are identical "
+          "before and after the replay and on the twin");
+    {
+        cmt_state_storage_t *stor = calloc(1, sizeof(*stor));
+        cmt_state_t         *st = calloc(1, sizeof(*st));
+
+        CHECK(stor && st && cmt_state_init(st, stor) == CMT_OK &&
+              nodus_cmt_ss_load(A->x.store, st) == CMT_OK &&
+              st->last_block_height == stop_h,
+              "S3e the State caught up to the stop height");
+        free(st);
+        free(stor);
+    }
+    /* S4 — roots against the full rebuild, both gates on */
+    CHECK(q1(A->g.w->db, "SELECT capture FROM v2_trie_state") == 1 &&
+          q1(A->g.w->db, "SELECT capture FROM v2_trie_state_g7") ==
+              (stop_h >= (int64_t)(HYB7_A - 1u) ? 1 : 0),
+          "S4a the dirty-capture gates are as the generation says");
+    CHECK(hyb_legs_ok(A->g.w) == 0,
+          "S4b every leg root equals the incremental and the full rebuild");
+
+    /* re-offered committed evidence is refused after the replay; a control
+     * item is accepted by the same call */
+    if (want != 0) {
+        nodus_cmt_evbind_t  eb;
+        const nodus_cmt_evpool_if_t *ifc;
+
+        memset(&eb, 0, sizeof(eb));
+        CHECK(nodus_cmt_evbind_init(&eb, A->x.store, A->x.chain_id, 32,
+                  nodus_cmt_hf10_max_age_blocks((int64_t)DNAC_EPOCH_LENGTH),
+                  hyb7_active, NULL) == CMT_OK, "T1 the evidence pool binds");
+        ifc = nodus_cmt_evbind_if(&eb);
+        CHECK(ifc && ifc->check_evidence, "T1b the pool interface");
+        CHECK(hyb7_make_dve(A, HYB7_KEY2, ctl) == 0,
+              "T2 a control item: another genesis validator, never committed");
+        CHECK(ifc->check_evidence(ifc->ctx, ctl->data.evidence, 1) ==
+                  CMT_OK,
+              "T3 the control item (valid, not committed) is ACCEPTED");
+        CHECK(ifc->check_evidence(ifc->ctx, ev->data.evidence, 1) ==
+                  CMT_REJECT,
+              "T4 the committed item, offered again after the replay, is "
+              "REFUSED");
+        nodus_cmt_evbind_release(&eb);
+    }
+
+    /* S5 — the next block */
+    CHECK(nodus_cmt_ss_load(A->x.store, A->x.state) == CMT_OK,
+          "S5a the executor's State is the caught-up one");
+    CHECK(hyb_pair_to(A, Bn, stop_h, stop_h + 1) == 0,
+          "S5b the next block applies on the replayed node A and on node B");
+    CHECK(hyb_digest(A->g.w->db, d3a) == 0 &&
+          hyb_digest(Bn->g.w->db, d3b) == 0 && memcmp(d3a, d3b, 64) == 0,
+          "S5c the replayed node's tables = the node that never stopped");
+    CHECK(hyb7_rows(A->g.w->db, rows_a, 1u << 16) == 0 &&
+          hyb7_rows(Bn->g.w->db, rows_b, 1u << 16) == 0 &&
+          strcmp(rows_a, rows_b) == 0,
+          "S5d and so are the slash / committed-evidence rows");
+    CHECK(nodus_witness_v2_committed_global_root(A->g.w, ra) == 0 &&
+          nodus_witness_v2_committed_global_root(Bn->g.w, rb) == 0 &&
+          memcmp(ra, rb, 64) == 0, "S5e and so is the committed global root");
+    (void)what;
+    hyb_close(Bn);
+    hyb_close(A);
+    free(Bn); free(A); free(ev); free(ctl);
+    free(rows_a); free(rows_b); free(rows_a1);
+    return 0;
+}
+
+/* (i) the edge block A7-1 carries the evidence: judged under generation 6,
+ * nothing is recorded */
+static int t_hyb7_crash_edge_forged(void)
+{
+    return hyb7_case((int64_t)HYB7_A - 1, (int64_t)HYB7_A - 1, 0,
+                     "the edge block A7-1 carrying evidence");
+}
+
+/* (ii) the first generation-7 block that carries it (phase 6d') */
+static int t_hyb7_crash_evidence_block(void)
+{
+    return hyb7_case((int64_t)HYB7_A + 1, (int64_t)HYB7_A + 1, 1,
+                     "a generation-7 block carrying evidence (6d')");
+}
+
+/* (iii) the first cut boundary X above the carrying block */
+static int t_hyb7_crash_cut_boundary(void)
+{
+    return hyb7_case((int64_t)hyb_boundary_above((uint64_t)HYB7_A + 1u),
+                     (int64_t)HYB7_A + 1, 2,
+                     "the first cut boundary X");
+}
 #endif /* NODUS_EVM_ENABLED */
 
 /* usage: test_cmt_app            every case except the LONG ones (field 3)
@@ -10090,6 +10532,10 @@ int main(int argc, char **argv)
         { "hyb_crash_ordinary_gen6",    t_hyb_crash_ordinary },
         { "hyb_crash_boundary_b1",      t_hyb_crash_boundary },
         { "hyb_boundary_leg_root_log",  t_hyb_boundary_leg_root_log },
+        /* HF-10 WP9, plan T-13 */
+        { "hyb7_crash_edge_forged_evidence", t_hyb7_crash_edge_forged },
+        { "hyb7_crash_evidence_block",  t_hyb7_crash_evidence_block },
+        { "hyb7_crash_cut_boundary",    t_hyb7_crash_cut_boundary },
 #endif
         { "bind_refuses_legacy",        t_bind_refuses_legacy },
         { "init_chain_match",           t_init_chain_match },
