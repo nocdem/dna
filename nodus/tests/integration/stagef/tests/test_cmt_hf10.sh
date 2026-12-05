@@ -156,10 +156,16 @@
 #      the production-constant run only when the tip is already there) the
 #      full 64-byte global_root and block_id at b-1, b, b+1 and the whole
 #      snapshot (thirteen legs, legs 11 and 12 non-empty) identical on 7/7;
-#      at X the row is status 2 (cut, amount > 0), the offender's validators
-#      row is status 3 (auto-retired) on 7/7, and the validator-set snapshot
-#      stored for epoch b+E does not hold the offender's voter id while the
-#      snapshot of epoch X does (the control: the search can find it).
+#      from X the row is status 2 (cut, source 1 self-stake, amount > 0); at X
+#      the offender's validators row is status 3 (auto-retired) with the
+#      self-stake reduced by the cut and the delegations unchanged; from X+E
+#      it has graduated (plan §6.3: still in snapshot(X), so it graduates at
+#      X+E): status 2 (unstaked), self_stake and total_delegated 0, the
+#      remaining self-stake as coins created at X+E locked to X+E+84E and the
+#      uncut delegations locked to X+E+12E (amount sums, 7/7); the
+#      validator-set snapshot stored for epoch b+E does not hold the
+#      offender's voter id while the snapshot of epoch X does (the control:
+#      the search can find it).
 #  12. Node VICTIM's fresh replay from genesis then replays the evidence block
 #      and the cut; its snapshot equals the others' (item 8 with the slash
 #      rows non-empty).
@@ -167,7 +173,7 @@
 # WHAT IT LEAVES BEHIND: $BASE_DIR/hf10/ (propose logs, ruleset-info logs,
 #   the pre-wipe copies of node VICTIM's logs); the cluster itself stays up
 #   for stagef_down.sh. The sentinel marks of stagef_sentinel. After the
-#   double-sign half: one slashed (cut, auto-retired) validator and its
+#   double-sign half: one slashed (cut at X, graduated at X+E) validator and its
 #   committed evidence on the cluster — it is not reusable for another
 #   scenario; node OFFENDER keeps running with the fault environment in its
 #   process (the hook fires once per height, only at H_DS).
@@ -1000,6 +1006,14 @@ ds_snap_has() {            # NODE EPOCH_START -> 1 | 0 | "" (no such snapshot): 
 ds_val_status() {          # NODE -> the offender's validators.status
     sqlite3 "$(db_of "$1")" "SELECT status FROM validators WHERE lower(hex(pubkey_hash)) = '$OFF_VID';" 2>/dev/null || echo ERR
 }
+ds_val_stakes() {          # NODE -> "self_stake|total_delegated" of the offender's validators row
+    sqlite3 "$(db_of "$1")" "SELECT self_stake || '|' || total_delegated FROM validators WHERE lower(hex(pubkey_hash)) = '$OFF_VID';" 2>/dev/null || echo ERR
+}
+ds_coin_sum() {            # NODE CREATED_AT_BLOCK UNLOCK_BLOCK -> sum of utxo_set amounts created at that block with that unlock height
+    sqlite3 "$(db_of "$1")" "SELECT COALESCE(SUM(amount), 0) FROM utxo_set WHERE block_height = $2 AND unlock_block = $3;" 2>/dev/null || echo ERR
+}
+DS_BOND_LOCK_EPOCHS=84     # DNAC_VALIDATOR_UNBOND_EPOCHS, dnac/include/dnac/dnac.h:196
+DS_DELEG_LOCK_EPOCHS=12    # DNAC_UNDELEGATE_LOCK_EPOCHS, dnac/include/dnac/dnac.h:218
 if [ "$FI_BUILD" = 1 ]; then
     for n in $(seq 2 "$N"); do
         case "$n" in "$VICTIM"|"$STAGEF_PUMP_SUBMIT_NODE"|"$STAGEF_PUMP_FUNDER_NODE") continue ;; esac
@@ -1013,6 +1027,8 @@ if [ "$FI_BUILD" = 1 ]; then
     OFF_VOTER=$(fp_of "$(node_keys "$OFFENDER")"); OFF_VOTER="${OFF_VOTER:0:64}"
     [[ "$OFF_VOTER" =~ ^[0-9a-f]{64}$ ]] || die "node$OFFENDER's voter id is not 64 hex characters ('$OFF_VOTER')"
     [ "$(ds_val_status 1)" = 0 ] || die "the offender's validators row is not ACTIVE (0) before the double sign (status '$(ds_val_status 1)')"
+    IFS='|' read -r OFF_SELF_PRE OFF_DELEG_PRE <<< "$(ds_val_stakes 1)"
+    [[ "$OFF_SELF_PRE" =~ ^[0-9]+$ ]] && [ "$OFF_SELF_PRE" -gt 0 ] && [[ "$OFF_DELEG_PRE" =~ ^[0-9]+$ ]] || die "the offender's self_stake / total_delegated before the double sign are not readable ('$(ds_val_stakes 1)')"
     DS_LEAD=30             # layout: block distance between the restart decision and H_DS (not a timeout)
     tip_now 1
     H_DS=$(vote_height $(( TIPV + DS_LEAD )))
@@ -1086,15 +1102,31 @@ if [ "$FI_BUILD" = 1 ]; then
             IFS=: read -r s_vid s_kind s_inf s_evb s_x s_q s_st s_src s_amt <<< "$srows"
             [ "$s_vid" = "$OFF_VID" ] && [ "$s_x" = "$DS_X" ] || die "ds-boundary $b: the slash row changed (validator ${s_vid:0:16}…, cut boundary $s_x)"
             [ "$s_st" = 2 ] || die "ds-boundary $b: the slash row's status is $s_st, expected 2 (cut) once X=$DS_X has passed"
-            { [ "$s_src" = 1 ] || [ "$s_src" = 2 ]; } && [ "$s_amt" -gt 0 ] || die "ds-boundary $b: the cut has source $s_src and amount $s_amt, expected a self-stake / bond-coin cut above 0"
+            # The offender was ACTIVE when it double-signed, so the cut is on its self-stake (cut_source 1).
+            [ "$s_src" = 1 ] && [ "$s_amt" -gt 0 ] && [ "$s_amt" -le "$OFF_SELF_PRE" ] || die "ds-boundary $b: the cut has source $s_src and amount $s_amt, expected a self-stake cut (source 1) above 0 and at most the self-stake $OFF_SELF_PRE"
+            OFF_SELF_LEFT=$(( OFF_SELF_PRE - s_amt ))
             for n in $(seq 1 "$N"); do
-                [ "$(ds_val_status "$n")" = 3 ] || die "ds-boundary $b: node$n reads the offender's validators.status '$(ds_val_status "$n")', expected 3 (auto-retired by the cut)"
+                if [ "$b" = "$DS_X" ]; then
+                    # At X: step 1d sets the row AUTO_RETIRED; graduation is deferred because the offender
+                    # is still an entry of snapshot(X) (frozen at X-E); delegations are not cut.
+                    [ "$(ds_val_status "$n")" = 3 ] || die "ds-boundary $b: node$n reads the offender's validators.status '$(ds_val_status "$n")', expected 3 (auto-retired by the cut at X)"
+                    [ "$(ds_val_stakes "$n")" = "$OFF_SELF_LEFT|$OFF_DELEG_PRE" ] || die "ds-boundary $b: node$n reads the offender's self_stake|total_delegated '$(ds_val_stakes "$n")', expected '$OFF_SELF_LEFT|$OFF_DELEG_PRE' (self-stake cut by $s_amt, delegations uncut)"
+                else
+                    # From X+E: the unchanged graduation step releases it — row UNSTAKED (2) with both totals
+                    # zeroed, the remaining self-stake as one coin locked to X+E+84E, the delegations uncut
+                    # as coins locked to X+E+12E.
+                    [ "$(ds_val_status "$n")" = 2 ] || die "ds-boundary $b: node$n reads the offender's validators.status '$(ds_val_status "$n")', expected 2 (graduated at X+E=$(( DS_X + E )))"
+                    [ "$(ds_val_stakes "$n")" = "0|0" ] || die "ds-boundary $b: node$n reads the offender's self_stake|total_delegated '$(ds_val_stakes "$n")', expected '0|0' after graduation"
+                    g=$(( DS_X + E ))
+                    [ "$(ds_coin_sum "$n" "$g" $(( g + DS_BOND_LOCK_EPOCHS * E )))" = "$OFF_SELF_LEFT" ] || die "ds-boundary $b: node$n holds '$(ds_coin_sum "$n" "$g" $(( g + DS_BOND_LOCK_EPOCHS * E )))' in coins created at $g locked to $(( g + DS_BOND_LOCK_EPOCHS * E )), expected the remaining self-stake $OFF_SELF_LEFT"
+                    [ "$(ds_coin_sum "$n" "$g" $(( g + DS_DELEG_LOCK_EPOCHS * E )))" = "$OFF_DELEG_PRE" ] || die "ds-boundary $b: node$n holds '$(ds_coin_sum "$n" "$g" $(( g + DS_DELEG_LOCK_EPOCHS * E )))' in coins created at $g locked to $(( g + DS_DELEG_LOCK_EPOCHS * E )), expected the uncut delegations $OFF_DELEG_PRE"
+                fi
                 [ "$(ds_snap_has "$n" $(( b + E )))" = 0 ] || die "ds-boundary $b: node$n's snapshot of epoch $(( b + E )) is absent or holds the offender's voter id ('$(ds_snap_has "$n" $(( b + E )))') after the cut at X=$DS_X"
                 [ "$(ds_snap_has "$n" "$DS_X")" = 1 ] || die "ds-boundary $b: node$n's snapshot of epoch X=$DS_X does not hold the offender's voter id ('$(ds_snap_has "$n" "$DS_X")') — the control of the byte search failed"
             done
             DS_X_LAST="$b"
         done
-        echo "[ok] the cut: X=$DS_X, X+E, X+2E=$DS_X_LAST — the full 64-byte roots at b-1, b, b+1 and the snapshot (legs 11 and 12 non-empty) identical on $N/$N; the row is cut (status 2, amount $s_amt), the offender's validators row is status 3 on 7/7 and absent from the snapshot of every epoch b+E (control: present in epoch X's)"
+        echo "[ok] the cut: X=$DS_X, X+E, X+2E=$DS_X_LAST — the full 64-byte roots at b-1, b, b+1 and the snapshot (legs 11 and 12 non-empty) identical on $N/$N; the row is cut (status 2, source 1, amount $s_amt of self-stake $OFF_SELF_PRE); the offender's validators row is status 3 at X and graduated (status 2, totals 0, $OFF_SELF_LEFT locked to $(( DS_X + E + DS_BOND_LOCK_EPOCHS * E )), delegations $OFF_DELEG_PRE uncut locked to $(( DS_X + E + DS_DELEG_LOCK_EPOCHS * E ))) from X+E on 7/7; absent from the snapshot of every epoch b+E (control: present in epoch X's)"
     else
         echo "[info] E=$E: the chain is at tip $TIPV, below X + 2E = $(( DS_X + 2 * E )) — the cut and the boundaries X, X+E, X+2E are NOT reached by this run (printed, not asserted); the evidence and the slash row above ARE"
     fi
@@ -1193,7 +1225,8 @@ if [ "$FI_BUILD" = 1 ]; then
     echo "       (kind 1, X=$DS_X) identical on 7/7; node $VICTIM replayed the evidence and the slash from genesis and agrees."
     if [ "$DS_X_LAST" != 0 ]; then
         echo "       The cut at X=$DS_X and the boundaries X, X+E, X+2E=$DS_X_LAST: full roots at b-1, b, b+1 and the snapshot identical on 7/7;"
-        echo "       the offender auto-retired (status 3) and absent from the snapshots stored at those boundaries."
+        echo "       the offender auto-retired (status 3) at X, graduated at X+E (status 2, remaining self-stake locked 84 epochs, delegations uncut),"
+        echo "       and absent from the snapshots stored at those boundaries."
     else
         echo "       NOT REACHED in this run: the cut boundary X=$DS_X and X+E, X+2E (production-constant run; the evidence and the slash row ARE asserted)."
     fi
