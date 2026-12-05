@@ -135,6 +135,25 @@ int nodus_witness_v2_settlement_tx_hash(uint64_t key, uint8_t out[64]) {
     return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -2;
 }
 
+/* HF-10 Z-22 (plan §8.2, P-2 row 2 approved 2026-12-04): from generation 7
+ * the settlement tx_hash commits the chain id,
+ *   SHA3-512(TAG16 "NDS.SETTLE.v2" ‖ chain_id[32] ‖ H BE),
+ * TAG16 = the 13 ASCII tag bytes then three zero bytes; H is the same
+ * `key` the shipped derivation above writes — a u64, big-endian, 8 bytes
+ * (the plan names "H BE" without a width; the width of H is the existing
+ * derivation's — READING, reported). */
+int nodus_witness_v2_settlement_tx_hash_v2(uint64_t key,
+                                           const uint8_t chain_id[32],
+                                           uint8_t out[64]) {
+    if (!out || !chain_id) return -2;
+    uint8_t pre[16 + DNA_CHAIN_ID_LEN + 8];
+    memset(pre, 0, 16);
+    memcpy(pre, "NDS.SETTLE.v2", 13);
+    memcpy(pre + 16, chain_id, DNA_CHAIN_ID_LEN);
+    v2ec_put64(pre + 16 + DNA_CHAIN_ID_LEN, key);
+    return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -2;
+}
+
 int nodus_witness_v2_settlement_nullifier(const uint8_t tx_hash[64],
                                           uint8_t kind,
                                           uint32_t output_index,
@@ -1662,8 +1681,6 @@ int nodus_witness_v2_payday_apply(nodus_witness_t *w,
     int ret = -2;
     uint8_t tx_hash[64];
     v2ec_batch_t *b = NULL;
-    if (nodus_witness_v2_settlement_tx_hash(boundary_height, tx_hash) != 0)
-        goto done;
 
     /* ~90 KB with the 64-KB encode scratch — heap, never the stack. */
     b = calloc(1, sizeof(*b));
@@ -1677,6 +1694,20 @@ int nodus_witness_v2_payday_apply(nodus_witness_t *w,
         QGP_LOG_ERROR(LOG_TAG, "%s",
             "payday: the CORE runtime does not resolve as ACTIVE on this "
             "node — refusing to pay out");
+        goto done;
+    }
+    /* HF-10 Z-22: from generation 7 the batch's tx_hash commits the chain
+     * id (nodus_witness_v2_settlement_tx_hash_v2); below it the shipped
+     * derivation, byte for byte. The runtime is resolved first because its
+     * generation picks the derivation. */
+    if (b->rt->generation >= NODUS_RT_GEN_SLASH) {
+        uint8_t chain32[DNA_CHAIN_ID_LEN];
+        if (nodus_witness_v2_chain_id(w, chain32) != 0 ||
+            nodus_witness_v2_settlement_tx_hash_v2(boundary_height, chain32,
+                                                   tx_hash) != 0)
+            goto done;
+    } else if (nodus_witness_v2_settlement_tx_hash(boundary_height,
+                                                   tx_hash) != 0) {
         goto done;
     }
 

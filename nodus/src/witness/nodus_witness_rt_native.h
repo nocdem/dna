@@ -172,6 +172,24 @@ int nodus_rt_native_describe_leg(const dna_env_view_t *env,
                                  nodus_rt_leg_desc_t *out);
 
 /**
+ * HF-10 Z-22: nodus_rt_native_describe_leg with the wire-output identity of
+ * the generation the leg was APPLIED under. `oid_chain` NULL = generation
+ * <= 6 (the source derivation, exactly what the function above reports);
+ * non-NULL = the 32-byte chain id of an item applied at generation >=
+ * NODUS_RT_GEN_SLASH, whose wire outputs are stored under
+ * nodus_rt_core_wire_out_id's chain-bound id. The caller picks it from the
+ * generation of the block that applied the item (the describer reads no
+ * state): a caller that reports ids of a generation-7 item through the
+ * function above names coins that do not exist.
+ */
+int nodus_rt_native_describe_leg_ex(const dna_env_view_t *env,
+                                    uint16_t leg_index,
+                                    uint64_t global_height,
+                                    const uint8_t *intent_id,
+                                    const uint8_t *oid_chain,
+                                    nodus_rt_leg_desc_t *out);
+
+/**
  * Nodus EVM P4-C (scan): the signer fingerprint of leg `leg_index` of a
  * COMMITTED item — SHA3-512 of the first submitter pubkey of a kind-1
  * (NODUS_RT_AUTHKIND_DSA87_MULTI_V1) auth blob, through the auth hook's

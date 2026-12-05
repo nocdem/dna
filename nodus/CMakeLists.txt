@@ -4509,6 +4509,13 @@ if(NODUS_EVM_ENABLED)
     # compile flag; the engine-level rows (A-1 .. A through the real phases)
     # are HF-10 WP7's (test header).
     register_witness_test(test_hf10_trie_legs)
+    # HF-10 WP4 (plan §8.2, T-7 node side): Z-22 - the chain id in the
+    # CORE wire output identity and in the settlement tx_hash (preimage
+    # KATs, the CORE exec hook under a generation-6 and a generation-7
+    # runtime, the scan describer's _ex entry) and the classes of
+    # nodus_witness_v2_runtime_for. No environment, no compile flag beyond
+    # NODUS_EVM_ENABLED (the generation-6 runtimes).
+    register_witness_test(test_hf10_z22)
 endif()
 
 # HF-9 WP5, plan row T-10 (docs/plans/approved/2026-11-04-hf9.md §11, §12):

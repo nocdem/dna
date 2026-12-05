@@ -2818,21 +2818,50 @@ static int rtn_owners_all_used(const rtn_owners_t *o) {
     return 1;
 }
 
+/* HF-10 Z-22 (plan docs/plans/approved/2026-12-04-hf10.md §8.2, P-2
+ * approved 2026-12-04): the wire output id from generation 7 on is
+ *   SHA3-512(TAG16 "NDS.OUTID.v1" ‖ chain_id[32] ‖ fp_hex[128] ‖ seed[32])
+ * TAG16 = the 12 ASCII tag bytes followed by four zero bytes (the 16-byte
+ * zero-padded tag of "NDS.GENOUT.v1", nodus_witness_v2_gen.h). A NULL
+ * `chain_id` is every earlier generation: SHA3-512(fp_hex ‖ seed), the
+ * source derivation, byte for byte. Existing coins keep their keys (the
+ * L1 trie is keyed by nullifier); only an output created from generation
+ * 7 carries the new id. Exported so the tests pin the bytes.
+ * @return 0 / -1 NULL argument / -2 hash-backend fault. */
+int nodus_rt_core_wire_out_id(const uint8_t fp_hex[128],
+                              const uint8_t seed[32],
+                              const uint8_t *chain_id, uint8_t out[64]) {
+    if (!fp_hex || !seed || !out) return -1;
+    if (!chain_id) {
+        uint8_t pre[128 + 32];
+        memcpy(pre, fp_hex, 128);
+        memcpy(pre + 128, seed, 32);
+        return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -2;
+    }
+    uint8_t pre[16 + DNA_CHAIN_ID_LEN + 128 + 32];
+    memset(pre, 0, 16);
+    memcpy(pre, "NDS.OUTID.v1", 12);
+    memcpy(pre + 16, chain_id, DNA_CHAIN_ID_LEN);
+    memcpy(pre + 16 + DNA_CHAIN_ID_LEN, fp_hex, 128);
+    memcpy(pre + 16 + DNA_CHAIN_ID_LEN + 128, seed, 32);
+    return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -2;
+}
+
 /* Deterministic output identities — the SOURCE derivation
- * SHA3-512(fp_128hex ‖ seed_32) (the update_utxo_set rule of the retired
- * legacy lane, whose source file no longer exists; the preimage carries
- * no chain id) — plus the duplicate-identity reject
+ * SHA3-512(fp_128hex ‖ seed_32) below generation 7 (the update_utxo_set
+ * rule of the retired legacy lane, whose source file no longer exists; the
+ * preimage carries no chain id — nodus_rt_core_wire_out_id adds it from
+ * generation 7: `chain_id` non-NULL) — plus the duplicate-identity reject
  * (fail-closed divergence: legacy utxo_add dropped duplicates silently).
  * Fills nul[o] per output and sorted[] (output indices ascending by id).
  * @return 0 / -1 duplicate / -2 hash backend fault. */
-static int rtn_out_ids(const rtn_spend_call_t *c,
+static int rtn_out_ids(const rtn_spend_call_t *c, const uint8_t *chain_id,
                        uint8_t nul[][64], uint8_t *sorted) {
     for (uint8_t o = 0; o < c->out_count; o++) {
-        uint8_t pre[160];
         const uint8_t *rec = c->outs + (size_t)o * RTN_SPEND_OUT_LEN;
-        memcpy(pre, rec, 128);                       /* fp (128 hex)     */
-        memcpy(pre + 128, rec + 200, 32);            /* seed             */
-        if (qgp_sha3_512(pre, sizeof(pre), nul[o]) != 0) return -2;
+        if (nodus_rt_core_wire_out_id(rec, rec + 200, chain_id,
+                                      nul[o]) != 0)
+            return -2;
         sorted[o] = o;
     }
     for (uint8_t a = 1; a < c->out_count; a++) {     /* insertion sort   */
@@ -3005,6 +3034,7 @@ static int rtn_utxo_delete_eff(dna_effect_in_t *eff, uint8_t dvh[64],
 static int rtn_xfer_exec(const rtn_spend_call_t *c, uint64_t burn_amount,
                          const dna_env_view_t *env,
                          const nodus_rt_exec_ctx_t *ctx,
+                         const uint8_t *oid_chain,
                          rtn_owners_t *own,
                          const nodus_rt_read_res_t *reads, uint16_t n_reads,
                          uint8_t *res_out, size_t res_cap,
@@ -3083,7 +3113,7 @@ static int rtn_xfer_exec(const rtn_spend_call_t *c, uint64_t burn_amount,
     uint8_t nul[RTN_SPEND_MAX_OUT][64];
     uint8_t sorted[RTN_SPEND_MAX_OUT];   /* output index, sorted by nul  */
     if (c->out_count > 0) {
-        int rc = rtn_out_ids(c, nul, sorted);
+        int rc = rtn_out_ids(c, oid_chain, nul, sorted);
         if (rc != 0) return rc;
     }
 
@@ -3155,6 +3185,7 @@ static int rtn_xfer_exec(const rtn_spend_call_t *c, uint64_t burn_amount,
 static int rtn_tc_exec(const rtn_tc_call_t *t,
                        const dna_env_view_t *env,
                        const nodus_rt_exec_ctx_t *ctx,
+                       const uint8_t *oid_chain,
                        rtn_owners_t *own,
                        const nodus_rt_read_res_t *reads, uint16_t n_reads,
                        uint8_t *res_out, size_t res_cap,
@@ -3240,7 +3271,7 @@ static int rtn_tc_exec(const rtn_tc_call_t *t,
     uint8_t nul[RTN_SPEND_MAX_OUT][64];
     uint8_t sorted[RTN_SPEND_MAX_OUT];
     {
-        int rc = rtn_out_ids(c, nul, sorted);
+        int rc = rtn_out_ids(c, oid_chain, nul, sorted);
         if (rc != 0) return rc;
     }
 
@@ -3335,6 +3366,7 @@ static int rtn_tc_exec(const rtn_tc_call_t *t,
 static int rtn_name_exec(const rtn_name_call_t *nc, const uint8_t *owner,
                          const dna_env_view_t *env,
                          const nodus_rt_exec_ctx_t *ctx,
+                         const uint8_t *oid_chain,
                          rtn_owners_t *own,
                          const nodus_rt_read_res_t *reads, uint16_t n_reads,
                          uint8_t *res_out, size_t res_cap,
@@ -3414,7 +3446,7 @@ static int rtn_name_exec(const rtn_name_call_t *nc, const uint8_t *owner,
     uint8_t nul[RTN_NAME_MAX_OUT][64];
     uint8_t sorted[RTN_NAME_MAX_OUT];
     if (c->out_count > 0) {
-        int rc = rtn_out_ids(c, nul, sorted);
+        int rc = rtn_out_ids(c, oid_chain, nul, sorted);
         if (rc != 0) return rc;
     }
 
@@ -3613,6 +3645,7 @@ static int rtn_sysfund_exec(const rtn_spend_call_t *c,
                             uint32_t generation,
                             const dna_env_view_t *env,
                             const nodus_rt_exec_ctx_t *ctx,
+                            const uint8_t *oid_chain,
                             rtn_owners_t *own,
                             const nodus_rt_read_res_t *reads,
                             uint16_t n_reads,
@@ -3773,10 +3806,10 @@ static int rtn_sysfund_exec(const rtn_spend_call_t *c,
     uint8_t        nc = 0;
     for (uint8_t o = 0; o < c->out_count; o++) {
         const uint8_t *rec = c->outs + (size_t)o * RTN_SPEND_OUT_LEN;
-        uint8_t pre[160];
-        memcpy(pre, rec, 128);                       /* fp (128 hex)     */
-        memcpy(pre + 128, rec + 200, 32);            /* seed             */
-        if (qgp_sha3_512(pre, sizeof(pre), nul[nc]) != 0) return -2;
+        /* fp (128 hex) ‖ seed — generation 7: with the chain id (Z-22) */
+        if (nodus_rt_core_wire_out_id(rec, rec + 200, oid_chain,
+                                      nul[nc]) != 0)
+            return -2;
         crec[nc] = rec;
         cidx[nc] = o;
         order[nc] = nc;
@@ -3886,6 +3919,7 @@ static int rtn_evmfund_release_coin(const uint8_t intent_id[64],
 static int rtn_evmfund_exec(const rtn_evmfund_call_t *f,
                             const dna_env_view_t *env,
                             const nodus_rt_exec_ctx_t *ctx,
+                            const uint8_t *oid_chain,
                             rtn_owners_t *own,
                             const nodus_rt_read_res_t *reads,
                             uint16_t n_reads,
@@ -3992,10 +4026,9 @@ static int rtn_evmfund_exec(const rtn_evmfund_call_t *f,
     uint8_t        nc = 0;
     for (uint8_t o = 0; o < c->out_count; o++) {
         const uint8_t *rec = c->outs + (size_t)o * RTN_SPEND_OUT_LEN;
-        uint8_t pre[160];
-        memcpy(pre, rec, 128);
-        memcpy(pre + 128, rec + 200, 32);
-        if (qgp_sha3_512(pre, sizeof(pre), nul[nc]) != 0) return -2;
+        if (nodus_rt_core_wire_out_id(rec, rec + 200, oid_chain,
+                                      nul[nc]) != 0)
+            return -2;
         crec[nc] = rec;
         cidx[nc] = o;
         order[nc] = nc;
@@ -4077,6 +4110,16 @@ int nodus_rt_core_exec(const nodus_domain_runtime_t *rt,
         return -2;
     if (leg_index >= env->leg_count) return -2;
 
+    /* HF-10 Z-22: from generation NODUS_RT_GEN_SLASH a wire output's id
+     * commits the chain id (nodus_rt_core_wire_out_id); below it NULL keeps
+     * the source derivation byte for byte. A generation-7 ctx without its
+     * chain id is the engine's invariant broken on this node: a FAULT. */
+    const uint8_t *oid_chain = NULL;
+    if (rtn_gen_of(rt) >= NODUS_RT_GEN_SLASH) {
+        if (!ctx->chain_id) return -2;
+        oid_chain = ctx->chain_id;
+    }
+
     /* HF-4 NAME_REGISTER: decided BEFORE the generic verdict check below,
      * because every owner-shape problem of a registration (no verdict,
      * kind 2, kind 3 before HF-8 or not one satisfied vault, several
@@ -4108,20 +4151,20 @@ int nodus_rt_core_exec(const nodus_domain_runtime_t *rt,
     case DNA_CORERULE_SPEND: {
         rtn_spend_call_t c;
         if (rtn_spend_parse(env, leg_index, &c) != 0) return -1;
-        return rtn_xfer_exec(&c, 0, env, ctx, &own, reads, n_reads,
-                             res_out, res_cap, res_len_out);
+        return rtn_xfer_exec(&c, 0, env, ctx, oid_chain, &own, reads,
+                             n_reads, res_out, res_cap, res_len_out);
     }
     case DNA_CORERULE_BURN: {
         rtn_spend_call_t c;
         uint64_t burn = 0;
         if (rtn_burn_parse(env, leg_index, &c, &burn) != 0) return -1;
-        return rtn_xfer_exec(&c, burn, env, ctx, &own, reads, n_reads,
-                             res_out, res_cap, res_len_out);
+        return rtn_xfer_exec(&c, burn, env, ctx, oid_chain, &own, reads,
+                             n_reads, res_out, res_cap, res_len_out);
     }
     case DNA_CORERULE_TOKEN_CREATE: {
         rtn_tc_call_t t;
         if (rtn_tc_parse(env, leg_index, &t) != 0) return -1;
-        return rtn_tc_exec(&t, env, ctx, &own, reads, n_reads,
+        return rtn_tc_exec(&t, env, ctx, oid_chain, &own, reads, n_reads,
                            res_out, res_cap, res_len_out);
     }
     case DNA_CORERULE_SYSFUND: {
@@ -4129,21 +4172,23 @@ int nodus_rt_core_exec(const nodus_domain_runtime_t *rt,
         if (rtn_sysfund_shape(env, leg_index, rtn_gen_of(rt)) != 0)
             return -1;
         if (rtn_sysfund_parse(env, leg_index, &c) != 0) return -1;
-        return rtn_sysfund_exec(&c, rtn_gen_of(rt), env, ctx, &own, reads,
-                                n_reads, res_out, res_cap, res_len_out);
+        return rtn_sysfund_exec(&c, rtn_gen_of(rt), env, ctx, oid_chain,
+                                &own, reads, n_reads, res_out, res_cap,
+                                res_len_out);
     }
     case DNA_CORERULE_NAME_REGISTER:
         /* gen, owner and parse decided above (before the verdict check) */
-        return rtn_name_exec(&nc, name_owner, env, ctx, &own, reads,
-                             n_reads, res_out, res_cap, res_len_out);
+        return rtn_name_exec(&nc, name_owner, env, ctx, oid_chain, &own,
+                             reads, n_reads, res_out, res_cap,
+                             res_len_out);
     case DNA_CORERULE_EVMFUND: {
         /* Nodus EVM: the EVM generation only; exactly [CORE EVMFUND] + [EVM
          * op] with the matching role (the pairing rule, both sides) */
         rtn_evmfund_call_t f;
         if (rtn_evmfund_shape(rt, env, leg_index) != 0) return -1;
         if (rtn_evmfund_parse(env, leg_index, &f) != 0) return -1;
-        return rtn_evmfund_exec(&f, env, ctx, &own, reads, n_reads,
-                                res_out, res_cap, res_len_out);
+        return rtn_evmfund_exec(&f, env, ctx, oid_chain, &own, reads,
+                                n_reads, res_out, res_cap, res_len_out);
     }
     default:
         return -1;                       /* un-migrated op: fail closed  */
@@ -9717,7 +9762,8 @@ const nodus_domain_adapter_t NODUS_RT_SYSTEM_ADAPTER = {
  * exec hook wrote as the utxo_set key. @return 0 / -1 / -2 (rtn_out_ids'
  * own classes: a duplicate identity, which an applied leg cannot carry,
  * or a hash-backend fault). */
-static int rtn_desc_xfer(const rtn_spend_call_t *c, nodus_rt_leg_desc_t *out) {
+static int rtn_desc_xfer(const rtn_spend_call_t *c, const uint8_t *oid_chain,
+                         nodus_rt_leg_desc_t *out) {
     uint8_t nul[RTN_SPEND_MAX_OUT][64];
     uint8_t sorted[RTN_SPEND_MAX_OUT];
 
@@ -9728,7 +9774,7 @@ static int rtn_desc_xfer(const rtn_spend_call_t *c, nodus_rt_leg_desc_t *out) {
         memcpy(out->consumed[i], c->ins + (size_t)i * 64, 64);
     out->n_consumed = c->in_count;
     if (c->out_count > 0) {
-        int rc = rtn_out_ids(c, nul, sorted);
+        int rc = rtn_out_ids(c, oid_chain, nul, sorted);
         if (rc != 0) return rc;
     }
     for (uint8_t o = 0; o < c->out_count; o++) {
@@ -9748,24 +9794,25 @@ static int rtn_desc_xfer(const rtn_spend_call_t *c, nodus_rt_leg_desc_t *out) {
 
 static int rtn_desc_core(const dna_env_view_t *env, uint16_t leg,
                          uint64_t global_height, const uint8_t *intent_id,
+                         const uint8_t *oid_chain,
                          nodus_rt_leg_desc_t *out) {
     switch (env->leg[leg].runtime_op) {
     case DNA_CORERULE_SPEND: {
         rtn_spend_call_t c;
         if (rtn_spend_parse(env, leg, &c) != 0) return -1;
-        return rtn_desc_xfer(&c, out);
+        return rtn_desc_xfer(&c, oid_chain, out);
     }
     case DNA_CORERULE_BURN: {
         rtn_spend_call_t c;
         uint64_t burn = 0;
         if (rtn_burn_parse(env, leg, &c, &burn) != 0) return -1;
         out->burned = burn;
-        return rtn_desc_xfer(&c, out);
+        return rtn_desc_xfer(&c, oid_chain, out);
     }
     case DNA_CORERULE_TOKEN_CREATE: {
         rtn_tc_call_t t;
         if (rtn_tc_parse(env, leg, &t) != 0) return -1;
-        return rtn_desc_xfer(&t.xfer, out);
+        return rtn_desc_xfer(&t.xfer, oid_chain, out);
     }
     case DNA_CORERULE_NAME_REGISTER: {
         /* HF-4 (design §1.7): inputs and change, plus the name and the
@@ -9775,7 +9822,7 @@ static int rtn_desc_core(const dna_env_view_t *env, uint16_t leg,
         out->name_len = nc.name_len;
         memcpy(out->name, nc.name, nc.name_len);
         out->name_price = nc.price;
-        return rtn_desc_xfer(&nc.xfer, out);
+        return rtn_desc_xfer(&nc.xfer, oid_chain, out);
     }
     case DNA_CORERULE_SYSFUND: {
         rtn_spend_call_t c;
@@ -9793,7 +9840,7 @@ static int rtn_desc_core(const dna_env_view_t *env, uint16_t leg,
         if (rtn_sys_call_flow(env->leg[0].runtime_op, spc, spl, dgen, &lock,
                               &release) != 0)
             return -1;
-        int rc = rtn_desc_xfer(&c, out);
+        int rc = rtn_desc_xfer(&c, oid_chain, out);
         if (rc != 0) return rc;
         if (release > 0) {
             uint8_t  rel_id[64];
@@ -9836,7 +9883,7 @@ static int rtn_desc_core(const dna_env_view_t *env, uint16_t leg,
                                    env->buf + env->call_off[1],
                                    env->leg[1].call_len, &hd) != 0)
             return -1;
-        int rc = rtn_desc_xfer(&f.xfer, out);
+        int rc = rtn_desc_xfer(&f.xfer, oid_chain, out);
         if (rc != 0) return rc;
         out->evm_role = f.role;
         if (f.role == NODUS_RT_EVMFUND_ROLE_DEPOSIT) {
@@ -10063,13 +10110,24 @@ int nodus_rt_native_describe_leg(const dna_env_view_t *env,
                                  uint64_t global_height,
                                  const uint8_t *intent_id,
                                  nodus_rt_leg_desc_t *out) {
+    return nodus_rt_native_describe_leg_ex(env, leg_index, global_height,
+                                           intent_id, NULL, out);
+}
+
+int nodus_rt_native_describe_leg_ex(const dna_env_view_t *env,
+                                    uint16_t leg_index,
+                                    uint64_t global_height,
+                                    const uint8_t *intent_id,
+                                    const uint8_t *oid_chain,
+                                    nodus_rt_leg_desc_t *out) {
     if (!env || !out || !env->buf) return -2;
     if (leg_index >= env->leg_count) return -2;
     memset(out, 0, sizeof(*out));
     out->domain_id  = env->leg[leg_index].domain_id;
     out->runtime_op = env->leg[leg_index].runtime_op;
     if (out->domain_id == DNA_DOMAIN_CORE)
-        return rtn_desc_core(env, leg_index, global_height, intent_id, out);
+        return rtn_desc_core(env, leg_index, global_height, intent_id,
+                             oid_chain, out);
     if (out->domain_id == DNA_DOMAIN_SYSTEM)
         return rtn_desc_system(env, leg_index, out);
     if (out->domain_id == DNA_DOMAIN_EVM) {

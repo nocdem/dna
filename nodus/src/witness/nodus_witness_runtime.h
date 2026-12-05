@@ -1625,6 +1625,22 @@ int nodus_rt_core_utxo_create_eff(dna_effect_in_t *eff, uint8_t *value,
                                   uint64_t block_height,
                                   uint64_t unlock_block);
 
+/**
+ * HF-10 Z-22 (plan docs/plans/approved/2026-12-04-hf10.md §8.2; P-2
+ * approved 2026-12-04): the identity a CORE wire output is stored under.
+ *   chain_id NULL      every generation <= 6: SHA3-512(fp_hex ‖ seed),
+ *   chain_id non-NULL  generation >= NODUS_RT_GEN_SLASH:
+ *                      SHA3-512(TAG16 "NDS.OUTID.v1" ‖ chain_id[32] ‖
+ *                               fp_hex[128] ‖ seed[32]),
+ * TAG16 = the ASCII tag zero-padded to 16 bytes. `fp_hex` is the output
+ * record's 128-char owner field, `seed` its 32-byte seed. The one
+ * derivation of the CORE exec hooks and the scan describer.
+ * @return 0 / -1 NULL argument / -2 hash-backend fault.
+ */
+int nodus_rt_core_wire_out_id(const uint8_t fp_hex[128],
+                              const uint8_t seed[32],
+                              const uint8_t *chain_id, uint8_t out[64]);
+
 #ifdef __cplusplus
 }
 #endif
