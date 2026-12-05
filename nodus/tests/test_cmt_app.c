@@ -10174,7 +10174,8 @@ static int hyb7_make_dve(hyb_t *h, int key, hyb7_ev_t *ev)
         != CMT_OK)
         goto done;
     ev->item.has_duplicate_vote_evidence = true;
-    if (cmt_dve_hash(&ev->item.duplicate_vote_evidence, ev->hash) != CMT_OK)
+    /* the hash the host's hand-off carries (DV-14: cmt_evidence_item_hash) */
+    if (cmt_evidence_item_hash(&ev->item, ev->hash) != CMT_OK)
         goto done;
     ev->data.evidence = &ev->item;
     ev->data.evidence_cap = 1;

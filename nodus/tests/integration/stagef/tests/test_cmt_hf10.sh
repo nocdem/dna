@@ -13,8 +13,11 @@
 #   the first boundary above the carrying block, 7/7 roots at X, X + E,
 #   X + 2E, the offender absent from the next set. REASON, read from source
 #   (not from timing): the dispatch's mechanism — a second process with the
-#   SAME validator key and a fresh sign state — cannot connect to the mesh
-#   while the original runs: a second connection with an existing peer id is
+#   SAME validator key and a fresh sign state — cannot reliably connect to
+#   the mesh while the original runs. The p2p peer id IS the identity key
+#   (nodus/src/net/nodus_p2p_host.c:1697 cmt_p2p_pubkey_to_id of the
+#   identity pk), so a second process started with the same identity has
+#   the same peer id, and a second connection with an existing peer id is
 #   REJECTED (shared/dnac/cmt_p2p_switch.c:1070-1090 filter_peer returns
 #   CMT_P2P_ERR_REJECTED_DUPLICATE unless it is a cross-dial of opposite
 #   direction whose dialer id sorts lower, where it REPLACES the old
@@ -22,16 +25,19 @@
 #   outcome is not a function of this script; peer set
 #   shared/dnac/cmt_p2p_peer.c:757-764), and two processes that prevote the
 #   same proposal sign the same BlockID, which is no evidence (a duplicate
-#   vote needs DIFFERENT BlockIDs, plan §5.1 verdict). A wait-and-hope loop
-#   over a race would be flaky, which the project's DETERMINISM rule forbids,
-#   and no fault-inject double-sign exists (only CometBFT's
-#   double_sign_check_height, nodus_witness_cmt_node.c:1855-1860, which
-#   REFUSES the second start). The plan row itself lists "a fault-inject
-#   double-sign build" (§15 T-11, flags column). What is deterministic: the
-#   unit rows (test_hf10_activation F, test_v2_slash, test_cmt_app T-13) and
-#   a harness step that injects two real conflicting votes of a stagef
-#   validator's key — that needs a new tool outside this package's whitelist
-#   (reported to the orchestrator). The nodus-light attack scenario (the other
+#   vote needs DIFFERENT BlockIDs, plan §5.1 verdict); whether the two would
+#   build different blocks at the offender's proposer turn was NOT read. A
+#   wait-and-hope loop over a race would be flaky, which the project's
+#   DETERMINISM rule forbids, and no fault-inject double-sign exists in the
+#   node (the plan row itself lists "a fault-inject double-sign build",
+#   §15 T-11, flags column). The evidence submission method
+#   (nodus_witness_handlers.c:6237 nodus_witness_evidence_submit) takes a
+#   light-client-attack body ONLY (it builds the item with
+#   has_light_client_attack_evidence = true, :6303), so a harness helper
+#   cannot inject a duplicate vote through it; a duplicate vote reaches the
+#   pool only through the consensus state machine's conflicting-vote report.
+#   What is deterministic: the unit rows (test_hf10_activation F,
+#   test_v2_slash, test_cmt_app T-13). The nodus-light attack scenario (the other
 #   T-11 clause) is likewise not staged here. Everything below IS covered.
 #
 # Governing records: the approved plan (§4.1-§4.4 the vote, the edge and the
@@ -884,6 +890,8 @@ cell_read "post-restart" "$(( A - 1 )) $A $(( A + 1 ))" $(( A + 2 ))
 check_legs post "post-restart (tip $CELL_TIP, 7/7)"
 [ "$(cell_lines leg)" = "$(sed -n 's/^leg|//p' <<< "$CELL_EDGE")" ] \
     || die "post-restart: the thirteen leg roots read on seven nodes differ from the six-node edge cell's"
+for n in $(seq 1 "$N"); do require_gen "$n" "$GEN_7" "$H4"; done
+echo "[ok] ruleset-info: generation $GEN_7 on all $N nodes after the restart"
 grep -qF "$EVP_LINE" "$(node_log "$VICTIM")" || die "node$VICTIM, restarted across A, logged no evidence-params line for height $A — it did not apply the edge block after its restart"
 echo "[ok] 7/7 after the restart across A: the full 64-byte global_root and block_id at A-1, A, A+1; the thirteen leg roots on ALL SEVEN nodes equal the six-node cell's; node$VICTIM applied the edge block after its restart (evidence params line)"
 
@@ -962,6 +970,8 @@ wait_all "$vt"
 for x in $(( A - 1 )) "$A" $(( A + 1 )) "$vt"; do diff_full_at "$x" "replay-at-height-$x"; done
 cell_read "post-replay" "$(( A - 1 )) $A $(( A + 1 ))" "$vt"
 check_legs post "post-replay (tip $CELL_TIP, 7/7)"
+for n in $(seq 1 "$N"); do require_gen "$n" "$GEN_7" "$H4"; done
+echo "[ok] ruleset-info: generation $GEN_7 on all $N nodes after the replay (the replayed node included)"
 stagef_sentinel ASSERT_RUN
 floor_diff "post-hf10"
 

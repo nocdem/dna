@@ -1182,14 +1182,8 @@ static int t_param26_single_use_block_path(void) {
     CHECK(probe_install(fx.w, NODUS_RT_GEN_TRIE) == 0,
           "probe runtime table (gen-6 SYSTEM)");
     {
-        uint64_t e_ok = h + GRACE_S;        /* the same effective rule as
-                                             * the control in G2          */
-        for (;;) {
-            int b1 = ((e_ok - 1u) != 0) && ((e_ok - 1u) % E_LEN) == 0;
-            int b0 = (e_ok % E_LEN) == 0;
-            if (!b1 && !b0) break;
-            e_ok++;
-        }
+        /* the same effective rule as the control in G2 */
+        const uint64_t e_ok = eff_ok(h + GRACE_S);
         CHECK(cc_env_build(fx.w, h, P, D7, e_ok, 51, &e1) == 0,
               "a second param-26 envelope, really signed");
         nodus_v2_envelope_t envs[1] = { { e1.bytes, e1.len } };
@@ -1219,15 +1213,9 @@ static int t_param26_single_use_block_path(void) {
                        "param_id = 26") == 0, "control: no param-26 row");
     CHECK(probe_install(fx.w, NODUS_RT_GEN_TRIE) == 0, "control: probe");
     {
-        uint64_t eff1 = h + GRACE_S, eff2, eff3;
-        for (;;) {
-            int b1 = ((eff1 - 1u) != 0) && ((eff1 - 1u) % E_LEN) == 0;
-            int b0 = (eff1 % E_LEN) == 0;
-            if (!b1 && !b0) break;
-            eff1++;
-        }
-        eff2 = eff1 + 3u;
-        eff3 = eff1 + 6u;
+        const uint64_t eff1 = eff_ok(h + GRACE_S);
+        const uint64_t eff2 = eff_ok(eff1 + 3u);
+        const uint64_t eff3 = eff_ok(eff2 + 3u);
         CHECK(cc_env_build(fx.w, h, P, D7, eff1, 41, &e1) == 0,
               "control: first envelope");
         CHECK(cc_env_build(fx.w, h, P, D7, eff2, 42, &e2) == 0,
