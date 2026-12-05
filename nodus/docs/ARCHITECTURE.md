@@ -3706,6 +3706,7 @@ Tier 3 uses the same CBOR wire format as T1/T2 but with DNAC-specific method nam
 | `dnac_msig_addr_history` | Client→Witness | A multisig vault MEMBER's query of the vault address's history: `dnac_addr_history`'s answer (see "Vault-member queries") |
 | `dnac_utxo_proof` | Client→Witness | Query UTXO existence proof |
 | `dnac_light_block` | Client→Witness | One cometbft `LightBlock` for the light client (decision `docs/plans/decisions/2026-10-16-dnac-light-block-rpc.md`, APPROVED B1-B4). Request `{"h": u64}`, 0 = the latest stored block; response `{"h": u64 resolved height (never 0), "lb": bstr — the `tendermint.types.LightBlock` proto, ≤ `NODUS_DNAC_LIGHT_BLOCK_MAX_BYTES` (1 MiB)}`; the commit is the SEEN commit at the latest height, the canonical one below it. Errors: `HEIGHT_TOO_HIGH` (22, above the latest stored block), `NOT_FOUND` (pruned / not held, or no version-3 chain), `INTERNAL_ERROR` (read or encode fault, or an unreadable monotonic clock), `PROTOCOL_ERROR` (malformed request), `RATE_LIMITED` (4, the node-wide limit of `NODUS_LIGHT_BLOCK_RATE_PER_SEC` = 4 builds per second, refused before any store read). Answered to any authenticated session; the pinned-only rule is the client provider's. A peer's word, not a proven RPC (see "Light client packages 2 and 3") |
+| `dnac_light_evidence` | Client→Witness | HF-10 (`nodus_witness_handlers.h`, plan `docs/plans/approved/2026-12-04-hf10.md` §5.4, P-17): a light client (`nodus-light`) submits the light-client-attack evidence it detected. Request `"a": {"ev": bstr}` — the body of the reference's `LightClientAttackEvidence` message (the Evidence wrapper's branch 2); response `"r": {"st": u64}`: 0 added, already known, or the evidence rule set (generation 7) not in force (answered without adding); 1 provably invalid; 2 not judgeable now or a local read failure (nobody is blamed). A malformed body is `PROTOCOL_ERROR`; a node with no evidence service answers `NOT_FOUND`; admission refusals are `RATE_LIMITED`. Order: per-connection bucket (kept in the connection object, before any decode), node-wide pre-decode cap, decode, `ValidateBasic`, the cheap pool checks (rule set in force, not already pending or committed), and only then the node-wide token in front of the expensive commit verification in the pool's `AddEvidence`. See "HF-10" below |
 | `dnac_validator_list_query` | Client→Witness | Paged validator table {status, limit ≤ 256, offset}; per entry `pk`, `self`, `total`, `ext`, `comm`, `status`, `since` and (added after 0.23.12) `dlg` — the validator's delegator count, i.e. how many of its `NODUS_MAX_DELEGATORS_PER_VALIDATOR` (2048, `nodus/include/nodus/nodus_types.h`) slots are filled. `dlg` is `nodus_delegation_count_by_validator`, the same `COUNT(*) FROM delegations WHERE validator_hash = ?` the DELEGATE cap is decided from (`nodus_witness_rt_native.c` `rtn_sys_delegcnt_fetch`); a count that cannot be read fails the reply (never a 0). Old clients skip the unknown entry key; the client SDK reports an older node's reply as `has_delegator_count = 0` (unknown, not 0). Node-local read; no consensus path reads it. HF-6 generation 4 (sub-slice 3e): + `vid` / `owner` bstr(64) per entry, `dlg` counted by validator_id (see "HF-6 sub-slice 3e"); since slice 7a the client SDK decodes them into `validator_id` / `owner_fp` with `has_v2` (see "HF-6 slice 7a"). |
 
 **Deleted 2026-10-15 (operator decision, dead-code scan "Chain side (witness)" /
@@ -10775,8 +10776,12 @@ SHA-256 / line count of the reference files it ports and its `taşınmadı` list
 and every duration (`trusting_period`, `max_clock_drift`, Go `time.Duration` = int64
 nanoseconds) are PARAMETERS. The verifier decides what ONE light client believes and
 is on no consensus path. The trusting period value is the khan's K25-2 (48 hours, an
-operational freshness limit, not a safety bound — nothing punishes a double signer
-today, BUGS Z-12). No source carries that value yet: the client (package 2) takes the
+operational freshness limit, not a safety bound — nothing punished a double signer
+when K25-2 was written, BUGS Z-12; from the generation-7 activation height A the
+evidence pool and the penalty of "HF-10" below punish one, and the 84-epoch bond lock plus
+the evidence window N = 83 E − 1 blocks keep a valid evidence's offender cut-able, while the
+48 h trusting period stays a time limit and N a block count — see "HF-10", light client).
+No source carries that value yet: the client (package 2) takes the
 trusting period as its caller's parameter and hard-codes none (`cmt_light_client.h:35-37`),
 and no caller exists.
 
@@ -10822,11 +10827,16 @@ reference's `mtx` is not ported). First / Last / Before / Prune each select by
 **The provider interface.** `context.Context` has no counterpart (one event loop, the
 `cmt_mem_app_t` precedent): an implementation bounds its own call and answers
 `CMT_LIGHT_PROVIDER_ERR_NO_RESPONSE` when it runs out. `report_evidence` keeps its slot,
-and its implementation is to be "local record only" (Kurultay #25 item 2, stop + local
-record). Its argument is `cmt_pb_evidence_t`, which cannot carry
-LightClientAttackEvidence — the one evidence the reference's light client reports — so
-the detector (package 3) never calls it and keeps the attack as a local record instead
-(`cmt_light_detector.h` DD3, DD4). A networked provider must ALWAYS be a pinned 4001
+and its implementation was written as "local record only" (Kurultay #25 item 2, stop + local
+record). **Superseded for light-client-attack evidence by HF-10** (decision 12 of
+`docs/plans/decisions/2026-11-25-z12-double-vote-penalty.md`; see "HF-10, nodus-light
+sends its detected evidence" below): its argument `cmt_pb_evidence_t` now carries branch 2
+(LightClientAttackEvidence), the detector calls it, and the pinned provider records AND
+sends. The text of the rest of this paragraph is the state before HF-10 (the argument
+type could not carry LightClientAttackEvidence — the one evidence the reference's light
+client reports — so
+the detector (package 3) never called it and kept the attack as a local record instead
+(`cmt_light_detector.h` DD3, DD4)). A networked provider must ALWAYS be a pinned 4001
 session, "never an unpinned provider" (Kurultay #25 item 8) — `nodus_light_provider_init`
 refuses an unpinned client (packages 2 and 3, below).
 
@@ -10861,7 +10871,17 @@ the node-wide `dnac_light_block` limiter — BUGS Z-41 … Z-44 and part of Z-45
   downloader (K25-6), and assignment proofs — light storage waits for HF-7 (K25-7);
 - the evidence + penalty lane is a separate job before mainnet (K25-4). Until it lands
   the honesty assumption is: more than 2/3 of the trusted set honest, at least one
-  provider honest, the root right, no economic punishment.
+  provider honest, the root right, no economic punishment. **This wording applies only
+  BEFORE the generation-7 activation height A (HF-10).** The lane is built in the source
+  (the evidence pool, the penalty, `nodus-light` sending its detected evidence; see
+  "HF-10" below); from A on, evidence that `nodus-light` sends can lead to a penalty on
+  the validators that signed the attack, so "no economic punishment" is no longer the
+  statement for a chain that has passed A. The remaining assumptions (more than 2/3 of
+  the trusted set honest, one honest provider, the root right) are unchanged, and the
+  penalty is applied by the nodes after their own verification, never on the light
+  client's claim (the byzantine list a light client builds is claimed, not verified —
+  `cmt_light_detector.h`). Which chains have passed A is read from the chain
+  (`chain_config_history`, param 26), not from this document.
 
 **Tests** (default build; no compile flags, no environment, no clock; fixed-seed
 ML-DSA-87 keys; safe under `ctest -j`):
@@ -10909,7 +10929,7 @@ light client's own checks make usable (Kurultay #25 item 6 and standing conditio
 | File | Reference (v0.38.26) | What |
 |---|---|---|
 | `shared/dnac/cmt_light_client.{h,c}` | `light/client.go` (1190 lines), `light/trust_options.go` (53), `light/errors.go` | `TrustOptions` + `ValidateBasic`; `NewClient` / `NewClientFromTrustedStore`; `TrustedLightBlock`, `Last/FirstTrustedHeight`, `Update(now)`, `VerifyLightBlockAtHeight(now)` (forwards sequential / skipping, between, backwards), `Cleanup`; witness identities; the local attack record; the attack LOCK (`cmt_light_client_attack_locked` / `_attack_clear`, K25-10) and the pinned wait target (D21). Deviations D1-D21, quirks Q1-Q8 in the header |
-| `shared/dnac/cmt_light_detector.{h,c}` | `light/detector.go` (439), `types/evidence.go:204-318` | `detectDivergence` and everything it reaches except `sendEvidence`; `cmt_light_priorities_equal` (K25-3); `ConflictingHeaderIsInvalid`; `newLightClientAttackEvidence` + `GetByzantineValidators` as a local record; `cmt_light_attack_record_encode`, the record's durable byte form (PROJECT). Deviations DD1-DD10, quirks Q-D1..Q-D6 |
+| `shared/dnac/cmt_light_detector.{h,c}` | `light/detector.go` (439), `types/evidence.go:204-318` | `detectDivergence` and everything it reaches (`sendEvidence` was not ported until HF-10: `cmt_light_detector_send_evidence` is its best-effort form); `cmt_light_priorities_equal` (K25-3); `ConflictingHeaderIsInvalid`; `newLightClientAttackEvidence` + `GetByzantineValidators` as a local record; `cmt_light_attack_record_encode`, the record's durable byte form (PROJECT). Deviations DD1-DD10, quirks Q-D1..Q-D6 |
 | `shared/dnac/cmt_light_store.{h,c}` (package 1, extended) | `light/store/db/db.go` (no counterpart for D9) | D9: the `cmt_light_attack` table and `cmt_light_store_db_save_attack_record` / `_attack_records` / `_clear_attack_records` / `_attack_record` (K25-10) |
 | `nodus/src/witness/nodus_witness_handlers.{h,c}` | `rpc/core/blocks.go:153-174`, `rpc/core/consensus.go:20-45`, `rpc/core/env.go:173-191` | `nodus_witness_light_block_build` (prototype in the `.h`) + `handle_dnac_light_block`: the server side of `dnac_light_block`; the node-wide limiter `NODUS_LIGHT_BLOCK_RATE_PER_SEC`, `nodus_witness_light_block_admit` / `_serve` (no reference counterpart) |
 | `nodus/include/nodus/nodus.h`, `nodus/src/client/nodus_client.c` | `light/provider/http/http.go:70-74` | `nodus_client_dnac_light_block`, `nodus_dnac_light_block_request_encode` / `_decode`, `NODUS_DNAC_LIGHT_BLOCK_MAX_BYTES`; `NODUS_ERR_HEIGHT_TOO_HIGH = 22` in `nodus_types.h` |
@@ -10952,9 +10972,13 @@ and init do not reach it, as in the reference. A conflict that verifies on both 
 STOPS the call with `CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK`; nothing is saved and the
 local record (`cmt_light_client_attack_record`: the conflicting block, common height,
 byzantine validators, total power, a BLOCK's timestamp, plus the caller's `now` and the
-two identities) is what the reference would have sent as evidence. **Nothing is sent to
-any provider** (DD4; Kurultay #25 item 2 / K24 D3 "stop + local record"): the attack
-error says an attack was detected and recorded on this node, not that anyone was told.
+two identities) is what the reference would have sent as evidence. **Before HF-10 nothing
+was sent to any provider** (DD4; Kurultay #25 item 2 / K24 D3 "stop + local record"); **since
+HF-10 the client sends the reference's `LightClientAttackEvidence` (not this local record
+encoding, which stays off every wire) best effort to every provider it holds, AFTER the lock
+and the durable-record attempt** (`detect_divergence`, `cmt_light_client.c`;
+`cmt_light_detector_send_evidence`; see "HF-10" below). The attack error still says an attack
+was detected and recorded on this node, not that anyone was told.
 DD1 is K25-3's full-vector priority comparison (the reference's ProposerPriorityHash
 writes every varint at offset 0, `types/validator_set.go:392-398`). **DD2, the wait:** on
 a lagging witness the reference sleeps `2*maxClockDrift + maxBlockLag` (detector.go:168);
@@ -11011,7 +11035,8 @@ validator — the commit check stops counting there (types/validation.go:289-291
 nothing checked it — is skipped and counted (`n_unknown_signers`) instead of failing the
 build. ⚠ The byzantine-validator list is the validators the two commits CLAIM signed,
 not ones proven to have signed (DD6 F4, `cmt_light_detector.h:205-214`): the future
-K25-4 evidence work must verify each named signature before it blames anyone.
+K25-4 evidence work must verify each named signature before it blames anyone — HF-10 does:
+the full node recomputes and verifies the evidence itself (`cmt_evpool.c`) and never takes this list on the light client's word.
 
 **The RPC and the provider.** `dnac_light_block` (wire in `nodus.h:1656-1680`; method
 row in §15): request `{"h"}`, 0 = latest; response `{"h", "lb"}` with `"lb"` the
@@ -11055,7 +11080,7 @@ because an unnamed error is outside the light client's benign set (light/client.
 reference's only transient refusal, a timed-out request, ends in ErrNoResponse
 (http.go:200-210); and rc -1 → NO_RESPONSE, where the reference's default branch returns
 the raw error (http.go:205-207), so a provider whose session is down is kept. No retry is
-done in the provider: the client asks another one; `report_evidence` is a local record only (a WARN line and a counter).
+done in the provider: the client asks another one; `report_evidence` was a local record only (a WARN line and a counter) — since HF-10 it also sends a light-client-attack evidence over the pinned session (`dnac_light_evidence`, counters `evidence_sent` / `evidence_acked`).
 The provider does NOT run `LightBlock.ValidateBasic` itself (a deviation from
 `http.go:91-95`): the client does, D15.
 
@@ -11291,7 +11316,8 @@ judged after 2 × 10 + 10 = 30 s (`:139-142`, the message at `:1100-1104`).
 prefix, common height, byzantine validators named, whether the record is already
 durable) and how to clear it; `run` keeps calling `Update` while locked, because a record
 whose store write failed is written again at the start of every locked call (`:42-45`,
-`print_attack` `:810-835`, `:1105-1115`). Nothing is sent to any node.
+`print_attack` `:810-835`, `:1105-1115`). The printout itself sends nothing; the evidence send
+is the provider's (HF-10, "HF-10" below), made by the client when the attack is detected.
 
 **The clock.** `now` for the light client is this machine's wall clock (C11
 `timespec_get`, UTC) — what the reference light client takes from `time.Now()`; it
@@ -12085,6 +12111,301 @@ together with the shadow run (operator 2026-11-07); when the shadow run is remov
 harness scenario `nodus/tests/integration/stagef/tests/test_cmt_hf9.sh` (stagef README). Oracles: `nodus/tests/vectors/hf9_kat_oracle.py`, `shared/dnac/tests/hf9_vote_oracle.py`,
 `nodus/tests/integration/stagef/tests/hf9_xor_oracle.py`.
 
+### HF-10 — rule-set generation 7: the evidence pool, the penalty, the validator / delegation / slashing / evidence / chain-config trie legs, Z-32, Z-22, Z-04 and the vesting lock mechanism (branch `main-hf10-docs`, packages WP1-WP8; no version, not voted — this section records no activation height and no deployment)
+
+Plan `docs/plans/approved/2026-12-04-hf10.md` (operator 2026-12-04: "onayliyorum"); operator answers
+`docs/plans/decisions/2026-12-04-hf10-blueteam-answers.md` (items 1-9); penalty record
+`docs/plans/decisions/2026-11-25-z12-double-vote-penalty.md` (decisions 1-12); Kurultay #25 summary
+`docs/plans/decisions/2026-10-16-kurultay-25-summary.md` (K25-2, K25-4, item 2 and its 2026-11-26 change note);
+failed-transaction decision `docs/plans/decisions/2026-09-25-failed-tx-pays-fee.md`; clock/reference pin
+`docs/plans/decisions/2026-09-30-cometbft-pin-v0.38.26.md`. The activation height is the operator's, chosen at vote
+time; the vesting schedule values are the operator's and are in no source (the mechanism only, below). The code
+is the contract: every name below is in the tree; where the plan and the code differ, the code is described.
+The evidence reference is CometBFT v0.38.26 (`evidence/pool.go`, `evidence/verify.go`, `evidence/reactor.go`,
+`types/evidence.go`); the penalty reference is the Ethereum consensus-specs v1.6.1 `slash_validator` /
+`process_slashings` (`phase0/beacon-chain.md`, `electra/beacon-chain.md`) with the operator's deviations
+(rate, timing, destination).
+
+**What is inert before A.** Every rule below is gated on the generation of the committed rule-set registry. Until
+the param-26 edge, the registry is at generation 6 and a node with the HF-10 binary decides every block as the
+previous binary did (the evidence pool answers as the empty binding did; the second capture gate is 0 so the 18 new
+triggers write nothing; phase 6d' and step 1d do not run; the client builders keep their generation-6 bytes). The
+schema migration to S21 (below) is the only thing a node with the new binary does differently before the vote.
+
+**Generation 7 and the vote (param 26 `RULESET_GEN_SLASH`).** `NODUS_RT_GEN_SLASH` = 7, base `NODUS_RT_GEN_SLASH_BASE`
+= `NODUS_RT_GEN_TRIE` (6) (`nodus_witness_runtime.h`); the SYSTEM and CORE descriptors are the generation-6 ones with
+only `ruleset_version` moved (SYSTEM 12 → 13, CORE 11 → 12: `nodus_ruleset_pins.h` `NODUS_PIN_G7_SYS_RULESET_VERSION`
+13, `NODUS_PIN_G7_CORE_RULESET_VERSION` 12); neither the rule lists, the type lists nor the policy lists changed — the
+version bump is itself the rule (every generation-6 envelope carries the old ruleset hash and is refused from A),
+and generation 7, like 3-6, exists only in an EVM-enabled build (`NODUS_RT_GEN_MAX`). `NODUS_PIN_GEN_COUNT` is 7 for
+clients. Param 26 is `DNAC_CFG_RULESET_GEN_SLASH` = `DNAC_CFG_PARAM_MAX_ID` (`dnac.h`, mirrored `CC_PARAM_RULESET_GEN_SLASH`
+in `nodus_witness_chain_config.c`, pinned by static asserts). Its value is exactly **D7**, `DNAC_CFG_RULESET_GEN_SLASH_D`:
+the first 8 bytes big-endian, top bit cleared, of the ROLEGEN constructor `dna_rolegen_vote_digest(7, 6, SYSTEM-gen-7
+hash, CORE-gen-7 hash, spec version 1, Foundation owner, 6 constants)` — a 272-byte preimage (the HF-6 / HF-7 / HF-9
+constructor, no new hash construction). The six constants are `DNAC_HF10_BASE_CUT_NUM` 1, `_BASE_CUT_DEN` 100,
+`_CORR_MULT` 3, `_WINDOW_EPOCHS` 84, `_MAX_AGE_BLOCKS` = 83 E − 1 and `_MAX_AGE_DURATION_NS` 1. **Because N = 83 E − 1 follows
+the compiled epoch length, D7 depends on it:** 0x71dfb510f0efea1e (8205476130458692126) at E = 720 (production),
+0x103c03900c6d770b at E = 15 and 0x625ef29093bf70d9 at E = 30 (the harness builds); any other E has literal 0 and the
+runtime selfcheck refuses to start unless the build defines `DNAC_CFG_RULESET_GEN_SLASH_D` itself (together with
+`DNAC_HF6_FOUNDATION_OWNER`). An EVM-enabled build re-derives D7 at every start (`nodus_runtime_gen7_vote_digest`,
+`nodus_witness_runtime.c` selfcheck) and refuses to start on a mismatch; independent oracle
+`shared/dnac/tests/hf10_vote_oracle.py` (with its output file). Every node prints, right after the D6 line,
+`HF-10 rule-set generation 7 vote D7 0x<16 hex> (param 26 RULESET_GEN_SLASH, switch spec v1, epoch length <E>), built from git commit <sha>`
+(`nodus_witness.c`, tag `WITNESS`). Vote rules (scalar rule and `nodus_chain_config_stateful_rules_ex`, param 24's shape):
+the value is exactly D7; (a) single use — any committed param-26 row refuses every further vote; (b) HF-2 active;
+(c) judged under generation EXACTLY 6; (d) A − 1 is not an epoch boundary; (e) A is not an epoch boundary. Grace
+class SAFETY (`DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS`, 17 280 in a production build; operator answers item 6, P-1 as
+listed). `nodus-cli chain-config propose --param RULESET_GEN_SLASH` names it.
+
+**The edge — phase 6b'''''' (`phase_6b_gen7_edge`, `nodus_witness_v2_apply.c`).** At the END of block A − 1, after
+6b''''' (the generation-6 edge), before 6b'' and 6c, when the param-26 row is present at A and absent at A − 1 (a failed
+read is a FAULT, never "not the edge"): (1) the value must be this build's D7 and the build must carry generation 7;
+(2) the schema must be EXACTLY S21; (3) `nodus_witness_domreg_generation_switch(6, 7)` for SYSTEM and CORE ("registry
+is not generation 6" is a FAULT); (4) `nodus_witness_v2_trie_g7_edge`: the 42 dirty-capture triggers and the S21 shape
+verified, the one-time build of legs 9-13 from the rows as they stand after A − 1's items and earlier phases (rows
+`ORDER BY` primary key through the loaders' row checks, `root_inc == root_full` per leg or FAULT, then the
+`v2_trie_roots` rows 9-13), ZERO dirty rows asserted for legs 9-13, and the second capture gate set to 1 — all inside
+the block's transaction; it does NOT clear `v2_trie_dirty`, so the leg 1-8 keys captured earlier in A − 1 stay for
+the 8-pre flush; (5) SYSTEM and CORE are declared touched; (6) `blk->out_gen7_edge` is set, and the host's
+FinalizeBlock(A − 1) answers a consensus-parameter update carrying the evidence parameters N = `DNAC_HF10_MAX_AGE_BLOCKS`
+and D = 1 ns with `max_bytes` restated at the value in force (`nodus_witness_cmt_app.c`; the update governs height A;
+it is a pure function of the applied block, so a replay of A − 1 answers the same update). INFO line (tag
+`W_V2APPLY`): `HF-10: rule-set generation 6 -> 7, legs 9-13 built and the second dirty capture on at the end of height <A-1> (param 26 RULESET_GEN_SLASH, D7 0x…); height <A> is judged under generation 7`.
+Block A − 1's own evidence is NOT recorded: phase 6d' is gated on the generation at the START of the block, which for A − 1
+is 6. Items of A − 1 are judged by generation 6; its roots are already SYSTEM `NDS.SYS.v8`; from A everything is
+generation 7's. The cost of the edge build is O(rows) of the `validators`, `delegations` and `chain_config_history`
+tables (the `validators` table keeps every validator ever staked); the plan names T-5 (edge cost at live counts and at
+524 288 delegations, under ASan) as a test still to be written (WP9).
+
+**Schema S21** (`nodus_witness_v2_schema.h`, `nodus_witness_db_migrate_v2s21`, called from `witness_open_migrate_s20` at open):
+S21 = S20 + `v2_slash_record`, `v2_evidence_committed`, `v2_evidence_pending`, `v2_trie_state_g7`, `v2_trie_dirty2`,
+the 18 generation-7 dirty-capture triggers (three per rooted source table: `validators`, `v2_validator_roles`,
+`delegations`, `v2_slash_record`, `v2_evidence_committed`, `chain_config_history`; gated `WHEN (SELECT capture FROM
+v2_trie_state_g7 WHERE id = 1) = 1`) and `v2_validator_totals` with its three ungated triggers (table rows under
+"Witness Database Schema"). One atomic rung: S16-S20 chains are taken to S21 in place inside one transaction, the log
+carries `schema S<n> -> S21 (empty tables and the seeded supply / validator totals; no root moves) for <db path>`, a
+failed migration rolls back and refuses the database; version 22+ fails closed. The S20 rung itself now refuses any
+database above 20. The previous binary does not open an S21 database, so a rollback needs the pre-S21 copy of the
+data directory (`DEPLOY_RUNBOOK.md` §4.1, §2.2). Every S20 gate that accepted S20 also accepts S21, including the
+generation-6 edge's schema check.
+
+**The second capture gate and the flush.** The existing one-row `v2_trie_state` cannot take a second value, and the
+S21 triggers must not capture leg 9+ keys under generation 6 (the generation-6 flush drains legs 1-8 only and phase
+13-bis faults on any leftover dirty row). So `v2_trie_state_g7(id = 1, capture)` is written 0 by the S21 rung and 1
+only by the edge (`nodus_witness_v2_trie_set_capture_g7`); a generation ≥ 7 genesis is not delivered (the plan's DF-4,
+deferred with the mainnet genesis work). The block-start check `nodus_witness_v2_trie_gate_check(w, gen)`: generation
+≤ 5 → both gates 0; generation 6 → first 1, second 0; generation ≥ 7 → both 1 with the S20 shape (24 triggers) and
+the S21 shape (the six tables, 18 + 3 triggers) intact. The 8-pre flush is `nodus_witness_v2_trie_flush_for_generation`:
+ceiling `NODUS_V2_TRIE_LEGS` (8) below generation 7 and `NODUS_V2_TRIE_LEGS_G7` (13) from it, judged on the post-6c
+working set; phase 13-bis counts both dirty tables.
+
+**The five new keyed-trie legs** (`nodus_witness_v2_trie.h`, the HF-9 trie machinery unchanged): leg 9 validators
+(`validators` ⋈ `v2_validator_roles`; key = validator_id, 64 raw bytes; value SHA3-512(0x00 ‖ D), D = SHA3-512(0x02 ‖
+the 5389-byte v2 validator body)); leg 10 delegations (key = delegator_hash[64] ‖ validator_hash[64], 128 raw; value
+SHA3-512(0x00 ‖ SHA3-512(0x03 ‖ the 144-byte body))); leg 11 slash records (key validator_id; value SHA3-512(0x00 ‖
+`dna_v2_slashrec_leaf_hash`)); leg 12 committed evidence (key = evidence hash; value SHA3-512(0x00 ‖
+`dna_v2_evcommit_leaf_hash`)); leg 13 `chain_config_history` (key = param_id u8 ‖ effective_block BE8, 9 bytes; value
+the existing chain-config leaf hash over the 33-byte record). Legs 10 and 13 have two-column keys and write
+`v2_trie_dirty2`; legs 9, 11, 12 write `v2_trie_dirty`. Leaf layouts (`ledger_roots_v2.h`): the slash-record
+inner hash is SHA3-512(TAG16 "NDS.SLASHREC.v1" ‖ validator_id[64] ‖ kind(1) ‖ infraction_height(8 BE) ‖
+evidence_block(8 BE) ‖ cut_boundary(8 BE) ‖ q(8 BE) ‖ status(1) ‖ cut_source(1) ‖ cut_amount(8 BE)) — a 123-byte
+preimage, widths decided by the operator (answers item 8, "a"); the committed-evidence inner hash is SHA3-512(TAG16
+"NDS.EVCOMMIT.v1" ‖ hash[64] ‖ evidence_height(8 BE)) — 88 bytes; TAG16 = the tag zero-padded to 16 bytes. Composition
+(**SYS v8**): `system_state_root` v8 = SHA3-512("NDS.SYS.v8" ‖ fourteen legs) (`dna_v2_system_root_v8`,
+`nodus_witness_system_root_v8`), legs in order validator root (L9), delegation root (L10), chain-config root (L13),
+validator-set root (L7), domain registry, manifest, attendance (L8), treasury, storage (`NDS.STOR.v3`), bcopy, vstat,
+stmem — the twelve legs of SYS v7 in v7 order with the first three replaced as named — then slash-record root (L11) and
+committed-evidence root (L12). Selected only by a SYSTEM runtime of generation ≥ 7; the per-block full scan of
+validators, delegations and `chain_config_history` ends from the edge. CORE's composition is unchanged. The proof
+service's leg range is 1..13 from the SLASH generation (`NODUS_STATE_PROOF_LEGS` 13, `NODUS_STATE_PROOF_KEY_MAX` 128;
+`dna_v2_state_proof_cp_verify_v8` over the SYS v8 sequences: leg 9 position 0, leg 10 position 1, leg 11 position 12,
+leg 12 position 13, leg 13 position 2); the service itself is still enabled by no production code (see HF-9 above).
+The supply check reads the trigger-kept `v2_validator_totals` instead of summing `validators` (S21).
+
+**The evidence pool** (`shared/dnac/cmt_evpool.{h,c}`, `cmt_evr.{h,c}`, `cmt_evidence.{h,c}`; the node binding
+`nodus_cmt_evbind_t` in `nodus_witness_cmt_host.{h,c}`; the reactor part in `nodus_witness_p2p.c`). CometBFT's
+`evidence/` package ported with HF-10's rule changes:
+- *Gating by generation.* The pool is active iff the generation of the COMMITTED registry is ≥ 7 (`node_ev_active` in
+  `nodus_witness_cmt_node.c`, the reader phase 6d' uses; a read failure is a FAULT, never "inactive"). While inactive it is the empty
+  binding of before: pending evidence none, add / update / report ignored, `check_evidence` accepts any duplicate-vote list
+  and REFUSES a light-client-attack item (the host refuses branch 2 before the binding is asked), no gossip, and the
+  submission method answers `st` 0 without adding. A binding failure at start stops the node (running generation 7 on
+  the empty pool would record unverified evidence).
+- *Wire.* The Evidence wrapper (`cmt_pb_evidence_t`) now carries branch 2 (`has_light_client_attack_evidence`, the raw
+  body of the reference's `LightClientAttackEvidence`); the identity hash of that item covers only the conflicting
+  header's hash and the common height (reference `Hash()`, ported verbatim including its `Size-1` copy), the evidence-list
+  leaf is the canonical re-marshal. Hash = SHA3-512, address = 32 bytes, signatures ML-DSA-87 (the existing
+  substitutions).
+- *Verification.* Duplicate vote: two valid signatures of the offender's key over `VoteSignBytes`, same height / round /
+  type, different BlockIDs, key in the stored validator set at the evidence height, powers equal to the set's. Light-client
+  attack: lunatic (the common-set signatures of a conflicting header that is invalid against the trusted header) and
+  equivocation (a verified signature in the conflicting commit AND a commit signature in the node's own stored commit at
+  that height, same round); amnesia names nobody. The light client's own byzantine list is claimed, never trusted: the
+  full node recomputes it.
+- *Verdict classes (deviation DV-15), `cmt_evpool_judge`.* For block b (state after b − 1) an item is classified by
+  predicates over b, the item's own bytes and committed state, in this order, never by what a store lookup returns: height
+  ≥ b (incl. above the tip), a duplicate vote or light-client attack whose expiry (b − 1) − height > N, a light-client attack
+  with common height b − 1, and one whose conflicting height ≥ b − 1 are answered without loading any header
+  (`CMT_EVV_REJECT` / `CMT_EVV_NOTYET`: a REJECT for a block, never blamed at intake); every other item gets the reference
+  verification. Only a store READ FAILURE on data every node holds is `CMT_EVV_FAULT` (the node does not vote). Expiry is
+  judged from heights alone: D = 1 ns makes the reference's "both halves exceeded" test a block-height test, so evidence
+  in block b is valid iff (b − 1) − height ≤ N, N read from the vote-bound constant `nodus_cmt_hf10_max_age_blocks` (83 E − 1: 59 759 at E = 720, 1 244 at E = 15), not
+  from the stored parameters (those feed the pool's node-local pruning and the retention floor). A committed-set hit and an
+  in-block duplicate hash are REJECT. The committed set is the ROOTED `v2_evidence_committed`, read from committed state
+  after b − 1 through `committed_has` (outside any open block transaction); a pending entry may skip only the signature
+  re-verification (DV-16; a light-client-attack item is always re-verified). Intake (gossip, the submission method, the
+  consensus buffer) runs the same predicates but never returns the FAULT class and never blames a sender for "cannot judge".
+- *Proposer filter (DV-16, B-2).* `cmt_evpool_pending` runs the same committed-state predicate on every pending candidate in
+  (height, hash) order, skips and deletes a failing one, and applies the item cap (`NODE_DEFAULT_MAX_EVIDENCE` = 8,
+  `nodus_witness_cmt_node.c`) and the byte cap to the candidates that pass, so an expired pending item cannot stall the chain.
+- *Reactor.* Channel 0x38 (priority 6, 1 MiB messages), per-peer broadcast every 10 s with the reference send rule
+  `peerHeight − maxAge ≤ evHeight < peerHeight`, receive through `cmt_evr_receive` (an undecodable, over-bound or provably
+  invalid item stops the peer; known or not-yet-judgeable items are skipped), gated on the pool being active; a peer of an
+  older build that does not list 0x38 is never sent to. The consensus buffer holds at most `CMT_EVPOOL_BUFFER_MAX` (64)
+  conflicting-vote pairs awaiting Update; Update turns them into duplicate-vote evidence using the stored header time and set.
+- *Hand-off to the application.* All four request builders call `nodus_cmt_evidence_to_abci`, which builds one Misbehavior
+  per duplicate-vote item and one per byzantine validator of a light-client-attack item, plus (HF-10 deviation DV-14) the
+  hash and the item's OWN height of every evidence item and (P-4 option 1, operator "1 a") the CONFLICTING height of each
+  light-client-attack entry; the application copies them into the block record (`nodus_v2_misbehavior_t`,
+  `nodus_v2_evidence_item_t`), so a handshake replay delivers the same hashes and writes the same committed-evidence rows.
+- *Submission method `dnac_light_evidence`* (`nodus_witness_handlers.{h,c}`): see the method row in §15. The limiter
+  rates in the source are placeholders to be set by measurement: `NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC` 1 (node-wide
+  token, taken only for a valid new item) and `NODUS_EVIDENCE_CONN_RATE_PER_SEC` 2 (per connection, a
+  theoretical-arrival-time bucket kept in the connection object, `nodus_tcp_conn_t.evidence_tat_ns`).
+
+**The penalty (Z-12 part B)** (`nodus_witness_v2_slash.{h,c}`; every non-zero return is a node FAULT, never a verdict).
+- *Phase 6d'* (`nodus_witness_v2_slash_record_block`, after the attendance credit and before the boundary, only when the
+  generation at the START of the block is ≥ 7): for each Misbehavior in block order resolve the offender from ROOTED state
+  only — the one validator-set snapshot of the epoch containing m − 2 (`authority_for_height`; heights below 2 use epoch 0),
+  m = the Misbehavior's height, and for a light-client attack not found there, the snapshot at its conflicting height (P-4
+  option 1: a crafted equivocation may therefore mix power V from the conflicting set with total T from the common set);
+  zero or two matches in one snapshot, an absent snapshot or a validator_id with no row is a FAULT. If no record exists for
+  that validator_id (once per validator) insert a `v2_slash_record` row (status 1, `cut_boundary` X, q); then one
+  `v2_evidence_committed` row per evidence item (a duplicate hash is a FAULT). SYSTEM is declared touched when a row was
+  written.
+- *Timing.* X = the first epoch boundary STRICTLY above the carrying block b (`nodus_v2_slash_cut_boundary`; X = b + E when b
+  is itself a boundary, X ≤ b + E in every case): the operator's "at the epoch end", not the block that carries the evidence.
+- *Step 1d of the epoch boundary* (`nodus_witness_v2_slash_boundary`, between 1c payday and 2 graduation; runs only when the
+  boundary's one key-generation read is ≥ 7): over every record with `cut_boundary == X` and status 1 in validator_id ASC —
+  Q_X = Σ q over records whose `cut_boundary` ∈ [X − (W − 1)·E, X], W = `NODUS_V2_SLASH_WINDOW_EPOCHS` = 84, each validator
+  once, summed in validator_id ASC with checked adds, computed once before any cut; q_j = floor(V_j · 2^32 / T_j) with a
+  128-bit intermediate, UNCAPPED (V_j > T_j is reachable only in a crafted P-4 option 1 equivocation; the cut is bounded by
+  min(3 · Q, S) anyway); corr = floor(B · min(3 · Q_X, 2^32) / 2^32); **cut = min(B, floor(B / 100) + corr)** (checked
+  arithmetic). B = the offender's `self_stake` (ACTIVE, ELIGIBLE, RETIRING, AUTO_RETIRED: `cut_source` 1), or for an UNSTAKED offender
+  the amount of its still-locked bond coin (`cut_source` 2), found by probing at most `NODUS_V2_SLASH_COIN_PROBE_MAX` (84)
+  boundaries for the graduation coin id (`grad_id(chain, H, key)` → nullifier); an absent coin is a FAULT (U-14: only the CORE
+  executors delete `utxo_set` rows, and each refuses a locked input). A 100 % cut deletes the coin, a smaller one reduces its
+  amount in place. The cut is credited to `supply_tracking.reward_pool` (an absolute write bound to the observed value) —
+  nothing is burned, the delegators are never cut and keep the normal 12-epoch release lock. An ACTIVE / ELIGIBLE offender
+  becomes AUTO_RETIRED with `active_count` − 1 once (a RETIRING row is decremented by its own graduation, an AUTO_RETIRED one
+  already left at Rule N). The record then reads status 2 with `cut_source` and `cut_amount`. After the loop, rows of
+  `v2_evidence_committed` with height < H − 1 − N are deleted (every boundary, records or not). Graduation (step 2) runs after
+  the cut, and from generation 7 a 100 % cut (`self_stake` 0) releases no zero-amount bond coin. Rule N, the flips and
+  `commit_next` (steps 3-5) see the post-cut state, so the next validator list excludes the offender while the already-frozen
+  list of the epoch starting at X still contains it (the operator's R18 reading); the remaining self-stake returns through the
+  normal 84-epoch graduation lock. The step's CORE effects (pool credit, coin change) are declared (`n_slash_cuts`,
+  `slash_cut_total` in `nodus_v2_epoch_result_t`); an empty next set halts the chain by the existing "an epoch with nobody
+  allowed to vote" failure (decision 10, "6 a": reference behaviour).
+- *Why N and W.* N = 83 E − 1 (bound into D7) keeps every valid evidence's offender's bond coin locked at the cut
+  (N ≤ 84 E − 3 is the bound the proof in the plan derives); W = ceil(N / E) + 1 = 84 epochs.
+
+**Z-32 — the kind-3 signer signs the descriptors** (`nodus_witness_rt_native.c` `nodus_rt_msig_auth_digest`): from
+generation 7 a kind-3 (multisig vault) signer signs SHA3-512(TAG16 "NDS.MSIGAUTH.v1" ‖ leg_auth_digest[64] ‖ dcount u8 ‖
+addr[64] × dcount), the addresses (SHA3-512 of each carried descriptor) in the carried strictly ascending order, instead of
+the bare leg digest. The node's auth hook frames the signer section without verifying, parses the descriptors, derives the
+bound digest and only then verifies every signature against it (reverse of before); kind 1 and 2 signers are unchanged,
+as are AUTHCTX, `intent_id` and `tx_id`. Covered legs: every leg with auth kind 3 (SPEND, BURN, TOKEN_CREATE,
+NAME_REGISTER, SYSFUND, EVMFUND, SYSTEM). Clients: `nodus_v2_msig_auth_digest`, `nodus_v2_msig_sign_digests`.
+
+**Z-22 — the chain id in the CORE wire output identity and the settlement tx_hash**: from generation 7 a CORE wire output
+is stored under SHA3-512(TAG16 "NDS.OUTID.v1" ‖ chain_id[32] ‖ fp_hex[128] ‖ seed[32]) (`nodus_rt_core_wire_out_id`);
+existing UTXOs keep their keys. The engine's settlement `tx_hash` of the payday and of the graduation-delegation release
+is SHA3-512(TAG16 "NDS.SETTLE.v2" ‖ chain_id[32] ‖ height u64 BE) (`nodus_witness_v2_settlement_tx_hash_v2`), the
+earlier one below. Describer callers choose the identity of the generation that applied the block
+(`nodus_rt_native_block_oid_chain`, `nodus_rt_native_describe_leg_ex`). `nodus_witness_v2_runtime_for` stops conflating its
+failure classes: `NODUS_V2_RTFOR_ABSENT` (1, no such domain), `NODUS_V2_RTFOR_UNCARRIED` (2, registered but inactive, or the
+committed tuple is not in the runtime table), −1 a registry read fault; every caller still tests `!= 0` and the claim
+admission names the classes from generation 7. Not changed: Z-09 (an output id is not bound to the transaction).
+
+**Z-04 — a failed item pays its fee** (`nodus_witness_v2_apply.c` `cmt_fee_charge`, `nodus_witness_runtime.h`
+`nodus_rt_core_fee_coin` / `nodus_rt_core_fee_refund_id` / `nodus_rt_core_fee_charge_result`):
+- *P_fee*, the one predicate shared by CheckTx and the charge: take the envelope's first CORE leg that carries inputs; walk
+  its inputs in list (ascending nullifier) order; the first input whose token is native is the fee coin. P_fee holds iff every
+  input up to and including it is present, the fee coin is unlocked at the block height, owned by that leg's authorization
+  verdict (the `rtn_input_owned` rules) and its amount ALONE ≥ `fee_amount`. An absent input before the first native one
+  means no charge. Fee 0 (SYSTEM-only) envelopes pay nothing. Answers `NODUS_RT_FEE_HOLDS` / `NODUS_RT_FEE_NO` /
+  `NODUS_RT_FEE_NONE`.
+- *CheckTx.* From generation 7 the dry run (a new entry and every recheck) also requires P_fee against committed state; an item
+  failing it is refused at admission (`NODUS_V2_TX_ERR_FEE`).
+- *The charge.* An item that fails with code `ERR_EXEC` (the only code reached after a successful authorization stage) is, from
+  generation 7, charged after its savepoint rolled back, under a new savepoint, if P_fee holds against the state at that point:
+  the fee coin is deleted, `reward_pool` += fee, a refund coin (owner = the fee coin's owner, amount = coin − fee, native,
+  unlock 0, `tx_hash` = `intent_id`, output index 300, identity SHA3-512(`intent_id` ‖ 0x24 ‖ u32be(300)); none if the
+  remainder is 0) is created, and **a row for the item (wire id, `intent_id`, expiry) is written into the existing
+  `v2_replay` relation** (operator "yaz", P-20 option (i)) so the existing replay guard refuses any later copy; CORE is
+  declared touched. The charge is a constant-size write, not metered.
+- *No-charge class.* The signing context excludes `auth_data`, so a proposer could swap a co-signer's authorization and
+  make a check that reads an authorization verdict refuse an item whose fee-leg signature is valid. From generation 7 such a
+  refusal (owner, signer, descriptor, quorum, input ownership, the EVM prologue's cross-leg signer binding, SYSTEM quorum
+  checks) returns `NODUS_RT_REFUSE_AUTHBIND` (−3), which the engine maps to the new item code `NODUS_V2_TX_ERR_AUTHBIND`
+  (10) and which charges nothing; below generation 7 the hooks keep −1 byte for byte. An EVM item whose execution fails is
+  APPLIED with its fee and never reaches this path (no double charge).
+- *Client mirror.* The shared builders apply the first-native-input rule on the wallet side (operator answer "a" to finding
+  C-2): see "Client builders" below and `messenger/docs/functions/ledger.md` §34.
+
+**Vesting — the lock mechanism only.** A UTXO's `unlock_block` is in the root and every input-consuming executor already
+refuses a locked input (`unlock >= height`). Genesis config_version **6** (`NODUS_V2_GEN_CONFIG_VERSION_V6`,
+`nodus_witness_v2_gen.{h,c}`, `nodus_v2_gen_config.{h,c}`): the version-5 document whose `[genesis_output]` entries each carry
+`unlock_block` (u64, 0 .. INT64_MAX, default 0, 80 bytes per entry instead of 72) — a coin is unspendable up to and including
+block `unlock_block` and spendable from `unlock_block + 1`; a nonzero value under config_version 5, inside an `[allocation]`
+block (operator answers item 9, option (b): claimable allocations cannot be locked), above INT64_MAX or malformed is
+refused; a version-5 document keeps its exact bytes; the output identity stays index-based. `check_genesis_conf.sh` accepts
+the key (at most 18 digits). The cap on genesis outputs stays `NODUS_V2_GEN_MAX_GENOUTS` (64). Recorded, not in any source: the operator's
+schedule (several outputs per person with stepped unlock heights; Founder 5 % in five outputs of 1 %, the first unlocked
+at genesis and one every six months, answers item 9) — no schedule value is written by any tool, and which supply figure,
+address and other people's shares apply is still open. The mechanism is exercised by `test_hf10_vesting`; no tool writes a schedule.
+
+**Light client — nodus-light sends its detected evidence** (`cmt_light_detector.{h,c}`, `cmt_light_client.c`,
+`nodus_light_provider.{h,c}`; decision 12, change note in the Kurultay #25 record): Kurultay #25 item 2's "stop + local
+record" becomes "stop + local record + send" for light-client-attack evidence. On a detected attack the client (1) sets the
+lock (K25-10), (2) attempts the durable record, (3) then calls `cmt_light_detector_send_evidence`, which hands each built
+evidence (against the primary unless missing, then against the witness when present) to `report_evidence` of EVERY provider the
+client holds, as the reference's `LightClientAttackEvidence` message in the wrapper's branch 2 — never the local record
+encoding of DD3, which stays off every wire. The pinned provider logs at WARN and counts the evidence as before
+(`evidence_recorded`), then, for branch 2, sends it over its own pinned 4001 session with `dnac_light_evidence`
+(`evidence_sent` counts requests sent, `evidence_acked` well-formed replies — `nodus_light_provider_evidence_reply_ok` parses
+the reply strictly); a refusal, a timeout or a down session is logged and changes no return value and neither the lock
+nor the record; an unpinned client cannot be initialised and so never sends; a duplicate-vote evidence is only recorded. The
+send runs after the lock and after the durable-write ATTEMPT, whether or not that write succeeded. **Honesty wording.**
+K25-4 ("no economic punishment") describes the light client's assumptions BEFORE the activation height A only: from A the node
+verifies the evidence itself and, if valid, the penalty above lands on the validators that signed the attack. The K25-2 48 h
+trusting period is a time limit and the evidence window N is a block count (N = 83 E − 1 blocks); the node does not claim
+that they coincide — at the 60 480-block / 3.5-day pace recorded in K25-2, N ≈ 3.4 days exceeds 48 h, but if blocks run
+faster, evidence of an attack inside the trusting period can already be expired. `nodus-light`'s `NODUS_LIGHT_GEN_MAX` is
+generation 7; `nodus-light` still computes no state root.
+
+**Client builders** (`nodus/include/nodus/nodus_v2_spend.h`, `nodus_v2_{spend,msig,name,stake,evm}.c`, the wallet module
+`web-wallet/crypto/nodus-send-wasm.c` and its built `web-wallet/src/nodus/send.wasm`, shared by the web wallet, Connect and
+the extension; the signatures and error codes are in `messenger/docs/functions/ledger.md` §34): at the CORE ruleset version
+of generation 7 or later (`nodus_v2_core_version_is_gen7`) the builders derive the Z-22 output ids with the chain id, sign the
+Z-32 digests for kind-3 legs and select native inputs under the first-native-input rule; below generation 7 every function
+reproduces today's bytes. A wallet with only sub-fee coins cannot send after the activation (clear error), and some sub-fee
+coins may never be consolidated — the recorded side effects of the operator's answer "a". The client's P_fee mirror covers
+kind, order and amount only (the node also checks presence, lock and ownership; the client selects from its own unlocked,
+owned coins).
+
+**Tests written for HF-10** (named only; this section records no run): `test_hf10_trie_legs`, `test_hf10_activation`,
+`test_hf10_kat`, `test_hf10_z22`, `test_hf10_z32`, `test_hf10_z04`, `test_hf10_vesting`, `test_hf10_client_fee_coin`,
+`test_hf10_client_ids`, `test_hf10_client_evidence`, `test_v2_slash`, `test_v2_slash_chain`, `test_cmt_evidence`,
+`test_cmt_evpool` (`nodus/tests/`), `shared/dnac/tests/hf10_vote_oracle.py`. **Not written yet:** a Genesis Protocol harness scenario
+for generation 7 (none exists under `nodus/tests/integration/stagef/tests/`), the edge-cost measurement at live counts, a
+real second vote through SYSTEM, replay across A, and the activation scenario at the short epoch length.
+
+**What is not in this section:** an activation height and the vote itself (the operator's), the vesting schedule values, a
+generation ≥ 7 genesis, Z-33 (not changed by this hard fork, operator: "biri bunu yaparsa 128 tane validatore ihtiyac
+duyar. burda bir mantik yok"), the evidence-submission limiter values (placeholders above) and the proof service's limits
+(unset).
+
 ### Witness Database Schema
 
 Selected witness tables and their historical introductions. The base DDL is in
@@ -12115,10 +12436,15 @@ original schema milestone.
 | `committed_transactions` | Retained base-schema serialized-TX table; §16 records retirement of its old hub/spoke writer/query lane. This is not a description of the current version-3 index |
 | `addr_history` | Node-local address history index (decision 2026-10-01): one row per owner effect (h, i, seq, raw owner, kind, amount, token, fee, peer, wire, ts), written in the block transaction only while `addr_history_index` is on; out of every root; read by `dnac_addr_history`. Created rung-free by `nodus_witness_addr_index_migrate` |
 | `addr_history_mark` | Its one marker row: `from_height` (first height of the current gap-free indexed run) and `last_height` |
-| `v2_supply_totals` / `v2_bond_total` | HF-9 WP1 (schema S20, the live rung): the supply running totals kept by six SQLite triggers — `v2_supply_totals(token_id BLOB PK, utxo_total INTEGER)` = Σ `utxo_set.amount` per token (native = 64 zero bytes), `v2_bond_total(id = 1, total)` = Σ bond over ACTIVE + EXITING `v2_storage_nodes`; seeded in the rung and re-seeded at every open; read by `nodus_rt_core_invariant`; in no root; the ownership guard's partial index `idx_utxo_foreign` |
+| `v2_supply_totals` / `v2_bond_total` | HF-9 WP1 (schema S20, the live rung until HF-10's S21, which is the rung a build with HF-10 migrates to; S21 adds `v2_validator_totals` and the S20 tables stay): the supply running totals kept by six SQLite triggers — `v2_supply_totals(token_id BLOB PK, utxo_total INTEGER)` = Σ `utxo_set.amount` per token (native = 64 zero bytes), `v2_bond_total(id = 1, total)` = Σ bond over ACTIVE + EXITING `v2_storage_nodes`; seeded in the rung and re-seeded at every open; read by `nodus_rt_core_invariant`; in no root; the ownership guard's partial index `idx_utxo_foreign` |
 | `v2_trie_nodes` / `v2_trie_roots` / `v2_trie_dirty` / `v2_trie_state` | HF-9 WP2 (S20): the keyed-trie node store (`digest` PK, `rlp`), the committed root of each of the eight legs (`leg` PK 1..8, `root`), the primary keys written in the block (`(leg, key)` PK), the consensus capture flag (`id = 1`, `capture` 0 / 1; row (1, 0) from the rung). `v2_trie_nodes`, `v2_trie_roots` and `v2_trie_dirty` stay empty until the generation-6 edge; `v2_trie_state` is read at every block start of an S20 database (it must be 0 below generation 6, 1 from it); 24 dirty-capture triggers `v2_trie_l<leg>_<ins\|del\|upd>`; index `v2_storage_nodes_by_status`. See "HF-9" |
 | `v2_trie_shadow_state` and the `v2_trie_shadow_*` tables | HF-9 WP5, node-local: `v2_trie_shadow_state(id = 1, status)` is in the S20 rung (no row); `v2_trie_shadow_nodes`, `_roots`, `_rows`, `_log` are created by the shadow seeding (`CREATE TABLE IF NOT EXISTS`), not part of the S20 shape check; never read by any consensus path |
 | `v2_storage_assign`, `_assign_basis`, `_assign_state`, `v2_storage_held`, `v2_storage_member_epoch`, `v2_storage_xfer_diff` | HF-9 WP4 (S20): the retained rendezvous assignment and its bookkeeping — derived node state written inside the block transaction, in no root, empty until the generation-6 edge writes them; rows are ended, never deleted. See "HF-9" |
+| `v2_slash_record` | HF-10 WP1 (schema S21, the live rung of a build with HF-10): `validator_id` BLOB PK (64), `kind` (1 duplicate vote / 2 light-client attack), `infraction_height`, `evidence_block`, `cut_boundary`, `q`, `status` (1 recorded / 2 cut), `cut_source` (0 not cut / 1 self-stake / 2 bond coin), `cut_amount`, all INTEGER with typed CHECKs, `WITHOUT ROWID`; rooted (trie leg 11); written by phase 6d' (`nodus_witness_v2_slash_record_block`) and step 1d (`nodus_witness_v2_slash_boundary`); empty until generation 7. See "HF-10" |
+| `v2_evidence_committed` | HF-10 WP1 (S21): `hash` BLOB PK (64), `height` INTEGER = the evidence's OWN height; the rooted committed-evidence set (trie leg 12), written by phase 6d', pruned at each boundary below H − 1 − N. See "HF-10" |
+| `v2_evidence_pending` | HF-10 WP1 (S21), node-local: `(height, hash)` PK, `bytes` = the canonical Evidence wrapper; the evidence pool's pending store; in no root, never read by block apply |
+| `v2_trie_state_g7` / `v2_trie_dirty2` | HF-10 WP1 (S21): the SECOND capture gate (`id = 1`, `capture` 0 / 1; 0 from the rung, 1 only by the generation-7 edge) and the dirty table of the two-column keys (`leg`, `k1`, `k2`, PK (`leg`, `k1`, `k2`); legs 10 and 13); 18 further dirty-capture triggers gated on the second gate (42 in all, with S20's 24). See "HF-10" |
+| `v2_validator_totals` | HF-10 WP1 (S21): `id = 1`, `self_stake_total`, `delegated_total` — the running totals of Σ `validators.self_stake` and Σ `validators.total_delegated`, kept by three UNGATED triggers on `validators`, seeded in the rung and re-seeded at every open of an S21 database; read in O(1) by the supply check; in no root |
 
 ### Witness startup and chain-database faults
 

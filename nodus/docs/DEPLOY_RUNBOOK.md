@@ -74,6 +74,7 @@ rollout must cover every node in the observed current deployment.
 | HF-6 validator owner/node roles + storage (nodus 0.26.0; param 18 `RULESET_GEN_ROLES`, rule-set generation 4 — in force since 176100) — a binary that carries witness schema **S18** (the `v2_validator_roles` table the generation-4 edge requires) | **Rolling**, one node at a time, every node through **§4.1** as for HF-5 (S18 is a schema migration). The `RULESET_GEN_ROLES` vote is a §2.2 procedure, ONLY after 7/7 run the new binary, their startup D4 lines are identical and `chain_config_history` on 7/7 holds no param-16 row; **param 16 is never proposed** (an old binary accepts it, a new one refuses it — a split; a committed one blocks HF-6 for good) |
 | HF-7 the roots generation (nodus 0.26.17; param 22 `RULESET_GEN_ROOTS`, rule-set generation 5 — **in force since 282684**, voted in 281957) — a binary that carries witness schema **S19** (`v2_replay` + `v2_domain_heads.last_upd_hash`; the generation-5 edge refuses any other schema) | Expected: **Rolling**, one node at a time, every node through **§4.1** as for HF-5 / HF-6 (S19 is a schema migration). The `RULESET_GEN_ROOTS` vote is a §2.2 procedure, ONLY after 7/7 run the new binary and their D5 startup lines are identical: `HF-7 rule-set generation 5 vote D5 0x6f4c60640dd57094 (param 22 RULESET_GEN_ROOTS, switch spec v1), built from git commit …` (printed after the HF-6 D4 line by `nodus_witness.c`; an EVM-enabled build re-derives D5 at start and refuses to start on a mismatch) |
 | HF-9 the keyed-trie generation (rule-set generation 6; param 24 `RULESET_GEN_TRIE`, param 25 `STORAGE_COPIES`) — nodus 0.26.35 (operator 2026-11-08: "versiyonu güncelle") — **VOTED in 621821, IN FORCE from 639200** (edge at the end of 639199, 2026-11-10 10:59:48Z; edge line, roots 639198-639202 and the 639360 boundary line identical 8/8, read 2026-11-10 11:28Z) (operator 2026-11-09: "2 epoc sonra oylama yapip alalim canliya hf9 u", then "gönder onaylıyorum.") — a binary that carries witness schema **S20** (supply running totals, the keyed-trie tables, the 24 dirty-capture triggers, the retained-assignment tables; `nodus_witness_v2_schema.h`) | Expected: **Rolling**, one node at a time, every node through **§4.1** as for HF-5 / HF-6 / HF-7 (S20 is a schema migration: the previous binary does not open an S20 database, so each node needs its pre-S20 data-directory copy before the new binary starts). The `RULESET_GEN_TRIE` vote is a §2.2 procedure ("HF-9" below), ONLY after every node runs the new binary and their D6 startup lines are identical: `HF-9 rule-set generation 6 vote D6 0x1f12a7f0b824ae45 (param 24 RULESET_GEN_TRIE, switch spec v1), built from git commit …` (printed after the HF-7 D5 line by `nodus_witness.c`; an EVM-enabled build re-derives D6 at start and refuses to start on a mismatch), and after the shadow window below |
+| HF-10 the slash generation (rule-set generation 7; param 26 `RULESET_GEN_SLASH`) — a binary that carries witness schema **S21** (`v2_slash_record`, `v2_evidence_committed`, `v2_evidence_pending`, the second capture gate `v2_trie_state_g7`, `v2_trie_dirty2`, 18 further dirty-capture triggers, `v2_validator_totals`; `nodus_witness_v2_schema.h`). No release version is assigned in this document and no vote has been made by it. | Expected: **Rolling**, one node at a time, every node through **§4.1** as for HF-9 (S21 is a schema migration: the previous binary does not open an S21 database, so each node needs its pre-S21 data-directory copy before the new binary starts). The `RULESET_GEN_SLASH` vote is a §2.2 procedure ("HF-10" below), ONLY after every node runs the new binary and their D7 startup lines are identical: `HF-10 rule-set generation 7 vote D7 0x<16 hex> (param 26 RULESET_GEN_SLASH, switch spec v1, epoch length <E>), built from git commit …` (printed after the HF-9 D6 line by `nodus_witness.c`; an EVM-enabled build re-derives D7 at start and refuses to start on a mismatch). Before the vote the new binary decides every block as the previous one (the second gate is 0, the evidence pool is inert, phase 6d' and step 1d do not run) |
 | Logging, metrics, non-consensus tooling | Rolling, one node at a time |
 
 **Why activation coordination matters:** during a rolling window the cluster runs mixed
@@ -1364,6 +1365,87 @@ state what the source does and what the plan requires before the vote.
 8. **Not in this procedure:** the proof service `dnac_state_proof` is in the source but no production code enables it (every request is answered
    `NODUS_ERR_RATE_LIMITED`); its limits are the operator's decision after the plan's measurement (§17), so no node-side step enables it.
 
+**HF-10 — the same procedure for chain-config param 26 `RULESET_GEN_SLASH`** (rule-set generation 7: the evidence pool, the
+penalty for a verified double vote or light-client attack, the validator / delegation / slash-record / committed-evidence /
+chain-config keyed-tree legs, Z-32, Z-22, Z-04 and the genesis vesting lock mechanism; plan
+`docs/plans/approved/2026-12-04-hf10.md` §4-§12, operator answers `docs/plans/decisions/2026-12-04-hf10-blueteam-answers.md`;
+penalty record `docs/plans/decisions/2026-11-25-z12-double-vote-penalty.md`; mechanism `ARCHITECTURE.md` "HF-10"). **No vote has
+been made and no release version is assigned by this section; the effective height `<H>` is the operator's and is chosen at
+vote time** — the steps below state what the source does and what the plan requires before the vote, mirroring the HF-9 steps
+above. The row for the table "Live hard forks" is added only after the vote, from the chain.
+1. **Binary first, every node through §4.1.** The HF-10 binary migrates the witness database to schema **S21** at its first open
+   (`witness_open_migrate_s20`, `nodus_witness.c`; a version-3 chain at S16-S20 is taken to S21 in place, inside one transaction,
+   and the log carries `schema S<n> -> S21 (empty tables and the seeded supply / validator totals; no root moves) for <db path>`; a
+   failed migration rolls back and refuses the database, version 22 and above fails closed). The previous binary does not
+   accept version 21, so for each node: stop it, copy its data directory (archive name for example `pre-s21-$TS`, otherwise exactly
+   §4.1 step 1), and only then start the new binary. One node at a time; after each: back at the tip, the chain advancing, all
+   nodes agreeing (§3). The member list (how many nodes) is read from the chain. Before the param-26 vote the binary decides
+   every block as the previous one: the second capture gate is 0 (the 18 new triggers write nothing), the evidence pool is the
+   empty binding (pending none, add ignored, any duplicate-vote list accepted, a light-client-attack item refused, nothing
+   gossiped on channel 0x38, `dnac_light_evidence` answers without adding), phase 6d' and step 1d do not run, and the
+   supply check reads the trigger-kept validator totals instead of summing the table (the verdict it gives does not change).
+   There is NO shadow window for HF-10 (nothing in the source corresponds to HF-9's `hf9_shadow`); the migration is the only
+   pre-vote difference.
+2. **Compare the D7 startup line on every node BEFORE the vote.** `journalctl -u nodus | grep 'HF-10 rule-set generation'`
+   (three-process host: the `nodus-witness` unit) — the LAST such line, tag `WITNESS`, must be identical on every node:
+   `HF-10 rule-set generation 7 vote D7 0x<16 hex> (param 26 RULESET_GEN_SLASH, switch spec v1, epoch length <E>), built from git commit <sha>`
+   (`nodus_witness.c`, printed right after the D6 line), together with the `consensus build constants:` line printed after it.
+   **D7 depends on the compiled epoch length** (N = 83 E − 1 is one of the six constants it binds): a production build (E = 720)
+   prints 0x71dfb510f0efea1e (decimal 8205476130458692126); the harness builds print 0x103c03900c6d770b (E = 15) and
+   0x625ef29093bf70d9 (E = 30); a build with another E prints 0 and refuses to start. A different D7 means a different generation 7;
+   a different commit, or `-dirty` / `-status-unknown` / `unknown`, means the nodes are not provably the same source — settle it
+   before the vote. An EVM-enabled build re-derives D7 at start from the compiled pins, owner and constants and refuses to start
+   on a mismatch; a harness build that overrides the owner needs that owner's D7 as well (`-DDNAC_CFG_RULESET_GEN_SLASH_D`
+   together with `DNAC_HF6_FOUNDATION_OWNER`). Any short-epoch or fault-injection constants line must never reach a validator.
+3. **Vote** (only after steps 1-2, `<H>` asked of the operator, never chosen by whoever runs the vote):
+   `nodus-cli chain-config propose --param RULESET_GEN_SLASH --value <D7 decimal> --effective <H>` (decimal, as for HF-9; the hex is
+   what the log prints; the CLI usage text prints the accepted literal). Rules each seat and the block apply
+   (`nodus_witness_chain_config.c`, scalar rule and `nodus_chain_config_stateful_rules_ex`): the value is exactly D7; (a) single use —
+   any committed param-26 row refuses every further vote, a far-future `<H>` retires the parameter for good; (b) HF-2 active; (c) the
+   vote is judged under rule-set generation EXACTLY 6 (HF-9 in force); (d) `H−1` is not an epoch boundary and (e) `H` is not an
+   epoch boundary either — choose `<H>` with `H % 720 ∉ {0, 1}` (720 = `DNAC_EPOCH_LENGTH` in a production build). Grace is SAFETY
+   (`nodus_chain_config_grace_for_param`, `DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS`; **17 280 blocks in a production build**): the check is
+   `effective >= (the vote's block height) + grace`. The row must appear identically on every node (`chain_config_history`:
+   param_id 26). A far-future `<H>` is a permanent lockout of the parameter (rule (a)): ask the operator for `<H>`.
+4. **At the edge** (the end of block `H−1`, phase 6b'''''') every node logs once:
+   `HF-10: rule-set generation 6 -> 7, legs 9-13 built and the second dirty capture on at the end of height <H-1> (param 26 RULESET_GEN_SLASH, D7 0x…); height <H> is judged under generation 7`
+   (`nodus_witness_v2_apply.c`, tag `W_V2APPLY`), and the FinalizeBlock of `H−1` logs
+   `FinalizeBlock: HF-10 generation-7 edge at height <H-1> — evidence params N=<N> blocks, D=1 ns, max_bytes=<n> for height <H>`
+   (`nodus_witness_cmt_app.c`, N = 83 × 720 − 1 = 59 759 in a production build). The edge switches the SYSTEM and CORE registry
+   records 6 → 7, builds legs 9-13 (validators, delegations, slash records, committed evidence, `chain_config_history`) from the
+   rows with `root_inc == root_full` for every leg, verifies the 42 dirty-capture triggers and the S21 shape and turns the
+   second capture on; a mismatch, a malformed row, an interrupted scan, a missing trigger or a schema that is not S21 is a node
+   FAULT at block `H−1` (the node stops and does not vote). The build reads the whole `validators`, `delegations` and
+   `chain_config_history` tables once: its duration at the live row counts is NOT measured in any source (plan T-5), so read
+   the node's block time around `H−1` and ask the operator before the vote if the live counts are large.
+5. **What to compare at `H−1` and `H`, on every node:** the edge line above and the evidence-parameter line (identical on all
+   nodes); the block ids and global roots at `H−2` … `H+2` (the SYSTEM root is `NDS.SYS.v8` from `H−1`, the CORE ruleset version
+   12 and the SYSTEM ruleset version 13 are in force from `H`); the param-26 row in `chain_config_history`. After `H`: every
+   envelope signed under generation 6 is refused (the ruleset hash is in every call commit — multisig co-signing that spans
+   `H` must be redone, and wallets must be on the generation-7 module, which switches pins, output ids and the Z-32 digest at the
+   generation the node reports). A failed item is charged its fee from `H` (Z-04) and a transaction whose first native input does
+   not cover the fee alone is refused at admission. The evidence pool, channel 0x38 gossip and `dnac_light_evidence` become
+   active at `H`; the first penalty boundary is the first epoch boundary strictly after a block that carries valid
+   evidence. Block `H−1`'s own evidence is recorded by no one (phase 6d' is gated on the generation at the START of the block).
+6. **Genesis vesting (config_version 6)** is a genesis-tool feature (`nodus_v2_gen_config`, `check_genesis_conf.sh`: optional
+   `unlock_block` on `[genesis_output]` only, spendable from `unlock_block + 1`); it changes no running chain and needs no vote.
+   The schedule values are the operator's and are in no tool.
+7. **Retention.** After the update returned at the end of `H−1`, the chain's stored evidence window `max_age_num_blocks` is
+   N (59 759 in a production build) instead of the genesis document's value (100 000 by default), and the
+   `retain_blocks` floor (§2.5) is judged against the stored value (`nodus_cmt_node_check_retain_blocks` over
+   `consensus_params.evidence.max_age_num_blocks`, read at start): by that reading (inference — the start-up path after the
+   update was not run), a `retain_blocks` value refused as ≤ 100 000 is judged against N at the next start. The evidence
+   checks themselves read N from the compiled vote-bound constant, not from the stored value.
+8. **Recovery.** A node that is not on the HF-10 binary when the param-26 vote commits does not know id 26: by the same
+   mechanism the HF-9 step 7 describes (inference from the shared code path, not a recorded HF-10 test) it logs `UPDATE REQUIRED:
+   a chain_config proposal names param 26 …`, refuses the item, commits the block anyway and diverges there — the lagging-node case
+   below (wipe + genesis-pin rejoin on the new binary). By the §4.1 step 2 reasoning (inference), a restore of the pre-S21 copy to
+   the previous binary is usable only while that binary can replay every block committed since; the vote's block carries a row
+   it refuses, so after the vote commits recovery is forward (a fixed new binary), never a rewind.
+9. **Not in this procedure:** the evidence-submission limiter values (`NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC`,
+   `NODUS_EVIDENCE_CONN_RATE_PER_SEC`) are placeholders in the source until measured; the proof service stays disabled (no
+   production code enables it); a generation ≥ 7 genesis is deferred with the mainnet genesis work; Z-33 is not changed.
+
 **A node that missed the vote (still on the old binary when R committed):**
 - **How it shows in the log.** When the vote names a param id beyond the old build's id space
   (a param a newer release added), the old node logs, once per id per process, at ERROR, tag
@@ -1603,7 +1685,7 @@ nodus-witness and nodus-server alike**. A valid value is used only by the proces
 runs the chain (nodus-server's in-process witness, or nodus-witness); nodus-core and
 nodus-storage link no witness object and ignore it. A value from 1 up
 to the chain's evidence window `max_age_num_blocks` (100 000 unless the genesis set
-another) refuses the start too, with `retain_blocks <N> refused: it must be 0 (keep
+another; a chain that passed the HF-10 edge stores N = 83 E − 1 instead — §2.2 "HF-10" step 7) refuses the start too, with `retain_blocks <N> refused: it must be 0 (keep
 every block) or greater than this chain's evidence window …`. AUTO is held to the same
 floor without refusing the start: when 7 paydays do not exceed the evidence window (only
 a short-epoch harness build, where 7 paydays are 7 × 24 × E blocks) AUTO keeps every block
@@ -2450,6 +2532,17 @@ triggers are absent or altered (fail closed); the migration also rebuilds `v2_st
 capacity inside its transaction (rows copied aside, DROP, create, copy back). A restore to the previous binary is valid only while that binary
 can replay every block committed since (step 2); whether a chain that has committed the param-24 vote can still go back is the HF-9 procedure's
 step 7 in §2.2.
+
+**The HF-10 build migrates to schema S21** (`witness_open_migrate_s20` → `nodus_witness_db_migrate_v2s21`, S16-S20 → S21 in place, one
+transaction): the previous (S20) binary's gates take 16..20 and its ladder fails closed above 20, so it cannot open an S21 database;
+steps 1-3 above apply unchanged (archive name for example `pre-s21-$TS`). Additional facts for S21: the six new tables
+(`v2_slash_record`, `v2_evidence_committed`, `v2_evidence_pending`, `v2_trie_state_g7`, `v2_trie_dirty2`, `v2_validator_totals`), the 18
+generation-7 dirty-capture triggers and the three running-total triggers are created empty / seeded inside the transaction; the
+validator running totals are re-seeded from `validators` at EVERY open of an S21 database; the open refuses a database whose
+S21 tables or triggers are absent or altered (fail closed; `nodus_witness_db_s21_shape_ok`); no root moves (the second capture
+gate is 0 until the generation-7 edge, so none of the 18 triggers writes a key). A restore to the previous binary is valid only
+while that binary can replay every block committed since (step 2); whether a chain that has committed the param-26 vote can
+still go back is the HF-10 procedure's step 8 in §2.2.
 
 **Owner read indexes (BUGS.md Z-36), no schema version change.** The build that adds `idx_utxo_owner_tok` and `idx_utxo_owner_amt`
 creates them `IF NOT EXISTS` at the first open of an S20 database (`nodus_witness_db_s20_reseed`), inside the open's transaction: that

@@ -468,7 +468,7 @@ embedded witness module (`nodus/src/witness/`).
 - [ ] **Stake-gated witness discovery**
   - Current discovery is address-based auto-join via gossip (`nodus_witness_peer.c:501,1037`) — no gatekeeping
   - Friend-of-friend manual whitelist only
-- [ ] **Slashing** — no equivocation detection, conflicting PREVOTE/PRECOMMIT sigs go unpunished
+- [ ] **Slashing** — implemented by HF-10 (rule-set generation 7: CometBFT v0.38.26 evidence pool, duplicate-vote and light-client-attack evidence, cut at the first epoch boundary after the carrying block; `nodus/docs/ARCHITECTURE.md` "HF-10"). Inert until the param-26 vote; not yet voted, so double signs still go unpunished on the live chain
 - [ ] **Unstake mechanism** — time-locked withdrawal (N blocks after request)
 - [ ] **v2 weighted random sortition** — designed as "poor man's VRF"; v1 shipped as deterministic top-N (top-7 at launch; governance-driven `TARGET_ACTIVE_COUNT` since Ledger V2 S3)
 
