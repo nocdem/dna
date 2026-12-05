@@ -354,6 +354,44 @@ static void conr_on_vote(void *ctx, const cmt_vote_t *vote)
     }
 }
 
+#ifdef QGP_FAULT_INJECT
+/* TEST-ONLY (QGP_FAULT_INJECT builds; not part of the reference). The
+ * double-sign hook (cmt_cs.c cs_fault_double_sign) hands this node's honest
+ * prevote and the conflicting prevote it signed for the same height, round
+ * and type. Both go to every peer on the vote channel, back to back, as
+ * VoteMessages; the peer-state HasVote mark is not set, so no peer's state
+ * suppresses either one. A peer's vote set then meets the conflict and
+ * reports it through the reference path (cmt_cs_try_add_vote). */
+static void conr_on_fault_double_sign(void *ctx, const cmt_vote_t *honest,
+                                      const cmt_vote_t *injected)
+{
+    cmt_conr_t       *conR = (cmt_conr_t *)ctx;
+    const cmt_vote_t *v[2];
+    int               i, rc;
+
+    if (conR == NULL || honest == NULL || injected == NULL) {
+        return;
+    }
+    v[0] = honest;
+    v[1] = injected;
+    for (i = 0; i < 2; i++) {
+        cmt_msg_t *msg = conr_msg_begin(conR, CMT_PB_CONS_MSG_VOTE);
+
+        msg->u.vote.has_vote = true;
+        msg->u.vote.vote     = *v[i];
+        rc = conr_broadcast(conR, CMT_CONR_VOTE_CHANNEL, msg);
+        if (rc != CMT_OK) {
+            QGP_LOG_ERROR(LOG_TAG, "FAULT INJECT: double-sign vote %d "
+                          "broadcast failed (%d)", i, rc);
+            return;
+        }
+    }
+    QGP_LOG_WARN(LOG_TAG, "FAULT INJECT: honest and conflicting prevote "
+                 "sent to every peer at height %lld round %d",
+                 (long long)honest->height, (int)honest->round);
+}
+#endif
+
 /* cometbft@v0.38.26 consensus/reactor.go:420-442 —
  * subscribeToBroadcastEvents(): the three listeners of "consensus-reactor"
  * (:421), one call here because cmt_cs_add_listener takes all three. The
@@ -367,6 +405,9 @@ static int conr_subscribe_to_broadcast_events(cmt_conr_t *conR)
     l.on_new_round_step = conr_on_new_round_step;                 /* :422-425 */
     l.on_valid_block    = conr_on_valid_block;                    /* :429-432 */
     l.on_vote           = conr_on_vote;                           /* :436-439 */
+#ifdef QGP_FAULT_INJECT
+    l.on_fault_double_sign = conr_on_fault_double_sign;           /* test-only */
+#endif
     return cmt_cs_add_listener(conR->cs, &l, conR);
 }
 
