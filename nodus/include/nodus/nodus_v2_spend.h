@@ -461,6 +461,22 @@ typedef struct {
  * output count 2 instead of 1 (the marginal fee is priced on that shape; the
  * native change is the only thing swept into / absorbed; the token side is
  * never swept). Inputs stay <= NODUS_V2_SPEND_MAX_IN in total.
+ * GENERATION 7 (req->rs->core_ruleset_version >= the generation-7 CORE
+ * version; HF-10 plan §12, R32, operator "a" 2026-12-04): every plan's FINAL
+ * input set — after the covering pick, the consolidation, the absorption
+ * and the fee fixed point — has its first native input in ascending
+ * nullifier order cover the final fee (the returned *fee_out) ALONE, the
+ * node's P_fee. The plan is made exactly as before; only when its first
+ * native input is a coin worth less than the fee is it made again with the
+ * fee-capable coin of the smallest nullifier forced in and exactly the coins
+ * that cannot be in any valid set (worth less than the fee and sorting
+ * before it) left out of THIS plan — never a coin for its low value, and a
+ * left-out coin stays in the wallet. The change absorption is skipped when
+ * it would raise the fee past the first input. Refusals that are NOT
+ * "insufficient": NODUS_V2_SPEND_ERR_ONLY_SUB_FEE (no coin can pay the fee)
+ * and NODUS_V2_SPEND_ERR_SUB_FEE_FIRST (the balance covers the need only
+ * with a coin that would sort before every fee-capable coin). Below
+ * generation 7 nothing here changes.
  * With count > 1 neither runs: the input sets must stay disjoint, later
  * spends must not be starved, and the batch shares ONE fee. Under fee_fixed
  * consolidation still runs; a consolidated shape the fixed fee cannot pay

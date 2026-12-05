@@ -2998,6 +2998,14 @@ target_link_libraries(test_light_block_rpc nodus dsa kem nodus crypto pthread)
 target_compile_definitions(test_light_block_rpc PRIVATE NODUS_WITNESS_INTERNAL_API)
 add_test(NAME test_light_block_rpc COMMAND test_light_block_rpc)
 
+# HF-10 WP8 (plan §5.4, row T-15 provider part): nodus-light's provider —
+# the strict parser of the dnac_light_evidence reply and "a send that cannot
+# happen changes no result". The detector part of T-15 is in
+# test_cmt_light_detector. No environment, no compile flag.
+add_executable(test_hf10_client_evidence tests/test_hf10_client_evidence.c)
+target_link_libraries(test_hf10_client_evidence nodus dsa kem nodus crypto pthread)
+add_test(NAME test_hf10_client_evidence COMMAND test_hf10_client_evidence)
+
 # Node-local address history index (decision 2026-10-01-node-address-
 # history-index.md): rows per applied item / claim over a REAL derived
 # version-3 chain, refused items and a faulted block leave none, flag off
@@ -4544,6 +4552,18 @@ if(NODUS_EVM_ENABLED)
     # reads. The engine-level rows need a chain judging under generation
     # 7 (the HF-10 edge, WP7); the test header lists them. No environment.
     register_witness_test(test_hf10_z04)
+    # HF-10 WP8 (plan §12, row T-17): the wallet's first-native-input
+    # selection in every shared builder (spend planner + builder, name,
+    # stake, EVM, vault) at generation 7 against generation 6 as the control,
+    # judged by the node's own nodus_rt_core_fee_coin where the node's parser
+    # can take the envelope. No environment, no compile flag beyond
+    # NODUS_EVM_ENABLED (the EVM runtime's ruleset hash).
+    register_witness_test(test_hf10_client_fee_coin)
+    # HF-10 WP8 (plan §8.1 / §8.2, rows T-6 / T-7 client part): the client's
+    # Z-22 output id and Z-32 kind-3 digest against the node's functions,
+    # the builders' ids against the node's describer, a vault SPEND's
+    # exported digest accepted by the node's generation-7 auth hook.
+    register_witness_test(test_hf10_client_ids)
     # HF-10 WP3, plan row T-3 (docs/plans/approved/2026-12-04-hf10.md §5.3,
     # §5.5, §6): the penalty — phase 6d' records, boundary step 1d cut, the
     # formula KATs, the window, the UNSTAKED bond-coin cut at both extremes,

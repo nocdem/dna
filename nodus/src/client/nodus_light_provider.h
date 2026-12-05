@@ -127,6 +127,13 @@ typedef struct {
                                                       well-formed reply  */
 } nodus_light_provider_t;
 
+/** Parse the reply "r" value of `dnac_light_evidence` (one CBOR map): strict
+ *  — a map, "st" present exactly once and an unsigned integer, no decode
+ *  error; any other key is skipped. @return true and *st, or false (nothing
+ *  written meaningfully). Exported so a test pins it. */
+bool nodus_light_provider_evidence_reply_ok(const uint8_t *r, size_t rl,
+                                            uint64_t *st);
+
 /** True when `cfg` carries a usable server key pin: a non-NULL list and
  *  a count > 0 (the shape nodus_client_init accepts as pinned). */
 bool nodus_light_provider_config_pinned(const nodus_client_config_t *cfg);

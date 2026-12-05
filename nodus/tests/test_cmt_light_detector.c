@@ -139,10 +139,16 @@
  * TestClientDivergentProposerPriorities (:498-550; the hashes it compares
  * are replaced by the full vector, K25-3).
  * Evidence DELIVERY (`witness.HasEvidence`, `primary.HasEvidence`) is not
- * ported: nothing is sent (DD4). Each such assertion is checked on the
- * local record instead — the same two fields `HasEvidence` compares
- * (`LightClientAttackEvidence.Hash`, types/evidence.go:321-331: the
- * conflicting block's hash and the common height).
+ * ported: the mock providers do not store what they receive. Each such
+ * assertion is checked on the local record instead — the same two fields
+ * `HasEvidence` compares (`LightClientAttackEvidence.Hash`,
+ * types/evidence.go:321-331: the conflicting block's hash and the common
+ * height). HF-10 §5.4 (T-15, detector part): the detector DOES now send
+ * (DD4 as revised) — each built evidence goes to every provider, the mocks
+ * count what they receive and run it through the node's own intake check
+ * (cmt_evidence_item_validate), and `delivered` compares the hash of what a
+ * node would have received with the record's; a no-attack row still sends
+ * nothing.
  * PROJECT-AUTHORED: the K25-3 non-last-validator row, the attack/cap
  * (bounds) row, the wait-gating row, the direct evidence-builder rows,
  * the unknown-signer row (12), the behind-removes-bad row (13), the
@@ -166,6 +172,7 @@
 #include "dnac/cmt_block.h"
 #include "dnac/cmt_vote.h"
 #include "dnac/cmt_pb.h"
+#include "dnac/cmt_evidence.h"     /* HF-10 §5.4: the node-side validation of what is sent */
 #include "dnac/cmt_time.h"
 #include "dnac/cmt_tmhash.h"
 
@@ -652,7 +659,16 @@ typedef struct tmock {
     cmt_validator_set_t       *vals[MOCK_MAX];
     size_t                     n;
     int64_t                    latest_height;
-    size_t                     evidence_calls;   /* must stay 0 (DD4) */
+    /* HF-10 §5.4 (DD4 as revised): every report_evidence call is counted;
+     * a light-client-attack body is run through the NODE's own intake check
+     * (cmt_evidence_item_validate — decode + ValidateBasic + re-encode, what
+     * nodus_witness_evidence_submit runs before the pool) and its hash is
+     * kept, so a test asserts what a node would have RECEIVED. */
+    size_t                     evidence_calls;
+    size_t                     lca_calls;        /* branch-2 bodies sent here */
+    size_t                     lca_valid;        /* ... the node's intake accepts */
+    size_t                     lca_bad;          /* ... it refuses              */
+    uint8_t                    lca_hash[4][CMT_TMHASH_SIZE]; /* first four, in order */
     /* PROJECT (the DD10 row): when this mock is first asked for a block,
      * `arm->fault_armed` is set; an armed mock answers CMT_FAULT (a local
      * failure of the provider, D6) to every request. */
@@ -798,17 +814,74 @@ static int mock_light_block(void *ctx, int64_t height,
     return CMT_REJECT;
 }
 
-/* mock.go:105-108 — counted; the detector must never call it (DD4). */
+/* mock.go:105-108 — counted. HF-10 §5.4: the detector calls it, best effort,
+ * for every evidence it built; the body is validated as a node's intake
+ * would validate it. */
 static int mock_report_evidence(void *ctx, const cmt_pb_evidence_t *ev)
 {
     tmock_t *m = ctx;
 
-    (void)ev;
-    if (m == NULL) {
+    if (m == NULL || ev == NULL) {
         return CMT_FAULT;
     }
     m->evidence_calls++;
+    if (ev->has_light_client_attack_evidence) {
+        if (cmt_evidence_item_validate(ev) == CMT_OK) {
+            if (m->lca_calls < 4u) {
+                (void)cmt_evidence_item_hash(ev, m->lca_hash[m->lca_calls]);
+            }
+            m->lca_valid++;
+        } else {
+            m->lca_bad++;
+        }
+        m->lca_calls++;
+    }
     return CMT_OK;
+}
+
+/* The `cmt_lca_hash` of a record's evidence: what the node's pool keys the
+ * evidence it received by. */
+static int record_hash(const cmt_light_attack_evidence_t *ev,
+                       uint8_t out[CMT_TMHASH_SIZE])
+{
+    cmt_lca_evidence_t l;
+
+    memset(&l, 0, sizeof(l));              /* a borrowed view, never released */
+    l.conflicting_block    = ev->conflicting_block;
+    l.common_height        = ev->common_height;
+    l.byzantine_validators = ev->byzantine_validators;
+    l.n_byzantine          = ev->n_byzantine;
+    l.total_voting_power   = ev->total_voting_power;
+    l.timestamp            = ev->timestamp;
+    return cmt_lca_hash(&l, out) == CMT_OK ? 0 : -1;
+}
+
+/* Each of the record's evidences went to BOTH providers, in the detector's
+ * order (against the primary first), the node's intake accepted every one,
+ * and the node-side hash is the record's evidence's hash. `with_witness`:
+ * the record holds evidence against the witness too. */
+static int delivered(const tmock_t *p, const tmock_t *w,
+                     const cmt_light_attack_record_t *r, bool with_witness)
+{
+    const size_t n = with_witness ? 2u : 1u;
+    uint8_t      want[CMT_TMHASH_SIZE];
+
+    if (p->lca_calls != n || w->lca_calls != n || p->lca_valid != n ||
+        w->lca_valid != n || p->lca_bad != 0u || w->lca_bad != 0u) {
+        return 0;
+    }
+    if (record_hash(&r->against_primary, want) != 0 ||
+        memcmp(p->lca_hash[0], want, sizeof(want)) != 0 ||
+        memcmp(w->lca_hash[0], want, sizeof(want)) != 0) {
+        return 0;
+    }
+    if (with_witness &&
+        (record_hash(&r->against_witness, want) != 0 ||
+         memcmp(p->lca_hash[1], want, sizeof(want)) != 0 ||
+         memcmp(w->lca_hash[1], want, sizeof(want)) != 0)) {
+        return 0;
+    }
+    return 1;
 }
 
 static cmt_light_client_peer_t peer_of(tmock_t *m, const char *id)
@@ -1028,8 +1101,10 @@ static int t_lunatic(void)
       r->primary_id_len == 7 && memcmp(r->primary_id, "primary", 7) == 0 &&
       time_eq(r->now, t_at(HOUR)) && !r->commit_rounds_differ,
       "record: who, when");
-    /* DD4 — nothing was sent to either provider. */
-    T(p.evidence_calls == 0 && w[0].evidence_calls == 0, "nothing sent");
+    /* DD4 (HF-10 §5.4) — both evidences were sent to BOTH providers, and the
+     * node's intake accepts exactly what the record holds. */
+    T(delivered(&p, &w[0], r, true), "both evidences sent to both providers");
+    T(p.evidence_calls == 2u && w[0].evidence_calls == 2u, "two calls each");
     ret = 0;
 out:
     cmt_light_client_free(c);
@@ -1085,7 +1160,7 @@ static int equivocation_case(int mode)
     /* :165-172 — conflicting witness[6], common 6. */
     T(r->has_against_witness && ev_is(&r->against_witness, &F->a.sh[6], 6),
       "against witness: 6 / 6");
-    T(p.evidence_calls == 0 && w[0].evidence_calls == 0, "nothing sent");
+    T(delivered(&p, &w[0], r, true), "both evidences sent to both providers");
     ret = 0;
 out:
     cmt_light_client_free(c);
@@ -1492,7 +1567,9 @@ static int bounds_case(uint64_t steps, bool want_attack)
           "record: 10 / 1, {0, 1}");
         /* Q-D4: the primary has no block 3 for the reverse examine. */
         T(!r->has_against_witness, "no evidence against the witness");
-        T(p.evidence_calls == 0 && ws[0].evidence_calls == 0, "nothing sent");
+        /* HF-10 §5.4: only the evidence that exists is sent — one, to both */
+        T(delivered(&p, &ws[0], r, false), "the one evidence sent to both providers");
+        T(p.evidence_calls == 1u && ws[0].evidence_calls == 1u, "one call each");
     }
     ret = 0;
 out:
@@ -2028,7 +2105,13 @@ static int t_attack_lock(void)
     T(cmt_light_client_verify_light_block_at_height(c, 10,
             t_at(HOUR + 2 * MINUTE), g_out, &e) == CMT_OK &&
       last_h(&s) == 10, "works again: 10 saved");
-    T(p.evidence_calls == 0 && w[0].evidence_calls == 0, "nothing sent");
+    /* HF-10 §5.4: two attacks, each sent to both providers, every body
+     * accepted by the node's intake; the lock, the refusals and the
+     * durable records above are exactly as before the send existed */
+    T(p.lca_calls == w[0].lca_calls && p.lca_calls >= 2u &&
+      p.lca_bad == 0u && w[0].lca_bad == 0u &&
+      p.lca_valid == p.lca_calls && w[0].lca_valid == w[0].lca_calls,
+      "every evidence of both attacks reached both providers, intake-valid");
 
     /* A store holding only CLEARED records does not lock: NewClient works. */
     cmt_light_client_free(c);

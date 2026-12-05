@@ -37,7 +37,8 @@
  * auth_kind 3 = count u8 ‖ count × (pk[2592] ‖ sig[4627]) (strictly
  * ascending pk) ‖ dcount u8 ‖ dcount × (dlen u16 BE ‖ descriptor), with
  * >= M of the descriptor's keys among the verified signers. Every signer
- * signs the SAME leg auth digest a kind-1 signer would. auth_len is bound
+ * signs the SAME leg auth digest a kind-1 signer would (from generation 7:
+ * that digest bound to the carried descriptors' addresses, HF-10 Z-32). auth_len is bound
  * by the digest, so the FINAL signer count K (M <= K <= N) is fixed in the
  * unsigned envelope and the combine needs exactly K signatures.
  *
@@ -250,7 +251,10 @@ typedef struct {
 typedef struct {
     uint8_t  *env;                    /* heap; nodus_v2_msig_built_free    */
     size_t    env_len;
-    uint8_t   digest[64];             /* the leg auth digest to sign       */
+    uint8_t   digest[64];             /* what each signer signs: the leg auth
+                                       * digest below generation 7; from it
+                                       * (HF-10 Z-32) the descriptor-bound
+                                       * nodus_v2_msig_auth_digest of it   */
     uint8_t   intent_id[64];
     uint8_t   addr[DNA_MSIG_ADDR_LEN];/* the vault address                 */
     uint8_t   m, n;
@@ -264,7 +268,13 @@ typedef struct {
  * descriptor) from the named coins: inputs ascending by nullifier, out[0]
  * to `to_fp`, out[1] = the change back to the vault address (only when
  * non-zero); the fee fixed point of the CLI (at most 3 passes; a fixed fee
- * is never raised). The digest is the pass-1 preflight's leg auth digest.
+ * is never raised). The digest is the pass-1 preflight's leg auth digest
+ * below generation 7; from generation 7 (HF-10 Z-32) it is the
+ * descriptor-bound digest of it (nodus_v2_msig_auth_digest) — what the
+ * node's kind-3 hook verifies the signatures against. The caller's coins are
+ * all spent, so from generation 7 the first one by nullifier must cover the
+ * final fee alone (the node's P_fee, plan §12) or the build is refused with
+ * NODUS_V2_SPEND_ERR_FEE_COIN.
  * @return NODUS_V2_SPEND_OK or a refusal (`err` may be NULL).
  */
 int nodus_v2_msig_build(const nodus_v2_msig_build_req_t *req,

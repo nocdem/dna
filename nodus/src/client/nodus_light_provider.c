@@ -143,7 +143,8 @@ static int lp_light_block(void *ctx, int64_t height,
 
 /* The reply of dnac_light_evidence: ONE map holding "st" (a uint). Strict:
  * a map, "st" present exactly once and a uint, nothing refused to walk. */
-static bool lp_evidence_reply_ok(const uint8_t *r, size_t rl, uint64_t *st)
+bool nodus_light_provider_evidence_reply_ok(const uint8_t *r, size_t rl,
+                                            uint64_t *st)
 {
     cbor_decoder_t dec;
     cbor_item_t    m;
@@ -211,7 +212,7 @@ static void lp_send_evidence(nodus_light_provider_t *p, const uint8_t *body,
         QGP_LOG_WARN(LOG_TAG, "evidence not delivered (rc=%d)", rc);
         return;
     }
-    if (!lp_evidence_reply_ok(reply, reply_len, &st)) {
+    if (!nodus_light_provider_evidence_reply_ok(reply, reply_len, &st)) {
         QGP_LOG_WARN(LOG_TAG, "evidence: the node's reply is malformed");
         free(reply);
         return;
