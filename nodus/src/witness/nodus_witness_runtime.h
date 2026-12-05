@@ -859,7 +859,29 @@ typedef struct {
      * activation digest D moves. A hook never chooses it. */
     const nodus_rt_auth_verdict_t *env_auths;
     uint16_t       env_auth_count;
+    /* HF-10 Z-04 (plan §8.3, P-7): the judging generation of the block —
+     * the generation of the SYSTEM runtime the engine resolved at block
+     * start (nodus_witness_v2_apply.c exec_one_env). Read ONLY by the EVM
+     * runtime, whose single compiled entry carries no generation of its
+     * own (the CORE / SYSTEM hooks read their `rt->generation`). 0 where
+     * the engine does not fill it (the authorization stage, the §18 RPC
+     * simulation): an EVM hook then judges as before generation 7. A hook
+     * never chooses it. */
+    uint32_t       rule_generation;
 } nodus_rt_exec_ctx_t;
+
+/** HF-10 Z-04 (plan §8.3, P-7 revision 2, C-1): the executor / read-plan
+ *  return class of a refusal produced by a check that READS AN
+ *  AUTHORIZATION VERDICT (owner, signer, descriptor, quorum, input
+ *  ownership, the EVM prologue's cross-leg signer binding). The signing
+ *  context excludes `auth_data` (shared/dnac/env_wire.c), so a proposer can
+ *  swap a co-signer's authorization and make exactly these checks refuse
+ *  an item whose fee-leg signature is still valid; the engine maps the
+ *  class to NODUS_V2_TX_ERR_AUTHBIND and charges nothing
+ *  (docs/plans/decisions/2026-09-25-failed-tx-pays-fee.md item 2). A hook
+ *  returns it ONLY when its runtime judges at generation >=
+ *  NODUS_RT_GEN_SLASH; every earlier generation keeps -1 byte for byte. */
+#define NODUS_RT_REFUSE_AUTHBIND (-3)
 
 /* ── Nodus EVM: the runtime-ABI-2 execution boundary (design §3, §4, §7) ────
  *
@@ -1624,6 +1646,112 @@ int nodus_rt_core_utxo_create_eff(dna_effect_in_t *eff, uint8_t *value,
                                   uint32_t output_index,
                                   uint64_t block_height,
                                   uint64_t unlock_block);
+
+/**
+ * HF-10 Z-22 (plan docs/plans/approved/2026-12-04-hf10.md §8.2; P-2
+ * approved 2026-12-04): the identity a CORE wire output is stored under.
+ *   chain_id NULL      every generation <= 6: SHA3-512(fp_hex ‖ seed),
+ *   chain_id non-NULL  generation >= NODUS_RT_GEN_SLASH:
+ *                      SHA3-512(TAG16 "NDS.OUTID.v1" ‖ chain_id[32] ‖
+ *                               fp_hex[128] ‖ seed[32]),
+ * TAG16 = the ASCII tag zero-padded to 16 bytes. `fp_hex` is the output
+ * record's 128-char owner field, `seed` its 32-byte seed. The one
+ * derivation of the CORE exec hooks and the scan describer.
+ * @return 0 / -1 NULL argument / -2 hash-backend fault.
+ */
+int nodus_rt_core_wire_out_id(const uint8_t fp_hex[128],
+                              const uint8_t seed[32],
+                              const uint8_t *chain_id, uint8_t out[64]);
+
+/**
+ * HF-10 Z-32 (plan §8.1; P-3 approved 2026-12-04): the digest every
+ * auth_kind-3 signer signs from generation NODUS_RT_GEN_SLASH,
+ *   SHA3-512(TAG16 "NDS.MSIGAUTH.v1" ‖ leg_auth_digest[64] ‖ dcount u8 ‖
+ *            addr[64] × dcount),
+ * TAG16 = the tag zero-padded to 16 bytes, `addr[i]` = SHA3-512 of the
+ * i-th carried descriptor in the carried (strictly ascending) order.
+ * Kind 1 and kind 2 signers keep signing the leg digest. The chain's auth
+ * hook (nodus_rt_auth_dsa87_v1) verifies kind-3 signatures against this
+ * digest when its runtime's generation is >= NODUS_RT_GEN_SLASH.
+ * @return 0 / -1 NULL argument or dcount outside 1..NODUS_RT_MSIG_MAX_DESC /
+ *         -2 hash-backend fault.
+ */
+int nodus_rt_msig_auth_digest(const uint8_t leg_auth_digest[64],
+                              uint8_t dcount,
+                              const uint8_t addr[][64], uint8_t out[64]);
+
+/* ── HF-10 Z-04 — a failed item pays its fee (plan §8.3; P-7, P-20) ─────
+ * The CORE side of the rule. The ENGINE owns every read, the savepoint,
+ * the replay row and the touched set (nodus_witness_v2_apply.c
+ * cmt_fee_charge, the CheckTx dry run); these functions read no state. */
+
+/** The fee coin P_fee names: the leg that carries it, its nullifier and
+ *  the exact 284-byte UTXO record the reader returned. */
+typedef struct {
+    uint16_t leg;
+    uint8_t  nullifier[64];
+    uint8_t  record[NODUS_RT_CORE_UTXO_REC_LEN];
+} nodus_rt_fee_coin_t;
+
+/** nodus_rt_core_fee_coin's answers. */
+#define NODUS_RT_FEE_NO     0    /* P_fee does not hold: no charge        */
+#define NODUS_RT_FEE_HOLDS  1    /* P_fee holds; *out names the fee coin  */
+#define NODUS_RT_FEE_NONE   2    /* fee_amount 0: nothing to collect      */
+
+/** The caller's UTXO reader: fills *out from the COMMITTED (or in-block)
+ *  state for `nullifier`. @return 0 / non-zero = a node fault. */
+typedef int (*nodus_rt_utxo_read_fn)(void *ud, const uint8_t nullifier[64],
+                                     nodus_rt_read_res_t *out);
+
+/** The mediated-read requests the engine feeds its reader / pool read with
+ *  (the CORE adapter's UTXO and reward-pool rows). */
+void nodus_rt_core_utxo_read_req(nodus_rt_read_req_t *req,
+                                 const uint8_t nullifier[64]);
+void nodus_rt_core_pool_read_req(nodus_rt_read_req_t *req);
+
+/**
+ * P_fee, the ONE predicate CheckTx and the charge share (plan §8.3,
+ * revision 1 Sol row 11): take the envelope's first CORE leg that carries
+ * inputs; walk its inputs in list (ascending nullifier) order; the first
+ * input whose token is native is the fee coin ("Ücret listedeki İLK NATIVE
+ * girdiden alınır", decision 2026-09-25-failed-tx-pays-fee.md item 3).
+ * P_fee holds iff every input up to and including it is present, the fee
+ * coin is unlocked at `global_height`, owned by THAT leg's verdict (the
+ * rtn_input_owned rules, F-37), and its amount ALONE >= fee_amount. An
+ * absent input before the first native one means NO charge. `auths` is
+ * the per-leg verdict array (leg_count entries).
+ * @return NODUS_RT_FEE_HOLDS / NODUS_RT_FEE_NO / NODUS_RT_FEE_NONE (fee 0)
+ *         / -2 a reader fault or a verdict that is not well-formed (an
+ *         engine invariant broken on this node).
+ */
+int nodus_rt_core_fee_coin(const dna_env_view_t *env,
+                           const nodus_rt_auth_verdict_t *auths,
+                           uint64_t global_height,
+                           nodus_rt_utxo_read_fn rd, void *rd_ud,
+                           nodus_rt_fee_coin_t *out);
+
+/** The refund coin's identity, SHA3-512(intent_id ‖ 0x24 ‖ u32be(300)).
+ *  @return 0 / -1 NULL argument / -2 hash-backend fault. */
+int nodus_rt_core_fee_refund_id(const uint8_t intent_id[64],
+                                uint8_t out[64]);
+
+/**
+ * The charge's canonical effect list (the codec's order: CREATE, SET,
+ * DELETE): CREATE the refund coin (owner = the fee coin's owner, amount =
+ * amount - fee, token native, unlock 0, tx_hash = intent_id, output_index
+ * 300; omitted when the remainder is 0), SET the reward pool to
+ * pool_value + fee bound to the observed counter, DELETE the fee coin
+ * bound to the exact record. Refuses (-2) a fee of 0 or one the coin does
+ * not cover.
+ * @return 0 / -2.
+ */
+int nodus_rt_core_fee_charge_result(const nodus_rt_fee_coin_t *coin,
+                                    uint64_t fee,
+                                    const uint8_t intent_id[64],
+                                    uint64_t global_height,
+                                    uint64_t pool_value,
+                                    uint8_t *res_out, size_t res_cap,
+                                    size_t *res_len_out);
 
 #ifdef __cplusplus
 }

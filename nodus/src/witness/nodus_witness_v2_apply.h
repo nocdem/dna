@@ -875,7 +875,16 @@ typedef enum {
     NODUS_V2_TX_ERR_AUTH      = 6,
     NODUS_V2_TX_ERR_EXEC      = 7,
     NODUS_V2_TX_ERR_CLAIM     = 8,
-    NODUS_V2_TX_ERR_FEE       = 9     /* HF-1: below units x gas price */
+    NODUS_V2_TX_ERR_FEE       = 9,    /* HF-1: below units x gas price */
+    /* HF-10 Z-04 (plan §8.3, P-7): from generation 7 an exec refusal
+     * produced by a check that READS AN AUTHORIZATION VERDICT (owner,
+     * signer, descriptor, quorum, input ownership, the EVM cross-leg
+     * signer binding — U-16) is this code, not ERR_EXEC, and charges no
+     * fee: the signing context excludes auth_data, so a proposer can swap
+     * a co-signer's authorization and make exactly these checks refuse an
+     * item whose fee-leg signature is still valid
+     * (docs/plans/decisions/2026-09-25-failed-tx-pays-fee.md item 2). */
+    NODUS_V2_TX_ERR_AUTHBIND  = 10
 } nodus_v2_tx_code_t;
 
 /**

@@ -472,6 +472,22 @@ int nodus_witness_v2_payday_apply(nodus_witness_t *w,
 int nodus_witness_v2_settlement_tx_hash(uint64_t key, uint8_t out[64]);
 
 /**
+ * HF-10 Z-22 (plan docs/plans/approved/2026-12-04-hf10.md §8.2, P-2 row 2
+ * approved 2026-12-04): the generation >= NODUS_RT_GEN_SLASH settlement
+ * tx_hash, SHA3-512(TAG16 "NDS.SETTLE.v2" ‖ chain_id[32] ‖ u64be(key)),
+ * TAG16 = the tag zero-padded to 16 bytes. `key` is the same boundary
+ * height the function above takes; the plan's "H BE" names no width, and
+ * the 8-byte big-endian u64 of that function is used (a reading, reported).
+ * Callers pick this one from generation 7 on and the function above below
+ * it (nodus_witness_v2_payday, the graduation-delegation release).
+ *
+ * @return 0 / -2 on a NULL argument or a hash-backend fault.
+ */
+int nodus_witness_v2_settlement_tx_hash_v2(uint64_t key,
+                                           const uint8_t chain_id[32],
+                                           uint8_t out[64]);
+
+/**
  * The payday UTXO's nullifier — SHA3-512(tx_hash ‖ kind ‖
  * u32be(output_index)), the V1 synthetic derivation at
  * nodus_witness_bft.c:3041-3052.

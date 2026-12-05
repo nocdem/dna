@@ -1028,9 +1028,19 @@ static int v2ep_graduate(nodus_witness_t *w, uint64_t h, uint32_t gen,
          * Foundation allocation; a self-delegation is the validator's
          * own coin (decision answer 7 names the 10M only). */
         {
-            if (deleg_rank == 0 &&
-                nodus_witness_v2_settlement_tx_hash(h, deleg_tx_hash) != 0)
-                goto done;
+            if (deleg_rank == 0) {
+                /* HF-10 Z-22: from generation 7 the settlement tx_hash
+                 * commits the chain id; `gen` is the judging generation
+                 * (the same argument the release below reads) */
+                if (gen >= NODUS_RT_GEN_SLASH) {
+                    if (nodus_witness_v2_settlement_tx_hash_v2(
+                            h, chain_id, deleg_tx_hash) != 0)
+                        goto done;
+                } else if (nodus_witness_v2_settlement_tx_hash(
+                               h, deleg_tx_hash) != 0) {
+                    goto done;
+                }
+            }
             uint64_t released = 0;
             if (v2ep_release_delegations(w, h, gen, deleg_tx_hash,
                                          g4 ? cand_key[i] : v.pubkey,

@@ -246,10 +246,18 @@ int nodus_witness_v2_runtime_for(nodus_witness_t *w, uint32_t domain_id,
 
     dna_domreg_record_t rec;
     dna_domain_manifest_t man;
-    if (nodus_witness_domreg_get(w, domain_id, &rec, &man, NULL) != 0)
-        return -1;                      /* unknown domain OR fault       */
+    /* HF-10 Z-22 (plan §8.2, P-2 approved 2026-12-04): the classes the
+     * conflated -1 used to hide. nodus_witness_domreg_get itself tells the
+     * three apart (0 found / 1 no such domain / -1 fault). Every caller
+     * tests `!= 0`, so a deterministic class (1, 2) reads as a refusal
+     * exactly as the old -1 did; only a caller that names a class
+     * (nodus_witness_v2_claim_admit from generation 7) tells them from a
+     * read fault. */
+    int grc = nodus_witness_domreg_get(w, domain_id, &rec, &man, NULL);
+    if (grc == 1) return NODUS_V2_RTFOR_ABSENT;
+    if (grc != 0) return -1;            /* registry read fault / corruption */
     if (require_active && rec.status != DNA_DOMST_ACTIVE)
-        return -1;                      /* inactive target fails closed  */
+        return NODUS_V2_RTFOR_UNCARRIED;  /* inactive target fails closed  */
 
     const nodus_domain_runtime_t *table = w->v2_runtime_table;
     size_t n = w->v2_runtime_table_n;
@@ -264,7 +272,8 @@ int nodus_witness_v2_runtime_for(nodus_witness_t *w, uint32_t domain_id,
     const nodus_domain_runtime_t *rt = nodus_runtime_lookup_in(
         table, n, domain_id, man.runtime_kind, man.runtime_abi,
         man.ruleset_version, man.ruleset_hash);
-    if (!rt) return -1;                 /* tuple not carried — fail-close */
+    if (!rt) return NODUS_V2_RTFOR_UNCARRIED;   /* tuple not carried —
+                                          * fail-close                   */
     *out = rt;
     return 0;
 }
@@ -653,7 +662,29 @@ int nodus_witness_v2_claim_admit(nodus_witness_t *w,
      *    never-a-value rule, a conflated code that MAY be a local fault
      *    is never asserted as a VERDICT: NODE-LOCAL, -2. */
     const nodus_domain_runtime_t *rt = NULL;
-    if (nodus_witness_v2_runtime_for(w, m.target_domain_id, 1, &rt) != 0) {
+    int rfc = nodus_witness_v2_runtime_for(w, m.target_domain_id, 1, &rt);
+    if (rfc == NODUS_V2_RTFOR_ABSENT || rfc == NODUS_V2_RTFOR_UNCARRIED) {
+        /* HF-10 Z-22 (plan §8.2): from generation 7 a deterministic
+         * absence — no such domain, an inactive target, a tuple the
+         * compiled table does not carry — is the claim's VERDICT (-1,
+         * ERR_CLAIM), not a "do not vote" fault: the classes
+         * nodus_witness_v2_runtime_for now keeps apart say it is the same
+         * answer on every node of a consistent fleet. Below generation 7
+         * (judged by the SYSTEM runtime that resolves), and when the
+         * SYSTEM runtime itself does not resolve, the conflated -2 stands
+         * unchanged. */
+        const nodus_domain_runtime_t *srt = NULL;
+        if (nodus_witness_v2_runtime_for(w, DNA_DOMAIN_SYSTEM, 1, &srt) == 0 &&
+            srt && srt->generation >= NODUS_RT_GEN_SLASH) {
+            QGP_LOG_ERROR(LOG_TAG, "claim target domain %u is %s — claim "
+                          "refused", m.target_domain_id,
+                          rfc == NODUS_V2_RTFOR_ABSENT
+                              ? "not registered"
+                              : "not active or its tuple is not carried");
+            return -1;
+        }
+    }
+    if (rfc != 0) {
         QGP_LOG_ERROR(LOG_TAG, "claim target domain %u has no resolvable "
                       "ACTIVE runtime (runtime table resolution fault, "
                       "possibly conflated with a local read — honest "

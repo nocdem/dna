@@ -770,8 +770,8 @@ done:
  *    1    NODUS_CMT_APP_CODE_REJECTED   — every other refusal
  *    100  NODUS_CMT_APP_CODE_GENERATION — this one
  *  The FinalizeBlock per-item codes are a DIFFERENT space,
- *  nodus_v2_tx_code_t (nodus_witness_v2_apply.h: 0 OK, 1..9 DECODE …
- *  FEE). 100 is deliberately outside it so a reader holding a bare
+ *  nodus_v2_tx_code_t (nodus_witness_v2_apply.h: 0 OK, 1..10 DECODE …
+ *  AUTHBIND). 100 is deliberately outside it so a reader holding a bare
  *  number never confuses "generation not in force" with a FinalizeBlock
  *  class (2 would read as NODUS_V2_TX_ERR_CONTEXT). (REJECTED = 1 equals
  *  NODUS_V2_TX_ERR_DECODE numerically — pre-HF-4, unchanged here.) A new
@@ -779,7 +779,7 @@ done:
 #define NODUS_CMT_APP_CODE_GENERATION ((uint32_t)100)
 _Static_assert(NODUS_CMT_APP_CODE_GENERATION != NODUS_CMT_APP_CODE_REJECTED &&
                NODUS_CMT_APP_CODE_GENERATION >
-                   (uint32_t)NODUS_V2_TX_ERR_FEE,
+                   (uint32_t)NODUS_V2_TX_ERR_AUTHBIND,
                "the CheckTx generation code collides with another code");
 /* Nodus EVM: no time-windowed CheckTx EVM budget — the reference has no such
  * clock read (docs/plans/decisions/2026-09-25-consensus-clock-scope-correction.md). */

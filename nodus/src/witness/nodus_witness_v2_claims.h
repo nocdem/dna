@@ -101,8 +101,20 @@ int nodus_witness_v2_chain_id(nodus_witness_t *w,
  * runtime table (w->v2_runtime_table override or the compiled builtin
  * table). Fail-closed: unknown domain, inactive status, or a tuple this
  * build does not carry all return nonzero.
- * @return 0 with *out set / -1.
+ * HF-10 Z-22 (plan docs/plans/approved/2026-12-04-hf10.md §8.2, P-2
+ * approved 2026-12-04): the failure classes are no longer conflated.
+ * @return 0 with *out set;
+ *         NODUS_V2_RTFOR_ABSENT   (1) no such domain in the registry;
+ *         NODUS_V2_RTFOR_UNCARRIED(2) the domain is registered but inactive
+ *                                 (when `require_active`), or its committed
+ *                                 tuple is not in the runtime table;
+ *         -1 a registry read fault / corruption (node-local).
+ * Every caller tests `!= 0`, so classes 1 and 2 are refusals exactly as the
+ * single -1 of earlier builds was; a caller that must tell a deterministic
+ * absence from a fault (the claim admission, from generation 7) names them.
  */
+#define NODUS_V2_RTFOR_ABSENT    1
+#define NODUS_V2_RTFOR_UNCARRIED 2
 int nodus_witness_v2_runtime_for(nodus_witness_t *w, uint32_t domain_id,
                                  int require_active,
                                  const nodus_domain_runtime_t **out);

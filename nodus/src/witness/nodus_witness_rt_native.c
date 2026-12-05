@@ -756,11 +756,60 @@ static int rtn_auth_msig(const uint8_t *a, uint32_t alen, uint64_t off,
     return 0;
 }
 
+/* HF-10 Z-32 (plan docs/plans/approved/2026-12-04-hf10.md §8.1, P-3
+ * approved 2026-12-04): the digest a kind-3 signer signs from generation 7,
+ *   msig_digest = SHA3-512(TAG16 "NDS.MSIGAUTH.v1" ‖ leg_auth_digest[64] ‖
+ *                          dcount u8 ‖ addr[64] × dcount)
+ * TAG16 = the 15 ASCII tag bytes then one zero byte; the addresses are the
+ * SHA3-512 of each carried descriptor, in the carried (strictly ascending)
+ * order. A descriptor swapped after signing changes an address, so every
+ * signature fails (the R11 attack, T-6). The leg digest itself — AUTHCTX,
+ * intent_id, tx_id — is unchanged: descriptors are not signatures, so the
+ * signing context stays non-circular (F-35). Exported so the wallet-side
+ * builders and the tests derive the same bytes.
+ * @return 0 / -1 NULL argument or dcount outside 1..NODUS_RT_MSIG_MAX_DESC /
+ *         -2 hash-backend fault. */
+int nodus_rt_msig_auth_digest(const uint8_t leg_auth_digest[64],
+                              uint8_t dcount,
+                              const uint8_t addr[][64], uint8_t out[64]) {
+    if (!leg_auth_digest || !addr || !out || dcount < 1 ||
+        dcount > NODUS_RT_MSIG_MAX_DESC)
+        return -1;
+    uint8_t pre[16 + 64 + 1 + (size_t)NODUS_RT_MSIG_MAX_DESC * 64];
+    size_t off = 0;
+    memset(pre, 0, 16);
+    memcpy(pre, "NDS.MSIGAUTH.v1", 15);
+    off = 16;
+    memcpy(pre + off, leg_auth_digest, 64);
+    off += 64;
+    pre[off++] = dcount;
+    for (uint8_t i = 0; i < dcount; i++) {
+        memcpy(pre + off, addr[i], 64);
+        off += 64;
+    }
+    return qgp_sha3_512(pre, off, out) == 0 ? 0 : -2;
+}
+
+/* The signature half of rtn_auth_submitters, run AFTER the framing and the
+ * descriptor section are parsed (generation 7, kind 3): every signer's
+ * signature is verified against `digest`. The caller already framed the
+ * section (n signers, strictly ascending keys), so only the signature
+ * check remains. @return 0 / -1 an invalid signature. */
+static int rtn_auth_verify_signers(const uint8_t *a, uint32_t n,
+                                   const uint8_t digest[64]) {
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *pk  = a + 1 + (size_t)i * NODUS_RT_AUTH_SIGNER_LEN;
+        const uint8_t *sig = pk + NODUS_CC_PUBKEY_SIZE;
+        if (qgp_dsa87_verify(sig, NODUS_CC_SIG_SIZE, digest, 64, pk) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 int nodus_rt_auth_dsa87_v1(const nodus_domain_runtime_t *rt,
                            const dna_env_view_t *env, uint16_t leg_index,
                            const nodus_rt_exec_ctx_t *ctx,
                            nodus_rt_auth_verdict_t *out) {
-    (void)rt;
     if (!env || !ctx || !ctx->leg_auth_digest || !out) return -2;
     memset(out, 0, sizeof(*out));
     if (leg_index >= env->leg_count || !env->buf) return -2;
@@ -779,9 +828,29 @@ int nodus_rt_auth_dsa87_v1(const nodus_domain_runtime_t *rt,
     }
 
     if (h->auth_kind == NODUS_RT_AUTHKIND_DSA87_MSIG_V1) {
+        uint64_t consumed = 0;
+        if (rt && rt->generation >= NODUS_RT_GEN_SLASH) {
+            /* HF-10 Z-32 (P-3): the order is reversed — frame the signer
+             * section WITHOUT verifying, parse the descriptors (their
+             * addresses), derive the descriptor-bound digest, THEN verify
+             * every signature against it. Framing and descriptor rejects
+             * are -1 as before; an invalid signature is -1. */
+            uint8_t msd[64];
+            int rc = rtn_auth_submitters(a, alen, NULL, /*exact=*/0,
+                                         /*verify=*/0, out, &consumed);
+            if (rc == 0) rc = rtn_auth_msig(a, alen, consumed, out);
+            if (rc == 0 && out->n_msig >= 1 && out->n_msig <= 255)
+                rc = nodus_rt_msig_auth_digest(
+                         ctx->leg_auth_digest, (uint8_t)out->n_msig,
+                         (const uint8_t (*)[64])out->msig_addr, msd);
+            else if (rc == 0)
+                rc = -1;
+            if (rc == 0) rc = rtn_auth_verify_signers(a, out->n_signers, msd);
+            if (rc != 0) { memset(out, 0, sizeof(*out)); return rc; }
+            return 0;
+        }
         /* general multisig: the kind-1 body (same signatures over the
          * same leg digest — no new preimage), then the descriptors */
-        uint64_t consumed = 0;
         int rc = rtn_auth_submitters(a, alen, ctx->leg_auth_digest,
                                      /*exact=*/0, /*verify=*/1, out,
                                      &consumed);
@@ -1763,26 +1832,46 @@ static int rtn_sys_stake_auth(const dna_env_view_t *env, uint16_t leg_index,
  *           no stake policy (runtime.h auth-kind-2 SCOPING NOTE);
  *   other   REFUSED.
  * A missing verdict is a refusal, as in rtn_sys_stake_auth. Pure: reads
- * only the engine verdict and the leg header. @return 0 / -1 verdict.
+ * only the engine verdict and the leg header.
+ * HF-10 Z-04 (U-16): every refusal below that depends on the VERDICT (the
+ * signer set, the descriptor facts) is NODUS_RT_REFUSE_AUTHBIND (-3); the
+ * kind-2 / other-kind refusal reads only the leg header and stays -1. The
+ * hooks' entry points fold -3 back to -1 below generation 7
+ * (rtn_authbind_fold). @return 0 / -1 / -3.
  */
 static int rtn_sys_owner_auth(const dna_env_view_t *env, uint16_t leg_index,
                               const nodus_rt_exec_ctx_t *ctx,
                               const uint8_t want_fp[64]) {
     const nodus_rt_auth_verdict_t *a = ctx->auth;
-    if (!a || !want_fp) return -1;
+    if (!want_fp) return -1;
+    if (!a) return NODUS_RT_REFUSE_AUTHBIND;
     switch (env->leg[leg_index].auth_kind) {
     case NODUS_RT_AUTHKIND_DSA87_MULTI_V1:
-        if (a->n_signers != 1 || a->n_msig != 0) return -1;
-        return memcmp(a->signer_fp[0], want_fp, 64) == 0 ? 0 : -1;
+        if (a->n_signers != 1 || a->n_msig != 0)
+            return NODUS_RT_REFUSE_AUTHBIND;
+        return memcmp(a->signer_fp[0], want_fp, 64) == 0
+                   ? 0 : NODUS_RT_REFUSE_AUTHBIND;
     case NODUS_RT_AUTHKIND_DSA87_MSIG_V1:
-        if (a->n_signers < 1 || a->n_msig != 1) return -1;
-        if (!a->msig_satisfied[0]) return -1;           /* < M signed   */
-        if ((a->msig_signers_in_desc & 1u) == 0) return -1;   /* foreign
+        if (a->n_signers < 1 || a->n_msig != 1)
+            return NODUS_RT_REFUSE_AUTHBIND;
+        if (!a->msig_satisfied[0])                      /* < M signed   */
+            return NODUS_RT_REFUSE_AUTHBIND;
+        if ((a->msig_signers_in_desc & 1u) == 0)        /* foreign
                                           * signer rode along (D6)       */
-        return memcmp(a->msig_addr[0], want_fp, 64) == 0 ? 0 : -1;
+            return NODUS_RT_REFUSE_AUTHBIND;
+        return memcmp(a->msig_addr[0], want_fp, 64) == 0
+                   ? 0 : NODUS_RT_REFUSE_AUTHBIND;
     default:
         return -1;                       /* kind 2: carriage, not policy */
     }
+}
+
+/* HF-10 Z-04: below generation NODUS_RT_GEN_SLASH a hook never returns
+ * NODUS_RT_REFUSE_AUTHBIND — the entry points fold it back to the -1 every
+ * earlier generation returned. `generation` is the judging runtime's. */
+static int rtn_authbind_fold(int rc, uint32_t generation) {
+    return (rc == NODUS_RT_REFUSE_AUTHBIND &&
+            generation < NODUS_RT_GEN_SLASH) ? -1 : rc;
 }
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -2147,22 +2236,30 @@ static int rtn_deleg2_name_gate(const nodus_rt_exec_ctx_t *ctx);
  * read plan's OWNER key, the exec's stored owner and the CheckTx conflict
  * key cannot disagree: rtn_name_owner (plan + exec, kind3_ok = the HF-8
  * gate) and nodus_rt_core_name_owner_key (kind3_ok = 1, see there).
- * Pure: reads only the verdict and the leg header. @return 0 / -1. */
+ * Pure: reads only the verdict and the leg header.
+ * HF-10 Z-04 (U-16): a refusal that depends on the VERDICT is
+ * NODUS_RT_REFUSE_AUTHBIND (-3; folded to -1 below generation 7 by the
+ * hooks' entry points); the not-yet-HF-8 kind-3 refusal and kind 2 read
+ * the leg header / a chain fact only and stay -1. @return 0 / -1 / -3. */
 static int rtn_name_owner_of(const dna_env_view_t *env, uint16_t leg,
                              const nodus_rt_auth_verdict_t *a, int kind3_ok,
                              const uint8_t **owner_out) {
-    if (!a) return -1;
+    if (!a) return NODUS_RT_REFUSE_AUTHBIND;
     switch (env->leg[leg].auth_kind) {
     case NODUS_RT_AUTHKIND_DSA87_MULTI_V1:
-        if (a->n_signers != 1 || a->n_msig != 0) return -1;
+        if (a->n_signers != 1 || a->n_msig != 0)
+            return NODUS_RT_REFUSE_AUTHBIND;
         *owner_out = a->signer_fp[0];
         return 0;
     case NODUS_RT_AUTHKIND_DSA87_MSIG_V1:
         if (!kind3_ok) return -1;        /* before HF-8: single key only */
-        if (a->n_signers < 1 || a->n_msig != 1) return -1;
-        if (!a->msig_satisfied[0]) return -1;           /* < M signed   */
-        if ((a->msig_signers_in_desc & 1u) == 0) return -1;   /* foreign
+        if (a->n_signers < 1 || a->n_msig != 1)
+            return NODUS_RT_REFUSE_AUTHBIND;
+        if (!a->msig_satisfied[0])                      /* < M signed   */
+            return NODUS_RT_REFUSE_AUTHBIND;
+        if ((a->msig_signers_in_desc & 1u) == 0)        /* foreign
                                           * signer rode along (D6)       */
+            return NODUS_RT_REFUSE_AUTHBIND;
         *owner_out = a->msig_addr[0];
         return 0;
     default:
@@ -2383,7 +2480,7 @@ static int rtn_sysfund_payer_bound(const dna_env_view_t *env,
     if (env->leg[1].auth_kind != NODUS_RT_AUTHKIND_DSA87_MSIG_V1) return 0;
     const nodus_rt_auth_verdict_t *a = ctx->auth;
     if (!a || a->n_msig < 1 || a->n_msig > NODUS_RT_MSIG_MAX_DESC)
-        return -1;
+        return NODUS_RT_REFUSE_AUTHBIND;     /* reads the verdict (Z-04)  */
     const uint8_t *owner = NULL;
     if (rtn_sys_call_owner_v2(env->leg[0].runtime_op,
                               env->buf + env->call_off[0],
@@ -2391,8 +2488,9 @@ static int rtn_sysfund_payer_bound(const dna_env_view_t *env,
         return -1;                       /* malformed record call        */
     for (uint16_t m = 0; m < a->n_msig; m++)
         if (memcmp(a->msig_addr[m], owner, 64) != 0)
-            return -1;                   /* a vault other than the signed
-                                          * owner's pays: refused        */
+            return NODUS_RT_REFUSE_AUTHBIND;   /* a vault other than the
+                                          * signed owner's pays: refused;
+                                          * reads the verdict (Z-04)     */
     return 0;
 }
 
@@ -2574,11 +2672,12 @@ static uint16_t rtn_xfer_reads(const rtn_spend_call_t *c, int with_burned,
     return with_burned ? 2u : 1u;
 }
 
-int nodus_rt_core_read_plan(const nodus_domain_runtime_t *rt,
-                            const dna_env_view_t *env, uint16_t leg_index,
-                            const nodus_rt_exec_ctx_t *ctx,
-                            nodus_rt_read_req_t *reqs_out,
-                            uint16_t max_reqs, uint16_t *n_out) {
+static int rtn_core_read_plan_impl(const nodus_domain_runtime_t *rt,
+                                   const dna_env_view_t *env,
+                                   uint16_t leg_index,
+                                   const nodus_rt_exec_ctx_t *ctx,
+                                   nodus_rt_read_req_t *reqs_out,
+                                   uint16_t max_reqs, uint16_t *n_out) {
     /* `rt` is read by NAME_REGISTER only (HF-4: its generation) */
     if (!env || !ctx || !reqs_out || !n_out) return -2;
     if (leg_index >= env->leg_count) return -2;
@@ -2679,7 +2778,10 @@ int nodus_rt_core_read_plan(const nodus_domain_runtime_t *rt,
         const uint8_t *owner = NULL;
         if (!rt || rt->generation < NODUS_RT_GEN_2) return -1;
         if (rtn_name_parse(env, leg_index, &nc) != 0) return -1;
-        if (rtn_name_owner(env, leg_index, ctx, &owner) != 0) return -1;
+        {
+            int orc = rtn_name_owner(env, leg_index, ctx, &owner);
+            if (orc != 0) return orc;    /* -1, or -3 (verdict-reading) */
+        }
         /* inputs (op 1, ascending) + the pool (op 3) + NAME (op 5) +
          * OWNER (op 6) — ascending (op_id, key), the canonical order;
          * the OWNER key comes from the verified verdict, not the call */
@@ -2818,21 +2920,50 @@ static int rtn_owners_all_used(const rtn_owners_t *o) {
     return 1;
 }
 
+/* HF-10 Z-22 (plan docs/plans/approved/2026-12-04-hf10.md §8.2, P-2
+ * approved 2026-12-04): the wire output id from generation 7 on is
+ *   SHA3-512(TAG16 "NDS.OUTID.v1" ‖ chain_id[32] ‖ fp_hex[128] ‖ seed[32])
+ * TAG16 = the 12 ASCII tag bytes followed by four zero bytes (the 16-byte
+ * zero-padded tag of "NDS.GENOUT.v1", nodus_witness_v2_gen.h). A NULL
+ * `chain_id` is every earlier generation: SHA3-512(fp_hex ‖ seed), the
+ * source derivation, byte for byte. Existing coins keep their keys (the
+ * L1 trie is keyed by nullifier); only an output created from generation
+ * 7 carries the new id. Exported so the tests pin the bytes.
+ * @return 0 / -1 NULL argument / -2 hash-backend fault. */
+int nodus_rt_core_wire_out_id(const uint8_t fp_hex[128],
+                              const uint8_t seed[32],
+                              const uint8_t *chain_id, uint8_t out[64]) {
+    if (!fp_hex || !seed || !out) return -1;
+    if (!chain_id) {
+        uint8_t pre[128 + 32];
+        memcpy(pre, fp_hex, 128);
+        memcpy(pre + 128, seed, 32);
+        return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -2;
+    }
+    uint8_t pre[16 + DNA_CHAIN_ID_LEN + 128 + 32];
+    memset(pre, 0, 16);
+    memcpy(pre, "NDS.OUTID.v1", 12);
+    memcpy(pre + 16, chain_id, DNA_CHAIN_ID_LEN);
+    memcpy(pre + 16 + DNA_CHAIN_ID_LEN, fp_hex, 128);
+    memcpy(pre + 16 + DNA_CHAIN_ID_LEN + 128, seed, 32);
+    return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -2;
+}
+
 /* Deterministic output identities — the SOURCE derivation
- * SHA3-512(fp_128hex ‖ seed_32) (the update_utxo_set rule of the retired
- * legacy lane, whose source file no longer exists; the preimage carries
- * no chain id) — plus the duplicate-identity reject
+ * SHA3-512(fp_128hex ‖ seed_32) below generation 7 (the update_utxo_set
+ * rule of the retired legacy lane, whose source file no longer exists; the
+ * preimage carries no chain id — nodus_rt_core_wire_out_id adds it from
+ * generation 7: `chain_id` non-NULL) — plus the duplicate-identity reject
  * (fail-closed divergence: legacy utxo_add dropped duplicates silently).
  * Fills nul[o] per output and sorted[] (output indices ascending by id).
  * @return 0 / -1 duplicate / -2 hash backend fault. */
-static int rtn_out_ids(const rtn_spend_call_t *c,
+static int rtn_out_ids(const rtn_spend_call_t *c, const uint8_t *chain_id,
                        uint8_t nul[][64], uint8_t *sorted) {
     for (uint8_t o = 0; o < c->out_count; o++) {
-        uint8_t pre[160];
         const uint8_t *rec = c->outs + (size_t)o * RTN_SPEND_OUT_LEN;
-        memcpy(pre, rec, 128);                       /* fp (128 hex)     */
-        memcpy(pre + 128, rec + 200, 32);            /* seed             */
-        if (qgp_sha3_512(pre, sizeof(pre), nul[o]) != 0) return -2;
+        if (nodus_rt_core_wire_out_id(rec, rec + 200, chain_id,
+                                      nul[o]) != 0)
+            return -2;
         sorted[o] = o;
     }
     for (uint8_t a = 1; a < c->out_count; a++) {     /* insertion sort   */
@@ -3005,6 +3136,7 @@ static int rtn_utxo_delete_eff(dna_effect_in_t *eff, uint8_t dvh[64],
 static int rtn_xfer_exec(const rtn_spend_call_t *c, uint64_t burn_amount,
                          const dna_env_view_t *env,
                          const nodus_rt_exec_ctx_t *ctx,
+                         const uint8_t *oid_chain,
                          rtn_owners_t *own,
                          const nodus_rt_read_res_t *reads, uint16_t n_reads,
                          uint8_t *res_out, size_t res_cap,
@@ -3039,15 +3171,18 @@ static int rtn_xfer_exec(const rtn_spend_call_t *c, uint64_t burn_amount,
         if (unlock >= ctx->global_height) return -1;   /* locked (the
                                           * legacy unlock > tip gate)    */
         if (!rtn_input_owned(own, rec + RTN_UTXO_OWNER_OFF))
-            return -1;                   /* wrong owner / < M signers    */
+            return NODUS_RT_REFUSE_AUTHBIND;   /* wrong owner / < M signers
+                                          * (reads the verdict, Z-04)    */
         if (rtn_tok_add(toks, &n_toks,
                         sizeof(toks) / sizeof(toks[0]),
                         rec + RTN_UTXO_TOKEN_OFF,
                         rtn_get64(rec + RTN_UTXO_AMOUNT_OFF), 1) != 0)
             return -1;                   /* checked-add overflow         */
     }
-    if (!rtn_owners_all_used(own)) return -1;   /* a carried descriptor
-                                          * owns no input (F1.2)         */
+    if (!rtn_owners_all_used(own))
+        return NODUS_RT_REFUSE_AUTHBIND;   /* a carried descriptor owns no
+                                          * input (F1.2; reads the
+                                          * verdict's descriptors, Z-04) */
 
     /* ── outputs ────────────────────────────────────────────────────── */
     for (uint8_t o = 0; o < c->out_count; o++) {
@@ -3083,7 +3218,7 @@ static int rtn_xfer_exec(const rtn_spend_call_t *c, uint64_t burn_amount,
     uint8_t nul[RTN_SPEND_MAX_OUT][64];
     uint8_t sorted[RTN_SPEND_MAX_OUT];   /* output index, sorted by nul  */
     if (c->out_count > 0) {
-        int rc = rtn_out_ids(c, nul, sorted);
+        int rc = rtn_out_ids(c, oid_chain, nul, sorted);
         if (rc != 0) return rc;
     }
 
@@ -3155,6 +3290,7 @@ static int rtn_xfer_exec(const rtn_spend_call_t *c, uint64_t burn_amount,
 static int rtn_tc_exec(const rtn_tc_call_t *t,
                        const dna_env_view_t *env,
                        const nodus_rt_exec_ctx_t *ctx,
+                       const uint8_t *oid_chain,
                        rtn_owners_t *own,
                        const nodus_rt_read_res_t *reads, uint16_t n_reads,
                        uint8_t *res_out, size_t res_cap,
@@ -3180,7 +3316,8 @@ static int rtn_tc_exec(const rtn_tc_call_t *t,
         uint64_t unlock = rtn_get64(rec + RTN_UTXO_UNLOCK_OFF);
         if (unlock >= ctx->global_height) return -1;
         if (!rtn_input_owned(own, rec + RTN_UTXO_OWNER_OFF))
-            return -1;                   /* wrong owner / < M signers    */
+            return NODUS_RT_REFUSE_AUTHBIND;   /* wrong owner / < M signers
+                                          * (reads the verdict, Z-04)    */
         if (memcmp(rec + RTN_UTXO_TOKEN_OFF, native_token, 64) != 0)
             return -1;                   /* fee funding is native-only   */
         if (dna_ck_add_u64(native_in,
@@ -3188,8 +3325,9 @@ static int rtn_tc_exec(const rtn_tc_call_t *t,
                            &native_in) != 0)
             return -1;
     }
-    if (!rtn_owners_all_used(own)) return -1;   /* unused descriptor
-                                          * (F1.2)                       */
+    if (!rtn_owners_all_used(own))
+        return NODUS_RT_REFUSE_AUTHBIND;   /* unused descriptor (F1.2;
+                                          * reads the verdict, Z-04)     */
 
     /* ── fee + conservation ─────────────────────────────────────────── */
     uint64_t fee = env->fee_amount;
@@ -3240,7 +3378,7 @@ static int rtn_tc_exec(const rtn_tc_call_t *t,
     uint8_t nul[RTN_SPEND_MAX_OUT][64];
     uint8_t sorted[RTN_SPEND_MAX_OUT];
     {
-        int rc = rtn_out_ids(c, nul, sorted);
+        int rc = rtn_out_ids(c, oid_chain, nul, sorted);
         if (rc != 0) return rc;
     }
 
@@ -3335,6 +3473,7 @@ static int rtn_tc_exec(const rtn_tc_call_t *t,
 static int rtn_name_exec(const rtn_name_call_t *nc, const uint8_t *owner,
                          const dna_env_view_t *env,
                          const nodus_rt_exec_ctx_t *ctx,
+                         const uint8_t *oid_chain,
                          rtn_owners_t *own,
                          const nodus_rt_read_res_t *reads, uint16_t n_reads,
                          uint8_t *res_out, size_t res_cap,
@@ -3385,10 +3524,14 @@ static int rtn_name_exec(const rtn_name_call_t *nc, const uint8_t *owner,
         uint64_t unlock = rtn_get64(rec + RTN_UTXO_UNLOCK_OFF);
         if (unlock >= ctx->global_height) return -1;   /* locked         */
         if (!rtn_input_owned(own, rec + RTN_UTXO_OWNER_OFF))
-            return -1;                           /* not the signer's     */
+            return NODUS_RT_REFUSE_AUTHBIND;     /* not the signer's
+                                                  * (reads the verdict,
+                                                  * Z-04)                */
         if (memcmp(rec + RTN_UTXO_OWNER_OFF, owner_hex, 128) != 0)
-            return -1;                           /* not the owner's own
-                                                  * coin (a member's)    */
+            return NODUS_RT_REFUSE_AUTHBIND;     /* not the owner's own
+                                                  * coin (a member's);
+                                                  * `owner` is the
+                                                  * verdict's (Z-04)     */
         if (memcmp(rec + RTN_UTXO_TOKEN_OFF, native_token, 64) != 0)
             return -1;                           /* native-only          */
         if (dna_ck_add_u64(native_in,
@@ -3396,7 +3539,8 @@ static int rtn_name_exec(const rtn_name_call_t *nc, const uint8_t *owner,
                            &native_in) != 0)
             return -1;
     }
-    if (!rtn_owners_all_used(own)) return -1;
+    if (!rtn_owners_all_used(own))
+        return NODUS_RT_REFUSE_AUTHBIND;   /* reads the verdict (Z-04)    */
 
     /* ── conservation: Σin == Σout + fee + price ────────────────────── */
     uint64_t native_out = 0, credit = 0, need = 0;
@@ -3414,7 +3558,7 @@ static int rtn_name_exec(const rtn_name_call_t *nc, const uint8_t *owner,
     uint8_t nul[RTN_NAME_MAX_OUT][64];
     uint8_t sorted[RTN_NAME_MAX_OUT];
     if (c->out_count > 0) {
-        int rc = rtn_out_ids(c, nul, sorted);
+        int rc = rtn_out_ids(c, oid_chain, nul, sorted);
         if (rc != 0) return rc;
     }
 
@@ -3613,6 +3757,7 @@ static int rtn_sysfund_exec(const rtn_spend_call_t *c,
                             uint32_t generation,
                             const dna_env_view_t *env,
                             const nodus_rt_exec_ctx_t *ctx,
+                            const uint8_t *oid_chain,
                             rtn_owners_t *own,
                             const nodus_rt_read_res_t *reads,
                             uint16_t n_reads,
@@ -3652,8 +3797,10 @@ static int rtn_sysfund_exec(const rtn_spend_call_t *c,
         return -1;                       /* unparseable record leg       */
 
     /* ── generation 4: a kind-3 payer is the signed owner's vault ───── */
-    if (rtn_gen_roles(generation) && rtn_sysfund_payer_bound(env, ctx) != 0)
-        return -1;                       /* rtn_sysfund_payer_bound      */
+    if (rtn_gen_roles(generation)) {
+        int prc = rtn_sysfund_payer_bound(env, ctx);
+        if (prc != 0) return prc;        /* -1, or -3 (verdict-reading)  */
+    }
 
     static const uint8_t native_token[64] = { 0 };
 
@@ -3669,7 +3816,8 @@ static int rtn_sysfund_exec(const rtn_spend_call_t *c,
         if (unlock >= ctx->global_height) return -1;   /* the legacy
                                           * unlock > tip gate, verbatim  */
         if (!rtn_input_owned(own, rec + RTN_UTXO_OWNER_OFF))
-            return -1;                   /* wrong owner / < M signers    */
+            return NODUS_RT_REFUSE_AUTHBIND;   /* wrong owner / < M signers
+                                          * (reads the verdict, Z-04)    */
         /* HONEST LABEL (O11 R2): the funding owners are THIS leg's
          * verified signers (general multisig: or a satisfied multisig
          * address this leg carries — a multisig coin can fund a bond or
@@ -3692,8 +3840,9 @@ static int rtn_sysfund_exec(const rtn_spend_call_t *c,
                            &native_in) != 0)
             return -1;
     }
-    if (!rtn_owners_all_used(own)) return -1;   /* unused descriptor
-                                          * (F1.2)                       */
+    if (!rtn_owners_all_used(own))
+        return NODUS_RT_REFUSE_AUTHBIND;   /* unused descriptor (F1.2;
+                                          * reads the verdict, Z-04)     */
 
     /* ── fee floors (BOTH shipped, as a conjunction) ────────────────── */
     uint64_t fee = env->fee_amount;
@@ -3773,10 +3922,10 @@ static int rtn_sysfund_exec(const rtn_spend_call_t *c,
     uint8_t        nc = 0;
     for (uint8_t o = 0; o < c->out_count; o++) {
         const uint8_t *rec = c->outs + (size_t)o * RTN_SPEND_OUT_LEN;
-        uint8_t pre[160];
-        memcpy(pre, rec, 128);                       /* fp (128 hex)     */
-        memcpy(pre + 128, rec + 200, 32);            /* seed             */
-        if (qgp_sha3_512(pre, sizeof(pre), nul[nc]) != 0) return -2;
+        /* fp (128 hex) ‖ seed — generation 7: with the chain id (Z-22) */
+        if (nodus_rt_core_wire_out_id(rec, rec + 200, oid_chain,
+                                      nul[nc]) != 0)
+            return -2;
         crec[nc] = rec;
         cidx[nc] = o;
         order[nc] = nc;
@@ -3886,6 +4035,7 @@ static int rtn_evmfund_release_coin(const uint8_t intent_id[64],
 static int rtn_evmfund_exec(const rtn_evmfund_call_t *f,
                             const dna_env_view_t *env,
                             const nodus_rt_exec_ctx_t *ctx,
+                            const uint8_t *oid_chain,
                             rtn_owners_t *own,
                             const nodus_rt_read_res_t *reads,
                             uint16_t n_reads,
@@ -3926,14 +4076,16 @@ static int rtn_evmfund_exec(const rtn_evmfund_call_t *f,
         const uint8_t *rec = r->value;
         if (rtn_get64(rec + RTN_UTXO_UNLOCK_OFF) >= ctx->global_height)
             return -1;
-        if (!rtn_input_owned(own, rec + RTN_UTXO_OWNER_OFF)) return -1;
+        if (!rtn_input_owned(own, rec + RTN_UTXO_OWNER_OFF))
+            return NODUS_RT_REFUSE_AUTHBIND;   /* reads the verdict (Z-04) */
         if (memcmp(rec + RTN_UTXO_TOKEN_OFF, native_token, 64) != 0)
             return -1;
         if (dna_ck_add_u64(native_in, rtn_get64(rec + RTN_UTXO_AMOUNT_OFF),
                            &native_in) != 0)
             return -1;
     }
-    if (!rtn_owners_all_used(own)) return -1;
+    if (!rtn_owners_all_used(own))
+        return NODUS_RT_REFUSE_AUTHBIND;   /* reads the verdict (Z-04)    */
 
     /* ── fee floors (BOTH shipped, as a conjunction) ────────────────── */
     uint64_t fee = env->fee_amount;
@@ -3992,10 +4144,9 @@ static int rtn_evmfund_exec(const rtn_evmfund_call_t *f,
     uint8_t        nc = 0;
     for (uint8_t o = 0; o < c->out_count; o++) {
         const uint8_t *rec = c->outs + (size_t)o * RTN_SPEND_OUT_LEN;
-        uint8_t pre[160];
-        memcpy(pre, rec, 128);
-        memcpy(pre + 128, rec + 200, 32);
-        if (qgp_sha3_512(pre, sizeof(pre), nul[nc]) != 0) return -2;
+        if (nodus_rt_core_wire_out_id(rec, rec + 200, oid_chain,
+                                      nul[nc]) != 0)
+            return -2;
         crec[nc] = rec;
         cidx[nc] = o;
         order[nc] = nc;
@@ -4067,15 +4218,26 @@ static int rtn_evmfund_exec(const rtn_evmfund_call_t *f,
     return 0;
 }
 
-int nodus_rt_core_exec(const nodus_domain_runtime_t *rt,
-                       const dna_env_view_t *env, uint16_t leg_index,
-                       const nodus_rt_exec_ctx_t *ctx,
-                       const nodus_rt_read_res_t *reads, uint16_t n_reads,
-                       uint8_t *res_out, size_t res_cap,
-                       size_t *res_len_out) {
+static int rtn_core_exec_impl(const nodus_domain_runtime_t *rt,
+                              const dna_env_view_t *env, uint16_t leg_index,
+                              const nodus_rt_exec_ctx_t *ctx,
+                              const nodus_rt_read_res_t *reads,
+                              uint16_t n_reads,
+                              uint8_t *res_out, size_t res_cap,
+                              size_t *res_len_out) {
     if (!env || !ctx || !ctx->intent_id || !res_out || !res_len_out)
         return -2;
     if (leg_index >= env->leg_count) return -2;
+
+    /* HF-10 Z-22: from generation NODUS_RT_GEN_SLASH a wire output's id
+     * commits the chain id (nodus_rt_core_wire_out_id); below it NULL keeps
+     * the source derivation byte for byte. A generation-7 ctx without its
+     * chain id is the engine's invariant broken on this node: a FAULT. */
+    const uint8_t *oid_chain = NULL;
+    if (rtn_gen_of(rt) >= NODUS_RT_GEN_SLASH) {
+        if (!ctx->chain_id) return -2;
+        oid_chain = ctx->chain_id;
+    }
 
     /* HF-4 NAME_REGISTER: decided BEFORE the generic verdict check below,
      * because every owner-shape problem of a registration (no verdict,
@@ -4087,8 +4249,10 @@ int nodus_rt_core_exec(const nodus_domain_runtime_t *rt,
     rtn_name_call_t nc;
     if (env->leg[leg_index].runtime_op == DNA_CORERULE_NAME_REGISTER) {
         if (!rt || rt->generation < NODUS_RT_GEN_2) return -1;
-        if (rtn_name_owner(env, leg_index, ctx, &name_owner) != 0)
-            return -1;
+        {
+            int orc = rtn_name_owner(env, leg_index, ctx, &name_owner);
+            if (orc != 0) return orc;    /* -1, or -3 (verdict-reading) */
+        }
         if (rtn_name_parse(env, leg_index, &nc) != 0) return -1;
     }
 
@@ -4108,20 +4272,20 @@ int nodus_rt_core_exec(const nodus_domain_runtime_t *rt,
     case DNA_CORERULE_SPEND: {
         rtn_spend_call_t c;
         if (rtn_spend_parse(env, leg_index, &c) != 0) return -1;
-        return rtn_xfer_exec(&c, 0, env, ctx, &own, reads, n_reads,
-                             res_out, res_cap, res_len_out);
+        return rtn_xfer_exec(&c, 0, env, ctx, oid_chain, &own, reads,
+                             n_reads, res_out, res_cap, res_len_out);
     }
     case DNA_CORERULE_BURN: {
         rtn_spend_call_t c;
         uint64_t burn = 0;
         if (rtn_burn_parse(env, leg_index, &c, &burn) != 0) return -1;
-        return rtn_xfer_exec(&c, burn, env, ctx, &own, reads, n_reads,
-                             res_out, res_cap, res_len_out);
+        return rtn_xfer_exec(&c, burn, env, ctx, oid_chain, &own, reads,
+                             n_reads, res_out, res_cap, res_len_out);
     }
     case DNA_CORERULE_TOKEN_CREATE: {
         rtn_tc_call_t t;
         if (rtn_tc_parse(env, leg_index, &t) != 0) return -1;
-        return rtn_tc_exec(&t, env, ctx, &own, reads, n_reads,
+        return rtn_tc_exec(&t, env, ctx, oid_chain, &own, reads, n_reads,
                            res_out, res_cap, res_len_out);
     }
     case DNA_CORERULE_SYSFUND: {
@@ -4129,21 +4293,23 @@ int nodus_rt_core_exec(const nodus_domain_runtime_t *rt,
         if (rtn_sysfund_shape(env, leg_index, rtn_gen_of(rt)) != 0)
             return -1;
         if (rtn_sysfund_parse(env, leg_index, &c) != 0) return -1;
-        return rtn_sysfund_exec(&c, rtn_gen_of(rt), env, ctx, &own, reads,
-                                n_reads, res_out, res_cap, res_len_out);
+        return rtn_sysfund_exec(&c, rtn_gen_of(rt), env, ctx, oid_chain,
+                                &own, reads, n_reads, res_out, res_cap,
+                                res_len_out);
     }
     case DNA_CORERULE_NAME_REGISTER:
         /* gen, owner and parse decided above (before the verdict check) */
-        return rtn_name_exec(&nc, name_owner, env, ctx, &own, reads,
-                             n_reads, res_out, res_cap, res_len_out);
+        return rtn_name_exec(&nc, name_owner, env, ctx, oid_chain, &own,
+                             reads, n_reads, res_out, res_cap,
+                             res_len_out);
     case DNA_CORERULE_EVMFUND: {
         /* Nodus EVM: the EVM generation only; exactly [CORE EVMFUND] + [EVM
          * op] with the matching role (the pairing rule, both sides) */
         rtn_evmfund_call_t f;
         if (rtn_evmfund_shape(rt, env, leg_index) != 0) return -1;
         if (rtn_evmfund_parse(env, leg_index, &f) != 0) return -1;
-        return rtn_evmfund_exec(&f, env, ctx, &own, reads, n_reads,
-                                res_out, res_cap, res_len_out);
+        return rtn_evmfund_exec(&f, env, ctx, oid_chain, &own, reads,
+                                n_reads, res_out, res_cap, res_len_out);
     }
     default:
         return -1;                       /* un-migrated op: fail closed  */
@@ -4180,6 +4346,234 @@ int nodus_rt_core_name_owner_key(const dna_env_view_t *env,
         return -1;
     *op_id_out = RTN_CORE_OP_NAMEOWN;
     memcpy(key_out, owner, 64);
+    return 0;
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+ * HF-10 Z-04 — a failed item pays its fee (plan docs/plans/approved/
+ * 2026-12-04-hf10.md §8.3; P-7 and P-20 approved 2026-12-04; decision
+ * docs/plans/decisions/2026-09-25-failed-tx-pays-fee.md).
+ *
+ * The CORE side of the rule: P_fee (the one predicate CheckTx and the
+ * charge share) and the charge's canonical effect list. The ENGINE
+ * (nodus_witness_v2_apply.c) owns the reads, the savepoint, the replay row
+ * and the touched set; nothing here reads state — the rows arrive through
+ * the caller's reader.
+ * ════════════════════════════════════════════════════════════════════ */
+
+/* The refund coin's identity: SHA3-512(intent_id ‖ 0x24 ‖ u32be(300)) —
+ * the SYSFUND release derivation (rtn_sysfund_release_coin) with kind 0x24
+ * and index 300 (plan §8.3, F-42; the scan of every kind byte and index in
+ * use found neither). tx_hash = intent_id, output_index = 300. */
+#define RTN_FEEREF_KIND   ((uint8_t)0x24)
+#define RTN_FEEREF_INDEX  ((uint32_t)300)
+_Static_assert(RTN_FEEREF_INDEX >= RTN_SPEND_MAX_OUT &&
+               RTN_FEEREF_INDEX > DNA_V2_STORAGE_EXIT_OUT_IDX &&
+               RTN_FEEREF_INDEX < NODUS_V2_SETTLE_OUT_IDX_BASE,
+               "the Z-04 refund index must sit between the storage exit "
+               "release (201) and the payday base (400)");
+
+/* the transfer section of the leg's call: the first CORE leg that carries
+ * inputs is the one P_fee reads. @return 1 inputs found (*c set), 0 the op
+ * carries no inputs, -1 the call does not parse. */
+static int rtn_leg_inputs(const dna_env_view_t *env, uint16_t leg,
+                          rtn_spend_call_t *c) {
+    switch (env->leg[leg].runtime_op) {
+    case DNA_CORERULE_SPEND:
+        return rtn_spend_parse(env, leg, c) == 0 ? 1 : -1;
+    case DNA_CORERULE_BURN: {
+        uint64_t burn = 0;
+        return rtn_burn_parse(env, leg, c, &burn) == 0 ? 1 : -1;
+    }
+    case DNA_CORERULE_TOKEN_CREATE: {
+        rtn_tc_call_t t;
+        if (rtn_tc_parse(env, leg, &t) != 0) return -1;
+        *c = t.xfer;
+        return 1;
+    }
+    case DNA_CORERULE_NAME_REGISTER: {
+        rtn_name_call_t nc;
+        if (rtn_name_parse(env, leg, &nc) != 0) return -1;
+        *c = nc.xfer;
+        return 1;
+    }
+    case DNA_CORERULE_SYSFUND:
+        return rtn_sysfund_parse(env, leg, c) == 0 ? 1 : -1;
+    case DNA_CORERULE_EVMFUND: {
+        rtn_evmfund_call_t f;
+        if (rtn_evmfund_parse(env, leg, &f) != 0) return -1;
+        *c = f.xfer;
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+void nodus_rt_core_utxo_read_req(nodus_rt_read_req_t *req,
+                                 const uint8_t nullifier[64]) {
+    memset(req, 0, sizeof(*req));
+    req->op_id = RTN_CORE_OP_UTXO;
+    req->key_len = 64;
+    memcpy(req->key, nullifier, 64);
+}
+
+void nodus_rt_core_pool_read_req(nodus_rt_read_req_t *req) {
+    memset(req, 0, sizeof(*req));
+    req->op_id = RTN_CORE_OP_SUPPLY;
+    req->key_len = 1;
+    req->key[0] = RTN_SUPPLY_SEL_POOL;
+}
+
+int nodus_rt_core_fee_coin(const dna_env_view_t *env,
+                           const nodus_rt_auth_verdict_t *auths,
+                           uint64_t global_height,
+                           nodus_rt_utxo_read_fn rd, void *rd_ud,
+                           nodus_rt_fee_coin_t *out) {
+    static const uint8_t native_token[64] = { 0 };
+    if (!env || !auths || !rd || !out) return -2;
+    if (env->fee_amount == 0) return NODUS_RT_FEE_NONE;   /* pays nothing */
+    const uint64_t fee = env->fee_amount;
+
+    /* the envelope's first CORE leg that carries inputs */
+    uint16_t leg = 0;
+    rtn_spend_call_t c;
+    int found = 0;
+    for (uint16_t l = 0; l < env->leg_count && !found; l++) {
+        if (env->leg[l].domain_id != DNA_DOMAIN_CORE) continue;
+        int ic = rtn_leg_inputs(env, l, &c);
+        if (ic < 0) return NODUS_RT_FEE_NO;   /* cannot name a fee coin   */
+        if (ic == 1) { leg = l; found = 1; }
+    }
+    if (!found) return NODUS_RT_FEE_NO;
+
+    /* the ownership facts of THAT leg's verdict (the rtn_input_owned
+     * rules, F-37) */
+    rtn_owners_t own;
+    {
+        nodus_rt_exec_ctx_t tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.auth = &auths[leg];
+        if (rtn_owners_init(env, leg, &tmp, &own) != 0) return -2;
+    }
+
+    /* inputs in list (ascending nullifier) order: every one up to and
+     * including the first NATIVE input must be present — an absent one
+     * before it means NO charge (R10(3), the literal rule; skipping it
+     * could charge a later native input that is not the list's first) */
+    /* one 8 KB read result, on the heap: this runs inside FinalizeBlock,
+     * whose own read buffers are heap too */
+    nodus_rt_read_res_t *r = calloc(1, sizeof(*r));
+    if (!r) return -2;
+    int ret = NODUS_RT_FEE_NO;            /* no native input at all       */
+    for (uint8_t i = 0; i < c.in_count; i++) {
+        const uint8_t *nul = c.ins + (size_t)i * 64;
+        memset(r, 0, sizeof(*r));
+        if (rd(rd_ud, nul, r) != 0) { ret = -2; break; }
+        if (!r->present) { ret = NODUS_RT_FEE_NO; break; }
+        if (r->value_len != RTN_UTXO_REC_LEN) { ret = -2; break; }
+        if (memcmp(r->value + RTN_UTXO_TOKEN_OFF, native_token, 64) != 0)
+            continue;                     /* a token input: not the fee
+                                          * coin, never touched          */
+        /* the first native input is THE fee coin */
+        if (rtn_get64(r->value + RTN_UTXO_UNLOCK_OFF) >= global_height ||
+            !rtn_input_owned(&own, r->value + RTN_UTXO_OWNER_OFF) ||
+            rtn_get64(r->value + RTN_UTXO_AMOUNT_OFF) < fee) {
+            ret = NODUS_RT_FEE_NO;        /* locked / not owned by the
+                                          * leg's verdict / does not
+                                          * cover the fee ALONE          */
+            break;
+        }
+        memset(out, 0, sizeof(*out));
+        out->leg = leg;
+        memcpy(out->nullifier, nul, 64);
+        memcpy(out->record, r->value, RTN_UTXO_REC_LEN);
+        ret = NODUS_RT_FEE_HOLDS;
+        break;
+    }
+    free(r);
+    return ret;
+}
+
+int nodus_rt_core_fee_refund_id(const uint8_t intent_id[64],
+                                uint8_t out[64]) {
+    if (!intent_id || !out) return -1;
+    uint8_t pre[64 + 1 + 4];
+    memcpy(pre, intent_id, 64);
+    pre[64] = RTN_FEEREF_KIND;
+    rtn_put32(pre + 65, RTN_FEEREF_INDEX);
+    return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -2;
+}
+
+int nodus_rt_core_fee_charge_result(const nodus_rt_fee_coin_t *coin,
+                                    uint64_t fee,
+                                    const uint8_t intent_id[64],
+                                    uint64_t global_height,
+                                    uint64_t pool_value,
+                                    uint8_t *res_out, size_t res_cap,
+                                    size_t *res_len_out) {
+    static const uint8_t native_token[64] = { 0 };
+    if (!coin || !intent_id || !res_out || !res_len_out || fee == 0)
+        return -2;
+    const uint64_t amount = rtn_get64(coin->record + RTN_UTXO_AMOUNT_OFF);
+    if (amount < fee) return -2;          /* P_fee established the cover  */
+    const uint64_t remainder = amount - fee;
+
+    dna_effect_in_t effs[3];
+    uint8_t refund_id[64];
+    uint8_t refund_rec[RTN_UTXO_REC_LEN];
+    uint8_t supv[8];
+    uint8_t dvh[64];
+    uint16_t ne = 0;
+    memset(effs, 0, sizeof(effs));
+
+    /* CREATE (kind 1): the remainder, to the fee coin's owner */
+    if (remainder > 0) {
+        if (nodus_rt_core_fee_refund_id(intent_id, refund_id) != 0)
+            return -2;
+        if (nodus_rt_core_utxo_create_eff(&effs[ne], refund_rec, refund_id,
+                                          (const char *)coin->record +
+                                              RTN_UTXO_OWNER_OFF,
+                                          remainder, native_token,
+                                          intent_id, RTN_FEEREF_INDEX,
+                                          global_height, 0) != 0)
+            return -2;
+        ne++;
+    }
+    /* SET (kind 2): the reward pool += fee, bound to the observed counter */
+    {
+        uint64_t new_pool = 0;
+        static const uint8_t sel_pool[1] = { RTN_SUPPLY_SEL_POOL };
+        if (dna_ck_add_u64(pool_value, fee, &new_pool) != 0) return -2;
+        rtn_put64(supv, new_pool);
+        effs[ne].hdr.op_id = RTN_CORE_OP_SUPPLY;
+        effs[ne].hdr.effect_kind = DNA_EFFECT_SET;
+        effs[ne].hdr.precond_tag = DNA_EFFECT_PRE_EXISTS_VERSION;
+        effs[ne].hdr.expected_version = pool_value;
+        effs[ne].hdr.key_len = 1;
+        effs[ne].hdr.value_len = 8;
+        effs[ne].key = sel_pool;
+        effs[ne].value = supv;
+        ne++;
+    }
+    /* DELETE (kind 3): the fee coin, bound to the exact record read */
+    {
+        /* the rtn_utxo_delete_eff shape, over the record P_fee read */
+        if (dna_effect_value_hash(coin->record, RTN_UTXO_REC_LEN, dvh) != 0)
+            return -2;
+        effs[ne].hdr.op_id = RTN_CORE_OP_UTXDEL;
+        effs[ne].hdr.effect_kind = DNA_EFFECT_DELETE;
+        effs[ne].hdr.precond_tag = DNA_EFFECT_PRE_EXISTS_VHASH;
+        memcpy(effs[ne].hdr.expected_vhash, dvh, 64);
+        effs[ne].hdr.key_len = 64;
+        effs[ne].hdr.value_len = 0;
+        effs[ne].key = coin->nullifier;
+        effs[ne].value = NULL;
+        ne++;
+    }
+    if (dna_effect_result_encode(effs, ne, res_out, res_cap,
+                                 res_len_out) != 0)
+        return -2;
     return 0;
 }
 
@@ -5523,8 +5917,10 @@ static int rtn_delegate2_exec(const dna_env_view_t *env, uint16_t leg_index,
     if (rtn_deleg_parse_v2(env->buf + env->call_off[leg_index],
                            env->leg[leg_index].call_len, &c) != 0)
         return -1;
-    if (rtn_sys_owner_auth(env, leg_index, ctx, c.delegator_fp) != 0)
-        return -1;                       /* not the delegator            */
+    {
+        int arc = rtn_sys_owner_auth(env, leg_index, ctx, c.delegator_fp);
+        if (arc != 0) return arc;        /* not the delegator (-1 / -3)  */
+    }
 
     if (c.amount < 1 || c.amount > DNAC_DEFAULT_TOTAL_SUPPLY)
         return -1;
@@ -5669,8 +6065,10 @@ static int rtn_undelegate2_exec(const dna_env_view_t *env,
     if (rtn_deleg_parse_v2(env->buf + env->call_off[leg_index],
                            env->leg[leg_index].call_len, &c) != 0)
         return -1;
-    if (rtn_sys_owner_auth(env, leg_index, ctx, c.delegator_fp) != 0)
-        return -1;                       /* not the delegator            */
+    {
+        int arc = rtn_sys_owner_auth(env, leg_index, ctx, c.delegator_fp);
+        if (arc != 0) return arc;        /* not the delegator (-1 / -3)  */
+    }
 
     if (n_reads != 2 || !reads) return -2;
     const nodus_rt_read_res_t *vr = &reads[0], *dr = &reads[1];
@@ -5766,8 +6164,10 @@ static int rtn_unstake2_exec(const dna_env_view_t *env, uint16_t leg_index,
     if (memcmp(c.owner_fp, vr->value + RTN_VAL2_OWNER_OFF, 64) != 0)
         return -1;                       /* the call names another owner
                                           * than the committed row (C2)  */
-    if (rtn_sys_owner_auth(env, leg_index, ctx, c.owner_fp) != 0)
-        return -1;                       /* not the owner                */
+    {
+        int arc = rtn_sys_owner_auth(env, leg_index, ctx, c.owner_fp);
+        if (arc != 0) return arc;        /* not the owner (-1 / -3)      */
+    }
     {
         uint8_t st = vr->value[RTN_VAL2_STATUS_OFF];
         if (st != (uint8_t)DNAC_VALIDATOR_ACTIVE &&
@@ -5824,8 +6224,10 @@ static int rtn_vupd2_exec(const dna_env_view_t *env, uint16_t leg_index,
     if (memcmp(c.owner_fp, vr->value + RTN_VAL2_OWNER_OFF, 64) != 0)
         return -1;                       /* the call names another owner
                                           * than the committed row (C2)  */
-    if (rtn_sys_owner_auth(env, leg_index, ctx, c.owner_fp) != 0)
-        return -1;                       /* not the owner                */
+    {
+        int arc = rtn_sys_owner_auth(env, leg_index, ctx, c.owner_fp);
+        if (arc != 0) return arc;        /* not the owner (-1 / -3)      */
+    }
     {
         uint8_t st = vr->value[RTN_VAL2_STATUS_OFF];
         if (st != (uint8_t)DNAC_VALIDATOR_ACTIVE &&
@@ -6025,8 +6427,10 @@ static int rtn_stake2_exec(const dna_env_view_t *env, uint16_t leg_index,
         return -1;
 
     /* ── authority: the call's owner_fp (§1.3), before any read ─────── */
-    if (rtn_sys_owner_auth(env, leg_index, ctx, c.owner_fp) != 0)
-        return -1;                       /* not the owner                */
+    {
+        int arc = rtn_sys_owner_auth(env, leg_index, ctx, c.owner_fp);
+        if (arc != 0) return arc;        /* not the owner (-1 / -3)      */
+    }
 
     /* ── scalar rules ───────────────────────────────────────────────── */
     if (c.commission_bps > DNAC_COMMISSION_BPS_MAX)
@@ -6335,8 +6739,10 @@ static int rtn_storage_register_exec(const dna_env_view_t *env,
         return -1;
 
     /* ── authority: the call's owner_fp (§11.3 → §1.3), before any read */
-    if (rtn_sys_owner_auth(env, leg_index, ctx, c.owner_fp) != 0)
-        return -1;                       /* not the owner                */
+    {
+        int arc = rtn_sys_owner_auth(env, leg_index, ctx, c.owner_fp);
+        if (arc != 0) return arc;        /* not the owner (-1 / -3)      */
+    }
 
     /* ── the bond: exact, and both INTEGER ends (G13) ───────────────── */
     {
@@ -6528,8 +6934,10 @@ static int rtn_storage_exit_exec(const dna_env_view_t *env,
     if (memcmp(xc.owner_fp, sr->value + RTN_STOR_OWNER_OFF, 64) != 0)
         return -1;                       /* the call names another owner
                                           * than the committed row (C2)  */
-    if (rtn_sys_owner_auth(env, leg_index, ctx, xc.owner_fp) != 0)
-        return -1;                       /* not the owner                */
+    {
+        int arc = rtn_sys_owner_auth(env, leg_index, ctx, xc.owner_fp);
+        if (arc != 0) return arc;        /* not the owner (-1 / -3)      */
+    }
 
     if (sr->value[RTN_STOR_STATUS_OFF] != DNA_V2_STORAGE_ACTIVE)
         return -1;                       /* exit only from ACTIVE: a
@@ -6660,7 +7068,8 @@ static int rtn_strep_exec(const dna_env_view_t *env, uint16_t leg_index,
                           size_t *res_len_out) {
     rtn_strep_call_t c;
     if (rtn_strep_static(env, leg_index, gen6, ctx, &c) != 0) return -1;
-    if (!ctx->auth || ctx->auth->n_signers != 1) return -1;
+    if (!ctx->auth || ctx->auth->n_signers != 1)
+        return NODUS_RT_REFUSE_AUTHBIND;     /* reads the verdict (Z-04)  */
     if (n_reads != 3 || !reads) return -2;
 
     /* ── storage_set(H): exists, S(H) matches, bitmap shape ───────── */
@@ -6685,7 +7094,10 @@ static int rtn_strep_exec(const dna_env_view_t *env, uint16_t leg_index,
     {
         uint8_t fp[64];
         if (qgp_sha3_512(kr->value, DNAC_PUBKEY_SIZE, fp) != 0) return -2;
-        if (memcmp(fp, ctx->auth->signer_fp[0], 64) != 0) return -1;
+        if (memcmp(fp, ctx->auth->signer_fp[0], 64) != 0)
+            return NODUS_RT_REFUSE_AUTHBIND;   /* the signer is not the
+                                          * seat's key (reads the
+                                          * verdict, Z-04)               */
     }
 
     /* ── first applied (H, seat) wins ─────────────────────────────── */
@@ -6715,11 +7127,12 @@ static int rtn_strep_exec(const dna_env_view_t *env, uint16_t leg_index,
     return 0;
 }
 
-int nodus_rt_system_read_plan(const nodus_domain_runtime_t *rt,
-                              const dna_env_view_t *env, uint16_t leg_index,
-                              const nodus_rt_exec_ctx_t *ctx,
-                              nodus_rt_read_req_t *reqs_out,
-                              uint16_t max_reqs, uint16_t *n_out) {
+static int rtn_system_read_plan_impl(const nodus_domain_runtime_t *rt,
+                                     const dna_env_view_t *env,
+                                     uint16_t leg_index,
+                                     const nodus_rt_exec_ctx_t *ctx,
+                                     nodus_rt_read_req_t *reqs_out,
+                                     uint16_t max_reqs, uint16_t *n_out) {
     /* `rt` is read by the storage ops (storage reward v1: their plans
      * exist under GEN_STORAGE only) and — HF-6 3c — by ops 1..5, whose
      * plans depend on the generation; NULL reads as generation 0 */
@@ -7727,12 +8140,13 @@ static int rtn_vupd_exec(const dna_env_view_t *env, uint16_t leg_index,
     return 0;
 }
 
-int nodus_rt_system_exec(const nodus_domain_runtime_t *rt,
-                         const dna_env_view_t *env, uint16_t leg_index,
-                         const nodus_rt_exec_ctx_t *ctx,
-                         const nodus_rt_read_res_t *reads, uint16_t n_reads,
-                         uint8_t *res_out, size_t res_cap,
-                         size_t *res_len_out) {
+static int rtn_system_exec_impl(const nodus_domain_runtime_t *rt,
+                                const dna_env_view_t *env, uint16_t leg_index,
+                                const nodus_rt_exec_ctx_t *ctx,
+                                const nodus_rt_read_res_t *reads,
+                                uint16_t n_reads,
+                                uint8_t *res_out, size_t res_cap,
+                                size_t *res_len_out) {
     /* `rt` is read by the CHAIN_CONFIG branch (HF-4: its generation
      * decides whether params 10-13 and 14 are votable), by the storage
      * ops (storage reward v1: GEN_STORAGE only) and — HF-6 3c — by ops
@@ -7813,8 +8227,10 @@ int nodus_rt_system_exec(const nodus_domain_runtime_t *rt,
 
     rtn_cc_call_t c;
     if (rtn_cc_parse(env, leg_index, &c) != 0) return -1;
-    if (!ctx->auth || ctx->auth->n_signers < 1) return -1;   /* verified
-                                          * submitter authorization      */
+    if (!ctx->auth || ctx->auth->n_signers < 1)
+        return NODUS_RT_REFUSE_AUTHBIND;     /* verified submitter
+                                          * authorization (reads the
+                                          * verdict, Z-04)               */
     /* ── committee approval — the SOURCE authority, from the ENGINE
      * verdict (capacity season): the auth boundary verified every
      * approval signature against the engine-resolved governing snapshot
@@ -7846,17 +8262,20 @@ int nodus_rt_system_exec(const nodus_domain_runtime_t *rt,
      *     auth hook's overflow answer) can approve nothing. The seat
      *     count no longer decides; n_approvals stays only the framing
      *     bound the auth hook already enforced. */
-    if (ctx->auth->committee_n < 1) return -1;
+    /* HF-10 Z-04 (U-16): every refusal of the quorum block reads the
+     * verdict's approval facts — NODUS_RT_REFUSE_AUTHBIND */
+    if (ctx->auth->committee_n < 1) return NODUS_RT_REFUSE_AUTHBIND;
     if (ctx->hf2_active) {
         uint64_t twice = 0;
-        if (ctx->auth->committee_power == 0) return -1;
+        if (ctx->auth->committee_power == 0)
+            return NODUS_RT_REFUSE_AUTHBIND;
         if (dna_ck_mul_u64(ctx->auth->committee_power, 2, &twice) != 0)
-            return -1;
+            return NODUS_RT_REFUSE_AUTHBIND;
         if (!(ctx->auth->approved_power > twice / 3))
-            return -1;                   /* HF-2 GW-1 power quorum       */
+            return NODUS_RT_REFUSE_AUTHBIND;   /* HF-2 GW-1 power quorum   */
     } else if ((uint32_t)ctx->auth->n_approvals <
                dna_bft_quorum((uint32_t)ctx->auth->committee_n)) {
-        return -1;                       /* Rule CC-F quorum             */
+        return NODUS_RT_REFUSE_AUTHBIND;       /* Rule CC-F quorum         */
     }
     if (env->fee_amount != 0) return -1;      /* header block: no SYSTEM
                                           * fee sink exists this season  */
@@ -7977,6 +8396,55 @@ int nodus_rt_system_exec(const nodus_domain_runtime_t *rt,
                                  res_len_out) != 0)
         return -2;
     return 0;
+}
+
+/* ── HF-10 Z-04: the four hook entry points (contract: the header) ─────
+ * Each runs its `_impl` and folds the verdict-reading refusal class
+ * (NODUS_RT_REFUSE_AUTHBIND, -3) back to -1 when its runtime judges below
+ * generation NODUS_RT_GEN_SLASH, so every earlier generation's hook result
+ * is byte-identical to before the class existed. A NULL or synthetic
+ * runtime reads as generation 0. */
+int nodus_rt_core_read_plan(const nodus_domain_runtime_t *rt,
+                            const dna_env_view_t *env, uint16_t leg_index,
+                            const nodus_rt_exec_ctx_t *ctx,
+                            nodus_rt_read_req_t *reqs_out,
+                            uint16_t max_reqs, uint16_t *n_out) {
+    return rtn_authbind_fold(
+        rtn_core_read_plan_impl(rt, env, leg_index, ctx, reqs_out, max_reqs,
+                                n_out), rtn_gen_of(rt));
+}
+
+int nodus_rt_core_exec(const nodus_domain_runtime_t *rt,
+                       const dna_env_view_t *env, uint16_t leg_index,
+                       const nodus_rt_exec_ctx_t *ctx,
+                       const nodus_rt_read_res_t *reads, uint16_t n_reads,
+                       uint8_t *res_out, size_t res_cap,
+                       size_t *res_len_out) {
+    return rtn_authbind_fold(
+        rtn_core_exec_impl(rt, env, leg_index, ctx, reads, n_reads, res_out,
+                           res_cap, res_len_out), rtn_gen_of(rt));
+}
+
+int nodus_rt_system_read_plan(const nodus_domain_runtime_t *rt,
+                              const dna_env_view_t *env, uint16_t leg_index,
+                              const nodus_rt_exec_ctx_t *ctx,
+                              nodus_rt_read_req_t *reqs_out,
+                              uint16_t max_reqs, uint16_t *n_out) {
+    return rtn_authbind_fold(
+        rtn_system_read_plan_impl(rt, env, leg_index, ctx, reqs_out,
+                                  max_reqs, n_out), rtn_gen_of(rt));
+}
+
+int nodus_rt_system_exec(const nodus_domain_runtime_t *rt,
+                         const dna_env_view_t *env, uint16_t leg_index,
+                         const nodus_rt_exec_ctx_t *ctx,
+                         const nodus_rt_read_res_t *reads, uint16_t n_reads,
+                         uint8_t *res_out, size_t res_cap,
+                         size_t *res_len_out) {
+    return rtn_authbind_fold(
+        rtn_system_exec_impl(rt, env, leg_index, ctx, reads, n_reads,
+                             res_out, res_cap, res_len_out),
+        rtn_gen_of(rt));
 }
 
 /* ── The compiled SYSTEM storage adapter ────────────────────────────── */
@@ -9717,7 +10185,8 @@ const nodus_domain_adapter_t NODUS_RT_SYSTEM_ADAPTER = {
  * exec hook wrote as the utxo_set key. @return 0 / -1 / -2 (rtn_out_ids'
  * own classes: a duplicate identity, which an applied leg cannot carry,
  * or a hash-backend fault). */
-static int rtn_desc_xfer(const rtn_spend_call_t *c, nodus_rt_leg_desc_t *out) {
+static int rtn_desc_xfer(const rtn_spend_call_t *c, const uint8_t *oid_chain,
+                         nodus_rt_leg_desc_t *out) {
     uint8_t nul[RTN_SPEND_MAX_OUT][64];
     uint8_t sorted[RTN_SPEND_MAX_OUT];
 
@@ -9728,7 +10197,7 @@ static int rtn_desc_xfer(const rtn_spend_call_t *c, nodus_rt_leg_desc_t *out) {
         memcpy(out->consumed[i], c->ins + (size_t)i * 64, 64);
     out->n_consumed = c->in_count;
     if (c->out_count > 0) {
-        int rc = rtn_out_ids(c, nul, sorted);
+        int rc = rtn_out_ids(c, oid_chain, nul, sorted);
         if (rc != 0) return rc;
     }
     for (uint8_t o = 0; o < c->out_count; o++) {
@@ -9748,24 +10217,25 @@ static int rtn_desc_xfer(const rtn_spend_call_t *c, nodus_rt_leg_desc_t *out) {
 
 static int rtn_desc_core(const dna_env_view_t *env, uint16_t leg,
                          uint64_t global_height, const uint8_t *intent_id,
+                         const uint8_t *oid_chain,
                          nodus_rt_leg_desc_t *out) {
     switch (env->leg[leg].runtime_op) {
     case DNA_CORERULE_SPEND: {
         rtn_spend_call_t c;
         if (rtn_spend_parse(env, leg, &c) != 0) return -1;
-        return rtn_desc_xfer(&c, out);
+        return rtn_desc_xfer(&c, oid_chain, out);
     }
     case DNA_CORERULE_BURN: {
         rtn_spend_call_t c;
         uint64_t burn = 0;
         if (rtn_burn_parse(env, leg, &c, &burn) != 0) return -1;
         out->burned = burn;
-        return rtn_desc_xfer(&c, out);
+        return rtn_desc_xfer(&c, oid_chain, out);
     }
     case DNA_CORERULE_TOKEN_CREATE: {
         rtn_tc_call_t t;
         if (rtn_tc_parse(env, leg, &t) != 0) return -1;
-        return rtn_desc_xfer(&t.xfer, out);
+        return rtn_desc_xfer(&t.xfer, oid_chain, out);
     }
     case DNA_CORERULE_NAME_REGISTER: {
         /* HF-4 (design §1.7): inputs and change, plus the name and the
@@ -9775,7 +10245,7 @@ static int rtn_desc_core(const dna_env_view_t *env, uint16_t leg,
         out->name_len = nc.name_len;
         memcpy(out->name, nc.name, nc.name_len);
         out->name_price = nc.price;
-        return rtn_desc_xfer(&nc.xfer, out);
+        return rtn_desc_xfer(&nc.xfer, oid_chain, out);
     }
     case DNA_CORERULE_SYSFUND: {
         rtn_spend_call_t c;
@@ -9793,7 +10263,7 @@ static int rtn_desc_core(const dna_env_view_t *env, uint16_t leg,
         if (rtn_sys_call_flow(env->leg[0].runtime_op, spc, spl, dgen, &lock,
                               &release) != 0)
             return -1;
-        int rc = rtn_desc_xfer(&c, out);
+        int rc = rtn_desc_xfer(&c, oid_chain, out);
         if (rc != 0) return rc;
         if (release > 0) {
             uint8_t  rel_id[64];
@@ -9836,7 +10306,7 @@ static int rtn_desc_core(const dna_env_view_t *env, uint16_t leg,
                                    env->buf + env->call_off[1],
                                    env->leg[1].call_len, &hd) != 0)
             return -1;
-        int rc = rtn_desc_xfer(&f.xfer, out);
+        int rc = rtn_desc_xfer(&f.xfer, oid_chain, out);
         if (rc != 0) return rc;
         out->evm_role = f.role;
         if (f.role == NODUS_RT_EVMFUND_ROLE_DEPOSIT) {
@@ -10063,13 +10533,24 @@ int nodus_rt_native_describe_leg(const dna_env_view_t *env,
                                  uint64_t global_height,
                                  const uint8_t *intent_id,
                                  nodus_rt_leg_desc_t *out) {
+    return nodus_rt_native_describe_leg_ex(env, leg_index, global_height,
+                                           intent_id, NULL, out);
+}
+
+int nodus_rt_native_describe_leg_ex(const dna_env_view_t *env,
+                                    uint16_t leg_index,
+                                    uint64_t global_height,
+                                    const uint8_t *intent_id,
+                                    const uint8_t *oid_chain,
+                                    nodus_rt_leg_desc_t *out) {
     if (!env || !out || !env->buf) return -2;
     if (leg_index >= env->leg_count) return -2;
     memset(out, 0, sizeof(*out));
     out->domain_id  = env->leg[leg_index].domain_id;
     out->runtime_op = env->leg[leg_index].runtime_op;
     if (out->domain_id == DNA_DOMAIN_CORE)
-        return rtn_desc_core(env, leg_index, global_height, intent_id, out);
+        return rtn_desc_core(env, leg_index, global_height, intent_id,
+                             oid_chain, out);
     if (out->domain_id == DNA_DOMAIN_SYSTEM)
         return rtn_desc_system(env, leg_index, out);
     if (out->domain_id == DNA_DOMAIN_EVM) {
