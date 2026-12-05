@@ -2526,6 +2526,9 @@ int nodus_cmt_app_finalize_block(void *vctx,
      * these need no ctx-owned lifetime. */
     uint8_t                       (*votes_addr_arr)[32] = NULL;
     int32_t                        *votes_flag_arr      = NULL;
+    /* HF-10 WP3 — the request's Misbehavior list, copied for the engine
+     * the same way (LOCAL, freed at `done:`, consumed synchronously). */
+    nodus_v2_misbehavior_t         *mis_arr             = NULL;
     /* round 2 §A (D-1, G1) — the epoch-boundary ValidatorUpdates diff.
      * `vu_snap_new`/`vu_snap_old` are the two committed snapshots being
      * compared; `vu_scratch` is LOCAL per-request scratch (freed at
@@ -2762,6 +2765,46 @@ int nodus_cmt_app_finalize_block(void *vctx,
     blk->cmt.votes_address        = votes_addr_arr;
     blk->cmt.votes_block_id_flag  = votes_flag_arr;
     blk->cmt.votes_len            = req->decided_last_commit.votes_len;
+
+    /* HF-10 WP3 (plan §5.3) — the block's Misbehavior list, copied
+     * VERBATIM into the engine's own type; phase 6d' of the engine reads
+     * it only when the generation at the START of the block is >= 7 and
+     * validates every field there. Nothing is judged here: below
+     * generation 7 a block may carry unverified duplicate-vote items
+     * (plan §4.4) that the engine must ignore, so a value this copy
+     * refuses would halt a chain that applies the same block today. */
+    if (req->misbehavior_len > 0) {
+        mis_arr = (nodus_v2_misbehavior_t *)
+            calloc(req->misbehavior_len, sizeof(*mis_arr));
+        if (!mis_arr) {
+            rc_out = CMT_FAULT;
+            goto done;
+        }
+        for (size_t mi = 0; mi < req->misbehavior_len; mi++) {
+            const nodus_abci_misbehavior_t *m = &req->misbehavior[mi];
+            nodus_v2_misbehavior_t         *o = &mis_arr[mi];
+
+            o->type = (m->type == NODUS_ABCI_MISBEHAVIOR_DUPLICATE_VOTE ||
+                       m->type == NODUS_ABCI_MISBEHAVIOR_LIGHT_CLIENT_ATTACK)
+                          ? (uint8_t)m->type : 0;
+            o->address_len = m->validator.address_len;
+            memcpy(o->address, m->validator.address,
+                   m->validator.address_len > sizeof(o->address)
+                       ? sizeof(o->address) : m->validator.address_len);
+            o->height             = m->height;
+            o->conflicting_height = m->conflicting_height;
+            o->power              = m->validator.power;
+            o->total_voting_power = m->total_voting_power;
+        }
+        blk->cmt.misbehavior     = mis_arr;
+        blk->cmt.misbehavior_len = req->misbehavior_len;
+    }
+    /* `blk->cmt.evidence` stays NULL: the host's hand-off carries each
+     * evidence item's hash but not its height (nodus_abci_evidence_hashes_t,
+     * nodus_witness_cmt_host.h), and the committed-evidence row needs the
+     * item's own height. The engine side takes {hash, height} pairs
+     * (nodus_witness_v2_slash_record_block); wiring them here needs the
+     * host to hand over the heights (reported to the orchestrator). */
 
     blk->fail_at = ctx->test_fail_at;    /* TEST-ONLY; 0 = no injection */
     blk->fail_env_index    = ctx->test_fail_env_index;
@@ -3091,6 +3134,7 @@ done:
     free(results_arr);
     free(votes_addr_arr);
     free(votes_flag_arr);
+    free(mis_arr);
     /* round 2 §A — every path above that reaches `done:` has already
      * either freed these explicitly or (on success) NULLed `vu_scratch`
      * after transferring it to `ctx->val_updates`; unconditionally safe

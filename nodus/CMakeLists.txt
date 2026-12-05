@@ -345,6 +345,13 @@ set(NODUS_SOURCES
     # (nodus_witness_v2_apply.c, nodus_witness_v2_epoch_boundary_apply).
     src/witness/nodus_witness_v2_epoch.c
 
+    # HF-10 WP3 (plan docs/plans/approved/2026-12-04-hf10.md §5.3, §5.5,
+    # §6): the penalty state machine — phase 6d' (slash records and
+    # committed-evidence rows) and boundary step 1d (the cut). Both gated
+    # on generation 7 by their callers (nodus_witness_v2_apply.c,
+    # nodus_witness_v2_epoch.c).
+    src/witness/nodus_witness_v2_slash.c
+
     # Ledger V2 O15J Faz 2 — V1's economics on the V2 lane: the per-block
     # inflation mint (engine phase 6f) and the epoch settlement that
     # drains each epoch's pool into CORE payout UTXOs and burn (boundary
@@ -4509,6 +4516,13 @@ if(NODUS_EVM_ENABLED)
     # compile flag; the engine-level rows (A-1 .. A through the real phases)
     # are HF-10 WP7's (test header).
     register_witness_test(test_hf10_trie_legs)
+    # HF-10 WP3, plan row T-3 (docs/plans/approved/2026-12-04-hf10.md §5.3,
+    # §5.5, §6): the penalty — phase 6d' records, boundary step 1d cut, the
+    # formula KATs, the window, the UNSTAKED bond-coin cut at both extremes,
+    # and the generation <= 6 gate on a real chain. Written in terms of the
+    # compiled DNAC_EPOCH_LENGTH (default 720); the short-epoch run is the
+    # whole-build flag -DDNAC_EPOCH_LENGTH=15 (no per-target define).
+    register_witness_test(test_v2_slash)
 endif()
 
 # HF-9 WP5, plan row T-10 (docs/plans/approved/2026-11-04-hf9.md §11, §12):

@@ -699,6 +699,14 @@ typedef struct {
      * and SYSTEM is declared on every boundary. */
     uint64_t storage_accrued;    /* Σ storage credits to accrual         */
     uint32_t n_storage_releases; /* storage exit release UTXOs written    */
+    /* HF-10 WP3 — step 1d (the slash step, nodus_witness_v2_slash.h): the
+     * cut credits `supply_tracking.reward_pool` and, for an UNSTAKED
+     * offender, deletes or reduces a `utxo_set` coin — CORE legs — so CORE
+     * is touched also when slash_cut_total > 0. The record, status and
+     * committed-evidence writes are SYSTEM legs, declared on every
+     * boundary. Both stay 0 below generation NODUS_RT_GEN_SLASH. */
+    uint32_t n_slash_cuts;       /* v2_slash_record rows cut here         */
+    uint64_t slash_cut_total;    /* Σ cut, credited to the reward pool    */
 } nodus_v2_epoch_result_t;
 
 /**
@@ -728,6 +736,30 @@ int nodus_witness_v2_epoch_boundary_apply(nodus_witness_t *w,
                                           nodus_v2_epoch_fault_fn fault,
                                           void *fault_ud,
                                           nodus_v2_epoch_result_t *out);
+
+/**
+ * The same transition with the key generation given by the caller instead
+ * of read from the committed registry (the precedent: the generation-7
+ * trie gates of nodus_witness_v2_trie.h take it as an argument). Generation
+ * NODUS_RT_GEN_SLASH (7) has no compiled registry entry before HF-10 WP4 /
+ * WP7, so this is the one way to run step 1d (the slash step) over real
+ * boundary state; nodus_witness_v2_epoch_boundary_apply is exactly this
+ * function with the registry's value. Contract, return values and the
+ * caller's transaction as above. */
+int nodus_witness_v2_epoch_boundary_apply_gen(
+        nodus_witness_t *w, uint64_t global_height,
+        const uint8_t chain_id[DNA_CHAIN_ID_LEN],
+        uint32_t key_generation,
+        nodus_v2_epoch_fault_fn fault, void *fault_ud,
+        nodus_v2_epoch_result_t *out);
+
+/**
+ * active_count -= 1 on validator_stats, read first and bound to the
+ * observed value; going below zero is a fault. The graduation's and Rule
+ * N's decrement, exported for the slash step (HF-10 WP3), which moves an
+ * ACTIVE / ELIGIBLE offender out of the counted set exactly once.
+ * @return 0; -2 fault. */
+int nodus_witness_v2_epoch_active_count_dec(nodus_witness_t *w);
 
 /**
  * The boundary's ONE release-UTXO writer (the graduation bond release and
