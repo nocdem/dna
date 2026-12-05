@@ -4522,6 +4522,13 @@ if(NODUS_EVM_ENABLED)
     # generation-7 hook refusing the swap, a dropped / extra / reordered
     # descriptor and old-digest signatures, per operation. No environment.
     register_witness_test(test_hf10_z32)
+    # HF-10 WP4 (plan §8.3, T-8 / T-16 node side): Z-04 - the shared fee
+    # predicate P_fee, the charge's canonical effect list, and the
+    # authorization-binding no-charge class of every exec refusal that
+    # reads a verdict (U-16), hook level over fabricated verdicts and
+    # reads. The engine-level rows need a chain judging under generation
+    # 7 (the HF-10 edge, WP7); the test header lists them. No environment.
+    register_witness_test(test_hf10_z04)
 endif()
 
 # HF-9 WP5, plan row T-10 (docs/plans/approved/2026-11-04-hf9.md §11, §12):

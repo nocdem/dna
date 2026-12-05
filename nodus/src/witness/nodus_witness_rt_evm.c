@@ -1371,11 +1371,19 @@ static int rtevm_prologue(const dna_env_view_t *env, uint16_t leg_index,
         leg_index >= env->leg_count || !ctx->auth || !ctx->chain_id ||
         !ctx->intent_id)
         return -2;
+    /* HF-10 Z-04 (plan §8.3, P-7; U-16): from generation 7 a refusal that
+     * reads the authorization VERDICT — the signer count and the cross-leg
+     * signer binding below — is NODUS_RT_REFUSE_AUTHBIND (no fee is
+     * charged for it); before it, -1 as always. The judging generation is
+     * the engine's (ctx->rule_generation): the EVM runtime has a single
+     * compiled entry across generations. */
+    const int authbind = ctx->rule_generation >= NODUS_RT_GEN_SLASH
+                             ? NODUS_RT_REFUSE_AUTHBIND : -1;
     /* authorization (design §2): auth_kind 1, exactly one signer; the
      * EVM sender is that signer's fingerprint [0..32] */
-    if (env->leg[leg_index].auth_kind != NODUS_RT_AUTHKIND_DSA87_MULTI_V1 ||
-        ctx->auth->n_signers != 1)
-        return -1;
+    if (env->leg[leg_index].auth_kind != NODUS_RT_AUTHKIND_DSA87_MULTI_V1)
+        return -1;                       /* the leg header only          */
+    if (ctx->auth->n_signers != 1) return authbind;   /* reads the verdict */
     /* design §2: exactly [CORE EVMFUND] + [EVM op], the role matching —
      * the SAME rule the CORE hook applies from its side */
     if (leg_index != 1 || nodus_rt_evm_pair_check(env) != 0) return -1;
@@ -1410,7 +1418,7 @@ static int rtevm_prologue(const dna_env_view_t *env, uint16_t leg_index,
                 break;
             }
         }
-        if (!bound) return -1;
+        if (!bound) return authbind;     /* reads the verdicts (Z-04)    */
     }
     return rtevm_decode(env->leg[leg_index].runtime_op,
                         env->buf + env->call_off[leg_index],

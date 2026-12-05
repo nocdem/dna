@@ -2423,7 +2423,8 @@ static int exec_evm_leg(nodus_witness_t *w, const nodus_v2_block_t *blk,
                              (unsigned)env_index, (unsigned)l,
                              (unsigned)d->domain_id,
                              (unsigned)v->leg[l].runtime_op);
-            ret = -1;
+            /* HF-10 Z-04: the verdict-reading class keeps its class */
+            ret = prc == NODUS_RT_REFUSE_AUTHBIND ? prc : -1;
         } else if (dry_run_note_evm_keys(dry, d->domain_id, v, l,
                                          ctx->auth) != 0) {
             V2AP_ENV_FAULT("env %u leg %u: the conflict keys of a "
@@ -2450,7 +2451,8 @@ static int exec_evm_leg(nodus_witness_t *w, const nodus_v2_block_t *blk,
                          (unsigned)env_index, (unsigned)l,
                          (unsigned)d->domain_id,
                          (unsigned)v->leg[l].runtime_op, xrc);
-        ret = -1;
+        /* HF-10 Z-04: the verdict-reading class keeps its class */
+        ret = xrc == NODUS_RT_REFUSE_AUTHBIND ? xrc : -1;
         goto done;
     }
     if ((out.success != 0 && out.success != 1) ||
@@ -2864,6 +2866,14 @@ static int exec_one_env(nodus_witness_t *w, const nodus_v2_block_t *blk,
     if (env_evm_facts(w, blk->global_height, &evm_facts, reason,
                       reason_size) != 0)
         return -2;
+    /* HF-10 Z-04: the judging generation, the SYSTEM runtime's (the block-
+     * start generation, bctx.generation) — what the EVM runtime, which has
+     * one compiled entry across generations, reads as ctx.rule_generation */
+    uint32_t rule_gen = 0;
+    {
+        const dom_ctx_t *sd = dom_for(doms, n_dom, DNA_DOMAIN_SYSTEM);
+        if (sd && sd->rt) rule_gen = sd->rt->generation;
+    }
     for (uint16_t l = 0; l < v->leg_count; l++) {
         dom_ctx_t *d = dom_for(doms, n_dom, v->leg[l].domain_id);
         if (!d || !d->rt || !rt_can_execute(d->rt)) { /* admission-scan
@@ -2934,6 +2944,7 @@ static int exec_one_env(nodus_witness_t *w, const nodus_v2_block_t *blk,
          * its sender to the CORE EVMFUND leg's signers (runtime.h) */
         ctx.env_auths           = auths;
         ctx.env_auth_count      = v->leg_count;
+        ctx.rule_generation     = rule_gen;
 
         /* ── Nodus EVM: a runtime-ABI-2 leg reads at RUN TIME through the
          * engine's reader and returns an effect STREAM (design §3/§4) —
@@ -2946,7 +2957,8 @@ static int exec_one_env(nodus_witness_t *w, const nodus_v2_block_t *blk,
             int erc = exec_evm_leg(w, blk, env_index, l, d, &ctx, pf, m,
                                    resbuf, res_out, dry, dry_novm,
                                    reason, reason_size);
-            if (erc != 0) return erc;
+            if (erc != 0) return erc;    /* -1 verdict / -2 fault / -3
+                                          * authorization-binding class  */
             continue;
         }
 
@@ -2979,7 +2991,10 @@ static int exec_one_env(nodus_witness_t *w, const nodus_v2_block_t *blk,
                                  (unsigned)env_index, (unsigned)l,
                                  (unsigned)d->domain_id,
                                  (unsigned)v->leg[l].runtime_op, prc);
-                return -1;
+                /* HF-10 Z-04: a refusal that reads the authorization
+                 * verdict keeps its class (the hook returns it only from
+                 * generation 7) */
+                return prc == NODUS_RT_REFUSE_AUTHBIND ? prc : -1;
             }
             if (nr > NODUS_RT_MAX_READS) {            /* over-plan       */
                 V2AP_ENV_VERDICT("env %u leg %u domain %u: read_plan "
@@ -3081,7 +3096,8 @@ static int exec_one_env(nodus_witness_t *w, const nodus_v2_block_t *blk,
                                  (unsigned)env_index, (unsigned)l,
                                  (unsigned)d->domain_id,
                                  (unsigned)v->leg[l].runtime_op, xrc);
-                return -1;
+                /* HF-10 Z-04: the verdict-reading class passes through */
+                return xrc == NODUS_RT_REFUSE_AUTHBIND ? xrc : -1;
             }
         }
         if (rl > DNA_EFFECT_MAX_TOTAL_LEN) {
@@ -4153,6 +4169,202 @@ static int env_item_setup(nodus_witness_t *w, const uint8_t *bytes,
     return 0;
 }
 
+/* ══════════════════════════════════════════════════════════════════════
+ * HF-10 Z-04 — a failed item pays its fee (plan docs/plans/approved/
+ * 2026-12-04-hf10.md §8.3; P-7 and P-20 approved 2026-12-04; decision
+ * docs/plans/decisions/2026-09-25-failed-tx-pays-fee.md).
+ *
+ * ONE predicate, P_fee (nodus_rt_core_fee_coin), serves both CheckTx (the
+ * dry run: an item whose fee is not collectible is refused at admission)
+ * and the charge (cmt_fee_charge below); this reader is the one place the
+ * engine feeds it the committed UTXO rows.
+ * ════════════════════════════════════════════════════════════════════ */
+
+typedef struct {
+    nodus_witness_t              *w;
+    const nodus_domain_runtime_t *rt;      /* the CORE runtime (adapter)   */
+} fee_rd_t;
+
+/* @return 0 / -1 the storage read faulted or the adapter refused the
+ * request (a node fault: the request is one the CORE adapter owns) */
+static int fee_utxo_reader(void *ud, const uint8_t nullifier[64],
+                           nodus_rt_read_res_t *out) {
+    fee_rd_t *f = (fee_rd_t *)ud;
+    nodus_rt_read_req_t req;
+
+    nodus_rt_core_utxo_read_req(&req, nullifier);
+    return nodus_witness_v2_read_one(f->w, f->rt, &req, out) ==
+                   NODUS_ADAPTER_OK ? 0 : -1;
+}
+
+/* P_fee over the CURRENT state of `w` (committed state for the dry run;
+ * the block's working state, after the failed item's savepoint rolled
+ * back, for the charge). @return NODUS_RT_FEE_HOLDS / _NO / _NONE, or -2
+ * with the reason written. */
+static int env_fee_coin(nodus_witness_t *w, dom_ctx_t *doms, size_t n_dom,
+                        const dna_env_view_t *v,
+                        const nodus_rt_auth_verdict_t *auths,
+                        uint64_t height, nodus_rt_fee_coin_t *coin,
+                        char *reason, size_t reason_size)
+{
+    dom_ctx_t *core;
+    fee_rd_t   f;
+    int        rc;
+
+    if (v->fee_amount == 0) {
+        return NODUS_RT_FEE_NONE;          /* nothing to collect          */
+    }
+    core = dom_for(doms, n_dom, DNA_DOMAIN_CORE);
+    if (!core || !core->rt) {
+        return NODUS_RT_FEE_NO;            /* no CORE leg: no fee coin    */
+    }
+    f.w  = w;
+    f.rt = core->rt;
+    rc = nodus_rt_core_fee_coin(v, auths, height, fee_utxo_reader, &f, coin);
+    if (rc == -2) {
+        V2AP_ENV_FAULT("Z-04: P_fee could not be evaluated on this node "
+                       "(a UTXO read faulted or a verdict is malformed)");
+    }
+    return rc;
+}
+
+/* The charge: the item at index `item` failed with code ERR_EXEC (its
+ * savepoint is already rolled back and released). Under a NEW savepoint,
+ * if P_fee holds against the state AT THIS POINT: delete the fee coin,
+ * credit the reward pool, create the refund coin, write the item's row
+ * into the EXISTING v2_replay relation (P-20 option (i), operator "yaz",
+ * answers record item 7: a later copy — the same intent_id or the same
+ * wire id — is refused by the replay guard), and declare CORE touched (its
+ * root moves; phase 8 refuses an undeclared root move, F-87). Otherwise no
+ * charge and no row. The charge is a constant-size write, not metered
+ * (DV-13); the meter was already aborted (budget restored).
+ * @param charged set 1 when a charge was written.
+ * @return 0 / -2 a node fault (reason written). */
+static int cmt_fee_charge(nodus_witness_t *w, const nodus_v2_block_t *blk,
+                          size_t item, const dna_env_preflight_t *pf,
+                          dom_ctx_t *doms, size_t n_dom,
+                          const nodus_rt_auth_verdict_t *auths,
+                          char *reason, size_t reason_size, int *charged)
+{
+    const dna_env_view_t *v = &pf->view;
+    nodus_rt_fee_coin_t   coin;
+    char                  sp[48];
+    int                   rc;
+
+    *charged = 0;
+    snprintf(sp, sizeof(sp), "cmt_fee_%llu", (unsigned long long)item);
+    if (nodus_witness_db_savepoint(w, sp) != 0) {
+        V2AP_ENV_FAULT("Z-04 item %llu: SAVEPOINT failed on this node",
+                       (unsigned long long)item);
+        return -2;
+    }
+    rc = env_fee_coin(w, doms, n_dom, v, auths, blk->global_height, &coin,
+                      reason, reason_size);
+    if (rc == -2) {
+        (void)cmt_savepoint_rollback(w, sp);
+        (void)cmt_savepoint_release(w, sp);
+        return -2;
+    }
+    if (rc == NODUS_RT_FEE_HOLDS) {
+        dom_ctx_t           *core = dom_for(doms, n_dom, DNA_DOMAIN_CORE);
+        nodus_rt_read_req_t  preq;
+        nodus_rt_read_res_t *pres = calloc(1, sizeof(*pres));  /* 8 KB:
+                                              * heap, like the engine's
+                                              * own read buffers         */
+        uint64_t             pool = 0;
+        uint8_t              resbuf[2048];   /* <= 3 effects, one 284-byte
+                                              * record: ~700 bytes       */
+        size_t               rl = 0;
+        dna_effect_view_t    ev;
+        uint16_t             fidx = 0;
+        sqlite3_stmt        *st = NULL;
+        int                  src;
+
+        /* the reward pool the charge credits — the CORE adapter's own row */
+        if (!pres) {
+            V2AP_ENV_FAULT("Z-04 item %llu: allocation failed on this "
+                           "node", (unsigned long long)item);
+            goto fault;
+        }
+        nodus_rt_core_pool_read_req(&preq);
+        if (nodus_witness_v2_read_one(w, core->rt, &preq, pres) !=
+                NODUS_ADAPTER_OK ||
+            !pres->present || pres->value_len != 8) {
+            V2AP_ENV_FAULT("Z-04 item %llu: the reward pool row is "
+                           "unreadable or absent on this node",
+                           (unsigned long long)item);
+            free(pres);
+            goto fault;
+        }
+        for (int i = 0; i < 8; i++) {
+            pool = (pool << 8) | pres->value[i];
+        }
+        free(pres);
+        pres = NULL;
+        if (nodus_rt_core_fee_charge_result(&coin, v->fee_amount,
+                                            pf->intent_id,
+                                            blk->global_height, pool, resbuf,
+                                            sizeof(resbuf), &rl) != 0 ||
+            dna_effect_result_decode(resbuf, rl, &ev) != 0) {
+            V2AP_ENV_FAULT("Z-04 item %llu: the charge's effect list could "
+                           "not be built on this node",
+                           (unsigned long long)item);
+            goto fault;
+        }
+        /* P_fee established every precondition (the coin is present and
+         * unchanged, the pool row was just read, the refund id is a SHA3-512
+         * image of the intent): a refusal here is this node's, never a
+         * verdict about the item */
+        if (nodus_witness_v2_effects_apply_ex(w, core->rt, &ev, &fidx,
+                                              UINT32_MAX) !=
+                NODUS_ADAPTER_OK) {
+            V2AP_ENV_FAULT("Z-04 item %llu: the CORE adapter refused the "
+                           "charge's effect %u", (unsigned long long)item,
+                           (unsigned)fidx);
+            goto fault;
+        }
+        /* P-20 (i): the item's row in the existing replay relation */
+        if (v->expiry_height == 0 ||
+            v->expiry_height > (uint64_t)INT64_MAX) {
+            V2AP_ENV_FAULT("Z-04 item %llu: expiry %llu outside the D2 "
+                           "window phase 0d enforces",
+                           (unsigned long long)item,
+                           (unsigned long long)v->expiry_height);
+            goto fault;
+        }
+        if (sqlite3_prepare_v2(w->db,
+                "INSERT INTO v2_replay (tx_id, intent_id, expiry_height) "
+                "VALUES (?1,?2,?3)", -1, &st, NULL) != SQLITE_OK) {
+            V2AP_ENV_FAULT("Z-04 item %llu: could not prepare the "
+                           "v2_replay insert", (unsigned long long)item);
+            goto fault;
+        }
+        sqlite3_bind_blob(st, 1, pf->wire_id, 64, SQLITE_TRANSIENT);
+        sqlite3_bind_blob(st, 2, pf->intent_id, 64, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 3, (sqlite3_int64)v->expiry_height);
+        src = sqlite3_step(st);
+        sqlite3_finalize(st);
+        if (src != SQLITE_DONE) {
+            V2AP_ENV_FAULT("Z-04 item %llu: the v2_replay insert failed "
+                           "(sqlite rc %d)", (unsigned long long)item, src);
+            goto fault;
+        }
+        core->touched = 1;                 /* its root moved (F-87)        */
+        *charged = 1;
+    }
+    if (cmt_savepoint_release(w, sp) != 0) {
+        V2AP_ENV_FAULT("Z-04 item %llu: RELEASE SAVEPOINT failed on this "
+                       "node", (unsigned long long)item);
+        return -2;
+    }
+    return 0;
+
+fault:
+    (void)cmt_savepoint_rollback(w, sp);
+    (void)cmt_savepoint_release(w, sp);
+    return -2;
+}
+
 void nodus_witness_v2_env_dry_run_free(nodus_v2_env_dry_run_t *out)
 {
     if (!out) {
@@ -4429,6 +4641,39 @@ int nodus_witness_v2_env_dry_run_ex(nodus_witness_t *w, const uint8_t *bytes,
                        novm ? 1 : 0, NULL, reason, reason_size);
     if (ret == -1) {
         code = NODUS_V2_TX_ERR_EXEC;
+    } else if (ret == NODUS_RT_REFUSE_AUTHBIND) {
+        /* HF-10 Z-04: the verdict-reading class is refused at admission
+         * like any exec refusal, under its own item code from generation
+         * 7 (the block loop's gate; the hooks return the class only from
+         * there) */
+        code = s.bctx->generation >= NODUS_RT_GEN_SLASH
+                   ? NODUS_V2_TX_ERR_AUTHBIND : NODUS_V2_TX_ERR_EXEC;
+        ret = -1;
+    }
+
+    /* ── HF-10 Z-04 (plan §8.3, revision 1 Sol row 11): from generation 7
+     * CheckTx — a NEW entry and every RECHECK, both run this function —
+     * also requires P_fee against COMMITTED state, so an item whose fee
+     * could not be collected if it failed is refused at admission (the
+     * decision's "Kabul şartı": the first native input exists, belongs to
+     * a signer, pays the fee alone — mempool'a girişte collectable). The
+     * aggregate fee check of the apply body does not establish it. Fee 0
+     * envelopes (SYSTEM-only votes) pay nothing and are not subject. ─── */
+    if (ret == 0 && s.bctx->generation >= NODUS_RT_GEN_SLASH) {
+        nodus_rt_fee_coin_t fcoin;
+        int frc = env_fee_coin(w, s.doms, s.n_dom, v, out->verdict,
+                               s.height, &fcoin, reason, reason_size);
+
+        if (frc == -2) {
+            ret = -2;
+        } else if (frc == NODUS_RT_FEE_NO) {
+            V2AP_ENV_VERDICT("%s", "dry run: P_fee does not hold - the "
+                             "first native input is absent, locked, not "
+                             "owned by the signer or does not cover the "
+                             "fee alone");
+            code = NODUS_V2_TX_ERR_FEE;
+            ret = -1;
+        }
     }
 
 done:
@@ -6602,7 +6847,13 @@ static int v2_apply_block_body(nodus_witness_t *w, nodus_v2_block_t *blk) {
                 if (rc != 0) {
                     blk->out_reason[0] = '\0';   /* an ITEM's refusal is
                                                   * not the block's      */
-                    code = NODUS_V2_TX_ERR_EXEC;
+                    /* HF-10 Z-04: a refusal that reads an authorization
+                     * verdict (the hooks return the class only from
+                     * generation 7) is its own item code and no-charge */
+                    code = (rc == NODUS_RT_REFUSE_AUTHBIND &&
+                            bctx.generation >= NODUS_RT_GEN_SLASH)
+                               ? NODUS_V2_TX_ERR_AUTHBIND
+                               : NODUS_V2_TX_ERR_EXEC;
                     goto cmt_item_failed;
                 }
                 res->gas_used = meters[i].g_consumed;
@@ -6696,6 +6947,24 @@ cmt_item_failed:
                            "be rolled back on this node",
                            (unsigned long long)i);
                 goto fail_fault;
+            }
+            /* HF-10 Z-04 (plan §8.3, R10): from generation 7 an item that
+             * failed in EXECUTION — and only that code: ERR_EXEC says the
+             * authorization stage passed; ERR_AUTHBIND (a refusal that
+             * read an authorization verdict) and every earlier failure pay
+             * nothing — is charged its fee, after the savepoint rollback
+             * above, under a savepoint of its own. `pf[i]` and `auths` are
+             * those of this item: the authorization stage ran. */
+            if (code == NODUS_V2_TX_ERR_EXEC &&
+                bctx.generation >= NODUS_RT_GEN_SLASH) {
+                int charged = 0;
+
+                if (cmt_fee_charge(w, blk, i, &pf[i], doms, n_dom, auths,
+                                   blk->out_reason,
+                                   sizeof blk->out_reason, &charged) != 0) {
+                    goto fail_fault;      /* the helper owns the reason  */
+                }
+                (void)charged;
             }
         }
 
