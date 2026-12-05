@@ -543,6 +543,19 @@ static int test_charge(void) {
           ev.eff[2].key_len == 64 &&
           memcmp(ev.buf + ev.key_off[2], coin.nullifier, 64) == 0,
           "C2: DELETE the fee coin");
+    {
+        /* the DELETE is bound to the EXACT record P_fee read: its
+         * expected_vhash is the value hash of that record, and a record
+         * differing in one byte (the amount) gives a different hash. */
+        uint8_t dvh[64], other_vh[64], other[UTXO_REC_LEN];
+        memcpy(other, coin.record, UTXO_REC_LEN);
+        put64(other + UTXO_AMT_OFF, FEE + 12346);
+        CHECK(dna_effect_value_hash(coin.record, UTXO_REC_LEN, dvh) == 0 &&
+              dna_effect_value_hash(other, UTXO_REC_LEN, other_vh) == 0 &&
+              memcmp(dvh, other_vh, 64) != 0 &&
+              memcmp(ev.eff[2].expected_vhash, dvh, 64) == 0,
+              "C2: the DELETE's expected_vhash is the read record's value hash");
+    }
     OK();
 
     /* remainder 0: no CREATE */

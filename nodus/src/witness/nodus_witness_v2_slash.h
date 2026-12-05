@@ -116,11 +116,11 @@ typedef struct {
 /* ── pure arithmetic (plan §6.4) ───────────────────────────────────────── */
 
 /**
- * q = floor(V · S / T) with a 128-bit intermediate, then capped at S.
- * The cap changes no cut: corr = floor(B · min(3 · Q, S) / S), so any q >=
- * S / 3 already saturates the correlation, alone or summed, and a capped q
- * keeps Q's sum inside u64 for any record count (a crafted P-4 option 1
- * equivocation can give V > T, plan §5.3). @return 0; -1 for V < 0, T <= 0.
+ * q = floor(V · S / T) with a 128-bit intermediate, uncapped (plan §6.4).
+ * A crafted P-4 option 1 equivocation can give V > T (plan §5.3), so q may
+ * exceed S; the cut is bounded by min(3 · Q, S) in nodus_v2_slash_cut.
+ * @return 0; -1 for V < 0, T <= 0, or a q that does not fit u64 (V / T >=
+ * 2^32, unreachable from chain state).
  */
 int nodus_v2_slash_q(int64_t power, int64_t total_power, uint64_t *q_out);
 

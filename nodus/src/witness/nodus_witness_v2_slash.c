@@ -40,7 +40,11 @@ int nodus_v2_slash_q(int64_t power, int64_t total_power, uint64_t *q_out) {
     const unsigned __int128 num =
         (unsigned __int128)(uint64_t)power * NODUS_V2_SLASH_SCALE;
     const unsigned __int128 q = num / (uint64_t)total_power;
-    *q_out = q > NODUS_V2_SLASH_SCALE ? NODUS_V2_SLASH_SCALE : (uint64_t)q;
+    /* Plan §6.4 as approved: no cap. q above u64 needs V / T >= 2^32,
+     * which no chain state reaches (T >= one self stake = 10^7 whole
+     * units, V < 2^63 / 10^8); such an input is malformed. */
+    if (q > (unsigned __int128)UINT64_MAX) return -1;
+    *q_out = (uint64_t)q;
     return 0;
 }
 

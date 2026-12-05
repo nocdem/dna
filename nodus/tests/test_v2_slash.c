@@ -7,13 +7,14 @@
  *
  * ── WHAT IT PROVES ──────────────────────────────────────────────────────
  *  A. ARITHMETIC (plan §6.4, no database). q = floor(V·S/T) with S = 2^32
- *     and the cap at S; cut = min(B, floor(B/100) + floor(B·min(3Q, S)/S)).
+ *     uncapped; cut = min(B, floor(B/100) + floor(B·min(3Q, S)/S)).
  *     KATs computed OUTSIDE the C code (python3 integer arithmetic, written
  *     in as literals): power 1/8 alone -> 38.5 %; 7 equal validators, one
  *     alone -> 3 069 999 997 of 7 000 000 000; three together -> 100 %; a
  *     validator capped at 30 % power -> 91 %; saturation at Q = 2^64 - 1 and
  *     at B = 2^63 - 1; B = 0, 1, 99, 100; V > T (crafted P-4 option 1
- *     equivocation) is capped at S; V < 0 or T <= 0 refused. The cut
+ *     equivocation) gives q = 2S and the same cut as q = S; a q above u64
+ *     (V = 2^63 - 1, T = 1), V < 0 or T <= 0 refused. The cut
  *     boundary X is the first boundary STRICTLY above b (b a boundary ->
  *     b + E; b = k·E + 1 -> b + E - 1), refused above INT64_MAX. The probe
  *     bound floor((N + 2) / E) + 1 equals the compiled 84 and W - 1 epochs
@@ -400,13 +401,20 @@ static int test_arith(void) {
           "A3: a validator capped at 30 % power, alone -> 91 %");
     OK();
 
-    CHECK(nodus_v2_slash_q(20, 10, &q) == 0 && q == S32,
-          "A4: V > T (crafted option-1 equivocation) is capped at S");
+    CHECK(nodus_v2_slash_q(20, 10, &q) == 0 && q == 2 * S32,
+          "A4: V > T (crafted option-1 equivocation): q = 2S, uncapped");
+    {
+        uint64_t c_2s = 0, c_s = 0;
+        CHECK(cut_of(10000000000ull, q, &c_2s) == 0 &&
+              cut_of(10000000000ull, S32, &c_s) == 0 &&
+              c_2s == c_s && c_s == 10000000000ull,
+              "A4: q = 2S cuts exactly what q = S cuts (min(3Q, S))");
+    }
     CHECK(nodus_v2_slash_q(-1, 10, &q) != 0 &&
           nodus_v2_slash_q(1, 0, &q) != 0 &&
           nodus_v2_slash_q(1, -5, &q) != 0, "A4: V < 0 or T <= 0 refused");
-    CHECK(nodus_v2_slash_q(INT64_MAX, 1, &q) == 0 && q == S32,
-          "A4: V = 2^63 - 1, T = 1: no overflow, capped");
+    CHECK(nodus_v2_slash_q(INT64_MAX, 1, &q) != 0,
+          "A4: V = 2^63 - 1, T = 1: q does not fit u64 -> refused");
     OK();
 
     CHECK(cut_of(0, S32, &c) == 0 && c == 0, "A5: B = 0");
