@@ -262,6 +262,8 @@ static const char *param_name(uint32_t id) {
     /* HF-9 */
     case DNAC_CFG_RULESET_GEN_TRIE:       return "RULESET_GEN_TRIE";
     case DNAC_CFG_STORAGE_COPIES:         return "STORAGE_COPIES";
+    /* HF-10 */
+    case DNAC_CFG_RULESET_GEN_SLASH:      return "RULESET_GEN_SLASH";
     default:                              return NULL;
     }
 }

@@ -39,6 +39,9 @@
 
 #include "witness/nodus_witness_host.h"        /* w->host->identity      */
 #include "witness/nodus_witness_v2_apply.h"    /* committed_global_root  */
+#include "witness/nodus_witness_v2_epoch.h"    /* nodus_witness_v2_key_generation */
+#include "witness/nodus_witness_runtime.h"     /* NODUS_RT_GEN_SLASH      */
+#include "dnac/dnac.h"                         /* DNAC_EPOCH_LENGTH       */
 #include "witness/nodus_witness_v2_produce.h"  /* tip_height             */
 #ifdef NODUS_EVM_ENABLED
 #include "witness/nodus_witness_v2_shadow.h"   /* HF-9 WP5: the shadow job */
@@ -1546,6 +1549,9 @@ void nodus_cmt_node_release(nodus_cmt_node_t *n)
     free(n->app_ctx);
     n->app_ctx = NULL;
 
+    nodus_cmt_evbind_release(n->evbind);
+    free(n->evbind);
+    n->evbind = NULL;
     free(n->state);
     n->state = NULL;
     free(n->state_storage);
@@ -1684,6 +1690,23 @@ static void node_txs_available_cb(void *ctx)
         return;
     }
     cmt_cs_notify_txs_available(n->cs);
+}
+
+/* HF-10 (plan §4.4): the evidence pool is active when the generation of the
+ * COMMITTED registry is >= NODUS_RT_GEN_SLASH — the reader phase 6d' uses
+ * (nodus_witness_v2_key_generation). A read failure is CMT_FAULT, never
+ * "inactive". Called outside any open block transaction (WP0 note U-15). */
+static int node_ev_active(void *ctx, bool *active)
+{
+    uint32_t gen = 0;
+
+    *active = false;
+    if (ctx == NULL ||
+        nodus_witness_v2_key_generation((nodus_witness_t *)ctx, &gen) != 0) {
+        return CMT_FAULT;
+    }
+    *active = gen >= NODUS_RT_GEN_SLASH;
+    return CMT_OK;
 }
 
 int nodus_cmt_node_init(nodus_cmt_node_t *n, nodus_witness_t *w,
@@ -2150,11 +2173,30 @@ int nodus_cmt_node_init(nodus_cmt_node_t *n, nodus_witness_t *w,
     }
 
     /* ── 7b. node.go:379 — createEvidenceReactor ──────────────────────
-     * The evidence pool and its reactor are not ported; the BlockExecutor
-     * gets `sm.EmptyEvidencePool{}` (state/services.go:57-68), W1's
-     * binding, so a block carries no evidence and none is checked. The
-     * evidence lane is W3's. */
-    n->ev_if = nodus_cmt_empty_evpool;
+     * HF-10 WP2 / WP7 (plan §4.4): the evidence pool bound to this node's
+     * stores. Its `active` answer is the COMMITTED rule-set registry
+     * generation >= NODUS_RT_GEN_SLASH (node_ev_active below); while it is
+     * false the pool behaves EXACTLY as the empty pool did (pending none,
+     * add ignored, check_evidence accepts any duplicate-vote list and
+     * refuses branch 2, no gossip: cmt_evpool.c is_active rows). From the
+     * generation-7 edge on it verifies every item. A binding failure stops
+     * the node: running generation 7 on the empty pool would record
+     * unverified evidence. */
+    n->evbind = (nodus_cmt_evbind_t *)calloc(1, sizeof(*n->evbind));
+    if (!n->evbind) {
+        goto fail;
+    }
+    if (nodus_cmt_evbind_init(n->evbind, &n->store, n->doc.chain_id,
+                              n->doc.chain_id_len,
+                              nodus_cmt_hf10_max_age_blocks(
+                                  (int64_t)DNAC_EPOCH_LENGTH),
+                              node_ev_active, n->w) != CMT_OK) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "the evidence pool could not be bound");
+        free(n->evbind);
+        n->evbind = NULL;
+        goto fail;
+    }
+    n->ev_if = *nodus_cmt_evbind_if(n->evbind);
 
     /* ── 7c. node.go:384-394 — NewBlockExecutor + the host table ──────
      * DELTA 7, ITEM A CORRECTION: the WAL is bound with NULL here, NOT

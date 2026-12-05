@@ -1854,6 +1854,12 @@ static int cc_param_name_to_id(const char *name, uint8_t *out_id) {
         { "ruleset_gen_trie",     DNAC_CFG_RULESET_GEN_TRIE },
         { "STORAGE_COPIES",       DNAC_CFG_STORAGE_COPIES },
         { "storage_copies",       DNAC_CFG_STORAGE_COPIES },
+        /* HF-10 (plan docs/plans/approved/2026-12-04-hf10.md §4.1) — param
+         * id 26, the generation-7 vote, value exactly
+         * DNAC_CFG_RULESET_GEN_SLASH_D (D7); votable once, while
+         * generation 6 judges the vote */
+        { "RULESET_GEN_SLASH",    DNAC_CFG_RULESET_GEN_SLASH },
+        { "ruleset_gen_slash",    DNAC_CFG_RULESET_GEN_SLASH },
     };
     for (size_t i = 0; i < sizeof(map)/sizeof(map[0]); i++) {
         if (strcmp(name, map[i].n) == 0) { *out_id = map[i].id; return 0; }
@@ -2143,6 +2149,14 @@ static int cmd_chain_config_propose(const char *server_ip, uint16_t server_port,
             "  STORAGE_COPIES         [%u, %u]   "
             "(HF-9: holders per storage segment; generation 6 must be in "
             "force; vote wait one epoch, %u blocks)\n"
+            "  RULESET_GEN_SLASH      exactly %llu   "
+            "(HF-10: rule-set generation 7 (evidence-driven penalty, the "
+            "validator / delegation / slash / evidence / chain-config legs "
+            "in the keyed tree, Z-32, Z-22, Z-04) from --effective on; "
+            "once only; generation 6 must be in force; HF-2 must be "
+            "active; neither --effective nor --effective - 1 an epoch "
+            "boundary; vote wait %u blocks; the value depends on the "
+            "build's epoch length %u)\n"
             "BLOCK_INTERVAL_SEC is not read by the running consensus "
             "and is refused; RULESET_GEN_STORAGE (id 16) is retired.\n",
             (unsigned long long)DNAC_CFG_MIN_TARGET_ACTIVE,
@@ -2172,6 +2186,9 @@ static int cmd_chain_config_propose(const char *server_ip, uint16_t server_port,
             (unsigned)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS,
             (unsigned)DNAC_CFG_MIN_STORAGE_COPIES,
             (unsigned)DNAC_CFG_MAX_STORAGE_COPIES,
+            (unsigned)DNAC_EPOCH_LENGTH,
+            (unsigned long long)DNAC_CFG_RULESET_GEN_SLASH_D,
+            (unsigned)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS,
             (unsigned)DNAC_EPOCH_LENGTH);
         return 1;
     }
@@ -2185,7 +2202,7 @@ static int cmd_chain_config_propose(const char *server_ip, uint16_t server_port,
                 "EVM_BLOCK_GAS_LIMIT | DELEGATE_NAME_REQUIRED | "
                 "RULESET_GEN_ROLES | STAKE_MIN | POWER_CAP_BPS | "
                 "STORAGE_BOND | RULESET_GEN_ROOTS | MLDSA_ACTIVE | "
-                "RULESET_GEN_TRIE | STORAGE_COPIES "
+                "RULESET_GEN_TRIE | STORAGE_COPIES | RULESET_GEN_SLASH "
                 "(the parameters the running consensus reads)\n",
                 param_name);
         return 1;
@@ -12788,7 +12805,8 @@ static void usage(const char *prog) {
     fprintf(stderr, "                        DELEGATE_NAME_REQUIRED | RULESET_GEN_ROLES |\n");
     fprintf(stderr, "                        STAKE_MIN | POWER_CAP_BPS | STORAGE_BOND |\n");
     fprintf(stderr, "                        RULESET_GEN_ROOTS | MLDSA_ACTIVE |\n");
-    fprintf(stderr, "                        RULESET_GEN_TRIE | STORAGE_COPIES\n");
+    fprintf(stderr, "                        RULESET_GEN_TRIE | STORAGE_COPIES |\n");
+    fprintf(stderr, "                        RULESET_GEN_SLASH\n");
     fprintf(stderr, "                        (the parameters the running consensus reads)\n");
     fprintf(stderr, "                  run without --value for per-param ranges\n");
     fprintf(stderr, "  storage consent (--owner <hex128> | --msig <descriptor>) --expiry <h> [--out <f>]\n");

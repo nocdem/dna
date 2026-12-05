@@ -2966,6 +2966,18 @@ int nodus_witness_init(nodus_witness_t *witness,
                  (unsigned)DNAC_CFG_RULESET_GEN_TRIE,
                  (unsigned)DNAC_HF9_SWITCH_SPEC_VERSION,
                  NODUS_BUILD_GIT_COMMIT);
+    /* HF-10 WP7 (plan docs/plans/approved/2026-12-04-hf10.md §4.1): the
+     * generation-7 vote literal D7 (chain_config param 26
+     * RULESET_GEN_SLASH), its own line like D6's. D7 depends on the
+     * compiled epoch length (N = 83 E - 1). */
+    QGP_LOG_INFO(LOG_TAG, "HF-10 rule-set generation %u vote D7 0x%016llx "
+                 "(param %u RULESET_GEN_SLASH, switch spec v%u, epoch "
+                 "length %d), built from git commit %s",
+                 (unsigned)NODUS_RT_GEN_SLASH,
+                 (unsigned long long)DNAC_CFG_RULESET_GEN_SLASH_D,
+                 (unsigned)DNAC_CFG_RULESET_GEN_SLASH,
+                 (unsigned)DNAC_HF10_SWITCH_SPEC_VERSION,
+                 (int)DNAC_EPOCH_LENGTH, NODUS_BUILD_GIT_COMMIT);
     /* HF-4 review (L1 F2): the compile-time constants consensus depends
      * on and that a harness build overrides (#ifndef in dnac.h /
      * nodus_witness_emission.h), plus whether the fault-injection hooks

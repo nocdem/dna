@@ -285,12 +285,15 @@
  *  knows — the maximum the update-required warning judges by. A macro
  *  from the header (generation 6, HF-9 plan §7.1, changes the application
  *  root composition, not header verification, plan §7.3, and nodus-light
- *  computes no root), independent of the EVM flag: a build without
+ *  computes no root; generation 7, HF-10 plan §4, changes slashing,
+ *  evidence, output ids and the SYSTEM composition — again not header
+ *  verification, and nodus-light still computes no root; its evidence
+ *  sending is HF-10 WP8's), independent of the EVM flag: a build without
  *  NODUS_EVM_ENABLED (every Windows build) compiles only generations 1-2
  *  of the runtime table (nodus_witness_runtime.c GEN_SLICES), and that
  *  table does not link into the Windows program, so its count is not
  *  used here. */
-#define NODUS_LIGHT_GEN_MAX             NODUS_RT_GEN_TRIE
+#define NODUS_LIGHT_GEN_MAX             NODUS_RT_GEN_SLASH
 #ifdef NODUS_EVM_ENABLED
 /* The EVM build's newest compiled generation is NODUS_RT_GEN_MAX: a new
  * generation stops this build until the line above is decided again. */

@@ -379,6 +379,14 @@ typedef struct {
                                    * CHAIN_CONFIG exec from
                                    * ctx.ruleset_gen_trie_voted (engine
                                    * env_ruleset_gen_trie_voted)          */
+    uint8_t  ruleset_gen_slash_voted; /* HF-10: any param-26 row, any
+                                   * height — the param-26 single use.
+                                   * Filled by the 0x71 approval
+                                   * responder (nodus_witness_chain_
+                                   * config.c) and by the SYSTEM
+                                   * CHAIN_CONFIG exec from
+                                   * ctx.ruleset_gen_slash_voted (engine
+                                   * env_ruleset_gen_slash_voted)         */
     uint32_t judging_generation;  /* the SYSTEM runtime judging the vote
                                    * (0 = synthetic / unresolved)         */
     /* red-team 1 F5: the chain's FIRST block height, derived from the
@@ -458,6 +466,12 @@ typedef struct {
  *     !`hf2_active`, (c) `judging_generation` is not NODUS_RT_GEN_TRIE_
  *     BASE (exactly 5 — the switch it schedules is GEN_ROOTS ->
  *     generation 6), (d) effective == 0 or effective - 1 is an epoch
+ *     boundary, or (e) effective itself is an epoch boundary;
+ *   - param 26 RULESET_GEN_SLASH (HF-10, plan docs/plans/approved/2026-12-
+ *     04-hf10.md §4.1): param 24's rules over the generation-7 facts —
+ *     refused if (a) `ruleset_gen_slash_voted` (single use), (b)
+ *     !`hf2_active`, (c) `judging_generation` is not NODUS_RT_GEN_SLASH_
+ *     BASE (exactly 6), (d) effective == 0 or effective - 1 is an epoch
  *     boundary, or (e) effective itself is an epoch boundary;
  *   - param 25 STORAGE_COPIES (HF-9, plan §7.1): refused unless
  *     `judging_generation` >= NODUS_RT_GEN_TRIE (6). No single-use rule,

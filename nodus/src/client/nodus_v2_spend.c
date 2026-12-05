@@ -490,6 +490,17 @@ static const uint32_t PG6_OPS[NODUS_PIN_G6_SYS_METER_OP_COUNT] =
 static const uint64_t PG6_WTS[NODUS_PIN_G6_SYS_METER_OP_COUNT] =
     NODUS_PIN_G6_SYS_METER_OP_WEIGHTS_INIT;
 static const uint8_t PG6_DIG[64] = NODUS_PIN_G6_SYS_METER_POLICY_DIGEST_INIT;
+/* HF-10 WP7 — GEN_SLASH (SYSTEM v13 / CORE v12), pins only: the same
+ * reason; the values are the build generator's output in
+ * nodus_ruleset_pins.h. The generation-7 client semantics (Z-22 ids, Z-32
+ * digest, first-native-input selection) are HF-10 WP8's. */
+static const uint8_t PG7_CORE[64] = NODUS_PIN_G7_CORE_RULESET_HASH_INIT;
+static const uint8_t PG7_SYS[64]  = NODUS_PIN_G7_SYS_RULESET_HASH_INIT;
+static const uint32_t PG7_OPS[NODUS_PIN_G7_SYS_METER_OP_COUNT] =
+    NODUS_PIN_G7_SYS_METER_OPS_INIT;
+static const uint64_t PG7_WTS[NODUS_PIN_G7_SYS_METER_OP_COUNT] =
+    NODUS_PIN_G7_SYS_METER_OP_WEIGHTS_INIT;
+static const uint8_t PG7_DIG[64] = NODUS_PIN_G7_SYS_METER_POLICY_DIGEST_INIT;
 
 static const pins_gen_t PINS_GEN[] = {
     { NODUS_PIN_CORE_RULESET_VERSION, PG1_CORE,
@@ -546,6 +557,15 @@ static const pins_gen_t PINS_GEN[] = {
         NODUS_PIN_G6_SYS_METER_W_WRITE },
       NODUS_PIN_G6_SYS_METER_MAX_BLOCK_ENV_BYTES,
       NODUS_PIN_G6_SYS_METER_OP_COUNT, PG6_OPS, PG6_WTS, PG6_DIG },
+    { NODUS_PIN_G7_CORE_RULESET_VERSION, PG7_CORE,
+      NODUS_PIN_G7_SYS_RULESET_VERSION, PG7_SYS,
+      NODUS_PIN_G7_SYS_METER_POLICY_VERSION,
+      { NODUS_PIN_G7_SYS_METER_W_BASE, NODUS_PIN_G7_SYS_METER_W_CALLBYTE,
+        NODUS_PIN_G7_SYS_METER_W_AUTHBYTE, NODUS_PIN_G7_SYS_METER_W_EFFECT,
+        NODUS_PIN_G7_SYS_METER_W_EFFECTBYTE, NODUS_PIN_G7_SYS_METER_W_READ,
+        NODUS_PIN_G7_SYS_METER_W_WRITE },
+      NODUS_PIN_G7_SYS_METER_MAX_BLOCK_ENV_BYTES,
+      NODUS_PIN_G7_SYS_METER_OP_COUNT, PG7_OPS, PG7_WTS, PG7_DIG },
 };
 _Static_assert(sizeof(PINS_GEN) / sizeof(PINS_GEN[0]) == NODUS_PIN_GEN_COUNT,
                "one pins entry per generation in nodus_ruleset_pins.h");

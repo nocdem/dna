@@ -29,7 +29,7 @@
  *     the vote is on the consensus-read list; stateful matrix — accepted
  *     only with HF-2 on, judging generation EXACTLY 6, A-1 and A not epoch
  *     boundaries, A != 0, each single violation refused (generations 0-5
- *     and 7 too). The single-use rule (a) is NOT here: see HOW IT CAN LIE.
+ *     and 7 too); the single-use fact (a) refuses a second vote.
  *  D. THE EDGE ON A REAL CHAIN (T-5, production runtimes, EVM-enabled
  *     build; a seeded S21 chain climbing 1 -> 2 -> 3 -> 4 -> 5 -> 6 by
  *     params 9 / 14 / 18 / 22 / 24, then param 26 at A7 = HA + 3):
@@ -89,11 +89,11 @@
  *    the table, the constructor and the compiled literal with each other
  *    (the hex literals and the independent oracle are test_hf10_kat.c /
  *    WP9).
- *  - The single-use rule of param 26 (plan §4.1 "single use") is NOT
- *    tested: the fact it reads (a member of nodus_cc_state_facts_t in
- *    nodus/include/nodus/nodus_chain_config.h) lies outside WP7's
- *    whitelist and the rule is not implemented yet — listed in the WP7
- *    report.
+ *  - The single-use rule of param 26 is tested on the pure rule with a
+ *    hand-set fact (section C); that the engine derives the fact
+ *    (env_ruleset_gen_slash_voted) and the SYSTEM exec transfers it is
+ *    the source read, not this file (test_hf9_edge case L is the
+ *    block-path shape for param 24).
  *  - The evidence-parameter update itself (nodus_witness_cmt_app.c,
  *    FinalizeBlock answers has_consensus_param_updates for N, D) is driven
  *    by the engine flag asserted in D(b); the app function is not called
@@ -406,6 +406,20 @@ static int t_param26(void) {
         CHECK(nodus_chain_config_stateful_rules_ex(
                   (uint8_t)DNAC_CFG_RULESET_GEN_TRIE, ok_eff, &f) == -1,
               "param 24's own single-use fact still refuses param 24");
+        /* (a) single use: any committed param-26 row refuses a vote, and
+         * only param 26 reads that fact */
+        f.ruleset_gen_slash_voted = 1;
+        CHECK(nodus_chain_config_stateful_rules_ex(P, ok_eff, &f) == -1,
+              "a committed param-26 row refuses a second vote");
+        f.ruleset_gen_trie_voted = 0;
+        CHECK(nodus_chain_config_stateful_rules_ex(
+                  (uint8_t)DNAC_CFG_RULESET_GEN_TRIE, ok_eff, &f) == 0,
+              "the param-26 fact does not gate param 24");
+        CHECK(nodus_chain_config_stateful_rules(P, ok_eff, 1, 1,
+                                                NODUS_RT_GEN_TRIE) == -1 &&
+              nodus_chain_config_stateful_rules(P, ok_eff, 1, 0,
+                                                NODUS_RT_GEN_TRIE) == 0,
+              "the 5-argument form carries the single-use fact");
     }
     return 0;
 }

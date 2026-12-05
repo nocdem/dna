@@ -1325,6 +1325,29 @@ static int env_ruleset_gen_trie_voted(nodus_witness_t *w, uint8_t *voted,
     return 0;
 }
 
+/* HF-10 (plan docs/plans/approved/2026-12-04-hf10.md §4.1, "single use"):
+ * has ANY chain_config param-26 (RULESET_GEN_SLASH) row been committed, at
+ * any effective height? env_ruleset_gen_trie_voted's contract verbatim —
+ * into ctx.ruleset_gen_slash_voted, the param-26 single-use rule (a).
+ * @return 0 (*voted = 0/1) / -2. */
+static int env_ruleset_gen_slash_voted(nodus_witness_t *w, uint8_t *voted,
+                                       char *reason, size_t reason_size)
+{
+    uint64_t v = 0;
+    int rc = nodus_chain_config_get_u64(w,
+                                        (uint8_t)DNAC_CFG_RULESET_GEN_SLASH,
+                                        (uint64_t)INT64_MAX, 0ULL, &v);
+
+    if (rc < 0) {
+        V2AP_ENV_FAULT("%s", "HF-10: the RULESET_GEN_SLASH history is "
+                       "unreadable on this node - refusing to judge a "
+                       "vote's single-use rule against a guess");
+        return -2;
+    }
+    *voted = (rc == 0) ? 1u : 0u;
+    return 0;
+}
+
 /* HF-4 (design docs/plans/2026-10-02-onchain-names-design.md rev 4 §2
  * Price): the four NAME_REGISTER price tiers at `height` — chain_config
  * params 10..13 (NAME_PRICE_3P..6P), each the committed row active at
@@ -2844,6 +2867,11 @@ static int exec_one_env(nodus_witness_t *w, const nodus_v2_block_t *blk,
     if (env_ruleset_gen_trie_voted(w, &gen_trie_voted, reason,
                                    reason_size) != 0)
         return -2;
+    /* HF-10: "any param-26 row" (the param-26 vote's single use) */
+    uint8_t gen_slash_voted = 0;
+    if (env_ruleset_gen_slash_voted(w, &gen_slash_voted, reason,
+                                    reason_size) != 0)
+        return -2;
     /* HF-4: the name price tiers at this block's height, once per item */
     uint64_t name_price[4];
     if (env_name_prices(w, blk->global_height, name_price, reason,
@@ -2922,6 +2950,7 @@ static int exec_one_env(nodus_witness_t *w, const nodus_v2_block_t *blk,
         ctx.ruleset_gen_roles_voted = gen_roles_voted;
         ctx.ruleset_gen_roots_voted = gen_roots_voted;
         ctx.ruleset_gen_trie_voted = gen_trie_voted;
+        ctx.ruleset_gen_slash_voted = gen_slash_voted;
         ctx.delegate_name_required = dlg_name;
         memcpy(ctx.name_price, name_price, sizeof(ctx.name_price));
         ctx.stake_min           = stake_min;
@@ -3877,6 +3906,7 @@ static int env_authorize_legs(nodus_witness_t *w,
     uint8_t  gen_roles_voted = 0;
     uint8_t  gen_roots_voted = 0;
     uint8_t  gen_trie_voted = 0;
+    uint8_t  gen_slash_voted = 0;
     uint64_t name_price[4];
     uint64_t stake_min = 0, storage_bond = 0;
 
@@ -3910,6 +3940,9 @@ static int env_authorize_legs(nodus_witness_t *w,
         return -2;
     if (env_ruleset_gen_trie_voted(w, &gen_trie_voted, reason,
                                    reason_size) != 0)
+        return -2;
+    if (env_ruleset_gen_slash_voted(w, &gen_slash_voted, reason,
+                                    reason_size) != 0)
         return -2;
     if (env_name_prices(w, height, name_price, reason, reason_size) != 0)
         return -2;
@@ -3975,6 +4008,7 @@ static int env_authorize_legs(nodus_witness_t *w,
         actx.ruleset_gen_roles_voted = gen_roles_voted;
         actx.ruleset_gen_roots_voted = gen_roots_voted;
         actx.ruleset_gen_trie_voted = gen_trie_voted;
+        actx.ruleset_gen_slash_voted = gen_slash_voted;
         memcpy(actx.name_price, name_price, sizeof(actx.name_price));
         actx.stake_min           = stake_min;
         actx.storage_bond        = storage_bond;

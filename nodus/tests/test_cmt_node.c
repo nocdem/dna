@@ -2276,6 +2276,23 @@ static int t_start_and_release(void)
      * accepted tx (that needs a CheckTx drive this fixture does not do —
      * reported as a gap, not invented here). RED before D-5:
      * `n->mem->txs_available_fn == NULL`. */
+    /* HF-10 WP7 (plan §4.4): the node's bound evidence pool is the
+     * evbind one, not the empty stand-in, and below generation 7 (this
+     * fixture's registry is generation 1) it is INACTIVE — the state in
+     * which it behaves exactly as the empty pool did. Active-at-7 is the
+     * same callback over a generation-7 registry (test_hf10_activation
+     * drives that registry); not driven through a node here. */
+    {
+        bool act = true;
+
+        CHECK(n->evbind != NULL && n->ev_if.ctx == (void *)n->evbind,
+              "HF-10: the node's evidence pool is the bound evbind");
+        CHECK(n->ev_if.check_evidence != nodus_cmt_empty_evpool.check_evidence,
+              "HF-10: not the empty stand-in");
+        CHECK(n->ev_if.active != NULL &&
+              n->ev_if.active(n->ev_if.ctx, &act) == CMT_OK && !act,
+              "HF-10: inactive below generation 7");
+    }
     CHECK(n->mem != NULL, "mempool exists");
     CHECK(n->mem->txs_available_fn != NULL,
           "D-5: TxsAvailable is bound to a REAL callback, not NULL");

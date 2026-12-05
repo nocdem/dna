@@ -1203,6 +1203,7 @@ int nodus_chain_config_stateful_rules(uint8_t param_id,
     f.ruleset_gen_roots_voted = ruleset_gen2_voted;
     f.mldsa_active_voted = ruleset_gen2_voted;
     f.ruleset_gen_trie_voted = ruleset_gen2_voted;
+    f.ruleset_gen_slash_voted = ruleset_gen2_voted;
     f.judging_generation = judging_generation;
     return nodus_chain_config_stateful_rules_ex(param_id,
                                                 effective_block_height, &f);
@@ -1413,6 +1414,9 @@ int nodus_chain_config_stateful_rules_ex(uint8_t param_id,
             /* HF-10 (plan docs/plans/approved/2026-12-04-hf10.md §4.1, P-1
              * approved; "param-24 rules (F-54)"): the param-24 rules over
              * the generation-7 facts. */
+            /* (a) single use: any committed param-26 row, at any effective
+             * height, refuses every further vote (param 24's (a)) */
+            if (facts->ruleset_gen_slash_voted) return -1;
             /* (b) HF-2 active at the vote height (param 24's (b)) */
             if (!hf2_active) return -1;
             /* (c) judged under generation EXACTLY 6 (NODUS_RT_GEN_SLASH_
@@ -1805,7 +1809,7 @@ static int cc_appr_rules_chain_config(nodus_witness_t *w,
          * evm_active_voted), derived here with the same discipline; and
          * (red-team 1 F5) the chain's initial height for param 14. */
         uint64_t v7 = 0, v9 = 0, v8 = 0, v5 = 0, v14 = 0, v16 = 0, v18 = 0,
-                 v22 = 0, v23 = 0, v24 = 0;
+                 v22 = 0, v23 = 0, v24 = 0, v26 = 0;
         int r7 =nodus_chain_config_get_u64(w, (uint8_t)CC_PARAM_HF2_ACTIVE,
                                             h, 0ULL, &v7);
         int r9 = nodus_chain_config_get_u64(w, (uint8_t)CC_PARAM_RULESET_GEN2,
@@ -1831,9 +1835,12 @@ static int cc_appr_rules_chain_config(nodus_witness_t *w,
         int r24 = nodus_chain_config_get_u64(
                       w, (uint8_t)CC_PARAM_RULESET_GEN_TRIE,
                       (uint64_t)INT64_MAX, 0ULL, &v24);
+        int r26 = nodus_chain_config_get_u64(
+                      w, (uint8_t)CC_PARAM_RULESET_GEN_SLASH,
+                      (uint64_t)INT64_MAX, 0ULL, &v26);
         const nodus_domain_runtime_t *sys_rt = NULL;
         if (r7 < 0 || r9 < 0 || r8 < 0 || r5 < 0 || r14 < 0 || r16 < 0 ||
-            r18 < 0 || r22 < 0 || r23 < 0 || r24 < 0 ||
+            r18 < 0 || r22 < 0 || r23 < 0 || r24 < 0 || r26 < 0 ||
             (v7 != 0ULL && v7 != CC_HF2_ACTIVE_ON) ||
             (v8 != 0ULL && v8 != CC_HF3_ACTIVE_ON)) {
             snprintf(reason, reason_size,
@@ -1858,6 +1865,7 @@ static int cc_appr_rules_chain_config(nodus_witness_t *w,
         facts.ruleset_gen_roots_voted = (uint8_t)(r22 == 0 ? 1u : 0u);
         facts.mldsa_active_voted = (uint8_t)(r23 == 0 ? 1u : 0u);
         facts.ruleset_gen_trie_voted = (uint8_t)(r24 == 0 ? 1u : 0u);
+        facts.ruleset_gen_slash_voted = (uint8_t)(r26 == 0 ? 1u : 0u);
         facts.judging_generation = sys_rt->generation;
         /* red-team 1 F5: the chain's first block height, from the stored
          * genesis document (nodus_witness_v2_chain_initial_height — the

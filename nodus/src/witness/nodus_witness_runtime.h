@@ -739,6 +739,13 @@ typedef struct {
      * UNMETERED for the same reason. One consumer: the SYSTEM
      * CHAIN_CONFIG exec, the param-24 single-use rule (a). */
     uint8_t        ruleset_gen_trie_voted;
+    /* HF-10 (plan docs/plans/approved/2026-12-04-hf10.md §4.1): 1 when ANY
+     * chain_config param-26 (RULESET_GEN_SLASH) row exists, at any
+     * effective height, else 0 — the ruleset_gen_trie_voted contract
+     * above, verbatim (nodus_witness_v2_apply.c env_ruleset_gen_slash_
+     * voted). UNMETERED for the same reason. One consumer: the SYSTEM
+     * CHAIN_CONFIG exec, the param-26 single-use rule (a). */
+    uint8_t        ruleset_gen_slash_voted;
     /* HF-8 (design docs/plans/2026-10-07-delegate-name-required-design.md
      * rev 2 §1): 1 when the COMMITTED chain_config param 17
      * (DELEGATE_NAME_REQUIRED) is active at `global_height`, else 0. Read
