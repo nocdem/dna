@@ -756,11 +756,60 @@ static int rtn_auth_msig(const uint8_t *a, uint32_t alen, uint64_t off,
     return 0;
 }
 
+/* HF-10 Z-32 (plan docs/plans/approved/2026-12-04-hf10.md §8.1, P-3
+ * approved 2026-12-04): the digest a kind-3 signer signs from generation 7,
+ *   msig_digest = SHA3-512(TAG16 "NDS.MSIGAUTH.v1" ‖ leg_auth_digest[64] ‖
+ *                          dcount u8 ‖ addr[64] × dcount)
+ * TAG16 = the 15 ASCII tag bytes then one zero byte; the addresses are the
+ * SHA3-512 of each carried descriptor, in the carried (strictly ascending)
+ * order. A descriptor swapped after signing changes an address, so every
+ * signature fails (the R11 attack, T-6). The leg digest itself — AUTHCTX,
+ * intent_id, tx_id — is unchanged: descriptors are not signatures, so the
+ * signing context stays non-circular (F-35). Exported so the wallet-side
+ * builders and the tests derive the same bytes.
+ * @return 0 / -1 NULL argument or dcount outside 1..NODUS_RT_MSIG_MAX_DESC /
+ *         -2 hash-backend fault. */
+int nodus_rt_msig_auth_digest(const uint8_t leg_auth_digest[64],
+                              uint8_t dcount,
+                              const uint8_t addr[][64], uint8_t out[64]) {
+    if (!leg_auth_digest || !addr || !out || dcount < 1 ||
+        dcount > NODUS_RT_MSIG_MAX_DESC)
+        return -1;
+    uint8_t pre[16 + 64 + 1 + (size_t)NODUS_RT_MSIG_MAX_DESC * 64];
+    size_t off = 0;
+    memset(pre, 0, 16);
+    memcpy(pre, "NDS.MSIGAUTH.v1", 15);
+    off = 16;
+    memcpy(pre + off, leg_auth_digest, 64);
+    off += 64;
+    pre[off++] = dcount;
+    for (uint8_t i = 0; i < dcount; i++) {
+        memcpy(pre + off, addr[i], 64);
+        off += 64;
+    }
+    return qgp_sha3_512(pre, off, out) == 0 ? 0 : -2;
+}
+
+/* The signature half of rtn_auth_submitters, run AFTER the framing and the
+ * descriptor section are parsed (generation 7, kind 3): every signer's
+ * signature is verified against `digest`. The caller already framed the
+ * section (n signers, strictly ascending keys), so only the signature
+ * check remains. @return 0 / -1 an invalid signature. */
+static int rtn_auth_verify_signers(const uint8_t *a, uint32_t n,
+                                   const uint8_t digest[64]) {
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *pk  = a + 1 + (size_t)i * NODUS_RT_AUTH_SIGNER_LEN;
+        const uint8_t *sig = pk + NODUS_CC_PUBKEY_SIZE;
+        if (qgp_dsa87_verify(sig, NODUS_CC_SIG_SIZE, digest, 64, pk) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 int nodus_rt_auth_dsa87_v1(const nodus_domain_runtime_t *rt,
                            const dna_env_view_t *env, uint16_t leg_index,
                            const nodus_rt_exec_ctx_t *ctx,
                            nodus_rt_auth_verdict_t *out) {
-    (void)rt;
     if (!env || !ctx || !ctx->leg_auth_digest || !out) return -2;
     memset(out, 0, sizeof(*out));
     if (leg_index >= env->leg_count || !env->buf) return -2;
@@ -779,9 +828,29 @@ int nodus_rt_auth_dsa87_v1(const nodus_domain_runtime_t *rt,
     }
 
     if (h->auth_kind == NODUS_RT_AUTHKIND_DSA87_MSIG_V1) {
+        uint64_t consumed = 0;
+        if (rt && rt->generation >= NODUS_RT_GEN_SLASH) {
+            /* HF-10 Z-32 (P-3): the order is reversed — frame the signer
+             * section WITHOUT verifying, parse the descriptors (their
+             * addresses), derive the descriptor-bound digest, THEN verify
+             * every signature against it. Framing and descriptor rejects
+             * are -1 as before; an invalid signature is -1. */
+            uint8_t msd[64];
+            int rc = rtn_auth_submitters(a, alen, NULL, /*exact=*/0,
+                                         /*verify=*/0, out, &consumed);
+            if (rc == 0) rc = rtn_auth_msig(a, alen, consumed, out);
+            if (rc == 0 && out->n_msig >= 1 && out->n_msig <= 255)
+                rc = nodus_rt_msig_auth_digest(
+                         ctx->leg_auth_digest, (uint8_t)out->n_msig,
+                         (const uint8_t (*)[64])out->msig_addr, msd);
+            else if (rc == 0)
+                rc = -1;
+            if (rc == 0) rc = rtn_auth_verify_signers(a, out->n_signers, msd);
+            if (rc != 0) { memset(out, 0, sizeof(*out)); return rc; }
+            return 0;
+        }
         /* general multisig: the kind-1 body (same signatures over the
          * same leg digest — no new preimage), then the descriptors */
-        uint64_t consumed = 0;
         int rc = rtn_auth_submitters(a, alen, ctx->leg_auth_digest,
                                      /*exact=*/0, /*verify=*/1, out,
                                      &consumed);

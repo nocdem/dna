@@ -1641,6 +1641,23 @@ int nodus_rt_core_wire_out_id(const uint8_t fp_hex[128],
                               const uint8_t seed[32],
                               const uint8_t *chain_id, uint8_t out[64]);
 
+/**
+ * HF-10 Z-32 (plan §8.1; P-3 approved 2026-12-04): the digest every
+ * auth_kind-3 signer signs from generation NODUS_RT_GEN_SLASH,
+ *   SHA3-512(TAG16 "NDS.MSIGAUTH.v1" ‖ leg_auth_digest[64] ‖ dcount u8 ‖
+ *            addr[64] × dcount),
+ * TAG16 = the tag zero-padded to 16 bytes, `addr[i]` = SHA3-512 of the
+ * i-th carried descriptor in the carried (strictly ascending) order.
+ * Kind 1 and kind 2 signers keep signing the leg digest. The chain's auth
+ * hook (nodus_rt_auth_dsa87_v1) verifies kind-3 signatures against this
+ * digest when its runtime's generation is >= NODUS_RT_GEN_SLASH.
+ * @return 0 / -1 NULL argument or dcount outside 1..NODUS_RT_MSIG_MAX_DESC /
+ *         -2 hash-backend fault.
+ */
+int nodus_rt_msig_auth_digest(const uint8_t leg_auth_digest[64],
+                              uint8_t dcount,
+                              const uint8_t addr[][64], uint8_t out[64]);
+
 #ifdef __cplusplus
 }
 #endif

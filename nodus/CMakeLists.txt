@@ -4516,6 +4516,12 @@ if(NODUS_EVM_ENABLED)
     # nodus_witness_v2_runtime_for. No environment, no compile flag beyond
     # NODUS_EVM_ENABLED (the generation-6 runtimes).
     register_witness_test(test_hf10_z22)
+    # HF-10 WP4 (plan §8.1, T-6): Z-32 - the multisig descriptor bound into
+    # what a kind-3 signer signs ("NDS.MSIGAUTH.v1"): the digest KATs, the
+    # generation-6 control (the R11 descriptor swap is accepted), and the
+    # generation-7 hook refusing the swap, a dropped / extra / reordered
+    # descriptor and old-digest signatures, per operation. No environment.
+    register_witness_test(test_hf10_z32)
 endif()
 
 # HF-9 WP5, plan row T-10 (docs/plans/approved/2026-11-04-hf9.md §11, §12):
