@@ -46,6 +46,10 @@
  *   measures. V2X_SEED_NOT_REAL_STATUSES says so at the genesis.
  *
  * ── WHAT IT REQUIRES ────────────────────────────────────────────────────
+ * HF10_T5_SHAPE=live (environment, optional) plants the live chain's
+ * counts instead of the bound: 7 ACTIVE rows carrying 22 delegations and
+ * 3 UNSTAKED rows (read 2026-12-05 at tip 1084545 with the chain-read
+ * vlist client); P then asserts those counts. Unset = the bound.
  * Compile flag NODUS_EVM_ENABLED (generations 3-7 exist only there; the
  * target is registered only in that configuration). The chain needs
  * E > A7 + 3 (production E = 720: yes; at the short-epoch build -DDNAC_
@@ -130,6 +134,18 @@
 #define COMM           1000u
 
 _Static_assert(T5_DELEGATIONS == 524288u, "the plan's J bound");
+
+/* The shape planted. Default: the plan's bound (above). With the environment
+ * variable HF10_T5_SHAPE=live: the live chain's counts read with the
+ * chain-read client (vlist) on 2026-12-05 at tip 1084545 — 10 validators
+ * rows (7 ACTIVE carrying 3, 3, 3, 3, 6, 3 and 1 delegations = 22, and 3
+ * UNSTAKED), no AUTO_RETIRED row. The plan's U-2 row: "measured in T-5 at
+ * the live counts and at 524 288 delegations". */
+static const unsigned live_active_deleg[T5_ACTIVE] = { 3, 3, 3, 3, 6, 3, 1 };
+static int      g_live;                       /* 1 = the live shape       */
+static unsigned g_auto;                       /* AUTO_RETIRED rows        */
+static unsigned g_unstaked;                   /* UNSTAKED rows            */
+static uint64_t g_delegations;                /* delegation rows in total */
 
 /* the HF-9 ladder of test_hf10_activation.c (params 9 / 14 / 18 / 22 / 24
  * at these blocks; param 26 at A7) */
@@ -258,17 +274,31 @@ static int plant(nodus_witness_t *w) {
         memset(seed, (int)(0xC0 + v), sizeof(seed));
         memset(&r, 0, sizeof(r));
         if (qgp_dsa87_keypair_derand(r.pubkey, sk, seed) != 0) return -1;
+        unsigned nd = g_live ? live_active_deleg[v] : 0u;
         r.self_stake = BOND;
+        r.total_delegated = r.external_delegated = (uint64_t)nd * DAMT;
         r.commission_bps = COMM;
         r.status = (uint8_t)DNAC_VALIDATOR_ACTIVE;
         r.active_since_block = 1;
         fp_hex(r.pubkey, (char *)r.unstake_destination_fp);
         memcpy(r.unstake_destination_pubkey, r.pubkey, DNAC_PUBKEY_SIZE);
         if (nodus_validator_insert(w, &r) != 0) return -1;
+        /* live shape: the delegations sit on the ACTIVE rows (delegator
+         * keys from del_pk with indices no AUTO_RETIRED row uses here) */
+        for (unsigned d = 0; d < nd; d++) {
+            dnac_delegation_record_t dr;
+            memset(&dr, 0, sizeof(dr));
+            del_pk(v, d, dpk);
+            memcpy(dr.delegator_pubkey, dpk, DNAC_PUBKEY_SIZE);
+            memcpy(dr.validator_pubkey, r.pubkey, DNAC_PUBKEY_SIZE);
+            dr.amount = DAMT;
+            dr.delegated_at_block = 1;
+            if (nodus_delegation_insert(w, &dr) != 0) return -1;
+        }
     }
 
-    /* T5_VALIDATORS AUTO_RETIRED validators, T5_PER_VAL delegations each */
-    for (unsigned v = 0; v < T5_VALIDATORS; v++) {
+    /* g_auto AUTO_RETIRED validators, T5_PER_VAL delegations each */
+    for (unsigned v = 0; v < g_auto; v++) {
         dnac_validator_record_t r;
         memset(&r, 0, sizeof(r));
         val_pk(v, r.pubkey);
@@ -294,7 +324,7 @@ static int plant(nodus_witness_t *w) {
     }
 
     /* the long UNSTAKED history: no stake, no delegation */
-    for (unsigned u = 0; u < T5_UNSTAKED; u++) {
+    for (unsigned u = 0; u < g_unstaked; u++) {
         dnac_validator_record_t r;
         memset(&r, 0, sizeof(r));
         unstaked_pk(u, pk);
@@ -423,15 +453,30 @@ int main(void) {
     int edge = -1;
     double t0, t1;
 
+    {
+        const char *shape = getenv("HF10_T5_SHAPE");
+        g_live = (shape && strcmp(shape, "live") == 0);
+        if (shape && !g_live) {
+            fprintf(stderr, "HF10_T5_SHAPE='%s': only 'live' is known\n", shape);
+            return 2;
+        }
+        g_auto = g_live ? 0u : T5_VALIDATORS;
+        g_unstaked = g_live ? 3u : T5_UNSTAKED;
+        g_delegations = (uint64_t)g_auto * T5_PER_VAL;
+        if (g_live)
+            for (unsigned v = 0; v < T5_ACTIVE; v++)
+                g_delegations += live_active_deleg[v];
+    }
     if (!(E_LEN > A7 + 3u)) {
         printf("test_hf10_edge_cost: SKIP epoch length %llu <= A7 + 3 = "
                "%llu (missing coverage at this setting)\n",
                (unsigned long long)E_LEN, (unsigned long long)(A7 + 3u));
         return 0;
     }
-    printf("=== HF-10 T-5: the generation-7 edge at %llu delegation rows + "
-           "%d UNSTAKED validators (E = %llu, A7 = %u) ===\n",
-           (unsigned long long)T5_DELEGATIONS, T5_UNSTAKED,
+    printf("=== HF-10 T-5 (%s shape): the generation-7 edge at %llu "
+           "delegation rows + %u UNSTAKED validators (E = %llu, A7 = %u) ===\n",
+           g_live ? "LIVE 2026-12-05 tip 1084545" : "the plan's bound",
+           (unsigned long long)g_delegations, g_unstaked,
            (unsigned long long)E_LEN, A7);
 
     t0 = now_ms();
@@ -441,12 +486,13 @@ int main(void) {
 
     /* P. the planted bound */
     CHECK(q1(fx.w->db, "SELECT COUNT(*) FROM delegations") ==
-          (long long)T5_DELEGATIONS, "524 288 delegation rows");
+          (long long)g_delegations, "the planted delegation rows "
+          "(524 288 at the bound, 22 live)");
     CHECK(q1(fx.w->db, "SELECT COUNT(*) FROM validators") ==
-          (long long)(T5_ACTIVE + T5_VALIDATORS + T5_UNSTAKED),
+          (long long)(T5_ACTIVE + g_auto + g_unstaked),
           "the planted validators rows");
     CHECK(q1(fx.w->db, "SELECT COUNT(*) FROM validators WHERE status = 2") ==
-          (long long)T5_UNSTAKED, "the UNSTAKED history");
+          (long long)g_unstaked, "the UNSTAKED history");
 
     /* the climb to A7 - 2 (generation 6 on S21, the HF-6 migration over
      * the planted validators included) */
@@ -475,10 +521,12 @@ int main(void) {
         CHECK(0, "the edge block A7 - 1 completes");
     }
     t1 = now_ms();
-    printf("EDGE BLOCK %llu (legs 9-13 built over %llu delegation rows and "
+    /* the row counts AT the edge (the HF-6 migration adds rows to the
+     * planted delegations, so the planted number is not the edge's) */
+    printf("EDGE BLOCK %llu (legs 9-13 built over %lld delegation rows and "
            "%lld validators rows, 8-pre flush included): %.0f ms\n",
            (unsigned long long)(A7 - 1u),
-           (unsigned long long)T5_DELEGATIONS,
+           q1(fx.w->db, "SELECT COUNT(*) FROM delegations"),
            q1(fx.w->db, "SELECT COUNT(*) FROM validators"), t1 - t0);
     CHECK(edge == 1, "the engine reported the edge");
     {
