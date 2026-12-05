@@ -403,18 +403,26 @@ static int t_param26(void) {
         f.mldsa_active_voted = 1;
         CHECK(nodus_chain_config_stateful_rules_ex(P, ok_eff, &f) == 0,
               "other single-use facts do not gate param 26");
+        /* param 24 is judged under generation exactly 5 (its rule (c)), so
+         * the param-24 rows below set that generation: under 6 rule (c)
+         * alone would refuse it and the single-use rows would pass
+         * vacuously. */
+        f.judging_generation = NODUS_RT_GEN_ROOTS;
         CHECK(nodus_chain_config_stateful_rules_ex(
                   (uint8_t)DNAC_CFG_RULESET_GEN_TRIE, ok_eff, &f) == -1,
               "param 24's own single-use fact still refuses param 24");
+        f.judging_generation = NODUS_RT_GEN_TRIE;
         /* (a) single use: any committed param-26 row refuses a vote, and
          * only param 26 reads that fact */
         f.ruleset_gen_slash_voted = 1;
         CHECK(nodus_chain_config_stateful_rules_ex(P, ok_eff, &f) == -1,
               "a committed param-26 row refuses a second vote");
         f.ruleset_gen_trie_voted = 0;
+        f.judging_generation = NODUS_RT_GEN_ROOTS;
         CHECK(nodus_chain_config_stateful_rules_ex(
                   (uint8_t)DNAC_CFG_RULESET_GEN_TRIE, ok_eff, &f) == 0,
               "the param-26 fact does not gate param 24");
+        f.judging_generation = NODUS_RT_GEN_TRIE;
         CHECK(nodus_chain_config_stateful_rules(P, ok_eff, 1, 1,
                                                 NODUS_RT_GEN_TRIE) == -1 &&
               nodus_chain_config_stateful_rules(P, ok_eff, 1, 0,
@@ -503,12 +511,6 @@ static int fx_open(fixture_t *fx, const char *tag, int s21, uint64_t v26,
             nodus_witness_db_schema_version(fx->w, &ver) != 0 ||
             ver != NODUS_V2_SCHEMA_VERSION_S20)
             return -1;
-        if (s21) {
-            if (nodus_witness_db_migrate_v2s21(fx->w) != 0 ||
-                nodus_witness_db_schema_version(fx->w, &ver) != 0 ||
-                ver != NODUS_V2_SCHEMA_VERSION_S21)
-                return -1;
-        }
     }
     if (cc_row(fx->w, DNAC_CFG_HF2_ACTIVE, DNAC_CFG_HF2_ACTIVE_ON, 1, 11) ||
         cc_row(fx->w, DNAC_CFG_RULESET_GEN2,
@@ -527,6 +529,17 @@ static int fx_open(fixture_t *fx, const char *tag, int s21, uint64_t v26,
         return -1;
     if (v2x_seed_genesis(fx->w, fx->chain16, 0, NULL, 0, NULL) != 0)
         return -1;
+    /* S21 after the genesis: the genesis seeder climbs to S20 and the S20
+     * rung fails closed over a newer schema, so the chain is born at S20 and
+     * upgraded in place — the order a live node follows (binary first,
+     * schema climbed at open, before the param-26 vote's A). */
+    if (s21) {
+        uint32_t ver = 0;
+        if (nodus_witness_db_migrate_v2s21(fx->w) != 0 ||
+            nodus_witness_db_schema_version(fx->w, &ver) != 0 ||
+            ver != NODUS_V2_SCHEMA_VERSION_S21)
+            return -1;
+    }
     return nodus_witness_v2_chain_id(fx->w, fx->chain32);
 }
 
@@ -796,10 +809,16 @@ static int t_faults(void) {
           "E1: registry 6, gate 0");
     fx_close(&fx);
 
-    /* E2: schema S20 */
+    /* E2: schema S20. The fixture's reopen climbs every database to S21
+     * (the at-open ladder), so an S20 database under this binary is
+     * reached only by rewinding the stored version: the ramp runs on S21,
+     * then PRAGMA user_version is set back to 20 before block A7-1 — the
+     * state of a node whose climb did not happen. */
     CHECK(fx_open(&fx, "e2", 0, (uint64_t)DNAC_CFG_RULESET_GEN_SLASH_D, 1)
-          == 0, "E2: fixture on S20");
+          == 0, "E2: fixture");
     if (apply_to(&fx, A7 - 2u) != 0) { fx_close(&fx); CHECK(0, "E2: ramp"); }
+    CHECK(sqlite3_exec(fx.w->db, "PRAGMA user_version = 20", NULL, NULL,
+                       NULL) == SQLITE_OK, "E2: stored version set to S20");
     CHECK(fault_blk(&fx, A7 - 1u, "needs schema S21 exactly") == 0,
           "E2: schema != S21 is a node FAULT, database identical");
     CHECK(gen_of(fx.w) == (int)NODUS_RT_GEN_TRIE, "E2: registry 6");

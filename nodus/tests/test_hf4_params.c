@@ -386,7 +386,8 @@ int main(void) {
     CHECK(dnac_cfg_param_read_by_consensus(23));
     CHECK(dnac_cfg_param_read_by_consensus(24));
     CHECK(dnac_cfg_param_read_by_consensus(25));
-    CHECK(!dnac_cfg_param_read_by_consensus(26));
+    CHECK(dnac_cfg_param_read_by_consensus(26));
+    CHECK(!dnac_cfg_param_read_by_consensus(27));
     /* the records' numbers (K9: 100k NODUS floor, default 2M; K5: [500,
      * 3000], default 3000; Kurultay #16 decision 3: [100k, 1M], 1M) */
     CHECK(DNAC_HF6_STAKE_MIN_MIN == 10000000000000ULL);
