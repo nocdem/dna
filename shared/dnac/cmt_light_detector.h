@@ -163,16 +163,22 @@
  *      before HF-10 it was not called). The reference sends the evidence
  *      against the primary to the witness and the evidence against the
  *      witness to the primary (`sendEvidence`, :222-228, :258, :286). Here
- *      each built evidence (the two sites, once the record is kept) goes to
- *      EVERY provider the client holds (decision 12: "to the nodes it is
- *      connected to"), as the reference's LightClientAttackEvidence message
+ *      each built evidence (the two sites, once the record is held in
+ *      `c->attack`) goes to EVERY provider the client holds (decision 12:
+ *      "to the nodes it is connected to"), as the reference's
+ *      LightClientAttackEvidence message
  *      (`cmt_lca_bytes`) in the wrapper's branch 2 — the provider slot's
  *      `cmt_pb_evidence_t` now carries it (cmt_pb.h branch 2) — and NEVER
  *      the local record encoding of DD3, which stays off every wire. K24 D3 /
  *      Kurultay #25 item 2 stand: "stop + local record" becomes "stop +
  *      local record + send"; the lock and the durable record (DD9) are the
  *      client's and do not depend on any send, whose failure is logged and
- *      changes no result. Nothing here claims delivery: the attack error
+ *      changes no result. OPEN: the sends run inside the detection, i.e.
+ *      BEFORE the client's lock and store write (cmt_light_client.c
+ *      detect_divergence), each bounded by the provider's request timeout;
+ *      sending after that write is a change in cmt_light_client.c
+ *      (`cmt_light_detector_send_evidence` is exported for it). Nothing here
+ *      claims delivery: the attack error
  *      says that an attack was DETECTED and recorded on this node, not that
  *      anyone was told. (The reference's error text, "Evidence has been
  *      sent to both providers", errors.go:68-72, is not reproduced.)
@@ -520,6 +526,15 @@ typedef struct {
 /** Forget the recorded wait: free its target and zero it. NULL is a
  *  no-op. Every path that clears or replaces the record calls this. */
 void cmt_light_detector_wait_clear(cmt_light_client_t *c);
+
+/** HF-10 §5.4 — send the evidence the client's last attack record holds
+ *  (`c->attack`), best effort, to every provider: the evidence against the
+ *  primary (unless missing) then the evidence against the witness (when
+ *  present). Called by the detector once the record is held; a send that
+ *  fails changes no result. Exported so the lock-then-persist caller
+ *  (cmt_light_client.c detect_divergence) can call it AFTER the durable
+ *  write instead — remove the detector's own call when it does. */
+void cmt_light_detector_send_evidence(const cmt_light_client_t *c);
 
 /* client.go:133-162 — `type Client struct`. */
 struct cmt_light_client {

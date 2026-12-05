@@ -915,6 +915,22 @@ static void send_evidence(const cmt_light_client_t *c,
     free(body);
 }
 
+/* HF-10 §5.4 — send what the client's last attack record holds: the evidence
+ * against the primary (unless it is missing) and the evidence against the
+ * witness (when it exists), each to every provider, in that order. */
+void cmt_light_detector_send_evidence(const cmt_light_client_t *c)
+{
+    if (c == NULL || c->attack == NULL) {
+        return;
+    }
+    if ((c->attack->missing & CMT_LIGHT_ATTACK_MISSING_AGAINST_PRIMARY) == 0u) {
+        send_evidence(c, &c->attack->against_primary);
+    }
+    if (c->attack->has_against_witness) {
+        send_evidence(c, &c->attack->against_witness);
+    }
+}
+
 static int handle_conflicting_headers(cmt_light_client_t *c,
                                       const cmt_light_trace_t *primary_trace,
                                       const cmt_light_block_t *challenging,
@@ -1062,15 +1078,16 @@ keep:
     cmt_light_attack_record_free(c->attack);
     c->attack = rec;
     rec = NULL;
-    /* HF-10 §5.4: the DETECTION is settled and the record is kept; now the
-     * evidence is sent, best effort — the two sites of detector.go:254-258
-     * (against the primary) and :281-286 (against the witness) */
-    if ((c->attack->missing & CMT_LIGHT_ATTACK_MISSING_AGAINST_PRIMARY) == 0u) {
-        send_evidence(c, &c->attack->against_primary);
-    }
-    if (c->attack->has_against_witness) {
-        send_evidence(c, &c->attack->against_witness);
-    }
+    /* HF-10 §5.4: the DETECTION is settled and the record is held in
+     * `c->attack`; the evidence is sent now, best effort — the two sites of
+     * detector.go:254-258 (against the primary) and :281-286 (against the
+     * witness). ORDER, stated plainly: the attack LOCK and the DURABLE store
+     * write are the client's (cmt_light_client.c detect_divergence, D20) and
+     * happen after this function returns, so each send's wait (the
+     * provider's request timeout) runs BEFORE the durable write. Moving the
+     * call after persist_attack is a change in cmt_light_client.c, which
+     * this work package's whitelist does not include (reported). */
+    cmt_light_detector_send_evidence(c);
     rc = reject(err, CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK);  /* :278, :288 */
     if (err != NULL) {
         err->witness_index = witness_index;

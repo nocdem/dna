@@ -113,9 +113,21 @@ typedef enum {
                                             * only with a coin worth less than
                                             * the fee that would sort before
                                             * every coin that can pay it     */
-    NODUS_V2_SPEND_ERR_FEE_COIN      = -27  /* read-back: the envelope's first
-                                            * native input does not cover its
-                                            * fee (P_fee) — nothing signed   */
+    NODUS_V2_SPEND_ERR_FEE_COIN      = -27  /* the envelope's first native input
+                                            * does not cover its fee (P_fee).
+                                            * Returned as such by the vault
+                                            * builders (nodus_v2_msig_build,
+                                            * nodus_v2_name_msig_build), whose
+                                            * coins the caller chose. In the
+                                            * spend / name / stake / evm
+                                            * builders the planner makes it
+                                            * unreachable; their read-back
+                                            * (the same predicate on the bytes
+                                            * built) would refuse BEFORE any
+                                            * signature and surface as
+                                            * _ERR_PRESIGN_CHECK (spend, name,
+                                            * stake) or the EVM builder's
+                                            * mismatch code                   */
 } nodus_v2_spend_rc_t;
 
 /** Coin-selection direction for the COVERING pick. Only today's nodus-cli
