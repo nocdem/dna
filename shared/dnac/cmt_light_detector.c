@@ -1079,15 +1079,11 @@ keep:
     c->attack = rec;
     rec = NULL;
     /* HF-10 §5.4: the DETECTION is settled and the record is held in
-     * `c->attack`; the evidence is sent now, best effort — the two sites of
-     * detector.go:254-258 (against the primary) and :281-286 (against the
-     * witness). ORDER, stated plainly: the attack LOCK and the DURABLE store
-     * write are the client's (cmt_light_client.c detect_divergence, D20) and
-     * happen after this function returns, so each send's wait (the
-     * provider's request timeout) runs BEFORE the durable write. Moving the
-     * call after persist_attack is a change in cmt_light_client.c, which
-     * this work package's whitelist does not include (reported). */
-    cmt_light_detector_send_evidence(c);
+     * `c->attack`. The evidence is NOT sent here: the client
+     * (cmt_light_client.c detect_divergence, D20) first locks and writes the
+     * durable record, then calls cmt_light_detector_send_evidence — "stop +
+     * local record + send" (K25 item 2 as amended by R25), so no send's wait
+     * runs before the durable write. */
     rc = reject(err, CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK);  /* :278, :288 */
     if (err != NULL) {
         err->witness_index = witness_index;

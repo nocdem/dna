@@ -566,6 +566,9 @@ static int detect_divergence(cmt_light_client_t *c, const lbvec_t *trace,
         if (c->attack != NULL) {
             c->attack->durable = false;
             persist_attack(c);
+            /* HF-10 §5.4: then send, best effort, to every connected pinned
+             * node; a failed send changes neither the lock nor the result */
+            cmt_light_detector_send_evidence(c);
         }
     }
     if (err != NULL) {

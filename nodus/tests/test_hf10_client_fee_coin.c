@@ -611,8 +611,11 @@ static int test_stake(void) {
 
 static int evm_run(int gen7, nodus_v2_coin_t *coins, int n, uint64_t deposit,
                    sel_t *s, nodus_v2_evm_built_t *b) {
+    /* the EVM domain's runtime exists only in the EVM generation's slice
+     * (later generations carry no EVM slot: EVM v1 unchanged, runtime.c
+     * GEN_SLICES), so it is looked up there */
     const nodus_domain_runtime_t *evm =
-        nodus_runtime_for_generation(NODUS_RT_GEN_TRIE, DNA_DOMAIN_EVM);
+        nodus_runtime_for_generation(NODUS_RT_GEN_EVM, DNA_DOMAIN_EVM);
     nodus_v2_evm_req_t r;
     nodus_v2_evm_err_t e;
     if (!evm) return -997;

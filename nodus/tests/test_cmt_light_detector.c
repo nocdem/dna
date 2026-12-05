@@ -2101,6 +2101,10 @@ static int t_attack_lock(void)
     /* Clear again, an honest primary: verified and saved. */
     T(cmt_light_client_attack_clear(c) == CMT_OK && records_are(&s, 2, 0),
       "second clear");
+    /* the primary's evidence counters, read before mock_chain re-initialises
+     * the mock for the honest-primary step below */
+    const size_t p_lca_calls = p.lca_calls, p_lca_valid = p.lca_valid,
+                   p_lca_bad = p.lca_bad;
     mock_chain(&p, &F->a, 10);
     T(cmt_light_client_verify_light_block_at_height(c, 10,
             t_at(HOUR + 2 * MINUTE), g_out, &e) == CMT_OK &&
@@ -2108,9 +2112,9 @@ static int t_attack_lock(void)
     /* HF-10 §5.4: two attacks, each sent to both providers, every body
      * accepted by the node's intake; the lock, the refusals and the
      * durable records above are exactly as before the send existed */
-    T(p.lca_calls == w[0].lca_calls && p.lca_calls >= 2u &&
-      p.lca_bad == 0u && w[0].lca_bad == 0u &&
-      p.lca_valid == p.lca_calls && w[0].lca_valid == w[0].lca_calls,
+    T(p_lca_calls == w[0].lca_calls && p_lca_calls >= 2u &&
+      p_lca_bad == 0u && w[0].lca_bad == 0u &&
+      p_lca_valid == p_lca_calls && w[0].lca_valid == w[0].lca_calls,
       "every evidence of both attacks reached both providers, intake-valid");
 
     /* A store holding only CLEARED records does not lock: NewClient works. */

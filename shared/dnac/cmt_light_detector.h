@@ -173,12 +173,10 @@
  *      Kurultay #25 item 2 stand: "stop + local record" becomes "stop +
  *      local record + send"; the lock and the durable record (DD9) are the
  *      client's and do not depend on any send, whose failure is logged and
- *      changes no result. OPEN: the sends run inside the detection, i.e.
- *      BEFORE the client's lock and store write (cmt_light_client.c
- *      detect_divergence), each bounded by the provider's request timeout;
- *      sending after that write is a change in cmt_light_client.c
- *      (`cmt_light_detector_send_evidence` is exported for it). Nothing here
- *      claims delivery: the attack error
+ *      changes no result. ORDER: the client (cmt_light_client.c
+ *      detect_divergence) locks, writes the durable record, then calls
+ *      `cmt_light_detector_send_evidence`; no send runs inside the
+ *      detection. Nothing here claims delivery: the attack error
  *      says that an attack was DETECTED and recorded on this node, not that
  *      anyone was told. (The reference's error text, "Evidence has been
  *      sent to both providers", errors.go:68-72, is not reproduced.)
@@ -530,10 +528,8 @@ void cmt_light_detector_wait_clear(cmt_light_client_t *c);
 /** HF-10 §5.4 — send the evidence the client's last attack record holds
  *  (`c->attack`), best effort, to every provider: the evidence against the
  *  primary (unless missing) then the evidence against the witness (when
- *  present). Called by the detector once the record is held; a send that
- *  fails changes no result. Exported so the lock-then-persist caller
- *  (cmt_light_client.c detect_divergence) can call it AFTER the durable
- *  write instead — remove the detector's own call when it does. */
+ *  present). Called by cmt_light_client.c detect_divergence AFTER the lock
+ *  and the durable write; a send that fails changes no result. */
 void cmt_light_detector_send_evidence(const cmt_light_client_t *c);
 
 /* client.go:133-162 — `type Client struct`. */
