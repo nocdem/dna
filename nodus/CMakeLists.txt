@@ -4590,6 +4590,16 @@ if(NODUS_EVM_ENABLED)
     # sections need E > A7 + 3 (production; SKIPped at E = 15, printed).
     # No environment, no compile flag beyond NODUS_EVM_ENABLED.
     register_witness_test(test_hf10_activation)
+    # HF-10 WP9, plan row T-5 (§4.2 step 4): the edge MEASURED at 524 288
+    # delegation rows plus a 50 000-row UNSTAKED validator history, through
+    # the engine's production lane; prints the times (none asserted) and
+    # asserts correctness (legs 9 and 10 stored == incremental == full).
+    # Slow and ~3 GB of /tmp: labelled `bench` like test_v2_deleg_cap_bench
+    # (`ctest -LE bench` skips it; `ctest -L bench -R hf10_edge_cost` runs
+    # it). SKIPs (prints, exits 0) at E <= A7 + 3 (the short-epoch build).
+    register_witness_test(test_hf10_edge_cost)
+    set_tests_properties(test_hf10_edge_cost PROPERTIES
+                         LABELS "bench" TIMEOUT 7200)
     # HF-10 WP7, plan row T-4 (C side): D7 with D6 as control, the
     # generation-7 hashes and the one-source constants, as typed literals.
     # The independent oracle of the literals is written by another author
