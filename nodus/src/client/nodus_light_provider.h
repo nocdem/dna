@@ -67,9 +67,22 @@
  *    error for a refused connection or a cancelled context (http.go:
  *    205-207), which falls outside the light client's benign set; here it
  *    is the benign class, so a provider whose session is down is kept.
- *  · report_evidence — LOCAL RECORD ONLY (Kurultay #25 item 2; the
- *    interface's header): the evidence is logged at WARN and counted in
- *    `evidence_recorded`; nothing is sent.
+ *  · report_evidence — the local record AND, since HF-10 (plan
+ *    docs/plans/approved/2026-12-04-hf10.md §5.4, R25, P-17), a best-effort
+ *    send. The evidence is logged at WARN and counted in `evidence_recorded`
+ *    (Kurultay #25 item 2 — unchanged); a light-client-attack evidence
+ *    (the wrapper's branch 2) is then sent over THIS provider's pinned
+ *    session with the node method `dnac_light_evidence`, request
+ *    "a": {"ev": bstr = the body of the reference's
+ *    LightClientAttackEvidence message}, reply "r": {"st": u64} — 0 added /
+ *    already known / not in force, 1 provably invalid, 2 not judgeable now
+ *    (nodus_witness_handlers.h). Counted in `evidence_sent` (a request
+ *    went out) and `evidence_acked` (the node answered with a well-formed
+ *    reply, whatever its `st`); a refusal, a timeout or a down session is
+ *    logged and changes NO return value: the lock and the durable record
+ *    belong to the light client. An unpinned client never sends (the
+ *    provider cannot be initialised on one); a duplicate-vote evidence has
+ *    no sender and is only recorded.
  *
  * ── PLATFORM ───────────────────────────────────────────────────────────
  * Pure C11 over nodus_client.c; no POSIX-only call. Builds on Linux,
@@ -108,6 +121,10 @@ typedef struct {
                                                       CMT_BLOCK_PROTOCOL */
     uint64_t        evidence_recorded;             /* report_evidence's
                                                       local record       */
+    uint64_t        evidence_sent;                 /* dnac_light_evidence
+                                                      requests sent      */
+    uint64_t        evidence_acked;                /* ... answered with a
+                                                      well-formed reply  */
 } nodus_light_provider_t;
 
 /** True when `cfg` carries a usable server key pin: a non-NULL list and

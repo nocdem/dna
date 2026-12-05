@@ -18,6 +18,7 @@
 #include "dnac/cmt_light_detector.h"
 #include "dnac/cmt_validator_set.h"
 #include "dnac/cmt_block.h"
+#include "dnac/cmt_evidence.h"     /* cmt_lca_bytes (HF-10 §5.4 send) */
 
 #include "crypto/utils/qgp_log.h"
 
@@ -859,6 +860,61 @@ static void copy_id(uint8_t *dst, size_t *dst_len, const cmt_light_peer_t *p)
  *         established — the record's allocation, now the first step
  *         (Z-47), included (DD10).
  */
+/* HF-10 §5.4 (R25, P-17) — send one built evidence. The reference sends the
+ * evidence against the primary to the witness and the evidence against the
+ * witness to the primary (`sendEvidence`, detector.go:222-228, :258, :286),
+ * best effort, an error only logged. Decision 12 / R25 says "to the nodes it
+ * is connected to": each evidence goes to EVERY configured provider (the
+ * primary and every witness), which includes the reference's one recipient
+ * and is harmless to the rest (an honest node refuses evidence whose
+ * conflicting header equals its own trusted one, verify.go:153-157).
+ * The body is the reference's LightClientAttackEvidence message
+ * (`cmt_lca_bytes`, types/evidence.go:223-231 + Marshal), in the wrapper's
+ * branch 2 — never the local record encoding (DD3), which stays off every
+ * wire. Nothing here changes a result: a build, an encode or a send that
+ * fails is logged and ignored (the lock and the durable record are the
+ * client's and are written whatever happens here). */
+static void send_evidence(const cmt_light_client_t *c,
+                          const cmt_light_attack_evidence_t *ev)
+{
+    cmt_lca_evidence_t l;
+    cmt_pb_evidence_t  item;
+    uint8_t           *body = NULL;
+    size_t             body_len = 0;
+
+    if (c == NULL || ev == NULL || ev->conflicting_block == NULL) {
+        return;
+    }
+    memset(&l, 0, sizeof(l));          /* a BORROWED view: never released */
+    l.conflicting_block    = ev->conflicting_block;
+    l.common_height        = ev->common_height;
+    l.byzantine_validators = ev->byzantine_validators;
+    l.n_byzantine          = ev->n_byzantine;
+    l.total_voting_power   = ev->total_voting_power;
+    l.timestamp            = ev->timestamp;
+    if (cmt_lca_bytes(&l, &body, &body_len) != CMT_OK) {
+        QGP_LOG_WARN(LOG_TAG, "the evidence does not encode — not sent");
+        return;
+    }
+    memset(&item, 0, sizeof(item));
+    item.has_light_client_attack_evidence = true;
+    item.light_client_attack_evidence.data = body;
+    item.light_client_attack_evidence.len  = body_len;
+
+    for (size_t i = 0; i <= c->n_witnesses; i++) {
+        const cmt_light_peer_t *peer = i == 0u ? &c->primary
+                                               : &c->witnesses[i - 1u];
+        if (peer->p.report_evidence == NULL) {
+            continue;
+        }
+        if (peer->p.report_evidence(peer->p.ctx, &item) != CMT_OK) {
+            QGP_LOG_WARN(LOG_TAG, "evidence not delivered to %s #%zu",
+                         i == 0u ? "the primary" : "witness", i == 0u ? 0u : i - 1u);
+        }
+    }
+    free(body);
+}
+
 static int handle_conflicting_headers(cmt_light_client_t *c,
                                       const cmt_light_trace_t *primary_trace,
                                       const cmt_light_block_t *challenging,
@@ -948,7 +1004,8 @@ static int handle_conflicting_headers(cmt_light_client_t *c,
     }
     QGP_LOG_ERROR(LOG_TAG, "ATTEMPTED ATTACK DETECTED: witness #%zu holds a "
                   "verified header conflicting with the primary's at %lld "
-                  "(common height %lld) — recorded locally, NOT sent",
+                  "(common height %lld) — recorded locally, then sent to the "
+                  "pinned nodes (best effort)",
                   witness_index, pbh != NULL ? (long long)pbh->height : -1LL,
                   (rec->missing & CMT_LIGHT_ATTACK_MISSING_AGAINST_PRIMARY) != 0u
                       ? -1LL
@@ -993,7 +1050,7 @@ static int handle_conflicting_headers(cmt_light_client_t *c,
             rec->has_against_witness = true;
             QGP_LOG_ERROR(LOG_TAG, "the primary's trace also verifies: "
                           "evidence against witness #%zu recorded locally, "
-                          "NOT sent", witness_index);           /* :284-286, DD4 */
+                          "then sent (best effort)", witness_index); /* :284-286, DD4 */
         }
     } else {
         QGP_LOG_INFO(LOG_TAG, "error validating the primary's divergent "
@@ -1005,6 +1062,15 @@ keep:
     cmt_light_attack_record_free(c->attack);
     c->attack = rec;
     rec = NULL;
+    /* HF-10 §5.4: the DETECTION is settled and the record is kept; now the
+     * evidence is sent, best effort — the two sites of detector.go:254-258
+     * (against the primary) and :281-286 (against the witness) */
+    if ((c->attack->missing & CMT_LIGHT_ATTACK_MISSING_AGAINST_PRIMARY) == 0u) {
+        send_evidence(c, &c->attack->against_primary);
+    }
+    if (c->attack->has_against_witness) {
+        send_evidence(c, &c->attack->against_witness);
+    }
     rc = reject(err, CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK);  /* :278, :288 */
     if (err != NULL) {
         err->witness_index = witness_index;

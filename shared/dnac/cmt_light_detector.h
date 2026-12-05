@@ -159,16 +159,23 @@
  *      to the light store in the byte form of
  *      `cmt_light_attack_record_encode` (DD9), and is never put on any
  *      wire: there is no proto and no hash for it.
- *  DD4 ReportEvidence IS NOT CALLED. The reference sends the evidence
+ *  DD4 ReportEvidence IS CALLED, BEST EFFORT (HF-10 plan §5.4, R25, P-17;
+ *      before HF-10 it was not called). The reference sends the evidence
  *      against the primary to the witness and the evidence against the
- *      witness to the primary (`sendEvidence`, :222-228, :258, :286). The
- *      provider slot takes a `cmt_pb_evidence_t` (cmt_light_provider.h),
- *      which cannot carry this evidence, and K24 D3 / Kurultay #25 item 2
- *      replace sending with "stop + local record". Nothing is sent and
- *      nothing here claims delivery: the attack error says that an attack
- *      was DETECTED and recorded on this node, not that anyone was told.
- *      (The reference's error text, "Evidence has been sent to both
- *      providers", errors.go:68-72, is not reproduced.)
+ *      witness to the primary (`sendEvidence`, :222-228, :258, :286). Here
+ *      each built evidence (the two sites, once the record is kept) goes to
+ *      EVERY provider the client holds (decision 12: "to the nodes it is
+ *      connected to"), as the reference's LightClientAttackEvidence message
+ *      (`cmt_lca_bytes`) in the wrapper's branch 2 — the provider slot's
+ *      `cmt_pb_evidence_t` now carries it (cmt_pb.h branch 2) — and NEVER
+ *      the local record encoding of DD3, which stays off every wire. K24 D3 /
+ *      Kurultay #25 item 2 stand: "stop + local record" becomes "stop +
+ *      local record + send"; the lock and the durable record (DD9) are the
+ *      client's and do not depend on any send, whose failure is logged and
+ *      changes no result. Nothing here claims delivery: the attack error
+ *      says that an attack was DETECTED and recorded on this node, not that
+ *      anyone was told. (The reference's error text, "Evidence has been
+ *      sent to both providers", errors.go:68-72, is not reproduced.)
  *  DD5 The caps of the client (cmt_light_client.h D3) bound every loop
  *      here, and a cap reached inside the detector FAILS CLOSED: the
  *      detection returns the cap's error, nothing is saved, and the
