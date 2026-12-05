@@ -701,6 +701,20 @@ typedef struct {
      *  discard is the whole point of :88-90 — a fired-but-unread timeout
      *  must never reach the state machine. */
     int (*timer_disarm)(void *ctx);
+
+#ifdef QGP_FAULT_INJECT
+    /* ── test-only (QGP_FAULT_INJECT builds) ───────────────────────── */
+
+    /** OPTIONAL — the one row `cmt_cs_init` does NOT require, and the one
+     *  row that exists only in a fault-inject build. Signs `v` with this
+     *  node's consensus key WITHOUT the last-sign-state check, so the
+     *  double-sign hook (`NODUS_FAULT_DOUBLE_SIGN_HEIGHT`, cmt_cs.c
+     *  `cs_fault_double_sign`) can produce the second, conflicting prevote
+     *  the double-sign protection of `sign_vote` exists to refuse. The
+     *  host must NOT record the signature in its persisted last-sign
+     *  state. NULL = the hook logs and injects nothing. */
+    cmt_sign_vote_fn sign_vote_unprotected;
+#endif
 } cmt_cs_host_t;
 
 /* ══ host-owned block and part-set storage ════════════════════════════ */
@@ -812,6 +826,17 @@ typedef struct {
     void (*on_valid_block)(void *ctx, const cmt_round_state_t *rs);
     /** state.go:2153 and :2241 (`EventVote`) — reactor.go:435-439. */
     void (*on_vote)(void *ctx, const cmt_vote_t *vote);
+#ifdef QGP_FAULT_INJECT
+    /** TEST-ONLY, OPTIONAL (QGP_FAULT_INJECT builds; NULL = nothing is
+     *  sent). Fired by the double-sign hook (cmt_cs.c `cs_fault_double_sign`)
+     *  with this node's honest prevote and the conflicting prevote it just
+     *  signed at the same height, round and type. The listener must send
+     *  BOTH to every peer on the vote channel, back to back, and must not
+     *  put the injected one into any vote set (a vote set refuses it).
+     *  It is NOT part of the reference's event switch. */
+    void (*on_fault_double_sign)(void *ctx, const cmt_vote_t *honest,
+                                 const cmt_vote_t *injected);
+#endif
 } cmt_cs_listener_t;
 
 /* ══ who owns cs.LastCommit ═══════════════════════════════════════════ */
@@ -990,6 +1015,12 @@ struct cmt_cs_s {
      *  the reference's "not before the node is wired" (:766-767). */
     cmt_cs_listener_t   listener;
     void               *listener_ctx;
+
+#ifdef QGP_FAULT_INJECT
+    /** Test-only: the height the double-sign hook has already fired at
+     *  (0 = never), so it fires once per height. Zeroed by cmt_cs_init. */
+    int64_t             fault_ds_done_height;
+#endif
 };
 
 /* ══ construction (state.go:154-208) ══════════════════════════════════ */

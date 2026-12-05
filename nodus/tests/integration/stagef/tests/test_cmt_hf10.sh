@@ -7,38 +7,40 @@
 # fresh node replaying from genesis (standalone — NOT in the sweep)
 # ════════════════════════════════════════════════════════════════════
 #
-# WHAT IS NOT IN THIS SCRIPT — READ THIS FIRST (missing coverage, never a pass)
-#   The DOUBLE-SIGN half of plan row T-11 is NOT implemented: a validator
-#   double signing, evidence committed, a v2_slash_record row, the cut at X =
-#   the first boundary above the carrying block, 7/7 roots at X, X + E,
-#   X + 2E, the offender absent from the next set. REASON, read from source
-#   (not from timing): the dispatch's mechanism — a second process with the
-#   SAME validator key and a fresh sign state — cannot reliably connect to
-#   the mesh while the original runs. The p2p peer id IS the identity key
-#   (nodus/src/net/nodus_p2p_host.c:1697 cmt_p2p_pubkey_to_id of the
-#   identity pk), so a second process started with the same identity has
-#   the same peer id, and a second connection with an existing peer id is
-#   REJECTED (shared/dnac/cmt_p2p_switch.c:1070-1090 filter_peer returns
-#   CMT_P2P_ERR_REJECTED_DUPLICATE unless it is a cross-dial of opposite
-#   direction whose dialer id sorts lower, where it REPLACES the old
-#   connection — which of the two happens depends on who dials whom, so the
-#   outcome is not a function of this script; peer set
-#   shared/dnac/cmt_p2p_peer.c:757-764), and two processes that prevote the
-#   same proposal sign the same BlockID, which is no evidence (a duplicate
-#   vote needs DIFFERENT BlockIDs, plan §5.1 verdict); whether the two would
-#   build different blocks at the offender's proposer turn was NOT read. A
-#   wait-and-hope loop over a race would be flaky, which the project's
-#   DETERMINISM rule forbids, and no fault-inject double-sign exists in the
-#   node (the plan row itself lists "a fault-inject double-sign build",
-#   §15 T-11, flags column). The evidence submission method
-#   (nodus_witness_handlers.c:6237 nodus_witness_evidence_submit) takes a
-#   light-client-attack body ONLY (it builds the item with
-#   has_light_client_attack_evidence = true, :6303), so a harness helper
-#   cannot inject a duplicate vote through it; a duplicate vote reaches the
-#   pool only through the consensus state machine's conflicting-vote report.
-#   What is deterministic: the unit rows (test_hf10_activation F,
-#   test_v2_slash, test_cmt_app T-13). The nodus-light attack scenario (the other
-#   T-11 clause) is likewise not staged here. Everything below IS covered.
+# THE DOUBLE-SIGN HALF (plan T-11) — READ THIS FIRST
+#   It runs ONLY when every node binary is a -DQGP_FAULT_INJECT=ON build (read
+#   from each node's startup line "consensus build constants: ... fault_inject
+#   ON"). Otherwise (line says "off" or is absent) every double-sign clause is
+#   printed as MISSING COVERAGE and the rest of the scenario runs unchanged;
+#   a MIXED fleet is a FAIL (the consensus build constants must agree).
+#   Mechanism (a fault-inject hook, shared/dnac/cmt_cs.c cs_fault_double_sign):
+#   the one node started with NODUS_FAULT_DOUBLE_SIGN_HEIGHT=<H_DS> signs, on
+#   its first prevote at height H_DS, a SECOND prevote of the same height,
+#   round and type for a different BlockID (nil if the honest vote names a
+#   block) with its own consensus key; the host signs it on a scratch copy of
+#   the file signer (nodus_witness_cmt_host.c host_sign_vote_unprotected), so
+#   the persisted last-sign state holds only the honest vote. The cs listener
+#   row on_fault_double_sign (cmt_cs.h) must send BOTH votes to every peer on
+#   the vote channel (the reactor's, cmt_conr.c). If the reactor installs no
+#   such listener the hook only logs its line, no peer sees the conflict, no
+#   evidence exists, and this scenario FAILS at the evidence wait (the
+#   false-pass guard), never passes.
+#   A second process with the same key is NOT used: the p2p peer id IS the
+#   identity key (nodus/src/net/nodus_p2p_host.c:1697), and a second
+#   connection of one peer id is rejected or replaces the first depending on
+#   who dials whom (shared/dnac/cmt_p2p_switch.c:1070-1090; cmt_p2p_peer.c:
+#   757-764), and two processes voting the same proposal sign the same
+#   BlockID, which is no evidence. The evidence submission method
+#   (nodus_witness_handlers.c:6237) takes a light-client-attack body only.
+#   MISSING COVERAGE, printed in the [PASS] text and never a pass: the
+#   nodus-light attack clause. A light-client-attack body names EVERY signer
+#   of the conflicting commit as byzantine (cmt_evpool.c byzantine_list,
+#   :177-200) and a commit that verifies against the common-height set needs
+#   more than 1/3 of its power, so staging it on this harness cuts and
+#   retires at least 3 of the 7 validators; it cannot share a cluster with
+#   the steps after it and needs its own scenario and tool (a header and
+#   commit built from the node databases and signed with the harness keys,
+#   submitted through dnac_light_evidence). It is not built in this package.
 #
 # Governing records: the approved plan (§4.1-§4.4 the vote, the edge and the
 # boundary table, §5.5 the evidence parameters N = 83 E - 1 and D = 1 ns,
@@ -75,9 +77,16 @@
 # FLAGS vs ENVIRONMENT
 #   compile flags : the four above (short run); none beyond the shipped
 #                   constants and SAFETY 15 (production-constant run);
-#                   no fault-inject flag is used.
+#                   PLUS, for the double-sign half only, -DQGP_FAULT_INJECT=ON
+#                   with -DCMAKE_BUILD_TYPE=Debug (CMake refuses the flag in a
+#                   Release build, nodus/CMakeLists.txt:94) on nodus-server
+#                   AND nodus-cli of ONE build. Without it the half is
+#                   MISSING COVERAGE (printed), not skipped silently.
 #   environment   : STAGEF_* as listed (bring-up), BASE_DIR from the active
-#                   run; nothing else.
+#                   run; and, set by THIS script on the one offender's
+#                   restart only, NODUS_FAULT_DOUBLE_SIGN_HEIGHT=<H_DS>
+#                   (never exported by the caller; the script reads the
+#                   offender process's environment back to prove it landed).
 #
 # WHAT IT PROVES — each item would be false if it failed
 #   0. Capability gate (FAIL): one version banner for the server and the CLI;
@@ -128,10 +137,38 @@
 #      the cell at that tip equals on 7/7.
 #   9. No node log holds CMT_FAULT (the pre-wipe copy of node VICTIM's log
 #      included).
+#  10. (fault-inject build only) The double sign: after generation 7 is in
+#      force and the boundaries above A are read, node OFFENDER (the first
+#      node that is neither node 1, VICTIM nor the pump's nodes) is restarted
+#      with NODUS_FAULT_DOUBLE_SIGN_HEIGHT=H_DS (H_DS > A, off the boundaries
+#      with room before the next one). FAIL unless: the hook's line "FAULT
+#      INJECT: double-signing prevote at height H_DS" is in its log AND
+#      v2_evidence_committed holds more than 0 rows within a block-distance
+#      budget (a double sign that never reached a block is a FAIL, the
+#      false-pass guard); on all seven nodes, byte for byte at one tip: one
+#      v2_slash_record row (kind 1 duplicate vote, infraction height H_DS,
+#      status 1, the offender's validator_id found from its identity public
+#      key in the validators table) and the committed evidence's height H_DS.
+#  11. (fault-inject build only) The cut: X = the row's cut boundary equals the
+#      first boundary above the carrying block; at X, X+E, X+2E (short epoch;
+#      the production-constant run only when the tip is already there) the
+#      full 64-byte global_root and block_id at b-1, b, b+1 and the whole
+#      snapshot (thirteen legs, legs 11 and 12 non-empty) identical on 7/7;
+#      at X the row is status 2 (cut, amount > 0), the offender's validators
+#      row is status 3 (auto-retired) on 7/7, and the validator-set snapshot
+#      stored for epoch b+E does not hold the offender's voter id while the
+#      snapshot of epoch X does (the control: the search can find it).
+#  12. Node VICTIM's fresh replay from genesis then replays the evidence block
+#      and the cut; its snapshot equals the others' (item 8 with the slash
+#      rows non-empty).
 #
 # WHAT IT LEAVES BEHIND: $BASE_DIR/hf10/ (propose logs, ruleset-info logs,
 #   the pre-wipe copies of node VICTIM's logs); the cluster itself stays up
-#   for stagef_down.sh. The sentinel marks of stagef_sentinel.
+#   for stagef_down.sh. The sentinel marks of stagef_sentinel. After the
+#   double-sign half: one slashed (cut, auto-retired) validator and its
+#   committed evidence on the cluster — it is not reusable for another
+#   scenario; node OFFENDER keeps running with the fault environment in its
+#   process (the hook fires once per height, only at H_DS).
 #
 # HOW IT CAN LIE
 #   - The legs' roots are the nodes' own stored values compared for
@@ -142,8 +179,20 @@
 #     applied height after the stop is asserted below A-1.
 #   - The production-constant run does not reach a generation-7 boundary
 #     by itself (item 6, "when reached" is MEASURED and printed).
-#   - The double-sign half is missing (top of this file): a green run says
-#     nothing about slashing, evidence commit or the cut on a live cluster.
+#   - The double-sign half runs only on a fault-inject build; on any other
+#     build a green run says nothing about slashing, evidence commit or the
+#     cut on a live cluster (the [PASS] text says which, MISSING COVERAGE).
+#   - The double-sign half injects the conflict through a hook, not a second
+#     process with the same key: it proves the chain's handling of a
+#     duplicate vote that honest peers saw, not how a real equivocator
+#     arises. The injected pair is signed by the offender's real key.
+#   - The offender's identity, snapshots and rows are found by the offender's
+#     identity public key and its voter id (SHA3-512 of that key, first 32
+#     bytes = nodus.fp prefix); a snapshot search is a byte search (instr),
+#     whose control is the snapshot of epoch X that must contain the voter.
+#   - Node-local text again: the hook line and the build-constants line are
+#     log text, not chain state.
+#   - The nodus-light attack clause is not run (top of this file).
 # ════════════════════════════════════════════════════════════════════
 set -euo pipefail
 . "$(dirname "$0")/../stagef_env.sh"
@@ -598,6 +647,7 @@ cell_dump() {
     sql="$sql SELECT 'src|11|' || COUNT(*) FROM v2_slash_record;"
     sql="$sql SELECT 'src|12|' || COUNT(*) FROM v2_evidence_committed;"
     sql="$sql SELECT 'src|13|' || COUNT(*) FROM chain_config_history;"
+    sql="$sql SELECT 'evc|' || COALESCE(group_concat(lower(hex(hash)) || ':' || height, ','), '-') FROM (SELECT * FROM v2_evidence_committed ORDER BY hash);"
     sql="$sql SELECT 'slashrows|' || COALESCE(group_concat(lower(hex(validator_id)) || ':' || kind || ':' || infraction_height || ':' || evidence_block || ':' || cut_boundary || ':' || q || ':' || status || ':' || cut_source || ':' || cut_amount, ','), '-') FROM (SELECT * FROM v2_slash_record ORDER BY validator_id);"
     sql="$sql COMMIT;"
     sqlite3 -cmd '.timeout 5000' "$(db_of "$n")" "$sql" 2>&1
@@ -678,10 +728,16 @@ check_legs() {
             [ "$root" != "$EMPTY_ROOT" ] || die "$label: leg $i has $cnt source row(s) but its root is the empty-leg root (the trie holds nothing)"
         fi
     done
-    # hf10: with no evidence on this chain (the double-sign half is not in this scenario) the slash and
-    # committed-evidence legs stay EMPTY — a node that wrote one of those rows without evidence is a defect
-    [ "$(cell_one 'src|11')" = 0 ] && [ "$(cell_one 'src|12')" = 0 ] || die "$label: v2_slash_record / v2_evidence_committed hold rows ($(cell_one 'src|11') / $(cell_one 'src|12')) on a chain that carried no evidence"
-    [ "$(cell_one "leg|11")" = "$EMPTY_ROOT" ] && [ "$(cell_one "leg|12")" = "$EMPTY_ROOT" ] || die "$label: leg 11 or 12 is not the empty-leg root although their tables are empty"
+    # hf10: with no evidence on this chain (before the double-sign half) the slash and committed-evidence legs
+    # stay EMPTY — a node that wrote one of those rows without evidence is a defect. After the double sign
+    # (DS_DONE=1) they are NON-empty, and the generic rule above (root = empty-leg root exactly when the source
+    # table has no row) already holds legs 11 and 12 to it.
+    if [ "$DS_DONE" = 0 ]; then
+        [ "$(cell_one 'src|11')" = 0 ] && [ "$(cell_one 'src|12')" = 0 ] || die "$label: v2_slash_record / v2_evidence_committed hold rows ($(cell_one 'src|11') / $(cell_one 'src|12')) on a chain that carried no evidence"
+        [ "$(cell_one "leg|11")" = "$EMPTY_ROOT" ] && [ "$(cell_one "leg|12")" = "$EMPTY_ROOT" ] || die "$label: leg 11 or 12 is not the empty-leg root although their tables are empty"
+    else
+        [ "$(cell_one 'src|11')" -ge 1 ] && [ "$(cell_one 'src|12')" -ge 1 ] || die "$label: v2_slash_record / v2_evidence_committed are empty ($(cell_one 'src|11') / $(cell_one 'src|12')) after the double sign was committed"
+    fi
     echo "[ok] $label: captures 1 / 1, both dirty tables 0, thirteen leg roots; the empty-leg root exactly for the empty source tables ($(for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do printf '%s ' "$(cell_one "src|$i")"; done)rows)"
 }
 
@@ -705,6 +761,25 @@ for tb in v2_slash_record v2_evidence_committed; do
     [ "$(sqlite3 "$ref_db0" "SELECT COUNT(*) FROM $tb;" 2>/dev/null || echo ERR)" = 0 ] \
         || die "node1's $tb is not empty — this scenario needs a fresh bring-up"
 done
+# hf10: is this a fault-inject build? Every node logs "consensus build constants: ... fault_inject ON|off"
+# at its start (nodus_witness.c). All ON = the double-sign half runs; none ON = it is MISSING COVERAGE;
+# a mixed fleet is a defect of the bring-up (the build constants must agree across the nodes).
+FI_BUILD=0; fi_on=0; fi_other=0
+for n in $(seq 1 "$N"); do
+    fl=$(grep -F 'consensus build constants:' "$(node_log "$n")" | tail -1 || true)
+    case "$fl" in
+        *"fault_inject ON"*) fi_on=$(( fi_on + 1 )) ;;
+        *)                   fi_other=$(( fi_other + 1 )) ;;
+    esac
+done
+if [ "$fi_on" = "$N" ]; then FI_BUILD=1
+elif [ "$fi_on" != 0 ]; then die "$fi_on of $N nodes run a fault-inject build and $fi_other do not — the fleet must be one build"; fi
+if [ "$FI_BUILD" = 1 ]; then
+    echo "[ok] fault-inject build on $N/$N nodes (startup line 'fault_inject ON'): the double-sign half runs"
+else
+    echo "[info] no fault-inject build (the startup line says off or is absent on $fi_other/$N nodes): the double-sign half is MISSING COVERAGE (built with -DQGP_FAULT_INJECT=ON -DCMAKE_BUILD_TYPE=Debug it would run)"
+fi
+DS_DONE=0                  # 1 once the double sign's evidence is committed: the slash legs are then non-empty
 INIT_H=$(sed -n 's/^initial_height *= *\([0-9][0-9]*\) *$/\1/p' "$CONF")
 [ -n "$INIT_H" ] || die "no initial_height in $CONF"
 [ "$INIT_H" = 0 ] && INIT_H=1
@@ -912,6 +987,117 @@ else
     echo "[info] E=$E: the chain is at tip $TIPV, below B1 + 2E = $(( B1 + 2 * E )) — the generation-7 boundaries are NOT reached by this run (printed, not asserted)"
 fi
 
+# ── 5b. hf10: the double sign (plan T-11) — fault-inject builds only ─
+DS_X_LAST=0; DS_X=0; DS_N_EVID=0; H_DS=0; OFFENDER=0
+ds_hook_fired() {          # did the offender's log carry the hook's line?
+    grep -qF "FAULT INJECT: double-signing prevote at height $H_DS " "$(node_log "$OFFENDER")"
+}
+ds_snap_has() {            # NODE EPOCH_START -> 1 | 0 | "" (no such snapshot): is the offender's voter id in it
+    sqlite3 "$(db_of "$1")" "SELECT instr(snapshot_blob, X'$OFF_VOTER') > 0 FROM validator_set_snapshots WHERE epoch_start = $2;" 2>/dev/null || echo ERR
+}
+ds_val_status() {          # NODE -> the offender's validators.status
+    sqlite3 "$(db_of "$1")" "SELECT status FROM validators WHERE lower(hex(pubkey_hash)) = '$OFF_VID';" 2>/dev/null || echo ERR
+}
+if [ "$FI_BUILD" = 1 ]; then
+    for n in $(seq 2 "$N"); do
+        case "$n" in "$VICTIM"|"$STAGEF_PUMP_SUBMIT_NODE"|"$STAGEF_PUMP_FUNDER_NODE") continue ;; esac
+        OFFENDER="$n"; break
+    done
+    [ "$OFFENDER" != 0 ] || die "no node is left to be the offender (not node 1, not the victim, not a pump node)"
+    OFF_PK=$(xxd -p "$(node_keys "$OFFENDER")/nodus.pk" | tr -d '\n')
+    [ "${#OFF_PK}" = 5184 ] || die "node$OFFENDER's nodus.pk is not 2592 bytes (${#OFF_PK} hex)"
+    OFF_VID=$(sqlite3 "$(db_of 1)" "SELECT lower(hex(pubkey_hash)) FROM validators WHERE hex(pubkey) = upper('$OFF_PK');" 2>/dev/null || true)
+    [[ "$OFF_VID" =~ ^[0-9a-f]{128}$ ]] || die "node$OFFENDER's identity public key matches no validators row ('$OFF_VID') — the offender is not a validator"
+    OFF_VOTER=$(fp_of "$(node_keys "$OFFENDER")"); OFF_VOTER="${OFF_VOTER:0:64}"
+    [[ "$OFF_VOTER" =~ ^[0-9a-f]{64}$ ]] || die "node$OFFENDER's voter id is not 64 hex characters ('$OFF_VOTER')"
+    [ "$(ds_val_status 1)" = 0 ] || die "the offender's validators row is not ACTIVE (0) before the double sign (status '$(ds_val_status 1)')"
+    DS_LEAD=30             # layout: block distance between the restart decision and H_DS (not a timeout)
+    tip_now 1
+    H_DS=$(vote_height $(( TIPV + DS_LEAD )))
+    echo "[ok] double sign: node$OFFENDER (validator ${OFF_VID:0:16}…) restarts with NODUS_FAULT_DOUBLE_SIGN_HEIGHT=$H_DS (tip $TIPV, A=$A, H_DS % E = $(( H_DS % E )))"
+    src=0; stagef_stop_node "$OFFENDER" TERM || src=$?
+    [ "$src" = 0 ] || die "stopping node$OFFENDER failed (stagef_stop_node rc=$src)"
+    ALIVE=()
+    for n in $(seq 1 "$N"); do [ "$n" = "$OFFENDER" ] || ALIVE+=("$n"); done
+    NODUS_FAULT_DOUBLE_SIGN_HEIGHT="$H_DS" stagef_spawn_node "$OFFENDER" \
+        || die "node$OFFENDER did not come back with the fault environment (the [FAIL] line above names the process)"
+    off_pid="${STAGEF_NODE_PIDS%% *}"
+    tr '\0' '\n' < "/proc/$off_pid/environ" | grep -qx "NODUS_FAULT_DOUBLE_SIGN_HEIGHT=$H_DS" \
+        || die "node$OFFENDER's process $off_pid does not carry NODUS_FAULT_DOUBLE_SIGN_HEIGHT=$H_DS in its environment"
+    for lg in "$(stagef_node_dir "$OFFENDER")/nodus.log" "$(node_log "$OFFENDER")"; do
+        if grep -q 'REFUSING START' "$lg"; then tail -20 "$lg" >&2; die "node$OFFENDER logged REFUSING START ($lg)"; fi
+    done
+    tip_now 1
+    [ "$TIPV" -lt $(( H_DS - 3 )) ] || die "the fleet tip $TIPV is already within 3 of H_DS=$H_DS after the offender's restart — the lead of $DS_LEAD blocks was too short — $MSG_LAYOUT"
+    wait_height_s "$(db_of "$OFFENDER")" "$TIPV" 3 \
+        || die "node$OFFENDER did not catch up to tip $TIPV after its restart (stuck at $WH_TIP)"
+    ALIVE=()
+    for n in $(seq 1 "$N"); do ALIVE+=("$n"); done
+    echo "[ok] node$OFFENDER restarted (pid $off_pid, fault environment verified) and caught up to tip $TIPV, $(( H_DS - TIPV )) block(s) before H_DS=$H_DS"
+
+    # the evidence must reach a block: a double sign that did not is a FAIL (the false-pass guard)
+    ds_budget=$(( H_DS - TIPV + 30 ))
+    wait_row_s "$(db_of 1)" "SELECT COUNT(*) FROM v2_evidence_committed;" 3 "$ds_budget" && wrc=0 || wrc=$?
+    EVH="$WR_TIP"
+    if ds_hook_fired; then hook_state="the hook logged its line at height $H_DS"
+    else hook_state="the hook logged NO line at height $H_DS (wrong build, or the offender did not sign a prevote at H_DS)"; fi
+    case "$wrc" in
+        0) ;;
+        1) die "chain STALLED waiting for the double sign's evidence (tip $EVH); $hook_state" ;;
+        2) die "the double sign did not reach a block: no v2_evidence_committed row within $ds_budget heights of the wait (tip $EVH, H_DS=$H_DS); $hook_state — the votes were not sent to the peers, or the evidence was not verified, proposed or applied" ;;
+        *) die "the evidence wait failed (rc $wrc, tip $EVH); $hook_state" ;;
+    esac
+    ds_hook_fired || die "evidence is committed but node$OFFENDER's log has no 'FAULT INJECT: double-signing prevote at height $H_DS' line — the evidence did not come from this injection"
+    wait_all "$EVH"
+    cell_read "ds-evidence" "" "$EVH"
+    DS_DONE=1
+    DS_N_EVID=$(cell_one 'src|12')
+    [ "$DS_N_EVID" -gt 0 ] || die "ds-evidence: v2_evidence_committed holds $DS_N_EVID rows on 7/7 (expected > 0)"
+    srows=$(cell_one slashrows)
+    [[ "$srows" != *,* ]] && [ "$srows" != "-" ] || die "ds-evidence: v2_slash_record is not exactly one row: '$srows'"
+    IFS=: read -r s_vid s_kind s_inf s_evb s_x s_q s_st s_src s_amt <<< "$srows"
+    [ "$s_vid" = "$OFF_VID" ] || die "ds-evidence: the slash row names validator ${s_vid:0:16}…, expected the offender ${OFF_VID:0:16}…"
+    [ "$s_kind" = 1 ] || die "ds-evidence: the slash row's kind is $s_kind, expected 1 (duplicate vote)"
+    [ "$s_inf" = "$H_DS" ] || die "ds-evidence: the slash row's infraction height is $s_inf, expected H_DS=$H_DS"
+    [ "$s_q" -gt 0 ] || die "ds-evidence: the slash row's q is $s_q, expected > 0"
+    [ "$s_st" = 1 ] && [ "$s_src" = 0 ] && [ "$s_amt" = 0 ] || die "ds-evidence: the slash row is not 'recorded, not cut yet' at tip $CELL_TIP (status $s_st, cut_source $s_src, cut_amount $s_amt) — the cut boundary $s_x was already passed — $MSG_LAYOUT"
+    [ "$s_evb" -gt "$H_DS" ] || die "ds-evidence: the carrying block $s_evb is not above the infraction height $H_DS"
+    DS_X=$(( (s_evb / E + 1) * E ))
+    [ "$s_x" = "$DS_X" ] || die "ds-evidence: the row's cut boundary is $s_x, expected the first boundary above the carrying block $s_evb = $DS_X"
+    evc=$(cell_one evc)
+    [[ "$evc" =~ ^[0-9a-f]{128}:$H_DS(,[0-9a-f]{128}:$H_DS)*$ ]] || die "ds-evidence: the committed evidence rows are '$evc', expected 128-hex hashes each at height H_DS=$H_DS"
+    echo "[ok] double sign committed: $DS_N_EVID evidence row(s) at height $H_DS and ONE v2_slash_record row (kind 1, offender ${OFF_VID:0:16}…, carrying block $s_evb, cut boundary X=$DS_X, q=$s_q, status 1) identical on $N/$N at tip $CELL_TIP"
+    check_legs post "ds-evidence (tip $CELL_TIP, 7/7)"
+    [ "$(cell_one 'leg|11')" != "$EMPTY_ROOT" ] && [ "$(cell_one 'leg|12')" != "$EMPTY_ROOT" ] \
+        || die "ds-evidence: leg 11 or 12 still reads the empty-leg root with a slash row and a committed evidence row"
+
+    tip_now 1
+    if [ "$E" = "$E_SHORT" ] || [ "$TIPV" -ge $(( DS_X + 2 * E )) ]; then
+        for k in 0 1 2; do
+            b=$(( DS_X + k * E ))
+            pump_to $(( b + 1 ))
+            cell_read "ds-boundary-$b" "$(( b - 1 )) $b $(( b + 1 ))" $(( b + 1 ))
+            check_legs post "ds-boundary $b (tip $CELL_TIP, 7/7)"
+            for x in $(( b - 1 )) "$b" $(( b + 1 )); do diff_full_at "$x" "ds-boundary-$b-at-height-$x"; done
+            srows=$(cell_one slashrows)
+            [[ "$srows" != *,* ]] && [ "$srows" != "-" ] || die "ds-boundary $b: v2_slash_record is not exactly one row: '$srows'"
+            IFS=: read -r s_vid s_kind s_inf s_evb s_x s_q s_st s_src s_amt <<< "$srows"
+            [ "$s_vid" = "$OFF_VID" ] && [ "$s_x" = "$DS_X" ] || die "ds-boundary $b: the slash row changed (validator ${s_vid:0:16}…, cut boundary $s_x)"
+            [ "$s_st" = 2 ] || die "ds-boundary $b: the slash row's status is $s_st, expected 2 (cut) once X=$DS_X has passed"
+            { [ "$s_src" = 1 ] || [ "$s_src" = 2 ]; } && [ "$s_amt" -gt 0 ] || die "ds-boundary $b: the cut has source $s_src and amount $s_amt, expected a self-stake / bond-coin cut above 0"
+            for n in $(seq 1 "$N"); do
+                [ "$(ds_val_status "$n")" = 3 ] || die "ds-boundary $b: node$n reads the offender's validators.status '$(ds_val_status "$n")', expected 3 (auto-retired by the cut)"
+                [ "$(ds_snap_has "$n" $(( b + E )))" = 0 ] || die "ds-boundary $b: node$n's snapshot of epoch $(( b + E )) is absent or holds the offender's voter id ('$(ds_snap_has "$n" $(( b + E )))') after the cut at X=$DS_X"
+                [ "$(ds_snap_has "$n" "$DS_X")" = 1 ] || die "ds-boundary $b: node$n's snapshot of epoch X=$DS_X does not hold the offender's voter id ('$(ds_snap_has "$n" "$DS_X")') — the control of the byte search failed"
+            done
+            DS_X_LAST="$b"
+        done
+        echo "[ok] the cut: X=$DS_X, X+E, X+2E=$DS_X_LAST — the full 64-byte roots at b-1, b, b+1 and the snapshot (legs 11 and 12 non-empty) identical on $N/$N; the row is cut (status 2, amount $s_amt), the offender's validators row is status 3 on 7/7 and absent from the snapshot of every epoch b+E (control: present in epoch X's)"
+    else
+        echo "[info] E=$E: the chain is at tip $TIPV, below X + 2E = $(( DS_X + 2 * E )) — the cut and the boundaries X, X+E, X+2E are NOT reached by this run (printed, not asserted); the evidence and the slash row above ARE"
+    fi
+fi
+
 # ── 6. a fresh node replaying from genesis ──────────────────────────
 vnd=$(stagef_node_dir "$VICTIM")
 vlog=$(stagef_node_log "$VICTIM")
@@ -1000,6 +1186,19 @@ if [ "$B_LAST" != 0 ]; then
 else
     echo "       NOT REACHED in this run: any generation-7 boundary (production-constant run; MEASURED final tip printed above)."
 fi
-echo "       MISSING COVERAGE (plan T-11 clauses NOT run here): a validator double signing; evidence committed (v2_evidence_committed count > 0);"
-echo "       a v2_slash_record row; the cut at X = the first boundary above the carrying block and 7/7 roots at X, X+E, X+2E; the offender absent from"
-echo "       the next set; a nodus-light attack scenario. Reason and what would close it: the header of this file."
+if [ "$FI_BUILD" = 1 ]; then
+    echo "       DOUBLE SIGN (fault-inject build): node $OFFENDER double-signed its prevote at H_DS=$H_DS; $DS_N_EVID evidence row(s) committed and ONE slash row"
+    echo "       (kind 1, X=$DS_X) identical on 7/7; node $VICTIM replayed the evidence and the slash from genesis and agrees."
+    if [ "$DS_X_LAST" != 0 ]; then
+        echo "       The cut at X=$DS_X and the boundaries X, X+E, X+2E=$DS_X_LAST: full roots at b-1, b, b+1 and the snapshot identical on 7/7;"
+        echo "       the offender auto-retired (status 3) and absent from the snapshots stored at those boundaries."
+    else
+        echo "       NOT REACHED in this run: the cut boundary X=$DS_X and X+E, X+2E (production-constant run; the evidence and the slash row ARE asserted)."
+    fi
+else
+    echo "       MISSING COVERAGE (plan T-11 clauses NOT run here — this is not a fault-inject build): a validator double signing; evidence committed"
+    echo "       (v2_evidence_committed count > 0); a v2_slash_record row; the cut at X = the first boundary above the carrying block and 7/7 roots at"
+    echo "       X, X+E, X+2E; the offender absent from the next set. Build with -DQGP_FAULT_INJECT=ON -DCMAKE_BUILD_TYPE=Debug to run them."
+fi
+echo "       MISSING COVERAGE (plan T-11, every build): the nodus-light attack scenario — it names every signer of the conflicting commit as byzantine"
+echo "       (more than 1/3 of the set, at least 3 of 7), so it cannot share this cluster with the steps above; it needs its own scenario and tool (header)."
