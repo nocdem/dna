@@ -182,7 +182,7 @@ typedef struct {
     uint8_t  call[1 + 64 + 1 + 232];
     uint32_t call_len;
     uint8_t  auth[1 + NODUS_RT_AUTH_SIGNER_LEN];
-    uint8_t  bytes[4096];
+    uint8_t  bytes[16384];       /* one 7 220-byte auth blob + call + head */
     size_t   len;
     dna_env_view_t view;
 } spend_env_t;

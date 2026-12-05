@@ -645,7 +645,8 @@ static int test_u_system(void) {
         DNA_SYSRULE_VALIDATOR_UPDATE
     };
     static env_t e;
-    uint8_t call[512];
+    static uint8_t call[8192];   /* STAKE v2 / STORAGE_REGISTER calls are
+                                  * 7 301 / 7 299 bytes */
     nodus_rt_auth_verdict_t wrong, right;
     av_k1(&wrong, 1, g_oth, NULL);                   /* not the owner     */
     av_k1(&right, 1, g_own, NULL);                   /* the signed owner  */
