@@ -55,6 +55,15 @@
  *        fifth answers RATE_LIMITED with no frame: it never reached the
  *        store; a NULL store behind an empty bucket answers RATE_LIMITED
  *        too; after ROLLBACK and one interval a request is served whole.
+ *  HF-10 §5.4 (T-15, provider ↔ node wire path), inside t_client_net: the
+ *    provider's report_evidence of a light-client-attack evidence with a
+ *    JUNK body is sent over the same socketpair session to the node's real
+ *    nodus_witness_evidence_submit; the node refuses it as PROTOCOL_ERROR
+ *    "the evidence is not valid" — which proves the request frame is a
+ *    request the node's decoder reads ("ev" found). It does NOT prove an
+ *    accepted evidence (st 0/1/2 on the wire): that needs a valid body and
+ *    a pool that judges it (test_cmt_evpool.c section 8 does that on the
+ *    node side; the reply parser is pinned by test_hf10_client_evidence.c).
  *  t_client_net — nodus_client_dnac_light_block's network half (send,
  *    wait, decode, the height-match refusal, the copy) and the pinned
  *    provider over it, against a node thread that serves the fixture store
@@ -199,6 +208,8 @@
 #include "dnac/cmt_validator_set.h"
 #include "dnac/cmt_part_set.h"
 #include "dnac/cmt_light_block.h"
+#include "dnac/cmt_evpool.h"      /* HF-10 §5.4: the node's real evidence intake */
+#include "dnac/cmt_pb.h"
 #include "dnac/cmt_light_provider.h"
 
 #define CHECK(cond, msg) do {                                              \
@@ -1041,6 +1052,15 @@ typedef struct {
     atomic_uint_fast64_t skew_h;     /* 0 = honest                         */
     atomic_int           served;     /* requests answered                  */
     atomic_int           bad;        /* harness faults (never expected)    */
+    /* HF-10 §5.4 (T-15): dnac_light_evidence is answered by the node's REAL
+     * submission function over a pool the body never reaches (a junk body
+     * is refused by ValidateBasic first). `ev_perr` counts the requests it
+     * refused as PROTOCOL_ERROR "the evidence is not valid" — which it can
+     * only say after decoding the request map and finding "ev". */
+    cmt_evpool_t        *pool;
+    nodus_evidence_limiter_t ev_conn, ev_node;
+    atomic_int           ev_perr;
+    atomic_int           ev_other;   /* any other answer to it             */
 } fake_node_t;
 
 static void fake_node_answer(fake_node_t *n, const uint8_t *payload,
@@ -1066,6 +1086,35 @@ static void fake_node_answer(fake_node_t *n, const uint8_t *payload,
     }
     txn   = msg.txn_id;
     is_lb = strcmp(msg.method, "dnac_light_block") == 0;
+    if (strcmp(msg.method, "dnac_light_evidence") == 0) {
+        /* HF-10 §5.4: the node's own function, the whole request payload */
+        uint8_t *ef = NULL;
+        size_t   efl = 0, errl = 0;
+        int      ec = 0;
+        char     em[128];
+
+        nodus_t2_msg_free(&msg);
+        if (nodus_witness_evidence_submit(&n->ev_conn, &n->ev_node,
+                                          10000000000LL, n->pool, payload,
+                                          plen, txn, &ef, &efl, &ec, em,
+                                          sizeof(em)) == 0) {
+            atomic_fetch_add(&n->ev_other, 1);
+            tcp->on_frame(NULL, ef, efl, tcp->cb_ctx);
+        } else {
+            if (ec == NODUS_ERR_PROTOCOL_ERROR &&
+                strcmp(em, "the evidence is not valid") == 0)
+                atomic_fetch_add(&n->ev_perr, 1);
+            else
+                atomic_fetch_add(&n->ev_other, 1);
+            if (nodus_t2_error(txn, ec ? ec : NODUS_ERR_INTERNAL_ERROR, em,
+                               errbuf, sizeof(errbuf), &errlen) == 0)
+                tcp->on_frame(NULL, errbuf, errlen, tcp->cb_ctx);
+            else
+                atomic_fetch_add(&n->bad, 1);
+        }
+        free(ef);
+        return;
+    }
     nodus_t2_msg_free(&msg);
     if (!is_lb) {
         atomic_fetch_add(&n->bad, 1);
@@ -1163,6 +1212,7 @@ static int t_client_net(void)
     nodus_key_t            pins[1];
     nodus_light_provider_t p;
     cmt_light_provider_t   t;
+    cmt_evpool_t           evpool;
     cmt_light_provider_error_t perr;
     cmt_light_block_buf_t *buf = cmt_light_block_buf_new();
     int                    sv[2] = { -1, -1 };
@@ -1208,6 +1258,15 @@ static int t_client_net(void)
     node.store  = x.store;
     node.client = c;
     atomic_store(&node.skew_h, 0);
+    {   /* HF-10 §5.4: a pool the evidence row's junk body never reaches */
+        cmt_evpool_env_t   evenv;
+        cmt_evpool_store_t evst;
+        memset(&evenv, 0, sizeof(evenv));
+        memset(&evst, 0, sizeof(evst));
+        CHECK(cmt_evpool_init(&evpool, &evenv, &evst,
+                              (const uint8_t *)"x", 1) == CMT_OK, "pool");
+        node.pool = &evpool;
+    }
     CHECK(pthread_create(&tid, NULL, fake_node_thread, &node) == 0,
           "node thread starts");
 
@@ -1281,6 +1340,32 @@ static int t_client_net(void)
           perr.reason == CMT_OK,
           "provider h=0, validator set gone: LIGHT_BLOCK_NOT_FOUND");
 
+    /* HF-10 §5.4 (T-15, provider ↔ node wire path): a light-client-attack
+     * evidence whose body is junk (a truncated length) goes over the REAL
+     * pinned session to the node's REAL submission function. The node can
+     * answer PROTOCOL_ERROR "the evidence is not valid" only after it has
+     * decoded the request map and found "ev"; the client counts one send,
+     * no acknowledgement (an error is not an st), and report_evidence still
+     * returns CMT_OK. */
+    {
+        static const uint8_t junk[] = { 0x0a, 0x7f };
+        cmt_pb_evidence_t   *evi = calloc(1, sizeof(*evi));
+
+        CHECK(evi != NULL, "evidence alloc");
+        evi->has_light_client_attack_evidence = true;
+        evi->light_client_attack_evidence.data = junk;
+        evi->light_client_attack_evidence.len = sizeof(junk);
+        CHECK(t.report_evidence(t.ctx, evi) == CMT_OK &&
+              p.evidence_recorded == 1 && p.evidence_sent == 1 &&
+              p.evidence_acked == 0,
+              "evidence: recorded, one send, no ack, CMT_OK");
+        free(evi);
+        CHECK(atomic_load(&node.ev_perr) == 1 &&
+              atomic_load(&node.ev_other) == 0,
+              "evidence: the node's real intake decoded the request, found "
+              "\"ev\" and refused the body as PROTOCOL_ERROR");
+    }
+
     /* every request was answered by the node thread, and it never faulted */
     CHECK(atomic_load(&node.served) == 10, "ten requests reached the node");
     CHECK(atomic_load(&node.bad) == 0, "the node thread never faulted");
@@ -1290,6 +1375,7 @@ static int t_client_net(void)
     c->conn  = NULL;
     shutdown(sv[0], SHUT_RDWR);
     pthread_join(tid, NULL);
+    cmt_evpool_free(&evpool);
     close(sv[0]);
     close(sv[1]);
     free(conn->wbuf);

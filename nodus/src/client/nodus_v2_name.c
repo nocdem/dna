@@ -113,7 +113,7 @@ void nodus_v2_name_effect_decl(uint32_t n_in, uint32_t n_out,
  * (nodus_v2_name_decode for the single-key envelope, nodus_v2_name_msig_
  * review for the vault's). @return NODUS_V2_SPEND_OK /
  * NODUS_V2_SPEND_ERR_DECODE (any shape refusal) / NODUS_V2_SPEND_ERR_HASH. */
-static int v2n_call_read(const dna_env_view_t *v,
+static int v2n_call_read(const dna_env_view_t *v, const uint8_t *chain32,
                          nodus_v2_name_decoded_t *out) {
     const uint8_t *c = v->buf + v->call_off[0];
     const size_t clen = v->leg[0].call_len;
@@ -152,11 +152,15 @@ static int v2n_call_read(const dna_env_view_t *v,
         if (out->change_amount == 0) return NODUS_V2_SPEND_ERR_DECODE;
         if (memcmp(r + 136, zero64, 64) != 0)
             return NODUS_V2_SPEND_ERR_DECODE;    /* native only */
-        uint8_t pre[160];
-        memcpy(pre, r, 128);
-        memcpy(pre + 128, r + 200, 32);
-        if (qgp_sha3_512(pre, sizeof(pre), out->change_id) != 0)
-            return NODUS_V2_SPEND_ERR_HASH;
+        /* Z-22: from generation 7 the id mixes the chain id in */
+        {
+            const int irc = nodus_v2_core_leg_out_id(
+                v->leg[0].ruleset_version, chain32, r, r + 200,
+                out->change_id);
+            if (irc != NODUS_V2_SPEND_OK)
+                return irc == NODUS_V2_SPEND_ERR_ARG ? NODUS_V2_SPEND_ERR_ARG
+                                                     : NODUS_V2_SPEND_ERR_HASH;
+        }
     }
     uint32_t eff = 0, effb = 0;
     nodus_v2_name_effect_decl((uint32_t)nin, (uint32_t)nout, (uint32_t)nl,
@@ -178,6 +182,12 @@ static int v2n_call_read(const dna_env_view_t *v,
 
 int nodus_v2_name_decode(const uint8_t *env, size_t env_len,
                          nodus_v2_name_decoded_t *out) {
+    return nodus_v2_name_decode_ex(env, env_len, NULL, out);
+}
+
+int nodus_v2_name_decode_ex(const uint8_t *env, size_t env_len,
+                            const uint8_t *chain32,
+                            nodus_v2_name_decoded_t *out) {
     if (!env || !out) return NODUS_V2_SPEND_ERR_ARG;
     memset(out, 0, sizeof(*out));
     dna_env_view_t *v = calloc(1, sizeof(*v));
@@ -197,7 +207,7 @@ int nodus_v2_name_decode(const uint8_t *env, size_t env_len,
     if (a[0] != 1) goto done;
     memcpy(out->owner_pk, a + 1, V2N_PK_LEN);
 
-    rc = v2n_call_read(v, out);
+    rc = v2n_call_read(v, chain32, out);
 done:
     if (rc != NODUS_V2_SPEND_OK) memset(out, 0, sizeof(*out));
     free(v);
@@ -223,7 +233,21 @@ typedef struct {
     uint64_t       change;
     const char    *owner_fp;                /* 128 hex, the change's owner   */
     const uint8_t *change_seed;             /* 32 bytes (when n_out)         */
+    const nodus_v2_coin_t *coins;           /* the eligible coins            */
+    int            n_coins;
 } v2n_rb_t;
+
+/* P_fee over the DECODED inputs (ascending on the wire): the first one is
+ * native by construction (the builder takes native coins only) and must
+ * cover the fee alone. An input that is no eligible coin fails. */
+static int v2n_fee_coin_ok(const v2n_rb_t *rb, const nodus_v2_name_decoded_t *d) {
+    if (d->fee == 0) return 1;
+    if (d->n_in < 1) return 0;
+    for (int k = 0; k < rb->n_coins; k++)
+        if (memcmp(rb->coins[k].nul, d->in_nul[0], 64) == 0)
+            return rb->coins[k].amount >= d->fee;
+    return 0;
+}
 
 /* THE read-back predicate: decode `env` and refuse unless it is what the
  * request asked for — name, price, fee, units, expiry, ruleset, the owner
@@ -236,8 +260,15 @@ typedef struct {
 static int v2n_readback(const v2n_rb_t *rb, const uint8_t *env, size_t len,
                         nodus_v2_name_decoded_t *d) {
     const nodus_v2_name_req_t *req = rb->req;
-    int rc = nodus_v2_name_decode(env, len, d);
+    const uint8_t *oid_chain =
+        nodus_v2_out_id_chain(req->rs->core_ruleset_version, req->chain32);
+    int rc = nodus_v2_name_decode_ex(env, len, req->chain32, d);
     if (rc != NODUS_V2_SPEND_OK) return rc;
+    /* HF-10 §12 (R32): from generation 7 the first native input must cover
+     * the fee alone (P_fee) — checked on the decoded inputs */
+    if (nodus_v2_core_version_is_gen7(req->rs->core_ruleset_version) &&
+        !v2n_fee_coin_ok(rb, d))
+        return NODUS_V2_SPEND_ERR_FEE_COIN;
     if (strcmp(d->name, req->name) != 0 || d->price != req->price ||
         d->fee != rb->fee || d->units != rb->units ||
         d->expiry_height != req->expiry_height ||
@@ -248,10 +279,9 @@ static int v2n_readback(const v2n_rb_t *rb, const uint8_t *env, size_t len,
         d->n_out != (int)rb->n_out)
         return NODUS_V2_SPEND_ERR_DECODE;
     if (rb->n_out) {
-        uint8_t pre[160], change_id[64];
-        memcpy(pre, rb->owner_fp, 128);
-        memcpy(pre + 128, rb->change_seed, 32);
-        if (qgp_sha3_512(pre, sizeof(pre), change_id) != 0)
+        uint8_t change_id[64];
+        if (nodus_v2_out_id((const uint8_t *)rb->owner_fp, rb->change_seed,
+                            oid_chain, change_id) != NODUS_V2_SPEND_OK)
             return NODUS_V2_SPEND_ERR_HASH;
         if (memcmp(d->change_owner, rb->owner_fp, 128) != 0 ||
             d->change_amount != rb->change ||
@@ -369,13 +399,21 @@ int nodus_v2_name_build(const nodus_v2_name_req_t *req,
         need = fee + req->price;
         memset(&plan, 0, sizeof(plan));
         for (int i = 0; i < n_coins; i++) coins[i].used = 0;
-        int prc = nodus_v2_spend_pick(coins, n_coins, 0, need, &plan,
-                                      &plan.native_in);
+        /* HF-10 §12 (R32): from generation 7 the first native input must
+         * cover the fee alone (the pick is unchanged unless it would not) */
+        int prc = nodus_v2_spend_pick_native_fee(
+            coins, n_coins, need, fee,
+            nodus_v2_core_version_is_gen7(req->rs->core_ruleset_version),
+            &plan, &plan.native_in);
         if (prc == 0 && plan.n_in > (int)NODUS_V2_NAME_MAX_IN) prc = -2;
         if (prc != 0) {
-            if (err) err->n_in = plan.n_in;
+            if (err) { err->n_in = plan.n_in; err->fee = fee; }
             rc = prc == -2 ? NODUS_V2_SPEND_ERR_MAX_INPUTS
                : prc == -3 ? NODUS_V2_SPEND_ERR_INPUT_SUM
+               : prc == NODUS_V2_PICK_ONLY_SUB_FEE
+                     ? NODUS_V2_SPEND_ERR_ONLY_SUB_FEE
+               : prc == NODUS_V2_PICK_SUB_FEE_FIRST
+                     ? NODUS_V2_SPEND_ERR_SUB_FEE_FIRST
                : NODUS_V2_SPEND_ERR_INSUFFICIENT;
             goto done;
         }
@@ -469,6 +507,8 @@ int nodus_v2_name_build(const nodus_v2_name_req_t *req,
     rb.change      = change;
     rb.owner_fp    = owner_fp;
     rb.change_seed = change_seed;
+    rb.coins       = coins;
+    rb.n_coins     = n_coins;
     {
         uint8_t *auths[1] = { auth };
         nodus_v2_spend_err_t se;
@@ -699,6 +739,17 @@ int nodus_v2_name_msig_build(const nodus_v2_name_msig_req_t *req,
         fee = required;
     }
 
+    /* HF-10 §12 (R32), generation 7: the caller's coins are all spent, so
+     * the first one in ascending order (`ins` is sorted) is the fee coin
+     * (P_fee) and must cover the final fee alone; refused before anything
+     * is exported to co-signers. */
+    if (nodus_v2_core_version_is_gen7(req->rs->core_ruleset_version) &&
+        ins[0].amount < fee) {
+        if (err) { err->fee = fee; err->n_in = n_in; }
+        rc = NODUS_V2_SPEND_ERR_FEE_COIN;
+        goto done;
+    }
+
     /* ── pass 1: the unsigned envelope and its leg digest ──────────────── */
     size_t env_len = 0, used = 0;
     rc = NODUS_V2_SPEND_ERR_ENCODE;
@@ -728,7 +779,8 @@ int nodus_v2_name_msig_build(const nodus_v2_name_msig_req_t *req,
     if (dna_env_decode(env_bytes, env_len, v) != 0 || v->leg_count != 1)
         goto done;
     {
-        const int crc = v2n_call_read(v, dec);
+        /* the change id is derived with the chain id from generation 7 */
+        const int crc = v2n_call_read(v, req->chain32, dec);
         if (crc != NODUS_V2_SPEND_OK) { rc = crc; goto done; }
     }
     rc = NODUS_V2_SPEND_ERR_DECODE;
@@ -745,10 +797,17 @@ int nodus_v2_name_msig_build(const nodus_v2_name_msig_req_t *req,
          dec->change_amount != change))
         goto done;
 
+    {
+        /* what the co-signers sign (HF-10 Z-32: descriptor-bound from
+         * generation 7) */
+        uint8_t d[DNA_ENV_MAX_LEGS][64];
+        rc = nodus_v2_msig_sign_digests(env_bytes, env_len, pf, d);
+        if (rc != NODUS_V2_SPEND_OK) goto done;
+        memcpy(out->digest, d[0], 64);
+    }
     out->env       = env_bytes;
     env_bytes      = NULL;
     out->env_len   = env_len;
-    memcpy(out->digest, pf->auth_digest[0], 64);
     memcpy(out->intent_id, pf->intent_id, 64);
     memcpy(out->addr, addr, 64);
     out->m         = m;
@@ -801,9 +860,16 @@ int nodus_v2_name_msig_review(const nodus_v2_msig_export_t *x,
     /* never sign a digest you did not derive yourself */
     rc = nodus_v2_msig_digest(x, core_version, core_hash, pf);
     if (rc != NODUS_V2_SPEND_OK) goto done;
-    if (memcmp(pf->auth_digest[0], x->digest, 64) != 0) {
-        rc = NODUS_V2_MSIG_ERR_DIGEST;
-        goto done;
+    {
+        /* the digest as it is signed (HF-10 Z-32, descriptor-bound from
+         * generation 7) */
+        uint8_t d[DNA_ENV_MAX_LEGS][64];
+        rc = nodus_v2_msig_sign_digests(x->env, x->env_len, pf, d);
+        if (rc != NODUS_V2_SPEND_OK) goto done;
+        if (memcmp(d[0], x->digest, 64) != 0) {
+            rc = NODUS_V2_MSIG_ERR_DIGEST;
+            goto done;
+        }
     }
     if (v->expiry_height == 0 ||
         x->tip > UINT64_MAX - NODUS_V2_MSIG_EXPIRY_AHEAD ||
@@ -823,7 +889,7 @@ int nodus_v2_name_msig_review(const nodus_v2_msig_export_t *x,
         goto done;
     }
     {
-        const int crc = v2n_call_read(v, dec);
+        const int crc = v2n_call_read(v, x->chain32, dec);
         if (crc == NODUS_V2_SPEND_ERR_HASH) { rc = crc; goto done; }
         if (crc != NODUS_V2_SPEND_OK) {
             rc = NODUS_V2_MSIG_ERR_CALL;

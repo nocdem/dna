@@ -206,6 +206,18 @@ int nodus_v2_msig_unsigned_auth(uint32_t signers, const uint8_t *desc,
     return NODUS_V2_SPEND_OK;
 }
 
+/* What the co-signers of `env`'s single kind-3 leg sign (HF-10 Z-32): the leg
+ * digest below generation 7, the descriptor-bound digest from it
+ * (nodus_v2_msig_sign_digests). `pf` is the envelope's preflight, whose raw
+ * leg digest is what the node's auth hook wants and is left as it is. */
+static int v2m_sign_digest0(const uint8_t *env, size_t len,
+                            const dna_env_preflight_t *pf, uint8_t out[64]) {
+    uint8_t d[DNA_ENV_MAX_LEGS][64];
+    const int rc = nodus_v2_msig_sign_digests(env, len, pf, d);
+    if (rc == NODUS_V2_SPEND_OK) memcpy(out, d[0], 64);
+    return rc;
+}
+
 void nodus_v2_msig_built_free(nodus_v2_msig_built_t *b) {
     if (!b) return;
     free(b->env);
@@ -240,17 +252,20 @@ int nodus_v2_msig_build(const nodus_v2_msig_build_req_t *req,
 
     /* inputs: strictly ascending for the wire, no duplicate, >= 1 each */
     nodus_v2_coin_t ins[NODUS_V2_SPEND_MAX_IN];
-    const int n_in = req->n_coins;
-    uint64_t sum_in = 0;
-    memcpy(ins, req->coins, (size_t)n_in * sizeof(ins[0]));
-    for (int i = 0; i < n_in; i++) {
+    const int n_all = req->n_coins;
+    int n_in = n_all;                  /* spent: ins[start .. n_all)       */
+    int start = 0;
+    uint64_t sum_all = 0, sum_in = 0;
+    memcpy(ins, req->coins, (size_t)n_all * sizeof(ins[0]));
+    for (int i = 0; i < n_all; i++) {
         if (ins[i].amount == 0) return NODUS_V2_MSIG_ERR_COIN;
-        if (sum_in > UINT64_MAX - ins[i].amount)
+        if (sum_all > UINT64_MAX - ins[i].amount)
             return NODUS_V2_SPEND_ERR_INPUT_SUM;
-        sum_in += ins[i].amount;
+        sum_all += ins[i].amount;
     }
-    qsort(ins, (size_t)n_in, sizeof(ins[0]), nodus_v2_nul_cmp);
-    for (int i = 1; i < n_in; i++)
+    sum_in = sum_all;
+    qsort(ins, (size_t)n_all, sizeof(ins[0]), nodus_v2_nul_cmp);
+    for (int i = 1; i < n_all; i++)
         if (memcmp(ins[i - 1].nul, ins[i].nul, 64) == 0)
             return NODUS_V2_MSIG_ERR_COIN;
 
@@ -285,17 +300,41 @@ int nodus_v2_msig_build(const nodus_v2_msig_build_req_t *req,
     dna_env_in_t env_in;
     uint64_t change = 0, units = 0;
     int n_out = 0;
+    const int gen7 = nodus_v2_core_version_is_gen7(req->rs->core_ruleset_version);
     for (int pass = 0; ; pass++) {
+        /* HF-10 §12 (R32), generation 7: the first native input — the
+         * smallest nullifier of the set — must cover the fee alone (P_fee).
+         * Leave out of THIS transaction the coins that sort before the first
+         * coin that can pay the fee (exactly the coins that can be in no
+         * valid set; never a coin for its low value); the fee of this pass
+         * decides which those are. No coin can pay it: FEE_COIN. */
+        if (gen7) {
+            start = 0;
+            while (start < n_all && ins[start].amount < fee) start++;
+            if (start == n_all) {
+                if (err) { err->fee = fee; err->n_in = n_all; err->pass = pass; }
+                rc = NODUS_V2_SPEND_ERR_FEE_COIN;
+                goto done;
+            }
+            n_in = n_all - start;
+            sum_in = 0;
+            for (int i = start; i < n_all; i++) sum_in += ins[i].amount;
+        }
         if (req->amount > sum_in || fee > sum_in - req->amount) {
             if (err) { err->fee = fee; err->pass = pass; }
-            rc = NODUS_V2_SPEND_ERR_INSUFFICIENT;
+            /* the balance covers it, but only with a leading coin worth
+             * less than the fee: not "insufficient" */
+            rc = (start > 0 && req->amount <= sum_all &&
+                  fee <= sum_all - req->amount)
+                     ? NODUS_V2_SPEND_ERR_SUB_FEE_FIRST
+                     : NODUS_V2_SPEND_ERR_INSUFFICIENT;
             goto done;
         }
         change = sum_in - req->amount - fee;
         size_t off = 0;
         call[off++] = (uint8_t)n_in;
         for (int i = 0; i < n_in; i++, off += 64)
-            memcpy(call + off, ins[i].nul, 64);
+            memcpy(call + off, ins[start + i].nul, 64);
         n_out = change > 0 ? 2 : 1;
         call[off++] = (uint8_t)n_out;
         for (int o = 0; o < n_out; o++) {
@@ -352,6 +391,14 @@ int nodus_v2_msig_build(const nodus_v2_msig_build_req_t *req,
         fee = need;
     }
 
+    /* generation 7: the set of the FINAL pass starts at a fee-capable coin
+     * (checked in the loop at that pass's fee) */
+    if (gen7 && ins[start].amount < fee) {
+        if (err) { err->fee = fee; err->n_in = n_in; }
+        rc = NODUS_V2_SPEND_ERR_FEE_COIN;
+        goto done;
+    }
+
     /* ── pass 1: the unsigned envelope and its leg digest ──────────────── */
     size_t env_len = 0, used = 0;
     rc = NODUS_V2_SPEND_ERR_ENCODE;
@@ -373,10 +420,11 @@ int nodus_v2_msig_build(const nodus_v2_msig_build_req_t *req,
                                   req->rs->core_ruleset_hash, pf);
         if (rc != NODUS_V2_SPEND_OK) goto done;
     }
+    rc = v2m_sign_digest0(env_bytes, env_len, pf, out->digest);
+    if (rc != NODUS_V2_SPEND_OK) goto done;
     out->env = env_bytes;
     env_bytes = NULL;
     out->env_len = env_len;
-    memcpy(out->digest, pf->auth_digest[0], 64);
     memcpy(out->intent_id, pf->intent_id, 64);
     memcpy(out->addr, addr, sizeof(addr));
     out->m = m;
@@ -582,12 +630,20 @@ int nodus_v2_msig_review(const nodus_v2_msig_export_t *x,
         rc = NODUS_V2_MSIG_ERR_NOT_MEMBER;
         goto done;
     }
-    /* never sign a digest you did not derive yourself */
+    /* never sign a digest you did not derive yourself (from generation 7
+     * the digest binds the descriptors: a co-signer on an older client
+     * re-derives the old digest, so it refuses instead of signing bytes
+     * the chain would reject) */
     rc = nodus_v2_msig_digest(x, core_version, core_hash, pf);
     if (rc != NODUS_V2_SPEND_OK) goto done;
-    if (memcmp(pf->auth_digest[0], x->digest, 64) != 0) {
-        rc = NODUS_V2_MSIG_ERR_DIGEST;
-        goto done;
+    {
+        uint8_t sd[64];
+        rc = v2m_sign_digest0(x->env, x->env_len, pf, sd);
+        if (rc != NODUS_V2_SPEND_OK) goto done;
+        if (memcmp(sd, x->digest, 64) != 0) {
+            rc = NODUS_V2_MSIG_ERR_DIGEST;
+            goto done;
+        }
     }
     /* a request that never expires, or one valid longer than any builder
      * makes it, is not signed (F3) */
@@ -798,9 +854,14 @@ int nodus_v2_msig_combine_op(nodus_v2_msig_export_t *x, uint32_t runtime_op,
     }
     rc = nodus_v2_msig_digest(x, core_version, core_hash, pf);
     if (rc != NODUS_V2_SPEND_OK) goto done;
-    if (memcmp(pf->auth_digest[0], x->digest, 64) != 0) {
-        rc = NODUS_V2_MSIG_ERR_DIGEST;
-        goto done;
+    {
+        uint8_t sd[64];
+        rc = v2m_sign_digest0(x->env, x->env_len, pf, sd);
+        if (rc != NODUS_V2_SPEND_OK) goto done;
+        if (memcmp(sd, x->digest, 64) != 0) {
+            rc = NODUS_V2_MSIG_ERR_DIGEST;
+            goto done;
+        }
     }
     for (int i = 0; i < n_sig; i++) {
         rc = nodus_v2_msig_sig_check(x, &leg, digests[i], pks[i], sigs[i]);
@@ -1116,8 +1177,13 @@ int nodus_v2_msig_digests2(const nodus_v2_msig_export2_t *x,
 /* Every exported digest equals the re-derived one of its leg. */
 static int v2m_digests_equal(const nodus_v2_msig_export2_t *x,
                              const dna_env_preflight_t *pf) {
+    /* what is signed (Z-32: descriptor-bound from generation 7), per leg */
+    uint8_t d[DNA_ENV_MAX_LEGS][64];
+    if (nodus_v2_msig_sign_digests(x->env, x->env_len, pf, d) !=
+        NODUS_V2_SPEND_OK)
+        return 0;
     for (uint32_t j = 0; j < x->n_digests; j++)
-        if (memcmp(pf->auth_digest[x->leg_index[j]], x->digest[j], 64) != 0)
+        if (memcmp(d[x->leg_index[j]], x->digest[j], 64) != 0)
             return 0;
     return 1;
 }
@@ -1162,7 +1228,8 @@ int nodus_v2_msig_review2(const nodus_v2_msig_export2_t *x,
     /* the owner operation, read back from its bytes (the decision: the
      * co-signer sees the SYSTEM call decoded and the CORE funding) */
     {
-        const int drc = nodus_v2_stake_decode(x->env, x->env_len, &out->op);
+        const int drc = nodus_v2_stake_decode_ex(x->env, x->env_len,
+                                                 x->chain32, &out->op);
         if (drc == NODUS_V2_SPEND_ERR_HASH || drc == NODUS_V2_SPEND_ERR_ALLOC) {
             rc = drc;
             goto done;

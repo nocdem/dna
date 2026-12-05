@@ -123,6 +123,34 @@
  * height H is committed; -1 (reason printed) when no valid expiry
  * remains (defined with cli_select_runtimes). */
 static int cli_env_expiry(uint64_t tip, uint64_t *expiry_out);
+
+/* HF-10 §12 (R32): the builders' generation-7 first-native-input refusals are
+ * not "insufficient funds" — say what they are. Prints and returns 1 for
+ * those codes, 0 for any other. */
+static int cli_print_fee_coin_error(int brc) {
+    switch (brc) {
+    case NODUS_V2_SPEND_ERR_ONLY_SUB_FEE:
+        fprintf(stderr, "every native coin is worth less than the fee, and "
+                "the chain takes the fee from the first input alone — no "
+                "coin can pay it, so nothing can be sent or consolidated "
+                "until a larger coin arrives — nothing was submitted\n");
+        return 1;
+    case NODUS_V2_SPEND_ERR_SUB_FEE_FIRST:
+        fprintf(stderr, "a coin that can pay the fee exists, but the amount "
+                "needs a coin worth less than the fee that would come "
+                "first; the chain takes the fee from the first input alone, "
+                "so that coin is left for a later transaction — nothing was "
+                "submitted\n");
+        return 1;
+    case NODUS_V2_SPEND_ERR_FEE_COIN:
+        fprintf(stderr, "the first input of the envelope does not cover the "
+                "fee alone (the chain takes the fee from the first input "
+                "only) — nothing was submitted\n");
+        return 1;
+    default:
+        return 0;
+    }
+}
 /* Update-required warning (design docs/plans/2026-10-20-update-required-
  * warning-design.md §1 B): nodus_client_connect + the once-per-process
  * rule-set compatibility check; every nodus_client_t session of this CLI
@@ -3916,28 +3944,9 @@ done:
  * wallet package (c2)); `v2-envelope stake`, `spend`, `token-create` and
  * `spend --msig` call it from there. */
 
-/* The one-key two-pass signature (nodus_v2_env_sign_one_key) against the
- * --keys identity, printing the reason of a refusal as the builders did
- * before the move. @return 0 / -1. */
-static int cli_sign_one_key(const dna_env_in_t *env_in, uint8_t *const *auths,
-                            const dna_env_leg_ctx_t *lctx,
-                            const uint8_t chain32[DNA_CHAIN_ID_LEN],
-                            uint64_t tip, const nodus_identity_t *key,
-                            uint8_t **env_out, size_t *env_len_out,
-                            dna_env_preflight_t *pf) {
-    nodus_v2_spend_err_t e;
-    memset(&e, 0, sizeof(e));
-    int rc = nodus_v2_env_sign_one_key(env_in, auths, lctx, chain32, tip,
-                                       key->pk.bytes, key->sk.bytes, env_out,
-                                       env_len_out, pf, &e);
-    if (rc == NODUS_V2_SPEND_ERR_PREFLIGHT1)
-        fprintf(stderr, "pass-1 preflight failed\n");
-    else if (rc == NODUS_V2_SPEND_ERR_SIGN)
-        fprintf(stderr, "leg %d signature failed\n", e.leg);
-    else if (rc == NODUS_V2_SPEND_ERR_PREFLIGHT2)
-        fprintf(stderr, "pass-2 preflight (self-check) failed\n");
-    return rc == NODUS_V2_SPEND_OK ? 0 : -1;
-}
+/* token-create signs through nodus_v2_env_sign_one_key_checked with its own
+ * pre-sign check (tc_presign_check, HF-10 §12); it prints the reason of a
+ * refusal itself. */
 
 /* The shared builder's randomness source for this CLI: the platform
  * CSPRNG (nodus_random), exactly the source the builders drew output
@@ -5276,6 +5285,19 @@ static int cmd_v2_stake(const char *server_ip, uint16_t server_port,
                                                        "requested"
               : brc == NODUS_V2_SPEND_ERR_EXPIRY     ? "expiry outside the "
                                                        "mempool window"
+              : brc == NODUS_V2_SPEND_ERR_ONLY_SUB_FEE ? "every native coin is "
+                                                       "worth less than the "
+                                                       "fee; the chain takes "
+                                                       "the fee from the "
+                                                       "first input alone"
+              : brc == NODUS_V2_SPEND_ERR_SUB_FEE_FIRST ? "the balance covers "
+                                                       "it only with a coin "
+                                                       "worth less than the "
+                                                       "fee that would be "
+                                                       "the first input"
+              : brc == NODUS_V2_SPEND_ERR_FEE_COIN   ? "the first funding "
+                                                       "input does not cover "
+                                                       "the fee"
               : brc == NODUS_V2_STAKE_ERR_BOND       ? (is_stake2
                                                        ? "the bond is outside "
                                                          "1..INT64_MAX"
@@ -6338,6 +6360,24 @@ static int cmd_v2_spend(const char *server_ip, uint16_t server_port,
                     (unsigned long long)tip, n_other_shard,
                     shard_i, shard_m);
             goto done;
+        case NODUS_V2_SPEND_ERR_ONLY_SUB_FEE:
+            /* HF-10 §12: not "insufficient funds" — the balance may cover it */
+            fprintf(stderr, "spend %ld/%ld: every native coin is worth less "
+                    "than the fee %llu raw, and the chain takes the fee from "
+                    "the first input alone — no coin can pay it, so nothing "
+                    "can be sent or consolidated; %d spendable coin(s) "
+                    "listed — nothing was submitted\n", pe.k + 1, count,
+                    (unsigned long long)pe.fee, n_coins);
+            goto done;
+        case NODUS_V2_SPEND_ERR_SUB_FEE_FIRST:
+            fprintf(stderr, "spend %ld/%ld: a coin that can pay the fee %llu "
+                    "raw exists, but the amount needs a coin worth less "
+                    "than the fee that would come first, and the chain takes "
+                    "the fee from the first input alone — that coin is left "
+                    "for a later transaction; send less, or receive a "
+                    "larger coin first — nothing was submitted\n",
+                    pe.k + 1, count, (unsigned long long)pe.fee);
+            goto done;
         case NODUS_V2_SPEND_ERR_METER:
             fprintf(stderr, "could not size res_max_total_units for a "
                     "%d-in/%d-out spend (the metering plan refused "
@@ -6609,6 +6649,59 @@ static int t6_tc_text_ok(const char *s, size_t n) {
         if (c < 0x20 || c > 0x7e || c == ':') return 0;
     }
     return 1;
+}
+
+/* HF-10 §12 (R32): the pre-sign check of token-create, as the shared
+ * builders' read-back does for spend / name / stake / evm — on the DECODED
+ * bytes, before any signature. The TOKEN_CREATE call is token[64] ‖ name_len
+ * ‖ name ‖ sym_len ‖ symbol ‖ decimals ‖ in_count ‖ in_count × nullifier[64]
+ * ‖ …; every input is a native coin of the request, ascending, and the first
+ * one covers the envelope's fee alone (the node's P_fee). */
+typedef struct {
+    const nodus_v2_coin_t *coins;
+    int                    n_coins;
+} tc_presign_t;
+
+static int tc_presign_check(const uint8_t *env, size_t len, void *ctx) {
+    const tc_presign_t *t = (const tc_presign_t *)ctx;
+    dna_env_view_t *v = calloc(1, sizeof(*v));
+    int ok = 0;
+    if (!v) return -1;
+    if (dna_env_decode(env, len, v) == 0 && v->leg_count == 1 &&
+        v->leg[0].runtime_op == DNA_CORERULE_TOKEN_CREATE) {
+        const uint8_t *c = v->buf + v->call_off[0];
+        const size_t cl = v->leg[0].call_len;
+        size_t off = 64;
+        if (cl > off + 1) {
+            off += 1 + (size_t)c[off];                       /* name   */
+            if (cl > off) off += 1 + (size_t)c[off];         /* symbol */
+            off += 1;                                        /* decimals */
+        }
+        if (off < cl) {
+            const int nin = c[off++];
+            if (nin >= 1 && cl >= off + (size_t)nin * 64) {
+                int first_ok = -1;
+                ok = 1;
+                for (int i = 0; i < nin && ok; i++) {
+                    const uint8_t *nul = c + off + (size_t)i * 64;
+                    const nodus_v2_coin_t *k = NULL;
+                    for (int j = 0; j < t->n_coins && !k; j++)
+                        if (memcmp(t->coins[j].nul, nul, 64) == 0)
+                            k = &t->coins[j];
+                    if (!k || k->kind != 0 ||
+                        (i > 0 && memcmp(nul - 64, nul, 64) >= 0))
+                        ok = 0;
+                    else if (first_ok < 0)
+                        first_ok = k->amount >= v->fee_amount;
+                }
+                if (ok && nodus_v2_core_version_is_gen7(
+                              v->leg[0].ruleset_version) && first_ok != 1)
+                    ok = 0;
+            }
+        }
+    }
+    free(v);
+    return ok ? 0 : -1;
 }
 
 static int cmd_v2_token_create(const char *server_ip, uint16_t server_port,
@@ -6944,11 +7037,27 @@ static int cmd_v2_token_create(const char *server_ip, uint16_t server_port,
     for (int pass = 0; ; pass++) {
         memset(&plan, 0, sizeof(plan));
         for (int i = 0; i < n_coins; i++) coins[i].used = 0;
-        int prc = nodus_v2_spend_pick(coins, n_coins, 0, fee, &plan,
-                                &plan.native_in);
+        /* HF-10 §12 (R32): from generation 7 the first native input must
+         * cover the fee alone (P_fee) */
+        int prc = nodus_v2_spend_pick_native_fee(
+            coins, n_coins, fee, fee,
+            nodus_v2_core_version_is_gen7(core_rt->ruleset_version), &plan,
+            &plan.native_in);
         if (prc == 0 && plan.n_in > (int)T6_TC_MAX_IN) prc = -2;
         if (prc != 0) {
-            if (prc == -2)
+            if (prc == NODUS_V2_PICK_ONLY_SUB_FEE)
+                fprintf(stderr, "every native coin is worth less than the "
+                        "fee %llu raw, and the chain takes the fee from the "
+                        "first input alone — no coin can pay it; %d "
+                        "spendable native coin(s) listed — nothing was "
+                        "submitted\n", (unsigned long long)fee, n_coins);
+            else if (prc == NODUS_V2_PICK_SUB_FEE_FIRST)
+                fprintf(stderr, "a coin that can pay the fee %llu raw "
+                        "exists, but the fee needs a coin worth less than "
+                        "the fee that would come first; that coin is left "
+                        "for a later transaction — nothing was submitted\n",
+                        (unsigned long long)fee);
+            else if (prc == -2)
                 fprintf(stderr, "the fee %llu raw needs more than %u native "
                         "inputs (the chain's RTN_TC_MAX_IN; selection is "
                         "largest first, so no smaller set covers it) — "
@@ -7003,11 +7112,13 @@ static int cmd_v2_token_create(const char *server_ip, uint16_t server_port,
                 goto done;
             }
             nodus_v2_xfer_out_put(call + off, o_owner[o], o_amt[o], o_tok[o], seed);
-            /* the output id the chain derives (rtn_out_ids :1467-1476) */
-            uint8_t pre[160];
-            memcpy(pre, call + off, 128);
-            memcpy(pre + 128, seed, 32);
-            if (qgp_sha3_512(pre, sizeof(pre), out_id[o]) != 0) goto done;
+            /* the output id the chain derives (rtn_out_ids); from
+             * generation 7 it mixes the chain id in (HF-10 Z-22) */
+            if (nodus_v2_out_id(call + off, seed,
+                                nodus_v2_out_id_chain(
+                                    core_rt->ruleset_version, chain32),
+                                out_id[o]) != NODUS_V2_SPEND_OK)
+                goto done;
             off += NODUS_V2_SPEND_OUT_LEN;
         }
         /* two random seeds colliding into one output id is a
@@ -7080,9 +7191,28 @@ static int cmd_v2_token_create(const char *server_ip, uint16_t server_port,
 
     uint8_t *auths[1] = { auth };
     size_t env_len = 0;
-    if (cli_sign_one_key(&env_in, auths, &lctx, chain32, tip, &keys[0],
-                            &env_bytes, &env_len, pf) != 0)
-        goto done;
+    {
+        /* the pre-sign check on the decoded bytes (HF-10 §12), then the
+         * same two-pass signature cli_sign_one_key runs */
+        tc_presign_t pctx = { coins, n_coins };
+        nodus_v2_spend_err_t se;
+        memset(&se, 0, sizeof(se));
+        int src = nodus_v2_env_sign_one_key_checked(
+            &env_in, auths, &lctx, chain32, tip, keys[0].pk.bytes,
+            keys[0].sk.bytes, &env_bytes, &env_len, pf, &se,
+            tc_presign_check, &pctx);
+        if (src == NODUS_V2_SPEND_ERR_PRESIGN_CHECK)
+            fprintf(stderr, "the built token-create does not read back as "
+                    "planned (inputs, order or the fee coin) — nothing was "
+                    "signed\n");
+        else if (src == NODUS_V2_SPEND_ERR_PREFLIGHT1)
+            fprintf(stderr, "pass-1 preflight failed\n");
+        else if (src == NODUS_V2_SPEND_ERR_SIGN)
+            fprintf(stderr, "leg %d signature failed\n", se.leg);
+        else if (src == NODUS_V2_SPEND_ERR_PREFLIGHT2)
+            fprintf(stderr, "pass-2 preflight (self-check) failed\n");
+        if (src != NODUS_V2_SPEND_OK) goto done;
+    }
 
     printf("v2-envelope token-create: %zu bytes, inputs=%d native_in=%llu "
            "fee=%llu native_change=%llu supply=%llu decimals=%lu "
@@ -9027,6 +9157,7 @@ static int cmd_name_register(const char *server_ip, uint16_t server_port,
     nodus_v2_name_err_t ne;
     int brc = nodus_v2_name_build(&req, &built, &ne);
     if (brc != NODUS_V2_SPEND_OK) {
+        if (cli_print_fee_coin_error(brc)) goto done;
         switch (brc) {
         case NODUS_V2_SPEND_ERR_INSUFFICIENT:
         case NODUS_V2_SPEND_ERR_MAX_INPUTS:
@@ -9600,7 +9731,9 @@ static int cmd_v2_spend_msig(const char *server_ip, uint16_t server_port,
     nodus_v2_spend_err_t berr;
     int brc = nodus_v2_msig_build(&breq, &built, &berr);
     if (brc != NODUS_V2_SPEND_OK) {
-        if (brc == NODUS_V2_SPEND_ERR_INSUFFICIENT)
+        if (cli_print_fee_coin_error(brc))
+            ;                          /* HF-10 §12: said above */
+        else if (brc == NODUS_V2_SPEND_ERR_INSUFFICIENT)
             fprintf(stderr, "the inputs (%llu) do not cover amount %llu + "
                     "fee %llu\n", (unsigned long long)sum_in,
                     (unsigned long long)amount, (unsigned long long)berr.fee);
@@ -9947,6 +10080,7 @@ static int cmd_name_register_msig(const char *server_ip, uint16_t server_port,
     nodus_v2_name_err_t ne;
     const int brc = nodus_v2_name_msig_build(&req, &built, &ne);
     if (brc != NODUS_V2_SPEND_OK) {
+        if (cli_print_fee_coin_error(brc)) goto done;
         switch (brc) {
         case NODUS_V2_SPEND_ERR_INSUFFICIENT:
         case NODUS_V2_SPEND_ERR_INPUT_SUM:
@@ -10995,10 +11129,17 @@ static int cmd_msig_combine(const char *server_ip, uint16_t server_port,
                 "%d signature file(s) given\n", (unsigned)x.signers, n_sig);
         goto done;
     }
-    if (msig_digest(&x, pf) != 0 ||
-        memcmp(pf->auth_digest[0], x.digest, 64) != 0) {
-        fprintf(stderr, "the export's digest does not re-derive\n");
-        goto done;
+    {
+        /* what the signers signed: the leg digest, or from generation 7 the
+         * descriptor-bound digest (HF-10 Z-32) */
+        uint8_t sd[DNA_ENV_MAX_LEGS][64];
+        if (msig_digest(&x, pf) != 0 ||
+            nodus_v2_msig_sign_digests(x.env, x.env_len, pf, sd) !=
+                NODUS_V2_SPEND_OK ||
+            memcmp(sd[0], x.digest, 64) != 0) {
+            fprintf(stderr, "the export's digest does not re-derive\n");
+            goto done;
+        }
     }
     for (int i = 0; i < n_sig; i++) {
         uint8_t *raw = NULL;
@@ -11044,7 +11185,10 @@ static int cmd_msig_combine(const char *server_ip, uint16_t server_port,
         memset(&ctx, 0, sizeof(ctx));
         ctx.chain_id = x.chain32;
         ctx.global_height = x.tip + 1;
-        ctx.leg_auth_digest = x.digest;
+        /* the node's hook takes the RAW leg digest and, from generation 7,
+         * binds the descriptors itself (HF-10 Z-32) — never x.digest, which
+         * is already the bound value there */
+        ctx.leg_auth_digest = pf->auth_digest[0];
         if (!core_rt || dna_env_decode(x.env, x.env_len, vp) != 0 ||
             nodus_rt_auth_dsa87_v1(core_rt, vp, 0, &ctx, &av) != 0 ||
             av.n_msig != 1 || !av.msig_satisfied[0]) {
@@ -11775,6 +11919,7 @@ static int evm_tx_run(const char *server_ip, uint16_t server_port,
     nodus_v2_evm_err_t ee;
     int brc = nodus_v2_evm_build(&req, &built, &ee);
     if (brc != NODUS_V2_SPEND_OK) {
+        if (cli_print_fee_coin_error(brc)) goto done;
         switch (brc) {
         case NODUS_V2_SPEND_ERR_INSUFFICIENT:
         case NODUS_V2_SPEND_ERR_MAX_INPUTS:

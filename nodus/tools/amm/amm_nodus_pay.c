@@ -258,6 +258,15 @@ static int plan_fixed(pctx_t *b, uint64_t gross, const nodus_v2_coin_t *coins,
             snprintf(msg, cap, "the payout would need more than 15 coins; the operator must consolidate");
             return AMM_NP_FUNDS;
         }
+        /* HF-10 §12: the chain takes the fee from the first input alone */
+        if (prc == NODUS_V2_SPEND_ERR_ONLY_SUB_FEE) {
+            snprintf(msg, cap, "every coin of the bot is worth less than the fee; the operator must fund it with a larger coin");
+            return AMM_NP_FUNDS;
+        }
+        if (prc == NODUS_V2_SPEND_ERR_SUB_FEE_FIRST) {
+            snprintf(msg, cap, "a coin that can pay the fee exists, but the payout needs a coin worth less than the fee that would come first; that coin is left for a later transaction, the operator must fund the bot with a larger coin");
+            return AMM_NP_FUNDS;
+        }
         if (prc == NODUS_V2_SPEND_ERR_FEE_BELOW_GAS) {
             if (pe.required <= fee) {        /* the SDK reports what it needs */
                 snprintf(msg, cap, "the planner refused the fee without a higher fee needed");

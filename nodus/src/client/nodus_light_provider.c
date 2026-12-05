@@ -20,6 +20,7 @@
 #include "client/nodus_light_provider.h"
 
 #include "dnac/cmt_light_block.h"
+#include "protocol/nodus_cbor.h"
 #include "crypto/utils/qgp_log.h"
 
 #include <stdlib.h>
@@ -140,8 +141,91 @@ static int lp_light_block(void *ctx, int64_t height,
     return CMT_OK;
 }
 
-/* provider.go:27-28 — ReportEvidence: LOCAL RECORD ONLY (Kurultay #25
- * item 2). Nothing is sent. */
+/* The reply of dnac_light_evidence: ONE map holding "st" (a uint). Strict:
+ * a map, "st" present exactly once and a uint, nothing refused to walk. */
+bool nodus_light_provider_evidence_reply_ok(const uint8_t *r, size_t rl,
+                                            uint64_t *st)
+{
+    cbor_decoder_t dec;
+    cbor_item_t    m;
+    bool           have = false;
+
+    cbor_decoder_init(&dec, r, rl);
+    m = cbor_decode_next(&dec);
+    if (m.type != CBOR_ITEM_MAP || m.count > 16u) {
+        return false;
+    }
+    for (size_t i = 0; i < m.count; i++) {
+        cbor_item_t k = cbor_decode_next(&dec);
+        if (k.type != CBOR_ITEM_TSTR) {
+            return false;
+        }
+        if (k.tstr.len == 2u && memcmp(k.tstr.ptr, "st", 2) == 0) {
+            cbor_item_t v = cbor_decode_next(&dec);
+            if (v.type != CBOR_ITEM_UINT || have) {
+                return false;
+            }
+            *st = v.uint_val;
+            have = true;
+        } else {
+            cbor_decode_skip(&dec);
+        }
+    }
+    return have && !dec.error;
+}
+
+/* HF-10 §5.4 — send one light-client-attack evidence over THIS provider's
+ * pinned session. Best effort: nothing here is returned to the caller. */
+static void lp_send_evidence(nodus_light_provider_t *p, const uint8_t *body,
+                             size_t body_len)
+{
+    uint8_t *args = NULL;
+    uint8_t *reply = NULL;
+    size_t   reply_len = 0, args_len;
+    uint64_t st = 0;
+    int      rc;
+    cbor_encoder_t enc;
+
+    if (!nodus_light_provider_config_pinned(&p->client->config)) {
+        QGP_LOG_ERROR(LOG_TAG, "evidence: the client is not pinned — not sent");
+        return;
+    }
+    args = malloc(body_len + 16u);                 /* "ev" key + bstr head */
+    if (args == NULL) {
+        QGP_LOG_WARN(LOG_TAG, "evidence: out of memory — not sent");
+        return;
+    }
+    cbor_encoder_init(&enc, args, body_len + 16u);
+    cbor_encode_cstr(&enc, "ev");
+    cbor_encode_bstr(&enc, body, body_len);
+    args_len = cbor_encoder_len(&enc);
+    if (args_len == 0u) {
+        QGP_LOG_WARN(LOG_TAG, "evidence: request does not encode — not sent");
+        free(args);
+        return;
+    }
+    p->evidence_sent++;
+    rc = nodus_client_dnac_query_raw(p->client, "dnac_light_evidence", args,
+                                     args_len, 1u, &reply, &reply_len);
+    free(args);
+    if (rc != 0) {
+        QGP_LOG_WARN(LOG_TAG, "evidence not delivered (rc=%d)", rc);
+        return;
+    }
+    if (!nodus_light_provider_evidence_reply_ok(reply, reply_len, &st)) {
+        QGP_LOG_WARN(LOG_TAG, "evidence: the node's reply is malformed");
+        free(reply);
+        return;
+    }
+    free(reply);
+    p->evidence_acked++;
+    QGP_LOG_INFO(LOG_TAG, "evidence delivered (node answered st=%llu)",
+                 (unsigned long long)st);
+}
+
+/* provider.go:27-28 — ReportEvidence: the LOCAL RECORD (Kurultay #25 item 2,
+ * unchanged), then — HF-10 §5.4 — a best-effort send of a light-client-
+ * attack evidence over the pinned session. A failed send changes nothing. */
 static int lp_report_evidence(void *ctx, const cmt_pb_evidence_t *ev)
 {
     nodus_light_provider_t *p = (nodus_light_provider_t *)ctx;
@@ -151,9 +235,17 @@ static int lp_report_evidence(void *ctx, const cmt_pb_evidence_t *ev)
     }
     p->evidence_recorded++;
     QGP_LOG_WARN(LOG_TAG, "evidence reported (local record #%llu, "
-                 "duplicate-vote=%d) — not sent",
+                 "duplicate-vote=%d, light-client-attack=%d)",
                  (unsigned long long)p->evidence_recorded,
-                 ev->has_duplicate_vote_evidence ? 1 : 0);
+                 ev->has_duplicate_vote_evidence ? 1 : 0,
+                 ev->has_light_client_attack_evidence ? 1 : 0);
+    if (ev->has_light_client_attack_evidence && p->client != NULL &&
+        ev->light_client_attack_evidence.data != NULL &&
+        ev->light_client_attack_evidence.len > 0u &&
+        nodus_client_is_ready(p->client)) {
+        lp_send_evidence(p, ev->light_client_attack_evidence.data,
+                         ev->light_client_attack_evidence.len);
+    }
     return CMT_OK;
 }
 

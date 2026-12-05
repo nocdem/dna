@@ -99,9 +99,35 @@ typedef enum {
     NODUS_V2_SPEND_ERR_DECODE       = -21, /* read-back refused the bytes   */
     NODUS_V2_SPEND_ERR_PINS         = -22, /* pins policy != pinned digest  */
     NODUS_V2_SPEND_ERR_DUP_OUTPUT   = -23, /* two outputs derived one id    */
-    NODUS_V2_SPEND_ERR_PRESIGN_CHECK = -24 /* the pre-sign check refused the
+    NODUS_V2_SPEND_ERR_PRESIGN_CHECK = -24, /* the pre-sign check refused the
                                             * unsigned bytes — NOTHING was
                                             * signed                        */
+    /* HF-10 §12 (R32), generation 7 and later only: the first-native-input
+     * rule (P_fee) — the first native input in ascending nullifier order must
+     * cover the fee alone. Both refusals are NOT "insufficient balance": the
+     * balance may well cover the amount. */
+    NODUS_V2_SPEND_ERR_ONLY_SUB_FEE  = -25, /* every native coin is worth less
+                                            * than the fee: nothing can pay
+                                            * it, send nor consolidate      */
+    NODUS_V2_SPEND_ERR_SUB_FEE_FIRST = -26, /* the balance covers the need, but
+                                            * only with a coin worth less than
+                                            * the fee that would sort before
+                                            * every coin that can pay it     */
+    NODUS_V2_SPEND_ERR_FEE_COIN      = -27  /* the envelope's first native input
+                                            * does not cover its fee (P_fee).
+                                            * Returned as such by the vault
+                                            * builders (nodus_v2_msig_build,
+                                            * nodus_v2_name_msig_build), whose
+                                            * coins the caller chose. In the
+                                            * spend / name / stake / evm
+                                            * builders the planner makes it
+                                            * unreachable; their read-back
+                                            * (the same predicate on the bytes
+                                            * built) would refuse BEFORE any
+                                            * signature and surface as
+                                            * _ERR_PRESIGN_CHECK (spend, name,
+                                            * stake) or the EVM builder's
+                                            * mismatch code                   */
 } nodus_v2_spend_rc_t;
 
 /** Coin-selection direction for the COVERING pick. Only today's nodus-cli
@@ -181,6 +207,29 @@ int nodus_v2_spend_sort_coins(nodus_v2_coin_t *coins, int n_coins,
 int nodus_v2_spend_pick(const nodus_v2_coin_t *coins, int n_coins,
                         uint8_t kind, uint64_t need,
                         nodus_v2_spend_plan_t *plan, uint64_t *sum_out);
+
+/** nodus_v2_spend_pick's extra return codes of nodus_v2_spend_pick_native_fee
+ *  (generation 7, the first-native-input rule): -5 every native coin is below
+ *  the fee · -6 the coins cover the need but only with a sub-fee coin that
+ *  would sort before every coin that can pay the fee. */
+#define NODUS_V2_PICK_ONLY_SUB_FEE   (-5)
+#define NODUS_V2_PICK_SUB_FEE_FIRST  (-6)
+
+/** nodus_v2_spend_pick for the NATIVE kind under the generation-7 rule
+ *  (plan §12, R32): the first native input in ascending nullifier order of
+ *  the picked set must cover `fee` alone. With `gen7` 0 it IS
+ *  nodus_v2_spend_pick(coins, n_coins, 0, need, plan, sum_out). With `gen7`
+ *  1 the pick is that same pick unless its first native input is a sub-fee
+ *  coin; then the fee-capable coin of the smallest nullifier is forced in
+ *  and exactly the coins that cannot be in any valid set (worth less than
+ *  the fee, sorting before it) are left out of THIS pick. `coins` are
+ *  restored (only `used` is touched temporarily). @return as
+ *  nodus_v2_spend_pick, plus NODUS_V2_PICK_ONLY_SUB_FEE /
+ *  NODUS_V2_PICK_SUB_FEE_FIRST. */
+int nodus_v2_spend_pick_native_fee(nodus_v2_coin_t *coins, int n_coins,
+                                   uint64_t need, uint64_t fee, int gen7,
+                                   nodus_v2_spend_plan_t *plan,
+                                   uint64_t *sum_out);
 
 /** Write ONE 232-byte transfer-section output record: owner (128 lowercase
  *  hex chars), amount u64 BE, token id (NULL = native, all-zero), seed. */
@@ -297,6 +346,73 @@ int nodus_v2_ruleset_from_pins_gen(uint32_t generation,
                                    nodus_v2_ruleset_id_t *out,
                                    dna_meter_policy_t *policy_storage);
 
+/* ── HF-10 generation 7 client semantics (plan docs/plans/approved/
+ *    2026-12-04-hf10.md §8.1 Z-32, §8.2 Z-22, §8.3 P_fee, §12) ──────────
+ * The generation a builder works at is the one its ruleset tuple names: the
+ * CORE ruleset versions of the pinned generations rise strictly with the
+ * generation (nodus_ruleset_pins.h), so "generation >= 7" is "CORE version
+ * >= the generation-7 CORE version". Below generation 7 every function here
+ * reproduces today's bytes and today's selection. */
+
+/** 1 when `core_ruleset_version` is the generation-7 CORE version or later. */
+int nodus_v2_core_version_is_gen7(uint32_t core_ruleset_version);
+
+/** 1 when a leg of `domain_id` (DNA_DOMAIN_SYSTEM / DNA_DOMAIN_CORE) at
+ *  `ruleset_version` is judged by a generation-7 runtime. Any other domain
+ *  is 0. */
+int nodus_v2_leg_is_gen7(uint32_t domain_id, uint32_t ruleset_version);
+
+/** The wire output id of a transfer-section output (Z-22, P-2).
+ *  `chain32` NULL: the pre-generation-7 id SHA3-512(fp_hex ‖ seed), byte for
+ *  byte. `chain32` set: SHA3-512(TAG16 "NDS.OUTID.v1" ‖ chain_id[32] ‖
+ *  fp_hex[128] ‖ seed[32]), the node's nodus_rt_core_wire_out_id.
+ *  @return NODUS_V2_SPEND_OK / _ERR_ARG / _ERR_HASH. */
+int nodus_v2_out_id(const uint8_t fp_hex[128], const uint8_t seed[32],
+                    const uint8_t *chain32, uint8_t out[64]);
+
+/** Z-32 (P-3): SHA3-512(TAG16 "NDS.MSIGAUTH.v1" ‖ leg_auth_digest[64] ‖
+ *  dcount u8 ‖ addr[64] × dcount) — the node's nodus_rt_msig_auth_digest.
+ *  `dcount` 1..7. @return NODUS_V2_SPEND_OK / _ERR_ARG / _ERR_HASH. */
+int nodus_v2_msig_auth_digest(const uint8_t leg_auth_digest[64],
+                              uint8_t dcount, const uint8_t addr[][64],
+                              uint8_t out[64]);
+
+/** What each leg's signers sign, for the envelope `env` whose pass-1
+ *  preflight is `pf`: `out[L]` (room for leg_count entries) is
+ *  pf->auth_digest[L] for every kind-1 / kind-2 leg and for any leg below
+ *  generation 7, and from generation 7 the descriptor-bound digest of
+ *  nodus_v2_msig_auth_digest for a kind-3 leg (descriptors read from the
+ *  leg's own auth blob, generation from the leg's own header). `pf` itself is
+ *  not changed: the node's auth hook wants the RAW leg digest and applies the
+ *  binding itself. @return NODUS_V2_SPEND_OK / _ERR_ARG / _ERR_ALLOC /
+ *  _ERR_DECODE / _ERR_HASH. */
+int nodus_v2_msig_sign_digests(const uint8_t *env, size_t env_len,
+                               const dna_env_preflight_t *pf,
+                               uint8_t (*out)[64]);
+
+/** The id a DECODER derives for an output of a CORE leg at `core_version`:
+ *  nodus_v2_out_id with `chain32` from generation 7, without it below. A
+ *  generation-7 leg with `chain32` NULL is NODUS_V2_SPEND_ERR_ARG — an
+ *  envelope carries no chain id, and a legacy id for a generation-7 coin
+ *  would name a coin that does not exist. */
+int nodus_v2_core_leg_out_id(uint32_t core_version, const uint8_t *chain32,
+                             const uint8_t fp_hex[128], const uint8_t seed[32],
+                             uint8_t out[64]);
+
+/** The chain id a builder at `core_ruleset_version` mixes into output ids:
+ *  `chain32` from generation 7, NULL below. */
+const uint8_t *nodus_v2_out_id_chain(uint32_t core_ruleset_version,
+                                     const uint8_t *chain32);
+
+/** P_fee (Z-04, the node's nodus_rt_core_fee_coin) over a wallet's final
+ *  input set: the FIRST native input in ascending nullifier order, alone,
+ *  covers `fee` (amount >= fee; amount == fee holds). `coins` are the
+ *  chosen inputs in any order; only kind-0 coins are native, a token input
+ *  is skipped exactly as the node skips it. 1 holds / 0 does not (also when
+ *  the set has no native input and fee > 0). fee 0 holds. */
+int nodus_v2_fee_coin_holds(const nodus_v2_coin_t *coins,
+                            const int *idx, int n, uint64_t fee);
+
 /* ── plan ───────────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -366,6 +482,22 @@ typedef struct {
  * output count 2 instead of 1 (the marginal fee is priced on that shape; the
  * native change is the only thing swept into / absorbed; the token side is
  * never swept). Inputs stay <= NODUS_V2_SPEND_MAX_IN in total.
+ * GENERATION 7 (req->rs->core_ruleset_version >= the generation-7 CORE
+ * version; HF-10 plan §12, R32, operator "a" 2026-12-04): every plan's FINAL
+ * input set — after the covering pick, the consolidation, the absorption
+ * and the fee fixed point — has its first native input in ascending
+ * nullifier order cover the final fee (the returned *fee_out) ALONE, the
+ * node's P_fee. The plan is made exactly as before; only when its first
+ * native input is a coin worth less than the fee is it made again with the
+ * fee-capable coin of the smallest nullifier forced in and exactly the coins
+ * that cannot be in any valid set (worth less than the fee and sorting
+ * before it) left out of THIS plan — never a coin for its low value, and a
+ * left-out coin stays in the wallet. The change absorption is skipped when
+ * it would raise the fee past the first input. Refusals that are NOT
+ * "insufficient": NODUS_V2_SPEND_ERR_ONLY_SUB_FEE (no coin can pay the fee)
+ * and NODUS_V2_SPEND_ERR_SUB_FEE_FIRST (the balance covers the need only
+ * with a coin that would sort before every fee-capable coin). Below
+ * generation 7 nothing here changes.
  * With count > 1 neither runs: the input sets must stay disjoint, later
  * spends must not be starved, and the batch shares ONE fee. Under fee_fixed
  * consolidation still runs; a consolidated shape the fixed fee cannot pay
@@ -415,6 +547,17 @@ typedef struct {
  *  @return NODUS_V2_SPEND_OK / _ERR_ARG / _ERR_DECODE / _ERR_HASH. */
 int nodus_v2_spend_decode(const uint8_t *env, size_t env_len,
                           nodus_v2_spend_decoded_t *out);
+
+/** nodus_v2_spend_decode with the chain id: from generation 7 (the leg's own
+ *  ruleset version) the derived out_id[] are the Z-22 ids that mix `chain32`
+ *  in (nodus_v2_out_id); below it they are the pre-generation-7 ids and
+ *  `chain32` is ignored. A generation-7 envelope with `chain32` NULL is
+ *  NODUS_V2_SPEND_ERR_ARG (nodus_v2_core_leg_out_id): an envelope does not
+ *  carry its chain id. nodus_v2_spend_decode (no chain id) is this with
+ *  NULL, so it refuses a generation-7 envelope. */
+int nodus_v2_spend_decode_ex(const uint8_t *env, size_t env_len,
+                             const uint8_t *chain32,
+                             nodus_v2_spend_decoded_t *out);
 
 typedef struct {
     const nodus_v2_ruleset_id_t *rs;

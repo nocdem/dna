@@ -733,6 +733,17 @@ int nsw_name_ok(const char *name) {
     return dnac_name_bytes_ok((const uint8_t *)name, n) ? 1 : 0;
 }
 
+/* HF-10 §12 (R32): the network takes the fee from a transfer's FIRST input
+ * alone (generation 7 and later). The shared builders refuse a wallet whose
+ * coins cannot satisfy that with these two answers — neither is "insufficient
+ * balance", the balance may cover the amount. */
+#define NSW_MSG_ONLY_SUB_FEE \
+    "Every one of your NODUS coins is worth less than the network fee, and the network takes the fee from one coin alone. Nothing can be sent or combined until a larger coin arrives."
+#define NSW_MSG_SUB_FEE_FIRST \
+    "A coin that can pay the network fee exists, but this amount needs a coin worth less than the fee that would have to come first, and the network takes the fee from the first coin alone. That small coin is left for a later transaction. Send less, or receive a larger coin first."
+#define NSW_MSG_FEE_COIN \
+    "The first coin of this transfer does not cover the network fee alone."
+
 static const char *nsw_spend_reason(int rc) {
     switch (rc) {
     case NODUS_V2_SPEND_ERR_INSUFFICIENT:  return "Insufficient NODUS balance.";
@@ -743,6 +754,11 @@ static const char *nsw_spend_reason(int rc) {
     case NODUS_V2_SPEND_ERR_FEE_UNSETTLED: return "The network fee could not be settled.";
     case NODUS_V2_SPEND_ERR_EXPIRY:        return "The current Nodus block height is unknown.";
     case NODUS_V2_SPEND_ERR_RANDOM:        return "Random number generation failed.";
+    /* HF-10 §12 (R32): the network takes the fee from the first input
+     * alone — these are not "insufficient balance" */
+    case NODUS_V2_SPEND_ERR_ONLY_SUB_FEE:  return NSW_MSG_ONLY_SUB_FEE;
+    case NODUS_V2_SPEND_ERR_SUB_FEE_FIRST: return NSW_MSG_SUB_FEE_FIRST;
+    case NODUS_V2_SPEND_ERR_FEE_COIN:      return NSW_MSG_FEE_COIN;
     default:                               return "The transfer could not be built.";
     }
 }
@@ -1114,6 +1130,9 @@ static const char *nsw_stake_reason(int rc, int op) {
     case NODUS_V2_SPEND_ERR_INPUT_SUM:   return "Amount is out of range.";
     case NODUS_V2_SPEND_ERR_GAS_OVERFLOW: return "The network fee is out of range.";
     case NODUS_V2_SPEND_ERR_EXPIRY:      return "The current Nodus block height is unknown.";
+    case NODUS_V2_SPEND_ERR_ONLY_SUB_FEE:  return NSW_MSG_ONLY_SUB_FEE;
+    case NODUS_V2_SPEND_ERR_SUB_FEE_FIRST: return NSW_MSG_SUB_FEE_FIRST;
+    case NODUS_V2_SPEND_ERR_FEE_COIN:      return NSW_MSG_FEE_COIN;
     default:                             return "The staking transaction could not be built.";
     }
 }
@@ -1791,6 +1810,9 @@ static const char *nsw_hf6_reason(int rc, int op) {
     case NODUS_V2_SPEND_ERR_INPUT_SUM:    return "Amount is out of range.";
     case NODUS_V2_SPEND_ERR_GAS_OVERFLOW: return "The network fee is out of range.";
     case NODUS_V2_SPEND_ERR_EXPIRY:       return "The current Nodus block height is unknown.";
+    case NODUS_V2_SPEND_ERR_ONLY_SUB_FEE:  return NSW_MSG_ONLY_SUB_FEE;
+    case NODUS_V2_SPEND_ERR_SUB_FEE_FIRST: return NSW_MSG_SUB_FEE_FIRST;
+    case NODUS_V2_SPEND_ERR_FEE_COIN:      return NSW_MSG_FEE_COIN;
     default:                              return "The transaction could not be built.";
     }
 }
@@ -4535,6 +4557,9 @@ static const char *nsw_name_reason(int rc) {
     case NODUS_V2_SPEND_ERR_RANDOM:       return "Random number generation failed.";
     case NODUS_V2_NAME_ERR_NAME:          return "Not a chain name: 3 to 36 letters a-z and digits.";
     case NODUS_V2_NAME_ERR_PRICE:         return "The Nodus network gave no price for this name.";
+    case NODUS_V2_SPEND_ERR_ONLY_SUB_FEE:  return NSW_MSG_ONLY_SUB_FEE;
+    case NODUS_V2_SPEND_ERR_SUB_FEE_FIRST: return NSW_MSG_SUB_FEE_FIRST;
+    case NODUS_V2_SPEND_ERR_FEE_COIN:      return NSW_MSG_FEE_COIN;
     default:                              return "The name registration could not be built.";
     }
 }
@@ -5621,12 +5646,29 @@ int nsw_msig_build(const char *to_hex, const char *amount_dec) {
         req.signers       = 0;                  /* K = M */
         req.rand          = nsw_rand_csprng;
         rc = nodus_v2_msig_build(&req, &b, &e);
-        if (rc != NODUS_V2_SPEND_ERR_INSUFFICIENT) break;
+        /* HF-10 §12 (R32): from generation 7 the builder leaves out of this
+         * payment the prefix's coins that sort before the first coin able to
+         * pay the fee (never for their low value). A prefix whose remaining
+         * coins are short for the amount is SUB_FEE_FIRST (the balance
+         * covers it only with such a leading coin), one with no coin able to
+         * pay the fee is FEE_COIN; a longer prefix may fix either */
+        if (rc != NODUS_V2_SPEND_ERR_INSUFFICIENT &&
+            rc != NODUS_V2_SPEND_ERR_FEE_COIN &&
+            rc != NODUS_V2_SPEND_ERR_SUB_FEE_FIRST) break;
     }
     if (rc == NODUS_V2_SPEND_ERR_INSUFFICIENT)
         return nsw_end(nsw_fail("This vault does not have enough coins this "
                                 "page can use for that amount plus the "
                                 "network fee. Nothing was built."));
+    if (rc == NODUS_V2_SPEND_ERR_SUB_FEE_FIRST)
+        return nsw_end(nsw_fail("%s Nothing was built.",
+                                NSW_MSG_SUB_FEE_FIRST));
+    if (rc == NODUS_V2_SPEND_ERR_FEE_COIN)
+        return nsw_end(nsw_fail("%s Nothing was built.",
+                                "None of the vault coins this page can use "
+                                "can pay the network fee on its own as the "
+                                "first coin of this payment, which the "
+                                "network requires."));
     if (rc != NODUS_V2_SPEND_OK)
         return nsw_end(nsw_fail("The vault payment could not be built "
                                 "(rc=%d). Nothing was built.", rc));
@@ -6363,6 +6405,15 @@ static int nsw_evm_core(const uint8_t *pk, const uint8_t *sk,
             break;
         case NODUS_V2_SPEND_ERR_FEE_UNSETTLED:
             rc = nsw_fail("The network fee could not be settled.");
+            break;
+        case NODUS_V2_SPEND_ERR_ONLY_SUB_FEE:
+            rc = nsw_fail("%s", NSW_MSG_ONLY_SUB_FEE);
+            break;
+        case NODUS_V2_SPEND_ERR_SUB_FEE_FIRST:
+            rc = nsw_fail("%s", NSW_MSG_SUB_FEE_FIRST);
+            break;
+        case NODUS_V2_SPEND_ERR_FEE_COIN:
+            rc = nsw_fail("%s", NSW_MSG_FEE_COIN);
             break;
         case NODUS_V2_SPEND_ERR_ENCODE:
             rc = nsw_fail("The smart-contract call could not be encoded.");

@@ -436,7 +436,7 @@ int main(void) {
     CHECK(sign(&e, &s, 5000000000ULL, &o) == AMM_NP_OK && o.signed_ == 1, "P2 sign stores an envelope");
     CHECK(e.st.submit_calls == 0, "P2/P3 nothing is submitted by signing");
     CHECK(attempt(&e, &s, &at) == 0 && at.n == 1 && !strcmp(at.state, "signed"), "P2 attempt 1 is stored, signed");
-    CHECK(nodus_v2_spend_decode(at.env, at.env_len, &d) == NODUS_V2_SPEND_OK, "P2 the stored bytes decode");
+    CHECK(nodus_v2_spend_decode_ex(at.env, at.env_len, e.cfg.chain_id, &d) == NODUS_V2_SPEND_OK, "P2 the stored bytes decode");
     CHECK(d.n_recipient_out == 1 && !strcmp(d.out_owner[0], dst) && !memcmp(d.out_token[0], zero64, 64),
           "P2 ONE native recipient output to the swap's destination");
     CHECK(d.out_amount[0] + d.fee == 5000000000ULL && at.gross == 5000000000ULL && at.net == d.out_amount[0] &&
@@ -487,7 +487,7 @@ int main(void) {
     CHECK(mk_refund(&e, &s), "P2 setup: a NODUS -> USDT swap in refund_pending");
     CHECK(sign(&e, &s, 7000000000ULL, &o) == AMM_NP_OK, "P2 the refund is signed");
     attempt(&e, &s, &at);
-    nodus_v2_spend_decode(at.env, at.env_len, &d);
+    nodus_v2_spend_decode_ex(at.env, at.env_len, e.cfg.chain_id, &d);
     CHECK(!strcmp(d.out_owner[0], snd) && !strcmp(at.dest, snd) && d.out_amount[0] + d.fee == 7000000000ULL,
           "P2 the refund goes to the request's SENDER, minus the Nodus fee");
     amm_attempt_free(&at);
@@ -688,7 +688,7 @@ int main(void) {
             e.st.gas = gi ? GAS : 0;
             CHECK(mk_payout(&e, 1, &s) && sign(&e, &s, GR, &o) == AMM_NP_OK, "P8a setup: a payout is signed");
             attempt(&e, &s, &at);
-            nodus_v2_spend_decode(at.env, at.env_len, &d);
+            nodus_v2_spend_decode_ex(at.env, at.env_len, e.cfg.chain_id, &d);
             uint64_t want = d.units * e.st.gas;
             if (want < FLOOR) want = FLOOR;
             CHECK(d.fee == want, gi ? "P8a gas 100000: fee == max(floor, units x gas), units from the envelope"
@@ -711,7 +711,7 @@ int main(void) {
         CHECK(mk_payout(&e, 1, &s) && sign(&e, &s, GR, &o) == AMM_NP_OK,
               "P8a a coin exactly equal to gross funds gross - required fee plus the required fee");
         attempt(&e, &s, &at);
-        nodus_v2_spend_decode(at.env, at.env_len, &d);
+        nodus_v2_spend_decode_ex(at.env, at.env_len, e.cfg.chain_id, &d);
         uint64_t want = d.units * GAS;
         if (want < FLOOR) want = FLOOR;
         CHECK(d.n_in == 1 && d.n_out == 1 && d.fee == want && d.out_amount[0] + d.fee == GR && at.net == d.out_amount[0],
@@ -770,7 +770,7 @@ int main(void) {
         snprintf(lab, sizeof(lab), "P8 gas %llu: refund of fee + 1: signs (net 1)", (unsigned long long)gases[gi]);
         CHECK(sign(&e, &s, F + 1, &o) == AMM_NP_OK, lab);
         attempt(&e, &s, &at);
-        nodus_v2_spend_decode(at.env, at.env_len, &d);
+        nodus_v2_spend_decode_ex(at.env, at.env_len, e.cfg.chain_id, &d);
         CHECK(d.out_amount[0] == 1 && d.fee == F, "P8 the recipient gets 1 raw, the chain gets the fee");
         amm_attempt_free(&at);
         CHECK(mk_refund(&e, &s2), "P8 setup: a second refund");
@@ -806,7 +806,7 @@ int main(void) {
     CHECK(mk_payout(&e, G - F0, &s), "P9 setup: minimum = gross - fee");
     CHECK(sign(&e, &s, G, &o) == AMM_NP_OK, "P9 net == minimum: signs");
     attempt(&e, &s, &at);
-    nodus_v2_spend_decode(at.env, at.env_len, &d);
+    nodus_v2_spend_decode_ex(at.env, at.env_len, e.cfg.chain_id, &d);
     CHECK(d.out_amount[0] == G - F0, "P9 the recipient gets exactly the minimum");
     amm_attempt_free(&at);
     env_close(&e);
@@ -826,7 +826,7 @@ int main(void) {
     mk_payout(&e, 0, &s);
     CHECK(sign(&e, &s, 150000000ULL, &o) == AMM_NP_OK, "P10 a payout needing exactly 15 coins is signed");
     attempt(&e, &s, &at);
-    nodus_v2_spend_decode(at.env, at.env_len, &d);
+    nodus_v2_spend_decode_ex(at.env, at.env_len, e.cfg.chain_id, &d);
     CHECK(at.n_in == 15 && d.n_in == 15 && d.n_out == 1, "P10 15 inputs, no change output");
     amm_attempt_free(&at);
     env_close(&e);

@@ -29,17 +29,18 @@
  *    `context.Canceled` (light/detector.go:134). How a networked provider
  *    waits without blocking the loop is that later package's question.
  *  · `ReportEvidence(ctx, types.Evidence)` (:27-28) KEEPS ITS SLOT. Its
- *    implementation in this project is "local record only" (Kurultay #25
- *    item 2: "Evidence sending is replaced by 'stop + local record'
- *    (K24 D3)"): it records the evidence on this node and sends nothing.
- *    ⚠ The argument type is the port's `types.Evidence` wire counterpart,
- *    `cmt_pb_evidence_t` (cmt_pb.h:380-398). The ONLY evidence the
- *    reference's light client ever reports is LightClientAttackEvidence
- *    (light/detector.go:223-224, `sendEvidence`), and this port has
- *    deliberately not got that type (cmt_evidence.h:18, :80; the decoder
- *    REFUSES branch 2, cmt_pb.h:382-387). So today this slot cannot carry
- *    the one evidence its caller would pass; that gap belongs to the
- *    detector package and is not closed here.
+ *    implementation in this project records the evidence on this node
+ *    (Kurultay #25 item 2: "Evidence sending is replaced by 'stop + local
+ *    record' (K24 D3)") and — since HF-10 (plan §5.4, R25, P-17) — ALSO
+ *    sends a light-client-attack evidence, best effort, over the
+ *    provider's pinned session; a failed send changes no return value.
+ *    The argument type is the port's `types.Evidence` wire counterpart,
+ *    `cmt_pb_evidence_t` (cmt_pb.h). The ONLY evidence the reference's
+ *    light client ever reports is LightClientAttackEvidence
+ *    (light/detector.go:223-224, `sendEvidence`); since HF-10 the wrapper
+ *    carries it as branch 2 (`has_light_client_attack_evidence`, the raw
+ *    body of the reference's message, cmt_evidence.h `cmt_lca_bytes`), and
+ *    the detector (cmt_light_detector.h DD4) passes it here.
  *  · Go's error VALUES become CMT_REJECT plus the optional
  *    `cmt_light_provider_error_t` out-parameter — the pattern of
  *    `cmt_light_error_t` (cmt_light_verifier.h:189-213). Error TEXT is

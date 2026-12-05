@@ -431,8 +431,9 @@ const HF6_GEN = 4;   // nodus_witness_runtime.h NODUS_RT_GEN_STORAGE
 const stakeCase = (op, gen = 1) => op === 'stake'
   ? { validator: '', validatorId: '', amount: STAKE.bond.amount, commission: STAKE.bond.commission, coins: STAKE.bond.coins }
   : { validator: STAKE.validator, validatorId: gen >= HF6_GEN ? STAKE.validatorId : '', amount: STAKE[op === 'delegate' ? 'deleg' : 'undeleg'].amount, commission: '0', coins: STAKE[op === 'delegate' ? 'deleg' : 'undeleg'].coins };
-function nativeStake(op, gen = 1) {
+function nativeStake(op, gen = 1, coins = null) {
   const c = stakeCase(op, gen);
+  if (coins) c.coins = coins;
   const args = ['stake', '--op', op, '--gen', String(gen), '--seed', hex(STAKE.seed), '--chain', STAKE.chain, '--tip', STAKE.tip, '--gas', STAKE.gas,
     '--amount', c.amount, '--commission', c.commission, '--expiry', STAKE.expiry, '--sign-random', hex(STAKE.signRandom)];
   if (c.validator) args.push('--validator', c.validator);
@@ -447,8 +448,9 @@ function nativeStake(op, gen = 1) {
 }
 // nsw_stake_offline_build(gen, op, chain, tip, gas, validator, validatorId, amount, commission, expiry)
 const STAKE_OFFLINE_TYPES = ['number', 'number', 'string', 'string', 'string', 'string', 'string', 'string', 'string', 'string'];
-async function wasmStake(file, { fixedRandom }, op, gen = 1) {
+async function wasmStake(file, { fixedRandom }, op, gen = 1, coins = null) {
   const c = stakeCase(op, gen), { M, num, str } = await loadParity(file, fixedRandom);
+  if (coins) c.coins = coins;
   M.HEAPU8.set(STAKE.seed, num('nsw_seed_buf'));
   if (fixedRandom) {
     M.HEAPU8.set(STAKE.signRandom, num('nsw_test_random_buf'));
@@ -545,6 +547,89 @@ for (const op of ['delegate', 'undelegate']) {
     assert.equal(wasm.envelope.length, native.envelope.length);
   });
 }
+
+// ── generation 7 (HF-10 WP8): the first-native-input rule (plan §12, R32) ──
+// From generation 7 the first input of the funding leg (the smallest
+// nullifier) is the fee coin and must cover the fee alone, so a coin worth
+// less than the fee that would sort BEFORE every coin that can pay it is left
+// out of the transaction (and stays in the wallet). Below generation 7 the
+// pick is unchanged: the same coins at generation 4 take the sub-fee coin
+// first. Fixtures are SYNTHETIC: coin '01…' is worth 5 000 raw (the fee is
+// 1 200 000), 'd4…' and 'e5…' are the ordinary 6 000 000 000 coins. What this
+// proves: TEST wasm == native vector on a generation-7 build, the left-out
+// coin, and the gen-4 control that still takes it. NOT proven here: that a
+// node admits the envelope (nodus/tests/test_hf10_client_fee_coin.c holds
+// the node's own nodus_rt_core_fee_coin over client-built envelopes). Needs
+// the parity builds, like every parity test above; a skip is not a pass.
+const HF10_GEN = 7;   // nodus_witness_runtime.h NODUS_RT_GEN_SLASH
+const SUBFEE_COINS = [['01'.repeat(64), '5000'], ['d4'.repeat(64), '6000000000'], ['e5'.repeat(64), '6000000000']];
+test('staking parity, generation 7 (delegate): the sub-fee coin that sorts first is left out; TEST wasm == native vector', { skip: skipParity }, async () => {
+  const native = nativeStake('delegate', HF10_GEN, SUBFEE_COINS);
+  const wasm = await wasmStake('send-test-node.mjs', { fixedRandom: true }, 'delegate', HF10_GEN, SUBFEE_COINS);
+  assert.deepEqual(wasm, native);
+  assert.equal(native.gen4, '1');
+  assert.equal(native.fee, '1200000');
+  // the covering pick takes d4 + e5; the 5 000-raw coin is NOT an input
+  assert.deepEqual(native.input, [SUBFEE_COINS[1][0], SUBFEE_COINS[2][0]]);
+  const inSum = native.input.reduce((sum, n) => sum + BigInt(SUBFEE_COINS.find(([nul]) => nul === n)[1]), 0n);
+  assert.equal(inSum, BigInt(STAKE.deleg.amount) + BigInt(native.fee) + BigInt(native.change), 'inputs = lock + fee + change');
+});
+test('staking parity, generation 4 control: the same coins still take the sub-fee coin first (selection unchanged below generation 7)', { skip: skipParity }, async () => {
+  const native = nativeStake('delegate', HF6_GEN, SUBFEE_COINS);
+  const wasm = await wasmStake('send-test-node.mjs', { fixedRandom: true }, 'delegate', HF6_GEN, SUBFEE_COINS);
+  assert.deepEqual(wasm, native);
+  assert.deepEqual(native.input, SUBFEE_COINS.map(([nul]) => nul));
+});
+test('staking, generation 7: a wallet whose coins are all below the fee gets the distinct refusal, not "insufficient"', { skip: skipParity }, async () => {
+  const { M, num, str } = await loadParity('send-test-node.mjs', true);
+  M.HEAPU8.set(STAKE.seed, num('nsw_seed_buf'));
+  M.HEAPU8.set(STAKE.signRandom, num('nsw_test_random_buf'));
+  assert.equal(num('nsw_test_random_load', ['number'], [STAKE.signRandom.length]), 0);
+  num('nsw_req_reset');
+  for (const [nullifier, amount] of [['01'.repeat(64), '600000'], ['02'.repeat(64), '600000'], ['03'.repeat(64), '600000']])
+    assert.equal(num('nsw_req_add_coin', ['string', 'string'], [nullifier, amount]), 0, str('nsw_error'));
+  const c = stakeCase('undelegate', HF10_GEN);
+  const rc = num('nsw_stake_offline_build', STAKE_OFFLINE_TYPES,
+    [HF10_GEN, OPS.undelegate, STAKE.chain, STAKE.tip, STAKE.gas, c.validator, c.validatorId, c.amount, c.commission, STAKE.expiry]);
+  assert.notEqual(rc, 0);
+  assert.match(str('nsw_error'), /worth less than the network fee/);
+  assert.doesNotMatch(str('nsw_error'), /Not enough spendable NODUS|Insufficient/);
+});
+
+// Vault payment, generation 7 (C-2 option (a), the verifier's example): fee
+// 1 000 000 (gas 0); vault coins nul20 3 000 000, nul01 999 900, nul60
+// 800 000; pay 2 000 100. nul01 is worth less than the fee and sorts before
+// the first coin that can pay it, so it is left out of THIS payment and the
+// envelope spends nul20 + nul60; at generation 6 all three are spent as
+// today. Synthetic keys and ids; TEST wasm (fixed randomness); what it
+// proves: the shipped C selection rule inside the wallet module. The node's
+// own P_fee over the same selection is test_hf10_client_fee_coin.c (V1).
+test('vault payment, generation 7: the sub-fee coin that sorts first is left out; generation 6 spends all three', { skip: skipParity }, async () => {
+  const { M, num, str } = await loadParity('send-test-node.mjs', true);
+  const CH = '44'.repeat(32), TO2 = '5a'.repeat(64);
+  assert.equal(num('nsw_net_set_chain', ['string'], [CH]), 0, str('nsw_error'));
+  num('nsw_msig_member_reset');
+  for (const seed of ['a1'.repeat(32), 'b2'.repeat(32)])
+    assert.equal(num('nsw_test_msig_member_add_pk', ['string'], [str('nsw_test_msig_seed_pk', ['string'], [seed])]), 0, str('nsw_error'));
+  assert.equal(num('nsw_msig_create', ['number'], [2]), 0, str('nsw_error'));
+  const build = (gen, coins, amount) => {
+    num('nsw_msig_coins_reset');
+    for (const [id, a] of coins) assert.equal(num('nsw_msig_coin_add', ['string', 'string', 'string', 'string'], [id, a, '0', '7']), 0, str('nsw_error'));
+    M.HEAPU8.set(Uint8Array.from({ length: 256 }, (_, i) => i), num('nsw_test_random_buf'));
+    assert.equal(num('nsw_test_random_load', ['number'], [256]), 0);
+    return num('nsw_test_msig_build', ['string', 'string', 'string', 'number', 'string', 'string', 'string'], [CH, '5000', '0', gen, TO2, amount, '5090']);
+  };
+  const COINS = [['20'.repeat(64), '3000000'], ['01'.repeat(64), '999900'], ['60'.repeat(64), '800000']];
+  assert.equal(build(7, COINS, '2000100'), 0, str('nsw_error'));
+  const env7 = str('nsw_msig_prop_env');
+  assert.ok(env7.includes('20'.repeat(64)) && env7.includes('60'.repeat(64)), 'nul20 and nul60 are spent');
+  assert.ok(!env7.includes('01'.repeat(64)), 'nul01 is left out of the payment');
+  assert.equal(build(6, COINS, '2000100'), 0, str('nsw_error'));
+  const env6 = str('nsw_msig_prop_env');
+  assert.ok(['20', '01', '60'].every(b => env6.includes(b.repeat(64))), 'generation 6 spends all three, as today');
+  // no coin can pay the fee: refused, nothing built
+  assert.notEqual(build(7, [['20'.repeat(64), '500000'], ['01'.repeat(64), '400000']], '1000'), 0);
+});
 
 // Generation 3 (the last before HF-6): the legacy layout, unchanged by
 // slice 7b — delegator_pk ‖ validator_pk ‖ amount (5192 bytes), no
