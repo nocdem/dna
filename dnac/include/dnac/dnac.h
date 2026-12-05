@@ -1702,13 +1702,13 @@ static inline bool dnac_cfg_param_read_by_consensus(uint8_t param_id) {
  *  D5 / D6). The values are computed with shared/dnac/tests/
  *  hf9_vote_oracle.py's own layout helpers over the six constants above;
  *  the independent HF-10 oracle (shared/dnac/tests/hf10_vote_oracle.py,
- *  written by another author, HF-10 WP9) cross-checks them.
+ *  written by another author after this change) cross-checks them.
  *  nodus_witness_runtime_selfcheck re-derives D7 through
  *  dna_rolegen_vote_digest from the COMPILED generation-7 pins, owner and
- *  constants on every start of an EVM-enabled build. Its three comparers:
- *  the witness scalar rule (nodus_witness_chain_config.c), the client
- *  mirror (dnac/src/transaction/verify.c) and the generation-7 edge
- *  (nodus_witness_v2_apply.c phase_6b_gen7_edge).
+ *  constants on every start of an EVM-enabled build. Its comparers: the
+ *  witness scalar rule (nodus_witness_chain_config.c) and the generation-7
+ *  edge (nodus_witness_v2_apply.c phase_6b_gen7_edge); the client mirror
+ *  dnac/src/transaction/verify.c must compare the same literal.
  *
  *  TEST-BUILD OVERRIDE ONLY, and only TOGETHER with
  *  DNAC_HF6_FOUNDATION_OWNER (D7 binds the same owner): a build that

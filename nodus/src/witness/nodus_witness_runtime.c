@@ -813,8 +813,9 @@ static const uint8_t SYS_METER_POLICY_DIGEST_GSL[DNA_DOM_HASH_LEN] = {
  * of shared/dnac/tests/hf9_vote_oracle.py (whose controls reproduce the
  * pinned generation-4 / -5 / -6 hashes); the generation-7 values rest on
  * the plan's rule "only ruleset_version bumped" — the oracle labels
- * generation-6 the same way. The independent HF-10 oracle (HF-10 WP9)
- * cross-checks them. Selfcheck re-derives them on every start through the
+ * generation-6 the same way. The independent HF-10 oracle
+ * (shared/dnac/tests/hf10_vote_oracle.py, written by another author after
+ * this change) cross-checks them. Selfcheck re-derives them on every start through the
  * descriptor code, so a build whose tables disagree with them refuses to
  * start. */
 static const uint8_t SYS_RULESET_HASH_GSL[DNA_DOM_HASH_LEN] = {

@@ -5,7 +5,7 @@
  *        generation-7 ruleset hashes it binds — all as hex / integer
  *        LITERALS typed in this file, compared with what the C code
  *        derives. The independent Python oracle (shared/dnac/tests/
- *        hf10_vote_oracle.py, written by another author in HF-10 WP9) is
+ *        hf10_vote_oracle.py, written by another author after this file) is
  *        the cross-check of the literals; this file is the C half.
  *
  * Plan docs/plans/approved/2026-12-04-hf10.md §4.1 (D7 =

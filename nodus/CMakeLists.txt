@@ -4572,7 +4572,8 @@ if(NODUS_EVM_ENABLED)
     register_witness_test(test_hf10_activation)
     # HF-10 WP7, plan row T-4 (C side): D7 with D6 as control, the
     # generation-7 hashes and the one-source constants, as typed literals.
-    # The independent oracle of the literals is WP9's. No environment.
+    # The independent oracle of the literals is written by another author
+    # after WP7 (shared/dnac/tests/hf10_vote_oracle.py). No environment.
     register_witness_test(test_hf10_kat)
 endif()
 

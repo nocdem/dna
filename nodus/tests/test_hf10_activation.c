@@ -75,7 +75,8 @@
  * need the compiled epoch length E > A7 + 3 (A7 = HA + 3 with HA = 14, or
  * 13 at E <= 16: the first boundary must lie after block A7 + 1); at the
  * short-epoch setting (E = 15) they print SKIP and are NOT run — missing
- * coverage, never a pass; the harness scenario of WP9 covers that setting.
+ * coverage, never a pass (plan §15 T-11 / §16 WP9 put the short-epoch
+ * harness run there).
  * Sections A-C run at every epoch length. No environment, no fault
  * injection.
  *
@@ -89,12 +90,10 @@
  *    (the hex literals and the independent oracle are test_hf10_kat.c /
  *    WP9).
  *  - The single-use rule of param 26 (plan §4.1 "single use") is NOT
- *    tested: the fact it reads (nodus_cc_state_facts_t.ruleset_gen_slash_
- *    voted, nodus/include/nodus/nodus_chain_config.h) lies outside WP7's
+ *    tested: the fact it reads (a member of nodus_cc_state_facts_t in
+ *    nodus/include/nodus/nodus_chain_config.h) lies outside WP7's
  *    whitelist and the rule is not implemented yet — listed in the WP7
- *    report. Until it exists a second param-26 row would FAULT every node
- *    at its A'-1 (the registry is already at 7), which section E's
- *    "registry not at 6" case proves is a FAULT, not a verdict.
+ *    report.
  *  - The evidence-parameter update itself (nodus_witness_cmt_app.c,
  *    FinalizeBlock answers has_consensus_param_updates for N, D) is driven
  *    by the engine flag asserted in D(b); the app function is not called
@@ -737,14 +736,31 @@ static int t_edge(void) {
           "still generation 7, gate 1");
     for (int leg = 1; leg <= 13; leg++)
         CHECK(leg_matches(fx.w, leg), "legs equal their recompute at A7");
-    /* a generation-7 write is flushed in its own block: a committed
-     * chain_config row (leg 13) planted between blocks */
+    /* the second gate is live after the edge: a chain_config row planted
+     * between blocks captures ONE two-column leg-13 key in v2_trie_dirty2
+     * (the proof that the 18 new triggers fire), and the row is then
+     * removed again — a raw SYSTEM-leg change with no declared domain
+     * would be refused by phase 8's untouched-domain guard (test_hf9_edge
+     * case f), so the block that follows carries a pending key whose row
+     * is absent: 8-pre deletes the absent key from the trie (no root
+     * change) and flushes it */
     CHECK(cc_row(fx.w, DNAC_CFG_GAS_PRICE_RAW_PER_UNIT, 121, A7 + 100u, 18)
           == 0, "plant a chain_config row");
     CHECK(q1(fx.w->db, "SELECT COUNT(*) FROM v2_trie_dirty2 WHERE leg = 13")
           == 1, "one dirty two-column leg-13 key");
+    {
+        char del[160];
+        snprintf(del, sizeof(del), "DELETE FROM chain_config_history WHERE "
+                 "param_id = 5 AND proposal_nonce = 18 AND "
+                 "effective_block = %llu", (unsigned long long)(A7 + 100u));
+        CHECK(run_sql(fx.w->db, del) == 0 &&
+              q1(fx.w->db, "SELECT COUNT(*) FROM chain_config_history "
+                           "WHERE proposal_nonce = 18") == 0,
+              "remove the planted row again");
+    }
+    fx.w->chain_config_cache_warm = false;
     CHECK(apply_blk(&fx, A7 + 1u, NULL, 0, NULL, 0, NULL) == 0,
-          "block A7+1 flushes it");
+          "block A7+1 flushes the pending key");
     CHECK(q1(fx.w->db, "SELECT COUNT(*) FROM v2_trie_dirty2") == 0 &&
           leg_matches(fx.w, 13), "leg 13 equals its recompute");
     fx_close(&fx);
