@@ -146,7 +146,7 @@ int main(void) {
     CHECK(step(&e) == 1 && state_is(&e, "signed"), "F1 planned -> signed (one step)");
     CHECK(attempt_of(&e, &cl, &at) == 0, "F1 the signed attempt is stored");
     CHECK(e.st.submit_calls == 0, "F1 nothing is submitted by the signing step");
-    CHECK(nodus_v2_spend_decode(at.env, at.env_len, &d) == NODUS_V2_SPEND_OK, "F1 the stored bytes decode");
+    CHECK(nodus_v2_spend_decode_ex(at.env, at.env_len, e.cfg.chain_id, &d) == NODUS_V2_SPEND_OK, "F1 the stored bytes decode");
     char addr1[129];
     make_addr(addr1, 1);
     CHECK(d.n_recipient_out == 2 && !strcmp(d.out_owner[0], addr1) && !strcmp(d.out_owner[1], addr1),
@@ -195,7 +195,7 @@ int main(void) {
     cl = claim_start(&e, 2);
     CHECK(step(&e) == 1 && state_is(&e, "signed"), "F1 START: planned -> signed");
     attempt_of(&e, &cl, &at);
-    nodus_v2_spend_decode(at.env, at.env_len, &d);
+    nodus_v2_spend_decode_ex(at.env, at.env_len, e.cfg.chain_id, &d);
     char addr2[129];
     make_addr(addr2, 2);
     CHECK(d.n_recipient_out == 1 && !strcmp(d.out_owner[0], addr2) && d.out_amount[0] == 1000000000ULL &&
@@ -221,7 +221,7 @@ int main(void) {
     e.st.gas = 0;
     CHECK(step(&e) == 1 && state_is(&e, "signed"), "F2 the claim signs by itself once the fee is within the ceiling");
     attempt_of(&e, &cl, &at);
-    nodus_v2_spend_decode(at.env, at.env_len, &d);
+    nodus_v2_spend_decode_ex(at.env, at.env_len, e.cfg.chain_id, &d);
     CHECK(d.fee <= e.cfg.fee_ceiling, "F2 ... at a fee within the ceiling");
     faucet_attempt_free(&at);
     env_close(&e);
