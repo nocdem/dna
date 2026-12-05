@@ -1,0 +1,182 @@
+
+========================================================================
+L9 validator leaf (plan 7.2 row L9; F-31; body layout from validator.h)
+========================================================================
+  validator_id = 2d81f41199b2c73b33d787b28d74ee65e9567ce13e6b4d172da724ef203767dcab18f3d9c392ca90e8bcad2211b6c86ca9f42baae3f1d46ccfce1faf6142db8f
+  owner_fp = c5bd89ed369d3e8f3dbc3776523769d3841a9f834bb981b62ffc215df9a69d847ed8c472b7414887700de272e6ca5c44ced332e33bcec4232ba845037edec18c
+  consensus_pubkey: 2592 bytes, sha3-512 = cafa5f6912e3384713996fb0445c97820e1bff96c882bc0bf5681bc1c077391668b2d8f9ccb0147db218c77a4e801c4c45f061a8ce64b259e022a65c16609d55
+  pending_consensus_pubkey: 2592 bytes, sha3-512 = c888ed5b8fcbb97c81b1c893e3f125a74966176e21d8f6b748fa0cd9c1e66e65afcff82c8f8c7eeca6802441a0b1c3495768a3a0af86dab874bea3917fa5525b
+  consensus_key_effective_epoch u64 = 0000000000000000
+  self_stake u64 = 0000b5e620f48000
+  total_delegated u64 = 000000746a528800
+  external_delegated u64 = 00000045d964b800
+  commission_bps u16 = 01f4
+  pending_commission_bps u16 = 0000
+  pending_effective_block u64 = 0000000000000000
+  status u8 = 01
+  active_since_block u64 = 00000000000005a0
+  unstake_commit_block u64 = 0000000000000000
+  last_validator_update_block u64 = 0000000000000870
+  consecutive_missed_epochs u64 = 0000000000000000
+L9 body [5389 bytes]
+  2d81f41199b2c73b33d787b28d74ee65e9567ce13e6b4d172da724ef203767dc...(truncated, sha3-512 below)
+  sha3-512(L9 body) = 68f9d79c27d799207bd814fe775c6ee2e39ca5b375d6f5265329e506c1603548a5a004640a2040308db0cb35bc2d3de164f930749260e0aac7cb60f0f02fc7c3
+L9 leaf preimage = TAG_VALIDATOR(0x02) || body [5390 bytes]
+  022d81f41199b2c73b33d787b28d74ee65e9567ce13e6b4d172da724ef203767...(truncated, sha3-512 below)
+  sha3-512(L9 leaf preimage = TAG_VALIDATOR(0x02) || body) = a43ca7548ea53317bf53eb4dc2b1bdb63426dddee1e6289983e88e043c95ff7a2f1306d63279133971ae07d0c9600ef2f180a34b77afe98521c601b75002cbfb
+L9 key (validator_id raw, 64) = 2d81f41199b2c73b33d787b28d74ee65e9567ce13e6b4d172da724ef203767dcab18f3d9c392ca90e8bcad2211b6c86ca9f42baae3f1d46ccfce1faf6142db8f
+L9 inner hash SHA3-512(preimage)          = a43ca7548ea53317bf53eb4dc2b1bdb63426dddee1e6289983e88e043c95ff7a2f1306d63279133971ae07d0c9600ef2f180a34b77afe98521c601b75002cbfb
+L9 VALUE primary (plan) SHA3-512(0x00||inner) = 795e1f06282c4e899ae09f993640a77de29dfe3b1ab097896a410bfe355dfe848342c507004ca9fadd604687dd154958ef8f29041b387b88e1f520b6fb4a1615
+L9 VALUE alternative named by plan (inner)    = a43ca7548ea53317bf53eb4dc2b1bdb63426dddee1e6289983e88e043c95ff7a2f1306d63279133971ae07d0c9600ef2f180a34b77afe98521c601b75002cbfb
+L9 trie path (plan 7.1: SHA3-512(canonical key)) = 026ce635dc4f86c2b5c5c2b7472ef41d302ae2bf8e24be97f6d505bb5f7446be1bc348a6936a257b67ceb91905d45bd2ef642a7baea2fb7fdd650318ac485060
+UNDETERMINED BY PLAN: the numeric value of TAG_VALIDATOR in 7.2 (plan names the symbol only; 0x02 one byte is taken from nodus_types.h:353, F-31 cites the same header)
+UNDETERMINED BY PLAN: which of outer / inner is final for L9 (plan: outer primary, inner is 'alternative'; both printed)
+UNDETERMINED BY PLAN: the validators JOIN v2_validator_roles field mapping beyond 'the 5389-byte v2 body' (owner_fp from roles per F-32); body offsets taken from validator.h
+
+========================================================================
+L10 delegation leaf (plan 7.2 row L10; F-31; body from delegation.h)
+========================================================================
+delegator_hash = f80dbf44629449df0f9bcb20382f9d439df4e441362e817db2b37567958de0f893b199abd0db68dc1ed22cb8ffe4b0927a15b4501a26e8687cbcc35579632eba
+validator_hash = 5a647679b6300d5c1593c35bda6585e4b32f73c638718f801565a0de45735d506e936097aef4da613c640a2f16b8a53a76ac9737a9e2f5378759b0168bacf570
+amount = 150000000000  delegated_at_block = 2100
+L10 body (delegator_fp||validator_id||amount||delegated_at) [144 bytes]
+  f80dbf44629449df0f9bcb20382f9d439df4e441362e817db2b37567958de0f893b199abd0db68dc1ed22cb8ffe4b0927a15b4501a26e8687cbcc35579632eba5a647679b6300d5c1593c35bda6585e4b32f73c638718f801565a0de45735d506e936097aef4da613c640a2f16b8a53a76ac9737a9e2f5378759b0168bacf57000000022ecb25c000000000000000834
+L10 leaf preimage = TAG_DELEGATION(0x03) || body [145 bytes]
+  03f80dbf44629449df0f9bcb20382f9d439df4e441362e817db2b37567958de0f893b199abd0db68dc1ed22cb8ffe4b0927a15b4501a26e8687cbcc35579632eba5a647679b6300d5c1593c35bda6585e4b32f73c638718f801565a0de45735d506e936097aef4da613c640a2f16b8a53a76ac9737a9e2f5378759b0168bacf57000000022ecb25c000000000000000834
+L10 key = delegator_hash||validator_hash (7.2: PK column order) [128 bytes]
+  f80dbf44629449df0f9bcb20382f9d439df4e441362e817db2b37567958de0f893b199abd0db68dc1ed22cb8ffe4b0927a15b4501a26e8687cbcc35579632eba5a647679b6300d5c1593c35bda6585e4b32f73c638718f801565a0de45735d506e936097aef4da613c640a2f16b8a53a76ac9737a9e2f5378759b0168bacf570
+L10 inner = bafac5cc6a54ecea37c8006b283cb5a5d142051eb00cd85975d2b551c84e84a746a863b2e7479ea16502ea2d2ed892ecb7c5c9d1bae9c92ec16cd97dff3a580e
+L10 VALUE (plan) SHA3-512(0x00||inner) = 1f974275113853fe26317110335caa91b6912f70d82c4531e8b0b9d7537e9a8a1df5f83e7c5a3b8c6353ebb4f0f7f79d3aec55f252ab10d72ffbdf8454c4229c
+L10 trie path SHA3-512(key128) = 993eb8bfdc5000b08304b64d7bdf83c1fc2789e74382ad450c2e5b37bf914e27d1caf4f535084808e040d12d2de87a209fcdc70d6da560467c075e83c4cf6323
+UNDETERMINED BY PLAN: whether the validator-first order of F-31 / delegation.h ('order (validator_id, delegator_fp)') or the delegator-first key of 7.2 governs the TRIE KEY; 7.2 says delegator||validator and is used above. The alternative key validator||delegator printed next for comparison only
+L10 alternative key (validator||delegator) path = 18d88dc7db798a5d7ed57866e9a9b35e8640f6a54a3caa0dbe02664d12bea83677d5b2606f1f6a4b0b6a0dfea0088a1ff8c4cb10d93bd26545064643e34ebb17
+UNDETERMINED BY PLAN: numeric TAG_DELEGATION value (0x03 one byte taken from nodus_types.h:354)
+
+========================================================================
+L11 slash record NDS.SLASHREC.v1 (plan 6.2 + header clarification + answers item 8)
+========================================================================
+--- CUT record (status 2, cut_source 1)
+validator_id = cba0beb190040bd2c054e69a54b09cb4370b421d7e389f9c2c56f829eacbb20430fc08ef295ee9ecfcce51666e64bca4fd415460fcb3a9c46b5af8b328a27886
+fields = {'kind': 1, 'infraction_height': 1000, 'evidence_block': 1010, 'cut_boundary': 1440, 'q': 330000000, 'status': 2, 'cut_source': 1, 'cut_amount': 2000000000000}
+fields (kind u8|infr u64|evid u64|cutb u64|q u64|status u8|cut_source u8|cut_amount u64) [43 bytes]
+  0100000000000003e800000000000003f200000000000005a00000000013ab66800201000001d1a94a2000
+variant A preimage = TAG16 || fields [59 bytes]
+  4e44532e534c4153485245432e7631000100000000000003e800000000000003f200000000000005a00000000013ab66800201000001d1a94a2000
+variant A inner = 57020f03710c31486112b434c6084d663898fcb3aea00895149eece7e596caed701764d692e0e3920917ca14f6d2ce19ab81439457f071604c7ce63dc1d98e22
+variant A VALUE SHA3-512(0x00||inner) = 9690fc843578e1014bfc96b16ba788ab13262e7b69bf69c284bd2f184119fc012eb7ecf4276a2252bdb2dedb4cc190fb7dff93d30863add6e362f91f89a0e9f2
+variant B preimage = TAG16 || validator_id || fields [123 bytes]
+  4e44532e534c4153485245432e763100cba0beb190040bd2c054e69a54b09cb4370b421d7e389f9c2c56f829eacbb20430fc08ef295ee9ecfcce51666e64bca4fd415460fcb3a9c46b5af8b328a278860100000000000003e800000000000003f200000000000005a00000000013ab66800201000001d1a94a2000
+variant B inner = 4aba7bbe567d6a642b9fe1018f7d856c828dea20d0ad1760de4b8aee15060883b2d353e8aef58585e33b3d35a1d33ce1bcc97ed23f457ed75673db269f7a040a
+variant B VALUE SHA3-512(0x00||inner) = 84e1a69dbffb9472329c5c07ae35c8cb3ba9642c5f069adb3636f21a79305f215963eec0d01bdc71fd7ce7f09fe945b075d972102597ec9cd4cf914b9fc4ae71
+--- RECORDED record (status 1, cut_source 0 not cut)
+validator_id = cba0beb190040bd2c054e69a54b09cb4370b421d7e389f9c2c56f829eacbb20430fc08ef295ee9ecfcce51666e64bca4fd415460fcb3a9c46b5af8b328a27886
+fields = {'kind': 1, 'infraction_height': 1000, 'evidence_block': 1010, 'cut_boundary': 1440, 'q': 330000000, 'status': 1, 'cut_source': 0, 'cut_amount': 0}
+fields (kind u8|infr u64|evid u64|cutb u64|q u64|status u8|cut_source u8|cut_amount u64) [43 bytes]
+  0100000000000003e800000000000003f200000000000005a00000000013ab668001000000000000000000
+variant A preimage = TAG16 || fields [59 bytes]
+  4e44532e534c4153485245432e7631000100000000000003e800000000000003f200000000000005a00000000013ab668001000000000000000000
+variant A inner = 6365a7af9c93193c7592b94dc724341a84788fda5b0fc5b821131472285c8c532a97876cd85444b0b28425b4b81f9f6b3e5b418d0f1b011cf9ff13e73bd989eb
+variant A VALUE SHA3-512(0x00||inner) = 3d02806f5ac46f1d6196a9076282285be9d7cc613800d5e8ca8212d8e0f4891876c2c17330a7c6c0ba4d6543f35ee56d78c70d3e342b663fc6ecb6ea1d0306bf
+variant B preimage = TAG16 || validator_id || fields [123 bytes]
+  4e44532e534c4153485245432e763100cba0beb190040bd2c054e69a54b09cb4370b421d7e389f9c2c56f829eacbb20430fc08ef295ee9ecfcce51666e64bca4fd415460fcb3a9c46b5af8b328a278860100000000000003e800000000000003f200000000000005a00000000013ab668001000000000000000000
+variant B inner = 9890cb8957a6cf41699de63d0fd89324f7edb773437bc3a0a54c024b455cc6c3216a1aa02e368a12681487dc6c53121769517d6c1d8e902185671a8b3e08ce98
+variant B VALUE SHA3-512(0x00||inner) = 88bf3771e9d4e645b6f925da8ada429ad2a17215afccb74201dfd0ed4499e466fba3af6f1c07272d86de4393c6e5a313bfcfea048a2100ed2d5a0a4ad6161f4f
+L11 key (validator_id raw) = cba0beb190040bd2c054e69a54b09cb4370b421d7e389f9c2c56f829eacbb20430fc08ef295ee9ecfcce51666e64bca4fd415460fcb3a9c46b5af8b328a27886
+L11 trie path SHA3-512(key) = 8d3a44225d00d05c55132448e2ad67cbe9dbea603d7c861aaa9aeebca37881baf9f579771bdcd1511cded38b926403876b387e58b8d93aa250765d564b9bd591
+UNDETERMINED BY PLAN: whether validator_id[64] is part of the NDS.SLASHREC.v1 value preimage (6.2 says 'fields BE' over the column list that starts with validator_id; the answers record item 8 gives widths only for the other eight columns). Variant A omits it, variant B includes it first
+UNDETERMINED BY PLAN: the numeric encoding of status / kind / cut_source beyond the 1-byte width (values 1,2 / 1,2 / 0,1,2 are the plan's column meanings)
+UNDETERMINED BY PLAN: whether the outer SHA3-512(0x00||...) wrapper applies to L11 (6.2 says SHA3-512(0x00 || SHA3-512(TAG16 ...)); applied above as the plan states)
+
+========================================================================
+L12 committed evidence NDS.EVCOMMIT.v1 (plan 7.2 row L12, 5.5)
+========================================================================
+evidence hash (key, 64 raw) = e9a58b39cd0e86784bb509fff5ac75f71c041976861d43ef2068ff0aec4ee6fc762c580d77df8c5d1563b4f00dd4303b6f960cb2c5e8bd7ba4c0dabe1d11a785
+evidence height = 1005 (its OWN height, 5.5)
+L12 preimage = TAG16 || hash || height BE8 [88 bytes]
+  4e44532e4556434f4d4d49542e763100e9a58b39cd0e86784bb509fff5ac75f71c041976861d43ef2068ff0aec4ee6fc762c580d77df8c5d1563b4f00dd4303b6f960cb2c5e8bd7ba4c0dabe1d11a78500000000000003ed
+L12 inner = 3caf32633badaec184c97c0472be6601ed8bf5cef6083002ec03b074fba24e97a113ff80848a00a10a8a94a339008e428bff82a6bb8aebdd71bace31c8472323
+L12 VALUE SHA3-512(0x00||inner) = 9ada386ee1d00ba82a20d7bcf175d7b99a285b0d32baa86d47f3831e3cd6540481e42bf75f32bda805c18f5e81de740091b4bdb3cbbfb67c67183e4a0765b85c
+L12 trie path SHA3-512(hash) = 6e89e6a7e57add3ca309f26b65647b47a012d944d5ea2a29a5e6ce990abee6893761237f97c92bdca0be95ab56de4787420f8be2886a288cbcd94aea9a497cc3
+
+========================================================================
+L13 chain config (plan 7.2 row L13, F-72; record layout from chain_config.c)
+========================================================================
+param_id=26 new_value=1311768467294899695 effective_block=780000 commit_block=779000 proposal_nonce=7
+L13 record (33 B: param_id u8 || new_value || effective_block || commit_block || proposal_nonce, BE8) [33 bytes]
+  1a1234567890abcdef00000000000be6e000000000000be2f80000000000000007
+L13 key = param_id u8 || effective_block BE8 [9 bytes]
+  1a00000000000be6e0
+L13 existing leaf hash SHA3-512(0x00||record33) = fb99119b961dace76d360a443e7c3cbad14dddca1ccd9af842346d8830d1a66938ebc0a901aaed0fa4385b35f7bc91e65a9574348fb55426758e5772a5b58102
+L13 VALUE primary (plan: existing leaf hash)    = fb99119b961dace76d360a443e7c3cbad14dddca1ccd9af842346d8830d1a66938ebc0a901aaed0fa4385b35f7bc91e65a9574348fb55426758e5772a5b58102
+L13 VALUE alternative ('its outer 0x00 form'), read as SHA3-512(0x00||leaf hash) = a8b425589327f000f12cfc77877ce0719fd45fff8f94af22fac7a299a30883b78f7cde32b54ab891939326dc4b3960ec82a576762ffcf75f2c683d82a5e569ab
+L13 trie path SHA3-512(key9) = c70b6f2bdce5880311c7ad5809f68890f4424915573e5620c09591011db47a80bc60f1f08f459d0f7c178bc6beb51c4a0220779da1c9179764ac652065203331
+UNDETERMINED BY PLAN: what 'its outer 0x00 form' means for L13: the existing leaf hash already carries a 0x00 prefix, so the alternative is printed as a double prefix only as one reading
+UNDETERMINED BY PLAN: the empty-table L13 root versus the tagged empty root of today (plan 7.3 'Not established')
+
+========================================================================
+SYS v8 composition (plan 7.3; leg list of SYS v7 from hf9_kat_oracle.py)
+========================================================================
+leg  1 L9 validator             = 2b40c5f79056b248e17471a7843aea3b3040239639bd42183976c816a47c42a389bbd2cad0b07474eaf069507d89f44ac4786bc25991de90cf22d648951f3f6e
+leg  2 L10 delegation           = 3280e75cf7d2c1ec4c2c3476086a90b7db2d800788531226cacd1e6b6bdd0cd95f82946a552a1b739816c5b7d1caadfac6261dc17e4ccd5212c43e0771063c6e
+leg  3 L13 chain_config         = 2f2ab5111e2abdba84ba0b4b844d1d49eebb27b704134ec629b1f2953153281f05737bf6d1675f064cfe781b550b067dd848c15db6d04b2a5d0579368907f487
+leg  4 validator_set            = 502d0936d01182a89308995c4f6cac9d8c26a99350d8d9252295159b1f9fa1f0d9091f7c2c98f90f8291425cfd66d9a50c5e7669591b84158cafc2a913efe5b3
+leg  5 domain_registry          = 598ee102a0f95828871d40c8eb0828008ead54899e5ff7817d2e23abf2d93e3217aaf5319f70a857c1af78fe4f29b4b65764237f34f8a34fc2fc80e76ed7448b
+leg  6 manifest                 = 739cd16aa10c5044479b8c4087f9c044631cf7b316f02c1b5858816fca0067f934c2a6a79763e3422b9bb6587caef17d45f8305617ef7dc55815f5dc9aa0dc67
+leg  7 attendance               = 6fa8ddfe6d0d17f55a354f1b2c36eed443e6eb884460f6cbf788e1ffe24571368bfb5568e522667e74110d7a9254d1d0f57b3e52d4e9392dcb47176500af5c62
+leg  8 treasury                 = f0cd3e723b1db1e5dc48b7bef49b77eae749159bbfcd000009627705da2003ce1d25bbb4f4b327652187e2707a09b5146a86e7104d9817865fcea90309e1eb8b
+leg  9 storage                  = 17c2e7fb2f2a83ab1c6dc116b8026b643b08ba1b009238e3d3e4d2c2a3a3a34e1d733adb55f5286b8087507c5b961e53d04570c993fba3241b85615dbb3e20c7
+leg 10 bcopy                    = a1c9bbb2b395ee4024a58b0726b801cbb7c396e42abbbaeb69cc6a50c4fa8b42a6657fa362ae4b523d8a7f4801852aca815dfc00593bd7cbcb1c9341bcf64f82
+leg 11 vstat                    = a210faf06210094756ae35811a29053444c12618fc7bb7b2198c87cd548d4ff4bcb37624297b4cd985b2c0d4548ed02a867012c60986bd97a5cd2414c60e3946
+leg 12 stmem                    = 4f61e66096314b20b7ad894bfdc87ac03e477dc045d1e6a5e832d0256da09d654f146d780975fcbbe33a90956db6fb1c0cc451dfbf8a16971480e2fd577dfd55
+leg 13 L11 slash record         = 78caec00333988439b585da395c96d869bedc4e66c38588d1e7c7b6c542d54b284e320577f16f85e7eeba939007694c8d179df77f7744acf265ddda9abeb6473
+leg 14 L12 committed evidence   = ce8309fa42e16cdd561912c8e77f4f648a21d9696e9ed344b9c5c5a662b5290ab1fcbae142e354f7e43a31a0c32475e5e6772e3d9af1f0dd79689d4e7b773895
+SYS v8 = SHA3-512(TAG16 'NDS.SYS.v8' || 14 legs x 64 B) = 0931772297b4745a63e69011c317318ae68dcbcd8161bf080a24591c2148756288911641362ed90764e1511bfb6557d92f6c3e594a654b598c12c7c1427a38a3
+control: SYS v7 form over legs 1-12 only (tag NDS.SYS.v7) = dca454b4aa0735af914cd2df86b10837329230b58428221b0f37a46d017a6c1d4697271b49950338866fa524b4855307f09d4d976045aae62f4db19e89cc6f10
+UNDETERMINED BY PLAN: the order of the two appended legs (plan 7.3 'L11 and L12 are appended after SYS v7's last' and P-5 'L11 / L12 appended': L11 then L12 is the listing order only); swapped order printed for comparison:
+SYS v8 with L12 before L11 = d12e43f3eac65d19dae399ab9c222444eb0b970a81a74a82cfad86893d5e3fe7c15b8ac41b0dc3e5eb39b6766e493fa5efec463d51fe6e555f364773fd481e6f
+UNDETERMINED BY PLAN: the final leg count (plan 7.3: 'Exact leg count and positions are part of P-5'; 14 here = 12 + 2 appended; position of the 'storage' leg stays 9 as in v7)
+
+========================================================================
+Z-32 NDS.MSIGAUTH.v1 (plan 8.1 option (a))
+========================================================================
+leg_auth_digest = fb8ca6ed2f3be73fd5fd6a965e5b7038fbbe81293b98c508a0c2283903313b7d017ea8d75116fa61872eb362daf0486064928574f36bbb0a0f413eb13c3c5bd0
+addr[0] = 2cbb00c83cd0eaf4e9d2e345aa8cbf444a4954e1657be640294fccb34bca5588ec5e8c5d91fa27e2a3a58b1e86329ceccb3d4ba806f553bbf9f80ef875fdef6c
+Z-32 preimage dcount=1 [145 bytes]
+  4e44532e4d534947415554482e763100fb8ca6ed2f3be73fd5fd6a965e5b7038...(truncated, sha3-512 below)
+  sha3-512(Z-32 preimage dcount=1) = dda752970894e056dc05a304bb6a1b9519f9c9cb89dace0618357d6f02cc82dc4e30a5ca6c0a55bf6edac27f1a881c2f8e99a375fddd6b4ffa9903ed38d66a3f
+Z-32 msig_digest dcount=1 = dda752970894e056dc05a304bb6a1b9519f9c9cb89dace0618357d6f02cc82dc4e30a5ca6c0a55bf6edac27f1a881c2f8e99a375fddd6b4ffa9903ed38d66a3f
+addr[0] = 2cbb00c83cd0eaf4e9d2e345aa8cbf444a4954e1657be640294fccb34bca5588ec5e8c5d91fa27e2a3a58b1e86329ceccb3d4ba806f553bbf9f80ef875fdef6c
+addr[1] = 3eca82d51ba047df347b94f7c7fb12c1fc335858044a8a1e00c06a2b9a58585f2a96a85668941e508bf7d6e19b9c85ad6539af5c727be50a569a5ce3966cf378
+addr[2] = 46429b178ee398be0823df86272f1f1569ee34c67bbc7cfcea181caacb6acec56fa3d400269a6dec313d184fd3b5e11e1b012dd5d6eb3b6dbde08d88d51fda38
+Z-32 preimage dcount=3 [273 bytes]
+  4e44532e4d534947415554482e763100fb8ca6ed2f3be73fd5fd6a965e5b7038...(truncated, sha3-512 below)
+  sha3-512(Z-32 preimage dcount=3) = 94b105a154a33bc546fcd872d0b361c15b82c5df415e6772e2b622edfc6d8c26509841acc70db7aad278866089b45a253a25a699c6a4a2e86b6883e419cb2677
+Z-32 msig_digest dcount=3 = 94b105a154a33bc546fcd872d0b361c15b82c5df415e6772e2b622edfc6d8c26509841acc70db7aad278866089b45a253a25a699c6a4a2e86b6883e419cb2677
+UNDETERMINED BY PLAN: the order relation for 'strictly ascending' addresses (bytewise compare of the 64 raw bytes is used above; plan 8.1 says only 'carried (strictly ascending) order')
+UNDETERMINED BY PLAN: whether addr is the raw 64 bytes or the 128-char hex text (plan: addr[64], raw taken)
+
+========================================================================
+Z-22 output id and settlement tx_hash (plan 8.2)
+========================================================================
+chain_id[32] = ac2e3026de283506a7241b5e7613e96b9bbcefc60bd653f6646c3907335a8459
+fingerprint (64 raw) = 36a2dcbf73c32d031c043d8a0a23d154206937bf0bee6c445448e9700c492b03845e346def281c018d7a71d6801535b8870a1b5326de7a7104156653bcf5b53c
+seed[32] = 71f32dc8163391d942549684c142e1adbf1f944fed89aa7ba03038d1097a3692
+wire output id (fp_hex lowercase hex) = 79ddac9e21710ea9544d0f8c2be95b8e0a3d99a99a2697fd9732b9963a822172b3e0fd58a30421b078468ce266b1605932ef91fdd8a87ed6dc4e541d74e74424
+wire output id (fp_hex uppercase hex) = e51d1f321c8b65494bf1ff0af65d90aa0742911cec3d4c567b2950e50e5cd234d193f32a9d8ed55ff622a3825df88112a06c263250711323b07e647d9b6caba1
+(preimage length 208)
+UNDETERMINED BY PLAN: the letter case of fp_hex[128] in NDS.OUTID.v1 (plan gives 'fp_hex[128]' only); both printed, the first is lowercase
+H = 987654
+settlement tx_hash (H as BE8) = dbdb8d020365a9b40b51b61c4a5c081050b00c6e51cba57d9dbee29f38dc35caf2329a6b5e13ba6ab11c73eda4f402537dee08fd06d728fa93d15107938e8a55
+settlement tx_hash (H as BE4) = e5e5275d89f4e94446f3a360a538d6aeee0054a9b84104569956e9888d808a05e000fe3ead88425f31af2371019590b50ac67b214ff738b76c6040612bbf1cd7
+UNDETERMINED BY PLAN: the width of H in 'NDS.SETTLE.v2' (plan: 'H BE'); BE8 and BE4 printed
+old gen<=6 settlement form for reference: SHA3-512('settlement' || H BE8) = f3eabb05e7d0c5b97fe6dffdc15bf24f7c71590270afb38aa57e95741c61293b4aa8ce037217edc0d4fc26b9e82a27e66f9e47f9d0928d7b8dd889baacbcd3d2
+UNDETERMINED BY PLAN: the byte width of H in the existing settlement form (F-41 says 'settlement' || H, no width) - control only, not a plan byte
+
+========================================================================
+Z-04 refund coin id (plan 8.3)
+========================================================================
+intent_id (64 raw assumed) = c4b82eddf25dfe68191a0b66556838284307024c07c2d74693b9ae5440a166cd097b2b51bc6583e152664ec7fec4cd8bdb6f6fe0ad6a015c622094f6ed421055
+refund id preimage = intent_id || 0x24 || u32be(300) [69 bytes]
+  c4b82eddf25dfe68191a0b66556838284307024c07c2d74693b9ae5440a166cd097b2b51bc6583e152664ec7fec4cd8bdb6f6fe0ad6a015c622094f6ed421055240000012c
+refund coin id = SHA3-512(preimage) = a9e075a068b8ca7d0a1342e1d6f98d8774a28cb00fa20f87a80dbf2bc6eee12237d90b5ac9311cbc396a9a4b8d9c405e49dfe76bcbfe73eea7da8e9482b7a3e1
+UNDETERMINED BY PLAN: the byte width of intent_id (plan 8.3 and F-41 name 'intent_id' only; 64 bytes assumed because it is a SHA3-512 digest, F-35)
