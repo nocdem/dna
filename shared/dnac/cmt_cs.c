@@ -4166,6 +4166,98 @@ static int cs_sign_vote(cmt_cs_t *cs, int32_t msg_type, const uint8_t *hash,
     return rc;                                                   /* :2406 */
 }
 
+#ifdef QGP_FAULT_INJECT
+/**
+ * TEST-ONLY double-sign hook (HF-10 plan T-11), compiled only under
+ * QGP_FAULT_INJECT. Not in the reference.
+ *
+ * `NODUS_FAULT_DOUBLE_SIGN_HEIGHT=<h>` (a positive decimal) selects the
+ * height; the process that carries it is the one equivocating node. The
+ * first time that node signs its own PREVOTE at height h (any round, once
+ * per height) it signs a SECOND prevote at the same height, round, type
+ * and timestamp for a different BlockID — nil if the honest vote names a
+ * block, a fixed non-nil BlockID if the honest vote is nil — with the same
+ * consensus key, through the host's UNPROTECTED signer (the last-sign state
+ * would refuse it, and records nothing of it). Both votes are handed to
+ * the listener's `on_fault_double_sign`, which sends them to the peers; the
+ * injected vote is never queued to this node's own vote set. Every other
+ * path, and every other height, is untouched.
+ *
+ * Returns CMT_OK always: a hook failure is logged and skipped, it never
+ * faults the consensus state machine.
+ */
+static int cs_fault_double_sign(cmt_cs_t *cs, const cmt_vote_t *honest)
+{
+    const char *s;
+    char       *end;
+    long long   want;
+    cmt_vote_t *inj;
+    int         rc;
+
+    s = getenv("NODUS_FAULT_DOUBLE_SIGN_HEIGHT");
+    if (s == NULL || *s == '\0') {
+        return CMT_OK;
+    }
+    errno = 0;
+    end   = NULL;
+    want  = strtoll(s, &end, 10);
+    if (end == s || end == NULL || *end != '\0' || errno != 0 || want <= 0) {
+        return CMT_OK;
+    }
+    if (honest->type != (int32_t)CMT_PB_MSG_TYPE_PREVOTE ||
+        honest->height != (int64_t)want ||
+        cs->fault_ds_done_height == honest->height) {
+        return CMT_OK;
+    }
+    cs->fault_ds_done_height = honest->height;
+    if (cs->host.sign_vote_unprotected == NULL) {
+        QGP_LOG_ERROR(LOG_TAG, "double-sign hook: the host has no unprotected "
+                               "signer; nothing injected at height %lld",
+                      (long long)honest->height);
+        return CMT_OK;
+    }
+    inj = (cmt_vote_t *)calloc(1u, sizeof(*inj));
+    if (inj == NULL) {
+        return CMT_OK;
+    }
+    /* Same address, index, height, round, type and timestamp; only the
+     * BlockID differs, and the signatures are re-made. */
+    memcpy(inj->validator_address, honest->validator_address,
+           sizeof(inj->validator_address));
+    inj->validator_address_len = honest->validator_address_len;
+    inj->validator_index       = honest->validator_index;
+    inj->height                = honest->height;
+    inj->round                 = honest->round;
+    inj->type                  = honest->type;
+    inj->timestamp             = honest->timestamp;
+    if (cmt_block_id_is_zero(&honest->block_id)) {
+        memset(inj->block_id.hash, 0xDD, CMT_TMHASH_SIZE);
+        inj->block_id.hash_len = CMT_TMHASH_SIZE;
+        inj->block_id.part_set_header.total = 1u;
+        memset(inj->block_id.part_set_header.hash, 0xEE, CMT_TMHASH_SIZE);
+        inj->block_id.part_set_header.hash_len = CMT_TMHASH_SIZE;
+    }                         /* else: the zero BlockID of the calloc = nil */
+    rc = cs->host.sign_vote_unprotected(cs->host_ctx, cs->state.chain_id,
+                                        cs->state.chain_id_len, inj);
+    if (rc != CMT_OK || inj->signature_len == 0u) {
+        QGP_LOG_ERROR(LOG_TAG, "double-sign hook: signing the conflicting "
+                               "prevote failed (%d); nothing injected at "
+                               "height %lld", rc, (long long)honest->height);
+        free(inj);
+        return CMT_OK;
+    }
+    QGP_LOG_WARN(LOG_TAG, "FAULT INJECT: double-signing prevote at height "
+                          "%lld round %d (second BlockID %s)",
+                 (long long)honest->height, (int)honest->round,
+                 cmt_block_id_is_zero(&inj->block_id) ? "nil" : "fake");
+    if (cs->listener.on_fault_double_sign != NULL) {
+        cs->listener.on_fault_double_sign(cs->listener_ctx, honest, inj);
+    }
+    free(inj);
+    return CMT_OK;
+}
+#endif /* QGP_FAULT_INJECT */
+
 int cmt_cs_sign_add_vote(cmt_cs_t *cs, int32_t msg_type,
                          const uint8_t *hash, size_t hash_len,
                          const cmt_part_set_header_t *header,
@@ -4248,6 +4340,10 @@ int cmt_cs_sign_add_vote(cmt_cs_t *cs, int32_t msg_type,
         free(mi);
         return CMT_FAULT;
     }
+
+#ifdef QGP_FAULT_INJECT
+    (void)cs_fault_double_sign(cs, vote);
+#endif
 
     /* :2465 — our own vote goes onto the internal queue. It is handled on
      * a LATER step, after the WriteSync at :839; this function never

@@ -2333,6 +2333,46 @@ static int host_sign_vote(void *vctx, const uint8_t *chain_id,
     return cmt_pv_sign_vote_adapter(ctx->pv, chain_id, chain_id_len, v);
 }
 
+#ifdef QGP_FAULT_INJECT
+/* The scratch signer's last-sign-state "save": the scratch copy is thrown
+ * away, nothing is persisted. */
+static int host_fault_discard_lss(void *ctx, const cmt_lss_t *lss)
+{
+    (void)ctx;
+    (void)lss;
+    return CMT_OK;
+}
+
+/* TEST-ONLY (QGP_FAULT_INJECT): sign `v` with this node's key on a SCRATCH
+ * copy of the file signer whose last-sign-state is empty and whose save is
+ * a no-op. The real signer's last-sign-state is neither read nor written,
+ * so the persisted state records only the honest vote and every normal
+ * path (host_sign_vote) keeps its double-sign protection. Used only by the
+ * double-sign hook (cmt_cs.c cs_fault_double_sign). */
+static int host_sign_vote_unprotected(void *vctx, const uint8_t *chain_id,
+                                      size_t chain_id_len, cmt_pb_vote_t *v)
+{
+    nodus_cmt_blockexec_t *ctx = (nodus_cmt_blockexec_t *)vctx;
+    cmt_file_pv_t         *scratch;
+    int                    rc;
+
+    if (!ctx || !ctx->pv) {
+        return CMT_FAULT;
+    }
+    scratch = (cmt_file_pv_t *)calloc(1u, sizeof(*scratch));
+    if (!scratch) {
+        return CMT_FAULT;
+    }
+    *scratch = *ctx->pv;
+    memset(&scratch->last_sign_state, 0, sizeof(scratch->last_sign_state));
+    scratch->save_last_sign_state = host_fault_discard_lss;
+    scratch->save_ctx             = NULL;
+    rc = cmt_pv_sign_vote(scratch, chain_id, chain_id_len, v);
+    free(scratch);
+    return rc;
+}
+#endif /* QGP_FAULT_INJECT */
+
 static int host_sign_proposal(void *vctx, const uint8_t *chain_id,
                               size_t chain_id_len, cmt_proposal_t *p)
 {
@@ -2621,6 +2661,9 @@ int nodus_cmt_host_build(cmt_cs_host_t *out, nodus_cmt_blockexec_t *ctx)
     /* types.PrivValidator */
     out->sign_vote                       = host_sign_vote;
     out->sign_proposal                   = host_sign_proposal;
+#ifdef QGP_FAULT_INJECT
+    out->sign_vote_unprotected           = host_sign_vote_unprotected;
+#endif
     out->get_pub_key                     = host_get_pub_key;
     /* WAL */
     out->wal_write                       = host_wal_write;

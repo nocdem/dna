@@ -2377,6 +2377,17 @@ add_executable(test_cmt_byzantine tests/test_cmt_byzantine.c)
 target_link_libraries(test_cmt_byzantine nodus dsa nodus crypto)
 add_test(NAME test_cmt_byzantine COMMAND test_cmt_byzantine)
 
+# HF-10 plan T-11 — the test-only double-sign hook of cmt_cs.c
+# (cs_fault_double_sign, NODUS_FAULT_DOUBLE_SIGN_HEIGHT). The hook exists
+# only in a -DQGP_FAULT_INJECT=ON build, so the test is registered only
+# there (the file refuses to compile without the macro). Single validator,
+# a few dozen real ML-DSA-87 signatures; `ctest -j` safe, no files, no ports.
+if(QGP_FAULT_INJECT)
+    add_executable(test_cmt_double_sign tests/test_cmt_double_sign.c)
+    target_link_libraries(test_cmt_double_sign nodus dsa nodus crypto)
+    add_test(NAME test_cmt_double_sign COMMAND test_cmt_double_sign)
+endif()
+
 # cometbft @709fd12b → C port, wave R3-A — consensus/reactor_test.go: the
 # ten message ValidateBasic tables, the two Receive-before-InitPeer/AddPeer
 # cases, and the multi-node reactor scenarios over an in-memory switch (real
