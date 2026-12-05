@@ -996,7 +996,12 @@ static int v2ep_graduate(nodus_witness_t *w, uint64_t h, uint32_t gen,
          * HF-6 (generation 4, design §7.2): the destination is the row's
          * owner_fp instead (bond_owner_hex above) — for a genesis seat the
          * migration made that the same Foundation address. */
-        if (v2ep_release_utxo(w, nul, grad_id, NODUS_V2_EPGRAD_OUT_IDX,
+        /* HF-10 WP3: from the SLASH generation a 100 % cut leaves
+         * self_stake 0 — nothing to release, so no zero-amount coin is
+         * created. Below it self_stake cannot be 0 here, so the release
+         * is unchanged. */
+        if (!(gen >= NODUS_RT_GEN_SLASH && v.self_stake == 0) &&
+            v2ep_release_utxo(w, nul, grad_id, NODUS_V2_EPGRAD_OUT_IDX,
                               (const uint8_t *)bond_owner_hex, v.self_stake,
                               h, self_unlock) != 0)
             goto done;

@@ -2529,6 +2529,7 @@ int nodus_cmt_app_finalize_block(void *vctx,
     /* HF-10 WP3 — the request's Misbehavior list, copied for the engine
      * the same way (LOCAL, freed at `done:`, consumed synchronously). */
     nodus_v2_misbehavior_t         *mis_arr             = NULL;
+    nodus_v2_evidence_item_t       *ev_arr              = NULL;
     /* round 2 §A (D-1, G1) — the epoch-boundary ValidatorUpdates diff.
      * `vu_snap_new`/`vu_snap_old` are the two committed snapshots being
      * compared; `vu_scratch` is LOCAL per-request scratch (freed at
@@ -2799,12 +2800,30 @@ int nodus_cmt_app_finalize_block(void *vctx,
         blk->cmt.misbehavior     = mis_arr;
         blk->cmt.misbehavior_len = req->misbehavior_len;
     }
-    /* `blk->cmt.evidence` stays NULL: the host's hand-off carries each
-     * evidence item's hash but not its height (nodus_abci_evidence_hashes_t,
-     * nodus_witness_cmt_host.h), and the committed-evidence row needs the
-     * item's own height. The engine side takes {hash, height} pairs
-     * (nodus_witness_v2_slash_record_block); wiring them here needs the
-     * host to hand over the heights (reported to the orchestrator). */
+    /* The block's evidence items: each hash with the item's OWN height
+     * (DV-14, plan §5.5), copied the same way; the engine writes the
+     * rooted committed-evidence rows from them only at generation >= 7. */
+    _Static_assert(CMT_PB_HASH_MAX == 64, "an evidence hash is 64 bytes");
+    if (req->evidence_hashes.len > 0) {
+        if (!req->evidence_hashes.hash || !req->evidence_hashes.height) {
+            QGP_LOG_ERROR(LOG_TAG, "%s", "FinalizeBlock: evidence items "
+                          "without hashes or heights");
+            rc_out = CMT_FAULT;
+            goto done;
+        }
+        ev_arr = (nodus_v2_evidence_item_t *)
+            calloc(req->evidence_hashes.len, sizeof(*ev_arr));
+        if (!ev_arr) {
+            rc_out = CMT_FAULT;
+            goto done;
+        }
+        for (size_t ei = 0; ei < req->evidence_hashes.len; ei++) {
+            memcpy(ev_arr[ei].hash, req->evidence_hashes.hash[ei], 64);
+            ev_arr[ei].height = req->evidence_hashes.height[ei];
+        }
+        blk->cmt.evidence     = ev_arr;
+        blk->cmt.evidence_len = req->evidence_hashes.len;
+    }
 
     blk->fail_at = ctx->test_fail_at;    /* TEST-ONLY; 0 = no injection */
     blk->fail_env_index    = ctx->test_fail_env_index;
@@ -3135,6 +3154,7 @@ done:
     free(votes_addr_arr);
     free(votes_flag_arr);
     free(mis_arr);
+    free(ev_arr);
     /* round 2 §A — every path above that reaches `done:` has already
      * either freed these explicitly or (on success) NULLed `vu_scratch`
      * after transferring it to `ctx->val_updates`; unconditionally safe

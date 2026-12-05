@@ -870,7 +870,9 @@ static int coin_case(const char *tag, uint64_t hg, uint64_t h_e, uint64_t b,
     if (!bad && run_1d(&fx, x, &r) != 0) bad = 3;
     if (!bad && !(r.n_cut == 1 && r.n_retired == 0 &&
                   r.cut_total == (uint64_t)(amount - want_left))) bad = 4;
-    if (!bad && coin_amount(&fx, nul) != want_left) bad = 5;
+    /* coin_amount answers -1 for an ABSENT row: a 100 % cut deletes it */
+    if (!bad && coin_amount(&fx, nul) != (want_left > 0 ? want_left : -1))
+        bad = 5;
     if (!bad && pool_of(&fx) != pool0 + (amount - want_left)) bad = 6;
     if (!bad && !(rq(&fx, 0, "status") == 2 && rq(&fx, 0, "cut_source") == 2
                   && rq(&fx, 0, "cut_amount") == amount - want_left))

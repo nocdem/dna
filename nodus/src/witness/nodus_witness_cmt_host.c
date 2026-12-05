@@ -279,6 +279,13 @@ int nodus_cmt_evidence_to_abci(nodus_cmt_blockexec_t *ctx,
         if (cmt_evidence_item_hash(e, ctx->evidence_hashes[i]) != CMT_OK) {
             return CMT_REJECT;            /* DV-14: every item has a hash */
         }
+        {
+            int64_t h = 0;
+            if (cmt_evidence_item_height(e, &h) != CMT_OK) {
+                return CMT_REJECT;
+            }
+            ctx->evidence_heights[i] = h;
+        }
         if (e->has_light_client_attack_evidence) {
             /* :225-237 — one Misbehavior per byzantine validator, in the
              * evidence's order (already sorted by voting power and
@@ -341,6 +348,7 @@ int nodus_cmt_evidence_to_abci(nodus_cmt_blockexec_t *ctx,
     *out_len = n;
     hashes->hash = ev->evidence_len ?
         (const uint8_t (*)[CMT_PB_HASH_MAX])ctx->evidence_hashes : NULL;
+    hashes->height = ev->evidence_len ? ctx->evidence_heights : NULL;
     hashes->len  = ev->evidence_len;
     return CMT_OK;
 }
@@ -380,6 +388,7 @@ void nodus_cmt_blockexec_release(nodus_cmt_blockexec_t *ctx)
     free(ctx->ext_votes);
     free(ctx->misbehavior);
     free(ctx->evidence_hashes);
+    free(ctx->evidence_heights);
     free(ctx->reap_txs);
     free(ctx->reap_arena.buf);
     free(ctx->tmp_block);
@@ -542,7 +551,10 @@ int nodus_cmt_blockexec_init(nodus_cmt_blockexec_t *ctx,
     ctx->evidence_hashes = (uint8_t (*)[CMT_PB_HASH_MAX])
         calloc(limits->max_evidence ? limits->max_evidence : 1,
                CMT_PB_HASH_MAX);
-    ctx->reap_txs = (cmt_pb_bytes_t *)
+    ctx->evidence_heights = (int64_t *)
+        calloc(limits->max_evidence ? limits->max_evidence : 1,
+               sizeof(int64_t));
+    ctx->reap_txs =(cmt_pb_bytes_t *)
         calloc(limits->max_txs ? limits->max_txs : 1, sizeof(cmt_pb_bytes_t));
     ctx->reap_arena.buf = (uint8_t *)malloc(limits->tx_arena_cap ? limits->tx_arena_cap : 1);
     ctx->reap_arena.cap = limits->tx_arena_cap;
@@ -568,7 +580,7 @@ int nodus_cmt_blockexec_init(nodus_cmt_blockexec_t *ctx,
     if (!ctx->state_storage || !ctx->valset_scratch || !ctx->block_scratch ||
         !ctx->vals_a || !ctx->vals_b || !ctx->changes || !ctx->votes ||
         !ctx->ext_votes || !ctx->misbehavior || !ctx->evidence_hashes ||
-        !ctx->reap_txs ||
+        !ctx->evidence_heights || !ctx->reap_txs ||
         !ctx->reap_arena.buf || !ctx->tmp_block || !ctx->commit_sigs ||
         !ctx->seen_sigs || !ctx->ext_sigs || !ctx->ext_load_arena.buf ||
         !ctx->tocommit_sigs || !ctx->marshal_scratch ||
