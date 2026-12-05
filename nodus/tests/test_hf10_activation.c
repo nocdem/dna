@@ -948,6 +948,21 @@ static int t_penalty_gate(void) {
     CHECK(q1(fx.w->db, "SELECT COUNT(*) FROM v2_evidence_committed") == 1 &&
           q1(fx.w->db, "SELECT height FROM v2_evidence_committed") == 1,
           "F2: one committed-evidence row at the evidence's own height");
+    {
+        /* the stored key is the carried item's own hash, byte for byte (a
+         * different 64-byte value would still give count 1 and a leg 12 that
+         * equals its recompute from the same rows) */
+        sqlite3_stmt *st = NULL;
+        int same = 0;
+        if (sqlite3_prepare_v2(fx.w->db,
+                "SELECT hash FROM v2_evidence_committed", -1, &st, NULL)
+                == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW &&
+            sqlite3_column_bytes(st, 0) == 64 &&
+            memcmp(sqlite3_column_blob(st, 0), it.hash, 64) == 0)
+            same = 1;
+        sqlite3_finalize(st);
+        CHECK(same, "F2: the committed-evidence key is the item's hash");
+    }
     CHECK(q1(fx.w->db, "SELECT COUNT(*) FROM v2_trie_dirty") == 0 &&
           q1(fx.w->db, "SELECT COUNT(*) FROM v2_trie_dirty2") == 0,
           "F2: flushed in the same block");
