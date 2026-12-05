@@ -12,6 +12,7 @@
 
 #include "witness/nodus_witness_v2_epoch.h"
 #include "witness/nodus_witness_v2_econ.h"   /* O15J Faz 2 — settlement */
+#include "witness/nodus_witness_v2_slash.h"  /* HF-10 WP3: step 1d      */
 #include "witness/nodus_witness_validator.h"
 #include "witness/nodus_witness_vset.h"
 #include "witness/nodus_witness_addr_index.h"  /* node-local release rows */
@@ -995,7 +996,12 @@ static int v2ep_graduate(nodus_witness_t *w, uint64_t h, uint32_t gen,
          * HF-6 (generation 4, design §7.2): the destination is the row's
          * owner_fp instead (bond_owner_hex above) — for a genesis seat the
          * migration made that the same Foundation address. */
-        if (v2ep_release_utxo(w, nul, grad_id, NODUS_V2_EPGRAD_OUT_IDX,
+        /* HF-10 WP3: from the SLASH generation a 100 % cut leaves
+         * self_stake 0 — nothing to release, so no zero-amount coin is
+         * created. Below it self_stake cannot be 0 here, so the release
+         * is unchanged. */
+        if (!(gen >= NODUS_RT_GEN_SLASH && v.self_stake == 0) &&
+            v2ep_release_utxo(w, nul, grad_id, NODUS_V2_EPGRAD_OUT_IDX,
                               (const uint8_t *)bond_owner_hex, v.self_stake,
                               h, self_unlock) != 0)
             goto done;
@@ -2195,11 +2201,13 @@ static void v2ep_keyres_selfcheck(nodus_witness_t *w, uint64_t h) {
 
 /* ── entry point ───────────────────────────────────────────────────── */
 
-int nodus_witness_v2_epoch_boundary_apply(
-        nodus_witness_t *w, uint64_t global_height,
-        const uint8_t chain_id[DNA_CHAIN_ID_LEN],
-        nodus_v2_epoch_fault_fn fault, void *fault_ud,
-        nodus_v2_epoch_result_t *out) {
+/* The transition. `key_gen_arg` NULL = read the committed registry (the
+ * production path); non-NULL = the caller's generation (the _gen entry). */
+static int v2ep_boundary(nodus_witness_t *w, uint64_t global_height,
+                         const uint8_t chain_id[DNA_CHAIN_ID_LEN],
+                         const uint32_t *key_gen_arg,
+                         nodus_v2_epoch_fault_fn fault, void *fault_ud,
+                         nodus_v2_epoch_result_t *out) {
     if (!w || !w->db || !chain_id || !out) return -2;
     memset(out, 0, sizeof(*out));
 
@@ -2216,7 +2224,9 @@ int nodus_witness_v2_epoch_boundary_apply(
      * nodus_witness_v2_key_generation). No step of this boundary moves the
      * registry, so one read is the whole boundary's answer. */
     uint32_t key_gen = 0;
-    if (nodus_witness_v2_key_generation(w, &key_gen) != 0) {
+    if (key_gen_arg) {
+        key_gen = *key_gen_arg;
+    } else if (nodus_witness_v2_key_generation(w, &key_gen) != 0) {
         QGP_LOG_ERROR(LOG_TAG, "boundary %llu: the key generation is "
                       "unreadable", (unsigned long long)global_height);
         return -2;
@@ -2283,6 +2293,30 @@ int nodus_witness_v2_epoch_boundary_apply(
                           (unsigned long long)global_height);
             return -2;
         }
+    }
+
+    /* ── 1d. THE SLASH STEP (HF-10 WP3, plan §6.3) ────────────────────
+     * Between 1c and 2: cuts every record whose cut boundary is this one
+     * (self-stake, or the still-locked bond coin of an offender that
+     * already graduated), takes ACTIVE / ELIGIBLE offenders out of the
+     * counted set (AUTO_RETIRED, active_count − 1 once) and prunes the
+     * committed-evidence set. BEFORE the graduation, so an offender that
+     * graduates at this very boundary releases the REMAINING bond; 1b / 1b'
+     * / 1c above read frozen copies and snapshots, so this boundary's
+     * payments are unchanged (plan §6.3 "Why the slot is safe"); Rule N,
+     * the flips and commit_next below see the post-cut state, so the next
+     * set excludes the offender. Gated on the boundary's one key-generation
+     * read: below NODUS_RT_GEN_SLASH nothing here runs. */
+    if (key_gen >= NODUS_RT_GEN_SLASH) {
+        nodus_v2_slash_result_t sr;
+        if (nodus_witness_v2_slash_boundary(w, global_height, chain_id, &sr)
+            != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "slash step failed at boundary %llu",
+                          (unsigned long long)global_height);
+            return -2;
+        }
+        out->n_slash_cuts = sr.n_cut;
+        out->slash_cut_total = sr.cut_total;
     }
 
     if (v2ep_graduate(w, global_height, key_gen, chain_id, fault, fault_ud,
@@ -2419,6 +2453,29 @@ int nodus_witness_v2_epoch_boundary_apply(
                   (unsigned long long)out->dist_accrued,
                   (unsigned)out->n_payday_utxos);
     return 0;
+}
+
+int nodus_witness_v2_epoch_boundary_apply(
+        nodus_witness_t *w, uint64_t global_height,
+        const uint8_t chain_id[DNA_CHAIN_ID_LEN],
+        nodus_v2_epoch_fault_fn fault, void *fault_ud,
+        nodus_v2_epoch_result_t *out) {
+    return v2ep_boundary(w, global_height, chain_id, NULL, fault, fault_ud,
+                         out);
+}
+
+int nodus_witness_v2_epoch_boundary_apply_gen(
+        nodus_witness_t *w, uint64_t global_height,
+        const uint8_t chain_id[DNA_CHAIN_ID_LEN],
+        uint32_t key_generation,
+        nodus_v2_epoch_fault_fn fault, void *fault_ud,
+        nodus_v2_epoch_result_t *out) {
+    return v2ep_boundary(w, global_height, chain_id, &key_generation, fault,
+                         fault_ud, out);
+}
+
+int nodus_witness_v2_epoch_active_count_dec(nodus_witness_t *w) {
+    return v2ep_active_count_dec(w);
 }
 
 /* ── O12 S3: the snapshot authority resolver ────────────────────────

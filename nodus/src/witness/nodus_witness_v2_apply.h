@@ -258,6 +258,8 @@
 #include "dnac/cmt_params.h"                /* CMT_MAX_BLOCK_SIZE_BYTES  */
 #include "dnac/effect_wire.h"               /* DNA_EFFECT_MAX_KEY_LEN    */
 #include "witness/nodus_witness_runtime.h"  /* nodus_rt_auth_verdict_t   */
+#include "witness/nodus_witness_v2_slash.h" /* HF-10 WP3: the block's
+                                             * misbehavior / evidence    */
 
 #include <stdint.h>
 #include <stddef.h>
@@ -989,6 +991,22 @@ typedef struct {
     const uint8_t (*votes_address)[32];
     const int32_t  *votes_block_id_flag;
     size_t          votes_len;
+
+    /**
+     * HF-10 WP3 (plan §5.3, §5.5) — the block's evidence as the host hands
+     * it to the application, copied by the app (nodus_witness_cmt_app.c).
+     * `misbehavior`: one entry per offender in block order (a
+     * light-client attack yields one per byzantine validator); `evidence`:
+     * one {hash, own height} per evidence item. Both are read ONLY by
+     * phase 6d', and only when the generation of the committed registry at
+     * the START of the block is >= NODUS_RT_GEN_SLASH; below it they are
+     * ignored — a block under generation <= 6 may carry unverified
+     * duplicate-vote items (plan §4.4) and none of it reaches state.
+     * NULL / 0 = none. */
+    const nodus_v2_misbehavior_t   *misbehavior;
+    size_t                          misbehavior_len;
+    const nodus_v2_evidence_item_t *evidence;
+    size_t                          evidence_len;
 } nodus_v2_block_cmt_t;
 
 /* ── WHAT THE BLOCK ROW COUNTS IN THIS LANE (register row R3-C1a-7) ──

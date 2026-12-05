@@ -7098,6 +7098,11 @@ static int t_hf10_branch2_gate(void)
           "(c) one entry per byzantine validator, in order");
     CHECK(cmt_evidence_item_hash(&items[0], want) == CMT_OK &&
           memcmp(hh.hash[0], want, 64) == 0, "(c) the item's hash");
+    /* HF-10 §5.5: the item's OWN height travels beside its hash (the
+     * common height 4 here, not the conflicting height 5), so the app
+     * writes v2_evidence_committed with the evidence height. */
+    CHECK(hh.height != NULL && hh.height[0] == 4,
+          "(c) the item's own height (common height, not conflicting)");
 
     /* (d) a malformed item is refused with the rule set in force. Its leaf
      * is the canonical re-marshal of the decoded item, so an item that does

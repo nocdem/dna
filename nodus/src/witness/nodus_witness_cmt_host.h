@@ -257,6 +257,11 @@ typedef struct {
  *  committed-evidence set. `hash` points into the executor's storage. */
 typedef struct {
     const uint8_t (*hash)[CMT_PB_HASH_MAX];
+    /** HF-10 WP3: `height[i]` is the item's OWN height — Evidence.Height()
+     *  (the vote height; the common height of a light-client attack),
+     *  never the committing block's — the value the rooted committed-
+     *  evidence row carries (plan 5.5). Same length as `hash`. */
+    const int64_t  *height;
     size_t          len;
 } nodus_abci_evidence_hashes_t;
 
@@ -593,7 +598,8 @@ typedef struct {
     nodus_abci_extended_vote_info_t *ext_votes; /* ExtendedCommitInfo     */
     nodus_abci_misbehavior_t  *misbehavior;     /* EvidenceList.ToABCI    */
     uint8_t                  (*evidence_hashes)[CMT_PB_HASH_MAX]; /* DV-14 */
-    cmt_pb_bytes_t            *reap_txs;        /* ReapMaxBytesMaxGas     */
+    int64_t                   *evidence_heights; /* each item's OWN height */
+    cmt_pb_bytes_t            *reap_txs;       /* ReapMaxBytesMaxGas     */
     cmt_pb_arena_t             reap_arena;
     cmt_block_t               *tmp_block;       /* the FIRST MakeBlock    */
     cmt_commit_sig_t          *commit_sigs;     /* bs_load_block_commit   */

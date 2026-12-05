@@ -5983,6 +5983,12 @@ static int v2_apply_block_body(nodus_witness_t *w, nodus_v2_block_t *blk) {
         return -2;
     }
     uint32_t ver = 0;
+    /* HF-10 WP3 (plan §4.2 boundary row): the generation of the committed
+     * registry at the START of this block, read below with the capture
+     * check. Phase 6d' (slash records, committed-evidence rows) judges on
+     * THIS value, never on the post-6c working set: block A-1's edge has
+     * already moved that one to 7, and A-1 must record nothing. */
+    uint32_t block_start_gen = 0;
     {
         /* ── THE COMETBFT LANE'S OWN PRECONDITIONS (D-23 rev 5) ───────
          * S16 ONLY (tokenomics-v3 P1 moved the live rung from S14 to
@@ -6058,6 +6064,7 @@ static int v2_apply_block_body(nodus_witness_t *w, nodus_v2_block_t *blk) {
                        "nothing about the block was judged");
             return -2;
         }
+        block_start_gen = gen;
         if (ver < NODUS_V2_SCHEMA_VERSION_S20 && gen >= NODUS_RT_GEN_TRIE) {
             V2AP_FAULT("cometbft lane: generation %u needs schema %u (the "
                        "trie capture flag and the 24 dirty-capture "
@@ -7354,6 +7361,45 @@ cmt_claim_failed:
         goto fail_fault;
     }
 
+    /* 6d'. HF-10 WP3 (plan §5.3, §5.5, §6.2): the block's misbehavior
+     * becomes v2_slash_record rows (once per validator, cut boundary X
+     * strictly above this block) and each evidence item a
+     * v2_evidence_committed row carrying the evidence's own height. After
+     * the attendance credit and before the boundary below; written before
+     * 8-pre so the L11 / L12 trigger keys are flushed in this same block.
+     * Gated on the generation at the START of the block (block_start_gen):
+     * block A-1 — whose working generation is 7 only after its own edge —
+     * and every earlier block record nothing, whatever their evidence
+     * lists hold (they were judged by a rule set that accepts any
+     * duplicate-vote list unverified, plan §4.4). Offender resolution
+     * reads rooted state only; every failure is a node FAULT. L11 and L12
+     * are SYSTEM legs (SYS v8), so SYSTEM is declared touched exactly when
+     * a row was written. */
+    if (block_start_gen >= NODUS_RT_GEN_SLASH) {
+        uint32_t n_rows = 0;
+        if (nodus_witness_v2_slash_record_block(
+                w, blk->global_height, chain_id,
+                blk->cmt.misbehavior, blk->cmt.misbehavior_len,
+                blk->cmt.evidence, blk->cmt.evidence_len, &n_rows) != 0) {
+            V2AP_FAULT("phase 6d': recording the evidence of height %llu "
+                       "failed on this node",
+                       (unsigned long long)blk->global_height);
+            goto fail_fault;
+        }
+        if (n_rows > 0) {
+            dom_ctx_t *dsys = dom_for(doms, n_dom, DNA_DOMAIN_SYSTEM);
+            if (!dsys) {
+                V2AP_FAULT("phase 6d': evidence rows were written at "
+                           "height %llu but SYSTEM domain %u is absent "
+                           "from the working set",
+                           (unsigned long long)blk->global_height,
+                           (unsigned)DNA_DOMAIN_SYSTEM);
+                goto fail_fault;
+            }
+            dsys->touched = 1;
+        }
+    }
+
     /* 6e. O12 S2 EPOCH BOUNDARY — engine-MANDATORY, not caller-declared.
      * A no-op on every non-boundary height, so it runs unconditionally
      * (including for a ZERO-envelope block: nothing earlier in this
@@ -7423,9 +7469,12 @@ cmt_claim_failed:
              * §5.6 "CORE when storage credit > 0 or an exit UTXO is
              * created"): the storage boundary's accrual credits and exit
              * release UTXOs are CORE legs too. */
+            /* HF-10 WP3: the slash step's cut credits the reward pool and
+             * may delete or reduce a bond coin — CORE legs — so CORE is
+             * touched also when the cut total is positive. */
             if (ep.n_graduates > 0 || ep.dist_accrued > 0 ||
                 ep.n_payday_utxos > 0 || ep.storage_accrued > 0 ||
-                ep.n_storage_releases > 0) {
+                ep.n_storage_releases > 0 || ep.slash_cut_total > 0) {
                 dom_ctx_t *dcore = dom_for(doms, n_dom, DNA_DOMAIN_CORE);
                 if (!dcore) {
                     V2AP_FAULT("phase 6e: the boundary moved CORE state "
