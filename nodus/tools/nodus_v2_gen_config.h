@@ -150,7 +150,13 @@
  *                                        # utxo_set at genesis
  *
  * `config_version` is REQUIRED and must be 5 (general multisig, decision
- * 2026-09-29-general-multisig.md ONAY 2; 4 under W-A/W-C is refused).
+ * 2026-09-29-general-multisig.md ONAY 2; 4 under W-A/W-C is refused) or
+ * 6 (HF-10 vesting lock mechanism: version 5 plus an OPTIONAL
+ * `unlock_block` key, a base-10 integer 0 .. INT64_MAX, default 0, in a
+ * [genesis_output] block ONLY). `unlock_block` under version 5, inside an
+ * [allocation] block (claimable allocations cannot be locked), above
+ * INT64_MAX or malformed is refused. The coin is spendable from height
+ * unlock_block + 1. No schedule value is written by this tool.
  *
  * `unstake_destination_fp` is the destination ADDRESS as 128 lowercase
  * hex characters — a single-key SHA3-512(pubkey) or an M-of-N multisig

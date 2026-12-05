@@ -141,6 +141,7 @@ GENOUT_AMOUNT=( 5000000000000000 15000000000000000 10000000000000000
                 3000000000000000 5000000000000000 )
 N_GENOUTS=5
 VERSION_WANT=5
+VERSION_VESTING=6   # HF-10: adds the optional [genesis_output] unlock_block
 
 is_lhex() {  # $1 = value, $2 = exact length in characters
     [ "${#1}" -eq "$2" ] && [[ "$1" =~ ^[0-9a-f]+$ ]]
@@ -164,7 +165,7 @@ n_val=0; n_alloc=0; n_treas=0; n_go=0
 declare -a V_PK=() V_UPK=() V_FP=() V_STAKE=() V_COMM=()
 declare -a A_SID=() A_DB=() A_AMT=()
 declare -a T_ID=() T_BAL=()
-declare -a G_OWNER=() G_AMT=()
+declare -a G_OWNER=() G_AMT=() G_UNLOCK=()
 lineno=0
 while IFS= read -r raw || [ -n "$raw" ]; do
     lineno=$((lineno + 1))
@@ -209,12 +210,13 @@ while IFS= read -r raw || [ -n "$raw" ]; do
         treas:balance)                   T_BAL[$n_treas]="$val" ;;
         go:owner)                        G_OWNER[$n_go]="$val" ;;
         go:amount)                       G_AMT[$n_go]="$val" ;;
+        go:unlock_block)                 G_UNLOCK[$n_go]="$val" ;;
     esac
 done < "$CONF"
 
 # ── 0. the document version ────────────────────────────────────────────
-[ "$version" = "$VERSION_WANT" ] || \
-    fail "config_version '$version' — this build derives only $VERSION_WANT (the cometbft document with the nine [treasury] pools and the [genesis_output] blocks)"
+[ "$version" = "$VERSION_WANT" ] || [ "$version" = "$VERSION_VESTING" ] || \
+    fail "config_version '$version' — this build derives only $VERSION_WANT or $VERSION_VESTING (the cometbft document with the nine [treasury] pools and the [genesis_output] blocks; 6 adds the optional per-output unlock_block)"
 
 # ── 3a. the two top-level economic numbers ─────────────────────────────
 if ! is_u64ish "$total"; then
@@ -387,6 +389,15 @@ for ((i = 1; i <= n_go; i++)); do
     is_lhex "$ow" 128 || fail "[genesis_output] $i: owner is not 128 lowercase hex characters"
     if [ -n "$FOUND_ADDR" ] && [ "$ow" != "$FOUND_ADDR" ]; then
         fail "[genesis_output] $i: owner is not the Foundation multisig address $FOUND_ADDR"
+    fi
+    # HF-10 vesting lock: only under config_version 6, base-10 (the
+    # builder takes 0 .. INT64_MAX; this check is the conservative 18 digits).
+    if [ -n "${G_UNLOCK[$i]:-}" ]; then
+        if [ "$version" != "$VERSION_VESTING" ]; then
+            fail "[genesis_output] $i: unlock_block needs config_version = $VERSION_VESTING (version '$version' has no field for it)"
+        elif ! is_u64ish "${G_UNLOCK[$i]}"; then
+            fail "[genesis_output] $i: unlock_block '${G_UNLOCK[$i]}' is not a base-10 integer of at most 18 digits"
+        fi
     fi
     if ! is_u64ish "$ga"; then
         fail "[genesis_output] $i: amount '$ga' is not a base-10 integer of at most 18 digits"

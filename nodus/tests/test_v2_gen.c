@@ -1383,7 +1383,9 @@ static int test_fail_closed(void) {
         cfgbox_t c;
         CHECK(cfg_make(&c, 0, 1, 0) == 0, "cfg");
         OK();
-        c.cfg->config_version = NODUS_V2_GEN_CONFIG_VERSION_V5 + 1;
+        /* HF-10 WP6: version 6 (vesting unlock_block) is now a known
+         * version, so the first unknown one is V6 + 1. */
+        c.cfg->config_version = NODUS_V2_GEN_CONFIG_VERSION_V6 + 1;
         CHECK(nodus_witness_v2_gen_config_validate(c.cfg) != 0,
               "an unknown config_version REJECTS");
         /* general multisig (ONAY 2): version 4 — W-A/W-C's document

@@ -3535,6 +3535,14 @@ register_witness_test(test_hf4_params)
 register_witness_test(test_hf4_switch)
 register_witness_test(test_hf4_genesis)
 
+# HF-10 WP6, plan row T-10 (docs/plans/approved/2026-12-04-hf10.md §10,
+# §15): the vesting lock mechanism - genesis config_version 6, optional
+# `unlock_block` on genesis OUTPUTS only. Document layout (v5 unchanged, v6
+# entry +8 bytes), the refusals, and a real derivation whose utxo_set rows
+# carry the lock. No compile flag, no environment; holds at production and
+# short-epoch parameters. The five executors are not driven (test header).
+register_witness_test(test_hf10_vesting)
+
 # HF-4 part A2 — CORE rule 8 NAME_REGISTER. test_hf4_names: the name byte
 # rule and price fold, the name_root KATs, the read plan / exec / describer
 # / CheckTx owner key over fabricated engine facts, the pins generation
