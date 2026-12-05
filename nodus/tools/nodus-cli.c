@@ -123,6 +123,33 @@
  * height H is committed; -1 (reason printed) when no valid expiry
  * remains (defined with cli_select_runtimes). */
 static int cli_env_expiry(uint64_t tip, uint64_t *expiry_out);
+
+/* HF-10 §12 (R32): the builders' generation-7 first-native-input refusals are
+ * not "insufficient funds" — say what they are. Prints and returns 1 for
+ * those codes, 0 for any other. */
+static int cli_print_fee_coin_error(int brc) {
+    switch (brc) {
+    case NODUS_V2_SPEND_ERR_ONLY_SUB_FEE:
+        fprintf(stderr, "every native coin is worth less than the fee, and "
+                "the chain takes the fee from the first input alone — no "
+                "coin can pay it, so nothing can be sent or consolidated "
+                "until a larger coin arrives — nothing was submitted\n");
+        return 1;
+    case NODUS_V2_SPEND_ERR_SUB_FEE_FIRST:
+        fprintf(stderr, "the balance covers it, but only with a coin worth "
+                "less than the fee that would be the first input; the chain "
+                "takes the fee from the first input alone — nothing was "
+                "submitted\n");
+        return 1;
+    case NODUS_V2_SPEND_ERR_FEE_COIN:
+        fprintf(stderr, "the first input of the envelope does not cover the "
+                "fee alone (the chain takes the fee from the first input "
+                "only) — nothing was submitted\n");
+        return 1;
+    default:
+        return 0;
+    }
+}
 /* Update-required warning (design docs/plans/2026-10-20-update-required-
  * warning-design.md §1 B): nodus_client_connect + the once-per-process
  * rule-set compatibility check; every nodus_client_t session of this CLI
@@ -5276,6 +5303,19 @@ static int cmd_v2_stake(const char *server_ip, uint16_t server_port,
                                                        "requested"
               : brc == NODUS_V2_SPEND_ERR_EXPIRY     ? "expiry outside the "
                                                        "mempool window"
+              : brc == NODUS_V2_SPEND_ERR_ONLY_SUB_FEE ? "every native coin is "
+                                                       "worth less than the "
+                                                       "fee; the chain takes "
+                                                       "the fee from the "
+                                                       "first input alone"
+              : brc == NODUS_V2_SPEND_ERR_SUB_FEE_FIRST ? "the balance covers "
+                                                       "it only with a coin "
+                                                       "worth less than the "
+                                                       "fee that would be "
+                                                       "the first input"
+              : brc == NODUS_V2_SPEND_ERR_FEE_COIN   ? "the first funding "
+                                                       "input does not cover "
+                                                       "the fee"
               : brc == NODUS_V2_STAKE_ERR_BOND       ? (is_stake2
                                                        ? "the bond is outside "
                                                          "1..INT64_MAX"
@@ -6338,6 +6378,23 @@ static int cmd_v2_spend(const char *server_ip, uint16_t server_port,
                     (unsigned long long)tip, n_other_shard,
                     shard_i, shard_m);
             goto done;
+        case NODUS_V2_SPEND_ERR_ONLY_SUB_FEE:
+            /* HF-10 §12: not "insufficient funds" — the balance may cover it */
+            fprintf(stderr, "spend %ld/%ld: every native coin is worth less "
+                    "than the fee %llu raw, and the chain takes the fee from "
+                    "the first input alone — no coin can pay it, so nothing "
+                    "can be sent or consolidated; %d spendable coin(s) "
+                    "listed — nothing was submitted\n", pe.k + 1, count,
+                    (unsigned long long)pe.fee, n_coins);
+            goto done;
+        case NODUS_V2_SPEND_ERR_SUB_FEE_FIRST:
+            fprintf(stderr, "spend %ld/%ld: the balance covers it, but only "
+                    "with a coin worth less than the fee %llu raw that "
+                    "would be the first input, and the chain takes the fee "
+                    "from the first input alone — send less, or receive a "
+                    "larger coin first — nothing was submitted\n",
+                    pe.k + 1, count, (unsigned long long)pe.fee);
+            goto done;
         case NODUS_V2_SPEND_ERR_METER:
             fprintf(stderr, "could not size res_max_total_units for a "
                     "%d-in/%d-out spend (the metering plan refused "
@@ -6944,11 +7001,23 @@ static int cmd_v2_token_create(const char *server_ip, uint16_t server_port,
     for (int pass = 0; ; pass++) {
         memset(&plan, 0, sizeof(plan));
         for (int i = 0; i < n_coins; i++) coins[i].used = 0;
-        int prc = nodus_v2_spend_pick(coins, n_coins, 0, fee, &plan,
-                                &plan.native_in);
+        /* HF-10 §12 (R32): from generation 7 the first native input must
+         * cover the fee alone (P_fee) */
+        int prc = nodus_v2_spend_pick_native_fee(
+            coins, n_coins, fee, fee,
+            nodus_v2_core_version_is_gen7(core_rt->ruleset_version), &plan,
+            &plan.native_in);
         if (prc == 0 && plan.n_in > (int)T6_TC_MAX_IN) prc = -2;
         if (prc != 0) {
-            if (prc == -2)
+            if (prc == NODUS_V2_PICK_ONLY_SUB_FEE ||
+                prc == NODUS_V2_PICK_SUB_FEE_FIRST)
+                fprintf(stderr, "every native coin that could be the first "
+                        "input is worth less than the fee %llu raw, and the "
+                        "chain takes the fee from the first input alone — "
+                        "no coin can pay it; %d spendable native coin(s) "
+                        "listed — nothing was submitted\n",
+                        (unsigned long long)fee, n_coins);
+            else if (prc == -2)
                 fprintf(stderr, "the fee %llu raw needs more than %u native "
                         "inputs (the chain's RTN_TC_MAX_IN; selection is "
                         "largest first, so no smaller set covers it) — "
@@ -7003,11 +7072,13 @@ static int cmd_v2_token_create(const char *server_ip, uint16_t server_port,
                 goto done;
             }
             nodus_v2_xfer_out_put(call + off, o_owner[o], o_amt[o], o_tok[o], seed);
-            /* the output id the chain derives (rtn_out_ids :1467-1476) */
-            uint8_t pre[160];
-            memcpy(pre, call + off, 128);
-            memcpy(pre + 128, seed, 32);
-            if (qgp_sha3_512(pre, sizeof(pre), out_id[o]) != 0) goto done;
+            /* the output id the chain derives (rtn_out_ids); from
+             * generation 7 it mixes the chain id in (HF-10 Z-22) */
+            if (nodus_v2_out_id(call + off, seed,
+                                nodus_v2_out_id_chain(
+                                    core_rt->ruleset_version, chain32),
+                                out_id[o]) != NODUS_V2_SPEND_OK)
+                goto done;
             off += NODUS_V2_SPEND_OUT_LEN;
         }
         /* two random seeds colliding into one output id is a
@@ -9027,6 +9098,7 @@ static int cmd_name_register(const char *server_ip, uint16_t server_port,
     nodus_v2_name_err_t ne;
     int brc = nodus_v2_name_build(&req, &built, &ne);
     if (brc != NODUS_V2_SPEND_OK) {
+        if (cli_print_fee_coin_error(brc)) goto done;
         switch (brc) {
         case NODUS_V2_SPEND_ERR_INSUFFICIENT:
         case NODUS_V2_SPEND_ERR_MAX_INPUTS:
@@ -9600,7 +9672,9 @@ static int cmd_v2_spend_msig(const char *server_ip, uint16_t server_port,
     nodus_v2_spend_err_t berr;
     int brc = nodus_v2_msig_build(&breq, &built, &berr);
     if (brc != NODUS_V2_SPEND_OK) {
-        if (brc == NODUS_V2_SPEND_ERR_INSUFFICIENT)
+        if (cli_print_fee_coin_error(brc))
+            ;                          /* HF-10 §12: said above */
+        else if (brc == NODUS_V2_SPEND_ERR_INSUFFICIENT)
             fprintf(stderr, "the inputs (%llu) do not cover amount %llu + "
                     "fee %llu\n", (unsigned long long)sum_in,
                     (unsigned long long)amount, (unsigned long long)berr.fee);
@@ -9947,6 +10021,7 @@ static int cmd_name_register_msig(const char *server_ip, uint16_t server_port,
     nodus_v2_name_err_t ne;
     const int brc = nodus_v2_name_msig_build(&req, &built, &ne);
     if (brc != NODUS_V2_SPEND_OK) {
+        if (cli_print_fee_coin_error(brc)) goto done;
         switch (brc) {
         case NODUS_V2_SPEND_ERR_INSUFFICIENT:
         case NODUS_V2_SPEND_ERR_INPUT_SUM:
@@ -11785,6 +11860,7 @@ static int evm_tx_run(const char *server_ip, uint16_t server_port,
     nodus_v2_evm_err_t ee;
     int brc = nodus_v2_evm_build(&req, &built, &ee);
     if (brc != NODUS_V2_SPEND_OK) {
+        if (cli_print_fee_coin_error(brc)) goto done;
         switch (brc) {
         case NODUS_V2_SPEND_ERR_INSUFFICIENT:
         case NODUS_V2_SPEND_ERR_MAX_INPUTS:

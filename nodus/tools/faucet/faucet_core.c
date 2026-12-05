@@ -386,6 +386,10 @@ static const char *plan_refusal(int prc, int truncated, char *buf, size_t cap) {
         return "the faucet's funding is short; waiting for funding";
     case NODUS_V2_SPEND_ERR_MAX_INPUTS:
         return "the payout would need more than 15 coins; the operator must consolidate";
+    case NODUS_V2_SPEND_ERR_ONLY_SUB_FEE:
+    case NODUS_V2_SPEND_ERR_SUB_FEE_FIRST:
+        /* HF-10 §12: the chain takes the fee from the first input alone */
+        return "the faucet's coins that could be the first input are all below the fee; the operator must fund it with a larger coin";
     default:
         snprintf(buf, cap, "the planner refused the payout (rc %d)", prc);
         return buf;
@@ -598,7 +602,9 @@ static int do_plan_and_sign(faucet_core_t *c, const faucet_claim_t *cl,
         free(rest);
         if (prc == NODUS_V2_SPEND_OK) planned = 1;
         else if (prc != NODUS_V2_SPEND_ERR_INSUFFICIENT &&
-                 prc != NODUS_V2_SPEND_ERR_NO_COIN_ALL) goto refused;
+                 prc != NODUS_V2_SPEND_ERR_NO_COIN_ALL &&
+                 prc != NODUS_V2_SPEND_ERR_ONLY_SUB_FEE &&
+                 prc != NODUS_V2_SPEND_ERR_SUB_FEE_FIRST) goto refused;
     }
     if (!planned) {
         prc = plan_over(c, b, is_full, b->coins, b->n_coins, gas_price, &plan, &fee);
