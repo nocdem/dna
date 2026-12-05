@@ -334,17 +334,28 @@ extern "C" {
 #define NODUS_RT_GEN_TRIE_BASE       NODUS_RT_GEN_ROOTS
 /** HF-10 (plan docs/plans/approved/2026-12-04-hf10.md §4.1, P-1 approved
  *  2026-12-04): the SLASH generation, 7, built on the trie generation.
- *  WP1 defines ONLY the number the generation-7 gates of the trie / schema
- *  layer test (the second capture gate, the 8-pre flush ceiling, the SYS v8
- *  composition, the proof service's v8 sequences); the descriptors
- *  (SYSTEM 13 / CORE 12), the compiled table entry and NODUS_RT_GEN_MAX are
- *  HF-10 WP4 / WP7's, so no registry can resolve to it yet and every test of
- *  this number is false on every chain. */
+ *  The number the generation-7 gates of the trie / schema layer test (the
+ *  second capture gate, the 8-pre flush ceiling, the SYS v8 composition, the
+ *  proof service's v8 sequences, the penalty / Z-22 / Z-04 gates of WP3 /
+ *  WP4). HF-10 WP7 compiled it: SYSTEM v13 / CORE v12 — the generation-6
+ *  descriptors with ONLY ruleset_version bumped (the rule, type and policy
+ *  lists are unchanged: neither WP3 nor WP4 added a rule, a transaction
+ *  type or a metered op; the version bump is itself the rule, plan §8.4),
+ *  the vote literal D7 (dnac.h DNAC_CFG_RULESET_GEN_SLASH_D, chain_config
+ *  param 26) and its edge (nodus_witness_v2_apply.c phase_6b_gen7_edge, end
+ *  of block A-1). EVM-ONLY like generations 3-6: a build without
+ *  NODUS_EVM_ENABLED never passes the EVM edge, so it never reaches this
+ *  one. The number is defined in every build; on a chain with no committed
+ *  param-26 row no registry reaches it, so each `>= NODUS_RT_GEN_SLASH`
+ *  test is false there. */
 #define NODUS_RT_GEN_SLASH           ((uint32_t)7)
-/** The generation the SLASH generation is built on and switches FROM. */
+/** The generation the SLASH generation is built on and switches FROM.
+ *  ONE definition; committed by the vote literal (D7's base_generation
+ *  field); a param-26 vote is refused unless the registry is at this
+ *  generation (nodus_chain_config_stateful_rules_ex, param-26 rule (c)). */
 #define NODUS_RT_GEN_SLASH_BASE      NODUS_RT_GEN_TRIE
 #ifdef NODUS_EVM_ENABLED
-#define NODUS_RT_GEN_MAX             NODUS_RT_GEN_TRIE
+#define NODUS_RT_GEN_MAX             NODUS_RT_GEN_SLASH
 #else
 #define NODUS_RT_GEN_MAX             NODUS_RT_GEN_2
 #endif
@@ -1455,6 +1466,23 @@ int nodus_runtime_gen5_vote_digest(uint64_t *d_out);
  * @return 0 / -1 (NULL d_out, a generation-6 entry missing, digest failure).
  */
 int nodus_runtime_gen6_vote_digest(uint64_t *d_out);
+
+/**
+ * HF-10 (plan docs/plans/approved/2026-12-04-hf10.md §4.1, P-1): the
+ * generation-7 vote value D7 — what the RULESET_GEN_SLASH vote must name
+ * (dnac.h DNAC_CFG_RULESET_GEN_SLASH_D) — re-derived through
+ * dna_rolegen_vote_digest from the compiled table: generation
+ * NODUS_RT_GEN_SLASH (7), base NODUS_RT_GEN_SLASH_BASE (6), that
+ * generation's SYSTEM (v13) and CORE (v12) ruleset hashes,
+ * DNAC_HF10_SWITCH_SPEC_VERSION, the compiled DNAC_HF6_FOUNDATION_OWNER
+ * and GEN7_VOTE_CONSTS (nodus_witness_runtime.c: [DNAC_HF10_BASE_CUT_NUM,
+ * DNAC_HF10_BASE_CUT_DEN, DNAC_HF10_CORR_MULT, DNAC_HF10_WINDOW_EPOCHS,
+ * DNAC_HF10_MAX_AGE_BLOCKS, DNAC_HF10_MAX_AGE_DURATION_NS] = [1, 100, 3,
+ * 84, 83 E - 1, 1]). Selfcheck compares it with the literal; nothing in
+ * the vote path calls it. The nodus_runtime_gen6_vote_digest shape.
+ * @return 0 / -1 (NULL d_out, a generation-7 entry missing, digest failure).
+ */
+int nodus_runtime_gen7_vote_digest(uint64_t *d_out);
 #endif
 
 /* ── Nodus EVM: the ONE call-head decoder and the ONE pairing rule ──────────

@@ -1018,7 +1018,40 @@ typedef enum {
                                           *   read at the storage freeze
                                           *   boundary (HF-9 WP4, plan
                                           *   §8.5). */
-    DNAC_CFG_PARAM_MAX_ID          = DNAC_CFG_STORAGE_COPIES
+    DNAC_CFG_RULESET_GEN_SLASH     = 26, /**< HF-10 (plan docs/plans/
+                                          *   approved/2026-12-04-hf10.md
+                                          *   §4.1, P-1 approved
+                                          *   2026-12-04; the name is
+                                          *   ours): the vote for rule-set
+                                          *   generation 7 — the SLASH
+                                          *   generation (evidence-driven
+                                          *   penalty, the validator /
+                                          *   delegation / slash-record /
+                                          *   committed-evidence /
+                                          *   chain-config legs in the
+                                          *   keyed tree, Z-32, Z-22,
+                                          *   Z-04). Its effective block A
+                                          *   is the first block judged
+                                          *   under it; the engine builds
+                                          *   legs 9-13, switches the
+                                          *   SYSTEM and CORE registry
+                                          *   records 6 -> 7 and turns the
+                                          *   second dirty capture on at
+                                          *   the end of block A-1 (phase
+                                          *   6b''''''). Value domain
+                                          *   EXACTLY DNAC_CFG_RULESET_
+                                          *   GEN_SLASH_D (D7). Single
+                                          *   use; HF-2 active; judged
+                                          *   under generation EXACTLY 6
+                                          *   (NODUS_RT_GEN_SLASH_BASE);
+                                          *   neither A-1 nor A an epoch
+                                          *   boundary — witness-side
+                                          *   stateful rules the client
+                                          *   mirror cannot apply. Grace
+                                          *   class SAFETY, 17280 blocks
+                                          *   (P-1 approved as listed:
+                                          *   the param-24 class). */
+    DNAC_CFG_PARAM_MAX_ID          = DNAC_CFG_RULESET_GEN_SLASH
 } dnac_chain_config_param_id_t;
 
 /** The chain-config parameters the RUNNING consensus reads — the one list
@@ -1113,7 +1146,14 @@ typedef enum {
  *      (nodus_chain_config_get_u64(25, B, 4)) — that reader arrives with
  *      HF-9 package WP4 (plan §8.5); until then a committed row is
  *      accepted (the scalar and stateful rules below) and read by no
- *      consensus path.
+ *      consensus path;
+ *    - RULESET_GEN_SLASH (26, HF-10): nodus_witness_v2_apply.c phase
+ *      6b'''''' (phase_6b_gen7_edge — the edge trigger that builds legs
+ *      9-13, switches the registry 6 -> 7 and turns the second dirty
+ *      capture on at the end of block A-1), the FinalizeBlock
+ *      evidence-parameter update of block A-1 (nodus_witness_cmt_app.c)
+ *      and the block-judging generation readers of the describers
+ *      (nodus_chain_config_slash_active_at).
  *  No other governed id is votable: 1, 3 and 16 are RETIRED (above), 2
  *  (BLOCK_INTERVAL_SEC) is not read on this lane. RETIRED 16
  *  (RULESET_GEN_STORAGE) is off this list, so no new param-16 row can be
@@ -1152,7 +1192,8 @@ static inline bool dnac_cfg_param_read_by_consensus(uint8_t param_id) {
            param_id == (uint8_t)DNAC_CFG_RULESET_GEN_ROOTS ||
            param_id == (uint8_t)DNAC_CFG_MLDSA_ACTIVE ||
            param_id == (uint8_t)DNAC_CFG_RULESET_GEN_TRIE ||
-           param_id == (uint8_t)DNAC_CFG_STORAGE_COPIES;
+           param_id == (uint8_t)DNAC_CFG_STORAGE_COPIES ||
+           param_id == (uint8_t)DNAC_CFG_RULESET_GEN_SLASH;
 }
 
 /** Value range bounds — consensus-critical (client + witness reject out-of-range).
@@ -1603,6 +1644,87 @@ static inline bool dnac_cfg_param_read_by_consensus(uint8_t param_id) {
 #define DNAC_CFG_RULESET_GEN_TRIE_D      0x1f12a7f0b824ae45ULL /* D6 of shared/dnac/tests/hf9_vote_oracle.py, owner K8 (2239036617079959109) */
 #endif
 
+/** HF-10 — the generation-7 switch procedure version (plan docs/plans/
+ *  approved/2026-12-04-hf10.md §4.1; value 1 = the spec_version argument
+ *  of dna_rolegen_vote_digest(7, 6, ..., 1, ...)). It names the phase code
+ *  the engine runs at the end of block A-1 of the generation-7 vote
+ *  (nodus_witness_v2_apply.c phase_6b_gen7_edge: the registry switch 6 ->
+ *  7, the one-time build of legs 9-13, the second capture gate, the
+ *  FinalizeBlock evidence-parameter update). It is hashed into
+ *  DNAC_CFG_RULESET_GEN_SLASH_D; any change to that phase bumps it, and
+ *  with it D7. The earlier switch spec versions do NOT change. */
+#define DNAC_HF10_SWITCH_SPEC_VERSION    1u
+
+/** HF-10 vote constants (plan §4.1 HF10_VOTE_CONSTS, §6.4, §6.5, P-9, P-12,
+ *  in this order inside D7): the base cut numerator and denominator, the
+ *  correlation multiplier, the correlation window W in epochs, the
+ *  evidence max age N in blocks and its duration D in nanoseconds. ONE
+ *  source: nodus_witness_v2_slash.h (the penalty arithmetic) and the host's
+ *  evidence parameters (nodus_witness_cmt_host.c) read these names, so the
+ *  vote binds exactly what the engine computes. N = 83 E - 1 follows the
+ *  COMPILED epoch length (59 759 at E = 720): a build with another
+ *  DNAC_EPOCH_LENGTH has another N and therefore another D7 (below). */
+#define DNAC_HF10_BASE_CUT_NUM           1u
+#define DNAC_HF10_BASE_CUT_DEN           100u
+#define DNAC_HF10_CORR_MULT              3u
+#define DNAC_HF10_WINDOW_EPOCHS          84u
+#define DNAC_HF10_MAX_AGE_BLOCKS_OF(E)   (83 * (int64_t)(E) - 1)
+#define DNAC_HF10_MAX_AGE_BLOCKS         DNAC_HF10_MAX_AGE_BLOCKS_OF(DNAC_EPOCH_LENGTH)
+#define DNAC_HF10_MAX_AGE_DURATION_NS    1
+
+/** RULESET_GEN_SLASH value domain (HF-10, the generation-7 vote, param_id
+ *  26): EXACTLY this literal, D7 = the first 8 bytes, big-endian, top bit
+ *  cleared, of the ROLEGEN constructor (shared/dnac/domain_wire.h
+ *  dna_rolegen_vote_digest — the HF-6 / HF-7 / HF-9 constructor reused, no
+ *  new hash construction; layout approved by the operator, plan §14 P-1,
+ *  docs/plans/decisions/2026-12-04-hf10-blueteam-answers.md item 6):
+ *    SHA3-512( TAG16("NDS.ROLEGEN.v1")
+ *              ‖ u32 BE NODUS_RT_GEN_SLASH (7)
+ *              ‖ u32 BE NODUS_RT_GEN_SLASH_BASE (6, GEN_TRIE)
+ *              ‖ generation-7 SYSTEM ruleset_hash[64] (v13)
+ *              ‖ generation-7 CORE ruleset_hash[64] (v12)
+ *              ‖ u32 BE DNAC_HF10_SWITCH_SPEC_VERSION (1)
+ *              ‖ DNAC_HF6_FOUNDATION_OWNER[64]
+ *              ‖ u32 BE 6
+ *              ‖ 6 × u64 BE: DNAC_HF10_BASE_CUT_NUM (1),
+ *                DNAC_HF10_BASE_CUT_DEN (100), DNAC_HF10_CORR_MULT (3),
+ *                DNAC_HF10_WINDOW_EPOCHS (84), DNAC_HF10_MAX_AGE_BLOCKS
+ *                (83 E - 1), DNAC_HF10_MAX_AGE_DURATION_NS (1) )
+ *  — a 272-byte preimage. D7 is a fixed activation identifier and drift
+ *  check, not a security commitment (the D6 statement).
+ *
+ *  The literal depends on the compiled epoch length E because N = 83 E - 1
+ *  is one of the six bound constants. The three literals below are for the
+ *  builds that exist — production E = 720, the harness short-epoch E = 15
+ *  and E = 30 (nodus/tests, stagef) — and a build with any other E has D7
+ *  0 here, which the runtime selfcheck refuses at start unless it defines
+ *  DNAC_CFG_RULESET_GEN_SLASH_D itself (the owner-override rule of D4 /
+ *  D5 / D6). The values are computed with shared/dnac/tests/
+ *  hf9_vote_oracle.py's own layout helpers over the six constants above;
+ *  the independent HF-10 oracle (shared/dnac/tests/hf10_vote_oracle.py,
+ *  written by another author, HF-10 WP9) cross-checks them.
+ *  nodus_witness_runtime_selfcheck re-derives D7 through
+ *  dna_rolegen_vote_digest from the COMPILED generation-7 pins, owner and
+ *  constants on every start of an EVM-enabled build. Its three comparers:
+ *  the witness scalar rule (nodus_witness_chain_config.c), the client
+ *  mirror (dnac/src/transaction/verify.c) and the generation-7 edge
+ *  (nodus_witness_v2_apply.c phase_6b_gen7_edge).
+ *
+ *  TEST-BUILD OVERRIDE ONLY, and only TOGETHER with
+ *  DNAC_HF6_FOUNDATION_OWNER (D7 binds the same owner): a build that
+ *  overrides one and not the other refuses to start (the selfcheck row). */
+#ifndef DNAC_CFG_RULESET_GEN_SLASH_D
+#if DNAC_EPOCH_LENGTH == 720
+#define DNAC_CFG_RULESET_GEN_SLASH_D     0x71dfb510f0efea1eULL /* D7, owner K8, E = 720 (8205476130458692126) */
+#elif DNAC_EPOCH_LENGTH == 15
+#define DNAC_CFG_RULESET_GEN_SLASH_D     0x103c03900c6d770bULL /* D7, owner K8, E = 15 (1169813920428160779) */
+#elif DNAC_EPOCH_LENGTH == 30
+#define DNAC_CFG_RULESET_GEN_SLASH_D     0x625ef29093bf70d9ULL /* D7, owner K8, E = 30 (7088369566295748825) */
+#else
+#define DNAC_CFG_RULESET_GEN_SLASH_D     0ULL /* no literal for this E: the selfcheck refuses to start */
+#endif
+#endif
+
 /** HF-4 NAME_REGISTER price range (params 10-13), both inclusive:
  *  [10^8, 10^15] raw = [1 NODUS, 10 000 000 NODUS] (design §2 Price). */
 #define DNAC_CFG_MIN_NAME_PRICE             100000000ULL
@@ -1779,9 +1901,26 @@ _Static_assert(DNAC_CFG_RULESET_GEN_ROOTS == 22,
 _Static_assert(DNAC_CFG_MLDSA_ACTIVE == 23,
                "ML-DSA-87 precompile param id (23)");
 _Static_assert(DNAC_CFG_RULESET_GEN_TRIE == 24 &&
-               DNAC_CFG_STORAGE_COPIES == 25 &&
-               DNAC_CFG_PARAM_MAX_ID == DNAC_CFG_STORAGE_COPIES,
+               DNAC_CFG_STORAGE_COPIES == 25,
                "HF-9 param ids (plan §7.1: next free id 23 -> 24, 25)");
+_Static_assert(DNAC_CFG_RULESET_GEN_SLASH == 26 &&
+               DNAC_CFG_PARAM_MAX_ID == DNAC_CFG_RULESET_GEN_SLASH,
+               "HF-10 param id (plan §4.1: next free id 25 -> 26)");
+_Static_assert(DNAC_CFG_RULESET_GEN_SLASH_D <= 0x7FFFFFFFFFFFFFFFULL,
+               "D7 must fit SQLite int64 (top bit cleared by construction)");
+_Static_assert(DNAC_CFG_RULESET_GEN_SLASH_D != DNAC_CFG_RULESET_GEN2_D2 &&
+               DNAC_CFG_RULESET_GEN_SLASH_D != DNAC_CFG_EVM_ACTIVE_D &&
+               DNAC_CFG_RULESET_GEN_SLASH_D != DNAC_CFG_RULESET_GEN_ROLES_D &&
+               DNAC_CFG_RULESET_GEN_SLASH_D != DNAC_CFG_RULESET_GEN_ROOTS_D &&
+               DNAC_CFG_RULESET_GEN_SLASH_D != DNAC_CFG_MLDSA_ACTIVE_D &&
+               DNAC_CFG_RULESET_GEN_SLASH_D != DNAC_CFG_RULESET_GEN_TRIE_D,
+               "D7 differs from every earlier vote literal — one value can "
+               "never trigger two edges");
+_Static_assert(DNAC_HF10_BASE_CUT_NUM == 1u && DNAC_HF10_BASE_CUT_DEN == 100u &&
+               DNAC_HF10_CORR_MULT == 3u && DNAC_HF10_WINDOW_EPOCHS == 84u &&
+               DNAC_HF10_MAX_AGE_DURATION_NS == 1,
+               "HF-10 vote constants [1, 100, 3, 84, 83 E - 1, 1] (plan "
+               "§4.1, §6.4, §6.5, P-9, P-12)");
 _Static_assert(DNAC_CFG_RULESET_GEN_TRIE_D <= 0x7FFFFFFFFFFFFFFFULL,
                "D6 must fit SQLite int64 (top bit cleared by construction)");
 _Static_assert(DNAC_CFG_RULESET_GEN_TRIE_D != DNAC_CFG_RULESET_GEN2_D2 &&

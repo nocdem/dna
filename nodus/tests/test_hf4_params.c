@@ -369,13 +369,15 @@ int main(void) {
      * test_hf7_activation.c), the ML-DSA-87 precompile 23 MLDSA_ACTIVE
      * (its own rules: test_v2_evm.c section 15), HF-9 WP3 24
      * RULESET_GEN_TRIE and 25 STORAGE_COPIES (their own rules:
-     * test_hf9_activation.c); 26 is now the first id past the end */
+     * test_hf9_activation.c), HF-10 WP7 26 RULESET_GEN_SLASH (its own
+     * rules: test_hf10_activation.c); 27 is now the first id past the end */
     CHECK(DNAC_CFG_RULESET_GEN_ROOTS == 22);
     CHECK(DNAC_CFG_MLDSA_ACTIVE == 23);
     CHECK(DNAC_CFG_RULESET_GEN_TRIE == 24);
     CHECK(DNAC_CFG_STORAGE_COPIES == 25);
-    CHECK(DNAC_CFG_PARAM_MAX_ID == 25);
-    for (unsigned id = 9; id <= 25; id++)
+    CHECK(DNAC_CFG_RULESET_GEN_SLASH == 26);
+    CHECK(DNAC_CFG_PARAM_MAX_ID == 26);
+    for (unsigned id = 9; id <= 26; id++)
         CHECK(dnac_cfg_param_read_by_consensus((uint8_t)id) ==
               (id != DNAC_CFG_RULESET_GEN_STORAGE));
     CHECK(!dnac_cfg_param_read_by_consensus(16));

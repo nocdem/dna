@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "crypto/utils/qgp_log.h"
+#include "dnac/dnac.h"                  /* DNAC_HF10_MAX_AGE_BLOCKS_OF */
 #include "dnac/cmt_evidence.h"
 #include "dnac/cmt_validation.h"
 #include "dnac/cmt_vote.h"
@@ -2642,7 +2643,7 @@ int nodus_cmt_host_build(cmt_cs_host_t *out, nodus_cmt_blockexec_t *ctx)
 
 int64_t nodus_cmt_hf10_max_age_blocks(int64_t epoch_length)
 {
-    return 83 * epoch_length - 1;                          /* plan 6.5, P-12 */
+    return DNAC_HF10_MAX_AGE_BLOCKS_OF(epoch_length);      /* plan 6.5, P-12 */
 }
 
 static int evb_active(void *c, bool *a)

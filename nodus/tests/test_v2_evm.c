@@ -1496,9 +1496,10 @@ static int test_shape(void) {
           "selfcheck (generations 1-3, the D literal)"); OK();
     /* storage reward v1 (main merge order, QEVM first): GEN_STORAGE (4)
      * is built on the EVM generation; HF-7 P1d: GEN_ROOTS (5), built on
-     * GEN_STORAGE; HF-9 WP3: GEN_TRIE (6), built on GEN_ROOTS, is the
-     * newest compiled one */
-    CHECK(nodus_runtime_generation_count() == NODUS_RT_GEN_TRIE &&
+     * GEN_STORAGE; HF-9 WP3: GEN_TRIE (6), built on GEN_ROOTS; HF-10
+     * WP7: GEN_SLASH (7), built on GEN_TRIE, is the newest compiled one */
+    CHECK(nodus_runtime_generation_count() == NODUS_RT_GEN_SLASH &&
+          NODUS_RT_GEN_SLASH == NODUS_RT_GEN_TRIE + 1u &&
           NODUS_RT_GEN_TRIE == NODUS_RT_GEN_ROOTS + 1u &&
           NODUS_RT_GEN_ROOTS == NODUS_RT_GEN_STORAGE + 1u &&
           NODUS_RT_GEN_STORAGE == NODUS_RT_GEN_EVM + 1u &&

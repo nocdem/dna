@@ -5933,6 +5933,166 @@ static int phase_6b_gen6_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
 #endif
 }
 
+/*
+ * PHASE 6b'''''' — HF-10: THE GENERATION-7 EDGE (plan docs/plans/approved/
+ * 2026-12-04-hf10.md §4.2 steps 1-7, §4.3, §4.5).
+ *
+ * TRIGGER: the param-26 (RULESET_GEN_SLASH) row with this build's
+ * DNAC_CFG_RULESET_GEN_SLASH_D (D7) literal, effective at A = h+1 and
+ * absent at h — the phase-6b''''' shape; absence, presence and a read
+ * failure are distinguished (a failed read is a FAULT, never "not the
+ * edge"). Then, in this order, inside the block's transaction:
+ *   1. the row's value must be this build's D7 and this build must carry
+ *      generation 7 (NODUS_EVM_ENABLED) — else FAULT;
+ *   2. the schema must be EXACTLY S21 (the six new tables, the second
+ *      capture gate and the 18 + 3 triggers exist) — a node-local shape,
+ *      so FAULT, never a verdict;
+ *   3. SYSTEM and CORE switch from NODUS_RT_GEN_SLASH_BASE (6) to
+ *      NODUS_RT_GEN_SLASH (7) through nodus_witness_domreg_generation_
+ *      switch; "not at generation 6" is a FAULT (the vote's stateful rule
+ *      (c) refused every vote judged away from generation 6);
+ *   4. nodus_witness_v2_trie_g7_edge (WP1): the 42 dirty-capture triggers
+ *      and the S21 shape verified, the one-time build of L9-L13 from the
+ *      rows as they stand after A-1's items and phases up to here
+ *      (root_inc == root_full per leg or FAULT, v2_trie_roots rows 9-13
+ *      written), ZERO dirty rows asserted for legs 9-13, and the SECOND
+ *      capture gate v2_trie_state_g7 set to 1 — inside THIS block's
+ *      transaction, so a rolled-back A-1 leaves it 0. It does NOT clear
+ *      v2_trie_dirty: the L1-L8 keys captured earlier in A-1 stay for the
+ *      8-pre flush (plan step 5; F-58);
+ *   5. SYSTEM and CORE are declared touched — the SYSTEM composition
+ *      changes (SYS v7 -> "NDS.SYS.v8") and the CORE ruleset version
+ *      moves; phase 8's untouched-domain guard would otherwise refuse A-1
+ *      on every node;
+ *   6. `blk->out_gen7_edge` is set: the host's FinalizeBlock(A-1) answer
+ *      (nodus_witness_cmt_app.c) returns the evidence-parameter update
+ *      (N, D) from THIS result, so a replay of A-1 answers the same update
+ *      (plan step 6; the update governs height A).
+ *
+ * BLOCK A-1's OWN EVIDENCE: phase 6d' (slash records, committed-evidence
+ * rows) is gated on the generation of the registry at the START of the
+ * block (block_start_gen), which for A-1 is 6 — this edge, which moves the
+ * working generation to 7 inside A-1, changes nothing about that gate
+ * (plan §4.2 boundary row).
+ *
+ * Runs as 6b'''''': after 6b''''' (phase_6b_gen6_edge — one edge timing
+ * for every HF) and BEFORE 6b'' and 6c, so the 6c re-scan reloads the
+ * generation-7 runtimes and phases 8-pre..13 commit A-1's roots under
+ * generation 7 (SYSTEM "NDS.SYS.v8"; 8-pre flushes legs 1-13). A faulted
+ * block is rolled back whole by the host, so the edge is atomic and a
+ * replay of A-1 re-runs it exactly once. Not the edge -> nothing (two
+ * unmetered chain_config reads per block).
+ * @return 0 / -2 node FAULT (reason written).
+ */
+static int phase_6b_gen7_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
+                              dom_ctx_t *doms, size_t n_dom) {
+    const uint64_t h = blk->global_height;
+    uint64_t h_next = 0, v_next = 0, v_h = 0;
+    int at_next, at_h;
+
+    if (dna_ck_add_u64(h, 1u, &h_next) != 0 ||
+        h_next > (uint64_t)INT64_MAX) {
+        V2AP_FAULT("phase 6b'''''': height %llu + 1 leaves the int64 range "
+                   "of chain_config effective heights",
+                   (unsigned long long)h);
+        return -2;
+    }
+    at_next = nodus_chain_config_get_u64(w,
+                                         (uint8_t)DNAC_CFG_RULESET_GEN_SLASH,
+                                         h_next, 0ULL, &v_next);
+    at_h = nodus_chain_config_get_u64(w,
+                                      (uint8_t)DNAC_CFG_RULESET_GEN_SLASH,
+                                      h, 0ULL, &v_h);
+    if (at_next < 0 || at_h < 0) {
+        V2AP_FAULT("phase 6b'''''': RULESET_GEN_SLASH at heights %llu/%llu "
+                   "is unreadable on this node - refusing to decide the "
+                   "generation-7 edge on a guess", (unsigned long long)h_next,
+                   (unsigned long long)h);
+        return -2;
+    }
+    if (!(at_next == 0 && at_h == 1))
+        return 0;                       /* not the A-1 edge: nothing     */
+    if (v_next != (uint64_t)DNAC_CFG_RULESET_GEN_SLASH_D) {
+        V2AP_FAULT("phase 6b'''''': the RULESET_GEN_SLASH row effective at "
+                   "%llu reads 0x%016llx, not this build's generation-7 "
+                   "vote D7 0x%016llx - a value no committed row can hold "
+                   "here", (unsigned long long)h_next,
+                   (unsigned long long)v_next,
+                   (unsigned long long)DNAC_CFG_RULESET_GEN_SLASH_D);
+        return -2;
+    }
+#ifndef NODUS_EVM_ENABLED
+    (void)doms;
+    (void)n_dom;
+    V2AP_FAULT("phase 6b'''''': the generation-7 edge is at height %llu but "
+               "this build does not carry generation 7 (built without "
+               "NODUS_EVM_ENABLED)", (unsigned long long)h);
+    return -2;
+#else
+    {
+        uint32_t ver = 0;
+        if (nodus_witness_db_schema_version(w, &ver) != 0 ||
+            ver != NODUS_V2_SCHEMA_VERSION_S21) {
+            V2AP_FAULT("phase 6b'''''': the generation-7 edge needs schema "
+                       "S21 exactly; this node's database is at %u",
+                       (unsigned)ver);
+            return -2;
+        }
+    }
+    int src = nodus_witness_domreg_generation_switch(
+        w, NODUS_RT_GEN_SLASH_BASE, NODUS_RT_GEN_SLASH);
+    if (src == 1) {
+        V2AP_FAULT("phase 6b'''''': the generation-%u vote reaches its edge "
+                   "at height %llu but the registry is not generation %u",
+                   (unsigned)NODUS_RT_GEN_SLASH, (unsigned long long)h,
+                   (unsigned)NODUS_RT_GEN_SLASH_BASE);
+        return -2;
+    }
+    if (src != 0) {
+        V2AP_FAULT("phase 6b'''''': the registry rewrite to generation %u "
+                   "failed on this node at height %llu (read, precondition "
+                   "or write)", (unsigned)NODUS_RT_GEN_SLASH,
+                   (unsigned long long)h);
+        return -2;
+    }
+    if (nodus_witness_v2_trie_g7_edge(w) != 0) {
+        V2AP_FAULT("phase 6b'''''': the generation-7 trie edge failed on "
+                   "this node at height %llu (the second capture gate, the "
+                   "42 dirty-capture triggers or the S21 shape missing or "
+                   "unreadable; a malformed row or an interrupted scan; an "
+                   "incremental root that differs from the full rebuild; "
+                   "a dirty row of legs 9-13 before the gate - reason in "
+                   "the log); this node does not vote",
+                   (unsigned long long)h);
+        return -2;
+    }
+    {
+        dom_ctx_t *dsys = dom_for(doms, n_dom, DNA_DOMAIN_SYSTEM);
+        dom_ctx_t *dcore = dom_for(doms, n_dom, DNA_DOMAIN_CORE);
+        if (!dsys || !dcore) {
+            V2AP_FAULT("phase 6b'''''': SYSTEM or CORE is absent from the "
+                       "block-start working set at height %llu",
+                       (unsigned long long)h);
+            return -2;
+        }
+        dsys->touched = 1;
+        dcore->touched = 1;
+    }
+    blk->out_gen7_edge = 1;
+    QGP_LOG_INFO(LOG_TAG, "HF-10: rule-set generation %u -> %u, legs 9-13 "
+                 "built and the second dirty capture on at the end of "
+                 "height %llu (param %u RULESET_GEN_SLASH, D7 0x%016llx); "
+                 "height %llu is judged under generation %u",
+                 (unsigned)NODUS_RT_GEN_SLASH_BASE,
+                 (unsigned)NODUS_RT_GEN_SLASH, (unsigned long long)h,
+                 (unsigned)DNAC_CFG_RULESET_GEN_SLASH,
+                 (unsigned long long)DNAC_CFG_RULESET_GEN_SLASH_D,
+                 (unsigned long long)h_next,
+                 (unsigned)NODUS_RT_GEN_SLASH);
+    return 0;
+#endif
+}
+
 static int v2_apply_block_body(nodus_witness_t *w, nodus_v2_block_t *blk) {
     /* A NULL/misused argument is a LOCAL programming fault, not a
      * statement about a block — there is no block here to judge.
@@ -5948,6 +6108,7 @@ static int v2_apply_block_body(nodus_witness_t *w, nodus_v2_block_t *blk) {
      * into. */
     if (!w || !w->db || !blk) return -2;
     blk->out_reason[0] = '\0';
+    blk->out_gen7_edge = 0;
     if (blk->n_envs > 0 && !blk->envs) {
         V2AP_FAULT("caller passed n_envs=%llu with a NULL envs array",
                    (unsigned long long)blk->n_envs);
@@ -7205,6 +7366,20 @@ cmt_claim_failed:
      * and phases 8-pre..13 commit A-1's roots under generation 6 (SYSTEM
      * "NDS.SYS.v7", CORE "NDS.CORE.v4"). */
     if (phase_6b_gen6_edge(w, blk, doms, n_dom) != 0)
+        goto fail_fault;               /* the helper wrote the reason     */
+
+    /* 6b''''''. HF-10 — the GENERATION-7 EDGE, at the end of block A-1 of
+     * the param-26 (RULESET_GEN_SLASH) vote only (phase_6b_gen7_edge
+     * above): the registry 6 -> 7, the one-time build of legs 9-13 checked
+     * against the full rebuild, the second dirty capture on (the L1-L8
+     * keys of A-1 kept), SYSTEM + CORE touched, `out_gen7_edge` for the
+     * FinalizeBlock evidence-parameter update. After 6b''''' (one edge
+     * timing, after the HF-9 edge) and BEFORE 6b'' and 6c, so the re-scan
+     * reloads the generation-7 runtimes and phases 8-pre..13 commit A-1's
+     * roots under generation 7 (SYSTEM "NDS.SYS.v8"). Phase 6d' below
+     * judges on block_start_gen (6 for A-1), not on this working
+     * generation. */
+    if (phase_6b_gen7_edge(w, blk, doms, n_dom) != 0)
         goto fail_fault;               /* the helper wrote the reason     */
 
     /* 6b''. Nodus EVM — the EVM ACTIVATION EDGE, at the end of block H-1 of the

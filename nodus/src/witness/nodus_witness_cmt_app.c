@@ -40,6 +40,8 @@
 #include "witness/nodus_witness_v2_apply.h"  /* Nodus EVM: the EVM block gas
                                               * limit (CheckTx max-gas)  */
 #include "witness/nodus_witness_verify.h"
+#include "dnac/dnac.h"                       /* HF-10: DNAC_HF10_MAX_AGE_*   */
+#include "dnac/cmt_params.h"                 /* cmt_default_evidence_params  */
 #include "witness/nodus_witness_vset.h"
 #include "witness/nodus_witness_v2_claims.h"
 #include "witness/nodus_witness_v2_gen.h"    /* the STORED chain id
@@ -3136,6 +3138,48 @@ int nodus_cmt_app_finalize_block(void *vctx,
         }
     }
     resp->has_consensus_param_updates = false;   /* none, D-23 rev 4 (3) */
+    if (blk->out_gen7_edge) {
+        /* HF-10 (plan docs/plans/approved/2026-12-04-hf10.md §4.2 step 6,
+         * §6.5, P-12, R19): the edge block A-1 returns the evidence
+         * parameters N (DNAC_HF10_MAX_AGE_BLOCKS = 83 E - 1 blocks) and D
+         * (1 ns). The ported path copies all three evidence fields of a
+         * non-nil Evidence message (cmt_params.c cmt_consensus_params_
+         * update, types/params.go:297-326 quirk), zeros included, so
+         * max_bytes is restated at the value in force: the genesis
+         * document's (the stored parameters have never changed — this is
+         * the first update — and the genesis document is where they come
+         * from), the reference default when it carries none. The host
+         * then validates (validate_basic: N, D > 0, max_bytes <= block
+         * max_bytes) and installs it; an update returned at
+         * FinalizeBlock(A-1) governs height A (state/execution.go:651-669,
+         * lastHeightParamsChanged = height + 1). The flag is the APPLY
+         * RESULT, not a re-read of chain_config, so a replay of A-1
+         * answers the same update. From generation 7 the evidence checks
+         * read N and D from the vote-bound constants (P-19); the stored
+         * parameters feed the pool's node-local pruning and the
+         * retention floor. */
+        cmt_evidence_params_t ev;
+        if (ctx->gendoc->has_consensus_params)
+            ev = ctx->gendoc->consensus_params.evidence;
+        else
+            cmt_default_evidence_params(&ev);
+        memset(&resp->consensus_param_updates, 0,
+               sizeof(resp->consensus_param_updates));
+        resp->consensus_param_updates.has_evidence = true;
+        resp->consensus_param_updates.evidence.max_age_num_blocks =
+            DNAC_HF10_MAX_AGE_BLOCKS;
+        resp->consensus_param_updates.evidence.max_age_duration_ns =
+            DNAC_HF10_MAX_AGE_DURATION_NS;
+        resp->consensus_param_updates.evidence.max_bytes = ev.max_bytes;
+        resp->has_consensus_param_updates = true;
+        QGP_LOG_INFO(LOG_TAG, "FinalizeBlock: HF-10 generation-7 edge at "
+                     "height %" PRId64 " — evidence params N=%" PRId64
+                     " blocks, D=%" PRId64 " ns, max_bytes=%" PRId64
+                     " for height %" PRId64, req->height,
+                     (int64_t)DNAC_HF10_MAX_AGE_BLOCKS,
+                     (int64_t)DNAC_HF10_MAX_AGE_DURATION_NS, ev.max_bytes,
+                     req->height + 1);
+    }
     resp->events_len = 0;                        /* no events (YOK)      */
 
     /* The height the NEXT Commit commits — its retain_height input

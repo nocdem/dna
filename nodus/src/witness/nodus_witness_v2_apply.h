@@ -1135,6 +1135,14 @@ typedef struct {
      * (The legacy lane's `out_header` — its dna_bh2 header bytes — is
      * deleted with that lane.) */
     uint8_t  out_block_id[DNA_BH2_ID_LEN];
+    /* HF-10 (plan docs/plans/approved/2026-12-04-hf10.md §4.2 step 6): 1
+     * when this block was the generation-7 edge block A-1 — the engine's
+     * phase_6b_gen7_edge ran the registry switch 6 -> 7 and the one-time
+     * build of legs 9-13. Cleared at entry, set only on rc 0. The CometBFT
+     * lane's FinalizeBlock answers the evidence-parameter update (N, D)
+     * from THIS result (nodus_witness_cmt_app.c), so the update is a pure
+     * function of the applied block and a replay answers the same one. */
+    uint8_t  out_gen7_edge;
     /* ── THE COMETBFT LANE (D-23 rev 4/5) — `cmt.on` MUST be set. See
      * nodus_v2_block_cmt_t. */
     nodus_v2_block_cmt_t cmt;

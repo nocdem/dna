@@ -189,6 +189,25 @@ int nodus_rt_native_describe_leg_ex(const dna_env_view_t *env,
                                     const uint8_t *oid_chain,
                                     nodus_rt_leg_desc_t *out);
 
+struct nodus_witness;
+
+/**
+ * HF-10 Z-22 (WP7): the `oid_chain` argument of
+ * nodus_rt_native_describe_leg_ex for an item applied in block `height` —
+ * the ONE source every scan / address-index describer caller uses. NULL
+ * (generation <= 6: the source derivation) when no chain_config param-26
+ * (RULESET_GEN_SLASH) row is in force at `height`; otherwise the chain's
+ * 32-byte id, written to `chain_out` (generation >= 7). Block A-1 reads
+ * "no row in force" (the row is effective at A) and is judged by
+ * generation 6; block A reads the row and is judged by generation 7.
+ * Reads committed chain_config and the genesis row; node-local fault ->
+ * -1, never a made-up generation.
+ * @return 0 (*oid_chain_out NULL or &chain_out[0]); -1 fault / bad args.
+ */
+int nodus_rt_native_block_oid_chain(struct nodus_witness *w, uint64_t height,
+                                    uint8_t chain_out[DNA_CHAIN_ID_LEN],
+                                    const uint8_t **oid_chain_out);
+
 /**
  * Nodus EVM P4-C (scan): the signer fingerprint of leg `leg_index` of a
  * COMMITTED item — SHA3-512 of the first submitter pubkey of a kind-1

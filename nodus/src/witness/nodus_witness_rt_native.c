@@ -367,6 +367,7 @@
 #include "witness/nodus_witness.h"
 #include "witness/nodus_witness_runtime.h"
 #include "witness/nodus_witness_rt_native.h"   /* scan-v3 describer   */
+#include "witness/nodus_witness_v2_claims.h"   /* nodus_witness_v2_chain_id */
 #include "witness/nodus_witness_v2_adapter.h"
 #include "witness/nodus_witness_delegation.h"
                             /* NODUS_MAX_DELEGATORS_PER_VALIDATOR — the
@@ -10565,6 +10566,29 @@ int nodus_rt_native_describe_leg_ex(const dna_env_view_t *env,
         return 0;
     }
     return -1;                           /* no compiled native runtime   */
+}
+
+int nodus_rt_native_block_oid_chain(nodus_witness_t *w, uint64_t height,
+                                    uint8_t chain_out[DNA_CHAIN_ID_LEN],
+                                    const uint8_t **oid_chain_out) {
+    uint64_t v = 0;
+    int rc;
+
+    if (!w || !chain_out || !oid_chain_out) return -1;
+    *oid_chain_out = NULL;
+    /* The ONE source of "which generation judged block `height`": the
+     * committed param-26 (RULESET_GEN_SLASH) row. The generation-7 edge
+     * fires at the end of block A-1 for the row effective at A and FAULTs
+     * the chain on every other outcome, so block `height` was judged under
+     * generation >= 7 exactly when a row is in force at `height` (a block
+     * below A, A-1 included, was judged by generation 6). */
+    rc = nodus_chain_config_get_u64(w, (uint8_t)DNAC_CFG_RULESET_GEN_SLASH,
+                                    height, 0ULL, &v);
+    if (rc < 0) return -1;
+    if (rc == 1) return 0;               /* generation <= 6: NULL        */
+    if (nodus_witness_v2_chain_id(w, chain_out) != 0) return -1;
+    *oid_chain_out = chain_out;
+    return 0;
 }
 
 int nodus_rt_native_committed_signer_fp(const dna_env_view_t *env,

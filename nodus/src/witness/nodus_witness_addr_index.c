@@ -307,6 +307,8 @@ int nodus_witness_addr_index_env(nodus_witness_t *w, uint64_t height,
     size_t    n = 0;
     int       core_leg = -1;
     int       ret = -1;
+    uint8_t   oid_chain_buf[DNA_CHAIN_ID_LEN];
+    const uint8_t *oid_chain = NULL;
 
     if (!nodus_witness_addr_index_enabled(w)) return 0;
     if (!w->db || !pf || !auths) {
@@ -330,6 +332,17 @@ int nodus_witness_addr_index_env(nodus_witness_t *w, uint64_t height,
     if (!desc || !rows) {
         ai_reason(reason, reason_size, "addr index: allocation failed at "
                   "item %u", (unsigned)item_pos);
+        goto done;
+    }
+    /* HF-10 Z-22: the wire-output identity of the generation that judged
+     * THIS block (NULL below generation 7) — the describer reports the
+     * ids the engine wrote, so a generation-7 coin is indexed under its
+     * chain-bound id */
+    if (nodus_rt_native_block_oid_chain(w, height, oid_chain_buf,
+                                        &oid_chain) != 0) {
+        ai_reason(reason, reason_size, "addr index: item %u at height %llu: "
+                  "the generation that judged the block cannot be read",
+                  (unsigned)item_pos, (unsigned long long)height);
         goto done;
     }
 
@@ -358,7 +371,8 @@ int nodus_witness_addr_index_env(nodus_witness_t *w, uint64_t height,
                       (unsigned)item_pos, (unsigned)l, (unsigned)d);
             goto done;
         }
-        drc = nodus_rt_native_describe_leg(v, l, height, pf->intent_id, slot);
+        drc = nodus_rt_native_describe_leg_ex(v, l, height, pf->intent_id,
+                                              oid_chain, slot);
         if (drc != 0) {
             ai_reason(reason, reason_size, "addr index: item %u leg %u: %s",
                       (unsigned)item_pos, (unsigned)l,

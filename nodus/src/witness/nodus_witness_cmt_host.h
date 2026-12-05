@@ -916,8 +916,10 @@ typedef struct {
 } nodus_cmt_evbind_t;
 
 /** N = 83E - 1 blocks (plan 6.5, P-12; E the epoch length): the value the
- *  vote-bound constant carries. WP7 binds the vote constant; until then
- *  this is the approved number, computed from E. */
+ *  vote-bound constant carries — dnac.h DNAC_HF10_MAX_AGE_BLOCKS_OF, the one
+ *  source D7 (param 26) binds, which the penalty arithmetic
+ *  (nodus_witness_v2_slash.h) and the FinalizeBlock(A-1) parameter update
+ *  (nodus_witness_cmt_app.c) read too. */
 int64_t nodus_cmt_hf10_max_age_blocks(int64_t epoch_length);
 
 /** @param active reads the committed rule-set registry (generation >= 7).

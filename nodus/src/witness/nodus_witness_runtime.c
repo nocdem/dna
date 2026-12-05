@@ -771,6 +771,74 @@ static const uint8_t CORE_RULESET_HASH_GTR[DNA_DOM_HASH_LEN] = {
     0x04, 0x91, 0x09, 0xf3, 0xa5, 0x45, 0xc1, 0xab,
     0x4a, 0x9f, 0x30, 0xf2, 0xc0, 0x15, 0x6b, 0x26
 };
+
+/* HF-10 WP7 — the GEN_SLASH SYSTEM (v13) metering policy: generation 6's
+ * policy unchanged (shape v2, seven scalar weights 1, the 2 MiB
+ * max_block_env_bytes, ops 1..9 at weight 1 — neither HF-10 WP3 nor WP4
+ * added a SYSTEM op). Its own sealed object and pinned literal per
+ * generation (selfcheck requires each SYSTEM entry's policy to be ITS
+ * generation's); the bytes equal SYS_METER_POLICY_DIGEST_GTR (the same op
+ * set, control C1 of hf9_vote_oracle.py). */
+#define SYS_POLICY_MAX_OP_GSL 9u
+static dna_meter_policy_t g_sys_policy_gsl;
+static int g_sys_policy_gsl_ready = 0;
+static const uint8_t SYS_METER_POLICY_DIGEST_GSL[DNA_DOM_HASH_LEN] = {
+    /* = SYS_METER_POLICY_DIGEST_GTR: control C1 of hf9_vote_oracle.py */
+    0x0a, 0xa4, 0xc6, 0x90, 0xa0, 0x5a, 0xf8, 0x82,
+    0x7a, 0x32, 0x29, 0x12, 0xa4, 0x02, 0xd8, 0x7b,
+    0x26, 0x42, 0xc9, 0x9e, 0xdc, 0x1d, 0xb8, 0x3f,
+    0x28, 0x71, 0xaf, 0x64, 0xda, 0x18, 0xc3, 0xf8,
+    0xb7, 0x4a, 0x6e, 0x5c, 0x87, 0x0e, 0xdc, 0x34,
+    0x50, 0xae, 0x04, 0x74, 0xa3, 0xc8, 0xd7, 0x27,
+    0x9e, 0xfb, 0x88, 0x4d, 0xf8, 0xb2, 0x85, 0xc8,
+    0x84, 0x8b, 0xef, 0xfb, 0x25, 0x92, 0x27, 0x66
+};
+
+/* HF-10 WP7 — the GEN_SLASH pins (plan §4.1: "SYSTEM and CORE descriptors =
+ * generation-6 ones with rule lists changed as §6-§8 require and
+ * ruleset_version bumped once each (SYSTEM 12 -> 13, CORE 11 -> 12; the
+ * 'must bump both' precedent)"). No §6-§8 rule adds a rule id, a type or an
+ * op (the item code of Z-04, the digest of Z-32 and the output id of Z-22
+ * are call / signing / identity rules the ruleset hash does not commit; the
+ * version bump is the rule, §8.4), so the lists are generation 6's.
+ * Preimages (RulesetDescriptor v2, shared/dnac/domain_wire.h) = the
+ * GEN_TRIE ones with ONLY ruleset_version moved:
+ *   SYSTEM v13: version 2, domain 0, "SYSTEM", abi 1, ruleset_version 13,
+ *              rules {1..9}, types {4,5,6,7,9,10},
+ *              meter_policy_digest = SYS_METER_POLICY_DIGEST_GSL;
+ *   CORE v12:  version 2, domain 1, "DNA_CORE", abi 1, ruleset_version 12,
+ *              rules {1..9}, types {1,2,3,11,12,13}, policy 64 zeros.
+ * No EVM slot. Vote literal: dnac.h DNAC_CFG_RULESET_GEN_SLASH_D (D7,
+ * param 26). The two hashes are computed with the descriptor layout helpers
+ * of shared/dnac/tests/hf9_vote_oracle.py (whose controls reproduce the
+ * pinned generation-4 / -5 / -6 hashes); the generation-7 values rest on
+ * the plan's rule "only ruleset_version bumped" — the oracle labels
+ * generation-6 the same way. The independent HF-10 oracle (HF-10 WP9)
+ * cross-checks them. Selfcheck re-derives them on every start through the
+ * descriptor code, so a build whose tables disagree with them refuses to
+ * start. */
+static const uint8_t SYS_RULESET_HASH_GSL[DNA_DOM_HASH_LEN] = {
+    /* GEN_SLASH SYSTEM v13 ruleset_hash (9610e9f4…19e374) */
+    0x96, 0x10, 0xe9, 0xf4, 0x73, 0xbe, 0x3f, 0xc6,
+    0xba, 0xb7, 0x6c, 0x46, 0x87, 0x1a, 0xf7, 0x71,
+    0x49, 0x74, 0x25, 0x12, 0xea, 0x12, 0xeb, 0x2b,
+    0x55, 0x6a, 0xde, 0x78, 0x37, 0x7e, 0x98, 0xe8,
+    0x1a, 0xeb, 0x05, 0x45, 0xc2, 0x7e, 0xc3, 0x31,
+    0x2f, 0x45, 0x02, 0x21, 0x5f, 0xb2, 0x70, 0xc3,
+    0x18, 0x1d, 0xc9, 0x71, 0x68, 0xfd, 0xed, 0xfa,
+    0xdb, 0xcc, 0xde, 0xd3, 0x84, 0x19, 0xe3, 0x74
+};
+static const uint8_t CORE_RULESET_HASH_GSL[DNA_DOM_HASH_LEN] = {
+    /* GEN_SLASH CORE v12 ruleset_hash (9ae3677a…3299c2) */
+    0x9a, 0xe3, 0x67, 0x7a, 0x1b, 0xfc, 0x45, 0x18,
+    0x42, 0x85, 0x11, 0xaa, 0x24, 0xb3, 0x3e, 0x93,
+    0x2f, 0xbf, 0x80, 0xf7, 0xf9, 0x8c, 0xac, 0xd2,
+    0xca, 0xdb, 0x8e, 0xd2, 0x0a, 0xaf, 0x2f, 0xc4,
+    0x30, 0x9f, 0x34, 0x4b, 0x39, 0x23, 0x58, 0x15,
+    0x5c, 0xb1, 0xc5, 0xab, 0x83, 0xec, 0x49, 0xef,
+    0xbc, 0xcd, 0x94, 0x51, 0xaf, 0x71, 0xf8, 0x4e,
+    0xb9, 0x6b, 0x6e, 0x24, 0x67, 0x32, 0x99, 0xc2
+};
 #endif
 
 /* ── Function tables ────────────────────────────────────────────────── */
@@ -1466,6 +1534,95 @@ static const nodus_domain_runtime_t BUILTIN[] = {
         .state_init  = nodus_rt_core_state_init,
         .adapter     = &NODUS_RT_CORE_ADAPTER,
         .meter_policy = NULL
+    },
+    /* ── HF-10 WP7 — GEN_SLASH (plan docs/plans/approved/2026-12-04-hf10.md
+     * §4.1, §8.4). Never seeded at genesis; it starts judging blocks when
+     * the engine's phase 6b'''''' rewrites the SYSTEM and CORE registry
+     * records FROM GEN_TRIE (NODUS_RT_GEN_SLASH_BASE) at the end of block
+     * A-1 (A = the committed chain_config param-26 row's effective
+     * height). Every hook, adapter, auth implementation and allowlist is
+     * GEN_TRIE's; the descriptors are GEN_TRIE's with ONLY ruleset_version
+     * bumped (SYS_RULESET_HASH_GSL above: no rule id, type or op was added
+     * by HF-10). What the generation changes lives in the readers of
+     * rt->generation (`>= NODUS_RT_GEN_SLASH`): the SYSTEM state-root
+     * hook's composition "NDS.SYS.v8", the 8-pre flush of legs 1-13, the
+     * penalty phases (6d' and the boundary step 1d), the Z-22 wire output
+     * identity, the Z-32 signed digest, the Z-04 failed-item charge. The
+     * version bump is itself a rule (the generation-5 precedent): a pre-A
+     * SYSTEM / CORE leg names v12 / v11 and fails preflight at A, which is
+     * the signing cutover of plan §8.4. No EVM slot. */
+    {
+        .domain_id       = DNA_DOMAIN_SYSTEM,
+        .runtime_kind    = DNA_RUNTIME_NATIVE_BUILTIN,
+        /* ruleset_version 13 — GEN_TRIE's v12 descriptor, version moved
+         * only */
+        .runtime_abi     = NODUS_DOMAIN_RUNTIME_ABI_V1,
+        .ruleset_version = 13,
+        .generation      = NODUS_RT_GEN_SLASH,
+        .ruleset_hash    = { 0 },   /* SYS_RULESET_HASH_GSL via table_get */
+        .descriptor = {
+            .descriptor_version = DNA_RULESET_DESC_VERSION,
+            .domain_id = DNA_DOMAIN_SYSTEM,
+            .name = "SYSTEM",
+            .runtime_abi = NODUS_DOMAIN_RUNTIME_ABI_V1,
+            .ruleset_version = 13,
+            .rule_count = 9, .rule_ids = SYS_RULES_GST,
+            .tx_type_count = 6, .tx_types = SYS_TYPES
+        },
+        .admit = rt_admit_common,
+        .tx_cost = sys_cost,
+        .auth      = nodus_rt_auth_dsa87_v1,
+        /* GEN_STORAGE's {1,2,3}, carried through GEN_ROOTS and GEN_TRIE */
+        .allowed_auth_kinds =
+            NODUS_RT_AUTHKIND_BIT(NODUS_RT_AUTHKIND_DSA87_MULTI_V1) |
+            NODUS_RT_AUTHKIND_BIT(NODUS_RT_AUTHKIND_DSA87_CC_V1) |
+            NODUS_RT_AUTHKIND_BIT(NODUS_RT_AUTHKIND_DSA87_MSIG_V1),
+        .read_plan = nodus_rt_system_read_plan,
+        .exec      = nodus_rt_system_exec,
+        .state_root   = nodus_rt_system_state_root,  /* v8 by generation */
+        .payload_root = nodus_rt_system_payload_root,
+        .asset_check = NULL,
+        .claim_apply = NULL,
+        .invariant   = NULL,
+        .state_init  = NULL,
+        .adapter     = &NODUS_RT_SYSTEM_ADAPTER,
+        .meter_policy = NULL     /* &g_sys_policy_gsl — bound in table_get */
+    },
+    {
+        .domain_id       = DNA_DOMAIN_CORE,
+        .runtime_kind    = DNA_RUNTIME_NATIVE_BUILTIN,
+        /* ruleset_version 12 — GEN_TRIE's v11 descriptor, version moved
+         * only (an EVM envelope's mandatory CORE EVMFUND leg carries it,
+         * so a generation-6-signed EVM envelope fails preflight at A too) */
+        .runtime_abi     = NODUS_DOMAIN_RUNTIME_ABI_V1,
+        .ruleset_version = 12,
+        .generation      = NODUS_RT_GEN_SLASH,
+        .ruleset_hash    = { 0 },   /* CORE_RULESET_HASH_GSL via table_get */
+        .descriptor = {
+            .descriptor_version = DNA_RULESET_DESC_VERSION,
+            .domain_id = DNA_DOMAIN_CORE,
+            .name = "DNA_CORE",
+            .runtime_abi = NODUS_DOMAIN_RUNTIME_ABI_V1,
+            .ruleset_version = 12,
+            .rule_count = 9, .rule_ids = CORE_RULES_GEVM,
+            .tx_type_count = 6, .tx_types = CORE_TYPES
+        },
+        .admit = rt_admit_common,
+        .tx_cost = core_cost,
+        .auth      = nodus_rt_auth_dsa87_v1,
+        .allowed_auth_kinds =
+            NODUS_RT_AUTHKIND_BIT(NODUS_RT_AUTHKIND_DSA87_MULTI_V1) |
+            NODUS_RT_AUTHKIND_BIT(NODUS_RT_AUTHKIND_DSA87_MSIG_V1),
+        .read_plan = nodus_rt_core_read_plan,
+        .exec      = nodus_rt_core_exec,
+        .state_root   = nodus_rt_core_state_root,
+        .payload_root = NULL,
+        .asset_check = nodus_rt_core_asset_check,
+        .claim_apply = nodus_rt_core_claim_apply,
+        .invariant   = nodus_rt_core_invariant,
+        .state_init  = nodus_rt_core_state_init,
+        .adapter     = &NODUS_RT_CORE_ADAPTER,
+        .meter_policy = NULL
     }
 #endif
 };
@@ -1492,6 +1649,8 @@ static const rt_gen_slice_t GEN_SLICES[] = {
                                                    * HF-7 P1d) */
     , { 11, 2 }                                   /* GEN_TRIE (no EVM slot,
                                                    * HF-9 WP3) */
+    , { 13, 2 }                                   /* GEN_SLASH (no EVM slot,
+                                                   * HF-10 WP7) */
 #endif
 };
 #define BUILTIN_GENS ((uint32_t)(sizeof(GEN_SLICES) / sizeof(GEN_SLICES[0])))
@@ -1514,9 +1673,13 @@ _Static_assert(NODUS_RT_GEN_TRIE == 6u &&
                    NODUS_RT_GEN_TRIE_BASE == NODUS_RT_GEN_ROOTS,
                "the GEN_TRIE slice above is generation 6 on GEN_ROOTS — "
                "a merge that renumbers it reorders the slices");
-_Static_assert(BUILTIN_COUNT == 13u,
+_Static_assert(NODUS_RT_GEN_SLASH == 7u &&
+                   NODUS_RT_GEN_SLASH_BASE == NODUS_RT_GEN_TRIE,
+               "the GEN_SLASH slice above is generation 7 on GEN_TRIE — "
+               "a merge that renumbers it reorders the slices");
+_Static_assert(BUILTIN_COUNT == 15u,
                "two 2-slot generations + the EVM one + GEN_STORAGE + "
-               "GEN_ROOTS + GEN_TRIE");
+               "GEN_ROOTS + GEN_TRIE + GEN_SLASH");
 #else
 _Static_assert(BUILTIN_COUNT == 4u, "two 2-slot generations");
 #endif
@@ -1531,6 +1694,7 @@ static const uint8_t *const BUILTIN_PINNED_HASH[] = {
     , SYS_RULESET_HASH_GST, CORE_RULESET_HASH_GST /* GEN_STORAGE        */
     , SYS_RULESET_HASH_GRT, CORE_RULESET_HASH_GRT /* GEN_ROOTS          */
     , SYS_RULESET_HASH_GTR, CORE_RULESET_HASH_GTR /* GEN_TRIE           */
+    , SYS_RULESET_HASH_GSL, CORE_RULESET_HASH_GSL /* GEN_SLASH          */
 #endif
 };
 _Static_assert(sizeof(BUILTIN_PINNED_HASH) / sizeof(BUILTIN_PINNED_HASH[0])
@@ -1546,28 +1710,30 @@ static dna_meter_policy_t *const GEN_SYS_POLICY[] = {
     &g_sys_policy, &g_sys_policy_g2
 #ifdef NODUS_EVM_ENABLED
     , &g_sys_policy_gevm, &g_sys_policy_gst, &g_sys_policy_grt,
-    &g_sys_policy_gtr
+    &g_sys_policy_gtr, &g_sys_policy_gsl
 #endif
 };
 static int *const GEN_SYS_POLICY_READY[] = {
     &g_sys_policy_ready, &g_sys_policy_g2_ready
 #ifdef NODUS_EVM_ENABLED
     , &g_sys_policy_gevm_ready, &g_sys_policy_gst_ready,
-    &g_sys_policy_grt_ready, &g_sys_policy_gtr_ready
+    &g_sys_policy_grt_ready, &g_sys_policy_gtr_ready,
+    &g_sys_policy_gsl_ready
 #endif
 };
 static const uint8_t *const GEN_SYS_POLICY_DIGEST[] = {
     SYS_METER_POLICY_DIGEST, SYS_METER_POLICY_DIGEST_G2
 #ifdef NODUS_EVM_ENABLED
     , SYS_METER_POLICY_DIGEST_GEVM, SYS_METER_POLICY_DIGEST_GST,
-    SYS_METER_POLICY_DIGEST_GRT, SYS_METER_POLICY_DIGEST_GTR
+    SYS_METER_POLICY_DIGEST_GRT, SYS_METER_POLICY_DIGEST_GTR,
+    SYS_METER_POLICY_DIGEST_GSL
 #endif
 };
 static const uint32_t GEN_SYS_POLICY_MAX_OP[] = {
     SYS_POLICY_MAX_OP_G1, SYS_POLICY_MAX_OP_G2
 #ifdef NODUS_EVM_ENABLED
     , SYS_POLICY_MAX_OP_GEVM, SYS_POLICY_MAX_OP_GST, SYS_POLICY_MAX_OP_GRT,
-    SYS_POLICY_MAX_OP_GTR
+    SYS_POLICY_MAX_OP_GTR, SYS_POLICY_MAX_OP_GSL
 #endif
 };
 _Static_assert(sizeof(GEN_SYS_POLICY_MAX_OP) /
@@ -2197,6 +2363,56 @@ int nodus_witness_runtime_selfcheck(void) {
                 (unsigned)NODUS_RT_GEN_TRIE,
                 (unsigned)NODUS_RT_GEN_TRIE_BASE);
     }
+    /* HF-10 WP7 (plan §4.1, P-1): the compiled generation-7 vote literal
+     * D7 re-derives from the generation-7 pins, the 6 -> 7 spec version,
+     * the compiled Foundation owner and GEN7_VOTE_CONSTS — dnac.h
+     * DNAC_CFG_RULESET_GEN_SLASH_D. A test build that overrides the owner
+     * (or whose epoch length has no literal) without that build's D7
+     * stops HERE (the D4 / D5 / D6 rows' coupling). */
+    {
+        uint64_t d = 0;
+        if (nodus_runtime_gen7_vote_digest(&d) != 0)
+            SC_FAIL("selfcheck: the generation-7 vote digest D7 could not "
+                    "be derived");
+        if (d != (uint64_t)DNAC_CFG_RULESET_GEN_SLASH_D)
+            SC_FAIL("selfcheck: the compiled RULESET_GEN_SLASH literal "
+                    "0x%016llx does not re-derive (0x%016llx) from the "
+                    "generation-7 pins, the compiled Foundation owner and "
+                    "the HF-10 constants (epoch length %d)",
+                    (unsigned long long)DNAC_CFG_RULESET_GEN_SLASH_D,
+                    (unsigned long long)d, (int)DNAC_EPOCH_LENGTH);
+    }
+    /* HF-10 WP7: the generation-5 / -6 rule again for generation 7 — every
+     * pre-A envelope is dead at A. SYSTEM and CORE must carry a
+     * generation-7 entry whose ruleset_version exceeds generation 6's
+     * (the EVM domain only through the pair rule, as at generation 5). */
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t dom = t[i].domain_id;
+        const nodus_domain_runtime_t *g7 =
+            nodus_runtime_for_generation(NODUS_RT_GEN_SLASH, dom);
+        const nodus_domain_runtime_t *g6 =
+            nodus_runtime_for_generation(NODUS_RT_GEN_SLASH_BASE, dom);
+        if (g7 && g6 && g7->ruleset_version > g6->ruleset_version)
+            continue;                    /* bumped at generation 7        */
+        if (g7 && !g6)
+            continue;                    /* introduced by generation 7    */
+        if (!g7 && dom == DNA_DOMAIN_EVM) {
+            const nodus_domain_runtime_t *c7 =
+                nodus_runtime_for_generation(NODUS_RT_GEN_SLASH,
+                                             DNA_DOMAIN_CORE);
+            const nodus_domain_runtime_t *c6 =
+                nodus_runtime_for_generation(NODUS_RT_GEN_SLASH_BASE,
+                                             DNA_DOMAIN_CORE);
+            if (c7 && c6 && c7->ruleset_version > c6->ruleset_version)
+                continue;                /* covered by the pair rule      */
+        }
+        SC_FAIL("selfcheck: domain %u has no generation-%u entry with a "
+                "bumped ruleset_version and no pair rule that ties its "
+                "envelopes to one — its generation-%u envelopes would stay "
+                "valid at the generation-7 edge", (unsigned)dom,
+                (unsigned)NODUS_RT_GEN_SLASH,
+                (unsigned)NODUS_RT_GEN_SLASH_BASE);
+    }
 #endif
     return 0;
 }
@@ -2391,6 +2607,45 @@ int nodus_runtime_gen6_vote_digest(uint64_t *d_out) {
                                    foundation, GEN6_VOTE_CONSTS,
                                    (uint32_t)(sizeof(GEN6_VOTE_CONSTS) /
                                               sizeof(GEN6_VOTE_CONSTS[0])),
+                                   d_out);
+}
+
+/* HF-10 WP7 — the compiled constants the generation-7 vote binds, in THIS
+ * order (plan §4.1 HF10_VOTE_CONSTS, §6.4, §6.5, P-9, P-12): the base cut
+ * numerator and denominator, the correlation multiplier, the correlation
+ * window W in epochs, the evidence max age N in blocks (83 E - 1) and its
+ * duration D in nanoseconds. Every entry is dnac.h's ONE definition, which
+ * the penalty arithmetic (nodus_witness_v2_slash.h) and the host's
+ * evidence parameters read too. Two binaries with another cut, window or
+ * evidence bound cannot share a vote value. */
+static const uint64_t GEN7_VOTE_CONSTS[] = {
+    DNAC_HF10_BASE_CUT_NUM,                    /* 0 base cut numerator (1)  */
+    DNAC_HF10_BASE_CUT_DEN,                    /* 1 base cut denominator    */
+    DNAC_HF10_CORR_MULT,                       /* 2 correlation multiplier  */
+    DNAC_HF10_WINDOW_EPOCHS,                   /* 3 W, epochs (84)          */
+    (uint64_t)DNAC_HF10_MAX_AGE_BLOCKS,        /* 4 N = 83 E - 1 blocks     */
+    (uint64_t)DNAC_HF10_MAX_AGE_DURATION_NS    /* 5 D, nanoseconds (1)      */
+};
+_Static_assert(sizeof(GEN7_VOTE_CONSTS) / sizeof(GEN7_VOTE_CONSTS[0]) == 6,
+               "plan §4.1: D7 binds exactly six constants");
+
+int nodus_runtime_gen7_vote_digest(uint64_t *d_out) {
+    if (!d_out) return -1;
+    const nodus_domain_runtime_t *s =
+        nodus_runtime_for_generation(NODUS_RT_GEN_SLASH, DNA_DOMAIN_SYSTEM);
+    const nodus_domain_runtime_t *c =
+        nodus_runtime_for_generation(NODUS_RT_GEN_SLASH, DNA_DOMAIN_CORE);
+    if (!s || !c) return -1;
+    static const uint8_t foundation[] = DNAC_HF6_FOUNDATION_OWNER;
+    _Static_assert(sizeof(foundation) == DNA_ROLEGEN_OWNER_LEN,
+                   "DNAC_HF6_FOUNDATION_OWNER must be exactly 64 bytes");
+    return dna_rolegen_vote_digest(NODUS_RT_GEN_SLASH,
+                                   NODUS_RT_GEN_SLASH_BASE,
+                                   s->ruleset_hash, c->ruleset_hash,
+                                   DNAC_HF10_SWITCH_SPEC_VERSION,
+                                   foundation, GEN7_VOTE_CONSTS,
+                                   (uint32_t)(sizeof(GEN7_VOTE_CONSTS) /
+                                              sizeof(GEN7_VOTE_CONSTS[0])),
                                    d_out);
 }
 #endif

@@ -4560,6 +4560,20 @@ if(NODUS_EVM_ENABLED)
     # length: the compiled DNAC_EPOCH_LENGTH (720, or the whole-build
     # -DDNAC_EPOCH_LENGTH=15).
     register_witness_test(test_v2_slash_chain)
+    # HF-10 WP7, plan rows T-9 / T-5 (docs/plans/approved/2026-12-04-
+    # hf10.md §4.1-§4.3, §15, §16): generation 7 compiled (SYSTEM v13 /
+    # CORE v12), the vote literal D7, the param-26 scalar / grace /
+    # stateful rules, the edge at the end of block A-1 on a seeded S21
+    # ladder chain (registry 6 -> 7, legs 9-13 built, the second gate, the
+    # L1-L8 keys of A-1 kept and flushed, SYS v8), its FAULT branches, and
+    # phase 6d' on generation 7 (and not in the edge block). The chain
+    # sections need E > A7 + 3 (production; SKIPped at E = 15, printed).
+    # No environment, no compile flag beyond NODUS_EVM_ENABLED.
+    register_witness_test(test_hf10_activation)
+    # HF-10 WP7, plan row T-4 (C side): D7 with D6 as control, the
+    # generation-7 hashes and the one-source constants, as typed literals.
+    # The independent oracle of the literals is WP9's. No environment.
+    register_witness_test(test_hf10_kat)
 endif()
 
 # HF-9 WP5, plan row T-10 (docs/plans/approved/2026-11-04-hf9.md §11, §12):

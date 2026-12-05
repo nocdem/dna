@@ -194,15 +194,18 @@ static void t_table(void) {
     unhex64(ORACLE_C1_HEX, C1);
     CHECK(NODUS_RT_GEN_TRIE == 6u &&
           NODUS_RT_GEN_TRIE_BASE == NODUS_RT_GEN_ROOTS); OK();
-    CHECK(NODUS_RT_GEN_MAX == NODUS_RT_GEN_TRIE); OK();
-    CHECK(nodus_runtime_generation_count() == 6u); OK();
+    /* HF-10 WP7 compiled generation 7 above this one: GEN_MAX moved on,
+     * generation 6's slice (index 11-12) did not (test_hf10_activation.c) */
+    CHECK(NODUS_RT_GEN_MAX == NODUS_RT_GEN_SLASH &&
+          NODUS_RT_GEN_SLASH == NODUS_RT_GEN_TRIE + 1u); OK();
+    CHECK(nodus_runtime_generation_count() == 7u); OK();
     size_t n_all = 0, n6 = 0, n5 = 0;
     const nodus_domain_runtime_t *all = nodus_runtime_all_table(&n_all);
     const nodus_domain_runtime_t *g6 =
         nodus_runtime_generation_table(NODUS_RT_GEN_TRIE, &n6);
     const nodus_domain_runtime_t *g5 =
         nodus_runtime_generation_table(NODUS_RT_GEN_ROOTS, &n5);
-    CHECK(all && n_all == 13u); OK();
+    CHECK(all && n_all == 15u); OK();
     CHECK(g5 && n5 == 2u && g5 == &all[9]); OK();
     CHECK(g6 && n6 == 2u && g6 == &all[11]); OK();
     CHECK(g6[0].domain_id == DNA_DOMAIN_SYSTEM &&
@@ -420,7 +423,7 @@ static uint64_t eff_ok(uint64_t floor_h) {
 
 static void t_param24(void) {
     const uint8_t P = (uint8_t)DNAC_CFG_RULESET_GEN_TRIE;
-    CHECK(P == 24u && DNAC_CFG_PARAM_MAX_ID == 25); OK();
+    CHECK(P == 24u && DNAC_CFG_PARAM_MAX_ID == 26); OK();
     CHECK(dnac_cfg_param_read_by_consensus(P)); OK();
     /* scalar: exactly D6 */
     CHECK(nodus_chain_config_scalar_rules(

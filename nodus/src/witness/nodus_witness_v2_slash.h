@@ -57,21 +57,32 @@
 extern "C" {
 #endif
 
-/* ── chain constants (plan §6.4, §6.5; bound into the generation-7 vote by
- *    WP7 — "HF10_VOTE_CONSTS") ─────────────────────────────────────────── */
+/* ── chain constants (plan §6.4, §6.5; bound into the generation-7 vote as
+ *    HF10_VOTE_CONSTS). The ONE source is dnac.h (DNAC_HF10_*): the vote
+ *    literal D7, this module and the host's evidence parameters all read
+ *    those names, so the vote binds exactly what the engine computes. ──── */
 
 /** S = 2^32, the fixed-point scale of q and of the correlation (P-8). */
 #define NODUS_V2_SLASH_SCALE            ((uint64_t)1 << 32)
-/** Base cut: floor(B / 100) (R2: 1%). */
-#define NODUS_V2_SLASH_BASE_DEN         ((uint64_t)100)
+/** Base cut: floor(B · 1 / 100) (R2: 1%). */
+#define NODUS_V2_SLASH_BASE_NUM         ((uint64_t)DNAC_HF10_BASE_CUT_NUM)
+#define NODUS_V2_SLASH_BASE_DEN         ((uint64_t)DNAC_HF10_BASE_CUT_DEN)
 /** Correlation multiplier: min(3 · Q, S) (R2, electra process_slashings). */
-#define NODUS_V2_SLASH_CORR_MULT        ((uint64_t)3)
+#define NODUS_V2_SLASH_CORR_MULT        ((uint64_t)DNAC_HF10_CORR_MULT)
 /** W = ceil(N / E) + 1 = 84 epochs: the correlation window (P-9). */
-#define NODUS_V2_SLASH_WINDOW_EPOCHS    ((uint64_t)84)
+#define NODUS_V2_SLASH_WINDOW_EPOCHS    ((uint64_t)DNAC_HF10_WINDOW_EPOCHS)
 /** N = 83 E - 1 blocks, the evidence max age (P-12). The same number the
  *  host binds as nodus_cmt_hf10_max_age_blocks (WP2). */
 #define NODUS_V2_SLASH_MAX_AGE_BLOCKS \
-    (((uint64_t)83 * (uint64_t)DNAC_EPOCH_LENGTH) - 1u)
+    ((uint64_t)DNAC_HF10_MAX_AGE_BLOCKS)
+/** D = 1 ns, the evidence max-age duration (P-12, DV-18): both halves of
+ *  the reference's expiry must be exceeded, so with strictly increasing
+ *  block time the block half N alone decides. */
+#define NODUS_V2_SLASH_MAX_AGE_DURATION_NS \
+    ((int64_t)DNAC_HF10_MAX_AGE_DURATION_NS)
+_Static_assert(DNAC_HF10_BASE_CUT_NUM == 1u,
+               "the base cut is floor(B / DEN): the engine computes it "
+               "without the numerator, so the vote's numerator is 1");
 /** The bound-coin probe covers at most floor((N + 2) / E) + 1 = 84
  *  boundaries (plan §6.6, P-18). */
 #define NODUS_V2_SLASH_COIN_PROBE_MAX   ((uint64_t)84)

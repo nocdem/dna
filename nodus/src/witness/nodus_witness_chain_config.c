@@ -70,7 +70,7 @@
 #define CC_MAX_ACTIVE               DNA_MAX_ACTIVE_VALIDATORS
 
 #define CC_PURPOSE_TAG_LEN          16
-#define CC_PARAM_MAX_ID            25
+#define CC_PARAM_MAX_ID            26
 #define CC_PARAM_MAX_TXS            1
 #define CC_PARAM_BLOCK_INTERVAL     2
 #define CC_PARAM_INFLATION_START    3
@@ -101,6 +101,7 @@
                                            * DNAC_CFG_MLDSA_ACTIVE */
 #define CC_PARAM_RULESET_GEN_TRIE  24     /* HF-9 — DNAC_CFG_RULESET_GEN_TRIE */
 #define CC_PARAM_STORAGE_COPIES    25     /* HF-9 — DNAC_CFG_STORAGE_COPIES */
+#define CC_PARAM_RULESET_GEN_SLASH 26     /* HF-10 — DNAC_CFG_RULESET_GEN_SLASH */
 /* Number of per-param cache rows dimensions: param ids are 1..CC_PARAM_MAX_ID
  * and index 0 is unused, so the arrays are CC_PARAM_MAX_ID + 1 wide.
  * HF-4 grew it 9 -> 14 (design 2026-10-02-onchain-names-design.md rev 4
@@ -112,7 +113,8 @@
  * 19 STAKE_MIN, 20 POWER_CAP_BPS, 21 STORAGE_BOND) and HF-7 22 -> 23 (id
  * 22 RULESET_GEN_ROOTS) and the ML-DSA-87 precompile 23 -> 24 (id 23
  * MLDSA_ACTIVE) and HF-9 24 -> 26 (ids 24 RULESET_GEN_TRIE, 25
- * STORAGE_COPIES) through the same derivation. Slot 16 stays:
+ * STORAGE_COPIES) and HF-10 26 -> 27 (id 26 RULESET_GEN_SLASH) through the
+ * same derivation. Slot 16 stays:
  * RETIRED id 16 is still READ (any committed row refuses the param-18
  * vote). */
 #define CC_PARAM_SLOTS              (CC_PARAM_MAX_ID + 1)
@@ -222,6 +224,8 @@ _Static_assert(CC_PARAM_RULESET_GEN_TRIE == DNAC_CFG_RULESET_GEN_TRIE,
                "CC_PARAM_RULESET_GEN_TRIE drift vs dnac param id");
 _Static_assert(CC_PARAM_STORAGE_COPIES == DNAC_CFG_STORAGE_COPIES,
                "CC_PARAM_STORAGE_COPIES drift vs dnac param id");
+_Static_assert(CC_PARAM_RULESET_GEN_SLASH == DNAC_CFG_RULESET_GEN_SLASH,
+               "CC_PARAM_RULESET_GEN_SLASH drift vs dnac param id");
 /* HF-9 param 25: the vote range and default are dnac.h's, one definition */
 _Static_assert(DNAC_CFG_MIN_STORAGE_COPIES <= DNAC_STORAGE_COPIES_DEFAULT &&
                DNAC_STORAGE_COPIES_DEFAULT <= DNAC_CFG_MAX_STORAGE_COPIES,
@@ -913,6 +917,20 @@ int nodus_chain_config_scalar_rules(uint8_t param_id, uint64_t new_value,
             if (new_value != (uint64_t)DNAC_CFG_RULESET_GEN_TRIE_D)
                 return -1;
             break;
+        case CC_PARAM_RULESET_GEN_SLASH:
+            /* HF-10 (plan docs/plans/approved/2026-12-04-hf10.md §4.1, P-1
+             * approved): EXACTLY the compiled generation-7 vote literal
+             * D7, the param-24 shape — the vote names its target (the
+             * generation-7 pins, the 6 -> 7 procedure, the Foundation
+             * owner and the six HF-10 constants, N = 83 E - 1 of the
+             * compiled epoch length included). A binary whose generation 7
+             * differs refuses here, at the vote block. Pure: the literal,
+             * never a hash. The single-use / HF-2 / generation-6 /
+             * boundary rules need chain state:
+             * nodus_chain_config_stateful_rules_ex. */
+            if (new_value != (uint64_t)DNAC_CFG_RULESET_GEN_SLASH_D)
+                return -1;
+            break;
         case CC_PARAM_STORAGE_COPIES:
             /* HF-9 (plan §7.1): [4, 16] inclusive — D4 "range 4..16".
              * "Votable only while generation >= 6 judges the vote" needs
@@ -1100,6 +1118,12 @@ uint64_t nodus_chain_config_grace_for_param(uint8_t param_id) {
              * "4.24." (docs/plans/decisions/2026-11-04-hf9-scope.md; plan
              * §1 D25) — NOT param 22's ERGONOMIC class. Its own return,
              * never the default: branch. */
+            return (uint64_t)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS;
+        case CC_PARAM_RULESET_GEN_SLASH:
+            /* HF-10 — SAFETY, 17280 blocks: the param-24 class (plan
+             * §4.1; answers record item 6: P-1 approved as listed, grace
+             * class SAFETY 17280). Its own return, never the default:
+             * branch. */
             return (uint64_t)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS;
         case CC_PARAM_STORAGE_COPIES:
             /* HF-9 — ONE EPOCH exactly: the operator's decision
@@ -1381,6 +1405,35 @@ int nodus_chain_config_stateful_rules_ex(uint8_t param_id,
             }
             /* (e) A must not be an epoch boundary either: A is the first
              * block under the generation-6 rules (param 22's (e)).
+             * effective != 0 here by (d). */
+            if ((effective_block_height % (uint64_t)DNAC_EPOCH_LENGTH) == 0)
+                return -1;
+            return 0;
+        case CC_PARAM_RULESET_GEN_SLASH:
+            /* HF-10 (plan docs/plans/approved/2026-12-04-hf10.md §4.1, P-1
+             * approved; "param-24 rules (F-54)"): the param-24 rules over
+             * the generation-7 facts. */
+            /* (b) HF-2 active at the vote height (param 24's (b)) */
+            if (!hf2_active) return -1;
+            /* (c) judged under generation EXACTLY 6 (NODUS_RT_GEN_SLASH_
+             * BASE = GEN_TRIE): phase 6b'''''' switches SYSTEM / CORE
+             * FROM it, and nodus_witness_domreg_generation_switch FAULTs
+             * every node at A-1 if the registry is elsewhere — this rule
+             * keeps that FAULT unreachable. It also keeps the generation-7
+             * edge out of the generation-6 edge's block: a vote judged at
+             * generation 6 is committed at or after the generation-6
+             * edge's A, so its own A'-1 >= A > A-1 (the generation-6
+             * edge's block). A synthetic or unresolved runtime reads 0. */
+            if (judging_generation != NODUS_RT_GEN_SLASH_BASE) return -1;
+            /* (d) A-1 must not be an epoch boundary: A-1 is the edge block */
+            if (effective_block_height == 0) return -1;
+            {
+                uint64_t h1 = effective_block_height - 1u;
+                if (h1 != 0 && (h1 % (uint64_t)DNAC_EPOCH_LENGTH) == 0)
+                    return -1;
+            }
+            /* (e) A must not be an epoch boundary either: A is the first
+             * block under the generation-7 rules (param 24's (e)).
              * effective != 0 here by (d). */
             if ((effective_block_height % (uint64_t)DNAC_EPOCH_LENGTH) == 0)
                 return -1;

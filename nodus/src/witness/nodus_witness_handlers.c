@@ -2480,9 +2480,10 @@ static int hf4_tip(nodus_witness_t *w, uint64_t *tip) {
  * RULESET_EDGES param 9 -> NODUS_RT_GEN_2; phase_6b_evm_activation param
  * 14 -> NODUS_RT_GEN_EVM; phase_6b_gen4_edge param 18 ->
  * NODUS_RT_GEN_STORAGE; phase_6b_gen5_edge param 22 -> NODUS_RT_GEN_ROOTS;
- * the generation-6 edge param 24 -> NODUS_RT_GEN_TRIE).
+ * the generation-6 edge param 24 -> NODUS_RT_GEN_TRIE; the generation-7
+ * edge param 26 -> NODUS_RT_GEN_SLASH).
  * Every id and generation number is defined in every build; a build
- * without NODUS_EVM_ENABLED reports a 14/18/22/24 row it could not itself
+ * without NODUS_EVM_ENABLED reports a 14/18/22/24/26 row it could not itself
  * execute (it stops at that edge) — the report is still the chain's. */
 static const struct {
     uint8_t  param_id;
@@ -2493,11 +2494,12 @@ static const struct {
     { (uint8_t)DNAC_CFG_RULESET_GEN_ROLES, NODUS_RT_GEN_STORAGE },
     { (uint8_t)DNAC_CFG_RULESET_GEN_ROOTS, NODUS_RT_GEN_ROOTS   },
     { (uint8_t)DNAC_CFG_RULESET_GEN_TRIE,  NODUS_RT_GEN_TRIE    },
+    { (uint8_t)DNAC_CFG_RULESET_GEN_SLASH, NODUS_RT_GEN_SLASH   },
 };
 #define RULESET_SWITCH_N \
     (sizeof(RULESET_SWITCH_PARAMS) / sizeof(RULESET_SWITCH_PARAMS[0]))
-_Static_assert(RULESET_SWITCH_N == 5,
-               "ruleset_next_switch binds exactly five switch params");
+_Static_assert(RULESET_SWITCH_N == 6,
+               "ruleset_next_switch binds exactly six switch params");
 
 /* The committed generation-switch row with the smallest effective_block
  * above `tip` (ties: the smaller param_id). 0 with *ng = *nh = 0 when
@@ -2512,7 +2514,8 @@ static int ruleset_next_switch(nodus_witness_t *w, uint64_t tip,
     if (tip > (uint64_t)INT64_MAX) return -1;
     if (sqlite3_prepare_v2(w->db,
             "SELECT param_id, effective_block FROM chain_config_history "
-            "WHERE param_id IN (?1, ?2, ?3, ?4, ?5) AND effective_block > ?6 "
+            "WHERE param_id IN (?1, ?2, ?3, ?4, ?5, ?6) "
+            "AND effective_block > ?7 "
             "ORDER BY effective_block, param_id LIMIT 1",
             -1, &st, NULL) != SQLITE_OK) {
         sqlite3_finalize(st);
@@ -5241,6 +5244,16 @@ static int v3b_item(v3b_ctx_t *c, uint32_t i, uint32_t *gidx,
             if (v3b_env_ids(c, *gidx, wire, intent) != 0) return -1;
             has_w = has_in = true;
             (*gidx)++;
+            /* HF-10 Z-22: the wire-output identity of the generation that
+             * judged THIS block (NULL below generation 7) */
+            uint8_t oid_chain_buf[DNA_CHAIN_ID_LEN];
+            const uint8_t *oid_chain = NULL;
+            if (nodus_rt_native_block_oid_chain(c->w, c->height,
+                                                oid_chain_buf,
+                                                &oid_chain) != 0)
+                return v3b_fail(c, NODUS_ERR_INTERNAL_ERROR,
+                                "the generation that judged this block "
+                                "cannot be read");
             for (uint16_t l = 0; l < c->view->leg_count; l++) {
                 uint32_t dom = c->view->leg[l].domain_id;
                 nodus_rt_leg_desc_t *d =
@@ -5250,8 +5263,9 @@ static int v3b_item(v3b_ctx_t *c, uint32_t i, uint32_t *gidx,
                     (d == c->desc_evm && evm))
                     return v3b_fail(c, NODUS_ERR_INTERNAL_ERROR,
                                     "an applied envelope repeats a domain");
-                int drc = nodus_rt_native_describe_leg(c->view, l, c->height,
-                                                       intent, d);
+                int drc = nodus_rt_native_describe_leg_ex(c->view, l,
+                                                          c->height, intent,
+                                                          oid_chain, d);
                 if (drc != 0)
                     return v3b_fail(c, NODUS_ERR_INTERNAL_ERROR,
                                     drc == -2
