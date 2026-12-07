@@ -891,13 +891,17 @@ int nodus_cmt_evidence_to_abci(nodus_cmt_blockexec_t *ctx,
 /* ══ HF-10 WP2 — the evidence pool bound to the node's stores ═════════ */
 
 /**
- * The evidence pool (cmt_evpool.c) over the node's SQLite stores. Three
- * narrow accessors read tables that WP1's schema S21 creates; this file
- * creates none:
+ * The evidence pool (cmt_evpool.c) over the node's SQLite stores. Narrow
+ * accessors read tables that WP1's schema S21 creates; this file creates
+ * none:
  *   `v2_evidence_committed(hash BLOB PRIMARY KEY, height INTEGER)` — the
  *     ROOTED committed-evidence set (plan 5.5, DV-11), read only;
  *   `v2_evidence_pending(height INTEGER, hash BLOB, bytes BLOB,
- *     PRIMARY KEY (height, hash))` — the node-local pending pool.
+ *     PRIMARY KEY (height, hash))` — the node-local pending pool;
+ *   `v2_evidence_dupkey(height INTEGER, semkey BLOB,
+ *     PRIMARY KEY (height, semkey))` — node-local keys of committed
+ *     duplicate-vote pairs (operator 2026-12-07), read for intake, gossip
+ *     and the proposer's own selection only, never for block validity.
  * Headers, canonical commits and validator sets come from the CometBFT
  * block and state stores. Every read is of committed state after the last
  * committed block, outside any open block transaction (WP0 note U-15).

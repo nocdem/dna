@@ -778,8 +778,9 @@ static int test_migration(void) {
     CHECK(q1(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
                  "name IN ('v2_slash_record', 'v2_evidence_committed', "
                  "'v2_evidence_pending', 'v2_trie_state_g7', "
-                 "'v2_trie_dirty2', 'v2_validator_totals')") == 6,
-          "A2: the six S21 tables");
+                 "'v2_trie_dirty2', 'v2_validator_totals', "
+                 "'v2_evidence_dupkey')") == 7,
+          "A2: the seven S21 tables");
     CHECK(q1(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' "
                  "AND name LIKE 'v2_trie_l%'") == 42,
           "A2: 24 + 18 trie triggers");

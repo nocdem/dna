@@ -85,7 +85,7 @@ typedef struct {
     size_t   len;
 } ent_t;
 
-#define MAXDUP 16
+#define MAXDUP 64   /* room for t_long_lists' 17 committed pairs */
 
 typedef struct {
     int64_t he;
@@ -932,6 +932,14 @@ static int t_long_lists(mock_t *m)
     CHECK(cmt_pb_evidence_list_marshal(&lv, msg, 1u << 20, &mlen) == CMT_OK &&
           mlen < CMT_EVR_MAX_MSG_BYTES, "17-item message");
     ar.buf = abuf; ar.cap = mlen + 1u; ar.used = 0;
+    /* the block loop above committed all 17 pairs, so their keys are in the
+     * node-local committed-pair table (operator 2026-12-07): a re-receive is
+     * "already known" - a success that stores nothing */
+    CHECK(m->n_dup == 17, "the 17 committed pairs are in the key table");
+    CHECK(cmt_evr_receive(&p, msg, mlen, &scratch, &ar) == CMT_OK && m->n_ent == 0,
+          "17 committed pairs re-received: known, nothing stored, no disconnect");
+    ar.used = 0;
+    m->n_dup = 0;               /* the cases below need 17 fresh pairs */
     CHECK(cmt_evr_receive(&p, msg, mlen, &scratch, &ar) == CMT_OK && m->n_ent == 17,
           "17 valid items: accepted, the sender is not disconnected");
     ar.used = 0;

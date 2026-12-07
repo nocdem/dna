@@ -2388,6 +2388,10 @@ static int t_evidence_resend(void)
     mock_init(&p2);
     mock_init(&w2[0]);
     p2.resend = w2[0].resend = true;
+    /* both nodes defer (st 2) until the script changes below: an empty
+     * script would settle on the first send and nothing would be resent */
+    p2.script[0] = w2[0].script[0] = RS_DEFER;
+    p2.script_n  = w2[0].script_n  = 1u;
     pp    = peer_of(&p2, "primary");
     wp[0] = peer_of(&w2[0], "witness");
     T(cmt_light_client_new_from_trusted_store((const uint8_t *)CHAIN,
