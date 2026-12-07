@@ -34,6 +34,11 @@
  *    record' (K24 D3)") and — since HF-10 (plan §5.4, R25, P-17) — ALSO
  *    sends a light-client-attack evidence, best effort, over the
  *    provider's pinned session; a failed send changes no return value.
+ *    The light client itself, since the operator's decision of 2026-12-07,
+ *    no longer sends once: through the two OPTIONAL rows `record_evidence`
+ *    and `send_evidence` below it records once and RESENDS, once per its
+ *    own locked call, until the node settles the evidence (an adaptation
+ *    from the reference, which sends once).
  *    The argument type is the port's `types.Evidence` wire counterpart,
  *    `cmt_pb_evidence_t` (cmt_pb.h). The ONLY evidence the reference's
  *    light client ever reports is LightClientAttackEvidence
@@ -80,6 +85,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 #include "cmt_tmhash.h"          /* CMT_OK / CMT_REJECT / CMT_FAULT       */
 #include "cmt_pb.h"              /* cmt_pb_evidence_t                     */
@@ -156,6 +162,30 @@ typedef struct {
      *  LightClientAttackEvidence.
      *  @return CMT_OK, CMT_REJECT, CMT_FAULT on NULL. */
     int (*report_evidence)(void *ctx, const cmt_pb_evidence_t *ev);
+
+    /* ── HF-10 resend rows (operator 2026-12-07; ADAPTATION from the
+     *    reference, whose light client sends once, best effort). BOTH rows
+     *    are OPTIONAL: the light client uses them only when BOTH are
+     *    non-NULL, and otherwise calls `report_evidence` exactly once per
+     *    evidence (the contract above, unchanged for every other caller).
+     *    A client that has the two rows calls `record_evidence` once per
+     *    evidence and `send_evidence` once per call of its own that runs
+     *    while the attack lock is held, until the node settles it. */
+
+    /** The LOCAL RECORD of `ReportEvidence` alone (no send): called once
+     *  per evidence. @return CMT_OK, CMT_FAULT on NULL. */
+    int (*record_evidence)(void *ctx, const cmt_pb_evidence_t *ev);
+
+    /** ONE send of a light-client-attack evidence to this provider's node.
+     *  `*settled` is true only when the node answered that it holds the
+     *  evidence or has judged it invalid (answer 0 or 1 of the node's
+     *  evidence method); a deferral (2), an error answer such as a rate
+     *  limit, a transport failure, a client that is not ready and a
+     *  malformed reply all leave it false. Sends nothing for a body that
+     *  is not a light-client-attack evidence.
+     *  @return CMT_OK (whatever `*settled` says); CMT_FAULT on NULL. */
+    int (*send_evidence)(void *ctx, const cmt_pb_evidence_t *ev,
+                         bool *settled);
 } cmt_light_provider_t;
 
 #ifdef __cplusplus

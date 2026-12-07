@@ -10980,7 +10980,22 @@ was sent to any provider** (DD4; Kurultay #25 item 2 / K24 D3 "stop + local reco
 HF-10 the client sends the reference's `LightClientAttackEvidence` (not this local record
 encoding, which stays off every wire) best effort to every provider it holds, AFTER the lock
 and the durable-record attempt** (`detect_divergence`, `cmt_light_client.c`;
-`cmt_light_detector_send_evidence`; see "HF-10" below). The attack error still says an attack
+`cmt_light_detector_send_evidence`; see "HF-10" below). **The send is repeated until each
+node settles it** (operator decision 2026-12-07; an adaptation from the reference, whose light
+client sends once, best effort): a node at the chain tip answers "not judgeable now" (st 2)
+and stores nothing, so one send can be lost. The client keeps, per evidence and per provider,
+whether that node SETTLED it (answered st 0 or st 1; st 2, a rate-limit error, a transport
+failure, a client that is not ready and a malformed reply do not settle) and, on every call
+of its own that runs while the lock is held (`update`, `verify_light_block_at_height`,
+`cleanup`, `attack_clear`), sends each unsettled evidence to each unsettled provider once —
+no timer, no sleep, no loop inside a call, no result changed. The local record
+(`evidence_recorded`) is made once per evidence and provider through the optional provider
+rows `record_evidence` / `send_evidence` (`cmt_light_provider.h`); a provider without them
+gets `report_evidence` once, as before. After a restart the lock comes from the store with no
+record in memory: the first locked call reads the newest uncleared record back (optional
+store row `attack_record`, decoded by `cmt_light_attack_record_decode`) and resumes (settled
+state is not stored; one extra send is answered "already known"); a store without the row is
+logged and sends nothing. The attack error still says an attack
 was detected and recorded on this node, not that anyone was told.
 DD1 is K25-3's full-vector priority comparison (the reference's ProposerPriorityHash
 writes every varint at offset 0, `types/validator_set.go:392-398`). **DD2, the wait:** on

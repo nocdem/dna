@@ -674,7 +674,24 @@ typedef struct tmock {
      * failure of the provider, D6) to every request. */
     struct tmock              *arm;
     bool                       fault_armed;
+    /* HF-10 resend (operator 2026-12-07): when `resend` is set the mock
+     * offers the two OPTIONAL provider rows. `rec_calls` counts
+     * record_evidence, `send_calls` counts send_evidence; each send's body
+     * is validated as the node's intake validates it and its hash is kept
+     * (first eight sends). `script[i]` is the answer to send number i (the
+     * last entry repeats; an empty script settles): RS_DEFER = the node
+     * answered st 2, RS_SETTLED = st 0 / 1, RS_FAULT = the send fails
+     * (a transport failure or a rate limit). */
+    bool                       resend;
+    size_t                     rec_calls;
+    size_t                     send_calls;
+    size_t                     send_valid;
+    uint8_t                    send_hash[8][CMT_TMHASH_SIZE];
+    int                        script[4];
+    size_t                     script_n;
 } tmock_t;
+
+enum { RS_DEFER = 0, RS_SETTLED = 1, RS_FAULT = 2 };
 
 static void mock_init(tmock_t *m)
 {
@@ -839,6 +856,47 @@ static int mock_report_evidence(void *ctx, const cmt_pb_evidence_t *ev)
     return CMT_OK;
 }
 
+/* HF-10 resend rows of the mock (see tmock_t). */
+static int mock_record_evidence(void *ctx, const cmt_pb_evidence_t *ev)
+{
+    tmock_t *m = ctx;
+
+    if (m == NULL || ev == NULL) {
+        return CMT_FAULT;
+    }
+    m->rec_calls++;
+    return CMT_OK;
+}
+
+static int mock_send_evidence(void *ctx, const cmt_pb_evidence_t *ev,
+                              bool *settled)
+{
+    tmock_t *m = ctx;
+    size_t   i;
+    int      answer = RS_SETTLED;
+
+    if (m == NULL || ev == NULL || settled == NULL) {
+        return CMT_FAULT;
+    }
+    *settled = false;
+    i = m->send_calls++;
+    if (ev->has_light_client_attack_evidence &&
+        cmt_evidence_item_validate(ev) == CMT_OK) {
+        m->send_valid++;
+        if (i < 8u) {
+            (void)cmt_evidence_item_hash(ev, m->send_hash[i]);
+        }
+    }
+    if (m->script_n > 0u) {
+        answer = m->script[i < m->script_n ? i : m->script_n - 1u];
+    }
+    if (answer == RS_FAULT) {
+        return CMT_FAULT;
+    }
+    *settled = answer == RS_SETTLED;
+    return CMT_OK;
+}
+
 /* The `cmt_lca_hash` of a record's evidence: what the node's pool keys the
  * evidence it received by. */
 static int record_hash(const cmt_light_attack_evidence_t *ev,
@@ -893,6 +951,10 @@ static cmt_light_client_peer_t peer_of(tmock_t *m, const char *id)
     p.provider.chain_id        = mock_chain_id;
     p.provider.light_block     = mock_light_block;
     p.provider.report_evidence = mock_report_evidence;
+    if (m->resend) {
+        p.provider.record_evidence = mock_record_evidence;
+        p.provider.send_evidence   = mock_send_evidence;
+    }
     p.id                       = (const uint8_t *)id;
     p.id_len                   = strlen(id);
     return p;
@@ -2132,6 +2194,242 @@ out:
     return ret;
 }
 
+/* ══ 15a. HF-10 resend — evidence is kept and resent until settled ═══ */
+
+/* The lunatic attack with both providers offering the resend rows; `ps` and
+ * `ws` are the scripts (RS_*) of the primary and the witness. */
+static void resend_mocks(tmock_t *p, tmock_t *w, const int *ps, size_t pn,
+                         const int *wsn, size_t wn)
+{
+    mock_chain(w, &F->a, 10);
+    mock_lunatic_primary(p);
+    p->resend = true;
+    w->resend = true;
+    memcpy(p->script, ps, pn * sizeof(int));
+    p->script_n = pn;
+    memcpy(w->script, wsn, wn * sizeof(int));
+    w->script_n = wn;
+}
+
+/*
+ * PROVES (operator decision 2026-12-07, cmt_light_detector.h DD4 RESEND,
+ * cmt_light_client.h D20), on the lunatic attack (two evidences: against
+ * the primary and against the witness, each sent to both providers):
+ *   A. the primary answers "not judgeable now" twice and then settles; the
+ *      witness settles at once. Detection: two sends each. First locked
+ *      call: the primary is sent both evidences again (4 in all) and
+ *      settles; the witness is NOT sent again (2). Second locked call:
+ *      nothing is sent (4 / 2). Every send carries the record's evidence
+ *      (hash equal; the resent bytes are the same evidence). The two
+ *      providers settle independently (d). The local record is made once
+ *      per evidence and provider and never again (e: rec_calls stays 2).
+ *   B. a primary that never settles (st 2) and a witness whose send fails
+ *      (transport failure / rate limit) are sent once per evidence on EVERY
+ *      locked call, never twice in one call, with no further local record
+ *      (c); once the primary's script turns to "settled" it gets one more
+ *      send and then none, while the witness goes on (independence).
+ *      Update, verify-at-height, cleanup and the clear are all locked-call
+ *      sites (one send per evidence per call).
+ *   C. a RESTART: a new client on the same store (an uncleared record, no
+ *      record in memory) resumes from the stored record — the evidence
+ *      sent is the original attack's (hash equal) — and stops when settled;
+ *      a store without the read row sends nothing and stays locked.
+ *   D. the clear drops the resend state: after the clear a cleared client
+ *      sends nothing.
+ * HOW IT CAN LIE: the answers are scripted by this mock, not a node's; a
+ * hash compare proves the same evidence was sent, not that a real node
+ * would store it (test_cmt_evpool.c covers the node's pool). The st
+ * classification itself (0/1 settled, 2 / error / malformed not) is pinned
+ * in test_hf10_client_evidence.c.
+ */
+static int t_evidence_resend(void)
+{
+    static const int                 DEFER2_THEN_OK[3] = { RS_DEFER, RS_DEFER,
+                                                           RS_SETTLED };
+    static const int                 OK1[1]    = { RS_SETTLED };
+    static const int                 DEFER1[1] = { RS_DEFER };
+    static const int                 FAULT1[1] = { RS_FAULT };
+    tmock_t                          p, w[1], p2, w2[1];
+    tstore_t                         s;
+    cmt_light_client_options_t       o;
+    cmt_light_client_t              *c = NULL;
+    cmt_light_client_error_t         e;
+    cmt_light_client_peer_t          pp, wp[1];
+    cmt_light_store_t                no_row;
+    const cmt_light_attack_record_t *r;
+    const char                      *wid[1] = { "witness" };
+    uint8_t                          h0[CMT_TMHASH_SIZE], h1[CMT_TMHASH_SIZE];
+    bool                             adv = true;
+    int                              ret = 1;
+
+    /* ── A ── */
+    if (store_open(&s) != 0) {
+        return 1;
+    }
+    resend_mocks(&p, &w[0], DEFER2_THEN_OK, 3, OK1, 1);
+    opts_default(&o);
+    T(new_client(&p, "primary", w, wid, 1, &o, &s, &c, &e) == CMT_OK, "A init");
+    T(cmt_light_client_verify_light_block_at_height(c, 10, t_at(HOUR), g_out,
+                                                    &e) == CMT_REJECT &&
+      e.code == CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK, "A attack");
+    r = cmt_light_client_attack_record(c);
+    T(r != NULL && r->has_against_witness &&
+      record_hash(&r->against_primary, h0) == 0 &&
+      record_hash(&r->against_witness, h1) == 0, "A record hashes");
+    T(p.send_calls == 2u && w[0].send_calls == 2u &&
+      p.rec_calls == 2u && w[0].rec_calls == 2u,
+      "A detection: two sends and two records on each provider");
+    T(p.evidence_calls == 0u && w[0].evidence_calls == 0u,
+      "A: report_evidence is not used when the resend rows exist");
+    T(cmt_light_client_update(c, t_at(HOUR), g_out, &adv, &e) == CMT_REJECT &&
+      e.code == CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED, "A locked call 1 refused");
+    T(p.send_calls == 4u && w[0].send_calls == 2u,
+      "A call 1: the primary is sent both again, the settled witness is not");
+    T(cmt_light_client_verify_light_block_at_height(c, 5, t_at(HOUR), g_out,
+                                                    &e) == CMT_REJECT &&
+      e.code == CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED, "A locked call 2 refused");
+    T(cmt_light_client_cleanup(c) == CMT_REJECT, "A cleanup refused");
+    T(p.send_calls == 4u && w[0].send_calls == 2u,
+      "A calls 2 and 3: settled everywhere, nothing is sent");
+    T(p.rec_calls == 2u && w[0].rec_calls == 2u,
+      "A: the local record was made once per evidence, not per resend");
+    T(p.send_valid == 4u && w[0].send_valid == 2u,
+      "A: every send is a body the node's intake accepts");
+    T(memcmp(p.send_hash[0], h0, sizeof(h0)) == 0 &&
+      memcmp(p.send_hash[1], h1, sizeof(h1)) == 0 &&
+      memcmp(p.send_hash[2], h0, sizeof(h0)) == 0 &&
+      memcmp(p.send_hash[3], h1, sizeof(h1)) == 0 &&
+      memcmp(w[0].send_hash[0], h0, sizeof(h0)) == 0 &&
+      memcmp(w[0].send_hash[1], h1, sizeof(h1)) == 0,
+      "A: the resends carry the record's two evidences, in order");
+    /* D — the clear drops the resend state and unlocks */
+    T(cmt_light_client_attack_clear(c) == CMT_OK &&
+      !cmt_light_client_attack_locked(c), "A clear");
+    T(p.send_calls == 4u && w[0].send_calls == 2u,
+      "A clear: settled evidence is not sent again");
+    cmt_light_client_free(c);
+    c = NULL;
+    store_close(&s);
+
+    /* ── B ── */
+    if (store_open(&s) != 0) {
+        return 1;
+    }
+    resend_mocks(&p, &w[0], DEFER1, 1, FAULT1, 1);
+    T(new_client(&p, "primary", w, wid, 1, &o, &s, &c, &e) == CMT_OK, "B init");
+    T(cmt_light_client_verify_light_block_at_height(c, 10, t_at(HOUR), g_out,
+                                                    &e) == CMT_REJECT &&
+      e.code == CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK, "B attack");
+    T(p.send_calls == 2u && w[0].send_calls == 2u, "B detection: 2 / 2");
+    T(cmt_light_client_update(c, t_at(HOUR), g_out, &adv, &e) == CMT_REJECT,
+      "B call 1");
+    T(p.send_calls == 4u && w[0].send_calls == 4u,
+      "B call 1: st 2 and a failed send are both resent, once per evidence");
+    T(cmt_light_client_cleanup(c) == CMT_REJECT, "B call 2");
+    T(p.send_calls == 6u && w[0].send_calls == 6u,
+      "B call 2: again once per evidence (cleanup is a resend site)");
+    T(cmt_light_client_verify_light_block_at_height(c, 3, t_at(HOUR), g_out,
+                                                    &e) == CMT_REJECT, "B call 3");
+    T(p.send_calls == 8u && w[0].send_calls == 8u, "B call 3: 8 / 8");
+    T(p.rec_calls == 2u && w[0].rec_calls == 2u,
+      "B: still one local record per evidence and provider");
+    /* the primary now settles; the failing witness does not */
+    p.script[0] = RS_SETTLED;
+    T(cmt_light_client_update(c, t_at(HOUR), g_out, &adv, &e) == CMT_REJECT,
+      "B call 4");
+    T(p.send_calls == 10u && w[0].send_calls == 10u,
+      "B call 4: the primary's last two sends");
+    T(cmt_light_client_update(c, t_at(HOUR), g_out, &adv, &e) == CMT_REJECT,
+      "B call 5");
+    T(p.send_calls == 10u && w[0].send_calls == 12u,
+      "B call 5: the settled primary is left alone, the witness goes on");
+    cmt_light_client_free(c);
+    c = NULL;
+    store_close(&s);
+
+    /* ── C ── */
+    if (store_open(&s) != 0) {
+        return 1;
+    }
+    resend_mocks(&p, &w[0], DEFER1, 1, DEFER1, 1);
+    T(new_client(&p, "primary", w, wid, 1, &o, &s, &c, &e) == CMT_OK, "C init");
+    T(cmt_light_client_verify_light_block_at_height(c, 10, t_at(HOUR), g_out,
+                                                    &e) == CMT_REJECT &&
+      e.code == CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK, "C attack");
+    r = cmt_light_client_attack_record(c);
+    T(r != NULL && record_hash(&r->against_primary, h0) == 0 &&
+      record_hash(&r->against_witness, h1) == 0, "C record hashes");
+    cmt_light_client_free(c);
+    c = NULL;
+    T(store_reopen(&s) == 0, "C re-open the store");
+
+    /* a store whose vtable lacks the read row: locked, nothing is resent */
+    mock_init(&p2);
+    mock_init(&w2[0]);
+    p2.resend = w2[0].resend = true;
+    pp    = peer_of(&p2, "primary");
+    wp[0] = peer_of(&w2[0], "witness");
+    no_row = s.st;
+    no_row.attack_record = NULL;
+    T(cmt_light_client_new_from_trusted_store((const uint8_t *)CHAIN,
+                                              strlen(CHAIN), 4 * HOUR, &pp,
+                                              wp, 1, &no_row, &o, &c,
+                                              &e) == CMT_OK &&
+      cmt_light_client_attack_locked(c), "C: restarted without the row, locked");
+    T(cmt_light_client_update(c, t_at(HOUR), g_out, &adv, &e) == CMT_REJECT &&
+      e.code == CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED &&
+      p2.send_calls == 0u && w2[0].send_calls == 0u &&
+      cmt_light_client_attack_record(c) == NULL,
+      "C: no read row → nothing is sent, still locked");
+    cmt_light_client_free(c);
+    c = NULL;
+
+    /* the real store: the resend resumes from the uncleared record */
+    mock_init(&p2);
+    mock_init(&w2[0]);
+    p2.resend = w2[0].resend = true;
+    pp    = peer_of(&p2, "primary");
+    wp[0] = peer_of(&w2[0], "witness");
+    T(cmt_light_client_new_from_trusted_store((const uint8_t *)CHAIN,
+                                              strlen(CHAIN), 4 * HOUR, &pp,
+                                              wp, 1, &s.st, &o, &c,
+                                              &e) == CMT_OK &&
+      cmt_light_client_attack_locked(c) &&
+      cmt_light_client_attack_record(c) == NULL,
+      "C: restarted, locked, no record in memory");
+    T(cmt_light_client_update(c, t_at(HOUR), g_out, &adv, &e) == CMT_REJECT &&
+      e.code == CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED, "C locked call");
+    T(p2.send_calls == 2u && w2[0].send_calls == 2u &&
+      p2.rec_calls == 2u && w2[0].rec_calls == 2u,
+      "C: the stored record's two evidences are sent to both providers");
+    T(memcmp(p2.send_hash[0], h0, sizeof(h0)) == 0 &&
+      memcmp(p2.send_hash[1], h1, sizeof(h1)) == 0 &&
+      memcmp(w2[0].send_hash[0], h0, sizeof(h0)) == 0 &&
+      memcmp(w2[0].send_hash[1], h1, sizeof(h1)) == 0,
+      "C: the resumed evidence is the original attack's, byte for byte");
+    r = cmt_light_client_attack_record(c);
+    T(r != NULL && r->durable, "C: the record read back is held, durable");
+    T(cmt_light_client_cleanup(c) == CMT_REJECT &&
+      p2.send_calls == 4u && w2[0].send_calls == 4u,
+      "C: not settled → resent on the next call");
+    p2.script[0] = w2[0].script[0] = RS_SETTLED;
+    p2.script_n  = w2[0].script_n  = 1u;
+    T(cmt_light_client_cleanup(c) == CMT_REJECT &&
+      p2.send_calls == 6u && w2[0].send_calls == 6u, "C: settled by the next");
+    T(cmt_light_client_cleanup(c) == CMT_REJECT &&
+      p2.send_calls == 6u && w2[0].send_calls == 6u,
+      "C: settled → nothing more");
+    /* D — after the clear nothing is sent, the record stays readable */
+    T(cmt_light_client_attack_clear(c) == CMT_OK &&
+      cmt_light_client_attack_record(c) != NULL &&
+      p2.send_calls == 6u, "C clear: unlocked, record kept, no send");
+    ret = 0;
+out:
+    cmt_light_client_free(c);
+    store_close(&s);
+    return ret;
+}
+
 /* ══ 15b. BUGS.md Z-47 — the record cannot be allocated ══════════════ */
 
 /*
@@ -2649,6 +2947,7 @@ int main(void)
     if (t_equivocation_unknown_signer() != 0) goto out;
     if (t_behind_removes_bad() != 0) goto out;
     if (t_attack_lock() != 0) goto out;
+    if (t_evidence_resend() != 0) goto out;
     if (t_attack_record_alloc_fails() != 0) goto out;
     if (t_update_moving_target() != 0) goto out;
     if (t_missing_evidence() != 0) goto out;

@@ -211,6 +211,16 @@ typedef struct {
     /** The operator's clear: every record of the prefix becomes cleared;
      *  none is deleted. */
     int (*clear_attack_records)(void *ctx);
+
+    /** OPTIONAL (NULL = the client cannot read a record back). HF-10
+     *  (operator 2026-12-07): read record `seq` as
+     *  `cmt_light_store_db_attack_record` does — on (CMT_OK, `*found`)
+     *  `*out` is a malloc'd copy of `*len` bytes (free() it) and
+     *  `*cleared` its flag. The light client uses it, after a restart that
+     *  locked it from the store, to resume resending the uncleared
+     *  record's evidence. */
+    int (*attack_record)(void *ctx, uint64_t seq, uint8_t **out, size_t *len,
+                         bool *cleared, bool *found);
 } cmt_light_store_t;
 
 /* ══ light/store/db/db.go — the SQLite store ══════════════════════════ */

@@ -531,6 +531,219 @@ int cmt_light_attack_record_encode(const cmt_light_attack_record_t *r,
     return CMT_OK;
 }
 
+/* ── the strict inverse of the encoder (HF-10 resend, DD9) ───────────── */
+
+typedef struct {
+    const uint8_t *p;
+    size_t         len;
+    size_t         off;
+    bool           fail;
+} rbuf_t;
+
+/* The next `n` bytes, or NULL (and `fail`) when fewer remain. */
+static const uint8_t *r_take(rbuf_t *r, size_t n)
+{
+    const uint8_t *q;
+
+    if (r->fail || n > r->len - r->off) {
+        r->fail = true;
+        return NULL;
+    }
+    q = r->p + r->off;
+    r->off += n;
+    return q;
+}
+
+static uint64_t r_u64(rbuf_t *r)
+{
+    const uint8_t *q = r_take(r, 8u);
+    uint64_t       v = 0u;
+
+    for (size_t i = 0; q != NULL && i < 8u; i++) {
+        v = (v << 8) | q[i];
+    }
+    return v;
+}
+
+static uint32_t r_u32(rbuf_t *r)
+{
+    const uint8_t *q = r_take(r, 4u);
+
+    return q == NULL ? 0u : ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) |
+                            ((uint32_t)q[2] << 8) | (uint32_t)q[3];
+}
+
+static uint8_t r_u8(rbuf_t *r)
+{
+    const uint8_t *q = r_take(r, 1u);
+
+    return q == NULL ? 0u : q[0];
+}
+
+static cmt_time_t r_time(rbuf_t *r)
+{
+    cmt_time_t t;
+
+    t.seconds = (int64_t)r_u64(r);
+    t.nanos   = (int32_t)r_u32(r);
+    return t;
+}
+
+/* EVIDENCE (DD9) into a zeroed `ev`. On a failure the caller releases `ev`
+ * (cmt_light_attack_evidence_release), whatever was filled. */
+static int r_evidence(rbuf_t *r, uint64_t block_protocol,
+                      cmt_light_attack_evidence_t *ev)
+{
+    const uint8_t *bz;
+    uint32_t       n, nb;
+    int            rc;
+
+    n  = r_u32(r);
+    bz = r_take(r, n);
+    if (r->fail || bz == NULL || n == 0u) {
+        return CMT_REJECT;
+    }
+    ev->conflicting_block = cmt_light_block_buf_new();
+    if (ev->conflicting_block == NULL) {
+        return CMT_FAULT;
+    }
+    rc = cmt_light_block_decode(bz, n, block_protocol, ev->conflicting_block);
+    if (rc != CMT_OK) {
+        return rc;
+    }
+    ev->common_height      = (int64_t)r_u64(r);
+    ev->total_voting_power = (int64_t)r_u64(r);
+    ev->timestamp          = r_time(r);
+    ev->attack             = (int)(int32_t)r_u32(r);
+    ev->n_unknown_signers  = r_u32(r);
+    nb                     = r_u32(r);
+    if (r->fail || nb > (uint32_t)CMT_VALSET_MAX) {
+        return CMT_REJECT;
+    }
+    if (nb > 0u) {
+        ev->byzantine_validators = calloc(nb, sizeof(cmt_validator_t));
+        if (ev->byzantine_validators == NULL) {
+            return CMT_FAULT;
+        }
+    }
+    for (uint32_t i = 0; i < nb; i++) {
+        cmt_validator_t *v = &ev->byzantine_validators[i];
+        const uint8_t   *a;
+        uint8_t          alen, present;
+
+        alen = r_u8(r);
+        if (r->fail || alen > sizeof(v->address)) {
+            return CMT_REJECT;
+        }
+        a = r_take(r, alen);
+        if (a == NULL && alen != 0u) {
+            return CMT_REJECT;
+        }
+        if (alen != 0u) {
+            memcpy(v->address, a, alen);
+        }
+        v->address_len = alen;
+        present = r_u8(r);
+        if (r->fail || present > 1u) {
+            return CMT_REJECT;
+        }
+        v->pub_key.present = present == 1u;
+        if (v->pub_key.present) {
+            const uint8_t *k = r_take(r, sizeof(v->pub_key.key));
+
+            if (k == NULL) {
+                return CMT_REJECT;
+            }
+            memcpy(v->pub_key.key, k, sizeof(v->pub_key.key));
+        }
+        v->voting_power      = (int64_t)r_u64(r);
+        v->proposer_priority = (int64_t)r_u64(r);
+        if (r->fail) {
+            return CMT_REJECT;
+        }
+    }
+    ev->n_byzantine = nb;
+    return r->fail ? CMT_REJECT : CMT_OK;
+}
+
+int cmt_light_attack_record_decode(const uint8_t *bz, size_t len,
+                                   uint64_t block_protocol,
+                                   cmt_light_attack_record_t **out)
+{
+    rbuf_t                     r;
+    cmt_light_attack_record_t *rec;
+    const uint8_t             *id;
+    uint8_t                    flags, missing;
+    int                        rc = CMT_REJECT;
+
+    if (out != NULL) {
+        *out = NULL;
+    }
+    if (bz == NULL || len == 0u || out == NULL) {
+        return CMT_FAULT;
+    }
+    rec = calloc(1u, sizeof(*rec));
+    if (rec == NULL) {
+        return CMT_FAULT;
+    }
+    r.p = bz; r.len = len; r.off = 0u; r.fail = false;
+    if (r_u8(&r) != 1u) {                                   /* version */
+        goto done;
+    }
+    rec->now           = r_time(&r);
+    rec->witness_index = (size_t)r_u64(&r);
+    rec->primary_id_len = r_u8(&r);
+    if (r.fail || rec->primary_id_len > sizeof(rec->primary_id)) {
+        goto done;
+    }
+    id = r_take(&r, rec->primary_id_len);
+    if (id == NULL && rec->primary_id_len != 0u) {
+        goto done;
+    }
+    if (rec->primary_id_len != 0u) {
+        memcpy(rec->primary_id, id, rec->primary_id_len);
+    }
+    rec->witness_id_len = r_u8(&r);
+    if (r.fail || rec->witness_id_len > sizeof(rec->witness_id)) {
+        goto done;
+    }
+    id = r_take(&r, rec->witness_id_len);
+    if (id == NULL && rec->witness_id_len != 0u) {
+        goto done;
+    }
+    if (rec->witness_id_len != 0u) {
+        memcpy(rec->witness_id, id, rec->witness_id_len);
+    }
+    flags   = r_u8(&r);
+    missing = r_u8(&r);
+    if (r.fail || (flags & ~3u) != 0u ||
+        (missing & ~(CMT_LIGHT_ATTACK_MISSING_AGAINST_PRIMARY |
+                     CMT_LIGHT_ATTACK_MISSING_AGAINST_WITNESS)) != 0u) {
+        goto done;
+    }
+    rec->has_against_witness  = (flags & 1u) != 0u;
+    rec->commit_rounds_differ = (flags & 2u) != 0u;
+    rec->missing              = missing;
+    rc = CMT_OK;
+    if ((missing & CMT_LIGHT_ATTACK_MISSING_AGAINST_PRIMARY) == 0u) {
+        rc = r_evidence(&r, block_protocol, &rec->against_primary);
+    }
+    if (rc == CMT_OK && rec->has_against_witness) {
+        rc = r_evidence(&r, block_protocol, &rec->against_witness);
+    }
+    if (rc == CMT_OK && (r.fail || r.off != r.len)) {      /* no trailing byte */
+        rc = CMT_REJECT;
+    }
+    rec->durable = true;                  /* it was read from the store */
+done:
+    if (rc != CMT_OK) {
+        cmt_light_attack_record_free(rec);
+        return rc;
+    }
+    *out = rec;
+    return CMT_OK;
+}
+
 /* ══ detector.go — the witness comparison ═════════════════════════════ */
 
 /* The result classes compareNewLightBlockWithWitness sends on `errc`
@@ -874,15 +1087,28 @@ static void copy_id(uint8_t *dst, size_t *dst_len, const cmt_light_peer_t *p)
  * wire. Nothing here changes a result: a build, an encode or a send that
  * fails is logged and ignored (the lock and the durable record are the
  * client's and are written whatever happens here). */
-static void send_evidence(const cmt_light_client_t *c,
-                          const cmt_light_attack_evidence_t *ev)
+static void send_evidence(cmt_light_client_t *c,
+                          const cmt_light_attack_evidence_t *ev,
+                          size_t item_idx)
 {
     cmt_lca_evidence_t l;
     cmt_pb_evidence_t  item;
     uint8_t           *body = NULL;
     size_t             body_len = 0;
+    bool               pending = false;
 
     if (c == NULL || ev == NULL || ev->conflicting_block == NULL) {
+        return;
+    }
+    /* nothing to build when every provider already settled this evidence */
+    for (size_t i = 0; i <= c->n_witnesses; i++) {
+        const cmt_light_peer_t *peer = i == 0u ? &c->primary
+                                               : &c->witnesses[i - 1u];
+        if (!peer->ev_settled[item_idx]) {
+            pending = true;
+        }
+    }
+    if (!pending) {
         return;
     }
     memset(&l, 0, sizeof(l));          /* a BORROWED view: never released */
@@ -902,14 +1128,47 @@ static void send_evidence(const cmt_light_client_t *c,
     item.light_client_attack_evidence.len  = body_len;
 
     for (size_t i = 0; i <= c->n_witnesses; i++) {
-        const cmt_light_peer_t *peer = i == 0u ? &c->primary
-                                               : &c->witnesses[i - 1u];
+        cmt_light_peer_t *peer = i == 0u ? &c->primary
+                                         : &c->witnesses[i - 1u];
+        const char       *who = i == 0u ? "the primary" : "witness";
+        size_t            wi  = i == 0u ? 0u : i - 1u;
+
+        if (peer->ev_settled[item_idx]) {
+            continue;
+        }
+        if (peer->p.record_evidence != NULL && peer->p.send_evidence != NULL) {
+            bool settled = false;
+
+            /* the local record: once per evidence and provider, never per
+             * resend (Kurultay #25 item 2) */
+            if (!peer->ev_recorded[item_idx]) {
+                if (peer->p.record_evidence(peer->p.ctx, &item) == CMT_OK) {
+                    peer->ev_recorded[item_idx] = true;
+                } else {
+                    QGP_LOG_WARN(LOG_TAG, "evidence not recorded by %s #%zu",
+                                 who, wi);
+                }
+            }
+            if (peer->p.send_evidence(peer->p.ctx, &item, &settled) != CMT_OK) {
+                QGP_LOG_WARN(LOG_TAG, "evidence not sent to %s #%zu", who, wi);
+                continue;
+            }
+            peer->ev_settled[item_idx] = settled;
+            if (!settled) {
+                QGP_LOG_INFO(LOG_TAG, "evidence not settled by %s #%zu — "
+                             "resent on the next locked call", who, wi);
+            }
+            continue;
+        }
         if (peer->p.report_evidence == NULL) {
             continue;
         }
+        /* a provider without the resend rows: the reference's single best
+         * effort report, once (its contract is unchanged) */
+        peer->ev_recorded[item_idx] = true;
+        peer->ev_settled[item_idx]  = true;
         if (peer->p.report_evidence(peer->p.ctx, &item) != CMT_OK) {
-            QGP_LOG_WARN(LOG_TAG, "evidence not delivered to %s #%zu",
-                         i == 0u ? "the primary" : "witness", i == 0u ? 0u : i - 1u);
+            QGP_LOG_WARN(LOG_TAG, "evidence not delivered to %s #%zu", who, wi);
         }
     }
     free(body);
@@ -917,17 +1176,33 @@ static void send_evidence(const cmt_light_client_t *c,
 
 /* HF-10 §5.4 — send what the client's last attack record holds: the evidence
  * against the primary (unless it is missing) and the evidence against the
- * witness (when it exists), each to every provider, in that order. */
-void cmt_light_detector_send_evidence(const cmt_light_client_t *c)
+ * witness (when it exists), each to every provider that has not settled it,
+ * in that order (DD4 RESEND: once per provider and evidence per call). */
+void cmt_light_detector_send_evidence(cmt_light_client_t *c)
 {
     if (c == NULL || c->attack == NULL) {
         return;
     }
     if ((c->attack->missing & CMT_LIGHT_ATTACK_MISSING_AGAINST_PRIMARY) == 0u) {
-        send_evidence(c, &c->attack->against_primary);
+        send_evidence(c, &c->attack->against_primary, 0u);
     }
     if (c->attack->has_against_witness) {
-        send_evidence(c, &c->attack->against_witness);
+        send_evidence(c, &c->attack->against_witness, 1u);
+    }
+}
+
+void cmt_light_detector_evidence_reset(cmt_light_client_t *c)
+{
+    if (c == NULL) {
+        return;
+    }
+    memset(c->primary.ev_recorded, 0, sizeof(c->primary.ev_recorded));
+    memset(c->primary.ev_settled, 0, sizeof(c->primary.ev_settled));
+    for (size_t i = 0; i < c->n_witnesses; i++) {
+        memset(c->witnesses[i].ev_recorded, 0,
+               sizeof(c->witnesses[i].ev_recorded));
+        memset(c->witnesses[i].ev_settled, 0,
+               sizeof(c->witnesses[i].ev_settled));
     }
 }
 

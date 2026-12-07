@@ -176,7 +176,19 @@
  *      changes no result. ORDER: the client (cmt_light_client.c
  *      detect_divergence) locks, writes the durable record, then calls
  *      `cmt_light_detector_send_evidence`; no send runs inside the
- *      detection. Nothing here claims delivery: the attack error
+ *      detection.
+ *      RESEND (operator decision 2026-12-07 — an ADAPTATION from the
+ *      reference, whose light client sends once, best effort, :222-228):
+ *      the one send is not enough, because a node at the chain tip answers
+ *      "not judgeable now" (st 2) and stores nothing. The client therefore
+ *      keeps, per evidence and per provider, whether the provider has
+ *      SETTLED it (answered st 0 or 1) and repeats the send once per
+ *      provider and evidence on every call of its own that runs while the
+ *      lock is held, until it settles (cmt_light_client.h D20). The local
+ *      record (`record_evidence`, or `report_evidence` for a provider
+ *      without the resend rows) is made once per evidence and provider,
+ *      never per resend. No timer, no sleep, no loop inside one call.
+ *      Nothing here claims delivery: the attack error
  *      says that an attack was DETECTED and recorded on this node, not that
  *      anyone was told. (The reference's error text, "Evidence has been
  *      sent to both providers", errors.go:68-72, is not reproduced.)
@@ -445,6 +457,23 @@ int cmt_light_attack_record_encode(const cmt_light_attack_record_t *r,
                                    uint8_t **out, size_t *out_len);
 
 /**
+ * HF-10 resend (operator 2026-12-07) — the strict inverse of
+ * `cmt_light_attack_record_encode`, so a restarted client can resend the
+ * evidence of a record it finds uncleared in the store. Every length is
+ * bounds-checked against `len`, `n_byzantine` is bounded by
+ * CMT_VALSET_MAX, each conflicting block goes through
+ * `cmt_light_block_decode` with `block_protocol`, and no byte may remain.
+ * On CMT_OK `*out` is a malloc'd record (free with
+ * `cmt_light_attack_record_free`) whose `durable` is true (it came from the
+ * store); on any other return `*out` is NULL.
+ * @return CMT_OK; CMT_REJECT for bytes that are not a record this build
+ *         encodes; CMT_FAULT on NULL or allocation failure.
+ */
+int cmt_light_attack_record_decode(const uint8_t *bz, size_t len,
+                                   uint64_t block_protocol,
+                                   cmt_light_attack_record_t **out);
+
+/**
  * cometbft@v0.38.26 types/evidence.go:304-310 —
  * `ConflictingHeaderIsInvalid(trustedHeader)`: true when any of
  * ValidatorsHash, NextValidatorsHash, ConsensusHash, AppHash or
@@ -502,6 +531,12 @@ typedef struct {
     cmt_light_provider_t p;
     uint8_t              id[CMT_LIGHT_CLIENT_PEER_ID_MAX];
     size_t               id_len;
+    /** HF-10 resend (DD4): per attack evidence — 0 = against the primary,
+     *  1 = against the witness — whether the local record was made for this
+     *  provider and whether it has SETTLED the evidence. Travels with the
+     *  struct when the client swaps a witness into the primary slot. */
+    bool                 ev_recorded[2];
+    bool                 ev_settled[2];
 } cmt_light_peer_t;
 
 /** DD2 — the one recorded wait: a witness reached the sleep (:164-168)
@@ -526,11 +561,19 @@ typedef struct {
 void cmt_light_detector_wait_clear(cmt_light_client_t *c);
 
 /** HF-10 §5.4 — send the evidence the client's last attack record holds
- *  (`c->attack`), best effort, to every provider: the evidence against the
- *  primary (unless missing) then the evidence against the witness (when
- *  present). Called by cmt_light_client.c detect_divergence AFTER the lock
- *  and the durable write; a send that fails changes no result. */
-void cmt_light_detector_send_evidence(const cmt_light_client_t *c);
+ *  (`c->attack`) to every provider that has not settled it: the evidence
+ *  against the primary (unless missing) then the evidence against the
+ *  witness (when present). A provider with the `record_evidence` and
+ *  `send_evidence` rows gets one local record per evidence (first call only)
+ *  and one send per call until it answers st 0 or 1; any other provider
+ *  gets `report_evidence` once. Called by cmt_light_client.c after the lock
+ *  and the durable write and again once per locked call (DD4 RESEND); a
+ *  send that fails changes no result. */
+void cmt_light_detector_send_evidence(cmt_light_client_t *c);
+
+/** DD4 RESEND — forget what the providers settled and recorded (a new
+ *  attack, or the operator's clear). NULL is a no-op. */
+void cmt_light_detector_evidence_reset(cmt_light_client_t *c);
 
 /* client.go:133-162 — `type Client struct`. */
 struct cmt_light_client {
@@ -547,6 +590,13 @@ struct cmt_light_client {
     cmt_light_detector_wait_t  wait;            /* DD2 */
     cmt_light_attack_record_t *attack;          /* DD3; the last attack */
     bool                       locked;          /* DD9 (K25-10) */
+    /** DD4 RESEND: `attack` is a record the operator already cleared (the
+     *  client keeps it readable); a later lock must load the store's record
+     *  instead of resending it. */
+    bool                       attack_cleared;
+    /** DD4 RESEND: the store was read for an uncleared record since the
+     *  last clear (a restart locked the client with `attack` NULL). */
+    bool                       attack_resumed;
 };
 
 /** The per-operation pool of light-block buffers (cmt_light_client.h D3). */

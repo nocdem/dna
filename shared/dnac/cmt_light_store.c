@@ -1044,6 +1044,13 @@ static int vt_clear_attacks(void *ctx)
     return cmt_light_store_db_clear_attack_records(ctx);
 }
 
+static int vt_attack_record(void *ctx, uint64_t seq, uint8_t **out,
+                            size_t *len, bool *cleared, bool *found)
+{
+    return cmt_light_store_db_attack_record(ctx, seq, out, len, cleared,
+                                            found);
+}
+
 void cmt_light_store_db_bind(cmt_light_store_db_t *s, cmt_light_store_t *out)
 {
     if (out == NULL) {
@@ -1061,4 +1068,5 @@ void cmt_light_store_db_bind(cmt_light_store_db_t *s, cmt_light_store_t *out)
     out->save_attack_record       = vt_save_attack;          /* D9 */
     out->attack_records           = vt_attacks;
     out->clear_attack_records     = vt_clear_attacks;
+    out->attack_record            = vt_attack_record;        /* HF-10 resend */
 }

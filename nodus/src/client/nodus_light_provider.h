@@ -83,6 +83,16 @@
  *    belong to the light client. An unpinned client never sends (the
  *    provider cannot be initialised on one); a duplicate-vote evidence has
  *    no sender and is only recorded.
+ *    This row keeps that "one send" contract for every caller other than
+ *    the light client. HF-10 (operator 2026-12-07; an ADAPTATION from the
+ *    reference, CometBFT v0.38.26 light client, which sends once, best
+ *    effort) adds two optional rows that the light client uses instead:
+ *    `record_evidence` (the local record alone, counted in
+ *    `evidence_recorded`, once per evidence) and `send_evidence` (one send,
+ *    reporting whether the node SETTLED the evidence: st 0 or 1; st 2, an
+ *    error frame, a rate limit, a transport failure and a malformed reply
+ *    are not settled). The client calls `send_evidence` once per locked
+ *    call of its own until the node settles it; there is no timer here.
  *
  * ── PLATFORM ───────────────────────────────────────────────────────────
  * Pure C11 over nodus_client.c; no POSIX-only call. Builds on Linux,
@@ -133,6 +143,16 @@ typedef struct {
  *  written meaningfully). Exported so a test pins it. */
 bool nodus_light_provider_evidence_reply_ok(const uint8_t *r, size_t rl,
                                             uint64_t *st);
+
+/** HF-10 (operator 2026-12-07) — did the node SETTLE the evidence? true
+ *  only for a transport result `rc` of 0 and a well-formed reply whose st is
+ *  0 (held / already known / not in force) or 1 (provably invalid). st 2
+ *  (not judgeable now), a non-zero `rc` (an error frame such as a rate
+ *  limit, a timeout, a client that is not ready), a NULL or malformed reply
+ *  are all false: the light client resends. A pure function, exported so a
+ *  test pins it. */
+bool nodus_light_provider_evidence_settled(int rc, const uint8_t *reply,
+                                           size_t reply_len);
 
 /** True when `cfg` carries a usable server key pin: a non-NULL list and
  *  a count > 0 (the shape nodus_client_init accepts as pinned). */

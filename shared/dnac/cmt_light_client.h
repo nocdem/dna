@@ -239,8 +239,10 @@
  *     the byte form is cmt_light_detector.h DD9). While locked,
  *     cmt_light_client_update, cmt_light_client_verify_light_block_at_height
  *     and cmt_light_client_cleanup return CMT_REJECT with
- *     CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED and touch neither the providers
- *     nor the store; the store write of updateTrustedLightBlock refuses
+ *     CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED and fetch no light block and
+ *     change no trusted block; the one thing they still do is the
+ *     evidence RESEND below (a send to the providers, a read of the
+ *     attack record from the store); the store write of updateTrustedLightBlock refuses
  *     too. Reads (TrustedLightBlock, the heights, the identities, the
  *     record) still answer. cmt_light_client_new_from_trusted_store loads
  *     the lock from the store (an uncleared record → locked);
@@ -264,6 +266,26 @@
  *         and store failures are logged apart. A record whose encode
  *         fails every time can only be released at the store
  *         (cmt_light_store_db_clear_attack_records) with a new client.
+ *       · THE EVIDENCE RESEND (HF-10, operator decision 2026-12-07; an
+ *         ADAPTATION from the reference, whose light client sends the
+ *         evidence once, best effort, detector.go:222-228). A node at the
+ *         chain tip answers "not judgeable now" and stores nothing, so one
+ *         send can be lost. While locked, the same calls that retry the
+ *         durable write (update, verify-at-height, cleanup, and the clear
+ *         itself) also send each attack evidence again to each provider
+ *         that has not SETTLED it — settled = the node answered st 0
+ *         (held / already known) or st 1 (provably invalid); st 2, a rate
+ *         limit, a transport failure and a malformed reply are not — at
+ *         most one send per provider and evidence per call. No timer, no
+ *         sleep, no loop inside a call; a send changes no result and no
+ *         error. The local record is made once per evidence. After a
+ *         restart the lock comes from the store with no record in memory:
+ *         the first locked call reads the newest uncleared record back
+ *         (cmt_light_store.h `attack_record`, decoded by
+ *         cmt_light_attack_record_decode) and resumes; a store without that
+ *         row, or an undecodable record, is logged and nothing is resent.
+ *         Settled state is not stored (one extra send after a restart is
+ *         answered "already known"). The clear drops the resend state.
  *  D21 UPDATE KEEPS THE TARGET OF A RECORDED WAIT (BUGS Z-41). The
  *     reference's Update fetches the latest block once and then, if a
  *     witness is behind, sleeps inside the call and trusts THAT block

@@ -174,26 +174,44 @@ bool nodus_light_provider_evidence_reply_ok(const uint8_t *r, size_t rl,
     return have && !dec.error;
 }
 
+/* HF-10 (operator 2026-12-07) — what settles an evidence on a node: the node
+ * answered "st" 0 (held / already known / not in force) or 1 (provably
+ * invalid). 2 (not judgeable now), an error frame (a rate limit is one), a
+ * transport failure and a malformed reply leave the evidence unsettled. */
+bool nodus_light_provider_evidence_settled(int rc, const uint8_t *reply,
+                                           size_t reply_len)
+{
+    uint64_t st = 0;
+
+    if (rc != 0 || reply == NULL ||
+        !nodus_light_provider_evidence_reply_ok(reply, reply_len, &st)) {
+        return false;
+    }
+    return st <= 1u;
+}
+
 /* HF-10 §5.4 — send one light-client-attack evidence over THIS provider's
- * pinned session. Best effort: nothing here is returned to the caller. */
-static void lp_send_evidence(nodus_light_provider_t *p, const uint8_t *body,
+ * pinned session. @return true when the node SETTLED it (st 0 or 1,
+ * nodus_light_provider_evidence_settled); everything else is false. */
+static bool lp_send_evidence(nodus_light_provider_t *p, const uint8_t *body,
                              size_t body_len)
 {
     uint8_t *args = NULL;
     uint8_t *reply = NULL;
     size_t   reply_len = 0, args_len;
     uint64_t st = 0;
+    bool     settled;
     int      rc;
     cbor_encoder_t enc;
 
     if (!nodus_light_provider_config_pinned(&p->client->config)) {
         QGP_LOG_ERROR(LOG_TAG, "evidence: the client is not pinned — not sent");
-        return;
+        return false;
     }
     args = malloc(body_len + 16u);                 /* "ev" key + bstr head */
     if (args == NULL) {
         QGP_LOG_WARN(LOG_TAG, "evidence: out of memory — not sent");
-        return;
+        return false;
     }
     cbor_encoder_init(&enc, args, body_len + 16u);
     cbor_encode_cstr(&enc, "ev");
@@ -202,7 +220,7 @@ static void lp_send_evidence(nodus_light_provider_t *p, const uint8_t *body,
     if (args_len == 0u) {
         QGP_LOG_WARN(LOG_TAG, "evidence: request does not encode — not sent");
         free(args);
-        return;
+        return false;
     }
     p->evidence_sent++;
     rc = nodus_client_dnac_query_raw(p->client, "dnac_light_evidence", args,
@@ -210,23 +228,37 @@ static void lp_send_evidence(nodus_light_provider_t *p, const uint8_t *body,
     free(args);
     if (rc != 0) {
         QGP_LOG_WARN(LOG_TAG, "evidence not delivered (rc=%d)", rc);
-        return;
+        free(reply);
+        return false;
     }
     if (!nodus_light_provider_evidence_reply_ok(reply, reply_len, &st)) {
         QGP_LOG_WARN(LOG_TAG, "evidence: the node's reply is malformed");
         free(reply);
-        return;
+        return false;
     }
+    settled = nodus_light_provider_evidence_settled(rc, reply, reply_len);
     free(reply);
     p->evidence_acked++;
-    QGP_LOG_INFO(LOG_TAG, "evidence delivered (node answered st=%llu)",
-                 (unsigned long long)st);
+    QGP_LOG_INFO(LOG_TAG, "evidence answered (node st=%llu, %s)",
+                 (unsigned long long)st,
+                 settled ? "settled" : "not settled — resent on the "
+                 "client's next locked call");
+    return settled;
 }
 
-/* provider.go:27-28 — ReportEvidence: the LOCAL RECORD (Kurultay #25 item 2,
- * unchanged), then — HF-10 §5.4 — a best-effort send of a light-client-
- * attack evidence over the pinned session. A failed send changes nothing. */
-static int lp_report_evidence(void *ctx, const cmt_pb_evidence_t *ev)
+/* A send applies to a light-client-attack evidence with a body, over a
+ * connected client. */
+static bool lp_sendable(const nodus_light_provider_t *p,
+                        const cmt_pb_evidence_t *ev)
+{
+    return ev->has_light_client_attack_evidence && p->client != NULL &&
+           ev->light_client_attack_evidence.data != NULL &&
+           ev->light_client_attack_evidence.len > 0u &&
+           nodus_client_is_ready(p->client);
+}
+
+/* The LOCAL RECORD of ReportEvidence (Kurultay #25 item 2), alone. */
+static int lp_record_evidence(void *ctx, const cmt_pb_evidence_t *ev)
 {
     nodus_light_provider_t *p = (nodus_light_provider_t *)ctx;
 
@@ -239,13 +271,41 @@ static int lp_report_evidence(void *ctx, const cmt_pb_evidence_t *ev)
                  (unsigned long long)p->evidence_recorded,
                  ev->has_duplicate_vote_evidence ? 1 : 0,
                  ev->has_light_client_attack_evidence ? 1 : 0);
-    if (ev->has_light_client_attack_evidence && p->client != NULL &&
-        ev->light_client_attack_evidence.data != NULL &&
-        ev->light_client_attack_evidence.len > 0u &&
-        nodus_client_is_ready(p->client)) {
-        lp_send_evidence(p, ev->light_client_attack_evidence.data,
-                         ev->light_client_attack_evidence.len);
+    return CMT_OK;
+}
+
+/* HF-10 resend row: ONE send, `*settled` as the node answered. */
+static int lp_send_evidence_row(void *ctx, const cmt_pb_evidence_t *ev,
+                                bool *settled)
+{
+    nodus_light_provider_t *p = (nodus_light_provider_t *)ctx;
+
+    if (p == NULL || ev == NULL || settled == NULL) {
+        return CMT_FAULT;
     }
+    *settled = false;
+    if (lp_sendable(p, ev)) {
+        *settled = lp_send_evidence(p, ev->light_client_attack_evidence.data,
+                                    ev->light_client_attack_evidence.len);
+    }
+    return CMT_OK;
+}
+
+/* provider.go:27-28 — ReportEvidence: the LOCAL RECORD (Kurultay #25 item 2,
+ * unchanged), then — HF-10 §5.4 — ONE best-effort send of a light-client-
+ * attack evidence over the pinned session. A failed send changes nothing.
+ * The light client itself uses the two rows above instead (record once,
+ * resend until settled); this row keeps its contract for every other
+ * caller. */
+static int lp_report_evidence(void *ctx, const cmt_pb_evidence_t *ev)
+{
+    nodus_light_provider_t *p = (nodus_light_provider_t *)ctx;
+    bool                    settled = false;
+
+    if (lp_record_evidence(ctx, ev) != CMT_OK) {
+        return CMT_FAULT;
+    }
+    (void)lp_send_evidence_row(p, ev, &settled);
     return CMT_OK;
 }
 
@@ -280,5 +340,7 @@ int nodus_light_provider_init(nodus_light_provider_t *p,
     table->chain_id        = lp_chain_id;
     table->light_block     = lp_light_block;
     table->report_evidence = lp_report_evidence;
+    table->record_evidence = lp_record_evidence;
+    table->send_evidence   = lp_send_evidence_row;
     return CMT_OK;
 }

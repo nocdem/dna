@@ -552,6 +552,101 @@ static void persist_attack(cmt_light_client_t *c)
                   "written to the store", (unsigned long long)seq);
 }
 
+/* HF-10 resend (operator decision 2026-12-07; an ADAPTATION from the
+ * reference, whose light client sends the evidence once, best effort) —
+ * the client keeps the attack's evidence and sends it again, to each
+ * provider that has not settled it, once per call that runs while the lock
+ * is held (the D20 F3-retry sites). Settled = the node answered st 0 or 1;
+ * st 2, a rate limit, a transport failure and a malformed reply are not
+ * settled (cmt_light_provider.h). No timer, no sleep and no loop inside one
+ * call: one send per provider and evidence per call. Changes no result
+ * and no error of the call it runs in. */
+
+/* After a restart the client is locked from the store with `attack` NULL:
+ * read back the newest UNCLEARED record (cmt_light_store.h `attack_record`)
+ * and decode it (cmt_light_attack_record_decode). A store without the row,
+ * a record this build cannot decode, or none found, is logged once and the
+ * client then resends nothing (it stays locked). A store read failure is
+ * retried on the next call. Settled state is not stored: after a restart
+ * each provider is sent the evidence once more, and answers st 0 for what
+ * it already holds. */
+static void load_attack_from_store(cmt_light_client_t *c)
+{
+    uint64_t total = 0u, uncleared = 0u, seq;
+    int      rc;
+
+    if (c->attack_resumed) {
+        return;
+    }
+    if (c->store.attack_record == NULL) {
+        QGP_LOG_ERROR(LOG_TAG, "attack evidence NOT resent: the store cannot "
+                      "read an attack record back");
+        c->attack_resumed = true;
+        return;
+    }
+    rc = c->store.attack_records(c->store.ctx, &total, &uncleared);
+    if (rc != CMT_OK) {
+        return;                                   /* retried on the next call */
+    }
+    for (seq = total; uncleared > 0u && seq > 0u; seq--) {
+        cmt_light_attack_record_t *rec = NULL;
+        uint8_t                   *bz = NULL;
+        size_t                     n = 0u;
+        bool                       cleared = false, found = false;
+
+        rc = c->store.attack_record(c->store.ctx, seq, &bz, &n, &cleared,
+                                    &found);
+        if (rc != CMT_OK) {
+            free(bz);
+            return;                               /* retried on the next call */
+        }
+        if (!found || cleared) {
+            free(bz);
+            continue;
+        }
+        rc = cmt_light_attack_record_decode(bz, n, c->o.block_protocol, &rec);
+        free(bz);
+        if (rc == CMT_FAULT) {
+            return;                               /* an allocation: retry */
+        }
+        c->attack_resumed = true;
+        if (rc != CMT_OK) {
+            QGP_LOG_ERROR(LOG_TAG, "attack evidence NOT resent: record #%llu "
+                          "does not decode (%d)", (unsigned long long)seq, rc);
+            return;
+        }
+        cmt_light_detector_evidence_reset(c);
+        c->attack         = rec;
+        c->attack_cleared = false;
+        QGP_LOG_INFO(LOG_TAG, "attack evidence resend resumed from store "
+                     "record #%llu", (unsigned long long)seq);
+        return;
+    }
+    c->attack_resumed = true;                     /* no uncleared record */
+}
+
+static void resend_evidence(cmt_light_client_t *c)
+{
+    if (!c->locked) {
+        return;
+    }
+    if (c->attack != NULL && c->attack_cleared) {
+        /* the operator cleared this record and a later lock came from the
+         * store: that lock belongs to another record, not this one */
+        cmt_light_attack_record_free(c->attack);
+        c->attack         = NULL;
+        c->attack_cleared = false;
+        c->attack_resumed = false;
+        cmt_light_detector_evidence_reset(c);
+    }
+    if (c->attack == NULL) {
+        load_attack_from_store(c);
+    }
+    if (c->attack != NULL) {
+        cmt_light_detector_send_evidence(c);
+    }
+}
+
 static int detect_divergence(cmt_light_client_t *c, const lbvec_t *trace,
                              cmt_time_t now, cmt_light_client_error_t *err)
 {
@@ -566,8 +661,13 @@ static int detect_divergence(cmt_light_client_t *c, const lbvec_t *trace,
         if (c->attack != NULL) {
             c->attack->durable = false;
             persist_attack(c);
-            /* HF-10 §5.4: then send, best effort, to every connected pinned
-             * node; a failed send changes neither the lock nor the result */
+            /* HF-10 §5.4: then send to every connected pinned node — a new
+             * attack, so nothing is settled yet; the unsettled ones are
+             * resent on every later locked call. A failed send changes
+             * neither the lock nor the result */
+            c->attack_cleared = false;
+            c->attack_resumed = true;
+            cmt_light_detector_evidence_reset(c);
             cmt_light_detector_send_evidence(c);
         }
     }
@@ -696,6 +796,7 @@ int cmt_light_client_cleanup(cmt_light_client_t *c)
     }
     if (c->locked) {                                             /* D20 */
         persist_attack(c);                                       /* F3 retry */
+        resend_evidence(c);                       /* HF-10 resend (DD4) */
         QGP_LOG_ERROR(LOG_TAG, "cleanup refused: an attack is not cleared");
         return CMT_REJECT;
     }
@@ -1912,6 +2013,7 @@ int cmt_light_client_attack_clear(cmt_light_client_t *c)
      * not, the clear refuses (the lock must not end before the record
      * that justified it is durable). */
     persist_attack(c);
+    resend_evidence(c);                   /* HF-10 resend (DD4): a last try */
     if (c->attack != NULL && !c->attack->durable) {
         QGP_LOG_ERROR(LOG_TAG, "attack clear refused: the record is not "
                       "yet written to the store; the client stays locked");
@@ -1926,6 +2028,12 @@ int cmt_light_client_attack_clear(cmt_light_client_t *c)
         QGP_LOG_INFO(LOG_TAG, "attack lock cleared by the operator");
     }
     c->locked = false;
+    /* HF-10 resend: the lock is over, so the resend state is dropped; the
+     * record itself stays readable (cmt_light_client_attack_record) but is
+     * marked cleared, so a later lock never resends it */
+    cmt_light_detector_evidence_reset(c);
+    c->attack_cleared = c->attack != NULL;
+    c->attack_resumed = false;
     return CMT_OK;
 }
 
@@ -2079,6 +2187,7 @@ int cmt_light_client_update(cmt_light_client_t *c, cmt_time_t now,
     (void)cmt_light_block_buf_reset(out);
     if (c->locked) {                                         /* D20 */
         persist_attack(c);                                   /* F3 retry */
+        resend_evidence(c);                       /* HF-10 resend (DD4) */
         return reject(err, CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED);
     }
     rc = c->store.last_light_block_height(c->store.ctx, &last); /* :437-440 */
@@ -2142,6 +2251,7 @@ int cmt_light_client_verify_light_block_at_height(cmt_light_client_t *c,
     (void)cmt_light_block_buf_reset(out);
     if (c->locked) {                                         /* D20 */
         persist_attack(c);                                   /* F3 retry */
+        resend_evidence(c);                       /* HF-10 resend (DD4) */
         return reject(err, CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED);
     }
     if (height <= 0) {                                       /* :475-477 */
