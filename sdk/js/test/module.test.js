@@ -28,8 +28,8 @@
 //     its Nodus address, and the CALL envelope carries a 2592-byte ML-DSA-87
 //     public key whose SHA3-512 is that address — so its EVM sender (the
 //     first 32 bytes) is the identity's EVM address; the inputs add up to
-//     lock + fee + change; two builds of one request share the intent id
-//     and differ in the hedged signature; a wrong expiry refuses.
+//     lock + fee + change; two builds of one request share the read-back
+//     but differ in the change seed (so the intent id) and the hedged signature; a wrong expiry refuses.
 // Requires: `npm ci` in web-wallet/; for the module tests, scripts/build-wasm.sh
 // (else they SKIP). No network: nothing here opens a connection.
 // How it can lie: the fixture phrases are public test vectors and the coins,
@@ -154,9 +154,14 @@ test('NodusEvm.buildOffline: an offline DEPOSIT and CALL through the release bui
   assert.ok(carriesKeyOf(call.envelope, address), 'the CALL is signed by this identity\'s key (EVM sender = its EVM address)');
   assert.equal(inSum(c.inputs), BigInt(c.fee) + BigInt(c.change), 'inputs = fee + change (a call locks nothing)');
 
-  // hedged signature: the same request again, the same intent, other bytes
+  // the same request again: the same read-back (inputs, fee, change amount),
+  // but a fresh change seed (C-2: drawn from the module's CSPRNG, never
+  // derived from the inputs) so another intent, and other bytes (hedged signature)
   const again = await NodusEvm.buildOffline({ phrase, ...OFFLINE, op: 'deposit', amount: 120000000n, nonce: 4n });
-  assert.equal(again.intentId, dep.intentId);
+  assert.notEqual(BigInt(d.change), 0n, 'premise: the deposit has a change output');
+  assert.deepEqual([again.decoded.op, again.decoded.amount, again.decoded.fee, again.decoded.change, again.decoded.inputs],
+    [d.op, d.amount, d.fee, d.change, d.inputs]);
+  assert.notEqual(again.intentId, dep.intentId);
   assert.notDeepEqual(again.envelope, dep.envelope);
   // the module checks the expiry rule (tip + 90)
   await assert.rejects(NodusEvm.buildOffline({ phrase, ...OFFLINE, expiryHeight: 5091n, op: 'deposit', amount: 1n, nonce: 0n }), /validity must end at block 5090/);

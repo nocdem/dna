@@ -147,7 +147,7 @@ const HF6 = {
   nodeSeed: fill(32, 21),                 // the witness / storage node seed
   chain: '55'.repeat(32), tip: '5000', expiry: '5090', gas: '3', consentExpiry: '5600',
   validatorId: 'ab'.repeat(64),
-  consentRandom: fill(32, 77), signRandom: fill(64, 120)
+  consentRandom: fill(32, 77), signRandom: fill(96, 120)  /* 32 B change seed (drawn first) + 2 x 32 B signature rnd */
 };
 
 function makeConsent({ op, nodeSeed = HF6.nodeSeed, chain = HF6.chain, owner, expiry = HF6.consentExpiry }) {
@@ -364,11 +364,19 @@ for (const op of Object.keys(ENV_OPS)) {
     }
     assert.ok(env.length > CALL_LEN[op]);
   });
-  test(`hf6 parity (${op}): the shipped wasm has the same intent_id, a different wire_id`, { skip: skipParity }, async () => {
+  test(`hf6 parity (${op}): the shipped wasm has the same seed-independent read-back, a different wire_id, and a fresh change seed (different intent_id) on every build`, { skip: skipParity }, async () => {
     assert.ok(readFileSync(join(PARITY_OUT, 'send-node.wasm')).equals(wasmBytes), 'send-node.wasm is not the shipped send.wasm — rebuild both');
     const c = envCase(op), native = nativeHf6(op, c), wasm = wasmHf6(await loadParity('send-node.mjs', false), false, op, c);
-    for (const key of ['intent_id', 'chain_id', 'op', 'gen4', 'recipient', 'node_fp', 'validator_id', 'amount', 'commission',
+    const wasm2 = wasmHf6(await loadParity('send-node.mjs', false), false, op, c);
+    // every field that does not depend on the change seed is equal
+    for (const key of ['chain_id', 'op', 'gen4', 'recipient', 'node_fp', 'validator_id', 'amount', 'commission',
       'consent_expiry', 'fee', 'change', 'expiry', 'input']) assert.deepEqual(wasm[key], native[key], key);
+    // C-2: the change output's seed comes from the module's CSPRNG, so the
+    // intent (which commits the change output) differs from the native
+    // vector's fixed seed and between two shipped builds of one request
+    assert.notEqual(BigInt(native.change), 0n, 'premise: there is a change output');
+    assert.notEqual(wasm.intent_id, native.intent_id);
+    assert.notEqual(wasm.intent_id, wasm2.intent_id);
     assert.notEqual(wasm.wire_id, native.wire_id);
     assert.equal(wasm.envelope.length, native.envelope.length);
   });

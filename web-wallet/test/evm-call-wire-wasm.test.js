@@ -212,7 +212,7 @@ const BUILD = {
   seed: fill(32, 3), chain: '33'.repeat(32), tip: '1000', gasPrice: '121', evmVer: '1', evmHash: '5a'.repeat(64),
   amount: '250000000', nonce: '0', expiry: '1090',
   coins: [['a1'.repeat(64), '100000000'], ['b2'.repeat(64), '300000000'], ['c3'.repeat(64), '50000000']],
-  signRandom: fill(64, 70)
+  signRandom: fill(96, 70)
 };
 async function offlineDeposit({ weight = true, units = '0' } = {}) {
   const mod = await testModule(), { M, num, str } = mod;
@@ -414,7 +414,7 @@ const hexOf = bytes => Buffer.from(bytes).toString('hex');
 const OFF = {
   gen: 3, seed: fill(32, 11), chain: '66'.repeat(32), tip: '5000', gasPrice: '7', expiry: '5090',
   coins: [['a1'.repeat(64), '100000000'], ['b2'.repeat(64), '300000000'], ['c3'.repeat(64), '50000000']],
-  signRandom: fill(64, 90)
+  signRandom: fill(96, 90)
 };
 const EVM_OPS = { call: 1, create: 2, deposit: 3, withdraw: 4, redeem: 5 };
 const OFF_CASES = {
@@ -508,12 +508,20 @@ for (const [name, c] of Object.entries(OFF_CASES)) {
     const lock = c.op === 'deposit' ? BigInt(c.amount) : 0n;
     assert.equal(inSum, lock + BigInt(native.fee) + BigInt(native.change), 'inputs = lock + fee + change');
   });
-  test(`offline EVM build (${name}): the shipped wasm has the same intent_id and read-back, a different wire_id`, { skip: skipOffline }, async () => {
+  test(`offline EVM build (${name}): the shipped wasm has the same seed-independent read-back, a different wire_id and a fresh change seed (different intent_id) on every build`, { skip: skipOffline }, async () => {
     assert.ok(readFileSync(join(PARITY_OUT, 'send-node.wasm')).equals(wasmBytes), 'send-node.wasm is not the shipped send.wasm — rebuild both');
     const native = nativeOffline(c), shipped = await wasmOffline('send-node.mjs', { fixedRandom: false }, c);
+    const shipped2 = await wasmOffline('send-node.mjs', { fixedRandom: false }, c);
     assert.equal(shipped.rc, 0, shipped.error);
+    assert.equal(shipped2.rc, 0, shipped2.error);
     assert.ok(shipped.seedWiped, 'the seed buffer is wiped');
-    for (const key of Object.keys(native)) if (key !== 'envelope' && key !== 'wire_id') assert.deepEqual(shipped.out[key], native[key], key);
+    for (const key of Object.keys(native)) if (key !== 'envelope' && key !== 'wire_id' && key !== 'intent_id') assert.deepEqual(shipped.out[key], native[key], key);
+    // C-2: the change output's seed is drawn from the module's CSPRNG, so the
+    // intent (which commits the change output) differs from the native
+    // vector's fixed seed and between two shipped builds of one request
+    assert.notEqual(BigInt(native.change), 0n, 'premise: there is a change output');
+    assert.notEqual(shipped.out.intent_id, native.intent_id);
+    assert.notEqual(shipped.out.intent_id, shipped2.out.intent_id);
     assert.notEqual(shipped.out.wire_id, native.wire_id);
     assert.equal(shipped.out.envelope.length, native.envelope.length);
   });
@@ -533,7 +541,11 @@ test('offline EVM build through send-module.js evmBuildOffline (shipped build): 
         gasLimit: c.gas, nonce: c.nonce, amount: c.amount, data: c.data ? Uint8Array.from(Buffer.from(c.data, 'hex')) : undefined,
         accessList: c.access ? [{ address: c.access[0], storageKeys: [c.access[1]] }] : undefined, expiryHeight: OFF.expiry, coins
       });
-      assert.equal(built.intentId, native.intent_id);
+      // C-2: the shipped module draws the change seed from its CSPRNG, so the
+      // intent differs from the native vector's (fixed seed); the decoded
+      // fields below do not depend on the seed
+      assert.notEqual(BigInt(native.change), 0n, 'premise: there is a change output');
+      assert.notEqual(built.intentId, native.intent_id);
       assert.equal(hexOf(built.envelope).length, native.envelope.length);
       const d = built.decoded;
       assert.deepEqual([d.op, d.to, d.valueWei, d.gasLimit, d.nonce, d.units, d.amount, d.dest, d.ticketId, String(d.dataLength), d.created, d.recipient, d.fee, d.change, d.expiryHeight, d.chainId, d.inputs],

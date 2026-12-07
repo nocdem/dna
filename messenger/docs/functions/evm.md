@@ -266,8 +266,11 @@ The shared EVM envelope builder: `[CORE EVMFUND] + [EVM op]` priced,
 funded, signed and read back, no I/O. Moved out of the web wallet
 (`nsw_evm_core` / `nsw_evm_min_units`) so `nodus-cli evm` and the wallet
 build byte-identical envelopes from identical inputs (the hedged ML-DSA
-signature excepted). Pure: no socket, clock, database or RNG (the change
-seed is derived from the input nullifiers). Returns the shared
+signature excepted, and, when there is change, the change seed). Pure: no
+socket, clock or database; its only randomness is the caller's `rand` /
+`rand_ctx` request fields (required; NULL is `NODUS_V2_SPEND_ERR_ARG`), which
+supply the change output's 32-byte seed — never derived from the input
+nullifiers, which anyone could compute to create that id first. Returns the shared
 `nodus_v2_spend_rc_t` values plus `nodus_v2_evm_rc_t` (`-60` ..
 `-68`). Design: integration design rev 3 §2, §8, §16, §18; decisions k1
 (1, 3, 4), k2 (2), and `2026-09-25-web-wallet-nodus-send-transport.md`.
