@@ -231,6 +231,13 @@ static int test_settled_classifier(void) {
     n = cbor_encoder_len(&e);
     CHECK(n > 0 && !nodus_light_provider_evidence_settled(0, b, n),
           "S4: a reply without st does not settle");
+    /* {"st":0} followed by a stray byte: the parser must reach the end */
+    n = reply_st(b, sizeof(b), 0);
+    CHECK(n > 0 && n < sizeof(b), "S4: st 0 reply for the trailing case");
+    b[n] = 0xff;
+    CHECK(nodus_light_provider_evidence_settled(0, b, n) &&
+          !nodus_light_provider_evidence_settled(0, b, n + 1u),
+          "S4: a reply with a trailing byte does not settle");
     OK();
     return 0;
 }

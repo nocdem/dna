@@ -142,7 +142,8 @@ static int lp_light_block(void *ctx, int64_t height,
 }
 
 /* The reply of dnac_light_evidence: ONE map holding "st" (a uint). Strict:
- * a map, "st" present exactly once and a uint, nothing refused to walk. */
+ * a map, "st" present exactly once and a uint, nothing refused to walk, and
+ * nothing after the map (a trailing byte is a malformed reply). */
 bool nodus_light_provider_evidence_reply_ok(const uint8_t *r, size_t rl,
                                             uint64_t *st)
 {
@@ -171,7 +172,7 @@ bool nodus_light_provider_evidence_reply_ok(const uint8_t *r, size_t rl,
             cbor_decode_skip(&dec);
         }
     }
-    return have && !dec.error;
+    return have && !dec.error && dec.pos == rl;
 }
 
 /* HF-10 (operator 2026-12-07) — what settles an evidence on a node: the node
