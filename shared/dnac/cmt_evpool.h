@@ -114,7 +114,55 @@ typedef struct {
                 const uint8_t cursor_hash[CMT_TMHASH_SIZE],
                 int64_t *height, uint8_t hash[CMT_TMHASH_SIZE],
                 uint8_t *buf, size_t cap, size_t *len, bool *found);
+
+    /* ── node-local table of COMMITTED duplicate-vote pairs (operator
+     *    2026-12-07, HF-10 final review B-3 b) ───────────────────────────
+     * The semantic key of every duplicate-vote item a committed block
+     * carried, so that a variant of an already committed pair (the same
+     * double sign with another unsigned `validator_index`, hence another
+     * evidence hash) is not taken in as fresh evidence. The key is built by
+     * `cmt_evpool_dup_key` (documented below: plain length-prefixed fields,
+     * NO hash, no domain string). THE TABLE IS NODE-LOCAL: out of every
+     * root, never read by apply. The pool reads it ONLY for pool intake
+     * (`cmt_evpool_precheck`, `cmt_evpool_add_evidence`, which also serves
+     * gossip), the proposer's own selection (`cmt_evpool_pending`) and the
+     * conversion of the consensus buffer (`update`). It is NEVER read by
+     * `cmt_evpool_check_evidence`, `cmt_evpool_judge` or anything else that
+     * decides whether a block is valid, so two nodes whose tables differ
+     * still agree on every block. A byzantine proposer can still put
+     * variants into its own block; closing that would need a consensus
+     * rule (outside this hard fork).
+     * ALL THREE ROWS ARE OPTIONAL: a NULL row (or a `dup_has` that fails)
+     * means "not known" — the item is judged in full, never rejected, and
+     * a block is never faulted for it. `he` is the evidence height
+     * (`cmt_evidence_item_height`), the pruning column. */
+    int (*dup_has)(void *ctx, int64_t he, const uint8_t *key, size_t key_len,
+                   bool *found);
+    int (*dup_put)(void *ctx, int64_t he, const uint8_t *key, size_t key_len);
+    /** Delete every key whose `he` is below `below_height`. */
+    int (*dup_prune)(void *ctx, int64_t below_height);
 } cmt_evpool_store_t;
+
+/** The longest `cmt_evpool_dup_key`: 1 + 32 (address) + 8 + 4 + 4 +
+ *  2 x (1 + 64 + 4 + 1 + 64). */
+#define CMT_EVPOOL_DUPKEY_MAX 320u
+
+/**
+ * The semantic key of a duplicate-vote item — exactly what the pool's
+ * same-pair comparison reads, as a length-prefixed byte string (injective;
+ * all integers big-endian; NO hash and no domain string):
+ *   u8 address_len, address        (the validator of both votes)
+ *   i64 height, i32 round, i32 type  (the two votes agree on them)
+ *   BLOCKID(vote_a), BLOCKID(vote_b)
+ * BLOCKID = u8 hash_len, hash, u32 part_set_header.total,
+ *           u8 part_set_header.hash_len, part_set_header.hash.
+ * `validator_index`, the timestamps and the signatures are not part of it.
+ * @return true and `*len` for a duplicate-vote item whose two votes name one
+ *         validator, height, round and type; false otherwise (not a
+ *         duplicate-vote item, a vote missing, or the votes disagree).
+ */
+bool cmt_evpool_dup_key(const cmt_pb_evidence_t *ev,
+                        uint8_t key[CMT_EVPOOL_DUPKEY_MAX], size_t *len);
 
 /** One conflicting vote pair waiting for Update (pool.go:512-515). */
 typedef struct {
@@ -237,7 +285,11 @@ int cmt_evpool_pending(cmt_evpool_t *p, int64_t b, int64_t max_bytes,
  * `Update` (pool.go:87-131 order): after block `height` is committed —
  * the consensus buffer becomes duplicate-vote evidence (the evidence time
  * and set come from the stored header and set), the block's evidence
- * leaves the pending store, expired pending evidence is pruned. Inert below
+ * leaves the pending store, expired pending evidence is pruned. The block's
+ * duplicate-vote items are also recorded in the node-local committed-pair
+ * table (`dup_put`, BEFORE the buffer is converted, so a variant of a pair
+ * this block carried is not made fresh) and that table is pruned by the same
+ * expiry (`dup_prune`, he < height - N). Inert below
  * the activation generation. Failures of single pending-store writes are
  * node-local and do not fail the call.
  * @return CMT_OK; CMT_FAULT on NULL or allocation failure.

@@ -576,7 +576,9 @@ static int pending_put(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
  * whose validator, height, round, vote type and pair of block ids match a
  * pending item is answered "already known" and not stored (ValidateBasic
  * has already required the two votes sorted by BlockID key, so the pair
- * has one order). This
+ * has one order). Since the operator's decision of 2026-12-07 (B-3 b) the same
+ * answer is given for a variant of a pair a COMMITTED block already carried,
+ * through the node-local key table below. This
  * decides no block: block validation (`cmt_evpool_check_evidence`) never
  * calls it, and the evidence hash is unchanged. */
 
@@ -614,6 +616,94 @@ static bool dve_same_pair(const cmt_pb_duplicate_vote_evidence_t *x,
     }
     return pb_block_id_eq(&x->vote_a.block_id, &y->vote_a.block_id) &&
            pb_block_id_eq(&x->vote_b.block_id, &y->vote_b.block_id);
+}
+
+/* ── node-local table of COMMITTED duplicate-vote pairs (B-3 b) ─────────
+ * The key is the pair exactly as `dve_same_pair` compares it, as a
+ * length-prefixed byte string (cmt_evpool.h `cmt_evpool_dup_key`): no hash,
+ * no domain string. Written by `cmt_evpool_update` for the duplicate-vote
+ * items of a committed block, read ONLY by intake (precheck, add_evidence),
+ * the proposer's selection (pending) and the buffer conversion
+ * (flush_buffer), pruned with the pending store's expiry. NEVER read by
+ * check_evidence or judge: whether a block is valid does not depend on this
+ * node's table. A missing row or a read failure means "not known". */
+
+static void k_u8(uint8_t *k, size_t *n, uint8_t v)
+{
+    k[(*n)++] = v;
+}
+
+static void k_be(uint8_t *k, size_t *n, uint64_t v, unsigned bytes)
+{
+    while (bytes-- > 0u) {
+        k[(*n)++] = (uint8_t)(v >> (8u * bytes));
+    }
+}
+
+static void k_bytes(uint8_t *k, size_t *n, const uint8_t *b, size_t len)
+{
+    k_u8(k, n, (uint8_t)len);
+    if (len > 0u) {
+        memcpy(k + *n, b, len);
+        *n += len;
+    }
+}
+
+static void k_block_id(uint8_t *k, size_t *n, const cmt_pb_block_id_t *id)
+{
+    k_bytes(k, n, id->hash, id->hash_len);
+    k_be(k, n, id->part_set_header.total, 4u);
+    k_bytes(k, n, id->part_set_header.hash, id->part_set_header.hash_len);
+}
+
+bool cmt_evpool_dup_key(const cmt_pb_evidence_t *ev,
+                        uint8_t key[CMT_EVPOOL_DUPKEY_MAX], size_t *len)
+{
+    const cmt_pb_duplicate_vote_evidence_t *d;
+    size_t                                  n = 0u;
+
+    if (ev == NULL || key == NULL || len == NULL ||
+        !ev->has_duplicate_vote_evidence || ev->has_light_client_attack_evidence ||
+        !ev->duplicate_vote_evidence.has_vote_a ||
+        !ev->duplicate_vote_evidence.has_vote_b ||
+        !dve_votes_agree(&ev->duplicate_vote_evidence)) {
+        return false;
+    }
+    d = &ev->duplicate_vote_evidence;
+    if (d->vote_a.validator_address_len > sizeof(d->vote_a.validator_address) ||
+        d->vote_a.block_id.hash_len > CMT_PB_HASH_MAX ||
+        d->vote_b.block_id.hash_len > CMT_PB_HASH_MAX ||
+        d->vote_a.block_id.part_set_header.hash_len > CMT_PB_HASH_MAX ||
+        d->vote_b.block_id.part_set_header.hash_len > CMT_PB_HASH_MAX) {
+        return false;
+    }
+    k_bytes(key, &n, d->vote_a.validator_address,
+            d->vote_a.validator_address_len);
+    k_be(key, &n, (uint64_t)d->vote_a.height, 8u);
+    k_be(key, &n, (uint32_t)d->vote_a.round, 4u);
+    k_be(key, &n, (uint32_t)d->vote_a.type, 4u);
+    k_block_id(key, &n, &d->vote_a.block_id);
+    k_block_id(key, &n, &d->vote_b.block_id);
+    *len = n;
+    return true;
+}
+
+/* Is `ev` a variant of a pair a COMMITTED block already carried? A NULL row
+ * or a failed read answers false: the caller goes on to judge in full. */
+static bool committed_pair_known(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
+                                 int64_t he)
+{
+    uint8_t key[CMT_EVPOOL_DUPKEY_MAX];
+    size_t  len = 0u;
+    bool    found = false;
+
+    if (p->store.dup_has == NULL || !cmt_evpool_dup_key(ev, key, &len)) {
+        return false;
+    }
+    if (p->store.dup_has(p->store.ctx, he, key, len, &found) != CMT_OK) {
+        return false;
+    }
+    return found;
 }
 
 /* Is a duplicate-vote item with the same semantic pair already pending at
@@ -805,6 +895,11 @@ int cmt_evpool_precheck(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
         *state = CMT_EVPOOL_PRE_KNOWN;     /* a variant of a pending pair */
         return CMT_OK;
     }
+    if (committed_pair_known(p, ev, he)) {
+        *state = CMT_EVPOOL_PRE_KNOWN;     /* a variant of a committed pair
+                                              (node-local; intake only) */
+        return CMT_OK;
+    }
     /* every rejection that needs no signature (rows 1-4, expiry, the stored
      * header's time) is answered here, so a body refused cheaply never
      * reaches the node-wide verification token. The verdict classes and
@@ -868,6 +963,11 @@ int cmt_evpool_add_evidence(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
     }
     if (pending_semantic_dup(p, ev, he, &dup) == CMT_OK && dup) {
         *result = CMT_EVPOOL_ADD_OK;   /* a variant of a pending pair: known */
+        return CMT_OK;
+    }
+    if (committed_pair_known(p, ev, he)) {
+        *result = CMT_EVPOOL_ADD_OK;   /* a variant of a committed pair: known,
+                                          not stored (node-local; intake only) */
         return CMT_OK;
     }
     if (p->env.tip_height(p->env.ctx, &tip) != CMT_OK) {
@@ -979,6 +1079,14 @@ int cmt_evpool_pending(cmt_evpool_t *p, int64_t b, int64_t max_bytes,
             (void)p->store.del(p->store.ctx, he, hash);
             continue;
         }
+        /* the proposer's OWN choice (never block validity): a variant of a
+         * pair a committed block already carried adds nothing — skipped and
+         * dropped. A failed read of the key table keeps the candidate. */
+        if (committed_pair_known(p, &item, he)) {
+            arena->used = used0;
+            (void)p->store.del(p->store.ctx, he, hash);
+            continue;
+        }
         /* the EvidenceList proto size the reference compares (:309-318):
          * tag + uvarint(len) + len per item */
         entry = 1 + (int64_t)cmt_pb_uvarint_size((uint64_t)len) + (int64_t)len;
@@ -1041,6 +1149,9 @@ static void flush_buffer(cmt_evpool_t *p, int64_t height)
             committed) {
             continue;                                           /* :521-531 */
         }
+        if (committed_pair_known(p, &ev, vh)) {
+            continue;       /* a variant of a committed pair: not made fresh */
+        }
         (void)pending_put(p, &ev, vh, hash);                    /* :533 */
     }
     cmt_light_block_buf_free(buf);
@@ -1062,6 +1173,23 @@ int cmt_evpool_update(cmt_evpool_t *p, int64_t height,
         p->buffer_len = 0;
         return CMT_OK;
     }
+    /* B-3 b: the semantic keys of the block's duplicate-vote items go into
+     * the node-local committed-pair table FIRST, so the conversion of the
+     * consensus buffer below does not make a variant of a pair this very
+     * block carried fresh. A failed write only leaves the key out (node-
+     * local; the table decides no block). */
+    if (p->store.dup_put != NULL) {
+        for (i = 0; i < n; i++) {
+            uint8_t key[CMT_EVPOOL_DUPKEY_MAX];
+            size_t  klen = 0u;
+            int64_t he;
+
+            if (cmt_evpool_dup_key(&evl[i], key, &klen) &&
+                cmt_evidence_item_height(&evl[i], &he) == CMT_OK) {
+                (void)p->store.dup_put(p->store.ctx, he, key, klen);
+            }
+        }
+    }
     flush_buffer(p, height);                                    /* :111 */
     for (i = 0; i < n; i++) {                                   /* :117 */
         uint8_t hash[CMT_TMHASH_SIZE];
@@ -1076,6 +1204,11 @@ int cmt_evpool_update(cmt_evpool_t *p, int64_t height,
      * so the expired ones come first (node-local hygiene) */
     if (p->env.max_age_blocks(p->env.ctx, &n_blocks) != CMT_OK) {
         return CMT_OK;
+    }
+    /* the committed-pair keys expire with the pending evidence: the same
+     * rule, height - he > N, i.e. he < height - N */
+    if (p->store.dup_prune != NULL) {
+        (void)p->store.dup_prune(p->store.ctx, height - n_blocks);
     }
     for (;;) {
         int64_t he;

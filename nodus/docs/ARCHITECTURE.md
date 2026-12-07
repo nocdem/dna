@@ -12288,9 +12288,20 @@ The supply check reads the trigger-kept `v2_validator_totals` instead of summing
   but is in the evidence hash, so one real double sign has unboundedly many valid duplicate-vote items. At intake
   (`cmt_evpool_add_evidence`, `cmt_evpool_precheck`) an item whose validator address, height, round, vote type and
   pair of block ids (the votes are already sorted by BlockID key, `ValidateBasic`) match a PENDING item is answered "known" (OK; not stored; the 0x38 peer is not stopped).
-  Block validation (`cmt_evpool_check_evidence`), the evidence hash and the committed set are untouched, and the same
-  variant of an already COMMITTED pair is not suppressed: `v2_evidence_committed` keeps only (hash, height), so the pair
-  is not recoverable without a schema change.
+  Block validation (`cmt_evpool_check_evidence`), the evidence hash and the committed set are untouched.
+- *Committed-pair keys (final review B-3 b, operator 2026-12-07, node-local).* A variant of an already COMMITTED pair is
+  suppressed the same way, through the node-local table `v2_evidence_dupkey (height, semkey)` (schema S21, nodus_witness_v2_schema.c;
+  out of every root, in no trie leg, never read by apply). `semkey` is the pair as `cmt_evpool_dup_key` lays it out —
+  length-prefixed validator address, height, round, vote type and the two block ids; no hash and no domain string.
+  `cmt_evpool_update` writes the key of every duplicate-vote item of the committed block BEFORE it converts the consensus
+  buffer (so a variant buffered in the same call is not made fresh), and prunes keys with the pending expiry rule
+  (`height - he > N`). The table is read ONLY by pool intake and gossip (`cmt_evpool_precheck`, `cmt_evpool_add_evidence`:
+  "known", not stored), the proposer's own selection (`cmt_evpool_pending`: the pending variant is skipped and deleted)
+  and the buffer conversion; NEVER by `cmt_evpool_check_evidence` / `cmt_evpool_judge` or any block-validity check, so two
+  nodes whose tables differ still accept the same blocks. A failed table read is "not known": the item is judged in full.
+  A byzantine proposer can still put variants into its own block; closing that would need a consensus rule, outside this
+  hard fork. An S21 database made before the table existed (S21 is not deployed; only this branch) is refused at open by
+  the shape check.
 - *Hand-off to the application.* All four request builders call `nodus_cmt_evidence_to_abci`, which builds one Misbehavior
   per duplicate-vote item and one per byzantine validator of a light-client-attack item, plus (HF-10 deviation DV-14) the
   hash and the item's OWN height of every evidence item and (P-4 option 1, operator "1 a") the CONFLICTING height of each

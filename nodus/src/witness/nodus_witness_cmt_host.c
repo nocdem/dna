@@ -13,6 +13,7 @@
 #include "witness/nodus_witness_cmt_host.h"
 
 #include <inttypes.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -2844,6 +2845,69 @@ static int evb_pending_del(void *c, int64_t h,
     return rc == SQLITE_DONE ? CMT_OK : CMT_FAULT;
 }
 
+/* the node-local table of committed duplicate-vote pair keys
+ * (v2_evidence_dupkey; operator 2026-12-07, B-3 b). Out of every root; read
+ * only by pool intake and the proposer's own selection, never by a block
+ * validity check (shared/dnac/cmt_evpool.c). A failed read is reported as
+ * CMT_FAULT here and the pool treats it as "not known". */
+static int evb_dup_has(void *c, int64_t he, const uint8_t *key, size_t klen,
+                       bool *f)
+{
+    nodus_cmt_evbind_t *b = (nodus_cmt_evbind_t *)c;
+    sqlite3_stmt       *st = NULL;
+    int                 rc;
+
+    *f = false;
+    if (klen == 0u || klen > (size_t)INT_MAX ||
+        sqlite3_prepare_v2(b->store->db,
+            "SELECT 1 FROM v2_evidence_dupkey WHERE height = ?1 AND "
+            "semkey = ?2", -1, &st, NULL) != SQLITE_OK) {
+        return CMT_FAULT;
+    }
+    sqlite3_bind_int64(st, 1, he);
+    sqlite3_bind_blob(st, 2, key, (int)klen, SQLITE_STATIC);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    *f = (rc == SQLITE_ROW);
+    return (rc == SQLITE_ROW || rc == SQLITE_DONE) ? CMT_OK : CMT_FAULT;
+}
+
+static int evb_dup_put(void *c, int64_t he, const uint8_t *key, size_t klen)
+{
+    nodus_cmt_evbind_t *b = (nodus_cmt_evbind_t *)c;
+    sqlite3_stmt       *st = NULL;
+    int                 rc;
+
+    if (klen == 0u || klen > (size_t)INT_MAX ||
+        sqlite3_prepare_v2(b->store->db,
+            "INSERT OR IGNORE INTO v2_evidence_dupkey(height, semkey) "
+            "VALUES (?1, ?2)", -1, &st, NULL) != SQLITE_OK) {
+        return CMT_FAULT;
+    }
+    sqlite3_bind_int64(st, 1, he);
+    sqlite3_bind_blob(st, 2, key, (int)klen, SQLITE_STATIC);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? CMT_OK : CMT_FAULT;
+}
+
+static int evb_dup_prune(void *c, int64_t below)
+{
+    nodus_cmt_evbind_t *b = (nodus_cmt_evbind_t *)c;
+    sqlite3_stmt       *st = NULL;
+    int                 rc;
+
+    if (sqlite3_prepare_v2(b->store->db,
+            "DELETE FROM v2_evidence_dupkey WHERE height < ?1", -1, &st,
+            NULL) != SQLITE_OK) {
+        return CMT_FAULT;
+    }
+    sqlite3_bind_int64(st, 1, below);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? CMT_OK : CMT_FAULT;
+}
+
 static int evb_pending_next(void *c, bool have_cursor, int64_t ch,
                             const uint8_t chash[CMT_TMHASH_SIZE], int64_t *h,
                             uint8_t hash[CMT_TMHASH_SIZE], uint8_t *buf,
@@ -2967,6 +3031,8 @@ int nodus_cmt_evbind_init(nodus_cmt_evbind_t *b, nodus_cmt_store_t *store,
     memset(&st, 0, sizeof(st));
     st.ctx = b; st.has = evb_pending_has; st.put = evb_pending_put;
     st.del = evb_pending_del; st.next = evb_pending_next;
+    st.dup_has = evb_dup_has; st.dup_put = evb_dup_put;
+    st.dup_prune = evb_dup_prune;
     if (cmt_evpool_init(&b->pool, &env, &st, chain_id, chain_id_len)
         != CMT_OK) {
         free(b->arena_buf);

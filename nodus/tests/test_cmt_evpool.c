@@ -39,6 +39,12 @@
  *  9. (B-3 c) The 0x38 broadcast reads at most one message's worth of
  *     stored evidence per pass and resumes from a cursor, reaching every
  *     pending item over successive ticks.
+ * 10. (operator 2026-12-07, B-3 b) A variant of an already COMMITTED
+ *     duplicate-vote pair is known at intake (precheck, add), skipped by the
+ *     proposer and not made pending by the buffer conversion, through a
+ *     node-local key table that block validation never reads; keys expire
+ *     with the pending evidence; a failing table read falls through to full
+ *     judging (t_committed_variants).
  *
  * FLAGS / ENVIRONMENT: none. LEAVES BEHIND: heap only.
  * HOW IT CAN LIE: the chain is a fixture of fixed-pattern headers; the
@@ -79,6 +85,14 @@ typedef struct {
     size_t   len;
 } ent_t;
 
+#define MAXDUP 16
+
+typedef struct {
+    int64_t he;
+    uint8_t key[CMT_EVPOOL_DUPKEY_MAX];
+    size_t  len;
+} dup_t;
+
 typedef struct {
     tl_block_t *chain;            /* chain[h-1] is height h               */
     int64_t     tip;
@@ -92,6 +106,12 @@ typedef struct {
     ent_t       ent[MAXENT];
     size_t      n_ent;
     int         nexts;            /* how many pending-store reads (next)   */
+    /* the node-local table of committed duplicate-vote pair keys (B-3 b) */
+    dup_t       dup[MAXDUP];
+    size_t      n_dup;
+    bool        fail_dup;         /* dup_has is a read failure             */
+    bool        dup_rows_off;     /* the pool is built WITHOUT the rows    */
+    int         dup_has_calls;    /* how many times the pool read the table */
 } mock_t;
 
 static int m_active(void *c, bool *a) { *a = ((mock_t *)c)->active; return CMT_OK; }
@@ -244,6 +264,60 @@ static int s_next(void *c, bool have_cursor, int64_t ch, const uint8_t chash[CMT
     return CMT_OK;
 }
 
+static int s_dup_has(void *c, int64_t he, const uint8_t *key, size_t len,
+                     bool *f)
+{
+    mock_t *m = (mock_t *)c;
+    size_t  i;
+
+    m->dup_has_calls++;
+    *f = false;
+    if (m->fail_dup) {
+        return CMT_FAULT;
+    }
+    for (i = 0; i < m->n_dup; i++) {
+        if (m->dup[i].he == he && m->dup[i].len == len &&
+            memcmp(m->dup[i].key, key, len) == 0) {
+            *f = true;
+        }
+    }
+    return CMT_OK;
+}
+
+static int s_dup_put(void *c, int64_t he, const uint8_t *key, size_t len)
+{
+    mock_t *m = (mock_t *)c;
+    bool    f;
+
+    s_dup_has(c, he, key, len, &f);
+    m->dup_has_calls--;                 /* the put's own look is not a read */
+    if (f) {
+        return CMT_OK;
+    }
+    if (m->n_dup >= MAXDUP || len > CMT_EVPOOL_DUPKEY_MAX) {
+        return CMT_FAULT;
+    }
+    m->dup[m->n_dup].he = he;
+    m->dup[m->n_dup].len = len;
+    memcpy(m->dup[m->n_dup].key, key, len);
+    m->n_dup++;
+    return CMT_OK;
+}
+
+static int s_dup_prune(void *c, int64_t below)
+{
+    mock_t *m = (mock_t *)c;
+    size_t  i, k = 0;
+
+    for (i = 0; i < m->n_dup; i++) {
+        if (m->dup[i].he >= below) {
+            m->dup[k++] = m->dup[i];
+        }
+    }
+    m->n_dup = k;
+    return CMT_OK;
+}
+
 static void mock_clear_store(mock_t *m)
 {
     size_t i;
@@ -252,6 +326,9 @@ static void mock_clear_store(mock_t *m)
         free(m->ent[i].bytes);
     }
     m->n_ent = 0;
+    m->n_dup = 0;
+    m->fail_dup = false;
+    m->dup_rows_off = false;
 }
 
 static int pool_init(cmt_evpool_t *p, mock_t *m)
@@ -264,6 +341,10 @@ static int pool_init(cmt_evpool_t *p, mock_t *m)
     env.tip_height = m_tip; env.committed_has = m_committed; env.load = m_load;
     memset(&st, 0, sizeof(st));
     st.ctx = m; st.has = s_has; st.put = s_put; st.del = s_del; st.next = s_next;
+    if (!m->dup_rows_off) {
+        st.dup_has = s_dup_has; st.dup_put = s_dup_put;
+        st.dup_prune = s_dup_prune;
+    }
     return cmt_evpool_init(p, &env, &st, (const uint8_t *)"test", 4);
 }
 
@@ -1383,9 +1464,10 @@ static int t_cheap_admit(mock_t *m)
  * HOW IT CAN LIE: the pending store is the mock's array; a variant whose
  * signature is garbage is answered "known" WITHOUT verification (that is the
  * rule — it is never stored either way) and is asserted as such. The
- * committed-set half (a variant of an already COMMITTED pair) is not done:
- * v2_evidence_committed holds only (hash, height), so the semantic pair is
- * not recoverable without a schema change. */
+ * committed-pair half (a variant of an already COMMITTED pair) is the
+ * node-local key table of the next test (t_committed_variants):
+ * v2_evidence_committed holds only (hash, height), so the pair is kept in
+ * its own table. */
 static int t_dup_variants(mock_t *m)
 {
     cmt_evpool_t      p;
@@ -1462,6 +1544,216 @@ static int t_dup_variants(mock_t *m)
     free(msg); free(abuf);
     mock_clear_store(m);
     cmt_evpool_free(&p);
+    return 0;
+}
+
+/* ══ 12b. variants of an already COMMITTED pair (operator 2026-12-07, B-3 b) ══
+ * PROVES: after a block carrying a duplicate-vote item is committed
+ * (cmt_evpool_update), a variant of that pair — the same double sign with
+ * another unsigned validator_index, hence another evidence hash that the
+ * rooted committed set does not hold — is
+ *   · precheck PRE_KNOWN and add_evidence ADD_OK with NOTHING stored;
+ *   · skipped and deleted by the proposer's selection (pending);
+ *   · not made fresh by the conversion of the consensus buffer (flush_buffer),
+ *     including when the variant's pair is committed by the SAME update call
+ *     (the keys are written before the buffer is converted);
+ *   · STILL VALID in a block: cmt_evpool_check_evidence and cmt_evpool_judge
+ *     accept it and never read the key table (the read counter does not
+ *     move) — node-local tables cannot split blocks;
+ * the keys are pruned by the pending store's expiry rule (height - he > N);
+ * a failing key-table read and a pool built without the rows both fall
+ * through to full judging (FRESH / stored; the proposer keeps the item);
+ * and cmt_evpool_dup_key is the semantic pair: equal for the variant,
+ * different for another round, another validator, another block id, empty
+ * (nil) block ids accepted, nothing for a light-client-attack item.
+ * HOW IT CAN LIE: the key table and the pending store are this file's arrays,
+ * not the node's SQLite binding (v2_evidence_dupkey, nodus_witness_cmt_host.c;
+ * its schema is in test_v2_schema.c). The committed set is the mock's list,
+ * filled by hand beside the update call the node makes for a committed block. */
+static int t_committed_variants(mock_t *m)
+{
+    cmt_evpool_t      p;
+    cmt_pb_evidence_t ev, var, rnd1, val3, other, lca, nil, out[4];
+    cmt_vote_t        va, vb;
+    cmt_pb_arena_t    ar;
+    uint8_t           h0[CMT_TMHASH_SIZE], h1[CMT_TMHASH_SIZE], ho[CMT_TMHASH_SIZE];
+    uint8_t           k0[CMT_EVPOOL_DUPKEY_MAX], k1[CMT_EVPOOL_DUPKEY_MAX];
+    uint8_t           k2[CMT_EVPOOL_DUPKEY_MAX], k3[CMT_EVPOOL_DUPKEY_MAX];
+    uint8_t          *tmp = (uint8_t *)malloc(1u << 16);
+    uint8_t          *abuf = (uint8_t *)malloc(1u << 19);
+    size_t            l0, l1, l2, l3, n, len, nc0 = m->n_committed;
+    int64_t           size;
+    int               res, pre, verdict;
+    bool              f;
+
+    CHECK(tmp && abuf, "alloc");
+    memset(&lca, 0, sizeof(lca));
+    ar.buf = abuf; ar.cap = (size_t)1 << 19; ar.used = 0;
+    CHECK(pool_init(&p, m) == 0, "init");
+    m->active = true; m->tip = CHAIN_LEN; m->n_age = 50;
+    m->n_dup = 0; m->dup_has_calls = 0;
+    CHECK(mk_dve(m, &ev, 2, 10, 0, false) == 0, "dve");
+    var = ev;
+    var.duplicate_vote_evidence.vote_a.validator_index = 3;
+    var.duplicate_vote_evidence.vote_b.validator_index = 4;
+    hash_of(&ev, h0);
+    hash_of(&var, h1);
+    CHECK(memcmp(h0, h1, CMT_TMHASH_SIZE) != 0, "premise: another hash");
+
+    /* ── the key is the semantic pair ── */
+    CHECK(cmt_evpool_dup_key(&ev, k0, &l0) && cmt_evpool_dup_key(&var, k1, &l1) &&
+          l0 == l1 && memcmp(k0, k1, l0) == 0 && l0 <= CMT_EVPOOL_DUPKEY_MAX,
+          "K1: the variant has the same key as the original");
+    CHECK(mk_dve(m, &rnd1, 2, 10, 1, false) == 0 &&
+          cmt_evpool_dup_key(&rnd1, k2, &l2) &&
+          (l2 != l0 || memcmp(k2, k0, l0) != 0),
+          "K2: another round is another key");
+    CHECK(mk_dve(m, &val3, 3, 10, 0, false) == 0 &&
+          cmt_evpool_dup_key(&val3, k3, &l3) &&
+          (l3 != l0 || memcmp(k3, k0, l0) != 0),
+          "K3: another validator is another key");
+    nil = ev;
+    nil.duplicate_vote_evidence.vote_a.block_id.hash_len = 0;
+    nil.duplicate_vote_evidence.vote_a.block_id.part_set_header.hash_len = 0;
+    CHECK(cmt_evpool_dup_key(&nil, k3, &l3) && l3 < l0,
+          "K4: an empty (nil) block id is a valid, different, shorter key");
+    lca.has_light_client_attack_evidence = true;
+    CHECK(!cmt_evpool_dup_key(&lca, k3, &l3), "K5: no key for a LCA item");
+    other = ev;
+    other.duplicate_vote_evidence.vote_b.height += 1;
+    CHECK(!cmt_evpool_dup_key(&other, k3, &l3),
+          "K6: votes that disagree on the height have no key");
+    OK();
+
+    /* ── control: a pool WITHOUT the rows treats the variant as fresh ── */
+    cmt_evpool_free(&p);
+    m->dup_rows_off = true;
+    CHECK(pool_init(&p, m) == 0, "init without rows");
+    memcpy(m->committed[m->n_committed++], h0, CMT_TMHASH_SIZE);
+    CHECK(cmt_evpool_update(&p, 12, &ev, 1) == CMT_OK && m->n_dup == 0,
+          "control: no rows, no key written");
+    CHECK(cmt_evpool_precheck(&p, &var, &pre) == CMT_OK &&
+          pre == CMT_EVPOOL_PRE_FRESH, "control: the variant is FRESH");
+    CHECK(cmt_evpool_add_evidence(&p, &var, &res) == CMT_OK &&
+          res == CMT_EVPOOL_ADD_OK && m->n_ent == 1,
+          "control: the variant is stored as new evidence");
+    mock_clear_store(m);
+    cmt_evpool_free(&p);
+    CHECK(pool_init(&p, m) == 0, "init with rows");
+    m->active = true; m->tip = CHAIN_LEN; m->n_age = 50;
+
+    /* ── the committed block records the key; the variant is KNOWN ── */
+    CHECK(cmt_evpool_precheck(&p, &var, &pre) == CMT_OK &&
+          pre == CMT_EVPOOL_PRE_FRESH,
+          "before the commit the variant is FRESH (the key is not there yet)");
+    CHECK(cmt_evpool_update(&p, 12, &ev, 1) == CMT_OK && m->n_dup == 1,
+          "update: the committed duplicate-vote item left one key");
+    CHECK(cmt_evpool_update(&p, 12, &ev, 1) == CMT_OK && m->n_dup == 1,
+          "update again: the same key is not stored twice");
+    CHECK(cmt_evpool_precheck(&p, &var, &pre) == CMT_OK &&
+          pre == CMT_EVPOOL_PRE_KNOWN, "precheck: the variant is KNOWN");
+    CHECK(cmt_evpool_add_evidence(&p, &var, &res) == CMT_OK &&
+          res == CMT_EVPOOL_ADD_OK && m->n_ent == 0 &&
+          s_has(m, 10, h1, &f) == CMT_OK && !f,
+          "add: ADD_OK and NOTHING stored");
+    CHECK(cmt_evpool_precheck(&p, &rnd1, &pre) == CMT_OK &&
+          pre == CMT_EVPOOL_PRE_FRESH &&
+          cmt_evpool_precheck(&p, &val3, &pre) == CMT_OK &&
+          pre == CMT_EVPOOL_PRE_FRESH,
+          "another round and another validator are still FRESH");
+    OK();
+
+    /* ── block validity does not read the table ── */
+    m->dup_has_calls = 0;
+    CHECK(cmt_evpool_check_evidence(&p, 15, &var, 1) == CMT_OK,
+          "check_evidence: the variant is still VALID in a block");
+    CHECK(cmt_evpool_judge(&p, 15, &var, false, &verdict) == CMT_OK &&
+          verdict == CMT_EVV_OK, "judge: the variant is VALID");
+    m->fail_dup = true;               /* a failing table cannot matter either */
+    CHECK(cmt_evpool_check_evidence(&p, 15, &var, 1) == CMT_OK,
+          "check_evidence never faults for the key table");
+    m->fail_dup = false;
+    CHECK(m->dup_has_calls == 0,
+          "block validity never READ the key table (the read counter is 0)");
+    OK();
+
+    /* ── the proposer's own selection skips and deletes the variant ── */
+    CHECK(cmt_pb_evidence_marshal(&var, tmp, 1u << 16, &len) == CMT_OK &&
+          s_put(m, 10, h1, tmp, len) == CMT_OK, "put the variant pending");
+    CHECK(mk_dve(m, &other, 3, 10, 0, false) == 0, "another pair");
+    hash_of(&other, ho);
+    CHECK(cmt_pb_evidence_marshal(&other, tmp, 1u << 16, &len) == CMT_OK &&
+          s_put(m, 10, ho, tmp, len) == CMT_OK && m->n_ent == 2,
+          "put the other pair pending");
+    CHECK(cmt_evpool_pending(&p, 15, -1, 4, out, 4, &ar, &n, &size) == CMT_OK &&
+          n == 1, "pending: only the other pair is proposed");
+    hash_of(&out[0], h0);
+    CHECK(memcmp(h0, ho, CMT_TMHASH_SIZE) == 0 && m->n_ent == 1 &&
+          s_has(m, 10, h1, &f) == CMT_OK && !f,
+          "pending: it is the other pair; the variant was deleted");
+    OK();
+    /* a failing key-table read keeps the candidate (never a fault) */
+    CHECK(cmt_pb_evidence_marshal(&var, tmp, 1u << 16, &len) == CMT_OK &&
+          s_put(m, 10, h1, tmp, len) == CMT_OK, "put the variant again");
+    m->fail_dup = true;
+    ar.used = 0;
+    CHECK(cmt_evpool_pending(&p, 15, -1, 4, out, 4, &ar, &n, &size) == CMT_OK &&
+          n == 2, "pending with a failing table: both candidates kept");
+    mock_clear_store(m);                 /* also clears the keys and fail_dup */
+    /* the failing read at intake falls through to full judging */
+    CHECK(cmt_evpool_update(&p, 12, &ev, 1) == CMT_OK && m->n_dup == 1,
+          "key written again");
+    m->fail_dup = true;
+    CHECK(cmt_evpool_precheck(&p, &var, &pre) == CMT_OK &&
+          pre == CMT_EVPOOL_PRE_FRESH,
+          "a failing key-table read: precheck judges in full (FRESH)");
+    CHECK(cmt_evpool_add_evidence(&p, &var, &res) == CMT_OK &&
+          res == CMT_EVPOOL_ADD_OK && m->n_ent == 1,
+          "a failing key-table read: add judges in full and stores");
+    m->fail_dup = false;
+    mock_clear_store(m);
+    OK();
+
+    /* ── the buffer conversion does not make a variant fresh ── */
+    CHECK(mk_vote(&va, 2, 10, 0, 0x10, T0) == 0 &&
+          mk_vote(&vb, 2, 10, 0, 0x90, T0) == 0, "votes");
+    va.validator_index = 5;
+    vb.validator_index = 6;
+    CHECK(cmt_evpool_update(&p, 12, &ev, 1) == CMT_OK && m->n_dup == 1,
+          "key written");
+    CHECK(cmt_evpool_report_conflicting_votes(&p, &va, &vb) == CMT_OK &&
+          cmt_evpool_update(&p, 13, NULL, 0) == CMT_OK && m->n_ent == 0,
+          "flush: a variant of a committed pair is NOT made pending");
+    /* the same update call that commits the pair converts the buffer: the
+     * keys are written BEFORE the conversion */
+    mock_clear_store(m);
+    CHECK(cmt_evpool_report_conflicting_votes(&p, &va, &vb) == CMT_OK &&
+          cmt_evpool_update(&p, 12, &ev, 1) == CMT_OK && m->n_dup == 1 &&
+          m->n_ent == 0,
+          "flush in the SAME update that commits the pair: not made pending");
+    /* control: with an empty table the same buffered pair IS made pending */
+    mock_clear_store(m);
+    CHECK(cmt_evpool_report_conflicting_votes(&p, &va, &vb) == CMT_OK &&
+          cmt_evpool_update(&p, 13, NULL, 0) == CMT_OK && m->n_ent == 1,
+          "control: with no key the buffered pair becomes pending");
+    mock_clear_store(m);
+    OK();
+
+    /* ── pruning by the pending expiry rule: height - he > N ── */
+    m->n_age = 6;
+    CHECK(cmt_evpool_update(&p, 12, &ev, 1) == CMT_OK && m->n_dup == 1,
+          "key at he 10");
+    CHECK(cmt_evpool_update(&p, 16, NULL, 0) == CMT_OK && m->n_dup == 1,
+          "age 6 (= N): kept");
+    CHECK(cmt_evpool_update(&p, 17, NULL, 0) == CMT_OK && m->n_dup == 0,
+          "age 7 (> N): pruned");
+    OK();
+
+    m->n_committed = nc0;
+    mock_clear_store(m);
+    cmt_evpool_free(&p);
+    free(tmp);
+    free(abuf);
     return 0;
 }
 
@@ -1693,6 +1985,7 @@ int main(void)
     if (t_conn(&m) != 0) return 1;
     if (t_cheap_admit(&m) != 0) return 1;
     if (t_dup_variants(&m) != 0) return 1;
+    if (t_committed_variants(&m) != 0) return 1;
     if (t_broadcast_bounded(&m) != 0) return 1;
     if (t_broadcast_churn(&m) != 0) return 1;
     free(m.chain);

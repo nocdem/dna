@@ -1136,6 +1136,19 @@ int nodus_witness_db_s20_trie_capture(nodus_witness_t *w, int *capture);
  *                    leg L12 (plan §5.5). CREATED here; written by WP3.
  *   v2_evidence_pending (height, hash, bytes) — node-local pool storage
  *                    (plan §5.2, DV-4), in no root, never read by apply.
+ *   v2_evidence_dupkey (height, semkey, PK (height, semkey)) — node-local
+ *                    keys of the duplicate-vote pairs committed blocks carried
+ *                    (operator 2026-12-07, final review B-3 b): `semkey` is
+ *                    the pair as `cmt_evpool_dup_key` lays it out
+ *                    (length-prefixed validator address, height, round, vote
+ *                    type, both block ids; no hash). Written by
+ *                    `cmt_evpool_update`, pruned with the pending expiry, read
+ *                    only by pool intake / gossip / the proposer's own
+ *                    selection, NEVER by block validity. In no root, no trie
+ *                    leg. An S21 database made before this table existed
+ *                    (S21 is not deployed; it exists only on this branch)
+ *                    fails the open-time shape check and is refused; there is
+ *                    no migration for it.
  *   v2_trie_state_g7 (id = 1, capture) — the SECOND capture gate (plan
  *                    §4.3, P-13): written 0 by this rung, 1 only by the
  *                    HF-10 edge (nodus_witness_v2_trie_g7_edge) or a
@@ -1189,9 +1202,9 @@ int nodus_witness_db_migrate_v2s21(nodus_witness_t *w);
 int nodus_witness_db_migrate_v2s21_ex(nodus_witness_t *w,
                                       nodus_v2s21_mig_fail_t fail_at);
 
-/** 1 = the six S21 tables (v2_slash_record, v2_evidence_committed,
- *  v2_evidence_pending, v2_trie_state_g7, v2_trie_dirty2,
- *  v2_validator_totals), all 18 generation-7 dirty-capture triggers and the
+/** 1 = the seven S21 tables (v2_slash_record, v2_evidence_committed,
+ *  v2_evidence_pending, v2_evidence_dupkey, v2_trie_state_g7,
+ *  v2_trie_dirty2, v2_validator_totals), all 18 generation-7 dirty-capture triggers and the
  *  three running-total triggers are present with the stored SQL this build
  *  generates; 0 = something is absent or altered; -1 = fault. The open-time
  *  re-seed refuses a database for a 0; the HF-10 edge calls it before the

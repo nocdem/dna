@@ -1923,6 +1923,47 @@ static int run_s20_storage(void) {
                       "name = 'v2_storage_sets' AND sql LIKE '%BETWEEN 0 "
                       "AND 1024%'", &n) == 0 && n == 1,
               "the stored definition carries 1024"); OK();
+        /* HF-10 B-3 b (operator 2026-12-07): the node-local table of
+         * committed duplicate-vote pair keys is an S21 table. It is created
+         * by the rung, checked by the shape verification (an altered or
+         * missing table is refused), keyed (height, semkey), and holds no
+         * hash column — the key is the pair's own bytes. */
+        CHECK(count_q(fx.w->db, "SELECT COUNT(*) FROM sqlite_master WHERE "
+                      "type = 'table' AND name = 'v2_evidence_dupkey'", &n)
+              == 0 && n == 1 && nodus_witness_db_s21_shape_ok(fx.w) == 1,
+              "S21: v2_evidence_dupkey exists and the shape check accepts it");
+        CHECK(run_sql(fx.w->db, "INSERT INTO v2_evidence_dupkey(height, "
+                      "semkey) VALUES (10, x'0102'), (10, x'0103'), "
+                      "(11, x'0102')") == 0 &&
+              run_sql(fx.w->db, "INSERT OR IGNORE INTO v2_evidence_dupkey("
+                      "height, semkey) VALUES (10, x'0102')") == 0 &&
+              count_q(fx.w->db, "SELECT COUNT(*) FROM v2_evidence_dupkey",
+                      &n) == 0 && n == 3,
+              "S21: the key is (height, semkey): a repeat is ignored, the "
+              "same bytes at another height are another row");
+        CHECK(run_sql(fx.w->db, "DELETE FROM v2_evidence_dupkey WHERE "
+                      "height < 11") == 0 &&
+              count_q(fx.w->db, "SELECT COUNT(*) FROM v2_evidence_dupkey",
+                      &n) == 0 && n == 1,
+              "S21: the pruning delete (height < bound) removes older keys");
+        CHECK(run_sql(fx.w->db, "DROP TABLE v2_evidence_dupkey") == 0 &&
+              nodus_witness_db_s21_shape_ok(fx.w) == 0,
+              "S21: a missing v2_evidence_dupkey fails the shape check");
+        CHECK(run_sql(fx.w->db, "CREATE TABLE v2_evidence_dupkey ("
+                      "  height INTEGER NOT NULL, semkey BLOB NOT NULL, "
+                      "PRIMARY KEY (height, semkey))") == 0 &&
+              nodus_witness_db_s21_shape_ok(fx.w) == 0,
+              "S21: a v2_evidence_dupkey of another definition fails it");
+        CHECK(run_sql(fx.w->db, "DROP TABLE v2_evidence_dupkey") == 0 &&
+              run_sql(fx.w->db,
+                      "CREATE TABLE IF NOT EXISTS v2_evidence_dupkey ("
+                      "  height INTEGER NOT NULL,"
+                      "  semkey BLOB NOT NULL,"
+                      "  PRIMARY KEY (height, semkey)"
+                      ") WITHOUT ROWID") == 0 &&
+              nodus_witness_db_s21_shape_ok(fx.w) == 1,
+              "S21: restored to this build's definition, the check accepts");
+        OK();
         CHECK(run_sql(fx.w->db, "DROP TABLE v2_storage_sets") == 0 &&
               run_sql(fx.w->db, NODUS_V2_STSETS_DDL) == 0,
               "the historical sets table back at S20");

@@ -3255,6 +3255,22 @@ static const char *V2_S21_EVIDENCE_PENDING_DDL =
     "  PRIMARY KEY (height, hash)"
     ") WITHOUT ROWID";
 
+/* The committed duplicate-vote pair keys (operator 2026-12-07, HF-10 final
+ * review B-3 b): one row per pair a committed block carried, so a variant of
+ * it (another unsigned validator_index, another evidence hash) is not taken in
+ * as fresh evidence. `height` is the evidence height (the pruning column);
+ * `semkey` is the pair as cmt_evpool_dup_key lays it out (length-prefixed
+ * validator address, height, round, vote type and the two block ids — NO
+ * hash, no domain string). Node-local: out of every root, in no trie leg,
+ * never read by apply or by any block-validity check; read only by pool
+ * intake, gossip and the proposer's own selection (shared/dnac/cmt_evpool.c). */
+static const char *V2_S21_EVIDENCE_DUPKEY_DDL =
+    "CREATE TABLE IF NOT EXISTS v2_evidence_dupkey ("
+    "  height INTEGER NOT NULL,"
+    "  semkey BLOB NOT NULL,"
+    "  PRIMARY KEY (height, semkey)"
+    ") WITHOUT ROWID";
+
 /* The SECOND capture gate (plan §4.3, P-13): the existing one-row flag
  * v2_trie_state cannot take a second value (F-57). */
 static const char *V2_S21_TRIE_STATE_G7_DDL =
@@ -3458,6 +3474,9 @@ static int s21_shape_ok(nodus_witness_t *w) {
     r = table_ddl_exact(w, "v2_evidence_pending",
                         V2_S21_EVIDENCE_PENDING_DDL);
     if (r != 1) return r;
+    r = table_ddl_exact(w, "v2_evidence_dupkey",
+                        V2_S21_EVIDENCE_DUPKEY_DDL);
+    if (r != 1) return r;
     r = table_ddl_exact(w, "v2_trie_state_g7", V2_S21_TRIE_STATE_G7_DDL);
     if (r != 1) return r;
     r = table_ddl_exact(w, "v2_trie_dirty2", V2_S21_TRIE_DIRTY2_DDL);
@@ -3491,6 +3510,7 @@ static int s21_create(nodus_witness_t *w) {
     if (exec_sql(w, V2_S21_SLASH_RECORD_DDL) != 0) return -1;
     if (exec_sql(w, V2_S21_EVIDENCE_COMMITTED_DDL) != 0) return -1;
     if (exec_sql(w, V2_S21_EVIDENCE_PENDING_DDL) != 0) return -1;
+    if (exec_sql(w, V2_S21_EVIDENCE_DUPKEY_DDL) != 0) return -1;
     if (exec_sql(w, V2_S21_TRIE_STATE_G7_DDL) != 0) return -1;
     if (exec_sql(w, V2_S21_TRIE_DIRTY2_DDL) != 0) return -1;
     if (exec_sql(w, V2_S21_VALIDATOR_TOTALS_DDL) != 0) return -1;
