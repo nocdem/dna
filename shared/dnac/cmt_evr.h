@@ -92,9 +92,10 @@ typedef struct {
  * without a connected peer. A peer whose state is unknown (height 0) is
  * never sent to (the rule waits).
  *
- * BOUNDED WORK PER PASS. The pass resumes after `cursor` and stops once the
- * stored bytes it has read reach CMT_EVR_MAX_MSG_BYTES (at least one item
- * is always taken, so a pass always advances), saving its position in
+ * BOUNDED WORK PER PASS. The pass resumes after `cursor` and stops AFTER
+ * the item whose read brings the stored bytes read in this pass to
+ * >= CMT_EVR_MAX_MSG_BYTES, so it may overshoot that bound by one item (at
+ * least one item is always taken, so a pass always advances); it saves its position in
  * `cursor`; when the store ends the cursor is cleared and the next pass
  * starts from the front, which is the reference's restart. A small pool
  * therefore finishes in one pass exactly as before, while a large one is

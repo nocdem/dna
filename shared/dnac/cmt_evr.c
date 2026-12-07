@@ -162,8 +162,8 @@ int cmt_evr_broadcast(cmt_evpool_t *pool, int64_t max_age_blocks,
         int               r;
 
         if (work >= cap) {
-            /* this pass has read a full message's worth of stored bytes:
-             * stop here and resume after the last item on the next pass */
+            /* the item read last brought this pass to >= the bound (it may
+             * overshoot it by that one item): stop, resume after it next pass */
             cursor->have   = have_cursor;
             cursor->height = ch;
             memcpy(cursor->hash, chash, CMT_TMHASH_SIZE);

@@ -311,6 +311,15 @@ static int verify_lca(cmt_evpool_t *p, const cmt_lca_evidence_t *l,
         out = CMT_EVV_REJECT;
         goto done;
     }
+    /* verify.go:130 for a same-height item: field comparisons only, no
+     * signature — decided here too, so the cheap and the full path give
+     * the same verdict and a refusal of this kind never reaches the token
+     * (the full path below repeats it, unchanged) */
+    if (mode == MODE_CHEAP && he == cb->signed_header->header->height &&
+        cmt_light_conflicting_header_is_invalid(th, cb->signed_header->header)) {
+        out = CMT_EVV_REJECT;
+        goto done;
+    }
     if (mode == MODE_CHEAP) {
         out = CMT_EVV_OK;               /* every cheap check passed */
         goto done;

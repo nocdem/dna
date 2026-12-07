@@ -1285,6 +1285,36 @@ static int t_cheap_admit(mock_t *m)
     }
     OK();
 
+    /* a same-height item with the CORRECT stored time whose conflicting
+     * header differs from the stored one in a field the reference refuses
+     * (verify.go:130, app hash here): field comparisons only, so it is
+     * answered by the precheck too and takes no token */
+    {
+        static tl_block_t bad_hdr;
+        int64_t           tat0 = gl.tat_ns;
+
+        CHECK(tl_block(&bad_hdr, "test", 7, 0, 0, 5, 1, 5, T0 + 7, 0x21, 0x99) == 0,
+              "same-height block with another app hash");
+        CHECK(mk_lca(m, &bev, &bad, &bad_hdr, 7, 5, 5, T0 + 7) == 0, "lca");
+        CHECK(make_payload(pay_bad, 1u << 20, bad,
+                           bev.light_client_attack_evidence.len, &lbad) == 0, "payload");
+        CHECK(cmt_evpool_precheck(&p, &bev, &pre) == CMT_OK &&
+              pre == CMT_EVPOOL_PRE_INVALID,
+              "precheck refuses a same-height conflicting header that differs");
+        CHECK(cmt_evpool_add_evidence(&p, &bev, &res) == CMT_OK &&
+              res == CMT_EVPOOL_ADD_INVALID && m->n_ent == 0,
+              "and the full path gives the same verdict class");
+        memset(&conn, 0, sizeof(conn));
+        CHECK(nodus_witness_evidence_submit(&conn, &gl, now, &p, pay_bad, lbad, 7,
+                                            &out, &olen, &ecode, emsg,
+                                            sizeof(emsg)) == 0 &&
+              olen > 0 && out[olen - 1] == 0x01 && gl.tat_ns == tat0,
+              "submission: st 1, node-wide token unchanged");
+        free(out); out = NULL;
+        free(bad); bad = NULL;
+        OK();
+    }
+
     /* the honest submission in the very same instant */
     memset(&conn, 0, sizeof(conn));
     CHECK(nodus_witness_evidence_submit(&conn, &gl, now, &p, pay_ok, lok, 7, &out,
@@ -1436,8 +1466,10 @@ static int t_dup_variants(mock_t *m)
 }
 
 /* ══ 13. the 0x38 broadcast does bounded work per tick (review B-3 c) ═══════
- * PROVES: a pass reads at most one message's worth (CMT_EVR_MAX_MSG_BYTES)
- * of stored evidence and resumes from its cursor on the next tick; the store
+ * PROVES: the EXACT bound is "a pass stops after the row whose read brings
+ * the stored bytes read to >= CMT_EVR_MAX_MSG_BYTES" (so it may overshoot
+ * the bound by one row; a row is always taken, so a pass always advances),
+ * and the next tick resumes from the cursor; the store
  * here holds three real duplicate-vote items (heights 3, 7, 12) between
  * 400 000-byte filler rows, so one pass reaches only the first real item
  * (4 store reads, cursor kept), the second tick the second, the third tick
@@ -1448,9 +1480,9 @@ static int t_dup_variants(mock_t *m)
  * built; sizes of the three real items are measured, not assumed. The peer
  * sink identifies a message by byte equality with the item's own encoding. */
 typedef struct {
-    const uint8_t *exp[3];
-    size_t         elen[3];
-    int            seen[3];
+    const uint8_t *exp[5];
+    size_t         elen[5];
+    int            seen[5];
 } bcx_t;
 
 static bool bcx_send(void *c, size_t idx, const uint8_t *msg, size_t len)
@@ -1459,8 +1491,9 @@ static bool bcx_send(void *c, size_t idx, const uint8_t *msg, size_t len)
     int    i;
 
     (void)idx;
-    for (i = 0; i < 3; i++) {
-        if (len == b->elen[i] && memcmp(msg, b->exp[i], len) == 0) {
+    for (i = 0; i < 5; i++) {
+        if (b->exp[i] != NULL && len == b->elen[i] &&
+            memcmp(msg, b->exp[i], len) == 0) {
             b->seen[i]++;
         }
     }
@@ -1481,16 +1514,20 @@ static int t_broadcast_bounded(mock_t *m)
     const int64_t     heights[1] = { 15 };
     bcx_t             b;
     cmt_evr_cursor_t  cur;
-    size_t            len, i;
+    size_t            len, i, alen = 0;
 
     CHECK(tmp && filler && pool_init(&p, m) == 0, "init");
     m->active = true; m->tip = CHAIN_LEN; m->n_age = 50;
     memset(filler, 0xff, 400000u);
+    memset(&b, 0, sizeof(b));
     for (i = 0; i < 3; i++) {
         CHECK(mk_dve(m, &ev[i], key[i], eh[i], 0, false) == 0, "dve");
         hash_of(&ev[i], hh);
         CHECK(cmt_pb_evidence_marshal(&ev[i], tmp, 1u << 16, &len) == CMT_OK &&
               s_put(m, eh[i], hh, tmp, len) == CMT_OK, "pending real item");
+        if (i == 0) {
+            alen = len;
+        }
         encs[i] = (uint8_t *)malloc(1u << 16);
         CHECK(encs[i] && cmt_evr_encode(&ev[i], encs[i], 1u << 16, &b.elen[i]) == CMT_OK,
               "expected message");
@@ -1504,10 +1541,17 @@ static int t_broadcast_bounded(mock_t *m)
     memset(b.seen, 0, sizeof(b.seen));
     memset(&cur, 0, sizeof(cur));
 
+    /* the exact bound: a pass stops AFTER the row whose read brings the
+     * stored bytes read to >= CMT_EVR_MAX_MSG_BYTES, so it may overshoot by
+     * one row. Here: A + 2 fillers is still below it, A + 3 fillers reaches
+     * it, so tick 1 reads exactly four rows */
+    CHECK(alen + 2u * 400000u < CMT_EVR_MAX_MSG_BYTES &&
+          alen + 3u * 400000u >= CMT_EVR_MAX_MSG_BYTES, "premise: the sizes");
     m->nexts = 0;
     CHECK(cmt_evr_broadcast(&p, 50, heights, 1, bcx_send, &b, &cur) == CMT_OK, "tick 1");
     CHECK(m->nexts == 4 && cur.have && cur.height == 6,
-          "tick 1 read four rows (a message's worth of bytes) and kept its place");
+          "tick 1 read four rows (stopped after the row that reached the bound) "
+          "and kept its place");
     CHECK(b.seen[0] == 1 && b.seen[1] == 0 && b.seen[2] == 0,
           "tick 1 reached only the first item");
 
@@ -1528,6 +1572,88 @@ static int t_broadcast_bounded(mock_t *m)
           "tick 4 starts over from the front");
     OK();
     for (i = 0; i < 3; i++) {
+        free(encs[i]);
+    }
+    free(tmp); free(filler);
+    mock_clear_store(m);
+    cmt_evpool_free(&p);
+    return 0;
+}
+
+/* ══ 13b. the store changes between ticks ══════════════════════════════════
+ * PROVES: with the same store as 13, after tick 1 (cursor at height 6) one
+ * item AHEAD of the cursor is removed (B, height 7), one is added ahead of
+ * it (D, height 14) and one is added BEHIND it (E, height 2). Every item
+ * that is still present is reached: C and D within the next two passes, E
+ * (behind the cursor) on the pass after the wrap; the removed item B is
+ * never sent again; nothing is sent twice inside one lap.
+ * HOW IT CAN LIE: same fixture and filler caveats as 13. */
+static int t_broadcast_churn(mock_t *m)
+{
+    cmt_evpool_t      p;
+    cmt_pb_evidence_t ev[5];
+    const int         key[5] = { 2, 3, 1, 0, 4 };
+    const int64_t     eh[5] = { 3, 7, 12, 14, 2 };       /* A B C D E */
+    uint8_t           hh[CMT_TMHASH_SIZE];
+    uint8_t          *tmp = (uint8_t *)malloc(1u << 16);
+    uint8_t          *encs[5] = { NULL, NULL, NULL, NULL, NULL };
+    uint8_t          *filler = (uint8_t *)malloc(400000u);
+    const int64_t     fh[6] = { 4, 5, 6, 8, 9, 10 };
+    const int64_t     heights[1] = { 15 };
+    bcx_t             b;
+    cmt_evr_cursor_t  cur;
+    size_t            len, i;
+    uint8_t           hb[CMT_TMHASH_SIZE];
+
+    CHECK(tmp && filler && pool_init(&p, m) == 0, "init");
+    m->active = true; m->tip = CHAIN_LEN; m->n_age = 50;
+    memset(filler, 0xff, 400000u);
+    memset(&b, 0, sizeof(b));
+    memset(&cur, 0, sizeof(cur));
+    for (i = 0; i < 5; i++) {
+        CHECK(mk_dve(m, &ev[i], key[i], eh[i], 0, false) == 0, "dve");
+        encs[i] = (uint8_t *)malloc(1u << 16);
+        CHECK(encs[i] && cmt_evr_encode(&ev[i], encs[i], 1u << 16, &b.elen[i]) == CMT_OK,
+              "expected message");
+        b.exp[i] = encs[i];
+    }
+    for (i = 0; i < 3; i++) {                           /* A B C pending */
+        hash_of(&ev[i], hh);
+        CHECK(cmt_pb_evidence_marshal(&ev[i], tmp, 1u << 16, &len) == CMT_OK &&
+              s_put(m, eh[i], hh, tmp, len) == CMT_OK, "pending real item");
+    }
+    for (i = 0; i < 6; i++) {
+        memset(hh, 0xA0 + (int)i, sizeof(hh));
+        CHECK(s_put(m, fh[i], hh, filler, 400000u) == CMT_OK, "filler row");
+    }
+
+    CHECK(cmt_evr_broadcast(&p, 50, heights, 1, bcx_send, &b, &cur) == CMT_OK &&
+          cur.have && cur.height == 6 &&
+          b.seen[0] == 1 && b.seen[1] == 0 && b.seen[2] == 0, "tick 1: A only");
+
+    hash_of(&ev[1], hb);                                 /* remove B */
+    CHECK(s_del(m, eh[1], hb) == CMT_OK, "remove B");
+    hash_of(&ev[3], hh);                                 /* add D ahead */
+    CHECK(cmt_pb_evidence_marshal(&ev[3], tmp, 1u << 16, &len) == CMT_OK &&
+          s_put(m, eh[3], hh, tmp, len) == CMT_OK, "add D");
+    hash_of(&ev[4], hh);                                 /* add E behind */
+    CHECK(cmt_pb_evidence_marshal(&ev[4], tmp, 1u << 16, &len) == CMT_OK &&
+          s_put(m, eh[4], hh, tmp, len) == CMT_OK, "add E");
+
+    CHECK(cmt_evr_broadcast(&p, 50, heights, 1, bcx_send, &b, &cur) == CMT_OK &&
+          cur.have && cur.height == 10, "tick 2 (three fillers)");
+    CHECK(cmt_evr_broadcast(&p, 50, heights, 1, bcx_send, &b, &cur) == CMT_OK &&
+          !cur.have, "tick 3 reaches the end of the store");
+    CHECK(b.seen[0] == 1 && b.seen[1] == 0 && b.seen[2] == 1 && b.seen[3] == 1 &&
+          b.seen[4] == 0,
+          "C and D (ahead of the cursor) were reached; the removed B never");
+    CHECK(cmt_evr_broadcast(&p, 50, heights, 1, bcx_send, &b, &cur) == CMT_OK,
+          "tick 4 (after the wrap)");
+    CHECK(b.seen[4] == 1 && b.seen[0] == 2 && b.seen[1] == 0 && b.seen[2] == 1 &&
+          b.seen[3] == 1,
+          "E (added behind the cursor) is reached after the wrap; B stays gone");
+    OK();
+    for (i = 0; i < 5; i++) {
         free(encs[i]);
     }
     free(tmp); free(filler);
@@ -1568,6 +1694,7 @@ int main(void)
     if (t_cheap_admit(&m) != 0) return 1;
     if (t_dup_variants(&m) != 0) return 1;
     if (t_broadcast_bounded(&m) != 0) return 1;
+    if (t_broadcast_churn(&m) != 0) return 1;
     free(m.chain);
     tl_free();
     printf("test_cmt_evpool: %d checks OK\n", g_checks);
