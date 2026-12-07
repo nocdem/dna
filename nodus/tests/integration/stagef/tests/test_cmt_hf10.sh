@@ -188,8 +188,9 @@
 #   - The production-constant run does not reach a generation-7 boundary
 #     by itself (item 6, "when reached" is MEASURED and printed).
 #   - The double-sign half runs only on a fault-inject build; on any other
-#     build a green run says nothing about slashing, evidence commit or the
-#     cut on a live cluster (the [PASS] text says which, MISSING COVERAGE).
+#     build every other step still runs and asserts, but the scenario ends
+#     rc 99 (SKIP, printed MISSING COVERAGE), never rc 0: plan T-11 names
+#     the fault-inject build, so without it T-11 has not passed.
 #   - The double-sign half injects the conflict through a hook, not a second
 #     process with the same key: it proves the chain's handling of a
 #     duplicate vote that honest peers saw, not how a real equivocator
@@ -1207,10 +1208,11 @@ for lg in $(for n in $(seq 1 "$N"); do node_log "$n"; done) $PREWIPE_LOGS; do
 done
 echo "[ok] no node log — node $VICTIM's pre-wipe copies included — holds a CMT_FAULT"
 
-stagef_sentinel PASS
+[ "$FI_BUILD" = 1 ] && stagef_sentinel PASS
 echo ""
 echo "[info] HEIGHTS: HF2 $H2 | HF3 $H3 | GEN2 $H4 | EVM $HE | ROLES $H6 | ROOTS $A5 | TRIE $A6 | SLASH (A) $A | B1 $B1 | last boundary read $B_LAST"
-echo "[PASS] HF-10 generation 7 at E=$E, BPY $CONF_BPY, SAFETY grace $GRACE_SAF, ERGONOMIC grace $GRACE_ERG (7/7 at epoch length $E):"
+RES_TAG="[PASS]"; [ "$FI_BUILD" = 1 ] || RES_TAG="[STEPS PASSED, T-11 INCOMPLETE]"
+echo "$RES_TAG HF-10 generation 7 at E=$E, BPY $CONF_BPY, SAFETY grace $GRACE_SAF, ERGONOMIC grace $GRACE_ERG (7/7 at epoch length $E):"
 echo "       D7 voted at A=$A, the edge at the end of A-1: the full 64-byte global_root and block_id AT A-1, A, A+1 identical on 7/7;"
 echo "       the thirteen leg roots (legs 9-13 new) and the whole snapshot identical on the live nodes at the edge cells and on all seven after the restart;"
 echo "       evidence params N=$N_EXP blocks, D=1 ns read from every node's log (node-local text); node $VICTIM (last applied height $VICT_STOP_H,"
@@ -1237,3 +1239,7 @@ else
 fi
 echo "       MISSING COVERAGE (plan T-11, every build): the nodus-light attack scenario — NOT ATTEMPTED: it needs a new tool building the conflicting"
 echo "       header and commit from the node databases and the harness keys, and would slash at least 3 of 7 validators (header of this file)."
+if [ "$FI_BUILD" != 1 ]; then
+    echo "[SKIP] plan T-11 not passed: the steps above passed, but the double-sign half needs the fault-inject build (rc 99 = coverage that did not happen)"
+    exit 99
+fi

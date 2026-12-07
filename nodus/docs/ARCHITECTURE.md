@@ -12397,9 +12397,14 @@ owned coins).
 **Tests written for HF-10** (named only; this section records no run): `test_hf10_trie_legs`, `test_hf10_activation`,
 `test_hf10_kat`, `test_hf10_z22`, `test_hf10_z32`, `test_hf10_z04`, `test_hf10_vesting`, `test_hf10_client_fee_coin`,
 `test_hf10_client_ids`, `test_hf10_client_evidence`, `test_v2_slash`, `test_v2_slash_chain`, `test_cmt_evidence`,
-`test_cmt_evpool` (`nodus/tests/`), `shared/dnac/tests/hf10_vote_oracle.py`. **Not written yet:** a Genesis Protocol harness scenario
-for generation 7 (none exists under `nodus/tests/integration/stagef/tests/`), the edge-cost measurement at live counts, a
-real second vote through SYSTEM, replay across A, and the activation scenario at the short epoch length.
+`test_cmt_evpool`, `test_hf10_edge_cost` (plan T-5: the edge measured at 524 288 delegation rows and at the live chain's
+counts; times printed, correctness asserted), `test_cmt_double_sign` (fault-inject builds only), the T-9 second param-26 vote
+through the SYSTEM exec path in `test_hf10_activation` and the T-13 crash-after-commit rows in `test_cmt_app`
+(`nodus/tests/`), `shared/dnac/tests/hf10_vote_oracle.py` and `shared/dnac/tests/hf10_kat_oracle.py` (independent oracles), and the
+Genesis Protocol scenario `nodus/tests/integration/stagef/tests/test_cmt_hf10.sh` (plan T-11: the edge, restart across A,
+replay from genesis, and on a fault-inject build the double sign, its evidence and the cut; on any other build it ends rc 99).
+**Not written:** the nodus-light attack scenario in the harness (plan T-11 allows it to be reported as missing coverage; the
+README row of `test_cmt_hf10.sh` says why).
 
 **What is not in this section:** an activation height and the vote itself (the operator's), the vesting schedule values, a
 generation ≥ 7 genesis, Z-33 (not changed by this hard fork, operator: "biri bunu yaparsa 128 tane validatore ihtiyac

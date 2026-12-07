@@ -343,3 +343,31 @@ pb("refund id preimage = intent_id || 0x24 || u32be(300)", pre04)
 P("refund coin id = SHA3-512(preimage) = " + X(sha3(pre04)))
 und("the byte width of intent_id (plan 8.3 and F-41 name 'intent_id' only; "
     "64 bytes assumed because it is a SHA3-512 digest, F-35)")
+
+# ------------------------------------------- the C tests' own fixtures -----
+# Added 2026-12-07 (main) after the final Sol code check found the sections
+# above use different fixture inputs than the C KAT tests, so their values
+# cannot be compared with the C literals directly. Below: the SAME formulas
+# as above (plan 8.1 / 8.2 / 8.3; lowercase fp_hex, H BE8, raw 64-byte
+# addresses), applied to the C tests' INPUT bytes only (memset fills read
+# from nodus/tests/test_hf10_z22.c test_kat, test_hf10_z32.c test_kat,
+# test_hf10_z04.c C1). No C literal is read; compare the printed values with
+# the literals in those files by hand.
+sec("the C KAT tests' fixtures through the formulas above (compare by hand)")
+c_fp = b"ab" * 64                       # test_hf10_z22.c: 'a','b' x 64 (already hex text)
+c_seed = b"\x07" * 32
+c_cid = b"\x42" * 32
+c_H = 640000
+P("Z-22 output id, chain 0x42x32, fp 'ab'x64, seed 0x07x32 = "
+  + X(sha3(tag16("NDS.OUTID.v1") + c_cid + c_fp + c_seed)))
+P("Z-22 settlement tx_hash gen 7, chain 0x42x32, H 640000 BE8 = "
+  + X(sha3(tag16("NDS.SETTLE.v2") + c_cid + be8(c_H))))
+P("settlement tx_hash gen <= 6 control, H 640000 BE8 = "
+  + X(sha3(b"settlement" + be8(c_H))))
+c_d = b"\x11" * 64                       # test_hf10_z32.c test_kat
+c_a = [b"\x22" * 64, b"\x33" * 64]
+for dc in (1, 2):
+    P("Z-32 msig_digest digest 0x11x64, dcount %d = %s"
+      % (dc, X(sha3(tag16("NDS.MSIGAUTH.v1") + c_d + be1(dc) + b"".join(c_a[:dc])))))
+c_iid = b"\x5d" * 64                     # test_hf10_z04.c C1
+P("Z-04 refund coin id, intent 0x5Dx64 = " + X(sha3(c_iid + b"\x24" + be4(300))))

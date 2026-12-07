@@ -180,3 +180,13 @@ refund id preimage = intent_id || 0x24 || u32be(300) [69 bytes]
   c4b82eddf25dfe68191a0b66556838284307024c07c2d74693b9ae5440a166cd097b2b51bc6583e152664ec7fec4cd8bdb6f6fe0ad6a015c622094f6ed421055240000012c
 refund coin id = SHA3-512(preimage) = a9e075a068b8ca7d0a1342e1d6f98d8774a28cb00fa20f87a80dbf2bc6eee12237d90b5ac9311cbc396a9a4b8d9c405e49dfe76bcbfe73eea7da8e9482b7a3e1
 UNDETERMINED BY PLAN: the byte width of intent_id (plan 8.3 and F-41 name 'intent_id' only; 64 bytes assumed because it is a SHA3-512 digest, F-35)
+
+========================================================================
+the C KAT tests' fixtures through the formulas above (compare by hand)
+========================================================================
+Z-22 output id, chain 0x42x32, fp 'ab'x64, seed 0x07x32 = 627f8d7d53353c8f274914ddfcba89acc247c0c3fc20f50350b99fc0a9fd0ec74dd140cdbf88556a2f4439e80418de2a0273de8aec5640b411416ecc8670c2ae
+Z-22 settlement tx_hash gen 7, chain 0x42x32, H 640000 BE8 = 9f11ab07454a9ab4e27293d761feed8bc444889f30273f636c5c05281d34b3afe080fc3c80f11f2bc8b00cbd139e27925a80a92a42d65c9841591be8f581160c
+settlement tx_hash gen <= 6 control, H 640000 BE8 = e2325856ed4a65d78d602d18cd76bd4687db4d62bdadb9af7e36d147ccacb30fbddd05be9ef9484b37c8dc0a326649519fd3b8becc94e17527606415e0867385
+Z-32 msig_digest digest 0x11x64, dcount 1 = 53a780e1a716cdcee0c8750b566618ece28bde2c59c49b29ed0db7ddfd184fa5e5b01b37a014561ff17d8434610a29cb2b904322e641dc336708f1cbd013bc51
+Z-32 msig_digest digest 0x11x64, dcount 2 = 25aef5747f536e9d03770c0e521f161376a7941d03280060224498e08f67c1b217be9c1a7aedfe6238923222d4facbff0db5fa11757130b016a4f8b9664b2d84
+Z-04 refund coin id, intent 0x5Dx64 = bc08fb0059489e7cdaa198886ffab37fb2ac14d5dfe94005927d0d7550b24662cc0f629612866d63b0fbd7db09d12e208438e98d68a3d0d62e81dc154a1568de

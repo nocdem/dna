@@ -471,7 +471,7 @@ int main(void) {
         printf("test_hf10_edge_cost: SKIP epoch length %llu <= A7 + 3 = "
                "%llu (missing coverage at this setting)\n",
                (unsigned long long)E_LEN, (unsigned long long)(A7 + 3u));
-        return 0;
+        return 77; /* CTest SKIP_RETURN_CODE (nodus/CMakeLists.txt) */
     }
     printf("=== HF-10 T-5 (%s shape): the generation-7 edge at %llu "
            "delegation rows + %u UNSTAKED validators (E = %llu, A7 = %u) ===\n",
