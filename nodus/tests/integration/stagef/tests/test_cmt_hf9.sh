@@ -3789,23 +3789,37 @@ fi
 ls "$vnd/data/"witness_*.db >/dev/null 2>&1 && die "the wipe did not remove node$VICTIM's chain DB"
 echo "[ok] node$VICTIM wiped (identity kept, databases and logs gone)"
 fleet_chain=$(basename "$(db_of 1)")
+# The adoption bound in fleet BLOCKS, derived from the joiner's own cadence. The joiner asks its one source for ONE
+# chunk of the genesis bundle per V2JOIN_REQ_INTERVAL_MS = 4000 ms (nodus/src/witness/nodus_witness_v2_join.c:45),
+# NODUS_T3_V2_GBUNDLE_CHUNK_MAX = 49152 bytes per chunk (nodus/src/protocol/nodus_tier3.h:95). The fleet is NOT idle
+# after the wipe: an empty block that moves the root makes the next block a proof block, committed after
+# timeout_commit (STAGEF_CMT_TIMEOUT_COMMIT_MS) — up to one fleet block per request interval. So the bound is the
+# 3 blocks of slack for the p2p connect and the first answer PLUS the blocks the chunk requests span.
+# Measured 2026-12-08 (test_cmt_hf10.sh, a7e5d4f82, E15, fault build): bundle 102934 B = 3 chunks; node3 adopted
+# 9.6 s after its spawn while the fleet moved 496 -> 499 (497 and 498 were empty blocks that moved the root) —
+# a FAIL under the old bound adopt_t0 + 3 (written for "3 idle intervals"), inside this one (adopt_t0 + 6).
+gb_len=$(sqlite3 "$(db_of 1)" "SELECT length(bundle) FROM v2_genesis_bundle WHERE id = 1;" 2>/dev/null) || gb_len=""
+[[ "$gb_len" =~ ^[1-9][0-9]*$ ]] || die "node1 holds no genesis bundle length ('$gb_len') — the adoption bound needs it"
+gb_chunks=$(( (gb_len + 49151) / 49152 ))
+adopt_span=$(( 3 + (gb_chunks * 4000 + STAGEF_CMT_TIMEOUT_COMMIT_MS - 1) / STAGEF_CMT_TIMEOUT_COMMIT_MS ))
+echo "[info] genesis bundle $gb_len B = $gb_chunks chunk(s): node$VICTIM must adopt before the fleet moves $adopt_span blocks"
 stagef_spawn_node "$VICTIM" --v2-genesis-pin "$PIN" \
     || die "node$VICTIM did not come up after the wipe (the [FAIL] line above names the process)"
-# the adoption wait is bounded by BLOCK DISTANCE (the fleet's tip may rise by 3 blocks, 3 idle intervals,
+# the adoption wait is bounded by BLOCK DISTANCE (the fleet's tip may rise by adopt_span blocks, derived above,
 # before node $VICTIM has created its chain database) AND by PROGRESS (round-4 row 15): a fleet tip that does not
 # rise for 3 CreateEmptyBlocks intervals is a stalled chain, a FAIL — never an endless wait
 tip_now 1; adopt_t0="$TIPV"; adopt_last="$adopt_t0"; adopt_since=0; adopt_stall=$(( 3 * STAGEF_CMT_EMPTY_INTERVAL_MS / 1000 ))
 while :; do
     # round 19, row 6 - wait_seg_file's order: the OBSERVATION first, then the tip; success only with a valid tip below the
-    # bound adopt_t0 + 3, otherwise a named FAIL (an adoption first seen at or past the bound is not a success)
+    # bound adopt_t0 + adopt_span, otherwise a named FAIL (an adoption first seen at or past the bound is not a success)
     adopt_seen=0
     if ls "$vnd/data/"witness_*.db >/dev/null 2>&1 && [ -n "$(db_of "$VICTIM")" ]; then adopt_seen=1; fi
     tip_now 1; adopt_t="$TIPV"
     if [ "$adopt_seen" = 1 ]; then
-        [ "$adopt_t" -lt $(( adopt_t0 + 3 )) ] || { tail -30 "$vlog" >&2; die "node$VICTIM adopted a chain only at fleet tip $adopt_t, at or past the bound $(( adopt_t0 + 3 )) (the fleet was at $adopt_t0 when the wait began)"; }
+        [ "$adopt_t" -lt $(( adopt_t0 + adopt_span )) ] || { tail -30 "$vlog" >&2; die "node$VICTIM adopted a chain only at fleet tip $adopt_t, at or past the bound $(( adopt_t0 + adopt_span )) (the fleet was at $adopt_t0 when the wait began)"; }
         break
     fi
-    if [ "$adopt_t" -ge $(( adopt_t0 + 3 )) ]; then
+    if [ "$adopt_t" -ge $(( adopt_t0 + adopt_span )) ]; then
         tail -30 "$vlog" >&2; die "node$VICTIM never adopted a chain while the fleet moved from $adopt_t0 to $adopt_t"
     fi
     if [ "$adopt_t" -gt "$adopt_last" ]; then adopt_last="$adopt_t"; adopt_since=0; else adopt_since=$(( adopt_since + 1 )); fi
