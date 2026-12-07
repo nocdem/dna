@@ -96,7 +96,7 @@
 #      and its "vote wait N blocks" equals STAGEF_CC_GRACE_SAFETY, "epoch
 #      length N" equals STAGEF_EPOCH_LENGTH; every node's newest start logged
 #      the CLI's D4, D5, D6 and D7 (the D7 line carries the epoch length: the
-#      value depends on N = 83 E - 1); schema S21 on node 1 (the six new
+#      value depends on N = 83 E - 1); schema S21 on node 1 (the seven new
 #      tables, the 18 + 3 triggers, v2_trie_state_g7.capture = 0).
 #   1. Fresh chain: no row of params 7, 8, 9, 14, 16, 18, 22, 24, 26; no
 #      v2_trie_roots row; v2_slash_record and v2_evidence_committed empty.
@@ -363,15 +363,15 @@ for nmv in "RULESET_GEN_TRIE:$D6_DEC" "RULESET_GEN_SLASH:$D7_DEC"; do
         printf '%s\n' "$probe" >&2
         die "the CLI did not pass $nm through its name table (expected the witness-socket lookup or the connect step after it) — not an HF-10 build"; }
 done
-# hf10: schema S21 on node 1 — the six new tables, the 18 + 3 triggers, both capture gates 0
+# hf10: schema S21 on node 1 — the seven new tables, the 18 + 3 triggers, both capture gates 0
 s21=$(sqlite3 -separator '|' "$ref_db0" \
     "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN
-               ('v2_slash_record','v2_evidence_committed','v2_evidence_pending','v2_trie_state_g7','v2_trie_dirty2','v2_validator_totals')),
+               ('v2_slash_record','v2_evidence_committed','v2_evidence_pending','v2_trie_state_g7','v2_trie_dirty2','v2_validator_totals','v2_evidence_dupkey')),
             (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'v2_trie_l%'),
             COALESCE((SELECT capture FROM v2_trie_state WHERE id = 1), -1),
             COALESCE((SELECT capture FROM v2_trie_state_g7 WHERE id = 1), -1),
             (SELECT COUNT(*) FROM v2_trie_roots);" 2>/dev/null || echo ERR)
-[ "$s21" = "6|42|0|0|0" ] || die "node1's database is not a fresh schema S21 (tables|trie triggers|capture|capture g7|leg roots = '$s21', expected 6|42|0|0|0) — not an HF-10 build, or a chain past the HF-9 edge"
+[ "$s21" = "7|42|0|0|0" ] || die "node1's database is not a fresh schema S21 (tables|trie triggers|capture|capture g7|leg roots = '$s21', expected 7|42|0|0|0) — not an HF-10 build, or a chain past the HF-9 edge"
 echo "[ok] capability gate: one build v$SRV_VER; D = 0x$D_HEX, D4 = 0x$D4_HEX, D5 = 0x$D5_HEX, D6 = 0x$D6_HEX, D7 = 0x$D7_HEX; SAFETY wait $BIN_SAF, epoch length $BIN_E; schema S21 with the 42 trie triggers"
 
 # ── script-local helpers (test_cmt_hf9.sh's copies, unless "hf10:") ──
