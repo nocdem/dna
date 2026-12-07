@@ -87,8 +87,9 @@
  *   needs --validator-id (the target) besides --validator (its key, the
  *   recipient fingerprint); below 4 --validator-id is refused, and stake at
  *   --gen 4 is refused (it needs a node consent: the hf6 mode). No
- *   --out-seeds: the builder draws none (its change seed is SHA3-512 of the
- *   inputs). Output, in this order: envelope, wire_id, intent_id, chain_id,
+ *   --out-seeds: none (the change seed is drawn from qgp_platform_random, so
+ *   --sign-random carries it first: 32 B when there is change, then 32 B
+ *   per signed leg). Output, in this order: envelope, wire_id, intent_id, chain_id,
  *   op, gen4 (1 = the generation-4 layout), validator_id ("" below it),
  *   recipient (the validator's fingerprint, or the staker's own for stake),
  *   amount, commission, fee, change, expiry, then one `input=` per input.
@@ -106,8 +107,9 @@
  *   Builds with nsw_evm_offline_build (the shared builder
  *   nodus/src/client/nodus_v2_evm.c, the function every wasm build runs).
  *   An option not given is absent ("" / "0"), as the builder requires for
- *   the fields an op does not carry. Two legs are signed: --sign-random
- *   needs 64 bytes. Output, in this order: envelope, wire_id, intent_id,
+ *   the fields an op does not carry. Two legs are signed and a change
+ *   output draws its seed first: --sign-random needs 32 bytes (the change
+ *   seed, when there is change) + 64 bytes. Output, in this order: envelope, wire_id, intent_id,
  *   chain_id, op, to, value, gas, nonce, units, amount, dest, ticket,
  *   data_len, created, recipient, fee, change, expiry, then one `input=`
  *   per input. Compared like the spend.
@@ -145,7 +147,9 @@
  *   wasm build runs). --target: unstake the validator_id, storage-exit the
  *   node_fp; storage-exit and unstake take no --consent (both 128-byte
  *   generation-4 calls, target ‖ owner_fp = SHA3-512 of the --seed key,
- *   fee only). Two legs are signed: --sign-random needs 64 bytes. Output, in
+ *   fee only). Two legs are signed and a change output draws its seed first:
+ *   --sign-random needs 32 bytes (the change seed, when there is change) +
+ *   64 bytes. Output, in
  *   this order: envelope, wire_id, intent_id, chain_id, op, gen4,
  *   recipient, node_fp, validator_id, amount, commission, consent_expiry,
  *   fee, change, expiry, then one `input=` per input. Compared like the

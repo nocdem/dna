@@ -5212,6 +5212,8 @@ static int cmd_v2_stake(const char *server_ip, uint16_t server_port,
     sreq.gas_price      = gas_price;
     sreq.coins          = coins;
     sreq.n_coins        = n_coins;
+    sreq.rand           = cli_rand;     /* the change output's fresh seed */
+    sreq.rand_ctx       = NULL;
     /* HF-6 6f-1: the generation the runtimes were selected for */
     sreq.generation     = g_cli_sel_gen;
     sreq.node_fp        = is_stexit ? st_node_fp : NULL;   /* HF-6 6b-3 */
@@ -5278,6 +5280,8 @@ static int cmd_v2_stake(const char *server_ip, uint16_t server_port,
                                                        "overflows u64"
               : brc == NODUS_V2_SPEND_ERR_PREFLIGHT1 ? "pass-1 preflight failed"
               : brc == NODUS_V2_SPEND_ERR_SIGN       ? "signature failed"
+              : brc == NODUS_V2_SPEND_ERR_RANDOM     ? "random seed generation "
+                                                       "failed"
               : brc == NODUS_V2_SPEND_ERR_PREFLIGHT2 ? "pass-2 preflight "
                                                        "(self-check) failed"
               : brc == NODUS_V2_SPEND_ERR_DECODE     ? "the built envelope did "
@@ -11916,6 +11920,8 @@ static int evm_tx_run(const char *server_ip, uint16_t server_port,
     req.evm_read_units      = read_units;
     req.coins               = coins;
     req.n_coins             = n_coins;
+    req.rand                = cli_rand;   /* the change output's fresh seed */
+    req.rand_ctx            = NULL;
     nodus_v2_evm_err_t ee;
     int brc = nodus_v2_evm_build(&req, &built, &ee);
     if (brc != NODUS_V2_SPEND_OK) {

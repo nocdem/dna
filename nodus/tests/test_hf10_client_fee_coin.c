@@ -46,6 +46,18 @@
  *  P1  nodus_v2_fee_coin_holds, the client mirror of P_fee, agrees with the
  *      node's predicate on a table of cases (token input skipped, amount ==
  *      fee holds, fee 0 holds, no native input does not).
+ *  C2  (HF-10 final review, C-2) the stake and EVM builders draw the change
+ *      output's seed from the caller's `rand`, never from the inputs: two
+ *      builds over the same coin set give different change ids; each id is
+ *      the chain's id of exactly the seed the source returned; the id the
+ *      old SHA3-512(input nullifiers) seed gave (computable by anyone who
+ *      knows the coin, so a third party could create it first) is not the
+ *      built change id, for both orderings of the same coin set (which
+ *      select the same inputs); a NULL rand is NODUS_V2_SPEND_ERR_ARG, a
+ *      failing one NODUS_V2_SPEND_ERR_RANDOM; no change output draws no seed.
+ *      False if a builder kept the input-derived seed (the old id would
+ *      equal the built one), reused a seed across builds, or took a NULL
+ *      source.
  *
  * ── FLAGS vs ENVIRONMENT ────────────────────────────────────────────────
  * No compile flag beyond the default build with NODUS_EVM_ENABLED (E1 needs
@@ -557,6 +569,7 @@ static int stake_run(const nodus_v2_ruleset_id_t *rs7_or_6, int gen7,
     r.amount = amount;
     r.coins = coins;
     r.n_coins = n;
+    r.rand = ctr_rand;
     int rc = nodus_v2_stake_build(&r, b, &e);
     if (rc == NODUS_V2_SPEND_OK)
         sel_from(s, b->dec.n_in, (const uint8_t (*)[64])b->dec.in_nul, b->dec.fee);
@@ -649,6 +662,7 @@ static int evm_run(int gen7, nodus_v2_coin_t *coins, int n, uint64_t deposit,
     r.call.amount_raw = deposit;
     r.coins = coins;
     r.n_coins = n;
+    r.rand = ctr_rand;
     int rc = nodus_v2_evm_build(&r, b, &e);
     if (rc == NODUS_V2_SPEND_OK)
         sel_from(s, b->n_in, (const uint8_t (*)[64])b->in_nul, b->fee);
@@ -1155,6 +1169,240 @@ static int test_name_vault(void) {
     return 0;
 }
 
+/* ── C-2: the change seed of the stake and EVM builders ────────────────── */
+
+/* A random source that records what it returned: the test knows the exact
+ * seed the builder was given, how many times it was asked, and can make it
+ * fail. */
+typedef struct {
+    uint8_t base;       /* distinguishes two sources                      */
+    int     calls;
+    int     fail;       /* 1: every call returns -1                       */
+    uint8_t last[32];   /* the last seed handed out                       */
+} rec_rand_t;
+
+static int rec_rand(void *ctx, uint8_t *buf, size_t len) {
+    rec_rand_t *s = (rec_rand_t *)ctx;
+    s->calls++;
+    if (s->fail) return -1;
+    for (size_t i = 0; i < len; i++)
+        buf[i] = (uint8_t)(s->base * 53u + (unsigned)s->calls * 17u +
+                           (unsigned)i * 3u + 1u);
+    memcpy(s->last, buf, len < sizeof(s->last) ? len : sizeof(s->last));
+    return 0;
+}
+
+/* the output id the CHAIN derives for the signer's own change output with
+ * this seed (the node's rtn_out_ids; generation 7 mixes the chain id in) */
+static int change_id_of(const uint8_t seed[32], uint32_t core_ver,
+                        uint64_t change, uint8_t out[64]) {
+    uint8_t rec[NODUS_V2_SPEND_OUT_LEN];
+    nodus_v2_xfer_out_put(rec, (const char *)g_own_hex, change, NULL, seed);
+    return nodus_v2_out_id(rec, seed, nodus_v2_out_id_chain(core_ver, g_chain),
+                           out);
+}
+
+/* the id the builders used to give the change output: seed =
+ * SHA3-512(input nullifiers)[0..32] — computable by ANYONE who knows the
+ * coin, which is the defect (a third party creates this id first and the
+ * envelope fails on every retry) */
+static int old_change_id(const uint8_t (*nulls)[64], int n, uint32_t core_ver,
+                         uint64_t change, uint8_t out[64]) {
+    uint8_t full[64];
+    if (qgp_sha3_512((const uint8_t *)nulls, (size_t)n * 64, full) != 0)
+        return -1;
+    return change_id_of(full, core_ver, change, out);
+}
+
+static int stake_with(nodus_v2_rand_fn rnd, void *ctx,
+                      nodus_v2_stake_coin_t *coins, int n,
+                      nodus_v2_stake_built_t *b) {
+    nodus_v2_stake_ruleset_t sr;
+    nodus_v2_stake_req_t r;
+    nodus_v2_stake_err_t e;
+    if (nodus_v2_stake_ruleset_from_pins_gen(7, &sr) != NODUS_V2_SPEND_OK)
+        return -998;
+    memset(&r, 0, sizeof(r));
+    memset(&e, 0, sizeof(e));
+    memset(b, 0, sizeof(*b));
+    r.rs = &sr;
+    r.op = NODUS_V2_STAKE_OP_DELEGATE;
+    r.chain32 = g_chain;
+    r.tip = TIP;
+    r.expiry_height = EXPIRY;
+    r.pk = g_pk;
+    r.sk = g_sk;
+    r.validator_pk = g_pk2;
+    r.amount = 5000000ULL;
+    r.coins = coins;
+    r.n_coins = n;
+    r.rand = rnd;
+    r.rand_ctx = ctx;
+    return nodus_v2_stake_build(&r, b, &e);
+}
+
+static int evm_with(nodus_v2_rand_fn rnd, void *ctx, nodus_v2_coin_t *coins,
+                    int n, nodus_v2_evm_built_t *b) {
+    const nodus_domain_runtime_t *evm =
+        nodus_runtime_for_generation(NODUS_RT_GEN_EVM, DNA_DOMAIN_EVM);
+    nodus_v2_evm_req_t r;
+    nodus_v2_evm_err_t e;
+    if (!evm) return -997;
+    memset(&r, 0, sizeof(r));
+    memset(&e, 0, sizeof(e));
+    memset(b, 0, sizeof(*b));
+    r.rs = &g_rs7;
+    r.evm_ruleset_version = evm->ruleset_version;
+    r.evm_ruleset_hash = evm->ruleset_hash;
+    r.chain32 = g_chain;
+    r.tip = TIP;
+    r.expiry_height = EXPIRY;
+    r.pk = g_pk;
+    r.sk = g_sk;
+    r.call.op = DNA_EVM_OP_DEPOSIT;
+    r.call.amount_raw = 5000000ULL;
+    r.coins = coins;
+    r.n_coins = n;
+    r.rand = rnd;
+    r.rand_ctx = ctx;
+    return nodus_v2_evm_build(&r, b, &e);
+}
+
+static int test_change_seed(void) {
+    rec_rand_t ra, rb;
+    uint8_t want[64], old_a[64], old_b[64];
+
+    /* ── stake: coin 0x20 funds the delegation, change > 0 ── */
+    nodus_v2_stake_coin_t asc[2], desc[2];
+    asc[0]  = sc(0x20, 7000000ULL); asc[1]  = sc(0x30, 6000000ULL);
+    desc[0] = asc[1];               desc[1] = asc[0];   /* the other order */
+
+    nodus_v2_stake_built_t b1, b2, b3;
+    memset(&ra, 0, sizeof(ra)); ra.base = 1;
+    memset(&rb, 0, sizeof(rb)); rb.base = 2;
+    CHECK(stake_with(rec_rand, &ra, asc, 2, &b1) == NODUS_V2_SPEND_OK,
+          "C2 stake build 1");
+    CHECK(stake_with(rec_rand, &rb, asc, 2, &b2) == NODUS_V2_SPEND_OK,
+          "C2 stake build 2");
+    CHECK(b1.dec.n_out == 1 && b1.change > 0 && b2.dec.n_out == 1,
+          "C2 stake: both builds have a change output");
+    CHECK(ra.calls == 1 && rb.calls == 1,
+          "C2 stake: one seed is drawn per build with change");
+    /* the change id IS the id of the seed the random source gave (used
+     * verbatim, not mixed with anything the inputs fix) */
+    CHECK(change_id_of(ra.last, g_rs7.core_ruleset_version, b1.change, want) ==
+              NODUS_V2_SPEND_OK &&
+          memcmp(want, b1.dec.change_id, 64) == 0,
+          "C2 stake: build 1's change id derives from the drawn seed");
+    CHECK(change_id_of(rb.last, g_rs7.core_ruleset_version, b2.change, want) ==
+              NODUS_V2_SPEND_OK &&
+          memcmp(want, b2.dec.change_id, 64) == 0,
+          "C2 stake: build 2's change id derives from the drawn seed");
+    /* the same coin set, two builds: two different change ids */
+    CHECK(b1.n_in == b2.n_in &&
+          memcmp(b1.dec.in_nul, b2.dec.in_nul, (size_t)b1.n_in * 64) == 0,
+          "C2 stake: the same inputs were chosen");
+    CHECK(memcmp(b1.dec.change_id, b2.dec.change_id, 64) != 0,
+          "C2 stake: two builds over the same coin set give different change ids");
+    /* the id a third party could pre-create from the public coin set does
+     * not collide with either build's change output */
+    CHECK(old_change_id((const uint8_t (*)[64])b1.dec.in_nul, b1.n_in,
+                        g_rs7.core_ruleset_version, b1.change, old_a) ==
+              NODUS_V2_SPEND_OK,
+          "C2 stake: the old deterministic id");
+    CHECK(memcmp(old_a, b1.dec.change_id, 64) != 0 &&
+          memcmp(old_a, b2.dec.change_id, 64) != 0,
+          "C2 stake: a pre-created output with the OLD deterministic id does not collide");
+
+    /* both nullifier orderings of the same coin set: the same selection and
+     * the same pre-computable old id, a fresh seed (so a new id) each time */
+    memset(&ra, 0, sizeof(ra)); ra.base = 3;
+    CHECK(stake_with(rec_rand, &ra, desc, 2, &b3) == NODUS_V2_SPEND_OK,
+          "C2 stake build, reversed coin order");
+    CHECK(b3.n_in == b1.n_in &&
+          memcmp(b3.dec.in_nul, b1.dec.in_nul, (size_t)b1.n_in * 64) == 0,
+          "C2 stake: the reversed order picks the same inputs");
+    CHECK(old_change_id((const uint8_t (*)[64])b3.dec.in_nul, b3.n_in,
+                        g_rs7.core_ruleset_version, b3.change, old_b) ==
+              NODUS_V2_SPEND_OK && memcmp(old_a, old_b, 64) == 0,
+          "C2 stake: the old id was the same for both orders (anyone could compute it)");
+    CHECK(memcmp(old_b, b3.dec.change_id, 64) != 0 &&
+          memcmp(b3.dec.change_id, b1.dec.change_id, 64) != 0,
+          "C2 stake: reversed order, the change id is fresh and not the old one");
+    nodus_v2_stake_built_free(&b1);
+    nodus_v2_stake_built_free(&b2);
+    nodus_v2_stake_built_free(&b3);
+
+    /* NULL rand is refused, nothing is built */
+    CHECK(stake_with(NULL, NULL, asc, 2, &b1) == NODUS_V2_SPEND_ERR_ARG,
+          "C2 stake: a NULL rand is refused");
+    /* a failing source is an error, not a fixed fallback seed */
+    memset(&ra, 0, sizeof(ra)); ra.fail = 1;
+    CHECK(stake_with(rec_rand, &ra, asc, 2, &b1) == NODUS_V2_SPEND_ERR_RANDOM &&
+          ra.calls == 1, "C2 stake: a failing random source is ERR_RANDOM");
+    /* exact funding (coin = lock + fee): no change output, no seed drawn */
+    {
+        nodus_v2_stake_coin_t exact[1];
+        exact[0] = sc(0x30, 6000000ULL);      /* 5 000 000 + the 1 000 000 floor */
+        memset(&ra, 0, sizeof(ra));
+        CHECK(stake_with(rec_rand, &ra, exact, 1, &b1) == NODUS_V2_SPEND_OK &&
+              b1.dec.n_out == 0 && ra.calls == 0,
+              "C2 stake: no change output, no seed drawn");
+        nodus_v2_stake_built_free(&b1);
+    }
+
+    /* ── EVM: a DEPOSIT funded by coin 0x20 (9 000 000), change > 0 ── */
+    nodus_v2_coin_t ea[2], ed[2];
+    ea[0] = mk(0x20, 9000000ULL); ea[1] = mk(0x30, 6000000ULL);
+    ed[0] = ea[1];                ed[1] = ea[0];
+    nodus_v2_evm_built_t e1, e2, e3;
+    memset(&ra, 0, sizeof(ra)); ra.base = 4;
+    memset(&rb, 0, sizeof(rb)); rb.base = 5;
+    CHECK(evm_with(rec_rand, &ra, ea, 2, &e1) == NODUS_V2_SPEND_OK,
+          "C2 evm build 1");
+    CHECK(evm_with(rec_rand, &rb, ea, 2, &e2) == NODUS_V2_SPEND_OK,
+          "C2 evm build 2");
+    CHECK(e1.change > 0 && e2.change > 0 && ra.calls == 1 && rb.calls == 1,
+          "C2 evm: change exists and one seed is drawn per build");
+    CHECK(change_id_of(ra.last, g_rs7.core_ruleset_version, e1.change, want) ==
+              NODUS_V2_SPEND_OK && memcmp(want, e1.change_id, 64) == 0 &&
+          change_id_of(rb.last, g_rs7.core_ruleset_version, e2.change, want) ==
+              NODUS_V2_SPEND_OK && memcmp(want, e2.change_id, 64) == 0,
+          "C2 evm: each change id derives from the drawn seed");
+    CHECK(e1.n_in == e2.n_in &&
+          memcmp(e1.in_nul, e2.in_nul, (size_t)e1.n_in * 64) == 0 &&
+          memcmp(e1.change_id, e2.change_id, 64) != 0,
+          "C2 evm: two builds over the same coin set give different change ids");
+    CHECK(old_change_id((const uint8_t (*)[64])e1.in_nul, e1.n_in,
+                        g_rs7.core_ruleset_version, e1.change, old_a) ==
+              NODUS_V2_SPEND_OK &&
+          memcmp(old_a, e1.change_id, 64) != 0 &&
+          memcmp(old_a, e2.change_id, 64) != 0,
+          "C2 evm: a pre-created output with the OLD deterministic id does not collide");
+    memset(&ra, 0, sizeof(ra)); ra.base = 6;
+    CHECK(evm_with(rec_rand, &ra, ed, 2, &e3) == NODUS_V2_SPEND_OK &&
+          e3.n_in == e1.n_in &&
+          memcmp(e3.in_nul, e1.in_nul, (size_t)e1.n_in * 64) == 0,
+          "C2 evm build, reversed coin order, the same inputs");
+    CHECK(old_change_id((const uint8_t (*)[64])e3.in_nul, e3.n_in,
+                        g_rs7.core_ruleset_version, e3.change, old_b) ==
+              NODUS_V2_SPEND_OK && memcmp(old_a, old_b, 64) == 0 &&
+          memcmp(old_b, e3.change_id, 64) != 0 &&
+          memcmp(e3.change_id, e1.change_id, 64) != 0,
+          "C2 evm: reversed order, the change id is fresh and not the old one");
+    nodus_v2_evm_built_free(&e1);
+    nodus_v2_evm_built_free(&e2);
+    nodus_v2_evm_built_free(&e3);
+
+    CHECK(evm_with(NULL, NULL, ea, 2, &e1) == NODUS_V2_SPEND_ERR_ARG,
+          "C2 evm: a NULL rand is refused");
+    memset(&ra, 0, sizeof(ra)); ra.fail = 1;
+    CHECK(evm_with(rec_rand, &ra, ea, 2, &e1) == NODUS_V2_SPEND_ERR_RANDOM &&
+          ra.calls == 1, "C2 evm: a failing random source is ERR_RANDOM");
+    OK();
+    return 0;
+}
+
 int main(void) {
     if (setup() != 0) {
         fprintf(stderr, "setup failed\n");
@@ -1164,7 +1412,7 @@ int main(void) {
         test_spend_cover_and_refusal() || test_spend_dust_and_only_sub_fee() ||
         test_name() || test_stake() || test_evm() || test_vault() ||
         test_mirror() || test_mirror_table() || test_shared_pick() ||
-        test_token_and_all() || test_name_vault())
+        test_token_and_all() || test_name_vault() || test_change_seed())
         return 1;
     printf("test_hf10_client_fee_coin: %d checks passed\n", g_checks);
     return 0;

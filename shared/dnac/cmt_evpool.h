@@ -196,13 +196,22 @@ int cmt_evpool_add_evidence(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
 #define CMT_EVPOOL_PRE_INERT  0  /* the rule set is not in force: nothing to do */
 #define CMT_EVPOOL_PRE_KNOWN  1  /* already pending or in the committed set      */
 #define CMT_EVPOOL_PRE_FRESH  2  /* needs the full verification                  */
+#define CMT_EVPOOL_PRE_INVALID 3 /* refused without a signature check (a REJECT:
+                                    expired, time differs from the stored
+                                    header, ...): answer INVALID               */
+#define CMT_EVPOOL_PRE_DEFER  4  /* cannot be judged now (a height not yet
+                                    judgeable, or a local read failure):
+                                    answer DEFER                               */
 
 /**
  * The cheap part of intake, before any signature is verified: is the item
- * moot (inert) or already known (pending / committed)? Used by the
- * submission method to charge its node-wide budget only for work that costs
- * a verification. A read failure answers FRESH (the caller then lets
- * `cmt_evpool_add_evidence` defer). @return CMT_OK; CMT_FAULT on NULL.
+ * moot (inert), already known (pending / committed), or refused / not yet
+ * judgeable by a check that needs no signature (rows 1-4, expiry and the
+ * stored header's time, the same verdict classes and order as
+ * `cmt_evpool_add_evidence`)? Used by the submission method to charge its
+ * node-wide budget only for work that costs a verification. A failed
+ * committed-state read answers DEFER. @return CMT_OK; CMT_FAULT on NULL or
+ * allocation failure.
  */
 int cmt_evpool_precheck(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
                         int *state);

@@ -420,7 +420,7 @@ test('claim parity: the shipped wasm (hedged signature) has the same identity, d
 // 1 — the envelope these tests always built); a generation-4 delegate /
 // undelegate also names the validator_id (STAKE.validatorId, synthetic).
 const STAKE = {
-  seed: fill(32, 5), chain: '33'.repeat(32), tip: '2000', expiry: '2090', gas: '3', signRandom: fill(64, 60),
+  seed: fill(32, 5), chain: '33'.repeat(32), tip: '2000', expiry: '2090', gas: '3', signRandom: fill(96, 60),  // 32 B change seed (drawn first, qgp_platform_random) + 2 x 32 B signature rnd
   validator: hex(fill(2592, 17)), validatorId: hex(fill(64, 41)),
   deleg: { amount: '10000000000', coins: [['d4'.repeat(64), '6000000000'], ['e5'.repeat(64), '6000000000'], ['f6'.repeat(64), '2000000']] },
   undeleg: { amount: '5000000000', coins: [['d4'.repeat(64), '6000000000'], ['e5'.repeat(64), '6000000000']] },

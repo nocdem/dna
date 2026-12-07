@@ -502,14 +502,16 @@ static int nsw_rand_explicit(void *ctx, uint8_t *buf, size_t len) {
     return 0;
 }
 
-#ifndef NODUS_SEND_OFFLINE_ONLY
-/* Online builds: the output seeds come from the CSPRNG — the same source
- * nodus-cli's cli_rand uses (nodus_random -> qgp_platform_random). */
+/* The output seeds of every build that does not take explicit ones: the
+ * CSPRNG — the same source nodus-cli's cli_rand uses (nodus_random ->
+ * qgp_platform_random). Online spends, and the staking and smart-contract
+ * builds (their change seed), online and offline: in a TEST build
+ * qgp_platform_random is the caller-loaded byte buffer, so the native
+ * vector and the test wasm fed the same bytes draw the same seed. */
 static int nsw_rand_csprng(void *ctx, uint8_t *buf, size_t len) {
     (void)ctx;
     return qgp_platform_random(buf, len);
 }
-#endif
 
 /* ── the last envelope built, and what was read back from its bytes ─── */
 
@@ -1085,9 +1087,10 @@ int nsw_test_token_offline_build(const char *chain_hex, const char *tip_dec,
  * session, expiry = nsw_expiry_for (tip + 90, capped at H-1 for a
  * generation-1 envelope before a committed rule-set switch at H), the
  * staker / delegator = this wallet's key.
- * The builder draws no randomness (its one change output is seeded from
- * the input nullifiers); only the two hedged signatures draw from
- * qgp_platform_random. What the chain decides from its state (a bonded
+ * The builder's one change output takes a fresh seed from
+ * qgp_platform_random (nsw_rand_csprng) — never one derived from the
+ * inputs, which anyone could compute and create first; the two hedged
+ * signatures draw from qgp_platform_random too. What the chain decides from its state (a bonded
  * target, the 100-NODUS minimum for a new delegation, the delegator cap,
  * an undelegation not above the row) is NOT re-decided here. */
 
@@ -1250,6 +1253,8 @@ static int nsw_stake_core(const uint8_t *pk, const uint8_t *sk,
     req.gas_price      = gas_price;
     req.coins          = coins;
     req.n_coins        = g_req_n;
+    req.rand           = nsw_rand_csprng;   /* the change output's seed */
+    req.rand_ctx       = NULL;
     nodus_v2_stake_err_t err;
     int brc = nodus_v2_stake_build(&req, built, &err);
     if (brc != NODUS_V2_SPEND_OK) {
@@ -1356,7 +1361,8 @@ done:
  * 5184 lowercase hex ("" for STAKE) and its validator_id as 128 lowercase
  * hex — DELEGATE / UNDELEGATE at generation >= NODUS_RT_GEN_STORAGE only,
  * "" otherwise (nsw_stake_core's rule; an all-zero id is refused there).
- * No output seeds: the builder draws none. */
+ * No explicit output seeds: the change seed (32 B, when there is change)
+ * and then the two signatures draw from qgp_platform_random in order. */
 int nsw_stake_offline_build(int gen, int op, const char *chain_hex,
                             const char *tip_dec, const char *gas_dec,
                             const char *validator_hex,
@@ -1976,6 +1982,8 @@ static int nsw_hf6_core(const uint8_t *pk, const uint8_t *sk,
     req.coins          = coins;
     req.n_coins        = g_req_n;
     req.generation     = g->gen;
+    req.rand           = nsw_rand_csprng;   /* the change output's seed */
+    req.rand_ctx       = NULL;
     if (cop != 0) {
         req.consensus_pk   = c->consensus_pk;
         req.consent_sig    = c->sig;
@@ -2096,8 +2104,9 @@ done:
  * the node_fp — "" for STAKE and STORAGE_REGISTER. `stake_min_dec` /
  * `storage_bond_dec`: dnac_fee_info's "stake_min" / "storage_bond" as a
  * node would report them ("0" = not reported), resolved by the same
- * nsw_hf6_bonds_of as the networked build. No output
- * seeds: the builder draws none. */
+ * nsw_hf6_bonds_of as the networked build. No explicit output seeds: the
+ * change seed (32 B, when there is change) and then the two signatures
+ * draw from qgp_platform_random in order. */
 int nsw_hf6_offline_build(int gen, int op, const char *chain_hex,
                           const char *tip_dec, const char *gas_dec,
                           const char *consent_text, const char *target_hex,
@@ -6032,7 +6041,7 @@ int nsw_test_msig_review(const char *now_dec) {
  * (nodus/src/client/nodus_v2_evm.c, Nodus EVM Faz 4 — this file's former
  * nsw_evm_core / nsw_evm_min_units moved there): a transfer section
  * funded by this wallet's listed coins (ascending by nullifier until the
- * sum covers lock + fee, change seeded from the input nullifiers), the
+ * sum covers lock + fee, change seeded from qgp_platform_random), the
  * EXACT funding / bridge effect declarations and the per-role read count
  * of the node (CORE EVMFUND reads in_count + 1, + the reserve for DEPOSIT /
  * RELEASE), two kind-1 legs signed by this ONE key, then the bytes are
@@ -6350,6 +6359,8 @@ static int nsw_evm_core(const uint8_t *pk, const uint8_t *sk,
     req.evm_read_units      = read_units;
     req.coins               = g_req_coins;
     req.n_coins             = g_req_n;
+    req.rand                = nsw_rand_csprng;   /* the change output's seed */
+    req.rand_ctx            = NULL;
     nodus_v2_evm_built_t *b = calloc(1, sizeof(*b));
     if (!b) return nsw_fail("Out of memory.");
     nodus_v2_evm_err_t err;

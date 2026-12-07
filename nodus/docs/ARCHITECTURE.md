@@ -3706,7 +3706,7 @@ Tier 3 uses the same CBOR wire format as T1/T2 but with DNAC-specific method nam
 | `dnac_msig_addr_history` | Client→Witness | A multisig vault MEMBER's query of the vault address's history: `dnac_addr_history`'s answer (see "Vault-member queries") |
 | `dnac_utxo_proof` | Client→Witness | Query UTXO existence proof |
 | `dnac_light_block` | Client→Witness | One cometbft `LightBlock` for the light client (decision `docs/plans/decisions/2026-10-16-dnac-light-block-rpc.md`, APPROVED B1-B4). Request `{"h": u64}`, 0 = the latest stored block; response `{"h": u64 resolved height (never 0), "lb": bstr — the `tendermint.types.LightBlock` proto, ≤ `NODUS_DNAC_LIGHT_BLOCK_MAX_BYTES` (1 MiB)}`; the commit is the SEEN commit at the latest height, the canonical one below it. Errors: `HEIGHT_TOO_HIGH` (22, above the latest stored block), `NOT_FOUND` (pruned / not held, or no version-3 chain), `INTERNAL_ERROR` (read or encode fault, or an unreadable monotonic clock), `PROTOCOL_ERROR` (malformed request), `RATE_LIMITED` (4, the node-wide limit of `NODUS_LIGHT_BLOCK_RATE_PER_SEC` = 4 builds per second, refused before any store read). Answered to any authenticated session; the pinned-only rule is the client provider's. A peer's word, not a proven RPC (see "Light client packages 2 and 3") |
-| `dnac_light_evidence` | Client→Witness | HF-10 (`nodus_witness_handlers.h`, plan `docs/plans/approved/2026-12-04-hf10.md` §5.4, P-17): a light client (`nodus-light`) submits the light-client-attack evidence it detected. Request `"a": {"ev": bstr}` — the body of the reference's `LightClientAttackEvidence` message (the Evidence wrapper's branch 2); response `"r": {"st": u64}`: 0 added, already known, or the evidence rule set (generation 7) not in force (answered without adding); 1 provably invalid; 2 not judgeable now or a local read failure (nobody is blamed). A malformed body is `PROTOCOL_ERROR`; a node with no evidence service answers `NOT_FOUND`; admission refusals are `RATE_LIMITED`. Order: per-connection bucket (kept in the connection object, before any decode), node-wide pre-decode cap, decode, `ValidateBasic`, the cheap pool checks (rule set in force, not already pending or committed), and only then the node-wide token in front of the expensive commit verification in the pool's `AddEvidence`. See "HF-10" below |
+| `dnac_light_evidence` | Client→Witness | HF-10 (`nodus_witness_handlers.h`, plan `docs/plans/approved/2026-12-04-hf10.md` §5.4, P-17): a light client (`nodus-light`) submits the light-client-attack evidence it detected. Request `"a": {"ev": bstr}` — the body of the reference's `LightClientAttackEvidence` message (the Evidence wrapper's branch 2); response `"r": {"st": u64}`: 0 added, already known, or the evidence rule set (generation 7) not in force (answered without adding); 1 provably invalid; 2 not judgeable now or a local read failure (nobody is blamed). A malformed body is `PROTOCOL_ERROR`; a node with no evidence service answers `NOT_FOUND`; admission refusals are `RATE_LIMITED`. Order: per-connection bucket (kept in the connection object, before any decode), node-wide pre-decode cap, decode, `ValidateBasic`, the cheap pool checks (`cmt_evpool_precheck`: rule set in force, not already pending or committed, no semantic duplicate of a pending duplicate-vote pair, and every refusal that needs no signature — expired, evidence time differing from the stored header's, a height not yet judgeable, a failed read — answered 1 / 2 here), and only then the node-wide token in front of the expensive commit verification in the pool's `AddEvidence`. See "HF-10" below |
 | `dnac_validator_list_query` | Client→Witness | Paged validator table {status, limit ≤ 256, offset}; per entry `pk`, `self`, `total`, `ext`, `comm`, `status`, `since` and (added after 0.23.12) `dlg` — the validator's delegator count, i.e. how many of its `NODUS_MAX_DELEGATORS_PER_VALIDATOR` (2048, `nodus/include/nodus/nodus_types.h`) slots are filled. `dlg` is `nodus_delegation_count_by_validator`, the same `COUNT(*) FROM delegations WHERE validator_hash = ?` the DELEGATE cap is decided from (`nodus_witness_rt_native.c` `rtn_sys_delegcnt_fetch`); a count that cannot be read fails the reply (never a 0). Old clients skip the unknown entry key; the client SDK reports an older node's reply as `has_delegator_count = 0` (unknown, not 0). Node-local read; no consensus path reads it. HF-6 generation 4 (sub-slice 3e): + `vid` / `owner` bstr(64) per entry, `dlg` counted by validator_id (see "HF-6 sub-slice 3e"); since slice 7a the client SDK decodes them into `validator_id` / `owner_fp` with `has_v2` (see "HF-6 slice 7a"). |
 
 **Deleted 2026-10-15 (operator decision, dead-code scan "Chain side (witness)" /
@@ -8524,7 +8524,10 @@ the owner signs and pays).
 - **The owner builds** — `v2-envelope stake2` (7301-byte STAKE, lock = bond) and `v2-envelope rotate`
   (7291-byte ROTATE, fee-only, khan A4) through the shared builder: `nodus_v2_stake_req_t` gained
   `generation` (0 in every older caller → the legacy layouts, byte-identical) and the consent inputs
-  (`consensus_pk`, `consent_sig`, `consent_expiry`, `validator_id`); `NODUS_V2_STAKE_OP_ROTATE` = 10; at
+  (`consensus_pk`, `consent_sig`, `consent_expiry`, `validator_id`) — and, from the HF-10 final review (C-2), `rand` /
+  `rand_ctx`: the change output's seed is drawn fresh from the caller's source (a NULL `rand` is `ERR_ARG`), never
+  derived from the input nullifiers, which anyone could compute to create the change id first (`nodus_v2_evm_req_t`
+  likewise); `NODUS_V2_STAKE_OP_ROTATE` = 10; at
   generation ≥ `NODUS_RT_GEN_STORAGE` op 1 takes the 7301-byte layout with owner_fp = SHA3-512(signer)
   (the kind-1 rule of `rtn_sys_owner_auth`), and DELEGATE / UNDELEGATE / UNSTAKE are `ERR_GEN` (their
   136 / 136 / 64-byte layouts are not built yet — never the legacy bytes the generation-4 chain refuses by
@@ -12263,6 +12266,16 @@ The supply check reads the trigger-kept `v2_validator_totals` instead of summing
   invalid item stops the peer; known or not-yet-judgeable items are skipped), gated on the pool being active; a peer of an
   older build that does not list 0x38 is never sent to. The consensus buffer holds at most `CMT_EVPOOL_BUFFER_MAX` (64)
   conflicting-vote pairs awaiting Update; Update turns them into duplicate-vote evidence using the stored header time and set.
+  The broadcast is incremental (final review B-3 c): one pass reads at most `CMT_EVR_MAX_MSG_BYTES` of stored evidence and
+  resumes from a retained `cmt_evr_cursor_t` on the next 10-s tick, so a large pending table is never walked in one tick on
+  the witness loop; a small one is still covered in one pass. Node-local gossip scheduling, no validity rule.
+- *Semantic duplicate suppression (final review B-3 a, node-local).* `Vote.validator_index` is not in the signed vote bytes
+  but is in the evidence hash, so one real double sign has unboundedly many valid duplicate-vote items. At intake
+  (`cmt_evpool_add_evidence`, `cmt_evpool_precheck`) an item whose validator address, height, round, vote type and
+  UNORDERED pair of block ids match a PENDING item is answered "known" (OK; not stored; the 0x38 peer is not stopped).
+  Block validation (`cmt_evpool_check_evidence`), the evidence hash and the committed set are untouched, and the same
+  variant of an already COMMITTED pair is not suppressed: `v2_evidence_committed` keeps only (hash, height), so the pair
+  is not recoverable without a schema change.
 - *Hand-off to the application.* All four request builders call `nodus_cmt_evidence_to_abci`, which builds one Misbehavior
   per duplicate-vote item and one per byzantine validator of a light-client-attack item, plus (HF-10 deviation DV-14) the
   hash and the item's OWN height of every evidence item and (P-4 option 1, operator "1 a") the CONFLICTING height of each
@@ -12270,7 +12283,7 @@ The supply check reads the trigger-kept `v2_validator_totals` instead of summing
   `nodus_v2_evidence_item_t`), so a handshake replay delivers the same hashes and writes the same committed-evidence rows.
 - *Submission method `dnac_light_evidence`* (`nodus_witness_handlers.{h,c}`): see the method row in §15. The limiter
   rates in the source are placeholders to be set by measurement: `NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC` 1 (node-wide
-  token, taken only for a valid new item) and `NODUS_EVIDENCE_CONN_RATE_PER_SEC` 2 (per connection, a
+  token, taken only for a new item that passed every cheap check, i.e. one that costs a signature verification) and `NODUS_EVIDENCE_CONN_RATE_PER_SEC` 2 (per connection, a
   theoretical-arrival-time bucket kept in the connection object, `nodus_tcp_conn_t.evidence_tat_ns`).
 
 **The penalty (Z-12 part B)** (`nodus_witness_v2_slash.{h,c}`; every non-zero return is a node FAULT, never a verdict).

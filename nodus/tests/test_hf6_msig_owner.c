@@ -291,10 +291,20 @@ static int consent_make(nodus_v2_consent_t *c, uint8_t op,
     return 0;
 }
 
+/* the builder's change seed comes from the caller: a counter (a distinct
+ * seed per build, deterministic across runs) */
+static int ctr_rand(void *ctx, uint8_t *buf, size_t len) {
+    static uint8_t c;
+    (void)ctx;
+    for (size_t i = 0; i < len; i++) buf[i] = (uint8_t)(++c * 31u + 7u);
+    return 0;
+}
+
 /* a generation-4 owner request for ADDR with K signers */
 static void req_msig(nodus_v2_stake_req_t *r, nodus_v2_stake_op_t op,
                      const nodus_v2_consent_t *c, uint32_t k) {
     memset(r, 0, sizeof(*r));
+    r->rand = ctr_rand;
     r->rs = &g_rs4;
     r->op = op;
     r->chain32 = g_chain32;

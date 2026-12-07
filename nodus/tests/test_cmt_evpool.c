@@ -27,6 +27,18 @@
  *     block's evidence and prunes the expired.
  *  6. Intake: valid -> OK and pending; not yet judgeable, a read failure
  *     -> DEFER (nobody blamed); expired or malformed -> INVALID.
+ *  7. (HF-10 final review B-2) The submission method answers every
+ *     rejection that needs no signature (time differs from the stored
+ *     header, expiry, a height not yet judgeable, a failed read) from the
+ *     cheap precheck, so none of them takes the node-wide verification
+ *     token and a valid submission right after them is admitted.
+ *  8. (B-3 a) Duplicate-vote items that differ only in the unsigned
+ *     validator_index, or in vote order, are answered "known" and not
+ *     stored while an item of the same pair is pending; block validation
+ *     is unchanged.
+ *  9. (B-3 c) The 0x38 broadcast reads at most one message's worth of
+ *     stored evidence per pass and resumes from a cursor, reaching every
+ *     pending item over successive ticks.
  *
  * FLAGS / ENVIRONMENT: none. LEAVES BEHIND: heap only.
  * HOW IT CAN LIE: the chain is a fixture of fixed-pattern headers; the
@@ -79,6 +91,7 @@ typedef struct {
     size_t      n_committed;
     ent_t       ent[MAXENT];
     size_t      n_ent;
+    int         nexts;            /* how many pending-store reads (next)   */
 } mock_t;
 
 static int m_active(void *c, bool *a) { *a = ((mock_t *)c)->active; return CMT_OK; }
@@ -211,6 +224,7 @@ static int s_next(void *c, bool have_cursor, int64_t ch, const uint8_t chash[CMT
     mock_t *m = (mock_t *)c;
     size_t  i;
 
+    m->nexts++;
     *found = false;
     for (i = 0; i < m->n_ent; i++) {
         if (have_cursor &&
@@ -908,6 +922,7 @@ static int t_broadcast(mock_t *m)
     size_t            len;
     const int64_t     heights[4] = { -1, 0, 12, 200 };
     bc_t              b;
+    cmt_evr_cursor_t  cur;
     cmt_pb_arena_t    ar;
 
     CHECK(tmp && ab && pool_init(&p, m) == 0, "init");
@@ -918,7 +933,9 @@ static int t_broadcast(mock_t *m)
           s_put(m, 10, h, tmp, len) == CMT_OK, "pending");
 
     memset(&b, 0, sizeof(b));
-    CHECK(cmt_evr_broadcast(&p, 50, heights, 4, bc_send, &b) == CMT_OK, "pass");
+    memset(&cur, 0, sizeof(cur));
+    CHECK(cmt_evr_broadcast(&p, 50, heights, 4, bc_send, &b, &cur) == CMT_OK, "pass");
+    CHECK(!cur.have, "a small pool is covered in one pass: the cursor is back at the front");
     CHECK(b.count[0] == 0 && b.count[1] == 0 && b.count[2] == 1 && b.count[3] == 0,
           "sent only to the peer inside the window: not to an empty slot, "
           "not to an unknown height, not to a peer too far ahead");
@@ -929,7 +946,7 @@ static int t_broadcast(mock_t *m)
 
     m->active = false;
     memset(&b, 0, sizeof(b));
-    CHECK(cmt_evr_broadcast(&p, 50, heights, 4, bc_send, &b) == CMT_OK &&
+    CHECK(cmt_evr_broadcast(&p, 50, heights, 4, bc_send, &b, &cur) == CMT_OK &&
           b.count[2] == 0, "below generation 7 nothing is sent");
     OK();
     free(tmp); free(ab);
@@ -1201,6 +1218,322 @@ static int t_conn(mock_t *m)
     return 0;
 }
 
+/* ══ 11. cheap refusals never reach the node-wide token (HF-10 review B-2) ═
+ * PROVES: a body that is refused (INVALID: the evidence time differs from
+ * the stored header's, expired) or cannot be judged yet (DEFER: the common
+ * height is the last committed one, or a stored part cannot be read) is
+ * answered by the cheap precheck BEFORE the node-wide verification token is
+ * taken: after five such submissions in the same instant the node-wide
+ * bucket is untouched, and a valid submission in that same instant is
+ * admitted (st 0), not RATE_LIMITED; the answers (st 1 / st 2) and the pool's
+ * own verdict class (add_evidence: INVALID / DEFER) are the ones the full
+ * path gave. A DEFER or an INVALID reads no header when it is decided by
+ * heights alone (loads == 0).
+ * HOW IT CAN LIE: every submission has its own fresh per-connection bucket
+ * (so only the node-wide token is under test); the node-wide limiter is the
+ * test's own, not the process-wide one the handler uses; the chain is the
+ * fixture's. A bug that charged the token only AFTER a successful add would
+ * pass the INVALID rows here (the same instant, bucket untouched) but fail
+ * the final valid submission only if the bucket were drained — it asserts
+ * the bucket's tat_ns directly as well. */
+static int t_cheap_admit(mock_t *m)
+{
+    static tl_block_t         eqv;
+    cmt_evpool_t              p;
+    cmt_pb_evidence_t         ev, bev;
+    nodus_evidence_limiter_t  gl, conn;
+    uint8_t                  *good = NULL, *bad = NULL;
+    uint8_t                  *pay_ok = (uint8_t *)malloc(1u << 20);
+    uint8_t                  *pay_bad = (uint8_t *)malloc(1u << 20);
+    uint8_t                  *out = NULL;
+    size_t                    lok, lbad, olen;
+    int                       ecode, i, pre, res;
+    char                      emsg[128];
+    const int64_t             now = 3000000000000LL;
+    uint8_t                   h[CMT_TMHASH_SIZE];
+    bool                      f;
+
+    CHECK(pay_ok && pay_bad && pool_init(&p, m) == 0, "init");
+    m->active = true; m->tip = CHAIN_LEN; m->n_age = 50;
+    CHECK(tl_block(&eqv, "test", 7, 0, 0, 5, 1, 5, T0 + 7, 0x21, 0x14) == 0, "eqv");
+    CHECK(mk_lca(m, &ev, &good, &eqv, 7, 5, 5, T0 + 7) == 0, "valid lca");
+    CHECK(make_payload(pay_ok, 1u << 20, good, ev.light_client_attack_evidence.len,
+                       &lok) == 0, "valid payload");
+    CHECK(cmt_evidence_item_hash(&ev, h) == CMT_OK, "hash");
+    memset(&gl, 0, sizeof(gl));
+
+    /* five DIFFERENT bodies whose evidence time is not the stored header's */
+    for (i = 0; i < 5; i++) {
+        CHECK(mk_lca(m, &bev, &bad, &eqv, 7, 5, 5, T0 + 8 + i) == 0, "bad-time lca");
+        CHECK(make_payload(pay_bad, 1u << 20, bad,
+                           bev.light_client_attack_evidence.len, &lbad) == 0, "payload");
+        CHECK(cmt_evpool_precheck(&p, &bev, &pre) == CMT_OK &&
+              pre == CMT_EVPOOL_PRE_INVALID,
+              "the cheap precheck refuses a time that differs from the stored header");
+        CHECK(cmt_evpool_add_evidence(&p, &bev, &res) == CMT_OK &&
+              res == CMT_EVPOOL_ADD_INVALID && m->n_ent == 0,
+              "and the full path gives the same verdict class, storing nothing");
+        memset(&conn, 0, sizeof(conn));            /* a fresh connection each time */
+        CHECK(nodus_witness_evidence_submit(&conn, &gl, now, &p, pay_bad, lbad, 7,
+                                            &out, &olen, &ecode, emsg,
+                                            sizeof(emsg)) == 0 &&
+              olen > 0 && out[olen - 1] == 0x01,
+              "submission: st 1 (invalid), not an error frame");
+        free(out); out = NULL;
+        free(bad); bad = NULL;
+        CHECK(gl.tat_ns == 0, "the node-wide token was NOT taken");
+    }
+    OK();
+
+    /* the honest submission in the very same instant */
+    memset(&conn, 0, sizeof(conn));
+    CHECK(nodus_witness_evidence_submit(&conn, &gl, now, &p, pay_ok, lok, 7, &out,
+                                        &olen, &ecode, emsg, sizeof(emsg)) == 0 &&
+          olen > 0 && out[olen - 1] == 0x00,
+          "a valid submission right after them is admitted (st 0), not RATE_LIMITED");
+    free(out); out = NULL;
+    CHECK(s_has(m, 7, h, &f) == CMT_OK && f && gl.tat_ns > now,
+          "it is pending and spent exactly the one node-wide token");
+    OK();
+
+    /* DEFER by height alone: the common height is the last committed one
+     * (row 3) — no token, no header read */
+    mock_clear_store(m);
+    m->tip = 7;
+    m->loads = 0;
+    memset(&gl, 0, sizeof(gl));
+    memset(&conn, 0, sizeof(conn));
+    CHECK(cmt_evpool_precheck(&p, &ev, &pre) == CMT_OK && pre == CMT_EVPOOL_PRE_DEFER,
+          "precheck: not yet judgeable is DEFER");
+    CHECK(nodus_witness_evidence_submit(&conn, &gl, now, &p, pay_ok, lok, 7, &out,
+                                        &olen, &ecode, emsg, sizeof(emsg)) == 0 &&
+          out[olen - 1] == 0x02 && gl.tat_ns == 0 && m->loads == 0 && m->n_ent == 0,
+          "not yet judgeable: st 2 (deferred), token untouched, no header read");
+    free(out); out = NULL;
+    m->tip = CHAIN_LEN;
+
+    /* expired: INVALID by heights alone */
+    m->n_age = 2;
+    m->loads = 0;
+    memset(&conn, 0, sizeof(conn));
+    CHECK(nodus_witness_evidence_submit(&conn, &gl, now, &p, pay_ok, lok, 7, &out,
+                                        &olen, &ecode, emsg, sizeof(emsg)) == 0 &&
+          out[olen - 1] == 0x01 && gl.tat_ns == 0 && m->loads == 0,
+          "expired: st 1 (invalid), token untouched, no header read");
+    free(out); out = NULL;
+    m->n_age = 50;
+
+    /* a local read failure: DEFER, token untouched (it used to cost one) */
+    m->fail_load = true;
+    memset(&conn, 0, sizeof(conn));
+    CHECK(nodus_witness_evidence_submit(&conn, &gl, now, &p, pay_ok, lok, 7, &out,
+                                        &olen, &ecode, emsg, sizeof(emsg)) == 0 &&
+          out[olen - 1] == 0x02 && gl.tat_ns == 0 && m->n_ent == 0,
+          "a local read failure: st 2, token untouched");
+    free(out); out = NULL;
+    m->fail_load = false;
+    OK();
+    free(good); free(pay_ok); free(pay_bad);
+    mock_clear_store(m);
+    cmt_evpool_free(&p);
+    return 0;
+}
+
+/* ══ 12. duplicate-vote variants (HF-10 review B-3 a) ═══════════════════
+ * PROVES: `validator_index` is in the evidence hash but not in the signed
+ * vote bytes, so two items of ONE double sign that differ only in it are both
+ * valid with two hashes; at intake the second (and a vote_a / vote_b swap of
+ * it) is answered "known" (OK / PRE_KNOWN), is NOT stored (the pending
+ * count stays 1) and does NOT stop the peer (the 0x38 message is accepted
+ * with CMT_OK); a different round or a different validator is a different
+ * pair and IS stored. Block validation is not touched: the variant is still
+ * valid in a block (check_evidence OK) — the suppression is a node-local
+ * admission rule, not a validity rule.
+ * HOW IT CAN LIE: the pending store is the mock's array; a variant whose
+ * signature is garbage is answered "known" WITHOUT verification (that is the
+ * rule — it is never stored either way) and is asserted as such. The
+ * committed-set half (a variant of an already COMMITTED pair) is not done:
+ * v2_evidence_committed holds only (hash, height), so the semantic pair is
+ * not recoverable without a schema change. */
+static int t_dup_variants(mock_t *m)
+{
+    cmt_evpool_t      p;
+    cmt_pb_evidence_t ev, var, swp, rnd1, val3, junk, items[1];
+    uint8_t           h0[CMT_TMHASH_SIZE], h1[CMT_TMHASH_SIZE];
+    uint8_t          *msg = (uint8_t *)malloc(1u << 16);
+    uint8_t          *abuf = (uint8_t *)malloc(1u << 17);
+    cmt_pb_arena_t    ar;
+    cmt_vote_t        tmpv;
+    size_t            n;
+    int               res, pre;
+    bool              f;
+
+    CHECK(msg && abuf && pool_init(&p, m) == 0, "init");
+    m->active = true; m->tip = CHAIN_LEN; m->n_age = 50;
+    ar.buf = abuf; ar.cap = 1u << 17;
+    CHECK(mk_dve(m, &ev, 2, 10, 0, false) == 0, "dve");
+    var = ev;
+    var.duplicate_vote_evidence.vote_a.validator_index = 3;
+    var.duplicate_vote_evidence.vote_b.validator_index = 4;
+    hash_of(&ev, h0);
+    hash_of(&var, h1);
+    CHECK(memcmp(h0, h1, CMT_TMHASH_SIZE) != 0,
+          "premise: the index changes the evidence hash");
+    CHECK(cmt_evpool_judge(&p, 15, &var, false, &res) == CMT_OK && res == CMT_EVV_OK,
+          "premise: the variant is valid (the index is not signed)");
+
+    CHECK(cmt_evpool_add_evidence(&p, &ev, &res) == CMT_OK &&
+          res == CMT_EVPOOL_ADD_OK && m->n_ent == 1, "the original: OK, pending 1");
+    CHECK(cmt_evpool_precheck(&p, &var, &pre) == CMT_OK && pre == CMT_EVPOOL_PRE_KNOWN,
+          "precheck: the variant is known");
+    CHECK(cmt_evpool_add_evidence(&p, &var, &res) == CMT_OK &&
+          res == CMT_EVPOOL_ADD_OK && m->n_ent == 1 &&
+          s_has(m, 10, h1, &f) == CMT_OK && !f,
+          "the variant: answered known, NOT stored, pending stays 1");
+    CHECK(cmt_evr_encode(&var, msg, 1u << 16, &n) == CMT_OK, "encode");
+    ar.used = 0;
+    CHECK(cmt_evr_receive(&p, msg, n, items, &ar) == CMT_OK && m->n_ent == 1,
+          "on 0x38 the variant does not stop the peer and adds nothing");
+
+    swp = ev;                                      /* vote_a and vote_b swapped */
+    tmpv = swp.duplicate_vote_evidence.vote_a;
+    swp.duplicate_vote_evidence.vote_a = swp.duplicate_vote_evidence.vote_b;
+    swp.duplicate_vote_evidence.vote_b = tmpv;
+    hash_of(&swp, h1);
+    CHECK(memcmp(h0, h1, CMT_TMHASH_SIZE) != 0, "premise: the swap changes the hash");
+    CHECK(cmt_evpool_add_evidence(&p, &swp, &res) == CMT_OK &&
+          res == CMT_EVPOOL_ADD_OK && m->n_ent == 1,
+          "the unordered pair: a swapped variant is known too");
+
+    junk = ev;                                     /* garbage signature, same pair */
+    junk.duplicate_vote_evidence.vote_a.validator_index = 9;
+    junk.duplicate_vote_evidence.vote_a.signature[5] ^= 0x77;
+    CHECK(cmt_evpool_add_evidence(&p, &junk, &res) == CMT_OK &&
+          res == CMT_EVPOOL_ADD_OK && m->n_ent == 1,
+          "a variant of a pending pair is known without verification, never stored");
+    OK();
+
+    CHECK(mk_dve(m, &rnd1, 2, 10, 1, false) == 0 &&
+          cmt_evpool_add_evidence(&p, &rnd1, &res) == CMT_OK &&
+          res == CMT_EVPOOL_ADD_OK && m->n_ent == 2,
+          "another round of the same validator is another pair: stored");
+    CHECK(mk_dve(m, &val3, 3, 10, 0, false) == 0 &&
+          cmt_evpool_add_evidence(&p, &val3, &res) == CMT_OK &&
+          res == CMT_EVPOOL_ADD_OK && m->n_ent == 3,
+          "another validator is another pair: stored");
+    OK();
+
+    /* the rule is admission only: a block carrying the variant is valid */
+    CHECK(cmt_evpool_check_evidence(&p, 12, &var, 1) == CMT_OK,
+          "block validation is unchanged: the variant is still valid in a block");
+    OK();
+    free(msg); free(abuf);
+    mock_clear_store(m);
+    cmt_evpool_free(&p);
+    return 0;
+}
+
+/* ══ 13. the 0x38 broadcast does bounded work per tick (review B-3 c) ═══════
+ * PROVES: a pass reads at most one message's worth (CMT_EVR_MAX_MSG_BYTES)
+ * of stored evidence and resumes from its cursor on the next tick; the store
+ * here holds three real duplicate-vote items (heights 3, 7, 12) between
+ * 400 000-byte filler rows, so one pass reaches only the first real item
+ * (4 store reads, cursor kept), the second tick the second, the third tick
+ * the third and clears the cursor, and the fourth starts over from the front.
+ * Every pending item is reached over successive ticks.
+ * HOW IT CAN LIE: the fillers are bytes that do not decode as evidence (the
+ * pass counts their size and skips them) — real 1 MiB-class items are not
+ * built; sizes of the three real items are measured, not assumed. The peer
+ * sink identifies a message by byte equality with the item's own encoding. */
+typedef struct {
+    const uint8_t *exp[3];
+    size_t         elen[3];
+    int            seen[3];
+} bcx_t;
+
+static bool bcx_send(void *c, size_t idx, const uint8_t *msg, size_t len)
+{
+    bcx_t *b = (bcx_t *)c;
+    int    i;
+
+    (void)idx;
+    for (i = 0; i < 3; i++) {
+        if (len == b->elen[i] && memcmp(msg, b->exp[i], len) == 0) {
+            b->seen[i]++;
+        }
+    }
+    return true;
+}
+
+static int t_broadcast_bounded(mock_t *m)
+{
+    cmt_evpool_t      p;
+    cmt_pb_evidence_t ev[3];
+    const int         key[3] = { 2, 3, 1 };
+    const int64_t     eh[3] = { 3, 7, 12 };
+    uint8_t           hh[CMT_TMHASH_SIZE];
+    uint8_t          *tmp = (uint8_t *)malloc(1u << 16);
+    uint8_t          *encs[3] = { NULL, NULL, NULL };
+    uint8_t          *filler = (uint8_t *)malloc(400000u);
+    const int64_t     fh[6] = { 4, 5, 6, 8, 9, 10 };
+    const int64_t     heights[1] = { 15 };
+    bcx_t             b;
+    cmt_evr_cursor_t  cur;
+    size_t            len, i;
+
+    CHECK(tmp && filler && pool_init(&p, m) == 0, "init");
+    m->active = true; m->tip = CHAIN_LEN; m->n_age = 50;
+    memset(filler, 0xff, 400000u);
+    for (i = 0; i < 3; i++) {
+        CHECK(mk_dve(m, &ev[i], key[i], eh[i], 0, false) == 0, "dve");
+        hash_of(&ev[i], hh);
+        CHECK(cmt_pb_evidence_marshal(&ev[i], tmp, 1u << 16, &len) == CMT_OK &&
+              s_put(m, eh[i], hh, tmp, len) == CMT_OK, "pending real item");
+        encs[i] = (uint8_t *)malloc(1u << 16);
+        CHECK(encs[i] && cmt_evr_encode(&ev[i], encs[i], 1u << 16, &b.elen[i]) == CMT_OK,
+              "expected message");
+        b.exp[i] = encs[i];
+    }
+    for (i = 0; i < 6; i++) {
+        memset(hh, 0xA0 + (int)i, sizeof(hh));
+        CHECK(s_put(m, fh[i], hh, filler, 400000u) == CMT_OK, "filler row");
+    }
+    CHECK(m->n_ent == 9, "nine pending rows, 1.2 MB of filler between the items");
+    memset(b.seen, 0, sizeof(b.seen));
+    memset(&cur, 0, sizeof(cur));
+
+    m->nexts = 0;
+    CHECK(cmt_evr_broadcast(&p, 50, heights, 1, bcx_send, &b, &cur) == CMT_OK, "tick 1");
+    CHECK(m->nexts == 4 && cur.have && cur.height == 6,
+          "tick 1 read four rows (a message's worth of bytes) and kept its place");
+    CHECK(b.seen[0] == 1 && b.seen[1] == 0 && b.seen[2] == 0,
+          "tick 1 reached only the first item");
+
+    m->nexts = 0;
+    CHECK(cmt_evr_broadcast(&p, 50, heights, 1, bcx_send, &b, &cur) == CMT_OK &&
+          m->nexts == 4 && cur.have && cur.height == 10, "tick 2");
+    CHECK(b.seen[0] == 1 && b.seen[1] == 1 && b.seen[2] == 0,
+          "tick 2 reached the second item and did not repeat the first");
+
+    m->nexts = 0;
+    CHECK(cmt_evr_broadcast(&p, 50, heights, 1, bcx_send, &b, &cur) == CMT_OK &&
+          m->nexts == 2 && !cur.have, "tick 3 reaches the end of the store");
+    CHECK(b.seen[0] == 1 && b.seen[1] == 1 && b.seen[2] == 1,
+          "every pending item was reached over successive ticks");
+
+    CHECK(cmt_evr_broadcast(&p, 50, heights, 1, bcx_send, &b, &cur) == CMT_OK &&
+          b.seen[0] == 2 && b.seen[1] == 1 && b.seen[2] == 1 && cur.have,
+          "tick 4 starts over from the front");
+    OK();
+    for (i = 0; i < 3; i++) {
+        free(encs[i]);
+    }
+    free(tmp); free(filler);
+    mock_clear_store(m);
+    cmt_evpool_free(&p);
+    return 0;
+}
+
 int main(void)
 {
     static mock_t m;
@@ -1230,6 +1563,9 @@ int main(void)
     if (t_submit(&m) != 0) return 1;
     if (t_limits(&m) != 0) return 1;
     if (t_conn(&m) != 0) return 1;
+    if (t_cheap_admit(&m) != 0) return 1;
+    if (t_dup_variants(&m) != 0) return 1;
+    if (t_broadcast_bounded(&m) != 0) return 1;
     free(m.chain);
     tl_free();
     printf("test_cmt_evpool: %d checks OK\n", g_checks);

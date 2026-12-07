@@ -3193,6 +3193,15 @@ typedef struct {
     uint32_t             rcode;      /* the RECHECK's item code             */
 } cli_case_t;
 
+/* the builder's change seed comes from the caller: a counter (a distinct
+ * seed per build, deterministic across runs) */
+static int cli_ctr_rand(void *ctx, uint8_t *buf, size_t len) {
+    static uint8_t c;
+    (void)ctx;
+    for (size_t i = 0; i < len; i++) buf[i] = (uint8_t)(++c * 31u + 7u);
+    return 0;
+}
+
 static const char *cli_op_name(uint32_t op) {
     return op == DNA_EVM_OP_CALL ? "CALL" :
            op == DNA_EVM_OP_CREATE ? "CREATE" :
@@ -3307,6 +3316,7 @@ static int cli_build_dry(fixture_t *fx, int k, dna_evm_call_t *call,
     req.evm_read_units      = read_units;
     req.coins               = &coin;
     req.n_coins             = 1;
+    req.rand                = cli_ctr_rand;   /* the change output's seed */
     nodus_v2_evm_err_t ee;
     cc->brc = nodus_v2_evm_build(&req, &cc->built, &ee);
     if (cc->brc != NODUS_V2_SPEND_OK) {

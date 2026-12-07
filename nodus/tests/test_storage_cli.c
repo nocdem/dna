@@ -240,11 +240,21 @@ static int consent_make(void) {
     return 0;
 }
 
+/* the builder's change seed comes from the caller: a counter (a distinct
+ * seed per build, deterministic across runs) */
+static int ctr_rand(void *ctx, uint8_t *buf, size_t len) {
+    static uint8_t c;
+    (void)ctx;
+    for (size_t i = 0; i < len; i++) buf[i] = (uint8_t)(++c * 31u + 7u);
+    return 0;
+}
+
 /* a generation-4 request: the OWNER KW signs and pays; REGISTER carries
  * the node key and its consent, EXIT the node's fingerprint */
 static void req_base(nodus_v2_stake_req_t *r, nodus_v2_stake_op_t op) {
     const int reg = op == NODUS_V2_STAKE_OP_STORAGE_REGISTER;
     memset(r, 0, sizeof(*r));
+    r->rand = ctr_rand;
     r->rs = &g_rs;
     r->op = op;
     r->chain32 = g_chain32;

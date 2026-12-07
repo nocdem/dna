@@ -5,7 +5,7 @@
  *
  * Moved out of nodus/tools/nodus-cli.c cmd_v2_stake (`v2-envelope stake |
  * delegate`): the fee rule, the coin filter, the ascending-nullifier
- * selection, both call layouts, the deterministic change seed, the two leg
+ * selection, both call layouts, the change seed (now drawn fresh), the two leg
  * headers and the two-pass signature are the CLI's, unchanged. What changed
  * is the surface: no printing (a refusal is a code plus the numbers in
  * nodus_v2_stake_err_t, the CLI prints), no network, the ruleset identity
@@ -655,7 +655,7 @@ int nodus_v2_stake_build(const nodus_v2_stake_req_t *req,
     err_reset(err);
     if (!out) return NODUS_V2_SPEND_ERR_ARG;
     memset(out, 0, sizeof(*out));
-    if (!req || !req->rs || !req->chain32 ||
+    if (!req || !req->rs || !req->chain32 || !req->rand ||
         req->n_coins < 0 || (req->n_coins > 0 && !req->coins))
         return NODUS_V2_SPEND_ERR_ARG;
     /* HF-6 kind-3 owner: the descriptor replaces the signing key */
@@ -997,17 +997,17 @@ int nodus_v2_stake_build(const nodus_v2_stake_req_t *req,
     uint8_t change_id[64];
     memset(change_id, 0, sizeof(change_id));
     if (out_count) {
-        /* deterministic change seed = SHA3-512(input nullifiers)[0..31] —
-         * unique per input set, so the derived output id never collides */
-        uint8_t seed_full[64];
-        if (qgp_sha3_512((const uint8_t *)nulls, (size_t)n_in * 64,
-                         seed_full) != 0) {
-            rc = NODUS_V2_SPEND_ERR_HASH;
+        /* a FRESH change seed: an input-derived seed is computable by anyone,
+         * who could then create the output id first and make this envelope
+         * fail on every retry (the spend builder draws the same way) */
+        uint8_t change_seed[32];
+        if (req->rand(req->rand_ctx, change_seed, sizeof(change_seed)) != 0) {
+            rc = NODUS_V2_SPEND_ERR_RANDOM;
             goto done;
         }
         nodus_v2_xfer_out_put(fcall + off, signer_fp, change, NULL /* native */,
-                              seed_full);
-        if (nodus_v2_out_id(fcall + off, seed_full,
+                              change_seed);
+        if (nodus_v2_out_id(fcall + off, change_seed,
                             nodus_v2_out_id_chain(
                                 req->rs->core_ruleset_version, req->chain32),
                             change_id) != NODUS_V2_SPEND_OK) {

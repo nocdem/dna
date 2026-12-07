@@ -529,6 +529,7 @@ static int test_stake_vault_v2(void) {
     r.msig_signers = 2;
     r.coins = coins;
     r.n_coins = 2;
+    r.rand = ctr_rand;                  /* the change output's fresh seed */
     CHECK(nodus_v2_stake_build(&r, &b, &e) == NODUS_V2_SPEND_OK, "Z3 build");
     CHECK(b.n_in == 1 && b.dec.in_nul[0][0] == 0x20,
           "Z3: the leading sub-fee vault coin is left out of the funding");

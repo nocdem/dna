@@ -134,6 +134,7 @@ struct nodus_witness_p2p {
     cmt_p2p_ch_desc_t           sf_desc[1];      /* 0x73 segment fetch */
     cmt_p2p_ch_desc_t           ev_desc[1];      /* 0x38 evidence (HF-10) */
     int64_t                     evr_last_ns;     /* last broadcast pass (monotonic; 0 = none) */
+    cmt_evr_cursor_t            evr_cursor;      /* where the next pass resumes in the pending store */
 
     /* the bonded set (K2 / N5), sorted by ID (whether our own ID is in
      * it: host.self_bonded) */
@@ -1685,7 +1686,9 @@ static bool ev_send(void *ctx, size_t idx, const uint8_t *msg, size_t len)
 
 /* The reference's broadcastEvidenceRoutine restarts from the front every
  * broadcastEvidenceIntervalS = 10 s (reactor.go:22-25); one pass per
- * interval, on the host's monotonic clock. The peer height is the
+ * interval, on the host's monotonic clock. A pass reads at most
+ * CMT_EVR_MAX_MSG_BYTES of stored evidence and resumes from evr_cursor on
+ * the next one (bounded work on the witness loop). The peer height is the
  * consensus reactor's PeerState height. */
 #define NODUS_P2P_EVR_INTERVAL_NS 10000000000LL
 
@@ -1712,7 +1715,7 @@ static void evr_tick(nodus_witness_p2p_t *p)
                 cmt_ps_get_height(&s->ps) : -1;
     }
     (void)cmt_evr_broadcast(&b->pool, b->max_age_blocks, hs,
-                            CMT_CONR_MAX_PEERS, ev_send, p);
+                            CMT_CONR_MAX_PEERS, ev_send, p, &p->evr_cursor);
 }
 
 /* ── the lane's host rows (cmt_conr_host_t, cmt_memr_host_t) ────────── */

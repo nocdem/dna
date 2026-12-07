@@ -24,6 +24,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 #include "cmt_evpool.h"
 
@@ -72,21 +73,40 @@ int cmt_evr_receive(cmt_evpool_t *pool, const uint8_t *msg, size_t len,
 typedef bool (*cmt_evr_send_fn)(void *ctx, size_t peer_idx,
                                 const uint8_t *msg, size_t len);
 
+/** Where the next broadcast pass resumes in the pending store (the last
+ *  item of the previous pass). Zeroed = start from the front. The caller
+ *  keeps one per broadcast routine; the pool does not. */
+typedef struct {
+    bool    have;
+    int64_t height;
+    uint8_t hash[CMT_TMHASH_SIZE];
+} cmt_evr_cursor_t;
+
 /**
  * One broadcast pass (`broadcastEvidenceRoutine`, :115-165, in the
  * event-loop form: the caller runs it every `broadcastEvidenceIntervalS`
- * = 10 s, which is the reference's "start again from the beginning" tick).
+ * = 10 s).
  * INERT below the activation generation: the pool's `active` row false
  * sends nothing. Every pending item is offered to every peer whose height
  * puts it inside `cmt_evr_send_rule`; `peer_heights[i]` < 0 marks a slot
  * without a connected peer. A peer whose state is unknown (height 0) is
  * never sent to (the rule waits).
+ *
+ * BOUNDED WORK PER PASS. The pass resumes after `cursor` and stops once the
+ * stored bytes it has read reach CMT_EVR_MAX_MSG_BYTES (at least one item
+ * is always taken, so a pass always advances), saving its position in
+ * `cursor`; when the store ends the cursor is cleared and the next pass
+ * starts from the front, which is the reference's restart. A small pool
+ * therefore finishes in one pass exactly as before, while a large one is
+ * covered over successive passes, so the consensus loop never walks the whole
+ * table in one tick. Node-local gossip scheduling only: it decides no block.
  * @return CMT_OK; CMT_FAULT on NULL or allocation failure. A store read
- *         failure ends the pass quietly (node-local).
+ *         failure ends the pass quietly (node-local) and clears `cursor`.
  */
 int cmt_evr_broadcast(cmt_evpool_t *pool, int64_t max_age_blocks,
                       const int64_t *peer_heights, size_t n_peers,
-                      cmt_evr_send_fn send, void *send_ctx);
+                      cmt_evr_send_fn send, void *send_ctx,
+                      cmt_evr_cursor_t *cursor);
 
 #ifdef __cplusplus
 }

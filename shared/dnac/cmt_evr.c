@@ -121,21 +121,28 @@ int cmt_evr_receive(cmt_evpool_t *pool, const uint8_t *msg, size_t len,
 /* reactor.go:115-165 broadcastEvidenceRoutine + :172-215 prepareEvidenceMessage */
 int cmt_evr_broadcast(cmt_evpool_t *pool, int64_t max_age_blocks,
                       const int64_t *peer_heights, size_t n_peers,
-                      cmt_evr_send_fn send, void *send_ctx)
+                      cmt_evr_send_fn send, void *send_ctx,
+                      cmt_evr_cursor_t *cursor)
 {
-    bool     active = false, have_cursor = false;
-    int64_t  ch = 0;
+    bool     active = false, have_cursor;
+    int64_t  ch;
     uint8_t  chash[CMT_TMHASH_SIZE];
     size_t   cap = (size_t)CMT_EVR_MAX_MSG_BYTES;
+    size_t   work = 0;                  /* stored bytes read in this pass */
     uint8_t *buf, *msg;
     uint8_t *abuf;
     int      rc = CMT_OK;
 
-    if (pool == NULL || send == NULL || (peer_heights == NULL && n_peers != 0u)) {
+    if (pool == NULL || send == NULL || cursor == NULL ||
+        (peer_heights == NULL && n_peers != 0u)) {
         return CMT_FAULT;
     }
+    have_cursor = cursor->have;
+    ch = cursor->height;
+    memcpy(chash, cursor->hash, CMT_TMHASH_SIZE);
     if (pool->env.active == NULL ||
         pool->env.active(pool->env.ctx, &active) != CMT_OK || !active) {
+        memset(cursor, 0, sizeof(*cursor));
         return CMT_OK;                       /* inert: nothing is sent */
     }
     buf  = (uint8_t *)malloc(cap);
@@ -154,6 +161,14 @@ int cmt_evr_broadcast(cmt_evpool_t *pool, int64_t max_age_blocks,
         cmt_pb_arena_t    ar;
         int               r;
 
+        if (work >= cap) {
+            /* this pass has read a full message's worth of stored bytes:
+             * stop here and resume after the last item on the next pass */
+            cursor->have   = have_cursor;
+            cursor->height = ch;
+            memcpy(cursor->hash, chash, CMT_TMHASH_SIZE);
+            goto out;
+        }
         r = pool->store.next(pool->store.ctx, have_cursor, ch, chash, &he, hash,
                              buf, cap, &len, &found);
         if ((r != CMT_OK && r != CMT_REJECT) || !found) {
@@ -163,8 +178,10 @@ int cmt_evr_broadcast(cmt_evpool_t *pool, int64_t max_age_blocks,
         ch = he;
         memcpy(chash, hash, CMT_TMHASH_SIZE);
         if (r == CMT_REJECT) {
-            continue;                        /* longer than any message */
+            work += cap;                     /* longer than any message */
+            continue;
         }
+        work += len;
         ar.buf = abuf; ar.cap = cap; ar.used = 0;
         if (cmt_pb_evidence_unmarshal(buf, len, &item, &ar) != CMT_OK ||
             cmt_evr_encode(&item, msg, cap + 64u, &mlen) != CMT_OK) {
@@ -179,6 +196,8 @@ int cmt_evr_broadcast(cmt_evpool_t *pool, int64_t max_age_blocks,
             (void)send(send_ctx, i, msg, mlen);
         }
     }
+    memset(cursor, 0, sizeof(*cursor));      /* end of the store: from the front */
+out:
     free(buf); free(msg); free(abuf);
     return rc;
 }

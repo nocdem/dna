@@ -37,7 +37,9 @@
  *            taken until they cover lock + fee; SYSTEM call = pk ‖
  *            commission ‖ bond ‖ dest (STAKE) or pk ‖ validator ‖ amount
  *            (DELEGATE); SYSFUND call = in_count ‖ nullifiers ‖ out_count ‖
- *            one change record seeded SHA3-512(nullifiers)[0..31];
+ *            one change record whose seed is the 32 bytes the request's
+ *            `rand` returned (the pre-move SHA3-512(nullifiers) seed was
+ *            computable by anyone and is gone — C-2 of the HF-10 review);
  *        (b) the leg headers (8 / 16384 and 40 / 16384 effects, kind-1, one
  *            signer), units (400 000), fee (the floor at gas price 0) and
  *            expiry (tip + NODUS_CMT_APP_MAX_EXPIRY_AHEAD − 10) equal the
@@ -392,11 +394,28 @@ static int coins_of(const kb_chain_t *c, nodus_v2_stake_coin_t *coins) {
     return KB_N_COINS;
 }
 
+/* The builder's change seed comes from the caller. Here the "random" source
+ * is deterministic per REQUEST: rand_ctx carries a salt that base_req takes
+ * from a counter, and the 32 bytes are a function of that salt alone. So two
+ * builds of ONE request draw the same seed (the K3(c) twin compares them),
+ * while two different requests draw different seeds (their change output ids
+ * must not collide inside one seeded chain). */
+static uintptr_t g_kb_salt;
+
+static int kb_rand(void *ctx, uint8_t *buf, size_t len) {
+    const uint32_t salt = (uint32_t)(uintptr_t)ctx;
+    for (size_t i = 0; i < len; i++)
+        buf[i] = (uint8_t)(salt * 37u + (uint32_t)i * 11u + 5u);
+    return 0;
+}
+
 static void base_req(nodus_v2_stake_req_t *r,
                      const nodus_v2_stake_ruleset_t *rs, const kb_chain_t *c,
                      nodus_v2_stake_op_t op, uint64_t amount,
                      const nodus_v2_stake_coin_t *coins, int n_coins) {
     memset(r, 0, sizeof(*r));
+    r->rand           = kb_rand;
+    r->rand_ctx       = (void *)(++g_kb_salt);
     r->rs             = rs;
     r->op             = op;
     r->chain32        = c->chain32;
@@ -449,16 +468,18 @@ static int restate_select(const nodus_v2_stake_coin_t *coins, int n,
     return 0;
 }
 
-/* the SYSFUND call the pre-move CLI wrote for this selection */
-static size_t restate_fund_call(const kb_sel_t *s, uint8_t *out) {
+/* the SYSFUND call the pre-move CLI wrote for this selection, with the
+ * change seed the caller's random source gives (the pre-move seed,
+ * SHA3-512 of the nullifiers, was computable by anyone and is gone) */
+static size_t restate_fund_call(const kb_sel_t *s, const uint8_t seed32[32],
+                                uint8_t *out) {
     size_t off = 0;
     out[off++] = (uint8_t)s->n_in;
     for (int i = 0; i < s->n_in; i++) { memcpy(out + off, s->nulls[i], 64); off += 64; }
     out[off++] = s->change > 0 ? 1 : 0;
     if (s->change > 0) {
-        uint8_t seed_full[64];
-        if (qgp_sha3_512((const uint8_t *)s->nulls, (size_t)s->n_in * 64,
-                         seed_full) != 0) return 0;
+        uint8_t seed_full[64] = {0};
+        memcpy(seed_full, seed32, 32);
         memcpy(out + off, g_fp, 128);
         for (int i = 0; i < 8; i++)
             out[off + 128 + i] = (uint8_t)(s->change >> (56 - 8 * i));
@@ -565,7 +586,9 @@ static int check_layout(const nodus_v2_stake_built_t *b,
     CHECK(v->leg[0].call_len == sl &&
           memcmp(v->buf + v->call_off[0], want_s, sl) == 0,
           "SYSTEM call = the restated nodus-cli layout");
-    size_t fl = restate_fund_call(&s, want_f);
+    uint8_t seed32[32];
+    CHECK(kb_rand(r->rand_ctx, seed32, sizeof(seed32)) == 0, "request seed");
+    size_t fl = restate_fund_call(&s, seed32, want_f);
     CHECK(fl != 0 && v->leg[1].call_len == fl &&
           memcmp(v->buf + v->call_off[1], want_f, fl) == 0,
           "SYSFUND call = the restated nodus-cli layout");
@@ -624,8 +647,10 @@ static int t_pins_equal_table(kb_chain_t *c) {
              coins, n);
     CHECK(nodus_v2_stake_build(&r, &bp, &e) == NODUS_V2_SPEND_OK,
           "pins-ruleset build");
+    void *same_salt = r.rand_ctx;     /* the SAME request: the same change seed */
     base_req(&r, &tab, c, NODUS_V2_STAKE_OP_DELEGATE, DNAC_MIN_DELEGATION,
              coins, n);
+    r.rand_ctx = same_salt;
     CHECK(nodus_v2_stake_build(&r, &bt, &e) == NODUS_V2_SPEND_OK,
           "table-ruleset build");
     CHECK(memcmp(bp.intent_id, bt.intent_id, 64) == 0,

@@ -19,8 +19,8 @@
  * wasm.c nsw_evm_core / nsw_evm_min_units), moved out so nodus-cli `evm`
  * and the wallet build byte-identical envelopes from identical inputs (the
  * hedged ML-DSA signature excepted — nodus_v2_spend.h). Pure: no socket,
- * no clock, no database, no RNG (the change seed is derived from the input
- * nullifiers). The call bytes are shared/dnac/evm_call_wire.c — the codec
+ * no clock, no database, no RNG of its own (the change seed comes from the
+ * caller's `rand`). The call bytes are shared/dnac/evm_call_wire.c — the codec
  * the node itself decodes with.
  *
  * THE CHAIN IS THE SPECIFICATION:
@@ -165,6 +165,16 @@ typedef struct {
     const nodus_v2_coin_t *coins;     /* candidate NATIVE coins, any order;
                                        * `kind` / `used` ignored           */
     int            n_coins;
+    nodus_v2_rand_fn rand;            /* the change output's seed (REQUIRED):
+                                       * drawn fresh, never derived from the
+                                       * inputs — an output id is a function
+                                       * of the recipient and the seed alone,
+                                       * so a computable seed lets a third
+                                       * party pre-create it and fail every
+                                       * retry. NULL: NODUS_V2_SPEND_ERR_ARG;
+                                       * a failing callback:
+                                       * NODUS_V2_SPEND_ERR_RANDOM         */
+    void          *rand_ctx;
 } nodus_v2_evm_req_t;
 
 typedef struct {
@@ -176,7 +186,8 @@ typedef struct {
     uint64_t       fee, change, units, sum_in, min_units;
     int            n_in;
     uint8_t        in_nul[DNA_EVMFUND_MAX_IN][64];
-    uint8_t        change_id[64];     /* SHA3-512(owner ‖ seed) when change */
+    uint8_t        change_id[64];     /* the change output's id (its seed is
+                                       * fresh from `req->rand`) when change */
     dna_evm_call_t dec;               /* the EVM call decoded back from
                                        * `env` (pointers into env)         */
 } nodus_v2_evm_built_t;
@@ -195,7 +206,7 @@ typedef struct {
  * Funding: candidate coins ascending by nullifier until they cover
  * lock + fee (lock = amount_raw for DEPOSIT, else 0), at most 15; change
  * (sum − lock − fee) is ONE native output to the signer when > 0, its seed
- * SHA3-512(input nullifiers)[0..32]. units / fee: a fixed point over the
+ * 32 fresh bytes from `req->rand` (never derived from the inputs). units / fee: a fixed point over the
  * funding shape (at most NODUS_V2_EVM_MAX_PASSES): units = the minimum of
  * the shape (+ evm_read_units) or the fixed `units`; fee = max(floor,
  * units × gas_price), floor = max(DNAC_MIN_FEE_RAW, NODUS_W_BASE_TX_FEE)

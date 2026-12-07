@@ -16,6 +16,7 @@
 #include "dnac/cmt_evpool.h"
 
 #include "dnac/cmt_block.h"
+#include "dnac/cmt_evr.h"
 #include "dnac/cmt_light_detector.h"
 #include "dnac/cmt_light_verifier.h"
 #include "dnac/cmt_validation.h"
@@ -27,6 +28,9 @@
 #define MODE_FULL      0   /* every check                                    */
 #define MODE_SKIP_SIGS 1   /* a pending duplicate vote: no signature re-check */
 #define MODE_PREDICATE 2   /* rows 1-4 and expiry only (the proposer filter)  */
+#define MODE_CHEAP     3   /* rows 1-4, expiry and the stored-header time check
+                              only: every rejection that needs no signature
+                              (intake, before the node-wide token)           */
 
 /* ══ lifecycle ════════════════════════════════════════════════════════ */
 
@@ -261,7 +265,7 @@ static int byzantine_list(const cmt_lca_evidence_t *l,
 }
 
 static int verify_lca(cmt_evpool_t *p, const cmt_lca_evidence_t *l,
-                      int64_t he, int64_t hc, bool *invalid_out)
+                      int64_t he, int64_t hc, int mode)
 {
     cmt_light_block_buf_t *common = NULL, *trusted = NULL;
     cmt_validator_t       *byz = NULL;
@@ -275,7 +279,6 @@ static int verify_lca(cmt_evpool_t *p, const cmt_lca_evidence_t *l,
     int                     verdict = CMT_EVV_OK;
     int                     rc, out = CMT_EVV_FAULT;
 
-    (void)invalid_out;
     common = cmt_light_block_buf_new();
     byz    = (cmt_validator_t *)calloc(CMT_VALSET_MAX, sizeof(*byz));
     if (common == NULL || byz == NULL) {
@@ -306,6 +309,10 @@ static int verify_lca(cmt_evpool_t *p, const cmt_lca_evidence_t *l,
     /* verify.go:27-35 — the evidence time must equal the stored header's */
     if (!time_equal(l->timestamp, common->header.time)) {
         out = CMT_EVV_REJECT;
+        goto done;
+    }
+    if (mode == MODE_CHEAP) {
+        out = CMT_EVV_OK;               /* every cheap check passed */
         goto done;
     }
     /* VerifyLightClientAttack (:111-160) */
@@ -460,7 +467,7 @@ static int judge(cmt_evpool_t *p, int64_t b, const cmt_pb_evidence_t *ev,
         if (rc != CMT_OK) {
             return rc == CMT_FAULT ? CMT_FAULT : CMT_OK;
         }
-        *verdict = verify_lca(p, &l, he, hc, NULL);
+        *verdict = verify_lca(p, &l, he, hc, mode);
         cmt_lca_release(&l);
         return CMT_OK;
     }
@@ -477,6 +484,11 @@ static int judge(cmt_evpool_t *p, int64_t b, const cmt_pb_evidence_t *ev,
     }
     if (!time_equal(ev->duplicate_vote_evidence.timestamp, buf->header.time)) {
         *verdict = CMT_EVV_REJECT;                  /* verify.go:27-35 */
+        cmt_light_block_buf_free(buf);
+        return CMT_OK;
+    }
+    if (mode == MODE_CHEAP) {
+        *verdict = CMT_EVV_OK;                      /* cheap checks passed */
         cmt_light_block_buf_free(buf);
         return CMT_OK;
     }
@@ -545,6 +557,118 @@ static int pending_put(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
     }
     free(buf);
     free(cb);
+    return rc;
+}
+
+/* ── node-local semantic duplicate suppression (intake only) ───────────
+ * `Vote.validator_index` is not in the signed vote bytes but is in the
+ * evidence hash, so one real double sign has unboundedly many valid
+ * duplicate-vote items that differ only in that index. At intake an item
+ * whose validator, height, round, vote type and UNORDERED pair of block ids
+ * match a pending item is answered "already known" and not stored. This
+ * decides no block: block validation (`cmt_evpool_check_evidence`) never
+ * calls it, and the evidence hash is unchanged. */
+
+static bool pb_block_id_eq(const cmt_pb_block_id_t *a, const cmt_pb_block_id_t *b)
+{
+    return a->hash_len == b->hash_len &&
+           memcmp(a->hash, b->hash, a->hash_len) == 0 &&
+           a->part_set_header.total == b->part_set_header.total &&
+           a->part_set_header.hash_len == b->part_set_header.hash_len &&
+           memcmp(a->part_set_header.hash, b->part_set_header.hash,
+                  a->part_set_header.hash_len) == 0;
+}
+
+/* the two votes of one item name one validator, height, round and type */
+static bool dve_votes_agree(const cmt_pb_duplicate_vote_evidence_t *d)
+{
+    return d->vote_a.validator_address_len == d->vote_b.validator_address_len &&
+           memcmp(d->vote_a.validator_address, d->vote_b.validator_address,
+                  d->vote_a.validator_address_len) == 0 &&
+           d->vote_a.height == d->vote_b.height &&
+           d->vote_a.round == d->vote_b.round &&
+           d->vote_a.type == d->vote_b.type;
+}
+
+static bool dve_same_pair(const cmt_pb_duplicate_vote_evidence_t *x,
+                          const cmt_pb_duplicate_vote_evidence_t *y)
+{
+    if (x->vote_a.validator_address_len != y->vote_a.validator_address_len ||
+        memcmp(x->vote_a.validator_address, y->vote_a.validator_address,
+               x->vote_a.validator_address_len) != 0 ||
+        x->vote_a.height != y->vote_a.height ||
+        x->vote_a.round != y->vote_a.round ||
+        x->vote_a.type != y->vote_a.type) {
+        return false;
+    }
+    return (pb_block_id_eq(&x->vote_a.block_id, &y->vote_a.block_id) &&
+            pb_block_id_eq(&x->vote_b.block_id, &y->vote_b.block_id)) ||
+           (pb_block_id_eq(&x->vote_a.block_id, &y->vote_b.block_id) &&
+            pb_block_id_eq(&x->vote_b.block_id, &y->vote_a.block_id));
+}
+
+/* Is a duplicate-vote item with the same semantic pair already pending at
+ * `he`? The scan reads only the items at that height. A read failure leaves
+ * `*dup` false (the item is then judged in full). */
+static int pending_semantic_dup(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
+                                int64_t he, bool *dup)
+{
+    const size_t cap = (size_t)CMT_EVR_MAX_MSG_BYTES;
+    uint8_t     *buf, *abuf;
+    int64_t      ch = he - 1;
+    uint8_t      chash[CMT_TMHASH_SIZE];
+    int          rc = CMT_OK;
+
+    *dup = false;
+    if (!ev->has_duplicate_vote_evidence || ev->has_light_client_attack_evidence ||
+        !ev->duplicate_vote_evidence.has_vote_a ||
+        !ev->duplicate_vote_evidence.has_vote_b ||
+        !dve_votes_agree(&ev->duplicate_vote_evidence)) {
+        return CMT_OK;
+    }
+    buf  = (uint8_t *)malloc(cap);
+    abuf = (uint8_t *)malloc(cap);
+    if (buf == NULL || abuf == NULL) {
+        free(buf);
+        free(abuf);
+        return CMT_FAULT;
+    }
+    memset(chash, 0xff, sizeof(chash));   /* after every hash of height he-1 */
+    for (;;) {
+        int64_t           h;
+        uint8_t           hash[CMT_TMHASH_SIZE];
+        size_t            len = 0;
+        bool              found = false;
+        cmt_pb_evidence_t item;
+        cmt_pb_arena_t    ar;
+        int               r;
+
+        r = p->store.next(p->store.ctx, true, ch, chash, &h, hash, buf, cap,
+                          &len, &found);
+        if ((r != CMT_OK && r != CMT_REJECT) || !found || h != he) {
+            rc = (r != CMT_OK && r != CMT_REJECT) ? CMT_FAULT : CMT_OK;
+            break;
+        }
+        ch = h;
+        memcpy(chash, hash, CMT_TMHASH_SIZE);
+        if (r == CMT_REJECT) {
+            continue;
+        }
+        ar.buf = abuf; ar.cap = cap; ar.used = 0;
+        if (cmt_pb_evidence_unmarshal(buf, len, &item, &ar) != CMT_OK ||
+            !item.has_duplicate_vote_evidence ||
+            !item.duplicate_vote_evidence.has_vote_a ||
+            !item.duplicate_vote_evidence.has_vote_b) {
+            continue;
+        }
+        if (dve_same_pair(&ev->duplicate_vote_evidence,
+                          &item.duplicate_vote_evidence)) {
+            *dup = true;
+            break;
+        }
+    }
+    free(buf);
+    free(abuf);
     return rc;
 }
 
@@ -635,8 +759,9 @@ int cmt_evpool_precheck(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
                         int *state)
 {
     uint8_t hash[CMT_TMHASH_SIZE];
-    bool    active, known = false;
-    int64_t he;
+    bool    active, known = false, dup = false;
+    int64_t he, tip;
+    int     verdict, rc;
 
     if (p == NULL || ev == NULL || state == NULL) {
         return CMT_FAULT;
@@ -657,6 +782,28 @@ int cmt_evpool_precheck(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
     known = false;
     if (p->env.committed_has(p->env.ctx, hash, &known) == CMT_OK && known) {
         *state = CMT_EVPOOL_PRE_KNOWN;
+        return CMT_OK;
+    }
+    if (pending_semantic_dup(p, ev, he, &dup) == CMT_OK && dup) {
+        *state = CMT_EVPOOL_PRE_KNOWN;     /* a variant of a pending pair */
+        return CMT_OK;
+    }
+    /* every rejection that needs no signature (rows 1-4, expiry, the stored
+     * header's time) is answered here, so a body refused cheaply never
+     * reaches the node-wide verification token. The verdict classes and
+     * their order are those of `cmt_evpool_add_evidence`. */
+    if (p->env.tip_height(p->env.ctx, &tip) != CMT_OK) {
+        *state = CMT_EVPOOL_PRE_DEFER;     /* local read failure: nobody blamed */
+        return CMT_OK;
+    }
+    rc = judge(p, tip + 1, ev, MODE_CHEAP, &verdict);
+    if (rc != CMT_OK) {
+        return rc;
+    }
+    if (verdict == CMT_EVV_REJECT) {
+        *state = CMT_EVPOOL_PRE_INVALID;
+    } else if (verdict == CMT_EVV_NOTYET || verdict == CMT_EVV_FAULT) {
+        *state = CMT_EVPOOL_PRE_DEFER;
     }
     return CMT_OK;
 }
@@ -667,7 +814,7 @@ int cmt_evpool_add_evidence(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
                             int *result)
 {
     uint8_t hash[CMT_TMHASH_SIZE];
-    bool    active, pending = false, committed = false;
+    bool    active, pending = false, committed = false, dup = false;
     int64_t he, tip;
     int     verdict, rc;
 
@@ -700,6 +847,10 @@ int cmt_evpool_add_evidence(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
     }
     if (committed) {
         *result = CMT_EVPOOL_ADD_OK;                    /* :118-122 */
+        return CMT_OK;
+    }
+    if (pending_semantic_dup(p, ev, he, &dup) == CMT_OK && dup) {
+        *result = CMT_EVPOOL_ADD_OK;   /* a variant of a pending pair: known */
         return CMT_OK;
     }
     if (p->env.tip_height(p->env.ctx, &tip) != CMT_OK) {

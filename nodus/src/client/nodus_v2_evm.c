@@ -374,7 +374,7 @@ int nodus_v2_evm_build(const nodus_v2_evm_req_t *req,
     if (!out) return NODUS_V2_SPEND_ERR_ARG;
     memset(out, 0, sizeof(*out));
     if (!req || !req->rs || !req->rs->meter_policy || !req->evm_ruleset_hash ||
-        !req->chain32 || !req->pk || !req->sk ||
+        !req->chain32 || !req->pk || !req->sk || !req->rand ||
         (req->n_coins > 0 && !req->coins) || req->n_coins < 0)
         return NODUS_V2_SPEND_ERR_ARG;
 
@@ -558,17 +558,17 @@ int nodus_v2_evm_build(const nodus_v2_evm_req_t *req,
         memcpy(out->in_nul[i], coins[in_first + i].nul, 64);
     uint8_t outrec[DNA_EVMFUND_OUT_LEN];
     if (n_out) {
-        /* deterministic change seed = SHA3-512(input nullifiers)[0..32]
-         * (nodus_v2_stake.c, the same rule) */
-        uint8_t seed_full[64];
-        if (qgp_sha3_512((const uint8_t *)out->in_nul, (size_t)n_in * 64,
-                         seed_full) != 0) {
-            rc = NODUS_V2_SPEND_ERR_HASH;
+        /* a FRESH change seed (nodus_v2_stake.c, the same rule): an
+         * input-derived seed is computable by anyone, who could create the
+         * output id first and make this envelope fail on every retry */
+        uint8_t change_seed[32];
+        if (req->rand(req->rand_ctx, change_seed, sizeof(change_seed)) != 0) {
+            rc = NODUS_V2_SPEND_ERR_RANDOM;
             goto done;
         }
-        nodus_v2_xfer_out_put(outrec, own_hex, change, NULL, seed_full);
+        nodus_v2_xfer_out_put(outrec, own_hex, change, NULL, change_seed);
         /* Z-22: from generation 7 the id mixes the chain id in */
-        if (nodus_v2_out_id(outrec, seed_full,
+        if (nodus_v2_out_id(outrec, change_seed,
                             nodus_v2_out_id_chain(core_v, req->chain32),
                             out->change_id) != NODUS_V2_SPEND_OK) {
             rc = NODUS_V2_SPEND_ERR_HASH;

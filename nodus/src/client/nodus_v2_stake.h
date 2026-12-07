@@ -17,12 +17,17 @@
  * (`v2-envelope unstake`). Pure functions over caller-supplied
  * inputs — the listed coins, the committed tip, the gas price, the chain
  * id, the ruleset identity and the signing key. It opens no socket, reads
- * no clock, touches no database and draws NO randomness: the only output
- * record it writes (the funding change) is seeded deterministically,
- * seed = SHA3-512(the selected nullifiers, ascending)[0..31], exactly as
- * cmd_v2_stake did. qgp_dsa87_sign is HEDGED (see nodus_v2_spend.h), so two
- * builds from identical inputs differ in their signature bytes and wire_id
- * only; intent_id and every byte outside the two auth blobs are identical.
+ * no clock and touches no database. It draws randomness ONLY through the
+ * caller's `rand` callback (`nodus_v2_stake_req_t.rand`): the only output
+ * record it writes (the funding change) has a fresh 32-byte seed from it,
+ * never one derived from the inputs, because an output id depends on the
+ * recipient and the seed alone and a computable seed lets a third party
+ * create that id first (the envelope would then fail on every retry).
+ * qgp_dsa87_sign is HEDGED (see nodus_v2_spend.h), so two builds from
+ * identical inputs differ in their signature bytes and wire_id (and, when
+ * there is change, in the change seed and so its output id); intent_id
+ * differs with the seed too. A caller that needs reproducible bytes injects
+ * a deterministic `rand`.
  *
  * THE CHAIN IS THE SPECIFICATION (nodus/src/witness/nodus_witness_rt_native.c):
  *   leg0 SYSTEM record leg (rtn_sys_stake_shape — leg 0 of exactly two):
@@ -345,6 +350,15 @@ typedef struct {
     uint32_t       msig_signers;     /* K, M <= K <= N: the FINAL signer
                                       * count (auth_len is signed, so K is
                                       * fixed here)                         */
+    /* ── the change output's seed (REQUIRED) ────────────────────────────
+     * A fresh 32-byte seed is drawn from `rand` for the change output. It
+     * is NEVER derived from the inputs: an output id is a function of the
+     * recipient and the seed alone, so a seed anyone can compute lets a
+     * third party create that id first and make the envelope fail on every
+     * retry. NULL `rand` is refused (NODUS_V2_SPEND_ERR_ARG); a failing
+     * callback gives NODUS_V2_SPEND_ERR_RANDOM. */
+    nodus_v2_rand_fn rand;
+    void            *rand_ctx;
 } nodus_v2_stake_req_t;
 
 /** Fill `out` with the SYSTEM and CORE tuples of the generated

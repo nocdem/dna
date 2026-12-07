@@ -689,9 +689,29 @@ static int core_exec_ev(const nodus_domain_runtime_t *rt,
     return rc;
 }
 
+/* The builder's change seed comes from the caller. Deterministic per REQUEST:
+ * rand_ctx carries a salt that set_rand takes from a counter and the 32
+ * bytes are a function of the salt alone, so two builds of ONE request
+ * (this file builds the same request at two generations and compares the
+ * bytes) draw the same seed, and two requests draw different seeds. */
+static uintptr_t g_rand_salt;
+
+static int fixed_rand(void *ctx, uint8_t *buf, size_t len) {
+    const uint32_t salt = (uint32_t)(uintptr_t)ctx;
+    for (size_t i = 0; i < len; i++)
+        buf[i] = (uint8_t)(salt * 37u + (uint32_t)i * 11u + 5u);
+    return 0;
+}
+
+static void set_rand(nodus_v2_stake_req_t *r) {
+    r->rand = fixed_rand;
+    r->rand_ctx = (void *)(++g_rand_salt);
+}
+
 static void req_gen4(nodus_v2_stake_req_t *r, nodus_v2_stake_op_t op,
                      const nodus_v2_consent_t *c) {
     memset(r, 0, sizeof(*r));
+    set_rand(r);
     r->rs = &g_rs4;
     r->op = op;
     r->chain32 = g_chain32;
@@ -908,6 +928,7 @@ static int t_generation(void) {
     /* the legacy STAKE at generation 0 and at GEN_EVM: one byte stream */
     nodus_v2_stake_req_t r;
     memset(&r, 0, sizeof(r));
+    set_rand(&r);
     r.rs = &g_rs3;
     r.op = NODUS_V2_STAKE_OP_STAKE;
     r.chain32 = g_chain32;
@@ -1021,6 +1042,7 @@ static int t_generation(void) {
     for (int i = 0; i < 3; i++) {
         const int unst = legacy_ops[i] == NODUS_V2_STAKE_OP_UNSTAKE;
         memset(&r, 0, sizeof(r));
+        set_rand(&r);
         r.rs = &g_rs3;
         r.op = legacy_ops[i];
         r.chain32 = g_chain32;
@@ -1082,6 +1104,7 @@ static int t_generation(void) {
 static void req_role(nodus_v2_stake_req_t *r, nodus_v2_stake_op_t op, int k,
                      uint64_t amount, uint32_t bps) {
     memset(r, 0, sizeof(*r));
+    set_rand(r);
     r->rs = &g_rs4;
     r->op = op;
     r->chain32 = g_chain32;

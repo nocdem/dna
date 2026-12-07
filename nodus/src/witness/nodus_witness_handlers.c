@@ -6314,11 +6314,17 @@ int nodus_witness_evidence_submit(nodus_evidence_limiter_t *conn_lim,
     if (rc == CMT_FAULT) {
         result = CMT_EVPOOL_ADD_DEFER;
     } else {
-        /* the cheap pool checks: an inert node or an item already pending /
-         * committed is answered without spending the node-wide token */
+        /* the cheap pool checks: an inert node, an item already pending /
+         * committed, and every refusal or "not yet" that needs no signature
+         * (expiry, heights, the stored header's time) are answered without
+         * spending the node-wide token */
         int pre = CMT_EVPOOL_PRE_FRESH;
 
         if (cmt_evpool_precheck(pool, &item, &pre) != CMT_OK) {
+            result = CMT_EVPOOL_ADD_DEFER;
+        } else if (pre == CMT_EVPOOL_PRE_INVALID) {
+            result = CMT_EVPOOL_ADD_INVALID;
+        } else if (pre == CMT_EVPOOL_PRE_DEFER) {
             result = CMT_EVPOOL_ADD_DEFER;
         } else if (pre == CMT_EVPOOL_PRE_FRESH) {
             if (!nodus_witness_evidence_admit(lim, now_ns))
