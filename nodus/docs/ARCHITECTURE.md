@@ -12272,7 +12272,7 @@ The supply check reads the trigger-kept `v2_validator_totals` instead of summing
 - *Semantic duplicate suppression (final review B-3 a, node-local).* `Vote.validator_index` is not in the signed vote bytes
   but is in the evidence hash, so one real double sign has unboundedly many valid duplicate-vote items. At intake
   (`cmt_evpool_add_evidence`, `cmt_evpool_precheck`) an item whose validator address, height, round, vote type and
-  UNORDERED pair of block ids match a PENDING item is answered "known" (OK; not stored; the 0x38 peer is not stopped).
+  pair of block ids (the votes are already sorted by BlockID key, `ValidateBasic`) match a PENDING item is answered "known" (OK; not stored; the 0x38 peer is not stopped).
   Block validation (`cmt_evpool_check_evidence`), the evidence hash and the committed set are untouched, and the same
   variant of an already COMMITTED pair is not suppressed: `v2_evidence_committed` keeps only (hash, height), so the pair
   is not recoverable without a schema change.

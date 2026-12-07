@@ -55,6 +55,11 @@
  *      built change id, for both orderings of the same coin set (which
  *      select the same inputs); a NULL rand is NODUS_V2_SPEND_ERR_ARG, a
  *      failing one NODUS_V2_SPEND_ERR_RANDOM; no change output draws no seed.
+ *      The red team's own attack: the wallet lists its fee coin together
+ *      with a 1-unit coin whose nullifier IS the old change id, once sorting
+ *      after the fee coin and once before it (premise asserted with memcmp):
+ *      the selection is the fee coin alone either way and the built change
+ *      id is not the pre-created coin's.
  *      False if a builder kept the input-derived seed (the old id would
  *      equal the built one), reused a seed across builds, or took a NULL
  *      source.
@@ -1403,6 +1408,77 @@ static int test_change_seed(void) {
     return 0;
 }
 
+/* The attacker's coin of red team C-2: a 1-unit coin whose id is the OLD
+ * deterministic change id of the wallet's fee coin, listed together with it.
+ * That id depends on the fee coin's own nullifier, so the fee coin's fill
+ * byte is searched until the attacker's coin sorts AFTER (want_after) or
+ * BEFORE the fee coin by nullifier. */
+static int pick_fill(int want_after, uint8_t *fill_out, uint8_t old_id[64]) {
+    for (int f = 1; f < 256; f++) {
+        uint8_t nul[1][64], d[64];
+        memset(nul[0], f, 64);
+        if (old_change_id((const uint8_t (*)[64])nul, 1,
+                          g_rs7.core_ruleset_version, 0, d) != NODUS_V2_SPEND_OK)
+            return -1;
+        const int c = memcmp(nul[0], d, 64);        /* fee coin vs the attacker's */
+        if (want_after ? c < 0 : c > 0) {
+            *fill_out = (uint8_t)f;
+            memcpy(old_id, d, 64);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int test_change_precreated_coin(void) {
+    for (int after = 0; after < 2; after++) {
+        uint8_t fill, old_id[64];
+        rec_rand_t ra;
+        CHECK(pick_fill(after, &fill, old_id) == 0, "C2 order: a fill byte exists");
+
+        /* stake: the fee coin (7 000 000) and the attacker's 1-unit coin */
+        nodus_v2_stake_coin_t sc2[2];
+        nodus_v2_stake_built_t b;
+        sc2[0] = sc(fill, 7000000ULL);
+        sc2[1] = sc(0x00, 1);
+        memcpy(sc2[1].nul, old_id, 64);
+        CHECK(after ? memcmp(sc2[0].nul, sc2[1].nul, 64) < 0
+                    : memcmp(sc2[0].nul, sc2[1].nul, 64) > 0,
+              "C2 order: the attacker's coin sorts as intended (premise)");
+        memset(&ra, 0, sizeof(ra)); ra.base = 7;
+        CHECK(stake_with(rec_rand, &ra, sc2, 2, &b) == NODUS_V2_SPEND_OK,
+              "C2 order: stake builds");
+        CHECK(b.n_in == 1 && memcmp(b.dec.in_nul[0], sc2[0].nul, 64) == 0,
+              "C2 order: the selection is the fee coin alone either way "
+              "(the 1-unit coin is skipped before it, never reached after it)");
+        CHECK(b.dec.n_out == 1 && memcmp(b.dec.change_id, old_id, 64) != 0,
+              "C2 order: the change id is not the pre-created coin's id");
+        nodus_v2_stake_built_free(&b);
+
+        /* EVM: the same with a 9 000 000 fee coin (a deposit of 5 000 000) */
+        uint8_t eold[64], efill;
+        CHECK(pick_fill(after, &efill, eold) == 0, "C2 order: evm fill byte");
+        nodus_v2_coin_t ec[2];
+        nodus_v2_evm_built_t e;
+        ec[0] = mk(efill, 9000000ULL);
+        ec[1] = mk(0x00, 1);
+        memcpy(ec[1].nul, eold, 64);
+        CHECK(after ? memcmp(ec[0].nul, ec[1].nul, 64) < 0
+                    : memcmp(ec[0].nul, ec[1].nul, 64) > 0,
+              "C2 order: the attacker's EVM-side coin sorts as intended (premise)");
+        memset(&ra, 0, sizeof(ra)); ra.base = 8;
+        CHECK(evm_with(rec_rand, &ra, ec, 2, &e) == NODUS_V2_SPEND_OK,
+              "C2 order: evm builds");
+        CHECK(e.n_in == 1 && memcmp(e.in_nul[0], ec[0].nul, 64) == 0 &&
+              e.change > 0 && memcmp(e.change_id, eold, 64) != 0,
+              "C2 order: the EVM selection is unchanged and the change id is not "
+              "the pre-created coin's id");
+        nodus_v2_evm_built_free(&e);
+    }
+    OK();
+    return 0;
+}
+
 int main(void) {
     if (setup() != 0) {
         fprintf(stderr, "setup failed\n");
@@ -1412,7 +1488,8 @@ int main(void) {
         test_spend_cover_and_refusal() || test_spend_dust_and_only_sub_fee() ||
         test_name() || test_stake() || test_evm() || test_vault() ||
         test_mirror() || test_mirror_table() || test_shared_pick() ||
-        test_token_and_all() || test_name_vault() || test_change_seed())
+        test_token_and_all() || test_name_vault() || test_change_seed() ||
+        test_change_precreated_coin())
         return 1;
     printf("test_hf10_client_fee_coin: %d checks passed\n", g_checks);
     return 0;

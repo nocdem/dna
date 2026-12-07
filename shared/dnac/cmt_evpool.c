@@ -564,8 +564,10 @@ static int pending_put(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
  * `Vote.validator_index` is not in the signed vote bytes but is in the
  * evidence hash, so one real double sign has unboundedly many valid
  * duplicate-vote items that differ only in that index. At intake an item
- * whose validator, height, round, vote type and UNORDERED pair of block ids
- * match a pending item is answered "already known" and not stored. This
+ * whose validator, height, round, vote type and pair of block ids match a
+ * pending item is answered "already known" and not stored (ValidateBasic
+ * has already required the two votes sorted by BlockID key, so the pair
+ * has one order). This
  * decides no block: block validation (`cmt_evpool_check_evidence`) never
  * calls it, and the evidence hash is unchanged. */
 
@@ -601,10 +603,8 @@ static bool dve_same_pair(const cmt_pb_duplicate_vote_evidence_t *x,
         x->vote_a.type != y->vote_a.type) {
         return false;
     }
-    return (pb_block_id_eq(&x->vote_a.block_id, &y->vote_a.block_id) &&
-            pb_block_id_eq(&x->vote_b.block_id, &y->vote_b.block_id)) ||
-           (pb_block_id_eq(&x->vote_a.block_id, &y->vote_b.block_id) &&
-            pb_block_id_eq(&x->vote_b.block_id, &y->vote_a.block_id));
+    return pb_block_id_eq(&x->vote_a.block_id, &y->vote_a.block_id) &&
+           pb_block_id_eq(&x->vote_b.block_id, &y->vote_b.block_id);
 }
 
 /* Is a duplicate-vote item with the same semantic pair already pending at
@@ -767,7 +767,11 @@ int cmt_evpool_precheck(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
         return CMT_FAULT;
     }
     *state = CMT_EVPOOL_PRE_FRESH;
-    if (is_active(p, &active) == CMT_OK && !active) {
+    if (is_active(p, &active) != CMT_OK) {
+        *state = CMT_EVPOOL_PRE_DEFER;     /* the registry read failed, as add */
+        return CMT_OK;
+    }
+    if (!active) {
         *state = CMT_EVPOOL_PRE_INERT;
         return CMT_OK;
     }
@@ -780,7 +784,11 @@ int cmt_evpool_precheck(cmt_evpool_t *p, const cmt_pb_evidence_t *ev,
         return CMT_OK;
     }
     known = false;
-    if (p->env.committed_has(p->env.ctx, hash, &known) == CMT_OK && known) {
+    if (p->env.committed_has(p->env.ctx, hash, &known) != CMT_OK) {
+        *state = CMT_EVPOOL_PRE_DEFER;     /* a read failure: defer, as add */
+        return CMT_OK;
+    }
+    if (known) {
         *state = CMT_EVPOOL_PRE_KNOWN;
         return CMT_OK;
     }

@@ -490,10 +490,15 @@ for (const op of ['delegate', 'undelegate', 'stake']) {
     // ascending by nullifier, stopping once covered
     assert.deepEqual(native.input, op === 'delegate' ? [c.coins[0][0], c.coins[1][0]] : [c.coins[0][0]]);
   });
-  test(`staking parity (${op}): the shipped wasm has the same intent_id, a different wire_id`, { skip: skipParity }, async () => {
+  test(`staking parity (${op}): the shipped wasm has the same decoded fields, a different wire_id and (fresh change seed) a different intent_id`, { skip: skipParity }, async () => {
     assert.ok(readFileSync(join(PARITY_OUT, 'send-node.wasm')).equals(wasmBytes), 'send-node.wasm is not the shipped send.wasm — rebuild both');
     const native = nativeStake(op), wasm = await wasmStake('send-node.mjs', { fixedRandom: false }, op);
-    for (const key of ['intent_id', 'chain_id', 'op', 'gen4', 'validator_id', 'recipient', 'amount', 'commission', 'fee', 'change', 'expiry', 'input']) assert.deepEqual(wasm[key], native[key], key);
+    for (const key of ['chain_id', 'op', 'gen4', 'validator_id', 'recipient', 'amount', 'commission', 'fee', 'change', 'expiry', 'input']) assert.deepEqual(wasm[key], native[key], key);
+    // every case here has change: the shipped module draws the change seed
+    // from its CSPRNG (the native vector from --sign-random), so the intent
+    // (which commits the change output) differs, as does the wire_id
+    assert.notEqual(BigInt(native.change), 0n, 'premise: there is a change output');
+    assert.notEqual(wasm.intent_id, native.intent_id);
     assert.notEqual(wasm.wire_id, native.wire_id);
     assert.equal(wasm.envelope.length, native.envelope.length);
   });
@@ -539,10 +544,12 @@ for (const op of ['delegate', 'undelegate']) {
     assert.ok(env.includes(call), 'delegator_fp ‖ validator_id ‖ amount in the envelope');
     assert.ok(!env.includes(Buffer.from(c.validator, 'hex')), 'no validator key in a generation-4 envelope');
   });
-  test(`staking parity, generation 4 (${op}): the shipped wasm has the same intent_id, a different wire_id`, { skip: skipParity }, async () => {
+  test(`staking parity, generation 4 (${op}): the shipped wasm has the same decoded fields, a different wire_id and (fresh change seed) a different intent_id`, { skip: skipParity }, async () => {
     assert.ok(readFileSync(join(PARITY_OUT, 'send-node.wasm')).equals(wasmBytes), 'send-node.wasm is not the shipped send.wasm — rebuild both');
     const native = nativeStake(op, HF6_GEN), wasm = await wasmStake('send-node.mjs', { fixedRandom: false }, op, HF6_GEN);
-    for (const key of ['intent_id', 'chain_id', 'op', 'gen4', 'validator_id', 'recipient', 'amount', 'commission', 'fee', 'change', 'expiry', 'input']) assert.deepEqual(wasm[key], native[key], key);
+    for (const key of ['chain_id', 'op', 'gen4', 'validator_id', 'recipient', 'amount', 'commission', 'fee', 'change', 'expiry', 'input']) assert.deepEqual(wasm[key], native[key], key);
+    assert.notEqual(BigInt(native.change), 0n, 'premise: there is a change output');
+    assert.notEqual(wasm.intent_id, native.intent_id);
     assert.notEqual(wasm.wire_id, native.wire_id);
     assert.equal(wasm.envelope.length, native.envelope.length);
   });

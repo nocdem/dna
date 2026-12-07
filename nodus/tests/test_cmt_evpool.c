@@ -33,7 +33,7 @@
  *     cheap precheck, so none of them takes the node-wide verification
  *     token and a valid submission right after them is admitted.
  *  8. (B-3 a) Duplicate-vote items that differ only in the unsigned
- *     validator_index, or in vote order, are answered "known" and not
+ *     validator_index are answered "known" and not
  *     stored while an item of the same pair is pending; block validation
  *     is unchanged.
  *  9. (B-3 c) The 0x38 broadcast reads at most one message's worth of
@@ -1342,10 +1342,11 @@ static int t_cheap_admit(mock_t *m)
 /* ══ 12. duplicate-vote variants (HF-10 review B-3 a) ═══════════════════
  * PROVES: `validator_index` is in the evidence hash but not in the signed
  * vote bytes, so two items of ONE double sign that differ only in it are both
- * valid with two hashes; at intake the second (and a vote_a / vote_b swap of
- * it) is answered "known" (OK / PRE_KNOWN), is NOT stored (the pending
- * count stays 1) and does NOT stop the peer (the 0x38 message is accepted
- * with CMT_OK); a different round or a different validator is a different
+ * valid with two hashes; at intake the second is answered "known" (OK /
+ * PRE_KNOWN), is NOT stored (the pending count stays 1) and does NOT stop
+ * the peer (the 0x38 message is accepted with CMT_OK); a vote_a / vote_b
+ * swap is not a variant at all: ValidateBasic's order rule refuses it
+ * (INVALID) as before; a different round or a different validator is a different
  * pair and IS stored. Block validation is not touched: the variant is still
  * valid in a block (check_evidence OK) — the suppression is a node-local
  * admission rule, not a validity rule.
@@ -1395,15 +1396,16 @@ static int t_dup_variants(mock_t *m)
     CHECK(cmt_evr_receive(&p, msg, n, items, &ar) == CMT_OK && m->n_ent == 1,
           "on 0x38 the variant does not stop the peer and adds nothing");
 
-    swp = ev;                                      /* vote_a and vote_b swapped */
+    /* vote_a and vote_b swapped: ValidateBasic (types/evidence.go:140-143,
+     * the votes must be sorted by BlockID key) refuses it BEFORE the
+     * duplicate check, exactly as for any other item — INVALID, not stored */
+    swp = ev;
     tmpv = swp.duplicate_vote_evidence.vote_a;
     swp.duplicate_vote_evidence.vote_a = swp.duplicate_vote_evidence.vote_b;
     swp.duplicate_vote_evidence.vote_b = tmpv;
-    hash_of(&swp, h1);
-    CHECK(memcmp(h0, h1, CMT_TMHASH_SIZE) != 0, "premise: the swap changes the hash");
     CHECK(cmt_evpool_add_evidence(&p, &swp, &res) == CMT_OK &&
-          res == CMT_EVPOOL_ADD_OK && m->n_ent == 1,
-          "the unordered pair: a swapped variant is known too");
+          res == CMT_EVPOOL_ADD_INVALID && m->n_ent == 1,
+          "a swapped (wrongly ordered) variant is INVALID as before, not stored");
 
     junk = ev;                                     /* garbage signature, same pair */
     junk.duplicate_vote_evidence.vote_a.validator_index = 9;

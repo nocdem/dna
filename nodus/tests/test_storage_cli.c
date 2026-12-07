@@ -240,12 +240,15 @@ static int consent_make(void) {
     return 0;
 }
 
-/* the builder's change seed comes from the caller: a counter (a distinct
- * seed per build, deterministic across runs) */
+/* the builder's change seed comes from the caller: a per-CALL counter put
+ * into the first four bytes (a distinct seed per call for 2^32 calls,
+ * deterministic across runs) */
 static int ctr_rand(void *ctx, uint8_t *buf, size_t len) {
-    static uint8_t c;
+    static uint32_t calls;
     (void)ctx;
-    for (size_t i = 0; i < len; i++) buf[i] = (uint8_t)(++c * 31u + 7u);
+    calls++;
+    for (size_t i = 0; i < len; i++)
+        buf[i] = (uint8_t)((calls >> (8u * (unsigned)(i & 3u))) ^ (i * 13u + 7u));
     return 0;
 }
 
