@@ -8877,11 +8877,21 @@ static void ch_conn_free_pending(nodus_ch_conn_t *ch, nodus_ch_pending_t *p) {
     pthread_mutex_unlock(&ch->pending_mutex);
 }
 
-static int ch_conn_send(nodus_ch_conn_t *ch, const uint8_t *payload, size_t len) {
-    nodus_tcp_conn_t *conn = (nodus_tcp_conn_t *)ch->conn;
-    if (!conn) return -1;
+/* Every write of ch->conn goes through here; ch_conn_send reads it only under
+ * send_mutex, so a sender cannot hold a pointer that the teardown
+ * (ch_conn_on_disconnect, reconnect failure, close) cleared and the transport
+ * freed (same defect as client_set_conn, BUGS.md C-02). Callers hold no
+ * send_mutex: the transport never runs on_disconnect from inside a send. */
+static void ch_conn_set_conn(nodus_ch_conn_t *ch, nodus_tcp_conn_t *conn) {
     pthread_mutex_lock(&ch->send_mutex);
-    int rc = nodus_tcp_send(conn, payload, len);
+    ch->conn = conn;
+    pthread_mutex_unlock(&ch->send_mutex);
+}
+
+static int ch_conn_send(nodus_ch_conn_t *ch, const uint8_t *payload, size_t len) {
+    pthread_mutex_lock(&ch->send_mutex);
+    nodus_tcp_conn_t *conn = (nodus_tcp_conn_t *)ch->conn;
+    int rc = conn ? nodus_tcp_send(conn, payload, len) : -1;
     pthread_mutex_unlock(&ch->send_mutex);
     return rc;
 }
@@ -8993,7 +9003,7 @@ static void ch_conn_on_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
 static void ch_conn_on_disconnect(nodus_tcp_conn_t *conn, void *ctx) {
     (void)conn;
     nodus_ch_conn_t *ch = (nodus_ch_conn_t *)ctx;
-    ch->conn = NULL;
+    ch_conn_set_conn(ch, NULL);
     /* If we had subscriptions, enter reconnecting state to auto-recover */
     if (ch->ch_sub_count > 0 && !atomic_load(&ch->read_thread_stop)) {
         ch->backoff_ms = 2000;  /* Initial 2s backoff */
@@ -9063,7 +9073,7 @@ static int ch_conn_try_reconnect(nodus_ch_conn_t *ch) {
         QGP_LOG_WARN(LOG_TAG_CH, "Reconnect TCP failed to %s:%d", ch->host, ch->port);
         goto fail;
     }
-    ch->conn = conn;
+    ch_conn_set_conn(ch, conn);
 
     /* Wait for TCP connection */
     uint64_t start = now_ms();
@@ -9078,7 +9088,7 @@ static int ch_conn_try_reconnect(nodus_ch_conn_t *ch) {
         QGP_LOG_WARN(LOG_TAG_CH, "Reconnect handshake failed to %s:%d", ch->host, ch->port);
         if (ch->conn) {
             nodus_tcp_disconnect(tcp, (nodus_tcp_conn_t *)ch->conn);
-            ch->conn = NULL;
+            ch_conn_set_conn(ch, NULL);
         }
         goto fail;
     }
@@ -9089,7 +9099,7 @@ static int ch_conn_try_reconnect(nodus_ch_conn_t *ch) {
         QGP_LOG_WARN(LOG_TAG_CH, "Reconnect auth failed to %s:%d", ch->host, ch->port);
         if (ch->conn) {
             nodus_tcp_disconnect(tcp, (nodus_tcp_conn_t *)ch->conn);
-            ch->conn = NULL;
+            ch_conn_set_conn(ch, NULL);
         }
         goto fail;
     }
@@ -9320,7 +9330,7 @@ int nodus_channel_connect(nodus_ch_conn_t *ch) {
         ch->state = NODUS_CH_DISCONNECTED;
         return -1;
     }
-    ch->conn = conn;
+    ch_conn_set_conn(ch, conn);
 
     /* Wait for TCP connection to establish */
     uint64_t start = now_ms();
@@ -9337,7 +9347,7 @@ int nodus_channel_connect(nodus_ch_conn_t *ch) {
                       ch->host, ch->port, elapsed);
         if (ch->conn) {
             nodus_tcp_disconnect(tcp, (nodus_tcp_conn_t *)ch->conn);
-            ch->conn = NULL;
+            ch_conn_set_conn(ch, NULL);
         }
         ch->state = NODUS_CH_DISCONNECTED;
         return -1;
@@ -9351,7 +9361,7 @@ int nodus_channel_connect(nodus_ch_conn_t *ch) {
         QGP_LOG_ERROR(LOG_TAG_CH, "Auth failed to %s:%d", ch->host, ch->port);
         if (ch->conn) {
             nodus_tcp_disconnect(tcp, (nodus_tcp_conn_t *)ch->conn);
-            ch->conn = NULL;
+            ch_conn_set_conn(ch, NULL);
         }
         ch->state = NODUS_CH_DISCONNECTED;
         return -1;
@@ -9377,7 +9387,7 @@ void nodus_channel_close(nodus_ch_conn_t *ch) {
     if (ch->conn && ch->tcp) {
         nodus_tcp_disconnect((nodus_tcp_t *)ch->tcp,
                               (nodus_tcp_conn_t *)ch->conn);
-        ch->conn = NULL;
+        ch_conn_set_conn(ch, NULL);
     }
 
     if (ch->tcp) {
