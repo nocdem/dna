@@ -3997,6 +3997,12 @@ add_executable(test_client_disconnect_send tests/test_client_disconnect_send.c)
 target_link_libraries(test_client_disconnect_send nodus dsa kem nodus)
 add_test(NAME test_client_disconnect_send COMMAND test_client_disconnect_send)
 
+# poll_mutex hand-over: nodus_client_suspend / resume on an idle connection
+# return within a few read-thread poll intervals. Fake node on loopback.
+add_executable(test_client_suspend_latency tests/test_client_suspend_latency.c)
+target_link_libraries(test_client_suspend_latency nodus dsa kem nodus)
+add_test(NAME test_client_suspend_latency COMMAND test_client_suspend_latency)
+
 # CRIT-3 — AEAD completeness boundary regression test.
 # Pins '>= NODUS_CHANNEL_OVERHEAD -> decrypt' / '< OVERHEAD -> fail-closed drop':
 # a 28-byte empty AEAD frame is legitimate and MUST decrypt (so "drop <=28" is
