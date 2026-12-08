@@ -215,6 +215,8 @@ typedef struct nodus_client {
     pthread_mutex_t        pending_mutex;  /* protects pending[] slots */
     pthread_mutex_t        send_mutex;     /* serializes TCP send */
     pthread_mutex_t        poll_mutex;     /* serializes TCP poll */
+    _Atomic int            poll_waiters;   /* threads waiting for poll_mutex (poll_lock);
+                                            * the read thread hands the lock over while > 0 */
     pthread_mutex_t        wbuf_mutex;     /* transport write lock (nodus_tcp_set_write_lock):
                                             * callers send while the read thread polls */
 

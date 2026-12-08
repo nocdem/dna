@@ -128,7 +128,28 @@ static void keepalive_if_due(nodus_client_t *client) {
 
 /* ── Internal read thread ──────────────────────────────────────── */
 
+/* Lock poll_mutex from any thread but the read thread. The waiter is counted
+ * for the whole wait so the read thread can hand the lock over (see
+ * poll_unlock_handover): read_thread_fn holds poll_mutex across every 100 ms
+ * poll and a plain lock could starve behind its back-to-back re-lock. */
+static void poll_lock(nodus_client_t *client) {
+    atomic_fetch_add(&client->poll_waiters, 1);
+    pthread_mutex_lock(&client->poll_mutex);
+    atomic_fetch_sub(&client->poll_waiters, 1);
+}
+
 #ifndef __EMSCRIPTEN__   /* the browser build has no read thread */
+/* The read thread's unlock: while a thread is counted as waiting in poll_lock
+ * and the thread is not being stopped, stay off the mutex so the waiter takes
+ * it. The wait ends when the waiter has the lock (it decrements after
+ * locking), so it lasts one wake-up of that thread, not a timeout. */
+static void poll_unlock_handover(nodus_client_t *client) {
+    pthread_mutex_unlock(&client->poll_mutex);
+    while (atomic_load(&client->poll_waiters) > 0 &&
+           !atomic_load(&client->read_thread_stop))
+        sleep_ms(1);
+}
+
 static void *read_thread_fn(void *arg) {
     nodus_client_t *client = (nodus_client_t *)arg;
     QGP_LOG_INFO(LOG_TAG, "Read thread started");
@@ -140,7 +161,7 @@ static void *read_thread_fn(void *arg) {
         if (client->state == NODUS_CLIENT_RECONNECTING) {
             if (atomic_load(&client->suspended)) {
                 /* App in background — don't reconnect, just idle */
-                pthread_mutex_unlock(&client->poll_mutex);
+                poll_unlock_handover(client);
                 sleep_ms(500);
                 continue;
             }
@@ -149,12 +170,12 @@ static void *read_thread_fn(void *arg) {
                 nodus_tcp_t *tcp = (nodus_tcp_t *)client->tcp;
                 nodus_tcp_poll(tcp, 100);
             }
-            pthread_mutex_unlock(&client->poll_mutex);
+            poll_unlock_handover(client);
             continue;
         }
 
         if (!client->conn || !client->tcp) {
-            pthread_mutex_unlock(&client->poll_mutex);
+            poll_unlock_handover(client);
             sleep_ms(100);
             continue;
         }
@@ -165,7 +186,7 @@ static void *read_thread_fn(void *arg) {
         /* Keepalive ping every 60s to prevent server idle sweep */
         keepalive_if_due(client);
 
-        pthread_mutex_unlock(&client->poll_mutex);
+        poll_unlock_handover(client);
 
         if (rc < 0 && atomic_load(&client->read_thread_stop))
             break;
@@ -1166,7 +1187,7 @@ int nodus_client_poll(nodus_client_t *client, int timeout_ms) {
     if (atomic_load(&client->read_thread_running))
         return 0;
 
-    pthread_mutex_lock(&client->poll_mutex);
+    poll_lock(client);
 
     /* Handle reconnect */
     if (client->state == NODUS_CLIENT_RECONNECTING) {
@@ -1209,7 +1230,7 @@ int nodus_client_tick(nodus_client_t *client) {
     if (atomic_load(&client->read_thread_running))
         return 0;
 
-    pthread_mutex_lock(&client->poll_mutex);
+    poll_lock(client);
     keepalive_if_due(client);
     pthread_mutex_unlock(&client->poll_mutex);
 
@@ -1234,7 +1255,7 @@ void nodus_client_suspend(nodus_client_t *client) {
     QGP_LOG_INFO(LOG_TAG, "Suspended (app background) — closing TCP, no auto-reconnect");
 
     /* Gracefully close the connection — read thread stays alive but idle */
-    pthread_mutex_lock(&client->poll_mutex);
+    poll_lock(client);
     if (client->conn && client->tcp) {
         nodus_tcp_disconnect((nodus_tcp_t *)client->tcp,
                               (nodus_tcp_conn_t *)client->conn);
@@ -1289,7 +1310,7 @@ void nodus_client_force_disconnect(nodus_client_t *client) {
         pthread_mutex_unlock(&client->poll_mutex);
     }
     stop_read_thread(client);
-    pthread_mutex_lock(&client->poll_mutex);
+    poll_lock(client);
 #endif
     /* Browser build: no read thread to wait for, and no wait here — an async
      * export may be suspended holding poll_mutex (nsw_lock aborts the whole
