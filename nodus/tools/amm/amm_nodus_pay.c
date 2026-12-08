@@ -264,7 +264,8 @@ static int plan_fixed(pctx_t *b, uint64_t gross, const nodus_v2_coin_t *coins,
             return AMM_NP_FUNDS;
         }
         if (prc == NODUS_V2_SPEND_ERR_SUB_FEE_FIRST) {
-            snprintf(msg, cap, "a coin that can pay the fee exists, but the payout needs a coin worth less than the fee that would come first; that coin is left for a later transaction, the operator must fund the bot with a larger coin");
+            /* < AMM_MSG_MAX (160): the journal refuses a longer message */
+            snprintf(msg, cap, "a fee-paying coin exists, but the payout needs a smaller coin that would come first; it is kept for later; the operator must fund the bot with a larger coin");
             return AMM_NP_FUNDS;
         }
         if (prc == NODUS_V2_SPEND_ERR_FEE_BELOW_GAS) {

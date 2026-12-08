@@ -390,7 +390,8 @@ static const char *plan_refusal(int prc, int truncated, char *buf, size_t cap) {
     case NODUS_V2_SPEND_ERR_ONLY_SUB_FEE:
         return "every coin of the faucet is worth less than the fee; the operator must fund it with a larger coin";
     case NODUS_V2_SPEND_ERR_SUB_FEE_FIRST:
-        return "a coin that can pay the fee exists, but the payout needs a coin worth less than the fee that would come first; that coin is left for a later transaction, the operator must fund the faucet with a larger coin";
+        /* < FJ_MSG_MAX (160): the journal cuts a longer message */
+        return "a fee-paying coin exists, but the payout needs a smaller coin that would come first; it is kept for later; the operator must fund the faucet with a larger coin";
     default:
         snprintf(buf, cap, "the planner refused the payout (rc %d)", prc);
         return buf;
