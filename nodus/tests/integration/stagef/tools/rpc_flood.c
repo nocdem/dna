@@ -418,13 +418,12 @@ static size_t encode_spend_frame(nodus_client_t *client, uint32_t txn,
     return cbor_encoder_len(&enc);
 }
 
-/* send_request's body (nodus_client.c:237): nodus_tcp_send under send_mutex,
- * with NO pending slot and NO wait. */
+/* send_request's body (nodus_client.c send_request): client->conn is read and
+ * nodus_tcp_send runs under send_mutex, with NO pending slot and NO wait. */
 static int pipeline_send(nodus_client_t *client, const uint8_t *buf, size_t len) {
-    nodus_tcp_conn_t *conn = (nodus_tcp_conn_t *)client->conn;
-    if (!conn) return -1;
     pthread_mutex_lock(&client->send_mutex);
-    int rc = nodus_tcp_send(conn, buf, len);
+    nodus_tcp_conn_t *conn = (nodus_tcp_conn_t *)client->conn;
+    int rc = conn ? nodus_tcp_send(conn, buf, len) : -1;
     pthread_mutex_unlock(&client->send_mutex);
     return rc;
 }
