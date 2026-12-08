@@ -73,7 +73,7 @@
 #      "one epoch, N blocks" of STORAGE_COPIES equal STAGEF_CC_GRACE_SAFETY
 #      and STAGEF_EPOCH_LENGTH (the binary's constants, read from the binary
 #      — an env var that does not match the build FAILs here); node 1's
-#      database is schema S20 (the keyed-trie tables, the 24 triggers
+#      database is schema S20 or S21 (the keyed-trie tables, 24 or 42 triggers
 #      "v2_trie_l<leg>_<ins|del|upd>", v2_trie_state.capture = 0); every
 #      node's newest start logged the CLI's D4, D5 and D6.
 #   1. Fresh chain: no row of params 7, 8, 9, 14, 16, 18, 22, 24, 25; no
@@ -1046,16 +1046,36 @@ for nmv in "RULESET_GEN_TRIE:$D6_DEC" "STORAGE_COPIES:4"; do
         printf '%s\n' "$probe" >&2
         die "the CLI did not pass $nm through its name table (expected the witness-socket lookup or the connect step after it) — not an HF-9 build"; }
 done
-# hf9: schema S20 on node 1 — the keyed-trie tables, the 24 triggers (names
-# v2_trie_l<leg>_<ins|del|upd>, nodus_witness_v2_schema.c), capture = 0
+# hf9: schema S20 or S21 on node 1 — the keyed-trie tables, the trie triggers (names
+# v2_trie_l<leg>_<ins|del|upd>, nodus_witness_v2_schema.c), capture = 0.
+# An HF-10 build (schema S21) runs this scenario too (HF-10 plan
+# docs/plans/approved/2026-12-04-hf10.md §15 T-12, "replay of earlier HF scenarios
+# under S21"; §"Schema gates": every S20 gate also accepts S21). S21 adds 18 trie
+# triggers for legs 9-13 (42 in all) and seven tables; they write nothing while
+# the second capture gate v2_trie_state_g7.capture is 0, which holds until the
+# generation-7 edge this scenario never votes. So: 24 triggers and no S21 table
+# (an HF-9 build), or 42 triggers, all seven S21 tables, capture g7 = 0 and no
+# v2_trie_dirty2 row (an HF-10 build) — the same shape test_cmt_hf10.sh checks.
 s20=$(sqlite3 -separator '|' "$ref_db0" \
     "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN
                ('v2_trie_nodes','v2_trie_roots','v2_trie_dirty','v2_trie_state')),
             (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'v2_trie_l%'),
             COALESCE((SELECT capture FROM v2_trie_state WHERE id = 1), -1),
             (SELECT COUNT(*) FROM v2_trie_roots);" 2>/dev/null || echo ERR)
-[ "$s20" = "4|24|0|0" ] || die "node1's database is not a fresh schema S20 (tables|triggers|capture|leg roots = '$s20', expected 4|24|0|0) — not an HF-9 build, or a chain past the edge"
-echo "[ok] capability gate: one build v$SRV_VER; D = 0x$D_HEX, D4 = 0x$D4_HEX, D5 = 0x$D5_HEX, D6 = 0x$D6_HEX; SAFETY wait $BIN_SAF, one epoch $BIN_ERG; schema S20 with the 24 triggers"
+s21x=$(sqlite3 -separator '|' "$ref_db0" \
+    "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN
+               ('v2_slash_record','v2_evidence_committed','v2_evidence_pending','v2_trie_state_g7','v2_trie_dirty2','v2_validator_totals','v2_evidence_dupkey'));" 2>/dev/null || echo ERR)
+case "$s20|$s21x" in
+    "4|24|0|0|0") SCHEMA_SEEN="S20 with the 24 triggers" ;;
+    "4|42|0|0|7")
+        g7=$(sqlite3 -separator '|' "$ref_db0" \
+            "SELECT COALESCE((SELECT capture FROM v2_trie_state_g7 WHERE id = 1), -1),
+                    (SELECT COUNT(*) FROM v2_trie_dirty2);" 2>/dev/null || echo ERR)
+        [ "$g7" = "0|0" ] || die "node1's database is schema S21 but the second capture gate is not fresh (capture g7|dirty2 rows = '$g7', expected 0|0)"
+        SCHEMA_SEEN="S21 (HF-10 build) with the 42 triggers, second capture gate 0" ;;
+    *) die "node1's database is neither a fresh schema S20 nor S21 (tables|triggers|capture|leg roots|S21 tables = '$s20|$s21x', expected 4|24|0|0|0 or 4|42|0|0|7) — not an HF-9 / HF-10 build, or a chain past the edge" ;;
+esac
+echo "[ok] capability gate: one build v$SRV_VER; D = 0x$D_HEX, D4 = 0x$D4_HEX, D5 = 0x$D5_HEX, D6 = 0x$D6_HEX; SAFETY wait $BIN_SAF, one epoch $BIN_ERG; schema $SCHEMA_SEEN"
 
 # ── script-local helpers (test_cmt_hf8_gen5.sh's, unless "hf9:") ────
 # Node 8 (round 13) is the 8TH, non-validator node (nv_* helpers below): the same four accessors answer for it where the
@@ -1571,7 +1591,7 @@ check_legs() {
 #      fee_amount 0 (nodus_witness_rt_native.c:6594 rejects any fee: "no SYSTEM fee sink", leg_count != 1 rejected), its only
 #      effect is the CREATE of one v2_storage_reports row (rt_native.c:9431-9452 `INSERT INTO v2_storage_reports`), its
 #      leg is described as REC_NONE (rt_native.c:10013-10030) - v2_storage_reports is not a leg source (the eight are
-#      listed in cell_dump 'src|'), the 24 trie triggers sit on those eight tables only, and the leg-7 / leg-8 writers
+#      listed in cell_dump 'src|'), the 24 HF-9 trie triggers sit on those eight tables only (an S21 build adds 18 for legs 9-13, which write nothing before the generation-7 edge), and the leg-7 / leg-8 writers
 #      (validator_set_snapshots, v2_attendance_epoch) are the boundary's (nodus_witness_vset.c:161,
 #      nodus_witness_v2_epoch.c:1856);
 #  (4) CELL_TIP < B1: no boundary in the span;
