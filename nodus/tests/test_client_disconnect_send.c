@@ -10,35 +10,41 @@
  * send_mutex called nodus_tcp_send on freed memory (use-after-free). Now every
  * write of client->conn takes send_mutex and the senders read it inside it.
  *
- * Case 1 (deterministic, the pass/fail evidence): nodus_client_t and its
- * send_mutex are public, so the test pins the interleaving itself.
+ * Case 1 (deterministic, the pass/fail evidence): nodus_client_t, its
+ * send_mutex and wbuf_mutex are public, so the test pins the interleaving.
  *   T (main) locks client->send_mutex.
  *   S (sender thread) issues one put. OLD code: S reads client->conn
  *     (non-NULL), then blocks on send_mutex. NEW code: S blocks first and
  *     reads client->conn only once it holds the lock.
  *   T sleeps SETTLE_MS so S reaches the lock.
- *   D (teardown thread) runs nodus_client_suspend(). OLD code: D never needs
- *     send_mutex and the transport frees the connection at once
- *     (nodus_tcp_disconnect outside a poll). NEW code: D blocks on
- *     send_mutex inside client_set_conn, before the connection is freed.
- *   T sleeps DWELL_MS (it does not wait for D to finish), then unlocks.
- *   T joins S and D. OLD code: S calls nodus_tcp_send on the freed
- *     connection: AddressSanitizer reports heap-use-after-free. NEW code:
- *     S either sends on the still-live connection before D clears it or sees
+ *   T condemns the connection (nodus_tcp_request_close, under the client's
+ *     transport write lock). The read thread closes it at the end of its next
+ *     poll (at most 100 ms later): client_on_disconnect clears client->conn
+ *     and the transport frees the connection when that poll returns. OLD
+ *     code: this needs no send_mutex, so the object is freed while S still
+ *     holds the old pointer. NEW code: client_on_disconnect blocks in
+ *     client_set_conn on send_mutex, before the object is freed.
+ *   T sleeps DWELL_MS, then unlocks send_mutex and joins S (bounded).
+ *     OLD code: S calls nodus_tcp_send on the freed connection:
+ *     AddressSanitizer reports heap-use-after-free. NEW code: S either sends
+ *     on the still-live (condemned) connection and gets an error, or sees
  *     NULL and returns -1; both are clean.
- *   Then nodus_client_resume() and the client must be READY again.
- * D can wait on poll_mutex while the read thread is inside a poll; that is
- * bounded by the read thread's 100 ms poll (read_thread_fn). T never calls
- * suspend while holding send_mutex (that would deadlock the new code).
- * Case 1 runs DET_ITERS times.
+ *   Then the client must reach READY again (auto reconnect on the read
+ *   thread). Case 1 runs DET_ITERS times; every step prints a monotonic
+ *   millisecond stamp so a hang names its step.
+ * The teardown is NOT nodus_client_suspend: suspend waits for poll_mutex,
+ * and read_thread_fn unlocks and re-locks it back to back around each idle
+ * 100 ms poll, so the waiter starved (observed: suspend returned only after
+ * the 60 s keepalive, nodus_client.c read_thread_fn / keepalive_if_due) and
+ * the test hung on both old and new code.
  *
  * Case 2 (stress, supplementary): a fake node (secret-connection responder,
  * nodus_test_session.h) answers "put" and, on every DROP_EVERY-th put, closes
  * the connection (node-side teardown). SENDERS threads keep issuing puts
- * while the main thread runs ROUNDS suspend/resume cycles. Pass: puts return,
- * some succeed, the client is READY after every resume. This case did NOT
- * fail on the old code under ASan; it only guards against deadlocks and
- * crashes in the teardown path.
+ * while the main thread condemns the connection ROUNDS times. Pass: puts
+ * return, some succeed, the client is READY after every round. This case did
+ * NOT fail on the old code under ASan; it guards against deadlocks and
+ * crashes in the teardown path only.
  *
  * Requires: no compile flags, no environment, but ASan is REQUIRED for case 1
  * to be a regression test: build with -fsanitize=address. Without it the old
@@ -48,10 +54,13 @@
  * not reached the lock after SETTLE_MS: on the old code S then reads
  * client->conn after the teardown and sees NULL, so the old code passes (a
  * slow S can only make the old code pass, never make the new code fail);
- * (c) the allocator reuses the freed block and ASan quarantine is disabled.
- * Failing to return to READY within READY_WAIT_MS is a failure, never
- * retried.
+ * (c) the read thread is slower than DWELL_MS to close the connection: same
+ * effect, old code passes; (d) ASan quarantine disabled. Failing to return
+ * to READY within READY_WAIT_MS, or a thread not finishing within JOIN_MS,
+ * is a failure, never retried.
  */
+
+#define _GNU_SOURCE   /* pthread_timedjoin_np */
 
 #include "nodus/nodus.h"
 #include "transport/nodus_tcp.h"
@@ -74,8 +83,9 @@
 #define FAKE_BUF       4096
 #define READY_WAIT_MS  10000
 #define SETTLE_MS      200      /* case 1: time for S to reach send_mutex */
-#define DWELL_MS       300      /* case 1: T lets D run before unlocking */
+#define DWELL_MS       500      /* case 1: time for the read thread to close the conn */
 #define DET_ITERS      3
+#define JOIN_MS        20000    /* longest wait for any thread */
 
 static int g_pass, g_fail;
 #define CHECK(cond, name) do { \
@@ -164,6 +174,43 @@ static void sleep_ms(long ms) {
     nanosleep(&ts, NULL);
 }
 
+static long mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)(ts.tv_sec * 1000L + ts.tv_nsec / 1000000L);
+}
+
+static long g_t0;
+#define STEP(...) do { printf("  [%6ldms] ", mono_ms() - g_t0); \
+                       printf(__VA_ARGS__); printf("\n"); fflush(stdout); } while (0)
+
+/* join with a deadline: a thread that does not finish is a failed CHECK and
+ * the test ends, it never hangs. */
+static bool join_bounded(pthread_t t, int limit_ms, const char *what) {
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += limit_ms / 1000;
+    if (pthread_timedjoin_np(t, NULL, &dl) == 0) return true;
+    printf("  FAIL %s did not finish within %d ms\n", what, limit_ms);
+    return false;
+}
+
+/* Condemn the client's connection from outside the read thread (the owner's
+ * way, nodus_tcp.h nodus_tcp_request_close): the transport closes it at the
+ * end of its next poll on the read thread, which runs client_on_disconnect
+ * there and frees the connection when that poll returns. Caller holds
+ * client->send_mutex (so the pointer read is race-free). Used instead of
+ * nodus_client_suspend: suspend takes poll_mutex, and the read thread
+ * unlocks and re-locks it back to back around every 100 ms poll, so a
+ * waiter can starve for a minute (read_thread_fn). */
+static void condemn_conn_locked(nodus_client_t *client) {
+    nodus_tcp_conn_t *conn = (nodus_tcp_conn_t *)client->conn;
+    if (!conn) return;
+    pthread_mutex_lock(&client->wbuf_mutex);        /* the transport write lock */
+    nodus_tcp_request_close(conn);
+    pthread_mutex_unlock(&client->wbuf_mutex);
+}
+
 typedef struct {
     nodus_client_t *client;
     int             rc;
@@ -177,39 +224,42 @@ static void *one_put_fn(void *arg) {
     memset(data, 0x5a, sizeof(data));
     memset(&key, 0x11, sizeof(key));
     memset(&sig, 0, sizeof(sig));
+    STEP("S: put issued");
     p->rc = nodus_client_put_ex(p->client, &key, data, sizeof(data),
                                 NODUS_VALUE_EPHEMERAL, 60, 1, 1, &sig, 0);
-    return NULL;
-}
-
-static void *suspend_fn(void *arg) {
-    nodus_client_suspend((nodus_client_t *)arg);
+    STEP("S: put returned rc=%d", p->rc);
     return NULL;
 }
 
 /* Case 1: one deterministic interleaving of a send against a teardown. */
 static void deterministic_case(nodus_client_t *client) {
     for (int it = 0; it < DET_ITERS; it++) {
-        pthread_t s, d;
+        pthread_t s;
         one_put_t put = { client, 0 };
 
-        pthread_mutex_lock(&client->send_mutex);               /* T */
+        STEP("case 1 iteration %d: T locks send_mutex", it);
+        pthread_mutex_lock(&client->send_mutex);
         int s_ok = pthread_create(&s, NULL, one_put_fn, &put) == 0;
         sleep_ms(SETTLE_MS);                       /* S reaches the lock */
-        int d_ok = pthread_create(&d, NULL, suspend_fn, client) == 0;
-        sleep_ms(DWELL_MS);                        /* D runs (old) / blocks (new) */
+        STEP("T: condemning the connection");
+        condemn_conn_locked(client);
+        sleep_ms(DWELL_MS);                  /* read thread closes it (old) / blocks (new) */
+        STEP("T: unlocking send_mutex");
         pthread_mutex_unlock(&client->send_mutex);
-        if (s_ok) pthread_join(s, NULL);
-        if (d_ok) pthread_join(d, NULL);
-        CHECK(s_ok && d_ok, "case 1: threads started");
+        bool joined = s_ok && join_bounded(s, JOIN_MS, "S");
+        STEP("T: S joined=%d", (int)joined);
+        CHECK(joined, "case 1: sender returned");
 
-        nodus_client_resume(client);
-        CHECK(wait_ready(client), "case 1: client READY after resume");
+        bool ready = wait_ready(client);
+        STEP("T: client ready=%d", (int)ready);
+        CHECK(ready, "case 1: client READY again (reconnected)");
+        if (!joined || !ready) return;
     }
 }
 
 int main(void) {
     printf("=== client send vs connection teardown (C-02) ===\n");
+    g_t0 = mono_ms();
 
     g_fake.tcp = calloc(1, sizeof(nodus_tcp_t));
     g_fake.buf = malloc(FAKE_BUF);
@@ -270,15 +320,16 @@ int main(void) {
     for (int r = 0; r < ROUNDS; r++) {
         struct timespec ts = { 0, 20000000 };   /* let sends fly on the live link */
         nanosleep(&ts, NULL);
-        nodus_client_suspend(client);
-        nodus_client_resume(client);
+        pthread_mutex_lock(&client->send_mutex);
+        condemn_conn_locked(client);
+        pthread_mutex_unlock(&client->send_mutex);
         if (!wait_ready(client)) not_ready++;
     }
 
     atomic_store(&stop, true);
     int sent = 0, ok = 0;
     for (int i = 0; i < SENDERS; i++) {
-        pthread_join(th[i], NULL);
+        if (!join_bounded(th[i], JOIN_MS, "stress sender")) return 1;
         sent += st[i].sent;
         ok += st[i].ok;
     }
