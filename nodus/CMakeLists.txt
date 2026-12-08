@@ -3990,6 +3990,13 @@ add_executable(test_client_concurrent_send tests/test_client_concurrent_send.c)
 target_link_libraries(test_client_concurrent_send nodus dsa kem nodus)
 add_test(NAME test_client_concurrent_send COMMAND test_client_concurrent_send)
 
+# C-02: senders racing a connection teardown (node-side close and
+# nodus_client_suspend / resume): client->conn is written and read under
+# send_mutex. Fake node on loopback; ASan is the useful run, see the header.
+add_executable(test_client_disconnect_send tests/test_client_disconnect_send.c)
+target_link_libraries(test_client_disconnect_send nodus dsa kem nodus)
+add_test(NAME test_client_disconnect_send COMMAND test_client_disconnect_send)
+
 # CRIT-3 — AEAD completeness boundary regression test.
 # Pins '>= NODUS_CHANNEL_OVERHEAD -> decrypt' / '< OVERHEAD -> fail-closed drop':
 # a 28-byte empty AEAD frame is legitimate and MUST decrypt (so "drop <=28" is
