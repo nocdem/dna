@@ -243,21 +243,30 @@ static void client_wbuf_lock(void *ctx, bool lock) {
     else      pthread_mutex_unlock(m);
 }
 
-static int send_request(nodus_client_t *client, const uint8_t *payload, size_t len) {
-    nodus_tcp_conn_t *conn = (nodus_tcp_conn_t *)client->conn;
-    if (!conn) return -1;
+/* Every write of client->conn goes through here. A sender reads client->conn
+ * only under send_mutex (send_request, send_request_progress,
+ * send_progress_release), so a pointer it holds cannot be cleared and freed
+ * by a teardown (client_on_disconnect, suspend, close) between its read and
+ * its nodus_tcp_send. */
+static void client_set_conn(nodus_client_t *client, nodus_tcp_conn_t *conn) {
     pthread_mutex_lock(&client->send_mutex);
-    int rc = nodus_tcp_send(conn, payload, len);
+    client->conn = conn;
+    pthread_mutex_unlock(&client->send_mutex);
+}
+
+static int send_request(nodus_client_t *client, const uint8_t *payload, size_t len) {
+    pthread_mutex_lock(&client->send_mutex);
+    nodus_tcp_conn_t *conn = (nodus_tcp_conn_t *)client->conn;
+    int rc = conn ? nodus_tcp_send(conn, payload, len) : -1;
     pthread_mutex_unlock(&client->send_mutex);
     return rc;
 }
 
 static int send_request_progress(nodus_client_t *client, const uint8_t *payload, size_t len,
                                   nodus_tcp_progress_cb progress_cb, void *user_data) {
-    nodus_tcp_conn_t *conn = (nodus_tcp_conn_t *)client->conn;
-    if (!conn) return -1;
     pthread_mutex_lock(&client->send_mutex);
-    int rc = nodus_tcp_send_progress(conn, payload, len, progress_cb, user_data);
+    nodus_tcp_conn_t *conn = (nodus_tcp_conn_t *)client->conn;
+    int rc = conn ? nodus_tcp_send_progress(conn, payload, len, progress_cb, user_data) : -1;
     pthread_mutex_unlock(&client->send_mutex);
     return rc;
 }
@@ -770,7 +779,7 @@ static void client_on_disconnect(nodus_tcp_conn_t *conn, void *ctx) {
                  (conn && conn->last_activity > 0)
                      ? (unsigned long)(nodus_time_now_ms() - conn->last_activity * 1000)
                      : 0UL);
-    client->conn = NULL;
+    client_set_conn(client, NULL);
 
     if (client->state == NODUS_CLIENT_READY ||
         client->state == NODUS_CLIENT_AUTHENTICATING) {
@@ -970,10 +979,10 @@ static int do_connect_one(nodus_client_t *client, int server_idx) {
                           client->config.local_tool_sock);
             return -1;
         }
-        client->conn = tc;
+        client_set_conn(client, tc);
         if (tool_hello(client) != 0) {
             nodus_tcp_disconnect(tcp, tc);
-            client->conn = NULL;
+            client_set_conn(client, NULL);
             return -1;
         }
         client->last_ping_ms = now_ms();
@@ -995,7 +1004,7 @@ static int do_connect_one(nodus_client_t *client, int server_idx) {
         fprintf(stderr, "[NODUS_CLIENT] TCP connect failed to %s:%d (socket error)\n", ep->ip, ep->port);
         return -1;
     }
-    client->conn = conn;
+    client_set_conn(client, conn);
 
     /* Wait for TCP connection to establish.
      * Note: nodus_tcp_poll() may free conn via on_disconnect callback
@@ -1021,7 +1030,7 @@ static int do_connect_one(nodus_client_t *client, int server_idx) {
                 ep->ip, ep->port, elapsed, conn ? (int)conn->state : -1);
         if (client->conn) {
             nodus_tcp_disconnect(tcp, (nodus_tcp_conn_t *)client->conn);
-            client->conn = NULL;
+            client_set_conn(client, NULL);
         }
         return -1;
     }
@@ -1048,7 +1057,7 @@ static int do_connect_one(nodus_client_t *client, int server_idx) {
         fprintf(stderr, "[NODUS_CLIENT] Auth FAILED to %s:%d\n", ep->ip, ep->port);
         if (client->conn) {
             nodus_tcp_disconnect(tcp, (nodus_tcp_conn_t *)client->conn);
-            client->conn = NULL;
+            client_set_conn(client, NULL);
         }
         return -1;
     }
@@ -1229,7 +1238,7 @@ void nodus_client_suspend(nodus_client_t *client) {
     if (client->conn && client->tcp) {
         nodus_tcp_disconnect((nodus_tcp_t *)client->tcp,
                               (nodus_tcp_conn_t *)client->conn);
-        client->conn = NULL;
+        client_set_conn(client, NULL);
     }
     client->state = NODUS_CLIENT_DISCONNECTED;
     pthread_mutex_unlock(&client->poll_mutex);
@@ -1294,7 +1303,7 @@ void nodus_client_force_disconnect(nodus_client_t *client) {
         nodus_tcp_disconnect((nodus_tcp_t *)client->tcp,
                               (nodus_tcp_conn_t *)client->conn);
     }
-    client->conn = NULL;
+    client_set_conn(client, NULL);
 #ifndef __EMSCRIPTEN__
     pthread_mutex_unlock(&client->poll_mutex);
 #endif
@@ -1309,7 +1318,7 @@ void nodus_client_close(nodus_client_t *client) {
     if (client->conn && client->tcp) {
         nodus_tcp_disconnect((nodus_tcp_t *)client->tcp,
                               (nodus_tcp_conn_t *)client->conn);
-        client->conn = NULL;
+        client_set_conn(client, NULL);
     }
 
     if (client->tcp) {
