@@ -2979,6 +2979,38 @@ static int t_retain_blocks_node_init(void)
     return 0;
 }
 
+/**
+ * BUGS.md Z-49 (Kurultay 58 summary, rule 10): the node's mempool
+ * configuration has keep_invalid_txs_in_cache false, so a CheckTx
+ * refusal (the Z-49 input-absent code 101 among them) leaves the
+ * duplicate cache and the same bytes are judged again once the input
+ * exists. TODAY this holds by the ZERO default of
+ * cmt_mempool_config_default (shared/dnac/cmt_mem.c); the case guards
+ * against a later change of that default. Flags: none. Leaves: the
+ * fixture's temp directory (removed by gfx_close). Can falsely pass: it
+ * reads the stored configuration, not the mempool's behaviour (that is
+ * test_cmt_mem.c's t_keep_invalid_txs_in_cache), and it cannot tell the
+ * default from the explicit assignment.
+ */
+static int t_mempool_keep_invalid_false(void)
+{
+    gfx_t                  g;
+    nodus_cmt_node_opts_t  o;
+    nodus_cmt_node_t      *n;
+
+    CHECK(gfx_open(&g, "keepinv") == 0, "version-3 fixture");
+    n = (nodus_cmt_node_t *)calloc(1, sizeof(*n));
+    CHECK(n != NULL, "alloc");
+    opts_default(&g, &o);
+    CHECK(nodus_cmt_node_init(n, g.w, &o) == CMT_OK, "the node starts");
+    CHECK(!n->mem_config.keep_invalid_txs_in_cache,
+          "the node's mempool does not keep refused transactions cached");
+    nodus_cmt_node_release(n);
+    free(n);
+    gfx_close(&g);
+    return 0;
+}
+
 #ifdef NODUS_EVM_ENABLED
 /**
  * HF-9 WP5 (plan §11): the node's OWN executor carries the shadow run's
@@ -3201,6 +3233,7 @@ int main(void)
         { "retain_height_arith",      t_retain_height_arith      },
         { "retain_blocks_check",      t_retain_blocks_check      },
         { "retain_blocks_node_init",  t_retain_blocks_node_init  },
+        { "mempool_keep_invalid_false", t_mempool_keep_invalid_false },
 #ifdef NODUS_EVM_ENABLED
         { "block_saved_hook_bound",   t_block_saved_hook_bound   },
 #endif
