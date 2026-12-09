@@ -4622,8 +4622,13 @@ static int rtn_core_utxo_fetch(nodus_witness_t *w, uint32_t dom,
             "WHERE nullifier = ?1 AND domain_id = ?2", -1, &st, NULL)
         != SQLITE_OK)
         return -1;
-    sqlite3_bind_blob(st, 1, key, 64, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, (sqlite3_int64)dom);
+    /* a failed bind leaves the parameter NULL, the step finds no row and
+     * the fault would read as "absent" - never a value */
+    if (sqlite3_bind_blob(st, 1, key, 64, SQLITE_TRANSIENT) != SQLITE_OK ||
+        sqlite3_bind_int64(st, 2, (sqlite3_int64)dom) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
     int rc = sqlite3_step(st);
     int out;
     if (rc == SQLITE_ROW)
