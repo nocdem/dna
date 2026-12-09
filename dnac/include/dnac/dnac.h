@@ -1090,20 +1090,7 @@ typedef enum {
                                           *   CHAIN_CONFIG path: the vote
                                           *   mechanism does not exist
                                           *   before its own height. */
-#ifdef DNAC_TEST_KNOWS_ID_28
-    /* TEST-ONLY build flag (nodus/tests/test_gov_vote.c, plan docs/plans/
-     * approved/2026-12-09-hf11.md §2.6 "generation gate" / "step 1a"): a
-     * binary that already KNOWS the next fork's id 28 — its id space ends
-     * at 28 — so the test can judge one and the same item on a binary that
-     * knows the id and on this build, which does not, and require
-     * identical verdicts. It adds no rule, no value and no case for id 28:
-     * the id-agnostic rules and the transition gate must not consult the
-     * id's meaning. Production builds never define it. */
-    DNAC_CFG_TEST_ID_28            = 28,
-    DNAC_CFG_PARAM_MAX_ID          = DNAC_CFG_TEST_ID_28
-#else
     DNAC_CFG_PARAM_MAX_ID          = DNAC_CFG_RULESET_GEN_GOV
-#endif
 } dnac_chain_config_param_id_t;
 
 /** The chain-config parameters the RUNNING consensus reads — the one list
@@ -2129,15 +2116,9 @@ _Static_assert(DNAC_CFG_RULESET_GEN_TRIE == 24 &&
                "HF-9 param ids (plan §7.1: next free id 23 -> 24, 25)");
 _Static_assert(DNAC_CFG_RULESET_GEN_SLASH == 26,
                "HF-10 param id (plan §4.1: next free id 25 -> 26)");
-#ifndef DNAC_TEST_KNOWS_ID_28
 _Static_assert(DNAC_CFG_RULESET_GEN_GOV == 27 &&
                DNAC_CFG_PARAM_MAX_ID == DNAC_CFG_RULESET_GEN_GOV,
                "HF-11 param id (plan §2.4: next free id 26 -> 27)");
-#else
-_Static_assert(DNAC_CFG_RULESET_GEN_GOV == 27 &&
-               DNAC_CFG_PARAM_MAX_ID == 28,
-               "HF-11 param id 27, test-only id space ending at 28");
-#endif
 _Static_assert(DNAC_CFG_RULESET_GEN_GOV_D <= 0x7FFFFFFFFFFFFFFFULL,
                "D8 must fit SQLite int64 (top bit cleared by construction)");
 _Static_assert(DNAC_CFG_RULESET_GEN_GOV_D != DNAC_CFG_RULESET_GEN2_D2 &&

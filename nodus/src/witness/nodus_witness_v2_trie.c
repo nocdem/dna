@@ -1537,9 +1537,18 @@ static int dirty_next(void *vctx, tkey_t *k, sqlite3_int64 *ik) {
         if (!ty || strcmp(ty, "blob") != 0) return -1;
         int bl = sqlite3_column_bytes(d->dq, 0);
         const void *bp = sqlite3_column_blob(d->dq, 0);
-        if (bl < 1 || bl > 64 || !bp) return -1;
-        /* legs 9, 11, 12 hold exactly a 64-byte hash */
-        if (leg_is_g7(d->leg) && bl != 64) return -1;
+        if (!bp) return -1;
+        if (d->leg == NODUS_V2_TRIE_LEG_GOVPROP) {
+            /* HF-11 L14: exactly the 12-byte proposal key */
+            if (bl != 12) return -1;
+        } else if (d->leg == NODUS_V2_TRIE_LEG_GOVVOTE) {
+            /* HF-11 L15: exactly the 76-byte vote key */
+            if (bl != 76) return -1;
+        } else {
+            if (bl < 1 || bl > 64) return -1;
+            /* legs 9, 11, 12 hold exactly a 64-byte hash */
+            if (leg_is_g7(d->leg) && bl != 64) return -1;
+        }
         memcpy(k->b, bp, (size_t)bl);
         k->len = (size_t)bl;
     }

@@ -71,8 +71,16 @@
 
 #define CC_PURPOSE_TAG_LEN          16
 #ifdef DNAC_TEST_KNOWS_ID_28
-#define CC_PARAM_MAX_ID            28     /* TEST-ONLY: a binary that knows
-                                           * the next fork's id (dnac.h) */
+/* TEST-ONLY (nodus/tests/test_gov_vote.c, plan docs/plans/approved/2026-12-09-
+ * hf11.md §2.6): a binary that already KNOWS the next fork's id 28 — this
+ * TU's id space ends at 28 — so one item is judged by a binary that knows the
+ * id and by this build, which does not, with identical verdicts required. It
+ * adds no rule, value or case for id 28. dnac.h's DNAC_CFG_PARAM_MAX_ID (and
+ * with it the sizes inside nodus_witness_t, nodus_witness.h:613-614) is NOT
+ * changed — a different layout between this TU and the test would corrupt
+ * the handle; so CC_PARAM_SLOTS below stays at DNAC_CFG_PARAM_MAX_ID + 1 and
+ * id 28 is never cached. Production builds never define the flag. */
+#define CC_PARAM_MAX_ID            28
 #else
 #define CC_PARAM_MAX_ID            27
 #endif
@@ -123,7 +131,10 @@
  * 27 -> 28 (id 27 RULESET_GEN_GOV) through the same derivation. Slot 16 stays:
  * RETIRED id 16 is still READ (any committed row refuses the param-18
  * vote). */
-#define CC_PARAM_SLOTS              (CC_PARAM_MAX_ID + 1)
+#define CC_PARAM_SLOTS              (DNAC_CFG_PARAM_MAX_ID + 1)  /* the
+                                          * nodus_witness_t array size; ==
+                                          * CC_PARAM_MAX_ID + 1 in every
+                                          * production build */
 /* CC_MAX_TXS_HARD_CAP RETIRED (R3 W4-C delta 2) with CC_PARAM_MAX_TXS —
  * no live consumer; the id space stays 1..CC_PARAM_MAX_ID unchanged. */
 /* CC_MIN/MAX_BLOCK_INTERVAL_SEC removed (0.20.3) with their one consumer,
@@ -182,8 +193,10 @@ _Static_assert(CC_MAX_ACTIVE == DNAC_CC_WIRE_MAX_SLOTS,
                "CC_MAX_ACTIVE drift vs shared wire slot cap");
 _Static_assert(CC_COMMITTEE_SIZE == DNAC_COMMITTEE_SIZE,
                "CC_COMMITTEE_SIZE drift vs dnac initial seat count");
+#ifndef DNAC_TEST_KNOWS_ID_28
 _Static_assert(CC_PARAM_MAX_ID == DNAC_CFG_PARAM_MAX_ID,
                "CC_PARAM_MAX_ID drift vs dnac param allowlist");
+#endif
 _Static_assert(CC_PARAM_TARGET_ACTIVE == DNAC_CFG_TARGET_ACTIVE_COUNT,
                "CC_PARAM_TARGET_ACTIVE drift vs dnac param id");
 _Static_assert(CC_MIN_TARGET_ACTIVE == DNAC_CFG_MIN_TARGET_ACTIVE,
