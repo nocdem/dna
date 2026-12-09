@@ -2161,7 +2161,8 @@ int nodus_witness_db_ensure_v2s17_indexes(nodus_witness_t *w) {
         ver != NODUS_V2_SCHEMA_VERSION_S18 &&
         ver != NODUS_V2_SCHEMA_VERSION_S19 &&
         ver != NODUS_V2_SCHEMA_VERSION_S20 &&
-        ver != NODUS_V2_SCHEMA_VERSION_S21) return 0;   /* not this rung */
+        ver != NODUS_V2_SCHEMA_VERSION_S21 &&
+        ver != NODUS_V2_SCHEMA_VERSION_S22) return 0;   /* not this rung */
     int have = s17_log_indexes_ok(w);
     if (have < 0) return -1;
     if (have == 1) return 0;                            /* idempotent    */

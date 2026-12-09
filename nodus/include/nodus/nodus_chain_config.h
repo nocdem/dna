@@ -592,10 +592,11 @@ typedef struct {
  * cosmos-sdk v0.53.4 x/gov/keeper/tally.go:145-210): no committee power
  * fails; the power that voted (yes + no + abstain + veto) below 1/3 of the
  * committee's fails; nothing but abstentions fails; no-with-veto above 1/3
- * of the power that voted fails; yes + no = 0 fails; then the chain-rule
- * class passes at 3 * yes >= 2 * (yes + no) and the settings class at yes >
- * no (abstain outside both). Every sum and product is checked; an overflow
- * can pass nothing. Pure.
+ * of the power that voted fails; yes + no + veto = 0 fails; then the
+ * chain-rule class passes at 3 * yes >= 2 * (yes + no + veto) and the
+ * settings class at yes > no + veto (abstain outside both; no-with-veto
+ * counts against the proposal like a no, tally.go:204). Every sum and
+ * product is checked; an overflow can pass nothing. Pure.
  * @return 1 pass / 0 fail / -1 NULL argument.
  */
 int nodus_gov_tally_decide(int chain_rule_class,

@@ -369,7 +369,7 @@ extern "C" {
  *  generation, 8, built on the SLASH generation — the on-chain
  *  stake-weighted governance vote. SYSTEM v14 / CORE v13: generation 7's
  *  descriptors with ruleset_version bumped once each and the two new SYSTEM
- *  rule ids GOV_PROPOSE / GOV_VOTE (the SYSTEM policy prices ops 1..13),
+ *  rule ids GOV_PROPOSE / GOV_VOTE (the SYSTEM policy prices ops 1..9, 12, 13),
  *  the vote literal D8 (dnac.h DNAC_CFG_RULESET_GEN_GOV_D, chain_config
  *  param 27) and its edge (nodus_witness_v2_apply.c phase_6b_gen8_edge, end
  *  of block A-1: the registry switch 7 -> 8, the empty legs 14-15 and the

@@ -5398,7 +5398,8 @@ static int phase_6b_evm_activation(nodus_witness_t *w, nodus_v2_block_t *blk,
              ver != NODUS_V2_SCHEMA_VERSION_S19 &&
              ver != NODUS_V2_SCHEMA_VERSION_S20 &&    /* HF-9: S19 + the
                                                        * supply totals */
-             ver != NODUS_V2_SCHEMA_VERSION_S21)) {   /* HF-10: the live
+             ver != NODUS_V2_SCHEMA_VERSION_S21 &&
+             ver != NODUS_V2_SCHEMA_VERSION_S22)) {   /* HF-10/11: the live
                                                        * rung (S20 + the
                                                        * slash / evidence
                                                        * tables, gate 2,
@@ -5563,7 +5564,8 @@ static int phase_6b_gen4_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
             (ver != NODUS_V2_SCHEMA_VERSION_S18 &&
              ver != NODUS_V2_SCHEMA_VERSION_S19 &&
              ver != NODUS_V2_SCHEMA_VERSION_S20 &&    /* HF-9              */
-             ver != NODUS_V2_SCHEMA_VERSION_S21)) {   /* HF-10: the live
+             ver != NODUS_V2_SCHEMA_VERSION_S21 &&
+             ver != NODUS_V2_SCHEMA_VERSION_S22)) {   /* HF-10/11: the live
                                                        * rung */
             V2AP_FAULT("phase 6b''': the generation-4 edge needs schema "
                        "S18, S19, S20 or S21; this node's database is at "
@@ -5764,7 +5766,8 @@ static int phase_6b_gen5_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
         if (nodus_witness_db_schema_version(w, &ver) != 0 ||
             (ver != NODUS_V2_SCHEMA_VERSION_S19 &&
              ver != NODUS_V2_SCHEMA_VERSION_S20 &&
-             ver != NODUS_V2_SCHEMA_VERSION_S21)) {   /* HF-10: the live
+             ver != NODUS_V2_SCHEMA_VERSION_S21 &&
+             ver != NODUS_V2_SCHEMA_VERSION_S22)) {   /* HF-10/11: the live
                                                        * rung */
             V2AP_FAULT("phase 6b'''': the generation-5 edge needs schema "
                        "S19, S20 or S21; this node's database is at %u",
@@ -5958,9 +5961,10 @@ static int phase_6b_gen6_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
          * triggers writes a key) */
         if (nodus_witness_db_schema_version(w, &ver) != 0 ||
             (ver != NODUS_V2_SCHEMA_VERSION_S20 &&
-             ver != NODUS_V2_SCHEMA_VERSION_S21)) {
+             ver != NODUS_V2_SCHEMA_VERSION_S21 &&
+             ver != NODUS_V2_SCHEMA_VERSION_S22)) {
             V2AP_FAULT("phase 6b''''': the generation-6 edge needs schema "
-                       "S20 or S21; this node's database is at %u",
+                       "S20, S21 or S22; this node's database is at %u",
                        (unsigned)ver);
             return -2;
         }
@@ -6131,9 +6135,10 @@ static int phase_6b_gen7_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
     {
         uint32_t ver = 0;
         if (nodus_witness_db_schema_version(w, &ver) != 0 ||
-            ver != NODUS_V2_SCHEMA_VERSION_S21) {
+            (ver != NODUS_V2_SCHEMA_VERSION_S21 &&
+             ver != NODUS_V2_SCHEMA_VERSION_S22)) {
             V2AP_FAULT("phase 6b'''''': the generation-7 edge needs schema "
-                       "S21 exactly; this node's database is at %u",
+                       "S21 or S22; this node's database is at %u",
                        (unsigned)ver);
             return -2;
         }
@@ -6218,9 +6223,10 @@ static int phase_6b_gen7_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
  *      transaction, so a rolled-back A-1 leaves it 0. It does NOT clear
  *      v2_trie_dirty / v2_trie_dirty2: the L1-L13 keys captured earlier in
  *      A-1 stay for the 8-pre flush;
- *   5. SYSTEM and CORE are declared touched — the SYSTEM composition
- *      changes and the CORE ruleset version moves; phase 8's untouched-
- *      domain guard would otherwise refuse A-1 on every node.
+ *   5. SYSTEM and CORE are declared touched — the CORE ruleset version
+ *      moves (and, once the root-composition package lands, the SYSTEM
+ *      composition); phase 8's untouched-domain guard would otherwise
+ *      refuse A-1 on every node.
  * There is no FinalizeBlock side effect (unlike generation 7's evidence
  * parameters): the edge answers nothing to the host.
  *
@@ -6422,6 +6428,59 @@ static int phase_gov_unknown_stop(nodus_witness_t *w, nodus_v2_block_t *blk,
  * seat) x seats — bounded by set size, not chain age (G13).
  * @return 0 / -2 node FAULT (reason written).
  */
+int nodus_witness_v2_gov_rejudge(nodus_witness_t *w, uint8_t param_id,
+                                 uint32_t generation, uint64_t tally_height,
+                                 uint64_t new_value, uint64_t effective,
+                                 uint64_t nonce) {
+    if (!w || !w->db) return -2;
+    char reason[NODUS_V2_APPLY_REASON_MAX];
+    const size_t reason_size = sizeof(reason);
+    reason[0] = '\0';
+    nodus_cc_state_facts_t f;
+    memset(&f, 0, sizeof(f));
+    uint8_t v = 0;
+    if (env_hf2_active(w, tally_height, &f.hf2_active, reason,
+                       reason_size) != 0 ||
+        env_ruleset_gen2_voted(w, &f.ruleset_gen2_voted, reason,
+                               reason_size) != 0 ||
+        env_ruleset_gen_storage_voted(w, &f.ruleset_gen_storage_voted,
+                                      reason, reason_size) != 0 ||
+        env_ruleset_gen_roles_voted(w, &f.ruleset_gen_roles_voted, reason,
+                                    reason_size) != 0 ||
+        env_ruleset_gen_roots_voted(w, &f.ruleset_gen_roots_voted, reason,
+                                    reason_size) != 0 ||
+        env_ruleset_gen_trie_voted(w, &f.ruleset_gen_trie_voted, reason,
+                                   reason_size) != 0 ||
+        env_ruleset_gen_slash_voted(w, &f.ruleset_gen_slash_voted, reason,
+                                    reason_size) != 0 ||
+        env_ruleset_gen_gov_voted(w, &v, reason, reason_size) != 0)
+        return -2;
+    f.ruleset_gen_gov_voted = v;
+    {   /* HF-3, the gas price and the EVM / ML-DSA single-use facts */
+        nodus_rt_exec_ctx_t tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        if (env_evm_facts(w, tally_height, &tmp, reason, reason_size) != 0)
+            return -2;
+        f.hf3_active = tmp.hf3_active;
+        f.gas_price_on = tmp.gas_price_on;
+        f.evm_active_voted = tmp.evm_active_voted;
+        f.mldsa_active_voted = tmp.mldsa_active_voted;
+    }
+    f.judging_generation = generation;
+    /* signed_at / valid_before are not stored with the proposal: they were
+     * bounded at admission, so neutral values keep only the id's own value
+     * range and the int64 bounds in play */
+    if (nodus_chain_config_scalar_rules(param_id, new_value, 1,
+                                        (uint64_t)INT64_MAX, effective,
+                                        nonce) != 0)
+        return -1;
+    if (param_id == DNAC_CFG_TARGET_ACTIVE_COUNT &&
+        new_value > NODUS_V2_ACTIVE_SET_MAX)
+        return -1;
+    return nodus_chain_config_stateful_rules_ex(param_id, effective, &f) == 0
+        ? 0 : -1;
+}
+
 static int phase_6d_gov_tally(nodus_witness_t *w, nodus_v2_block_t *blk,
                               uint32_t block_start_gen,
                               dom_ctx_t *doms, size_t n_dom) {
@@ -6522,6 +6581,20 @@ static int phase_6d_gov_tally(nodus_witness_t *w, nodus_v2_block_t *blk,
             if (nodus_gov_effective_rules(param_id, block_start_gen, h,
                                           effective) != 0)
                 failed = 1;
+            if (!failed && nodus_cc_id_defined(param_id, block_start_gen)) {
+                /* a DEFINED id: the admission rules again over the facts
+                 * at T (single use included — rows written earlier in
+                 * this same phase count) */
+                int jr = nodus_witness_v2_gov_rejudge(
+                    w, param_id, block_start_gen, h, p->new_value,
+                    effective, p->nonce);
+                if (jr == -2) {
+                    V2AP_FAULT("phase 6d'': re-judging a passed proposal "
+                               "failed on this node (state unreadable)");
+                    goto out;
+                }
+                if (jr != 0) failed = 1;
+            }
             if (!failed && !nodus_cc_id_defined(param_id, block_start_gen)) {
                 uint64_t rows = 0;
                 if (nodus_chain_config_id_rows(w, param_id, &rows) != 0) {
@@ -6657,7 +6730,8 @@ static int v2_apply_block_body(nodus_witness_t *w, nodus_v2_block_t *blk) {
              ver != NODUS_V2_SCHEMA_VERSION_S19 &&
              ver != NODUS_V2_SCHEMA_VERSION_S20 &&    /* HF-9: S19 + the
                                                        * supply totals */
-             ver != NODUS_V2_SCHEMA_VERSION_S21)) {   /* HF-10: the live
+             ver != NODUS_V2_SCHEMA_VERSION_S21 &&
+             ver != NODUS_V2_SCHEMA_VERSION_S22)) {   /* HF-10/11: the live
                                                        * rung (S20 + the
                                                        * slash / evidence
                                                        * tables, gate 2,
@@ -9283,7 +9357,8 @@ int nodus_witness_v2_genesis_cmt(nodus_witness_t *w,
          ver != NODUS_V2_SCHEMA_VERSION_S19 &&
          ver != NODUS_V2_SCHEMA_VERSION_S20 &&    /* HF-9: S19 + the supply
                                                    * totals */
-         ver != NODUS_V2_SCHEMA_VERSION_S21)) {   /* HF-10: the live rung
+         ver != NODUS_V2_SCHEMA_VERSION_S21 &&
+             ver != NODUS_V2_SCHEMA_VERSION_S22)) {   /* HF-10/11: the live rung
                                                    * (S20 + the slash /
                                                    * evidence tables, the
                                                    * second gate, the

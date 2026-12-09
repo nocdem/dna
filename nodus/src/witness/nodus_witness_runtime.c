@@ -393,8 +393,15 @@ static int sys_policy_build(dna_meter_policy_t *p, uint32_t max_op) {
      * HF-4: `max_op` is the generation's own bound (SYS_POLICY_MAX_OP_*);
      * generation 1 passes 7, so its policy is byte-identical to the
      * pre-HF-4 one (pinned: SYS_METER_POLICY_DIGEST). */
-    for (uint32_t op = 1; op <= max_op; op++)
+    for (uint32_t op = 1; op <= max_op; op++) {
+        /* HF-11: op 10 (ROTATE_CONSENSUS_KEY, retired — the khan's decision
+         * 2026-10-13-kurultay-18-summary.md item 1: "no SYSTEM policy
+         * prices op 10") and op 11 (TRANSFER_OWNER, reserved) stay
+         * unpriced when a generation prices up to op 13. Generations 1-7
+         * stop at op 9, so nothing below moves. */
+        if (op == DNA_SYSRULE_ROTATE_CONSENSUS_KEY || op == 11u) continue;
         if (dna_meter_op_set(p, op, 1) != 0) return -1;
+    }
     return dna_meter_policy_seal(p);
 }
 
@@ -856,13 +863,12 @@ static const uint32_t SYS_RULES_GGV[11] = {
 
 /* HF-11 — the GEN_GOV SYSTEM (v14) metering policy: generation 7's policy
  * (shape v2, seven scalar weights 1, the 2 MiB max_block_env_bytes) with
- * the op set extended to 1..13 at weight 1. sys_policy_build prices every
- * op 1..max_op, so ops 10 and 11 are priced although no generation owns
- * them (admission refuses an unowned op — rt_owns_runtime_op — before any
- * price is read; the EVM generation priced 1..9 against SYSTEM rules
- * {1..6} the same way). Its own sealed object and pinned literal per
- * generation (selfcheck requires each SYSTEM entry's policy to be ITS
- * generation's). Digest = meter_policy_identity(13) of
+ * op set {1..9, 12, 13} at weight 1: sys_policy_build skips op 10
+ * (retired — the khan's "no SYSTEM policy prices op 10") and op 11
+ * (reserved), so exactly the owned ops are priced. Its own sealed object
+ * and pinned literal per generation (selfcheck requires each SYSTEM
+ * entry's policy to be ITS generation's). Digest = the NDS.METPOLID.v1
+ * identity of that op set, computed with the layout helper of
  * shared/dnac/tests/hf9_vote_oracle.py (whose meter_policy_identity(9)
  * reproduces the pinned NODUS_PIN_G5_SYS_METER_POLICY_DIGEST_INIT);
  * selfcheck re-derives it on every start. */
@@ -870,15 +876,15 @@ static const uint32_t SYS_RULES_GGV[11] = {
 static dna_meter_policy_t g_sys_policy_ggv;
 static int g_sys_policy_ggv_ready = 0;
 static const uint8_t SYS_METER_POLICY_DIGEST_GGV[DNA_DOM_HASH_LEN] = {
-    /* meter_policy_identity(13) of hf9_vote_oracle.py (9caca56f…c97aa) */
-    0x9c, 0xac, 0xa5, 0x6f, 0x62, 0x41, 0x9b, 0xf9,
-    0xd1, 0xba, 0x28, 0xea, 0xaa, 0x71, 0x6d, 0xd3,
-    0xea, 0x7a, 0x4e, 0x81, 0x7e, 0x97, 0xe0, 0x3a,
-    0x98, 0x17, 0xd8, 0x22, 0xb9, 0x7d, 0xc0, 0x25,
-    0x07, 0xa1, 0x7d, 0xa6, 0x6d, 0x37, 0x8d, 0x9d,
-    0x3e, 0x31, 0x20, 0xc2, 0x1c, 0x2a, 0xc8, 0xe8,
-    0xd5, 0x15, 0x4b, 0xbb, 0xd6, 0x81, 0x74, 0x0c,
-    0x16, 0x97, 0x51, 0x7a, 0x93, 0x1c, 0x97, 0xaa
+    /* ops {1..9, 12, 13} (b958ab9d…41ffbc) */
+    0xb9, 0x58, 0xab, 0x9d, 0x41, 0xa3, 0x27, 0xa1,
+    0xe7, 0xba, 0x82, 0xe5, 0x3f, 0xb7, 0xa2, 0x7f,
+    0xed, 0x6b, 0xd1, 0x6d, 0xce, 0x02, 0xb3, 0x26,
+    0xe9, 0xe6, 0x31, 0x86, 0x43, 0x6c, 0x27, 0x08,
+    0x1b, 0x8b, 0x82, 0x8c, 0xda, 0xf1, 0x6d, 0x62,
+    0x5e, 0x11, 0x5c, 0xd6, 0xac, 0xdd, 0xde, 0xa7,
+    0x0d, 0xfd, 0xc0, 0x72, 0x95, 0xe2, 0x1f, 0xec,
+    0x30, 0xa8, 0x55, 0xda, 0x87, 0x41, 0xff, 0xbc
 };
 
 /* HF-11 — the GEN_GOV pins (plan §2.4: "SYSTEM and CORE descriptors bumped
@@ -900,15 +906,15 @@ static const uint8_t SYS_METER_POLICY_DIGEST_GGV[DNA_DOM_HASH_LEN] = {
  * through the descriptor code, so a build whose tables disagree with them
  * refuses to start. */
 static const uint8_t SYS_RULESET_HASH_GGV[DNA_DOM_HASH_LEN] = {
-    /* GEN_GOV SYSTEM v14 ruleset_hash (b391097b…ac4a7) */
-    0xb3, 0x91, 0x09, 0x7b, 0xc8, 0x48, 0x93, 0xf1,
-    0x5b, 0x67, 0x18, 0xee, 0x42, 0xa2, 0xe1, 0x3f,
-    0xa6, 0xe3, 0xfe, 0xd8, 0x5c, 0x6e, 0x33, 0xee,
-    0xc5, 0xfd, 0x8d, 0x74, 0x13, 0x11, 0xe5, 0xe7,
-    0x45, 0x5e, 0x46, 0x4e, 0x31, 0xd9, 0x90, 0x41,
-    0x4f, 0x17, 0x54, 0x0d, 0x24, 0xf7, 0x81, 0x1e,
-    0x05, 0xa4, 0x50, 0xd4, 0xf0, 0x20, 0xe4, 0xfe,
-    0x98, 0x4e, 0x8a, 0x32, 0xb8, 0x3a, 0xc4, 0xa7
+    /* GEN_GOV SYSTEM v14 ruleset_hash (78bc4adc…d223) */
+    0x78, 0xbc, 0x4a, 0xdc, 0xc2, 0x22, 0x39, 0xa1,
+    0xa6, 0xeb, 0x05, 0xb1, 0x88, 0xf7, 0x2a, 0x8b,
+    0x3c, 0x4c, 0xb8, 0xf5, 0x95, 0x6a, 0xd5, 0xd9,
+    0xa8, 0xff, 0x54, 0xe2, 0xdf, 0x8c, 0x11, 0x23,
+    0x0c, 0x8b, 0x7e, 0x6d, 0xc5, 0xa1, 0xd5, 0xde,
+    0xde, 0xbd, 0x8d, 0xbb, 0x2d, 0x2d, 0xbd, 0xde,
+    0x10, 0x42, 0x4c, 0xf1, 0x1a, 0x57, 0x92, 0x1a,
+    0xe0, 0x40, 0x5b, 0x11, 0x32, 0xf7, 0xd2, 0x23
 };
 static const uint8_t CORE_RULESET_HASH_GGV[DNA_DOM_HASH_LEN] = {
     /* GEN_GOV CORE v13 ruleset_hash (8d4fa677…103e) */
@@ -1717,8 +1723,10 @@ static const nodus_domain_runtime_t BUILTIN[] = {
      * descriptors bump ruleset_version once. What the generation changes
      * lives in the readers of rt->generation (`>= NODUS_RT_GEN_GOV`): the
      * two ops' read plans and execs, the transition gate of the
-     * CHAIN_CONFIG path, the tally phase, the unknown-parameter stop and
-     * the SYSTEM state-root composition. The version bump is itself a rule
+     * CHAIN_CONFIG path, the tally phase and the unknown-parameter stop.
+     * (The SYSTEM state-root composition is NOT yet changed: legs L14 /
+     * L15 are not composed into the root — a later package.) The version
+     * bump is itself a rule
      * (the generation-5 precedent): a pre-A SYSTEM / CORE leg names v13 /
      * v12 and fails preflight at A, which is the signing cutover. No EVM
      * slot. */
@@ -1751,7 +1759,10 @@ static const nodus_domain_runtime_t BUILTIN[] = {
             NODUS_RT_AUTHKIND_BIT(NODUS_RT_AUTHKIND_DSA87_MSIG_V1),
         .read_plan = nodus_rt_system_read_plan,
         .exec      = nodus_rt_system_exec,
-        .state_root   = nodus_rt_system_state_root,  /* v9 by generation */
+        .state_root   = nodus_rt_system_state_root,  /* still "NDS.SYS.v8":
+                                          * legs L14 / L15 are NOT yet
+                                          * composed into the root (the
+                                          * root-composition package) */
         .payload_root = nodus_rt_system_payload_root,
         .asset_check = NULL,
         .claim_apply = NULL,

@@ -55,7 +55,8 @@
  *  G. The generation-8 runtime table (EVM builds): nodus_witness_runtime_
  *     selfcheck passes (it re-derives the pinned SYSTEM v14 / CORE v13
  *     hashes, the policy digest and the compiled D8); the descriptor owns
- *     the rule ids 12 and 13 and prices ops 1..13; generation 7's
+ *     the rule ids 12 and 13 and prices ops 1..9, 12, 13 (10 and 11
+ *     unpriced); generation 7's
  *     descriptors did not move.
  *  H. The GOV_PROPOSE / GOV_VOTE hooks over fabricated reads (bullet 1):
  *     the read plans (keys, ascending (op, key)), the CREATE / ABSENT
@@ -118,6 +119,7 @@
 #include "witness/nodus_witness_db.h"
 #include "witness/nodus_witness_runtime.h"
 #include "witness/nodus_witness_rt_native.h"
+#include "witness/nodus_witness_v2_apply.h"
 #include "witness/nodus_witness_v2_schema.h"
 #include "witness/nodus_witness_v2_trie.h"
 
@@ -497,7 +499,10 @@ static void t_runtime(void) {
     CHECK(s8->meter_policy != NULL);
     for (uint32_t op = 1; op <= 13; op++) {
         uint64_t w = 0;
-        CHECK(dna_meter_op_weight(s8->meter_policy, op, &w) == 0 && w == 1);
+        const int priced = dna_meter_op_weight(s8->meter_policy, op, &w) == 0;
+        /* 10 is retired and 11 reserved: no policy prices them */
+        CHECK(priced == (op != 10 && op != 11));
+        if (priced) CHECK(w == 1);
     }
     uint64_t d = 0;
     CHECK(nodus_runtime_gen8_vote_digest(&d) == 0);

@@ -1729,15 +1729,19 @@ int nodus_gov_tally_decide(int chain_rule_class,
             return 0;
         if (lhs > rhs) return 0;
     }
-    if (yes_no == 0) return 0;           /* yes + no = 0 fails */
-    if (chain_rule_class) {              /* yes >= 2/3 of (yes + no) */
+    /* the pass denominator is everything but abstain — yes + no + veto
+     * (cosmos tally.go:204, yes / (total - abstain); operator Q-5
+     * "cosmos-sdk shape"): a no-with-veto vote counts against the proposal
+     * like a no. non_abstain == 0 failed above. */
+    if (chain_rule_class) {              /* yes >= 2/3 of (yes + no + veto) */
         uint64_t lhs = 0, rhs = 0;
         if (dna_ck_mul_u64(c->yes, (uint64_t)DNAC_GOV_PASS_DEN, &lhs) != 0 ||
-            dna_ck_mul_u64(yes_no, (uint64_t)DNAC_GOV_PASS_NUM, &rhs) != 0)
+            dna_ck_mul_u64(non_abstain, (uint64_t)DNAC_GOV_PASS_NUM,
+                           &rhs) != 0)
             return 0;
         return lhs >= rhs ? 1 : 0;
     }
-    return c->yes > c->no ? 1 : 0;       /* settings class: yes > no */
+    return c->yes > (non_abstain - c->yes) ? 1 : 0;   /* yes > no + veto */
 }
 
 int nodus_cc_transition_rules(uint8_t param_id, uint32_t generation,
@@ -2076,6 +2080,40 @@ static int cc_appr_rules_chain_config(nodus_witness_t *w,
     cc_appr_cc_call_t c;
     cc_appr_parse_cc_call(call, &c);
 
+    /* HF-11 (plan §2.5 step 5; operator Q-12 and A5): the transition gate of
+     * the committee-approved path, judged on the generation that judges
+     * `h` (the committed SYSTEM registry after the tip) BEFORE the scalar
+     * rule — a seat on this binary never signs for an id the committed
+     * generation does not define, nor after A(HF-11) + 241 920 blocks, nor
+     * beyond the upper bound B. Below generation 8 it gates nothing. */
+    {
+        const nodus_domain_runtime_t *gate_rt = NULL;
+        if (nodus_witness_v2_runtime_for(w, DNA_DOMAIN_SYSTEM, 1,
+                                         &gate_rt) != 0 || !gate_rt) {
+            snprintf(reason, reason_size,
+                     "the SYSTEM runtime does not resolve on this node");
+            return -2;
+        }
+        uint64_t act = 0;
+        if (gate_rt->generation >= NODUS_RT_GEN_GOV) {
+            int ar = nodus_chain_config_gov_activation(w, &act);
+            if (ar < 0) {
+                snprintf(reason, reason_size,
+                         "the RULESET_GEN_GOV row is unreadable on this "
+                         "node");
+                return -2;
+            }
+            if (ar == 1) act = 0;
+        }
+        if (nodus_cc_transition_rules(c.param_id, gate_rt->generation, h,
+                                      act, c.effective) != 0) {
+            snprintf(reason, reason_size,
+                     "the committee-approved path is closed for this "
+                     "change (HF-11 transition)");
+            return -1;
+        }
+    }
+
     /* the SAME scalar authority the legacy apply and the V2 exec hook
      * both consume — id 1 (MAX_TXS_PER_BLOCK), since tokenomics-v3 P2
      * id 3 (INFLATION_START_BLOCK) and, since 0.20.3, id 2
@@ -2149,7 +2187,7 @@ static int cc_appr_rules_chain_config(nodus_witness_t *w,
          * evm_active_voted), derived here with the same discipline; and
          * (red-team 1 F5) the chain's initial height for param 14. */
         uint64_t v7 = 0, v9 = 0, v8 = 0, v5 = 0, v14 = 0, v16 = 0, v18 = 0,
-                 v22 = 0, v23 = 0, v24 = 0, v26 = 0;
+                 v22 = 0, v23 = 0, v24 = 0, v26 = 0, v27 = 0;
         int r7 =nodus_chain_config_get_u64(w, (uint8_t)CC_PARAM_HF2_ACTIVE,
                                             h, 0ULL, &v7);
         int r9 = nodus_chain_config_get_u64(w, (uint8_t)CC_PARAM_RULESET_GEN2,
@@ -2178,9 +2216,13 @@ static int cc_appr_rules_chain_config(nodus_witness_t *w,
         int r26 = nodus_chain_config_get_u64(
                       w, (uint8_t)CC_PARAM_RULESET_GEN_SLASH,
                       (uint64_t)INT64_MAX, 0ULL, &v26);
+        int r27 = nodus_chain_config_get_u64(
+                      w, (uint8_t)CC_PARAM_RULESET_GEN_GOV,
+                      (uint64_t)INT64_MAX, 0ULL, &v27);
         const nodus_domain_runtime_t *sys_rt = NULL;
         if (r7 < 0 || r9 < 0 || r8 < 0 || r5 < 0 || r14 < 0 || r16 < 0 ||
             r18 < 0 || r22 < 0 || r23 < 0 || r24 < 0 || r26 < 0 ||
+            r27 < 0 ||
             (v7 != 0ULL && v7 != CC_HF2_ACTIVE_ON) ||
             (v8 != 0ULL && v8 != CC_HF3_ACTIVE_ON)) {
             snprintf(reason, reason_size,
@@ -2206,6 +2248,7 @@ static int cc_appr_rules_chain_config(nodus_witness_t *w,
         facts.mldsa_active_voted = (uint8_t)(r23 == 0 ? 1u : 0u);
         facts.ruleset_gen_trie_voted = (uint8_t)(r24 == 0 ? 1u : 0u);
         facts.ruleset_gen_slash_voted = (uint8_t)(r26 == 0 ? 1u : 0u);
+        facts.ruleset_gen_gov_voted = (uint8_t)(r27 == 0 ? 1u : 0u);
         facts.judging_generation = sys_rt->generation;
         /* red-team 1 F5: the chain's first block height, from the stored
          * genesis document (nodus_witness_v2_chain_initial_height — the

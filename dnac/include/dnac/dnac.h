@@ -1946,7 +1946,7 @@ static inline uint8_t dnac_cfg_gen_highest_id(uint32_t generation) {
  *  TEST-BUILD OVERRIDE ONLY, and only TOGETHER with
  *  DNAC_HF6_FOUNDATION_OWNER (D8 binds the same owner). */
 #ifndef DNAC_CFG_RULESET_GEN_GOV_D
-#define DNAC_CFG_RULESET_GEN_GOV_D       0x1c64c841682bae69ULL /* D8, owner K8 (2045980313979170409) */
+#define DNAC_CFG_RULESET_GEN_GOV_D       0x6fa32cecf22bfb70ULL /* D8, owner K8 (8044322755600710512) */
 #endif
 
 /** HF-4 NAME_REGISTER price range (params 10-13), both inclusive:
