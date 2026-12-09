@@ -1262,36 +1262,40 @@ static void t_database(void) {
     {
         const uint64_t T = 200000, D2v = (uint64_t)DNAC_CFG_RULESET_GEN2_D2;
         const uint64_t eff9 = T + 40000 + 2;
+        /* the re-judge's verdict, printed when it is not the expected one
+         * (-1 refused, 0 valid, -2 node fault) */
+#define RJ(want, ...) do { \
+        int rj_ = nodus_witness_v2_gov_rejudge(w, __VA_ARGS__); \
+        if (rj_ != (want)) { \
+            fprintf(stderr, "rejudge returned %d, expected %d at %s:%d\n", \
+                    rj_, (want), __FILE__, __LINE__); \
+            printf("rejudge returned %d, expected %d at %s:%d\n", rj_, \
+                   (want), __FILE__, __LINE__); \
+            fflush(stdout); exit(1); } } while (0)
         w->chain_config_cache_warm = false;
         /* HF-2 not active yet: the proposal that was valid when HF-2 was
          * (or would be) on is refused at T */
-        CHECK(nodus_witness_v2_gov_rejudge(w, 9, NODUS_RT_GEN_GOV, T, D2v,
-                                           eff9, 1) == -1);
+        RJ(-1, 9, NODUS_RT_GEN_GOV, T, D2v, eff9, 1);
         ins_hist(w, 7, 1);                       /* HF2_ACTIVE on from 1 */
         w->chain_config_cache_warm = false;
-        CHECK(nodus_witness_v2_gov_rejudge(w, 9, NODUS_RT_GEN_GOV, T, D2v,
-                                           eff9, 1) == 0);
+        RJ(0, 9, NODUS_RT_GEN_GOV, T, D2v, eff9, 1);
         /* a wrong literal, a boundary effective: refused */
-        CHECK(nodus_witness_v2_gov_rejudge(w, 9, NODUS_RT_GEN_GOV, T,
-                                           D2v + 1, eff9, 1) == -1);
-        CHECK(nodus_witness_v2_gov_rejudge(w, 9, NODUS_RT_GEN_GOV, T, D2v,
-                                           2 * E_LEN * 1000, 1) == -1);
+        RJ(-1, 9, NODUS_RT_GEN_GOV, T, D2v + 1, eff9, 1);
+        RJ(-1, 9, NODUS_RT_GEN_GOV, T, D2v, 2 * E_LEN * 1000, 1);
         /* the single-use row of the id appears (an earlier proposal of the
          * same tally phase passed): the later one is refused, and the
          * history key it would use stays untouched */
         ins_hist(w, 9, eff9 + 3);
         w->chain_config_cache_warm = false;
-        CHECK(nodus_witness_v2_gov_rejudge(w, 9, NODUS_RT_GEN_GOV, T, D2v,
-                                           eff9, 1) == -1);
+        RJ(-1, 9, NODUS_RT_GEN_GOV, T, D2v, eff9, 1);
         CHECK(scalar(w, "SELECT COUNT(*) FROM chain_config_history WHERE "
                         "param_id = 9") == 1);
         /* TARGET_ACTIVE_COUNT above the active-set ceiling */
-        CHECK(nodus_witness_v2_gov_rejudge(w, 4, NODUS_RT_GEN_GOV, T,
-                                           (uint64_t)NODUS_V2_ACTIVE_SET_MAX + 1,
-                                           eff9, 1) == -1);
-        CHECK(nodus_witness_v2_gov_rejudge(w, 4, NODUS_RT_GEN_GOV, T,
-                                           (uint64_t)NODUS_V2_ACTIVE_SET_MAX,
-                                           eff9, 1) == 0);
+        RJ(-1, 4, NODUS_RT_GEN_GOV, T,
+           (uint64_t)NODUS_V2_ACTIVE_SET_MAX + 1, eff9, 1);
+        RJ(0, 4, NODUS_RT_GEN_GOV, T, (uint64_t)NODUS_V2_ACTIVE_SET_MAX,
+           eff9, 1);
+#undef RJ
     }
     teardown_witness(w, dp);
     printf("  J. database: S22, gates, legs L14/L15, tally access   OK\n");

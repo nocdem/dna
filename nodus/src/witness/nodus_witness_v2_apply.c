@@ -6457,15 +6457,31 @@ int nodus_witness_v2_gov_rejudge(nodus_witness_t *w, uint8_t param_id,
         env_ruleset_gen_gov_voted(w, &v, reason, reason_size) != 0)
         return -2;
     f.ruleset_gen_gov_voted = v;
-    {   /* HF-3, the gas price and the EVM / ML-DSA single-use facts */
-        nodus_rt_exec_ctx_t tmp;
-        memset(&tmp, 0, sizeof(tmp));
-        if (env_evm_facts(w, tally_height, &tmp, reason, reason_size) != 0)
+    {   /* HF-3, the gas price and the EVM / ML-DSA single-use facts — only
+         * the facts the stateful rules read (env_evm_facts also derives the
+         * block gas limit and the chain's initial height from the stored
+         * genesis document, which no rule here needs except param 14's) */
+        uint64_t price = 0, v14 = 0, v23 = 0;
+        if (env_hf3_active(w, tally_height, &f.hf3_active, reason,
+                           reason_size) != 0 ||
+            nodus_witness_v2_gas_price_at(w, tally_height, &price, reason,
+                                          reason_size) != 0)
             return -2;
-        f.hf3_active = tmp.hf3_active;
-        f.gas_price_on = tmp.gas_price_on;
-        f.evm_active_voted = tmp.evm_active_voted;
-        f.mldsa_active_voted = tmp.mldsa_active_voted;
+        f.gas_price_on = (price != 0) ? 1u : 0u;
+        int r14 = nodus_chain_config_get_u64(
+            w, (uint8_t)DNAC_CFG_EVM_ACTIVE, (uint64_t)INT64_MAX, 0ULL, &v14);
+        int r23 = nodus_chain_config_get_u64(
+            w, (uint8_t)DNAC_CFG_MLDSA_ACTIVE, (uint64_t)INT64_MAX, 0ULL,
+            &v23);
+        if (r14 < 0 || r23 < 0) return -2;
+        f.evm_active_voted = (r14 == 0) ? 1u : 0u;
+        f.mldsa_active_voted = (r23 == 0) ? 1u : 0u;
+        /* the EVM_ACTIVE rule's first-window check is the one reader of
+         * the initial height (param 14 only, as the 0x71 responder) */
+        if (param_id == DNAC_CFG_EVM_ACTIVE &&
+            nodus_witness_v2_chain_initial_height(
+                w, &f.chain_initial_height) != 0)
+            return -2;
     }
     f.judging_generation = generation;
     /* signed_at / valid_before are not stored with the proposal: they were
