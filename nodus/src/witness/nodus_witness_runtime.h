@@ -123,6 +123,17 @@ extern "C" {
  *  (shared/dnac/valbind_wire.h DNA_VALBIND_OP_ROTATE — the shared codec
  *  keeps the constant; the chain accepts no op-2 consent). */
 #define DNA_SYSRULE_ROTATE_CONSENSUS_KEY ((uint32_t)10)
+/** HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.5 steps 1, 2):
+ *  the two governance ops of the GEN_GOV (generation 8) SYSTEM descriptor,
+ *  owned by it only (earlier generations do not own them, so admission
+ *  refuses them there — rt_owns_runtime_op). The ids are the next free
+ *  SYSTEM rule ids after 10 (ROTATE_CONSENSUS_KEY, retired, never reused)
+ *  and 11 (reserved for TRANSFER_OWNER, K3).
+ *    GOV_PROPOSE — a seat of the governing committee proposes a parameter
+ *                  change (the CHAIN_CONFIG call + the proposer's seat);
+ *    GOV_VOTE    — a seat votes on an open proposal, once. */
+#define DNA_SYSRULE_GOV_PROPOSE      ((uint32_t)12)
+#define DNA_SYSRULE_GOV_VOTE         ((uint32_t)13)
 
 #define DNA_CORERULE_SPEND           ((uint32_t)1)
 #define DNA_CORERULE_BURN            ((uint32_t)2)
@@ -354,8 +365,25 @@ extern "C" {
  *  field); a param-26 vote is refused unless the registry is at this
  *  generation (nodus_chain_config_stateful_rules_ex, param-26 rule (c)). */
 #define NODUS_RT_GEN_SLASH_BASE      NODUS_RT_GEN_TRIE
+/** HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.4): the GOV
+ *  generation, 8, built on the SLASH generation — the on-chain
+ *  stake-weighted governance vote. SYSTEM v14 / CORE v13: generation 7's
+ *  descriptors with ruleset_version bumped once each and the two new SYSTEM
+ *  rule ids GOV_PROPOSE / GOV_VOTE (the SYSTEM policy prices ops 1..13),
+ *  the vote literal D8 (dnac.h DNAC_CFG_RULESET_GEN_GOV_D, chain_config
+ *  param 27) and its edge (nodus_witness_v2_apply.c phase_6b_gen8_edge, end
+ *  of block A-1: the registry switch 7 -> 8, the empty legs 14-15 and the
+ *  third capture gate). EVM-ONLY like generations 3-7. The number is
+ *  defined in every build; on a chain with no committed param-27 row no
+ *  registry reaches it, so each `>= NODUS_RT_GEN_GOV` test is false there. */
+#define NODUS_RT_GEN_GOV             ((uint32_t)8)
+/** The generation the GOV generation is built on and switches FROM. ONE
+ *  definition; committed by the vote literal (D8's base_generation field);
+ *  a param-27 vote is refused unless the registry is at this generation
+ *  (nodus_chain_config_stateful_rules_ex, param-27 rule (c)). */
+#define NODUS_RT_GEN_GOV_BASE        NODUS_RT_GEN_SLASH
 #ifdef NODUS_EVM_ENABLED
-#define NODUS_RT_GEN_MAX             NODUS_RT_GEN_SLASH
+#define NODUS_RT_GEN_MAX             NODUS_RT_GEN_GOV
 #else
 #define NODUS_RT_GEN_MAX             NODUS_RT_GEN_2
 #endif
@@ -746,6 +774,23 @@ typedef struct {
      * voted). UNMETERED for the same reason. One consumer: the SYSTEM
      * CHAIN_CONFIG exec, the param-26 single-use rule (a). */
     uint8_t        ruleset_gen_slash_voted;
+    /* HF-11 (plan §2.4): 1 when ANY chain_config param-27
+     * (RULESET_GEN_GOV) row exists, at any effective height, else 0 — the
+     * ruleset_gen_slash_voted contract above, verbatim (nodus_witness_v2_
+     * apply.c env_ruleset_gen_gov_voted). UNMETERED for the same reason.
+     * One consumer: the SYSTEM CHAIN_CONFIG exec, the param-27 single-use
+     * rule (a). */
+    uint8_t        ruleset_gen_gov_voted;
+    /* HF-11 (plan §2.5 step 5): the effective height A(HF-11) of the
+     * committed param-27 row, else 0 — read by the ENGINE (nodus_witness_
+     * v2_apply.c env_gov_activation, an unreadable row is a node FAULT,
+     * never a default) on the read_plan/exec ctx it builds, and only once
+     * a param-27 row exists (a chain that never voted HF-11 pays no extra
+     * read; the authorization-stage ctx leaves it 0 — no auth hook reads
+     * it). One consumer: the transition gate of the committee-approved
+     * CHAIN_CONFIG path (nodus_cc_transition_rules), which fails closed on
+     * 0 at generation >= 8. UNMETERED. */
+    uint64_t       gov_activation_height;
     /* HF-8 (design docs/plans/2026-10-07-delegate-name-required-design.md
      * rev 2 §1): 1 when the COMMITTED chain_config param 17
      * (DELEGATE_NAME_REQUIRED) is active at `global_height`, else 0. Read
@@ -1490,6 +1535,22 @@ int nodus_runtime_gen6_vote_digest(uint64_t *d_out);
  * @return 0 / -1 (NULL d_out, a generation-7 entry missing, digest failure).
  */
 int nodus_runtime_gen7_vote_digest(uint64_t *d_out);
+
+/**
+ * HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.4): the
+ * generation-8 vote value D8 — what the RULESET_GEN_GOV vote must name
+ * (dnac.h DNAC_CFG_RULESET_GEN_GOV_D) — re-derived through
+ * dna_rolegen_vote_digest from the compiled table: generation
+ * NODUS_RT_GEN_GOV (8), base NODUS_RT_GEN_GOV_BASE (7), that generation's
+ * SYSTEM (v14) and CORE (v13) ruleset hashes, DNAC_HF11_SWITCH_SPEC_VERSION,
+ * the compiled DNAC_HF6_FOUNDATION_OWNER and GEN8_VOTE_CONSTS
+ * (nodus_witness_runtime.c: the ten DNAC_GOV_* constants of dnac.h in the
+ * order documented at DNAC_CFG_RULESET_GEN_GOV_D). Selfcheck compares it
+ * with the literal; nothing in the vote path calls it. The
+ * nodus_runtime_gen7_vote_digest shape.
+ * @return 0 / -1 (NULL d_out, a generation-8 entry missing, digest failure).
+ */
+int nodus_runtime_gen8_vote_digest(uint64_t *d_out);
 #endif
 
 /* ── Nodus EVM: the ONE call-head decoder and the ONE pairing rule ──────────

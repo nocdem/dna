@@ -387,6 +387,14 @@ typedef struct {
                                    * CHAIN_CONFIG exec from
                                    * ctx.ruleset_gen_slash_voted (engine
                                    * env_ruleset_gen_slash_voted)         */
+    uint8_t  ruleset_gen_gov_voted; /* HF-11: any param-27 row, any
+                                   * height — the param-27 single use.
+                                   * Filled by the 0x71 approval
+                                   * responder (nodus_witness_chain_
+                                   * config.c) and by the SYSTEM
+                                   * CHAIN_CONFIG exec from
+                                   * ctx.ruleset_gen_gov_voted (engine
+                                   * env_ruleset_gen_gov_voted)           */
     uint32_t judging_generation;  /* the SYSTEM runtime judging the vote
                                    * (0 = synthetic / unresolved)         */
     /* red-team 1 F5: the chain's FIRST block height, derived from the
@@ -473,6 +481,12 @@ typedef struct {
  *     !`hf2_active`, (c) `judging_generation` is not NODUS_RT_GEN_SLASH_
  *     BASE (exactly 6), (d) effective == 0 or effective - 1 is an epoch
  *     boundary, or (e) effective itself is an epoch boundary;
+ *   - param 27 RULESET_GEN_GOV (HF-11, plan docs/plans/approved/2026-12-
+ *     09-hf11.md §2.4): param 26's rules over the generation-8 facts —
+ *     refused if (a) `ruleset_gen_gov_voted` (single use), (b)
+ *     !`hf2_active`, (c) `judging_generation` is not NODUS_RT_GEN_GOV_BASE
+ *     (exactly 7), (d) effective == 0 or effective - 1 is an epoch
+ *     boundary, or (e) effective itself is an epoch boundary;
  *   - param 25 STORAGE_COPIES (HF-9, plan §7.1): refused unless
  *     `judging_generation` >= NODUS_RT_GEN_TRIE (6). No single-use rule,
  *     no other fact read; the range [4, 16] is a scalar rule.
@@ -494,6 +508,146 @@ int nodus_chain_config_stateful_rules_ex(uint8_t param_id,
  * exported for the same single-authority reason.
  */
 uint64_t nodus_chain_config_grace_for_param(uint8_t param_id);
+
+/* ============================================================================
+ * HF-11 — on-chain governance rules (plan docs/plans/approved/2026-12-09-
+ * hf11.md §2.5 steps 1a, 3, 4, 5; operator answers 2026-12-08 / 2026-12-09).
+ * ========================================================================== */
+
+/**
+ * The id-INDEPENDENT bound step of every CHAIN_CONFIG-shaped call (plan step
+ * 1a (iii) rule (1); decision 2026-09-30-chain-config-int64-bounds.md): the
+ * tail of nodus_chain_config_scalar_rules — signed_at != 0, valid_before >
+ * effective, valid_before > signed_at, and nonce / signed_at / valid_before
+ * / effective each <= INT64_MAX. nodus_chain_config_scalar_rules calls it as
+ * its last step, so no pre-HF-11 verdict changes. Pure.
+ * @return 0 legal / -1.
+ */
+int nodus_cc_bounds_rules(uint64_t signed_at_block,
+                          uint64_t valid_before_block,
+                          uint64_t effective_block_height,
+                          uint64_t proposal_nonce);
+
+/**
+ * The id-AGNOSTIC rule (plan step 1a (iii) rule (3); operator A4 "Tamam
+ * oneri ile", 2026-12-09): effective == 0 refused; with h1 = effective - 1,
+ * refused when h1 != 0 and h1 mod E == 0 (A-1 is not an epoch boundary; h1
+ * == 0 is exempt); refused when effective mod E == 0 (A is not an epoch
+ * boundary); E = the build's DNAC_EPOCH_LENGTH. A pure function of
+ * `effective`. @return 0 / -1.
+ */
+int nodus_cc_id_agnostic_rules(uint64_t effective_block_height);
+
+/**
+ * Is `param_id` DEFINED by rule-set `generation`? 1 when generation >= 8,
+ * the id is not retired (1, 2, 3, 16) and param_id <= the generation's
+ * highest id (dnac_cfg_gen_highest_id: 8 -> 27); else 0. Pure.
+ */
+int nodus_cc_id_defined(uint8_t param_id, uint32_t generation);
+
+/**
+ * GOV_PROPOSE admission rules in the plan's order (step 1a (iii)): (1) the
+ * id-independent bounds; (2) id 0, the retired ids and the economic band
+ * 200-202 refused; for an id DEFINED by facts->judging_generation (the
+ * block-START generation) the full scalar rules, the V2 active-set ceiling
+ * and the stateful rules over `facts`; for an id NOT defined by it the
+ * id-agnostic rule (3) and (4) single use — refused when
+ * `id_history_rows` (the number of committed chain_config_history rows of
+ * that id, any effective height) is non-zero. The value of an undefined id
+ * is not judged. The history-KEY probe and the proposal row are the exec's
+ * reads and effect, not this function's. Pure. @return 0 / -1.
+ */
+int nodus_gov_propose_rules(uint8_t param_id, uint64_t new_value,
+                            uint64_t signed_at_block,
+                            uint64_t valid_before_block,
+                            uint64_t effective_block_height,
+                            uint64_t proposal_nonce,
+                            const nodus_cc_state_facts_t *facts,
+                            uint64_t id_history_rows);
+
+/**
+ * The count-time re-judge of a passed proposal (plan step 4): the grace
+ * floor effective >= T + 1 + grace(param) and the upper bound effective <=
+ * T + B (B = DNAC_GOV_MAX_AHEAD_BLOCKS = 241 920), both with checked add.
+ * `generation` is the block-start generation at T; an id it does not define
+ * has the SAFETY grace. Pure. @return 0 / -1.
+ */
+int nodus_gov_effective_rules(uint8_t param_id, uint32_t generation,
+                              uint64_t tally_height,
+                              uint64_t effective_block_height);
+
+/** The weighed result of one proposal's votes at its tally block. Every
+ *  field is voting power (the governing snapshot's, capped — the unit of
+ *  the HF-2 quorum). */
+typedef struct {
+    uint64_t yes;
+    uint64_t no;
+    uint64_t abstain;
+    uint64_t veto;                /* no-with-veto                        */
+    uint64_t total_power;         /* the whole governing committee's     */
+} nodus_gov_counts_t;
+
+/**
+ * The tally decision (operator answers 2026-12-08 Q-2, Q-5, G3; order of
+ * cosmos-sdk v0.53.4 x/gov/keeper/tally.go:145-210): no committee power
+ * fails; the power that voted (yes + no + abstain + veto) below 1/3 of the
+ * committee's fails; nothing but abstentions fails; no-with-veto above 1/3
+ * of the power that voted fails; yes + no = 0 fails; then the chain-rule
+ * class passes at 3 * yes >= 2 * (yes + no) and the settings class at yes >
+ * no (abstain outside both). Every sum and product is checked; an overflow
+ * can pass nothing. Pure.
+ * @return 1 pass / 0 fail / -1 NULL argument.
+ */
+int nodus_gov_tally_decide(int chain_rule_class,
+                           const nodus_gov_counts_t *counts);
+
+/**
+ * The transition gate of the committee-approved CHAIN_CONFIG path (plan
+ * step 5; operator Q-12 and A5): below rule-set generation 8 it gates
+ * nothing (0). From generation 8 the path is kept for DNAC_GOV_TRANSITION_
+ * BLOCKS (241 920) after A(HF-11) = `activation_height` — refused from
+ * height activation_height + 241 920 — accepts only ids DEFINED BY THE
+ * COMMITTED generation (dnac_cfg_gen_highest_id) and applies the upper
+ * bound effective <= height + 241 920. `activation_height` 0 at generation
+ * >= 8 fails closed. Pure; checked arithmetic. @return 0 allowed / -1.
+ */
+int nodus_cc_transition_rules(uint8_t param_id, uint32_t generation,
+                              uint64_t height, uint64_t activation_height,
+                              uint64_t effective_block_height);
+
+/**
+ * The committed param-27 row's effective height A(HF-11) — the transition
+ * clock of nodus_cc_transition_rules. One PRIMARY KEY range read (single
+ * use: at most one row). @return 0 found (*effective_out set) / 1 none / -1
+ * read failure.
+ */
+int nodus_chain_config_gov_activation(nodus_witness_t *w,
+                                      uint64_t *effective_out);
+
+/**
+ * The number of committed chain_config_history rows of `param_id`, any
+ * effective height — the single-use input of an id the generation in force
+ * does not define (plan step 1a (iii) rule (4), re-checked at tally). One
+ * PRIMARY KEY prefix read. @return 0 (*rows_out set) / -1.
+ */
+int nodus_chain_config_id_rows(nodus_witness_t *w, uint8_t param_id,
+                               uint64_t *rows_out);
+
+/**
+ * Plan step 8 (lagging binary stop): is there a committed
+ * chain_config_history row, effective <= `at_or_before`, for an id this
+ * build does not know (nodus_chain_config_param_unknown)? PRIMARY KEY
+ * range reads over the ids above this build's id space and above the
+ * economic band (and a corrupt negative id) — bounded by the distinct
+ * unknown ids (single use), not by chain age (G13). The lowest such row is
+ * reported.
+ * @return 1 found (*param_id_out, *effective_out set) / 0 none / -1 read
+ *         failure.
+ */
+int nodus_chain_config_unknown_row_due(nodus_witness_t *w,
+                                       uint64_t at_or_before,
+                                       uint8_t *param_id_out,
+                                       uint64_t *effective_out);
 
 /**
  * Compute the proposal-preimage digest that committee members sign.
