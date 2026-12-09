@@ -7234,8 +7234,10 @@ int nodus_gov_proposals_decode(const uint8_t *raw, size_t raw_len,
             if (v3d_u64(&dec, UINT64_MAX, &out->total_power) != 0) goto bad;
             have |= 4u;
         } else if (KEY_EQ(k, "more")) {
-            if (v3d_u64(&dec, 1, &v) != 0) goto bad;
-            out->more = (uint8_t)v; have |= 8u;
+            cbor_item_t mb;                 /* a CBOR bool, as the node sends */
+            if (v3d_next(&dec, &mb) != 0 || mb.type != CBOR_ITEM_BOOL)
+                goto bad;
+            out->more = mb.bool_val ? 1u : 0u; have |= 8u;
         } else if (KEY_EQ(k, "props")) {
             if (v3d_next(&dec, &arr) != 0 || arr.type != CBOR_ITEM_ARRAY ||
                 arr.count > NODUS_GOV_PROPOSALS_MAX)

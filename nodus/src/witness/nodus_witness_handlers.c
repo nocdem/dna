@@ -7913,7 +7913,7 @@ static int gov_set_load(nodus_witness_t *w, uint64_t block, gov_set_t *s) {
  * Response "r": {"tip" u64, "tb" u8 (1 = the S22 tables exist on this
  *                node; 0 = none: an empty list, not a fault), "tp" u64
  *                (the counted power of the set governing tip + 1; 0 when
- *                unreadable), "more" u8 (a further proposal exists past
+ *                unreadable), "more" bool (a further proposal exists past
  *                the cap), "props": [ at most GOV_RPC_MAX_PROPOSALS maps,
  *                newest proposal height first, ties by ascending proposal
  *                key ]}
@@ -8134,7 +8134,9 @@ static void handle_dnac_gov_proposals(nodus_witness_t *w,
         cbor_encode_cstr(&enc, "tp");
         cbor_encode_uint(&enc, tip_have ? tipset.total : 0u);
         cbor_encode_cstr(&enc, "more");
-        cbor_encode_uint(&enc, nrows > GOV_RPC_MAX_PROPOSALS ? 1u : 0u);
+        /* a CBOR bool: the tier-2 envelope decoder (nodus_tier2.c, "more")
+         * refuses any other type under this key */
+        cbor_encode_bool(&enc, nrows > GOV_RPC_MAX_PROPOSALS);
         cbor_encode_cstr(&enc, "props");
         cbor_encode_array(&enc, shown);
         for (size_t i = 0; i < shown; i++) {

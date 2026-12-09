@@ -1094,9 +1094,12 @@ static int gate_ask(const char *tag, int gen8, int act, uint8_t param,
     uint64_t tip = 0;
     int rc = -1;
     memset(&env, 0, sizeof(env));
-    if (gfx_open(&g, tag) != 0) return -1;
+    const char *step = "fixture open";
+    if (gfx_open(&g, tag) != 0) { fprintf(stderr, "gate_ask %s: %s failed\n", tag, step); return -1; }
+    step = "tip read";
     if (nodus_witness_v2_tip_height(g.w, &tip) != 0) goto out;
     if (gen8) {
+        step = "registry switch 1 -> 8";
         if (run_sql(g.w->db, "BEGIN IMMEDIATE") != 0 ||
             nodus_witness_domreg_generation_switch(g.w, 1u, NODUS_RT_GEN_GOV)
                 != 0 ||
@@ -1104,6 +1107,7 @@ static int gate_ask(const char *tag, int gen8, int act, uint8_t param,
             goto out;
         if (act) {
             sqlite3_stmt *st = NULL;
+            step = "activation row";
             if (sqlite3_prepare_v2(g.w->db,
                     "INSERT INTO chain_config_history (param_id, new_value, "
                     "effective_block, commit_block, tx_hash, proposal_nonce, "
@@ -1111,7 +1115,10 @@ static int gate_ask(const char *tag, int gen8, int act, uint8_t param,
                     "73, 0)", -1, &st, NULL) != SQLITE_OK)
                 goto out;
             sqlite3_bind_int64(st, 1, (sqlite3_int64)DNAC_CFG_RULESET_GEN_GOV_D);
-            sqlite3_bind_int64(st, 2, (sqlite3_int64)tip);
+            /* A(HF-11) = tip + 1: the gate fails closed on an activation
+             * height of 0 (nodus_cc_transition_rules), and a fixture tip can
+             * be 0 */
+            sqlite3_bind_int64(st, 2, (sqlite3_int64)(tip + 1u));
             if (sqlite3_step(st) != SQLITE_DONE) { sqlite3_finalize(st); goto out; }
             sqlite3_finalize(st);
             g.w->chain_config_cache_warm = false;
@@ -1119,6 +1126,7 @@ static int gate_ask(const char *tag, int gen8, int act, uint8_t param,
     }
     {
         const uint64_t eff = tip + 1u + eff_delta;
+        step = "pass-1 envelope build";
         if (pre_env_build(g.w, tip, param, value, eff, eff + 100000u, &env,
                           &pf1) != 0)
             goto out;
@@ -1126,6 +1134,7 @@ static int gate_ask(const char *tag, int gen8, int act, uint8_t param,
         p[0] = 1;
         memcpy(p + 1, g_ks[0].pk, DNAC_PUBKEY_SIZE);
         size_t sl = 0;
+        step = "submitter signature";
         if (qgp_dsa87_sign(p + 1 + DNAC_PUBKEY_SIZE, &sl, pf1.auth_digest[0],
                            64, g_ks[0].sk) != 0)
             goto out;
@@ -1142,12 +1151,22 @@ static int gate_ask(const char *tag, int gen8, int act, uint8_t param,
         req.e_len = env.len;
         int arc = nodus_witness_cc_appr_answer(g.w, g_ks[0].voter, true, &req,
                                                &rsp);
-        if (arc != 0 && arc != 1) goto out;
+        step = "responder answer";
+        if (arc != 0 && arc != 1) {
+            fprintf(stderr, "gate_ask %s: the responder answered %d (dropped "
+                    "or bad arguments), reason '%s'\n", tag, arc, rsp.reason);
+            goto out;
+        }
         *signed_out = arc == 1 && rsp.ok;
         snprintf(reason, reason_cap, "%s", rsp.reason);
+        fprintf(stderr, "gate_ask %s: tip %llu, answer %d, signed %d, "
+                "reason '%s'\n", tag, (unsigned long long)tip, arc,
+                *signed_out, rsp.reason);
         rc = 0;
     }
 out:
+    if (rc != 0)
+        fprintf(stderr, "gate_ask %s: step '%s' failed\n", tag, step);
     pre_env_free(&env);
     gfx_close(&g);
     return rc;

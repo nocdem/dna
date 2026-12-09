@@ -579,7 +579,17 @@ static reply_t *call(const char *method, int st, int p) {
     g_rep.len = fr.payload_len;
     nodus_tier2_msg_t msg;
     memset(&msg, 0, sizeof(msg));
-    CHECK(nodus_t2_decode(g_rep.payload, g_rep.len, &msg) == 0);
+    {
+        const int drc = nodus_t2_decode(g_rep.payload, g_rep.len, &msg);
+        if (drc != 0) {
+            fprintf(stderr, "nodus_t2_decode rc=%d, reply length %zu, first "
+                    "bytes:", drc, g_rep.len);
+            for (size_t i = 0; i < g_rep.len && i < 32; i++)
+                fprintf(stderr, " %02x", g_rep.payload[i]);
+            fprintf(stderr, "\n");
+        }
+        CHECK(drc == 0);
+    }
     g_rep.type = msg.type;
     g_rep.code = msg.error_code;
     nodus_t2_msg_free(&msg);
@@ -874,7 +884,7 @@ static size_t craft_props(int variant) {
     if (variant == 3) { cbor_encode_cstr(&enc, "tip"); cbor_encode_uint(&enc, 11); }
     cbor_encode_cstr(&enc, "tb");   cbor_encode_uint(&enc, 1);
     cbor_encode_cstr(&enc, "tp");   cbor_encode_uint(&enc, 10);
-    cbor_encode_cstr(&enc, "more"); cbor_encode_uint(&enc, 0);
+    cbor_encode_cstr(&enc, "more"); cbor_encode_bool(&enc, false);
     if (variant == 4) {
         cbor_encode_cstr(&enc, "zz"); cbor_encode_uint(&enc, 0);
     } else {
