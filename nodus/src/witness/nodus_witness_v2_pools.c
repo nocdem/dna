@@ -921,8 +921,11 @@ int nodus_witness_v2_pools_startup_check(nodus_witness_t *w) {
                                                  * totals) — absent
                                                  * here, an S20 DB would
                                                  * SKIP this check       */
-        ver != NODUS_V2_SCHEMA_VERSION_S21 &&   /* HF-10: the live rung
-                                                 * (S20 + the slash /
+        ver != NODUS_V2_SCHEMA_VERSION_S22 &&   /* HF-11: S21 + the
+                                                 * governance tables —
+                                                 * absent here, an S22 DB
+                                                 * would SKIP this check */
+        ver != NODUS_V2_SCHEMA_VERSION_S21 &&   /* HF-10: (S20 + the slash /
                                                  * evidence tables, the
                                                  * second gate and the
                                                  * validator totals) —
@@ -1225,7 +1228,8 @@ int nodus_rt_core_state_init(const nodus_domain_runtime_t *rt,
          ver != NODUS_V2_SCHEMA_VERSION_S17 &&   /* Nodus EVM            */
          ver != NODUS_V2_SCHEMA_VERSION_S18 &&   /* HF-6 3a              */
          ver != NODUS_V2_SCHEMA_VERSION_S20 &&   /* HF-9: S19 + totals   */
-         ver != NODUS_V2_SCHEMA_VERSION_S21 &&   /* HF-10: the live rung */
+         ver != NODUS_V2_SCHEMA_VERSION_S22 &&   /* HF-11: the live rung */
+         ver != NODUS_V2_SCHEMA_VERSION_S21 &&   /* HF-10                */
          ver != NODUS_V2_SCHEMA_VERSION_S19))    /* HF-7 P1b: the live
                                                   * rung (S18 + the inert
                                                   * v2_replay / its index /

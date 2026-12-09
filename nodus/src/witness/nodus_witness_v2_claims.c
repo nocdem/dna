@@ -911,6 +911,14 @@ int nodus_rt_system_state_root(const nodus_domain_runtime_t *rt,
      * rewrites the registry in block A-1, so A-1's own SYSTEM root is
      * already v8 (WP7 wires the edge; no registry resolves to generation 7
      * before it). */
+    /* HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.5 step 6): the
+     * GOV generation composes "NDS.SYS.v9" — the v8 legs plus the L14
+     * proposal and L15 vote trie roots appended. The same edge rule: the
+     * HF-11 edge rewrites the registry in block A-1, so A-1's own SYSTEM
+     * root is already v9 (the third gate is on and both legs are built
+     * empty in that block). Below generation 8 v8 is unchanged. */
+    if (rt && rt->generation >= NODUS_RT_GEN_GOV)
+        return nodus_witness_system_root_v9((nodus_witness_t *)w, out);
     if (rt && rt->generation >= NODUS_RT_GEN_SLASH)
         return nodus_witness_system_root_v8((nodus_witness_t *)w, out);
     if (rt && rt->generation >= NODUS_RT_GEN_TRIE)

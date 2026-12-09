@@ -2482,9 +2482,10 @@ static int hf4_tip(nodus_witness_t *w, uint64_t *tip) {
  * 14 -> NODUS_RT_GEN_EVM; phase_6b_gen4_edge param 18 ->
  * NODUS_RT_GEN_STORAGE; phase_6b_gen5_edge param 22 -> NODUS_RT_GEN_ROOTS;
  * the generation-6 edge param 24 -> NODUS_RT_GEN_TRIE; the generation-7
- * edge param 26 -> NODUS_RT_GEN_SLASH).
+ * edge param 26 -> NODUS_RT_GEN_SLASH; the generation-8 edge param 27 ->
+ * NODUS_RT_GEN_GOV, HF-11).
  * Every id and generation number is defined in every build; a build
- * without NODUS_EVM_ENABLED reports a 14/18/22/24/26 row it could not itself
+ * without NODUS_EVM_ENABLED reports a 14/18/22/24/26/27 row it could not itself
  * execute (it stops at that edge) — the report is still the chain's. */
 static const struct {
     uint8_t  param_id;
@@ -2496,11 +2497,12 @@ static const struct {
     { (uint8_t)DNAC_CFG_RULESET_GEN_ROOTS, NODUS_RT_GEN_ROOTS   },
     { (uint8_t)DNAC_CFG_RULESET_GEN_TRIE,  NODUS_RT_GEN_TRIE    },
     { (uint8_t)DNAC_CFG_RULESET_GEN_SLASH, NODUS_RT_GEN_SLASH   },
+    { (uint8_t)DNAC_CFG_RULESET_GEN_GOV,   NODUS_RT_GEN_GOV     },
 };
 #define RULESET_SWITCH_N \
     (sizeof(RULESET_SWITCH_PARAMS) / sizeof(RULESET_SWITCH_PARAMS[0]))
-_Static_assert(RULESET_SWITCH_N == 6,
-               "ruleset_next_switch binds exactly six switch params");
+_Static_assert(RULESET_SWITCH_N == 7,
+               "ruleset_next_switch binds exactly seven switch params");
 
 /* The committed generation-switch row with the smallest effective_block
  * above `tip` (ties: the smaller param_id). 0 with *ng = *nh = 0 when
@@ -2515,8 +2517,8 @@ static int ruleset_next_switch(nodus_witness_t *w, uint64_t tip,
     if (tip > (uint64_t)INT64_MAX) return -1;
     if (sqlite3_prepare_v2(w->db,
             "SELECT param_id, effective_block FROM chain_config_history "
-            "WHERE param_id IN (?1, ?2, ?3, ?4, ?5, ?6) "
-            "AND effective_block > ?7 "
+            "WHERE param_id IN (?1, ?2, ?3, ?4, ?5, ?6, ?7) "
+            "AND effective_block > ?8 "
             "ORDER BY effective_block, param_id LIMIT 1",
             -1, &st, NULL) != SQLITE_OK) {
         sqlite3_finalize(st);
@@ -7839,6 +7841,517 @@ static int evm_dispatch(nodus_witness_t *w, struct nodus_tcp_conn *conn,
 #endif /* NODUS_EVM_ENABLED */
 
 /* ════════════════════════════════════════════════════════════════════
+ * HF-11 governance reads (plan docs/plans/approved/2026-12-09-hf11.md
+ * §2.5 steps 9, 10; operator answers 2026-12-08: Q-1 window 17 280, Q-11
+ * (a) the gauge is display only). Both methods answer from THIS node's
+ * committed tip, read-only (no statement here writes; the S22 tables and
+ * the validator-set snapshots are read through SELECTs and
+ * nodus_witness_vset_get). No root, vote, verdict or block reads them.
+ *
+ * The voting power of a seat is the governing snapshot's counted power
+ * (nodus_witness_vset_powers — the unit nodus_committee_get_for_block
+ * serves and the tally phase weighs). The snapshot of block B is the one
+ * of epoch floor(B / E) * E; the tally of a proposal ending at T weighs
+ * block T - 1's set (nodus_witness_v2_apply.c phase_6d_gov_tally), and the
+ * set that governs the votes of block tip + 1 is block tip's. The
+ * snapshot is read directly, never through nodus_committee_get_for_block,
+ * so this display read neither touches the consensus committee cache nor
+ * costs more for an old epoch.
+ * ════════════════════════════════════════════════════════════════════ */
+
+/* One governing snapshot with each seat's counted power and fingerprint
+ * (SHA3-512 of the consensus key — the voter / proposer identity the rows
+ * carry), in snapshot order. */
+typedef struct {
+    dna_vset_snapshot_t *snap;
+    uint64_t            *power;
+    uint8_t            (*fp)[64];
+    uint64_t             total;       /* checked sum; 0 when `overflow`   */
+    int                  overflow;
+} gov_set_t;
+
+static void gov_set_free(gov_set_t *s) {
+    if (!s) return;
+    dna_vset_free(&s->snap);
+    free(s->power);
+    free(s->fp);
+    memset(s, 0, sizeof(*s));
+}
+
+/* The snapshot governing block `block`. 0 loaded; 1 no snapshot stored
+ * for its epoch (epoch 0 has none); -1 a fault. */
+static int gov_set_load(nodus_witness_t *w, uint64_t block, gov_set_t *s) {
+    memset(s, 0, sizeof(*s));
+    const uint64_t E = (uint64_t)DNAC_EPOCH_LENGTH;
+    int rc = nodus_witness_vset_get(w, (block / E) * E, &s->snap, NULL);
+    if (rc == 1) return 1;
+    if (rc != 0 || !s->snap) { gov_set_free(s); return -1; }
+    const size_t n = s->snap->active_count;
+    s->power = calloc(n ? n : 1u, sizeof(*s->power));
+    s->fp = calloc(n ? n : 1u, sizeof(*s->fp));
+    if (!s->power || !s->fp ||
+        nodus_witness_vset_powers(w, s->snap, s->power) != 0) {
+        gov_set_free(s);
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (qgp_sha3_512(s->snap->entries[i].pubkey, DNA_VSET_PUBKEY_LEN,
+                         s->fp[i]) != 0) {
+            gov_set_free(s);
+            return -1;
+        }
+        if (s->total + s->power[i] < s->total) s->overflow = 1;
+        else s->total += s->power[i];
+    }
+    if (s->overflow) s->total = 0;
+    return 0;
+}
+
+/* ── dnac_gov_proposals ───────────────────────────────────────────────
+ *
+ * Request  "a": {"st": u8 (optional; one of DNAC_GOV_STATUS_*, 2..5),
+ *                "p": u8 (optional; the parameter id)}
+ * Response "r": {"tip" u64, "tb" u8 (1 = the S22 tables exist on this
+ *                node; 0 = none: an empty list, not a fault), "tp" u64
+ *                (the counted power of the set governing tip + 1; 0 when
+ *                unreadable), "more" bool (a further proposal exists past
+ *                the cap), "props": [ at most GOV_RPC_MAX_PROPOSALS maps,
+ *                newest proposal height first, ties by ascending proposal
+ *                key ]}
+ *   one proposal: "pid" u32, "eff" u64, "nv" u64 (new value), "ph" u64
+ *   (the proposal height), "t" u64 (T = ph + window, the tally block),
+ *   "nc" u64 (nonce), "pr" bstr64 (the proposing seat's fingerprint),
+ *   "st" u8 (DNAC_GOV_STATUS_*), "nvt" u32 (vote rows), "src" u8 (what
+ *   the counts below are weighed in: 1 = the set governing tip + 1 — the
+ *   "so far" of an OPEN proposal; 2 = the set the tally weighed at T, a
+ *   decided proposal; 0 = that snapshot is not stored, counts 0),
+ *   "y" / "n" / "a" / "v" u64 (counted power of yes / no / abstain /
+ *   no-with-veto: only voters that are seats of that set count), "tot"
+ *   u64 (that set's total counted power).
+ * The cap is the cost bound: decided rows stay for ever (S22), so an
+ * unbounded list would grow with chain age. A caller pages by filter. */
+#define GOV_RPC_MAX_PROPOSALS 32u
+
+static int gov_args(struct nodus_tcp_conn *conn, uint32_t txn_id,
+                    const uint8_t *payload, size_t len,
+                    int *st_out, int *p_out) {
+    cbor_decoder_t dec;
+    size_t args_count = 0;
+    *st_out = -1;
+    *p_out = -1;
+    if (!payload || decode_args(payload, len, &dec, &args_count) != 0)
+        return 0;                           /* no "a": no filter          */
+    for (size_t k = 0; k < args_count; k++) {
+        cbor_item_t key = cbor_decode_next(&dec);
+        if (key.type == CBOR_ITEM_END || key.type == CBOR_ITEM_ERROR) {
+            send_error(conn, txn_id, NODUS_ERR_PROTOCOL_ERROR,
+                       "truncated args map");
+            return -1;
+        }
+        const int is_st = key_match(&key, "st");
+        const int is_p  = key_match(&key, "p");
+        if (!is_st && !is_p) { cbor_decode_skip(&dec); continue; }
+        cbor_item_t val = cbor_decode_next(&dec);
+        if (val.type != CBOR_ITEM_UINT || (is_st && *st_out >= 0) ||
+            (is_p && *p_out >= 0) ||
+            (is_st && (val.uint_val < DNAC_GOV_STATUS_OPEN ||
+                       val.uint_val > DNAC_GOV_STATUS_FAILED)) ||
+            (is_p && val.uint_val > 255u)) {
+            send_error(conn, txn_id, NODUS_ERR_PROTOCOL_ERROR,
+                       "st must be one status 2..5 and p one parameter id");
+            return -1;
+        }
+        if (is_st) *st_out = (int)val.uint_val;
+        else       *p_out = (int)val.uint_val;
+    }
+    if (dec.error) {
+        send_error(conn, txn_id, NODUS_ERR_PROTOCOL_ERROR,
+                   "malformed args map");
+        return -1;
+    }
+    return 0;
+}
+
+typedef struct {
+    uint8_t  pkey[12];
+    uint64_t nv, ph, nonce;
+    uint8_t  proposer[64];
+    uint8_t  status;
+} gov_row_t;
+
+typedef struct {
+    uint64_t y, n, a, v;
+    uint32_t nvt;
+} gov_tally_t;
+
+/* The vote rows of proposal `pkey`: one PRIMARY KEY range (the 76-byte
+ * keys all start with the 12-byte proposal key; the proposal id is <= 255,
+ * so the key's increment cannot carry out of the 12 bytes). Voters that
+ * are seats of `set` add their counted power; `nvt` counts every row.
+ * 0 / -1. */
+static int gov_count_votes(nodus_witness_t *w, const uint8_t pkey[12],
+                           const gov_set_t *set, gov_tally_t *c) {
+    uint8_t hi[12];
+    memcpy(hi, pkey, 12);
+    for (int i = 11; i >= 0; i--) {
+        if (++hi[i] != 0) break;
+    }
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db,
+            "SELECT substr(pkey, 13, 64), opt FROM v2_gov_votes "
+            "WHERE pkey >= ?1 AND pkey < ?2", -1, &st, NULL) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    sqlite3_bind_blob(st, 1, pkey, 12, SQLITE_STATIC);
+    sqlite3_bind_blob(st, 2, hi, 12, SQLITE_STATIC);
+    int rc = 0, s;
+    while ((s = sqlite3_step(st)) == SQLITE_ROW) {
+        if (sqlite3_column_type(st, 0) != SQLITE_BLOB ||
+            sqlite3_column_bytes(st, 0) != 64 ||
+            sqlite3_column_type(st, 1) != SQLITE_INTEGER) { rc = -1; break; }
+        const uint8_t *voter = sqlite3_column_blob(st, 0);
+        const int opt = sqlite3_column_int(st, 1);
+        c->nvt++;
+        if (!set || !set->snap) continue;
+        for (size_t i = 0; i < set->snap->active_count; i++) {
+            if (memcmp(set->fp[i], voter, 64) != 0) continue;
+            uint64_t *slot = opt == (int)DNAC_GOV_OPT_YES     ? &c->y :
+                             opt == (int)DNAC_GOV_OPT_NO      ? &c->n :
+                             opt == (int)DNAC_GOV_OPT_ABSTAIN ? &c->a :
+                             opt == (int)DNAC_GOV_OPT_NO_WITH_VETO ? &c->v
+                                                                   : NULL;
+            if (!slot) { rc = -1; break; }
+            if (*slot + set->power[i] < *slot) { rc = -1; break; }
+            *slot += set->power[i];
+            break;
+        }
+        if (rc != 0) break;
+    }
+    if (rc == 0 && s != SQLITE_DONE) rc = -1;
+    sqlite3_finalize(st);
+    return rc;
+}
+
+static void handle_dnac_gov_proposals(nodus_witness_t *w,
+                                      struct nodus_tcp_conn *conn,
+                                      const uint8_t *payload, size_t len,
+                                      uint32_t txn_id) {
+    int f_st, f_p;
+    if (gov_args(conn, txn_id, payload, len, &f_st, &f_p) != 0) return;
+    uint64_t tip = 0;
+    if (hf4_tip(w, &tip) != 0) {
+        send_error(conn, txn_id, NODUS_ERR_NOT_FOUND,
+                   "no version-3 chain on this node");
+        return;
+    }
+
+    /* tables present? (a node below generation 8's schema has none) */
+    int tb = 0;
+    {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(w->db,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' "
+                "AND name IN ('v2_gov_proposals', 'v2_gov_votes')",
+                -1, &st, NULL) != SQLITE_OK ||
+            sqlite3_step(st) != SQLITE_ROW) {
+            sqlite3_finalize(st);
+            send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
+                       "schema unreadable");
+            return;
+        }
+        tb = sqlite3_column_int(st, 0) == 2 ? 1 : 0;
+        sqlite3_finalize(st);
+    }
+
+    gov_row_t *rows = calloc(GOV_RPC_MAX_PROPOSALS + 1u, sizeof(*rows));
+    size_t nrows = 0;
+    gov_set_t tipset;
+    memset(&tipset, 0, sizeof(tipset));
+    int tip_have = 0;
+    uint8_t *buf = NULL;
+    if (!rows) {
+        send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR, "alloc failed");
+        return;
+    }
+    if (tb) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(w->db,
+                "SELECT pkey, new_value, proposal_height, nonce, proposer, "
+                "status FROM v2_gov_proposals "
+                "WHERE (?1 < 0 OR status = ?1) AND "
+                "(?2 < 0 OR substr(pkey, 1, 4) = ?3) "
+                "ORDER BY proposal_height DESC, pkey ASC LIMIT ?4",
+                -1, &st, NULL) != SQLITE_OK) {
+            sqlite3_finalize(st);
+            goto fault;
+        }
+        uint8_t pid4[4] = { 0, 0, 0, (uint8_t)(f_p < 0 ? 0 : f_p) };
+        sqlite3_bind_int(st, 1, f_st);
+        sqlite3_bind_int(st, 2, f_p);
+        sqlite3_bind_blob(st, 3, pid4, 4, SQLITE_STATIC);
+        sqlite3_bind_int(st, 4, (int)GOV_RPC_MAX_PROPOSALS + 1);
+        int s;
+        while ((s = sqlite3_step(st)) == SQLITE_ROW) {
+            gov_row_t *r = &rows[nrows];
+            if (sqlite3_column_type(st, 0) != SQLITE_BLOB ||
+                sqlite3_column_bytes(st, 0) != 12 ||
+                sqlite3_column_type(st, 1) != SQLITE_INTEGER ||
+                sqlite3_column_type(st, 2) != SQLITE_INTEGER ||
+                sqlite3_column_type(st, 3) != SQLITE_INTEGER ||
+                sqlite3_column_type(st, 4) != SQLITE_BLOB ||
+                sqlite3_column_bytes(st, 4) != 64 ||
+                sqlite3_column_type(st, 5) != SQLITE_INTEGER) {
+                sqlite3_finalize(st);
+                goto fault;
+            }
+            memcpy(r->pkey, sqlite3_column_blob(st, 0), 12);
+            r->nv = (uint64_t)sqlite3_column_int64(st, 1);
+            r->ph = (uint64_t)sqlite3_column_int64(st, 2);
+            r->nonce = (uint64_t)sqlite3_column_int64(st, 3);
+            memcpy(r->proposer, sqlite3_column_blob(st, 4), 64);
+            r->status = (uint8_t)sqlite3_column_int(st, 5);
+            nrows++;
+        }
+        sqlite3_finalize(st);
+        if (s != SQLITE_DONE) goto fault;
+        /* the set governing tip + 1's votes: block tip's snapshot */
+        const int lr = gov_set_load(w, tip, &tipset);
+        if (lr < 0) goto fault;
+        tip_have = lr == 0;
+    }
+    {
+        const size_t shown = nrows > GOV_RPC_MAX_PROPOSALS
+                                 ? GOV_RPC_MAX_PROPOSALS : nrows;
+        /* per proposal: 15 keys, a 64-byte bstr, 14 numbers: < 400 B */
+        const size_t buf_size = 1024 + (shown ? shown : 1u) * 512u;
+        buf = malloc(buf_size);
+        if (!buf) goto fault;
+        cbor_encoder_t enc;
+        cbor_encoder_init(&enc, buf, buf_size);
+        enc_dnac_response(&enc, txn_id, "dnac_gov_proposals", 5);
+        cbor_encode_cstr(&enc, "tip");  cbor_encode_uint(&enc, tip);
+        cbor_encode_cstr(&enc, "tb");   cbor_encode_uint(&enc, (uint64_t)tb);
+        cbor_encode_cstr(&enc, "tp");
+        cbor_encode_uint(&enc, tip_have ? tipset.total : 0u);
+        cbor_encode_cstr(&enc, "more");
+        /* a CBOR bool: the tier-2 envelope decoder (nodus_tier2.c, "more")
+         * refuses any other type under this key */
+        cbor_encode_bool(&enc, nrows > GOV_RPC_MAX_PROPOSALS);
+        cbor_encode_cstr(&enc, "props");
+        cbor_encode_array(&enc, shown);
+        for (size_t i = 0; i < shown; i++) {
+            const gov_row_t *r = &rows[i];
+            const uint32_t pid = ((uint32_t)r->pkey[0] << 24) |
+                                 ((uint32_t)r->pkey[1] << 16) |
+                                 ((uint32_t)r->pkey[2] << 8) | r->pkey[3];
+            uint64_t eff = 0;
+            for (int b = 0; b < 8; b++) eff = (eff << 8) | r->pkey[4 + b];
+            const uint64_t T = r->ph + (uint64_t)DNAC_GOV_WINDOW_BLOCKS;
+            uint8_t src = 0;
+            gov_set_t tset;
+            const gov_set_t *use = NULL;
+            memset(&tset, 0, sizeof(tset));
+            if (r->status == DNAC_GOV_STATUS_OPEN) {
+                if (tip_have) { use = &tipset; src = 1; }
+            } else {
+                /* 1 = no snapshot stored for T - 1's epoch: counts 0, src 0;
+                 * -1 = a read fault: an error reply, never a made-up 0 */
+                const int sr = gov_set_load(w, T - 1u, &tset);
+                if (sr < 0) goto fault;
+                if (sr == 0) { use = &tset; src = 2; }
+            }
+            gov_tally_t c;
+            memset(&c, 0, sizeof(c));
+            if (gov_count_votes(w, r->pkey, use, &c) != 0) {
+                gov_set_free(&tset);
+                goto fault;
+            }
+            cbor_encode_map(&enc, 15);
+            cbor_encode_cstr(&enc, "pid");  cbor_encode_uint(&enc, pid);
+            cbor_encode_cstr(&enc, "eff");  cbor_encode_uint(&enc, eff);
+            cbor_encode_cstr(&enc, "nv");   cbor_encode_uint(&enc, r->nv);
+            cbor_encode_cstr(&enc, "ph");   cbor_encode_uint(&enc, r->ph);
+            cbor_encode_cstr(&enc, "t");    cbor_encode_uint(&enc, T);
+            cbor_encode_cstr(&enc, "nc");   cbor_encode_uint(&enc, r->nonce);
+            cbor_encode_cstr(&enc, "pr");
+            cbor_encode_bstr(&enc, r->proposer, 64);
+            cbor_encode_cstr(&enc, "st");   cbor_encode_uint(&enc, r->status);
+            cbor_encode_cstr(&enc, "nvt");  cbor_encode_uint(&enc, c.nvt);
+            cbor_encode_cstr(&enc, "src");  cbor_encode_uint(&enc, src);
+            cbor_encode_cstr(&enc, "y");    cbor_encode_uint(&enc, c.y);
+            cbor_encode_cstr(&enc, "n");    cbor_encode_uint(&enc, c.n);
+            cbor_encode_cstr(&enc, "a");    cbor_encode_uint(&enc, c.a);
+            cbor_encode_cstr(&enc, "v");    cbor_encode_uint(&enc, c.v);
+            cbor_encode_cstr(&enc, "tot");
+            cbor_encode_uint(&enc, use ? use->total : 0u);
+            gov_set_free(&tset);
+        }
+        size_t rlen = cbor_encoder_len(&enc);
+        if (rlen > 0) nodus_tcp_send(conn, buf, rlen);
+        else send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
+                        "response buffer overflow");
+    }
+    free(buf);
+    gov_set_free(&tipset);
+    free(rows);
+    return;
+fault:
+    free(buf);
+    gov_set_free(&tipset);
+    free(rows);
+    send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
+               "governance rows unreadable");
+}
+
+/* ── dnac_upgrade_gauge ───────────────────────────────────────────────
+ *
+ * The upgrade gauge (plan step 9; operator Q-11 (a): DISPLAY ONLY — it
+ * gates nothing, no vote, proposal or block reads it). For each seat of
+ * the committee that governs the votes of block tip + 1 (block tip's
+ * snapshot) it shows the `version` and `protocol_version.app` the seat's
+ * 4004 peer announced in its NodeInfo (shared/dnac/cmt_p2p_nodeinfo.h;
+ * the reference's p2p/node_info.go DefaultNodeInfo), the seat's counted
+ * power, and the power summed per announced build. A NodeInfo is the
+ * peer's own word — self-reported, never a proof; a seat with no
+ * connected peer is "unknown", this node's own seat shows its own values.
+ *
+ * Request  "a": {} (none)
+ * Response "r": {"tip" u64, "tp" u64 (total counted power of the set),
+ *                "seats": [ per seat, snapshot order: {"fp" bstr64 (the
+ *                seat's fingerprint), "pw" u64, "st" u8 (0 a connected
+ *                peer, 1 this node, 2 unknown), "ver" tstr (<=
+ *                NODUS_W_P2P_BUILD_VER_CAP - 1; "" when unknown), "app"
+ *                u64} ],
+ *                "vers": [ per announced build, ascending (ver, app):
+ *                {"ver" tstr, "app" u64, "pw" u64 (power summed), "n"
+ *                u32 (seats)} ],
+ *                "unk": {"pw" u64, "n" u32} the unknown seats}
+ * No snapshot for the tip's epoch (epoch 0) is NOT_FOUND. */
+static int gauge_lookup_real(nodus_witness_t *w,
+                             const uint8_t pk[NODUS_PK_BYTES],
+                             nodus_witness_p2p_build_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!w->p2p) return 2;
+    return nodus_witness_p2p_build_by_pk(w->p2p, pk, out);
+}
+
+static nodus_gauge_lookup_fn g_gauge_lookup = gauge_lookup_real;
+
+void nodus_witness_gauge_lookup_set(nodus_gauge_lookup_fn fn) {
+    g_gauge_lookup = fn ? fn : gauge_lookup_real;
+}
+
+typedef struct {
+    char     ver[NODUS_W_P2P_BUILD_VER_CAP];
+    uint64_t app;
+    uint64_t pw;
+    uint32_t n;
+} gauge_ver_t;
+
+static int gauge_ver_cmp(const void *a, const void *b) {
+    const gauge_ver_t *x = a, *y = b;
+    int c = strcmp(x->ver, y->ver);
+    if (c != 0) return c;
+    return x->app < y->app ? -1 : x->app > y->app ? 1 : 0;
+}
+
+static void handle_dnac_upgrade_gauge(nodus_witness_t *w,
+                                      struct nodus_tcp_conn *conn,
+                                      uint32_t txn_id) {
+    uint64_t tip = 0;
+    if (hf4_tip(w, &tip) != 0) {
+        send_error(conn, txn_id, NODUS_ERR_NOT_FOUND,
+                   "no version-3 chain on this node");
+        return;
+    }
+    gov_set_t set;
+    const int lr = gov_set_load(w, tip, &set);
+    if (lr == 1) {
+        send_error(conn, txn_id, NODUS_ERR_NOT_FOUND,
+                   "no governing snapshot stored for this epoch");
+        return;
+    }
+    if (lr != 0) {
+        send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
+                   "governing committee unreadable");
+        return;
+    }
+    const size_t n = set.snap->active_count;
+    nodus_witness_p2p_build_t *bd = calloc(n ? n : 1u, sizeof(*bd));
+    uint8_t *stt = calloc(n ? n : 1u, 1);
+    gauge_ver_t *vs = calloc(n ? n : 1u, sizeof(*vs));
+    const size_t buf_size = 2048 + (n ? n : 1u) * 384u;
+    uint8_t *buf = malloc(buf_size);
+    if (!bd || !stt || !vs || !buf) {
+        free(bd); free(stt); free(vs); free(buf);
+        gov_set_free(&set);
+        send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR, "alloc failed");
+        return;
+    }
+    size_t nv = 0;
+    uint64_t unk_pw = 0;
+    uint32_t unk_n = 0;
+    for (size_t i = 0; i < n; i++) {
+        int r = g_gauge_lookup(w, set.snap->entries[i].pubkey, &bd[i]);
+        if (r != 0 && r != 1) { r = 2; memset(&bd[i], 0, sizeof(bd[i])); }
+        stt[i] = (uint8_t)r;
+        if (r == 2) {
+            unk_pw += set.power[i];
+            unk_n++;
+            continue;
+        }
+        size_t j;
+        for (j = 0; j < nv; j++)
+            if (vs[j].app == bd[i].app && strcmp(vs[j].ver, bd[i].version) == 0)
+                break;
+        if (j == nv) {
+            snprintf(vs[nv].ver, sizeof(vs[nv].ver), "%s", bd[i].version);
+            vs[nv].app = bd[i].app;
+            nv++;
+        }
+        vs[j].pw += set.power[i];
+        vs[j].n++;
+    }
+    if (nv > 1) qsort(vs, nv, sizeof(*vs), gauge_ver_cmp);
+
+    cbor_encoder_t enc;
+    cbor_encoder_init(&enc, buf, buf_size);
+    enc_dnac_response(&enc, txn_id, "dnac_upgrade_gauge", 5);
+    cbor_encode_cstr(&enc, "tip");  cbor_encode_uint(&enc, tip);
+    cbor_encode_cstr(&enc, "tp");   cbor_encode_uint(&enc, set.total);
+    cbor_encode_cstr(&enc, "seats");
+    cbor_encode_array(&enc, n);
+    for (size_t i = 0; i < n; i++) {
+        cbor_encode_map(&enc, 5);
+        cbor_encode_cstr(&enc, "fp");  cbor_encode_bstr(&enc, set.fp[i], 64);
+        cbor_encode_cstr(&enc, "pw");  cbor_encode_uint(&enc, set.power[i]);
+        cbor_encode_cstr(&enc, "st");  cbor_encode_uint(&enc, stt[i]);
+        cbor_encode_cstr(&enc, "ver"); cbor_encode_cstr(&enc, bd[i].version);
+        cbor_encode_cstr(&enc, "app"); cbor_encode_uint(&enc, bd[i].app);
+    }
+    cbor_encode_cstr(&enc, "vers");
+    cbor_encode_array(&enc, nv);
+    for (size_t j = 0; j < nv; j++) {
+        cbor_encode_map(&enc, 4);
+        cbor_encode_cstr(&enc, "ver"); cbor_encode_cstr(&enc, vs[j].ver);
+        cbor_encode_cstr(&enc, "app"); cbor_encode_uint(&enc, vs[j].app);
+        cbor_encode_cstr(&enc, "pw");  cbor_encode_uint(&enc, vs[j].pw);
+        cbor_encode_cstr(&enc, "n");   cbor_encode_uint(&enc, vs[j].n);
+    }
+    cbor_encode_cstr(&enc, "unk");
+    cbor_encode_map(&enc, 2);
+    cbor_encode_cstr(&enc, "pw");  cbor_encode_uint(&enc, unk_pw);
+    cbor_encode_cstr(&enc, "n");   cbor_encode_uint(&enc, unk_n);
+    size_t rlen = cbor_encoder_len(&enc);
+    if (rlen > 0) nodus_tcp_send(conn, buf, rlen);
+    else send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
+                    "response buffer overflow");
+    free(bd); free(stt); free(vs); free(buf);
+    gov_set_free(&set);
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * Dispatch router
  * ════════════════════════════════════════════════════════════════════ */
 
@@ -7939,6 +8452,10 @@ void nodus_witness_handle_dnac(nodus_witness_t *w,
         handle_dnac_fee_info(w, conn, txn_id);
     } else if (strcmp(method, "dnac_ruleset_info") == 0) {
         handle_dnac_ruleset_info(w, conn, txn_id);
+    } else if (strcmp(method, "dnac_gov_proposals") == 0) {
+        handle_dnac_gov_proposals(w, conn, payload, len, txn_id);
+    } else if (strcmp(method, "dnac_upgrade_gauge") == 0) {
+        handle_dnac_upgrade_gauge(w, conn, txn_id);
     } else if (strcmp(method, "dnac_name_lookup") == 0) {
         handle_dnac_name_lookup(w, conn, payload, len, txn_id);
     } else if (strcmp(method, "dnac_name_of") == 0) {

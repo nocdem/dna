@@ -108,6 +108,17 @@ extern "C" {
 #define NODUS_V2_TRIE_LEG_CHAINCFG    13
 /** The highest leg of generation 7 (the flush ceiling from the edge on). */
 #define NODUS_V2_TRIE_LEGS_G7         13
+/** HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.5 step 6): the
+ *  two governance legs, both blob-keyed (v2_trie_dirty): L14 proposals (key
+ *  = param_id u32 BE ‖ effective u64 BE, 12 bytes) and L15 votes (key =
+ *  proposal key ‖ voter fingerprint, 76 bytes). The leaf value of both is
+ *  the L13 form SHA3-512(0x00 ‖ record) over the row's own columns (see
+ *  rd_govprop / rd_govvote). Both are built EMPTY at the HF-11 edge. */
+#define NODUS_V2_TRIE_LEG_GOVPROP     14
+#define NODUS_V2_TRIE_LEG_GOVVOTE     15
+/** The highest leg of generation 8 (the flush ceiling from the HF-11 edge
+ *  on). */
+#define NODUS_V2_TRIE_LEGS_G8         15
 /** The longest canonical key of any leg (leg 10: two 64-byte hashes). Legs
  *  1-8 keep their own limit (64 bytes), legs 9, 11, 12 are 64 bytes, leg 13
  *  is 9 bytes: the limits are per leg, never this global. */
@@ -292,6 +303,34 @@ int nodus_witness_v2_trie_build_g7(nodus_witness_t *w);
  *  the 8-pre flush of A-1 must still apply (plan §4.2 step 5; F-58; Sol
  *  row 3): rows of legs 1-8 stay exactly as they were. @return 0 / -1. */
 int nodus_witness_v2_trie_g7_edge(nodus_witness_t *w);
+
+/** Write v2_trie_state_g8.capture, the THIRD capture gate (HF-11). Only the
+ *  HF-11 edge (nodus_witness_v2_trie_g8_edge) and a generation >= 8 genesis
+ *  (deferred) may call it. Refused (-1) outside a transaction, for any value
+ *  but 0 / 1 and when the row is missing. @return 0 / -1. */
+int nodus_witness_v2_trie_set_capture_g8(nodus_witness_t *w, int capture);
+
+/** The one-time build of the two generation-8 legs (L14, L15) from their
+ *  tables (empty at activation): root_inc == root_full per leg, then
+ *  v2_trie_roots rows 14-15 (INSERT OR REPLACE). Nothing is written unless
+ *  both legs agree. Writes no dirty row. Needs S22. @return 0 / -1. */
+int nodus_witness_v2_trie_build_g8(nodus_witness_t *w);
+
+/** The HF-11 edge's trie part (plan §2.4; the phase wiring, the registry
+ *  switch, param 27 and D8 are the engine's): inside the block transaction
+ *  (-1 outside one),
+ *    1. require the third gate at 0, the first gate at 1 and the S20 / S22
+ *       shapes (the S22 check includes the S21 shape, the 42 + 6
+ *       dirty-capture triggers);
+ *    2. nodus_witness_v2_trie_build_g8 (L14, L15, inc == full, roots
+ *       written);
+ *    3. assert ZERO dirty rows of legs 14-15 in v2_trie_dirty and
+ *       v2_trie_dirty2 (their gate was 0 until now);
+ *    4. set the third gate to 1.
+ *  Like the g7 edge it does NOT clear any dirty row: the L1-L13 keys of
+ *  block A-1 stay for the 8-pre flush. Atomicity is the caller's rollback.
+ *  @return 0 / -1. */
+int nodus_witness_v2_trie_g8_edge(nodus_witness_t *w);
 
 #ifdef __cplusplus
 }

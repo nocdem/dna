@@ -5856,9 +5856,11 @@ composition tag stays `"NDS.CORE.v2"`.
   9 / 14 / 18 / 22 with `effective_block > tip`, the smallest `effective_block` first (ties: the
   smaller param id) — and the generation that row moves the chain to, through the handler's
   own table `RULESET_SWITCH_PARAMS` (9 → 2 `NODUS_RT_GEN_2`, 14 → 3 `NODUS_RT_GEN_EVM`,
-  18 → 4 `NODUS_RT_GEN_STORAGE`, 22 → 5 `NODUS_RT_GEN_ROOTS` — the targets of the engine's
+  18 → 4 `NODUS_RT_GEN_STORAGE`, 22 → 5 `NODUS_RT_GEN_ROOTS`, then 24 → 6 `NODUS_RT_GEN_TRIE`,
+  26 → 7 `NODUS_RT_GEN_SLASH` and, since HF-11, 27 → 8 `NODUS_RT_GEN_GOV` — seven rows, bound by
+  a `_Static_assert` — the targets of the engine's
   edges in `nodus_witness_v2_apply.c`: `RULESET_EDGES`, `phase_6b_evm_activation`,
-  `phase_6b_gen4_edge`, `phase_6b_gen5_edge`). Both 0 when there is none; a read fault is
+  `phase_6b_gen4_edge`, `phase_6b_gen5_edge`, and the later generation edges). Both 0 when there is none; a read fault is
   `INTERNAL_ERROR`, never a 0. A node can only report a switch its own build knows. The keys are
   node-local reads of committed rows — no root, verdict, vote or block reads them. The client
   decoder treats them as OPTIONAL (an older node omits them → 0; the nine keys above stay
@@ -12449,6 +12451,42 @@ README row of `test_cmt_hf10.sh` says why).
 generation ≥ 7 genesis, Z-33 (not changed by this hard fork, operator: "biri bunu yaparsa 128 tane validatore ihtiyac
 duyar. burda bir mantik yok"), the evidence-submission limiter values (placeholders above) and the proof service's limits
 (unset).
+
+### HF-11 part 2 — governance clients: `dnac_gov_proposals`, `dnac_upgrade_gauge`, `nodus-cli governance` (plan `docs/plans/approved/2026-12-09-hf11.md` §2.5 steps 9, 10; not voted — no activation height or deployment is recorded here)
+
+Two read-only, node-local display RPCs of the witness (`nodus_witness_handlers.c`, routed by the `dnac_` prefix like every
+other); wire documented above `handle_dnac_gov_proposals` / `handle_dnac_upgrade_gauge`, decoded by
+`include/nodus/nodus_client_gov.h` (`nodus_client_dnac_gov_proposals`, `nodus_client_dnac_upgrade_gauge`, the exported
+strict decoders). Nothing in a root, vote, verdict or block reads them.
+- `dnac_gov_proposals` — request `"a": {"st": 2..5 (optional), "p": parameter id (optional)}` → `{tip, tb, tp, more, props}`:
+  `tb` = the S22 tables exist (an older schema answers an empty list), `tp` = the counted power of the set governing tip + 1,
+  `props` = at most 32 proposals, newest proposal height first (ties: ascending proposal key), each `{pid, eff, nv, ph, t, nc, pr,
+  st, nvt, src, y, n, a, v, tot}`: `t` = `ph` + 17 280 (the tally block), `st` = the cosmos-sdk status number (2 open, 3 passed,
+  4 rejected, 5 failed), `nvt` = vote rows, and the four counts are voting power weighed in the set named by `src` (1: the set
+  governing tip + 1, the "so far" of an open proposal; 2: the snapshot of block `T − 1`, which the tally phase weighs; 0: that
+  snapshot is not stored, counts 0). The snapshots are read through `nodus_witness_vset_get` / `nodus_witness_vset_powers`
+  directly, so the display neither touches the consensus committee cache nor costs more for an old epoch; a voter that is
+  not a seat of the weighing set is counted in `nvt` and adds no power (as the tally). The cap exists because decided
+  rows stay for ever.
+- `dnac_upgrade_gauge` — no arguments → `{tip, tp, seats, vers, unk}`: per seat of the committee governing tip + 1 (snapshot
+  order) its fingerprint, counted power, `st` (0 a connected 4004 peer, 1 this node, 2 unknown) and the `version` /
+  `protocol_version.app` it announced in its NodeInfo (`nodus_witness_p2p_build_by_pk`: the bonded identity with that chain key →
+  the switch's peer → `cmt_p2p_peer_node_info`; the version is clipped to 47 printable ASCII characters — it is network
+  input of up to 10 KB); `vers` = the power summed per announced build (ascending version, app); `unk` = the unknown seats.
+  Self-reported display only (operator Q-11 (a)): it gates no vote, proposal or block. This build's own NodeInfo announces
+  `app` 0 (`nodus_p2p_host.c`), so the version string distinguishes builds today. The client decoder refuses a reply whose
+  build rows do not equal its seat rows grouped.
+- `nodus-cli governance propose | vote | status` (`tools/nodus-cli.c`): `propose` / `vote` are own-node tools (the node's
+  key, its witness socket, like `chain-config propose`) and build ONE single-leg SYSTEM envelope through the shared pre-auth
+  builder `cc_appr_build_pass1_ex` / `cc_appr_build_pass2` (`chain-config propose` is the same builder with kind 2 and the
+  41-byte call): GOV_PROPOSE = runtime op 12, call = the CHAIN_CONFIG call ‖ seat u32 (45 bytes); GOV_VOTE = op 13, call =
+  param id u32 ‖ effective u64 ‖ option u8 ‖ seat u32 (17 bytes); auth kind 1 with this key as the one signer; the call bytes
+  come from `nodus_gov_propose_call` / `nodus_gov_vote_call` / `nodus_cc_call_encode` (one encoder, `nodus_client_gov.h`).
+  `seat` = this key's index in the committee at the tip. `status` reads the two RPCs on an ordinary session. The CLI is not
+  the authority: it refuses what the chain's pure rules refuse before sending and the chain judges again.
+- The Q-12 gate of the committee-approved path is part 1's (`nodus_cc_transition_rules`: the exec hook
+  `nodus_witness_rt_native.c`, the 0x71 responder `nodus_witness_chain_config.c`); `nodus_witness_cc_collect_start` (the
+  `dnac_cc_collect` entry) does not gate by itself — it relies on the responders that answer each seat's request.
 
 ### Witness Database Schema
 

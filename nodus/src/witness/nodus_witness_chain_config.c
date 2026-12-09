@@ -70,7 +70,20 @@
 #define CC_MAX_ACTIVE               DNA_MAX_ACTIVE_VALIDATORS
 
 #define CC_PURPOSE_TAG_LEN          16
-#define CC_PARAM_MAX_ID            26
+#ifdef DNAC_TEST_KNOWS_ID_28
+/* TEST-ONLY (nodus/tests/test_gov_vote.c, plan docs/plans/approved/2026-12-09-
+ * hf11.md §2.6): a binary that already KNOWS the next fork's id 28 — this
+ * TU's id space ends at 28 — so one item is judged by a binary that knows the
+ * id and by this build, which does not, with identical verdicts required. It
+ * adds no rule, value or case for id 28. dnac.h's DNAC_CFG_PARAM_MAX_ID (and
+ * with it the sizes inside nodus_witness_t, nodus_witness.h:613-614) is NOT
+ * changed — a different layout between this TU and the test would corrupt
+ * the handle; so CC_PARAM_SLOTS below stays at DNAC_CFG_PARAM_MAX_ID + 1 and
+ * id 28 is never cached. Production builds never define the flag. */
+#define CC_PARAM_MAX_ID            28
+#else
+#define CC_PARAM_MAX_ID            27
+#endif
 #define CC_PARAM_MAX_TXS            1
 #define CC_PARAM_BLOCK_INTERVAL     2
 #define CC_PARAM_INFLATION_START    3
@@ -102,6 +115,7 @@
 #define CC_PARAM_RULESET_GEN_TRIE  24     /* HF-9 — DNAC_CFG_RULESET_GEN_TRIE */
 #define CC_PARAM_STORAGE_COPIES    25     /* HF-9 — DNAC_CFG_STORAGE_COPIES */
 #define CC_PARAM_RULESET_GEN_SLASH 26     /* HF-10 — DNAC_CFG_RULESET_GEN_SLASH */
+#define CC_PARAM_RULESET_GEN_GOV   27     /* HF-11 — DNAC_CFG_RULESET_GEN_GOV */
 /* Number of per-param cache rows dimensions: param ids are 1..CC_PARAM_MAX_ID
  * and index 0 is unused, so the arrays are CC_PARAM_MAX_ID + 1 wide.
  * HF-4 grew it 9 -> 14 (design 2026-10-02-onchain-names-design.md rev 4
@@ -113,11 +127,14 @@
  * 19 STAKE_MIN, 20 POWER_CAP_BPS, 21 STORAGE_BOND) and HF-7 22 -> 23 (id
  * 22 RULESET_GEN_ROOTS) and the ML-DSA-87 precompile 23 -> 24 (id 23
  * MLDSA_ACTIVE) and HF-9 24 -> 26 (ids 24 RULESET_GEN_TRIE, 25
- * STORAGE_COPIES) and HF-10 26 -> 27 (id 26 RULESET_GEN_SLASH) through the
- * same derivation. Slot 16 stays:
+ * STORAGE_COPIES) and HF-10 26 -> 27 (id 26 RULESET_GEN_SLASH) and HF-11
+ * 27 -> 28 (id 27 RULESET_GEN_GOV) through the same derivation. Slot 16 stays:
  * RETIRED id 16 is still READ (any committed row refuses the param-18
  * vote). */
-#define CC_PARAM_SLOTS              (CC_PARAM_MAX_ID + 1)
+#define CC_PARAM_SLOTS              (DNAC_CFG_PARAM_MAX_ID + 1)  /* the
+                                          * nodus_witness_t array size; ==
+                                          * CC_PARAM_MAX_ID + 1 in every
+                                          * production build */
 /* CC_MAX_TXS_HARD_CAP RETIRED (R3 W4-C delta 2) with CC_PARAM_MAX_TXS —
  * no live consumer; the id space stays 1..CC_PARAM_MAX_ID unchanged. */
 /* CC_MIN/MAX_BLOCK_INTERVAL_SEC removed (0.20.3) with their one consumer,
@@ -176,8 +193,10 @@ _Static_assert(CC_MAX_ACTIVE == DNAC_CC_WIRE_MAX_SLOTS,
                "CC_MAX_ACTIVE drift vs shared wire slot cap");
 _Static_assert(CC_COMMITTEE_SIZE == DNAC_COMMITTEE_SIZE,
                "CC_COMMITTEE_SIZE drift vs dnac initial seat count");
+#ifndef DNAC_TEST_KNOWS_ID_28
 _Static_assert(CC_PARAM_MAX_ID == DNAC_CFG_PARAM_MAX_ID,
                "CC_PARAM_MAX_ID drift vs dnac param allowlist");
+#endif
 _Static_assert(CC_PARAM_TARGET_ACTIVE == DNAC_CFG_TARGET_ACTIVE_COUNT,
                "CC_PARAM_TARGET_ACTIVE drift vs dnac param id");
 _Static_assert(CC_MIN_TARGET_ACTIVE == DNAC_CFG_MIN_TARGET_ACTIVE,
@@ -226,6 +245,8 @@ _Static_assert(CC_PARAM_STORAGE_COPIES == DNAC_CFG_STORAGE_COPIES,
                "CC_PARAM_STORAGE_COPIES drift vs dnac param id");
 _Static_assert(CC_PARAM_RULESET_GEN_SLASH == DNAC_CFG_RULESET_GEN_SLASH,
                "CC_PARAM_RULESET_GEN_SLASH drift vs dnac param id");
+_Static_assert(CC_PARAM_RULESET_GEN_GOV == DNAC_CFG_RULESET_GEN_GOV,
+               "CC_PARAM_RULESET_GEN_GOV drift vs dnac param id");
 /* HF-9 param 25: the vote range and default are dnac.h's, one definition */
 _Static_assert(DNAC_CFG_MIN_STORAGE_COPIES <= DNAC_STORAGE_COPIES_DEFAULT &&
                DNAC_STORAGE_COPIES_DEFAULT <= DNAC_CFG_MAX_STORAGE_COPIES,
@@ -931,6 +952,19 @@ int nodus_chain_config_scalar_rules(uint8_t param_id, uint64_t new_value,
             if (new_value != (uint64_t)DNAC_CFG_RULESET_GEN_SLASH_D)
                 return -1;
             break;
+        case CC_PARAM_RULESET_GEN_GOV:
+            /* HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.4):
+             * EXACTLY the compiled generation-8 vote literal D8, the
+             * param-26 shape — the vote names its target (the generation-8
+             * pins, the 7 -> 8 procedure, the Foundation owner and the ten
+             * HF-11 governance constants). A binary whose generation 8
+             * differs refuses here, at the vote block. Pure: the literal,
+             * never a hash. The single-use / HF-2 / generation-7 /
+             * boundary rules need chain state:
+             * nodus_chain_config_stateful_rules_ex. */
+            if (new_value != (uint64_t)DNAC_CFG_RULESET_GEN_GOV_D)
+                return -1;
+            break;
         case CC_PARAM_STORAGE_COPIES:
             /* HF-9 (plan §7.1): [4, 16] inclusive — D4 "range 4..16".
              * "Votable only while generation >= 6 judges the vote" needs
@@ -1007,6 +1041,22 @@ int nodus_chain_config_scalar_rules(uint8_t param_id, uint64_t new_value,
             return -1;
     }
 
+    return nodus_cc_bounds_rules(signed_at_block, valid_before_block,
+                                 effective_block_height, proposal_nonce);
+}
+
+/* The id-INDEPENDENT tail of the scalar rule, factored out for HF-11 (plan
+ * docs/plans/approved/2026-12-09-hf11.md §2.5 step 1a (iii) rule (1)): the
+ * GOV_PROPOSE admission runs it for EVERY id before any id handling, so a
+ * proposal for an id this binary does not know is bounded exactly like a
+ * known one. Every exit of nodus_chain_config_scalar_rules is `return -1`
+ * except its final `return 0`, so calling this at the old tail (the one
+ * call above) changes no verdict below generation 8. Contract:
+ * nodus_chain_config.h. */
+int nodus_cc_bounds_rules(uint64_t signed_at_block,
+                          uint64_t valid_before_block,
+                          uint64_t effective_block_height,
+                          uint64_t proposal_nonce) {
     if (signed_at_block == 0) return -1;
     if (valid_before_block <= effective_block_height) return -1;
     if (valid_before_block <= signed_at_block) return -1;
@@ -1125,6 +1175,11 @@ uint64_t nodus_chain_config_grace_for_param(uint8_t param_id) {
              * class SAFETY 17280). Its own return, never the default:
              * branch. */
             return (uint64_t)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS;
+        case CC_PARAM_RULESET_GEN_GOV:
+            /* HF-11 — SAFETY, 17280 blocks: the param-26 class (plan
+             * docs/plans/approved/2026-12-09-hf11.md §2.4: "SAFETY grace
+             * class"). Its own return, never the default: branch. */
+            return (uint64_t)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS;
         case CC_PARAM_STORAGE_COPIES:
             /* HF-9 — ONE EPOCH exactly: the operator's decision
              * "Oylamalarda bir epoxa bir epok olsun o zaman." and "diğer
@@ -1204,6 +1259,7 @@ int nodus_chain_config_stateful_rules(uint8_t param_id,
     f.mldsa_active_voted = ruleset_gen2_voted;
     f.ruleset_gen_trie_voted = ruleset_gen2_voted;
     f.ruleset_gen_slash_voted = ruleset_gen2_voted;
+    f.ruleset_gen_gov_voted = ruleset_gen2_voted;
     f.judging_generation = judging_generation;
     return nodus_chain_config_stateful_rules_ex(param_id,
                                                 effective_block_height, &f);
@@ -1442,6 +1498,36 @@ int nodus_chain_config_stateful_rules_ex(uint8_t param_id,
             if ((effective_block_height % (uint64_t)DNAC_EPOCH_LENGTH) == 0)
                 return -1;
             return 0;
+        case CC_PARAM_RULESET_GEN_GOV:
+            /* HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.4):
+             * the param-26 rules over the generation-8 facts. */
+            /* (a) single use: any committed param-27 row, at any effective
+             * height, refuses every further vote (param 26's (a)) */
+            if (facts->ruleset_gen_gov_voted) return -1;
+            /* (b) HF-2 active at the vote height (param 26's (b)) */
+            if (!hf2_active) return -1;
+            /* (c) judged under generation EXACTLY 7 (NODUS_RT_GEN_GOV_
+             * BASE = GEN_SLASH): phase 6b'''''''' switches SYSTEM / CORE
+             * FROM it, and nodus_witness_domreg_generation_switch FAULTs
+             * every node at A-1 if the registry is elsewhere — this rule
+             * keeps that FAULT unreachable, and it keeps the HF-11 vote
+             * from being accepted before HF-10 (generation 7) is active
+             * (plan §2.4 consequence). A synthetic or unresolved runtime
+             * reads 0. */
+            if (judging_generation != NODUS_RT_GEN_GOV_BASE) return -1;
+            /* (d) A-1 must not be an epoch boundary: A-1 is the edge block */
+            if (effective_block_height == 0) return -1;
+            {
+                uint64_t h1 = effective_block_height - 1u;
+                if (h1 != 0 && (h1 % (uint64_t)DNAC_EPOCH_LENGTH) == 0)
+                    return -1;
+            }
+            /* (e) A must not be an epoch boundary either: A is the first
+             * block under the generation-8 rules (param 26's (e)).
+             * effective != 0 here by (d). */
+            if ((effective_block_height % (uint64_t)DNAC_EPOCH_LENGTH) == 0)
+                return -1;
+            return 0;
         case CC_PARAM_STORAGE_COPIES:
             /* HF-9 (plan §7.1, §15 AD-12): votable only while generation
              * >= 6 judges the vote — the param 19-21 shape (no single-use
@@ -1517,6 +1603,277 @@ int nodus_chain_config_stateful_rules_ex(uint8_t param_id,
              * first, so no caller that runs them reaches this line) */
             return -1;
     }
+}
+
+/* ============================================================================
+ * HF-11 — on-chain governance rules (plan docs/plans/approved/2026-12-09-
+ * hf11.md §2.5 steps 1a, 3, 4, 5). Pure unless a function takes the witness
+ * handle; contracts: nodus_chain_config.h.
+ * ========================================================================== */
+
+int nodus_cc_id_agnostic_rules(uint64_t effective_block_height) {
+    /* The arithmetic of the param-26 rules (d) / (e), transcribed (plan
+     * step 1a (iii) rule (3); operator A4 "Tamam oneri ile", 2026-12-09):
+     * effective == 0 refused; with h1 = effective - 1, refused when
+     * h1 != 0 and h1 mod E == 0 (A-1 is not an epoch boundary; h1 == 0 is
+     * exempt); refused when effective mod E == 0 (A is not an epoch
+     * boundary). A pure function of `effective`, judged once at proposal
+     * admission. */
+    if (effective_block_height == 0) return -1;
+    {
+        uint64_t h1 = effective_block_height - 1u;
+        if (h1 != 0 && (h1 % (uint64_t)DNAC_EPOCH_LENGTH) == 0) return -1;
+    }
+    if ((effective_block_height % (uint64_t)DNAC_EPOCH_LENGTH) == 0)
+        return -1;
+    return 0;
+}
+
+int nodus_cc_id_defined(uint8_t param_id, uint32_t generation) {
+    if (generation < NODUS_RT_GEN_GOV) return 0;
+    if (param_id < 1) return 0;
+    if (dnac_cfg_gov_class(param_id) == DNAC_GOV_CLASS_REFUSED) return 0;
+    return param_id <= dnac_cfg_gen_highest_id(generation) ? 1 : 0;
+}
+
+int nodus_gov_propose_rules(uint8_t param_id, uint64_t new_value,
+                            uint64_t signed_at_block,
+                            uint64_t valid_before_block,
+                            uint64_t effective_block_height,
+                            uint64_t proposal_nonce,
+                            const nodus_cc_state_facts_t *facts,
+                            uint64_t id_history_rows) {
+    if (!facts) return -1;
+    /* (1) the id-independent bounds, every id, first */
+    if (nodus_cc_bounds_rules(signed_at_block, valid_before_block,
+                              effective_block_height, proposal_nonce) != 0)
+        return -1;
+    /* The value is stored in the same SQLite INTEGER column family as the
+     * four bounded fields (chain_config_history.new_value, the proposal row)
+     * and is read back through readers that treat a negative integer as a
+     * malformed row (rtn_sys_cc_fetch's `nv >= 0`): an undefined id's value
+     * is not judged by any rule below, so a value above INT64_MAX would pass
+     * into a history row that every node then faults on. The same int64 bound
+     * (decision 2026-09-30-chain-config-int64-bounds.md), applied to the one
+     * field the plan's step 1a (iii) rule (1) list does not name; for an id a
+     * generation defines every scalar range is far below it. */
+    if (new_value > (uint64_t)INT64_MAX) return -1;
+    /* (2) id 0, the retired ids and the genesis-only economic band are
+     * refused on every binary */
+    if (param_id == 0 ||
+        dnac_cfg_gov_class(param_id) == DNAC_GOV_CLASS_REFUSED ||
+        (param_id >= NODUS_CC_ECON_PARAM_MIN &&
+         param_id <= NODUS_CC_ECON_PARAM_MAX))
+        return -1;
+    if (nodus_cc_id_defined(param_id, facts->judging_generation)) {
+        /* an id DEFINED by the generation in force: the full scalar and
+         * stateful rules */
+        if (nodus_chain_config_scalar_rules(param_id, new_value,
+                                            signed_at_block,
+                                            valid_before_block,
+                                            effective_block_height,
+                                            proposal_nonce) != 0)
+            return -1;
+        if (param_id == DNAC_CFG_TARGET_ACTIVE_COUNT &&
+            new_value > NODUS_V2_ACTIVE_SET_MAX)
+            return -1;                   /* the V2 active-set ceiling, as
+                                          * the CHAIN_CONFIG exec applies */
+        return nodus_chain_config_stateful_rules_ex(param_id,
+                                                    effective_block_height,
+                                                    facts);
+    }
+    /* an id NOT defined by the generation in force: the id-agnostic rule
+     * on every binary (a knowing binary does NOT run its own case), then
+     * single use. The value is not judged — that fork's edge judges it. */
+    if (nodus_cc_id_agnostic_rules(effective_block_height) != 0) return -1;
+    if (id_history_rows != 0) return -1;
+    return 0;
+}
+
+int nodus_gov_effective_rules(uint8_t param_id, uint32_t generation,
+                              uint64_t tally_height,
+                              uint64_t effective_block_height) {
+    /* the grace floor T + 1 + grace(param) and the upper bound T + B, both
+     * checked. An id the generation does not define has no case of its own
+     * (its grace would fall to the default branch): chain-rule class,
+     * SAFETY grace (plan step 1a (iii)). */
+    const uint64_t grace = nodus_cc_id_defined(param_id, generation)
+        ? nodus_chain_config_grace_for_param(param_id)
+        : (uint64_t)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS;
+    uint64_t t1 = 0, floor_h = 0, ceil_h = 0;
+    if (dna_ck_add_u64(tally_height, 1u, &t1) != 0 ||
+        dna_ck_add_u64(t1, grace, &floor_h) != 0 ||
+        dna_ck_add_u64(tally_height, (uint64_t)DNAC_GOV_MAX_AHEAD_BLOCKS,
+                       &ceil_h) != 0)
+        return -1;
+    if (effective_block_height < floor_h || effective_block_height > ceil_h)
+        return -1;
+    return 0;
+}
+
+int nodus_gov_tally_decide(int chain_rule_class,
+                           const nodus_gov_counts_t *c) {
+    /* Order of cosmos-sdk v0.53.4 x/gov/keeper/tally.go:145-210: no power
+     * -> fail; participation below the quorum -> fail; nothing but
+     * abstentions -> fail; veto above its share of the votes -> fail;
+     * then the threshold. All sums and products are checked: an overflow
+     * is a proposal that can pass nothing (HF-2's "unweighable power can
+     * approve nothing"). */
+    if (!c) return -1;
+    if (c->total_power == 0) return 0;
+    uint64_t voted = 0, non_abstain = 0, yes_no = 0;
+    if (dna_ck_add_u64(c->yes, c->no, &yes_no) != 0 ||
+        dna_ck_add_u64(yes_no, c->veto, &non_abstain) != 0 ||
+        dna_ck_add_u64(non_abstain, c->abstain, &voted) != 0)
+        return 0;
+    {   /* participation: voted >= quorum share of the committee's power */
+        uint64_t lhs = 0, rhs = 0;
+        if (dna_ck_mul_u64(voted, (uint64_t)DNAC_GOV_QUORUM_DEN, &lhs) != 0 ||
+            dna_ck_mul_u64(c->total_power, (uint64_t)DNAC_GOV_QUORUM_NUM,
+                           &rhs) != 0)
+            return 0;
+        if (lhs < rhs) return 0;
+    }
+    if (non_abstain == 0) return 0;      /* all abstain */
+    {   /* veto: MORE than its share of the power that voted */
+        uint64_t lhs = 0, rhs = 0;
+        if (dna_ck_mul_u64(c->veto, (uint64_t)DNAC_GOV_VETO_DEN, &lhs) != 0 ||
+            dna_ck_mul_u64(voted, (uint64_t)DNAC_GOV_VETO_NUM, &rhs) != 0)
+            return 0;
+        if (lhs > rhs) return 0;
+    }
+    /* the pass denominator is everything but abstain — yes + no + veto
+     * (cosmos tally.go:204, yes / (total - abstain); operator Q-5
+     * "cosmos-sdk shape"): a no-with-veto vote counts against the proposal
+     * like a no. non_abstain == 0 failed above. */
+    if (chain_rule_class) {              /* yes >= 2/3 of (yes + no + veto) */
+        uint64_t lhs = 0, rhs = 0;
+        if (dna_ck_mul_u64(c->yes, (uint64_t)DNAC_GOV_PASS_DEN, &lhs) != 0 ||
+            dna_ck_mul_u64(non_abstain, (uint64_t)DNAC_GOV_PASS_NUM,
+                           &rhs) != 0)
+            return 0;
+        return lhs >= rhs ? 1 : 0;
+    }
+    return c->yes > (non_abstain - c->yes) ? 1 : 0;   /* yes > no + veto */
+}
+
+int nodus_cc_transition_rules(uint8_t param_id, uint32_t generation,
+                              uint64_t height, uint64_t activation_height,
+                              uint64_t effective_block_height) {
+    /* Below generation 8 nothing is gated: replay below A(HF-11) is
+     * byte-identical to today (plan step 5, "No gate at generation 7"). */
+    if (generation < NODUS_RT_GEN_GOV) return 0;
+    /* generation >= 8 without a known activation height cannot be judged:
+     * fail closed (the engine always supplies it from the param-27 row) */
+    if (activation_height == 0) return -1;
+    uint64_t end = 0, ceil_h = 0;
+    if (dna_ck_add_u64(activation_height, (uint64_t)DNAC_GOV_TRANSITION_BLOCKS,
+                       &end) != 0)
+        return -1;
+    if (height >= end) return -1;        /* the transition is over */
+    if (param_id > dnac_cfg_gen_highest_id(generation))
+        return -1;                       /* only ids the COMMITTED
+                                          * generation defines (A5) */
+    if (dna_ck_add_u64(height, (uint64_t)DNAC_GOV_MAX_AHEAD_BLOCKS,
+                       &ceil_h) != 0)
+        return -1;
+    if (effective_block_height > ceil_h) return -1;   /* B applied */
+    return 0;
+}
+
+/* DB reads (HF-11). All three are PRIMARY KEY range reads over
+ * chain_config_history (param_id, effective_block) — bounded by the
+ * distinct ids, never by chain age (G13). */
+int nodus_chain_config_gov_activation(nodus_witness_t *w,
+                                      uint64_t *effective_out) {
+    if (!w || !w->db || !effective_out) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db,
+            "SELECT effective_block FROM chain_config_history "
+            "WHERE param_id = ?1 ORDER BY effective_block LIMIT 1",
+            -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)CC_PARAM_RULESET_GEN_GOV);
+    int rc = sqlite3_step(st);
+    int out = -1;
+    if (rc == SQLITE_ROW) {
+        const sqlite3_int64 v = sqlite3_column_int64(st, 0);
+        if (v >= 0) {
+            *effective_out = (uint64_t)v;
+            out = 0;
+        }
+    } else if (rc == SQLITE_DONE) {
+        out = 1;
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+int nodus_chain_config_id_rows(nodus_witness_t *w, uint8_t param_id,
+                               uint64_t *rows_out) {
+    if (!w || !w->db || !rows_out) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db,
+            "SELECT COUNT(*) FROM chain_config_history WHERE param_id = ?1",
+            -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)param_id);
+    int out = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const sqlite3_int64 n = sqlite3_column_int64(st, 0);
+        if (n >= 0) {
+            *rows_out = (uint64_t)n;
+            out = 0;
+        }
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+int nodus_chain_config_unknown_row_due(nodus_witness_t *w,
+                                       uint64_t at_or_before,
+                                       uint8_t *param_id_out,
+                                       uint64_t *effective_out) {
+    if (!w || !w->db || !param_id_out || !effective_out) return -1;
+    if (at_or_before > (uint64_t)INT64_MAX) at_or_before = (uint64_t)INT64_MAX;
+    /* The ids nodus_chain_config_param_unknown answers true for: above this
+     * build's id space and below the economic band, above the band, and a
+     * corrupt negative id. Three PK-prefix range scans, one row at most
+     * per unknown id (single use). */
+    static const char *const q[3] = {
+        "SELECT param_id, effective_block FROM chain_config_history "
+        "WHERE param_id > ?1 AND param_id < ?2 AND effective_block <= ?3 "
+        "ORDER BY param_id, effective_block LIMIT 1",
+        "SELECT param_id, effective_block FROM chain_config_history "
+        "WHERE param_id > ?1 AND effective_block <= ?3 "
+        "ORDER BY param_id, effective_block LIMIT 1",
+        "SELECT param_id, effective_block FROM chain_config_history "
+        "WHERE param_id < ?1 AND effective_block <= ?3 "
+        "ORDER BY param_id, effective_block LIMIT 1"
+    };
+    const sqlite3_int64 lo[3] = { (sqlite3_int64)CC_PARAM_MAX_ID,
+                                  (sqlite3_int64)NODUS_CC_ECON_PARAM_MAX,
+                                  0 };
+    for (int i = 0; i < 3; i++) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(w->db, q[i], -1, &st, NULL) != SQLITE_OK)
+            return -1;
+        sqlite3_bind_int64(st, 1, lo[i]);
+        sqlite3_bind_int64(st, 2, (sqlite3_int64)NODUS_CC_ECON_PARAM_MIN);
+        sqlite3_bind_int64(st, 3, (sqlite3_int64)at_or_before);
+        const int rc = sqlite3_step(st);
+        if (rc == SQLITE_ROW) {
+            const sqlite3_int64 id = sqlite3_column_int64(st, 0);
+            const sqlite3_int64 eff = sqlite3_column_int64(st, 1);
+            sqlite3_finalize(st);
+            *param_id_out = (id >= 0 && id <= 255) ? (uint8_t)id : 255u;
+            *effective_out = eff >= 0 ? (uint64_t)eff : 0u;
+            return 1;
+        }
+        sqlite3_finalize(st);
+        if (rc != SQLITE_DONE) return -1;
+    }
+    return 0;
 }
 
 /* ============================================================================
@@ -1736,6 +2093,40 @@ static int cc_appr_rules_chain_config(nodus_witness_t *w,
     cc_appr_cc_call_t c;
     cc_appr_parse_cc_call(call, &c);
 
+    /* HF-11 (plan §2.5 step 5; operator Q-12 and A5): the transition gate of
+     * the committee-approved path, judged on the generation that judges
+     * `h` (the committed SYSTEM registry after the tip) BEFORE the scalar
+     * rule — a seat on this binary never signs for an id the committed
+     * generation does not define, nor after A(HF-11) + 241 920 blocks, nor
+     * beyond the upper bound B. Below generation 8 it gates nothing. */
+    {
+        const nodus_domain_runtime_t *gate_rt = NULL;
+        if (nodus_witness_v2_runtime_for(w, DNA_DOMAIN_SYSTEM, 1,
+                                         &gate_rt) != 0 || !gate_rt) {
+            snprintf(reason, reason_size,
+                     "the SYSTEM runtime does not resolve on this node");
+            return -2;
+        }
+        uint64_t act = 0;
+        if (gate_rt->generation >= NODUS_RT_GEN_GOV) {
+            int ar = nodus_chain_config_gov_activation(w, &act);
+            if (ar < 0) {
+                snprintf(reason, reason_size,
+                         "the RULESET_GEN_GOV row is unreadable on this "
+                         "node");
+                return -2;
+            }
+            if (ar == 1) act = 0;
+        }
+        if (nodus_cc_transition_rules(c.param_id, gate_rt->generation, h,
+                                      act, c.effective) != 0) {
+            snprintf(reason, reason_size,
+                     "the committee-approved path is closed for this "
+                     "change (HF-11 transition)");
+            return -1;
+        }
+    }
+
     /* the SAME scalar authority the legacy apply and the V2 exec hook
      * both consume — id 1 (MAX_TXS_PER_BLOCK), since tokenomics-v3 P2
      * id 3 (INFLATION_START_BLOCK) and, since 0.20.3, id 2
@@ -1809,7 +2200,7 @@ static int cc_appr_rules_chain_config(nodus_witness_t *w,
          * evm_active_voted), derived here with the same discipline; and
          * (red-team 1 F5) the chain's initial height for param 14. */
         uint64_t v7 = 0, v9 = 0, v8 = 0, v5 = 0, v14 = 0, v16 = 0, v18 = 0,
-                 v22 = 0, v23 = 0, v24 = 0, v26 = 0;
+                 v22 = 0, v23 = 0, v24 = 0, v26 = 0, v27 = 0;
         int r7 =nodus_chain_config_get_u64(w, (uint8_t)CC_PARAM_HF2_ACTIVE,
                                             h, 0ULL, &v7);
         int r9 = nodus_chain_config_get_u64(w, (uint8_t)CC_PARAM_RULESET_GEN2,
@@ -1838,9 +2229,13 @@ static int cc_appr_rules_chain_config(nodus_witness_t *w,
         int r26 = nodus_chain_config_get_u64(
                       w, (uint8_t)CC_PARAM_RULESET_GEN_SLASH,
                       (uint64_t)INT64_MAX, 0ULL, &v26);
+        int r27 = nodus_chain_config_get_u64(
+                      w, (uint8_t)CC_PARAM_RULESET_GEN_GOV,
+                      (uint64_t)INT64_MAX, 0ULL, &v27);
         const nodus_domain_runtime_t *sys_rt = NULL;
         if (r7 < 0 || r9 < 0 || r8 < 0 || r5 < 0 || r14 < 0 || r16 < 0 ||
             r18 < 0 || r22 < 0 || r23 < 0 || r24 < 0 || r26 < 0 ||
+            r27 < 0 ||
             (v7 != 0ULL && v7 != CC_HF2_ACTIVE_ON) ||
             (v8 != 0ULL && v8 != CC_HF3_ACTIVE_ON)) {
             snprintf(reason, reason_size,
@@ -1866,6 +2261,7 @@ static int cc_appr_rules_chain_config(nodus_witness_t *w,
         facts.mldsa_active_voted = (uint8_t)(r23 == 0 ? 1u : 0u);
         facts.ruleset_gen_trie_voted = (uint8_t)(r24 == 0 ? 1u : 0u);
         facts.ruleset_gen_slash_voted = (uint8_t)(r26 == 0 ? 1u : 0u);
+        facts.ruleset_gen_gov_voted = (uint8_t)(r27 == 0 ? 1u : 0u);
         facts.judging_generation = sys_rt->generation;
         /* red-team 1 F5: the chain's first block height, from the stored
          * genesis document (nodus_witness_v2_chain_initial_height — the

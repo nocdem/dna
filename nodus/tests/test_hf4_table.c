@@ -171,10 +171,12 @@ int main(void) {
      * (SYSTEM, CORE; no EVM slot) at 9-10, pinned by test_hf7_activation.c;
      * HF-9 WP3: a sixth, GEN_TRIE, on GEN_ROOTS — two slots at 11-12,
      * pinned by test_hf9_activation.c; HF-10 WP7: a seventh, GEN_SLASH, on
-     * GEN_TRIE — two slots at 13-14, pinned by test_hf10_activation.c */
-    CHECK(nodus_runtime_generation_count() == 7);
-    CHECK(NODUS_RT_GEN_MAX == NODUS_RT_GEN_SLASH);
-    const size_t n_all_want = 15;
+     * GEN_TRIE — two slots at 13-14, pinned by test_hf10_activation.c;
+     * HF-11: an eighth, GEN_GOV, on GEN_SLASH — two slots at 15-16, pinned
+     * by test_gov_vote.c */
+    CHECK(nodus_runtime_generation_count() == 8);
+    CHECK(NODUS_RT_GEN_MAX == NODUS_RT_GEN_GOV);
+    const size_t n_all_want = 17;
 #else
     CHECK(nodus_runtime_generation_count() == 2);
     CHECK(NODUS_RT_GEN_MAX == NODUS_RT_GEN_2);

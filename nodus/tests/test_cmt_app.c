@@ -10933,9 +10933,9 @@ static int hyb7_open(hyb_t *h)
     {
         uint32_t ver = 0;
 
-        CHECK(nodus_witness_db_migrate_v2s21(h->g.w) == 0 &&
+        CHECK(nodus_witness_db_migrate_v2s22(h->g.w) == 0 &&
               nodus_witness_db_schema_version(h->g.w, &ver) == 0 &&
-              ver == NODUS_V2_SCHEMA_VERSION_S21, "hyb7: schema S21");
+              ver == NODUS_V2_SCHEMA_VERSION_S22, "hyb7: schema S22");
     }
     h->g.w->cached_committee_epoch_start = UINT64_MAX;
     h->g.w->v2_ingress_armed = true;

@@ -2161,7 +2161,8 @@ int nodus_witness_db_ensure_v2s17_indexes(nodus_witness_t *w) {
         ver != NODUS_V2_SCHEMA_VERSION_S18 &&
         ver != NODUS_V2_SCHEMA_VERSION_S19 &&
         ver != NODUS_V2_SCHEMA_VERSION_S20 &&
-        ver != NODUS_V2_SCHEMA_VERSION_S21) return 0;   /* not this rung */
+        ver != NODUS_V2_SCHEMA_VERSION_S21 &&
+        ver != NODUS_V2_SCHEMA_VERSION_S22) return 0;   /* not this rung */
     int have = s17_log_indexes_ok(w);
     if (have < 0) return -1;
     if (have == 1) return 0;                            /* idempotent    */
@@ -3645,6 +3646,8 @@ int nodus_witness_db_migrate_v2s20(nodus_witness_t *w) {
     return nodus_witness_db_migrate_v2s20_ex(w, V2S20MIG_FAIL_NONE);
 }
 
+static int s22_shape_ok(nodus_witness_t *w);   /* defined with the S22 rung */
+
 int nodus_witness_db_s20_reseed(nodus_witness_t *w) {
     if (!w || !w->db) return -1;
     uint32_t ver = 0;
@@ -3705,6 +3708,18 @@ int nodus_witness_db_s20_reseed(nodus_witness_t *w) {
                               "evidence tables, second capture gate, "
                               "generation-7 dirty-capture triggers or "
                               "validator running totals missing or "
+                              "altered at open — refusing");
+                break;
+            }
+        }
+        /* HF-11: from S22 the governance tables, the third capture gate
+         * and the 6 generation-8 dirty-capture triggers are VERIFIED at
+         * every open, never recreated (the S20 / S21 trigger policy) */
+        if (ver >= NODUS_V2_SCHEMA_VERSION_S22) {
+            if (s22_shape_ok(w) != 1) {
+                QGP_LOG_ERROR(LOG_TAG, "%s", "S22 governance tables, "
+                              "third capture gate or generation-8 "
+                              "dirty-capture triggers missing or "
                               "altered at open — refusing");
                 break;
             }
@@ -3787,6 +3802,298 @@ int nodus_witness_db_migrate_v2s21_ex(nodus_witness_t *w,
 
 int nodus_witness_db_migrate_v2s21(nodus_witness_t *w) {
     return nodus_witness_db_migrate_v2s21_ex(w, V2S21MIG_FAIL_NONE);
+}
+
+/* ── S22 (HF-11, plan docs/plans/approved/2026-12-09-hf11.md §2.4, §2.5
+ * step 6): the governance tables, the THIRD capture gate and the
+ * dirty-capture triggers of legs 14 and 15. ─────────────────────────────
+ *
+ * Both tables are keyed by ONE BLOB column (`pkey`) so each rooted leg is a
+ * plain blob-keyed leg (the L11 / L12 shape): the dirty key is the column
+ * itself and the trie key the same bytes.
+ *   v2_gov_proposals  pkey = param_id u32 BE ‖ effective u64 BE (12 bytes,
+ *                     the chain_config_history key encoding); the columns
+ *                     are the GOVPROP value of nodus_witness_rt_native.c
+ *                     (new_value, proposal_height, nonce, proposer,
+ *                     tx_hash, status). The status column is the only one
+ *                     the tally phase rewrites;
+ *   v2_gov_votes      pkey = proposal key ‖ voter fingerprint[64] (76
+ *                     bytes); columns opt (1..4) and vote_height. */
+static const char *V2_S22_GOV_PROPOSALS_DDL =
+    "CREATE TABLE IF NOT EXISTS v2_gov_proposals ("
+    "  pkey BLOB NOT NULL PRIMARY KEY CHECK(typeof(pkey)='blob' AND "
+    "length(pkey)=12),"
+    "  new_value INTEGER NOT NULL CHECK(typeof(new_value)='integer' AND "
+    "new_value >= 0),"
+    "  proposal_height INTEGER NOT NULL CHECK(typeof(proposal_height)="
+    "'integer' AND proposal_height >= 0),"
+    "  nonce INTEGER NOT NULL CHECK(typeof(nonce)='integer' AND nonce >= 0),"
+    "  proposer BLOB NOT NULL CHECK(typeof(proposer)='blob' AND "
+    "length(proposer)=64),"
+    "  tx_hash BLOB NOT NULL CHECK(typeof(tx_hash)='blob' AND "
+    "length(tx_hash)=64),"
+    "  status INTEGER NOT NULL CHECK(typeof(status)='integer' AND status "
+    "IN (2, 3, 4, 5))"
+    ") WITHOUT ROWID";
+
+/* The tally reads the OPEN proposals that end at one block, and the open-
+ * proposal cap reads one proposer's OPEN rows: both are served by this
+ * index (status, proposal_height); the open set is bounded by the cap (one
+ * per seat). */
+static const char *V2_S22_GOV_PROPOSALS_INDEX_DDL =
+    "CREATE INDEX IF NOT EXISTS idx_v2_gov_proposals_open "
+    "ON v2_gov_proposals (status, proposal_height)";
+
+static const char *V2_S22_GOV_VOTES_DDL =
+    "CREATE TABLE IF NOT EXISTS v2_gov_votes ("
+    "  pkey BLOB NOT NULL PRIMARY KEY CHECK(typeof(pkey)='blob' AND "
+    "length(pkey)=76),"
+    "  opt INTEGER NOT NULL CHECK(typeof(opt)='integer' AND opt IN "
+    "(1, 2, 3, 4)),"
+    "  vote_height INTEGER NOT NULL CHECK(typeof(vote_height)='integer' "
+    "AND vote_height >= 0)"
+    ") WITHOUT ROWID";
+
+/* The THIRD capture gate (the S21 second-gate shape): written 0 by this
+ * rung, 1 only by the HF-11 edge (nodus_witness_v2_trie_g8_edge) or a
+ * generation >= 8 genesis. */
+static const char *V2_S22_TRIE_STATE_G8_DDL =
+    "CREATE TABLE IF NOT EXISTS v2_trie_state_g8 ("
+    "  id INTEGER NOT NULL PRIMARY KEY CHECK(id = 1),"
+    "  capture INTEGER NOT NULL CHECK(capture IN (0, 1))"
+    ") WITHOUT ROWID";
+
+/* The two rooted source tables of the 6 generation-8 triggers, in the leg
+ * order. Both keys are one BLOB column (dirty table v2_trie_dirty). */
+static const struct {
+    int         leg;
+    const char *name;
+    const char *table;
+    const char *c1;
+} V2_S22_TRIE_SRC[2] = {
+    { 14, "l14", "v2_gov_proposals", "pkey" },
+    { 15, "l15", "v2_gov_votes",     "pkey" }
+};
+
+#define S22_TRIE_N_TRIGGERS 6
+#define S22_TRIE_TRIG_NAME_LEN 24
+#define S22_TRIE_DDL_CAP (S22_TRIE_N_TRIGGERS * 640 + 64)
+
+/* The 6 trigger statements (ins, del, upd for each of the two source
+ * tables) and their names — the s21_trie_triggers shape and gate logic with
+ * the THIRD flag. A missing state row makes the WHEN NULL (never true),
+ * which is why the block-start check reads the row and faults on its
+ * absence (nodus_witness_db_s22_trie_capture). @return 0 / -1. */
+static int s22_trie_triggers(char *ddl, size_t ddl_cap,
+                             char store[][S22_TRIE_TRIG_NAME_LEN],
+                             const char **names) {
+    static const char *const when =
+        "WHEN (SELECT capture FROM v2_trie_state_g8 WHERE id = 1) = 1 ";
+    static const char *const kind[3] = { "ins", "del", "upd" };
+    size_t off = 0, ti = 0;
+    for (size_t i = 0; i < 2; i++) {
+        const int leg = V2_S22_TRIE_SRC[i].leg;
+        const char *stem = V2_S22_TRIE_SRC[i].name;
+        const char *tab = V2_S22_TRIE_SRC[i].table;
+        const char *c1 = V2_S22_TRIE_SRC[i].c1;
+        for (int k = 0; k < 3; k++) {
+            int nn = snprintf(store[ti], S22_TRIE_TRIG_NAME_LEN,
+                              "v2_trie_%s_%s", stem, kind[k]);
+            if (nn <= 0 || nn >= S22_TRIE_TRIG_NAME_LEN) return -1;
+            names[ti] = store[ti];
+            ti++;
+            char ins_new[200], ins_old[200];
+            snprintf(ins_new, sizeof(ins_new),
+                "INSERT OR IGNORE INTO v2_trie_dirty(leg, key) "
+                "VALUES (%d, NEW.%s); ", leg, c1);
+            snprintf(ins_old, sizeof(ins_old),
+                "INSERT OR IGNORE INTO v2_trie_dirty(leg, key) "
+                "VALUES (%d, OLD.%s); ", leg, c1);
+            int w;
+            if (k == 0) {
+                w = snprintf(ddl + off, ddl_cap - off,
+                    "CREATE TRIGGER IF NOT EXISTS v2_trie_%s_ins "
+                    "AFTER INSERT ON %s %sBEGIN %sEND;",
+                    stem, tab, when, ins_new);
+            } else if (k == 1) {
+                w = snprintf(ddl + off, ddl_cap - off,
+                    "CREATE TRIGGER IF NOT EXISTS v2_trie_%s_del "
+                    "AFTER DELETE ON %s %sBEGIN %sEND;",
+                    stem, tab, when, ins_old);
+            } else {
+                w = snprintf(ddl + off, ddl_cap - off,
+                    "CREATE TRIGGER IF NOT EXISTS v2_trie_%s_upd "
+                    "AFTER UPDATE ON %s %sBEGIN %s%sEND;",
+                    stem, tab, when, ins_old, ins_new);
+            }
+            if (w <= 0 || (size_t)w >= ddl_cap - off) return -1;
+            off += (size_t)w;
+        }
+    }
+    return 0;
+}
+
+/* Stub tables for the reference database of the 6 triggers: the key column
+ * each names, plus the gate and the dirty table. */
+static int s22_trie_stubs(char *out, size_t cap) {
+    int w = snprintf(out, cap,
+        "CREATE TABLE v2_trie_state_g8(id INTEGER PRIMARY KEY, capture "
+        "INTEGER);"
+        "CREATE TABLE v2_trie_dirty(leg INTEGER, key, PRIMARY KEY (leg, "
+        "key)) WITHOUT ROWID;");
+    if (w <= 0 || (size_t)w >= cap) return -1;
+    size_t off = (size_t)w;
+    for (size_t i = 0; i < 2; i++) {
+        w = snprintf(out + off, cap - off, "CREATE TABLE %s(%s);",
+                     V2_S22_TRIE_SRC[i].table, V2_S22_TRIE_SRC[i].c1);
+        if (w <= 0 || (size_t)w >= cap - off) return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+/* 1 = the S21 shape plus the two S22 tables, the open-proposal index, the
+ * third gate and the 6 generation-8 triggers are exactly this build's,
+ * 0 = drift, -1 = fault. */
+static int s22_shape_ok(nodus_witness_t *w) {
+    int r = s21_shape_ok(w);
+    if (r != 1) return r;
+    r = table_ddl_exact(w, "v2_gov_proposals", V2_S22_GOV_PROPOSALS_DDL);
+    if (r != 1) return r;
+    r = table_ddl_exact(w, "v2_gov_votes", V2_S22_GOV_VOTES_DDL);
+    if (r != 1) return r;
+    r = table_ddl_exact(w, "v2_trie_state_g8", V2_S22_TRIE_STATE_G8_DDL);
+    if (r != 1) return r;
+    char *ddl = malloc(S22_TRIE_DDL_CAP);
+    char *stubs = malloc(1024);
+    char (*store)[S22_TRIE_TRIG_NAME_LEN] =
+        malloc(S22_TRIE_N_TRIGGERS * S22_TRIE_TRIG_NAME_LEN);
+    const char *names[S22_TRIE_N_TRIGGERS];
+    r = -1;
+    if (ddl && stubs && store &&
+        s22_trie_triggers(ddl, S22_TRIE_DDL_CAP, store, names) == 0 &&
+        s22_trie_stubs(stubs, 1024) == 0)
+        r = triggers_sql_exact(w, names, S22_TRIE_N_TRIGGERS, stubs, ddl);
+    free(ddl);
+    free(stubs);
+    free(store);
+    return r;
+}
+
+/* The rung's DDL: the two tables, the index, the third gate, the 6
+ * triggers and the gate row at 0. @return 0 / -1. */
+static int s22_create(nodus_witness_t *w) {
+    if (exec_sql(w, V2_S22_GOV_PROPOSALS_DDL) != 0) return -1;
+    if (exec_sql(w, V2_S22_GOV_PROPOSALS_INDEX_DDL) != 0) return -1;
+    if (exec_sql(w, V2_S22_GOV_VOTES_DDL) != 0) return -1;
+    if (exec_sql(w, V2_S22_TRIE_STATE_G8_DDL) != 0) return -1;
+    char *ddl = malloc(S22_TRIE_DDL_CAP);
+    char (*store)[S22_TRIE_TRIG_NAME_LEN] =
+        malloc(S22_TRIE_N_TRIGGERS * S22_TRIE_TRIG_NAME_LEN);
+    const char *names[S22_TRIE_N_TRIGGERS];
+    int rc = -1;
+    if (ddl && store &&
+        s22_trie_triggers(ddl, S22_TRIE_DDL_CAP, store, names) == 0)
+        rc = exec_sql(w, ddl);
+    free(ddl);
+    free(store);
+    if (rc != 0) return -1;
+    /* the third gate starts at 0 (consensus-off until the HF-11 edge) */
+    return exec_sql(w, "INSERT INTO v2_trie_state_g8 (id, capture) "
+                       "VALUES (1, 0)");
+}
+
+int nodus_witness_db_s22_shape_ok(nodus_witness_t *w) {
+    if (!w || !w->db) return -1;
+    return s22_shape_ok(w);
+}
+
+int nodus_witness_db_s22_trie_capture(nodus_witness_t *w, int *capture) {
+    if (!w || !w->db || !capture) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db,
+            "SELECT capture, typeof(capture) FROM v2_trie_state_g8 "
+            "WHERE id = 1", -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    int rc = sqlite3_step(st);
+    int ret = -1;
+    if (rc == SQLITE_ROW) {
+        const char *t = (const char *)sqlite3_column_text(st, 1);
+        sqlite3_int64 v = sqlite3_column_int64(st, 0);
+        if (t && strcmp(t, "integer") == 0 && (v == 0 || v == 1) &&
+            sqlite3_step(st) == SQLITE_DONE) {
+            *capture = (int)v;
+            ret = 0;
+        }
+    }
+    sqlite3_finalize(st);
+    return ret;
+}
+
+int nodus_witness_db_migrate_v2s22_ex(nodus_witness_t *w,
+                                      nodus_v2s22_mig_fail_t fail_at) {
+    if (!w || !w->db) return -1;
+
+    uint32_t ver = 0;
+    if (nodus_witness_db_schema_version(w, &ver) != 0) return -1;
+    if (ver == NODUS_V2_SCHEMA_VERSION_S22) return 0;    /* idempotent    */
+    if (ver != NODUS_V2_SCHEMA_VERSION_S21) {
+        /* the S9...S21 chain; an unknown version (23+) fails closed there */
+        if (nodus_witness_db_migrate_v2s21(w) != 0) return -1;
+        ver = NODUS_V2_SCHEMA_VERSION_S21;
+    }
+
+    if (exec_sql(w, "BEGIN IMMEDIATE") != 0) return -1;
+
+    int ok = 0;
+    int already = 0;
+    do {
+        if (fail_at == V2S22MIG_FAIL_AFTER_BEGIN) break;
+
+        /* O15B discipline: the pre-BEGIN read decided nothing. */
+        int rv = mig_revalidate_version(w, NODUS_V2_SCHEMA_VERSION_S21,
+                                        NODUS_V2_SCHEMA_VERSION_S22, "S22");
+        if (rv < 0) break;
+        if (rv == 0) { already = 1; break; }
+        if (fail_at == V2S22MIG_FAIL_AFTER_REVALIDATE) break;
+
+        if (s22_create(w) != 0) break;
+        if (fail_at == V2S22MIG_FAIL_AFTER_TABLES) break;
+
+        /* Verify the whole stored definition of every table and the stored
+         * SQL of every trigger — a DDL that silently did nothing, or a
+         * pre-existing object of another shape, is not a migrated schema. */
+        if (s22_shape_ok(w) != 1) {
+            QGP_LOG_ERROR(LOG_TAG, "%s", "S22 governance tables, third "
+                          "capture gate or generation-8 dirty-capture "
+                          "triggers schema shape drift — refusing");
+            break;
+        }
+        if (fail_at == V2S22MIG_FAIL_AFTER_VERIFY) break;
+
+        if (exec_sql(w, "PRAGMA user_version = 22") != 0) break;
+        if (fail_at == V2S22MIG_FAIL_BEFORE_COMMIT) break;
+
+        ok = 1;
+    } while (0);
+
+    if (already) {
+        (void)exec_sql(w, "ROLLBACK");
+        return 0;
+    }
+    if (!ok) {
+        (void)exec_sql(w, "ROLLBACK");
+        return -1;
+    }
+    if (exec_sql(w, "COMMIT") != 0) {
+        (void)exec_sql(w, "ROLLBACK");
+        return -1;
+    }
+    return 0;
+}
+
+int nodus_witness_db_migrate_v2s22(nodus_witness_t *w) {
+    return nodus_witness_db_migrate_v2s22_ex(w, V2S22MIG_FAIL_NONE);
 }
 
 /* ── the §18 evm_logs cursor scan (red-team 1 F4) ──────────────────────

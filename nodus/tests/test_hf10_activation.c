@@ -203,15 +203,19 @@ static int desc_same_but_version(const dna_ruleset_desc_t *a,
 static int t_table(void) {
     CHECK(NODUS_RT_GEN_SLASH == 7u &&
           NODUS_RT_GEN_SLASH_BASE == NODUS_RT_GEN_TRIE, "constants");
-    CHECK(NODUS_RT_GEN_MAX == NODUS_RT_GEN_SLASH, "GEN_MAX is generation 7");
-    CHECK(nodus_runtime_generation_count() == 7u, "seven generations");
+    /* HF-11 compiled generation 8 above this one: GEN_MAX moved on,
+     * generation 7's slice (index 13-14) did not (test_gov_vote.c) */
+    CHECK(NODUS_RT_GEN_MAX == NODUS_RT_GEN_GOV &&
+          NODUS_RT_GEN_GOV == NODUS_RT_GEN_SLASH + 1u,
+          "GEN_MAX is generation 8");
+    CHECK(nodus_runtime_generation_count() == 8u, "eight generations");
     size_t n_all = 0, n7 = 0, n6 = 0;
     const nodus_domain_runtime_t *all = nodus_runtime_all_table(&n_all);
     const nodus_domain_runtime_t *g7 =
         nodus_runtime_generation_table(NODUS_RT_GEN_SLASH, &n7);
     const nodus_domain_runtime_t *g6 =
         nodus_runtime_generation_table(NODUS_RT_GEN_TRIE, &n6);
-    CHECK(all && n_all == 15u, "fifteen slots");
+    CHECK(all && n_all == 17u, "seventeen slots");
     CHECK(g6 && n6 == 2u && g6 == &all[11], "generation 6 at 11-12");
     CHECK(g7 && n7 == 2u && g7 == &all[13], "generation 7 at 13-14");
     CHECK(g7[0].domain_id == DNA_DOMAIN_SYSTEM &&
@@ -336,10 +340,14 @@ static uint64_t eff_ok(uint64_t floor_h) {
 static int t_param26(void) {
     const uint8_t P = (uint8_t)DNAC_CFG_RULESET_GEN_SLASH;
     const uint64_t D7 = (uint64_t)DNAC_CFG_RULESET_GEN_SLASH_D;
-    CHECK(P == 26u && DNAC_CFG_PARAM_MAX_ID == 26, "param id 26 is the last");
+    /* HF-11 appended 27 (RULESET_GEN_GOV): 26 is no longer the last id and
+     * 28 the first unknown one */
+    CHECK(P == 26u && DNAC_CFG_PARAM_MAX_ID == 27,
+          "param id 26 precedes the HF-11 id 27");
     CHECK(dnac_cfg_param_read_by_consensus(P), "26 is read by consensus");
     CHECK(!nodus_chain_config_param_unknown(26) &&
-          nodus_chain_config_param_unknown(27), "26 known, 27 unknown");
+          !nodus_chain_config_param_unknown(27) &&
+          nodus_chain_config_param_unknown(28), "27 known, 28 unknown");
     /* scalar: exactly D7 */
     CHECK(nodus_chain_config_scalar_rules(P, D7, 1, 5000, 4000, 7) == 0,
           "D7 accepted");
@@ -553,9 +561,12 @@ static int fx_open(fixture_t *fx, const char *tag, int s21, uint64_t v26,
      * schema climbed at open, before the param-26 vote's A). */
     if (s21) {
         uint32_t ver = 0;
-        if (nodus_witness_db_migrate_v2s21(fx->w) != 0 ||
+        /* HF-11: the genesis seeder's production reopen now climbs the
+         * chain to the live rung S22 (the S21 -> S22 rung is idempotent
+         * here); the gen-7 edge accepts S21 or S22, the third gate stays 0 */
+        if (nodus_witness_db_migrate_v2s22(fx->w) != 0 ||
             nodus_witness_db_schema_version(fx->w, &ver) != 0 ||
-            ver != NODUS_V2_SCHEMA_VERSION_S21)
+            ver != NODUS_V2_SCHEMA_VERSION_S22)
             return -1;
     }
     return nodus_witness_v2_chain_id(fx->w, fx->chain32);
@@ -837,7 +848,7 @@ static int t_faults(void) {
     if (apply_to(&fx, A7 - 2u) != 0) { fx_close(&fx); CHECK(0, "E2: ramp"); }
     CHECK(sqlite3_exec(fx.w->db, "PRAGMA user_version = 20", NULL, NULL,
                        NULL) == SQLITE_OK, "E2: stored version set to S20");
-    CHECK(fault_blk(&fx, A7 - 1u, "needs schema S21 exactly") == 0,
+    CHECK(fault_blk(&fx, A7 - 1u, "needs schema S21 or S22") == 0,
           "E2: schema != S21 is a node FAULT, database identical");
     CHECK(gen_of(fx.w) == (int)NODUS_RT_GEN_TRIE, "E2: registry 6");
     fx_close(&fx);

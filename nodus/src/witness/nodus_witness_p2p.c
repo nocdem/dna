@@ -551,6 +551,62 @@ bool nodus_witness_p2p_bonded_at(nodus_witness_p2p_t *p, int i,
     return true;
 }
 
+/* HF-11 upgrade gauge (plan docs/plans/approved/2026-12-09-hf11.md §2.5
+ * step 9; operator Q-11 (a): display only). The build a seat announced in
+ * its 4004 NodeInfo, read-only and node-local. The peer's strings are
+ * network input of up to 10 KB (cmt_p2p_nodeinfo.h "STORAGE"), so the
+ * version is clipped to NODUS_W_P2P_BUILD_VER_CAP and anything outside
+ * printable ASCII becomes '?'. Nothing here is a vote, a gate or a
+ * consensus read. */
+static void build_from_node_info(const cmt_p2p_node_info_t *ni,
+                                 nodus_witness_p2p_build_t *out)
+{
+    size_t vlen = 0, i, n;
+    const uint8_t *v = cmt_p2p_node_info_get(ni, CMT_P2P_NI_VERSION, &vlen);
+
+    out->app = ni->protocol_version.app;
+    n = vlen < (size_t)NODUS_W_P2P_BUILD_VER_CAP - 1u
+            ? vlen : (size_t)NODUS_W_P2P_BUILD_VER_CAP - 1u;
+    for (i = 0; i < n; i++) {
+        out->version[i] = (v[i] >= 32u && v[i] <= 126u) ? (char)v[i] : '?';
+    }
+    out->version[n] = '\0';
+}
+
+int nodus_witness_p2p_build_by_pk(nodus_witness_p2p_t *p,
+                                  const uint8_t pk[NODUS_PK_BYTES],
+                                  nodus_witness_p2p_build_t *out)
+{
+    int i;
+
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (p == NULL || pk == NULL || out == NULL || !p->host.sw_init ||
+        p->host.ni == NULL) {
+        return 2;
+    }
+    for (i = 0; i < p->n_bonded; i++) {
+        const p2p_bonded_t *b = &p->bonded[i];
+        const cmt_p2p_peer_t *peer;
+
+        if (memcmp(b->pk, pk, NODUS_PK_BYTES) != 0) {
+            continue;
+        }
+        if (strcmp(b->id, p->host.self_id) == 0) {
+            build_from_node_info(p->host.ni, out);
+            return 1;
+        }
+        peer = cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&p->host.sw), b->id);
+        if (peer == NULL || cmt_p2p_peer_node_info(peer) == NULL) {
+            return 2;
+        }
+        build_from_node_info(cmt_p2p_peer_node_info(peer), out);
+        return 0;
+    }
+    return 2;
+}
+
 static bool h_is_bonded(void *ctx, const char *id)
 {
     return nodus_witness_p2p_is_bonded((nodus_witness_p2p_t *)ctx, id);

@@ -1268,6 +1268,34 @@ int dna_v2_system_root_v8(const uint8_t validator_root[64],
                           const uint8_t committed_evidence_root[64],
                           uint8_t out[DNA_V2_ROOT_LEN]);
 
+/** HF-11 system_state_root v9 = SHA3-512("NDS.SYS.v9" ‖ sixteen legs) —
+ *  16 × 64 bytes after the tag (plan docs/plans/approved/2026-12-09-
+ *  hf11.md §2.5 step 6, the HF-10 v7 -> v8 rule: same constructor, same
+ *  tag family, the new legs appended after the last). The legs, in order:
+ *  the fourteen legs of "NDS.SYS.v8" in v8 order, then
+ *  gov_proposal_root (trie L14) and gov_vote_root (L15). A NEW function:
+ *  dna_v2_system_root_v8 is unchanged (a chain below generation 8 composes
+ *  exactly what it did). Each leg is an opaque 64-byte input. SELF-
+ *  CONSISTENT, not externally referenced; the independent oracle is
+ *  another author's. @return 0 / -1. */
+int dna_v2_system_root_v9(const uint8_t validator_root[64],
+                          const uint8_t delegation_root[64],
+                          const uint8_t chain_config_root[64],
+                          const uint8_t validator_set_root[64],
+                          const uint8_t domain_registry_root[64],
+                          const uint8_t manifest_root[64],
+                          const uint8_t attendance_root[64],
+                          const uint8_t treasury_root[64],
+                          const uint8_t storage_root[64],
+                          const uint8_t bcopy_root[64],
+                          const uint8_t vstat[64],
+                          const uint8_t stmem_root[64],
+                          const uint8_t slash_record_root[64],
+                          const uint8_t committed_evidence_root[64],
+                          const uint8_t gov_proposal_root[64],
+                          const uint8_t gov_vote_root[64],
+                          uint8_t out[DNA_V2_ROOT_LEN]);
+
 /** HF-10 committed-evidence leaf (trie leg L12, plan §5.5, §7.2, P-14
  *  approved) = SHA3-512("NDS.EVCOMMIT.v1" zero-padded to 16 ‖ hash[64] ‖
  *  evidence_height(8 BE)) — an 88-byte preimage; `evidence_height` is the
@@ -1413,8 +1441,8 @@ int dna_v2_global_root_v2(const uint8_t domains_root[64],
 #define DNA_V2_PROOF_STEP_COMPOSE   1
 #define DNA_V2_PROOF_STEP_HEAD      2
 #define DNA_V2_PROOF_STEP_MERKLE    3
-#define DNA_V2_PROOF_LEGS_MAX       14   /* the widest composition: SYS v8
-                                          * (HF-10; SYS v7 has 12)          */
+#define DNA_V2_PROOF_LEGS_MAX       16   /* the widest composition: SYS v9
+                                          * (HF-11; SYS v8 has 14, v7 12)   */
 #define DNA_V2_PROOF_STEPS_MAX      5    /* the longest sequence: L5 / L6   */
 #define DNA_V2_PROOF_SIB_MAX        64   /* ceil(log2(2^64)): n is a u64    */
 
@@ -1468,6 +1496,10 @@ typedef struct {
                          * (14 legs in `sys`) and legs 9..13 exist; 0 (a
                          * zero-initialised struct) = "NDS.SYS.v7", legs
                          * 1..8, exactly the generation-6 behaviour       */
+    int     sys_v9;     /* HF-11: 1 = the SYSTEM composition is "NDS.SYS.v9"
+                         * (16 legs in `sys`) and legs 14..15 exist; takes
+                         * precedence over sys_v8; 0 (a zero-initialised
+                         * struct) leaves v7 / v8 exactly as before        */
 } dna_v2_proof_legs_t;
 
 /** Build the composition steps of leg `leg` (1..8) from `in`: the compiled
@@ -1512,6 +1544,16 @@ int dna_v2_state_proof_cp_verify(int leg, const uint8_t lr[DNA_V2_ROOT_LEN],
  *  sys_v8 = 0 (legs 5-8) ONLY in dna_v2_state_proof_cp_verify, because the
  *  SYSTEM step's tag and leg count differ. @return 0 / -1. */
 int dna_v2_state_proof_cp_verify_v8(int leg, const uint8_t lr[DNA_V2_ROOT_LEN],
+                                    const dna_v2_proof_step_t *steps,
+                                    size_t n_steps,
+                                    const uint8_t app_hash[DNA_V2_ROOT_LEN]);
+
+/** HF-11: the same chain check over the SYSTEM generation-8 compiled
+ *  sequences: legs 1..15; legs 1-13 as in the v8 verifier but through
+ *  "NDS.SYS.v9" (16 legs, the v8 positions); leg 14 proposals SYS pos 14,
+ *  leg 15 votes pos 15. A chain built with in->sys_v9 = 1 verifies ONLY
+ *  here (the SYSTEM step's tag and leg count differ). @return 0 / -1. */
+int dna_v2_state_proof_cp_verify_v9(int leg, const uint8_t lr[DNA_V2_ROOT_LEN],
                                     const dna_v2_proof_step_t *steps,
                                     size_t n_steps,
                                     const uint8_t app_hash[DNA_V2_ROOT_LEN]);

@@ -24,6 +24,7 @@
 #define NODUS_WITNESS_HANDLERS_H
 
 #include "witness/nodus_witness.h"
+#include "witness/nodus_witness_p2p.h"   /* HF-11 gauge: the NodeInfo build */
 
 #include "dnac/dnac.h"       /* DNAC_PUBKEY_SIZE */
 #include "witness/nodus_witness_cmt_store.h"   /* nodus_cmt_store_t (scan-v3) */
@@ -283,6 +284,27 @@ int nodus_witness_evidence_submit_conn(struct nodus_tcp_conn *conn,
                                        uint8_t **out, size_t *out_len,
                                        int *err_code, char *err_msg,
                                        size_t err_cap);
+
+/* ── HF-11 governance reads (plan docs/plans/approved/2026-12-09-hf11.md
+ * §2.5 steps 9, 10; operator Q-11 (a): the gauge is display only) ────────
+ *
+ *   dnac_gov_proposals   the proposals of the S22 tables, newest first
+ *   dnac_upgrade_gauge   the build every seat of the governing committee
+ *                        announced in its 4004 NodeInfo
+ *
+ * Both answer from THIS node's committed tip, read-only (the node-local
+ * display class of dnac_node_duties: no root, vote or validity path reads
+ * them). Their wire is documented above their handlers in
+ * nodus_witness_handlers.c and decoded by include/nodus/nodus_client_gov.h.
+ *
+ * The seat lookup of the gauge is replaceable so a test can answer for
+ * seats without a 4004 host: `fn(w, pk, out)` returns what
+ * nodus_witness_p2p_build_by_pk returns (0 a connected peer, 1 this node,
+ * 2 unknown). NULL restores the real lookup. Tests only. */
+typedef int (*nodus_gauge_lookup_fn)(nodus_witness_t *w,
+                                     const uint8_t pk[NODUS_PK_BYTES],
+                                     nodus_witness_p2p_build_t *out);
+void nodus_witness_gauge_lookup_set(nodus_gauge_lookup_fn fn);
 
 #ifdef __cplusplus
 }

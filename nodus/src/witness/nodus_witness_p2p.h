@@ -418,6 +418,28 @@ bool nodus_witness_p2p_bonded_at(nodus_witness_p2p_t *p, int i,
                                  char id[CMT_P2P_ID_CAP],
                                  uint8_t pk[NODUS_PK_BYTES]);
 
+/** HF-11 upgrade gauge — longest announced version text kept (with NUL). */
+#define NODUS_W_P2P_BUILD_VER_CAP 48
+
+/** The build one seat announced in its 4004 NodeInfo: `version` (printable
+ *  ASCII, clipped) and `protocol_version.app`. Self-reported — display only. */
+typedef struct {
+    uint64_t app;
+    char     version[NODUS_W_P2P_BUILD_VER_CAP];
+} nodus_witness_p2p_build_t;
+
+/**
+ * HF-11 upgrade gauge (plan docs/plans/approved/2026-12-09-hf11.md §2.5
+ * step 9; operator Q-11 (a): display only, no gate): the NodeInfo build of
+ * the bonded identity whose chain key is `pk`. Read-only, node-local.
+ * @return 0 a connected peer (`out` set from ITS NodeInfo); 1 this node
+ *         itself (`out` set from our own NodeInfo); 2 not bonded, not
+ *         connected, or no switch (`out` zeroed — "unknown").
+ */
+int nodus_witness_p2p_build_by_pk(nodus_witness_p2p_t *p,
+                                  const uint8_t pk[NODUS_PK_BYTES],
+                                  nodus_witness_p2p_build_t *out);
+
 /**
  * The address the signed ADDR record of the bonded identity with chain
  * key `pk` names, as "ip:port" (R-P2P-4: only a verified record is

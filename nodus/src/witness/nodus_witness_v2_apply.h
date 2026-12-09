@@ -1265,6 +1265,23 @@ int nodus_witness_v2_supply_check(nodus_witness_t *w);
  */
 int nodus_witness_v2_apply_block(nodus_witness_t *w, nodus_v2_block_t *blk);
 
+/**
+ * HF-11 (plan §2.5 step 4, "on a pass, the row is re-judged at T"; cosmos
+ * x/gov/abci.go:172-215): re-judge the passed proposal of a parameter id
+ * DEFINED by `generation` with the admission rules over the facts at the
+ * tally height `tally_height` — the scalar rules (value range, the window
+ * relations with neutral signed_at / valid_before, the int64 bound), the
+ * TARGET_ACTIVE_COUNT active-set ceiling and nodus_chain_config_stateful_
+ * rules_ex (single use, HF-2, the base generation), the facts re-read from
+ * committed state INCLUDING rows written earlier in the same tally phase.
+ * Reads only. The grace floor and the B bound are nodus_gov_effective_rules'.
+ * @return 0 still valid / -1 refused (the proposal FAILS) / -2 node fault.
+ */
+int nodus_witness_v2_gov_rejudge(nodus_witness_t *w, uint8_t param_id,
+                                 uint32_t generation, uint64_t tally_height,
+                                 uint64_t new_value, uint64_t effective,
+                                 uint64_t nonce);
+
 /* ── THE PER-ITEM DRY RUN (CheckTx parity, package CHECKTX-P1) ─────────
  *
  * ⚠ NOTHING ELSE ON THE MEMPOOL SIDE VERIFIES AN ENVELOPE'S SIGNATURES.

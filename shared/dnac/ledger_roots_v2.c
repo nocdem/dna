@@ -138,6 +138,7 @@ static const uint8_t TAG_STOR_V3[TAG_LEN]   = "NDS.STOR.v3\0\0\0\0";
  * P-14): the SYSTEM composition v8 and the committed-evidence leaf. Collision
  * scan: the tag table in ledger_roots_v2.h (dna_v2_system_root_v8). */
 static const uint8_t TAG_SYS_V8[TAG_LEN]    = "NDS.SYS.v8\0\0\0\0\0";
+static const uint8_t TAG_SYS_V9[TAG_LEN]    = "NDS.SYS.v9\0\0\0\0\0";
 static const uint8_t TAG_EVCOMMIT[TAG_LEN]  = "NDS.EVCOMMIT.v1";
 static const uint8_t TAG_SLASHREC[TAG_LEN]  = "NDS.SLASHREC.v1";
 
@@ -1434,6 +1435,52 @@ int dna_v2_system_root_v8(const uint8_t validator_root[64],
     return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -1;
 }
 
+/* ── HF-11 SYSTEM composition v9 ─────────────────────────────────────── */
+
+/* "NDS.SYS.v9" — sixteen legs: the fourteen "NDS.SYS.v8" positions, then
+ * the L14 governance-proposal root and the L15 governance-vote root
+ * appended (the v7 -> v8 rule: same constructor, same tag family, the new
+ * legs after the last). dna_v2_system_root_v8 is untouched. */
+int dna_v2_system_root_v9(const uint8_t validator_root[64],
+                          const uint8_t delegation_root[64],
+                          const uint8_t chain_config_root[64],
+                          const uint8_t validator_set_root[64],
+                          const uint8_t domain_registry_root[64],
+                          const uint8_t manifest_root[64],
+                          const uint8_t attendance_root[64],
+                          const uint8_t treasury_root[64],
+                          const uint8_t storage_root[64],
+                          const uint8_t bcopy_root[64],
+                          const uint8_t vstat[64],
+                          const uint8_t stmem_root[64],
+                          const uint8_t slash_record_root[64],
+                          const uint8_t committed_evidence_root[64],
+                          const uint8_t gov_proposal_root[64],
+                          const uint8_t gov_vote_root[64],
+                          uint8_t out[DNA_V2_ROOT_LEN]) {
+    if (!validator_root || !delegation_root ||
+        !chain_config_root || !validator_set_root || !domain_registry_root ||
+        !manifest_root || !attendance_root || !treasury_root ||
+        !storage_root || !bcopy_root || !vstat || !stmem_root ||
+        !slash_record_root || !committed_evidence_root ||
+        !gov_proposal_root || !gov_vote_root || !out)
+        return -1;
+    uint8_t pre[TAG_LEN + 16 * DNA_V2_ROOT_LEN];
+    memcpy(pre, TAG_SYS_V9, TAG_LEN);
+    const uint8_t *parts[16] = {
+        validator_root, delegation_root, chain_config_root,
+        validator_set_root, domain_registry_root, manifest_root,
+        attendance_root, treasury_root, storage_root,
+        bcopy_root, vstat, stmem_root,
+        slash_record_root, committed_evidence_root,
+        gov_proposal_root, gov_vote_root
+    };
+    for (int i = 0; i < 16; i++)
+        memcpy(pre + TAG_LEN + (size_t)i * DNA_V2_ROOT_LEN, parts[i],
+               DNA_V2_ROOT_LEN);
+    return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -1;
+}
+
 /* HF-10 committed-evidence leaf (L12): the INNER hash, see the header. */
 int dna_v2_evcommit_leaf_hash(const uint8_t hash[DNA_V2_ROOT_LEN],
                               uint64_t evidence_height,
@@ -1741,6 +1788,8 @@ typedef struct {
 #define CP_SYS(p)  { DNA_V2_PROOF_STEP_COMPOSE, TAG_SYS_V7,  CPSRC_SYS,  12, p }
 /* HF-10: the generation-7 SYSTEM composition, 14 legs */
 #define CP_SYS8(p) { DNA_V2_PROOF_STEP_COMPOSE, TAG_SYS_V8,  CPSRC_SYS,  14, p }
+/* HF-11: the generation-8 SYSTEM composition, 16 legs */
+#define CP_SYS9(p) { DNA_V2_PROOF_STEP_COMPOSE, TAG_SYS_V9,  CPSRC_SYS,  16, p }
 #define CP_HEAD    { DNA_V2_PROOF_STEP_HEAD,    NULL,        0,          0,  0 }
 #define CP_MERKLE  { DNA_V2_PROOF_STEP_MERKLE,  TAG_DOMNODE, 0,          0,  0 }
 #define CP_GLOBAL  { DNA_V2_PROOF_STEP_COMPOSE, TAG_GLOBAL2, CPSRC_GLOBAL, 2, 0 }
@@ -1787,11 +1836,36 @@ static const cp_seq_t CP_SEQ8[14] = {
     [13] = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS8(2), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
 };
 
-/* the compiled sequence of `leg` for the SYSTEM composition in force, or NULL
- * for a leg outside the generation's range (1..8 below the SLASH generation,
- * 1..13 from it) */
-static const cp_seq_t *cp_seq_of(int leg, int v8) {
-    if (v8) return (leg >= 1 && leg <= 13) ? &CP_SEQ8[leg] : NULL;
+/* HF-11: the sequences of generation 8. The SYSTEM composition is
+ * "NDS.SYS.v9" (16 legs: the v8 positions, then the L14 proposal root at 14
+ * and the L15 vote root at 15); legs 14 and 15 are the new proofs. */
+static const cp_seq_t CP_SEQ9[16] = {
+    [1]  = { 4, DNA_DOMAIN_CORE,   { CP_CORE(0), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [2]  = { 4, DNA_DOMAIN_CORE,   { CP_CORE(1), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [3]  = { 4, DNA_DOMAIN_CORE,   { CP_CORE(3), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [4]  = { 4, DNA_DOMAIN_CORE,   { CP_CORE(4), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [5]  = { 5, DNA_DOMAIN_SYSTEM, { CP_STOR(0), CP_SYS9(8), CP_HEAD,
+                                     CP_MERKLE, CP_GLOBAL } },
+    [6]  = { 5, DNA_DOMAIN_SYSTEM, { CP_STOR(3), CP_SYS9(8), CP_HEAD,
+                                     CP_MERKLE, CP_GLOBAL } },
+    [7]  = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS9(3), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [8]  = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS9(6), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [9]  = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS9(0), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [10] = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS9(1), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [11] = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS9(12), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [12] = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS9(13), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [13] = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS9(2), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [14] = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS9(14), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+    [15] = { 4, DNA_DOMAIN_SYSTEM, { CP_SYS9(15), CP_HEAD, CP_MERKLE, CP_GLOBAL } },
+};
+
+/* the compiled sequence of `leg` for the SYSTEM composition in force
+ * (`comp` 0 = v7, 1 = v8, 2 = v9), or NULL for a leg outside the
+ * generation's range (1..8 below the SLASH generation, 1..13 from it,
+ * 1..15 from the GOV generation) */
+static const cp_seq_t *cp_seq_of(int leg, int comp) {
+    if (comp == 2) return (leg >= 1 && leg <= 15) ? &CP_SEQ9[leg] : NULL;
+    if (comp == 1) return (leg >= 1 && leg <= 13) ? &CP_SEQ8[leg] : NULL;
     return (leg >= 1 && leg <= 8) ? &CP_SEQ[leg] : NULL;
 }
 
@@ -1823,7 +1897,8 @@ int dna_v2_state_proof_cp_build(int leg, const dna_v2_proof_legs_t *in,
                                 uint8_t lr_out[DNA_V2_ROOT_LEN],
                                 uint8_t app_hash_out[DNA_V2_ROOT_LEN]) {
     if (n_steps) *n_steps = 0;
-    const cp_seq_t *seq = in ? cp_seq_of(leg, in->sys_v8) : NULL;
+    const cp_seq_t *seq =
+        in ? cp_seq_of(leg, in->sys_v9 ? 2 : (in->sys_v8 ? 1 : 0)) : NULL;
     if (!seq || !steps || !n_steps || !in->core ||
         !in->stor || !in->sys || !in->heads || !in->luh || in->n_heads == 0)
         return -1;
@@ -1916,10 +1991,10 @@ done:
     return rc;
 }
 
-static int cp_verify_impl(int leg, int v8, const uint8_t lr[DNA_V2_ROOT_LEN],
+static int cp_verify_impl(int leg, int comp, const uint8_t lr[DNA_V2_ROOT_LEN],
                           const dna_v2_proof_step_t *steps, size_t n_steps,
                           const uint8_t app_hash[DNA_V2_ROOT_LEN]) {
-    const cp_seq_t *seq = cp_seq_of(leg, v8);
+    const cp_seq_t *seq = cp_seq_of(leg, comp);
     if (!seq || !lr || !steps || !app_hash) return -1;
     if (n_steps != seq->n) return -1;              /* the compiled sequence  */
     uint8_t x[DNA_V2_ROOT_LEN];
@@ -1967,4 +2042,11 @@ int dna_v2_state_proof_cp_verify_v8(int leg, const uint8_t lr[DNA_V2_ROOT_LEN],
                                     size_t n_steps,
                                     const uint8_t app_hash[DNA_V2_ROOT_LEN]) {
     return cp_verify_impl(leg, 1, lr, steps, n_steps, app_hash);
+}
+
+int dna_v2_state_proof_cp_verify_v9(int leg, const uint8_t lr[DNA_V2_ROOT_LEN],
+                                    const dna_v2_proof_step_t *steps,
+                                    size_t n_steps,
+                                    const uint8_t app_hash[DNA_V2_ROOT_LEN]) {
+    return cp_verify_impl(leg, 2, lr, steps, n_steps, app_hash);
 }

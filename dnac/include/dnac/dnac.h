@@ -1051,7 +1051,46 @@ typedef enum {
                                           *   class SAFETY, 17280 blocks
                                           *   (P-1 approved as listed:
                                           *   the param-24 class). */
-    DNAC_CFG_PARAM_MAX_ID          = DNAC_CFG_RULESET_GEN_SLASH
+    DNAC_CFG_RULESET_GEN_GOV       = 27, /**< HF-11 (plan docs/plans/
+                                          *   approved/2026-12-09-hf11.md
+                                          *   §2.4; the name is ours): the
+                                          *   vote for rule-set generation
+                                          *   8 — the GOV generation (the
+                                          *   on-chain stake-weighted
+                                          *   governance vote: SYSTEM ops
+                                          *   GOV_PROPOSE / GOV_VOTE, the
+                                          *   proposal and vote legs L14 /
+                                          *   L15 of the keyed tree, the
+                                          *   third capture gate, the
+                                          *   tally phase and the stop of
+                                          *   an old binary at an unknown
+                                          *   parameter). Its effective
+                                          *   block A is the first block
+                                          *   judged under it; the engine
+                                          *   builds legs 14-15 (empty),
+                                          *   switches the SYSTEM and CORE
+                                          *   registry records 7 -> 8 and
+                                          *   turns the third dirty
+                                          *   capture on at the end of
+                                          *   block A-1 (phase 6b'''''''').
+                                          *   Value domain EXACTLY
+                                          *   DNAC_CFG_RULESET_GEN_GOV_D
+                                          *   (D8). Single use; HF-2
+                                          *   active; judged under
+                                          *   generation EXACTLY 7
+                                          *   (NODUS_RT_GEN_GOV_BASE);
+                                          *   neither A-1 nor A an epoch
+                                          *   boundary — witness-side
+                                          *   stateful rules the client
+                                          *   mirror cannot apply. Grace
+                                          *   class SAFETY, 17280 blocks
+                                          *   (the param-26 class). Its
+                                          *   own activation goes through
+                                          *   the committee-approved
+                                          *   CHAIN_CONFIG path: the vote
+                                          *   mechanism does not exist
+                                          *   before its own height. */
+    DNAC_CFG_PARAM_MAX_ID          = DNAC_CFG_RULESET_GEN_GOV
 } dnac_chain_config_param_id_t;
 
 /** The chain-config parameters the RUNNING consensus reads — the one list
@@ -1193,7 +1232,8 @@ static inline bool dnac_cfg_param_read_by_consensus(uint8_t param_id) {
            param_id == (uint8_t)DNAC_CFG_MLDSA_ACTIVE ||
            param_id == (uint8_t)DNAC_CFG_RULESET_GEN_TRIE ||
            param_id == (uint8_t)DNAC_CFG_STORAGE_COPIES ||
-           param_id == (uint8_t)DNAC_CFG_RULESET_GEN_SLASH;
+           param_id == (uint8_t)DNAC_CFG_RULESET_GEN_SLASH ||
+           param_id == (uint8_t)DNAC_CFG_RULESET_GEN_GOV;
 }
 
 /** Value range bounds — consensus-critical (client + witness reject out-of-range).
@@ -1725,6 +1765,208 @@ static inline bool dnac_cfg_param_read_by_consensus(uint8_t param_id) {
 #endif
 #endif
 
+/** HF-11 — the generation-8 switch procedure version (plan docs/plans/
+ *  approved/2026-12-09-hf11.md §2.4; value 1 = the spec_version argument
+ *  of dna_rolegen_vote_digest(8, 7, ..., 1, ...)). It names the phase code
+ *  the engine runs at the end of block A-1 of the generation-8 vote
+ *  (nodus_witness_v2_apply.c phase_6b_gen8_edge: the registry switch 7 ->
+ *  8, the one-time build of the empty legs 14-15 and the third capture
+ *  gate). It is hashed into DNAC_CFG_RULESET_GEN_GOV_D; any change to that
+ *  phase bumps it, and with it D8. The earlier switch spec versions do NOT
+ *  change. */
+#define DNAC_HF11_SWITCH_SPEC_VERSION    1u
+
+/** HF-11 governance constants — the operator's answers of 2026-12-08
+ *  (docs/plans/approved/2026-12-09-hf11.md "Operator answers", Q-1, Q-2,
+ *  Q-5, Q-9, Q-12, Q-16, and the class rule of G3). They are chain values
+ *  fixed by the operator, NOT governed parameters: they are bound by the
+ *  vote literal D8 (below), in exactly this order, so two binaries that
+ *  differ in any of them do not share a vote.
+ *    window       Q-1:  votes are accepted for proposal_height < h <=
+ *                 proposal_height + window and the tally runs at the end
+ *                 of T = proposal_height + window (17 280 blocks);
+ *    quorum       Q-2:  at least 1/3 of the governing committee's voting
+ *                 power must have voted (yes, no, abstain or no-with-veto)
+ *                 or the proposal fails;
+ *    veto         Q-5:  the proposal fails when MORE than 1/3 of the
+ *                 voting power that voted chose no-with-veto;
+ *    pass         G3:   chain-rule class passes at yes >= 2/3 of (yes +
+ *                 no) — integer form 3*yes >= 2*(yes+no), checked; the
+ *                 settings class passes at yes > no (no ratio constant);
+ *    max_ahead    Q-9:  a passed change's effective height is at most
+ *                 T + 241 920 (the upper bound B, counted from the tally
+ *                 block);
+ *    transition   Q-12: the committee-approved CHAIN_CONFIG path stays
+ *                 open for 241 920 blocks after A(HF-11) with B applied,
+ *                 then it is refused and the 0x71 responder stops signing;
+ *    open         Q-16: at most ONE open proposal per proposing validator.
+ *  There is no deposit (Q-6), voters are the validators of the governing
+ *  committee only (Q-4) and a validator votes once per proposal (Q-8).
+ *
+ *  TEST-BUILD OVERRIDE of the window (orchestrator decision within the
+ *  approved plan, 2026-12-09): the short-epoch harness build may define
+ *  -DDNAC_GOV_WINDOW_BLOCKS=45 so a full propose -> tally -> effect cycle
+ *  fits a harness run (17 280 blocks would take 19 h or more). The window
+ *  is one of the ten constants D8 binds, so such a build carries its own D8
+ *  literal (below) and can never share a vote with a production build. A
+ *  build with DNAC_EPOCH_LENGTH == 720 (the production epoch length) MUST
+ *  carry the production window: any other value is a compile error, so a
+ *  production build cannot carry another window. */
+#ifndef DNAC_GOV_WINDOW_BLOCKS
+#define DNAC_GOV_WINDOW_BLOCKS           17280u
+#endif
+#if DNAC_EPOCH_LENGTH == 720 && DNAC_GOV_WINDOW_BLOCKS != 17280
+#error "DNAC_GOV_WINDOW_BLOCKS may differ from 17280 only in a short-epoch test build (DNAC_EPOCH_LENGTH != 720)"
+#endif
+#define DNAC_GOV_QUORUM_NUM              1u
+#define DNAC_GOV_QUORUM_DEN              3u
+#define DNAC_GOV_VETO_NUM                1u
+#define DNAC_GOV_VETO_DEN                3u
+#define DNAC_GOV_PASS_NUM                2u
+#define DNAC_GOV_PASS_DEN                3u
+#define DNAC_GOV_MAX_AHEAD_BLOCKS        241920u
+#define DNAC_GOV_TRANSITION_BLOCKS       241920u
+#define DNAC_GOV_MAX_OPEN_PER_PROPOSER   1u
+
+/** Vote options. The numbers are cosmos-sdk v0.53.4's VoteOption (commit
+ *  908df9d4e2e07c2cd923d7b35f18b1e008c5106c, api/cosmos/gov/v1/gov.pulsar.go
+ *  :6996-7003: YES 1, ABSTAIN 2, NO 3, NO_WITH_VETO 4; the valid set is
+ *  x/gov/types/v1/vote.go:134-142). */
+#define DNAC_GOV_OPT_YES                 1u
+#define DNAC_GOV_OPT_ABSTAIN             2u
+#define DNAC_GOV_OPT_NO                  3u
+#define DNAC_GOV_OPT_NO_WITH_VETO        4u
+
+/** Proposal status, written by the engine (never by a call). The numbers
+ *  are cosmos-sdk v0.53.4's ProposalStatus (gov.pulsar.go:7061-7070:
+ *  VOTING_PERIOD 2, PASSED 3, REJECTED 4, FAILED 5). A row is created
+ *  OPEN (2); the tally at T writes PASSED (a history row was written),
+ *  REJECTED (the thresholds failed) or FAILED (the pass was judged
+ *  unexecutable: a re-judge refusal, a single-use hit or an occupied
+ *  history key — the reference's "proposal failed, nothing written",
+ *  x/gov/abci.go:163-215). */
+#define DNAC_GOV_STATUS_OPEN             2u
+#define DNAC_GOV_STATUS_PASSED           3u
+#define DNAC_GOV_STATUS_REJECTED         4u
+#define DNAC_GOV_STATUS_FAILED           5u
+
+/** The pass rule of a chain setting (operator G3 + Group C answers,
+ *  docs/plans/approved/2026-12-09-hf11.md "Operator answers"):
+ *    REFUSED     1, 2, 3, 16 — retired settings, refused at GOV_PROPOSE;
+ *    SETTINGS    4 TARGET_ACTIVE_COUNT, 5 GAS_PRICE, 6 TOKEN_CREATE_FEE,
+ *                10-13 NAME_PRICE_*, 15 EVM_BLOCK_GAS_LIMIT, 19 STAKE_MIN,
+ *                20 POWER_CAP_BPS, 21 STORAGE_BOND, 25 STORAGE_COPIES —
+ *                values every running program already reads: yes > no;
+ *    CHAIN_RULE  every other id (7, 8, 9, 14, 17, 18, 22, 23, 24, 26, 27
+ *                and any id not listed, e.g. a later fork's 28): yes >=
+ *                2/3 of (yes + no).
+ *  Id 0 and the genesis-only band 200-202 fall to CHAIN_RULE here and are
+ *  refused by the id rules of the proposal (step 1a), not by this table. */
+typedef enum {
+    DNAC_GOV_CLASS_REFUSED    = 0,
+    DNAC_GOV_CLASS_CHAIN_RULE = 1,
+    DNAC_GOV_CLASS_SETTINGS   = 2
+} dnac_gov_class_t;
+
+static inline dnac_gov_class_t dnac_cfg_gov_class(uint8_t param_id) {
+    switch (param_id) {
+        case 1: case 2: case 3: case 16:
+            return DNAC_GOV_CLASS_REFUSED;
+        case DNAC_CFG_TARGET_ACTIVE_COUNT:
+        case DNAC_CFG_GAS_PRICE_RAW_PER_UNIT:
+        case DNAC_CFG_TOKEN_CREATE_FEE_RAW:
+        case DNAC_CFG_NAME_PRICE_3P:
+        case DNAC_CFG_NAME_PRICE_4P:
+        case DNAC_CFG_NAME_PRICE_5P:
+        case DNAC_CFG_NAME_PRICE_6P:
+        case DNAC_CFG_EVM_BLOCK_GAS_LIMIT:
+        case DNAC_CFG_STAKE_MIN:
+        case DNAC_CFG_POWER_CAP_BPS:
+        case DNAC_CFG_STORAGE_BOND:
+        case DNAC_CFG_STORAGE_COPIES:
+            return DNAC_GOV_CLASS_SETTINGS;
+        default:
+            return DNAC_GOV_CLASS_CHAIN_RULE;
+    }
+}
+
+/** The highest parameter id a rule-set generation DEFINES (operator answer
+ *  A5, docs/plans/approved/2026-12-09-hf11.md step 5): during the
+ *  transition the committee-approved CHAIN_CONFIG path accepts only ids
+ *  defined by the COMMITTED generation, so a later fork's activation id
+ *  can come only through GOV_PROPOSE. A compiled table, one row per
+ *  generation that defines new ids; generation 8 -> 27. A generation above
+ *  the table's last row keeps that row's value (the table is extended by
+ *  the fork that defines new ids, in the same change). Generations below 8
+ *  are not gated (the gate runs from generation 8 only). */
+static inline uint8_t dnac_cfg_gen_highest_id(uint32_t generation) {
+    (void)generation;                    /* generation >= 8: one row today */
+    return (uint8_t)DNAC_CFG_RULESET_GEN_GOV;
+}
+
+/** RULESET_GEN_GOV value domain (HF-11, the generation-8 vote, param_id
+ *  27): EXACTLY this literal, D8 = the first 8 bytes, big-endian, top bit
+ *  cleared, of the ROLEGEN constructor (shared/dnac/domain_wire.h
+ *  dna_rolegen_vote_digest — the HF-6 / HF-7 / HF-9 / HF-10 constructor
+ *  reused, no new hash construction and no new tag; the layout is D7's with
+ *  the generation-8 arguments):
+ *    SHA3-512( TAG16("NDS.ROLEGEN.v1")
+ *              ‖ u32 BE NODUS_RT_GEN_GOV (8)
+ *              ‖ u32 BE NODUS_RT_GEN_GOV_BASE (7, GEN_SLASH)
+ *              ‖ generation-8 SYSTEM ruleset_hash[64] (v14)
+ *              ‖ generation-8 CORE ruleset_hash[64] (v13)
+ *              ‖ u32 BE DNAC_HF11_SWITCH_SPEC_VERSION (1)
+ *              ‖ DNAC_HF6_FOUNDATION_OWNER[64]
+ *              ‖ u32 BE 10
+ *              ‖ 10 × u64 BE: DNAC_GOV_WINDOW_BLOCKS (17280),
+ *                (17280 in a production build; 45 in the window-45 test build)
+ *                DNAC_GOV_QUORUM_NUM (1), DNAC_GOV_QUORUM_DEN (3),
+ *                DNAC_GOV_VETO_NUM (1), DNAC_GOV_VETO_DEN (3),
+ *                DNAC_GOV_PASS_NUM (2), DNAC_GOV_PASS_DEN (3),
+ *                DNAC_GOV_MAX_AHEAD_BLOCKS (241920),
+ *                DNAC_GOV_TRANSITION_BLOCKS (241920),
+ *                DNAC_GOV_MAX_OPEN_PER_PROPOSER (1) )
+ *  — a 304-byte preimage (16 + 4 + 4 + 128 + 4 + 64 + 4 + 10 x 8). D8 is
+ *  a fixed activation identifier and drift check, not a security
+ *  commitment (the D6 / D7 statement). None of the ten constants depends
+ *  on the epoch length, but the first one is the voting window, which a
+ *  short-epoch TEST build may override (see DNAC_GOV_WINDOW_BLOCKS), so D8
+ *  is selected by the window like D7 is selected by the epoch length:
+ *    window 17 280 (every production build)  0x6fa32cecf22bfb70
+ *    window 45     (TEST BUILD ONLY, E = 15) 0x2fdb53b198e76d52
+ *    any other window                        0ULL — the runtime selfcheck
+ *                                            refuses to start
+ *  "One literal for every build" therefore holds for production builds
+ *  only. The window-45 literal was derived by the independent oracle
+ *  shared/dnac/tests/hf11_vote_oracle.py (hf11_vote_oracle_out.txt, "TEST
+ *  BUILD ONLY"), never recomputed in C to fill it.
+ *
+ *  The literal was computed with the descriptor and preimage helpers of
+ *  shared/dnac/tests/hf9_vote_oracle.py (whose controls reproduce the
+ *  pinned generation-7 SYSTEM v13 / CORE v12 hashes 9610e9f4... /
+ *  9ae3677a...); the generation-8 descriptors rest on the plan's rules
+ *  "SYSTEM and CORE descriptors bumped once each" (§2.4: SYSTEM 13 -> 14,
+ *  CORE 12 -> 13) and the two new SYSTEM rule ids GOV_PROPOSE (12) and
+ *  GOV_VOTE (13). The independent HF-11 oracle (shared/dnac/tests/
+ *  hf11_vote_oracle.py, written by another author) cross-checks it.
+ *  nodus_witness_runtime_selfcheck re-derives D8 through
+ *  dna_rolegen_vote_digest from the COMPILED generation-8 pins, owner and
+ *  constants on every start of an EVM-enabled build and REFUSES TO START on
+ *  a mismatch. 0ULL (an override that left it undefined) fails the same
+ *  check.
+ *
+ *  TEST-BUILD OVERRIDE ONLY, and only TOGETHER with
+ *  DNAC_HF6_FOUNDATION_OWNER (D8 binds the same owner). */
+#ifndef DNAC_CFG_RULESET_GEN_GOV_D
+#if DNAC_GOV_WINDOW_BLOCKS == 17280
+#define DNAC_CFG_RULESET_GEN_GOV_D       0x6fa32cecf22bfb70ULL /* D8, owner K8, window 17280 (8044322755600710512) */
+#elif DNAC_GOV_WINDOW_BLOCKS == 45
+#define DNAC_CFG_RULESET_GEN_GOV_D       0x2fdb53b198e76d52ULL /* D8, owner K8, window 45 — TEST BUILD ONLY (oracle) */
+#else
+#define DNAC_CFG_RULESET_GEN_GOV_D       0ULL /* no literal for this window: the selfcheck refuses to start */
+#endif
+#endif
+
 /** HF-4 NAME_REGISTER price range (params 10-13), both inclusive:
  *  [10^8, 10^15] raw = [1 NODUS, 10 000 000 NODUS] (design §2 Price). */
 #define DNAC_CFG_MIN_NAME_PRICE             100000000ULL
@@ -1903,9 +2145,33 @@ _Static_assert(DNAC_CFG_MLDSA_ACTIVE == 23,
 _Static_assert(DNAC_CFG_RULESET_GEN_TRIE == 24 &&
                DNAC_CFG_STORAGE_COPIES == 25,
                "HF-9 param ids (plan §7.1: next free id 23 -> 24, 25)");
-_Static_assert(DNAC_CFG_RULESET_GEN_SLASH == 26 &&
-               DNAC_CFG_PARAM_MAX_ID == DNAC_CFG_RULESET_GEN_SLASH,
+_Static_assert(DNAC_CFG_RULESET_GEN_SLASH == 26,
                "HF-10 param id (plan §4.1: next free id 25 -> 26)");
+_Static_assert(DNAC_CFG_RULESET_GEN_GOV == 27 &&
+               DNAC_CFG_PARAM_MAX_ID == DNAC_CFG_RULESET_GEN_GOV,
+               "HF-11 param id (plan §2.4: next free id 26 -> 27)");
+_Static_assert(DNAC_CFG_RULESET_GEN_GOV_D <= 0x7FFFFFFFFFFFFFFFULL,
+               "D8 must fit SQLite int64 (top bit cleared by construction)");
+_Static_assert(DNAC_CFG_RULESET_GEN_GOV_D != DNAC_CFG_RULESET_GEN2_D2 &&
+               DNAC_CFG_RULESET_GEN_GOV_D != DNAC_CFG_EVM_ACTIVE_D &&
+               DNAC_CFG_RULESET_GEN_GOV_D != DNAC_CFG_RULESET_GEN_ROLES_D &&
+               DNAC_CFG_RULESET_GEN_GOV_D != DNAC_CFG_RULESET_GEN_ROOTS_D &&
+               DNAC_CFG_RULESET_GEN_GOV_D != DNAC_CFG_MLDSA_ACTIVE_D &&
+               DNAC_CFG_RULESET_GEN_GOV_D != DNAC_CFG_RULESET_GEN_TRIE_D,
+               "D8 differs from every earlier vote literal that is the same "
+               "in every build — one value can never trigger two edges "
+               "(D7 depends on the epoch length and is compared in the "
+               "runtime selfcheck)");
+_Static_assert((DNAC_EPOCH_LENGTH != 720 || DNAC_GOV_WINDOW_BLOCKS == 17280u) &&
+               DNAC_GOV_WINDOW_BLOCKS > 1u &&
+               DNAC_GOV_QUORUM_NUM == 1u && DNAC_GOV_QUORUM_DEN == 3u &&
+               DNAC_GOV_VETO_NUM == 1u && DNAC_GOV_VETO_DEN == 3u &&
+               DNAC_GOV_PASS_NUM == 2u && DNAC_GOV_PASS_DEN == 3u &&
+               DNAC_GOV_MAX_AHEAD_BLOCKS == 241920u &&
+               DNAC_GOV_TRANSITION_BLOCKS == 241920u &&
+               DNAC_GOV_MAX_OPEN_PER_PROPOSER == 1u,
+               "HF-11 governance constants (operator answers 2026-12-08: "
+               "Q-1, Q-2, Q-5, Q-9, Q-12, Q-16, G3)");
 _Static_assert(DNAC_CFG_RULESET_GEN_SLASH_D <= 0x7FFFFFFFFFFFFFFFULL,
                "D7 must fit SQLite int64 (top bit cleared by construction)");
 _Static_assert(DNAC_CFG_RULESET_GEN_SLASH_D != DNAC_CFG_RULESET_GEN2_D2 &&

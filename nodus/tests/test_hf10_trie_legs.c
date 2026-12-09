@@ -1647,9 +1647,13 @@ static int test_rt_dispatch(void) {
     rt->generation = NODUS_RT_GEN_SLASH;
     CHECK(nodus_rt_system_state_root(rt, fx.w, r7) == 0 &&
           memcmp(r7, v8, 64) == 0, "M3: generation 7 composes SYS v8");
-    rt->generation = NODUS_RT_GEN_SLASH + 1;
-    CHECK(nodus_rt_system_state_root(rt, fx.w, r5) == 0 &&
-          memcmp(r5, v8, 64) == 0, "M3: and every later one");
+    /* HF-11: generation 8 composes "NDS.SYS.v9" (legs 14-15 appended). This
+     * S21 fixture has no L14 / L15 root rows (the HF-11 edge never ran), so
+     * the v9 read is refused: -1 proves the dispatch left v8 (test_gov_vote
+     * section K pins v9 itself) */
+    rt->generation = NODUS_RT_GEN_GOV;
+    CHECK(nodus_rt_system_state_root(rt, fx.w, r5) == -1,
+          "M3: generation 8 selects SYS v9, not v8 (legs 14-15 unbuilt)");
     /* the v8 root follows L9-L13: a validator write moves it */
     CHECK(begin(&fx) == 0 && val_sql(fx.w->db, 0x11, 1, 0) == 0 &&
           roles_sql(fx.w->db, 0x11) == 0 && flush13_commit(&fx) == 0,

@@ -180,9 +180,10 @@ static int leg_pair_keyed(int leg) {
 /* a leg that exists only from S21 (generation 7) */
 static int leg_is_g7(int leg) { return leg > NODUS_V2_TRIE_LEG_ATTENDANCE; }
 
-/* every leg this module can build / flush / read a root of: 1..13 */
+/* every leg this module can build / flush / read a root of: 1..15 (HF-11
+ * added the governance legs 14 and 15) */
 static int leg_valid(int leg) {
-    return leg >= NODUS_V2_TRIE_LEG_UTXO && leg <= NODUS_V2_TRIE_LEGS_G7;
+    return leg >= NODUS_V2_TRIE_LEG_UTXO && leg <= NODUS_V2_TRIE_LEGS_G8;
 }
 
 /* the generation-6 legs only (the shadow run, build_all) */
@@ -196,7 +197,7 @@ static const struct {
     const char *select;
     const char *pk;        /* leg 13's second key column, effective_block,
                             * is spelled in leg_where()                    */
-} LEG_SQL[NODUS_V2_TRIE_LEGS_G7 + 1] = {
+} LEG_SQL[NODUS_V2_TRIE_LEGS_G8 + 1] = {
     [0] = { NULL, NULL },
     [NODUS_V2_TRIE_LEG_UTXO] = {
         "SELECT nullifier, owner, amount, token_id, tx_hash, output_index, "
@@ -251,7 +252,17 @@ static const struct {
         "proposal_nonce, typeof(param_id), typeof(new_value), "
         "typeof(effective_block), typeof(commit_block), "
         "typeof(proposal_nonce) FROM chain_config_history",
-        "param_id" }
+        "param_id" },
+    /* HF-11 legs 14 / 15: the governance rows' own columns (the row layouts
+     * of nodus_witness_rt_native.c GOVPROP / GOVVOTE) */
+    [NODUS_V2_TRIE_LEG_GOVPROP] = {
+        "SELECT pkey, new_value, proposal_height, nonce, proposer, tx_hash, "
+        "status, typeof(pkey), typeof(new_value), typeof(proposal_height), "
+        "typeof(nonce), typeof(proposer), typeof(tx_hash), typeof(status) "
+        "FROM v2_gov_proposals", "pkey" },
+    [NODUS_V2_TRIE_LEG_GOVVOTE] = {
+        "SELECT pkey, opt, vote_height, typeof(pkey), typeof(opt), "
+        "typeof(vote_height) FROM v2_gov_votes", "pkey" }
 };
 
 /* The ORDER BY / WHERE tail of a leg's SELECT: the scan order is the
@@ -728,9 +739,97 @@ static int rd_chaincfg(sqlite3_stmt *st, v2t_item_t *it) {
     return 0;
 }
 
+/* L14 governance proposals (HF-11, plan §2.5 step 6). Key = the 12-byte
+ * pkey (param_id u32 BE ‖ effective u64 BE); value = SHA3-512(0x00 ‖
+ * record), the L13 form (rd_chaincfg), with record = pkey ‖ new_value u64
+ * BE ‖ proposal_height u64 BE ‖ nonce u64 BE ‖ proposer[64] ‖ tx_hash[64]
+ * ‖ status u8 — every column of the row, the status included, so a tally
+ * moves the leaf. Row checks (the bounds the writers already guarantee, so
+ * an honest chain never trips them): every column of its storage class, the
+ * blob lengths 12 / 64 / 64, no negative number, status in 2..5. */
+static int rd_govprop(sqlite3_stmt *st, v2t_item_t *it) {
+    static const char *const cls[7] = {
+        "blob", "integer", "integer", "integer", "blob", "blob", "integer"
+    };
+    for (int c = 0; c < 7; c++) {
+        const char *t = (const char *)sqlite3_column_text(st, 7 + c);
+        if (!t || strcmp(t, cls[c]) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "%s", "v2_gov_proposals row malformed "
+                          "(storage class)");
+            return -1;
+        }
+    }
+    const uint8_t *pk = sqlite3_column_blob(st, 0);
+    const uint8_t *pr = sqlite3_column_blob(st, 4);
+    const uint8_t *tx = sqlite3_column_blob(st, 5);
+    const sqlite3_int64 nv = sqlite3_column_int64(st, 1);
+    const sqlite3_int64 ph = sqlite3_column_int64(st, 2);
+    const sqlite3_int64 pn = sqlite3_column_int64(st, 3);
+    const sqlite3_int64 sv = sqlite3_column_int64(st, 6);
+    if (!pk || sqlite3_column_bytes(st, 0) != 12 || !pr ||
+        sqlite3_column_bytes(st, 4) != 64 || !tx ||
+        sqlite3_column_bytes(st, 5) != 64 || nv < 0 || ph < 0 || pn < 0 ||
+        sv < 2 || sv > 5) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "v2_gov_proposals row malformed "
+                      "(range)");
+        return -1;
+    }
+    uint8_t pre[1 + 12 + 8 + 8 + 8 + 64 + 64 + 1];
+    size_t o = 0;
+    pre[o++] = 0x00;
+    memcpy(pre + o, pk, 12);              o += 12;
+    put_be64((uint64_t)nv, pre + o);      o += 8;
+    put_be64((uint64_t)ph, pre + o);      o += 8;
+    put_be64((uint64_t)pn, pre + o);      o += 8;
+    memcpy(pre + o, pr, 64);              o += 64;
+    memcpy(pre + o, tx, 64);              o += 64;
+    pre[o++] = (uint8_t)sv;
+    if (qgp_sha3_512(pre, o, it->val) != 0) return -1;
+    memcpy(it->key, pk, 12);
+    it->key_len = 12;
+    it->selected = 1;
+    return 0;
+}
+
+/* L15 governance votes (HF-11). Key = the 76-byte pkey (proposal key ‖
+ * voter fingerprint); value = SHA3-512(0x00 ‖ pkey ‖ opt u8 ‖
+ * vote_height u64 BE). Row checks as rd_govprop: opt in 1..4. */
+static int rd_govvote(sqlite3_stmt *st, v2t_item_t *it) {
+    static const char *const cls[3] = { "blob", "integer", "integer" };
+    for (int c = 0; c < 3; c++) {
+        const char *t = (const char *)sqlite3_column_text(st, 3 + c);
+        if (!t || strcmp(t, cls[c]) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "%s", "v2_gov_votes row malformed "
+                          "(storage class)");
+            return -1;
+        }
+    }
+    const uint8_t *pk = sqlite3_column_blob(st, 0);
+    const sqlite3_int64 op = sqlite3_column_int64(st, 1);
+    const sqlite3_int64 vh = sqlite3_column_int64(st, 2);
+    if (!pk || sqlite3_column_bytes(st, 0) != 76 || op < 1 || op > 4 ||
+        vh < 0) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "v2_gov_votes row malformed (range)");
+        return -1;
+    }
+    uint8_t pre[1 + 76 + 1 + 8];
+    size_t o = 0;
+    pre[o++] = 0x00;
+    memcpy(pre + o, pk, 76);              o += 76;
+    pre[o++] = (uint8_t)op;
+    put_be64((uint64_t)vh, pre + o);      o += 8;
+    if (qgp_sha3_512(pre, o, it->val) != 0) return -1;
+    memcpy(it->key, pk, 76);
+    it->key_len = 76;
+    it->selected = 1;
+    return 0;
+}
+
 static int leg_read(int leg, sqlite3_stmt *st, v2t_item_t *it) {
     memset(it, 0, sizeof(*it));
     switch (leg) {
+    case NODUS_V2_TRIE_LEG_GOVPROP:    return rd_govprop(st, it);
+    case NODUS_V2_TRIE_LEG_GOVVOTE:    return rd_govvote(st, it);
     case NODUS_V2_TRIE_LEG_SLASH:      return rd_slash(st, it);
     case NODUS_V2_TRIE_LEG_EVCOMMIT:   return rd_evcommit(st, it);
     case NODUS_V2_TRIE_LEG_CHAINCFG:   return rd_chaincfg(st, it);
@@ -1115,7 +1214,7 @@ static int g_test_corrupt_full_leg;
 int nodus_witness_v2_trie_test_corrupt_full(int leg);
 int nodus_witness_v2_trie_test_corrupt_full(int leg) {
     /* legs 1-8: build_all; legs 9-13 (HF-10 WP1): build_g7 */
-    if (leg < 0 || leg > NODUS_V2_TRIE_LEGS_G7) return -1;
+    if (leg < 0 || leg > NODUS_V2_TRIE_LEGS_G8) return -1;
     g_test_corrupt_full_leg = leg;
     return 0;
 }
@@ -1438,9 +1537,18 @@ static int dirty_next(void *vctx, tkey_t *k, sqlite3_int64 *ik) {
         if (!ty || strcmp(ty, "blob") != 0) return -1;
         int bl = sqlite3_column_bytes(d->dq, 0);
         const void *bp = sqlite3_column_blob(d->dq, 0);
-        if (bl < 1 || bl > 64 || !bp) return -1;
-        /* legs 9, 11, 12 hold exactly a 64-byte hash */
-        if (leg_is_g7(d->leg) && bl != 64) return -1;
+        if (!bp) return -1;
+        if (d->leg == NODUS_V2_TRIE_LEG_GOVPROP) {
+            /* HF-11 L14: exactly the 12-byte proposal key */
+            if (bl != 12) return -1;
+        } else if (d->leg == NODUS_V2_TRIE_LEG_GOVVOTE) {
+            /* HF-11 L15: exactly the 76-byte vote key */
+            if (bl != 76) return -1;
+        } else {
+            if (bl < 1 || bl > 64) return -1;
+            /* legs 9, 11, 12 hold exactly a 64-byte hash */
+            if (leg_is_g7(d->leg) && bl != 64) return -1;
+        }
         memcpy(k->b, bp, (size_t)bl);
         k->len = (size_t)bl;
     }
@@ -1511,8 +1619,9 @@ static int flush_leg(nodus_witness_t *w, int leg) {
 int nodus_witness_v2_trie_flush_ex(nodus_witness_t *w, int max_leg) {
     if (!w || !w->db) return -1;
     if (sqlite3_get_autocommit(w->db)) return -1;      /* inside a txn only */
-    /* the two ceilings of the two generations; nothing in between */
-    if (max_leg != NODUS_V2_TRIE_LEGS && max_leg != NODUS_V2_TRIE_LEGS_G7)
+    /* the three ceilings of the three generations; nothing in between */
+    if (max_leg != NODUS_V2_TRIE_LEGS && max_leg != NODUS_V2_TRIE_LEGS_G7 &&
+        max_leg != NODUS_V2_TRIE_LEGS_G8)
         return -1;
     for (int leg = NODUS_V2_TRIE_LEG_UTXO; leg <= max_leg; leg++)
         if (flush_leg(w, leg) != 0) return -1;
@@ -1565,6 +1674,36 @@ static int gate_agrees(nodus_witness_t *w, uint32_t gen, int full) {
             return -1;
         }
     }
+    /* HF-11: the THIRD gate agrees with the generation the same way (0
+     * below the GOV generation, 1 from it); below S22 there is no third
+     * gate and a generation >= 8 is -1 */
+    const int g8_gen = gen >= NODUS_RT_GEN_GOV;
+    if (ver < NODUS_V2_SCHEMA_VERSION_S22) {
+        if (g8_gen) {
+            QGP_LOG_ERROR(LOG_TAG, "generation %u needs schema %u and the "
+                          "database is at %u", (unsigned)gen,
+                          (unsigned)NODUS_V2_SCHEMA_VERSION_S22,
+                          (unsigned)ver);
+            return -1;
+        }
+        return 0;                 /* no third gate below S22 */
+    }
+    int g8 = -1;
+    if (nodus_witness_db_s22_trie_capture(w, &g8) != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "the third capture gate is missing or "
+                      "unreadable");
+        return -1;
+    }
+    if (g8 != (g8_gen ? 1 : 0)) {
+        QGP_LOG_ERROR(LOG_TAG, "generation %u needs the third capture gate "
+                      "%d, it is %d", (unsigned)gen, g8_gen ? 1 : 0, g8);
+        return -1;
+    }
+    if (g8_gen && full && nodus_witness_db_s22_shape_ok(w) != 1) {
+        QGP_LOG_ERROR(LOG_TAG, "generation %u needs the governance tables "
+                      "and all 48 dirty-capture triggers", (unsigned)gen);
+        return -1;
+    }
     return 0;
 }
 
@@ -1578,9 +1717,11 @@ int nodus_witness_v2_trie_flush_for_generation(nodus_witness_t *w,
     /* the ceiling follows the generation; the gate must AGREE (a mismatch
      * is a FAULT, never a flush to the other ceiling) */
     if (gate_agrees(w, gen, 0) != 0) return -1;
-    return nodus_witness_v2_trie_flush_ex(w, gen >= NODUS_RT_GEN_SLASH
-                                              ? NODUS_V2_TRIE_LEGS_G7
-                                              : NODUS_V2_TRIE_LEGS);
+    return nodus_witness_v2_trie_flush_ex(w, gen >= NODUS_RT_GEN_GOV
+                                              ? NODUS_V2_TRIE_LEGS_G8
+                                              : gen >= NODUS_RT_GEN_SLASH
+                                                  ? NODUS_V2_TRIE_LEGS_G7
+                                                  : NODUS_V2_TRIE_LEGS);
 }
 
 /* ── HF-10 WP1: the second capture gate, the build of legs 9-13, the
@@ -1698,4 +1839,124 @@ int nodus_witness_v2_trie_g7_edge(nodus_witness_t *w) {
     }
     /* 4. the gate */
     return nodus_witness_v2_trie_set_capture_g7(w, 1);
+}
+
+/* ── HF-11: the third capture gate, the (empty) build of legs 14-15 and the
+ *    edge's trie part (plan docs/plans/approved/2026-12-09-hf11.md §2.4,
+ *    §2.5 step 6) ────────────────────────────────────────────────────── */
+
+int nodus_witness_v2_trie_set_capture_g8(nodus_witness_t *w, int capture) {
+    if (!w || !w->db || (capture != 0 && capture != 1)) return -1;
+    if (sqlite3_get_autocommit(w->db)) return -1;     /* inside a txn only */
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db,
+            "UPDATE v2_trie_state_g8 SET capture = ?1 WHERE id = 1", -1, &st,
+            NULL) != SQLITE_OK)
+        return -1;
+    if (sqlite3_bind_int(st, 1, capture) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE || sqlite3_changes(w->db) != 1) return -1;
+    return 0;
+}
+
+int nodus_witness_v2_trie_build_g8(nodus_witness_t *w) {
+    if (!w || !w->db) return -1;
+    const int n = NODUS_V2_TRIE_LEGS_G8 - NODUS_V2_TRIE_LEGS_G7;    /* 2 */
+    uint8_t roots[NODUS_V2_TRIE_LEGS_G8 - NODUS_V2_TRIE_LEGS_G7][64];
+    for (int i = 0; i < n; i++) {
+        const int leg = NODUS_V2_TRIE_LEGS_G7 + 1 + i;
+        uint8_t full[64];
+        if (nodus_witness_v2_trie_build_leg(w, leg, roots[i], full) != 0)
+            return -1;
+#ifdef QGP_FAULT_INJECT
+        if (g_test_corrupt_full_leg == leg) full[0] ^= 0x01;
+#endif
+        if (memcmp(roots[i], full, 64) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "leg %d: incremental root != full "
+                          "rebuild", leg);
+            return -1;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(w->db,
+                "INSERT OR REPLACE INTO v2_trie_roots (leg, root) "
+                "VALUES (?1, ?2)", -1, &st, NULL) != SQLITE_OK)
+            return -1;
+        if (sqlite3_bind_int(st, 1, NODUS_V2_TRIE_LEGS_G7 + 1 + i) !=
+                SQLITE_OK ||
+            sqlite3_bind_blob(st, 2, roots[i], 64, SQLITE_STATIC)
+                != SQLITE_OK) {
+            sqlite3_finalize(st);
+            return -1;
+        }
+        int rc = sqlite3_step(st);
+        sqlite3_finalize(st);
+        if (rc != SQLITE_DONE) return -1;
+    }
+    return 0;
+}
+
+/* ATOMICITY IS THE CALLER'S ROLLBACK, exactly as nodus_witness_v2_trie_
+ * g7_edge: a refusal after the build returns -1 with the two roots written
+ * and the gate still 0; the engine's block transaction is rolled back whole
+ * by the host on the node FAULT this -1 becomes. */
+int nodus_witness_v2_trie_g8_edge(nodus_witness_t *w) {
+    if (!w || !w->db) return -1;
+    if (sqlite3_get_autocommit(w->db)) return -1;      /* inside a txn only */
+    /* 1. the third gate is 0 (this edge runs once), the first two are 1 and
+     * every S20 / S21 / S22 object is exactly this build's */
+    int gate = -1, g7 = -1, g6 = -1;
+    if (nodus_witness_db_s22_trie_capture(w, &gate) != 0 || gate != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "g8 edge: the third capture gate is "
+                      "not a readable 0");
+        return -1;
+    }
+    if (nodus_witness_db_s20_trie_capture(w, &g6) != 0 || g6 != 1 ||
+        nodus_witness_db_s21_trie_capture(w, &g7) != 0 || g7 != 1) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "g8 edge: the first or second capture "
+                      "gate is not a readable 1");
+        return -1;
+    }
+    if (nodus_witness_db_s20_trie_shape_ok(w) != 1 ||
+        nodus_witness_db_s22_shape_ok(w) != 1) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "g8 edge: the S20 / S21 / S22 tables "
+                      "or the 48 dirty-capture triggers are missing, "
+                      "altered or unreadable");
+        return -1;
+    }
+    /* 2. one-time build (both legs empty at activation), incremental root
+     * == full rebuild, roots written */
+    if (nodus_witness_v2_trie_build_g8(w) != 0) return -1;
+    /* 3. legs 14-15 hold no dirty row in either table (their gate was 0).
+     * Only these legs are looked at: the L1-L13 keys captured earlier in
+     * the block stay for the 8-pre flush. */
+    {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(w->db,
+                "SELECT (SELECT COUNT(*) FROM v2_trie_dirty WHERE leg > ?1) "
+                "     + (SELECT COUNT(*) FROM v2_trie_dirty2 WHERE leg > ?1)",
+                -1, &st, NULL) != SQLITE_OK)
+            return -1;
+        if (sqlite3_bind_int(st, 1, NODUS_V2_TRIE_LEGS_G7) != SQLITE_OK) {
+            sqlite3_finalize(st);
+            return -1;
+        }
+        int64_t n = -1;
+        if (sqlite3_step(st) == SQLITE_ROW)
+            n = (int64_t)sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+        if (n != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "g8 edge: %lld dirty row(s) of legs "
+                          "14-15 exist while their gate was 0 (or the "
+                          "count is unreadable)", (long long)n);
+            return -1;
+        }
+    }
+    /* 4. the gate */
+    return nodus_witness_v2_trie_set_capture_g8(w, 1);
 }
