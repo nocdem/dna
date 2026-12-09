@@ -57,9 +57,12 @@
  * ═══ FINAL PRE-TESTNET WIPE, W-A (Fable F1) — v4 → v5 ═══════════════════
  * The keyless treasury pools (`v2_treasury`) are seeded by the genesis
  * DERIVATION and are a leg of the SYSTEM payload root ("NDS.SYSPAYL.v3")
- * the manifest commits. A joiner never derives, so the bundle must carry
- * them or the joiner's replanted genesis cannot reproduce the pin: the
- * bundle carries SIX tables and the magic moved to `NDS.GBUNDLE.v5\0\0`.
+ * the manifest commits. A joiner then did not derive (it replanted the
+ * carried rows), so the bundle had to carry them or the joiner's genesis
+ * could not reproduce the pin: the bundle carries SIX tables and the
+ * magic moved to `NDS.GBUNDLE.v5\0\0`. (Since Z-07 / HF-11 P1 a joiner
+ * derives them itself and the carried tables are compared, not planted;
+ * the format is unchanged.)
  * A `NDS.GBUNDLE.v4\0\0` bundle is refused BY ITS MAGIC ("version-4
  * bundle format, refused") — its chain's genesis document is version 3,
  * which this build does not read either.
@@ -92,13 +95,15 @@
  * reader, `nodus_witness_v2_gen_stored_doc`, already proves that field
  * hashes to the document itself), AND the document's `app_hash` field
  * equals the global root `nodus_witness_v2_genesis_cmt` ACTUALLY returned
- * from replanting THIS bundle's tables. The first proves the document is
- * intact; it does not prove the replanted rows produce that document's
- * claimed ledger effect — a bundle whose tables are tampered (a delegation
- * row edited) but whose untouched document still hashes to `pin` would
- * pass the first check and fail only the second. Both are required before
- * anything is renamed up; a wrong pin, a malformed bundle or a tampered
- * table leaves the caller's scratch DB to discard, exactly as before.
+ * from the ledger the joiner DERIVED from that document. The first
+ * proves the document is intact; it does not prove the derived ledger is
+ * the one the document claims. Both are required before anything is
+ * renamed up. A third requirement binds what neither root covers: the
+ * joiner's own serialization of the derived tables and manifest must
+ * equal the received frame byte for byte (Z-07), so a bundle whose
+ * tables were edited but whose untouched document still hashes to `pin`
+ * is refused. A wrong pin, a malformed bundle or a tampered table leaves
+ * the caller's scratch DB to discard, exactly as before.
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0

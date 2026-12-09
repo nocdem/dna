@@ -1165,8 +1165,12 @@ static int z07_all_tables_equal(nodus_witness_t *a, nodus_witness_t *b) {
     return bad ? -1 : 0;
 }
 
+static int g_z07_accepted = 0;       /* tampered frames apply() adopted */
+
 /* One refusal case: apply `tb` (a tampered frame) with the producer's
- * real pin on a fresh joiner; REFUSED and nothing persisted. */
+ * real pin on a fresh joiner; REFUSED and nothing persisted. A frame that
+ * is ACCEPTED is counted in g_z07_accepted, not returned on. Returns
+ * non-zero only for a harness fault. */
 static int z07_refused(const char *label, const uint8_t *tb, size_t tlen,
                        const uint8_t *orig, size_t olen,
                        const uint8_t pin[32], const uint8_t prov16[16],
@@ -1182,11 +1186,18 @@ static int z07_refused(const char *label, const uint8_t *tb, size_t tlen,
     nodus_witness_t *jw = z07_joiner(dir, prov16);
     CHECK(jw != NULL, "joiner db"); OK();
     int rc = nodus_witness_v2_bundle_apply(jw, tb, tlen, pin);
-    fprintf(stderr, "    %s: apply rc=%d (REFUSED requires != 0)\n", label, rc);
-    CHECK(rc != 0, label); OK();
-    uint8_t *b3 = NULL; size_t b3len = 0;
-    CHECK(nodus_witness_v2_bundle_get(jw, &b3, &b3len) == 1,
-          "the refused apply persisted no bundle row"); OK();
+    fprintf(stderr, "    %s: apply rc=%d -> %s\n", label, rc,
+            rc != 0 ? "REFUSED" : "ACCEPTED (a defect: must be refused)");
+    if (rc == 0) {
+        /* Counted, not returned on: every case runs and prints its own
+         * verdict, so one run shows which tampers the code accepts. The
+         * test fails once, after the last case. */
+        g_z07_accepted++;
+    } else {
+        uint8_t *b3 = NULL; size_t b3len = 0;
+        CHECK(nodus_witness_v2_bundle_get(jw, &b3, &b3len) == 1,
+              "the refused apply persisted no bundle row"); OK();
+    }
     z07_joiner_close(jw, dir);
     return 0;
 }
@@ -1281,6 +1292,10 @@ static int test_hf11_z07(void) {
     if (z07_refused("altered genesis manifest", tb, blen, bundle, blen,
                     chain32, prov16, "z07mf") != 0) return 1;
     free(tb);
+
+    CHECK(g_z07_accepted == 0,
+          "every tampered bundle was REFUSED (see the per-case verdicts "
+          "above for the ones that were adopted)"); OK();
 
     free(bundle);
     sqlite3_close(src->db);

@@ -69,10 +69,11 @@ static const bundle_table_t BUNDLE_TABLES[] = {
     { "validator_stats",       "key ASC" },
     /* Final pre-testnet wipe, W-A (Fable F1, HIGH): the keyless treasury
      * pools are seeded by the DERIVATION (gen_seed_state) and are a leg
-     * of the SYSTEM payload root the manifest commits — a joiner never
-     * runs the derivation, so without this table its genesis could not
-     * reproduce the pin. `pool_id` IS the primary key (nodus_witness.c
-     * v2_treasury). SIX tables; magic "NDS.GBUNDLE.v5". */
+     * of the SYSTEM payload root the manifest commits. Until Z-07 a
+     * joiner never ran the derivation and needed this table to reproduce
+     * the pin; since Z-07 it derives the pools itself and the carried
+     * table is only compared. `pool_id` IS the primary key
+     * (nodus_witness.c v2_treasury). SIX tables; magic "NDS.GBUNDLE.v5". */
     { "v2_treasury",           "pool_id ASC" },
 };
 #define BUNDLE_N_TABLES (sizeof(BUNDLE_TABLES) / sizeof(BUNDLE_TABLES[0]))

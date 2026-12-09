@@ -3432,10 +3432,13 @@ int nodus_witness_v2_gen_derive_v3(const char *data_path,
          * engine genesis this comment used to warn about — and requires
          * BOTH the stored document's `chain_id` to
          * equal the joiner's pin AND its `app_hash` to equal the root
-         * that call just computed from the replanted tables
-         * (nodus_witness_v2_bundle_apply): a bundle whose tables
-         * were tampered but whose document still hashes to the pin is
-         * refused there, not silently adopted. The obligation this
+         * that call just computed from the tables the joiner DERIVED
+         * (nodus_witness_v2_bundle_apply, via
+         * nodus_witness_v2_gen_seed_from_doc since Z-07), and its own
+         * serialization to equal the received frame byte for byte: a
+         * bundle whose tables were tampered but whose document still
+         * hashes to the pin is refused there, not silently adopted. The
+         * obligation this
          * comment used to name (C1c/W3 routing the Comet lane's bundle
          * apply through the version-3 genesis) is CLOSED.
          */
