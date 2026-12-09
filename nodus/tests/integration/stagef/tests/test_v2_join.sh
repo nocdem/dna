@@ -138,6 +138,14 @@
 #     and the victim's as the OLD build (node_runs_srv). A wrong bring-up
 #     therefore prints MISSING COVERAGE or FAILs; it cannot be mistaken for
 #     a pass of the pair.
+#   - **MIXED PAIR — catch-up is real only because the fleet is pumped.**
+#     Before each wipe pump_fleet drives the chain MIXED_PUMP_BLOCKS (20)
+#     heights forward with CLI pump spends on the build under test as the
+#     producer, and every node must hold the target; the joiner then has to
+#     replay those blocks. Without the pump a fresh bring-up stays at height 1
+#     and "caught up to tip 1" proves no block replay (the run of 2026-12-09
+#     15:50Z did exactly that). The pump needs the funder's genesis leaf
+#     (stagef_cmt_pump_ready); an unusable pump FAILs, it never skips.
 #   - **MIXED PAIR — the pair proves the bundle download, adoption and
 #     catch-up across two builds, not their consensus rules.** Nothing is
 #     voted: both builds run generation 7, so the all-node state_root
@@ -340,9 +348,38 @@ wait_caught_up() {
         || die "node$1 did not catch up after its restart (stuck at $h, node$REF at $t)"
 }
 
+# pump_fleet LABEL — drive the fleet MIXED_PUMP_BLOCKS heights past node REF's tip with pump
+# spends (stagef_cmt_pump_to) and wait until every node holds the target, then re-read fleet_tip.
+# Without it a fresh bring-up sits at height 1 (empty blocks only every 60 s), the joiner has no
+# block to replay and "caught up" is vacuous; with it the joiner must replay blocks with
+# transactions that were produced by the OTHER build.
+MIXED_PUMP_BLOCKS=20
+pump_fleet() {
+    local label="$1" start target h prc n
+    stagef_cmt_pump_ready "$ref_db" || die "$label: the CLI-SPEND pump is not usable on this bring-up (reason above)"
+    start=$(stagef_cmt_tip "$ref_db")
+    [[ "$start" =~ ^[0-9]+$ ]] || die "$label: node$REF's tip is unreadable ('$start')"
+    target=$(( start + MIXED_PUMP_BLOCKS ))
+    h=$(stagef_cmt_pump_to "$ref_db" "$target") && prc=0 || prc=$?
+    case "$prc" in
+        0) ;;
+        1) die "$label: chain STALLED while pumping to $target (tip $h)" ;;
+        2) die "$label: a pump spend was not included within 20 heights while pumping to $target (tip $h)" ;;
+        *) die "$label: the pump faulted (rc $prc) while pumping to $target (tip $h) — its output is above" ;;
+    esac
+    for n in $(seq 1 "$STAGEF_COMMITTEE_SIZE"); do
+        h=$(stagef_cmt_wait_height "$(stagef_node_chain_db "$n")" "$target" 3) \
+            || die "$label: node$n never reached height $target (stuck at $h)"
+    done
+    fleet_tip=$(sqlite3 "$ref_db" "SELECT MAX(global_height) FROM v2_blocks;")
+    [ "$fleet_tip" -ge "$target" ] || die "$label: node$REF's tip $fleet_tip is below the pump target $target"
+    echo "[ok] $label: fleet pumped from $start to $fleet_tip (>= $target) with transactions; every node holds $target"
+}
+
 if [ "$MIXED" = 1 ]; then
     # ── (a) new joiner <- old server: node VICTIM on NEW, the six peers all OLD ──
     echo "[info] MIXED PAIR (a): a NEW-build joiner adopts from six OLD-build peers"
+    pump_fleet "MIXED PAIR (a) OLD-built chain"
     join_victim "$OLD_SRV" "$NEW_SRV"
     node_runs_srv "$VICTIM" "$NEW_SRV" || die "node$VICTIM is not running the NEW build after (a)"
     for n in $(seq 1 "$STAGEF_COMMITTEE_SIZE"); do
@@ -360,7 +397,7 @@ if [ "$MIXED" = 1 ]; then
 
     # ── (b) old joiner <- new server: node VICTIM on OLD, the six peers all NEW ──
     echo "[info] MIXED PAIR (b): an OLD-build joiner adopts from six NEW-build peers"
-    fleet_tip=$(sqlite3 "$ref_db" "SELECT MAX(global_height) FROM v2_blocks;")
+    pump_fleet "MIXED PAIR (b) NEW-built chain"
     join_victim "$NEW_SRV" "$OLD_SRV"
     node_runs_srv "$VICTIM" "$OLD_SRV" || die "node$VICTIM is not running the OLD build after (b)"
     for n in $(seq 1 "$STAGEF_COMMITTEE_SIZE"); do
