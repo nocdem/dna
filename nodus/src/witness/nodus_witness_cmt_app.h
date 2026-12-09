@@ -578,12 +578,21 @@ int nodus_cmt_app_check_tx(void *ctx, const cmt_mem_request_check_tx_t *req,
  *                     not in committed state (Z-49)     not counted
  *   102 MALFORMED     the strict envelope codec refuses
  *                     the bytes (env_preflight.c:43)    COUNTED
- *   103 BAD_SIGNATURE every leg is kind 1 or 3 and the
- *                     authorization stage refused one:
- *                     a verdict the bytes alone decide  COUNTED
+ *   103 BAD_SIGNATURE (a) an envelope whose every leg is kind 1 or 3 and
+ *                     whose authorization stage refused one, or (b) a
+ *                     CLAIM refused because its dsa87 signature failed
+ *                     the verify in claim_admit: verdicts the bytes
+ *                     (and committed manifest data) alone decide  COUNTED
  * Everything else — expiry, kind-2 (committee-snapshot) authorization,
- * replay, state and execution refusals, bytes without the envelope marker
- * (the claim lane) and any code not listed — is NOT counted.
+ * replay, state and execution refusals, every other claim refusal (shape,
+ * chain, manifest, window, Merkle proof, destination binding, already
+ * spent, cover, runtime), bytes without the envelope marker that are not a
+ * decodable claim, and any code not listed — is NOT counted.
+ *
+ * The work cap counts one unit per claim signature verification too
+ * (a claim whose signature was reached, good or bad); a claim refused
+ * before that step costs nothing. Claims have no leg verdict / digest, so
+ * they take no part in the refused-verdict reuse below.
  *
  * @return true when a refusal with `code` counts against a peer's budget
  *         (102 and 103 only). The reactor reads it through its host row.
@@ -592,13 +601,11 @@ bool nodus_cmt_app_refusal_counts(uint32_t code);
 
 /** PLACEHOLDER defaults, NOT decided values (operator rule: the real
  *  numbers are set after the 4004 flood tool's measurement,
- *  nodus/tests/integration/stagef/tools/p2p_flood.c). The work cap
- *  default is one unit per mempool slot of the default mempool
- *  (cmt_mempool_config_default().size = 5 000); the refused-verdict
- *  partition bound is this writer's choice (one entry holds up to 64
- *  legs' verdicts, ~1.5 KB each, so 256 entries are at most ~25 MB). */
-#define NODUS_CMT_APP_GOSSIP_WORK_CAP_DEFAULT ((uint64_t)5000)
-#define NODUS_CMT_APP_REFUSED_CACHE_MAX       ((size_t)256)
+ *  nodus/tests/integration/stagef/tools/p2p_flood.c). Defined once, in
+ *  nodus_witness.h beside the nodus.json settings they default
+ *  (nodus_witness_config_t gossip_work_cap / refused_verdict_max). */
+#define NODUS_CMT_APP_GOSSIP_WORK_CAP_DEFAULT NODUS_GOSSIP_WORK_CAP_DEFAULT
+#define NODUS_CMT_APP_REFUSED_CACHE_MAX       ((size_t)NODUS_REFUSED_VERDICT_MAX_DEFAULT)
 
 /**
  * Per-height cap on the signature work a NON-EXEMPT 4004 gossip peer may

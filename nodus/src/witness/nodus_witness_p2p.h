@@ -216,6 +216,7 @@
 #include "net/nodus_net_poll.h"
 #include "net/nodus_p2p_host.h"      /* the witness-free host (N3)      */
 #include "witness/nodus_witness_cmt_store.h"
+#include "witness/nodus_witness.h"   /* NODUS_GOSSIP_*_DEFAULT (Z-39)   */
 
 #ifdef __cplusplus
 extern "C" {
@@ -484,13 +485,13 @@ void nodus_witness_p2p_lane_bind(nodus_witness_p2p_t *p, cmt_conr_t *conr,
  * non-validators together reach 65 from one address) inside one committed
  * height, and non-validator gossip is dropped past
  * NODUS_CMT_APP_GOSSIP_WORK_CAP_DEFAULT (5 000) verifications per height
- * (nodus_witness_cmt_app.h). There is no nodus.json key yet (the config
- * loader and nodus_witness_config_t are outside this package's file
- * list): the values are changed here by a code call.
+ * (nodus_witness_cmt_app.h). The operator's values come from nodus.json
+ * (nodus_witness_config_t gossip_* keys, nodus_witness.h), applied at
+ * nodus_witness_p2p_lane_prepare; this call replaces them from code.
  */
-#define NODUS_P2P_GOSSIP_OFFENCE_BUDGET_DEFAULT ((uint32_t)16)
-#define NODUS_P2P_GOSSIP_ADDR_BUDGET_DEFAULT    ((uint32_t)64)
-#define NODUS_P2P_GOSSIP_TABLE_CAP_DEFAULT      ((size_t)256)
+#define NODUS_P2P_GOSSIP_OFFENCE_BUDGET_DEFAULT NODUS_GOSSIP_OFFENCE_BUDGET_DEFAULT
+#define NODUS_P2P_GOSSIP_ADDR_BUDGET_DEFAULT    NODUS_GOSSIP_ADDR_BUDGET_DEFAULT
+#define NODUS_P2P_GOSSIP_TABLE_CAP_DEFAULT      ((size_t)NODUS_GOSSIP_TABLE_ROWS_DEFAULT)
 
 /** Replace the limits; applied to the bound mempool reactor at once, else
  *  at nodus_witness_p2p_lane_bind. All zero switches the accounting off.

@@ -2124,10 +2124,17 @@ int nodus_witness_p2p_lane_prepare(nodus_witness_p2p_t *p,
     p->memr_host.gossip_begin   = lane_memr_gossip_begin;
     p->memr_host.gossip_end     = lane_memr_gossip_end;
     if (!p->gossip_limits_set) {
-        /* PLACEHOLDER defaults (nodus_witness_p2p.h), not decided values */
-        p->gossip_limits.offence_budget = NODUS_P2P_GOSSIP_OFFENCE_BUDGET_DEFAULT;
-        p->gossip_limits.addr_budget    = NODUS_P2P_GOSSIP_ADDR_BUDGET_DEFAULT;
-        p->gossip_limits.table_cap      = NODUS_P2P_GOSSIP_TABLE_CAP_DEFAULT;
+        if (p->w != NULL && p->w->config.gossip_limits_set) {
+            /* the operator's nodus.json values (0 = disabled) */
+            p->gossip_limits.offence_budget = p->w->config.gossip_offence_budget;
+            p->gossip_limits.addr_budget    = p->w->config.gossip_addr_budget;
+            p->gossip_limits.table_cap      = (size_t)p->w->config.gossip_table_rows;
+        } else {
+            /* PLACEHOLDER defaults (nodus_witness.h), not decided values */
+            p->gossip_limits.offence_budget = NODUS_P2P_GOSSIP_OFFENCE_BUDGET_DEFAULT;
+            p->gossip_limits.addr_budget    = NODUS_P2P_GOSSIP_ADDR_BUDGET_DEFAULT;
+            p->gossip_limits.table_cap      = NODUS_P2P_GOSSIP_TABLE_CAP_DEFAULT;
+        }
     }
 
     /* cmt_conr.h "THE RECEIVE ARENA": exactly one message's bound,

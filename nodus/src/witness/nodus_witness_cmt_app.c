@@ -876,7 +876,10 @@ done:
  *                      verdict that is a pure function of the bytes (and
  *                      the engine-derived leg digest). A kind-2 leg's
  *                      verdict depends on the committee snapshot, so an
- *                      envelope with one is answered REJECTED, not 103. */
+ *                      envelope with one is answered REJECTED, not 103.
+ *                      Also a CLAIM refused because its dsa87 signature
+ *                      failed the verify in claim_admit
+ *                      (nodus_witness_v2_claim_sig_state). */
 #define NODUS_CMT_APP_CODE_MALFORMED     ((uint32_t)102)
 #define NODUS_CMT_APP_CODE_BAD_SIGNATURE ((uint32_t)103)
 _Static_assert(NODUS_CMT_APP_CODE_MALFORMED != NODUS_CMT_APP_CODE_BAD_SIGNATURE &&
@@ -1103,6 +1106,16 @@ uint64_t nodus_cmt_app_gossip_work_used(const nodus_cmt_app_ledger_t *ctx)
                                       memory_order_relaxed) : 0;
 }
 
+/** Add `units` to the per-height gossip work counter when the calling
+ *  thread is inside a non-exempt gossip scope; otherwise nothing. */
+static void app_gossip_add_units(nodus_cmt_app_ledger_t *ctx, uint64_t units)
+{
+    if (tl_gossip_counted && units) {
+        (void)atomic_fetch_add_explicit(&ctx->gossip_work_used, units,
+                                        memory_order_relaxed);
+    }
+}
+
 /** Count the authorization-hook runs one dry run made, when the call is
  *  inside a non-exempt gossip scope. The authorization stage ran when the
  *  item was admitted, or was refused BY it, or was refused after it (the
@@ -1133,10 +1146,7 @@ static void app_gossip_count(nodus_cmt_app_ledger_t *ctx, int drc,
             units++;
         }
     }
-    if (units) {
-        (void)atomic_fetch_add_explicit(&ctx->gossip_work_used, units,
-                                        memory_order_relaxed);
-    }
+    app_gossip_add_units(ctx, units);
 }
 
 /** Z-39 counted class 102: the bytes carry the envelope marker (the
@@ -1470,6 +1480,7 @@ int nodus_cmt_app_check_tx(void *vctx, const cmt_mem_request_check_tx_t *req,
     uint8_t  cls = 0;
     char     reason[256];
     bool     refused = false;
+    bool     claim_sig_failed = false;
     int      rc;
 
     if (!ctx || !ctx->w || !req || !res) {
@@ -1503,6 +1514,10 @@ int nodus_cmt_app_check_tx(void *vctx, const cmt_mem_request_check_tx_t *req,
         return CMT_OK;
     }
     reason[0] = '\0';
+    /* Z-39: a claim's dsa87 signature is verified INSIDE this admission
+     * call (claim_admit step 7); the probe says whether it ran and what it
+     * answered (nodus_witness_v2_claims.h). */
+    nodus_witness_v2_claim_sig_state_reset();
     /* D-23 rev 5 (9): the ledger's admission check, in ADMISSION mode
      * (nodus_witness_verify.h:50). On a successor chain the function
      * diverts to the V2 lane (nodus_witness_verify.c:808-813) and the
@@ -1512,6 +1527,14 @@ int nodus_cmt_app_check_tx(void *vctx, const cmt_mem_request_check_tx_t *req,
                                           NULL, 0, NULL, NULL, 0,
                                           NODUS_WITNESS_VERIFY_ADMISSION,
                                           reason, sizeof(reason));
+    if (cls == NODUS_W_TX_V2_CLAIM) {
+        int sig = nodus_witness_v2_claim_sig_state();
+
+        if (sig != NODUS_V2_CLAIM_SIG_NONE) {
+            app_gossip_add_units(ctx, 1);     /* one verification, either way */
+        }
+        claim_sig_failed = sig == NODUS_V2_CLAIM_SIG_FAILED;
+    }
     if (rc != 0) {
         /* −1 invalid and −2 double-spend are both deterministic verdicts
          * about the bytes; neither is this node failing. */
@@ -1521,6 +1544,12 @@ int nodus_cmt_app_check_tx(void *vctx, const cmt_mem_request_check_tx_t *req,
                                                  req->tx_len))
                         ? NODUS_CMT_APP_CODE_GENERATION
                         : NODUS_CMT_APP_CODE_REJECTED;
+        if (claim_sig_failed) {
+            /* Z-39: a claim refused BECAUSE its signature failed the
+             * dsa87 verify — the counted class (every other claim refusal
+             * stays REJECTED) */
+            res->code = NODUS_CMT_APP_CODE_BAD_SIGNATURE;
+        }
         app_refuse_log(res, "%s%s", res->code ==
                                       NODUS_CMT_APP_CODE_GENERATION
                                   ? "generation not in force: " : "",

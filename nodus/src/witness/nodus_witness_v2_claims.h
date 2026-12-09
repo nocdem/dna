@@ -226,6 +226,29 @@ int nodus_witness_v2_claim_admit(nodus_witness_t *w,
                                  nodus_v2_claim_admit_t *out);
 
 /**
+ * BUGS.md Z-39 — what the last `nodus_witness_v2_claim_admit` ON THIS
+ * THREAD did about the claim's dsa87 signature (step 7). For the mempool's
+ * refusal accounting only: a claim refused BECAUSE its signature failed is
+ * a counted CheckTx class, and every verification is a unit of the
+ * per-height gossip work cap (nodus_witness_cmt_app.c). A thread-local
+ * written beside the verify — it changes no return value of
+ * claim_admit, no byte of `*out` and no state, so block apply and
+ * produce, which never read it, are unaffected.
+ *   NONE      the signature was never reached (a refusal earlier in the
+ *             pipeline: shape, chain, manifest, window, Merkle proof,
+ *             destination binding) or no claim_admit ran since the reset;
+ *   VERIFIED  qgp_dsa87_verify ran and the signature is GOOD (the claim
+ *             may still be refused by a later step: already spent, cover,
+ *             runtime);
+ *   FAILED    qgp_dsa87_verify ran and the signature is BAD.
+ */
+#define NODUS_V2_CLAIM_SIG_NONE      0
+#define NODUS_V2_CLAIM_SIG_VERIFIED  1
+#define NODUS_V2_CLAIM_SIG_FAILED    2
+void nodus_witness_v2_claim_sig_state_reset(void);
+int  nodus_witness_v2_claim_sig_state(void);
+
+/**
  * EXECUTE stage a: route the admitted claim through the resolved TARGET
  * runtime's claim_apply hook — the runtime creates its domain-local
  * output and returns its output identity. INSIDE the caller's txn.

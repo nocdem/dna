@@ -193,7 +193,43 @@ static int add_seed_entry(nodus_server_config_t *cfg, const char *s,
     return 0;
 }
 
+/* BUGS.md Z-39: the 4004 gossip refusal-budget settings start at the
+ * PLACEHOLDER defaults (nodus_witness.h NODUS_GOSSIP_*_DEFAULT, not decided
+ * values) and `gossip_limits_set` marks that the loader ran, so 0 read from
+ * nodus.json means "disabled" and a never-loaded (zeroed) config keeps the
+ * node's compiled-in placeholders. */
+static void witness_gossip_defaults(nodus_witness_config_t *wc) {
+    wc->gossip_limits_set     = true;
+    wc->gossip_offence_budget = NODUS_GOSSIP_OFFENCE_BUDGET_DEFAULT;
+    wc->gossip_addr_budget    = NODUS_GOSSIP_ADDR_BUDGET_DEFAULT;
+    wc->gossip_table_rows     = NODUS_GOSSIP_TABLE_ROWS_DEFAULT;
+    wc->gossip_work_cap       = NODUS_GOSSIP_WORK_CAP_DEFAULT;
+    wc->refused_verdict_max   = NODUS_REFUSED_VERDICT_MAX_DEFAULT;
+}
+
 #ifdef NODUS_HAS_JSONC
+/* One non-negative integer setting of the gossip block: absent = untouched;
+ * a non-integer, a negative or a value above `max` refuses the start (a
+ * silent guess at what the operator meant is worse than no start).
+ * @return 0 / -1 (logged). */
+static int gossip_key_u64(struct json_object *root, const char *key,
+                          uint64_t max, uint64_t *dst) {
+    struct json_object *val;
+    int64_t v;
+
+    if (!json_object_object_get_ex(root, key, &val))
+        return 0;
+    v = json_object_get_int64(val);
+    if (!json_object_is_type(val, json_type_int) || v < 0 ||
+        (uint64_t)v > max) {
+        QGP_LOG_ERROR(LOG_TAG_CFG, "%s must be an integer in 0..%llu "
+                      "(0 = disabled)", key, (unsigned long long)max);
+        return -1;
+    }
+    *dst = (uint64_t)v;
+    return 0;
+}
+
 /* A config.go list key: a JSON array of strings, or one comma-separated
  * string (the reference's TOML form). */
 static void load_list(struct json_object *val, nodus_p2p_config_t *c,
@@ -439,6 +475,48 @@ static int load_config_json(const char *path, nodus_server_config_t *cfg,
         }
     }
 
+    /* BUGS.md Z-39 - the 4004 mempool-gossip refusal budget (nodus_witness.h
+     * nodus_witness_config_t gossip_*; applied by nodus_witness_p2p.c and
+     * nodus_witness_cmt_node.c). Node-local settings, never a consensus
+     * input; 0 disables the limit. */
+    {
+        uint64_t v;
+
+        v = cfg->witness.gossip_offence_budget;
+        if (gossip_key_u64(root, "gossip_refusal_budget", UINT32_MAX, &v) != 0)
+            goto gossip_bad;
+        cfg->witness.gossip_offence_budget = (uint32_t)v;
+        v = cfg->witness.gossip_addr_budget;
+        if (gossip_key_u64(root, "gossip_addr_budget", UINT32_MAX, &v) != 0)
+            goto gossip_bad;
+        cfg->witness.gossip_addr_budget = (uint32_t)v;
+        v = cfg->witness.gossip_table_rows;
+        if (gossip_key_u64(root, "gossip_table_rows", UINT32_MAX, &v) != 0)
+            goto gossip_bad;
+        cfg->witness.gossip_table_rows = (uint32_t)v;
+        v = cfg->witness.gossip_work_cap;
+        if (gossip_key_u64(root, "gossip_work_cap", INT64_MAX, &v) != 0)
+            goto gossip_bad;
+        cfg->witness.gossip_work_cap = v;
+        v = cfg->witness.refused_verdict_max;
+        if (gossip_key_u64(root, "refused_verdict_max", UINT32_MAX, &v) != 0)
+            goto gossip_bad;
+        cfg->witness.refused_verdict_max = (uint32_t)v;
+        /* a budget with no rows to count in would make the reactor refuse
+         * its own limits at run time: refuse it here instead */
+        if (cfg->witness.gossip_offence_budget > 0 &&
+            cfg->witness.gossip_table_rows == 0) {
+            QGP_LOG_ERROR(LOG_TAG_CFG, "gossip_refusal_budget > 0 needs "
+                          "gossip_table_rows > 0");
+            goto gossip_bad;
+        }
+        if (0) {
+gossip_bad:
+            json_object_put(root);
+            return -1;
+        }
+    }
+
     /* Component split S3 (nodus_server.h witness_external). Default
      * false = the in-process witness; a non-boolean value refuses the
      * start, like addr_history_index. nodus-witness requires it to be
@@ -510,6 +588,7 @@ int nodus_node_config_parse(int argc, char **argv, const char *title,
     /* HF-9 WP5: the shadow run is ON unless the JSON says otherwise (plan
      * §11 "default on in the candidate binary"). */
     config.witness.hf9_shadow = NODUS_HF9_SHADOW_ON;
+    witness_gossip_defaults(&config.witness);          /* Z-39 */
 
     const char *config_file = NULL;
     /* O16A / D1 — held as a LOCAL, exactly like config_file, and for the
@@ -583,6 +662,7 @@ int nodus_node_config_parse(int argc, char **argv, const char *title,
         file_cfg.witness.retain_blocks_auto = true;  /* AUTO unless the JSON
                                                       * sets retain_blocks */
         file_cfg.witness.hf9_shadow = NODUS_HF9_SHADOW_ON;   /* plan §11 */
+        witness_gossip_defaults(&file_cfg.witness);          /* Z-39 */
 
         if (load_config_json(config_file, &file_cfg, w) != 0)
             return 1;

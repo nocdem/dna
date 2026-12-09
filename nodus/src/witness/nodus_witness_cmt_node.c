@@ -1932,6 +1932,15 @@ int nodus_cmt_node_init(nodus_cmt_node_t *n, nodus_witness_t *w,
                       "this ledger");
         goto fail;
     }
+    /* BUGS.md Z-39: the operator's nodus.json settings for the gossip work
+     * cap and the refused-verdict partition (nodus_witness.h; 0 = off).
+     * Without the loader's marker the compiled-in placeholders that
+     * nodus_cmt_app_ledger_init installed stay. NODE-LOCAL, never a
+     * consensus input. */
+    if (w->config.gossip_limits_set) {
+        nodus_cmt_app_gossip_set_work_cap(n->app_ctx, w->config.gossip_work_cap);
+        n->app_ctx->rcache_max = (size_t)w->config.refused_verdict_max;
+    }
     /* INVARIANT (found by C1a): the host opens its transaction on the
      * STORE's connection and the ledger apply runs on the APPLICATION's.
      * Two handles would make the bracket a lie — the apply would commit
