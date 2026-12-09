@@ -4593,6 +4593,23 @@ if(NODUS_EVM_ENABLED)
     # the whole target sits in the EVM-only block). No environment; compile
     # flag DNAC_EPOCH_LENGTH (15 / 720 — read from the build).
     register_witness_test(test_gov_rpc)
+    # HF-11 engine phases and the responder gate the unit tests above do not
+    # drive (verifier gap list, orchestrator decision 2026-12-09): the
+    # generation-8 edge and its FAULTs, the tally phase on a real S22 chain
+    # (only in a -DDNAC_GOV_WINDOW_BLOCKS=45 short-epoch build; SKIPPED
+    # otherwise, printed), the 0x71 responder's transition gate, the
+    # lagging-binary stop and the S21 -> S22 migration's row preservation.
+    # The second target is the TEST-ONLY id-28 arrangement of
+    # test_gov_vote_id28 (chain-config compiled in, DNAC_TEST_KNOWS_ID_28):
+    # the lagging-binary stop must NOT fire for a known id. No environment.
+    register_witness_test(test_gov_phases)
+    add_executable(test_gov_phases_id28 tests/test_gov_phases.c
+                   src/witness/nodus_witness_chain_config.c)
+    target_link_libraries(test_gov_phases_id28 nodus dsa nodus)
+    target_compile_definitions(test_gov_phases_id28 PRIVATE
+                               NODUS_WITNESS_INTERNAL_API
+                               DNAC_TEST_KNOWS_ID_28=1)
+    add_test(NAME test_gov_phases_id28 COMMAND test_gov_phases_id28)
     # HF-11 harness binary (plan §2.6, test_cmt_hf11.sh): a nodus-server
     # whose id space ends at 28 (DNAC_TEST_KNOWS_ID_28, the test_gov_vote_id28
     # arrangement) — a fleet node that KNOWS the next fork's test id 28; the
