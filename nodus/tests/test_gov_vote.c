@@ -1281,7 +1281,12 @@ static void t_database(void) {
         RJ(0, 9, NODUS_RT_GEN_GOV, T, D2v, eff9, 1);
         /* a wrong literal, a boundary effective: refused */
         RJ(-1, 9, NODUS_RT_GEN_GOV, T, D2v + 1, eff9, 1);
-        RJ(-1, 9, NODUS_RT_GEN_GOV, T, D2v, 2 * E_LEN * 1000, 1);
+        /* param 9's rule (c) refuses when H-1 is an epoch boundary
+         * (nodus_witness_chain_config.c CC_PARAM_RULESET_GEN2), so the
+         * boundary case is effective = k*E + 1; effective = k*E itself is
+         * valid for param 9 */
+        RJ(-1, 9, NODUS_RT_GEN_GOV, T, D2v, 2 * E_LEN * 1000 + 1, 1);
+        RJ(0, 9, NODUS_RT_GEN_GOV, T, D2v, 2 * E_LEN * 1000, 1);
         /* the single-use row of the id appears (an earlier proposal of the
          * same tally phase passed): the later one is refused, and the
          * history key it would use stays untouched */
