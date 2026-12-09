@@ -24,6 +24,7 @@
 #include "nodus/nodus.h"                    /* dnac_cc_collect + dnac_committee */
 #include "nodus/nodus_types.h"
 #include "nodus/nodus_chain_config.h"       /* Stage C vote primitives */
+#include "nodus/nodus_client_gov.h"         /* HF-11 governance reads */
 #include "protocol/nodus_cbor.h"
 #include "dnac/cmt_p2p_netaddr.h"           /* P2P-PORT F6: whoami's P2P ID */
 #include "dnac/ledger_ids.h"                /* dna_bft_quorum (witness)    */
@@ -1357,46 +1358,36 @@ typedef struct {
     dna_env_leg_in_t   leg;
     dna_env_in_t       env_in;
     dna_env_leg_ctx_t  lctx;
-    uint8_t            call[41];
+    uint8_t            call[45];  /* 41 CHAIN_CONFIG; 45 GOV_PROPOSE; 17 GOV_VOTE */
     uint8_t           *auth;      /* heap, caller frees via _free below */
     size_t             auth_len;
     uint8_t           *env_bytes; /* heap, caller frees via _free below */
     size_t             env_len;
 } cc_appr_envelope_t;
 
-/* PASS 1: build the call bytes + leg + env_in, allocate the auth blob
- * ZERO-FILLED at its FINAL length (1 submitter slot + n_appr approval
- * slots), encode, and preflight at candidate height tip+1 — deriving
- * pf->auth_digest[0], the value every signer (submitter and every
- * approver) signs over. @return 0 / -1. */
-static int cc_appr_build_pass1(cc_appr_envelope_t *b, dna_env_preflight_t *pf,
-                               const uint8_t chain32[32], uint64_t tip,
-                               uint32_t sys_ruleset_version,
-                               const uint8_t sys_ruleset_hash[64],
-                               uint8_t param_id, uint64_t new_value,
-                               uint64_t effective, uint64_t nonce,
-                               uint64_t signed_at, uint64_t valid_before,
-                               uint32_t n_appr) {
-    memset(b, 0, sizeof(*b));
-    b->call[0] = param_id;
-    for (int i = 0; i < 8; i++) b->call[1 + i]  = (uint8_t)(new_value    >> (56 - 8 * i));
-    for (int i = 0; i < 8; i++) b->call[9 + i]  = (uint8_t)(effective    >> (56 - 8 * i));
-    for (int i = 0; i < 8; i++) b->call[17 + i] = (uint8_t)(nonce        >> (56 - 8 * i));
-    for (int i = 0; i < 8; i++) b->call[25 + i] = (uint8_t)(signed_at    >> (56 - 8 * i));
-    for (int i = 0; i < 8; i++) b->call[33 + i] = (uint8_t)(valid_before >> (56 - 8 * i));
-
-    if (n_appr == 0) return -1;
-    b->auth_len = 1 + NODUS_RT_AUTH_SIGNER_LEN + 2 +
-                  (size_t)n_appr * NODUS_RT_AUTH_APPROVAL_LEN;
+/* PASS 1, the one body: `b->call` already holds the call bytes (`call_len`
+ * of them); build the leg + env_in as `runtime_op` under `auth_kind`,
+ * allocate the auth blob ZERO-FILLED at its FINAL length `auth_len`,
+ * encode, and preflight at candidate height tip+1 — deriving
+ * pf->auth_digest[0], the value every signer signs over. CHAIN_CONFIG
+ * (kind 2: the submitter and its approvals) and the two HF-11 governance
+ * ops (kind 1: one signer) all build through it. @return 0 / -1. */
+static int cc_appr_build_pass1_ex(cc_appr_envelope_t *b, dna_env_preflight_t *pf,
+                                  const uint8_t chain32[32], uint64_t tip,
+                                  uint32_t sys_ruleset_version,
+                                  const uint8_t sys_ruleset_hash[64],
+                                  uint32_t runtime_op, uint8_t auth_kind,
+                                  uint32_t call_len, size_t auth_len) {
+    b->auth_len = auth_len;
     b->auth = calloc(1, b->auth_len);
     if (!b->auth) return -1;
 
     b->leg.hdr.domain_id            = DNA_DOMAIN_SYSTEM;
-    b->leg.hdr.runtime_op           = DNA_SYSRULE_CHAIN_CONFIG;
+    b->leg.hdr.runtime_op           = runtime_op;
     b->leg.hdr.ruleset_version      = sys_ruleset_version;
     b->leg.hdr.access_mode          = DNA_ENV_ACCESS_INVOKE;
-    b->leg.hdr.auth_kind            = NODUS_RT_AUTHKIND_DSA87_CC_V1;
-    b->leg.hdr.call_len             = sizeof(b->call);
+    b->leg.hdr.auth_kind            = auth_kind;
+    b->leg.hdr.call_len             = call_len;
     b->leg.hdr.auth_len             = (uint32_t)b->auth_len;
     b->leg.hdr.res_max_effects      = 4;
     b->leg.hdr.res_max_effect_bytes = 4096;
@@ -1434,6 +1425,27 @@ static int cc_appr_build_pass1(cc_appr_envelope_t *b, dna_env_preflight_t *pf,
                           &b->lctx, 1, pf) != DNA_ENV_PF_OK)
         return -1;
     return 0;
+}
+
+/* PASS 1 of a CHAIN_CONFIG envelope: the 41-byte call, the auth blob = 1
+ * submitter slot + n_appr approval slots. @return 0 / -1. */
+static int cc_appr_build_pass1(cc_appr_envelope_t *b, dna_env_preflight_t *pf,
+                               const uint8_t chain32[32], uint64_t tip,
+                               uint32_t sys_ruleset_version,
+                               const uint8_t sys_ruleset_hash[64],
+                               uint8_t param_id, uint64_t new_value,
+                               uint64_t effective, uint64_t nonce,
+                               uint64_t signed_at, uint64_t valid_before,
+                               uint32_t n_appr) {
+    memset(b, 0, sizeof(*b));
+    nodus_cc_call_encode(b->call, param_id, new_value, effective, nonce,
+                         signed_at, valid_before);   /* rtn_cc_parse's 41 B */
+    if (n_appr == 0) return -1;
+    return cc_appr_build_pass1_ex(
+        b, pf, chain32, tip, sys_ruleset_version, sys_ruleset_hash,
+        DNA_SYSRULE_CHAIN_CONFIG, NODUS_RT_AUTHKIND_DSA87_CC_V1, 41u,
+        1 + NODUS_RT_AUTH_SIGNER_LEN + 2 +
+            (size_t)n_appr * NODUS_RT_AUTH_APPROVAL_LEN);
 }
 
 /* PASS 2: re-encode with the NOW-SIGNED auth bytes (same lengths, so
@@ -1888,6 +1900,13 @@ static int cc_param_name_to_id(const char *name, uint8_t *out_id) {
          * generation 6 judges the vote */
         { "RULESET_GEN_SLASH",    DNAC_CFG_RULESET_GEN_SLASH },
         { "ruleset_gen_slash",    DNAC_CFG_RULESET_GEN_SLASH },
+        /* HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.4) — param
+         * id 27, the generation-8 vote, value exactly
+         * DNAC_CFG_RULESET_GEN_GOV_D (D8); votable once, while generation
+         * 7 judges the vote (the bootstrap: it is activated through THIS
+         * committee-approved path) */
+        { "RULESET_GEN_GOV",      DNAC_CFG_RULESET_GEN_GOV },
+        { "ruleset_gen_gov",      DNAC_CFG_RULESET_GEN_GOV },
     };
     for (size_t i = 0; i < sizeof(map)/sizeof(map[0]); i++) {
         if (strcmp(name, map[i].n) == 0) { *out_id = map[i].id; return 0; }
@@ -2185,6 +2204,18 @@ static int cmd_chain_config_propose(const char *server_ip, uint16_t server_port,
             "active; neither --effective nor --effective - 1 an epoch "
             "boundary; vote wait %u blocks; the value depends on the "
             "build's epoch length %u)\n"
+            "  RULESET_GEN_GOV        exactly %llu   "
+            "(HF-11: rule-set generation 8 (the on-chain stake-weighted "
+            "vote: GOV_PROPOSE / GOV_VOTE, `governance propose|vote|status`) "
+            "from --effective on; once only; generation 7 must be in force; "
+            "HF-2 must be active; neither --effective nor --effective - 1 "
+            "an epoch boundary; vote wait %u blocks; this vote itself goes "
+            "through chain-config propose)\n"
+            "From rule-set generation 8 a change of any other parameter is "
+            "voted with `governance propose` (the validators' stake-weighted "
+            "vote); this committee-approved path stays for a transition "
+            "after the generation-8 activation and only for ids that "
+            "generation defines.\n"
             "BLOCK_INTERVAL_SEC is not read by the running consensus "
             "and is refused; RULESET_GEN_STORAGE (id 16) is retired.\n",
             (unsigned long long)DNAC_CFG_MIN_TARGET_ACTIVE,
@@ -2217,7 +2248,9 @@ static int cmd_chain_config_propose(const char *server_ip, uint16_t server_port,
             (unsigned)DNAC_EPOCH_LENGTH,
             (unsigned long long)DNAC_CFG_RULESET_GEN_SLASH_D,
             (unsigned)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS,
-            (unsigned)DNAC_EPOCH_LENGTH);
+            (unsigned)DNAC_EPOCH_LENGTH,
+            (unsigned long long)DNAC_CFG_RULESET_GEN_GOV_D,
+            (unsigned)DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS);
         return 1;
     }
     uint8_t param_id = 0;
@@ -2230,7 +2263,8 @@ static int cmd_chain_config_propose(const char *server_ip, uint16_t server_port,
                 "EVM_BLOCK_GAS_LIMIT | DELEGATE_NAME_REQUIRED | "
                 "RULESET_GEN_ROLES | STAKE_MIN | POWER_CAP_BPS | "
                 "STORAGE_BOND | RULESET_GEN_ROOTS | MLDSA_ACTIVE | "
-                "RULESET_GEN_TRIE | STORAGE_COPIES | RULESET_GEN_SLASH "
+                "RULESET_GEN_TRIE | STORAGE_COPIES | RULESET_GEN_SLASH | "
+                "RULESET_GEN_GOV "
                 "(the parameters the running consensus reads)\n",
                 param_name);
         return 1;
@@ -2427,6 +2461,21 @@ static int cmd_chain_config_propose(const char *server_ip, uint16_t server_port,
                         "production table\n");
         goto done;
     }
+    /* HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.5 steps 5, 10):
+     * from rule-set generation 8 the vote path is `governance propose`; this
+     * committee-approved path stays for a transition after A(HF-11) and only
+     * for ids the generation defines. The line is information: this CLI is
+     * not the authority — the chain decides, and the proposal below is
+     * still built and judged. */
+    if (sys_rt->generation >= NODUS_RT_GEN_GOV)
+        printf("Note: this node judges rule-set generation %u. From generation "
+               "%u the vote path is `governance propose` (the validators' "
+               "stake-weighted vote); this committee-approved path is kept "
+               "only for a transition after the generation-%u activation and "
+               "only for ids that generation defines. This CLI is not "
+               "authoritative — the chain decides.\n",
+               (unsigned)sys_rt->generation, (unsigned)NODUS_RT_GEN_GOV,
+               (unsigned)NODUS_RT_GEN_GOV);
 
     /* 7. Local set_hash + epoch, from the committee RPC's own pubkeys in
      * RPC (== resolution) order — the SAME preimage every responder
@@ -2673,6 +2722,666 @@ done:
     free(committee);
     nodus_client_close(&client);
     return rc;
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+ * HF-11 — `governance propose | vote | status` (plan docs/plans/approved/
+ * 2026-12-09-hf11.md §2.5 steps 1, 2, 9, 10; operator answers 2026-12-08:
+ * Q-1 window 17 280 blocks, Q-7 any seated validator proposes, Q-8 one vote
+ * per validator, Q-16 one open proposal per proposer, Q-11 the gauge is
+ * display only).
+ *
+ * `propose` and `vote` are OWN-NODE tools like `chain-config propose`: the
+ * node's key signs, on the node's own machine, through its witness socket.
+ * Each builds ONE single-leg SYSTEM envelope through the SAME pre-auth
+ * builder `chain-config propose` uses (cc_appr_build_pass1_ex / _pass2),
+ * with the leg the chain's GOV_PROPOSE (45-byte call: the 41-byte
+ * CHAIN_CONFIG call ‖ seat u32 BE) or GOV_VOTE (17-byte call: param_id u32
+ * BE ‖ effective u64 BE ‖ option u8 ‖ seat u32 BE) hook parses
+ * (nodus_witness_rt_native.c rtn_govprop_parse / rtn_govvote_parse), under
+ * auth kind 1 with this node's key as the one signer (rtn_gov_seat_check:
+ * the signer's fingerprint must be the seat's consensus key). `seat` is
+ * this key's index in the committee AT THE TIP (the snapshot of epoch
+ * floor((h - 1) / E) * E for a block landing at h = tip + 1).
+ *
+ * THIS CLI IS NOT THE AUTHORITY. Its checks only keep a doomed item off
+ * the network; the chain decides every verdict (a proposal that lands
+ * across an epoch boundary may name another seat and be refused — run it
+ * again). `status` reads two display RPCs: dnac_gov_proposals and
+ * dnac_upgrade_gauge (the gauge is each seat's own NodeInfo word — display
+ * only, it gates nothing).
+ * ═══════════════════════════════════════════════════════════════════ */
+
+static int t8_session(nodus_client_t *client, const char *ip, uint16_t port);
+
+/* The committee AT THE NODE'S TIP, exactly as chain-config propose reads
+ * it (the RPC answers tip + 1; at the first block of a new epoch the set
+ * at the tip is asked for explicitly). @return 0 / -1 (reason printed). */
+static int cli_committee_at_tip(nodus_client_t *client,
+                                nodus_dnac_committee_result_t *committee,
+                                uint64_t *tip_out) {
+    if (nodus_client_dnac_committee(client, committee) != 0) {
+        fprintf(stderr, "committee query failed\n");
+        return -1;
+    }
+    if (committee->block_height <= 1) {
+        fprintf(stderr, "committee query returned height %llu — the node's "
+                "tip is 0 or its height read faulted; refusing to build an "
+                "envelope whose expiry would be wrong\n",
+                (unsigned long long)committee->block_height);
+        return -1;
+    }
+    const uint64_t tip = committee->block_height - 1;
+    if (committee->epoch_start == committee->block_height) {
+        if (nodus_client_dnac_committee_at(client, tip, committee) != 0 ||
+            committee->block_height != tip) {
+            fprintf(stderr, "the next block (%llu) is the first block of a "
+                    "new epoch and the committee at the tip (%llu) could not "
+                    "be read — nothing sent; run the command again after the "
+                    "next block\n", (unsigned long long)tip + 1,
+                    (unsigned long long)tip);
+            return -1;
+        }
+    }
+    *tip_out = tip;
+    return 0;
+}
+
+/* Sign the one kind-1 signer slot over the leg's auth_digest, re-encode
+ * (pass 2) and submit through the ordinary tier-2 dnac_spend lane — the
+ * tail of chain-config propose, for a single signer. @return 0 / -1. */
+static int cli_gov_sign_and_submit(nodus_client_t *client,
+                                   cc_appr_envelope_t *b,
+                                   dna_env_preflight_t *pf,
+                                   const uint8_t chain32[32], uint64_t tip) {
+    b->auth[0] = 1;
+    memcpy(b->auth + 1, identity.pk.bytes, DNAC_PUBKEY_SIZE);
+    size_t sl = 0;
+    if (qgp_dsa87_sign(b->auth + 1 + DNAC_PUBKEY_SIZE, &sl,
+                       pf->auth_digest[0], 64, identity.sk.bytes) != 0) {
+        fprintf(stderr, "signing failed\n");
+        return -1;
+    }
+    if (cc_appr_build_pass2(b, pf, chain32, tip) != 0) {
+        fprintf(stderr, "self-check preflight (pass 2) failed\n");
+        return -1;
+    }
+    printf("envelope built: %zu bytes, wire_id=", b->env_len);
+    for (int i = 0; i < 8; i++) printf("%02x", pf->wire_id[i]);
+    printf("...\n");
+    nodus_pubkey_t sender_pk;
+    nodus_sig_t    sender_sig;
+    memcpy(sender_pk.bytes, identity.pk.bytes, NODUS_PK_BYTES);
+    nodus_sign(&sender_sig, pf->wire_id, 64, &identity.sk);
+    nodus_dnac_spend_result_t sres;
+    memset(&sres, 0, sizeof(sres));
+    int srv_rc = nodus_client_dnac_spend(client, pf->wire_id, b->env_bytes,
+                                         (uint32_t)b->env_len, &sender_pk,
+                                         &sender_sig, 0, &sres);
+    if (srv_rc != 0 || sres.status != NODUS_DNAC_APPROVED) {
+        fprintf(stderr, "dnac_spend RPC failed (rc=%d status=%d)\n", srv_rc,
+                (int)sres.status);
+        return -1;
+    }
+    printf("accepted: mempool CheckTx approved (inclusion follows in a later "
+           "block)\n");
+    return 0;
+}
+
+/* The parameter a governance verb names: --param NAME (the chain-config
+ * table) or --param-id N (any id 0..255 — a later fork's id has no name in
+ * this build). @return 0 / -1 (reason printed). */
+static int gov_param_arg(const char *name, int has_id, uint64_t id_arg,
+                         uint8_t *out) {
+    if (name && has_id) {
+        fprintf(stderr, "give --param or --param-id, not both\n");
+        return -1;
+    }
+    if (has_id) {
+        if (id_arg > 255u) {
+            fprintf(stderr, "--param-id must be 0..255\n");
+            return -1;
+        }
+        *out = (uint8_t)id_arg;
+        return 0;
+    }
+    if (name) {
+        if (cc_param_name_to_id(name, out) == 0) return 0;
+        fprintf(stderr, "Unknown param name: %s (a parameter this build does "
+                "not name takes --param-id <N>)\n", name);
+        return -1;
+    }
+    fprintf(stderr, "--param <NAME> or --param-id <N> is required\n");
+    return -1;
+}
+
+/* One governance session on the node's own witness socket, the chain id,
+ * the committee at the tip, this key's seat and the generation-8 SYSTEM
+ * runtime — everything `propose` and `vote` share. On 0 the caller owns
+ * `*client` (close it) and `*committee` (free it). @return 0 / -1. */
+typedef struct {
+    nodus_client_t                 client;
+    nodus_dnac_committee_result_t *committee;
+    uint8_t                        chain32[32];
+    uint64_t                       tip;
+    int                            seat;
+    const nodus_domain_runtime_t  *sys_rt;
+    int                            open;
+} gov_session_t;
+
+static void gov_session_close(gov_session_t *g) {
+    if (g->open) nodus_client_close(&g->client);
+    g->open = 0;
+    free(g->committee);
+    g->committee = NULL;
+}
+
+static int gov_session_open(gov_session_t *g, const char *tool_config) {
+    memset(g, 0, sizeof(*g));
+    char tool_err[256] = "";
+    if (cli_find_tool_sock(tool_config, g_cli_tool_sock,
+                           sizeof(g_cli_tool_sock), tool_err,
+                           sizeof(tool_err)) != 0) {
+        fprintf(stderr, "cannot find this node's witness socket: %s\n"
+                "  (config %s) — give --config <node config file>; run as "
+                "the node's user\n", tool_err, tool_config);
+        return -1;
+    }
+    nodus_client_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.auto_reconnect = false;
+    if (nodus_client_init(&g->client, &cfg, &identity) != 0) {
+        fprintf(stderr, "client_init failed\n");
+        g_cli_tool_sock[0] = '\0';
+        return -1;
+    }
+    if (cli_client_connect(&g->client) != 0) {
+        fprintf(stderr, "client_connect failed (%s)\n", g_cli_tool_sock);
+        nodus_client_close(&g->client);
+        g_cli_tool_sock[0] = '\0';
+        return -1;
+    }
+    g_cli_tool_sock[0] = '\0';
+    g->open = 1;
+
+    bool has_chain32 = false;
+    if (nodus_client_dnac_chain_id32(&g->client, &has_chain32, g->chain32) != 0 ||
+        !has_chain32) {
+        fprintf(stderr, "this node is not on a version-3 chain (no "
+                "chain_id32 in its dnac_supply reply)\n");
+        goto fail;
+    }
+    g->committee = calloc(1, sizeof(*g->committee));
+    if (!g->committee) { fprintf(stderr, "out of memory\n"); goto fail; }
+    if (cli_committee_at_tip(&g->client, g->committee, &g->tip) != 0) goto fail;
+    g->seat = -1;
+    for (int i = 0; i < g->committee->count; i++) {
+        if (memcmp(g->committee->entries[i].pubkey, identity.pk.bytes,
+                   NODUS_PK_BYTES) == 0) { g->seat = i; break; }
+    }
+    if (g->seat < 0) {
+        fprintf(stderr, "Current identity is NOT in the committee — a "
+                "governance item requires a committee seat's key.\n");
+        goto fail;
+    }
+    printf("Committee seat %d of %d (%.16s...), tip %llu.\n", g->seat,
+           (int)g->committee->count, identity.fingerprint,
+           (unsigned long long)g->tip);
+    if (cli_select_runtimes(&g->client, &g->sys_rt, NULL) != 0 || !g->sys_rt)
+        goto fail;
+    if (g->sys_rt->generation < NODUS_RT_GEN_GOV) {
+        fprintf(stderr, "this node judges rule-set generation %u; governance "
+                "items exist from generation %u — until then the vote path "
+                "is `chain-config propose`\n", (unsigned)g->sys_rt->generation,
+                (unsigned)NODUS_RT_GEN_GOV);
+        goto fail;
+    }
+    /* rtn_gov_shape: the governing snapshot of epoch floor((h - 1) / E) * E;
+     * epoch 0 has none, so no item can land in it */
+    if ((g->tip / (uint64_t)DNAC_EPOCH_LENGTH) == 0) {
+        fprintf(stderr, "the tip %llu is in epoch 0, which has no stored "
+                "committee snapshot: a governance item cannot land before "
+                "block %llu\n", (unsigned long long)g->tip,
+                (unsigned long long)DNAC_EPOCH_LENGTH + 1ULL);
+        goto fail;
+    }
+    return 0;
+fail:
+    gov_session_close(g);
+    return -1;
+}
+
+static int cmd_gov_propose(int argc, char **argv, int cmd_start) {
+    const char *param_name = NULL;
+    const char *tool_config = CLI_CONSENT_DEFAULT_CONFIG;
+    uint64_t new_value = 0, effective = 0, nonce = 0, id_arg = 0;
+    int has_value = 0, has_eff = 0, has_nonce = 0, has_id = 0;
+    for (int i = cmd_start + 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--config") == 0 && i + 1 < argc) tool_config = argv[++i];
+        else if (strcmp(a, "--param") == 0 && i + 1 < argc) param_name = argv[++i];
+        else if (strcmp(a, "--param-id") == 0 && i + 1 < argc) {
+            id_arg = strtoull(argv[++i], NULL, 10); has_id = 1;
+        } else if (strcmp(a, "--value") == 0 && i + 1 < argc) {
+            new_value = strtoull(argv[++i], NULL, 10); has_value = 1;
+        } else if (strcmp(a, "--effective") == 0 && i + 1 < argc) {
+            effective = strtoull(argv[++i], NULL, 10); has_eff = 1;
+        } else if (strcmp(a, "--nonce") == 0 && i + 1 < argc) {
+            nonce = strtoull(argv[++i], NULL, 10); has_nonce = 1;
+        } else {
+            fprintf(stderr, "Unknown arg: %s\n", a);
+            return 1;
+        }
+    }
+    if ((!param_name && !has_id) || !has_value || !has_eff) {
+        fprintf(stderr,
+            "Usage: governance propose (--param <NAME> | --param-id <N>) "
+            "--value <N> --effective <BLOCK> [--nonce <N>] "
+            "[--config <node config file>]\n"
+            "Run on the node, as its user: the proposal goes through the "
+            "node's own witness socket.\nThe vote lasts %u blocks from the "
+            "block that carries the proposal; --effective must be at least "
+            "the tally block + 1 + the parameter's grace and at most the "
+            "tally block + %u. A passed proposal's change is written at the "
+            "tally block. One open proposal per proposer.\n",
+            (unsigned)DNAC_GOV_WINDOW_BLOCKS,
+            (unsigned)DNAC_GOV_MAX_AHEAD_BLOCKS);
+        return 1;
+    }
+    uint8_t param_id = 0;
+    if (gov_param_arg(param_name, has_id, id_arg, &param_id) != 0) return 1;
+    if (!has_nonce) {
+        if (nodus_random((uint8_t *)&nonce, sizeof(nonce)) != 0) {
+            fprintf(stderr, "random source failed - nothing proposed\n");
+            return 1;
+        }
+        nonce &= (uint64_t)INT64_MAX;   /* the chain refuses above INT64_MAX */
+    }
+
+    gov_session_t g;
+    int rc = 1;
+    cc_appr_envelope_t b;
+    dna_env_preflight_t *pf = NULL;
+    nodus_gov_proposals_t *pl = NULL;
+    memset(&b, 0, sizeof(b));
+    if (gov_session_open(&g, tool_config) != 0) return 1;
+
+    /* pre-checks: the chain's own pure rules where this build has them; the
+     * chain remains the authority */
+    const uint64_t signed_at = g.tip > 0 ? g.tip : 1;
+    const uint64_t valid_before = effective + 1;   /* > effective, fresh */
+    uint64_t expiry = 0;
+    if (valid_before == 0 || cli_env_expiry(g.tip, &expiry) != 0) {
+        fprintf(stderr, "--effective is out of range\n");
+        goto done;
+    }
+    if (nodus_cc_bounds_rules(signed_at, valid_before, effective, nonce) != 0 ||
+        new_value > (uint64_t)INT64_MAX) {
+        fprintf(stderr, "the id-independent bounds refuse this value / "
+                "effective / nonce (every field must be <= %llu)\n",
+                (unsigned long long)INT64_MAX);
+        goto done;
+    }
+    if (param_id == 0 || (param_id >= 200 && param_id <= 202) ||
+        dnac_cfg_gov_class(param_id) == DNAC_GOV_CLASS_REFUSED) {
+        fprintf(stderr, "parameter id %u is retired or genesis-only: the "
+                "chain refuses it at GOV_PROPOSE\n", (unsigned)param_id);
+        goto done;
+    }
+    if (nodus_cc_id_defined(param_id, g.sys_rt->generation) &&
+        param_id <= (uint8_t)DNAC_CFG_PARAM_MAX_ID) {
+        if (nodus_chain_config_scalar_rules(param_id, new_value, signed_at,
+                                            valid_before, effective,
+                                            nonce) != 0) {
+            fprintf(stderr, "scalar rules reject this (param, value, "
+                    "effective) combination\n");
+            goto done;
+        }
+        if (param_id == DNAC_CFG_TARGET_ACTIVE_COUNT &&
+            new_value > NODUS_V2_ACTIVE_SET_MAX) {
+            fprintf(stderr, "TARGET_ACTIVE_COUNT exceeds the V2 active-set "
+                    "ceiling (%u)\n", (unsigned)NODUS_V2_ACTIVE_SET_MAX);
+            goto done;
+        }
+    } else if (nodus_cc_id_agnostic_rules(effective) != 0) {
+        fprintf(stderr, "the id-agnostic epoch rule refuses --effective %llu "
+                "(0, an epoch boundary or the block before one)\n",
+                (unsigned long long)effective);
+        goto done;
+    }
+    {
+        /* the tally lands at T = (the block that carries this) + window; the
+         * block is in [tip + 1, expiry]: below the earliest T's floor the
+         * change can never pass; above the latest T's bound likewise */
+        const uint64_t W = (uint64_t)DNAC_GOV_WINDOW_BLOCKS;
+        const uint64_t floor_h = g.tip + 1 + W + 1 +
+                                 nodus_chain_config_grace_for_param(param_id);
+        const uint64_t ceil_h = expiry + W + (uint64_t)DNAC_GOV_MAX_AHEAD_BLOCKS;
+        if (effective < floor_h || effective > ceil_h) {
+            fprintf(stderr, "--effective %llu cannot satisfy the tally rules "
+                    "for a proposal sent now: it must be in [%llu, %llu] "
+                    "(tally block + 1 + grace .. tally block + %u)\n",
+                    (unsigned long long)effective,
+                    (unsigned long long)floor_h, (unsigned long long)ceil_h,
+                    (unsigned)DNAC_GOV_MAX_AHEAD_BLOCKS);
+            goto done;
+        }
+    }
+    /* one open proposal per proposer; the (param, effective) key free */
+    pl = calloc(1, sizeof(*pl));
+    if (!pl) { fprintf(stderr, "out of memory\n"); goto done; }
+    {
+        uint8_t myfp[64];
+        if (qgp_sha3_512(identity.pk.bytes, NODUS_PK_BYTES, myfp) != 0) {
+            fprintf(stderr, "fingerprint hash failed\n");
+            goto done;
+        }
+        int qrc = nodus_client_dnac_gov_proposals(&g.client, -1, -1, pl);
+        if (qrc != 0) {
+            fprintf(stderr, "dnac_gov_proposals failed (rc=%d) — the node "
+                    "cannot list proposals\n", qrc);
+            goto done;
+        }
+        for (uint32_t i = 0; i < pl->count; i++) {
+            const nodus_gov_proposal_t *p = &pl->props[i];
+            if (p->param_id == param_id && p->effective == effective) {
+                fprintf(stderr, "a proposal for parameter %u at effective "
+                        "%llu already exists (status %u): the key is taken\n",
+                        (unsigned)param_id, (unsigned long long)effective,
+                        (unsigned)p->status);
+                goto done;
+            }
+            if (p->status == DNAC_GOV_STATUS_OPEN &&
+                memcmp(p->proposer, myfp, 64) == 0) {
+                fprintf(stderr, "this validator already has an open proposal "
+                        "(parameter %u, effective %llu); one open proposal "
+                        "per proposer — wait for its tally at block %llu\n",
+                        (unsigned)p->param_id,
+                        (unsigned long long)p->effective,
+                        (unsigned long long)p->tally_height);
+                goto done;
+            }
+        }
+        if (pl->more)
+            fprintf(stderr, "note: the node lists only its newest %u "
+                    "proposals; older ones were not checked\n",
+                    (unsigned)NODUS_GOV_PROPOSALS_MAX);
+    }
+
+    pf = calloc(1, sizeof(*pf));
+    if (!pf) { fprintf(stderr, "out of memory\n"); goto done; }
+    memset(&b, 0, sizeof(b));
+    nodus_gov_propose_call(b.call, param_id, new_value, effective, nonce,
+                           signed_at, valid_before, (uint32_t)g.seat);
+    if (cc_appr_build_pass1_ex(&b, pf, g.chain32, g.tip,
+                               g.sys_rt->ruleset_version,
+                               g.sys_rt->ruleset_hash,
+                               DNA_SYSRULE_GOV_PROPOSE,
+                               NODUS_RT_AUTHKIND_DSA87_MULTI_V1, 45u,
+                               1 + NODUS_RT_AUTH_SIGNER_LEN) != 0) {
+        fprintf(stderr, "envelope build/preflight failed\n");
+        goto done;
+    }
+    printf("GOV_PROPOSE: parameter %u value %llu effective %llu nonce %llu "
+           "(seat %d)\n", (unsigned)param_id, (unsigned long long)new_value,
+           (unsigned long long)effective, (unsigned long long)nonce, g.seat);
+    if (cli_gov_sign_and_submit(&g.client, &b, pf, g.chain32, g.tip) != 0)
+        goto done;
+    rc = 0;
+done:
+    free(pl);
+    free(pf);
+    cc_appr_envelope_free(&b);
+    gov_session_close(&g);
+    return rc;
+}
+
+static int gov_option_arg(const char *s, uint8_t *out) {
+    if (strcmp(s, "yes") == 0)          *out = (uint8_t)DNAC_GOV_OPT_YES;
+    else if (strcmp(s, "no") == 0)      *out = (uint8_t)DNAC_GOV_OPT_NO;
+    else if (strcmp(s, "abstain") == 0) *out = (uint8_t)DNAC_GOV_OPT_ABSTAIN;
+    else if (strcmp(s, "no-with-veto") == 0 || strcmp(s, "veto") == 0)
+        *out = (uint8_t)DNAC_GOV_OPT_NO_WITH_VETO;
+    else return -1;
+    return 0;
+}
+
+static int cmd_gov_vote(int argc, char **argv, int cmd_start) {
+    const char *param_name = NULL, *opt_name = NULL;
+    const char *tool_config = CLI_CONSENT_DEFAULT_CONFIG;
+    uint64_t effective = 0, id_arg = 0;
+    int has_eff = 0, has_id = 0;
+    for (int i = cmd_start + 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--config") == 0 && i + 1 < argc) tool_config = argv[++i];
+        else if (strcmp(a, "--param") == 0 && i + 1 < argc) param_name = argv[++i];
+        else if (strcmp(a, "--param-id") == 0 && i + 1 < argc) {
+            id_arg = strtoull(argv[++i], NULL, 10); has_id = 1;
+        } else if (strcmp(a, "--effective") == 0 && i + 1 < argc) {
+            effective = strtoull(argv[++i], NULL, 10); has_eff = 1;
+        } else if (strcmp(a, "--option") == 0 && i + 1 < argc) {
+            opt_name = argv[++i];
+        } else {
+            fprintf(stderr, "Unknown arg: %s\n", a);
+            return 1;
+        }
+    }
+    uint8_t option = 0, param_id = 0;
+    if ((!param_name && !has_id) || !has_eff || !opt_name ||
+        gov_option_arg(opt_name, &option) != 0) {
+        fprintf(stderr,
+            "Usage: governance vote (--param <NAME> | --param-id <N>) "
+            "--effective <BLOCK> --option yes|no|abstain|no-with-veto "
+            "[--config <node config file>]\n"
+            "Names the proposal by its key (parameter, effective block) as "
+            "`governance status` lists it. One vote per validator per "
+            "proposal; it counts while the proposal is open.\n");
+        return 1;
+    }
+    if (gov_param_arg(param_name, has_id, id_arg, &param_id) != 0) return 1;
+
+    gov_session_t g;
+    int rc = 1;
+    cc_appr_envelope_t b;
+    dna_env_preflight_t *pf = NULL;
+    nodus_gov_proposals_t *pl = NULL;
+    memset(&b, 0, sizeof(b));
+    if (gov_session_open(&g, tool_config) != 0) return 1;
+
+    pl = calloc(1, sizeof(*pl));
+    if (!pl) { fprintf(stderr, "out of memory\n"); goto done; }
+    {
+        int qrc = nodus_client_dnac_gov_proposals(&g.client,
+                                                  (int)DNAC_GOV_STATUS_OPEN,
+                                                  (int)param_id, pl);
+        if (qrc != 0) {
+            fprintf(stderr, "dnac_gov_proposals failed (rc=%d) — the node "
+                    "cannot list proposals\n", qrc);
+            goto done;
+        }
+        const nodus_gov_proposal_t *hit = NULL;
+        for (uint32_t i = 0; i < pl->count; i++)
+            if (pl->props[i].effective == effective) hit = &pl->props[i];
+        if (!hit) {
+            fprintf(stderr, "this node lists no OPEN proposal for parameter "
+                    "%u at effective %llu\n", (unsigned)param_id,
+                    (unsigned long long)effective);
+            goto done;
+        }
+        /* the vote lands at h in (ph, ph + window]; the earliest is tip + 1 */
+        if (g.tip + 1 > hit->tally_height) {
+            fprintf(stderr, "the voting window of this proposal ended at "
+                    "block %llu (tip %llu)\n",
+                    (unsigned long long)hit->tally_height,
+                    (unsigned long long)g.tip);
+            goto done;
+        }
+    }
+
+    pf = calloc(1, sizeof(*pf));
+    if (!pf) { fprintf(stderr, "out of memory\n"); goto done; }
+    memset(&b, 0, sizeof(b));
+    nodus_gov_vote_call(b.call, (uint32_t)param_id, effective, option,
+                        (uint32_t)g.seat);
+    if (cc_appr_build_pass1_ex(&b, pf, g.chain32, g.tip,
+                               g.sys_rt->ruleset_version,
+                               g.sys_rt->ruleset_hash,
+                               DNA_SYSRULE_GOV_VOTE,
+                               NODUS_RT_AUTHKIND_DSA87_MULTI_V1, 17u,
+                               1 + NODUS_RT_AUTH_SIGNER_LEN) != 0) {
+        fprintf(stderr, "envelope build/preflight failed\n");
+        goto done;
+    }
+    printf("GOV_VOTE: parameter %u effective %llu option %s (seat %d)\n",
+           (unsigned)param_id, (unsigned long long)effective, opt_name,
+           g.seat);
+    if (cli_gov_sign_and_submit(&g.client, &b, pf, g.chain32, g.tip) != 0)
+        goto done;
+    rc = 0;
+done:
+    free(pl);
+    free(pf);
+    cc_appr_envelope_free(&b);
+    gov_session_close(&g);
+    return rc;
+}
+
+static const char *gov_status_name(unsigned s) {
+    return s == DNAC_GOV_STATUS_OPEN ? "open" :
+           s == DNAC_GOV_STATUS_PASSED ? "passed" :
+           s == DNAC_GOV_STATUS_REJECTED ? "rejected" :
+           s == DNAC_GOV_STATUS_FAILED ? "failed" : "?";
+}
+
+/* `governance status [--param <NAME>|--param-id <N>] [--status open|passed|
+ * rejected|failed]` — READ-ONLY; two display RPCs on an ordinary -s / -p
+ * session. */
+static int cmd_gov_status(const char *server_ip, uint16_t server_port,
+                          int argc, char **argv, int cmd_start) {
+    const char *param_name = NULL, *status_name = NULL;
+    uint64_t id_arg = 0;
+    int has_id = 0;
+    for (int i = cmd_start + 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--param") == 0 && i + 1 < argc) param_name = argv[++i];
+        else if (strcmp(a, "--param-id") == 0 && i + 1 < argc) {
+            id_arg = strtoull(argv[++i], NULL, 10); has_id = 1;
+        } else if (strcmp(a, "--status") == 0 && i + 1 < argc) {
+            status_name = argv[++i];
+        } else {
+            fprintf(stderr, "Usage: governance status [--param <NAME> | "
+                    "--param-id <N>] [--status open|passed|rejected|failed]\n");
+            return 1;
+        }
+    }
+    int f_st = -1, f_p = -1;
+    if (status_name) {
+        f_st = strcmp(status_name, "open") == 0 ? (int)DNAC_GOV_STATUS_OPEN :
+               strcmp(status_name, "passed") == 0 ? (int)DNAC_GOV_STATUS_PASSED :
+               strcmp(status_name, "rejected") == 0 ? (int)DNAC_GOV_STATUS_REJECTED :
+               strcmp(status_name, "failed") == 0 ? (int)DNAC_GOV_STATUS_FAILED : -1;
+        if (f_st < 0) {
+            fprintf(stderr, "--status must be open, passed, rejected or "
+                    "failed\n");
+            return 1;
+        }
+    }
+    if (param_name || has_id) {
+        uint8_t pid = 0;
+        if (gov_param_arg(param_name, has_id, id_arg, &pid) != 0) return 1;
+        f_p = (int)pid;
+    }
+    nodus_client_t client;
+    if (t8_session(&client, server_ip, server_port) != 0) return 1;
+    nodus_gov_proposals_t *pl = calloc(1, sizeof(*pl));
+    nodus_upgrade_gauge_t *ug = calloc(1, sizeof(*ug));
+    int rc = 1;
+    if (!pl || !ug) { fprintf(stderr, "out of memory\n"); goto done; }
+    {
+        int qrc = nodus_client_dnac_gov_proposals(&client, f_st, f_p, pl);
+        if (qrc != 0) {
+            fprintf(stderr, "dnac_gov_proposals failed (rc=%d) — an older "
+                    "node does not know the method\n", qrc);
+            goto done;
+        }
+    }
+    printf("tip=%llu governance tables=%s counted power of the set governing "
+           "the next block: %llu\n", (unsigned long long)pl->tip,
+           pl->tables ? "present" : "absent (rule-set generation below 8)",
+           (unsigned long long)pl->total_power);
+    if (pl->count == 0) printf("no proposals\n");
+    for (uint32_t i = 0; i < pl->count; i++) {
+        const nodus_gov_proposal_t *p = &pl->props[i];
+        char pr16[17];
+        for (int k = 0; k < 8; k++) snprintf(pr16 + 2 * k, 3, "%02x",
+                                             p->proposer[k]);
+        printf("proposal parameter=%u effective=%llu value=%llu status=%s "
+               "proposed_at=%llu tally_at=%llu votes=%u proposer=%s...\n",
+               (unsigned)p->param_id, (unsigned long long)p->effective,
+               (unsigned long long)p->new_value, gov_status_name(p->status),
+               (unsigned long long)p->proposal_height,
+               (unsigned long long)p->tally_height, (unsigned)p->votes,
+               pr16);
+        printf("  counted power %s: yes %llu  no %llu  abstain %llu  "
+               "no-with-veto %llu  of %llu\n",
+               p->weighed == 1 ? "so far (the set governing the next block)" :
+               p->weighed == 2 ? "at the tally block" : "(snapshot not stored)",
+               (unsigned long long)p->yes, (unsigned long long)p->no,
+               (unsigned long long)p->abstain, (unsigned long long)p->veto,
+               (unsigned long long)p->total_power);
+    }
+    if (pl->more)
+        printf("(only the newest %u proposals are listed; narrow with "
+               "--param / --status)\n", (unsigned)NODUS_GOV_PROPOSALS_MAX);
+    {
+        int qrc = nodus_client_dnac_upgrade_gauge(&client, ug);
+        if (qrc != 0) {
+            fprintf(stderr, "dnac_upgrade_gauge failed (rc=%d)\n", qrc);
+            goto done;
+        }
+    }
+    printf("upgrade gauge (display only; each seat's own NodeInfo word, "
+           "never a proof) at tip %llu, total counted power %llu:\n",
+           (unsigned long long)ug->tip, (unsigned long long)ug->total_power);
+    for (uint32_t j = 0; j < ug->n_builds; j++)
+        printf("  build %-24s app=%llu  power %llu  seats %u\n",
+               ug->builds[j].version, (unsigned long long)ug->builds[j].app,
+               (unsigned long long)ug->builds[j].power,
+               (unsigned)ug->builds[j].seats);
+    printf("  unknown (no connected peer)             power %llu  seats %u\n",
+           (unsigned long long)ug->unknown_power, (unsigned)ug->unknown_seats);
+    for (uint32_t i = 0; i < ug->n_seats; i++) {
+        const nodus_gauge_seat_t *s = &ug->seats[i];
+        char fp16[17];
+        for (int k = 0; k < 8; k++) snprintf(fp16 + 2 * k, 3, "%02x",
+                                             s->fingerprint[k]);
+        printf("  seat %u fp=%s... power %llu  %s", (unsigned)i, fp16,
+               (unsigned long long)s->power,
+               s->state == NODUS_GAUGE_SEAT_SELF ? "self " :
+               s->state == NODUS_GAUGE_SEAT_PEER ? "peer " : "unknown");
+        if (s->state != NODUS_GAUGE_SEAT_UNKNOWN)
+            printf("%s app=%llu", s->version, (unsigned long long)s->app);
+        printf("\n");
+    }
+    rc = 0;
+done:
+    free(pl);
+    free(ug);
+    nodus_client_close(&client);
+    return rc;
+}
+
+static int cmd_governance(const char *server_ip, uint16_t server_port,
+                          int argc, char **argv, int cmd_start) {
+    const char *sub = cmd_start + 1 < argc ? argv[cmd_start + 1] : NULL;
+    if (sub && strcmp(sub, "propose") == 0)
+        return cmd_gov_propose(argc, argv, cmd_start);
+    if (sub && strcmp(sub, "vote") == 0)
+        return cmd_gov_vote(argc, argv, cmd_start);
+    if (sub && strcmp(sub, "status") == 0)
+        return cmd_gov_status(server_ip, server_port, argc, argv, cmd_start);
+    fprintf(stderr, "Usage: governance propose|vote|status ...\n");
+    return 1;
 }
 
 /* ── Offline operator key loading (shared helper) ──────────────────
@@ -12945,6 +13654,11 @@ static void usage(const char *prog) {
     fprintf(stderr, "                   Smart contracts (`evm` alone: usage; `evm attest` signs an\n");
     fprintf(stderr, "                   ML-DSA-87 attestation, offline with --chain-id)\n");
     fprintf(stderr, "  chain-config propose --param <NAME> --value <N> --effective <BLOCK>\n");
+    fprintf(stderr, "  governance propose (--param <NAME> | --param-id <N>) --value <N> --effective <BLOCK>\n");
+    fprintf(stderr, "  governance vote (--param <NAME> | --param-id <N>) --effective <BLOCK> --option yes|no|abstain|no-with-veto\n");
+    fprintf(stderr, "  governance status [--param <NAME> | --param-id <N>] [--status open|passed|rejected|failed]\n");
+    fprintf(stderr, "                   From rule-set generation 8 the validators' stake-weighted vote\n");
+    fprintf(stderr, "                   (propose / vote run on the node, as its user; status is read-only)\n");
     fprintf(stderr, "  stake [--commission BPS] [--bond RAW = exactly 10M NODUS]   Bond this node identity as validator (S3)\n");
     fprintf(stderr, "                              [--nonce <N>]  (committee operator only)\n");
     fprintf(stderr, "                  NAME: TARGET_ACTIVE_COUNT | GAS_PRICE_RAW_PER_UNIT |\n");
@@ -13275,6 +13989,14 @@ int main(int argc, char **argv) {
         }
         int rc = cmd_chain_config_propose(server_ip, server_port,
                                             argc, argv, optind);
+        nodus_identity_clear(&identity);
+        return rc;
+    }
+
+    /* HF-11 governance: propose / vote through the node's own witness
+     * socket (like chain-config), status over an ordinary -s / -p session. */
+    if (strcmp(command, "governance") == 0) {
+        int rc = cmd_governance(server_ip, server_port, argc, argv, optind);
         nodus_identity_clear(&identity);
         return rc;
     }
