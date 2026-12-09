@@ -6025,6 +6025,153 @@ static int t_check_tx_recheck_kind2(void)
     return 0;
 }
 
+/* ── BUGS.md Z-49: CheckTx's pre-signature input-existence check ───────
+ * (Kurultay 58, docs/plans/decisions/2026-12-08-kurultay-58-z49-
+ * precheck-summary.md).
+ *
+ * WHAT IT PROVES: through the application's own CheckTx on the NATIVE
+ * CORE runtime, a SPEND naming a committed-absent input is answered with
+ * the dedicated input-absent code (101 - a value the CheckTx code space
+ * and nodus_v2_tx_code_t both leave unused) on a NEW entry and on its
+ * RECHECK, with ZERO signature-hook calls and nothing entered into the
+ * verified-auth cache (`acache_n` stays 0); a SPEND of a committed row
+ * reaches the signature hook (one call) and is NOT answered 101.
+ *
+ * THE RUNTIME: the builtin table verbatim (native CORE read_plan / exec /
+ * adapter) with only `auth` replaced by a counting stand-in that accepts
+ * auth byte 0xAA (a labelled fixture, not a signature check).
+ *
+ * HOW IT CAN FALSELY PASS: 101 is mirrored here as a literal because the
+ * constant is private to nodus_witness_cmt_app.c - if the application
+ * renumbers it the case fails loudly (the literal is the contract); the
+ * zero hook count would also hold for a dead hook, which the existing-row
+ * control (count 1) rules out. Leaves nothing behind (its own tmp dir).
+ * Compile flags: none. */
+#define Z49C_CODE_INPUT_ABSENT ((uint32_t)101)
+
+static int                    g_z49c_calls = 0;
+static nodus_domain_runtime_t g_z49c_table[2];
+
+static int z49c_auth(const nodus_domain_runtime_t *rt,
+                     const dna_env_view_t *env, uint16_t leg,
+                     const nodus_rt_exec_ctx_t *ctx,
+                     nodus_rt_auth_verdict_t *out)
+{
+    (void)rt; (void)ctx;
+    g_z49c_calls++;
+    memset(out, 0, sizeof(*out));
+    if (leg >= env->leg_count || env->leg[leg].auth_len == 0) {
+        return -1;
+    }
+    if (qgp_sha3_512(env->buf + env->auth_off[leg],
+                     env->leg[leg].auth_len, out->signer_fp[0]) != 0) {
+        return -2;
+    }
+    out->n_signers = 1;
+    return 0;
+}
+
+/** A native SPEND (one input = 63 zero bytes then `tag`, one 1000-unit
+ *  output), one auth byte 0xAA, expiry CKT_EXPIRY, fee 0. @return 0 / -1. */
+static int z49c_spend_env(v2x_env_t *e, uint8_t tag)
+{
+    static const uint8_t auth[1] = { 0xAA };
+    uint8_t              call[298];
+    dna_env_leg_in_t     in;
+    dna_env_in_t         env;
+
+    memset(call, 0, sizeof(call));
+    call[0]  = 1;
+    call[64] = tag;
+    call[65] = 1;
+    memset(call + 66, 'a', 128);
+    v2x_put64(call + 66 + 128, 1000);
+    memset(call + 66 + 200, tag, 32);
+    memset(&in, 0, sizeof(in));
+    in.hdr.domain_id            = DNA_DOMAIN_CORE;
+    in.hdr.runtime_op           = DNA_CORERULE_SPEND;
+    in.hdr.ruleset_version      = v2x_ruleset_version_for(DNA_DOMAIN_CORE);
+    in.hdr.access_mode          = DNA_ENV_ACCESS_INVOKE;
+    in.hdr.auth_kind            = 1;
+    in.hdr.call_len             = sizeof(call);
+    in.hdr.auth_len             = 1;
+    in.hdr.res_max_effects      = 40;
+    in.hdr.res_max_effect_bytes = 16384;
+    in.call_data                = call;
+    in.auth_data                = auth;
+    memset(&env, 0, sizeof(env));
+    env.expiry_height       = CKT_EXPIRY;
+    env.res_max_total_units = 200000;
+    env.leg_count           = 1;
+    env.legs                = &in;
+    return dna_env_encode(&env, e->bytes, sizeof(e->bytes), &e->len);
+}
+
+static int t_check_tx_z49_input_absent(void)
+{
+    gfx_t                         g;
+    cmt_genesis_doc_t             doc;
+    cmt_genesis_validator_t       gvals[DNAC_COMMITTEE_SIZE];
+    nodus_cmt_app_ledger_t       *app;
+    const nodus_domain_runtime_t *bt;
+    size_t                        nbt = 0;
+    v2x_env_t                    *e;
+    uint32_t                      code = 0;
+
+    CHECK(gfx_open(&g, "z49") == 0, "version-3 fixture");
+    bt = nodus_runtime_builtin_table(&nbt);
+    CHECK(bt && nbt == 2, "the builtin table");
+    memcpy(g_z49c_table, bt, sizeof(g_z49c_table));
+    g_z49c_table[0].auth = z49c_auth;
+    g_z49c_table[1].auth = z49c_auth;
+    g.w->v2_runtime_table   = g_z49c_table;
+    g.w->v2_runtime_table_n = 2;
+    app = calloc(1, sizeof(*app));
+    e   = calloc(2, sizeof(*e));
+    CHECK(app && e, "alloc");
+    CHECK(gfx_doc(&g, &doc, gvals) == 0, "the completed genesis document");
+    CHECK(nodus_cmt_app_ledger_init(app, g.w, &doc) == CMT_OK, "bind");
+    /* a committed row a native read accepts (128-character owner), amount
+     * 0 so no conservation gate moves */
+    {
+        char sql[400];
+
+        snprintf(sql, sizeof(sql),
+                 "INSERT INTO utxo_set (nullifier, owner, amount, token_id, "
+                 "tx_hash, output_index, block_height, created_at, "
+                 "unlock_block, domain_id) VALUES (CAST(zeroblob(63) || "
+                 "x'21' AS BLOB), hex(zeroblob(64)), 0, zeroblob(64), "
+                 "zeroblob(64), 0, 1, 0, 0, %u)", (unsigned)DNA_DOMAIN_CORE);
+        CHECK(sqlite3_exec(g.w->db, sql, NULL, NULL, NULL) == SQLITE_OK,
+              "the committed row");
+    }
+    CHECK(z49c_spend_env(&e[0], 0x11) == 0 && z49c_spend_env(&e[1], 0x21)
+              == 0, "a spend of an absent input, a spend of the row");
+
+    g_z49c_calls = 0;
+    CHECK(ckt_check(app, e[0].bytes, e[0].len, CMT_MEM_CHECK_TX_TYPE_NEW,
+                    &code) == 0 && code == Z49C_CODE_INPUT_ABSENT,
+          "a NEW entry naming an absent input gets the input-absent code");
+    CHECK(g_z49c_calls == 0, "and no signature hook ran");
+    CHECK(app->acache_n == 0, "and nothing entered the verified-auth cache");
+    CHECK(ckt_check(app, e[0].bytes, e[0].len, CMT_MEM_CHECK_TX_TYPE_RECHECK,
+                    &code) == 0 && code == Z49C_CODE_INPUT_ABSENT &&
+          g_z49c_calls == 0 && app->acache_n == 0,
+          "its RECHECK is answered the same way, still without a hook call");
+
+    CHECK(ckt_check(app, e[1].bytes, e[1].len, CMT_MEM_CHECK_TX_TYPE_NEW,
+                    &code) == 0 && code != Z49C_CODE_INPUT_ABSENT &&
+          g_z49c_calls == 1,
+          "a spend of a committed row reaches the signature hook once and "
+          "is not the input-absent refusal");
+
+    free(e);
+    nodus_cmt_app_ledger_release(app);
+    free(app);
+    gfx_close(&g);
+    return 0;
+}
+
 /* ── general multisig (decision 2026-09-29-general-multisig.md, design
  * F1.3): the CheckTx recheck cache covers auth_kind 3 ─────────────────
  * The scripted CORE auth stub (v2x_auth) never fills multisig facts, and
@@ -10589,6 +10736,7 @@ int main(int argc, char **argv)
         { "check_tx_claim_variants",    t_check_tx_claim_variants },
         { "check_tx_recheck_light",     t_check_tx_recheck_light },
         { "check_tx_recheck_kind2",     t_check_tx_recheck_kind2 },
+        { "check_tx_z49_input_absent",  t_check_tx_z49_input_absent },
         { "check_tx_recheck_kind3",     t_check_tx_recheck_kind3 },
         { "prepare_cc_refused_packs_rest", t_prepare_cc_refused_packs_rest },
         { "prepare_refill_after_drop",  t_prepare_refill_after_drop },

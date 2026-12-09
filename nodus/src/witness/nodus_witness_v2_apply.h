@@ -1381,6 +1381,16 @@ typedef struct {
     uint8_t  leg_digest[DNA_ENV_MAX_LEGS][64];
     nodus_rt_auth_verdict_t verdict[DNA_ENV_MAX_LEGS];
     uint8_t  verdict_reused[DNA_ENV_MAX_LEGS]; /* 1 = taken from `reuse` */
+    /* BUGS.md Z-49 (Kurultay 58): 1 = the pre-signature input-existence
+     * check refused the item - an input of its native CORE leg is absent
+     * from committed state (nodus_witness_v2_env_dry_run_ex, between the
+     * reserve and the authorization stage). A CheckTx-only class: it is
+     * NOT a nodus_v2_tx_code_t member (item codes are results-hashed), so
+     * `code` stays NODUS_V2_TX_OK on this refusal (rc -1) - the apply lane
+     * records ERR_EXEC or ERR_AUTH for the same item, depending on its
+     * signature, and this dry run does not verify it. Read it only on rc
+     * -1; every other return leaves it 0. */
+    uint8_t  input_absent;
     nodus_v2_dry_run_row_t *rows;              /* heap, `n_rows` rows     */
     size_t   n_rows;
 } nodus_v2_env_dry_run_t;
