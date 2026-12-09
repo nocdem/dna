@@ -61,11 +61,23 @@
 #        so ABSENCE of a same-height pair is reported, and is a FAIL only
 #        with STAGEF_P2P_FLOOD_REQUIRE_RECONNECT=1 (the unit case
 #        z39_reconnect in test_cmt_memr pins the property without timing);
-#     C3 the victim signed EVERY height committed during the run: its
-#        v2_attendance.signed_count rose by exactly the number of committed
-#        heights (unless an epoch boundary reset the counter inside the
-#        window — then reported, not asserted); the run must span at least
-#        two new heights or it proves nothing and FAILS;
+#     C3 the victim signed EVERY height whose consensus began after the
+#        flooding peer started: T0 is the tip read right AFTER the flooder
+#        is launched, so block T0+1 commits after the launch and height
+#        T0+2 is the first height that runs entirely under the flood. For
+#        every height h in T0+2 .. T1-1 (T1 = the tip at the end; the
+#        commit FOR h is stored as block-store key "C:h" when block h+1 is
+#        saved — nodus_witness_cmt_store.c key_block_commit), the reference
+#        node's stored commit must carry the victim's CommitSig with
+#        block_id_flag COMMIT (protobuf bytes 08 02 12 20 <32-byte voter
+#        id>); NIL (08 03) or absent FAILS and is named. The window must
+#        hold at least two such heights or it proves nothing and FAILS.
+#        (The v2_attendance counter is NOT used: it credits height h only
+#        with block h+1, so a counter read at tip T0 attributes height T0's
+#        votes — cast BEFORE the flood — to the window. The first harness
+#        run, 2026-12-09, failed that way: node2's NIL precommit at height
+#        17, cast while it caught up after test_cmt_dead_proposer.sh's
+#        SIGSTOP and before the flooder started at tip 17, was counted.)
 #     C4 7/7 state_root agreement at the end (stagef_cmt_diff_at_floor).
 #   A second, short run in mode spend-absent (the NEGATIVE CONTROL: input
 #   absent, code 101, NOT a counted class) must end WITHOUT the victim
@@ -160,10 +172,10 @@
 #     passes VACUOUSLY if the envelope is refused earlier than input-absent
 #     (a generation the tool's compiled table does not share with the
 #     chain is refused at preflight — also uncounted); it proves "no
-#     disconnect", not "refused as 101". (5) C3's equality assumes every
-#     committed height in the window carries the victim's signature in
-#     v2_attendance; a victim that was not a signer of the epoch (no row)
-#     reads 0 and FAILS C3 rather than passing. (6) Honest gossip under the
+#     disconnect", not "refused as 101". (5) C3 reads the commit bytes by
+#     a hex search: a build that changed the CommitSig encoding or the
+#     "C:h" key finds no COMMIT entry and FAILS C3, never passes; a victim
+#     that is not in the committee has no entry and FAILS. (6) Honest gossip under the
 #     flood is parts A and B themselves; they prove delivery, not latency.
 #
 # ════════════════════════════════════════════════════════════════════
@@ -222,10 +234,8 @@ victim_log=$(stagef_node_log "$FVICTIM")
 [ -f "$victim_log" ] || die "node$FVICTIM's log $victim_log does not exist"
 voter=$(stagef_voter_id "$(stagef_node_dir "$FVICTIM")/identity/nodus.pk")
 [ "${#voter}" = 64 ] || die "could not derive node$FVICTIM's voter id"
-att_sql="SELECT COALESCE((SELECT signed_count FROM v2_attendance WHERE voter_id = X'$voter'),0);"
+voter_uc=$(printf '%s' "$voter" | tr 'a-f' 'A-F')
 stops_before=$(grep -c 'over its refusal budget' "$victim_log" || true)
-tip_c0=$(stagef_cmt_tip "$ref_db")
-signed_c0=$(sqlite3 "$ref_db" "$att_sql")
 rm -rf "$BASE_DIR/cmtflood_p2p_data"
 p2p_out="$BASE_DIR/cmtflood_p2p.out"
 "$P2P_BIN" --target "$victim_id@127.0.0.1:$(stagef_witness_port "$FVICTIM")" \
@@ -233,7 +243,9 @@ p2p_out="$BASE_DIR/cmtflood_p2p.out"
     --data-dir "$BASE_DIR/cmtflood_p2p_data" > "$p2p_out" 2>&1 &
 P2P_PID=$!
 trap 'kill "$P2P_PID" 2>/dev/null || true' EXIT
-echo "[ok] 4004 flooding peer started against node$FVICTIM ($FSECS s, pid $P2P_PID)"
+# C3's T0: read AFTER the launch, so height T0+2 runs entirely under the flood
+tip_c0=$(stagef_cmt_tip "$ref_db")
+echo "[ok] 4004 flooding peer started against node$FVICTIM ($FSECS s, pid $P2P_PID) at tip $tip_c0"
 
 # ── Part A: submit to node 3 only, and everyone commits it ──────────
 before_a=$(stagef_cmt_tip "$ref_db")
@@ -408,20 +420,22 @@ else
     echo "[note] C2 NOT OBSERVED this run: no height shows two stops (the redial landed in a new height); the unit case z39_reconnect pins the property"
 fi
 
-# C3 — the victim signed every height committed during the run
+# C3 — the victim signed (COMMIT) every height that ran entirely under the flood
 tip_c1=$(stagef_cmt_tip "$ref_db")
-signed_c1=$(sqlite3 "$ref_db" "$att_sql")
-new_heights=$(( tip_c1 - tip_c0 ))
-[ "$new_heights" -ge 2 ] \
-    || die "C3: only $new_heights new height(s) committed during the run (tip $tip_c0 -> $tip_c1) — too few to say anything about signing; raise STAGEF_P2P_FLOOD_SECONDS"
-if [ "$signed_c1" -lt "$signed_c0" ]; then
-    echo "[note] C3 not asserted: node$FVICTIM's signed_count was RESET inside the window (epoch boundary, $signed_c0 -> $signed_c1)"
-else
-    signed_delta=$(( signed_c1 - signed_c0 ))
-    [ "$signed_delta" = "$new_heights" ] \
-        || die "C3: node$FVICTIM signed $signed_delta of the $new_heights heights committed during the flood (tip $tip_c0 -> $tip_c1)"
-    echo "[ok] C3: node$FVICTIM signed every one of the $new_heights heights committed during the flood"
-fi
+c3_first=$(( tip_c0 + 2 )); c3_last=$(( tip_c1 - 1 ))
+c3_n=$(( c3_last - c3_first + 1 ))
+[ "$c3_n" -ge 2 ] \
+    || die "C3: only $c3_n height(s) ran entirely under the flood (tip $tip_c0 at launch -> $tip_c1) — too few to say anything about signing; raise STAGEF_P2P_FLOOD_SECONDS"
+for (( h = c3_first; h <= c3_last; h++ )); do
+    chex=$(sqlite3 "$ref_db" "SELECT hex(value) FROM cmt_blockstore WHERE CAST(key AS TEXT) = 'C:$h';")
+    [ -n "$chex" ] || die "C3: the reference node stores no commit for height $h (block-store key C:$h)"
+    case "$chex" in
+        *"08021220$voter_uc"*) ;;
+        *"08031220$voter_uc"*) die "C3: node$FVICTIM precommitted NIL at height $h, inside the flood (tip $tip_c0 at launch -> $tip_c1)" ;;
+        *) die "C3: node$FVICTIM's precommit is ABSENT from the commit for height $h, inside the flood (tip $tip_c0 at launch -> $tip_c1)" ;;
+    esac
+done
+echo "[ok] C3: node$FVICTIM signed (COMMIT) every one of the $c3_n heights $c3_first..$c3_last that ran entirely under the flood"
 
 # the negative control: input-absent items are NOT a counted class
 tip_ctl=$(stagef_cmt_tip "$ref_db")
