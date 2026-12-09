@@ -375,6 +375,21 @@ def main():
                                      else "YES"))
     assert len(set(vals.values())) == 1
 
+    # TEST BUILDS ONLY (orchestrator 2026-12-09): the harness cannot pump
+    # a 17 280-block voting window, so short-epoch test builds (E = 15)
+    # compile DNAC_GOV_WINDOW_BLOCKS = 45 (3 epochs), as D7 already has
+    # per-E literals for test builds. Only the window constant differs;
+    # production (E = 720) keeps 17 280 and the D8 above.
+    tconsts = [45] + consts[1:]
+    tpre, _, td8 = rolegen_preimage(8, 7, s8, c8, spec, owner, tconsts)
+    assert len(tpre) == 304
+    print()
+    print("-- TEST BUILD ONLY: D8 with DNAC_GOV_WINDOW_BLOCKS = 45 "
+          "(short-epoch harness builds, E = 15)")
+    print("  constants %s  preimage %d B" % (tconsts, len(tpre)))
+    print("          D8(test, window 45) = 0x%016x" % td8)
+    assert td8 != vals[720]
+
     print()
     print("-- SENSITIVITY (not an independent result): D8 and SYSTEM hash "
           "under other SYSTEM rule lists")

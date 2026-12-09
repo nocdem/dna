@@ -31,6 +31,10 @@
           D8 = 0x6fa32cecf22bfb70
   D8 depends on E: no
 
+-- TEST BUILD ONLY: D8 with DNAC_GOV_WINDOW_BLOCKS = 45 (short-epoch harness builds, E = 15)
+  constants [45, 1, 3, 1, 3, 2, 3, 241920, 241920, 1]  preimage 304 B
+          D8(test, window 45) = 0x2fdb53b198e76d52
+
 -- SENSITIVITY (not an independent result): D8 and SYSTEM hash under other SYSTEM rule lists
   rules [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13]
           SYSTEM hash = 6b1551e6de8cb40a3aef72c7994f98980b97902f9d7de961e32c1f996d42cabf29f7de241146cc80cde3f15f6a0d2e6be75b0197ba506eaf1d09461d902fb428
