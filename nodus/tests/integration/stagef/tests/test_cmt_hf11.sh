@@ -604,9 +604,12 @@ INIT_H=$(sed -n 's/^initial_height *= *\([0-9][0-9]*\) *$/\1/p' "$CONF")
 [ "$INIT_H" = 0 ] && INIT_H=1
 stagef_cmt_pump_ready "$(db_of 1)" || die "the CLI-SPEND pump is not usable on this bring-up (reason above)"
 [ "$LAGGER" != "$STAGEF_PUMP_SUBMIT_NODE" ] || die "node $LAGGER is the pump's submit node — change STAGEF_PUMP_SUBMIT_NODE"
+# A fresh bring-up already holds the genesis document's height-0 rows (W-C: params 5 and 6 at
+# effective 0, commit 0 — README "Final pre-testnet wipe W-C"); "fresh" means no row COMMITTED on
+# this chain (commit_block > 0) for a parameter this scenario votes or proposes.
 for p in "$PARAM_HF2" "$PARAM_HF3" "$PARAM_GEN2" "$PARAM_EVM" "$PARAM_HF6" "$PARAM_HF7" "$PARAM_TRIE" "$PARAM_SLASH" "$PARAM_GOV" "$PARAM_GAS" "$PARAM_TEST28"; do
-    [ "$(sqlite3 "$ref_db0" "SELECT COUNT(*) FROM chain_config_history WHERE param_id = $p;" 2>/dev/null || echo ERR)" = 0 ] \
-        || die "node1 already holds a param-$p row — this scenario needs a fresh bring-up"
+    [ "$(sqlite3 "$ref_db0" "SELECT COUNT(*) FROM chain_config_history WHERE param_id = $p AND commit_block > 0;" 2>/dev/null || echo ERR)" = 0 ] \
+        || die "node1 already holds a committed param-$p row — this scenario needs a fresh bring-up"
 done
 if [ "$MIXED" = 1 ]; then
     for n in $(seq 1 "$N"); do node_runs_srv "$n" "$SRV_G7" || die "node$n is not running STAGEF_NODUS_BIN_G7 ($(readlink -f "$SRV_G7")) — bring the cluster up with it (header)"; done
