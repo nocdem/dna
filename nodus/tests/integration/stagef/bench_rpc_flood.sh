@@ -253,6 +253,13 @@ if [ "$MODE" = spend-badauth ]; then
 fi
 
 VICTIM_PORT=$(stagef_tcp_port "$VICTIM")
+# The 4001 client needs the victim's fingerprint and the cluster chain id
+# (nodus_client_init refuses without them), the same values the nodus-cli
+# wrapper tools/stagef_nodus_cli.sh passes as --pin / --chain-id.
+VICTIM_PIN=$(cat "$(stagef_node_dir "$VICTIM")/identity/nodus.fp" 2>/dev/null || true)
+CHAIN_ID=$(cat "$BASE_DIR/v2_chain_id" 2>/dev/null || true)
+[ "${#VICTIM_PIN}" = 128 ] || die "could not read node $VICTIM identity/nodus.fp (128 hex)"
+[ "${#CHAIN_ID}" = 64 ] || die "could not read $BASE_DIR/v2_chain_id (64 hex)"
 FLOOD_DIR="$BASE_DIR/rpcflood"
 mkdir -p "$FLOOD_DIR"
 rm -f "$FLOOD_DIR"/*.csv "$FLOOD_DIR"/flood_*.txt "$FLOOD_DIR/summary.txt"
@@ -367,6 +374,7 @@ run_phase() {
             extra+=(--pipeline "$PIPELINE" --rate "$RATE")
         fi
         "$BIN" --host 127.0.0.1 --port "$VICTIM_PORT" --mode "$MODE" \
+               --pin "$VICTIM_PIN" --chain-id "$CHAIN_ID" \
                --sessions "$SESSIONS" --threads "$THREADS" \
                --seconds "$flood_secs" --stats-file "$flood_stats" \
                "${extra[@]}" > "$flood_log" 2>&1 &

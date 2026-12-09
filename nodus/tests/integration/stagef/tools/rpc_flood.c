@@ -530,7 +530,23 @@ static void usage(void) {
       "                        [--rate R (pipeline frames/s per session,\n"
       "                           default 2000)]\n"
       "                        [--stats-file PATH]\n"
+      "                        --pin HEX128 (the target node's 64-byte fingerprint,\n"
+      "                           its identity/nodus.fp; required by the 4001 client)\n"
+      "                        --chain-id HEX64 (the cluster's 32-byte chain id,\n"
+      "                           $BASE_DIR/v2_chain_id; required by the 4001 client)\n"
       "  TEST-ONLY localhost load. Asserts no threshold; it MEASURES.\n");
+}
+
+/* Exactly 2*n hex characters -> n bytes; -1 on any other input. */
+static int parse_hex_n(const char *hex, uint8_t *out, size_t n) {
+    if (!hex || strlen(hex) != 2 * n) return -1;
+    for (size_t k = 0; k < n; k++) {
+        if (!isxdigit((unsigned char)hex[2 * k]) || !isxdigit((unsigned char)hex[2 * k + 1]))
+            return -1;
+        char pair[3] = { hex[2 * k], hex[2 * k + 1], '\0' };
+        out[k] = (uint8_t)strtoul(pair, NULL, 16);
+    }
+    return 0;
 }
 
 static int parse_u64(const char *s, uint64_t *out) {
@@ -548,6 +564,12 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     const char *host = "127.0.0.1";
     const char *mode_s = NULL, *owner_hex = NULL, *stats_path = NULL, *coin_hex = NULL;
+    const char *pin_hex = NULL, *chain_hex = NULL;
+    /* The 4001 client refuses to start without a trusted node list and a
+     * chain id (nodus_client_init, nodus/src/client/nodus_client.c). The
+     * array must outlive every client: it is not copied. */
+    nodus_key_t pin_fp;
+    uint8_t     pin_chain[32];
     uint8_t coin_nul[64] = { 0 };   /* set only by spend-badauth's --coin */
     uint64_t port = 0, sessions = 19, threads = 32, seconds = 20, height = 0;
     uint64_t pipeline = 0, rate = 2000;
@@ -564,6 +586,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--height")   && i + 1 < argc) { if (parse_u64(argv[++i], &height))   { usage(); return 1; } have_height = 1; }
         else if (!strcmp(a, "--owner")    && i + 1 < argc) owner_hex = argv[++i];
         else if (!strcmp(a, "--coin")     && i + 1 < argc) coin_hex = argv[++i];
+        else if (!strcmp(a, "--pin")      && i + 1 < argc) pin_hex = argv[++i];
+        else if (!strcmp(a, "--chain-id") && i + 1 < argc) chain_hex = argv[++i];
         else if (!strcmp(a, "--pipeline") && i + 1 < argc) { if (parse_u64(argv[++i], &pipeline)) { usage(); return 1; } }
         else if (!strcmp(a, "--rate")     && i + 1 < argc) { if (parse_u64(argv[++i], &rate))     { usage(); return 1; } }
         else if (!strcmp(a, "--stats-file") && i + 1 < argc) stats_path = argv[++i];
@@ -583,6 +607,14 @@ int main(int argc, char **argv) {
     if (seconds < 1) { fprintf(stderr, "--seconds must be >= 1\n"); return 1; }
     if (mode == MODE_BALANCE && (!owner_hex || strlen(owner_hex) != 128)) {
         fprintf(stderr, "balance mode needs --owner <128 lowercase hex>\n");
+        return 1;
+    }
+    if (parse_hex_n(pin_hex, pin_fp.bytes, sizeof(pin_fp.bytes)) != 0) {
+        fprintf(stderr, "--pin <128 hex> is required (the target node's identity/nodus.fp)\n");
+        return 1;
+    }
+    if (parse_hex_n(chain_hex, pin_chain, sizeof(pin_chain)) != 0) {
+        fprintf(stderr, "--chain-id <64 hex> is required (the cluster's v2_chain_id)\n");
         return 1;
     }
     if (mode == MODE_SPEND_BADAUTH) {
@@ -655,6 +687,10 @@ int main(int argc, char **argv) {
         cfg.servers[0].port = (uint16_t)port;
         cfg.server_count    = 1;
         cfg.auto_reconnect  = false;
+        cfg.pinned_server_fps      = &pin_fp;
+        cfg.pinned_server_fp_count = 1;
+        memcpy(cfg.chain_id, pin_chain, sizeof(cfg.chain_id));
+        cfg.has_chain_id           = true;
         const nodus_identity_t *id = &ids[s / 4];   /* <= 4 sessions / id */
         if (nodus_client_init(&clients[s], &cfg, id) != 0) {
             fprintf(stderr, "session %" PRIu64 ": client_init failed\n", s);
