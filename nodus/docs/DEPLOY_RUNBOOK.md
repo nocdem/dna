@@ -1533,7 +1533,9 @@ is the tally block. `B` = 241 920 blocks (`DNAC_GOV_MAX_AHEAD_BLOCKS`, about 14 
    single use against the rows written earlier in the same phase, the key free) and, if it still holds, its
    `chain_config_history` row is written with `commit_block = T` — identical on every node; otherwise the proposal's status is
    FAILED (`governance status` shows `passed` / `rejected` / `failed`) and history is untouched. A proposal that does not pass
-   costs nothing beyond its row.
+   costs nothing beyond its row — but that row STAYS: proposal rows are never deleted and the key `(param, effective)` is
+   created with a "must be absent" precondition, so a REJECTED or FAILED proposal keeps its key for good. A re-proposal of
+   the same change must therefore use ANOTHER effective height (the CLI refuses a taken key, `governance propose`).
 5. **Effect.** Exactly as for the committee-approved path: from `<H>` the rule is in force; a fork's edge runs at the end of
    `<H> − 1`. The edge's own checks (registry generation, schema) stay the remaining guard: a passed proposal for a later
    fork's id that reaches its edge with the registry on another generation than that fork's base meets the edge's
@@ -1551,9 +1553,12 @@ is the tally block. `B` = 241 920 blocks (`DNAC_GOV_MAX_AHEAD_BLOCKS`, about 14 
    blocks after A(HF-11), only for ids ≤ 27 (the ids the generation defines — a later fork's id can come only through
    `governance propose`) and with the bound `B` applied; after that the chain refuses it and the 0x71 responder stops signing.
    `chain-config propose` run against a generation-8 node prints that the vote path is `governance propose`.
-8. **What this section does not cover.** The full cycle (17 280 blocks per window) is longer than any harness run at the
-   blocks-per-second a localhost fleet makes without a pump; `test_cmt_hf11.sh` gates it behind an explicit opt-in. An
-   id-28 harness binary (`nodus-server-id28`, TEST-ONLY) stands in for "a binary that knows the next fork's id".
+8. **What this section does not cover.** A production window is 17 280 blocks; no production build carries another (a
+   production-epoch build refuses to compile with one). The harness runs the full cycle in a short-epoch TEST build that
+   adds `-DDNAC_GOV_WINDOW_BLOCKS=45` (its own D8 literal, derived by the independent oracle): `test_cmt_hf11.sh`, written,
+   not yet run. The production window itself is exercised only by the unit tests and, at E = 15, behind
+   `STAGEF_HF11_FULL_WINDOW=1` (at least 19.2 h, computed). An id-28 harness binary (`nodus-server-id28`, TEST-ONLY)
+   stands in for "a binary that knows the next fork's id".
 
 ## 2.1 View-authority cutover — DOES NOT APPLY to a version-3 (cometbft) chain
 

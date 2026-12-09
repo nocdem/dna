@@ -12,30 +12,39 @@
 #   Written, NOT RUN: no part of this script has been executed by its author
 #   (BUILDER: compile and `bash -n` only). Every expectation is an expectation.
 #
-#   THE VOTING WINDOW IS 17 280 BLOCKS AND CANNOT BE SHORTENED HERE.
-#   DNAC_GOV_WINDOW_BLOCKS is a plain constant in dnac/include/dnac/dnac.h
-#   (`_Static_assert`ed and hashed into D8, the generation-8 vote literal);
-#   there is no build flag, environment variable or harness knob that changes
-#   it, and a test-only override would be a consensus-header change this
-#   package may not make (REPORTED, not done). The proposal -> tally -> effect
-#   cycle therefore needs T = P + 17 280 blocks from the block P that carries
-#   the first proposal. At the harness block pace under load (timeout_commit
-#   4 000 ms, stagef_env.sh STAGEF_CMT_TIMEOUT_COMMIT_MS) one block per 4 s is
-#   the best case, so one window is at LEAST 17 280 x 4 s = 69 120 s = 19.2 h
-#   of continuous pumping — and the one measured pace on record is slower:
-#   the README row of test_cmt_hf10.sh records about 3 780 blocks in
-#   6 h 24 min (about 6.1 s per pumped block, a different run, a different
-#   script), which would make one window about 29 h. The idle production of an unpumped chain is one
-#   block per 60 s (STAGEF_CMT_EMPTY_INTERVAL_MS), i.e. 12 days. These are
-#   COMPUTED, not measured — no run has been taken. Because of this the
-#   scenario has three parts:
-#     EDGE   (default, minutes: ~ 450 blocks at E=15)   steps 0-4 below.
-#     MIXED  (STAGEF_HF11_MIXED=1, a SEPARATE bring-up, same length as EDGE)
-#     CYCLE  (STAGEF_HF11_FULL_WINDOW=1, a SEPARATE bring-up, >= 19.2 h)
-#   Without STAGEF_HF11_FULL_WINDOW=1 the cycle clauses are printed as
-#   MISSING COVERAGE and the scenario ends rc 99 (SKIP) even when every other
-#   step passed: plan section 2.6 names them, so without them the plan's
-#   harness bullet has not passed. A skip is reported, never a pass.
+#   THE VOTING WINDOW. DNAC_GOV_WINDOW_BLOCKS is 17 280 in a production build
+#   (dnac/include/dnac/dnac.h; hashed into D8, the generation-8 vote literal)
+#   and a production-epoch build (E = 720) cannot carry another value (#error).
+#   A short-epoch TEST build may override it: the harness build line is the
+#   four short-epoch flags below PLUS -DDNAC_GOV_WINDOW_BLOCKS=45, whose own D8
+#   literal (0x2fdb53b198e76d52) the independent oracle derived. The window is
+#   then 45 blocks and crosses three epoch boundaries at E = 15. This script
+#   reads the window from the CLI's own usage text and refuses a pairing the
+#   header of dnac.h forbids.
+#   Run time of CYCLE at window 45, E = 15 — an ESTIMATE from block counts, not
+#   measured (no run has been taken): about 450 blocks to reach the generation-8
+#   edge (test_cmt_hf10.sh's ~500 for generation 7, plus one vote), then
+#   ~50 (proposals + votes landing) + 45 (the window) + ~40 (the effective-
+#   height margin) + ~50 (the id-28 stop, restart and catch-up) = ~185 more:
+#   about 650 blocks. At 4 s per pumped block (timeout_commit 4 000 ms,
+#   stagef_env.sh) that is ~0.7 h; at the ~6.1 s per pumped block the README row
+#   of test_cmt_hf10.sh records (3 780 blocks in 6 h 24 min) about 1.1 h. The
+#   idle production of an unpumped chain is one block per 60 s
+#   (STAGEF_CMT_EMPTY_INTERVAL_MS) — the script pumps.
+#   With the production window (17 280) at E = 15 one window alone is at LEAST
+#   17 280 x 4 s = 19.2 h (about 29 h at 6.1 s): that run exists only behind
+#   STAGEF_HF11_FULL_WINDOW=1.
+#   The scenario has three parts:
+#     CYCLE  the DEFAULT at E = 15 with the window-45 build: the edge and the
+#            whole cycle (steps 0-5 below). Needs the id-28 binary and a
+#            bring-up on it (BINARIES).
+#     EDGE   at E = 720 (production constants) or STAGEF_HF11_EDGE_ONLY=1: the
+#            generation-8 edge only, on the ordinary build.
+#     MIXED  STAGEF_HF11_MIXED=1, a SEPARATE bring-up.
+#   Without the CYCLE part its clauses are printed as MISSING COVERAGE and the
+#   scenario ends rc 99 (SKIP) even when every other step passed: plan section
+#   2.6 names them, so without them the plan's harness bullet has not passed.
+#   A skip is reported, never a pass.
 #
 # BINARIES — exactly how the harness gets each
 #   NEW  = STAGEF_NODUS_BIN / STAGEF_NODUSCLI_BIN: the HF-11 build (this tree).
@@ -70,8 +79,10 @@
 #   The nodus-cli of the NEW tree is used in every part.
 #
 # FLAGS vs ENVIRONMENT
-#   compile flags : EDGE and MIXED, short run: -DDNAC_EPOCH_LENGTH=15
-#                   -DDNAC_BLOCKS_PER_YEAR=20
+#   compile flags : CYCLE / EDGE / MIXED, short run: -DDNAC_EPOCH_LENGTH=15
+#                   -DDNAC_BLOCKS_PER_YEAR=20 -DDNAC_GOV_WINDOW_BLOCKS=45 (the
+#                   TEST window, with its own D8 literal in dnac.h — CYCLE's
+#                   default; without it the production window 17 280 applies)
 #                   -DDNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS=15
 #                   -DDNAC_CHAIN_CONFIG_GRACE_ERGONOMIC_BLOCKS=15 (README
 #                   "Quick start"), on nodus-server AND nodus-cli of ONE build.
@@ -85,7 +96,9 @@
 #                   STAGEF_CC_GRACE_SAFETY STAGEF_CC_GRACE_ERGONOMIC
 #                   STAGEF_NODUS_BIN STAGEF_NODUSCLI_BIN (bring-up and here),
 #                   STAGEF_NODUS_BIN_ID28 / STAGEF_NODUS_BIN_G7 (above),
-#                   STAGEF_HF11_MIXED / STAGEF_HF11_FULL_WINDOW (the opt-ins).
+#                   STAGEF_HF11_MIXED (a separate bring-up), STAGEF_HF11_EDGE_ONLY
+#                   (the EDGE part alone at E = 15), STAGEF_HF11_FULL_WINDOW
+#                   (CYCLE at the production window 17 280, E = 15 only).
 #
 # WHAT IT PROVES — each item would be false if it failed
 #   0. Capability gate (FAIL): one version banner for the server and the CLI;
@@ -112,7 +125,7 @@
 #      landing block, as recorded for today's path:
 #      docs/plans/decisions/2026-09-26-hard-fork-lagging-node.md); the six
 #      pass the generation-8 edge, identical full roots at A-1, A, A+1 on 6/6.
-#   3. CYCLE (opt-in, >= 19.2 h): after A, node LAGGER restarted on the
+#   3. CYCLE (the default at E=15, window 45): after A, node LAGGER restarted on the
 #      ordinary build; node 1 proposes param 5 (GAS_PRICE_RAW_PER_UNIT, settings
 #      class) and node 2 proposes param 28 (the test id, chain-rule class, the
 #      id-agnostic rule: effective not 0 / boundary / boundary + 1) in
@@ -157,7 +170,7 @@
 #   - The id-28 build differs from the ordinary build only in CC_PARAM_MAX_ID
 #     (nodus_witness_chain_config.c); a defect in a path that id does not touch
 #     is invisible to the comparison.
-#   - With STAGEF_HF11_FULL_WINDOW unset the CYCLE clauses did not run: rc 99.
+#   - When the CYCLE part did not run (E = 720, STAGEF_HF11_EDGE_ONLY, or the production window without STAGEF_HF11_FULL_WINDOW) its clauses did not run: rc 99.
 #   - nodus-cli's pre-checks refuse a doomed proposal before it is sent; this
 #     scenario therefore cannot show the chain's OWN verdict on those (the
 #     unit tests test_gov_vote.c do).
@@ -181,7 +194,9 @@ CLI="$STAGEF_NODUSCLI_BIN"
 SRV_ID28="${STAGEF_NODUS_BIN_ID28:-}"
 SRV_G7="${STAGEF_NODUS_BIN_G7:-}"
 MIXED="${STAGEF_HF11_MIXED:-0}"
-CYCLE="${STAGEF_HF11_FULL_WINDOW:-0}"
+EDGE_ONLY="${STAGEF_HF11_EDGE_ONLY:-0}"
+FULL_WINDOW="${STAGEF_HF11_FULL_WINDOW:-0}"
+CYCLE=0                    # decided below, once the build's voting window is known
 PARAM_HF2=7; PARAM_HF3=8; PARAM_GEN2=9; PARAM_EVM=14; PARAM_HF6=18
 PARAM_HF7=22; PARAM_TRIE=24; PARAM_SLASH=26; PARAM_GOV=27
 PARAM_GAS=5                # settings class
@@ -189,7 +204,7 @@ PARAM_TEST28=28            # the test-only id (chain-rule class by default)
 GEN_2=2; GEN_EVM=3; GEN_4=4; GEN_5=5; GEN_6=6; GEN_7=7; GEN_8=8
 GRACE_MARGIN=5; WINDOW_MARGIN=5; CC_GUARD_GAP=4; PUMP_STOP_GAP=7
 A_MARGIN=20; A_ROOM=8
-WINDOW=17280               # DNAC_GOV_WINDOW_BLOCKS (dnac.h; not a knob)
+WINDOW=0                   # DNAC_GOV_WINDOW_BLOCKS of the build: read from the CLI usage below
 E_SHORT=15; E_PROD=720; BPY_PROD=6307200
 CONF="$BASE_DIR/v2_genesis.conf"
 LOGD="$BASE_DIR/hf11"
@@ -208,7 +223,10 @@ for pair in "STAGEF_NODUS_BIN=$SRV" "STAGEF_NODUSCLI_BIN=$CLI"; do
         exit 99
     fi
 done
-if [ "$MIXED" = 1 ] && [ "$CYCLE" = 1 ]; then
+# the build's voting window (DNAC_GOV_WINDOW_BLOCKS, dnac.h), as the CLI's own usage text prints it
+WINDOW=$(timeout 60 "$CLI" -s 127.0.0.1 -p 14999 governance propose 2>&1 | sed -n 's/.*The vote lasts \([0-9][0-9]*\) blocks.*/\1/p' | head -1 || true)
+[[ "$WINDOW" =~ ^[0-9]+$ ]] || { echo "[SKIP] the CLI's 'governance propose' usage names no voting window — not an HF-11 build (header)"; exit 99; }
+if [ "$MIXED" = 1 ] && [ "$FULL_WINDOW" = 1 ]; then
     die "STAGEF_HF11_MIXED and STAGEF_HF11_FULL_WINDOW are two SEPARATE bring-ups — set one"
 fi
 if [ "$MIXED" = 1 ]; then
@@ -221,25 +239,41 @@ if [ "$MIXED" = 1 ]; then
         exit 99
     fi
 fi
+case "$E" in ''|*[!0-9]*) echo "[SKIP] STAGEF_EPOCH_LENGTH='$E' is not an integer"; exit 99 ;; esac
+if [ "$E" != "$E_SHORT" ] && [ "$E" != "$E_PROD" ]; then
+    echo "[SKIP] STAGEF_EPOCH_LENGTH=$E — laid out for E=$E_SHORT (short run) or E=$E_PROD (production-constant edge run)"
+    exit 99
+fi
+if [ "$E" = "$E_PROD" ] && [ "$MIXED" = 1 ]; then
+    echo "[SKIP] E=$E_PROD — the mixed-fleet part needs the short-epoch build (grace 15/15, E=15); a skip is not a pass"
+    exit 99
+fi
+# the window / epoch pairing the build must carry (dnac.h: a production-epoch build cannot carry another window;
+# the short-epoch test build carries 45, whose own D8 literal the independent oracle derived)
+if [ "$E" = "$E_PROD" ] && [ "$WINDOW" != 17280 ]; then
+    die "the CLI reports voting window $WINDOW at E=$E — a production-epoch build must carry 17280"
+fi
+if [ "$E" = "$E_SHORT" ] && [ "$WINDOW" != 45 ] && [ "$WINDOW" != 17280 ]; then
+    die "the CLI reports voting window $WINDOW — the short-epoch build carries 45 (-DDNAC_GOV_WINDOW_BLOCKS=45) or the production 17280"
+fi
+# WHICH PART RUNS. CYCLE (the whole proposal -> tally -> effect cycle, the silent seat, the epoch-crossing window, the
+# lagging-binary stop) is the DEFAULT at E=15 with the window-45 build: its length is bounded (header estimate). With the
+# production window at E=15 it runs only on STAGEF_HF11_FULL_WINDOW=1 (>= 19.2 h). At E=720 and with
+# STAGEF_HF11_EDGE_ONLY=1 or STAGEF_HF11_MIXED=1 only the EDGE / MIXED part runs.
+if [ "$MIXED" = 0 ] && [ "$EDGE_ONLY" = 0 ] && [ "$E" = "$E_SHORT" ]; then
+    if [ "$WINDOW" -le 100 ] || [ "$FULL_WINDOW" = 1 ]; then CYCLE=1; fi
+fi
 if [ "$CYCLE" = 1 ]; then
     if [ -z "$SRV_ID28" ] || [ ! -x "$SRV_ID28" ]; then
-        echo "[SKIP] STAGEF_NODUS_BIN_ID28 is unset or not executable ('$SRV_ID28') — the cycle part needs nodus-server-id28:"
-        echo "       make -C <tree>/nodus/build nodus-server-id28   (built in the EVM-only block of nodus/CMakeLists.txt)"
+        echo "[SKIP] STAGEF_NODUS_BIN_ID28 is unset or not executable ('$SRV_ID28') — the cycle part (the default at E=15, window $WINDOW) needs nodus-server-id28:"
+        echo "       make -C <tree>/nodus/build nodus-server-id28   (built in the EVM-only block of nodus/CMakeLists.txt);"
+        echo "       or run the EDGE part alone with STAGEF_HF11_EDGE_ONLY=1 on an ordinary bring-up"
         exit 99
     fi
     if [ "$(readlink -f "$SRV_ID28")" = "$(readlink -f "$SRV")" ]; then
         echo "[SKIP] STAGEF_NODUS_BIN_ID28 and STAGEF_NODUS_BIN are one binary — the lagging-binary stop needs two"
         exit 99
     fi
-fi
-case "$E" in ''|*[!0-9]*) echo "[SKIP] STAGEF_EPOCH_LENGTH='$E' is not an integer"; exit 99 ;; esac
-if [ "$E" != "$E_SHORT" ] && [ "$E" != "$E_PROD" ]; then
-    echo "[SKIP] STAGEF_EPOCH_LENGTH=$E — laid out for E=$E_SHORT (short run) or E=$E_PROD (production-constant edge run)"
-    exit 99
-fi
-if [ "$E" = "$E_PROD" ] && { [ "$MIXED" = 1 ] || [ "$CYCLE" = 1 ]; }; then
-    echo "[SKIP] E=$E_PROD — the mixed-fleet and cycle parts need the short-epoch build (grace 15/15, E=15); a skip is not a pass"
-    exit 99
 fi
 if [ "$E" = "$E_SHORT" ]; then WANT_ERG=15; WANT_BPY=20; else WANT_ERG=720; WANT_BPY="$BPY_PROD"; fi
 if [ "$GRACE_ERG" != "$WANT_ERG" ] || [ "$GRACE_SAF" != 15 ]; then
@@ -582,7 +616,7 @@ else
     for n in $(seq 1 "$N"); do node_runs_srv "$n" "$SRV" || die "node$n is not running STAGEF_NODUS_BIN ($(readlink -f "$SRV")) — bring the cluster up with it"; done
 fi
 stagef_sentinel SETUP_OK
-echo "[info] mode: $([ "$MIXED" = 1 ] && echo MIXED || { [ "$CYCLE" = 1 ] && echo "CYCLE (window $WINDOW blocks; >= $(( WINDOW * 4 / 3600 )) h of pumping at 4 s/block — computed, not measured)" || echo EDGE; }); E=$E"
+echo "[info] mode: $([ "$MIXED" = 1 ] && echo MIXED || { [ "$CYCLE" = 1 ] && echo "CYCLE (voting window $WINDOW blocks; run-time estimate in the header — computed, not measured)" || echo EDGE; }); E=$E"
 
 if [ "$MIXED" = 1 ]; then
     # nodes 1-6 move to the HF-11 binary (their S21 databases migrate to S22 on open); node 7 stays on G7
@@ -692,7 +726,7 @@ if [ "$CYCLE" != 1 ]; then
     stagef_sentinel ASSERT_RUN
     echo ""
     echo "[MISSING COVERAGE] the propose -> vote -> tally -> effect cycle, a seat that stops voting, a window crossing epoch boundaries and the lagging-binary stop at A-1 of the test id were NOT RUN:"
-    echo "       they need STAGEF_HF11_FULL_WINDOW=1 on a separate bring-up (header): one voting window is $WINDOW blocks, >= $(( WINDOW * 4 / 3600 )) h of pumping (computed). The EDGE part passed (7/7 at A=$A)."
+    echo "       they run by default at E=15 with the window-45 build on a bring-up with the id-28 binary (header); here E=$E, voting window $WINDOW blocks, STAGEF_HF11_EDGE_ONLY=$EDGE_ONLY. With the production window one window alone is >= $(( 17280 * 4 / 3600 )) h of pumping (computed; STAGEF_HF11_FULL_WINDOW=1). The EDGE part passed (7/7 at A=$A)."
     echo "       The mixed-fleet part needs STAGEF_HF11_MIXED=1 and its own bring-up. Exiting 99 (skip): the plan's harness bullet has NOT passed."
     exit 99
 fi
@@ -704,7 +738,7 @@ pump_to $(( A + 3 * E )); wait_all $(( A + 3 * E ))
 cc_guard 1
 P_TIP="$CCG_TIP"
 # effective heights: >= T + 1 + grace for a proposal that lands at most ~100 blocks after P_TIP
-EFF5=$(clear_of_boundary $(( P_TIP + 1 + WINDOW + 1 + GRACE_ERG + 200 )))
+EFF5=$(clear_of_boundary $(( P_TIP + 1 + WINDOW + 1 + GRACE_ERG + 40 )))
 EFF28=$(clear_of_boundary $(( EFF5 + 3 * E + 7 )))
 [ "$EFF28" -gt "$EFF5" ] || die "internal: EFF28 $EFF28 not above EFF5 $EFF5"
 gov_cli 1 "$LOGD/gov_propose_5.log" propose --param-id "$PARAM_GAS" --value 7 --effective "$EFF5"
@@ -788,4 +822,4 @@ done
 stagef_sentinel ASSERT_RUN
 stagef_sentinel PASS
 echo ""
-echo "[PASS] HF-11: the generation-8 edge on 7/7; two overlapping proposals passed their window with one seat silent; the ordinary build stopped at A28-1 of an id it does not know and rejoined by restart. E=$E, SAFETY grace $GRACE_SAF — the logic, not the production grace; the window was the real $WINDOW blocks."
+echo "[PASS] HF-11: the generation-8 edge on 7/7; two overlapping proposals passed their window with one seat silent; the ordinary build stopped at A28-1 of an id it does not know and rejoined by restart. E=$E, SAFETY grace $GRACE_SAF — the logic, not the production grace; the voting window was $WINDOW blocks$([ "$WINDOW" = 17280 ] && echo ' (the production window)' || echo ' (the TEST window, its own D8)')."
