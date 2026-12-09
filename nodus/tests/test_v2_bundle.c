@@ -15,6 +15,12 @@
  * (nodus_witness_v2_bundle_persist / _get / _apply) over real committed
  * fixtures — no parallel serializer.
  *
+ * HF-11 Z-07 (test_hf11_z07, below test_v3_bundle): a joiner DERIVES the
+ * six tables and the manifest from the pin-checked document and refuses a
+ * carried section that differs; the contract, what it can falsely pass
+ * and the cases expected to be accepted by the unfixed code are in the
+ * comment block above test_hf11_z07.
+ *
  * HOW IT CAN LIE (R3 W3 delta 7): `nodus_witness_v2_bundle_apply`
  * DELETEs, re-INSERTs and COMMITs the six base tables (six before the
  * root-layout round dropped epoch_state too, five between it and W-A;
@@ -826,6 +832,469 @@ static int test_v3_bundle(void) {
     return 0;
 }
 
+/* ════════════════════════════════════════════════════════════════════
+ * HF-11 package P1 / BUGS.md Z-07 — THE JOINER DERIVES; THE BUNDLE ONLY
+ * TRANSPORTS THE DOCUMENT.
+ *
+ * WHAT IT PROVES. A joiner re-derives the six bundle tables and the
+ * genesis manifest from the pin-checked document with the producer's own
+ * seeder (nodus_witness_v2_gen_seed_from_doc) and refuses a bundle whose
+ * carried tables or manifest differ from what it derived. The test flips
+ * ONE thing at a time in an otherwise honest v5 bundle (document and pin
+ * untouched, so the pin check and the document hash pass):
+ *   1. validator_stats row 0, `value`           (reaches no committed root)
+ *   2. chain_config_history row 0, created_at_unix
+ *   3. supply_tracking row 0, last_tx_hash      (provenance column)
+ *   4. one ADDED delegations row                (table is empty at genesis)
+ *   5. the genesis manifest's last byte
+ * and requires the apply to be REFUSED and no bundle row to be persisted.
+ * Positive: the honest bundle is adopted, EVERY table of the joiner's
+ * database digests equal to the producer's, and the joiner's re-serialized
+ * bundle byte-equals the received one.
+ *
+ * EXPECTED ON THE UNFIXED CODE (the orchestrator's red run; PREDICTION
+ * from reading bundle_apply, not an observation): cases 1-4 are ACCEPTED,
+ * because the unfixed apply plants the carried rows and compares only
+ * chain_id == pin and app_hash == computed root, and those columns reach
+ * no root. Case 5 is probably already refused (the manifest is an input
+ * of genesis_cmt) and is a control that the harness can refuse at all.
+ * The positive case passes on the unfixed code except the per-table
+ * digest, which also passes there for an honest bundle — it is a
+ * regression guard, not a red case.
+ *
+ * FLAGS vs ENVIRONMENT. No compile flag and no STAGEF_* / NODUS_FAULT_*
+ * variable is read; the constants are the build's (DNAC_EPOCH_LENGTH,
+ * DNAC_BLOCKS_PER_YEAR are copied into the fixture document).
+ * WHAT IT LEAVES BEHIND. Each case makes a /tmp/test_v2_bundle_v3_*
+ * directory and removes it with rmrf on the success path; a failed CHECK
+ * returns early and leaves its directory.
+ * HOW IT CAN FALSELY PASS. A refusal for a reason other than the new
+ * equality check (a wrong pin, a malformed frame, a bad document) would
+ * satisfy "REFUSED". Guards: the pin is the producer's real chain id, the
+ * document bytes are untouched, bundle_scan() re-parses every tampered
+ * frame to its exact end, and the same joiner recipe adopts the honest
+ * bundle in the positive case. What a guard cannot show is WHICH check
+ * refused; that is the log line of the equality check. A tamper that
+ * changed nothing would also "pass" only if apply refused the honest
+ * frame, so each tamper asserts the bytes differ.
+ * ══════════════════════════════════════════════════════════════════ */
+
+#define Z07_MAXT 8
+typedef struct {
+    char     name[48];
+    uint32_t nrows;
+    uint16_t ncols;
+    size_t   nrows_off;               /* offset of the u32 row_count     */
+    size_t   data_off, data_end;      /* the row cells                   */
+} z07_tbl_t;
+typedef struct {
+    size_t    man_off, man_len;
+    z07_tbl_t t[Z07_MAXT];
+    unsigned  nt;
+    size_t    doc_off, doc_len;
+} z07_scan_t;
+
+static uint32_t z07_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+
+/* One cell: type u8 ‖ value (INT 8 B; TEXT/BLOB u32 len ‖ bytes; NULL
+ * nothing) — the frame's cell encoding (nodus_witness_v2_bundle.h). */
+static int z07_cell(const uint8_t *b, size_t len, size_t *off, uint8_t *ty,
+                    size_t *voff, size_t *vlen) {
+    if (*off >= len) return -1;
+    uint8_t t = b[(*off)++];
+    if (ty) *ty = t;
+    switch (t) {
+    case 0: *voff = *off; *vlen = 0; return 0;
+    case 1:
+        if (len - *off < 8) return -1;
+        *voff = *off; *vlen = 8; *off += 8; return 0;
+    case 2:
+    case 3: {
+        if (len - *off < 4) return -1;
+        uint32_t l = z07_be32(b + *off);
+        *off += 4;
+        if (l > len - *off) return -1;
+        *voff = *off; *vlen = l; *off += l; return 0;
+    }
+    default: return -1;
+    }
+}
+
+/* Parse a whole v5 frame; 0 only when it is consumed EXACTLY. */
+static int z07_scan(const uint8_t *b, size_t len, z07_scan_t *s) {
+    memset(s, 0, sizeof(*s));
+    size_t off = NODUS_V2_GBUNDLE_MAGIC_LEN;
+    if (len < off + 4) return -1;
+    uint32_t ml = z07_be32(b + off);
+    off += 4;
+    if (ml == 0 || ml > len - off) return -1;
+    s->man_off = off; s->man_len = ml; off += ml;
+    if (len - off < 4) return -1;
+    uint32_t nt = z07_be32(b + off);
+    off += 4;
+    if (nt == 0 || nt > Z07_MAXT) return -1;
+    for (uint32_t i = 0; i < nt; i++) {
+        z07_tbl_t *t = &s->t[i];
+        if (len - off < 2) return -1;
+        size_t nl = ((size_t)b[off] << 8) | b[off + 1];
+        off += 2;
+        if (nl == 0 || nl >= sizeof(t->name) || nl > len - off) return -1;
+        memcpy(t->name, b + off, nl);
+        t->name[nl] = '\0';
+        off += nl;
+        if (len - off < 6) return -1;
+        t->nrows_off = off;
+        t->nrows = z07_be32(b + off);
+        t->ncols = (uint16_t)(((unsigned)b[off + 4] << 8) | b[off + 5]);
+        off += 6;
+        t->data_off = off;
+        for (uint32_t r = 0; r < t->nrows; r++)
+            for (uint16_t c = 0; c < t->ncols; c++) {
+                uint8_t ty; size_t vo, vl;
+                if (z07_cell(b, len, &off, &ty, &vo, &vl) != 0) return -1;
+            }
+        t->data_end = off;
+    }
+    s->nt = nt;
+    if (len - off < 4) return -1;
+    uint32_t dl = z07_be32(b + off);
+    off += 4;
+    if (dl == 0 || dl > len - off) return -1;
+    s->doc_off = off; s->doc_len = dl; off += dl;
+    return off == len ? 0 : -1;
+}
+
+static const z07_tbl_t *z07_find(const z07_scan_t *s, const char *name) {
+    for (unsigned i = 0; i < s->nt; i++)
+        if (strcmp(s->t[i].name, name) == 0) return &s->t[i];
+    return NULL;
+}
+
+/* A copy of the frame with the LAST byte of cell (table,row,col)'s value
+ * flipped (an INTEGER's low byte; a TEXT/BLOB's last byte) — the lengths
+ * and type tags stay untouched, so the frame still parses. */
+static uint8_t *z07_flip_cell(const uint8_t *b, size_t len, const char *table,
+                              uint32_t row, uint16_t col) {
+    z07_scan_t s;
+    if (z07_scan(b, len, &s) != 0) return NULL;
+    const z07_tbl_t *t = z07_find(&s, table);
+    if (!t || row >= t->nrows || col >= t->ncols) return NULL;
+    size_t off = t->data_off;
+    size_t vo = 0, vl = 0;
+    for (uint32_t r = 0; r <= row; r++)
+        for (uint16_t c = 0; c < t->ncols; c++) {
+            uint8_t ty;
+            if (z07_cell(b, len, &off, &ty, &vo, &vl) != 0) return NULL;
+            if (r == row && c == col) {
+                if (vl == 0) return NULL;
+                uint8_t *copy = malloc(len);
+                if (!copy) return NULL;
+                memcpy(copy, b, len);
+                copy[vo + vl - 1] ^= 0x01;
+                return copy;
+            }
+        }
+    return NULL;
+}
+
+/* A copy of the frame with ONE extra `delegations` row (the table is
+ * empty at genesis): 4 BLOB columns (64 B) then 2 INTEGER columns. */
+static uint8_t *z07_add_delegation(const uint8_t *b, size_t len,
+                                   size_t *out_len) {
+    z07_scan_t s;
+    if (z07_scan(b, len, &s) != 0) return NULL;
+    const z07_tbl_t *t = z07_find(&s, "delegations");
+    if (!t || t->ncols != 6) return NULL;
+    uint8_t row[4 * (1 + 4 + 64) + 2 * (1 + 8)];
+    size_t o = 0;
+    for (int c = 0; c < 4; c++) {
+        row[o++] = 3;
+        row[o++] = 0; row[o++] = 0; row[o++] = 0; row[o++] = 64;
+        memset(row + o, 0x60 + c, 64);
+        o += 64;
+    }
+    for (int c = 0; c < 2; c++) {
+        row[o++] = 1;
+        memset(row + o, 0, 8);
+        row[o + 7] = (uint8_t)(c + 1);
+        o += 8;
+    }
+    uint8_t *out = malloc(len + o);
+    if (!out) return NULL;
+    memcpy(out, b, t->data_end);
+    memcpy(out + t->data_end, row, o);
+    memcpy(out + t->data_end + o, b + t->data_end, len - t->data_end);
+    uint32_t n = t->nrows + 1;
+    out[t->nrows_off]     = (uint8_t)(n >> 24);
+    out[t->nrows_off + 1] = (uint8_t)(n >> 16);
+    out[t->nrows_off + 2] = (uint8_t)(n >> 8);
+    out[t->nrows_off + 3] = (uint8_t)n;
+    *out_len = len + o;
+    return out;
+}
+
+/* A copy of the frame with the manifest's last byte flipped. */
+static uint8_t *z07_flip_manifest(const uint8_t *b, size_t len) {
+    z07_scan_t s;
+    if (z07_scan(b, len, &s) != 0) return NULL;
+    uint8_t *copy = malloc(len);
+    if (!copy) return NULL;
+    memcpy(copy, b, len);
+    copy[s.man_off + s.man_len - 1] ^= 0x01;
+    return copy;
+}
+
+/* The production joiner's scratch recipe (nodus_witness_v2_join.c
+ * join_adopt): create_chain_db under `prov16`, v2_successor, schema
+ * ladder, chain_config table. */
+static nodus_witness_t *z07_joiner(const char *dir, const uint8_t prov16[16]) {
+    nodus_witness_t *w = calloc(1, sizeof(*w));
+    if (!w) return NULL;
+    w->cached_committee_epoch_start = UINT64_MAX;
+    snprintf(w->data_path, sizeof(w->data_path), "%s", dir);
+    if (nodus_witness_create_chain_db(w, prov16) != 0) { free(w); return NULL; }
+    w->v2_successor = 1;
+    if (nodus_witness_db_migrate_v2s20(w) != 0 ||
+        nodus_chain_config_db_migrate(w) != 0) {
+        sqlite3_close(w->db);
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+static void z07_joiner_close(nodus_witness_t *w, const char *dir) {
+    if (w) {
+        if (w->db) sqlite3_close(w->db);
+        free(w);
+    }
+    rmrf(dir);
+}
+
+/* Order-insensitive digest of every row of one table (typed columns). */
+static int z07_table_digest(nodus_witness_t *w, const char *name,
+                            uint8_t out[64], int64_t *nrows) {
+    char sql[160];
+    snprintf(sql, sizeof(sql), "SELECT * FROM \"%s\"", name);
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    uint8_t acc[64];
+    memset(acc, 0, sizeof(acc));
+    int64_t n = 0;
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        size_t cap = 256, used = 0;
+        uint8_t *buf = malloc(cap);
+        if (!buf) { sqlite3_finalize(st); return -1; }
+        for (int c = 0; c < sqlite3_column_count(st); c++) {
+            int ty = sqlite3_column_type(st, c);
+            const void *p = NULL;
+            int l = 0;
+            if (ty == SQLITE_BLOB) {
+                p = sqlite3_column_blob(st, c);
+                l = sqlite3_column_bytes(st, c);
+            } else if (ty != SQLITE_NULL) {
+                p = sqlite3_column_text(st, c);
+                l = sqlite3_column_bytes(st, c);
+            }
+            if (used + 6 + (size_t)l > cap) {
+                while (used + 6 + (size_t)l > cap) cap *= 2;
+                uint8_t *nb = realloc(buf, cap);
+                if (!nb) { free(buf); sqlite3_finalize(st); return -1; }
+                buf = nb;
+            }
+            buf[used++] = (uint8_t)ty;
+            buf[used++] = (uint8_t)((unsigned)l >> 24);
+            buf[used++] = (uint8_t)((unsigned)l >> 16);
+            buf[used++] = (uint8_t)((unsigned)l >> 8);
+            buf[used++] = (uint8_t)l;
+            if (l > 0) { memcpy(buf + used, p, (size_t)l); used += (size_t)l; }
+        }
+        uint8_t h[64];
+        int hrc = qgp_sha3_512(buf, used, h);
+        free(buf);
+        if (hrc != 0) { sqlite3_finalize(st); return -1; }
+        for (int i = 0; i < 64; i++) acc[i] ^= h[i];
+        n++;
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) return -1;
+    memcpy(out, acc, 64);
+    *nrows = n;
+    return 0;
+}
+
+/* Every table of `a` has an equal table in `b` and the table sets match.
+ * Prints the first differing table name. */
+static int z07_all_tables_equal(nodus_witness_t *a, nodus_witness_t *b) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(a->db,
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name", -1, &st, NULL)
+        != SQLITE_OK) return -1;
+    int bad = 0, n = 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *nm = (const char *)sqlite3_column_text(st, 0);
+        uint8_t da[64], db[64];
+        int64_t na = 0, nb = 0;
+        n++;
+        if (z07_table_digest(a, nm, da, &na) != 0 ||
+            z07_table_digest(b, nm, db, &nb) != 0 || na != nb ||
+            memcmp(da, db, 64) != 0) {
+            fprintf(stderr, "    table differs between producer and "
+                    "joiner: %s (%lld vs %lld rows)\n", nm,
+                    (long long)na, (long long)nb);
+            bad = 1;
+        }
+    }
+    sqlite3_finalize(st);
+    int64_t cb = -1;
+    {
+        sqlite3_stmt *q = NULL;
+        if (sqlite3_prepare_v2(b->db,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'", -1, &q, NULL) == SQLITE_OK &&
+            sqlite3_step(q) == SQLITE_ROW)
+            cb = sqlite3_column_int64(q, 0);
+        sqlite3_finalize(q);
+    }
+    if (cb != n) {
+        fprintf(stderr, "    table count differs: producer %d joiner %lld\n",
+                n, (long long)cb);
+        bad = 1;
+    }
+    return bad ? -1 : 0;
+}
+
+/* One refusal case: apply `tb` (a tampered frame) with the producer's
+ * real pin on a fresh joiner; REFUSED and nothing persisted. */
+static int z07_refused(const char *label, const uint8_t *tb, size_t tlen,
+                       const uint8_t *orig, size_t olen,
+                       const uint8_t pin[32], const uint8_t prov16[16],
+                       const char *tag) {
+    z07_scan_t s;
+    CHECK(tb != NULL, label); OK();
+    CHECK(z07_scan(tb, tlen, &s) == 0,
+          "the tampered frame still parses to its exact end"); OK();
+    CHECK(tlen != olen || memcmp(tb, orig, olen) != 0,
+          "the tamper changed the frame"); OK();
+    char dir[128];
+    CHECK(v3_mkdir_tmp(dir, tag) == 0, "joiner tmpdir"); OK();
+    nodus_witness_t *jw = z07_joiner(dir, prov16);
+    CHECK(jw != NULL, "joiner db"); OK();
+    int rc = nodus_witness_v2_bundle_apply(jw, tb, tlen, pin);
+    fprintf(stderr, "    %s: apply rc=%d (REFUSED requires != 0)\n", label, rc);
+    CHECK(rc != 0, label); OK();
+    uint8_t *b3 = NULL; size_t b3len = 0;
+    CHECK(nodus_witness_v2_bundle_get(jw, &b3, &b3len) == 1,
+          "the refused apply persisted no bundle row"); OK();
+    z07_joiner_close(jw, dir);
+    return 0;
+}
+
+static int test_hf11_z07(void) {
+    printf("HF-11 Z-07 — the joiner derives the tables; a carried table "
+           "or manifest that differs is refused\n");
+
+    v3cfgbox_t cfg;
+    CHECK(v3cfg_make(&cfg, 0x00) == 0, "z07 source config"); OK();
+    char sdir[128];
+    CHECK(v3_mkdir_tmp(sdir, "z07src") == 0, "z07 src tmpdir"); OK();
+    uint8_t chain32[NODUS_V2_GEN_CHAIN_ID_LEN];
+    CHECK(nodus_witness_v2_gen_derive_v3(sdir, cfg.cfg, chain32) == 0,
+          "z07 derive source"); OK();
+    nodus_witness_t *src = v3_open_readonly(sdir);
+    CHECK(src != NULL, "z07 open source"); OK();
+    uint8_t *bundle = NULL;
+    size_t blen = 0;
+    CHECK(nodus_witness_v2_bundle_get(src, &bundle, &blen) == 0 && bundle,
+          "z07 source bundle"); OK();
+
+    /* the producer's provisional file name id (derive_v3 step 4), so the
+     * whole-database comparison sees the same create_chain_db seed */
+    uint8_t sc[NODUS_V2_GEN_SRCCOMMIT_LEN], full[64], prov16[16];
+    CHECK(nodus_witness_v2_gen_v3_source_commit(cfg.cfg, sc) == 0 &&
+          qgp_sha3_512(sc, sizeof(sc), full) == 0, "z07 source commit");
+    OK();
+    memcpy(prov16, full, 16);
+
+    /* the honest frame must scan, and the tables the cases touch must have
+     * a row to touch (a vacuous tamper would prove nothing) */
+    z07_scan_t sc0;
+    CHECK(z07_scan(bundle, blen, &sc0) == 0, "honest frame scans"); OK();
+    CHECK(sc0.nt == 6, "six tables"); OK();
+    {
+        const z07_tbl_t *tv = z07_find(&sc0, "validator_stats");
+        const z07_tbl_t *tc = z07_find(&sc0, "chain_config_history");
+        const z07_tbl_t *ts = z07_find(&sc0, "supply_tracking");
+        const z07_tbl_t *td = z07_find(&sc0, "delegations");
+        CHECK(tv && tv->nrows > 0 && tv->ncols == 2, "validator_stats row");
+        CHECK(tc && tc->nrows > 0 && tc->ncols >= 7,
+              "chain_config_history row (created_at_unix is column 6)");
+        CHECK(ts && ts->nrows > 0 && ts->ncols >= 6,
+              "supply_tracking row (last_tx_hash is column 5)");
+        CHECK(td && td->nrows == 0, "delegations is empty at genesis");
+        OK();
+    }
+
+    /* ── positive: the honest frame joins; every table equals the
+     * producer's; the joiner's own bundle byte-equals the received one ── */
+    {
+        char dir[128];
+        CHECK(v3_mkdir_tmp(dir, "z07ok") == 0, "joiner tmpdir"); OK();
+        nodus_witness_t *jw = z07_joiner(dir, prov16);
+        CHECK(jw != NULL, "joiner db"); OK();
+        CHECK(nodus_witness_v2_bundle_apply(jw, bundle, blen, chain32) == 0,
+              "honest v5 bundle + real pin ADOPTS"); OK();
+        CHECK(z07_all_tables_equal(src, jw) == 0,
+              "every table of the joiner digests equal to the producer's");
+        OK();
+        uint8_t *jb = NULL; size_t jlen = 0;
+        CHECK(nodus_witness_v2_bundle_get(jw, &jb, &jlen) == 0 &&
+              jlen == blen && memcmp(jb, bundle, blen) == 0,
+              "the joiner's re-serialized bundle byte-equals the received "
+              "one"); OK();
+        free(jb);
+        z07_joiner_close(jw, dir);
+    }
+
+    /* ── negative: one change each, correct pin, untouched document ─── */
+    uint8_t *tb;
+    size_t tl;
+    tb = z07_flip_cell(bundle, blen, "validator_stats", 0, 1);
+    if (z07_refused("altered validator_stats.value", tb, blen, bundle, blen,
+                    chain32, prov16, "z07vs") != 0) return 1;
+    free(tb);
+    tb = z07_flip_cell(bundle, blen, "chain_config_history", 0, 6);
+    if (z07_refused("altered chain_config_history.created_at_unix", tb, blen,
+                    bundle, blen, chain32, prov16, "z07cc") != 0) return 1;
+    free(tb);
+    tb = z07_flip_cell(bundle, blen, "supply_tracking", 0, 5);
+    if (z07_refused("altered supply_tracking.last_tx_hash", tb, blen, bundle,
+                    blen, chain32, prov16, "z07st") != 0) return 1;
+    free(tb);
+    tl = 0;
+    tb = z07_add_delegation(bundle, blen, &tl);
+    if (z07_refused("an added delegations row", tb, tl, bundle, blen, chain32,
+                    prov16, "z07dl") != 0) return 1;
+    free(tb);
+    tb = z07_flip_manifest(bundle, blen);
+    if (z07_refused("altered genesis manifest", tb, blen, bundle, blen,
+                    chain32, prov16, "z07mf") != 0) return 1;
+    free(tb);
+
+    free(bundle);
+    sqlite3_close(src->db);
+    free(src);
+    rmrf(sdir);
+    v3cfg_free(&cfg);
+    printf("test_hf11_z07: ALL CHECKS PASSED\n");
+    return 0;
+}
+
 int main(void) {
     /* ── R3 W3 (D-17 rev 10 (9) / D-24 rev 4 (2)): A CHAIN WITH NO
      * STORED GENESIS DOCUMENT CANNOT BE BUNDLED — `bundle_persist`
@@ -1008,6 +1477,7 @@ int main(void) {
      * actually produce and adopt a bundle now (see the closure section
      * above). */
     if (test_v3_bundle() != 0) return 1;
+    if (test_hf11_z07() != 0) return 1;
 
     printf("test_v2_bundle: ALL %d CHECKS PASSED\n", g_checks);
     return 0;
