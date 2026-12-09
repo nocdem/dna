@@ -1801,8 +1801,23 @@ static inline bool dnac_cfg_param_read_by_consensus(uint8_t param_id) {
  *                 then it is refused and the 0x71 responder stops signing;
  *    open         Q-16: at most ONE open proposal per proposing validator.
  *  There is no deposit (Q-6), voters are the validators of the governing
- *  committee only (Q-4) and a validator votes once per proposal (Q-8). */
+ *  committee only (Q-4) and a validator votes once per proposal (Q-8).
+ *
+ *  TEST-BUILD OVERRIDE of the window (orchestrator decision within the
+ *  approved plan, 2026-12-09): the short-epoch harness build may define
+ *  -DDNAC_GOV_WINDOW_BLOCKS=45 so a full propose -> tally -> effect cycle
+ *  fits a harness run (17 280 blocks would take 19 h or more). The window
+ *  is one of the ten constants D8 binds, so such a build carries its own D8
+ *  literal (below) and can never share a vote with a production build. A
+ *  build with DNAC_EPOCH_LENGTH == 720 (the production epoch length) MUST
+ *  carry the production window: any other value is a compile error, so a
+ *  production build cannot carry another window. */
+#ifndef DNAC_GOV_WINDOW_BLOCKS
 #define DNAC_GOV_WINDOW_BLOCKS           17280u
+#endif
+#if DNAC_EPOCH_LENGTH == 720 && DNAC_GOV_WINDOW_BLOCKS != 17280
+#error "DNAC_GOV_WINDOW_BLOCKS may differ from 17280 only in a short-epoch test build (DNAC_EPOCH_LENGTH != 720)"
+#endif
 #define DNAC_GOV_QUORUM_NUM              1u
 #define DNAC_GOV_QUORUM_DEN              3u
 #define DNAC_GOV_VETO_NUM                1u
@@ -1904,6 +1919,7 @@ static inline uint8_t dnac_cfg_gen_highest_id(uint32_t generation) {
  *              ‖ DNAC_HF6_FOUNDATION_OWNER[64]
  *              ‖ u32 BE 10
  *              ‖ 10 × u64 BE: DNAC_GOV_WINDOW_BLOCKS (17280),
+ *                (17280 in a production build; 45 in the window-45 test build)
  *                DNAC_GOV_QUORUM_NUM (1), DNAC_GOV_QUORUM_DEN (3),
  *                DNAC_GOV_VETO_NUM (1), DNAC_GOV_VETO_DEN (3),
  *                DNAC_GOV_PASS_NUM (2), DNAC_GOV_PASS_DEN (3),
@@ -1913,8 +1929,17 @@ static inline uint8_t dnac_cfg_gen_highest_id(uint32_t generation) {
  *  — a 304-byte preimage (16 + 4 + 4 + 128 + 4 + 64 + 4 + 10 x 8). D8 is
  *  a fixed activation identifier and drift check, not a security
  *  commitment (the D6 / D7 statement). None of the ten constants depends
- *  on the epoch length, so unlike D7 there is ONE literal for every
- *  build.
+ *  on the epoch length, but the first one is the voting window, which a
+ *  short-epoch TEST build may override (see DNAC_GOV_WINDOW_BLOCKS), so D8
+ *  is selected by the window like D7 is selected by the epoch length:
+ *    window 17 280 (every production build)  0x6fa32cecf22bfb70
+ *    window 45     (TEST BUILD ONLY, E = 15) 0x2fdb53b198e76d52
+ *    any other window                        0ULL — the runtime selfcheck
+ *                                            refuses to start
+ *  "One literal for every build" therefore holds for production builds
+ *  only. The window-45 literal was derived by the independent oracle
+ *  shared/dnac/tests/hf11_vote_oracle.py (hf11_vote_oracle_out.txt, "TEST
+ *  BUILD ONLY"), never recomputed in C to fill it.
  *
  *  The literal was computed with the descriptor and preimage helpers of
  *  shared/dnac/tests/hf9_vote_oracle.py (whose controls reproduce the
@@ -1933,7 +1958,13 @@ static inline uint8_t dnac_cfg_gen_highest_id(uint32_t generation) {
  *  TEST-BUILD OVERRIDE ONLY, and only TOGETHER with
  *  DNAC_HF6_FOUNDATION_OWNER (D8 binds the same owner). */
 #ifndef DNAC_CFG_RULESET_GEN_GOV_D
-#define DNAC_CFG_RULESET_GEN_GOV_D       0x6fa32cecf22bfb70ULL /* D8, owner K8 (8044322755600710512) */
+#if DNAC_GOV_WINDOW_BLOCKS == 17280
+#define DNAC_CFG_RULESET_GEN_GOV_D       0x6fa32cecf22bfb70ULL /* D8, owner K8, window 17280 (8044322755600710512) */
+#elif DNAC_GOV_WINDOW_BLOCKS == 45
+#define DNAC_CFG_RULESET_GEN_GOV_D       0x2fdb53b198e76d52ULL /* D8, owner K8, window 45 — TEST BUILD ONLY (oracle) */
+#else
+#define DNAC_CFG_RULESET_GEN_GOV_D       0ULL /* no literal for this window: the selfcheck refuses to start */
+#endif
 #endif
 
 /** HF-4 NAME_REGISTER price range (params 10-13), both inclusive:
@@ -2131,7 +2162,8 @@ _Static_assert(DNAC_CFG_RULESET_GEN_GOV_D != DNAC_CFG_RULESET_GEN2_D2 &&
                "in every build — one value can never trigger two edges "
                "(D7 depends on the epoch length and is compared in the "
                "runtime selfcheck)");
-_Static_assert(DNAC_GOV_WINDOW_BLOCKS == 17280u &&
+_Static_assert((DNAC_EPOCH_LENGTH != 720 || DNAC_GOV_WINDOW_BLOCKS == 17280u) &&
+               DNAC_GOV_WINDOW_BLOCKS > 1u &&
                DNAC_GOV_QUORUM_NUM == 1u && DNAC_GOV_QUORUM_DEN == 3u &&
                DNAC_GOV_VETO_NUM == 1u && DNAC_GOV_VETO_DEN == 3u &&
                DNAC_GOV_PASS_NUM == 2u && DNAC_GOV_PASS_DEN == 3u &&

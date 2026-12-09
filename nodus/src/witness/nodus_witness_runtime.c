@@ -1724,9 +1724,10 @@ static const nodus_domain_runtime_t BUILTIN[] = {
      * lives in the readers of rt->generation (`>= NODUS_RT_GEN_GOV`): the
      * two ops' read plans and execs, the transition gate of the
      * CHAIN_CONFIG path, the tally phase and the unknown-parameter stop.
-     * (The SYSTEM state-root composition is NOT yet changed: legs L14 /
-     * L15 are not composed into the root — a later package.) The version
-     * bump is itself a rule
+     * (The SYSTEM state-root composition changes with it: from the
+     * generation-8 edge the SYSTEM root is "NDS.SYS.v9", which composes
+     * legs L14 / L15 — nodus_witness_v2_apply.c, commit 419ede378.) The
+     * version bump is itself a rule
      * (the generation-5 precedent): a pre-A SYSTEM / CORE leg names v13 /
      * v12 and fails preflight at A, which is the signing cutover. No EVM
      * slot. */

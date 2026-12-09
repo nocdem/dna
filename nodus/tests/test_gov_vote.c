@@ -148,6 +148,27 @@
         printf("CHECK fail at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
         fflush(stdout); fflush(stderr); exit(1); } } while (0)
 
+/* The window / D8 pairing of THIS build, at compile time (orchestrator
+ * decision 2026-12-09, dnac.h DNAC_GOV_WINDOW_BLOCKS): a production-epoch
+ * build carries the production window, the production window carries the
+ * production literal D8, and the window-45 test window carries ITS literal
+ * (derived by the independent oracle hf11_vote_oracle.py, never by this
+ * file); any other window has no literal (0), which the runtime selfcheck
+ * (section G) refuses. A build that overrides the literal itself
+ * (-DDNAC_CFG_RULESET_GEN_GOV_D) does not compile this file. */
+_Static_assert(DNAC_EPOCH_LENGTH != 720 || DNAC_GOV_WINDOW_BLOCKS == 17280u,
+               "a production-epoch build carries the production window");
+#if DNAC_GOV_WINDOW_BLOCKS == 17280
+_Static_assert(DNAC_CFG_RULESET_GEN_GOV_D == 0x6fa32cecf22bfb70ULL,
+               "window 17280 pairs with the production D8");
+#elif DNAC_GOV_WINDOW_BLOCKS == 45
+_Static_assert(DNAC_CFG_RULESET_GEN_GOV_D == 0x2fdb53b198e76d52ULL,
+               "window 45 pairs with the test-build D8 of the oracle");
+#else
+_Static_assert(DNAC_CFG_RULESET_GEN_GOV_D == 0ULL,
+               "an unknown window has no D8 literal");
+#endif
+
 #define E_LEN   ((uint64_t)DNAC_EPOCH_LENGTH)
 #define I64MAX  ((uint64_t)INT64_MAX)
 #define PK_LEN  ((size_t)DNAC_PUBKEY_SIZE)

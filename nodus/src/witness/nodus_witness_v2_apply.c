@@ -6216,7 +6216,8 @@ static int phase_6b_gen7_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
  *      NODUS_RT_GEN_GOV (8) through nodus_witness_domreg_generation_switch;
  *      "not at generation 7" is a FAULT (the vote's stateful rule (c)
  *      refused every vote judged away from generation 7);
- *   4. nodus_witness_v2_trie_g8_edge: the 12 dirty-capture triggers and the
+ *   4. nodus_witness_v2_trie_g8_edge: the 6 generation-8 dirty-capture
+ *      triggers (3 per table, legs 14 / 15) and the
  *      S22 shape verified, the one-time build of the EMPTY legs L14 / L15
  *      (root_inc == root_full per leg or FAULT, v2_trie_roots rows 14-15
  *      written), ZERO dirty rows asserted for legs 14-15, and the THIRD
@@ -6312,7 +6313,7 @@ static int phase_6b_gen8_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
     if (nodus_witness_v2_trie_g8_edge(w) != 0) {
         V2AP_FAULT("phase 6b'''''''': the generation-8 trie edge failed on "
                    "this node at height %llu (the third capture gate, the "
-                   "12 dirty-capture triggers or the S22 shape missing or "
+                   "6 generation-8 dirty-capture triggers or the S22 shape missing or "
                    "unreadable; an interrupted scan; an incremental root "
                    "that differs from the full rebuild; a dirty row of legs "
                    "14-15 before the gate - reason in the log); this node "

@@ -1238,9 +1238,10 @@ int nodus_witness_db_s21_trie_capture(nodus_witness_t *w, int *capture);
  *                    NEW pkey in v2_trie_dirty (legs 14, 15). With the gate 0
  *                    (every generation up to 7) they write nothing.
  *
- * REACHABILITY: S22 is built by this rung only; the at-open wiring that
- * calls it (nodus_witness.c) and the `ver != S21` comparers of the other
- * modules are part of the activation package. Version 23+ fails closed. */
+ * REACHABILITY: S22 is THE LIVE RUNG. The at-open wiring calls it
+ * (nodus_witness.c, the S21 -> S22 migration of the open gate, ~:1048-1072)
+ * and the `ver != S21` comparers of the other modules accept S22 as well.
+ * Version 23+ fails closed. */
 #define NODUS_V2_SCHEMA_VERSION_S22  22u
 
 typedef enum {
