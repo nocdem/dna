@@ -4600,7 +4600,9 @@ if(NODUS_EVM_ENABLED)
     # defined on this target alone, chain-config.c is compiled into it (the
     # archive member of libnodus is then never pulled), nothing else differs,
     # so D8, the ruleset hashes and the generation-8 table are the ordinary
-    # build's (the harness checks the startup lines). Never deployed.
+    # build's (test_cmt_hf11.sh checks each node's ruleset-info tuple against
+    # the CLI's compiled generations and the generation-8 edge line's D8; it
+    # reads no startup line for this binary). Never deployed.
     add_executable(nodus-server-id28
         tools/nodus-server.c
         tools/nodus_node_config.c

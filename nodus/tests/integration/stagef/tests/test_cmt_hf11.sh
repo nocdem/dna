@@ -22,7 +22,10 @@
 #   the first proposal. At the harness block pace under load (timeout_commit
 #   4 000 ms, stagef_env.sh STAGEF_CMT_TIMEOUT_COMMIT_MS) one block per 4 s is
 #   the best case, so one window is at LEAST 17 280 x 4 s = 69 120 s = 19.2 h
-#   of continuous pumping; the idle production of an unpumped chain is one
+#   of continuous pumping — and the one measured pace on record is slower:
+#   the README row of test_cmt_hf10.sh records about 3 780 blocks in
+#   6 h 24 min (about 6.1 s per pumped block, a different run, a different
+#   script), which would make one window about 29 h. The idle production of an unpumped chain is one
 #   block per 60 s (STAGEF_CMT_EMPTY_INTERVAL_MS), i.e. 12 days. These are
 #   COMPUTED, not measured — no run has been taken. Because of this the
 #   scenario has three parts:
@@ -46,8 +49,16 @@
 #          fleet that "knows id 28" is built from it; the ordinary NEW build is
 #          the node that lacks it. Never deployed.
 #   G7   = STAGEF_NODUS_BIN_G7 (MIXED only): a nodus-server built from the
-#          parent of the HF-11 package (a generation-7 binary: its schema is
-#          S21 and it does not know id 27).
+#          commit the HF-11 work branched from, 3ee8dadff95bd6af8d41fe3aeac6c31c1c461fc8
+#          (`git merge-base <hf11 branch> main`; "release(web): 0.1.181", the
+#          last generation-7 tree: schema S21, id space ends at 26), with the
+#          same short flags as the NEW build (the test_cmt_hf1_gas_upgrade.sh
+#          OLD arrangement):
+#            SG='-DDNAC_EPOCH_LENGTH=15 -DDNAC_BLOCKS_PER_YEAR=20 -DDNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS=15 -DDNAC_CHAIN_CONFIG_GRACE_ERGONOMIC_BLOCKS=15'
+#            git -C /opt/dna worktree add <G7_TREE> 3ee8dadff95bd6af8d41fe3aeac6c31c1c461fc8
+#            cmake -S <G7_TREE>/nodus -B <G7_TREE>/nodus/build-sg -DCMAKE_C_FLAGS="$SG"
+#            make -C <G7_TREE>/nodus/build-sg -j"$(nproc)" nodus-server
+#            export STAGEF_NODUS_BIN_G7=<G7_TREE>/nodus/build-sg/nodus-server
 #   CYCLE: bring the cluster up with  STAGEF_NODUS_BIN=$STAGEF_NODUS_BIN_ID28
 #          (all seven nodes start as the id-28 build); this script restarts
 #          node LAGGER (7) on STAGEF_NODUS_BIN (the ordinary build) before the
@@ -499,13 +510,20 @@ node_runs_srv() {          # NODE BIN
     done
     return 1
 }
-restart_on() {             # NODE NEWBIN OLDBIN — stop (TERM) the node running OLDBIN, start it on NEWBIN, no wipe
+restart_on() {             # NODE NEWBIN OLDBIN [ALLOW_DEAD] — stop (TERM) the node running OLDBIN, start it on NEWBIN, no wipe
     # stagef_stop_node finds the node's process by the executable STAGEF_NODUS_BIN names, so the
-    # variable names the binary the node is running now for the stop and the new one for the start
-    local n="$1" bin="$2" old="$3" src=0 save="$STAGEF_NODUS_BIN"
+    # variable names the binary the node is running now for the stop and the new one for the start.
+    # ALLOW_DEAD=1: the process may already have exited (a node that stopped itself with a node fault,
+    # as test_cmt_hf1_gas_upgrade.sh's stop_node accepts for its frozen node) — rc 1 "no process" is
+    # then not a failure; any other rc still is.
+    local n="$1" bin="$2" old="$3" dead_ok="${4:-0}" src=0 save="$STAGEF_NODUS_BIN"
     STAGEF_NODUS_BIN="$old"
     stagef_stop_node "$n" TERM || src=$?
     STAGEF_NODUS_BIN="$save"
+    if [ "$src" = 1 ] && [ "$dead_ok" = 1 ]; then
+        echo "[info] node$n had no running process (it stopped itself) — starting it on $(readlink -f "$bin")"
+        src=0
+    fi
     [ "$src" = 0 ] || die "stopping node$n failed (stagef_stop_node rc=$src)"
     STAGEF_NODUS_BIN="$bin"
     stagef_spawn_node "$n" || { STAGEF_NODUS_BIN="$save"; die "node$n did not come back on $bin"; }
@@ -527,9 +545,19 @@ same_gov() {               # LABEL — the governance rows identical on every AL
     done
     echo "[ok] $label: v2_gov_proposals / v2_gov_votes identical on ${#ALIVE[@]} node(s)"
 }
+tool_cfg() {               # NODE -> the tool config naming that node's identity and data dir
+    # `governance propose|vote` are own-node tools like `chain-config propose`: they reach the node through
+    # <data>/witness.sock, found from a node config (default /etc/nodus.conf, absent here). The harness CLI
+    # wrapper (tools/stagef_nodus_cli.sh tool_config_of) appends --config for `chain-config propose` ONLY, so
+    # this scenario writes the same two-key file per node (identity_path, data_path) and passes it itself.
+    local nd f; nd="$(stagef_node_dir "$1")"; f="$nd/cli-tool-hf11.json"
+    printf '{"identity_path": "%s", "data_path": "%s"}\n' "$nd/identity" "$nd/data" > "$f"
+    echo "$f"
+}
 gov_cli() {                # NODE LOG ARGS... — nodus-cli governance ..., own node, own key
     local n="$1" log="$2" grc=0; shift 2
-    "$CLI" -s 127.0.0.1 -p "$(stagef_tcp_port "$n")" -i "$(node_keys "$n")" governance "$@" > "$log" 2>&1 || grc=$?
+    "$CLI" -s 127.0.0.1 -p "$(stagef_tcp_port "$n")" -i "$(node_keys "$n")" governance "$@" \
+        --config "$(tool_cfg "$n")" > "$log" 2>&1 || grc=$?
     cat "$log"
     [ "$grc" = 0 ] || die "nodus-cli governance $1 on node$n exited $grc (see $log)"
 }
@@ -683,7 +711,7 @@ gov_cli 1 "$LOGD/gov_propose_5.log" propose --param-id "$PARAM_GAS" --value 7 --
 gov_cli 2 "$LOGD/gov_propose_28.log" propose --param-id "$PARAM_TEST28" --value 1 --effective "$EFF28"
 KEY5=$(printf '%08x%016x' "$PARAM_GAS" "$EFF5" | tr 'a-f' 'A-F')
 KEY28=$(printf '%08x%016x' "$PARAM_TEST28" "$EFF28" | tr 'a-f' 'A-F')
-wait_row_s "$(db_of 1)" "SELECT COUNT(*) FROM v2_gov_proposals WHERE hex(pkey) IN ('$KEY5', '$KEY28');" 3 20 >/dev/null || die "the two proposals did not both land within 20 heights"
+wait_row_s "$(db_of 1)" "SELECT CASE WHEN COUNT(*) = 2 THEN 1 ELSE 0 END FROM v2_gov_proposals WHERE hex(pkey) IN ('$KEY5', '$KEY28');" 3 20 >/dev/null || die "the two proposals did not both land within 20 heights"
 wait_all "$WR_TIP"
 same_gov "proposals landed"
 [ "$(grep -c '^p|' <<< "$GOV_REF")" = 2 ] || die "expected exactly two proposal rows, got: $GOV_REF"
@@ -707,8 +735,9 @@ sl="$LOGD/status_before_tally.log"
 cat "$sl"
 [ "$(grep -c '^proposal parameter=' "$sl")" = 2 ] || die "governance status does not list the two open proposals (see $sl)"
 # the long wait: by block distance only (progress-bounded), never a timeout
-echo "[info] pumping to T = $T28 + 1: $(( T28 + 1 - $(tip_of 1) )) blocks (>= $(( (T28 + 1 - $(tip_of 1)) * 4 / 3600 )) h at 4 s/block — computed)"
-pump_to $(( T28 + 1 )); wait_all $(( T28 + 1 ))
+T_LAST=$(( T5 > T28 ? T5 : T28 ))                  # the later of the two tally blocks
+echo "[info] pumping to max(T5, T28) + 1 = $(( T_LAST + 1 )): $(( T_LAST + 1 - $(tip_of 1) )) blocks (>= $(( (T_LAST + 1 - $(tip_of 1)) * 4 / 3600 )) h at 4 s/block — computed; the hf10 run's measured pace was about 6 s/block)"
+pump_to $(( T_LAST + 1 )); wait_all $(( T_LAST + 1 ))
 # the tally
 for k in "$KEY5" "$KEY28"; do
     for n in "${ALIVE[@]}"; do
@@ -746,7 +775,7 @@ grep -qF "UPDATE REQUIRED - a committed chain_config row for parameter id $PARAM
 for x in $(( EFF28 - 2 )) $(( EFF28 - 1 )) "$EFF28" $(( EFF28 + 1 )); do same_at "$x" "six-nodes-at-height-$x"; done
 echo "[ok] LAGGING BINARY: node$LAGGER (does not know id $PARAM_TEST28) stopped with its stored tip at $lt2 <= A28-2 = $(( EFF28 - 2 )), the UPDATE REQUIRED line logged, while the six passed A28=$EFF28 and agree 6/6"
 # recovery: restart on the id-28 build, no wipe
-restart_on "$LAGGER" "$SRV_ID28" "$SRV"
+restart_on "$LAGGER" "$SRV_ID28" "$SRV" 1
 ALIVE=("${ALIVE_ALL[@]}")
 tip_now 1
 wait_height_s "$(db_of "$LAGGER")" "$TIPV" 3 || die "node$LAGGER did not catch up after the restart on the id-28 build (stuck at $WH_TIP)"

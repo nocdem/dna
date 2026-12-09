@@ -1495,9 +1495,10 @@ is the tally block. `B` = 241 920 blocks (`DNAC_GOV_MAX_AHEAD_BLOCKS`, about 14 
    A row committed before A can carry an effective height as far ahead as the old scalar rule allowed; the upper bound `B`
    applies only to rows from A on and cancels nothing. Read, on a node, in ONE statement so the tip and the rows come from one
    snapshot (the tip is part of the evidence — a list without it says nothing):
-   `sqlite3 /var/lib/nodus/data/witness_*.db "SELECT (SELECT MAX(global_height) FROM v2_blocks) AS tip, param_id, new_value, effective_block, commit_block FROM chain_config_history WHERE effective_block > (SELECT MAX(global_height) FROM v2_blocks) ORDER BY effective_block, param_id;"`.
+   `sqlite3 /var/lib/nodus/data/witness_*.db "SELECT 'tip=' || MAX(global_height) FROM v2_blocks UNION ALL SELECT * FROM (SELECT 'pending param=' || param_id || ' value=' || new_value || ' effective=' || effective_block || ' commit=' || commit_block FROM chain_config_history WHERE effective_block > (SELECT MAX(global_height) FROM v2_blocks) ORDER BY effective_block, param_id);"`.
    Any row listed is a vote already in flight: record it, and compare it with the plan before proposing another change of
-   the same parameter.
+   the same parameter. The first line is always the tip (`tip=<height>`); every further line is one pending row, so a
+   run that prints only the tip found none.
 1. **Gauge check before proposing (display only, gates nothing — operator Q-11 (a)).** `nodus-cli -s <node ip> -p <port>
    governance status` prints, after the proposals, the upgrade gauge: for each seat of the committee that governs the next
    block the `version` and `protocol_version.app` its 4004 peer announced, the seat's counted voting power, and the power

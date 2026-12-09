@@ -813,7 +813,10 @@ static void t_gauge(void) {
      * proposals read the same way after it */
     ask_props(-1, -1);
 
-    /* epoch 0 has no stored snapshot: NOT_FOUND, not a made-up answer */
+    /* epoch 0 has no stored snapshot: NOT_FOUND, not a made-up answer (the
+     * row is deleted first so the case does not depend on whether a fresh
+     * chain database seeds one) */
+    run_sql("DELETE FROM validator_set_snapshots WHERE epoch_start = 0");
     set_tip(3);
     {
         reply_t *r = call("dnac_upgrade_gauge", -1, -1);

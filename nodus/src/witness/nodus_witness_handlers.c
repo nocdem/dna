@@ -8151,9 +8151,12 @@ static void handle_dnac_gov_proposals(nodus_witness_t *w,
             memset(&tset, 0, sizeof(tset));
             if (r->status == DNAC_GOV_STATUS_OPEN) {
                 if (tip_have) { use = &tipset; src = 1; }
-            } else if (gov_set_load(w, T - 1u, &tset) == 0) {
-                use = &tset;
-                src = 2;
+            } else {
+                /* 1 = no snapshot stored for T - 1's epoch: counts 0, src 0;
+                 * -1 = a read fault: an error reply, never a made-up 0 */
+                const int sr = gov_set_load(w, T - 1u, &tset);
+                if (sr < 0) goto fault;
+                if (sr == 0) { use = &tset; src = 2; }
             }
             gov_tally_t c;
             memset(&c, 0, sizeof(c));
