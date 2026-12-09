@@ -14,7 +14,7 @@
  *
  * It is NOT a scenario and is never added to genesis_protocol_v2.sh.
  *
- * THREE MODES (the kind of ordinary request to repeat):
+ * FOUR MODES (the kind of ordinary request to repeat):
  *   spend-invalid  one well-formed CORE SPEND envelope per session that
  *                  the node REFUSES at CheckTx after doing its full work:
  *                  a fabricated input nullifier (random 64 bytes — not a
@@ -35,6 +35,24 @@
  *                  (a "CheckTx code N" error frame) rather than failing
  *                  early (parse error, rate limit); a first answer that is
  *                  not a CheckTx refusal aborts the tool (exit 2).
+ *   spend-badauth  the ADAPTED flood (HF-11 plan §7.4, BUGS.md Z-49): the
+ *                  same envelope, but its one input is the nullifier of a
+ *                  coin that EXISTS in committed state (`--coin HEX128`,
+ *                  read by bench_rpc_flood.sh from the victim's utxo_set),
+ *                  signed by the session's EPHEMERAL key, which is not that
+ *                  coin's owner. The Z-49 input-existence pre-check
+ *                  (nodus_witness_v2_apply.c dry_run_input_precheck) PASSES;
+ *                  the signature is valid, so the authorization stage
+ *                  verifies it (the cost the pre-check cannot save); the
+ *                  refusal is the ownership check of execution
+ *                  (nodus_witness_rt_native.c ~:3163-3174, rtn_input_owned:
+ *                  the owner is not one of the verified signers), after the
+ *                  verify. The first answer must be a CheckTx refusal whose
+ *                  code is NOT the input-absent code 101 (else the coin does
+ *                  not exist on this node and the tool aborts with exit 1:
+ *                  nothing is flooded). Unlike spend-invalid it
+ *                  therefore still costs the node a signature verification
+ *                  per request on a build WITH the pre-check.
  *   v3-block       repeated dnac_v3_block(height H, from_index 0, budget
  *                  1 MiB) — the read-only block query Scan uses
  *                  (decision 2026-09-28-scan-v3-query.md item 1).
@@ -94,6 +112,7 @@
 #include <pthread.h>
 #include <time.h>
 #include <signal.h>
+#include <ctype.h>
 #include <stdatomic.h>
 
 #include "nodus/nodus.h"
@@ -117,7 +136,19 @@ static int flood_rand(void *ctx, uint8_t *buf, size_t len) {
 }
 
 /* ── parameters ──────────────────────────────────────────────────────── */
-enum rpc_mode { MODE_SPEND_INVALID, MODE_V3_BLOCK, MODE_BALANCE };
+enum rpc_mode { MODE_SPEND_INVALID, MODE_V3_BLOCK, MODE_BALANCE,
+                MODE_SPEND_BADAUTH };
+
+/* The two dnac_spend flood modes share every step but the input. */
+static int is_spend_mode(enum rpc_mode m) {
+    return m == MODE_SPEND_INVALID || m == MODE_SPEND_BADAUTH;
+}
+
+/* The CheckTx code of a refusal because an input of the native CORE leg is
+ * not in committed state (Z-49): NODUS_CMT_APP_CODE_INPUT_ABSENT, defined
+ * in nodus/src/witness/nodus_witness_cmt_app.c:866 and documented in
+ * nodus_witness_cmt_app.h:580. spend-badauth must NOT see it. */
+#define RPC_CHECKTX_INPUT_ABSENT 101u
 
 /* The mempool lifetime rule (nodus-cli cli_env_expiry): expiry within
  * (tip, tip + NODUS_CMT_APP_MAX_EXPIRY_AHEAD], with the gossip margin. */
@@ -245,13 +276,16 @@ static int flood_env_expiry(uint64_t tip, uint64_t *expiry_out) {
 }
 
 /* Build ONE well-formed CORE SPEND envelope whose single input is a
- * FABRICATED nullifier (random 64 bytes), self-sent, amount_all, fee at
- * the floor — the shared builder's exact path (plan + build), differing
- * from a real spend only in that the input does not exist on chain. */
+ * FABRICATED nullifier (random 64 bytes) — or, with `coin_nul` non-NULL
+ * (spend-badauth), the nullifier of an EXISTING coin — self-sent,
+ * amount_all, fee at the floor — the shared builder's exact path (plan +
+ * build), differing from a real spend only in that the input does not
+ * exist on chain (spend-invalid) or is not the signer's (spend-badauth). */
 static int flood_build_invalid_spend(const nodus_identity_t *id,
                                       const nodus_v2_ruleset_id_t *rs,
                                       const uint8_t chain32[DNA_CHAIN_ID_LEN],
                                       uint64_t tip, uint64_t gas_price,
+                                      const uint8_t *coin_nul,
                                       nodus_v2_spend_built_t *built_out) {
     const uint64_t fee_floor = DNAC_MIN_FEE_RAW > NODUS_W_BASE_TX_FEE
                              ? DNAC_MIN_FEE_RAW : NODUS_W_BASE_TX_FEE;
@@ -263,10 +297,12 @@ static int flood_build_invalid_spend(const nodus_identity_t *id,
     qgp_fp_raw_to_hex(sender_raw, sender_fp);
     (void)sender_fp;
 
-    /* ONE fabricated native coin */
+    /* ONE native coin: fabricated (spend-invalid) or the named existing
+     * one (spend-badauth); the amount below only sizes the output and fee */
     nodus_v2_coin_t coin;
     memset(&coin, 0, sizeof(coin));
-    if (nodus_random(coin.nul, 64) != 0) return -1;
+    if (coin_nul) memcpy(coin.nul, coin_nul, 64);
+    else if (nodus_random(coin.nul, 64) != 0) return -1;
     coin.amount = RPC_FAKE_COIN_RAW;
     coin.kind   = 0;            /* native */
     coin.used   = 0;
@@ -383,7 +419,8 @@ static void *worker_main(void *arg) {
     struct worker *w = (struct worker *)arg;
     while (atomic_load(&g_running)) {
         switch (w->mode) {
-        case MODE_SPEND_INVALID: do_spend_once(w);   break;
+        case MODE_SPEND_INVALID:
+        case MODE_SPEND_BADAUTH: do_spend_once(w);   break;
         case MODE_V3_BLOCK:      do_v3_block_once(w); break;
         case MODE_BALANCE:       do_balance_once(w);  break;
         }
@@ -464,14 +501,16 @@ static void *pipeline_sender_main(void *arg) {
 static void usage(void) {
     fprintf(stderr,
       "Usage: stagef_rpc_flood --host 127.0.0.1 --port <client port>\n"
-      "                        --mode {spend-invalid|v3-block|balance}\n"
+      "                        --mode {spend-invalid|spend-badauth|v3-block|balance}\n"
       "                        [--sessions S (1..19, default 19)]\n"
       "                        [--threads T (1..64 per session, default 32)]\n"
       "                        [--seconds D (default 20)]\n"
       "                        [--height H (v3-block; default the tip)]\n"
       "                        [--owner HEX128 (balance; required)]\n"
+      "                        [--coin HEX128 (spend-badauth; required: the 64-byte\n"
+      "                           nullifier of a coin that EXISTS in committed state)]\n"
       "                        [--pipeline N (1..4096; non-waiting mode,\n"
-      "                           spend-invalid only — fire frames, do not\n"
+      "                           spend-invalid / spend-badauth only — fire frames, do not\n"
       "                           wait; answers are NOT counted)]\n"
       "                        [--rate R (pipeline frames/s per session,\n"
       "                           default 2000)]\n"
@@ -493,7 +532,8 @@ int main(int argc, char **argv) {
      * line in the redirected log; fully buffered, it appears only at exit */
     setvbuf(stdout, NULL, _IOLBF, 0);
     const char *host = "127.0.0.1";
-    const char *mode_s = NULL, *owner_hex = NULL, *stats_path = NULL;
+    const char *mode_s = NULL, *owner_hex = NULL, *stats_path = NULL, *coin_hex = NULL;
+    uint8_t coin_nul[64];
     uint64_t port = 0, sessions = 19, threads = 32, seconds = 20, height = 0;
     uint64_t pipeline = 0, rate = 2000;
     int have_height = 0;
@@ -508,6 +548,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--seconds")  && i + 1 < argc) { if (parse_u64(argv[++i], &seconds))  { usage(); return 1; } }
         else if (!strcmp(a, "--height")   && i + 1 < argc) { if (parse_u64(argv[++i], &height))   { usage(); return 1; } have_height = 1; }
         else if (!strcmp(a, "--owner")    && i + 1 < argc) owner_hex = argv[++i];
+        else if (!strcmp(a, "--coin")     && i + 1 < argc) coin_hex = argv[++i];
         else if (!strcmp(a, "--pipeline") && i + 1 < argc) { if (parse_u64(argv[++i], &pipeline)) { usage(); return 1; } }
         else if (!strcmp(a, "--rate")     && i + 1 < argc) { if (parse_u64(argv[++i], &rate))     { usage(); return 1; } }
         else if (!strcmp(a, "--stats-file") && i + 1 < argc) stats_path = argv[++i];
@@ -516,9 +557,10 @@ int main(int argc, char **argv) {
 
     enum rpc_mode mode;
     if      (mode_s && !strcmp(mode_s, "spend-invalid")) mode = MODE_SPEND_INVALID;
+    else if (mode_s && !strcmp(mode_s, "spend-badauth")) mode = MODE_SPEND_BADAUTH;
     else if (mode_s && !strcmp(mode_s, "v3-block"))      mode = MODE_V3_BLOCK;
     else if (mode_s && !strcmp(mode_s, "balance"))       mode = MODE_BALANCE;
-    else { fprintf(stderr, "--mode must be spend-invalid | v3-block | balance\n"); usage(); return 1; }
+    else { fprintf(stderr, "--mode must be spend-invalid | spend-badauth | v3-block | balance\n"); usage(); return 1; }
 
     if (port == 0 || port > 65535) { fprintf(stderr, "--port must be 1..65535\n"); return 1; }
     if (sessions < 1 || sessions > 19) { fprintf(stderr, "--sessions must be 1..19 (20 connections per IP cap, nodus_tcp.c:1069)\n"); return 1; }
@@ -528,9 +570,31 @@ int main(int argc, char **argv) {
         fprintf(stderr, "balance mode needs --owner <128 lowercase hex>\n");
         return 1;
     }
+    if (mode == MODE_SPEND_BADAUTH) {
+        /* 128 hex characters = the 64-byte nullifier of an existing coin */
+        if (!coin_hex || strlen(coin_hex) != 128) {
+            fprintf(stderr, "spend-badauth mode needs --coin <128 hex> (the nullifier of a coin that exists in committed state)\n");
+            return 1;
+        }
+        for (int k = 0; k < 64; k++) {
+            unsigned int b = 0;
+            char pair[3] = { coin_hex[2 * k], coin_hex[2 * k + 1], '\0' };
+            char *end = NULL;
+            b = (unsigned int)strtoul(pair, &end, 16);
+            if (!end || *end != '\0' ||
+                !isxdigit((unsigned char)pair[0]) || !isxdigit((unsigned char)pair[1])) {
+                fprintf(stderr, "--coin is not 128 hex characters\n");
+                return 1;
+            }
+            coin_nul[k] = (uint8_t)b;
+        }
+    } else if (coin_hex) {
+        fprintf(stderr, "--coin is spend-badauth only\n");
+        return 1;
+    }
     if (pipeline != 0) {
-        if (mode != MODE_SPEND_INVALID) {
-            fprintf(stderr, "--pipeline is spend-invalid only (it fires the dnac_spend frame non-waiting)\n");
+        if (!is_spend_mode(mode)) {
+            fprintf(stderr, "--pipeline is spend-invalid / spend-badauth only (it fires the dnac_spend frame non-waiting)\n");
             return 1;
         }
         if (pipeline > 4096) { fprintf(stderr, "--pipeline N must be 1..4096\n"); return 1; }
@@ -591,7 +655,7 @@ int main(int argc, char **argv) {
     /* ── mode-specific setup ─────────────────────────────────────────── */
     uint8_t chain32[DNA_CHAIN_ID_LEN];
 
-    if (mode == MODE_SPEND_INVALID) {
+    if (is_spend_mode(mode)) {
         bool has32 = false;
         if (nodus_client_dnac_chain_id32(&clients[0], &has32, chain32) != 0 || !has32) {
             fprintf(stderr, "this node is not on a version-3 chain (no chain_id32)\n");
@@ -619,7 +683,8 @@ int main(int argc, char **argv) {
         if (!builts || !spks || !ssigs) { fprintf(stderr, "out of memory\n"); goto cleanup; }
         for (uint64_t s = 0; s < S; s++) {
             const nodus_identity_t *id = &ids[s / 4];
-            if (flood_build_invalid_spend(id, &rs, chain32, tip, gas_price, &builts[s]) != 0) {
+            if (flood_build_invalid_spend(id, &rs, chain32, tip, gas_price,
+                                         mode == MODE_SPEND_BADAUTH ? coin_nul : NULL, &builts[s]) != 0) {
                 fprintf(stderr, "session %" PRIu64 ": envelope build failed\n", s);
                 goto cleanup;
             }
@@ -636,6 +701,17 @@ int main(int argc, char **argv) {
             int rc = nodus_client_dnac_spend_ex(&clients[0], builts[0].wire_id,
                         builts[0].env, (uint32_t)builts[0].env_len,
                         &spks[0], &ssigs[0], 0, &sres, msg, sizeof(msg));
+            unsigned int first_code = 0;
+            if (mode == MODE_SPEND_BADAUTH && rc != 0 &&
+                sscanf(msg, "CheckTx code %u", &first_code) == 1 &&
+                first_code == RPC_CHECKTX_INPUT_ABSENT) {
+                /* the named coin is not in committed state on this node:
+                 * the load would be the unadapted flood, not this mode */
+                fprintf(stderr, "[proof] spend-badauth: the first submission was refused with the "
+                        "input-absent code %u (node=\"%s\") — the --coin is not in committed "
+                        "state on this node; aborting\n", first_code, msg);
+                goto cleanup;
+            }
             if (rc != 0 && strncmp(msg, "CheckTx", 7) == 0) {
                 printf("[proof] first submission reached CheckTx and was "
                        "refused: rc=%d node=\"%s\" (tip %" PRIu64 ", gas_price "
@@ -690,7 +766,7 @@ int main(int argc, char **argv) {
                 w->mode   = mode;
                 w->height = height;
                 w->owner_hex = owner_hex;
-                if (mode == MODE_SPEND_INVALID) {
+                if (is_spend_mode(mode)) {
                     w->env     = builts[s].env;
                     w->env_len = builts[s].env_len;
                     w->wire_id = builts[s].wire_id;
@@ -803,7 +879,7 @@ int main(int argc, char **argv) {
     setup_rc = 0;
 
 cleanup:
-    if (mode == MODE_SPEND_INVALID && builts) {
+    if (is_spend_mode(mode) && builts) {
         for (uint64_t s = 0; s < S; s++) nodus_v2_spend_built_free(&builts[s]);
     }
     free(builts); free(spks); free(ssigs);

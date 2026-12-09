@@ -50,7 +50,22 @@
 #                            STAGEF_PUMP_SUBMIT_NODE (1) — the pump drives
 #                            the chain from those; this bench refuses at
 #                            once otherwise.
-#     STAGEF_FLOOD_MODE      spend-invalid (default) | v3-block | balance.
+#     STAGEF_FLOOD_MODE      spend-invalid (default) | spend-badauth | v3-block
+#                            | balance. spend-invalid is the UNADAPTED
+#                            flood (a fabricated input); spend-badauth the
+#                            ADAPTED one (HF-11 plan §7.4 "flood bench
+#                            before/after with the unadapted AND adapted
+#                            flood"): the input is a coin that EXISTS on the
+#                            victim, read by this script from the victim's
+#                            utxo_set (one whose owner is neither a pump
+#                            identity nor the pump funder), signed by the
+#                            tool's ephemeral key. The Z-49 input-existence
+#                            pre-check passes it; the signature verifies;
+#                            execution refuses it at the ownership check
+#                            (stagef_rpc_flood header). Run the bench once
+#                            per mode, on a build WITH and a build WITHOUT
+#                            the pre-check, and compare the victim CPU /
+#                            tip lag columns; this script asserts nothing.
 #     STAGEF_FLOOD_SESSIONS  S, 1..19 (default 19 — 20 connections per IP
 #                            is the server cap, NODUS_MAX_CONNS_PER_IP
 #                            in nodus_tcp.h:29).
@@ -60,7 +75,8 @@
 #                            30). A LENGTH, never a correctness bound:
 #                            every wait inside is progress-bounded.
 #     STAGEF_FLOOD_PIPELINE  empty = off (default). N (1..4096) turns on the
-#                            tool's NON-WAITING mode (spend-invalid only):
+#                            tool's NON-WAITING mode (spend-invalid and
+#                            spend-badauth only):
 #                            one sender thread per session fires dnac_spend
 #                            frames without waiting for answers, in bursts
 #                            of N. Answers are NOT counted in this mode (the
@@ -175,11 +191,11 @@ case "$HEIGHTS"  in ''|*[!0-9]*) die "STAGEF_FLOOD_HEIGHTS must be an integer (g
 [ "$SESSIONS" -ge 1 ] && [ "$SESSIONS" -le 19 ] || die "STAGEF_FLOOD_SESSIONS must be 1..19"
 [ "$THREADS"  -ge 1 ] && [ "$THREADS"  -le 64 ] || die "STAGEF_FLOOD_THREADS must be 1..64"
 [ "$HEIGHTS"  -ge 2 ] || die "STAGEF_FLOOD_HEIGHTS must be >= 2 (a window needs an interval)"
-case "$MODE" in spend-invalid|v3-block|balance) ;; *) die "STAGEF_FLOOD_MODE must be spend-invalid | v3-block | balance" ;; esac
+case "$MODE" in spend-invalid|spend-badauth|v3-block|balance) ;; *) die "STAGEF_FLOOD_MODE must be spend-invalid | spend-badauth | v3-block | balance" ;; esac
 if [ -n "$PIPELINE" ]; then
     case "$PIPELINE" in ''|*[!0-9]*) die "STAGEF_FLOOD_PIPELINE must be an integer 1..4096 (got '$PIPELINE')" ;; esac
     [ "$PIPELINE" -ge 1 ] && [ "$PIPELINE" -le 4096 ] || die "STAGEF_FLOOD_PIPELINE must be 1..4096"
-    [ "$MODE" = spend-invalid ] || die "STAGEF_FLOOD_PIPELINE (non-waiting mode) is spend-invalid only (it fires the dnac_spend frame); unset it or set STAGEF_FLOOD_MODE=spend-invalid"
+    [ "$MODE" = spend-invalid ] || [ "$MODE" = spend-badauth ] || die "STAGEF_FLOOD_PIPELINE (non-waiting mode) is spend-invalid / spend-badauth only (it fires the dnac_spend frame); unset it or set STAGEF_FLOOD_MODE=spend-invalid"
     case "$RATE" in ''|*[!0-9]*) die "STAGEF_FLOOD_RATE must be an integer >= 1 (got '$RATE')" ;; esac
     [ "$RATE" -ge 1 ] || die "STAGEF_FLOOD_RATE must be >= 1"
 fi
@@ -206,6 +222,29 @@ if [ "${has_v2:-0}" = "0" ]; then
     exit 99
 fi
 [ -s "$BASE_DIR/pids.txt" ] || die "no $BASE_DIR/pids.txt"
+
+# spend-badauth: the coin the adapted flood names — it must EXIST in committed state on the
+# victim (the pre-check reads the victim's own state) and must not be spent by the pump during
+# the run (else the flood turns into the unadapted one mid-window): any native coin whose owner
+# is neither a pump identity ($BASE_DIR/v2pump, v2pump2..K) nor the pump funder node. The tool's
+# first answer re-proves existence (an input-absent refusal aborts it); the coin is read back
+# after phase B.
+FLOOD_COIN=""
+coin_present() {   # HEX128 — 1 if the victim's utxo_set holds the nullifier
+    sqlite3 -readonly "$VICTIM_DB" "SELECT COUNT(*) FROM utxo_set WHERE lower(hex(nullifier)) = '$1';" 2>/dev/null || echo ERR
+}
+if [ "$MODE" = spend-badauth ]; then
+    excl="'$(tr -d '[:space:]' < "$BASE_DIR/node$STAGEF_PUMP_FUNDER_NODE/identity/nodus.fp")'"
+    for pd in "$BASE_DIR"/v2pump*; do
+        [ -s "$pd/identity/nodus.fp" ] && excl="$excl,'$(tr -d '[:space:]' < "$pd/identity/nodus.fp")'"
+    done
+    FLOOD_COIN=$(sqlite3 -readonly "$VICTIM_DB" \
+        "SELECT lower(hex(nullifier)) FROM utxo_set
+          WHERE token_id = zeroblob(64) AND owner NOT IN ($excl)
+          ORDER BY nullifier LIMIT 1;" 2>/dev/null || true)
+    [[ "$FLOOD_COIN" =~ ^[0-9a-f]{128}$ ]] || die "spend-badauth: no native coin owned by a non-pump, non-funder identity on victim node$VICTIM's utxo_set (read: '$FLOOD_COIN') — the adapted flood needs an existing coin the pump will not spend"
+    echo "[ok] spend-badauth: the flood names coin ${FLOOD_COIN:0:16}... (present on victim node$VICTIM)"
+fi
 
 VICTIM_PORT=$(stagef_tcp_port "$VICTIM")
 FLOOD_DIR="$BASE_DIR/rpcflood"
@@ -313,6 +352,8 @@ run_phase() {
             funder_fp=$(cat "$BASE_DIR/node$STAGEF_PUMP_FUNDER_NODE/identity/nodus.fp" 2>/dev/null || true)
             [ "${#funder_fp}" = 128 ] || die "$P: could not read funder fp for balance mode"
             extra=(--owner "$funder_fp")
+        elif [ "$MODE" = spend-badauth ]; then
+            extra=(--coin "$FLOOD_COIN")
         fi
         # non-waiting pipeline mode (spend-invalid only): fire frames at
         # RATE/s per session in bursts of PIPELINE; answers are not counted
@@ -461,6 +502,11 @@ echo "[ok] phase A (baseline, no flood): driving $HEIGHTS heights"
 run_phase A 0
 echo "[ok] phase B (flood: $MODE, ${SESSIONS}x${THREADS} on node$VICTIM:$VICTIM_PORT): driving $HEIGHTS heights"
 run_phase B 1
+if [ "$MODE" = spend-badauth ]; then
+    # a coin spent during the window would have turned the rest of the flood into the unadapted one
+    [ "$(coin_present "$FLOOD_COIN")" = 1 ] || die "spend-badauth: the named coin ${FLOOD_COIN:0:16}... is no longer in victim node$VICTIM's utxo_set after phase B (or the read failed) — part of the window was the unadapted flood; the measurement is invalid"
+    echo "[ok] spend-badauth: the named coin was still present after phase B"
+fi
 
 # wait for the victim to catch up (progress-bounded), then 7/7 at the floor
 echo "[ok] waiting for victim node$VICTIM to catch up to the reference tip"
