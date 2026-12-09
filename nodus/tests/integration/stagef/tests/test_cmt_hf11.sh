@@ -171,6 +171,10 @@
 #     (nodus_witness_chain_config.c); a defect in a path that id does not touch
 #     is invisible to the comparison.
 #   - When the CYCLE part did not run (E = 720, STAGEF_HF11_EDGE_ONLY, or the production window without STAGEF_HF11_FULL_WINDOW) its clauses did not run: rc 99.
+#   - MIXED waits, before its first vote, until node 1's upgrade gauge shows a
+#     connected peer for every other seat (the approvals travel only over those
+#     connections). The gauge is node-local display data, used here as a
+#     readiness signal only — it proves nothing about the chain.
 #   - nodus-cli's pre-checks refuse a doomed proposal before it is sent; this
 #     scenario therefore cannot show the chain's OWN verdict on those (the
 #     unit tests test_gov_vote.c do).
@@ -627,6 +631,29 @@ if [ "$MIXED" = 1 ]; then
         restart_on "$n" "$SRV" "$SRV_G7"
         tip_now 1; wait_height_s "$(db_of "$n")" "$TIPV" 3 || die "node$n did not catch up after the upgrade (stuck at $WH_TIP)"
     done
+    # Every vote below is collected by node 1 over its EXISTING witness-port (4004) connections only
+    # (nodus_witness_chain_config.c: a seat without one is "not connected", no dial). Catching up
+    # needs only 5 of 7 seats, so after six back-to-back restarts node 1 can be caught up while
+    # still redialling the last ones (cmt_p2p_switch.c reconnect: 5 s + up to 3 s per attempt,
+    # CMT_P2P_RECONNECT_INTERVAL_NS / CMT_P2P_DIAL_RANDOMIZER_INTERVAL_MS) — observed 2026-12-09:
+    # "Round 1: 4/7 approved", seats of nodes 4-6 "SKIP (this node has no connection to the seat)".
+    # Wait until node 1's upgrade gauge (the same peer set, nodus_witness_p2p_build_by_pk) counts
+    # no seat as "unknown (no connected peer)": bounded by 40 one-second reads (five reconnect
+    # intervals); a mesh that never forms FAILs. The gauge answers NOT_FOUND while the tip is in
+    # epoch 0 (no snapshot; nodus_witness_handlers.c dnac_upgrade_gauge), so the chain is first
+    # pumped into epoch 1 (the votes below place their heights from the tip they read).
+    pump_to $(( E + 1 )); wait_all $(( E + 1 ))
+    mesh_ok=0
+    for _ in $(seq 1 40); do
+        "$CLI" -s 127.0.0.1 -p "$(stagef_tcp_port 1)" governance status > "$LOGD/status_node1_mesh.log" 2>&1 || true
+        if grep -Eq '^  unknown \(no connected peer\) +power [0-9]+ +seats 0$' "$LOGD/status_node1_mesh.log" &&
+           [ "$(grep -c '^  seat [0-9].* peer ' "$LOGD/status_node1_mesh.log")" = $(( N - 1 )) ]; then
+            mesh_ok=1; break
+        fi
+        sleep 1
+    done
+    [ "$mesh_ok" = 1 ] || { cat "$LOGD/status_node1_mesh.log" >&2; die "node1 is not connected to every other seat 40 s after the rolling upgrade (see $LOGD/status_node1_mesh.log)"; }
+    echo "[ok] MIXED: node1 holds a witness-port connection to all $(( N - 1 )) other seats (upgrade gauge: no unknown seat)"
 fi
 
 # ── 2. the votes to generation 7 (test_cmt_hf10.sh's, compacted) ────
