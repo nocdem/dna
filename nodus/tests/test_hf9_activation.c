@@ -423,7 +423,7 @@ static uint64_t eff_ok(uint64_t floor_h) {
 
 static void t_param24(void) {
     const uint8_t P = (uint8_t)DNAC_CFG_RULESET_GEN_TRIE;
-    CHECK(P == 24u && DNAC_CFG_PARAM_MAX_ID == 26); OK();
+    CHECK(P == 24u && DNAC_CFG_PARAM_MAX_ID == 27); OK();
     CHECK(dnac_cfg_param_read_by_consensus(P)); OK();
     /* scalar: exactly D6 */
     CHECK(nodus_chain_config_scalar_rules(

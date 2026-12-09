@@ -139,9 +139,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* A failed check names itself on BOTH streams (a runner that keeps only
+ * stdout used to see the output stop silently) and flushes before exit. */
 #define CHECK(cond) do { \
-    if (!(cond)) { fprintf(stderr, "CHECK fail at %s:%d: %s\n", \
-        __FILE__, __LINE__, #cond); exit(1); } } while (0)
+    if (!(cond)) { \
+        fprintf(stderr, "CHECK fail at %s:%d: %s\n", \
+                __FILE__, __LINE__, #cond); \
+        printf("CHECK fail at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        fflush(stdout); fflush(stderr); exit(1); } } while (0)
 
 #define E_LEN   ((uint64_t)DNAC_EPOCH_LENGTH)
 #define I64MAX  ((uint64_t)INT64_MAX)

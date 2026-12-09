@@ -378,9 +378,10 @@ static int fx_open(fixture_t *fx) {
         return -1;
     {
         uint32_t ver = 0;
-        if (nodus_witness_db_migrate_v2s21(fx->w) != 0 ||
+        /* HF-11: the genesis seeder's reopen climbs to the live rung S22 */
+        if (nodus_witness_db_migrate_v2s22(fx->w) != 0 ||
             nodus_witness_db_schema_version(fx->w, &ver) != 0 ||
-            ver != NODUS_V2_SCHEMA_VERSION_S21)
+            ver != NODUS_V2_SCHEMA_VERSION_S22)
             return -1;
     }
     return 0;

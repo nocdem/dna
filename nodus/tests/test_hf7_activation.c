@@ -379,8 +379,8 @@ static uint64_t eff_ok(uint64_t floor_h) {
 static void t_vote_rules(void) {
     const uint8_t P = (uint8_t)DNAC_CFG_RULESET_GEN_ROOTS;
     /* 22 is no longer the last id: the ML-DSA-87 precompile vote took 23,
-     * HF-9 24 and 25 */
-    CHECK(P == 22u && DNAC_CFG_PARAM_MAX_ID == 26); OK();
+     * HF-9 24 and 25, HF-10 26, HF-11 27 */
+    CHECK(P == 22u && DNAC_CFG_PARAM_MAX_ID == 27); OK();
     CHECK(dnac_cfg_param_read_by_consensus(P)); OK();
     /* scalar: exactly D5 */
     CHECK(nodus_chain_config_scalar_rules(

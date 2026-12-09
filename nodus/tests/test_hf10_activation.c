@@ -561,9 +561,12 @@ static int fx_open(fixture_t *fx, const char *tag, int s21, uint64_t v26,
      * schema climbed at open, before the param-26 vote's A). */
     if (s21) {
         uint32_t ver = 0;
-        if (nodus_witness_db_migrate_v2s21(fx->w) != 0 ||
+        /* HF-11: the genesis seeder's production reopen now climbs the
+         * chain to the live rung S22 (the S21 -> S22 rung is idempotent
+         * here); the gen-7 edge accepts S21 or S22, the third gate stays 0 */
+        if (nodus_witness_db_migrate_v2s22(fx->w) != 0 ||
             nodus_witness_db_schema_version(fx->w, &ver) != 0 ||
-            ver != NODUS_V2_SCHEMA_VERSION_S21)
+            ver != NODUS_V2_SCHEMA_VERSION_S22)
             return -1;
     }
     return nodus_witness_v2_chain_id(fx->w, fx->chain32);
