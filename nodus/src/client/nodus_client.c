@@ -8,6 +8,7 @@
  */
 
 #include "nodus/nodus.h"
+#include "nodus/nodus_client_gov.h"   /* HF-11: dnac_gov_proposals, dnac_upgrade_gauge */
 #include "transport/nodus_tcp.h"
 #include "server/nodus_inter_session.h"   /* the 4001 secret-connection module */
 #include "protocol/nodus_tier2.h"
@@ -7074,6 +7075,438 @@ int nodus_client_dnac_ruleset_info(nodus_client_t *client,
     memset(out, 0, sizeof(*out));
     return hf4_query(client, "dnac_ruleset_info", NULL, NULL,
                      hf4_dec_ruleset, out);
+}
+
+/* ── HF-11 governance call bytes (nodus_client_gov.h) ─────────────────── */
+
+static void gov_put64(uint8_t *p, uint64_t v)
+{
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (56 - 8 * i));
+}
+
+static void gov_put32(uint8_t *p, uint32_t v)
+{
+    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (24 - 8 * i));
+}
+
+void nodus_cc_call_encode(uint8_t out[NODUS_CC_CALL_LEN], uint8_t param_id,
+                          uint64_t new_value, uint64_t effective,
+                          uint64_t nonce, uint64_t signed_at,
+                          uint64_t valid_before)
+{
+    out[0] = param_id;
+    gov_put64(out + 1, new_value);
+    gov_put64(out + 9, effective);
+    gov_put64(out + 17, nonce);
+    gov_put64(out + 25, signed_at);
+    gov_put64(out + 33, valid_before);
+}
+
+void nodus_gov_propose_call(uint8_t out[NODUS_GOV_PROPOSE_CALL_LEN],
+                            uint8_t param_id, uint64_t new_value,
+                            uint64_t effective, uint64_t nonce,
+                            uint64_t signed_at, uint64_t valid_before,
+                            uint32_t seat)
+{
+    nodus_cc_call_encode(out, param_id, new_value, effective, nonce,
+                         signed_at, valid_before);
+    gov_put32(out + NODUS_CC_CALL_LEN, seat);
+}
+
+void nodus_gov_vote_call(uint8_t out[NODUS_GOV_VOTE_CALL_LEN],
+                         uint32_t param_id, uint64_t effective,
+                         uint8_t option, uint32_t seat)
+{
+    gov_put32(out, param_id);
+    gov_put64(out + 4, effective);
+    out[12] = option;
+    gov_put32(out + 13, seat);
+}
+
+/* ── HF-11 governance reads: dnac_gov_proposals, dnac_upgrade_gauge ──────
+ * (include/nodus/nodus_client_gov.h; wire in nodus_witness_handlers.c).
+ * Strict like every v3d_* decoder: every key exactly once, every value in
+ * its stated range, truncation refused, dec.error checked at the end. */
+
+/** A printable-ASCII text of at most cap - 1 characters (no NUL). */
+static int v3d_tstr_cap(cbor_decoder_t *d, size_t cap, char *out)
+{
+    cbor_item_t v;
+    if (v3d_next(d, &v) != 0 || v.type != CBOR_ITEM_TSTR ||
+        v.tstr.len >= cap)
+        return -1;
+    for (size_t j = 0; j < v.tstr.len; j++)
+        if ((uint8_t)v.tstr.ptr[j] < 32u || (uint8_t)v.tstr.ptr[j] > 126u)
+            return -1;
+    memcpy(out, v.tstr.ptr, v.tstr.len);
+    out[v.tstr.len] = '\0';
+    return 0;
+}
+
+/** One proposal map: exactly the 15 keys. */
+static int gov_dec_proposal(cbor_decoder_t *d, nodus_gov_proposal_t *p)
+{
+    cbor_item_t m, k;
+    v3d_keys_t ks;
+    uint64_t v;
+    unsigned have = 0;
+    memset(&ks, 0, sizeof(ks));
+    if (v3d_next(d, &m) != 0 || m.type != CBOR_ITEM_MAP || m.count != 15)
+        return -1;
+    for (size_t i = 0; i < m.count; i++) {
+        if (v3d_key(d, &ks, &k) != 0) return -1;
+        if (KEY_EQ(k, "pid")) {
+            if (v3d_u64(d, 255, &v) != 0) return -1;
+            p->param_id = (uint32_t)v; have |= 1u << 0;
+        } else if (KEY_EQ(k, "eff")) {
+            if (v3d_u64(d, UINT64_MAX, &p->effective) != 0) return -1;
+            have |= 1u << 1;
+        } else if (KEY_EQ(k, "nv")) {
+            if (v3d_u64(d, UINT64_MAX, &p->new_value) != 0) return -1;
+            have |= 1u << 2;
+        } else if (KEY_EQ(k, "ph")) {
+            if (v3d_u64(d, UINT64_MAX, &p->proposal_height) != 0) return -1;
+            have |= 1u << 3;
+        } else if (KEY_EQ(k, "t")) {
+            if (v3d_u64(d, UINT64_MAX, &p->tally_height) != 0) return -1;
+            have |= 1u << 4;
+        } else if (KEY_EQ(k, "nc")) {
+            if (v3d_u64(d, UINT64_MAX, &p->nonce) != 0) return -1;
+            have |= 1u << 5;
+        } else if (KEY_EQ(k, "pr")) {
+            if (v3d_b64(d, p->proposer) != 0) return -1;
+            have |= 1u << 6;
+        } else if (KEY_EQ(k, "st")) {
+            if (v3d_u64(d, 5, &v) != 0 || v < 2) return -1;
+            p->status = (uint8_t)v; have |= 1u << 7;
+        } else if (KEY_EQ(k, "nvt")) {
+            if (v3d_u64(d, UINT32_MAX, &v) != 0) return -1;
+            p->votes = (uint32_t)v; have |= 1u << 8;
+        } else if (KEY_EQ(k, "src")) {
+            if (v3d_u64(d, 2, &v) != 0) return -1;
+            p->weighed = (uint8_t)v; have |= 1u << 9;
+        } else if (KEY_EQ(k, "y")) {
+            if (v3d_u64(d, UINT64_MAX, &p->yes) != 0) return -1;
+            have |= 1u << 10;
+        } else if (KEY_EQ(k, "n")) {
+            if (v3d_u64(d, UINT64_MAX, &p->no) != 0) return -1;
+            have |= 1u << 11;
+        } else if (KEY_EQ(k, "a")) {
+            if (v3d_u64(d, UINT64_MAX, &p->abstain) != 0) return -1;
+            have |= 1u << 12;
+        } else if (KEY_EQ(k, "v")) {
+            if (v3d_u64(d, UINT64_MAX, &p->veto) != 0) return -1;
+            have |= 1u << 13;
+        } else if (KEY_EQ(k, "tot")) {
+            if (v3d_u64(d, UINT64_MAX, &p->total_power) != 0) return -1;
+            have |= 1u << 14;
+        } else {
+            return -1;                  /* exactly these 15 keys           */
+        }
+    }
+    return have == 0x7FFFu ? 0 : -1;
+}
+
+int nodus_gov_proposals_decode(const uint8_t *raw, size_t raw_len,
+                               nodus_gov_proposals_t *out)
+{
+    cbor_decoder_t dec;
+    size_t         mc;
+    v3d_keys_t     ks;
+    cbor_item_t    k, arr;
+    uint64_t       v;
+    unsigned       have = 0;
+
+    if (!raw || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    memset(&ks, 0, sizeof(ks));
+    if (find_response_map(raw, raw_len, &dec, &mc) != 0) goto bad;
+    if (mc > V3D_MAX_KEYS || mc > v3d_left(&dec) / 2) goto bad;
+    for (size_t i = 0; i < mc; i++) {
+        if (v3d_key(&dec, &ks, &k) != 0) goto bad;
+        if (KEY_EQ(k, "tip")) {
+            if (v3d_u64(&dec, UINT64_MAX, &out->tip) != 0) goto bad;
+            have |= 1u;
+        } else if (KEY_EQ(k, "tb")) {
+            if (v3d_u64(&dec, 1, &v) != 0) goto bad;
+            out->tables = (uint8_t)v; have |= 2u;
+        } else if (KEY_EQ(k, "tp")) {
+            if (v3d_u64(&dec, UINT64_MAX, &out->total_power) != 0) goto bad;
+            have |= 4u;
+        } else if (KEY_EQ(k, "more")) {
+            if (v3d_u64(&dec, 1, &v) != 0) goto bad;
+            out->more = (uint8_t)v; have |= 8u;
+        } else if (KEY_EQ(k, "props")) {
+            if (v3d_next(&dec, &arr) != 0 || arr.type != CBOR_ITEM_ARRAY ||
+                arr.count > NODUS_GOV_PROPOSALS_MAX)
+                goto bad;
+            for (size_t j = 0; j < arr.count; j++)
+                if (gov_dec_proposal(&dec, &out->props[j]) != 0) goto bad;
+            out->count = (uint32_t)arr.count;
+            have |= 16u;
+        } else if (v3d_skip(&dec, 0) != 0) {
+            goto bad;
+        }
+    }
+    if (have != 31u || dec.error) goto bad;
+    /* no governance tables = nothing to list; a list needs the tables */
+    if (!out->tables && out->count != 0) goto bad;
+    return 0;
+bad:
+    memset(out, 0, sizeof(*out));
+    return -1;
+}
+
+/** One request with up to two optional uint arguments ("st", "p"), the
+ *  rest as hf4_query_x. */
+static int gov_query(nodus_client_t *client, const char *method,
+                     int st, int p,
+                     int (*decode)(const uint8_t *, size_t, void *),
+                     void *out)
+{
+    uint8_t *buf = malloc(CLIENT_BUF_SIZE);
+    if (!buf) return -1;
+    cbor_encoder_t enc;
+    cbor_encoder_init(&enc, buf, CLIENT_BUF_SIZE);
+    uint32_t txn = atomic_fetch_add(&client->next_txn, 1);
+    nodus_pending_t *req = alloc_pending(client, txn);
+    if (!req) { free(buf); return -1; }
+    enc_dnac_query(&enc, txn, client->token, method,
+                   (size_t)((st >= 0) + (p >= 0)));
+    if (st >= 0) { cbor_encode_cstr(&enc, "st"); cbor_encode_uint(&enc, (uint64_t)st); }
+    if (p >= 0)  { cbor_encode_cstr(&enc, "p");  cbor_encode_uint(&enc, (uint64_t)p); }
+    size_t len = cbor_encoder_len(&enc);
+    if (len == 0) { free_pending(client, req); free(buf); return -1; }
+    if (send_request(client, buf, len) != 0) {
+        free_pending(client, req); free(buf); return -1;
+    }
+    free(buf);
+    nodus_tier2_msg_t *resp = (nodus_tier2_msg_t *)req->response;
+    if (!wait_response(client, req, client->config.request_timeout_ms)) {
+        free_pending(client, req); return NODUS_ERR_TIMEOUT;
+    }
+    if (resp->type == 'e') {
+        int rc = client_error_rc(resp);
+        free_pending(client, req); return rc;
+    }
+    int drc = decode(req->raw_response, req->raw_response_len, out);
+    free_pending(client, req);
+    return drc == 0 ? 0 : NODUS_ERR_PROTOCOL_ERROR;
+}
+
+static int gov_dec_proposals(const uint8_t *r, size_t l, void *o) {
+    return nodus_gov_proposals_decode(r, l, (nodus_gov_proposals_t *)o);
+}
+static int gov_dec_gauge(const uint8_t *r, size_t l, void *o) {
+    return nodus_upgrade_gauge_decode(r, l, (nodus_upgrade_gauge_t *)o);
+}
+
+int nodus_client_dnac_gov_proposals(nodus_client_t *client, int status,
+                                    int param_id,
+                                    nodus_gov_proposals_t *out)
+{
+    if (!nodus_client_is_ready(client) || !out) return -1;
+    if (status > 5 || (status >= 0 && status < 2) || param_id > 255) return -1;
+    memset(out, 0, sizeof(*out));
+    return gov_query(client, "dnac_gov_proposals", status, param_id,
+                     gov_dec_proposals, out);
+}
+
+static int gauge_dec_seat(cbor_decoder_t *d, nodus_gauge_seat_t *s)
+{
+    cbor_item_t m, k;
+    v3d_keys_t ks;
+    uint64_t v;
+    unsigned have = 0;
+    memset(&ks, 0, sizeof(ks));
+    if (v3d_next(d, &m) != 0 || m.type != CBOR_ITEM_MAP || m.count != 5)
+        return -1;
+    for (size_t i = 0; i < m.count; i++) {
+        if (v3d_key(d, &ks, &k) != 0) return -1;
+        if (KEY_EQ(k, "fp")) {
+            if (v3d_b64(d, s->fingerprint) != 0) return -1;
+            have |= 1u;
+        } else if (KEY_EQ(k, "pw")) {
+            if (v3d_u64(d, UINT64_MAX, &s->power) != 0) return -1;
+            have |= 2u;
+        } else if (KEY_EQ(k, "st")) {
+            if (v3d_u64(d, NODUS_GAUGE_SEAT_UNKNOWN, &v) != 0) return -1;
+            s->state = (uint8_t)v; have |= 4u;
+        } else if (KEY_EQ(k, "ver")) {
+            if (v3d_tstr_cap(d, NODUS_GAUGE_VER_CAP, s->version) != 0)
+                return -1;
+            have |= 8u;
+        } else if (KEY_EQ(k, "app")) {
+            if (v3d_u64(d, UINT64_MAX, &s->app) != 0) return -1;
+            have |= 16u;
+        } else {
+            return -1;
+        }
+    }
+    if (have != 31u) return -1;
+    /* an unknown seat announced nothing */
+    if (s->state == NODUS_GAUGE_SEAT_UNKNOWN &&
+        (s->version[0] != '\0' || s->app != 0))
+        return -1;
+    return 0;
+}
+
+static int gauge_dec_build(cbor_decoder_t *d, nodus_gauge_build_t *b)
+{
+    cbor_item_t m, k;
+    v3d_keys_t ks;
+    uint64_t v;
+    unsigned have = 0;
+    memset(&ks, 0, sizeof(ks));
+    if (v3d_next(d, &m) != 0 || m.type != CBOR_ITEM_MAP || m.count != 4)
+        return -1;
+    for (size_t i = 0; i < m.count; i++) {
+        if (v3d_key(d, &ks, &k) != 0) return -1;
+        if (KEY_EQ(k, "ver")) {
+            if (v3d_tstr_cap(d, NODUS_GAUGE_VER_CAP, b->version) != 0)
+                return -1;
+            have |= 1u;
+        } else if (KEY_EQ(k, "app")) {
+            if (v3d_u64(d, UINT64_MAX, &b->app) != 0) return -1;
+            have |= 2u;
+        } else if (KEY_EQ(k, "pw")) {
+            if (v3d_u64(d, UINT64_MAX, &b->power) != 0) return -1;
+            have |= 4u;
+        } else if (KEY_EQ(k, "n")) {
+            if (v3d_u64(d, UINT32_MAX, &v) != 0) return -1;
+            b->seats = (uint32_t)v; have |= 8u;
+        } else {
+            return -1;
+        }
+    }
+    return have == 15u ? 0 : -1;
+}
+
+int nodus_upgrade_gauge_decode(const uint8_t *raw, size_t raw_len,
+                               nodus_upgrade_gauge_t *out)
+{
+    cbor_decoder_t dec;
+    size_t         mc;
+    v3d_keys_t     ks;
+    cbor_item_t    k, arr, um;
+    uint64_t       v;
+    unsigned       have = 0;
+
+    if (!raw || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    memset(&ks, 0, sizeof(ks));
+    if (find_response_map(raw, raw_len, &dec, &mc) != 0) goto bad;
+    if (mc > V3D_MAX_KEYS || mc > v3d_left(&dec) / 2) goto bad;
+    for (size_t i = 0; i < mc; i++) {
+        if (v3d_key(&dec, &ks, &k) != 0) goto bad;
+        if (KEY_EQ(k, "tip")) {
+            if (v3d_u64(&dec, UINT64_MAX, &out->tip) != 0) goto bad;
+            have |= 1u;
+        } else if (KEY_EQ(k, "tp")) {
+            if (v3d_u64(&dec, UINT64_MAX, &out->total_power) != 0) goto bad;
+            have |= 2u;
+        } else if (KEY_EQ(k, "seats")) {
+            if (v3d_next(&dec, &arr) != 0 || arr.type != CBOR_ITEM_ARRAY ||
+                arr.count > NODUS_GAUGE_SEATS_MAX)
+                goto bad;
+            for (size_t j = 0; j < arr.count; j++)
+                if (gauge_dec_seat(&dec, &out->seats[j]) != 0) goto bad;
+            out->n_seats = (uint32_t)arr.count;
+            have |= 4u;
+        } else if (KEY_EQ(k, "vers")) {
+            if (v3d_next(&dec, &arr) != 0 || arr.type != CBOR_ITEM_ARRAY ||
+                arr.count > NODUS_GAUGE_SEATS_MAX)
+                goto bad;
+            for (size_t j = 0; j < arr.count; j++)
+                if (gauge_dec_build(&dec, &out->builds[j]) != 0) goto bad;
+            out->n_builds = (uint32_t)arr.count;
+            have |= 8u;
+        } else if (KEY_EQ(k, "unk")) {
+            v3d_keys_t uks;
+            unsigned uh = 0;
+            memset(&uks, 0, sizeof(uks));
+            if (v3d_next(&dec, &um) != 0 || um.type != CBOR_ITEM_MAP ||
+                um.count != 2)
+                goto bad;
+            for (size_t j = 0; j < 2; j++) {
+                cbor_item_t uk;
+                if (v3d_key(&dec, &uks, &uk) != 0) goto bad;
+                if (KEY_EQ(uk, "pw")) {
+                    if (v3d_u64(&dec, UINT64_MAX, &out->unknown_power) != 0)
+                        goto bad;
+                    uh |= 1u;
+                } else if (KEY_EQ(uk, "n")) {
+                    if (v3d_u64(&dec, UINT32_MAX, &v) != 0) goto bad;
+                    out->unknown_seats = (uint32_t)v; uh |= 2u;
+                } else {
+                    goto bad;
+                }
+            }
+            if (uh != 3u) goto bad;
+            have |= 16u;
+        } else if (v3d_skip(&dec, 0) != 0) {
+            goto bad;
+        }
+    }
+    if (have != 31u || dec.error) goto bad;
+
+    /* The per-build rows must be exactly the seat rows grouped: ascending
+     * (version, app) with no repeat, each row's seats and power the sum of
+     * the connected / self seats that announced it, and every seat in one
+     * build row or in the unknown row. A reply that disagrees with itself
+     * is refused. */
+    {
+        uint64_t sum_pw = 0, unk_pw = 0, b_seats = 0;
+        uint32_t unk_n = 0;
+        for (uint32_t i = 0; i < out->n_seats; i++) {
+            const nodus_gauge_seat_t *s = &out->seats[i];
+            if (sum_pw + s->power < sum_pw) goto bad;
+            sum_pw += s->power;
+            if (s->state == NODUS_GAUGE_SEAT_UNKNOWN) {
+                if (unk_pw + s->power < unk_pw) goto bad;
+                unk_pw += s->power;
+                unk_n++;
+            }
+        }
+        if (sum_pw != out->total_power) goto bad;
+        if (unk_pw != out->unknown_power || unk_n != out->unknown_seats)
+            goto bad;
+        for (uint32_t j = 0; j < out->n_builds; j++) {
+            const nodus_gauge_build_t *b = &out->builds[j];
+            uint64_t pw = 0;
+            uint32_t n = 0;
+            if (j > 0) {
+                const nodus_gauge_build_t *a = &out->builds[j - 1];
+                const int c = strcmp(a->version, b->version);
+                if (c > 0 || (c == 0 && a->app >= b->app)) goto bad;
+            }
+            for (uint32_t i = 0; i < out->n_seats; i++) {
+                const nodus_gauge_seat_t *s = &out->seats[i];
+                if (s->state == NODUS_GAUGE_SEAT_UNKNOWN ||
+                    s->app != b->app || strcmp(s->version, b->version) != 0)
+                    continue;
+                if (pw + s->power < pw) goto bad;
+                pw += s->power;
+                n++;
+            }
+            if (pw != b->power || n != b->seats || n == 0) goto bad;
+            b_seats += n;
+        }
+        if (b_seats + out->unknown_seats != out->n_seats) goto bad;
+    }
+    return 0;
+bad:
+    memset(out, 0, sizeof(*out));
+    return -1;
+}
+
+int nodus_client_dnac_upgrade_gauge(nodus_client_t *client,
+                                    nodus_upgrade_gauge_t *out)
+{
+    if (!nodus_client_is_ready(client) || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    return gov_query(client, "dnac_upgrade_gauge", -1, -1, gov_dec_gauge,
+                     out);
 }
 
 int nodus_client_dnac_name_lookup(nodus_client_t *client, const char *name,

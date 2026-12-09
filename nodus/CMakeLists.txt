@@ -4584,6 +4584,42 @@ if(NODUS_EVM_ENABLED)
                                NODUS_WITNESS_INTERNAL_API
                                DNAC_TEST_KNOWS_ID_28=1)
     add_test(NAME test_gov_vote_id28 COMMAND test_gov_vote_id28)
+    # HF-11 part 2 (plan §2.5 steps 9, 10; §2.6): the read RPCs
+    # dnac_gov_proposals and dnac_upgrade_gauge through the real dispatcher
+    # against a real S22 database (sets, order, filters, cap, no write), the
+    # client decoders over the node's bytes and crafted refusals, and the
+    # call bytes nodus-cli builds fed to the chain's own GOV_PROPOSE /
+    # GOV_VOTE hooks (the hook half needs the generation-8 runtime table, so
+    # the whole target sits in the EVM-only block). No environment; compile
+    # flag DNAC_EPOCH_LENGTH (15 / 720 — read from the build).
+    register_witness_test(test_gov_rpc)
+    # HF-11 harness binary (plan §2.6, test_cmt_hf11.sh): a nodus-server
+    # whose id space ends at 28 (DNAC_TEST_KNOWS_ID_28, the test_gov_vote_id28
+    # arrangement) — a fleet node that KNOWS the next fork's test id 28; the
+    # ordinary nodus-server is the node that does not. TEST-ONLY: the flag is
+    # defined on this target alone, chain-config.c is compiled into it (the
+    # archive member of libnodus is then never pulled), nothing else differs,
+    # so D8, the ruleset hashes and the generation-8 table are the ordinary
+    # build's (the harness checks the startup lines). Never deployed.
+    add_executable(nodus-server-id28
+        tools/nodus-server.c
+        tools/nodus_node_config.c
+        tools/nodus_node_config_witness.c
+        tools/nodus_v2_gen_config.c
+        src/witness/nodus_witness_chain_config.c)
+    target_link_libraries(nodus-server-id28 nodus dsa nodus)
+    target_compile_options(nodus-server-id28 PRIVATE -Wall -Wextra
+                           -Wno-unused-parameter)
+    target_include_directories(nodus-server-id28 PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_compile_definitions(nodus-server-id28 PRIVATE
+                               NODUS_WITNESS_INTERNAL_API
+                               DNAC_TEST_KNOWS_ID_28=1)
+    if(JSONC_FOUND)
+        target_compile_definitions(nodus-server-id28 PRIVATE NODUS_HAS_JSONC)
+        target_include_directories(nodus-server-id28 PRIVATE ${JSONC_INCLUDE_DIRS})
+        target_link_libraries(nodus-server-id28 ${JSONC_LIBRARIES})
+    endif()
     # HF-10 WP4 (plan §8.1, T-6): Z-32 - the multisig descriptor bound into
     # what a kind-3 signer signs ("NDS.MSIGAUTH.v1"): the digest KATs, the
     # generation-6 control (the R11 descriptor swap is accepted), and the
