@@ -5869,6 +5869,159 @@ static int t_check_tx_conflicts(void)
  *
  * RED on 84f331f3: both variants were admitted (red-team F5).
  */
+/* ── BUGS.md Z-39: the CLAIM lane's counted class and work units ────────
+ * WHAT IT PROVES, through the application's own CheckTx on a version-3
+ * fixture with a committed distribution (build_claim_n):
+ *   · a claim refused BECAUSE its dsa87 signature failed is code 103 (the
+ *     counted class) and costs one work unit inside a gossip scope;
+ *   · a valid claim costs one unit too (the verification ran);
+ *   · a claim refused EARLIER than the signature — a broken Merkle proof,
+ *     a public key that does not bind to the leaf destination — is the
+ *     uncounted REJECTED and costs zero units (the signature is never
+ *     reached);
+ *   · `nodus_witness_v2_claim_admit` itself answers exactly as before on
+ *     those inputs (0 / -1 / -1 / -1) and its thread-local probe reads
+ *     VERIFIED / FAILED / NONE / NONE — the probe is a side channel only.
+ * HOW IT CAN FALSELY PASS: 103 is a literal mirror; a build whose claim
+ * lane never reached the signature would fail the "one unit" checks, one
+ * that counted everything would fail the zero-unit ones. NOT covered: a
+ * REPLAY of a COMMITTED claim (spent-set step, which runs after the
+ * signature in claim_admit) — the fixture commits no claim; the order is
+ * read in nodus_witness_v2_claims.c (step 7 signature, step 9 spent).
+ * Leaves nothing behind (own tmp dir). Compile flags: none. */
+#define Z39C_CODE_BAD_SIG     ((uint32_t)103)   /* mirrored literal */
+#define Z39C_CLAIM_BAD_SIG    1
+#define Z39C_CLAIM_BAD_MERKLE 2
+#define Z39C_CLAIM_BAD_PK     3
+
+/** Decode the claim bytes, damage one field, re-encode (canonical, so the
+ *  admission lane's canonicality check passes). @return 0 / -1. */
+static int z39_claim_mutate(const uint8_t *in, size_t len, int what,
+                            uint8_t *out, size_t cap, size_t *olen)
+{
+    dna_claim_t *c = (dna_claim_t *)calloc(1, sizeof(*c));
+    int          rc = -1;
+
+    if (c && dna_claim_decode(in, len, c) == 0) {
+        if (what == Z39C_CLAIM_BAD_SIG) {
+            c->signature[0] ^= 0xFF;
+        } else if (what == Z39C_CLAIM_BAD_MERKLE && c->n_siblings >= 1) {
+            c->siblings[0][0] ^= 0xFF;
+        } else if (what == Z39C_CLAIM_BAD_PK) {
+            c->pubkey[0] ^= 0xFF;
+        } else {
+            goto done;
+        }
+        rc = dna_claim_encode(c, out, cap, olen) == 0 ? 0 : -1;
+    }
+done:
+    free(c);
+    return rc;
+}
+
+static int t_check_tx_z39_claims(void)
+{
+    gfx_t                   g;
+    cmt_genesis_doc_t       doc;
+    cmt_genesis_validator_t gvals[DNAC_COMMITTEE_SIZE];
+    nodus_cmt_app_ledger_t *app;
+    uint8_t                *ok = NULL, *badsig = NULL, *badmk = NULL, *badpk = NULL;
+    size_t                  lok = 0, lsig = 0, lmk = 0, lpk = 0;
+    uint32_t                code = 0;
+    uint64_t                before;
+
+    CHECK(gfx_open_n(&g, "z39_cl", 2) == 0, "version-3 fixture, two leaves");
+    app    = calloc(1, sizeof(*app));
+    ok     = malloc(DNA_CLAIM_MAX_WIRE);
+    badsig = malloc(DNA_CLAIM_MAX_WIRE);
+    badmk  = malloc(DNA_CLAIM_MAX_WIRE);
+    badpk  = malloc(DNA_CLAIM_MAX_WIRE);
+    CHECK(app && ok && badsig && badmk && badpk, "alloc");
+    CHECK(gfx_doc(&g, &doc, gvals) == 0, "the completed genesis document");
+    CHECK(nodus_cmt_app_ledger_init(app, g.w, &doc) == CMT_OK, "bind");
+    CHECK(build_claim_n(&g, 2, 1, ok, DNA_CLAIM_MAX_WIRE, &lok) == 0,
+          "a valid claim on leaf 1");
+    CHECK(z39_claim_mutate(ok, lok, Z39C_CLAIM_BAD_SIG, badsig,
+                           DNA_CLAIM_MAX_WIRE, &lsig) == 0 &&
+          z39_claim_mutate(ok, lok, Z39C_CLAIM_BAD_MERKLE, badmk,
+                           DNA_CLAIM_MAX_WIRE, &lmk) == 0 &&
+          z39_claim_mutate(ok, lok, Z39C_CLAIM_BAD_PK, badpk,
+                           DNA_CLAIM_MAX_WIRE, &lpk) == 0,
+          "three damaged copies: signature, Merkle sibling, public key");
+
+    /* claim_admit's own answers and the probe */
+    {
+        dna_claim_t           *c = (dna_claim_t *)calloc(1, sizeof(*c));
+        nodus_v2_claim_admit_t adm;
+        uint8_t               *bytes[4];
+        size_t                 blen[4];
+        int                    want_rc[4]  = { 0, -1, -1, -1 };
+        int                    want_sig[4] = { NODUS_V2_CLAIM_SIG_VERIFIED,
+                                               NODUS_V2_CLAIM_SIG_FAILED,
+                                               NODUS_V2_CLAIM_SIG_NONE,
+                                               NODUS_V2_CLAIM_SIG_NONE };
+        int                    k;
+
+        bytes[0] = ok;     blen[0] = lok;
+        bytes[1] = badsig; blen[1] = lsig;
+        bytes[2] = badmk;  blen[2] = lmk;
+        bytes[3] = badpk;  blen[3] = lpk;
+        CHECK(c != NULL, "alloc");
+        for (k = 0; k < 4; k++) {
+            int arc;
+
+            CHECK(dna_claim_decode(bytes[k], blen[k], c) == 0, "decodes");
+            arc = nodus_witness_v2_claim_admit(g.w, c, 1, &adm);
+            CHECK(arc == want_rc[k], "claim_admit's return value is unchanged");
+            CHECK(nodus_witness_v2_claim_sig_state() == want_sig[k],
+                  "and the probe says what the signature step did");
+        }
+        free(c);
+    }
+
+    /* CheckTx inside a gossip scope */
+    before = nodus_cmt_app_gossip_work_used(app);
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "scope");
+    CHECK(ckt_check(app, badsig, lsig, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code == Z39C_CODE_BAD_SIG && nodus_cmt_app_refusal_counts(code),
+          "a claim refused because its signature failed is the counted 103");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(nodus_cmt_app_gossip_work_used(app) == before + 1,
+          "and it cost one work unit");
+
+    before = nodus_cmt_app_gossip_work_used(app);
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "scope");
+    CHECK(ckt_check(app, badmk, lmk, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code != CMT_MEM_CODE_TYPE_OK && !nodus_cmt_app_refusal_counts(code),
+          "a broken Merkle proof is refused with an uncounted code");
+    CHECK(ckt_check(app, badpk, lpk, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code != CMT_MEM_CODE_TYPE_OK && !nodus_cmt_app_refusal_counts(code),
+          "a public key that does not bind to the leaf is uncounted too");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(nodus_cmt_app_gossip_work_used(app) == before,
+          "both refused before the signature step: zero work units");
+
+    before = nodus_cmt_app_gossip_work_used(app);
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "scope");
+    CHECK(ckt_check(app, ok, lok, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code == CMT_MEM_CODE_TYPE_OK, "the valid claim is admitted");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(nodus_cmt_app_gossip_work_used(app) == before + 1,
+          "its verification is one unit as well");
+
+    /* outside a scope (RPC): counted code, no work */
+    before = nodus_cmt_app_gossip_work_used(app);
+    CHECK(ckt_check(app, badsig, lsig, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code == Z39C_CODE_BAD_SIG, "the same refusal outside a scope");
+    CHECK(nodus_cmt_app_gossip_work_used(app) == before, "adds no work");
+
+    free(ok); free(badsig); free(badmk); free(badpk);
+    nodus_cmt_app_ledger_release(app);
+    free(app);
+    gfx_close(&g);
+    return 0;
+}
+
 static int t_check_tx_claim_variants(void)
 {
     gfx_t                   g;
@@ -11137,6 +11290,7 @@ int main(int argc, char **argv)
         { "check_tx_z39_codes",         t_check_tx_z39_codes },
         { "check_tx_z39_refused_verdict", t_check_tx_z39_refused_verdict },
         { "check_tx_z39_work_cap",      t_check_tx_z39_work_cap },
+        { "check_tx_z39_claims",        t_check_tx_z39_claims },
         { "check_tx_recheck_kind3",     t_check_tx_recheck_kind3 },
         { "prepare_cc_refused_packs_rest", t_prepare_cc_refused_packs_rest },
         { "prepare_refill_after_drop",  t_prepare_refill_after_drop },
