@@ -73,8 +73,10 @@
 #      "one epoch, N blocks" of STORAGE_COPIES equal STAGEF_CC_GRACE_SAFETY
 #      and STAGEF_EPOCH_LENGTH (the binary's constants, read from the binary
 #      — an env var that does not match the build FAILs here); node 1's
-#      database is schema S20 or S21 (the keyed-trie tables, 24 or 42 triggers
-#      "v2_trie_l<leg>_<ins|del|upd>", v2_trie_state.capture = 0); every
+#      database is schema S20, S21 or S22 (the keyed-trie tables, 24, 42 or 48
+#      triggers "v2_trie_l<leg>_<ins|del|upd>", v2_trie_state.capture = 0; an
+#      S22 database also has the three S22 tables, the second and third
+#      capture gates 0 and no proposal or vote row); every
 #      node's newest start logged the CLI's D4, D5 and D6.
 #   1. Fresh chain: no row of params 7, 8, 9, 14, 16, 18, 22, 24, 25; no
 #      v2_trie_roots row; no storage registration. Leaves are claimed by
@@ -1046,7 +1048,7 @@ for nmv in "RULESET_GEN_TRIE:$D6_DEC" "STORAGE_COPIES:4"; do
         printf '%s\n' "$probe" >&2
         die "the CLI did not pass $nm through its name table (expected the witness-socket lookup or the connect step after it) — not an HF-9 build"; }
 done
-# hf9: schema S20 or S21 on node 1 — the keyed-trie tables, the trie triggers (names
+# hf9: schema S20, S21 or S22 on node 1 — the keyed-trie tables, the trie triggers (names
 # v2_trie_l<leg>_<ins|del|upd>, nodus_witness_v2_schema.c), capture = 0.
 # An HF-10 build (schema S21) runs this scenario too (HF-10 plan
 # docs/plans/approved/2026-12-04-hf10.md §15 T-12, "replay of earlier HF scenarios
@@ -1073,7 +1075,25 @@ case "$s20|$s21x" in
                     (SELECT COUNT(*) FROM v2_trie_dirty2);" 2>/dev/null || echo ERR)
         [ "$g7" = "0|0" ] || die "node1's database is schema S21 but the second capture gate is not fresh (capture g7|dirty2 rows = '$g7', expected 0|0)"
         SCHEMA_SEEN="S21 (HF-10 build) with the 42 triggers, second capture gate 0" ;;
-    *) die "node1's database is neither a fresh schema S20 nor S21 (tables|triggers|capture|leg roots|S21 tables = '$s20|$s21x', expected 4|24|0|0|0 or 4|42|0|0|7) — not an HF-9 / HF-10 build, or a chain past the edge" ;;
+    "4|48|0|0|7")
+        # An HF-11 build (schema S22, nodus_witness_v2_schema.c V2_S22_*): S21 plus v2_gov_proposals,
+        # v2_gov_votes, v2_trie_state_g8 and the six triggers v2_trie_l14_* / v2_trie_l15_* (48 in all),
+        # all consensus-off while v2_trie_state_g8.capture is 0 (until the generation-8 edge this scenario
+        # never votes). Every S21 fact above holds unchanged; the S22 extras are asserted here.
+        g7=$(sqlite3 -separator '|' "$ref_db0" \
+            "SELECT COALESCE((SELECT capture FROM v2_trie_state_g7 WHERE id = 1), -1),
+                    (SELECT COUNT(*) FROM v2_trie_dirty2);" 2>/dev/null || echo ERR)
+        [ "$g7" = "0|0" ] || die "node1's database is schema S22 but the second capture gate is not fresh (capture g7|dirty2 rows = '$g7', expected 0|0)"
+        s22x=$(sqlite3 -separator '|' "$ref_db0" \
+            "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('v2_gov_proposals','v2_gov_votes','v2_trie_state_g8')),
+                    (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND (name LIKE 'v2_trie_l14_%' OR name LIKE 'v2_trie_l15_%'));" 2>/dev/null || echo ERR)
+        [ "$s22x" = "3|6" ] || die "node1's database has 48 trie triggers but not the S22 shape (S22 tables|l14/l15 triggers = '$s22x', expected 3|6)"
+        s22g=$(sqlite3 -separator '|' "$ref_db0" \
+            "SELECT COALESCE((SELECT capture FROM v2_trie_state_g8 WHERE id = 1), -1),
+                    (SELECT COUNT(*) FROM v2_gov_proposals), (SELECT COUNT(*) FROM v2_gov_votes);" 2>/dev/null || echo ERR)
+        [ "$s22g" = "0|0|0" ] || die "node1's database is schema S22 but not fresh (third capture gate|proposal rows|vote rows = '$s22g', expected 0|0|0)"
+        SCHEMA_SEEN="S22 (HF-11 build) with the 48 triggers, second and third capture gates 0" ;;
+    *) die "node1's database is neither a fresh schema S20, S21 nor S22 (tables|triggers|capture|leg roots|S21 tables = '$s20|$s21x', expected 4|24|0|0|0, 4|42|0|0|7 or 4|48|0|0|7) — not an HF-9 / HF-10 / HF-11 build, or a chain past the edge" ;;
 esac
 echo "[ok] capability gate: one build v$SRV_VER; D = 0x$D_HEX, D4 = 0x$D4_HEX, D5 = 0x$D5_HEX, D6 = 0x$D6_HEX; SAFETY wait $BIN_SAF, one epoch $BIN_ERG; schema $SCHEMA_SEEN"
 

@@ -97,7 +97,9 @@
 #      length N" equals STAGEF_EPOCH_LENGTH; every node's newest start logged
 #      the CLI's D4, D5, D6 and D7 (the D7 line carries the epoch length: the
 #      value depends on N = 83 E - 1); schema S21 on node 1 (the seven new
-#      tables, the 18 + 3 triggers, v2_trie_state_g7.capture = 0).
+#      tables, the 18 + 3 triggers, v2_trie_state_g7.capture = 0); an HF-11
+#      build's fresh S22 database also passes (48 trie triggers, the three S22
+#      tables, v2_trie_state_g8.capture = 0, no proposal or vote row).
 #   1. Fresh chain: no row of params 7, 8, 9, 14, 16, 18, 22, 24, 26; no
 #      v2_trie_roots row; v2_slash_record and v2_evidence_committed empty.
 #   2. The votes of test_cmt_hf9.sh to generation 6 (HF2, HF3, GEN2, EVM,
@@ -363,7 +365,11 @@ for nmv in "RULESET_GEN_TRIE:$D6_DEC" "RULESET_GEN_SLASH:$D7_DEC"; do
         printf '%s\n' "$probe" >&2
         die "the CLI did not pass $nm through its name table (expected the witness-socket lookup or the connect step after it) — not an HF-10 build"; }
 done
-# hf10: schema S21 on node 1 — the seven new tables, the 18 + 3 triggers, both capture gates 0
+# hf10: schema S21 on node 1 — the seven new tables, the 18 + 3 triggers, both capture gates 0.
+# An HF-11 build (schema S22, nodus_witness_v2_schema.c V2_S22_*: v2_gov_proposals, v2_gov_votes,
+# v2_trie_state_g8 and the six triggers v2_trie_l14_* / v2_trie_l15_*, 48 trie triggers in all, the third
+# capture gate 0 until the generation-8 edge this scenario never votes) also passes: it carries every S21
+# fact checked here unchanged, and the S22 extras are asserted below.
 s21=$(sqlite3 -separator '|' "$ref_db0" \
     "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN
                ('v2_slash_record','v2_evidence_committed','v2_evidence_pending','v2_trie_state_g7','v2_trie_dirty2','v2_validator_totals','v2_evidence_dupkey')),
@@ -371,8 +377,21 @@ s21=$(sqlite3 -separator '|' "$ref_db0" \
             COALESCE((SELECT capture FROM v2_trie_state WHERE id = 1), -1),
             COALESCE((SELECT capture FROM v2_trie_state_g7 WHERE id = 1), -1),
             (SELECT COUNT(*) FROM v2_trie_roots);" 2>/dev/null || echo ERR)
-[ "$s21" = "7|42|0|0|0" ] || die "node1's database is not a fresh schema S21 (tables|trie triggers|capture|capture g7|leg roots = '$s21', expected 7|42|0|0|0) — not an HF-10 build, or a chain past the HF-9 edge"
-echo "[ok] capability gate: one build v$SRV_VER; D = 0x$D_HEX, D4 = 0x$D4_HEX, D5 = 0x$D5_HEX, D6 = 0x$D6_HEX, D7 = 0x$D7_HEX; SAFETY wait $BIN_SAF, epoch length $BIN_E; schema S21 with the 42 trie triggers"
+case "$s21" in
+    "7|42|0|0|0") SCHEMA_SEEN="S21 with the 42 trie triggers" ;;
+    "7|48|0|0|0")
+        s22x=$(sqlite3 -separator '|' "$ref_db0" \
+            "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('v2_gov_proposals','v2_gov_votes','v2_trie_state_g8')),
+                    (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND (name LIKE 'v2_trie_l14_%' OR name LIKE 'v2_trie_l15_%'));" 2>/dev/null || echo ERR)
+        [ "$s22x" = "3|6" ] || die "node1's database has 48 trie triggers but not the S22 shape (S22 tables|l14/l15 triggers = '$s22x', expected 3|6)"
+        s22g=$(sqlite3 -separator '|' "$ref_db0" \
+            "SELECT COALESCE((SELECT capture FROM v2_trie_state_g8 WHERE id = 1), -1),
+                    (SELECT COUNT(*) FROM v2_gov_proposals), (SELECT COUNT(*) FROM v2_gov_votes);" 2>/dev/null || echo ERR)
+        [ "$s22g" = "0|0|0" ] || die "node1's database is schema S22 but not fresh (third capture gate|proposal rows|vote rows = '$s22g', expected 0|0|0)"
+        SCHEMA_SEEN="S22 (HF-11 build) with the 48 trie triggers, third capture gate 0" ;;
+    *) die "node1's database is not a fresh schema S21 or S22 (tables|trie triggers|capture|capture g7|leg roots = '$s21', expected 7|42|0|0|0 or 7|48|0|0|0) — not an HF-10 / HF-11 build, or a chain past the HF-9 edge" ;;
+esac
+echo "[ok] capability gate: one build v$SRV_VER; D = 0x$D_HEX, D4 = 0x$D4_HEX, D5 = 0x$D5_HEX, D6 = 0x$D6_HEX, D7 = 0x$D7_HEX; SAFETY wait $BIN_SAF, epoch length $BIN_E; schema $SCHEMA_SEEN"
 
 # ── script-local helpers (test_cmt_hf9.sh's copies, unless "hf10:") ──
 db_of()  { stagef_node_chain_db "$1"; }
