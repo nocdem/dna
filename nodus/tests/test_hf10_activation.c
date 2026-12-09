@@ -845,7 +845,7 @@ static int t_faults(void) {
     if (apply_to(&fx, A7 - 2u) != 0) { fx_close(&fx); CHECK(0, "E2: ramp"); }
     CHECK(sqlite3_exec(fx.w->db, "PRAGMA user_version = 20", NULL, NULL,
                        NULL) == SQLITE_OK, "E2: stored version set to S20");
-    CHECK(fault_blk(&fx, A7 - 1u, "needs schema S21 exactly") == 0,
+    CHECK(fault_blk(&fx, A7 - 1u, "needs schema S21 or S22") == 0,
           "E2: schema != S21 is a node FAULT, database identical");
     CHECK(gen_of(fx.w) == (int)NODUS_RT_GEN_TRIE, "E2: registry 6");
     fx_close(&fx);

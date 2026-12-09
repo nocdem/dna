@@ -77,7 +77,9 @@ extern "C" {
  * 10's canonical key is two 64-byte hashes (128 bytes); the per-leg length is
  * key_len_ok in the .c (legs 1-8 still hold at most 64 bytes there) */
 #define NODUS_STATE_PROOF_KEY_MAX    128u
-#define NODUS_STATE_PROOF_LEGS       13
+/* HF-11: legs 14 (governance proposals) and 15 (votes) exist from the GOV
+ * generation (SYSTEM "NDS.SYS.v9"); keys 12 and 76 bytes */
+#define NODUS_STATE_PROOF_LEGS       15
 
 /** A decoded, validated request. */
 typedef struct {

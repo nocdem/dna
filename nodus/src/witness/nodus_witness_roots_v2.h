@@ -257,6 +257,15 @@ int nodus_witness_system_root_v7(nodus_witness_t *w, uint8_t out[64]);
  *  -1. @return 0 / -1. */
 int nodus_witness_system_root_v8(nodus_witness_t *w, uint8_t out[64]);
 
+/** HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.5 step 6):
+ *  system_state_root v9 ("NDS.SYS.v9", sixteen legs, dna_v2_system_root_v9):
+ *  the fourteen v8 legs read by the same readers, then the committed trie
+ *  roots of L14 (governance proposals) and L15 (governance votes). The
+ *  generation >= NODUS_RT_GEN_GOV dispatch of nodus_rt_system_state_root;
+ *  below it v8 is unchanged. Consensus mode only (EVM builds). @return 0 / -1
+ *  (a pending dirty key of either leg is -1, never a stale root). */
+int nodus_witness_system_root_v9(nodus_witness_t *w, uint8_t out[64]);
+
 /** HF-9 WP3: storage_root v3 ("NDS.STOR.v3"): registry_root (trie L5),
  *  sets_root, reports_root, segments_root (trie L6) — read by
  *  nodus_witness_system_root_v7 only. -1 as above. @return 0 / -1. */
@@ -420,7 +429,11 @@ int nodus_witness_global_root_v2_shadow(nodus_witness_t *w,
 typedef struct {
     uint8_t core[7][64];
     uint8_t stor[4][64];
-    uint8_t sys[14][64];              /* 12 SYS v7 legs, or (sys_v8) 14 v8 legs */
+    uint8_t sys[16][64];              /* 12 SYS v7 legs, (sys_v8) 14 v8 legs or
+                                       * (sys_v9) 16 v9 legs */
+    int     sys_v9;                   /* HF-11: 1 = "NDS.SYS.v9" (generation >=
+                                       * NODUS_RT_GEN_GOV): sys[] holds 16
+                                       * legs and sys_v8 is 1 too */
     int     sys_v8;                   /* HF-10: 1 = the SYSTEM root is "NDS.SYS.v8"
                                        * (generation >= NODUS_RT_GEN_SLASH), sys[]
                                        * holds 14 legs; 0 = v7, 12 legs */

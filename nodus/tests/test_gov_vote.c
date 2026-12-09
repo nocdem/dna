@@ -127,6 +127,7 @@
 #include "dnac/env_wire.h"
 #include "dnac/effect_wire.h"
 #include "dnac/ledger_ids.h"
+#include "dnac/ledger_roots_v2.h"
 #include "dnac/res_meter.h"
 #include "crypto/hash/qgp_sha3.h"
 
@@ -467,6 +468,107 @@ static void t_param27(void) {
     CHECK(nodus_chain_config_stateful_rules_ex(P, E_LEN, &f) == -1);   /* (e) */
     CHECK(nodus_chain_config_stateful_rules_ex(P, E_LEN + 2, &f) == 0);
     printf("  F. param 27: scalar D8, SAFETY grace, rules (a)-(e)  OK\n");
+}
+
+/* ═══ K. the SYSTEM root composition v9 (and v8 unchanged) ════════════ */
+
+static void sha_tagged(const char *tag, const uint8_t (*legs)[64], int n,
+                       uint8_t out[64]) {
+    uint8_t pre[16 + 16 * 64];
+    memset(pre, 0, sizeof(pre));
+    memcpy(pre, tag, strlen(tag));
+    for (int i = 0; i < n; i++) memcpy(pre + 16 + 64 * i, legs[i], 64);
+    CHECK(qgp_sha3_512(pre, 16 + 64u * (unsigned)n, out) == 0);
+}
+
+static void t_root_v9(void) {
+    uint8_t sys[16][64];
+    for (int i = 0; i < 16; i++) memset(sys[i], 0x40 + i, 64);
+    uint8_t r8[64], r9[64], want[64];
+    /* v8 is UNCHANGED: SHA3-512("NDS.SYS.v8" padded to 16 || 14 legs),
+     * recomputed here from the bytes, not through the function under test */
+    CHECK(dna_v2_system_root_v8(sys[0], sys[1], sys[2], sys[3], sys[4],
+          sys[5], sys[6], sys[7], sys[8], sys[9], sys[10], sys[11], sys[12],
+          sys[13], r8) == 0);
+    sha_tagged("NDS.SYS.v8", (const uint8_t (*)[64])sys, 14, want);
+    CHECK(memcmp(r8, want, 64) == 0);
+    /* v9 = the same constructor with the next tag and the two new legs
+     * appended after the committed-evidence leg */
+    CHECK(dna_v2_system_root_v9(sys[0], sys[1], sys[2], sys[3], sys[4],
+          sys[5], sys[6], sys[7], sys[8], sys[9], sys[10], sys[11], sys[12],
+          sys[13], sys[14], sys[15], r9) == 0);
+    sha_tagged("NDS.SYS.v9", (const uint8_t (*)[64])sys, 16, want);
+    CHECK(memcmp(r9, want, 64) == 0 && memcmp(r8, r9, 64) != 0);
+    /* a change of either governance leg moves the root */
+    uint8_t alt[64], r9b[64];
+    memset(alt, 0x99, 64);
+    CHECK(dna_v2_system_root_v9(sys[0], sys[1], sys[2], sys[3], sys[4],
+          sys[5], sys[6], sys[7], sys[8], sys[9], sys[10], sys[11], sys[12],
+          sys[13], alt, sys[15], r9b) == 0 && memcmp(r9, r9b, 64) != 0);
+    CHECK(dna_v2_system_root_v9(sys[0], sys[1], sys[2], sys[3], sys[4],
+          sys[5], sys[6], sys[7], sys[8], sys[9], sys[10], sys[11], sys[12],
+          sys[13], sys[14], alt, r9b) == 0 && memcmp(r9, r9b, 64) != 0);
+    CHECK(dna_v2_system_root_v9(NULL, sys[1], sys[2], sys[3], sys[4],
+          sys[5], sys[6], sys[7], sys[8], sys[9], sys[10], sys[11], sys[12],
+          sys[13], sys[14], sys[15], r9b) == -1);
+
+    /* the proof chains: legs 14 / 15 exist only under v9 and verify only
+     * under the v9 verifier */
+    uint8_t core[7][64], stor[4][64];
+    for (int i = 0; i < 7; i++) memset(core[i], 0x10 + i, 64);
+    for (int i = 0; i < 4; i++) memset(stor[i], 0x20 + i, 64);
+    dna_v2_domain_head_t head;
+    memset(&head, 0, sizeof(head));
+    head.domain_id = DNA_DOMAIN_SYSTEM;
+    head.domain_height = 5;
+    head.last_updated_global_height = 5;
+    head.ruleset_version = 14;
+    head.status = (uint8_t)DNA_DOMST_ACTIVE;
+    memcpy(head.domain_state_root, r9, 64);
+    uint8_t luh[1][64];
+    memset(luh[0], 0x77, 64);
+    dna_v2_proof_legs_t in;
+    memset(&in, 0, sizeof(in));
+    in.core = (const uint8_t (*)[64])core;
+    in.stor = (const uint8_t (*)[64])stor;
+    in.sys = (const uint8_t (*)[64])sys;
+    in.heads = &head;
+    in.luh = (const uint8_t (*)[64])luh;
+    in.n_heads = 1;
+    memset(in.replay, 0x88, 64);
+    in.sys_v8 = 1;
+    in.sys_v9 = 1;
+    for (int leg = 14; leg <= 15; leg++) {
+        dna_v2_proof_step_t *st = calloc(DNA_V2_PROOF_STEPS_MAX, sizeof(*st));
+        CHECK(st != NULL);
+        size_t ns = 0;
+        uint8_t lr[64], app[64];
+        CHECK(dna_v2_state_proof_cp_build(leg, &in, st, &ns, lr, app) == 0 &&
+              ns == 4 && memcmp(lr, sys[leg], 64) == 0 &&
+              st[0].n_legs == 16 && st[0].i == (uint64_t)leg);
+        CHECK(dna_v2_state_proof_cp_verify_v9(leg, lr, st, ns, app) == 0);
+        CHECK(dna_v2_state_proof_cp_verify_v8(leg, lr, st, ns, app) == -1);
+        CHECK(dna_v2_state_proof_cp_verify(leg, lr, st, ns, app) == -1);
+        /* the same legs built as v8 (sys_v9 = 0) have no leg 14 / 15 */
+        dna_v2_proof_legs_t in8 = in;
+        in8.sys_v9 = 0;
+        CHECK(dna_v2_state_proof_cp_build(leg, &in8, st, &ns, NULL, NULL)
+              == -1);
+        free(st);
+    }
+    /* a v9 chain of an older leg is bound to its composition too */
+    {
+        dna_v2_proof_step_t *st = calloc(DNA_V2_PROOF_STEPS_MAX, sizeof(*st));
+        CHECK(st != NULL);
+        size_t ns = 0;
+        uint8_t lr[64], app[64];
+        CHECK(dna_v2_state_proof_cp_build(13, &in, st, &ns, lr, app) == 0 &&
+              memcmp(lr, sys[2], 64) == 0);          /* chain_config at 2 */
+        CHECK(dna_v2_state_proof_cp_verify_v9(13, lr, st, ns, app) == 0 &&
+              dna_v2_state_proof_cp_verify_v8(13, lr, st, ns, app) == -1);
+        free(st);
+    }
+    printf("  K. SYS composition v8 unchanged, v9 + proofs 14/15   OK\n");
 }
 
 #ifdef NODUS_EVM_ENABLED
@@ -1198,6 +1300,7 @@ int main(void) {
     t_propose_rules();
     t_transition();
     t_param27();
+    t_root_v9();
 #ifdef NODUS_EVM_ENABLED
     t_runtime();
     t_hooks();

@@ -1013,7 +1013,7 @@ static int t_edge_older_schema_faults(void) {
           "the database reports schema S19");
     mk_block(&b, HA - 1u);
     CHECK(v2x_cmt_fault_why(fx.w, &b, V2X_FAULT,
-                            "needs schema S20 or S21") == 0,
+                            "needs schema S20, S21 or S22") == 0,
           "A-1 on schema S19 is the edge's schema FAULT, the database "
           "byte-identical");
     CHECK(q1(fx.w->db, "SELECT capture FROM v2_trie_state") == 0 &&

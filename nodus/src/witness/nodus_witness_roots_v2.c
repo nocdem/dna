@@ -1410,6 +1410,41 @@ int nodus_witness_system_root_v8(nodus_witness_t *w, uint8_t out[64]) {
                                  l[13], out);
 }
 
+/* HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.5 step 6): "NDS.SYS.v9"
+ * — the sixteen legs of dna_v2_system_root_v9: the fourteen v8 legs read
+ * exactly as system_legs_v8 reads them, then the two governance trie roots
+ * (L14 proposals, L15 votes), each through nodus_witness_v2_trie_leg_root
+ * (which refuses while a dirty key of the leg is pending). Callers: the
+ * generation >= NODUS_RT_GEN_GOV dispatch of nodus_rt_system_state_root and
+ * the proof service's leg loader, both through system_legs_v9. */
+#ifndef NODUS_EVM_ENABLED
+static int system_legs_v9(nodus_witness_t *w, uint8_t l[16][64]) {
+    (void)w; (void)l;
+    return -1;
+}
+#else
+static int system_legs_v9(nodus_witness_t *w, uint8_t l[16][64]) {
+    uint8_t v8[14][64];
+    if (!w || !l) return -1;
+    if (system_legs_v8(w, v8) != 0) return -1;
+    memcpy(l, v8, sizeof(v8));
+    if (trie_leg_root_m(w, 1, NODUS_V2_TRIE_LEG_GOVPROP, l[14]) != 0)
+        return -1;
+    if (trie_leg_root_m(w, 1, NODUS_V2_TRIE_LEG_GOVVOTE, l[15]) != 0)
+        return -1;
+    return 0;
+}
+#endif
+
+int nodus_witness_system_root_v9(nodus_witness_t *w, uint8_t out[64]) {
+    if (!w || !out) return -1;
+    uint8_t l[16][64];
+    if (system_legs_v9(w, l) != 0) return -1;
+    return dna_v2_system_root_v9(l[0], l[1], l[2], l[3], l[4], l[5], l[6],
+                                 l[7], l[8], l[9], l[10], l[11], l[12],
+                                 l[13], l[14], l[15], out);
+}
+
 /* The body of both CORE root variants: `with_evm_reserve` 0 = every
  * generation before the EVM one (the supply leg exactly
  * nodus_witness_supply_root_v2 — byte-identical to before Nodus EVM), 1 = the
@@ -1782,7 +1817,12 @@ int nodus_witness_proof_legs_load(nodus_witness_t *w,
     /* HF-10 WP1 (plan §7.3): from the SLASH generation the SYSTEM root is
      * "NDS.SYS.v8" (14 legs) and the proofs compose through it; below it
      * the load is the unchanged generation-6 one (sys_v8 = 0, 12 legs) */
-    if (rt->generation >= NODUS_RT_GEN_SLASH) {
+    if (rt->generation >= NODUS_RT_GEN_GOV) {
+        /* HF-11: from the GOV generation "NDS.SYS.v9" (16 legs) */
+        if (system_legs_v9(w, p->sys) != 0) return -1;
+        p->sys_v8 = 1;
+        p->sys_v9 = 1;
+    } else if (rt->generation >= NODUS_RT_GEN_SLASH) {
         if (system_legs_v8(w, p->sys) != 0) return -1;
         p->sys_v8 = 1;
     } else if (system_legs_v7(w, 1, p->sys) != 0) {

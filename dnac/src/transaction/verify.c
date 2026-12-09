@@ -692,6 +692,24 @@ static int verify_chain_config_rules(const dnac_transaction_t *tx) {
                 return DNAC_ERROR_INVALID_PARAM;
             }
             break;
+        case DNAC_CFG_RULESET_GEN_GOV:
+            /* HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.4),
+             * mirroring nodus_witness_chain_config.c's scalar_rules:
+             * EXACTLY the compiled generation-8 vote literal D8 (the same
+             * dnac.h literal the witness compares against). The witness's
+             * stateful rules — single use, HF-2 active, judged under
+             * generation 7, A-1 and A not epoch boundaries — need chain
+             * state this mirror does not have. */
+            if (cc->new_value != (uint64_t)DNAC_CFG_RULESET_GEN_GOV_D) {
+                QGP_LOG_ERROR(LOG_TAG,
+                              "CHAIN_CONFIG: RULESET_GEN_GOV=0x%016llx, "
+                              "only D8=0x%016llx is a legal value",
+                              (unsigned long long)cc->new_value,
+                              (unsigned long long)
+                                  DNAC_CFG_RULESET_GEN_GOV_D);
+                return DNAC_ERROR_INVALID_PARAM;
+            }
+            break;
         case DNAC_CFG_STORAGE_COPIES:
             /* HF-9 (plan §7.1, §15 AD-12), mirroring the witness scalar
              * rules: [DNAC_CFG_MIN_STORAGE_COPIES,

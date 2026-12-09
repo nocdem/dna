@@ -142,7 +142,8 @@ int nodus_witness_v2_preflight(nodus_witness_t *w,
         ver != NODUS_V2_SCHEMA_VERSION_S18 &&
         ver != NODUS_V2_SCHEMA_VERSION_S19 &&
         ver != NODUS_V2_SCHEMA_VERSION_S20 &&    /* HF-9: S19 + totals    */
-        ver != NODUS_V2_SCHEMA_VERSION_S21)      /* HF-10: the live rung  */
+        ver != NODUS_V2_SCHEMA_VERSION_S21 &&    /* HF-10                 */
+        ver != NODUS_V2_SCHEMA_VERSION_S22)      /* HF-11: the live rung  */
         pf_add(out, NODUS_V2_PF_SCHEMA_UNSUPPORTED);
 
     /* ── 2. REQUIRED TABLES ───────────────────────────────────────── */

@@ -48,6 +48,10 @@ static int key_len_ok(int leg, size_t n)
     case 9: case 11: case 12:       return n == 64;
     case 10:                        return n == 128;
     case 13:                        return n == 9;
+    /* HF-11: L14 proposal key = param_id u32 BE ‖ effective u64 BE (12);
+     * L15 vote key = that ‖ voter fingerprint (76) */
+    case 14:                        return n == 12;
+    case 15:                        return n == 76;
     }
     return 0;
 }
@@ -167,7 +171,7 @@ static int request_decode_core(const uint8_t *payload, size_t len,
             cbor_item_t v = cbor_decode_next(&dec);
             if (v.type != CBOR_ITEM_UINT || have_leg || v.uint_val < 1 ||
                 v.uint_val > NODUS_STATE_PROOF_LEGS)
-                return fail(ec, em, cap, pe, "leg is not one integer 1..13");
+                return fail(ec, em, cap, pe, "leg is not one integer 1..15");
             out->leg = (int)v.uint_val;
             have_leg = 1;
         } else if (tkey(&k, "keys")) {
@@ -383,6 +387,11 @@ static int build_snapshot(nodus_witness_t *w,
              "the snapshot is below generation 7: legs 9-13 do not exist");
         goto done;
     }
+    if (req->leg > 13 && !legs.sys_v9) {  /* HF-11: legs 14-15 from gen 8 */
+        fail(ec, em, cap, NODUS_ERR_NOT_FOUND,
+             "the snapshot is below generation 8: legs 14-15 do not exist");
+        goto done;
+    }
     if (nodus_witness_v2_committed_global_root(w, gr) != 0 ||
         memcmp(gr, legs.global_root, 64) != 0) {
         fail(ec, em, cap, ie, "the legs do not compose to the committed "
@@ -405,6 +414,7 @@ static int build_snapshot(nodus_witness_t *w,
         in.n_heads = legs.n_heads;
         memcpy(in.replay, legs.replay, 64);
         in.sys_v8 = legs.sys_v8;      /* 0 below generation 7: v7 sequences */
+        in.sys_v9 = legs.sys_v9;      /* 0 below generation 8: v7 / v8 */
         if (dna_v2_state_proof_cp_build(req->leg, &in, steps, &ns, lr, app)
                 != 0 || memcmp(app, gr, 64) != 0) {
             fail(ec, em, cap, ie, "the composition proof does not end at "
@@ -447,7 +457,9 @@ static int build_snapshot(nodus_witness_t *w,
     if (evm_trie_proof_verify_batch(lr, np, nl, set.n,
                                     (const uint8_t (*)[64])paths,
                                     req->n_keys, res) != 0 ||
-        (legs.sys_v8
+        (legs.sys_v9
+             ? dna_v2_state_proof_cp_verify_v9(req->leg, lr, steps, ns, gr)
+             : legs.sys_v8
              ? dna_v2_state_proof_cp_verify_v8(req->leg, lr, steps, ns, gr)
              : dna_v2_state_proof_cp_verify(req->leg, lr, steps, ns, gr))
             != 0) {

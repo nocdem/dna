@@ -132,7 +132,7 @@ int main(void) {
     CHECK_ERR(dnac_tx_verify_chain_config_rules(&tx));
     build_valid_chain_config(&tx, DNAC_CFG_PARAM_MAX_ID + 1, 0);   /* 26 (Nodus EVM 14-15, storage reward v1 16 (retired), HF-8 17, HF-6 18-21, HF-7 22, ML-DSA-87 precompile 23, HF-9 24-25) */
     CHECK_ERR(dnac_tx_verify_chain_config_rules(&tx));
-    CHECK(DNAC_CFG_PARAM_MAX_ID + 1 == 26);
+    CHECK(DNAC_CFG_PARAM_MAX_ID + 1 == 28);   /* HF-11 added 27 */
     build_valid_chain_config(&tx, VEH_PARAM, VEH_VALUE);
     CHECK_OK(dnac_tx_verify_chain_config_rules(&tx));
 

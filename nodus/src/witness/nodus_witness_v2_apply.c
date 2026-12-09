@@ -5405,7 +5405,7 @@ static int phase_6b_evm_activation(nodus_witness_t *w, nodus_v2_block_t *blk,
                                                        * tables, gate 2,
                                                        * validator totals) */
             V2AP_FAULT("phase 6b'': the EVM edge needs schema S17, S18, "
-                       "S19, S20 or S21; this node's database is at %u",
+                       "S19, S20, S21 or S22; this node's database is at %u",
                        (unsigned)ver);
             return -2;
         }
@@ -5568,8 +5568,8 @@ static int phase_6b_gen4_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
              ver != NODUS_V2_SCHEMA_VERSION_S22)) {   /* HF-10/11: the live
                                                        * rung */
             V2AP_FAULT("phase 6b''': the generation-4 edge needs schema "
-                       "S18, S19, S20 or S21; this node's database is at "
-                       "%u",
+                       "S18, S19, S20, S21 or S22; this node's database is "
+                       "at %u",
                        (unsigned)ver);
             return -2;
         }
@@ -5770,7 +5770,8 @@ static int phase_6b_gen5_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
              ver != NODUS_V2_SCHEMA_VERSION_S22)) {   /* HF-10/11: the live
                                                        * rung */
             V2AP_FAULT("phase 6b'''': the generation-5 edge needs schema "
-                       "S19, S20 or S21; this node's database is at %u",
+                       "S19, S20, S21 or S22; this node's database is at "
+                       "%u",
                        (unsigned)ver);
             return -2;
         }
@@ -6737,7 +6738,7 @@ static int v2_apply_block_body(nodus_witness_t *w, nodus_v2_block_t *blk) {
                                                        * tables, gate 2,
                                                        * validator totals) */
             V2AP_FAULT("cometbft lane: this node's schema version is %u, "
-                       "not %u, %u, %u, %u, %u or %u - the Comet block row "
+                       "not %u, %u, %u, %u, %u, %u or %u - the Comet block row "
                        "cannot be written here; nothing about the block "
                        "was judged",
                        (unsigned)ver,
@@ -6746,7 +6747,8 @@ static int v2_apply_block_body(nodus_witness_t *w, nodus_v2_block_t *blk) {
                        (unsigned)NODUS_V2_SCHEMA_VERSION_S18,
                        (unsigned)NODUS_V2_SCHEMA_VERSION_S19,
                        (unsigned)NODUS_V2_SCHEMA_VERSION_S20,
-                       (unsigned)NODUS_V2_SCHEMA_VERSION_S21);
+                       (unsigned)NODUS_V2_SCHEMA_VERSION_S21,
+                       (unsigned)NODUS_V2_SCHEMA_VERSION_S22);
             return -2;
         }
         /* HF-9 WP2, plan §5.2 "capture consistency at every block start,
@@ -9364,7 +9366,7 @@ int nodus_witness_v2_genesis_cmt(nodus_witness_t *w,
                                                    * second gate, the
                                                    * validator totals) */
         QGP_LOG_ERROR(LOG_TAG, "cometbft genesis needs schema S16, S17, "
-                      "S18, S19, S20 or S21, the database is at %u — "
+                      "S18, S19, S20, S21 or S22, the database is at %u — "
                       "refusing", (unsigned)ver);
         return -1;
     }

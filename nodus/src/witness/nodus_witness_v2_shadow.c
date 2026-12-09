@@ -192,7 +192,9 @@ static int generation_window(nodus_witness_t *w) {
      * (the shadow reads none of its additions), so a database at either
      * rung runs the shadow window as before. */
     if (ver != NODUS_V2_SCHEMA_VERSION_S20 &&
-        ver != NODUS_V2_SCHEMA_VERSION_S21) return 0;
+        ver != NODUS_V2_SCHEMA_VERSION_S21 &&
+        ver != NODUS_V2_SCHEMA_VERSION_S22) return 0;   /* S22 adds only the
+                                          * HF-11 governance objects */
     const nodus_domain_runtime_t *rt = NULL;
     if (nodus_witness_v2_runtime_for(w, DNA_DOMAIN_SYSTEM, 0, &rt) != 0 ||
         !rt)
