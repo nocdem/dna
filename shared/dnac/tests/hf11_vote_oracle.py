@@ -185,10 +185,17 @@ def name32(s):
     return raw + b"\x00" * (32 - len(raw))
 
 
-def meter_policy_identity(max_op):
+def meter_policy_identity(ops):
+    """ops = the metered SYSTEM op ids. At generation 7 the pinned policy
+    meters exactly the SYSTEM rule ids 1..9 (control below); the same
+    one-op-per-rule relation is applied to generation 8, so the two new
+    rule ids 12 / 13 are metered too (orchestrator correction 2026-12-09:
+    the first version kept 1..9 at generation 8 and its D8 differed from
+    the C literal; the C pin NODUS_PIN_G8_SYS_METER_OPS_INIT lists
+    1..9, 12, 13)."""
     w_op = [0] * OP_SPACE
     present = [0] * (OP_SPACE // 64)
-    for op in range(1, max_op + 1):
+    for op in ops:
         w_op[op] = 1
         present[op // 64] |= 1 << (op % 64)
     pre = tag16("NDS.METPOLID.v1") + be4(METER_POLICY_VERSION)
@@ -267,11 +274,9 @@ def main():
                                              m.group(1))))
     assert len(owner) == 64
     zero = b"\x00" * 64
-    pol = meter_policy_identity(9)
-
     def sysh(v, rules):
         return sha3(ruleset_preimage(DOMAIN_SYSTEM, "SYSTEM", v, rules,
-                                     SYS_TYPES, pol))
+                                     SYS_TYPES, meter_policy_identity(rules)))
 
     def coreh(v):
         return sha3(ruleset_preimage(DOMAIN_CORE, "DNA_CORE", v, CORE_RULES,
@@ -321,13 +326,14 @@ def main():
 
     # generation 8 descriptors
     sys8_rules = sys7_rules + NEW_RULES_G8
-    for dom, nm, rules7, rules8, types, pl, v7, v8 in (
-            (DOMAIN_SYSTEM, "SYSTEM", sys7_rules, sys8_rules, SYS_TYPES, pol,
-             SYS_RV_G7, SYS_RV_G8),
+    for dom, nm, rules7, rules8, types, pl7, pl8, v7, v8 in (
+            (DOMAIN_SYSTEM, "SYSTEM", sys7_rules, sys8_rules, SYS_TYPES,
+             meter_policy_identity(sys7_rules),
+             meter_policy_identity(sys8_rules), SYS_RV_G7, SYS_RV_G8),
             (DOMAIN_CORE, "DNA_CORE", CORE_RULES, CORE_RULES, CORE_TYPES,
-             zero, CORE_RV_G7, CORE_RV_G8)):
-        a = ruleset_preimage(dom, nm, v7, rules7, types, pl)
-        b = ruleset_preimage(dom, nm, v8, rules8, types, pl)
+             zero, zero, CORE_RV_G7, CORE_RV_G8)):
+        a = ruleset_preimage(dom, nm, v7, rules7, types, pl7)
+        b = ruleset_preimage(dom, nm, v8, rules8, types, pl8)
         if rules7 == rules8:
             diff = [i for i in range(len(a)) if a[i] != b[i]]
             ok = len(a) == len(b) and diff and min(diff) >= 60 and \
@@ -335,14 +341,16 @@ def main():
             detail = "only ruleset_version bytes 60..63"
         else:
             # bytes 0..59 equal, 60..63 = version; then the u16 rule count at
-            # 64, the rule ids, and the unchanged type list + policy tail.
-            tail = a[66 + 4 * len(rules7):]
+            # 64, the rule ids, the unchanged type list, and the metering
+            # policy digest of the generation-8 op list (last 64 bytes).
+            tail = a[66 + 4 * len(rules7):-64]
             exp = (be2(len(rules8)) + b"".join(be4(r) for r in rules8) +
-                   tail)
+                   tail + pl8)
             ok = (b[:60] == a[:60] and b[60:64] == be4(v8) and
                   b[64:] == exp and
                   len(b) == len(a) + 4 * len(NEW_RULES_G8))
-            detail = ("version bytes 60..63, rule count, +%d rule ids" %
+            detail = ("version bytes 60..63, rule count, +%d rule ids, "
+                      "metering policy of the new op list" %
                       len(NEW_RULES_G8))
         check("gen-8 %s descriptor differs from gen-7 only in %s" %
               (nm, detail), ok)
