@@ -26,6 +26,16 @@
 #   collection with injected answers, test_witness_p2p.c (2d) one 0x71
 #   round trip between two in-process hosts, test_tier3.c the codec.
 #
+#   HF-11 ADDITION (plan docs/plans/approved/2026-12-09-hf11.md §2.5 steps
+#   5, 10): the CLI reads `ruleset-info` before and after the proposal; when
+#   both reads agree it asserts that from rule-set generation 8 the output
+#   says the vote path is `governance propose` (the proposal is still built
+#   and sent — the CLI is not the authority; the chain's transition gate
+#   judges it, test_gov_vote.c) and that below generation 8 the output does
+#   not mention it. With the two reads apart nothing is asserted (printed).
+#   It does not prove the transition gate itself (that is the unit test and
+#   test_cmt_hf11.sh).
+#
 #   THE PARAMETER (0.20.3): TARGET_ACTIVE_COUNT (param id 4) = 32.
 #   Until 0.20.3 this scenario voted BLOCK_INTERVAL_SEC (id 2), which the
 #   Comet lane never reads — and since 0.20.3 CHAIN_CONFIG refuses every
@@ -172,6 +182,19 @@ echo "[ok] node$REF at tip $tip0, proposing $CC_PARAM_NAME=$CC_VALUE effective=$
 
 stagef_cmt_diff_at_floor "pre-cc-propose" || exit 2
 
+# HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.5 steps 5, 10): from
+# rule-set generation 8 `chain-config propose` says the vote path is
+# `governance propose` (the CLI is not the authority — it still builds and
+# sends the proposal; the transition gate of the chain judges it); below
+# generation 8 it says nothing of the kind. The generation is the one the node
+# names (ruleset-info) before AND after the proposal; it is asserted only
+# when both reads agree (an edge crossed in between asserts nothing).
+gen_read() {
+    "$CLI" -s 127.0.0.1 -p "$(stagef_tcp_port "$REF")" ruleset-info 2>/dev/null \
+        | sed -n 's/^tip=[0-9]* generation=\([0-9]*\) .*/\1/p'
+}
+gen_before=$(gen_read || true)
+
 log="$BASE_DIR/cc_propose_node${REF}.log"
 # ORCHESTRATOR correction (W4-CC ORC-9): under `set -e` a non-zero CLI
 # exit aborted the script on the line above the `cat`, so a failed
@@ -185,6 +208,21 @@ propose_rc=0
 cat "$log"
 [ "$propose_rc" -eq 0 ] || die "chain-config propose exited $propose_rc (see $log)"
 grep -q "proposal accepted" "$log" || die "propose did not report acceptance (see $log)"
+
+gen_after=$(gen_read || true)
+if [[ "$gen_before" =~ ^[0-9]+$ ]] && [ "$gen_before" = "$gen_after" ]; then
+    if [ "$gen_before" -ge 8 ]; then
+        grep -qF 'the vote path is `governance propose`' "$log" \
+            || die "the node judges rule-set generation $gen_before but chain-config propose did not say the vote path is \`governance propose\` (see $log)"
+        echo "[ok] generation $gen_before: chain-config propose names \`governance propose\` as the vote path (and still sent the proposal)"
+    else
+        ! grep -qF 'governance propose' "$log" \
+            || die "the node judges rule-set generation $gen_before (< 8) but chain-config propose mentions \`governance propose\` (see $log)"
+        echo "[ok] generation $gen_before (< 8): chain-config propose does not mention the generation-8 vote path"
+    fi
+else
+    echo "[info] the node's generation read '$gen_before' before and '$gen_after' after the proposal — the generation-8 note is not asserted"
+fi
 
 echo "[ok] proposal round-trip accepted — waiting for the committed row"
 

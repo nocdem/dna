@@ -1477,6 +1477,83 @@ above. The row for the table "Live hard forks" is added only after the vote, fro
   `rule-set generation 1 -> 2 at the end of height <H-1>` line again. Proven on localhost only
   by `test_cmt_hf4_names.sh` step 10, which is written but NOT yet run (stagef README).
 
+### Procedure from rule-set generation 8 (HF-11) — the validators' stake-weighted vote
+
+Governing records: `docs/plans/approved/2026-12-09-hf11.md` (§2.5 and "Operator answers" 2026-12-08 / 2026-12-09),
+`docs/plans/decisions/2026-09-26-hard-fork-lagging-node.md` (G6 b), `docs/plans/decisions/2026-09-30-chain-config-int64-bounds.md`.
+**What this section is.** The procedure above (HF-1 … HF-10) is the committee-approved vote and stays the way to vote the
+HF-11 activation itself (param 27 `RULESET_GEN_GOV`, value D8, judged under generation 7). From the activation height A(HF-11) on,
+every later hard fork and every parameter change is voted with `nodus-cli governance …` (the validators' stake-weighted
+vote). Nothing below was run on a live chain; the harness scenario that exercises it is `test_cmt_hf11.sh`
+(stagef README), written, not yet run. The CLI is **not** the authority — it only keeps a doomed item off the network; the
+chain judges every item.
+
+**Terms.** `window` = 17 280 blocks (`DNAC_GOV_WINDOW_BLOCKS`). `P` = the block that carries the proposal; `T = P + 17 280`
+is the tally block. `B` = 241 920 blocks (`DNAC_GOV_MAX_AHEAD_BLOCKS`, about 14 days). `<H>` = the proposal's effective height.
+
+0. **Inventory of pending rows, before A(HF-11) and before every later activation vote (evidence only, not a mechanism).**
+   A row committed before A can carry an effective height as far ahead as the old scalar rule allowed; the upper bound `B`
+   applies only to rows from A on and cancels nothing. Read, on a node, in ONE statement so the tip and the rows come from one
+   snapshot (the tip is part of the evidence — a list without it says nothing):
+   `sqlite3 /var/lib/nodus/data/witness_*.db "SELECT (SELECT MAX(global_height) FROM v2_blocks) AS tip, param_id, new_value, effective_block, commit_block FROM chain_config_history WHERE effective_block > (SELECT MAX(global_height) FROM v2_blocks) ORDER BY effective_block, param_id;"`.
+   Any row listed is a vote already in flight: record it, and compare it with the plan before proposing another change of
+   the same parameter.
+1. **Gauge check before proposing (display only, gates nothing — operator Q-11 (a)).** `nodus-cli -s <node ip> -p <port>
+   governance status` prints, after the proposals, the upgrade gauge: for each seat of the committee that governs the next
+   block the `version` and `protocol_version.app` its 4004 peer announced, the seat's counted voting power, and the power
+   summed per announced build; seats with no connected peer are listed as unknown, this node's own seat shows its own values.
+   Read it as the operator's own information: a NodeInfo is the peer's own word, never a proof; **this build announces
+   `app` = 0 on every seat** (`nodus_p2p_host.c`, `nip.app_version = 0`), so the version string is what distinguishes builds
+   today. Before proposing a change that needs new code (a fork id), every seat must be on the binary that implements it:
+   a seat that is not stops at the edge (step 6).
+2. **Propose** (run on the validator's own node, as its user, with the node identity — like `chain-config propose`):
+   `nodus-cli -i <node identity dir> governance propose --param <NAME> | --param-id <N> --value <V> --effective <H>`
+   (`--param-id` for a later fork's id the CLI has no name for; `--nonce` optional; `--config` names the node config). One
+   open proposal per proposing validator (a second is refused until the first is tallied); one proposal per key
+   `(param, effective)`; the proposer must hold a seat of the committee governing the block that lands the proposal, and no
+   proposal can land in epoch 0 (no stored snapshot). `<H>` must satisfy `T + 1 + grace(param) ≤ H ≤ T + B` (checked again
+   at T, with the facts at T): choose `<H>` with margin over `tip + 1 + 17 280 + 1 + grace` — the CLI refuses a value no
+   landing block in its expiry window could satisfy. For an id the generation in force does not define (a later fork's id)
+   the chain judges only the id-independent bounds, single use (any committed row of the id refuses) and the epoch rule:
+   `<H>` is not 0, `<H>` and `<H> − 1` are not epoch boundaries (`<H> % 720 ∉ {0, 1}` in a production build). Retired ids
+   (1, 2, 3, 16), id 0 and the genesis band 200-202 are refused. For a defined id the scalar and stateful rules of the
+   committee-approved path apply (the same facts). Every parameter's `value` is the one its record names (a fork id: the vote
+   literal printed by the CLI usage and the startup line).
+3. **Vote.** While `P < h ≤ T` each validator seated in the governing committee at the vote's block votes ONCE per proposal:
+   `nodus-cli -i <node identity dir> governance vote --param <NAME> | --param-id <N> --effective <H> --option yes|no|abstain|no-with-veto`.
+   A vote cannot be changed; delegators do not vote (their validator's power counts). Watch the count with
+   `governance status [--param … ] [--status open]`: "counted power so far" is weighed in the set that governs the next block
+   (voters that are not seats of it add nothing); the final count is the set of block `T − 1`, which can differ when the window
+   crosses an epoch boundary.
+4. **Tally at the end of block T.** Participation (yes + no + abstain + veto) of at least 1/3 of the governing committee's
+   power; no-with-veto at most 1/3 of the power that voted; then, by class — chain-rule (ids 7, 8, 9, 14, 17, 18, 22, 23, 24,
+   26, 27 and every id not listed, including a later fork's): `3 · yes ≥ 2 · (yes + no + veto)`; settings (4, 5, 6, 10-13, 15,
+   19-21, 25): `yes > no + veto` (abstain is outside both). A passing proposal is re-judged at T (grace floor, bound `B`,
+   single use against the rows written earlier in the same phase, the key free) and, if it still holds, its
+   `chain_config_history` row is written with `commit_block = T` — identical on every node; otherwise the proposal's status is
+   FAILED (`governance status` shows `passed` / `rejected` / `failed`) and history is untouched. A proposal that does not pass
+   costs nothing beyond its row.
+5. **Effect.** Exactly as for the committee-approved path: from `<H>` the rule is in force; a fork's edge runs at the end of
+   `<H> − 1`. The edge's own checks (registry generation, schema) stay the remaining guard: a passed proposal for a later
+   fork's id that reaches its edge with the registry on another generation than that fork's base meets the edge's
+   registry-generation check, a node FAULT on every node at once (the chain halts rather than diverges; recovery needs a
+   corrected binary and operator action — plan A4 residual).
+6. **A binary that does not know the id (the lagging-binary stop; plan G6 b).** From generation 8, while applying block `h` a
+   node whose binary does not know the id of a committed row with `effective ≤ h + 1` stops with a node fault and does
+   **not** commit `h` — this falls on the block `A − 1` in which a knowing binary migrates, so no divergent block is
+   committed. Recovery: install the binary that knows the id and **restart — no wipe**: the stored block `A − 1` is
+   re-executed (`CMT_REPLAY_LAST_BLOCK_REAL_APP`) and the node rejoins at the fleet's root. (Below generation 8 a binary that
+   missed the vote diverged AT the vote's block and needed a wipe — the section above.) A passed proposal for an id NO binary
+   implements, or with a wrong vote literal, stops every node at `A − 1`: the guards are the thresholds of step 4, the 1/3
+   veto and this runbook's gauge step.
+7. **The committee-approved path after A(HF-11).** `chain-config propose` (CHAIN_CONFIG with seat approvals) stays for 241 920
+   blocks after A(HF-11), only for ids ≤ 27 (the ids the generation defines — a later fork's id can come only through
+   `governance propose`) and with the bound `B` applied; after that the chain refuses it and the 0x71 responder stops signing.
+   `chain-config propose` run against a generation-8 node prints that the vote path is `governance propose`.
+8. **What this section does not cover.** The full cycle (17 280 blocks per window) is longer than any harness run at the
+   blocks-per-second a localhost fleet makes without a pump; `test_cmt_hf11.sh` gates it behind an explicit opt-in. An
+   id-28 harness binary (`nodus-server-id28`, TEST-ONLY) stands in for "a binary that knows the next fork's id".
+
 ## 2.1 View-authority cutover — DOES NOT APPLY to a version-3 (cometbft) chain
 
 This section used to describe the O15N Faz 2C2 stop-all cutover: quiesce the
