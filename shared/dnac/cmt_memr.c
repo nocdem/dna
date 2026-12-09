@@ -693,9 +693,14 @@ int cmt_memr_receive(cmt_memr_t *memR, int peer_slot,
             memR->host->refusal_counts(memR->host->ctx, res.code)) {
             if (acct_offence(memR, peer_p2p_id, peer_p2p_id_len, addr,
                              addr_len)) {
+                /* the height and the identity's count are what the stagef
+                 * flood scenario reads (test_cmt_mempool_flood.sh) */
                 QGP_LOG_WARN(LOG_TAG, "peer %d is over its refusal budget"
-                             " (code %u); stopping peer", peer_slot,
-                             (unsigned)res.code);
+                             " (code %u, height %lld, identity offences %u);"
+                             " stopping peer", peer_slot, (unsigned)res.code,
+                             (long long)memR->mempool->height,
+                             (unsigned)cmt_memr_identity_offences(
+                                 memR, peer_p2p_id, peer_p2p_id_len));
                 memR->host->stop_peer_for_error(memR->host->ctx, peer_slot);
                 return CMT_REJECT;
             }
