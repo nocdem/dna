@@ -2200,7 +2200,8 @@ static int t_z39_ip_cap(void)
 
     if (z_node(&net, &node, 10) != 0) { return 1; }
     CHECK(z39_enable(node, 100, 5, 16, 0) == 0, "identity budget 100, address cap 5");
-    for (s = 10; s <= 16; s++) {
+    z_set_addr(node, 10, 10, 0, 0, 9);                /* slot 10: reserved by z_node */
+    for (s = 11; s <= 16; s++) {
         CHECK(cmt_memr_init_peer(&node->memR, s) == CMT_OK, "InitPeer");
         z_set_addr(node, s, 10, 0, 0, 9);
     }
@@ -2302,7 +2303,7 @@ static int t_z39_height_reset(void)
     node_t *node;
 
     if (z_node(&net, &node, 5) != 0) { return 1; }
-    CHECK(z39_enable(node, 2, 0, 8, 0) == 0, "budget 2");
+    CHECK(z39_enable(node, 2, 10, 8, 0) == 0, "budget 2, address cap 10");
     z_set_addr(node, 5, 10, 2, 0, 1);
     CHECK(z_send_n(node, 5, 0xA6, 102, 2) == CMT_OK, "two offences");
     CHECK(z_send(node, 5, 0xA6, 102) == CMT_REJECT && node->stop_calls == 1,

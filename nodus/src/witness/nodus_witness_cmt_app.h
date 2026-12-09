@@ -369,6 +369,32 @@ typedef struct {
     size_t                          acache_max;
     uint64_t                        acache_gen;
 
+    /* BUGS.md Z-39 C1 (1) — THE REFUSED-ITEM VERDICT PARTITION (`rcache`,
+     * sorted by wire_id, the same entry shape as `acache`): the auth_kind-1
+     * and kind-3 leg verdicts of an envelope whose authorization PASSED
+     * and a LATER stage refused. Looked up by a FIRST-TIME CheckTx of the
+     * same wire_id (the refusal removed the bytes from the mempool's
+     * duplicate cache), which offers them to the dry run; a verdict is
+     * accepted only when the leg's auth digest matches, and every
+     * state-dependent stage is re-run, so a hit and a miss give the same
+     * code. Its OWN bound `rcache_max` (placeholder
+     * NODUS_CMT_APP_REFUSED_CACHE_MAX, this writer's choice — not a plan
+     * number): at the bound an entry is simply not stored, so a flood of
+     * refused items can never crowd out `acache`, whose entries are
+     * admitted items'. Swept at Commit with `acache`'s generation. */
+    struct nodus_cmt_app_acache   **rcache;
+    size_t                          rcache_n;
+    size_t                          rcache_cap;
+    size_t                          rcache_max;
+
+    /* BUGS.md Z-39 C1 (2) — the per-committed-height work counter of
+     * non-exempt 4004 gossip (see `nodus_cmt_app_gossip_begin`). NODE
+     * SETTINGS: `gossip_work_cap` (0 = no cap) is set by the host. Both
+     * are touched from the gossip thread and read from the commit thread,
+     * so they are read and written with the __atomic builtins. */
+    uint64_t                        gossip_work_cap;
+    uint64_t                        gossip_work_used;
+
     /* Node-local block retention (decision 2026-10-03-block-pruning-7-
      * paydays.md): the height of the last SUCCESSFUL FinalizeBlock, i.e.
      * the height the following Commit commits — `nodus_cmt_app_commit`'s
@@ -538,6 +564,71 @@ int64_t nodus_cmt_app_retain_height(int64_t height, int64_t retain_blocks);
  *  CMT_FAULT only for a node-local fault. */
 int nodus_cmt_app_check_tx(void *ctx, const cmt_mem_request_check_tx_t *req,
                            cmt_mem_response_check_tx_t *res);
+
+/**
+ * BUGS.md Z-39 (docs/plans/approved/2026-12-09-hf11.md §6.4) — the
+ * application's side of the per-peer CheckTx refusal budget on 4004
+ * gossip. NODE-LOCAL: no consensus byte depends on any of it.
+ *
+ * CHECKTX CODE SPACE (ResponseCheckTx.Code; see nodus_witness_cmt_app.c):
+ *   1   REJECTED      every other refusal               not counted
+ *   100 GENERATION    generation / ruleset not in force not counted
+ *   101 INPUT_ABSENT  an input of the native CORE leg is
+ *                     not in committed state (Z-49)     not counted
+ *   102 MALFORMED     the strict envelope codec refuses
+ *                     the bytes (env_preflight.c:43)    COUNTED
+ *   103 BAD_SIGNATURE every leg is kind 1 or 3 and the
+ *                     authorization stage refused one:
+ *                     a verdict the bytes alone decide  COUNTED
+ * Everything else — expiry, kind-2 (committee-snapshot) authorization,
+ * replay, state and execution refusals, bytes without the envelope marker
+ * (the claim lane) and any code not listed — is NOT counted.
+ *
+ * @return true when a refusal with `code` counts against a peer's budget
+ *         (102 and 103 only). The reactor reads it through its host row.
+ */
+bool nodus_cmt_app_refusal_counts(uint32_t code);
+
+/** PLACEHOLDER defaults, NOT decided values (operator rule: the real
+ *  numbers are set after the 4004 flood tool's measurement,
+ *  nodus/tests/integration/stagef/tools/p2p_flood.c). The work cap
+ *  default is one unit per mempool slot of the default mempool
+ *  (cmt_mempool_config_default().size = 5 000); the refused-verdict
+ *  partition bound is this writer's choice (one entry holds up to 64
+ *  legs' verdicts, ~1.5 KB each, so 256 entries are at most ~25 MB). */
+#define NODUS_CMT_APP_GOSSIP_WORK_CAP_DEFAULT ((uint64_t)5000)
+#define NODUS_CMT_APP_REFUSED_CACHE_MAX       ((size_t)256)
+
+/**
+ * Per-height cap on the signature work a NON-EXEMPT 4004 gossip peer may
+ * cause (Z-39 C1 (2)). The unit is one authorization-hook run for one leg
+ * (a multisig leg's several signatures are one unit; a leg whose verdict
+ * was reused costs 0; a refusal before the authorization stage — input
+ * absent, expiry, replay — costs 0). On an authorization FAILURE the leg
+ * that failed is not exposed, so every leg without a reused verdict is
+ * counted: an upper bound, never a lower one. `cap` 0 = no cap. A NODE
+ * SETTING, never a chain value; default
+ * NODUS_CMT_APP_GOSSIP_WORK_CAP_DEFAULT.
+ */
+void nodus_cmt_app_gossip_set_work_cap(nodus_cmt_app_ledger_t *ctx,
+                                       uint64_t cap);
+
+/**
+ * Open a gossip scope on the CALLING THREAD: the CheckTx calls made on this
+ * thread until `nodus_cmt_app_gossip_end` are 4004 gossip. With
+ * `non_exempt` their verifications are counted against the cap.
+ * @return false when `non_exempt` and the cap is reached (the caller drops
+ *         the tx BEFORE CheckTx; no scope is opened); true otherwise (an
+ *         exempt scope always opens). The scope is thread-local, so an RPC
+ *         CheckTx on another thread is never counted.
+ */
+bool nodus_cmt_app_gossip_begin(nodus_cmt_app_ledger_t *ctx, bool non_exempt);
+
+/** Close the calling thread's gossip scope. */
+void nodus_cmt_app_gossip_end(nodus_cmt_app_ledger_t *ctx);
+
+/** The work counted since the last Commit (the cap's numerator). */
+uint64_t nodus_cmt_app_gossip_work_used(const nodus_cmt_app_ledger_t *ctx);
 
 /**
  * ENGINE-INTERNAL, exposed for direct test: the identity
