@@ -339,15 +339,26 @@ static void put_block(sqlite3 *db, uint64_t h)
     sqlite3_stmt *st = NULL;
     uint8_t id[64];
     memset(id, (int)(0x70 + h), sizeof(id));
-    /* the columns of the real v2_blocks (nodus_witness_v2_schema.c
-     * V2S9_TABLES_DDL: `header` is NOT NULL since schema 9) */
-    CHECKDB(db, sqlite3_prepare_v2(db,
-        "INSERT INTO v2_blocks (global_height, block_id, prev_block_id, "
-        "epoch, tx_root, domain_updates_root, domains_root, global_root, "
-        "vset_hash, tx_count, header) VALUES (?1, ?2, zeroblob(64), 0, "
-        "zeroblob(64), zeroblob(64), zeroblob(64), zeroblob(64), "
-        "zeroblob(64), 0, zeroblob(64))", -1, &st, NULL) == SQLITE_OK,
-        "prepare block insert");
+    /* `header` (NOT NULL) exists only on a chain database that went through
+     * the S9 rebuild (nodus_witness_v2_schema.c V2S9_TABLES_DDL); the s16
+     * ladder this fixture runs leaves the plain table (:29). Try the row with
+     * the column, then without — the pattern of test_node_duties_rpc.c:281. */
+    if (sqlite3_prepare_v2(db,
+            "INSERT INTO v2_blocks (global_height, block_id, prev_block_id, "
+            "epoch, tx_root, domain_updates_root, domains_root, global_root, "
+            "vset_hash, tx_count, header) VALUES (?1, ?2, zeroblob(64), 0, "
+            "zeroblob(64), zeroblob(64), zeroblob(64), zeroblob(64), "
+            "zeroblob(64), 0, zeroblob(64))", -1, &st, NULL) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        st = NULL;
+        CHECKDB(db, sqlite3_prepare_v2(db,
+            "INSERT INTO v2_blocks (global_height, block_id, prev_block_id, "
+            "epoch, tx_root, domain_updates_root, domains_root, global_root, "
+            "vset_hash, tx_count) VALUES (?1, ?2, zeroblob(64), 0, "
+            "zeroblob(64), zeroblob(64), zeroblob(64), zeroblob(64), "
+            "zeroblob(64), 0)", -1, &st, NULL) == SQLITE_OK,
+            "prepare block insert");
+    }
     sqlite3_bind_int64(st, 1, (sqlite3_int64)h);
     sqlite3_bind_blob(st, 2, id, 64, SQLITE_TRANSIENT);
     CHECKDB(db, sqlite3_step(st) == SQLITE_DONE, "block planted");
