@@ -194,6 +194,16 @@ static void t_tally(void) {
     CNT(200, 0, 0, 100, 300);  CHECK(nodus_gov_tally_decide(1, &c) == 1);
     CNT(199, 0, 0, 101, 300);  CHECK(nodus_gov_tally_decide(1, &c) == 0);
     CNT(0, 0, 0, 300, 300);    CHECK(nodus_gov_tally_decide(0, &c) == 0);
+    /* no-with-veto stays in the pass denominator (cosmos-sdk tally.go:204,
+     * yes / (total - abstain)): at the 2/3 edge with veto votes present */
+    CNT(190, 10, 0, 100, 300); CHECK(nodus_gov_tally_decide(1, &c) == 0);
+    CNT(200, 0, 0, 100, 300);  CHECK(nodus_gov_tally_decide(1, &c) == 1);
+    CNT(160, 40, 0, 100, 300); CHECK(nodus_gov_tally_decide(1, &c) == 0);
+    CNT(210, 0, 0, 90, 300);   CHECK(nodus_gov_tally_decide(1, &c) == 1);
+    /* settings class: yes > no + veto */
+    CNT(110, 50, 40, 100, 300); CHECK(nodus_gov_tally_decide(0, &c) == 0);
+    CNT(150, 50, 0, 100, 300);  CHECK(nodus_gov_tally_decide(0, &c) == 0);
+    CNT(151, 49, 0, 100, 300);  CHECK(nodus_gov_tally_decide(0, &c) == 1);
     /* every sum and product is checked: an overflow passes nothing */
     CNT(UINT64_MAX, 1, 0, 0, UINT64_MAX);
     CHECK(nodus_gov_tally_decide(0, &c) == 0);
@@ -382,9 +392,8 @@ static void t_propose_rules(void) {
            (unsigned long long)E_LEN);
     /* the line the two builds (with / without -DDNAC_TEST_KNOWS_ID_28)
      * must print identically */
-    printf("  id28: known-by-build=%d propose(eff=%llu)=%d propose(eff=%llu)"
+    printf("  id28: propose(eff=%llu)=%d propose(eff=%llu)"
            "=%d transition=%d\n",
-           nodus_chain_config_param_unknown(28) ? 0 : 1,
            (unsigned long long)(E_LEN + 2),
            nodus_gov_propose_rules(28, 5, 1, I64MAX, E_LEN + 2, 1, &f, 0),
            (unsigned long long)(E_LEN + 1),
@@ -1132,6 +1141,43 @@ static void t_database(void) {
 #else
         CHECK(r == 1 && id == 28 && eff == 100);
 #endif
+    }
+    /* the tally re-judge of a DEFINED id (coordinator correction): the
+     * admission rules re-run on the facts at T. Param 9 (RULESET_GEN2):
+     * single use + HF-2 active + effective not at a boundary. */
+    {
+        const uint64_t T = 200000, D2v = (uint64_t)DNAC_CFG_RULESET_GEN2_D2;
+        const uint64_t eff9 = T + 40000 + 2;
+        w->chain_config_cache_warm = false;
+        /* HF-2 not active yet: the proposal that was valid when HF-2 was
+         * (or would be) on is refused at T */
+        CHECK(nodus_witness_v2_gov_rejudge(w, 9, NODUS_RT_GEN_GOV, T, D2v,
+                                           eff9, 1) == -1);
+        ins_hist(w, 7, 1);                       /* HF2_ACTIVE on from 1 */
+        w->chain_config_cache_warm = false;
+        CHECK(nodus_witness_v2_gov_rejudge(w, 9, NODUS_RT_GEN_GOV, T, D2v,
+                                           eff9, 1) == 0);
+        /* a wrong literal, a boundary effective: refused */
+        CHECK(nodus_witness_v2_gov_rejudge(w, 9, NODUS_RT_GEN_GOV, T,
+                                           D2v + 1, eff9, 1) == -1);
+        CHECK(nodus_witness_v2_gov_rejudge(w, 9, NODUS_RT_GEN_GOV, T, D2v,
+                                           2 * E_LEN * 1000, 1) == -1);
+        /* the single-use row of the id appears (an earlier proposal of the
+         * same tally phase passed): the later one is refused, and the
+         * history key it would use stays untouched */
+        ins_hist(w, 9, eff9 + 3);
+        w->chain_config_cache_warm = false;
+        CHECK(nodus_witness_v2_gov_rejudge(w, 9, NODUS_RT_GEN_GOV, T, D2v,
+                                           eff9, 1) == -1);
+        CHECK(scalar(w, "SELECT COUNT(*) FROM chain_config_history WHERE "
+                        "param_id = 9") == 1);
+        /* TARGET_ACTIVE_COUNT above the active-set ceiling */
+        CHECK(nodus_witness_v2_gov_rejudge(w, 4, NODUS_RT_GEN_GOV, T,
+                                           (uint64_t)NODUS_V2_ACTIVE_SET_MAX + 1,
+                                           eff9, 1) == -1);
+        CHECK(nodus_witness_v2_gov_rejudge(w, 4, NODUS_RT_GEN_GOV, T,
+                                           (uint64_t)NODUS_V2_ACTIVE_SET_MAX,
+                                           eff9, 1) == 0);
     }
     teardown_witness(w, dp);
     printf("  J. database: S22, gates, legs L14/L15, tally access   OK\n");
