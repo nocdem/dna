@@ -1216,6 +1216,65 @@ int nodus_witness_db_s21_shape_ok(nodus_witness_t *w);
  *  INTEGER 0 or 1, a second row or any read fault — never a default. */
 int nodus_witness_db_s21_trie_capture(nodus_witness_t *w, int *capture);
 
+/* ── S22 (HF-11, plan docs/plans/approved/2026-12-09-hf11.md §2.4, §2.5
+ * step 6) ───────────────────────────────────────────────────────────────
+ *
+ * S22 = S21 +
+ *   v2_gov_proposals (pkey BLOB(12) PK = param_id u32 BE ‖ effective u64 BE,
+ *                    new_value, proposal_height, nonce, proposer BLOB(64),
+ *                    tx_hash BLOB(64), status IN (2, 3, 4, 5)) — the rooted
+ *                    leg L14; the status column is the only one the tally
+ *                    phase rewrites; idx_v2_gov_proposals_open (status,
+ *                    proposal_height) serves the tally and the open-proposal
+ *                    cap;
+ *   v2_gov_votes     (pkey BLOB(76) PK = proposal key ‖ voter fingerprint[64],
+ *                    opt IN (1, 2, 3, 4), vote_height) — the rooted leg L15;
+ *   v2_trie_state_g8 (id = 1, capture) — the THIRD capture gate: written 0
+ *                    by this rung, 1 only by the HF-11 edge
+ *                    (nodus_witness_v2_trie_g8_edge) or a generation >= 8
+ *                    genesis;
+ *   6 triggers (3 per table), gated by WHEN (SELECT capture FROM
+ *                    v2_trie_state_g8 WHERE id = 1) = 1, recording the OLD /
+ *                    NEW pkey in v2_trie_dirty (legs 14, 15). With the gate 0
+ *                    (every generation up to 7) they write nothing.
+ *
+ * REACHABILITY: S22 is built by this rung only; the at-open wiring that
+ * calls it (nodus_witness.c) and the `ver != S21` comparers of the other
+ * modules are part of the activation package. Version 23+ fails closed. */
+#define NODUS_V2_SCHEMA_VERSION_S22  22u
+
+typedef enum {
+    V2S22MIG_FAIL_NONE = 0,
+    V2S22MIG_FAIL_AFTER_BEGIN,      /* after BEGIN, before any DDL        */
+    V2S22MIG_FAIL_AFTER_REVALIDATE, /* in-txn version re-read passed      */
+    V2S22MIG_FAIL_AFTER_TABLES,     /* tables, triggers and the gate made */
+    V2S22MIG_FAIL_AFTER_VERIFY,     /* schema-shape verification passed   */
+    V2S22MIG_FAIL_BEFORE_COMMIT     /* user_version written, pre-COMMIT   */
+} nodus_v2s22_mig_fail_t;
+
+/** Atomic S22 migration. Versions below 21 run the S9...S21 chain first,
+ *  then 21 -> 22 atomically with the in-transaction revalidation.
+ *  @return 0 migrated or already at 22 (idempotent); -1 failure (full
+ *  rollback of the running stage), including an UNKNOWN user_version
+ *  (23+): fail closed. */
+int nodus_witness_db_migrate_v2s22(nodus_witness_t *w);
+
+/** Test variant: deterministic abort inside the 21 -> 22 transaction. */
+int nodus_witness_db_migrate_v2s22_ex(nodus_witness_t *w,
+                                      nodus_v2s22_mig_fail_t fail_at);
+
+/** 1 = the S21 shape holds AND v2_gov_proposals, v2_gov_votes,
+ *  v2_trie_state_g8 and the 6 generation-8 dirty-capture triggers are
+ *  present with the stored SQL this build generates; 0 = something is
+ *  absent or altered; -1 = fault. The HF-11 edge calls it before the third
+ *  gate is set. Reads only. */
+int nodus_witness_db_s22_shape_ok(nodus_witness_t *w);
+
+/** Read v2_trie_state_g8.capture (the third capture gate). @return 0 with
+ *  *capture in {0, 1}; -1 for a missing row, a stored value that is not the
+ *  INTEGER 0 or 1, a second row or any read fault — never a default. */
+int nodus_witness_db_s22_trie_capture(nodus_witness_t *w, int *capture);
+
 /* ── the §18 evm_logs CURSOR SCAN (Nodus EVM red-team 1 F4) ─────────────────
  *
  * ORDER: (global_height, item_index, log_index) — the block's own order.

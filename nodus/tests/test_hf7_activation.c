@@ -164,16 +164,16 @@ static void t_table(void) {
           NODUS_RT_GEN_ROOTS_BASE == NODUS_RT_GEN_STORAGE); OK();
     /* HF-9 WP3 compiled generation 6 above this one: GEN_MAX moved on,
      * generation 5's slice (index 9-10) did not (test_hf9_activation.c) */
-    CHECK(NODUS_RT_GEN_MAX == NODUS_RT_GEN_SLASH &&
+    CHECK(NODUS_RT_GEN_MAX == NODUS_RT_GEN_GOV &&
           NODUS_RT_GEN_TRIE == NODUS_RT_GEN_ROOTS + 1u); OK();
-    CHECK(nodus_runtime_generation_count() == 7u); OK();
+    CHECK(nodus_runtime_generation_count() == 8u); OK();
     size_t n_all = 0, n5 = 0, n4 = 0;
     const nodus_domain_runtime_t *all = nodus_runtime_all_table(&n_all);
     const nodus_domain_runtime_t *g5 =
         nodus_runtime_generation_table(NODUS_RT_GEN_ROOTS, &n5);
     const nodus_domain_runtime_t *g4 =
         nodus_runtime_generation_table(NODUS_RT_GEN_STORAGE, &n4);
-    CHECK(all && n_all == 15u); OK();
+    CHECK(all && n_all == 17u); OK();
     CHECK(g4 && n4 == 2u && g4 == &all[7]); OK();
     CHECK(g5 && n5 == 2u && g5 == &all[9]); OK();
     CHECK(g5[0].domain_id == DNA_DOMAIN_SYSTEM &&

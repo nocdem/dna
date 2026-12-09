@@ -4563,6 +4563,27 @@ if(NODUS_EVM_ENABLED)
     # nodus_witness_v2_runtime_for. No environment, no compile flag beyond
     # NODUS_EVM_ENABLED (the generation-6 runtimes).
     register_witness_test(test_hf10_z22)
+    # HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.6, bullets 1-4):
+    # the on-chain governance vote — tally decision, class table, admission
+    # rules (A3 bounds, A4 epoch arithmetic, single use), the transition
+    # gate (A5), param 27, the generation-8 runtime table, the GOV_PROPOSE /
+    # GOV_VOTE hooks, the CHAIN_CONFIG exec under generations 7 and 8 and a
+    # real database (S22, the third gate, legs L14 / L15, the tally access
+    # functions, the lagging-binary row read). No environment. Compile
+    # flag: DNAC_EPOCH_LENGTH (15 short-epoch / 720 production — the
+    # orchestrator builds both); the second target below adds the TEST-ONLY
+    # DNAC_TEST_KNOWS_ID_28 (a binary whose id space ends at 28) with the
+    # chain-config TU compiled into the test (the NODUS_V2_TEST_SUPPLY
+    # arrangement: the archive member is never extracted, one definition),
+    # and the "id28:" verdict lines of the two binaries must be identical.
+    register_witness_test(test_gov_vote)
+    add_executable(test_gov_vote_id28 tests/test_gov_vote.c
+                   src/witness/nodus_witness_chain_config.c)
+    target_link_libraries(test_gov_vote_id28 nodus dsa nodus)
+    target_compile_definitions(test_gov_vote_id28 PRIVATE
+                               NODUS_WITNESS_INTERNAL_API
+                               DNAC_TEST_KNOWS_ID_28=1)
+    add_test(NAME test_gov_vote_id28 COMMAND test_gov_vote_id28)
     # HF-10 WP4 (plan §8.1, T-6): Z-32 - the multisig descriptor bound into
     # what a kind-3 signer signs ("NDS.MSIGAUTH.v1"): the digest KATs, the
     # generation-6 control (the R11 descriptor swap is accepted), and the

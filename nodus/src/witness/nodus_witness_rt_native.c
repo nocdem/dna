@@ -5227,6 +5227,61 @@ const nodus_domain_adapter_t NODUS_RT_CORE_ADAPTER = {
  * validator_id[64] ‖ role u8 (65), role always 1.
  * Appended after the last used id (16); ids 1 and 3 stay frozen. */
 #define RTN_SYS_OP_KEYRES    17u /* CREATE + read: v2_consensus_keys row */
+/* HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.5 steps 1, 2, 6) —
+ * the governance rows, appended after the last used id (17). Named only by
+ * the generation-8 GOV_PROPOSE / GOV_VOTE hooks; an op id is part of every
+ * committed effect and never changes meaning.
+ *   GOVPROP  CREATE + read: v2_gov_proposals row, key = param_id u32 BE ‖
+ *            effective u64 BE (the CHAIN_CONFIG history key encoding,
+ *            RTN_CC_KEY_LEN), value RTN_GOVPROP_VAL_LEN. CREATE / ABSENT
+ *            only: the tally phase moves a row's status by direct SQL (the
+ *            storage-report pruning precedent), never by an effect;
+ *   GOVVOTE  CREATE + read: v2_gov_votes row, key = proposal key ‖ voter
+ *            fingerprint[64] (RTN_GOVVOTE_KEY_LEN), value option u8 ‖
+ *            vote height u64 BE;
+ *   GOVOPEN  READ-ONLY: the number of OPEN proposals of one proposer, key =
+ *            the proposer fingerprint[64] (the Q-16 cap input);
+ *   CCIDCNT  READ-ONLY: the number of committed chain_config_history rows
+ *            of one parameter id, key = param_id u32 BE (the single-use
+ *            input of an id the generation in force does not define). */
+#define RTN_SYS_OP_GOVPROP   18u /* CREATE + read: v2_gov_proposals row  */
+#define RTN_SYS_OP_GOVVOTE   19u /* CREATE + read: v2_gov_votes row      */
+#define RTN_SYS_OP_GOVOPEN   20u /* READ-ONLY: open proposals of one proposer */
+#define RTN_SYS_OP_CCIDCNT   21u /* READ-ONLY: history rows of one param id   */
+
+/* HF-11 byte layouts. Every field reuses an encoding this file already
+ * has: 8-byte big-endian integers (rtn_put64 / rtn_get64), 32-bit big-endian
+ * ids (rtn_put32), 64-byte SHA3-512 fingerprints, the CHAIN_CONFIG history
+ * key (RTN_CC_KEY_LEN: param_id u32 BE ‖ effective u64 BE) and the
+ * STORAGE_REPORT seat key (RTN_STREP_KEY_LEN: u64 BE ‖ u32 BE).
+ *
+ * GOV_PROPOSE call (exact 45 bytes) = the CHAIN_CONFIG call v2 (41 bytes:
+ *   param_id u8 ‖ new_value u64 ‖ effective u64 ‖ nonce u64 ‖ signed_at u64
+ *   ‖ valid_before u64) ‖ seat u32 BE.
+ * GOV_VOTE call (exact 17 bytes) = param_id u32 BE ‖ effective u64 BE (the
+ *   proposal key) ‖ option u8 ‖ seat u32 BE.
+ * `seat` is the signer's index in the governing snapshot, read through the
+ * STORAGE_REPORT seat read (SNAPSEAT); the single MULTI_V1 signer must be
+ * that seat's consensus key.
+ *
+ * GOVPROP row value (exact 153 bytes): new_value u64 [0..7] ‖
+ *   proposal_height u64 [8..15] ‖ nonce u64 [16..23] ‖ proposer fingerprint
+ *   [24..87] ‖ intent id [88..151] ‖ status u8 [152].
+ * GOVVOTE row key (76) = proposal key ‖ voter fingerprint[64]; value (9) =
+ *   option u8 ‖ vote height u64 BE. */
+#define RTN_GOVPROP_CALL_LEN  (RTN_CC_CALL_LEN + 4u)
+#define RTN_GOVVOTE_CALL_LEN  17u
+#define RTN_GOVPROP_KEY_LEN   12u
+#define RTN_GOVPROP_VAL_LEN   153u
+#define RTN_GOVPROP_HEIGHT_OFF 8u
+#define RTN_GOVPROP_NONCE_OFF  16u
+#define RTN_GOVPROP_PROPOSER_OFF 24u
+#define RTN_GOVPROP_INTENT_OFF 88u
+#define RTN_GOVPROP_STATUS_OFF 152u
+#define RTN_GOVVOTE_KEY_LEN   76u
+#define RTN_GOVVOTE_VAL_LEN   9u
+#define RTN_GOVOPEN_KEY_LEN   64u
+#define RTN_CCIDCNT_KEY_LEN   4u
 
 /* The canonical validator record (exact 5381 bytes — RTN_VAL_REC_LEN,
  * pinned by the static assert below; O11 shipped it at 5397, see the
@@ -7128,6 +7183,304 @@ static int rtn_strep_exec(const dna_env_view_t *env, uint16_t leg_index,
     return 0;
 }
 
+/* ══════════════════════════════════════════════════════════════════════
+ * HF-11 — DNA_SYSRULE_GOV_PROPOSE / DNA_SYSRULE_GOV_VOTE (plan docs/plans/
+ * approved/2026-12-09-hf11.md §2.5 steps 1, 1a, 2). Both exist from the
+ * GOV generation (8) on: the descriptor owns them only there, and the two
+ * hook entries below refuse them under any earlier generation as the
+ * second line.
+ *
+ * Shape (both): a single-leg SYSTEM envelope, fee 0 (no SYSTEM fee sink
+ * exists — the CHAIN_CONFIG / STORAGE_REPORT rule), auth kind 1 with
+ * EXACTLY ONE signer whose fingerprint is SHA3-512 of the consensus key of
+ * seat `seat` in the governing snapshot (the STORAGE_REPORT seat rule:
+ * snapshot(epoch of height-1), read through the SNAPSEAT mediated read). A
+ * seat that is not in the snapshot, or a signer that is not the seat's key,
+ * refuses. Every refusal is a VERDICT (-1 / NODUS_RT_REFUSE_AUTHBIND); -2
+ * only for this node's own faults.
+ *
+ * Calls (layout: the header block at RTN_GOVPROP_CALL_LEN):
+ *   GOV_PROPOSE 45 B = the CHAIN_CONFIG call v2 ‖ seat u32 BE
+ *   GOV_VOTE    17 B = param_id u32 BE ‖ effective u64 BE ‖ option u8 ‖
+ *                      seat u32 BE
+ * ════════════════════════════════════════════════════════════════════ */
+
+typedef struct {
+    rtn_cc_call_t cc;
+    uint32_t      seat;
+} rtn_govprop_call_t;
+
+typedef struct {
+    uint32_t param_id;
+    uint64_t effective;
+    uint8_t  option;
+    uint32_t seat;
+} rtn_govvote_call_t;
+
+/** Is the judging runtime the GOV generation or later? A NULL or synthetic
+ *  runtime reads as an earlier generation (the rtn_gen_storage rule). */
+static int rtn_gen_gov(const nodus_domain_runtime_t *rt) {
+    return rt != NULL && rt->generation >= NODUS_RT_GEN_GOV;
+}
+
+static int rtn_govprop_parse(const dna_env_view_t *env, uint16_t leg,
+                             rtn_govprop_call_t *c) {
+    const uint8_t *p = env->buf + env->call_off[leg];
+    if (env->leg[leg].call_len != RTN_GOVPROP_CALL_LEN) return -1;
+    c->cc.param_id     = p[0];
+    c->cc.new_value    = rtn_get64(p + 1);
+    c->cc.effective    = rtn_get64(p + 9);
+    c->cc.nonce        = rtn_get64(p + 17);
+    c->cc.signed_at    = rtn_get64(p + 25);
+    c->cc.valid_before = rtn_get64(p + 33);
+    c->seat            = rtn_get32(p + RTN_CC_CALL_LEN);
+    return 0;
+}
+
+static int rtn_govvote_parse(const dna_env_view_t *env, uint16_t leg,
+                             rtn_govvote_call_t *c) {
+    const uint8_t *p = env->buf + env->call_off[leg];
+    if (env->leg[leg].call_len != RTN_GOVVOTE_CALL_LEN) return -1;
+    c->param_id  = rtn_get32(p);
+    c->effective = rtn_get64(p + 4);
+    c->option    = p[12];
+    c->seat      = rtn_get32(p + 13);
+    return 0;
+}
+
+/* The rules both ops share that need no read: single leg, kind-1 auth, fee
+ * 0, a height with a governing snapshot. `*egov` = the epoch key of the
+ * governing snapshot of this block (floor((height - 1) / E) * E: the
+ * snapshot nodus_committee_get_for_block serves for height - 1). Epoch 0
+ * has no stored snapshot (SNAPSEAT answers absent for 0), so a vote cannot
+ * be cast in the first epoch — refused here rather than by an empty read.
+ * @return 0 / -1. */
+static int rtn_gov_shape(const dna_env_view_t *env, uint16_t leg_index,
+                         const nodus_rt_exec_ctx_t *ctx, uint64_t *egov) {
+    if (env->leg_count != 1 || leg_index != 0) return -1;
+    if (env->leg[leg_index].auth_kind != NODUS_RT_AUTHKIND_DSA87_MULTI_V1)
+        return -1;
+    if (env->fee_amount != 0) return -1;     /* no SYSTEM fee sink        */
+    if (ctx->global_height < 2) return -1;
+    const uint64_t E = (uint64_t)DNAC_EPOCH_LENGTH;
+    *egov = ((ctx->global_height - 1u) / E) * E;
+    if (*egov == 0) return -1;
+    return 0;
+}
+
+/* The seat check both execs run on the SNAPSEAT answer: the seat exists and
+ * the verified single signer IS that seat's consensus key. The signer's
+ * fingerprint is the voter / proposer identity written to the rows.
+ * @return 0 / -1 (seat absent) / NODUS_RT_REFUSE_AUTHBIND (signer is not
+ * the seat's key) / -2 (this node's fault). */
+static int rtn_gov_seat_check(const nodus_rt_exec_ctx_t *ctx,
+                              const nodus_rt_read_res_t *seat_read) {
+    if (!ctx->auth || ctx->auth->n_signers != 1)
+        return NODUS_RT_REFUSE_AUTHBIND;
+    if (!seat_read->present) return -1;      /* seat not in the snapshot  */
+    if (seat_read->value_len != (uint32_t)DNAC_PUBKEY_SIZE) return -2;
+    uint8_t fp[64];
+    if (qgp_sha3_512(seat_read->value, DNAC_PUBKEY_SIZE, fp) != 0) return -2;
+    if (memcmp(fp, ctx->auth->signer_fp[0], 64) != 0)
+        return NODUS_RT_REFUSE_AUTHBIND;
+    return 0;
+}
+
+/* Reads, ascending (op_id, key): [0] CC(history key probe) [1] SNAPSEAT
+ * [2] GOVOPEN(proposer) [3] CCIDCNT(param id). */
+static int rtn_govprop_read_plan(const dna_env_view_t *env,
+                                 uint16_t leg_index,
+                                 const nodus_rt_exec_ctx_t *ctx,
+                                 nodus_rt_read_req_t *reqs_out,
+                                 uint16_t max_reqs, uint16_t *n_out) {
+    rtn_govprop_call_t c;
+    uint64_t egov = 0;
+    if (rtn_gov_shape(env, leg_index, ctx, &egov) != 0) return -1;
+    if (rtn_govprop_parse(env, leg_index, &c) != 0) return -1;
+    if (!ctx->auth || ctx->auth->n_signers != 1)
+        return NODUS_RT_REFUSE_AUTHBIND;
+    if (max_reqs < 4) return -1;
+    uint8_t hk[RTN_CC_KEY_LEN], sk[RTN_STREP_KEY_LEN], ik[RTN_CCIDCNT_KEY_LEN];
+    rtn_put32(hk, (uint32_t)c.cc.param_id);
+    rtn_put64(hk + 4, c.cc.effective);
+    rtn_put64(sk, egov);
+    rtn_put32(sk + 8, c.seat);
+    rtn_put32(ik, (uint32_t)c.cc.param_id);
+    rtn_req_set(&reqs_out[0], RTN_SYS_OP_CC, hk, (uint16_t)sizeof(hk));
+    rtn_req_set(&reqs_out[1], RTN_SYS_OP_SNAPSEAT, sk, (uint16_t)sizeof(sk));
+    rtn_req_set(&reqs_out[2], RTN_SYS_OP_GOVOPEN, ctx->auth->signer_fp[0], 64);
+    rtn_req_set(&reqs_out[3], RTN_SYS_OP_CCIDCNT, ik, (uint16_t)sizeof(ik));
+    *n_out = 4;
+    return 0;
+}
+
+static int rtn_govprop_exec(const nodus_domain_runtime_t *rt,
+                            const dna_env_view_t *env, uint16_t leg_index,
+                            const nodus_rt_exec_ctx_t *ctx,
+                            const nodus_rt_read_res_t *reads,
+                            uint16_t n_reads,
+                            uint8_t *res_out, size_t res_cap,
+                            size_t *res_len_out) {
+    rtn_govprop_call_t c;
+    uint64_t egov = 0;
+    if (rtn_gov_shape(env, leg_index, ctx, &egov) != 0) return -1;
+    if (rtn_govprop_parse(env, leg_index, &c) != 0) return -1;
+    if (n_reads != 4 || !reads) return -2;
+    int rc = rtn_gov_seat_check(ctx, &reads[1]);
+    if (rc != 0) return rc;
+    if (!reads[2].present || reads[2].value_len != 8 ||
+        !reads[3].present || reads[3].value_len != 8)
+        return -2;
+
+    /* ── step 1a (iii): the admission rules in the plan's order, judged on
+     * the BLOCK-START generation (rt->generation: the item loop runs before
+     * the edge phases) over the engine's unmetered facts — the CHAIN_CONFIG
+     * exec's own fact set, so a defined id is judged exactly as the
+     * committee-approved path judges it ── */
+    nodus_cc_state_facts_t facts;
+    memset(&facts, 0, sizeof(facts));
+    facts.hf2_active = ctx->hf2_active;
+    facts.hf3_active = ctx->hf3_active;
+    facts.gas_price_on = ctx->gas_price_on;
+    facts.ruleset_gen2_voted = ctx->ruleset_gen2_voted;
+    facts.evm_active_voted = ctx->evm_active_voted;
+    facts.ruleset_gen_storage_voted = ctx->ruleset_gen_storage_voted;
+    facts.ruleset_gen_roles_voted = ctx->ruleset_gen_roles_voted;
+    facts.ruleset_gen_roots_voted = ctx->ruleset_gen_roots_voted;
+    facts.mldsa_active_voted = ctx->mldsa_active_voted;
+    facts.ruleset_gen_trie_voted = ctx->ruleset_gen_trie_voted;
+    facts.ruleset_gen_slash_voted = ctx->ruleset_gen_slash_voted;
+    facts.ruleset_gen_gov_voted = ctx->ruleset_gen_gov_voted;
+    facts.chain_initial_height = ctx->chain_initial_height;
+    facts.judging_generation = rt ? rt->generation : 0u;
+    if (nodus_gov_propose_rules(c.cc.param_id, c.cc.new_value,
+                                c.cc.signed_at, c.cc.valid_before,
+                                c.cc.effective, c.cc.nonce, &facts,
+                                rtn_get64(reads[3].value)) != 0)
+        return -1;
+    const uint64_t H = ctx->global_height;
+    if (H > c.cc.valid_before) return -1;            /* freshness (CC-G)  */
+    /* (3) the history key (param_id, effective): an existing row refuses */
+    if (reads[0].present) return -1;
+    /* Q-16: at most DNAC_GOV_MAX_OPEN_PER_PROPOSER open proposals */
+    if (rtn_get64(reads[2].value) >= (uint64_t)DNAC_GOV_MAX_OPEN_PER_PROPOSER)
+        return -1;
+
+    /* (4) the proposal row: CREATE + PRE_ABSENT keyed by (param_id,
+     * effective) — the first proposal reserves the key; an occupied key is
+     * the adapter's PRECOND_EXISTS, a verdict */
+    uint8_t key[RTN_GOVPROP_KEY_LEN], val[RTN_GOVPROP_VAL_LEN];
+    rtn_put32(key, (uint32_t)c.cc.param_id);
+    rtn_put64(key + 4, c.cc.effective);
+    rtn_put64(val, c.cc.new_value);
+    rtn_put64(val + RTN_GOVPROP_HEIGHT_OFF, H);
+    rtn_put64(val + RTN_GOVPROP_NONCE_OFF, c.cc.nonce);
+    memcpy(val + RTN_GOVPROP_PROPOSER_OFF, ctx->auth->signer_fp[0], 64);
+    memcpy(val + RTN_GOVPROP_INTENT_OFF, ctx->intent_id, 64);
+    val[RTN_GOVPROP_STATUS_OFF] = (uint8_t)DNAC_GOV_STATUS_OPEN;
+
+    dna_effect_in_t eff;
+    memset(&eff, 0, sizeof(eff));
+    eff.hdr.op_id = RTN_SYS_OP_GOVPROP;
+    eff.hdr.effect_kind = DNA_EFFECT_CREATE;
+    eff.hdr.precond_tag = DNA_EFFECT_PRE_ABSENT;
+    eff.hdr.key_len = RTN_GOVPROP_KEY_LEN;
+    eff.hdr.value_len = RTN_GOVPROP_VAL_LEN;
+    eff.key = key;
+    eff.value = val;
+    if (dna_effect_result_encode(&eff, 1, res_out, res_cap,
+                                 res_len_out) != 0)
+        return -2;
+    return 0;
+}
+
+/* Reads, ascending (op_id, key): [0] SNAPSEAT [1] GOVPROP(proposal)
+ * [2] GOVVOTE(proposal, voter). */
+static int rtn_govvote_read_plan(const dna_env_view_t *env,
+                                 uint16_t leg_index,
+                                 const nodus_rt_exec_ctx_t *ctx,
+                                 nodus_rt_read_req_t *reqs_out,
+                                 uint16_t max_reqs, uint16_t *n_out) {
+    rtn_govvote_call_t c;
+    uint64_t egov = 0;
+    if (rtn_gov_shape(env, leg_index, ctx, &egov) != 0) return -1;
+    if (rtn_govvote_parse(env, leg_index, &c) != 0) return -1;
+    if (c.param_id > 255u) return -1;        /* ids are one byte          */
+    if (c.option < DNAC_GOV_OPT_YES || c.option > DNAC_GOV_OPT_NO_WITH_VETO)
+        return -1;
+    if (!ctx->auth || ctx->auth->n_signers != 1)
+        return NODUS_RT_REFUSE_AUTHBIND;
+    if (max_reqs < 3) return -1;
+    uint8_t sk[RTN_STREP_KEY_LEN], pk[RTN_GOVPROP_KEY_LEN];
+    uint8_t vk[RTN_GOVVOTE_KEY_LEN];
+    rtn_put64(sk, egov);
+    rtn_put32(sk + 8, c.seat);
+    rtn_put32(pk, c.param_id);
+    rtn_put64(pk + 4, c.effective);
+    memcpy(vk, pk, RTN_GOVPROP_KEY_LEN);
+    memcpy(vk + RTN_GOVPROP_KEY_LEN, ctx->auth->signer_fp[0], 64);
+    rtn_req_set(&reqs_out[0], RTN_SYS_OP_SNAPSEAT, sk, (uint16_t)sizeof(sk));
+    rtn_req_set(&reqs_out[1], RTN_SYS_OP_GOVPROP, pk, (uint16_t)sizeof(pk));
+    rtn_req_set(&reqs_out[2], RTN_SYS_OP_GOVVOTE, vk, (uint16_t)sizeof(vk));
+    *n_out = 3;
+    return 0;
+}
+
+static int rtn_govvote_exec(const dna_env_view_t *env, uint16_t leg_index,
+                            const nodus_rt_exec_ctx_t *ctx,
+                            const nodus_rt_read_res_t *reads,
+                            uint16_t n_reads,
+                            uint8_t *res_out, size_t res_cap,
+                            size_t *res_len_out) {
+    rtn_govvote_call_t c;
+    uint64_t egov = 0;
+    if (rtn_gov_shape(env, leg_index, ctx, &egov) != 0) return -1;
+    if (rtn_govvote_parse(env, leg_index, &c) != 0) return -1;
+    if (c.param_id > 255u) return -1;
+    if (c.option < DNAC_GOV_OPT_YES || c.option > DNAC_GOV_OPT_NO_WITH_VETO)
+        return -1;
+    if (n_reads != 3 || !reads) return -2;
+    int rc = rtn_gov_seat_check(ctx, &reads[0]);
+    if (rc != 0) return rc;
+
+    /* the proposal must exist, be OPEN and still take votes: proposal
+     * height < h <= proposal height + window (cosmos x/gov/keeper/vote.go
+     * :17-25 "only while in the voting period", in blocks) */
+    const nodus_rt_read_res_t *pr = &reads[1];
+    if (!pr->present) return -1;
+    if (pr->value_len != RTN_GOVPROP_VAL_LEN) return -2;
+    if (pr->value[RTN_GOVPROP_STATUS_OFF] != DNAC_GOV_STATUS_OPEN) return -1;
+    const uint64_t ph = rtn_get64(pr->value + RTN_GOVPROP_HEIGHT_OFF);
+    uint64_t close_h = 0;
+    if (dna_ck_add_u64(ph, (uint64_t)DNAC_GOV_WINDOW_BLOCKS, &close_h) != 0)
+        return -1;
+    const uint64_t H = ctx->global_height;
+    if (!(H > ph && H <= close_h)) return -1;
+    /* one vote per voter per proposal (operator Q-8): a second is refused */
+    if (reads[2].present) return -1;
+
+    uint8_t key[RTN_GOVVOTE_KEY_LEN], val[RTN_GOVVOTE_VAL_LEN];
+    rtn_put32(key, c.param_id);
+    rtn_put64(key + 4, c.effective);
+    memcpy(key + RTN_GOVPROP_KEY_LEN, ctx->auth->signer_fp[0], 64);
+    val[0] = c.option;
+    rtn_put64(val + 1, H);
+
+    dna_effect_in_t eff;
+    memset(&eff, 0, sizeof(eff));
+    eff.hdr.op_id = RTN_SYS_OP_GOVVOTE;
+    eff.hdr.effect_kind = DNA_EFFECT_CREATE;
+    eff.hdr.precond_tag = DNA_EFFECT_PRE_ABSENT;
+    eff.hdr.key_len = RTN_GOVVOTE_KEY_LEN;
+    eff.hdr.value_len = RTN_GOVVOTE_VAL_LEN;
+    eff.key = key;
+    eff.value = val;
+    if (dna_effect_result_encode(&eff, 1, res_out, res_cap,
+                                 res_len_out) != 0)
+        return -2;
+    return 0;
+}
+
 static int rtn_system_read_plan_impl(const nodus_domain_runtime_t *rt,
                                      const dna_env_view_t *env,
                                      uint16_t leg_index,
@@ -7150,6 +7503,15 @@ static int rtn_system_read_plan_impl(const nodus_domain_runtime_t *rt,
         if (!rtn_gen_storage(rt)) return -1;
         return rtn_strep_read_plan(env, leg_index, rtn_gen_trie(rt), ctx,
                                    reqs_out, max_reqs, n_out);
+    case DNA_SYSRULE_GOV_PROPOSE:
+        /* HF-11: the governance ops exist from generation 8 only */
+        if (!rtn_gen_gov(rt)) return -1;
+        return rtn_govprop_read_plan(env, leg_index, ctx, reqs_out,
+                                     max_reqs, n_out);
+    case DNA_SYSRULE_GOV_VOTE:
+        if (!rtn_gen_gov(rt)) return -1;
+        return rtn_govvote_read_plan(env, leg_index, ctx, reqs_out,
+                                     max_reqs, n_out);
     default:
         break;
     }
@@ -8173,6 +8535,15 @@ static int rtn_system_exec_impl(const nodus_domain_runtime_t *rt,
         if (!rtn_gen_storage(rt)) return -1;
         return rtn_strep_exec(env, leg_index, rtn_gen_trie(rt), ctx, reads,
                               n_reads, res_out, res_cap, res_len_out);
+    case DNA_SYSRULE_GOV_PROPOSE:
+        /* HF-11: the governance ops exist from generation 8 only */
+        if (!rtn_gen_gov(rt)) return -1;
+        return rtn_govprop_exec(rt, env, leg_index, ctx, reads, n_reads,
+                                res_out, res_cap, res_len_out);
+    case DNA_SYSRULE_GOV_VOTE:
+        if (!rtn_gen_gov(rt)) return -1;
+        return rtn_govvote_exec(env, leg_index, ctx, reads, n_reads,
+                                res_out, res_cap, res_len_out);
     default:
         break;
     }
@@ -8284,6 +8655,21 @@ static int rtn_system_exec_impl(const nodus_domain_runtime_t *rt,
     uint64_t H = ctx->global_height;
     if (H == 0) return -1;
 
+    /* HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.5 step 5;
+     * operator Q-12 and A5): from generation 8 the committee-approved
+     * path is a TRANSITION — kept for DNAC_GOV_TRANSITION_BLOCKS after
+     * A(HF-11), accepting only ids the COMMITTED generation defines and
+     * applying the upper bound B; refused after it. The gate runs BEFORE
+     * the scalar rule, whose `param_id > CC_PARAM_MAX_ID` test depends on
+     * the binary, so every binary judges a later fork's id identically
+     * (the same -1, the same gas). Below generation 8 it gates nothing:
+     * replay below A is byte-identical to today. This hook is also what
+     * the CheckTx dry run reaches (the shared exec_one_env). */
+    if (nodus_cc_transition_rules(c.param_id, rtn_gen_of(rt), H,
+                                  ctx->gov_activation_height,
+                                  c.effective) != 0)
+        return -1;
+
     /* the SAME scalar authority the legacy apply and the 0x71 approval
      * answer consume. This is where a CHAIN_CONFIG leg for an id the
      * running consensus does not read dies IN CONSENSUS (block apply),
@@ -8358,6 +8744,7 @@ static int rtn_system_exec_impl(const nodus_domain_runtime_t *rt,
         facts.mldsa_active_voted = ctx->mldsa_active_voted;
         facts.ruleset_gen_trie_voted = ctx->ruleset_gen_trie_voted;
         facts.ruleset_gen_slash_voted = ctx->ruleset_gen_slash_voted;
+        facts.ruleset_gen_gov_voted = ctx->ruleset_gen_gov_voted;
         facts.chain_initial_height = ctx->chain_initial_height; /* F5 */
         facts.judging_generation = rt ? rt->generation : 0u;
         if (nodus_chain_config_stateful_rules_ex(c.param_id, c.effective,
@@ -9350,6 +9737,117 @@ static int rtn_sys_strep_fetch(nodus_witness_t *w, const uint8_t *key,
     return out;
 }
 
+/* HF-11: the governance rows. 0 = found, 1 = absent, -1 = fault (a
+ * malformed or out-of-set column is a node fault, the rtn_sys_cc_fetch
+ * rule: a negative stored integer or a wrong blob length is never
+ * guessed around). */
+static int rtn_sys_govprop_fetch(nodus_witness_t *w, const uint8_t *key,
+                                 uint16_t key_len,
+                                 uint8_t val[RTN_GOVPROP_VAL_LEN]) {
+    if (key_len != RTN_GOVPROP_KEY_LEN) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db,
+            "SELECT new_value, proposal_height, nonce, proposer, tx_hash, "
+            "status FROM v2_gov_proposals WHERE pkey = ?1",
+            -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_blob(st, 1, key, (int)key_len, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    int out = -1;
+    if (rc == SQLITE_ROW) {
+        const sqlite3_int64 nv = sqlite3_column_int64(st, 0);
+        const sqlite3_int64 ph = sqlite3_column_int64(st, 1);
+        const sqlite3_int64 pn = sqlite3_column_int64(st, 2);
+        const sqlite3_int64 stt = sqlite3_column_int64(st, 5);
+        const uint8_t *pr = sqlite3_column_blob(st, 3);
+        const uint8_t *tx = sqlite3_column_blob(st, 4);
+        if (pr && sqlite3_column_bytes(st, 3) == 64 && tx &&
+            sqlite3_column_bytes(st, 4) == 64 && nv >= 0 && ph >= 0 &&
+            pn >= 0 && stt >= (sqlite3_int64)DNAC_GOV_STATUS_OPEN &&
+            stt <= (sqlite3_int64)DNAC_GOV_STATUS_FAILED) {
+            rtn_put64(val, (uint64_t)nv);
+            rtn_put64(val + RTN_GOVPROP_HEIGHT_OFF, (uint64_t)ph);
+            rtn_put64(val + RTN_GOVPROP_NONCE_OFF, (uint64_t)pn);
+            memcpy(val + RTN_GOVPROP_PROPOSER_OFF, pr, 64);
+            memcpy(val + RTN_GOVPROP_INTENT_OFF, tx, 64);
+            val[RTN_GOVPROP_STATUS_OFF] = (uint8_t)stt;
+            out = 0;
+        }
+    } else if (rc == SQLITE_DONE) {
+        out = 1;
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+static int rtn_sys_govvote_fetch(nodus_witness_t *w, const uint8_t *key,
+                                 uint16_t key_len,
+                                 uint8_t val[RTN_GOVVOTE_VAL_LEN]) {
+    if (key_len != RTN_GOVVOTE_KEY_LEN) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db,
+            "SELECT opt, vote_height FROM v2_gov_votes WHERE pkey = ?1",
+            -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_blob(st, 1, key, (int)key_len, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    int out = -1;
+    if (rc == SQLITE_ROW) {
+        const sqlite3_int64 op = sqlite3_column_int64(st, 0);
+        const sqlite3_int64 vh = sqlite3_column_int64(st, 1);
+        if (op >= (sqlite3_int64)DNAC_GOV_OPT_YES &&
+            op <= (sqlite3_int64)DNAC_GOV_OPT_NO_WITH_VETO && vh >= 0) {
+            val[0] = (uint8_t)op;
+            rtn_put64(val + 1, (uint64_t)vh);
+            out = 0;
+        }
+    } else if (rc == SQLITE_DONE) {
+        out = 1;
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+/* A COUNT read: *n_out = the row count (0 is a value, never "absent").
+ * @return 0 / -1. */
+static int rtn_sys_govopen_fetch(nodus_witness_t *w, const uint8_t *key,
+                                 uint16_t key_len, uint64_t *n_out) {
+    if (key_len != RTN_GOVOPEN_KEY_LEN) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db,
+            "SELECT COUNT(*) FROM v2_gov_proposals "
+            "WHERE status = ?1 AND proposer = ?2",
+            -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)DNAC_GOV_STATUS_OPEN);
+    sqlite3_bind_blob(st, 2, key, (int)key_len, SQLITE_TRANSIENT);
+    int out = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const sqlite3_int64 n = sqlite3_column_int64(st, 0);
+        if (n >= 0) { *n_out = (uint64_t)n; out = 0; }
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+static int rtn_sys_ccidcnt_fetch(nodus_witness_t *w, const uint8_t *key,
+                                 uint16_t key_len, uint64_t *n_out) {
+    if (key_len != RTN_CCIDCNT_KEY_LEN) return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db,
+            "SELECT COUNT(*) FROM chain_config_history WHERE param_id = ?1",
+            -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)rtn_get32(key));
+    int out = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const sqlite3_int64 n = sqlite3_column_int64(st, 0);
+        if (n >= 0) { *n_out = (uint64_t)n; out = 0; }
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
 static nodus_adapter_status_t rtn_sys_probe(
         const nodus_domain_adapter_t *ad, struct nodus_witness *wns,
         uint32_t dom, const nodus_adapter_op_t *op,
@@ -9483,9 +9981,37 @@ static nodus_adapter_status_t rtn_sys_probe(
         }
         return NODUS_ADAPTER_OK;
     }
+    /* HF-11: the ABSENT backstop of a proposal / vote CREATE (version 0,
+     * unread by an ABSENT precondition) */
+    if (op->op_id == RTN_SYS_OP_GOVPROP) {
+        uint8_t rec[RTN_GOVPROP_VAL_LEN];
+        int rc = rtn_sys_govprop_fetch(w, key, key_len, rec);
+        if (rc < 0) return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        f->exists = (rc == 0);
+        if (f->exists) {
+            f->version = 0;
+            if (dna_effect_value_hash(rec, RTN_GOVPROP_VAL_LEN,
+                                      f->value_hash) != 0)
+                return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        }
+        return NODUS_ADAPTER_OK;
+    }
+    if (op->op_id == RTN_SYS_OP_GOVVOTE) {
+        uint8_t rec[RTN_GOVVOTE_VAL_LEN];
+        int rc = rtn_sys_govvote_fetch(w, key, key_len, rec);
+        if (rc < 0) return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        f->exists = (rc == 0);
+        if (f->exists) {
+            f->version = 0;
+            if (dna_effect_value_hash(rec, RTN_GOVVOTE_VAL_LEN,
+                                      f->value_hash) != 0)
+                return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        }
+        return NODUS_ADAPTER_OK;
+    }
     return NODUS_ADAPTER_ERR_STORAGE_FAULT;   /* read-only ops (6, 9, 10,
-                                          * 11, 15, 16) have no probe
-                                          * surface */
+                                          * 11, 15, 16, 20, 21) have no
+                                          * probe surface */
 }
 
 static nodus_adapter_status_t rtn_sys_read(
@@ -9672,6 +10198,56 @@ static nodus_adapter_status_t rtn_sys_read(
         memcpy(value, nm, nl);
         *present = 1;
         *vlen = nl;
+        return NODUS_ADAPTER_OK;
+    }
+    /* HF-11: the governance reads. The history-row read (op 1) is the
+     * GOV_PROPOSE key probe — the same row the CC probe observes. */
+    if (op->op_id == RTN_SYS_OP_CC) {
+        uint8_t val[RTN_CC_VAL_LEN];
+        if (key_len != RTN_CC_KEY_LEN)
+            return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        int rc = rtn_sys_cc_fetch(w, key, val);
+        if (rc < 0) return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        if (rc == 1) return NODUS_ADAPTER_OK;        /* absent           */
+        if (cap < RTN_CC_VAL_LEN) return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        memcpy(value, val, RTN_CC_VAL_LEN);
+        *present = 1;
+        *vlen = RTN_CC_VAL_LEN;
+        return NODUS_ADAPTER_OK;
+    }
+    if (op->op_id == RTN_SYS_OP_GOVPROP) {
+        uint8_t rec[RTN_GOVPROP_VAL_LEN];
+        int rc = rtn_sys_govprop_fetch(w, key, key_len, rec);
+        if (rc < 0) return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        if (rc == 1) return NODUS_ADAPTER_OK;        /* absent           */
+        if (cap < RTN_GOVPROP_VAL_LEN) return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        memcpy(value, rec, RTN_GOVPROP_VAL_LEN);
+        *present = 1;
+        *vlen = RTN_GOVPROP_VAL_LEN;
+        return NODUS_ADAPTER_OK;
+    }
+    if (op->op_id == RTN_SYS_OP_GOVVOTE) {
+        uint8_t rec[RTN_GOVVOTE_VAL_LEN];
+        int rc = rtn_sys_govvote_fetch(w, key, key_len, rec);
+        if (rc < 0) return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        if (rc == 1) return NODUS_ADAPTER_OK;        /* absent           */
+        if (cap < RTN_GOVVOTE_VAL_LEN) return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        memcpy(value, rec, RTN_GOVVOTE_VAL_LEN);
+        *present = 1;
+        *vlen = RTN_GOVVOTE_VAL_LEN;
+        return NODUS_ADAPTER_OK;
+    }
+    if (op->op_id == RTN_SYS_OP_GOVOPEN || op->op_id == RTN_SYS_OP_CCIDCNT) {
+        uint64_t n = 0;
+        int rc = op->op_id == RTN_SYS_OP_GOVOPEN
+            ? rtn_sys_govopen_fetch(w, key, key_len, &n)
+            : rtn_sys_ccidcnt_fetch(w, key, key_len, &n);
+        if (rc != 0) return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        if (cap < 8) return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        rtn_put64(value, n);
+        *present = 1;                    /* a COUNT always answers — 0
+                                          * rows is a VALUE              */
+        *vlen = 8;
         return NODUS_ADAPTER_OK;
     }
     return NODUS_ADAPTER_ERR_STORAGE_FAULT;
@@ -10038,6 +10614,64 @@ static nodus_adapter_status_t rtn_sys_mutate(
             sqlite3_finalize(st);
             return NODUS_ADAPTER_ERR_STORAGE_FAULT;
         }
+    } else if (op->op_id == RTN_SYS_OP_GOVPROP &&
+               kind == DNA_EFFECT_CREATE) {
+        /* HF-11: STRICT insert of one proposal (the ABSENT precondition
+         * already ruled inside this transaction). The value's own shape is
+         * checked: a status other than OPEN, or a field above the SQLite
+         * INTEGER range, is a broken invariant of THIS node's exec. */
+        if (key_len != RTN_GOVPROP_KEY_LEN ||
+            value_len != RTN_GOVPROP_VAL_LEN || !value ||
+            value[RTN_GOVPROP_STATUS_OFF] != DNAC_GOV_STATUS_OPEN ||
+            rtn_get64(value) > (uint64_t)INT64_MAX ||
+            rtn_get64(value + RTN_GOVPROP_HEIGHT_OFF) > (uint64_t)INT64_MAX ||
+            rtn_get64(value + RTN_GOVPROP_NONCE_OFF) > (uint64_t)INT64_MAX)
+            return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        if (sqlite3_prepare_v2(w->db,
+                "INSERT INTO v2_gov_proposals (pkey, new_value, "
+                "proposal_height, nonce, proposer, tx_hash, status) "
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                -1, &st, NULL) != SQLITE_OK)
+            return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        if (sqlite3_bind_blob(st, 1, key, (int)key_len, SQLITE_TRANSIENT) !=
+                SQLITE_OK ||
+            sqlite3_bind_int64(st, 2, (sqlite3_int64)rtn_get64(value)) !=
+                SQLITE_OK ||
+            sqlite3_bind_int64(st, 3, (sqlite3_int64)rtn_get64(
+                value + RTN_GOVPROP_HEIGHT_OFF)) != SQLITE_OK ||
+            sqlite3_bind_int64(st, 4, (sqlite3_int64)rtn_get64(
+                value + RTN_GOVPROP_NONCE_OFF)) != SQLITE_OK ||
+            sqlite3_bind_blob(st, 5, value + RTN_GOVPROP_PROPOSER_OFF, 64,
+                              SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_blob(st, 6, value + RTN_GOVPROP_INTENT_OFF, 64,
+                              SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_int64(st, 7, (sqlite3_int64)
+                value[RTN_GOVPROP_STATUS_OFF]) != SQLITE_OK) {
+            sqlite3_finalize(st);
+            return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        }
+    } else if (op->op_id == RTN_SYS_OP_GOVVOTE &&
+               kind == DNA_EFFECT_CREATE) {
+        /* HF-11: STRICT insert of one vote (one per voter per proposal) */
+        if (key_len != RTN_GOVVOTE_KEY_LEN ||
+            value_len != RTN_GOVVOTE_VAL_LEN || !value ||
+            value[0] < DNAC_GOV_OPT_YES ||
+            value[0] > DNAC_GOV_OPT_NO_WITH_VETO ||
+            rtn_get64(value + 1) > (uint64_t)INT64_MAX)
+            return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        if (sqlite3_prepare_v2(w->db,
+                "INSERT INTO v2_gov_votes (pkey, opt, vote_height) "
+                "VALUES (?1, ?2, ?3)", -1, &st, NULL) != SQLITE_OK)
+            return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        if (sqlite3_bind_blob(st, 1, key, (int)key_len, SQLITE_TRANSIENT) !=
+                SQLITE_OK ||
+            sqlite3_bind_int64(st, 2, (sqlite3_int64)value[0]) !=
+                SQLITE_OK ||
+            sqlite3_bind_int64(st, 3, (sqlite3_int64)rtn_get64(value + 1)) !=
+                SQLITE_OK) {
+            sqlite3_finalize(st);
+            return NODUS_ADAPTER_ERR_STORAGE_FAULT;
+        }
     } else {
         return NODUS_ADAPTER_ERR_STORAGE_FAULT;
     }
@@ -10054,7 +10688,7 @@ static nodus_adapter_status_t rtn_sys_mutate(
     return NODUS_ADAPTER_OK;
 }
 
-static const nodus_adapter_op_t RTN_SYS_OPS[15] = {
+static const nodus_adapter_op_t RTN_SYS_OPS[19] = {
     { RTN_SYS_OP_CC,
       NODUS_ADAPTER_KIND_BIT(DNA_EFFECT_CREATE),
       NODUS_ADAPTER_PRECOND_BIT(DNA_EFFECT_PRE_ABSENT),
@@ -10147,7 +10781,26 @@ static const nodus_adapter_op_t RTN_SYS_OPS[15] = {
       NODUS_ADAPTER_KIND_BIT(DNA_EFFECT_CREATE),
       NODUS_ADAPTER_PRECOND_BIT(DNA_EFFECT_PRE_ABSENT),
       (uint16_t)RTN_KEYRES_KEY_LEN, (uint16_t)RTN_KEYRES_KEY_LEN,
-      RTN_KEYRES_REC_LEN, RTN_KEYRES_REC_LEN }
+      RTN_KEYRES_REC_LEN, RTN_KEYRES_REC_LEN },
+    /* HF-11 — the governance rows (named only by the generation-8
+     * GOV_PROPOSE / GOV_VOTE hooks): a proposal and a vote are CREATEd
+     * behind ABSENT and never rewritten by an effect (the tally phase
+     * moves a proposal's status by direct SQL), and the two counts are
+     * READ-ONLY (the DELEGCNT shape). */
+    { RTN_SYS_OP_GOVPROP,
+      NODUS_ADAPTER_KIND_BIT(DNA_EFFECT_CREATE),
+      NODUS_ADAPTER_PRECOND_BIT(DNA_EFFECT_PRE_ABSENT),
+      (uint16_t)RTN_GOVPROP_KEY_LEN, (uint16_t)RTN_GOVPROP_KEY_LEN,
+      RTN_GOVPROP_VAL_LEN, RTN_GOVPROP_VAL_LEN },
+    { RTN_SYS_OP_GOVVOTE,
+      NODUS_ADAPTER_KIND_BIT(DNA_EFFECT_CREATE),
+      NODUS_ADAPTER_PRECOND_BIT(DNA_EFFECT_PRE_ABSENT),
+      (uint16_t)RTN_GOVVOTE_KEY_LEN, (uint16_t)RTN_GOVVOTE_KEY_LEN,
+      RTN_GOVVOTE_VAL_LEN, RTN_GOVVOTE_VAL_LEN },
+    { RTN_SYS_OP_GOVOPEN,   0, 0, (uint16_t)RTN_GOVOPEN_KEY_LEN,
+      (uint16_t)RTN_GOVOPEN_KEY_LEN, 0, 8 },
+    { RTN_SYS_OP_CCIDCNT,   0, 0, (uint16_t)RTN_CCIDCNT_KEY_LEN,
+      (uint16_t)RTN_CCIDCNT_KEY_LEN, 0, 8 }
 };
 
 /* CheckTx only (nodus_v2_dry_run_row_claim): the generation-4 DELEGATE
@@ -10170,6 +10823,180 @@ const nodus_domain_adapter_t NODUS_RT_SYSTEM_ADAPTER = {
     .reshaping_create_ops = RTN_SYS_RESHAPING_CREATE_OPS,
     .n_reshaping_create_ops = 1
 };
+
+/* ── HF-11 tally-phase access (contract: nodus_witness_rt_native.h) ─────
+ * The engine's tally phase (nodus_witness_v2_apply.c) reads the proposals
+ * that end at its block and their votes, moves a proposal's status and
+ * writes the chain_config_history row of a passed one. Every byte layout
+ * stays in THIS file: the row readers are the fetches above, and the
+ * history row goes through the SAME adapter path an effect takes (probe,
+ * the ONE precondition decision, mutate), so an occupied key is the
+ * adapter's PRECOND_EXISTS — never the bare INSERT, whose failure would be
+ * a storage fault (plan §2.5 step 4). */
+
+int nodus_rt_gov_proposals_ending_at(struct nodus_witness *wns,
+                                     uint64_t proposal_height,
+                                     nodus_rt_gov_prop_t **out, size_t *n) {
+    nodus_witness_t *w = (nodus_witness_t *)wns;
+    if (!w || !w->db || !out || !n) return -1;
+    *out = NULL;
+    *n = 0;
+    if (proposal_height > (uint64_t)INT64_MAX) return 0;
+    sqlite3_stmt *st = NULL;
+    /* ascending proposal-key bytes (param_id u32 BE, then effective u64
+     * BE): a stable total key (DETERMINISM) */
+    if (sqlite3_prepare_v2(w->db,
+            "SELECT pkey, new_value, proposal_height, nonce, proposer, "
+            "tx_hash FROM v2_gov_proposals "
+            "WHERE status = ?1 AND proposal_height = ?2 ORDER BY pkey ASC",
+            -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)DNAC_GOV_STATUS_OPEN);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)proposal_height);
+    nodus_rt_gov_prop_t *rows = NULL;
+    size_t cnt = 0, cap = 0;
+    int rc, ok = 1;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        const uint8_t *pk = sqlite3_column_blob(st, 0);
+        const uint8_t *pr = sqlite3_column_blob(st, 4);
+        const uint8_t *tx = sqlite3_column_blob(st, 5);
+        const sqlite3_int64 nv = sqlite3_column_int64(st, 1);
+        const sqlite3_int64 ph = sqlite3_column_int64(st, 2);
+        const sqlite3_int64 pn = sqlite3_column_int64(st, 3);
+        if (!pk || sqlite3_column_bytes(st, 0) != RTN_GOVPROP_KEY_LEN ||
+            !pr || sqlite3_column_bytes(st, 4) != 64 || !tx ||
+            sqlite3_column_bytes(st, 5) != 64 || nv < 0 || ph < 0 ||
+            pn < 0) { ok = 0; break; }
+        if (cnt == cap) {
+            size_t ncap = cap ? cap * 2 : 4;
+            nodus_rt_gov_prop_t *nr = realloc(rows, ncap * sizeof(*rows));
+            if (!nr) { ok = 0; break; }
+            rows = nr;
+            cap = ncap;
+        }
+        nodus_rt_gov_prop_t *r = &rows[cnt++];
+        memcpy(r->pkey, pk, RTN_GOVPROP_KEY_LEN);
+        r->new_value = (uint64_t)nv;
+        r->proposal_height = (uint64_t)ph;
+        r->nonce = (uint64_t)pn;
+        memcpy(r->proposer, pr, 64);
+        memcpy(r->tx_hash, tx, 64);
+    }
+    sqlite3_finalize(st);
+    if (!ok || rc != SQLITE_DONE) {
+        free(rows);
+        return -1;
+    }
+    *out = rows;
+    *n = cnt;
+    return 0;
+}
+
+int nodus_rt_gov_votes_of(struct nodus_witness *wns,
+                          const uint8_t pkey[12],
+                          nodus_rt_gov_vote_t **out, size_t *n) {
+    nodus_witness_t *w = (nodus_witness_t *)wns;
+    if (!w || !w->db || !pkey || !out || !n) return -1;
+    *out = NULL;
+    *n = 0;
+    uint8_t lo[RTN_GOVVOTE_KEY_LEN], hi[RTN_GOVVOTE_KEY_LEN];
+    memcpy(lo, pkey, RTN_GOVPROP_KEY_LEN);
+    memset(lo + RTN_GOVPROP_KEY_LEN, 0x00, 64);
+    memcpy(hi, pkey, RTN_GOVPROP_KEY_LEN);
+    memset(hi + RTN_GOVPROP_KEY_LEN, 0xff, 64);
+    sqlite3_stmt *st = NULL;
+    /* the PRIMARY KEY range of one proposal, ascending voter fingerprint */
+    if (sqlite3_prepare_v2(w->db,
+            "SELECT pkey, opt FROM v2_gov_votes "
+            "WHERE pkey >= ?1 AND pkey <= ?2 ORDER BY pkey ASC",
+            -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_blob(st, 1, lo, (int)sizeof(lo), SQLITE_TRANSIENT);
+    sqlite3_bind_blob(st, 2, hi, (int)sizeof(hi), SQLITE_TRANSIENT);
+    nodus_rt_gov_vote_t *rows = NULL;
+    size_t cnt = 0, cap = 0;
+    int rc, ok = 1;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        const uint8_t *pk = sqlite3_column_blob(st, 0);
+        const sqlite3_int64 op = sqlite3_column_int64(st, 1);
+        if (!pk || sqlite3_column_bytes(st, 0) != RTN_GOVVOTE_KEY_LEN ||
+            op < (sqlite3_int64)DNAC_GOV_OPT_YES ||
+            op > (sqlite3_int64)DNAC_GOV_OPT_NO_WITH_VETO) { ok = 0; break; }
+        if (cnt == cap) {
+            size_t ncap = cap ? cap * 2 : 8;
+            nodus_rt_gov_vote_t *nr = realloc(rows, ncap * sizeof(*rows));
+            if (!nr) { ok = 0; break; }
+            rows = nr;
+            cap = ncap;
+        }
+        memcpy(rows[cnt].voter, pk + RTN_GOVPROP_KEY_LEN, 64);
+        rows[cnt].option = (uint8_t)op;
+        cnt++;
+    }
+    sqlite3_finalize(st);
+    if (!ok || rc != SQLITE_DONE) {
+        free(rows);
+        return -1;
+    }
+    *out = rows;
+    *n = cnt;
+    return 0;
+}
+
+int nodus_rt_gov_set_status(struct nodus_witness *wns,
+                            const uint8_t pkey[12], uint8_t status) {
+    nodus_witness_t *w = (nodus_witness_t *)wns;
+    if (!w || !w->db || !pkey) return -1;
+    if (status < DNAC_GOV_STATUS_PASSED || status > DNAC_GOV_STATUS_FAILED)
+        return -1;                       /* only a final status is written */
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db,
+            "UPDATE v2_gov_proposals SET status = ?1 "
+            "WHERE pkey = ?2 AND status = ?3",
+            -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)status);
+    sqlite3_bind_blob(st, 2, pkey, RTN_GOVPROP_KEY_LEN, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)DNAC_GOV_STATUS_OPEN);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE || sqlite3_changes(w->db) != 1) return -1;
+    return 0;
+}
+
+int nodus_rt_gov_history_create(struct nodus_witness *wns, uint8_t param_id,
+                                uint64_t effective, uint64_t new_value,
+                                uint64_t commit_block, uint64_t nonce,
+                                const uint8_t tx_hash[64]) {
+    nodus_witness_t *w = (nodus_witness_t *)wns;
+    if (!w || !w->db || !tx_hash) return -2;
+    const nodus_adapter_op_t *op =
+        nodus_adapter_op_lookup(&NODUS_RT_SYSTEM_ADAPTER, RTN_SYS_OP_CC);
+    if (!op) return -2;
+    /* the row exactly as the CHAIN_CONFIG exec writes it (rtn_system_exec_
+     * impl): new_value ‖ commit_block ‖ nonce ‖ provenance */
+    uint8_t key[RTN_CC_KEY_LEN], val[RTN_CC_VAL_LEN];
+    rtn_put32(key, (uint32_t)param_id);
+    rtn_put64(key + 4, effective);
+    rtn_put64(val, new_value);
+    rtn_put64(val + 8, commit_block);
+    rtn_put64(val + 16, nonce);
+    memcpy(val + 24, tx_hash, 64);
+    nodus_adapter_row_facts_t facts;
+    memset(&facts, 0, sizeof(facts));
+    if (rtn_sys_probe(&NODUS_RT_SYSTEM_ADAPTER, wns, DNA_DOMAIN_SYSTEM, op,
+                      key, RTN_CC_KEY_LEN, &facts) != NODUS_ADAPTER_OK)
+        return -2;
+    nodus_adapter_status_t st = nodus_adapter_precond_eval(
+        DNA_EFFECT_CREATE, DNA_EFFECT_PRE_ABSENT, 0, NULL, &facts);
+    if (st == NODUS_ADAPTER_ERR_PRECOND_EXISTS) return 1;   /* occupied  */
+    if (st != NODUS_ADAPTER_OK) return -2;
+    if (rtn_sys_mutate(&NODUS_RT_SYSTEM_ADAPTER, wns, DNA_DOMAIN_SYSTEM, op,
+                       DNA_EFFECT_CREATE, key, RTN_CC_KEY_LEN, val,
+                       RTN_CC_VAL_LEN) != NODUS_ADAPTER_OK)
+        return -2;
+    return 0;
+}
 
 /* ══════════════════════════════════════════════════════════════════════
  * scan-v3 — the READ-ONLY leg describer (nodus_witness_rt_native.h)
@@ -10525,6 +11352,21 @@ static int rtn_desc_system(const dna_env_view_t *env, uint16_t leg,
         out->rec = NODUS_RT_DESC_REC_NONE;
         return 0;
     }
+    /* HF-11: an applied GOV_PROPOSE / GOV_VOTE leg is DESCRIBED (single
+     * leg, exact call framing) and writes no record kind — the address
+     * index fails the block when an APPLIED leg cannot be described, and a
+     * governance record kind on the scan-v3 wire is a later wire decision
+     * (the STORAGE_REPORT precedent). The rules are not re-judged here. */
+    case DNA_SYSRULE_GOV_PROPOSE:
+        if (env->leg_count != 1 || leg != 0 || len != RTN_GOVPROP_CALL_LEN)
+            return -1;
+        out->rec = NODUS_RT_DESC_REC_NONE;
+        return 0;
+    case DNA_SYSRULE_GOV_VOTE:
+        if (env->leg_count != 1 || leg != 0 || len != RTN_GOVVOTE_CALL_LEN)
+            return -1;
+        out->rec = NODUS_RT_DESC_REC_NONE;
+        return 0;
     default:
         return -1;                       /* not an op this file executes */
     }

@@ -272,6 +272,66 @@ int nodus_rt_native_validator_owner(struct nodus_witness *w,
                                     const uint8_t validator_id[64],
                                     uint8_t owner_out[64]);
 
+/* ── HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.5 steps 4, 6) —
+ * the tally phase's access to the governance rows. The row byte layouts
+ * (the GOVPROP / GOVVOTE values, the proposal key = param_id u32 BE ‖
+ * effective u64 BE) live in nodus_witness_rt_native.c only. ──────────────*/
+
+/** One OPEN proposal as the tally phase needs it. */
+typedef struct {
+    uint8_t  pkey[12];            /* param_id u32 BE ‖ effective u64 BE    */
+    uint64_t new_value;
+    uint64_t proposal_height;
+    uint64_t nonce;
+    uint8_t  proposer[64];        /* the proposing seat's fingerprint      */
+    uint8_t  tx_hash[64];         /* the proposal item's intent identity   */
+} nodus_rt_gov_prop_t;
+
+/** One vote of one proposal. */
+typedef struct {
+    uint8_t voter[64];            /* SHA3-512(the voter's consensus key)   */
+    uint8_t option;               /* DNAC_GOV_OPT_*                        */
+} nodus_rt_gov_vote_t;
+
+/**
+ * The OPEN proposals whose `proposal_height` is `proposal_height`, in
+ * ASCENDING proposal-key bytes (a stable total key). `*out` is malloc'd
+ * (the caller frees; NULL for none). @return 0 / -1 (read failure or a
+ * malformed row — a node fault).
+ */
+int nodus_rt_gov_proposals_ending_at(struct nodus_witness *w,
+                                     uint64_t proposal_height,
+                                     nodus_rt_gov_prop_t **out, size_t *n);
+
+/**
+ * The votes of the proposal `pkey`, ascending voter fingerprint (one
+ * PRIMARY KEY range read). `*out` malloc'd. @return 0 / -1.
+ */
+int nodus_rt_gov_votes_of(struct nodus_witness *w, const uint8_t pkey[12],
+                          nodus_rt_gov_vote_t **out, size_t *n);
+
+/**
+ * Move an OPEN proposal to a final status (DNAC_GOV_STATUS_PASSED /
+ * REJECTED / FAILED). @return 0 / -1 (no such OPEN row, bad status, SQL).
+ */
+int nodus_rt_gov_set_status(struct nodus_witness *w, const uint8_t pkey[12],
+                            uint8_t status);
+
+/**
+ * Write the chain_config_history row of a PASSED proposal exactly as the
+ * CHAIN_CONFIG exec writes it (`commit_block` = the tally block,
+ * `tx_hash` = the proposal's intent identity), through the SYSTEM
+ * adapter's probe, the ONE precondition decision (CREATE / ABSENT) and
+ * mutate — never a bare INSERT.
+ * @return 0 written; 1 the key is occupied (the adapter's PRECOND_EXISTS:
+ *         the proposal FAILS, nothing is written); -2 any other adapter
+ *         status (a node fault).
+ */
+int nodus_rt_gov_history_create(struct nodus_witness *w, uint8_t param_id,
+                                uint64_t effective, uint64_t new_value,
+                                uint64_t commit_block, uint64_t nonce,
+                                const uint8_t tx_hash[64]);
+
 #ifdef __cplusplus
 }
 #endif

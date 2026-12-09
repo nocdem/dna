@@ -1348,6 +1348,55 @@ static int env_ruleset_gen_slash_voted(nodus_witness_t *w, uint8_t *voted,
     return 0;
 }
 
+/* HF-11 (plan docs/plans/approved/2026-12-09-hf11.md §2.4, "single use"):
+ * has ANY chain_config param-27 (RULESET_GEN_GOV) row been committed, at
+ * any effective height? env_ruleset_gen_slash_voted's contract verbatim —
+ * into ctx.ruleset_gen_gov_voted, the param-27 single-use rule (a).
+ * @return 0 (*voted = 0/1) / -2. */
+static int env_ruleset_gen_gov_voted(nodus_witness_t *w, uint8_t *voted,
+                                     char *reason, size_t reason_size)
+{
+    uint64_t v = 0;
+    int rc = nodus_chain_config_get_u64(w,
+                                        (uint8_t)DNAC_CFG_RULESET_GEN_GOV,
+                                        (uint64_t)INT64_MAX, 0ULL, &v);
+
+    if (rc < 0) {
+        V2AP_ENV_FAULT("%s", "HF-11: the RULESET_GEN_GOV history is "
+                       "unreadable on this node - refusing to judge a "
+                       "vote's single-use rule against a guess");
+        return -2;
+    }
+    *voted = (rc == 0) ? 1u : 0u;
+    return 0;
+}
+
+/* HF-11 (plan §2.5 step 5): the effective height A(HF-11) of the committed
+ * param-27 row, into ctx.gov_activation_height — the transition clock of
+ * the committee-approved CHAIN_CONFIG path. 0 while no param-27 row exists
+ * (`gov_voted` = the answer of env_ruleset_gen_gov_voted, so a chain that
+ * never voted HF-11 pays no extra read). An unreadable row is a node
+ * FAULT, never a default: a node must not judge the transition on a guess.
+ * @return 0 / -2. */
+static int env_gov_activation(nodus_witness_t *w, uint8_t gov_voted,
+                              uint64_t *activation, char *reason,
+                              size_t reason_size)
+{
+    *activation = 0;
+    if (!gov_voted) return 0;
+    uint64_t a = 0;
+    int rc = nodus_chain_config_gov_activation(w, &a);
+
+    if (rc < 0) {
+        V2AP_ENV_FAULT("%s", "HF-11: the RULESET_GEN_GOV row is unreadable "
+                       "on this node - refusing to judge the CHAIN_CONFIG "
+                       "transition against a guess");
+        return -2;
+    }
+    if (rc == 0) *activation = a;
+    return 0;
+}
+
 /* HF-4 (design docs/plans/2026-10-02-onchain-names-design.md rev 4 §2
  * Price): the four NAME_REGISTER price tiers at `height` — chain_config
  * params 10..13 (NAME_PRICE_3P..6P), each the committed row active at
@@ -2872,6 +2921,15 @@ static int exec_one_env(nodus_witness_t *w, const nodus_v2_block_t *blk,
     if (env_ruleset_gen_slash_voted(w, &gen_slash_voted, reason,
                                     reason_size) != 0)
         return -2;
+    /* HF-11: "any param-27 row" (the param-27 vote's single use) and the
+     * row's effective height (the CHAIN_CONFIG transition clock) */
+    uint8_t gen_gov_voted = 0;
+    uint64_t gov_activation = 0;
+    if (env_ruleset_gen_gov_voted(w, &gen_gov_voted, reason,
+                                  reason_size) != 0 ||
+        env_gov_activation(w, gen_gov_voted, &gov_activation, reason,
+                           reason_size) != 0)
+        return -2;
     /* HF-4: the name price tiers at this block's height, once per item */
     uint64_t name_price[4];
     if (env_name_prices(w, blk->global_height, name_price, reason,
@@ -2951,6 +3009,8 @@ static int exec_one_env(nodus_witness_t *w, const nodus_v2_block_t *blk,
         ctx.ruleset_gen_roots_voted = gen_roots_voted;
         ctx.ruleset_gen_trie_voted = gen_trie_voted;
         ctx.ruleset_gen_slash_voted = gen_slash_voted;
+        ctx.ruleset_gen_gov_voted = gen_gov_voted;
+        ctx.gov_activation_height = gov_activation;
         ctx.delegate_name_required = dlg_name;
         memcpy(ctx.name_price, name_price, sizeof(ctx.name_price));
         ctx.stake_min           = stake_min;
@@ -3907,6 +3967,7 @@ static int env_authorize_legs(nodus_witness_t *w,
     uint8_t  gen_roots_voted = 0;
     uint8_t  gen_trie_voted = 0;
     uint8_t  gen_slash_voted = 0;
+    uint8_t  gen_gov_voted = 0;
     uint64_t name_price[4];
     uint64_t stake_min = 0, storage_bond = 0;
 
@@ -3943,6 +4004,9 @@ static int env_authorize_legs(nodus_witness_t *w,
         return -2;
     if (env_ruleset_gen_slash_voted(w, &gen_slash_voted, reason,
                                     reason_size) != 0)
+        return -2;
+    if (env_ruleset_gen_gov_voted(w, &gen_gov_voted, reason,
+                                  reason_size) != 0)
         return -2;
     if (env_name_prices(w, height, name_price, reason, reason_size) != 0)
         return -2;
@@ -4009,6 +4073,7 @@ static int env_authorize_legs(nodus_witness_t *w,
         actx.ruleset_gen_roots_voted = gen_roots_voted;
         actx.ruleset_gen_trie_voted = gen_trie_voted;
         actx.ruleset_gen_slash_voted = gen_slash_voted;
+        actx.ruleset_gen_gov_voted = gen_gov_voted;
         memcpy(actx.name_price, name_price, sizeof(actx.name_price));
         actx.stake_min           = stake_min;
         actx.storage_bond        = storage_bond;
@@ -6127,6 +6192,388 @@ static int phase_6b_gen7_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
 #endif
 }
 
+/*
+ * PHASE 6b'''''''' — HF-11: THE GENERATION-8 EDGE (plan docs/plans/approved/
+ * 2026-12-09-hf11.md §2.4).
+ *
+ * TRIGGER: the param-27 (RULESET_GEN_GOV) row with this build's
+ * DNAC_CFG_RULESET_GEN_GOV_D (D8) literal, effective at A = h+1 and absent
+ * at h — the phase-6b'''''' shape; absence, presence and a read failure are
+ * distinguished (a failed read is a FAULT, never "not the edge"). Then, in
+ * this order, inside the block's transaction:
+ *   1. the row's value must be this build's D8 and this build must carry
+ *      generation 8 (NODUS_EVM_ENABLED) — else FAULT;
+ *   2. the schema must be EXACTLY S22 (the two governance tables, the third
+ *      capture gate and the 6 + 3 + 2 triggers exist) — a node-local shape,
+ *      so FAULT, never a verdict;
+ *   3. SYSTEM and CORE switch from NODUS_RT_GEN_GOV_BASE (7) to
+ *      NODUS_RT_GEN_GOV (8) through nodus_witness_domreg_generation_switch;
+ *      "not at generation 7" is a FAULT (the vote's stateful rule (c)
+ *      refused every vote judged away from generation 7);
+ *   4. nodus_witness_v2_trie_g8_edge: the 12 dirty-capture triggers and the
+ *      S22 shape verified, the one-time build of the EMPTY legs L14 / L15
+ *      (root_inc == root_full per leg or FAULT, v2_trie_roots rows 14-15
+ *      written), ZERO dirty rows asserted for legs 14-15, and the THIRD
+ *      capture gate v2_trie_state_g8 set to 1 — inside THIS block's
+ *      transaction, so a rolled-back A-1 leaves it 0. It does NOT clear
+ *      v2_trie_dirty / v2_trie_dirty2: the L1-L13 keys captured earlier in
+ *      A-1 stay for the 8-pre flush;
+ *   5. SYSTEM and CORE are declared touched — the SYSTEM composition
+ *      changes and the CORE ruleset version moves; phase 8's untouched-
+ *      domain guard would otherwise refuse A-1 on every node.
+ * There is no FinalizeBlock side effect (unlike generation 7's evidence
+ * parameters): the edge answers nothing to the host.
+ *
+ * Runs as 6b'''''''': after 6b'''''' (phase_6b_gen7_edge — one edge timing
+ * for every HF) and BEFORE 6b'' and 6c, so the 6c re-scan reloads the
+ * generation-8 runtimes. A faulted block is rolled back whole by the host,
+ * so the edge is atomic and a replay of A-1 re-runs it exactly once. Not
+ * the edge -> nothing (two unmetered chain_config reads per block).
+ * @return 0 / -2 node FAULT (reason written).
+ */
+static int phase_6b_gen8_edge(nodus_witness_t *w, nodus_v2_block_t *blk,
+                              dom_ctx_t *doms, size_t n_dom) {
+    const uint64_t h = blk->global_height;
+    uint64_t h_next = 0, v_next = 0, v_h = 0;
+    int at_next, at_h;
+
+    if (dna_ck_add_u64(h, 1u, &h_next) != 0 ||
+        h_next > (uint64_t)INT64_MAX) {
+        V2AP_FAULT("phase 6b'''''''': height %llu + 1 leaves the int64 "
+                   "range of chain_config effective heights",
+                   (unsigned long long)h);
+        return -2;
+    }
+    at_next = nodus_chain_config_get_u64(w,
+                                         (uint8_t)DNAC_CFG_RULESET_GEN_GOV,
+                                         h_next, 0ULL, &v_next);
+    at_h = nodus_chain_config_get_u64(w,
+                                      (uint8_t)DNAC_CFG_RULESET_GEN_GOV,
+                                      h, 0ULL, &v_h);
+    if (at_next < 0 || at_h < 0) {
+        V2AP_FAULT("phase 6b'''''''': RULESET_GEN_GOV at heights %llu/%llu "
+                   "is unreadable on this node - refusing to decide the "
+                   "generation-8 edge on a guess", (unsigned long long)h_next,
+                   (unsigned long long)h);
+        return -2;
+    }
+    if (!(at_next == 0 && at_h == 1))
+        return 0;                       /* not the A-1 edge: nothing     */
+    if (v_next != (uint64_t)DNAC_CFG_RULESET_GEN_GOV_D) {
+        V2AP_FAULT("phase 6b'''''''': the RULESET_GEN_GOV row effective at "
+                   "%llu reads 0x%016llx, not this build's generation-8 "
+                   "vote D8 0x%016llx - a value no committed row can hold "
+                   "here", (unsigned long long)h_next,
+                   (unsigned long long)v_next,
+                   (unsigned long long)DNAC_CFG_RULESET_GEN_GOV_D);
+        return -2;
+    }
+#ifndef NODUS_EVM_ENABLED
+    (void)doms;
+    (void)n_dom;
+    V2AP_FAULT("phase 6b'''''''': the generation-8 edge is at height %llu "
+               "but this build does not carry generation 8 (built without "
+               "NODUS_EVM_ENABLED)", (unsigned long long)h);
+    return -2;
+#else
+    {
+        uint32_t ver = 0;
+        if (nodus_witness_db_schema_version(w, &ver) != 0 ||
+            ver != NODUS_V2_SCHEMA_VERSION_S22) {
+            V2AP_FAULT("phase 6b'''''''': the generation-8 edge needs schema "
+                       "S22 exactly; this node's database is at %u",
+                       (unsigned)ver);
+            return -2;
+        }
+    }
+    int src = nodus_witness_domreg_generation_switch(
+        w, NODUS_RT_GEN_GOV_BASE, NODUS_RT_GEN_GOV);
+    if (src == 1) {
+        V2AP_FAULT("phase 6b'''''''': the generation-%u vote reaches its "
+                   "edge at height %llu but the registry is not generation "
+                   "%u", (unsigned)NODUS_RT_GEN_GOV,
+                   (unsigned long long)h, (unsigned)NODUS_RT_GEN_GOV_BASE);
+        return -2;
+    }
+    if (src != 0) {
+        V2AP_FAULT("phase 6b'''''''': the registry rewrite to generation %u "
+                   "failed on this node at height %llu (read, precondition "
+                   "or write)", (unsigned)NODUS_RT_GEN_GOV,
+                   (unsigned long long)h);
+        return -2;
+    }
+    if (nodus_witness_v2_trie_g8_edge(w) != 0) {
+        V2AP_FAULT("phase 6b'''''''': the generation-8 trie edge failed on "
+                   "this node at height %llu (the third capture gate, the "
+                   "12 dirty-capture triggers or the S22 shape missing or "
+                   "unreadable; an interrupted scan; an incremental root "
+                   "that differs from the full rebuild; a dirty row of legs "
+                   "14-15 before the gate - reason in the log); this node "
+                   "does not vote", (unsigned long long)h);
+        return -2;
+    }
+    {
+        dom_ctx_t *dsys = dom_for(doms, n_dom, DNA_DOMAIN_SYSTEM);
+        dom_ctx_t *dcore = dom_for(doms, n_dom, DNA_DOMAIN_CORE);
+        if (!dsys || !dcore) {
+            V2AP_FAULT("phase 6b'''''''': SYSTEM or CORE is absent from the "
+                       "block-start working set at height %llu",
+                       (unsigned long long)h);
+            return -2;
+        }
+        dsys->touched = 1;
+        dcore->touched = 1;
+    }
+    QGP_LOG_INFO(LOG_TAG, "HF-11: rule-set generation %u -> %u, legs 14-15 "
+                 "built empty and the third dirty capture on at the end of "
+                 "height %llu (param %u RULESET_GEN_GOV, D8 0x%016llx); "
+                 "height %llu is judged under generation %u",
+                 (unsigned)NODUS_RT_GEN_GOV_BASE,
+                 (unsigned)NODUS_RT_GEN_GOV, (unsigned long long)h,
+                 (unsigned)DNAC_CFG_RULESET_GEN_GOV,
+                 (unsigned long long)DNAC_CFG_RULESET_GEN_GOV_D,
+                 (unsigned long long)h_next,
+                 (unsigned)NODUS_RT_GEN_GOV);
+    return 0;
+#endif
+}
+
+/*
+ * PHASE 6b'''''''''' — HF-11 plan §2.5 step 8 (DV-G10, G6 (b)): the LAGGING
+ * BINARY STOPS. From generation 8 (judged on block_start_gen), while
+ * applying block h, a committed chain_config_history row whose param id
+ * THIS binary does not know (nodus_chain_config_param_unknown) and whose
+ * effective height is <= h + 1 is a node FAULT (-2): h is NOT committed.
+ * h + 1 is the checked form the edge itself uses; the stopped block is the
+ * block A-1 in which a binary that knows the id migrates (its edge reads
+ * the row at h + 1 while applying h). The block store saved A-1 before it
+ * was applied, so the restart with a binary that knows the id re-executes
+ * A-1 (CMT_REPLAY_LAST_BLOCK_REAL_APP) with no wipe — the reference's
+ * "binary without the handler halts before applying the upgrade block"
+ * (cosmos-sdk x/upgrade/abci.go:73-108). A row far ahead stops nothing.
+ * Below generation 8 the behaviour is today's (replay). Work: PRIMARY KEY
+ * range reads over the ids above this build's id space — bounded by the
+ * distinct unknown ids, not chain age (G13).
+ * @return 0 / -2 node FAULT (reason written).
+ */
+static int phase_gov_unknown_stop(nodus_witness_t *w, nodus_v2_block_t *blk,
+                                  uint32_t block_start_gen) {
+    if (block_start_gen < NODUS_RT_GEN_GOV) return 0;
+    uint64_t h_next = 0;
+    uint8_t id = 0;
+    uint64_t eff = 0;
+    if (dna_ck_add_u64(blk->global_height, 1u, &h_next) != 0) {
+        V2AP_FAULT("HF-11: height %llu + 1 overflows",
+                   (unsigned long long)blk->global_height);
+        return -2;
+    }
+    int rc = nodus_chain_config_unknown_row_due(w, h_next, &id, &eff);
+    if (rc < 0) {
+        V2AP_FAULT("%s", "HF-11: the committed chain_config history "
+                   "above this build's parameter ids is unreadable on "
+                   "this node - refusing to apply a block on a guess");
+        return -2;
+    }
+    if (rc == 1) {
+        V2AP_FAULT("HF-11: UPDATE REQUIRED - a committed chain_config "
+                   "row for parameter id %u (effective %llu) is a "
+                   "fork this binary does not know; stopping before "
+                   "block %llu is committed (restart with a binary "
+                   "that knows it; no wipe needed)", (unsigned)id,
+                   (unsigned long long)eff,
+                   (unsigned long long)blk->global_height);
+        return -2;
+    }
+    return 0;
+}
+
+/*
+ * PHASE 6d'' — HF-11 THE TALLY (plan docs/plans/approved/2026-12-09-hf11.md
+ * §2.5 step 4). A fixed phase after the item loop and before the roots, at
+ * the END of block T = proposal_height + DNAC_GOV_WINDOW_BLOCKS, judged on
+ * block_start_gen (so block A-1, whose working generation is 8 only after
+ * its own edge, tallies nothing). For every OPEN proposal that ends at T, in
+ * ASCENDING proposal-key bytes (param_id u32 BE, then effective u64 BE — a
+ * stable total key, DETERMINISM):
+ *   - the votes are read in ascending voter fingerprint (one PRIMARY KEY
+ *     range) and weighed by the voter's CAPPED voting power in the
+ *     governing committee of block T (nodus_committee_get_for_block at T-1,
+ *     the committee that governed T's own items and the unit of the HF-2
+ *     quorum); a voter that is not a seat at T adds nothing (cosmos
+ *     x/gov/keeper/tally.go:119-143); delegators do not vote (Q-4);
+ *   - nodus_gov_tally_decide: participation >= 1/3, no-with-veto <= 1/3,
+ *     the class threshold (chain-rule 3*yes >= 2*(yes+no), settings yes >
+ *     no); every sum is checked, an overflow passes nothing;
+ *   - a PASS is re-judged at T: the grace floor effective >= T + 1 +
+ *     grace(param) and the upper bound effective <= T + B; for an id the
+ *     generation does not define, single use against the history INCLUDING
+ *     the rows written earlier in this same phase; then the history key is
+ *     probed through the adapter's PRE_ABSENT check (never the bare INSERT)
+ *     and the chain_config_history row is written as the CHAIN_CONFIG exec
+ *     writes it. A re-judge refusal, a single-use hit or an occupied key
+ *     makes the proposal FAILED — its status is written, history is
+ *     untouched (cosmos x/gov/abci.go:163-215); any other adapter status is
+ *     a node FAULT;
+ *   - every outcome writes the proposal's final status; SYSTEM is declared
+ *     touched when a proposal was decided.
+ * The phase runs after the item loop, so a transition-path CHAIN_CONFIG
+ * write in block T itself wins over a proposal for the same key. Work:
+ * O(votes of the proposals ending at T) <= open proposals (<= one per
+ * seat) x seats — bounded by set size, not chain age (G13).
+ * @return 0 / -2 node FAULT (reason written).
+ */
+static int phase_6d_gov_tally(nodus_witness_t *w, nodus_v2_block_t *blk,
+                              uint32_t block_start_gen,
+                              dom_ctx_t *doms, size_t n_dom) {
+    if (block_start_gen < NODUS_RT_GEN_GOV) return 0;
+    const uint64_t h = blk->global_height;
+    const uint64_t n = (uint64_t)DNAC_GOV_WINDOW_BLOCKS;
+    if (h <= n) return 0;               /* no proposal can end this early */
+    nodus_rt_gov_prop_t *props = NULL;
+    size_t np = 0;
+    if (nodus_rt_gov_proposals_ending_at(w, h - n, &props, &np) != 0) {
+        V2AP_FAULT("phase 6d'': the proposals ending at height %llu are "
+                   "unreadable on this node", (unsigned long long)h);
+        return -2;
+    }
+    if (np == 0) {
+        free(props);
+        return 0;
+    }
+
+    int ret = -2;
+    nodus_committee_member_t *mem = NULL;
+    int ncm = 0;
+    uint8_t (*fps)[64] = NULL;
+    if (nodus_committee_get_for_block_alloc(w, h - 1u, &mem, &ncm) != 0 ||
+        !mem || ncm < 0) {
+        V2AP_FAULT("phase 6d'': the governing committee of height %llu is "
+                   "unreadable on this node", (unsigned long long)h);
+        goto out;
+    }
+    fps = calloc(ncm > 0 ? (size_t)ncm : 1u, sizeof(*fps));
+    if (!fps) {
+        V2AP_FAULT("%s", "phase 6d'': allocation failed");
+        goto out;
+    }
+    uint64_t total_power = 0;
+    int unweighable = 0;
+    for (int i = 0; i < ncm; i++) {
+        if (qgp_sha3_512(mem[i].pubkey, DNAC_PUBKEY_SIZE, fps[i]) != 0) {
+            V2AP_FAULT("%s", "phase 6d'': hashing a committee key failed");
+            goto out;
+        }
+        if (dna_ck_add_u64(total_power, mem[i].power, &total_power) != 0)
+            unweighable = 1;             /* an unweighable total passes
+                                          * nothing (the HF-2 rule)       */
+    }
+
+    for (size_t pi = 0; pi < np; pi++) {
+        const nodus_rt_gov_prop_t *p = &props[pi];
+        const uint32_t pid32 = ((uint32_t)p->pkey[0] << 24) |
+                               ((uint32_t)p->pkey[1] << 16) |
+                               ((uint32_t)p->pkey[2] << 8) | p->pkey[3];
+        uint64_t effective = 0;
+        for (int b = 0; b < 8; b++)
+            effective = (effective << 8) | p->pkey[4 + b];
+        if (pid32 > 255u) {              /* the proposal CREATE bounds it */
+            V2AP_FAULT("phase 6d'': a stored proposal names parameter id "
+                       "%u", (unsigned)pid32);
+            goto out;
+        }
+        const uint8_t param_id = (uint8_t)pid32;
+
+        nodus_rt_gov_vote_t *votes = NULL;
+        size_t nv = 0;
+        if (nodus_rt_gov_votes_of(w, p->pkey, &votes, &nv) != 0) {
+            V2AP_FAULT("phase 6d'': the votes of a proposal ending at "
+                       "height %llu are unreadable on this node",
+                       (unsigned long long)h);
+            goto out;
+        }
+        nodus_gov_counts_t cn;
+        memset(&cn, 0, sizeof(cn));
+        cn.total_power = unweighable ? 0u : total_power;
+        int overflow = 0;
+        for (size_t vi = 0; vi < nv; vi++) {
+            int seat = -1;
+            for (int s = 0; s < ncm; s++)
+                if (memcmp(fps[s], votes[vi].voter, 64) == 0) {
+                    seat = s;
+                    break;
+                }
+            if (seat < 0) continue;      /* not a seat at T: adds nothing */
+            uint64_t *slot =
+                votes[vi].option == DNAC_GOV_OPT_YES     ? &cn.yes :
+                votes[vi].option == DNAC_GOV_OPT_NO      ? &cn.no :
+                votes[vi].option == DNAC_GOV_OPT_ABSTAIN ? &cn.abstain :
+                                                           &cn.veto;
+            if (dna_ck_add_u64(*slot, mem[seat].power, slot) != 0)
+                overflow = 1;
+        }
+        free(votes);
+
+        uint8_t status = (uint8_t)DNAC_GOV_STATUS_REJECTED;
+        const dnac_gov_class_t cls = dnac_cfg_gov_class(param_id);
+        if (!overflow && cls != DNAC_GOV_CLASS_REFUSED &&
+            nodus_gov_tally_decide(cls == DNAC_GOV_CLASS_CHAIN_RULE,
+                                   &cn) == 1) {
+            int failed = 0;
+            if (nodus_gov_effective_rules(param_id, block_start_gen, h,
+                                          effective) != 0)
+                failed = 1;
+            if (!failed && !nodus_cc_id_defined(param_id, block_start_gen)) {
+                uint64_t rows = 0;
+                if (nodus_chain_config_id_rows(w, param_id, &rows) != 0) {
+                    V2AP_FAULT("phase 6d'': the history of parameter id %u "
+                               "is unreadable on this node",
+                               (unsigned)param_id);
+                    goto out;
+                }
+                if (rows != 0) failed = 1;       /* single use */
+            }
+            if (!failed) {
+                int crc = nodus_rt_gov_history_create(
+                    w, param_id, effective, p->new_value, h, p->nonce,
+                    p->tx_hash);
+                if (crc == 1) {
+                    failed = 1;                  /* occupied key */
+                } else if (crc != 0) {
+                    V2AP_FAULT("phase 6d'': writing the history row of a "
+                               "passed proposal failed on this node "
+                               "(adapter status, not an occupied key)");
+                    goto out;
+                }
+            }
+            status = failed ? (uint8_t)DNAC_GOV_STATUS_FAILED
+                            : (uint8_t)DNAC_GOV_STATUS_PASSED;
+        }
+        if (nodus_rt_gov_set_status(w, p->pkey, status) != 0) {
+            V2AP_FAULT("phase 6d'': writing a proposal's final status "
+                       "failed on this node at height %llu",
+                       (unsigned long long)h);
+            goto out;
+        }
+    }
+    {
+        dom_ctx_t *dsys = dom_for(doms, n_dom, DNA_DOMAIN_SYSTEM);
+        if (!dsys) {
+            V2AP_FAULT("phase 6d'': proposals were decided at height %llu "
+                       "but SYSTEM domain %u is absent from the working "
+                       "set", (unsigned long long)h,
+                       (unsigned)DNA_DOMAIN_SYSTEM);
+            goto out;
+        }
+        dsys->touched = 1;
+    }
+    ret = 0;
+out:
+    free(fps);
+    free(mem);
+    free(props);
+    return ret;
+}
+
 static int v2_apply_block_body(nodus_witness_t *w, nodus_v2_block_t *blk) {
     /* A NULL/misused argument is a LOCAL programming fault, not a
      * statement about a block — there is no block here to judge.
@@ -7416,6 +7863,24 @@ cmt_claim_failed:
     if (phase_6b_gen7_edge(w, blk, doms, n_dom) != 0)
         goto fail_fault;               /* the helper wrote the reason     */
 
+    /* 6b'''''''. HF-11 — the GENERATION-8 EDGE, at the end of block A-1 of
+     * the param-27 (RULESET_GEN_GOV) vote only (phase_6b_gen8_edge above):
+     * the registry 7 -> 8, the one-time build of the empty legs 14-15, the
+     * third dirty capture on, SYSTEM + CORE touched. After 6b'''''' (one
+     * edge timing, after the HF-10 edge) and BEFORE 6b'' and 6c, so the
+     * re-scan reloads the generation-8 runtimes. Phase 6d'' below judges
+     * on block_start_gen (7 for A-1), not on this working generation. */
+    if (phase_6b_gen8_edge(w, blk, doms, n_dom) != 0)
+        goto fail_fault;               /* the helper wrote the reason     */
+
+    /* 6b''''''''. HF-11 — THE LAGGING-BINARY STOP (plan §2.5 step 8, G6
+     * (b)): from block_start_gen >= 8, a committed history row for an id
+     * this binary does not know with effective <= h+1 is a node FAULT and
+     * h is not committed (phase_gov_unknown_stop above). Beside the edge
+     * phases, before the roots. */
+    if (phase_gov_unknown_stop(w, blk, block_start_gen) != 0)
+        goto fail_fault;               /* the helper wrote the reason     */
+
     /* 6b''. Nodus EVM — the EVM ACTIVATION EDGE, at the end of block H-1 of the
      * EVM_ACTIVE vote only (phase_6b_evm_activation above): SYSTEM / CORE
      * to the EVM generation, the EVM record ACTIVE with no head. After 6b'
@@ -7608,6 +8073,14 @@ cmt_claim_failed:
             dsys->touched = 1;
         }
     }
+
+    /* 6d''. HF-11 (plan §2.5 step 4): THE TALLY of every proposal that ends
+     * at this block, after the item loop, the attendance credit and the
+     * evidence rows and before the boundary below; its status and history
+     * writes happen before 8-pre so the trigger keys are flushed in this
+     * same block. Gated on block_start_gen (phase_6d_gov_tally). */
+    if (phase_6d_gov_tally(w, blk, block_start_gen, doms, n_dom) != 0)
+        goto fail_fault;               /* the helper wrote the reason     */
 
     /* 6e. O12 S2 EPOCH BOUNDARY — engine-MANDATORY, not caller-declared.
      * A no-op on every non-boundary height, so it runs unconditionally
