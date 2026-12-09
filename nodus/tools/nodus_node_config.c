@@ -23,6 +23,7 @@
  */
 
 #include "nodus_node_config.h"
+#include "witness/nodus_witness_read_svc.h"   /* NODUS_READ_SVC_DEFAULT_* */
 #include "nodus/nodus_types.h"
 
 #include <stdio.h>
@@ -439,6 +440,32 @@ static int load_config_json(const char *path, nodus_server_config_t *cfg,
         }
     }
 
+    /* HF-11 P4 (Z-34) - the client read service's limits
+     * (nodus_witness.h nodus_witness_config_t read_service_readers /
+     * read_service_queue). Absent = the compiled defaults set by
+     * nodus_node_config_parse; 0 = the service is off (reads answered
+     * inline). A non-integer, negative or over-width value refuses the
+     * start. Never a consensus input - nodes may differ. */
+    {
+        static const char *const keys[2] = {"read_service_readers",
+                                            "read_service_queue"};
+        unsigned *dst[2] = {&cfg->witness.read_service_readers,
+                            &cfg->witness.read_service_queue};
+        for (int k = 0; k < 2; k++) {
+            if (!json_object_object_get_ex(root, keys[k], &val)) continue;
+            int64_t v = json_object_get_int64(val);
+            if (!json_object_is_type(val, json_type_int) || v < 0 ||
+                v > UINT32_MAX) {
+                QGP_LOG_ERROR(LOG_TAG_CFG, "%s must be an integer 0..%u "
+                              "(0 = the read service is off)", keys[k],
+                              (unsigned)UINT32_MAX);
+                json_object_put(root);
+                return -1;
+            }
+            *dst[k] = (unsigned)v;
+        }
+    }
+
     /* Component split S3 (nodus_server.h witness_external). Default
      * false = the in-process witness; a non-boolean value refuses the
      * start, like addr_history_index. nodus-witness requires it to be
@@ -510,6 +537,9 @@ int nodus_node_config_parse(int argc, char **argv, const char *title,
     /* HF-9 WP5: the shadow run is ON unless the JSON says otherwise (plan
      * §11 "default on in the candidate binary"). */
     config.witness.hf9_shadow = NODUS_HF9_SHADOW_ON;
+    /* HF-11 P4 (Z-34): the read service's compiled defaults. */
+    config.witness.read_service_readers = NODUS_READ_SVC_DEFAULT_READERS;
+    config.witness.read_service_queue = NODUS_READ_SVC_DEFAULT_QUEUE;
 
     const char *config_file = NULL;
     /* O16A / D1 — held as a LOCAL, exactly like config_file, and for the
@@ -583,6 +613,8 @@ int nodus_node_config_parse(int argc, char **argv, const char *title,
         file_cfg.witness.retain_blocks_auto = true;  /* AUTO unless the JSON
                                                       * sets retain_blocks */
         file_cfg.witness.hf9_shadow = NODUS_HF9_SHADOW_ON;   /* plan §11 */
+        file_cfg.witness.read_service_readers = NODUS_READ_SVC_DEFAULT_READERS;
+        file_cfg.witness.read_service_queue = NODUS_READ_SVC_DEFAULT_QUEUE;
 
         if (load_config_json(config_file, &file_cfg, w) != 0)
             return 1;

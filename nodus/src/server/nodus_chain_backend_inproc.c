@@ -181,11 +181,12 @@ int nodus_chain_backend_inproc_open(const nodus_witness_host_t *host,
 
     /* HF-11 P4 (Z-34): client reads run on reader threads, off the
      * consensus loop. The limits are this node's settings (the defaults
-     * are a proposal, nodus_witness_read_svc.h); the service starts once
-     * the chain database is open (nodus_witness_tick). */
+     * are nodus.json read_service_readers / read_service_queue, 0 = off;
+     * nodus_witness_read_svc.h); the service starts once the chain
+     * database is open (nodus_witness_tick). */
     (void)nodus_witness_read_svc_configure(ib->w,
-                                           NODUS_READ_SVC_DEFAULT_READERS,
-                                           NODUS_READ_SVC_DEFAULT_QUEUE);
+                                           config->read_service_readers,
+                                           config->read_service_queue);
 
     /* The node's own tools: witness.sock, tool kind only. A failure here
      * (for example a separate nodus-witness already listens) costs the

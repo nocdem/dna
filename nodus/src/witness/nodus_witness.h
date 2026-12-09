@@ -121,6 +121,15 @@ typedef struct {
      * zero-initialised config is OFF, so nothing but the node binary runs the
      * shadow. */
     int      hf9_shadow;
+    /* HF-11 P4 (Z-34, plan docs/plans/approved/2026-12-09-hf11.md section
+     * 5) - the client read service's limits (nodus_witness_read_svc.h),
+     * nodus.json "read_service_readers" / "read_service_queue": reader
+     * threads and job-table slots. Either 0 = the service is off and the
+     * loop answers reads inline. The loader sets the compiled defaults
+     * (NODUS_READ_SVC_DEFAULT_*); a zero-initialised config is OFF.
+     * Node-local, never a consensus input. */
+    unsigned read_service_readers;
+    unsigned read_service_queue;
 } nodus_witness_config_t;
 
 /* (HF-9 WP5: the shadow run's failure latch, `hf9_shadow_latched`, is a field

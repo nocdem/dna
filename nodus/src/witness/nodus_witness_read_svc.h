@@ -35,6 +35,10 @@
  *             pointer): the transport serial / generation, or the session
  *             handle (public key + token) through host->find_session_conn.
  *             A connection that is gone, closing or replaced gets nothing.
+ *             A job handed back dropped (the service stopped under it: the
+ *             database handle replaced, the limits reconfigured) gets
+ *             exactly one NODUS_ERR_RATE_LIMITED error frame with its txn on
+ *             a connection that is still the one that asked.
  *
  * ADMISSION. The table holds `queue_cap` jobs (queued + running + waiting
  * for delivery). When it is full the request is answered

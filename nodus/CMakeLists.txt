@@ -3292,7 +3292,8 @@ register_witness_test(test_v2_gen)
 # links it: this test builds real V2 chains.
 add_executable(test_v2_gen_config
     tests/test_v2_gen_config.c
-    tools/nodus_v2_gen_config.c)
+    tools/nodus_v2_gen_config.c
+    tools/nodus_node_config.c)
 target_compile_definitions(test_v2_gen_config PRIVATE
                            NODUS_WITNESS_INTERNAL_API)
 target_include_directories(test_v2_gen_config PRIVATE

@@ -59,6 +59,16 @@
  *                     answered later through host->find_session_conn when
  *                     the session handle is given
  *                     (nodus_witness_dispatch_dnac_session).
+ *  H. dropped         a job handed back dropped when the service is stopped
+ *                     (the database handle replaced, the limits
+ *                     reconfigured, the final shutdown) is not silent: its
+ *                     asking connection, if still alive, receives exactly
+ *                     one error frame (NODUS_ERR_RATE_LIMITED, "retry
+ *                     later") carrying that request's own txn. One job in
+ *                     each of the three states (finished and unpolled,
+ *                     running, queued) on three connections, each with its
+ *                     own txn. A connection that is gone or closing receives
+ *                     nothing; no use-after-free.
  *  G. off_loop        the reads ran on a thread other than the creating one
  *                     (counter loop_runs == 0 and the stage hook saw another
  *                     pthread_self()).
@@ -97,6 +107,13 @@
  *  5. Races are ordered by the test's gate, never by sleeping: a different
  *     schedule cannot change a verdict, but a race the gate cannot reach is
  *     for TSan, not for this test.
+ *  7. H stops the service on a helper thread so the stop can wait for the
+ *     held reader; the frames are read only after that thread is joined.
+ *     "Replaced database handle" is simulated by pointing w->db at the
+ *     fixture's second connection to the same file; it exercises
+ *     ensure_service's handle comparison, not a real reopen. The
+ *     use-after-free half of the shutdown case is only visible under
+ *     ASan; a plain build proves the absence of a send.
  *  6. Nothing here was RUN by its author (BUILDER: compile only). Every
  *     expectation is an expectation.
  *
@@ -594,18 +611,20 @@ static void make_requests(req_t *out, const desc_t *d)
 /* ── replies ────────────────────────────────────────────────────────── */
 
 typedef struct {
-    char type;     /* 'r' / 'e' */
-    int  code;
+    char     type;     /* 'r' / 'e' */
+    int      code;
+    uint32_t txn;
 } rep_t;
 
 static rep_t decode_rep(const uint8_t *p, size_t len)
 {
     nodus_tier2_msg_t m;
-    rep_t r = { '?', 0 };
+    rep_t r = { '?', 0, 0 };
     memset(&m, 0, sizeof(m));
     CHECK(nodus_t2_decode(p, len, &m) == 0, "reply decodes as a client does");
     r.type = (char)m.type;
     r.code = m.error_code;
+    r.txn = m.txn_id;
     nodus_t2_msg_free(&m);
     return r;
 }
@@ -888,6 +907,7 @@ typedef struct {
     int      n;
     char     type[8];
     int      code[8];
+    uint32_t txn[8];
 } got_t;
 
 static got_t read_frames(fconn_t *c)
@@ -910,6 +930,7 @@ static got_t read_frames(fconn_t *c)
         rep_t r = decode_rep(fr.payload, fr.payload_len);
         g.type[g.n] = r.type;
         g.code[g.n] = r.code;
+        g.txn[g.n] = r.txn;
         g.n++;
         off += (size_t)used;
     }
@@ -1208,6 +1229,122 @@ static void t_routing(void)
     fx_close(&f);
 }
 
+/* ══ H. a stopped service does not drop jobs silently ══════════════════ */
+
+enum { STOP_DB_REPLACED = 0, STOP_RECONFIGURED = 1, STOP_SHUTDOWN = 2 };
+
+typedef struct {
+    fx_t *f;
+    int   how;
+} stop_arg_t;
+
+static void *stop_thread(void *p)
+{
+    stop_arg_t *a = p;
+    switch (a->how) {
+    case STOP_DB_REPLACED:  nodus_witness_read_svc_tick(a->f->w);        break;
+    case STOP_RECONFIGURED: nodus_witness_read_svc_configure(a->f->w, 2, 4); break;
+    default:                nodus_witness_read_svc_disable(a->f->w);     break;
+    }
+    return NULL;
+}
+
+/* a request of `method` on `c` with its own txn (the router's txn argument
+ * is what the tag carries) */
+static void route_txn(fx_t *f, fconn_t *c, uint32_t txn)
+{
+    size_t len = build_req("dnac_token_list", NULL, 0, true);
+    c->conn->peer_id_set = true;
+    nodus_witness_handle_dnac(f->w, c->conn, g_req, len, "dnac_token_list",
+                              txn);
+}
+
+static void expect_one_error(fconn_t *c, uint32_t txn, const char *what)
+{
+    got_t g = read_frames(c);
+    CHECK(g.n == 1, what);
+    CHECK(g.n >= 1 && g.type[0] == 'e' && g.code[0] == NODUS_ERR_RATE_LIMITED,
+          "the frame is a RATE_LIMITED error (retry later)");
+    CHECK(g.n >= 1 && g.txn[0] == txn, "the frame carries the request's txn");
+}
+
+static void t_stopped_service(int how)
+{
+    enum { TXN_DONE = 101, TXN_RUN = 102, TXN_QUEUED = 103 };
+    fx_t f;
+    fconn_t x[3];
+    stop_arg_t sa;
+    pthread_t th;
+    sqlite3 *orig;
+    got_t g;
+    fx_open(&f, "dropped");
+    fx_plant(&f);
+    fconn_open(&x[0], 3, 42);
+    fconn_open(&x[1], 4, 43);
+    fconn_open(&x[2], 5, 44);
+    CHECK(nodus_witness_read_svc_configure(f.w, 1, 4) == 0, "configured");
+    nodus_read_svc_t *svc = nodus_witness_read_svc_of(f.w);
+    CHECK(svc != NULL, "the service runs");
+    nodus_read_svc_set_stage_hook(stage_hook, NULL);
+
+    /* one job finished and not yet polled, one held inside the only reader,
+     * one queued behind it: every state a stop has to hand back */
+    route_txn(&f, &x[0], TXN_DONE);       /* gate not armed: runs through */
+    CHECK(wait_published(svc, 1), "the first job is answered, unpolled");
+    gate_arm();
+    route_txn(&f, &x[1], TXN_RUN);
+    gate_wait_entered(1);
+    route_txn(&f, &x[2], TXN_QUEUED);
+    CHECK(nodus_read_svc_running(svc) == 1 && nodus_read_svc_queued(svc) == 1,
+          "one running, one queued");
+    for (int i = 0; i < 3; i++) {
+        g = read_frames(&x[i]);
+        CHECK(g.n == 0, "nothing is on any socket before the stop");
+    }
+
+    orig = f.w->db;
+    if (how == STOP_DB_REPLACED) {
+        f.w->db = f.wdb;                  /* another handle on the same file */
+    } else if (how == STOP_SHUTDOWN) {
+        fconn_drop(&x[1]);                /* gone */
+        x[2].conn->close_pending = true;  /* closing */
+    }
+
+    sa.f = &f;
+    sa.how = how;
+    CHECK(pthread_create(&th, NULL, stop_thread, &sa) == 0, "stop thread");
+    for (int i = 0; i < 4000 && !nodus_read_svc_stopping(svc); i++)
+        usleep(5000);
+    CHECK(nodus_read_svc_stopping(svc), "the service is stopping");
+    gate_release();
+    pthread_join(th, NULL);
+    f.w->db = orig;
+
+    if (how == STOP_SHUTDOWN) {
+        expect_one_error(&x[0], TXN_DONE,
+                         "the live connection gets exactly one frame");
+        g = read_frames(&x[1]);
+        CHECK(g.n == 0, "a connection that is gone gets nothing");
+        g = read_frames(&x[2]);
+        CHECK(g.n == 0, "a closing connection gets nothing");
+    } else {
+        expect_one_error(&x[0], TXN_DONE, "finished-unpolled job: one frame");
+        expect_one_error(&x[1], TXN_RUN, "running job: one frame");
+        expect_one_error(&x[2], TXN_QUEUED, "queued job: one frame");
+        /* never twice: a later tick (the restarted service) adds nothing */
+        nodus_witness_read_svc_tick(f.w);
+        for (int i = 0; i < 3; i++) {
+            g = read_frames(&x[i]);
+            CHECK(g.n == 0, "no second frame for any job");
+        }
+    }
+
+    nodus_read_svc_set_stage_hook(NULL, NULL);
+    x[2].conn->close_pending = false;
+    for (int i = 0; i < 3; i++) fconn_close(&x[i]);
+    fx_close(&f);
+}
+
 int main(void)
 {
     printf("=== HF-11 P4: the client read service ===\n");
@@ -1217,6 +1354,9 @@ int main(void)
     t_disconnect();
     t_shutdown();
     t_routing();
+    t_stopped_service(STOP_DB_REPLACED);
+    t_stopped_service(STOP_RECONFIGURED);
+    t_stopped_service(STOP_SHUTDOWN);
     free(g_tcp);
     printf("test_read_service: ALL %d checks passed\n", g_checks);
     return 0;

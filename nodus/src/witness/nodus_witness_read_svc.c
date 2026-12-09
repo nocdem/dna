@@ -558,6 +558,7 @@ typedef struct {
 
 typedef struct {
     int      kind;
+    uint32_t txn;       /* the request's txn: a dropped job still needs it */
     conn_id_t id;
     uint8_t  token[NODUS_SESSION_TOKEN_LEN];
     uint8_t  pk[NODUS_PK_BYTES];
@@ -605,7 +606,10 @@ static void deliver(void *user, const void *tag, nodus_read_capture_t *ans,
                     int dropped)
 {
     nodus_witness_t *w = user;
-    if (tag && !dropped && ans) {
+    /* Runs on the loop thread only: nodus_read_svc_poll is called from the
+     * tick, and nodus_read_svc_free (the dropped hand-back) joins its
+     * readers before it calls this, from stop_service on the loop. */
+    if (tag && (dropped || ans)) {
         route_tag_t t;
         struct nodus_tcp_conn *c = NULL;
         memcpy(&t, tag, sizeof(t));
@@ -615,9 +619,20 @@ static void deliver(void *user, const void *tag, nodus_read_capture_t *ans,
                  w->host->find_session_conn)
             c = w->host->find_session_conn(w->host->ctx, t.pk, t.token);
         /* the connection that asked, if it still is: otherwise nothing */
-        if (c && !c->close_pending)
-            for (size_t i = 0; i < ans->n; i++)
-                nodus_tcp_send(c, ans->frames[i].data, ans->frames[i].len);
+        if (c && !c->close_pending) {
+            if (dropped)
+                /* the service was stopped under this job (database handle
+                 * replaced, limits changed): the one answer it will ever
+                 * get. RATE_LIMITED is what the service already answers a
+                 * full queue with, and the clients read it as "busy, try
+                 * again" (nodus_light_provider.c, the benign class). */
+                send_error_now(c, t.txn, NODUS_ERR_RATE_LIMITED,
+                               "the read service restarted, retry later");
+            else
+                for (size_t i = 0; i < ans->n; i++)
+                    nodus_tcp_send(c, ans->frames[i].data,
+                                   ans->frames[i].len);
+        }
     }
     if (ans) nodus_read_capture_free(ans);
 }
@@ -710,6 +725,7 @@ int nodus_witness_read_svc_route(nodus_witness_t *w,
 
     route_tag_t t;
     memset(&t, 0, sizeof(t));
+    t.txn = txn_id;
     if (conn_id_of(conn, &t.id) == 0) {
         t.kind = ROUTE_TRANSPORT;
     } else if (w->req_sess_pk && w->req_sess_token && w->host &&

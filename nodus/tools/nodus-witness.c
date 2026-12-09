@@ -363,8 +363,9 @@ int main(int argc, char **argv) {
      * consensus loop. The limits are this node's settings (the defaults are
      * a proposal, nodus_witness_read_svc.h); the service starts once the
      * chain database is open (nodus_witness_tick delivers its answers). */
-    (void)nodus_witness_read_svc_configure(w, NODUS_READ_SVC_DEFAULT_READERS,
-                                           NODUS_READ_SVC_DEFAULT_QUEUE);
+    (void)nodus_witness_read_svc_configure(w,
+                                           config.witness.read_service_readers,
+                                           config.witness.read_service_queue);
 
     if (nodus_witness_ipc_listen(ipc, sock_path) != 0) {
         fprintf(stderr, "NODUS_WITNESS: cannot listen on %s (the lines above "
