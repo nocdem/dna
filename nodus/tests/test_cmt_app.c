@@ -3989,6 +3989,11 @@ static int t_check_tx(void)
     CHECK(mem.check_tx(mem.ctx, &req, &res) == CMT_OK, "served");
     CHECK(res.code != CMT_MEM_CODE_TYPE_OK,
           "a corrupted APPROVAL SIGNATURE is refused at admission");
+    /* BUGS.md Z-39: the authorization stage refused a KIND-2 leg, whose
+     * verdict depends on the committee snapshot — not a verdict the bytes
+     * alone decide, so it must NOT be a counted code (102 / 103) */
+    CHECK(!nodus_cmt_app_refusal_counts(res.code),
+          "a kind-2 authorization refusal is not a counted class (Z-39)");
     CHECK(app->pend_n == 0, "and the refusal claimed no pending key");
     {
         nodus_v2_env_dry_run_t *dry = calloc(1, sizeof(*dry));
@@ -5864,6 +5869,159 @@ static int t_check_tx_conflicts(void)
  *
  * RED on 84f331f3: both variants were admitted (red-team F5).
  */
+/* ── BUGS.md Z-39: the CLAIM lane's counted class and work units ────────
+ * WHAT IT PROVES, through the application's own CheckTx on a version-3
+ * fixture with a committed distribution (build_claim_n):
+ *   · a claim refused BECAUSE its dsa87 signature failed is code 103 (the
+ *     counted class) and costs one work unit inside a gossip scope;
+ *   · a valid claim costs one unit too (the verification ran);
+ *   · a claim refused EARLIER than the signature — a broken Merkle proof,
+ *     a public key that does not bind to the leaf destination — is the
+ *     uncounted REJECTED and costs zero units (the signature is never
+ *     reached);
+ *   · `nodus_witness_v2_claim_admit` itself answers exactly as before on
+ *     those inputs (0 / -1 / -1 / -1) and its thread-local probe reads
+ *     VERIFIED / FAILED / NONE / NONE — the probe is a side channel only.
+ * HOW IT CAN FALSELY PASS: 103 is a literal mirror; a build whose claim
+ * lane never reached the signature would fail the "one unit" checks, one
+ * that counted everything would fail the zero-unit ones. NOT covered: a
+ * REPLAY of a COMMITTED claim (spent-set step, which runs after the
+ * signature in claim_admit) — the fixture commits no claim; the order is
+ * read in nodus_witness_v2_claims.c (step 7 signature, step 9 spent).
+ * Leaves nothing behind (own tmp dir). Compile flags: none. */
+#define Z39C_CODE_BAD_SIG     ((uint32_t)103)   /* mirrored literal */
+#define Z39C_CLAIM_BAD_SIG    1
+#define Z39C_CLAIM_BAD_MERKLE 2
+#define Z39C_CLAIM_BAD_PK     3
+
+/** Decode the claim bytes, damage one field, re-encode (canonical, so the
+ *  admission lane's canonicality check passes). @return 0 / -1. */
+static int z39_claim_mutate(const uint8_t *in, size_t len, int what,
+                            uint8_t *out, size_t cap, size_t *olen)
+{
+    dna_claim_t *c = (dna_claim_t *)calloc(1, sizeof(*c));
+    int          rc = -1;
+
+    if (c && dna_claim_decode(in, len, c) == 0) {
+        if (what == Z39C_CLAIM_BAD_SIG) {
+            c->signature[0] ^= 0xFF;
+        } else if (what == Z39C_CLAIM_BAD_MERKLE && c->n_siblings >= 1) {
+            c->siblings[0][0] ^= 0xFF;
+        } else if (what == Z39C_CLAIM_BAD_PK) {
+            c->pubkey[0] ^= 0xFF;
+        } else {
+            goto done;
+        }
+        rc = dna_claim_encode(c, out, cap, olen) == 0 ? 0 : -1;
+    }
+done:
+    free(c);
+    return rc;
+}
+
+static int t_check_tx_z39_claims(void)
+{
+    gfx_t                   g;
+    cmt_genesis_doc_t       doc;
+    cmt_genesis_validator_t gvals[DNAC_COMMITTEE_SIZE];
+    nodus_cmt_app_ledger_t *app;
+    uint8_t                *ok = NULL, *badsig = NULL, *badmk = NULL, *badpk = NULL;
+    size_t                  lok = 0, lsig = 0, lmk = 0, lpk = 0;
+    uint32_t                code = 0;
+    uint64_t                before;
+
+    CHECK(gfx_open_n(&g, "z39_cl", 2) == 0, "version-3 fixture, two leaves");
+    app    = calloc(1, sizeof(*app));
+    ok     = malloc(DNA_CLAIM_MAX_WIRE);
+    badsig = malloc(DNA_CLAIM_MAX_WIRE);
+    badmk  = malloc(DNA_CLAIM_MAX_WIRE);
+    badpk  = malloc(DNA_CLAIM_MAX_WIRE);
+    CHECK(app && ok && badsig && badmk && badpk, "alloc");
+    CHECK(gfx_doc(&g, &doc, gvals) == 0, "the completed genesis document");
+    CHECK(nodus_cmt_app_ledger_init(app, g.w, &doc) == CMT_OK, "bind");
+    CHECK(build_claim_n(&g, 2, 1, ok, DNA_CLAIM_MAX_WIRE, &lok) == 0,
+          "a valid claim on leaf 1");
+    CHECK(z39_claim_mutate(ok, lok, Z39C_CLAIM_BAD_SIG, badsig,
+                           DNA_CLAIM_MAX_WIRE, &lsig) == 0 &&
+          z39_claim_mutate(ok, lok, Z39C_CLAIM_BAD_MERKLE, badmk,
+                           DNA_CLAIM_MAX_WIRE, &lmk) == 0 &&
+          z39_claim_mutate(ok, lok, Z39C_CLAIM_BAD_PK, badpk,
+                           DNA_CLAIM_MAX_WIRE, &lpk) == 0,
+          "three damaged copies: signature, Merkle sibling, public key");
+
+    /* claim_admit's own answers and the probe */
+    {
+        dna_claim_t           *c = (dna_claim_t *)calloc(1, sizeof(*c));
+        nodus_v2_claim_admit_t adm;
+        uint8_t               *bytes[4];
+        size_t                 blen[4];
+        int                    want_rc[4]  = { 0, -1, -1, -1 };
+        int                    want_sig[4] = { NODUS_V2_CLAIM_SIG_VERIFIED,
+                                               NODUS_V2_CLAIM_SIG_FAILED,
+                                               NODUS_V2_CLAIM_SIG_NONE,
+                                               NODUS_V2_CLAIM_SIG_NONE };
+        int                    k;
+
+        bytes[0] = ok;     blen[0] = lok;
+        bytes[1] = badsig; blen[1] = lsig;
+        bytes[2] = badmk;  blen[2] = lmk;
+        bytes[3] = badpk;  blen[3] = lpk;
+        CHECK(c != NULL, "alloc");
+        for (k = 0; k < 4; k++) {
+            int arc;
+
+            CHECK(dna_claim_decode(bytes[k], blen[k], c) == 0, "decodes");
+            arc = nodus_witness_v2_claim_admit(g.w, c, 1, &adm);
+            CHECK(arc == want_rc[k], "claim_admit's return value is unchanged");
+            CHECK(nodus_witness_v2_claim_sig_state() == want_sig[k],
+                  "and the probe says what the signature step did");
+        }
+        free(c);
+    }
+
+    /* CheckTx inside a gossip scope */
+    before = nodus_cmt_app_gossip_work_used(app);
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "scope");
+    CHECK(ckt_check(app, badsig, lsig, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code == Z39C_CODE_BAD_SIG && nodus_cmt_app_refusal_counts(code),
+          "a claim refused because its signature failed is the counted 103");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(nodus_cmt_app_gossip_work_used(app) == before + 1,
+          "and it cost one work unit");
+
+    before = nodus_cmt_app_gossip_work_used(app);
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "scope");
+    CHECK(ckt_check(app, badmk, lmk, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code != CMT_MEM_CODE_TYPE_OK && !nodus_cmt_app_refusal_counts(code),
+          "a broken Merkle proof is refused with an uncounted code");
+    CHECK(ckt_check(app, badpk, lpk, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code != CMT_MEM_CODE_TYPE_OK && !nodus_cmt_app_refusal_counts(code),
+          "a public key that does not bind to the leaf is uncounted too");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(nodus_cmt_app_gossip_work_used(app) == before,
+          "both refused before the signature step: zero work units");
+
+    before = nodus_cmt_app_gossip_work_used(app);
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "scope");
+    CHECK(ckt_check(app, ok, lok, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code == CMT_MEM_CODE_TYPE_OK, "the valid claim is admitted");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(nodus_cmt_app_gossip_work_used(app) == before + 1,
+          "its verification is one unit as well");
+
+    /* outside a scope (RPC): counted code, no work */
+    before = nodus_cmt_app_gossip_work_used(app);
+    CHECK(ckt_check(app, badsig, lsig, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code == Z39C_CODE_BAD_SIG, "the same refusal outside a scope");
+    CHECK(nodus_cmt_app_gossip_work_used(app) == before, "adds no work");
+
+    free(ok); free(badsig); free(badmk); free(badpk);
+    nodus_cmt_app_ledger_release(app);
+    free(app);
+    gfx_close(&g);
+    return 0;
+}
+
 static int t_check_tx_claim_variants(void)
 {
     gfx_t                   g;
@@ -6019,6 +6177,545 @@ static int t_check_tx_recheck_kind2(void)
     CHECK(g_ckt_auth_calls == 2, "the kind-2 leg was verified AGAIN");
 
     free(env.bytes);
+    nodus_cmt_app_ledger_release(app);
+    free(app);
+    gfx_close(&g);
+    return 0;
+}
+
+/* ── BUGS.md Z-49: CheckTx's pre-signature input-existence check ───────
+ * (Kurultay 58, docs/plans/decisions/2026-12-08-kurultay-58-z49-
+ * precheck-summary.md).
+ *
+ * WHAT IT PROVES: through the application's own CheckTx on the NATIVE
+ * CORE runtime, a SPEND naming a committed-absent input is answered with
+ * the dedicated input-absent code (101 - a value the CheckTx code space
+ * and nodus_v2_tx_code_t both leave unused) on a NEW entry and on its
+ * RECHECK, with ZERO signature-hook calls and nothing entered into the
+ * verified-auth cache (`acache_n` stays 0); a SPEND of a committed row
+ * reaches the signature hook (one call) and is NOT answered 101.
+ *
+ * THE RUNTIME: the builtin table verbatim (native CORE read_plan / exec /
+ * adapter) with only `auth` replaced by a counting stand-in that accepts
+ * auth byte 0xAA (a labelled fixture, not a signature check).
+ *
+ * HOW IT CAN FALSELY PASS: 101 is mirrored here as a literal because the
+ * constant is private to nodus_witness_cmt_app.c - if the application
+ * renumbers it the case fails loudly (the literal is the contract); the
+ * zero hook count would also hold for a dead hook, which the existing-row
+ * control (count 1) rules out. Leaves nothing behind (its own tmp dir).
+ * Compile flags: none. */
+#define Z49C_CODE_INPUT_ABSENT ((uint32_t)101)
+
+static int                    g_z49c_calls = 0;
+static nodus_domain_runtime_t g_z49c_table[2];
+
+static int z49c_auth(const nodus_domain_runtime_t *rt,
+                     const dna_env_view_t *env, uint16_t leg,
+                     const nodus_rt_exec_ctx_t *ctx,
+                     nodus_rt_auth_verdict_t *out)
+{
+    (void)rt; (void)ctx;
+    g_z49c_calls++;
+    memset(out, 0, sizeof(*out));
+    if (leg >= env->leg_count || env->leg[leg].auth_len == 0) {
+        return -1;
+    }
+    if (qgp_sha3_512(env->buf + env->auth_off[leg],
+                     env->leg[leg].auth_len, out->signer_fp[0]) != 0) {
+        return -2;
+    }
+    out->n_signers = 1;
+    return 0;
+}
+
+/** A native SPEND (one input = 63 zero bytes then `tag`, one 1000-unit
+ *  output), one auth byte 0xAA, expiry CKT_EXPIRY, fee 0. @return 0 / -1. */
+static int z49c_spend_env(v2x_env_t *e, uint8_t tag)
+{
+    static const uint8_t auth[1] = { 0xAA };
+    uint8_t              call[298];
+    dna_env_leg_in_t     in;
+    dna_env_in_t         env;
+
+    memset(call, 0, sizeof(call));
+    call[0]  = 1;
+    call[64] = tag;
+    call[65] = 1;
+    memset(call + 66, 'a', 128);
+    v2x_put64(call + 66 + 128, 1000);
+    memset(call + 66 + 200, tag, 32);
+    memset(&in, 0, sizeof(in));
+    in.hdr.domain_id            = DNA_DOMAIN_CORE;
+    in.hdr.runtime_op           = DNA_CORERULE_SPEND;
+    in.hdr.ruleset_version      = v2x_ruleset_version_for(DNA_DOMAIN_CORE);
+    in.hdr.access_mode          = DNA_ENV_ACCESS_INVOKE;
+    in.hdr.auth_kind            = 1;
+    in.hdr.call_len             = sizeof(call);
+    in.hdr.auth_len             = 1;
+    in.hdr.res_max_effects      = 40;
+    in.hdr.res_max_effect_bytes = 16384;
+    in.call_data                = call;
+    in.auth_data                = auth;
+    memset(&env, 0, sizeof(env));
+    env.expiry_height       = CKT_EXPIRY;
+    env.res_max_total_units = 200000;
+    env.leg_count           = 1;
+    env.legs                = &in;
+    return dna_env_encode(&env, e->bytes, sizeof(e->bytes), &e->len);
+}
+
+static int t_check_tx_z49_input_absent(void)
+{
+    gfx_t                         g;
+    cmt_genesis_doc_t             doc;
+    cmt_genesis_validator_t       gvals[DNAC_COMMITTEE_SIZE];
+    nodus_cmt_app_ledger_t       *app;
+    const nodus_domain_runtime_t *bt;
+    size_t                        nbt = 0;
+    v2x_env_t                    *e;
+    uint32_t                      code = 0;
+
+    CHECK(gfx_open(&g, "z49") == 0, "version-3 fixture");
+    bt = nodus_runtime_builtin_table(&nbt);
+    CHECK(bt && nbt == 2, "the builtin table");
+    memcpy(g_z49c_table, bt, sizeof(g_z49c_table));
+    g_z49c_table[0].auth = z49c_auth;
+    g_z49c_table[1].auth = z49c_auth;
+    g.w->v2_runtime_table   = g_z49c_table;
+    g.w->v2_runtime_table_n = 2;
+    app = calloc(1, sizeof(*app));
+    e   = calloc(2, sizeof(*e));
+    CHECK(app && e, "alloc");
+    CHECK(gfx_doc(&g, &doc, gvals) == 0, "the completed genesis document");
+    CHECK(nodus_cmt_app_ledger_init(app, g.w, &doc) == CMT_OK, "bind");
+    /* a committed row a native read accepts (128-character owner), amount
+     * 0 so no conservation gate moves */
+    {
+        char sql[400];
+
+        snprintf(sql, sizeof(sql),
+                 "INSERT INTO utxo_set (nullifier, owner, amount, token_id, "
+                 "tx_hash, output_index, block_height, created_at, "
+                 "unlock_block, domain_id) VALUES (CAST(zeroblob(63) || "
+                 "x'21' AS BLOB), hex(zeroblob(64)), 0, zeroblob(64), "
+                 "zeroblob(64), 0, 1, 0, 0, %u)", (unsigned)DNA_DOMAIN_CORE);
+        CHECK(sqlite3_exec(g.w->db, sql, NULL, NULL, NULL) == SQLITE_OK,
+              "the committed row");
+    }
+    CHECK(z49c_spend_env(&e[0], 0x11) == 0 && z49c_spend_env(&e[1], 0x21)
+              == 0, "a spend of an absent input, a spend of the row");
+
+    g_z49c_calls = 0;
+    CHECK(ckt_check(app, e[0].bytes, e[0].len, CMT_MEM_CHECK_TX_TYPE_NEW,
+                    &code) == 0 && code == Z49C_CODE_INPUT_ABSENT,
+          "a NEW entry naming an absent input gets the input-absent code");
+    CHECK(g_z49c_calls == 0, "and no signature hook ran");
+    CHECK(app->acache_n == 0, "and nothing entered the verified-auth cache");
+    CHECK(ckt_check(app, e[0].bytes, e[0].len, CMT_MEM_CHECK_TX_TYPE_RECHECK,
+                    &code) == 0 && code == Z49C_CODE_INPUT_ABSENT &&
+          g_z49c_calls == 0 && app->acache_n == 0,
+          "its RECHECK is answered the same way, still without a hook call");
+
+    CHECK(ckt_check(app, e[1].bytes, e[1].len, CMT_MEM_CHECK_TX_TYPE_NEW,
+                    &code) == 0 && code != Z49C_CODE_INPUT_ABSENT &&
+          g_z49c_calls == 1,
+          "a spend of a committed row reaches the signature hook once and "
+          "is not the input-absent refusal");
+
+    free(e);
+    nodus_cmt_app_ledger_release(app);
+    free(app);
+    gfx_close(&g);
+    return 0;
+}
+
+/* ── BUGS.md Z-39: the application's side of the 4004 refusal budget ───
+ * (docs/plans/approved/2026-12-09-hf11.md §6.4; Kurultay 58 for 101;
+ * Kurultay 20 items 6 and 7 for the verdict reuse.)
+ *
+ * WHAT THEY PROVE, through the application's own CheckTx:
+ *   · CLASS → CODE (t_check_tx_z39_codes): on the NATIVE CORE runtime
+ *     with a counting auth stand-in, an envelope whose bytes the strict
+ *     codec refuses is answered 102; one whose signature the hook refuses,
+ *     every leg being kind 1, 103; an item correctly signed but refused
+ *     at execution (a SPEND whose outputs exceed its input), an item
+ *     naming an absent input (101), and bytes that are no envelope at all
+ *     are answered with codes `nodus_cmt_app_refusal_counts` says are NOT
+ *     counted; only 102 and 103 are. A well-formed envelope naming another
+ *     ruleset_version (the relay across an activation boundary) is not
+ *     counted either, and a kind-2 authorization refusal is pinned
+ *     uncounted in t_check_tx_cc_poison (the existing kind-2 fixture).
+ *     NOT COVERED by a class-to-code case: the epoch-boundary relay (a
+ *     kind-1/3 verdict reads no epoch — nodus_witness_rt_native.c uses it
+ *     only in the kind-2 approval digest, :944 — so there is nothing to
+ *     refuse) and an expiry refusal (its code is the unchanged REJECTED).
+ *     Under a gossip
+ *     scope the work counter
+ *     moves by the legs verified: 0 for the input-absent refusal (no
+ *     signature work), 1 for the bad signature and for the item refused at
+ *     execution;
+ *   · VERDICT REUSE (t_check_tx_z39_refused_verdict): an item whose
+ *     authorization passed and a LATER stage refused enters its OWN
+ *     partition; the same bytes sent again (a first-time check, the
+ *     mempool having dropped its cache entry) run no second verification
+ *     and get the identical code and text; once the state the refusal
+ *     depended on changes, the same bytes are ADMITTED on the reused
+ *     verdict (state is always re-run); a full refused partition stores no
+ *     more and never blocks or evicts an admitted verdict; the commit
+ *     sweep empties it with no clock;
+ *   · WORK COUNTER (t_check_tx_z39_work_cap): verifications inside a
+ *     gossip scope are counted, a verdict hit counts 0, a call outside a
+ *     scope is not counted, the cap closes non-exempt scopes only, and
+ *     Commit reopens it.
+ * RUNTIMES: the first case is the builtin table with only `auth` replaced
+ * by a counting stand-in (a labelled fixture: 0xAA accepted, 0xBB refused,
+ * not a signature check); the other two use the scripted table of
+ * v2_exec_fixture.h with its counting wrapper (ckt_counting_table).
+ * HOW THEY CAN FALSELY PASS: 102, 103 and 1 are mirrored as literals (the
+ * constants are private to nodus_witness_cmt_app.c) — a renumbering fails
+ * loudly, but a swap of 102 and 103 in BOTH places would not be seen; the
+ * "no second verification" checks read the stand-in's call counter, which
+ * a dead hook would also leave unchanged — every case first proves the
+ * hook ran once. What the unbalanced SPEND is refused for (conservation or
+ * ownership) is not asserted: the case needs only a refusal AFTER
+ * authorization, which the hook counter and the partition prove.
+ * Compile flags: none. Leaves nothing behind (their own tmp dirs). */
+#define Z39_CODE_REJECTED   ((uint32_t)1)
+#define Z39_CODE_INPUT_ABS  ((uint32_t)101)
+#define Z39_CODE_MALFORMED  ((uint32_t)102)
+#define Z39_CODE_BAD_SIG    ((uint32_t)103)
+
+static int                    g_z39_calls = 0;
+static nodus_domain_runtime_t g_z39_table[2];
+
+static int z39_auth(const nodus_domain_runtime_t *rt,
+                    const dna_env_view_t *env, uint16_t leg,
+                    const nodus_rt_exec_ctx_t *ctx,
+                    nodus_rt_auth_verdict_t *out)
+{
+    (void)rt; (void)ctx;
+    g_z39_calls++;
+    memset(out, 0, sizeof(*out));
+    if (leg >= env->leg_count || env->leg[leg].auth_len == 0 ||
+        env->buf[env->auth_off[leg]] != 0xAA) {
+        return -1;                       /* 0xBB (or anything else): refused */
+    }
+    if (qgp_sha3_512(env->buf + env->auth_off[leg],
+                     env->leg[leg].auth_len, out->signer_fp[0]) != 0) {
+        return -2;
+    }
+    out->n_signers = 1;
+    return 0;
+}
+
+/** z49c_spend_env with the auth byte chosen (0xAA verifies, 0xBB does not)
+ *  and the CORE ruleset_version moved by `ruleset_delta` (0 = the one in
+ *  force; nonzero = a well-formed envelope naming another version). */
+static int z39_spend_env(v2x_env_t *e, uint8_t tag, uint8_t auth_byte,
+                         uint32_t ruleset_delta)
+{
+    uint8_t              auth[1];
+    uint8_t              call[298];
+    dna_env_leg_in_t     in;
+    dna_env_in_t         env;
+
+    auth[0] = auth_byte;
+    memset(call, 0, sizeof(call));
+    call[0]  = 1;
+    call[64] = tag;
+    call[65] = 1;
+    memset(call + 66, 'a', 128);
+    v2x_put64(call + 66 + 128, 1000);
+    memset(call + 66 + 200, tag, 32);
+    memset(&in, 0, sizeof(in));
+    in.hdr.domain_id            = DNA_DOMAIN_CORE;
+    in.hdr.runtime_op           = DNA_CORERULE_SPEND;
+    in.hdr.ruleset_version      = v2x_ruleset_version_for(DNA_DOMAIN_CORE) +
+                                  ruleset_delta;
+    in.hdr.access_mode          = DNA_ENV_ACCESS_INVOKE;
+    in.hdr.auth_kind            = 1;
+    in.hdr.call_len             = sizeof(call);
+    in.hdr.auth_len             = 1;
+    in.hdr.res_max_effects      = 40;
+    in.hdr.res_max_effect_bytes = 16384;
+    in.call_data                = call;
+    in.auth_data                = auth;
+    memset(&env, 0, sizeof(env));
+    env.expiry_height       = CKT_EXPIRY;
+    env.res_max_total_units = 200000;
+    env.leg_count           = 1;
+    env.legs                = &in;
+    return dna_env_encode(&env, e->bytes, sizeof(e->bytes), &e->len);
+}
+
+static int t_check_tx_z39_codes(void)
+{
+    gfx_t                         g;
+    cmt_genesis_doc_t             doc;
+    cmt_genesis_validator_t       gvals[DNAC_COMMITTEE_SIZE];
+    nodus_cmt_app_ledger_t       *app;
+    const nodus_domain_runtime_t *bt;
+    size_t                        nbt = 0;
+    v2x_env_t                    *e;
+    uint32_t                      code = 0;
+    char                          log1[CMT_MEM_CHECK_TX_LOG_MAX];
+    char                          log2[CMT_MEM_CHECK_TX_LOG_MAX];
+    static const uint8_t          junk[64] = { 'n', 'o', 't', ' ', 'a', 'n', ' ',
+                                               'e', 'n', 'v', 'e', 'l', 'o', 'p', 'e' };
+
+    CHECK(gfx_open(&g, "z39c") == 0, "version-3 fixture");
+    bt = nodus_runtime_builtin_table(&nbt);
+    CHECK(bt && nbt == 2, "the builtin table");
+    memcpy(g_z39_table, bt, sizeof(g_z39_table));
+    g_z39_table[0].auth = z39_auth;
+    g_z39_table[1].auth = z39_auth;
+    g.w->v2_runtime_table   = g_z39_table;
+    g.w->v2_runtime_table_n = 2;
+    app = calloc(1, sizeof(*app));
+    e   = calloc(4, sizeof(*e));
+    CHECK(app && e, "alloc");
+    CHECK(gfx_doc(&g, &doc, gvals) == 0, "the completed genesis document");
+    CHECK(nodus_cmt_app_ledger_init(app, g.w, &doc) == CMT_OK, "bind");
+    {
+        char sql[400];
+
+        snprintf(sql, sizeof(sql),
+                 "INSERT INTO utxo_set (nullifier, owner, amount, token_id, "
+                 "tx_hash, output_index, block_height, created_at, "
+                 "unlock_block, domain_id) VALUES (CAST(zeroblob(63) || "
+                 "x'21' AS BLOB), hex(zeroblob(64)), 0, zeroblob(64), "
+                 "zeroblob(64), 0, 1, 0, 0, %u)", (unsigned)DNA_DOMAIN_CORE);
+        CHECK(sqlite3_exec(g.w->db, sql, NULL, NULL, NULL) == SQLITE_OK,
+              "the committed row");
+    }
+    CHECK(z39_spend_env(&e[0], 0x21, 0xBB, 0) == 0 &&   /* bad signature       */
+          z39_spend_env(&e[1], 0x21, 0xAA, 0) == 0 &&   /* signed, unbalanced  */
+          z39_spend_env(&e[2], 0x11, 0xAA, 0) == 0 &&   /* absent input        */
+          z39_spend_env(&e[3], 0x21, 0xAA, 1) == 0,     /* another ruleset     */
+          "four spends");
+
+    /* the predicate the host row calls */
+    CHECK(nodus_cmt_app_refusal_counts(Z39_CODE_MALFORMED) &&
+          nodus_cmt_app_refusal_counts(Z39_CODE_BAD_SIG), "102 and 103 count");
+    CHECK(!nodus_cmt_app_refusal_counts(0) && !nodus_cmt_app_refusal_counts(Z39_CODE_REJECTED) &&
+          !nodus_cmt_app_refusal_counts(100) && !nodus_cmt_app_refusal_counts(Z39_CODE_INPUT_ABS) &&
+          !nodus_cmt_app_refusal_counts(7) && !nodus_cmt_app_refusal_counts(104),
+          "OK, REJECTED, generation, input-absent and any unlisted code do not");
+
+    /* bad signature → 103, one verification, nothing stored */
+    g_z39_calls = 0;
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "a gossip scope opens");
+    CHECK(ckt_check(app, e[0].bytes, e[0].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code == Z39_CODE_BAD_SIG, "a refused signature on kind-1 legs is 103");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(g_z39_calls == 1 && nodus_cmt_app_gossip_work_used(app) == 1,
+          "one verification, counted as work");
+    CHECK(app->rcache_n == 0 && app->acache_n == 0,
+          "a failed authorization is stored in neither partition");
+
+    /* correctly signed, refused at execution: NOT counted, verdict kept */
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "scope");
+    CHECK(ckt_check_log(app, e[1].bytes, e[1].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code, log1) == 0 &&
+          code != CMT_MEM_CODE_TYPE_OK && !nodus_cmt_app_refusal_counts(code),
+          "a signed item refused at execution is refused with a code that is not counted");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(g_z39_calls == 2 && nodus_cmt_app_gossip_work_used(app) == 2 &&
+          app->rcache_n == 1, "one more verification, its verdict is kept");
+    /* the same bytes again: hit = miss, no second verification */
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "scope");
+    CHECK(ckt_check_log(app, e[1].bytes, e[1].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code, log2) == 0 &&
+          !nodus_cmt_app_refusal_counts(code) && code != CMT_MEM_CODE_TYPE_OK &&
+          memcmp(log1, log2, sizeof(log1)) == 0,
+          "the same code and the same text as the miss");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(g_z39_calls == 2 && nodus_cmt_app_gossip_work_used(app) == 2 &&
+          app->rcache_n == 1, "on a reused verdict: no verification, no work, no new entry");
+
+    /* absent input: 101, no signature work at all */
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "scope");
+    CHECK(ckt_check(app, e[2].bytes, e[2].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code == Z39_CODE_INPUT_ABS && !nodus_cmt_app_refusal_counts(code),
+          "input-absent is 101 and not counted");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(g_z39_calls == 2 && nodus_cmt_app_gossip_work_used(app) == 2,
+          "and it cost no verification");
+
+    /* structural: the strict codec refuses the bytes → 102 */
+    CHECK(ckt_check(app, e[0].bytes, e[0].len - 1, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code == Z39_CODE_MALFORMED, "an envelope one byte short is 102");
+    CHECK(ckt_check(app, e[0].bytes, e[0].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code == Z39_CODE_BAD_SIG, "CONTROL: the whole envelope is still 103");
+
+    /* a WELL-FORMED envelope naming another ruleset_version (the relay
+     * that crosses an activation boundary): the strict codec accepts it,
+     * so it must not be 102, and no signature was checked, so not 103 */
+    {
+        int calls = g_z39_calls;
+
+        CHECK(ckt_check(app, e[3].bytes, e[3].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+              code != CMT_MEM_CODE_TYPE_OK && !nodus_cmt_app_refusal_counts(code),
+              "a well-formed envelope of another ruleset version is not a counted class");
+        CHECK(g_z39_calls == calls, "and it cost no signature verification");
+    }
+
+    /* bytes that are no envelope at all: the claim lane; not listed, not counted */
+    CHECK(ckt_check(app, junk, sizeof(junk), CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code != CMT_MEM_CODE_TYPE_OK && !nodus_cmt_app_refusal_counts(code),
+          "bytes without the envelope marker are refused with an uncounted code");
+
+    /* outside a gossip scope nothing is counted */
+    {
+        uint64_t before = nodus_cmt_app_gossip_work_used(app);
+
+        CHECK(ckt_check(app, e[0].bytes, e[0].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0,
+              "a call outside a scope");
+        CHECK(nodus_cmt_app_gossip_work_used(app) == before, "adds no work");
+    }
+    free(e);
+    nodus_cmt_app_ledger_release(app);
+    free(app);
+    gfx_close(&g);
+    return 0;
+}
+
+static int t_check_tx_z39_refused_verdict(void)
+{
+    gfx_t                         g;
+    cmt_genesis_doc_t             doc;
+    cmt_genesis_validator_t       gvals[DNAC_COMMITTEE_SIZE];
+    nodus_cmt_app_ledger_t       *app = NULL;
+    nodus_witness_v2_block_ctx_t *bctx = NULL;
+    nodus_abci_response_commit_t  cres;
+    v2x_env_t                    *e = NULL;
+    uint32_t                      code = 0;
+    char                          log1[CMT_MEM_CHECK_TX_LOG_MAX];
+    char                          log2[CMT_MEM_CHECK_TX_LOG_MAX];
+
+    CHECK(cap_fixture(&g, "z39_rv", &doc, gvals, &app, &bctx) == 0,
+          "version-3 fixture, scripted runtime, bound app, block context");
+    CHECK(ckt_counting_table(g.w, g_v2x_table, 2) == 0,
+          "the scripted table, auth hooks counted");
+    e = calloc(4, sizeof(*e));
+    CHECK(e != NULL, "alloc");
+    CHECK(ckt_row_insert(g.w, 0xD1) == 0, "one committed CORE row (0xD1)");
+    CHECK(ckt_spend_env(&e[0], 0xD1, 3, TEST_APP_ENV_CEILING) == 0 &&  /* admitted     */
+          ckt_spend_env(&e[1], 0xD9, 3, TEST_APP_ENV_CEILING) == 0 &&  /* row absent   */
+          ckt_spend_env(&e[2], 0xDA, 3, TEST_APP_ENV_CEILING) == 0,    /* row absent   */
+          "an admissible spend and two spends of rows that are absent");
+
+    /* refused AFTER authorization → its verdict is kept in its own partition */
+    CHECK(ckt_check_log(app, e[1].bytes, e[1].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code, log1) == 0 &&
+          code != CMT_MEM_CODE_TYPE_OK, "the spend of an absent row is refused");
+    CHECK(g_ckt_auth_calls == 1, "after one verification");
+    CHECK(app->rcache_n == 1 && app->acache_n == 0, "its verdict is in the refused partition only");
+
+    /* the same bytes again (the mempool dropped its cache entry): the
+     * verdict is reused — no verification, the identical answer */
+    CHECK(ckt_check_log(app, e[1].bytes, e[1].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code, log2) == 0 &&
+          code != CMT_MEM_CODE_TYPE_OK && memcmp(log1, log2, sizeof(log1)) == 0,
+          "a first-time check of the same bytes: the identical code and text");
+    CHECK(g_ckt_auth_calls == 1 && app->rcache_n == 1, "with NO second verification");
+
+    /* state is always re-run: the row appears, the same bytes are admitted
+     * on the reused verdict */
+    CHECK(ckt_row_insert(g.w, 0xD9) == 0, "the row the refusal depended on now exists");
+    CHECK(ckt_check(app, e[1].bytes, e[1].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code == CMT_MEM_CODE_TYPE_OK, "the same bytes are now ADMITTED");
+    CHECK(g_ckt_auth_calls == 1 && app->acache_n == 1,
+          "still without a verification, and admitted into the admitted partition");
+
+    /* a FULL refused partition stores nothing more and blocks nothing else */
+    app->rcache_max = app->rcache_n;
+    CHECK(ckt_check(app, e[2].bytes, e[2].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code != CMT_MEM_CODE_TYPE_OK && g_ckt_auth_calls == 2,
+          "a second refused-after-auth item is verified (its verdict is new)");
+    CHECK(app->rcache_n == 1 && app->acache_n == 1,
+          "the full refused partition stored no more and evicted nothing");
+    CHECK(ckt_check(app, e[0].bytes, e[0].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code == CMT_MEM_CODE_TYPE_OK && g_ckt_auth_calls == 3 && app->acache_n == 2,
+          "an admissible item is still admitted and cached (admitted partition untouched)");
+
+    /* the commit sweep (no clock): two commits with no use empty it */
+    CHECK(run_sql(g.w->db, "BEGIN IMMEDIATE") == 0, "BEGIN");
+    memset(&cres, 0, sizeof(cres));
+    CHECK(nodus_cmt_app_commit(app, &cres) == CMT_OK, "Commit 1");
+    CHECK(app->rcache_n == 1, "an entry used in the commit's window survives one commit");
+    CHECK(run_sql(g.w->db, "BEGIN IMMEDIATE") == 0, "BEGIN");
+    memset(&cres, 0, sizeof(cres));
+    CHECK(nodus_cmt_app_commit(app, &cres) == CMT_OK, "Commit 2");
+    CHECK(app->rcache_n == 0, "an entry unused since the previous commit is swept");
+
+    free(e);
+    free(bctx);
+    nodus_cmt_app_ledger_release(app);
+    free(app);
+    gfx_close(&g);
+    return 0;
+}
+
+static int t_check_tx_z39_work_cap(void)
+{
+    gfx_t                         g;
+    cmt_genesis_doc_t             doc;
+    cmt_genesis_validator_t       gvals[DNAC_COMMITTEE_SIZE];
+    nodus_cmt_app_ledger_t       *app = NULL;
+    nodus_witness_v2_block_ctx_t *bctx = NULL;
+    nodus_abci_response_commit_t  cres;
+    v2x_env_t                    *e = NULL;
+    uint32_t                      code = 0;
+
+    CHECK(cap_fixture(&g, "z39_wc", &doc, gvals, &app, &bctx) == 0,
+          "version-3 fixture, scripted runtime, bound app, block context");
+    CHECK(ckt_counting_table(g.w, g_v2x_table, 2) == 0, "auth hooks counted");
+    e = calloc(3, sizeof(*e));
+    CHECK(e != NULL, "alloc");
+    CHECK(ckt_row_insert(g.w, 0xD1) == 0, "row 0xD1");
+    CHECK(ckt_spend_env(&e[0], 0xD1, 3, TEST_APP_ENV_CEILING) == 0 &&
+          ckt_spend_env(&e[1], 0xD9, 3, TEST_APP_ENV_CEILING) == 0 &&
+          ckt_spend_env(&e[2], 0xDA, 3, TEST_APP_ENV_CEILING) == 0, "three spends");
+
+    CHECK(nodus_cmt_app_gossip_work_used(app) == 0, "the counter starts at 0");
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "gossip scope, non-exempt, cap not set");
+    CHECK(ckt_check(app, e[0].bytes, e[0].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code == CMT_MEM_CODE_TYPE_OK, "an admitted item");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(nodus_cmt_app_gossip_work_used(app) == 1, "one verification = one unit");
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "scope");
+    CHECK(ckt_check(app, e[1].bytes, e[1].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code != CMT_MEM_CODE_TYPE_OK, "a refused-after-auth item");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(nodus_cmt_app_gossip_work_used(app) == 2, "counted too: the work was done");
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "scope");
+    CHECK(ckt_check(app, e[1].bytes, e[1].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0,
+          "the same bytes again");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(nodus_cmt_app_gossip_work_used(app) == 2, "a verdict hit costs no unit");
+    CHECK(ckt_check(app, e[2].bytes, e[2].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          nodus_cmt_app_gossip_work_used(app) == 2,
+          "a call outside a gossip scope (RPC) is not counted");
+
+    /* the cap closes non-exempt scopes only */
+    nodus_cmt_app_gossip_set_work_cap(app, 2);
+    CHECK(!nodus_cmt_app_gossip_begin(app, true), "at the cap a non-exempt scope is refused");
+    CHECK(nodus_cmt_app_gossip_begin(app, false), "an exempt scope is always open");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(nodus_cmt_app_gossip_work_used(app) == 2, "the refused begin counted nothing");
+    nodus_cmt_app_gossip_set_work_cap(app, 0);
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "cap 0 = no cap");
+    nodus_cmt_app_gossip_end(app);
+
+    /* Commit reopens it (per committed height) */
+    nodus_cmt_app_gossip_set_work_cap(app, 2);
+    CHECK(run_sql(g.w->db, "BEGIN IMMEDIATE") == 0, "BEGIN");
+    memset(&cres, 0, sizeof(cres));
+    CHECK(nodus_cmt_app_commit(app, &cres) == CMT_OK, "Commit");
+    CHECK(nodus_cmt_app_gossip_work_used(app) == 0 && nodus_cmt_app_gossip_begin(app, true),
+          "after Commit the counter is 0 and the scope opens");
+    nodus_cmt_app_gossip_end(app);
+
+    free(e);
+    free(bctx);
     nodus_cmt_app_ledger_release(app);
     free(app);
     gfx_close(&g);
@@ -10589,6 +11286,11 @@ int main(int argc, char **argv)
         { "check_tx_claim_variants",    t_check_tx_claim_variants },
         { "check_tx_recheck_light",     t_check_tx_recheck_light },
         { "check_tx_recheck_kind2",     t_check_tx_recheck_kind2 },
+        { "check_tx_z49_input_absent",  t_check_tx_z49_input_absent },
+        { "check_tx_z39_codes",         t_check_tx_z39_codes },
+        { "check_tx_z39_refused_verdict", t_check_tx_z39_refused_verdict },
+        { "check_tx_z39_work_cap",      t_check_tx_z39_work_cap },
+        { "check_tx_z39_claims",        t_check_tx_z39_claims },
         { "check_tx_recheck_kind3",     t_check_tx_recheck_kind3 },
         { "prepare_cc_refused_packs_rest", t_prepare_cc_refused_packs_rest },
         { "prepare_refill_after_drop",  t_prepare_refill_after_drop },

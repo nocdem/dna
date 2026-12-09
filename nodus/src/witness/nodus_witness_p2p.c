@@ -170,6 +170,12 @@ struct nodus_witness_p2p {
     /* the consensus lane */
     cmt_conr_host_t             conr_host;
     cmt_memr_host_t             memr_host;
+    /* BUGS.md Z-39 — the gossip refusal budget (nodus_witness_p2p.h);
+     * applied to `memr` at lane_bind / nodus_witness_p2p_set_gossip_limits.
+     * `gossip_limits_set`: false until a caller chose, so lane_prepare
+     * installs the PLACEHOLDER defaults only then. */
+    cmt_memr_limits_t           gossip_limits;
+    bool                        gossip_limits_set;
     bool                        lane_prepared;
     nodus_cmt_store_t          *store;
     cmt_now_fn                  lane_now;       /* the wall clock       */
@@ -1778,6 +1784,84 @@ static int lane_mono(void *ctx, int64_t *out_ns)
     return p->lane_mono(p->lane_mono_ctx, out_ns);
 }
 
+/* ── BUGS.md Z-39 — the mempool reactor's accounting rows ──────────────
+ * (nodus_witness_p2p.h "the 4004 mempool gossip refusal budget".) All run
+ * on the thread that calls cmt_memr_receive (the p2p loop). */
+
+/* Q-15: a validator of the current set is exempt (nodus_witness_p2p.h). */
+static bool lane_memr_exempt(void *ctx, int idx)
+{
+    nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
+
+    if (idx < 0 || idx >= CMT_CONR_MAX_PEERS || p->slots[idx].peer == NULL) {
+        return false;
+    }
+    return nodus_witness_p2p_is_validator_bonded(
+        p, cmt_p2p_peer_id(p->slots[idx].peer));
+}
+
+/* The peer's source address as the accounting key: 4 bytes for IPv4 (an
+ * IPv4-mapped 16-byte form is folded to its 4 bytes so one address has one
+ * key), 16 for IPv6, 0 = unknown. */
+static size_t lane_memr_addr(void *ctx, int idx, uint8_t out[CMT_MEMR_ADDR_MAX])
+{
+    nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
+    const cmt_p2p_ip_t  *ip;
+    static const uint8_t mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+
+    if (idx < 0 || idx >= CMT_CONR_MAX_PEERS || p->slots[idx].peer == NULL) {
+        return 0;
+    }
+    ip = cmt_p2p_peer_remote_ip(p->slots[idx].peer);
+    if (ip == NULL) {
+        return 0;
+    }
+    if (ip->len == CMT_P2P_IPV4_LEN) {
+        memcpy(out, ip->b, CMT_P2P_IPV4_LEN);
+        return CMT_P2P_IPV4_LEN;
+    }
+    if (ip->len == CMT_P2P_IPV6_LEN) {
+        if (memcmp(ip->b, mapped, sizeof(mapped)) == 0) {
+            memcpy(out, ip->b + sizeof(mapped), CMT_P2P_IPV4_LEN);
+            return CMT_P2P_IPV4_LEN;
+        }
+        memcpy(out, ip->b, CMT_P2P_IPV6_LEN);
+        return CMT_P2P_IPV6_LEN;
+    }
+    return 0;
+}
+
+static bool lane_memr_counts(void *ctx, uint32_t code)
+{
+    (void)ctx;
+    return nodus_cmt_app_refusal_counts(code);
+}
+
+/* The application behind the node, or NULL before the node exists. */
+static nodus_cmt_app_ledger_t *lane_app(nodus_witness_p2p_t *p)
+{
+    nodus_cmt_node_t *n;
+
+    if (p->w == NULL) {
+        return NULL;
+    }
+    n = (nodus_cmt_node_t *)p->w->cmt_node;
+    return n != NULL ? n->app_ctx : NULL;
+}
+
+/* C1 (2): false = the per-height work cap is reached for a non-exempt peer;
+ * the reactor drops the tx before CheckTx. */
+static bool lane_memr_gossip_begin(void *ctx, bool non_exempt)
+{
+    return nodus_cmt_app_gossip_begin(lane_app((nodus_witness_p2p_t *)ctx),
+                                      non_exempt);
+}
+
+static void lane_memr_gossip_end(void *ctx)
+{
+    nodus_cmt_app_gossip_end(lane_app((nodus_witness_p2p_t *)ctx));
+}
+
 static int lane_bs_base(void *ctx, int64_t *out)
 {
     nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
@@ -2034,6 +2118,24 @@ int nodus_witness_p2p_lane_prepare(nodus_witness_p2p_t *p,
     p->memr_host.stop_peer_for_error = lane_memr_stop;
     p->memr_host.peer_height = lane_peer_height;
     p->memr_host.mono = lane_mono;
+    p->memr_host.peer_exempt    = lane_memr_exempt;          /* Z-39 */
+    p->memr_host.peer_addr      = lane_memr_addr;
+    p->memr_host.refusal_counts = lane_memr_counts;
+    p->memr_host.gossip_begin   = lane_memr_gossip_begin;
+    p->memr_host.gossip_end     = lane_memr_gossip_end;
+    if (!p->gossip_limits_set) {
+        if (p->w != NULL && p->w->config.gossip_limits_set) {
+            /* the operator's nodus.json values (0 = disabled) */
+            p->gossip_limits.offence_budget = p->w->config.gossip_offence_budget;
+            p->gossip_limits.addr_budget    = p->w->config.gossip_addr_budget;
+            p->gossip_limits.table_cap      = (size_t)p->w->config.gossip_table_rows;
+        } else {
+            /* PLACEHOLDER defaults (nodus_witness.h), not decided values */
+            p->gossip_limits.offence_budget = NODUS_P2P_GOSSIP_OFFENCE_BUDGET_DEFAULT;
+            p->gossip_limits.addr_budget    = NODUS_P2P_GOSSIP_ADDR_BUDGET_DEFAULT;
+            p->gossip_limits.table_cap      = NODUS_P2P_GOSSIP_TABLE_CAP_DEFAULT;
+        }
+    }
 
     /* cmt_conr.h "THE RECEIVE ARENA": exactly one message's bound,
      * reset by cmt_conr_receive at the top of every call. */
@@ -2091,7 +2193,28 @@ void nodus_witness_p2p_lane_bind(nodus_witness_p2p_t *p, cmt_conr_t *conr,
     if (p != NULL) {
         p->conr = conr;
         p->memr = memr;
+        if (memr != NULL &&
+            cmt_memr_set_limits(memr, &p->gossip_limits) != CMT_OK) {
+            /* node-local: without its tables the accounting stays off and
+             * the reactor behaves as the reference */
+            QGP_LOG_ERROR(LOG_TAG, "%s", "the gossip refusal budget tables "
+                          "could not be allocated; accounting is off");
+        }
     }
+}
+
+int nodus_witness_p2p_set_gossip_limits(nodus_witness_p2p_t *p,
+                                        const cmt_memr_limits_t *limits)
+{
+    if (p == NULL || limits == NULL) {
+        return CMT_FAULT;
+    }
+    if (p->memr != NULL && cmt_memr_set_limits(p->memr, limits) != CMT_OK) {
+        return CMT_FAULT;
+    }
+    p->gossip_limits     = *limits;
+    p->gossip_limits_set = true;
+    return CMT_OK;
 }
 
 int nodus_witness_p2p_lane_live(nodus_witness_p2p_t *p)

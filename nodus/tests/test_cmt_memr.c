@@ -152,6 +152,13 @@ static int g_checks = 0;
 typedef struct {
     int check_tx_calls;
     int recheck_calls;
+    /* Z-39 stand-in for the nodus application's gossip work counter
+     * (nodus_cmt_app_gossip_begin / _end): `scope_nonexempt` is set by the
+     * host row between begin and end, and every CheckTx made inside it
+     * adds one to `work_used`. A TEST STAND-IN: it pins what the reactor
+     * does with the rows, not how the application counts. */
+    bool     scope_nonexempt;
+    uint64_t work_used;
 } tapp_t;
 
 static bool kv_is_valid_tx(const uint8_t *tx, size_t len)
@@ -179,6 +186,22 @@ static int tapp_check_tx(void *ctx, const cmt_mem_request_check_tx_t *req,
     a->check_tx_calls++;
     if (req->type == CMT_MEM_CHECK_TX_TYPE_RECHECK) {
         a->recheck_calls++;
+    }
+    if (a->scope_nonexempt) {
+        a->work_used++;
+    }
+    /* Z-39: "#<code>=<n>" is answered with refusal code <code> whatever
+     * the rest is (the application's own classes are test_cmt_app's). */
+    if (req->tx_len >= 2 && req->tx[0] == '#') {
+        uint32_t code = 0;
+        size_t   i = 1;
+
+        while (i < req->tx_len && req->tx[i] >= '0' && req->tx[i] <= '9') {
+            code = code * 10u + (uint32_t)(req->tx[i] - '0');
+            i++;
+        }
+        res->code = code;
+        return CMT_OK;
     }
     if (!kv_is_valid_tx(req->tx, req->tx_len)) {
         res->code = 2u;   /* kvstore/code.go:7 CodeTypeInvalidTxFormat */
@@ -320,6 +343,15 @@ typedef struct {
     qmsg_t                captured[CAPTURE_CAP];
     size_t                captured_n;
     int                   captured_slot;
+    /* Z-39: the optional host rows' answers (every case that does not call
+     * z39_enable leaves the rows NULL = today's behaviour) */
+    bool                  exempt[CMT_MEM_MAX_PEERS];
+    uint8_t               addr[CMT_MEM_MAX_PEERS][CMT_MEMR_ADDR_MAX];
+    size_t                addr_len[CMT_MEM_MAX_PEERS];
+    uint64_t              work_cap;            /* 0 = no cap              */
+    int                   begin_nonexempt;     /* begin(true) calls       */
+    int                   begin_exempt;        /* begin(false) calls      */
+    int                   end_calls;
 } node_t;
 
 struct net {
@@ -1865,6 +1897,549 @@ static int t_receive_filter(void)
     return 0;
 }
 
+/* ══ BUGS.md Z-39 — the per-identity refusal budget, the per-address cap
+ * and the per-height work cap on 4004 gossip ══════════════════════════
+ * (docs/plans/approved/2026-12-09-hf11.md §6.4-§6.5; operator answers
+ * Q-14 disconnect, Q-15 validators exempt, C1 both, C3 identity +
+ * address.)
+ *
+ * WHAT THEY PROVE (reactor level, cmt_memr_receive over the optional host
+ * rows `peer_exempt`, `peer_addr`, `refusal_counts`, `gossip_begin`,
+ * `gossip_end` and `cmt_memr_set_limits`):
+ *   · N counted refusals from one authenticated identity inside one
+ *     committed height are tolerated; the N+1st stops the peer, and the
+ *     rest of that message is not checked;
+ *   · the allowance is the IDENTITY's, kept across a reconnect (the slot
+ *     is removed and added again) and across a slot change; a different
+ *     identity that is given a reclaimed slot (and its 16-bit sender id)
+ *     keeps its own count — the key is never the slot or the sender id;
+ *   · the per-address cap sums the counted offences of every non-exempt
+ *     identity from one address, so fresh-key rotation from one address
+ *     hits it; an exhausted address disconnects the next newcomer at its
+ *     first counted offence; an exempt identity is never counted and adds
+ *     nothing to its address;
+ *   · a full table treats a NEW offender / address as exhausted and never
+ *     evicts a row inside the height (no allowance reset by eviction);
+ *   · the tables are cleared when the mempool height advances;
+ *   · only the codes `refusal_counts` names are counted — expiry,
+ *     generation mismatch, input-absent, the broad REJECTED and any
+ *     unlisted code are not, and neither is an admitted tx;
+ *   · the work cap is read BEFORE cmt_mem_check_tx for non-exempt peers
+ *     only: a dropped tx never reaches the application, never enters the
+ *     duplicate cache (it is admitted when sent again after the cap
+ *     resets) and costs its sender no offence and no disconnect;
+ *   · with the budget left at 0 (limits never set) every refusal is
+ *     tolerated as today.
+ * WHAT THEY DO NOT PROVE: which application codes are counted (the rows'
+ * answers here are this file's: 102 and 103 count) — test_cmt_app pins
+ * class → code and `nodus_cmt_app_refusal_counts`. The application is the
+ * "#<code>=<n>" stand-in above (a TEST STAND-IN), the identities and
+ * addresses are the file's synthetic bytes, no real p2p is involved.
+ * HOW THEY CAN FALSELY PASS: a case that stops asserting `stop_calls`
+ * after the stop would not notice a second, unwanted stop; every case
+ * checks the exact count. A reactor that ignored the identity and keyed on
+ * the slot would still pass the first case — the reconnect and the
+ * sender-id-reuse cases are what separate the two.
+ * Compile flags: none. Environment: none. Leaves nothing behind. */
+
+#define Z_ID_LEN 32u
+static unsigned g_z_seq = 1;
+
+static bool z_peer_exempt(void *ctx, int slot)
+{
+    node_t *n = (node_t *)ctx;
+
+    return slot >= 0 && slot < (int)CMT_MEM_MAX_PEERS && n->exempt[slot];
+}
+
+static size_t z_peer_addr(void *ctx, int slot, uint8_t out[CMT_MEMR_ADDR_MAX])
+{
+    node_t *n = (node_t *)ctx;
+
+    if (slot < 0 || slot >= (int)CMT_MEM_MAX_PEERS) {
+        return 0;
+    }
+    memcpy(out, n->addr[slot], CMT_MEMR_ADDR_MAX);
+    return n->addr_len[slot];
+}
+
+static bool z_refusal_counts(void *ctx, uint32_t code)
+{
+    (void)ctx;
+    return code == 102u || code == 103u;
+}
+
+static bool z_gossip_begin(void *ctx, bool non_exempt)
+{
+    node_t *n = (node_t *)ctx;
+
+    if (non_exempt) {
+        n->begin_nonexempt++;
+        if (n->work_cap != 0 && n->app.work_used >= n->work_cap) {
+            return false;                  /* the work cap is reached     */
+        }
+    } else {
+        n->begin_exempt++;
+    }
+    n->app.scope_nonexempt = non_exempt;
+    return true;
+}
+
+static void z_gossip_end(void *ctx)
+{
+    node_t *n = (node_t *)ctx;
+
+    n->end_calls++;
+    n->app.scope_nonexempt = false;
+}
+
+/** Install the Z-39 rows and the limits on `node`. `budget` 0 leaves the
+ *  accounting off (rows installed, limits zero). */
+static int z39_enable(node_t *node, uint32_t budget, uint32_t addr_budget,
+                      size_t table_cap, uint64_t work_cap)
+{
+    cmt_memr_limits_t lim;
+
+    node->host.peer_exempt    = z_peer_exempt;
+    node->host.peer_addr      = z_peer_addr;
+    node->host.refusal_counts = z_refusal_counts;
+    node->host.gossip_begin   = z_gossip_begin;
+    node->host.gossip_end     = z_gossip_end;
+    node->work_cap            = work_cap;
+    memset(&lim, 0, sizeof(lim));
+    lim.offence_budget = budget;
+    lim.addr_budget    = addr_budget;
+    lim.table_cap      = table_cap;
+    return cmt_memr_set_limits(&node->memR, &lim) == CMT_OK ? 0 : 1;
+}
+
+static void z_set_addr(node_t *node, int slot, uint8_t a, uint8_t b,
+                       uint8_t c, uint8_t d)
+{
+    memset(node->addr[slot], 0, CMT_MEMR_ADDR_MAX);
+    node->addr[slot][0] = a;
+    node->addr[slot][1] = b;
+    node->addr[slot][2] = c;
+    node->addr[slot][3] = d;
+    node->addr_len[slot] = 4;
+}
+
+/** `count` txs "#<code>=<seq>" in ONE Txs message from the identity whose
+ *  32 bytes are all `seed`, received on `slot`. @return the receive rc. */
+static int z_send_n(node_t *node, int slot, uint8_t seed, uint32_t code,
+                    size_t count)
+{
+    cmt_pb_mempool_message_t m;
+    cmt_pb_bytes_t           slots[16];
+    char                     txs[16][24];
+    uint8_t                  msg[1024];
+    uint8_t                  id[Z_ID_LEN];
+    size_t                   k, mlen = 0;
+
+    if (count > 16) {
+        return -100;
+    }
+    memset(id, seed, sizeof(id));
+    for (k = 0; k < count; k++) {
+        int n = snprintf(txs[k], sizeof(txs[k]), "#%u=%u", (unsigned)code,
+                         g_z_seq++);
+
+        slots[k].data = (const uint8_t *)txs[k];
+        slots[k].len  = (size_t)n;
+    }
+    m.txs.txs     = slots;
+    m.txs.txs_cap = 16;
+    cmt_pb_mempool_message_init(&m);
+    m.sum          = CMT_PB_MEMPOOL_MSG_TXS;
+    m.txs.txs_len  = count;
+    if (cmt_pb_mempool_message_marshal(&m, msg, sizeof(msg), &mlen) != CMT_OK) {
+        return -101;
+    }
+    return cmt_memr_receive(&node->memR, slot, msg, mlen, id, sizeof(id));
+}
+
+static int z_send(node_t *node, int slot, uint8_t seed, uint32_t code)
+{
+    return z_send_n(node, slot, seed, code, 1);
+}
+
+static uint32_t z_offences(node_t *node, uint8_t seed)
+{
+    uint8_t id[Z_ID_LEN];
+
+    memset(id, seed, sizeof(id));
+    return cmt_memr_identity_offences(&node->memR, id, sizeof(id));
+}
+
+static uint32_t z_addr_offences(node_t *node, uint8_t a, uint8_t b,
+                                uint8_t c, uint8_t d)
+{
+    uint8_t ip[4];
+
+    ip[0] = a; ip[1] = b; ip[2] = c; ip[3] = d;
+    return cmt_memr_addr_offences(&node->memR, ip, sizeof(ip));
+}
+
+/** A solo node, started, with `slot` reserved. */
+static int z_node(net_t **out_net, node_t **out_node, int slot)
+{
+    net_t               *net = (net_t *)calloc(1, sizeof(*net));
+    cmt_mempool_config_t cfg;
+
+    CHECK(net != NULL, "alloc");
+    (void)cmt_mempool_config_default(&cfg);
+    CHECK(net_make(net, 1, &cfg) == 0, "one node");
+    CHECK(cmt_memr_start(&net->nodes[0]->memR) == CMT_OK, "start");
+    CHECK(cmt_memr_init_peer(&net->nodes[0]->memR, slot) == CMT_OK, "InitPeer");
+    *out_net  = net;
+    *out_node = net->nodes[0];
+    return 0;
+}
+
+/* N counted refusals tolerated, the N+1st disconnects (Q-14 (b)); a
+ * message that crosses the budget is not checked past it. */
+static int t_z39_budget_disconnect(void)
+{
+    net_t  *net;
+    node_t *node;
+    int     calls;
+
+    if (z_node(&net, &node, 5) != 0) { return 1; }
+    CHECK(z39_enable(node, 3, 0, 8, 0) == 0, "budget 3");
+    CHECK(z_send(node, 5, 0xA1, 102) == CMT_OK && z_send(node, 5, 0xA1, 103) == CMT_OK &&
+          z_send(node, 5, 0xA1, 102) == CMT_OK, "three counted refusals are tolerated");
+    CHECK(node->stop_calls == 0 && z_offences(node, 0xA1) == 3, "no stop at N");
+    CHECK(z_send(node, 5, 0xA1, 102) == CMT_REJECT, "the N+1st: REJECT");
+    CHECK(node->stop_calls == 1 && node->last_stopped_slot == 5,
+          "the peer is stopped for error, exactly once");
+    OK();
+
+    /* a message of five counted txs from a fresh identity: the fourth
+     * crosses the budget, the fifth is never checked */
+    calls = node->app.check_tx_calls;
+    CHECK(cmt_memr_init_peer(&node->memR, 6) == CMT_OK, "InitPeer(6)");
+    CHECK(z_send_n(node, 6, 0xB1, 102, 5) == CMT_REJECT, "five in one message");
+    CHECK(node->app.check_tx_calls - calls == 4,
+          "four reached the application, the fifth did not");
+    CHECK(node->stop_calls == 2 && node->last_stopped_slot == 6, "stopped");
+    OK();
+    net_free(net);
+    free(net);
+    return 0;
+}
+
+/* The allowance is the identity's: it survives RemovePeer + AddPeer and a
+ * slot change inside the height. */
+static int t_z39_reconnect(void)
+{
+    net_t  *net;
+    node_t *node;
+
+    if (z_node(&net, &node, 5) != 0) { return 1; }
+    CHECK(z39_enable(node, 3, 0, 8, 0) == 0, "budget 3");
+    CHECK(z_send_n(node, 5, 0xA2, 102, 3) == CMT_OK && node->stop_calls == 0,
+          "N counted refusals, no stop");
+    CHECK(cmt_memr_add_peer(&node->memR, 5, false, false) == CMT_OK, "AddPeer");
+    CHECK(cmt_memr_remove_peer(&node->memR, 5) == CMT_OK, "the peer disconnects");
+    CHECK(cmt_memr_init_peer(&node->memR, 5) == CMT_OK &&
+          cmt_memr_add_peer(&node->memR, 5, false, false) == CMT_OK, "it reconnects");
+    CHECK(z_offences(node, 0xA2) == 3, "the count was kept across the reconnect");
+    CHECK(z_send(node, 5, 0xA2, 102) == CMT_REJECT && node->stop_calls == 1,
+          "its next counted refusal in the same height disconnects it again");
+    OK();
+
+    /* the same identity on ANOTHER slot is the same allowance */
+    CHECK(cmt_memr_init_peer(&node->memR, 9) == CMT_OK, "InitPeer(9)");
+    CHECK(z_send(node, 9, 0xA2, 102) == CMT_REJECT && node->stop_calls == 2 &&
+          node->last_stopped_slot == 9, "a new slot does not reset it");
+    OK();
+    net_free(net);
+    free(net);
+    return 0;
+}
+
+/* Another identity that receives a reclaimed slot (and its 16-bit sender
+ * id) keeps its own count. */
+static int t_z39_sender_id_reuse(void)
+{
+    net_t   *net;
+    node_t  *node;
+    uint16_t first_id;
+
+    if (z_node(&net, &node, 5) != 0) { return 1; }
+    CHECK(z39_enable(node, 3, 0, 8, 0) == 0, "budget 3");
+    first_id = cmt_mem_ids_get_for_peer(&node->memR.ids, 5);
+    CHECK(z_send_n(node, 5, 0xA3, 102, 2) == CMT_OK, "identity A: two offences");
+    CHECK(cmt_memr_remove_peer(&node->memR, 5) == CMT_OK, "A leaves, the id is reclaimed");
+    /* ids.go:30-43: ids are handed out in increasing order and one is
+     * reused only after the 16-bit counter wraps; the wrap is emulated by
+     * moving the counter back to the id A held */
+    node->memR.ids.next_id = first_id;
+    CHECK(cmt_memr_init_peer(&node->memR, 5) == CMT_OK, "identity B takes slot 5");
+    CHECK(cmt_mem_ids_get_for_peer(&node->memR.ids, 5) == first_id,
+          "B holds the same 16-bit sender id A held (the reuse the case needs)");
+    CHECK(z_send_n(node, 5, 0xB3, 102, 3) == CMT_OK && node->stop_calls == 0,
+          "B has its own full allowance (A's two do not count against it)");
+    CHECK(z_offences(node, 0xA3) == 2 && z_offences(node, 0xB3) == 3,
+          "two rows, one per identity");
+    CHECK(cmt_memr_init_peer(&node->memR, 6) == CMT_OK, "InitPeer(6)");
+    CHECK(z_send_n(node, 6, 0xA3, 102, 2) == CMT_REJECT && node->stop_calls == 1,
+          "A returns on another slot and exhausts ITS allowance (2 + 2 > 3)");
+    OK();
+    net_free(net);
+    free(net);
+    return 0;
+}
+
+/* Fresh-key rotation from one address hits the per-address cap. */
+static int t_z39_ip_cap(void)
+{
+    net_t  *net;
+    node_t *node;
+    int     s;
+
+    if (z_node(&net, &node, 10) != 0) { return 1; }
+    CHECK(z39_enable(node, 100, 5, 16, 0) == 0, "identity budget 100, address cap 5");
+    z_set_addr(node, 10, 10, 0, 0, 9);                /* slot 10: reserved by z_node */
+    for (s = 11; s <= 16; s++) {
+        CHECK(cmt_memr_init_peer(&node->memR, s) == CMT_OK, "InitPeer");
+        z_set_addr(node, s, 10, 0, 0, 9);
+    }
+    /* six distinct identities, one counted refusal each, one address */
+    for (s = 10; s <= 14; s++) {
+        CHECK(z_send(node, s, (uint8_t)(0x10 + s), 102) == CMT_OK, "within the cap");
+    }
+    CHECK(node->stop_calls == 0 && z_addr_offences(node, 10, 0, 0, 9) == 5,
+          "five offences from five fresh keys, one address");
+    CHECK(z_send(node, 15, 0x25, 102) == CMT_REJECT && node->stop_calls == 1 &&
+          node->last_stopped_slot == 15, "the sixth identity exceeds the address cap");
+    CHECK(z_send(node, 16, 0x26, 102) == CMT_REJECT && node->stop_calls == 2,
+          "an exhausted address disconnects the next newcomer at its FIRST offence");
+    OK();
+    /* another address is unaffected */
+    CHECK(cmt_memr_init_peer(&node->memR, 17) == CMT_OK, "InitPeer(17)");
+    z_set_addr(node, 17, 10, 0, 0, 10);
+    CHECK(z_send_n(node, 17, 0x37, 102, 3) == CMT_OK && node->stop_calls == 2,
+          "a different address has its own allowance");
+    OK();
+    net_free(net);
+    free(net);
+    return 0;
+}
+
+/* An exempt identity is never counted and adds nothing to its address. */
+static int t_z39_exempt(void)
+{
+    net_t  *net;
+    node_t *node;
+
+    if (z_node(&net, &node, 20) != 0) { return 1; }
+    CHECK(z39_enable(node, 2, 2, 8, 0) == 0, "identity budget 2, address cap 2");
+    CHECK(cmt_memr_init_peer(&node->memR, 21) == CMT_OK, "InitPeer(21)");
+    node->exempt[20] = true;
+    z_set_addr(node, 20, 10, 0, 0, 20);
+    z_set_addr(node, 21, 10, 0, 0, 20);                /* the SAME address */
+    CHECK(z_send_n(node, 20, 0xE0, 102, 16) == CMT_OK &&
+          z_send_n(node, 20, 0xE0, 102, 16) == CMT_OK, "32 counted-class refusals from the exempt peer");
+    CHECK(node->stop_calls == 0, "the exempt peer is never stopped");
+    CHECK(z_offences(node, 0xE0) == 0 && z_addr_offences(node, 10, 0, 0, 20) == 0,
+          "no identity row, nothing added to the address");
+    CHECK(z_send_n(node, 21, 0xE1, 102, 2) == CMT_OK && node->stop_calls == 0,
+          "a non-exempt peer on the same address still has its whole allowance");
+    CHECK(z_send(node, 21, 0xE1, 102) == CMT_REJECT && node->stop_calls == 1,
+          "and exhausts it at its own offences, the exempt ones not included");
+    OK();
+    net_free(net);
+    free(net);
+    return 0;
+}
+
+/* A full table treats a NEW offender / address as exhausted and never
+ * evicts a row inside the height. */
+static int t_z39_table_full(void)
+{
+    net_t  *net;
+    node_t *node;
+
+    if (z_node(&net, &node, 30) != 0) { return 1; }
+    CHECK(z39_enable(node, 5, 0, 2, 0) == 0, "budget 5, two rows");
+    CHECK(cmt_memr_init_peer(&node->memR, 31) == CMT_OK &&
+          cmt_memr_init_peer(&node->memR, 32) == CMT_OK, "InitPeer 31, 32");
+    CHECK(z_send(node, 30, 0x31, 102) == CMT_OK && z_send(node, 31, 0x32, 102) == CMT_OK,
+          "two offenders fill the table");
+    CHECK(z_send(node, 32, 0x33, 102) == CMT_REJECT && node->stop_calls == 1,
+          "a third NEW offender is treated as exhausted: disconnected");
+    CHECK(z_offences(node, 0x33) == 0, "and it was not given a row (no eviction)");
+    CHECK(z_offences(node, 0x31) == 1 && z_offences(node, 0x32) == 1,
+          "the two existing rows are untouched");
+    CHECK(z_send(node, 30, 0x31, 102) == CMT_OK && z_offences(node, 0x31) == 2 &&
+          node->stop_calls == 1, "an existing offender keeps counting");
+    OK();
+    net_free(net);
+    free(net);
+
+    /* the address table: ONE identity rotating its address */
+    if (z_node(&net, &node, 40) != 0) { return 1; }
+    CHECK(z39_enable(node, 50, 50, 2, 0) == 0, "address table of two rows");
+    z_set_addr(node, 40, 10, 1, 0, 1);
+    CHECK(z_send(node, 40, 0x41, 102) == CMT_OK, "address 1");
+    z_set_addr(node, 40, 10, 1, 0, 2);
+    CHECK(z_send(node, 40, 0x41, 102) == CMT_OK, "address 2");
+    z_set_addr(node, 40, 10, 1, 0, 3);
+    CHECK(z_send(node, 40, 0x41, 102) == CMT_REJECT && node->stop_calls == 1,
+          "a third NEW address with a full address table is exhausted");
+    CHECK(z_addr_offences(node, 10, 1, 0, 3) == 0 && z_addr_offences(node, 10, 1, 0, 1) == 1,
+          "no row was evicted for it");
+    OK();
+    net_free(net);
+    free(net);
+    return 0;
+}
+
+/* The tables are cleared when the mempool's height advances. */
+static int t_z39_height_reset(void)
+{
+    net_t  *net;
+    node_t *node;
+
+    if (z_node(&net, &node, 5) != 0) { return 1; }
+    CHECK(z39_enable(node, 2, 10, 8, 0) == 0, "budget 2, address cap 10");
+    z_set_addr(node, 5, 10, 2, 0, 1);
+    CHECK(z_send_n(node, 5, 0xA6, 102, 2) == CMT_OK, "two offences");
+    CHECK(z_send(node, 5, 0xA6, 102) == CMT_REJECT && node->stop_calls == 1,
+          "exhausted inside the height");
+    CHECK(cmt_mem_update(&node->mem, 1, NULL, 0, NULL, 0, NULL, NULL) == CMT_OK,
+          "the tip advances (cmt_mem_update)");
+    CHECK(z_send(node, 5, 0xA6, 102) == CMT_OK && node->stop_calls == 1,
+          "the next height starts with a fresh allowance");
+    CHECK(z_offences(node, 0xA6) == 1 && z_addr_offences(node, 10, 2, 0, 1) == 1,
+          "one identity row and one address row in the new height only");
+    OK();
+    net_free(net);
+    free(net);
+    return 0;
+}
+
+/* Only the codes the row names are counted. */
+static int t_z39_noncounting(void)
+{
+    static const uint32_t codes[] = {
+        1u,    /* NODUS_CMT_APP_CODE_REJECTED: the broad class            */
+        100u,  /* generation not in force (activation boundary relay)     */
+        101u,  /* input absent (Kurultay 58)                              */
+        7u,    /* a code nothing lists                                    */
+        0u     /* admitted                                                */
+    };
+    net_t  *net;
+    node_t *node;
+    size_t  c;
+    int     k;
+
+    if (z_node(&net, &node, 5) != 0) { return 1; }
+    CHECK(z39_enable(node, 2, 2, 8, 0) == 0, "budget 2, address cap 2");
+    z_set_addr(node, 5, 10, 3, 0, 1);
+    for (c = 0; c < sizeof(codes) / sizeof(codes[0]); c++) {
+        for (k = 0; k < 6; k++) {
+            CHECK(z_send(node, 5, 0xA7, codes[c]) == CMT_OK, "tolerated");
+        }
+        /* an honest relay across a height boundary (epoch boundary or the
+         * activation boundary) is refused with a non-counted code from
+         * the next height on: still no offence */
+        CHECK(cmt_mem_update(&node->mem, (int64_t)(c + 1u), NULL, 0, NULL, 0,
+                             NULL, NULL) == CMT_OK, "the tip advances");
+    }
+    CHECK(node->stop_calls == 0 && z_offences(node, 0xA7) == 0 &&
+          z_addr_offences(node, 10, 3, 0, 1) == 0,
+          "thirty refusals of five non-counted kinds: no stop, no row");
+    CHECK(z_send_n(node, 5, 0xA7, 102, 2) == CMT_OK && z_send(node, 5, 0xA7, 103) == CMT_REJECT,
+          "CONTROL: the counted codes still count on the same peer");
+    OK();
+    net_free(net);
+    free(net);
+    return 0;
+}
+
+/* The work cap: read before CheckTx for non-exempt peers; a drop is not an
+ * offence, not a disconnect, and not remembered by the duplicate cache. */
+static int t_z39_work_cap(void)
+{
+    net_t  *net;
+    node_t *node;
+    int      calls;
+    unsigned dropped_seq;
+
+    if (z_node(&net, &node, 50) != 0) { return 1; }
+    CHECK(cmt_memr_init_peer(&node->memR, 51) == CMT_OK, "InitPeer(51)");
+    CHECK(z39_enable(node, 3, 0, 8, 3) == 0, "work cap 3, budget 3");
+    node->exempt[51] = true;
+
+    CHECK(z_send_n(node, 50, 0x60, 0, 3) == CMT_OK &&
+          cmt_mem_size(&node->mem) == 3 && node->app.work_used == 3,
+          "three admitted txs use the cap");
+    calls = node->app.check_tx_calls;
+    dropped_seq = g_z_seq;                   /* the text of the next tx */
+    CHECK(z_send(node, 50, 0x60, 0) == CMT_OK, "the fourth is received");
+    CHECK(node->app.check_tx_calls == calls && cmt_mem_size(&node->mem) == 3,
+          "but dropped BEFORE CheckTx: the application never saw it");
+    CHECK(node->stop_calls == 0 && z_offences(node, 0x60) == 0,
+          "no disconnect, no offence");
+
+    /* the exempt peer is not subject to the cap and does not use it */
+    CHECK(z_send_n(node, 51, 0x61, 0, 5) == CMT_OK && cmt_mem_size(&node->mem) == 8 &&
+          node->app.work_used == 3 && node->begin_exempt == 5,
+          "five exempt txs checked past the cap, without using it");
+    CHECK(node->begin_nonexempt == 4 && node->end_calls == 8,
+          "begin(true) once per non-exempt tx (3 + the dropped one); end only "
+          "after the 8 txs that were checked");
+
+    /* the cap resets with the height; a dropped tx was never cached */
+    node->app.work_used = 0;                 /* the application's commit */
+    {
+        /* the tx the cap dropped: "#0=<dropped_seq>" */
+        char     tx[24];
+        uint8_t  msg[64], id[Z_ID_LEN];
+        size_t   mlen = 0;
+        cmt_pb_bytes_t           one;
+        cmt_pb_mempool_message_t m;
+
+        snprintf(tx, sizeof(tx), "#0=%u", dropped_seq);
+        one.data = (const uint8_t *)tx;
+        one.len  = strlen(tx);
+        m.txs.txs = &one; m.txs.txs_cap = 1;
+        cmt_pb_mempool_message_init(&m);
+        m.sum = CMT_PB_MEMPOOL_MSG_TXS; m.txs.txs_len = 1;
+        CHECK(cmt_pb_mempool_message_marshal(&m, msg, sizeof(msg), &mlen) == CMT_OK, "marshal");
+        memset(id, 0x60, sizeof(id));
+        CHECK(cmt_memr_receive(&node->memR, 50, msg, mlen, id, sizeof(id)) == CMT_OK &&
+              cmt_mem_size(&node->mem) == 9,
+              "sent again after the reset, the dropped tx is admitted (it was never in the cache)");
+    }
+    OK();
+    net_free(net);
+    free(net);
+    return 0;
+}
+
+/* Rows installed, limits never set (budget 0): behaviour as today. */
+static int t_z39_disabled(void)
+{
+    net_t  *net;
+    node_t *node;
+    int     k;
+
+    if (z_node(&net, &node, 5) != 0) { return 1; }
+    CHECK(z39_enable(node, 0, 0, 0, 0) == 0, "rows installed, every limit 0");
+    for (k = 0; k < 10; k++) {
+        CHECK(z_send_n(node, 5, 0xA8, 102, 16) == CMT_OK, "tolerated");
+    }
+    CHECK(node->stop_calls == 0 && z_offences(node, 0xA8) == 0,
+          "160 counted-class refusals: no stop, no row");
+    OK();
+    net_free(net);
+    free(net);
+    return 0;
+}
+
 typedef struct {
     const char *name;
     int       (*fn)(void);
@@ -1901,6 +2476,23 @@ int main(void)
           t_protowire_cursor },
         { "receive_filter (v0.38.26 p2p/peer.go:408-413 folded; port's own)",
           t_receive_filter },
+        { "z39_budget_disconnect (Z-39 Q-14: N counted refusals, the N+1st disconnects)",
+          t_z39_budget_disconnect },
+        { "z39_reconnect (Z-39 C3: the allowance is the identity's, kept across a reconnect)",
+          t_z39_reconnect },
+        { "z39_sender_id_reuse (Z-39 C3: a reclaimed 16-bit sender id keeps its own count)",
+          t_z39_sender_id_reuse },
+        { "z39_ip_cap (Z-39 C3: fresh-key rotation from one address)", t_z39_ip_cap },
+        { "z39_exempt (Z-39 Q-15: an exempt identity is not counted, adds nothing to its address)",
+          t_z39_exempt },
+        { "z39_table_full (Z-39: a full table = exhausted, no in-height eviction)",
+          t_z39_table_full },
+        { "z39_height_reset (Z-39: the tables clear when the tip advances)",
+          t_z39_height_reset },
+        { "z39_noncounting (Z-39: only the named codes count)", t_z39_noncounting },
+        { "z39_work_cap (Z-39 C1 (2): dropped before CheckTx, no offence, no disconnect)",
+          t_z39_work_cap },
+        { "z39_disabled (Z-39: limits 0 = behaviour as today)", t_z39_disabled },
     };
     size_t i;
     size_t n = sizeof(cases) / sizeof(cases[0]);

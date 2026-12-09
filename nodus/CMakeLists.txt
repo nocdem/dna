@@ -3289,7 +3289,8 @@ register_witness_test(test_v2_gen)
 # links it: this test builds real V2 chains.
 add_executable(test_v2_gen_config
     tests/test_v2_gen_config.c
-    tools/nodus_v2_gen_config.c)
+    tools/nodus_v2_gen_config.c
+    tools/nodus_node_config.c)      # §8: the nodus.json gossip settings (Z-39)
 target_compile_definitions(test_v2_gen_config PRIVATE
                            NODUS_WITNESS_INTERNAL_API)
 target_include_directories(test_v2_gen_config PRIVATE
@@ -4250,6 +4251,24 @@ target_include_directories(stagef_rpc_flood PRIVATE
     ${MONOREPO_ROOT}/dnac/include
     ${MONOREPO_ROOT}/messenger/include)
 target_compile_definitions(stagef_rpc_flood PRIVATE
+    NODUS_CLI_HAS_DNAC=1
+    DNAC_TX_BUILDER_ONLY=1)
+
+# stagef_p2p_flood — TEST-ONLY localhost 4004 mempool-gossip flood client
+# (BUGS.md Z-39, WP-P0). NOT installed, NOT a ctest: the 4001 bench above
+# never reaches the victim's `mem_receive`; this tool is a 4004 PEER built on
+# the same nodus_p2p_host the node embeds, plus the shared CORE SPEND
+# builder. The file header documents its modes and the ways a run can prove
+# nothing (identity not bonded, identity exempt, ...). It links libnodus
+# like stagef_rpc_flood and test_p2p_host do.
+add_executable(stagef_p2p_flood
+    tests/integration/stagef/tools/p2p_flood.c)
+target_link_libraries(stagef_p2p_flood nodus dsa kem nodus crypto Threads::Threads)
+target_compile_options(stagef_p2p_flood PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_include_directories(stagef_p2p_flood PRIVATE
+    ${MONOREPO_ROOT}/dnac/include
+    ${MONOREPO_ROOT}/messenger/include)
+target_compile_definitions(stagef_p2p_flood PRIVATE
     NODUS_CLI_HAS_DNAC=1
     DNAC_TX_BUILDER_ONLY=1)
 

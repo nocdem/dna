@@ -330,26 +330,34 @@ static void acache_entry_free(struct nodus_cmt_app_acache *e)
     }
 }
 
-static size_t acache_find(const nodus_cmt_app_ledger_t *ctx,
+/** The slot of `wire_id` in a verdict table sorted by wire_id (the
+ *  admitted partition `acache` and the refused partition `rcache` share
+ *  this shape), or where it would go. */
+static size_t vcache_find(struct nodus_cmt_app_acache *const *v, size_t n,
                           const uint8_t wire_id[64], int *found)
 {
-    size_t lo = 0, hi = ctx->acache_n;
+    size_t lo = 0, hi = n;
 
     *found = 0;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
 
-        if (memcmp(ctx->acache[mid]->wire_id, wire_id, 64) < 0) {
+        if (memcmp(v[mid]->wire_id, wire_id, 64) < 0) {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
-    if (lo < ctx->acache_n &&
-        memcmp(ctx->acache[lo]->wire_id, wire_id, 64) == 0) {
+    if (lo < n && memcmp(v[lo]->wire_id, wire_id, 64) == 0) {
         *found = 1;
     }
     return lo;
+}
+
+static size_t acache_find(const nodus_cmt_app_ledger_t *ctx,
+                          const uint8_t wire_id[64], int *found)
+{
+    return vcache_find(ctx->acache, ctx->acache_n, wire_id, found);
 }
 
 /**
@@ -369,7 +377,10 @@ static int acache_kind_ok(uint8_t kind)
            kind == NODUS_RT_AUTHKIND_DSA87_MSIG_V1;
 }
 
-static void acache_store(nodus_cmt_app_ledger_t *ctx,
+/** Store the cacheable verdicts of `dry` in one verdict table (the
+ *  admitted partition or the refused one; same rules, own bound `max`). */
+static void vcache_store(struct nodus_cmt_app_acache ***v, size_t *n,
+                         size_t *cap, size_t max, uint64_t gen_now,
                          const nodus_v2_env_dry_run_t *dry)
 {
     struct nodus_cmt_app_acache *e;
@@ -382,27 +393,27 @@ static void acache_store(nodus_cmt_app_ledger_t *ctx,
             n_cacheable++;
         }
     }
-    if (n_cacheable == 0 || ctx->acache_n >= ctx->acache_max) {
+    if (n_cacheable == 0 || *n >= max) {
         return;
     }
-    at = acache_find(ctx, dry->wire_id, &found);
+    at = vcache_find(*v, *n, dry->wire_id, &found);
     if (found) {
-        ctx->acache[at]->gen = ctx->acache_gen;
+        (*v)[at]->gen = gen_now;
         return;
     }
-    if (ctx->acache_n == ctx->acache_cap) {
-        size_t want = ctx->acache_cap ? ctx->acache_cap * 2 : 256;
+    if (*n == *cap) {
+        size_t want = *cap ? *cap * 2 : 256;
         struct nodus_cmt_app_acache **grown;
 
-        if (want > ctx->acache_max) {
-            want = ctx->acache_max;
+        if (want > max) {
+            want = max;
         }
-        grown = realloc(ctx->acache, want * sizeof(*grown));
+        grown = realloc(*v, want * sizeof(*grown));
         if (!grown) {
             return;
         }
-        ctx->acache     = grown;
-        ctx->acache_cap = want;
+        *v   = grown;
+        *cap = want;
     }
     e = (struct nodus_cmt_app_acache *)calloc(1, sizeof(*e));
     if (!e) {
@@ -417,7 +428,7 @@ static void acache_store(nodus_cmt_app_ledger_t *ctx,
         return;
     }
     memcpy(e->wire_id, dry->wire_id, 64);
-    e->gen       = ctx->acache_gen;
+    e->gen       = gen_now;
     e->leg_count = dry->leg_count;
     for (l = 0; l < dry->leg_count; l++) {
         if (!acache_kind_ok(dry->auth_kind[l])) {
@@ -427,26 +438,76 @@ static void acache_store(nodus_cmt_app_ledger_t *ctx,
         memcpy(e->digest[l], dry->leg_digest[l], 64);
         e->verdict[l] = dry->verdict[l];
     }
-    memmove(&ctx->acache[at + 1], &ctx->acache[at],
-            (ctx->acache_n - at) * sizeof(*ctx->acache));
-    ctx->acache[at] = e;
-    ctx->acache_n++;
+    memmove(&(*v)[at + 1], &(*v)[at], (*n - at) * sizeof(**v));
+    (*v)[at] = e;
+    (*n)++;
 }
 
-/** Commit: drop every entry not used since the previous commit, then
- *  open the next generation. Order-preserving compaction. */
-static void acache_sweep(nodus_cmt_app_ledger_t *ctx)
+static void acache_store(nodus_cmt_app_ledger_t *ctx,
+                         const nodus_v2_env_dry_run_t *dry)
+{
+    vcache_store(&ctx->acache, &ctx->acache_n, &ctx->acache_cap,
+                 ctx->acache_max, ctx->acache_gen, dry);
+}
+
+/** BUGS.md Z-39 C1 (1): the verdicts of an item whose authorization
+ *  PASSED and a later stage refused, into the refused partition.
+ *  Stored only when the dry run shows the authorization stage completed
+ *  with a real verdict on EVERY cacheable leg: the refusal is not the
+ *  authorization stage's own (`code` is not NODUS_V2_TX_ERR_AUTH), no
+ *  input-absent refusal (it precedes any signature work) and every
+ *  kind-1/3 leg holds a verdict the hook wrote (n_signers >= 1, the
+ *  floor the reuse path itself demands) — a refusal that came BEFORE the
+ *  authorization stage leaves those verdicts zero, so it stores nothing.
+ *  A kind-2 leg is never cached, so an envelope whose only legs are
+ *  kind 2 stores nothing either. */
+static void rcache_store(nodus_cmt_app_ledger_t *ctx,
+                         const nodus_v2_env_dry_run_t *dry)
+{
+    uint16_t l;
+    int      n_cacheable = 0;
+
+    if (dry->input_absent || dry->code == (uint32_t)NODUS_V2_TX_ERR_AUTH) {
+        return;
+    }
+    for (l = 0; l < dry->leg_count; l++) {
+        if (!acache_kind_ok(dry->auth_kind[l])) {
+            continue;
+        }
+        if (dry->verdict[l].n_signers < 1) {
+            return;                      /* authorization did not run   */
+        }
+        n_cacheable++;
+    }
+    if (n_cacheable == 0) {
+        return;
+    }
+    vcache_store(&ctx->rcache, &ctx->rcache_n, &ctx->rcache_cap,
+                 ctx->rcache_max, ctx->acache_gen, dry);
+}
+
+/** Commit: drop every entry not used since the previous commit, from both
+ *  partitions, then open the next generation (one counter for both).
+ *  Order-preserving compaction. */
+static void vcache_sweep(struct nodus_cmt_app_acache **v, size_t *n,
+                         uint64_t gen_now)
 {
     size_t i, kept = 0;
 
-    for (i = 0; i < ctx->acache_n; i++) {
-        if (ctx->acache[i]->gen < ctx->acache_gen) {
-            acache_entry_free(ctx->acache[i]);
+    for (i = 0; i < *n; i++) {
+        if (v[i]->gen < gen_now) {
+            acache_entry_free(v[i]);
         } else {
-            ctx->acache[kept++] = ctx->acache[i];
+            v[kept++] = v[i];
         }
     }
-    ctx->acache_n = kept;
+    *n = kept;
+}
+
+static void acache_sweep(nodus_cmt_app_ledger_t *ctx)
+{
+    vcache_sweep(ctx->acache, &ctx->acache_n, ctx->acache_gen);
+    vcache_sweep(ctx->rcache, &ctx->rcache_n, ctx->acache_gen);
     ctx->acache_gen++;
 }
 
@@ -486,6 +547,17 @@ void nodus_cmt_app_ledger_release(nodus_cmt_app_ledger_t *ctx)
     ctx->acache     = NULL;
     ctx->acache_n   = 0;
     ctx->acache_cap = 0;
+    {
+        size_t i;
+
+        for (i = 0; i < ctx->rcache_n; i++) {
+            acache_entry_free(ctx->rcache[i]);
+        }
+    }
+    free(ctx->rcache);
+    ctx->rcache     = NULL;
+    ctx->rcache_n   = 0;
+    ctx->rcache_cap = 0;
     /* Role-based retention — the must-hold cache. */
     nodus_role_prune_rt_free(&ctx->prune_rt);
 }
@@ -549,6 +621,10 @@ int nodus_cmt_app_ledger_init(nodus_cmt_app_ledger_t *ctx, nodus_witness_t *w,
                         (1u + n_rt * (size_t)DNA_EFFECT_MAX_COUNT);
     }
     ctx->acache_max = 2u * ctx->prep_bound;
+    /* Z-39: node settings, PLACEHOLDER defaults (nodus_witness_cmt_app.h) */
+    ctx->rcache_max        = NODUS_CMT_APP_REFUSED_CACHE_MAX;
+    ctx->gossip_work_cap   = NODUS_CMT_APP_GOSSIP_WORK_CAP_DEFAULT;
+    ctx->gossip_work_used  = 0;
 
     /* ENV_BOUND / CLAIM_BOUND: MaxDataBytes (types/block.go:281-300,
      * ported as cmt_max_data_bytes_no_evidence — evidence is never
@@ -771,6 +847,9 @@ done:
  *    0    OK (the reference's CodeTypeOK)
  *    1    NODUS_CMT_APP_CODE_REJECTED   — every other refusal
  *    100  NODUS_CMT_APP_CODE_GENERATION — this one
+ *    101  NODUS_CMT_APP_CODE_INPUT_ABSENT (Z-49, below)
+ *    102  NODUS_CMT_APP_CODE_MALFORMED     (Z-39, below; COUNTED)
+ *    103  NODUS_CMT_APP_CODE_BAD_SIGNATURE (Z-39, below; COUNTED)
  *  The FinalizeBlock per-item codes are a DIFFERENT space,
  *  nodus_v2_tx_code_t (nodus_witness_v2_apply.h: 0 OK, 1..10 DECODE …
  *  AUTHBIND). 100 is deliberately outside it so a reader holding a bare
@@ -779,10 +858,47 @@ done:
  *  NODUS_V2_TX_ERR_DECODE numerically — pre-HF-4, unchanged here.) A new
  *  CheckTx code takes a value unused by both spaces. */
 #define NODUS_CMT_APP_CODE_GENERATION ((uint32_t)100)
+/** BUGS.md Z-49 (Kurultay 58): the refused envelope's native CORE leg names
+ *  an input that is not in committed state - answered BEFORE any signature
+ *  work. A CheckTx-only class (mempool-only like the code above): the dry
+ *  run carries it in its own field, never as a nodus_v2_tx_code_t member
+ *  (item codes are results-hashed), so no block ever records it. */
+#define NODUS_CMT_APP_CODE_INPUT_ABSENT ((uint32_t)101)
+/** BUGS.md Z-39 (docs/plans/approved/2026-12-09-hf11.md §6.4): the two
+ *  refusal classes an honest relay cannot produce in volume — the ONLY
+ *  codes that count against a 4004 peer's refusal budget
+ *  (`nodus_cmt_app_refusal_counts`). Mempool-only like the codes above:
+ *  never a nodus_v2_tx_code_t member, never in a block or a hash.
+ *   102 MALFORMED      the strict codec (dna_env_decode, the one authority
+ *                      of env_preflight.c:43) refuses an envelope's bytes;
+ *   103 BAD_SIGNATURE  the authorization stage refused a leg of an
+ *                      envelope whose every leg is auth_kind 1 or 3 — a
+ *                      verdict that is a pure function of the bytes (and
+ *                      the engine-derived leg digest). A kind-2 leg's
+ *                      verdict depends on the committee snapshot, so an
+ *                      envelope with one is answered REJECTED, not 103.
+ *                      Also a CLAIM refused because its dsa87 signature
+ *                      failed the verify in claim_admit
+ *                      (nodus_witness_v2_claim_sig_state). */
+#define NODUS_CMT_APP_CODE_MALFORMED     ((uint32_t)102)
+#define NODUS_CMT_APP_CODE_BAD_SIGNATURE ((uint32_t)103)
+_Static_assert(NODUS_CMT_APP_CODE_MALFORMED != NODUS_CMT_APP_CODE_BAD_SIGNATURE &&
+               NODUS_CMT_APP_CODE_MALFORMED > NODUS_CMT_APP_CODE_INPUT_ABSENT &&
+               NODUS_CMT_APP_CODE_BAD_SIGNATURE > NODUS_CMT_APP_CODE_INPUT_ABSENT &&
+               NODUS_CMT_APP_CODE_MALFORMED > (uint32_t)NODUS_V2_TX_ERR_AUTHBIND &&
+               NODUS_CMT_APP_CODE_BAD_SIGNATURE > (uint32_t)NODUS_V2_TX_ERR_AUTHBIND,
+               "the Z-39 CheckTx codes collide with another code");
 _Static_assert(NODUS_CMT_APP_CODE_GENERATION != NODUS_CMT_APP_CODE_REJECTED &&
                NODUS_CMT_APP_CODE_GENERATION >
                    (uint32_t)NODUS_V2_TX_ERR_AUTHBIND,
                "the CheckTx generation code collides with another code");
+_Static_assert(NODUS_CMT_APP_CODE_INPUT_ABSENT !=
+                   NODUS_CMT_APP_CODE_GENERATION &&
+               NODUS_CMT_APP_CODE_INPUT_ABSENT !=
+                   NODUS_CMT_APP_CODE_REJECTED &&
+               NODUS_CMT_APP_CODE_INPUT_ABSENT >
+                   (uint32_t)NODUS_V2_TX_ERR_AUTHBIND,
+               "the CheckTx input-absent code collides with another code");
 /* Nodus EVM: no time-windowed CheckTx EVM budget — the reference has no such
  * clock read (docs/plans/decisions/2026-09-25-consensus-clock-scope-correction.md). */
 
@@ -933,6 +1049,141 @@ static int app_pend_admit(nodus_cmt_app_ledger_t *ctx,
     return CMT_OK;
 }
 
+/* ═══════════════════════════════════════════════════════════════════════
+ * BUGS.md Z-39 — the refusal classes, and the gossip work counter
+ * ═══════════════════════════════════════════════════════════════════════ */
+
+bool nodus_cmt_app_refusal_counts(uint32_t code)
+{
+    /* the whole list: anything else, including a code added later, is NOT
+     * counted until it is named here (plan §6.4 "unlisted = not counted") */
+    return code == NODUS_CMT_APP_CODE_MALFORMED ||
+           code == NODUS_CMT_APP_CODE_BAD_SIGNATURE;
+}
+
+/* The calling thread's gossip scope: true only inside a NON-EXEMPT scope.
+ * Thread-local on purpose — an RPC CheckTx runs on another thread and must
+ * never be counted as gossip, and a flag in the shared context would race
+ * with it. */
+static _Thread_local bool tl_gossip_counted = false;
+
+void nodus_cmt_app_gossip_set_work_cap(nodus_cmt_app_ledger_t *ctx,
+                                       uint64_t cap)
+{
+    if (ctx) {
+        atomic_store_explicit(&ctx->gossip_work_cap, cap, memory_order_relaxed);
+    }
+}
+
+bool nodus_cmt_app_gossip_begin(nodus_cmt_app_ledger_t *ctx, bool non_exempt)
+{
+    uint64_t cap, used;
+
+    tl_gossip_counted = false;
+    if (!ctx) {
+        return true;
+    }
+    if (non_exempt) {
+        cap  = atomic_load_explicit(&ctx->gossip_work_cap, memory_order_relaxed);
+        used = atomic_load_explicit(&ctx->gossip_work_used, memory_order_relaxed);
+        if (cap != 0 && used >= cap) {
+            return false;
+        }
+        tl_gossip_counted = true;
+    }
+    return true;
+}
+
+void nodus_cmt_app_gossip_end(nodus_cmt_app_ledger_t *ctx)
+{
+    (void)ctx;
+    tl_gossip_counted = false;
+}
+
+uint64_t nodus_cmt_app_gossip_work_used(const nodus_cmt_app_ledger_t *ctx)
+{
+    return ctx ? atomic_load_explicit(&ctx->gossip_work_used,
+                                      memory_order_relaxed) : 0;
+}
+
+/** Add `units` to the per-height gossip work counter when the calling
+ *  thread is inside a non-exempt gossip scope; otherwise nothing. */
+static void app_gossip_add_units(nodus_cmt_app_ledger_t *ctx, uint64_t units)
+{
+    if (tl_gossip_counted && units) {
+        (void)atomic_fetch_add_explicit(&ctx->gossip_work_used, units,
+                                        memory_order_relaxed);
+    }
+}
+
+/** Count the authorization-hook runs one dry run made, when the call is
+ *  inside a non-exempt gossip scope. The authorization stage ran when the
+ *  item was admitted, or was refused BY it, or was refused after it (the
+ *  hook left a verdict on leg 0 — the engine zeroes `dry` first and only
+ *  the hook writes a verdict); a refusal before it (input absent, expiry,
+ *  replay, admission, reservation) cost no signature work. The legs run =
+ *  the legs without a reused verdict; on an authorization FAILURE the
+ *  failing leg is not exposed, so this is an upper bound (header). */
+static void app_gossip_count(nodus_cmt_app_ledger_t *ctx, int drc,
+                             const nodus_v2_env_dry_run_t *dry)
+{
+    uint16_t l;
+    uint64_t units = 0;
+    int      reached;
+
+    if (!tl_gossip_counted || drc == -2) {
+        return;
+    }
+    reached = drc == 0 ||
+              (!dry->input_absent &&
+               (dry->code == (uint32_t)NODUS_V2_TX_ERR_AUTH ||
+                (dry->leg_count > 0 && dry->verdict[0].n_signers > 0)));
+    if (!reached) {
+        return;
+    }
+    for (l = 0; l < dry->leg_count; l++) {
+        if (!dry->verdict_reused[l]) {
+            units++;
+        }
+    }
+    app_gossip_add_units(ctx, units);
+}
+
+/** Z-39 counted class 102: the bytes carry the envelope marker (the
+ *  byte-driven class) and the strict codec refuses them. Bytes without the
+ *  marker are the claim lane, which the plan does not list: not counted. */
+static bool app_envelope_malformed(uint8_t cls, const uint8_t *tx,
+                                   size_t tx_len)
+{
+    dna_env_view_t v;
+
+    if (cls != NODUS_W_TX_V2_ENVELOPE) {
+        return false;
+    }
+    memset(&v, 0, sizeof(v));
+    return dna_env_decode(tx, tx_len, &v) != 0;
+}
+
+/** Z-39 counted class 103: a refusal by the authorization stage whose
+ *  verdict is a pure function of the bytes — every leg is auth_kind 1 or 3
+ *  (a kind-2 leg's verdict depends on the committee snapshot, and the
+ *  failing leg is not exposed, so ANY other kind makes the refusal
+ *  uncounted). */
+static bool app_auth_bytes_alone(const nodus_v2_env_dry_run_t *dry)
+{
+    uint16_t l;
+
+    if (dry->leg_count == 0) {
+        return false;
+    }
+    for (l = 0; l < dry->leg_count; l++) {
+        if (!acache_kind_ok(dry->auth_kind[l])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /**
  * CHECKTX-P1 — the ENVELOPE half after the admission lane: the per-item
  * lifetime rule, the dry run (VM-less for an EVM leg, NEW and RECHECK —
@@ -1081,13 +1332,23 @@ static int app_check_envelope(nodus_cmt_app_ledger_t *ctx,
     if (!dry) {
         return CMT_FAULT;
     }
-    if (is_recheck) {
-        int    found = 0;
-        size_t at = acache_find(ctx, id, &found);
+    {
+        /* A RECHECK offers the admitted partition's verdicts of this
+         * wire_id; a FIRST-TIME check (Z-39 C1 (1)) offers the admitted
+         * partition's, then the refused partition's — the same bytes sent
+         * again after a refusal removed them from the mempool's duplicate
+         * cache. Either way the dry run takes a verdict only where the
+         * leg digest it derives matches, and re-runs every
+         * state-dependent stage (the Z-49 pre-check included). */
+        int                          found = 0;
+        size_t                       at = acache_find(ctx, id, &found);
+        struct nodus_cmt_app_acache *e = found ? ctx->acache[at] : NULL;
 
-        if (found) {
-            struct nodus_cmt_app_acache *e = ctx->acache[at];
-
+        if (!e && !is_recheck) {
+            at = vcache_find(ctx->rcache, ctx->rcache_n, id, &found);
+            e  = found ? ctx->rcache[at] : NULL;
+        }
+        if (e) {
             e->gen = ctx->acache_gen;        /* used in this window     */
             memset(&reuse, 0, sizeof(reuse));
             reuse.leg_count = e->leg_count;
@@ -1122,9 +1383,27 @@ static int app_check_envelope(nodus_cmt_app_ledger_t *ctx,
                       "on this node: %s", reason);
         goto done;                       /* never a verdict about the tx */
     }
+    app_gossip_count(ctx, drc, dry);     /* Z-39 C1 (2): the work done   */
     if (drc != 0) {
         QGP_LOG_DEBUG(LOG_TAG, "check_tx refused by the dry run (item code "
                       "%u): %s", (unsigned)dry->code, reason);
+        if (dry->input_absent) {
+            /* Z-49: its own CheckTx code; set here, kept by the caller
+             * (nodus_cmt_app_check_tx writes REJECTED only over 0).
+             * Never entered into the verified-auth cache: that store
+             * below runs only for an ADMITTED entry. */
+            res->code = NODUS_CMT_APP_CODE_INPUT_ABSENT;
+        } else if (dry->code == (uint32_t)NODUS_V2_TX_ERR_AUTH &&
+                   app_auth_bytes_alone(dry)) {
+            /* Z-39: the authorization stage refused, every leg kind 1 or
+             * 3 — the one signature refusal the bytes alone decide */
+            res->code = NODUS_CMT_APP_CODE_BAD_SIGNATURE;
+        } else {
+            /* Z-39 C1 (1): authorization passed and a LATER stage
+             * refused — keep the verdicts (own partition); a refusal
+             * that precedes or is the authorization stage stores none */
+            rcache_store(ctx, dry);
+        }
         app_refuse_log(res, "dry run item code %u: %s",
                        (unsigned)dry->code, reason);
         *refused = true;
@@ -1146,6 +1425,10 @@ static int app_check_envelope(nodus_cmt_app_ledger_t *ctx,
     rc = app_pend_admit(ctx, id, keys, nkeys, refused, res);
     if (rc == CMT_OK && !*refused) {
         acache_store(ctx, dry);          /* NEW, or a RECHECK miss      */
+    } else if (rc == CMT_OK) {
+        /* Z-39 C1 (1): the dry run passed and the pending conflict set
+         * refused it — a later stage than authorization */
+        rcache_store(ctx, dry);
     }
 
 done:
@@ -1197,6 +1480,7 @@ int nodus_cmt_app_check_tx(void *vctx, const cmt_mem_request_check_tx_t *req,
     uint8_t  cls = 0;
     char     reason[256];
     bool     refused = false;
+    bool     claim_sig_failed = false;
     int      rc;
 
     if (!ctx || !ctx->w || !req || !res) {
@@ -1219,12 +1503,21 @@ int nodus_cmt_app_check_tx(void *vctx, const cmt_mem_request_check_tx_t *req,
                                                  * class of :273/:669     */
     }
     if (rc != CMT_OK) {
-        res->code = NODUS_CMT_APP_CODE_REJECTED;
+        /* Z-39: bytes the strict codec itself refuses are the counted
+         * MALFORMED class; any other preflight failure (expiry, ruleset
+         * context) or SYSTEM not active stays the uncounted REJECTED */
+        res->code = app_envelope_malformed(cls, req->tx, req->tx_len)
+                        ? NODUS_CMT_APP_CODE_MALFORMED
+                        : NODUS_CMT_APP_CODE_REJECTED;
         app_refuse_log(res, "%s", "no entry identity: the envelope fails "
                        "preflight, or SYSTEM is not active");
         return CMT_OK;
     }
     reason[0] = '\0';
+    /* Z-39: a claim's dsa87 signature is verified INSIDE this admission
+     * call (claim_admit step 7); the probe says whether it ran and what it
+     * answered (nodus_witness_v2_claims.h). */
+    nodus_witness_v2_claim_sig_state_reset();
     /* D-23 rev 5 (9): the ledger's admission check, in ADMISSION mode
      * (nodus_witness_verify.h:50). On a successor chain the function
      * diverts to the V2 lane (nodus_witness_verify.c:808-813) and the
@@ -1234,6 +1527,14 @@ int nodus_cmt_app_check_tx(void *vctx, const cmt_mem_request_check_tx_t *req,
                                           NULL, 0, NULL, NULL, 0,
                                           NODUS_WITNESS_VERIFY_ADMISSION,
                                           reason, sizeof(reason));
+    if (cls == NODUS_W_TX_V2_CLAIM) {
+        int sig = nodus_witness_v2_claim_sig_state();
+
+        if (sig != NODUS_V2_CLAIM_SIG_NONE) {
+            app_gossip_add_units(ctx, 1);     /* one verification, either way */
+        }
+        claim_sig_failed = sig == NODUS_V2_CLAIM_SIG_FAILED;
+    }
     if (rc != 0) {
         /* −1 invalid and −2 double-spend are both deterministic verdicts
          * about the bytes; neither is this node failing. */
@@ -1243,6 +1544,12 @@ int nodus_cmt_app_check_tx(void *vctx, const cmt_mem_request_check_tx_t *req,
                                                  req->tx_len))
                         ? NODUS_CMT_APP_CODE_GENERATION
                         : NODUS_CMT_APP_CODE_REJECTED;
+        if (claim_sig_failed) {
+            /* Z-39: a claim refused BECAUSE its signature failed the
+             * dsa87 verify — the counted class (every other claim refusal
+             * stays REJECTED) */
+            res->code = NODUS_CMT_APP_CODE_BAD_SIGNATURE;
+        }
         app_refuse_log(res, "%s%s", res->code ==
                                       NODUS_CMT_APP_CODE_GENERATION
                                   ? "generation not in force: " : "",
@@ -1287,7 +1594,10 @@ int nodus_cmt_app_check_tx(void *vctx, const cmt_mem_request_check_tx_t *req,
         return CMT_FAULT;                /* node-local: never a verdict  */
     }
     if (refused) {
-        res->code = NODUS_CMT_APP_CODE_REJECTED;
+        if (res->code == 0) {            /* a refusal site that chose its
+                                          * own class (Z-49) keeps it    */
+            res->code = NODUS_CMT_APP_CODE_REJECTED;
+        }
         if (res->log[0] == '\0') {       /* every refusal site above
                                           * writes one; fail closed on
                                           * text, never on the verdict  */
@@ -3313,6 +3623,10 @@ int nodus_cmt_app_commit(void *vctx, nodus_abci_response_commit_t *resp)
      * `mem_recheck_txs`). The auth cache advances one generation. */
     pend_clear(ctx);
     acache_sweep(ctx);
+    /* Z-39 C1 (2): the per-height gossip work counter reopens with the
+     * committed height */
+    atomic_store_explicit(&ctx->gossip_work_used, (uint64_t)0,
+                          memory_order_relaxed);
     /* TEMPORARY boundary leg-root log line (operator decision 2026-11-06,
      * docs/plans/decisions/2026-11-06-hf9-boundary-leg-root-log.md; its
      * REMOVAL IS THE OPERATOR'S WORD). A log line only: the return value,

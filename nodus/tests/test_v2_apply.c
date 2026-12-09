@@ -59,6 +59,12 @@
  *      AND count > 255 at H), zero code-9 items in a seam-accepted block,
  *      rule 5 at the dry run / seam / item loop, the recheck-across-a-
  *      price-change pin, twin-chain root + results identity.
+ *   9. Z-49 (test_z49_precheck): the CheckTx pre-signature input-
+ *      existence check on the NATIVE CORE runtime - zero signature
+ *      verifications for a missing input, ERR_AUTH unchanged for an
+ *      existing one, a read fault is -2, verdict reuse does not skip it,
+ *      the bind-fault of the adapter read, and the twin-chain
+ *      differential (the block lane never runs the check).
  *
  * @file test_v2_apply.c
  */
@@ -913,6 +919,353 @@ static int test_hf3_engine(void) {
     }
     free(b2); free(b3); free(v2); free(v3); free(r2); free(r3);
     free(emax); free(eover); free(dr);
+    return 0;
+}
+
+/* ══ 9. BUGS.md Z-49: the pre-signature input-existence check ══════════
+ *
+ * What it proves (Kurultay 58, docs/plans/decisions/2026-12-08-kurultay-
+ * 58-z49-precheck-summary.md): nodus_witness_v2_env_dry_run_ex (CheckTx)
+ * refuses an item whose native CORE leg names an input that is not in
+ * committed state BEFORE any signature work, with the dry run's own
+ * `input_absent` field and no nodus_v2_tx_code_t member (`code` stays OK);
+ * a read fault is -2, never "absent"; the block lane never runs the check
+ * (the differential: the same block, with and without a prior CheckTx of
+ * its items, gives the same item codes and global root).
+ *
+ * THE RUNTIME HERE: the builtin table copied VERBATIM (native CORE
+ * read_plan / exec / adapter, which is what the check's guard keys on)
+ * with ONLY the auth hook replaced by a counting stand-in (labelled
+ * fixture, not a signature check): auth_data byte 0xAA = "valid
+ * signature", 0xBB = "bad signature". Every "signature verification
+ * count" below is that hook's call counter. The real hook's verdicts are
+ * test_v2_native.c's subject.
+ *
+ * HOW IT CAN FALSELY PASS: (a) a zero auth count in the missing-input
+ * cases would also hold if the stand-in were never reachable - the
+ * positive control (an existing input reaches the hook, count 1) rules
+ * that out; (b) the differential's twin equality is trivially true on its
+ * own because the block lane never runs the check - the concrete item
+ * codes (ERR_EXEC for a valid signature, ERR_AUTH for a bad one) are what
+ * pin the block lane's behaviour; (c) the bind-fault case sets a
+ * connection limit (SQLITE_LIMIT_LENGTH 63) so a 64-byte blob bind fails
+ * with SQLITE_TOOBIG; it is restored before the case returns.
+ *
+ * Leaves behind: its own mkdtemp directories (removed by fx_close).
+ * Compile flags: none beyond the target's own. */
+#define Z49_AUTH_GOOD 0xAAu
+#define Z49_AUTH_BAD  0xBBu
+
+static int              g_z49_auth_calls = 0;
+static nodus_domain_runtime_t g_z49_table[2];
+
+static int z49_auth(const nodus_domain_runtime_t *rt,
+                    const dna_env_view_t *env, uint16_t leg,
+                    const nodus_rt_exec_ctx_t *ctx,
+                    nodus_rt_auth_verdict_t *out) {
+    (void)rt; (void)ctx;
+    g_z49_auth_calls++;
+    memset(out, 0, sizeof(*out));
+    if (leg >= env->leg_count || env->leg[leg].auth_len == 0) return -1;
+    const uint8_t *a = env->buf + env->auth_off[leg];
+    if (a[0] == Z49_AUTH_BAD) return -1;        /* "bad signature"       */
+    if (qgp_sha3_512(a, env->leg[leg].auth_len, out->signer_fp[0]) != 0)
+        return -2;
+    out->n_signers = 1;
+    return 0;
+}
+
+/** The builtin table, verbatim, with only `auth` replaced. */
+static int z49_table_init(nodus_witness_t *w) {
+    size_t n = 0;
+    const nodus_domain_runtime_t *b = nodus_runtime_builtin_table(&n);
+    if (!b || n != 2) return -1;
+    memcpy(g_z49_table, b, sizeof(g_z49_table));
+    g_z49_table[0].auth = z49_auth;
+    g_z49_table[1].auth = z49_auth;
+    w->v2_runtime_table   = g_z49_table;
+    w->v2_runtime_table_n = 2;
+    return 0;
+}
+
+static int z49_fx_open(fixture_t *fx) {
+    if (fx_open(fx) != 0) return -1;
+    if (z49_table_init(fx->w) != 0) return -1;
+    return v2x_seed_genesis(fx->w, fx->chain_id16, 0, NULL, 0, NULL);
+}
+
+/** One native CORE leg: the call is `call` (`call_len` bytes) under
+ *  `runtime_op`, auth = one byte (`auth_byte`). Expiry 0, fee 0. */
+static int z49_env_op(v2x_env_t *e, uint32_t runtime_op,
+                      const uint8_t *call, uint32_t call_len,
+                      uint8_t auth_byte) {
+    dna_env_leg_in_t in;
+    dna_env_in_t     env;
+    memset(&in, 0, sizeof(in));
+    in.hdr.domain_id            = DNA_DOMAIN_CORE;
+    in.hdr.runtime_op           = runtime_op;
+    in.hdr.ruleset_version      = v2x_ruleset_version_for(DNA_DOMAIN_CORE);
+    in.hdr.access_mode          = DNA_ENV_ACCESS_INVOKE;
+    in.hdr.auth_kind            = 1;
+    in.hdr.call_len             = call_len;
+    in.hdr.auth_len             = 1;
+    in.hdr.res_max_effects      = 40;
+    in.hdr.res_max_effect_bytes = 16384;
+    in.call_data                = call;
+    in.auth_data                = &auth_byte;
+    memset(&env, 0, sizeof(env));
+    env.res_max_total_units = 200000;
+    env.leg_count           = 1;
+    env.legs                = &in;
+    return dna_env_encode(&env, e->bytes, sizeof(e->bytes), &e->len);
+}
+
+/* The native SPEND call v1: one input (63 zero bytes then `in_tag`) and
+ * one output (128 lowercase-hex owner, amount 1000, native token, seed
+ * byte `in_tag`) = 1 + 64 + 1 + 232 bytes. */
+#define Z49_SPEND_LEN 298u
+static void z49_spend_call(uint8_t call[Z49_SPEND_LEN], uint8_t in_tag) {
+    memset(call, 0, Z49_SPEND_LEN);
+    call[0] = 1;
+    call[64] = in_tag;                        /* input: 63 zeros ‖ tag   */
+    call[65] = 1;
+    memset(call + 66, 'a', 128);              /* owner fingerprint       */
+    v2x_put64(call + 66 + 128, 1000);         /* amount (>= 1)           */
+    memset(call + 66 + 200, in_tag, 32);      /* seed                    */
+}
+
+static int z49_spend_env(v2x_env_t *e, uint8_t in_tag, uint8_t auth_byte) {
+    uint8_t call[Z49_SPEND_LEN];
+    z49_spend_call(call, in_tag);
+    return z49_env_op(e, DNA_CORERULE_SPEND, call, Z49_SPEND_LEN,
+                      auth_byte);
+}
+
+/** A committed CORE row a native read accepts (rtn_core_row_record: a
+ *  128-character owner, 64-byte token and tx hash). AMOUNT 0: a planted
+ *  nonzero row would break the CORE conservation gate of a later block
+ *  (v2_exec_fixture.h v2x_utxo_row says the same). `owner` NULL = the
+ *  malformed 'fp' owner a native read refuses (a fault). */
+static int z49_row(nodus_witness_t *w, uint8_t tag, int malformed) {
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "INSERT INTO utxo_set (nullifier, owner, amount, token_id, "
+             "tx_hash, output_index, block_height, created_at, "
+             "unlock_block, domain_id) VALUES "
+             "(CAST(zeroblob(63) || x'%02x' AS BLOB), %s, 0, zeroblob(64), "
+             "zeroblob(64), 0, 1, 0, 0, %u)",
+             (unsigned)tag, malformed ? "'fp'" : "hex(zeroblob(64))",
+             (unsigned)DNA_DOMAIN_CORE);
+    return run_sql(w->db, sql);
+}
+
+static void z49_nul(uint8_t nul[64], uint8_t tag) {
+    memset(nul, 0, 64);
+    nul[63] = tag;
+}
+
+/* One dry run (the CheckTx stage order, no reuse unless given). */
+static int z49_dry(nodus_witness_t *w, const v2x_env_t *e,
+                   const nodus_v2_auth_reuse_t *reuse,
+                   nodus_v2_env_dry_run_t *dr) {
+    char why[256];
+    memset(dr, 0, sizeof(*dr));
+    g_z49_auth_calls = 0;
+    return nodus_witness_v2_env_dry_run(w, e->bytes, e->len, reuse, dr, why,
+                                        sizeof(why));
+}
+
+static int test_z49_precheck(void) {
+    fixture_t fx;
+    v2x_env_t *e = calloc(8, sizeof(*e));
+    nodus_v2_env_dry_run_t *dr = calloc(1, sizeof(*dr));
+    nodus_rt_read_res_t *res = calloc(1, sizeof(*res));
+    nodus_rt_read_req_t req;
+    uint8_t nul[64];
+    CHECK(e && dr && res, "z49 alloc");
+    CHECK(z49_fx_open(&fx) == 0, "z49 chain (native CORE, counted auth)");
+    OK();
+
+    /* committed rows: 0x21 / 0x22 well-formed, 0x31 malformed; 0x11, 0x12,
+     * 0x41, 0x42 are never planted */
+    CHECK(z49_row(fx.w, 0x21, 0) == 0 && z49_row(fx.w, 0x22, 0) == 0 &&
+          z49_row(fx.w, 0x31, 1) == 0, "z49 rows");
+    /* PREMISE: the native adapter itself answers present for a planted
+     * row and absent for a never-planted one - so "existing" and
+     * "missing" below are the adapter's own words, not the fixture's */
+    z49_nul(nul, 0x21);
+    nodus_rt_core_utxo_read_req(&req, nul);
+    CHECK(nodus_witness_v2_read_one((struct nodus_witness *)fx.w,
+                                    &g_z49_table[1], &req, res)
+              == NODUS_ADAPTER_OK && res->present == 1,
+          "PREMISE: the planted row reads present through the adapter");
+    z49_nul(nul, 0x11);
+    nodus_rt_core_utxo_read_req(&req, nul);
+    CHECK(nodus_witness_v2_read_one((struct nodus_witness *)fx.w,
+                                    &g_z49_table[1], &req, res)
+              == NODUS_ADAPTER_OK && res->present == 0,
+          "PREMISE: a never-planted key reads absent through the adapter");
+    OK();
+
+    CHECK(z49_spend_env(&e[0], 0x11, Z49_AUTH_GOOD) == 0 &&   /* missing, good  */
+          z49_spend_env(&e[1], 0x12, Z49_AUTH_BAD) == 0 &&    /* missing, bad   */
+          z49_spend_env(&e[2], 0x21, Z49_AUTH_GOOD) == 0 &&   /* existing, good */
+          z49_spend_env(&e[3], 0x22, Z49_AUTH_BAD) == 0 &&    /* existing, bad  */
+          z49_spend_env(&e[4], 0x31, Z49_AUTH_GOOD) == 0,     /* malformed row  */
+          "z49 envelopes");
+
+    /* missing input + valid signature: the new refusal, ZERO verifications */
+    CHECK(z49_dry(fx.w, &e[0], NULL, dr) == -1 && dr->input_absent == 1 &&
+          dr->code == NODUS_V2_TX_OK && g_z49_auth_calls == 0,
+          "z49: a missing input is refused before ANY signature work");
+    nodus_witness_v2_env_dry_run_free(dr);
+    /* missing input + bad signature: the SAME refusal (order differs from
+     * the block lane, which answers ERR_AUTH - checked below) */
+    CHECK(z49_dry(fx.w, &e[1], NULL, dr) == -1 && dr->input_absent == 1 &&
+          dr->code == NODUS_V2_TX_OK && g_z49_auth_calls == 0,
+          "z49: missing input + bad signature is the same refusal");
+    nodus_witness_v2_env_dry_run_free(dr);
+    OK();
+
+    /* existing input + bad signature: ERR_AUTH exactly as before, the
+     * hook ran once (the control that the counter is wired) */
+    CHECK(z49_dry(fx.w, &e[3], NULL, dr) == -1 && dr->input_absent == 0 &&
+          dr->code == NODUS_V2_TX_ERR_AUTH && g_z49_auth_calls == 1,
+          "z49: existing input + bad signature stays ERR_AUTH");
+    nodus_witness_v2_env_dry_run_free(dr);
+    /* existing input + valid signature: the hook ran once and the item
+     * went on to execution (never the new refusal). Its outcome (a
+     * 0-amount input cannot fund the output) is the exec stage's own. */
+    {
+        int rc = z49_dry(fx.w, &e[2], NULL, dr);
+        CHECK(rc != -2 && dr->input_absent == 0 && g_z49_auth_calls == 1,
+              "z49: an existing input reaches the signature stage and "
+              "is not the new refusal");
+        /* keep this dry run's verdict for the reuse case below */
+        nodus_rt_auth_verdict_t vsave = dr->verdict[0];
+        nodus_witness_v2_env_dry_run_free(dr);
+
+        /* the verdict-reuse path must not skip the check: offer a reuse
+         * entry whose digest is the MISSING item's own */
+        CHECK(z49_dry(fx.w, &e[0], NULL, dr) == -1, "z49 digest probe");
+        uint8_t present[1] = { 1 };
+        uint8_t digest[1][64];
+        nodus_rt_auth_verdict_t verdict[1];
+        memcpy(digest[0], dr->leg_digest[0], 64);
+        verdict[0] = vsave;
+        nodus_witness_v2_env_dry_run_free(dr);
+        nodus_v2_auth_reuse_t reuse;
+        reuse.leg_count = 1;
+        reuse.present   = present;
+        reuse.digest    = (const uint8_t (*)[64])digest;
+        reuse.verdict   = verdict;
+        CHECK(z49_dry(fx.w, &e[0], &reuse, dr) == -1 &&
+              dr->input_absent == 1 && g_z49_auth_calls == 0,
+              "z49: verdict reuse does not skip the input check");
+        nodus_witness_v2_env_dry_run_free(dr);
+    }
+    OK();
+
+    /* a malformed committed row under the input's own key: a node FAULT
+     * (-2), never "missing", and no signature work */
+    CHECK(z49_dry(fx.w, &e[4], NULL, dr) == -2 && dr->input_absent == 0 &&
+          g_z49_auth_calls == 0,
+          "z49: an unreadable input row is a fault, not an absent input");
+    nodus_witness_v2_env_dry_run_free(dr);
+    OK();
+
+    /* ops / calls the check does nothing for: a CORE op that carries no
+     * inputs, and a SPEND call that does not parse - both go on to the
+     * signature stage exactly as before */
+    {
+        uint8_t junk[1] = { 0 };
+        CHECK(z49_env_op(&e[5], DNA_CORERULE_SHIELDED_C3_REJECT, junk,
+                         sizeof(junk), Z49_AUTH_GOOD) == 0 &&
+              z49_env_op(&e[6], DNA_CORERULE_SPEND, junk, sizeof(junk),
+                         Z49_AUTH_GOOD) == 0, "z49 no-op envelopes");
+        CHECK(z49_dry(fx.w, &e[5], NULL, dr) != -2 &&
+              dr->input_absent == 0 && g_z49_auth_calls == 1,
+              "z49: an op without UTXO inputs is untouched");
+        nodus_witness_v2_env_dry_run_free(dr);
+        CHECK(z49_dry(fx.w, &e[6], NULL, dr) != -2 &&
+              dr->input_absent == 0 && g_z49_auth_calls == 1,
+              "z49: an unparsable call is left to today's stages");
+        nodus_witness_v2_env_dry_run_free(dr);
+    }
+    OK();
+
+    /* the adapter-level bind fault (rtn_core_utxo_fetch): with the
+     * connection limited to 63-byte values the 64-byte nullifier bind
+     * fails (SQLITE_TOOBIG). The unfixed fetch ignored that and stepped
+     * an unbound statement - "no row" - so a bind fault read as ABSENT;
+     * the fix makes it a storage fault. Control: unlimited, the same key
+     * reads absent. */
+    z49_nul(nul, 0x51);
+    nodus_rt_core_utxo_read_req(&req, nul);
+    CHECK(nodus_witness_v2_read_one((struct nodus_witness *)fx.w,
+                                    &g_z49_table[1], &req, res)
+              == NODUS_ADAPTER_OK && res->present == 0,
+          "z49 control: an unplanted key reads absent");
+    {
+        int old = sqlite3_limit(fx.w->db, SQLITE_LIMIT_LENGTH, -1);
+        (void)sqlite3_limit(fx.w->db, SQLITE_LIMIT_LENGTH, 63);
+        nodus_adapter_status_t st = nodus_witness_v2_read_one(
+            (struct nodus_witness *)fx.w, &g_z49_table[1], &req, res);
+        (void)sqlite3_limit(fx.w->db, SQLITE_LIMIT_LENGTH, old);
+        CHECK(st == NODUS_ADAPTER_ERR_STORAGE_FAULT,
+              "z49: a failed bind is a storage fault, not an absent row");
+    }
+    OK();
+    free(e); free(dr); free(res);
+    fx_close(&fx);
+
+    /* ── differential: the block lane never runs the check ───────────
+     * Chain A first CheckTx-es both items (each refused, input absent),
+     * chain B never does; then the SAME block goes through both. */
+    {
+        fixture_t fa, fb;
+        v2x_env_t *b = calloc(2, sizeof(*b));
+        nodus_v2_env_dry_run_t *d2 = calloc(1, sizeof(*d2));
+        nodus_v2_block_t ba, bb;
+        uint8_t ra[64], rb[64];
+        CHECK(b && d2, "z49 diff alloc");
+        CHECK(z49_fx_open(&fa) == 0 && z49_fx_open(&fb) == 0,
+              "z49 twin chains");
+        CHECK(z49_spend_env(&b[0], 0x41, Z49_AUTH_GOOD) == 0 &&
+              z49_spend_env(&b[1], 0x42, Z49_AUTH_BAD) == 0, "diff items");
+        CHECK(z49_dry(fa.w, &b[0], NULL, d2) == -1 &&
+              d2->input_absent == 1, "A: CheckTx refuses item 0");
+        nodus_witness_v2_env_dry_run_free(d2);
+        CHECK(z49_dry(fa.w, &b[1], NULL, d2) == -1 &&
+              d2->input_absent == 1, "A: CheckTx refuses item 1");
+        nodus_witness_v2_env_dry_run_free(d2);
+        nodus_v2_envelope_t vs[2] = { { b[0].bytes, b[0].len },
+                                      { b[1].bytes, b[1].len } };
+        mk_block(&ba, 1, vs, 2);
+        mk_block(&bb, 1, vs, 2);
+        /* the results array is ONE process-global buffer (v2x_res): copy
+         * each block's codes out before the next apply overwrites them */
+        hf3_res_t resa[2], resb[2];
+        CHECK(v2x_cmt_apply(fa.w, &ba) == 0, "z49: chain A commits");
+        hf3_res_copy(&ba, resa);
+        CHECK(v2x_cmt_apply(fb.w, &bb) == 0, "z49: chain B commits");
+        hf3_res_copy(&bb, resb);
+        CHECK(resa[0].code == NODUS_V2_TX_ERR_EXEC &&
+              resa[1].code == NODUS_V2_TX_ERR_AUTH,
+              "z49: the block lane records ERR_EXEC for a missing input "
+              "under a valid signature and ERR_AUTH under a bad one (the "
+              "pre-check changes neither)");
+        CHECK(resa[0].code == resb[0].code && resa[1].code == resb[1].code,
+              "z49: identical item codes with and without the CheckTx");
+        CHECK(nodus_witness_global_root_v2(fa.w, ra, NULL, NULL, NULL) == 0 &&
+              nodus_witness_global_root_v2(fb.w, rb, NULL, NULL, NULL) == 0 &&
+              memcmp(ra, rb, 64) == 0,
+              "z49: identical state_root with and without the CheckTx");
+        free(b); free(d2);
+        fx_close(&fa);
+        fx_close(&fb);
+    }
+    OK();
     return 0;
 }
 
@@ -2239,6 +2592,9 @@ int main(void) {
 
     /* ── 8. HF-3 at the activation boundary ─────────────────────────── */
     CHECK(test_hf3_engine() == 0, "HF-3 engine section"); OK();
+
+    /* ── 9. Z-49: the pre-signature input-existence check ────────────── */
+    CHECK(test_z49_precheck() == 0, "Z-49 pre-check section"); OK();
 
     printf("test_v2_apply: ALL %d checks passed\n", g_checks);
     return 0;

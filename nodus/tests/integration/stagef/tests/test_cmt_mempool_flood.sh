@@ -42,9 +42,53 @@
 #   three claims (their `utxo_set` rows, keyed by `tx_hash` — the same
 #   fix `test_v2_claim.sh` makes) landing at the SAME `block_height`.
 #
+#   (C) BUGS.md Z-39 (docs/plans/approved/2026-12-09-hf11.md §6.5) — a
+#   4004 FLOODING PEER does not stop honest gossip, is disconnected at its
+#   refusal budget, and the victim keeps signing. A fresh-key 4004 peer
+#   (stagef_p2p_flood, mode garbage: counted-class MALFORMED items, code
+#   102) floods the VICTIM node (STAGEF_P2P_FLOOD_VICTIM, default 2) in the
+#   BACKGROUND for the whole of parts A and B, so those two parts are
+#   exactly "honest gossip still propagates under a 4004 flood". Then:
+#     C1 the victim's log shows the flooder stopped for its budget
+#        ("over its refusal budget (… height H, identity offences K)"):
+#        at least one stop, and EVERY stop at K >= STAGEF_P2P_FLOOD_BUDGET
+#        + 1 — never earlier;
+#     C2 the same identity RECONNECTED inside a height and was disconnected
+#        again: two stops with the same H, the later one at a larger K (the
+#        allowance is the identity's, not the connection's). An idle chain
+#        commits every ~60 s, so a redial of a few seconds lands in the same
+#        height in the common case — but the redial timing is the switch's,
+#        so ABSENCE of a same-height pair is reported, and is a FAIL only
+#        with STAGEF_P2P_FLOOD_REQUIRE_RECONNECT=1 (the unit case
+#        z39_reconnect in test_cmt_memr pins the property without timing);
+#     C3 the victim signed EVERY height committed during the run: its
+#        v2_attendance.signed_count rose by exactly the number of committed
+#        heights (unless an epoch boundary reset the counter inside the
+#        window — then reported, not asserted); the run must span at least
+#        two new heights or it proves nothing and FAILS;
+#     C4 7/7 state_root agreement at the end (stagef_cmt_diff_at_floor).
+#   A second, short run in mode spend-absent (the NEGATIVE CONTROL: input
+#   absent, code 101, NOT a counted class) must end WITHOUT the victim
+#   disconnecting the peer (the tool's own exit code 0).
+#   NOT DRIVEN HERE: the tool's spend-unbalanced mode (a correctly signed
+#   SPEND refused at execution — the work-cap unit) needs a REAL coin owned
+#   by the flooding identity: fund one with the harness's funded-user
+#   helper (stagef_mk_funded_user), point STAGEF_P2P_FLOOD_IDENTITY at that
+#   user's identity dir and run the tool by hand with --mode
+#   spend-unbalanced --coin-nul … --coin-amount …; the verifications per
+#   height are then read from the victim's log and the cap checked against
+#   its nodus.json "gossip_work_cap".
+#
 # WHAT IT REQUIRES
-#   Compile flags: NONE. A default nodus/build binary.
-#   Environment: none of its own.
+#   Compile flags: NONE. A default nodus/build binary, plus the SAME-tree
+#   `stagef_p2p_flood` (cd nodus/build && make stagef_p2p_flood).
+#   Environment (all optional): STAGEF_P2P_FLOOD_BIN (default
+#   nodus/build/stagef_p2p_flood), STAGEF_P2P_FLOOD_VICTIM (default 2, any
+#   node 1..STAGEF_COMMITTEE_SIZE), STAGEF_P2P_FLOOD_SECONDS (default 150: the flood runs at least this
+#   long, parts A/B included), STAGEF_P2P_FLOOD_BUDGET (the victim's
+#   nodus.json "gossip_refusal_budget", default 16 = the placeholder; set it
+#   if the cluster's nodus.json changes it), STAGEF_P2P_FLOOD_REQUIRE_
+#   RECONNECT (default 0, see C2).
 #   ⚠ A cluster from **stagef_up_v2.sh**. On a legacy cluster it exits 99.
 #   Needs FOUR still-unclaimed node leaves (one for part A, three for
 #   part B) — genesis_protocol_v2.sh's explicit order runs this AFTER
@@ -53,6 +97,10 @@
 #   scenario in this sweep claims.
 #
 # WHAT IT LEAVES BEHIND
+#   Part C: $BASE_DIR/cmtflood_p2p_data (the flood tool's address book and
+#   sequence file), $BASE_DIR/cmtflood_p2p*.out (the tool's reports) and
+#   the victim's log lines; nothing on chain (garbage and fabricated-input
+#   items are refused, never admitted).
 #   Node 4's, node 5's, node 6's and node 7's genesis leaves are claimed.
 #   The PUMP identity's batch is UNTOUCHED — this scenario deliberately
 #   does not reach for it, so test_v2_epoch_boundary.sh (which runs
@@ -102,6 +150,21 @@
 #     answer applies to every submission here.
 #   - **rc=99 means the cluster was not Comet.** Coverage that did not
 #     happen, never a pass.
+#   - **PART C FALSE-PASS MODES.** (1) The flooder never reached the
+#     victim's mem_receive: the tool exits 2 (NOT CONNECTED) and this
+#     scenario FAILS — it never reads that as "nothing was refused". (2)
+#     The identity is exempt or the victim runs a build without the budget:
+#     no stop line appears, the tool exits 3 and this scenario FAILS. (3)
+#     The victim's log is read by grep: a build that renamed the line
+#     reads as "no stop" and FAILS, never passes. (4) The negative control
+#     passes VACUOUSLY if the envelope is refused earlier than input-absent
+#     (a generation the tool's compiled table does not share with the
+#     chain is refused at preflight — also uncounted); it proves "no
+#     disconnect", not "refused as 101". (5) C3's equality assumes every
+#     committed height in the window carries the victim's signature in
+#     v2_attendance; a victim that was not a signer of the epoch (no row)
+#     reads 0 and FAILS C3 rather than passing. (6) Honest gossip under the
+#     flood is parts A and B themselves; they prove delivery, not latency.
 #
 # ════════════════════════════════════════════════════════════════════
 set -euo pipefail
@@ -140,6 +203,37 @@ claim_nullifier() {
     [ "${#n}" = 128 ] || die "could not read a 64-byte nullifier from the dry-run for $keydir"
     printf '%s\n' "$n"
 }
+
+# ── Part C setup: a 4004 flooding peer, running through parts A and B ──
+P2P_BIN="${STAGEF_P2P_FLOOD_BIN:-$STAGEF_REPO_ROOT/nodus/build/stagef_p2p_flood}"
+FVICTIM="${STAGEF_P2P_FLOOD_VICTIM:-2}"
+FSECS="${STAGEF_P2P_FLOOD_SECONDS:-150}"
+FBUDGET="${STAGEF_P2P_FLOOD_BUDGET:-16}"
+FREQ="${STAGEF_P2P_FLOOD_REQUIRE_RECONNECT:-0}"
+case "$FVICTIM$FSECS$FBUDGET" in ''|*[!0-9]*) die "STAGEF_P2P_FLOOD_VICTIM/SECONDS/BUDGET must be integers" ;; esac
+[ "$FVICTIM" -ge 1 ] && [ "$FVICTIM" -le "$STAGEF_COMMITTEE_SIZE" ] \
+    || die "STAGEF_P2P_FLOOD_VICTIM must be 1..$STAGEF_COMMITTEE_SIZE"
+[ -x "$P2P_BIN" ] || die "$P2P_BIN is not built (cd nodus/build && make stagef_p2p_flood)"
+[ -s "$BASE_DIR/v2_chain_id" ] || die "bring-up recorded no chain id ($BASE_DIR/v2_chain_id)"
+chain_hex=$(tr -d '\n' < "$BASE_DIR/v2_chain_id" | tr 'A-F' 'a-f')
+[[ "$chain_hex" =~ ^[0-9a-f]{64}$ ]] || die "$BASE_DIR/v2_chain_id is not 64 hex characters"
+victim_id=$(stagef_p2p_id "$(stagef_node_dir "$FVICTIM")/identity") || die "no p2p id for node$FVICTIM"
+victim_log=$(stagef_node_log "$FVICTIM")
+[ -f "$victim_log" ] || die "node$FVICTIM's log $victim_log does not exist"
+voter=$(stagef_voter_id "$(stagef_node_dir "$FVICTIM")/identity/nodus.pk")
+[ "${#voter}" = 64 ] || die "could not derive node$FVICTIM's voter id"
+att_sql="SELECT COALESCE((SELECT signed_count FROM v2_attendance WHERE voter_id = X'$voter'),0);"
+stops_before=$(grep -c 'over its refusal budget' "$victim_log" || true)
+tip_c0=$(stagef_cmt_tip "$ref_db")
+signed_c0=$(sqlite3 "$ref_db" "$att_sql")
+rm -rf "$BASE_DIR/cmtflood_p2p_data"
+p2p_out="$BASE_DIR/cmtflood_p2p.out"
+"$P2P_BIN" --target "$victim_id@127.0.0.1:$(stagef_witness_port "$FVICTIM")" \
+    --chain-id "$chain_hex" --mode garbage --seconds "$FSECS" --rate 100 \
+    --data-dir "$BASE_DIR/cmtflood_p2p_data" > "$p2p_out" 2>&1 &
+P2P_PID=$!
+trap 'kill "$P2P_PID" 2>/dev/null || true' EXIT
+echo "[ok] 4004 flooding peer started against node$FVICTIM ($FSECS s, pid $P2P_PID)"
 
 # ── Part A: submit to node 3 only, and everyone commits it ──────────
 before_a=$(stagef_cmt_tip "$ref_db")
@@ -273,12 +367,81 @@ for n in $(seq 1 "$STAGEF_COMMITTEE_SIZE"); do
     stagef_cmt_wait_height "$(stagef_node_chain_db "$n")" "$after_b" 2 >/dev/null \
         || die "node$n never reached height $after_b (mesh replication stalled)"
 done
-stagef_sentinel ASSERT_RUN   # the terminal assertion is next
 stagef_cmt_diff_at_floor "post-cmt-mempool-flood-partB" || exit 2
+
+# ── Part C: what the 4004 flood did to the victim ───────────────────
+p2p_rc=0
+wait "$P2P_PID" || p2p_rc=$?
+trap - EXIT
+cat "$p2p_out"
+case "$p2p_rc" in
+    0) ;;
+    2) die "the flooder NEVER CONNECTED to node$FVICTIM's 4004 port — no item reached mem_receive; parts A/B ran without a flood" ;;
+    3) die "the flooder was never disconnected: it is exempt, or the victim has no budget, or the items were dropped before CheckTx — the run proves nothing about the budget" ;;
+    *) die "stagef_p2p_flood exited $p2p_rc" ;;
+esac
+# the victim's stop lines of THIS run: "... (code 102, height H, identity offences K)"
+mapfile -t stops < <(grep 'over its refusal budget' "$victim_log" | tail -n +"$(( stops_before + 1 ))" \
+    | sed -n 's/.*height \([0-9]*\), identity offences \([0-9]*\)).*/\1 \2/p')
+[ "${#stops[@]}" -ge 1 ] || die "node$FVICTIM's log carries no 'over its refusal budget' line from this run — the budget never fired"
+echo "[ok] C1: node$FVICTIM stopped the flooder ${#stops[@]} time(s)"
+declare -A first_k
+same_height_pair=0
+for s in "${stops[@]}"; do
+    h=${s% *}; k=${s#* }
+    [ "$k" -ge "$(( FBUDGET + 1 ))" ] \
+        || die "a stop at height $h came after only $k counted refusals, below the budget $FBUDGET + 1"
+    if [ -n "${first_k[$h]:-}" ]; then
+        [ "$k" -gt "${first_k[$h]}" ] \
+            || die "height $h: the second stop (offences $k) is not above the first (${first_k[$h]}) — the allowance did not survive the reconnect"
+        same_height_pair=1
+    else
+        first_k[$h]=$k
+    fi
+done
+echo "[ok] C1: every stop came at $(( FBUDGET + 1 )) or more counted refusals"
+if [ "$same_height_pair" = 1 ]; then
+    echo "[ok] C2: the same identity reconnected inside a height and was disconnected again with a higher count"
+elif [ "$FREQ" = 1 ]; then
+    die "C2: no height shows two stops (STAGEF_P2P_FLOOD_REQUIRE_RECONNECT=1) — the redial landed in a new height every time"
+else
+    echo "[note] C2 NOT OBSERVED this run: no height shows two stops (the redial landed in a new height); the unit case z39_reconnect pins the property"
+fi
+
+# C3 — the victim signed every height committed during the run
+tip_c1=$(stagef_cmt_tip "$ref_db")
+signed_c1=$(sqlite3 "$ref_db" "$att_sql")
+new_heights=$(( tip_c1 - tip_c0 ))
+[ "$new_heights" -ge 2 ] \
+    || die "C3: only $new_heights new height(s) committed during the run (tip $tip_c0 -> $tip_c1) — too few to say anything about signing; raise STAGEF_P2P_FLOOD_SECONDS"
+if [ "$signed_c1" -lt "$signed_c0" ]; then
+    echo "[note] C3 not asserted: node$FVICTIM's signed_count was RESET inside the window (epoch boundary, $signed_c0 -> $signed_c1)"
+else
+    signed_delta=$(( signed_c1 - signed_c0 ))
+    [ "$signed_delta" = "$new_heights" ] \
+        || die "C3: node$FVICTIM signed $signed_delta of the $new_heights heights committed during the flood (tip $tip_c0 -> $tip_c1)"
+    echo "[ok] C3: node$FVICTIM signed every one of the $new_heights heights committed during the flood"
+fi
+
+# the negative control: input-absent items are NOT a counted class
+tip_ctl=$(stagef_cmt_tip "$ref_db")
+ctl_out="$BASE_DIR/cmtflood_p2p_control.out"
+ctl_rc=0
+"$P2P_BIN" --target "$victim_id@127.0.0.1:$(stagef_witness_port "$FVICTIM")" \
+    --chain-id "$chain_hex" --mode spend-absent --tip "$tip_ctl" --seconds 15 --rate 20 \
+    --data-dir "$BASE_DIR/cmtflood_p2p_data_ctl" > "$ctl_out" 2>&1 || ctl_rc=$?
+cat "$ctl_out"
+[ "$ctl_rc" = 0 ] || die "C-control: stagef_p2p_flood exited $ctl_rc on input-absent items (4 = the victim disconnected the peer: a class that must not be counted was counted; 2 = never connected)"
+echo "[ok] C-control: input-absent items did not get the peer disconnected"
+
+stagef_sentinel ASSERT_RUN   # the terminal assertion is next
+stagef_cmt_diff_at_floor "post-cmt-mempool-flood-partC" || exit 2
 
 stagef_sentinel PASS
 echo ""
 echo "[PASS] a claim submitted to a single node (3) was gossiped, applied, and"
 echo "       reached all $STAGEF_COMMITTEE_SIZE (its own UTXO exists, not just an agreed height);"
 echo "       a burst of 3 claims all applied within $SPLIT_BOUND heights of each other"
-echo "       ($min_h..$max_h). All nodes agree on block identity at height $after_b."
+echo "       ($min_h..$max_h), both while a 4004 flooding peer was disconnected at its"
+echo "       refusal budget (budget $FBUDGET) and node$FVICTIM signed every height. All nodes"
+echo "       agree on block identity at height $after_b (and again after part C)."

@@ -4411,6 +4411,18 @@ static int rtn_leg_inputs(const dna_env_view_t *env, uint16_t leg,
     }
 }
 
+/* Contract: nodus_witness_runtime.h. */
+int nodus_rt_core_leg_input_keys(const dna_env_view_t *env, uint16_t leg,
+                                 const uint8_t **ins, uint8_t *n) {
+    rtn_spend_call_t c;
+    if (!env || !ins || !n || leg >= env->leg_count) return -1;
+    int ic = rtn_leg_inputs(env, leg, &c);
+    if (ic != 1) return ic;
+    *ins = c.ins;
+    *n = c.in_count;
+    return 1;
+}
+
 void nodus_rt_core_utxo_read_req(nodus_rt_read_req_t *req,
                                  const uint8_t nullifier[64]) {
     memset(req, 0, sizeof(*req));
@@ -4622,8 +4634,13 @@ static int rtn_core_utxo_fetch(nodus_witness_t *w, uint32_t dom,
             "WHERE nullifier = ?1 AND domain_id = ?2", -1, &st, NULL)
         != SQLITE_OK)
         return -1;
-    sqlite3_bind_blob(st, 1, key, 64, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 2, (sqlite3_int64)dom);
+    /* a failed bind leaves the parameter NULL, the step finds no row and
+     * the fault would read as "absent" - never a value */
+    if (sqlite3_bind_blob(st, 1, key, 64, SQLITE_TRANSIENT) != SQLITE_OK ||
+        sqlite3_bind_int64(st, 2, (sqlite3_int64)dom) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
     int rc = sqlite3_step(st);
     int out;
     if (rc == SQLITE_ROW)

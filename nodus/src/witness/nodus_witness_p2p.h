@@ -216,6 +216,7 @@
 #include "net/nodus_net_poll.h"
 #include "net/nodus_p2p_host.h"      /* the witness-free host (N3)      */
 #include "witness/nodus_witness_cmt_store.h"
+#include "witness/nodus_witness.h"   /* NODUS_GOSSIP_*_DEFAULT (Z-39)   */
 
 #ifdef __cplusplus
 extern "C" {
@@ -458,9 +459,46 @@ int nodus_witness_p2p_lane_prepare(nodus_witness_p2p_t *p,
 const cmt_conr_host_t *nodus_witness_p2p_conr_host(nodus_witness_p2p_t *p);
 const cmt_memr_host_t *nodus_witness_p2p_memr_host(nodus_witness_p2p_t *p);
 cmt_pb_arena_t        *nodus_witness_p2p_recv_arena(nodus_witness_p2p_t *p);
-/** The reactors the shims now feed (both constructed, not yet started). */
+/** The reactors the shims now feed (both constructed, not yet started).
+ *  Applies the gossip limits below to `memr`. */
 void nodus_witness_p2p_lane_bind(nodus_witness_p2p_t *p, cmt_conr_t *conr,
                                  cmt_memr_t *memr);
+
+/**
+ * BUGS.md Z-39 — the 4004 mempool gossip refusal budget (docs/plans/
+ * approved/2026-12-09-hf11.md §6.4; operator answers Q-14 disconnect,
+ * Q-15 validators exempt, C3 identity + address). NODE SETTINGS, never
+ * chain values: the reactor (cmt_memr_set_limits) counts, per committed
+ * height, the application's refusals of the classes
+ * nodus_cmt_app_refusal_counts names against the peer's authenticated
+ * identity (SHA3-512 of its secret-connection key, the first 32 bytes)
+ * and against its source address, and disconnects the peer past the
+ * limits. Exempt: an identity for which `nodus_witness_p2p_is_validator_
+ * bonded` answers true (a validators row or a tip ± 1 committee member,
+ * storage-set-only members excluded — that coverage is the plan writer's
+ * reading, not the operator's sentence).
+ *
+ * PLACEHOLDER defaults — NOT decided values; the operator sets the real
+ * ones after measuring with nodus/tests/integration/stagef/tools/
+ * p2p_flood.c. THEY ARE ENFORCED on a running node all the same: a
+ * non-validator peer is disconnected at its 17th counted refusal (or when
+ * non-validators together reach 65 from one address) inside one committed
+ * height, and non-validator gossip is dropped past
+ * NODUS_CMT_APP_GOSSIP_WORK_CAP_DEFAULT (5 000) verifications per height
+ * (nodus_witness_cmt_app.h). The operator's values come from nodus.json
+ * (nodus_witness_config_t gossip_* keys, nodus_witness.h), applied at
+ * nodus_witness_p2p_lane_prepare; this call replaces them from code.
+ */
+#define NODUS_P2P_GOSSIP_OFFENCE_BUDGET_DEFAULT NODUS_GOSSIP_OFFENCE_BUDGET_DEFAULT
+#define NODUS_P2P_GOSSIP_ADDR_BUDGET_DEFAULT    NODUS_GOSSIP_ADDR_BUDGET_DEFAULT
+#define NODUS_P2P_GOSSIP_TABLE_CAP_DEFAULT      ((size_t)NODUS_GOSSIP_TABLE_ROWS_DEFAULT)
+
+/** Replace the limits; applied to the bound mempool reactor at once, else
+ *  at nodus_witness_p2p_lane_bind. All zero switches the accounting off.
+ *  @return CMT_OK; CMT_FAULT (NULL / `offence_budget` > 0 with a zero
+ *  `table_cap` / memory). */
+int nodus_witness_p2p_set_gossip_limits(nodus_witness_p2p_t *p,
+                                        const cmt_memr_limits_t *limits);
 /** The reactors are running: admit every connected peer (R-P2P-47) —
  *  consensus and mempool InitPeer / AddPeer, then the block sync
  *  reactor's AddPeer when one is bound.

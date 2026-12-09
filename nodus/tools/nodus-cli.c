@@ -3333,6 +3333,9 @@ static const char *cli_checktx_code_name(unsigned code, char *buf,
                                          size_t cap) {
     if (code == 1u)   return "REJECTED";
     if (code == 100u) return "GENERATION";
+    if (code == 101u) return "INPUT_ABSENT";      /* Z-49 */
+    if (code == 102u) return "MALFORMED";         /* Z-39 */
+    if (code == 103u) return "BAD_SIGNATURE";     /* Z-39 */
     snprintf(buf, cap, "code-%u", code);
     return buf;
 }

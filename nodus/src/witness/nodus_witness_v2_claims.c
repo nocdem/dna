@@ -547,12 +547,30 @@ int nodus_witness_v2_claim_nullifier_spent(nodus_witness_t *w,
     return -1;                              /* mid-step fault ≠ a value     */
 }
 
+/* ── the claim signature probe (BUGS.md Z-39) ─────────────────────────
+ * What the LAST nodus_witness_v2_claim_admit on this thread did about the
+ * claim's dsa87 signature, for the mempool's refusal accounting only
+ * (nodus_witness_cmt_app.c). A thread-local write beside the verify: it
+ * changes no return value, no `out` byte and no state, so block apply
+ * (nodus_witness_v2_apply.c) and produce (nodus_witness_v2_produce.c),
+ * which never read it, behave exactly as before. */
+static _Thread_local int tl_claim_sig_state = NODUS_V2_CLAIM_SIG_NONE;
+
+void nodus_witness_v2_claim_sig_state_reset(void) {
+    tl_claim_sig_state = NODUS_V2_CLAIM_SIG_NONE;
+}
+
+int nodus_witness_v2_claim_sig_state(void) {
+    return tl_claim_sig_state;
+}
+
 /* ── claim pipeline ─────────────────────────────────────────────────── */
 
 int nodus_witness_v2_claim_admit(nodus_witness_t *w,
                                  const dna_claim_t *c,
                                  uint64_t global_height,
                                  nodus_v2_claim_admit_t *out) {
+    tl_claim_sig_state = NODUS_V2_CLAIM_SIG_NONE;
     /* Cannot even attempt a determination: -2, never -1 (a caller-
      * contract violation is not a fact about the claim). */
     if (!w || !w->db || !c || !out) return -2;
@@ -643,8 +661,10 @@ int nodus_witness_v2_claim_admit(nodus_witness_t *w,
          * this branch is a broken invariant, never a fact about the
          * claim: -2 under the header contract (TV3-P0, verifier N6). */
         if (dna_claim_preimage(c, pre, &pre_len) != 0) return -2;
+        tl_claim_sig_state = NODUS_V2_CLAIM_SIG_VERIFIED;   /* work done */
         if (qgp_dsa87_verify(c->signature, DNA_CLAIM_SIG_LEN,
                              pre, pre_len, c->pubkey) != 0) {
+            tl_claim_sig_state = NODUS_V2_CLAIM_SIG_FAILED;
             QGP_LOG_ERROR(LOG_TAG, "claim signature invalid");
             return -1;
         }

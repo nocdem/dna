@@ -97,6 +97,7 @@
 #include <sqlite3.h>
 
 #include "nodus_v2_gen_config.h"
+#include "nodus_node_config.h"               /* §8: the nodus.json loader */
 /* §7 — the restart path (scan) and the V2 tip accessor the D8 branch
  * reads. R3 W4-D dropped nodus_witness_bootstrap.h: the bootstrap state
  * machine it declared is deleted with the closed consensus lane. */
@@ -1718,6 +1719,107 @@ static int test_vesting_keys(void) {
     return 0;
 }
 
+/* ════════════════════════════════════════════════════════════════════ *
+ * §8 — BUGS.md Z-39: the node's 4004 gossip refusal-budget settings in
+ * nodus.json (nodus_witness_config_t gossip_* / refused_verdict_max,
+ * read by tools/nodus_node_config.c).
+ *
+ * PROVES: through the REAL loader (nodus_node_config_load_storage — the
+ * same load_config_json nodus-server and nodus-witness reach): with no key
+ * present every setting is the PLACEHOLDER default and `gossip_limits_set`
+ * is true; each key, when present, replaces exactly its own setting; 0 is
+ * accepted everywhere (= disabled); a negative number, a string, a
+ * fraction, a value above its width, and a budget above 0 with 0 table
+ * rows (the reactor would refuse it at run time) each refuse the start
+ * (return 1). WHAT IT DOES NOT PROVE: that the node applies the values
+ * (nodus_witness_p2p.c lane_prepare, nodus_witness_cmt_node.c — wiring
+ * only, exercised by the node's own start). HOW IT CAN LIE: the two
+ * "ok" files carry witness_external/storage_external true only so the
+ * storage loader returns -1 (start) as test_presence_dial_pin.c's own
+ * fixtures do; a loader that ignored the keys would fail the value checks,
+ * one that refused everything would fail the positive checks.
+ * Compile flags: none (the target links tools/nodus_node_config.c).
+ * Environment: none. Leaves behind: nothing (its temp file is unlinked). */
+static int gossip_cfg_load(const char *path, const char *json,
+                           nodus_server_config_t *cfg)
+{
+    char *argv[] = { "nodus-core", "-c", (char *)path, NULL };
+    FILE *f = fopen(path, "w");
+
+    if (!f) {
+        return -99;
+    }
+    fputs(json, f);
+    fclose(f);
+    optind = 1;
+    memset(cfg, 0, sizeof(*cfg));
+    return nodus_node_config_load_storage(3, argv, "Nodus Core", cfg);
+}
+
+static int test_gossip_config_keys(void) {
+    char                  path[] = "/tmp/nodus_gossip_cfg_XXXXXX";
+    int                   fd = mkstemp(path);
+    nodus_server_config_t *cfg = calloc(1, sizeof(*cfg));
+    static const char    *bad[] = {
+        "\"gossip_refusal_budget\":-1",
+        "\"gossip_refusal_budget\":\"16\"",
+        "\"gossip_addr_budget\":2.5",
+        "\"gossip_table_rows\":4294967296",
+        "\"gossip_work_cap\":-5",
+        "\"refused_verdict_max\":\"x\"",
+        /* a budget with no rows to count in */
+        "\"gossip_refusal_budget\":5,\"gossip_table_rows\":0"
+    };
+    size_t i;
+
+    CHECK(fd >= 0 && cfg != NULL, "temp file and config");
+    if (fd >= 0) { close(fd); }
+    if (!cfg || fd < 0) { return 1; }
+
+    CHECK(gossip_cfg_load(path, "{\"storage_external\":true,\"witness_external\":true}",
+                          cfg) == -1, "a config with no gossip key starts");
+    CHECK(cfg->witness.gossip_limits_set &&
+          cfg->witness.gossip_offence_budget == NODUS_GOSSIP_OFFENCE_BUDGET_DEFAULT &&
+          cfg->witness.gossip_addr_budget == NODUS_GOSSIP_ADDR_BUDGET_DEFAULT &&
+          cfg->witness.gossip_table_rows == NODUS_GOSSIP_TABLE_ROWS_DEFAULT &&
+          cfg->witness.gossip_work_cap == NODUS_GOSSIP_WORK_CAP_DEFAULT &&
+          cfg->witness.refused_verdict_max == NODUS_REFUSED_VERDICT_MAX_DEFAULT,
+          "absent keys: the placeholder defaults, marked as set");
+
+    CHECK(gossip_cfg_load(path,
+              "{\"storage_external\":true,\"witness_external\":true,"
+              "\"gossip_refusal_budget\":7,\"gossip_addr_budget\":9,"
+              "\"gossip_table_rows\":11,\"gossip_work_cap\":13,"
+              "\"refused_verdict_max\":15}", cfg) == -1,
+          "every key present starts");
+    CHECK(cfg->witness.gossip_offence_budget == 7 && cfg->witness.gossip_addr_budget == 9 &&
+          cfg->witness.gossip_table_rows == 11 && cfg->witness.gossip_work_cap == 13 &&
+          cfg->witness.refused_verdict_max == 15, "each key replaces its own setting");
+
+    CHECK(gossip_cfg_load(path,
+              "{\"storage_external\":true,\"witness_external\":true,"
+              "\"gossip_refusal_budget\":0,\"gossip_addr_budget\":0,"
+              "\"gossip_table_rows\":0,\"gossip_work_cap\":0,"
+              "\"refused_verdict_max\":0}", cfg) == -1,
+          "0 everywhere (disabled) starts");
+    CHECK(cfg->witness.gossip_limits_set && cfg->witness.gossip_offence_budget == 0 &&
+          cfg->witness.gossip_work_cap == 0 && cfg->witness.refused_verdict_max == 0,
+          "0 means disabled, not 'use the default'");
+
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char json[256];
+
+        snprintf(json, sizeof(json),
+                 "{\"storage_external\":true,\"witness_external\":true,%s}", bad[i]);
+        CHECK(gossip_cfg_load(path, json, cfg) == 1, bad[i]);
+    }
+    CHECK(unlink(path) == 0, "temp file removed");
+    free(cfg);
+    OK();
+    printf("  ok: the gossip refusal-budget settings are read, defaulted and refused correctly\n");
+    return 0;
+}
+
 /* ════════════════════════════════════════════════════════════════════ */
 
 int main(void) {
@@ -1730,6 +1832,7 @@ int main(void) {
     if (test_payout_fp_derivation()) goto fail;
     if (test_derive_idempotency_and_marker()) goto fail;
     if (test_bootstrap_start_on_a_v2_chain()) goto fail;
+    if (test_gossip_config_keys()) goto fail;
     if (g_fail) goto fail;
     printf("=== PASS (%d checks) ===\n", g_checks);
     return 0;

@@ -215,7 +215,171 @@ void cmt_memr_free(cmt_memr_t *memR)
     free(memR->arena_buf);
     free(memR->rx_slots);
     free(memR->tx_buf);
+    free(memR->offenders);
+    free(memR->addrs);
     memset(memR, 0, sizeof(*memR));
+}
+
+/* ══ BUGS.md Z-39 — the refusal accounting ════════════════════════════
+ * Plan docs/plans/approved/2026-12-09-hf11.md §6.4. Two tables of rows
+ * that exist only for an identity / address with at least one counted
+ * offence in the current height, searched in row order (no hash map), never
+ * evicted inside the height, cleared wholesale when `mempool->height`
+ * changes. No clock is read: the window is the committed height. */
+
+int cmt_memr_set_limits(cmt_memr_t *memR, const cmt_memr_limits_t *limits)
+{
+    cmt_memr_offender_t *offenders = NULL;
+    cmt_memr_addr_row_t *addrs     = NULL;
+
+    if (memR == NULL || limits == NULL) {
+        return CMT_FAULT;
+    }
+    if (limits->offence_budget > 0 && limits->table_cap == 0) {
+        return CMT_FAULT;
+    }
+    if (limits->offence_budget > 0) {
+        offenders = (cmt_memr_offender_t *)calloc(limits->table_cap,
+                                                  sizeof(*offenders));
+        addrs     = (cmt_memr_addr_row_t *)calloc(limits->table_cap,
+                                                  sizeof(*addrs));
+        if (offenders == NULL || addrs == NULL) {
+            free(offenders);
+            free(addrs);
+            return CMT_FAULT;
+        }
+    }
+    free(memR->offenders);
+    free(memR->addrs);
+    memR->offenders       = offenders;
+    memR->addrs           = addrs;
+    memR->offenders_n     = 0;
+    memR->addrs_n         = 0;
+    memR->acct_height_set = false;
+    memR->limits          = *limits;
+    if (limits->offence_budget == 0) {
+        memset(&memR->limits, 0, sizeof(memR->limits));
+    }
+    return CMT_OK;
+}
+
+static cmt_memr_offender_t *offender_find(const cmt_memr_t *memR,
+                                          const uint8_t *id, size_t id_len)
+{
+    size_t i;
+
+    for (i = 0; i < memR->offenders_n; i++) {
+        if (memR->offenders[i].id_len == id_len &&
+            memcmp(memR->offenders[i].id, id, id_len) == 0) {
+            return &memR->offenders[i];
+        }
+    }
+    return NULL;
+}
+
+static cmt_memr_addr_row_t *addr_find(const cmt_memr_t *memR,
+                                      const uint8_t *addr, size_t addr_len)
+{
+    size_t i;
+
+    for (i = 0; i < memR->addrs_n; i++) {
+        if (memR->addrs[i].addr_len == addr_len &&
+            memcmp(memR->addrs[i].addr, addr, addr_len) == 0) {
+            return &memR->addrs[i];
+        }
+    }
+    return NULL;
+}
+
+uint32_t cmt_memr_identity_offences(const cmt_memr_t *memR,
+                                    const uint8_t *id, size_t id_len)
+{
+    const cmt_memr_offender_t *row;
+
+    if (memR == NULL || id == NULL || id_len == 0 || id_len > CMT_MEMR_ID_MAX) {
+        return 0;
+    }
+    row = offender_find(memR, id, id_len);
+    return row == NULL ? 0 : row->count;
+}
+
+uint32_t cmt_memr_addr_offences(const cmt_memr_t *memR,
+                                const uint8_t *addr, size_t addr_len)
+{
+    const cmt_memr_addr_row_t *row;
+
+    if (memR == NULL || addr == NULL || addr_len == 0 ||
+        addr_len > CMT_MEMR_ADDR_MAX) {
+        return 0;
+    }
+    row = addr_find(memR, addr, addr_len);
+    return row == NULL ? 0 : row->count;
+}
+
+/* The rows belong to the mempool's current height: a change clears both
+ * tables, so a height's offences never weigh on the next one. */
+static void acct_roll(cmt_memr_t *memR)
+{
+    if (!memR->acct_height_set || memR->acct_height != memR->mempool->height) {
+        memR->offenders_n     = 0;
+        memR->addrs_n         = 0;
+        memR->acct_height     = memR->mempool->height;
+        memR->acct_height_set = true;
+    }
+}
+
+/* One counted offence by identity `id` from address `addr` (`addr_len` 0 =
+ * none). @return true when the peer is over budget: its identity's N+1st
+ * offence, its address's cap exceeded, or a NEW identity / address found
+ * the table full (treated as exhausted, never given a row). Both rows are
+ * updated before the verdict so a disconnect does not hide an offence. */
+static bool acct_offence(cmt_memr_t *memR, const uint8_t *id, size_t id_len,
+                         const uint8_t *addr, size_t addr_len)
+{
+    cmt_memr_offender_t *orow = offender_find(memR, id, id_len);
+    bool                 over = false;
+
+    if (orow == NULL) {
+        if (memR->offenders_n >= memR->limits.table_cap) {
+            over = true;                       /* full: a NEW offender    */
+        } else {
+            orow = &memR->offenders[memR->offenders_n++];
+            memset(orow, 0, sizeof(*orow));
+            memcpy(orow->id, id, id_len);
+            orow->id_len = (uint8_t)id_len;
+        }
+    }
+    if (orow != NULL) {
+        if (orow->count < UINT32_MAX) {
+            orow->count++;
+        }
+        if (orow->count > memR->limits.offence_budget) {
+            over = true;
+        }
+    }
+    if (addr_len > 0 && memR->limits.addr_budget > 0) {
+        cmt_memr_addr_row_t *arow = addr_find(memR, addr, addr_len);
+
+        if (arow == NULL) {
+            if (memR->addrs_n >= memR->limits.table_cap) {
+                over = true;                   /* full: a NEW address     */
+            } else {
+                arow = &memR->addrs[memR->addrs_n++];
+                memset(arow, 0, sizeof(*arow));
+                memcpy(arow->addr, addr, addr_len);
+                arow->addr_len = (uint8_t)addr_len;
+            }
+        }
+        if (arow != NULL) {
+            if (arow->count < UINT32_MAX) {
+                arow->count++;
+            }
+            if (arow->count > memR->limits.addr_budget) {
+                over = true;
+            }
+        }
+    }
+    return over;
 }
 
 /* :52-55 — InitPeer(peer) */
@@ -394,6 +558,10 @@ int cmt_memr_receive(cmt_memr_t *memR, int peer_slot,
     cmt_pb_mempool_filter_err_t ferr;
     size_t                      k;
     int                         frc;
+    bool                        exempt;
+    bool                        account;
+    uint8_t                     addr[CMT_MEMR_ADDR_MAX];
+    size_t                      addr_len = 0;
 
     if (memR == NULL || (bytes == NULL && len != 0)) {
         return CMT_FAULT;
@@ -474,14 +642,68 @@ int cmt_memr_receive(cmt_memr_t *memR, int peer_slot,
     info.sender_p2p_id     = peer_p2p_id;                          /* :160-162 */
     info.sender_p2p_id_len = (peer_p2p_id == NULL) ? 0 : peer_p2p_id_len;
 
-    for (k = 0; k < txs->txs_len; k++) {                           /* :165 */
-        cmt_mem_error_t err;
-        int             rc;
+    /* BUGS.md Z-39 — who is this peer for the accounting? An exempt peer
+     * (the host's row) is neither counted nor capped. Accounting needs the
+     * authenticated identity and a refusal classifier; without either the
+     * peer is capped (work) but not counted. */
+    exempt = memR->host->peer_exempt != NULL &&
+             memR->host->peer_exempt(memR->host->ctx, peer_slot);
+    account = memR->limits.offence_budget > 0 && !exempt &&
+              memR->host->refusal_counts != NULL && peer_p2p_id != NULL &&
+              peer_p2p_id_len > 0 && peer_p2p_id_len <= CMT_MEMR_ID_MAX;
+    if (account) {
+        acct_roll(memR);
+        if (memR->host->peer_addr != NULL && memR->limits.addr_budget > 0) {
+            addr_len = memR->host->peer_addr(memR->host->ctx, peer_slot,
+                                             addr);
+            if (addr_len > CMT_MEMR_ADDR_MAX) {
+                addr_len = 0;
+            }
+        }
+    }
 
+    for (k = 0; k < txs->txs_len; k++) {                           /* :165 */
+        cmt_mem_error_t             err;
+        cmt_mem_response_check_tx_t res;
+        int                         rc;
+
+        /* Z-39 C1 (2): the host's per-height work cap, read BEFORE
+         * CheckTx, for non-exempt gossip only. A dropped tx never enters
+         * the duplicate cache; it is no offence and no disconnect. */
+        if (memR->host->gossip_begin != NULL &&
+            !memR->host->gossip_begin(memR->host->ctx, !exempt)) {
+            QGP_LOG_DEBUG(LOG_TAG, "work cap reached: tx dropped before"
+                          " CheckTx (peer %d, len %zu)", peer_slot,
+                          txs->txs[k].len);
+            continue;
+        }
         rc = cmt_mem_check_tx(memR->mempool, txs->txs[k].data,
-                              txs->txs[k].len, &info, NULL, &err); /* :167 */
+                              txs->txs[k].len, &info, &res, &err); /* :167 */
+        if (memR->host->gossip_end != NULL) {
+            memR->host->gossip_end(memR->host->ctx);
+        }
         if (rc == CMT_FAULT) {
             return CMT_FAULT;
+        }
+        /* Z-39: a served CheckTx (rc OK) that the application refused,
+         * with a code the host counts, is one offence. `res` is zero for
+         * every refusal that never reached the application (in cache,
+         * mempool full, pre-check), so those are never counted. */
+        if (account && rc == CMT_OK && res.code != CMT_MEM_CODE_TYPE_OK &&
+            memR->host->refusal_counts(memR->host->ctx, res.code)) {
+            if (acct_offence(memR, peer_p2p_id, peer_p2p_id_len, addr,
+                             addr_len)) {
+                /* the height and the identity's count are what the stagef
+                 * flood scenario reads (test_cmt_mempool_flood.sh) */
+                QGP_LOG_WARN(LOG_TAG, "peer %d is over its refusal budget"
+                             " (code %u, height %lld, identity offences %u);"
+                             " stopping peer", peer_slot, (unsigned)res.code,
+                             (long long)memR->mempool->height,
+                             (unsigned)cmt_memr_identity_offences(
+                                 memR, peer_p2p_id, peer_p2p_id_len));
+                memR->host->stop_peer_for_error(memR->host->ctx, peer_slot);
+                return CMT_REJECT;
+            }
         }
         if (rc == CMT_REJECT) {                                    /* :168 */
             switch (err.kind) {

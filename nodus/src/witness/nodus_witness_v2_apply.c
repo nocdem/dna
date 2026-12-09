@@ -4482,6 +4482,86 @@ static int dry_run_probe_evm(const dna_env_view_t *v, dom_ctx_t *doms,
     return 0;
 }
 
+/* BUGS.md Z-49 (Kurultay 58; khan: Kurultay #20 decision 5a): CheckTx's
+ * pre-signature input-existence check - ONLY ever called from the dry run
+ * below, never from code the block lane shares (exec_one_env,
+ * env_authorize_legs). The envelope's native CORE leg (the runtime bound to
+ * the compiled NODUS_RT_CORE_ADAPTER; any other runtime - the scripted test
+ * fixtures - is not judged here) names its UTXO inputs through the ONE
+ * existing parse (nodus_rt_core_leg_input_keys); each is read through the
+ * same adapter path execution uses (nodus_witness_v2_read_one) on the same
+ * committed state, no meter charge, and the walk stops at the first absent
+ * input. Existence only: ownership, lock and amounts stay with execution.
+ *
+ * Why the admitted set does not change (the shipping obligation, per op):
+ * execution refuses an absent input with a -1 verdict (ERR_EXEC) - SPEND and
+ * BURN nodus_witness_rt_native.c rtn_xfer_exec (`!r->present`), TOKEN_CREATE
+ * rtn_tc_exec, NAME_REGISTER rtn_name_exec, SYSFUND rtn_sysfund_exec,
+ * EVMFUND rtn_evmfund_exec - and the dry run reads the committed state
+ * those reads see, so the check moves a refusal the item would get anyway
+ * before the signature work; it adds none. A parse failure or an op without
+ * inputs does nothing and the item goes on through today's stages.
+ *
+ * @return 0 every input present / nothing to check; -1 an input is absent
+ *         (*absent = 1); -2 a node fault - a read that is anything but OK
+ *         is never "missing". */
+static int dry_run_input_precheck(nodus_witness_t *w, const dna_env_view_t *v,
+                                  dom_ctx_t *doms, size_t n_dom,
+                                  uint8_t *absent, char *reason,
+                                  size_t reason_size)
+{
+    for (uint16_t l = 0; l < v->leg_count; l++) {
+        dom_ctx_t           *d;
+        const uint8_t       *ins = NULL;
+        uint8_t              n = 0;
+        nodus_rt_read_res_t *res;
+
+        if (v->leg[l].domain_id != DNA_DOMAIN_CORE) {
+            continue;
+        }
+        d = dom_for(doms, n_dom, DNA_DOMAIN_CORE);
+        if (!d || !d->rt || d->rt->adapter != &NODUS_RT_CORE_ADAPTER ||
+            d->rt->read_plan != nodus_rt_core_read_plan) {
+            continue;                    /* not the compiled native CORE */
+        }
+        if (nodus_rt_core_leg_input_keys(v, l, &ins, &n) != 1) {
+            continue;                    /* no inputs / does not parse   */
+        }
+        res = calloc(1, sizeof(*res));   /* 8 KB: heap, like the engine's
+                                          * own read buffers             */
+        if (!res) {
+            V2AP_ENV_FAULT("%s", "dry run: the input check's read buffer "
+                           "could not be allocated");
+            return -2;
+        }
+        for (uint8_t i = 0; i < n; i++) {
+            nodus_rt_read_req_t    req;
+            nodus_adapter_status_t ast;
+
+            nodus_rt_core_utxo_read_req(&req, ins + (size_t)i * 64u);
+            memset(res, 0, sizeof(*res));
+            ast = nodus_witness_v2_read_one(w, d->rt, &req, res);
+            if (ast != NODUS_ADAPTER_OK) {
+                V2AP_ENV_FAULT("dry run: leg %u: the input %u existence "
+                               "read failed on this node (adapter status "
+                               "%d)", (unsigned)l, (unsigned)i, (int)ast);
+                free(res);
+                return -2;
+            }
+            if (!res->present) {
+                V2AP_ENV_VERDICT("dry run: leg %u: input %u is not in "
+                                 "committed state", (unsigned)l,
+                                 (unsigned)i);
+                *absent = 1;
+                free(res);
+                return -1;
+            }
+        }
+        free(res);
+    }
+    return 0;
+}
+
 /* Contract: nodus_witness_v2_apply.h (Nodus EVM: `novm`; red-team 1 F1:
  * `probe`). */
 int nodus_witness_v2_env_dry_run_ex(nodus_witness_t *w, const uint8_t *bytes,
@@ -4609,6 +4689,15 @@ int nodus_witness_v2_env_dry_run_ex(nodus_witness_t *w, const uint8_t *bytes,
             ret = -1;
             goto done;
         }
+    }
+
+    /* ── BUGS.md Z-49: the pre-signature input-existence check - after the
+     * reserve, before ANY signature work, on every call whether or not a
+     * verdict is offered for reuse. Dry-run only (see the helper). ──── */
+    ret = dry_run_input_precheck(w, v, s.doms, s.n_dom, &out->input_absent,
+                                 reason, reason_size);
+    if (ret != 0) {
+        goto done;
     }
 
     /* ── authorization: the ONE stage (reuse only for kind 1) ──────── */

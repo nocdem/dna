@@ -121,7 +121,37 @@ typedef struct {
      * zero-initialised config is OFF, so nothing but the node binary runs the
      * shadow. */
     int      hf9_shadow;
+    /* BUGS.md Z-39 (docs/plans/approved/2026-12-09-hf11.md §6.4) - the
+     * node's 4004 mempool-gossip refusal budget, nodus.json keys
+     * "gossip_refusal_budget", "gossip_addr_budget", "gossip_table_rows",
+     * "gossip_work_cap", "refused_verdict_max". NODE-LOCAL SETTINGS, never
+     * chain values and never a consensus input - nodes may differ. 0 =
+     * that limit is disabled. The loader (tools/nodus_node_config.c) sets
+     * the PLACEHOLDER defaults below and marks `gossip_limits_set`; a
+     * zero-initialised config (tests, embedders that never ran the loader)
+     * has it false and the node keeps its compiled-in placeholders.
+     * Applied by nodus_witness_p2p.c (lane_prepare) and
+     * nodus_witness_cmt_node.c. */
+    bool     gossip_limits_set;
+    uint32_t gossip_offence_budget;    /* N per identity per height       */
+    uint32_t gossip_addr_budget;       /* per source address per height   */
+    uint32_t gossip_table_rows;        /* rows of each offender table     */
+    uint64_t gossip_work_cap;          /* verifications per height        */
+    uint32_t refused_verdict_max;      /* refused-item verdict entries    */
 } nodus_witness_config_t;
+
+/* The PLACEHOLDER defaults of the settings above - NOT decided values: the
+ * operator sets the real ones after measuring with stagef_p2p_flood. They
+ * ARE enforced on a running node (a non-validator peer is disconnected at
+ * its 17th counted refusal per height, and non-validator gossip is dropped
+ * past 5 000 signature verifications per height). The refused-verdict
+ * bound is the plan writer's choice (one entry holds up to 64 legs of
+ * ~1.5 KB, so 256 entries are at most ~25 MB). */
+#define NODUS_GOSSIP_OFFENCE_BUDGET_DEFAULT ((uint32_t)16)
+#define NODUS_GOSSIP_ADDR_BUDGET_DEFAULT    ((uint32_t)64)
+#define NODUS_GOSSIP_TABLE_ROWS_DEFAULT     ((uint32_t)256)
+#define NODUS_GOSSIP_WORK_CAP_DEFAULT       ((uint64_t)5000)
+#define NODUS_REFUSED_VERDICT_MAX_DEFAULT   ((uint32_t)256)
 
 /* (HF-9 WP5: the shadow run's failure latch, `hf9_shadow_latched`, is a field
  * of nodus_witness_t below - node-local memory, never stored.) */

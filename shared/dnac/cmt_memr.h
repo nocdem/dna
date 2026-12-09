@@ -191,6 +191,10 @@
 extern "C" {
 #endif
 
+/** Longest source address the accounting keys on: a 16-byte IPv6 (an
+ *  IPv4 is 4 bytes). */
+#define CMT_MEMR_ADDR_MAX 16
+
 /** mempool.go:16 — `PeerCatchupSleepIntervalMS`, as nanoseconds. */
 #define CMT_MEMR_PEER_CATCHUP_SLEEP_NS \
     ((int64_t)CMT_MEM_PEER_CATCHUP_SLEEP_INTERVAL_MS * (int64_t)1000000)
@@ -272,7 +276,83 @@ typedef struct {
      *  stamps nothing, so it has no wall-clock row at all. REQUIRED —
      *  `cmt_memr_init` refuses NULL. */
     cmt_mono_fn mono;
+
+    /* ── BUGS.md Z-39 (docs/plans/approved/2026-12-09-hf11.md §6) — the
+     * refusal accounting. NO REFERENCE COUNTERPART (the reference's
+     * Receive only logs, reactor.go:150-179, and carries its own TODO:
+     * "consider punishing peer for dups", clist_mempool.go:255-268).
+     * Every row below is OPTIONAL; a NULL row switches its part off, so a
+     * host that sets none of them — and a reactor whose limits were never
+     * set (`cmt_memr_set_limits`) — behaves exactly as the reference.
+     * A callback MUST NOT re-enter the reactor or the mempool. */
+
+    /** Is the peer in `peer_slot` exempt from the budget and the work cap
+     *  (the current set's validators, operator answer Q-15)? NULL: no
+     *  peer is exempt. */
+    bool (*peer_exempt)(void *ctx, int peer_slot);
+
+    /** The peer's source address as bytes (4 for IPv4, 16 for IPv6) into
+     *  `out`; the number of bytes, 0 = unknown (the peer then has no
+     *  per-address allowance). NULL: no address accounting. */
+    size_t (*peer_addr)(void *ctx, int peer_slot,
+                        uint8_t out[CMT_MEMR_ADDR_MAX]);
+
+    /** Does an application refusal with `code` count against the
+     *  budget? ONLY the classes an honest relay cannot produce in volume
+     *  (a structural decode failure, a signature the bytes alone prove
+     *  bad); everything else, including a code the host does not list, is
+     *  not counted. NULL: nothing counts. */
+    bool (*refusal_counts)(void *ctx, uint32_t code);
+
+    /** Called before every tx of a received message is handed to
+     *  `cmt_mem_check_tx`, with `non_exempt` = the sender is not exempt.
+     *  false: the host's per-height work cap is reached — the tx is
+     *  DROPPED before CheckTx (never cached, no offence, no disconnect).
+     *  The host may mark the scope of the following CheckTx here. A
+     *  `non_exempt` false call must answer true. NULL: never drops. */
+    bool (*gossip_begin)(void *ctx, bool non_exempt);
+
+    /** Called after every CheckTx that `gossip_begin` allowed. NULL: no
+     *  call. */
+    void (*gossip_end)(void *ctx);
 } cmt_memr_host_t;
+
+/**
+ * The accounting limits (BUGS.md Z-39). NODE SETTINGS, never chain values:
+ * the host sets them from its own configuration; this module has no
+ * default (all zero = accounting off).
+ */
+typedef struct {
+    /** N: counted refusals one authenticated identity may cause inside
+     *  one committed height; the N+1st disconnects it. 0 = off. */
+    uint32_t offence_budget;
+    /** Counted refusals all non-exempt identities together may cause from
+     *  one address inside one height; the next one disconnects. 0 = no
+     *  address cap. */
+    uint32_t addr_budget;
+    /** Rows of each table (identities, addresses). Rows are never evicted
+     *  inside a height; a NEW offender that finds the table full is
+     *  treated as exhausted. Must be > 0 when `offence_budget` is. */
+    size_t   table_cap;
+} cmt_memr_limits_t;
+
+/** An offender row's identity key: the host's authenticated peer id
+ *  (nodus: SHA3-512 of the secret-connection key, first 32 bytes). */
+#define CMT_MEMR_ID_MAX 64
+
+/** One identity's counted offences in the current height. Private. */
+typedef struct {
+    uint8_t  id[CMT_MEMR_ID_MAX];
+    uint8_t  id_len;
+    uint32_t count;
+} cmt_memr_offender_t;
+
+/** One address's counted offences in the current height. Private. */
+typedef struct {
+    uint8_t  addr[CMT_MEMR_ADDR_MAX];
+    uint8_t  addr_len;
+    uint32_t count;
+} cmt_memr_addr_row_t;
 
 /**
  * reactor.go:24-35 — `type Reactor struct`, plus the per-slot routine
@@ -297,6 +377,17 @@ typedef struct {
     size_t          rx_slots_cap;
     uint8_t        *tx_buf;
     size_t          tx_buf_cap;
+
+    /* BUGS.md Z-39 — the refusal accounting (`cmt_memr_set_limits`). Both
+     * tables are plain arrays searched in row order: no hash map, no
+     * eviction, cleared wholesale when the mempool's height changes. */
+    cmt_memr_limits_t    limits;
+    cmt_memr_offender_t *offenders;
+    size_t               offenders_n;
+    cmt_memr_addr_row_t *addrs;
+    size_t               addrs_n;
+    int64_t              acct_height;     /* the height the rows belong to */
+    bool                 acct_height_set;
 } cmt_memr_t;
 
 /**
@@ -362,6 +453,41 @@ int cmt_memr_add_peer(cmt_memr_t *memR, int peer_slot, bool is_persistent,
 int cmt_memr_remove_peer(cmt_memr_t *memR, int peer_slot);
 
 /**
+ * BUGS.md Z-39 — set (or, with an all-zero `limits`, switch off) the
+ * refusal accounting; see `cmt_memr_limits_t` and the host rows. The rows
+ * of both tables are allocated here (`limits->table_cap` each) and any
+ * earlier rows are dropped. Without this call (or with `offence_budget`
+ * 0) `cmt_memr_receive` behaves as the reference.
+ *
+ * What `cmt_memr_receive` then does for a peer that is not exempt, per
+ * committed height (`mempool->height`; the tables are cleared when it
+ * changes): an application refusal whose code `refusal_counts` names adds
+ * one to the row of the peer's authenticated identity (`peer_p2p_id`,
+ * NEVER the slot or the 16-bit sender id, which are reclaimed and reused)
+ * and one to the row of its address. The identity's N+1st offence, or the
+ * address's `addr_budget`+1st, stops the peer (`stop_peer_for_error`) and
+ * ends the message: the allowance is not reset by the disconnect, so an
+ * exhausted identity or address that reconnects is stopped at its next
+ * counted offence in the same height. A NEW identity or address that
+ * finds its table full is treated as exhausted; no row is ever evicted
+ * inside a height. An exempt peer is never counted and adds nothing to its
+ * address. Before CheckTx, `gossip_begin` may drop a tx (the work cap).
+ * @return CMT_OK; CMT_FAULT on NULL, `offence_budget` > 0 with a zero
+ *         `table_cap`, or allocation failure.
+ */
+int cmt_memr_set_limits(cmt_memr_t *memR, const cmt_memr_limits_t *limits);
+
+/** Test and host accessor: the counted offences of identity `id` in the
+ *  current rows (0 when it has no row). */
+uint32_t cmt_memr_identity_offences(const cmt_memr_t *memR,
+                                    const uint8_t *id, size_t id_len);
+
+/** Test and host accessor: the counted offences from address `addr` in
+ *  the current rows (0 when it has no row). */
+uint32_t cmt_memr_addr_offences(const cmt_memr_t *memR,
+                                const uint8_t *addr, size_t addr_len);
+
+/**
  * reactor.go:150-187 — `Receive(envelope)`, preceded by the p2p decode
  * of the header. `peer_p2p_id`/`_len` is `e.Src.ID()` (:160-162), used
  * only for the log line; may be NULL/0. The slot need not be present:
@@ -371,7 +497,9 @@ int cmt_memr_remove_peer(cmt_memr_t *memR, int peer_slot);
  *         transaction was offered to the mempool — a refused transaction
  *         is logged (:168-178), never returned; CMT_REJECT when the bytes
  *         did not decode, exceeded the capacity, or were not a `Txs`
- *         (the peer has been stopped for error); CMT_FAULT on NULL or a
+ *         (the peer has been stopped for error), or — BUGS.md Z-39 — the
+ *         peer exhausted its refusal budget on this message (stopped; the
+ *         rest of the message was not checked); CMT_FAULT on NULL or a
  *         FAULT from `cmt_mem_check_tx`.
  */
 int cmt_memr_receive(cmt_memr_t *memR, int peer_slot,

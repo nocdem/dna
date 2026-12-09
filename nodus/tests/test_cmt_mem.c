@@ -1498,6 +1498,63 @@ static int t_keep_invalid_txs_in_cache(void)
     return 0;
 }
 
+/* BUGS.md Z-39 — what the reactor's refusal accounting reads from
+ * cmt_mem_check_tx. The reactor (cmt_memr_receive) counts an offence from
+ * the application's response CODE, so the mempool must hand it back for a
+ * first-time refusal (resCbFirstTime, :454-469 — the response is stored
+ * in `*out_res` whether the tx was admitted or not) and must leave it 0
+ * for a refusal that never reached the application (ErrTxInCache,
+ * :257-268). A port's own case — the reference's CheckTx returns the
+ * response only through the callback.
+ * HOW IT CAN FALSELY PASS: the stand-in application answers code 2 for a
+ * tx without `=`; a mempool that zeroed `*out_res` on the refusal path
+ * would fail the first check, one that copied a stale response on the
+ * cache path would fail the second. */
+static int t_z39_refusal_code_reaches_caller(void)
+{
+    fx_t                       *fx = (fx_t *)calloc(1, sizeof(*fx));
+    cmt_mem_response_check_tx_t res;
+    cmt_mem_error_t             err;
+    static const uint8_t        bad[] = { 'n', 'o', 'p' };
+
+    CHECK(fx != NULL, "alloc");
+    fx_prepare(fx);
+    CHECK(fx_init(fx) == CMT_OK, "mempool");
+    memset(&res, 0xFF, sizeof(res));
+    CHECK(check_one(&fx->mem, bad, sizeof(bad), &res, &err) == CMT_OK,
+          "a first-time refusal is a served CheckTx");
+    CHECK(res.code == 2u, "and its code reaches the caller");
+    CHECK(cmt_mem_size(&fx->mem) == 0, "nothing was admitted");
+    OK();
+
+    /* keep_invalid_txs_in_cache is false: the refusal removed the cache
+     * entry, so the second send is a first-time check again and is
+     * answered by the application again */
+    memset(&res, 0xFF, sizeof(res));
+    CHECK(check_one(&fx->mem, bad, sizeof(bad), &res, &err) == CMT_OK && res.code == 2u,
+          "the same bytes sent again are refused by the application again");
+    OK();
+    fx_free(fx);
+    free(fx);
+
+    /* a refusal that never reaches the application carries no code */
+    fx = (fx_t *)calloc(1, sizeof(*fx));
+    CHECK(fx != NULL, "alloc");
+    fx_prepare(fx);
+    fx->cfg.keep_invalid_txs_in_cache = true;
+    CHECK(fx_init(fx) == CMT_OK, "mempool, refused txs stay cached");
+    CHECK(check_one(&fx->mem, bad, sizeof(bad), &res, &err) == CMT_OK && res.code == 2u,
+          "first send: refused by the application");
+    memset(&res, 0xFF, sizeof(res));
+    CHECK(check_one(&fx->mem, bad, sizeof(bad), &res, &err) == CMT_REJECT &&
+          err.kind == CMT_MEM_ERR_TX_IN_CACHE, "second send: ErrTxInCache");
+    CHECK(res.code == 0u, "the response is zero: nothing to count");
+    OK();
+    fx_free(fx);
+    free(fx);
+    return 0;
+}
+
 /* clist_mempool_test.go:376-418 — TestTxsAvailable. `ensureFire` /
  * `ensureNoFire` (:83-99) wait on the channel with a timeout; here the
  * channel is the callback and the count is read at once. */
@@ -2144,6 +2201,8 @@ int main(void)
         { "sync_recheck_tx_return_error (TestMempoolSyncRecheckTxReturnError)",
           t_sync_recheck_tx_return_error },
         { "small_methods",                              t_small_methods },
+        { "z39_refusal_code_reaches_caller (Z-39: what the reactor's accounting reads)",
+          t_z39_refusal_code_reaches_caller },
     };
     size_t i;
     size_t n = sizeof(cases) / sizeof(cases[0]);
