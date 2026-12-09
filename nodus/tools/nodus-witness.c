@@ -56,6 +56,7 @@
 #include "witness/nodus_witness_ipc.h"
 #include "witness/nodus_witness_p2p.h"
 #include "witness/nodus_witness_network_file.h"
+#include "witness/nodus_witness_read_svc.h"   /* HF-11 P4: the read service */
 #include "crypto/nodus_identity.h"
 #include "crypto/utils/qgp_log.h"
 
@@ -357,6 +358,13 @@ int main(int argc, char **argv) {
 
     if (w->db && core_dbs_present(config.data_path))
         write_genesis_marker(config.data_path);
+
+    /* HF-11 P4 (Z-34): client reads run on reader threads, off the
+     * consensus loop. The limits are this node's settings (the defaults are
+     * a proposal, nodus_witness_read_svc.h); the service starts once the
+     * chain database is open (nodus_witness_tick delivers its answers). */
+    (void)nodus_witness_read_svc_configure(w, NODUS_READ_SVC_DEFAULT_READERS,
+                                           NODUS_READ_SVC_DEFAULT_QUEUE);
 
     if (nodus_witness_ipc_listen(ipc, sock_path) != 0) {
         fprintf(stderr, "NODUS_WITNESS: cannot listen on %s (the lines above "

@@ -14,6 +14,7 @@
  */
 
 #include "witness/nodus_witness_handlers.h"
+#include "witness/nodus_witness_read_svc.h"  /* HF-11 P4: the read sink + service */
 #include "witness/nodus_witness_db.h"
 #include "witness/nodus_witness_p2p.h"    /* bonded set + signed ADDR (F5) */
 #include "witness/nodus_witness_merkle.h"
@@ -135,7 +136,7 @@ static void send_error(struct nodus_tcp_conn *conn, uint32_t txn_id,
     uint8_t buf[512];
     size_t len = 0;
     if (nodus_t2_error(txn_id, code, msg, buf, sizeof(buf), &len) == 0)
-        nodus_tcp_send(conn, buf, len);
+        nodus_read_reply_send(conn, buf, len);
 }
 
 /* ── CBOR arg decoding helpers ───────────────────────────────────── */
@@ -298,7 +299,7 @@ static void handle_dnac_supply(nodus_witness_t *w,
 
     size_t rlen = cbor_encoder_len(&enc);
     if (rlen > 0) {
-        nodus_tcp_send(conn, buf, rlen);
+        nodus_read_reply_send(conn, buf, rlen);
     } else {
         send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
                     "response buffer overflow");
@@ -893,7 +894,7 @@ static void dnac_utxo_answer_send(nodus_witness_t *w,
 
     size_t rlen = cbor_encoder_len(&enc);
     if (rlen > 0) {
-        nodus_tcp_send(conn, buf, rlen);
+        nodus_read_reply_send(conn, buf, rlen);
     } else {
         send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
                     "response buffer overflow");
@@ -1315,7 +1316,7 @@ static void handle_dnac_msig_addr_history(nodus_witness_t *w,
                    emsg);
         return;
     }
-    nodus_tcp_send(conn, frame, frame_len);
+    nodus_read_reply_send(conn, frame, frame_len);
     free(frame);
 }
 
@@ -1559,7 +1560,7 @@ static void handle_dnac_balance(nodus_witness_t *w,
                    emsg);
         return;
     }
-    nodus_tcp_send(conn, frame, frame_len);
+    nodus_read_reply_send(conn, frame, frame_len);
     free(frame);
 }
 
@@ -1825,7 +1826,7 @@ static void handle_dnac_addr_history(nodus_witness_t *w,
                    emsg);
         return;
     }
-    nodus_tcp_send(conn, frame, frame_len);
+    nodus_read_reply_send(conn, frame, frame_len);
     free(frame);
 }
 
@@ -1998,7 +1999,7 @@ static void dlg_v2_reply(nodus_witness_t *w, struct nodus_tcp_conn *conn,
     }
     size_t rlen = cbor_encoder_len(&enc);
     if (rlen > 0) {
-        nodus_tcp_send(conn, buf, rlen);
+        nodus_read_reply_send(conn, buf, rlen);
     } else {
         send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
                     "response buffer overflow");
@@ -2156,7 +2157,7 @@ static void handle_dnac_delegations(nodus_witness_t *w,
 
     size_t rlen = cbor_encoder_len(&enc);
     if (rlen > 0) {
-        nodus_tcp_send(conn, buf, rlen);
+        nodus_read_reply_send(conn, buf, rlen);
     } else {
         send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
                     "response buffer overflow");
@@ -2436,7 +2437,7 @@ static void handle_dnac_token_list(nodus_witness_t *w,
 
     size_t rlen = cbor_encoder_len(&enc);
     if (rlen > 0) {
-        nodus_tcp_send(conn, buf, rlen);
+        nodus_read_reply_send(conn, buf, rlen);
     } else {
         send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
                     "response buffer overflow");
@@ -2619,7 +2620,7 @@ static void handle_dnac_ruleset_info(nodus_witness_t *w,
     cbor_encode_cstr(&enc, "ng");  cbor_encode_uint(&enc, ng);
     cbor_encode_cstr(&enc, "nh");  cbor_encode_uint(&enc, nh);
     size_t rlen = cbor_encoder_len(&enc);
-    if (rlen > 0) nodus_tcp_send(conn, buf, rlen);
+    if (rlen > 0) nodus_read_reply_send(conn, buf, rlen);
     else send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
                     "response buffer overflow");
 }
@@ -2717,7 +2718,7 @@ static void handle_dnac_name_lookup(nodus_witness_t *w,
     }
     cbor_encode_cstr(&enc, "ch"); cbor_encode_uint(&enc, tip);
     size_t rlen = cbor_encoder_len(&enc);
-    if (rlen > 0) nodus_tcp_send(conn, buf, rlen);
+    if (rlen > 0) nodus_read_reply_send(conn, buf, rlen);
     else send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
                     "response buffer overflow");
 }
@@ -2797,7 +2798,7 @@ static void handle_dnac_name_of(nodus_witness_t *w,
     }
     cbor_encode_cstr(&enc, "ch"); cbor_encode_uint(&enc, tip);
     size_t rlen = cbor_encoder_len(&enc);
-    if (rlen > 0) nodus_tcp_send(conn, buf, rlen);
+    if (rlen > 0) nodus_read_reply_send(conn, buf, rlen);
     else send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
                     "response buffer overflow");
 }
@@ -3853,7 +3854,7 @@ static void handle_dnac_token_info(nodus_witness_t *w,
 
     size_t rlen = cbor_encoder_len(&enc);
     if (rlen > 0) {
-        nodus_tcp_send(conn, buf, rlen);
+        nodus_read_reply_send(conn, buf, rlen);
     } else {
         send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
                     "response buffer overflow");
@@ -4479,7 +4480,7 @@ static void handle_dnac_validator_list_query(nodus_witness_t *w,
 
     size_t rlen = cbor_encoder_len(&enc);
     if (rlen > 0) {
-        nodus_tcp_send(conn, buf, rlen);
+        nodus_read_reply_send(conn, buf, rlen);
     } else {
         send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
                     "response buffer overflow");
@@ -7841,11 +7842,66 @@ static int evm_dispatch(nodus_witness_t *w, struct nodus_tcp_conn *conn,
  * Dispatch router
  * ════════════════════════════════════════════════════════════════════ */
 
+/* HF-11 P4 (Z-34): run the handler of one read method. Called by a read
+ * service reader (nodus_witness_read_svc.c) on its private context, inside
+ * its ONE read transaction, with `conn` a shell that carries only the
+ * requester's identity; the frames the handler sends are kept by the sink
+ * (nodus_read_reply_send). The very functions the loop's router runs below,
+ * so the bytes are the same for the same database state. */
+int nodus_witness_read_method_run(nodus_witness_t *w,
+                                  struct nodus_tcp_conn *conn,
+                                  const uint8_t *payload, size_t len,
+                                  nodus_read_method_t m, uint32_t txn_id) {
+    switch (m) {
+    case NODUS_READ_M_SUPPLY:
+        handle_dnac_supply(w, conn, txn_id); break;
+    case NODUS_READ_M_UTXO:
+        handle_dnac_utxo(w, conn, payload, len, txn_id); break;
+    case NODUS_READ_M_MSIG_UTXO:
+        handle_dnac_msig_utxo(w, conn, payload, len, txn_id); break;
+    case NODUS_READ_M_MSIG_ADDR_HISTORY:
+        handle_dnac_msig_addr_history(w, conn, payload, len, txn_id); break;
+    case NODUS_READ_M_ADDR_HISTORY:
+        handle_dnac_addr_history(w, conn, payload, len, txn_id); break;
+    case NODUS_READ_M_BALANCE:
+        handle_dnac_balance(w, conn, payload, len, txn_id); break;
+    case NODUS_READ_M_DELEGATIONS:
+        handle_dnac_delegations(w, conn, payload, len, txn_id); break;
+    case NODUS_READ_M_TOKEN_LIST:
+        handle_dnac_token_list(w, conn, txn_id); break;
+    case NODUS_READ_M_TOKEN_INFO:
+        handle_dnac_token_info(w, conn, payload, len, txn_id); break;
+    case NODUS_READ_M_RULESET_INFO:
+        handle_dnac_ruleset_info(w, conn, txn_id); break;
+    case NODUS_READ_M_NAME_LOOKUP:
+        handle_dnac_name_lookup(w, conn, payload, len, txn_id); break;
+    case NODUS_READ_M_NAME_OF:
+        handle_dnac_name_of(w, conn, payload, len, txn_id); break;
+    case NODUS_READ_M_VALIDATOR_LIST:
+        handle_dnac_validator_list_query(w, conn, payload, len, txn_id);
+        break;
+    default:
+        return -1;
+    }
+    return 0;
+}
+
 void nodus_witness_handle_dnac(nodus_witness_t *w,
                                 struct nodus_tcp_conn *conn,
                                 const uint8_t *payload, size_t len,
                                 const char *method, uint32_t txn_id) {
     if (!w || !conn || !payload || !method) return;
+
+    /* HF-11 P4 (Z-34): a read method goes to the read service's reader
+     * threads when the service runs and can answer this connection later;
+     * otherwise (no service, no way to identify the connection) it is
+     * answered here, below, as before. */
+    {
+        nodus_read_method_t rm = nodus_read_method_of(method);
+        if (rm != NODUS_READ_M_NONE &&
+            nodus_witness_read_svc_route(w, conn, payload, len, rm, txn_id))
+            return;
+    }
 
     if (strcmp(method, "dnac_spend") == 0) {
         handle_dnac_spend(w, conn, payload, len, txn_id);

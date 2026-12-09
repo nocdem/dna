@@ -624,6 +624,32 @@ typedef struct nodus_witness {
      *  nodus_witness_close; node-local, never read by a consensus path. */
     struct nodus_state_proof_service *state_proof;
 
+    /** HF-11 P4 (Z-34, nodus_witness_read_svc.h): the client READ service -
+     *  the read-only dnac_* methods answered on reader threads. NULL = not
+     *  running (the router answers inline). `read_readers` / `read_queue_cap`
+     *  are the node's limits (0 = not configured); `read_db_seen` is the
+     *  database handle the last start attempt was made against (compared by
+     *  address only): a replaced handle restarts the service, a failed start
+     *  is not retried on the same handle. Loop-thread only; node-local,
+     *  never read by a consensus path. */
+    struct nodus_read_svc *read_svc;
+    unsigned    read_readers;
+    unsigned    read_queue_cap;
+    const void *read_db_seen;
+    /** 1 on a reader thread's private context (nodus_witness_read_svc.c):
+     *  its connection is read-only and holds ONE read transaction while a
+     *  handler runs, so the "no ledger transaction is open" test of
+     *  nodus_witness_supply_view_get reads "the reader's own transaction
+     *  is open" there. Always 0 on the loop's witness. */
+    bool        reader_ctx;
+    /** The session (public key, token) of the request being dispatched, set
+     *  by nodus_witness_dispatch_dnac_session around the router call and
+     *  NULL otherwise (loop thread only): how a read answered later finds
+     *  its connection in a transport that carries no per-connection
+     *  identity (the combined server's client port). */
+    const uint8_t *req_sess_pk;
+    const uint8_t *req_sess_token;
+
     /* P2P-PORT F5 — the startup chain-id quorum quarantine (Fix 3:
      * activated_at_sec, quarantined, chain_dissent_* / chain_agree_*) is
      * DELETED (witness-port session design §2R4 P1): a 4004 session whose
@@ -981,6 +1007,21 @@ void nodus_witness_dispatch_dnac(nodus_witness_t *witness,
                                  struct nodus_tcp_conn *conn,
                                  const uint8_t *payload, size_t payload_len,
                                  const char *method, uint32_t txn_id);
+
+/**
+ * The same, for a transport whose connections carry no identity of their
+ * own (the combined server's client port): `client_pk` / `token` are the
+ * requesting session's key and token (as nodus_witness_handle_cc_collect
+ * gets them). A read answered later by the read service
+ * (nodus_witness_read_svc.h) finds its connection again through
+ * host->find_session_conn(pk, token). Both are only read during the call.
+ */
+void nodus_witness_dispatch_dnac_session(
+        nodus_witness_t *witness, struct nodus_tcp_conn *conn,
+        const uint8_t client_pk[NODUS_PK_BYTES],
+        const uint8_t token[NODUS_SESSION_TOKEN_LEN],
+        const uint8_t *payload, size_t payload_len,
+        const char *method, uint32_t txn_id);
 
 /* ── Governance approvals (decision 2026-09-26-cc-approval-via-own-node.md) */
 

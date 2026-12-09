@@ -976,8 +976,20 @@ int nodus_witness_supply_view_get(nodus_witness_t *w,
 
     /* Committed state only: an open ledger transaction on this (single)
      * connection would let these reads see a block that is not committed
-     * yet (nodus_witness_v3_block_build makes the same check). */
-    if (sqlite3_get_autocommit(w->db) == 0) {
+     * yet (nodus_witness_v3_block_build makes the same check).
+     *
+     * A read service reader (nodus_witness_read_svc.h, w->reader_ctx) is the
+     * other way round: its connection is read-only and cannot hold a ledger
+     * transaction, and the handler runs inside the ONE read transaction the
+     * reader opened, so "committed state only" is the reader's own
+     * transaction being open - the reads below are then one snapshot. */
+    if (w->reader_ctx) {
+        if (sqlite3_get_autocommit(w->db) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "%s", "supply_view: the reader's read "
+                          "transaction is not open");
+            return -1;
+        }
+    } else if (sqlite3_get_autocommit(w->db) == 0) {
         QGP_LOG_ERROR(LOG_TAG, "%s", "supply_view: a ledger transaction is "
                       "in progress");
         return -1;
