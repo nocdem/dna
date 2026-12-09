@@ -4411,6 +4411,18 @@ static int rtn_leg_inputs(const dna_env_view_t *env, uint16_t leg,
     }
 }
 
+/* Contract: nodus_witness_runtime.h. */
+int nodus_rt_core_leg_input_keys(const dna_env_view_t *env, uint16_t leg,
+                                 const uint8_t **ins, uint8_t *n) {
+    rtn_spend_call_t c;
+    if (!env || !ins || !n || leg >= env->leg_count) return -1;
+    int ic = rtn_leg_inputs(env, leg, &c);
+    if (ic != 1) return ic;
+    *ins = c.ins;
+    *n = c.in_count;
+    return 1;
+}
+
 void nodus_rt_core_utxo_read_req(nodus_rt_read_req_t *req,
                                  const uint8_t nullifier[64]) {
     memset(req, 0, sizeof(*req));

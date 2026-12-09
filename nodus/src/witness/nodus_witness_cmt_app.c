@@ -779,10 +779,23 @@ done:
  *  NODUS_V2_TX_ERR_DECODE numerically — pre-HF-4, unchanged here.) A new
  *  CheckTx code takes a value unused by both spaces. */
 #define NODUS_CMT_APP_CODE_GENERATION ((uint32_t)100)
+/** BUGS.md Z-49 (Kurultay 58): the refused envelope's native CORE leg names
+ *  an input that is not in committed state - answered BEFORE any signature
+ *  work. A CheckTx-only class (mempool-only like the code above): the dry
+ *  run carries it in its own field, never as a nodus_v2_tx_code_t member
+ *  (item codes are results-hashed), so no block ever records it. */
+#define NODUS_CMT_APP_CODE_INPUT_ABSENT ((uint32_t)101)
 _Static_assert(NODUS_CMT_APP_CODE_GENERATION != NODUS_CMT_APP_CODE_REJECTED &&
                NODUS_CMT_APP_CODE_GENERATION >
                    (uint32_t)NODUS_V2_TX_ERR_AUTHBIND,
                "the CheckTx generation code collides with another code");
+_Static_assert(NODUS_CMT_APP_CODE_INPUT_ABSENT !=
+                   NODUS_CMT_APP_CODE_GENERATION &&
+               NODUS_CMT_APP_CODE_INPUT_ABSENT !=
+                   NODUS_CMT_APP_CODE_REJECTED &&
+               NODUS_CMT_APP_CODE_INPUT_ABSENT >
+                   (uint32_t)NODUS_V2_TX_ERR_AUTHBIND,
+               "the CheckTx input-absent code collides with another code");
 /* Nodus EVM: no time-windowed CheckTx EVM budget — the reference has no such
  * clock read (docs/plans/decisions/2026-09-25-consensus-clock-scope-correction.md). */
 
@@ -1125,6 +1138,13 @@ static int app_check_envelope(nodus_cmt_app_ledger_t *ctx,
     if (drc != 0) {
         QGP_LOG_DEBUG(LOG_TAG, "check_tx refused by the dry run (item code "
                       "%u): %s", (unsigned)dry->code, reason);
+        if (dry->input_absent) {
+            /* Z-49: its own CheckTx code; set here, kept by the caller
+             * (nodus_cmt_app_check_tx writes REJECTED only over 0).
+             * Never entered into the verified-auth cache: that store
+             * below runs only for an ADMITTED entry. */
+            res->code = NODUS_CMT_APP_CODE_INPUT_ABSENT;
+        }
         app_refuse_log(res, "dry run item code %u: %s",
                        (unsigned)dry->code, reason);
         *refused = true;
@@ -1287,7 +1307,10 @@ int nodus_cmt_app_check_tx(void *vctx, const cmt_mem_request_check_tx_t *req,
         return CMT_FAULT;                /* node-local: never a verdict  */
     }
     if (refused) {
-        res->code = NODUS_CMT_APP_CODE_REJECTED;
+        if (res->code == 0) {            /* a refusal site that chose its
+                                          * own class (Z-49) keeps it    */
+            res->code = NODUS_CMT_APP_CODE_REJECTED;
+        }
         if (res->log[0] == '\0') {       /* every refusal site above
                                           * writes one; fail closed on
                                           * text, never on the verdict  */

@@ -1288,7 +1288,10 @@ int nodus_witness_v2_apply_block(nodus_witness_t *w, nodus_v2_block_t *blk);
  *   (ownership, access mode, auth-kind allowlist, per-domain quota) →
  *   the HF-1 gas-price fee rule at tip + 1 (`env_gas_price_check`;
  *   inert while no GAS_PRICE_RAW_PER_UNIT row is active) →
- *   meter reservation against a FRESH block budget → authorization
+ *   meter reservation against a FRESH block budget → (BUGS.md Z-49, this
+ *   dry run ONLY: every input of the native CORE leg must exist in
+ *   committed state, else -1 with `input_absent` and no signature work)
+ *   → authorization
  *   (the runtime's own auth hook, env_authorize_legs) → per leg:
  *   read_plan + mediated reads + native exec + strict effect decode +
  *   effect charge + the adapter's validate / probe / precondition

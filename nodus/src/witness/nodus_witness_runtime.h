@@ -1745,6 +1745,20 @@ void nodus_rt_core_utxo_read_req(nodus_rt_read_req_t *req,
 void nodus_rt_core_pool_read_req(nodus_rt_read_req_t *req);
 
 /**
+ * The UTXO input keys of one CORE leg's call - the existing transfer-
+ * section parse (rtn_leg_inputs) behind an exported name, so the CheckTx
+ * input-existence pre-check (BUGS.md Z-49) has no second parser. Covers
+ * SPEND, BURN, TOKEN_CREATE, NAME_REGISTER, SYSFUND and EVMFUND.
+ * @param ins  set to the `*n` 64-byte keys (ascending), pointing INTO the
+ *             envelope view's buffer - valid while `env` is
+ * @return 1 inputs found; 0 the leg's op carries no inputs; -1 the call
+ *         does not parse (or a bad argument). A caller treats 0 and -1
+ *         alike: nothing to check.
+ */
+int nodus_rt_core_leg_input_keys(const dna_env_view_t *env, uint16_t leg,
+                                 const uint8_t **ins, uint8_t *n);
+
+/**
  * P_fee, the ONE predicate CheckTx and the charge share (plan §8.3,
  * revision 1 Sol row 11): take the envelope's first CORE leg that carries
  * inputs; walk its inputs in list (ascending nullifier) order; the first
