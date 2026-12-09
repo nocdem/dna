@@ -2119,6 +2119,8 @@ int nodus_cmt_node_init(nodus_cmt_node_t *n, nodus_witness_t *w,
     if (cmt_mempool_config_default(&n->mem_config) != CMT_OK) {
         goto fail;
     }
+    /* Z-49: a refused input-absent entry must not stay in the duplicate cache */
+    n->mem_config.keep_invalid_txs_in_cache = false;
     n->mem = (cmt_mem_t *)calloc(1, sizeof(*n->mem));
     n->mem_ctx.det = (cmt_pb_exec_tx_result_t *)
         calloc(n->limits.max_txs, sizeof(cmt_pb_exec_tx_result_t));
