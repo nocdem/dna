@@ -390,9 +390,12 @@ typedef struct {
 
     /* BUGS.md Z-39 C1 (2) — the per-committed-height work counter of
      * non-exempt 4004 gossip (see `nodus_cmt_app_gossip_begin`). NODE
-     * SETTINGS: `gossip_work_cap` (0 = no cap) is set by the host. Both
-     * are added to from the gossip thread and reset by the commit thread,
-     * hence _Atomic. */
+     * SETTINGS: `gossip_work_cap` (0 = no cap) is set by the host. Today
+     * the 4004 gossip receive (nodus_witness_p2p_poll) and Commit (the
+     * consensus tick) run in turn on the one witness loop thread
+     * (nodus_witness.c main loop), like every row of this context; the
+     * _Atomic type only keeps the counters safe if an RPC-thread CheckTx
+     * ever reads them, and is not a statement that two threads write. */
     _Atomic uint64_t                gossip_work_cap;
     _Atomic uint64_t                gossip_work_used;
 
