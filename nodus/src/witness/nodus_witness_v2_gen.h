@@ -1103,6 +1103,45 @@ int nodus_witness_v2_gen_seed_outputs(
         nodus_witness_t *w, const nodus_v2_gen_config_t *cfg,
         const uint8_t source_commit[NODUS_V2_GEN_SRCCOMMIT_LEN]);
 
+/** Capacity of the genesis-manifest buffer
+ *  nodus_witness_v2_gen_seed_from_doc fills. */
+#define NODUS_V2_GEN_MANIFEST_MAX 8192
+
+/**
+ * Z-07 (HF-11 P1) — THE ONE writer of a chain's genesis-time ledger rows,
+ * shared by the producer (derive_v3) and a joiner's bundle adopt
+ * (nodus_witness_v2_bundle_apply), so the two cannot disagree. From the
+ * document `cfg` ALONE — never from carried rows — on a FRESH chain
+ * database (create_chain_db, nothing seeded):
+ *   v3_validate(cfg) → source_commit → distribution snapshot root →
+ *   v2_successor = 1 → schema ladder to the live rung →
+ *   nodus_chain_config_db_migrate → the SYSTEM seed (validators,
+ *   validator_stats, supply_tracking, chain_config_history, the treasury
+ *   pools, the must-be-empty assertions, the genesis outputs) →
+ *   vset_commit_genesis → domreg_init_genesis → the supply read-back →
+ *   the genesis manifest (snap_root, source_commit, supply, domain
+ *   manifests) → the epoch-0 validator-set hash.
+ * It does NOT run nodus_witness_v2_genesis_cmt and does NOT store the
+ * document; the caller does both, in its own order. `cfg` may be an
+ * unfinished document (producer) or a completed one (joiner): the
+ * source_commit blanks chain_id and app_hash, and nothing else here reads
+ * them. Pure function of `cfg` plus the fresh database: no clock, no
+ * randomness, no environment.
+ *
+ * @param manifest_out  receives the encoded genesis manifest
+ * @param manifest_cap  its capacity (NODUS_V2_GEN_MANIFEST_MAX)
+ * @param manifest_len  receives the manifest length
+ * @param vsh_out       receives the 64-byte epoch-0 validator-set hash
+ * @return 0 / -1 (a refusal or a database fault, logged). On -1 the
+ *         database holds a partial seed: the caller discards it.
+ */
+int nodus_witness_v2_gen_seed_from_doc(nodus_witness_t *w2,
+                                       const nodus_v2_gen_config_t *cfg,
+                                       uint8_t *manifest_out,
+                                       size_t manifest_cap,
+                                       size_t *manifest_len,
+                                       uint8_t vsh_out[64]);
+
 #ifdef __cplusplus
 }
 #endif

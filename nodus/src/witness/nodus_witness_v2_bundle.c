@@ -4,9 +4,10 @@
  *
  * Contract, layout and the integrity model are in the header. This file
  * is a CONTAINER codec: it serializes already-canonical committed row
- * bytes in PRIMARY-KEY order and replays them into a fresh DB. It
- * computes NO consensus value; the joiner's genesis re-derivation and
- * the local pin comparison are the integrity check.
+ * bytes in PRIMARY-KEY order. It computes NO consensus value. A joiner
+ * does not replay the carried rows (Z-07): it derives its own with the
+ * producer's seeder and compares the two serializations byte for byte;
+ * the pin and the app_hash check bind the document and the root.
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
@@ -124,13 +125,6 @@ static uint32_t rd_u32(rdr_t *r) {
     return r->err ? 0 : ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
                         ((uint32_t)b[2] << 8) | b[3];
 }
-static int64_t rd_i64(rdr_t *r) {
-    uint8_t b[8]; rd_take(r, b, 8);
-    if (r->err) return 0;
-    uint64_t u = 0;
-    for (int i = 0; i < 8; i++) u = (u << 8) | b[i];
-    return (int64_t)u;
-}
 
 /* ── table (de)serialization ─────────────────────────────────────────── */
 
@@ -224,93 +218,45 @@ static int serialize_table(sqlite3 *db, const bundle_table_t *t, sink_t *s) {
     return 0;
 }
 
-/* Replay one table's rows into a FRESH (empty) table via positional
- * INSERT. SELECT * emits columns in schema order and INSERT ... VALUES
- * consumes them in schema order, so the positional round-trip is exact
- * without carrying column names. */
-static int apply_table(sqlite3 *db, rdr_t *r) {
+/* Walk one carried table WITHOUT writing it (Z-07): the frame has to be
+ * walked to find the document at its tail, and the table must be the one
+ * the fixed layout puts at this position. The rows themselves are never
+ * planted — the joiner derives its own and compares the two serialized
+ * sections byte for byte (nodus_witness_v2_bundle_apply). */
+static int skip_table(rdr_t *r, const char *want_name) {
     uint16_t nl = rd_u16(r);
     if (r->err || nl == 0 || nl > 128) return -1;
     char name[129];
     rd_take(r, name, nl);
     if (r->err) return -1;
     name[nl] = '\0';
-
-    /* Only the fixed bundle tables are accepted — a bundle naming any
-     * other table is rejected (never a generic INSERT into anything). */
-    int known = 0;
-    for (size_t i = 0; i < BUNDLE_N_TABLES; i++)
-        if (strcmp(BUNDLE_TABLES[i].name, name) == 0) { known = 1; break; }
-    if (!known) return -1;
+    if (strcmp(name, want_name) != 0) return -1;
 
     uint32_t nrows = rd_u32(r);
     uint16_t ncols = rd_u16(r);
     if (r->err || ncols == 0 || ncols > 4096) return -1;
 
-    uint16_t schema_cols = 0;
-    if (table_ncols(db, name, &schema_cols) != 0 || schema_cols != ncols)
-        return -1;
-
-    /* Fresh-DB guard: create_chain_db may seed a base row (e.g.
-     * supply_tracking id=1). Clear the target before planting so the
-     * bundle rows are the ONLY rows and no INSERT collides. The joiner
-     * runs this inside its own BEGIN, so a partial apply rolls back. */
-    {
-        char del[128];
-        snprintf(del, sizeof(del), "DELETE FROM %s", name);
-        if (sqlite3_exec(db, del, NULL, NULL, NULL) != SQLITE_OK) return -1;
-    }
-
-    /* INSERT INTO <name> VALUES (?1,...,?ncols) — positional. */
-    char sql[512];
-    int off = snprintf(sql, sizeof(sql), "INSERT INTO %s VALUES (", name);
-    for (uint16_t c = 0; c < ncols; c++) {
-        int w = snprintf(sql + off, sizeof(sql) - (size_t)off,
-                         "%s?%u", c ? "," : "", (unsigned)(c + 1));
-        if (w < 0 || (size_t)(off + w) >= sizeof(sql)) return -1;
-        off += w;
-    }
-    if ((size_t)off + 2 >= sizeof(sql)) return -1;
-    sql[off++] = ')'; sql[off] = '\0';
-
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
-
-    int ok = 0;
     for (uint32_t row = 0; row < nrows; row++) {
-        sqlite3_reset(st);
-        sqlite3_clear_bindings(st);
         for (uint16_t c = 0; c < ncols; c++) {
             uint8_t ty = 0;
             rd_take(r, &ty, 1);
-            if (r->err) goto done;
+            if (r->err) return -1;
             switch (ty) {
-            case 0: sqlite3_bind_null(st, c + 1); break;
-            case 1: sqlite3_bind_int64(st, c + 1, rd_i64(r)); break;
+            case 0: break;
+            case 1: rd_take(r, NULL, 8); break;
             case 2:
             case 3: {
                 uint32_t len = rd_u32(r);
-                if (r->err || r->off + len > r->len) { r->err = 1; goto done; }
-                const uint8_t *p = r->p + r->off;
-                if (ty == 2)
-                    sqlite3_bind_text(st, c + 1, (const char *)p,
-                                      (int)len, SQLITE_TRANSIENT);
-                else
-                    sqlite3_bind_blob(st, c + 1, p, (int)len,
-                                      SQLITE_TRANSIENT);
-                r->off += len;
+                if (r->err || len > r->len - r->off) return -1;
+                rd_take(r, NULL, len);
                 break;
             }
-            default: r->err = 1; goto done;
+            default: return -1;
             }
-            if (r->err) goto done;
+            if (r->err) return -1;
         }
-        if (sqlite3_step(st) != SQLITE_DONE) goto done;
     }
-    ok = 1;
-done:
-    sqlite3_finalize(st);
-    return ok ? 0 : -1;
+    return 0;
 }
 
 /* ── the version-3 genesis document (D-24 rev 4 (2)) ──────────────────── */
@@ -358,9 +304,14 @@ static int ensure_bundle_table(sqlite3 *db) {
         NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
 }
 
-int nodus_witness_v2_bundle_persist(nodus_witness_t *w) {
-    if (!w || !w->db) return -1;
-    if (ensure_bundle_table(w->db) != 0) return -1;
+/* Serialize the committed genesis-time state of `w` into one canonical
+ * frame (magic ‖ manifest ‖ the six tables ‖ the stored document). The ONE
+ * serializer: persist stores its output, and a joiner's apply compares its
+ * own output with the frame it received (Z-07). Caller frees *out. */
+static int bundle_build(nodus_witness_t *w, uint8_t **out, size_t *out_len) {
+    if (!w || !w->db || !out || !out_len) return -1;
+    *out = NULL;
+    *out_len = 0;
 
     /* the committed genesis manifest bytes (v2_manifests, committed
      * height 0, lowest seq — the authoritative genesis manifest). */
@@ -424,37 +375,51 @@ int nodus_witness_v2_bundle_persist(nodus_witness_t *w) {
         free(doc);
     }
     if (s.err) { free(s.buf); return -1; }
+    *out = s.buf;
+    *out_len = s.len;
+    return 0;
+}
 
-    /* Idempotent: a matching row is success; a differing row is a fault
-     * (two derivations of the same genesis must serialize identically). */
+/* Store `buf` as the singleton bundle row. Idempotent: a matching row is
+ * success; a differing row is a fault (two derivations of the same
+ * genesis must serialize identically). */
+static int bundle_store(nodus_witness_t *w, const uint8_t *buf, size_t len) {
+    if (!w || !w->db || !buf || len == 0) return -1;
+    if (ensure_bundle_table(w->db) != 0) return -1;
     {
         uint8_t *existing = NULL;
         size_t elen = 0;
         int grc = nodus_witness_v2_bundle_get(w, &existing, &elen);
         if (grc == 0) {
-            int same = (elen == s.len &&
-                        memcmp(existing, s.buf, s.len) == 0);
+            int same = (elen == len && memcmp(existing, buf, len) == 0);
             free(existing);
-            free(s.buf);
             return same ? 0 : -1;
         }
-        if (grc < 0) { free(s.buf); return -1; }
+        if (grc < 0) return -1;
     }
 
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(w->db,
             "INSERT INTO v2_genesis_bundle (id, bundle) VALUES (1, ?1)",
-            -1, &st, NULL) != SQLITE_OK) {
-        free(s.buf);
+            -1, &st, NULL) != SQLITE_OK)
         return -1;
-    }
-    sqlite3_bind_blob(st, 1, s.buf, (int)s.len, SQLITE_STATIC);
+    sqlite3_bind_blob(st, 1, buf, (int)len, SQLITE_STATIC);
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
-    free(s.buf);
     if (rc != SQLITE_DONE) return -1;
-    QGP_LOG_INFO(LOG_TAG, "genesis bundle persisted (%zu bytes)", s.len);
+    QGP_LOG_INFO(LOG_TAG, "genesis bundle persisted (%zu bytes)", len);
     return 0;
+}
+
+int nodus_witness_v2_bundle_persist(nodus_witness_t *w) {
+    if (!w || !w->db) return -1;
+    if (ensure_bundle_table(w->db) != 0) return -1;
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (bundle_build(w, &buf, &len) != 0) return -1;
+    int rc = bundle_store(w, buf, len);
+    free(buf);
+    return rc;
 }
 
 int nodus_witness_v2_bundle_get(nodus_witness_t *w,
@@ -519,26 +484,20 @@ int nodus_witness_v2_bundle_apply(nodus_witness_t *w2,
     }
     uint32_t mlen = rd_u32(&r);
     if (r.err || mlen == 0 || r.off + mlen > r.len) return -1;
-    const uint8_t *manifest = r.p + r.off;
-    r.off += mlen;
+    r.off += mlen;          /* the carried manifest: compared at the end */
 
-    /* Whole-adopt atomicity does NOT come from one wrapping SQL
-     * transaction — nodus_witness_v2_genesis_cmt manages its OWN
-     * BEGIN/COMMIT and cannot be nested. It comes from the
-     * scratch-DB-discard contract: nothing is durable until the caller
-     * renames the scratch file up, and the caller clears the scratch on
-     * ANY failure. So the base-table plant runs in its OWN
-     * self-contained transaction, then the derivation steps run outside
-     * any transaction. */
-    if (sqlite3_exec(w2->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
-        return -1;
+    /* Z-07 (HF-11 P1): NOTHING carried is planted. The frame is walked
+     * to its document tail (the six tables are skipped, not written);
+     * everything the joiner's ledger holds is DERIVED from the document
+     * below by the producer's own seeder and then compared, byte for
+     * byte, with what was carried. */
     uint8_t *doc = NULL;
     uint32_t doc_len = 0;
     {
         uint32_t ntab = rd_u32(&r);
         int bad = (r.err || ntab != BUNDLE_N_TABLES);
         for (uint32_t i = 0; !bad && i < ntab; i++)
-            if (apply_table(w2->db, &r) != 0) bad = 1;
+            if (skip_table(&r, BUNDLE_TABLES[i].name) != 0) bad = 1;
         /* R3 W3: the document tail is MANDATORY — there is no
          * version-2 shape for this format any more. */
         if (!bad) {
@@ -554,31 +513,16 @@ int nodus_witness_v2_bundle_apply(nodus_witness_t *w2,
         }
         if (!bad && r.off != r.len) bad = 1;   /* trailing bytes reject  */
         if (bad || r.err) {
-            (void)sqlite3_exec(w2->db, "ROLLBACK", NULL, NULL, NULL);
-            /* HF-6 red-team round 1 close-out: a chain_config lookup
-             * cache warmed inside the rolled-back transaction may hold
-             * rows that are gone — cold, so the next lookup re-reads */
-            w2->chain_config_cache_warm = false;
             free(doc);
             return -1;
         }
     }
-    if (sqlite3_exec(w2->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
-        (void)sqlite3_exec(w2->db, "ROLLBACK", NULL, NULL, NULL);
-        w2->chain_config_cache_warm = false;            /* as above */
-        free(doc);
-        return -1;
-    }
 
-    /* THE PIN IS CHECKED FIRST, BEFORE ANY GENESIS DERIVATION STEP
-     * (migration, document store, vset, domreg, genesis_cmt) — the
-     * base-table plant above has ALREADY been committed into the
-     * scratch database (its own BEGIN IMMEDIATE / COMMIT ran before
-     * this point, because the document sits at the tail of the wire
-     * frame and has to be fully parsed first); the scratch-discard
-     * contract is what makes a rejected bundle leave nothing behind,
-     * not this check by itself (see this function's own doc comment in
-     * nodus_witness_v2_bundle.h).
+    /* THE PIN IS CHECKED FIRST, BEFORE ANY DATABASE WRITE (migration,
+     * seeding, vset, domreg, genesis_cmt, document store). A rejected
+     * pin therefore leaves the scratch database exactly as it was
+     * handed in; every LATER refusal leaves a partly derived scratch
+     * that the caller discards (nodus_witness_v2_bundle.h).
      * nodus_witness_v2_genesis_cmt takes NO pin parameter — it does not
      * know what identity it is being asked to produce — so the check
      * cannot live inside it and must live here, before it is called:
@@ -608,58 +552,49 @@ int nodus_witness_v2_bundle_apply(nodus_witness_t *w2,
         if (!pin_ok) { free(doc); return -1; }
     }
 
-    /* R3 W3 fix (ORCHESTRATOR-caught, delta 6): migrate to S14 and store
-     * the carried document FIRST — before vset_commit_genesis /
-     * domreg_init_genesis / genesis_cmt run at all.
-     *
-     * Root cause, traced by reading the dispatch chain rather than
-     * assumed: nodus_witness_domreg_init_genesis (nodus_witness_domreg.c
-     * :319-340) dispatches every registered runtime's state_init hook;
-     * only CORE has one (nodus_witness_runtime.c:367,
-     * nodus_rt_core_state_init). That hook's own gate
-     * (nodus_witness_v2_pools.c:1194-1203) requires the schema to
-     * ALREADY be S7, S8, S9, S10, S11, S12 or S16 (tokenomics-v3 P1
-     * moved the accepted value from S14 to S15, P2 from S15 to S16) —
-     * and fails CLOSED
-     * with a bare `return -1`, no log line. In the order this function
-     * used before this fix, domreg_init_genesis ran BEFORE
-     * nodus_witness_db_migrate_v2s14, so on a freshly
-     * nodus_witness_create_chain_db'd scratch database (none of those
-     * seven versions) the gate silently refused and
-     * nodus_witness_domreg_init_genesis(w2) != 0 sent bundle_apply
-     * straight to `return -1` here — before migration, storage or
-     * genesis_cmt ever ran. (The "no such table: cmt_blockstore" /
-     * "no genesisDoc row" log lines reported alongside this failure
-     * come from the TEST's OWN precondition check one line above the
-     * CHECK that fails — test_v2_bundle.c:488's `v3_has_doc(jw)`, which
-     * deliberately probes the still-undocumented fresh joiner BEFORE
-     * calling bundle_apply — not from inside this function; correcting
-     * that misattribution here so the next reader does not go looking
-     * for a document read that direction does not take.)
-     *
-     * Fix: migrate to S16 (tokenomics-v3 P1 moved the live rung from
-     * S14 to S15, P2 from S15 to S16; cascades from wherever the scratch
-     * DB already is — nodus_witness_v2_schema.c's ladder) and store the
-     * document FIRST, so the CORE gate already sees S16 by the time
-     * domreg_init_genesis
-     * dispatches to it — THEN snapshots, THEN domreg, THEN the
-     * Comet-lane genesis, matching the order nodus_witness_v2_gen.c's
-     * derive_v3 path already uses for the exact same reason
-     * (:2924-2947, D-17 rev 10 (8)). Each step manages its own
-     * transaction; a failure leaves the scratch DB for the caller to
-     * discard. */
-    /* Nodus EVM: the live rung is S17 (cascades through S16; the EVM tables
-     * empty, the CORE EVM reserve row at 0 — the genesis is unchanged).
-     * HF-6 3a: the live rung is S18 (cascades through S17; adds the empty
-     * v2_validator_roles, which is NOT one of this file's bundle tables,
-     * so apply_table's column-count check is unaffected). HF-7 P1b: the
-     * live rung is S19 (cascades through S18; adds the empty v2_replay,
-     * its index and the nullable v2_domain_heads.last_upd_hash — neither
-     * table is one of this file's bundle tables, so apply_table is
-     * unaffected). HF-9: the live rung is S20 (S19 + the supply running
-     * totals, not bundle tables; the bundle's utxo_set and registry rows
-     * move them through the triggers). */
-    if (nodus_witness_db_migrate_v2s20(w2) != 0) { free(doc); return -1; }
+    /* Z-07 (HF-11 P1): DERIVE the ledger from the pin-checked document
+     * with the producer's own seeder — nodus_witness_v2_gen_seed_from_doc
+     * is the ONE function derive_v3 runs too, so the two cannot disagree:
+     * the schema ladder (S16 or later is what the CORE state_init gate
+     * needs, nodus_witness_v2_pools.c), the chain-config table, the
+     * SYSTEM seed (validators, validator_stats, supply_tracking,
+     * chain_config_history, the treasury pools, the genesis outputs), the
+     * authority snapshots, the registry and the genesis manifest. The
+     * genesis outputs were re-derived from the carried document before
+     * (general multisig, design F4.1) and still are — inside the seeder.
+     * Each step manages its own transaction; a failure leaves the
+     * scratch DB for the caller to discard. */
+    uint8_t mbytes[NODUS_V2_GEN_MANIFEST_MAX];
+    size_t  mlen_local = 0;
+    uint8_t vsh[DNA_VSET_HASH_LEN];
+    {
+        nodus_v2_gen_config_t *gc = calloc(1, sizeof(*gc));
+        nodus_v2_gen_alloc_t  *ga = NULL;
+        int ok = gc &&
+                 nodus_witness_v2_gen_v3_decode(doc, doc_len, gc, &ga) == 0 &&
+                 nodus_witness_v2_gen_seed_from_doc(w2, gc, mbytes,
+                                                    sizeof(mbytes),
+                                                    &mlen_local, vsh) == 0;
+        free(ga);
+        free(gc);
+        if (!ok) {
+            QGP_LOG_ERROR(LOG_TAG, "%s", "the carried document's genesis "
+                          "state could not be derived");
+            free(doc);
+            return -1;
+        }
+    }
+
+    uint8_t global_root[64];
+    if (nodus_witness_v2_genesis_cmt(w2, vsh, mbytes, mlen_local,
+                                     global_root) != 0) {
+        free(doc);
+        return -1;
+    }
+
+    /* The producer stores the COMPLETED document after its genesis apply
+     * (derive_v3 step 9); the joiner stores the carried one at the same
+     * point. */
     {
         nodus_cmt_store_t s;
         if (nodus_cmt_store_init(&s, w2->db, false) != CMT_OK) {
@@ -673,65 +608,12 @@ int nodus_witness_v2_bundle_apply(nodus_witness_t *w2,
         if (srv != CMT_OK) { free(doc); return -1; }
     }
 
-    /* General multisig (config_version 5, decision 2026-09-29-general-
-     * multisig.md ONAY 2, design F4.1): the GENESIS OUTPUTS are not a
-     * bundle table — the joiner RE-DERIVES them from the document it
-     * already carries (and whose chain id was just checked against the
-     * pin), through the SAME writer the derivation uses
-     * (nodus_witness_v2_gen_seed_outputs), keyed by the SAME
-     * source_commit, at the SAME point relative to the genesis apply
-     * (after the SYSTEM seed, before the snapshots / registry / root —
-     * nodus_witness_v2_gen.c derive_v3 order). A tampered document fails
-     * the pin above; a tampered output would move app_hash and fail the
-     * app_hash check below. */
-    {
-        nodus_v2_gen_config_t *gc = calloc(1, sizeof(*gc));
-        nodus_v2_gen_alloc_t  *ga = NULL;
-        uint8_t sc[NODUS_V2_GEN_SRCCOMMIT_LEN];
-        int ok = gc &&
-                 nodus_witness_v2_gen_v3_decode(doc, doc_len, gc, &ga) == 0 &&
-                 nodus_witness_v2_gen_v3_source_commit(gc, sc) == 0 &&
-                 nodus_witness_v2_gen_seed_outputs(w2, gc, sc) == 0;
-        free(ga);
-        free(gc);
-        if (!ok) {
-            QGP_LOG_ERROR(LOG_TAG, "%s", "the carried document's genesis "
-                          "outputs could not be re-derived");
-            free(doc);
-            return -1;
-        }
-    }
-
-    if (nodus_witness_vset_commit_genesis(w2, 1) != 0) { free(doc); return -1; }
-    if (nodus_witness_domreg_init_genesis(w2) != 0) { free(doc); return -1; }
-
-    uint8_t vsh[DNA_VSET_HASH_LEN];
-    {
-        dna_vset_snapshot_t *s0 = NULL;
-        uint32_t sn = 0, sq = 0;
-        if (nodus_witness_v2_epoch_authority_for_height(w2, 0, &s0,
-                                                        &sn, &sq) != 0
-            || !s0) { dna_vset_free(&s0); free(doc); return -1; }
-        int hrc = dna_vset_hash(s0, vsh);
-        dna_vset_free(&s0);
-        if (hrc != 0) { free(doc); return -1; }
-    }
-
-    uint8_t global_root[64];
-    if (nodus_witness_v2_genesis_cmt(w2, vsh, manifest, mlen,
-                                     global_root) != 0) {
-        free(doc);
-        return -1;
-    }
-
     /* THE PIN BINDS THE DOCUMENT; THIS BINDS THE LEDGER TOO. The
      * canonical-strict reader proves the stored document's chain_id
-     * hashes to the document itself — it does NOT prove the REPLANTED
-     * TABLES produce that document's claimed ledger effect. Require
-     * BOTH: chain_id == pin, and app_hash == the root genesis_cmt just
-     * ACTUALLY computed from these tables. A bundle whose tables were
-     * tampered but whose untouched document still hashes to `pin` fails
-     * here, not silently adopts. */
+     * hashes to the document itself — it does NOT prove the DERIVED
+     * ledger is the one that document claims. Require BOTH: chain_id ==
+     * pin, and app_hash == the root genesis_cmt just ACTUALLY computed
+     * from the derived tables. */
     {
         nodus_v2_gen_config_t *cfg = calloc(1, sizeof(*cfg));
         nodus_v2_gen_alloc_t  *allocs = NULL;
@@ -746,12 +628,29 @@ int nodus_witness_v2_bundle_apply(nodus_witness_t *w2,
         if (!ok) return -1;
     }
 
-    /* The joiner persists its OWN bundle, re-serialized from its own
-     * tables, so it too can serve. This does NOT compare it with the
-     * bytes it received: persist only refuses a row that already exists
-     * with different bytes (nodus_witness_v2_bundle.h). What the joiner
-     * proved is the pin + app_hash match above. */
-    if (nodus_witness_v2_bundle_persist(w2) != 0) return -1;
+    /* Z-07 (C): the six tables and the manifest the app_hash does NOT
+     * bind (validator_stats, chain_config_history.created_at_unix, the
+     * supply_tracking provenance columns, an extra delegations row, ...)
+     * are bound HERE. Serialize what the joiner DERIVED with the
+     * producer's own serializer and require byte equality with the frame
+     * that was carried. A sender whose bundle differs from the honest
+     * derivation in ANY byte is refused, and nothing is persisted, so
+     * the joiner never re-serves rows it did not derive. */
+    uint8_t *local = NULL;
+    size_t   llen = 0;
+    if (bundle_build(w2, &local, &llen) != 0) return -1;
+    if (llen != len || memcmp(local, bytes, len) != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "the carried bundle differs from the "
+                      "genesis derived from its own document — refused");
+        free(local);
+        return -1;
+    }
+
+    /* The joiner persists its OWN bundle — byte-equal to the received one
+     * (checked above) — so it too can serve. */
+    int src = bundle_store(w2, local, llen);
+    free(local);
+    if (src != 0) return -1;
 
     QGP_LOG_INFO(LOG_TAG, "%s", "successor genesis adopted from bundle "
                  "(pin re-derivation matched)");

@@ -23,13 +23,15 @@
  * as a bootstrap source. This mirrors Faz B's envelope-byte persistence.
  *
  * ═══ INTEGRITY MODEL ════════════════════════════════════════════════════
- * The bundle is NOT trusted for being well-formed. The joiner replants the
- * rows, re-runs the SAME genesis derivation the seam ran, and the engine
- * derives the genesis BlockID — which must equal the joiner's LOCAL pin
- * (operator-supplied, never wire-settable). A wrong bundle produces a
- * different BlockID and the pin assertion refuses; nothing is adopted.
- * The bundle format is therefore a CONTAINER of already-canonical row
- * bytes, not a crypto-committed structure — no KAFADAN gate applies.
+ * The bundle is NOT trusted for being well-formed. Since Z-07 (HF-11 P1)
+ * the joiner no longer replants the carried rows: it DERIVES the six
+ * tables and the manifest from the carried document with the producer's
+ * own seeder, the document must hash to the joiner's LOCAL pin
+ * (operator-supplied, never wire-settable), the derived ledger must
+ * reproduce the document's app_hash, and the derived frame must equal the
+ * received frame byte for byte. The bundle is therefore a TRANSPORT for
+ * the document plus a redundancy check, not a source of state — no
+ * KAFADAN gate applies (nothing crypto-committed is defined here).
  *
  * ═══ CANONICAL LAYOUT (R3 W3, D-24 rev 4 (2); K2; final wipe W-A) ══════
  *   magic "NDS.GBUNDLE.v5\0\0" (16 B) ‖ manifest_len u32 BE ‖ manifest ‖
@@ -167,36 +169,43 @@ int nodus_witness_v2_bundle_get(nodus_witness_t *w,
  * 32-byte chain id (D-24 rev 4 (1)). On success the DB carries the
  * committed successor genesis and its own persisted bundle row.
  *
- * On a rejection (wrong magic, malformed frame, wrong pin, or a
- * tampered table caught by the app_hash check) this function guarantees
- * only that no genesis derivation step runs and no genesis document is
- * stored — it does NOT guarantee the scratch database is otherwise
- * unchanged: the base-table plant (its own BEGIN IMMEDIATE / COMMIT,
- * before the pin precheck even runs) is already durably committed by
- * the time any rejection can be detected, so a rejected `w2` still
- * holds the sender's rows in the six base tables. "Zero trace" is a
- * property of the CALLER, not of this function: `nodus_witness_v2_join.c`
- * (`join_adopt`) provides it by discarding the whole scratch directory
- * (`join_scratch_clear`) on every failure exit. A direct caller that
- * does not discard the scratch DB on a nonzero return keeps those
- * planted rows.
+ * Z-07 (HF-11 P1): NOTHING carried is planted. The six tables and the
+ * manifest are DERIVED from the pin-checked document by
+ * nodus_witness_v2_gen_seed_from_doc (the producer's own seeder), and the
+ * frame the joiner would serialize from that derivation must equal the
+ * received frame BYTE FOR BYTE — so the columns no committed root binds
+ * (validator_stats, chain_config_history.created_at_unix, the
+ * supply_tracking provenance columns, an extra delegations row, ...)
+ * cannot be chosen by the sender, and the joiner never re-serves rows it
+ * did not derive. Format `NDS.GBUNDLE.v5` is unchanged.
+ *
+ * On a rejection by magic, frame shape or pin, this function writes
+ * NOTHING to `w2`. A refusal after that point (the seeder, genesis_cmt,
+ * the chain_id / app_hash check, or the byte comparison above) leaves a
+ * partly derived scratch database and persists no bundle row; "zero
+ * trace" is then a property of the CALLER:
+ * `nodus_witness_v2_join.c` (`join_adopt`) provides it by discarding the
+ * whole scratch directory (`join_scratch_clear`) on every failure exit. A
+ * direct caller that does not discard the scratch DB on a nonzero return
+ * keeps the partial derivation.
  *
  * A bundle carrying the RETIRED version-2 magic is refused immediately,
  * logged "version-1 bundle format, refused" — there is no version-2
  * code path in this function (the version-2 engine genesis,
  * `nodus_witness_v2_genesis_ex`, was deleted by tokenomics-v3 P4).
  *
- * ORDER: plant base rows → migrate the scratch database to S14
- * (cascades up from wherever it already is,
- * nodus_witness_v2_schema.c's ladder) → store the carried document
- * under "genesisDoc" → vset_commit_genesis → domreg_init_genesis →
- * nodus_witness_v2_genesis_cmt → ACCEPT only if BOTH the stored
- * document's `chain_id` equals `pin` AND its `app_hash` equals the
- * global root genesis_cmt just returned (the header's "what pin binds"
- * note explains why both are required). The pin's OWN self-consistency
- * (the carried document decodes and hashes to `pin`) is checked BEFORE
- * any of that runs, because genesis_cmt takes no pin parameter and is
- * not idempotent-safe to call on a pin that will turn out wrong.
+ * ORDER: frame walk (tables skipped) → the carried document's hash
+ * against `pin` → nodus_witness_v2_gen_seed_from_doc (schema ladder,
+ * chain-config table, SYSTEM seed, snapshots, registry, manifest) →
+ * nodus_witness_v2_genesis_cmt → store the carried document under
+ * "genesisDoc" → require BOTH the stored document's `chain_id` equal to
+ * `pin` AND its `app_hash` equal to the global root genesis_cmt just
+ * returned (the header's "what pin binds" note explains why both are
+ * required) → require the locally serialized bundle to equal the received
+ * one → persist it. The pin's OWN self-consistency (the carried document
+ * decodes and hashes to `pin`) is checked BEFORE any write, because
+ * genesis_cmt takes no pin parameter and is not idempotent-safe to call
+ * on a pin that will turn out wrong.
  *
  * @param w2   fresh successor witness (chain DB created; any schema the
  *             migration ladder can reach S14 from).

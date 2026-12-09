@@ -21,14 +21,14 @@
  * and the cases expected to be accepted by the unfixed code are in the
  * comment block above test_hf11_z07.
  *
- * HOW IT CAN LIE (R3 W3 delta 7): `nodus_witness_v2_bundle_apply`
- * DELETEs, re-INSERTs and COMMITs the six base tables (six before the
- * root-layout round dropped epoch_state too, five between it and W-A;
- * its own BEGIN
- * IMMEDIATE / COMMIT) BEFORE the pin precheck ever runs, because the
- * document sits at the tail of the wire frame and must be fully parsed
- * first — a rejected pin therefore still leaves the sender's rows
- * planted in all six base tables on the scratch handle. The v3
+ * HOW IT CAN LIE (R3 W3 delta 7, restated for Z-07): until HF-11 Z-07
+ * `nodus_witness_v2_bundle_apply` DELETEd, re-INSERTed and COMMITted the
+ * six base tables BEFORE the pin precheck, so a rejected pin left the
+ * sender's rows planted on the scratch handle. Since Z-07 the pin is
+ * checked before ANY database write and the carried tables are never
+ * planted, so a wrong-pin or foreign-bundle refusal leaves the handle
+ * untouched; a refusal AFTER the pin (a tampered table or manifest) still
+ * leaves a partly derived scratch. The v3
  * wrong-pin case (test_v3_bundle, "adopt with the WRONG pin") and the
  * foreign-bundle case ("foreign bundle") each assert only
  * `v3_has_doc(jw) == 0` afterwards — that proves NO GENESIS DOCUMENT
@@ -607,13 +607,13 @@ static int test_v3_bundle(void) {
               "v3 wrong pin REJECTS"); OK();
         /* This proves no genesis DOCUMENT was stored — adoption did not
          * complete. It does NOT prove `jw`'s scratch database is
-         * byte-unchanged: bundle_apply's own BEGIN/COMMIT already
-         * planted the six base tables before the pin precheck runs (see
+         * byte-unchanged (a whole-database comparison is not made here);
+         * since Z-07 the pin precheck runs before any database write, so
+         * it is expected to be, but this CHECK does not show it (see
          * this file's header, HOW IT CAN LIE). "Zero trace" in the
          * message below is the production JOINER's guarantee
          * (join_scratch_clear discards this whole directory), which
-         * this test does not exercise — this test's own `rmrf(jdir)`
-         * below is what actually removes the planted rows here. */
+         * this test does not exercise. */
         CHECK(v3_has_doc(jw) == 0,
               "wrong pin left NO readable document (zero trace)"); OK();
 
@@ -680,16 +680,15 @@ static int test_v3_bundle(void) {
               "tampered validator stake + correct pin REJECTS (ledger "
               "binding, not just the document)"); OK();
         /* NOT v3_has_doc here: the pin precheck (document self-hash vs
-         * pin) PASSES for this tamper — only the tables differ, and the
-         * document is stored (migrate + store-doc) BEFORE genesis_cmt
-         * runs and the app_hash mismatch is caught, exactly the
-         * pre-existing "not fully atomic, caller discards the scratch
-         * DB" contract this file's version-2 lane always had (bundle.c's
-         * own comment: "Whole-adopt atomicity does NOT come from one
-         * wrapping SQL transaction"). What DID NOT happen is the final
-         * adoption: bundle_persist runs only after every check in
-         * bundle_apply passes, so no bundle row exists on the rejected
-         * handle. */
+         * pin) PASSES for this tamper — only the carried table differs.
+         * Since Z-07 the joiner derives its own tables and the tamper is
+         * caught by the byte comparison of the two serialized frames,
+         * AFTER the derivation, genesis_cmt and the document store have
+         * run: the "not fully atomic, caller discards the scratch DB"
+         * contract (bundle.c's own comment) still applies. What DID NOT
+         * happen is the final adoption: the bundle row is stored only
+         * after every check in bundle_apply passes, so no bundle row
+         * exists on the rejected handle. */
         {
             uint8_t *b3 = NULL; size_t b3len = 0;
             CHECK(nodus_witness_v2_bundle_get(jw, &b3, &b3len) == 1,
@@ -800,14 +799,11 @@ static int test_v3_bundle(void) {
               "foreign v3 bundle + our pin REJECTS (pin is authority)");
         OK();
         /* Same caveat as the wrong-pin case above: proves NO DOCUMENT was
-         * stored, not that `jw` is otherwise byte-unchanged — the
-         * foreign bundle's six base tables were already planted by
-         * bundle_apply's own BEGIN/COMMIT before this rejection (see
-         * this file's header, HOW IT CAN LIE). The very next line reuses
-         * this same `jw` handle successfully, which only works because
-         * `nodus_witness_v2_bundle_apply` re-plants (DELETE + re-INSERT)
-         * the base tables on every call, not because this one left them
-         * empty. */
+         * stored, not a whole-database comparison. The very next line
+         * reuses this same `jw` handle successfully, which works because
+         * the pin precheck refused the foreign document BEFORE any
+         * database write (Z-07), so nothing of it stands in the way of
+         * the second apply. */
         CHECK(v3_has_doc(jw) == 0,
               "foreign bundle left NO readable document (zero trace)"); OK();
         CHECK(nodus_witness_v2_bundle_apply(jw, b2, b2len, src2_chain32)

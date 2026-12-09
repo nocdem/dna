@@ -2841,6 +2841,165 @@ int nodus_witness_v2_gen_stored_chain_id(
     return rc;
 }
 
+/* ── the shared seeder: document → tables + manifest ────────────────── */
+
+_Static_assert(DNA_VSET_HASH_LEN == 64,
+               "nodus_witness_v2_gen_seed_from_doc's vsh_out is 64 bytes");
+
+int nodus_witness_v2_gen_seed_from_doc(nodus_witness_t *w2,
+                                       const nodus_v2_gen_config_t *cfg,
+                                       uint8_t *manifest_out,
+                                       size_t manifest_cap,
+                                       size_t *manifest_len,
+                                       uint8_t vsh_out[64]) {
+    if (!w2 || !w2->db || !cfg || !manifest_out || !manifest_len || !vsh_out)
+        return -1;
+    *manifest_len = 0;
+
+    /* The document's own rules, whoever built it: a joiner decodes a
+     * carried document and a decode accepts any well-formed bytes. */
+    if (nodus_witness_v2_gen_v3_validate(cfg) != 0) return -1;
+
+    gen_plan_t plan;
+    if (gen_plan_build(cfg, &plan) != 0) return -1;
+
+    uint8_t source_commit[NODUS_V2_GEN_SRCCOMMIT_LEN];
+    uint8_t snap_root[64];
+    int rc = -1;
+    do {
+        /* The source binding blanks chain_id AND app_hash, so a completed
+         * document (a joiner's) and an unfinished one (the producer's)
+         * give the same value. */
+        if (nodus_witness_v2_gen_v3_source_commit(cfg, source_commit) != 0)
+            break;
+
+        /* The distribution snapshot root (re-proves the leaf order). */
+        if (dna_dist_snapshot_root(plan.leaves, plan.n_leaves,
+                                   snap_root) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "%s", "distribution snapshot root failed");
+            break;
+        }
+
+        /* Mark the handle a Ledger V2 chain BEFORE any validator-set
+         * seeding: the writer guard that clamps an active set to
+         * NODUS_V2_ACTIVE_SET_MAX is gated on v2_successor
+         * (nodus_witness_vset.c) and vset_commit_genesis seeds the
+         * epoch-0/E snapshots through it. */
+        w2->v2_successor = 1;
+
+        /* The live schema rung first, then the chain-config table — each
+         * a cascading, re-runnable migration (the rung history is in
+         * derive_v3's comment above its former call site and in
+         * nodus_witness_v2_schema.c). */
+        if (nodus_witness_db_migrate_v2s20(w2) != 0) break;
+        if (nodus_chain_config_db_migrate(w2) != 0) break;
+
+        /* ── 5. SYSTEM state, from the config — the SAME seeder. ────── */
+        if (gen_seed_state(w2, cfg, &plan, source_commit) != 0) break;
+
+        /* ── 6. Authority + registry + manifest ─────────────────────── */
+        {
+            sqlite3_int64 n_snap = -1;
+            if (gen_count(w2->db,
+                    "SELECT COUNT(*) FROM validator_set_snapshots",
+                    &n_snap) != 0) break;
+            if (n_snap != 0) {
+                QGP_LOG_ERROR(LOG_TAG, "%s", "a fresh database already "
+                              "holds validator snapshots — refusing");
+                break;
+            }
+            if (nodus_witness_vset_commit_genesis(w2, 1) != 0) break;
+        }
+        if (nodus_witness_domreg_init_genesis(w2) != 0) break;
+
+        dna_domain_manifest_t dm;
+        uint8_t sys_h[64], core_h[64];
+        if (nodus_witness_domreg_get(w2, DNA_DOMAIN_SYSTEM, NULL, &dm,
+                                     NULL) != 0) break;
+        if (dna_domman_hash(&dm, sys_h) != 0) break;
+        if (nodus_witness_domreg_get(w2, DNA_DOMAIN_CORE, NULL, &dm,
+                                     NULL) != 0) break;
+        if (dna_domman_hash(&dm, core_h) != 0) break;
+
+        uint64_t gsupply = 0;
+        {
+            nodus_witness_supply_t sup;
+            memset(&sup, 0, sizeof(sup));
+            int src = nodus_witness_supply_get(w2, &sup);
+            if (src != 0) {
+                QGP_LOG_ERROR(LOG_TAG, "supply row unreadable after seeding "
+                              "(rc=%d) — ABORT", src);
+                break;
+            }
+            gsupply = sup.genesis_supply;
+            if (gsupply != cfg->total_supply_raw) break;
+            /* tokenomics-v3 P2 (P2-1): and the reserve reads back as the
+             * config's — the committed pool is the one the distribution
+             * will pay from. */
+            if (sup.reward_pool != gen_reward_pool(cfg)) {
+                QGP_LOG_ERROR(LOG_TAG, "%s", "the committed reward pool does "
+                              "not read back as the config — ABORT");
+                break;
+            }
+        }
+
+        dna_gman_t m;
+        memset(&m, 0, sizeof(m));
+        m.manifest_version = DNA_GMAN_VERSION;
+        m.genesis_supply_raw = gsupply;
+        m.domain_count = 2;
+        m.domains[0].domain_id = DNA_DOMAIN_SYSTEM;
+        memcpy(m.domains[0].manifest_hash, sys_h, 64);
+        m.domains[1].domain_id = DNA_DOMAIN_CORE;
+        memcpy(m.domains[1].manifest_hash, core_h, 64);
+        m.dist_present = 1;
+        m.dist_version = DNA_DIST_VERSION;
+        m.target_domain_id = DNA_DOMAIN_CORE;
+        m.target_asset_len = 64;               /* native token id: zeros */
+        m.source_tag_len = (uint16_t)NODUS_V2_GEN_SOURCE_TAG_LEN;
+        memcpy(m.source_tag, NODUS_V2_GEN_SOURCE_TAG,
+               NODUS_V2_GEN_SOURCE_TAG_LEN);
+        m.source_commit_len = (uint16_t)NODUS_V2_GEN_SRCCOMMIT_LEN;
+        memcpy(m.source_commit, source_commit, NODUS_V2_GEN_SRCCOMMIT_LEN);
+        memcpy(m.snapshot_root, snap_root, 64);
+        m.leaf_count = (uint64_t)plan.n_leaves;
+        m.conv_numerator = 1;
+        m.conv_denominator = 1;
+        m.rounding_mode = DNA_DISTROUND_FLOOR;
+        m.excluded_amount = 0;
+        m.total_claimable = plan.total_claimable;
+        m.claim_start_height = 0;
+        m.claim_end_height = UINT64_MAX;
+        m.auth_mode = DNA_CLAIMAUTH_DNA_NATIVE;
+        m.fee_mode = DNA_CLAIMFEE_NONE;
+        m.post_deadline_mode = DNA_POSTDL_RETAIN;
+
+        size_t mlen = 0;
+        if (dna_gman_encode(&m, manifest_out, manifest_cap, &mlen) != 0)
+            break;
+
+        uint8_t vsh[DNA_VSET_HASH_LEN];
+        {
+            dna_vset_snapshot_t *s0 = NULL;
+            uint32_t sn = 0, sq = 0;
+            if (nodus_witness_v2_epoch_authority_for_height(w2, 0, &s0,
+                                                            &sn, &sq) != 0 ||
+                !s0) {
+                dna_vset_free(&s0);
+                break;
+            }
+            int hrc = dna_vset_hash(s0, vsh);
+            dna_vset_free(&s0);
+            if (hrc != 0) break;
+        }
+        memcpy(vsh_out, vsh, DNA_VSET_HASH_LEN);
+        *manifest_len = mlen;
+        rc = 0;
+    } while (0);
+    gen_plan_free(&plan);
+    return rc;
+}
+
 /* ── the version-3 derivation ────────────────────────────────────────── */
 
 int nodus_witness_v2_gen_derive_v3(const char *data_path,
@@ -2906,13 +3065,8 @@ int nodus_witness_v2_gen_derive_v3(const char *data_path,
         return -1;
     }
 
-    /* ── 3. The distribution snapshot root (re-proves the leaf order). */
-    uint8_t snap_root[64];
-    if (dna_dist_snapshot_root(plan.leaves, plan.n_leaves, snap_root) != 0) {
-        QGP_LOG_ERROR(LOG_TAG, "%s", "distribution snapshot root failed");
-        gen_plan_free(&plan);
-        return -1;
-    }
+    /* ── 3. The distribution snapshot root is computed (and the leaf order
+     * re-proved) inside nodus_witness_v2_gen_seed_from_doc, step 6. ──── */
 
     QGP_LOG_INFO(LOG_TAG, "deriving a cometbft (document version 5) chain: "
                  "%u validators, %zu allocations, %llu raw claimable, %llu "
@@ -3037,107 +3191,16 @@ int nodus_witness_v2_gen_derive_v3(const char *data_path,
          * totals, seeded from the then-empty utxo_set and registry; the
          * supply check this derivation runs reads them); the S20 rung
          * cascades through S19. */
-        if (nodus_witness_db_migrate_v2s20(w2) != 0) break;
-        if (nodus_chain_config_db_migrate(w2) != 0) break;
-
-        /* ── 5. SYSTEM state, from the config — the SAME seeder. ────── */
-        if (gen_seed_state(w2, cfg, &plan, source_commit) != 0) break;
-
-        /* ── 6. Authority + registry + manifest + genesis ───────────── */
-        {
-            sqlite3_int64 n_snap = -1;
-            if (gen_count(w2->db,
-                    "SELECT COUNT(*) FROM validator_set_snapshots",
-                    &n_snap) != 0) break;
-            if (n_snap != 0) {
-                QGP_LOG_ERROR(LOG_TAG, "%s", "a fresh database already "
-                              "holds validator snapshots — refusing");
-                break;
-            }
-            if (nodus_witness_vset_commit_genesis(w2, 1) != 0) break;
-        }
-        if (nodus_witness_domreg_init_genesis(w2) != 0) break;
-
-        dna_domain_manifest_t dm;
-        uint8_t sys_h[64], core_h[64];
-        if (nodus_witness_domreg_get(w2, DNA_DOMAIN_SYSTEM, NULL, &dm,
-                                     NULL) != 0) break;
-        if (dna_domman_hash(&dm, sys_h) != 0) break;
-        if (nodus_witness_domreg_get(w2, DNA_DOMAIN_CORE, NULL, &dm,
-                                     NULL) != 0) break;
-        if (dna_domman_hash(&dm, core_h) != 0) break;
-
-        uint64_t gsupply = 0;
-        {
-            nodus_witness_supply_t sup;
-            memset(&sup, 0, sizeof(sup));
-            int src = nodus_witness_supply_get(w2, &sup);
-            if (src != 0) {
-                QGP_LOG_ERROR(LOG_TAG, "supply row unreadable after seeding "
-                              "(rc=%d) — ABORT", src);
-                break;
-            }
-            gsupply = sup.genesis_supply;
-            if (gsupply != cfg->total_supply_raw) break;
-            /* tokenomics-v3 P2 (P2-1): and the reserve reads back as the
-             * config's — the committed pool is the one the distribution
-             * will pay from. */
-            if (sup.reward_pool != gen_reward_pool(cfg)) {
-                QGP_LOG_ERROR(LOG_TAG, "%s", "the committed reward pool does "
-                              "not read back as the config — ABORT");
-                break;
-            }
-        }
-
-        dna_gman_t m;
-        memset(&m, 0, sizeof(m));
-        m.manifest_version = DNA_GMAN_VERSION;
-        m.genesis_supply_raw = gsupply;
-        m.domain_count = 2;
-        m.domains[0].domain_id = DNA_DOMAIN_SYSTEM;
-        memcpy(m.domains[0].manifest_hash, sys_h, 64);
-        m.domains[1].domain_id = DNA_DOMAIN_CORE;
-        memcpy(m.domains[1].manifest_hash, core_h, 64);
-        m.dist_present = 1;
-        m.dist_version = DNA_DIST_VERSION;
-        m.target_domain_id = DNA_DOMAIN_CORE;
-        m.target_asset_len = 64;               /* native token id: zeros */
-        m.source_tag_len = (uint16_t)NODUS_V2_GEN_SOURCE_TAG_LEN;
-        memcpy(m.source_tag, NODUS_V2_GEN_SOURCE_TAG,
-               NODUS_V2_GEN_SOURCE_TAG_LEN);
-        m.source_commit_len = (uint16_t)NODUS_V2_GEN_SRCCOMMIT_LEN;
-        memcpy(m.source_commit, source_commit, NODUS_V2_GEN_SRCCOMMIT_LEN);
-        memcpy(m.snapshot_root, snap_root, 64);
-        m.leaf_count = (uint64_t)plan.n_leaves;
-        m.conv_numerator = 1;
-        m.conv_denominator = 1;
-        m.rounding_mode = DNA_DISTROUND_FLOOR;
-        m.excluded_amount = 0;
-        m.total_claimable = plan.total_claimable;
-        m.claim_start_height = 0;
-        m.claim_end_height = UINT64_MAX;
-        m.auth_mode = DNA_CLAIMAUTH_DNA_NATIVE;
-        m.fee_mode = DNA_CLAIMFEE_NONE;
-        m.post_deadline_mode = DNA_POSTDL_RETAIN;
-
-        uint8_t mbytes[8192];
-        size_t mlen = 0;
-        if (dna_gman_encode(&m, mbytes, sizeof(mbytes), &mlen) != 0) break;
-
+        /* Z-07 (HF-11 P1): steps 4b-6 — the schema ladder, the chain
+         * config table, the SYSTEM seed, the authority snapshots, the
+         * registry, the supply read-back and the genesis manifest — are
+         * ONE function, nodus_witness_v2_gen_seed_from_doc, which a
+         * joiner's bundle adopt calls on the document it carries. */
+        uint8_t mbytes[NODUS_V2_GEN_MANIFEST_MAX];
+        size_t  mlen = 0;
         uint8_t vsh[DNA_VSET_HASH_LEN];
-        {
-            dna_vset_snapshot_t *s0 = NULL;
-            uint32_t sn = 0, sq = 0;
-            if (nodus_witness_v2_epoch_authority_for_height(w2, 0, &s0,
-                                                            &sn, &sq) != 0 ||
-                !s0) {
-                dna_vset_free(&s0);
-                break;
-            }
-            int hrc = dna_vset_hash(s0, vsh);
-            dna_vset_free(&s0);
-            if (hrc != 0) break;
-        }
+        if (nodus_witness_v2_gen_seed_from_doc(w2, cfg, mbytes, sizeof(mbytes),
+                                               &mlen, vsh) != 0) break;
 
         /* ── 7. THE COMET GENESIS APPLY. No height-0 block row; the
          * ledger's global root comes back as the document's app_hash. */
