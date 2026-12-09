@@ -122,6 +122,7 @@
 #include "witness/nodus_witness.h"
 #include "witness/nodus_witness_db.h"
 #include "witness/nodus_witness_handlers.h"
+#include "witness/nodus_witness_v2_schema.h"
 #include "witness/nodus_witness_host.h"
 #include "witness/nodus_witness_read_svc.h"
 #include "transport/nodus_tcp.h"
@@ -137,6 +138,17 @@ static int g_checks = 0;
         if (!(c)) {                                                       \
             printf("CHECK failed at %s:%d: %s\n", __FILE__, __LINE__,      \
                    msg);                                                  \
+            exit(1);                                                      \
+        }                                                                 \
+        g_checks++;                                                       \
+    } while (0)
+
+/* CHECK for a SQLite step: the failure line names the connection's error */
+#define CHECKDB(db, c, msg)                                               \
+    do {                                                                  \
+        if (!(c)) {                                                       \
+            printf("CHECK failed at %s:%d: %s (sqlite: %s)\n", __FILE__,   \
+                   __LINE__, msg, sqlite3_errmsg(db));                    \
             exit(1);                                                      \
         }                                                                 \
         g_checks++;                                                       \
@@ -243,6 +255,11 @@ static void fx_open(fx_t *f, const char *tag)
     memset(chain_id16, 0x5d, sizeof(chain_id16));
     CHECK(nodus_witness_create_chain_db(f->w, chain_id16) == 0,
           "chain database");
+    /* create_chain_db leaves the version-3 tables (v2_blocks, v2_treasury,
+     * v2_dist_state, ...) uncreated: the schema ladder makes them, the path
+     * test_storage_by_owner takes (v2_successor first, then the ladder) */
+    f->w->v2_successor = true;
+    CHECK(nodus_witness_db_migrate_v2s16(f->w) == 0, "v2 schema");
     const char *p = sqlite3_db_filename(f->w->db, "main");
     CHECK(p != NULL && *p, "the database is file-backed");
     snprintf(f->path, sizeof(f->path), "%s", p);
@@ -299,8 +316,8 @@ static void plant_coin(sqlite3 *db, const char *owner, uint8_t nf_byte,
         : "INSERT INTO utxo_set (nullifier, owner, amount, token_id, "
           "tx_hash, output_index, block_height, created_at) "
           "VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, 0)";
-    CHECK(sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK,
-          "prepare coin insert");
+    CHECKDB(db, sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK,
+            "prepare coin insert");
     uint8_t nf[64], tok[64], txh[64];
     memset(nf, nf_byte, sizeof(nf));
     memset(tok, 0, sizeof(tok));
@@ -311,7 +328,7 @@ static void plant_coin(sqlite3 *db, const char *owner, uint8_t nf_byte,
     sqlite3_bind_blob(st, 4, tok, 64, SQLITE_TRANSIENT);
     sqlite3_bind_blob(st, 5, txh, 64, SQLITE_TRANSIENT);
     if (has_dom) sqlite3_bind_int64(st, 6, 1 /* DNA_DOMAIN_CORE */);
-    CHECK(sqlite3_step(st) == SQLITE_DONE, "coin planted");
+    CHECKDB(db, sqlite3_step(st) == SQLITE_DONE, "coin planted");
     sqlite3_finalize(st);
 }
 
@@ -322,15 +339,18 @@ static void put_block(sqlite3 *db, uint64_t h)
     sqlite3_stmt *st = NULL;
     uint8_t id[64];
     memset(id, (int)(0x70 + h), sizeof(id));
-    CHECK(sqlite3_prepare_v2(db,
+    /* the columns of the real v2_blocks (nodus_witness_v2_schema.c
+     * V2S9_TABLES_DDL: `header` is NOT NULL since schema 9) */
+    CHECKDB(db, sqlite3_prepare_v2(db,
         "INSERT INTO v2_blocks (global_height, block_id, prev_block_id, "
         "epoch, tx_root, domain_updates_root, domains_root, global_root, "
-        "vset_hash, tx_count) VALUES (?1, ?2, zeroblob(64), 0, zeroblob(64), "
-        "zeroblob(64), zeroblob(64), zeroblob(64), zeroblob(64), 0)", -1, &st,
-        NULL) == SQLITE_OK, "prepare block insert");
+        "vset_hash, tx_count, header) VALUES (?1, ?2, zeroblob(64), 0, "
+        "zeroblob(64), zeroblob(64), zeroblob(64), zeroblob(64), "
+        "zeroblob(64), 0, zeroblob(64))", -1, &st, NULL) == SQLITE_OK,
+        "prepare block insert");
     sqlite3_bind_int64(st, 1, (sqlite3_int64)h);
     sqlite3_bind_blob(st, 2, id, 64, SQLITE_TRANSIENT);
-    CHECK(sqlite3_step(st) == SQLITE_DONE, "block planted");
+    CHECKDB(db, sqlite3_step(st) == SQLITE_DONE, "block planted");
     sqlite3_finalize(st);
 }
 
@@ -348,26 +368,26 @@ static void fx_plant(fx_t *f)
         sqlite3_stmt *st = NULL;
         uint8_t tid[64];
         memset(tid, 0x7e, sizeof(tid));
-        CHECK(sqlite3_prepare_v2(f->w->db,
+        CHECKDB(f->w->db, sqlite3_prepare_v2(f->w->db,
             "INSERT INTO tokens (token_id, name, symbol, decimals, supply, "
             "creator_fp) VALUES (?1, 'Fixture', 'FIX', 8, 1000000, ?2)", -1,
             &st, NULL) == SQLITE_OK, "prepare token insert");
         sqlite3_bind_blob(st, 1, tid, 64, SQLITE_TRANSIENT);
         sqlite3_bind_text(st, 2, OWNER_A, -1, SQLITE_TRANSIENT);
-        CHECK(sqlite3_step(st) == SQLITE_DONE, "token planted");
+        CHECKDB(f->w->db, sqlite3_step(st) == SQLITE_DONE, "token planted");
         sqlite3_finalize(st);
     }
     {   /* one name owned by A */
         sqlite3_stmt *st = NULL;
         uint8_t own[64];
         memset(own, 0xa1, sizeof(own));
-        CHECK(sqlite3_prepare_v2(f->w->db,
+        CHECKDB(f->w->db, sqlite3_prepare_v2(f->w->db,
             "INSERT INTO v2_names (name, owner, registered_height) "
             "VALUES (?1, ?2, 2)", -1, &st, NULL) == SQLITE_OK,
             "prepare name insert");
         sqlite3_bind_blob(st, 1, "alice", 5, SQLITE_TRANSIENT);
         sqlite3_bind_blob(st, 2, own, 64, SQLITE_TRANSIENT);
-        CHECK(sqlite3_step(st) == SQLITE_DONE, "name planted");
+        CHECKDB(f->w->db, sqlite3_step(st) == SQLITE_DONE, "name planted");
         sqlite3_finalize(st);
     }
     /* the version-3 arms of dnac_supply / dnac_balance / the history
