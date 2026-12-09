@@ -623,7 +623,9 @@ static void t_runtime(void) {
 typedef struct {
     uint8_t  call[64];
     uint8_t  auth[2][AUTH_LEN];
-    uint8_t  bytes[8192];
+    /* room for the two-leg envelope: two AUTH_LEN (7 220 B) auth blobs plus
+     * the calls and headers exceed 8 KiB, so dna_env_encode refused it */
+    uint8_t  bytes[2 * AUTH_LEN + 4096];
     size_t   len;
     dna_env_view_t view;
 } henv_t;
