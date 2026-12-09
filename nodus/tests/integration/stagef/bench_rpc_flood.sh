@@ -60,9 +60,14 @@
 #                            utxo_set (one whose owner is neither a pump
 #                            identity nor the pump funder), signed by the
 #                            tool's ephemeral key. The Z-49 input-existence
-#                            pre-check passes it; the signature verifies;
-#                            execution refuses it at the ownership check
-#                            (stagef_rpc_flood header). Run the bench once
+#                            pre-check passes it; the signature is valid,
+#                            so authorization accepts it; execution refuses
+#                            it at the ownership check (stagef_rpc_flood
+#                            header — which also states the COST CAVEAT:
+#                            the same bytes resubmitted hit the refused-
+#                            partition verdict cache, so after the first
+#                            request per session no verify is repeated).
+#                            Run the bench once
 #                            per mode, on a build WITH and a build WITHOUT
 #                            the pre-check, and compare the victim CPU /
 #                            tip lag columns; this script asserts nothing.
@@ -241,6 +246,7 @@ if [ "$MODE" = spend-badauth ]; then
     FLOOD_COIN=$(sqlite3 -readonly "$VICTIM_DB" \
         "SELECT lower(hex(nullifier)) FROM utxo_set
           WHERE token_id = zeroblob(64) AND owner NOT IN ($excl)
+            AND unlock_block <= (SELECT COALESCE(MAX(global_height),0) FROM v2_blocks)
           ORDER BY nullifier LIMIT 1;" 2>/dev/null || true)
     [[ "$FLOOD_COIN" =~ ^[0-9a-f]{128}$ ]] || die "spend-badauth: no native coin owned by a non-pump, non-funder identity on victim node$VICTIM's utxo_set (read: '$FLOOD_COIN') — the adapted flood needs an existing coin the pump will not spend"
     echo "[ok] spend-badauth: the flood names coin ${FLOOD_COIN:0:16}... (present on victim node$VICTIM)"

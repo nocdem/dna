@@ -1345,9 +1345,15 @@ unadapted AND adapted flood"): the same envelope whose one input is a coin that 
 on the victim — the bench reads one from the victim's `utxo_set` (a native coin whose
 owner is neither a pump identity nor the pump funder) and passes it as `--coin HEX128` —
 signed by the tool's ephemeral key, which is not that coin's owner. The pre-check passes
-it, the signature verifies, and execution refuses it at the ownership check
-(`rtn_input_owned`, `nodus_witness_rt_native.c`), after the verify; the tool aborts if the
-first answer is not a CheckTx refusal or is the input-absent code 101. After phase B the
+it, the signature is valid (authorization accepts it), and execution refuses it at the
+ownership check (`rtn_xfer_exec` → `rtn_input_owned`, `nodus_witness_rt_native.c`; item code
+ERR_AUTHBIND from generation 7); the tool aborts if the first answer is not a CheckTx refusal
+or is the input-absent code 101. **Cost caveat:** the tool resubmits the SAME bytes per session,
+and a refusal after a passed authorization is kept in the app's refused-partition verdict cache
+(`nodus_witness_cmt_app.c` `rcache_store`, BUGS.md Z-39 C1 (1)), so after the first request per
+session a request pays the pre-check read and execution up to the ownership refusal, not another
+signature verification; a verify-per-request flood needs a fresh envelope and signature per
+request and is not built here. The coin must be unlocked (the bench selects one). After phase B the
 bench re-reads the coin and FAILs if it is gone (a coin the pump spent mid-window would
 have turned the rest into the unadapted flood). Run the bench once per mode on a build
 with and a build without the pre-check and compare the columns; nothing is asserted.

@@ -42,17 +42,32 @@
  *                  signed by the session's EPHEMERAL key, which is not that
  *                  coin's owner. The Z-49 input-existence pre-check
  *                  (nodus_witness_v2_apply.c dry_run_input_precheck) PASSES;
- *                  the signature is valid, so the authorization stage
- *                  verifies it (the cost the pre-check cannot save); the
- *                  refusal is the ownership check of execution
- *                  (nodus_witness_rt_native.c ~:3163-3174, rtn_input_owned:
- *                  the owner is not one of the verified signers), after the
- *                  verify. The first answer must be a CheckTx refusal whose
- *                  code is NOT the input-absent code 101 (else the coin does
- *                  not exist on this node and the tool aborts with exit 1:
- *                  nothing is flooded). Unlike spend-invalid it
- *                  therefore still costs the node a signature verification
- *                  per request on a build WITH the pre-check.
+ *                  the signature is VALID, so the authorization stage
+ *                  accepts it (it is NOT refused at signature /
+ *                  authorization); the refusal is the ownership check of
+ *                  execution (nodus_witness_rt_native.c ~:3163-3174,
+ *                  rtn_xfer_exec: input present and unlocked, then
+ *                  rtn_input_owned fails — the owner is not a verified
+ *                  signer — returning NODUS_RT_REFUSE_AUTHBIND, item code
+ *                  ERR_AUTHBIND from generation 7, ERR_EXEC before). A
+ *                  LOCKED coin would be refused earlier in execution (-1);
+ *                  bench_rpc_flood.sh picks an unlocked one. The first
+ *                  answer must be a CheckTx refusal whose code is NOT the
+ *                  input-absent code 101 (else the coin does not exist on
+ *                  this node and the tool aborts with exit 1: nothing is
+ *                  flooded).
+ *                  COST CAVEAT: the tool resubmits the SAME envelope bytes
+ *                  per session. A refusal AFTER an authorization that passed
+ *                  stores the verdicts in the app's refused-partition cache
+ *                  (nodus_witness_cmt_app.c rcache_store, BUGS.md Z-39 C1
+ *                  (1)), and a first-time CheckTx of the same bytes offers
+ *                  them to the dry run (app_check_envelope :1318-1345), so
+ *                  after the first request per session a request does NOT
+ *                  pay a signature verification again: it pays the
+ *                  pre-check read and execution up to the ownership refusal.
+ *                  This mode therefore measures that path, not a
+ *                  verify-per-request flood (which needs a fresh envelope
+ *                  and signature per request — not built here).
  *   v3-block       repeated dnac_v3_block(height H, from_index 0, budget
  *                  1 MiB) — the read-only block query Scan uses
  *                  (decision 2026-09-28-scan-v3-query.md item 1).
@@ -533,7 +548,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     const char *host = "127.0.0.1";
     const char *mode_s = NULL, *owner_hex = NULL, *stats_path = NULL, *coin_hex = NULL;
-    uint8_t coin_nul[64];
+    uint8_t coin_nul[64] = { 0 };   /* set only by spend-badauth's --coin */
     uint64_t port = 0, sessions = 19, threads = 32, seconds = 20, height = 0;
     uint64_t pipeline = 0, rate = 2000;
     int have_height = 0;
@@ -707,7 +722,9 @@ int main(int argc, char **argv) {
                 first_code == RPC_CHECKTX_INPUT_ABSENT) {
                 /* the named coin is not in committed state on this node:
                  * the load would be the unadapted flood, not this mode */
-                fprintf(stderr, "[proof] spend-badauth: the first submission was refused with the "
+                /* "[abort]", not "[proof]": bench_rpc_flood.sh's readiness
+                 * wait greps ^[proof] in this tool's log (stderr is in it) */
+                fprintf(stderr, "[abort] spend-badauth: the first submission was refused with the "
                         "input-absent code %u (node=\"%s\") — the --coin is not in committed "
                         "state on this node; aborting\n", first_code, msg);
                 goto cleanup;
@@ -717,7 +734,7 @@ int main(int argc, char **argv) {
                        "refused: rc=%d node=\"%s\" (tip %" PRIu64 ", gas_price "
                        "%" PRIu64 ")\n", rc, msg, tip, gas_price);
             } else {
-                fprintf(stderr, "[proof] first submission did NOT produce a "
+                fprintf(stderr, "[abort] first submission did NOT produce a "
                         "CheckTx refusal (rc=%d, node=\"%s\") — the load would "
                         "not prove CheckTx work; aborting\n", rc, msg);
                 goto cleanup;
