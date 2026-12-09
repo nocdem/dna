@@ -102,6 +102,9 @@
  * reads. R3 W4-D dropped nodus_witness_bootstrap.h: the bootstrap state
  * machine it declared is deleted with the closed consensus lane. */
 #include "witness/nodus_witness.h"
+#include "witness/nodus_witness_read_svc.h"  /* NODUS_READ_SVC_DEFAULT_* */
+#include "nodus_node_config.h"               /* the real nodus.json loader */
+#include <getopt.h>                          /* optind */
 #include "witness/nodus_witness_v2_produce.h"
 #include "witness/nodus_witness_emission.h"  /* DNAC_BLOCKS_PER_YEAR,
                                               * DNAC_DECIMAL_UNIT       */
@@ -1822,8 +1825,82 @@ static int test_gossip_config_keys(void) {
 
 /* ════════════════════════════════════════════════════════════════════ */
 
+/* HF-11 P4 (Z-34): nodus.json "read_service_readers" / "read_service_queue"
+ * through the real loader (nodus_node_config_load_storage: the same JSON
+ * pass nodus-server and nodus-witness run, without their witness-side
+ * parts). Proves: no key = the compiled defaults; both keys = used; 0 = off
+ * (the field is 0, which the witness reads as "reads inline"); a
+ * non-integer, negative or over-width value makes the load fail (return 1,
+ * not -1 = start). It can falsely pass if the loader refused every file
+ * (the positive cases would fail first). */
+static int load_read_service(const char *path, const char *json,
+                             nodus_server_config_t *cfg) {
+    char *argv[] = {"nodus-test", "-c", (char *)path, NULL};
+    CHECK(write_text(path, json) == 0, "write the config");
+    memset(cfg, 0, sizeof(*cfg));
+    optind = 1;
+    return nodus_node_config_load_storage(3, argv, "Nodus Test", cfg);
+}
+
+static int test_read_service_keys(void) {
+    printf("§HF-11 Z-34: read_service_readers / read_service_queue\n");
+    char dir[128], path[160];
+    CHECK(mkdir_tmp(dir, "rsvc") == 0, "tmpdir");
+    OK();
+    snprintf(path, sizeof(path), "%s/nodus.json", dir);
+    nodus_server_config_t cfg;
+
+    CHECK(load_read_service(path, "{}", &cfg) == -1, "no keys loads");
+    CHECK(cfg.witness.read_service_readers == NODUS_READ_SVC_DEFAULT_READERS &&
+          cfg.witness.read_service_queue == NODUS_READ_SVC_DEFAULT_QUEUE &&
+          NODUS_READ_SVC_DEFAULT_READERS == 4u &&
+          NODUS_READ_SVC_DEFAULT_QUEUE == 64u,
+          "no keys: the compiled defaults 4 / 64");
+
+    CHECK(load_read_service(path, "{\"read_service_readers\":8,"
+                            "\"read_service_queue\":128}", &cfg) == -1,
+          "both keys load");
+    CHECK(cfg.witness.read_service_readers == 8 &&
+          cfg.witness.read_service_queue == 128, "both keys are used");
+
+    CHECK(load_read_service(path, "{\"read_service_readers\":2}", &cfg) == -1,
+          "one key loads");
+    CHECK(cfg.witness.read_service_readers == 2 &&
+          cfg.witness.read_service_queue == NODUS_READ_SVC_DEFAULT_QUEUE,
+          "one key: the other keeps its default");
+
+    CHECK(load_read_service(path, "{\"read_service_readers\":0,"
+                            "\"read_service_queue\":0}", &cfg) == -1,
+          "zero loads");
+    CHECK(cfg.witness.read_service_readers == 0 &&
+          cfg.witness.read_service_queue == 0, "0 / 0 = the service is off");
+
+    static const char *const bad[] = {
+        "{\"read_service_readers\":\"4\"}",        /* a string          */
+        "{\"read_service_readers\":2.5}",          /* not an integer    */
+        "{\"read_service_readers\":-1}",           /* negative          */
+        "{\"read_service_readers\":4294967296}",   /* over 32 bits      */
+        "{\"read_service_readers\":true}",
+        "{\"read_service_queue\":\"64\"}",
+        "{\"read_service_queue\":2.5}",
+        "{\"read_service_queue\":-1}",
+        "{\"read_service_queue\":4294967296}",
+        "{\"read_service_queue\":null}",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        int rc = load_read_service(path, bad[i], &cfg);
+        if (rc != 1) fprintf(stderr, "accepted: %s (rc %d)\n", bad[i], rc);
+        CHECK(rc == 1, "a malformed value makes the load fail");
+    }
+    rmrf(dir);
+    OK();
+    printf("  ok: defaults, both keys, off, malformed\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== test_v2_gen_config — the V2 genesis config text form ===\n");
+    if (test_read_service_keys()) goto fail;
     if (test_golden_roundtrip()) goto fail;
     if (test_wc_fee_keys()) goto fail;
     if (test_vesting_keys()) goto fail;

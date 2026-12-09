@@ -15,6 +15,7 @@
 #include "witness/nodus_witness_ipc.h"         /* nodus_witness_status_fill */
 #include "witness/nodus_witness_p2p.h"         /* the 4004 listen port (log) */
 #include "witness/nodus_witness_network_file.h" /* nodus_witness_check_chain_pin */
+#include "witness/nodus_witness_read_svc.h"    /* HF-11 P4: the read service */
 
 #include "crypto/utils/qgp_log.h"
 
@@ -96,10 +97,13 @@ static void inproc_dispatch_dnac(nodus_chain_backend_t *b,
                                  const uint8_t token[NODUS_SESSION_TOKEN_LEN],
                                  const uint8_t *payload, size_t len,
                                  const char *method, uint32_t txn_id) {
-    (void)client_pk;    /* the witness reads the session from `conn` */
-    (void)token;
-    nodus_witness_dispatch_dnac(inproc_w(b), conn, payload, len,
-                                method, txn_id);
+    /* The witness reads the requester from `conn`; the session handle (key
+     * + token) goes along so a read answered later by the read service
+     * (nodus_witness_read_svc.h) finds this connection again through the
+     * host's session lookup: the client port's connections carry no
+     * identity of their own. */
+    nodus_witness_dispatch_dnac_session(inproc_w(b), conn, client_pk, token,
+                                        payload, len, method, txn_id);
 }
 
 static void inproc_cc_collect(nodus_chain_backend_t *b,
@@ -174,6 +178,15 @@ int nodus_chain_backend_inproc_open(const nodus_witness_host_t *host,
         free(ib);
         return -1;
     }
+
+    /* HF-11 P4 (Z-34): client reads run on reader threads, off the
+     * consensus loop. The limits are this node's settings (the defaults
+     * are nodus.json read_service_readers / read_service_queue, 0 = off;
+     * nodus_witness_read_svc.h); the service starts once the chain
+     * database is open (nodus_witness_tick). */
+    (void)nodus_witness_read_svc_configure(ib->w,
+                                           config->read_service_readers,
+                                           config->read_service_queue);
 
     /* The node's own tools: witness.sock, tool kind only. A failure here
      * (for example a separate nodus-witness already listens) costs the

@@ -49,6 +49,7 @@
 #include "evm/evm_gas.h"                        /* EVM_G_PRECOMPILE_MLDSA87_* */
 #include "witness/nodus_witness_state_proof.h"  /* HF-9 WP6: dnac_state_proof */
 #endif
+#include "witness/nodus_witness_read_svc.h"     /* HF-11 P4: read service  */
 #include "dnac/dnac.h"                          /* HF-4: D2 + switch spec */
 #include "witness/nodus_witness_emission.h"    /* DNAC_BLOCKS_PER_YEAR    */
 #include "nodus_build_commit.h"                 /* HF-4: NODUS_BUILD_GIT_
@@ -3229,6 +3230,11 @@ void nodus_witness_tick(nodus_witness_t *witness) {
      * witness without the service does nothing here. */
     nodus_witness_state_proof_poll(witness);
 #endif
+    /* HF-11 P4 (Z-34): the read readers' finished answers come back to THIS
+     * loop to be sent, and the service is started once the chain database
+     * is open. Before the running check, like the proof answers above: an
+     * answer built before a stop is still sent. */
+    nodus_witness_read_svc_tick(witness);
     if (!witness || !witness->running) return;
 
     /* ── ORCHESTRATOR delta 1, item C (D-23 rev 7 (19)) — THE POLL WAIT,
@@ -3328,6 +3334,23 @@ void nodus_witness_dispatch_dnac(nodus_witness_t *witness,
                                 method, txn_id);
 }
 
+void nodus_witness_dispatch_dnac_session(
+        nodus_witness_t *witness, struct nodus_tcp_conn *conn,
+        const uint8_t client_pk[NODUS_PK_BYTES],
+        const uint8_t token[NODUS_SESSION_TOKEN_LEN],
+        const uint8_t *payload, size_t payload_len,
+        const char *method, uint32_t txn_id) {
+    if (!witness || !conn || !payload || !method) return;
+
+    /* the session handle is visible to the router for this one call only */
+    witness->req_sess_pk = client_pk;
+    witness->req_sess_token = token;
+    nodus_witness_handle_dnac(witness, conn, payload, payload_len,
+                              method, txn_id);
+    witness->req_sess_pk = NULL;
+    witness->req_sess_token = NULL;
+}
+
 /* ── Shutdown ────────────────────────────────────────────────────── */
 
 void nodus_witness_close(nodus_witness_t *witness) {
@@ -3340,6 +3363,10 @@ void nodus_witness_close(nodus_witness_t *witness) {
      * file; stop and join them before anything of the witness goes. */
     nodus_witness_state_proof_disable(witness);
 #endif
+    /* HF-11 P4: the read readers hold private connections to the database
+     * file too; stop and join them (undelivered jobs are dropped) before the
+     * database closes. */
+    nodus_witness_read_svc_disable(witness);
 
     /* R3 W4 — the in-flight batch_entries sweep, the retained reproposal
      * batch, the parked next-view PROPOSE and the view-change records'

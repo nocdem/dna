@@ -755,6 +755,9 @@ if(NOT WIN32)
         # cometbft p2p layer driven by its host:
         src/witness/nodus_witness_p2p.c
         src/witness/nodus_witness_handlers.c
+        # HF-11 P4 (Z-34): the client read service - the read-only dnac_*
+        # methods on reader threads, off the consensus loop. Not EVM-only.
+        src/witness/nodus_witness_read_svc.c
         src/witness/nodus_witness_spend_preimage.c
         src/witness/nodus_witness_validator.c
         src/witness/nodus_witness_delegation.c
@@ -4670,6 +4673,14 @@ endif()
 if(NODUS_EVM_ENABLED)
     register_witness_test(test_hf9_proof_service)
 endif()
+
+# HF-11 P4 (Z-34, docs/plans/approved/2026-12-09-hf11.md §5): the client read
+# service - per moved method the reply bytes from a reader thread equal the
+# inline handler's on a fixed database, one committed snapshot per answer, a
+# full table answers RATE_LIMITED, a disconnect while a job is queued or
+# running, shutdown with jobs in flight. Not EVM-only. No environment, no
+# compile flag; run under TSan and ASan/UBSan by the orchestrator.
+register_witness_test(test_read_service)
 
 # HF-9 T-4, C side for WP2 (plan §12): this build's leaf functions, row
 # readers, build path and trie against the independent oracle's groups
