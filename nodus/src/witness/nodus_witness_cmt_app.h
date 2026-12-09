@@ -78,6 +78,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdatomic.h>                 /* gossip_work_* (BUGS.md Z-39)    */
 
 #include "dnac/cmt_genesis.h"
 #include "dnac/cmt_mem.h"
@@ -390,10 +391,10 @@ typedef struct {
     /* BUGS.md Z-39 C1 (2) — the per-committed-height work counter of
      * non-exempt 4004 gossip (see `nodus_cmt_app_gossip_begin`). NODE
      * SETTINGS: `gossip_work_cap` (0 = no cap) is set by the host. Both
-     * are touched from the gossip thread and read from the commit thread,
-     * so they are read and written with the __atomic builtins. */
-    uint64_t                        gossip_work_cap;
-    uint64_t                        gossip_work_used;
+     * are added to from the gossip thread and reset by the commit thread,
+     * hence _Atomic. */
+    _Atomic uint64_t                gossip_work_cap;
+    _Atomic uint64_t                gossip_work_used;
 
     /* Node-local block retention (decision 2026-10-03-block-pruning-7-
      * paydays.md): the height of the last SUCCESSFUL FinalizeBlock, i.e.

@@ -1068,7 +1068,7 @@ void nodus_cmt_app_gossip_set_work_cap(nodus_cmt_app_ledger_t *ctx,
                                        uint64_t cap)
 {
     if (ctx) {
-        __atomic_store_n(&ctx->gossip_work_cap, cap, __ATOMIC_RELAXED);
+        atomic_store_explicit(&ctx->gossip_work_cap, cap, memory_order_relaxed);
     }
 }
 
@@ -1081,8 +1081,8 @@ bool nodus_cmt_app_gossip_begin(nodus_cmt_app_ledger_t *ctx, bool non_exempt)
         return true;
     }
     if (non_exempt) {
-        cap  = __atomic_load_n(&ctx->gossip_work_cap, __ATOMIC_RELAXED);
-        used = __atomic_load_n(&ctx->gossip_work_used, __ATOMIC_RELAXED);
+        cap  = atomic_load_explicit(&ctx->gossip_work_cap, memory_order_relaxed);
+        used = atomic_load_explicit(&ctx->gossip_work_used, memory_order_relaxed);
         if (cap != 0 && used >= cap) {
             return false;
         }
@@ -1099,7 +1099,8 @@ void nodus_cmt_app_gossip_end(nodus_cmt_app_ledger_t *ctx)
 
 uint64_t nodus_cmt_app_gossip_work_used(const nodus_cmt_app_ledger_t *ctx)
 {
-    return ctx ? __atomic_load_n(&ctx->gossip_work_used, __ATOMIC_RELAXED) : 0;
+    return ctx ? atomic_load_explicit(&ctx->gossip_work_used,
+                                      memory_order_relaxed) : 0;
 }
 
 /** Count the authorization-hook runs one dry run made, when the call is
@@ -1133,8 +1134,8 @@ static void app_gossip_count(nodus_cmt_app_ledger_t *ctx, int drc,
         }
     }
     if (units) {
-        (void)__atomic_fetch_add(&ctx->gossip_work_used, units,
-                                 __ATOMIC_RELAXED);
+        (void)atomic_fetch_add_explicit(&ctx->gossip_work_used, units,
+                                        memory_order_relaxed);
     }
 }
 
@@ -3595,7 +3596,8 @@ int nodus_cmt_app_commit(void *vctx, nodus_abci_response_commit_t *resp)
     acache_sweep(ctx);
     /* Z-39 C1 (2): the per-height gossip work counter reopens with the
      * committed height */
-    __atomic_store_n(&ctx->gossip_work_used, (uint64_t)0, __ATOMIC_RELAXED);
+    atomic_store_explicit(&ctx->gossip_work_used, (uint64_t)0,
+                          memory_order_relaxed);
     /* TEMPORARY boundary leg-root log line (operator decision 2026-11-06,
      * docs/plans/decisions/2026-11-06-hf9-boundary-leg-root-log.md; its
      * REMOVAL IS THE OPERATOR'S WORD). A log line only: the return value,

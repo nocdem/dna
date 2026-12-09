@@ -479,9 +479,14 @@ void nodus_witness_p2p_lane_bind(nodus_witness_p2p_t *p, cmt_conr_t *conr,
  *
  * PLACEHOLDER defaults — NOT decided values; the operator sets the real
  * ones after measuring with nodus/tests/integration/stagef/tools/
- * p2p_flood.c. There is no nodus.json key yet (the config loader and
- * nodus_witness_config_t are outside this package's file list): the
- * values are changed here by a code call.
+ * p2p_flood.c. THEY ARE ENFORCED on a running node all the same: a
+ * non-validator peer is disconnected at its 17th counted refusal (or when
+ * non-validators together reach 65 from one address) inside one committed
+ * height, and non-validator gossip is dropped past
+ * NODUS_CMT_APP_GOSSIP_WORK_CAP_DEFAULT (5 000) verifications per height
+ * (nodus_witness_cmt_app.h). There is no nodus.json key yet (the config
+ * loader and nodus_witness_config_t are outside this package's file
+ * list): the values are changed here by a code call.
  */
 #define NODUS_P2P_GOSSIP_OFFENCE_BUDGET_DEFAULT ((uint32_t)16)
 #define NODUS_P2P_GOSSIP_ADDR_BUDGET_DEFAULT    ((uint32_t)64)

@@ -44,17 +44,26 @@
  *                  fresh wire_id.
  *
  * WHICH IDENTITY (the false-pass modes — READ THIS)
- *   `--identity DIR` loads the node identity files (nodus_identity_load).
- *   The victim admits a 4004 peer only if its identity is in its bonded
- *   set, and applies the budget and the work cap only if the identity is
- *   NOT a validator of the current set (Q-15: validators are exempt).
- *   So the run is meaningful ONLY with an identity that is bonded and not a
- *   validator (a storage-set member). The tool cannot see the victim's
- *   decisions; it reports what it can observe and prints a WARNING line
- *   for each way a run can prove nothing:
+ *   The victim's switch admits an inbound 4004 peer that is NOT in its
+ *   bonded set as an ordinary inbound peer, up to max_num_inbound_peers
+ *   (cmt_p2p_switch.c:1045-1053; a bonded peer is "unconditional" and
+ *   bypasses that cap, cmt_p2p_switch.h ADMISSION), and then gives it a
+ *   consensus-lane index and a mempool slot (nodus_witness_p2p.c
+ *   lane_slot_for / lane_memr_add). So the realistic attacker is a FRESH
+ *   KEY: with no `--identity` this tool generates an ephemeral ML-DSA-87 /
+ *   ML-KEM-1024 identity in memory (written nowhere) and is, for the
+ *   victim, a non-exempt peer — the budget and the work cap apply to it.
+ *   `--identity DIR` loads node identity files instead (nodus_identity_
+ *   load): with a VALIDATOR's identity the victim EXEMPTS the peer (Q-15:
+ *   `nodus_witness_p2p_is_validator_bonded`) and nothing here is counted
+ *   or capped — use it only for the exempt control run.
+ *   The tool cannot see the victim's decisions; it reports what it can
+ *   observe and prints a WARNING line for each way a run can prove nothing:
  *     · NOT CONNECTED  — never connected within `--connect-wait` seconds
- *       (identity not bonded, wrong chain id, wrong address). Exit 2. No
- *       item reached the victim's mem_receive.
+ *       (wrong chain id or address, the victim's inbound cap full, its
+ *       duplicate-IP filter refusing a second connection from 127.0.0.1
+ *       when allow_duplicate_ip is false). Exit 2. No item reached the
+ *       victim's mem_receive.
  *     · the victim never disconnected this peer in a COUNTED mode — the
  *       identity is exempt (a validator), the budget was not reached, the
  *       victim runs a build without the budget, or the items were dropped
@@ -62,9 +71,10 @@
  *       about the budget.
  *     · a disconnect in the NEGATIVE-CONTROL mode (spend-absent) — the
  *       class was counted that must not be. Exit 4.
- *   An ephemeral identity (no `--identity`) is generated in memory and
- *   written nowhere; against a victim that bonds only chain identities it
- *   ends in NOT CONNECTED — it is a connectivity check, not a flood.
+ *   spend-unbalanced needs a REAL coin owned by the loaded identity, so it
+ *   needs `--identity` of that coin's owner (a coin holder is not
+ *   necessarily a validator; if it is, the peer is exempt — the work cap
+ *   does not apply and the run proves nothing about it).
  *
  * WHAT IT REPORTS: items sent, send refusals, connections made, the items
  * sent on EACH connection (the first connection ends at the victim's
@@ -406,10 +416,11 @@ int main(int argc, char **argv)
             return 1;
         }
         if (mode == MODE_SPEND_UNBALANCED) {
-            if (!coin_hex || hex_decode(coin_hex, bc->coin_nul, 64) != 0 ||
-                coin_amount == 0) {
-                fprintf(stderr, "spend-unbalanced needs --coin-nul HEX128 and "
-                        "--coin-amount RAW (larger than the coin's real amount)\n");
+            if (!ident_dir || !coin_hex ||
+                hex_decode(coin_hex, bc->coin_nul, 64) != 0 || coin_amount == 0) {
+                fprintf(stderr, "spend-unbalanced needs --identity DIR (the coin's "
+                        "owner), --coin-nul HEX128 and --coin-amount RAW (larger "
+                        "than the coin's real amount)\n");
                 return 1;
             }
             bc->have_coin   = 1;

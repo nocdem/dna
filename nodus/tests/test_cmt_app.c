@@ -3989,6 +3989,11 @@ static int t_check_tx(void)
     CHECK(mem.check_tx(mem.ctx, &req, &res) == CMT_OK, "served");
     CHECK(res.code != CMT_MEM_CODE_TYPE_OK,
           "a corrupted APPROVAL SIGNATURE is refused at admission");
+    /* BUGS.md Z-39: the authorization stage refused a KIND-2 leg, whose
+     * verdict depends on the committee snapshot — not a verdict the bytes
+     * alone decide, so it must NOT be a counted code (102 / 103) */
+    CHECK(!nodus_cmt_app_refusal_counts(res.code),
+          "a kind-2 authorization refusal is not a counted class (Z-39)");
     CHECK(app->pend_n == 0, "and the refusal claimed no pending key");
     {
         nodus_v2_env_dry_run_t *dry = calloc(1, sizeof(*dry));
@@ -6184,7 +6189,16 @@ static int t_check_tx_z49_input_absent(void)
  *     at execution (a SPEND whose outputs exceed its input), an item
  *     naming an absent input (101), and bytes that are no envelope at all
  *     are answered with codes `nodus_cmt_app_refusal_counts` says are NOT
- *     counted; only 102 and 103 are. Under a gossip scope the work counter
+ *     counted; only 102 and 103 are. A well-formed envelope naming another
+ *     ruleset_version (the relay across an activation boundary) is not
+ *     counted either, and a kind-2 authorization refusal is pinned
+ *     uncounted in t_check_tx_cc_poison (the existing kind-2 fixture).
+ *     NOT COVERED by a class-to-code case: the epoch-boundary relay (a
+ *     kind-1/3 verdict reads no epoch — nodus_witness_rt_native.c uses it
+ *     only in the kind-2 approval digest, :944 — so there is nothing to
+ *     refuse) and an expiry refusal (its code is the unchanged REJECTED).
+ *     Under a gossip
+ *     scope the work counter
  *     moves by the legs verified: 0 for the input-absent refusal (no
  *     signature work), 1 for the bad signature and for the item refused at
  *     execution;
@@ -6242,8 +6256,11 @@ static int z39_auth(const nodus_domain_runtime_t *rt,
     return 0;
 }
 
-/** z49c_spend_env with the auth byte chosen: 0xAA verifies, 0xBB does not. */
-static int z39_spend_env(v2x_env_t *e, uint8_t tag, uint8_t auth_byte)
+/** z49c_spend_env with the auth byte chosen (0xAA verifies, 0xBB does not)
+ *  and the CORE ruleset_version moved by `ruleset_delta` (0 = the one in
+ *  force; nonzero = a well-formed envelope naming another version). */
+static int z39_spend_env(v2x_env_t *e, uint8_t tag, uint8_t auth_byte,
+                         uint32_t ruleset_delta)
 {
     uint8_t              auth[1];
     uint8_t              call[298];
@@ -6261,7 +6278,8 @@ static int z39_spend_env(v2x_env_t *e, uint8_t tag, uint8_t auth_byte)
     memset(&in, 0, sizeof(in));
     in.hdr.domain_id            = DNA_DOMAIN_CORE;
     in.hdr.runtime_op           = DNA_CORERULE_SPEND;
-    in.hdr.ruleset_version      = v2x_ruleset_version_for(DNA_DOMAIN_CORE);
+    in.hdr.ruleset_version      = v2x_ruleset_version_for(DNA_DOMAIN_CORE) +
+                                  ruleset_delta;
     in.hdr.access_mode          = DNA_ENV_ACCESS_INVOKE;
     in.hdr.auth_kind            = 1;
     in.hdr.call_len             = sizeof(call);
@@ -6318,10 +6336,11 @@ static int t_check_tx_z39_codes(void)
         CHECK(sqlite3_exec(g.w->db, sql, NULL, NULL, NULL) == SQLITE_OK,
               "the committed row");
     }
-    CHECK(z39_spend_env(&e[0], 0x21, 0xBB) == 0 &&   /* bad signature       */
-          z39_spend_env(&e[1], 0x21, 0xAA) == 0 &&   /* signed, unbalanced  */
-          z39_spend_env(&e[2], 0x11, 0xAA) == 0,     /* absent input        */
-          "three spends");
+    CHECK(z39_spend_env(&e[0], 0x21, 0xBB, 0) == 0 &&   /* bad signature       */
+          z39_spend_env(&e[1], 0x21, 0xAA, 0) == 0 &&   /* signed, unbalanced  */
+          z39_spend_env(&e[2], 0x11, 0xAA, 0) == 0 &&   /* absent input        */
+          z39_spend_env(&e[3], 0x21, 0xAA, 1) == 0,     /* another ruleset     */
+          "four spends");
 
     /* the predicate the host row calls */
     CHECK(nodus_cmt_app_refusal_counts(Z39_CODE_MALFORMED) &&
@@ -6374,6 +6393,18 @@ static int t_check_tx_z39_codes(void)
           code == Z39_CODE_MALFORMED, "an envelope one byte short is 102");
     CHECK(ckt_check(app, e[0].bytes, e[0].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
           code == Z39_CODE_BAD_SIG, "CONTROL: the whole envelope is still 103");
+
+    /* a WELL-FORMED envelope naming another ruleset_version (the relay
+     * that crosses an activation boundary): the strict codec accepts it,
+     * so it must not be 102, and no signature was checked, so not 103 */
+    {
+        int calls = g_z39_calls;
+
+        CHECK(ckt_check(app, e[3].bytes, e[3].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+              code != CMT_MEM_CODE_TYPE_OK && !nodus_cmt_app_refusal_counts(code),
+              "a well-formed envelope of another ruleset version is not a counted class");
+        CHECK(g_z39_calls == calls, "and it cost no signature verification");
+    }
 
     /* bytes that are no envelope at all: the claim lane; not listed, not counted */
     CHECK(ckt_check(app, junk, sizeof(junk), CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
