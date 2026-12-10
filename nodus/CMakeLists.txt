@@ -4275,6 +4275,16 @@ target_compile_definitions(stagef_p2p_flood PRIVATE
     NODUS_CLI_HAS_DNAC=1
     DNAC_TX_BUILDER_ONLY=1)
 
+# stagef_bundle_check — TEST-ONLY offline run of the joiner's bundle check
+# (nodus_witness_v2_bundle_apply) on given bundle bytes and pin (BUGS.md Z-07,
+# HF-11 plan §3.4 pre-ship evidence). NOT installed, NOT a ctest; the file
+# header documents input, output and what it proves.
+add_executable(stagef_bundle_check
+    tests/integration/stagef/tools/bundle_check.c)
+target_link_libraries(stagef_bundle_check nodus dsa nodus)
+target_compile_options(stagef_bundle_check PRIVATE -Wall -Wextra)
+target_compile_definitions(stagef_bundle_check PRIVATE NODUS_WITNESS_INTERNAL_API)
+
 # Yol 2 (decision 2026-09-25-web-wallet-nodus-send-transport.md, addendum
 # 2026-09-29): the browser wallet reads the CORE ruleset identity and the
 # SYSTEM metering policy from a header GENERATED from this node's compiled
