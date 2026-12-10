@@ -633,6 +633,20 @@ int nodus_rt_cc_approval_digest(const uint8_t leg_auth_digest[64],
     return qgp_sha3_512(pre, off, out) == 0 ? 0 : -1;
 }
 
+/* Signature-verification accounting (declared in nodus_witness_runtime.h).
+ * Thread-local, node-local, read by CheckTx only. */
+static _Thread_local uint64_t tl_auth_verifications = 0;
+
+void nodus_rt_auth_note_verifications(uint32_t n) {
+    tl_auth_verifications += n;
+}
+
+uint64_t nodus_rt_auth_take_verifications(void) {
+    uint64_t n = tl_auth_verifications;
+    tl_auth_verifications = 0;
+    return n;
+}
+
 /**
  * Parse + verify the SUBMITTER section (the whole kind-1 body; kind 2's
  * leading section). Fills the verdict's signer fields.
@@ -676,9 +690,11 @@ static int rtn_auth_submitters(const uint8_t *a, uint32_t alen,
         if (prev_pk && memcmp(prev_pk, pk, NODUS_CC_PUBKEY_SIZE) >= 0)
             return -1;
         prev_pk = pk;
-        if (verify &&
-            qgp_dsa87_verify(sig, NODUS_CC_SIG_SIZE, digest, 64, pk) != 0)
-            return -1;                   /* invalid signature: reject    */
+        if (verify) {
+            nodus_rt_auth_note_verifications(1);
+            if (qgp_dsa87_verify(sig, NODUS_CC_SIG_SIZE, digest, 64, pk) != 0)
+                return -1;               /* invalid signature: reject    */
+        }
         if (qgp_sha3_512(pk, NODUS_CC_PUBKEY_SIZE,
                          out->signer_fp[i]) != 0)
             return -2;                   /* hash backend: NODE fault     */
@@ -801,6 +817,7 @@ static int rtn_auth_verify_signers(const uint8_t *a, uint32_t n,
     for (uint32_t i = 0; i < n; i++) {
         const uint8_t *pk  = a + 1 + (size_t)i * NODUS_RT_AUTH_SIGNER_LEN;
         const uint8_t *sig = pk + NODUS_CC_PUBKEY_SIZE;
+        nodus_rt_auth_note_verifications(1);
         if (qgp_dsa87_verify(sig, NODUS_CC_SIG_SIZE, digest, 64, pk) != 0)
             return -1;
     }
@@ -950,6 +967,7 @@ int nodus_rt_auth_dsa87_v1(const nodus_domain_runtime_t *rt,
              * only the seat index */
             const uint8_t *pk = cm->pubkeys +
                                 (size_t)idx * NODUS_CC_PUBKEY_SIZE;
+            nodus_rt_auth_note_verifications(1);
             if (qgp_dsa87_verify(slot + 2, NODUS_CC_SIG_SIZE, adigest,
                                  64, pk) != 0) {
                 memset(out, 0, sizeof(*out));
@@ -9754,6 +9772,40 @@ static int rtn_sys_strep_fetch(nodus_witness_t *w, const uint8_t *key,
     return out;
 }
 
+/* HF-11: test-only seam for the governance readers' bind checks. Under
+ * -DQGP_FAULT_INJECT=ON the n-th rtn_gov_bind() call after
+ * nodus_rt_native_test_gov_bind_fault(n) reports SQLITE_NOMEM instead of
+ * the real return code (one shot, thread-local; 0 disarms). It exists
+ * because an integer bind cannot be made to fail from outside SQLite (a
+ * blob bind can: SQLITE_LIMIT_LENGTH). Without the macro rtn_gov_bind is
+ * the identity and the seam does not exist. */
+#ifdef QGP_FAULT_INJECT
+static _Thread_local int tl_gov_bind_countdown = 0;
+
+/* declared here and again by the one test that uses them (no header: the
+ * seam is not part of any contract) */
+int nodus_rt_native_test_gov_bind_fault(int nth);
+int nodus_rt_native_test_gov_bind_pending(void);
+
+int nodus_rt_native_test_gov_bind_fault(int nth) {
+    tl_gov_bind_countdown = nth > 0 ? nth : 0;
+    return 0;
+}
+
+/** @return 0 once the armed bind fired (or nothing was armed). */
+int nodus_rt_native_test_gov_bind_pending(void) {
+    return tl_gov_bind_countdown;
+}
+
+static int rtn_gov_bind(int rc) {
+    if (tl_gov_bind_countdown > 0 && --tl_gov_bind_countdown == 0)
+        return SQLITE_NOMEM;
+    return rc;
+}
+#else
+#define rtn_gov_bind(rc) (rc)
+#endif
+
 /* HF-11: the governance rows. 0 = found, 1 = absent, -1 = fault (a
  * malformed or out-of-set column is a node fault, the rtn_sys_cc_fetch
  * rule: a negative stored integer or a wrong blob length is never
@@ -9768,7 +9820,13 @@ static int rtn_sys_govprop_fetch(nodus_witness_t *w, const uint8_t *key,
             "status FROM v2_gov_proposals WHERE pkey = ?1",
             -1, &st, NULL) != SQLITE_OK)
         return -1;
-    sqlite3_bind_blob(st, 1, key, (int)key_len, SQLITE_TRANSIENT);
+    /* a failed bind leaves the parameter NULL, the step finds no row and
+     * the fault would read as "absent" - never a value (90ad78eec) */
+    if (rtn_gov_bind(sqlite3_bind_blob(st, 1, key, (int)key_len,
+                                       SQLITE_TRANSIENT)) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
     int rc = sqlite3_step(st);
     int out = -1;
     if (rc == SQLITE_ROW) {
@@ -9806,7 +9864,12 @@ static int rtn_sys_govvote_fetch(nodus_witness_t *w, const uint8_t *key,
             "SELECT opt, vote_height FROM v2_gov_votes WHERE pkey = ?1",
             -1, &st, NULL) != SQLITE_OK)
         return -1;
-    sqlite3_bind_blob(st, 1, key, (int)key_len, SQLITE_TRANSIENT);
+    if (rtn_gov_bind(sqlite3_bind_blob(st, 1, key, (int)key_len,
+                                       SQLITE_TRANSIENT)) != SQLITE_OK) {
+                                         /* as rtn_sys_govprop_fetch      */
+        sqlite3_finalize(st);
+        return -1;
+    }
     int rc = sqlite3_step(st);
     int out = -1;
     if (rc == SQLITE_ROW) {
@@ -9836,8 +9899,14 @@ static int rtn_sys_govopen_fetch(nodus_witness_t *w, const uint8_t *key,
             "WHERE status = ?1 AND proposer = ?2",
             -1, &st, NULL) != SQLITE_OK)
         return -1;
-    sqlite3_bind_int64(st, 1, (sqlite3_int64)DNAC_GOV_STATUS_OPEN);
-    sqlite3_bind_blob(st, 2, key, (int)key_len, SQLITE_TRANSIENT);
+    /* a failed bind would count the rows of a NULL proposer: 0, a VALUE */
+    if (rtn_gov_bind(sqlite3_bind_int64(
+            st, 1, (sqlite3_int64)DNAC_GOV_STATUS_OPEN)) != SQLITE_OK ||
+        rtn_gov_bind(sqlite3_bind_blob(st, 2, key, (int)key_len,
+                                       SQLITE_TRANSIENT)) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
     int out = -1;
     if (sqlite3_step(st) == SQLITE_ROW) {
         const sqlite3_int64 n = sqlite3_column_int64(st, 0);
@@ -9855,7 +9924,12 @@ static int rtn_sys_ccidcnt_fetch(nodus_witness_t *w, const uint8_t *key,
             "SELECT COUNT(*) FROM chain_config_history WHERE param_id = ?1",
             -1, &st, NULL) != SQLITE_OK)
         return -1;
-    sqlite3_bind_int64(st, 1, (sqlite3_int64)rtn_get32(key));
+    /* a failed bind would count the rows of a NULL param id: 0, a VALUE */
+    if (rtn_gov_bind(sqlite3_bind_int64(
+            st, 1, (sqlite3_int64)rtn_get32(key))) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
     int out = -1;
     if (sqlite3_step(st) == SQLITE_ROW) {
         const sqlite3_int64 n = sqlite3_column_int64(st, 0);
@@ -10868,8 +10942,15 @@ int nodus_rt_gov_proposals_ending_at(struct nodus_witness *wns,
             "WHERE status = ?1 AND proposal_height = ?2 ORDER BY pkey ASC",
             -1, &st, NULL) != SQLITE_OK)
         return -1;
-    sqlite3_bind_int64(st, 1, (sqlite3_int64)DNAC_GOV_STATUS_OPEN);
-    sqlite3_bind_int64(st, 2, (sqlite3_int64)proposal_height);
+    /* a failed bind would end the tally with an EMPTY list: proposals that
+     * ended here would never be tallied - a fault, never a value */
+    if (rtn_gov_bind(sqlite3_bind_int64(
+            st, 1, (sqlite3_int64)DNAC_GOV_STATUS_OPEN)) != SQLITE_OK ||
+        rtn_gov_bind(sqlite3_bind_int64(
+            st, 2, (sqlite3_int64)proposal_height)) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
     nodus_rt_gov_prop_t *rows = NULL;
     size_t cnt = 0, cap = 0;
     int rc, ok = 1;
@@ -10928,8 +11009,15 @@ int nodus_rt_gov_votes_of(struct nodus_witness *wns,
             "WHERE pkey >= ?1 AND pkey <= ?2 ORDER BY pkey ASC",
             -1, &st, NULL) != SQLITE_OK)
         return -1;
-    sqlite3_bind_blob(st, 1, lo, (int)sizeof(lo), SQLITE_TRANSIENT);
-    sqlite3_bind_blob(st, 2, hi, (int)sizeof(hi), SQLITE_TRANSIENT);
+    /* a failed bind would return an EMPTY vote list: a tally with no votes
+     * - a fault, never a value */
+    if (rtn_gov_bind(sqlite3_bind_blob(st, 1, lo, (int)sizeof(lo),
+                                       SQLITE_TRANSIENT)) != SQLITE_OK ||
+        rtn_gov_bind(sqlite3_bind_blob(st, 2, hi, (int)sizeof(hi),
+                                       SQLITE_TRANSIENT)) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
     nodus_rt_gov_vote_t *rows = NULL;
     size_t cnt = 0, cap = 0;
     int rc, ok = 1;

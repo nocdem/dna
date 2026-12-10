@@ -119,6 +119,7 @@
 #include "witness/nodus_witness_db.h"
 #include "witness/nodus_witness_runtime.h"
 #include "witness/nodus_witness_rt_native.h"
+#include "witness/nodus_witness_v2_adapter.h"   /* nodus_adapter_op_lookup */
 #include "witness/nodus_witness_v2_apply.h"
 #include "witness/nodus_witness_v2_schema.h"
 #include "witness/nodus_witness_v2_trie.h"
@@ -1128,6 +1129,194 @@ static void ins_hist(nodus_witness_t *w, int pid, uint64_t eff) {
     sqlite3_finalize(st);
 }
 
+/* ── governance readers: a failed bind is a fault ───────────────────────
+ * WHAT IT PROVES (blue team row A2 of docs/plans/2026-12-10-hf11-code.
+ * blueteam.md; red team A Finding 2; the pattern of commit 90ad78eec):
+ * each governance row reader answers its fault result when a bind fails,
+ * where an unbound statement used to read as an ABSENT row (govprop,
+ * govvote), a ZERO count (govopen, ccidcnt) or an EMPTY list (proposals
+ * ending at a height, the votes of a proposal). The three adapter readers
+ * are driven through NODUS_RT_SYSTEM_ADAPTER's read / probe (ops 18-21) and
+ * must answer NODUS_ADAPTER_ERR_STORAGE_FAULT; the two list functions must
+ * return -1 with no list. Every case has an unfaulted CONTROL on the same
+ * data that answers a value (present row, count, list).
+ *
+ * THE SEAMS. (1) ALWAYS COMPILED: SQLITE_LIMIT_LENGTH lowered below the
+ * bound blob's length makes that blob bind fail (SQLITE_TOOBIG; the
+ * precedent is test_v2_apply.c's z49 bind-fault case). Covers the readers
+ * that bind a blob: govprop (12-byte key, limit 8), govvote / votes_of
+ * (76-byte values, limit 63), govopen (64-byte proposer, limit 63). Each
+ * case first prepares the reader's own SQL under the SAME limit, so a
+ * prepare failure cannot stand in for the bind failure. (2) ONLY WITH
+ * -DQGP_FAULT_INJECT=ON (a separate build directory; a Release build
+ * refuses the flag): nodus_rt_native_test_gov_bind_fault(n) makes the n-th
+ * governance bind report SQLITE_NOMEM. Needed because an integer bind
+ * cannot be made to fail from outside SQLite: it is the ONLY way to reach
+ * proposals_ending_at (two integer binds) and ccidcnt (one), and it also
+ * faults govopen's integer bind and every reader's first / second bind.
+ * After each armed call the case asserts nodus_rt_native_test_gov_bind_
+ * pending() == 0 (the armed bind really fired - the false-pass guard).
+ *
+ * HOW THEY CAN FALSELY PASS: seam (1) proves a failed bind is a fault, not
+ * that no OTHER bind fails first; a fault from an unrelated cause would
+ * look the same - the controls and the prepare guard rule out the obvious
+ * ones. In a build without QGP_FAULT_INJECT the integer-bind cases (and the
+ * count / list readers' bind-1 cases) are NOT compiled: they are missing
+ * coverage there, not passes. Compile flag: -DQGP_FAULT_INJECT=ON (cmake
+ * option, Debug only). Leaves nothing behind (the caller's temp database). */
+#ifdef QGP_FAULT_INJECT
+extern int nodus_rt_native_test_gov_bind_fault(int nth);
+extern int nodus_rt_native_test_gov_bind_pending(void);
+#endif
+
+static int limit_set(nodus_witness_t *w, int v) {
+    return sqlite3_limit(w->db, SQLITE_LIMIT_LENGTH, v);
+}
+
+/* the reader's own SQL must still PREPARE under the limit (guard) */
+static void prepare_ok_under_limit(nodus_witness_t *w, const char *sql,
+                                   int limit) {
+    sqlite3_stmt *st = NULL;
+    int old = limit_set(w, limit);
+    CHECK(sqlite3_prepare_v2(w->db, sql, -1, &st, NULL) == SQLITE_OK);
+    sqlite3_finalize(st);
+    (void)limit_set(w, old);
+}
+
+static nodus_adapter_status_t sys_read(nodus_witness_t *w, uint32_t op_id,
+                                       const uint8_t *key, uint16_t kl,
+                                       int *present, uint32_t *vlen) {
+    static uint8_t buf[DNA_EFFECT_MAX_VALUE_LEN];
+    const nodus_adapter_op_t *op =
+        nodus_adapter_op_lookup(&NODUS_RT_SYSTEM_ADAPTER, op_id);
+    CHECK(op != NULL);
+    return NODUS_RT_SYSTEM_ADAPTER.read(&NODUS_RT_SYSTEM_ADAPTER,
+                                        (struct nodus_witness *)w,
+                                        DNA_DOMAIN_SYSTEM, op, key, kl,
+                                        present, buf, sizeof(buf), vlen);
+}
+
+static nodus_adapter_status_t sys_probe(nodus_witness_t *w, uint32_t op_id,
+                                        const uint8_t *key, uint16_t kl,
+                                        nodus_adapter_row_facts_t *f) {
+    const nodus_adapter_op_t *op =
+        nodus_adapter_op_lookup(&NODUS_RT_SYSTEM_ADAPTER, op_id);
+    CHECK(op != NULL);
+    memset(f, 0, sizeof(*f));
+    return NODUS_RT_SYSTEM_ADAPTER.probe(&NODUS_RT_SYSTEM_ADAPTER,
+                                         (struct nodus_witness *)w,
+                                         DNA_DOMAIN_SYSTEM, op, key, kl, f);
+}
+
+/* ops 18 govprop, 19 govvote, 20 govopen, 21 ccidcnt (rt_native.c) */
+static void t_bind_faults(nodus_witness_t *w, const uint8_t k5[12]) {
+    uint8_t vkey[76], who[64], hid[4] = { 0, 0, 0, 5 }, missing[12];
+    int present = -1;
+    uint32_t vlen = 0;
+    nodus_adapter_row_facts_t f;
+    nodus_rt_gov_prop_t *ps = NULL;
+    nodus_rt_gov_vote_t *vs = NULL;
+    size_t np = 99, nv = 99;
+    const int orig_limit = limit_set(w, -1);   /* -1 only reads the limit */
+
+    memcpy(vkey, k5, 12);
+    memset(vkey + 12, 4, 64);                 /* the voter planted above */
+    memset(who, 3, 64);                       /* proposer of (5, 200)    */
+    pkey(missing, 9, 9);
+
+    /* CONTROLS: the unfaulted readers answer VALUES */
+    CHECK(sys_read(w, 18, k5, 12, &present, &vlen) == NODUS_ADAPTER_OK &&
+          present == 1 && vlen == 153);
+    CHECK(sys_read(w, 18, missing, 12, &present, &vlen) == NODUS_ADAPTER_OK &&
+          present == 0);
+    CHECK(sys_probe(w, 18, k5, 12, &f) == NODUS_ADAPTER_OK && f.exists);
+    CHECK(sys_read(w, 19, vkey, 76, &present, &vlen) == NODUS_ADAPTER_OK &&
+          present == 1 && vlen == 9);
+    CHECK(sys_probe(w, 19, vkey, 76, &f) == NODUS_ADAPTER_OK && f.exists);
+    CHECK(sys_read(w, 20, who, 64, &present, &vlen) == NODUS_ADAPTER_OK &&
+          present == 1 && vlen == 8);
+    CHECK(sys_read(w, 21, hid, 4, &present, &vlen) == NODUS_ADAPTER_OK &&
+          present == 1 && vlen == 8);
+
+    /* seam (1): a blob bind that fails, always compiled */
+    prepare_ok_under_limit(w,
+        "SELECT new_value, proposal_height, nonce, proposer, tx_hash, "
+        "status FROM v2_gov_proposals WHERE pkey = ?1", 8);
+    (void)limit_set(w, 8);
+    present = -1;
+    CHECK(sys_read(w, 18, k5, 12, &present, &vlen) ==
+          NODUS_ADAPTER_ERR_STORAGE_FAULT && present != 1);
+    CHECK(sys_probe(w, 18, k5, 12, &f) == NODUS_ADAPTER_ERR_STORAGE_FAULT);
+    (void)limit_set(w, orig_limit);
+    prepare_ok_under_limit(w,
+        "SELECT opt, vote_height FROM v2_gov_votes WHERE pkey = ?1", 63);
+    (void)limit_set(w, 63);
+    CHECK(sys_read(w, 19, vkey, 76, &present, &vlen) ==
+          NODUS_ADAPTER_ERR_STORAGE_FAULT);
+    CHECK(sys_probe(w, 19, vkey, 76, &f) == NODUS_ADAPTER_ERR_STORAGE_FAULT);
+    prepare_ok_under_limit(w,
+        "SELECT COUNT(*) FROM v2_gov_proposals "
+        "WHERE status = ?1 AND proposer = ?2", 63);
+    CHECK(sys_read(w, 20, who, 64, &present, &vlen) ==
+          NODUS_ADAPTER_ERR_STORAGE_FAULT);       /* not "zero rows"     */
+    prepare_ok_under_limit(w,
+        "SELECT pkey, opt FROM v2_gov_votes "
+        "WHERE pkey >= ?1 AND pkey <= ?2 ORDER BY pkey ASC", 63);
+    CHECK(nodus_rt_gov_votes_of(w, k5, &vs, &nv) == -1 && vs == NULL &&
+          nv == 0);                               /* not an empty list   */
+    (void)limit_set(w, orig_limit);
+    /* the limit is restored: the same calls answer values again */
+    CHECK(sys_read(w, 18, k5, 12, &present, &vlen) == NODUS_ADAPTER_OK &&
+          present == 1);
+    CHECK(nodus_rt_gov_votes_of(w, k5, &vs, &nv) == 0 && nv == 3);
+    free(vs);
+    vs = NULL;
+
+#ifdef QGP_FAULT_INJECT
+    /* seam (2): the n-th governance bind reports SQLITE_NOMEM */
+    for (int n = 1; n <= 2; n++) {
+        CHECK(nodus_rt_native_test_gov_bind_fault(n) == 0);
+        CHECK(nodus_rt_gov_proposals_ending_at(w, 5000, &ps, &np) == -1 &&
+              ps == NULL && np == 0);             /* not an empty list   */
+        CHECK(nodus_rt_native_test_gov_bind_pending() == 0);
+        np = 99;
+        CHECK(nodus_rt_native_test_gov_bind_fault(n) == 0);
+        CHECK(nodus_rt_gov_votes_of(w, k5, &vs, &nv) == -1 && vs == NULL &&
+              nv == 0);
+        CHECK(nodus_rt_native_test_gov_bind_pending() == 0);
+        nv = 99;
+        CHECK(nodus_rt_native_test_gov_bind_fault(n) == 0);
+        CHECK(sys_read(w, 20, who, 64, &present, &vlen) ==
+              NODUS_ADAPTER_ERR_STORAGE_FAULT);   /* not a zero count    */
+        CHECK(nodus_rt_native_test_gov_bind_pending() == 0);
+    }
+    CHECK(nodus_rt_native_test_gov_bind_fault(1) == 0);
+    CHECK(sys_read(w, 21, hid, 4, &present, &vlen) ==
+          NODUS_ADAPTER_ERR_STORAGE_FAULT);       /* not a zero count    */
+    CHECK(nodus_rt_native_test_gov_bind_pending() == 0);
+    CHECK(nodus_rt_native_test_gov_bind_fault(1) == 0);
+    CHECK(sys_read(w, 18, k5, 12, &present, &vlen) ==
+          NODUS_ADAPTER_ERR_STORAGE_FAULT);       /* not an absent row   */
+    CHECK(nodus_rt_native_test_gov_bind_pending() == 0);
+    CHECK(nodus_rt_native_test_gov_bind_fault(1) == 0);
+    CHECK(sys_read(w, 19, vkey, 76, &present, &vlen) ==
+          NODUS_ADAPTER_ERR_STORAGE_FAULT);
+    CHECK(nodus_rt_native_test_gov_bind_pending() == 0);
+    /* disarmed again: the controls answer values */
+    CHECK(nodus_rt_gov_proposals_ending_at(w, 5000, &ps, &np) == 0 &&
+          np == 2);
+    free(ps);
+    ps = NULL;
+    CHECK(sys_read(w, 21, hid, 4, &present, &vlen) == NODUS_ADAPTER_OK &&
+          present == 1);
+#else
+    (void)ps;
+    (void)np;
+    printf("    SKIPPED: integer-bind fault cases (build without "
+           "-DQGP_FAULT_INJECT=ON)\n");
+#endif
+}
+
 static void t_database(void) {
     char dp[64];
     nodus_witness_t *w = setup_witness(dp);
@@ -1217,6 +1406,10 @@ static void t_database(void) {
     pkey(k28, 28, 100);
     CHECK(nodus_rt_gov_votes_of(w, k28, &vs, &nv) == 0 && nv == 0);
     free(vs);
+
+    /* a failed bind in a governance reader is a FAULT, never absent, zero
+     * or an empty list (blue team row A2, after 90ad78eec) */
+    t_bind_faults(w, k5);
 
     /* a final status is written once, moves the leaf, and takes the
      * proposal out of the tally's reach */
