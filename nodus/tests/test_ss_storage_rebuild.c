@@ -28,10 +28,11 @@
  *  The history contains, singly then together: a member arrival (E7, E12),
  *  a departure (E8, E13), an eligibility change through fail_streak
  *  (E9 crossing out, E11 recovery, E12 crossing out) and a copy-count
- *  change (E10 4 -> 6, E13 6 -> 5; E = DNAC_EPOCH_LENGTH). The final S
- *  (13E) has all four inside its last two epochs (S-E: arrival + crossing;
- *  S: departure + copy-count change), with segments published at S-E and
- *  S. A guard asserts the replay side ENDED or INSERTED rows at each event
+ *  change (E10 4 -> 6, E12 6 -> 5; E = DNAC_EPOCH_LENGTH). The final S
+ *  (13E) has all four inside its last two epochs (S-E: arrival + crossing
+ *  + copy-count change; S: departure at an unchanged copy count, so that
+ *  the departure takes a replacement holder and n_new > 0 at S), with
+ *  segments published at S-E and S. A guard asserts the replay side ENDED or INSERTED rows at each event
  *  boundary, so the comparison is not over an unchanged assignment.
  *  Positive controls (same comparator): one byte of one current-row score
  *  flipped in the rebuilt chain, then one n_new incremented, are each
@@ -459,6 +460,28 @@ static int dump_diff(const dump_t *a, const dump_t *b, const char **where) {
     return 1;
 }
 
+/* Print where two unequal dumps first differ: section, offset in it and
+ * 24 bytes of each side (diagnostic only; the verdict is dump_diff's). */
+static void dump_report(const dump_t *a, const dump_t *b) {
+    size_t n = a->n < b->n ? a->n : b->n, at = n;
+    for (size_t i = 0; i < n; i++)
+        if (a->p[i] != b->p[i]) { at = i; break; }
+    size_t s = 0;
+    for (size_t i = 0; i < a->n_sec; i++)
+        if (at >= a->sec_at[i]) s = i;
+    fprintf(stderr, "first difference: section '%s', offset %zu in it "
+            "(dump offset %zu; lengths replay %zu rebuilt %zu)\n",
+            a->n_sec ? a->sec_name[s] : "?",
+            at - (a->n_sec ? a->sec_at[s] : 0), at, a->n, b->n);
+    for (int side = 0; side < 2; side++) {
+        const dump_t *d = side ? b : a;
+        fprintf(stderr, "  %s:", side ? "rebuilt" : "replay ");
+        for (size_t i = at; i < at + 24 && i < d->n; i++)
+            fprintf(stderr, " %02x", d->p[i]);
+        fprintf(stderr, "\n");
+    }
+}
+
 /* ── the target chain: only the rooted inputs, then the rebuild ──────── */
 
 static int copy_rows(nodus_witness_t *src, nodus_witness_t *dst,
@@ -562,8 +585,17 @@ static int compare_at(uint64_t S, int final_controls) {
     CHECK(dump(t.w, S, &dt) == 0, "dump of the rebuilt chain");
     const char *where = "";
     int diff = dump_diff(&dr, &dt, &where);
-    if (diff) fprintf(stderr, "DIFFERENCE in section: %s\n", where);
+    if (diff) {
+        fprintf(stderr, "DIFFERENCE in section: %s\n", where);
+        dump_report(&dr, &dt);
+    }
     CHECK(diff == 0, "rebuilt family == replayed family, byte for byte");
+    printf("S=%llu (%llu E): rebuilt == replayed, %zu bytes, current rows "
+           "%zu, held rows %zu, member_epoch rows %zu; sections:",
+           (unsigned long long)S, (unsigned long long)(S / E_LEN), dr.n,
+           dr.n_cur, dr.n_held, dr.n_me);
+    for (size_t i = 0; i < dr.n_sec; i++) printf(" [%s]", dr.sec_name[i]);
+    printf("\n");
 
     /* the filled target is not a restore target again; nothing changes */
     CHECK(nodus_witness_ss_storage_rebuild(t.w, S) == -1,
@@ -726,29 +758,34 @@ int main(void) {
                  "from_h = ?1", B) > 0, "the recovery took rows (guard)");
     CHECK(compare_at(B, 0) == 0, "compare at 11E");
 
-    /* 12E = S - E of the final snapshot: arrival of M11 AND a crossing */
-    snprintf(g_ctx, sizeof(g_ctx), "E12 arrival + crossing");
+    /* 12E = S - E of the final snapshot: arrival of M11, a crossing AND the
+     * copy count 6 -> 5 */
+    snprintf(g_ctx, sizeof(g_ctx), "E12 arrival + crossing + R 6->5");
     B += E_LEN;
     CHECK(reg_put(11, 1, 0) == 0, "M11 registers");
     int c2 = top_holder();
     CHECK(c2 >= 0 && reg_put((unsigned)c2, 1, 3) == 0, "crossing");
-    CHECK(freeze(B, 6, 1) == 0, "freeze");
+    CHECK(cc_row(DNAC_CFG_STORAGE_COPIES, 5, B, 4) == 0, "param 25 = 5");
+    CHECK(freeze(B, 5, 1) == 0, "freeze");
     CHECK(count1(g_w, "SELECT COUNT(*) FROM v2_storage_assign WHERE "
                  "from_h = ?1", B) > 0, "arrival: rows inserted (guard)");
     CHECK(count1(g_w, "SELECT COUNT(*) FROM v2_storage_assign WHERE "
                  "to_h = ?1", B) > 0, "crossing: rows ended (guard)");
     CHECK(compare_at(B, 0) == 0, "compare at 12E");
 
-    /* 13E = S: departure AND copy count 6 -> 5, a segment published at S */
-    snprintf(g_ctx, sizeof(g_ctx), "E13 departure + R 6->5 (final S)");
+    /* 13E = S: a departure at an unchanged copy count (a departure at the
+     * same boundary as a decrease would take no new holder: the top R-1 of
+     * the rest are already among the old top R), a segment published at S */
+    snprintf(g_ctx, sizeof(g_ctx), "E13 departure (final S)");
     B += E_LEN;
     int d2 = top_holder();
     CHECK(d2 >= 0 && d2 != d1 && reg_put((unsigned)d2, 2, 0) == 0,
           "departure");
-    CHECK(cc_row(DNAC_CFG_STORAGE_COPIES, 5, B, 4) == 0, "param 25 = 5");
     CHECK(freeze(B, 5, 1) == 0, "freeze");
     CHECK(count1(g_w, "SELECT COUNT(*) FROM v2_storage_assign WHERE "
-                 "to_h = ?1", B) > 0, "departure + R: rows ended (guard)");
+                 "to_h = ?1", B) > 0, "departure: rows ended (guard)");
+    CHECK(count1(g_w, "SELECT COUNT(*) FROM v2_storage_assign WHERE "
+                 "from_h = ?1", B) > 0, "departure: replacement rows (guard)");
     CHECK(compare_at(B, 1) == 0, "compare at 13E (all four events inside "
           "the last two epochs) with the positive controls");
 
