@@ -11,8 +11,12 @@
 
 #include "dnac/cmt_ss_snapshots.h"
 
+#include "crypto/utils/qgp_log.h"
+
 #include <stdlib.h>
 #include <string.h>
+
+#define LOG_TAG "CMT_SS"
 
 #define NOT_FOUND ((size_t)-1)
 
@@ -78,12 +82,23 @@ bool cmt_ss_snapshot_same(const cmt_ss_snapshot_t *a, const cmt_ss_snapshot_t *b
 
 /* ══ pool ═════════════════════════════════════════════════════════════ */
 
+size_t cmt_ss_pool_min_capacity(uint32_t max_peers)
+{
+    return (size_t)CMT_SS_RECENT_SNAPSHOTS * (size_t)max_peers;
+}
+
 int cmt_ss_pool_init(cmt_ss_pool_t *p)
 {
-    if (p == NULL) {
+    return cmt_ss_pool_init_cap(p, CMT_SS_DEFAULT_POOL_CAPACITY);
+}
+
+int cmt_ss_pool_init_cap(cmt_ss_pool_t *p, size_t capacity)
+{
+    if (p == NULL || capacity == 0) {
         return CMT_FAULT;
     }
     memset(p, 0, sizeof(*p));
+    p->capacity = capacity;
     p->peer_bl = (char (*)[CMT_P2P_ID_CAP])calloc(CMT_SS_BLACKLIST_PEERS,
                                                   CMT_P2P_ID_CAP);
     p->snap_bl = (uint8_t (*)[CMT_TMHASH_SIZE])calloc(CMT_SS_BLACKLIST_SNAPSHOTS,
@@ -264,57 +279,6 @@ static void remove_entry(cmt_ss_pool_t *p, size_t idx)
     memset(&p->entries[p->n], 0, sizeof(p->entries[0]));
 }
 
-static bool ranks_before(const cmt_ss_pool_entry_t *a, const cmt_ss_pool_entry_t *b);
-
-/* SS2-D1: the pool is full. A newcomer from a peer holding FEWER adverts
- * than the heaviest advertiser takes the place of the lowest-ranked
- * unpinned snapshot that heaviest advertiser alone advertises. The heaviest is the peer with the most adverts, ties to the
- * smallest ID, so the choice is deterministic. @return true when a slot was
- * freed. */
-static bool evict_for_newcomer(cmt_ss_pool_t *p, const char *newcomer)
-{
-    const char *heavy = NULL;
-    size_t      heavy_n = 0;
-    size_t      i, k, victim = NOT_FOUND;
-
-    for (i = 0; i < p->n; i++) {
-        for (k = 0; k < p->entries[i].npeers; k++) {
-            const char *id = p->entries[i].peers[k];
-            size_t      n = peer_adverts(p, id);
-
-            if (n > heavy_n || (n == heavy_n && heavy != NULL && strcmp(id, heavy) < 0)) {
-                heavy   = id;
-                heavy_n = n;
-            }
-        }
-    }
-    if (heavy == NULL || peer_adverts(p, newcomer) >= heavy_n) {
-        return false;
-    }
-    /* Only an entry the heaviest advertiser holds ALONE can go: removing its
-     * advert leaves no advertiser, so no other peer loses a snapshot. */
-    for (i = 0; i < p->n; i++) {
-        const cmt_ss_pool_entry_t *e = &p->entries[i];
-        uint8_t                    d[CMT_TMHASH_SIZE];
-
-        if (e->npeers != 1 || strcmp(e->peers[0], heavy) != 0) {
-            continue;
-        }
-        if (p->has_pin && snapshot_digest(&e->snap, d) == CMT_OK &&
-            memcmp(d, p->pinned, sizeof(d)) == 0) {
-            continue;                         /* the snapshot being restored */
-        }
-        if (victim == NOT_FOUND || ranks_before(&p->entries[victim], e)) {
-            victim = i;                       /* `i` ranks after the current victim */
-        }
-    }
-    if (victim == NOT_FOUND) {
-        return false;
-    }
-    remove_entry(p, victim);
-    return true;
-}
-
 int cmt_ss_pool_add(cmt_ss_pool_t *p, const char *peer_id,
                     const cmt_ss_snapshot_t *s, bool *added)
 {
@@ -339,8 +303,12 @@ int cmt_ss_pool_add(cmt_ss_pool_t *p, const char *peer_id,
     if (idx == NOT_FOUND) {
         cmt_ss_pool_entry_t *e;
 
-        if (p->n >= CMT_SS_POOL_MAX_SNAPSHOTS &&
-            !evict_for_newcomer(p, peer_id)) {                    /* SS2-D1 */
+        /* SS2-D1: the memory guard. With the capacity >= 10 x the peers the
+         * switch can hold (init refuses less) and a peer's adverts dropped
+         * at its disconnect, a peer within its 10 adverts always finds room,
+         * so this is never the binding limit for connected peers. */
+        if (p->n >= p->capacity) {
+            QGP_LOG_ERROR(LOG_TAG, "snapshot pool at its memory guard");
             return CMT_OK;
         }
         if (p->n == p->cap) {
@@ -418,7 +386,7 @@ bool cmt_ss_pool_ranked(cmt_ss_pool_t *p, size_t rank, cmt_ss_snapshot_t *out_vi
         return false;
     }
     /* The element with exactly `rank` entries ranked before it: counting is
-     * O(n^2) at n <= CMT_SS_POOL_MAX_SNAPSHOTS and allocates nothing. The
+     * O(n^2) at n <= the pool capacity and allocates nothing. The
      * order is total (SS2-D2), so exactly one element has each count. */
     for (i = 0; i < p->n; i++) {
         better = 0;
@@ -566,14 +534,6 @@ static void remove_peer_locked(cmt_ss_pool_t *p, const char *id)
             remove_entry(p, i - 1u);                               /* :234-235 */
         }
     }
-}
-
-void cmt_ss_pool_pin(cmt_ss_pool_t *p, const cmt_ss_snapshot_t *s)
-{
-    if (p == NULL) {
-        return;
-    }
-    p->has_pin = (s != NULL && snapshot_digest(s, p->pinned) == CMT_OK);
 }
 
 void cmt_ss_pool_remove_peer(cmt_ss_pool_t *p, const char *peer_id)

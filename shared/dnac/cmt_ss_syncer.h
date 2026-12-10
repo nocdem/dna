@@ -253,6 +253,9 @@ typedef struct {
     int64_t     discovery_time_ns;          /* config.go:890; 0 = do not wait */
     uint32_t    max_snapshot_retries;       /* SS2-D3 */
     uint32_t    apply_per_tick;             /* SS2-D6 */
+    uint32_t    max_peers;                  /* SS2-D1: the switch's max_num_inbound_peers +
+                                             * max_num_outbound_peers + unconditional peers */
+    size_t      pool_capacity;              /* SS2-D1: never below 10 x max_peers */
     const char *temp_dir;                   /* config.go:866 TempDir; NULL = system */
 } cmt_ss_config_t;
 

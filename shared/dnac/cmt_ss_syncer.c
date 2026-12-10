@@ -103,6 +103,8 @@ void cmt_ss_config_default(cmt_ss_config_t *cfg)
     cfg->discovery_time_ns        = CMT_SS_DEFAULT_DISCOVERY_NS;                   /* config.go:890 */
     cfg->max_snapshot_retries     = CMT_SS_DEFAULT_MAX_SNAPSHOT_RETRIES;
     cfg->apply_per_tick           = CMT_SS_DEFAULT_APPLY_PER_TICK;
+    cfg->max_peers                = CMT_SS_DEFAULT_MAX_PEERS;
+    cfg->pool_capacity            = CMT_SS_DEFAULT_POOL_CAPACITY;
     cfg->temp_dir                 = NULL;
 }
 
@@ -127,6 +129,10 @@ int cmt_ss_config_validate(const cmt_ss_config_t *cfg)
     }
     if (cfg->max_snapshot_retries == 0 || cfg->apply_per_tick == 0) {
         return CMT_REJECT;                               /* SS2-D3, SS2-D6 */
+    }
+    if (cfg->max_peers == 0 ||
+        cfg->pool_capacity < cmt_ss_pool_min_capacity(cfg->max_peers)) {
+        return CMT_REJECT;                               /* SS2-D1: never below 10 x peers */
     }
     return CMT_OK;
 }
@@ -192,7 +198,9 @@ cmt_ss_syncer_t *cmt_ss_syncer_new(const cmt_ss_config_t *cfg,
         host->release_handle == NULL || host->mono == NULL ||
         cfg->chunk_fetchers == 0 || cfg->chunk_fetchers > CMT_SS_MAX_FETCHERS ||
         cfg->chunk_request_timeout_ns <= 0 || cfg->discovery_time_ns < 0 ||
-        cfg->max_snapshot_retries == 0 || cfg->apply_per_tick == 0) {
+        cfg->max_snapshot_retries == 0 || cfg->apply_per_tick == 0 ||
+        cfg->max_peers == 0 ||
+        cfg->pool_capacity < cmt_ss_pool_min_capacity(cfg->max_peers)) {
         return NULL;
     }
     s = (cmt_ss_syncer_t *)calloc(1, sizeof(*s));
@@ -201,7 +209,7 @@ cmt_ss_syncer_t *cmt_ss_syncer_new(const cmt_ss_config_t *cfg,
     }
     s->cfg  = *cfg;
     s->host = *host;
-    if (read_mono(s, &now) != CMT_OK || cmt_ss_pool_init(&s->pool) != CMT_OK) {
+    if (read_mono(s, &now) != CMT_OK || cmt_ss_pool_init_cap(&s->pool, cfg->pool_capacity) != CMT_OK) {
         free(s);
         return NULL;
     }
@@ -355,7 +363,6 @@ static void drop_snapshot(cmt_ss_syncer_t *s)
         cmt_ss_snapshot_release(&s->snap);
         s->have_snap = false;
     }
-    cmt_ss_pool_pin(&s->pool, NULL);
     s->phase = PH_PICK;
 }
 
@@ -594,7 +601,6 @@ static step_t verify_app(cmt_ss_syncer_t *s)
     s->result.snapshot = s->snap;                   /* moved: owned buffer travels */
     cmt_ss_snapshot_init(&s->snap);
     s->have_snap       = false;
-    cmt_ss_pool_pin(&s->pool, NULL);
     if (s->have_chunks) {
         if (cmt_ss_chunkq_close(&s->chunks) != CMT_OK) {
             QGP_LOG_ERROR(LOG_TAG, "Failed to clean up chunk queue");
@@ -760,9 +766,7 @@ static step_t run_phase(cmt_ss_syncer_t *s, int64_t now, int64_t *dl)
                 s->phase   = PH_DISCOVER;
                 return STEP_AGAIN;
             }
-            s->have_snap = true;
-            cmt_ss_pool_pin(&s->pool, &s->snap);       /* SS2-D1: never an eviction victim */
-            s->retries   = 0;
+            s->have_snap = true;            s->retries   = 0;
         }
         if (!s->have_chunks) {                                       /* :183-189 */
             int rc = cmt_ss_chunkq_init(&s->chunks, &s->snap, s->cfg.temp_dir);

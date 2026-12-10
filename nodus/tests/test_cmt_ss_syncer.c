@@ -1108,6 +1108,24 @@ static int t_config(void)
     cmt_ss_config_default(&c);
     c.max_snapshot_retries = 0;
     CHECK(cmt_ss_config_validate(&c) == CMT_REJECT, "retry budget required"); OK();
+
+    /* SS2-D1: the pool capacity is derived from the switch bounds and never below 10 x peers */
+    cmt_ss_config_default(&c);
+    CHECK(c.max_peers == 50 && c.pool_capacity == 500, "10 x (40 inbound + 10 outbound)"); OK();
+    c.pool_capacity = 499;
+    CHECK(cmt_ss_config_validate(&c) == CMT_REJECT, "capacity below 10 x peers is refused"); OK();
+    c.max_peers = 60;                                   /* + 10 unconditional peers */
+    c.pool_capacity = 600;
+    CHECK(cmt_ss_config_validate(&c) == CMT_OK, "exactly 10 x peers is accepted"); OK();
+    c.max_peers = 0;
+    CHECK(cmt_ss_config_validate(&c) == CMT_REJECT, "no peers"); OK();
+    {
+        cmt_ss_host_t h = host();
+
+        cmt_ss_config_default(&c);
+        c.pool_capacity = 10;
+        CHECK(cmt_ss_syncer_new(&c, &h) == NULL, "the syncer refuses a capacity below the bound"); OK();
+    }
     return 0;
 }
 

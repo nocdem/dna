@@ -19,9 +19,13 @@
  *     refused, another format is fine;
  *   · RejectPeer: its snapshots lose it, it cannot come back; RemovePeer:
  *     it can come back; a snapshot that loses its last peer disappears;
- *   · SS2-D1: the pool holds at most CMT_SS_POOL_MAX_SNAPSHOTS snapshots,
- *     and the snapshot blacklist is bounded (the OLDEST rejection is
- *     forgotten);
+ *   · SS2-D1: admission is the reference's only (no eviction): 50 peers x 10
+ *     distinct adverts, the default switch bound, are all admitted;
+ *     49 sybil peers and 52 co-advertising ones cannot lock out an honest
+ *     snapshot; RemovePeer drops sole-advertised entries and keeps shared
+ *     ones; the memory guard refuses only beyond its capacity; the
+ *     snapshot blacklist is bounded (the OLDEST rejection is forgotten)
+ *     and holds digests, not copies;
  *   · SS2-D2: equal-ranked snapshots come out in a fixed byte order.
  *
  * ── WHAT IT REQUIRES ───────────────────────────────────────────────────
@@ -356,64 +360,26 @@ static int t_bounds(void)
     cmt_ss_snapshot_t first;
 
     CHECK(cmt_ss_pool_init(&p) == CMT_OK, "init"); OK();
-    /* One distinct snapshot per peer (each peer holds 1), until the pool is
-     * full. A peer that already holds as many adverts as the heaviest is
-     * refused (p0 adding a second one); a newcomer with fewer takes a slot
-     * (SS2-D1). */
-    for (i = 0; i < CMT_SS_POOL_MAX_SNAPSHOTS; i++) {
-        cmt_ss_snapshot_t s;
-        bool              added = false;
-
-        h[0] = (uint8_t)(i & 0xff);
-        h[1] = (uint8_t)(i >> 8);
-        snprintf(peer, sizeof(peer), "p%zu", i);
-        s = mk(10, 1, 1, h, 2);
-        CHECK(cmt_ss_pool_add(&p, peer, &s, &added) == CMT_OK && added, "add up to the cap"); OK();
-    }
-    CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "pool full"); OK();
+    /* The derived capacity (SS2-D1): 10 x (40 inbound + 10 outbound) = 500;
+     * a capacity below 10 x peers is not what the reactor accepts (see
+     * test_cmt_ss_syncer t_config), and a zero capacity is a fault. */
+    CHECK(cmt_ss_pool_min_capacity(CMT_SS_DEFAULT_MAX_PEERS) == 500u &&
+          CMT_SS_DEFAULT_POOL_CAPACITY == 500, "10 x the default switch bounds"); OK();
     {
-        cmt_ss_snapshot_t extra = mk(11, 1, 1, H1, 1);
-        bool              added = true;
+        cmt_ss_pool_t z;
 
-        CHECK(cmt_ss_pool_add(&p, "p0", &extra, &added) == CMT_OK && !added,
-              "a peer as heavy as the heaviest is refused"); OK();
-        CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "still bounded"); OK();
-        CHECK(add(&p, "newcomer", &extra), "a lighter peer takes a slot"); OK();
-        CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "still bounded"); OK();
+        CHECK(cmt_ss_pool_init_cap(&z, 0) == CMT_FAULT, "zero capacity"); OK();
     }
+    /* the memory guard itself, at a tiny capacity */
     cmt_ss_pool_free(&p);
-
-    /* A flood of distinct adverts from 26 peers at their 10-advert limit
-     * (260 > 256) must not keep an honest snapshot out. */
-    CHECK(cmt_ss_pool_init(&p) == CMT_OK, "init"); OK();
-    for (i = 0; i < 260; i++) {
+    CHECK(cmt_ss_pool_init_cap(&p, 5) == CMT_OK, "init cap 5"); OK();
+    for (i = 0; i < 6; i++) {
         cmt_ss_snapshot_t s;
 
-        h[0] = (uint8_t)(i & 0xff);
-        h[1] = (uint8_t)(i >> 8);
-        snprintf(peer, sizeof(peer), "evil%zu", i / 10);
-        s = mk(1000 + i, 1, 1, h, 2);                 /* ranks above an honest one */
-        CHECK(cmt_ss_pool_add(&p, peer, &s, NULL) == CMT_OK, "flood add"); OK();
-    }
-    CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "flood bounded"); OK();
-    {
-        cmt_ss_snapshot_t honest = mk(5, 1, 1, H2, 1);
-
-        CHECK(add(&p, "honest", &honest), "the honest snapshot enters a flooded pool"); OK();
-        CHECK(cmt_ss_pool_peer_count(&p, &honest) == 1, "and is held"); OK();
-        CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "bounded"); OK();
-        /* the flood cannot push it back out: every flooder is heavier than
-         * `honest`, and a newcomer lighter than the heaviest evicts only the
-         * heaviest's entries */
-        for (i = 0; i < 10; i++) {
-            cmt_ss_snapshot_t s;
-
-            h[0] = (uint8_t)(i & 0xff);
-            h[1] = 0xee;
-            s = mk(2000 + i, 1, 1, h, 2);
-            (void)cmt_ss_pool_add(&p, "evil25", &s, NULL);
-        }
-        CHECK(cmt_ss_pool_peer_count(&p, &honest) == 1, "still held after more flooding"); OK();
+        h[0] = (uint8_t)i; h[1] = 0;
+        s = mk(10, 1, 1, h, 2);
+        snprintf(peer, sizeof(peer), "g%zu", i);
+        CHECK(add(&p, peer, &s) == (i < 5), "the guard refuses only beyond its capacity"); OK();
     }
     cmt_ss_pool_free(&p);
 
@@ -484,91 +450,101 @@ static int t_bounds(void)
     return 0;
 }
 
-/* One single-advert snapshot per call: hash {tag, k}. */
-static bool add_single(cmt_ss_pool_t *p, const char *peer, uint8_t tag, uint8_t k, uint64_t height)
+/* `peers` peers, each advertising 10 distinct snapshots (hash {tag, peer, k}):
+ * returns how many adverts were admitted as new snapshots. */
+static size_t advertise_distinct(cmt_ss_pool_t *p, uint8_t tag, size_t first_peer,
+                                 size_t peers, uint64_t height)
 {
-    uint8_t           h[2];
-    cmt_ss_snapshot_t s;
-
-    h[0] = tag;
-    h[1] = k;
-    s = mk(height, 1, 1, h, 2);
-    return add(p, peer, &s);
-}
-
-/* The pool is full: 255 single-advert snapshots, 'big' holding 10 adverts
- * (`first_big` = how many of them are singles; the rest are given by the
- * caller before). Returns the number of singles added. */
-static void fill_with_singles(cmt_ss_pool_t *p, size_t big_singles)
-{
-    size_t i, e, count = 0;
-    char   peer[CMT_P2P_ID_CAP];
-
-    for (i = 0; i < big_singles; i++) {
-        (void)add_single(p, "big", 0xB0, (uint8_t)i, 60 + i);
-    }
-    for (e = 0; cmt_ss_pool_count(p) < CMT_SS_POOL_MAX_SNAPSHOTS; e++) {
-        snprintf(peer, sizeof(peer), "e%zu", e);
-        for (i = 0; i < 10 && cmt_ss_pool_count(p) < CMT_SS_POOL_MAX_SNAPSHOTS; i++) {
-            (void)add_single(p, peer, (uint8_t)(0xE0 + (e & 0x0f)), (uint8_t)(i + 16 * (e >> 4)), 70 + count++);
-        }
-    }
-}
-
-static void flood(cmt_ss_pool_t *p, size_t n)
-{
-    size_t  i;
+    size_t  e, k, admitted = 0;
     char    peer[CMT_P2P_ID_CAP];
     uint8_t h[3];
 
-    for (i = 0; i < n; i++) {
-        cmt_ss_snapshot_t s;
+    for (e = 0; e < peers; e++) {
+        snprintf(peer, sizeof(peer), "%c%03zu", 'a' + (tag & 7), first_peer + e);
+        for (k = 0; k < (size_t)CMT_SS_RECENT_SNAPSHOTS; k++) {
+            cmt_ss_snapshot_t s;
 
-        snprintf(peer, sizeof(peer), "z%03zu", i);
-        h[0] = 0xFA; h[1] = (uint8_t)(i & 0xff); h[2] = (uint8_t)(i >> 8);
-        s = mk(9000 + i, 1, 1, h, 3);
-        (void)cmt_ss_pool_add(p, peer, &s, NULL);
+            h[0] = tag;
+            h[1] = (uint8_t)(first_peer + e);
+            h[2] = (uint8_t)k;
+            s = mk(height + k, 1, 1, h, 3);
+            if (add(p, peer, &s)) {
+                admitted++;
+            }
+        }
     }
+    return admitted;
 }
 
-/* Fresh peer IDs cannot replace a snapshot another peer also advertises,
- * nor the snapshot being restored (review finding on cedda7aff). */
-static int t_eviction_safety(void)
+/* The reference's admission only (review finding on ea4bcb9a3: no eviction
+ * rule can be both safe and unlockable): refuse per-peer over 10,
+ * blacklisted, duplicate; nothing else. The capacity is 10 x the switch
+ * bound, so connected peers never meet it. */
+static int t_admission_bound(void)
 {
-    cmt_ss_pool_t     p;
-    static const uint8_t HX[] = { 0x58, 0x58 };
-    cmt_ss_snapshot_t x = mk(50, 1, 1, HX, 2);      /* ranks BELOW the singles */
-    cmt_ss_snapshot_t s;
-    static const uint8_t HS[] = { 0xB0, 0 };
+    cmt_ss_pool_t        p;
+    static const uint8_t HH[] = { 0xAA, 0xAA };
+    cmt_ss_snapshot_t    honest = mk(5, 1, 1, HH, 2);          /* ranks below any junk */
+    size_t               i;
 
-    /* (1) X is advertised by 'big' (the heaviest, 10 adverts) and by h2 */
+    /* (i) the default bound: 50 peers x 10 distinct adverts all enter */
     CHECK(cmt_ss_pool_init(&p) == CMT_OK, "init"); OK();
-    CHECK(add(&p, "big", &x) && !add(&p, "h2", &x), "X from two peers"); OK();
-    fill_with_singles(&p, 9);
-    CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "full"); OK();
-    flood(&p, 400);
-    CHECK(cmt_ss_pool_count(&p) <= CMT_SS_POOL_MAX_SNAPSHOTS, "bounded"); OK();
-    CHECK(cmt_ss_pool_peer_count(&p, &x) == 2, "a snapshot with two advertisers survives 400 fresh peers"); OK();
+    CHECK(advertise_distinct(&p, 0x10, 0, CMT_SS_DEFAULT_MAX_PEERS, 1000) ==
+          (size_t)CMT_SS_DEFAULT_MAX_PEERS * CMT_SS_RECENT_SNAPSHOTS, "every advert admitted"); OK();
+    CHECK(cmt_ss_pool_count(&p) == CMT_SS_DEFAULT_POOL_CAPACITY, "500 snapshots held"); OK();
     cmt_ss_pool_free(&p);
 
-    /* (2) S is the snapshot in restore: sole advert of 'big', lowest rank */
-    s = mk(1, 1, 1, HS, 2);
+    /* (ii) 49 sybil peers (< the bound of 50) are connected, each at its 10
+     * adverts; an honest peer's snapshot still enters, and so does the
+     * second advertiser of a junk snapshot */
     CHECK(cmt_ss_pool_init(&p) == CMT_OK, "init"); OK();
-    CHECK(add(&p, "big", &s), "S"); OK();
-    fill_with_singles(&p, 9);
-    CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "full"); OK();
-    cmt_ss_pool_pin(&p, &s);
-    flood(&p, 400);
-    CHECK(cmt_ss_pool_peer_count(&p, &s) == 1, "the pinned snapshot survives the flood"); OK();
-    CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "still full"); OK();
+    CHECK(advertise_distinct(&p, 0x20, 0, CMT_SS_DEFAULT_MAX_PEERS - 1, 1000) == 490u, "490 junk"); OK();
+    CHECK(add(&p, "honest", &honest), "the honest snapshot enters"); OK();
+    CHECK(cmt_ss_pool_peer_count(&p, &honest) == 1 && cmt_ss_pool_count(&p) == 491u, "and is held"); OK();
     cmt_ss_pool_free(&p);
 
-    /* the same without the pin loses S: the pin is what protects it */
+    /* (iii) RemovePeer drops a disconnected peer's sole entries, keeps shared ones */
     CHECK(cmt_ss_pool_init(&p) == CMT_OK, "init"); OK();
-    CHECK(add(&p, "big", &s), "S"); OK();
-    fill_with_singles(&p, 9);
-    flood(&p, 400);
-    CHECK(cmt_ss_pool_peer_count(&p, &s) == 0, "unpinned, a lone lowest-ranked snapshot is replaced"); OK();
+    {
+        static const uint8_t HX[] = { 1, 1 }, HY[] = { 2, 2 };
+        cmt_ss_snapshot_t    x = mk(10, 1, 1, HX, 2);       /* shared by a and b */
+        cmt_ss_snapshot_t    y = mk(11, 1, 1, HY, 2);       /* a alone */
+
+        CHECK(add(&p, "a", &x) && !add(&p, "b", &x) && add(&p, "a", &y), "adds"); OK();
+        cmt_ss_pool_remove_peer(&p, "a");
+        CHECK(cmt_ss_pool_peer_count(&p, &x) == 1, "the shared snapshot stays with b"); OK();
+        CHECK(cmt_ss_pool_peer_count(&p, &y) == 0 && cmt_ss_pool_count(&p) == 1u,
+              "the sole-advertised one is gone"); OK();
+        CHECK(add(&p, "a", &y), "a reconnecting peer may advertise again"); OK();
+    }
+    cmt_ss_pool_free(&p);
+
+    /* (iv) 52 sybil peers co-advertise: every junk snapshot has two
+     * advertisers (peer i and peer i + 26), 10 adverts per peer. The honest
+     * snapshot still enters, and so does a second honest advertiser. */
+    CHECK(cmt_ss_pool_init(&p) == CMT_OK, "init"); OK();
+    for (i = 0; i < 260; i++) {
+        uint8_t           h[3];
+        cmt_ss_snapshot_t s;
+        char              a[CMT_P2P_ID_CAP], b[CMT_P2P_ID_CAP];
+
+        h[0] = 0x30; h[1] = (uint8_t)(i & 0xff); h[2] = (uint8_t)(i >> 8);
+        s = mk(1000 + i, 1, 1, h, 3);
+        snprintf(a, sizeof(a), "sy%02zu", i / 10);
+        snprintf(b, sizeof(b), "sy%02zu", i / 10 + 26);
+        (void)cmt_ss_pool_add(&p, a, &s, NULL);
+        (void)cmt_ss_pool_add(&p, b, &s, NULL);
+    }
+    CHECK(cmt_ss_pool_count(&p) == 260u, "260 co-advertised junk snapshots"); OK();
+    CHECK(add(&p, "honest1", &honest), "the honest snapshot is not locked out"); OK();
+    CHECK(!add(&p, "honest2", &honest) && cmt_ss_pool_peer_count(&p, &honest) == 2,
+          "and a second honest peer joins it"); OK();
+    /* a peer still may not exceed its 10 */
+    {
+        cmt_ss_snapshot_t extra = mk(7777, 1, 1, HH, 1);
+
+        CHECK(!add(&p, "sy00", &extra), "per-peer limit unchanged"); OK();
+    }
     cmt_ss_pool_free(&p);
     return 0;
 }
@@ -588,7 +564,7 @@ int main(void)
         { "Reject / RejectFormat (:172-227)",            t_reject },
         { "RejectPeer / RemovePeer (:229-300)",          t_peer_removal },
         { "resource bounds (SS2-D1)",                    t_bounds },
-        { "eviction never drops a shared / pinned snapshot", t_eviction_safety },
+        { "reference admission, derived capacity, sybils (SS2-D1)", t_admission_bound },
     };
     size_t i;
     size_t failed = 0u;

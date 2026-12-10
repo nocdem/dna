@@ -24,18 +24,25 @@
  *         them, :148-153) and `cmt_ss_pool_next_peer` walks them round
  *         robin, so a retry reaches a different peer and no randomness is
  *         drawn. Which peer is asked is not consensus.
- *   SS2-D1 RESOURCE BOUNDS the reference does not have (its maps are
- *         unbounded): at most CMT_SS_POOL_MAX_SNAPSHOTS distinct snapshots
- *         are held. When the pool is full a new
- *         snapshot from a peer that holds FEWER adverts than the heaviest
- *         advertiser (ties: the smallest peer ID) takes the place of the
- *         lowest-ranked snapshot that ONLY that heaviest advertiser
- *         advertises and that is not pinned (the one being restored,
- *         `cmt_ss_pool_pin`). A snapshot with another advertiser is never
- *         evicted, so fresh peer IDs cannot replace honest snapshots; when
- *         no such entry exists, or the newcomer is as heavy as the heaviest,
- *         the newcomer is refused. The
- *         blacklists keep the newest CMT_SS_BLACKLIST_* entries (the
+ *   SS2-D1 MEMORY GUARDS the reference's maps do not have.
+ *         (a) Pool capacity. Admission is the reference's and nothing is
+ *         evicted: a peer is refused only over `recentSnapshots` = 10
+ *         adverts (snapshots.go:88), or for a blacklisted format / peer /
+ *         snapshot, and a known snapshot only records the peer. The
+ *         reference's pool is therefore bounded by 10 x the connected peers:
+ *         the switch bounds them (max_num_inbound_peers, default 40, and
+ *         max_num_outbound_peers, default 10, config.go:572-575, :630; our
+ *         port cmt_p2p_switch.h:186-187; plus the unconditional peers) and
+ *         `RemovePeer` drops a disconnecting peer's adverts
+ *         (snapshots.go:224-239). The capacity here is a value the reactor
+ *         is given, never below 10 x (inbound + outbound + unconditional)
+ *         (`cmt_ss_pool_min_capacity`; init refuses less), so for connected
+ *         peers it is never the binding limit; it only stops a host that
+ *         forgets `remove_peer` from growing the pool without bound.
+ *         Worst case memory: capacity x the largest snapshot message
+ *         (4 000 000 bytes), the reference's own figure at that bound.
+ *         (b) Blacklists:
+ *         the the newest CMT_SS_BLACKLIST_* entries (the
  *         oldest is forgotten first). A blacklisted SNAPSHOT is stored as
  *         a fixed 64-byte SHA3-512 digest of its length-prefixed tuple
  *         (height, format, chunks, hash, metadata), never as a copy (the
@@ -80,8 +87,14 @@ extern "C" {
  *  snapshots a serving node sends. */
 #define CMT_SS_RECENT_SNAPSHOTS 10
 
-/** SS2-D1. */
-#define CMT_SS_POOL_MAX_SNAPSHOTS   256
+/** SS2-D1. The default switch bounds (config.go:572-575; no unconditional
+ *  peers) and the capacity derived from them. */
+#define CMT_SS_DEFAULT_MAX_INBOUND_PEERS   40
+#define CMT_SS_DEFAULT_MAX_OUTBOUND_PEERS  10
+#define CMT_SS_DEFAULT_MAX_PEERS \
+    (CMT_SS_DEFAULT_MAX_INBOUND_PEERS + CMT_SS_DEFAULT_MAX_OUTBOUND_PEERS)
+#define CMT_SS_DEFAULT_POOL_CAPACITY \
+    (CMT_SS_RECENT_SNAPSHOTS * CMT_SS_DEFAULT_MAX_PEERS)
 #define CMT_SS_BLACKLIST_SNAPSHOTS  256
 #define CMT_SS_BLACKLIST_PEERS      1024
 #define CMT_SS_BLACKLIST_FORMATS    64
@@ -139,12 +152,21 @@ typedef struct {
     uint8_t            (*snap_bl)[CMT_TMHASH_SIZE];   /* SHA3-512 digests */
     size_t               n_snap_bl;
     uint64_t             rr;                    /* DV-8 round-robin counter */
-    uint8_t              pinned[CMT_TMHASH_SIZE];  /* digest of the snapshot in restore */
-    bool                 has_pin;
+    size_t               capacity;              /* SS2-D1 memory guard */
 } cmt_ss_pool_t;
 
 /** snapshots.go:60-70 — `newSnapshotPool`. @return CMT_OK; CMT_FAULT. */
 int cmt_ss_pool_init(cmt_ss_pool_t *p);
+
+/** SS2-D1: `init` with an explicit capacity. @return CMT_OK; CMT_FAULT on
+ *  NULL, zero capacity or allocation failure. `cmt_ss_pool_init` uses
+ *  CMT_SS_DEFAULT_POOL_CAPACITY. */
+int cmt_ss_pool_init_cap(cmt_ss_pool_t *p, size_t capacity);
+
+/** SS2-D1: the least capacity that is never the binding limit for
+ *  `max_peers` connected peers (inbound + outbound + unconditional):
+ *  10 x max_peers. */
+size_t cmt_ss_pool_min_capacity(uint32_t max_peers);
 
 /** C-only: frees everything. NULL is a no-op. */
 void cmt_ss_pool_free(cmt_ss_pool_t *p);
@@ -153,8 +175,9 @@ void cmt_ss_pool_free(cmt_ss_pool_t *p);
  * snapshots.go:77-118 — `Add(peer, snapshot)`: false (CMT_OK, *added false)
  * when the format, the peer or the snapshot is blacklisted, when the peer
  * already has `recentSnapshots` adverts, when the snapshot is already
- * known (the peer is recorded either way, :99-110), or (SS2-D1) the pool
- * is full. `s` is copied.
+ * known (the peer is recorded either way, :92-103), or (SS2-D1, the memory
+ * guard, never reached by connected peers within their bound) the pool is
+ * at its capacity. `s` is copied.
  * @param added receives the reference's returned bool; may be NULL.
  * @return CMT_OK; CMT_REJECT for a peer id of CMT_P2P_ID_CAP bytes or more;
  *         CMT_FAULT on NULL or allocation failure.
@@ -198,11 +221,6 @@ void cmt_ss_pool_reject_peer(cmt_ss_pool_t *p, const char *peer_id);
 
 /** snapshots.go:224-229 — `RemovePeer(peerID)`: the peer may come back. */
 void cmt_ss_pool_remove_peer(cmt_ss_pool_t *p, const char *peer_id);
-
-/** SS2-D1: marks the snapshot being restored (NULL clears). A pinned
- *  snapshot is never chosen as an eviction victim. It is kept by digest. */
-void cmt_ss_pool_pin(cmt_ss_pool_t *p, const cmt_ss_snapshot_t *s);
-
 #ifdef __cplusplus
 }
 #endif
