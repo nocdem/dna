@@ -9,8 +9,26 @@
 # ════════════════════════════════════════════════════════════════════
 #
 # READ THIS FIRST — WHAT RUNS, WHAT IS GATED, WHAT IS NOT MEASURED
-#   Written, NOT RUN: no part of this script has been executed by its author
-#   (BUILDER: compile and `bash -n` only). Every expectation is an expectation.
+#   RUN RECORD (the orchestrator, 2026-12-10, worktree main-hf11-int 5ad60ddae,
+#   combined mode; the author only compiled and ran `bash -n`):
+#     CYCLE  [PASS] at E = 15 / BPY 20 / grace 15/15 with the window-45 build
+#            (D8 0x31586f6ee7a6dd14), 01:49Z-03:31Z (1 h 42 min measured):
+#            proposals landed at 455, tally 500, effective 557 / 609; node 7
+#            (no id 28) stopped at 607 with UPDATE REQUIRED, the six agreed
+#            6/6, node 7 restarted on the id-28 build without a wipe and the
+#            full roots at 607-610 were identical on 7/7.
+#     MIXED  [PASS] at the same settings, 03:31Z-04:56Z: A7 = 367, the
+#            param-27 vote landed at 369 (node 7 frozen there), the six
+#            passed A = 407 with full roots at 406-408 identical 6/6.
+#     EDGE   production constants (E = 720, BPY 6307200, SAFETY grace 15,
+#            ERGONOMIC grace 720, window 17 280, D8 0x1c67d5b82b9debcc),
+#            Release build with only -DDNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS=15,
+#            04:59Z-11:09Z: rc 99 — the CYCLE clauses are MISSING COVERAGE at
+#            E = 720, as designed; the EDGE lines [ok] with full roots at
+#            3752-3754 identical on 7/7 (A = 3753); 0 [FAIL].
+#   These runs show agreement under the generation-8 rules; the committee's
+#   vote stamps were close together, so no block in them had different times
+#   under the old and the new median rule (the unit tests cover that case).
 #
 #   THE VOTING WINDOW. DNAC_GOV_WINDOW_BLOCKS is 17 280 in a production build
 #   (dnac/include/dnac/dnac.h; hashed into D8, the generation-8 vote literal)
@@ -22,7 +40,8 @@
 #   reads the window from the CLI's own usage text and refuses a pairing the
 #   header of dnac.h forbids.
 #   Run time of CYCLE at window 45, E = 15 — an ESTIMATE from block counts, not
-#   measured (no run has been taken): about 450 blocks to reach the generation-8
+#   measured when written (CYCLE then measured 1 h 42 min, RUN RECORD
+#   above): about 450 blocks to reach the generation-8
 #   edge (test_cmt_hf10.sh's ~500 for generation 7, plus one vote), then
 #   ~50 (proposals + votes landing) + 45 (the window) + ~40 (the effective-
 #   height margin) + ~50 (the id-28 stop, restart and catch-up) = ~185 more:
