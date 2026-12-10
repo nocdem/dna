@@ -13,9 +13,9 @@
 
 #define DNAC_VERSION_MAJOR 0
 #define DNAC_VERSION_MINOR 22
-#define DNAC_VERSION_PATCH 4
+#define DNAC_VERSION_PATCH 5
 
-#define DNAC_VERSION_STRING "0.22.4"
+#define DNAC_VERSION_STRING "0.22.5"
 
 /**
  * @brief Get DNAC library version string

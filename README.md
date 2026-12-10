@@ -205,8 +205,8 @@ Source identifiers keep their older `dna` / `dnac` names (`libdna`,
 
 | Component | Version | Version file |
 |-----------|---------|--------------|
-| Nodus | v0.26.37 | `nodus/include/nodus/nodus_types.h` |
-| Nodus Chain client (DNAC) | v0.22.4 | `dnac/include/dnac/version.h` |
+| Nodus | v0.26.38 | `nodus/include/nodus/nodus_types.h` |
+| Nodus Chain client (DNAC) | v0.22.5 | `dnac/include/dnac/version.h` |
 | C library (libdna) | v0.11.36 | `messenger/include/dna/version.h` |
 | Nodus Web Wallet | v0.1.173 | `web-wallet/package.json` |
 | DNA Connect Flutter app (frozen) | v1.0.0-rc241 | `messenger/dna_messenger_flutter/pubspec.yaml` |
