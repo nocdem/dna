@@ -411,6 +411,49 @@ static int token_env(nodus_witness_t *w, uint64_t h, uint64_t fee,
 static int deleg_env(nodus_witness_t *w, uint64_t height, uint8_t **out,
                      size_t *out_len);
 
+/* the name of an item result code (nodus_witness_v2_apply.h:871-889) */
+static const char *tx_code_name(uint32_t c) {
+    switch (c) {
+    case NODUS_V2_TX_OK:            return "OK";
+    case NODUS_V2_TX_ERR_DECODE:    return "DECODE";
+    case NODUS_V2_TX_ERR_CONTEXT:   return "CONTEXT";
+    case NODUS_V2_TX_ERR_REPLAY:    return "REPLAY";
+    case NODUS_V2_TX_ERR_ADMISSION: return "ADMISSION";
+    case NODUS_V2_TX_ERR_CAPACITY:  return "CAPACITY";
+    case NODUS_V2_TX_ERR_AUTH:      return "AUTH";
+    case NODUS_V2_TX_ERR_EXEC:      return "EXEC (a runtime verdict)";
+    case NODUS_V2_TX_ERR_CLAIM:     return "CLAIM";
+    case NODUS_V2_TX_ERR_FEE:       return "FEE";
+    case NODUS_V2_TX_ERR_AUTHBIND:  return "AUTHBIND";
+    default:                        return "unknown";
+    }
+}
+
+/* Apply a planted block and require that it committed AND every item (and
+ * claim) applied; on a refusal print the code, its name and the engine's
+ * reason, so the failure is readable. 0 / -1. */
+static int apply_planted(fixture_t *fx, nodus_v2_block_t *b,
+                         const char *what, const char *tag) {
+    int rc = v2x_cmt_apply(fx->w, b);
+    if (rc != 0) {
+        fprintf(stderr, "the %s block (height %llu, %s) did not commit: rc "
+                "%d, reason: %s\n", what,
+                (unsigned long long)b->global_height, tag, rc,
+                b->out_reason);
+        return -1;
+    }
+    for (size_t i = 0; i < b->n_envs + b->n_claims; i++)
+        if (b->cmt.results[i].code != NODUS_V2_TX_OK) {
+            fprintf(stderr, "the %s block (height %llu, %s): item %zu "
+                    "refused with code %u = %s; reason: %s\n", what,
+                    (unsigned long long)b->global_height, tag, i,
+                    (unsigned)b->cmt.results[i].code,
+                    tx_code_name(b->cmt.results[i].code), b->out_reason);
+            return -1;
+        }
+    return 0;
+}
+
 /* A seeded chain climbing generations 2 .. 8: seven real-key validators,
  * pool 1, KM's three coins, a validator reward pool, a claim distribution;
  * blocks 1 .. H_MUT applied (a token creation, a delegation and a claim
@@ -577,24 +620,15 @@ static int fx_open(fixture_t *fx, const char *tag) {
         v.env_bytes = g_env_tok;
         v.env_len = g_len_tok;
         mk_block(&b, A8 + 2u, &v, 1);
-        if (v2x_cmt_apply_ok(w, &b) != 0) {
-            fprintf(stderr, "the TOKEN_CREATE block failed (%s)\n", tag);
-            return -1;
-        }
+        if (apply_planted(fx, &b, "TOKEN_CREATE", tag) != 0) return -1;
         v.env_bytes = g_env_del;
         v.env_len = g_len_del;
         mk_block(&b, A8 + 3u, &v, 1);
-        if (v2x_cmt_apply_ok(w, &b) != 0) {
-            fprintf(stderr, "the DELEGATE block failed (%s)\n", tag);
-            return -1;
-        }
+        if (apply_planted(fx, &b, "DELEGATE", tag) != 0) return -1;
         mk_block(&b, A8 + 4u, NULL, 0);
         b.claims = &g_claim;
         b.n_claims = 1;
-        if (v2x_cmt_apply_ok(w, &b) != 0) {
-            fprintf(stderr, "the claim block failed (%s)\n", tag);
-            return -1;
-        }
+        if (apply_planted(fx, &b, "claim", tag) != 0) return -1;
     }
     {
         uint64_t n = 0;
@@ -786,12 +820,29 @@ static int reg_env(nodus_witness_t *w, uint64_t height, uint8_t **out,
 /* KM's DELEGATE to validator V0 (generation-4 call, nodus_witness_rt_native
  * .c rtn_deleg_parse_v2: delegator_fp ‖ validator_id ‖ amount, 136 bytes;
  * the funding leg consumes the whole coin: amount = coin - fee). The HF-8
- * name gate is inactive (param 17 is not set on this chain). */
+ * name gate is inactive (param 17 is not set on this chain).
+ * validator_id is the row's `validators.pubkey_hash`, which the HF-6
+ * migration sets to dna_validator_id_migrated(chain, pubkey)
+ * (nodus_witness_v2_migrate.c:262) - NOT SHA3-512(pubkey), the fingerprint
+ * (the same lookup as test_hf6_calls.c vid_of, :1702). */
 static int deleg_env(nodus_witness_t *w, uint64_t height, uint8_t **out,
                      size_t *out_len) {
     uint8_t call[64 + 64 + 8];
+    sqlite3_stmt *st = NULL;
+    int have = 0;
+    if (sqlite3_prepare_v2(w->db, "SELECT pubkey_hash FROM validators WHERE "
+                           "pubkey = ?1", -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    if (sqlite3_bind_blob(st, 1, g_k[V0].pk, (int)PK_LEN, SQLITE_TRANSIENT)
+            == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW &&
+        sqlite3_column_bytes(st, 0) == 64) {
+        memcpy(call + 64, sqlite3_column_blob(st, 0), 64);
+        have = 1;
+    }
+    sqlite3_finalize(st);
+    if (!have) return -1;
     memcpy(call, g_k[KM].fp, 64);
-    memcpy(call + 64, g_k[V0].fp, 64);
     put64(call + 128, (uint64_t)DNAC_MIN_DELEGATION);
     return sysfund_env(w, height, DNA_SYSRULE_DELEGATE, call, sizeof(call),
                        g_nul_del, out, out_len);
