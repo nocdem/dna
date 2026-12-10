@@ -371,6 +371,9 @@ set(NODUS_SOURCES
     # archive-era loaders (decision docs/plans/decisions/2026-10-05-
     # archive-reward-bytes-approved.md).
     src/witness/nodus_witness_v2_storage.c
+    # State sync PO-1 (plan docs/plans/approved/2026-12-10-statesync.md
+    # §3.3): the storage-assignment family rebuilt from rooted inputs.
+    src/witness/nodus_witness_ss_storage_rebuild.c
     # Archive reward, package B2b-1 — the transport-independent half of the
     # archive probe: the channel 0x72 wire, the serving side's checks and
     # answer builder, the reporter's verification chain against its own
@@ -2825,6 +2828,9 @@ register_witness_test(test_storage_hrw_runtime)
 # HF-9 WP4 (plan §12 T-9, the storage-assignment part) - deterministic work
 # counters of the generation-6 freeze constant while the history grows.
 register_witness_test(test_hf9_growth)
+# State sync plan row T-SA (§6, PO-1): the rebuilt storage-assignment family
+# equals the replayed one over a scratch S20 chain (see the test header).
+register_witness_test(test_ss_storage_rebuild)
 endif()
 
 # HF-6 sub-slice 3c — owner authority and the generation-4 call layouts of
