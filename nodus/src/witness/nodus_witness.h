@@ -127,9 +127,9 @@ typedef struct {
      * "gossip_work_cap", "refused_verdict_max". NODE-LOCAL SETTINGS, never
      * chain values and never a consensus input - nodes may differ. 0 =
      * that limit is disabled. The loader (tools/nodus_node_config.c) sets
-     * the PLACEHOLDER defaults below and marks `gossip_limits_set`; a
+     * the compiled defaults below and marks `gossip_limits_set`; a
      * zero-initialised config (tests, embedders that never ran the loader)
-     * has it false and the node keeps its compiled-in placeholders.
+     * has it false and the node keeps its compiled-in defaults.
      * Applied by nodus_witness_p2p.c (lane_prepare) and
      * nodus_witness_cmt_node.c. */
     bool     gossip_limits_set;
@@ -149,13 +149,16 @@ typedef struct {
     unsigned read_service_queue;
 } nodus_witness_config_t;
 
-/* The PLACEHOLDER defaults of the settings above - NOT decided values: the
- * operator sets the real ones after measuring with stagef_p2p_flood. They
- * ARE enforced on a running node (a non-validator peer is disconnected at
- * its 17th counted refusal per height, and non-validator gossip is dropped
- * past 5 000 signature verifications per height). The refused-verdict
- * bound is the plan writer's choice (one entry holds up to 64 legs of
- * ~1.5 KB, so 256 entries are at most ~25 MB). */
+/* The compiled defaults of the settings above. The refusal budget (16), the
+ * per-address budget (64) and the work cap (5 000) are the operator's
+ * decided values (2026-12-10, after the stagef_p2p_flood measurement: 70 376
+ * signed-unbalanced items from a non-validator held the victim at exactly
+ * 5 000 verifications per height, every validator signed every height, 7/7
+ * identical roots). A non-validator peer is disconnected at its 17th counted
+ * refusal per height, and non-validator gossip is dropped past 5 000
+ * signature verifications per height. The table rows and the refused-verdict
+ * bound are the plan writer's choice (one verdict entry holds up to 64 legs
+ * of ~1.5 KB, so 256 entries are at most ~25 MB). */
 #define NODUS_GOSSIP_OFFENCE_BUDGET_DEFAULT ((uint32_t)16)
 #define NODUS_GOSSIP_ADDR_BUDGET_DEFAULT    ((uint32_t)64)
 #define NODUS_GOSSIP_TABLE_ROWS_DEFAULT     ((uint32_t)256)
