@@ -1293,7 +1293,7 @@ static int bx_advance(bx_t *x, int64_t h, bool save_block, bool apply)
     }
     if (cmt_state_make_block(x->state, h, &data, &last_commit, NULL,
                              proposer.address, proposer.address_len,
-                             x->bscratch, x->blk) != CMT_OK) {
+                             CMT_MEDIAN_RULE_LEGACY, x->bscratch, x->blk) != CMT_OK) {
         return -1;
     }
     if (bx_block_id(x, x->blk, &bid) != 0) {

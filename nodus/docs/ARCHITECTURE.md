@@ -219,7 +219,7 @@ nodus/
 │   ├── test_cmt_merkle.c      # cometbft port R1-A: RFC 6962 tree on SHA3-512 — roots, proofs, empty root H("")
 │   ├── test_cmt_bits.c        # cometbft port R1-A: BitArray + packed wire form (Elems == (Bits+63)/64 enforced)
 │   ├── test_cmt_safemath.c    # cometbft port R1-A: libs/math/safemath.go
-│   ├── test_cmt_time.c        # cometbft port R1-A: BFT-time value, WeightedMedian (time_test.go vectors), zero time = year one
+│   ├── test_cmt_time.c        # cometbft port R1-A: BFT-time value, WeightedMedian (time_test.go vectors under the v0.38.26 = legacy walk; v0.38.27 strict crossing and its two new tests), zero time = year one
 │   ├── test_cmt_pb.c          # cometbft port R1-A/B: proto3 codec against the generated encoders' rules (K-1 rev 2), oracle KATs
 │   ├── test_cmt_block.c       # cometbft port R1-B: Header.Hash 14 leaves, Commit/CommitSig/ExtendedCommit, MakeBlock, size constants 790/159/4685
 │   ├── test_cmt_vote.c        # cometbft port R1-B: CanonicalVote sign bytes, Verify with real ML-DSA-87 keys, ValidateBasic, signer callback
@@ -237,7 +237,7 @@ nodus/
 │   ├── test_nodus_light.c # nodus-light's start-up / trust-root paths (K25-12/K25-10/K25-2/K25-11) over mock pinned nodes and a real light store
 │   ├── test_light_block_rpc.c # dnac_light_block: the node's answer over a real derived version-3 chain, the client request encoder / reply decoder, the pinned light provider (unpinned refused, error mapping); `/tmp/test_lbrpc_*` per fixture, removed
 │   ├── test_cmt_evidence.c    # cometbft port R1-D: DuplicateVoteEvidence bare bytes / flat hash / canonical order, EvidenceList root
-│   ├── test_cmt_state.c       # cometbft port R1-D: MedianTime (voting-power weights), MakeGenesisState, Copy, MakeBlock
+│   ├── test_cmt_state.c       # cometbft port R1-D: MedianTime (voting-power weights; v0.38.26 walk = legacy, v0.38.27 strict rule + NIL exclusion + the GHSA-xhmq boundary), MakeGenesisState, Copy, MakeBlock (per rule)
 │   ├── test_cmt_vote_set.c    # cometbft port R2-A: VoteSet — the seven vote_set_test.go scenarios, weight-vs-count, the C-only capacity bounds (128 peers, N+P blocks)
 │   ├── test_cmt_hvs.c         # cometbft port R2-A: HeightVoteSet — the two height_vote_set_test.go scenarios, SetRound's round −1, POLInfo, peer catch-up bound
 │   ├── test_cmt_msgs.c        # cometbft port R2-B: MsgToProto / MsgFromProto for the 9 reactor messages, the Message oneof, msgs_test.go golden hex
@@ -3986,7 +3986,7 @@ cannot decide). Return contract everywhere: 0 / −1 / −2, as in `qc_v2.h`.
 | `cmt_genesis.{h,c}` | `types/genesis.go` | GenesisDoc `ValidateAndComplete` (addresses checked or derived; chain id ≤ 32 bytes by operator decision), `ValidatorHash` |
 | `cmt_validation.{h,c}` | `types/validation.go` | `VerifyCommit`: strictly more than 2/3, EVERY non-absent signature verified, NIL verified but not counted; batch path unreachable (no ML-DSA-87 batch verifier); `VerifyCommitLight` / `…AllSignatures` (validation.go:61-115, only COMMIT entries looked at, early exit past 2/3 unless all-signatures) ported with the blocksync reactor (2026-09-29); the Trusting half (`VerifyCommitLightTrusting` / `…AllSignatures`, v0.38.26 validation.go:118-193: no set/height/BlockID comparison, threshold `TotalVotingPower × trust_level`, signers looked up BY ADDRESS) ported with the light verifier on 2026-10-16, with `cmtmath.Fraction` as `cmt_fraction_t` (`cmt_fraction.h`) — no node caller, see "Light client package 1" |
 | `cmt_evidence.{h,c}` | `types/evidence.go` | DuplicateVoteEvidence — bare bytes, FLAT hash, canonical pair order; `EvidenceList.Hash` (the header's EvidenceHash), `Has`; wrapper codec (branch 1 only) |
-| `cmt_state.{h,c}` | `state/state.go` | `State`, `Copy`, `IsEmpty`, `MakeBlock`, `MedianTime` (weighted by voting power, address lookup), `MakeGenesisState` |
+| `cmt_state.{h,c}` | `state/state.go` | `State`, `Copy`, `IsEmpty`, `MakeBlock`, `MedianTime` (weighted by voting power, address lookup), `MakeGenesisState`. Since HF-11 (CometBFT GHSA-xhmq-g59g-c4cv, decision `docs/plans/decisions/2026-12-10-cometbft-v0.38.27-median-hf11.md`): `cmt_state_median_time` is v0.38.27 `MedianTime` (only COMMIT signatures, strict crossing), `cmt_state_median_time_legacy` the v0.38.26 rule, and `MakeBlock` takes a `cmt_median_rule_t`; the block executor's `median_rule` hook (`nodus_witness_cmt_node.c` `node_median_rule`, committed chain_config param 27 in force at the block's height) gives LEGACY below A(HF-11) and STRICT from A, the same answer to the proposer and the validator — no dual accept |
 
 Not ported, by rule: the evidence-pool callers (scope rule of the local port map),
 batch verification, JSON and file I/O (host). The blocksync caller was on this list

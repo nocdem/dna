@@ -321,8 +321,11 @@ def main():
               "dnac.h has %d" % got)
         consts.append(got)
     spec = define_int(dnac, "DNAC_HF11_SWITCH_SPEC_VERSION")
-    check("DNAC_HF11_SWITCH_SPEC_VERSION == 1 (plan HF-10 pattern spec 1)",
-          spec == 1, "dnac.h has %d" % spec)
+    # 2 since 2026-12-10: the generation-8 switch also selects the
+    # cometbft@v0.38.27 block-time median from A (GHSA-xhmq-g59g-c4cv;
+    # docs/plans/decisions/2026-12-10-cometbft-v0.38.27-median-hf11.md).
+    check("DNAC_HF11_SWITCH_SPEC_VERSION == 2 (spec 1 + the v0.38.27 "
+          "median rule from A)", spec == 2, "dnac.h has %d" % spec)
 
     # generation 8 descriptors
     sys8_rules = sys7_rules + NEW_RULES_G8

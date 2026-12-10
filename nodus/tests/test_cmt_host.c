@@ -1137,7 +1137,7 @@ static int env_make_block(t_env_t *e, const cmt_state_t *state, int64_t height,
     }
     rc = cmt_state_make_block(state, height, &data, commit, NULL,
                               proposer.address, proposer.address_len,
-                              e->bscratch, out);
+                              CMT_MEDIAN_RULE_LEGACY, e->bscratch, out);
     free(vstor);
     /* -2 is MakeBlock's own REJECT (cometbft@v0.38.26 state.go:250-253,
      * the MedianTime error), so a caller can tell it from a fixture
@@ -4277,7 +4277,7 @@ static int t_store_get_then_full_write_then_main_write(void)
     CHECK(env_make_n_txs(&e, 1, 10, &data) == 0 &&
           cmt_state_make_block(e.state, 1, &data, empty, NULL,
                                proposer.address, proposer.address_len,
-                               e.bscratch, b) == CMT_OK &&
+                               CMT_MEDIAN_RULE_LEGACY, e.bscratch, b) == CMT_OK &&
           env_make_part_set(&e, b, &ps) == 0, "makeBlock(1) + part set");
     make_test_ext_commit(1, g_now, 1, 0xC1u, ecs, &ec);
     CHECK(cmt_extended_commit_to_commit(&ec, sigs, CMT_VALSET_MAX, commit)
@@ -4456,7 +4456,7 @@ static int t_store_save_load_block(void)
         free(vstor);
     }
     CHECK(cmt_state_make_block(e.state, nodus_cmt_bs_height(e.store) + 1, &data, empty, NULL,
-                               proposer.address, proposer.address_len, e.bscratch, b) == CMT_OK,
+                               proposer.address, proposer.address_len, CMT_MEDIAN_RULE_LEGACY, e.bscratch, b) == CMT_OK,
           "MakeBlock");
     CHECK(env_make_part_set(&e, b, &ps) == 0 && cmt_part_set_total(&ps) >= 2, ">= 2 parts");
     make_test_ext_commit(b->header.height, g_now, 1, 0x80, ecs, &ec);
@@ -4510,7 +4510,7 @@ static int t_store_save_load_block(void)
 
         CHECK(env_make_state(&e2, 1, 1) == 0, "state 2");
         CHECK(cmt_state_make_block(e2.state, 5, &data, empty, NULL, proposer.address,
-                                   proposer.address_len, e2.bscratch, b) == CMT_OK, "block 5");
+                                   proposer.address_len, CMT_MEDIAN_RULE_LEGACY, e2.bscratch, b) == CMT_OK, "block 5");
         CHECK(env_make_part_set(&e2, b, &ps) == 0, "parts 5");
         make_test_ext_commit(5, g_now, 1, 0x90, ecs, &ec5);
         CHECK(nodus_cmt_bs_save_block_with_extended_commit(e2.store, b, &ps, &ec5, l.dec.sigs,
@@ -4518,7 +4518,7 @@ static int t_store_save_load_block(void)
         CHECK(nodus_cmt_bs_base(e2.store) == 5 && nodus_cmt_bs_height(e2.store) == 5, "base 5");
         /* a non-contiguous block afterwards is the :517 error → FAULT */
         CHECK(cmt_state_make_block(e2.state, 7, &data, empty, NULL, proposer.address,
-                                   proposer.address_len, e2.bscratch, b) == CMT_OK, "block 7");
+                                   proposer.address_len, CMT_MEDIAN_RULE_LEGACY, e2.bscratch, b) == CMT_OK, "block 7");
         CHECK(env_make_part_set(&e2, b, &ps) == 0, "parts 7");
         make_test_ext_commit(7, g_now, 1, 0x91, ecs, &ec5);
         CHECK(nodus_cmt_bs_save_block_with_extended_commit(e2.store, b, &ps, &ec5, l.dec.sigs,
@@ -4526,7 +4526,7 @@ static int t_store_save_load_block(void)
               "only save contiguous blocks");
         /* a seen commit of a different height is the :523 error */
         CHECK(cmt_state_make_block(e2.state, 6, &data, empty, NULL, proposer.address,
-                                   proposer.address_len, e2.bscratch, b) == CMT_OK, "block 6");
+                                   proposer.address_len, CMT_MEDIAN_RULE_LEGACY, e2.bscratch, b) == CMT_OK, "block 6");
         CHECK(env_make_part_set(&e2, b, &ps) == 0, "parts 6");
         CHECK(nodus_cmt_bs_save_block_with_extended_commit(e2.store, b, &ps, &ec5, l.dec.sigs,
                   CMT_VALSET_MAX, e2.size_scratch, e2.part_scratch_cap) == CMT_FAULT,
@@ -4674,7 +4674,7 @@ static int env_save_n_blocks(t_env_t *e, int64_t n, cmt_commit_sig_t *sigs)
         ts.seconds += h;
         if (env_make_n_txs(e, h, 10, &data) != 0 ||
             cmt_state_make_block(e->state, h, &data, empty, NULL, proposer.address,
-                                 proposer.address_len, e->bscratch, b) != CMT_OK ||
+                                 proposer.address_len, CMT_MEDIAN_RULE_LEGACY, e->bscratch, b) != CMT_OK ||
             env_make_part_set(e, b, &ps) != 0) {
             rc = -1;
             break;
@@ -4758,7 +4758,7 @@ static int t_store_load_block_part(void)
         free(vstor);
         memset(&data, 0, sizeof data);
         CHECK(cmt_state_make_block(e.state, 10, &data, empty, NULL, proposer.address,
-                                   proposer.address_len, e.bscratch, b) == CMT_OK, "MakeBlock nil txs");
+                                   proposer.address_len, CMT_MEDIAN_RULE_LEGACY, e.bscratch, b) == CMT_OK, "MakeBlock nil txs");
     }
     CHECK(env_make_part_set(&e, b, &ps) == 0, "parts");
     part1 = cmt_part_set_get_part(&ps, 0);
@@ -4936,7 +4936,7 @@ static int env_save_blocks_both_rows(t_env_t *e, int64_t from, int64_t to,
         ts.seconds += h;
         if (env_make_n_txs(e, h, 10, &data) != 0 ||
             cmt_state_make_block(e->state, h, &data, empty, NULL, proposer.address,
-                                 proposer.address_len, e->bscratch, b) != CMT_OK ||
+                                 proposer.address_len, CMT_MEDIAN_RULE_LEGACY, e->bscratch, b) != CMT_OK ||
             env_make_part_set(e, b, &ps) != 0) {
             rc = -1;
             break;
@@ -5284,7 +5284,7 @@ static int t_store_block_fetch_at_height(void)
         free(vstor);
         memset(&data, 0, sizeof data);
         CHECK(cmt_state_make_block(e.state, 1, &data, empty, NULL, proposer.address,
-                                   proposer.address_len, e.bscratch, b) == CMT_OK, "block, nil txs");
+                                   proposer.address_len, CMT_MEDIAN_RULE_LEGACY, e.bscratch, b) == CMT_OK, "block, nil txs");
     }
     CHECK(env_make_part_set(&e, b, &ps) == 0, "parts");
     make_test_ext_commit(1, g_now, 1, 0xD0, ecs, &ec);
@@ -6123,7 +6123,7 @@ static int make_and_commit_good_block(t_env_t *e, t_exec_t *x, cmt_state_t *stat
 
     if (env_make_n_txs(e, height, 10, &data) != 0 ||
         cmt_state_make_block(state, height, &data, last_commit, NULL, proposer, 32,
-                             e->bscratch, b) != CMT_OK) {
+                             CMT_MEDIAN_RULE_LEGACY, e->bscratch, b) != CMT_OK) {
         return -1;
     }
     rc = nodus_cmt_host_validate_block(x->be, state, b);
@@ -7204,6 +7204,253 @@ static int t_val_validate_block_header(void)
     return 0;
 }
 
+/* ══ GHSA-xhmq-g59g-c4cv — the block-time median rule at the HF-11 edge.
+ *
+ * WHAT IT PROVES: the executor's median_rule hook (nodus_cmt_blockexec_t,
+ * decision docs/plans/decisions/2026-12-10-cometbft-v0.38.27-median-
+ * hf11.md) selects ONE rule per block height for BOTH the proposer
+ * (nodus_cmt_host_create_proposal_block -> MakeBlock) and the validator
+ * (nodus_cmt_host_validate_block): below A the v0.38.26 rule, from A the
+ * v0.38.27 rule; a block carrying the OTHER rule's time is refused; and the
+ * advisory's halt — a LastCommit whose legacy median does not advance —
+ * has a valid block only under the v0.38.27 rule. Port of cometbft@
+ * v0.38.27 state/validation_test.go:546-681 TestValidateBlockTimePreFixMedian
+ * (four equal validators, stamps base..base+3ms, and old/old/base/base),
+ * ADAPTED: upstream accepts either median at every height; here exactly
+ * the height's own rule is valid. A hook that cannot answer is a FAULT on
+ * both paths. Compile flags: none. Environment: none. Leaves nothing (the
+ * fixture database is the test's own). False pass: none known — every
+ * case asserts a value the two rules give differently (checked first). */
+static int64_t g_median_a;           /* the test's A; 0 = never STRICT */
+
+static int t_median_rule_by_a(void *arg, int64_t height, cmt_median_rule_t *out)
+{
+    (void)arg;
+    *out = (g_median_a > 0 && height >= g_median_a) ? CMT_MEDIAN_RULE_STRICT
+                                                     : CMT_MEDIAN_RULE_LEGACY;
+    return CMT_OK;
+}
+
+static int t_median_rule_fault(void *arg, int64_t height, cmt_median_rule_t *out)
+{
+    (void)arg; (void)height; (void)out;
+    return CMT_FAULT;
+}
+
+/* make_valid_commit with one stamp per validator (validation_test.go
+ * makeCommitWithTimes, v0.38.27 :550-579). */
+static int make_valid_commit_times(const t_env_t *e, int64_t height,
+                                   const cmt_block_id_t *bid,
+                                   const cmt_validator_set_t *vals,
+                                   const cmt_time_t *ts,
+                                   cmt_extended_commit_sig_t *sigs, size_t sigs_cap,
+                                   cmt_extended_commit_t *out)
+{
+    size_t     i, j;
+    cmt_vote_t *vote = (cmt_vote_t *)calloc(1, sizeof(*vote));
+
+    if (!vote || vals->validators_len > sigs_cap) {
+        free(vote);
+        return -1;
+    }
+    for (i = 0; i < vals->validators_len; i++) {
+        const t_key_t *k = NULL;
+
+        for (j = 0; j < e->nvals; j++) {
+            if (memcmp(e->keys[j].addr, vals->validators[i].address, 32) == 0) {
+                k = &e->keys[j];
+            }
+        }
+        if (!k || make_vote(k, (int32_t)i, height, 0, (int32_t)CMT_PB_MSG_TYPE_PRECOMMIT,
+                            bid, ts[i], vote) != 0 ||
+            cmt_vote_extended_commit_sig(vote, &sigs[i]) != CMT_OK) {
+            free(vote);
+            return -1;
+        }
+    }
+    free(vote);
+    memset(out, 0, sizeof(*out));
+    out->height = height;
+    out->block_id = *bid;
+    out->extended_signatures = sigs;
+    out->extended_signatures_cap = sigs_cap;
+    out->extended_signatures_len = vals->validators_len;
+    return 0;
+}
+
+static cmt_time_t t_plus_ns(cmt_time_t t, int64_t ns)
+{
+    t.nanos += (int32_t)ns;
+    while (t.nanos >= 1000000000) { t.nanos -= 1000000000; t.seconds++; }
+    while (t.nanos < 0)           { t.nanos += 1000000000; t.seconds--; }
+    return t;
+}
+
+static int t_val_block_time_median_rule(void)
+{
+    t_env_t  e;
+    t_exec_t x;
+    cmt_block_t *b;
+    cmt_commit_t *last_commit, *tc;
+    cmt_commit_sig_t *csigs, *tsigs;
+    cmt_extended_commit_sig_t *esigs, *xsigs;
+    cmt_extended_commit_t lec, tec;
+    cmt_validator_t proposer;
+    cmt_time_t ts[4], legacy_t, strict_t, base, old;
+    int64_t height;
+    int pass, rc;
+
+    CHECK(env_make_state(&e, 4, 1) == 0, "makeState(4,1)");
+    CHECK(exec_init(&x, &e) == 0, "executor");
+    b = (cmt_block_t *)calloc(1, sizeof(*b));
+    last_commit = (cmt_commit_t *)calloc(1, sizeof(*last_commit));
+    tc = (cmt_commit_t *)calloc(1, sizeof(*tc));
+    csigs = (cmt_commit_sig_t *)calloc(CMT_VALSET_MAX, sizeof(*csigs));
+    tsigs = (cmt_commit_sig_t *)calloc(CMT_VALSET_MAX, sizeof(*tsigs));
+    esigs = (cmt_extended_commit_sig_t *)calloc(CMT_VALSET_MAX, sizeof(*esigs));
+    xsigs = (cmt_extended_commit_sig_t *)calloc(CMT_VALSET_MAX, sizeof(*xsigs));
+    CHECK(b && last_commit && tc && csigs && tsigs && esigs && xsigs, "alloc");
+    x.app->mock_prepare = true;
+    x.app->mock_txs = NULL;
+    x.app->mock_txs_len = 0;
+
+    /* Two good blocks (no hook: the legacy rule, as every pre-HF-11 block). */
+    for (height = 1; height < 3; height++) {
+        cmt_validator_set_t vals;
+        cmt_validator_t *vstor = (cmt_validator_t *)calloc(CMT_VALSET_MAX, sizeof(cmt_validator_t));
+
+        CHECK(vstor != NULL, "alloc");
+        CHECK(cmt_validator_set_init(&vals, vstor, CMT_VALSET_MAX) == CMT_OK &&
+              cmt_validator_set_copy(&e.state->validators, &vals) == CMT_OK &&
+              cmt_validator_set_get_proposer(&vals, &proposer) == CMT_OK, "proposer");
+        free(vstor);
+        CHECK(make_and_commit_good_block(&e, &x, e.state, height, last_commit, proposer.address,
+                                         b, esigs, &lec) == 0, "a good block commits");
+        CHECK(cmt_extended_commit_to_commit(&lec, csigs, CMT_VALSET_MAX, last_commit) == CMT_OK,
+              "lastCommit = ToCommit()");
+    }
+    CHECK(e.state->last_block_height == 2, "state at height 2");
+    {
+        cmt_validator_set_t vals;
+        cmt_validator_t *vstor = (cmt_validator_t *)calloc(CMT_VALSET_MAX, sizeof(cmt_validator_t));
+
+        CHECK(vstor != NULL, "alloc");
+        CHECK(cmt_validator_set_init(&vals, vstor, CMT_VALSET_MAX) == CMT_OK &&
+              cmt_validator_set_copy(&e.state->validators, &vals) == CMT_OK &&
+              cmt_validator_set_get_proposer(&vals, &proposer) == CMT_OK, "proposer 3");
+        free(vstor);
+    }
+    CHECK(nodus_cmt_blockexec_set_median_rule_hook(x.be, t_median_rule_by_a, NULL) == CMT_OK,
+          "bind the rule hook");
+
+    base = t_plus_ns(e.state->last_block_time, 1000000000LL);
+    old  = e.state->last_block_time;
+    old.seconds -= 3600;
+
+    for (pass = 0; pass < 2; pass++) {
+        int a_case;
+
+        if (pass == 0) {               /* "block time matches the pre-fix median" */
+            ts[0] = base;
+            ts[1] = t_plus_ns(base, 1000000);
+            ts[2] = t_plus_ns(base, 2000000);
+            ts[3] = t_plus_ns(base, 3000000);
+        } else {                       /* "pre-fix median that does not advance" */
+            ts[0] = old;
+            ts[1] = t_plus_ns(old, 1000000);
+            ts[2] = base;
+            ts[3] = t_plus_ns(base, 1000000);
+        }
+        CHECK(make_valid_commit_times(&e, 2, &e.state->last_block_id, &e.state->last_validators,
+                                      ts, xsigs, CMT_VALSET_MAX, &tec) == 0, "commit with times");
+        {   /* stripSignatures: vote extensions are not enabled on this
+             * state (the absent_vote_extensions test above), so the
+             * proposer's EnsureExtensions refuses a commit that carries
+             * them. */
+            size_t si;
+
+            CHECK(e.state->consensus_params.abci.vote_extensions_enable_height == 0 ||
+                  e.state->consensus_params.abci.vote_extensions_enable_height > 3,
+                  "extensions are off at heights 2-3");
+            for (si = 0; si < tec.extended_signatures_len; si++) {
+                tec.extended_signatures[si].extension.data = NULL;
+                tec.extended_signatures[si].extension.len = 0;
+                tec.extended_signatures[si].extension_signature_len = 0;
+            }
+        }
+        CHECK(cmt_extended_commit_to_commit(&tec, tsigs, CMT_VALSET_MAX, tc) == CMT_OK, "ToCommit");
+        CHECK(cmt_state_median_time(tc, &e.state->last_validators, &strict_t) == CMT_OK &&
+              cmt_state_median_time_legacy(tc, &e.state->last_validators, &legacy_t) == CMT_OK,
+              "both medians");
+        CHECK(strict_t.seconds != legacy_t.seconds || strict_t.nanos != legacy_t.nanos,
+              "the two rules disagree on this commit");
+
+        for (a_case = 0; a_case < 2; a_case++) {
+            /* a_case 0: A = 3, block 3 is AT A -> STRICT; a_case 1: A = 4,
+             * block 3 is A-1 -> LEGACY. (A+1 = block 4 needs block 3
+             * committed: the selector is height-pure, see the hook.) */
+            const cmt_median_rule_t own = a_case == 0 ? CMT_MEDIAN_RULE_STRICT
+                                                      : CMT_MEDIAN_RULE_LEGACY;
+            const cmt_median_rule_t other = a_case == 0 ? CMT_MEDIAN_RULE_LEGACY
+                                                        : CMT_MEDIAN_RULE_STRICT;
+            const cmt_time_t want = a_case == 0 ? strict_t : legacy_t;
+            const bool own_valid = (pass == 0) || (a_case == 0);
+            cmt_data_t data;
+
+            g_median_a = a_case == 0 ? 3 : 4;
+            rc = nodus_cmt_host_create_proposal_block(x.be, 3, e.state, &tec, proposer.address, 32,
+                                                      &x.slots->blocks[0]);
+            CHECK(rc == CMT_OK, "the proposer builds block 3");
+            CHECK(x.slots->blocks[0].header.time.seconds == want.seconds &&
+                  x.slots->blocks[0].header.time.nanos == want.nanos,
+                  "the proposal carries the median of the height's own rule");
+            rc = nodus_cmt_host_validate_block(x.be, e.state, &x.slots->blocks[0]);
+            CHECK(rc == (own_valid ? CMT_OK : CMT_REJECT),
+                  own_valid ? "the validator accepts the proposer's block"
+                            : "at A-1 the legacy median does not advance: refused (the halt)");
+
+            memset(&data, 0, sizeof(data));
+            CHECK(cmt_state_make_block(e.state, 3, &data, tc, NULL, proposer.address, 32,
+                                       other, e.bscratch, b) == CMT_OK, "the other rule's block");
+            CHECK(nodus_cmt_host_validate_block(x.be, e.state, b) == CMT_REJECT,
+                  "a block carrying the OTHER rule's time is refused (no dual accept)");
+            CHECK(cmt_state_make_block(e.state, 3, &data, tc, NULL, proposer.address, 32,
+                                       own, e.bscratch, b) == CMT_OK, "the own rule's block");
+            CHECK(nodus_cmt_host_validate_block(x.be, e.state, b) ==
+                  (own_valid ? CMT_OK : CMT_REJECT), "MakeBlock and validation agree");
+        }
+    }
+
+    /* A hook that cannot answer: FAULT on both paths, never a guess. */
+    CHECK(nodus_cmt_blockexec_set_median_rule_hook(x.be, t_median_rule_fault, NULL) == CMT_OK,
+          "bind the failing hook");
+    CHECK(nodus_cmt_host_create_proposal_block(x.be, 3, e.state, &tec, proposer.address, 32,
+                                               &x.slots->blocks[0]) == CMT_FAULT,
+          "the proposer does not build on an unknown rule");
+    /* A block whose time advances (the v0.38.27 median of the last
+     * commit), so validation reaches the median step: the time-advance
+     * check (:132) runs BEFORE it, as in the reference. */
+    {
+        cmt_data_t data;
+
+        memset(&data, 0, sizeof(data));
+        CHECK(cmt_state_make_block(e.state, 3, &data, tc, NULL, proposer.address, 32,
+                                   CMT_MEDIAN_RULE_STRICT, e.bscratch, b) == CMT_OK &&
+              cmt_time_unix_nano(b->header.time) > cmt_time_unix_nano(e.state->last_block_time),
+              "an advancing block");
+    }
+    CHECK(nodus_cmt_host_validate_block(x.be, e.state, b) == CMT_FAULT,
+          "the validator does not judge on an unknown rule");
+    CHECK(nodus_cmt_blockexec_set_median_rule_hook(x.be, NULL, (void *)1) == CMT_OK &&
+          x.be->median_rule == NULL && x.be->median_rule_arg == NULL,
+          "unbinding clears the hook and its argument");
+    g_median_a = 0;
+    free(b); free(last_commit); free(tc); free(csigs); free(tsigs); free(esigs); free(xsigs);
+    exec_free(&x);
+    env_free(&e);
+    return 0;
+}
+
 /* validation_test.go:126-268 TestValidateBlockCommit — the wrong-height
  * commit and the wrong-signature-count commit are refused at every
  * height (WEAKER: REJECT, not the two typed errors — HOW IT CAN LIE 3),
@@ -7778,6 +8025,7 @@ int main(void)
         { "exec_create_proposal_absent_vote_extensions", t_exec_create_proposal_absent_vote_extensions },
         { "hf10_branch2_gate",                     t_hf10_branch2_gate },
         { "val_validate_block_header",             t_val_validate_block_header },
+        { "val_block_time_median_rule",            t_val_block_time_median_rule },
         { "val_validate_block_commit",             t_val_validate_block_commit },
         { "val_block_time_tolerance",              t_val_block_time_tolerance },
         { "config_validate_basic",                 t_config_validate_basic },

@@ -17,7 +17,7 @@
 #   and a production-epoch build (E = 720) cannot carry another value (#error).
 #   A short-epoch TEST build may override it: the harness build line is the
 #   four short-epoch flags below PLUS -DDNAC_GOV_WINDOW_BLOCKS=45, whose own D8
-#   literal (0x2fdb53b198e76d52) the independent oracle derived. The window is
+#   literal (0x31586f6ee7a6dd14) the independent oracle derived. The window is
 #   then 45 blocks and crosses three epoch boundaries at E = 15. This script
 #   reads the window from the CLI's own usage text and refuses a pairing the
 #   header of dnac.h forbids.

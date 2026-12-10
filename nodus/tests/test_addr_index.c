@@ -571,7 +571,7 @@ static int commit_height(exec_t *x, int64_t h, size_t n)
     if (cmt_state_make_block(x->state, h, &data, &x->last_commit, NULL,
                              x->state->validators.proposer.address,
                              x->state->validators.proposer.address_len,
-                             x->bscratch, x->blk) != CMT_OK)
+                             CMT_MEDIAN_RULE_LEGACY, x->bscratch, x->blk) != CMT_OK)
         return -1;
     memset(&x->bid, 0, sizeof(x->bid));
     if (cmt_block_hash(x->blk, x->bid.hash) != CMT_OK) return -1;

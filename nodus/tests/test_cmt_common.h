@@ -802,6 +802,7 @@ static int tc_create_proposal_block(void *ctx, int64_t height,
     /* :128 — state.MakeBlock, which is cmt_state_make_block. */
     if (cmt_state_make_block(state, height, &data, &rec->last_commit, &ev,
                              proposer_addr, proposer_addr_len,
+                             CMT_MEDIAN_RULE_LEGACY,
                              tc->blkscratch, &rec->block) != CMT_OK) {
         return CMT_FAULT;
     }
@@ -955,9 +956,11 @@ static int tc_validate_block(void *ctx, const cmt_state_t *state,
             cmt_time_unix_nano(state->last_block_time)) {
             return CMT_REJECT;                                  /* :123 */
         }
-        if (cmt_state_median_time(block->last_commit,
-                                  &state->last_validators,
-                                  &median) != CMT_OK) {
+        /* The pre-HF-11 rule: every block this test executor builds uses
+         * CMT_MEDIAN_RULE_LEGACY (no median_rule hook). */
+        if (cmt_state_median_time_legacy(block->last_commit,
+                                         &state->last_validators,
+                                         &median) != CMT_OK) {
             return CMT_FAULT;                                   /* :129 */
         }
         if (median.seconds != block->header.time.seconds ||

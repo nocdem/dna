@@ -250,6 +250,8 @@ static void fill_commit(cmt_commit_t *c, cmt_commit_sig_t *sigs,
     }
 }
 
+/* The v0.38.26 walk: since GHSA-xhmq-g59g-c4cv this is MedianTimeLegacy
+ * (cometbft@v0.38.27 state/state.go:298-316); the v0.38.27 rule is 1c. */
 static int t_median_time(void)
 {
     static const int64_t equal_powers[NVALS] = { 1, 1, 1 };
@@ -283,7 +285,7 @@ static int t_median_time(void)
         secs[i] = 10 + 10 * (int64_t)i;
     }
     fill_commit(&commit, sigs, &st.validators, secs, NVALS);
-    CHECK(cmt_state_median_time(&commit, &st.validators, &med) == CMT_OK,
+    CHECK(cmt_state_median_time_legacy(&commit, &st.validators, &med) == CMT_OK,
           "MedianTime"); OK();
     CHECK(med.seconds == 10 && med.nanos == 0,
           "three unit weights over 10/20/30 give 10 seconds"); OK();
@@ -319,7 +321,7 @@ static int t_median_time(void)
         }
     }
     fill_commit(&commit, sigs, &st.validators, secs, NVALS);
-    CHECK(cmt_state_median_time(&commit, &st.validators, &med) == CMT_OK,
+    CHECK(cmt_state_median_time_legacy(&commit, &st.validators, &med) == CMT_OK,
           "MedianTime"); OK();
     CHECK(med.seconds == 20 && med.nanos == 0,
           "weights 1/2/1 put the answer on the heavy 20-second entry");
@@ -330,7 +332,7 @@ static int t_median_time(void)
      * total 2, median 1; entry 10s: 1 <= 1 -> 10s. */
     memset(&sigs[pow2], 0, sizeof(sigs[pow2]));
     cmt_new_commit_sig_absent(&sigs[pow2]);
-    CHECK(cmt_state_median_time(&commit, &st.validators, &med) == CMT_OK,
+    CHECK(cmt_state_median_time_legacy(&commit, &st.validators, &med) == CMT_OK,
           "MedianTime with an absent entry"); OK();
     CHECK(med.seconds == 10,
           "an absent entry contributes neither a time nor its power"); OK();
@@ -342,7 +344,7 @@ static int t_median_time(void)
      * refused, and as REJECT: a block's LastCommit is peer input. */
     fill_commit(&commit, sigs, &st.validators, secs, NVALS);
     pat(sigs[pow2].validator_address, 32, 0xEE);
-    CHECK(cmt_state_median_time(&commit, &st.validators, &med) ==
+    CHECK(cmt_state_median_time_legacy(&commit, &st.validators, &med) ==
           CMT_REJECT,
           "a non-absent signer the set does not contain is refused");
     OK();
@@ -352,21 +354,21 @@ static int t_median_time(void)
     cmt_new_commit_sig_absent(&sigs[pow2]);
     pat(sigs[pow2].validator_address, 32, 0xEE);
     sigs[pow2].validator_address_len = 32u;
-    CHECK(cmt_state_median_time(&commit, &st.validators, &med) == CMT_OK &&
+    CHECK(cmt_state_median_time_legacy(&commit, &st.validators, &med) == CMT_OK &&
           med.seconds == 10,
           "an absent entry is never looked up"); OK();
 
     /* ── nothing selected: Go's ZERO time, not the Unix epoch. ── */
     commit.signatures_len = 0u;
-    CHECK(cmt_state_median_time(&commit, &st.validators, &med) == CMT_OK,
+    CHECK(cmt_state_median_time_legacy(&commit, &st.validators, &med) == CMT_OK,
           "MedianTime over an empty commit"); OK();
     CHECK(cmt_time_is_zero(med),
           "an empty commit gives Go's zero time (time.go:35 never assigns)");
     OK();
 
-    CHECK(cmt_state_median_time(NULL, &st.validators, &med) == CMT_FAULT,
+    CHECK(cmt_state_median_time_legacy(NULL, &st.validators, &med) == CMT_FAULT,
           "NULL commit"); OK();
-    CHECK(cmt_state_median_time(&commit, NULL, &med) == CMT_FAULT,
+    CHECK(cmt_state_median_time_legacy(&commit, NULL, &med) == CMT_FAULT,
           "NULL set"); OK();
     CHECK(g_now_calls == 0,
           "and NO CLOCK was read anywhere above"); OK();
@@ -374,6 +376,8 @@ static int t_median_time(void)
 }
 
 /* ══ 1a. TestMedianTime — cometbft@v0.38.26 state/state_test.go:1129-1210
+ * (run against MedianTimeLegacy, the v0.38.26 rule; v0.38.27 changed the
+ * third case's answer — see 1c)
  *
  * The three cases upstream added with CSA-2026-001, ported with their own
  * powers (three validators of 30) and relative stamps. `now` is a FIXED
@@ -407,22 +411,156 @@ static int t_median_time_upstream(void)
     secs[1] = now + 60;
     secs[2] = now + 120;
     fill_commit(&commit, sigs, &st.validators, secs, NVALS);
-    CHECK(cmt_state_median_time(&commit, &st.validators, &med) == CMT_OK &&
+    CHECK(cmt_state_median_time_legacy(&commit, &st.validators, &med) == CMT_OK &&
           med.seconds == now + 60 && med.nanos == 0,
           "all present: the median is now+1m"); OK();
 
     /* "validator not in validator set" — val1, then a stranger. */
     fill_commit(&commit, sigs, &st.validators, secs, 2u);
     pat(sigs[1].validator_address, 32, 0xEE);
-    CHECK(cmt_state_median_time(&commit, &st.validators, &med) ==
+    CHECK(cmt_state_median_time_legacy(&commit, &st.validators, &med) ==
           CMT_REJECT,
           "a commit validator not found in the set is an error"); OK();
 
     /* "not all validators present" — val1 and val2 only. */
     fill_commit(&commit, sigs, &st.validators, secs, 2u);
-    CHECK(cmt_state_median_time(&commit, &st.validators, &med) == CMT_OK &&
+    CHECK(cmt_state_median_time_legacy(&commit, &st.validators, &med) == CMT_OK &&
           med.seconds == now && med.nanos == 0,
           "two of three present: the median is now"); OK();
+    CHECK(g_now_calls == 0, "and no clock was read"); OK();
+    return 0;
+}
+
+/* ══ 1c. GHSA-xhmq-g59g-c4cv — cometbft@v0.38.27 MedianTime and
+ * MedianTimeLegacy (state/state.go:273-316; types/time/time.go:37-88).
+ *
+ * WHAT IT PROVES: cmt_state_median_time is v0.38.27 MedianTime — only
+ * for-block (COMMIT) signatures count and the crossing is STRICT — and
+ * cmt_state_median_time_legacy keeps the v0.38.26 rule; and
+ * cmt_state_make_block takes the median of the rule it is given.
+ *   · upstream state_test.go TestMedianTime at v0.38.27 (:1129-1241): the
+ *     same three cases as 1a, but "not all validators present" now gives
+ *     now+1m (total 60, median 30: 30 < 30 no -> 0, 0 < 30 -> now+1m);
+ *     and the new "nil precommits excluded from median time" case: val3's
+ *     NIL precommit at now-100m is not counted -> now+1m. Under the
+ *     legacy rule the same commit gives `now` (NIL counted: total 90,
+ *     median 45, -100m: no -> 15, now: 15 <= 30 -> now).
+ *   · the advisory's boundary with three validators, powers 2/1/1 (total
+ *     T = 4 = 3k+1, k = 1): the faulty power-1 signer stamps a day in the
+ *     past, the power-2 signer stamps t, the other power-1 validator is
+ *     ABSENT — S = 3 = 2k+1, the minimum quorum. Legacy: median 1, the old
+ *     stamp's weight 1 >= 1 -> the OLD stamp (the halt). v0.38.27: 1 < 1
+ *     is false -> t.
+ * Compile flags: none. Environment: none. Leaves nothing behind. False
+ * pass: none known — every expected value differs between the two rules
+ * except where both are asserted. */
+static int t_median_time_v0_38_27(void)
+{
+    static const int64_t powers[NVALS]  = { 30, 30, 30 };
+    static const int64_t bpowers[NVALS] = { 2, 1, 1 };
+    const int64_t        now = 1700000000;
+    cmt_genesis_doc_t    doc;
+    cmt_state_t          st;
+    cmt_commit_sig_t     sigs[NVALS + 1];
+    cmt_commit_t         commit;
+    cmt_time_t           med;
+    cmt_block_t          blk;
+    int64_t              secs[NVALS];
+    size_t               i, heavy = 0, light_a = NVALS, light_b = NVALS;
+    const uint8_t        proposer[32] = { 0 };
+
+    make_doc(&doc, NVALS, powers);
+    CHECK(cmt_state_init(&st, g_stor_a) == CMT_OK, "init"); OK();
+    CHECK(cmt_state_make_genesis(&doc, never_now, NULL, g_scratch, &st) ==
+          CMT_OK, "genesis"); OK();
+
+    secs[0] = now;
+    secs[1] = now + 60;
+    secs[2] = now + 120;
+    fill_commit(&commit, sigs, &st.validators, secs, NVALS);
+    CHECK(cmt_state_median_time(&commit, &st.validators, &med) == CMT_OK &&
+          med.seconds == now + 60,
+          "v0.38.27 all present: the median is now+1m"); OK();
+
+    fill_commit(&commit, sigs, &st.validators, secs, 2u);
+    pat(sigs[1].validator_address, 32, 0xEE);
+    CHECK(cmt_state_median_time(&commit, &st.validators, &med) ==
+          CMT_REJECT, "v0.38.27: a signer outside the set is an error");
+    OK();
+
+    fill_commit(&commit, sigs, &st.validators, secs, 2u);
+    CHECK(cmt_state_median_time(&commit, &st.validators, &med) == CMT_OK &&
+          med.seconds == now + 60,
+          "v0.38.27 two of three present: the median is now+1m"); OK();
+    CHECK(cmt_state_median_time_legacy(&commit, &st.validators, &med) ==
+          CMT_OK && med.seconds == now,
+          "legacy two of three present: the median is now"); OK();
+
+    /* "nil precommits excluded from median time" */
+    secs[2] = now - 100 * 60;
+    fill_commit(&commit, sigs, &st.validators, secs, NVALS);
+    sigs[2].block_id_flag = (int32_t)CMT_BLOCK_ID_FLAG_NIL;
+    CHECK(cmt_state_median_time(&commit, &st.validators, &med) == CMT_OK &&
+          med.seconds == now + 60,
+          "v0.38.27: a NIL precommit does not move the median"); OK();
+    CHECK(cmt_state_median_time_legacy(&commit, &st.validators, &med) ==
+          CMT_OK && med.seconds == now,
+          "legacy: the NIL precommit's old stamp is counted"); OK();
+    CHECK(cmt_state_median_time_rule(&commit, &st.validators,
+                                     CMT_MEDIAN_RULE_STRICT, &med) ==
+          CMT_OK && med.seconds == now + 60, "rule STRICT = MedianTime");
+    OK();
+    CHECK(cmt_state_median_time_rule(&commit, &st.validators,
+                                     CMT_MEDIAN_RULE_LEGACY, &med) ==
+          CMT_OK && med.seconds == now, "rule LEGACY = MedianTimeLegacy");
+    OK();
+    CHECK(cmt_state_median_time_rule(&commit, &st.validators,
+                                     (cmt_median_rule_t)7, &med) ==
+          CMT_FAULT, "a rule outside the enum is a FAULT"); OK();
+
+    /* The advisory's boundary: T = 3k+1 = 4, k = 1, S = 2k+1 = 3. */
+    make_doc(&doc, NVALS, bpowers);
+    CHECK(cmt_state_init(&st, g_stor_a) == CMT_OK, "init"); OK();
+    CHECK(cmt_state_make_genesis(&doc, never_now, NULL, g_scratch, &st) ==
+          CMT_OK, "genesis"); OK();
+    for (i = 0; i < NVALS; i++) {
+        if (st.validators.validators[i].voting_power == 2) {
+            heavy = i;
+        } else if (light_a == NVALS) {
+            light_a = i;
+        } else {
+            light_b = i;
+        }
+    }
+    CHECK(light_a < NVALS && light_b < NVALS, "the 2/1/1 set"); OK();
+    secs[heavy]   = now;
+    secs[light_a] = now - 86400;          /* the faulty validator, k = 1 */
+    secs[light_b] = now + 5;
+    fill_commit(&commit, sigs, &st.validators, secs, NVALS);
+    memset(&sigs[light_b], 0, sizeof(sigs[light_b]));
+    cmt_new_commit_sig_absent(&sigs[light_b]);
+    CHECK(cmt_state_median_time_legacy(&commit, &st.validators, &med) ==
+          CMT_OK && med.seconds == now - 86400,
+          "legacy at the boundary: the faulty power-1 stamp IS the median");
+    OK();
+    CHECK(cmt_state_median_time(&commit, &st.validators, &med) == CMT_OK &&
+          med.seconds == now,
+          "v0.38.27 at the boundary: the faulty stamp cannot select"); OK();
+
+    /* MakeBlock takes the median of the rule it is given. */
+    CHECK(cmt_validator_set_copy(&st.validators, &st.last_validators) ==
+          CMT_OK, "LastValidators = Validators"); OK();
+    CHECK(cmt_state_make_block(&st, 2, NULL, &commit, NULL, proposer, 32u,
+                               CMT_MEDIAN_RULE_STRICT, g_bscratch, &blk) ==
+          CMT_OK && blk.header.time.seconds == now,
+          "MakeBlock STRICT carries the v0.38.27 median"); OK();
+    CHECK(cmt_state_make_block(&st, 2, NULL, &commit, NULL, proposer, 32u,
+                               CMT_MEDIAN_RULE_LEGACY, g_bscratch, &blk) ==
+          CMT_OK && blk.header.time.seconds == now - 86400,
+          "MakeBlock LEGACY carries the pre-fix median"); OK();
+    CHECK(cmt_state_make_block(&st, 2, NULL, &commit, NULL, proposer, 32u,
+                               (cmt_median_rule_t)7, g_bscratch, &blk) ==
+          CMT_FAULT, "MakeBlock refuses an unknown rule"); OK();
     CHECK(g_now_calls == 0, "and no clock was read"); OK();
     return 0;
 }
@@ -794,7 +932,7 @@ static int t_make_block(void)
     empty_commit.signatures_len = 0u;
 
     CHECK(cmt_state_make_block(&st, 1, NULL, &empty_commit, NULL,
-                               proposer, 32u, g_bscratch, &blk) == CMT_OK,
+                               proposer, 32u, CMT_MEDIAN_RULE_LEGACY, g_bscratch, &blk) == CMT_OK,
           "MakeBlock at InitialHeight"); OK();
     CHECK(blk.header.height == 1, "the height is set"); OK();
     CHECK(blk.header.time.seconds == GENESIS_SECONDS &&
@@ -845,7 +983,7 @@ static int t_make_block(void)
     }
     fill_commit(&commit, sigs, &st.validators, secs, NVALS);
     CHECK(cmt_state_make_block(&st, 2, NULL, &commit, NULL, proposer, 32u,
-                               g_bscratch, &blk) == CMT_REJECT,
+                               CMT_MEDIAN_RULE_LEGACY, g_bscratch, &blk) == CMT_REJECT,
           "MakeBlock over a commit whose signers LastValidators does not "
           "contain returns MedianTime's error"); OK();
     CHECK(cmt_validator_set_copy(&st.validators, &st.last_validators) ==
@@ -860,17 +998,17 @@ static int t_make_block(void)
     fill_commit(&commit, sigs, &st.last_validators, secs, 1u);
     pat(sigs[0].validator_address, 32, 0xEE);
     CHECK(cmt_state_make_block(&st, 2, NULL, &commit, NULL, proposer, 32u,
-                               g_bscratch, &blk) == CMT_REJECT,
+                               CMT_MEDIAN_RULE_LEGACY, g_bscratch, &blk) == CMT_REJECT,
           "MakeBlock refuses a commit from an unknown validator"); OK();
     fill_commit(&commit, sigs, &st.last_validators, secs, NVALS);
-    CHECK(cmt_state_median_time(&commit, &st.last_validators, &med) ==
+    CHECK(cmt_state_median_time_legacy(&commit, &st.last_validators, &med) ==
           CMT_OK, "MedianTime"); OK();
     /* powers 30/20/10 by index, times 10/20/30: total 60, median 30;
      * sorted ascending 10s(w30), 20s(w20), 30s(w10); 30 <= 30 -> 10s. */
     CHECK(med.seconds == 10, "the hand-derived median is 10 seconds"); OK();
 
     CHECK(cmt_state_make_block(&st, 2, NULL, &commit, NULL, proposer, 32u,
-                               g_bscratch, &blk) == CMT_OK,
+                               CMT_MEDIAN_RULE_LEGACY, g_bscratch, &blk) == CMT_OK,
           "MakeBlock above InitialHeight"); OK();
     CHECK(blk.header.time.seconds == med.seconds &&
           blk.header.time.nanos == med.nanos,
@@ -879,15 +1017,15 @@ static int t_make_block(void)
     /* A NULL LastCommit above InitialHeight would nil-dereference in the
      * reference; this refuses. */
     CHECK(cmt_state_make_block(&st, 2, NULL, NULL, NULL, proposer, 32u,
-                               g_bscratch, &blk) == CMT_FAULT,
+                               CMT_MEDIAN_RULE_LEGACY, g_bscratch, &blk) == CMT_FAULT,
           "no LastCommit above InitialHeight is a FAULT"); OK();
     /* At InitialHeight it is fine: no median is needed. */
     CHECK(cmt_state_make_block(&st, 1, NULL, NULL, NULL, proposer, 32u,
-                               g_bscratch, &blk) == CMT_OK,
+                               CMT_MEDIAN_RULE_LEGACY, g_bscratch, &blk) == CMT_OK,
           "at InitialHeight a NULL LastCommit is accepted"); OK();
 
     CHECK(cmt_state_make_block(NULL, 1, NULL, &empty_commit, NULL,
-                               proposer, 32u, g_bscratch, &blk) ==
+                               proposer, 32u, CMT_MEDIAN_RULE_LEGACY, g_bscratch, &blk) ==
           CMT_FAULT, "NULL state"); OK();
     CHECK(g_now_calls == 0, "and no clock was read"); OK();
     return 0;
@@ -925,6 +1063,7 @@ int main(void)
     if (t_time_is_zero() != 0) goto out;
     if (t_median_time() != 0) goto out;
     if (t_median_time_upstream() != 0) goto out;
+    if (t_median_time_v0_38_27() != 0) goto out;
     if (t_median_time_wraps() != 0) goto out;
     if (t_make_genesis() != 0) goto out;
     if (t_copy() != 0) goto out;

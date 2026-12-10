@@ -260,7 +260,9 @@ int cmt_new_weighted_time(cmt_time_t t, int64_t weight,
                           cmt_weighted_time_t *out);
 
 /**
- * cometbft@v0.38.26 types/time/time.go:35-58 — `WeightedMedian()`.
+ * cometbft@v0.38.27 types/time/time.go:37-60 — `WeightedMedian()` (the
+ * walk below is v0.38.26 :35-58, whose `:NN` it cites; v0.38.27 changes
+ * only the crossing to STRICT — see `cmt_weighted_median_legacy`).
  * The block time of BFT-time: the weighted median of the previous
  * commit's vote timestamps.
  *
@@ -269,7 +271,9 @@ int cmt_new_weighted_time(cmt_time_t t, int64_t weight,
  * sorted ascending by `Time.Before` — the instant, seconds then
  * nanoseconds — with NULLs last (:38-46; at 709fd12b :45 compared
  * UnixNano, which wraps outside 1678..2262); then the first
- * entry whose weight is at least the remaining median is the answer, and
+ * entry whose weight is STRICTLY GREATER than the remaining median
+ * (v0.38.27 :52; "at least" in v0.38.26 and the legacy rule) is the
+ * answer, and
  * every entry passed over subtracts its weight from the remaining median
  * (:48-56). NULL entries are skipped (:49).
  *
@@ -297,6 +301,29 @@ int cmt_new_weighted_time(cmt_time_t t, int64_t weight,
  */
 int cmt_weighted_median(const cmt_weighted_time_t **weighted_times, size_t n,
                         int64_t total_voting_power, cmt_time_t *out);
+
+/**
+ * cometbft@v0.38.27 types/time/time.go:65-88 — `WeightedMedianLegacy()`.
+ *
+ * GHSA-xhmq-g59g-c4cv. `cmt_weighted_median` above is the v0.38.27
+ * `WeightedMedian` (:37-60): the walk documented above, except that an
+ * entry is selected only when its weight is STRICTLY greater than the
+ * remaining median (:52 `median < weightedTime.Weight`), so a set of
+ * stamps holding at most half of the weight cannot select the median on
+ * its own. This function is the PRE-FIX rule (:80 `median <=
+ * weightedTime.Weight`, identical to v0.38.26 :50): at total power 2k+1 a
+ * set of power k selects. Same sort, same NULL handling, same zero-time
+ * fallback, same in-place reordering.
+ *
+ * Nodus selects between the two by height (decision
+ * docs/plans/decisions/2026-12-10-cometbft-v0.38.27-median-hf11.md): the
+ * legacy rule below the HF-11 activation height, the strict rule from it.
+ *
+ * @return CMT_OK, CMT_FAULT on NULL arguments.
+ */
+int cmt_weighted_median_legacy(const cmt_weighted_time_t **weighted_times,
+                               size_t n, int64_t total_voting_power,
+                               cmt_time_t *out);
 
 #ifdef __cplusplus
 }

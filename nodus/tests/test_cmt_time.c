@@ -202,7 +202,9 @@ static int test_unix_nano(void)
     return 0;
 }
 
-/* ── WeightedMedian: the reference's own vectors ────────────────────── */
+/* ── WeightedMedian: the reference's own vectors ────────────────────── *
+ * These groups run the v0.38.26 walk, which cometbft@v0.38.27 keeps as
+ * WeightedMedianLegacy; the strict v0.38.27 rule is the last group. */
 
 static int test_weighted_median_reference(void)
 {
@@ -225,7 +227,7 @@ static int test_weighted_median_reference(void)
         m[2] = &w[0];   /* the reference's own index assignment */
         m[0] = &w[1];
         m[1] = &w[2];
-        CHECK(cmt_weighted_median(m, 3, 100, &out) == CMT_OK, "median 1");
+        CHECK(cmt_weighted_median_legacy(m, 3, 100, &out) == CMT_OK, "median 1");
         CHECK(time_eq(out, t2), "time_test.go case 1 must give t2");
         OK();
     }
@@ -241,7 +243,7 @@ static int test_weighted_median_reference(void)
         m[1] = &w[0];
         m[2] = &w[1];
         m[0] = &w[2];
-        CHECK(cmt_weighted_median(m, 3, 100, &out) == CMT_OK, "median 2");
+        CHECK(cmt_weighted_median_legacy(m, 3, 100, &out) == CMT_OK, "median 2");
         CHECK(time_eq(out, t2), "time_test.go case 2 must give t2");
         OK();
     }
@@ -271,7 +273,7 @@ static int test_weighted_median_reference(void)
         m[4] = &w[3];
         m[0] = &w[4];
         m[7] = &w[5];
-        CHECK(cmt_weighted_median(m, 8, 83, &out) == CMT_OK, "median 3");
+        CHECK(cmt_weighted_median_legacy(m, 8, 83, &out) == CMT_OK, "median 3");
         CHECK(time_eq(out, t3),
               "time_test.go case 3 (with two nil holes) must give t3");
         OK();
@@ -295,7 +297,7 @@ static int test_weighted_median_reference(void)
         m[0] = &w[0];
         m[1] = &w[1];
         m[2] = &w[2];
-        CHECK(cmt_weighted_median(m, 3, 27 + 10 + 10, &out) == CMT_OK,
+        CHECK(cmt_weighted_median_legacy(m, 3, 27 + 10 + 10, &out) == CMT_OK,
               "spec median");
         CHECK(time_eq(out, p2), "bft-time.md example must give 98");
         OK();
@@ -307,7 +309,7 @@ static int test_weighted_median_reference(void)
         m[0] = &w[2];
         m[1] = &w[1];
         m[2] = &w[0];
-        CHECK(cmt_weighted_median(m, 3, 47, &out) == CMT_OK, "reversed");
+        CHECK(cmt_weighted_median_legacy(m, 3, 47, &out) == CMT_OK, "reversed");
         CHECK(time_eq(out, p2), "arrival order changed the median");
         OK();
     }
@@ -322,7 +324,7 @@ static int test_weighted_median_edges(void)
     cmt_time_t t = mk(1700000000LL, 0);
 
     /* Nothing selected -> Go's ZERO time. Not 1970, not the first entry. */
-    CHECK(cmt_weighted_median(NULL, 0, 100, &out) == CMT_OK, "empty");
+    CHECK(cmt_weighted_median_legacy(NULL, 0, 100, &out) == CMT_OK, "empty");
     CHECK(time_eq(out, g_go_zero),
           "an empty median must be Go's zero time, not the epoch");
     OK();
@@ -330,7 +332,7 @@ static int test_weighted_median_edges(void)
     {
         const cmt_weighted_time_t *m[3] = { NULL, NULL, NULL };
 
-        CHECK(cmt_weighted_median(m, 3, 100, &out) == CMT_OK, "all nil");
+        CHECK(cmt_weighted_median_legacy(m, 3, 100, &out) == CMT_OK, "all nil");
         CHECK(time_eq(out, g_go_zero),
               "an all-nil median must be Go's zero time");
         OK();
@@ -346,7 +348,7 @@ static int test_weighted_median_edges(void)
         CHECK(cmt_new_weighted_time(t, 1, &w[1]) == CMT_OK, "w1");
         m[0] = &w[0];
         m[1] = &w[1];
-        CHECK(cmt_weighted_median(m, 2, 1000000, &out) == CMT_OK, "under");
+        CHECK(cmt_weighted_median_legacy(m, 2, 1000000, &out) == CMT_OK, "under");
         CHECK(time_eq(out, g_go_zero),
               "weights below the median must leave the zero time");
         OK();
@@ -359,19 +361,19 @@ static int test_weighted_median_edges(void)
 
         CHECK(cmt_new_weighted_time(t, 10, &w) == CMT_OK, "w");
         m[0] = &w;
-        CHECK(cmt_weighted_median(m, 1, 10, &out) == CMT_OK, "single");
+        CHECK(cmt_weighted_median_legacy(m, 1, 10, &out) == CMT_OK, "single");
         CHECK(time_eq(out, t), "a single covering entry is the answer");
 
         /* median <= weight is inclusive: total 20 -> median 10 <= 10. */
-        CHECK(cmt_weighted_median(m, 1, 20, &out) == CMT_OK, "boundary");
+        CHECK(cmt_weighted_median_legacy(m, 1, 20, &out) == CMT_OK, "boundary");
         CHECK(time_eq(out, t), "the median comparison is <=, not <");
 
         /* total 21 -> median 10 (truncating division) <= 10, still t. */
-        CHECK(cmt_weighted_median(m, 1, 21, &out) == CMT_OK, "odd total");
+        CHECK(cmt_weighted_median_legacy(m, 1, 21, &out) == CMT_OK, "odd total");
         CHECK(time_eq(out, t), "totalVotingPower / 2 truncates");
 
         /* total 22 -> median 11 > 10, nothing selected. */
-        CHECK(cmt_weighted_median(m, 1, 22, &out) == CMT_OK, "past");
+        CHECK(cmt_weighted_median_legacy(m, 1, 22, &out) == CMT_OK, "past");
         CHECK(time_eq(out, g_go_zero), "one past the edge");
         OK();
     }
@@ -388,7 +390,7 @@ static int test_weighted_median_edges(void)
         m[0] = &w[0];
         m[1] = &w[1];
         m[2] = &w[2];
-        CHECK(cmt_weighted_median(m, 3, 3, &out) == CMT_OK, "median");
+        CHECK(cmt_weighted_median_legacy(m, 3, 3, &out) == CMT_OK, "median");
         CHECK(m[0] == &w[1] && m[1] == &w[2] && m[2] == &w[0],
               "the caller's array must come back sorted ascending");
         OK();
@@ -405,7 +407,7 @@ static int test_weighted_median_edges(void)
         m[1] = &w[0];
         m[2] = NULL;
         m[3] = &w[1];
-        CHECK(cmt_weighted_median(m, 4, 10, &out) == CMT_OK, "median");
+        CHECK(cmt_weighted_median_legacy(m, 4, 10, &out) == CMT_OK, "median");
         CHECK(m[0] == &w[1] && m[1] == &w[0] &&
               m[2] == NULL && m[3] == NULL,
               "nils must sort to the end");
@@ -413,7 +415,7 @@ static int test_weighted_median_edges(void)
         OK();
     }
 
-    CHECK(cmt_weighted_median(NULL, 3, 10, &out) == CMT_FAULT,
+    CHECK(cmt_weighted_median_legacy(NULL, 3, 10, &out) == CMT_FAULT,
           "NULL array with a non-zero count is a fault");
     OK();
     return 0;
@@ -444,7 +446,7 @@ static int test_weighted_median_before(void)
 
     m[0] = &w[1];
     m[1] = &w[0];
-    CHECK(cmt_weighted_median(m, 2, 20, &out) == CMT_OK, "median far-first");
+    CHECK(cmt_weighted_median_legacy(m, 2, 20, &out) == CMT_OK, "median far-first");
     CHECK(time_eq(out, now),
           "Time.Before puts year 9999 after 2023, so the median is 2023");
     CHECK(m[0] == &w[0] && m[1] == &w[1],
@@ -452,7 +454,7 @@ static int test_weighted_median_before(void)
 
     m[0] = &w[0];
     m[1] = &w[1];
-    CHECK(cmt_weighted_median(m, 2, 20, &out) == CMT_OK, "median now-first");
+    CHECK(cmt_weighted_median_legacy(m, 2, 20, &out) == CMT_OK, "median now-first");
     CHECK(time_eq(out, now), "the same answer from the other order");
 
     /* Same second, nanoseconds decide (Time.Before is not second-grained). */
@@ -462,9 +464,95 @@ static int test_weighted_median_before(void)
           "early ns");
     m[0] = &w[0];
     m[1] = &w[1];
-    CHECK(cmt_weighted_median(m, 2, 20, &out) == CMT_OK, "ns median");
+    CHECK(cmt_weighted_median_legacy(m, 2, 20, &out) == CMT_OK, "ns median");
     CHECK(time_eq(out, mk(1700000000LL, 1)),
           "within one second the earlier nanosecond sorts first");
+    OK();
+    return 0;
+}
+
+/* ── GHSA-xhmq-g59g-c4cv: cometbft@v0.38.27 WeightedMedian (strict) ──
+ *
+ * Every group above runs the v0.38.26 walk, which v0.38.27 keeps as
+ * WeightedMedianLegacy (types/time/time.go:65-88) — so they call
+ * cmt_weighted_median_legacy. This group is v0.38.27:
+ *   · time_test.go:58-73 TestWeightedMedianFaultyPowerAtHalfBoundary —
+ *     old/t1/t2 of power 1 each, total 3: WeightedMedian gives t1;
+ *   · time_test.go:75-89 TestWeightedMedianLegacyKeepsInclusiveCrossing —
+ *     the same input: legacy gives `old`, the new rule t1;
+ *   · time_test.go:11-55 (TestWeightedMedian, unchanged in v0.38.27) —
+ *     cases 1-3 give the same answers under the strict rule;
+ *   · the single-entry edge: total 20 -> median 10, 10 < 10 is false, so
+ *     nothing is selected (Go's zero time); total 19 -> median 9 < 10.
+ * Compile flags: none. Leaves nothing. */
+static int test_weighted_median_v0_38_27(void)
+{
+    cmt_time_t t1  = mk(1700000000LL, 0);
+    cmt_time_t old = mk(1700000000LL - 86400LL, 0);
+    cmt_time_t t2  = mk(1700000005LL, 0);
+    cmt_time_t t3  = mk(1700000010LL, 0);
+    cmt_time_t out;
+    cmt_weighted_time_t w[3];
+    const cmt_weighted_time_t *m[3];
+
+    CHECK(cmt_new_weighted_time(old, 1, &w[0]) == CMT_OK, "old");
+    CHECK(cmt_new_weighted_time(t1, 1, &w[1]) == CMT_OK, "t1");
+    CHECK(cmt_new_weighted_time(t2, 1, &w[2]) == CMT_OK, "t2");
+    m[0] = &w[0]; m[1] = &w[1]; m[2] = &w[2];
+    CHECK(cmt_weighted_median(m, 3, 3, &out) == CMT_OK && time_eq(out, t1),
+          "v0.38.27: a faulty power-1 stamp at T = 3 cannot select");
+    m[0] = &w[0]; m[1] = &w[1]; m[2] = &w[2];
+    CHECK(cmt_weighted_median_legacy(m, 3, 3, &out) == CMT_OK &&
+          time_eq(out, old), "legacy keeps the inclusive crossing: old");
+    OK();
+
+    /* TestWeightedMedian case 1 (33/40/27 of 100) under the strict rule. */
+    CHECK(cmt_new_weighted_time(t1, 33, &w[0]) == CMT_OK, "w0");
+    CHECK(cmt_new_weighted_time(t2, 40, &w[1]) == CMT_OK, "w1");
+    CHECK(cmt_new_weighted_time(t3, 27, &w[2]) == CMT_OK, "w2");
+    m[2] = &w[0]; m[0] = &w[1]; m[1] = &w[2];
+    CHECK(cmt_weighted_median(m, 3, 100, &out) == CMT_OK && time_eq(out, t2),
+          "v0.38.27 time_test.go case 1 still gives t2");
+    /* case 2 (40/27/33). */
+    CHECK(cmt_new_weighted_time(t1, 40, &w[0]) == CMT_OK, "w0");
+    CHECK(cmt_new_weighted_time(t2, 27, &w[1]) == CMT_OK, "w1");
+    CHECK(cmt_new_weighted_time(t3, 33, &w[2]) == CMT_OK, "w2");
+    m[1] = &w[0]; m[2] = &w[1]; m[0] = &w[2];
+    CHECK(cmt_weighted_median(m, 3, 100, &out) == CMT_OK && time_eq(out, t2),
+          "v0.38.27 time_test.go case 2 still gives t2");
+    OK();
+    /* case 3: eight slots, two NIL holes, total 83, median 41:
+     * t1(10) 41<10 no -> 31; t2(10) no -> 21; t2(10) no -> 11; t3(23)
+     * 11<23 -> t3. */
+    {
+        cmt_time_t t4 = mk(1700000015LL, 0);
+        cmt_time_t t5 = mk(1700000060LL, 0);
+        cmt_weighted_time_t w8[6];
+        const cmt_weighted_time_t *m8[8] = { NULL };
+
+        CHECK(cmt_new_weighted_time(t1, 10, &w8[0]) == CMT_OK &&
+              cmt_new_weighted_time(t2, 10, &w8[1]) == CMT_OK &&
+              cmt_new_weighted_time(t2, 10, &w8[2]) == CMT_OK &&
+              cmt_new_weighted_time(t3, 23, &w8[3]) == CMT_OK &&
+              cmt_new_weighted_time(t4, 20, &w8[4]) == CMT_OK &&
+              cmt_new_weighted_time(t5, 10, &w8[5]) == CMT_OK, "w8");
+        m8[3] = &w8[0]; m8[1] = &w8[1]; m8[5] = &w8[2];
+        m8[4] = &w8[3]; m8[0] = &w8[4]; m8[7] = &w8[5];
+        CHECK(cmt_weighted_median(m8, 8, 83, &out) == CMT_OK &&
+              time_eq(out, t3), "v0.38.27 time_test.go case 3 still gives t3");
+        OK();
+    }
+
+    /* the single-entry edge */
+    CHECK(cmt_new_weighted_time(t1, 10, &w[0]) == CMT_OK, "w");
+    m[0] = &w[0];
+    CHECK(cmt_weighted_median(m, 1, 20, &out) == CMT_OK &&
+          time_eq(out, g_go_zero),
+          "v0.38.27: weight exactly half selects nothing (< is strict)");
+    CHECK(cmt_weighted_median(m, 1, 19, &out) == CMT_OK && time_eq(out, t1),
+          "v0.38.27: weight above half selects");
+    CHECK(cmt_weighted_median(NULL, 3, 10, &out) == CMT_FAULT,
+          "v0.38.27: NULL array with n > 0 is a FAULT");
     OK();
     return 0;
 }
@@ -477,6 +565,7 @@ int main(void)
     if (test_weighted_median_reference() != 0){ return 1; }
     if (test_weighted_median_edges() != 0)    { return 1; }
     if (test_weighted_median_before() != 0)   { return 1; }
+    if (test_weighted_median_v0_38_27() != 0) { return 1; }
 
     printf("test_cmt_time: OK (%d groups)\n", g_checks);
     return 0;

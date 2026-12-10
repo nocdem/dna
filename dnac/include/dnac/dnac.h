@@ -1766,15 +1766,21 @@ static inline bool dnac_cfg_param_read_by_consensus(uint8_t param_id) {
 #endif
 
 /** HF-11 — the generation-8 switch procedure version (plan docs/plans/
- *  approved/2026-12-09-hf11.md §2.4; value 1 = the spec_version argument
- *  of dna_rolegen_vote_digest(8, 7, ..., 1, ...)). It names the phase code
- *  the engine runs at the end of block A-1 of the generation-8 vote
- *  (nodus_witness_v2_apply.c phase_6b_gen8_edge: the registry switch 7 ->
- *  8, the one-time build of the empty legs 14-15 and the third capture
- *  gate). It is hashed into DNAC_CFG_RULESET_GEN_GOV_D; any change to that
- *  phase bumps it, and with it D8. The earlier switch spec versions do NOT
+ *  approved/2026-12-09-hf11.md §2.4; the spec_version argument of
+ *  dna_rolegen_vote_digest(8, 7, ..., spec, ...)). It names what changes
+ *  at the generation-8 activation height A: the phase code the engine runs
+ *  at the end of block A-1 (nodus_witness_v2_apply.c phase_6b_gen8_edge:
+ *  the registry switch 7 -> 8, the one-time build of the empty legs 14-15
+ *  and the third capture gate) and, from version 2, the block-time median
+ *  rule of blocks at heights >= A (cometbft@v0.38.27 MedianTime, CometBFT
+ *  GHSA-xhmq-g59g-c4cv; decision docs/plans/decisions/2026-12-10-cometbft-
+ *  v0.38.27-median-hf11.md; nodus_witness_cmt_node.c node_median_rule).
+ *  It is hashed into DNAC_CFG_RULESET_GEN_GOV_D; any change to what A
+ *  switches bumps it, and with it D8, so a build without the change and a
+ *  build with it print different D8 lines before the vote. 1 -> 2 on
+ *  2026-12-10 for the median rule. The earlier switch spec versions do NOT
  *  change. */
-#define DNAC_HF11_SWITCH_SPEC_VERSION    1u
+#define DNAC_HF11_SWITCH_SPEC_VERSION    2u
 
 /** HF-11 governance constants — the operator's answers of 2026-12-08
  *  (docs/plans/approved/2026-12-09-hf11.md "Operator answers", Q-1, Q-2,
@@ -1915,7 +1921,7 @@ static inline uint8_t dnac_cfg_gen_highest_id(uint32_t generation) {
  *              ‖ u32 BE NODUS_RT_GEN_GOV_BASE (7, GEN_SLASH)
  *              ‖ generation-8 SYSTEM ruleset_hash[64] (v14)
  *              ‖ generation-8 CORE ruleset_hash[64] (v13)
- *              ‖ u32 BE DNAC_HF11_SWITCH_SPEC_VERSION (1)
+ *              ‖ u32 BE DNAC_HF11_SWITCH_SPEC_VERSION (2)
  *              ‖ DNAC_HF6_FOUNDATION_OWNER[64]
  *              ‖ u32 BE 10
  *              ‖ 10 × u64 BE: DNAC_GOV_WINDOW_BLOCKS (17280),
@@ -1932,8 +1938,8 @@ static inline uint8_t dnac_cfg_gen_highest_id(uint32_t generation) {
  *  on the epoch length, but the first one is the voting window, which a
  *  short-epoch TEST build may override (see DNAC_GOV_WINDOW_BLOCKS), so D8
  *  is selected by the window like D7 is selected by the epoch length:
- *    window 17 280 (every production build)  0x6fa32cecf22bfb70
- *    window 45     (TEST BUILD ONLY, E = 15) 0x2fdb53b198e76d52
+ *    window 17 280 (every production build)  0x1c67d5b82b9debcc
+ *    window 45     (TEST BUILD ONLY, E = 15) 0x31586f6ee7a6dd14
  *    any other window                        0ULL — the runtime selfcheck
  *                                            refuses to start
  *  "One literal for every build" therefore holds for production builds
@@ -1959,9 +1965,9 @@ static inline uint8_t dnac_cfg_gen_highest_id(uint32_t generation) {
  *  DNAC_HF6_FOUNDATION_OWNER (D8 binds the same owner). */
 #ifndef DNAC_CFG_RULESET_GEN_GOV_D
 #if DNAC_GOV_WINDOW_BLOCKS == 17280
-#define DNAC_CFG_RULESET_GEN_GOV_D       0x6fa32cecf22bfb70ULL /* D8, owner K8, window 17280 (8044322755600710512) */
+#define DNAC_CFG_RULESET_GEN_GOV_D       0x1c67d5b82b9debccULL /* D8, owner K8, window 17280, spec 2 (2046839542645648332) */
 #elif DNAC_GOV_WINDOW_BLOCKS == 45
-#define DNAC_CFG_RULESET_GEN_GOV_D       0x2fdb53b198e76d52ULL /* D8, owner K8, window 45 — TEST BUILD ONLY (oracle) */
+#define DNAC_CFG_RULESET_GEN_GOV_D       0x31586f6ee7a6dd14ULL /* D8, owner K8, window 45, spec 2 — TEST BUILD ONLY (oracle) */
 #else
 #define DNAC_CFG_RULESET_GEN_GOV_D       0ULL /* no literal for this window: the selfcheck refuses to start */
 #endif

@@ -158,10 +158,14 @@ static bool cmt_wt_less(const cmt_weighted_time_t *a,
     return a->time.nanos < b->time.nanos;
 }
 
-/* cometbft@v0.38.26 types/time/time.go:35-58 — WeightedMedian()
- * (line numbers identical to 709fd12b; only :45 changed). */
-int cmt_weighted_median(const cmt_weighted_time_t **weighted_times, size_t n,
-                        int64_t total_voting_power, cmt_time_t *out)
+/* The shared body of WeightedMedian (cometbft@v0.38.27 types/time/
+ * time.go:37-60) and WeightedMedianLegacy (:65-88). The two differ ONLY in
+ * the crossing comparison (:52 `median < weightedTime.Weight` against :80
+ * `median <= weightedTime.Weight`, GHSA-xhmq-g59g-c4cv); the sort and the
+ * walk are the same lines in both. `strict` selects :52. */
+static int cmt_weighted_median_impl(const cmt_weighted_time_t **weighted_times,
+                                    size_t n, int64_t total_voting_power,
+                                    bool strict, cmt_time_t *out)
 {
     int64_t median;
     size_t  i;
@@ -196,7 +200,8 @@ int cmt_weighted_median(const cmt_weighted_time_t **weighted_times, size_t n,
         const cmt_weighted_time_t *wt = weighted_times[i];
 
         if (wt != NULL) {                            /* time.go:49 */
-            if (median <= wt->weight) {              /* time.go:50-53 */
+            /* v0.38.27 time.go:52 (strict) / :80 (legacy). */
+            if (strict ? (median < wt->weight) : (median <= wt->weight)) {
                 *out = wt->time;
                 break;
             }
@@ -204,4 +209,23 @@ int cmt_weighted_median(const cmt_weighted_time_t **weighted_times, size_t n,
         }
     }
     return CMT_OK;
+}
+
+/* cometbft@v0.38.27 types/time/time.go:37-60 — WeightedMedian(): the
+ * earliest time whose cumulative weight is STRICTLY greater than half. */
+int cmt_weighted_median(const cmt_weighted_time_t **weighted_times, size_t n,
+                        int64_t total_voting_power, cmt_time_t *out)
+{
+    return cmt_weighted_median_impl(weighted_times, n, total_voting_power,
+                                    true, out);
+}
+
+/* cometbft@v0.38.27 types/time/time.go:65-88 — WeightedMedianLegacy(): the
+ * pre-GHSA-xhmq-g59g-c4cv rule, byte for byte v0.38.26 :35-58. */
+int cmt_weighted_median_legacy(const cmt_weighted_time_t **weighted_times,
+                               size_t n, int64_t total_voting_power,
+                               cmt_time_t *out)
+{
+    return cmt_weighted_median_impl(weighted_times, n, total_voting_power,
+                                    false, out);
 }

@@ -157,12 +157,18 @@ int cmt_state_copy(const cmt_state_t *src, cmt_state_t *dst)
 
 /* ══ MedianTime ═══════════════════════════════════════════════════════ */
 
-/* cometbft@v0.38.26 state/state.go:273-292 — MedianTime().
- * BFT-time's block time; reads NO clock. Every `:NNN` in this body is a
- * v0.38.26 line. */
-int cmt_state_median_time(const cmt_commit_t *commit,
-                          const cmt_validator_set_t *vals,
-                          cmt_time_t *out)
+/* The shared body of MedianTime (cometbft@v0.38.27 state/state.go:273-
+ * 294) and MedianTimeLegacy (:298-316). BFT-time's block time; reads NO
+ * clock. Every `:NNN` in this body is a v0.38.26 line (v0.38.26 :273-292
+ * is MedianTimeLegacy line for line). The two rules differ in exactly two
+ * places (GHSA-xhmq-g59g-c4cv): which signatures count (v0.38.27 :280
+ * `!= BlockIDFlagCommit` — only for-block votes — against :303
+ * `== BlockIDFlagAbsent` — NIL votes count too) and the median's crossing
+ * (cmt_weighted_median / cmt_weighted_median_legacy). `strict` selects
+ * MedianTime. */
+static int cmt_state_median_time_impl(const cmt_commit_t *commit,
+                                      const cmt_validator_set_t *vals,
+                                      bool strict, cmt_time_t *out)
 {
     cmt_weighted_time_t        times[CMT_VALSET_MAX];
     const cmt_weighted_time_t *slots[CMT_VALSET_MAX];
@@ -196,8 +202,11 @@ int cmt_state_median_time(const cmt_commit_t *commit,
         cmt_validator_t         val;
         int32_t                 idx;
 
-        if (cs->block_id_flag == (int32_t)CMT_BLOCK_ID_FLAG_ABSENT) {
-            continue;                                         /* :278-280 */
+        if (strict
+                ? cs->block_id_flag != (int32_t)CMT_BLOCK_ID_FLAG_COMMIT
+                                                   /* v0.38.27 :280-282 */
+                : cs->block_id_flag == (int32_t)CMT_BLOCK_ID_FLAG_ABSENT) {
+            continue;                         /* :278-280 (v0.38.27 :303) */
         }
         /* :281 — BY ADDRESS, not by index. */
         rc = cmt_validator_set_get_by_address(vals, cs->validator_address,
@@ -226,8 +235,39 @@ int cmt_state_median_time(const cmt_commit_t *commit,
         slots[i] = &times[i];
     }
     /* :291 — and the median itself, including the zero-time fallback when
-     * nothing was selected. */
-    return cmt_weighted_median(slots, n, total, out);
+     * nothing was selected (v0.38.27 :293 WeightedMedian / :315
+     * WeightedMedianLegacy). */
+    return strict ? cmt_weighted_median(slots, n, total, out)
+                  : cmt_weighted_median_legacy(slots, n, total, out);
+}
+
+/* cometbft@v0.38.27 state/state.go:273-294 — MedianTime(). */
+int cmt_state_median_time(const cmt_commit_t *commit,
+                          const cmt_validator_set_t *vals,
+                          cmt_time_t *out)
+{
+    return cmt_state_median_time_impl(commit, vals, true, out);
+}
+
+/* cometbft@v0.38.27 state/state.go:298-316 — MedianTimeLegacy(). */
+int cmt_state_median_time_legacy(const cmt_commit_t *commit,
+                                 const cmt_validator_set_t *vals,
+                                 cmt_time_t *out)
+{
+    return cmt_state_median_time_impl(commit, vals, false, out);
+}
+
+int cmt_state_median_time_rule(const cmt_commit_t *commit,
+                               const cmt_validator_set_t *vals,
+                               cmt_median_rule_t rule, cmt_time_t *out)
+{
+    if (rule == CMT_MEDIAN_RULE_STRICT) {
+        return cmt_state_median_time(commit, vals, out);
+    }
+    if (rule == CMT_MEDIAN_RULE_LEGACY) {
+        return cmt_state_median_time_legacy(commit, vals, out);
+    }
+    return CMT_FAULT;                       /* not a rule this port knows */
 }
 
 /* ══ MakeBlock ════════════════════════════════════════════════════════ */
@@ -246,6 +286,7 @@ int cmt_state_make_block(const cmt_state_t *state,
                          const cmt_evidence_data_t *evidence,
                          const uint8_t *proposer_address,
                          size_t proposer_address_len,
+                         cmt_median_rule_t median_rule,
                          cmt_state_block_scratch_t *scratch,
                          cmt_block_t *out)
 {
@@ -276,8 +317,12 @@ int cmt_state_make_block(const cmt_state_t *state,
             /* :250 would nil-dereference inside MedianTime (:274). */
             return CMT_FAULT;
         }
-        rc = cmt_state_median_time(last_commit, &state->last_validators,
-                                   &timestamp);                  /* :250 */
+        /* :250 — MedianTime under the caller's rule (decision
+         * 2026-12-10-cometbft-v0.38.27-median-hf11: v0.38.27 MakeBlock
+         * always uses the new MedianTime; here the HF-11 height selects). */
+        rc = cmt_state_median_time_rule(last_commit,
+                                        &state->last_validators,
+                                        median_rule, &timestamp);
         if (rc != CMT_OK) {
             return rc;                                        /* :251-253 */
         }

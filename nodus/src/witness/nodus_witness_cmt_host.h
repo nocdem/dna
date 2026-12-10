@@ -669,6 +669,25 @@ typedef struct {
      */
     void (*on_block_saved)(void *arg);
     void  *on_block_saved_arg;
+
+    /**
+     * HF-11 / CometBFT GHSA-xhmq-g59g-c4cv (decision docs/plans/decisions/
+     * 2026-12-10-cometbft-v0.38.27-median-hf11.md): which MedianTime the
+     * block at `height` uses — CMT_MEDIAN_RULE_LEGACY below the HF-11
+     * activation height, CMT_MEDIAN_RULE_STRICT from it. ONE selector for
+     * both the proposer's MakeBlock (create_proposal_block) and the
+     * validator's block-time check (validate_block), keyed on the block's
+     * OWN height, so a proposer and its validators never disagree. Not a
+     * reference hook: v0.38.27 proposes with the new rule and validates
+     * either; Nodus activates at a voted height. The node binds a reader
+     * of the committed chain_config param 27 (RULESET_GEN_GOV); a read it
+     * cannot answer returns CMT_FAULT, never a guessed rule. NULL (the
+     * `nodus_cmt_blockexec_init` default — every test executor) = LEGACY
+     * at every height, the pre-HF-11 behaviour. Set with
+     * `nodus_cmt_blockexec_set_median_rule_hook`.
+     */
+    int (*median_rule)(void *arg, int64_t height, cmt_median_rule_t *out);
+    void *median_rule_arg;
 } nodus_cmt_blockexec_t;
 
 /**
@@ -742,6 +761,16 @@ int nodus_cmt_blockexec_set_rollback_hook(nodus_cmt_blockexec_t *ctx,
 int nodus_cmt_blockexec_set_block_saved_hook(nodus_cmt_blockexec_t *ctx,
                                              void (*fn)(void *arg),
                                              void *arg);
+
+/**
+ * Bind (or, with fn NULL, unbind) the block-time median rule selector
+ * (`nodus_cmt_blockexec_t.median_rule`, HF-11 / GHSA-xhmq-g59g-c4cv).
+ * Node-local wiring; the rule it answers is consensus. @return CMT_OK,
+ * CMT_FAULT on a NULL `ctx`.
+ */
+int nodus_cmt_blockexec_set_median_rule_hook(nodus_cmt_blockexec_t *ctx,
+        int (*fn)(void *arg, int64_t height, cmt_median_rule_t *out),
+        void *arg);
 
 /** Fills all 26 rows of `out` with this module's functions; `ctx` is the
  *  `host_ctx` for `cmt_cs_init`. @return CMT_OK, CMT_FAULT on NULL. */

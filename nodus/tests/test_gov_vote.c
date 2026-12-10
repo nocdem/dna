@@ -159,10 +159,10 @@
 _Static_assert(DNAC_EPOCH_LENGTH != 720 || DNAC_GOV_WINDOW_BLOCKS == 17280u,
                "a production-epoch build carries the production window");
 #if DNAC_GOV_WINDOW_BLOCKS == 17280
-_Static_assert(DNAC_CFG_RULESET_GEN_GOV_D == 0x6fa32cecf22bfb70ULL,
+_Static_assert(DNAC_CFG_RULESET_GEN_GOV_D == 0x1c67d5b82b9debccULL,
                "window 17280 pairs with the production D8");
 #elif DNAC_GOV_WINDOW_BLOCKS == 45
-_Static_assert(DNAC_CFG_RULESET_GEN_GOV_D == 0x2fdb53b198e76d52ULL,
+_Static_assert(DNAC_CFG_RULESET_GEN_GOV_D == 0x31586f6ee7a6dd14ULL,
                "window 45 pairs with the test-build D8 of the oracle");
 #else
 _Static_assert(DNAC_CFG_RULESET_GEN_GOV_D == 0ULL,

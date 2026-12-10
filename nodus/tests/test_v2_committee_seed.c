@@ -491,6 +491,7 @@ static int commit_block1(fixture_t *x, uint8_t out_id[64]) {
 
     if (cmt_state_make_block(x->state, 1, &data, &x->last_commit, NULL,
                              proposer, sizeof(proposer),
+                             CMT_MEDIAN_RULE_LEGACY,
                              x->bscratch, x->blk) != CMT_OK)
         return -1;
 

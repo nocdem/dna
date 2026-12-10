@@ -686,7 +686,7 @@ static int pf8_commit_block1(pf8_fx_t *x) {
 
     if (cmt_state_make_block(x->state, 1, &data, &x->last_commit, NULL,
                              proposer, sizeof(proposer),
-                             x->bscratch, x->blk) != CMT_OK)
+                             CMT_MEDIAN_RULE_LEGACY, x->bscratch, x->blk) != CMT_OK)
         return -1;
 
     cmt_block_id_t bid;

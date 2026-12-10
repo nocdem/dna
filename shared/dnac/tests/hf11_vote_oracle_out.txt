@@ -17,7 +17,7 @@
   OK   DNAC_GOV_MAX_AHEAD_BLOCKS == 241920 (operator answer) -- dnac.h has 241920
   OK   DNAC_GOV_TRANSITION_BLOCKS == 241920 (operator answer) -- dnac.h has 241920
   OK   DNAC_GOV_MAX_OPEN_PER_PROPOSER == 1 (operator answer) -- dnac.h has 1
-  OK   DNAC_HF11_SWITCH_SPEC_VERSION == 1 (plan HF-10 pattern spec 1) -- dnac.h has 1
+  OK   DNAC_HF11_SWITCH_SPEC_VERSION == 2 (spec 1 + the v0.38.27 median rule from A) -- dnac.h has 2
   OK   gen-8 SYSTEM descriptor differs from gen-7 only in version bytes 60..63, rule count, +2 rule ids, metering policy of the new op list
   OK   gen-8 DNA_CORE descriptor differs from gen-7 only in only ruleset_version bytes 60..63
 
@@ -26,19 +26,19 @@
   SYSTEM v14 rules [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13] ruleset hash = 78bc4adcc22239a1a6eb05b188f72a8b3c4cb8f5956ad5d9a8ff54e2df8c11230c8b7e6dc5a1d5dedebd8dbb2d2dbdde10424cf11a57921ae0405b1132f7d223
   CORE   v13 ruleset hash = 8d4fa6777a7fedb201fee7dcd6e0c7e21572d0810764b6df635d5eed99acebde077bb056e4d02d2000697ce9dcb3064beff5c0fc6edbb06edb3b7ca4103a103e
   E = 720 constants [17280, 1, 3, 1, 3, 2, 3, 241920, 241920, 1]  preimage 304 B
-          D8 = 0x6fa32cecf22bfb70
+          D8 = 0x1c67d5b82b9debcc
   E = 15  constants [17280, 1, 3, 1, 3, 2, 3, 241920, 241920, 1]  preimage 304 B
-          D8 = 0x6fa32cecf22bfb70
+          D8 = 0x1c67d5b82b9debcc
   D8 depends on E: no
 
 -- TEST BUILD ONLY: D8 with DNAC_GOV_WINDOW_BLOCKS = 45 (short-epoch harness builds, E = 15)
   constants [45, 1, 3, 1, 3, 2, 3, 241920, 241920, 1]  preimage 304 B
-          D8(test, window 45) = 0x2fdb53b198e76d52
+          D8(test, window 45) = 0x31586f6ee7a6dd14
 
 -- SENSITIVITY (not an independent result): D8 and SYSTEM hash under other SYSTEM rule lists
   rules [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13]
           SYSTEM hash = 6b1551e6de8cb40a3aef72c7994f98980b97902f9d7de961e32c1f996d42cabf29f7de241146cc80cde3f15f6a0d2e6be75b0197ba506eaf1d09461d902fb428
-          D8 = 0x1736787ab6af20b0
+          D8 = 0x1d019f0f635b6789
   rules [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
           SYSTEM hash = 18b1180ecd3898ce26057bb4f7aadac7ebf3eccd177b171cab44e2f9b5aa4b5da9ba8c0765f5b5dddc2c9aa8fe181f3932557c3aadd45b4edb222e9a7a830764
-          D8 = 0x485c9c04146c1fd2
+          D8 = 0x0e9aaa1ca2554c44

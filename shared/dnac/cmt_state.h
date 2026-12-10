@@ -307,8 +307,10 @@ bool cmt_state_is_empty(const cmt_state_t *state);
 int cmt_state_copy(const cmt_state_t *src, cmt_state_t *dst);
 
 /**
- * cometbft@v0.38.26 state/state.go:273-292 — `MedianTime()`.
- * (The `:NNN` in this comment are v0.38.26 lines.)
+ * cometbft@v0.38.27 state/state.go:273-294 — `MedianTime()`.
+ * (The `:NNN` in this comment are v0.38.26 lines, :273-292, which is
+ * v0.38.27's MedianTimeLegacy; this function differs from it as
+ * `cmt_state_median_time_legacy` below says.)
  *
  * THE BLOCK TIME OF BFT-TIME (D-20; D-19 rev 6 item 9). The weighted
  * median of the previous commit's vote timestamps, weighted by each
@@ -354,6 +356,40 @@ int cmt_state_median_time(const cmt_commit_t *commit,
                           cmt_time_t *out);
 
 /**
+ * cometbft@v0.38.27 state/state.go:298-316 — `MedianTimeLegacy()`.
+ *
+ * GHSA-xhmq-g59g-c4cv. `cmt_state_median_time` above is the v0.38.27
+ * `MedianTime` (:273-294): the walk documented above, except that ONLY
+ * for-block (BlockIDFlagCommit) signatures count — NIL and ABSENT are both
+ * skipped (:280-282) — and the median uses the strict crossing
+ * (`cmt_weighted_median`). This function is the PRE-FIX rule, line for
+ * line v0.38.26 :273-292: ABSENT skipped, NIL counted, the inclusive
+ * crossing (`cmt_weighted_median_legacy`). Return codes as above.
+ */
+int cmt_state_median_time_legacy(const cmt_commit_t *commit,
+                                 const cmt_validator_set_t *vals,
+                                 cmt_time_t *out);
+
+/**
+ * Which MedianTime a height uses. Not a reference type: v0.38.27 proposes
+ * with the new rule and validates either (state/validation.go:139-155);
+ * Nodus activates consensus changes at a voted height instead, so one
+ * rule is selected per height, the same in MakeBlock and in validation
+ * (decision docs/plans/decisions/2026-12-10-cometbft-v0.38.27-median-
+ * hf11.md): LEGACY below the HF-11 activation height, STRICT from it.
+ */
+typedef enum {
+    CMT_MEDIAN_RULE_LEGACY = 0,   /* MedianTimeLegacy (v0.38.26 rule)   */
+    CMT_MEDIAN_RULE_STRICT = 1    /* MedianTime (v0.38.27)              */
+} cmt_median_rule_t;
+
+/** `cmt_state_median_time` for STRICT, `cmt_state_median_time_legacy` for
+ *  LEGACY, CMT_FAULT for any other value. */
+int cmt_state_median_time_rule(const cmt_commit_t *commit,
+                               const cmt_validator_set_t *vals,
+                               cmt_median_rule_t rule, cmt_time_t *out);
+
+/**
  * cometbft@v0.38.26 state/state.go:234-267 — `(state State) MakeBlock()`.
  * (The `:NNN` in this comment are v0.38.26 lines.)
  *
@@ -377,6 +413,9 @@ int cmt_state_median_time(const cmt_commit_t *commit,
  * @param proposer_address the round's proposer; the state does not track
  *        rounds, which is why the reference takes it as a parameter
  *        (:232-233 and its TODO).
+ * @param median_rule which MedianTime step 2 uses (`cmt_median_rule_t`):
+ *        the block's own height decides it, through the same selector the
+ *        validator uses. A value outside the enum is CMT_FAULT.
  * @param scratch the leaf storage the two `cmt_validator_set_hash` calls
  *        need; never a stack object.
  * @return CMT_OK, CMT_REJECT, CMT_FAULT.
@@ -388,6 +427,7 @@ int cmt_state_make_block(const cmt_state_t *state,
                          const cmt_evidence_data_t *evidence,
                          const uint8_t *proposer_address,
                          size_t proposer_address_len,
+                         cmt_median_rule_t median_rule,
                          cmt_state_block_scratch_t *scratch,
                          cmt_block_t *out);
 

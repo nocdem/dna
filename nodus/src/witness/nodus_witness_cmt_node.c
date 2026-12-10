@@ -46,6 +46,7 @@
 #ifdef NODUS_EVM_ENABLED
 #include "witness/nodus_witness_v2_shadow.h"   /* HF-9 WP5: the shadow job */
 #endif
+#include "nodus/nodus_chain_config.h"            /* nodus_chain_config_get_u64 (median rule) */
 
 #define LOG_TAG "CMT_NODE"
 
@@ -487,6 +488,35 @@ static void node_ledger_rolled_back(void *arg)
     }
 }
 
+/* The executor's block-time median rule (nodus_cmt_blockexec_t.
+ * median_rule; HF-11 / CometBFT GHSA-xhmq-g59g-c4cv, decision
+ * docs/plans/decisions/2026-12-10-cometbft-v0.38.27-median-hf11.md),
+ * bound to the witness: STRICT (v0.38.27 MedianTime) when a committed
+ * chain_config param-27 (RULESET_GEN_GOV) row is in force at `height` —
+ * the block's own height, the generation-8 clock of phase_6b_gen8_edge
+ * (nodus_witness_v2_apply.c), which switches the rule set for blocks
+ * >= A(HF-11) — else LEGACY (the v0.38.26 rule). Read through
+ * nodus_chain_config_get_u64, the cached accessor every other HF gate
+ * uses (no new database read on the consensus loop once the cache is
+ * warm). An unanswerable read is CMT_FAULT, never a guessed rule. */
+static int node_median_rule(void *arg, int64_t height, cmt_median_rule_t *out)
+{
+    nodus_witness_t *w = (nodus_witness_t *)arg;
+    uint64_t         v = 0;
+    int              rc;
+
+    if (!w || !out || height < 0) {
+        return CMT_FAULT;
+    }
+    rc = nodus_chain_config_get_u64(w, (uint8_t)DNAC_CFG_RULESET_GEN_GOV,
+                                    (uint64_t)height, 0ULL, &v);
+    if (rc < 0) {
+        return CMT_FAULT;
+    }
+    *out = (rc == 0) ? CMT_MEDIAN_RULE_STRICT : CMT_MEDIAN_RULE_LEGACY;
+    return CMT_OK;
+}
+
 static int hs_exec_open(nodus_cmt_handshaker_t *h, nodus_cmt_app_t *app,
                         nodus_cmt_blockexec_t **out)
 {
@@ -506,6 +536,8 @@ static int hs_exec_open(nodus_cmt_handshaker_t *h, nodus_cmt_app_t *app,
     }
     (void)nodus_cmt_blockexec_set_rollback_hook(be, node_ledger_rolled_back,
                                                 h->w);
+    (void)nodus_cmt_blockexec_set_median_rule_hook(be, node_median_rule,
+                                                   h->w);
     *out = be;
     return CMT_OK;
 }
@@ -2252,6 +2284,8 @@ int nodus_cmt_node_init(nodus_cmt_node_t *n, nodus_witness_t *w,
     n->be_ready = true;
     (void)nodus_cmt_blockexec_set_rollback_hook(n->be, node_ledger_rolled_back,
                                                 n->w);
+    (void)nodus_cmt_blockexec_set_median_rule_hook(n->be, node_median_rule,
+                                                   n->w);
 #ifdef NODUS_EVM_ENABLED
     /* HF-9 WP5 (plan §11): the shadow run's job runs after each block is
      * committed and saved - on THIS executor only, not the handshaker's

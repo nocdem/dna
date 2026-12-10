@@ -429,6 +429,42 @@ int nodus_cmt_blockexec_set_rollback_hook(nodus_cmt_blockexec_t *ctx,
     return CMT_OK;
 }
 
+int nodus_cmt_blockexec_set_median_rule_hook(nodus_cmt_blockexec_t *ctx,
+        int (*fn)(void *arg, int64_t height, cmt_median_rule_t *out),
+        void *arg)
+{
+    if (!ctx) {
+        return CMT_FAULT;
+    }
+    ctx->median_rule     = fn;
+    ctx->median_rule_arg = fn ? arg : NULL;
+    return CMT_OK;
+}
+
+/* HF-11 / GHSA-xhmq-g59g-c4cv: the MedianTime rule of the block at
+ * `height` — the one selector create_proposal_block and validate_block
+ * share. No hook = LEGACY (every test executor; the pre-HF-11 chain).
+ * A hook failure or an answer outside the enum is CMT_FAULT: the node
+ * cannot say which rule holds, so it neither builds nor judges a block. */
+static int host_median_rule(const nodus_cmt_blockexec_t *ctx, int64_t height,
+                            cmt_median_rule_t *out)
+{
+    cmt_median_rule_t r = CMT_MEDIAN_RULE_LEGACY;
+
+    if (ctx->median_rule != NULL) {
+        if (ctx->median_rule(ctx->median_rule_arg, height, &r) != CMT_OK) {
+            QGP_LOG_ERROR(LOG_TAG, "block-time median rule unreadable at "
+                          "height %" PRId64, height);
+            return CMT_FAULT;
+        }
+        if (r != CMT_MEDIAN_RULE_LEGACY && r != CMT_MEDIAN_RULE_STRICT) {
+            return CMT_FAULT;
+        }
+    }
+    *out = r;
+    return CMT_OK;
+}
+
 int nodus_cmt_blockexec_set_block_saved_hook(nodus_cmt_blockexec_t *ctx,
                                              void (*fn)(void *arg),
                                              void *arg)
@@ -815,6 +851,7 @@ int nodus_cmt_host_create_proposal_block(void *vctx, int64_t height,
     nodus_abci_request_prepare_proposal_t  req;
     nodus_abci_response_prepare_proposal_t resp;
     int rc;
+    cmt_median_rule_t   median_rule = CMT_MEDIAN_RULE_LEGACY;
 
     if (!ctx || !state || !last_ext_commit || !out) {
         return CMT_FAULT;
@@ -898,9 +935,15 @@ int nodus_cmt_host_create_proposal_block(void *vctx, int64_t height,
     data.txs = ctx->reap_txs;
     data.txs_cap = ctx->limits.max_txs;
     data.txs_len = n_txs;
+    /* HF-11 / GHSA-xhmq-g59g-c4cv: the median rule of THIS height, the
+     * same answer validate_block will use; both MakeBlocks below take it. */
+    if (host_median_rule(ctx, height, &median_rule) != CMT_OK) {
+        return CMT_FAULT;
+    }
     rc = cmt_state_make_block(state, height, &data, &slot->dec.last_commit,
                               &evidence, proposer_addr, proposer_addr_len,
-                              ctx->block_scratch, ctx->tmp_block);
+                              median_rule, ctx->block_scratch,
+                              ctx->tmp_block);
     if (rc != CMT_OK) {
         return CMT_FAULT;
     }
@@ -970,7 +1013,7 @@ int nodus_cmt_host_create_proposal_block(void *vctx, int64_t height,
     /* :171 the SECOND MakeBlock, into the slot */
     rc = cmt_state_make_block(state, height, &data, &slot->dec.last_commit,
                               &evidence, proposer_addr, proposer_addr_len,
-                              ctx->block_scratch, out);
+                              median_rule, ctx->block_scratch, out);
     if (rc != CMT_OK) {
         return CMT_FAULT;
     }
@@ -1254,15 +1297,27 @@ int nodus_cmt_validate_block(nodus_cmt_blockexec_t *ctx,
         }
     }
     if (block->header.height > state->initial_height) {              /* :131 */
-        cmt_time_t median;
+        cmt_time_t        median;
+        cmt_median_rule_t median_rule;
 
         if (!time_after(block->header.time, state->last_block_time)) { /* :132 */
             QGP_LOG_ERROR(LOG_TAG, "%s", "block time not greater than last "
                           "block time");
             return CMT_REJECT;
         }
-        rc = cmt_state_median_time(block->last_commit, &state->last_validators,
-                                   &median);                         /* :139 */
+        /* :139 — HF-11 / GHSA-xhmq-g59g-c4cv: MedianTime under THIS
+         * block's rule (host_median_rule, the proposer's selector).
+         * v0.38.27 validation.go:139-155 also accepts the legacy median
+         * from any height; under the height gate only the height's own
+         * rule is valid (decision 2026-12-10-cometbft-v0.38.27-median-
+         * hf11). Not knowing the rule is this node's FAULT. */
+        if (host_median_rule(ctx, block->header.height, &median_rule) !=
+                CMT_OK) {
+            return CMT_FAULT;
+        }
+        rc = cmt_state_median_time_rule(block->last_commit,
+                                        &state->last_validators,
+                                        median_rule, &median);
         if (rc != CMT_OK) {
             /* :140-142 — "error validating block while calculating median
              * time". The LastCommit is peer input, so MedianTime's own

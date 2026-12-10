@@ -1477,7 +1477,7 @@ static int exec_make_block(exec_t *x, int64_t height, size_t n)
                                 g_blk_evidence,
                                 x->state->validators.proposer.address,
                                 x->state->validators.proposer.address_len,
-                                x->bscratch, x->blk)
+                                CMT_MEDIAN_RULE_LEGACY, x->bscratch, x->blk)
                == CMT_OK ? 0 : -1;
 }
 

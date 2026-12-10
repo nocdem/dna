@@ -258,7 +258,7 @@ static int make_block_at(int64_t h, cmt_commit_t *last, cmt_block_t *out)
     d.txs_len = 1;
     return cmt_state_make_block(&g_chain, h, &d, last, NULL,
                                 g_chain.validators.validators[0].address, 32,
-                                g_bscratch, out);
+                                CMT_MEDIAN_RULE_LEGACY, g_bscratch, out);
 }
 
 static int build_chain(void)

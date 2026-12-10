@@ -1333,6 +1333,7 @@ static int v2x_cmt_store_block(nodus_witness_t *w, uint64_t h,
         last_commit.height = (int64_t)h - 1;
         if (cmt_state_make_block(&st, (int64_t)h, &data, &last_commit, NULL,
                                  g->proposer, sizeof(g->proposer),
+                                 CMT_MEDIAN_RULE_LEGACY,
                                  bscratch, blk) != CMT_OK) break;
         cmt_block_id_t bid;
         memset(&bid, 0, sizeof(bid));
