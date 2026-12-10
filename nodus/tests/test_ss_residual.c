@@ -509,6 +509,10 @@ static int reg_env(nodus_witness_t *w, uint64_t height, uint8_t **out,
     dna_env_in_t in;
     memset(&in, 0, sizeof(in));
     in.fee_amount = FEE;
+    /* the D2 window [h, h + 720] (nodus_witness_v2_apply.c phase 0d, :7339):
+     * expiry 0 is refused from generation 5 on; same choice as
+     * test_cmt_app.c:10556 */
+    in.expiry_height = height + 5u;
     in.res_max_total_units = 400000;
     in.leg_count = 2;
     in.legs = legs;
@@ -591,6 +595,7 @@ static int rep_env(nodus_witness_t *w, uint64_t height, const uint8_t *call,
     dna_env_in_t in;
     memset(&in, 0, sizeof(in));
     in.fee_amount = 0;
+    in.expiry_height = height + 5u;   /* inside the D2 window, as above */
     in.res_max_total_units = 400000;
     in.leg_count = 1;
     in.legs = &leg;
