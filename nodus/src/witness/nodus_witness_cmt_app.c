@@ -3624,9 +3624,21 @@ int nodus_cmt_app_commit(void *vctx, nodus_abci_response_commit_t *resp)
     pend_clear(ctx);
     acache_sweep(ctx);
     /* Z-39 C1 (2): the per-height gossip work counter reopens with the
-     * committed height */
-    atomic_store_explicit(&ctx->gossip_work_used, (uint64_t)0,
-                          memory_order_relaxed);
+     * committed height. Before the reset, a height that spent any
+     * non-exempt gossip work is reported (WP-P0 measurement: the harness
+     * reads the units per height against the cap). A log line only: no
+     * return value, response field or state byte depends on it. */
+    {
+        uint64_t used = atomic_exchange_explicit(&ctx->gossip_work_used,
+                                                 (uint64_t)0,
+                                                 memory_order_relaxed);
+        if (used != 0) {
+            QGP_LOG_INFO(LOG_TAG, "Z39-GOSSIP-WORK h=%" PRId64 " used=%"
+                         PRIu64 " cap=%" PRIu64, ctx->fb_height, used,
+                         atomic_load_explicit(&ctx->gossip_work_cap,
+                                              memory_order_relaxed));
+        }
+    }
     /* TEMPORARY boundary leg-root log line (operator decision 2026-11-06,
      * docs/plans/decisions/2026-11-06-hf9-boundary-leg-root-log.md; its
      * REMOVAL IS THE OPERATOR'S WORD). A log line only: the return value,

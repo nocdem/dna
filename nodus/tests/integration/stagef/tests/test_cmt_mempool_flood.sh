@@ -81,7 +81,11 @@
 #     C4 7/7 state_root agreement at the end (stagef_cmt_diff_at_floor).
 #   A second, short run in mode spend-absent (the NEGATIVE CONTROL: input
 #   absent, code 101, NOT a counted class) must end WITHOUT the victim
-#   disconnecting the peer (the tool's own exit code 0).
+#   disconnecting the peer (the tool's own exit code 0). The control's items
+#   are built for the generation the victim names (nodus-cli ruleset-info,
+#   2026-12-10): before that the tool signed for the highest compiled
+#   generation, and on a cluster running an older one the items were refused
+#   before the input-existence check — the control then passed vacuously.
 #   NOT DRIVEN HERE: the tool's spend-unbalanced mode (a correctly signed
 #   SPEND refused at execution — the work-cap unit) needs a REAL coin owned
 #   by the flooding identity: fund one with the harness's funded-user
@@ -439,10 +443,15 @@ echo "[ok] C3: node$FVICTIM signed (COMMIT) every one of the $c3_n heights $c3_f
 
 # the negative control: input-absent items are NOT a counted class
 tip_ctl=$(stagef_cmt_tip "$ref_db")
+# the generation the victim names for tip+1 — an item built for another one is
+# refused BEFORE the input-existence check, so the control would pass vacuously
+ctl_gen=$("$STAGEF_NODUSCLI_BIN" -s 127.0.0.1 -p "$(stagef_tcp_port "$FVICTIM")" ruleset-info 2>/dev/null \
+    | sed -n 's/.*generation=\([0-9][0-9]*\).*/\1/p' | head -1)
+[ -n "$ctl_gen" ] || die "C-control: nodus-cli ruleset-info named no generation for node$FVICTIM"
 ctl_out="$BASE_DIR/cmtflood_p2p_control.out"
 ctl_rc=0
 "$P2P_BIN" --target "$victim_id@127.0.0.1:$(stagef_witness_port "$FVICTIM")" \
-    --chain-id "$chain_hex" --mode spend-absent --tip "$tip_ctl" --seconds 15 --rate 20 \
+    --chain-id "$chain_hex" --mode spend-absent --tip "$tip_ctl" --generation "$ctl_gen" --seconds 15 --rate 20 \
     --data-dir "$BASE_DIR/cmtflood_p2p_data_ctl" > "$ctl_out" 2>&1 || ctl_rc=$?
 cat "$ctl_out"
 [ "$ctl_rc" = 0 ] || die "C-control: stagef_p2p_flood exited $ctl_rc on input-absent items (4 = the victim disconnected the peer: a class that must not be counted was counted; 2 = never connected)"

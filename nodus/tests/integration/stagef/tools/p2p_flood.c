@@ -161,13 +161,26 @@ static int flood_rand(void *ctx, uint8_t *buf, size_t len)
     return nodus_random(buf, len);
 }
 
-/* The compiled ruleset of generation `gen` (0 = the highest the tree
- * carries): its (SYSTEM meter policy, CORE ruleset). The node under test
- * must run the SAME generation — an envelope built for another one is
- * refused before any of the checks this tool exists to exercise. */
+/* The compiled ruleset of generation `gen`: its (SYSTEM meter policy, CORE
+ * ruleset). The node under test must run the SAME generation — an envelope
+ * built for another one is refused before any of the checks this tool
+ * exists to exercise, and costs no signature work. There is NO default:
+ * the caller passes the generation the node names (`nodus-cli -s HOST -p
+ * PORT ruleset-info`, "generation=N"). The former default "the highest the
+ * tree carries" was a false pass: a fresh harness cluster runs generation 1
+ * until the hard-fork votes, so every spend item was refused early (main,
+ * 2026-12-10, the first Z-39 WP-P0 spend-unbalanced run: 70 027 items, zero
+ * work units). */
 static int flood_ruleset(uint32_t gen, nodus_v2_ruleset_id_t *rs_out)
 {
-    uint32_t g = gen != 0 ? gen : nodus_runtime_generation_count();
+    uint32_t g = gen;
+
+    if (g == 0 || g > nodus_runtime_generation_count()) {
+        fprintf(stderr, "spend modes need --generation G (1..%u): the generation "
+                "the node names (nodus-cli ruleset-info)\n",
+                (unsigned)nodus_runtime_generation_count());
+        return -1;
+    }
     const nodus_domain_runtime_t *s = nodus_runtime_for_generation(g, DNA_DOMAIN_SYSTEM);
     const nodus_domain_runtime_t *c = nodus_runtime_for_generation(g, DNA_DOMAIN_CORE);
 
@@ -412,7 +425,8 @@ int main(int argc, char **argv)
     memcpy(bc->chain32, chain32, 32);
     if (mode != MODE_GARBAGE) {
         if (bc->tip == 0 || flood_ruleset(generation, &bc->rs) != 0) {
-            fprintf(stderr, "spend modes need --tip N (the victim's committed tip)\n");
+            fprintf(stderr, "spend modes need --tip N (the victim's committed tip) "
+                    "and --generation G (the generation it names)\n");
             return 1;
         }
         if (mode == MODE_SPEND_UNBALANCED) {
