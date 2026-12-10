@@ -26,14 +26,15 @@
  *   (vi)  nodus_witness_storage_member_ks(H, m) for every fixture member
  *         and H in {S-E, S}.
  *  The history contains, singly then together: a member arrival (E7, E12),
- *  a departure (E8, E13), an eligibility change through fail_streak
- *  (E9 crossing out, E11 recovery, E12 crossing out) and a copy-count
+ *  a departure (E8, E12), an eligibility change through fail_streak
+ *  (E9 crossing out, E11 recovery, E13 crossing out) and a copy-count
  *  change (E10 4 -> 6, E12 6 -> 5; E = DNAC_EPOCH_LENGTH). The final S
- *  (13E) has all four inside its last two epochs (S-E: arrival + crossing
- *  + copy-count change; S: departure at an unchanged copy count, so that
- *  the departure takes a replacement holder and n_new > 0 at S), with
- *  segments published at S-E and S. A guard asserts the replay side ENDED or INSERTED rows at each event
- *  boundary, so the comparison is not over an unchanged assignment.
+ *  (13E) has all four inside its last two epochs (S-E: arrival +
+ *  departure + copy-count change; S: a crossing at an unchanged copy
+ *  count: the member stays in set(S), so its lost segments count as ended
+ *  and a replacement takes each, giving held_union > held and n_new > 0
+ *  at S), with segments published at S-E and S. A guard asserts the
+ *  replay side ENDED or INSERTED rows at each event boundary, so the comparison is not over an unchanged assignment.
  *  Positive controls (same comparator): one byte of one current-row score
  *  flipped in the rebuilt chain, then one n_new incremented, are each
  *  detected; restoring the byte makes the dumps equal again.
@@ -660,6 +661,28 @@ static int compare_at(uint64_t S, int final_controls) {
                   "POSITIVE CONTROL: a member_epoch difference is detected");
             free(dc.p);
         }
+        /* the guard's inputs: every member_epoch row of the final S on the
+         * replay chain (held = current rows after the boundary) */
+        {
+            sqlite3_stmt *ps = NULL;
+            CHECK(sqlite3_prepare_v2(g_w->db, "SELECT me.node_fp, "
+                  "me.held_union, me.n_new, COALESCE((SELECT h.held FROM "
+                  "v2_storage_held h WHERE h.node_fp = me.node_fp), 0) "
+                  "FROM v2_storage_member_epoch me WHERE me.epoch_start = "
+                  "?1 ORDER BY me.node_fp", -1, &ps, NULL) == SQLITE_OK,
+                  "prepare member_epoch listing");
+            sqlite3_bind_int64(ps, 1, (sqlite3_int64)S);
+            while (sqlite3_step(ps) == SQLITE_ROW) {
+                const uint8_t *f = sqlite3_column_blob(ps, 0);
+                printf("member_epoch(%llu) node_fp %02x%02x%02x%02x  "
+                       "held_union %lld  n_new %lld  held %lld\n",
+                       (unsigned long long)S, f[0], f[1], f[2], f[3],
+                       (long long)sqlite3_column_int64(ps, 1),
+                       (long long)sqlite3_column_int64(ps, 2),
+                       (long long)sqlite3_column_int64(ps, 3));
+            }
+            sqlite3_finalize(ps);
+        }
         /* the final S must exercise ended and new counts (not all-zero) */
         CHECK(count1(g_w, "SELECT COUNT(*) FROM v2_storage_member_epoch "
                      "WHERE epoch_start = ?1 AND n_new > 0", S) > 0,
@@ -758,34 +781,38 @@ int main(void) {
                  "from_h = ?1", B) > 0, "the recovery took rows (guard)");
     CHECK(compare_at(B, 0) == 0, "compare at 11E");
 
-    /* 12E = S - E of the final snapshot: arrival of M11, a crossing AND the
-     * copy count 6 -> 5 */
-    snprintf(g_ctx, sizeof(g_ctx), "E12 arrival + crossing + R 6->5");
+    /* 12E = S - E of the final snapshot: arrival of M11, a departure AND
+     * the copy count 6 -> 5 */
+    snprintf(g_ctx, sizeof(g_ctx), "E12 arrival + departure + R 6->5");
     B += E_LEN;
     CHECK(reg_put(11, 1, 0) == 0, "M11 registers");
-    int c2 = top_holder();
-    CHECK(c2 >= 0 && reg_put((unsigned)c2, 1, 3) == 0, "crossing");
+    int d2 = top_holder();
+    CHECK(d2 >= 0 && d2 != d1 && reg_put((unsigned)d2, 2, 0) == 0,
+          "departure");
     CHECK(cc_row(DNAC_CFG_STORAGE_COPIES, 5, B, 4) == 0, "param 25 = 5");
     CHECK(freeze(B, 5, 1) == 0, "freeze");
     CHECK(count1(g_w, "SELECT COUNT(*) FROM v2_storage_assign WHERE "
                  "from_h = ?1", B) > 0, "arrival: rows inserted (guard)");
     CHECK(count1(g_w, "SELECT COUNT(*) FROM v2_storage_assign WHERE "
-                 "to_h = ?1", B) > 0, "crossing: rows ended (guard)");
+                 "to_h = ?1", B) > 0, "departure: rows ended (guard)");
     CHECK(compare_at(B, 0) == 0, "compare at 12E");
 
-    /* 13E = S: a departure at an unchanged copy count (a departure at the
-     * same boundary as a decrease would take no new holder: the top R-1 of
-     * the rest are already among the old top R), a segment published at S */
-    snprintf(g_ctx, sizeof(g_ctx), "E13 departure (final S)");
+    /* 13E = S: an eligibility crossing of the member holding the most
+     * rows, at an unchanged copy count. The member STAYS in set(S) (it is
+     * ACTIVE, only ineligible), so the segments it loses are counted as
+     * ended (held_union > held, v2_storage.c:2290-2308) and a replacement
+     * takes each (n_new > 0). A departure would not do: the leaver is not
+     * in set(S), so its ended count is dropped (find_fp < 0, :2297-2300).
+     * A segment is published at S. */
+    snprintf(g_ctx, sizeof(g_ctx), "E13 crossing (final S)");
     B += E_LEN;
-    int d2 = top_holder();
-    CHECK(d2 >= 0 && d2 != d1 && reg_put((unsigned)d2, 2, 0) == 0,
-          "departure");
+    int c3 = top_holder();
+    CHECK(c3 >= 0 && reg_put((unsigned)c3, 1, 3) == 0, "crossing");
     CHECK(freeze(B, 5, 1) == 0, "freeze");
     CHECK(count1(g_w, "SELECT COUNT(*) FROM v2_storage_assign WHERE "
-                 "to_h = ?1", B) > 0, "departure: rows ended (guard)");
+                 "to_h = ?1", B) > 0, "crossing: rows ended (guard)");
     CHECK(count1(g_w, "SELECT COUNT(*) FROM v2_storage_assign WHERE "
-                 "from_h = ?1", B) > 0, "departure: replacement rows (guard)");
+                 "from_h = ?1", B) > 0, "crossing: replacement rows (guard)");
     CHECK(compare_at(B, 1) == 0, "compare at 13E (all four events inside "
           "the last two epochs) with the positive controls");
 
