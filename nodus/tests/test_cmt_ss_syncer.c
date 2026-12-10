@@ -494,8 +494,13 @@ static int t_sync_any(void)
         cmt_ss_host_t   h = host();
 
         CHECK(cmt_ss_syncer_take_result(s, &again) == CMT_REJECT, "taken once"); OK();
+        int             before = M.released;
+
+        /* The RETRY_SNAPSHOT discarded the first state and commit (2 releases:
+         * they are fetched again by the next Sync, syncer.go:287-306). */
+        CHECK(before == 2, "the retried attempt's state and commit were released"); OK();
         cmt_ss_result_release(&r, &h);
-        CHECK(M.released == 2, "state and commit released through the host row"); OK();
+        CHECK(M.released == before + 2, "the result's state and commit are released through the host row"); OK();
     }
     cmt_ss_syncer_free(s);
     return 0;

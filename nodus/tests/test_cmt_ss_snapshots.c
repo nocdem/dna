@@ -356,9 +356,11 @@ static int t_bounds(void)
     cmt_ss_snapshot_t first;
 
     CHECK(cmt_ss_pool_init(&p) == CMT_OK, "init"); OK();
-    /* One distinct snapshot per peer (each peer within its 10), until the
-     * pool is full; the next new one is not added (SS2-D1). */
-    for (i = 0; i < CMT_SS_POOL_MAX_SNAPSHOTS + 3; i++) {
+    /* One distinct snapshot per peer (each peer holds 1), until the pool is
+     * full. A peer that already holds as many adverts as the heaviest is
+     * refused (p0 adding a second one); a newcomer with fewer takes a slot
+     * (SS2-D1). */
+    for (i = 0; i < CMT_SS_POOL_MAX_SNAPSHOTS; i++) {
         cmt_ss_snapshot_t s;
         bool              added = false;
 
@@ -366,18 +368,95 @@ static int t_bounds(void)
         h[1] = (uint8_t)(i >> 8);
         snprintf(peer, sizeof(peer), "p%zu", i);
         s = mk(10, 1, 1, h, 2);
-        CHECK(cmt_ss_pool_add(&p, peer, &s, &added) == CMT_OK, "add");
-        CHECK(added == (i < CMT_SS_POOL_MAX_SNAPSHOTS), "added up to the cap only"); OK();
+        CHECK(cmt_ss_pool_add(&p, peer, &s, &added) == CMT_OK && added, "add up to the cap"); OK();
     }
-    CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "pool bounded"); OK();
+    CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "pool full"); OK();
+    {
+        cmt_ss_snapshot_t extra = mk(11, 1, 1, H1, 1);
+        bool              added = true;
+
+        CHECK(cmt_ss_pool_add(&p, "p0", &extra, &added) == CMT_OK && !added,
+              "a peer as heavy as the heaviest is refused"); OK();
+        CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "still bounded"); OK();
+        CHECK(add(&p, "newcomer", &extra), "a lighter peer takes a slot"); OK();
+        CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "still bounded"); OK();
+    }
+    cmt_ss_pool_free(&p);
+
+    /* A flood of distinct adverts from 26 peers at their 10-advert limit
+     * (260 > 256) must not keep an honest snapshot out. */
+    CHECK(cmt_ss_pool_init(&p) == CMT_OK, "init"); OK();
+    for (i = 0; i < 260; i++) {
+        cmt_ss_snapshot_t s;
+
+        h[0] = (uint8_t)(i & 0xff);
+        h[1] = (uint8_t)(i >> 8);
+        snprintf(peer, sizeof(peer), "evil%zu", i / 10);
+        s = mk(1000 + i, 1, 1, h, 2);                 /* ranks above an honest one */
+        CHECK(cmt_ss_pool_add(&p, peer, &s, NULL) == CMT_OK, "flood add"); OK();
+    }
+    CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "flood bounded"); OK();
+    {
+        cmt_ss_snapshot_t honest = mk(5, 1, 1, H2, 1);
+
+        CHECK(add(&p, "honest", &honest), "the honest snapshot enters a flooded pool"); OK();
+        CHECK(cmt_ss_pool_peer_count(&p, &honest) == 1, "and is held"); OK();
+        CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "bounded"); OK();
+        /* the flood cannot push it back out: every flooder is heavier than
+         * `honest`, and a newcomer lighter than the heaviest evicts only the
+         * heaviest's entries */
+        for (i = 0; i < 10; i++) {
+            cmt_ss_snapshot_t s;
+
+            h[0] = (uint8_t)(i & 0xff);
+            h[1] = 0xee;
+            s = mk(2000 + i, 1, 1, h, 2);
+            (void)cmt_ss_pool_add(&p, "evil25", &s, NULL);
+        }
+        CHECK(cmt_ss_pool_peer_count(&p, &honest) == 1, "still held after more flooding"); OK();
+    }
+    cmt_ss_pool_free(&p);
+
+    /* The blacklist holds digests, not copies: a 4 000 000-byte metadata is
+     * remembered, a one-byte difference is a different snapshot, and the
+     * hash / metadata boundary is part of the key. */
+    CHECK(cmt_ss_pool_init(&p) == CMT_OK, "init"); OK();
+    {
+        static const uint8_t HA[] = { 1, 2 }, MA[] = { 3 }, HB[] = { 1 }, MB[] = { 2, 3 };
+        cmt_ss_snapshot_t    big = mk(7, 1, 1, H1, 1);
+        cmt_ss_snapshot_t    a = mk(8, 1, 1, HA, 2);
+        cmt_ss_snapshot_t    b = mk(8, 1, 1, HB, 1);
+        uint8_t             *meta = (uint8_t *)calloc(4000000u, 1);
+
+        CHECK(meta != NULL, "alloc"); OK();
+        big.metadata     = meta;
+        big.metadata_len = 4000000u;
+        CHECK(add(&p, "a", &big), "add big"); OK();
+        cmt_ss_pool_reject(&p, &big);
+        CHECK(sizeof(p) < 4096u, "the pool struct holds no copy"); OK();
+        CHECK(!add(&p, "a", &big), "the big snapshot stays rejected"); OK();
+        meta[3999999] = 1;
+        CHECK(add(&p, "a", &big), "one changed byte is another snapshot"); OK();
+        free(meta);
+
+        a.metadata = MA; a.metadata_len = 1;
+        b.metadata = MB; b.metadata_len = 2;
+        CHECK(add(&p, "a", &a), "add A"); OK();
+        cmt_ss_pool_reject(&p, &a);
+        CHECK(add(&p, "a", &b), "same concatenation, other boundary, is not rejected"); OK();
+    }
     cmt_ss_pool_free(&p);
 
     /* The snapshot blacklist keeps the newest CMT_SS_BLACKLIST_SNAPSHOTS:
      * after cap + 1 rejections the FIRST one may be added again, the last
      * may not. */
     CHECK(cmt_ss_pool_init(&p) == CMT_OK, "init"); OK();
-    h[0] = 0; h[1] = 0;
-    first = mk(10, 1, 1, h, 2);
+    /* `first` has its OWN hash bytes: `h` is rewritten by the loop below */
+    {
+        static const uint8_t FIRST_HASH[2] = { 0, 0 };
+
+        first = mk(10, 1, 1, FIRST_HASH, 2);
+    }
     CHECK(add(&p, "a", &first), "first"); OK();
     cmt_ss_pool_reject(&p, &first);
     CHECK(!add(&p, "a", &first), "blacklisted"); OK();

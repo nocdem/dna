@@ -26,14 +26,22 @@
  *         drawn. Which peer is asked is not consensus.
  *   SS2-D1 RESOURCE BOUNDS the reference does not have (its maps are
  *         unbounded): at most CMT_SS_POOL_MAX_SNAPSHOTS distinct snapshots
- *         are held (a further new one is not added); the blacklists keep
- *         the newest CMT_SS_BLACKLIST_* entries (the oldest is forgotten
- *         first). A blacklisted snapshot carries a copy of its hash and
- *         metadata (up to the 4 000 000-byte message cap), which is why the
- *         count is bounded. Consequence: after more than the cap of
- *         rejections in ONE join an old rejected snapshot may be added
- *         again; the syncer's per-snapshot retry bound and the restore's
- *         failed-work bound (plan §5.4.2) still stop a join.
+ *         are held. When the pool is full a new
+ *         snapshot from a peer that holds FEWER adverts than the heaviest
+ *         advertiser takes the place of the lowest-ranked snapshot that
+ *         heaviest advertiser holds (ties: the smallest peer ID), so
+ *         peers each at the 10-advert limit cannot keep an honest snapshot
+ *         out; a peer at least as heavy as every other is refused. The
+ *         blacklists keep the newest CMT_SS_BLACKLIST_* entries (the
+ *         oldest is forgotten first). A blacklisted SNAPSHOT is stored as
+ *         a fixed 64-byte SHA3-512 digest of its length-prefixed tuple
+ *         (height, format, chunks, hash, metadata), never as a copy (the
+ *         metadata may be 4 000 000 bytes); the digest is only a blacklist
+ *         lookup key, the live pool still compares full tuples (DV-1).
+ *         Consequence: after more than the cap of rejections in ONE join
+ *         an old rejected snapshot may be added again; the syncer's
+ *         per-snapshot retry bound and the restore's failed-work bound
+ *         (plan §5.4.2) still stop a join.
  *   SS2-D2 `Ranked` is `sort.Slice` with "default: false" (snapshots.go:
  *         158-188): equal elements come out in an unspecified order. Here
  *         the order is total: height desc, format desc, peer count desc,
@@ -125,7 +133,7 @@ typedef struct {
     size_t               n_format_bl;
     char               (*peer_bl)[CMT_P2P_ID_CAP];
     size_t               n_peer_bl;
-    cmt_ss_snapshot_t   *snap_bl;
+    uint8_t            (*snap_bl)[CMT_TMHASH_SIZE];   /* SHA3-512 digests */
     size_t               n_snap_bl;
     uint64_t             rr;                    /* DV-8 round-robin counter */
 } cmt_ss_pool_t;
