@@ -649,6 +649,19 @@ set(NODUS_SOURCES
     ${SHARED_DIR}/dnac/cmt_bsync_pool.c
     ${SHARED_DIR}/dnac/cmt_bsync_reactor.c
 
+    # cometbft @v0.38.27 → C port — statesync/ (approved plan
+    # 2026-12-10-statesync.md, package SS-2): messages.go + the channel
+    # 0x60/0x61 proto codec, snapshots.go (the snapshot pool), chunks.go
+    # (the chunk queue on disk), syncer.go (the restore state machine) and
+    # reactor.go (serve + feed the syncer). Tick-driven, host callbacks for
+    # the ABCI snapshot calls and the state provider. NOT yet registered on
+    # the witness p2p host (channels 0x60/0x61 wait for the HF-11 merge).
+    ${SHARED_DIR}/dnac/cmt_ss_messages.c
+    ${SHARED_DIR}/dnac/cmt_ss_snapshots.c
+    ${SHARED_DIR}/dnac/cmt_ss_chunks.c
+    ${SHARED_DIR}/dnac/cmt_ss_syncer.c
+    ${SHARED_DIR}/dnac/cmt_ss_reactor.c
+
     # Ledger V2 O15B — canonical BlockMessage v1 wire codec. Structure and
     # bounds ONLY: it computes no consensus value and touches no committed
     # state, so it can never become a second engine. Production-dormant with
@@ -2438,6 +2451,28 @@ add_test(NAME test_cmt_bsync_pool COMMAND test_cmt_bsync_pool)
 add_executable(test_cmt_bsync_reactor tests/test_cmt_bsync_reactor.c)
 target_link_libraries(test_cmt_bsync_reactor nodus dsa nodus crypto)
 add_test(NAME test_cmt_bsync_reactor COMMAND test_cmt_bsync_reactor)
+
+# cometbft @v0.38.27 → C port, statesync (package SS-2): one test binary per
+# module, each documents what it proves, what it needs and how it can lie.
+add_executable(test_cmt_ss_messages tests/test_cmt_ss_messages.c)
+target_link_libraries(test_cmt_ss_messages nodus dsa nodus crypto)
+add_test(NAME test_cmt_ss_messages COMMAND test_cmt_ss_messages)
+
+add_executable(test_cmt_ss_snapshots tests/test_cmt_ss_snapshots.c)
+target_link_libraries(test_cmt_ss_snapshots nodus dsa nodus crypto)
+add_test(NAME test_cmt_ss_snapshots COMMAND test_cmt_ss_snapshots)
+
+add_executable(test_cmt_ss_chunks tests/test_cmt_ss_chunks.c)
+target_link_libraries(test_cmt_ss_chunks nodus dsa nodus crypto)
+add_test(NAME test_cmt_ss_chunks COMMAND test_cmt_ss_chunks)
+
+add_executable(test_cmt_ss_syncer tests/test_cmt_ss_syncer.c)
+target_link_libraries(test_cmt_ss_syncer nodus dsa nodus crypto)
+add_test(NAME test_cmt_ss_syncer COMMAND test_cmt_ss_syncer)
+
+add_executable(test_cmt_ss_reactor tests/test_cmt_ss_reactor.c)
+target_link_libraries(test_cmt_ss_reactor nodus dsa nodus crypto)
+add_test(NAME test_cmt_ss_reactor COMMAND test_cmt_ss_reactor)
 
 # cometbft @709fd12b → C port, fleet P2P-PORT phase F1 —
 # p2p/conn/secret_connection_test.go: the handshake over an in-memory pipe
