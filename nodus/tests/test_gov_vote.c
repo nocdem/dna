@@ -1144,10 +1144,13 @@ static void ins_hist(nodus_witness_t *w, int pid, uint64_t eff) {
  * THE SEAMS. (1) ALWAYS COMPILED: SQLITE_LIMIT_LENGTH lowered below the
  * bound blob's length makes that blob bind fail (SQLITE_TOOBIG; the
  * precedent is test_v2_apply.c's z49 bind-fault case). Covers the readers
- * that bind a blob: govprop (12-byte key, limit 8), govvote / votes_of
- * (76-byte values, limit 63), govopen (64-byte proposer, limit 63). Each
- * case first prepares the reader's own SQL under the SAME limit, so a
- * prepare failure cannot stand in for the bind failure. (2) ONLY WITH
+ * that bind a blob of 64 or more bytes: govvote / votes_of (76 bytes) and
+ * govopen (64-byte proposer), all at limit 63. (govprop's 12-byte key
+ * cannot: below 12 its column names no longer prepare; SQLite caps every
+ * string, SQL identifiers included, at the limit.) Each case first
+ * prepares the reader's own SQL under the SAME limit and names the reader
+ * if that fails, so a prepare failure cannot stand in for the bind
+ * failure. rtn_sys_strep_fetch binds integers only: seam (2). (2) ONLY WITH
  * -DQGP_FAULT_INJECT=ON (a separate build directory; a Release build
  * refuses the flag): nodus_rt_native_test_gov_bind_fault(n) makes the n-th
  * governance bind report SQLITE_NOMEM. Needed because an integer bind
@@ -1174,13 +1177,19 @@ static int limit_set(nodus_witness_t *w, int v) {
 }
 
 /* the reader's own SQL must still PREPARE under the limit (guard) */
-static void prepare_ok_under_limit(nodus_witness_t *w, const char *sql,
-                                   int limit) {
+static void prepare_ok_under_limit(nodus_witness_t *w, const char *name,
+                                   const char *sql, int limit) {
     sqlite3_stmt *st = NULL;
     int old = limit_set(w, limit);
-    CHECK(sqlite3_prepare_v2(w->db, sql, -1, &st, NULL) == SQLITE_OK);
+    int rc = sqlite3_prepare_v2(w->db, sql, -1, &st, NULL);
     sqlite3_finalize(st);
     (void)limit_set(w, old);
+    if (rc != SQLITE_OK) {
+        printf("guard: the %s SQL does not prepare under limit %d (rc %d)\n",
+               name, limit, rc);
+        fflush(stdout);
+    }
+    CHECK(rc == SQLITE_OK);
 }
 
 static nodus_adapter_status_t sys_read(nodus_witness_t *w, uint32_t op_id,
@@ -1210,7 +1219,8 @@ static nodus_adapter_status_t sys_probe(nodus_witness_t *w, uint32_t op_id,
 
 /* ops 18 govprop, 19 govvote, 20 govopen, 21 ccidcnt (rt_native.c) */
 static void t_bind_faults(nodus_witness_t *w, const uint8_t k5[12]) {
-    uint8_t vkey[76], who[64], hid[4] = { 0, 0, 0, 5 }, missing[12];
+    uint8_t vkey[76], who[64], hid[4] = { 0, 0, 0, 5 }, missing[12],
+            skey[12];
     int present = -1;
     uint32_t vlen = 0;
     nodus_adapter_row_facts_t f;
@@ -1237,29 +1247,31 @@ static void t_bind_faults(nodus_witness_t *w, const uint8_t k5[12]) {
           present == 1 && vlen == 8);
     CHECK(sys_read(w, 21, hid, 4, &present, &vlen) == NODUS_ADAPTER_OK &&
           present == 1 && vlen == 8);
+    /* storage report (op 12, key epoch_start u64 ‖ seat u32): no row
+     * planted - the control answers ABSENT with status OK */
+    put64(skey, 5);
+    put32(skey + 8, 1);
+    present = -1;
+    CHECK(sys_read(w, 12, skey, 12, &present, &vlen) == NODUS_ADAPTER_OK &&
+          present == 0);
 
     /* seam (1): a blob bind that fails, always compiled */
-    prepare_ok_under_limit(w,
-        "SELECT new_value, proposal_height, nonce, proposer, tx_hash, "
-        "status FROM v2_gov_proposals WHERE pkey = ?1", 8);
-    (void)limit_set(w, 8);
+    /* (govprop's 12-byte key cannot use this seam: the limit would have to
+     * be below 12, and its column names - proposal_height is 15 - then no
+     * longer prepare; it is covered by seam (2) only) */
     present = -1;
-    CHECK(sys_read(w, 18, k5, 12, &present, &vlen) ==
-          NODUS_ADAPTER_ERR_STORAGE_FAULT && present != 1);
-    CHECK(sys_probe(w, 18, k5, 12, &f) == NODUS_ADAPTER_ERR_STORAGE_FAULT);
-    (void)limit_set(w, orig_limit);
-    prepare_ok_under_limit(w,
+    prepare_ok_under_limit(w, "govvote",
         "SELECT opt, vote_height FROM v2_gov_votes WHERE pkey = ?1", 63);
     (void)limit_set(w, 63);
     CHECK(sys_read(w, 19, vkey, 76, &present, &vlen) ==
           NODUS_ADAPTER_ERR_STORAGE_FAULT);
     CHECK(sys_probe(w, 19, vkey, 76, &f) == NODUS_ADAPTER_ERR_STORAGE_FAULT);
-    prepare_ok_under_limit(w,
+    prepare_ok_under_limit(w, "govopen",
         "SELECT COUNT(*) FROM v2_gov_proposals "
         "WHERE status = ?1 AND proposer = ?2", 63);
     CHECK(sys_read(w, 20, who, 64, &present, &vlen) ==
           NODUS_ADAPTER_ERR_STORAGE_FAULT);       /* not "zero rows"     */
-    prepare_ok_under_limit(w,
+    prepare_ok_under_limit(w, "votes_of",
         "SELECT pkey, opt FROM v2_gov_votes "
         "WHERE pkey >= ?1 AND pkey <= ?2 ORDER BY pkey ASC", 63);
     CHECK(nodus_rt_gov_votes_of(w, k5, &vs, &nv) == -1 && vs == NULL &&
@@ -1288,6 +1300,11 @@ static void t_bind_faults(nodus_witness_t *w, const uint8_t k5[12]) {
         CHECK(nodus_rt_native_test_gov_bind_fault(n) == 0);
         CHECK(sys_read(w, 20, who, 64, &present, &vlen) ==
               NODUS_ADAPTER_ERR_STORAGE_FAULT);   /* not a zero count    */
+        CHECK(nodus_rt_native_test_gov_bind_pending() == 0);
+        CHECK(nodus_rt_native_test_gov_bind_fault(n) == 0);
+        present = -1;
+        CHECK(sys_read(w, 12, skey, 12, &present, &vlen) ==
+              NODUS_ADAPTER_ERR_STORAGE_FAULT);   /* not an absent report */
         CHECK(nodus_rt_native_test_gov_bind_pending() == 0);
     }
     CHECK(nodus_rt_native_test_gov_bind_fault(1) == 0);

@@ -9725,60 +9725,13 @@ static int rtn_sys_snapseat_fetch(nodus_witness_t *w, const uint8_t *key,
     return out;
 }
 
-/* v2_storage_reports row as S(H) ‖ bitmap_len u16 BE ‖ bitmap.
- * 0 = found (*len set), 1 = absent, -1 = fault. */
-static int rtn_sys_strep_fetch(nodus_witness_t *w, const uint8_t *key,
-                               uint16_t key_len,
-                               uint8_t val[RTN_STREP_VAL_CAP],
-                               uint32_t *len) {
-    if (key_len != RTN_STREP_KEY_LEN) return -1;
-    const uint64_t h = rtn_get64(key);
-    if (h > (uint64_t)INT64_MAX) return 1;
-    /* the bitmap limit of the report's own epoch (32 / 128, HF-9 §8.7) */
-    uint32_t set_lim = 0, bm_lim = 0;
-    if (nodus_witness_storage_limits_at(w, h, &set_lim, &bm_lim) != 0)
-        return -1;
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(w->db,
-            "SELECT set_hash, bitmap FROM v2_storage_reports "
-            "WHERE epoch_start = ?1 AND seat = ?2", -1, &st, NULL)
-        != SQLITE_OK)
-        return -1;
-    sqlite3_bind_int64(st, 1, (sqlite3_int64)h);
-    sqlite3_bind_int64(st, 2, (sqlite3_int64)rtn_get32(key + 8));
-    int rc = sqlite3_step(st);
-    int out = -1;
-    if (rc == SQLITE_ROW) {
-        const int bl = sqlite3_column_bytes(st, 1);
-        if (sqlite3_column_type(st, 0) == SQLITE_BLOB &&
-            sqlite3_column_bytes(st, 0) == 64 &&
-            sqlite3_column_blob(st, 0) &&
-            sqlite3_column_type(st, 1) == SQLITE_BLOB && bl >= 0 &&
-            bl <= (int)bm_lim &&
-            (bl == 0 || sqlite3_column_blob(st, 1))) {
-            memcpy(val, sqlite3_column_blob(st, 0), 64);
-            val[64] = (uint8_t)(bl >> 8);
-            val[65] = (uint8_t)bl;
-            if (bl > 0)
-                memcpy(val + RTN_STREP_VAL_MIN, sqlite3_column_blob(st, 1),
-                       (size_t)bl);
-            *len = RTN_STREP_VAL_MIN + (uint32_t)bl;
-            out = 0;
-        }
-    } else if (rc == SQLITE_DONE) {
-        out = 1;
-    }
-    sqlite3_finalize(st);
-    return out;
-}
-
-/* HF-11: test-only seam for the governance readers' bind checks. Under
- * -DQGP_FAULT_INJECT=ON the n-th rtn_gov_bind() call after
- * nodus_rt_native_test_gov_bind_fault(n) reports SQLITE_NOMEM instead of
- * the real return code (one shot, thread-local; 0 disarms). It exists
- * because an integer bind cannot be made to fail from outside SQLite (a
- * blob bind can: SQLITE_LIMIT_LENGTH). Without the macro rtn_gov_bind is
- * the identity and the seam does not exist. */
+/* Test-only seam for the bind checks of rtn_sys_strep_fetch and the HF-11
+ * governance readers below. Under -DQGP_FAULT_INJECT=ON the n-th
+ * rtn_gov_bind() call after nodus_rt_native_test_gov_bind_fault(n) reports
+ * SQLITE_NOMEM instead of the real return code (one shot, thread-local; 0
+ * disarms). It exists because an integer bind cannot be made to fail from
+ * outside SQLite (a blob bind can: SQLITE_LIMIT_LENGTH). Without the macro
+ * rtn_gov_bind is the identity and the seam does not exist. */
 #ifdef QGP_FAULT_INJECT
 static _Thread_local int tl_gov_bind_countdown = 0;
 
@@ -9805,6 +9758,59 @@ static int rtn_gov_bind(int rc) {
 #else
 #define rtn_gov_bind(rc) (rc)
 #endif
+
+/* v2_storage_reports row as S(H) ‖ bitmap_len u16 BE ‖ bitmap.
+ * 0 = found (*len set), 1 = absent, -1 = fault. */
+static int rtn_sys_strep_fetch(nodus_witness_t *w, const uint8_t *key,
+                               uint16_t key_len,
+                               uint8_t val[RTN_STREP_VAL_CAP],
+                               uint32_t *len) {
+    if (key_len != RTN_STREP_KEY_LEN) return -1;
+    const uint64_t h = rtn_get64(key);
+    if (h > (uint64_t)INT64_MAX) return 1;
+    /* the bitmap limit of the report's own epoch (32 / 128, HF-9 §8.7) */
+    uint32_t set_lim = 0, bm_lim = 0;
+    if (nodus_witness_storage_limits_at(w, h, &set_lim, &bm_lim) != 0)
+        return -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(w->db,
+            "SELECT set_hash, bitmap FROM v2_storage_reports "
+            "WHERE epoch_start = ?1 AND seat = ?2", -1, &st, NULL)
+        != SQLITE_OK)
+        return -1;
+    /* a failed bind would read as an ABSENT report - never a value */
+    if (rtn_gov_bind(sqlite3_bind_int64(st, 1, (sqlite3_int64)h)) !=
+            SQLITE_OK ||
+        rtn_gov_bind(sqlite3_bind_int64(
+            st, 2, (sqlite3_int64)rtn_get32(key + 8))) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    int rc = sqlite3_step(st);
+    int out = -1;
+    if (rc == SQLITE_ROW) {
+        const int bl = sqlite3_column_bytes(st, 1);
+        if (sqlite3_column_type(st, 0) == SQLITE_BLOB &&
+            sqlite3_column_bytes(st, 0) == 64 &&
+            sqlite3_column_blob(st, 0) &&
+            sqlite3_column_type(st, 1) == SQLITE_BLOB && bl >= 0 &&
+            bl <= (int)bm_lim &&
+            (bl == 0 || sqlite3_column_blob(st, 1))) {
+            memcpy(val, sqlite3_column_blob(st, 0), 64);
+            val[64] = (uint8_t)(bl >> 8);
+            val[65] = (uint8_t)bl;
+            if (bl > 0)
+                memcpy(val + RTN_STREP_VAL_MIN, sqlite3_column_blob(st, 1),
+                       (size_t)bl);
+            *len = RTN_STREP_VAL_MIN + (uint32_t)bl;
+            out = 0;
+        }
+    } else if (rc == SQLITE_DONE) {
+        out = 1;
+    }
+    sqlite3_finalize(st);
+    return out;
+}
 
 /* HF-11: the governance rows. 0 = found, 1 = absent, -1 = fault (a
  * malformed or out-of-set column is a node fault, the rtn_sys_cc_fetch
