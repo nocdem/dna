@@ -5643,6 +5643,11 @@ static int ckt_ids(const gfx_t *g, const nodus_witness_v2_block_ctx_t *bctx,
  * nothing about the verdict changes. File-scope for the same reason as
  * g_seam_runs: the table outlives the case. */
 static int              g_ckt_auth_calls = 0;
+/* 1 = the wrapped hook is a scripted stand-in (it makes no signature
+ * verification of its own), so the wrapper notes what a real hook would:
+ * n_signers attempts on an accepted leg, one on a refused one. 0 = the
+ * wrapped hook is the real one, which notes its own verifications. */
+static int              g_ckt_notes_stub = 0;
 static nodus_rt_auth_fn g_ckt_auth_orig[2];
 static nodus_domain_runtime_t g_ckt_table[2];
 
@@ -5651,8 +5656,14 @@ static int ckt_auth0(const nodus_domain_runtime_t *rt,
                      const nodus_rt_exec_ctx_t *ctx,
                      nodus_rt_auth_verdict_t *out)
 {
+    int rc;
+
     g_ckt_auth_calls++;
-    return g_ckt_auth_orig[0](rt, env, leg, ctx, out);
+    rc = g_ckt_auth_orig[0](rt, env, leg, ctx, out);
+    if (g_ckt_notes_stub) {
+        nodus_rt_auth_note_verifications(rc == 0 ? out->n_signers : 1u);
+    }
+    return rc;
 }
 
 static int ckt_auth1(const nodus_domain_runtime_t *rt,
@@ -5660,8 +5671,14 @@ static int ckt_auth1(const nodus_domain_runtime_t *rt,
                      const nodus_rt_exec_ctx_t *ctx,
                      nodus_rt_auth_verdict_t *out)
 {
+    int rc;
+
     g_ckt_auth_calls++;
-    return g_ckt_auth_orig[1](rt, env, leg, ctx, out);
+    rc = g_ckt_auth_orig[1](rt, env, leg, ctx, out);
+    if (g_ckt_notes_stub) {
+        nodus_rt_auth_note_verifications(rc == 0 ? out->n_signers : 1u);
+    }
+    return rc;
 }
 
 /** Install a counting copy of `src` (the scripted table or the builtin
@@ -6352,9 +6369,10 @@ static int t_check_tx_z49_input_absent(void)
  *     refuse) and an expiry refusal (its code is the unchanged REJECTED).
  *     Under a gossip
  *     scope the work counter
- *     moves by the legs verified: 0 for the input-absent refusal (no
- *     signature work), 1 for the bad signature and for the item refused at
- *     execution;
+ *     moves by the signature verifications attempted (one per scripted
+ *     leg here; t_check_tx_z39_work_units covers K-signer legs): 0 for the
+ *     input-absent refusal (no signature work), 1 for the bad signature
+ *     and for the item refused at execution;
  *   · VERDICT REUSE (t_check_tx_z39_refused_verdict): an item whose
  *     authorization passed and a LATER stage refused enters its OWN
  *     partition; the same bytes sent again (a first-time check, the
@@ -6396,6 +6414,7 @@ static int z39_auth(const nodus_domain_runtime_t *rt,
 {
     (void)rt; (void)ctx;
     g_z39_calls++;
+    nodus_rt_auth_note_verifications(1);   /* the one verification it stands for */
     memset(out, 0, sizeof(*out));
     if (leg >= env->leg_count || env->leg[leg].auth_len == 0 ||
         env->buf[env->auth_off[leg]] != 0xAA) {
@@ -6668,6 +6687,7 @@ static int t_check_tx_z39_work_cap(void)
     CHECK(cap_fixture(&g, "z39_wc", &doc, gvals, &app, &bctx) == 0,
           "version-3 fixture, scripted runtime, bound app, block context");
     CHECK(ckt_counting_table(g.w, g_v2x_table, 2) == 0, "auth hooks counted");
+    g_ckt_notes_stub = 1;       /* the scripted hook: one signer per leg */
     e = calloc(3, sizeof(*e));
     CHECK(e != NULL, "alloc");
     CHECK(ckt_row_insert(g.w, 0xD1) == 0, "row 0xD1");
@@ -6714,8 +6734,231 @@ static int t_check_tx_z39_work_cap(void)
           "after Commit the counter is 0 and the scope opens");
     nodus_cmt_app_gossip_end(app);
 
+    g_ckt_notes_stub = 0;
     free(e);
     free(bctx);
+    nodus_cmt_app_ledger_release(app);
+    free(app);
+    gfx_close(&g);
+    return 0;
+}
+
+/* ── the gossip work unit is the signature VERIFICATION, not the leg ───
+ * (plan docs/plans/approved/2026-12-09-hf11.md: the unit is signature
+ * verifications per committed height; blue team row C1, red team report
+ * 2026-12-10-hf11-code.redteam-c.md Finding 1.)
+ *
+ * WHAT IT PROVES: t_check_tx_z39_work_units drives CheckTx inside a
+ * non-exempt gossip scope over a scripted hook that reports how many
+ * signature verifications a K-signer leg made (ms_auth, set by
+ * g_ms_signers / g_ms_fail_at). The counter then reads: a 5-signer leg
+ * refused at EXECUTION adds 5; a reused verdict adds 0; an admitted
+ * 4-signer leg adds 4; a 7-signer leg whose signer index 2 fails adds the
+ * 3 attempts actually made (not 7, not 1); a 15-signer leg
+ * (NODUS_RT_AUTH_MAX_SIGNERS) adds 15; the cap boundary with these
+ * multi-unit items (used == cap refuses the next scope, used == cap - 1
+ * opens it and a 15-unit item may overshoot; the next scope is refused);
+ * an EXEMPT scope and a call outside any scope add 0 and leave no count
+ * behind for the next counted item.
+ * t_check_tx_z39_work_units_real runs the REAL hook over a real
+ * chain_config envelope (one submitter signature plus the committee
+ * approvals): units = 1 + approvals, and with the first approval's
+ * signature damaged units = 2 (the submitter, then the failing approval).
+ * RUNTIMES: the first case is the scripted table of v2_exec_fixture.h with
+ * the counting wrapper; ms_auth is a labelled stand-in (it checks no
+ * signature, it only reports the attempts a K-signer hook would make).
+ * The second case is the builtin table, real ML-DSA-87 signatures.
+ * HOW THEY CAN FALSELY PASS: the first case proves the accounting from the
+ * hook's report to the counter, not that the real hook reports honestly -
+ * that is the second case, and only for kind 2. Kind 1 and kind 3 notes
+ * sit in rt_native.c next to the same verify calls; no test here signs a
+ * K-signer kind-1 leg with real keys.
+ * Compile flags: none. Leaves nothing behind (their own tmp dirs). */
+static uint32_t g_ms_signers = 0;
+static int      g_ms_fail_at = -1;
+
+static int ms_auth(const nodus_domain_runtime_t *rt,
+                   const dna_env_view_t *env, uint16_t leg,
+                   const nodus_rt_exec_ctx_t *ctx,
+                   nodus_rt_auth_verdict_t *out)
+{
+    uint32_t i;
+
+    (void)rt; (void)env; (void)leg; (void)ctx;
+    memset(out, 0, sizeof(*out));
+    nodus_rt_auth_note_verifications(g_ms_fail_at >= 0 ?
+                                     (uint32_t)g_ms_fail_at + 1u :
+                                     g_ms_signers);
+    if (g_ms_fail_at >= 0) {
+        return -1;
+    }
+    for (i = 0; i < g_ms_signers; i++) {
+        memset(out->signer_fp[i], (int)(i + 1), 64);
+    }
+    out->n_signers = (uint16_t)g_ms_signers;
+    return 0;
+}
+
+/** One counted CheckTx: scope, check, scope end; the units it added. */
+static uint64_t wu_counted(nodus_cmt_app_ledger_t *app, const v2x_env_t *e,
+                           uint32_t signers, int fail_at, uint32_t *code)
+{
+    uint64_t before = nodus_cmt_app_gossip_work_used(app);
+
+    g_ms_signers = signers;
+    g_ms_fail_at = fail_at;
+    if (!nodus_cmt_app_gossip_begin(app, true)) {
+        return UINT64_MAX;
+    }
+    (void)ckt_check(app, e->bytes, e->len, CMT_MEM_CHECK_TX_TYPE_NEW, code);
+    nodus_cmt_app_gossip_end(app);
+    return nodus_cmt_app_gossip_work_used(app) - before;
+}
+
+static int t_check_tx_z39_work_units(void)
+{
+    gfx_t                         g;
+    cmt_genesis_doc_t             doc;
+    cmt_genesis_validator_t       gvals[DNAC_COMMITTEE_SIZE];
+    nodus_cmt_app_ledger_t       *app = NULL;
+    nodus_witness_v2_block_ctx_t *bctx = NULL;
+    v2x_env_t                    *e = NULL;
+    uint32_t                      code = 0;
+    uint64_t                      used;
+
+    CHECK(cap_fixture(&g, "z39_wu", &doc, gvals, &app, &bctx) == 0,
+          "version-3 fixture, scripted runtime, bound app, block context");
+    CHECK(ckt_counting_table(g.w, g_v2x_table, 2) == 0, "auth hooks counted");
+    g_ckt_auth_orig[0] = ms_auth;       /* the K-signer stand-in answers */
+    g_ckt_auth_orig[1] = ms_auth;
+    g_ckt_notes_stub   = 0;             /* ms_auth notes its own attempts */
+    e = calloc(8, sizeof(*e));
+    CHECK(e != NULL, "alloc");
+    CHECK(ckt_row_insert(g.w, 0xD1) == 0, "row 0xD1 (committed)");
+    CHECK(ckt_spend_env(&e[0], 0xD9, 3, TEST_APP_ENV_CEILING) == 0 &&  /* row absent */
+          ckt_spend_env(&e[1], 0xD1, 3, TEST_APP_ENV_CEILING) == 0 &&  /* admitted   */
+          ckt_spend_env(&e[2], 0xD8, 3, TEST_APP_ENV_CEILING) == 0 &&  /* row absent */
+          ckt_spend_env(&e[3], 0xD7, 3, TEST_APP_ENV_CEILING) == 0 &&
+          ckt_spend_env(&e[4], 0xD6, 3, TEST_APP_ENV_CEILING) == 0 &&
+          ckt_spend_env(&e[5], 0xD5, 3, TEST_APP_ENV_CEILING) == 0 &&
+          ckt_spend_env(&e[6], 0xD4, 3, TEST_APP_ENV_CEILING) == 0 &&
+          ckt_spend_env(&e[7], 0xD3, 3, TEST_APP_ENV_CEILING) == 0, "eight spends");
+
+    CHECK(nodus_cmt_app_gossip_work_used(app) == 0, "the counter starts at 0");
+
+    /* a multi-signer leg refused at execution adds its signer count */
+    CHECK(wu_counted(app, &e[0], 5, -1, &code) == 5 &&
+          code != CMT_MEM_CODE_TYPE_OK,
+          "a 5-signer leg refused at execution adds 5 units (not 1)");
+    /* reuse costs zero: the refused verdict is kept */
+    CHECK(wu_counted(app, &e[0], 5, -1, &code) == 0,
+          "the same bytes again: the reused verdict adds 0");
+    /* an admitted multi-signer leg */
+    CHECK(wu_counted(app, &e[1], 4, -1, &code) == 4 &&
+          code == CMT_MEM_CODE_TYPE_OK, "an admitted 4-signer leg adds 4");
+    /* a partial authorization failure: the attempts actually made */
+    CHECK(wu_counted(app, &e[2], 7, 2, &code) == 3 &&
+          code != CMT_MEM_CODE_TYPE_OK,
+          "a 7-signer leg failing at signer index 2 adds the 3 attempts made");
+    /* the structural maximum */
+    CHECK(wu_counted(app, &e[3], NODUS_RT_AUTH_MAX_SIGNERS, -1, &code) ==
+          (uint64_t)NODUS_RT_AUTH_MAX_SIGNERS,
+          "a 15-signer leg adds 15");
+    used = nodus_cmt_app_gossip_work_used(app);
+    CHECK(used == 5 + 4 + 3 + 15, "the total is the sum of the attempts made");
+
+    /* the cap boundary with multi-unit items */
+    nodus_cmt_app_gossip_set_work_cap(app, used);
+    CHECK(!nodus_cmt_app_gossip_begin(app, true),
+          "used == cap: the next non-exempt scope is refused");
+    nodus_cmt_app_gossip_set_work_cap(app, used + 1);
+    CHECK(wu_counted(app, &e[4], NODUS_RT_AUTH_MAX_SIGNERS, -1, &code) ==
+          (uint64_t)NODUS_RT_AUTH_MAX_SIGNERS,
+          "used == cap - 1: the scope opens and one 15-unit item overshoots");
+    CHECK(nodus_cmt_app_gossip_work_used(app) == used + 15 &&
+          !nodus_cmt_app_gossip_begin(app, true),
+          "past the cap the next scope is refused");
+
+    /* an exempt scope adds nothing and leaves no count behind */
+    used = nodus_cmt_app_gossip_work_used(app);
+    g_ms_signers = 6;
+    g_ms_fail_at = -1;
+    CHECK(nodus_cmt_app_gossip_begin(app, false), "an exempt scope is open");
+    (void)ckt_check(app, e[5].bytes, e[5].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code);
+    nodus_cmt_app_gossip_end(app);
+    CHECK(nodus_cmt_app_gossip_work_used(app) == used,
+          "exempt gossip is not counted");
+    nodus_cmt_app_gossip_set_work_cap(app, 0);
+    CHECK(wu_counted(app, &e[6], 2, -1, &code) == 2,
+          "the next counted item adds only its own 2 (nothing left behind)");
+
+    /* outside any scope (RPC) */
+    used = nodus_cmt_app_gossip_work_used(app);
+    g_ms_signers = 9;
+    g_ms_fail_at = -1;
+    CHECK(ckt_check(app, e[7].bytes, e[7].len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          nodus_cmt_app_gossip_work_used(app) == used,
+          "a call outside a gossip scope is not counted");
+
+    free(e);
+    free(bctx);
+    nodus_cmt_app_ledger_release(app);
+    free(app);
+    gfx_close(&g);
+    return 0;
+}
+
+static int t_check_tx_z39_work_units_real(void)
+{
+    gfx_t                    g;
+    cmt_genesis_doc_t        doc;
+    cmt_genesis_validator_t  gvals[DNAC_COMMITTEE_SIZE];
+    nodus_cmt_app_ledger_t  *app;
+    test_env_t               env;
+    uint8_t                 *bad;
+    dna_env_view_t           v;
+    uint32_t                 code = 0;
+    uint64_t                 before, ac, aoff;
+
+    CHECK(gfx_open(&g, "z39_wur") == 0, "version-3 fixture, builtin table");
+    app = calloc(1, sizeof(*app));
+    CHECK(app != NULL, "alloc");
+    CHECK(gfx_doc(&g, &doc, gvals) == 0, "the completed genesis document");
+    CHECK(nodus_cmt_app_ledger_init(app, g.w, &doc) == CMT_OK, "bind");
+    CHECK(build_cc_env(g.w, g.chain32, 0xC202, &env) == 0, "a real "
+          "chain_config envelope (one submitter, the quorum's approvals)");
+    memset(&v, 0, sizeof(v));
+    CHECK(dna_env_decode(env.bytes, env.len, &v) == 0 && v.buf == env.bytes &&
+          v.leg_count == 1, "it decodes, one leg");
+    aoff = (uint64_t)v.auth_off[0] + 1u + NODUS_RT_AUTH_SIGNER_LEN;
+    ac   = ((uint64_t)env.bytes[aoff] << 8) | env.bytes[aoff + 1];
+    CHECK(ac >= 2, "the leg carries at least two committee approvals");
+
+    before = nodus_cmt_app_gossip_work_used(app);
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "scope");
+    CHECK(ckt_check(app, env.bytes, env.len, CMT_MEM_CHECK_TX_TYPE_NEW,
+                    &code) == 0 && code == CMT_MEM_CODE_TYPE_OK, "admitted");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(nodus_cmt_app_gossip_work_used(app) - before == 1 + ac,
+          "the real hook's one leg cost the submitter signature plus every "
+          "approval: 1 + approvals units (not 1)");
+
+    /* damage the FIRST approval's signature: the hook verifies the
+     * submitter, then fails on the first approval = 2 attempts */
+    bad = malloc(env.len);
+    CHECK(bad != NULL, "alloc");
+    memcpy(bad, env.bytes, env.len);
+    bad[aoff + 2 + 2 + 16] ^= 0xFF;
+    before = nodus_cmt_app_gossip_work_used(app);
+    CHECK(nodus_cmt_app_gossip_begin(app, true), "scope");
+    CHECK(ckt_check(app, bad, env.len, CMT_MEM_CHECK_TX_TYPE_NEW, &code) == 0 &&
+          code != CMT_MEM_CODE_TYPE_OK, "the damaged copy is refused");
+    nodus_cmt_app_gossip_end(app);
+    CHECK(nodus_cmt_app_gossip_work_used(app) - before == 2,
+          "a failure at the first approval cost the 2 attempts made");
+
+    free(bad);
+    free(env.bytes);
     nodus_cmt_app_ledger_release(app);
     free(app);
     gfx_close(&g);
@@ -11290,6 +11533,8 @@ int main(int argc, char **argv)
         { "check_tx_z39_codes",         t_check_tx_z39_codes },
         { "check_tx_z39_refused_verdict", t_check_tx_z39_refused_verdict },
         { "check_tx_z39_work_cap",      t_check_tx_z39_work_cap },
+        { "check_tx_z39_work_units",    t_check_tx_z39_work_units },
+        { "check_tx_z39_work_units_real", t_check_tx_z39_work_units_real },
         { "check_tx_z39_claims",        t_check_tx_z39_claims },
         { "check_tx_recheck_kind3",     t_check_tx_recheck_kind3 },
         { "prepare_cc_refused_packs_rest", t_prepare_cc_refused_packs_rest },

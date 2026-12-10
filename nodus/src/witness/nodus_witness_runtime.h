@@ -1660,6 +1660,18 @@ int nodus_rt_auth_dsa87_v1(const nodus_domain_runtime_t *rt,
                            const dna_env_view_t *env, uint16_t leg_index,
                            const nodus_rt_exec_ctx_t *ctx,
                            nodus_rt_auth_verdict_t *out);
+/** Signature-verification ACCOUNTING for the 4004 gossip work cap (plan
+ *  docs/plans/approved/2026-12-09-hf11.md, work-cap unit = signature
+ *  verifications). NODE-LOCAL admission bookkeeping, thread-local: it
+ *  never enters a verdict, a state root or a block, and no consensus
+ *  decision reads it. An authorization hook calls `note` once per
+ *  qgp_dsa87_verify attempt it makes — a failed attempt counts, and so do
+ *  the attempts made before an authorization failure in the same leg
+ *  (nodus_rt_auth_dsa87_v1 notes before each call). CheckTx `take`s the
+ *  calling thread's count (and clears it) around its dry run. A leg whose
+ *  verdict was reused never reaches a hook, so it adds nothing. */
+void     nodus_rt_auth_note_verifications(uint32_t n);
+uint64_t nodus_rt_auth_take_verifications(void);
 /** "NDS.CCSET.v1" resolved-committee-set hash over the fps in committee
  *  (stake-ranked) order — the ONE derivation the engine, the auth hook
  *  and every signer share. Preimage: tag(16) ‖ count u16 BE ‖ count ×

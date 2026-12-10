@@ -1116,37 +1116,20 @@ static void app_gossip_add_units(nodus_cmt_app_ledger_t *ctx, uint64_t units)
     }
 }
 
-/** Count the authorization-hook runs one dry run made, when the call is
- *  inside a non-exempt gossip scope. The authorization stage ran when the
- *  item was admitted, or was refused BY it, or was refused after it (the
- *  hook left a verdict on leg 0 — the engine zeroes `dry` first and only
- *  the hook writes a verdict); a refusal before it (input absent, expiry,
- *  replay, admission, reservation) cost no signature work. The legs run =
- *  the legs without a reused verdict; on an authorization FAILURE the
- *  failing leg is not exposed, so this is an upper bound (header). */
-static void app_gossip_count(nodus_cmt_app_ledger_t *ctx, int drc,
-                             const nodus_v2_env_dry_run_t *dry)
+/** Count the signature verifications one dry run actually performed, when
+ *  the call is inside a non-exempt gossip scope. The authorization hook
+ *  notes every qgp_dsa87_verify attempt it makes on this thread
+ *  (nodus_rt_auth_note_verifications), including the attempts made before
+ *  an authorization failure inside one leg; a leg whose verdict was reused
+ *  never reaches the hook, and a refusal before the authorization stage
+ *  (input absent, expiry, replay, admission, reservation) runs no
+ *  verification — both add nothing, with no inference from the verdicts.
+ *  Outside a non-exempt scope the thread's count is cleared and dropped. A
+ *  dry run that could not be computed (drc -2) is a node fault, not peer
+ *  work: the caller never reaches this count for it. */
+static void app_gossip_count(nodus_cmt_app_ledger_t *ctx)
 {
-    uint16_t l;
-    uint64_t units = 0;
-    int      reached;
-
-    if (!tl_gossip_counted || drc == -2) {
-        return;
-    }
-    reached = drc == 0 ||
-              (!dry->input_absent &&
-               (dry->code == (uint32_t)NODUS_V2_TX_ERR_AUTH ||
-                (dry->leg_count > 0 && dry->verdict[0].n_signers > 0)));
-    if (!reached) {
-        return;
-    }
-    for (l = 0; l < dry->leg_count; l++) {
-        if (!dry->verdict_reused[l]) {
-            units++;
-        }
-    }
-    app_gossip_add_units(ctx, units);
+    app_gossip_add_units(ctx, nodus_rt_auth_take_verifications());
 }
 
 /** Z-39 counted class 102: the bytes carry the envelope marker (the
@@ -1374,6 +1357,9 @@ static int app_check_envelope(nodus_cmt_app_ledger_t *ctx,
 
         pc.ctx   = ctx;
         pc.owner = id;
+        /* drop any count a hook run left on this thread outside CheckTx:
+         * the count read after the run is this dry run's own */
+        (void)nodus_rt_auth_take_verifications();
         drc = nodus_witness_v2_env_dry_run_ex(ctx->w, tx, tx_len, reuse_p,
                                               1, app_pend_probe, &pc, dry,
                                               reason, sizeof(reason));
@@ -1383,7 +1369,7 @@ static int app_check_envelope(nodus_cmt_app_ledger_t *ctx,
                       "on this node: %s", reason);
         goto done;                       /* never a verdict about the tx */
     }
-    app_gossip_count(ctx, drc, dry);     /* Z-39 C1 (2): the work done   */
+    app_gossip_count(ctx);               /* Z-39 C1 (2): the work done   */
     if (drc != 0) {
         QGP_LOG_DEBUG(LOG_TAG, "check_tx refused by the dry run (item code "
                       "%u): %s", (unsigned)dry->code, reason);

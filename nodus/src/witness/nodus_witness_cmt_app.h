@@ -612,12 +612,14 @@ bool nodus_cmt_app_refusal_counts(uint32_t code);
 
 /**
  * Per-height cap on the signature work a NON-EXEMPT 4004 gossip peer may
- * cause (Z-39 C1 (2)). The unit is one authorization-hook run for one leg
- * (a multisig leg's several signatures are one unit; a leg whose verdict
- * was reused costs 0; a refusal before the authorization stage — input
- * absent, expiry, replay — costs 0). On an authorization FAILURE the leg
- * that failed is not exposed, so every leg without a reused verdict is
- * counted: an upper bound, never a lower one. `cap` 0 = no cap. A NODE
+ * cause (Z-39 C1 (2)). The unit is one signature verification the
+ * authorization hook actually attempted (plan docs/plans/approved/
+ * 2026-12-09-hf11.md: a leg carrying K signatures costs K; the attempts
+ * made before an authorization failure in the same leg count; a leg whose
+ * verdict was reused costs 0; a refusal before the authorization stage —
+ * input absent, expiry, replay — costs 0). The hook reports each attempt
+ * through nodus_rt_auth_note_verifications; nothing is inferred from the
+ * verdicts. `cap` 0 = no cap. A NODE
  * SETTING, never a chain value; default
  * NODUS_CMT_APP_GOSSIP_WORK_CAP_DEFAULT.
  */
