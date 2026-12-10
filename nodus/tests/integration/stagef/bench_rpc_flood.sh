@@ -461,9 +461,17 @@ run_phase() {
         kill "$flood_pid" 2>/dev/null || true
         wait "$flood_pid" 2>/dev/null || true
     fi
+    # The pump is NOT killed: killed here it can leave its last spend in
+    # the submit node's mempool, un-included, and the next phase's pump then
+    # re-spends the same coin and is refused ("a pending mempool entry
+    # already claims this intent / nullifier / row", 2026-12-10 run). It
+    # finishes on its own at end_target (target + 5) once its last spend is
+    # applied; its own stall / drop limits (stagef_cmt_pump_to rc 1 / 2)
+    # bound the wait. The window's statistics above were taken at target.
     if [ -n "$pump_pid" ]; then
-        kill "$pump_pid" 2>/dev/null || true
-        wait "$pump_pid" 2>/dev/null || true
+        local prc_end=0
+        wait "$pump_pid" 2>/dev/null || prc_end=$?
+        [ "$prc_end" = 0 ] || die "$P: the pump exited rc $prc_end while finishing past the window — see $pump_log"
     fi
 
     # ── window statistics ─────────────────────────────────────────────
