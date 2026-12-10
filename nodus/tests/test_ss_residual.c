@@ -454,6 +454,25 @@ static int apply_planted(fixture_t *fx, nodus_v2_block_t *b,
     return 0;
 }
 
+/* the planted block wrote exactly one row: COUNT(*) per `query` = before + 1 */
+static int planted_row(nodus_witness_t *w, const char *what,
+                       const char *query, uint64_t before, const char *tag) {
+    uint64_t after = 0;
+    if (q_u64(w, query, &after) != 0) {
+        fprintf(stderr, "the %s row count is unreadable (%s): %s\n", what,
+                tag, query);
+        return -1;
+    }
+    if (after != before + 1u) {
+        fprintf(stderr, "the %s block was accepted but the row count went "
+                "%llu -> %llu, not +1 (%s): %s\n", what,
+                (unsigned long long)before, (unsigned long long)after, tag,
+                query);
+        return -1;
+    }
+    return 0;
+}
+
 /* A seeded chain climbing generations 2 .. 8: seven real-key validators,
  * pool 1, KM's three coins, a validator reward pool, a claim distribution;
  * blocks 1 .. H_MUT applied (a token creation, a delegation and a claim
@@ -617,29 +636,33 @@ static int fx_open(fixture_t *fx, const char *tag) {
         nodus_v2_block_t b;
         nodus_v2_envelope_t v;
 
+        /* each planted block: the row count of the table it must write
+         * grows by exactly one, asserted and reported on its own */
+        static const char Q_TOK[] = "SELECT COUNT(*) FROM tokens";
+        static const char Q_DEL[] = "SELECT COUNT(*) FROM delegations";
+        static const char Q_CLM[] = "SELECT COUNT(*) FROM v2_claims_spent";
+        uint64_t before = 0;
+
+        if (q_u64(w, Q_TOK, &before) != 0) return -1;
         v.env_bytes = g_env_tok;
         v.env_len = g_len_tok;
         mk_block(&b, A8 + 2u, &v, 1);
         if (apply_planted(fx, &b, "TOKEN_CREATE", tag) != 0) return -1;
+        if (planted_row(w, "token", Q_TOK, before, tag) != 0) return -1;
+
+        if (q_u64(w, Q_DEL, &before) != 0) return -1;
         v.env_bytes = g_env_del;
         v.env_len = g_len_del;
         mk_block(&b, A8 + 3u, &v, 1);
         if (apply_planted(fx, &b, "DELEGATE", tag) != 0) return -1;
+        if (planted_row(w, "delegation", Q_DEL, before, tag) != 0) return -1;
+
+        if (q_u64(w, Q_CLM, &before) != 0) return -1;
         mk_block(&b, A8 + 4u, NULL, 0);
         b.claims = &g_claim;
         b.n_claims = 1;
         if (apply_planted(fx, &b, "claim", tag) != 0) return -1;
-    }
-    {
-        uint64_t n = 0;
-        if (q_u64(w, "SELECT COUNT(*) FROM tokens", &n) != 0 || n != 1 ||
-            q_u64(w, "SELECT COUNT(*) FROM delegations", &n) != 0 || n != 1 ||
-            q_u64(w, "SELECT COUNT(*) FROM v2_claims_spent", &n) != 0 ||
-            n != 1) {
-            fprintf(stderr, "the token / delegation / claim row is missing "
-                    "after its block (%s)\n", tag);
-            return -1;
-        }
+        if (planted_row(w, "claim", Q_CLM, before, tag) != 0) return -1;
     }
     return 0;
 }
