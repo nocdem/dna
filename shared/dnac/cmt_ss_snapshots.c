@@ -268,8 +268,7 @@ static bool ranks_before(const cmt_ss_pool_entry_t *a, const cmt_ss_pool_entry_t
 
 /* SS2-D1: the pool is full. A newcomer from a peer holding FEWER adverts
  * than the heaviest advertiser takes the place of the lowest-ranked
- * snapshot that heaviest advertiser holds (all its other holders lose that
- * advert too). The heaviest is the peer with the most adverts, ties to the
+ * unpinned snapshot that heaviest advertiser alone advertises. The heaviest is the peer with the most adverts, ties to the
  * smallest ID, so the choice is deterministic. @return true when a slot was
  * freed. */
 static bool evict_for_newcomer(cmt_ss_pool_t *p, const char *newcomer)
@@ -292,9 +291,20 @@ static bool evict_for_newcomer(cmt_ss_pool_t *p, const char *newcomer)
     if (heavy == NULL || peer_adverts(p, newcomer) >= heavy_n) {
         return false;
     }
+    /* Only an entry the heaviest advertiser holds ALONE can go: removing its
+     * advert leaves no advertiser, so no other peer loses a snapshot. */
     for (i = 0; i < p->n; i++) {
-        if (peer_index(&p->entries[i], heavy) != NOT_FOUND &&
-            (victim == NOT_FOUND || ranks_before(&p->entries[victim], &p->entries[i]))) {
+        const cmt_ss_pool_entry_t *e = &p->entries[i];
+        uint8_t                    d[CMT_TMHASH_SIZE];
+
+        if (e->npeers != 1 || strcmp(e->peers[0], heavy) != 0) {
+            continue;
+        }
+        if (p->has_pin && snapshot_digest(&e->snap, d) == CMT_OK &&
+            memcmp(d, p->pinned, sizeof(d)) == 0) {
+            continue;                         /* the snapshot being restored */
+        }
+        if (victim == NOT_FOUND || ranks_before(&p->entries[victim], e)) {
             victim = i;                       /* `i` ranks after the current victim */
         }
     }
@@ -556,6 +566,14 @@ static void remove_peer_locked(cmt_ss_pool_t *p, const char *id)
             remove_entry(p, i - 1u);                               /* :234-235 */
         }
     }
+}
+
+void cmt_ss_pool_pin(cmt_ss_pool_t *p, const cmt_ss_snapshot_t *s)
+{
+    if (p == NULL) {
+        return;
+    }
+    p->has_pin = (s != NULL && snapshot_digest(s, p->pinned) == CMT_OK);
 }
 
 void cmt_ss_pool_remove_peer(cmt_ss_pool_t *p, const char *peer_id)

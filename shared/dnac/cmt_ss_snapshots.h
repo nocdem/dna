@@ -28,10 +28,13 @@
  *         unbounded): at most CMT_SS_POOL_MAX_SNAPSHOTS distinct snapshots
  *         are held. When the pool is full a new
  *         snapshot from a peer that holds FEWER adverts than the heaviest
- *         advertiser takes the place of the lowest-ranked snapshot that
- *         heaviest advertiser holds (ties: the smallest peer ID), so
- *         peers each at the 10-advert limit cannot keep an honest snapshot
- *         out; a peer at least as heavy as every other is refused. The
+ *         advertiser (ties: the smallest peer ID) takes the place of the
+ *         lowest-ranked snapshot that ONLY that heaviest advertiser
+ *         advertises and that is not pinned (the one being restored,
+ *         `cmt_ss_pool_pin`). A snapshot with another advertiser is never
+ *         evicted, so fresh peer IDs cannot replace honest snapshots; when
+ *         no such entry exists, or the newcomer is as heavy as the heaviest,
+ *         the newcomer is refused. The
  *         blacklists keep the newest CMT_SS_BLACKLIST_* entries (the
  *         oldest is forgotten first). A blacklisted SNAPSHOT is stored as
  *         a fixed 64-byte SHA3-512 digest of its length-prefixed tuple
@@ -136,6 +139,8 @@ typedef struct {
     uint8_t            (*snap_bl)[CMT_TMHASH_SIZE];   /* SHA3-512 digests */
     size_t               n_snap_bl;
     uint64_t             rr;                    /* DV-8 round-robin counter */
+    uint8_t              pinned[CMT_TMHASH_SIZE];  /* digest of the snapshot in restore */
+    bool                 has_pin;
 } cmt_ss_pool_t;
 
 /** snapshots.go:60-70 — `newSnapshotPool`. @return CMT_OK; CMT_FAULT. */
@@ -193,6 +198,10 @@ void cmt_ss_pool_reject_peer(cmt_ss_pool_t *p, const char *peer_id);
 
 /** snapshots.go:224-229 — `RemovePeer(peerID)`: the peer may come back. */
 void cmt_ss_pool_remove_peer(cmt_ss_pool_t *p, const char *peer_id);
+
+/** SS2-D1: marks the snapshot being restored (NULL clears). A pinned
+ *  snapshot is never chosen as an eviction victim. It is kept by digest. */
+void cmt_ss_pool_pin(cmt_ss_pool_t *p, const cmt_ss_snapshot_t *s);
 
 #ifdef __cplusplus
 }

@@ -484,6 +484,95 @@ static int t_bounds(void)
     return 0;
 }
 
+/* One single-advert snapshot per call: hash {tag, k}. */
+static bool add_single(cmt_ss_pool_t *p, const char *peer, uint8_t tag, uint8_t k, uint64_t height)
+{
+    uint8_t           h[2];
+    cmt_ss_snapshot_t s;
+
+    h[0] = tag;
+    h[1] = k;
+    s = mk(height, 1, 1, h, 2);
+    return add(p, peer, &s);
+}
+
+/* The pool is full: 255 single-advert snapshots, 'big' holding 10 adverts
+ * (`first_big` = how many of them are singles; the rest are given by the
+ * caller before). Returns the number of singles added. */
+static void fill_with_singles(cmt_ss_pool_t *p, size_t big_singles)
+{
+    size_t i, e, count = 0;
+    char   peer[CMT_P2P_ID_CAP];
+
+    for (i = 0; i < big_singles; i++) {
+        (void)add_single(p, "big", 0xB0, (uint8_t)i, 60 + i);
+    }
+    for (e = 0; cmt_ss_pool_count(p) < CMT_SS_POOL_MAX_SNAPSHOTS; e++) {
+        snprintf(peer, sizeof(peer), "e%zu", e);
+        for (i = 0; i < 10 && cmt_ss_pool_count(p) < CMT_SS_POOL_MAX_SNAPSHOTS; i++) {
+            (void)add_single(p, peer, (uint8_t)(0xE0 + (e & 0x0f)), (uint8_t)(i + 16 * (e >> 4)), 70 + count++);
+        }
+    }
+}
+
+static void flood(cmt_ss_pool_t *p, size_t n)
+{
+    size_t  i;
+    char    peer[CMT_P2P_ID_CAP];
+    uint8_t h[3];
+
+    for (i = 0; i < n; i++) {
+        cmt_ss_snapshot_t s;
+
+        snprintf(peer, sizeof(peer), "z%03zu", i);
+        h[0] = 0xFA; h[1] = (uint8_t)(i & 0xff); h[2] = (uint8_t)(i >> 8);
+        s = mk(9000 + i, 1, 1, h, 3);
+        (void)cmt_ss_pool_add(p, peer, &s, NULL);
+    }
+}
+
+/* Fresh peer IDs cannot replace a snapshot another peer also advertises,
+ * nor the snapshot being restored (review finding on cedda7aff). */
+static int t_eviction_safety(void)
+{
+    cmt_ss_pool_t     p;
+    static const uint8_t HX[] = { 0x58, 0x58 };
+    cmt_ss_snapshot_t x = mk(50, 1, 1, HX, 2);      /* ranks BELOW the singles */
+    cmt_ss_snapshot_t s;
+    static const uint8_t HS[] = { 0xB0, 0 };
+
+    /* (1) X is advertised by 'big' (the heaviest, 10 adverts) and by h2 */
+    CHECK(cmt_ss_pool_init(&p) == CMT_OK, "init"); OK();
+    CHECK(add(&p, "big", &x) && !add(&p, "h2", &x), "X from two peers"); OK();
+    fill_with_singles(&p, 9);
+    CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "full"); OK();
+    flood(&p, 400);
+    CHECK(cmt_ss_pool_count(&p) <= CMT_SS_POOL_MAX_SNAPSHOTS, "bounded"); OK();
+    CHECK(cmt_ss_pool_peer_count(&p, &x) == 2, "a snapshot with two advertisers survives 400 fresh peers"); OK();
+    cmt_ss_pool_free(&p);
+
+    /* (2) S is the snapshot in restore: sole advert of 'big', lowest rank */
+    s = mk(1, 1, 1, HS, 2);
+    CHECK(cmt_ss_pool_init(&p) == CMT_OK, "init"); OK();
+    CHECK(add(&p, "big", &s), "S"); OK();
+    fill_with_singles(&p, 9);
+    CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "full"); OK();
+    cmt_ss_pool_pin(&p, &s);
+    flood(&p, 400);
+    CHECK(cmt_ss_pool_peer_count(&p, &s) == 1, "the pinned snapshot survives the flood"); OK();
+    CHECK(cmt_ss_pool_count(&p) == CMT_SS_POOL_MAX_SNAPSHOTS, "still full"); OK();
+    cmt_ss_pool_free(&p);
+
+    /* the same without the pin loses S: the pin is what protects it */
+    CHECK(cmt_ss_pool_init(&p) == CMT_OK, "init"); OK();
+    CHECK(add(&p, "big", &s), "S"); OK();
+    fill_with_singles(&p, 9);
+    flood(&p, 400);
+    CHECK(cmt_ss_pool_peer_count(&p, &s) == 0, "unpinned, a lone lowest-ranked snapshot is replaced"); OK();
+    cmt_ss_pool_free(&p);
+    return 0;
+}
+
 typedef struct {
     const char *name;
     int (*fn)(void);
@@ -499,6 +588,7 @@ int main(void)
         { "Reject / RejectFormat (:172-227)",            t_reject },
         { "RejectPeer / RemovePeer (:229-300)",          t_peer_removal },
         { "resource bounds (SS2-D1)",                    t_bounds },
+        { "eviction never drops a shared / pinned snapshot", t_eviction_safety },
     };
     size_t i;
     size_t failed = 0u;

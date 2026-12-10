@@ -355,6 +355,7 @@ static void drop_snapshot(cmt_ss_syncer_t *s)
         cmt_ss_snapshot_release(&s->snap);
         s->have_snap = false;
     }
+    cmt_ss_pool_pin(&s->pool, NULL);
     s->phase = PH_PICK;
 }
 
@@ -593,6 +594,7 @@ static step_t verify_app(cmt_ss_syncer_t *s)
     s->result.snapshot = s->snap;                   /* moved: owned buffer travels */
     cmt_ss_snapshot_init(&s->snap);
     s->have_snap       = false;
+    cmt_ss_pool_pin(&s->pool, NULL);
     if (s->have_chunks) {
         if (cmt_ss_chunkq_close(&s->chunks) != CMT_OK) {
             QGP_LOG_ERROR(LOG_TAG, "Failed to clean up chunk queue");
@@ -759,6 +761,7 @@ static step_t run_phase(cmt_ss_syncer_t *s, int64_t now, int64_t *dl)
                 return STEP_AGAIN;
             }
             s->have_snap = true;
+            cmt_ss_pool_pin(&s->pool, &s->snap);       /* SS2-D1: never an eviction victim */
             s->retries   = 0;
         }
         if (!s->have_chunks) {                                       /* :183-189 */
