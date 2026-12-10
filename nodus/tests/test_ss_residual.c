@@ -69,7 +69,10 @@
  * ── ROWS CREATED BEFORE THE MUTATION (blocks 23 / 24 / 25, generation 8) ─
  *  tokens.timestamp: a signed TOKEN_CREATE (KM, the governed fee); the
  *  delegations pubkey columns: a signed DELEGATE of the minimum amount to
- *  validator V0 (2-leg envelope with a SYSFUND leg); v2_claims_spent
+ *  validator V0 by a SEPARATE key DL, not KM (a delegator's reward accrues
+ *  to its own fingerprint in the table the 28E settlement check reads; with
+ *  KM as delegator the credit read +217894 over the storage budget)
+ *  (2-leg envelope with a SYSFUND leg); v2_claims_spent
  *  target_asset_ref / output_id: a claim of leaf 0 of a distribution the
  *  genesis manifest commits (test_v2_claims.c dist_genesis shape; claim
  *  built as make_claim there); the v2_blocks columns: the block rows
@@ -210,7 +213,11 @@ typedef struct {
     char    hex[129];
 } key_t_;
 
-enum { V0, V1, V2, V3, V4, V5, V6, KM, N_KEYS };
+/* KM = the one storage node (its accrual is the settlement credit the
+ * 28E check measures); DL = the delegator of the DELEGATE block. They must
+ * differ: a delegator's reward x_d accrues to ITS fingerprint
+ * (nodus_witness_v2_econ.c:1323-1339), the same table as the storage credit */
+enum { V0, V1, V2, V3, V4, V5, V6, KM, DL, N_KEYS };
 #define N_VAL 7
 static key_t_ g_k[N_KEYS];
 static uint8_t g_vaddr[N_VAL][32];
@@ -279,6 +286,7 @@ static int keys_make(void) {
         if (qgp_sha3_512(pre, sizeof(pre), g_nul) != 0) return -1;
         memset(pre + 128, 0xA2, 32);
         if (qgp_sha3_512(pre, sizeof(pre), g_nul_tok) != 0) return -1;
+        memcpy(pre, g_k[DL].hex, 128);        /* the delegator's coin */
         memset(pre + 128, 0xA3, 32);
         if (qgp_sha3_512(pre, sizeof(pre), g_nul_del) != 0) return -1;
     }
@@ -384,7 +392,7 @@ static int cc_row(nodus_witness_t *w, unsigned param, uint64_t value,
     return rc == SQLITE_DONE ? 0 : -1;
 }
 
-static int seed_coin(nodus_witness_t *w, const uint8_t nul[64],
+static int seed_coin(nodus_witness_t *w, int owner, const uint8_t nul[64],
                      uint64_t amount) {
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(w->db,
@@ -395,7 +403,7 @@ static int seed_coin(nodus_witness_t *w, const uint8_t nul[64],
             -1, &st, NULL) != SQLITE_OK)
         return -1;
     sqlite3_bind_blob(st, 1, nul, 64, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st, 2, g_k[KM].hex, 128, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, g_k[owner].hex, 128, SQLITE_TRANSIENT);
     sqlite3_bind_int64(st, 3, (sqlite3_int64)amount);
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
@@ -527,9 +535,9 @@ static int fx_open(fixture_t *fx, const char *tag) {
         return -1;
     const uint64_t tok_coin = g_tokfee + 1000u;
     const uint64_t del_coin = (uint64_t)DNAC_MIN_DELEGATION + FEE;
-    if (seed_coin(w, g_nul, BOND + FEE) != 0 ||
-        seed_coin(w, g_nul_tok, tok_coin) != 0 ||
-        seed_coin(w, g_nul_del, del_coin) != 0)
+    if (seed_coin(w, KM, g_nul, BOND + FEE) != 0 ||
+        seed_coin(w, KM, g_nul_tok, tok_coin) != 0 ||
+        seed_coin(w, DL, g_nul_del, del_coin) != 0)
         return -1;
     {
         /* not a real genesis: a non-zero validator reward pool (the
@@ -723,7 +731,7 @@ static uint32_t fund_call(uint8_t *dst, const uint8_t nul[64]) {
  * spending the coin `nul`], really signed by KM on both legs. */
 static int sysfund_env(nodus_witness_t *w, uint64_t height, uint32_t op,
                        const uint8_t *call, uint32_t call_len,
-                       const uint8_t nul[64], uint8_t **out,
+                       const uint8_t nul[64], int signer, uint8_t **out,
                        size_t *out_len) {
     static uint8_t fund[66];
     static uint8_t auth[2][AUTH_LEN];
@@ -795,9 +803,9 @@ static int sysfund_env(nodus_witness_t *w, uint64_t height, uint32_t op,
         for (int L = 0; L < 2 && !bad; L++) {
             size_t sl = 0;
             auth[L][0] = 1;
-            memcpy(auth[L] + 1, g_k[KM].pk, PK_LEN);
+            memcpy(auth[L] + 1, g_k[signer].pk, PK_LEN);
             if (qgp_dsa87_sign(auth[L] + 1 + PK_LEN, &sl,
-                               pf->auth_digest[L], 64, g_k[KM].sk) != 0)
+                               pf->auth_digest[L], 64, g_k[signer].sk) != 0)
                 bad = 1;
         }
         if (bad) break;
@@ -837,10 +845,10 @@ static int reg_env(nodus_witness_t *w, uint64_t height, uint8_t **out,
     put64(call + off, BOND);                     off += 8;
     if (off != STREG_LEN) return -1;
     return sysfund_env(w, height, DNA_SYSRULE_STORAGE_REGISTER, call,
-                       STREG_LEN, g_nul, out, out_len);
+                       STREG_LEN, g_nul, KM, out, out_len);
 }
 
-/* KM's DELEGATE to validator V0 (generation-4 call, nodus_witness_rt_native
+/* DL's DELEGATE to validator V0 (generation-4 call, nodus_witness_rt_native
  * .c rtn_deleg_parse_v2: delegator_fp ‖ validator_id ‖ amount, 136 bytes;
  * the funding leg consumes the whole coin: amount = coin - fee). The HF-8
  * name gate is inactive (param 17 is not set on this chain).
@@ -865,10 +873,10 @@ static int deleg_env(nodus_witness_t *w, uint64_t height, uint8_t **out,
     }
     sqlite3_finalize(st);
     if (!have) return -1;
-    memcpy(call, g_k[KM].fp, 64);
+    memcpy(call, g_k[DL].fp, 64);     /* NOT KM: see the enum above */
     put64(call + 128, (uint64_t)DNAC_MIN_DELEGATION);
     return sysfund_env(w, height, DNA_SYSRULE_DELEGATE, call, sizeof(call),
-                       g_nul_del, out, out_len);
+                       g_nul_del, DL, out, out_len);
 }
 
 /* KM's one-leg CORE TOKEN_CREATE (the layout of test_hf9_trie_legs.c
@@ -1768,7 +1776,7 @@ int main(void) {
                    (unsigned long long)np);
     }
     for (size_t i = 0; i < N_MUT; i++)
-        if (unread[i] && !g_failed)
+        if (unread[i])        /* printed even when an event check failed */
             printf("T-RES %s: no divergence in any root, result code or "
                    "rebuilt root through block %llu (not proof that no "
                    "reader exists: see the events above)\n",
