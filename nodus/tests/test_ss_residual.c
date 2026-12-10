@@ -13,8 +13,9 @@
  *  the ladder of test_gov_phases.c) so that block 22 on is GENERATION 8
  *  (HF-11) - the generation a snapshot is taken at (plan §5.1.3 refuses
  *  below 7) - a validator reward pool (payday has rows), pool 1 of the
- *  treasury, and one spendable coin of the storage node KM.
- *  At block 22 the COPY is mutated in these residual columns (each by a
+ *  treasury, three spendable coins of the storage node KM and a claim
+ *  distribution in the genesis manifest.
+ *  After block 25 the COPY is mutated in these residual columns (each by a
  *  SQL UPDATE, its changed-row count asserted >= 1 and its stored value
  *  asserted DIFFERENT from the original's):
  *    utxo_set.block_height, utxo_set.created_at        (the coin KM spends)
@@ -65,22 +66,29 @@
  *  amount) changed on the original inside a rolled-back transaction MOVES
  *  the rebuilt leg-1 root, so the rebuilt-root comparison can see a change.
  *
- * ── WHAT IT DOES NOT PROVE (printed as MISSING COVERAGE; exit 77 = ctest
- *    SKIPPED, never a pass) ───────────────────────────────────────────────
- *  Residual columns this run does NOT mutate, because this fixture seeds no
- *  row in them:
- *    tokens.timestamp, v2_claims_spent.target_asset_ref / output_id,
- *    delegations.delegator_pubkey / validator_pubkey (no genesis delegation
- *    or distribution), the OPEN columns of v2_pool_notes /
- *    v2_pool_nullifiers (no pool), and the non-execution columns of v2_blocks
- *    (a class C table). Other fixtures can plant such rows (genesis
- *    delegations: test_v2_econ.c; token rows: test_hf9_trie_legs.c j_open);
- *    that has not been done here, so "the fixture cannot" is NOT claimed -
- *    it is work left open. AS WRITTEN THIS TEST CAN ONLY EXIT 1 OR 77, NEVER
- *    0: it cannot report the plan's T-RES complete.
- *  A value that is read by the node on an event this run does not produce
- *  (a token creation, a claim, a delegation payout, an unstake) is not
- *  covered either.
+ * ── ROWS CREATED BEFORE THE MUTATION (blocks 23 / 24 / 25, generation 8) ─
+ *  tokens.timestamp: a signed TOKEN_CREATE (KM, the governed fee); the
+ *  delegations pubkey columns: a signed DELEGATE of the minimum amount to
+ *  validator V0 (2-leg envelope with a SYSFUND leg); v2_claims_spent
+ *  target_asset_ref / output_id: a claim of leaf 0 of a distribution the
+ *  genesis manifest commits (test_v2_claims.c dist_genesis shape; claim
+ *  built as make_claim there); the v2_blocks columns: the block rows
+ *  themselves. block_id and global_root of v2_blocks are NOT mutated (an
+ *  engine reader selects them). Each row's existence is asserted.
+ *
+ * ── WHAT IT DOES NOT PROVE ──────────────────────────────────────────────
+ *  - v2_pool_notes / v2_pool_nullifiers OPEN columns: NOT COVERABLE. Both
+ *    tables are empty on every chain of this build: their only writer,
+ *    nodus_witness_v2_pool_apply (nodus_witness_v2_pools.c:481), and the
+ *    pool_create path other than the genesis state_init have no caller in
+ *    nodus/src. The test asserts the tables are empty at the end and prints
+ *    the statement; if a row ever appears the test FAILS (a path exists).
+ *  - A value that is read by the node on an event this run does not produce
+ *    (an unstake, a name registration, a delegation payout, a distribution
+ *    deadline, a slash) is not covered.
+ *  - Delegations: the mutation of the two pubkey columns is of whatever
+ *    value the DELEGATE wrote (generation-4 rows may hold empty blobs); the
+ *    class is asserted unchanged.
  *
  * ── FLAGS vs ENVIRONMENT ───────────────────────────────────────────────
  *  Compile flags: NODUS_EVM_ENABLED (generations 3-8 exist only there; the
@@ -143,6 +151,8 @@
 #include "dnac/ledger_ids.h"
 #include "dnac/ledger_roots_v2.h"
 #include "dnac/validator.h"
+#include "dnac/manifest_wire.h"
+#include "dnac/block_v2.h"
 #include "dnac/valbind_wire.h"
 #include "crypto/hash/qgp_sha3.h"
 #include "crypto/sign/qgp_dilithium.h"
@@ -175,7 +185,9 @@
 #define HA 13u
 #define A7 18u
 #define A8 21u
-#define H_MUT 22u    /* the first block of generation 8 is 21; mutate after 22 */
+/* the first block of generation 8 is 21; 22 idle; 23 TOKEN_CREATE; 24
+ * DELEGATE; 25 a claim; the mutation follows block 25 */
+#define H_MUT 25u
 
 static int g_failed;
 
@@ -203,8 +215,32 @@ enum { V0, V1, V2, V3, V4, V5, V6, KM, N_KEYS };
 static key_t_ g_k[N_KEYS];
 static uint8_t g_vaddr[N_VAL][32];
 static int32_t g_vflag[N_VAL];
-static uint8_t g_nul[64];
-static const uint8_t COIN_SEED = 0xA1;
+static uint8_t g_nul[64];         /* KM's coin: the STORAGE_REGISTER bond  */
+static uint8_t g_nul_tok[64];     /* KM's coin: the TOKEN_CREATE fee       */
+static uint8_t g_nul_del[64];     /* KM's coin: the DELEGATE amount        */
+static uint64_t g_tokfee;         /* the governed token-creation fee       */
+
+/* the claim distribution (test_v2_claims.c keys_init: 3 leaves, conv 3/2
+ * FLOOR: 10 -> 15, 5 -> 7, 7 -> 10; total claimable 32) */
+#define N_LEAVES 3
+#define TOTAL_CLAIMABLE 32u
+static uint8_t g_cpk[N_LEAVES][QGP_DSA87_PUBLICKEYBYTES];
+static uint8_t g_csk[N_LEAVES][QGP_DSA87_SECRETKEYBYTES];
+static dna_dist_leaf_t g_leaf[N_LEAVES];
+static uint8_t g_leaf_hash[N_LEAVES][64];
+static uint8_t g_snapshot_root[64];
+static const uint64_t g_src_amount[N_LEAVES] = { 10, 5, 7 };
+static const char *const g_src_id[N_LEAVES] =
+    { "src-alpha", "src-beta", "src-gamma" };
+static const uint8_t g_native_asset[64] = { 0 };
+
+/* built once on the first chain, shared byte for byte by every chain (an
+ * ML-DSA signature need not be reproducible between two builds) */
+static uint8_t g_chain32[32], g_mh[64];
+static dna_claim_t g_claim;
+static uint8_t *g_env_tok, *g_env_del;
+static size_t   g_len_tok, g_len_del;
+static int      g_shared_ready;
 
 static void put64(uint8_t *p, uint64_t v) {
     for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (56 - 8 * i));
@@ -239,9 +275,61 @@ static int keys_make(void) {
     {
         uint8_t pre[160];
         memcpy(pre, g_k[KM].hex, 128);
-        memset(pre + 128, COIN_SEED, 32);
+        memset(pre + 128, 0xA1, 32);
         if (qgp_sha3_512(pre, sizeof(pre), g_nul) != 0) return -1;
+        memset(pre + 128, 0xA2, 32);
+        if (qgp_sha3_512(pre, sizeof(pre), g_nul_tok) != 0) return -1;
+        memset(pre + 128, 0xA3, 32);
+        if (qgp_sha3_512(pre, sizeof(pre), g_nul_del) != 0) return -1;
     }
+    /* the claim leaves (keys differ from the committee's) */
+    for (int i = 0; i < N_LEAVES; i++) {
+        uint8_t seed[32];
+        memset(seed, 0x90 + i, sizeof(seed));
+        if (qgp_dsa87_keypair_derand(g_cpk[i], g_csk[i], seed) != 0)
+            return -1;
+        memset(&g_leaf[i], 0, sizeof(g_leaf[i]));
+        g_leaf[i].leaf_version = DNA_DIST_VERSION;
+        g_leaf[i].source_id_len = (uint16_t)strlen(g_src_id[i]);
+        memcpy(g_leaf[i].source_id, g_src_id[i], g_leaf[i].source_id_len);
+        g_leaf[i].source_amount = g_src_amount[i];
+        if (qgp_sha3_512(g_cpk[i], QGP_DSA87_PUBLICKEYBYTES,
+                         g_leaf[i].dest_binding) != 0)
+            return -1;
+        if (dna_dist_leaf_hash(&g_leaf[i], g_leaf_hash[i]) != 0) return -1;
+    }
+    if (dna_dist_snapshot_root(g_leaf, N_LEAVES, g_snapshot_root) != 0 ||
+        dna_dist_check_totals(g_leaf, N_LEAVES, 3, 2, DNA_DISTROUND_FLOOR,
+                              TOTAL_CLAIMABLE) != 0)
+        return -1;
+    return 0;
+}
+
+static int make_claim(dna_claim_t *c, int leaf, const uint8_t chain[32],
+                      const uint8_t manifest_hash[64]) {
+    memset(c, 0, sizeof(*c));
+    c->claim_version = DNA_CLAIM_VERSION;
+    memcpy(c->chain_id, chain, 32);
+    memcpy(c->manifest_hash, manifest_hash, 64);
+    c->leaf_index = (uint64_t)leaf;
+    c->source_id_len = g_leaf[leaf].source_id_len;
+    memcpy(c->source_id, g_leaf[leaf].source_id, c->source_id_len);
+    c->source_amount = g_leaf[leaf].source_amount;
+    memcpy(c->dest_binding, g_leaf[leaf].dest_binding, 64);
+    uint16_t ns = 0;
+    if (dna_dist_proof_build((const uint8_t (*)[64])g_leaf_hash, N_LEAVES,
+                             (uint64_t)leaf, c->siblings, &ns) != 0)
+        return -1;
+    c->n_siblings = ns;
+    c->auth_mode = DNA_CLAIMAUTH_DNA_NATIVE;
+    memcpy(c->pubkey, g_cpk[leaf], QGP_DSA87_PUBLICKEYBYTES);
+    uint8_t pre[DNA_CLAIM_PREIMAGE_MAX];
+    size_t pre_len = 0;
+    if (dna_claim_preimage(c, pre, &pre_len) != 0) return -1;
+    size_t siglen = 0;
+    if (qgp_dsa87_sign(c->signature, &siglen, pre, pre_len,
+                       g_csk[leaf]) != 0 || siglen != DNA_CLAIM_SIG_LEN)
+        return -1;
     return 0;
 }
 
@@ -296,7 +384,8 @@ static int cc_row(nodus_witness_t *w, unsigned param, uint64_t value,
     return rc == SQLITE_DONE ? 0 : -1;
 }
 
-static int seed_coin(nodus_witness_t *w) {
+static int seed_coin(nodus_witness_t *w, const uint8_t nul[64],
+                     uint64_t amount) {
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(w->db,
             "INSERT INTO utxo_set (nullifier, owner, amount, token_id, "
@@ -305,18 +394,27 @@ static int seed_coin(nodus_witness_t *w) {
             "(?1, ?2, ?3, zeroblob(64), zeroblob(64), 0, 0, 0, 0, 1)",
             -1, &st, NULL) != SQLITE_OK)
         return -1;
-    sqlite3_bind_blob(st, 1, g_nul, 64, SQLITE_TRANSIENT);
+    sqlite3_bind_blob(st, 1, nul, 64, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 2, g_k[KM].hex, 128, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(st, 3, (sqlite3_int64)(BOND + FEE));
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)amount);
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
     return rc == SQLITE_DONE ? 0 : -1;
 }
 
 static int block_ok(fixture_t *fx, uint64_t h);
+static void mk_block(nodus_v2_block_t *b, uint64_t h,
+                     const nodus_v2_envelope_t *envs, size_t n);
+static int q_u64(nodus_witness_t *w, const char *sql, uint64_t *out);
+static int token_env(nodus_witness_t *w, uint64_t h, uint64_t fee,
+                     uint64_t coin_amount, uint8_t **out, size_t *out_len);
+static int deleg_env(nodus_witness_t *w, uint64_t height, uint8_t **out,
+                     size_t *out_len);
 
 /* A seeded chain climbing generations 2 .. 8: seven real-key validators,
- * pool 1, KM's coin, a validator reward pool; blocks 1 .. H_MUT applied. */
+ * pool 1, KM's three coins, a validator reward pool, a claim distribution;
+ * blocks 1 .. H_MUT applied (a token creation, a delegation and a claim
+ * among them). */
 static int fx_open(fixture_t *fx, const char *tag) {
     if (fx_dir(fx, tag) != 0) return -1;
     nodus_witness_t *w = fx->w;
@@ -362,12 +460,22 @@ static int fx_open(fixture_t *fx, const char *tag) {
                  (unsigned long long)(p == 1 ? POOL1 : 0ULL));
         if (v2x_sql(w->db, sql) != 0) return -1;
     }
-    if (seed_coin(w) != 0) return -1;
+    if (nodus_chain_config_get_u64(w, (uint8_t)DNAC_CFG_TOKEN_CREATE_FEE_RAW,
+                                   1, 0, &g_tokfee) != 0 || g_tokfee == 0)
+        return -1;
+    const uint64_t tok_coin = g_tokfee + 1000u;
+    const uint64_t del_coin = (uint64_t)DNAC_MIN_DELEGATION + FEE;
+    if (seed_coin(w, g_nul, BOND + FEE) != 0 ||
+        seed_coin(w, g_nul_tok, tok_coin) != 0 ||
+        seed_coin(w, g_nul_del, del_coin) != 0)
+        return -1;
     {
         /* not a real genesis: a non-zero validator reward pool (the
          * test_v2_econ device, v2_genesis_fixture.h "HOW IT CAN LIE") so
-         * the validators' distribution accrues and the payday has rows */
-        const uint64_t supply = (BOND + FEE) + bonds + POOL1 + RPOOL;
+         * the validators' distribution accrues and the payday has rows;
+         * TOTAL_CLAIMABLE is the unclaimed distribution (v2_dist_state) */
+        const uint64_t supply = (BOND + FEE) + tok_coin + del_coin + bonds +
+                                POOL1 + RPOOL + TOTAL_CLAIMABLE;
         char sql[400];
         snprintf(sql, sizeof(sql),
                  "INSERT INTO supply_tracking (id, genesis_supply, "
@@ -378,8 +486,59 @@ static int fx_open(fixture_t *fx, const char *tag) {
                  (unsigned long long)RPOOL);
         if (v2x_sql(w->db, sql) != 0) return -1;
     }
+    /* the genesis manifest names a claim distribution (test_v2_claims.c
+     * dist_genesis / gman_dist): the real DomainManifest hashes first */
+    uint8_t mbytes[8192], chain32[32];
+    size_t mlen = 0;
+    {
+        uint8_t sys_h[64], core_h[64];
+        dna_domain_manifest_t sm, cm;
+        nodus_witness_supply_t sup;
+        dna_gman_t m;
+        if (v2x_seed_rows(w, 0) != 0 ||
+            nodus_witness_domreg_init_genesis(w) != 0 ||
+            nodus_witness_domreg_get(w, DNA_DOMAIN_SYSTEM, NULL, &sm, NULL)
+                != 0 || dna_domman_hash(&sm, sys_h) != 0 ||
+            nodus_witness_domreg_get(w, DNA_DOMAIN_CORE, NULL, &cm, NULL)
+                != 0 || dna_domman_hash(&cm, core_h) != 0)
+            return -1;
+        memset(&sup, 0, sizeof(sup));
+        if (nodus_witness_supply_get(w, &sup) != 0) return -1;
+        memset(&m, 0, sizeof(m));
+        m.manifest_version = DNA_GMAN_VERSION;
+        m.genesis_supply_raw = sup.genesis_supply;
+        m.domain_count = 2;
+        m.domains[0].domain_id = DNA_DOMAIN_SYSTEM;
+        memcpy(m.domains[0].manifest_hash, sys_h, 64);
+        m.domains[1].domain_id = DNA_DOMAIN_CORE;
+        memcpy(m.domains[1].manifest_hash, core_h, 64);
+        m.dist_present = 1;
+        m.dist_version = DNA_DIST_VERSION;
+        m.target_domain_id = DNA_DOMAIN_CORE;
+        m.target_asset_len = 64;
+        memcpy(m.target_asset_ref, g_native_asset, 64);
+        m.source_tag_len = (uint16_t)strlen("testnet-generic");
+        memcpy(m.source_tag, "testnet-generic", m.source_tag_len);
+        m.source_commit_len = 16;
+        memset(m.source_commit, 0x77, 16);
+        memcpy(m.snapshot_root, g_snapshot_root, 64);
+        m.leaf_count = N_LEAVES;
+        m.conv_numerator = 3;
+        m.conv_denominator = 2;
+        m.rounding_mode = DNA_DISTROUND_FLOOR;
+        m.excluded_amount = 4;
+        m.total_claimable = TOTAL_CLAIMABLE;
+        m.claim_start_height = 2;
+        m.claim_end_height = UINT64_MAX;
+        m.auth_mode = DNA_CLAIMAUTH_DNA_NATIVE;
+        m.fee_mode = DNA_CLAIMFEE_NONE;
+        m.post_deadline_mode = DNA_POSTDL_RETAIN;
+        if (dna_gman_encode(&m, mbytes, sizeof(mbytes), &mlen) != 0) return -1;
+        if (!g_shared_ready && dna_gman_hash(&m, g_mh) != 0) return -1;
+    }
     v2x_seed_not_real(V2X_SEED_NOT_REAL_UTXOS);
-    if (v2x_seed_genesis(w, fx->chain16, 0, NULL, 0, NULL) != 0) return -1;
+    if (v2x_seed_genesis(w, fx->chain16, 0, mbytes, mlen, chain32) != 0)
+        return -1;
     {
         uint32_t ver = 0;
         if (nodus_witness_db_migrate_v2s22(w) != 0 ||
@@ -387,12 +546,67 @@ static int fx_open(fixture_t *fx, const char *tag) {
             ver != NODUS_V2_SCHEMA_VERSION_S22)
             return -1;
     }
-    for (uint64_t h = 1; h <= H_MUT; h++)
+    for (uint64_t h = 1; h <= A8 + 1u; h++)
         if (block_ok(fx, h) != 0) {
             fprintf(stderr, "ladder block %llu failed (%s)\n",
                     (unsigned long long)h, tag);
             return -1;
         }
+
+    /* Rows created through the chain's own paths, at generation 8, BEFORE
+     * the mutation: a token (TOKEN_CREATE, tokens row), a delegation
+     * (DELEGATE, delegations row), a claim (v2_claims_spent row). The
+     * envelopes and the claim are built once, on the first chain, and
+     * applied byte for byte to every chain. */
+    if (!g_shared_ready) {
+        memcpy(g_chain32, chain32, 32);
+        if (token_env(w, A8 + 2u, g_tokfee, tok_coin, &g_env_tok,
+                      &g_len_tok) != 0 ||
+            deleg_env(w, A8 + 3u, &g_env_del, &g_len_del) != 0 ||
+            make_claim(&g_claim, 0, g_chain32, g_mh) != 0)
+            return -1;
+        g_shared_ready = 1;
+    } else if (memcmp(g_chain32, chain32, 32) != 0) {
+        fprintf(stderr, "the twin chains have different identities\n");
+        return -1;
+    }
+    {
+        nodus_v2_block_t b;
+        nodus_v2_envelope_t v;
+
+        v.env_bytes = g_env_tok;
+        v.env_len = g_len_tok;
+        mk_block(&b, A8 + 2u, &v, 1);
+        if (v2x_cmt_apply_ok(w, &b) != 0) {
+            fprintf(stderr, "the TOKEN_CREATE block failed (%s)\n", tag);
+            return -1;
+        }
+        v.env_bytes = g_env_del;
+        v.env_len = g_len_del;
+        mk_block(&b, A8 + 3u, &v, 1);
+        if (v2x_cmt_apply_ok(w, &b) != 0) {
+            fprintf(stderr, "the DELEGATE block failed (%s)\n", tag);
+            return -1;
+        }
+        mk_block(&b, A8 + 4u, NULL, 0);
+        b.claims = &g_claim;
+        b.n_claims = 1;
+        if (v2x_cmt_apply_ok(w, &b) != 0) {
+            fprintf(stderr, "the claim block failed (%s)\n", tag);
+            return -1;
+        }
+    }
+    {
+        uint64_t n = 0;
+        if (q_u64(w, "SELECT COUNT(*) FROM tokens", &n) != 0 || n != 1 ||
+            q_u64(w, "SELECT COUNT(*) FROM delegations", &n) != 0 || n != 1 ||
+            q_u64(w, "SELECT COUNT(*) FROM v2_claims_spent", &n) != 0 ||
+            n != 1) {
+            fprintf(stderr, "the token / delegation / claim row is missing "
+                    "after its block (%s)\n", tag);
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -448,46 +662,29 @@ static uint32_t fund_call(uint8_t *dst, const uint8_t nul[64]) {
     return 66;
 }
 
-static int reg_env(nodus_witness_t *w, uint64_t height, uint8_t **out,
-                   size_t *out_len) {
-    static const uint8_t zero64[64] = { 0 };
-    static uint8_t call[STREG_LEN];
+/* A 2-leg envelope [SYSTEM op `op` (call, call_len)] + [CORE SYSFUND
+ * spending the coin `nul`], really signed by KM on both legs. */
+static int sysfund_env(nodus_witness_t *w, uint64_t height, uint32_t op,
+                       const uint8_t *call, uint32_t call_len,
+                       const uint8_t nul[64], uint8_t **out,
+                       size_t *out_len) {
     static uint8_t fund[66];
     static uint8_t auth[2][AUTH_LEN];
     dna_domain_manifest_t sys, core;
     *out = NULL;
-    {
-        uint8_t chain32[DNA_CHAIN_ID_LEN], msg[DNA_VALBIND_MSG_LEN];
-        const uint64_t cexp = height + 10u;
-        size_t sl = 0, off = 0;
-        if (nodus_witness_v2_chain_id(w, chain32) != 0 ||
-            dna_valbind_consent_msg(msg, chain32,
-                                    DNA_VALBIND_OP_STORAGE_REGISTER, zero64,
-                                    g_k[KM].fp, g_k[KM].pk, cexp) != 0)
-            return -1;
-        memcpy(call, g_k[KM].fp, 64);                off += 64;
-        memcpy(call + off, g_k[KM].pk, PK_LEN);      off += PK_LEN;
-        if (dna_valbind_consent_sign(call + off, &sl, msg, g_k[KM].sk) != 0
-            || sl != (size_t)DNA_VALBIND_SIG_LEN)
-            return -1;
-        off += DNA_VALBIND_SIG_LEN;
-        put64(call + off, cexp);                     off += 8;
-        put64(call + off, BOND);                     off += 8;
-        if (off != STREG_LEN) return -1;
-    }
     if (nodus_witness_domreg_get(w, DNA_DOMAIN_SYSTEM, NULL, &sys, NULL)
         != 0 ||
         nodus_witness_domreg_get(w, DNA_DOMAIN_CORE, NULL, &core, NULL) != 0)
         return -1;
-    uint32_t fl = fund_call(fund, g_nul);
+    uint32_t fl = fund_call(fund, nul);
     dna_env_leg_in_t legs[2];
     memset(legs, 0, sizeof(legs));
     legs[0].hdr.domain_id = DNA_DOMAIN_SYSTEM;
-    legs[0].hdr.runtime_op = DNA_SYSRULE_STORAGE_REGISTER;
+    legs[0].hdr.runtime_op = op;
     legs[0].hdr.ruleset_version = sys.ruleset_version;
     legs[0].hdr.access_mode = DNA_ENV_ACCESS_INVOKE;
     legs[0].hdr.auth_kind = NODUS_RT_AUTHKIND_DSA87_MULTI_V1;
-    legs[0].hdr.call_len = STREG_LEN;
+    legs[0].hdr.call_len = call_len;
     legs[0].hdr.auth_len = AUTH_LEN;
     legs[0].hdr.res_max_effects = 8;
     legs[0].hdr.res_max_effect_bytes = 16384;
@@ -555,6 +752,120 @@ static int reg_env(nodus_witness_t *w, uint64_t height, uint8_t **out,
     *out = bytes;
     *out_len = len;
     return 0;
+}
+
+/* KM's STORAGE_REGISTER (HF-6 slice 6b-1, design rev 6 §11.3: owner_fp ‖
+ * node_pk ‖ consent_sig ‖ expiry ‖ bond); KM registers ITSELF, so the
+ * registry row's owner is KM's own fingerprint. */
+static int reg_env(nodus_witness_t *w, uint64_t height, uint8_t **out,
+                   size_t *out_len) {
+    static const uint8_t zero64[64] = { 0 };
+    static uint8_t call[STREG_LEN];
+    uint8_t chain32[DNA_CHAIN_ID_LEN], msg[DNA_VALBIND_MSG_LEN];
+    const uint64_t cexp = height + 10u;
+    size_t sl = 0, off = 0;
+    *out = NULL;
+    if (nodus_witness_v2_chain_id(w, chain32) != 0 ||
+        dna_valbind_consent_msg(msg, chain32,
+                                DNA_VALBIND_OP_STORAGE_REGISTER, zero64,
+                                g_k[KM].fp, g_k[KM].pk, cexp) != 0)
+        return -1;
+    memcpy(call, g_k[KM].fp, 64);                off += 64;
+    memcpy(call + off, g_k[KM].pk, PK_LEN);      off += PK_LEN;
+    if (dna_valbind_consent_sign(call + off, &sl, msg, g_k[KM].sk) != 0
+        || sl != (size_t)DNA_VALBIND_SIG_LEN)
+        return -1;
+    off += DNA_VALBIND_SIG_LEN;
+    put64(call + off, cexp);                     off += 8;
+    put64(call + off, BOND);                     off += 8;
+    if (off != STREG_LEN) return -1;
+    return sysfund_env(w, height, DNA_SYSRULE_STORAGE_REGISTER, call,
+                       STREG_LEN, g_nul, out, out_len);
+}
+
+/* KM's DELEGATE to validator V0 (generation-4 call, nodus_witness_rt_native
+ * .c rtn_deleg_parse_v2: delegator_fp ‖ validator_id ‖ amount, 136 bytes;
+ * the funding leg consumes the whole coin: amount = coin - fee). The HF-8
+ * name gate is inactive (param 17 is not set on this chain). */
+static int deleg_env(nodus_witness_t *w, uint64_t height, uint8_t **out,
+                     size_t *out_len) {
+    uint8_t call[64 + 64 + 8];
+    memcpy(call, g_k[KM].fp, 64);
+    memcpy(call + 64, g_k[V0].fp, 64);
+    put64(call + 128, (uint64_t)DNAC_MIN_DELEGATION);
+    return sysfund_env(w, height, DNA_SYSRULE_DELEGATE, call, sizeof(call),
+                       g_nul_del, out, out_len);
+}
+
+/* KM's one-leg CORE TOKEN_CREATE (the layout of test_hf9_trie_legs.c
+ * k_token_env / test_v2_native.c tc_call_build): one input (the token coin),
+ * output 0 = 777 units of the new token, output 1 = the native change; the
+ * governed fee `fee` is the envelope fee. Signed by KM over the
+ * engine-derived leg digest (nodus_v2_env_sign_one_key). */
+static int token_env(nodus_witness_t *w, uint64_t h, uint64_t fee,
+                     uint64_t coin_amount, uint8_t **out, size_t *out_len) {
+    static uint8_t call[64 + 1 + 8 + 1 + 4 + 1 + 2 + 64 +
+                        2 * NODUS_V2_SPEND_OUT_LEN];
+    uint8_t tok[64], seed[32], auth[AUTH_LEN];
+    size_t off = 0;
+    dna_domain_manifest_t core;
+    *out = NULL;
+    memset(tok, 0x7C, sizeof(tok));
+    memcpy(call, tok, 64);                      off = 64;
+    call[off++] = 8;
+    memcpy(call + off, "SSRToken", 8);          off += 8;
+    call[off++] = 2;
+    memcpy(call + off, "SR", 2);                off += 2;
+    call[off++] = 8;                            /* decimals               */
+    call[off++] = 1;                            /* one input              */
+    memcpy(call + off, g_nul_tok, 64);          off += 64;
+    call[off++] = 2;                            /* two outputs            */
+    memset(seed, 0x61, sizeof(seed));
+    nodus_v2_xfer_out_put(call + off, g_k[KM].hex, 777, tok, seed);
+    off += NODUS_V2_SPEND_OUT_LEN;
+    memset(seed, 0x62, sizeof(seed));
+    nodus_v2_xfer_out_put(call + off, g_k[KM].hex, coin_amount - fee, NULL,
+                          seed);
+    off += NODUS_V2_SPEND_OUT_LEN;
+
+    if (nodus_witness_domreg_get(w, DNA_DOMAIN_CORE, NULL, &core, NULL) != 0)
+        return -1;
+    memset(auth, 0, sizeof(auth));
+    dna_env_leg_in_t leg;
+    memset(&leg, 0, sizeof(leg));
+    leg.hdr.domain_id            = DNA_DOMAIN_CORE;
+    leg.hdr.runtime_op           = DNA_CORERULE_TOKEN_CREATE;
+    leg.hdr.ruleset_version      = core.ruleset_version;
+    leg.hdr.access_mode          = DNA_ENV_ACCESS_INVOKE;
+    leg.hdr.auth_kind            = NODUS_RT_AUTHKIND_DSA87_MULTI_V1;
+    leg.hdr.call_len             = (uint32_t)off;
+    leg.hdr.auth_len             = AUTH_LEN;
+    leg.hdr.res_max_effects      = 40;
+    leg.hdr.res_max_effect_bytes = 16384;
+    leg.call_data = call;
+    leg.auth_data = auth;
+    dna_env_in_t in;
+    memset(&in, 0, sizeof(in));
+    in.fee_amount = fee;
+    in.expiry_height = h + 5u;             /* inside the D2 window       */
+    in.res_max_total_units = 200000;       /* test_v2_native.c env_build_signed */
+    in.leg_count = 1;
+    in.legs = &leg;
+    dna_env_leg_ctx_t lctx;
+    memset(&lctx, 0, sizeof(lctx));
+    lctx.domain_id = DNA_DOMAIN_CORE;
+    lctx.ruleset_version = core.ruleset_version;
+    memcpy(lctx.ruleset_hash, core.ruleset_hash, 64);
+    uint8_t *auths[1] = { auth };
+    dna_env_preflight_t *pf = calloc(1, sizeof(*pf));
+    if (!pf) return -1;
+    nodus_v2_spend_err_t err;
+    memset(&err, 0, sizeof(err));
+    int rc = nodus_v2_env_sign_one_key(&in, auths, &lctx, w->v2_chain32,
+                                       h - 1u, g_k[KM].pk, g_k[KM].sk, out,
+                                       out_len, pf, &err);
+    free(pf);
+    return rc == NODUS_V2_SPEND_OK ? 0 : -1;
 }
 
 static uint32_t rep_call(uint8_t *dst, uint64_t h, uint32_t seat,
@@ -918,6 +1229,53 @@ static const mutation_t MUTATIONS[] = {
       "UPDATE validators SET unstake_destination_pubkey = @B2592@",
       "SELECT group_concat(hex(substr(unstake_destination_pubkey, 1, 2)) || "
       "length(unstake_destination_pubkey)) FROM validators" },
+    /* rows created by the chain's own paths before the mutation block */
+    { "tokens.timestamp",
+      "UPDATE tokens SET timestamp = timestamp + 1000003",
+      "SELECT group_concat(timestamp) FROM tokens" },
+    { "delegations.delegator_pubkey",
+      "UPDATE delegations SET delegator_pubkey = @B2592@",
+      "SELECT group_concat(hex(substr(delegator_pubkey, 1, 2)) || "
+      "length(delegator_pubkey)) FROM delegations" },
+    { "delegations.validator_pubkey",
+      "UPDATE delegations SET validator_pubkey = @B2592@",
+      "SELECT group_concat(hex(substr(validator_pubkey, 1, 2)) || "
+      "length(validator_pubkey)) FROM delegations" },
+    { "v2_claims_spent.target_asset_ref",
+      "UPDATE v2_claims_spent SET target_asset_ref = @B64@",
+      "SELECT group_concat(hex(substr(target_asset_ref, 1, 2)) || "
+      "length(target_asset_ref)) FROM v2_claims_spent" },
+    { "v2_claims_spent.output_id",
+      "UPDATE v2_claims_spent SET output_id = @B64@",
+      "SELECT group_concat(hex(substr(output_id, 1, 2))) FROM "
+      "v2_claims_spent" },
+    /* v2_blocks (class C): the columns no engine reader selects. block_id
+     * (read by the committee seed, the segment builder, the reporter and
+     * the phase-0 linkage) and global_root (read at nodus_witness_v2_apply
+     * .c:9290) are NOT mutated - they are read. prev_block_id and tx_count
+     * are read only by the RPC (nodus_witness_handlers.c:5515). */
+    { "v2_blocks.prev_block_id",
+      "UPDATE v2_blocks SET prev_block_id = @B64@",
+      "SELECT group_concat(hex(substr(prev_block_id, 1, 2))) FROM v2_blocks" },
+    { "v2_blocks.epoch",
+      "UPDATE v2_blocks SET epoch = epoch + 1000003",
+      "SELECT group_concat(epoch) FROM v2_blocks" },
+    { "v2_blocks.tx_root",
+      "UPDATE v2_blocks SET tx_root = @B64@",
+      "SELECT group_concat(hex(substr(tx_root, 1, 2))) FROM v2_blocks" },
+    { "v2_blocks.domain_updates_root",
+      "UPDATE v2_blocks SET domain_updates_root = @B64@",
+      "SELECT group_concat(hex(substr(domain_updates_root, 1, 2))) FROM "
+      "v2_blocks" },
+    { "v2_blocks.domains_root",
+      "UPDATE v2_blocks SET domains_root = @B64@",
+      "SELECT group_concat(hex(substr(domains_root, 1, 2))) FROM v2_blocks" },
+    { "v2_blocks.vset_hash",
+      "UPDATE v2_blocks SET vset_hash = @B64@",
+      "SELECT group_concat(hex(substr(vset_hash, 1, 2))) FROM v2_blocks" },
+    { "v2_blocks.tx_count",
+      "UPDATE v2_blocks SET tx_count = tx_count + 1000003",
+      "SELECT group_concat(tx_count) FROM v2_blocks" },
 };
 #define N_MUT (sizeof(MUTATIONS) / sizeof(MUTATIONS[0]))
 
@@ -1310,12 +1668,37 @@ int main(void) {
                  "incomplete", (unsigned long long)LAST_H);
     }
     if (a_done) (void)positive_control(&A);
+    if (a_done) {
+        /* v2_pool_notes / v2_pool_nullifiers: no chain path writes them in
+         * this build (see the header). The test PROVES the premise on the
+         * original after 28 E blocks: if a note or nullifier row ever
+         * appears, a path exists and this test must mutate its columns. */
+        uint64_t nn = 1, nu = 1, np = 0;
+        if (q_u64(A.w, "SELECT COUNT(*) FROM v2_pool_notes", &nn) != 0 ||
+            q_u64(A.w, "SELECT COUNT(*) FROM v2_pool_nullifiers", &nu) != 0 ||
+            q_u64(A.w, "SELECT COUNT(*) FROM v2_pools", &np) != 0)
+            fail("the pool tables are unreadable");
+        else if (nn != 0 || nu != 0)
+            fail("a pool note / nullifier row exists (%llu / %llu): a chain "
+                 "path creates them now - mutate their OPEN columns here",
+                 (unsigned long long)nn, (unsigned long long)nu);
+        else
+            printf("T-RES NOT COVERABLE: v2_pool_notes / v2_pool_nullifiers "
+                   "OPEN columns (global_height, tx_index, output_slot, "
+                   "input_slot): both tables are EMPTY after %llu blocks "
+                   "(v2_pools holds %llu genesis pool row(s)); "
+                   "nodus_witness_v2_pool_apply (nodus_witness_v2_pools.c:"
+                   "481), the only writer of both, has no caller in nodus/"
+                   "src (grep) - no chain path in this build creates a "
+                   "row\n", (unsigned long long)LAST_H,
+                   (unsigned long long)np);
+    }
     for (size_t i = 0; i < N_MUT; i++)
         if (unread[i] && !g_failed)
             printf("T-RES %s: no divergence in any root, result code or "
                    "rebuilt root through block %llu (not proof that no "
-                   "reader exists: see the events above and the list of "
-                   "unexercised columns below)\n", MUTATIONS[i].column,
+                   "reader exists: see the events above)\n",
+                   MUTATIONS[i].column,
                    (unsigned long long)LAST_H);
 
     fx_close(&A);
@@ -1328,11 +1711,9 @@ int main(void) {
         fprintf(stderr, "T-RES FAIL: %d problem(s) above\n", g_failed);
         return 1;
     }
-    printf("MISSING COVERAGE (no row to mutate in this fixture): "
-           "tokens.timestamp; v2_claims_spent.target_asset_ref, "
-           "v2_claims_spent.output_id; delegations.delegator_pubkey, "
-           "delegations.validator_pubkey; v2_pool_notes / v2_pool_nullifiers "
-           "OPEN columns; v2_blocks non-execution columns. Exit 77 = "
-           "SKIPPED, not a pass.\n");
-    return 77;
+    printf("T-RES PASS: %zu residual columns mutated on the copy, no "
+           "divergence; every required event observed; only the pool "
+           "note / nullifier columns are not coverable (printed above)\n",
+           N_MUT);
+    return 0;
 }
