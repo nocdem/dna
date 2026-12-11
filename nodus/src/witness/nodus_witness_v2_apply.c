@@ -9577,6 +9577,21 @@ int nodus_witness_v2_genesis_cmt_gen(nodus_witness_t *w,
          * here is a NODE-LOCAL FAULT and is reported as one, never
          * folded into the generic refusal below (the rule this file
          * states at :724-732). */
+        /* From the ROOTS generation the SYSTEM state root commits the
+         * balance copy ("NDS.SYS.v6" and later compose bcopy_root), so a
+         * chain BORN there must have copy(0) in place BEFORE the
+         * activation heads read the SYSTEM root — written after, the
+         * block-1 recomputation moved the root and the untouched-domain
+         * guard refused block 1. Generation 1 keeps its order (its
+         * composition has no such leg; written below, after every root). */
+        if (birth_generation >= NODUS_RT_GEN_ROOTS &&
+            nodus_witness_v2_balance_copy_write_gen(w, 0, birth_generation)
+                != 0) {
+            (void)exec_sql(w, "ROLLBACK");
+            free(heads);
+            return NODUS_V2_INTERNAL_FAULT;
+        }
+
         dom_ctx_t *doms = calloc(MAX_DOMS, sizeof(*doms));
         if (!doms) {
             (void)exec_sql(w, "ROLLBACK");
@@ -9708,8 +9723,9 @@ int nodus_witness_v2_genesis_cmt_gen(nodus_witness_t *w,
          * joiner reaches this same function (nodus_witness_v2_bundle.c)
          * over the bundle's validators/delegations, so it writes the
          * byte-identical rows the builder wrote. */
-        if (nodus_witness_v2_balance_copy_write_gen(w, 0, birth_generation)
-            != 0) {
+        if (birth_generation < NODUS_RT_GEN_ROOTS &&
+            nodus_witness_v2_balance_copy_write_gen(w, 0, birth_generation)
+                != 0) {
             (void)exec_sql(w, "ROLLBACK");
             free(heads);
             return NODUS_V2_INTERNAL_FAULT;

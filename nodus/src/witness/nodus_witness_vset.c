@@ -874,7 +874,15 @@ int nodus_witness_vset_preview_next(nodus_witness_t *w,
 
 int nodus_witness_vset_commit_genesis(nodus_witness_t *w,
                                       uint64_t block_height) {
-    if (!w || !w->db) return -1;
+    /* every chain this entry point ever seeded is born at generation 1 */
+    return nodus_witness_vset_commit_genesis_at(w, block_height,
+                                                NODUS_RT_GEN_1);
+}
+
+int nodus_witness_vset_commit_genesis_at(nodus_witness_t *w,
+                                         uint64_t block_height,
+                                         uint32_t key_gen) {
+    if (!w || !w->db || key_gen == 0) return -1;
     if (block_height != VSET_GENESIS_BLOCK_HEIGHT) return 0;
 
     /* Seed BOTH the epoch genesis lives in (e_start 0) and the first
@@ -917,10 +925,10 @@ int nodus_witness_vset_commit_genesis(nodus_witness_t *w,
      * binary starts at generation 1 (design rev 6 §8), so the genesis
      * snapshots are ruleset 1 (and the bootstrap path they take emits no
      * ids a ruleset-2 entry would need). */
-    if (vset_build_and_store(w, 0ULL, block_height, NODUS_RT_GEN_1) != 0)
+    if (vset_build_and_store(w, 0ULL, block_height, key_gen) != 0)
         return -1;
     if (vset_build_and_store(w, (uint64_t)DNAC_EPOCH_LENGTH,
-                               block_height, NODUS_RT_GEN_1) != 0) return -1;
+                               block_height, key_gen) != 0) return -1;
 
     QGP_LOG_INFO(LOG_TAG, "genesis: validator-set snapshots seeded for "
                  "epochs 0 and %d", (int)DNAC_EPOCH_LENGTH);

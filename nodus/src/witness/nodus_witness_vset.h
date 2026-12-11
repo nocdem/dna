@@ -340,14 +340,31 @@ int nodus_witness_vset_preview_next(nodus_witness_t *w,
  * No-op returning 0 when `block_height` is not the genesis height, so
  * the caller can call it unconditionally.
  *
- * HF-6 slice 5d: builds both at key generation NODUS_RT_GEN_1 (a chain
- * born on this binary starts at generation 1 — design rev 6 §8), so
- * snapshot(0) and snapshot(E) are always ruleset 1.
+ * HF-6 slice 5d: this entry builds both at key generation NODUS_RT_GEN_1
+ * (every chain it ever seeded was born at generation 1), so snapshot(0)
+ * and snapshot(E) are ruleset 1. A chain BORN at a later generation
+ * (mainnet genesis, plan D5) is seeded by nodus_witness_vset_commit_
+ * genesis_at below.
  *
  * @return 0 seeded or no-op, -1 error (block MUST fail).
  */
 int nodus_witness_vset_commit_genesis(nodus_witness_t *w,
                                       uint64_t block_height);
+
+/**
+ * The same seed at the key generation `key_gen` of a chain BORN there:
+ * from NODUS_RT_GEN_STORAGE (4) both snapshots are ruleset 2 and are built
+ * through the committee bootstrap arm that carries each member's
+ * validator_id / owner_fp (the validators and their v2_validator_roles
+ * rows must exist). `key_gen` NODUS_RT_GEN_1 is nodus_witness_vset_commit_
+ * genesis, byte for byte. The target size is read ONCE here
+ * (vset_target_for_epoch). No-op returning 0 when `block_height` is not
+ * the genesis height.
+ * @return 0 seeded or no-op, -1 error (block MUST fail).
+ */
+int nodus_witness_vset_commit_genesis_at(nodus_witness_t *w,
+                                         uint64_t block_height,
+                                         uint32_t key_gen);
 
 /* ════════════════════════════════════════════════════════════════════
  * HF-6 slice 5b — THE ONE voting-power derivation of a snapshot.

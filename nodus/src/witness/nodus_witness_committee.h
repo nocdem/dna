@@ -153,8 +153,13 @@ typedef struct {
  * state_seed[64]) (129 bytes, 0x02 = NODUS_TREE_TAG_VALIDATOR; design
  * rev 6 §7.8, the khan's decision 2026-10-12); below it
  * SHA3-512(0x02 ‖ pubkey[DNAC_PUBKEY_SIZE] ‖ state_seed[64]), byte for
- * byte as before. The bootstrap path (e_start < EPOCH_LENGTH + 1) does
- * not read `key_gen`.
+ * byte as before. The bootstrap path (e_start < EPOCH_LENGTH + 1) reads
+ * `key_gen` only to choose its row shape: below NODUS_RT_GEN_STORAGE it is
+ * nodus_committee_bootstrap_for_epoch (pubkey rows, ids zero — every chain
+ * born at generation 1); from it, a chain BORN there (mainnet genesis)
+ * takes the v2-row arm that carries each member's validator_id / owner_fp
+ * and the validator_id tiebreak. No existing chain reaches that arm:
+ * boundaries are at heights >= E, so their next epoch starts at >= 2E.
  *
  * @param w           Witness context (DB must be open)
  * @param e_start     Epoch start block height

@@ -1881,65 +1881,10 @@ static int gen_seed_validators_v7(nodus_witness_t *w2,
 }
 
 /* The two genesis validator-set snapshots of a chain born at `birth`
- * (epochs 0 and E, plan D5): ruleset 2, built by the one builder every
- * later boundary uses (nodus_witness_vset_build_for_epoch at the birth key
- * generation, the committee bootstrap arm of
- * nodus_committee_compute_for_epoch) and stored by the one writer
- * (nodus_witness_vset_insert), created_at_height 1 as the generation-1
- * seed (nodus_witness_vset_commit_genesis) writes it. The target size is
- * the rule vset_target_for_epoch / committee_target_for_epoch apply —
- * param 4 at the epoch start (the compiled default with no row), clamped
- * to [1, DNA_MAX_ACTIVE_VALIDATORS] and, on a Ledger V2 handle, to
- * NODUS_V2_ACTIVE_SET_MAX — restated here because nodus_witness_vset.h
- * exports no genesis entry that takes a key generation (reported to the
- * orchestrator; gen_seed_vset_target is the one copy). */
-static int gen_seed_vset_target(nodus_witness_t *w2, uint64_t e_start,
-                                int *target_out) {
-    uint64_t target = 0;
-    if (nodus_chain_config_get_u64(w2, (uint8_t)DNAC_CFG_TARGET_ACTIVE_COUNT,
-                                   e_start,
-                                   (uint64_t)DNAC_TARGET_ACTIVE_DEFAULT,
-                                   &target) < 0) {
-        QGP_LOG_ERROR(LOG_TAG, "epoch %llu: TARGET_ACTIVE_COUNT is "
-                      "unreadable — refusing to size a genesis snapshot "
-                      "from a guess", (unsigned long long)e_start);
-        return -1;
-    }
-    if (target < 1) target = 1;
-    if (target > (uint64_t)DNA_MAX_ACTIVE_VALIDATORS)
-        target = (uint64_t)DNA_MAX_ACTIVE_VALIDATORS;
-    if (w2->v2_successor && target > (uint64_t)NODUS_V2_ACTIVE_SET_MAX)
-        target = (uint64_t)NODUS_V2_ACTIVE_SET_MAX;
-    *target_out = (int)target;
-    return 0;
-}
-
+ * (epochs 0 and E, plan D5): ruleset 2 through the one genesis seed,
+ * nodus_witness_vset_commit_genesis_at (the target rule lives there once). */
 static int gen_seed_vset_v7(nodus_witness_t *w2, uint32_t birth) {
-    const uint64_t starts[2] = { 0ULL, (uint64_t)DNAC_EPOCH_LENGTH };
-    for (int k = 0; k < 2; k++) {
-        int target = 0;
-        uint8_t *blob = NULL;
-        size_t blob_len = 0;
-        uint8_t hash[DNA_VSET_HASH_LEN];
-        if (gen_seed_vset_target(w2, starts[k], &target) != 0) return -1;
-        if (nodus_witness_vset_build_for_epoch(w2, starts[k], target, birth,
-                                               NULL, &blob, &blob_len,
-                                               hash) != 0) {
-            QGP_LOG_ERROR(LOG_TAG, "genesis snapshot of epoch %llu failed "
-                          "to build", (unsigned long long)starts[k]);
-            return -1;
-        }
-        int rc = nodus_witness_vset_insert(w2, starts[k], blob, blob_len,
-                                           hash, 1ULL);
-        free(blob);
-        if (rc != 0) {
-            QGP_LOG_ERROR(LOG_TAG, "genesis snapshot of epoch %llu failed "
-                          "to store (rc=%d)", (unsigned long long)starts[k],
-                          rc);
-            return -1;
-        }
-    }
-    return 0;
+    return nodus_witness_vset_commit_genesis_at(w2, 1ULL, birth);
 }
 
 /* C-5 (plan §13, D5): the document's Comet rows against the snapshot the
