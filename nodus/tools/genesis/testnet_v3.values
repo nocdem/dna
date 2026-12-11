@@ -1,0 +1,66 @@
+# ═════════════════════════════════════════════════════════════════════
+# VALUES FILE — the amount and fee tables check_genesis_conf.sh compares a
+# genesis config against, written out for the TESTNET document
+# (config_version 5 and 6, testnet_v3.conf.template).
+#
+# `check_genesis_conf.sh <conf> --values <this file> ...` reads these
+# tables from the file instead of its built-in constants. WITHOUT --values
+# a version-5 or version-6 config is checked against the same numbers
+# built into the script, so this file and the built-in constants must say
+# the same thing for the testnet; tests/test_check_genesis_conf.sh checks
+# that. A version-7 (mainnet) config REQUIRES --values; write its own file
+# from the mainnet tokenomics, in this format. This file is a FORMAT
+# EXAMPLE for that, not mainnet numbers.
+#
+# Syntax: `key = value`, `#` comments, LF line endings, base-10 integers
+# of at most 18 digits, raw units (1 NODUS = 10^8 raw). EVERY key below is
+# required, none may repeat, no other key is accepted — a file that names
+# nothing, or less than all of it, is refused (it never switches a check
+# off).
+#
+# Governing records for these numbers:
+#   docs/plans/decisions/2026-09-22-nodus-tokenomics-v3-operator.md §1
+#   docs/plans/decisions/2026-09-28-treasury-pools-and-exact-self-stake.md
+#   docs/plans/decisions/2026-09-25-gas-price.md
+#   docs/plans/decisions/2026-09-28-token-create-fee-governance.md
+#   docs/plans/decisions/2026-09-29-general-multisig.md
+# ═════════════════════════════════════════════════════════════════════
+
+# decision §1 "Toplam arz 1.000.000.000 NODUS, sabit"
+total_supply_raw       = 100000000000000000
+# decision §1 "Konsensüs / validator ödülleri 200M"
+reward_pool_initial    = 20000000000000000
+# 2026-09-25-gas-price.md "121 good"; 2026-09-28-token-create-fee-
+# governance.md 1 000 NODUS
+gas_price_raw_per_unit = 121
+token_create_fee_raw   = 100000000000
+
+# decision §1 "Genesis'te 7 Foundation validatorı"; Rule P.1 self-stake
+# exactly 10M NODUS; commission at most 50 % ("üst sınır %50")
+validator_count        = 7
+self_stake_raw         = 1000000000000000
+max_commission_bps     = 5000
+
+# allocation_<n>: the source_id ordinal n (1..), contiguous. Treasury
+# decision §Karar 3: Founder 50M is the only allocation.
+allocation_1           = 5000000000000000
+
+# treasury_<n>: pool n, n = 1..9 EXACTLY. Pools 5-9 are genesis outputs
+# (general multisig), their treasury rows hold 0.
+treasury_1             = 10000000000000000
+treasury_2             = 10000000000000000
+treasury_3             = 5000000000000000
+treasury_4             = 5000000000000000
+treasury_5             = 0
+treasury_6             = 0
+treasury_7             = 0
+treasury_8             = 0
+treasury_9             = 0
+
+# genesis_output_<n>: the n-th [genesis_output] block, in document order
+# (n = 1.., contiguous; none is allowed). Pools 5, 6, 7, 8, 9.
+genesis_output_1       = 5000000000000000
+genesis_output_2       = 15000000000000000
+genesis_output_3       = 10000000000000000
+genesis_output_4       = 3000000000000000
+genesis_output_5       = 5000000000000000

@@ -1,0 +1,358 @@
+# ═════════════════════════════════════════════════════════════════════
+# NODUS CHAIN — VERSION-7 (a chain BORN at a rule-set generation)
+# GENESIS CONFIG — TEMPLATE
+# ═════════════════════════════════════════════════════════════════════
+#
+# This file is a TEMPLATE. It does not derive as it stands: every
+# `REPLACE_ME_<WHAT>` marker is a key, an identity, a ceremony value or a
+# tokenomics number the operator must supply, and `check_genesis_conf.sh`
+# refuses the file while any marker remains. Nothing below is a real key,
+# fingerprint or amount. In particular NO tokenomics amount is written
+# here: the operator expects the mainnet tokenomics to change
+# (docs/plans/decisions/2026-10-23-mainnet-scope-over-date.md, "Change
+# 2026-11-26"), so every amount, fee and governed value is a marker, and
+# the checker takes the amounts it compares against from a VALUES FILE
+# (`check_genesis_conf.sh <conf> --values <file> ...`), not from constants.
+#
+# How to fill it in, check it and derive it: README.md in this directory.
+#
+# THE FILE IS THE CHAIN'S IDENTITY. The version-7 chain id is a hash of
+# the genesis document this file becomes (its `app_hash` field is NOT part
+# of that hash — plan 2026-12-11-mainnet-genesis D1), so every node of the
+# fleet must derive from the SAME file, byte for byte. Fill it in ONCE,
+# check it ONCE, then copy that one file to every node — never re-type it
+# per node. After the derivation compare BOTH values every node prints:
+# the `chain-id` AND the `app-hash`. They must be identical on every node
+# before any node is started.
+#
+# Governing records:
+#   docs/plans/approved/2026-12-11-mainnet-genesis.md (D1 the version-7
+#   document, D9 this template and checker) and
+#   docs/plans/decisions/2026-12-11-mainnet-genesis-answers.md for the
+#   document; for the SHAPE of the economic blocks (Rule P.1 / P.2, the
+#   Foundation multisig address, the nine treasury pools, the genesis
+#   outputs) the same records testnet_v3.conf.template cites:
+#   docs/plans/decisions/2026-09-22-nodus-tokenomics-v3-operator.md,
+#   2026-09-28-treasury-pools-and-exact-self-stake.md and
+#   2026-09-29-general-multisig.md. Their TESTNET numbers are not carried
+#   over: which numbers the mainnet uses is the operator's, in the values
+#   file.
+#
+# Syntax: the parser is nodus/tools/nodus_v2_gen_config.c — `key = value`,
+# `#` comments, LF line endings, lowercase hex, base-10 integers with no
+# separators. Unknown, duplicate or missing keys are refused.
+#
+# DERIVATION: a version-7 document is read and checked by this tool, but
+# the chain it describes can only be derived by a build that implements
+# the late-born derivation (work package WP-2 of the plan). Until then
+# `nodus-server --derive-v2-genesis` refuses a version-7 file.
+# ═════════════════════════════════════════════════════════════════════
+
+# The cometbft genesis document of a chain born at a rule-set generation:
+# the version-6 document plus `birth_generation`, a per-validator `owner`
+# and the optional [param] blocks at the end of this file.
+config_version        = 7
+
+# The rule-set generation the chain is born at. REQUIRED, never defaulted
+# (one document derives one chain on every build). This build accepts 8
+# only; a build that does not know the generation refuses the file.
+birth_generation      = REPLACE_ME_BIRTH_GENERATION
+
+# UTC milliseconds since the Unix epoch at which the chain starts. The
+# derivation never reads a clock: the producer writes this value, and it
+# is hashed into the chain id — so it is chosen once, written once, and
+# the same file is copied to every node.
+genesis_time_ms       = REPLACE_ME_GENESIS_TIME_MS
+
+# PLACEHOLDER — the operator's choice. 0 and 1 both start the chain at
+# height 1, but the raw value is part of the hashed document, so they are
+# two DIFFERENT chain ids. 1 is what the Genesis Protocol harness writes
+# (nodus/tests/integration/stagef/stagef_up_v2.sh).
+initial_height        = 1
+
+# Σ allocations + Σ self_stake + reward_pool_initial + Σ treasury
+# balances + Σ genesis outputs == total_supply_raw (Rule P.2,
+# gen_plan_build, nodus_witness_v2_gen.c). Raw units: 1 NODUS = 10^8.
+# check_genesis_conf.sh compares it with the values file and the sum.
+total_supply_raw      = REPLACE_ME_TOTAL_SUPPLY_RAW
+
+# Build constants — each must equal the build's compiled value or the
+# derivation refuses (DNAC_EPOCH_LENGTH, DNAC_BLOCKS_PER_YEAR,
+# DNAC_DECIMAL_UNIT in nodus/src/witness/nodus_witness_emission.h and
+# dnac.h; the per-block mint is deleted, so inflation_start_block is 0).
+# They are not tokenomics choices and carry the production values.
+epoch_length          = 720
+blocks_per_year       = 6307200
+decimal_unit          = 100000000
+inflation_start_block = 0
+
+# The consensus reward reserve, raw units.
+reward_pool_initial   = REPLACE_ME_REWARD_POOL_INITIAL
+
+# Payout cadence in epochs (a key of the canonical genesis encoding).
+payout_interval_epochs = REPLACE_ME_PAYOUT_INTERVAL_EPOCHS
+
+# The genesis values of the two fee parameters governance can later
+# change (each becomes a height-0 chain_config row and is part of the
+# hashed document). Raw units; the builder refuses a value outside the
+# scalar rules' range. check_genesis_conf.sh requires them written out and
+# equal to the values file.
+gas_price_raw_per_unit = REPLACE_ME_GAS_PRICE_RAW_PER_UNIT
+token_create_fee_raw   = REPLACE_ME_TOKEN_CREATE_FEE_RAW
+
+# ─────────────────────────────────────────────────────────────────────
+# THE GENESIS VALIDATORS (the count is the values file's `validator_count`)
+#
+# Each block is one validator:
+#   pubkey                     the validator's ML-DSA-87 public key
+#                              (2592 bytes = 5184 lowercase hex);
+#   owner                      VERSION 7 ONLY, REQUIRED: the 64-byte
+#                              (128 lowercase hex) address that owns this
+#                              validator's genesis self-delegation. Never
+#                              all zero. check_genesis_conf.sh checks the
+#                              shape only; whose address it is is the
+#                              operator's decision;
+#   unstake_destination_pubkey 5184 '0' characters on every genesis seat
+#                              (`printf '0%.0s' $(seq 5184)`) — the
+#                              destination below is a multisig address no
+#                              single key opens (decision 2026-09-29-
+#                              general-multisig.md ONAY 2);
+#   unstake_destination_fp     the FOUNDATION MULTISIG ADDRESS (128
+#                              lowercase hex), the SAME on every block;
+#                              print it with `nodus-cli msig address --m
+#                              <M> --pubkey <each Foundation key's
+#                              nodus.pk>`; check_genesis_conf.sh
+#                              recomputes it from the same keys;
+#   self_stake                 EXACTLY the builder's Rule P.1 amount
+#                              (10^15 raw = 10 000 000 NODUS) — not a
+#                              choice; the checker compares it with the
+#                              values file's `self_stake_raw`;
+#   commission_bps             PLACEHOLDER 500 (5 %): the validator's own
+#                              choice, at most the values file's
+#                              `max_commission_bps`.
+# Copy a block to add a validator; delete one to remove it.
+# ─────────────────────────────────────────────────────────────────────
+
+[validator]
+pubkey                     = REPLACE_ME_VALIDATOR_1_PUBKEY
+owner                      = REPLACE_ME_VALIDATOR_1_OWNER
+unstake_destination_pubkey = REPLACE_ME_5184_ZEROS
+unstake_destination_fp     = REPLACE_ME_FOUNDATION_MULTISIG_ADDRESS
+self_stake                 = 1000000000000000
+commission_bps             = 500
+
+[validator]
+pubkey                     = REPLACE_ME_VALIDATOR_2_PUBKEY
+owner                      = REPLACE_ME_VALIDATOR_2_OWNER
+unstake_destination_pubkey = REPLACE_ME_5184_ZEROS
+unstake_destination_fp     = REPLACE_ME_FOUNDATION_MULTISIG_ADDRESS
+self_stake                 = 1000000000000000
+commission_bps             = 500
+
+[validator]
+pubkey                     = REPLACE_ME_VALIDATOR_3_PUBKEY
+owner                      = REPLACE_ME_VALIDATOR_3_OWNER
+unstake_destination_pubkey = REPLACE_ME_5184_ZEROS
+unstake_destination_fp     = REPLACE_ME_FOUNDATION_MULTISIG_ADDRESS
+self_stake                 = 1000000000000000
+commission_bps             = 500
+
+[validator]
+pubkey                     = REPLACE_ME_VALIDATOR_4_PUBKEY
+owner                      = REPLACE_ME_VALIDATOR_4_OWNER
+unstake_destination_pubkey = REPLACE_ME_5184_ZEROS
+unstake_destination_fp     = REPLACE_ME_FOUNDATION_MULTISIG_ADDRESS
+self_stake                 = 1000000000000000
+commission_bps             = 500
+
+[validator]
+pubkey                     = REPLACE_ME_VALIDATOR_5_PUBKEY
+owner                      = REPLACE_ME_VALIDATOR_5_OWNER
+unstake_destination_pubkey = REPLACE_ME_5184_ZEROS
+unstake_destination_fp     = REPLACE_ME_FOUNDATION_MULTISIG_ADDRESS
+self_stake                 = 1000000000000000
+commission_bps             = 500
+
+[validator]
+pubkey                     = REPLACE_ME_VALIDATOR_6_PUBKEY
+owner                      = REPLACE_ME_VALIDATOR_6_OWNER
+unstake_destination_pubkey = REPLACE_ME_5184_ZEROS
+unstake_destination_fp     = REPLACE_ME_FOUNDATION_MULTISIG_ADDRESS
+self_stake                 = 1000000000000000
+commission_bps             = 500
+
+[validator]
+pubkey                     = REPLACE_ME_VALIDATOR_7_PUBKEY
+owner                      = REPLACE_ME_VALIDATOR_7_OWNER
+unstake_destination_pubkey = REPLACE_ME_5184_ZEROS
+unstake_destination_fp     = REPLACE_ME_FOUNDATION_MULTISIG_ADDRESS
+self_stake                 = 1000000000000000
+commission_bps             = 500
+
+# ─────────────────────────────────────────────────────────────────────
+# THE ALLOCATIONS — claimable by a key
+#
+#   source_id     64 bytes = 128 hex characters; ordinal n, zero-padded
+#                 decimal (committed into the genesis document, not a
+#                 protocol rule). The n-th block is the values file's
+#                 `allocation_<n>`.
+#   dest_binding  SHA3-512(the claiming public key) as 128 lowercase hex —
+#                 the claim pipeline compares it byte for byte, so ONLY
+#                 that key can claim it.
+#   amount        raw units (× 10^8).
+# Copy the block for another allocation (source_id ordinal 0002, ...).
+# ─────────────────────────────────────────────────────────────────────
+# 1
+[allocation]
+source_id    = 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001
+dest_binding = REPLACE_ME_ALLOCATION_1_DEST_BINDING
+amount       = REPLACE_ME_ALLOCATION_1_AMOUNT
+
+# ─────────────────────────────────────────────────────────────────────
+# THE NINE TREASURY POOLS — keyless, locked rows
+#
+# EXACTLY nine [treasury] blocks, in pool order 1..9 — the parser refuses
+# a missing, extra or out-of-order block. `balance` is raw units (× 10^8),
+# the values file's `treasury_<pool_id>`; write 0 for a pool whose amount
+# is a genesis output below instead.
+# ─────────────────────────────────────────────────────────────────────
+[treasury]
+pool_id = 1
+balance = REPLACE_ME_TREASURY_1_BALANCE
+
+[treasury]
+pool_id = 2
+balance = REPLACE_ME_TREASURY_2_BALANCE
+
+[treasury]
+pool_id = 3
+balance = REPLACE_ME_TREASURY_3_BALANCE
+
+[treasury]
+pool_id = 4
+balance = REPLACE_ME_TREASURY_4_BALANCE
+
+[treasury]
+pool_id = 5
+balance = REPLACE_ME_TREASURY_5_BALANCE
+
+[treasury]
+pool_id = 6
+balance = REPLACE_ME_TREASURY_6_BALANCE
+
+[treasury]
+pool_id = 7
+balance = REPLACE_ME_TREASURY_7_BALANCE
+
+[treasury]
+pool_id = 8
+balance = REPLACE_ME_TREASURY_8_BALANCE
+
+[treasury]
+pool_id = 9
+balance = REPLACE_ME_TREASURY_9_BALANCE
+
+# ─────────────────────────────────────────────────────────────────────
+# THE GENESIS OUTPUTS — coins that exist from height 0
+#
+# Unchanged from version 6. Each block is ONE coin; its identity is
+# SHA3-512("NDS.GENOUT.v1" ‖ source_commit ‖ index), index = the block's
+# 0-based position in THIS FILE, so the ORDER is part of the chain. The
+# n-th block is the values file's `genesis_output_<n>`. `owner` is the
+# Foundation multisig address (the same value as every validator block's
+# unstake_destination_fp), `amount` raw units (× 10^8); the optional
+# `unlock_block = <height>` locks the coin until that block. Copy a block
+# to add an output, delete one to remove it; keep the values file in step.
+# ─────────────────────────────────────────────────────────────────────
+# index 0
+[genesis_output]
+owner  = REPLACE_ME_FOUNDATION_MULTISIG_ADDRESS
+amount = REPLACE_ME_GENESIS_OUTPUT_1_AMOUNT
+
+# index 1
+[genesis_output]
+owner  = REPLACE_ME_FOUNDATION_MULTISIG_ADDRESS
+amount = REPLACE_ME_GENESIS_OUTPUT_2_AMOUNT
+
+# index 2
+[genesis_output]
+owner  = REPLACE_ME_FOUNDATION_MULTISIG_ADDRESS
+amount = REPLACE_ME_GENESIS_OUTPUT_3_AMOUNT
+
+# index 3
+[genesis_output]
+owner  = REPLACE_ME_FOUNDATION_MULTISIG_ADDRESS
+amount = REPLACE_ME_GENESIS_OUTPUT_4_AMOUNT
+
+# index 4
+[genesis_output]
+owner  = REPLACE_ME_FOUNDATION_MULTISIG_ADDRESS
+amount = REPLACE_ME_GENESIS_OUTPUT_5_AMOUNT
+
+# ─────────────────────────────────────────────────────────────────────
+# THE GOVERNED PARAMETER VALUES — VERSION 7 ONLY, optional per block
+#
+# One [param] block states the genesis value of one governed chain-config
+# parameter; the value is part of the hashed document, so it is bound
+# into the chain id. The ten governed ids are:
+#
+#    4  committee target size          (DNAC_TARGET_ACTIVE_DEFAULT)
+#   10  name price, 3 characters       (DNAC_NAME_PRICE_3P_DEFAULT)
+#   11  name price, 4 characters       (DNAC_NAME_PRICE_4P_DEFAULT)
+#   12  name price, 5 characters       (DNAC_NAME_PRICE_5P_DEFAULT)
+#   13  name price, 6+ characters      (DNAC_NAME_PRICE_6P_DEFAULT)
+#   15  EVM block gas limit            (DNAC_EVM_BLOCK_GAS_LIMIT_DEFAULT)
+#   19  minimum validator stake        (DNAC_HF6_STAKE_MIN_DEFAULT)
+#   20  validator power cap, bps       (DNAC_HF6_POWER_CAP_BPS_DEFAULT)
+#   21  storage bond                   (DNAC_HF6_STORAGE_BOND_DEFAULT)
+#   25  storage copies                 (DNAC_STORAGE_COPIES_DEFAULT)
+#
+# DELETE a block to take the compiled default named in parentheses (the
+# config tool writes it into the document, so the value is still bound
+# into the chain id); keep a block to choose a value. Each id at most once.
+# The builder judges the value with the scalar rules of that parameter and
+# refuses an out-of-range one. The ids of the birth generation's SWITCHES
+# (7, 8, 9, 14, 17, 18, 22, 23, 24, 26, 27) are the build's and must not
+# appear: check_genesis_conf.sh and the parser both refuse them, as they
+# refuse 0, 5, 6 (the two fee parameters above), the retired 1, 2, 3, 16
+# and the economic band 200-202.
+# ─────────────────────────────────────────────────────────────────────
+[param]
+param_id = 4
+value    = REPLACE_ME_PARAM_4_TARGET_ACTIVE_COUNT
+
+[param]
+param_id = 10
+value    = REPLACE_ME_PARAM_10_NAME_PRICE_3P
+
+[param]
+param_id = 11
+value    = REPLACE_ME_PARAM_11_NAME_PRICE_4P
+
+[param]
+param_id = 12
+value    = REPLACE_ME_PARAM_12_NAME_PRICE_5P
+
+[param]
+param_id = 13
+value    = REPLACE_ME_PARAM_13_NAME_PRICE_6P
+
+[param]
+param_id = 15
+value    = REPLACE_ME_PARAM_15_EVM_BLOCK_GAS_LIMIT
+
+[param]
+param_id = 19
+value    = REPLACE_ME_PARAM_19_STAKE_MIN
+
+[param]
+param_id = 20
+value    = REPLACE_ME_PARAM_20_POWER_CAP_BPS
+
+[param]
+param_id = 21
+value    = REPLACE_ME_PARAM_21_STORAGE_BOND
+
+[param]
+param_id = 25
+value    = REPLACE_ME_PARAM_25_STORAGE_COPIES
