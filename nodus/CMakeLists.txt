@@ -312,6 +312,9 @@ set(NODUS_SOURCES
     # State sync SS-4 / SS-1: the ABCI snapshot application over the
     # syncer's host rows (plan §5.4 items 1-3, DV-16; serving rows §5.1.7).
     src/witness/nodus_witness_ss_app.c
+    # State sync SS-4: pool note tree rebuilt from the rows and the nullifier
+    # log replay (plan §3.2, §5.4 item 3 d / f).
+    src/witness/nodus_witness_ss_pools.c
 
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every

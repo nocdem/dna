@@ -63,7 +63,9 @@
 #include "test_ss_stream.c"
 
 #include "witness/nodus_witness_ss_app.h"
+#include "witness/nodus_witness_ss_pools.h"
 #include "witness/nodus_witness_ss_producer.h"
+#include "witness/nodus_witness_v2_pools.h"
 
 static int ap_bad;
 #define ACHECK(c, ...) do { if (!(c)) { ap_bad++; \
@@ -311,6 +313,75 @@ static void part1(void) {
                == SQLITE_OK, "plant a good row");
         ACHECK(nodus_ss_restore_storage_check(D.w, det, sizeof(det)) == NSR_OK,
                "a conforming row passes (%s)", det);
+        fx_close(&D);
+    }
+
+    /* ── POOLS: the note tree rebuilt from the rows, the nullifier log ─── */
+    {
+        fixture_t D;
+        char det[200] = { 0 };
+        ACHECK(fresh_schema(&D, "pls") == 0, "schema-only database");
+        ACHECK(nodus_ss_pools_verify(D.w, det, sizeof(det)) == 0,
+               "no pool: verified trivially (%s)", det);
+        dna_pool_config_t cfg = {
+            .domain_id = 1, .pool_id = 1, .config_version = 1,
+            .tree_depth = 24, .history_limit = 720,
+            .asset_ref_len = 64, .asset_ref = { 0 },
+        };
+        ACHECK(nodus_witness_v2_pool_create(D.w, &cfg, 0) == 0, "create pool");
+        nodus_v2_pool_out_t outs[3];
+        nodus_v2_pool_in_t ins[2];
+        memset(outs, 0, sizeof(outs));
+        memset(ins, 0, sizeof(ins));
+        for (int i = 0; i < 3; i++) {                  /* canonical lanes */
+            for (int l = 0; l < 4; l++) {
+                uint64_t v = (uint64_t)(i * 4 + l + 1);
+                for (int b = 7; b >= 0; b--) {
+                    outs[i].commitment[l * 8 + b] = (uint8_t)(v & 0xff);
+                    v >>= 8;
+                }
+            }
+            outs[i].tx_index = 0;
+            outs[i].output_slot = (uint16_t)i;
+        }
+        for (int i = 0; i < 2; i++) {
+            memset(ins[i].nullifier, 0x40 + i, 32);
+            ins[i].tx_index = 0;
+            ins[i].input_slot = (uint16_t)i;
+        }
+        nodus_v2_pool_mut_t m;
+        memset(&m, 0, sizeof(m));
+        m.domain_id = 1; m.pool_id = 1;
+        m.outs = outs; m.n_outs = 3;
+        m.ins = ins; m.n_ins = 2;
+        m.balance_add = 1000;
+        ACHECK(sqlite3_exec(D.w->db, "BEGIN IMMEDIATE", NULL, NULL, NULL)
+               == SQLITE_OK && nodus_witness_v2_pool_apply(D.w, &m, 5, NULL, NULL)
+               == 0 && sqlite3_exec(D.w->db, "COMMIT", NULL, NULL, NULL)
+               == SQLITE_OK, "apply a batch of 3 notes and 2 nullifiers");
+        ACHECK(nodus_ss_pools_verify(D.w, det, sizeof(det)) == 0,
+               "the honest pool verifies (%s)", det);
+        /* a note commitment changed to another canonical value */
+        ACHECK(sqlite3_exec(D.w->db, "UPDATE v2_pool_notes SET commitment = "
+               "x'0000000000000009000000000000000A000000000000000B"
+               "000000000000000C' WHERE position = 1", NULL, NULL, NULL)
+               == SQLITE_OK, "tamper a note");
+        int r = nodus_ss_pools_verify(D.w, det, sizeof(det));
+        ACHECK(r == 1 && strstr(det, "note tree"),
+               "a forged note: the rebuilt tree has another root (%d: %s)", r, det);
+        ACHECK(sqlite3_exec(D.w->db, "UPDATE v2_pool_notes SET commitment = "
+               "x'0000000000000005000000000000000600000000000000070000000000000008' "
+               "WHERE position = 1", NULL, NULL, NULL) == SQLITE_OK,
+               "restore the note");
+        ACHECK(nodus_ss_pools_verify(D.w, det, sizeof(det)) == 0,
+               "the restored note verifies again (%s)", det);
+        /* a nullifier byte changed: the replayed log leaves nul_root */
+        ACHECK(sqlite3_exec(D.w->db, "UPDATE v2_pool_nullifiers SET nullifier "
+               "= zeroblob(32) WHERE position = 0", NULL, NULL, NULL)
+               == SQLITE_OK, "tamper a nullifier");
+        r = nodus_ss_pools_verify(D.w, det, sizeof(det));
+        ACHECK(r == 1 && strstr(det, "nullifier"),
+               "a forged nullifier: the replayed log differs (%d: %s)", r, det);
         fx_close(&D);
     }
 

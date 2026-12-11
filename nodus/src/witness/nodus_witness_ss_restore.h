@@ -43,11 +43,15 @@
  * is discarded by the caller (nothing of R is ever adopted before this
  * returns NSR_OK).
  *
+ * POOLS (step d): the pool note tree is rebuilt from `v2_pool_notes` and
+ * compared with the stored root and frontier, the nullifier log is replayed
+ * against `nul_root` (nodus_witness_ss_pools.h); NSR_POOLS on a difference.
+ *
  * REFUSED (NSR_UNSUPPORTED), not rebuilt: a snapshot whose EVM flat tables
- * or pool note / nullifier tables are non-empty. Their stored roots
- * (step f for EVM / pools) have no recomputation here yet; accepting the
- * rows on the strength of the stored roots alone would let a peer forge
- * flat state under a correct root. Reported as NOT DONE of this package.
+ * (evm_accounts, evm_slots, evm_code, evm_tickets) are non-empty. Their
+ * stored roots have no recomputation here yet; accepting the rows on the
+ * strength of the stored roots alone would let a peer forge flat state
+ * under a correct root. Reported as NOT DONE of this package.
  *
  * Copyright (c) 2026 nocdem — SPDX-License-Identifier: Apache-2.0
  */
@@ -78,9 +82,11 @@ typedef enum {
     NSR_HEAD_ROOT,           /* a head's root != the recomputed domain root  */
     NSR_GLOBAL_ROOT,         /* composed GLOBAL root != the trusted AppHash  */
     NSR_GENERATION,          /* the generation in force is below 7 / unknown */
-    NSR_STORAGE_CLASS        /* a stored value breaks its catalog storage
+    NSR_STORAGE_CLASS,       /* a stored value breaks its catalog storage
                               * class, nullability or length bound (the
                               * typeof() re-check, plan §5.4.2)              */
+    NSR_POOLS                /* a pool's note tree or nullifier log does not
+                              * reproduce its stored roots                   */
 } nsr_err_t;
 
 const char *nsr_err_name(int e);

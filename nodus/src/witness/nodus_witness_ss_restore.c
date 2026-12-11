@@ -7,6 +7,7 @@
 
 #include "witness/nodus_witness_ss_restore.h"
 #include "witness/nodus_witness_ss_catalog.h"
+#include "witness/nodus_witness_ss_pools.h"
 #include "witness/nodus_witness_ss_storage_rebuild.h"
 #include "witness/nodus_witness_ss_tables.h"
 #include "witness/nodus_witness_roots_v2.h"
@@ -50,6 +51,7 @@ const char *nsr_err_name(int e) {
     case NSR_GLOBAL_ROOT: return "global_root";
     case NSR_GENERATION: return "generation";
     case NSR_STORAGE_CLASS: return "storage_class";
+    case NSR_POOLS: return "pools";
     default: return "?";
     }
 }
@@ -626,12 +628,12 @@ int nodus_ss_restore_finish(nodus_ss_restore_ctx_t *c,
     rep->step = 2;
     if ((r = step_attendance(R, c->S, rep)) != NSR_OK) goto fail;
 
-    /* EVM flat state and pool trees: no recomputation of their stored roots
-     * exists here (see the header) - refused, never trusted */
+    /* EVM flat state: no recomputation of its stored roots exists here (see
+     * the header) - refused, never trusted. The pool note / nullifier tables
+     * ARE verified (nodus_ss_pools_verify below). */
     {
         static const char *const refuse[] = {
-            "evm_accounts", "evm_slots", "evm_code", "evm_tickets",
-            "v2_pool_notes", "v2_pool_nullifiers"
+            "evm_accounts", "evm_slots", "evm_code", "evm_tickets"
         };
         for (size_t i = 0; i < sizeof(refuse) / sizeof(refuse[0]); i++) {
             int64_t nr = 0;
@@ -647,6 +649,10 @@ int nodus_ss_restore_finish(nodus_ss_restore_ctx_t *c,
     if ((r = step_keys(R)) != NSR_OK) goto fail;
     if ((r = step_dist(R->db)) != NSR_OK) goto fail;
     if (nodus_witness_db_ss_reseed_totals(R) != 0) { r = NSR_LOCAL; goto fail; }
+    {   /* pool note tree rebuilt from the rows, nullifier logs replayed */
+        int pr = nodus_ss_pools_verify(R, rep->detail, sizeof(rep->detail));
+        if (pr != 0) { r = pr > 0 ? NSR_POOLS : NSR_LOCAL; goto fail; }
+    }
     if (nodus_witness_ss_storage_rebuild(R, c->S) != 0) {
         set_detail(rep, "the storage-assignment rebuild refused S");
         r = NSR_STORAGE; goto fail;
