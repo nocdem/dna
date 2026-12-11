@@ -166,8 +166,10 @@ typedef struct {
     uint64_t max_rows_per_table;    /* per-table row bound, must be > 0      */
     uint32_t pending_len_cap;       /* applied to every NSS_LEN_PENDING
                                      * column; 0 = such a column is REFUSED.
-                                     * Production keeps 0 until SS-0 items
-                                     * (7)/(8) replace the placeholders.     */
+                                     * No catalog column is PENDING now, so
+                                     * production keeps 0 (the field stays
+                                     * for nodus/tools/ss0_measure.c, which
+                                     * sets it).                             */
     uint32_t max_evidence_len;      /* AD-7 body bound, must be > 0          */
 } nss_dec_limits_t;
 

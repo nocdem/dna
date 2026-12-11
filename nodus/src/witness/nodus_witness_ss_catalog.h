@@ -47,14 +47,15 @@
  *   EXACT    the reader or writer fixes the length (source cited in the
  *            .c file);
  *   MAX      a bound derived from the legitimate writer's own ceiling;
- *   PENDING  not yet fixed: the plan assigns the value to SS-0 items
- *            (7) / (8) (the largest legitimate length of every streamed
- *            column, measured on a live copy). The sentinel
- *            NSS_LEN_PENDING_SS0 is UINT32_MAX and is NEVER a usable
- *            limit: a decoder must refuse a column whose bound is still
- *            pending. The test pins the exact set of pending columns, so
- *            replacing a placeholder with the measured value fails the
- *            test until the expected list is updated.
+ *   PENDING  not yet fixed. NO catalog column is PENDING any more: every
+ *            bound is taken from the code that writes the column (see the
+ *            .c file), and test_ss_catalog pins the pending set as EMPTY.
+ *            The kind and its sentinel NSS_LEN_PENDING_SS0 (UINT32_MAX,
+ *            never a usable limit) stay in the type only because
+ *            nodus/tools/ss0_measure.c (outside the state sync whitelist
+ *            of the change that emptied the set) still sets the decoder's
+ *            `pending_len_cap`; a column that were ever PENDING again is
+ *            refused by the decoder unless the host sets that cap.
  * A sanity cap that is not a legitimate-writer bound (for example
  * DNA_V2_TOKEN_STR_MAX = 1024) is NOT promoted to a bound.
  *

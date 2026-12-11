@@ -21,8 +21,15 @@
  *     delegations           nodus_witness_delegation.h:200-217 (144-byte body)
  *     v2_attendance         nodus_witness_v2_epoch.c:1808-1847 (voter_id 32)
  *     v2_domain_heads       ledger_roots_v2.h:1002 (89-byte head)
- *   A length that no reader fixes and no writer bounds is NSS_LEN_PENDING
- *   (plan §5.0 items (7) / (8)); it is never invented.
+ *   A length that no reader fixes and no writer bounds would be
+ *   NSS_LEN_PENDING and is never invented. Every column now has a bound
+ *   taken from the code that WRITES it (the validator that rejects a longer
+ *   value when the row is written), cited at the column's table; an
+ *   observed maximum of SS-0 item 8 is not a bound, only a floor the bound
+ *   must clear (docs/plans/2026-12-11-statesync-ss0-results.md item 8).
+ *   Where a legacy writer might have stored a SHORTER value than today's
+ *   exact width, the bound is MAX, so no historical row is refused by
+ *   length alone.
  *
  * DETERMINISM. Constant data, no state.
  *
@@ -37,6 +44,8 @@
 #include "dnac/vset_wire.h"        /* DNA_VSET_MAX_ENC_LEN_V2              */
 #include "dnac/domain_wire.h"      /* DNA_DOMREG_REC_ENC_LEN,
                                     * DNA_DOMMAN_MAX_ENC_LEN               */
+#include "dnac/manifest_wire.h"    /* DNA_GMAN_MAX_DOMAINS, _ASSETREF_MAX,
+                                    * _SRCTAG_MAX, _SRCCOMMIT_MAX          */
 #include "dnac/pool_wire.h"        /* DNA_POOL_ASSETREF_MAX, _NOTE_LEN,
                                     * _ROOT_LEN, _TREE_DEPTH_V1            */
 
@@ -44,19 +53,14 @@
 
 /* ── column constructors ──────────────────────────────────────────────── */
 
-#define PEND NSS_LEN_PENDING_SS0
-
 #define LI(n)        { n, NSS_ROLE_LEAF,  NSS_ST_INTEGER, false, NSS_LEN_NONE,    0,    NULL }
 #define LBX(n, L)    { n, NSS_ROLE_LEAF,  NSS_ST_BLOB,    false, NSS_LEN_EXACT,   L,    NULL }
 #define LBM(n, L)    { n, NSS_ROLE_LEAF,  NSS_ST_BLOB,    false, NSS_LEN_MAX,     L,    NULL }
-#define LBP(n)       { n, NSS_ROLE_LEAF,  NSS_ST_BLOB,    false, NSS_LEN_PENDING, PEND, NULL }
 #define LBXN(n, L)   { n, NSS_ROLE_LEAF,  NSS_ST_BLOB,    true,  NSS_LEN_EXACT,   L,    NULL }
 #define LBMN(n, L)   { n, NSS_ROLE_LEAF,  NSS_ST_BLOB,    true,  NSS_LEN_MAX,     L,    NULL }
 #define LTM(n, L)    { n, NSS_ROLE_LEAF,  NSS_ST_TEXT,    false, NSS_LEN_MAX,     L,    NULL }
-#define LTP(n)       { n, NSS_ROLE_LEAF,  NSS_ST_TEXT,    false, NSS_LEN_PENDING, PEND, NULL }
 #define BBX(n, L, s) { n, NSS_ROLE_BOUND, NSS_ST_BLOB,    false, NSS_LEN_EXACT,   L,    s }
 #define BBM(n, L, s) { n, NSS_ROLE_BOUND, NSS_ST_BLOB,    false, NSS_LEN_MAX,     L,    s }
-#define BBP(n, s)    { n, NSS_ROLE_BOUND, NSS_ST_BLOB,    false, NSS_LEN_PENDING, PEND, s }
 #define CONST_COL(n, s) { n, NSS_ROLE_CONST,   NSS_ST_NONE, false, NSS_LEN_NONE, 0, s }
 #define DCOL(n, s)      { n, NSS_ROLE_DCOL,    NSS_ST_NONE, false, NSS_LEN_NONE, 0, s }
 #define DERIVED(n, s)   { n, NSS_ROLE_DERIVED, NSS_ST_NONE, false, NSS_LEN_NONE, 0, s }
@@ -90,13 +94,28 @@ static const nodus_ss_col_t C_utxo_set[] = {
               "per plan §3.2)"),
 };
 
+/* Token string bounds (nodus_witness_rt_native.c): the one writer of
+ * `tokens` is the strict INSERT at :5095, behind rtn_token_rec_ok (:4740-
+ * 4764) which rejects name length 0 or > RTN_TC_NAME_MAX (:466 = 32),
+ * symbol length 0 or > RTN_TC_SYM_MAX (:467 = 8) and any creator_fp that
+ * is not 128 lowercase hex characters (the INSERT binds 128 bytes from
+ * RTN_TOKEN_CFP_OFF, :5112-5114). The call parse rtn_tc_parse (:2138-2160)
+ * applies the same name / symbol limits. MAX, not EXACT, for the three: the
+ * file notes the legacy witness checked nothing (:459-463), so a row from
+ * before the gate is not refused by length alone. SS-0 item 8 observed
+ * 9 / 5 / 128, all inside. */
+#define NSS_TOKEN_NAME_MAX   32u
+#define NSS_TOKEN_SYMBOL_MAX 8u
+#define NSS_TOKEN_CFP_MAX    128u
+
 /* leg 2; leaf = LEG_SQL :205-207, rd_tokens :317-348 (timestamp not read,
- * D7). name / symbol / creator_fp: the leaf codec caps them at
- * DNA_V2_TOKEN_STR_MAX = 1024 (ledger_roots_v2.c:249-251), a sanity cap,
- * not a writer bound -> PENDING. */
+ * D7). The leaf codec's own cap DNA_V2_TOKEN_STR_MAX = 1024 (ledger_roots_
+ * v2.c:249-251) is a sanity cap, not a writer bound, and is NOT used. */
 static const nodus_ss_col_t C_tokens[] = {
-    LBX("token_id", 64), LTP("name"), LTP("symbol"), LI("decimals"),
-    LI("supply"), LTP("creator_fp"), LI("flags"), LI("block_height"),
+    LBX("token_id", 64), LTM("name", NSS_TOKEN_NAME_MAX),
+    LTM("symbol", NSS_TOKEN_SYMBOL_MAX), LI("decimals"),
+    LI("supply"), LTM("creator_fp", NSS_TOKEN_CFP_MAX), LI("flags"),
+    LI("block_height"),
     DCOL("timestamp", "K24 D-column; not read: rd_tokens (nodus_witness_"
          "v2_trie.c:314-316 \"timestamp is not read (D7)\") and "
          "rtn_core_token_fetch selects no timestamp (nodus_witness_rt_"
@@ -270,11 +289,25 @@ static const nodus_ss_col_t C_domain_registry[] = {
  * the only writer is the genesis commit (nodus_witness_v2_apply.c:9532),
  * so the locator columns are the genesis row's: seq 0, height 0 (K24
  * "the single genesis row", kurultay-24 :73-75). */
+/* The writer is nodus_witness_v2_manifest_commit (nodus_witness_v2_claims.c:
+ * 283 .. INSERT :377), which runs dna_gman_decode over the bytes first:
+ * strict canonical layout, trailing bytes rejected (manifest_wire.c:214-273),
+ * every field's own range checked (dna_gman_validate :96-143). The longest
+ * encoding is therefore GMAN_HEAD_LEN 14 + 64 domains x GMAN_DOMREF_LEN 68
+ * + the dist_present byte + GMAN_DIST_FIXED_LEN 138 + target_asset_ref 64 +
+ * source_tag 64 + source_commit 256 = 4 889 (the widths are private to
+ * manifest_wire.c:89-94; test_ss_catalog builds a maximal manifest and
+ * checks dna_gman_encoded_len against this number). SS-0 observed 431. */
+#define NSS_GMAN_MAX_LEN \
+    (14u + (uint32_t)DNA_GMAN_MAX_DOMAINS * 68u + 1u + 138u + \
+     (uint32_t)DNA_GMAN_ASSETREF_MAX + (uint32_t)DNA_GMAN_SRCTAG_MAX + \
+     (uint32_t)DNA_GMAN_SRCCOMMIT_MAX)
 static const nodus_ss_col_t C_v2_manifests[] = {
     DERIVED("manifest_seq", "genesis row: 0 (K24 d4; sole writer "
             "nodus_witness_v2_apply.c:9532)"),
     LBX("manifest_hash", 64),
-    BBP("manifest", "bound by manifest_hash = dna_gman_hash(manifest)"),
+    BBM("manifest", NSS_GMAN_MAX_LEN, "bound by manifest_hash = "
+        "dna_gman_hash(manifest)"),
     DERIVED("committed_height", "genesis row: 0 (K24 d4; sole writer "
             "nodus_witness_v2_apply.c:9532)"),
 };
@@ -316,9 +349,8 @@ static const nodus_ss_col_t C_validator_stats[] = {
 
 /* pools leaf = nodus_witness_pools_root_v2 over nodus_witness_v2_pool_load
  * (nodus_witness_v2_pools.c:1035-1085): every column of v2_pools is in the
- * loaded state; blob widths are not fixed by a reader read here -> PENDING
- * except where pool_wire.h fixes them (DNA_POOL_NOTE_LEN 32,
- * DNA_POOL_ROOT_LEN 64). */
+ * loaded state; the blob widths are pool_wire.h's (DNA_POOL_NOTE_LEN 32,
+ * DNA_POOL_ROOT_LEN 64, DNA_POOL_ASSETREF_MAX). */
 static const nodus_ss_col_t C_v2_pools[] = {
     LI("domain_id"), LI("pool_id"), LI("config_version"), LI("tree_depth"),
     LI("history_limit"), LBM("asset_ref", DNA_POOL_ASSETREF_MAX),
@@ -334,9 +366,13 @@ static const nodus_ss_col_t C_v2_pool_roots[] = {
 };
 /* "A via v2_pools.note_root / nul_root (rebuilt and compared)" (plan §3.2);
  * the root is a function of the commitments / nullifiers; the position
- * metadata is not in the pool leaf. */
+ * metadata is not in the pool leaf. The only writers bind the fixed widths:
+ * nodus_witness_v2_pools.c:548-560 binds `commitment` with
+ * DNA_POOL_NOTE_LEN (32) and :607-617 binds `nullifier` with
+ * DNA_POOL_NULLIFIER_LEN (32) (pool_wire.h:104-105). SS-0 saw no row. */
 static const nodus_ss_col_t C_v2_pool_notes[] = {
-    LI("domain_id"), LI("pool_id"), LI("position"), LBP("commitment"),
+    LI("domain_id"), LI("pool_id"), LI("position"),
+    LBX("commitment", DNA_POOL_NOTE_LEN),
     OPEN("global_height", "position metadata, not in the pool leaf; no "
          "reader proof in the plan"),
     OPEN("tx_index", "position metadata, not in the pool leaf; no reader "
@@ -345,7 +381,8 @@ static const nodus_ss_col_t C_v2_pool_notes[] = {
          "proof in the plan"),
 };
 static const nodus_ss_col_t C_v2_pool_nullifiers[] = {
-    LI("domain_id"), LI("pool_id"), LBP("nullifier"), LI("position"),
+    LI("domain_id"), LI("pool_id"), LBX("nullifier", DNA_POOL_NULLIFIER_LEN),
+    LI("position"),
     OPEN("global_height", "position metadata, not in the pool leaf; no "
          "reader proof in the plan"),
     OPEN("tx_index", "position metadata, not in the pool leaf; no reader "
@@ -384,26 +421,48 @@ static const nodus_ss_col_t C_v2_reward_accrual[] = {
 };
 
 /* EVM meta + flat tables: "A via evm_meta roots" (plan §3.2); the account /
- * ticket roots are rebuilt and compared. No reader of these tables was read
- * for this catalog: every column is conservatively LEAF, widths PENDING. */
+ * ticket roots are rebuilt and compared. Every column is conservatively
+ * LEAF. The widths are the WRITERS' (nodus_witness_rt_evm.c), none observed
+ * and none a DDL length:
+ *   evm_meta       meta_store :1834-1864 binds wei_live / wei_tickets /
+ *                  wei_lost as 32 bytes and both roots as 64; its reader
+ *                  :1815-1825 refuses any other width.
+ *   evm_accounts   acct_row_store :2038-2058 binds addr 32, balance 32,
+ *                  code_hash 32, code_digest 64, storage_root 64; the ACCT
+ *                  op's key is exactly 32 bytes (EVM_OPS :2369-2371, key
+ *                  min = max = 32, enforced for every effect before any
+ *                  mutate by nodus_witness_v2_adapter.c:263-270).
+ *   evm_slots      mut_slot :2603-2630: addr 32 and slot 32 are the two
+ *                  halves of the 64-byte SLOT key (EVM_OPS :2372-2373); the
+ *                  value is exactly 32 bytes (`vlen != 32` refuses, :2620).
+ *   evm_code       the CODE op: key 65 = digest 64 + one chunk byte, value
+ *                  1 .. NODUS_RT_EVM_CODE_CHUNK = 8 192 (EVM_OPS :2374, the
+ *                  op bounds enforced by nodus_witness_v2_adapter.c:263-270;
+ *                  the INSERT :2724-2735 binds the digest as 64 bytes).
+ *                  `bytes` is MAX: the last chunk of a code is shorter.
+ *                  SS-0 observed 5 942.
+ *   evm_tickets    mut_ticket :2648-2677: ticket_id is the 64-byte key
+ *                  (EVM_OPS :2375), dest_fp the 64 bytes at v + 8 of the
+ *                  72-byte value (NODUS_RT_EVM_TICKET_LEN). */
+#define NSS_EVM_CODE_CHUNK_MAX 8192u
 static const nodus_ss_col_t C_evm_meta[] = {
     CONST_COL("id", "constant 1 (single-row table)"),
-    LBP("wei_live"), LBP("wei_tickets"), LBP("wei_lost"),
-    LBP("account_trie_root"), LBP("tickets_root"),
+    LBX("wei_live", 32), LBX("wei_tickets", 32), LBX("wei_lost", 32),
+    LBX("account_trie_root", 64), LBX("tickets_root", 64),
 };
 static const nodus_ss_col_t C_evm_accounts[] = {
-    LBP("addr"), LI("nonce"), LBP("balance"), LBP("code_hash"),
-    LI("code_size"), LBP("code_digest"), LI("storage_count"),
-    LBP("storage_root"),
+    LBX("addr", 32), LI("nonce"), LBX("balance", 32), LBX("code_hash", 32),
+    LI("code_size"), LBX("code_digest", 64), LI("storage_count"),
+    LBX("storage_root", 64),
 };
 static const nodus_ss_col_t C_evm_slots[] = {
-    LBP("addr"), LBP("slot"), LBP("value"),
+    LBX("addr", 32), LBX("slot", 32), LBX("value", 32),
 };
 static const nodus_ss_col_t C_evm_code[] = {
-    LBP("digest"), LI("chunk"), LBP("bytes"),
+    LBX("digest", 64), LI("chunk"), LBM("bytes", NSS_EVM_CODE_CHUNK_MAX),
 };
 static const nodus_ss_col_t C_evm_tickets[] = {
-    LBP("ticket_id"), LI("amount_raw"), LBP("dest_fp"),
+    LBX("ticket_id", 64), LI("amount_raw"), LBX("dest_fp", 64),
 };
 
 /* DomainHead v2 (ledger_roots_v2.h:1002: id 4 + root 64 + height 8 +

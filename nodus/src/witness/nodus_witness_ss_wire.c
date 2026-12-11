@@ -91,7 +91,9 @@ int nodus_ss_wire_bind(nodus_witness_t *w) {
     ac.max_chunks = CMT_SS_DEFAULT_MAX_SNAPSHOT_CHUNKS;
     ac.max_chunk_bytes = NSS_CHUNK_SIZE_DEFAULT;
     ac.evidence_window_n = DNAC_HF10_MAX_AGE_BLOCKS;
-    /* pending_len_cap stays 0 in production until SS-0 items 7 / 8 */
+    /* No catalog column is PENDING (every bound is its writer's), so the
+     * decoder's host cap stays 0: a PENDING column, were one ever added
+     * without a bound, would be refused */
     ac.limits.max_stream_bytes = 1ULL << 36;
     ac.limits.max_rows_per_table = 1ULL << 26;
     ac.limits.pending_len_cap = 0;

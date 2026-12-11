@@ -22,8 +22,11 @@
  *     same) and for the set of STREAMED columns of every class A / A*
  *     table (EXP_STREAMED, written from the trie reader SELECTs
  *     nodus_witness_v2_trie.c:196-266 and the validator / delegation leaf
- *     bodies), and for the exact set of columns whose length bound is still
- *     the SS-0 placeholder (EXP_PENDING).
+ *     bodies), for an EMPTY set of columns whose length bound is still a
+ *     placeholder, and for the writer-derived bound of each former
+ *     placeholder column (WBOUNDS, never below the SS-0 item 8 maximum; the
+ *     manifest bound is checked against dna_gman_encoded_len of a maximal
+ *     manifest).
  *  3. Internal rules of the catalog (every table a reason; a streamed column
  *     a storage class, nullability and a length rule consistent with it; no
  *     class B; a class C / D table streams nothing; every CONST / DCOL /
@@ -270,22 +273,10 @@ static const streamed_t EXP_STREAMED[] = {
 };
 #define N_EXP_STREAMED (sizeof(EXP_STREAMED) / sizeof(EXP_STREAMED[0]))
 
-/* The streamed columns whose length bound is still the SS-0 placeholder
- * (plan §5.0 items (7) / (8)). Replacing a placeholder by a measured value
- * makes this test fail until this list is updated. */
-static const char *const EXP_PENDING[] = {
-    "tokens.name", "tokens.symbol", "tokens.creator_fp",
-    "v2_manifests.manifest",
-    "v2_pool_notes.commitment", "v2_pool_nullifiers.nullifier",
-    "evm_meta.wei_live", "evm_meta.wei_tickets", "evm_meta.wei_lost",
-    "evm_meta.account_trie_root", "evm_meta.tickets_root",
-    "evm_accounts.addr", "evm_accounts.balance", "evm_accounts.code_hash",
-    "evm_accounts.code_digest", "evm_accounts.storage_root",
-    "evm_slots.addr", "evm_slots.slot", "evm_slots.value",
-    "evm_code.digest", "evm_code.bytes",
-    "evm_tickets.ticket_id", "evm_tickets.dest_fp",
-};
-#define N_EXP_PENDING (sizeof(EXP_PENDING) / sizeof(EXP_PENDING[0]))
+/* The streamed columns whose length bound is still a placeholder: NONE.
+ * Every former placeholder (plan §5.0 items (7) / (8)) now carries the bound
+ * of the code that writes the column (check_write_side_bounds below pins
+ * each one); a column that ever becomes PENDING again fails this test. */
 
 static char cls_letter(nodus_ss_class_t c) {
     switch (c) {
@@ -666,24 +657,128 @@ static void check_against_plan(void) {
         if (!listed) err("%s: class A / A* table without a reader leaf-column list", t->name);
     }
 
-    /* the pending set */
-    int pending_seen = 0;
+    /* the pending set is EMPTY: every streamed BLOB / TEXT column has an
+     * exact or maximum length taken from its writer */
     for (size_t i = 0; i < nodus_ss_catalog_table_count(); i++) {
         const nodus_ss_table_t *t = nodus_ss_catalog_table_at(i);
         for (size_t c = 0; c < t->ncols; c++) {
             const nodus_ss_col_t *k = &t->cols[c];
-            if (k->len_kind != NSS_LEN_PENDING) continue;
-            pending_seen++;
-            char id[200];
-            snprintf(id, sizeof(id), "%s.%s", t->name, k->name);
-            int ok = 0;
-            for (size_t j = 0; j < N_EXP_PENDING; j++)
-                if (strcmp(EXP_PENDING[j], id) == 0) ok = 1;
-            if (!ok) err("%s: pending length not in the expected placeholder list", id);
+            if (k->len_kind == NSS_LEN_PENDING)
+                err("%s.%s: pending length (every bound must come from the "
+                    "column's writer)", t->name, k->name);
         }
     }
-    if (pending_seen != (int)N_EXP_PENDING)
-        err("%d pending columns in the catalog, %zu expected", pending_seen, N_EXP_PENDING);
+}
+
+typedef struct {
+    const char *table, *col;
+    nodus_ss_len_kind_t kind;
+    uint32_t len;
+    uint32_t observed;          /* SS-0 item 8 maximum, 0 = no row seen */
+} wbound_t;
+
+/* The bounds the former PENDING columns now carry, each from its writer
+ * (sources are cited in nodus_witness_ss_catalog.c). `observed` is SS-0
+ * item 8 (docs/plans/2026-12-11-statesync-ss0-results.md): an observed
+ * maximum is only a floor the bound must clear, never the bound itself. */
+static const wbound_t WBOUNDS[] = {
+    { "tokens", "name",            NSS_LEN_MAX,   32, 9 },
+    { "tokens", "symbol",          NSS_LEN_MAX,   8,  5 },
+    { "tokens", "creator_fp",      NSS_LEN_MAX,   128, 128 },
+    { "v2_manifests", "manifest",  NSS_LEN_MAX,   4889, 431 },
+    { "v2_pool_notes", "commitment",     NSS_LEN_EXACT, 32, 0 },
+    { "v2_pool_nullifiers", "nullifier", NSS_LEN_EXACT, 32, 0 },
+    { "evm_meta", "wei_live",      NSS_LEN_EXACT, 32, 32 },
+    { "evm_meta", "wei_tickets",   NSS_LEN_EXACT, 32, 32 },
+    { "evm_meta", "wei_lost",      NSS_LEN_EXACT, 32, 32 },
+    { "evm_meta", "account_trie_root", NSS_LEN_EXACT, 64, 64 },
+    { "evm_meta", "tickets_root",  NSS_LEN_EXACT, 64, 64 },
+    { "evm_accounts", "addr",      NSS_LEN_EXACT, 32, 32 },
+    { "evm_accounts", "balance",   NSS_LEN_EXACT, 32, 32 },
+    { "evm_accounts", "code_hash", NSS_LEN_EXACT, 32, 32 },
+    { "evm_accounts", "code_digest", NSS_LEN_EXACT, 64, 64 },
+    { "evm_accounts", "storage_root", NSS_LEN_EXACT, 64, 64 },
+    { "evm_slots", "addr",         NSS_LEN_EXACT, 32, 32 },
+    { "evm_slots", "slot",         NSS_LEN_EXACT, 32, 32 },
+    { "evm_slots", "value",        NSS_LEN_EXACT, 32, 32 },
+    { "evm_code", "digest",        NSS_LEN_EXACT, 64, 64 },
+    { "evm_code", "bytes",         NSS_LEN_MAX,   8192, 5942 },
+    { "evm_tickets", "ticket_id",  NSS_LEN_EXACT, 64, 0 },
+    { "evm_tickets", "dest_fp",    NSS_LEN_EXACT, 64, 0 },
+};
+
+static void check_write_side_bounds(void) {
+    for (size_t i = 0; i < sizeof(WBOUNDS) / sizeof(WBOUNDS[0]); i++) {
+        const wbound_t *b = &WBOUNDS[i];
+        const nodus_ss_table_t *t = nodus_ss_catalog_find(b->table);
+        const nodus_ss_col_t *k = NULL;
+        if (t)
+            for (size_t c = 0; c < t->ncols; c++)
+                if (strcmp(t->cols[c].name, b->col) == 0) k = &t->cols[c];
+        if (!k) { err("%s.%s: not in the catalog", b->table, b->col); continue; }
+        if (k->len_kind != b->kind || k->len != b->len)
+            err("%s.%s: catalog bound kind %d len %u, writer bound kind %d len %u",
+                b->table, b->col, (int)k->len_kind, (unsigned)k->len,
+                (int)b->kind, (unsigned)b->len);
+        if (k->len < b->observed)
+            err("%s.%s: bound %u is below the SS-0 observed maximum %u",
+                b->table, b->col, (unsigned)k->len, (unsigned)b->observed);
+    }
+
+    /* v2_manifests.manifest: the longest encoding dna_gman_decode accepts.
+     * A maximal manifest (64 domains, every variable run at its maximum)
+     * must encode to exactly the catalog's bound, and decode back. */
+    dna_gman_t *m = calloc(1, sizeof(*m));
+    uint8_t *buf = malloc(8192);
+    if (!m || !buf) { err("allocation"); free(m); free(buf); return; }
+    m->manifest_version = DNA_GMAN_VERSION;
+    m->genesis_supply_raw = 1;
+    m->domain_count = DNA_GMAN_MAX_DOMAINS;
+    for (uint16_t d = 0; d < DNA_GMAN_MAX_DOMAINS; d++) {
+        m->domains[d].domain_id = (uint32_t)d + DNA_DOMAIN_SYSTEM;
+        memset(m->domains[d].manifest_hash, (int)(d + 1), 64);
+    }
+    m->dist_present = 1;
+    m->dist_version = DNA_DIST_VERSION;
+    m->target_domain_id = DNA_DOMAIN_SYSTEM;
+    m->target_asset_len = DNA_GMAN_ASSETREF_MAX;
+    m->source_tag_len = DNA_GMAN_SRCTAG_MAX;
+    m->source_commit_len = DNA_GMAN_SRCCOMMIT_MAX;
+    m->leaf_count = 1;
+    m->conv_numerator = 1;
+    m->conv_denominator = 1;
+    m->rounding_mode = DNA_DISTROUND_FLOOR;
+    m->total_claimable = 1;
+    m->claim_start_height = 1;
+    m->claim_end_height = 2;
+    m->auth_mode = DNA_CLAIMAUTH_DNA_NATIVE;
+    m->fee_mode = DNA_CLAIMFEE_NONE;
+    m->post_deadline_mode = DNA_POSTDL_RETAIN;
+    size_t want = dna_gman_encoded_len(m), wrote = 0;
+    const nodus_ss_table_t *mt = nodus_ss_catalog_find("v2_manifests");
+    uint32_t cat = 0;
+    if (mt)
+        for (size_t c = 0; c < mt->ncols; c++)
+            if (strcmp(mt->cols[c].name, "manifest") == 0) cat = mt->cols[c].len;
+    if (want == 0)
+        err("the maximal manifest fixture is not valid (the test is wrong)");
+    else if (want != cat)
+        err("v2_manifests.manifest: catalog bound %u, longest valid encoding %zu",
+            (unsigned)cat, want);
+    if (want != 0 && (dna_gman_encode(m, buf, 8192, &wrote) != 0 || wrote != want))
+        err("the maximal manifest does not encode");
+    /* one byte more is refused by the strict decoder (trailing bytes) */
+    if (want != 0 && want < 8192) {
+        dna_gman_t *d = calloc(1, sizeof(*d));
+        buf[want] = 0;
+        if (d && dna_gman_decode(buf, want, d) != 0)
+            err("the maximal manifest does not decode");
+        if (d && dna_gman_decode(buf, want + 1, d) == 0)
+            err("a manifest with a trailing byte decoded (the bound would not be a bound)");
+        free(d);
+    }
+    free(m);
+    free(buf);
 }
 
 static void check_against_live(sqlite3 *db) {
@@ -747,6 +842,7 @@ int main(void) {
     /* the catalog by itself */
     check_catalog_internal();
     check_against_plan();
+    check_write_side_bounds();
     checker_negative_control();
     for (size_t i = 0; i < nodus_ss_catalog_table_count(); i++)
         classes[nodus_ss_catalog_table_at(i)->cls]++;

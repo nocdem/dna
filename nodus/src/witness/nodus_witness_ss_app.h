@@ -41,9 +41,10 @@
  *
  * INFO (verifyApp). After a successful restore: (S, the GLOBAL root COMPOSED
  * from the restored tables, app version 0); before it: height 0 and no hash,
- * so verifyApp fails. Production keeps `limits.pending_len_cap = 0` until the
- * SS-0 measurements replace the PENDING placeholders (plan §5.0 items 7, 8);
- * with 0 the decoder refuses a snapshot whose PENDING columns are non-empty.
+ * so verifyApp fails. No catalog column is PENDING any more (each bound is
+ * its writer's, nodus_witness_ss_catalog.c), so production keeps
+ * `limits.pending_len_cap = 0`: it is a refusal of a column that would ever
+ * be added without a bound, not a limit any current column meets.
  *
  * Copyright (c) 2026 nocdem — SPDX-License-Identifier: Apache-2.0
  */

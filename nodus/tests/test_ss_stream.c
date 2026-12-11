@@ -32,8 +32,8 @@
  *   T-NEG (decoder) each refusal is asserted by its REASON CODE: bad tag,
  *          column count, table order, unknown table, type byte, NULL where
  *          forbidden, length (exact bound and a declared 2^32-1 over a tiny
- *          payload), primary-key order, a PENDING column with no host cap,
- *          per-table row bound, whole-stream bound, a missing table, a
+ *          payload), primary-key order, (no PENDING column is left: a zero
+ *          host cap decodes), per-table row bound, whole-stream bound, a missing table, a
  *          half row at the end. The decoder's working memory is allocated in
  *          nss_dec_new, before any wire byte: the oversized-length case is
  *          refused from the 4 length bytes alone (the test feeds only the
@@ -55,8 +55,8 @@
  *  - The round trip compares the streamed columns only; whether the
  *    restored node's roots equal the chain's is test_ss_roundtrip.c.
  *  - Tables empty in this fixture (pool notes, EVM rows) are covered by
- *    the grammar tests only; their PENDING bounds are exercised with a host
- *    cap, never with a measured one (plan §5.0 items 7 / 8, SS-0).
+ *    the grammar tests only; their length bounds are the writers' (catalog),
+ *    pinned by test_ss_catalog.
  *  - The AD-7 / AD-9 rows are planted by SQL on the read chain after the
  *    twin comparison; they prove the codec, not the chain.
  *
@@ -690,8 +690,12 @@ int main(void) {
     {
         nss_dec_limits_t lp = LIM;
         lp.pending_len_cap = 0;
-        neg(s1.p, s1.n, "PENDING column, no host cap", NSS_DEC_LENGTH_PENDING,
-            NULL, ts, nts, &lp);
+        /* no catalog column is PENDING any more (every bound is its
+         * writer's): a zero host cap decodes the whole stream. The old
+         * negative (NSS_DEC_LENGTH_PENDING with no cap) has no column left
+         * to fire on; test_ss_catalog pins the empty pending set. */
+        neg(s1.p, s1.n, "no PENDING column, cap 0 decodes", 0, NULL, ts, nts,
+            &lp);
         nss_dec_limits_t ls = LIM;
         ls.max_stream_bytes = s1.n / 2;
         neg(s1.p, s1.n, "stream byte bound", NSS_DEC_STREAM_BOUND, NULL, ts,
