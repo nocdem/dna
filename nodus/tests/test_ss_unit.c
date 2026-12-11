@@ -436,7 +436,21 @@ int main(void) {
                        (long long)h);
                 memset(&cmb, 0, sizeof(cmb));
                 cmb.height = h;
+                /* the fixture's stored headers carry no LastBlockID and no
+                 * AppHash (genesis-state blocks, as hdr_s above patches):
+                 * a header of a real chain has both at 64 bytes, and
+                 * put_v2_block / emit_row require them. Patch a copy and
+                 * give the commit the id of the PATCHED header. */
+                static cmt_header_t hd;
+                hd = mb->header;
+                hd.last_block_id.hash_len = 64;
+                memset(hd.last_block_id.hash, 0x22, 64);
+                hd.app_hash_len = 64;
+                memset(hd.app_hash, 0x33, 64);
                 cmb.block_id = mb->block_id;
+                UCHECK(cmt_header_hash(&hd, cmb.block_id.hash) == CMT_OK,
+                       "hash of the patched header");
+                cmb.block_id.hash_len = 64;
                 cmb.signatures = &absent_sig;
                 cmb.signatures_cap = 1;
                 cmb.signatures_len = 1;
@@ -445,10 +459,10 @@ int main(void) {
                 nodus_ss_bf_row_t row;
                 memset(&row, 0, sizeof(row));
                 row.height = h;
-                row.header = &mb->header;
+                row.header = &hd;
                 row.commit = &cmb;
                 row.set = &state.validators;
-                memcpy(row.block_hash, mb->block_id.hash, 64);
+                memcpy(row.block_hash, cmb.block_id.hash, 64);
                 row.priorities_unbound = true;
                 uint8_t rid[64];
                 bool rf = true;
@@ -475,13 +489,13 @@ int main(void) {
                     }
                 }
                 if (q) sqlite3_finalize(q);
-                UCHECK(got && cmt_header_hash(&mb->header, hh) == CMT_OK &&
+                UCHECK(got && cmt_header_hash(&hd, hh) == CMT_OK &&
                        memcmp(grow, anchor, 64) == 0 &&
                        memcmp(gid, hh, 64) == 0,
                        "v2_blocks(h): global_root = the AppHash handed to "
                        "the store, block_id = the header hash");
-                UCHECK(bs.rows == 1 && mb->header.app_hash_len == 64 &&
-                       memcmp(bs.app_hash_after, mb->header.app_hash, 64) == 0,
+                UCHECK(bs.rows == 1 && hd.app_hash_len == 64 &&
+                       memcmp(bs.app_hash_after, hd.app_hash, 64) == 0,
                        "the next row's app hash is this header's AppHash");
                 nodus_ss_bf_store_t bs2;
                 UCHECK(nodus_ss_bf_store_open(&bs2, R.w, anchor) == 0, "reopen");
@@ -492,10 +506,11 @@ int main(void) {
                 free(mb);
             }
 
-            /* prune: unexpired evidence deletes nothing */
+            /* prune: unexpired evidence deletes nothing (the emitted row
+             * above lowered backfill_low to lo - 1) */
             UCHECK(nodus_cmt_ss_backfill_prune(&sr, &state) == CMT_OK &&
                    nodus_cmt_ss_backfill_low(&sr, &low) == CMT_OK &&
-                   low == lo, "prune with unexpired evidence keeps the rows");
+                   low == lo - 1, "prune with unexpired evidence keeps the rows");
             /* everything expired: rows go, backfill_low moves past them */
             cmt_state_storage_t *st3 = calloc(1, sizeof(*st3));
             cmt_state_t late;

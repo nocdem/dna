@@ -213,9 +213,14 @@ nodus_ss_evhost_t *nodus_ss_evhost_new(sqlite3 *db, uint64_t S,
             int lr = nodus_cmt_bs_load_block(&store, b, ss.buf, ss.buf_cap,
                                              &ss.dec, blk, &found);
             if (lr != CMT_OK) {
-                QGP_LOG_ERROR(LOG_TAG, "block %" PRId64 " could not be read "
-                              "(rc %d)", b, lr);
-                bad = 1;
+                /* An unreadable block resolves nothing; it is NOT an abort:
+                 * every committed hash still has to be explained by some
+                 * block or by the body cache, else evhost_body answers
+                 * "unavailable" for it and the snapshot is not produced
+                 * (fail closed per item, never a silent hole). */
+                QGP_LOG_WARN(LOG_TAG, "block %" PRId64 " could not be read "
+                             "(rc %d): its evidence, if any, is not "
+                             "resolved from it", b, lr);
             } else if (found && scan_block_evidence(h, blk, &remaining) != 0) {
                 bad = 1;
             }
