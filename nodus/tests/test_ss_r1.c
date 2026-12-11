@@ -1102,15 +1102,27 @@ static int t_detect_budget(void)
     walk_req = res.requests;
     rig_stop(&g);
 
-    /* four free-identity witnesses that hold only the conflicting block at
-     * 27: each conflict is unexaminable */
+    /* four free-identity witnesses that hold the whole real chain EXCEPT the
+     * last change pair (25, 26): each one serves the anchor and every
+     * earlier pair, so its examine walk spends one request per epoch (about
+     * seven) before the step to the target fails for want of the pair, and
+     * the conflict at 27 stays unexaminable. WHY THIS FAILS ON THE OLD
+     * BEHAVIOUR: there every examine sub-walk was given a fresh
+     * `max_requests` (walk_req + 8, about twenty) and its spending was not
+     * charged to the parent, so each of the four witnesses spent its seven
+     * or more requests in full: the four together far above the budget
+     * asserted below. (The earlier form of this test, witnesses holding
+     * only block 27, ended each sub-walk after about one request on either
+     * behaviour and could not tell them apart.) */
     memset(&g, 0, sizeof(g));
     g.m.n = 5;
     peer_init(&g.m.p[0], &g_forged);
     hold_all(&g.m.p[0]);
     for (i = 1; i <= 4; i++) {
         peer_init(&g.m.p[i], &g_real);
-        g.m.p[i].held[27] = true;
+        hold_all(&g.m.p[i]);
+        g.m.p[i].held[25] = false;
+        g.m.p[i].held[26] = false;
     }
     cfg = base_cfg();
     cfg.max_requests = walk_req + 8u;
@@ -1119,6 +1131,8 @@ static int t_detect_budget(void)
     T(nss_r1_detect(g.r, 27, NH, &res) == CMT_REJECT &&
       res.code == NSS_R1_UNRESOLVED, "unresolved");
     for (i = 1; i <= 4; i++) total += g.m.p[i].calls;
+    T(g.m.p[1].calls >= 4, "the first witness's examine walk really ran "
+      "several requests (the test would otherwise prove nothing)");
     T(total <= 8, "the witnesses' requests, examine walks included, stay "
       "inside the ONE remaining budget");
     ret = 0;
