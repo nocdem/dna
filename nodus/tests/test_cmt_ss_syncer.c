@@ -752,8 +752,15 @@ static int dv16_case(bool dv16)
     s = mk(0, 0);
     g_dv16 = false;
     CHECK(s != NULL, name);
-    CHECK(add_snap(s, "a", &x) && add_snap(s, "b", &x), name);
-    CHECK(add_snap(s, "b", &y) && add_snap(s, "c", &y), name);
+    /* AddSnapshot's bool says "this snapshot is NEW to the pool" (the
+     * reference's), so the second peer of a snapshot answers false: the
+     * peers are added, the new-ness is asserted on the first only */
+    CHECK(add_snap(s, "a", &x), name);
+    (void)add_snap(s, "b", &x);
+    CHECK(add_snap(s, "b", &y), name);
+    (void)add_snap(s, "c", &y);
+    CHECK(cmt_ss_pool_peer_count(cmt_ss_syncer_pool(s), &x) == 2 &&
+          cmt_ss_pool_peer_count(cmt_ss_syncer_pool(s), &y) == 2, name);
     /* one offer (X ranks first), its one chunk from a, one apply */
     {
         int64_t dl;
@@ -769,16 +776,22 @@ static int dv16_case(bool dv16)
         CHECK(cmt_ss_syncer_tick(s, &dl) == CMT_OK, name);
         CHECK(M.napplied == 1, name);
     }
-    if (dv16) {
-        CHECK(!add_snap(s, "a", &x), "a was rejected with X");
-        CHECK(!add_snap(s, "b", &y), "b was rejected from Y as well");
-        CHECK(cmt_ss_pool_peer_count(cmt_ss_syncer_pool(s), &y) <= 1, name);
-        if (cmt_ss_pool_peer_count(cmt_ss_syncer_pool(s), &y) == 1)
-            CHECK(cmt_ss_pool_peer_at(cmt_ss_syncer_pool(s), &y, 0, id) &&
-                  strcmp(id, "c") == 0, "only c still advertises Y");
-    } else {
+    (void)id;
+    /* probe the peer blacklist with FRESH snapshots (new to the pool, so
+     * AddSnapshot answers true unless the peer is blacklisted) */
+    {
+        cmt_ss_snapshot_t za = snap(7, 1, 1, HASH1, 1);
+        cmt_ss_snapshot_t zb = snap(8, 1, 1, HASH1, 1);
+        cmt_ss_snapshot_t zc = snap(9, 1, 1, HASH1, 1);
         CHECK(!add_snap(s, "a", &x), "X itself stays blacklisted");
-        CHECK(cmt_ss_pool_peer_count(cmt_ss_syncer_pool(s), &y) >= 1, name);
+        if (dv16) {
+            CHECK(!add_snap(s, "a", &za), "a advertised X: rejected");
+            CHECK(!add_snap(s, "b", &zb), "b advertised X: rejected");
+        } else {
+            CHECK(add_snap(s, "a", &za), "default: a is not rejected");
+            CHECK(add_snap(s, "b", &zb), "default: b is not rejected");
+        }
+        CHECK(add_snap(s, "c", &zc), "c never advertised X: not rejected");
     }
     OK();
     cmt_ss_syncer_cancel(s);
