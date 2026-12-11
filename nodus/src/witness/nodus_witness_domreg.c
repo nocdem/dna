@@ -374,6 +374,133 @@ int nodus_witness_domreg_init_genesis(nodus_witness_t *w) {
     return 0;
 }
 
+/* ── mainnet genesis (plan docs/plans/approved/2026-12-11-mainnet-genesis.md
+ *    D4): the registry of a chain BORN at generation N ──────────────────
+ *
+ * One ACTIVE record per domain, in the init_genesis record shape (every
+ * pending / proposal / scheduling field empty), idempotent-or-conflict. */
+static int genesis_store_active(nodus_witness_t *w,
+                                const dna_domain_manifest_t *m) {
+    dna_domreg_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.record_version = DNA_DOMREG_REC_VERSION;
+    rec.domain_id = m->domain_id;
+    rec.status = DNA_DOMST_ACTIVE;
+    if (dna_domman_hash(m, rec.current_manifest_hash) != 0) return -1;
+
+    dna_domreg_record_t old;
+    int rc = row_load(w, m->domain_id, &old, NULL, NULL, NULL);
+    if (rc == 0) {
+        uint8_t a[DNA_DOMREG_REC_ENC_LEN], b[DNA_DOMREG_REC_ENC_LEN];
+        if (dna_domreg_record_encode(&old, a) != 0 ||
+            dna_domreg_record_encode(&rec, b) != 0)
+            return -1;
+        if (memcmp(a, b, sizeof(a)) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "genesis registry CONFLICT for domain %u",
+                          m->domain_id);
+            return -2;
+        }
+        return 0;                               /* byte-identical no-op   */
+    }
+    if (rc != 1) return -1;
+    return row_store(w, &rec, m, NULL);
+}
+
+/* The runtime's genesis commitment: its ACTIVATION PAYLOAD root (the
+ * payload_root hook, else its state root) — exactly what head_activate
+ * compares with the registry's genesis_state_root. */
+static int genesis_commitment(const nodus_domain_runtime_t *rt,
+                              nodus_witness_t *w, uint8_t out[64]) {
+    if (rt->payload_root) return rt->payload_root(rt, (struct nodus_witness *)w,
+                                                  out);
+    if (!rt->state_root) return -1;
+    return rt->state_root(rt, (struct nodus_witness *)w, out);
+}
+
+int nodus_witness_domreg_init_genesis_gen(nodus_witness_t *w,
+                                          uint32_t birth_generation) {
+    if (!w || !w->db || birth_generation == 0) return -1;
+    /* generation 1 IS today's seed, untouched */
+    if (birth_generation == NODUS_RT_GEN_1)
+        return nodus_witness_domreg_init_genesis(w);
+    if (nodus_witness_runtime_selfcheck() != 0) return -1;
+
+    size_t n = 0;
+    const nodus_domain_runtime_t *table =
+        nodus_runtime_generation_table(birth_generation, &n);
+    if (!table || n != 2 || table[0].domain_id != DNA_DOMAIN_SYSTEM ||
+        table[1].domain_id != DNA_DOMAIN_CORE ||
+        table[0].generation != birth_generation ||
+        table[1].generation != birth_generation) {
+        QGP_LOG_ERROR(LOG_TAG, "no SYSTEM / CORE runtime slice for "
+                      "generation %u", (unsigned)birth_generation);
+        return -1;
+    }
+
+    /* The EVM record exists from the EVM generation on, and its runtime is
+     * the newest generation <= birth whose slice HAS an EVM entry
+     * (generations 4..8 have none: the registry keeps the generation-3
+     * tuple the HF-5 edge wrote). */
+    const nodus_domain_runtime_t *evm_rt = NULL;
+    dna_domain_manifest_t evm_man;
+    memset(&evm_man, 0, sizeof(evm_man));
+    if (birth_generation >= NODUS_RT_GEN_EVM) {
+#ifdef NODUS_EVM_ENABLED
+        for (uint32_t g = birth_generation; g >= NODUS_RT_GEN_EVM && !evm_rt;
+             g--)
+            evm_rt = nodus_runtime_for_generation(g, DNA_DOMAIN_EVM);
+        uint64_t d = 0;
+        if (!evm_rt ||
+            nodus_runtime_evm_activation_digest(&d, &evm_man) != 0 ||
+            d != (uint64_t)DNAC_CFG_EVM_ACTIVE_D ||
+            evm_man.runtime_kind != evm_rt->runtime_kind ||
+            evm_man.runtime_abi != evm_rt->runtime_abi ||
+            evm_man.ruleset_version != evm_rt->ruleset_version ||
+            memcmp(evm_man.ruleset_hash, evm_rt->ruleset_hash,
+                   DNA_DOM_HASH_LEN) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "%s", "the compiled EVM generation does "
+                          "not re-derive this build's EVM_ACTIVE literal "
+                          "(genesis registry)");
+            return -1;
+        }
+#else
+        QGP_LOG_ERROR(LOG_TAG, "generation %u needs the EVM domain; this "
+                      "build was made without NODUS_EVM_ENABLED",
+                      (unsigned)birth_generation);
+        return -1;
+#endif
+    }
+
+    /* Activation-time domain-state initialization FIRST (the init_genesis
+     * order): the commitments below and head_activate's comparison see
+     * the SAME initialized state. Idempotent-or-conflict, so a caller
+     * that ran them before (the late-born seeder does, ahead of the
+     * trie build) changes nothing. */
+    for (size_t i = 0; i < n; i++)
+        if (table[i].state_init &&
+            table[i].state_init(&table[i], (struct nodus_witness *)w, 0) != 0)
+            return -1;
+    if (evm_rt && evm_rt->state_init &&
+        evm_rt->state_init(evm_rt, (struct nodus_witness *)w, 0) != 0)
+        return -1;
+
+    for (size_t i = 0; i < n; i++) {
+        uint8_t root[64];
+        dna_domain_manifest_t m;
+        if (genesis_commitment(&table[i], w, root) != 0) return -1;
+        nodus_runtime_manifest_init(&table[i], root, &m);
+        int rc = genesis_store_active(w, &m);
+        if (rc != 0) return rc;
+    }
+    /* the EVM manifest is the one the E7 literal hashed — its genesis root
+     * is the empty EVM root, by construction of the activation digest */
+    if (evm_rt) {
+        int rc = genesis_store_active(w, &evm_man);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
 /* ── HF-4 — the rule-set generation switch (contract:
  * nodus_witness_domreg.h; design docs/plans/2026-10-02-onchain-names-
  * design.md rev 4 §1.3-§1.4). The procedure is versioned by

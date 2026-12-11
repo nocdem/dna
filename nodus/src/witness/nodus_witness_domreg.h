@@ -129,6 +129,38 @@ int nodus_witness_domreg_root(nodus_witness_t *w, uint8_t out[64]);
 int nodus_witness_domreg_init_genesis(nodus_witness_t *w);
 
 /**
+ * Mainnet genesis (plan docs/plans/approved/2026-12-11-mainnet-genesis.md
+ * D4): seed the registry of a chain BORN at `birth_generation`.
+ *
+ *   - birth_generation 1 is nodus_witness_domreg_init_genesis, untouched;
+ *   - otherwise SYSTEM and DNA_CORE are the entries of that generation's
+ *     slice of the compiled table, and from the EVM generation (3) on the
+ *     EVM domain too, from the newest generation <= birth whose slice has
+ *     an EVM entry (generations 4..8 have none) through
+ *     nodus_runtime_evm_activation_digest — the manifest the HF-5 edge
+ *     registers, its genesis root the empty EVM root. Needs
+ *     NODUS_EVM_ENABLED (else -1);
+ *   - every record is the init_genesis record shape (ACTIVE, every
+ *     pending / proposal / scheduling field empty);
+ *   - each manifest's genesis_state_root is its runtime's own activation
+ *     payload root (the payload_root hook, else the state root): SYSTEM
+ *     "NDS.SYSPAYL.v3" over the rows as they stand, CORE the generation's
+ *     CORE state root ("NDS.CORE.v4" from generation 6), EVM the empty EVM
+ *     root — what head_activate compares (operator answer to Q-4,
+ *     2026-12-12: "Evet, aynı formülleri kullanabilirsin.");
+ *   - the runtime self-check first, then each runtime's state_init
+ *     (idempotent-or-conflict, so a caller that ran them earlier — the
+ *     late-born seeder runs them ahead of the trie build — changes
+ *     nothing), then the records. Idempotent-or-conflict like
+ *     init_genesis: a byte-identical existing record is a no-op, a
+ *     differing one is -2.
+ * Inside the caller's transaction (or autocommit, as init_genesis).
+ * @return 0 / -2 conflict / -1.
+ */
+int nodus_witness_domreg_init_genesis_gen(nodus_witness_t *w,
+                                          uint32_t birth_generation);
+
+/**
  * Register a NEW domain (status REGISTERED, no proposal). The manifest
  * must validate; its domain_id must not exist yet; its transaction-type
  * ownership must not intersect ANY existing domain's ownership

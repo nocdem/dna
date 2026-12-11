@@ -266,14 +266,16 @@ int nodus_witness_v2_trie_dirty_clear(nodus_witness_t *w);
 
 /** Write v2_trie_state.capture (0 or 1). Only the activation edge
  *  (nodus_witness_v2_apply.c phase_6b_gen6_edge, HF-9 WP3) and a
- *  generation >= 6 genesis (DF-4, not built) may call it (plan §5.1).
+ *  generation >= 6 genesis (nodus_witness_v2_trie_build_for_generation
+ *  below) may call it (plan §5.1).
  *  Refused (-1) outside a transaction, for any value but 0 / 1 and when
  *  the row is missing. @return 0 / -1. */
 int nodus_witness_v2_trie_set_capture(nodus_witness_t *w, int capture);
 
 /** Write v2_trie_state_g7.capture, the SECOND capture gate (HF-10 plan
  *  §4.3, P-13). Only the HF-10 edge (nodus_witness_v2_trie_g7_edge) and a
- *  generation >= 7 genesis (deferred, plan §4.3) may call it. Refused (-1)
+ *  generation >= 7 genesis (nodus_witness_v2_trie_build_for_generation
+ *  below) may call it. Refused (-1)
  *  outside a transaction, for any value but 0 / 1 and when the row is
  *  missing. @return 0 / -1. */
 int nodus_witness_v2_trie_set_capture_g7(nodus_witness_t *w, int capture);
@@ -306,7 +308,7 @@ int nodus_witness_v2_trie_g7_edge(nodus_witness_t *w);
 
 /** Write v2_trie_state_g8.capture, the THIRD capture gate (HF-11). Only the
  *  HF-11 edge (nodus_witness_v2_trie_g8_edge) and a generation >= 8 genesis
- *  (deferred) may call it. Refused (-1) outside a transaction, for any value
+ *  (nodus_witness_v2_trie_build_for_generation below) may call it. Refused (-1) outside a transaction, for any value
  *  but 0 / 1 and when the row is missing. @return 0 / -1. */
 int nodus_witness_v2_trie_set_capture_g8(nodus_witness_t *w, int capture);
 
@@ -331,6 +333,31 @@ int nodus_witness_v2_trie_build_g8(nodus_witness_t *w);
  *  block A-1 stay for the 8-pre flush. Atomicity is the caller's rollback.
  *  @return 0 / -1. */
 int nodus_witness_v2_trie_g8_edge(nodus_witness_t *w);
+
+/** The tries and the capture gates of a chain BORN at generation `gen`
+ *  (mainnet genesis, plan docs/plans/approved/2026-12-11-mainnet-genesis.md
+ *  D7; the genesis counterpart of the three edges — the only caller of the
+ *  gate setters besides them, as their contracts above say). Inside a
+ *  transaction (-1 outside one), over the genesis rows, AFTER every leg
+ *  table is final (validators, roles, delegations, chain config, snapshots,
+ *  treasury / pool state, genesis outputs) and BEFORE any root that reads a
+ *  trie is computed:
+ *    1. gen >= NODUS_RT_GEN_TRIE (6), the S20 shape — and from generation 7
+ *       the S21 shape, from 8 the S22 shape — and the first gate at 0;
+ *    2. nodus_witness_v2_trie_build_all (L1-L8, incremental == full),
+ *       zero dirty rows, the first gate to 1;
+ *    3. gen >= 7: nodus_witness_v2_trie_g7_edge (L9-L13 and the second gate);
+ *       gen >= 8: nodus_witness_v2_trie_g8_edge (L14-L15 and the third gate);
+ *    4. zero dirty rows in both dirty tables. The dirty tables are NOT
+ *       cleared (the edges' rule): a dirty row here means a write reached a
+ *       leg table after its gate was set, which is a fault of the caller.
+ *  The state-sync restore (worktree main-ss-int, nodus_witness_ss_restore.c
+ *  :603-606) runs the same sequence inline; the two are compared by the
+ *  tests (plan T-5c) before either adopts the other.
+ *  @return 0 / -1 (reason in the log); the caller rolls the transaction back
+ *  on -1 — nothing here does. */
+int nodus_witness_v2_trie_build_for_generation(nodus_witness_t *w,
+                                               uint32_t gen);
 
 #ifdef __cplusplus
 }

@@ -1960,3 +1960,63 @@ int nodus_witness_v2_trie_g8_edge(nodus_witness_t *w) {
     /* 4. the gate */
     return nodus_witness_v2_trie_set_capture_g8(w, 1);
 }
+
+/* ── mainnet genesis (plan docs/plans/approved/2026-12-11-mainnet-genesis.md
+ *    D7): the tries and the capture gates of a chain BORN at generation
+ *    `gen`, from the genesis rows ─────────────────────────────────────── */
+
+int nodus_witness_v2_trie_build_for_generation(nodus_witness_t *w,
+                                               uint32_t gen) {
+    if (!w || !w->db) return -1;
+    if (sqlite3_get_autocommit(w->db)) return -1;      /* inside a txn only */
+    if (gen < NODUS_RT_GEN_TRIE) {
+        QGP_LOG_ERROR(LOG_TAG, "genesis trie build: generation %u has no "
+                      "keyed tries (the first is %u)", (unsigned)gen,
+                      (unsigned)NODUS_RT_GEN_TRIE);
+        return -1;
+    }
+    /* the schema must hold the objects of every leg this generation has */
+    if (nodus_witness_db_s20_trie_shape_ok(w) != 1 ||
+        (gen >= NODUS_RT_GEN_SLASH &&
+         nodus_witness_db_s21_shape_ok(w) != 1) ||
+        (gen >= NODUS_RT_GEN_GOV &&
+         nodus_witness_db_s22_shape_ok(w) != 1)) {
+        QGP_LOG_ERROR(LOG_TAG, "genesis trie build: the tables or the "
+                      "dirty-capture triggers of generation %u are "
+                      "missing, altered or unreadable", (unsigned)gen);
+        return -1;
+    }
+    /* every gate is still 0: a genesis writes nothing the gates have not
+     * been told to capture, and the three edges below each require it */
+    int g6 = -1;
+    if (nodus_witness_db_s20_trie_capture(w, &g6) != 0 || g6 != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "genesis trie build: the first capture "
+                      "gate is not a readable 0");
+        return -1;
+    }
+    /* the eight generation-6 legs, from the rows as they stand */
+    if (nodus_witness_v2_trie_build_all(w) != 0) return -1;
+    int64_t dirty = -1;
+    if (nodus_witness_v2_trie_dirty_count(w, &dirty) != 0 || dirty != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "genesis trie build: %lld dirty key(s) with "
+                      "the gate at 0 (or the count is unreadable)",
+                      (long long)dirty);
+        return -1;
+    }
+    if (nodus_witness_v2_trie_set_capture(w, 1) != 0) return -1;
+    /* the generation-7 and generation-8 legs and their gates: the edges'
+     * own trie parts (checks, build, zero-dirty assertion, gate) */
+    if (gen >= NODUS_RT_GEN_SLASH &&
+        nodus_witness_v2_trie_g7_edge(w) != 0) return -1;
+    if (gen >= NODUS_RT_GEN_GOV &&
+        nodus_witness_v2_trie_g8_edge(w) != 0) return -1;
+    /* nothing the build or the gates did may have left a dirty key */
+    dirty = -1;
+    if (nodus_witness_v2_trie_dirty_count(w, &dirty) != 0 || dirty != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "genesis trie build: %lld dirty key(s) after "
+                      "the gates were set (or the count is unreadable)",
+                      (long long)dirty);
+        return -1;
+    }
+    return 0;
+}
