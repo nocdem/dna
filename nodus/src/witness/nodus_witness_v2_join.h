@@ -26,8 +26,9 @@
  *      node now starts with this genesis" is to run, right here, the
  *      SAME construction a process start runs. From the next tick on it
  *      is an ordinary successor node whose catch-up runs through the
- *      consensus reactor's own stored-part gossip — there is no
- *      blocksync in this port (D-23 rev 7 item 18).
+ *      block-sync reactor (cmt_bsync_reactor, built by witness_bsync_new
+ *      in nodus_witness.c; D-23 rev 7 item 18 predates its wiring) and,
+ *      once caught up, the consensus reactor's stored-part gossip.
  *
  * THE PIN IS THE ONLY TRUST ANCHOR, and it is LOCAL: it arrives through
  * node configuration / CLI (nodus_server_config.v2_genesis_pin, handed
