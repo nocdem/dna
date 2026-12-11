@@ -4738,6 +4738,11 @@ if(NODUS_EVM_ENABLED)
     # through the joiner, the failed-work bound (plan §5.4, §2.3 DV-16).
     register_witness_test(test_ss_joiner)
     target_include_directories(test_ss_evm PRIVATE ${SHARED_DIR}/evm)
+    # State sync SS-0 measurement tool (plan §5.0 items 1-8): run by hand on a
+    # disposable copy of a witness database, never by ctest (no add_test).
+    add_executable(ss0_measure tools/ss0_measure.c)
+    target_link_libraries(ss0_measure nodus dsa nodus)
+    target_compile_definitions(ss0_measure PRIVATE NODUS_WITNESS_INTERNAL_API)
 endif()
 
 # HF-9 T-5, WP2 part (plan §5, §12): the eight keyed Patricia tries — S20
