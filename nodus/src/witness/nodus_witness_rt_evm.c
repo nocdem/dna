@@ -29,6 +29,7 @@
  */
 
 #include "witness/nodus_witness_rt_evm.h"
+#include "witness/nodus_witness_ss_evm.h"      /* state sync exports (end of file) */
 #include "witness/nodus_witness.h"
 #include "witness/nodus_witness_v2_adapter.h"
 #include "witness/nodus_witness_v2_claims.h"   /* the CORE reserve read */
@@ -2970,4 +2971,52 @@ int nodus_rt_evm_runtime_build(nodus_domain_runtime_t *out) {
     out->adapter = &NODUS_RT_EVM_ADAPTER;
     out->meter_policy = NULL;
     return nodus_runtime_hooks_check(out) == 0 ? 0 : -1;
+}
+
+/* ── state sync exports (plan docs/plans/approved/2026-12-10-statesync.md
+ * §5.4 item 3 d; declared in nodus_witness_ss_evm.h) ─────────────────────
+ * Thin wrappers over the encoders above so the restore rebuild builds the
+ * tries with EXACTLY the engine's leaf encodings and node store. They call
+ * the static functions unchanged; nothing here changes any EVM behaviour. */
+
+int nodus_rt_evm_ss_trie_store(sqlite3 *db, evm_trie_store_t *out) {
+    if (!db || !out) return -1;
+    out->ctx = db;
+    out->get = ts_get;
+    out->put = ts_put;
+    return 0;
+}
+
+int nodus_rt_evm_ss_leaf_account(uint64_t nonce, const uint8_t balance[32],
+                                 const uint8_t storage_root[64],
+                                 const uint8_t code_hash[32],
+                                 uint32_t code_size,
+                                 const uint8_t code_digest[64],
+                                 uint64_t storage_count, evm_trie_rlp_buf *b) {
+    rtevm_acctrow_t r;
+    if (!balance || !storage_root || !code_hash || !code_digest || !b)
+        return -1;
+    memset(&r, 0, sizeof(r));
+    r.a.exists = 1;
+    r.a.nonce = nonce;
+    memcpy(r.a.balance, balance, 32);
+    memcpy(r.a.code_hash, code_hash, 32);
+    r.a.code_size = code_size;
+    memcpy(r.a.code_digest, code_digest, 64);
+    r.a.storage_count = storage_count;
+    memcpy(r.storage_root, storage_root, 64);
+    return acct_leaf_build(&r, b);
+}
+
+int nodus_rt_evm_ss_leaf_slot(const uint8_t value[32], evm_trie_rlp_buf *b) {
+    if (!value || !b) return -1;
+    return rlp_put_uint(b, value, 32);
+}
+
+int nodus_rt_evm_ss_leaf_ticket(uint64_t amount, const uint8_t dest_fp[64],
+                                evm_trie_rlp_buf *b) {
+    if (!dest_fp || !b) return -1;
+    return (rlp_put_u64(b, amount) == 0 &&
+            evm_trie_rlp_put_bytes(b, dest_fp, 64) == 0 &&
+            evm_trie_rlp_wrap_list(b, 0) == 0) ? 0 : -1;
 }

@@ -7,6 +7,7 @@
 
 #include "witness/nodus_witness_ss_restore.h"
 #include "witness/nodus_witness_ss_catalog.h"
+#include "witness/nodus_witness_ss_evm.h"
 #include "witness/nodus_witness_ss_pools.h"
 #include "witness/nodus_witness_ss_storage_rebuild.h"
 #include "witness/nodus_witness_ss_tables.h"
@@ -52,6 +53,7 @@ const char *nsr_err_name(int e) {
     case NSR_GENERATION: return "generation";
     case NSR_STORAGE_CLASS: return "storage_class";
     case NSR_POOLS: return "pools";
+    case NSR_EVM: return "evm";
     default: return "?";
     }
 }
@@ -222,17 +224,6 @@ static int exec(sqlite3 *db, const char *sql) {
         return -1;
     }
     return 0;
-}
-
-static int count(sqlite3 *db, const char *table, int64_t *n) {
-    char sql[96];
-    snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM %s", table);
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
-    int rc = sqlite3_step(st) == SQLITE_ROW ? 0 : -1;
-    if (rc == 0) *n = sqlite3_column_int64(st, 0);
-    sqlite3_finalize(st);
-    return rc;
 }
 
 static int set_detail(nodus_ss_restore_report_t *rep, const char *fmt, ...)
@@ -628,23 +619,6 @@ int nodus_ss_restore_finish(nodus_ss_restore_ctx_t *c,
     rep->step = 2;
     if ((r = step_attendance(R, c->S, rep)) != NSR_OK) goto fail;
 
-    /* EVM flat state: no recomputation of its stored roots exists here (see
-     * the header) - refused, never trusted. The pool note / nullifier tables
-     * ARE verified (nodus_ss_pools_verify below). */
-    {
-        static const char *const refuse[] = {
-            "evm_accounts", "evm_slots", "evm_code", "evm_tickets"
-        };
-        for (size_t i = 0; i < sizeof(refuse) / sizeof(refuse[0]); i++) {
-            int64_t nr = 0;
-            if (count(R->db, refuse[i], &nr) != 0) { r = NSR_LOCAL; goto fail; }
-            if (nr != 0) {
-                set_detail(rep, "%s holds %lld row(s): its stored root has "
-                           "no recomputation yet", refuse[i], (long long)nr);
-                r = NSR_UNSUPPORTED; goto fail;
-            }
-        }
-    }
     rep->step = 4;
     if ((r = step_keys(R)) != NSR_OK) goto fail;
     if ((r = step_dist(R->db)) != NSR_OK) goto fail;
@@ -652,6 +626,10 @@ int nodus_ss_restore_finish(nodus_ss_restore_ctx_t *c,
     {   /* pool note tree rebuilt from the rows, nullifier logs replayed */
         int pr = nodus_ss_pools_verify(R, rep->detail, sizeof(rep->detail));
         if (pr != 0) { r = pr > 0 ? NSR_POOLS : NSR_LOCAL; goto fail; }
+    }
+    {   /* EVM tries and code rebuilt from the flat rows, roots recomputed */
+        int er = nodus_ss_evm_rebuild(R, rep->detail, sizeof(rep->detail));
+        if (er != 0) { r = er > 0 ? NSR_EVM : NSR_LOCAL; goto fail; }
     }
     if (nodus_witness_ss_storage_rebuild(R, c->S) != 0) {
         set_detail(rep, "the storage-assignment rebuild refused S");

@@ -315,6 +315,9 @@ set(NODUS_SOURCES
     # State sync SS-4: pool note tree rebuilt from the rows and the nullifier
     # log replay (plan §3.2, §5.4 item 3 d / f).
     src/witness/nodus_witness_ss_pools.c
+    # State sync SS-4: EVM flat-table rebuild with root recomputation, over
+    # the engine's own encoders (plan §3.2, §5.4 item 3 d / f, U-13).
+    src/witness/nodus_witness_ss_evm.c
     # State sync SS-3 / SS-4: the backfill walk's emit_row / rooted id written
     # onto the restore database (plan §5.3 item 4, §5.4 item 4).
     src/witness/nodus_witness_ss_join.c
@@ -4712,6 +4715,11 @@ if(NODUS_EVM_ENABLED)
     # bound, the serving rows. Part 2 builds the T-RES chain to S = 22 E
     # (minutes at E = 720).
     register_witness_test(test_ss_app)
+    # State sync SS-4 EVM rebuild: flat rows -> tries / code refs, roots
+    # compared with the independent full-rebuild oracle, one negative per
+    # table (plan §3.2, §5.4 item 3 d / f).
+    register_witness_test(test_ss_evm)
+    target_include_directories(test_ss_evm PRIVATE ${SHARED_DIR}/evm)
 endif()
 
 # HF-9 T-5, WP2 part (plan §5, §12): the eight keyed Patricia tries — S20

@@ -47,11 +47,11 @@
  * compared with the stored root and frontier, the nullifier log is replayed
  * against `nul_root` (nodus_witness_ss_pools.h); NSR_POOLS on a difference.
  *
- * REFUSED (NSR_UNSUPPORTED), not rebuilt: a snapshot whose EVM flat tables
- * (evm_accounts, evm_slots, evm_code, evm_tickets) are non-empty. Their
- * stored roots have no recomputation here yet; accepting the rows on the
- * strength of the stored roots alone would let a peer forge flat state
- * under a correct root. Reported as NOT DONE of this package.
+ * EVM (step d): the storage, account and tickets tries are rebuilt from the
+ * flat rows into evm_trie_nodes with the engine's own encoders, each root
+ * compared with the stored one, code chunks hashed against their digests,
+ * evm_code_refs written (nodus_witness_ss_evm.h); NSR_EVM on a difference.
+ * (NSR_UNSUPPORTED is no longer returned.)
  *
  * Copyright (c) 2026 nocdem — SPDX-License-Identifier: Apache-2.0
  */
@@ -85,8 +85,11 @@ typedef enum {
     NSR_STORAGE_CLASS,       /* a stored value breaks its catalog storage
                               * class, nullability or length bound (the
                               * typeof() re-check, plan §5.4.2)              */
-    NSR_POOLS                /* a pool's note tree or nullifier log does not
+    NSR_POOLS,               /* a pool's note tree or nullifier log does not
                               * reproduce its stored roots                   */
+    NSR_EVM                  /* the EVM flat rows do not reproduce the stored
+                              * storage / account / tickets roots or code
+                              * digests (nodus_witness_ss_evm.h)             */
 } nsr_err_t;
 
 const char *nsr_err_name(int e);
