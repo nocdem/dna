@@ -41,6 +41,7 @@ typedef enum {
     E_REJECT_SNAPSHOT,      /* errRejectSnapshot    */
     E_REJECT_FORMAT,        /* errRejectFormat      */
     E_REJECT_SENDER,        /* errRejectSender      */
+    E_REJECT_INVALID,       /* DV-16: errRejectSnapshot + every advertiser */
     E_TIMEOUT,              /* errTimeout           */
     E_NO_WITNESSES,         /* light.ErrNoWitnesses */
     E_FATAL                 /* every other error (:241-243) */
@@ -414,6 +415,21 @@ static step_t sync_error(cmt_ss_syncer_t *s, sync_err_t err, const char *detail)
         QGP_LOG_INFO(LOG_TAG, "Snapshot format rejected format=%u", (unsigned)s->snap.format);
         cmt_ss_pool_reject_format(&s->pool, s->snap.format);
         break;
+    case E_REJECT_INVALID: {                       /* DV-16 */
+        char id[CMT_P2P_ID_CAP];
+
+        QGP_LOG_INFO(LOG_TAG, "Snapshot content invalid height=%llu format=%u: "
+                     "rejecting it and every peer that advertised it",
+                     (unsigned long long)s->snap.height, (unsigned)s->snap.format);
+        /* peers first: removing the last peer of an entry removes the entry
+         * (and every other snapshot that peer advertised, snapshots.go:
+         * 240-255); then the snapshot's own blacklist entry */
+        while (cmt_ss_pool_peer_at(&s->pool, &s->snap, 0, id)) {
+            cmt_ss_pool_reject_peer(&s->pool, id);
+        }
+        cmt_ss_pool_reject(&s->pool, &s->snap);
+        break;
+    }
     case E_REJECT_SENDER: {                        /* :219-226 */
         char id[CMT_P2P_ID_CAP];
 
@@ -683,7 +699,10 @@ static step_t apply_one(cmt_ss_syncer_t *s, uint8_t *data, size_t len,
     case CMT_SS_APPLY_RETRY_SNAPSHOT:
         return sync_error(s, E_RETRY_SNAPSHOT, "retry snapshot");
     case CMT_SS_APPLY_REJECT_SNAPSHOT:
-        return sync_error(s, E_REJECT_SNAPSHOT, "rejected by the app");
+        /* DV-16: invalid content rejects its advertisers too (opt-in) */
+        return sync_error(s, s->cfg.reject_advertisers_of_invalid
+                                 ? E_REJECT_INVALID : E_REJECT_SNAPSHOT,
+                          "rejected by the app");
     default:
         return sync_error(s, E_FATAL, "unknown ResponseApplySnapshotChunk result");
     }

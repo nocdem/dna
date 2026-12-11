@@ -335,12 +335,15 @@ static cmt_ss_snapshot_t snap(uint64_t h, uint32_t f, uint32_t chunks, const uin
     return s;
 }
 
+static bool g_dv16;      /* DV-16 switch for the next mk() */
+
 static cmt_ss_syncer_t *mk(int64_t discovery_ns, uint32_t retries)
 {
     cmt_ss_config_t cfg;
     cmt_ss_host_t   h = host();
 
     cmt_ss_config_default(&cfg);
+    cfg.reject_advertisers_of_invalid = g_dv16;
     cfg.discovery_time_ns = discovery_ns;
     if (retries != 0) {
         cfg.max_snapshot_retries = retries;
@@ -726,6 +729,67 @@ static int t_reject_senders(void)
     if (reject_senders_case(CMT_SS_APPLY_RETRY_SNAPSHOT, "retry_snapshot")) return 1;
     if (reject_senders_case(CMT_SS_APPLY_REJECT_SNAPSHOT, "reject_snapshot")) return 1;
     return 0;
+}
+
+/* DV-16 (plan §2.3): snapshot X (height 2) is advertised by a and b,
+ * snapshot Y (height 1) by b and c. The app answers REJECT_SNAPSHOT to X's
+ * chunk. Default config (the reference): X is blacklisted, a, b, c stay
+ * (Y keeps b and c). With reject_advertisers_of_invalid: a and b are
+ * rejected, X is blacklisted, Y keeps only c, and a / b cannot come back.
+ * Not reachable by any reference test (DV-16 is a deviation). */
+static int dv16_case(bool dv16)
+{
+    cmt_ss_syncer_t  *s;
+    cmt_ss_snapshot_t x = snap(2, 1, 1, HASH1, 1);
+    cmt_ss_snapshot_t y = snap(1, 1, 1, HASH123, 3);
+    char              id[CMT_P2P_ID_CAP];
+    const char       *name = dv16 ? "dv16 on" : "dv16 off";
+
+    mock_reset();
+    M.n_apply_script = 1;
+    M.apply_script[0].result = CMT_SS_APPLY_REJECT_SNAPSHOT;
+    g_dv16 = dv16;
+    s = mk(0, 0);
+    g_dv16 = false;
+    CHECK(s != NULL, name);
+    CHECK(add_snap(s, "a", &x) && add_snap(s, "b", &x), name);
+    CHECK(add_snap(s, "b", &y) && add_snap(s, "c", &y), name);
+    /* one offer (X ranks first), its one chunk from a, one apply */
+    {
+        int64_t dl;
+        uint8_t b[3] = { 1, 1, 0 };
+        bool    added;
+
+        M.auto_serve = false;
+        M.offer_script[0] = CMT_SS_OFFER_ACCEPT;
+        CHECK(cmt_ss_syncer_tick(s, &dl) == CMT_OK, name);
+        CHECK(M.noffered == 1 && M.offered_h[0] == 2, name);
+        CHECK(cmt_ss_syncer_add_chunk(s, 2, 1, 0, b, 3, true, "a", &added) ==
+              CMT_OK && added, name);
+        CHECK(cmt_ss_syncer_tick(s, &dl) == CMT_OK, name);
+        CHECK(M.napplied == 1, name);
+    }
+    if (dv16) {
+        CHECK(!add_snap(s, "a", &x), "a was rejected with X");
+        CHECK(!add_snap(s, "b", &y), "b was rejected from Y as well");
+        CHECK(cmt_ss_pool_peer_count(cmt_ss_syncer_pool(s), &y) <= 1, name);
+        if (cmt_ss_pool_peer_count(cmt_ss_syncer_pool(s), &y) == 1)
+            CHECK(cmt_ss_pool_peer_at(cmt_ss_syncer_pool(s), &y, 0, id) &&
+                  strcmp(id, "c") == 0, "only c still advertises Y");
+    } else {
+        CHECK(!add_snap(s, "a", &x), "X itself stays blacklisted");
+        CHECK(cmt_ss_pool_peer_count(cmt_ss_syncer_pool(s), &y) >= 1, name);
+    }
+    OK();
+    cmt_ss_syncer_cancel(s);
+    cmt_ss_syncer_free(s);
+    return 0;
+}
+
+static int t_dv16(void)
+{
+    if (dv16_case(false)) return 1;
+    return dv16_case(true);
 }
 
 /* syncer_test.go:635-690 */
@@ -1141,6 +1205,7 @@ int main(void)
         { "offer outcomes (:234-365)",                        t_simple_outcomes },
         { "applyChunks results (:408-467)",                   t_apply_results },
         { "RejectSenders under every result (:534-632)",      t_reject_senders },
+        { "DV-16: advertisers of invalid content rejected",   t_dv16 },
         { "verifyApp (:635-690)",                             t_verify_app },
         { "chunk timeout / slow peer (T-WIRE)",               t_chunk_timeout },
         { "provider 30 s contexts, ErrNoWitnesses",           t_provider_timeouts },

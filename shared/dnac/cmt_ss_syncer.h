@@ -257,6 +257,16 @@ typedef struct {
                                              * max_num_outbound_peers + unconditional peers */
     size_t      pool_capacity;              /* SS2-D1: never below 10 x max_peers */
     const char *temp_dir;                   /* config.go:866 TempDir; NULL = system */
+    /** DV-16 (plan docs/plans/approved/2026-12-10-statesync.md §2.3, §5.4.2;
+     *  default false = the reference's behaviour). When true, an app answer
+     *  REJECT_SNAPSHOT to a chunk apply means "the chunks matched the
+     *  advertised metadata and the content then failed a check": the
+     *  snapshot is rejected AND every peer that advertised it is rejected
+     *  (the reference's own errRejectSender path, syncer.go:219-222), their
+     *  other queued snapshots dropped with them. The app must answer
+     *  REJECT_SNAPSHOT for invalid content only - a local failure is
+     *  RETRY_SNAPSHOT, which rejects nobody. */
+    bool        reject_advertisers_of_invalid;
 } cmt_ss_config_t;
 
 /** The defaults of the fields above. */
