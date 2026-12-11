@@ -234,20 +234,26 @@ static int verify_new_header_and_vals(const cmt_signed_header_t *untrusted_heade
     return CMT_OK;                                               /* :191 */
 }
 
-/* cometbft@v0.38.26 light/verifier.go:19-79 — VerifyNonAdjacent() */
-int cmt_light_verify_non_adjacent(const cmt_signed_header_t *trusted_header,
-                                  cmt_validator_set_t *trusted_vals,
-                                  const cmt_signed_header_t *untrusted_header,
-                                  cmt_validator_set_t *untrusted_vals,
-                                  int64_t trusting_period,
-                                  cmt_time_t now,
-                                  int64_t max_clock_drift,
-                                  cmt_fraction_t trust_level,
-                                  uint64_t block_protocol,
-                                  cmt_light_error_t *err)
+/* cometbft@v0.38.26 light/verifier.go:19-79 — VerifyNonAdjacent().
+ *
+ * `check_expiry` false is the ONE departure, used only by
+ * cmt_light_verify_no_expiry (state sync R1, plan DV-12): the trusting-period
+ * check of :46-48 is skipped and nothing else changes. Every public entry
+ * point other than that one passes true. */
+static int verify_non_adjacent_impl(const cmt_signed_header_t *trusted_header,
+                                    cmt_validator_set_t *trusted_vals,
+                                    const cmt_signed_header_t *untrusted_header,
+                                    cmt_validator_set_t *untrusted_vals,
+                                    int64_t trusting_period,
+                                    cmt_time_t now,
+                                    int64_t max_clock_drift,
+                                    cmt_fraction_t trust_level,
+                                    uint64_t block_protocol,
+                                    bool check_expiry,
+                                    cmt_light_error_t *err)
 {
     cmt_vs_error_t vs_err;
-    bool           expired;
+    bool           expired = false;
     int            rc;
 
     light_err_none(err);
@@ -262,10 +268,12 @@ int cmt_light_verify_non_adjacent(const cmt_signed_header_t *trusted_header,
         return CMT_REJECT;   /* :42-44 "headers must be non adjacent in height" */
     }
 
-    rc = cmt_light_header_expired(trusted_header, trusting_period, now,
-                                  &expired);                     /* :46 */
-    if (rc != CMT_OK) {
-        return rc;
+    if (check_expiry) {
+        rc = cmt_light_header_expired(trusted_header, trusting_period, now,
+                                      &expired);                 /* :46 */
+        if (rc != CMT_OK) {
+            return rc;
+        }
     }
     if (expired) {
         if (err != NULL) {                                       /* :47 */
@@ -327,18 +335,37 @@ int cmt_light_verify_non_adjacent(const cmt_signed_header_t *trusted_header,
     return CMT_OK;                                               /* :78 */
 }
 
-/* cometbft@v0.38.26 light/verifier.go:81-132 — VerifyAdjacent() */
-int cmt_light_verify_adjacent(const cmt_signed_header_t *trusted_header,
-                              const cmt_signed_header_t *untrusted_header,
-                              cmt_validator_set_t *untrusted_vals,
-                              int64_t trusting_period,
-                              cmt_time_t now,
-                              int64_t max_clock_drift,
-                              uint64_t block_protocol,
-                              cmt_light_error_t *err)
+int cmt_light_verify_non_adjacent(const cmt_signed_header_t *trusted_header,
+                                  cmt_validator_set_t *trusted_vals,
+                                  const cmt_signed_header_t *untrusted_header,
+                                  cmt_validator_set_t *untrusted_vals,
+                                  int64_t trusting_period,
+                                  cmt_time_t now,
+                                  int64_t max_clock_drift,
+                                  cmt_fraction_t trust_level,
+                                  uint64_t block_protocol,
+                                  cmt_light_error_t *err)
+{
+    return verify_non_adjacent_impl(trusted_header, trusted_vals,
+                                    untrusted_header, untrusted_vals,
+                                    trusting_period, now, max_clock_drift,
+                                    trust_level, block_protocol, true, err);
+}
+
+/* cometbft@v0.38.26 light/verifier.go:81-132 — VerifyAdjacent(); see
+ * verify_non_adjacent_impl for `check_expiry`. */
+static int verify_adjacent_impl(const cmt_signed_header_t *trusted_header,
+                                const cmt_signed_header_t *untrusted_header,
+                                cmt_validator_set_t *untrusted_vals,
+                                int64_t trusting_period,
+                                cmt_time_t now,
+                                int64_t max_clock_drift,
+                                uint64_t block_protocol,
+                                bool check_expiry,
+                                cmt_light_error_t *err)
 {
     cmt_vs_error_t vs_err;
-    bool           expired;
+    bool           expired = false;
     int            rc;
 
     light_err_none(err);
@@ -353,10 +380,12 @@ int cmt_light_verify_adjacent(const cmt_signed_header_t *trusted_header,
         return CMT_REJECT;   /* :101-103 "headers must be adjacent in height" */
     }
 
-    rc = cmt_light_header_expired(trusted_header, trusting_period, now,
-                                  &expired);                    /* :105 */
-    if (rc != CMT_OK) {
-        return rc;
+    if (check_expiry) {
+        rc = cmt_light_header_expired(trusted_header, trusting_period, now,
+                                      &expired);                /* :105 */
+        if (rc != CMT_OK) {
+            return rc;
+        }
     }
     if (expired) {
         if (err != NULL) {                                      /* :106 */
@@ -403,6 +432,51 @@ int cmt_light_verify_adjacent(const cmt_signed_header_t *trusted_header,
         return rc;
     }
     return CMT_OK;                                              /* :131 */
+}
+
+int cmt_light_verify_adjacent(const cmt_signed_header_t *trusted_header,
+                              const cmt_signed_header_t *untrusted_header,
+                              cmt_validator_set_t *untrusted_vals,
+                              int64_t trusting_period,
+                              cmt_time_t now,
+                              int64_t max_clock_drift,
+                              uint64_t block_protocol,
+                              cmt_light_error_t *err)
+{
+    return verify_adjacent_impl(trusted_header, untrusted_header,
+                                untrusted_vals, trusting_period, now,
+                                max_clock_drift, block_protocol, true, err);
+}
+
+/* State sync R1 (plan docs/plans/approved/2026-12-10-statesync.md §4.3 item
+ * 2, DV-12, U-20): Verify() without the trusting-period check. Every other
+ * check is the reference's, in the reference's order; the future-time check
+ * of verifyNewHeaderAndVals still reads the caller's `now`. */
+int cmt_light_verify_no_expiry(const cmt_signed_header_t *trusted_header,
+                               cmt_validator_set_t *trusted_vals,
+                               const cmt_signed_header_t *untrusted_header,
+                               cmt_validator_set_t *untrusted_vals,
+                               cmt_time_t now,
+                               int64_t max_clock_drift,
+                               cmt_fraction_t trust_level,
+                               uint64_t block_protocol,
+                               cmt_light_error_t *err)
+{
+    light_err_none(err);
+    if (trusted_header == NULL || untrusted_header == NULL ||
+        trusted_header->header == NULL || untrusted_header->header == NULL) {
+        return CMT_FAULT;
+    }
+    if (untrusted_header->header->height !=
+        go_add_one_i64(trusted_header->header->height)) {
+        return verify_non_adjacent_impl(trusted_header, trusted_vals,
+                                        untrusted_header, untrusted_vals, 0,
+                                        now, max_clock_drift, trust_level,
+                                        block_protocol, false, err);
+    }
+    return verify_adjacent_impl(trusted_header, untrusted_header,
+                                untrusted_vals, 0, now, max_clock_drift,
+                                block_protocol, false, err);
 }
 
 /* cometbft@v0.38.26 light/verifier.go:134-151 — Verify() */

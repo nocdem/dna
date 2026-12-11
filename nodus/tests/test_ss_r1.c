@@ -1,0 +1,1093 @@
+/**
+ * State sync SS-R (docs/plans/approved/2026-12-10-statesync.md section 6
+ * row T-R1, sections 4.3 and 4.4): the R1 walk, its retained pairs and the
+ * detector, over mock peers holding synthetic chains whose commits carry
+ * REAL ML-DSA-87 signatures (the light verifier is the production one).
+ *
+ * ── WHAT IT PROVES ─────────────────────────────────────────────────────
+ *   walk
+ *   · a walk from the genesis anchor across three validator-set changes
+ *     (heights 10, 18, 26 at epoch length 4: the form k*E+2) reaches the
+ *     target and retains exactly the anchor and both blocks of each change
+ *     pair; S, S+1, S+2 are then verified from the retained pair below;
+ *   · the anchor is refused with a wrong genesis AppHash, a wrong validator
+ *     set, or a commit of a foreign set;
+ *   · a set forged at a change height (the block's own set is not its
+ *     header's) is refused and the peer rejected;
+ *   · a forged header signed by old keys worth MORE THAN 1/3 BUT NOT MORE
+ *     THAN 2/3 of the trusted set is refused (and the control: the same
+ *     block IS accepted at the reference's default level 1/3, so the test
+ *     can tell the two apart); the trusted height does not move;
+ *   · a peer that omits a change pair is walked around: the walk re-asks
+ *     from the last verified block with another peer and finishes; with
+ *     that peer alone it ends FAILED and accepts nothing;
+ *   · an answer out of order, a request bound, and the pure recency rule;
+ *   · U-20: cmt_light_verify_no_expiry accepts a trusted header a century
+ *     older than `now` where cmt_light_verify (the reference rule) refuses
+ *     it, and the future-time check still applies in the no-expiry call;
+ *   detector
+ *   · two honest peers agree: OK, matched = 2;
+ *   · old-key forgery (the attacker holds every key of the genesis set):
+ *     the primary serves a forged chain that verifies from the pinned
+ *     genesis; ONE honest PRUNED witness holding only the retained pairs,
+ *     the anchor and its recent window is enough: ATTACK, with the
+ *     conflicting hashes; five matching accomplices change nothing (no
+ *     peer-count rule is reachable);
+ *   · a conflicting witness that serves one block and then nothing: the
+ *     conflict cannot be examined: UNRESOLVED, never ATTACK, never OK;
+ *   · a forging primary offering an OLD target: honest pruned witnesses
+ *     answer NOT_FOUND below their own latest height (unresolved, not
+ *     benign) and an accomplice matches: UNRESOLVED, not OK;
+ *   · a witness that only lags (NOT_FOUND ABOVE its own latest height) is
+ *     benign, and matches nothing by itself: with no other witness the
+ *     result is FAILED (no matching witness), not OK;
+ *   · no witness at all: FAILED.
+ *
+ * ── WHAT IT REQUIRES ───────────────────────────────────────────────────
+ * A default build. No flags, no environment, no network, no clock, no
+ * thread: every time is a fixed value after BTIME; `cfg.now` is injected.
+ * Keys come from qgp_dsa87_keypair_derand with fixed seeds. About 7 s
+ * (signing dominates: 5 chains x 30 heights x 4 signatures).
+ *
+ * ── WHAT IT LEAVES BEHIND ──────────────────────────────────────────────
+ * Nothing (memory only).
+ *
+ * ── HOW IT CAN LIE ─────────────────────────────────────────────────────
+ *  1. ML-DSA-87 signing is hedged: no signature is frozen; every check is
+ *     on verdicts, not bytes.
+ *  2. The mock peer implements the AD-5 holding rule by a list of heights;
+ *     the production serving side is tested in test_ss_serve.c.
+ *  3. Epoch length 4 stands for 720: the logic is the same function of E,
+ *     the magnitude is not exercised.
+ *
+ * @file test_ss_r1.c
+ */
+
+#include "witness/nodus_witness_ss_r1.h"
+#include "witness/nodus_witness_ss_r1mem.h"
+
+#include "dnac/cmt_block.h"
+#include "dnac/cmt_light_block.h"
+#include "dnac/cmt_light_verifier.h"
+#include "dnac/cmt_merkle.h"
+#include "dnac/cmt_validator_set.h"
+#include "dnac/cmt_vote.h"
+#include "dnac/cmt_pb.h"
+#include "dnac/cmt_time.h"
+#include "dnac/cmt_tmhash.h"
+
+#include "crypto/sign/qgp_dilithium.h"
+
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_checks = 0;
+
+#define T(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__, (msg)); \
+        goto out; \
+    } \
+    g_checks++; \
+} while (0)
+
+#define NKEYS   20
+#define NH      30                 /* chain heights 1..NH                   */
+#define EPOCH   4u                 /* E; change heights are k*E+2          */
+#define BTIME   ((int64_t)1136214245)
+#define VOTE_S  ((int64_t)1700000000)
+#define SECOND  ((int64_t)1000000000)
+
+static const char CHAIN[] = "ss-r1-chain";
+
+static uint8_t g_pk[NKEYS][QGP_DSA87_PUBLICKEYBYTES];
+static uint8_t g_sk[NKEYS][QGP_DSA87_SECRETKEYBYTES];
+static uint8_t g_addr[NKEYS][CMT_ADDRESS_SIZE];
+static cmt_valset_scratch_t *g_scratch;
+
+/* key groups: A 0-3 (genesis), B 4-7, C 8-11, D 12-15, Z 16-19, and the
+ * mixed set G = {A0, A1, Z0, Z1} (an attacker holding 2 of the 4 A keys) */
+enum { SET_A = 0, SET_B, SET_C, SET_D, SET_Z, SET_G, NSETS };
+static const int K_SET[NSETS][4] = {
+    { 0, 1, 2, 3 }, { 4, 5, 6, 7 }, { 8, 9, 10, 11 }, { 12, 13, 14, 15 },
+    { 16, 17, 18, 19 }, { 0, 1, 16, 17 }
+};
+
+typedef struct {
+    cmt_validator_t     storage[4];
+    cmt_validator_set_t vs;
+    uint8_t             hash[CMT_TMHASH_SIZE];
+} tset_t;
+static tset_t g_set[NSETS];
+
+typedef struct {
+    cmt_header_t        h;
+    cmt_commit_sig_t    sigs[4];
+    cmt_commit_t        c;
+    cmt_signed_header_t sh;
+} tsh_t;
+
+/* one chain: the encoded light block of every height (NULL = none) */
+typedef struct {
+    uint8_t *enc[NH + 2];
+    size_t   len[NH + 2];
+    uint8_t  hash[NH + 2][CMT_TMHASH_SIZE];   /* header hash per height      */
+} tchain_t;
+
+/* ══ fixtures ═════════════════════════════════════════════════════════ */
+
+static int build_keys(void)
+{
+    uint8_t seed[32];
+    int     i;
+
+    for (i = 0; i < NKEYS; i++) {
+        memset(seed, (uint8_t)(0x41 + i), sizeof(seed));
+        if (qgp_dsa87_keypair_derand(g_pk[i], g_sk[i], seed) != 0 ||
+            cmt_pubkey_address(g_pk[i], g_addr[i]) != CMT_OK) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int key_of_address(const uint8_t *addr)
+{
+    int i;
+
+    for (i = 0; i < NKEYS; i++) {
+        if (memcmp(g_addr[i], addr, CMT_ADDRESS_SIZE) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int vset_hash(cmt_validator_set_t *vs, uint8_t out[CMT_TMHASH_SIZE])
+{
+    uint8_t           *scratch;
+    cmt_merkle_item_t  items[4];
+    int                rc;
+
+    scratch = (uint8_t *)malloc(4 * (size_t)CMT_VALIDATOR_BYTES_MAX);
+    if (scratch == NULL) {
+        return 1;
+    }
+    rc = cmt_validator_set_hash(vs, scratch,
+                                4 * (size_t)CMT_VALIDATOR_BYTES_MAX, items, 4,
+                                out);
+    free(scratch);
+    return rc == CMT_OK ? 0 : 1;
+}
+
+static int build_sets(void)
+{
+    int s, i;
+
+    for (s = 0; s < NSETS; s++) {
+        cmt_validator_t     list[4];
+        cmt_pb_public_key_t pk;
+
+        for (i = 0; i < 4; i++) {
+            memset(&pk, 0, sizeof(pk));
+            pk.present = true;
+            memcpy(pk.key, g_pk[K_SET[s][i]], QGP_DSA87_PUBLICKEYBYTES);
+            if (cmt_validator_new(&pk, 10, &list[i]) != CMT_OK) {
+                return 1;
+            }
+        }
+        if (cmt_validator_set_init(&g_set[s].vs, g_set[s].storage, 4) != CMT_OK ||
+            cmt_validator_set_new(&g_set[s].vs, list, 4, g_scratch) != CMT_OK ||
+            vset_hash(&g_set[s].vs, g_set[s].hash) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int sign_entry(cmt_commit_t *c, cmt_validator_set_t *vs, size_t idx)
+{
+    uint8_t           sb[CMT_VOTE_SIGN_BYTES_MAX];
+    size_t            sb_len, siglen;
+    cmt_commit_sig_t *cs = &c->signatures[idx];
+    int               k;
+
+    memset(cs, 0, sizeof(*cs));
+    cs->block_id_flag = (int32_t)CMT_BLOCK_ID_FLAG_COMMIT;
+    memcpy(cs->validator_address, vs->validators[idx].address, CMT_ADDRESS_SIZE);
+    cs->validator_address_len = CMT_ADDRESS_SIZE;
+    cs->timestamp.seconds     = VOTE_S;
+    cs->timestamp.nanos       = 0;
+    k = key_of_address(vs->validators[idx].address);
+    if (k < 0 ||
+        cmt_commit_vote_sign_bytes(c, (const uint8_t *)CHAIN, strlen(CHAIN),
+                                   (int32_t)idx, sb, sizeof(sb),
+                                   &sb_len) != CMT_OK ||
+        qgp_dsa87_sign(cs->signature, &siglen, sb, sb_len, g_sk[k]) != 0) {
+        return 1;
+    }
+    cs->signature_len = siglen;
+    return 0;
+}
+
+/* One signed light block. `set` signs it and is the block's set; `next` is
+ * what NextValidatorsHash names; `signers` = how many of the set's four
+ * members sign (the first ones in the SET's index order is not used: the
+ * `who` mask picks them); `tag` varies the AppHash and the time so two
+ * chains differ; `override_set` != NULL puts THAT set into the encoding
+ * while the header still names `set` (a forged set at a change height). */
+static int build_block(uint8_t **enc, size_t *len, uint8_t hash[CMT_TMHASH_SIZE],
+                       int64_t height, int set_id, int next_id, unsigned who,
+                       const char *app_label, int64_t time_off,
+                       const uint8_t *prev_hash, int override_set_id)
+{
+    tsh_t             *t = (tsh_t *)calloc(1, sizeof(*t));
+    cmt_header_t      *h;
+    cmt_light_block_t  lb;
+    size_t             i;
+    int                ret = 1;
+
+    if (t == NULL) {
+        return 1;
+    }
+    h = &t->h;
+    cmt_pb_header_init(h);
+    h->version.block = CMT_BLOCK_PROTOCOL;
+    h->version.app   = 0;
+    memcpy(h->chain_id, CHAIN, strlen(CHAIN));
+    h->chain_id_len = strlen(CHAIN);
+    h->height       = height;
+    h->time         = cmt_time_add_ns((cmt_time_t){ BTIME, 0 },
+                                      (height * 10 + time_off) * SECOND);
+    if (prev_hash != NULL) {
+        memcpy(h->last_block_id.hash, prev_hash, CMT_TMHASH_SIZE);
+        h->last_block_id.hash_len = CMT_TMHASH_SIZE;
+    }
+    memcpy(h->validators_hash, g_set[set_id].hash, CMT_TMHASH_SIZE);
+    memcpy(h->next_validators_hash, g_set[next_id].hash, CMT_TMHASH_SIZE);
+    if (cmt_data_hash(NULL, h->data_hash) != CMT_OK ||
+        cmt_tmhash_sum((const uint8_t *)app_label, strlen(app_label),
+                       h->app_hash) != CMT_OK ||
+        cmt_tmhash_sum((const uint8_t *)"cons", 4, h->consensus_hash) != CMT_OK ||
+        cmt_tmhash_sum((const uint8_t *)"res", 3,
+                       h->last_results_hash) != CMT_OK) {
+        goto done;
+    }
+    h->validators_hash_len = h->next_validators_hash_len = CMT_TMHASH_SIZE;
+    h->data_hash_len = h->app_hash_len = CMT_TMHASH_SIZE;
+    h->consensus_hash_len = h->last_results_hash_len = CMT_TMHASH_SIZE;
+    memcpy(h->proposer_address, g_set[set_id].vs.validators[0].address,
+           CMT_ADDRESS_SIZE);
+    h->proposer_address_len = CMT_ADDRESS_SIZE;
+
+    cmt_pb_commit_init(&t->c);
+    t->c.height         = height;
+    t->c.round          = 0;
+    t->c.signatures     = t->sigs;
+    t->c.signatures_cap = 4;
+    t->c.signatures_len = 4;
+    for (i = 0; i < 4; i++) {
+        cmt_new_commit_sig_absent(&t->sigs[i]);
+    }
+    if (cmt_header_hash(h, t->c.block_id.hash) != CMT_OK) {
+        goto done;
+    }
+    memcpy(hash, t->c.block_id.hash, CMT_TMHASH_SIZE);
+    t->c.block_id.hash_len                 = CMT_TMHASH_SIZE;
+    t->c.block_id.part_set_header.total    = 1u;
+    memset(t->c.block_id.part_set_header.hash, 0x5C, CMT_TMHASH_SIZE);
+    t->c.block_id.part_set_header.hash_len = CMT_TMHASH_SIZE;
+    for (i = 0; i < 4; i++) {
+        if ((who & (1u << i)) != 0u &&
+            sign_entry(&t->c, &g_set[set_id].vs, i) != 0) {
+            goto done;
+        }
+    }
+    t->sh.header = &t->h;
+    t->sh.commit = &t->c;
+    lb.signed_header = &t->sh;
+    lb.validator_set = &g_set[override_set_id >= 0 ? override_set_id
+                                                   : set_id].vs;
+    ret = cmt_light_block_encode(&lb, enc, len) == CMT_OK ? 0 : 1;
+done:
+    free(t);
+    return ret;
+}
+
+/* heights 1..NH: set_of[h] (index 1..NH), all four sign, app label per
+ * chain, `time_off` varies the headers of a forged chain */
+static int build_chain(tchain_t *c, const int *set_of, const char *app_tag,
+                       int64_t time_off)
+{
+    int64_t h;
+    char    lbl[40];
+
+    memset(c, 0, sizeof(*c));
+    for (h = 1; h <= NH; h++) {
+        int next = (h < NH) ? set_of[h + 1] : set_of[h];
+
+        /* the genesis app hash is the same label on every chain at height 1;
+         * later heights carry the chain's tag */
+        snprintf(lbl, sizeof(lbl), "%s", h == 1 ? "genesis" : app_tag);
+        if (build_block(&c->enc[h], &c->len[h], c->hash[h], h, set_of[h],
+                        next, 0xFu, lbl, time_off,
+                        h > 1 ? c->hash[h - 1] : NULL, -1) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void chain_free(tchain_t *c)
+{
+    int i;
+
+    for (i = 0; i < NH + 2; i++) {
+        free(c->enc[i]);
+        c->enc[i] = NULL;
+    }
+}
+
+static tchain_t g_real, g_forged;
+
+/* the real chain: A 1..9, B 10..17, C 18..25, D 26..30 (changes at 10, 18,
+ * 26 = k*4+2) */
+static int set_real(int h) { return h < 10 ? SET_A : h < 18 ? SET_B : h < 26 ? SET_C : SET_D; }
+/* the forged chain (the attacker holds every A key): A 1..5, Z from 6 */
+static int set_forged(int h) { return h < 6 ? SET_A : SET_Z; }
+
+/* ══ mock peers ═══════════════════════════════════════════════════════ */
+
+#define MAXP 8
+
+typedef struct {
+    const tchain_t *chain;
+    bool     held[NH + 2];
+    bool     has_range;
+    int64_t  hi;                 /* advertised latest height                */
+    int      silent_after;       /* answers before going silent (-1: never) */
+    int      calls;
+    bool     reversed;           /* answers a pair in descending order      */
+    const uint8_t *override_enc[NH + 2];   /* serve these bytes instead     */
+    size_t   override_len[NH + 2];
+    int      rejected;           /* times the walk rejected this peer       */
+    int      last_reason;
+} mpeer_t;
+
+typedef struct {
+    mpeer_t p[MAXP];
+    size_t  n;
+} mhost_t;
+
+static void peer_init(mpeer_t *p, const tchain_t *c)
+{
+    memset(p, 0, sizeof(*p));
+    p->chain        = c;
+    p->silent_after = -1;
+    p->has_range    = true;
+    p->hi           = NH;
+}
+
+static void hold_all(mpeer_t *p)
+{
+    int h;
+
+    for (h = 1; h <= NH; h++) p->held[h] = true;
+}
+
+/* an honest PRUNED node: the anchor, every retained change pair (c-1, c)
+ * and the window [lo, NH] */
+static void hold_pruned(mpeer_t *p, int window_lo)
+{
+    static const int pairs[] = { 9, 10, 17, 18, 25, 26 };
+    size_t i;
+    int    h;
+
+    p->held[1] = true;
+    for (i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) p->held[pairs[i]] = true;
+    for (h = window_lo; h <= NH; h++) p->held[h] = true;
+}
+
+static int m_range(void *ctx, size_t peer, int64_t *lo, int64_t *hi)
+{
+    mhost_t *m = (mhost_t *)ctx;
+
+    if (!m->p[peer].has_range) return CMT_REJECT;
+    *lo = 1;
+    *hi = m->p[peer].hi;
+    return CMT_OK;
+}
+
+static int m_fetch(void *ctx, size_t peer, int64_t from, int64_t to,
+                   size_t max_count, cmt_light_block_buf_t **out,
+                   size_t out_cap, size_t *out_n, bool *more)
+{
+    mhost_t *m = (mhost_t *)ctx;
+    mpeer_t *p = &m->p[peer];
+    int64_t  h;
+    size_t   n = 0;
+
+    *out_n = 0;
+    *more  = false;
+    p->calls++;
+    if (p->silent_after >= 0 && p->calls > p->silent_after) {
+        return CMT_REJECT;
+    }
+    for (h = from; h <= to && n < max_count && n < out_cap; h++) {
+        const uint8_t *e;
+        size_t         l;
+
+        if (h < 1 || h > NH || !p->held[h]) continue;
+        e = p->override_enc[h] != NULL ? p->override_enc[h] : p->chain->enc[h];
+        l = p->override_enc[h] != NULL ? p->override_len[h] : p->chain->len[h];
+        if (cmt_light_block_decode(e, l, CMT_BLOCK_PROTOCOL, out[n]) != CMT_OK) {
+            return CMT_REJECT;
+        }
+        n++;
+    }
+    if (p->reversed && n == 2) {
+        cmt_light_block_buf_t *t = out[0];
+        out[0] = out[1];
+        out[1] = t;
+    }
+    *out_n = n;
+    return CMT_OK;
+}
+
+static void m_reject(void *ctx, size_t peer, int reason, int64_t height)
+{
+    mhost_t *m = (mhost_t *)ctx;
+
+    (void)height;
+    m->p[peer].rejected++;
+    m->p[peer].last_reason = reason;
+}
+
+/* ══ the object under test ════════════════════════════════════════════ */
+
+typedef struct {
+    mhost_t       m;
+    nss_r1_mem_t *mem;
+    nss_r1_t     *r;
+} rig_t;
+
+static nss_r1_config_t base_cfg(void)
+{
+    nss_r1_config_t c;
+
+    memset(&c, 0, sizeof(c));
+    c.chain_id             = (const uint8_t *)CHAIN;
+    c.chain_id_len         = strlen(CHAIN);
+    c.block_protocol       = CMT_BLOCK_PROTOCOL;
+    c.initial_height       = 1;
+    c.epoch_length         = EPOCH;
+    c.genesis_set          = &g_set[SET_A].vs;
+    cmt_tmhash_sum((const uint8_t *)"genesis", 7, c.genesis_app_hash);
+    c.genesis_app_hash_len = CMT_TMHASH_SIZE;
+    c.now                  = cmt_time_add_ns((cmt_time_t){ BTIME, 0 },
+                                             100000 * SECOND);
+    c.max_clock_drift      = 10 * SECOND;
+    c.max_requests         = 500;
+    c.max_reask            = 3;
+    c.max_examine_attempts = 2;
+    c.min_match            = 1;
+    return c;
+}
+
+/* the host struct of nss_r1_t carries ONE ctx; the mock keeps the pair
+ * store beside the peers in `rig_t`, so the rows are shims over it */
+static int s_fetch(void *c, size_t p, int64_t f, int64_t t, size_t mx,
+                   cmt_light_block_buf_t **o, size_t oc, size_t *on, bool *mo)
+{
+    return m_fetch(&((rig_t *)c)->m, p, f, t, mx, o, oc, on, mo);
+}
+static int s_range(void *c, size_t p, int64_t *lo, int64_t *hi)
+{
+    return m_range(&((rig_t *)c)->m, p, lo, hi);
+}
+static void s_reject(void *c, size_t p, int rs, int64_t h)
+{
+    m_reject(&((rig_t *)c)->m, p, rs, h);
+}
+static int s_put(void *c, const cmt_light_block_t *lb)
+{
+    return nss_r1_mem_put(((rig_t *)c)->mem, lb);
+}
+static int s_floor(void *c, int64_t h, cmt_light_block_buf_t *o, bool *f)
+{
+    return nss_r1_mem_floor(((rig_t *)c)->mem, h, o, f);
+}
+
+static int rig_start(rig_t *g, const nss_r1_config_t *cfg, bool with_range)
+{
+    nss_r1_host_t h;
+
+    g->mem = nss_r1_mem_new(CMT_BLOCK_PROTOCOL);
+    if (g->mem == NULL) return 1;
+    memset(&h, 0, sizeof(h));
+    h.ctx         = g;
+    h.peer_count  = g->m.n;
+    h.peer_range  = with_range ? s_range : NULL;
+    h.fetch       = s_fetch;
+    h.reject_peer = s_reject;
+    h.pair_put    = s_put;
+    h.pair_floor  = s_floor;
+    g->r = nss_r1_new(cfg, &h);
+    return g->r == NULL ? 1 : 0;
+}
+
+static void rig_stop(rig_t *g)
+{
+    nss_r1_free(g->r);
+    nss_r1_mem_free(g->mem);
+    g->r = NULL;
+    g->mem = NULL;
+}
+
+static bool hash_is(const cmt_light_block_buf_t *b, const tchain_t *c, int h)
+{
+    uint8_t x[CMT_TMHASH_SIZE];
+
+    return cmt_header_hash(b->lb.signed_header->header, x) == CMT_OK &&
+           memcmp(x, c->hash[h], CMT_TMHASH_SIZE) == 0;
+}
+
+/* ══ walk tests ═══════════════════════════════════════════════════════ */
+
+static int t_walk_three_changes(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    cmt_light_block_buf_t *out = cmt_light_block_buf_new();
+    int ret = 1;
+
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_real);
+    hold_all(&g.m.p[0]);
+    if (out == NULL || rig_start(&g, &cfg, true) != 0) goto out;
+
+    T(nss_r1_anchor(g.r, &res) == CMT_OK && res.code == NSS_R1_OK, "anchor");
+    T(nss_r1_trusted_height(g.r) == 1, "trusted = initial height");
+    T(nss_r1_walk_to(g.r, NH, &res) == CMT_OK && res.code == NSS_R1_OK,
+      "walk across three changes");
+    T(nss_r1_trusted_height(g.r) == NH, "trusted = target");
+    /* retained: the anchor and both blocks of each of the three pairs */
+    T(nss_r1_mem_count(g.mem) == 7u, "7 retained blocks");
+    T(nss_r1_mem_height_at(g.mem, 0) == 1 && nss_r1_mem_height_at(g.mem, 1) == 9 &&
+      nss_r1_mem_height_at(g.mem, 2) == 10 && nss_r1_mem_height_at(g.mem, 3) == 17 &&
+      nss_r1_mem_height_at(g.mem, 4) == 18 && nss_r1_mem_height_at(g.mem, 5) == 25 &&
+      nss_r1_mem_height_at(g.mem, 6) == 26, "the retained heights");
+    /* S, S+1, S+2 = 27, 28, 29 from the retained pair at 26 */
+    T(nss_r1_verify_at(g.r, 27, out, &res) == CMT_OK && hash_is(out, &g_real, 27),
+      "S verified from the pair");
+    T(nss_r1_verify_at(g.r, 28, out, &res) == CMT_OK && hash_is(out, &g_real, 28),
+      "S+1 verified");
+    T(nss_r1_verify_at(g.r, 29, out, &res) == CMT_OK && hash_is(out, &g_real, 29),
+      "S+2 verified");
+    /* a height inside a past set is verified from ITS pair, not the newest */
+    T(nss_r1_verify_at(g.r, 13, out, &res) == CMT_OK && hash_is(out, &g_real, 13),
+      "a height inside set B");
+    T(nss_r1_verify_at(g.r, 10, out, &res) == CMT_OK && hash_is(out, &g_real, 10),
+      "a retained height is returned as is");
+    T(nss_r1_verify_at(g.r, NH + 1, out, &res) == CMT_REJECT &&
+      res.code == NSS_R1_BAD_CONFIG, "above the walked height is refused");
+    ret = 0;
+out:
+    rig_stop(&g);
+    cmt_light_block_buf_free(out);
+    return ret;
+}
+
+static int t_anchor_refused(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    static tchain_t other;
+    int set_all_b[NH + 2], h;
+    int ret = 1;
+
+    /* a chain whose height 1 is under set B: its ValidatorsHash is not the
+     * genesis set's */
+    for (h = 0; h < NH + 2; h++) set_all_b[h] = SET_B;
+    if (build_chain(&other, set_all_b, "x", 0) != 0) goto out;
+
+    /* wrong AppHash at the anchor */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_real);
+    hold_all(&g.m.p[0]);
+    cfg.genesis_app_hash[0] ^= 0xFFu;
+    if (rig_start(&g, &cfg, true) != 0) goto out;
+    T(nss_r1_anchor(g.r, &res) == CMT_REJECT && res.code == NSS_R1_FAILED &&
+      res.reason == NSS_R1_WHY_BAD_ANCHOR, "a wrong genesis app hash");
+    T(g.m.p[0].rejected == 1 && g.m.p[0].last_reason == NSS_R1_REJ_BAD_ANCHOR,
+      "the peer is rejected");
+    rig_stop(&g);
+
+    /* wrong validator set */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &other);
+    hold_all(&g.m.p[0]);
+    cfg = base_cfg();
+    if (rig_start(&g, &cfg, true) != 0) goto out;
+    T(nss_r1_anchor(g.r, &res) == CMT_REJECT &&
+      res.reason == NSS_R1_WHY_BAD_ANCHOR, "a foreign validator set");
+    rig_stop(&g);
+
+    /* nobody holds the genesis block */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_real);
+    cfg = base_cfg();
+    if (rig_start(&g, &cfg, true) != 0) goto out;
+    T(nss_r1_anchor(g.r, &res) == CMT_REJECT &&
+      res.reason == NSS_R1_WHY_NO_PEERS, "no holder");
+    ret = 0;
+out:
+    rig_stop(&g);
+    chain_free(&other);
+    return ret;
+}
+
+static int t_forged_set_at_change(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    uint8_t  *forged = NULL;
+    size_t    flen = 0;
+    uint8_t   hh[CMT_TMHASH_SIZE];
+    int ret = 1;
+
+    /* block 10 whose encoded set is Z while its header names B */
+    if (build_block(&forged, &flen, hh, 10, SET_B, SET_B, 0xFu, "app", 0,
+                    g_real.hash[9], SET_Z) != 0) goto out;
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_real);
+    hold_all(&g.m.p[0]);
+    g.m.p[0].override_enc[10] = forged;
+    g.m.p[0].override_len[10] = flen;
+    if (rig_start(&g, &cfg, true) != 0) goto out;
+    T(nss_r1_anchor(g.r, &res) == CMT_OK, "anchor");
+    T(nss_r1_walk_to(g.r, NH, &res) == CMT_REJECT && res.code == NSS_R1_FAILED,
+      "the forged set is not accepted");
+    T(g.m.p[0].rejected >= 1 && g.m.p[0].last_reason == NSS_R1_REJ_BAD_SHAPE,
+      "the peer is rejected for a set that is not its header's");
+    T(nss_r1_trusted_height(g.r) < 10, "the trusted height did not pass 10");
+    ret = 0;
+out:
+    rig_stop(&g);
+    free(forged);
+    return ret;
+}
+
+/* old keys worth > 1/3 but <= 2/3 of the trusted set (A0, A1 of 4) forge a
+ * header at height 20 under the mixed set G, fully signed by G */
+static int t_one_third_forgery(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    uint8_t  *forged = NULL, *anchor = NULL;
+    size_t    flen = 0, alen = 0;
+    uint8_t   hh[CMT_TMHASH_SIZE], ha[CMT_TMHASH_SIZE];
+    cmt_light_block_buf_t *fb = cmt_light_block_buf_new();
+    cmt_light_block_buf_t *ab = cmt_light_block_buf_new();
+    cmt_light_error_t err;
+    cmt_fraction_t third = { 1u, 3u };
+    int ret = 1;
+
+    if (fb == NULL || ab == NULL) goto out;
+    if (build_block(&forged, &flen, hh, 20, SET_G, SET_G, 0xFu, "forged", 0,
+                    NULL, -1) != 0 ||
+        build_block(&anchor, &alen, ha, 1, SET_A, SET_A, 0xFu, "genesis", 0,
+                    NULL, -1) != 0) goto out;
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_real);
+    g.m.p[0].held[1]  = true;
+    g.m.p[0].held[20] = true;
+    g.m.p[0].override_enc[1]  = anchor;
+    g.m.p[0].override_len[1]  = alen;
+    g.m.p[0].override_enc[20] = forged;
+    g.m.p[0].override_len[20] = flen;
+    if (rig_start(&g, &cfg, true) != 0) goto out;
+    T(nss_r1_anchor(g.r, &res) == CMT_OK, "anchor");
+    T(nss_r1_walk_to(g.r, 20, &res) == CMT_REJECT && res.code == NSS_R1_FAILED &&
+      res.reason == NSS_R1_WHY_BAD_STEP, "the forged target is refused at 2/3");
+    T(nss_r1_trusted_height(g.r) == 1, "the trusted height did not move");
+
+    /* the control: the SAME block IS accepted at the reference's default
+     * level 1/3, so this test distinguishes the two levels */
+    T(cmt_light_block_decode(anchor, alen, CMT_BLOCK_PROTOCOL, ab) == CMT_OK &&
+      cmt_light_block_decode(forged, flen, CMT_BLOCK_PROTOCOL, fb) == CMT_OK,
+      "decode the control blocks");
+    T(cmt_light_verify_no_expiry(ab->lb.signed_header, ab->lb.validator_set,
+                                 fb->lb.signed_header, fb->lb.validator_set,
+                                 cfg.now, cfg.max_clock_drift, third,
+                                 CMT_BLOCK_PROTOCOL, &err) == CMT_OK,
+      "control: accepted at 1/3");
+    ret = 0;
+out:
+    rig_stop(&g);
+    free(forged);
+    free(anchor);
+    cmt_light_block_buf_free(fb);
+    cmt_light_block_buf_free(ab);
+    return ret;
+}
+
+static int t_omitted_pair(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    int ret = 1;
+
+    /* peer 0 omits the first change pair (9, 10); peer 1 is complete */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 2;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_all(&g.m.p[1]);
+    g.m.p[0].held[9]  = false;
+    g.m.p[0].held[10] = false;
+    if (rig_start(&g, &cfg, true) != 0) goto out;
+    T(nss_r1_anchor(g.r, &res) == CMT_OK, "anchor");
+    T(nss_r1_walk_to(g.r, NH, &res) == CMT_OK && res.code == NSS_R1_OK,
+      "walked around the omission");
+    T(res.reasks >= 1u, "a gap restart was needed");
+    T(nss_r1_trusted_height(g.r) == NH, "target reached");
+    T(nss_r1_mem_count(g.mem) == 7u, "every pair retained, none skipped");
+    rig_stop(&g);
+
+    /* the omitting peer alone: nothing accepted */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_real);
+    hold_all(&g.m.p[0]);
+    g.m.p[0].held[9]  = false;
+    g.m.p[0].held[10] = false;
+    if (rig_start(&g, &cfg, true) != 0) goto out;
+    T(nss_r1_anchor(g.r, &res) == CMT_OK, "anchor again");
+    T(nss_r1_walk_to(g.r, NH, &res) == CMT_REJECT && res.code == NSS_R1_FAILED,
+      "an omitting peer alone ends FAILED");
+    T(nss_r1_trusted_height(g.r) < NH, "the target was NOT accepted");
+    ret = 0;
+out:
+    rig_stop(&g);
+    return ret;
+}
+
+static int t_answer_rules(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    int ret = 1;
+
+    /* a pair answered in descending order rejects the peer */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_real);
+    hold_all(&g.m.p[0]);
+    g.m.p[0].reversed = true;
+    if (rig_start(&g, &cfg, true) != 0) goto out;
+    T(nss_r1_anchor(g.r, &res) == CMT_OK, "anchor");
+    T(nss_r1_walk_to(g.r, NH, &res) == CMT_REJECT && res.code == NSS_R1_FAILED,
+      "an out-of-order answer is not used");
+    T(g.m.p[0].rejected == 1 && g.m.p[0].last_reason == NSS_R1_REJ_BAD_ANSWER,
+      "the peer is rejected as a bad answer");
+    rig_stop(&g);
+
+    /* the request bound */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_real);
+    hold_all(&g.m.p[0]);
+    cfg = base_cfg();
+    cfg.max_requests = 3;
+    if (rig_start(&g, &cfg, true) != 0) goto out;
+    T(nss_r1_anchor(g.r, &res) == CMT_OK, "anchor under the bound");
+    T(nss_r1_walk_to(g.r, NH, &res) == CMT_REJECT &&
+      res.reason == NSS_R1_WHY_BOUND, "the request bound ends the walk");
+    ret = 0;
+out:
+    rig_stop(&g);
+    return ret;
+}
+
+static int t_recency(void)
+{
+    int ret = 1;
+
+    T(nss_r1_snapshot_recent(100, 120, 50, 5), "S+2 above newest-window+margin");
+    T(!nss_r1_snapshot_recent(10, 120, 50, 5), "an old snapshot is refused");
+    T(nss_r1_snapshot_recent(65, 120, 50, 5) == (65 + 2 >= 120 - 50 + 5),
+      "the boundary is the stated inequality");
+    T(!nss_r1_snapshot_recent(0, 120, 50, 5), "S below 1");
+    ret = 0;
+out:
+    return ret;
+}
+
+/* U-20 */
+static int t_no_expiry(void)
+{
+    cmt_light_block_buf_t *a = cmt_light_block_buf_new();
+    cmt_light_block_buf_t *b = cmt_light_block_buf_new();
+    cmt_light_error_t err;
+    cmt_fraction_t lvl = { 2u, 3u };
+    cmt_time_t century = cmt_time_add_ns((cmt_time_t){ BTIME, 0 },
+                                         (int64_t)3000000000LL * SECOND);
+    int ret = 1;
+
+    if (a == NULL || b == NULL ||
+        cmt_light_block_decode(g_real.enc[1], g_real.len[1], CMT_BLOCK_PROTOCOL, a) != CMT_OK ||
+        cmt_light_block_decode(g_real.enc[2], g_real.len[2], CMT_BLOCK_PROTOCOL, b) != CMT_OK)
+        goto out;
+    /* the reference rule: a trusted header older than the trusting period
+     * is refused */
+    T(cmt_light_verify(a->lb.signed_header, a->lb.validator_set,
+                       b->lb.signed_header, b->lb.validator_set,
+                       (int64_t)48 * 3600 * SECOND, century, 10 * SECOND, lvl,
+                       CMT_BLOCK_PROTOCOL, &err) == CMT_REJECT &&
+      err.code == CMT_LIGHT_ERR_OLD_HEADER_EXPIRED, "the reference refuses it");
+    /* the R1 variant skips ONLY that check */
+    T(cmt_light_verify_no_expiry(a->lb.signed_header, a->lb.validator_set,
+                                 b->lb.signed_header, b->lb.validator_set,
+                                 century, 10 * SECOND, lvl, CMT_BLOCK_PROTOCOL,
+                                 &err) == CMT_OK, "no_expiry accepts it");
+    /* the future-time check still applies: a header after `now` + drift */
+    T(cmt_light_verify_no_expiry(a->lb.signed_header, a->lb.validator_set,
+                                 b->lb.signed_header, b->lb.validator_set,
+                                 cmt_time_add_ns((cmt_time_t){ BTIME, 0 }, 5 * SECOND),
+                                 SECOND, lvl, CMT_BLOCK_PROTOCOL, &err) == CMT_REJECT,
+      "a header from the future is still refused");
+    ret = 0;
+out:
+    cmt_light_block_buf_free(a);
+    cmt_light_block_buf_free(b);
+    return ret;
+}
+
+/* ══ detector tests ═══════════════════════════════════════════════════ */
+
+/* the walk of the primary (peer 0) up to `newest` on chain `c` */
+static int primary_walk(rig_t *g, int64_t newest)
+{
+    nss_r1_result_t res;
+
+    if (nss_r1_anchor(g->r, &res) != CMT_OK) return 1;
+    if (nss_r1_walk_to(g->r, newest, &res) != CMT_OK) return 1;
+    return 0;
+}
+
+static int t_detect_ok(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    int ret = 1;
+
+    cfg.min_match = 2;
+    memset(&g, 0, sizeof(g));
+    g.m.n = 3;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    peer_init(&g.m.p[2], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_all(&g.m.p[1]);
+    hold_pruned(&g.m.p[2], 26);
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 29, NH, &res) == CMT_OK && res.code == NSS_R1_OK,
+      "two honest witnesses agree");
+    T(res.matched == 2u && res.unresolved == 0u, "matched = 2");
+    rig_stop(&g);
+
+    /* no witness */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_real);
+    hold_all(&g.m.p[0]);
+    cfg = base_cfg();
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 29, NH, &res) == CMT_REJECT &&
+      res.code == NSS_R1_FAILED && res.reason == NSS_R1_WHY_NO_WITNESS,
+      "no witness: FAILED");
+    rig_stop(&g);
+
+    /* a lagging witness (benign NOT_FOUND above its own latest) matches
+     * nothing by itself */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 2;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    hold_all(&g.m.p[0]);
+    g.m.p[1].held[1] = true;
+    g.m.p[1].hi = 8;                  /* its own latest height is 8       */
+    cfg = base_cfg();
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 29, NH, &res) == CMT_REJECT &&
+      res.code == NSS_R1_FAILED && res.reason == NSS_R1_WHY_NO_WITNESS &&
+      res.unresolved == 0u, "a lagging witness is benign and matches nothing");
+    ret = 0;
+out:
+    rig_stop(&g);
+    return ret;
+}
+
+static int t_detect_attack(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    int ret = 1, i;
+
+    /* the primary serves the FORGED chain; ONE honest pruned witness */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 2;
+    peer_init(&g.m.p[0], &g_forged);
+    peer_init(&g.m.p[1], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_pruned(&g.m.p[1], 26);
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_trusted_height(g.r) == NH, "the forged chain verifies from the "
+      "pinned genesis (the attacker holds every genesis key)");
+    T(nss_r1_detect(g.r, 27, NH, &res) == CMT_REJECT &&
+      res.code == NSS_R1_ATTACK, "one honest pruned witness detects it");
+    T(res.peer == 1u && res.height == 27 &&
+      memcmp(res.conflict_hash, g_real.hash[27], CMT_TMHASH_SIZE) == 0 &&
+      memcmp(res.primary_hash, g_forged.hash[27], CMT_TMHASH_SIZE) == 0,
+      "the record names the witness, the height and both hashes");
+    rig_stop(&g);
+
+    /* five matching accomplices before the honest witness change nothing:
+     * there is no peer-count rule */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 7;
+    peer_init(&g.m.p[0], &g_forged);
+    for (i = 1; i <= 5; i++) {
+        peer_init(&g.m.p[i], &g_forged);
+        hold_all(&g.m.p[i]);
+    }
+    peer_init(&g.m.p[6], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_pruned(&g.m.p[6], 26);
+    cfg = base_cfg();
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 27, NH, &res) == CMT_REJECT &&
+      res.code == NSS_R1_ATTACK && res.peer == 6u,
+      "five accomplices do not outvote one honest witness");
+    ret = 0;
+out:
+    rig_stop(&g);
+    return ret;
+}
+
+static int t_detect_silent_conflict(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    int ret = 1;
+
+    /* the witness holds ONLY the conflicting block at 27 and answers
+     * nothing else: its conflict cannot be examined from the genesis */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 2;
+    peer_init(&g.m.p[0], &g_forged);
+    peer_init(&g.m.p[1], &g_real);
+    hold_all(&g.m.p[0]);
+    g.m.p[1].held[27] = true;
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 27, NH, &res) == CMT_REJECT &&
+      res.code == NSS_R1_UNRESOLVED,
+      "an unexaminable conflict is UNRESOLVED: not an attack, not adopted");
+    T(res.code != NSS_R1_ATTACK && res.code != NSS_R1_OK, "never ATTACK or OK");
+    ret = 0;
+out:
+    rig_stop(&g);
+    return ret;
+}
+
+static int t_detect_old_target(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    int ret = 1;
+
+    /* the forging primary offers the OLD target 14; the honest pruned
+     * witnesses (window 26..30, latest 30) answer NOT_FOUND at 12 and 14,
+     * below their own latest height: unresolved. An accomplice matches. */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 4;
+    peer_init(&g.m.p[0], &g_forged);
+    peer_init(&g.m.p[1], &g_forged);       /* the accomplice               */
+    peer_init(&g.m.p[2], &g_real);
+    peer_init(&g.m.p[3], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_all(&g.m.p[1]);
+    hold_pruned(&g.m.p[2], 26);
+    hold_pruned(&g.m.p[3], 26);
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, 14) != 0) goto out;
+    T(nss_r1_detect(g.r, 12, 14, &res) == CMT_REJECT &&
+      res.code == NSS_R1_UNRESOLVED && res.unresolved >= 1u,
+      "an old target the honest witnesses cannot answer is not adopted");
+    T(res.matched == 1u, "the accomplice matched, which decides nothing");
+    ret = 0;
+out:
+    rig_stop(&g);
+    return ret;
+}
+
+/* ══ main ═════════════════════════════════════════════════════════════ */
+
+int main(void)
+{
+    int real_sets[NH + 2], forged_sets[NH + 2], h;
+    int rc = 1;
+
+    g_scratch = (cmt_valset_scratch_t *)malloc(sizeof(*g_scratch));
+    if (g_scratch == NULL || build_keys() != 0 || build_sets() != 0) {
+        fprintf(stderr, "fixture keys failed\n");
+        goto out;
+    }
+    for (h = 0; h < NH + 2; h++) {
+        real_sets[h]   = set_real(h);
+        forged_sets[h] = set_forged(h);
+    }
+    if (build_chain(&g_real, real_sets, "real", 0) != 0 ||
+        build_chain(&g_forged, forged_sets, "forged", 3) != 0) {
+        fprintf(stderr, "fixture chains failed\n");
+        goto out;
+    }
+    if (t_walk_three_changes() != 0) goto out;
+    if (t_anchor_refused() != 0) goto out;
+    if (t_forged_set_at_change() != 0) goto out;
+    if (t_one_third_forgery() != 0) goto out;
+    if (t_omitted_pair() != 0) goto out;
+    if (t_answer_rules() != 0) goto out;
+    if (t_recency() != 0) goto out;
+    if (t_no_expiry() != 0) goto out;
+    if (t_detect_ok() != 0) goto out;
+    if (t_detect_attack() != 0) goto out;
+    if (t_detect_silent_conflict() != 0) goto out;
+    if (t_detect_old_target() != 0) goto out;
+    printf("test_ss_r1: PASS (%d checks, epoch length %u)\n", g_checks, EPOCH);
+    rc = 0;
+out:
+    chain_free(&g_real);
+    chain_free(&g_forged);
+    free(g_scratch);
+    return rc;
+}

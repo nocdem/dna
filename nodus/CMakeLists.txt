@@ -334,6 +334,11 @@ set(NODUS_SOURCES
     # State sync AD-6 / SS-3: the worker's synchronous fetches (one light block,
     # one backfill window) over the request table.
     src/witness/nodus_witness_ss_bffetch.c
+    # State sync SS-R: the automatic root R1 (genesis-anchored walk over the
+    # validator-set change heights, the detector over unfiltered witnesses)
+    # and its in-memory pair store (plan §4.3, §4.4, DV-12, DV-14, DV-15).
+    src/witness/nodus_witness_ss_r1.c
+    src/witness/nodus_witness_ss_r1mem.c
 
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every
@@ -2809,6 +2814,10 @@ add_test(NAME test_v2_preflight COMMAND test_v2_preflight)
 add_executable(test_ss_provider tests/test_ss_provider.c)
 target_link_libraries(test_ss_provider nodus dsa nodus crypto)
 add_test(NAME test_ss_provider COMMAND test_ss_provider)
+
+add_executable(test_ss_r1 tests/test_ss_r1.c)
+target_link_libraries(test_ss_r1 nodus dsa nodus crypto)
+add_test(NAME test_ss_r1 COMMAND test_ss_r1)
 
 add_executable(test_ss_backfill tests/test_ss_backfill.c)
 target_link_libraries(test_ss_backfill nodus dsa nodus crypto)
