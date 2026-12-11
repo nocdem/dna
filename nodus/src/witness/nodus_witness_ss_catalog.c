@@ -499,6 +499,13 @@ static const nodus_ss_col_t C_v2_evidence_dupkey[] = {
 static const nodus_ss_col_t C_v2_evidence_pending[] = {
     U("height"), U("hash"), U("bytes"),
 };
+static const nodus_ss_col_t C_v2_attendance_prereset[] = {
+    U("voter_id"), U("signed_count"), U("last_signed_height"),
+    U("boundary_height"),
+};
+static const nodus_ss_col_t C_v2_evidence_body_cache[] = {
+    U("hash"), U("height"), U("bytes"),
+};
 static const nodus_ss_col_t C_v2_trie_dirty[] = {
     U("leg"), U("key"),
 };
@@ -727,6 +734,12 @@ static const nodus_ss_table_t g_catalog[] = {
     /* ── D: node-local state, indexes, legacy tables, stores ── */
     TBL(v2_evidence_pending, D_, FRESH, "node-local, out of every root "
         "(v2_schema.c:3250-3257)"),
+    TBL(v2_attendance_prereset, D_, LAZY, "node-local K24 item 3 capture "
+        "of the pre-reset attendance rows, written in the boundary "
+        "transaction; read only by the producer (plan §5.1.5)"),
+    TBL(v2_evidence_body_cache, D_, LAZY, "node-local: the verified AD-7 "
+        "bodies of a restored node, read only by its own producer (plan "
+        "§5.4.5)"),
     TBL(v2_trie_dirty, D_, FRESH, "empty at a block end"),
     TBL(v2_trie_dirty2, D_, FRESH, "empty at a block end"),
     TBL(v2_trie_shadow_state, D_, FRESH, "shadow run, never touches "

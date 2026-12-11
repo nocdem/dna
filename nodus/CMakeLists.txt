@@ -296,6 +296,9 @@ set(NODUS_SOURCES
     # §5.1.1): the frozen table / column catalog — constant data, read by
     # nothing in the node yet (tests T-CAT / T-RES below).
     src/witness/nodus_witness_ss_catalog.c
+    # State sync SS-1 / SS-4: the canonical snapshot stream — encoder,
+    # chunker and streaming decoder over the catalog (plan §5.1.2, §5.4.2).
+    src/witness/nodus_witness_ss_stream.c
 
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every
@@ -4650,6 +4653,11 @@ if(NODUS_EVM_ENABLED)
         NODUS_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")
     register_witness_test(test_ss_residual)
     set_tests_properties(test_ss_residual PROPERTIES SKIP_RETURN_CODE 77)
+    # State sync SS-1 / SS-4 codec (plan §6 T-Z1, T-ATT, T-NEG decoder half):
+    # two twin chains to the boundary S = 4E on the T-RES fixture (included
+    # from test_ss_residual.c as a library), the K24 attendance capture, the
+    # byte-identical stream, the decoder round trip and its reason codes.
+    register_witness_test(test_ss_stream)
 endif()
 
 # HF-9 T-5, WP2 part (plan §5, §12): the eight keyed Patricia tries — S20

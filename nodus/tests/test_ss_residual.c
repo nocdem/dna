@@ -1563,6 +1563,10 @@ static int clone_open(fixture_t *dst, const char *tag, const fixture_t *a) {
 
 /* ══ main ════════════════════════════════════════════════════════════════ */
 
+/* test_ss_roundtrip.c (T-RT) includes this file as a fixture library: with
+ * SS_FIXTURE_LIB defined the chain fixture, the block items and `run` are
+ * available and this test's own main is left out. */
+#ifndef SS_FIXTURE_LIB
 int main(void) {
     fixture_t A, B;
     uint64_t iv = 0, divh = 0;
@@ -1799,3 +1803,4 @@ int main(void) {
            N_MUT);
     return 0;
 }
+#endif /* SS_FIXTURE_LIB */
