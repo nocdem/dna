@@ -315,6 +315,9 @@ set(NODUS_SOURCES
     # State sync SS-4: pool note tree rebuilt from the rows and the nullifier
     # log replay (plan §3.2, §5.4 item 3 d / f).
     src/witness/nodus_witness_ss_pools.c
+    # State sync SS-3 / SS-4: the backfill walk's emit_row / rooted id written
+    # onto the restore database (plan §5.3 item 4, §5.4 item 4).
+    src/witness/nodus_witness_ss_join.c
 
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every

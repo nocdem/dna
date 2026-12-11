@@ -58,6 +58,7 @@
 #include "test_ss_roundtrip.c"
 
 #include "witness/nodus_witness_ss_unit.h"
+#include "witness/nodus_witness_ss_join.h"
 #include "witness/nodus_witness_v2_preflight.h"
 #include "dnac/cmt_bsync_reactor.h"
 
@@ -416,6 +417,80 @@ int main(void) {
                    state.validators.validators_len);
             free(st4);
             free(m2); free(m3);
+
+            /* the SS-3 walk's emit_row, as the joiner wires it
+             * (nodus_witness_ss_join.h): one more row below `lo`, written
+             * through nodus_ss_bf_store_emit - BlockMeta, commit, validator
+             * set, the v2_blocks row with global_root = the AppHash handed
+             * to the store, and the next app hash taken from the header */
+            {
+                const int64_t h = lo - 1;
+                nodus_ss_bf_store_t bs;
+                nodus_cmt_block_meta_t *mb = calloc(1, sizeof(*mb));
+                bool fb = false;
+                cmt_commit_t cmb;
+                uint8_t anchor[64];
+                memset(anchor, 0x5A, 64);
+                UCHECK(mb && nodus_cmt_bs_load_block_meta(&sa, h, mb, &fb) ==
+                       CMT_OK && fb, "load the original's meta %lld",
+                       (long long)h);
+                memset(&cmb, 0, sizeof(cmb));
+                cmb.height = h;
+                cmb.block_id = mb->block_id;
+                cmb.signatures = &absent_sig;
+                cmb.signatures_cap = 1;
+                cmb.signatures_len = 1;
+                UCHECK(nodus_ss_bf_store_open(&bs, R.w, anchor) == 0,
+                       "open the backfill store on R");
+                nodus_ss_bf_row_t row;
+                memset(&row, 0, sizeof(row));
+                row.height = h;
+                row.header = &mb->header;
+                row.commit = &cmb;
+                row.set = &state.validators;
+                memcpy(row.block_hash, mb->block_id.hash, 64);
+                row.priorities_unbound = true;
+                uint8_t rid[64];
+                bool rf = true;
+                UCHECK(nodus_ss_bf_store_rooted_id(&bs, h, rid, &rf) == CMT_OK
+                       && !rf, "no rooted id for a height with no v2_blocks row");
+                UCHECK(nodus_ss_bf_store_emit(&bs, &row) == CMT_OK,
+                       "emit_row writes the row");
+                UCHECK(nodus_ss_bf_store_close(&bs, true) == 0, "commit");
+                int64_t low2 = -1;
+                UCHECK(nodus_cmt_ss_backfill_low(&sr, &low2) == CMT_OK &&
+                       low2 == h, "backfill_low follows the emitted row "
+                       "(%lld)", (long long)low2);
+                uint8_t grow[64], gid[64], hh[CMT_TMHASH_SIZE];
+                int got = 0;
+                sqlite3_stmt *q = NULL;
+                if (sqlite3_prepare_v2(R.w->db, "SELECT global_root, block_id "
+                        "FROM v2_blocks WHERE global_height = ?1", -1, &q,
+                        NULL) == SQLITE_OK) {
+                    sqlite3_bind_int64(q, 1, h);
+                    if (sqlite3_step(q) == SQLITE_ROW) {
+                        memcpy(grow, sqlite3_column_blob(q, 0), 64);
+                        memcpy(gid, sqlite3_column_blob(q, 1), 64);
+                        got = 1;
+                    }
+                }
+                if (q) sqlite3_finalize(q);
+                UCHECK(got && cmt_header_hash(&mb->header, hh) == CMT_OK &&
+                       memcmp(grow, anchor, 64) == 0 &&
+                       memcmp(gid, hh, 64) == 0,
+                       "v2_blocks(h): global_root = the AppHash handed to "
+                       "the store, block_id = the header hash");
+                UCHECK(bs.rows == 1 && mb->header.app_hash_len == 64 &&
+                       memcmp(bs.app_hash_after, mb->header.app_hash, 64) == 0,
+                       "the next row's app hash is this header's AppHash");
+                nodus_ss_bf_store_t bs2;
+                UCHECK(nodus_ss_bf_store_open(&bs2, R.w, anchor) == 0, "reopen");
+                UCHECK(nodus_ss_bf_store_rooted_id(&bs2, h, rid, &rf) == CMT_OK
+                       && rf && memcmp(rid, hh, 64) == 0,
+                       "rooted_block_id answers from the v2_blocks row");
+                (void)nodus_ss_bf_store_close(&bs2, true);
+                free(mb);
+            }
 
             /* prune: unexpired evidence deletes nothing */
             UCHECK(nodus_cmt_ss_backfill_prune(&sr, &state) == CMT_OK &&

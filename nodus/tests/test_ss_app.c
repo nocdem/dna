@@ -382,6 +382,18 @@ static void part1(void) {
         r = nodus_ss_pools_verify(D.w, det, sizeof(det));
         ACHECK(r == 1 && strstr(det, "nullifier"),
                "a forged nullifier: the replayed log differs (%d: %s)", r, det);
+        /* an unexpected schema version must FAIL, not pass silently (the
+         * startup check it delegates to skips versions it does not know) */
+        ACHECK(sqlite3_exec(D.w->db, "UPDATE v2_pool_nullifiers SET nullifier "
+               "= x'4040404040404040404040404040404040404040404040404040404040404040'"
+               " WHERE position = 0", NULL, NULL, NULL) == SQLITE_OK,
+               "restore the nullifier");
+        ACHECK(nodus_ss_pools_verify(D.w, det, sizeof(det)) == 0, "verifies");
+        ACHECK(sqlite3_exec(D.w->db, "PRAGMA user_version = 23", NULL, NULL,
+                            NULL) == SQLITE_OK, "set an unknown version");
+        r = nodus_ss_pools_verify(D.w, det, sizeof(det));
+        ACHECK(r == -1 && strstr(det, "schema version 23"),
+               "an unknown schema version fails closed (%d: %s)", r, det);
         fx_close(&D);
     }
 

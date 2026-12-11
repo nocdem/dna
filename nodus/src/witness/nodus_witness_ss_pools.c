@@ -6,6 +6,7 @@
 
 #include "witness/nodus_witness_ss_pools.h"
 #include "witness/nodus_witness_v2_pools.h"
+#include "witness/nodus_witness_v2_schema.h"
 
 #include "crypto/utils/qgp_log.h"
 #include "crypto/zk/field_goldilocks.h"
@@ -130,6 +131,19 @@ out:
 
 int nodus_ss_pools_verify(nodus_witness_t *R, char *detail, size_t detail_cap) {
     if (!R || !R->db) return -1;
+    /* nodus_witness_v2_pools_startup_check returns 0 WITHOUT checking when
+     * the schema version is not in its own accepted list; a restore must not
+     * pass on that silence. Restore databases are S22 (a version in the
+     * list); any other version is refused here until this check is
+     * re-derived for it. */
+    uint32_t ver = 0;
+    if (nodus_witness_db_schema_version(R, &ver) != 0 ||
+        ver != NODUS_V2_SCHEMA_VERSION_S22) {
+        if (detail && detail_cap)
+            snprintf(detail, detail_cap, "schema version %u: the nullifier "
+                     "replay is verified only on S22", (unsigned)ver);
+        return -1;
+    }
     sqlite3_stmt *st = NULL;
     uint32_t doms[64], pools[64];
     size_t n = 0;
