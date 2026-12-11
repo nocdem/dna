@@ -312,8 +312,8 @@ nodus_read_svc_t *nodus_witness_read_svc_of(const nodus_witness_t *w);
  * height, plus the initial height when its rows are still held, ascending.
  * Backfilled rows below the base are NEVER served (U-8): the base is read
  * inside the answer's read transaction and tested before any row is read.
- * SS-R HOOK (retained R1 change-height pairs, plan §4.3.3): `extra_held`
- * of nodus_ss_bf_serve_range, NULL here.
+ * SS-R HOOK (retained R1 change-height pairs, plan §4.3.3): `next_held`
+ * of nodus_ss_bf_serve_range, an enumerator, NULL here.
  *
  * COST ACCOUNTING = LIGHT BLOCKS BUILT. A request of `count` heights costs
  * `count` tokens at admission from BOTH the node-wide bucket and the
@@ -362,10 +362,10 @@ typedef struct {
     /** Monotonic nanoseconds; NULL = CLOCK_MONOTONIC. */
     int64_t (*now_ns)(void *ctx);
     void   *now_ctx;
-} nodus_ss_bf_limits_t;
+} nodus_ss_bf_svc_limits_t;
 
 /** The defaults above. */
-void nodus_ss_bf_limits_default(nodus_ss_bf_limits_t *l);
+void nodus_ss_bf_svc_limits_default(nodus_ss_bf_svc_limits_t *l);
 
 typedef struct nodus_ss_bf_svc nodus_ss_bf_svc_t;
 
@@ -390,7 +390,7 @@ typedef struct {
 /** Start the pool on the database file `db_path`. NULL on bad limits or any
  *  failure (every reader opens its own SQLITE_OPEN_READONLY connection). */
 nodus_ss_bf_svc_t *nodus_ss_bf_svc_new(const char *db_path,
-                                       const nodus_ss_bf_limits_t *limits);
+                                       const nodus_ss_bf_svc_limits_t *limits);
 
 typedef enum {
     NODUS_SS_BF_SUBMIT_OK            = 0,
@@ -436,14 +436,20 @@ void nodus_ss_bf_svc_free(nodus_ss_bf_svc_t *svc);
 /** The build, exposed for the tests and used by the readers: answer `req`
  *  on `db` INSIDE the caller's open read transaction. Writes the encoded
  *  response message into a malloc'd `*msg` (the caller frees). `*built` =
- *  light blocks built. `extra_held(ctx, h)` (NULL = none) is the SS-R hook:
- *  heights below the base the node holds as retained change pairs. @return 0,
- *  or -1 when the read or the build failed (the caller answers BUSY). */
+ *  light blocks built, `*examined` = heights examined (store reads); both
+ *  optional. WORK IS BOUNDED BY HEIGHTS EXAMINED: at most
+ *  max_count x NSS_BF_EXAM_FACTOR per request, however many are absent.
+ *  `next_held(ctx, from)` (NULL = none) is the SS-R hook, an ENUMERATOR: the
+ *  least height >= from, below the base, the node holds as a retained change
+ *  pair (0 = none); it is called once per candidate, never once per height.
+ *  @return 0; 1 = the examined bound ran out before any block (the caller
+ *  answers BUSY; `more` alone could not tell the asker where to continue);
+ *  -1 when the read or the build failed (BUSY too). */
 int nodus_ss_bf_serve_range(sqlite3 *db, int64_t initial_height,
                             const nss_bf_req_t *req,
-                            bool (*extra_held)(void *ctx, int64_t h),
+                            int64_t (*next_held)(void *ctx, int64_t from),
                             void *extra_ctx, uint8_t **msg, size_t *msg_len,
-                            unsigned *built);
+                            unsigned *built, unsigned *examined);
 
 /* ── the witness binding (the loop) ──────────────────────────────────── */
 

@@ -331,6 +331,9 @@ set(NODUS_SOURCES
     # joiner's request table (the serving pool is in nodus_witness_read_svc.c).
     src/witness/nodus_witness_ss_bfwire.c
     src/witness/nodus_witness_ss_bfclient.c
+    # State sync AD-6 / SS-3: the worker's synchronous fetches (one light block,
+    # one backfill window) over the request table.
+    src/witness/nodus_witness_ss_bffetch.c
 
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every

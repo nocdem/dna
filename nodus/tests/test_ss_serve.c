@@ -61,6 +61,8 @@
 
 #include "witness/nodus_witness_read_svc.h"
 #include "witness/nodus_witness_cmt_store.h"
+#include "witness/nodus_witness_ss_bfclient.h"
+#include "witness/nodus_witness_ss_bffetch.h"
 #include "witness/nodus_witness_ss_bfwire.h"
 #include "witness/nodus_witness_ss_unit.h"   /* nodus_cmt_ss_backfill_put */
 
@@ -75,6 +77,7 @@
 
 #include <ftw.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sqlite3.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -252,7 +255,7 @@ static int publish_tip(fx_t *f, int64_t base, int64_t tip) {
     return 0;
 }
 
-static int fx_open(fx_t *f) {
+static int fx_init(fx_t *f) {
     memset(f, 0, sizeof(*f));
     snprintf(f->dir, sizeof(f->dir), "/tmp/ss_serve_XXXXXX");
     if (!mkdtemp(f->dir)) return -1;
@@ -274,6 +277,11 @@ static int fx_open(fx_t *f) {
     uint8_t z[CMT_TMHASH_SIZE];
     pat(z, sizeof(z), 0x01);
     set_block_id(&f->prev_bid, z, 0x02);
+    return 0;
+}
+
+static int fx_open(fx_t *f) {
+    if (fx_init(f) != 0) return -1;
     for (int64_t h = 1; h <= TIP0; h++)
         if (put_height(f, h) != 0) return -1;
     return publish_tip(f, BASE, TIP0);
@@ -335,7 +343,9 @@ static void decode_answer(const uint8_t *msg, size_t len, ans_t *a) {
 }
 
 /* serve on a fresh read-only connection inside one read transaction */
-static int serve_ro(const fx_t *f, int64_t initial, nss_bf_req_t q, ans_t *a) {
+static int serve_ro_ex(const fx_t *f, int64_t initial, nss_bf_req_t q, ans_t *a,
+                       int64_t (*hk)(void *, int64_t), void *hctx,
+                       unsigned *examined) {
     sqlite3 *ro = NULL;
     uint8_t *msg = NULL;
     size_t len = 0;
@@ -344,7 +354,8 @@ static int serve_ro(const fx_t *f, int64_t initial, nss_bf_req_t q, ans_t *a) {
     if (sqlite3_open_v2(f->path, &ro, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK)
         return -1;
     if (exec(ro, "BEGIN") == SQLITE_OK && exec(ro, "SELECT 1 FROM sqlite_master LIMIT 1") == SQLITE_OK) {
-        rc = nodus_ss_bf_serve_range(ro, initial, &q, NULL, NULL, &msg, &len, &built);
+        rc = nodus_ss_bf_serve_range(ro, initial, &q, hk, hctx, &msg, &len, &built,
+                                     examined);
         exec(ro, "ROLLBACK");
     }
     sqlite3_close(ro);
@@ -355,6 +366,10 @@ static int serve_ro(const fx_t *f, int64_t initial, nss_bf_req_t q, ans_t *a) {
     }
     free(msg);
     return rc;
+}
+
+static int serve_ro(const fx_t *f, int64_t initial, nss_bf_req_t q, ans_t *a) {
+    return serve_ro_ex(f, initial, q, a, NULL, NULL, NULL);
 }
 
 static bool consecutive(const ans_t *a) {
@@ -411,6 +426,69 @@ static void t_build(fx_t *f) {
     q = (nss_bf_req_t){ 10, TIP0 - 7, TIP0 + 9, 8 };
     CHECK(serve_ro(f, 0, q, &a) == 0 && a.n == 8 && !a.more,
           "a full window that ends at the tip says no more (more=%d)", (int)a.more);
+}
+
+/* ══ the work bound: heights EXAMINED, not only blocks built ═══════════ */
+
+static int g_hk_calls;
+static int64_t hk_pairs(void *ctx, int64_t from) {
+    static const int64_t held[2] = { 500, 501 };
+    (void)ctx;
+    g_hk_calls++;
+    for (int i = 0; i < 2; i++)
+        if (held[i] >= from) return held[i];
+    return 0;
+}
+
+static void t_bounded_scan(void) {
+    enum { T = 1000000 };
+    fx_t g;
+    ans_t a;
+    unsigned ex = 0;
+    int rc;
+    if (fx_init(&g) != 0) { CHECK(0, "sparse fixture"); fx_close(&g); return; }
+    /* a PRUNED store: base T, tip T+100; rows only at 500, 501 (retained
+     * change pairs), T, T+1 and T+100 - a gap of 98 heights between */
+    const int64_t rows[] = { 500, 501, T, T + 1, T + 100 };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
+        if (put_height(&g, rows[i]) != 0) CHECK(0, "put %lld", (long long)rows[i]);
+    CHECK(publish_tip(&g, T, T + 100) == 0, "publish");
+
+    /* A: [1, base-1], nothing held below the base: ZERO store reads, ZERO
+     * hook calls, a valid empty answer, no `more` */
+    g_hk_calls = 0;
+    rc = serve_ro_ex(&g, 0, (nss_bf_req_t){ 1, 1, T - 1, 8 }, &a, NULL, NULL, &ex);
+    CHECK(rc == 0 && a.n == 0 && !a.more && !a.bad && ex == 0,
+          "A: [1,base-1] examined %u (rc %d, n %zu)", ex, rc, a.n);
+    /* B: the SS-R enumerator: one call per candidate (+ the end), two reads */
+    g_hk_calls = 0;
+    rc = serve_ro_ex(&g, 0, (nss_bf_req_t){ 2, 1, T - 1, 8 }, &a, hk_pairs, NULL, &ex);
+    CHECK(rc == 0 && a.n == 2 && a.heights[0] == 500 && a.heights[1] == 501 &&
+          !a.more && ex == 2 && g_hk_calls == 3,
+          "B: enumerator: %zu blocks, examined %u, %d hook calls (not ~%d)", a.n,
+          ex, g_hk_calls, T);
+    /* C: the initial height, absent here: one read */
+    rc = serve_ro_ex(&g, 1, (nss_bf_req_t){ 3, 1, T - 1, 8 }, &a, NULL, NULL, &ex);
+    CHECK(rc == 0 && a.n == 0 && !a.more && ex == 1, "C: examined %u", ex);
+    /* D: a gap above the base longer than the bound: BUSY (rc 1), reads
+     * capped at max_count x NSS_BF_EXAM_FACTOR = 32 */
+    rc = serve_ro_ex(&g, 0, (nss_bf_req_t){ 4, T + 2, T + 100, 8 }, &a, NULL, NULL, &ex);
+    CHECK(rc == 1 && ex == 8 * NSS_BF_EXAM_FACTOR,
+          "D: gap: rc %d, examined %u of a 99-height range", rc, ex);
+    /* E: blocks found, then the gap: the bound stops the scan and `more` says
+     * held heights may remain */
+    rc = serve_ro_ex(&g, 0, (nss_bf_req_t){ 5, T, T + 100, 8 }, &a, NULL, NULL, &ex);
+    CHECK(rc == 0 && a.n == 2 && a.heights[0] == T && a.heights[1] == T + 1 &&
+          a.more && ex == 8 * NSS_BF_EXAM_FACTOR,
+          "E: n %zu more %d examined %u", a.n, (int)a.more, ex);
+    /* F: the bound scales with max_count: 2 x 4 = 8 reads */
+    rc = serve_ro_ex(&g, 0, (nss_bf_req_t){ 6, T + 50, T + 100, 2 }, &a, NULL, NULL, &ex);
+    CHECK(rc == 1 && ex == 2 * NSS_BF_EXAM_FACTOR, "F: examined %u", ex);
+    /* G: the tip itself is reachable: a range ending at it, short gap-free */
+    rc = serve_ro_ex(&g, 0, (nss_bf_req_t){ 7, T + 100, T + 100, 8 }, &a, NULL, NULL, &ex);
+    CHECK(rc == 0 && a.n == 1 && a.heights[0] == T + 100 && !a.more && ex == 1,
+          "G: the tip");
+    fx_close(&g);
 }
 
 /* ══ the pool: a hook that holds readers inside their transaction ═══════ */
@@ -483,9 +561,9 @@ static void drain(nodus_ss_bf_svc_t *svc, sink_t *s, int want) {
 static int64_t g_now;
 static int64_t clock_cb(void *ctx) { (void)ctx; return __atomic_load_n(&g_now, __ATOMIC_ACQUIRE); }
 
-static nodus_ss_bf_limits_t limits(unsigned readers, unsigned qcap) {
-    nodus_ss_bf_limits_t l;
-    nodus_ss_bf_limits_default(&l);
+static nodus_ss_bf_svc_limits_t limits(unsigned readers, unsigned qcap) {
+    nodus_ss_bf_svc_limits_t l;
+    nodus_ss_bf_svc_limits_default(&l);
     l.readers = readers;
     l.queue_cap = qcap;
     l.now_ns = clock_cb;
@@ -501,7 +579,7 @@ static nss_bf_req_t rq(uint64_t id, int64_t from, int64_t to, uint32_t cnt) {
 }
 
 static void t_bounds(fx_t *f) {
-    nodus_ss_bf_limits_t l = limits(2, 6);
+    nodus_ss_bf_svc_limits_t l = limits(2, 6);
     l.peers_max = 4;
     l.peer_inflight_max = 2;
     nodus_ss_bf_svc_t *svc = nodus_ss_bf_svc_new(f->path, &l);
@@ -554,7 +632,7 @@ static void t_bounds(fx_t *f) {
 }
 
 static void t_round_robin(fx_t *f) {
-    nodus_ss_bf_limits_t l = limits(1, 8);
+    nodus_ss_bf_svc_limits_t l = limits(1, 8);
     l.peers_max = 4;
     l.peer_inflight_max = 2;
     nodus_ss_bf_svc_t *svc = nodus_ss_bf_svc_new(f->path, &l);
@@ -591,7 +669,7 @@ static void t_round_robin(fx_t *f) {
 
 /* the per-requester bucket (the node-wide one is generous) */
 static void t_rate_peer(fx_t *f) {
-    nodus_ss_bf_limits_t l = limits(1, 8);
+    nodus_ss_bf_svc_limits_t l = limits(1, 8);
     l.peer_rate = 4; l.peer_burst = 4;           /* builds per second, depth */
     nodus_ss_bf_svc_t *svc = nodus_ss_bf_svc_new(f->path, &l);
     CHECK(svc != NULL, "pool");
@@ -628,7 +706,7 @@ static void t_rate_peer(fx_t *f) {
 
 /* the node-wide bucket (the per-requester ones are generous) */
 static void t_rate_node(fx_t *f) {
-    nodus_ss_bf_limits_t l = limits(1, 8);
+    nodus_ss_bf_svc_limits_t l = limits(1, 8);
     l.node_rate = 6; l.node_burst = 6;
     nodus_ss_bf_svc_t *svc = nodus_ss_bf_svc_new(f->path, &l);
     CHECK(svc != NULL, "pool");
@@ -655,7 +733,7 @@ static void t_rate_node(fx_t *f) {
 }
 
 static void t_held_bytes(fx_t *f) {
-    nodus_ss_bf_limits_t l = limits(1, 4);
+    nodus_ss_bf_svc_limits_t l = limits(1, 4);
     l.held_bytes_max = 1000;                /* below one 4-block answer */
     nodus_ss_bf_svc_t *svc = nodus_ss_bf_svc_new(f->path, &l);
     CHECK(svc != NULL, "pool");
@@ -671,11 +749,151 @@ static void t_held_bytes(fx_t *f) {
     nodus_ss_bf_svc_free(svc);
 }
 
+/* ══ T-LOOP: serve -> request table -> fetch -> the backfill walk ═══════ */
+
+typedef struct {
+    nss_bf_client_t *c;
+    nodus_ss_bf_svc_t *svc;
+    volatile int stop;
+    int delivered_busy;
+} loop_t;
+
+/* the production glue of nodus_witness_ss_bf_receive, minus the 4004 host:
+ * a request goes to the pool as peer "SRV", a refusal is answered BUSY */
+static bool lp_send(void *ctx, const char *peer, const uint8_t *msg, size_t len) {
+    loop_t *l = ctx;
+    nss_bf_req_t q;
+    (void)peer;
+    if (nss_bf_req_decode(msg, len, &q) != 0) return false;
+    if (nodus_ss_bf_svc_submit(l->svc, "SRV", &q, 1) != NODUS_SS_BF_SUBMIT_OK) {
+        uint8_t b[32];
+        nss_bf_resp_t r;
+        memset(&r, 0, sizeof(r));
+        r.request_id = q.request_id;
+        r.busy = true;
+        size_t n = nss_bf_resp_encode(&r, b, sizeof(b));
+        l->delivered_busy++;
+        (void)nss_bf_client_receive(l->c, "SRV", b, n);
+    }
+    return true;
+}
+static bool lp_has(void *ctx, const char *peer) { (void)ctx; return strcmp(peer, "SRV") == 0; }
+static size_t lp_peers(void *ctx, char (*ids)[NSS_BFC_PEER_CAP], size_t cap) {
+    (void)ctx;
+    if (cap < 1) return 0;
+    snprintf(ids[0], NSS_BFC_PEER_CAP, "SRV");
+    return 1;
+}
+static void lp_deliver(void *user, const char *peer, const uint8_t *msg, size_t len) {
+    loop_t *l = user;
+    (void)nss_bf_client_receive(l->c, peer, msg, len);
+}
+static void *lp_thread(void *a) {
+    loop_t *l = a;
+    nss_bf_io_t io = { l, lp_send, lp_has, lp_peers };
+    while (!l->stop) {                       /* the "loop": pump and poll */
+        nss_bf_client_pump(l->c, &io);
+        nodus_ss_bf_svc_poll(l->svc, lp_deliver, l);
+        sched_yield();
+    }
+    return NULL;
+}
+
+typedef struct { int64_t heights[64]; size_t n; int bad; } rows_t;
+/* the walk hands ONE ctx to fetch and emit_row: the fetcher is the first
+ * member, so nss_bf_fetch_window reads the same pointer as the fetcher */
+typedef struct { nss_bf_fetch_t fe; rows_t rows; } lpctx_t;
+static int lp_emit(void *ctx, const nodus_ss_bf_row_t *row) {
+    rows_t *r = &((lpctx_t *)ctx)->rows;
+    if (r->n < 64) r->heights[r->n] = row->height;
+    r->n++;
+    if (!row->priorities_unbound || row->header->height != row->height ||
+        memcmp(row->block_hash, row->commit->block_id.hash, CMT_TMHASH_SIZE) != 0)
+        r->bad++;
+    return CMT_OK;
+}
+
+static void t_loop(fx_t *f) {
+    nodus_ss_bf_svc_limits_t l = limits(2, 8);
+    nodus_ss_bf_svc_t *svc = nodus_ss_bf_svc_new(f->path, &l);
+    nss_bf_client_t *c = nss_bf_client_new();
+    CHECK(svc && c, "pool and client");
+    if (!svc || !c) return;
+    loop_t lp = { c, svc, 0, 0 };
+    pthread_t th;
+    pthread_create(&th, NULL, lp_thread, &lp);
+    /* the worker (this thread) needs the peer snapshot the loop publishes */
+    char ids[2][NSS_BFC_PEER_CAP];
+    for (long i = 0; nss_bf_client_peers(c, ids, 2) == 0 && i < 400000000L; i++)
+        sched_yield();
+    lpctx_t *X = calloc(1, sizeof(*X));
+    nss_bf_fetch_t *fe_p = &X->fe;
+    nss_bf_fetch_init(fe_p, c, CMT_BLOCK_PROTOCOL);
+#define fe (*fe_p)
+    CHECK(fe.n_peers == 1, "one peer in the snapshot");
+
+    /* one light block through the provider row */
+    cmt_light_block_buf_t *one = cmt_light_block_buf_new();
+    cmt_light_provider_error_t perr;
+    CHECK(nss_bf_fetch_light_block(&fe, 0, BASE + 4, one, &perr) == CMT_OK &&
+          one->header.height == BASE + 4, "light_block(BASE+4) through 0x62");
+    CHECK(nss_bf_fetch_light_block(&fe, 0, 3, one, &perr) == CMT_REJECT &&
+          perr.code == CMT_LIGHT_PROVIDER_ERR_LIGHT_BLOCK_NOT_FOUND,
+          "a backfilled row below the base: NOT_FOUND, not served");
+    CHECK(nss_bf_fetch_light_block(&fe, 0, 0, one, &perr) == CMT_REJECT &&
+          perr.code == CMT_LIGHT_PROVIDER_ERR_LIGHT_BLOCK_NOT_FOUND,
+          "height 0 (latest) is not an AD-5 request");
+    cmt_light_block_buf_free(one);
+
+    /* the backfill walk over the whole path: anchor = header(tip) */
+    nodus_ss_bf_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.chain_id = (const uint8_t *)CHAIN_ID;
+    cfg.chain_id_len = strlen(CHAIN_ID);
+    cfg.block_protocol = CMT_BLOCK_PROTOCOL;
+    cfg.limits = (nodus_ss_bf_limits_t){ NSS_BF_M, 1000, 1000, 1000, 1000 };
+    nodus_ss_bf_host_t host;
+    memset(&host, 0, sizeof(host));
+    host.ctx = X;
+    host.peer_count = fe.n_peers;
+    host.fetch = nss_bf_fetch_window;
+    host.reject_peer = nss_bf_fetch_reject;
+    host.emit_row = lp_emit;
+    nodus_ss_bf_result_t res;
+    int rc = nodus_ss_bf_run(&cfg, &host, &f->b->header, BASE, &res);
+    CHECK(rc == CMT_OK && res.code == NODUS_SS_BF_OK,
+          "the backfill walk over 0x62 finished (rc %d code %d next %lld)", rc,
+          res.code, (long long)res.next_height);
+    lp.stop = 1;
+    pthread_join(th, NULL);
+    nodus_ss_bf_counters_t cn = nodus_ss_bf_svc_counters(svc);
+    CHECK(cn.loop_runs == 0 && cn.built >= (uint64_t)(TIP0 - 1 - BASE + 1),
+          "built %llu blocks, none on the creating thread",
+          (unsigned long long)cn.built);
+    CHECK(res.blocks_received == (uint64_t)(TIP0 - BASE) && res.requests >= 4,
+          "29 heights in windows of M (%llu blocks, %llu requests)",
+          (unsigned long long)res.blocks_received, (unsigned long long)res.requests);
+    CHECK(X->rows.n == (size_t)(TIP0 - BASE) && X->rows.bad == 0 &&
+          X->rows.heights[0] == TIP0 - 1 &&
+          X->rows.heights[X->rows.n - 1] == BASE,
+          "every height TIP-1 .. BASE emitted once, top down, verified (%zu rows, "
+          "%d bad)", X->rows.n, X->rows.bad);
+    printf("T-SERVE loop: backfill %llu blocks in %llu requests over the "
+           "0x62 table (busy answers seen: %llu, silent: %llu)\n",
+           (unsigned long long)res.blocks_received,
+           (unsigned long long)res.requests, (unsigned long long)fe.busy_seen,
+           (unsigned long long)fe.silent);
+#undef fe
+    free(X);
+    nss_bf_client_free(c);
+    nodus_ss_bf_svc_free(svc);
+}
+
 /* ══ U-19 ═══════════════════════════════════════════════════════════════ */
 
 static void t_u19(fx_t *f) {
     enum { K = 120 };
-    nodus_ss_bf_limits_t l = limits(2, 6);
+    nodus_ss_bf_svc_limits_t l = limits(2, 6);
     l.peers_max = 8;
     l.peer_inflight_max = 2;
     nodus_ss_bf_svc_t *svc = nodus_ss_bf_svc_new(f->path, &l);
@@ -791,6 +1009,8 @@ int main(void) {
         return 1;
     }
     t_build(&f);
+    t_bounded_scan();
+    t_loop(&f);
     t_bounds(&f);
     t_round_robin(&f);
     t_rate_peer(&f);

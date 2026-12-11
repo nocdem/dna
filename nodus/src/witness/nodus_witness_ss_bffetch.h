@@ -1,0 +1,90 @@
+/**
+ * @file nodus_witness_ss_bffetch.h
+ * @brief State sync AD-6 / SS-3: the joiner worker's synchronous fetches over
+ *        the 0x62 request table (nodus_witness_ss_bfclient.h) - one light
+ *        block from one peer (the light provider's `light_block`) and one
+ *        window from one peer (the backfill walk's `fetch`). Plan
+ *        docs/plans/approved/2026-12-10-statesync.md §2.4 AD-5 / AD-6, §5.3
+ *        items 4 and 5.
+ *
+ * RUNS ON THE JOINER'S WORKER THREAD ONLY (it blocks, bounded). It never
+ * touches the witness or the host: the request table is the whole interface.
+ *
+ * WHAT IS CHECKED HERE. Only that a response is a well-formed envelope for
+ * the request, that it holds at most the count asked, that every light block
+ * DECODES (cmt_light_block_decode: LightBlock.ValidateBasic against the
+ * block protocol) and, for a single block, that its header height is the one
+ * asked. Everything an answer must satisfy to be TRUSTED (the hash chain, the
+ * heights outside the range, out of order, duplicated, above the count, the
+ * signatures) is the verifier's: nodus_ss_bf_run for a backfill window (its
+ * reasons BAD_ANSWER / BAD_HEADER / ...), the light client for a root path.
+ * The four bad-answer rules of plan §5.3.5 are therefore enforced once, in
+ * nodus_ss_bf_run (it already owns them), not a second time here.
+ *
+ * BUSY AND SILENCE. A responder that answers BUSY (a bound, or it serves
+ * nothing) or does not answer inside the deadline is not a liar: the fetch
+ * waits `busy_wait_ns` (a real wait on the worker, which is how a token
+ * bucket refills) and asks the SAME peer again, up to `busy_retries` times,
+ * then reports "no usable answer" (CMT_REJECT, NO_RESPONSE), which the walk
+ * treats as "do not ask this peer again" without blaming it.
+ *
+ * Copyright (c) 2026 nocdem - SPDX-License-Identifier: Apache-2.0
+ */
+
+#ifndef NODUS_WITNESS_SS_BFFETCH_H
+#define NODUS_WITNESS_SS_BFFETCH_H
+
+#include "witness/nodus_witness_ss_backfill.h"
+#include "witness/nodus_witness_ss_bfclient.h"
+
+#include "dnac/cmt_light_provider.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    nss_bf_client_t *client;
+    char     peers[NSS_BFC_PEERS_MAX][NSS_BFC_PEER_CAP];  /* snapshot       */
+    size_t   n_peers;
+    uint64_t block_protocol;      /* the value Version.Block must equal     */
+    int64_t  timeout_ns;          /* one request's deadline (monotonic)      */
+    unsigned busy_retries;        /* same-peer retries after BUSY / silence  */
+    int64_t  busy_wait_ns;        /* the wait between them                   */
+    /* counters (worker thread only) */
+    uint64_t requests, busy_seen, silent, undecodable;
+} nss_bf_fetch_t;
+
+/** Take the peer snapshot the loop last published. Defaults: 10 s deadline,
+ *  8 retries, 500 ms wait (PROPOSAL: a requester's bucket at the serving
+ *  default refills 16 builds/s = two windows of M per second). */
+void nss_bf_fetch_init(nss_bf_fetch_t *f, nss_bf_client_t *client,
+                       uint64_t block_protocol);
+
+/** The light provider's `light_block` for peer `idx`: height >= 1 only
+ *  (AD-5 has no "latest": a 0 answers LIGHT_BLOCK_NOT_FOUND). An empty answer
+ *  is LIGHT_BLOCK_NOT_FOUND, BUSY / silence is NO_RESPONSE, an answer that
+ *  does not decode or names another height is BAD_LIGHT_BLOCK.
+ *  @return CMT_OK, CMT_REJECT with `err`, CMT_FAULT. */
+int nss_bf_fetch_light_block(nss_bf_fetch_t *f, size_t idx, int64_t height,
+                             cmt_light_block_buf_t *out,
+                             cmt_light_provider_error_t *err);
+
+/** nodus_ss_bf_host_t.fetch over peer `peer` (an index of the snapshot).
+ *  @return CMT_OK, CMT_REJECT (no usable answer), CMT_FAULT. */
+int nss_bf_fetch_window(void *ctx, size_t peer, int64_t from, int64_t to,
+                        size_t max_count, cmt_light_block_buf_t **out,
+                        size_t out_cap, size_t *out_n, bool *more);
+
+/** nodus_ss_bf_host_t.reject_peer: logs; the walk itself stops asking. */
+void nss_bf_fetch_reject(void *ctx, size_t peer, int reason, int64_t height);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NODUS_WITNESS_SS_BFFETCH_H */

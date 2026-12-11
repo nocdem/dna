@@ -87,6 +87,11 @@ extern "C" {
 #define NSS_BF_BLOCK_FRAME      6u
 /** The Message frame, request_id, the flags: generous. */
 #define NSS_BF_ENVELOPE_MAX     32u
+/** A serving request examines at most max_count x this many heights (each a
+ *  store read), however many are absent: the work bound beside the build
+ *  budget (PROPOSAL; above the base every height is held, so 4 only matters
+ *  for a gap). The heights examined are NOT charged to the token buckets. */
+#define NSS_BF_EXAM_FACTOR      4u
 /** The channel's receive capacity, both directions. */
 #define NSS_BF_RECV_CAP         8388608u
 

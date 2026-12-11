@@ -781,7 +781,7 @@ int nodus_witness_read_svc_route(nodus_witness_t *w,
 #undef LOG_TAG
 #define LOG_TAG "WITNESS-SSBF"
 
-void nodus_ss_bf_limits_default(nodus_ss_bf_limits_t *l)
+void nodus_ss_bf_svc_limits_default(nodus_ss_bf_svc_limits_t *l)
 {
     if (!l) return;
     memset(l, 0, sizeof(*l));
@@ -888,9 +888,9 @@ static int add_height(nodus_cmt_store_t *st, int64_t h, int64_t tip,
 
 int nodus_ss_bf_serve_range(sqlite3 *db, int64_t initial_height,
                             const nss_bf_req_t *req,
-                            bool (*extra_held)(void *ctx, int64_t h),
+                            int64_t (*next_held)(void *ctx, int64_t from),
                             void *extra_ctx, uint8_t **msg, size_t *msg_len,
-                            unsigned *built)
+                            unsigned *built, unsigned *examined)
 {
     nodus_cmt_store_t st;
     nodus_cmt_block_meta_t *meta = NULL;
@@ -904,6 +904,7 @@ int nodus_ss_bf_serve_range(sqlite3 *db, int64_t initial_height,
     if (msg) *msg = NULL;
     if (msg_len) *msg_len = 0;
     if (built) *built = 0;
+    if (examined) *examined = 0;
     if (!db || !req || !msg || !msg_len || req->max_count < 1 ||
         req->max_count > NSS_BF_M || req->from_height < 1 ||
         req->to_height < req->from_height)
@@ -928,37 +929,62 @@ int nodus_ss_bf_serve_range(sqlite3 *db, int64_t initial_height,
     int64_t hi = req->to_height < tip ? req->to_height : tip;
     unsigned want = req->max_count;
     int64_t last = 0;
-    bool capped = false;
+    unsigned budget = want * NSS_BF_EXAM_FACTOR;   /* heights EXAMINED */
+    unsigned ex = 0;
+    bool more = false;
 
-    /* Heights BELOW the base are never served, with two exceptions that
+    /* The work of one request is bounded by heights EXAMINED (each one a
+     * store read), not only by blocks built: want x NSS_BF_EXAM_FACTOR.
+     *
+     * Heights BELOW the base are never served, with two exceptions that
      * are lists, not ranges: the initial height (H:1 survives pruning; on a
      * pruned node its commit does not, so it is then simply absent) and the
-     * SS-R hook (retained change pairs). Both come first, ascending. A
-     * backfilled row below the base is therefore unreachable here (U-8). */
+     * SS-R retained change pairs, which `next_held` ENUMERATES (the least
+     * held height >= from, 0 = none): the cost is one call per candidate,
+     * never one per height of the range. Both come first, ascending. A
+     * backfilled row below the base is unreachable here (U-8). */
     int64_t below_hi = (lo - 1 < req->to_height) ? lo - 1 : req->to_height;
-    if (extra_held) {
-        for (int64_t h = req->from_height; h <= below_hi && resp.n < want; h++) {
-            if (!((initial_height > 0 && h == initial_height) ||
-                  extra_held(extra_ctx, h)))
-                continue;
+    int64_t from = req->from_height;
+    bool below_open = false;       /* a below-base candidate was left over */
+    for (;;) {
+        int64_t cand = 0;
+        if (initial_height > 0 && initial_height >= from)
+            cand = initial_height;
+        if (next_held) {
+            int64_t k = next_held(extra_ctx, from);
+            if (k >= from && (cand == 0 || k < cand)) cand = k;
+        }
+        if (cand == 0 || cand > below_hi) break;
+        if (resp.n >= want || budget == 0) { below_open = true; break; }
+        budget--;
+        ex++;
+        if (add_height(&st, cand, tip, meta, sigs, vals_storage, &resp, lbs,
+                       &last) != 0)
+            goto done;
+        from = cand + 1;
+    }
+    int64_t h = (req->from_height > lo ? req->from_height : lo);
+    if (!below_open) {
+        for (; h <= hi && resp.n < want && budget > 0; h++) {
+            budget--;
+            ex++;
             if (add_height(&st, h, tip, meta, sigs, vals_storage, &resp, lbs,
                            &last) != 0)
                 goto done;
         }
-    } else if (initial_height > 0 && initial_height >= req->from_height &&
-               initial_height <= below_hi && resp.n < want) {
-        if (add_height(&st, initial_height, tip, meta, sigs, vals_storage,
-                       &resp, lbs, &last) != 0)
-            goto done;
     }
-    for (int64_t h = req->from_height > lo ? req->from_height : lo;
-         h <= hi && resp.n < want; h++) {
-        if (add_height(&st, h, tip, meta, sigs, vals_storage, &resp, lbs,
-                       &last) != 0)
-            goto done;
+    /* `more`: a held height may remain above the last one returned - a
+     * below-base candidate left over, or an unexamined height of the range */
+    more = below_open || h <= hi;
+    if (examined) *examined = ex;
+    if (resp.n == 0 && more) {
+        /* the examined bound ran out before any block: the asker cannot
+         * advance on `more` alone, so this is "cannot answer within the
+         * bound" (BUSY), not an empty "none held" */
+        rc = 1;
+        goto done;
     }
-    capped = resp.n == want;
-    resp.more = capped && last < hi;
+    resp.more = more;
     {
         size_t n = nss_bf_resp_encoded_len(&resp);
         uint8_t *m = n ? malloc(n) : NULL;
@@ -1009,7 +1035,7 @@ struct nodus_ss_bf_svc {
     pthread_mutex_t mu;
     pthread_cond_t  cv;
     int             stop;
-    nodus_ss_bf_limits_t lim;
+    nodus_ss_bf_svc_limits_t lim;
     bfjob_t        *jobs;
     bfpeer_t       *peers;
     unsigned        rr;                     /* last served requester slot */
@@ -1067,7 +1093,7 @@ static void bf_run_job(bfreader_t *r, bfjob_t *j)
         void (*hook)(void *, const char *, uint64_t) = atomic_load(&g_bf_hook);
         if (hook) hook(atomic_load(&g_bf_hook_ctx), j->peer, j->req.request_id);
         ok = nodus_ss_bf_serve_range(db, j->initial_height, &j->req, NULL,
-                                     NULL, &msg, &len, &built);
+                                     NULL, &msg, &len, &built, NULL);
     }
     if (sqlite3_get_autocommit(db) == 0)
         sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
@@ -1075,7 +1101,8 @@ static void bf_run_job(bfreader_t *r, bfjob_t *j)
     if (ok != 0) {
         free(msg);
         msg = NULL;
-        atomic_fetch_add(&r->svc->busy_faults, 1);
+        /* ok == 1: the examined bound ran out (BUSY, not a fault) */
+        if (ok < 0) atomic_fetch_add(&r->svc->busy_faults, 1);
         if (busy_message(j->req.request_id, &msg, &len) != 0) {
             msg = NULL;
             len = 0;
@@ -1156,7 +1183,7 @@ static void *bf_reader_main(void *arg)
 }
 
 nodus_ss_bf_svc_t *nodus_ss_bf_svc_new(const char *db_path,
-                                       const nodus_ss_bf_limits_t *lim)
+                                       const nodus_ss_bf_svc_limits_t *lim)
 {
     if (!db_path || !lim || lim->readers == 0 || lim->queue_cap == 0 ||
         lim->peer_inflight_max == 0 || lim->peers_max == 0 ||
@@ -1482,8 +1509,8 @@ void nodus_witness_ss_bf_tick(nodus_witness_t *w)
             QGP_LOG_WARN(LOG_TAG, "%s", "the chain database is not "
                          "file-backed: AD-5 requests are answered BUSY");
         } else {
-            nodus_ss_bf_limits_t lim;
-            nodus_ss_bf_limits_default(&lim);
+            nodus_ss_bf_svc_limits_t lim;
+            nodus_ss_bf_svc_limits_default(&lim);
             w->ss_bf_svc = nodus_ss_bf_svc_new(path, &lim);
             if (!w->ss_bf_svc)
                 QGP_LOG_ERROR(LOG_TAG, "%s", "the AD-5 serving pool could not "
