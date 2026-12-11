@@ -34,6 +34,10 @@
  *       state machine (R3 W4-D: nodus_witness_bootstrap_start and the
  *       whole legacy DISCOVER/HAVE_CHAIN machine are DELETED with the
  *       closed consensus lane; there is no second opinion left to consult)
+ *   §9  config_version 7 (mainnet genesis): birth_generation, owner and
+ *       [param] — the filled closure equals the compiled tuples, and each
+ *       refusal is a minimal pair against a text that parses (the block
+ *       comment above test_v7_config_keys says what it proves and cannot)
  *
  * §7 — WHAT IT PROVES, WHAT IT NEEDS, WHAT IT LEAVES, HOW IT COULD LIE.
  *
@@ -112,6 +116,9 @@
                                               * asserted through the
                                               * macro so a rename cannot
                                               * leave this test green    */
+#include "witness/nodus_witness_runtime.h"   /* §9: the compiled pins and
+                                              * NODUS_RT_GEN_GOV         */
+#include "nodus/nodus_chain_config.h"        /* §9: the scalar rules     */
 #include "dnac/dnac.h"
 
 #include "crypto/hash/qgp_sha3.h"
@@ -329,6 +336,10 @@ static char *golden_text(const nodus_v2_gen_config_t *c) {
      * equals the in-memory reference instead of the builder's defaults)
      * name. */
     EMIT("config_version = %u\n", (unsigned)c->config_version);
+    /* Version 7 only (§9): the rule-set generation the chain is born at.
+     * The [validator] owners and the [param] blocks are emitted below. */
+    if (c->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7)
+        EMIT("birth_generation = %u\n", (unsigned)c->birth_generation);
     EMIT("genesis_time_ms = %llu\n",
          (unsigned long long)c->genesis_time_ms);
     EMIT("initial_height = %llu\n",
@@ -364,6 +375,10 @@ static char *golden_text(const nodus_v2_gen_config_t *c) {
              (const char *)v->unstake_destination_fp);
         EMIT("self_stake = %llu\n", (unsigned long long)v->self_stake);
         EMIT("commission_bps = %u\n", (unsigned)v->commission_bps);
+        if (c->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7) {
+            bin2hex(v->owner, 64, hex);
+            EMIT("owner = %s\n", hex);
+        }
     }
 
     for (uint32_t i = 0; i < c->n_allocs; i++) {
@@ -1708,9 +1723,13 @@ static int test_vesting_keys(void) {
                        "unlock_block in an [allocation] block REFUSES "
                        "even under version 6");
     }
-    /* version 7 is no schema of this build */
-    expect_refusal(dir, t6, "config_version = 6\n", "config_version = 7\n",
-                   "config_version 7 REFUSES");
+    /* a version past the newest schema this build has is refused. This
+     * case read "config_version 7 REFUSES / version 7 is no schema of this
+     * build" until version 7 became a schema (WP-1): relabelling the
+     * version-6 text as 7 now fails for the missing version-7 keys, which
+     * §9 isolates one key at a time. 8 is the next number with no schema. */
+    expect_refusal(dir, t6, "config_version = 6\n", "config_version = 8\n",
+                   "config_version 8 (no schema) REFUSES");
 
     free(t6);
     free(t5);
@@ -1898,12 +1917,425 @@ static int test_read_service_keys(void) {
     return 0;
 }
 
+/* ════════════════════════════════════════════════════════════════════ *
+ * §9 — mainnet genesis (plan 2026-12-11-mainnet-genesis, WP-1 config
+ * tool): config_version 7 adds the required top-level `birth_generation`,
+ * a required `owner` in every [validator] block and the optional [param]
+ * blocks (`param_id`, `value`).
+ *
+ * PROVES: through the REAL parser (nodus_v2_gen_config_parse_file, the
+ * same call the ceremony makes)
+ *   (1) a complete version-7 text parses, and the closure the parser FILLS
+ *       equals the compiled values — the three pins against
+ *       nodus_runtime_for_generation (the EVM pin walked down from the
+ *       birth generation), the 21 rows against id/macro pairs written in
+ *       THIS file from dnac.h, not read from the filler;
+ *   (2) a [param] block carries a governed value into its row, and rows
+ *       stay ascending whatever the order of the blocks;
+ *   (3) each refusal is a MINIMAL PAIR with (1): the same text with exactly
+ *       one line added, removed or changed. The parser returns only -1 and
+ *       logs its reason, so a refusal proves its message only because the
+ *       un-mutated text is shown to parse first. The cases:
+ *       birth_generation missing / repeated / 0 / 7 / 9; an owner missing /
+ *       all zero / short; a [param] block naming a SWITCH id with its
+ *       correct literal, a repeated governed id, or a foreign id (0, 1, 5,
+ *       6, 16, 200, 255), a governed value outside the scalar rules'
+ *       range, a [param] block missing a key; a version-7 key (birth_
+ *       generation, owner, [param]) under version 5 or 6; version 8 (no
+ *       schema); a version-6 text merely relabelled 7.
+ *
+ * WHAT IT DOES NOT PROVE: the derivation of a version-7 document (WP-2;
+ * derive_v3 still refuses version 7 — nothing here calls it), the byte
+ * layout (test_v2_gen.c §12), the checker script.
+ * REQUIRES: a build with NODUS_EVM_ENABLED (NODUS_RT_GEN_MAX = 8) and a
+ * non-zero D7 / D8 literal in dnac.h (an epoch length / governance window
+ * without one cannot fill the switch rows); otherwise the positive half is
+ * NOT RUN and says so loudly — that is missing coverage, not a pass. A
+ * build without the EVM runtime accepts no birth generation: the same text
+ * must be REFUSED there.
+ * COMPILE FLAGS: none. ENVIRONMENT: none. LEAVES BEHIND: nothing (its own
+ * mkdtemp directory, removed).
+ * HOW IT CAN LIE: a refusal for a different reason than the case names is
+ * excluded only by the minimal-pair construction (one line differs from a
+ * text that parses); the rule it lands on is read from the log line the
+ * parser prints beside "expecting a refusal". The row table below was
+ * transcribed from the same dnac.h the builder reads; a macro that is
+ * wrong in both would agree (the literals themselves are pinned by
+ * test_v2_gen.c's oracle vectors).
+ * ════════════════════════════════════════════════════════════════════ */
+
+static void v7c_owner(uint8_t out[64], int k) {
+    for (int b = 0; b < 64; b++)
+        out[b] = (uint8_t)(0x40 + 7 * k + (b & 0x1F));
+}
+
+#ifdef NODUS_EVM_ENABLED
+
+/* The refusal table below spells param 25's bounds as the literals 16 / 17;
+ * this ties them to the macro they come from. */
+_Static_assert(DNAC_CFG_MAX_STORAGE_COPIES == 16u,
+               "§9 spells param 25's maximum as 16");
+
+/* A fresh string: `text` followed by `extra`. */
+static char *concat_text(const char *text, const char *extra) {
+    size_t a = strlen(text), b = strlen(extra);
+    char *out = malloc(a + b + 1);
+    if (!out) return NULL;
+    memcpy(out, text, a);
+    memcpy(out + a, extra, b + 1);
+    return out;
+}
+
+/* Refuse `text` + `extra` (a mutation by APPENDING blocks). */
+static void expect_refusal_appended(const char *dir, const char *text,
+                                    const char *extra, const char *what) {
+    char *m = concat_text(text, extra);
+    CHECK(m != NULL, "alloc");
+    if (!m) return;
+    expect_refusal_raw(dir, m, strlen(m), what);
+    free(m);
+}
+
+/* What a birth-generation-8 closure MUST hold, written out from dnac.h
+ * (the same transcription test_v2_gen.c §12b pins; NOT read from the
+ * filler). */
+static const struct { uint8_t id; uint64_t value; } V7C_WANT_ROWS[21] = {
+    {  4, DNAC_TARGET_ACTIVE_DEFAULT },
+    {  7, DNAC_CFG_HF2_ACTIVE_ON },
+    {  8, DNAC_CFG_HF3_ACTIVE_ON },
+    {  9, DNAC_CFG_RULESET_GEN2_D2 },
+    { 10, DNAC_NAME_PRICE_3P_DEFAULT },
+    { 11, DNAC_NAME_PRICE_4P_DEFAULT },
+    { 12, DNAC_NAME_PRICE_5P_DEFAULT },
+    { 13, DNAC_NAME_PRICE_6P_DEFAULT },
+    { 14, DNAC_CFG_EVM_ACTIVE_D },
+    { 15, DNAC_EVM_BLOCK_GAS_LIMIT_DEFAULT },
+    { 17, DNAC_CFG_DELEGATE_NAME_REQUIRED_ON },
+    { 18, DNAC_CFG_RULESET_GEN_ROLES_D },
+    { 19, DNAC_HF6_STAKE_MIN_DEFAULT },
+    { 20, DNAC_HF6_POWER_CAP_BPS_DEFAULT },
+    { 21, DNAC_HF6_STORAGE_BOND_DEFAULT },
+    { 22, DNAC_CFG_RULESET_GEN_ROOTS_D },
+    { 23, DNAC_CFG_MLDSA_ACTIVE_D },
+    { 24, DNAC_CFG_RULESET_GEN_TRIE_D },
+    { 25, DNAC_STORAGE_COPIES_DEFAULT },
+    { 26, DNAC_CFG_RULESET_GEN_SLASH_D },
+    { 27, DNAC_CFG_RULESET_GEN_GOV_D },
+};
+
+/* The closure of a parsed version-7 config against the transcription
+ * above, with `over_id` (0 = none) carrying `over_value` instead of its
+ * default. */
+static void v7c_check_closure(const nodus_v2_gen_config_t *got,
+                              uint8_t over_id, uint64_t over_value,
+                              uint8_t over2_id, uint64_t over2_value) {
+    CHECK(got->pin_count == 3, "three registry pins (SYSTEM, CORE, EVM)");
+    /* domain ids 0 SYSTEM, 1 CORE, 2 EVM (shared/dnac/ledger_ids.h:52-60);
+     * generations 4-8 have no EVM slot, so the EVM entry is the newest
+     * generation at or below the birth generation that has one. */
+    const nodus_domain_runtime_t *pr[3];
+    pr[0] = nodus_runtime_for_generation(NODUS_RT_GEN_GOV, 0);
+    pr[1] = nodus_runtime_for_generation(NODUS_RT_GEN_GOV, 1);
+    pr[2] = NULL;
+    uint32_t eg = 0;
+    for (uint32_t g = NODUS_RT_GEN_GOV; g >= 1 && !pr[2]; g--) {
+        pr[2] = nodus_runtime_for_generation(g, 2);
+        eg = g;
+    }
+    CHECK(pr[0] && pr[1] && pr[2], "the compiled entries exist");
+    CHECK(eg == 3, "the EVM pin is generation 3's (plan D1 V7-6)");
+    if (!pr[0] || !pr[1] || !pr[2]) return;
+    for (uint32_t i = 0; i < 3; i++) {
+        CHECK(got->pins[i].domain_id == i, "pins ascend by domain id");
+        CHECK(got->pins[i].runtime_kind == pr[i]->runtime_kind,
+              "pin runtime_kind is the compiled one");
+        CHECK(got->pins[i].runtime_abi == pr[i]->runtime_abi,
+              "pin runtime_abi is the compiled one");
+        CHECK(got->pins[i].ruleset_version == pr[i]->ruleset_version,
+              "pin ruleset_version is the compiled one");
+        CHECK(memcmp(got->pins[i].ruleset_hash, pr[i]->ruleset_hash, 64) == 0,
+              "pin ruleset_hash is the compiled one");
+    }
+    CHECK(got->param_row_count == 21,
+          "11 switch rows + 10 governed rows");
+    for (uint16_t i = 0; i < 21 && i < got->param_row_count; i++) {
+        uint64_t want = V7C_WANT_ROWS[i].value;
+        if (over_id && V7C_WANT_ROWS[i].id == over_id) want = over_value;
+        if (over2_id && V7C_WANT_ROWS[i].id == over2_id) want = over2_value;
+        CHECK(got->param_rows[i].param_id == V7C_WANT_ROWS[i].id,
+              "rows strictly ascending, exactly the required ids");
+        CHECK(got->param_rows[i].value == want,
+              "each row holds the dnac.h literal / default, or the value "
+              "the file named");
+    }
+}
+
+static int test_v7_config_keys(void) {
+    printf("§9 config_version 7: birth_generation, owner, [param]\n");
+
+    for (size_t i = 0; i < 21; i++)
+        if (V7C_WANT_ROWS[i].value == 0) {
+            printf("  ⚠ §9 NOT RUN — dnac.h has no literal for id %u at "
+                   "this epoch length / governance window (a version-7 "
+                   "document cannot be filled by this build). That "
+                   "coverage did NOT happen.\n",
+                   (unsigned)V7C_WANT_ROWS[i].id);
+            return 0;
+        }
+
+    cfgbox_t ref7, ref6, ref5;
+    CHECK(cfg_make_v3(&ref7) == 0 && cfg_make_v3(&ref6) == 0 &&
+          cfg_make_v3(&ref5) == 0, "references");
+    OK();
+    ref7.cfg->config_version   = NODUS_V2_GEN_CONFIG_VERSION_V7;
+    ref7.cfg->birth_generation = NODUS_RT_GEN_GOV;
+    ref6.cfg->config_version   = NODUS_V2_GEN_CONFIG_VERSION_V6;
+    for (uint16_t k = 0; k < ref7.cfg->n_validators; k++)
+        v7c_owner(ref7.cfg->validators[k].owner, (int)k);
+    char dir[128];
+    CHECK(mkdir_tmp(dir, "v7") == 0, "tmpdir");
+    OK();
+    char *t7 = golden_text(ref7.cfg);
+    char *t6 = golden_text(ref6.cfg);
+    char *t5 = golden_text(ref5.cfg);
+    CHECK(t7 && t6 && t5, "serialise");
+    OK();
+
+    char path[256];
+    snprintf(path, sizeof(path), "%s/v7.conf", dir);
+    nodus_v2_gen_config_t *got = NULL;
+
+    /* (1) the complete version-7 text parses; its closure is the build's */
+    CHECK(write_text(path, t7) == 0, "write");
+    CHECK(nodus_v2_gen_config_parse_file(path, &got) == 0 && got,
+          "a complete version-7 file parses (the base of every refusal "
+          "below)");
+    OK();
+    CHECK(got->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7 &&
+          got->birth_generation == NODUS_RT_GEN_GOV,
+          "version 7, birth generation 8");
+    for (uint16_t k = 0; k < ref7.cfg->n_validators; k++)
+        CHECK(memcmp(got->validators[k].owner,
+                     ref7.cfg->validators[k].owner, 64) == 0,
+              "each validator's owner is the one written");
+    v7c_check_closure(got, 0, 0, 0, 0);
+    nodus_v2_gen_config_free(got);
+    got = NULL;
+    OK();
+
+    /* (2) governed values: one non-default id; two ids in descending file
+     * order. The legal values come from the scalar rules' own bounds, and
+     * the precondition CHECKs say they are legal (and not the default). */
+    const uint64_t copies = DNAC_CFG_MAX_STORAGE_COPIES;
+    const uint64_t cap    = DNAC_CFG_MIN_POWER_CAP_BPS;
+    CHECK(nodus_chain_config_scalar_rules(25, copies, 1, 2, 0, 0) == 0 &&
+          copies != DNAC_STORAGE_COPIES_DEFAULT,
+          "(precondition) param 25 = its maximum is legal and not the "
+          "default");
+    CHECK(nodus_chain_config_scalar_rules(20, cap, 1, 2, 0, 0) == 0 &&
+          cap != DNAC_HF6_POWER_CAP_BPS_DEFAULT,
+          "(precondition) param 20 = its minimum is legal and not the "
+          "default");
+    CHECK(nodus_chain_config_scalar_rules(25, copies + 1, 1, 2, 0, 0) != 0,
+          "(precondition) param 25 above its maximum is refused by the "
+          "scalar rules");
+    OK();
+    char extra[256];
+    snprintf(extra, sizeof(extra), "\n[param]\nparam_id = 25\nvalue = %llu\n",
+             (unsigned long long)copies);
+    {
+        char *m = concat_text(t7, extra);
+        CHECK(m && write_text(path, m) == 0, "write");
+        CHECK(nodus_v2_gen_config_parse_file(path, &got) == 0 && got,
+              "one [param] block with a legal non-default value parses");
+        OK();
+        v7c_check_closure(got, 25, copies, 0, 0);
+        nodus_v2_gen_config_free(got);
+        got = NULL;
+        free(m);
+    }
+    snprintf(extra, sizeof(extra),
+             "\n[param]\nparam_id = 25\nvalue = %llu\n"
+             "\n[param]\nparam_id = 20\nvalue = %llu\n",
+             (unsigned long long)copies, (unsigned long long)cap);
+    {
+        char *m = concat_text(t7, extra);
+        CHECK(m && write_text(path, m) == 0, "write");
+        CHECK(nodus_v2_gen_config_parse_file(path, &got) == 0 && got,
+              "two [param] blocks (25 then 20) parse");
+        OK();
+        v7c_check_closure(got, 25, copies, 20, cap);
+        nodus_v2_gen_config_free(got);
+        got = NULL;
+        free(m);
+    }
+
+    /* (3) refusals — each the base text with ONE line changed */
+    char own0[129], own0_line[160], zero_line[160], short_line[160];
+    bin2hex(ref7.cfg->validators[0].owner, 64, own0);
+    snprintf(own0_line, sizeof(own0_line), "owner = %s\n", own0);
+    {
+        char z[129];
+        memset(z, '0', 128);
+        z[128] = '\0';
+        snprintf(zero_line, sizeof(zero_line), "owner = %s\n", z);
+    }
+    snprintf(short_line, sizeof(short_line), "owner = %.126s\n", own0);
+
+    /* birth_generation */
+    expect_refusal(dir, t7, "birth_generation = 8\n", "",
+                   "a version-7 file without birth_generation REFUSES");
+    expect_refusal(dir, t7, "birth_generation = 8\n",
+                   "birth_generation = 8\nbirth_generation = 8\n",
+                   "a repeated birth_generation REFUSES");
+    expect_refusal(dir, t7, "birth_generation = 8\n",
+                   "birth_generation = 0\n", "birth_generation 0 REFUSES");
+    expect_refusal(dir, t7, "birth_generation = 8\n",
+                   "birth_generation = 7\n",
+                   "birth_generation 7 (below the accepted set) REFUSES");
+    expect_refusal(dir, t7, "birth_generation = 8\n",
+                   "birth_generation = 9\n",
+                   "birth_generation 9 (above this build's newest "
+                   "generation) REFUSES");
+    /* owner */
+    expect_refusal(dir, t7, own0_line, "",
+                   "a [validator] block without owner REFUSES");
+    expect_refusal(dir, t7, own0_line, zero_line,
+                   "an all-zero validator owner REFUSES");
+    expect_refusal(dir, t7, own0_line, short_line,
+                   "a 126-character owner REFUSES");
+    {
+        char twice[320];
+        snprintf(twice, sizeof(twice), "%s%s", own0_line, own0_line);
+        expect_refusal(dir, t7, own0_line, twice,
+                       "a repeated owner key REFUSES");
+    }
+    /* [param] */
+    {
+        static const struct { const char *block, *what; } bad[] = {
+            { "\n[param]\nparam_id = 25\nvalue = 17\n",
+              "a governed value above the scalar rules' range REFUSES" },
+            { "\n[param]\nparam_id = 25\n",
+              "a [param] block without value REFUSES" },
+            { "\n[param]\nvalue = 16\n",
+              "a [param] block without param_id REFUSES" },
+            { "\n[param]\nparam_id = 25\nvalue = abc\n",
+              "a non-numeric [param] value REFUSES" },
+            { "\n[param]\nparam_id = 25\nvalue = 16\n"
+              "\n[param]\nparam_id = 25\nvalue = 16\n",
+              "a repeated governed id (two [param] blocks) REFUSES" },
+            { "\n[param]\nparam_id = 0\nvalue = 1\n",
+              "[param] id 0 (no parameter) REFUSES" },
+            { "\n[param]\nparam_id = 1\nvalue = 1\n",
+              "[param] id 1 (retired) REFUSES" },
+            { "\n[param]\nparam_id = 5\nvalue = 121\n",
+              "[param] id 5 (gas price, a fixed top-level field) REFUSES" },
+            { "\n[param]\nparam_id = 6\nvalue = 100000000000\n",
+              "[param] id 6 (token create fee, a fixed field) REFUSES" },
+            { "\n[param]\nparam_id = 16\nvalue = 1\n",
+              "[param] id 16 (retired) REFUSES" },
+            { "\n[param]\nparam_id = 200\nvalue = 1\n",
+              "[param] id 200 (the economic band) REFUSES" },
+            { "\n[param]\nparam_id = 255\nvalue = 1\n",
+              "[param] id 255 REFUSES" },
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+            expect_refusal_appended(dir, t7, bad[i].block, bad[i].what);
+        /* a SWITCH id is the build's, never the file's — even with its
+         * own correct literal */
+        snprintf(extra, sizeof(extra), "\n[param]\nparam_id = 9\nvalue = %llu\n",
+                 (unsigned long long)DNAC_CFG_RULESET_GEN2_D2);
+        expect_refusal_appended(dir, t7, extra,
+                                "[param] naming switch id 9 with its "
+                                "correct compiled literal REFUSES");
+        snprintf(extra, sizeof(extra), "\n[param]\nparam_id = 27\nvalue = %llu\n",
+                 (unsigned long long)DNAC_CFG_RULESET_GEN_GOV_D);
+        expect_refusal_appended(dir, t7, extra,
+                                "[param] naming switch id 27 with its "
+                                "correct compiled literal REFUSES");
+    }
+    /* a version-7 key under version 5 or 6 (the parser would otherwise
+     * drop it from the encoding) */
+    expect_refusal(dir, t6, "config_version = 6\n",
+                   "config_version = 6\nbirth_generation = 8\n",
+                   "birth_generation under version 6 REFUSES");
+    expect_refusal(dir, t5, "config_version = 5\n",
+                   "config_version = 5\nbirth_generation = 8\n",
+                   "birth_generation under version 5 REFUSES");
+    {
+        char repl[200];
+        snprintf(repl, sizeof(repl), "commission_bps = 100\n%s", own0_line);
+        expect_refusal(dir, t6, "commission_bps = 100\n", repl,
+                       "owner under version 6 REFUSES");
+        expect_refusal(dir, t5, "commission_bps = 100\n", repl,
+                       "owner under version 5 REFUSES");
+    }
+    expect_refusal_appended(dir, t6,
+                            "\n[param]\nparam_id = 25\nvalue = 16\n",
+                            "[param] under version 6 REFUSES");
+    expect_refusal_appended(dir, t5,
+                            "\n[param]\nparam_id = 25\nvalue = 16\n",
+                            "[param] under version 5 REFUSES");
+    /* versions */
+    expect_refusal(dir, t7, "config_version = 7\n", "config_version = 8\n",
+                   "config_version 8 (no schema) REFUSES");
+    expect_refusal(dir, t6, "config_version = 6\n", "config_version = 7\n",
+                   "a version-6 text relabelled 7 (no version-7 keys) "
+                   "REFUSES");
+
+    free(t7);
+    free(t6);
+    free(t5);
+    cfg_free(&ref7);
+    cfg_free(&ref6);
+    cfg_free(&ref5);
+    rmrf(dir);
+    OK();
+    printf("  ok: complete document, closure, governed rows, refusals\n");
+    return 0;
+}
+
+#else  /* !NODUS_EVM_ENABLED */
+
+/* A build without the EVM runtime has NODUS_RT_GEN_MAX = 2: no birth
+ * generation is accepted, so the complete version-7 text must be REFUSED
+ * (the positive half of §9 needs the EVM build). */
+static int test_v7_config_keys(void) {
+    printf("§9 (non-EVM build) a version-7 file is refused\n");
+    cfgbox_t ref7;
+    CHECK(cfg_make_v3(&ref7) == 0, "reference");
+    OK();
+    ref7.cfg->config_version   = NODUS_V2_GEN_CONFIG_VERSION_V7;
+    ref7.cfg->birth_generation = 8;
+    for (uint16_t k = 0; k < ref7.cfg->n_validators; k++)
+        v7c_owner(ref7.cfg->validators[k].owner, (int)k);
+    char dir[128];
+    CHECK(mkdir_tmp(dir, "v7n") == 0, "tmpdir");
+    OK();
+    char *t7 = golden_text(ref7.cfg);
+    CHECK(t7 != NULL, "serialise");
+    OK();
+    expect_refusal_raw(dir, t7, strlen(t7),
+                       "a complete version-7 file REFUSES in a build "
+                       "with no birth generation");
+    free(t7);
+    cfg_free(&ref7);
+    rmrf(dir);
+    OK();
+    printf("  ⚠ §9's positive half NOT RUN — this build has no EVM "
+           "runtime. That coverage did NOT happen.\n");
+    return 0;
+}
+
+#endif /* NODUS_EVM_ENABLED */
+
 int main(void) {
     printf("=== test_v2_gen_config — the V2 genesis config text form ===\n");
     if (test_read_service_keys()) goto fail;
     if (test_golden_roundtrip()) goto fail;
     if (test_wc_fee_keys()) goto fail;
     if (test_vesting_keys()) goto fail;
+    if (test_v7_config_keys()) goto fail;
     if (test_determinism_twin()) goto fail;
     if (test_refusals()) goto fail;
     if (test_payout_fp_derivation()) goto fail;
