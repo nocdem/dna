@@ -523,6 +523,7 @@ static int step_roots(nodus_witness_t *R, const uint8_t trusted[64],
     uint8_t dom[64], glob[64];
     if (nodus_witness_global_compose(R, roots_v2, heads,
             (const uint8_t (*)[64])luh, n, dom, glob) != 0) goto out;
+    memcpy(rep->global_root, glob, 64);
     if (memcmp(glob, trusted, 64) != 0) {
         set_detail(rep, "the composed GLOBAL root differs from the trusted "
                    "AppHash of header S+1");

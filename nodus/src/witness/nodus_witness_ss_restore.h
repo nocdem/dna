@@ -97,6 +97,11 @@ typedef struct {
     int      generation;            /* key generation read at S              */
     int      step;                  /* last step reached (a..g as 1..7)      */
     char     detail[160];           /* the failing check, for the log        */
+    uint8_t  global_root[64];       /* the GLOBAL root COMPOSED from the
+                                     * restored tables (set at step g; equal
+                                     * to the trusted AppHash on NSR_OK) -
+                                     * what the ABCI Info of the restored app
+                                     * answers (plan §5.4, A3 verifyApp)     */
 } nodus_ss_restore_report_t;
 
 /** Steps a..g above. `trusted_app_hash` = AppHash of the light-verified

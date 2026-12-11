@@ -309,6 +309,9 @@ set(NODUS_SOURCES
     # State sync SS-1: the producer trigger (block-saved hook), the worker
     # thread and the evidence host (plan §5.1 items 3, 4, 6).
     src/witness/nodus_witness_ss_worker.c
+    # State sync SS-4 / SS-1: the ABCI snapshot application over the
+    # syncer's host rows (plan §5.4 items 1-3, DV-16; serving rows §5.1.7).
+    src/witness/nodus_witness_ss_app.c
 
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every
@@ -4685,6 +4688,11 @@ if(NODUS_EVM_ENABLED)
     # block-saved entry pinning state S for the worker, keep-N, the evidence
     # host's refusal of a stream with a hole (plan §5.1 items 3, 4, 6, 7).
     register_witness_test(test_ss_worker)
+    # State sync SS-4 ABCI application: offer / apply chunk / info over the
+    # decoder and the restore verifier, DV-16 peer rejection, the failed-work
+    # bound, the serving rows. Part 2 builds the T-RES chain to S = 22 E
+    # (minutes at E = 720).
+    register_witness_test(test_ss_app)
 endif()
 
 # HF-9 T-5, WP2 part (plan §5, §12): the eight keyed Patricia tries — S20
