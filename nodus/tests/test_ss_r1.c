@@ -1050,6 +1050,128 @@ out:
     return ret;
 }
 
+/* BUG-01 correction 1: an honest PRUNED witness that lacks a change pair (a
+ * node before the one-time fill) cannot be examined: its failed step is
+ * UNRESOLVED, the witness is NOT rejected, and the matching accomplice must
+ * not carry the forged chain to OK */
+static int t_detect_pruned_before_fill(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    int h, ret = 1;
+
+    memset(&g, 0, sizeof(g));
+    g.m.n = 3;
+    peer_init(&g.m.p[0], &g_forged);
+    peer_init(&g.m.p[1], &g_forged);       /* the accomplice               */
+    peer_init(&g.m.p[2], &g_real);         /* honest, pruned, no pairs     */
+    hold_all(&g.m.p[0]);
+    hold_all(&g.m.p[1]);
+    g.m.p[2].held[1] = true;
+    for (h = 26; h <= NH; h++) g.m.p[2].held[h] = true;
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 27, NH, &res) == CMT_REJECT &&
+      res.code == NSS_R1_UNRESOLVED, "not adopted: UNRESOLVED");
+    T(res.code != NSS_R1_OK, "the accomplice alone never reaches OK");
+    T(g.m.p[2].rejected == 0, "the honest pruned witness is not rejected");
+    ret = 0;
+out:
+    rig_stop(&g);
+    return ret;
+}
+
+/* BUG-01 correction 2: one request budget for the whole detect, sub-walks
+ * included; counted, not timed */
+static int t_detect_budget(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    int i, total = 0, ret = 1;
+    uint64_t walk_req;
+
+    /* dry run: the requests the primary's walk costs */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_forged);
+    hold_all(&g.m.p[0]);
+    if (rig_start(&g, &cfg, true) != 0) goto out;
+    if (nss_r1_anchor(g.r, &res) != CMT_OK) goto out;
+    if (nss_r1_walk_to(g.r, NH, &res) != CMT_OK) goto out;
+    walk_req = res.requests;
+    rig_stop(&g);
+
+    /* four free-identity witnesses that hold only the conflicting block at
+     * 27: each conflict is unexaminable */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 5;
+    peer_init(&g.m.p[0], &g_forged);
+    hold_all(&g.m.p[0]);
+    for (i = 1; i <= 4; i++) {
+        peer_init(&g.m.p[i], &g_real);
+        g.m.p[i].held[27] = true;
+    }
+    cfg = base_cfg();
+    cfg.max_requests = walk_req + 8u;
+    cfg.max_examine_attempts = 3;
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 27, NH, &res) == CMT_REJECT &&
+      res.code == NSS_R1_UNRESOLVED, "unresolved");
+    for (i = 1; i <= 4; i++) total += g.m.p[i].calls;
+    T(total <= 8, "the witnesses' requests, examine walks included, stay "
+      "inside the ONE remaining budget");
+    ret = 0;
+out:
+    rig_stop(&g);
+    return ret;
+}
+
+/* BUG-01 correction 3: the detector compares the block the walk verified;
+ * a primary that serves another valid block at the same height later is an
+ * equivocating primary */
+static int t_detect_bound_to_verified(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    cmt_light_block_buf_t *out = cmt_light_block_buf_new();
+    uint8_t *other = NULL;
+    size_t olen = 0;
+    uint8_t oh[CMT_TMHASH_SIZE];
+    int ret = 1;
+
+    if (out == NULL) goto out;
+    memset(&g, 0, sizeof(g));
+    g.m.n = 2;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_all(&g.m.p[1]);
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_verify_at(g.r, 27, out, &res) == CMT_OK && hash_is(out, &g_real, 27),
+      "S+2 verified: the walk's block A");
+    /* from now on the primary serves a different, validly signed block B at
+     * height 27 */
+    if (build_block(&other, &olen, oh, 27, SET_D, SET_D, 0xFu, "other", 0,
+                    g_real.hash[26], -1) != 0) goto out;
+    g.m.p[0].override_enc[27] = other;
+    g.m.p[0].override_len[27] = olen;
+    T(nss_r1_detect(g.r, 27, NH, &res) == CMT_OK && res.code == NSS_R1_OK,
+      "the witness is compared with block A, the one the walk verified");
+    T(nss_r1_verify_at(g.r, 27, out, &res) == CMT_REJECT &&
+      res.code == NSS_R1_ATTACK && res.height == 27 &&
+      memcmp(res.primary_hash, g_real.hash[27], CMT_TMHASH_SIZE) == 0 &&
+      memcmp(res.conflict_hash, oh, CMT_TMHASH_SIZE) == 0,
+      "a re-fetch that differs is an equivocating primary");
+    ret = 0;
+out:
+    rig_stop(&g);
+    free(other);
+    cmt_light_block_buf_free(out);
+    return ret;
+}
+
 /* ══ main ═════════════════════════════════════════════════════════════ */
 
 int main(void)
@@ -1083,6 +1205,9 @@ int main(void)
     if (t_detect_attack() != 0) goto out;
     if (t_detect_silent_conflict() != 0) goto out;
     if (t_detect_old_target() != 0) goto out;
+    if (t_detect_pruned_before_fill() != 0) goto out;
+    if (t_detect_budget() != 0) goto out;
+    if (t_detect_bound_to_verified() != 0) goto out;
     printf("test_ss_r1: PASS (%d checks, epoch length %u)\n", g_checks, EPOCH);
     rc = 0;
 out:

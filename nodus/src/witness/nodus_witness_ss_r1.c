@@ -28,6 +28,9 @@
 #define R1_LEVEL_NUM 2u
 #define R1_LEVEL_DEN 3u
 
+/* verified-block registry slots */
+#define R1_REG 32u
+
 /* walk_with_peer() results */
 enum { WS_OK = 0, WS_STEP_FAIL, WS_PEER_DEAD, WS_BOUND, WS_FAULT };
 /* fetch_range() results */
@@ -46,6 +49,13 @@ struct nss_r1 {
     bool     had_step_fail;
     bool     has_ok_peer;
     size_t   ok_peer;                   /* the peer of the last good step     */
+    bool     peer_rejected;             /* a served block failed a check      */
+    /* the heights this object VERIFIED and their header hashes: the detector
+     * compares exactly these blocks, and a later re-fetch that differs is an
+     * equivocating primary (BUG-01 correction 3) */
+    struct { int64_t h; uint8_t hash[CMT_TMHASH_SIZE]; } reg[R1_REG];
+    size_t   reg_n, reg_next;
+    bool     equivocated;
 };
 
 /* ══ small helpers ════════════════════════════════════════════════════ */
@@ -207,7 +217,8 @@ static bool pick(const nss_r1_t *r, size_t *out)
 
 static void reject(nss_r1_t *r, size_t peer, int reason, int64_t height)
 {
-    r->usable[peer] = false;
+    r->usable[peer]  = false;
+    r->peer_rejected = true;
     QGP_LOG_WARN(LOG_TAG, "peer %zu rejected at height %lld (reason %d)",
                  peer, (long long)height, reason);
     r->host.reject_peer(r->host.ctx, peer, reason, height);
@@ -305,13 +316,89 @@ static int lb_copy(const nss_r1_t *r, cmt_light_block_buf_t *dst,
     return rc == CMT_OK ? CMT_OK : CMT_FAULT;
 }
 
+static bool reg_get(const nss_r1_t *r, int64_t h, uint8_t out[CMT_TMHASH_SIZE])
+{
+    size_t i;
+
+    for (i = 0; i < r->reg_n; i++) {
+        if (r->reg[i].h == h) {
+            memcpy(out, r->reg[i].hash, CMT_TMHASH_SIZE);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Record the verified block `b`. Returns 0 recorded / already recorded the
+ * same; 1 when the height was recorded with ANOTHER hash (the old hash in
+ * `old`); -1 fault. */
+static int reg_put(nss_r1_t *r, const cmt_light_block_buf_t *b,
+                   uint8_t hash[CMT_TMHASH_SIZE], uint8_t old[CMT_TMHASH_SIZE])
+{
+    int64_t h = height_of(b);
+
+    if (cmt_header_hash(hdr_of(b), hash) != CMT_OK) {
+        return -1;
+    }
+    if (reg_get(r, h, old)) {
+        return memcmp(old, hash, CMT_TMHASH_SIZE) == 0 ? 0 : 1;
+    }
+    if (r->reg_n < R1_REG) {
+        r->reg[r->reg_n].h = h;
+        memcpy(r->reg[r->reg_n].hash, hash, CMT_TMHASH_SIZE);
+        r->reg_n++;
+    } else {
+        r->reg[r->reg_next].h = h;
+        memcpy(r->reg[r->reg_next].hash, hash, CMT_TMHASH_SIZE);
+        r->reg_next = (r->reg_next + 1u) % R1_REG;
+    }
+    return 0;
+}
+
 static int set_trusted(nss_r1_t *r, const cmt_light_block_buf_t *b)
 {
+    uint8_t hash[CMT_TMHASH_SIZE], old[CMT_TMHASH_SIZE];
+    int     rr;
+
     if (lb_copy(r, r->trusted, &b->lb) != CMT_OK) {
         return CMT_FAULT;
     }
+    rr = reg_put(r, b, hash, old);
+    if (rr < 0) {
+        return CMT_FAULT;
+    }
+    if (rr == 1) {
+        r->equivocated = true;
+    }
     r->have_trusted = true;
     return CMT_OK;
+}
+
+/* verify_at: record the block, or report a primary that now serves another
+ * valid block at a verified height (code ATTACK). 0 ok, 1 equivocation,
+ * -1 fault. */
+static int reg_check(nss_r1_t *r, const cmt_light_block_buf_t *b,
+                     nss_r1_result_t *res)
+{
+    uint8_t hash[CMT_TMHASH_SIZE], old[CMT_TMHASH_SIZE];
+    int     rr = reg_put(r, b, hash, old);
+
+    if (rr < 0) {
+        return -1;
+    }
+    if (rr == 1) {
+        res->code   = NSS_R1_ATTACK;
+        res->height = height_of(b);
+        res->peer   = r->has_ok_peer ? r->ok_peer : 0u;
+        memcpy(res->primary_hash, old, CMT_TMHASH_SIZE);
+        memcpy(res->conflict_hash, hash, CMT_TMHASH_SIZE);
+        res->requests = r->requests;
+        QGP_LOG_ERROR(LOG_TAG, "a peer serves another valid block at the "
+                      "verified height %lld: equivocation",
+                      (long long)res->height);
+        return 1;
+    }
+    return 0;
 }
 
 /* ══ the anchor ═══════════════════════════════════════════════════════ */
@@ -568,8 +655,13 @@ int nss_r1_verify_at(nss_r1_t *r, int64_t height, cmt_light_block_buf_t *out,
         return fail(res, r, NSS_R1_WHY_NO_DATA, height);
     }
     if (height_of(r->floor) == height) {
-        if (lb_copy(r, out, &r->floor->lb) != CMT_OK) {
+        int rr = reg_check(r, r->floor, res);
+
+        if (rr < 0 || lb_copy(r, out, &r->floor->lb) != CMT_OK) {
             return CMT_FAULT;
+        }
+        if (rr == 1) {
+            return CMT_REJECT;
         }
         return ok(res, r);
     }
@@ -607,11 +699,18 @@ int nss_r1_verify_at(nss_r1_t *r, int64_t height, cmt_light_block_buf_t *out,
             }
             continue;
         }
-        if (lb_copy(r, out, &r->cand[0]->lb) != CMT_OK) {
-            return CMT_FAULT;
-        }
         r->has_ok_peer = true;
         r->ok_peer     = peer;
+        {
+            int rr = reg_check(r, r->cand[0], res);
+
+            if (rr < 0 || lb_copy(r, out, &r->cand[0]->lb) != CMT_OK) {
+                return CMT_FAULT;
+            }
+            if (rr == 1) {
+                return CMT_REJECT;
+            }
+        }
         return ok(res, r);
     }
 }
@@ -678,6 +777,7 @@ static int examine(nss_r1_t *r, size_t wpeer, int64_t height,
     exm_ctx_t   x;
     nss_r1_host_t sh;
     nss_r1_t   *sub;
+    nss_r1_config_t sc;
     nss_r1_result_t sres;
     int         verdict = EX_UNRES;
     int         rc;
@@ -697,23 +797,36 @@ static int examine(nss_r1_t *r, size_t wpeer, int64_t height,
     sh.reject_peer = exm_reject;
     sh.pair_put    = exm_put;
     sh.pair_floor  = exm_floor;
-    sub = nss_r1_new(&r->cfg, &sh);
+    /* ONE budget for the whole detect: the sub-walk gets what the parent has
+     * left and its use is added back (a free-identity witness cannot buy a
+     * fresh max_requests) */
+    sc = r->cfg;
+    if (r->requests >= r->cfg.max_requests) {
+        nss_r1_mem_free(x.mem);
+        return EX_UNRES;
+    }
+    sc.max_requests = r->cfg.max_requests - r->requests;
+    sub = nss_r1_new(&sc, &sh);
     if (sub == NULL) {
         nss_r1_mem_free(x.mem);
         return EX_FAULT;
     }
 
+    /* A walk that fails because the witness lacks a block or a change pair
+     * (a pruned node before the one-time fill) cannot be examined: UNRES,
+     * never a bad witness. EX_BAD only when the witness SERVED a block that
+     * failed a shape, hash or signature check (the sub-walk rejected it). */
     rc = nss_r1_anchor(sub, &sres);
     if (rc == CMT_FAULT) {
         verdict = EX_FAULT;
     } else if (rc != CMT_OK) {
-        verdict = (sres.reason == NSS_R1_WHY_BAD_ANCHOR) ? EX_BAD : EX_UNRES;
+        verdict = sub->peer_rejected ? EX_BAD : EX_UNRES;
     } else {
         rc = nss_r1_walk_to(sub, height, &sres);
         if (rc == CMT_FAULT) {
             verdict = EX_FAULT;
         } else if (rc != CMT_OK) {
-            verdict = (sres.reason == NSS_R1_WHY_BAD_STEP) ? EX_BAD : EX_UNRES;
+            verdict = sub->peer_rejected ? EX_BAD : EX_UNRES;
         } else {
             uint8_t h2[CMT_TMHASH_SIZE];
 
@@ -724,10 +837,11 @@ static int examine(nss_r1_t *r, size_t wpeer, int64_t height,
             } else if (memcmp(h2, whash, CMT_TMHASH_SIZE) == 0) {
                 verdict = EX_ATTACK;
             } else {
-                verdict = EX_BAD;
+                verdict = EX_UNRES;      /* it served two different blocks */
             }
         }
     }
+    r->requests += sub->requests;
     nss_r1_free(sub);
     nss_r1_mem_free(x.mem);
     return verdict;
@@ -737,6 +851,8 @@ int nss_r1_detect(nss_r1_t *r, int64_t s2, int64_t newest,
                   nss_r1_result_t *res)
 {
     bool                  *wok    = NULL;     /* a witness still in play */
+    uint8_t               *memo   = NULL;     /* examine verdict + 1 per
+                                               * (witness, compared slot) */
     cmt_light_block_buf_t *mine   = NULL;
     cmt_light_block_buf_t *theirs = NULL;
     unsigned               attempt;
@@ -754,9 +870,16 @@ int nss_r1_detect(nss_r1_t *r, int64_t s2, int64_t newest,
     }
     np     = r->host.peer_count;
     wok    = (bool *)calloc(np, sizeof(bool));
+    memo   = (uint8_t *)calloc(np * 2u, sizeof(uint8_t));
     mine   = cmt_light_block_buf_new();
     theirs = cmt_light_block_buf_new();
-    if (wok == NULL || mine == NULL || theirs == NULL) {
+    if (wok == NULL || memo == NULL || mine == NULL || theirs == NULL) {
+        goto out;
+    }
+    if (r->equivocated) {
+        res->code   = NSS_R1_ATTACK;
+        res->height = s2;
+        ret = CMT_REJECT;
         goto out;
     }
     for (i = 0; i < np; i++) {
@@ -839,19 +962,31 @@ int nss_r1_detect(nss_r1_t *r, int64_t s2, int64_t newest,
                 if (lb_copy(r, theirs, &r->cand[0]->lb) != CMT_OK) {
                     goto out;
                 }
-                rc = nss_r1_verify_at(r, cmp[c], mine, &vres);
-                if (rc == CMT_FAULT) {
-                    goto out;
+                /* compare EXACTLY the block this object verified (BUG-01
+                 * correction 3): a registered height is not fetched again;
+                 * an unregistered one is verified now and registered */
+                if (!reg_get(r, cmp[c], mh)) {
+                    rc = nss_r1_verify_at(r, cmp[c], mine, &vres);
+                    if (rc == CMT_FAULT) {
+                        goto out;
+                    }
+                    if (rc != CMT_OK) {
+                        if (vres.code == NSS_R1_ATTACK) {
+                            *res = vres;      /* an equivocating primary */
+                            ret  = CMT_REJECT;
+                            goto out;
+                        }
+                        /* our own chain cannot produce the height: no
+                         * detection is possible at it */
+                        pending = true;
+                        all     = false;
+                        break;
+                    }
+                    if (!reg_get(r, cmp[c], mh)) {
+                        goto out;
+                    }
                 }
-                if (rc != CMT_OK) {
-                    /* our own chain cannot produce the height: no
-                     * detection is possible at it */
-                    pending = true;
-                    all     = false;
-                    break;
-                }
-                if (cmt_header_hash(hdr_of(mine), mh) != CMT_OK ||
-                    cmt_header_hash(hdr_of(theirs), th) != CMT_OK) {
+                if (cmt_header_hash(hdr_of(theirs), th) != CMT_OK) {
                     goto out;
                 }
                 if (memcmp(mh, th, CMT_TMHASH_SIZE) == 0) {
@@ -860,8 +995,18 @@ int nss_r1_detect(nss_r1_t *r, int64_t s2, int64_t newest,
                 }
                 /* a conflicting header: examine it from the pinned genesis */
                 {
-                    int ex = examine(r, i, cmp[c], th);
+                    /* a (witness, height) is examined at most once */
+                    uint8_t *mm = &memo[i * 2u + (c < 2u ? c : 1u)];
+                    int      ex;
 
+                    if (*mm != 0u) {
+                        ex = (int)*mm - 1;
+                    } else {
+                        ex = examine(r, i, cmp[c], th);
+                        if (ex != EX_FAULT) {
+                            *mm = (uint8_t)(ex + 1);
+                        }
+                    }
                     if (ex == EX_FAULT) {
                         goto out;
                     }
@@ -921,5 +1066,6 @@ out:
     cmt_light_block_buf_free(mine);
     cmt_light_block_buf_free(theirs);
     free(wok);
+    free(memo);
     return ret;
 }
