@@ -48,6 +48,19 @@ int nodus_ss_produce(const char *db_path, const char *dir, uint64_t S,
                      size_t chunk_size, const nss_enc_params_t *params,
                      const nss_enc_host_t *host, nodus_ss_snap_info_t *info);
 
+/** Produce from a connection whose READ TRANSACTION the caller already
+ *  opened and PINNED with a first read (the block-saved hook does this on
+ *  the loop thread, between the commit of block S and the start of block
+ *  S+1, then hands the connection to the producer worker: a deferred BEGIN
+ *  pins nothing until the first read, so opening the connection later on
+ *  the worker could see S+1). Ends the transaction (COMMIT of a read-only
+ *  transaction), never closes the connection. @return 0 / -1 (a partial
+ *  directory is removed; -1 also when no transaction is open). */
+int nodus_ss_produce_pinned(sqlite3 *db, const char *dir, uint64_t S,
+                            size_t chunk_size, const nss_enc_params_t *params,
+                            const nss_enc_host_t *host,
+                            nodus_ss_snap_info_t *info);
+
 /** The finished snapshots under `dir`, newest first, at most `max`
  *  (the reference's recentSnapshots = 10). Fills `out[i].metadata` (malloc'd,
  *  caller frees). @return count / -1. */

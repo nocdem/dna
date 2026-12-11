@@ -67,28 +67,40 @@ static void rm_snapshot_dir(const char *d) {
     (void)rmdir(d);
 }
 
-int nodus_ss_produce(const char *db_path, const char *dir, uint64_t S,
-                     size_t chunk_size, const nss_enc_params_t *params,
-                     const nss_enc_host_t *host, nodus_ss_snap_info_t *info) {
-    if (!db_path || !dir || !params || chunk_size == 0) return -1;
+/* The production proper, on a connection whose read transaction the CALLER
+ * opened (and pinned with a first read): it ends that transaction (COMMIT of
+ * a read-only transaction) once the stream is encoded and never closes the
+ * connection. A snapshot of S is a pure function of the state that
+ * transaction sees, so the caller decides which state that is. */
+int nodus_ss_produce_pinned(sqlite3 *db, const char *dir, uint64_t S,
+                            size_t chunk_size, const nss_enc_params_t *params,
+                            const nss_enc_host_t *host,
+                            nodus_ss_snap_info_t *info) {
+    if (!db || !dir || !params || chunk_size == 0) return -1;
+    if (sqlite3_get_autocommit(db)) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "no open read transaction to produce "
+                      "from (a snapshot is read inside ONE transaction)");
+        return -1;
+    }
     (void)mkdir(dir, 0700);
     prod_ctx_t c;
     memset(&c, 0, sizeof(c));
     snprintf(c.dir, sizeof(c.dir), "%s/%" PRIu64, dir, S);
     rm_snapshot_dir(c.dir);                     /* an earlier unfinished try */
-    if (mkdir(c.dir, 0700) != 0) return -1;
+    if (mkdir(c.dir, 0700) != 0) {
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+        return -1;
+    }
 
-    sqlite3 *db = NULL;
     nss_chunker_t *ch = NULL;
     uint8_t *meta = NULL;
     size_t mlen = 0;
     int ret = -1;
-    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK)
-        goto out;
-    sqlite3_busy_timeout(db, 5000);
     ch = nss_chunker_new(chunk_size, chunk_cb, &c);
-    if (!ch) goto out;
-    if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) goto out;
+    if (!ch) {
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+        goto out;
+    }
     int er = nodus_ss_encode(db, params, host, nss_chunker_write, ch);
     sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
     if (er != 0 || c.fail || nss_chunker_finish(ch) != 0 || c.fail) goto out;
@@ -123,11 +135,29 @@ int nodus_ss_produce(const char *db_path, const char *dir, uint64_t S,
 out:
     free(meta);
     if (ch) nss_chunker_free(ch);
-    if (db) sqlite3_close(db);
     if (ret != 0) {
         QGP_LOG_ERROR(LOG_TAG, "snapshot %" PRIu64 " not produced", S);
         rm_snapshot_dir(c.dir);
     }
+    return ret;
+}
+
+int nodus_ss_produce(const char *db_path, const char *dir, uint64_t S,
+                     size_t chunk_size, const nss_enc_params_t *params,
+                     const nss_enc_host_t *host, nodus_ss_snap_info_t *info) {
+    if (!db_path || !dir || !params || chunk_size == 0) return -1;
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        QGP_LOG_ERROR(LOG_TAG, "snapshot %" PRIu64 " not produced", S);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 5000);
+    int ret = -1;
+    if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK)
+        ret = nodus_ss_produce_pinned(db, dir, S, chunk_size, params, host,
+                                      info);
+    sqlite3_close(db);
     return ret;
 }
 

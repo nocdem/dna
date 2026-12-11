@@ -46,6 +46,7 @@
 #ifdef NODUS_EVM_ENABLED
 #include "witness/nodus_witness_v2_shadow.h"   /* HF-9 WP5: the shadow job */
 #endif
+#include "witness/nodus_witness_ss_worker.h"   /* state sync SS-1 producer */
 #include "nodus/nodus_chain_config.h"            /* nodus_chain_config_get_u64 (median rule) */
 
 #define LOG_TAG "CMT_NODE"
@@ -485,6 +486,25 @@ static void node_ledger_rolled_back(void *arg)
 
     if (w) {
         w->chain_config_cache_warm = false;
+    }
+}
+
+/* The executor's after-block-saved hook (nodus_cmt_blockexec_t.
+ * on_block_saved): fires on the witness loop after the COMMIT, the state save
+ * and the pruning of a block, with no transaction open. Two node-local jobs
+ * share the one slot, neither a consensus input:
+ *   - HF-9 WP5 shadow run (EVM builds; gated inside by `hf9_shadow`);
+ *   - state sync SS-1 snapshot trigger (plan §5.1.4): returns before reading
+ *     anything when `w->ss_worker` is NULL (snapshot_interval_epochs 0). */
+static void node_block_saved(void *arg)
+{
+    nodus_witness_t *w = (nodus_witness_t *)arg;
+
+#ifdef NODUS_EVM_ENABLED
+    nodus_witness_v2_shadow_after_commit(w);
+#endif
+    if (w && w->ss_worker) {
+        (void)nodus_ss_worker_after_block(w);
     }
 }
 
@@ -1535,6 +1555,12 @@ void nodus_cmt_node_release(nodus_cmt_node_t *n)
         nodus_cmt_blockexec_release(n->be);
         n->be_ready = false;
     }
+    /* the snapshot worker (state sync SS-1): after the executor, so its hook
+     * can no longer fire; joins the thread after the running job */
+    if (n->w && n->w->ss_worker) {
+        nodus_ss_worker_free(n->w->ss_worker);
+        n->w->ss_worker = NULL;
+    }
     free(n->be);
     n->be = NULL;
     if (n->slots) {
@@ -2286,15 +2312,25 @@ int nodus_cmt_node_init(nodus_cmt_node_t *n, nodus_witness_t *w,
                                                 n->w);
     (void)nodus_cmt_blockexec_set_median_rule_hook(n->be, node_median_rule,
                                                    n->w);
-#ifdef NODUS_EVM_ENABLED
-    /* HF-9 WP5 (plan §11): the shadow run's job runs after each block is
-     * committed and saved - on THIS executor only, not the handshaker's
-     * replay executor (hs_exec_open): the job is state based, so the next
-     * live block covers a replayed height. Gated inside the hook by the
-     * node-local `hf9_shadow` setting; a zero-initialised config is off. */
-    (void)nodus_cmt_blockexec_set_block_saved_hook(
-        n->be, nodus_witness_v2_shadow_after_commit, n->w);
-#endif
+    /* State sync SS-1 (plan docs/plans/approved/2026-12-10-statesync.md
+     * §5.1.4): the snapshot producer worker, created ONLY when the
+     * node-local `snapshot_interval_epochs` setting is non-zero (a node that
+     * is not configured creates nothing). It reads limits only. */
+    if (n->w && !n->w->ss_worker) {
+        n->w->ss_worker = nodus_ss_worker_new(n->w, &n->limits);
+        if (n->w->config.snapshot_interval_epochs != 0 && !n->w->ss_worker) {
+            QGP_LOG_WARN(LOG_TAG, "%s", "snapshot production is configured "
+                         "but the worker could not be created: this node "
+                         "serves no snapshot");
+        }
+    }
+    /* The block-saved hook has ONE slot: this executor's job list runs the
+     * HF-9 shadow job (EVM builds, gated inside by `hf9_shadow`) and the
+     * snapshot trigger (a no-op without a worker). On THIS executor only,
+     * not the handshaker's replay executor (hs_exec_open): both jobs are
+     * state based, so the next live block covers a replayed height. */
+    (void)nodus_cmt_blockexec_set_block_saved_hook(n->be, node_block_saved,
+                                                   n->w);
     /* cometbft@v0.38.26 node/node.go:393 —
      * `sm.BlockExecutorWithBlockTimeTolerance(config.Consensus.BlockTimeTolerance)`
      * (state/execution.go:59-63). */

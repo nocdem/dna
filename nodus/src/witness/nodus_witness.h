@@ -147,6 +147,18 @@ typedef struct {
      * Node-local, never a consensus input. */
     unsigned read_service_readers;
     unsigned read_service_queue;
+    /* State sync SS-1 (plan docs/plans/approved/2026-12-10-statesync.md
+     * §5.0, §5.1 items 3 and 7) - the snapshot producer's node settings.
+     * `snapshot_interval_epochs` I: a snapshot is produced at the epoch
+     * boundaries S with (S / E) % I == 0; 0 = snapshot production OFF (the
+     * zero-initialised default: a node that is not configured creates no
+     * worker, opens no extra connection and writes no file).
+     * `snapshot_keep`: finished snapshots kept on disk (0 is taken as 1 when
+     * production is on). Node-local, never a consensus input - nodes may
+     * differ. The config loader (tools/nodus_node_config.c) does not read
+     * them yet: until it does they are set only by embedders and tests. */
+    unsigned snapshot_interval_epochs;
+    unsigned snapshot_keep;
 } nodus_witness_config_t;
 
 /* The compiled defaults of the settings above. The refusal budget (16), the
@@ -659,6 +671,11 @@ typedef struct nodus_witness {
      *  latch - 1 once the FAULTED status could not be written. Node-local
      *  memory only; never read by any consensus path. */
     int         hf9_shadow_latched;
+    /** State sync SS-1 (nodus_witness_ss_worker.h): the snapshot producer
+     *  worker - NULL when snapshot production is off (the default). Created
+     *  and freed by nodus_witness_cmt_node.c next to the block-saved hook
+     *  that feeds it; node-local, never read by a consensus path. */
+    struct nodus_ss_worker *ss_worker;
     /** HF-9 WP6 (nodus_witness_state_proof.h): the `dnac_state_proof`
      *  service - NULL = not enabled (every request is answered
      *  NODUS_ERR_RATE_LIMITED before any read; plan §17: no numeric limit is

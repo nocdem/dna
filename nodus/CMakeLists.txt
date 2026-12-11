@@ -306,6 +306,9 @@ set(NODUS_SOURCES
     src/witness/nodus_witness_ss_unit.c
     # State sync SS-1: the snapshot files (produce / list / load / prune).
     src/witness/nodus_witness_ss_producer.c
+    # State sync SS-1: the producer trigger (block-saved hook), the worker
+    # thread and the evidence host (plan §5.1 items 3, 4, 6).
+    src/witness/nodus_witness_ss_worker.c
 
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every
@@ -4678,6 +4681,10 @@ if(NODUS_EVM_ENABLED)
     # State sync SS-4 durable unit, backfill rows and their prune, adoption,
     # snapshot-origin preflight (plan §5.4 items 4-7, T-CR crash half).
     register_witness_test(test_ss_unit)
+    # State sync SS-1 producer worker: schedule rule, off by default, the
+    # block-saved entry pinning state S for the worker, keep-N, the evidence
+    # host's refusal of a stream with a hole (plan §5.1 items 3, 4, 6, 7).
+    register_witness_test(test_ss_worker)
 endif()
 
 # HF-9 T-5, WP2 part (plan §5, §12): the eight keyed Patricia tries — S20
