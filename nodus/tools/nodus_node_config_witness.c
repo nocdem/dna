@@ -15,12 +15,14 @@
  */
 
 #include "nodus_node_config.h"
+#include "witness/nodus_witness.h"        /* C-1: nodus_witness_t (w->db)   */
 #include "witness/nodus_witness_v2_gen.h" /* O16A / D1 — the genesis builder */
 #include "witness/nodus_witness_p2p.h"    /* the 4004 p2p section helpers   */
 #include "nodus_v2_gen_config.h"          /* O16A / D2 — its text config     */
 #include "nodus/nodus_types.h"
 
 #include <dirent.h>
+#include <sqlite3.h>                      /* C-1: the read-only handle      */
 #include <sys/stat.h>                     /* O16A — derive-time sentinel check */
 #include <stdio.h>
 #include <stdlib.h>
@@ -128,6 +130,42 @@ static int read_genesis_chain_id(const char *db_path,
                 "the derived chain database %s could not be opened or has "
                 "no readable genesis document identity — the W_V2GEN lines "
                 "above name the reason\n", db_path);
+    return rc;
+}
+
+/* C-1 (plan 2026-12-11-mainnet-genesis §13): the genesis app_hash of the
+ * landed chain database, read through the SAME canonical-strict accessor
+ * as the chain id (nodus_witness_v2_gen_stored_doc: strict decode, content
+ * rules, canonical form, the chain_id check) — the persisted, validated
+ * document, never a buffer the derivation filled. A version-7 chain id
+ * does not contain the app_hash (D1), so the ceremony prints it beside the
+ * chain id and the operator compares BOTH across the fleet.
+ *
+ * @return 0 (out holds the 64 bytes) / -1 (logged on stderr). */
+static int read_genesis_app_hash(const char *db_path,
+                                 uint8_t out[NODUS_V2_GEN_APP_HASH_LEN]) {
+    /* Heap, never stack: nodus_witness_t is multi-MB and the config
+     * ~240 KB. Only `db` is used by the stored-document reader. */
+    nodus_witness_t *w = calloc(1, sizeof(*w));
+    nodus_v2_gen_config_t *doc = calloc(1, sizeof(*doc));
+    nodus_v2_gen_alloc_t *allocs = NULL;
+    int rc = -1;
+    if (w && doc &&
+        sqlite3_open_v2(db_path, &w->db, SQLITE_OPEN_READONLY, NULL) ==
+            SQLITE_OK &&
+        nodus_witness_v2_gen_stored_doc(w, doc, &allocs) == 0) {
+        memcpy(out, doc->app_hash, NODUS_V2_GEN_APP_HASH_LEN);
+        rc = 0;
+    }
+    if (rc != 0)
+        fprintf(stderr,
+                "the derived chain database %s could not be opened or has "
+                "no readable genesis document — the lines above name the "
+                "reason; the app-hash is NOT printed\n", db_path);
+    if (w && w->db) sqlite3_close(w->db);
+    free(allocs);          /* freed on success and failure alike */
+    free(doc);
+    free(w);
     return rc;
 }
 
@@ -299,6 +337,12 @@ static int run_derive_v2_genesis(const char *cfg_path, const char *data_path,
      * database is the one source that is correct on both paths. */
     int derived_ok = (nodus_witness_v2_gen_derive_v3(data_path, cfg,
                                                      NULL) == 0);
+    /* C-1: read before the config is freed. Only a version-7 document
+     * gets the app-hash line — its chain id does not contain the
+     * app_hash; for versions 5 and 6 it does, and their output and exit
+     * paths stay exactly as they were. */
+    const int print_app_hash =
+        (cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7);
     nodus_v2_gen_config_free(cfg);
     cfg = NULL;
 
@@ -319,12 +363,25 @@ static int run_derive_v2_genesis(const char *cfg_path, const char *data_path,
     uint8_t chain_id[NODUS_V2_GEN_CHAIN_ID_LEN];
     if (read_genesis_chain_id(db_path, chain_id) != 0) return 1;
 
+    /* C-1: version 7 only; read BEFORE anything is printed, so a document
+     * that cannot be read prints no chain id either (exit 1, as every
+     * other failure of this one-shot). The same path serves an idempotent
+     * rerun: the value always comes from the persisted document. */
+    uint8_t app_hash[NODUS_V2_GEN_APP_HASH_LEN] = {0};
+    if (print_app_hash && read_genesis_app_hash(db_path, app_hash) != 0)
+        return 1;
+
     printf("chain-id       ");
     print_hex(chain_id, sizeof(chain_id));
     printf("\n");
     printf("v2-genesis-pin ");
     print_hex(chain_id, sizeof(chain_id));
     printf("\n");
+    if (print_app_hash) {
+        printf("app-hash       ");
+        print_hex(app_hash, sizeof(app_hash));
+        printf("\n");
+    }
 
     fprintf(stderr,
             "\nThe chain-id above MUST be identical on every node of the "
@@ -333,6 +390,14 @@ static int run_derive_v2_genesis(const char *cfg_path, const char *data_path,
             "  nodus-server --v2-genesis-pin <that 64-hex string> ...\n"
             "It is that node's LOCAL trust anchor: it adopts a peer's "
             "genesis bundle only if the bundle re-derives to it.\n");
+    if (print_app_hash)
+        fprintf(stderr,
+                "\nThis is a version-7 document: its chain-id does NOT "
+                "contain the genesis app-hash. The chain-id AND the "
+                "app-hash above MUST BOTH be identical on every node of "
+                "the fleet — compare BOTH before starting any node. A node "
+                "whose app-hash differs from the others' must not be "
+                "started.\n");
 
 #ifdef NODUS_HAS_JSONC
     if (network_file) {
