@@ -568,6 +568,7 @@ int nodus_witness_v2_bundle_apply(nodus_witness_t *w2,
     uint8_t mbytes[NODUS_V2_GEN_MANIFEST_MAX];
     size_t  mlen_local = 0;
     uint8_t vsh[DNA_VSET_HASH_LEN];
+    uint32_t birth = 0;   /* the generation the carried document is born at */
     {
         nodus_v2_gen_config_t *gc = calloc(1, sizeof(*gc));
         nodus_v2_gen_alloc_t  *ga = NULL;
@@ -576,6 +577,7 @@ int nodus_witness_v2_bundle_apply(nodus_witness_t *w2,
                  nodus_witness_v2_gen_seed_from_doc(w2, gc, mbytes,
                                                     sizeof(mbytes),
                                                     &mlen_local, vsh) == 0;
+        if (ok) birth = nodus_witness_v2_gen_birth_generation(gc);
         free(ga);
         free(gc);
         if (!ok) {
@@ -587,8 +589,8 @@ int nodus_witness_v2_bundle_apply(nodus_witness_t *w2,
     }
 
     uint8_t global_root[64];
-    if (nodus_witness_v2_genesis_cmt(w2, vsh, mbytes, mlen_local,
-                                     global_root) != 0) {
+    if (nodus_witness_v2_genesis_cmt_gen(w2, birth, vsh, mbytes, mlen_local,
+                                         global_root) != 0) {
         free(doc);
         return -1;
     }

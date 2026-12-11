@@ -3104,8 +3104,9 @@ static int test_v3_row_equality(void) {
  *  - Flipping a pin, birth_generation or switch-row byte is observable
  *    only as a REFUSAL (the build's tables must equal them); their place
  *    in the preimage is the oracle vectors'. No sensitivity leg is faked.
- *  - Not here: the version-7 DERIVATION (WP-2). The test only proves the
- *    generation-1 seeder REFUSES version 7.
+ *  - Not here: the version-7 STATE (WP-2): §12d only derives one document
+ *    and checks its chain id; rows, roles, registry, tries, determinism
+ *    and the joiner are test_genesis_born.
  * ══════════════════════════════════════════════════════════════════ */
 
 /* §12a — runs in every build (a non-EVM build has no version-7 birth
@@ -3991,30 +3992,44 @@ static int test_v7_stored_reader(void) {
     return 0;
 }
 
-/* A version-7 derivation is REFUSED by this build (WP-2 replaces the
- * refusal) and leaves nothing behind. */
-static int test_v7_derive_refused(void) {
-    printf("§12d a version-7 derivation is refused until WP-2\n");
+/* A version-7 document IS derived by this build: WP-2 replaced the WP-1
+ * refusal that stood here ("derive_v3 REFUSES a version-7 document").
+ * This is the positive control at the unit the document codec lives in; the
+ * late-born STATE (rows, roles, registry, tries, determinism, the joiner)
+ * is proved by test_genesis_born. */
+static int test_v7_derive_adopts(void) {
+    printf("§12d a version-7 document is derived under its own chain id\n");
     cfgbox_t a;
     CHECK(cfg_make_v7_ex(&a, 0, 0) == 0, "fixture");
     OK();
     CHECK(nodus_witness_v2_gen_v3_validate(a.cfg) == 0,
-          "the document is VALID (the refusal below is the derivation's)");
+          "the document is VALID");
+    OK();
+    uint8_t want[32], commit[64];
+    CHECK(nodus_witness_v2_gen_chain_id(a.cfg, want) == 0 &&
+          nodus_witness_v2_gen_v3_source_commit(a.cfg, commit) == 0 &&
+          memcmp(want, commit, 32) == 0,
+          "the version-7 chain id is known BEFORE the derivation and is "
+          "source_commit[0..31]");
     OK();
     char dir[128];
     CHECK(mkdir_tmp(dir, "v7derive") == 0, "tmpdir");
     OK();
     uint8_t chain32[32];
     memset(chain32, 0x5A, sizeof(chain32));
-    CHECK(nodus_witness_v2_gen_derive_v3(dir, a.cfg, chain32) != 0,
-          "derive_v3 REFUSES a version-7 document (no late-born "
-          "derivation yet)");
-    CHECK(dir_is_clean(dir) == 1,
-          "and leaves the data directory exactly as it found it");
+    CHECK(nodus_witness_v2_gen_derive_v3(dir, a.cfg, chain32) == 0,
+          "derive_v3 derives the version-7 document");
+    CHECK(memcmp(chain32, want, 32) == 0,
+          "under exactly the chain id computed before it ran");
+    uint8_t again[32];
+    memset(again, 0x5A, sizeof(again));
+    CHECK(nodus_witness_v2_gen_derive_v3(dir, a.cfg, again) == 0,
+          "a second derivation of the same document is the idempotent "
+          "success");
     cfg_free(&a);
     rmrf(dir);
     OK();
-    printf("  ok: no generation-1 chain can be derived under a version-7 id\n");
+    printf("  ok: a version-7 document derives under its own chain id\n");
     return 0;
 }
 
@@ -4154,7 +4169,7 @@ int main(void) {
     if (test_v7_decoder())      return 1;
     if (test_v7_refusals())     return 1;
     if (test_v7_stored_reader()) return 1;
-    if (test_v7_derive_refused()) return 1;
+    if (test_v7_derive_adopts()) return 1;
     if (test_v7_vectors())      return 1;
 #else
     if (test_v7_non_evm())      return 1;

@@ -31,6 +31,10 @@
                                               * read-back (Block 2C)     */
 #include "witness/nodus_witness_v2_epoch.h"
 #include "witness/nodus_witness_v2_schema.h"
+#ifdef NODUS_EVM_ENABLED                     /* the trie is EVM-only (CMake) */
+#include "witness/nodus_witness_v2_trie.h"   /* version 7: the tries and the
+                                              * capture gates at birth    */
+#endif
 #include "nodus/nodus_chain_config.h"
 
 #include "dnac/domain_wire.h"
@@ -1613,12 +1617,415 @@ static int gen_encode_planned(const nodus_v2_gen_config_t *cfg,
  * they served. gen_encode_planned above is NOT theirs alone: it writes
  * the body of the version-3 document (gen_v3_encode_planned). */
 
+/* ── mainnet genesis: the late-born validator state (plan D3-D5) ───────── */
+
+uint32_t nodus_witness_v2_gen_birth_generation(
+        const nodus_v2_gen_config_t *cfg) {
+    if (!cfg) return 0;
+    return cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7
+               ? cfg->birth_generation : (uint32_t)NODUS_RT_GEN_1;
+}
+
+/* The tables a version-7 derivation writes or must find EMPTY before it
+ * writes anything (plan D8 step 4, the "extended must-be-empty list"):
+ * the staking side the generation-4 migration fills at the testnet's edge
+ * (roles, consensus keys, delegations), the slash / evidence / governance
+ * records, the replay set, the accrual and the balance copy (written by
+ * the genesis apply), and the trie store (written by the trie build). All
+ * exist from the S22 rung the derivation climbs to. */
+static const char *const GEN_V7_EMPTY_TABLES[] = {
+    "delegations", "v2_reward_accrual", "v2_balance_copy",
+    "v2_validator_roles", "v2_consensus_keys", "v2_replay",
+    "v2_slash_record", "v2_evidence_committed", "v2_gov_proposals",
+    "v2_gov_votes", "v2_trie_nodes", "v2_trie_roots", "v2_trie_dirty",
+    "v2_trie_dirty2"
+};
+
+static int gen_assert_empty(nodus_witness_t *w2, const char *const *tables,
+                            size_t n_tables) {
+    for (size_t i = 0; i < n_tables; i++) {
+        char sql[96];
+        sqlite3_int64 n = -1;
+        snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM %s", tables[i]);
+        if (gen_count(w2->db, sql, &n) != 0) return -1;
+        if (n != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "%s holds %lld rows before a late-born "
+                          "genesis — refusing", tables[i], (long long)n);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* The generation-4 shape of one genesis validator (plan D5), written
+ * exactly as the migration's roles_migrate writes the testnet's rows:
+ *   validators           pubkey_hash = validator_id =
+ *                        dna_validator_id_migrated(chain32, pk) (the
+ *                        document's chain id, Q-1b), self_stake = the bond
+ *                        (param 19), total_delegated = external_delegated
+ *                        = DNAC_SELF_STAKE_AMOUNT - bond;
+ *   v2_validator_roles   (validator_id, owner, 2592 x 0x00, 0);
+ *   v2_consensus_keys    one role-1 row (SHA3-512(pk), validator_id), in
+ *                        SHA3-512(pk) ASC;
+ *   delegations          the self-delegation (owner, validator_id) of
+ *                        DNAC_SELF_STAKE_AMOUNT - bond at the document's
+ *                        initial height, both pubkey columns FULL LENGTH
+ *                        (nodus_witness_v2_migrate.c:710-735: delegator_
+ *                        pubkey is the node key when the owner IS
+ *                        SHA3-512(key), else 2592 x 0x00), so the v1
+ *                        SYSTEM payload loader keeps computing (U-3).
+ * Rows go in the canonical pubkey ASC order (the rowid order a
+ * whole-database digest sees); the delegations in their primary-key order
+ * (validator_id ASC; owner ties cannot occur, one row per validator).
+ * One transaction; @return 0 / -1. */
+static int gen_seed_validators_v7(nodus_witness_t *w2,
+                                  const nodus_v2_gen_config_t *cfg,
+                                  const gen_plan_t *plan,
+                                  const uint8_t chain32[32]) {
+    uint64_t bond = 0;
+    if (gen_v7_param(cfg, (uint8_t)DNAC_CFG_STAKE_MIN, &bond) != 0 ||
+        bond == 0 || bond >= (uint64_t)DNAC_SELF_STAKE_AMOUNT) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "the param-19 bond leaves no "
+                      "self-delegation (C-7)");
+        return -1;
+    }
+    /* the first height the chain applies: the document's initial_height,
+     * where 0 means 1 (the reference completes it, genesis.go:79-81, and
+     * the document tests pin that). It is the delegated_at_block of the
+     * self-delegations, as the migration's H is the testnet's. */
+    if (cfg->initial_height > (uint64_t)INT64_MAX) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "initial_height does not fit the "
+                      "delegated_at_block column");
+        return -1;
+    }
+    const uint64_t first_height =
+        cfg->initial_height == 0 ? 1ULL : cfg->initial_height;
+    const uint64_t deleg = (uint64_t)DNAC_SELF_STAKE_AMOUNT - bond;
+    const uint16_t n = cfg->n_validators;
+    if (n == 0 || n > NODUS_V2_GEN_MAX_VALIDATORS) return -1;
+
+    uint8_t vid[NODUS_V2_GEN_MAX_VALIDATORS][64];
+    uint8_t fp[NODUS_V2_GEN_MAX_VALIDATORS][64];
+    for (uint16_t i = 0; i < n; i++) {
+        const nodus_v2_gen_validator_t *v = &cfg->validators[plan->val_idx[i]];
+        if (dna_validator_id_migrated(vid[i], chain32, v->pubkey) != 0 ||
+            qgp_sha3_512(v->pubkey, DNAC_PUBKEY_SIZE, fp[i]) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "%s", "hash backend failure deriving a "
+                          "genesis validator's id");
+            return -1;
+        }
+    }
+    for (uint16_t i = 0; i < n; i++)
+        for (uint16_t j = (uint16_t)(i + 1); j < n; j++)
+            if (memcmp(vid[i], vid[j], 64) == 0 ||
+                memcmp(fp[i], fp[j], 64) == 0) {
+                QGP_LOG_ERROR(LOG_TAG, "%s", "two genesis validators share "
+                              "an id or a key hash");
+                return -1;
+            }
+
+    if (gen_exec(w2->db, "BEGIN IMMEDIATE") != 0) return -1;
+    int ok = 0;
+    sqlite3_stmt *st = NULL;
+    do {
+        /* validators, canonical order */
+        if (sqlite3_prepare_v2(w2->db,
+                "INSERT INTO validators (pubkey_hash, pubkey, self_stake, "
+                "total_delegated, external_delegated, commission_bps, "
+                "pending_commission_bps, pending_effective_block, status, "
+                "active_since_block, unstake_commit_block, "
+                "unstake_destination_fp, unstake_destination_pubkey, "
+                "last_validator_update_block, consecutive_missed_epochs) "
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, ?7, 1, 0, ?8, ?9, "
+                "0, 0)", -1, &st, NULL) != SQLITE_OK)
+            break;
+        int bad = 0;
+        for (uint16_t i = 0; i < n && !bad; i++) {
+            const nodus_v2_gen_validator_t *v =
+                &cfg->validators[plan->val_idx[i]];
+            sqlite3_reset(st);
+            sqlite3_clear_bindings(st);
+            if (sqlite3_bind_blob(st, 1, vid[i], 64, SQLITE_STATIC)
+                    != SQLITE_OK ||
+                sqlite3_bind_blob(st, 2, v->pubkey, DNAC_PUBKEY_SIZE,
+                                  SQLITE_STATIC) != SQLITE_OK ||
+                sqlite3_bind_int64(st, 3, (sqlite3_int64)bond) != SQLITE_OK ||
+                sqlite3_bind_int64(st, 4, (sqlite3_int64)deleg) != SQLITE_OK ||
+                sqlite3_bind_int64(st, 5, (sqlite3_int64)deleg) != SQLITE_OK ||
+                sqlite3_bind_int(st, 6, (int)v->commission_bps) != SQLITE_OK ||
+                sqlite3_bind_int(st, 7, (int)DNAC_VALIDATOR_ACTIVE)
+                    != SQLITE_OK ||
+                sqlite3_bind_text(st, 8, (const char *)v->unstake_destination_fp,
+                                  -1, SQLITE_STATIC) != SQLITE_OK ||
+                sqlite3_bind_blob(st, 9, v->unstake_destination_pubkey,
+                                  DNAC_PUBKEY_SIZE, SQLITE_STATIC)
+                    != SQLITE_OK ||
+                sqlite3_step(st) != SQLITE_DONE) {
+                QGP_LOG_ERROR(LOG_TAG, "genesis validator [%u] insert "
+                              "failed: %s", (unsigned)i,
+                              sqlite3_errmsg(w2->db));
+                bad = 1;
+            }
+        }
+        sqlite3_finalize(st);
+        st = NULL;
+        if (bad) break;
+
+        /* roles, canonical order */
+        if (sqlite3_prepare_v2(w2->db,
+                "INSERT INTO v2_validator_roles (validator_id, owner_fp, "
+                "pending_consensus_pubkey, consensus_key_effective_epoch) "
+                "VALUES (?1, ?2, ?3, 0)", -1, &st, NULL) != SQLITE_OK)
+            break;
+        for (uint16_t i = 0; i < n && !bad; i++) {
+            const nodus_v2_gen_validator_t *v =
+                &cfg->validators[plan->val_idx[i]];
+            sqlite3_reset(st);
+            sqlite3_clear_bindings(st);
+            if (sqlite3_bind_blob(st, 1, vid[i], 64, SQLITE_STATIC)
+                    != SQLITE_OK ||
+                sqlite3_bind_blob(st, 2, v->owner, 64, SQLITE_STATIC)
+                    != SQLITE_OK ||
+                sqlite3_bind_zeroblob(st, 3, DNAC_PUBKEY_SIZE) != SQLITE_OK ||
+                sqlite3_step(st) != SQLITE_DONE) {
+                QGP_LOG_ERROR(LOG_TAG, "genesis role [%u] insert failed: %s",
+                              (unsigned)i, sqlite3_errmsg(w2->db));
+                bad = 1;
+            }
+        }
+        sqlite3_finalize(st);
+        st = NULL;
+        if (bad) break;
+
+        /* the consensus-key reservations, SHA3-512(pk) ASC */
+        uint16_t ord[NODUS_V2_GEN_MAX_VALIDATORS];
+        for (uint16_t i = 0; i < n; i++) ord[i] = i;
+        for (uint16_t i = 1; i < n; i++) {
+            uint16_t key = ord[i];
+            int j = (int)i - 1;
+            while (j >= 0 && memcmp(fp[ord[j]], fp[key], 64) > 0) {
+                ord[j + 1] = ord[j];
+                j--;
+            }
+            ord[j + 1] = key;
+        }
+        for (uint16_t k = 0; k < n && !bad; k++)
+            if (nodus_validator_v2_key_insert(
+                    w2, fp[ord[k]], vid[ord[k]],
+                    (uint8_t)NODUS_V2_KEY_ROLE_ACTIVE) != 0) {
+                QGP_LOG_ERROR(LOG_TAG, "%s", "genesis consensus-key "
+                              "reservation failed");
+                bad = 1;
+            }
+        if (bad) break;
+
+        /* the self-delegations, validator_id ASC */
+        for (uint16_t i = 0; i < n; i++) ord[i] = i;
+        for (uint16_t i = 1; i < n; i++) {
+            uint16_t key = ord[i];
+            int j = (int)i - 1;
+            while (j >= 0 && memcmp(vid[ord[j]], vid[key], 64) > 0) {
+                ord[j + 1] = ord[j];
+                j--;
+            }
+            ord[j + 1] = key;
+        }
+        if (sqlite3_prepare_v2(w2->db,
+                "INSERT INTO delegations (delegator_hash, validator_hash, "
+                "delegator_pubkey, validator_pubkey, amount, "
+                "delegated_at_block) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                -1, &st, NULL) != SQLITE_OK)
+            break;
+        static const uint8_t ZERO_PK[DNAC_PUBKEY_SIZE] = { 0 };
+        for (uint16_t k = 0; k < n && !bad; k++) {
+            const uint16_t i = ord[k];
+            const nodus_v2_gen_validator_t *v =
+                &cfg->validators[plan->val_idx[i]];
+            const uint8_t *dpk =
+                memcmp(v->owner, fp[i], 64) == 0 ? v->pubkey : ZERO_PK;
+            sqlite3_reset(st);
+            sqlite3_clear_bindings(st);
+            if (sqlite3_bind_blob(st, 1, v->owner, 64, SQLITE_STATIC)
+                    != SQLITE_OK ||
+                sqlite3_bind_blob(st, 2, vid[i], 64, SQLITE_STATIC)
+                    != SQLITE_OK ||
+                sqlite3_bind_blob(st, 3, dpk, DNAC_PUBKEY_SIZE,
+                                  SQLITE_STATIC) != SQLITE_OK ||
+                sqlite3_bind_blob(st, 4, v->pubkey, DNAC_PUBKEY_SIZE,
+                                  SQLITE_STATIC) != SQLITE_OK ||
+                sqlite3_bind_int64(st, 5, (sqlite3_int64)deleg) != SQLITE_OK ||
+                sqlite3_bind_int64(st, 6, (sqlite3_int64)first_height)
+                    != SQLITE_OK ||
+                sqlite3_step(st) != SQLITE_DONE) {
+                QGP_LOG_ERROR(LOG_TAG, "genesis self-delegation [%u] insert "
+                              "failed: %s", (unsigned)i,
+                              sqlite3_errmsg(w2->db));
+                bad = 1;
+            }
+        }
+        sqlite3_finalize(st);
+        st = NULL;
+        if (bad) break;
+        ok = 1;
+    } while (0);
+    if (st) sqlite3_finalize(st);
+    if (!ok) {
+        (void)gen_exec(w2->db, "ROLLBACK");
+        return -1;
+    }
+    if (gen_exec(w2->db, "COMMIT") != 0) {
+        (void)gen_exec(w2->db, "ROLLBACK");
+        return -1;
+    }
+    return 0;
+}
+
+/* The two genesis validator-set snapshots of a chain born at `birth`
+ * (epochs 0 and E, plan D5): ruleset 2, built by the one builder every
+ * later boundary uses (nodus_witness_vset_build_for_epoch at the birth key
+ * generation, the committee bootstrap arm of
+ * nodus_committee_compute_for_epoch) and stored by the one writer
+ * (nodus_witness_vset_insert), created_at_height 1 as the generation-1
+ * seed (nodus_witness_vset_commit_genesis) writes it. The target size is
+ * the rule vset_target_for_epoch / committee_target_for_epoch apply —
+ * param 4 at the epoch start (the compiled default with no row), clamped
+ * to [1, DNA_MAX_ACTIVE_VALIDATORS] and, on a Ledger V2 handle, to
+ * NODUS_V2_ACTIVE_SET_MAX — restated here because nodus_witness_vset.h
+ * exports no genesis entry that takes a key generation (reported to the
+ * orchestrator; gen_seed_vset_target is the one copy). */
+static int gen_seed_vset_target(nodus_witness_t *w2, uint64_t e_start,
+                                int *target_out) {
+    uint64_t target = 0;
+    if (nodus_chain_config_get_u64(w2, (uint8_t)DNAC_CFG_TARGET_ACTIVE_COUNT,
+                                   e_start,
+                                   (uint64_t)DNAC_TARGET_ACTIVE_DEFAULT,
+                                   &target) < 0) {
+        QGP_LOG_ERROR(LOG_TAG, "epoch %llu: TARGET_ACTIVE_COUNT is "
+                      "unreadable — refusing to size a genesis snapshot "
+                      "from a guess", (unsigned long long)e_start);
+        return -1;
+    }
+    if (target < 1) target = 1;
+    if (target > (uint64_t)DNA_MAX_ACTIVE_VALIDATORS)
+        target = (uint64_t)DNA_MAX_ACTIVE_VALIDATORS;
+    if (w2->v2_successor && target > (uint64_t)NODUS_V2_ACTIVE_SET_MAX)
+        target = (uint64_t)NODUS_V2_ACTIVE_SET_MAX;
+    *target_out = (int)target;
+    return 0;
+}
+
+static int gen_seed_vset_v7(nodus_witness_t *w2, uint32_t birth) {
+    const uint64_t starts[2] = { 0ULL, (uint64_t)DNAC_EPOCH_LENGTH };
+    for (int k = 0; k < 2; k++) {
+        int target = 0;
+        uint8_t *blob = NULL;
+        size_t blob_len = 0;
+        uint8_t hash[DNA_VSET_HASH_LEN];
+        if (gen_seed_vset_target(w2, starts[k], &target) != 0) return -1;
+        if (nodus_witness_vset_build_for_epoch(w2, starts[k], target, birth,
+                                               NULL, &blob, &blob_len,
+                                               hash) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "genesis snapshot of epoch %llu failed "
+                          "to build", (unsigned long long)starts[k]);
+            return -1;
+        }
+        int rc = nodus_witness_vset_insert(w2, starts[k], blob, blob_len,
+                                           hash, 1ULL);
+        free(blob);
+        if (rc != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "genesis snapshot of epoch %llu failed "
+                          "to store (rc=%d)", (unsigned long long)starts[k],
+                          rc);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* C-5 (plan §13, D5): the document's Comet rows against the snapshot the
+ * chain now holds. InitChain compares them as a multiset of (pubkey,
+ * power) with nodus_witness_vset_powers(snapshot 0); the derivation runs
+ * the same comparison at ceremony time, before any root is taken, so a
+ * governed value that changes the seating (a param-4 target below the
+ * seven seats, a ratio the rows were not built with) refuses here and is
+ * never committed. @return 0 / -1. */
+static int gen_check_powers_v7(nodus_witness_t *w2,
+                               const nodus_v2_gen_config_t *cfg) {
+    dna_vset_snapshot_t *s0 = NULL;
+    uint32_t sn = 0, sq = 0;
+    if (nodus_witness_v2_epoch_authority_for_height(w2, 0, &s0, &sn, &sq)
+            != 0 || !s0)
+        return -1;
+    int ret = -1;
+    uint64_t pw[DNA_MAX_ACTIVE_VALIDATORS];
+    uint8_t used[NODUS_V2_GEN_MAX_VALIDATORS];
+    memset(used, 0, sizeof(used));
+    do {
+        if (s0->active_count != cfg->n_comet_validators ||
+            cfg->n_comet_validators > NODUS_V2_GEN_MAX_VALIDATORS) {
+            QGP_LOG_ERROR(LOG_TAG, "snapshot 0 seats %u validators, the "
+                          "document carries %u Comet rows (a governed "
+                          "target below the validator count?)",
+                          (unsigned)s0->active_count,
+                          (unsigned)cfg->n_comet_validators);
+            break;
+        }
+        if (nodus_witness_vset_powers(w2, s0, pw) != 0) break;
+        int bad = 0;
+        for (uint16_t i = 0; i < s0->active_count && !bad; i++) {
+            int found = 0;
+            for (uint16_t k = 0; k < cfg->n_comet_validators; k++) {
+                if (used[k] ||
+                    memcmp(cfg->comet_validators[k].pub_key,
+                           s0->entries[i].pubkey, DNAC_PUBKEY_SIZE) != 0)
+                    continue;
+                if (cfg->comet_validators[k].power < 0 ||
+                    (uint64_t)cfg->comet_validators[k].power != pw[i]) {
+                    QGP_LOG_ERROR(LOG_TAG, "Comet row power %lld != the "
+                                  "snapshot's %llu for the same key",
+                                  (long long)cfg->comet_validators[k].power,
+                                  (unsigned long long)pw[i]);
+                    bad = 1;
+                }
+                used[k] = 1;
+                found = 1;
+                break;
+            }
+            if (!found && !bad) {
+                QGP_LOG_ERROR(LOG_TAG, "%s", "a snapshot member has no "
+                              "Comet row");
+                bad = 1;
+            }
+        }
+        if (bad) break;
+        ret = 0;
+    } while (0);
+    dna_vset_free(&s0);
+    return ret;
+}
+
 /* ── step 5: seed the SYSTEM state from the config ───────────────────── */
 
 static int gen_seed_state(nodus_witness_t *w2,
                           const nodus_v2_gen_config_t *cfg,
                           const gen_plan_t *plan,
-                          const uint8_t source_commit[64]) {
+                          const uint8_t source_commit[64],
+                          const uint8_t *chain32_v7) {
+    /* Version 7 (plan D5): the staking side is written in the generation-4
+     * shape. The tables it fills are asserted EMPTY first, before anything
+     * is written (a future create_chain_db that seeded one must fail
+     * loudly, never be overwritten). */
+    const int v7 = cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7;
+    if (v7) {
+        if (!chain32_v7) return -1;
+        if (gen_assert_empty(w2, GEN_V7_EMPTY_TABLES,
+                             sizeof(GEN_V7_EMPTY_TABLES) /
+                             sizeof(GEN_V7_EMPTY_TABLES[0])) != 0)
+            return -1;
+        if (gen_seed_validators_v7(w2, cfg, plan, chain32_v7) != 0)
+            return -1;
+    }
+
     /* Validators, in the canonical pubkey ASC order. Written through the
      * production insert (nodus_validator_insert) — one writer, never a
      * parallel SQL shape. Every field is explicit: no schema default
@@ -1630,8 +2037,9 @@ static int gen_seed_state(nodus_witness_t *w2,
      * 0 because a chain born at height 0 has no attendance history. (The
      * removed activation seam had to RESET these on the rows it
      * transplanted, for the same reason; here there is nothing to reset,
-     * they are simply written as 0.) */
-    for (uint16_t i = 0; i < cfg->n_validators; i++) {
+     * they are simply written as 0.) Versions 5 and 6 only: a version-7
+     * document wrote its validators above (the loop condition is false). */
+    for (uint16_t i = 0; !v7 && i < cfg->n_validators; i++) {
         const nodus_v2_gen_validator_t *v =
             &cfg->validators[plan->val_idx[i]];
         dnac_validator_record_t rec;
@@ -1805,6 +2213,34 @@ static int gen_seed_state(nodus_witness_t *w2,
                 return -1;
             }
         }
+        /* Version 7 (plan D3): the document's parameter rows — the switch
+         * literals and the governed values — are READ FROM THE DOCUMENT
+         * (gen_plan_build already refused a set or a value that is not
+         * this build's) and written in the same shape, effective at 0:
+         * every fork is in force from the first block, and the readers
+         * that ask "which fork judges height h" never see an edge. They
+         * are in the document, hence in the chain id. The document order
+         * is strictly ascending by id (a rule of gen_v7_rules). */
+        for (uint16_t i = 0; v7 && i < cfg->param_row_count; i++) {
+            sqlite3_reset(st);
+            sqlite3_clear_bindings(st);
+            sqlite3_bind_int64(st, 1,
+                               (sqlite3_int64)cfg->param_rows[i].param_id);
+            sqlite3_bind_int64(st, 2,
+                               (sqlite3_int64)cfg->param_rows[i].value);
+            sqlite3_bind_int64(st, 3,
+                               (sqlite3_int64)NODUS_CC_ECON_EFFECTIVE_BLOCK);
+            sqlite3_bind_blob(st, 4, source_commit,
+                              NODUS_V2_GEN_SRCCOMMIT_LEN, SQLITE_TRANSIENT);
+            if (sqlite3_step(st) != SQLITE_DONE) {
+                QGP_LOG_ERROR(LOG_TAG, "parameter row %u (id %u) could not "
+                              "be committed: %s", (unsigned)i,
+                              (unsigned)cfg->param_rows[i].param_id,
+                              sqlite3_errmsg(w2->db));
+                sqlite3_finalize(st);
+                return -1;
+            }
+        }
         sqlite3_finalize(st);
 
         /* The warm chain-config cache is invalidated explicitly: this
@@ -1821,11 +2257,30 @@ static int gen_seed_state(nodus_witness_t *w2,
             sqlite3_int64 n = -1;
             if (gen_count(w2->db, "SELECT COUNT(*) FROM chain_config_history",
                           &n) != 0) return -1;
-            if (n != (sqlite3_int64)n_econ) {
+            const size_t want_rows =
+                n_econ + (v7 ? (size_t)cfg->param_row_count : 0);
+            if (n != (sqlite3_int64)want_rows) {
                 QGP_LOG_ERROR(LOG_TAG, "chain_config_history holds %lld rows "
                               "after seeding %zu genesis parameters (3 "
-                              "economic + 2 governed fee) — refusing",
-                              (long long)n, n_econ);
+                              "economic + 2 governed fee%s) — refusing",
+                              (long long)n, want_rows,
+                              v7 ? " + the document's parameter rows" : "");
+                return -1;
+            }
+        }
+        /* Version 7: every parameter row reads back through the RUNTIME's
+         * own accessor at height 1 as the document says — the default is
+         * the bit-complement of the value, so an absent row cannot read
+         * back as the configured one. */
+        for (uint16_t i = 0; v7 && i < cfg->param_row_count; i++) {
+            uint64_t got = 0;
+            const uint64_t want = cfg->param_rows[i].value;
+            if (nodus_chain_config_get_u64(
+                    w2, cfg->param_rows[i].param_id, 1ULL, ~want, &got) != 0 ||
+                got != want) {
+                QGP_LOG_ERROR(LOG_TAG, "committed parameter row id %u does "
+                              "not read back as the document — ABORT",
+                              (unsigned)cfg->param_rows[i].param_id);
                 return -1;
             }
         }
@@ -1977,8 +2432,10 @@ static int gen_seed_state(nodus_witness_t *w2,
              * v2_trie_shadow_state none, so neither is listed */
             "v2_trie_nodes", "v2_trie_roots", "v2_trie_dirty"
         };
-        for (size_t i = 0; i < sizeof(must_be_empty) /
-                               sizeof(must_be_empty[0]); i++) {
+        /* Version 7 asserted its (longer) list at the top, before it wrote
+         * the staking rows this list names; the loop condition is false. */
+        for (size_t i = 0; !v7 && i < sizeof(must_be_empty) /
+                                      sizeof(must_be_empty[0]); i++) {
             char sql[96];
             sqlite3_int64 n = -1;
             snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM %s",
@@ -3524,28 +3981,31 @@ int nodus_witness_v2_gen_seed_from_doc(nodus_witness_t *w2,
         return -1;
     *manifest_len = 0;
 
-    /* FAIL CLOSED ON VERSION 7 (mainnet genesis, work package WP-1 → WP-2).
-     * The version-7 FORMAT exists (encode, decode, validate, chain id), but
-     * the derivation below is the generation-1 one: it ignores the owners,
-     * the pins and the parameter rows and would write a generation-1 ledger
-     * under a version-7 chain id. Until WP-2 writes the late-born state
-     * (plan D2-D8) no path of this build — the producer (derive_v3) or the
-     * joiner (bundle adopt) — may derive a version-7 document. WP-2
-     * REPLACES this refusal with the late-born derivation. */
-    if (cfg->config_version >= NODUS_V2_GEN_CONFIG_VERSION_V7) {
-        QGP_LOG_ERROR(LOG_TAG, "config_version %u: this build has no "
-                      "late-born derivation yet (mainnet genesis WP-2) — "
-                      "refusing to derive a version-7 document with the "
-                      "generation-1 seeder", (unsigned)cfg->config_version);
-        return -1;
-    }
-
     /* The document's own rules, whoever built it: a joiner decodes a
      * carried document and a decode accepts any well-formed bytes. */
     if (nodus_witness_v2_gen_v3_validate(cfg) != 0) return -1;
 
     gen_plan_t plan;
     if (gen_plan_build(cfg, &plan) != 0) return -1;
+
+    /* MAINNET GENESIS (plan D2, D8): a version-7 document is born at the
+     * generation it names — the late-born state is written DIRECTLY (the
+     * InitChainer pattern: a new chain starts at the latest versions and
+     * runs no migration), never by replaying the edges. Versions 5 and 6
+     * take every branch below that existed before, byte for byte.
+     * D8 step 2: the chain id is a function of the document alone (the
+     * version-7 rule blanks app_hash), so it is computed HERE from `cfg`
+     * and PASSED to the one step that needs it (the validator ids). The
+     * handle's chain-id cache is not written and no handle-level reader
+     * is called: a scratch handle holds no stored document yet. */
+    const int      v7    = cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7;
+    const uint32_t birth = nodus_witness_v2_gen_birth_generation(cfg);
+    uint8_t chain32[NODUS_V2_GEN_CHAIN_ID_LEN];
+    memset(chain32, 0, sizeof(chain32));
+    if (v7 && nodus_witness_v2_gen_chain_id(cfg, chain32) != 0) {
+        gen_plan_free(&plan);
+        return -1;
+    }
 
     uint8_t source_commit[NODUS_V2_GEN_SRCCOMMIT_LEN];
     uint8_t snap_root[64];
@@ -3575,11 +4035,17 @@ int nodus_witness_v2_gen_seed_from_doc(nodus_witness_t *w2,
          * a cascading, re-runnable migration (the rung history is in
          * derive_v3's comment above its former call site and in
          * nodus_witness_v2_schema.c). */
-        if (nodus_witness_db_migrate_v2s20(w2) != 0) break;
+        /* A late-born chain is born at the live rung: S22 (the version-7
+         * derivation climbs through S20 and S21 on its own), so the
+         * keyed-trie tables, the slash / evidence / governance tables and
+         * the three capture gates exist before a row is written. */
+        if (v7 ? nodus_witness_db_migrate_v2s22(w2) != 0
+               : nodus_witness_db_migrate_v2s20(w2) != 0) break;
         if (nodus_chain_config_db_migrate(w2) != 0) break;
 
         /* ── 5. SYSTEM state, from the config — the SAME seeder. ────── */
-        if (gen_seed_state(w2, cfg, &plan, source_commit) != 0) break;
+        if (gen_seed_state(w2, cfg, &plan, source_commit,
+                           v7 ? chain32 : NULL) != 0) break;
 
         /* ── 6. Authority + registry + manifest ─────────────────────── */
         {
@@ -3592,18 +4058,64 @@ int nodus_witness_v2_gen_seed_from_doc(nodus_witness_t *w2,
                               "holds validator snapshots — refusing");
                 break;
             }
-            if (nodus_witness_vset_commit_genesis(w2, 1) != 0) break;
+            if (v7) {
+                /* ruleset-2 snapshots of epochs 0 and E (D5), then C-5:
+                 * the document's Comet powers must be what InitChain will
+                 * derive from snapshot 0 */
+                if (gen_seed_vset_v7(w2, birth) != 0) break;
+                if (gen_check_powers_v7(w2, cfg) != 0) break;
+            } else {
+                if (nodus_witness_vset_commit_genesis(w2, 1) != 0) break;
+            }
         }
-        if (nodus_witness_domreg_init_genesis(w2) != 0) break;
 
+        /* D8 step 7: the keyed tries and the capture gates, AFTER every
+         * leg table is final (validators, roles, delegations, chain
+         * config, snapshots, treasury, outputs) and BEFORE any root that
+         * reads a trie. Step 6 (the runtimes' state_init hooks) is not a
+         * separate call: the registry seed below runs them first, each
+         * idempotent, and none writes a leg table — the helper's own
+         * zero-dirty-key assertions and genesis_cmt's prove it. */
+        if (v7 && birth >= NODUS_RT_GEN_TRIE) {
+#ifdef NODUS_EVM_ENABLED
+            if (gen_exec(w2->db, "BEGIN IMMEDIATE") != 0) break;
+            if (nodus_witness_v2_trie_build_for_generation(w2, birth) != 0) {
+                (void)gen_exec(w2->db, "ROLLBACK");
+                break;
+            }
+            if (gen_exec(w2->db, "COMMIT") != 0) {
+                (void)gen_exec(w2->db, "ROLLBACK");
+                break;
+            }
+#else
+            /* unreachable: gen_v7_birth_ok refuses every birth generation
+             * above the compiled maximum (2) in a build without the EVM */
+            QGP_LOG_ERROR(LOG_TAG, "%s", "the keyed tries are not part of "
+                          "this build");
+            break;
+#endif
+        }
+
+        /* D8 step 8: the registry of the birth generation. */
+        if (nodus_witness_domreg_init_genesis_gen(w2, birth) != 0) break;
+
+        /* the global manifest names every registered domain, domain_id
+         * ASC: SYSTEM and CORE, and from the EVM generation on the EVM
+         * domain (the registry seed wrote it) */
         dna_domain_manifest_t dm;
-        uint8_t sys_h[64], core_h[64];
-        if (nodus_witness_domreg_get(w2, DNA_DOMAIN_SYSTEM, NULL, &dm,
-                                     NULL) != 0) break;
-        if (dna_domman_hash(&dm, sys_h) != 0) break;
-        if (nodus_witness_domreg_get(w2, DNA_DOMAIN_CORE, NULL, &dm,
-                                     NULL) != 0) break;
-        if (dna_domman_hash(&dm, core_h) != 0) break;
+        uint8_t dom_h[3][64];
+        const uint32_t dom_ids[3] = { DNA_DOMAIN_SYSTEM, DNA_DOMAIN_CORE,
+                                      DNA_DOMAIN_EVM };
+        const size_t n_dom = (v7 && birth >= NODUS_RT_GEN_EVM) ? 3 : 2;
+        {
+            int dom_ok = 1;
+            for (size_t d = 0; d < n_dom && dom_ok; d++)
+                if (nodus_witness_domreg_get(w2, dom_ids[d], NULL, &dm,
+                                             NULL) != 0 ||
+                    dna_domman_hash(&dm, dom_h[d]) != 0)
+                    dom_ok = 0;
+            if (!dom_ok) break;
+        }
 
         uint64_t gsupply = 0;
         {
@@ -3631,11 +4143,11 @@ int nodus_witness_v2_gen_seed_from_doc(nodus_witness_t *w2,
         memset(&m, 0, sizeof(m));
         m.manifest_version = DNA_GMAN_VERSION;
         m.genesis_supply_raw = gsupply;
-        m.domain_count = 2;
-        m.domains[0].domain_id = DNA_DOMAIN_SYSTEM;
-        memcpy(m.domains[0].manifest_hash, sys_h, 64);
-        m.domains[1].domain_id = DNA_DOMAIN_CORE;
-        memcpy(m.domains[1].manifest_hash, core_h, 64);
+        m.domain_count = (uint16_t)n_dom;
+        for (size_t d = 0; d < n_dom; d++) {
+            m.domains[d].domain_id = dom_ids[d];
+            memcpy(m.domains[d].manifest_hash, dom_h[d], 64);
+        }
         m.dist_present = 1;
         m.dist_version = DNA_DIST_VERSION;
         m.target_domain_id = DNA_DOMAIN_CORE;
@@ -3672,7 +4184,11 @@ int nodus_witness_v2_gen_seed_from_doc(nodus_witness_t *w2,
                 dna_vset_free(&s0);
                 break;
             }
-            int hrc = dna_vset_hash(s0, vsh);
+            /* versions 5 and 6 keep the call they always made; a
+             * late-born chain committed a ruleset-2 snapshot, which only
+             * the ruleset-explicit hash accepts */
+            int hrc = v7 ? dna_vset_hash_ex(s0, DNA_VSET_RULESET_TOPN_V2, vsh)
+                         : dna_vset_hash(s0, vsh);
             dna_vset_free(&s0);
             if (hrc != 0) break;
         }
@@ -3889,19 +4405,34 @@ int nodus_witness_v2_gen_derive_v3(const char *data_path,
         /* ── 7. THE COMET GENESIS APPLY. No height-0 block row; the
          * ledger's global root comes back as the document's app_hash. */
         uint8_t global_root[64];
-        if (nodus_witness_v2_genesis_cmt(w2, vsh, mbytes, mlen,
-                                         global_root) != 0) {
+        if (nodus_witness_v2_genesis_cmt_gen(
+                w2, nodus_witness_v2_gen_birth_generation(cfg), vsh, mbytes,
+                mlen, global_root) != 0) {
             QGP_LOG_ERROR(LOG_TAG, "%s", "cometbft genesis FAILED");
             break;
         }
 
         /* ── 8. Complete the document: app_hash, then the chain id over
          * the completed document with its own id blanked. ORDER IS THE
-         * SPEC — app_hash is inside the chain-id preimage and outside the
-         * source-commit one. */
+         * SPEC for versions 5 and 6 — app_hash is inside their chain-id
+         * preimage and outside the source-commit one. A version-7
+         * document's chain id leaves app_hash OUT (plan D1, D8 step 10):
+         * it was fixed before the derivation (the validator ids hang on
+         * it), and recomputing it over the completed document must give
+         * the same bytes — checked below, never assumed. */
         memcpy(work->app_hash, global_root, NODUS_V2_GEN_APP_HASH_LEN);
         memset(work->chain_id, 0, NODUS_V2_GEN_CHAIN_ID_LEN);
         if (nodus_witness_v2_gen_chain_id(work, chain32) != 0) break;
+        if (cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7) {
+            uint8_t before[NODUS_V2_GEN_CHAIN_ID_LEN];
+            if (nodus_witness_v2_gen_chain_id(cfg, before) != 0 ||
+                memcmp(before, chain32, sizeof(before)) != 0) {
+                QGP_LOG_ERROR(LOG_TAG, "%s", "the version-7 chain id changed "
+                              "between the derivation's start and the "
+                              "completed document — ABORT");
+                break;
+            }
+        }
         memcpy(work->chain_id, chain32, NODUS_V2_GEN_CHAIN_ID_LEN);
 
         if (nodus_witness_v2_gen_v3_encode(work, &doc, &doc_len) != 0) break;
@@ -4071,7 +4602,7 @@ int nodus_witness_v2_gen_derive_v3(const char *data_path,
                 break;
             }
         }
-        {
+        if (cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V7) {
             sqlite3_int64 bonded = -1;
             if (gen_count(w2->db,
                     "SELECT COALESCE(SUM(self_stake),0) FROM validators",
@@ -4082,15 +4613,56 @@ int nodus_witness_v2_gen_derive_v3(const char *data_path,
                               (unsigned long long)plan.stake_total);
                 break;
             }
+        } else {
+            /* C-6 (plan §13): the version-7 rows are id-keyed and split
+             * the stake — bond (self_stake) plus the self-delegation
+             * (total_delegated, and the delegations table) must add up to
+             * the document's stake, and each validator is looked up by its
+             * validator_id, never by SHA3-512(0x02 || pubkey). */
+            sqlite3_int64 own = -1, deleg_col = -1, deleg_rows = -1;
+            if (gen_count(w2->db,
+                    "SELECT COALESCE(SUM(self_stake),0) FROM validators",
+                    &own) != 0 ||
+                gen_count(w2->db,
+                    "SELECT COALESCE(SUM(total_delegated),0) FROM validators",
+                    &deleg_col) != 0 ||
+                gen_count(w2->db,
+                    "SELECT COALESCE(SUM(amount),0) FROM delegations",
+                    &deleg_rows) != 0) break;
+            if (deleg_col != deleg_rows ||
+                (uint64_t)own + (uint64_t)deleg_col != plan.stake_total) {
+                QGP_LOG_ERROR(LOG_TAG, "committed bond %lld + self-delegation "
+                              "%lld (delegation rows %lld) != the document's "
+                              "stake %llu — ABORT", (long long)own,
+                              (long long)deleg_col, (long long)deleg_rows,
+                              (unsigned long long)plan.stake_total);
+                break;
+            }
         }
         {
             int bad = 0;
             for (uint16_t i = 0; i < cfg->n_validators && !bad; i++) {
-                dnac_validator_record_t got;
-                if (nodus_validator_get(w2, cfg->validators[i].pubkey,
-                                        &got) != 0 ||
-                    !nodus_witness_v2_epoch_val_rec_ok(&got))
-                    bad = 1;
+                if (cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7) {
+                    uint8_t vid[NODUS_V2_VALIDATOR_ID_LEN];
+                    nodus_v2_validator_row_t *row = calloc(1, sizeof(*row));
+                    if (!row ||
+                        dna_validator_id_migrated(vid, chain32,
+                                cfg->validators[i].pubkey) != 0 ||
+                        nodus_validator_v2_get(w2, vid, row) != 0 ||
+                        !nodus_witness_v2_epoch_val_rec_ok(&row->rec) ||
+                        memcmp(row->owner_fp, cfg->validators[i].owner,
+                               NODUS_V2_OWNER_FP_LEN) != 0 ||
+                        memcmp(row->rec.pubkey, cfg->validators[i].pubkey,
+                               DNAC_PUBKEY_SIZE) != 0)
+                        bad = 1;
+                    free(row);
+                } else {
+                    dnac_validator_record_t got;
+                    if (nodus_validator_get(w2, cfg->validators[i].pubkey,
+                                            &got) != 0 ||
+                        !nodus_witness_v2_epoch_val_rec_ok(&got))
+                        bad = 1;
+                }
             }
             if (bad) {
                 QGP_LOG_ERROR(LOG_TAG, "%s", "a COMMITTED validator row is "

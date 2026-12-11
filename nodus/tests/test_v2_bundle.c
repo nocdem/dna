@@ -1331,8 +1331,10 @@ static int test_hf11_z07(void) {
  * before any write).
  *
  * WHAT IT DOES NOT PROVE. That a closure-correct version-7 bundle ADOPTS:
- * this build has no late-born derivation (WP-2), so the positive adoption
- * control arrives with WP-2 and is deliberately not asserted here.
+ * the late-born derivation exists since WP-2, and its positive control —
+ * a producer's bundle adopted by a joiner, byte for byte, with the wrong
+ * app_hash and the wrong pin refused — is test_genesis_born (T-3, T-8), not
+ * this test.
  * ════════════════════════════════════════════════════════════════════ */
 
 static void be32_put(uint8_t *p, uint32_t v) {

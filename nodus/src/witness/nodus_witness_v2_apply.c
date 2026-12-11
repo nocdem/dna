@@ -9535,12 +9535,21 @@ int nodus_witness_v2_genesis_cmt_gen(nodus_witness_t *w,
      * judges blocks by — all set for generation 8 — and the schema must be
      * the shape that generation's legs need. Read-only; below generation 6
      * there is nothing to read and this branch does not exist. */
-    if (birth_generation >= NODUS_RT_GEN_TRIE &&
-        nodus_witness_v2_trie_gate_check(w, birth_generation) != 0) {
-        QGP_LOG_ERROR(LOG_TAG, "cometbft genesis at generation %u: the "
-                      "capture gates or the trie shape do not match it — "
-                      "refusing", (unsigned)birth_generation);
+    if (birth_generation >= NODUS_RT_GEN_TRIE) {
+#ifdef NODUS_EVM_ENABLED
+        if (nodus_witness_v2_trie_gate_check(w, birth_generation) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "cometbft genesis at generation %u: the "
+                          "capture gates or the trie shape do not match it "
+                          "— refusing", (unsigned)birth_generation);
+            return -1;
+        }
+#else
+        QGP_LOG_ERROR(LOG_TAG, "cometbft genesis at generation %u needs the "
+                      "keyed tries, which this build (without "
+                      "NODUS_EVM_ENABLED) does not carry",
+                      (unsigned)birth_generation);
         return -1;
+#endif
     }
 
     if (exec_sql(w, "BEGIN IMMEDIATE") != 0) return -1;
@@ -9709,6 +9718,7 @@ int nodus_witness_v2_genesis_cmt_gen(nodus_witness_t *w,
          * may have reached a leg table after its gate was set (the
          * triggers would have left a dirty key — then the first flush
          * would apply a key no block changed). */
+#ifdef NODUS_EVM_ENABLED
         if (birth_generation >= NODUS_RT_GEN_TRIE) {
             int64_t dirty = -1;
             if (nodus_witness_v2_trie_dirty_count(w, &dirty) != 0 ||
@@ -9720,6 +9730,7 @@ int nodus_witness_v2_genesis_cmt_gen(nodus_witness_t *w,
                 break;
             }
         }
+#endif
         ok = 1;
     } while (0);
     free(heads);

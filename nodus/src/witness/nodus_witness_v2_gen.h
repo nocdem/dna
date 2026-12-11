@@ -149,11 +149,28 @@
  *   a document whose pins or literals differ from THIS binary's compiled
  *   values, at derivation, at the joiner's pin precheck and at every open
  *   of the stored document. So those inputs are bound into the version-7
- *   chain id BY VALUE. What stays an explicit trust assumption is the
- *   derivation LOGIC itself, and any compiled input that reaches the
- *   genesis state without being a field of the document or inside one
- *   of its literals; the inventory of that residue is an open
- *   investigation of the plan (U-10) and no list of it is asserted here.
+ *   chain id BY VALUE. What stays an explicit trust assumption (the
+ *   residue, inventoried from the code the derivation runs — plan D8
+ *   steps 4-9 — in work package WP-2, investigation U-10):
+ *     1. the derivation LOGIC itself: the writers of the validator, role,
+ *        key and delegation rows, the snapshot builder, the trie, payload
+ *        and root compositions, the schema DDL and every constant that
+ *        only selects a row shape (for example active_since_block 1, the
+ *        delegation's initial-height stamp, the full-length pubkey
+ *        columns);
+ *     2. the CORE native pool configuration, a compiled table
+ *        (CORE_POOLS_V1 in nodus_witness_v2_pools.c: tree depth, history
+ *        limit, config version, the native asset reference) that
+ *        nodus_rt_core_state_init writes and the CORE state root's pools
+ *        leg commits (nodus_witness_pools_root_v2, nodus_witness_roots_
+ *        v2.c) although it is a field of no document and is not listed in
+ *        any switch literal's digest that was read.
+ *   Closed by the document, not residue: every governed value (the rows
+ *   are mandatory, so no compiled default shapes the state — including the
+ *   committee target default), the three schedule constants and the
+ *   economic fields (document fields, equality-checked), the seat count
+ *   and the exact genesis stake (document fields, Rule P.1), the Comet
+ *   rows (document fields, compared with the derived snapshot).
  *
  * Config sort order controls `source_commit` ONLY. It does NOT control
  * the committed `validator_set_hash`: the committed snapshot order is
@@ -267,8 +284,11 @@ extern "C" {
  *  SHA3-512(encoding with chain_id AND app_hash blanked)[0..31], which is
  *  source_commit[0..31] byte for byte (versions 5 and 6 keep their rule:
  *  app_hash INSIDE the chain-id preimage). A version-7 document is
- *  derived by NO path of this build yet — nodus_witness_v2_gen_seed_from_doc
- *  refuses it (work package WP-2 replaces that refusal). */
+ *  derived DIRECTLY at its birth generation by
+ *  nodus_witness_v2_gen_seed_from_doc (plan D2-D8: the staking rows in the
+ *  generation-4 shape, the document's parameter rows at height 0,
+ *  ruleset-2 genesis snapshots, the keyed tries and their gates, the
+ *  registry of the birth generation) — no edge is replayed. */
 #define NODUS_V2_GEN_CONFIG_VERSION_V7   7u
 
 /** Capacity of the version-7 pin list (registry records: SYSTEM, CORE,
@@ -1022,6 +1042,17 @@ int nodus_witness_v2_gen_v7_cap_powers(const uint64_t *total_stake, uint32_t n,
                                        uint32_t cap_bps, int64_t *out);
 
 /**
+ * The rule-set generation the chain of `cfg` is born at: the document's
+ * `birth_generation` for version 7, NODUS_RT_GEN_1 for versions 5 and 6
+ * (the only generation those derive). What the producer
+ * (nodus_witness_v2_gen_derive_v3) and the joiner
+ * (nodus_witness_v2_bundle_apply) hand to nodus_witness_v2_genesis_cmt_gen.
+ * @return the generation; 0 for NULL.
+ */
+uint32_t nodus_witness_v2_gen_birth_generation(
+        const nodus_v2_gen_config_t *cfg);
+
+/**
  * Version 7 — fill the BUILD-DERIVED fields of the extension from the
  * compiled tables of `cfg->birth_generation` (the operator names the
  * birth generation and the governed values; this build supplies the rest,
@@ -1366,11 +1397,21 @@ int nodus_witness_v2_gen_seed_outputs(
  *   vset_commit_genesis → domreg_init_genesis → the supply read-back →
  *   the genesis manifest (snap_root, source_commit, supply, domain
  *   manifests) → the epoch-0 validator-set hash.
- * It does NOT run nodus_witness_v2_genesis_cmt and does NOT store the
+ * It does NOT run nodus_witness_v2_genesis_cmt_gen and does NOT store the
  * document; the caller does both, in its own order.
- * A VERSION-7 document is REFUSED here (-1, logged, before any write):
- * the late-born derivation is work package WP-2, and the generation-1
- * seeder must never derive a version-7 chain. `cfg` may be an
+ * A VERSION-7 document takes the late-born branches (plan D2-D8): the
+ * schema climbs to S22; the chain id is computed from `cfg` at the start
+ * and passed to the validator-id derivation (the handle-level chain id is
+ * never read — a scratch handle holds no stored document yet); the
+ * staking rows are written in the generation-4 shape; the document's
+ * parameter rows are written at height 0; the two genesis snapshots are
+ * ruleset 2 and the Comet powers are compared with snapshot 0 (C-5); the
+ * keyed tries and the capture gates follow, inside one transaction;
+ * the registry is that of the birth generation (SYSTEM, CORE and — from
+ * the EVM generation — EVM, nodus_witness_domreg_init_genesis_gen) and the
+ * global manifest names every one of them. The caller then runs
+ * nodus_witness_v2_genesis_cmt_gen with
+ * nodus_witness_v2_gen_birth_generation(cfg). `cfg` may be an
  * unfinished document (producer) or a completed one (joiner): the
  * source_commit blanks chain_id and app_hash, and nothing else here reads
  * them. Pure function of `cfg` plus the fresh database: no clock, no
