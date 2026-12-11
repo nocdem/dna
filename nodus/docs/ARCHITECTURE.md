@@ -13069,7 +13069,11 @@ document and follows each validator-set change forward (plan 4.3). `nodus_witnes
   FAILED (liveness, never an accepted header).
 - **Detector** (`nss_r1_detect`, DV-14): witnesses are every connected peer other than the walk's
   primary, with NO validator-set filter. Compared heights: S+2 and the newest height (re-taken at
-  the witness's own latest). A NOT_FOUND is benign only ABOVE the witness's own latest height. A
+  the witness's own latest). A witness is a peer that ANSWERS the compare request (plan 4.4 item 1):
+  a peer that stays silent or BUSY after the host's bounded tries is not a witness for that
+  detection (neither match nor conflict, not rejected); no answering witness at all is `FAILED`
+  (today's adoption); a witness that already served a conflicting header and then goes silent stays
+  `UNRESOLVED` (item 4). A NOT_FOUND is benign only ABOVE the witness's own latest height. A
   conflicting header is examined by running the same walk from the pinned genesis with the witness
   as the only source: verified = two valid chains = `NSS_R1_ATTACK`; a witness that served a block
   failing a check is rejected; a conflict that cannot be examined (no data, the shared request

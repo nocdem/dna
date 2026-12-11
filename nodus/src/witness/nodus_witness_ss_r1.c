@@ -934,8 +934,21 @@ int nss_r1_detect(nss_r1_t *r, int64_t s2, int64_t newest,
                     goto out;
                 }
                 if (rc != CMT_OK) {               /* silence / BUSY */
-                    pending = true;
-                    all     = false;
+                    /* Plan 4.4 item 1: a witness is a peer that answers the
+                     * AD-5 request. A peer that gives no usable answer (the
+                     * host has already spent its bounded tries) is not a
+                     * witness for this detection: neither a match nor a
+                     * conflict, and it is not rejected. Only a witness that
+                     * ALREADY served a conflicting header in this detection
+                     * (its examination is memoised) and then goes silent
+                     * stays unresolved (item 4): that is a conflicting
+                     * witness that cannot be examined. */
+                    if (memo[i * 2u] != 0u || memo[i * 2u + 1u] != 0u) {
+                        pending = true;
+                    } else {
+                        wok[i] = false;
+                    }
+                    all = false;
                     break;
                 }
                 if (n == 0u) {

@@ -15,7 +15,9 @@
  *     (NSS_ROOT_R1_STALE) WITHOUT latching: a newer snapshot is then taken;
  *   · an old-key forgery: one honest pruned witness -> ATTACK, latched: every
  *     later prepare and every light_block answers the attack code;
- *   · a conflicting witness that cannot be examined -> UNRESOLVED, latched.
+ *   · a conflicting witness that cannot be examined -> UNRESOLVED, latched;
+ *   · a connected peer that never answers a compare request is not a witness
+ *     (plan 4.4 item 1): with a matching witness beside it the result is OK.
  *  Manual / stored roots (the one light client)
  *   · root at or below S: S, S+1, S+2 verified forwards, `backwards` false;
  *   · the same root with a clock past the trusting period: refused;
@@ -54,7 +56,8 @@ static void r1_lib_keep(void)
     (void)t_forged_set_at_change; (void)t_one_third_forgery;
     (void)t_omitted_pair; (void)t_answer_rules; (void)t_recency;
     (void)t_no_expiry; (void)t_detect_ok; (void)t_detect_attack;
-    (void)t_detect_silent_conflict; (void)t_detect_old_target;
+    (void)t_detect_silent_conflict; (void)t_detect_silent_witness;
+    (void)t_detect_old_target;
     (void)t_detect_pruned_before_fill; (void)t_detect_budget;
     (void)t_detect_bound_to_verified;
 }
@@ -241,17 +244,15 @@ out:
     return ret;
 }
 
-/* CHARACTERISATION of the CURRENT detector (not a requirement): a witness
- * that matches and a connected peer that never answers a compare request.
- * The detector counts the silent peer as UNRESOLVED, and one unresolved
- * witness keeps the result from being OK even though another matched, so the
- * join STOPS (no adoption, no lock). Plan 4.4 item 1 says a witness is a peer
- * "that answers the AD-5 request"; the host therefore publishes only peers
- * that LIST channel 0x62 (nodus_witness_p2p_peer_has_channel, test_ss_wire),
- * but a peer that lists 0x62 and stays silent or BUSY (a join-only node, an
- * overloaded one) still lands here. This test pins what the code does today so
- * that the open point reported to the orchestrator cannot change unseen. */
-static int t_r1_silent_peer_is_unresolved(void)
+/* Plan 4.4 item 1: a witness is a peer "that answers the AD-5 request". A
+ * connected peer that lists 0x62 but never answers a compare request (a
+ * join-only node, an overloaded one) is not a witness for this detection:
+ * with a matching witness beside it the result is OK, so the join goes on.
+ * (The host also publishes only peers that LIST channel 0x62,
+ * nodus_witness_p2p_peer_has_channel, test_ss_wire.) UNRESOLVED stays for a
+ * conflicting witness that cannot be examined (test_ss_r1
+ * t_detect_silent_witness, t_detect_silent_conflict). */
+static int t_r1_silent_peer_is_no_witness(void)
 {
     static rig_t g;
     nss_r1_config_t cfg = base_cfg();
@@ -271,10 +272,11 @@ static int t_r1_silent_peer_is_unresolved(void)
     x = root_start(&g, &cfg, 100, 0);
     if (x == NULL) goto out;
     T(nss_root_r1_walk(x, NH, &res) == CMT_OK, "walk");
-    T(nss_root_r1_prepare(x, 26, &res) == CMT_REJECT &&
-      res.code == NSS_R1_UNRESOLVED && res.matched == 1u &&
-      res.unresolved == 1u, "a matching witness and a silent peer: "
-      "UNRESOLVED (current behaviour)");
+    T(nss_root_r1_prepare(x, 26, &res) == CMT_OK &&
+      res.code == NSS_R1_OK && res.matched == 1u &&
+      res.unresolved == 0u, "a matching witness and a silent peer: OK");
+    T(nss_root_r1_terminal(x, &res) == NSS_R1_OK, "nothing latched");
+    T(g.m.p[2].calls >= 1, "the silent peer was asked (not a vacuous pass)");
     ret = 0;
 out:
     nss_root_r1_free(x);
@@ -518,7 +520,7 @@ int main(void)
     if (t_r1_stale_does_not_latch() != 0) goto out;
     if (t_r1_attack_latches() != 0) goto out;
     if (t_r1_unresolved_latches() != 0) goto out;
-    if (t_r1_silent_peer_is_unresolved() != 0) goto out;
+    if (t_r1_silent_peer_is_no_witness() != 0) goto out;
     if (t_lc_forward_expired_backwards_cap_stored() != 0) goto out;
     printf("test_ss_root: PASS (%d checks, epoch length %u)\n", g_checks,
            EPOCH);

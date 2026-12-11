@@ -52,9 +52,15 @@
  * duplicated or above the count rejects the peer.
  *
  * THE DETECTOR (DV-14). Witnesses are every peer other than the one that
- * served the walk, with no set filter. Compared heights are S+2 and the
+ * served the walk, with no set filter, that ANSWER the compare request
+ * (plan 4.4 item 1): a peer that gives no usable answer (silence, BUSY after
+ * the host's bounded tries) is not a witness for this detection - neither a
+ * match nor a conflict, and not rejected; with no answering witness at all
+ * the result is FAILED (WHY_NO_WITNESS). Compared heights are S+2 and the
  * witness's own latest height. A NOT_FOUND is benign only above the
- * witness's own latest height; below it, or silence, is UNRESOLVED. A
+ * witness's own latest height; below it is UNRESOLVED. A witness that has
+ * already served a conflicting header and then goes silent stays
+ * UNRESOLVED (item 4). A
  * conflicting header is examined by running this same walk from the
  * pinned genesis with the witness as the only source: verified = two
  * valid chains = NSS_R1_ATTACK (the caller stops and locks, K25-10); not

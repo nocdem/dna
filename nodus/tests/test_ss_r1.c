@@ -41,7 +41,12 @@
  *   · a witness that only lags (NOT_FOUND ABOVE its own latest height) is
  *     benign, and matches nothing by itself: with no other witness the
  *     result is FAILED (no matching witness), not OK;
- *   · no witness at all: FAILED.
+ *   · no witness at all: FAILED;
+ *   · plan 4.4 item 1: a peer that never answers the compare request is not
+ *     a witness: one silent peer + one matching witness = OK, nobody
+ *     rejected; every peer silent = FAILED (not UNRESOLVED); a CONFLICTING
+ *     witness that answers once and then goes silent stays UNRESOLVED
+ *     (item 4), also beside a matching accomplice.
  *
  * ── WHAT IT REQUIRES ───────────────────────────────────────────────────
  * A default build. No flags, no environment, no network, no clock, no
@@ -1019,6 +1024,88 @@ out:
     return ret;
 }
 
+/* Plan 4.4 item 1: a witness is a peer that ANSWERS the compare request. A
+ * peer that never answers is not a witness for this detection: neither a
+ * match nor a conflict, not rejected. Item 4 stays for a CONFLICTING witness
+ * that cannot be examined. Counted, not timed (the mock answers at once). */
+static int t_detect_silent_witness(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    int ret = 1;
+
+    /* one matching witness + one that never answers: OK (before 4.4 item 1
+     * was applied the silent peer counted as unresolved and stopped the
+     * join) */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 3;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    peer_init(&g.m.p[2], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_all(&g.m.p[1]);
+    hold_all(&g.m.p[2]);
+    g.m.p[2].silent_after = 0;
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 29, NH, &res) == CMT_OK && res.code == NSS_R1_OK,
+      "one silent peer and one matching witness: OK");
+    T(res.matched == 1u && res.unresolved == 0u, "matched 1, unresolved 0");
+    T(g.m.p[2].rejected == 0, "the silent peer is not rejected");
+    T(g.m.p[2].calls >= 1, "the silent peer really was asked (the test "
+      "would otherwise prove nothing)");
+    rig_stop(&g);
+
+    /* no peer answers at all: FAILED, the same as no witness (today's
+     * adoption), not UNRESOLVED */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 3;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    peer_init(&g.m.p[2], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_all(&g.m.p[1]);
+    hold_all(&g.m.p[2]);
+    g.m.p[1].silent_after = 0;
+    g.m.p[2].silent_after = 0;
+    cfg = base_cfg();
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 29, NH, &res) == CMT_REJECT &&
+      res.code == NSS_R1_FAILED && res.reason == NSS_R1_WHY_NO_WITNESS &&
+      res.unresolved == 0u, "no witness answers: FAILED, not UNRESOLVED");
+    T(g.m.p[1].rejected == 0 && g.m.p[2].rejected == 0, "nobody rejected");
+    rig_stop(&g);
+
+    /* a CONFLICTING witness that answers once (the compare), then goes
+     * silent (its examination cannot be fetched, and the next attempt's
+     * compare is silent too): still UNRESOLVED (item 4), because it served
+     * a conflicting header; an honest matching witness beside it does not
+     * turn that into OK */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 3;
+    peer_init(&g.m.p[0], &g_forged);
+    peer_init(&g.m.p[1], &g_real);
+    peer_init(&g.m.p[2], &g_forged);       /* an accomplice that matches   */
+    hold_all(&g.m.p[0]);
+    hold_all(&g.m.p[1]);
+    hold_all(&g.m.p[2]);
+    g.m.p[1].silent_after = 1;             /* the compare, then nothing    */
+    cfg = base_cfg();
+    cfg.max_examine_attempts = 2;
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 27, NH, &res) == CMT_REJECT &&
+      res.code == NSS_R1_UNRESOLVED,
+      "a conflicting witness that then goes silent: UNRESOLVED");
+    T(res.code != NSS_R1_ATTACK && res.code != NSS_R1_OK, "never ATTACK, "
+      "never OK");
+    T(g.m.p[1].calls >= 3, "the conflicting witness was asked again in the "
+      "second attempt (the test would otherwise prove nothing)");
+    ret = 0;
+out:
+    rig_stop(&g);
+    return ret;
+}
+
 static int t_detect_old_target(void)
 {
     static rig_t g;
@@ -1240,6 +1327,7 @@ int main(void)
     if (t_detect_ok() != 0) goto out;
     if (t_detect_attack() != 0) goto out;
     if (t_detect_silent_conflict() != 0) goto out;
+    if (t_detect_silent_witness() != 0) goto out;
     if (t_detect_old_target() != 0) goto out;
     if (t_detect_pruned_before_fill() != 0) goto out;
     if (t_detect_budget() != 0) goto out;
