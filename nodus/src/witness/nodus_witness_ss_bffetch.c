@@ -28,7 +28,18 @@ void nss_bf_fetch_init(nss_bf_fetch_t *f, nss_bf_client_t *client,
     f->timeout_ns = FETCH_TIMEOUT_NS;
     f->busy_retries = FETCH_BUSY_RETRIES;
     f->busy_wait_ns = FETCH_BUSY_WAIT_NS;
-    f->n_peers = nss_bf_client_peers(client, f->peers, NSS_BFC_PEERS_MAX);
+    f->n_peers = nss_bf_client_peers_ex(client, f->peers, f->peer_hi,
+                                        NSS_BFC_PEERS_MAX);
+}
+
+int nss_bf_fetch_range(void *ctx, size_t peer, int64_t *lo, int64_t *hi)
+{
+    nss_bf_fetch_t *f = ctx;
+    if (!f || !lo || !hi || peer >= f->n_peers || f->peer_hi[peer] < 1)
+        return CMT_REJECT;
+    *lo = 1;
+    *hi = f->peer_hi[peer];
+    return CMT_OK;
 }
 
 static void wait_ns(int64_t ns)

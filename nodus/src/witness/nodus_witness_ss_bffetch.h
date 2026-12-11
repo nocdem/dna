@@ -50,6 +50,7 @@ extern "C" {
 typedef struct {
     nss_bf_client_t *client;
     char     peers[NSS_BFC_PEERS_MAX][NSS_BFC_PEER_CAP];  /* snapshot       */
+    int64_t  peer_hi[NSS_BFC_PEERS_MAX];  /* advertised latest, 0 = none     */
     size_t   n_peers;
     uint64_t block_protocol;      /* the value Version.Block must equal     */
     int64_t  timeout_ns;          /* one request's deadline (monotonic)      */
@@ -79,6 +80,11 @@ int nss_bf_fetch_light_block(nss_bf_fetch_t *f, size_t idx, int64_t height,
 int nss_bf_fetch_window(void *ctx, size_t peer, int64_t from, int64_t to,
                         size_t max_count, cmt_light_block_buf_t **out,
                         size_t out_cap, size_t *out_n, bool *more);
+
+/** The R1 host row `peer_range` (nss_r1_host_t.peer_range) over the snapshot:
+ *  CMT_OK with 1..advertised latest height, CMT_REJECT when the peer
+ *  advertised none. */
+int nss_bf_fetch_range(void *ctx, size_t peer, int64_t *lo, int64_t *hi);
 
 /** nodus_ss_bf_host_t.reject_peer: logs; the walk itself stops asking. */
 void nss_bf_fetch_reject(void *ctx, size_t peer, int reason, int64_t height);

@@ -1192,15 +1192,16 @@ out:
 
 /* ══ main ═════════════════════════════════════════════════════════════ */
 
-int main(void)
+/* The fixture (keys, sets, the real and the forged chain), shared with
+ * test_ss_root.c, which includes this file with SS_R1_LIB defined. */
+static int r1_fixture_up(void)
 {
     int real_sets[NH + 2], forged_sets[NH + 2], h;
-    int rc = 1;
 
     g_scratch = (cmt_valset_scratch_t *)malloc(sizeof(*g_scratch));
     if (g_scratch == NULL || build_keys() != 0 || build_sets() != 0) {
         fprintf(stderr, "fixture keys failed\n");
-        goto out;
+        return 1;
     }
     for (h = 0; h < NH + 2; h++) {
         real_sets[h]   = set_real(h);
@@ -1209,8 +1210,25 @@ int main(void)
     if (build_chain(&g_real, real_sets, "real", 0) != 0 ||
         build_chain(&g_forged, forged_sets, "forged", 3) != 0) {
         fprintf(stderr, "fixture chains failed\n");
-        goto out;
+        return 1;
     }
+    return 0;
+}
+
+static void r1_fixture_down(void)
+{
+    chain_free(&g_real);
+    chain_free(&g_forged);
+    free(g_scratch);
+    g_scratch = NULL;
+}
+
+#ifndef SS_R1_LIB
+int main(void)
+{
+    int rc = 1;
+
+    if (r1_fixture_up() != 0) goto out;
     if (t_walk_three_changes() != 0) goto out;
     if (t_anchor_refused() != 0) goto out;
     if (t_forged_set_at_change() != 0) goto out;
@@ -1229,8 +1247,7 @@ int main(void)
     printf("test_ss_r1: PASS (%d checks, epoch length %u)\n", g_checks, EPOCH);
     rc = 0;
 out:
-    chain_free(&g_real);
-    chain_free(&g_forged);
-    free(g_scratch);
+    r1_fixture_down();
     return rc;
 }
+#endif /* SS_R1_LIB */

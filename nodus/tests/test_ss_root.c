@@ -1,0 +1,487 @@
+/**
+ * @file test_ss_root.c
+ * State sync SS-R root sources (docs/plans/approved/2026-12-10-statesync.md
+ * section 4.3 items 5 and 6, section 4.4, DV-11, DV-14): the R1 adapter, the
+ * manual root and the stored root as nodus_ss_root_source_t, over the
+ * synthetic signed chains of test_ss_r1.c (REAL ML-DSA-87 signatures; the
+ * production verifier and light client).
+ *
+ * ── WHAT IT PROVES ─────────────────────────────────────────────────────
+ *  R1 adapter
+ *   · walk to the newest height, then prepare(S): S, S+1, S+2 come from the
+ *     source, verified, never `backwards`; before prepare, and for a height
+ *     outside S..S+2, the source refuses (NSS_ROOT_R1_NOT_PREPARED);
+ *   · the recency rule refuses a snapshot too old for the newest height
+ *     (NSS_ROOT_R1_STALE) WITHOUT latching: a newer snapshot is then taken;
+ *   · an old-key forgery: one honest pruned witness -> ATTACK, latched: every
+ *     later prepare and every light_block answers the attack code;
+ *   · a conflicting witness that cannot be examined -> UNRESOLVED, latched.
+ *  Manual / stored roots (the one light client)
+ *   · root at or below S: S, S+1, S+2 verified forwards, `backwards` false;
+ *   · the same root with a clock past the trusting period: refused;
+ *   · root above S: S is reached BACKWARDS (`backwards` true, so the
+ *     provider's DV-11 comparison runs), S+1 and S+2 forwards;
+ *   · the backwards cap refuses a walk longer than `max_backwards_steps`;
+ *   · a restart over the stored blocks (no root given): the STORED kind
+ *     answers from the store.
+ * ── FLAGS / ENVIRONMENT ────────────────────────────────────────────────
+ *  A default build; no environment; no network; no thread; the clock is the
+ *  injected `g_now`. About 10 s (ML-DSA signing of the fixture chains).
+ * ── LEAVES BEHIND ──────────────────────────────────────────────────────
+ *  A light-store file in the working directory per manual-root case,
+ *  removed at the end of the case.
+ * ── HOW IT CAN LIE ─────────────────────────────────────────────────────
+ *  The mock providers serve the fixture chains; the production transport
+ *  (0x62) is test_ss_serve.c / test_ss_bfwire.c. Epoch length 4 stands for
+ *  720: the logic is the same function of E. Signing is hedged, so checks
+ *  are on verdicts and hashes, never on signature bytes.
+ */
+
+#define SS_R1_LIB 1
+#include "test_ss_r1.c"
+
+#include "witness/nodus_witness_ss_root.h"
+
+#include "dnac/cmt_light_client.h"
+#include "dnac/cmt_light_store.h"
+
+#include <unistd.h>
+
+/* the helpers of test_ss_r1.c that this file does not call */
+static void r1_lib_keep(void)
+{
+    (void)t_walk_three_changes; (void)t_anchor_refused;
+    (void)t_forged_set_at_change; (void)t_one_third_forgery;
+    (void)t_omitted_pair; (void)t_answer_rules; (void)t_recency;
+    (void)t_no_expiry; (void)t_detect_ok; (void)t_detect_attack;
+    (void)t_detect_silent_conflict; (void)t_detect_old_target;
+    (void)t_detect_pruned_before_fill; (void)t_detect_budget;
+    (void)t_detect_bound_to_verified;
+}
+
+/* ══ R1 adapter ═══════════════════════════════════════════════════════ */
+
+static nss_root_r1_t *root_start(rig_t *g, const nss_r1_config_t *cfg,
+                                 int64_t window, int64_t margin)
+{
+    nss_r1_host_t h;
+
+    g->mem = nss_r1_mem_new(CMT_BLOCK_PROTOCOL);
+    if (g->mem == NULL) return NULL;
+    memset(&h, 0, sizeof(h));
+    h.ctx         = g;
+    h.peer_count  = g->m.n;
+    h.peer_range  = s_range;
+    h.fetch       = s_fetch;
+    h.reject_peer = s_reject;
+    h.pair_put    = s_put;
+    h.pair_floor  = s_floor;
+    return nss_root_r1_new(cfg, &h, window, margin);
+}
+
+static int t_r1_basic(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    nodus_ss_root_source_t src;
+    cmt_light_block_buf_t *out = cmt_light_block_buf_new();
+    nss_root_r1_t *x = NULL;
+    bool back = true;
+    int rc_code = 0, ret = 1;
+
+    memset(&g, 0, sizeof(g));
+    g.m.n = 2;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_pruned(&g.m.p[1], 26);
+    x = root_start(&g, &cfg, 100, 0);
+    if (out == NULL || x == NULL) goto out;
+    nss_root_r1_source(x, &src);
+    T(src.kind == NODUS_SS_ROOT_R1, "the kind is R1");
+    T(src.light_block(x, 26, out, &back, &rc_code) == CMT_REJECT &&
+      rc_code == NSS_ROOT_R1_NOT_PREPARED && !back,
+      "before prepare the source refuses");
+    T(nss_root_r1_walk(x, NH, &res) == CMT_OK, "phase one: walk to the newest");
+    T(nss_root_r1_trusted_height(x) == NH, "trusted = newest");
+    T(nss_root_r1_prepare(x, 26, &res) == CMT_OK && res.code == NSS_R1_OK,
+      "prepare(26): detector over the unfiltered witnesses");
+    T(res.matched >= 1u, "a witness matched");
+    {
+        int h;
+        for (h = 26; h <= 28; h++) {
+            back = true;
+            T(src.light_block(x, h, out, &back, &rc_code) == CMT_OK &&
+              hash_is(out, &g_real, h) && !back,
+              "S..S+2 verified, reached forwards");
+        }
+    }
+    T(src.light_block(x, 29, out, &back, &rc_code) == CMT_REJECT &&
+      rc_code == NSS_ROOT_R1_NOT_PREPARED, "S+3 is not answered");
+    T(nss_root_r1_prepare(x, 26, &res) == CMT_OK, "prepare is idempotent");
+    T(src.witness_count(x) == 0u, "R1 reaches nothing backwards: no witness "
+      "rows are needed");
+    ret = 0;
+out:
+    nss_root_r1_free(x);
+    rig_stop(&g);
+    cmt_light_block_buf_free(out);
+    return ret;
+}
+
+static int t_r1_stale_does_not_latch(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    nodus_ss_root_source_t src;
+    cmt_light_block_buf_t *out = cmt_light_block_buf_new();
+    nss_root_r1_t *x = NULL;
+    bool back = false;
+    int rc_code = 0, ret = 1;
+
+    memset(&g, 0, sizeof(g));
+    g.m.n = 2;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_pruned(&g.m.p[1], 26);
+    /* window 1, margin 0: S+2 must be >= newest - 1 */
+    x = root_start(&g, &cfg, 1, 0);
+    if (out == NULL || x == NULL) goto out;
+    nss_root_r1_source(x, &src);
+    T(nss_root_r1_walk(x, NH, &res) == CMT_OK, "walk");
+    T(nss_root_r1_prepare(x, 26, &res) == CMT_REJECT &&
+      res.code == NSS_R1_FAILED, "an old snapshot is a failed attempt");
+    T(src.light_block(x, 26, out, &back, &rc_code) == CMT_REJECT &&
+      rc_code == NSS_ROOT_R1_STALE, "the source names the recency rule");
+    T(nss_root_r1_terminal(x, &res) == NSS_R1_OK, "it is not terminal");
+    T(nss_root_r1_prepare(x, 28, &res) == CMT_OK && res.code == NSS_R1_OK,
+      "a newer snapshot is then taken");
+    ret = 0;
+out:
+    nss_root_r1_free(x);
+    rig_stop(&g);
+    cmt_light_block_buf_free(out);
+    return ret;
+}
+
+static int t_r1_attack_latches(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    nodus_ss_root_source_t src;
+    cmt_light_block_buf_t *out = cmt_light_block_buf_new();
+    nss_root_r1_t *x = NULL;
+    bool back = false;
+    int rc_code = 0, ret = 1;
+
+    /* the primary serves the FORGED chain (it verifies from the pinned
+     * genesis: the attacker holds every genesis key); ONE honest pruned
+     * witness */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 2;
+    peer_init(&g.m.p[0], &g_forged);
+    peer_init(&g.m.p[1], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_pruned(&g.m.p[1], 26);
+    x = root_start(&g, &cfg, 100, 0);
+    if (out == NULL || x == NULL) goto out;
+    nss_root_r1_source(x, &src);
+    T(nss_root_r1_walk(x, NH, &res) == CMT_OK, "the forged chain verifies");
+    T(nss_root_r1_prepare(x, 25, &res) == CMT_REJECT &&
+      res.code == NSS_R1_ATTACK, "attack detected");
+    T(nss_root_r1_terminal(x, &res) == NSS_R1_ATTACK && res.height == 27,
+      "latched, with the height");
+    T(nss_root_r1_prepare(x, 26, &res) == CMT_REJECT &&
+      res.code == NSS_R1_ATTACK, "every later prepare answers the attack");
+    T(src.light_block(x, 25, out, &back, &rc_code) == CMT_REJECT &&
+      rc_code == NSS_R1_ATTACK, "the source answers the attack code");
+    ret = 0;
+out:
+    nss_root_r1_free(x);
+    rig_stop(&g);
+    cmt_light_block_buf_free(out);
+    return ret;
+}
+
+static int t_r1_unresolved_latches(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    nodus_ss_root_source_t src;
+    cmt_light_block_buf_t *out = cmt_light_block_buf_new();
+    nss_root_r1_t *x = NULL;
+    bool back = false;
+    int rc_code = 0, ret = 1;
+
+    memset(&g, 0, sizeof(g));
+    g.m.n = 2;
+    peer_init(&g.m.p[0], &g_forged);
+    peer_init(&g.m.p[1], &g_real);
+    hold_all(&g.m.p[0]);
+    g.m.p[1].held[27] = true;           /* a conflict it cannot back up */
+    x = root_start(&g, &cfg, 100, 0);
+    if (out == NULL || x == NULL) goto out;
+    nss_root_r1_source(x, &src);
+    T(nss_root_r1_walk(x, NH, &res) == CMT_OK, "walk");
+    T(nss_root_r1_prepare(x, 25, &res) == CMT_REJECT &&
+      res.code == NSS_R1_UNRESOLVED, "unresolved, not an attack");
+    T(nss_root_r1_terminal(x, &res) == NSS_R1_UNRESOLVED, "latched");
+    T(src.light_block(x, 25, out, &back, &rc_code) == CMT_REJECT &&
+      rc_code == NSS_R1_UNRESOLVED, "nothing is adopted: the source refuses");
+    ret = 0;
+out:
+    nss_root_r1_free(x);
+    rig_stop(&g);
+    cmt_light_block_buf_free(out);
+    return ret;
+}
+
+/* ══ manual and stored roots ══════════════════════════════════════════ */
+
+typedef struct {
+    const tchain_t *chain;
+    int64_t         latest;
+} lcp_t;
+
+static int lcp_chain_id(void *ctx, const uint8_t **out, size_t *len)
+{
+    (void)ctx;
+    *out = (const uint8_t *)CHAIN;
+    *len = strlen(CHAIN);
+    return CMT_OK;
+}
+
+static int lcp_light_block(void *ctx, int64_t h, cmt_light_block_buf_t *out,
+                           cmt_light_provider_error_t *err)
+{
+    lcp_t *p = ctx;
+
+    err->code = CMT_LIGHT_PROVIDER_ERR_NONE;
+    err->reason = CMT_OK;
+    if (h == 0) h = p->latest;
+    if (h > p->latest) {
+        err->code = CMT_LIGHT_PROVIDER_ERR_HEIGHT_TOO_HIGH;
+        return CMT_REJECT;
+    }
+    if (h < 1 || p->chain->enc[h] == NULL) {
+        err->code = CMT_LIGHT_PROVIDER_ERR_LIGHT_BLOCK_NOT_FOUND;
+        return CMT_REJECT;
+    }
+    return cmt_light_block_decode(p->chain->enc[h], p->chain->len[h],
+                                  CMT_BLOCK_PROTOCOL, out) == CMT_OK
+               ? CMT_OK : CMT_FAULT;
+}
+
+static int lcp_report(void *ctx, const cmt_pb_evidence_t *ev)
+{
+    (void)ctx; (void)ev;
+    return CMT_OK;
+}
+
+static int64_t g_now_ns;         /* seconds past BTIME, in nanoseconds     */
+static cmt_time_t lc_now(void *ctx)
+{
+    (void)ctx;
+    return cmt_time_add_ns((cmt_time_t){ BTIME, 0 }, g_now_ns);
+}
+
+typedef struct {
+    char                  path[64];
+    cmt_light_store_db_t *db;
+    cmt_light_store_t     st;
+} lstore_t;
+
+static int lstore_open(lstore_t *s)
+{
+    int fd;
+
+    memset(s, 0, sizeof(*s));
+    memcpy(s->path, "test_ss_root.XXXXXX", sizeof("test_ss_root.XXXXXX"));
+    fd = mkstemp(s->path);
+    if (fd < 0) return 1;
+    (void)close(fd);
+    if (cmt_light_store_db_open(s->path, (const uint8_t *)CHAIN, strlen(CHAIN),
+                                CMT_BLOCK_PROTOCOL, &s->db) != CMT_OK) {
+        (void)unlink(s->path);
+        return 1;
+    }
+    cmt_light_store_db_bind(s->db, &s->st);
+    return 0;
+}
+
+static void lstore_close(lstore_t *s, bool remove_file)
+{
+    char j[96];
+
+    cmt_light_store_db_close(s->db);
+    s->db = NULL;
+    if (remove_file && s->path[0] != '\0') {
+        (void)unlink(s->path);
+        (void)snprintf(j, sizeof(j), "%s-journal", s->path);
+        (void)unlink(j);
+        s->path[0] = '\0';
+    }
+}
+
+static void lc_cfg(nss_root_lc_config_t *c, lcp_t *pp, lcp_t *wp,
+                   cmt_light_client_peer_t *wpeer, const lstore_t *s,
+                   bool has_root, int64_t root_h, uint64_t back_cap)
+{
+    cmt_light_client_peer_t p;
+
+    memset(c, 0, sizeof(*c));
+    c->chain_id = (const uint8_t *)CHAIN;
+    c->chain_id_len = strlen(CHAIN);
+    c->trusting_period_ns = (int64_t)48 * 3600 * SECOND;
+    c->has_root = has_root;
+    if (has_root) {
+        c->trust_height = root_h;
+        memcpy(c->trust_hash, g_real.hash[root_h], CMT_TMHASH_SIZE);
+    }
+    memset(&p, 0, sizeof(p));
+    p.provider.ctx = pp;
+    p.provider.chain_id = lcp_chain_id;
+    p.provider.light_block = lcp_light_block;
+    p.provider.report_evidence = lcp_report;
+    p.id = (const uint8_t *)"primary";
+    p.id_len = 7;
+    c->primary = p;
+    p.provider.ctx = wp;
+    p.id = (const uint8_t *)"witness";
+    p.id_len = 7;
+    *wpeer = p;
+    c->witnesses = wpeer;
+    c->n_witnesses = 1;
+    c->store = &s->st;
+    cmt_light_client_options_default(&c->opts);
+    c->opts.max_trace_len = 1000u;
+    c->opts.max_verify_steps = 1000u;
+    c->opts.max_skipping_cache = 1000u;
+    c->opts.max_backwards_steps = back_cap;
+    c->now = lc_now;
+}
+
+static int t_lc_forward_expired_backwards_cap_stored(void)
+{
+    lcp_t pp = { &g_real, NH }, wp = { &g_real, NH };
+    cmt_light_client_peer_t wpeer;
+    nss_root_lc_config_t cfg;
+    nss_root_lc_t *x = NULL;
+    nodus_ss_root_source_t src;
+    cmt_light_client_error_t err;
+    cmt_light_block_buf_t *out = cmt_light_block_buf_new();
+    cmt_light_block_buf_t *wb = cmt_light_block_buf_new();
+    cmt_light_provider_error_t perr;
+    lstore_t st;
+    bool back;
+    int rc_code = 0, h, ret = 1;
+
+    memset(&st, 0, sizeof(st));
+    if (out == NULL || wb == NULL) goto out;
+    g_now_ns = 100000 * SECOND;            /* inside the 48 h period */
+
+    /* ── a root BELOW S: forwards, no `backwards` ─────────────────────── */
+    if (lstore_open(&st) != 0) goto out;
+    lc_cfg(&cfg, &pp, &wp, &wpeer, &st, true, 5, 1000u);
+    T(nss_root_lc_new(&cfg, &x, &err) == CMT_OK, "manual root at 5");
+    nss_root_lc_source(x, &src);
+    T(src.kind == NODUS_SS_ROOT_MANUAL, "the kind is MANUAL");
+    for (h = 26; h <= 28; h++) {
+        back = true;
+        T(src.light_block(x, h, out, &back, &rc_code) == CMT_OK &&
+          hash_is(out, &g_real, h) && !back,
+          "S..S+2 verified forwards from the root below S");
+    }
+    T(src.witness_count(x) == 1u &&
+      src.witness_light_block(x, 0, 27, wb, &perr) == CMT_OK &&
+      hash_is(wb, &g_real, 27), "the witness rows answer for DV-11");
+    nss_root_lc_free(x);
+    x = NULL;
+
+    /* ── the same store restarted with no root: the STORED kind ────────── */
+    lc_cfg(&cfg, &pp, &wp, &wpeer, &st, false, 0, 1000u);
+    T(nss_root_lc_new(&cfg, &x, &err) == CMT_OK, "restart over the store");
+    nss_root_lc_source(x, &src);
+    T(src.kind == NODUS_SS_ROOT_STORED, "the kind is STORED");
+    T(src.light_block(x, 27, out, &back, &rc_code) == CMT_OK &&
+      hash_is(out, &g_real, 27), "a stored block is answered");
+    nss_root_lc_free(x);
+    x = NULL;
+    lstore_close(&st, true);
+
+    /* ── an expired root at or below S is refused ─────────────────────── */
+    if (lstore_open(&st) != 0) goto out;
+    g_now_ns = 10000000 * SECOND;          /* far past the 48 h period */
+    lc_cfg(&cfg, &pp, &wp, &wpeer, &st, true, 5, 1000u);
+    {
+        int rc = nss_root_lc_new(&cfg, &x, &err);
+
+        if (rc == CMT_OK) {
+            nss_root_lc_source(x, &src);
+            T(src.light_block(x, 26, out, &back, &rc_code) == CMT_REJECT,
+              "an expired root cannot verify forwards");
+        } else {
+            T(rc == CMT_REJECT, "an expired root is refused at construction");
+        }
+    }
+    nss_root_lc_free(x);
+    x = NULL;
+    lstore_close(&st, true);
+
+    /* ── a root ABOVE S: S reached BACKWARDS ──────────────────────────── */
+    g_now_ns = 100000 * SECOND;
+    if (lstore_open(&st) != 0) goto out;
+    lc_cfg(&cfg, &pp, &wp, &wpeer, &st, true, 29, 1000u);
+    T(nss_root_lc_new(&cfg, &x, &err) == CMT_OK, "manual root at 29");
+    nss_root_lc_source(x, &src);
+    back = false;
+    T(src.light_block(x, 26, out, &back, &rc_code) == CMT_OK &&
+      hash_is(out, &g_real, 26) && back,
+      "S below the root is reached backwards: DV-11 will compare");
+    back = true;
+    T(src.light_block(x, 27, out, &back, &rc_code) == CMT_OK &&
+      hash_is(out, &g_real, 27) && !back, "S+1 is between trusted blocks");
+    nss_root_lc_free(x);
+    x = NULL;
+    lstore_close(&st, true);
+
+    /* ── the backwards cap ────────────────────────────────────────────── */
+    if (lstore_open(&st) != 0) goto out;
+    lc_cfg(&cfg, &pp, &wp, &wpeer, &st, true, 29, 1u);
+    T(nss_root_lc_new(&cfg, &x, &err) == CMT_OK, "manual root at 29 (cap 1)");
+    nss_root_lc_source(x, &src);
+    T(src.light_block(x, 26, out, &back, &rc_code) == CMT_REJECT &&
+      rc_code == CMT_LIGHT_CLIENT_ERR_CAP_BACKWARDS_STEPS && !back,
+      "a walk longer than max_backwards_steps is refused");
+    ret = 0;
+out:
+    nss_root_lc_free(x);
+    if (st.db != NULL) lstore_close(&st, true);
+    cmt_light_block_buf_free(out);
+    cmt_light_block_buf_free(wb);
+    return ret;
+}
+
+int main(void)
+{
+    int rc = 1;
+
+    r1_lib_keep();
+    if (r1_fixture_up() != 0) goto out;
+    if (t_r1_basic() != 0) goto out;
+    if (t_r1_stale_does_not_latch() != 0) goto out;
+    if (t_r1_attack_latches() != 0) goto out;
+    if (t_r1_unresolved_latches() != 0) goto out;
+    if (t_lc_forward_expired_backwards_cap_stored() != 0) goto out;
+    printf("test_ss_root: PASS (%d checks, epoch length %u)\n", g_checks,
+           EPOCH);
+    rc = 0;
+out:
+    r1_fixture_down();
+    return rc;
+}

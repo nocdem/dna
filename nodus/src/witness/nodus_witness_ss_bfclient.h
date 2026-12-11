@@ -69,6 +69,11 @@ typedef struct {
     bool   (*has_peer)(void *ctx, const char *peer_id);
     /** The connected peers' ids (at most `cap`); the count. */
     size_t (*peers)(void *ctx, char (*ids)[NSS_BFC_PEER_CAP], size_t cap);
+    /** OPTIONAL. The latest height `peer_id` advertised (its block-sync
+     *  status the host holds): true with `*hi` >= 1, false = none held.
+     *  Published with the peer snapshot, so the R1 detector can compare at
+     *  a witness's own latest height (plan 4.4 item 2). */
+    bool   (*peer_height)(void *ctx, const char *peer_id, int64_t *hi);
 } nss_bf_io_t;
 
 nss_bf_client_t *nss_bf_client_new(void);
@@ -92,6 +97,12 @@ nss_bfc_status_t nss_bf_client_request(nss_bf_client_t *c, const char *peer_id,
  *  must not ask the host). @return the count written. */
 size_t nss_bf_client_peers(nss_bf_client_t *c, char (*ids)[NSS_BFC_PEER_CAP],
                            size_t cap);
+
+/** The same snapshot with each peer's advertised latest height (0 = none
+ *  held), parallel to `ids`. @return the count written. */
+size_t nss_bf_client_peers_ex(nss_bf_client_t *c,
+                              char (*ids)[NSS_BFC_PEER_CAP], int64_t *hi,
+                              size_t cap);
 
 /* ── loop side ─────────────────────────────────────────────────────────── */
 

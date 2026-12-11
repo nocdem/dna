@@ -32,6 +32,7 @@ struct nss_bf_client {
     uint64_t        next_id;
     slot_t          slots[NSS_BFC_SLOTS];
     char            peers[NSS_BFC_PEERS_MAX][NSS_BFC_PEER_CAP];
+    int64_t         peer_hi[NSS_BFC_PEERS_MAX];   /* 0 = none advertised */
     size_t          n_peers;
 };
 
@@ -135,6 +136,21 @@ size_t nss_bf_client_peers(nss_bf_client_t *c, char (*ids)[NSS_BFC_PEER_CAP],
     return n;
 }
 
+size_t nss_bf_client_peers_ex(nss_bf_client_t *c,
+                              char (*ids)[NSS_BFC_PEER_CAP], int64_t *hi,
+                              size_t cap)
+{
+    size_t n = 0;
+    if (!c || !ids || !hi) return 0;
+    pthread_mutex_lock(&c->mu);
+    for (; n < c->n_peers && n < cap; n++) {
+        memcpy(ids[n], c->peers[n], NSS_BFC_PEER_CAP);
+        hi[n] = c->peer_hi[n];
+    }
+    pthread_mutex_unlock(&c->mu);
+    return n;
+}
+
 size_t nss_bf_client_outstanding(nss_bf_client_t *c)
 {
     size_t n = 0;
@@ -151,8 +167,15 @@ void nss_bf_client_pump(nss_bf_client_t *c, const nss_bf_io_t *io)
     if (!c || !io || !io->send || !io->has_peer || !io->peers) return;
     char ids[NSS_BFC_PEERS_MAX][NSS_BFC_PEER_CAP];
     size_t n = io->peers(io->ctx, ids, NSS_BFC_PEERS_MAX);
+    int64_t hi[NSS_BFC_PEERS_MAX];
+    for (size_t i = 0; i < n; i++) {
+        int64_t h = 0;
+        hi[i] = (io->peer_height && io->peer_height(io->ctx, ids[i], &h) &&
+                 h >= 1) ? h : 0;
+    }
     pthread_mutex_lock(&c->mu);
     memcpy(c->peers, ids, n * NSS_BFC_PEER_CAP);
+    memcpy(c->peer_hi, hi, n * sizeof(hi[0]));
     c->n_peers = n;
     bool woke = false;
     for (unsigned i = 0; i < NSS_BFC_SLOTS; i++) {
@@ -253,6 +276,18 @@ static size_t io_peers(void *ctx, char (*ids)[NSS_BFC_PEER_CAP], size_t cap)
     return n;
 }
 
+/* the peer's held block-sync status (the loop thread owns the host) */
+static bool io_peer_height(void *ctx, const char *peer, int64_t *hi)
+{
+    nodus_witness_t *w = ctx;
+    int64_t h = -1;
+    if (!w->p2p || !nodus_witness_p2p_bsync_status_held(w->p2p, peer, &h) ||
+        h < 1)
+        return false;
+    *hi = h;
+    return true;
+}
+
 void nodus_witness_ss_bfclient_io(nodus_witness_t *w, nss_bf_io_t *io)
 {
     if (!io) return;
@@ -261,4 +296,5 @@ void nodus_witness_ss_bfclient_io(nodus_witness_t *w, nss_bf_io_t *io)
     io->send = io_send;
     io->has_peer = io_has_peer;
     io->peers = io_peers;
+    io->peer_height = io_peer_height;
 }

@@ -342,6 +342,9 @@ set(NODUS_SOURCES
     # State sync SS-R retention: the node-local retained change-height table,
     # the loop's retention tick and the R1 rows over a database (plan §4.3.3).
     src/witness/nodus_witness_ss_r1store.c
+    # State sync SS-R: the root sources of the state provider (R1 adapter,
+    # manual root, stored root; plan §4.3 items 5 and 6).
+    src/witness/nodus_witness_ss_root.c
 
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every
@@ -2821,6 +2824,11 @@ add_test(NAME test_ss_provider COMMAND test_ss_provider)
 add_executable(test_ss_r1 tests/test_ss_r1.c)
 target_link_libraries(test_ss_r1 nodus dsa nodus crypto)
 add_test(NAME test_ss_r1 COMMAND test_ss_r1)
+
+# State sync SS-R: the root sources (R1 adapter, manual root, stored root).
+add_executable(test_ss_root tests/test_ss_root.c)
+target_link_libraries(test_ss_root nodus dsa nodus crypto)
+add_test(NAME test_ss_root COMMAND test_ss_root)
 
 add_executable(test_ss_backfill tests/test_ss_backfill.c)
 target_link_libraries(test_ss_backfill nodus dsa nodus crypto)
