@@ -1088,7 +1088,7 @@ static int t_detect_budget(void)
     static rig_t g;
     nss_r1_config_t cfg = base_cfg();
     nss_r1_result_t res;
-    int i, total = 0, ret = 1;
+    int i, total = 0, rc, ret = 1;
     uint64_t walk_req;
 
     /* dry run: the requests the primary's walk costs */
@@ -1128,13 +1128,17 @@ static int t_detect_budget(void)
     cfg.max_requests = walk_req + 8u;
     cfg.max_examine_attempts = 3;
     if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
-    T(nss_r1_detect(g.r, 27, NH, &res) == CMT_REJECT &&
-      res.code == NSS_R1_UNRESOLVED, "unresolved");
+    rc = nss_r1_detect(g.r, 27, NH, &res);
     for (i = 1; i <= 4; i++) total += g.m.p[i].calls;
+    /* the budget lines come BEFORE the outcome line on purpose: on the old
+     * behaviour the sub-walk's step failure also removed the witness (the
+     * outcome was FAILED, not UNRESOLVED), and the failing line must be the
+     * one this test is about */
     T(g.m.p[1].calls >= 4, "the first witness's examine walk really ran "
       "several requests (the test would otherwise prove nothing)");
     T(total <= 8, "the witnesses' requests, examine walks included, stay "
       "inside the ONE remaining budget");
+    T(rc == CMT_REJECT && res.code == NSS_R1_UNRESOLVED, "unresolved");
     ret = 0;
 out:
     rig_stop(&g);
