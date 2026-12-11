@@ -14,6 +14,7 @@
 #include "witness/nodus_witness_v2_pools.h"  /* S7 startup check      */
 #include "witness/nodus_witness_ss_tables.h" /* state sync node tables */
 #include "witness/nodus_witness_ss_wire.h"   /* state sync reactor binding */
+#include "witness/nodus_witness_ss_fill.h"   /* state sync one-time fill */
 #include "witness/nodus_witness_v2_schema.h" /* the at-open S19 rung
                                               * (HF-7 P1b; was S18)   */
 #include "witness/nodus_witness_v2_gate.h"      /* O15B activation gate  */
@@ -3336,6 +3337,11 @@ void nodus_witness_tick(nodus_witness_t *witness) {
          * inside (NODUS_STHOLD_TICK_MS, _EXPORT_HEIGHTS). Node-local — it
          * never writes the database. */
         nodus_witness_sthold_tick(witness);
+        /* State sync SS-R (plan 4.3 item 3): the one-time fill of the
+         * retained change pairs, on a node with state_sync_serve or
+         * state_sync_join on. Returns at once otherwise; the walk runs on
+         * its own worker thread and only bounded batches are written here. */
+        nodus_witness_ss_fill_tick(witness);
     } else {
         /* O15E Faz D — pinned-genesis joiner: pull the genesis bundle
          * while a fresh node has a pin but no successor chain yet.
@@ -3446,6 +3452,9 @@ void nodus_witness_close(nodus_witness_t *witness) {
     /* The archive holder's runtime: its open segment build is closed
      * (the partial file stays and is resumed at the next start). */
     nodus_witness_sthold_free(witness);
+    /* State sync: the fill's worker stops and joins BEFORE the host and the
+     * database go (it holds the request table; no database handle). */
+    nodus_witness_ss_fill_free(witness);
 
     nodus_witness_p2p_free(witness->p2p);
     witness->p2p = NULL;

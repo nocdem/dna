@@ -1011,6 +1011,10 @@ typedef struct nodus_witness {
      *  handle); NULL = none. Only ever set with state_sync_serve or
      *  state_sync_join on. */
     const void *ss_r1_db_seen;
+    /** State sync SS-R one-time fill (nodus_witness_ss_fill.h): the loop's
+     *  control block, created at the first tick with state_sync_serve or
+     *  state_sync_join on; NULL otherwise. Freed by nodus_witness_close. */
+    struct nss_fill *ss_fill;
 
     /* ── FLEET-TM-R3 W3 package C2a — the cometbft server binding ──────
      *

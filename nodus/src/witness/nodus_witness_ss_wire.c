@@ -224,12 +224,22 @@ static void run_end(nodus_witness_t *w) {
     ss_loop_t *lp;
     if (!r) return;
     lp = (ss_loop_t *)nss_jrun_user(r);
-    nodus_witness_p2p_ss_cancel(w->p2p);
+    /* at witness close the host is already gone (`nodus_witness_close` frees
+     * it before this runs): nothing to cancel then, and the handles of the
+     * syncer's outcome are released directly */
+    if (w->p2p) nodus_witness_p2p_ss_cancel(w->p2p);
     w->v2_join.ss_run = NULL;                 /* the rows see no run now    */
     nss_jrun_discard(r);
     nss_jrun_free(r);                         /* joins the worker           */
     if (lp) {
-        if (lp->have_res) nodus_witness_p2p_ss_release_result(w->p2p, &lp->res);
+        if (lp->have_res) {
+            if (w->p2p) {
+                nodus_witness_p2p_ss_release_result(w->p2p, &lp->res);
+            } else {
+                nss_jrun_row_release(lp->res.state);
+                nss_jrun_row_release(lp->res.commit);
+            }
+        }
         free(lp);
     }
     w->v2_join.ss_active = false;

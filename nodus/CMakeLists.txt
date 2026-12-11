@@ -350,6 +350,8 @@ set(NODUS_SOURCES
     # provider rows, finishing hand-off; plan §5.3, §5.4).
     src/witness/nodus_witness_ss_gdoc.c
     src/witness/nodus_witness_ss_jrun.c
+    # State sync SS-R: the one-time fill of the retained change pairs.
+    src/witness/nodus_witness_ss_fill.c
 
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every
@@ -2836,6 +2838,12 @@ add_executable(test_ss_gdoc tests/test_ss_gdoc.c)
 target_link_libraries(test_ss_gdoc nodus dsa nodus crypto)
 target_compile_definitions(test_ss_gdoc PRIVATE NODUS_WITNESS_INTERNAL_API)
 add_test(NAME test_ss_gdoc COMMAND test_ss_gdoc)
+
+# State sync SS-R: the loop's side of the one-time fill (batched drain, the
+# marker last).
+add_executable(test_ss_fill tests/test_ss_fill.c)
+target_link_libraries(test_ss_fill nodus dsa nodus crypto)
+add_test(NAME test_ss_fill COMMAND test_ss_fill)
 
 # State sync SS-R: the root sources (R1 adapter, manual root, stored root).
 add_executable(test_ss_root tests/test_ss_root.c)
