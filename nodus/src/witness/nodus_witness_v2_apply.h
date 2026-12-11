@@ -1865,6 +1865,37 @@ int nodus_witness_v2_genesis_cmt(nodus_witness_t *w,
                                  size_t manifest_len,
                                  uint8_t out_global_root[64]);
 
+/**
+ * The same genesis for a chain BORN at `birth_generation` (mainnet genesis,
+ * plan docs/plans/approved/2026-12-11-mainnet-genesis.md D8 step 9);
+ * nodus_witness_v2_genesis_cmt above IS this with NODUS_RT_GEN_1, so every
+ * generation-1 caller and its bytes are unchanged. What a later birth
+ * generation adds, all inside the one transaction:
+ *   - the registry is seeded (or re-checked, idempotent-or-conflict) by
+ *     nodus_witness_domreg_init_genesis_gen — SYSTEM, CORE and the EVM
+ *     record of that generation — and one activation head per ACTIVE
+ *     domain follows, composed as the generation's phase 13 composes
+ *     (doms_roots_on);
+ *   - the committed-authority cross-check hashes a ruleset-2 snapshot
+ *     with the ruleset-explicit hash (generation 1 keeps dna_vset_hash);
+ *   - the epoch-0 balance copy is written through the generation-aware
+ *     writer (nodus_witness_v2_balance_copy_write_gen);
+ *   - from NODUS_RT_GEN_TRIE: the capture gates and the trie shape are
+ *     checked before BEGIN (nodus_witness_v2_trie_gate_check) and the
+ *     dirty-key count must be zero before COMMIT.
+ * The caller built the rows and, from generation 6, the tries and gates
+ * (nodus_witness_v2_trie_build_for_generation) before this call. This
+ * function reads no chain id: the derivation passes its own as a
+ * parameter (plan D8 step 2).
+ * @return as nodus_witness_v2_genesis_cmt.
+ */
+int nodus_witness_v2_genesis_cmt_gen(nodus_witness_t *w,
+                                     uint32_t birth_generation,
+                                     const uint8_t vset_hash[64],
+                                     const uint8_t *manifest_bytes,
+                                     size_t manifest_len,
+                                     uint8_t out_global_root[64]);
+
 /* HF-4: the rule-set generation switch's registry transforms (phase 6b')
  * are declared in nodus_witness_domreg.h, beside their implementation's
  * other registry operations. */

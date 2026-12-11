@@ -36,7 +36,11 @@
 #include "dnac/domain_wire.h"
 #include "dnac/ledger_ids.h"
 #include "dnac/manifest_wire.h"
+#include "dnac/power_cap.h"                  /* version 7: the Comet rows'
+                                              * power is the capped one   */
 #include "dnac/validator.h"
+#include "dnac/valbind_wire.h"               /* version 7: the genesis
+                                              * validator_id formula      */
 #include "dnac/vset_wire.h"
 
 #include "crypto/hash/qgp_sha3.h"
@@ -689,6 +693,50 @@ static int gen_v7_ext_is_zero(const nodus_v2_gen_config_t *cfg) {
     return 1;
 }
 
+/* The value of one parameter row of a version-7 document. @return 0 found
+ * / -1 absent (the rules require every governed and switch id, so absent
+ * means "the rules have not run yet"). */
+static int gen_v7_param(const nodus_v2_gen_config_t *cfg, uint8_t id,
+                        uint64_t *out) {
+    for (uint16_t i = 0; i < cfg->param_row_count &&
+                         i < NODUS_V2_GEN_MAX_PARAM_ROWS; i++)
+        if (cfg->param_rows[i].param_id == id) {
+            *out = cfg->param_rows[i].value;
+            return 0;
+        }
+    return -1;
+}
+
+int nodus_witness_v2_gen_v7_cap_powers(const uint64_t *total_stake, uint32_t n,
+                                       uint64_t decimal_unit,
+                                       uint32_t cap_bps, int64_t *out) {
+    if (!total_stake || !out || n == 0 || n > NODUS_V2_GEN_MAX_VALIDATORS ||
+        decimal_unit == 0)
+        return -1;
+    /* The cap's OUTPUT does not depend on the ids (power_cap.h: equal p
+     * give equal counted, the id only fixes the walk), and a document's
+     * Comet rows sit inside the chain-id preimage, so no validator id
+     * exists when they are computed: the ids handed in are the row
+     * positions, distinct and fixed. */
+    uint64_t p[NODUS_V2_GEN_MAX_VALIDATORS];
+    uint64_t counted[NODUS_V2_GEN_MAX_VALIDATORS];
+    uint8_t  ids[NODUS_V2_GEN_MAX_VALIDATORS][64];
+    memset(ids, 0, sizeof(ids));
+    for (uint32_t i = 0; i < n; i++) {
+        p[i] = total_stake[i] / decimal_unit;
+        if (p[i] == 0) return -1;               /* the cap refuses p = 0 */
+        put_be32(ids[i], i);
+    }
+    if (dna_power_cap_counted(p, (const uint8_t (*)[64])ids, n, cap_bps,
+                              counted) != 0)
+        return -1;
+    for (uint32_t i = 0; i < n; i++) {
+        if (counted[i] > (uint64_t)INT64_MAX) return -1;
+        out[i] = (int64_t)counted[i];
+    }
+    return 0;
+}
+
 /* THE VERSION-7 RULES (plan D1, D6; run by gen_plan_build, so by every
  * encoder caller — the derivation, the chain-id computation, the joiner's
  * pin precheck and the stored reader at every open):
@@ -813,6 +861,25 @@ static int gen_v7_rules(const nodus_v2_gen_config_t *cfg) {
     }
     /* Ascending + every row a member + the exact count == the exact set
      * (a missing member would force a duplicate or foreign row above). */
+
+    /* ── C-7 (plan §13): the bond of the owner-keyed self-delegation. The
+     * generation-4 rule split of a genesis validator is bond =
+     * STAKE_MIN in force at block 1 (the governed param-19 row, judged
+     * above by the scalar rules) and self-delegation = DNAC_SELF_STAKE_
+     * AMOUNT - bond. A bond that leaves no self-delegation has no row to
+     * write: refused here, at derive and at every open, never written as
+     * an amount-0 delegation. (The upper scalar bound is the rules'.) */
+    {
+        uint64_t bond = 0;
+        if (gen_v7_param(cfg, (uint8_t)DNAC_CFG_STAKE_MIN, &bond) != 0 ||
+            bond >= (uint64_t)DNAC_SELF_STAKE_AMOUNT) {
+            QGP_LOG_ERROR(LOG_TAG, "param 19 (STAKE_MIN) %llu leaves no "
+                          "self-delegation out of the exact genesis stake "
+                          "%llu (C-7)", (unsigned long long)bond,
+                          (unsigned long long)DNAC_SELF_STAKE_AMOUNT);
+            return -1;
+        }
+    }
 
     /* ── D6: the evidence parameters from generation 7 on ─────────── */
     if (birth >= (uint32_t)NODUS_RT_GEN_SLASH &&
@@ -2883,6 +2950,41 @@ static int gen_v3_row_derive(const nodus_v2_gen_config_t *cfg,
     return 0;
 }
 
+/* The Comet power of every validator, in the canonical (pubkey ASC) order
+ * the rows are written in. Versions 5 and 6: gen_v3_row_derive's, per
+ * validator (self_stake / decimal_unit, uncapped — unchanged). Version 7
+ * (plan D5): the chain's voting power is the WATER-FILLED power of each
+ * validator's total stake (bond + owner-keyed self-delegation = its
+ * self_stake, delegated is otherwise 0 at genesis) at the param-20 ratio
+ * of the document, which is what nodus_witness_vset_powers(snapshot 0)
+ * derives for a ruleset-2 snapshot and InitChain compares the rows with.
+ * @return 0 / -1. */
+static int gen_v3_row_powers(const nodus_v2_gen_config_t *cfg,
+                             const gen_plan_t *plan,
+                             int64_t out[NODUS_V2_GEN_MAX_VALIDATORS]) {
+    if (cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V7) {
+        for (uint16_t i = 0; i < cfg->n_validators; i++) {
+            uint8_t addr[NODUS_V2_GEN_CHAIN_ID_LEN];
+            if (gen_v3_row_derive(cfg, &cfg->validators[plan->val_idx[i]],
+                                  addr, &out[i]) != 0)
+                return -1;
+        }
+        return 0;
+    }
+    uint64_t total[NODUS_V2_GEN_MAX_VALIDATORS];
+    uint64_t ratio = 0;
+    if (cfg->n_validators == 0 ||
+        cfg->n_validators > NODUS_V2_GEN_MAX_VALIDATORS ||
+        gen_v7_param(cfg, (uint8_t)DNAC_CFG_POWER_CAP_BPS, &ratio) != 0 ||
+        ratio > UINT32_MAX)
+        return -1;
+    for (uint16_t i = 0; i < cfg->n_validators; i++)
+        total[i] = cfg->validators[plan->val_idx[i]].self_stake;
+    return nodus_witness_v2_gen_v7_cap_powers(total, cfg->n_validators,
+                                              cfg->decimal_unit,
+                                              (uint32_t)ratio, out);
+}
+
 int nodus_witness_v2_gen_v3_fill_comet_rows(nodus_v2_gen_config_t *cfg) {
     if (!cfg) return -1;
     gen_plan_t plan;
@@ -2892,16 +2994,25 @@ int nodus_witness_v2_gen_v3_fill_comet_rows(nodus_v2_gen_config_t *cfg) {
         calloc(NODUS_V2_GEN_MAX_VALIDATORS, sizeof(*rows));
     if (!rows) { gen_plan_free(&plan); return -1; }
 
+    int64_t powers[NODUS_V2_GEN_MAX_VALIDATORS];
+    if (gen_v3_row_powers(cfg, &plan, powers) != 0) {
+        free(rows);
+        gen_plan_free(&plan);
+        return -1;
+    }
+
     int rc = 0;
     for (uint16_t i = 0; i < cfg->n_validators; i++) {
         const nodus_v2_gen_validator_t *v =
             &cfg->validators[plan.val_idx[i]];
         nodus_v2_gen_cmt_validator_t *row = &rows[i];
         memcpy(row->pub_key, v->pubkey, DNAC_PUBKEY_SIZE);
-        if (gen_v3_row_derive(cfg, v, row->address, &row->power) != 0) {
+        int64_t unused_power = 0;
+        if (gen_v3_row_derive(cfg, v, row->address, &unused_power) != 0) {
             rc = -1;
             break;
         }
+        row->power = powers[i];
         /* Keep a name the caller already attached to THIS key. The scan
          * is over the existing rows in array order and takes the first
          * match, so it cannot depend on anything but the config. */
@@ -3032,6 +3143,12 @@ int nodus_witness_v2_gen_v3_validate(const nodus_v2_gen_config_t *cfg) {
          * to equal the derived ones is what stops the document claiming a
          * committee the stake entries do not produce. */
         int bad = 0;
+        int64_t powers[NODUS_V2_GEN_MAX_VALIDATORS];
+        if (gen_v3_row_powers(cfg, &plan, powers) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "%s", "the Comet row powers cannot be "
+                          "derived from the stakes");
+            break;
+        }
         for (uint16_t i = 0; i < cfg->n_validators && !bad; i++) {
             const nodus_v2_gen_validator_t *v =
                 &cfg->validators[plan.val_idx[i]];
@@ -3043,6 +3160,7 @@ int nodus_witness_v2_gen_v3_validate(const nodus_v2_gen_config_t *cfg) {
                 bad = 1;
                 break;
             }
+            want_power = powers[i];
             if (memcmp(row->pub_key, v->pubkey, DNAC_PUBKEY_SIZE) != 0) {
                 QGP_LOG_ERROR(LOG_TAG, "comet row %u carries a key that is "
                               "not the validator at that position — the rows "

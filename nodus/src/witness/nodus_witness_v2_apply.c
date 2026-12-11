@@ -9410,7 +9410,20 @@ int nodus_witness_v2_genesis_cmt(nodus_witness_t *w,
                                  const uint8_t *manifest_bytes,
                                  size_t manifest_len,
                                  uint8_t out_global_root[64]) {
+    /* every chain this entry point ever produced is born at generation 1 */
+    return nodus_witness_v2_genesis_cmt_gen(w, NODUS_RT_GEN_1, vset_hash,
+                                            manifest_bytes, manifest_len,
+                                            out_global_root);
+}
+
+int nodus_witness_v2_genesis_cmt_gen(nodus_witness_t *w,
+                                     uint32_t birth_generation,
+                                     const uint8_t vset_hash[64],
+                                     const uint8_t *manifest_bytes,
+                                     size_t manifest_len,
+                                     uint8_t out_global_root[64]) {
     if (!w || !w->db || !vset_hash || !out_global_root) return -1;
+    if (birth_generation == 0) return -1;
     /* The manifest is REQUIRED. It is the chain's committed source
      * binding; a genesis that cannot present it has no identity to bind
      * to the document that names it. */
@@ -9517,14 +9530,31 @@ int nodus_witness_v2_genesis_cmt(nodus_witness_t *w,
         }
     }
 
+    /* A chain born at a generation with keyed tries (mainnet genesis, plan
+     * D8 step 9): the capture gates must already read what that generation
+     * judges blocks by — all set for generation 8 — and the schema must be
+     * the shape that generation's legs need. Read-only; below generation 6
+     * there is nothing to read and this branch does not exist. */
+    if (birth_generation >= NODUS_RT_GEN_TRIE &&
+        nodus_witness_v2_trie_gate_check(w, birth_generation) != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "cometbft genesis at generation %u: the "
+                      "capture gates or the trie shape do not match it — "
+                      "refusing", (unsigned)birth_generation);
+        return -1;
+    }
+
     if (exec_sql(w, "BEGIN IMMEDIATE") != 0) return -1;
     int ok = 0;
     dna_v2_domain_head_t *heads = NULL;
     uint8_t global_root[64];
     memset(global_root, 0, sizeof(global_root));
     do {
-        /* :699 — the registry with REAL payload-root manifests. */
-        if (nodus_witness_domreg_init_genesis(w) != 0) break;
+        /* :699 — the registry with REAL payload-root manifests. A chain
+         * BORN at a later generation writes that generation's records
+         * (the same seed the late-born derivation ran, so a re-run here
+         * is the idempotent no-op). */
+        if (nodus_witness_domreg_init_genesis_gen(w, birth_generation) != 0)
+            break;
 
         /* :710-713 — the canonical genesis manifest at seq 0, height 0,
          * committed BEFORE the root computation. Non-circular for the
@@ -9624,7 +9654,13 @@ int nodus_witness_v2_genesis_cmt(nodus_witness_t *w,
                            w, 0, &gsnap, &gn, &gq);
             if (garc == 0 && gsnap) {
                 uint8_t committed_vsh[DNA_VSET_HASH_LEN];
-                int ghrc = dna_vset_hash(gsnap, committed_vsh);
+                /* generation 1 keeps the call it always made; a chain born
+                 * later committed a ruleset-2 snapshot, which only the
+                 * ruleset-explicit variant hashes */
+                int ghrc = birth_generation == NODUS_RT_GEN_1
+                    ? dna_vset_hash(gsnap, committed_vsh)
+                    : dna_vset_hash_ex(gsnap, DNA_VSET_RULESET_TOPN_V2,
+                                       committed_vsh);
                 dna_vset_free(&gsnap);
                 if (ghrc != 0) {
                     doms_free(doms);
@@ -9663,10 +9699,26 @@ int nodus_witness_v2_genesis_cmt(nodus_witness_t *w,
          * joiner reaches this same function (nodus_witness_v2_bundle.c)
          * over the bundle's validators/delegations, so it writes the
          * byte-identical rows the builder wrote. */
-        if (nodus_witness_v2_balance_copy_write(w, 0) != 0) {
+        if (nodus_witness_v2_balance_copy_write_gen(w, 0, birth_generation)
+            != 0) {
             (void)exec_sql(w, "ROLLBACK");
             free(heads);
             return NODUS_V2_INTERNAL_FAULT;
+        }
+        /* A chain born with keyed tries: nothing this transaction wrote
+         * may have reached a leg table after its gate was set (the
+         * triggers would have left a dirty key — then the first flush
+         * would apply a key no block changed). */
+        if (birth_generation >= NODUS_RT_GEN_TRIE) {
+            int64_t dirty = -1;
+            if (nodus_witness_v2_trie_dirty_count(w, &dirty) != 0 ||
+                dirty != 0) {
+                QGP_LOG_ERROR(LOG_TAG, "cometbft genesis at generation %u "
+                              "left %lld dirty trie key(s) (or the count "
+                              "is unreadable) — refusing",
+                              (unsigned)birth_generation, (long long)dirty);
+                break;
+            }
         }
         ok = 1;
     } while (0);

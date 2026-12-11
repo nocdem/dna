@@ -315,6 +315,84 @@ static void emit_member(const committee_work_t *w_in,
     }
 }
 
+/* The bootstrap epochs (0 and E) of a chain BORN at key generation >=
+ * NODUS_RT_GEN_STORAGE (mainnet genesis, plan docs/plans/approved/2026-12-11-
+ * mainnet-genesis.md D5): nodus_committee_bootstrap_for_epoch below, with
+ * the generation-4 row shape — each candidate is its v2 row (validators
+ * keyed by validator_id, with its v2_validator_roles row), so a member
+ * carries its validator_id / owner_fp and a ruleset-2 entry can be written.
+ * Everything else is the bootstrap's: the target read at the same key, the
+ * all-zero state seed (no height-0 block exists), the tenure gate off
+ * (anchor INT64_MAX), the live rows' (self_stake + external_delegated) as
+ * the ranked total. The tiebreak is the generation-4 one (the row's
+ * validator_id in place of its pubkey, design rev 6 "Determinism
+ * guarantees": "komite seçimi frozen total DESC + seeded tiebreak (girdi
+ * validator_id)"), ONE comparator for the whole order. A candidate with no
+ * roles row is a fault (nodus_validator_v2_bonded_tenured), never skipped. */
+static int committee_bootstrap_v2_for_epoch(nodus_witness_t *w,
+                                            uint64_t e_start,
+                                            nodus_committee_member_t *out,
+                                            int max_entries,
+                                            int *count_out) {
+    *count_out = 0;
+    {
+        int target = 0;
+        if (committee_target_for_epoch(w, e_start, &target) != 0) return -1;
+        if (target < max_entries) max_entries = target;
+    }
+
+    uint8_t state_seed[64];
+    nodus_witness_block_t genesis_block;
+    if (nodus_witness_block_get(w, 0, &genesis_block) == 0)
+        memcpy(state_seed, genesis_block.state_root, 64);
+    else
+        memset(state_seed, 0, sizeof(state_seed));
+
+    nodus_v2_validator_row_t *cand_v2 =
+        calloc((size_t)DNAC_MAX_VALIDATORS, sizeof(*cand_v2));
+    if (!cand_v2) return -1;
+    int cand_count = 0;
+    if (nodus_validator_v2_bonded_tenured(w, (uint64_t)INT64_MAX, cand_v2,
+                                          DNAC_MAX_VALIDATORS,
+                                          &cand_count) != 0) {
+        free(cand_v2);
+        return -1;
+    }
+    if (cand_count == 0) {
+        free(cand_v2);
+        return 0;                       /* empty committee — count_out 0 */
+    }
+
+    committee_work_t *work = calloc((size_t)cand_count, sizeof(*work));
+    if (!work) { free(cand_v2); return -1; }
+    for (int i = 0; i < cand_count; i++) {
+        work[i].rec         = &cand_v2[i].rec;
+        work[i].v2          = &cand_v2[i];
+        work[i].total_stake = cand_v2[i].rec.self_stake +
+                              cand_v2[i].rec.external_delegated;
+        work[i].self_stake  = cand_v2[i].rec.self_stake;
+        if (compute_tiebreak_hash_v2(cand_v2[i].validator_id, state_seed,
+                                     work[i].tiebreak) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "bootstrap: tiebreak hash failed — "
+                          "failing closed");
+            free(work);
+            free(cand_v2);
+            return -1;
+        }
+    }
+    if (cand_count > 1)
+        qsort(work, (size_t)cand_count, sizeof(work[0]),
+              cmp_frozen_desc_tiebreak_asc);
+
+    int final_count = (cand_count < max_entries) ? cand_count : max_entries;
+    for (int i = 0; i < final_count; i++)
+        emit_member(&work[i], &out[i]);
+    *count_out = final_count;
+    free(work);
+    free(cand_v2);
+    return 0;
+}
+
 int nodus_committee_compute_for_epoch(nodus_witness_t *w,
                                         uint64_t e_start,
                                         uint32_t key_gen,
@@ -325,12 +403,18 @@ int nodus_committee_compute_for_epoch(nodus_witness_t *w,
     *count_out = 0;
 
     /* Bootstrap path: lookback would underflow. Task 52 handles it.
-     * It does not read `key_gen`: the bootstrap epochs (0 and E) are
-     * built by nodus_witness_vset_commit_genesis at NODUS_RT_GEN_1. Were
-     * a generation->=4 caller ever to reach it, its members would carry
-     * zero ids and the ruleset-2 encoder refuses an all-zero
-     * validator_id — a fault, never a snapshot (HF-6 5d). */
+     * Below key generation NODUS_RT_GEN_STORAGE it does not read
+     * `key_gen`: the bootstrap epochs (0 and E) of every chain that was
+     * born at generation 1 are built by nodus_witness_vset_commit_genesis
+     * at NODUS_RT_GEN_1, with no ids. A chain BORN at generation >= 4
+     * (mainnet genesis, plan D5) takes the generation-4 arm below, which
+     * carries each member's ids — without them the ruleset-2 encoder
+     * refuses the all-zero validator_id, a fault and never a snapshot
+     * (HF-6 5d). */
     if (e_start < (uint64_t)DNAC_EPOCH_LENGTH + 1ULL) {
+        if (key_gen >= NODUS_RT_GEN_STORAGE)
+            return committee_bootstrap_v2_for_epoch(w, e_start, out,
+                                                    max_entries, count_out);
         return nodus_committee_bootstrap_for_epoch(w, e_start, out,
                                                     max_entries, count_out);
     }

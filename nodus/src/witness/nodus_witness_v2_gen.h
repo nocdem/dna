@@ -984,6 +984,14 @@ int nodus_witness_v2_gen_v3_defaults(nodus_v2_gen_config_t *cfg);
  * must_be_empty list). If a later version adds genesis delegations, this
  * is the one place that changes.
  *
+ * VERSION 7 (plan D5): the validator's total stake is its bond plus its
+ * owner-keyed self-delegation (= its self_stake, 10M — Rule P.1), and
+ * the power is the WATER-FILLED one,
+ * nodus_witness_v2_gen_v7_cap_powers(totals, n, decimal_unit,
+ * the document's param-20 row) — the power InitChain compares with
+ * nodus_witness_vset_powers(snapshot 0) of the ruleset-2 genesis
+ * snapshot. Versions 5 and 6 keep the formula above.
+ *
  * An existing row for the same pubkey KEEPS its `name`; every other
  * field is overwritten. `n_comet_validators` becomes `n_validators`.
  *
@@ -991,6 +999,27 @@ int nodus_witness_v2_gen_v3_defaults(nodus_v2_gen_config_t *cfg);
  *         that does not fit int64).
  */
 int nodus_witness_v2_gen_v3_fill_comet_rows(nodus_v2_gen_config_t *cfg);
+
+/**
+ * The version-7 voting power (plan D5, T-7 (b)): the water-fill cap
+ * (shared/dnac/power_cap.h, design rev 6 §5) over the whole-coin powers
+ * p_i = total_stake[i] / decimal_unit at the ratio `cap_bps`
+ * (DNA_POWER_CAP_BPS_MIN..MAX), out[i] in the CALLER's order. A pure
+ * function of its arguments: the cap's output does not depend on the
+ * validator ids it breaks ties by, and a document's Comet rows sit inside
+ * the chain-id preimage so no id exists yet — the ids handed to the cap
+ * are the row positions.
+ * This is the SAME function nodus_witness_v2_gen_v3_fill_comet_rows and
+ * _v3_validate use; the tests compare it with nodus_witness_vset_powers
+ * on fixtures whose totals differ.
+ *
+ * @param n  1 .. NODUS_V2_GEN_MAX_VALIDATORS.
+ * @return 0; -1 (NULL, n out of range, decimal_unit 0, a total below one
+ *         coin, a ratio outside the cap's range, an overflow).
+ */
+int nodus_witness_v2_gen_v7_cap_powers(const uint64_t *total_stake, uint32_t n,
+                                       uint64_t decimal_unit,
+                                       uint32_t cap_bps, int64_t *out);
 
 /**
  * Version 7 — fill the BUILD-DERIVED fields of the extension from the
