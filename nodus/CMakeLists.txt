@@ -327,6 +327,10 @@ set(NODUS_SOURCES
     # State sync SS-3 / SS-4: the backfill walk's emit_row / rooted id written
     # onto the restore database (plan §5.3 item 4, §5.4 item 4).
     src/witness/nodus_witness_ss_join.c
+    # State sync AD-5 / AD-6: the 0x62 range request / response codec and the
+    # joiner's request table (the serving pool is in nodus_witness_read_svc.c).
+    src/witness/nodus_witness_ss_bfwire.c
+    src/witness/nodus_witness_ss_bfclient.c
 
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every
@@ -3421,6 +3425,14 @@ register_witness_test(test_ss_channels)
 # p2p hosts: NodeInfo channel list off / serve / join) and the pinned
 # joiner's decision table (plan §5.2, §5.4.5, U-17).
 register_witness_test(test_ss_wire)
+
+# State sync AD-5 / AD-6: the 0x62 codec and the derived sizes, the joiner's
+# request table (parked / sent / answered / late / unsolicited), the serving
+# pool's rows, bounds and round robin, and U-19 (a flood plus a backfill
+# against a node whose writer keeps committing). In-process; no port, no
+# environment, no compile flag.
+register_witness_test(test_ss_bfwire)
+register_witness_test(test_ss_serve)
 
 # O15J Faz 3 — test_v2_activation and test_v2_seam are GONE with the
 # activation ceremony they covered (the committed activation record and

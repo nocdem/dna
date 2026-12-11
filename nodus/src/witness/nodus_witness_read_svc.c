@@ -693,6 +693,9 @@ void nodus_witness_read_svc_tick(nodus_witness_t *w)
     if (!w) return;
     ensure_service(w);
     if (w->read_svc) nodus_read_svc_poll(w->read_svc, deliver, w);
+    /* AD-5: the state sync range answers go out on the same pass (a no-op
+     * without the node setting state_sync_serve) */
+    nodus_witness_ss_bf_tick(w);
 }
 
 int nodus_witness_read_svc_running(const nodus_witness_t *w)
@@ -711,6 +714,7 @@ void nodus_witness_read_svc_disable(nodus_witness_t *w)
     if (w->read_svc) stop_service(w);
     w->read_readers = 0;
     w->read_queue_cap = 0;
+    nodus_witness_ss_bf_disable(w);     /* the AD-5 readers hold the file too */
 }
 
 int nodus_witness_read_svc_route(nodus_witness_t *w,
@@ -763,4 +767,733 @@ int nodus_witness_read_svc_route(nodus_witness_t *w,
         break;
     }
     return 1;
+}
+
+/* ══ AD-5 serving: the state sync light-block range answers ═══════════════
+ * Contract: nodus_witness_read_svc.h "AD-5 serving". */
+
+#include <time.h>
+
+#include "dnac/cmt_light_block.h"
+#include "witness/nodus_witness_cmt_store.h"
+#include "witness/nodus_witness_p2p.h"
+
+#undef LOG_TAG
+#define LOG_TAG "WITNESS-SSBF"
+
+void nodus_ss_bf_limits_default(nodus_ss_bf_limits_t *l)
+{
+    if (!l) return;
+    memset(l, 0, sizeof(*l));
+    l->readers = NODUS_SS_BF_DEFAULT_READERS;
+    l->queue_cap = NODUS_SS_BF_DEFAULT_QUEUE;
+    l->peer_inflight_max = NODUS_SS_BF_DEFAULT_PEER_INFLIGHT;
+    l->peers_max = NODUS_SS_BF_DEFAULT_PEERS;
+    l->held_bytes_max = NODUS_SS_BF_DEFAULT_HELD_BYTES;
+    l->node_rate = NODUS_SS_BF_DEFAULT_NODE_RATE;
+    l->node_burst = NODUS_SS_BF_DEFAULT_NODE_BURST;
+    l->peer_rate = NODUS_SS_BF_DEFAULT_PEER_RATE;
+    l->peer_burst = NODUS_SS_BF_DEFAULT_PEER_BURST;
+}
+
+static int64_t mono_now_ns(void *ctx)
+{
+    struct timespec ts;
+    (void)ctx;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+/* ── the build (a reader's job; also the tests') ────────────────────────── */
+
+static int busy_message(uint64_t request_id, uint8_t **msg, size_t *len)
+{
+    nss_bf_resp_t r;
+    memset(&r, 0, sizeof(r));
+    r.request_id = request_id;
+    r.busy = true;
+    size_t n = nss_bf_resp_encoded_len(&r);
+    uint8_t *m = n ? malloc(n) : NULL;
+    if (!m) return -1;
+    if (nss_bf_resp_encode(&r, m, n) != n) { free(m); return -1; }
+    *msg = m;
+    *len = n;
+    return 0;
+}
+
+/* one light block of height h from the open snapshot: 1 = built into
+ * `*bytes`, 0 = a row is not held, -1 = a read or encode fault */
+static int build_one(nodus_cmt_store_t *st, int64_t h, int64_t tip,
+                     nodus_cmt_block_meta_t *meta, cmt_commit_sig_t *sigs,
+                     cmt_validator_t *vals_storage, uint8_t **bytes,
+                     size_t *blen)
+{
+    bool found = false;
+    cmt_commit_t commit;
+    cmt_validator_set_t vals;
+    cmt_signed_header_t sh;
+    cmt_light_block_t lb;
+    int crc = nodus_cmt_bs_load_block_meta(st, h, meta, &found);
+    if (crc != CMT_OK) return -1;
+    if (!found) return 0;
+    memset(&commit, 0, sizeof(commit));
+    /* the seen commit at the store height, the canonical one below it
+     * (rpc/core/blocks.go:166-174, as dnac_light_block) */
+    if (h == tip)
+        crc = nodus_cmt_bs_load_seen_commit(st, h, sigs, CMT_VALSET_MAX,
+                                            &commit, &found);
+    else
+        crc = nodus_cmt_bs_load_block_commit(st, h, sigs, CMT_VALSET_MAX,
+                                             &commit, &found);
+    if (crc != CMT_OK) return -1;
+    if (!found) return 0;
+    if (cmt_validator_set_init(&vals, vals_storage, CMT_VALSET_MAX) != CMT_OK)
+        return -1;
+    crc = nodus_cmt_ss_load_validators(st, h, &vals);
+    if (crc == CMT_REJECT) return 0;
+    if (crc != CMT_OK) return -1;
+    sh.header = &meta->header;
+    sh.commit = &commit;
+    lb.signed_header = &sh;
+    lb.validator_set = &vals;
+    *bytes = NULL;
+    *blen = 0;
+    if (cmt_light_block_encode(&lb, bytes, blen) != CMT_OK) return -1;
+    if (*blen == 0 || *blen > NSS_BF_LB_BOUND) {
+        free(*bytes);
+        *bytes = NULL;
+        return -1;
+    }
+    return 1;
+}
+
+/* append height h to the answer when its three rows are held; 0 or -1 */
+static int add_height(nodus_cmt_store_t *st, int64_t h, int64_t tip,
+                      nodus_cmt_block_meta_t *meta, cmt_commit_sig_t *sigs,
+                      cmt_validator_t *vals_storage, nss_bf_resp_t *resp,
+                      uint8_t **lbs, int64_t *last)
+{
+    size_t bl = 0;
+    int b = build_one(st, h, tip, meta, sigs, vals_storage, &lbs[resp->n],
+                      &bl);
+    if (b < 0) return -1;
+    if (b == 1) {
+        resp->lb[resp->n] = lbs[resp->n];
+        resp->lb_len[resp->n] = bl;
+        resp->n++;
+        *last = h;
+    }
+    return 0;
+}
+
+int nodus_ss_bf_serve_range(sqlite3 *db, int64_t initial_height,
+                            const nss_bf_req_t *req,
+                            bool (*extra_held)(void *ctx, int64_t h),
+                            void *extra_ctx, uint8_t **msg, size_t *msg_len,
+                            unsigned *built)
+{
+    nodus_cmt_store_t st;
+    nodus_cmt_block_meta_t *meta = NULL;
+    cmt_commit_sig_t *sigs = NULL;
+    cmt_validator_t *vals_storage = NULL;
+    uint8_t *lbs[NSS_BF_M];
+    nss_bf_resp_t resp;
+    int rc = -1;
+    int store_ok = 0;
+
+    if (msg) *msg = NULL;
+    if (msg_len) *msg_len = 0;
+    if (built) *built = 0;
+    if (!db || !req || !msg || !msg_len || req->max_count < 1 ||
+        req->max_count > NSS_BF_M || req->from_height < 1 ||
+        req->to_height < req->from_height)
+        return -1;
+    memset(lbs, 0, sizeof(lbs));
+    memset(&resp, 0, sizeof(resp));
+    resp.request_id = req->request_id;
+    if (sqlite3_get_autocommit(db) != 0) return -1;   /* only a snapshot */
+
+    if (nodus_cmt_store_init(&st, db, false) != CMT_OK) return -1;
+    store_ok = 1;
+    meta = calloc(1, sizeof(*meta));
+    sigs = calloc(CMT_VALSET_MAX, sizeof(*sigs));
+    vals_storage = calloc(CMT_VALSET_MAX, sizeof(*vals_storage));
+    if (!meta || !sigs || !vals_storage) goto done;
+
+    /* read at init, inside this transaction: the base and the height of the
+     * SAME snapshot every row below is read from */
+    int64_t base = nodus_cmt_bs_base(&st);
+    int64_t tip = nodus_cmt_bs_height(&st);
+    int64_t lo = base > 0 ? base : 1;
+    int64_t hi = req->to_height < tip ? req->to_height : tip;
+    unsigned want = req->max_count;
+    int64_t last = 0;
+    bool capped = false;
+
+    /* Heights BELOW the base are never served, with two exceptions that
+     * are lists, not ranges: the initial height (H:1 survives pruning; on a
+     * pruned node its commit does not, so it is then simply absent) and the
+     * SS-R hook (retained change pairs). Both come first, ascending. A
+     * backfilled row below the base is therefore unreachable here (U-8). */
+    int64_t below_hi = (lo - 1 < req->to_height) ? lo - 1 : req->to_height;
+    if (extra_held) {
+        for (int64_t h = req->from_height; h <= below_hi && resp.n < want; h++) {
+            if (!((initial_height > 0 && h == initial_height) ||
+                  extra_held(extra_ctx, h)))
+                continue;
+            if (add_height(&st, h, tip, meta, sigs, vals_storage, &resp, lbs,
+                           &last) != 0)
+                goto done;
+        }
+    } else if (initial_height > 0 && initial_height >= req->from_height &&
+               initial_height <= below_hi && resp.n < want) {
+        if (add_height(&st, initial_height, tip, meta, sigs, vals_storage,
+                       &resp, lbs, &last) != 0)
+            goto done;
+    }
+    for (int64_t h = req->from_height > lo ? req->from_height : lo;
+         h <= hi && resp.n < want; h++) {
+        if (add_height(&st, h, tip, meta, sigs, vals_storage, &resp, lbs,
+                       &last) != 0)
+            goto done;
+    }
+    capped = resp.n == want;
+    resp.more = capped && last < hi;
+    {
+        size_t n = nss_bf_resp_encoded_len(&resp);
+        uint8_t *m = n ? malloc(n) : NULL;
+        if (!m) goto done;
+        if (nss_bf_resp_encode(&resp, m, n) != n) { free(m); goto done; }
+        *msg = m;
+        *msg_len = n;
+        if (built) *built = (unsigned)resp.n;
+    }
+    rc = 0;
+done:
+    for (size_t i = 0; i < NSS_BF_M; i++) free(lbs[i]);
+    free(vals_storage);
+    free(sigs);
+    free(meta);
+    if (store_ok) nodus_cmt_store_release(&st);
+    return rc;
+}
+
+/* ── the pool ─────────────────────────────────────────────────────────── */
+
+enum { BJ_IDLE = 0, BJ_QUEUED = 1, BJ_RUNNING = 2, BJ_DONE = 3 };
+
+typedef struct {
+    int           state;                    /* under mu */
+    unsigned      slot;                     /* requester slot */
+    char          peer[NODUS_SS_BF_PEER_ID_CAP];
+    nss_bf_req_t  req;
+    int64_t       initial_height;
+    uint8_t      *answer;                   /* encoded response */
+    size_t        answer_len;
+} bfjob_t;
+
+typedef struct {
+    bool     used;
+    char     id[NODUS_SS_BF_PEER_ID_CAP];
+    unsigned inflight;                      /* jobs in any non-IDLE state */
+    uint64_t tokens;                        /* nano-builds */
+    int64_t  last_ns;
+} bfpeer_t;
+
+typedef struct {
+    struct nodus_ss_bf_svc *svc;
+    sqlite3                *db;
+} bfreader_t;
+
+struct nodus_ss_bf_svc {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             stop;
+    nodus_ss_bf_limits_t lim;
+    bfjob_t        *jobs;
+    bfpeer_t       *peers;
+    unsigned        rr;                     /* last served requester slot */
+    unsigned        free_count;
+    unsigned        queued_count;
+    uint64_t        node_tokens;
+    int64_t         node_last_ns;
+    bool            node_init;
+    bfreader_t     *readers;
+    pthread_t      *th;
+    unsigned        started;
+    pthread_t       creator;
+    uint64_t        held_bytes;             /* under mu */
+    atomic_uint_fast64_t submitted, refused_full, refused_peer, refused_peers,
+                         refused_rate_node, refused_rate_peer, refused_held,
+                         busy_faults, started_n, finished_n, built_n,
+                         delivered, loop_runs, held_peak;
+};
+
+static _Atomic(void (*)(void *, const char *, uint64_t)) g_bf_hook;
+static _Atomic(void *) g_bf_hook_ctx;
+
+void nodus_ss_bf_svc_set_stage_hook(void (*fn)(void *ctx, const char *peer_id,
+                                               uint64_t request_id),
+                                    void *ctx)
+{
+    atomic_store(&g_bf_hook_ctx, ctx);
+    atomic_store(&g_bf_hook, fn);
+}
+
+/* one reader job: ONE read transaction, the build, the answer kept */
+static void bf_run_job(bfreader_t *r, bfjob_t *j)
+{
+    sqlite3 *db = r->db;
+    uint8_t *msg = NULL;
+    size_t len = 0;
+    unsigned built = 0;
+    int ok = -1;
+    int in_txn = 0;
+
+    if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK) {
+        sqlite3_stmt *pin = NULL;
+        in_txn = 1;
+        /* a deferred BEGIN pins no snapshot until the first read */
+        if (sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master LIMIT 1", -1,
+                               &pin, NULL) == SQLITE_OK) {
+            int prc = sqlite3_step(pin);
+            sqlite3_finalize(pin);
+            if (prc != SQLITE_ROW && prc != SQLITE_DONE) in_txn = 0;
+        } else {
+            in_txn = 0;
+        }
+    }
+    if (in_txn) {
+        void (*hook)(void *, const char *, uint64_t) = atomic_load(&g_bf_hook);
+        if (hook) hook(atomic_load(&g_bf_hook_ctx), j->peer, j->req.request_id);
+        ok = nodus_ss_bf_serve_range(db, j->initial_height, &j->req, NULL,
+                                     NULL, &msg, &len, &built);
+    }
+    if (sqlite3_get_autocommit(db) == 0)
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    atomic_fetch_add(&r->svc->built_n, built);
+    if (ok != 0) {
+        free(msg);
+        msg = NULL;
+        atomic_fetch_add(&r->svc->busy_faults, 1);
+        if (busy_message(j->req.request_id, &msg, &len) != 0) {
+            msg = NULL;
+            len = 0;
+        }
+    }
+    j->answer = msg;
+    j->answer_len = len;
+}
+
+/* the next queued job in ROUND-ROBIN order over requester slots; under mu */
+static bfjob_t *bf_pick(struct nodus_ss_bf_svc *svc)
+{
+    unsigned np = svc->lim.peers_max;
+    for (unsigned k = 1; k <= np; k++) {
+        unsigned slot = (svc->rr + k) % np;
+        for (unsigned i = 0; i < svc->lim.queue_cap; i++) {
+            bfjob_t *j = &svc->jobs[i];
+            if (j->state == BJ_QUEUED && j->slot == slot) {
+                svc->rr = slot;
+                return j;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void *bf_reader_main(void *arg)
+{
+    bfreader_t *r = arg;
+    struct nodus_ss_bf_svc *svc = r->svc;
+    for (;;) {
+        pthread_mutex_lock(&svc->mu);
+        while (!svc->stop && svc->queued_count == 0)
+            pthread_cond_wait(&svc->cv, &svc->mu);
+        if (svc->stop) {
+            pthread_mutex_unlock(&svc->mu);
+            return NULL;
+        }
+        bfjob_t *j = bf_pick(svc);
+        if (!j) {                           /* queued_count disagrees */
+            svc->queued_count = 0;
+            pthread_mutex_unlock(&svc->mu);
+            continue;
+        }
+        j->state = BJ_RUNNING;
+        svc->queued_count--;
+        pthread_mutex_unlock(&svc->mu);
+
+        atomic_fetch_add(&svc->started_n, 1);
+        if (pthread_equal(pthread_self(), svc->creator))
+            atomic_fetch_add(&svc->loop_runs, 1);
+        bf_run_job(r, j);
+        atomic_fetch_add(&svc->finished_n, 1);
+
+        pthread_mutex_lock(&svc->mu);
+        /* queued bytes: a finished answer over the bound becomes BUSY */
+        if (j->answer &&
+            svc->held_bytes + j->answer_len > svc->lim.held_bytes_max) {
+            uint8_t *m = NULL;
+            size_t l = 0;
+            atomic_fetch_add(&svc->refused_held, 1);
+            free(j->answer);
+            j->answer = NULL;
+            j->answer_len = 0;
+            if (busy_message(j->req.request_id, &m, &l) == 0) {
+                j->answer = m;
+                j->answer_len = l;
+            }
+        }
+        svc->held_bytes += j->answer_len;
+        {
+            uint64_t peak = atomic_load(&svc->held_peak);
+            if (svc->held_bytes > peak) atomic_store(&svc->held_peak, svc->held_bytes);
+        }
+        j->state = BJ_DONE;
+        pthread_mutex_unlock(&svc->mu);
+    }
+}
+
+nodus_ss_bf_svc_t *nodus_ss_bf_svc_new(const char *db_path,
+                                       const nodus_ss_bf_limits_t *lim)
+{
+    if (!db_path || !lim || lim->readers == 0 || lim->queue_cap == 0 ||
+        lim->peer_inflight_max == 0 || lim->peers_max == 0 ||
+        lim->held_bytes_max == 0 || lim->node_rate == 0 ||
+        lim->node_burst == 0 || lim->peer_rate == 0 || lim->peer_burst == 0)
+        return NULL;
+    struct nodus_ss_bf_svc *svc = calloc(1, sizeof(*svc));
+    if (!svc) return NULL;
+    pthread_mutex_init(&svc->mu, NULL);
+    pthread_cond_init(&svc->cv, NULL);
+    svc->creator = pthread_self();
+    svc->lim = *lim;
+    if (!svc->lim.now_ns) svc->lim.now_ns = mono_now_ns;
+    svc->free_count = lim->queue_cap;
+    svc->rr = lim->peers_max - 1;           /* the first pick is slot 0 */
+    svc->jobs = calloc(lim->queue_cap, sizeof(*svc->jobs));
+    svc->peers = calloc(lim->peers_max, sizeof(*svc->peers));
+    svc->readers = calloc(lim->readers, sizeof(*svc->readers));
+    svc->th = calloc(lim->readers, sizeof(*svc->th));
+    if (!svc->jobs || !svc->peers || !svc->readers || !svc->th) goto bad;
+    for (unsigned i = 0; i < lim->readers; i++) {
+        svc->readers[i].svc = svc;
+        if (sqlite3_open_v2(db_path, &svc->readers[i].db,
+                            SQLITE_OPEN_READONLY, NULL) != SQLITE_OK)
+            goto bad;
+    }
+    for (unsigned i = 0; i < lim->readers; i++) {
+        if (pthread_create(&svc->th[i], NULL, bf_reader_main,
+                           &svc->readers[i]) != 0)
+            goto bad;
+        svc->started++;
+    }
+    return svc;
+bad:
+    nodus_ss_bf_svc_free(svc);
+    return NULL;
+}
+
+/* a bucket in nano-builds; refill is exact integer arithmetic and never
+ * overflows: a refill that would reach the cap sets it, one below adds less
+ * than the cap */
+static void bf_refill(uint64_t *tokens, int64_t *last, bool *init,
+                      uint32_t rate, uint32_t burst, int64_t now)
+{
+    const uint64_t cap = (uint64_t)burst * 1000000000ull;
+    if (init && !*init) { *tokens = cap; *last = now; *init = true; return; }
+    int64_t el = now > *last ? now - *last : 0;
+    *last = now > *last ? now : *last;
+    if (*tokens >= cap) { *tokens = cap; return; }
+    if ((uint64_t)el >= (cap - *tokens) / rate + 1u) *tokens = cap;
+    else *tokens += (uint64_t)el * rate;
+}
+
+int nodus_ss_bf_svc_submit(nodus_ss_bf_svc_t *svc, const char *peer_id,
+                           const nss_bf_req_t *req, int64_t initial_height)
+{
+    if (!svc || !peer_id || !req || strlen(peer_id) >= NODUS_SS_BF_PEER_ID_CAP ||
+        req->max_count < 1 || req->max_count > NSS_BF_M ||
+        req->from_height < 1 || req->to_height < req->from_height)
+        return NODUS_SS_BF_SUBMIT_FAULT;
+    uint64_t span = (uint64_t)req->to_height - (uint64_t)req->from_height + 1u;
+    uint32_t cost = span < req->max_count ? (uint32_t)span : req->max_count;
+    int64_t now = svc->lim.now_ns(svc->lim.now_ctx);
+    int rc = NODUS_SS_BF_SUBMIT_OK;
+
+    pthread_mutex_lock(&svc->mu);
+    /* the requester's slot */
+    bfpeer_t *p = NULL;
+    unsigned slot = 0;
+    for (unsigned i = 0; i < svc->lim.peers_max; i++)
+        if (svc->peers[i].used && strcmp(svc->peers[i].id, peer_id) == 0) {
+            p = &svc->peers[i];
+            slot = i;
+            break;
+        }
+    if (!p) {
+        for (unsigned i = 0; i < svc->lim.peers_max; i++)
+            if (!svc->peers[i].used) { p = &svc->peers[i]; slot = i; break; }
+        if (!p)                              /* reclaim an idle requester */
+            for (unsigned i = 0; i < svc->lim.peers_max; i++)
+                if (svc->peers[i].inflight == 0) {
+                    p = &svc->peers[i];
+                    slot = i;
+                    break;
+                }
+        if (!p) {
+            rc = NODUS_SS_BF_SUBMIT_BUSY_PEERS;
+            atomic_fetch_add(&svc->refused_peers, 1);
+            goto out;
+        }
+        memset(p, 0, sizeof(*p));
+        p->used = true;
+        snprintf(p->id, sizeof(p->id), "%s", peer_id);
+        p->tokens = (uint64_t)svc->lim.peer_burst * 1000000000ull;
+        p->last_ns = now;
+    }
+    if (p->inflight >= svc->lim.peer_inflight_max) {
+        rc = NODUS_SS_BF_SUBMIT_BUSY_PEER;
+        atomic_fetch_add(&svc->refused_peer, 1);
+        goto out;
+    }
+    if (svc->free_count == 0) {
+        rc = NODUS_SS_BF_SUBMIT_BUSY_FULL;
+        atomic_fetch_add(&svc->refused_full, 1);
+        goto out;
+    }
+    bf_refill(&svc->node_tokens, &svc->node_last_ns, &svc->node_init,
+              svc->lim.node_rate, svc->lim.node_burst, now);
+    bf_refill(&p->tokens, &p->last_ns, NULL, svc->lim.peer_rate,
+              svc->lim.peer_burst, now);
+    {
+        const uint64_t c = (uint64_t)cost * 1000000000ull;
+        if (svc->node_tokens < c) {
+            rc = NODUS_SS_BF_SUBMIT_BUSY_RATE;
+            atomic_fetch_add(&svc->refused_rate_node, 1);
+            goto out;
+        }
+        if (p->tokens < c) {
+            rc = NODUS_SS_BF_SUBMIT_BUSY_RATE;
+            atomic_fetch_add(&svc->refused_rate_peer, 1);
+            goto out;
+        }
+        svc->node_tokens -= c;
+        p->tokens -= c;
+    }
+    {
+        bfjob_t *j = NULL;
+        for (unsigned i = 0; i < svc->lim.queue_cap; i++)
+            if (svc->jobs[i].state == BJ_IDLE) { j = &svc->jobs[i]; break; }
+        if (!j) {                           /* free_count disagrees: refuse */
+            rc = NODUS_SS_BF_SUBMIT_BUSY_FULL;
+            atomic_fetch_add(&svc->refused_full, 1);
+            goto out;
+        }
+        memset(j, 0, sizeof(*j));
+        j->slot = slot;
+        snprintf(j->peer, sizeof(j->peer), "%s", peer_id);
+        j->req = *req;
+        j->initial_height = initial_height;
+        j->state = BJ_QUEUED;
+        p->inflight++;
+        svc->free_count--;
+        svc->queued_count++;
+        atomic_fetch_add(&svc->submitted, 1);
+        pthread_cond_signal(&svc->cv);
+    }
+out:
+    pthread_mutex_unlock(&svc->mu);
+    return rc;
+}
+
+size_t nodus_ss_bf_svc_poll(nodus_ss_bf_svc_t *svc, nodus_ss_bf_done_fn done,
+                            void *user)
+{
+    size_t n = 0;
+    if (!svc || !done) return 0;
+    for (unsigned i = 0; i < svc->lim.queue_cap; i++) {
+        bfjob_t *j = &svc->jobs[i];
+        char peer[NODUS_SS_BF_PEER_ID_CAP];
+        uint8_t *ans;
+        size_t len;
+        pthread_mutex_lock(&svc->mu);
+        if (j->state != BJ_DONE) { pthread_mutex_unlock(&svc->mu); continue; }
+        memcpy(peer, j->peer, sizeof(peer));
+        ans = j->answer;
+        len = j->answer_len;
+        j->answer = NULL;
+        j->answer_len = 0;
+        svc->held_bytes -= len;
+        if (svc->peers[j->slot].inflight > 0) svc->peers[j->slot].inflight--;
+        j->state = BJ_IDLE;
+        svc->free_count++;
+        pthread_mutex_unlock(&svc->mu);
+        atomic_fetch_add(&svc->delivered, 1);
+        if (ans) done(user, peer, ans, len);
+        free(ans);
+        n++;
+    }
+    return n;
+}
+
+nodus_ss_bf_counters_t nodus_ss_bf_svc_counters(nodus_ss_bf_svc_t *svc)
+{
+    nodus_ss_bf_counters_t c;
+    memset(&c, 0, sizeof(c));
+    if (!svc) return c;
+    c.submitted = atomic_load(&svc->submitted);
+    c.refused_full = atomic_load(&svc->refused_full);
+    c.refused_peer = atomic_load(&svc->refused_peer);
+    c.refused_peers = atomic_load(&svc->refused_peers);
+    c.refused_rate_node = atomic_load(&svc->refused_rate_node);
+    c.refused_rate_peer = atomic_load(&svc->refused_rate_peer);
+    c.refused_held = atomic_load(&svc->refused_held);
+    c.busy_faults = atomic_load(&svc->busy_faults);
+    c.started = atomic_load(&svc->started_n);
+    c.finished = atomic_load(&svc->finished_n);
+    c.built = atomic_load(&svc->built_n);
+    c.delivered = atomic_load(&svc->delivered);
+    c.loop_runs = atomic_load(&svc->loop_runs);
+    c.held_bytes_peak = atomic_load(&svc->held_peak);
+    pthread_mutex_lock(&svc->mu);
+    c.held_bytes = svc->held_bytes;
+    pthread_mutex_unlock(&svc->mu);
+    return c;
+}
+
+static size_t bf_count(nodus_ss_bf_svc_t *svc, int state)
+{
+    size_t n = 0;
+    if (!svc) return 0;
+    pthread_mutex_lock(&svc->mu);
+    for (unsigned i = 0; i < svc->lim.queue_cap; i++)
+        if (svc->jobs[i].state == state) n++;
+    pthread_mutex_unlock(&svc->mu);
+    return n;
+}
+size_t nodus_ss_bf_svc_queued(nodus_ss_bf_svc_t *s)    { return bf_count(s, BJ_QUEUED); }
+size_t nodus_ss_bf_svc_running(nodus_ss_bf_svc_t *s)   { return bf_count(s, BJ_RUNNING); }
+size_t nodus_ss_bf_svc_published(nodus_ss_bf_svc_t *s) { return bf_count(s, BJ_DONE); }
+
+size_t nodus_ss_bf_svc_inflight(nodus_ss_bf_svc_t *svc, const char *peer_id)
+{
+    size_t n = 0;
+    if (!svc || !peer_id) return 0;
+    pthread_mutex_lock(&svc->mu);
+    for (unsigned i = 0; i < svc->lim.peers_max; i++)
+        if (svc->peers[i].used && strcmp(svc->peers[i].id, peer_id) == 0)
+            n = svc->peers[i].inflight;
+    pthread_mutex_unlock(&svc->mu);
+    return n;
+}
+
+void nodus_ss_bf_svc_free(nodus_ss_bf_svc_t *svc)
+{
+    if (!svc) return;
+    pthread_mutex_lock(&svc->mu);
+    svc->stop = 1;
+    pthread_cond_broadcast(&svc->cv);
+    pthread_mutex_unlock(&svc->mu);
+    for (unsigned i = 0; i < svc->started; i++) pthread_join(svc->th[i], NULL);
+    for (unsigned i = 0; svc->jobs && i < svc->lim.queue_cap; i++)
+        free(svc->jobs[i].answer);
+    for (unsigned i = 0; svc->readers && i < svc->lim.readers; i++)
+        if (svc->readers[i].db) sqlite3_close(svc->readers[i].db);
+    free(svc->readers);
+    free(svc->jobs);
+    free(svc->peers);
+    free(svc->th);
+    pthread_cond_destroy(&svc->cv);
+    pthread_mutex_destroy(&svc->mu);
+    free(svc);
+}
+
+/* ── the witness binding (the loop) ─────────────────────────────────────── */
+
+nodus_ss_bf_svc_t *nodus_witness_ss_bf_svc_of(const nodus_witness_t *w)
+{
+    return w ? w->ss_bf_svc : NULL;
+}
+
+static void bf_send(nodus_witness_t *w, const char *peer, const uint8_t *msg,
+                    size_t len)
+{
+    if (w->p2p)
+        (void)nodus_witness_p2p_send(w->p2p, peer, NODUS_P2P_CH_SSBACKFILL, msg,
+                                     len);
+}
+
+static void bf_send_busy(nodus_witness_t *w, const char *peer, uint64_t id)
+{
+    uint8_t *m = NULL;
+    size_t l = 0;
+    if (busy_message(id, &m, &l) == 0) {
+        bf_send(w, peer, m, l);
+        free(m);
+    }
+}
+
+int nodus_witness_ss_bf_receive(nodus_witness_t *w, const char *peer_id,
+                                const uint8_t *msg, size_t len)
+{
+    int kind = NSS_BF_KIND_NONE;
+    uint64_t id = 0;
+    if (!w || !peer_id || nss_bf_peek(msg, len, &kind, &id) != 0) return -1;
+    if (kind != NSS_BF_KIND_REQUEST) return 0;      /* a response: the joiner's */
+    nss_bf_req_t req;
+    if (nss_bf_req_decode(msg, len, &req) != 0) return -1;
+    /* a node that serves nothing says so (BUSY), not "none held": an empty
+     * answer would read as a lie to an asker that saw this node's range */
+    if (!w->config.state_sync_serve || !w->ss_bf_svc) {
+        bf_send_busy(w, peer_id, req.request_id);
+        return 0;
+    }
+    int rc = nodus_ss_bf_svc_submit(w->ss_bf_svc, peer_id, &req,
+                                    (int64_t)w->v2_initial_height);
+    if (rc != NODUS_SS_BF_SUBMIT_OK) bf_send_busy(w, peer_id, req.request_id);
+    return 0;
+}
+
+static void bf_deliver(void *user, const char *peer, const uint8_t *msg,
+                       size_t len)
+{
+    bf_send((nodus_witness_t *)user, peer, msg, len);
+}
+
+static void bf_stop(nodus_witness_t *w)
+{
+    nodus_ss_bf_svc_t *svc = w->ss_bf_svc;
+    w->ss_bf_svc = NULL;
+    w->ss_bf_db_seen = NULL;
+    nodus_ss_bf_svc_free(svc);
+}
+
+void nodus_witness_ss_bf_tick(nodus_witness_t *w)
+{
+    if (!w || !w->config.state_sync_serve) return;
+    /* a replaced (or closed) database handle: the readers hold the old file */
+    if (w->ss_bf_svc && w->ss_bf_db_seen != (const void *)w->db) bf_stop(w);
+    if (!w->ss_bf_svc && w->db && w->ss_bf_db_seen != (const void *)w->db) {
+        w->ss_bf_db_seen = w->db;            /* one attempt per handle */
+        const char *path = sqlite3_db_filename(w->db, "main");
+        if (!path || !*path) {
+            QGP_LOG_WARN(LOG_TAG, "%s", "the chain database is not "
+                         "file-backed: AD-5 requests are answered BUSY");
+        } else {
+            nodus_ss_bf_limits_t lim;
+            nodus_ss_bf_limits_default(&lim);
+            w->ss_bf_svc = nodus_ss_bf_svc_new(path, &lim);
+            if (!w->ss_bf_svc)
+                QGP_LOG_ERROR(LOG_TAG, "%s", "the AD-5 serving pool could not "
+                              "start: requests are answered BUSY");
+        }
+    }
+    if (w->ss_bf_svc) nodus_ss_bf_svc_poll(w->ss_bf_svc, bf_deliver, w);
+}
+
+void nodus_witness_ss_bf_disable(nodus_witness_t *w)
+{
+    if (w && w->ss_bf_svc) bf_stop(w);
 }

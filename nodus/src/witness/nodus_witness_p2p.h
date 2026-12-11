@@ -288,10 +288,14 @@ struct nodus_witness;
  *  RESERVED here, with the collision check of the AD-5 row done by
  *  tests/test_ss_channels.c against every channel id of the nodus host and
  *  of the reference reactors (0x00, 0x20-0x23, 0x30, 0x38, 0x40, 0x60, 0x61,
- *  0x70-0x73) and the NodeInfo channel-count bound. NOT YET REGISTERED in the
- *  host's NodeInfo or switch: the message envelope's per-message count M and
- *  the receive cap wait for the SS-0 measurements (plan §5.3.5), and a
- *  channel must not be advertised before a reactor answers on it. */
+ *  0x70-0x73) and the NodeInfo channel-count bound. REGISTERED, with 0x60 /
+ *  0x61 and ONLY with them, when state_sync_serve or state_sync_join is on
+ *  (nodus_witness_p2p_ss_channels): a request is answered by the serving
+ *  pool of nodus_witness_read_svc.h, a response is the joiner's
+ *  (nodus_witness_ss_bfclient.h). The per-message count M and the receive
+ *  cap are nodus_witness_ss_bfwire.h's (NSS_BF_M, NSS_BF_RECV_CAP), derived
+ *  from the largest light block at 128 validators and checked against
+ *  SS-0 item 3. */
 #define NODUS_P2P_CH_SSBACKFILL 0x62
 /** 1, as the other nodus channels: an answer (≤ ~610 KB) must never
  *  starve votes. */
@@ -613,9 +617,12 @@ bool nodus_witness_p2p_bsync_status_held(const nodus_witness_p2p_t *p,
  * bound answers nothing). */
 
 /** The channel ids a node with these settings lists beyond today's set:
- *  0 ids when both are off, else {0x60, 0x61} (written to `out`, at least 2
- *  slots). Pure. */
-size_t nodus_witness_p2p_ss_channels(bool serve, bool join, uint8_t out[2]);
+ *  0 ids when both are off, else {0x60, 0x61, 0x62} (written to `out`, at
+ *  least 3 slots; 0x62 = the AD-5 range request / response, answered by the
+ *  serving pool of nodus_witness_read_svc.h and the joiner's client of
+ *  nodus_witness_ss_bfclient.h, neither of which needs the 0x60 / 0x61
+ *  reactor to be bound). Pure. */
+size_t nodus_witness_p2p_ss_channels(bool serve, bool join, uint8_t out[3]);
 
 /** The channel ids this host ADVERTISES in its NodeInfo (the bytes peers
  *  see), in NodeInfo order; PEX 0x00 is appended by the host. Tests and

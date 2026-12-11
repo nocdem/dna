@@ -975,6 +975,15 @@ typedef struct nodus_witness {
      *  (serving and/or joining); NULL = none (the default). Owned by the
      *  witness, freed in nodus_witness_close. */
     struct nodus_ss_app *ss_app;
+    /** State sync AD-5 serving (nodus_witness_read_svc.h, "AD-5 serving"):
+     *  the reader pool that builds the light-block range answers of channel
+     *  0x62 off the consensus loop. NULL until the node setting
+     *  state_sync_serve is on and the database is file-backed. */
+    struct nodus_ss_bf_svc *ss_bf_svc;
+    const void *ss_bf_db_seen;
+    /** State sync AD-6 client (nodus_witness_ss_bfclient.h): the joiner's
+     *  outstanding 0x62 requests; NULL when no attempt is running. */
+    struct nss_bf_client *ss_bf_client;
 
     /* ── FLEET-TM-R3 W3 package C2a — the cometbft server binding ──────
      *

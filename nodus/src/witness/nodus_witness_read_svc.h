@@ -75,8 +75,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <sqlite3.h>
+
 #include "nodus/nodus_types.h"
 #include "witness/nodus_witness.h"
+#include "witness/nodus_witness_ss_bfwire.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -286,6 +289,184 @@ void nodus_witness_read_svc_disable(nodus_witness_t *w);
 
 /** The service of `w` (tests only). */
 nodus_read_svc_t *nodus_witness_read_svc_of(const nodus_witness_t *w);
+
+/* ══ AD-5 serving: the state sync light-block range answers ═══════════════
+ *
+ * Plan docs/plans/approved/2026-12-10-statesync.md §2.4 AD-5, §5.3 item 5
+ * ("answers are built OFF the consensus loop, on reader threads with private
+ * read-only connections, with bounded per-peer in-flight requests, bounded
+ * queued bytes and builds node-wide, a per-peer and a node-wide token bucket
+ * counted in builds, and round-robin service among requesters").
+ * U-19: whether a light block can be built on a reader thread - it can: the
+ * build below uses only a private read-only connection, nodus_cmt_store_init
+ * on it inside ONE read transaction (so the block-store base and height read
+ * at init and every row read after are the same committed snapshot) and the
+ * pure codecs; test_ss_serve.c proves it and the bounds.
+ *
+ * ITS OWN POOL, not the client read service's: started only with the node
+ * setting state_sync_serve, independent of `read_readers`, and a request it
+ * cannot take is answered BUSY (nss_bf_resp_t.busy), never built on the loop
+ * and never answered with a fabricated empty "none held".
+ *
+ * SERVED HEIGHTS (plan §5.3.5): heights >= the block-store base and <= its
+ * height, plus the initial height when its rows are still held, ascending.
+ * Backfilled rows below the base are NEVER served (U-8): the base is read
+ * inside the answer's read transaction and tested before any row is read.
+ * SS-R HOOK (retained R1 change-height pairs, plan §4.3.3): `extra_held`
+ * of nodus_ss_bf_serve_range, NULL here.
+ *
+ * COST ACCOUNTING = LIGHT BLOCKS BUILT. A request of `count` heights costs
+ * `count` tokens at admission from BOTH the node-wide bucket and the
+ * requester's bucket (integer nanosecond arithmetic, monotonic clock
+ * injected so a test steps time itself). Bounds, all node settings (the
+ * defaults are a PROPOSAL, set from the SS-0 item 6 measurement of 2.7 ms
+ * per build at 7 validators and from the readers' cap on parallelism):
+ *   queue_cap          jobs in the table (queued + running + finished and not
+ *                      yet delivered), node-wide;
+ *   peer_inflight_max  the same states, per requester;
+ *   peers_max          distinct requesters tracked (an idle one is
+ *                      reclaimed; none idle -> BUSY);
+ *   held_bytes_max     bytes of finished answers waiting for the loop's send
+ *                      ("queued bytes"); a finished answer that would exceed
+ *                      it is replaced by BUSY;
+ *   node_* / peer_*    token buckets (builds per second, burst depth).
+ * Service order is ROUND ROBIN over requesters: the next job taken by a
+ * reader belongs to the first requester after the previous pick that has a
+ * queued job.
+ *
+ * DETERMINISM / SAFETY. Node-local; a reader never writes (read-only
+ * connection); no answer feeds a block, vote or root.
+ */
+#define NODUS_SS_BF_DEFAULT_READERS        2u
+#define NODUS_SS_BF_DEFAULT_QUEUE          16u
+#define NODUS_SS_BF_DEFAULT_PEER_INFLIGHT  2u
+#define NODUS_SS_BF_DEFAULT_PEERS          64u
+#define NODUS_SS_BF_DEFAULT_HELD_BYTES     (32ull * 1024u * 1024u)
+#define NODUS_SS_BF_DEFAULT_NODE_RATE      64u
+#define NODUS_SS_BF_DEFAULT_NODE_BURST     128u
+#define NODUS_SS_BF_DEFAULT_PEER_RATE      16u
+#define NODUS_SS_BF_DEFAULT_PEER_BURST     32u
+
+/** The longest requester id kept (a p2p id is hex(pk_fp[0..31]) = 64 chars +
+ *  NUL, cmt_p2p_addrbook.h; longer is refused). */
+#define NODUS_SS_BF_PEER_ID_CAP 80
+
+typedef struct {
+    unsigned readers;
+    unsigned queue_cap;
+    unsigned peer_inflight_max;
+    unsigned peers_max;
+    uint64_t held_bytes_max;
+    uint32_t node_rate, node_burst;
+    uint32_t peer_rate, peer_burst;
+    /** Monotonic nanoseconds; NULL = CLOCK_MONOTONIC. */
+    int64_t (*now_ns)(void *ctx);
+    void   *now_ctx;
+} nodus_ss_bf_limits_t;
+
+/** The defaults above. */
+void nodus_ss_bf_limits_default(nodus_ss_bf_limits_t *l);
+
+typedef struct nodus_ss_bf_svc nodus_ss_bf_svc_t;
+
+typedef struct {
+    uint64_t submitted;        /* admitted                                   */
+    uint64_t refused_full;     /* table full                                 */
+    uint64_t refused_peer;     /* per-requester in-flight bound              */
+    uint64_t refused_peers;    /* requester table full of busy requesters    */
+    uint64_t refused_rate_node;
+    uint64_t refused_rate_peer;
+    uint64_t refused_held;     /* finished answer replaced by BUSY (bytes)   */
+    uint64_t busy_faults;      /* BUSY because the read or build failed      */
+    uint64_t started;          /* reader side: read transactions begun       */
+    uint64_t finished;
+    uint64_t built;            /* light blocks built                         */
+    uint64_t delivered;        /* handed to the loop's send                  */
+    uint64_t loop_runs;        /* a job run on the creating thread: stays 0  */
+    uint64_t held_bytes;       /* finished answers waiting now               */
+    uint64_t held_bytes_peak;
+} nodus_ss_bf_counters_t;
+
+/** Start the pool on the database file `db_path`. NULL on bad limits or any
+ *  failure (every reader opens its own SQLITE_OPEN_READONLY connection). */
+nodus_ss_bf_svc_t *nodus_ss_bf_svc_new(const char *db_path,
+                                       const nodus_ss_bf_limits_t *limits);
+
+typedef enum {
+    NODUS_SS_BF_SUBMIT_OK            = 0,
+    NODUS_SS_BF_SUBMIT_BUSY_FULL     = 1,   /* table full                    */
+    NODUS_SS_BF_SUBMIT_BUSY_PEER     = 2,   /* requester's in-flight bound   */
+    NODUS_SS_BF_SUBMIT_BUSY_PEERS    = 3,   /* no requester slot             */
+    NODUS_SS_BF_SUBMIT_BUSY_RATE     = 4,   /* a token bucket                */
+    NODUS_SS_BF_SUBMIT_FAULT         = -1   /* bad call                      */
+} nodus_ss_bf_submit_t;
+
+/** Loop side. `initial_height` = the chain's initial height (0 = none). On a
+ *  non-OK result the caller answers BUSY (nodus_witness_ss_bf_receive does).
+ *  Never blocks on a reader. */
+int nodus_ss_bf_svc_submit(nodus_ss_bf_svc_t *svc, const char *peer_id,
+                           const nss_bf_req_t *req, int64_t initial_height);
+
+/** A finished answer: the ENCODED response message (nss_bf_resp_t) for
+ *  `peer_id`, valid for the call only. */
+typedef void (*nodus_ss_bf_done_fn)(void *user, const char *peer_id,
+                                    const uint8_t *msg, size_t len);
+
+/** Loop side: deliver every finished answer. @return how many. */
+size_t nodus_ss_bf_svc_poll(nodus_ss_bf_svc_t *svc, nodus_ss_bf_done_fn done,
+                            void *user);
+
+nodus_ss_bf_counters_t nodus_ss_bf_svc_counters(nodus_ss_bf_svc_t *svc);
+/** Tests: jobs queued / running / finished-undelivered right now. */
+size_t nodus_ss_bf_svc_queued(nodus_ss_bf_svc_t *svc);
+size_t nodus_ss_bf_svc_running(nodus_ss_bf_svc_t *svc);
+size_t nodus_ss_bf_svc_published(nodus_ss_bf_svc_t *svc);
+/** Tests: jobs of `peer_id` in any state. */
+size_t nodus_ss_bf_svc_inflight(nodus_ss_bf_svc_t *svc, const char *peer_id);
+/** TEST SEAM: called on the reader, inside the read transaction, after the
+ *  snapshot was pinned and before the build (NULL = none). `request_id` is
+ *  the request's id. Set only while no job is in flight. */
+void nodus_ss_bf_svc_set_stage_hook(void (*fn)(void *ctx, const char *peer_id,
+                                               uint64_t request_id),
+                                    void *ctx);
+/** Stop the readers (a job in progress finishes), join them, free. Finished
+ *  answers not yet delivered are dropped. NULL-safe. */
+void nodus_ss_bf_svc_free(nodus_ss_bf_svc_t *svc);
+
+/** The build, exposed for the tests and used by the readers: answer `req`
+ *  on `db` INSIDE the caller's open read transaction. Writes the encoded
+ *  response message into a malloc'd `*msg` (the caller frees). `*built` =
+ *  light blocks built. `extra_held(ctx, h)` (NULL = none) is the SS-R hook:
+ *  heights below the base the node holds as retained change pairs. @return 0,
+ *  or -1 when the read or the build failed (the caller answers BUSY). */
+int nodus_ss_bf_serve_range(sqlite3 *db, int64_t initial_height,
+                            const nss_bf_req_t *req,
+                            bool (*extra_held)(void *ctx, int64_t h),
+                            void *extra_ctx, uint8_t **msg, size_t *msg_len,
+                            unsigned *built);
+
+/* ── the witness binding (the loop) ──────────────────────────────────── */
+
+/** Loop: a 0x62 message from `peer_id`. A request is answered through the
+ *  pool (BUSY when the node serves nothing, the pool is absent or a bound
+ *  refuses it). @return 0, or -1 when the message is not a well-formed
+ *  request or response envelope (the caller stops the peer, as every other
+ *  channel does for an undecodable message). A RESPONSE is not handled here:
+ *  it is the joiner's (nodus_witness_ss_bfclient.h). */
+int nodus_witness_ss_bf_receive(nodus_witness_t *w, const char *peer_id,
+                                const uint8_t *msg, size_t len);
+
+/** Loop, every tick (called from nodus_witness_read_svc_tick): start the
+ *  pool once the chain database is open and file-backed (only with
+ *  `state_sync_serve`), restart it when the handle is replaced, deliver
+ *  finished answers through the 4004 host. NULL-safe. */
+void nodus_witness_ss_bf_tick(nodus_witness_t *w);
+
+/** Stop and free (nodus_witness_close). NULL-safe. */
+void nodus_witness_ss_bf_disable(nodus_witness_t *w);
+
+/** The pool of `w` (tests). */
+nodus_ss_bf_svc_t *nodus_witness_ss_bf_svc_of(const nodus_witness_t *w);
 
 #ifdef __cplusplus
 }

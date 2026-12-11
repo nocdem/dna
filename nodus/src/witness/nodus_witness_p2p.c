@@ -23,6 +23,8 @@
 #include "dnac/cmt_evr.h"
 #include "witness/nodus_witness_committee.h"
 #include "witness/nodus_witness_v2_join.h"
+#include "witness/nodus_witness_read_svc.h"          /* 0x62 requests (AD-5) */
+#include "witness/nodus_witness_ss_bfclient.h"       /* 0x62 responses (AD-6) */
 #include "witness/nodus_witness_v2_sync2.h"
 #include "witness/nodus_witness_storage_reporter.h"  /* channel 0x72 */
 #include "witness/nodus_witness_storage_holder.h"    /* channel 0x73 */
@@ -139,7 +141,7 @@ struct nodus_witness_p2p {
      * nodus_witness_p2p.h "the state sync reactor"). `ss` is NULL until
      * nodus_witness_p2p_ss_bind. */
     bool                        ss_on;
-    cmt_p2p_ch_desc_t           ss_desc[2];
+    cmt_p2p_ch_desc_t           ss_desc[3];      /* 0x60, 0x61, 0x62 */
     cmt_ss_reactor_t           *ss;
     cmt_ss_host_t               ss_rows;         /* the binder's rows    */
     char                        ss_stop_id[CMT_P2P_ID_CAP];
@@ -1685,14 +1687,15 @@ static void sf_receive(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
  * binding share one thread; the stop the reactor asks for during a receive
  * is applied right after it returns (the host DEFERS it, cmt_ss_syncer.h). */
 
-size_t nodus_witness_p2p_ss_channels(bool serve, bool join, uint8_t out[2])
+size_t nodus_witness_p2p_ss_channels(bool serve, bool join, uint8_t out[3])
 {
     if (!serve && !join) {
         return 0;
     }
     out[0] = CMT_SS_SNAPSHOT_CHANNEL;
     out[1] = CMT_SS_CHUNK_CHANNEL;
-    return 2;
+    out[2] = NODUS_P2P_CH_SSBACKFILL;      /* AD-5 / AD-6 range transport */
+    return 3;
 }
 
 size_t nodus_witness_p2p_node_channels(const nodus_witness_p2p_t *p,
@@ -1726,7 +1729,7 @@ bool nodus_witness_p2p_ss_bound(const nodus_witness_p2p_t *p)
 
 static const cmt_p2p_ch_desc_t *ss_channels(void *ctx, int *n)
 {
-    *n = 2;
+    *n = 3;
     return ((nodus_witness_p2p_t *)ctx)->ss_desc;
 }
 
@@ -1754,6 +1757,31 @@ static void ss_receive(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
 {
     nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
 
+    if (ch_id == NODUS_P2P_CH_SSBACKFILL) {
+        /* AD-5 / AD-6 (nodus_witness_ss_bfwire.h): a request is answered by
+         * the serving pool, a response belongs to the joiner's client; both
+         * run on this (the loop's) thread and neither needs the reactor. An
+         * envelope neither can read stops the peer, as every channel's
+         * undecodable message does. */
+        int kind = NSS_BF_KIND_NONE;
+        uint64_t rid = 0;
+        int rc = -1;
+
+        if (p->w != NULL && nss_bf_peek(msg, len, &kind, &rid) == 0) {
+            rc = kind == NSS_BF_KIND_REQUEST
+                     ? nodus_witness_ss_bf_receive(p->w, cmt_p2p_peer_id(src),
+                                                   msg, len)
+                     : nodus_witness_ss_bfclient_receive(p->w,
+                                                         cmt_p2p_peer_id(src),
+                                                         msg, len);
+        }
+        if (rc != 0) {
+            cmt_p2p_switch_stop_peer_for_error(&p->host.sw, src,
+                                               NODUS_P2P_STOP_SS_BASE +
+                                               CMT_SS_STOP_UNDECODABLE);
+        }
+        return;
+    }
     if (p->ss == NULL) {
         return;                 /* nothing bound: the message is dropped */
     }
@@ -2764,7 +2792,7 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
     nodus_p2p_host_params_t hp;
     cmt_p2p_reactor_t rs[NODUS_W_P2P_MAX_REACTORS];
     size_t n_reactors = NODUS_W_P2P_N_REACTORS;
-    uint8_t ss_ids[2];
+    uint8_t ss_ids[3];
     size_t n_ss = 0;
     uint8_t chans[CMT_P2P_MAX_NUM_CHANNELS];
     size_t n_chans = 0;
@@ -2813,6 +2841,16 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
             p->ss_desc[i].recv_message_capacity = (int)cd[i].recv_message_capacity;
             chans[n_chans++] = ss_ids[i];
         }
+        /* 0x62: the AD-5 range request / response. Priority 1 like every
+         * nodus channel (an answer must never starve votes); 4 send slots
+         * hold the per-requester in-flight bound of the serving pool; one
+         * receive capacity both ways (nodus_witness_ss_bfwire.h). */
+        p->ss_desc[2].id = NODUS_P2P_CH_SSBACKFILL;
+        p->ss_desc[2].priority = NODUS_P2P_STFETCH_PRIORITY;
+        p->ss_desc[2].send_queue_capacity = NODUS_P2P_STFETCH_SEND_QUEUE;
+        p->ss_desc[2].recv_buffer_capacity = 0;
+        p->ss_desc[2].recv_message_capacity = (int)NSS_BF_RECV_CAP;
+        chans[n_chans++] = ss_ids[2];
     }
 
     make_reactor(p, &rs[0], "CONSENSUS", cons_channels, cons_init_peer,

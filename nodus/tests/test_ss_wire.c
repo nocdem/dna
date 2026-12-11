@@ -11,8 +11,9 @@
  *            on. The NodeInfo channel list they advertise (read from the
  *            NodeInfo bytes, nodus_witness_p2p_node_channels): the host with
  *            both OFF lists exactly today's set (0x40, 0x20-0x23, 0x30,
- *            0x70-0x73, 0x38) and neither 0x60 nor 0x61; serve-on and join-on
- *            list that same set in the same order followed by 0x60, 0x61.
+ *            0x70-0x73, 0x38) and none of 0x60 / 0x61 / 0x62; serve-on and
+ *            join-on list that same set in the same order followed by 0x60,
+ *            0x61 and the AD-5 range channel 0x62.
  *            nodus_witness_p2p_ss_channels is pure and agrees.
  *   BIND     the off host refuses a bind (CMT_REJECT: not registered); a
  *            registered host is not bound until a bind is made. (A bind with
@@ -166,24 +167,27 @@ static void t_hosts(void) {
     /* anything after today's set is the host's own trailer (PEX 0x00 when
      * on): it must stay LAST, after the state sync channels */
     for (int i = 0; i < no; i++)
-        CHECK(lo[i] != 0x60 && lo[i] != 0x61, "off host lists 0x%02x", lo[i]);
-    CHECK(ns == no + 2 && no >= nt && memcmp(ls, today, sizeof(today)) == 0 &&
-          ls[nt] == 0x60 && ls[nt + 1] == 0x61 &&
-          memcmp(ls + nt + 2, lo + nt, (size_t)(no - nt)) == 0,
-          "serve on: today's list, 0x60, 0x61, then the host's trailer (%d)", ns);
-    CHECK(nj == no + 2 && no >= nt && memcmp(lj, today, sizeof(today)) == 0 &&
-          lj[nt] == 0x60 && lj[nt + 1] == 0x61 &&
-          memcmp(lj + nt + 2, lo + nt, (size_t)(no - nt)) == 0,
-          "join on: today's list, 0x60, 0x61, then the host's trailer (%d)", nj);
+        CHECK(lo[i] != 0x60 && lo[i] != 0x61 && lo[i] != 0x62,
+              "off host lists 0x%02x", lo[i]);
+    CHECK(ns == no + 3 && no >= nt && memcmp(ls, today, sizeof(today)) == 0 &&
+          ls[nt] == 0x60 && ls[nt + 1] == 0x61 && ls[nt + 2] == 0x62 &&
+          memcmp(ls + nt + 3, lo + nt, (size_t)(no - nt)) == 0,
+          "serve on: today's list, 0x60, 0x61, 0x62, then the host's trailer (%d)",
+          ns);
+    CHECK(nj == no + 3 && no >= nt && memcmp(lj, today, sizeof(today)) == 0 &&
+          lj[nt] == 0x60 && lj[nt + 1] == 0x61 && lj[nt + 2] == 0x62 &&
+          memcmp(lj + nt + 3, lo + nt, (size_t)(no - nt)) == 0,
+          "join on: today's list, 0x60, 0x61, 0x62, then the host's trailer (%d)",
+          nj);
     CHECK(!nodus_witness_p2p_ss_enabled(po) && nodus_witness_p2p_ss_enabled(ps) &&
           nodus_witness_p2p_ss_enabled(pj), "registered only with a setting");
 
-    uint8_t ids[2];
+    uint8_t ids[3];
     CHECK(nodus_witness_p2p_ss_channels(false, false, ids) == 0 &&
-          nodus_witness_p2p_ss_channels(true, false, ids) == 2 &&
-          ids[0] == 0x60 && ids[1] == 0x61 &&
-          nodus_witness_p2p_ss_channels(false, true, ids) == 2 &&
-          nodus_witness_p2p_ss_channels(true, true, ids) == 2,
+          nodus_witness_p2p_ss_channels(true, false, ids) == 3 &&
+          ids[0] == 0x60 && ids[1] == 0x61 && ids[2] == 0x62 &&
+          nodus_witness_p2p_ss_channels(false, true, ids) == 3 &&
+          nodus_witness_p2p_ss_channels(true, true, ids) == 3,
           "the pure channel function");
 
     /* bind: refused without registration; once with it */
