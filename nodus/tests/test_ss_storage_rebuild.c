@@ -598,6 +598,29 @@ static int compare_at(uint64_t S, int final_controls) {
     for (size_t i = 0; i < dr.n_sec; i++) printf(" [%s]", dr.sec_name[i]);
     printf("\n");
 
+    /* U-12 (plan §3.3 PO-1): below the window (X < S - 2E) a restored node
+     * holds no frozen set; holders_at on the generation-6 branch must answer
+     * "unknown set" (-1), not "no holders" (0 rows, rc 0) - only asserted
+     * where param 24 is in effect at X (the generation-6 branch) */
+    {
+        const uint64_t X = S - 3 * E_LEN;
+        uint8_t root[64], hf[RMAX][64];
+        size_t nh = 99;
+        seg_root(1, root);
+        if (nodus_witness_storage_gen6_at(t.w, X) == 1) {
+            CHECK(nodus_witness_storage_holders_at(t.w, 1, root, X, hf, &nh)
+                  == -1, "U-12: holders_at below the retained window is "
+                  "'unknown set', not an empty holder list");
+        } else {
+            printf("S=%llu: U-12 not applicable (param 24 not in effect at "
+                   "S - 3E)\n", (unsigned long long)S);
+        }
+        /* inside the window the answer is unchanged: equal to the replay
+         * chain (the dump compares it, section holders_at) */
+        CHECK(nodus_witness_storage_holders_at(t.w, 1, root, S, hf, &nh) == 0,
+              "holders_at(S) still answers on the restored node");
+    }
+
     /* the filled target is not a restore target again; nothing changes */
     CHECK(nodus_witness_ss_storage_rebuild(t.w, S) == -1,
           "a second rebuild into a filled target is refused");
