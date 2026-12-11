@@ -3275,6 +3275,24 @@ register_witness_test(test_v2_treasury)
 # graduation-malformed validator, L2-F6 rules P.1/P.2/P.3).
 register_witness_test(test_v2_gen)
 
+# Mainnet genesis (plan docs/plans/approved/2026-12-11-mainnet-genesis.md,
+# WP-2 / WP-4): a chain BORN at generation 8 from a version-7 document —
+# determinism twins (producer + joiner, every table), the committed rows,
+# registry, snapshots, tries and gates, the engine across three epoch
+# boundaries, the version-7 row power against the engine's, the refusals.
+# EVM-only: the keyed tries and generation 8 exist only in the EVM build.
+# -Wl,--wrap=nodus_witness_v2_chain_id lets the test COUNT the chain-id
+# reads of the derivation (plan C-9); the wrap sees cross-translation-unit
+# calls only (the test's header comment states the limit). Exit 77 = this
+# build's constants have no D7 / D8 literal: reported as skipped, never as
+# passed.
+if(NODUS_EVM_ENABLED)
+    register_witness_test(test_genesis_born)
+    target_link_options(test_genesis_born PRIVATE
+                        -Wl,--wrap=nodus_witness_v2_chain_id)
+    set_tests_properties(test_genesis_born PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 # O16A — the genesis config TEXT form and the three wiring corrections
 # that ride with it: D-I5 (the parser is a pure function of the file's
 # bytes), D7/G7 (the payout fingerprint must derive from the payout

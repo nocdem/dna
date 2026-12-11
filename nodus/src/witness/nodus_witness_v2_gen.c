@@ -4039,6 +4039,13 @@ int nodus_witness_v2_gen_seed_from_doc(nodus_witness_t *w2,
          * derivation climbs through S20 and S21 on its own), so the
          * keyed-trie tables, the slash / evidence / governance tables and
          * the three capture gates exist before a row is written. */
+        /* The S21 rung creates a dirty-capture trigger ON
+         * chain_config_history (leg 13) and the table is created by
+         * nodus_chain_config_db_migrate, so a late-born derivation makes
+         * the table FIRST (idempotent: CREATE ... IF NOT EXISTS; versions
+         * 5 and 6 stop at S20, which has no trigger on it, and keep
+         * their order). */
+        if (v7 && nodus_chain_config_db_migrate(w2) != 0) break;
         if (v7 ? nodus_witness_db_migrate_v2s22(w2) != 0
                : nodus_witness_db_migrate_v2s20(w2) != 0) break;
         if (nodus_chain_config_db_migrate(w2) != 0) break;
