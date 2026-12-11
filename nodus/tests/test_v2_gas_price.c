@@ -486,9 +486,16 @@ static int t_scalar_rule_matrix(void)
                   (uint8_t)DNAC_CFG_STORAGE_COPIES),
           "id 23 is followed by HF-9's generation-6 vote id 24 and the "
           "storage copies id 25");
-    CHECK(DNAC_CFG_PARAM_MAX_ID == DNAC_CFG_RULESET_GEN_SLASH &&
-          DNAC_CFG_RULESET_GEN_SLASH == DNAC_CFG_STORAGE_COPIES + 1,
-          "26 (HF-10's generation-7 vote) is the last id");
+    CHECK(DNAC_CFG_RULESET_GEN_SLASH == DNAC_CFG_STORAGE_COPIES + 1 &&
+              DNAC_CFG_RULESET_GEN_SLASH == 26 &&
+              dnac_cfg_param_read_by_consensus(
+                  (uint8_t)DNAC_CFG_RULESET_GEN_SLASH),
+          "id 25 is followed by HF-10's generation-7 vote id 26");
+    CHECK(DNAC_CFG_RULESET_GEN_GOV == DNAC_CFG_RULESET_GEN_SLASH + 1 &&
+              DNAC_CFG_PARAM_MAX_ID == DNAC_CFG_RULESET_GEN_GOV &&
+              dnac_cfg_param_read_by_consensus(
+                  (uint8_t)DNAC_CFG_RULESET_GEN_GOV),
+          "27 (HF-11's generation-8 vote) is the last id");
     return 0;
 }
 
