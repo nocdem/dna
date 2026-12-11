@@ -84,6 +84,36 @@ int nodus_witness_v2_join_active(nodus_witness_t *w);
  */
 void nodus_witness_v2_join_tick(nodus_witness_t *w);
 
+/* ── state sync (plan docs/plans/approved/2026-12-10-statesync.md §5.4.5) ──
+ * The adoption in two halves. `derive` re-derives the genesis from the
+ * complete bundle against the local pin and KEEPS the verified
+ * database in a scratch directory (`w->v2_join.ss_derived`); today's
+ * adoption and the fallback of a failed state sync attempt install that
+ * database unchanged, a verified state sync installs the restored
+ * database instead. Used only by nodus_witness_ss_wire.c. */
+typedef struct nodus_v2_join_derived {
+    char    scratch_dir[512];   /* <data>/.v2join.tmp, holds the database    */
+    char    genesis_path[512];  /* the verified genesis-only database        */
+    char    real_path[512];     /* where the adopted database goes           */
+    uint8_t chain32[32];        /* the chain id the derivation produced      */
+    bool    valid;              /* the scratch directory still holds it      */
+} nodus_v2_join_derived_t;
+
+/** Derive and verify; 0 = `*out` points at the derivation held in
+ *  `w->v2_join.ss_derived`; -1 = the bundle did not re-derive to the pin
+ *  (nothing kept). Requires the complete bundle (the join is active). */
+int nodus_witness_v2_join_derive(nodus_witness_t *w,
+                                 nodus_v2_join_derived_t **out);
+
+/** Drop the held derivation and its scratch directory (an attempt that ends
+ *  with no adoption and no fallback). */
+void nodus_witness_v2_join_derived_release(nodus_witness_t *w);
+
+/** Install the restored database at `restore_path`; see the .c comment.
+ *  0 installed, -1 not installed (fall back), -2 local fault (halted). */
+int nodus_witness_v2_join_install_restored(nodus_witness_t *w,
+                                           const char *restore_path);
+
 /** Whether `peer_id` is excluded as a genesis-bundle source for the rest
  *  of this join attempt (its total changed, it refused or left
  *  unanswered a chunk, or its bundle failed at adopt). */

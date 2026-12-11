@@ -985,6 +985,13 @@ typedef struct nodus_witness {
         bool     ss_active;
         bool     ss_tried;
         uint64_t ss_start_ms;
+        /* The verified genesis-only database derived BEFORE the attempt
+         * and kept until the attempt ends (nodus_witness_v2_join.h); NULL
+         * without state sync. Heap, freed by the join code. */
+        struct nodus_v2_join_derived *ss_derived;
+        /* The attempt's run object (nodus_witness_ss_jrun.h); NULL when no
+         * attempt is running. */
+        struct nss_jrun *ss_run;
     } v2_join;
     /** State sync: the ABCI application bound to the p2p statesync reactor
      *  (serving and/or joining); NULL = none (the default). Owned by the

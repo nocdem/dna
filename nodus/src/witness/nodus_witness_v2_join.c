@@ -27,6 +27,7 @@
 #include "witness/nodus_witness_db.h"
 #include "witness/nodus_witness_p2p.h"   /* the 0x70 channel (P2P-PORT F5) */
 #include "witness/nodus_witness_ss_wire.h" /* state sync attempt (off by default) */
+#include "witness/nodus_witness_ss_unit.h" /* nodus_ss_unit_adopt (restored db) */
 #include "witness/nodus_witness_host.h" /* the pin (host config)          */
 #include "nodus/nodus_chain_config.h"
 
@@ -196,12 +197,22 @@ static bool join_pick_source(nodus_witness_t *w, int n_peers) {
                                  * serve it: nobody's fault but ours, and
                                  * pulling another bundle cannot help */
 
-/* Adopt the fully-received bundle: re-derive the genesis in a scratch DB
- * against the local pin and, on a match, rename it into the real data
- * path and open the main witness on it. Returns JOIN_ADOPTED,
- * JOIN_REJECTED (the joiner stays active and retries) or JOIN_LOCAL_FAULT
- * (adopted, but opening it failed — terminal, see the caller). */
-static int join_adopt(nodus_witness_t *w) {
+/* Adopt the fully-received bundle in TWO halves (state sync, plan
+ * docs/plans/approved/2026-12-10-statesync.md §5.4.5, §5.4 item 5):
+ *   derive  - re-derive the genesis in a scratch DB against the local pin;
+ *             on a match the verified database is KEPT in the scratch
+ *             directory and its paths are handed out (the state sync
+ *             attempt needs it: genesis document, bundle, chain id);
+ *   install - rename a database into the real data path (the genesis-only
+ *             one just derived, or a restored one) and open the main
+ *             witness on it.
+ * Today's adoption is derive followed by install of the genesis-only
+ * database, the same statements in the same order as before the split. */
+
+/* The first half. Returns JOIN_ADOPTED (derived and verified, `d` filled,
+ * the scratch directory kept) or JOIN_REJECTED (the scratch directory is
+ * cleared). */
+static int join_derive(nodus_witness_t *w, nodus_v2_join_derived_t *d) {
     const uint8_t *bytes = w->v2_join.acc;
     size_t len = w->v2_join.acc_len;
 
@@ -293,24 +304,49 @@ static int join_adopt(nodus_witness_t *w) {
         sqlite3_close(w2->db);
         w2->db = NULL;
 
-        char real_path[512];
         {
             char hex[33];
             for (int i = 0; i < 16; i++)
                 snprintf(hex + i * 2, 3, "%02x", chain32[i]);
-            snprintf(real_path, sizeof(real_path), "%s/witness_%s.db",
+            snprintf(d->real_path, sizeof(d->real_path), "%s/witness_%s.db",
                      w->data_path, hex);
         }
-        if (rename(prov_path, real_path) != 0) break;
+        snprintf(d->scratch_dir, sizeof(d->scratch_dir), "%s", w2->data_path);
+        snprintf(d->genesis_path, sizeof(d->genesis_path), "%s", prov_path);
+        memcpy(d->chain32, chain32, 32);
         adopted = 0;
     } while (0);
 
     if (w2->db) { sqlite3_close(w2->db); w2->db = NULL; }
-    join_scratch_clear(w2->data_path);
+    /* derived and verified: the scratch directory (holding the verified
+     * database) stays until install or an explicit clear */
+    if (adopted != 0) join_scratch_clear(w2->data_path);
     w2->host = NULL;
     free(w2);
 
     if (adopted != 0) return JOIN_REJECTED;
+    d->valid = true;
+    return JOIN_ADOPTED;
+}
+
+/* The second half: rename `restore_path` (a restored database; NULL = the
+ * genesis-only database of `d`) into the real data path and open the main
+ * witness on it. The scratch directory of `d` is cleared. Returns
+ * JOIN_ADOPTED, JOIN_REJECTED (nothing was installed; the joiner stays
+ * active) or JOIN_LOCAL_FAULT (installed, but opening it failed -
+ * terminal, see the caller). */
+static int join_install(nodus_witness_t *w, nodus_v2_join_derived_t *d,
+                        const char *restore_path) {
+    int renamed;
+
+    if (!d->valid) return JOIN_REJECTED;
+    if (restore_path != NULL)
+        renamed = nodus_ss_unit_adopt(restore_path, d->real_path) == 0;
+    else
+        renamed = rename(d->genesis_path, d->real_path) == 0;
+    join_scratch_clear(d->scratch_dir);
+    d->valid = false;
+    if (!renamed) return JOIN_REJECTED;
 
     /* Open the main witness on the adopted successor — the SAME path a
      * restart takes (scan → open → post-open gate arms ingress). */
@@ -372,6 +408,50 @@ static int join_adopt(nodus_witness_t *w) {
     return JOIN_ADOPTED;
 }
 
+/* Today's adoption: derive, then install the genesis-only database. After
+ * a state sync attempt that ended without a restore the database derived
+ * BEFORE the attempt is still held (`ss_derived`): the fallback is then
+ * the unchanged second half, with no second derivation. */
+static int join_adopt(nodus_witness_t *w) {
+    nodus_v2_join_derived_t local;
+    nodus_v2_join_derived_t *d = w->v2_join.ss_derived;
+
+    if (d == NULL || !d->valid) {
+        memset(&local, 0, sizeof(local));
+        if (join_derive(w, &local) != JOIN_ADOPTED) return JOIN_REJECTED;
+        d = &local;
+    }
+    int r = join_install(w, d, NULL);
+    if (w->v2_join.ss_derived != NULL) {
+        free(w->v2_join.ss_derived);
+        w->v2_join.ss_derived = NULL;
+    }
+    return r;
+}
+
+int nodus_witness_v2_join_derive(nodus_witness_t *w,
+                                 nodus_v2_join_derived_t **out) {
+    nodus_v2_join_derived_t *d;
+
+    if (!w || !out || !w->v2_join.active || w->v2_join.acc == NULL ||
+        w->v2_join.ss_derived != NULL) return -1;
+    d = calloc(1, sizeof(*d));
+    if (!d) return -1;
+    if (join_derive(w, d) != JOIN_ADOPTED) { free(d); return -1; }
+    w->v2_join.ss_derived = d;
+    *out = d;
+    return 0;
+}
+
+void nodus_witness_v2_join_derived_release(nodus_witness_t *w) {
+    nodus_v2_join_derived_t *d;
+
+    if (!w || !(d = w->v2_join.ss_derived)) return;
+    if (d->valid) join_scratch_clear(d->scratch_dir);
+    free(d);
+    w->v2_join.ss_derived = NULL;
+}
+
 /* A local fault AFTER the adoption (JOIN_LOCAL_FAULT): the chain database
  * that matched the pin is on disk and a re-pull cannot repair what is wrong
  * here, so this is terminal for the process, not the source's fault. The
@@ -389,6 +469,29 @@ static void join_halt_local_fault(nodus_witness_t *w) {
     QGP_LOG_ERROR(LOG_TAG, "%s", "the adopted chain is on disk but this "
                   "process could not open or serve it — joining stopped, "
                   "this witness is halted; restart the node");
+}
+
+/* State sync: install the database restored by a verified state sync (the
+ * restore database at `restore_path`, completed by the durable unit) in
+ * place of the genesis-only one, on the derivation held in `ss_derived`.
+ * Returns 0 installed (the joiner is finished), -1 not installed (nothing
+ * changed on disk but the cleared scratch: the caller falls back, which
+ * derives again), -2 a local fault after the rename (the witness is halted,
+ * as for today's adoption). The derivation is released in every case. */
+int nodus_witness_v2_join_install_restored(nodus_witness_t *w,
+                                           const char *restore_path) {
+    nodus_v2_join_derived_t *d;
+    int r;
+
+    if (!w || !restore_path || !(d = w->v2_join.ss_derived)) return -1;
+    r = join_install(w, d, restore_path);
+    free(d);
+    w->v2_join.ss_derived = NULL;
+    if (r == JOIN_LOCAL_FAULT) {
+        join_halt_local_fault(w);
+        return -2;
+    }
+    return r == JOIN_ADOPTED ? 0 : -1;
 }
 
 /* Adopt the complete bundle and react to the result: today's step, shared by
