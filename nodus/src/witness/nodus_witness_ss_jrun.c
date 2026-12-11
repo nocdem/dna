@@ -69,6 +69,9 @@ void nss_jrun_params_default(nss_jrun_params_t *p)
     p->backwards_cap = 25u * (uint64_t)DNAC_EPOCH_LENGTH;
     p->peer_wait_polls = 600;                                      /* 60 s */
     p->discovery_budget_ms = 300000;                               /* 5 min */
+    p->max_walk_requests = 200000;
+    p->walk_budget_ms = 1800000;                                   /* 30 min */
+    p->detect_fetch_timeout_ms = 4000;
     p->now = wall_now;
 }
 
@@ -375,7 +378,7 @@ static int build_r1(nss_jrun_t *r)
     nss_r1_host_t host;
     nss_r1_result_t res;
     size_t i, alen = 0, clen = 0;
-    int64_t newest = 0, rec_hi;
+    int64_t newest = 0;
     const uint8_t *ah = nss_gdoc_app_hash(r->gd, &alen);
     const uint8_t *cid = nss_gdoc_chain_id(r->gd, &clen);
     int rc;
@@ -401,10 +404,11 @@ static int build_r1(nss_jrun_t *r)
     cfg.now = r->prm.now(r->prm.now_ctx);
     cfg.max_clock_drift = CMT_LIGHT_CLIENT_DEFAULT_MAX_CLOCK_DRIFT;
     /* the walk costs about one request per epoch; the detector and its
-     * examine walks spend from the same budget (plan 4.4 item 4) */
-    rec_hi = newest > 0 ? newest : (int64_t)r->prm.epoch_length * 16;
-    cfg.max_requests = 8u * ((uint64_t)rec_hi / r->prm.epoch_length + 16u) +
-                       2048u;
+     * examine walks spend from the same budget (plan 4.4 item 4). The budget
+     * is a fixed ceiling, NOT a function of the height a peer advertises: a
+     * free identity advertising a huge height must not size what the node
+     * spends (PROPOSAL, not a plan figure) */
+    cfg.max_requests = r->prm.max_walk_requests;
     cfg.max_reask = r->prm.max_reask;
     cfg.max_examine_attempts = r->prm.max_examine_attempts;
     cfg.min_match = 1;
@@ -422,18 +426,52 @@ static int build_r1(nss_jrun_t *r)
     if (!r->r1) return CMT_FAULT;
     nss_root_r1_source(r->r1, &r->src);
 
-    QGP_LOG_INFO(LOG_TAG, "the automatic root: anchoring at the genesis and "
-                 "walking to height %lld over %zu peers",
-                 (long long)newest, r->fetch->n_peers);
-    rc = nss_root_r1_walk(r->r1, newest, &res);
-    if (rc == CMT_OK) return CMT_OK;
-    if (rc == CMT_FAULT) return CMT_FAULT;
-    QGP_LOG_WARN(LOG_TAG, "the root walk ended without a root (code %d, "
-                 "reason %d, height %lld, %llu requests)", res.code,
-                 res.reason, (long long)res.height,
-                 (unsigned long long)res.requests);
-    if (res.code == NSS_R1_ATTACK || res.code == NSS_R1_UNRESOLVED)
-        set_terminal(r, &res, false);
+    /* The targets: the distinct advertised heights, highest first (at most
+     * four). A peer that advertises a height it cannot serve (a lie, or a
+     * node that is behind its own claim) makes the walk to it fail; the
+     * walk keeps what it verified, so the next, lower target continues from
+     * there. With no advertisement the walk is the anchor alone and the
+     * snapshot's own S+2 decides how far it goes. */
+    {
+        int64_t tg[4] = { 0, 0, 0, 0 };
+        size_t nt = 0, k;
+
+        for (i = 0; i < r->fetch->n_peers; i++) {
+            int64_t h = r->fetch->peer_hi[i];
+            bool seen = false;
+
+            if (h < 1) continue;
+            for (k = 0; k < nt; k++) if (tg[k] == h) seen = true;
+            if (seen) continue;
+            if (nt < 4) { tg[nt++] = h; }
+            else if (h > tg[3]) { tg[3] = h; }          /* keep the highest 4 */
+            for (k = nt; k-- > 1;)                      /* descending order  */
+                if (tg[k] > tg[k - 1]) {
+                    int64_t t = tg[k]; tg[k] = tg[k - 1]; tg[k - 1] = t;
+                }
+        }
+        QGP_LOG_INFO(LOG_TAG, "the automatic root: anchoring at the genesis "
+                     "and walking to the newest advertised height (%zu "
+                     "candidate heights, %zu peers)", nt, r->fetch->n_peers);
+        if (nt == 0) tg[nt++] = 0;
+        for (k = 0; k < nt; k++) {
+            rc = nss_root_r1_walk(r->r1, tg[k], &res);
+            if (rc == CMT_OK) return CMT_OK;
+            if (rc == CMT_FAULT) return CMT_FAULT;
+            QGP_LOG_WARN(LOG_TAG, "the root walk to height %lld ended without "
+                         "a root (code %d, reason %d, height %lld, %llu "
+                         "requests)", (long long)tg[k], res.code, res.reason,
+                         (long long)res.height,
+                         (unsigned long long)res.requests);
+            if (res.code == NSS_R1_ATTACK || res.code == NSS_R1_UNRESOLVED) {
+                set_terminal(r, &res, false);
+                return CMT_REJECT;
+            }
+            if (res.code == NSS_R1_FAILED &&
+                res.reason == NSS_R1_WHY_BAD_ANCHOR)
+                return CMT_REJECT;                /* no target can help    */
+        }
+    }
     return CMT_REJECT;
 }
 
@@ -482,6 +520,18 @@ static bool phase_a(nss_jrun_t *r)
         if (r->lc) { nss_root_lc_free(r->lc); r->lc = NULL; }
         rc = build_r1(r);
         r->root_kind = NODUS_SS_ROOT_R1;
+        if (rc == CMT_OK && r->prm.fetch_timeout_ns <= 0 &&
+            r->prm.detect_fetch_timeout_ms > 0) {
+            /* from here the fetches are the detector's compares, which run
+             * inside the syncer's 30 s provider row: a short deadline and
+             * one BUSY retry per request (worst case about 8.5 s for each
+             * silent witness; with four silent witnesses the row's 30 s
+             * can be exceeded and that snapshot is rejected - the result
+             * stays latched for its S) */
+            r->fetch->timeout_ns =
+                (int64_t)r->prm.detect_fetch_timeout_ms * 1000000LL;
+            r->fetch->busy_retries = 1;
+        }
     }
     if (rc != CMT_OK) return false;
 

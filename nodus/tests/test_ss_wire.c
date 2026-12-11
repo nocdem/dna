@@ -25,6 +25,17 @@
  *            running -> wait; failed / no outcome / refused hand-off ->
  *            fallback; verified restore with a successful hand-off ->
  *            restored.
+ *   PEER CH  two connected hosts (A serve on, B off; B dials A): each reads
+ *            the OTHER's NodeInfo through nodus_witness_p2p_peer_has_channel -
+ *            B sees 0x60 / 0x61 / 0x62 on A, A sees none of them on B, both
+ *            see 0x70; an unknown peer / no host / no id answers false. The
+ *            poll loop is bounded by a count of rounds.
+ *   LOCK     nodus_ss_wire_try_begin with the attack lock file in the data
+ *            directory (plan 4.4 item 3): returns 2, the joiner is halted
+ *            and the bundle dropped, nothing derived / started / adopted, the
+ *            lock stays; a second call does nothing; with the setting OFF the
+ *            call touches nothing (0, no attempt recorded).
+ *   DECISION also the NSS_JOIN_REFUSE rows (locked).
  * ── FLAGS vs ENVIRONMENT ───────────────────────────────────────────────
  *  None (loopback sockets on ephemeral ports). ── LEAVES BEHIND ── /tmp/
  *  test_ss_wire_* removed on exit.
@@ -219,11 +230,152 @@ static void t_hosts(void) {
     free(wo); free(ws); free(wj); free(id);
 }
 
+/* nodus_witness_p2p_peer_has_channel over a live connection (plan 4.4 item 1:
+ * a witness is a peer that ANSWERS the range request). A has state_sync_serve
+ * on, B has both settings off; B dials A. Each side reads the OTHER's
+ * NodeInfo: B sees 0x62 on A (and 0x70, today's channel), A does not see 0x62
+ * on B (but sees 0x70); an unknown peer and a missing host answer false.
+ * The poll loop is bounded by a COUNT of rounds, not by time. */
+static void t_peer_channel(void) {
+    nodus_identity_t *ia = calloc(1, sizeof(*ia)), *ib = calloc(1, sizeof(*ib));
+    nodus_witness_t *wa = calloc(1, sizeof(*wa)), *wb = calloc(1, sizeof(*wb));
+    nodus_witness_p2p_t *pa = NULL, *pb = NULL;
+    static nodus_p2p_config_t cfgb;
+    nodus_witness_p2p_params_t prm;
+    uint8_t chain[32];
+    char dirb[200], dial[CMT_P2P_NETADDR_STR_MAX];
+    char ida[CMT_P2P_ID_CAP], idb[CMT_P2P_ID_CAP];
+    int i;
+
+    CHECK(ia && ib && wa && wb, "alloc");
+    if (!ia || !ib || !wa || !wb) return;
+    CHECK(ident_make(ia, 4) == 0 && ident_make(ib, 5) == 0, "identities");
+    wa->config.state_sync_serve = true;
+    pa = host(wa, ia, "pcA");
+    CHECK(pa != NULL, "host A (serve on)");
+    if (!pa) goto out;
+    snprintf(ida, sizeof(ida), "%s", nodus_witness_p2p_id(pa));
+    snprintf(dial, sizeof(dial), "%s@127.0.0.1:%u", ida,
+             (unsigned)nodus_witness_p2p_listen_port(pa));
+
+    memset(chain, 0x5C, sizeof(chain));
+    snprintf(dirb, sizeof(dirb), "%s/pcB", g_root);
+    (void)mkdir(dirb, 0700);
+    nodus_p2p_config_default(&cfgb);
+    cfgb.pex = false;
+    cfgb.addr_book_strict = false;
+    cfgb.allow_duplicate_ip = true;
+    CHECK(nodus_p2p_config_add_persistent(&cfgb, dial) == 0, "B dials A");
+    memset(&prm, 0, sizeof(prm));
+    prm.identity = ib;
+    prm.chain_id = chain;
+    prm.cfg = &cfgb;
+    prm.listen_ip = "127.0.0.1";
+    prm.listen_port = 0;
+    prm.external_ip = "";
+    prm.data_path = dirb;
+    prm.seq_dir = dirb;
+    prm.open_listener = true;
+    pb = nodus_witness_p2p_new(wb, &prm);
+    CHECK(pb != NULL, "host B (both settings off)");
+    if (!pb) goto out;
+    snprintf(idb, sizeof(idb), "%s", nodus_witness_p2p_id(pb));
+
+    for (i = 0; i < 400; i++) {
+        nodus_witness_p2p_poll(pa, 10);
+        nodus_witness_p2p_poll(pb, 10);
+        if (nodus_witness_p2p_has_peer(pb, ida) &&
+            nodus_witness_p2p_has_peer(pa, idb))
+            break;
+    }
+    CHECK(nodus_witness_p2p_has_peer(pb, ida) &&
+          nodus_witness_p2p_has_peer(pa, idb), "B and A are connected");
+    CHECK(nodus_witness_p2p_peer_has_channel(pb, ida, 0x62) &&
+          nodus_witness_p2p_peer_has_channel(pb, ida, 0x60),
+          "B sees the state sync channels on A");
+    CHECK(nodus_witness_p2p_peer_has_channel(pb, ida, 0x70),
+          "and today's channels");
+    CHECK(!nodus_witness_p2p_peer_has_channel(pa, idb, 0x62) &&
+          !nodus_witness_p2p_peer_has_channel(pa, idb, 0x60),
+          "A does NOT see 0x62 on B: B cannot answer a range request");
+    CHECK(nodus_witness_p2p_peer_has_channel(pa, idb, 0x70),
+          "A sees today's channels on B");
+    CHECK(!nodus_witness_p2p_peer_has_channel(pa, "no-such-peer", 0x70) &&
+          !nodus_witness_p2p_peer_has_channel(NULL, ida, 0x70) &&
+          !nodus_witness_p2p_peer_has_channel(pa, NULL, 0x70),
+          "an unknown peer, no host, no id: false");
+out:
+    nodus_witness_p2p_free(pa);
+    nodus_witness_p2p_free(pb);
+    free(wa); free(wb); free(ia); free(ib);
+}
+
+/* The attack lock through try_begin (plan 4.4 item 3, K25-10): a join-on node
+ * with a complete bundle and the lock file in its data directory is REFUSED
+ * (2): the joiner is halted, the bundle dropped, nothing derived, nothing
+ * adopted, nothing started; a node with the setting OFF is not touched at all
+ * (0, no attempt recorded). The lock is read from the data directory only:
+ * no chain, no peer, no derivation is needed. */
+static void t_lock(void) {
+    nodus_identity_t *id = calloc(1, sizeof(*id));
+    nodus_witness_t *wj = calloc(1, sizeof(*wj));
+    nodus_witness_t *wf = calloc(1, sizeof(*wf));
+    char dir[200], lock[260];
+    FILE *f;
+
+    CHECK(id && wj && wf, "alloc");
+    if (!id || !wj || !wf) return;
+    CHECK(ident_make(id, 3) == 0, "identity");
+    snprintf(dir, sizeof(dir), "%s/lockdir", g_root);
+    CHECK(mkdir(dir, 0700) == 0, "data directory");
+    snprintf(lock, sizeof(lock), "%s/%s", dir, NSS_WIRE_LOCK_FILE);
+    f = fopen(lock, "w");
+    CHECK(f != NULL, "the lock file");
+    if (f) { fputs("state sync attack lock\n", f); fclose(f); }
+
+    wj->config.state_sync_join = true;
+    snprintf(wj->data_path, sizeof(wj->data_path), "%s", dir);
+    wj->p2p = host(wj, id, "lockhost");
+    CHECK(wj->p2p != NULL && nodus_ss_wire_bind(wj) == 0 &&
+          wj->ss_app != NULL && nodus_witness_p2p_ss_bound(wj->p2p),
+          "a join-on host with the reactor bound");
+    if (wj->p2p == NULL) goto out;
+    wj->v2_join.active = 1;
+    wj->v2_join.acc = malloc(8);
+    wj->v2_join.acc_len = wj->v2_join.acc_total = 8;
+    if (wj->v2_join.acc) memset(wj->v2_join.acc, 0x5a, 8);
+    CHECK(nodus_ss_wire_try_begin(wj) == 2, "locked: the join is refused");
+    CHECK(!wj->v2_join.active && wj->v2_join.acc == NULL &&
+          wj->v2_join.acc_len == 0, "the joiner is halted and the bundle "
+          "dropped");
+    CHECK(wj->v2_join.ss_tried && !wj->v2_join.ss_active &&
+          wj->v2_join.ss_derived == NULL && wj->v2_join.ss_run == NULL &&
+          wj->ss_bf_client == NULL, "nothing derived, nothing started");
+    CHECK(access(lock, F_OK) == 0, "the lock stays until the operator wipes it");
+    CHECK(nodus_ss_wire_try_begin(wj) == 0, "a second call does nothing");
+
+    /* the setting OFF: the lock file is not even read */
+    wf->config.state_sync_join = false;
+    snprintf(wf->data_path, sizeof(wf->data_path), "%s", dir);
+    wf->v2_join.active = 1;
+    CHECK(nodus_ss_wire_try_begin(wf) == 0 && wf->v2_join.active &&
+          !wf->v2_join.ss_tried, "setting off: today's path, untouched");
+out:
+    /* the production order: the host first, then the application */
+    nodus_witness_p2p_free(wj->p2p);
+    wj->p2p = NULL;
+    nodus_ss_wire_free(wj);
+    free(wj->v2_join.acc);
+    free(wj); free(wf); free(id);
+}
+
 int main(void) {
     snprintf(g_root, sizeof(g_root), "/tmp/test_ss_wire_XXXXXX");
     if (!mkdtemp(g_root)) return 1;
     t_decide();
     t_hosts();
+    t_peer_channel();
+    t_lock();
     char cmd[200];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_root);
     if (system(cmd) != 0) { /* leftover reported by ls */ }

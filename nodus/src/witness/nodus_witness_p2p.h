@@ -366,6 +366,11 @@ bool nodus_witness_p2p_peer_id_at(const nodus_witness_p2p_t *p, int i,
                                   char out[CMT_P2P_ID_CAP]);
 /** Whether `peer_id` is in the switch's peer set now (a connected peer). */
 bool nodus_witness_p2p_has_peer(const nodus_witness_p2p_t *p, const char *peer_id);
+/** Whether the connected peer `peer_id` advertises channel `ch` in its
+ *  NodeInfo (cmt_p2p_peer.c peer_has_channel: a send on a channel the peer
+ *  does not list is refused). False for an unknown peer. */
+bool nodus_witness_p2p_peer_has_channel(const nodus_witness_p2p_t *p,
+                                        const char *peer_id, uint8_t ch);
 /** The consensus / mempool index (0 .. CMT_CONR_MAX_PEERS−1) the connected
  *  peer `peer_id` holds, or -1 (not connected, or connected without an
  *  index — THE CONSENSUS SEAM's full table). Read-only (tests). */

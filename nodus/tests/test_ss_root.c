@@ -241,6 +241,47 @@ out:
     return ret;
 }
 
+/* CHARACTERISATION of the CURRENT detector (not a requirement): a witness
+ * that matches and a connected peer that never answers a compare request.
+ * The detector counts the silent peer as UNRESOLVED, and one unresolved
+ * witness keeps the result from being OK even though another matched, so the
+ * join STOPS (no adoption, no lock). Plan 4.4 item 1 says a witness is a peer
+ * "that answers the AD-5 request"; the host therefore publishes only peers
+ * that LIST channel 0x62 (nodus_witness_p2p_peer_has_channel, test_ss_wire),
+ * but a peer that lists 0x62 and stays silent or BUSY (a join-only node, an
+ * overloaded one) still lands here. This test pins what the code does today so
+ * that the open point reported to the orchestrator cannot change unseen. */
+static int t_r1_silent_peer_is_unresolved(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    nss_root_r1_t *x = NULL;
+    int ret = 1;
+
+    memset(&g, 0, sizeof(g));
+    g.m.n = 3;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    peer_init(&g.m.p[2], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_pruned(&g.m.p[1], 26);
+    hold_all(&g.m.p[2]);
+    g.m.p[2].silent_after = 0;          /* never answers */
+    x = root_start(&g, &cfg, 100, 0);
+    if (x == NULL) goto out;
+    T(nss_root_r1_walk(x, NH, &res) == CMT_OK, "walk");
+    T(nss_root_r1_prepare(x, 26, &res) == CMT_REJECT &&
+      res.code == NSS_R1_UNRESOLVED && res.matched == 1u &&
+      res.unresolved == 1u, "a matching witness and a silent peer: "
+      "UNRESOLVED (current behaviour)");
+    ret = 0;
+out:
+    nss_root_r1_free(x);
+    rig_stop(&g);
+    return ret;
+}
+
 /* ══ manual and stored roots ══════════════════════════════════════════ */
 
 typedef struct {
@@ -477,6 +518,7 @@ int main(void)
     if (t_r1_stale_does_not_latch() != 0) goto out;
     if (t_r1_attack_latches() != 0) goto out;
     if (t_r1_unresolved_latches() != 0) goto out;
+    if (t_r1_silent_peer_is_unresolved() != 0) goto out;
     if (t_lc_forward_expired_backwards_cap_stored() != 0) goto out;
     printf("test_ss_root: PASS (%d checks, epoch length %u)\n", g_checks,
            EPOCH);

@@ -271,6 +271,13 @@ static size_t io_peers(void *ctx, char (*ids)[NSS_BFC_PEER_CAP], size_t cap)
         char id[CMT_P2P_ID_CAP];
         if (!nodus_witness_p2p_peer_id_at(w->p2p, i, id)) break;
         if (strlen(id) >= NSS_BFC_PEER_CAP) continue;
+        /* a witness is a peer that ANSWERS the range request (plan 4.4 item
+         * 1): a node that does not list channel 0x62 can never answer one,
+         * and a detector that counted it as a silent witness would end every
+         * join of a network with such a node in UNRESOLVED */
+        if (!nodus_witness_p2p_peer_has_channel(w->p2p, id,
+                                                NODUS_P2P_CH_SSBACKFILL))
+            continue;
         memcpy(ids[n++], id, strlen(id) + 1);
     }
     return n;

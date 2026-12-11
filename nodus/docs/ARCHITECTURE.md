@@ -12961,8 +12961,9 @@ node-local attendance capture below).
 
 **Catalog** (`nodus_witness_ss_catalog.{c,h}`): every table of the ledger database with its class
 (A rooted and shipped, A* shipped and bound by a digest, C rebuilt, D excluded) and, for each
-streamed column, one storage class, nullability and a length bound (EXACT, MAX or PENDING until
-the SS-0 measurements fix it). Tests: `test_ss_catalog` (T-CAT), `test_ss_residual` (T-RES).
+streamed column, one storage class, nullability and a length bound that is the column's WRITER's
+(EXACT or MAX, each at least the SS-0 observed maximum; no column is left PENDING). Tests:
+`test_ss_catalog` (T-CAT), `test_ss_residual` (T-RES).
 
 **Attendance capture** (`nodus_witness_v2_epoch.c`): between the attendance digest and the reset
 the boundary copies the `v2_attendance` rows into the node-local `v2_attendance_prereset`
@@ -12978,8 +12979,9 @@ endian); streamed columns only, rows in primary-key order; then the AD-7 evidenc
 segment). Chunks of 8 MiB hashed with SHA3-512; metadata = chunk count + chunk hashes; snapshot
 hash = SHA3-512(metadata). The streaming decoder allocates its working memory before any wire
 byte, refuses a length from its 4 bytes, and returns a reason code for every refusal
-(`nss_dec_err_t`). A PENDING column is refused unless the host sets `pending_len_cap`
-(production keeps 0 until SS-0). Test: `test_ss_stream` (T-Z1 byte identity, T-ATT, T-NEG decoder).
+(`nss_dec_err_t`). A column that were ever added to the catalog without a bound (PENDING) is
+refused unless the host sets `pending_len_cap`; production keeps 0. Test: `test_ss_stream` (T-Z1
+byte identity, T-ATT, T-NEG decoder).
 
 **Restore** (`nodus_witness_ss_restore.{c,h}`, `nodus_ss_restore_finish`): on the decoded schema-only
 database, in one transaction: derived columns, attendance digest check + reset, evidence bodies,
@@ -13045,7 +13047,9 @@ side is `nodus_witness_ss_bfclient.c`: an outstanding-request table between a wo
 blocks, bounded) and the loop (which sends and receives); a response is matched on kind, peer and
 request id before any light block is decoded. The loop publishes each peer's advertised latest
 height with the peer snapshot (`nss_bf_io_t.peer_height`, the held block-sync status), which
-the R1 detector reads (`nss_bf_fetch_range`). Fetches: `nodus_witness_ss_bffetch.c`. Tests:
+the R1 detector reads (`nss_bf_fetch_range`). Only peers that LIST channel 0x62 in their NodeInfo are
+published (`nodus_witness_p2p_peer_has_channel`): a witness is a peer that can answer the range
+request. Fetches: `nodus_witness_ss_bffetch.c`. Tests:
 `test_ss_bfwire`, `test_ss_serve`, `test_ss_channels`.
 
 ### 20.4 SS-R: the automatic root R1, the retained pairs, the detector
@@ -13150,7 +13154,26 @@ Nothing in the join runs on the consensus loop but sends, receives and bounded b
 `test_ss_wire` (the decision table, the lock), `test_ss_joiner`, `test_ss_unit`,
 `test_ss_backfill`, `test_witness_p2p` (the unchanged adoption path).
 
-### 20.7 Not covered by unit tests
+The root phase is bounded by values that do not come from a peer (PROPOSALS, `nss_jrun_params_t`):
+a request ceiling of 200 000 for the walk, the detector and its examine walks, and a 30-minute
+wall budget for phase A after which the attempt falls back. The advertised heights are only
+candidate targets (the four highest, tried from the highest; a walk to an unservable height keeps
+what it verified and the next lower target continues). After the walk the detector's compares use a
+4-second request deadline and one BUSY retry, because they run inside the syncer's 30-second
+provider row; with four or more silent witnesses that row's deadline can still be exceeded and the
+snapshot is rejected (its result stays latched for its S).
 
-The end-to-end join over real loopback hosts and the Genesis Protocol scenario are not in the
-unit tests; see the test notes in the commit that introduced `nodus_witness_ss_jrun.c`.
+### 20.7 What the unit tests do not cover
+
+The end-to-end join over real loopback hosts (a peer serving the bundle, the snapshot, the light
+blocks and the 0x62 channel to a joiner that adopts the result) has no unit test: the available
+chain fixture (`v2x_seed_genesis`, used by `test_ss_residual` / `test_ss_stream` /
+`test_ss_roundtrip`) reaches an epoch boundary but its stored genesis document is not the ceremony's
+(`v2_genesis_fixture.h`: its database keeps the name the test gave it and its document is not the
+ledger's own), while the chain the fixture documents as the ceremony's exact one
+(`v2x_chain_open`) is not run to an epoch boundary by any test in this tree. The worker (`nodus_witness_ss_jrun.c`), the loop state machine
+(`nodus_ss_wire_poll`) and the fill worker are therefore exercised only through their pieces:
+`test_ss_root`, `test_ss_gdoc`, `test_ss_fill`, `test_ss_wire` (decision table, the lock through
+`try_begin`, `nodus_witness_p2p_peer_has_channel` over a live connection), `test_witness_p2p`
+(the unchanged adoption path through the split) and `test_ss_roundtrip` / `test_ss_unit` (the
+restore and the durable unit). The Genesis Protocol scenario is the orchestrator's.

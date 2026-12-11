@@ -207,6 +207,8 @@ typedef struct {
     bool              have_res;
     int64_t           t0_ms;         /* the sync started (monotonic)        */
     unsigned          budget_ms;     /* no restore began by then: fall back */
+    int64_t           t_begin_ms;    /* the attempt began (monotonic)       */
+    unsigned          walk_budget_ms; /* the root phase may take this long  */
 } ss_loop_t;
 
 static int64_t mono_ms(void)
@@ -328,14 +330,16 @@ int nodus_ss_wire_try_begin(nodus_witness_t *w) {
         return 2;
     }
     if (act != NSS_JOIN_START) return 0;
-    w->v2_join.ss_tried = true;
     /* the genesis-only database is derived and verified FIRST: the attempt
-     * needs its genesis document, and it is the fallback's database */
+     * needs its genesis document, and it is the fallback's database. A
+     * bundle that does not re-derive burns no attempt (today's adoption
+     * rejects its source and the next complete bundle comes back here). */
     if (nodus_witness_v2_join_derive(w, &d) != 0) {
         QGP_LOG_WARN(LOG_TAG, "%s", "the bundle did not re-derive: no state "
                      "sync attempt (today's adoption handles it)");
         return 0;
     }
+    w->v2_join.ss_tried = true;           /* one attempt per process */
     lp = calloc(1, sizeof(*lp));
     r = lp ? nss_jrun_start(w, d) : NULL;
     if (!r) {
@@ -344,6 +348,12 @@ int nodus_ss_wire_try_begin(nodus_witness_t *w) {
                      "started: joining by block sync from genesis as "
                      "without state sync");
         return 0;                  /* join_adopt installs the kept derivation */
+    }
+    {
+        nss_jrun_params_t prm;
+        nss_jrun_params_get(&prm);
+        lp->t_begin_ms = mono_ms();
+        lp->walk_budget_ms = prm.walk_budget_ms;
     }
     nss_jrun_set_user(r, lp);
     w->v2_join.ss_run = (struct nss_jrun *)r;
@@ -366,7 +376,13 @@ int nodus_ss_wire_poll(nodus_witness_t *w) {
     st = nss_jrun_state(r);
     if (st == NSS_JR_TERMINAL) return run_stop_terminal(w);
     if (st == NSS_JR_FAILED) return run_fallback(w, "no usable root");
-    if (st != NSS_JR_READY) return 1;                       /* the root walk */
+    if (st != NSS_JR_READY) {                               /* the root walk */
+        /* a bound that does not come from a peer: whatever the peers
+         * advertise, the root phase ends after the budget (PROPOSAL) */
+        if ((uint64_t)(mono_ms() - lp->t_begin_ms) > (uint64_t)lp->walk_budget_ms)
+            return run_fallback(w, "the root phase took too long");
+        return 1;
+    }
 
     switch (lp->phase) {
     case LP_START:

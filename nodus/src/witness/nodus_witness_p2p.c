@@ -3053,6 +3053,19 @@ bool nodus_witness_p2p_has_peer(const nodus_witness_p2p_t *p, const char *peer_i
     return p != NULL && nodus_p2p_host_has_peer(&p->host, peer_id);
 }
 
+bool nodus_witness_p2p_peer_has_channel(const nodus_witness_p2p_t *p,
+                                        const char *peer_id, uint8_t ch)
+{
+    const cmt_p2p_peer_t *peer;
+
+    if (p == NULL || peer_id == NULL || !p->host.sw_init) {
+        return false;
+    }
+    peer = cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&p->host.sw), peer_id);
+    return peer != NULL &&
+           cmt_p2p_node_info_has_channel(cmt_p2p_peer_node_info(peer), ch);
+}
+
 int nodus_witness_p2p_lane_index(const nodus_witness_p2p_t *p, const char *peer_id)
 {
     const cmt_p2p_peer_t *peer;

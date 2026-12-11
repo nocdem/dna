@@ -86,6 +86,18 @@ typedef struct {
     uint64_t backwards_cap;         /* the default of a manual root above S   */
     unsigned peer_wait_polls;       /* x 100 ms: how long the worker waits for
                                      * the first peer                         */
+    uint64_t max_walk_requests;     /* the R1 request budget of a run (walk,
+                                     * detector and its examine walks); a
+                                     * fixed ceiling, never sized by a peer's
+                                     * advertised height. PROPOSAL: 200 000
+                                     * (about 25 000 epochs of 8 requests)   */
+    unsigned walk_budget_ms;        /* the root phase (phase A) is cancelled
+                                     * (fall back) after this long, whatever
+                                     * the peers advertise. PROPOSAL: 30 min  */
+    unsigned detect_fetch_timeout_ms; /* one detector request's deadline
+                                     * (after the walk): the syncer's provider
+                                     * row has 30 s in all (reference
+                                     * CMT_SS_PROVIDER_TIMEOUT_NS)           */
     unsigned discovery_budget_ms;   /* the sync is cancelled (fall back) when
                                      * no snapshot has been taken for a
                                      * restore by then; once a restore began
