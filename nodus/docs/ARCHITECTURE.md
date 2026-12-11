@@ -13112,9 +13112,9 @@ implementations:
   provider then compares the full proposer-priority vector with the witnesses (DV-11, K25-3).
 - **Stored root**: a restart over the stored light block (`<data dir>/state_sync_light.db`).
 
-**DV-2** (`nodus_witness_ss_gdoc.c`): the consensus parameters are not taken from a peer: of the two
+**DV-2** (`nodus_witness_ss_gdoc.c`): the consensus parameters are not taken from a peer. There are two
 fixed candidates (the genesis document's, and the same with the HF-10 evidence update of the
-generation-7 edge) is in force is a fact of the chain at S+1. The header's ConsensusHash cannot say:
+generation-7 edge); which of them is in force is a fact of the chain at S+1. The header's ConsensusHash cannot say:
 it binds only `block.max_bytes` and `block.max_gas` (cometbft v0.38.27 `types/params.go:270-292`), so
 the two candidates hash equal. The provider's State row (asked before the chunks, so before the
 restore database holds anything) carries the genesis candidate. After the restore is verified
@@ -13176,14 +13176,55 @@ snapshot is rejected (its result stays latched for its S).
 ### 20.7 What the unit tests do not cover
 
 The end-to-end join over real loopback hosts (a peer serving the bundle, the snapshot, the light
-blocks and the 0x62 channel to a joiner that adopts the result) has no unit test: the available
-chain fixture (`v2x_seed_genesis`, used by `test_ss_residual` / `test_ss_stream` /
-`test_ss_roundtrip`) reaches an epoch boundary but its stored genesis document is not the ceremony's
-(`v2_genesis_fixture.h`: its database keeps the name the test gave it and its document is not the
-ledger's own), while the chain the fixture documents as the ceremony's exact one
-(`v2x_chain_open`) is not run to an epoch boundary by any test in this tree. The worker (`nodus_witness_ss_jrun.c`), the loop state machine
-(`nodus_ss_wire_poll`) and the fill worker are therefore exercised only through their pieces:
-`test_ss_root`, `test_ss_gdoc`, `test_ss_fill`, `test_ss_wire` (decision table, the lock through
-`try_begin`, `nodus_witness_p2p_peer_has_channel` over a live connection), `test_witness_p2p`
-(the unchanged adoption path through the split) and `test_ss_roundtrip` / `test_ss_unit` (the
-restore and the durable unit). The Genesis Protocol scenario is the orchestrator's.
+blocks and the 0x62 channel to a joiner that adopts the result) has no unit test. Three links are
+missing, each a fixture no test in this tree provides:
+
+1. A chain that BOTH re-derives from its bundle to its pin AND stands at a snapshot generation
+   (7 or higher, `nodus_ss_restore_finish`) on an epoch boundary S >= 3E. The chain that reaches a
+   boundary at generation 8 (`test_ss_residual` / `test_ss_stream` / `test_ss_roundtrip` /
+   `test_ss_unit`, built with `v2x_seed_genesis`) has a stored genesis document that is not the
+   ceremony's (`v2_genesis_fixture.h`: its database keeps the name the test gave it and its document
+   is not the ledger's own), so its bundle cannot re-derive to a pin; `v2x_chain_open`, which is the
+   ceremony's exact chain, is not driven through the generation ladder or to a boundary by any test.
+2. Real signed light blocks over the ledger chain: the anchor, S, S+1, S+2 and the newest height,
+   with the AppHash of S+1 equal to the restored root. The ledger fixture's host stores stand-in
+   commits and headers without a LastBlockID (`test_ss_unit.c` lines 214 and 265: "does not
+   convert", "carries no LastBlockID"); `test_ss_r1.c` signs light chains, but over its own
+   validator sets and no ledger.
+3. Loopback hosts that run the producer worker, the read service, the reactor and the 0x70 bundle
+   serving for such a chain (`test_witness_p2p` builds real hosts for 0x70 only).
+
+The worker (`nodus_witness_ss_jrun.c`), the loop state machine (`nodus_ss_wire_poll`) and the fill
+worker are therefore exercised only through their pieces: `test_ss_root`, `test_ss_gdoc` (DV-2 on
+the real derived chain), `test_ss_fill`, `test_ss_wire` (decision table, the lock through
+`try_begin`, `nodus_witness_p2p_peer_has_channel` over a live connection, the scratch removal of
+`nodus_witness_v2_join_arm`), `test_witness_p2p` (the unchanged adoption path through the split)
+and `test_ss_roundtrip` / `test_ss_unit` (the restore and the durable unit), and by the Genesis
+Protocol scenario `test_ss_join.sh` (below), which is the orchestrator's.
+
+### 20.8 Crash points and the harness scenario
+
+**Crash points** (`nodus_witness_ss_fault.h`, plan 5.5): `NSS_FAULT_POINT("<name>")` is an empty
+expression unless the build has `-DQGP_FAULT_INJECT=ON` (Debug only), so a normal build, and a node
+with both state sync settings off, is byte-for-byte unchanged. Names: `restore.chunk_apply`,
+`restore.rebuild` (hits 1 to 4: pools, EVM, storage assignment, keyed tries), `backfill.row`,
+`unit.before_commit`, `unit.after_commit`, `adopt.before_rename`, `adopt.after_rename`. A test arms
+one name (`nss_fault_arm`), its Nth hit ends the process with `_exit(77)`. `test_ss_crash` (registered
+only with the option on) forks a child per point over copies of the verified restore database and
+of the genesis-only live database and asserts the sentinel status, then that the live path is the
+old state or the complete restored state, never a mix; two kills between adoption and S+1; a stale
+restore file of an older attempt with another S. Not covered: the node start's own DV-10 branch
+(`nodus_witness_cmt_node.c`; no fixture builds a node over a database), disk full during the
+backfill. At the next start of a node that has the pin, `nodus_witness_v2_join_arm` removes
+`.v2join.restore` and `.v2join.tmp` (G-C2: a crash never requires manual deletion); before this,
+nothing removed them for a node that was no longer a joiner or had `state_sync_join` off.
+
+**Serving faults** (same flag, `nodus_witness_ss_app.c`): `NODUS_FAULT_SS_CORRUPT_CHUNK` flips a bit
+of every chunk the node serves; `NODUS_FAULT_SS_FORGED_SNAPSHOT=<m>` advertises one more snapshot, m
+epochs above the newest, with a wrong hash. Both are read only in a fault-inject build.
+
+**Scenario** `nodus/tests/integration/stagef/tests/test_ss_join.sh` (README row): a wiped committee
+node joins by state sync; asserts the origin record, the block-store base S+1, the backfill low,
+the votes and 7/7 state_root; a fault-inject fleet adds two corrupt peers and a forged snapshot; a
+wrong manual root falls back to a full block sync. It needs a cluster brought up with
+`STAGEF_STATE_SYNC=1` and driven to a snapshot, and is not in the default sweep.

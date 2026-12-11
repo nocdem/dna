@@ -746,6 +746,79 @@ actually produced; a 128-hex value is refused outright. `--derive-v2-genesis` an
 mutually exclusive and the binary refuses both together — deriving and joining
 are opposite intents.
 
+### Joining by state sync instead of replaying from block 1 (optional, off by default)
+
+Plan `docs/plans/approved/2026-12-10-statesync.md`; design and tests:
+`ARCHITECTURE.md` section 20. A joiner that has the pin above can restore a
+snapshot of the chain taken by other nodes at an epoch boundary S, fetch the
+evidence window below S, and block-sync only from S + 1. Nothing changes for a
+node with both settings off: it registers no state sync channel, creates no
+table, thread or file, and runs the join above unchanged. This section was
+written from the source as built; it has not been run on a live chain.
+
+**Settings** (`nodus.json`, node-local, all default off; a malformed value
+refuses the start):
+
+| Key | On whom | Meaning |
+|---|---|---|
+| `state_sync_serve` | the nodes that serve | registers channels 0x60 / 0x61 / 0x62: serves snapshots and the light-block range, and keeps the retained validator-set change pairs |
+| `snapshot_interval_epochs` = I, `snapshot_keep` = K | the nodes that produce | a snapshot at every boundary S with (S / E) % I == 0, K of them kept on disk under `<data dir>/snapshots/<S>/` (`meta`, `chunk.<i>`); 0 = no production |
+| `state_sync_join` | the joiner | try a state sync before block sync from genesis |
+| `state_sync_trust_height` + `state_sync_trust_hash` | the joiner, optional | the operator's own root (below); both or neither |
+| `state_sync_backwards_cap` | the joiner, optional | the longest backwards walk of a manual root above S (default 25 x E) |
+
+A snapshot is produced only at S % E == 0, only for S >= B1 + 2E (B1 = the first
+generation-6 boundary) and only at a rule-set generation of 7 or higher (plan
+5.1.3). The joiner needs at least two connected peers that list channel 0x62 (a
+primary and a witness), and free disk for the restore database, which is built
+in `<data dir>/.v2join.restore` and is about the size of the chain state.
+
+**Procedure.**
+
+1. On the serving nodes set `state_sync_serve`, `snapshot_interval_epochs`
+   and `snapshot_keep`; restart (a settings change takes effect at the next
+   start). A snapshot appears after the next qualifying boundary:
+   `ls <data dir>/snapshots/*/meta`.
+2. On the joiner: an empty data directory, the pin (`--v2-genesis-pin`, see
+   above) and `"state_sync_join": true`. The joiner pulls the genesis bundle as
+   before, derives and verifies the genesis-only database against the pin, and
+   keeps it in `.v2join.tmp` as the fallback. It then chooses its root (below),
+   restores the snapshot, backfills the evidence window, writes the durable
+   unit and installs the restored database; block sync continues at S + 1.
+   One attempt is made per process start.
+3. Read the node log for the outcome (below).
+
+**Where the root comes from.** In this order: the manual root, else the light
+block stored by an earlier attempt (`<data dir>/state_sync_light.db`), else the
+automatic root: a walk from the pinned genesis document that follows every
+validator-set change forward and is checked against every connected peer that
+answers (plan 4.3, 4.4). The automatic root needs no setting. A manual root is
+the operator's own: `state_sync_trust_height` = a height H, and
+`state_sync_trust_hash` = the 128 hex characters of the SHA3-512 header hash of
+block H, taken from a node the operator trusts and NOT from the joiner's peers,
+for example `sqlite3 <that node's witness db> "SELECT lower(hex(block_id)) FROM
+v2_blocks WHERE global_height = <H>"`. A root at or below S must be younger
+than the 48-hour trusting period; a root above S is reached backwards, counted
+against `state_sync_backwards_cap`. A root the primary does not confirm is
+refused ("the manual root was refused by the light client") and the attempt
+falls back, below.
+
+**Outcomes and what to do** (log lines of the node; the same path logs a reason
+for every one):
+
+| Outcome | Log line | Disk | What the operator does |
+|---|---|---|---|
+| Restored | `the restored database is adopted: block sync continues at the snapshot height + 1` | the node holds the chain from S (its evidence window below S is backfilled) | nothing; it block-syncs to the tip |
+| Fell back | `state sync ended (<reason>): falling back to block sync from genesis` | the genesis-only database is adopted as without state sync | nothing is required; the join continues as it always did. The reason names what failed (no snapshot taken within the 5-minute discovery budget, no peer, a failed fetch, a failed restore check, no answering witness, a stale snapshot, a failed finish). One attempt per start: restart the node to try again |
+| ATTACK | `STATE SYNC ATTACK: two chains verify from the pinned genesis ...` | `state_sync_attack.lock` in the data directory; nothing adopted | the node stops joining and refuses to join at every restart. Two validly signed chains exist from the pinned genesis: investigate the peers and the pin before anything else. The way out is the operator's own root: set `state_sync_trust_height` / `_hash` (the lock is then ignored for that root) or, only after the investigation, delete the file. With a manual root, the light client's own store lock is the lock |
+| UNRESOLVED | `STATE SYNC UNRESOLVED CONFLICT: a witness holds another header ...` | `state_sync_unresolved.record`; nothing adopted, no lock | a peer holds a conflicting header and could not be examined within the bounded attempts (a silent or pruned peer that conflicts). Restart to try again, or give a manual root. The record names the height and the peer index |
+
+A peer that does not answer the range request is not counted as a witness for
+the automatic root; a conflicting peer that cannot be examined is the
+UNRESOLVED case. A node that restarts after a killed attempt removes the
+leftovers of that attempt (`.v2join.restore`, `.v2join.tmp`) itself; no manual
+deletion is needed.
+
 ---
 
 ## 2. Stop-all deploy
