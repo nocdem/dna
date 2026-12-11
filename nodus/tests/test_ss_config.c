@@ -108,6 +108,47 @@ int main(void) {
             CHECK(rc == 1, "a non-boolean state sync setting refuses the start");
         }
     }
+    /* the manual root (plan 4.3 item 6, K25-1): both keys together or none */
+    {
+        char good[300];
+        static const char hx[] =
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+            "0123456789abcdefABCDEF0123456789abcdefABCDEF0123456789abcdefABCD";
+        CHECK(strlen(hx) == 128, "fixture hash is 128 hex characters");
+        CHECK(load(path, "{}", &cfg) == -1 &&
+              cfg.witness.state_sync_trust_height == 0 &&
+              cfg.witness.state_sync_backwards_cap == 0,
+              "no keys: no manual root (the automatic root)");
+        snprintf(good, sizeof(good), "{\"state_sync_trust_height\":1234,"
+                 "\"state_sync_trust_hash\":\"%s\",\"state_sync_backwards_cap\""
+                 ":777}", hx);
+        CHECK(load(path, good, &cfg) == -1 &&
+              cfg.witness.state_sync_trust_height == 1234 &&
+              cfg.witness.state_sync_backwards_cap == 777 &&
+              cfg.witness.state_sync_trust_hash[0] == 0x00 &&
+              cfg.witness.state_sync_trust_hash[1] == 0x11 &&
+              cfg.witness.state_sync_trust_hash[32] == 0x01 &&
+              cfg.witness.state_sync_trust_hash[63] == 0xcd,
+              "a manual root is read, hash bytes in order");
+        static const char *const badm[] = {
+            "{\"state_sync_trust_height\":5}",
+            "{\"state_sync_trust_hash\":\"00\"}",
+            "{\"state_sync_trust_height\":0,\"state_sync_trust_hash\":\"%s\"}",
+            "{\"state_sync_trust_height\":\"5\",\"state_sync_trust_hash\":\"%s\"}",
+            "{\"state_sync_trust_height\":5,\"state_sync_trust_hash\":\"zz\"}",
+            "{\"state_sync_trust_height\":5,\"state_sync_trust_hash\":7}",
+            "{\"state_sync_backwards_cap\":0}",
+            "{\"state_sync_backwards_cap\":\"9\"}",
+        };
+        for (size_t i = 0; i < sizeof(badm) / sizeof(badm[0]); i++) {
+            char js[400];
+            snprintf(js, sizeof(js), badm[i], hx);
+            int rc = load(path, js, &cfg);
+            if (rc != 1) fprintf(stderr, "accepted: %s (rc %d)\n", js, rc);
+            CHECK(rc == 1, "a malformed or lonely manual-root key refuses the "
+                  "start");
+        }
+    }
     char cmd[300];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     if (system(cmd) != 0) { /* leftover reported by ls */ }

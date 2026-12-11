@@ -169,6 +169,21 @@ typedef struct {
      * input; nodus.json "state_sync_serve" / "state_sync_join" (booleans). */
     bool state_sync_serve;
     bool state_sync_join;
+    /* State sync SS-R manual root (plan §4.3 items 5 and 6, K25-1: the
+     * operator's own root; nodus.json "state_sync_trust_height" /
+     * "state_sync_trust_hash"; the plan's `--trust-height` / `--trust-hash`
+     * as node settings). `state_sync_trust_height` 0 = none (the automatic
+     * root R1 is used); otherwise the 64-byte block hash at that height,
+     * which the loader refuses to take alone. A manual root is also the way out of a join
+     * that stopped (an attack lock or an unresolved conflict). Only read
+     * with state_sync_join on. Node-local, never a consensus input. */
+    uint64_t state_sync_trust_height;
+    uint8_t  state_sync_trust_hash[64];
+    /* The longest backwards walk of a manual root above S, in headers
+     * (plan §4.3 item 6: snapshot interval x E + E); 0 = the compiled
+     * default of nodus_witness_ss_wire.c. nodus.json
+     * "state_sync_backwards_cap". */
+    uint64_t state_sync_backwards_cap;
 } nodus_witness_config_t;
 
 /* The compiled defaults of the settings above. The refusal budget (16), the
