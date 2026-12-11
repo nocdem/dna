@@ -311,6 +311,10 @@ def encode_body(c: dict) -> bytes:
         out += v["unstake_destination_fp"]
         out += u(v["self_stake"], 8)
         out += u(v["commission_bps"], 2)
+        if c["config_version"] == 7:
+            # V7-2 (mainnet genesis plan D1): the 64-byte owner closes the
+            # entry.  Versions 2-6 have no such field.
+            out += v["owner"]
 
     # canonical allocation order: source_id ASC
     allocs = sorted(c["allocs"], key=lambda a: a["source_id"])
@@ -456,21 +460,130 @@ def encode_v5(c: dict, zero_chain_id=False, zero_app_hash=False) -> bytes:
             + encode_genouts(c["genesis_outputs"]))
 
 
+# ── the version-6 / version-7 tail (HF-10 vesting lock; mainnet genesis) ──
+#
+# Version 6 (plan docs/plans/approved/2026-12-04-hf10.md §10): the version-5
+# document whose genesis-output entries each end with unlock_block u64 BE
+# (owner[64] ‖ amount u64 ‖ unlock_block u64 = 80 bytes).
+#
+# Version 7 (plan docs/plans/approved/2026-12-11-mainnet-genesis.md D1, the
+# byte table V7-1..V7-8; operator approval 2026-12-11 "onayliyorum"): the
+# version-6 document with
+#   V7-2  owner[64] at the END of every body validator entry (encode_body);
+#   V7-4  birth_generation u32 BE,
+#   V7-5  pin_count u8,
+#   V7-6  pins: domain_id u32 ‖ runtime_kind u8 ‖ runtime_abi u32 ‖
+#               ruleset_version u32 ‖ ruleset_hash[64]  (77 B each),
+#   V7-7  param_row_count u16 BE,
+#   V7-8  rows: param_id u8 ‖ value u64 BE (9 B each, strictly ascending)
+# appended after the last genesis output; and ONE chain-id rule: the id is
+# SHA3-512(encoding with chain_id AND app_hash blanked)[0..31] — equal to
+# source_commit[0..31].  Versions 3-6 keep their rule (app_hash INSIDE).
+
+GENOUT_V6_ENTRY_LEN = GENOUT_ENTRY_LEN + 8                      # 80
+
+
+def encode_genouts_lock(outputs: list, unlocks: list) -> bytes:
+    """count u32 BE ‖ count × (owner ‖ amount ‖ unlock_block u64 BE) —
+    the version-6 / version-7 genesis-output section."""
+    if len(unlocks) != len(outputs):
+        raise ValueError("one unlock_block per genesis output")
+    out = u(len(outputs), 4)
+    for (owner, amount), ub in zip(outputs, unlocks):
+        if len(owner) != GENOUT_OWNER_LEN or owner == b"\x00" * GENOUT_OWNER_LEN:
+            raise ValueError("genesis output owner must be 64 non-zero bytes")
+        if not 1 <= amount <= INT64_MAX or not 0 <= ub <= INT64_MAX:
+            raise ValueError("genesis output amount / unlock out of range")
+        out += owner + u(amount, 8) + u(ub, 8)
+    if len(out) != 4 + GENOUT_V6_ENTRY_LEN * len(outputs):
+        raise AssertionError("v6 genesis output section length")
+    return out
+
+
+def _fixed_tail_v5(c: dict) -> bytes:
+    return (encode_treasury(c["treasury"])
+            + u(c["gas_price_raw_per_unit"], 8)
+            + u(c["token_create_fee_raw"], 8))
+
+
+def encode_v6(c: dict, zero_chain_id=False, zero_app_hash=False) -> bytes:
+    if c["config_version"] != 6:
+        raise ValueError("encode_v6 needs config_version 6")
+    return (encode_body(c) + encode_tail(c, zero_chain_id, zero_app_hash)
+            + _fixed_tail_v5(c)
+            + encode_genouts_lock(c["genesis_outputs"],
+                                  c.get("genesis_unlock",
+                                        [0] * len(c["genesis_outputs"]))))
+
+
+V7_PIN_LEN = 4 + 1 + 4 + 4 + 64                                  # 77
+V7_ROW_LEN = 1 + 8                                               # 9
+
+
+def encode_v7_ext(c: dict) -> bytes:
+    """V7-4 .. V7-8.  Refuses what the C refuses: a list that is out of
+    order or repeats an id is an error, never sorted."""
+    pins = c["pins"]
+    rows = c["param_rows"]
+    if len(pins) > 255:
+        raise ValueError("pin_count does not fit u8")
+    out = u(c["birth_generation"], 4) + u(len(pins), 1)
+    prev = -1
+    for (dom, kind, abi, ver, h) in pins:
+        if dom <= prev:
+            raise ValueError("pins must be strictly ascending by domain_id")
+        prev = dom
+        if len(h) != 64:
+            raise ValueError("ruleset_hash must be 64 bytes")
+        out += u(dom, 4) + u(kind, 1) + u(abi, 4) + u(ver, 4) + h
+    out += u(len(rows), 2)
+    prev = -1
+    for (pid, val) in rows:
+        if pid <= prev:
+            raise ValueError("param rows must be strictly ascending")
+        prev = pid
+        if not 0 <= pid <= 255 or not 0 <= val <= UINT64_MAX:
+            raise ValueError("param row out of range")
+        out += u(pid, 1) + u(val, 8)
+    if len(out) != 4 + 1 + V7_PIN_LEN * len(pins) + 2 + V7_ROW_LEN * len(rows):
+        raise AssertionError("version-7 extension length")
+    return out
+
+
+def encode_v7(c: dict, zero_chain_id=False, zero_app_hash=False) -> bytes:
+    if c["config_version"] != 7:
+        raise ValueError("encode_v7 needs config_version 7")
+    return (encode_body(c) + encode_tail(c, zero_chain_id, zero_app_hash)
+            + _fixed_tail_v5(c)
+            + encode_genouts_lock(c["genesis_outputs"],
+                                  c.get("genesis_unlock",
+                                        [0] * len(c["genesis_outputs"])))
+            + encode_v7_ext(c))
+
+
 def encode_doc(c: dict, zero_chain_id=False, zero_app_hash=False) -> bytes:
-    """The document in the version its config_version names (3, 4 or 5)."""
+    """The document in the version its config_version names (3 .. 7)."""
     if c["config_version"] == 3:
         return encode_v3(c, zero_chain_id, zero_app_hash)
     if c["config_version"] == 4:
         return encode_v4(c, zero_chain_id, zero_app_hash)
     if c["config_version"] == 5:
         return encode_v5(c, zero_chain_id, zero_app_hash)
+    if c["config_version"] == 6:
+        return encode_v6(c, zero_chain_id, zero_app_hash)
+    if c["config_version"] == 7:
+        return encode_v7(c, zero_chain_id, zero_app_hash)
     raise ValueError("no document encoding for config_version %d"
                      % c["config_version"])
 
 
 def chain_id(c: dict) -> bytes:
-    """SHA3-512(the whole encoding with chain_id blanked)[0..31]."""
-    return sha3_512(encode_doc(c, zero_chain_id=True))[:32]
+    """Versions 3-6: SHA3-512(the whole encoding with chain_id blanked)
+    [0..31].  Version 7 (plan D1): with chain_id AND app_hash blanked — the
+    id is then source_commit[0..31]."""
+    return sha3_512(encode_doc(c, zero_chain_id=True,
+                               zero_app_hash=(c["config_version"] == 7))
+                    )[:32]
 
 
 def source_commit_v3(c: dict) -> bytes:
@@ -1341,6 +1454,186 @@ def c_placeholders() -> bool:
     return True
 
 
+# ── stage 6: the version-7 vectors (mainnet genesis, plan D1) ─────────
+#
+# The compiled inputs a version-7 document carries.  They are TRANSCRIBED
+# from the C tree below (the oracle cannot derive a compiled digest) and
+# the C test then proves each is the value the build holds: gen_plan_build
+# refuses a document whose pins or switch literals differ from the build's,
+# so a wrong transcription here makes test_v2_gen §12 fail at the fixture,
+# not pass quietly.
+#   pins (domain_id, runtime_kind, runtime_abi, ruleset_version, hash):
+#     runtime_kind 1  = DNA_RUNTIME_NATIVE_BUILTIN (shared/dnac/domain_wire.h:184)
+#     runtime_abi 1/2 = NODUS_DOMAIN_RUNTIME_ABI_V1 / _V2
+#                       (nodus_witness_runtime.h:73, :83)
+#     SYSTEM gen 8 v14: SYS_RULESET_HASH_GGV, nodus_witness_runtime.c:908-917
+#     CORE   gen 8 v13: CORE_RULESET_HASH_GGV, nodus_witness_runtime.c:918-927
+#     EVM    gen 3 v2 : NODUS_RT_EVM_RULESET_HASH_GEVM_INIT, nodus_witness_
+#                       runtime.h:239-249 (generations 4-8 have no EVM slot,
+#                       GEN_SLICES, nodus_witness_runtime.c:1825-1841)
+#   switch literals: dnac.h D2 :1382, D4 :1562, D5 :1618, D6 :1684, D7 :1758
+#     (E = 720), D8 :1968 (window 17280), E7 :2062, M2 :2096; params 7, 8, 17
+#     are the constant 1 (:1331, :1341, :1351).
+#   governed defaults (dnac.h): id 4 DNAC_TARGET_ACTIVE_DEFAULT :270; ids
+#     10-13 DNAC_NAME_PRICE_{3,4,5,6}P_DEFAULT :1987-1990; 15
+#     DNAC_EVM_BLOCK_GAS_LIMIT_DEFAULT :2069; 19 DNAC_HF6_STAKE_MIN_DEFAULT
+#     :1443; 20 DNAC_HF6_POWER_CAP_BPS_DEFAULT :1481; 21
+#     DNAC_HF6_STORAGE_BOND_DEFAULT :1469; 25 DNAC_STORAGE_COPIES_DEFAULT :1641.
+#   evidence (D6): N = 83 * E - 1 = 59759 at E = 720, D = 1 ns (dnac.h:1711-1713).
+
+def _hx(s: str) -> bytes:
+    b = bytes.fromhex(s.replace(" ", ""))
+    assert len(b) == 64
+    return b
+
+
+V7_BIRTH_GENERATION = 8
+V7_SYS_HASH = _hx("78bc4adcc22239a1a6eb05b188f72a8b3c4cb8f5956ad5d9a8ff54e2df8c1123"
+                  "0c8b7e6dc5a1d5dedebd8dbb2d2dbdde10424cf11a57921ae0405b1132f7d223")
+V7_CORE_HASH = _hx("8d4fa6777a7fedb201fee7dcd6e0c7e21572d0810764b6df635d5eed99acebde"
+                   "077bb056e4d02d2000697ce9dcb3064beff5c0fc6edbb06edb3b7ca4103a103e")
+V7_EVM_HASH = _hx("6af8346d10c9ce5ced25b68e1ddd201be205e0d7d465e90412f78962206e775b"
+                  "f85f6c1d71d4cf383314889397" "7dc8126dfa01fcae2c83ca6a06d74c1bf4465f")
+V7_PINS = [
+    (0, 1, 1, 14, V7_SYS_HASH),
+    (1, 1, 1, 13, V7_CORE_HASH),
+    (2, 1, 2, 2, V7_EVM_HASH),
+]
+V7_SWITCH_ROWS = {
+    7: 1, 8: 1,
+    9: 0x44dfbe7ad3c75adf,
+    14: 0x029f47596864d407,
+    17: 1,
+    18: 0x642af9b4bf735409,
+    22: 0x6f4c60640dd57094,
+    23: 0x6994c9b548381d5c,
+    24: 0x1f12a7f0b824ae45,
+    26: 0x71dfb510f0efea1e,                  # D7 at E = 720
+    27: 0x1c67d5b82b9debcc,                  # D8 at window 17280
+}
+V7_GOVERNED_DEFAULTS = {
+    4: 32,
+    10: 100000000000, 11: 50000000000, 12: 10000000000, 13: 100000000,
+    15: 30000000,
+    19: 2000000 * DECIMAL_UNIT,
+    20: 3000,
+    21: 1000000 * DECIMAL_UNIT,
+    25: 4,
+}
+V7_EVIDENCE_PARAMS = {"ev_max_age_num_blocks": 83 * EPOCH_LENGTH - 1,
+                      "ev_max_age_duration_ns": 1}
+
+
+def v7_owner(k: int) -> bytes:
+    """The fixture owner of the k-th validator (canonical order): the C
+    fixture cfg_make_v7 fills the same pattern."""
+    return bytes(((0x40 + 7 * k + (b & 0x1F)) & 0xFF) for b in range(64))
+
+
+def make_v7(names=None, params=None, outputs=None, unlocks=None,
+            govern=None, **over) -> dict:
+    """make_v5's document (the fixture the C cfg_make_v3 builds) at
+    config_version 7: owners, birth generation 8, the compiled pins, the
+    switch rows and the governed rows (defaults unless `govern` overrides),
+    and the generation-7 evidence parameters."""
+    p = dict(V7_EVIDENCE_PARAMS)
+    if params:
+        p.update(params)
+    c = make_v5(names=names, params=p, outputs=outputs, **over)
+    c["config_version"] = 7
+    for i, v in enumerate(sorted(c["validators"], key=lambda x: x["pubkey"])):
+        v["owner"] = v7_owner(i)
+    c["birth_generation"] = V7_BIRTH_GENERATION
+    c["pins"] = list(V7_PINS)
+    rows = dict(V7_SWITCH_ROWS)
+    rows.update(V7_GOVERNED_DEFAULTS)
+    if govern:
+        for k, val in govern.items():
+            if k not in V7_GOVERNED_DEFAULTS:
+                raise ValueError("not a governed id: %d" % k)
+            rows[k] = val
+    c["param_rows"] = sorted(rows.items())
+    if unlocks is not None:
+        c["genesis_unlock"] = list(unlocks)
+    return c
+
+
+# E7's two genesis outputs: E5's owners and amounts, the second one locked.
+E7_UNLOCKS = [0, 5000]
+
+
+def v7_fixtures() -> dict:
+    """A7: A (defaults, zero app_hash / chain_id).  D7: A7 COMPLETED — an
+    app_hash present and chain_id holding its own value (the version-7 id
+    does not depend on app_hash, so D7's id == A7's).  E7: A7 plus E5's two
+    genesis outputs, the second with unlock_block 5000."""
+    a7 = make_v7()
+    d7 = make_v7(app_hash=D_APP_HASH)
+    d7["chain_id"] = chain_id(d7)
+    e7 = make_v7(outputs=E5_OUTPUTS, unlocks=E7_UNLOCKS)
+    return {"V7_A": a7, "V7_D": d7, "V7_E": e7}
+
+
+def v7_self_checks(fx: dict) -> bool:
+    ok = True
+
+    def check(label: str, cond: bool) -> None:
+        nonlocal ok
+        ok = ok and cond
+        print("  [%s] %s" % ("OK " if cond else "FAIL", label))
+
+    a7, d7, e7 = fx["V7_A"], fx["V7_D"], fx["V7_E"]
+    ext_len = 4 + 1 + 3 * V7_PIN_LEN + 2 + 21 * V7_ROW_LEN
+    check("extension length for birth 8 = 427 (D1)", ext_len == 427
+          and len(encode_v7_ext(a7)) == 427)
+    # V7-A = the SAME fixture at version 6 + 7 owners + the extension
+    a6 = make_v5()
+    a6["config_version"] = 6
+    # make_v5 carries the default evidence params; version 6 differs from
+    # version 7 only in what the document holds, so compare LENGTH only
+    check("V7_A length = the version-6 twin + 7 x 64 owners + 427",
+          len(encode_v7(a7)) == len(encode_v6(a6)) + 7 * 64 + 427)
+    check("V7_A chain id == source_commit[0..31] (D1)",
+          chain_id(a7) == source_commit_v3(a7)[:32])
+    check("V7_D chain id == V7_A chain id (app_hash is outside the preimage)",
+          chain_id(d7) == chain_id(a7))
+    check("V7_D chain_id field is its own id", d7["chain_id"] == chain_id(d7))
+    d6 = make_v5(app_hash=D_APP_HASH)
+    d6["config_version"] = 6
+    d6["chain_id"] = chain_id(d6)
+    check("NEGATIVE CONTROL: a version-6 completed document's chain id is "
+          "NOT its source_commit[0..31] (app_hash is inside its preimage)",
+          chain_id(d6) != source_commit_v3(d6)[:32])
+    check("a one-byte owner change moves the version-7 chain id",
+          chain_id(make_v7()) != chain_id(
+              (lambda c: (c["validators"][0].__setitem__(
+                  "owner", bytes([c["validators"][0]["owner"][0] ^ 1])
+                  + c["validators"][0]["owner"][1:]), c)[1])(make_v7())))
+    check("a governed value change moves the version-7 chain id",
+          chain_id(make_v7()) != chain_id(make_v7(govern={25: 5})))
+    check("the 21 rows are exactly 11 switch + 10 governed ids",
+          [r[0] for r in a7["param_rows"]]
+          == [4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22,
+              23, 24, 25, 26, 27])
+    check("E7 section: 4 + 80 x 2 bytes", len(encode_genouts_lock(
+        e7["genesis_outputs"], e7["genesis_unlock"])) == 4 + 160)
+    # the first body validator's owner sits right after its commission
+    doc = encode_v7(a7)
+    off = BODY_HEAD_LEN + VAL_ENC_LEN
+    check("owner 0 sits at body offset 78 + 5323", doc[off:off + 64]
+          == v7_owner(0))
+    return ok
+
+
+def emit_v7_all(fx: dict) -> None:
+    for tag, c in fx.items():
+        emit(tag, c)
+    print("  (V7_D chain_id is self-consistent: %s)"
+          % (chain_id(fx["V7_D"]) == fx["V7_D"]["chain_id"]))
+    print("  (V7_D chain id == V7_A chain id: %s)"
+          % (chain_id(fx["V7_D"]) == chain_id(fx["V7_A"])))
+
+
 def main() -> int:
     if not control_leg():
         print()
@@ -1388,6 +1681,23 @@ def main() -> int:
     print("version-5 vectors above: the version-4 model plus gas ‖ fee ‖")
     print("genesis outputs, destination pubkeys zeroed. Derived from the")
     print("written layout, NOT asserted against any C pin.")
+
+    print()
+    print("══ VERSION 7 (mainnet genesis, plan D1) " + "═" * 28)
+    fx7 = v7_fixtures()
+    if not v7_self_checks(fx7):
+        print()
+        print("VERSION-7 SELF-CHECK FAILED — refusing to emit version-7 "
+              "vectors.")
+        return 1
+    emit_v7_all(fx7)
+    print()
+    print("version-7 vectors above: the version-5 model plus the version-6")
+    print("80-byte output entries, the owners, and the D1 extension. Derived")
+    print("from the written layout and the transcribed compiled inputs; the")
+    print("pins and switch literals are checked against the build by")
+    print("test_v2_gen.c §12, NOT by this file. Same author as the C that")
+    print("pins them: self-consistency, not independent grounding (CRYPTO-02).")
 
     if not c_placeholders():
         print()

@@ -19,6 +19,8 @@
 #include "witness/nodus_witness_emission.h"  /* DNAC_BLOCKS_PER_YEAR,
                                               * DNAC_DECIMAL_UNIT — the
                                               * committed schedule (2C)  */
+#include "witness/nodus_witness_runtime.h"   /* version 7: the compiled
+                                              * identity tuples (pins)    */
 #include "witness/nodus_witness_validator.h"
 #include "witness/nodus_witness_vset.h"
 #include "witness/nodus_witness_v2_apply.h"
@@ -496,18 +498,422 @@ static uint64_t gen_reward_pool(const nodus_v2_gen_config_t *cfg) {
     return cfg->reward_pool_initial;
 }
 
-/* The two document versions this build derives: 5, and 6 (HF-10 — the
- * version-5 document whose genesis-output entries carry unlock_block). */
+/* The document versions this build encodes, decodes and validates: 5, 6
+ * (HF-10 — the version-5 document whose genesis-output entries carry
+ * unlock_block) and 7 (mainnet genesis — see the version-7 block below).
+ * Whether a version-7 document is DERIVED is a separate question: no path
+ * of this build derives one yet (nodus_witness_v2_gen_seed_from_doc). */
 static int gen_version_ok(uint32_t v) {
     return v == NODUS_V2_GEN_CONFIG_VERSION_V5 ||
-           v == NODUS_V2_GEN_CONFIG_VERSION_V6;
+           v == NODUS_V2_GEN_CONFIG_VERSION_V6 ||
+           v == NODUS_V2_GEN_CONFIG_VERSION_V7;
 }
 
 /* Width of one genesis-output entry in the document: owner[64] ‖ amount
- * u64 (72 bytes) under version 5; plus unlock_block u64 (80) under 6. */
+ * u64 (72 bytes) under version 5; plus unlock_block u64 (80) under 6 and
+ * 7 (plan §13 C-2: every unlock_block gate reads "version >= 6"). */
 static size_t gen_genout_enc_len(uint32_t config_version) {
-    return (config_version == NODUS_V2_GEN_CONFIG_VERSION_V6)
+    return (config_version >= NODUS_V2_GEN_CONFIG_VERSION_V6)
                ? (64 + 8 + 8) : (64 + 8);
+}
+
+/* ══ VERSION 7 — the late-born document (plan D1) ═══════════════════════
+ *
+ * Wire widths (the table in nodus_witness_v2_gen.h):
+ *   pin   77 B = domain_id u32 ‖ runtime_kind u8 ‖ runtime_abi u32 ‖
+ *                ruleset_version u32 ‖ ruleset_hash 64
+ *   row    9 B = param_id u8 ‖ value u64
+ *   ext = birth_generation u32 ‖ pin_count u8 ‖ pins ‖ param_row_count
+ *         u16 ‖ rows       (the part after the genesis outputs)
+ * and 64 B of owner at the end of every body validator entry. */
+#define GEN_V7_PIN_ENC_LEN   (4 + 1 + 4 + 4 + DNA_DOM_HASH_LEN)
+#define GEN_V7_ROW_ENC_LEN   (1 + 8)
+#define GEN_V7_OWNER_LEN     64u
+
+_Static_assert(GEN_V7_PIN_ENC_LEN == 77,
+               "D1 V7-6: a pin is 77 bytes on the wire");
+_Static_assert(DNA_DOM_HASH_LEN == 64 &&
+               sizeof(((nodus_v2_gen_pin_t *)0)->ruleset_hash) ==
+                   DNA_DOM_HASH_LEN,
+               "the pin carries a 64-byte ruleset_hash");
+_Static_assert(sizeof(((nodus_v2_gen_validator_t *)0)->owner) ==
+                   GEN_V7_OWNER_LEN, "D1 V7-2: the owner is 64 bytes");
+
+static size_t gen_v7_ext_len(const nodus_v2_gen_config_t *cfg) {
+    return 4 + 1 + (size_t)cfg->pin_count * GEN_V7_PIN_ENC_LEN + 2 +
+           (size_t)cfg->param_row_count * GEN_V7_ROW_ENC_LEN;
+}
+
+/* The compiled tables, KEYED BY THE DOCUMENT'S birth_generation and never
+ * by NODUS_RT_GEN_MAX: the stored reader runs at every open, so a later
+ * binary with generation 9 must still accept its own stored birth-8
+ * document (a generation's compiled tuple is never changed in place — a
+ * change adds a generation, GEN_SLICES). A future generation adds its
+ * table here, its switch row and, if it adds a domain, its pin. */
+typedef struct { uint8_t id; uint64_t value; } gen_v7_row_t;
+
+/* Birth generation 8: the switch ids and the compiled literal of each
+ * (dnac.h) — D2 (9), E7 (14), D4 (18), D5 (22), M2 (23), D6 (24), D7 (26),
+ * D8 (27) and the three constant-1 one-way switches (7, 8, 17). A literal
+ * the build has no value for (D7 / D8 are 0 for an epoch length / window
+ * without one) is refused at use: such a binary refuses to start too. */
+static const gen_v7_row_t GEN_V7_SWITCH_B8[] = {
+    { (uint8_t)DNAC_CFG_HF2_ACTIVE,              DNAC_CFG_HF2_ACTIVE_ON },
+    { (uint8_t)DNAC_CFG_HF3_ACTIVE,              DNAC_CFG_HF3_ACTIVE_ON },
+    { (uint8_t)DNAC_CFG_RULESET_GEN2,            DNAC_CFG_RULESET_GEN2_D2 },
+    { (uint8_t)DNAC_CFG_EVM_ACTIVE,              DNAC_CFG_EVM_ACTIVE_D },
+    { (uint8_t)DNAC_CFG_DELEGATE_NAME_REQUIRED,
+      DNAC_CFG_DELEGATE_NAME_REQUIRED_ON },
+    { (uint8_t)DNAC_CFG_RULESET_GEN_ROLES,       DNAC_CFG_RULESET_GEN_ROLES_D },
+    { (uint8_t)DNAC_CFG_RULESET_GEN_ROOTS,       DNAC_CFG_RULESET_GEN_ROOTS_D },
+    { (uint8_t)DNAC_CFG_MLDSA_ACTIVE,            DNAC_CFG_MLDSA_ACTIVE_D },
+    { (uint8_t)DNAC_CFG_RULESET_GEN_TRIE,        DNAC_CFG_RULESET_GEN_TRIE_D },
+    { (uint8_t)DNAC_CFG_RULESET_GEN_SLASH,       DNAC_CFG_RULESET_GEN_SLASH_D },
+    { (uint8_t)DNAC_CFG_RULESET_GEN_GOV,         DNAC_CFG_RULESET_GEN_GOV_D },
+};
+
+/* The governed ids (their values are the operator's, judged by the
+ * existing scalar rules) and the compiled default the config tool writes
+ * where the operator names none. Birth-generation independent for now. */
+static const gen_v7_row_t GEN_V7_GOVERNED[] = {
+    { (uint8_t)DNAC_CFG_TARGET_ACTIVE_COUNT, DNAC_TARGET_ACTIVE_DEFAULT },
+    { (uint8_t)DNAC_CFG_NAME_PRICE_3P,       DNAC_NAME_PRICE_3P_DEFAULT },
+    { (uint8_t)DNAC_CFG_NAME_PRICE_4P,       DNAC_NAME_PRICE_4P_DEFAULT },
+    { (uint8_t)DNAC_CFG_NAME_PRICE_5P,       DNAC_NAME_PRICE_5P_DEFAULT },
+    { (uint8_t)DNAC_CFG_NAME_PRICE_6P,       DNAC_NAME_PRICE_6P_DEFAULT },
+    { (uint8_t)DNAC_CFG_EVM_BLOCK_GAS_LIMIT,
+      DNAC_EVM_BLOCK_GAS_LIMIT_DEFAULT },
+    { (uint8_t)DNAC_CFG_STAKE_MIN,           DNAC_HF6_STAKE_MIN_DEFAULT },
+    { (uint8_t)DNAC_CFG_POWER_CAP_BPS,       DNAC_HF6_POWER_CAP_BPS_DEFAULT },
+    { (uint8_t)DNAC_CFG_STORAGE_BOND,        DNAC_HF6_STORAGE_BOND_DEFAULT },
+    { (uint8_t)DNAC_CFG_STORAGE_COPIES,      DNAC_STORAGE_COPIES_DEFAULT },
+};
+#define GEN_V7_N_SWITCH_B8 (sizeof(GEN_V7_SWITCH_B8) / sizeof(GEN_V7_SWITCH_B8[0]))
+#define GEN_V7_N_GOVERNED  (sizeof(GEN_V7_GOVERNED) / sizeof(GEN_V7_GOVERNED[0]))
+
+_Static_assert(GEN_V7_N_SWITCH_B8 + GEN_V7_N_GOVERNED ==
+                   21 && 21 <= NODUS_V2_GEN_MAX_PARAM_ROWS,
+               "D1 V7-8: birth 8 carries 11 switch + 10 governed rows");
+
+/* The switch table of a birth generation; NULL when this binary has none
+ * (an unaccepted birth generation). */
+static const gen_v7_row_t *gen_v7_switch_table(uint32_t birth, size_t *n) {
+    if (birth == (uint32_t)NODUS_RT_GEN_GOV) {
+        *n = GEN_V7_N_SWITCH_B8;
+        return GEN_V7_SWITCH_B8;
+    }
+    *n = 0;
+    return NULL;
+}
+
+/* The accepted birth generations of this build: a generation with a
+ * compiled table, and not above the newest generation compiled in (a
+ * non-EVM build has NODUS_RT_GEN_MAX = 2 and so accepts none). */
+static int gen_v7_birth_ok(uint32_t birth) {
+    size_t n = 0;
+    if (!gen_v7_switch_table(birth, &n) || birth > (uint32_t)NODUS_RT_GEN_MAX) {
+        QGP_LOG_ERROR(LOG_TAG, "birth_generation %u is not a generation "
+                      "this build can be born at (accepted: %u, and not "
+                      "above the compiled maximum %u)", (unsigned)birth,
+                      (unsigned)NODUS_RT_GEN_GOV,
+                      (unsigned)NODUS_RT_GEN_MAX);
+        return 0;
+    }
+    return 1;
+}
+
+/* The registry records a birth-generation derivation writes, as pins.
+ * SYSTEM and CORE: the birth generation's own entries. EVM: the newest
+ * generation <= birth whose table slice HAS an EVM entry (generations 4-8
+ * have no EVM slot; generation 3's is the one the activation digest uses)
+ * — walked DOWN FROM THE BIRTH GENERATION, never from NODUS_RT_GEN_MAX.
+ * @return the pin count (2 or 3) / -1 (a missing SYSTEM or CORE entry). */
+static int gen_v7_compiled_pins(uint32_t birth, nodus_v2_gen_pin_t *out,
+                                size_t cap) {
+    static const uint32_t DOMAINS[] = { DNA_DOMAIN_SYSTEM, DNA_DOMAIN_CORE,
+                                        DNA_DOMAIN_EVM };
+    size_t n = 0;
+    for (size_t d = 0; d < sizeof(DOMAINS) / sizeof(DOMAINS[0]); d++) {
+        const nodus_domain_runtime_t *rt = NULL;
+        if (DOMAINS[d] == DNA_DOMAIN_EVM) {
+            for (uint32_t g = birth; g >= 1 && !rt; g--)
+                rt = nodus_runtime_for_generation(g, DOMAINS[d]);
+        } else {
+            rt = nodus_runtime_for_generation(birth, DOMAINS[d]);
+            if (!rt) return -1;
+        }
+        if (!rt) continue;                     /* no EVM slot up to birth */
+        if (n >= cap) return -1;
+        nodus_v2_gen_pin_t *p = &out[n++];
+        memset(p, 0, sizeof(*p));
+        p->domain_id       = rt->domain_id;
+        p->runtime_kind    = rt->runtime_kind;
+        p->runtime_abi     = rt->runtime_abi;
+        p->ruleset_version = rt->ruleset_version;
+        memcpy(p->ruleset_hash, rt->ruleset_hash, DNA_DOM_HASH_LEN);
+    }
+    return (int)n;
+}
+
+/* Is `id` one of the governed ids? (index into GEN_V7_GOVERNED or -1) */
+static int gen_v7_governed_idx(uint8_t id) {
+    for (size_t i = 0; i < GEN_V7_N_GOVERNED; i++)
+        if (GEN_V7_GOVERNED[i].id == id) return (int)i;
+    return -1;
+}
+
+/* Under versions 5 and 6 every version-7 field is ZERO: the encodings
+ * have no place for them, and a nonzero value silently dropped would be
+ * a document that lies (the unlock_block precedent). */
+static int gen_v7_ext_is_zero(const nodus_v2_gen_config_t *cfg) {
+    if (cfg->birth_generation != 0 || cfg->pin_count != 0 ||
+        cfg->param_row_count != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "version %u has no place for the version-7 "
+                      "extension (birth_generation %u, %u pins, %u param "
+                      "rows) — refusing rather than dropping it",
+                      (unsigned)cfg->config_version,
+                      (unsigned)cfg->birth_generation,
+                      (unsigned)cfg->pin_count,
+                      (unsigned)cfg->param_row_count);
+        return 0;
+    }
+    for (uint16_t i = 0; i < cfg->n_validators &&
+                         i < NODUS_V2_GEN_MAX_VALIDATORS; i++)
+        for (size_t b = 0; b < GEN_V7_OWNER_LEN; b++)
+            if (cfg->validators[i].owner[b] != 0) {
+                QGP_LOG_ERROR(LOG_TAG, "validator[%u] carries an owner but "
+                              "version %u has no field for it", (unsigned)i,
+                              (unsigned)cfg->config_version);
+                return 0;
+            }
+    return 1;
+}
+
+/* THE VERSION-7 RULES (plan D1, D6; run by gen_plan_build, so by every
+ * encoder caller — the derivation, the chain-id computation, the joiner's
+ * pin precheck and the stored reader at every open):
+ *   · the birth generation is one this build accepts;
+ *   · every validator's owner is not all-zero;
+ *   · the pins EQUAL the compiled identity tuples of the records the
+ *     derivation registers for that generation (the closure of the build
+ *     identity, bound into the chain id by value);
+ *   · the parameter rows are strictly ascending, are EXACTLY the switch
+ *     ids of the birth generation with their compiled literals plus the
+ *     governed ids each once with a value the existing scalar rules
+ *     accept; any other id (0, 5, 6, retired 1 2 3 16, the economic band)
+ *     is refused;
+ *   · from generation 7 the evidence parameters are the vote-bound ones
+ *     (a late-born chain has no generation-7 edge to install them).
+ * A list that is out of order or has a duplicate is REFUSED, never
+ * sorted: one document, one encoding. */
+static int gen_v7_rules(const nodus_v2_gen_config_t *cfg) {
+    if (!gen_v7_birth_ok(cfg->birth_generation)) return -1;
+    const uint32_t birth = cfg->birth_generation;
+
+    for (uint16_t i = 0; i < cfg->n_validators &&
+                         i < NODUS_V2_GEN_MAX_VALIDATORS; i++) {
+        int allz = 1;
+        for (size_t b = 0; b < GEN_V7_OWNER_LEN && allz; b++)
+            if (cfg->validators[i].owner[b] != 0) allz = 0;
+        if (allz) {
+            QGP_LOG_ERROR(LOG_TAG, "validator[%u]: all-zero owner — the "
+                          "owner of the self-delegation is the operator's "
+                          "Foundation key layout input (V7-2)", (unsigned)i);
+            return -1;
+        }
+    }
+
+    /* ── closure: the pins ─────────────────────────────────────────── */
+    nodus_v2_gen_pin_t want[NODUS_V2_GEN_MAX_PINS];
+    int n_want = gen_v7_compiled_pins(birth, want, NODUS_V2_GEN_MAX_PINS);
+    if (n_want < 0) {
+        QGP_LOG_ERROR(LOG_TAG, "no compiled identity tuple for generation "
+                      "%u — cannot close the build identity", (unsigned)birth);
+        return -1;
+    }
+    if (cfg->pin_count != (uint8_t)n_want) {
+        QGP_LOG_ERROR(LOG_TAG, "pin_count %u != the %d registry records a "
+                      "generation-%u derivation writes (V7-5)",
+                      (unsigned)cfg->pin_count, n_want, (unsigned)birth);
+        return -1;
+    }
+    for (int i = 0; i < n_want; i++) {
+        const nodus_v2_gen_pin_t *g = &cfg->pins[i], *w = &want[i];
+        if (g->domain_id != w->domain_id ||
+            g->runtime_kind != w->runtime_kind ||
+            g->runtime_abi != w->runtime_abi ||
+            g->ruleset_version != w->ruleset_version ||
+            memcmp(g->ruleset_hash, w->ruleset_hash,
+                   DNA_DOM_HASH_LEN) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "pin[%d] (domain %u, ruleset_version %u) "
+                          "is not this build's compiled identity tuple for "
+                          "generation %u — the document was written for a "
+                          "different rule set (V7-6)", i,
+                          (unsigned)g->domain_id,
+                          (unsigned)g->ruleset_version, (unsigned)birth);
+            return -1;
+        }
+    }
+
+    /* ── closure: the parameter rows ───────────────────────────────── */
+    size_t n_sw = 0;
+    const gen_v7_row_t *sw = gen_v7_switch_table(birth, &n_sw);
+    if (cfg->param_row_count != n_sw + GEN_V7_N_GOVERNED ||
+        cfg->param_row_count > NODUS_V2_GEN_MAX_PARAM_ROWS) {
+        QGP_LOG_ERROR(LOG_TAG, "param_row_count %u != the %zu rows a "
+                      "generation-%u document carries (%zu switch + %zu "
+                      "governed, V7-7)", (unsigned)cfg->param_row_count,
+                      n_sw + GEN_V7_N_GOVERNED, (unsigned)birth, n_sw,
+                      GEN_V7_N_GOVERNED);
+        return -1;
+    }
+    for (uint16_t i = 0; i < cfg->param_row_count; i++) {
+        const nodus_v2_gen_param_row_t *r = &cfg->param_rows[i];
+        if (i > 0 && r->param_id <= cfg->param_rows[i - 1].param_id) {
+            QGP_LOG_ERROR(LOG_TAG, "param row %u: id %u is not strictly "
+                          "above the previous id %u — a duplicate or "
+                          "out-of-order row is refused, never sorted "
+                          "(V7-8)", (unsigned)i, (unsigned)r->param_id,
+                          (unsigned)cfg->param_rows[i - 1].param_id);
+            return -1;
+        }
+        const gen_v7_row_t *s = NULL;
+        for (size_t k = 0; k < n_sw && !s; k++)
+            if (sw[k].id == r->param_id) s = &sw[k];
+        if (s) {
+            if (s->value == 0 || r->value != s->value) {
+                QGP_LOG_ERROR(LOG_TAG, "param row %u: switch id %u carries "
+                              "0x%016llx, this build's compiled literal is "
+                              "0x%016llx — the document was written for a "
+                              "different build (V7-8)", (unsigned)i,
+                              (unsigned)r->param_id,
+                              (unsigned long long)r->value,
+                              (unsigned long long)s->value);
+                return -1;
+            }
+        } else if (gen_v7_governed_idx(r->param_id) >= 0) {
+            /* The existing scalar rules, through their one authority,
+             * with a fixed LEGAL window (signed 1, valid_before 2,
+             * effective 0, nonce 0) so only the value's bounds can fail. */
+            if (nodus_chain_config_scalar_rules(r->param_id, r->value, 1, 2,
+                                                0, 0) != 0) {
+                QGP_LOG_ERROR(LOG_TAG, "param row %u: governed id %u value "
+                              "%llu is refused by the scalar rules (V7-8)",
+                              (unsigned)i, (unsigned)r->param_id,
+                              (unsigned long long)r->value);
+                return -1;
+            }
+        } else {
+            QGP_LOG_ERROR(LOG_TAG, "param row %u: id %u is neither a "
+                          "generation-%u switch id nor a governed id — "
+                          "refused (V7-8)", (unsigned)i,
+                          (unsigned)r->param_id, (unsigned)birth);
+            return -1;
+        }
+    }
+    /* Ascending + every row a member + the exact count == the exact set
+     * (a missing member would force a duplicate or foreign row above). */
+
+    /* ── D6: the evidence parameters from generation 7 on ─────────── */
+    if (birth >= (uint32_t)NODUS_RT_GEN_SLASH &&
+        (cfg->consensus_params.evidence.max_age_num_blocks !=
+             (int64_t)DNAC_HF10_MAX_AGE_BLOCKS ||
+         cfg->consensus_params.evidence.max_age_duration_ns !=
+             (int64_t)DNAC_HF10_MAX_AGE_DURATION_NS)) {
+        QGP_LOG_ERROR(LOG_TAG, "evidence max_age_num_blocks %lld / "
+                      "max_age_duration_ns %lld != the generation-7 "
+                      "vote-bound %lld / %lld (D6)",
+                      (long long)cfg->consensus_params.evidence.max_age_num_blocks,
+                      (long long)cfg->consensus_params.evidence.max_age_duration_ns,
+                      (long long)DNAC_HF10_MAX_AGE_BLOCKS,
+                      (long long)DNAC_HF10_MAX_AGE_DURATION_NS);
+        return -1;
+    }
+    return 0;
+}
+
+int nodus_witness_v2_gen_v7_fill_closure(nodus_v2_gen_config_t *cfg) {
+    if (!cfg) return -1;
+    if (cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V7) {
+        QGP_LOG_ERROR(LOG_TAG, "version-7 closure requested for version %u",
+                      (unsigned)cfg->config_version);
+        return -1;
+    }
+    if (!gen_v7_birth_ok(cfg->birth_generation)) return -1;
+    const uint32_t birth = cfg->birth_generation;
+
+    /* pins */
+    nodus_v2_gen_pin_t pins[NODUS_V2_GEN_MAX_PINS];
+    int np = gen_v7_compiled_pins(birth, pins, NODUS_V2_GEN_MAX_PINS);
+    if (np < 0) return -1;
+
+    /* rows: the switch rows from the table, the governed rows from what
+     * the caller already named or the compiled default. Merged ascending
+     * (the ids are distinct by construction). */
+    size_t n_sw = 0;
+    const gen_v7_row_t *sw = gen_v7_switch_table(birth, &n_sw);
+    if (cfg->param_row_count > NODUS_V2_GEN_MAX_PARAM_ROWS) return -1;
+
+    nodus_v2_gen_param_row_t out[NODUS_V2_GEN_MAX_PARAM_ROWS];
+    size_t nout = 0;
+    uint8_t seen_gov[sizeof(GEN_V7_GOVERNED) / sizeof(GEN_V7_GOVERNED[0])];
+    memset(seen_gov, 0, sizeof(seen_gov));
+
+    for (uint16_t i = 0; i < cfg->param_row_count; i++) {
+        const nodus_v2_gen_param_row_t *r = &cfg->param_rows[i];
+        int gi = gen_v7_governed_idx(r->param_id);
+        /* The caller names GOVERNED values only; a switch row is this
+         * build's, and a repeat of any id is two values for one
+         * parameter — both refused, never dropped or last-wins. */
+        if (gi < 0 || seen_gov[gi]) {
+            QGP_LOG_ERROR(LOG_TAG, "param row id %u (value %llu) is not a "
+                          "governed id the caller may name, or is repeated",
+                          (unsigned)r->param_id,
+                          (unsigned long long)r->value);
+            return -1;
+        }
+        seen_gov[gi] = 1;
+        out[nout].param_id = r->param_id;
+        out[nout].value    = r->value;
+        nout++;
+    }
+    for (size_t g = 0; g < GEN_V7_N_GOVERNED; g++) {
+        if (seen_gov[g]) continue;
+        out[nout].param_id = GEN_V7_GOVERNED[g].id;
+        out[nout].value    = GEN_V7_GOVERNED[g].value;
+        nout++;
+    }
+    for (size_t k = 0; k < n_sw; k++) {
+        if (sw[k].value == 0) {
+            QGP_LOG_ERROR(LOG_TAG, "this build has no compiled literal for "
+                          "switch id %u (a D7 / D8 literal exists only for "
+                          "the epoch lengths and governance windows listed "
+                          "in dnac.h)", (unsigned)sw[k].id);
+            return -1;
+        }
+        out[nout].param_id = sw[k].id;
+        out[nout].value    = sw[k].value;
+        nout++;
+    }
+    if (nout != n_sw + GEN_V7_N_GOVERNED) return -1;   /* internal */
+    /* ascending by id: insertion sort over distinct ids */
+    for (size_t i = 1; i < nout; i++) {
+        nodus_v2_gen_param_row_t key = out[i];
+        size_t j = i;
+        while (j > 0 && out[j - 1].param_id > key.param_id) {
+            out[j] = out[j - 1];
+            j--;
+        }
+        out[j] = key;
+    }
+
+    cfg->pin_count = (uint8_t)np;
+    memset(cfg->pins, 0, sizeof(cfg->pins));
+    for (int i = 0; i < np; i++) cfg->pins[i] = pins[i];
+    memset(cfg->param_rows, 0, sizeof(cfg->param_rows));
+    for (size_t i = 0; i < nout; i++) cfg->param_rows[i] = out[i];
+    cfg->param_row_count = (uint16_t)nout;
+    return 0;
 }
 
 static int gen_plan_build(const nodus_v2_gen_config_t *cfg, gen_plan_t *p) {
@@ -525,11 +931,24 @@ static int gen_plan_build(const nodus_v2_gen_config_t *cfg, gen_plan_t *p) {
      * version-4 layout plus the genesis outputs — and version 4 is
      * refused the same way. */
     if (!gen_version_ok(cfg->config_version)) {
-        QGP_LOG_ERROR(LOG_TAG, "config_version %u is not 5 or 6 — the "
-                      "version-5/6 (cometbft + treasury pools + genesis "
+        QGP_LOG_ERROR(LOG_TAG, "config_version %u is not 5, 6 or 7 — the "
+                      "version-5/6/7 (cometbft + treasury pools + genesis "
                       "outputs) genesis document is the only config this "
-                      "build derives; refusing",
+                      "build understands; refusing",
                       (unsigned)cfg->config_version);
+        return -1;
+    }
+
+    /* ── mainnet genesis (plan D1): the version-7 rules, and the
+     * zero-extension rule of versions 5 and 6. Both run BEFORE anything
+     * is allocated, so every refusal here is a plain return. They sit in
+     * gen_plan_build — the one gate every encoder caller passes — so the
+     * derivation, the chain-id computation, the joiner's pin precheck and
+     * the stored reader at every open all refuse a document whose closure
+     * values differ from this binary's compiled ones. */
+    if (cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7) {
+        if (gen_v7_rules(cfg) != 0) return -1;
+    } else if (!gen_v7_ext_is_zero(cfg)) {
         return -1;
     }
 
@@ -886,9 +1305,10 @@ static int gen_plan_build(const nodus_v2_gen_config_t *cfg, gen_plan_t *p) {
             return -1;
         }
         /* HF-10 vesting lock: 0 .. INT64_MAX (the utxo_set INTEGER
-         * column), and only a version-6 document has a place to carry
-         * it — a nonzero lock under version 5 would be silently dropped
-         * by the encoding, so it is refused here instead. */
+         * column), and only a version-6 or version-7 document has a
+         * place to carry it — a nonzero lock under version 5 would be
+         * silently dropped by the encoding, so it is refused here
+         * instead (plan §13 C-2: the gate is "version >= 6"). */
         if (o->unlock_block > (uint64_t)INT64_MAX) {
             QGP_LOG_ERROR(LOG_TAG, "genesis output %u: unlock_block %llu "
                           "above INT64_MAX", (unsigned)i,
@@ -897,10 +1317,10 @@ static int gen_plan_build(const nodus_v2_gen_config_t *cfg, gen_plan_t *p) {
             return -1;
         }
         if (o->unlock_block != 0 &&
-            cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V6) {
+            cfg->config_version < NODUS_V2_GEN_CONFIG_VERSION_V6) {
             QGP_LOG_ERROR(LOG_TAG, "genesis output %u: unlock_block %llu "
-                          "needs config_version 6 (version %u has no field "
-                          "for it)", (unsigned)i,
+                          "needs config_version 6 or 7 (version %u has no "
+                          "field for it)", (unsigned)i,
                           (unsigned long long)o->unlock_block,
                           (unsigned)cfg->config_version);
             gen_plan_free(p);
@@ -1045,8 +1465,14 @@ static int gen_encode_planned(const nodus_v2_gen_config_t *cfg,
     if (!cfg || !plan || !out || !out_len) return -1;
 
     const size_t alloc_enc_len = 2 + NODUS_V2_GEN_SRCID_LEN + 8 + 64;
+    /* Version 7 (V7-2): every validator entry ends with its 64-byte
+     * owner; versions 5 and 6 keep the entry width they always had. */
+    const size_t val_enc_len =
+        GEN_VAL_ENC_LEN +
+        (cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7
+             ? GEN_V7_OWNER_LEN : 0);
     size_t need = GEN_CFG_HEAD_LEN +
-                  (size_t)cfg->n_validators * GEN_VAL_ENC_LEN + 4 +
+                  (size_t)cfg->n_validators * val_enc_len + 4 +
                   plan->n_leaves * alloc_enc_len;
 
     uint8_t *buf = calloc(1, need);
@@ -1085,6 +1511,13 @@ static int gen_encode_planned(const nodus_v2_gen_config_t *cfg,
         p += DNAC_FINGERPRINT_SIZE;
         put_be64(p, v->self_stake);        p += 8;
         put_be16(p, v->commission_bps);    p += 2;
+        if (cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7) {
+            /* V7-2: the owner, appended at the END of the entry (the
+             * unlock_block precedent: a new field never moves an old
+             * one). gen_plan_build has proved it is not all-zero. */
+            memcpy(p, v->owner, GEN_V7_OWNER_LEN);
+            p += GEN_V7_OWNER_LEN;
+        }
     }
 
     put_be32(p, (uint32_t)plan->n_leaves); p += 4;
@@ -1553,7 +1986,7 @@ int nodus_witness_v2_gen_seed_outputs(
         /* Same two lock rules gen_plan_build enforces on the document. */
         if (o->unlock_block > (uint64_t)INT64_MAX ||
             (o->unlock_block != 0 &&
-             cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V6))
+             cfg->config_version < NODUS_V2_GEN_CONFIG_VERSION_V6))
             return -1;
         uint8_t nul[64];
         char owner_hex[QGP_FP_HEX_BUFFER];
@@ -1744,8 +2177,19 @@ static uint64_t v3_u64(v3rd_t *r) {
 static int gen_v3_shape_ok(const nodus_v2_gen_config_t *cfg) {
     if (!cfg) return -1;
     if (!gen_version_ok(cfg->config_version)) {
-        QGP_LOG_ERROR(LOG_TAG, "config_version %u is not the version-5/6 "
+        QGP_LOG_ERROR(LOG_TAG, "config_version %u is not the version-5/6/7 "
                       "document's", (unsigned)cfg->config_version);
+        return -1;
+    }
+    /* The version-7 lists are read below by count: a count above the
+     * array capacity is not WRITABLE (it would read past the array). */
+    if (cfg->pin_count > NODUS_V2_GEN_MAX_PINS ||
+        cfg->param_row_count > NODUS_V2_GEN_MAX_PARAM_ROWS) {
+        QGP_LOG_ERROR(LOG_TAG, "pin_count %u / param_row_count %u exceeds "
+                      "the array bounds %u / %u", (unsigned)cfg->pin_count,
+                      (unsigned)cfg->param_row_count,
+                      (unsigned)NODUS_V2_GEN_MAX_PINS,
+                      (unsigned)NODUS_V2_GEN_MAX_PARAM_ROWS);
         return -1;
     }
     if (cfg->n_genesis_outputs > NODUS_V2_GEN_MAX_GENOUTS) {
@@ -1813,7 +2257,9 @@ static int gen_v3_tail_len(const nodus_v2_gen_config_t *cfg, size_t *out) {
     n += (size_t)NODUS_V2_GEN_TREASURY_POOLS * (4 + 8); /* W-A treasury  */
     n += 8 + 8;                              /* W-C gas price, TC fee    */
     n += 4 + (size_t)cfg->n_genesis_outputs *
-             gen_genout_enc_len(cfg->config_version);  /* v5/v6 outputs */
+             gen_genout_enc_len(cfg->config_version);  /* v5/v6/v7 outputs */
+    if (cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7)
+        n += gen_v7_ext_len(cfg);            /* V7-4 .. V7-8             */
     *out = n;
     return 0;
 }
@@ -1836,9 +2282,9 @@ static int gen_v3_encode_planned(const nodus_v2_gen_config_t *cfg,
     if (gen_v3_shape_ok(cfg) != 0) return -1;
 
     /* THE BODY is gen_encode_planned's output. It writes
-     * cfg->config_version, which reads 5 here (gen_v3_shape_ok above
-     * refuses any other) — D-18 rev 4's version-2 body differed only in
-     * that field (the version-2 encoder itself is deleted, P4). */
+     * cfg->config_version, which reads 5, 6 or 7 here (gen_v3_shape_ok
+     * above refuses any other) — D-18 rev 4's version-2 body differed
+     * only in that field (the version-2 encoder itself is deleted, P4). */
     uint8_t *body = NULL;
     size_t   body_len = 0;
     if (gen_encode_planned(cfg, plan, &body, &body_len) != 0) return -1;
@@ -1933,11 +2379,35 @@ static int gen_v3_encode_planned(const nodus_v2_gen_config_t *cfg,
     for (uint32_t i = 0; i < cfg->n_genesis_outputs; i++) {
         memcpy(p, cfg->genesis_outputs[i].owner, 64);            p += 64;
         put_be64(p, cfg->genesis_outputs[i].amount);             p += 8;
-        /* HF-10 (config_version 6): the vesting lock, appended at the end
-         * of the entry. Under version 5 nothing is written, so a
+        /* HF-10 (config_version 6 and 7): the vesting lock, appended at
+         * the end of the entry. Under version 5 nothing is written, so a
          * version-5 document keeps its exact bytes. */
-        if (cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V6) {
+        if (cfg->config_version >= NODUS_V2_GEN_CONFIG_VERSION_V6) {
             put_be64(p, cfg->genesis_outputs[i].unlock_block);   p += 8;
+        }
+    }
+
+    /* Mainnet genesis (config_version 7, plan D1): V7-4 .. V7-8, after the
+     * last genesis output — birth generation, the pins and the parameter
+     * rows, each list in the order the caller holds it (gen_plan_build
+     * has proved ascending, so there is nothing for the encoder to
+     * sort). Versions 5 and 6 write nothing here. */
+    if (cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7) {
+        put_be32(p, cfg->birth_generation);                      p += 4;
+        *p++ = cfg->pin_count;
+        for (uint8_t i = 0; i < cfg->pin_count; i++) {
+            const nodus_v2_gen_pin_t *pn = &cfg->pins[i];
+            put_be32(p, pn->domain_id);                          p += 4;
+            *p++ = pn->runtime_kind;
+            put_be32(p, pn->runtime_abi);                        p += 4;
+            put_be32(p, pn->ruleset_version);                    p += 4;
+            memcpy(p, pn->ruleset_hash, DNA_DOM_HASH_LEN);
+            p += DNA_DOM_HASH_LEN;
+        }
+        put_be16(p, cfg->param_row_count);                       p += 2;
+        for (uint16_t i = 0; i < cfg->param_row_count; i++) {
+            *p++ = cfg->param_rows[i].param_id;
+            put_be64(p, cfg->param_rows[i].value);               p += 8;
         }
     }
 
@@ -1975,10 +2445,20 @@ int nodus_witness_v2_gen_v3_encode(const nodus_v2_gen_config_t *cfg,
 
 int nodus_witness_v2_gen_chain_id(const nodus_v2_gen_config_t *cfg,
                                   uint8_t out32[NODUS_V2_GEN_CHAIN_ID_LEN]) {
-    if (!out32) return -1;
+    if (!out32 || !cfg) return -1;
+    /* THE ONE VERSION BRANCH of the chain-id rule (plan D1, operator
+     * 2026-12-11 "1 a+ kapatma"). Versions 5 and 6: the preimage keeps
+     * app_hash ("ORDER IS THE SPEC" — the testnet's chain ids). Version 7:
+     * app_hash is blanked as well, so the id is known BEFORE the ledger
+     * genesis (the genesis state holds validator ids derived from it) and
+     * equals source_commit[0..31]. Every recomputation — the stored
+     * reader's check 4, the producer, the read-back and the joiner's pin
+     * precheck — goes through this function. */
+    const int zero_app_hash =
+        (cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7) ? 1 : 0;
     uint8_t *buf = NULL;
     size_t   len = 0;
-    if (gen_v3_encode_flags(cfg, /*zero_chain_id=*/1, /*zero_app_hash=*/0,
+    if (gen_v3_encode_flags(cfg, /*zero_chain_id=*/1, zero_app_hash,
                             &buf, &len) != 0)
         return -1;
     uint8_t full[64];
@@ -2038,8 +2518,8 @@ int nodus_witness_v2_gen_v3_decode(const uint8_t *buf, size_t len,
     if (r.err) return -1;
     if (!gen_version_ok(cfg_out->config_version)) {
         QGP_LOG_ERROR(LOG_TAG, "genesis document: config_version %u is not "
-                      "5 or 6 — a version-4 (or older) encoding is not a "
-                      "prefix of this document",
+                      "5, 6 or 7 — a version-4 (or older) encoding is not "
+                      "a prefix of this document",
                       (unsigned)cfg_out->config_version);
         return -1;
     }
@@ -2067,12 +2547,17 @@ int nodus_witness_v2_gen_v3_decode(const uint8_t *buf, size_t len,
         const uint8_t *fp  = v3_take(&r, DNAC_FINGERPRINT_SIZE);
         uint64_t stake = v3_u64(&r);
         uint16_t comm  = v3_u16(&r);
+        /* V7-2: the owner closes each version-7 entry. */
+        const uint8_t *own =
+            (cfg_out->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7)
+                ? v3_take(&r, GEN_V7_OWNER_LEN) : NULL;
         if (r.err) return -1;
         memcpy(v->pubkey, pk, DNAC_PUBKEY_SIZE);
         memcpy(v->unstake_destination_pubkey, upk, DNAC_PUBKEY_SIZE);
         memcpy(v->unstake_destination_fp, fp, DNAC_FINGERPRINT_SIZE);
         v->self_stake     = stake;
         v->commission_bps = comm;
+        if (own) memcpy(v->owner, own, GEN_V7_OWNER_LEN);
     }
 
     cfg_out->n_allocs = v3_u32(&r);
@@ -2275,13 +2760,61 @@ int nodus_witness_v2_gen_v3_decode(const uint8_t *buf, size_t len,
             if (r.err || !ow) { free(allocs); return -1; }
             memcpy(cfg_out->genesis_outputs[i].owner, ow, 64);
             cfg_out->genesis_outputs[i].amount = amt;
-            /* HF-10: the version-6 entry carries its lock (RANGE is
-             * gen_plan_build's); a version-5 entry has none. */
-            if (cfg_out->config_version == NODUS_V2_GEN_CONFIG_VERSION_V6) {
+            /* HF-10: the version-6 and version-7 entry carries its lock
+             * (RANGE is gen_plan_build's); a version-5 entry has none. */
+            if (cfg_out->config_version >= NODUS_V2_GEN_CONFIG_VERSION_V6) {
                 uint64_t ub = v3_u64(&r);
                 if (r.err) { free(allocs); return -1; }
                 cfg_out->genesis_outputs[i].unlock_block = ub;
             }
+        }
+    }
+
+    /* Mainnet genesis (config_version 7): V7-4 .. V7-8. The two COUNTS
+     * size fixed arrays, so they are bounded against the config's own
+     * capacity BEFORE any element is read into it (plan §13 C-3, the
+     * genesis-output count above is the precedent). Everything else —
+     * the birth generation, the pins, the parameter rows — is the shared
+     * rules' (gen_plan_build, gen_v7_rules): the decoder reads what is a
+     * document, the rules decide what is derivable. */
+    if (cfg_out->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7) {
+        cfg_out->birth_generation = v3_u32(&r);
+        const uint8_t *pc = v3_take(&r, 1);
+        if (r.err || !pc) { free(allocs); return -1; }
+        if (*pc > NODUS_V2_GEN_MAX_PINS) {
+            QGP_LOG_ERROR(LOG_TAG, "genesis document: %u pins exceeds %u",
+                          (unsigned)*pc, (unsigned)NODUS_V2_GEN_MAX_PINS);
+            free(allocs);
+            return -1;
+        }
+        cfg_out->pin_count = *pc;
+        for (uint8_t i = 0; i < cfg_out->pin_count; i++) {
+            nodus_v2_gen_pin_t *pn = &cfg_out->pins[i];
+            pn->domain_id       = v3_u32(&r);
+            const uint8_t *rk   = v3_take(&r, 1);
+            pn->runtime_abi     = v3_u32(&r);
+            pn->ruleset_version = v3_u32(&r);
+            const uint8_t *rh   = v3_take(&r, DNA_DOM_HASH_LEN);
+            if (r.err || !rk || !rh) { free(allocs); return -1; }
+            pn->runtime_kind = *rk;
+            memcpy(pn->ruleset_hash, rh, DNA_DOM_HASH_LEN);
+        }
+        uint16_t nrows = v3_u16(&r);
+        if (r.err) { free(allocs); return -1; }
+        if (nrows > NODUS_V2_GEN_MAX_PARAM_ROWS) {
+            QGP_LOG_ERROR(LOG_TAG, "genesis document: %u parameter rows "
+                          "exceeds %u", (unsigned)nrows,
+                          (unsigned)NODUS_V2_GEN_MAX_PARAM_ROWS);
+            free(allocs);
+            return -1;
+        }
+        cfg_out->param_row_count = nrows;
+        for (uint16_t i = 0; i < nrows; i++) {
+            const uint8_t *id = v3_take(&r, 1);
+            uint64_t val = v3_u64(&r);
+            if (r.err || !id) { free(allocs); return -1; }
+            cfg_out->param_rows[i].param_id = *id;
+            cfg_out->param_rows[i].value    = val;
         }
     }
 
@@ -2402,8 +2935,8 @@ int nodus_witness_v2_gen_v3_fill_comet_rows(nodus_v2_gen_config_t *cfg) {
 int nodus_witness_v2_gen_v3_validate(const nodus_v2_gen_config_t *cfg) {
     if (!cfg) return -1;
     if (!gen_version_ok(cfg->config_version)) {
-        QGP_LOG_ERROR(LOG_TAG, "config_version %u is not 5 or 6 — this is "
-                      "not a version-5/6 config",
+        QGP_LOG_ERROR(LOG_TAG, "config_version %u is not 5, 6 or 7 — this is "
+                      "not a version-5/6/7 config",
                       (unsigned)cfg->config_version);
         return -1;
     }
@@ -2790,7 +3323,21 @@ int nodus_witness_v2_gen_stored_doc(nodus_witness_t *w,
          * anyone who can write the row chooses; recomputing it makes the
          * row's 32 bytes a CHECKSUM of the other ~56 KB rather than an
          * assertion. A one-byte edit anywhere — including in the field
-         * itself — is a refusal, not a different chain id. */
+         * itself — is a refusal, not a different chain id.
+         *
+         * VERSION 7 (plan D12 item 2): the sentence above holds for every
+         * byte EXCEPT the app_hash field. nodus_witness_v2_gen_chain_id
+         * blanks app_hash in a version-7 preimage (the id must exist
+         * before the genesis state does), so this check proves the
+         * chain_id field and every other field of a stored version-7
+         * document and no longer detects an altered app_hash field. That
+         * field is detected by preflight check 5
+         * (NODUS_V2_PF_GENESIS_APP_HASH_MISMATCH, which blocks arming of
+         * ingress) and by InitChain at height 0, and for a joiner by the
+         * derive-and-compare of the bundle adopt. The precondition for the
+         * edit is write access to this node's own database, which already
+         * permits equal or greater harm — a contract change, not a new
+         * attack. */
         uint8_t recomputed[NODUS_V2_GEN_CHAIN_ID_LEN];
         if (nodus_witness_v2_gen_chain_id(cfg, recomputed) != 0) {
             QGP_LOG_ERROR(LOG_TAG, "%s", "the stored genesis document's "
@@ -2855,6 +3402,22 @@ int nodus_witness_v2_gen_seed_from_doc(nodus_witness_t *w2,
     if (!w2 || !w2->db || !cfg || !manifest_out || !manifest_len || !vsh_out)
         return -1;
     *manifest_len = 0;
+
+    /* FAIL CLOSED ON VERSION 7 (mainnet genesis, work package WP-1 → WP-2).
+     * The version-7 FORMAT exists (encode, decode, validate, chain id), but
+     * the derivation below is the generation-1 one: it ignores the owners,
+     * the pins and the parameter rows and would write a generation-1 ledger
+     * under a version-7 chain id. Until WP-2 writes the late-born state
+     * (plan D2-D8) no path of this build — the producer (derive_v3) or the
+     * joiner (bundle adopt) — may derive a version-7 document. WP-2
+     * REPLACES this refusal with the late-born derivation. */
+    if (cfg->config_version >= NODUS_V2_GEN_CONFIG_VERSION_V7) {
+        QGP_LOG_ERROR(LOG_TAG, "config_version %u: this build has no "
+                      "late-born derivation yet (mainnet genesis WP-2) — "
+                      "refusing to derive a version-7 document with the "
+                      "generation-1 seeder", (unsigned)cfg->config_version);
+        return -1;
+    }
 
     /* The document's own rules, whoever built it: a joiner decodes a
      * carried document and a decode accepts any well-formed bytes. */

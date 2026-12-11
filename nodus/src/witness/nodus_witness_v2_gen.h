@@ -75,9 +75,12 @@
  * two are not the same property:
  *
  *   A. INTO THE CHAIN ID. They are fields of the genesis document's body,
- *      so both the manifest's source_commit and the chain id (the hash
- *      of the completed document, `nodus_witness_v2_gen_chain_id`)
- *      change with them. (Under the deleted version-2 derivation the
+ *      so both the manifest's source_commit and the chain id
+ *      (`nodus_witness_v2_gen_chain_id`: for versions 5 and 6 the hash
+ *      of the completed document with only its own chain_id blanked;
+ *      for version 7 the hash of the document with chain_id AND
+ *      app_hash blanked — see the version-7 rule below, D12 item 5 of
+ *      the mainnet genesis plan) change with them. (Under the deleted version-2 derivation the
  *      route was source_commit → dna_bh2_genesis_block_id → chain id;
  *      the property is the same.)
  *      A mismatched build therefore derives a DIFFERENT CHAIN and cannot
@@ -130,11 +133,27 @@
  * (NODUS_V2_GEN_REWARD_DIVISOR_LOG2) and `payout_interval_epochs` must be
  * >= 1 (nodus_witness_v2_gen_v3_validate).
  *
- * ⚠ ONE INPUT THE CONFIG STILL DOES NOT FIX (stated, not hidden):
+ * ⚠ ONE INPUT THE CONFIG STILL DOES NOT FIX — VERSIONS 5 AND 6 (stated,
+ *   not hidden):
  *   The compiled SYSTEM/CORE ruleset_version / ruleset_hash pins reach
  *   the chain id through the domain manifests. Nothing here detects a
  *   build mismatch in those. BUILD IDENTITY REMAINS AN EXPLICIT TRUST
  *   ASSUMPTION for that leg.
+ *
+ * ⚠ VERSION 7 (mainnet genesis, plan D1 / D12 item 5) NARROWS THAT
+ *   ASSUMPTION; it does not remove it. A version-7 document carries the
+ *   build-only inputs the paragraph above names as fields of its body —
+ *   the ruleset identity pins of the registry records it writes (V7-6),
+ *   and the switch literals (V7-8, which include the EVM activation
+ *   digest and the generation vote literals) — and gen_plan_build refuses
+ *   a document whose pins or literals differ from THIS binary's compiled
+ *   values, at derivation, at the joiner's pin precheck and at every open
+ *   of the stored document. So those inputs are bound into the version-7
+ *   chain id BY VALUE. What stays an explicit trust assumption is the
+ *   derivation LOGIC itself, and any compiled input that reaches the
+ *   genesis state without being a field of the document or inside one
+ *   of its literals; the inventory of that residue is an open
+ *   investigation of the plan (U-10) and no list of it is asserted here.
  *
  * Config sort order controls `source_commit` ONLY. It does NOT control
  * the committed `validator_set_hash`: the committed snapshot order is
@@ -231,6 +250,35 @@ extern "C" {
  *  `_v3_defaults` still writes 5 — version 6 is chosen by the config. */
 #define NODUS_V2_GEN_CONFIG_VERSION_V6   6u
 
+/** Mainnet genesis (plan docs/plans/approved/2026-12-11-mainnet-genesis.md
+ *  D1; operator approval 2026-12-11 "onayliyorum" of the version-7 byte
+ *  table, the chain-id preimage and the record deltas of D12): the
+ *  version-6 document for a chain BORN at a rule-set generation, with
+ *  every hard fork active at its first block. It differs from version 6
+ *  in exactly four places (layout table in the VERSION 7 block below):
+ *    V7-2  every body validator entry ends with a 64-byte `owner`;
+ *    V7-3  genesis-output entries keep version 6's 80-byte form;
+ *    V7-4..V7-8  after the genesis outputs: `birth_generation` u32,
+ *                `pin_count` u8 + the pins (the compiled ruleset
+ *                identity of each registry record), `param_row_count`
+ *                u16 + the chain_config_history rows (the switch
+ *                literals and the governed values) written at height 0.
+ *  and in ONE rule: the chain id of a version-7 document is
+ *  SHA3-512(encoding with chain_id AND app_hash blanked)[0..31], which is
+ *  source_commit[0..31] byte for byte (versions 5 and 6 keep their rule:
+ *  app_hash INSIDE the chain-id preimage). A version-7 document is
+ *  derived by NO path of this build yet — nodus_witness_v2_gen_seed_from_doc
+ *  refuses it (work package WP-2 replaces that refusal). */
+#define NODUS_V2_GEN_CONFIG_VERSION_V7   7u
+
+/** Capacity of the version-7 pin list (registry records: SYSTEM, CORE,
+ *  EVM) and of the version-7 chain_config_history row list. Release
+ *  bounds of this builder sized above the birth-generation-8 sets (3 and
+ *  21); the strict decoder refuses a count above them BEFORE it writes
+ *  an array element (plan §13 C-3). */
+#define NODUS_V2_GEN_MAX_PINS            8u
+#define NODUS_V2_GEN_MAX_PARAM_ROWS      32u
+
 /** Upper bound on genesis outputs (a release bound of this builder, not a
  *  protocol value): the Foundation's pools need a handful; refuse rather
  *  than carry an unbounded list inside a ~255 KB config struct. */
@@ -264,7 +312,7 @@ extern "C" {
 typedef struct {
     uint8_t  owner[64];
     uint64_t amount;
-    /** HF-10 (config_version 6 only): the first height at which the coin
+    /** HF-10 (config_version 6 and 7): the first height at which the coin
      *  is NOT locked is unlock_block + 1 (the existing executor rule
      *  refuses a coin with unlock_block >= height). 0 = never locked.
      *  Range 0 .. INT64_MAX (an INTEGER column). MUST be 0 under
@@ -393,7 +441,43 @@ typedef struct {
     uint8_t  unstake_destination_fp[DNAC_FINGERPRINT_SIZE];/* 129  */
     uint64_t self_stake;         /* MUST equal DNAC_SELF_STAKE_AMOUNT   */
     uint16_t commission_bps;     /* 0 .. DNAC_COMMISSION_BPS_MAX        */
+    /** Version 7 only (V7-2): the 64-byte owner address of the
+     *  validator's self-delegation (the node/owner split of generation 4).
+     *  Not all-zero under version 7; MUST be all-zero under 5 and 6,
+     *  whose encodings have no place for it (refused by gen_plan_build,
+     *  never silently dropped — the unlock_block precedent). */
+    uint8_t  owner[64];
 } nodus_v2_gen_validator_t;
+
+/**
+ * Version 7 only (V7-6): one PIN — the identity tuple of one domain
+ * registry record the late-born genesis writes, as the document carries
+ * it (77 bytes on the wire: domain_id u32 BE ‖ runtime_kind u8 ‖
+ * runtime_abi u32 BE ‖ ruleset_version u32 BE ‖ ruleset_hash 64). Each
+ * pin must EQUAL the compiled tuple of the record the derivation
+ * registers (gen_plan_build refuses a document whose pins differ from
+ * this build's), so the ruleset identity is bound into the chain id by
+ * value instead of being a trust assumption about the build.
+ */
+typedef struct {
+    uint32_t domain_id;
+    uint8_t  runtime_kind;
+    uint32_t runtime_abi;
+    uint32_t ruleset_version;
+    uint8_t  ruleset_hash[64];   /* DNA_DOM_HASH_LEN */
+} nodus_v2_gen_pin_t;
+
+/**
+ * Version 7 only (V7-8): one chain_config_history row the late-born
+ * genesis writes at effective block 0 — param_id u8 ‖ value u64 BE on
+ * the wire (9 bytes). The switch ids of the birth generation carry the
+ * compiled literal; the governed ids carry the operator's (or the
+ * compiled default) value.
+ */
+typedef struct {
+    uint8_t  param_id;
+    uint64_t value;
+} nodus_v2_gen_param_row_t;
 
 /**
  * One genesis allocation — a distribution leaf, claimable from block 1.
@@ -472,7 +556,8 @@ typedef struct {
  * nodus_witness_t does, and it does so sooner than before.
  */
 typedef struct {
-    uint32_t config_version;     /* NODUS_V2_GEN_CONFIG_VERSION_V5 or V6 */
+    uint32_t config_version;     /* NODUS_V2_GEN_CONFIG_VERSION_V5, V6
+                                  * or V7                                */
     uint64_t total_supply_raw;   /* == Σ allocations + Σ self_stake
                                   * + reward_pool_initial + Σ treasury
                                   * (Rule P.2, tokenomics-v3 P2 + W-A)  */
@@ -592,6 +677,24 @@ typedef struct {
      * nodus_witness_v2_gen_seed_outputs. 0 outputs is legal. */
     uint32_t n_genesis_outputs;  /* 0 .. NODUS_V2_GEN_MAX_GENOUTS         */
     nodus_v2_gen_output_t genesis_outputs[NODUS_V2_GEN_MAX_GENOUTS];
+
+    /* ══ THE VERSION-7 EXTENSION (plan 2026-12-11-mainnet-genesis D1) ═════
+     * Written by the encoder, after the genesis outputs, ONLY when
+     * config_version == 7; ALL ZERO under 5 and 6 (any nonzero value
+     * there is refused by gen_plan_build — the encoding has no place for
+     * it). The validators' `owner` (V7-2) is the fifth field of this
+     * extension, kept inside each validator entry. */
+    uint32_t birth_generation;   /* V7-4: the rule-set generation the chain
+                                  * is born at; accepted set {8}, refused
+                                  * above NODUS_RT_GEN_MAX              */
+    uint8_t  pin_count;          /* V7-5: exactly the number of registry
+                                  * records the derivation writes       */
+    nodus_v2_gen_pin_t pins[NODUS_V2_GEN_MAX_PINS];     /* V7-6, ascending
+                                  * domain_id (SYSTEM 0, CORE 1, EVM 2) */
+    uint16_t param_row_count;    /* V7-7: the exact size of the required
+                                  * set for birth_generation            */
+    nodus_v2_gen_param_row_t param_rows[NODUS_V2_GEN_MAX_PARAM_ROWS];
+                                 /* V7-8, strictly ascending param_id   */
 } nodus_v2_gen_config_t;
 
 /*
@@ -647,7 +750,12 @@ typedef struct {
  * (count <= NODUS_V2_GEN_MAX_GENOUTS, owner not all-zero, amount 1 ..
  * INT64_MAX; counted by Rule P.2, excluded from total_claimable), every
  * genesis validator's unstake_destination_pubkey ALL ZERO — and
- * config_version == 5 (general multisig; 4 under W-A/W-C, 3 before).
+ * config_version in {5, 6, 7} (general multisig; 4 under W-A/W-C, 3
+ * before) and, for version 7, the whole version-7 rule set of D1 — the
+ * birth generation, the owners, the pins and the parameter rows
+ * EQUAL to this build's compiled values (the closure equalities), and
+ * the evidence parameters of D6 — and, for 5 and 6, every extension
+ * field ZERO.
  *
  * It does NOT check the version-3 tail (consensus protocol, genesis
  * time, parameters, Comet rows); a 0 here means "the shared rules pass",
@@ -746,6 +854,48 @@ int nodus_witness_v2_gen_is_pure(const char *db_path);
  *               amount              u64be   1 .. INT64_MAX
  *   (4 + 72 × count bytes; a version-5 document with no outputs is
  *    exactly 4 bytes longer than the version-4 one.)
+ *   ── config_version 6 (HF-10 vesting lock) ──
+ *   each genesis-output entry ends with unlock_block u64be (80 bytes).
+ *   ── config_version 7 (mainnet genesis, plan D1) — nothing else moves ──
+ *   V7-1  config_version = 7                                  (u32be)
+ *   V7-2  each BODY validator entry ends with owner[64] (after
+ *         commission_bps): 5 387 bytes instead of 5 323; not all-zero
+ *   V7-3  genesis-output entries are version 6's (owner ‖ amount ‖
+ *         unlock_block, 80 bytes)
+ *   V7-4  birth_generation          u32be   after the last genesis output;
+ *                                           accepted {8}, ≤ NODUS_RT_GEN_MAX
+ *   V7-5  pin_count                 u8      = the registry records written
+ *                                           (3 for birth ≥ 3)
+ *   V7-6  pins[pin_count]           ascending domain_id (0 SYSTEM,
+ *                                   1 CORE, 2 EVM), 77 bytes each:
+ *                                   domain_id u32be ‖ runtime_kind u8 ‖
+ *                                   runtime_abi u32be ‖
+ *                                   ruleset_version u32be ‖
+ *                                   ruleset_hash[64]; each EQUAL to the
+ *                                   compiled tuple (SYSTEM and CORE of the
+ *                                   birth generation; EVM of the newest
+ *                                   generation ≤ birth that has an EVM slot)
+ *   V7-7  param_row_count           u16be   = the exact size of the
+ *                                           required set (21 for birth 8)
+ *   V7-8  param_rows[count]         strictly ascending param_id, 9 bytes
+ *                                   each: param_id u8 ‖ value u64be. The
+ *                                   SWITCH ids of the birth generation
+ *                                   {7, 8, 9, 14, 17, 18, 22, 23, 24, 26,
+ *                                   27 for birth 8} carry the compiled
+ *                                   literal; the GOVERNED ids {4, 10, 11,
+ *                                   12, 13, 15, 19, 20, 21, 25}, each
+ *                                   exactly once, a value the existing
+ *                                   scalar rules accept; every other id
+ *                                   (0, 5, 6, 1, 2, 3, 16, 200-202) is
+ *                                   refused. A duplicate or out-of-order
+ *                                   id is REFUSED, never sorted.
+ *   (birth 8: 4 + 1 + 3 × 77 + 2 + 21 × 9 = 427 bytes, plus 64 per
+ *    validator.) Under versions 5 and 6 every extension field is zero and
+ *    a nonzero one is refused.
+ *   A version-7 document whose birth generation is ≥ 7 also carries
+ *   evidence.max_age_num_blocks == DNAC_HF10_MAX_AGE_BLOCKS and
+ *   evidence.max_age_duration == DNAC_HF10_MAX_AGE_DURATION_NS
+ *   (plan D6: a late-born chain has no generation-7 edge to install them).
  *
  * ── THE TWO HASHES, AND WHY THEY ZERO DIFFERENT FIELDS ────────────────
  *   chain_id      = SHA3-512(the whole encoding, tag included, with the
@@ -762,6 +912,27 @@ int nodus_witness_v2_gen_is_pure(const char *db_path);
  *
  * ORDER OF THE DERIVATION, therefore: source_commit → ledger genesis →
  * app_hash → chain_id → store the completed document.
+ *
+ * ── VERSION 7: THE CHAIN-ID PREIMAGE CHANGES (operator 2026-12-11, "1
+ *    a+ kapatma"; plan D1 and D12 items 1, 2, 5) ───────────────────────
+ *   chain_id (version 7) = SHA3-512(the whole encoding with `chain_id`
+ *                   AND `app_hash` all-zero)[0..31] — the same preimage as
+ *                   source_commit, so the version-7 chain id IS
+ *                   source_commit[0..31] byte for byte. Versions 5 and 6
+ *                   keep the rule above (app_hash INSIDE the preimage).
+ *   Why: a generation-≥ 4 genesis state contains validator ids derived
+ *   FROM the chain id, and the genesis app_hash commits that state; a
+ *   chain id that contained the app_hash would be a hash cycle (plan
+ *   §2.4). The app_hash stays a field of the version-7 document but is
+ *   no longer inside its chain id; it is authenticated by checks of this
+ *   node's own (the joiner's derive-and-compare, preflight check 5 and
+ *   InitChain at height 0), not by the stored reader: check 4 of
+ *   `nodus_witness_v2_gen_stored_doc` still proves the chain_id field and
+ *   every OTHER field of a stored version-7 document, and no longer
+ *   detects an altered app_hash field (D12 item 2).
+ *   ORDER OF A VERSION-7 DERIVATION (D12 item 1): complete body → chain id
+ *   → seed (validator ids come from it) → genesis apply → app_hash →
+ *   encode. (The seed is WP-2's; this build refuses to derive version 7.)
  *
  * ── WHAT IS NOT HERE ──────────────────────────────────────────────────
  * The reference's `AppState` (types/genesis.go:45) has no counterpart:
@@ -822,8 +993,40 @@ int nodus_witness_v2_gen_v3_defaults(nodus_v2_gen_config_t *cfg);
 int nodus_witness_v2_gen_v3_fill_comet_rows(nodus_v2_gen_config_t *cfg);
 
 /**
+ * Version 7 — fill the BUILD-DERIVED fields of the extension from the
+ * compiled tables of `cfg->birth_generation` (the operator names the
+ * birth generation and the governed values; this build supplies the rest,
+ * exactly as `_v3_defaults` supplies the tokenomics defaults):
+ *
+ *   pin_count / pins        the compiled identity tuple of each registry
+ *                           record (SYSTEM and CORE of the birth
+ *                           generation; EVM of the newest generation <=
+ *                           birth with an EVM slot), ascending domain_id;
+ *   param_rows              the switch rows (compiled literals) plus every
+ *                           governed row. A governed row already present
+ *                           in `cfg->param_rows` (the operator's value)
+ *                           is KEPT; a missing one takes the compiled
+ *                           default. A row for any other id already
+ *                           present (a switch id included — those are
+ *                           this build's) or a repeated id is REFUSED,
+ *                           not dropped, so it is called ONCE, on a
+ *                           config holding only the operator's governed
+ *                           rows. Result: strictly ascending, exactly
+ *                           the required set.
+ *
+ * Touches nothing else (owners, evidence parameters and the Comet rows
+ * are the caller's; run this BEFORE `_v3_fill_comet_rows`, which runs
+ * gen_plan_build and therefore the version-7 rules).
+ *
+ * @return 0; -1 (NULL, version != 7, a birth generation this build does
+ *         not accept, a build with no literal for a switch id, or a row
+ *         for an id outside the governed set — the reason is logged).
+ */
+int nodus_witness_v2_gen_v7_fill_closure(nodus_v2_gen_config_t *cfg);
+
+/**
  * The document verdict (the name is historical — since general multisig
- * it accepts config_version 5 ONLY): the shared rules (config_validate) plus every
+ * it accepts config_version 5, 6 and 7): the shared rules (config_validate) plus every
  * tail rule — consensus_protocol == cometbft, genesis_time_ms != 0,
  * initial_height <= INT64_MAX, the consensus params' own ValidateBasic
  * (cmt_consensus_params_validate_basic), at least one key type, every
@@ -860,8 +1063,11 @@ int nodus_witness_v2_gen_v3_encode(const nodus_v2_gen_config_t *cfg,
  * The STRICT inverse of the encoder: exact length, every count and
  * length bound checked, no trailing byte, every treasury pool_id equal
  * to its index + 1, the genesis-output count within its bound, and a
- * version field that must read 5 or 6 (6: each genesis-output entry is
- * 80 bytes, owner | amount | unlock_block; 5: 72 bytes) — a version-4 (or
+ * version field that must read 5, 6 or 7 (6 and 7: each genesis-output
+ * entry is 80 bytes, owner | amount | unlock_block; 5: 72 bytes; 7: also
+ * the 64-byte owner per validator and the extension after the outputs,
+ * whose pin_count and param_row_count are bounded by the config's array
+ * capacity BEFORE any element is read into it) — a version-4 (or
  * older) encoding is REFUSED here rather than read as a prefix.
  *
  * @param buf/len     the encoded document.
@@ -877,7 +1083,10 @@ int nodus_witness_v2_gen_v3_decode(const uint8_t *buf, size_t len,
                                    nodus_v2_gen_alloc_t **allocs_out);
 
 /**
- * chain_id = SHA3-512(version-3 encoding with `chain_id` zeroed)[0..31].
+ * chain_id = SHA3-512(version-3 encoding with `chain_id` zeroed)[0..31]
+ * for config_version 5 and 6; for config_version 7 the encoding is
+ * zeroed in `app_hash` as well, so the id equals source_commit[0..31]
+ * (D1: the id is then known before the ledger genesis exists).
  * Identical whether `cfg->chain_id` holds the answer or zeros — that is
  * what makes a stored document checkable against itself.
  * @return 0 / -1.
@@ -1022,11 +1231,18 @@ int nodus_witness_v2_gen_stored_doc_present(nodus_witness_t *w);
  *   3. the stored bytes are the CANONICAL FORM — re-encoding the decoded
  *      document reproduces them byte for byte;
  *   4. the stored `chain_id` field EQUALS SHA3-512(the document with
- *      that field blanked)[0..31], so those 32 bytes are a checksum of
- *      the other ~56 KB and not an assertion whoever can write the row
- *      gets to make.
+ *      that field blanked)[0..31] (for a VERSION-7 document: with
+ *      `app_hash` blanked too, nodus_witness_v2_gen_chain_id), so those
+ *      32 bytes are a checksum of the other ~56 KB and not an assertion
+ *      whoever can write the row gets to make.
  * Any failure is -1 with a log naming which check failed; a one-byte
  * edit anywhere in the row is a refusal, never a different chain id.
+ * VERSION 7 EXCEPTION (D12 item 2): the app_hash field of a version-7
+ * document is outside the chain-id preimage, so an edit of that field
+ * alone is NOT detected here; it is detected by preflight check 5
+ * (NODUS_V2_PF_GENESIS_APP_HASH_MISMATCH) and by InitChain at height 0.
+ * Every other one-byte edit of a stored version-7 document is still a
+ * refusal.
  *
  * ALL FOUR ARE LOAD-BEARING — none subsumes another, and check 3 exists
  * because check 2 cannot do its job alone:
@@ -1122,7 +1338,10 @@ int nodus_witness_v2_gen_seed_outputs(
  *   the genesis manifest (snap_root, source_commit, supply, domain
  *   manifests) → the epoch-0 validator-set hash.
  * It does NOT run nodus_witness_v2_genesis_cmt and does NOT store the
- * document; the caller does both, in its own order. `cfg` may be an
+ * document; the caller does both, in its own order.
+ * A VERSION-7 document is REFUSED here (-1, logged, before any write):
+ * the late-born derivation is work package WP-2, and the generation-1
+ * seeder must never derive a version-7 chain. `cfg` may be an
  * unfinished document (producer) or a completed one (joiner): the
  * source_commit blanks chain_id and app_hash, and nothing else here reads
  * them. Pure function of `cfg` plus the fresh database: no clock, no

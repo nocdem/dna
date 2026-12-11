@@ -43,6 +43,7 @@
 #include "witness/nodus_witness_emission.h"  /* DNAC_BLOCKS_PER_YEAR,
                                               * DNAC_DECIMAL_UNIT (2C)   */
 #include "witness/nodus_witness_v2_econ.h"   /* the committed econ band  */
+#include "witness/nodus_witness_runtime.h"   /* §12: the compiled pins    */
 #include "witness/nodus_witness_v2_gen.h"
 #include "witness/nodus_witness_v2_schema.h"
 #include "nodus/nodus_chain_config.h"
@@ -3062,6 +3063,1070 @@ static int test_v3_row_equality(void) {
 
 /* ════════════════════════════════════════════════════════════════════ */
 
+/* ════════════════════════════════════════════════════════════════════
+ * §12 — THE VERSION-7 DOCUMENT (mainnet genesis, work package WP-1)
+ *
+ * Plan docs/plans/approved/2026-12-11-mainnet-genesis.md D1 (the byte
+ * table V7-1..V7-8 and the chain-id rule), §7 rows T-1, T-2 and the T-8
+ * rows WP-1 owns, §13 C-2 and C-3.
+ *
+ * §12a  T-1  versions 5 and 6 are untouched: the chain id still contains
+ *            app_hash, a nonzero version-7 field is REFUSED (never
+ *            dropped), and the C-2 unlock_block gate reads "version >= 6".
+ * §12b  T-2  the version-7 codec: layout offsets, round trip, the chain id
+ *            equals source_commit[0..31] and ignores app_hash, the table
+ *            values asserted against dnac.h / the runtime tuples (not
+ *            against the filler's own table), the oracle vectors.
+ * §12c  T-2  the strict decoder (C-3: both counts bounded before any
+ *            array write).
+ * §12d  T-8  the refusals: birth generation, owners, pins, parameter rows,
+ *            evidence parameters — each refused by validate, by the
+ *            chain-id computation and by the encoder (the three callers
+ *            of gen_plan_build); the stored reader (closure mismatch, and
+ *            the D12 item 2 app_hash contract change); a version-7
+ *            derivation is REFUSED and leaves the directory clean.
+ *            (The joiner's pin precheck row is in test_v2_bundle.c.)
+ *
+ * HOW IT CAN LIE.
+ *  - The version-7 vectors are emitted by genesis_v3_oracle.py, written by
+ *    the SAME session as this C (a builder), from the transcribed layout:
+ *    they prove the C matches the written spec, NOT that the spec is right
+ *    (CRYPTO-02). They are pinned only after the oracle's own stage 1/1b/
+ *    1c controls (the versions 3-5 pins) stayed green.
+ *  - The fixture is filled by nodus_witness_v2_gen_v7_fill_closure, so a
+ *    wrong compiled table would make the fixture and the checker agree.
+ *    That is why §12b asserts the rows against dnac.h literals and the pins
+ *    against nodus_runtime_for_generation tuples written out HERE, not read
+ *    from the filler.
+ *  - The version-7 vectors depend on D4-D8, which bind the compiled
+ *    Foundation owner and the epoch length / governance window: the
+ *    section SKIPS (loudly) at other constants, never passes.
+ *  - Flipping a pin, birth_generation or switch-row byte is observable
+ *    only as a REFUSAL (the build's tables must equal them); their place
+ *    in the preimage is the oracle vectors'. No sensitivity leg is faked.
+ *  - Not here: the version-7 DERIVATION (WP-2). The test only proves the
+ *    generation-1 seeder REFUSES version 7.
+ * ══════════════════════════════════════════════════════════════════ */
+
+/* §12a — runs in every build (a non-EVM build has no version-7 birth
+ * generation, but versions 5 and 6 must be unchanged there too). */
+
+/* A mutated COPY of a fixture, refused by every caller of gen_plan_build. */
+static nodus_v2_gen_config_t *v7_copy(const cfgbox_t *b) {
+    nodus_v2_gen_config_t *m = malloc(sizeof(*m));
+    if (m) memcpy(m, b->cfg, sizeof(*m));
+    return m;
+}
+
+/* 0 = refused by validate, by the chain-id computation AND by the encoder
+ * (the three callers of gen_plan_build); 1 = at least one accepted. */
+static int v7_refused_everywhere(const char *label,
+                                 const nodus_v2_gen_config_t *c) {
+    uint8_t id[32];
+    uint8_t *enc = NULL;
+    size_t   len = 0;
+    int bad = 0;
+    g_checks += 3;
+    if (nodus_witness_v2_gen_v3_validate(c) == 0) {
+        fprintf(stderr, "§12: %s ACCEPTED by v3_validate\n", label);
+        bad = 1;
+    }
+    if (nodus_witness_v2_gen_chain_id(c, id) == 0) {
+        fprintf(stderr, "§12: %s ACCEPTED by the chain-id computation\n",
+                label);
+        bad = 1;
+    }
+    if (nodus_witness_v2_gen_v3_encode(c, &enc, &len) == 0) {
+        fprintf(stderr, "§12: %s ACCEPTED by the encoder\n", label);
+        free(enc);
+        bad = 1;
+    }
+    if (bad) g_fail = 1;
+    return bad;
+}
+
+static int test_v7_t1_unchanged(void) {
+    printf("§12a T-1 versions 5 and 6 are unchanged by the version-7 work\n");
+
+    for (uint32_t ver = NODUS_V2_GEN_CONFIG_VERSION_V5;
+         ver <= NODUS_V2_GEN_CONFIG_VERSION_V6; ver++) {
+        cfgbox_t a, d;
+        CHECK(cfg_make_v3(&a) == 0 && cfg_make_v3(&d) == 0, "fixtures");
+        OK();
+        a.cfg->config_version = ver;
+        d.cfg->config_version = ver;
+        for (int i = 0; i < 64; i++)
+            d.cfg->app_hash[i] = (uint8_t)(0x20 + i * 3);
+
+        uint8_t ia[32], id[32], sa[64], sd[64];
+        CHECK(nodus_witness_v2_gen_chain_id(a.cfg, ia) == 0 &&
+              nodus_witness_v2_gen_chain_id(d.cfg, id) == 0 &&
+              nodus_witness_v2_gen_v3_source_commit(a.cfg, sa) == 0 &&
+              nodus_witness_v2_gen_v3_source_commit(d.cfg, sd) == 0,
+              "ids and commits compute");
+        OK();
+        /* THE EXPLICIT ASSERTION of plan §7 T-1: a version-5 / version-6
+         * chain id still CHANGES when app_hash changes. */
+        CHECK(memcmp(ia, id, 32) != 0,
+              ver == 5 ? "version 5: app_hash IS inside the chain-id "
+                         "preimage (the testnet rule is untouched)"
+                       : "version 6: app_hash IS inside the chain-id "
+                         "preimage (the testnet rule is untouched)");
+        CHECK(memcmp(sa, sd, 64) == 0,
+              "app_hash stays OUTSIDE the source_commit preimage");
+        /* VACUITY GUARD: with a zero app_hash the id equals the source
+         * commit's prefix for every version, so only a COMPLETED document
+         * can tell the two rules apart — this is the leg that does. */
+        CHECK(memcmp(ia, sa, 32) == 0,
+              "(control) with a zero app_hash the two preimages coincide — "
+              "which is why a zero-app_hash fixture proves nothing");
+        CHECK(memcmp(id, sd, 32) != 0,
+              "a COMPLETED version-5/6 document's chain id is NOT "
+              "source_commit[0..31]");
+        OK();
+
+        /* a nonzero version-7 field is REFUSED, never dropped */
+        nodus_v2_gen_config_t *m;
+        m = v7_copy(&a); CHECK(m != NULL, "alloc"); OK();
+        m->birth_generation = 8;
+        v7_refused_everywhere("birth_generation under version 5/6", m);
+        free(m);
+        m = v7_copy(&a); CHECK(m != NULL, "alloc"); OK();
+        m->pin_count = 1;
+        v7_refused_everywhere("pin_count under version 5/6", m);
+        free(m);
+        m = v7_copy(&a); CHECK(m != NULL, "alloc"); OK();
+        m->param_row_count = 1;
+        v7_refused_everywhere("param_row_count under version 5/6", m);
+        free(m);
+        m = v7_copy(&a); CHECK(m != NULL, "alloc"); OK();
+        m->validators[3].owner[17] = 0x01;
+        v7_refused_everywhere("a validator owner under version 5/6", m);
+        free(m);
+        cfg_free(&a);
+        cfg_free(&d);
+        OK();
+    }
+
+    /* C-2: the unlock_block gate reads "version >= 6" everywhere. A lock
+     * under version 5 is refused (unchanged); under version 6 it encodes
+     * with the 80-byte entry (unchanged). */
+    {
+        cfgbox_t b5, b6;
+        CHECK(cfg_make_v3(&b5) == 0 && cfg_make_v3(&b6) == 0, "fixtures");
+        OK();
+        for (int k = 0; k < 2; k++) {
+            nodus_v2_gen_config_t *c = k ? b6.cfg : b5.cfg;
+            c->config_version = k ? 6u : 5u;
+            c->n_genesis_outputs = 1;
+            memset(c->genesis_outputs[0].owner, 0xC7, 64);
+            c->genesis_outputs[0].amount = 1000;
+            c->genesis_outputs[0].unlock_block = 5000;
+            (k ? b6.allocs : b5.allocs)[0].amount -= 1000;
+        }
+        uint8_t *enc = NULL;
+        size_t len = 0;
+        CHECK(nodus_witness_v2_gen_v3_encode(b5.cfg, &enc, &len) != 0,
+              "version 5: a nonzero unlock_block is REFUSED (unchanged)");
+        CHECK(nodus_witness_v2_gen_v3_encode(b6.cfg, &enc, &len) == 0,
+              "version 6: a nonzero unlock_block encodes (unchanged)");
+        free(enc);
+        cfg_free(&b5);
+        cfg_free(&b6);
+        OK();
+    }
+    printf("  ok: the version-5/6 chain-id rule, the zero-extension rule "
+           "and the unlock gate are as before\n");
+    return 0;
+}
+
+#ifdef NODUS_EVM_ENABLED
+
+/* ── the version-7 fixtures ──────────────────────────────────────────── */
+
+#define V7_EXT_LEN  427u     /* 4 + 1 + 3 x 77 + 2 + 21 x 9 (D1, birth 8) */
+/* bytes from the app_hash field to the end of a document with NO genesis
+ * outputs, ext excluded: app_hash 64 + chain_id 32 + three u64 + the
+ * treasury block + the fee fields + the zero output count. */
+#define V7_AFTER_APP (64u + 32u + 24u + KAT_TREASURY_LEN + KAT_FEE_LEN + \
+                      KAT_GENOUT_LEN)
+
+static void v7_fill_owner(uint8_t out[64], int k) {
+    for (int b = 0; b < 64; b++)
+        out[b] = (uint8_t)(0x40 + 7 * k + (b & 0x1F));
+}
+
+/* The §0 composition A (cfg_make_v3) at version 7: owners, the birth
+ * generation, the generation-7 evidence parameters, then the build-filled
+ * closure — in that order, BEFORE fill_comet_rows (which runs the
+ * version-7 rules). `completed`: app_hash set and chain_id holding its own
+ * value (the oracle's D shape). `with_outputs`: the oracle's E shape — two
+ * genesis outputs, the second locked until 5000. */
+static int cfg_make_v7_ex(cfgbox_t *b, int completed, int with_outputs) {
+    if (cfg_make_v3(b) != 0) return -1;
+    nodus_v2_gen_config_t *c = b->cfg;
+    if (with_outputs) {
+        c->n_genesis_outputs = 2;
+        for (int j = 0; j < 64; j++) {
+            c->genesis_outputs[0].owner[j] = (uint8_t)(0xE1 + 3 * j);
+            c->genesis_outputs[1].owner[j] = (uint8_t)(0xC0 + j);
+        }
+        c->genesis_outputs[0].amount = 150000000ULL * 100000000ULL;
+        c->genesis_outputs[0].unlock_block = 0;
+        c->genesis_outputs[1].amount = 7;
+        c->genesis_outputs[1].unlock_block = 5000;
+        b->allocs[0].amount -= c->genesis_outputs[0].amount + 7;
+    }
+    c->config_version   = NODUS_V2_GEN_CONFIG_VERSION_V7;
+    c->birth_generation = NODUS_RT_GEN_GOV;
+    for (uint16_t k = 0; k < c->n_validators; k++)
+        v7_fill_owner(c->validators[k].owner, (int)k);
+    c->consensus_params.evidence.max_age_num_blocks =
+        (int64_t)DNAC_HF10_MAX_AGE_BLOCKS;
+    c->consensus_params.evidence.max_age_duration_ns =
+        (int64_t)DNAC_HF10_MAX_AGE_DURATION_NS;
+    if (nodus_witness_v2_gen_v7_fill_closure(c) != 0 ||
+        nodus_witness_v2_gen_v3_fill_comet_rows(c) != 0) {
+        cfg_free(b);
+        return -1;
+    }
+    if (completed) {
+        for (int i = 0; i < 64; i++) c->app_hash[i] = (uint8_t)(0x20 + i * 3);
+        uint8_t id[32];
+        if (nodus_witness_v2_gen_chain_id(c, id) != 0) {
+            cfg_free(b);
+            return -1;
+        }
+        memcpy(c->chain_id, id, 32);
+    }
+    return 0;
+}
+
+/* What a birth-generation-8 document MUST carry, written out from dnac.h
+ * and the tables — NOT read from the filler (see HOW IT CAN LIE). */
+static const struct { uint8_t id; uint64_t value; } V7_WANT_ROWS[21] = {
+    {  4, DNAC_TARGET_ACTIVE_DEFAULT },
+    {  7, DNAC_CFG_HF2_ACTIVE_ON },
+    {  8, DNAC_CFG_HF3_ACTIVE_ON },
+    {  9, DNAC_CFG_RULESET_GEN2_D2 },
+    { 10, DNAC_NAME_PRICE_3P_DEFAULT },
+    { 11, DNAC_NAME_PRICE_4P_DEFAULT },
+    { 12, DNAC_NAME_PRICE_5P_DEFAULT },
+    { 13, DNAC_NAME_PRICE_6P_DEFAULT },
+    { 14, DNAC_CFG_EVM_ACTIVE_D },
+    { 15, DNAC_EVM_BLOCK_GAS_LIMIT_DEFAULT },
+    { 17, DNAC_CFG_DELEGATE_NAME_REQUIRED_ON },
+    { 18, DNAC_CFG_RULESET_GEN_ROLES_D },
+    { 19, DNAC_HF6_STAKE_MIN_DEFAULT },
+    { 20, DNAC_HF6_POWER_CAP_BPS_DEFAULT },
+    { 21, DNAC_HF6_STORAGE_BOND_DEFAULT },
+    { 22, DNAC_CFG_RULESET_GEN_ROOTS_D },
+    { 23, DNAC_CFG_MLDSA_ACTIVE_D },
+    { 24, DNAC_CFG_RULESET_GEN_TRIE_D },
+    { 25, DNAC_STORAGE_COPIES_DEFAULT },
+    { 26, DNAC_CFG_RULESET_GEN_SLASH_D },
+    { 27, DNAC_CFG_RULESET_GEN_GOV_D },
+};
+
+static uint64_t be64_at(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
+    return v;
+}
+static uint32_t be32_at(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* ── §12b T-2 the codec ──────────────────────────────────────────────── */
+
+static int test_v7_codec(void) {
+    printf("§12b T-2 the version-7 codec and the chain-id rule\n");
+
+    cfgbox_t d;                  /* COMPLETED: app_hash and chain_id set */
+    CHECK(cfg_make_v7_ex(&d, 1, 0) == 0, "version-7 fixture (completed)");
+    OK();
+    CHECK(nodus_witness_v2_gen_v3_validate(d.cfg) == 0,
+          "the fixture is a valid version-7 document");
+    OK();
+
+    uint8_t *enc = NULL;
+    size_t   len = 0;
+    CHECK(nodus_witness_v2_gen_v3_encode(d.cfg, &enc, &len) == 0,
+          "the version-7 document encodes");
+    OK();
+
+    /* D1 arithmetic: the version-6 twin of the SAME fixture, + 7 x 64
+     * owner bytes + the 427-byte extension. */
+    {
+        cfgbox_t t;
+        CHECK(cfg_make_v3(&t) == 0, "twin");
+        OK();
+        t.cfg->config_version = NODUS_V2_GEN_CONFIG_VERSION_V6;
+        uint8_t *e6 = NULL;
+        size_t   l6 = 0;
+        CHECK(nodus_witness_v2_gen_v3_encode(t.cfg, &e6, &l6) == 0,
+              "the version-6 twin encodes");
+        OK();
+        CHECK(len == l6 + 7u * 64u + V7_EXT_LEN,
+              "length = the version-6 twin + 7 x 64 + 427 (D1)");
+        free(e6);
+        cfg_free(&t);
+    }
+
+    /* the body's first validator entry ends with its owner (V7-2) */
+    {
+        const size_t v0 = 78;                 /* the body head          */
+        const size_t v0_end = v0 + 5323;      /* the version-6 entry    */
+        uint8_t want[64];
+        v7_fill_owner(want, 0);
+        CHECK(memcmp(enc + v0_end, want, 64) == 0,
+              "V7-2: validator 0's owner closes its entry (after the "
+              "commission)");
+        v7_fill_owner(want, 1);
+        CHECK(memcmp(enc + v0_end + 64 + 5323, want, 64) == 0,
+              "V7-2: validator 1's owner, one 5387-byte entry later");
+        CHECK(memcmp(enc + v0_end + 64, d.cfg->validators[1].pubkey, 2592)
+                  == 0,
+              "validator 1's pubkey follows validator 0's owner");
+    }
+
+    /* the extension, byte by byte (V7-4 .. V7-8) */
+    const size_t ext = len - V7_EXT_LEN;
+    CHECK(be32_at(enc + ext) == 8u, "V7-4: birth_generation reads 8");
+    CHECK(enc[ext + 4] == 3, "V7-5: pin_count reads 3");
+    {
+        const nodus_domain_runtime_t *s = nodus_runtime_for_generation(8, 0);
+        const nodus_domain_runtime_t *c = nodus_runtime_for_generation(8, 1);
+        const nodus_domain_runtime_t *e = nodus_runtime_for_generation(3, 2);
+        CHECK(s && c && e, "the compiled generation-8 SYSTEM / CORE and "
+                           "generation-3 EVM entries exist");
+        OK();
+        CHECK(nodus_runtime_for_generation(8, 2) == NULL,
+              "generation 8 has NO EVM slot (the EVM pin is generation 3's)");
+        const nodus_domain_runtime_t *pr[3] = { s, c, e };
+        for (int i = 0; i < 3; i++) {
+            const uint8_t *p = enc + ext + 5 + (size_t)i * 77;
+            CHECK(be32_at(p) == (uint32_t)i, "V7-6: ascending domain_id");
+            CHECK(p[4] == pr[i]->runtime_kind, "V7-6: runtime_kind");
+            CHECK(be32_at(p + 5) == pr[i]->runtime_abi, "V7-6: runtime_abi");
+            CHECK(be32_at(p + 9) == pr[i]->ruleset_version,
+                  "V7-6: ruleset_version");
+            CHECK(memcmp(p + 13, pr[i]->ruleset_hash, 64) == 0,
+                  "V7-6: ruleset_hash is the compiled hash");
+        }
+        CHECK(be32_at(enc + ext + 5 + 2 * 77 + 5) == 2u &&
+              be32_at(enc + ext + 5 + 2 * 77 + 9) == 2u,
+              "the EVM pin names runtime_abi 2 and ruleset_version 2");
+    }
+    CHECK(enc[ext + 236] == 0 && enc[ext + 237] == 21,
+          "V7-7: param_row_count reads 21");
+    for (int i = 0; i < 21; i++) {
+        const uint8_t *p = enc + ext + 238 + (size_t)i * 9;
+        CHECK(p[0] == V7_WANT_ROWS[i].id, "V7-8: ids strictly ascending, "
+                                          "exactly the 21 required");
+        CHECK(be64_at(p + 1) == V7_WANT_ROWS[i].value,
+              "V7-8: each row's value is the dnac.h literal / default");
+    }
+    OK();
+
+    /* round trip, and the decoder's output re-encodes to the same bytes */
+    {
+        nodus_v2_gen_config_t *rt = calloc(1, sizeof(*rt));
+        nodus_v2_gen_alloc_t *al = NULL;
+        CHECK(rt != NULL, "alloc");
+        OK();
+        CHECK(nodus_witness_v2_gen_v3_decode(enc, len, rt, &al) == 0,
+              "the document decodes");
+        OK();
+        CHECK(rt->config_version == 7 && rt->birth_generation == 8 &&
+              rt->pin_count == 3 && rt->param_row_count == 21,
+              "the extension survives the round trip");
+        CHECK(memcmp(rt->validators[5].owner, d.cfg->validators[5].owner,
+                     64) == 0, "owners survive the round trip");
+        uint8_t *again = NULL;
+        size_t alen = 0;
+        CHECK(nodus_witness_v2_gen_v3_encode(rt, &again, &alen) == 0 &&
+              alen == len && memcmp(again, enc, len) == 0,
+              "decode -> encode reproduces the bytes exactly");
+        free(again);
+        free(al);
+        free(rt);
+        OK();
+    }
+
+    /* THE CHAIN-ID RULE, by an independent byte-level model: zero the
+     * app_hash and chain_id fields at their offsets in the encoded
+     * document and hash. The offsets come from the layout (the tail's
+     * widths), not from the code under test. */
+    {
+        const size_t app = len - V7_EXT_LEN - V7_AFTER_APP;
+        CHECK(memcmp(enc + app, d.cfg->app_hash, 64) == 0 &&
+              memcmp(enc + app + 64, d.cfg->chain_id, 32) == 0,
+              "the computed offsets really are the app_hash and chain_id "
+              "fields");
+        OK();
+        uint8_t *z = malloc(len);
+        CHECK(z != NULL, "alloc");
+        OK();
+        uint8_t h[64], id[32], sc[64];
+        memcpy(z, enc, len);
+        memset(z + app, 0, 64 + 32);                /* BOTH blanked       */
+        CHECK(qgp_sha3_512(z, len, h) == 0, "digest");
+        CHECK(nodus_witness_v2_gen_chain_id(d.cfg, id) == 0 &&
+              memcmp(id, h, 32) == 0,
+              "version 7: chain id == SHA3-512(app_hash AND chain_id "
+              "blanked)[0..31]");
+        CHECK(nodus_witness_v2_gen_v3_source_commit(d.cfg, sc) == 0 &&
+              memcmp(sc, h, 64) == 0 && memcmp(id, sc, 32) == 0,
+              "version 7: chain id == source_commit[0..31] byte for byte");
+        CHECK(memcmp(d.cfg->chain_id, id, 32) == 0,
+              "the fixture's chain_id field is its own id");
+        /* NEGATIVE CONTROL on the rule: blanking ONLY chain_id (the
+         * version-5/6 preimage) gives a DIFFERENT value on this completed
+         * document, so the equality above is not a coincidence of zero
+         * fields. */
+        memcpy(z, enc, len);
+        memset(z + app + 64, 0, 32);
+        CHECK(qgp_sha3_512(z, len, h) == 0 && memcmp(id, h, 32) != 0,
+              "(control) the version-5/6 preimage would give another id");
+        free(z);
+        OK();
+
+        /* app_hash alone does not move it; the chain_id field does not */
+        nodus_v2_gen_config_t *m = v7_copy(&d);
+        CHECK(m != NULL, "alloc");
+        OK();
+        uint8_t id2[32];
+        m->app_hash[0] ^= 0xFF;
+        CHECK(nodus_witness_v2_gen_chain_id(m, id2) == 0 &&
+              memcmp(id2, id, 32) == 0,
+              "a different app_hash leaves the version-7 chain id unchanged");
+        m->chain_id[0] ^= 0xFF;
+        CHECK(nodus_witness_v2_gen_chain_id(m, id2) == 0 &&
+              memcmp(id2, id, 32) == 0,
+              "the chain_id field is blanked in its own preimage");
+        free(m);
+    }
+
+    /* sensitivity: the fields whose edit leaves a VALID document — an
+     * owner byte and a governed value — reach the id. (Pins, the birth
+     * generation and the switch rows are refused when they differ from
+     * the build's, so their reach is the oracle vectors' — §12e.) */
+    {
+        uint8_t base[32], got[32];
+        CHECK(nodus_witness_v2_gen_chain_id(d.cfg, base) == 0, "base");
+        nodus_v2_gen_config_t *m = v7_copy(&d);
+        CHECK(m != NULL, "alloc");
+        OK();
+        m->validators[2].owner[63] ^= 0x01;
+        CHECK(nodus_witness_v2_gen_chain_id(m, got) == 0 &&
+              memcmp(got, base, 32) != 0,
+              "an owner byte reaches the chain id");
+        memcpy(m, d.cfg, sizeof(*m));
+        for (uint16_t i = 0; i < m->param_row_count; i++)
+            if (m->param_rows[i].param_id == 25) m->param_rows[i].value = 5;
+        CHECK(nodus_witness_v2_gen_v3_validate(m) == 0 &&
+              nodus_witness_v2_gen_chain_id(m, got) == 0 &&
+              memcmp(got, base, 32) != 0,
+              "a governed value (storage copies 4 -> 5) reaches the chain "
+              "id (Q-2 a)");
+        free(m);
+    }
+
+    /* C-2 on version 7: the 80-byte output entry with a lock is accepted,
+     * and its lock survives the round trip */
+    {
+        cfgbox_t e;
+        CHECK(cfg_make_v7_ex(&e, 0, 1) == 0, "version-7 fixture with outputs");
+        OK();
+        uint8_t *e7 = NULL;
+        size_t l7 = 0;
+        CHECK(nodus_witness_v2_gen_v3_encode(e.cfg, &e7, &l7) == 0,
+              "a version-7 document with a locked output encodes (C-2)");
+        OK();
+        nodus_v2_gen_config_t *rt = calloc(1, sizeof(*rt));
+        nodus_v2_gen_alloc_t *al = NULL;
+        CHECK(rt != NULL && nodus_witness_v2_gen_v3_decode(e7, l7, rt, &al)
+                                == 0, "it decodes");
+        OK();
+        CHECK(rt->n_genesis_outputs == 2 &&
+              rt->genesis_outputs[0].unlock_block == 0 &&
+              rt->genesis_outputs[1].unlock_block == 5000,
+              "the version-7 unlock_block round-trips (80-byte entries)");
+        free(al);
+        free(rt);
+        free(e7);
+        cfg_free(&e);
+        OK();
+    }
+
+    free(enc);
+    cfg_free(&d);
+    printf("  ok: layout, offsets, round trip and the chain-id rule\n");
+    return 0;
+}
+
+/* ── §12c the strict decoder ─────────────────────────────────────────── */
+
+static int test_v7_decoder(void) {
+    printf("§12c the version-7 decoder is strict (C-3)\n");
+    cfgbox_t a;
+    CHECK(cfg_make_v7_ex(&a, 0, 0) == 0, "fixture");
+    OK();
+    uint8_t *enc = NULL;
+    size_t   len = 0;
+    CHECK(nodus_witness_v2_gen_v3_encode(a.cfg, &enc, &len) == 0, "encode");
+    OK();
+    const size_t ext = len - V7_EXT_LEN;
+
+    uint8_t *m = malloc(len + 1);
+    CHECK(m != NULL, "alloc");
+    OK();
+
+    memcpy(m, enc, len);
+    m[len] = 0x00;
+    v3_reject("a trailing byte after the version-7 extension", m, len + 1);
+    memcpy(m, enc, len);
+    v3_reject("a document one byte short", m, len - 1);
+    v3_reject("a document cut inside the pin list", m, ext + 5 + 100);
+    v3_reject("a document cut inside the parameter rows", m, len - 4);
+
+    /* C-3: both counts are bounded against the config's array capacity
+     * BEFORE any element is read into it. The mutated counts are
+     * constructible by anyone who can write the stored row. */
+    const uint8_t pin_bad[] = { NODUS_V2_GEN_MAX_PINS + 1, 0x80, 0xFF };
+    for (size_t i = 0; i < sizeof(pin_bad); i++) {
+        memcpy(m, enc, len);
+        m[ext + 4] = pin_bad[i];
+        v3_reject("a pin_count above the array capacity", m, len);
+    }
+    const uint16_t rows_bad[] = { NODUS_V2_GEN_MAX_PARAM_ROWS + 1, 0x0100,
+                                  0xFFFF };
+    for (size_t i = 0; i < sizeof(rows_bad); i++) {
+        memcpy(m, enc, len);
+        m[ext + 236] = (uint8_t)(rows_bad[i] >> 8);
+        m[ext + 237] = (uint8_t)rows_bad[i];
+        v3_reject("a param_row_count above the array capacity", m, len);
+    }
+
+    /* a version field that disagrees with the layout is not read as a
+     * prefix or a default */
+    memcpy(m, enc, len);
+    m[19] = 6;
+    v3_reject("a version-7 body claiming version 6", m, len);
+    {
+        cfgbox_t t;
+        CHECK(cfg_make_v3(&t) == 0, "version-5 twin");
+        OK();
+        uint8_t *e5 = NULL;
+        size_t l5 = 0;
+        CHECK(nodus_witness_v2_gen_v3_encode(t.cfg, &e5, &l5) == 0, "e5");
+        OK();
+        e5[19] = 7;
+        v3_reject("a version-5 document claiming version 7", e5, l5);
+        free(e5);
+        cfg_free(&t);
+    }
+
+    /* control: the unmutated bytes decode, so each refusal above is the
+     * mutation's, not the fixture's */
+    {
+        nodus_v2_gen_config_t *rt = calloc(1, sizeof(*rt));
+        nodus_v2_gen_alloc_t *al = NULL;
+        CHECK(rt != NULL &&
+              nodus_witness_v2_gen_v3_decode(enc, len, rt, &al) == 0,
+              "(control) the unmutated document decodes");
+        free(al);
+        free(rt);
+    }
+    free(m);
+    free(enc);
+    cfg_free(&a);
+    OK();
+    printf("  ok: bounds, truncation, trailing bytes, version mismatch\n");
+    return 0;
+}
+
+/* ── §12d T-8 the refusals ───────────────────────────────────────────── */
+
+static int test_v7_refusals(void) {
+    printf("§12d T-8 version-7 refusals (plan build = every caller)\n");
+    cfgbox_t a;
+    CHECK(cfg_make_v7_ex(&a, 0, 0) == 0, "fixture");
+    OK();
+    CHECK(nodus_witness_v2_gen_v3_validate(a.cfg) == 0 &&
+          nodus_witness_v2_gen_config_validate(a.cfg) == 0,
+          "(control) the unmutated fixture is accepted");
+    OK();
+
+    nodus_v2_gen_config_t *m;
+#define V7_MUT(label, stmt) do {                                           \
+        m = v7_copy(&a);                                                    \
+        if (!m) { g_fail = 1; break; }                                      \
+        { nodus_v2_gen_config_t *c = m; (void)c; stmt; }                    \
+        v7_refused_everywhere(label, m);                                    \
+        free(m);                                                            \
+    } while (0)
+
+    /* birth generation */
+    V7_MUT("birth_generation 0", c->birth_generation = 0);
+    V7_MUT("birth_generation 1", c->birth_generation = 1);
+    V7_MUT("birth_generation 7 (no compiled table)", c->birth_generation = 7);
+    V7_MUT("birth_generation 9 (above the compiled maximum)",
+           c->birth_generation = 9);
+    V7_MUT("birth_generation UINT32_MAX", c->birth_generation = UINT32_MAX);
+    /* owners (V7-2) */
+    V7_MUT("an all-zero owner", memset(c->validators[3].owner, 0, 64));
+    /* pins (V7-5, V7-6) */
+    V7_MUT("pin_count 2", c->pin_count = 2);
+    V7_MUT("pin_count 4", c->pin_count = 4);
+    V7_MUT("a flipped ruleset_hash byte", c->pins[0].ruleset_hash[31] ^= 1);
+    V7_MUT("a pin ruleset_version + 1", c->pins[1].ruleset_version += 1);
+    V7_MUT("a pin runtime_abi changed", c->pins[2].runtime_abi = 1);
+    V7_MUT("a pin runtime_kind changed", c->pins[0].runtime_kind = 2);
+    V7_MUT("pins in the wrong order",
+           { nodus_v2_gen_pin_t t = c->pins[0]; c->pins[0] = c->pins[1];
+             c->pins[1] = t; });
+    V7_MUT("the EVM pin naming another ruleset_version",
+           c->pins[2].ruleset_version = 3);
+    /* rows (V7-7, V7-8) */
+    V7_MUT("param_row_count 20 (a required row missing)",
+           c->param_row_count = 20);
+    V7_MUT("param_row_count 22", c->param_row_count = 22);
+    V7_MUT("a duplicate id", c->param_rows[1].param_id = c->param_rows[0].param_id);
+    V7_MUT("out-of-order rows",
+           { nodus_v2_gen_param_row_t t = c->param_rows[1];
+             c->param_rows[1] = c->param_rows[2]; c->param_rows[2] = t; });
+    V7_MUT("foreign id 0", c->param_rows[0].param_id = 0);
+    V7_MUT("foreign id 1 (retired)", c->param_rows[0].param_id = 1);
+    V7_MUT("foreign id 2 (retired)", c->param_rows[0].param_id = 2);
+    V7_MUT("foreign id 3 (retired)", c->param_rows[0].param_id = 3);
+    V7_MUT("foreign id 5 (a fixed field of the document)",
+           c->param_rows[0].param_id = 5);
+    V7_MUT("foreign id 6 (a fixed field of the document)",
+           c->param_rows[0].param_id = 6);
+    V7_MUT("foreign id 16 (retired)", c->param_rows[9].param_id = 16);
+    V7_MUT("foreign id 200 (the economic band)",
+           c->param_rows[20].param_id = 200);
+    V7_MUT("foreign id 201 (the economic band)",
+           c->param_rows[20].param_id = 201);
+    V7_MUT("foreign id 202 (the economic band)",
+           c->param_rows[20].param_id = 202);
+    V7_MUT("a switch literal + 1 (param 18, D4)",
+           c->param_rows[11].value += 1);
+    V7_MUT("a switch literal + 1 (param 27, D8)",
+           c->param_rows[20].value += 1);
+    V7_MUT("the EVM activation literal flipped (param 14, E7)",
+           c->param_rows[8].value ^= 0x100);
+    V7_MUT("a one-way switch row of 0 (param 7)", c->param_rows[1].value = 0);
+    V7_MUT("a governed value below its range (power cap 100 bps)",
+           c->param_rows[13].value = 100);
+    V7_MUT("a governed value above its range (storage copies 17)",
+           c->param_rows[18].value = 17);
+    V7_MUT("a governed value of 0 (target active)",
+           c->param_rows[0].value = 0);
+    /* D6 */
+    V7_MUT("evidence max_age_num_blocks + 1",
+           c->consensus_params.evidence.max_age_num_blocks += 1);
+    V7_MUT("evidence max_age_duration_ns 2",
+           c->consensus_params.evidence.max_age_duration_ns = 2);
+#undef V7_MUT
+    cfg_free(&a);
+    OK();
+
+    /* the ids really are where the mutations assumed (an off-by-one in
+     * an index above would make a mutation test the wrong row) */
+    {
+        cfgbox_t b;
+        CHECK(cfg_make_v7_ex(&b, 0, 0) == 0, "fixture");
+        OK();
+        CHECK(b.cfg->param_rows[0].param_id == 4 &&
+              b.cfg->param_rows[1].param_id == 7 &&
+              b.cfg->param_rows[8].param_id == 14 &&
+              b.cfg->param_rows[9].param_id == 15 &&
+              b.cfg->param_rows[11].param_id == 18 &&
+              b.cfg->param_rows[13].param_id == 20 &&
+              b.cfg->param_rows[18].param_id == 25 &&
+              b.cfg->param_rows[20].param_id == 27,
+              "the mutation indices above name the rows they claim");
+        cfg_free(&b);
+        OK();
+    }
+
+    /* fill_closure refuses what it must refuse (the config tool's call) */
+    {
+        cfgbox_t b;
+        CHECK(cfg_make_v3(&b) == 0, "fixture");
+        OK();
+        nodus_v2_gen_config_t *c = b.cfg;
+        c->config_version = 7;
+        c->birth_generation = 8;
+        CHECK(nodus_witness_v2_gen_v7_fill_closure(c) == 0,
+              "fill_closure succeeds on an empty config");
+        CHECK(c->pin_count == 3 && c->param_row_count == 21,
+              "and writes 3 pins and 21 rows");
+        CHECK(nodus_witness_v2_gen_v7_fill_closure(c) != 0,
+              "a second fill is REFUSED (the switch rows are not the "
+              "caller's to name)");
+        c->param_row_count = 0;
+        c->param_rows[0].param_id = 25;  c->param_rows[0].value = 6;
+        c->param_rows[1].param_id = 25;  c->param_rows[1].value = 7;
+        c->param_row_count = 2;
+        CHECK(nodus_witness_v2_gen_v7_fill_closure(c) != 0,
+              "a repeated governed id is REFUSED, not last-wins");
+        c->param_rows[1].param_id = 5;
+        CHECK(nodus_witness_v2_gen_v7_fill_closure(c) != 0,
+              "a foreign id is REFUSED, not dropped");
+        c->param_rows[1].param_id = 27;
+        CHECK(nodus_witness_v2_gen_v7_fill_closure(c) != 0,
+              "a caller-named switch row is REFUSED");
+        c->param_row_count = 1;
+        c->param_rows[0].param_id = 25;  c->param_rows[0].value = 6;
+        CHECK(nodus_witness_v2_gen_v7_fill_closure(c) == 0,
+              "a caller-named governed value is accepted");
+        {
+            int found = 0;
+            for (uint16_t i = 0; i < c->param_row_count; i++)
+                if (c->param_rows[i].param_id == 25) {
+                    found = 1;
+                    CHECK(c->param_rows[i].value == 6,
+                          "and KEPT (not overwritten by the default 4)");
+                }
+            CHECK(found, "row 25 present");
+        }
+        c->birth_generation = 7;
+        c->param_row_count = 0;
+        CHECK(nodus_witness_v2_gen_v7_fill_closure(c) != 0,
+              "an unaccepted birth generation is refused");
+        c->config_version = 5;
+        c->birth_generation = 8;
+        CHECK(nodus_witness_v2_gen_v7_fill_closure(c) != 0,
+              "fill_closure on a non-version-7 config is refused");
+        cfg_free(&b);
+        OK();
+    }
+    printf("  ok: every closure and shape rule refuses at validate, at the "
+           "chain-id computation and at the encoder\n");
+    return 0;
+}
+
+/* ── the stored reader, and the contract change of D12 item 2 ───────── */
+
+/* Write `doc` over the stored genesisDoc row of a COPY of the derived
+ * chain in `src_dir`, and read the chain id through the production
+ * canonical-strict accessor. Returns that accessor's result (0 / -1), or
+ * -2 on a fixture fault. */
+static int v7_stored_read(const char *src_dir, const uint8_t *doc,
+                          size_t dlen, uint8_t out32[32]) {
+    char src[600];
+    uint8_t id16[16];
+    if (find_chain(src_dir, src, id16) != 0) return -2;
+    char cdir[128];
+    if (mkdir_tmp(cdir, "v7sr") != 0) return -2;
+    char dst[700], cmd[1500];
+    snprintf(dst, sizeof(dst), "%s/witness_copy.db", cdir);
+    snprintf(cmd, sizeof(cmd), "cp '%s' '%s'", src, dst);
+    int rc = -2;
+    sqlite3 *cdb = NULL;
+    if (system(cmd) == 0 &&
+        sqlite3_open_v2(dst, &cdb, SQLITE_OPEN_READWRITE, NULL)
+            == SQLITE_OK) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(cdb,
+                "UPDATE cmt_state SET value = ?1 "
+                "WHERE key = CAST('genesisDoc' AS BLOB)", -1, &st, NULL)
+                == SQLITE_OK) {
+            sqlite3_bind_blob(st, 1, doc, (int)dlen, SQLITE_STATIC);
+            int srv = sqlite3_step(st);
+            sqlite3_finalize(st);
+            if (srv == SQLITE_DONE) {
+                nodus_witness_t *w = calloc(1, sizeof(*w));
+                if (w) {
+                    w->db = cdb;
+                    rc = nodus_witness_v2_gen_stored_chain_id(w, out32);
+                    w->db = NULL;
+                    free(w);
+                }
+            }
+        }
+    }
+    if (cdb) sqlite3_close(cdb);
+    rmrf(cdir);
+    return rc;
+}
+
+static int test_v7_stored_reader(void) {
+    printf("§12d T-8 the stored reader: closure mismatch, and the app_hash "
+           "contract change (D12 item 2)\n");
+
+    /* any derived chain will do as the carrier: only its genesisDoc row is
+     * replaced, and the reader never looks at the ledger */
+    cfgbox_t src;
+    CHECK(cfg_make_v3(&src) == 0, "carrier config");
+    OK();
+    char dir[128];
+    CHECK(mkdir_tmp(dir, "v7carrier") == 0, "tmpdir");
+    uint8_t c32[32];
+    CHECK(nodus_witness_v2_gen_derive_v3(dir, src.cfg, c32) == 0,
+          "carrier chain derives (version 5)");
+    OK();
+
+    cfgbox_t d;
+    CHECK(cfg_make_v7_ex(&d, 1, 0) == 0, "version-7 completed fixture");
+    OK();
+    uint8_t *doc = NULL;
+    size_t   dlen = 0;
+    CHECK(nodus_witness_v2_gen_v3_encode(d.cfg, &doc, &dlen) == 0, "encode");
+    OK();
+    uint8_t want[32];
+    CHECK(nodus_witness_v2_gen_chain_id(d.cfg, want) == 0, "id");
+    OK();
+
+    uint8_t got[32];
+    memset(got, 0, sizeof(got));
+    CHECK(v7_stored_read(dir, doc, dlen, got) == 0 &&
+          memcmp(got, want, 32) == 0,
+          "(control) an honest version-7 document passes the four checks "
+          "and yields its chain id");
+    OK();
+
+    const size_t ext = dlen - V7_EXT_LEN;
+    const size_t app = ext - V7_AFTER_APP;
+
+    /* closure mismatch at the stored reader (T-8): the bytes DECODE (the
+     * decoder reads what is a document), the chain_id field is still the
+     * honest one, and only the rules refuse */
+    {
+        uint8_t *m = malloc(dlen);
+        CHECK(m != NULL, "alloc");
+        OK();
+        struct { const char *what; size_t off; } mut[] = {
+            { "a flipped switch literal (param 18)", ext + 238 + 11 * 9 + 8 },
+            { "a flipped pin ruleset_hash byte",     ext + 5 + 40 },
+            { "a flipped pin ruleset_version",       ext + 5 + 12 },
+            { "a flipped birth generation",          ext + 3 },
+        };
+        for (size_t i = 0; i < sizeof(mut) / sizeof(mut[0]); i++) {
+            memcpy(m, doc, dlen);
+            m[mut[i].off] ^= 0x01;
+            nodus_v2_gen_config_t *rt = calloc(1, sizeof(*rt));
+            nodus_v2_gen_alloc_t *al = NULL;
+            CHECK(rt != NULL &&
+                  nodus_witness_v2_gen_v3_decode(m, dlen, rt, &al) == 0,
+                  "the mutated bytes still DECODE — the refusal below is "
+                  "the closure rule's, not the decoder's");
+            free(al);
+            free(rt);
+            memset(got, 0xAB, sizeof(got));
+            CHECK(v7_stored_read(dir, m, dlen, got) == -1,
+                  mut[i].what);
+            CHECK(got[0] == 0xAB && got[31] == 0xAB,
+                  "and the caller's buffer was not written");
+        }
+        free(m);
+        OK();
+    }
+
+    /* D12 item 2: an altered app_hash field of a stored VERSION-7 document
+     * is NOT detected by the stored reader (it is outside the chain-id
+     * preimage); preflight check 5 and InitChain detect it. The same edit
+     * of a VERSION-6 document IS refused (its preimage contains it). */
+    {
+        uint8_t *m = malloc(dlen);
+        CHECK(m != NULL, "alloc");
+        OK();
+        memcpy(m, doc, dlen);
+        m[app + 7] ^= 0xFF;
+        memset(got, 0, sizeof(got));
+        CHECK(v7_stored_read(dir, m, dlen, got) == 0 &&
+              memcmp(got, want, 32) == 0,
+              "version 7: an altered app_hash field passes the stored "
+              "reader and the id is unchanged (D12 item 2)");
+        /* but any OTHER one-byte edit is still a refusal */
+        memcpy(m, doc, dlen);
+        m[app + 64 + 3] ^= 0xFF;                 /* the chain_id field */
+        CHECK(v7_stored_read(dir, m, dlen, got) == -1,
+              "version 7: an altered chain_id field is still refused");
+        memcpy(m, doc, dlen);
+        m[78 + 5323 + 10] ^= 0x01;               /* validator 0's owner */
+        CHECK(v7_stored_read(dir, m, dlen, got) == -1,
+              "version 7: an altered owner byte is still refused");
+        free(m);
+
+        cfgbox_t d6;
+        CHECK(cfg_make_v3(&d6) == 0, "version-6 twin");
+        OK();
+        d6.cfg->config_version = NODUS_V2_GEN_CONFIG_VERSION_V6;
+        for (int i = 0; i < 64; i++)
+            d6.cfg->app_hash[i] = (uint8_t)(0x20 + i * 3);
+        uint8_t id6[32];
+        CHECK(nodus_witness_v2_gen_chain_id(d6.cfg, id6) == 0, "id6");
+        memcpy(d6.cfg->chain_id, id6, 32);
+        uint8_t *e6 = NULL;
+        size_t l6 = 0;
+        CHECK(nodus_witness_v2_gen_v3_encode(d6.cfg, &e6, &l6) == 0, "e6");
+        OK();
+        CHECK(v7_stored_read(dir, e6, l6, got) == 0 &&
+              memcmp(got, id6, 32) == 0,
+              "(control) an honest version-6 document is read");
+        {
+            const size_t app6 = l6 - V7_AFTER_APP;
+            e6[app6 + 7] ^= 0xFF;
+            CHECK(v7_stored_read(dir, e6, l6, got) == -1,
+                  "version 6: the same app_hash edit IS refused (the "
+                  "testnet rule is untouched)");
+        }
+        free(e6);
+        cfg_free(&d6);
+        OK();
+    }
+
+    free(doc);
+    cfg_free(&d);
+    cfg_free(&src);
+    rmrf(dir);
+    printf("  ok: closure mismatches refuse at the stored reader; the "
+           "app_hash edit passes only under version 7\n");
+    return 0;
+}
+
+/* A version-7 derivation is REFUSED by this build (WP-2 replaces the
+ * refusal) and leaves nothing behind. */
+static int test_v7_derive_refused(void) {
+    printf("§12d a version-7 derivation is refused until WP-2\n");
+    cfgbox_t a;
+    CHECK(cfg_make_v7_ex(&a, 0, 0) == 0, "fixture");
+    OK();
+    CHECK(nodus_witness_v2_gen_v3_validate(a.cfg) == 0,
+          "the document is VALID (the refusal below is the derivation's)");
+    OK();
+    char dir[128];
+    CHECK(mkdir_tmp(dir, "v7derive") == 0, "tmpdir");
+    OK();
+    uint8_t chain32[32];
+    memset(chain32, 0x5A, sizeof(chain32));
+    CHECK(nodus_witness_v2_gen_derive_v3(dir, a.cfg, chain32) != 0,
+          "derive_v3 REFUSES a version-7 document (no late-born "
+          "derivation yet)");
+    CHECK(dir_is_clean(dir) == 1,
+          "and leaves the data directory exactly as it found it");
+    cfg_free(&a);
+    rmrf(dir);
+    OK();
+    printf("  ok: no generation-1 chain can be derived under a version-7 id\n");
+    return 0;
+}
+
+/* ── §12e the oracle vectors ─────────────────────────────────────────── */
+
+/* genesis_v3_oracle.py stage 6 output (V7_A, V7_D, V7_E), emitted
+ * 2026-12-11 by the same session that wrote the C (a builder): it proves
+ * the C writes the layout the oracle transcribes from plan D1 — the pins
+ * and literals the oracle holds are checked against THIS build by §12b and
+ * by gen_plan_build, not by the oracle. */
+#define KAT_V7_A_ENC_LEN  57124u
+#define KAT_V7_E_ENC_LEN  57284u
+static const char *KAT_V7_A_ENC_SHA =
+    "4355015e6e6371c7ef5854f3f84675257444f24bd280a547898d4b45070e5376"
+    "682b71a8d52ad6012fb086882160171259f2811c4c553594408bc8c20c302067";
+static const char *KAT_V7_A_CHAIN_ID =
+    "4355015e6e6371c7ef5854f3f84675257444f24bd280a547898d4b45070e5376";
+static const char *KAT_V7_A_SRC_COMMIT =
+    "4355015e6e6371c7ef5854f3f84675257444f24bd280a547898d4b45070e5376"
+    "682b71a8d52ad6012fb086882160171259f2811c4c553594408bc8c20c302067";
+static const char *KAT_V7_D_ENC_SHA =
+    "25f2837db8ab3b4c689a4fc1ed46f0ea65e6a88675dfd40e9bea726e4adaee1c"
+    "035ae8656eb2069536af9b0c0ae814f918bc8ae249fdd8ce34f36174054306d2";
+static const char *KAT_V7_D_CHAIN_ID =
+    "4355015e6e6371c7ef5854f3f84675257444f24bd280a547898d4b45070e5376";
+static const char *KAT_V7_D_SRC_COMMIT =
+    "4355015e6e6371c7ef5854f3f84675257444f24bd280a547898d4b45070e5376"
+    "682b71a8d52ad6012fb086882160171259f2811c4c553594408bc8c20c302067";
+static const char *KAT_V7_E_ENC_SHA =
+    "2901824ce51028152e0c8bd60619b84195d659c34b1947d6a4dd85a4f073833c"
+    "24dfed563bf07d5bed382a177b9dcd9612294e067b2aadfe2f25bfc08cdd709b";
+static const char *KAT_V7_E_CHAIN_ID =
+    "2901824ce51028152e0c8bd60619b84195d659c34b1947d6a4dd85a4f073833c";
+static const char *KAT_V7_E_SRC_COMMIT =
+    "2901824ce51028152e0c8bd60619b84195d659c34b1947d6a4dd85a4f073833c"
+    "24dfed563bf07d5bed382a177b9dcd9612294e067b2aadfe2f25bfc08cdd709b";
+
+/* The vectors hold only at the shipped constants AND at the compiled
+ * literals the oracle transcribed: D4-D8 bind the compiled Foundation
+ * owner and the epoch length / governance window. */
+static int kat_v7_constants_match(void) {
+    return kat_constants_match() &&
+           (uint64_t)DNAC_CFG_RULESET_GEN_ROLES_D == 0x642af9b4bf735409ULL &&
+           (uint64_t)DNAC_CFG_RULESET_GEN_ROOTS_D == 0x6f4c60640dd57094ULL &&
+           (uint64_t)DNAC_CFG_RULESET_GEN_TRIE_D  == 0x1f12a7f0b824ae45ULL &&
+           (uint64_t)DNAC_CFG_RULESET_GEN_SLASH_D == 0x71dfb510f0efea1eULL &&
+           (uint64_t)DNAC_CFG_RULESET_GEN_GOV_D   == 0x1c67d5b82b9debccULL;
+}
+
+static int test_v7_vectors(void) {
+    printf("§12e the version-7 oracle vectors\n");
+    if (!kat_v7_constants_match()) {
+        kat_announce_skip("§12e (the version-7 vectors: D4-D8 or the "
+                          "economic constants differ from the oracle's)");
+        return 0;
+    }
+    cfgbox_t a, d, e;
+    CHECK(cfg_make_v7_ex(&a, 0, 0) == 0, "fixture V7_A");
+    CHECK(cfg_make_v7_ex(&d, 1, 0) == 0, "fixture V7_D");
+    CHECK(cfg_make_v7_ex(&e, 0, 1) == 0, "fixture V7_E");
+    OK();
+    v3_vector("V7_A", &a, KAT_V7_A_ENC_LEN, KAT_V7_A_ENC_SHA,
+              KAT_V7_A_CHAIN_ID, KAT_V7_A_SRC_COMMIT);
+    v3_vector("V7_D", &d, KAT_V7_A_ENC_LEN, KAT_V7_D_ENC_SHA,
+              KAT_V7_D_CHAIN_ID, KAT_V7_D_SRC_COMMIT);
+    v3_vector("V7_E", &e, KAT_V7_E_ENC_LEN, KAT_V7_E_ENC_SHA,
+              KAT_V7_E_CHAIN_ID, KAT_V7_E_SRC_COMMIT);
+    /* the discriminating pair: D differs from A in app_hash and chain_id
+     * only, and under version 7 BOTH are outside the id */
+    {
+        uint8_t ia[32], id[32];
+        CHECK(nodus_witness_v2_gen_chain_id(a.cfg, ia) == 0 &&
+              nodus_witness_v2_gen_chain_id(d.cfg, id) == 0 &&
+              memcmp(ia, id, 32) == 0,
+              "V7_D (a completed document) and V7_A have the SAME chain id");
+        CHECK(memcmp(a.cfg->app_hash, d.cfg->app_hash, 64) != 0,
+              "(control) their app_hash fields differ");
+    }
+    cfg_free(&a);
+    cfg_free(&d);
+    cfg_free(&e);
+    OK();
+    printf("  ok: three documents, their ids and their commits\n");
+    return 0;
+}
+
+#else  /* !NODUS_EVM_ENABLED */
+
+/* A build without the EVM runtime has NODUS_RT_GEN_MAX = 2: no birth
+ * generation is accepted, so no version-7 document can exist. */
+static int test_v7_non_evm(void) {
+    printf("§12 (non-EVM build) no birth generation is accepted\n");
+    cfgbox_t a;
+    CHECK(cfg_make_v3(&a) == 0, "fixture");
+    OK();
+    a.cfg->config_version = NODUS_V2_GEN_CONFIG_VERSION_V7;
+    a.cfg->birth_generation = 8;
+    for (uint16_t k = 0; k < a.cfg->n_validators; k++)
+        memset(a.cfg->validators[k].owner, 0x41, 64);
+    CHECK(nodus_witness_v2_gen_v7_fill_closure(a.cfg) != 0,
+          "fill_closure refuses birth generation 8");
+    CHECK(nodus_witness_v2_gen_v3_validate(a.cfg) != 0,
+          "validate refuses a version-7 document");
+    cfg_free(&a);
+    OK();
+    kat_announce_skip("§12b-§12e (the version-7 sections need the EVM "
+                      "build; this build has none)");
+    return 0;
+}
+
+#endif /* NODUS_EVM_ENABLED */
+
 int main(void) {
     printf("=== Ledger V2 O15J Faz 1 — the pure-V2 genesis builder ===\n\n");
     if (test_happy_path())    return 1;
@@ -3082,6 +4147,18 @@ int main(void) {
     if (test_v3_cmt_doc())     return 1;
     if (test_v3_derive())      return 1;
     if (test_v3_row_equality()) return 1;
+    printf("\n=== mainnet genesis WP-1 — the version-7 document ===\n\n");
+    if (test_v7_t1_unchanged()) return 1;
+#ifdef NODUS_EVM_ENABLED
+    if (test_v7_codec())        return 1;
+    if (test_v7_decoder())      return 1;
+    if (test_v7_refusals())     return 1;
+    if (test_v7_stored_reader()) return 1;
+    if (test_v7_derive_refused()) return 1;
+    if (test_v7_vectors())      return 1;
+#else
+    if (test_v7_non_evm())      return 1;
+#endif
     printf("\nALL O15J FAZ 1 + W2 GENESIS TESTS PASSED (%d checks)\n",
            g_checks);
     if (g_kat_skipped > 0)
