@@ -3391,6 +3391,19 @@ target_include_directories(test_v2_gen_config PRIVATE
 target_link_libraries(test_v2_gen_config nodus dsa nodus crypto)
 add_test(NAME test_v2_gen_config COMMAND test_v2_gen_config)
 
+# State sync SS-1: the nodus.json snapshot_interval_epochs / snapshot_keep
+# keys through the real loader (plan §5.1 items 3, 7). Same link as
+# test_v2_gen_config; no environment, no compile flag.
+add_executable(test_ss_config
+    tests/test_ss_config.c
+    tools/nodus_v2_gen_config.c
+    tools/nodus_node_config.c)
+target_compile_definitions(test_ss_config PRIVATE NODUS_WITNESS_INTERNAL_API)
+target_include_directories(test_ss_config PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+target_link_libraries(test_ss_config nodus dsa nodus crypto)
+add_test(NAME test_ss_config COMMAND test_ss_config)
+
 # O15J Faz 3 — test_v2_activation and test_v2_seam are GONE with the
 # activation ceremony they covered (the committed activation record and
 # its codecs, the type-15/16 apply matrices, the boundary state machine,

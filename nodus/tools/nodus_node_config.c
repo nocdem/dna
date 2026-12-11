@@ -544,6 +544,37 @@ gossip_bad:
         }
     }
 
+    /* State sync SS-1 (plan docs/plans/approved/2026-12-10-statesync.md
+     * §5.1 items 3 and 7) - the snapshot producer's node settings
+     * (nodus_witness.h nodus_witness_config_t snapshot_interval_epochs /
+     * snapshot_keep). Absent = 0 = snapshot production OFF (the default:
+     * no worker, no extra connection, no file). `snapshot_interval_epochs`
+     * I > 0 produces a snapshot at every epoch boundary S with
+     * (S / E) % I == 0; `snapshot_keep` finished snapshots stay on disk
+     * (absent or 0 = 1 once production is on). A non-integer, negative or
+     * over-width value refuses the start. Never a consensus input - nodes
+     * may differ. */
+    {
+        static const char *const keys[2] = {"snapshot_interval_epochs",
+                                            "snapshot_keep"};
+        unsigned *dst[2] = {&cfg->witness.snapshot_interval_epochs,
+                            &cfg->witness.snapshot_keep};
+        for (int k = 0; k < 2; k++) {
+            if (!json_object_object_get_ex(root, keys[k], &val)) continue;
+            int64_t v = json_object_get_int64(val);
+            if (!json_object_is_type(val, json_type_int) || v < 0 ||
+                v > UINT32_MAX) {
+                QGP_LOG_ERROR(LOG_TAG_CFG, "%s must be an integer 0..%u "
+                              "(snapshot_interval_epochs 0 = snapshot "
+                              "production is off)", keys[k],
+                              (unsigned)UINT32_MAX);
+                json_object_put(root);
+                return -1;
+            }
+            *dst[k] = (unsigned)v;
+        }
+    }
+
     /* Component split S3 (nodus_server.h witness_external). Default
      * false = the in-process witness; a non-boolean value refuses the
      * start, like addr_history_index. nodus-witness requires it to be
