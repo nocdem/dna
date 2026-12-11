@@ -32,6 +32,10 @@
  *   §4  T-7 (b)  the version-7 row-power function against
  *             nodus_witness_vset_powers on UNEQUAL totals and ratios
  *             500 / 3000 (Rule P.1 cannot show the difference).
+ *   §4b T-7 (a)  InitChain (nodus_cmt_app_init_chain) accepts the stored
+ *             document of a derived version-7 chain — the document's Comet
+ *             rows against nodus_witness_vset_powers(snapshot 0), a
+ *             ruleset-2 snapshot — and refuses a power off by one.
  *   §5  T-8  the WP-2 refusals at DERIVE (and a clean directory), and the
  *             joiner: a bundle whose document has an honest body and a
  *             wrong app_hash is refused AFTER a derivation and a clean
@@ -45,11 +49,6 @@
  *     restore code is on another branch. nodus_witness_v2_trie_build_for_
  *     generation is written to be compared with it
  *     (nodus_witness_ss_restore.c:603-606).
- *   - T-7 (a) (InitChain on a real version-7 genesis): InitChain needs the
- *     Comet application shim. The comparison it runs (document Comet rows
- *     vs nodus_witness_vset_powers(snapshot 0)) is run by the derivation
- *     itself (C-5, gen_check_powers_v7): a derived chain IS one on which
- *     it held.
  *   - T-4's "a vote for a switch id is refused (single use)" and T-8's
  *     preflight / InitChain app_hash refusals: those rules are exercised
  *     by the CHAIN_CONFIG vote and the preflight tests on a chain that
@@ -96,6 +95,7 @@
 
 #include "v2_genesis_fixture.h"
 
+#include "witness/nodus_witness_cmt_app.h"
 #include "witness/nodus_witness_domreg.h"
 #include "witness/nodus_witness_roots_v2.h"
 #include "witness/nodus_witness_rt_evm.h"
@@ -107,6 +107,7 @@
 #include "witness/nodus_witness_vset.h"
 #include "nodus/nodus_chain_config.h"
 
+#include "dnac/cmt_genesis.h"
 #include "dnac/cmt_pb.h"
 #include "dnac/dnac.h"
 #include "dnac/valbind_wire.h"
@@ -607,10 +608,6 @@ static int test_t3_determinism(void) {
               memcmp(d1, d2, 64) == 0,
               "whole-database digest of every table: equal");
     }
-    CHECK(check_born_state(a.w, cfg, a.chain32) == 0,
-          "§2 the committed state of derivation A");
-    OK();
-
     /* the producer's halves, counted (C-9) — and the same app_hash */
     {
         uint8_t ah[64];
@@ -642,6 +639,15 @@ static int test_t3_determinism(void) {
         joiner_close(jw, jdir);
         free(bundle);
     }
+
+    /* The committed state, read LAST: check_born_state rebuilds each leg
+     * from its rows (nodus_witness_v2_trie_build_leg) on a store that
+     * already holds the nodes — an insert-if-absent over identical bytes
+     * (ts_put writes nothing for a digest it holds) — and every
+     * byte-comparison above has been taken before it. */
+    CHECK(check_born_state(a.w, cfg, a.chain32) == 0,
+          "§2 the committed state of derivation A");
+    OK();
 
     free(aa);
     free(ab);
@@ -854,6 +860,78 @@ static int test_t7b_powers(void) {
     return 0;
 }
 
+/* ── §4b T-7 (a) InitChain on a real version-7 genesis ──────────────── */
+
+/* The projection test_cmt_app.c t_init_chain_match uses, on the STORED
+ * document of a derived version-7 chain: the document's Comet rows are the
+ * request's validators; InitChain compares them, as a multiset of (pubkey,
+ * power), with nodus_witness_vset_powers(snapshot 0) — a ruleset-2
+ * snapshot here — and the document's app_hash with the ledger's committed
+ * root. A flipped power is the negative control: without it a green would
+ * not show the comparison reads the powers at all. */
+static int test_t7a_initchain(void) {
+    printf("§4b T-7 (a) InitChain accepts a real version-7 genesis\n");
+    v2x_chain_t c;
+    v2x_cfgbox_t box;
+    CHECK(born_box(&box, 0x00, NULL, 0) == 0, "fixture");
+    OK();
+    CHECK(v2x_chain_open_cfg(&c, "initch", &box) == 0, "derive and open");
+    OK();
+
+    nodus_v2_gen_config_t *st = calloc(1, sizeof(*st));
+    nodus_v2_gen_alloc_t *sa = NULL;
+    cmt_genesis_doc_t *doc = calloc(1, sizeof(*doc));
+    cmt_genesis_validator_t *gv = calloc(NODUS_V2_GEN_MAX_VALIDATORS,
+                                         sizeof(*gv));
+    cmt_pb_validator_update_t *vals = calloc(NODUS_V2_GEN_MAX_VALIDATORS,
+                                             sizeof(*vals));
+    nodus_cmt_app_ledger_t *app = calloc(1, sizeof(*app));
+    CHECK(st && doc && gv && vals && app, "alloc");
+    OK();
+    CHECK(nodus_witness_v2_gen_stored_doc(c.w, st, &sa) == 0 &&
+          nodus_witness_v2_gen_to_cmt_doc(st, doc, gv,
+                                          NODUS_V2_GEN_MAX_VALIDATORS) == 0,
+          "the stored document projects onto the Comet document");
+    OK();
+    nodus_abci_request_init_chain_t req;
+    memset(&req, 0, sizeof(req));
+    for (size_t i = 0; i < doc->validators_len; i++) {
+        vals[i].pub_key = doc->validators[i].pub_key;
+        vals[i].power   = doc->validators[i].power;
+    }
+    memcpy(req.chain_id, c.chain32, 32);
+    req.chain_id_len   = 32;
+    req.initial_height = doc->initial_height;
+    req.validators     = vals;
+    req.validators_len = doc->validators_len;
+    CHECK(req.validators_len == (size_t)DNAC_COMMITTEE_SIZE, "seven rows");
+
+    nodus_abci_response_init_chain_t resp;
+    CHECK(nodus_cmt_app_ledger_init(app, c.w, doc) == CMT_OK, "bind");
+    OK();
+    CHECK(nodus_cmt_app_init_chain(app, &req, &resp) == CMT_OK,
+          "a real version-7 genesis is accepted");
+    uint8_t root[64];
+    CHECK(nodus_witness_v2_committed_global_root(c.w, root) == 0 &&
+          resp.app_hash_len == 64 && memcmp(resp.app_hash, root, 64) == 0,
+          "and answers the ledger's committed global root");
+    vals[0].power += 1;
+    CHECK(nodus_cmt_app_init_chain(app, &req, &resp) == CMT_FAULT,
+          "negative control: one power off by one is refused");
+    vals[0].power -= 1;
+    nodus_cmt_app_ledger_release(app);
+    free(app);
+    free(vals);
+    free(gv);
+    free(doc);
+    free(sa);
+    free(st);
+    v2x_chain_close(&c);
+    OK();
+    printf("  ok\n");
+    return 0;
+}
+
 /* ── §5 T-8 ──────────────────────────────────────────────────────────── */
 
 typedef void (*mutate_fn)(nodus_v2_gen_config_t *c);
@@ -1010,6 +1088,7 @@ int main(void) {
     if (test_t3_determinism()) return 1;
     if (test_t4_t6_engine())   return 1;
     if (test_t7b_powers())     return 1;
+    if (test_t7a_initchain())  return 1;
     if (test_t8_refusals())    return 1;
     if (g_fail) return 1;
     printf("\nALL GENESIS-BORN TESTS PASSED (%d checks)\n", g_checks);
