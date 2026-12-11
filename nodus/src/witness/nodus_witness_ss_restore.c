@@ -6,6 +6,7 @@
  */
 
 #include "witness/nodus_witness_ss_restore.h"
+#include "witness/nodus_witness_ss_catalog.h"
 #include "witness/nodus_witness_ss_storage_rebuild.h"
 #include "witness/nodus_witness_ss_tables.h"
 #include "witness/nodus_witness_roots_v2.h"
@@ -48,6 +49,7 @@ const char *nsr_err_name(int e) {
     case NSR_HEAD_ROOT: return "head_root";
     case NSR_GLOBAL_ROOT: return "global_root";
     case NSR_GENERATION: return "generation";
+    case NSR_STORAGE_CLASS: return "storage_class";
     default: return "?";
     }
 }
@@ -536,6 +538,56 @@ out:
     return ret;
 }
 
+/* ── step h: the storage-class re-check (plan §5.4.2) ────────────────── */
+
+int nodus_ss_restore_storage_check(nodus_witness_t *R, char *detail,
+                                   size_t detail_cap) {
+    if (!R || !R->db) return NSR_LOCAL;
+    for (size_t ti = 0; ti < nss_stream_table_count(); ti++) {
+        const char *tn = nss_stream_table_name(ti);
+        const nodus_ss_table_t *t = tn ? nodus_ss_catalog_find(tn) : NULL;
+        if (!t) return NSR_LOCAL;
+        for (size_t ci = 0; ci < t->ncols; ci++) {
+            const nodus_ss_col_t *c = &t->cols[ci];
+            if (!nodus_ss_role_is_streamed(c->role)) continue;
+            const char *want = c->storage == NSS_ST_INTEGER ? "integer"
+                             : c->storage == NSS_ST_BLOB ? "blob"
+                             : c->storage == NSS_ST_TEXT ? "text" : NULL;
+            if (!want) return NSR_LOCAL;
+            char sql[640];
+            int n = snprintf(sql, sizeof(sql),
+                "SELECT COUNT(*) FROM %s WHERE typeof(%s) NOT IN ('%s'%s)",
+                t->name, c->name, want, c->nullable ? ",'null'" : "");
+            if (n <= 0 || (size_t)n >= sizeof(sql)) return NSR_LOCAL;
+            if (c->storage != NSS_ST_INTEGER &&
+                (c->len_kind == NSS_LEN_EXACT || c->len_kind == NSS_LEN_MAX) &&
+                c->len != NSS_LEN_PENDING_SS0) {
+                n += snprintf(sql + n, sizeof(sql) - (size_t)n,
+                    " OR (typeof(%s) IN ('blob','text') AND "
+                    "length(CAST(%s AS BLOB)) %s %u)", c->name, c->name,
+                    c->len_kind == NSS_LEN_EXACT ? "<>" : ">",
+                    (unsigned)c->len);
+                if ((size_t)n >= sizeof(sql)) return NSR_LOCAL;
+            }
+            sqlite3_stmt *st = NULL;
+            if (sqlite3_prepare_v2(R->db, sql, -1, &st, NULL) != SQLITE_OK)
+                return NSR_LOCAL;
+            int rc = sqlite3_step(st);
+            int64_t bad = rc == SQLITE_ROW ? sqlite3_column_int64(st, 0) : -1;
+            sqlite3_finalize(st);
+            if (bad < 0) return NSR_LOCAL;
+            if (bad > 0) {
+                if (detail && detail_cap)
+                    snprintf(detail, detail_cap, "%s.%s: %lld stored value(s) "
+                             "break the catalog storage class / length",
+                             t->name, c->name, (long long)bad);
+                return NSR_STORAGE_CLASS;
+            }
+        }
+    }
+    return NSR_OK;
+}
+
 /* ── the whole sequence ──────────────────────────────────────────────── */
 
 int nodus_ss_restore_finish(nodus_ss_restore_ctx_t *c,
@@ -611,6 +663,12 @@ int nodus_ss_restore_finish(nodus_ss_restore_ctx_t *c,
 
     rep->step = 6;
     if ((r = step_roots(R, trusted_app_hash, rep)) != NSR_OK) goto fail;
+
+    /* h: the stored storage classes once more, BEFORE adoption (plan
+     * §5.4.2): the roots above do not bind them */
+    if ((r = nodus_ss_restore_storage_check(R, rep->detail,
+                                            sizeof(rep->detail))) != NSR_OK)
+        goto fail;
 
     if (exec(R->db, "COMMIT") != 0) { r = NSR_LOCAL; goto fail; }
     rep->step = 7;

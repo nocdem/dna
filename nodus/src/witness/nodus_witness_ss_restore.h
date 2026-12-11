@@ -33,7 +33,12 @@
  *      domain's runtime recomputes from the tables - a stored root is never
  *      proof;
  *   g. the GLOBAL root composed by the consensus composer from the heads and
- *      the replay leg must equal the light-verified AppHash of header S+1.
+ *      the replay leg must equal the light-verified AppHash of header S+1;
+ *   h. (plan §5.4.2) the storage class of every STORED value of every
+ *      streamed column is checked once more against the catalog - root
+ *      equality does not bind it (a TEXT-tagged nullifier hashes like the
+ *      BLOB). Exposed as nodus_ss_restore_storage_check so a test can run it
+ *      on a database it tampered with.
  * Everything runs in ONE transaction on R: any failure rolls it back and R
  * is discarded by the caller (nothing of R is ever adopted before this
  * returns NSR_OK).
@@ -72,7 +77,10 @@ typedef enum {
     NSR_TRIE,                /* a trie build / gate step refused             */
     NSR_HEAD_ROOT,           /* a head's root != the recomputed domain root  */
     NSR_GLOBAL_ROOT,         /* composed GLOBAL root != the trusted AppHash  */
-    NSR_GENERATION           /* the generation in force is below 7 / unknown */
+    NSR_GENERATION,          /* the generation in force is below 7 / unknown */
+    NSR_STORAGE_CLASS        /* a stored value breaks its catalog storage
+                              * class, nullability or length bound (the
+                              * typeof() re-check, plan §5.4.2)              */
 } nsr_err_t;
 
 const char *nsr_err_name(int e);
@@ -104,7 +112,17 @@ typedef struct {
                                      * answers (plan §5.4, A3 verifyApp)     */
 } nodus_ss_restore_report_t;
 
-/** Steps a..g above. `trusted_app_hash` = AppHash of the light-verified
+/** Step h: for every streamed catalog table and every streamed column, no
+ *  stored value may have another `typeof()` than the catalog's storage class
+ *  (NULL only where the column is nullable) nor break an EXACT / MAX length
+ *  bound (bytes; a PENDING bound is not checked here - the decoder refused
+ *  it or took the host's cap). Reads only; usable inside the restore
+ *  transaction or on its own. @return NSR_OK, NSR_STORAGE_CLASS (`detail`,
+ *  when non-NULL, names table.column), NSR_LOCAL. */
+int nodus_ss_restore_storage_check(nodus_witness_t *R, char *detail,
+                                   size_t detail_cap);
+
+/** Steps a..h above. `trusted_app_hash` = AppHash of the light-verified
  *  header S+1 (= the GLOBAL root after block S). @return NSR_OK or the
  *  reason; R is rolled back on failure. */
 int nodus_ss_restore_finish(nodus_ss_restore_ctx_t *c,

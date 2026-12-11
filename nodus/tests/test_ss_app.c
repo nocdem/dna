@@ -275,6 +275,45 @@ static void part1(void) {
         }
     }
 
+    /* ── the storage-class re-check (plan §5.4.2, step h) ─────────────── */
+    {
+        fixture_t D;
+        char det[200] = { 0 };
+        ACHECK(fresh_schema(&D, "stc") == 0, "schema-only database");
+        ACHECK(nodus_ss_restore_storage_check(D.w, det, sizeof(det)) == NSR_OK,
+               "an empty restore database passes (%s)", det);
+        /* the schema's own CHECKs would refuse these rows: switch them off
+         * on this scratch connection to plant what a forged restore could
+         * leave (same bytes, wrong storage class / wrong length) */
+        ACHECK(sqlite3_exec(D.w->db, "PRAGMA ignore_check_constraints = ON",
+                            NULL, NULL, NULL) == SQLITE_OK, "pragma");
+        ACHECK(sqlite3_exec(D.w->db, "INSERT INTO v2_evidence_committed "
+               "(hash, height) VALUES ('abcdefghabcdefghabcdefghabcdefgh"
+               "abcdefghabcdefghabcdefghabcdefgh', 7)", NULL, NULL, NULL)
+               == SQLITE_OK, "plant a TEXT-tagged hash of 64 bytes");
+        int r = nodus_ss_restore_storage_check(D.w, det, sizeof(det));
+        ACHECK(r == NSR_STORAGE_CLASS && strstr(det, "v2_evidence_committed.hash"),
+               "a TEXT-tagged 64-byte hash is refused by reason (%s: %s)",
+               nsr_err_name(r), det);
+        ACHECK(sqlite3_exec(D.w->db, "DELETE FROM v2_evidence_committed", NULL,
+                            NULL, NULL) == SQLITE_OK &&
+               sqlite3_exec(D.w->db, "INSERT INTO v2_evidence_committed "
+               "(hash, height) VALUES (zeroblob(63), 7)", NULL, NULL, NULL)
+               == SQLITE_OK, "plant a 63-byte BLOB hash");
+        r = nodus_ss_restore_storage_check(D.w, det, sizeof(det));
+        ACHECK(r == NSR_STORAGE_CLASS && strstr(det, "v2_evidence_committed.hash"),
+               "a 63-byte hash breaks its EXACT 64 bound (%s: %s)",
+               nsr_err_name(r), det);
+        ACHECK(sqlite3_exec(D.w->db, "DELETE FROM v2_evidence_committed", NULL,
+                            NULL, NULL) == SQLITE_OK &&
+               sqlite3_exec(D.w->db, "INSERT INTO v2_evidence_committed "
+               "(hash, height) VALUES (zeroblob(64), 7)", NULL, NULL, NULL)
+               == SQLITE_OK, "plant a good row");
+        ACHECK(nodus_ss_restore_storage_check(D.w, det, sizeof(det)) == NSR_OK,
+               "a conforming row passes (%s)", det);
+        fx_close(&D);
+    }
+
     /* ── SERVE: a snapshot of the schema-only database, as files ──────── */
     {
         fixture_t D;
