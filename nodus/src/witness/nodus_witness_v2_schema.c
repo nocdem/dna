@@ -4013,8 +4013,9 @@ int nodus_witness_db_s22_shape_ok(nodus_witness_t *w) {
  * statesync.md §3.2 rows v2_attendance_prereset / v2_evidence_body_cache,
  * §5.1.5, §5.4.5). NOT a schema rung: both tables are in no root and read by
  * no block execution, and a rung (S23) would have to be accepted by every
- * `ver != S22` comparer of the apply path. They are created idempotently,
- * on demand, by their first writer. ────────────────────────────────────── */
+ * `ver != S22` comparer of the apply path. They are created idempotently at
+ * database open (witness_post_open_gate in nodus_witness.c), never inside a
+ * boundary or restore transaction. ─────────────────────────────────────── */
 
 /* The pre-reset attendance rows of the LATEST epoch boundary (K24 item 3).
  * One boundary at a time: every row carries the boundary height it was

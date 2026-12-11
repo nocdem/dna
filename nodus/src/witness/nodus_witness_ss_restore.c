@@ -108,7 +108,7 @@ static int on_evidence(void *ud, const uint8_t hash[64], const uint8_t *body,
     sqlite3_bind_blob(st, 2, key, (int)klen, SQLITE_STATIC);
     if (sqlite3_step(st) != SQLITE_DONE) goto out;
     sqlite3_finalize(st); st = NULL;
-    if (nodus_witness_db_ss_node_tables_ensure(c->R) != 0) goto out;
+    /* v2_evidence_body_cache exists from database open (no DDL here) */
     if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO v2_evidence_body_cache "
                                "(hash, height, bytes) VALUES (?1, ?2, ?3)", -1,
                            &st, NULL) != SQLITE_OK) goto out;
@@ -353,8 +353,8 @@ static int step_attendance(nodus_witness_t *R, uint64_t S,
         goto out;
     }
     /* keep the pre-reset rows (this node can then serve the snapshot at S),
-     * then apply the boundary's reset */
-    if (nodus_witness_db_ss_node_tables_ensure(R) != 0) goto out;
+     * then apply the boundary's reset (v2_attendance_prereset exists from
+     * database open: no DDL here) */
     if (exec(db, "DELETE FROM v2_attendance_prereset") != 0) goto out;
     {
         sqlite3_stmt *ins = NULL;

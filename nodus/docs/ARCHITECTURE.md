@@ -12967,7 +12967,8 @@ the SS-0 measurements fix it). Tests: `test_ss_catalog` (T-CAT), `test_ss_residu
 **Attendance capture** (`nodus_witness_v2_epoch.c`): between the attendance digest and the reset
 the boundary copies the `v2_attendance` rows into the node-local `v2_attendance_prereset`
 (K24 item 3). Both node-local state-sync tables (`v2_attendance_prereset`,
-`v2_evidence_body_cache`) are created on demand by `nodus_witness_db_ss_node_tables_ensure`, not by a
+`v2_evidence_body_cache`) are created at database open (`witness_post_open_gate` calls
+`nodus_witness_db_ss_node_tables_ensure`), so no boundary or restore transaction runs DDL; they are not a
 schema rung (a rung would have to be accepted by every `ver != S22` comparer in the apply path).
 
 **Stream** (`nodus_witness_ss_stream.{c,h}`): tag `NODUS.SNAP.v1`; per table a 24-byte header

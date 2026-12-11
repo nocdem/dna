@@ -98,6 +98,20 @@ static int buf_sink(void *ud, const uint8_t *p, size_t n) {
     return 0;
 }
 
+/* ── DDL watch: counts statements that CREATE a node-local state sync table.
+ * The boundary capture must find the tables created at database open and
+ * never run DDL itself (plan §5.1.5; dispatch: no DDL in a boundary). ─── */
+static int g_ss_ddl_seen;
+static int ss_ddl_trace(unsigned t, void *c, void *p, void *x) {
+    (void)t; (void)c; (void)p;
+    const char *sql = x;
+    if (sql && strstr(sql, "CREATE") &&
+        (strstr(sql, "v2_attendance_prereset") ||
+         strstr(sql, "v2_evidence_body_cache")))
+        g_ss_ddl_seen++;
+    return 0;
+}
+
 /* ── a fresh read-only connection on a fixture's database ────────────────── */
 static sqlite3 *ro_open(fixture_t *fx) {
     const char *path = sqlite3_db_filename(fx->w->db, "main");
@@ -443,11 +457,28 @@ int main(void) {
     }
     if (nodus_witness_v2_payout_interval(A.w, &iv) != 0 || iv == 0) return 1;
     const uint64_t PAY = iv * E_LEN;
+    /* the node-local tables exist right after open, before any block; no
+     * statement that creates them runs while the chain is driven through
+     * every boundary up to S */
+    {
+        uint64_t n_tab = 0;
+        CHECK(qdb_u64(A.w->db, "SELECT COUNT(*) FROM sqlite_master WHERE "
+                      "type = 'table' AND name IN ('v2_attendance_prereset', "
+                      "'v2_evidence_body_cache')", &n_tab) == 0 && n_tab == 2,
+              "both node-local tables exist at database open (got %llu)",
+              (unsigned long long)n_tab);
+        sqlite3_trace_v2(A.w->db, SQLITE_TRACE_STMT, ss_ddl_trace, NULL);
+    }
     if (run(&A, NULL, H_MUT, S, PAY, &divh) != 0 ||
         run(&A2, NULL, H_MUT, S, PAY, &divh) != 0) {
         fprintf(stderr, "T-STREAM FAIL: the chains did not reach S\n");
         return 1;
     }
+    sqlite3_trace_v2(A.w->db, 0, NULL, NULL);
+    CHECK(g_ss_ddl_seen == 0,
+          "no CREATE of a node-local state sync table ran while the chain "
+          "was driven to S (saw %d) - the DDL belongs to database open",
+          g_ss_ddl_seen);
 
     /* ── T-ATT ───────────────────────────────────────────────────────── */
     {

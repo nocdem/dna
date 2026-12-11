@@ -12,6 +12,7 @@
 #include "witness/nodus_witness_storage_holder.h"   /* segment files (B2b-2) */
 #include "witness/nodus_witness_handlers.h"
 #include "witness/nodus_witness_v2_pools.h"  /* S7 startup check      */
+#include "witness/nodus_witness_ss_tables.h" /* state sync node tables */
 #include "witness/nodus_witness_v2_schema.h" /* the at-open S19 rung
                                               * (HF-7 P1b; was S18)   */
 #include "witness/nodus_witness_v2_gate.h"      /* O15B activation gate  */
@@ -1105,6 +1106,20 @@ static int witness_post_open_gate(nodus_witness_t *witness,
     if (nodus_witness_db_s20_reseed(witness) != 0) {
         fprintf(stderr, "%s: the S20 supply totals could not be seeded "
                 "for %s — refusing the database (fail closed)\n",
+                LOG_TAG, db_path);
+        sqlite3_close(witness->db);
+        witness->db = NULL;
+        return -1;
+    }
+    /* State sync (plan docs/plans/approved/2026-12-10-statesync.md §5.1.5,
+     * §5.4.5): the two node-local tables (v2_attendance_prereset,
+     * v2_evidence_body_cache) are created HERE, at database open, so that
+     * no DDL ever runs inside a boundary transaction. They are in no root
+     * and read by no block execution. A failure refuses the database like
+     * the steps around it. */
+    if (nodus_witness_db_ss_node_tables_ensure(witness) != 0) {
+        fprintf(stderr, "%s: the state sync node-local tables could not be "
+                "ensured for %s — refusing the database (fail closed)\n",
                 LOG_TAG, db_path);
         sqlite3_close(witness->db);
         witness->db = NULL;

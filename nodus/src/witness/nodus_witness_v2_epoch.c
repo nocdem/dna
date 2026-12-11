@@ -1899,15 +1899,13 @@ static int v2ep_attendance_digest(nodus_witness_t *w, uint64_t epoch_start) {
  * root and read by no block execution: it changes no state root, vote or
  * block validity. The snapshot producer streams it as the A* attendance
  * section; the restorer checks its digest against the rooted
- * `v2_attendance_epoch(S - E)` row and then applies the reset. */
+ * `v2_attendance_epoch(S - E)` row and then applies the reset.
+ * The table is created at database open (witness_post_open_gate ->
+ * nodus_witness_db_ss_node_tables_ensure): no DDL runs inside the boundary
+ * transaction, and a database without the table fails the boundary here
+ * ("no such table" in the log) instead of creating it. */
 static int v2ep_attendance_capture(nodus_witness_t *w,
                                    uint64_t boundary_height) {
-    if (nodus_witness_db_ss_node_tables_ensure(w) != 0) {
-        QGP_LOG_ERROR(LOG_TAG, "attendance capture: node-local table could "
-                      "not be created at boundary %llu",
-                      (unsigned long long)boundary_height);
-        return -1;
-    }
     char *err = NULL;
     if (sqlite3_exec(w->db, "DELETE FROM v2_attendance_prereset", NULL, NULL,
                      &err) != SQLITE_OK) {

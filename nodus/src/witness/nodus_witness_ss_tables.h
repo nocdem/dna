@@ -6,9 +6,10 @@
  *
  * Both are class D: in no root, read by no block execution. They are NOT a
  * schema rung (a version bump would have to be accepted by every `ver !=
- * S22` comparer of the apply path); they are created idempotently by their
- * first writer. The DDL lives in nodus_witness_v2_schema.c next to the other
- * rungs' DDL; this header only declares the entry point.
+ * S22` comparer of the apply path); they are created idempotently at
+ * database open (witness_post_open_gate, nodus_witness.c), so no boundary or
+ * restore transaction runs DDL. The DDL lives in nodus_witness_v2_schema.c
+ * next to the other rungs' DDL; this header only declares the entry point.
  *
  * v2_attendance_prereset (voter_id PK BLOB(32), signed_count, last_signed_
  *   height, boundary_height): the `v2_attendance` rows exactly as the
