@@ -304,6 +304,8 @@ set(NODUS_SOURCES
     # State sync SS-4: the durable unit, the backfill rows' v2_blocks writer
     # and the adoption rename (plan §5.4 items 4, 5, 7).
     src/witness/nodus_witness_ss_unit.c
+    # State sync SS-1: the snapshot files (produce / list / load / prune).
+    src/witness/nodus_witness_ss_producer.c
 
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every

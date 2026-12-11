@@ -72,7 +72,9 @@
 
 #include "witness/nodus_witness_ss_catalog.h"
 #include "witness/nodus_witness_ss_stream.h"
+#include "witness/nodus_witness_ss_producer.h"
 #include "witness/nodus_witness_ss_tables.h"
+#include <sys/stat.h>
 
 static int g_bad;
 #define CHECK(c, ...) do { if (!(c)) { g_bad++; \
@@ -546,6 +548,51 @@ int main(void) {
         }
         CHECK(memcmp(hs[0], hs[1], 64) == 0,
               "snapshot hash of the twin streams is identical");
+    }
+
+    {   /* the file layer: produce, list, load, prune */
+        char dir[160];
+        snprintf(dir, sizeof(dir), "%s/snapshots", A.dir);
+        nss_enc_host_t eh = { NULL, ev_body };
+        nodus_ss_snap_info_t info;
+        const char *dbp = sqlite3_db_filename(A.w->db, "main");
+        CHECK(nodus_ss_produce(dbp, dir, S, 8192, &P, &eh, &info) == 0,
+              "produce");
+        CHECK(info.chunks == (uint32_t)((s1.n + 8191) / 8192) &&
+              info.metadata_len == 4 + 64 * (size_t)info.chunks,
+              "chunk count / metadata of the produced snapshot");
+        /* the bytes in the files are the stream of the same state */
+        size_t off = 0;
+        int same = 1;
+        for (uint32_t i = 0; i < info.chunks && same; i++) {
+            uint8_t *d = NULL; size_t l = 0;
+            same = nodus_ss_load_chunk(dir, S, i, &d, &l) == 0 &&
+                   off + l <= s1.n && memcmp(d, s1.p + off, l) == 0;
+            off += l;
+            free(d);
+        }
+        CHECK(same && off == s1.n, "the chunk files concatenate to the stream");
+        nodus_ss_snap_info_t lst[4];
+        CHECK(nodus_ss_list(dir, lst, 4) == 1 && lst[0].S == S &&
+              lst[0].chunks == info.chunks &&
+              memcmp(lst[0].hash, info.hash, 64) == 0, "list");
+        free(lst[0].metadata);
+        uint8_t *dd = NULL; size_t dl = 0;
+        CHECK(nodus_ss_load_chunk(dir, S, info.chunks + 5, &dd, &dl) == 1 &&
+              nodus_ss_load_chunk(dir, S + 1, 0, &dd, &dl) == 1,
+              "a missing chunk / snapshot answers 'missing'");
+        /* an unfinished directory (no meta) is never listed, then pruned */
+        char ud[220];
+        snprintf(ud, sizeof(ud), "%s/%llu", dir, (unsigned long long)S + 7);
+        CHECK(mkdir(ud, 0700) == 0, "unfinished dir");
+        CHECK(nodus_ss_list(dir, lst, 4) == 1, "unfinished not listed");
+        free(lst[0].metadata);
+        CHECK(nodus_ss_prune(dir, 1) == 0 && access(ud, F_OK) != 0 &&
+              nodus_ss_list(dir, lst, 4) == 1, "prune keeps the finished one");
+        free(lst[0].metadata);
+        CHECK(nodus_ss_prune(dir, 0) == 0 && nodus_ss_list(dir, lst, 4) == 0,
+              "keep 0 deletes it");
+        free(info.metadata);
     }
 
     /* ── scan, round trip, section tests ─────────────────────────────── */
