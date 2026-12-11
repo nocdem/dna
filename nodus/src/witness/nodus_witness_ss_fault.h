@@ -16,7 +16,8 @@
  * (false-pass guard).
  *
  * Named points (each documents where it sits):
- *   restore.chunk_apply   start of nss_dec_feed, one hit per fed chunk
+ *   restore.chunk_apply   nss_dec_feed, one hit per fed chunk, after its rows
+ *                         were written and before the savepoint is released
  *   restore.rebuild       nodus_ss_restore_finish, after each rebuild step:
  *                         1 pools, 2 evm, 3 storage assignment, 4 keyed tries
  *                         (the restore transaction is open)

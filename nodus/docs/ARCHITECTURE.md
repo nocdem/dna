@@ -13214,7 +13214,9 @@ only with the option on) forks a child per point over copies of the verified res
 of the genesis-only live database and asserts the sentinel status, then that the live path is the
 old state or the complete restored state, never a mix; two kills between adoption and S+1; a stale
 restore file of an older attempt with another S. Not covered: the node start's own DV-10 branch
-(`nodus_witness_cmt_node.c`; no fixture builds a node over a database), disk full during the
+(`nodus_witness_cmt_node.c`). `test_cmt_node.c` runs `nodus_cmt_node_init` over derived chains that
+replayed blocks, never over a restored database, and its fixture is private to that file (a
+library guard there would be needed, outside the state sync whitelist); disk full during the
 backfill. At the next start of a node that has the pin, `nodus_witness_v2_join_arm` removes
 `.v2join.restore` and `.v2join.tmp` (G-C2: a crash never requires manual deletion); before this,
 nothing removed them for a node that was no longer a joiner or had `state_sync_join` off.
@@ -13224,7 +13226,9 @@ of every chunk the node serves; `NODUS_FAULT_SS_FORGED_SNAPSHOT=<m>` advertises 
 epochs above the newest, with a wrong hash. Both are read only in a fault-inject build.
 
 **Scenario** `nodus/tests/integration/stagef/tests/test_ss_join.sh` (README row): a wiped committee
-node joins by state sync; asserts the origin record, the block-store base S+1, the backfill low,
-the votes and 7/7 state_root; a fault-inject fleet adds two corrupt peers and a forged snapshot; a
-wrong manual root falls back to a full block sync. It needs a cluster brought up with
+node joins by state sync; asserts the origin record, the block-store base S+1 (read once block S+1 is
+saved), the backfill window from the worker's log line, that it signs above the tip it caught up to
+and 7/7 state_root; an extra unbonded node (fresh identity) does the same and matches node 1's block
+row; a fault-inject fleet adds two corrupt peers and a forged snapshot; a wrong manual root falls
+back to a full block sync. It needs a cluster brought up with
 `STAGEF_STATE_SYNC=1` and driven to a snapshot, and is not in the default sweep.

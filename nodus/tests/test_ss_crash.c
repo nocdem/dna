@@ -65,10 +65,15 @@
  *    (that is sqlite's journal guarantee, relied on, not tested).
  *  - The restart is the STORE-LEVEL one (offline height, store height): the
  *    start's own DV-10 branch (nodus_witness_cmt_node.c: keep the key while
- *    the block store is empty) is NOT run here - no existing test builds a
- *    node over a database, and that file is outside this package. It is
- *    covered by the harness scenario of T-HX15 (restart before S+1 is not
- *    part of that scenario either: MISSING COVERAGE, printed below).
+ *    the block store is empty) is NOT run here. test_cmt_node.c does run
+ *    nodus_cmt_node_init (t_start_and_release and others) over a derived
+ *    chain, but only over chains whose blocks were replayed, never over a
+ *    restored database (state at S, empty block store, offline height S), and
+ *    its fixture (gfx_* / bx_*) is static inside that file with its own main:
+ *    reusing it needs a library guard in test_cmt_node.c, which is outside
+ *    this package's whitelist, and then a restored database to run it on.
+ *    The harness scenario of T-HX15 does not restart between adoption and
+ *    S + 1 either: MISSING COVERAGE, printed below.
  *  - The copies come from VACUUM INTO: the files' journal mode is the
  *    default, not the WAL mode of a live node; a WAL node's recovery is
  *    sqlite's.
@@ -278,7 +283,32 @@ typedef struct {
     char dir[260];
     char restore[300], live[300];
     unsigned rows;                       /* backfill: rows to emit          */
+    nodus_cmt_block_meta_t *metas;       /* backfill: the rows' BlockMetas of
+                                          * heights S, S-1, ... loaded by the
+                                          * PARENT before the fork (the child
+                                          * never uses the original's database
+                                          * connection)                       */
 } cc_t;
+
+/* load the BlockMetas of heights S, S-1, .. S-rows+1 from the original's
+ * store, in the parent; NULL on any failure */
+static nodus_cmt_block_meta_t *load_metas(const ss_unit_crash_ctx_t *cx,
+                                          unsigned rows)
+{
+    nodus_cmt_block_meta_t *a = calloc(rows ? rows : 1u, sizeof(*a));
+
+    if (!a) return NULL;
+    for (unsigned k = 0; k < rows; k++) {
+        bool found = false;
+        if (nodus_cmt_bs_load_block_meta((nodus_cmt_store_t *)cx->sa,
+                (int64_t)cx->S - (int64_t)k, &a[k], &found) != CMT_OK ||
+            !found) {
+            free(a);
+            return NULL;
+        }
+    }
+    return a;
+}
 
 static int prep_case(const ss_unit_crash_ctx_t *cx, const char *name, cc_t *c)
 {
@@ -344,27 +374,18 @@ static int child_backfill(const cc_t *c)
 {
     const ss_unit_crash_ctx_t *cx = c->cx;
     nodus_witness_t *R = open_bare(c->restore);
-    sqlite3 *adb = NULL;
-    nodus_cmt_store_t sa2;
     nodus_ss_bf_store_t bs;
     int ret = 1;
 
-    if (!R) return 1;
-    if (sqlite3_open_v2(sqlite3_db_filename(cx->A->w->db, "main"), &adb,
-                        SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) return 1;
-    sqlite3_busy_timeout(adb, 5000);
-    if (nodus_cmt_store_init(&sa2, adb, false) != CMT_OK) return 1;
+    if (!R || !c->metas) return 1;
     if (nodus_ss_bf_store_open(&bs, R, cx->in->app_hash) != 0) return 1;
     for (unsigned k = 0; k < c->rows; k++) {
         const int64_t h = (int64_t)cx->S - (int64_t)k;
-        nodus_cmt_block_meta_t *m = calloc(1, sizeof(*m));
-        bool found = false;
+        const nodus_cmt_block_meta_t *m = &c->metas[k];
         cmt_header_t hd;
         cmt_commit_t cm;
         nodus_ss_bf_row_t row;
 
-        if (!m || nodus_cmt_bs_load_block_meta(&sa2, h, m, &found) != CMT_OK ||
-            !found) { free(m); goto out; }
         /* the fixture's stored headers carry no LastBlockID / AppHash: a
          * real header has both at 64 bytes (test_ss_unit.c does the same) */
         hd = m->header;
@@ -375,7 +396,7 @@ static int child_backfill(const cc_t *c)
         memset(&cm, 0, sizeof(cm));
         cm.height = h;
         cm.block_id = m->block_id;
-        if (cmt_header_hash(&hd, cm.block_id.hash) != CMT_OK) { free(m); goto out; }
+        if (cmt_header_hash(&hd, cm.block_id.hash) != CMT_OK) goto out;
         cm.block_id.hash_len = 64;
         cm.signatures = (cmt_commit_sig_t *)cx->absent_sig;
         cm.signatures_cap = 1;
@@ -387,7 +408,6 @@ static int child_backfill(const cc_t *c)
         row.set = &cx->state->validators;
         memcpy(row.block_hash, cm.block_id.hash, 64);
         row.priorities_unbound = true;
-        free(m);
         if (nodus_ss_bf_store_emit(&bs, &row) != CMT_OK) goto out;
     }
     ret = 0;
@@ -477,7 +497,6 @@ static int ss_crash_run(const ss_unit_crash_ctx_t *cx)
     cc_t c;
     char what[96];
     int rc;
-    sqlite3 *adb = NULL;
 
     snprintf(g_base, sizeof(g_base), "/tmp/test_ss_crash_XXXXXX");
     if (!mkdtemp(g_base)) return 1;
@@ -517,6 +536,8 @@ static int ss_crash_run(const ss_unit_crash_ctx_t *cx)
         if (prep_case(cx, "backfill1", &c) != 0) { CCHECK(0, "prep"); }
         else {
             c.rows = 4;
+            c.metas = load_metas(cx, c.rows);
+            CCHECK(c.metas != NULL, "the BlockMetas load from the original");
             rc = run_child(child_backfill, &c, "backfill.row", 2);
             CCHECK(rc == NSS_FAULT_EXIT, "backfill inside a batch: child "
                    "ended with %d", rc);
@@ -541,6 +562,8 @@ static int ss_crash_run(const ss_unit_crash_ctx_t *cx)
             if (prep_case(cx, "backfill2", &c) != 0) { CCHECK(0, "prep"); }
             else {
                 c.rows = NSS_BF_BATCH + 4;
+                c.metas = load_metas(cx, c.rows);
+                CCHECK(c.metas != NULL, "the BlockMetas load from the original");
                 rc = run_child(child_backfill, &c, "backfill.row",
                                NSS_BF_BATCH + 2);
                 CCHECK(rc == NSS_FAULT_EXIT, "backfill after a batch: child "
@@ -662,28 +685,35 @@ static int ss_crash_run(const ss_unit_crash_ctx_t *cx)
 
     /* ── a stale restore file of an older attempt, a different S ─────── */
     {
-        char dir[300], file[340], wal[360], hexs[40];
+        char sdir[300], dir[330], file[360], wal[380], live[340];
         sqlite3 *db = NULL;
         uint8_t z[64];
-        cc_t s2;
         nodus_witness_t *R2;
         nodus_ss_unit_in_t in;
         FILE *f;
         struct stat sb;
 
         memset(z, 0x44, sizeof(z));
-        snprintf(hexs, sizeof(hexs), "ab");
-        snprintf(dir, sizeof(dir), "%s/stale/.v2join.restore", g_base);
-        snprintf(file, sizeof(file), "%s/stale", g_base);
-        (void)mkdir(file, 0700);
-        (void)mkdir(dir, 0700);
-        snprintf(file, sizeof(file), "%s/witness_%s.db", dir, hexs);
+        snprintf(sdir, sizeof(sdir), "%s/stale", g_base);
+        (void)mkdir(sdir, 0700);
+        snprintf(dir, sizeof(dir), "%s/.v2join.restore", sdir);
+        snprintf(file, sizeof(file), "%s/witness_ab.db", dir);
         snprintf(wal, sizeof(wal), "%s-wal", file);
+        snprintf(live, sizeof(live), "%s/live.db", sdir);
+
+        /* the older attempt's file: a restore database holding a unit of
+         * S - E (origin record and offline height) and a stray sidecar */
+        (void)mkdir(dir, 0700);
         CCHECK(vacuum_into(cx->R->w->db, file) == 0, "the stale file");
         if (sqlite3_open_v2(file, &db, SQLITE_OPEN_READWRITE, NULL) ==
                 SQLITE_OK) {
+            nodus_cmt_store_t ss;
             CCHECK(nodus_ss_origin_write(db, S - E_LEN, z, z) == 0, "stale "
                    "origin");
+            CCHECK(nodus_cmt_store_init(&ss, db, false) == CMT_OK &&
+                   nodus_cmt_ss_set_offline_state_sync_height(&ss,
+                       (int64_t)(S - E_LEN)) == CMT_OK, "stale offline height");
+            nodus_cmt_store_release(&ss);
             sqlite3_close(db);
         }
         f = fopen(wal, "w");
@@ -693,27 +723,22 @@ static int ss_crash_run(const ss_unit_crash_ctx_t *cx)
         CCHECK(stat(dir, &sb) != 0, "the stale restore directory is removed "
                "with its file and sidecar");
 
-        /* the new attempt, S, into the same place */
-        CCHECK(prep_case(cx, "stale_new", &s2) == 0, "prep the new attempt");
-        R2 = open_bare(s2.restore);
+        /* the new attempt, S, into the SAME path */
+        (void)mkdir(dir, 0700);
+        CCHECK(vacuum_into(cx->R->w->db, file) == 0, "the new restore file");
+        CCHECK(vacuum_into(cx->L->w->db, live) == 0, "the live copy");
+        R2 = open_bare(file);
         CCHECK(R2 != NULL, "open the new restore file");
         if (R2) {
             in = *cx->in;
-            in.live_db_path = s2.live;
+            in.live_db_path = live;
             in.fail_at = NSS_UNIT_FAIL_NONE;
             CCHECK(nodus_ss_unit_write(R2, &in) == 0, "the new unit");
             close_bare(R2);
-            CCHECK(nodus_ss_unit_adopt(s2.restore, s2.live) == 0, "adopt");
-            CCHECK(live_state(s2.live, S, old_total) == LS_COMPLETE,
-                   "the new attempt adopts the complete state of S");
-            if (sqlite3_open_v2(s2.live, &adb, SQLITE_OPEN_READWRITE, NULL) ==
-                    SQLITE_OK) {
-                uint64_t os = 0;
-                CCHECK(nodus_ss_origin_read(adb, &os, NULL, NULL) == 0 &&
-                       os == S && os != S - E_LEN, "origin S, never the "
-                       "stale S - E (got %llu)", (unsigned long long)os);
-                sqlite3_close(adb);
-            }
+            CCHECK(nodus_ss_unit_adopt(file, live) == 0, "adopt");
+            CCHECK(live_state(live, S, old_total) == LS_COMPLETE,
+                   "the new attempt adopts the complete state of S (origin "
+                   "S and offline height S, none of the stale S - E)");
         }
         printf("T-CR ok: %-34s -> removed, new attempt adopts S\n",
                "stale restore file, other S");

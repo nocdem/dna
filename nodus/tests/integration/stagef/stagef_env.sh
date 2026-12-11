@@ -1743,22 +1743,28 @@ stagef_remove_node_config() { rm -f "$BASE_DIR/node$1/nodus.json"; }
 # does not end in `}` or already names a key written here; takes effect at
 # node N's NEXT start; stagef_remove_node_config undoes it).
 stagef_write_node_ss_join_config() {
-    local n="$1" th="${2:-}" tx="${3:-}" shared out tmp body extra
+    stagef_write_ss_join_config "$BASE_DIR/node$1/nodus.json" "${@:2}"
+}
+
+# stagef_write_ss_join_config OUT [TRUST_HEIGHT TRUST_HASH] — the same file
+# written to the path OUT (a node that is not one of the numbered nodes, e.g.
+# the extra node of test_ss_join.sh).
+stagef_write_ss_join_config() {
+    local out="$1" th="${2:-}" tx="${3:-}" shared tmp body extra
     shared="$BASE_DIR/nodus.json"
-    out="$BASE_DIR/node$n/nodus.json"
     tmp="$out.tmp.$$"
-    [ -f "$shared" ] || { echo "[FAIL] stagef_write_node_ss_join_config: no $shared" >&2; return 1; }
+    [ -f "$shared" ] || { echo "[FAIL] stagef_write_ss_join_config: no $shared" >&2; return 1; }
     if [ -n "$th$tx" ]; then
-        case "$th" in ''|*[!0-9]*|0) echo "[FAIL] stagef_write_node_ss_join_config: trust height '$th' is not an integer >= 1" >&2; return 1 ;; esac
+        case "$th" in ''|*[!0-9]*|0) echo "[FAIL] stagef_write_ss_join_config: trust height '$th' is not an integer >= 1" >&2; return 1 ;; esac
         [ "${#tx}" = 128 ] && [ -z "${tx//[0-9a-fA-F]/}" ] \
-            || { echo "[FAIL] stagef_write_node_ss_join_config: trust hash is not 128 hex characters" >&2; return 1; }
+            || { echo "[FAIL] stagef_write_ss_join_config: trust hash is not 128 hex characters" >&2; return 1; }
     fi
     body="$(cat "$shared")"
     case "$body" in
         *'"state_sync_join"'*|*'"state_sync_trust_height"'*)
-            echo "[FAIL] stagef_write_node_ss_join_config: $shared already names a state sync join key" >&2; return 1 ;;
+            echo "[FAIL] stagef_write_ss_join_config: $shared already names a state sync join key" >&2; return 1 ;;
         *'}') ;;
-        *) echo "[FAIL] stagef_write_node_ss_join_config: $shared does not end in '}'" >&2; return 1 ;;
+        *) echo "[FAIL] stagef_write_ss_join_config: $shared does not end in '}'" >&2; return 1 ;;
     esac
     body="${body%\}}"
     while [ "${body%$'\n'}" != "$body" ]; do body="${body%$'\n'}"; done

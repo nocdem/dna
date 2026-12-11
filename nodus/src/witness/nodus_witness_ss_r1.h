@@ -99,8 +99,11 @@ extern "C" {
 /** A conflicting chain from a witness verified from the pinned genesis:
  *  two valid chains. The caller stops and locks (K25-10). */
 #define NSS_R1_ATTACK      2
-/** A conflict or a silent / non-answering witness could not be examined
- *  within the bounded attempts. Nothing is adopted and nothing is locked;
+/** A CONFLICTING witness (one that served a header that differs from the
+ *  walk's) could not be examined (also: it went silent after serving it, or
+ *  the request budget ran out). A peer that merely never answers is not a
+ *  witness and does not cause this (plan 4.4 item 1). Within the bounded
+ *  attempts nothing is adopted and nothing is locked;
  *  the node's operator restarts or gives a manual root (plan 4.4 item 4). */
 #define NSS_R1_UNRESOLVED  3
 /** The configuration or the arguments are invalid. */
