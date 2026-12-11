@@ -777,6 +777,7 @@ int nodus_witness_read_svc_route(nodus_witness_t *w,
 #include "dnac/cmt_light_block.h"
 #include "witness/nodus_witness_cmt_store.h"
 #include "witness/nodus_witness_p2p.h"
+#include "witness/nodus_witness_ss_r1store.h"
 
 #undef LOG_TAG
 #define LOG_TAG "WITNESS-SSBF"
@@ -867,6 +868,43 @@ static int build_one(nodus_cmt_store_t *st, int64_t h, int64_t tip,
     return 1;
 }
 
+int nodus_ss_light_block_bytes(nodus_cmt_store_t *st, int64_t h, int64_t tip,
+                               uint8_t **bytes, size_t *len)
+{
+    nodus_cmt_block_meta_t *meta = calloc(1, sizeof(*meta));
+    cmt_commit_sig_t *sigs = calloc(CMT_VALSET_MAX, sizeof(*sigs));
+    cmt_validator_t *vals_storage = calloc(CMT_VALSET_MAX, sizeof(*vals_storage));
+    int rc = -1;
+    if (st && bytes && len && meta && sigs && vals_storage)
+        rc = build_one(st, h, tip, meta, sigs, vals_storage, bytes, len);
+    free(vals_storage);
+    free(sigs);
+    free(meta);
+    return rc;
+}
+
+/* A retained SS-R change-height block (nodus_witness_ss_r1store.h) of height
+ * h, appended to the answer as stored: 1 appended, 0 not retained, -1 fault. */
+static int add_retained(sqlite3 *db, int64_t h, nss_bf_resp_t *resp,
+                        uint8_t **lbs, int64_t *last)
+{
+    uint8_t *b = NULL;
+    size_t bl = 0;
+    bool found = false;
+    if (nss_r1store_get(db, h, &b, &bl, &found) != 0) return -1;
+    if (!found) return 0;
+    if (bl == 0 || bl > NSS_BF_LB_BOUND) {
+        free(b);
+        return -1;
+    }
+    lbs[resp->n] = b;
+    resp->lb[resp->n] = b;
+    resp->lb_len[resp->n] = bl;
+    resp->n++;
+    *last = h;
+    return 1;
+}
+
 /* append height h to the answer when its three rows are held; 0 or -1 */
 static int add_height(nodus_cmt_store_t *st, int64_t h, int64_t tip,
                       nodus_cmt_block_meta_t *meta, cmt_commit_sig_t *sigs,
@@ -950,14 +988,25 @@ int nodus_ss_bf_serve_range(sqlite3 *db, int64_t initial_height,
         int64_t cand = 0;
         if (initial_height > 0 && initial_height >= from)
             cand = initial_height;
-        if (next_held) {
-            int64_t k = next_held(extra_ctx, from);
+        /* the SS-R retained pairs: the caller's enumerator when given (the
+         * tests), else the node's own retention table (one statement; 0 when
+         * the table does not exist, i.e. with state sync off) */
+        {
+            int64_t k = next_held ? next_held(extra_ctx, from)
+                                  : nss_r1store_next(db, from);
             if (k >= from && (cand == 0 || k < cand)) cand = k;
         }
         if (cand == 0 || cand > below_hi) break;
         if (resp.n >= want || budget == 0) { below_open = true; break; }
         budget--;
         ex++;
+        /* a retained row is served as stored; otherwise the three rows of
+         * the CometBFT stores (the initial height) */
+        if (!next_held) {
+            int ar = add_retained(db, cand, &resp, lbs, &last);
+            if (ar < 0) goto done;
+            if (ar == 1) { from = cand + 1; continue; }
+        }
         if (add_height(&st, cand, tip, meta, sigs, vals_storage, &resp, lbs,
                        &last) != 0)
             goto done;
@@ -1499,7 +1548,11 @@ static void bf_stop(nodus_witness_t *w)
 
 void nodus_witness_ss_bf_tick(nodus_witness_t *w)
 {
-    if (!w || !w->config.state_sync_serve) return;
+    if (!w) return;
+    /* SS-R retention (nodus_witness_ss_r1store.h): a no-op unless the node
+     * setting state_sync_serve or state_sync_join is on */
+    (void)nodus_witness_ss_r1_retain_tick(w);
+    if (!w->config.state_sync_serve) return;
     /* a replaced (or closed) database handle: the readers hold the old file */
     if (w->ss_bf_svc && w->ss_bf_db_seen != (const void *)w->db) bf_stop(w);
     if (!w->ss_bf_svc && w->db && w->ss_bf_db_seen != (const void *)w->db) {

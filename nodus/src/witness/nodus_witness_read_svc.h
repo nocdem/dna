@@ -79,6 +79,7 @@
 
 #include "nodus/nodus_types.h"
 #include "witness/nodus_witness.h"
+#include "witness/nodus_witness_cmt_store.h"
 #include "witness/nodus_witness_ss_bfwire.h"
 
 #ifdef __cplusplus
@@ -450,6 +451,14 @@ int nodus_ss_bf_serve_range(sqlite3 *db, int64_t initial_height,
                             int64_t (*next_held)(void *ctx, int64_t from),
                             void *extra_ctx, uint8_t **msg, size_t *msg_len,
                             unsigned *built, unsigned *examined);
+
+/** One light block of height `h` as the AD-5 codec encodes it, built from the
+ *  CometBFT stores `st` (the seen commit at `tip`, the canonical one below).
+ *  Used by the serving build and by the SS-R retention tick. `*bytes` is
+ *  malloc'd (the caller frees). @return 1 built, 0 a row is not held, -1 a
+ *  read or encode fault. */
+int nodus_ss_light_block_bytes(nodus_cmt_store_t *st, int64_t h, int64_t tip,
+                               uint8_t **bytes, size_t *len);
 
 /* ── the witness binding (the loop) ──────────────────────────────────── */
 

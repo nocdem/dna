@@ -339,6 +339,9 @@ set(NODUS_SOURCES
     # and its in-memory pair store (plan §4.3, §4.4, DV-12, DV-14, DV-15).
     src/witness/nodus_witness_ss_r1.c
     src/witness/nodus_witness_ss_r1mem.c
+    # State sync SS-R retention: the node-local retained change-height table,
+    # the loop's retention tick and the R1 rows over a database (plan §4.3.3).
+    src/witness/nodus_witness_ss_r1store.c
 
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every

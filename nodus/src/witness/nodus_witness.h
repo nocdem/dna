@@ -984,6 +984,11 @@ typedef struct nodus_witness {
     /** State sync AD-6 client (nodus_witness_ss_bfclient.h): the joiner's
      *  outstanding 0x62 requests; NULL when no attempt is running. */
     struct nss_bf_client *ss_bf_client;
+    /** State sync SS-R retention (nodus_witness_ss_r1store.h): the database
+     *  handle whose retained-pair table has been ensured (one ensure per
+     *  handle); NULL = none. Only ever set with state_sync_serve or
+     *  state_sync_join on. */
+    const void *ss_r1_db_seen;
 
     /* ── FLEET-TM-R3 W3 package C2a — the cometbft server binding ──────
      *

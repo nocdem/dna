@@ -65,6 +65,7 @@
 #include "witness/nodus_witness_ss_bffetch.h"
 #include "witness/nodus_witness_ss_bfwire.h"
 #include "witness/nodus_witness_ss_unit.h"   /* nodus_cmt_ss_backfill_put */
+#include "witness/nodus_witness_ss_r1store.h"
 
 #include "dnac/cmt_block.h"
 #include "dnac/cmt_light_block.h"
@@ -488,6 +489,55 @@ static void t_bounded_scan(void) {
     rc = serve_ro_ex(&g, 0, (nss_bf_req_t){ 7, T + 100, T + 100, 8 }, &a, NULL, NULL, &ex);
     CHECK(rc == 0 && a.n == 1 && a.heights[0] == T + 100 && !a.more && ex == 1,
           "G: the tip");
+    fx_close(&g);
+}
+
+/* SS-R retention (plan 4.3.3): below the base the node's own table of
+ * retained change-height blocks is served, as stored, without a hook. The
+ * stores hold rows at 700 and 701 only; the TABLE holds their bytes under
+ * 500 and 501, so an answer that decodes to 700 / 701 for a request of
+ * 500..501 can only have come from the table. A node without the table (the
+ * state sync settings off) answers as before (t_bounded_scan A). */
+static void t_retained(void) {
+    enum { T = 1000000 };
+    fx_t g;
+    ans_t a;
+    unsigned ex = 0;
+    uint8_t *b700 = NULL, *b701 = NULL;
+    size_t l700 = 0, l701 = 0;
+    int rc;
+    if (fx_init(&g) != 0) { CHECK(0, "sparse fixture"); fx_close(&g); return; }
+    const int64_t rows[] = { 700, 701, T, T + 1, T + 100 };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
+        if (put_height(&g, rows[i]) != 0) CHECK(0, "put %lld", (long long)rows[i]);
+    CHECK(publish_tip(&g, T, T + 100) == 0, "publish");
+    CHECK(nodus_ss_light_block_bytes(&g.st, 700, T + 100, &b700, &l700) == 1 &&
+          nodus_ss_light_block_bytes(&g.st, 701, T + 100, &b701, &l701) == 1,
+          "the bytes of two rows");
+    CHECK(nss_r1store_ensure(g.w) == 0 &&
+          nss_r1store_put(g.w, 500, b700, l700) == 0 &&
+          nss_r1store_put(g.w, 501, b701, l701) == 0 &&
+          nss_r1store_put(g.w, T + 1, b701, l701) == 0, "the table rows");
+    CHECK(nss_r1store_next(g.w, 1) == 500 && nss_r1store_next(g.w, 501) == 501 &&
+          nss_r1store_next(g.w, 502) == T + 1 && nss_r1store_count(g.w) == 3,
+          "the enumerator and the count");
+    /* [1, base-1], no hook: the two retained rows, as stored, 2 reads, no
+     * store row of 500 / 501 exists */
+    rc = serve_ro_ex(&g, 0, (nss_bf_req_t){ 1, 1, T - 1, 8 }, &a, NULL, NULL, &ex);
+    CHECK(rc == 0 && a.n == 2 && a.heights[0] == 700 && a.heights[1] == 701 &&
+          !a.more && ex == 2,
+          "retained rows served: n %zu first %lld examined %u", a.n,
+          a.n ? (long long)a.heights[0] : 0LL, ex);
+    /* a request that starts after the first row */
+    rc = serve_ro_ex(&g, 0, (nss_bf_req_t){ 2, 501, T - 1, 8 }, &a, NULL, NULL, &ex);
+    CHECK(rc == 0 && a.n == 1 && a.heights[0] == 701, "from 501: one row");
+    /* a retained row ABOVE the base is not served twice: the normal rows are
+     * served, the table row at T+1 is ignored */
+    rc = serve_ro_ex(&g, 0, (nss_bf_req_t){ 3, T, T + 1, 8 }, &a, NULL, NULL, &ex);
+    CHECK(rc == 0 && a.n == 2 && a.heights[0] == T && a.heights[1] == T + 1,
+          "above the base: the store rows");
+    free(b700);
+    free(b701);
     fx_close(&g);
 }
 
@@ -1010,6 +1060,7 @@ int main(void) {
     }
     t_build(&f);
     t_bounded_scan();
+    t_retained();
     t_loop(&f);
     t_bounds(&f);
     t_round_robin(&f);

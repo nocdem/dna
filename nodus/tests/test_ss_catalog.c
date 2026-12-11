@@ -193,6 +193,7 @@ static const exp_t EXP_OTHER[] = {
     { "v2_trie_shadow_nodes", 'D', -1 }, { "v2_trie_shadow_roots", 'D', -1 },
     { "v2_trie_shadow_rows", 'D', -1 }, { "v2_trie_shadow_log", 'D', -1 },
     { "v2_attendance_prereset", 'D', 4 }, { "v2_evidence_body_cache", 'D', 3 },
+    { "cmt_ss_r1", 'D', 2 },
     { "v2_genesis_bundle", 'D', -1 }, { "cmt_light_block", 'D', -1 },
     { "cmt_light_size", 'D', -1 }, { "cmt_light_attack", 'D', -1 },
     { "tm_wal", 'D', -1 }, { "tm_state", 'D', -1 },

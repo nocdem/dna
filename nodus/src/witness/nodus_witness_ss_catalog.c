@@ -565,6 +565,9 @@ static const nodus_ss_col_t C_v2_attendance_prereset[] = {
 static const nodus_ss_col_t C_v2_evidence_body_cache[] = {
     U("hash"), U("height"), U("bytes"),
 };
+static const nodus_ss_col_t C_cmt_ss_r1[] = {
+    U("height"), U("lb"),
+};
 static const nodus_ss_col_t C_v2_trie_dirty[] = {
     U("leg"), U("key"),
 };
@@ -799,6 +802,10 @@ static const nodus_ss_table_t g_catalog[] = {
     TBL(v2_evidence_body_cache, D_, LAZY, "node-local: the verified AD-7 "
         "bodies of a restored node, read only by its own producer (plan "
         "§5.4.5)"),
+    TBL(cmt_ss_r1, D_, LAZY, "node-local SS-R retention: the light blocks "
+        "of the initial height and of both blocks of every validator-set "
+        "change pair, plus a scan watermark; created only with "
+        "state_sync_serve / state_sync_join, never streamed (plan §4.3.3)"),
     TBL(v2_trie_dirty, D_, FRESH, "empty at a block end"),
     TBL(v2_trie_dirty2, D_, FRESH, "empty at a block end"),
     TBL(v2_trie_shadow_state, D_, FRESH, "shadow run, never touches "
