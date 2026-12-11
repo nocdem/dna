@@ -66,6 +66,7 @@
 #include "witness/nodus_witness_v2_bundle.h"
 #include "witness/nodus_witness_v2_claims.h"
 #include "witness/nodus_witness_v2_gen.h"       /* R3 W3 — the v3 fixture */
+#include "witness/nodus_witness_runtime.h"      /* WP-1: NODUS_RT_GEN_GOV  */
 #include "witness/nodus_witness_cmt_store.h"    /* P4: remove genesisDoc */
 #include "witness/nodus_witness_emission.h"     /* DNAC_BLOCKS_PER_YEAR :34,
                                                   * DNAC_DECIMAL_UNIT :42 */
@@ -1306,6 +1307,204 @@ static int test_hf11_z07(void) {
     return 0;
 }
 
+#ifdef NODUS_EVM_ENABLED
+/* ════════════════════════════════════════════════════════════════════
+ * Mainnet genesis WP-1, plan §7 T-8 — the JOINER'S PIN PRECHECK refuses a
+ * version-7 document whose closure values (pins, switch literals) differ
+ * from this binary's compiled ones.
+ *
+ * HOW. The encoder cannot emit such a document (gen_plan_build refuses
+ * it), so it is built by raw-byte mutation of a VALID version-7 document
+ * and spliced over the document tail of a real bundle (the tail is
+ * `doc_len u32 BE ‖ doc`; nothing before the precheck cross-checks the
+ * document with the manifest or the tables — bundle.c walks them only
+ * structurally). With app_hash and chain_id zero, a version-7 chain id is
+ * SHA3-512(document bytes)[0..31], so the test computes the mutated
+ * document's SELF-CONSISTENT pin itself: a refusal below is therefore NOT a
+ * pin mismatch.
+ *
+ * WHAT IT PROVES. (a) at function level — the mutated bytes DECODE, but
+ * nodus_witness_v2_gen_chain_id (the precheck's own call) refuses them,
+ * while the unmutated document decodes and its chain id equals the
+ * test-computed hash; (b) the bundle apply refuses the spliced bundle and
+ * leaves the joiner's whole database digest unchanged (the precheck runs
+ * before any write).
+ *
+ * WHAT IT DOES NOT PROVE. That a closure-correct version-7 bundle ADOPTS:
+ * this build has no late-born derivation (WP-2), so the positive adoption
+ * control arrives with WP-2 and is deliberately not asserted here.
+ * ════════════════════════════════════════════════════════════════════ */
+
+static void be32_put(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
+}
+
+/* `bundle` with its document tail replaced by `doc`. malloc'd, or NULL. */
+static uint8_t *splice_doc(const uint8_t *bundle, size_t blen,
+                           size_t old_doc_len, const uint8_t *doc,
+                           size_t doc_len, size_t *out_len) {
+    const size_t keep = blen - old_doc_len - 4;
+    uint8_t *o = malloc(keep + 4 + doc_len);
+    if (!o) return NULL;
+    memcpy(o, bundle, keep);
+    be32_put(o + keep, (uint32_t)doc_len);
+    memcpy(o + keep + 4, doc, doc_len);
+    *out_len = keep + 4 + doc_len;
+    return o;
+}
+
+static int test_v7_pin_precheck(void) {
+    printf("Mainnet genesis WP-1 (T-8) — the joiner's pin precheck refuses "
+           "a version-7 closure mismatch\n");
+
+    /* a real source chain and its real bundle (the carrier of the frame) */
+    v3cfgbox_t scfg;
+    CHECK(v3cfg_make(&scfg, 0x00) == 0, "v7 carrier config"); OK();
+    char sdir[128];
+    CHECK(v3_mkdir_tmp(sdir, "v7src") == 0, "v7 src tmpdir"); OK();
+    uint8_t chain32[NODUS_V2_GEN_CHAIN_ID_LEN];
+    CHECK(nodus_witness_v2_gen_derive_v3(sdir, scfg.cfg, chain32) == 0,
+          "v7 carrier derives (version 5)"); OK();
+    nodus_witness_t *src = v3_open_readonly(sdir);
+    CHECK(src != NULL, "open the carrier"); OK();
+    uint8_t *bundle = NULL;
+    size_t blen = 0;
+    CHECK(nodus_witness_v2_bundle_get(src, &bundle, &blen) == 0 && bundle,
+          "the carrier's bundle"); OK();
+
+    /* the carried document's length, and proof that the tail really is
+     * `doc_len ‖ doc` (so the splice replaces exactly the document) */
+    size_t old_len = 0;
+    {
+        nodus_v2_gen_config_t *sc = calloc(1, sizeof(*sc));
+        nodus_v2_gen_alloc_t *sal = NULL;
+        uint8_t *sdoc = NULL;
+        CHECK(sc != NULL && nodus_witness_v2_gen_stored_doc(src, sc, &sal)
+                                == 0, "the carrier's stored document"); OK();
+        CHECK(nodus_witness_v2_gen_v3_encode(sc, &sdoc, &old_len) == 0,
+              "re-encode"); OK();
+        CHECK(old_len + 4 < blen &&
+              memcmp(bundle + blen - old_len, sdoc, old_len) == 0 &&
+              bundle[blen - old_len - 4] == (uint8_t)(old_len >> 24) &&
+              bundle[blen - old_len - 3] == (uint8_t)(old_len >> 16) &&
+              bundle[blen - old_len - 2] == (uint8_t)(old_len >> 8) &&
+              bundle[blen - old_len - 1] == (uint8_t)old_len,
+              "the bundle ends with doc_len u32 BE ‖ the document"); OK();
+        free(sdoc);
+        free(sal);
+        free(sc);
+    }
+
+    /* a VALID version-7 document over the same composition (the v5
+     * fixture, which carries two genesis outputs), and its mutation */
+    v3cfgbox_t vb;
+    CHECK(v3cfg_make(&vb, 0x00) == 0, "v7 document config"); OK();
+    {
+        nodus_v2_gen_config_t *c = vb.cfg;
+        c->config_version   = NODUS_V2_GEN_CONFIG_VERSION_V7;
+        c->birth_generation = NODUS_RT_GEN_GOV;
+        for (uint16_t k = 0; k < c->n_validators; k++)
+            memset(c->validators[k].owner, 0x41 + k, 64);
+        c->consensus_params.evidence.max_age_num_blocks =
+            (int64_t)DNAC_HF10_MAX_AGE_BLOCKS;
+        c->consensus_params.evidence.max_age_duration_ns =
+            (int64_t)DNAC_HF10_MAX_AGE_DURATION_NS;
+        CHECK(nodus_witness_v2_gen_v7_fill_closure(c) == 0 &&
+              nodus_witness_v2_gen_v3_fill_comet_rows(c) == 0,
+              "the version-7 document is valid"); OK();
+    }
+    uint8_t *good = NULL;
+    size_t glen = 0;
+    CHECK(nodus_witness_v2_gen_v3_encode(vb.cfg, &good, &glen) == 0,
+          "encode the valid version-7 document"); OK();
+    uint8_t *bad = malloc(glen);
+    CHECK(bad != NULL, "alloc"); OK();
+    memcpy(bad, good, glen);
+    {
+        /* the last byte of the param-18 (D4) switch literal: the
+         * extension is the document's tail, 427 bytes; the 12th of 21
+         * rows starts 238 + 11 x 9 bytes in and holds id ‖ value */
+        const size_t ext = glen - 427;
+        CHECK(bad[ext + 238 + 11 * 9] == 18, "the byte offset names row 18");
+        OK();
+        bad[ext + 238 + 11 * 9 + 8] ^= 0x01;
+    }
+
+    /* (a) function level: the precheck's own two calls */
+    {
+        uint8_t h[64], want[32], id[32];
+        nodus_v2_gen_config_t *rt = calloc(1, sizeof(*rt));
+        nodus_v2_gen_alloc_t *al = NULL;
+        CHECK(rt != NULL, "alloc"); OK();
+
+        CHECK(qgp_sha3_512(good, glen, h) == 0, "digest"); OK();
+        memcpy(want, h, 32);
+        CHECK(nodus_witness_v2_gen_v3_decode(good, glen, rt, &al) == 0 &&
+              nodus_witness_v2_gen_chain_id(rt, id) == 0 &&
+              memcmp(id, want, 32) == 0,
+              "the valid document decodes and its chain id equals "
+              "SHA3-512(its bytes)[0..31] (app_hash and chain_id are zero)");
+        OK();
+        free(al); al = NULL;
+        memset(rt, 0, sizeof(*rt));
+        CHECK(nodus_witness_v2_gen_v3_decode(bad, glen, rt, &al) == 0,
+              "the mutated document still DECODES");
+        OK();
+        CHECK(nodus_witness_v2_gen_chain_id(rt, id) != 0,
+              "but the chain-id computation REFUSES it (the closure rule "
+              "of gen_plan_build — the precheck's own call)");
+        OK();
+        free(al);
+        free(rt);
+    }
+
+    /* (b) the bundle apply: the pin is the mutated document's OWN hash,
+     * so only the closure rule can refuse it */
+    {
+        uint8_t h[64], pin_bad[32];
+        CHECK(qgp_sha3_512(bad, glen, h) == 0, "digest"); OK();
+        memcpy(pin_bad, h, 32);
+        size_t slen = 0;
+        uint8_t *spliced = splice_doc(bundle, blen, old_len, bad, glen,
+                                      &slen);
+        CHECK(spliced != NULL, "splice"); OK();
+
+        char jdir[128];
+        CHECK(v3_mkdir_tmp(jdir, "v7joiner") == 0, "joiner tmpdir"); OK();
+        nodus_witness_t *jw = v3_open_fresh(jdir, 0xAC);
+        CHECK(jw != NULL, "joiner db"); OK();
+        uint8_t before[64], after[64];
+        CHECK(db_digest_all(jw, before) == 0, "digest before"); OK();
+        CHECK(nodus_witness_v2_bundle_apply(jw, spliced, slen, pin_bad) != 0,
+              "a version-7 bundle whose document breaks the closure is "
+              "REFUSED even with the document's own hash as the pin");
+        OK();
+        CHECK(db_digest_all(jw, after) == 0, "digest after"); OK();
+        CHECK(memcmp(before, after, 64) == 0,
+              "the precheck refused before any database write (whole-DB "
+              "digest unchanged)");
+        OK();
+        CHECK(v3_has_doc(jw) == 0, "no genesis document adopted"); OK();
+        sqlite3_close(jw->db);
+        free(jw);
+        rmrf(jdir);
+        free(spliced);
+    }
+
+    free(bad);
+    free(good);
+    free(bundle);
+    sqlite3_close(src->db);
+    free(src);
+    rmrf(sdir);
+    v3cfg_free(&scfg);
+    v3cfg_free(&vb);
+    printf("  ok: closure mismatch refused at the joiner's pin precheck\n");
+    return 0;
+}
+#endif /* NODUS_EVM_ENABLED */
+
 int main(void) {
     /* ── R3 W3 (D-17 rev 10 (9) / D-24 rev 4 (2)): A CHAIN WITH NO
      * STORED GENESIS DOCUMENT CANNOT BE BUNDLED — `bundle_persist`
@@ -1489,6 +1688,9 @@ int main(void) {
      * above). */
     if (test_v3_bundle() != 0) return 1;
     if (test_hf11_z07() != 0) return 1;
+#ifdef NODUS_EVM_ENABLED
+    if (test_v7_pin_precheck() != 0) return 1;
+#endif
 
     printf("test_v2_bundle: ALL %d CHECKS PASSED\n", g_checks);
     return 0;
