@@ -35,11 +35,13 @@
  *      worker closes the database and the loop renames it in
  *      (nodus_witness_v2_join_install_restored).
  *
- * DV-2. The consensus parameters of State(S) are the genesis document's
- * (nodus_witness_ss_gdoc.h): of the two fixed candidates the one whose
- * hash equals the light-verified header(S+1).ConsensusHash. The restore
- * database is empty at that point (the reference orders State before the
- * chunks), so it cannot be consulted.
+ * DV-2. The consensus parameters of State(S) are a fixed function of the
+ * genesis document (nodus_witness_ss_gdoc.h). The provider's State row
+ * (asked before any chunk) carries the genesis candidate; the finish
+ * replaces it, before the durable unit persists the State, by the candidate
+ * the RESTORED database selects (is the generation-7 vote's row effective at
+ * S+1) and checks its hash against header(S+1).ConsensusHash. The header
+ * hash alone cannot select: it binds only the block fields.
  *
  * Copyright (c) 2026 nocdem - SPDX-License-Identifier: Apache-2.0
  */

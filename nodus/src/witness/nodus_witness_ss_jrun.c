@@ -226,23 +226,20 @@ static int mp_record(void *ctx, const cmt_pb_evidence_t *ev)
 
 /* ══ the consensus parameters row of the provider (DV-2) ═══════════════ */
 
+/* The provider asks for the State BEFORE any chunk is applied (plan A3), so
+ * the restore database cannot yet say whether the HF-10 evidence update is
+ * in force. The row returns the genesis document's parameters (a fixed
+ * function of the local document, no peer input); the provider checks them
+ * against header(S+1).ConsensusHash, which binds only the block fields and
+ * so holds for both candidates. The State is not persisted until
+ * jr_finish has replaced the parameters by the fact read from the restored
+ * database (nss_gdoc_consensus_params). */
 static int jr_params(void *ctx, int64_t height, cmt_consensus_params_t *out)
 {
     nss_jrun_t *r = ctx;
-    cmt_light_block_buf_t *b = cmt_light_block_buf_new();
-    bool back = false;
-    int code = 0, rc;
 
-    if (!b) return CMT_FAULT;
-    rc = r->src.light_block(r->src.ctx, height, b, &back, &code);
-    if (rc != CMT_OK) {
-        cmt_light_block_buf_free(b);
-        return rc == CMT_FAULT ? CMT_FAULT : CMT_REJECT;
-    }
-    rc = nss_gdoc_consensus_params(r->gd, b->header.consensus_hash,
-                                   b->header.consensus_hash_len, out);
-    cmt_light_block_buf_free(b);
-    return rc;
+    (void)height;
+    return nss_gdoc_params0(r->gd, out);
 }
 
 /* ══ phase A ══════════════════════════════════════════════════════════ */
@@ -766,6 +763,19 @@ static int jr_finish(nss_jrun_t *r)
         != CMT_OK) {
         QGP_LOG_WARN(LOG_TAG, "%s", "header S+1 is no longer available "
                      "from the root");
+        goto out;
+    }
+    /* DV-2: the consensus parameters in force at S+1, from the restored
+     * database (its app hash was verified before R was handed over) and the
+     * genesis document, then checked against header(S+1).ConsensusHash. The
+     * State the provider returned carried the genesis candidate. */
+    rc = nss_gdoc_consensus_params(r->gd, R, S + 1,
+                                   nb->header.consensus_hash,
+                                   nb->header.consensus_hash_len,
+                                   &sh->st.consensus_params);
+    if (rc != CMT_OK) {
+        QGP_LOG_WARN(LOG_TAG, "the consensus parameters at S+1 cannot be "
+                     "derived or do not match header S+1 (rc %d)", rc);
         goto out;
     }
     low = nodus_ss_bf_low_height(nss_gdoc_initial_height(r->gd), (int64_t)S,

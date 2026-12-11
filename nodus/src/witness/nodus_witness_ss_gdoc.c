@@ -9,6 +9,8 @@
 #include "witness/nodus_witness_cmt_store.h"
 #include "witness/nodus_witness_v2_gen.h"
 
+#include "nodus/nodus_chain_config.h"
+
 #include "dnac/cmt_genesis.h"
 #include "dnac/cmt_state.h"
 #include "dnac/dnac.h"
@@ -145,35 +147,71 @@ int nss_gdoc_params0(const nss_gdoc_t *g, cmt_consensus_params_t *out)
     return CMT_OK;
 }
 
-int nss_gdoc_consensus_params(const nss_gdoc_t *g, const uint8_t *consensus_hash,
+int nss_gdoc_params_hf10(const nss_gdoc_t *g, cmt_consensus_params_t *out)
+{
+    cmt_evidence_params_t ev;
+
+    if (!g || !out) return CMT_FAULT;
+    /* the same three assignments as the generation-7 edge's FinalizeBlock
+     * answer (nodus_witness_cmt_app.c): N, D, and max_bytes restated at the
+     * genesis document's value (the reference default when it carries none) */
+    *out = g->state.consensus_params;
+    if (g->doc.has_consensus_params)
+        ev = g->doc.consensus_params.evidence;
+    else
+        cmt_default_evidence_params(&ev);
+    out->evidence.max_age_num_blocks = DNAC_HF10_MAX_AGE_BLOCKS;
+    out->evidence.max_age_duration_ns = DNAC_HF10_MAX_AGE_DURATION_NS;
+    out->evidence.max_bytes = ev.max_bytes;
+    return CMT_OK;
+}
+
+/* one chain_config answer for param 26 at `h`: 0 row in effect, 1 none */
+static int gen7_row_at(nodus_witness_t *R, uint64_t h)
+{
+    uint64_t v = 0;
+
+    return nodus_chain_config_get_u64(R, (uint8_t)DNAC_CFG_RULESET_GEN_SLASH,
+                                      h, 0ULL, &v);
+}
+
+int nss_gdoc_hf10_in_force(const nss_gdoc_t *g, nodus_witness_t *R,
+                           uint64_t height)
+{
+    int at_h, at_first;
+
+    if (!g || !R || !R->db || g->doc.initial_height < 1) return -1;
+    at_h = gen7_row_at(R, height);
+    if (at_h < 0) return -1;
+    if (at_h == 1) return 0;                 /* the vote is not yet effective */
+    /* effective at or below `height`: the edge block is the one before it
+     * (phase_6b_gen7_edge fires where the row is absent at h and present at
+     * h + 1); a row already effective at the first block never fires it */
+    at_first = gen7_row_at(R, (uint64_t)g->doc.initial_height);
+    if (at_first < 0) return -1;
+    return at_first == 1 ? 1 : 0;
+}
+
+int nss_gdoc_consensus_params(const nss_gdoc_t *g, nodus_witness_t *R,
+                              uint64_t height, const uint8_t *consensus_hash,
                               size_t hash_len, cmt_consensus_params_t *out)
 {
     cmt_consensus_params_t cand;
     uint8_t h[CMT_TMHASH_SIZE];
-    cmt_evidence_params_t ev;
-    int k, rc;
+    int in_force, rc;
 
     if (!g || !consensus_hash || !out) return CMT_FAULT;
     if (hash_len != CMT_TMHASH_SIZE) return CMT_REJECT;
-    /* candidate 0: the parameters as the genesis document states them;
-     * candidate 1: the same with the HF-10 evidence update */
-    for (k = 0; k < 2; k++) {
-        cand = g->state.consensus_params;
-        if (k == 1) {
-            if (g->doc.has_consensus_params)
-                ev = g->doc.consensus_params.evidence;
-            else
-                cmt_default_evidence_params(&ev);
-            cand.evidence.max_age_num_blocks = DNAC_HF10_MAX_AGE_BLOCKS;
-            cand.evidence.max_age_duration_ns = DNAC_HF10_MAX_AGE_DURATION_NS;
-            cand.evidence.max_bytes = ev.max_bytes;
-        }
-        rc = cmt_consensus_params_hash(&cand, h);
-        if (rc == CMT_FAULT) return CMT_FAULT;
-        if (rc == CMT_OK && memcmp(h, consensus_hash, CMT_TMHASH_SIZE) == 0) {
-            *out = cand;
-            return CMT_OK;
-        }
-    }
-    return CMT_REJECT;
+    in_force = nss_gdoc_hf10_in_force(g, R, height);
+    if (in_force < 0) return CMT_FAULT;
+    rc = in_force ? nss_gdoc_params_hf10(g, &cand)
+                  : nss_gdoc_params0(g, &cand);
+    if (rc != CMT_OK) return CMT_FAULT;
+    /* the header's ConsensusHash binds the block fields of the candidate */
+    rc = cmt_consensus_params_hash(&cand, h);
+    if (rc == CMT_FAULT) return CMT_FAULT;
+    if (rc != CMT_OK || memcmp(h, consensus_hash, CMT_TMHASH_SIZE) != 0)
+        return CMT_REJECT;
+    *out = cand;
+    return CMT_OK;
 }

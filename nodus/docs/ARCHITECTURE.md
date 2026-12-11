@@ -13110,9 +13110,15 @@ implementations:
 
 **DV-2** (`nodus_witness_ss_gdoc.c`): the consensus parameters are not taken from a peer: of the two
 fixed candidates (the genesis document's, and the same with the HF-10 evidence update of the
-generation-7 edge) the one whose hash equals header(S+1).ConsensusHash is used; neither matching is a
-refusal. The restore database cannot be consulted, because the reference orders State before the
-chunks. Tests: `test_ss_provider`, `test_ss_root`, `test_ss_gdoc`.
+generation-7 edge) is in force is a fact of the chain at S+1. The header's ConsensusHash cannot say:
+it binds only `block.max_bytes` and `block.max_gas` (cometbft v0.38.27 `types/params.go:270-292`), so
+the two candidates hash equal. The provider's State row (asked before the chunks, so before the
+restore database holds anything) carries the genesis candidate. After the restore is verified
+against the app hash, the worker's finish reads `chain_config_history` of the restored database with
+the node's own edge predicate (`nodus_witness_v2_apply.c` `phase_6b_gen7_edge`: the param-26 row
+effective at or below S+1 and absent at the first block), picks the candidate, checks its hash
+against header(S+1).ConsensusHash (a mismatch ends the attempt in today's adoption) and only then
+lets the durable unit persist the State. Tests: `test_ss_provider`, `test_ss_root`, `test_ss_gdoc`.
 
 ### 20.6 The joiner
 
