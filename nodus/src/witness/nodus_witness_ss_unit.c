@@ -6,6 +6,7 @@
  */
 
 #include "witness/nodus_witness_ss_unit.h"
+#include "witness/nodus_witness_ss_fault.h"
 #include "witness/nodus_witness_ss_tables.h"
 #include "witness/nodus_witness_v2_gen.h"
 
@@ -21,6 +22,30 @@
 #define LOG_TAG "W_SS_UNIT"
 
 #define SEEN_COMMIT_SCRATCH (4u * 1024u * 1024u)
+
+#ifdef QGP_FAULT_INJECT
+/* the named crash points of nodus_witness_ss_fault.h (test builds only) */
+static char     g_fault_name[48];
+static unsigned g_fault_nth;
+static unsigned g_fault_hits;
+
+void nss_fault_arm(const char *name, unsigned nth)
+{
+    g_fault_hits = 0;
+    g_fault_nth = nth;
+    if (name == NULL) {
+        g_fault_name[0] = '\0';
+        return;
+    }
+    snprintf(g_fault_name, sizeof(g_fault_name), "%s", name);
+}
+
+void nss_fault_point(const char *name)
+{
+    if (g_fault_name[0] == '\0' || strcmp(name, g_fault_name) != 0) return;
+    if (++g_fault_hits == g_fault_nth) _exit(NSS_FAULT_EXIT);
+}
+#endif /* QGP_FAULT_INJECT */
 
 static int exec(sqlite3 *db, const char *sql) {
     char *err = NULL;
@@ -158,8 +183,10 @@ int nodus_ss_unit_write(nodus_witness_t *R, const nodus_ss_unit_in_t *in) {
     }
     if (fault_at(in, NSS_UNIT_FAIL_AFTER_ORIGIN)) goto out;
     if (fault_at(in, NSS_UNIT_FAIL_BEFORE_COMMIT)) goto out;
+    NSS_FAULT_POINT("unit.before_commit");
     if (exec(R->db, "COMMIT") != 0) goto out;
     txn = 0;
+    NSS_FAULT_POINT("unit.after_commit");
     ret = 0;
 out:
     if (txn) exec(R->db, "ROLLBACK");
@@ -203,10 +230,12 @@ int nodus_ss_unit_adopt(const char *restore_path, const char *live_path) {
     if (rc != SQLITE_OK) return -1;
     unlink_sidecars(restore_path);
     unlink_sidecars(live_path);           /* the genesis-only db's sidecars */
+    NSS_FAULT_POINT("adopt.before_rename");
     if (rename(restore_path, live_path) != 0) {
         QGP_LOG_ERROR(LOG_TAG, "%s", "the rename that adopts the restored "
                       "database failed");
         return -1;
     }
+    NSS_FAULT_POINT("adopt.after_rename");
     return 0;
 }

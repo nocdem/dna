@@ -4776,6 +4776,14 @@ if(NODUS_EVM_ENABLED)
     # State sync SS-4 durable unit, backfill rows and their prune, adoption,
     # snapshot-origin preflight (plan §5.4 items 4-7, T-CR crash half).
     register_witness_test(test_ss_unit)
+    # State sync SS-5 T-CR: the process is killed at named points of the
+    # restore, backfill, unit and adoption path (nodus_witness_ss_fault.h,
+    # compiled only with QGP_FAULT_INJECT). The target exists only with
+    # -DQGP_FAULT_INJECT=ON (a Debug build: cmake -B build-fi
+    # -DQGP_FAULT_INJECT=ON); same fixture and cost as test_ss_unit.
+    if(QGP_FAULT_INJECT)
+        register_witness_test(test_ss_crash)
+    endif()
     # State sync SS-1 producer worker: schedule rule, off by default, the
     # block-saved entry pinning state S for the worker, keep-N, the evidence
     # host's refusal of a stream with a hole (plan §5.1 items 3, 4, 6, 7).

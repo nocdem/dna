@@ -36,6 +36,12 @@
  *            lock stays; a second call does nothing; with the setting OFF the
  *            call touches nothing (0, no attempt recorded).
  *   DECISION also the NSS_JOIN_REFUSE rows (locked).
+ *   ARM      (plan 5.5 G-C2) nodus_witness_v2_join_arm removes the scratch
+ *            directories of a killed attempt (.v2join.restore, .v2join.tmp,
+ *            with files, a sidecar and the nested archive directory) for a
+ *            node with the pin - still a joiner with state_sync_join off, and
+ *            a node that already holds the adopted chain - and leaves a node
+ *            with no pin alone.
  * ── FLAGS vs ENVIRONMENT ───────────────────────────────────────────────
  *  None (loopback sockets on ephemeral ports). ── LEAVES BEHIND ── /tmp/
  *  test_ss_wire_* removed on exit.
@@ -60,6 +66,8 @@
 #include "witness/nodus_witness.h"
 #include "witness/nodus_witness_p2p.h"
 #include "witness/nodus_witness_ss_wire.h"
+#include "witness/nodus_witness_host.h"
+#include "witness/nodus_witness_v2_join.h"
 
 static int g_bad;
 #define CHECK(c, ...) do { if (!(c)) { g_bad++; \
@@ -369,6 +377,102 @@ out:
     free(wj); free(wf); free(id);
 }
 
+/* SS-5 (plan 5.5, G-C2: a crash never requires manual deletion). The scratch
+ * of a join attempt that was killed - the restore database directory and the
+ * derivation directory - is removed at the next start of a node that has the
+ * pin: while it is still a joiner, and also after it already holds the
+ * adopted chain, and also with state_sync_join off. A node with NO pin is not
+ * touched, and a node that never ran a join (no such directories) is
+ * unchanged. The directories are real, with files and a nested `archive`
+ * directory as create_chain_db leaves them. */
+static int mkfile(const char *path)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    fputs("x", f);
+    fclose(f);
+    return 0;
+}
+
+static void plant_scratch(const char *data)
+{
+    char p[300];
+
+    snprintf(p, sizeof(p), "%s/.v2join.restore", data);
+    (void)mkdir(p, 0700);
+    snprintf(p, sizeof(p), "%s/.v2join.restore/witness_ab.db", data);
+    (void)mkfile(p);
+    snprintf(p, sizeof(p), "%s/.v2join.restore/witness_ab.db-wal", data);
+    (void)mkfile(p);
+    snprintf(p, sizeof(p), "%s/.v2join.tmp", data);
+    (void)mkdir(p, 0700);
+    snprintf(p, sizeof(p), "%s/.v2join.tmp/archive", data);
+    (void)mkdir(p, 0700);
+    snprintf(p, sizeof(p), "%s/.v2join.tmp/archive/a", data);
+    (void)mkfile(p);
+    snprintf(p, sizeof(p), "%s/.v2join.tmp/witness_ab.db", data);
+    (void)mkfile(p);
+}
+
+static bool scratch_present(const char *data)
+{
+    char p[300];
+
+    snprintf(p, sizeof(p), "%s/.v2join.restore", data);
+    if (access(p, F_OK) == 0) return true;
+    snprintf(p, sizeof(p), "%s/.v2join.tmp", data);
+    return access(p, F_OK) == 0;
+}
+
+static void t_arm_clears_scratch(void)
+{
+    nodus_witness_t *w = calloc(1, sizeof(*w));
+    nodus_witness_host_t host;
+    char dir[200];
+    int rc;
+
+    CHECK(w != NULL, "alloc");
+    if (!w) return;
+    memset(&host, 0, sizeof(host));
+    w->host = &host;
+    snprintf(dir, sizeof(dir), "%s/armdir", g_root);
+    CHECK(mkdir(dir, 0700) == 0, "data directory");
+    snprintf(w->data_path, sizeof(w->data_path), "%s", dir);
+
+    /* no pin: not a joiner, nothing touched */
+    plant_scratch(dir);
+    CHECK(nodus_witness_v2_join_arm(w) == 0 && scratch_present(dir),
+          "no pin: the scratch is left alone");
+
+    /* a pin, still a joiner (no chain open), state_sync_join OFF */
+    host.config.has_v2_genesis_pin = true;
+    w->config.state_sync_join = false;
+    rc = nodus_witness_v2_join_arm(w);
+    CHECK(rc == 1 && !scratch_present(dir), "a pinned joiner: the scratch of "
+          "the killed attempt is removed (setting off)");
+    nodus_witness_v2_join_halt(w);
+
+    /* a pin and a chain already open (the attempt got as far as adoption) */
+    plant_scratch(dir);
+    CHECK(scratch_present(dir), "scratch planted again");
+    {
+        sqlite3 *db = NULL;
+        CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK, "a database");
+        w->db = db;
+        rc = nodus_witness_v2_join_arm(w);
+        CHECK(rc == 0 && !scratch_present(dir), "a node that holds the "
+              "adopted chain: the scratch is removed, not a joiner");
+        w->db = NULL;
+        if (db) sqlite3_close(db);
+    }
+
+    /* nothing to clear: unchanged */
+    rc = nodus_witness_v2_join_arm(w);
+    CHECK(rc == 1 && !scratch_present(dir), "no scratch: nothing happens");
+    nodus_witness_v2_join_halt(w);
+    free(w);
+}
+
 int main(void) {
     snprintf(g_root, sizeof(g_root), "/tmp/test_ss_wire_XXXXXX");
     if (!mkdtemp(g_root)) return 1;
@@ -376,6 +480,7 @@ int main(void) {
     t_hosts();
     t_peer_channel();
     t_lock();
+    t_arm_clears_scratch();
     char cmd[200];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_root);
     if (system(cmd) != 0) { /* leftover reported by ls */ }

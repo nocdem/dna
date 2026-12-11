@@ -7,6 +7,7 @@
 
 #include "witness/nodus_witness_ss_stream.h"
 #include "witness/nodus_witness_ss_catalog.h"
+#include "witness/nodus_witness_ss_fault.h"
 
 #include "crypto/hash/qgp_sha3.h"
 #include "crypto/utils/qgp_log.h"
@@ -1022,6 +1023,8 @@ int nss_dec_feed(nss_dec_t *d, const uint8_t *p, size_t n) {
     }
     d->total += n;
     int r = consume(d, p, n);
+    NSS_FAULT_POINT("restore.chunk_apply");     /* rows of this chunk written,
+                                                 * savepoint still open */
     if (r == 0) {
         if (sqlite3_exec(d->db, "RELEASE ssdec", NULL, NULL, NULL)
             != SQLITE_OK) return fail(d, NSS_DEC_LOCAL);

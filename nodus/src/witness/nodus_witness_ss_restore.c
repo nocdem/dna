@@ -8,6 +8,7 @@
 #include "witness/nodus_witness_ss_restore.h"
 #include "witness/nodus_witness_ss_catalog.h"
 #include "witness/nodus_witness_ss_evm.h"
+#include "witness/nodus_witness_ss_fault.h"
 #include "witness/nodus_witness_ss_pools.h"
 #include "witness/nodus_witness_ss_storage_rebuild.h"
 #include "witness/nodus_witness_ss_tables.h"
@@ -627,14 +628,17 @@ int nodus_ss_restore_finish(nodus_ss_restore_ctx_t *c,
         int pr = nodus_ss_pools_verify(R, rep->detail, sizeof(rep->detail));
         if (pr != 0) { r = pr > 0 ? NSR_POOLS : NSR_LOCAL; goto fail; }
     }
+    NSS_FAULT_POINT("restore.rebuild");              /* hit 1: after pools */
     {   /* EVM tries and code rebuilt from the flat rows, roots recomputed */
         int er = nodus_ss_evm_rebuild(R, rep->detail, sizeof(rep->detail));
         if (er != 0) { r = er > 0 ? NSR_EVM : NSR_LOCAL; goto fail; }
     }
+    NSS_FAULT_POINT("restore.rebuild");              /* hit 2: after evm */
     if (nodus_witness_ss_storage_rebuild(R, c->S) != 0) {
         set_detail(rep, "the storage-assignment rebuild refused S");
         r = NSR_STORAGE; goto fail;
     }
+    NSS_FAULT_POINT("restore.rebuild");              /* hit 3: after storage */
 
     rep->step = 5;
     if (nodus_witness_v2_trie_build_all(R) != 0 ||
@@ -644,6 +648,7 @@ int nodus_ss_restore_finish(nodus_ss_restore_ctx_t *c,
         set_detail(rep, "a keyed-trie build or capture-gate step refused");
         r = NSR_TRIE; goto fail;
     }
+    NSS_FAULT_POINT("restore.rebuild");              /* hit 4: after the tries */
 
     rep->step = 6;
     if ((r = step_roots(R, trusted_app_hash, rep)) != NSR_OK) goto fail;

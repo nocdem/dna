@@ -78,9 +78,31 @@ static void join_scratch_clear(const char *dir) {
     nodus_witness_v2_scratch_clear(dir);
 }
 
+/* State sync SS-5 (plan 5.5, G-C2: a crash never requires manual deletion):
+ * the two scratch directories of a join attempt that ended in a crash - the
+ * restore database (`.v2join.restore`, the size of a chain state) and the
+ * verified genesis-only derivation (`.v2join.tmp`) - are removed at the next
+ * start of a node that has the pin, whether it is still a joiner or already
+ * holds the adopted chain (a crash between the adopting rename and the end of
+ * the install leaves them behind), and whether or not state_sync_join is
+ * still set. A node that never ran a join has neither directory; the call is
+ * then a no-op (opendir fails, rmdir answers ENOENT). */
+static void join_clear_crash_leftovers(nodus_witness_t *w) {
+    char dir[640];
+
+    if (w->data_path[0] == '\0') return;
+    snprintf(dir, sizeof(dir), "%s/.v2join.restore", w->data_path);
+    join_scratch_clear(dir);
+    snprintf(dir, sizeof(dir), "%s/.v2join.tmp", w->data_path);
+    join_scratch_clear(dir);
+}
+
 int nodus_witness_v2_join_arm(nodus_witness_t *w) {
     if (!w || !w->host) return -1;
     if (!w->host->config.has_v2_genesis_pin) return 0;     /* not a joiner */
+
+    /* a start never inherits the scratch of an attempt that was killed */
+    join_clear_crash_leftovers(w);
 
     /* If a chain is already open (successor scan found one), this node is
      * NOT a fresh joiner — the pin is inert. */

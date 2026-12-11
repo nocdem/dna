@@ -5,6 +5,7 @@
  */
 
 #include "witness/nodus_witness_ss_join.h"
+#include "witness/nodus_witness_ss_fault.h"
 #include "witness/nodus_witness_ss_unit.h"
 
 #include "crypto/utils/qgp_log.h"
@@ -52,6 +53,7 @@ int nodus_ss_bf_store_emit(void *ctx, const nodus_ss_bf_row_t *row) {
     if (row->header->app_hash_len != 64) return CMT_FAULT;
     memcpy(s->app_hash_after, row->header->app_hash, 64);
     s->rows++;
+    NSS_FAULT_POINT("backfill.row");       /* row written, batch not committed */
     if (++s->in_batch >= NSS_BF_BATCH) {
         if (sqlite3_exec(s->R->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
             return CMT_FAULT;

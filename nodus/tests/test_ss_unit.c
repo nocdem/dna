@@ -86,6 +86,27 @@ static int count_sql(sqlite3 *db, const char *sql) {
     return n;
 }
 
+#ifdef SS_UNIT_CRASH_HOOK
+/* test_ss_crash.c (T-CR, -DQGP_FAULT_INJECT=ON) includes this file as a
+ * library and defines SS_UNIT_CRASH_HOOK as its entry function: main stops
+ * after the fault cases (R holds the verified restore and no unit row yet,
+ * L is the genesis-only live database) and hands the fixtures over. The
+ * hook closes everything and returns the exit status. */
+typedef struct {
+    fixture_t *A, *R, *L;                /* original, restored, live        */
+    const nodus_ss_unit_in_t *in;        /* the unit's input (state, commit) */
+    const nodus_cmt_store_t *sa;         /* the original's store (read)      */
+    const cmt_state_t *state;            /* the state at S                   */
+    const char *restore_path, *live_path;
+    uint64_t S;
+    const uint8_t *stream;               /* the snapshot stream of S         */
+    size_t stream_len;
+    const uint8_t *root_s;               /* trusted AppHash (64 bytes)       */
+    const cmt_commit_sig_t *absent_sig;  /* the stand-in commit signature    */
+} ss_unit_crash_ctx_t;
+static int SS_UNIT_CRASH_HOOK(const ss_unit_crash_ctx_t *cx);
+#endif
+
 /* nothing of the unit exists in R */
 static int unit_absent(sqlite3 *db, uint64_t S) {
     char sql[200];
@@ -269,6 +290,33 @@ int main(void) {
             printf("T-CR ok: the unit aborted %-26s -> nothing written\n",
                    names[f - 1]);
     }
+
+#ifdef SS_UNIT_CRASH_HOOK
+    {
+        ss_unit_crash_ctx_t cx;
+        int hrc;
+
+        cx.A = &A; cx.R = &R; cx.L = &L;
+        in.fail_at = NSS_UNIT_FAIL_NONE;
+        cx.in = &in; cx.sa = &sa; cx.state = &state;
+        cx.restore_path = restore_path; cx.live_path = live_path;
+        cx.S = S;
+        cx.stream = st.p; cx.stream_len = st.n;
+        cx.root_s = root_s;
+        cx.absent_sig = &absent_sig;
+        hrc = SS_UNIT_CRASH_HOOK(&cx);
+        free(st.p);
+        free(sst); free(meta); free(sigs);
+        nodus_cmt_store_release(&sa);
+        fx_close(&A);
+        fx_close(&R);
+        fx_close(&L);
+        free(g_env_reg);
+        for (int i = 0; i < N_VAL; i++) free(g_env_rep[i]);
+        free(g_aroot);
+        return (hrc != 0 || u_bad || rt_bad || g_bad || g_failed) ? 1 : 0;
+    }
+#endif
 
     /* ── the clean unit ──────────────────────────────────────────────── */
     in.fail_at = NSS_UNIT_FAIL_NONE;
