@@ -1,12 +1,19 @@
-# Genesis ceremony template (cometbft chain, genesis document version 5)
+# Genesis ceremony template (cometbft chain, genesis document versions 5, 6 and 7)
 
-This directory holds the **template** for the chain's genesis config, the
+This directory holds the **templates** for the chain's genesis config, the
 script that checks a filled-in copy, and this note on how to use them.
+Versions 5 and 6 are the testnet document; **version 7 is the mainnet
+document of a chain born at a rule-set generation** — see
+[Version 7](#version-7-the-mainnet-document) below. Everything above that
+section describes versions 5 and 6 and is unchanged.
 
 | File | What it is |
 |---|---|
-| `testnet_v3.conf.template` | The genesis config with every number from the tokenomics decision filled in and every key, identity and ceremony value left as a `REPLACE_ME_<WHAT>` marker. |
-| `check_genesis_conf.sh` | Refuses a config that is not ready: unfilled markers, a supply sum that does not balance, an amount or fee parameter that differs from the decision, a bad key or fingerprint shape, a validator whose destination is not the Foundation multisig address it recomputes from the Foundation keys. Optionally derives the chain in a throw-away directory and prints its chain id. |
+| `testnet_v3.conf.template` | The version-5 genesis config with every number from the tokenomics decision filled in and every key, identity and ceremony value left as a `REPLACE_ME_<WHAT>` marker. |
+| `mainnet_v7.conf.template` | The version-7 genesis config: every key, owner, time, **tokenomics amount** and governed value is a `REPLACE_ME_<WHAT>` marker (no testnet number is carried over). |
+| `testnet_v3.values` | The format of a **values file** — the amount and fee tables `check_genesis_conf.sh --values` compares a config against — written out for the testnet tables. |
+| `check_genesis_conf.sh` | Refuses a config that is not ready: unfilled markers, a supply sum that does not balance, an amount or fee parameter that differs from the decision (or from the values file), a bad key or fingerprint shape, a validator whose destination is not the Foundation multisig address it recomputes from the Foundation keys; for version 7 also the birth generation, the validators' owners and the `[param]` blocks. Optionally derives the chain in a throw-away directory and prints its chain id. |
+| `test_check_genesis_conf.sh` | Tests of the script and of the version-7 template (`bash test_check_genesis_conf.sh`; no chain binary, fixtures only, nothing left behind). |
 
 Every number in the template comes from
 `docs/plans/decisions/2026-09-22-nodus-tokenomics-v3-operator.md` §1 and
@@ -193,6 +200,81 @@ allocation; the nine pools alone total 680M — 300M treasury rows plus
 5. Copy the one checked file to every node and derive there, per
    `nodus/docs/BOOTSTRAP.md`. Compare the printed chain ids.
 
+## Version 7: the mainnet document
+
+Governing records: the approved plan
+`docs/plans/approved/2026-12-11-mainnet-genesis.md` (D1 the document, D9
+this tool surface) and the operator's answers
+`docs/plans/decisions/2026-12-11-mainnet-genesis-answers.md`. A version-7
+document is a chain **born at a rule-set generation** instead of being
+raised to it by hard-fork edges. It is the version-6 document plus:
+
+| Key | Where | What |
+|---|---|---|
+| `birth_generation` | top level, REQUIRED | The rule-set generation the chain is born at. This build accepts `8`. Never defaulted: one document must derive one chain on every build. |
+| `owner` | every `[validator]` block, REQUIRED | 128 lowercase hex, not all zero: the address that owns that validator's genesis self-delegation. The checker verifies the shape; whose address it is is the operator's decision. |
+| `[param]` blocks | end of file, optional | `param_id` and `value`: the genesis value of one **governed** parameter (4, 10-13, 15, 19-21, 25 — the template lists each with the compiled default it replaces). A block left out takes the compiled default, which the config tool writes into the document, so the value is bound into the chain id either way. Switch ids (7, 8, 9, 14, 17, 18, 22, 23, 24, 26, 27), the fixed fields 5 and 6, the retired ids and the economic band are the build's and refused. |
+
+Everything else (validators, allocations, nine `[treasury]` pools, genesis
+outputs with the optional `unlock_block`) keeps the version-6 shape.
+
+**The tables are an input, not constants.** The operator expects the
+mainnet tokenomics to change (decision
+`2026-10-23-mainnet-scope-over-date.md`, "Change 2026-11-26"), so the
+template carries no amount and the checker reads the amounts from a values
+file: `check_genesis_conf.sh <conf> --values <file> ...`. `--values` is
+**required** for version 7 (without it the checker fails; it never falls
+back to the testnet numbers) and optional for 5 and 6 (without it they are
+checked against the built-in testnet tables exactly as before). The format
+is `testnet_v3.values`: `key = value`, every key required, none repeated,
+none invented — `total_supply_raw`, `reward_pool_initial`,
+`gas_price_raw_per_unit`, `token_create_fee_raw`, `validator_count`,
+`self_stake_raw`, `max_commission_bps`, `allocation_<n>` (n from 1),
+`treasury_<n>` (n = 1..9) and `genesis_output_<n>` (n from 1, in document
+order). A values file with a missing, repeated or unknown key, a value that
+is not a base-10 integer, or a gap in a series is refused outright.
+
+### The version-7 ceremony
+
+1. Decide the mainnet numbers and write the values file (copy
+   `testnet_v3.values`, change the amounts). Nothing in this repository
+   states mainnet amounts.
+2. `cp mainnet_v7.conf.template genesis.conf`; replace every `REPLACE_ME_`
+   marker (keys, owners, genesis time, the amounts of your values file,
+   the Foundation multisig address as above). Keep the number of
+   `[allocation]` and `[genesis_output]` blocks equal to the values file's
+   (copy or delete blocks; the order of the genesis outputs is part of the
+   chain). Delete a `[param]` block to take the compiled default.
+3. Check it:
+
+   ```sh
+   ./check_genesis_conf.sh genesis.conf --values mainnet.values \
+       --cli /path/to/nodus-cli --foundation-m 2 \
+       --foundation-pubkey keyA/nodus.pk --foundation-pubkey keyB/nodus.pk \
+       --foundation-pubkey keyC/nodus.pk
+   ```
+4. Copy the one checked file to every node and derive there:
+   `nodus-server --derive-v2-genesis genesis.conf -d <data dir>` (a build
+   that implements the late-born derivation, work package WP-2 of the
+   plan; until then a version-7 file is refused at this step, and the
+   checker cannot derive it either).
+5. **Compare TWO values, not one.** The one-shot prints, on every node and
+   on an idempotent rerun alike,
+
+   ```
+   chain-id       <64 hex>
+   v2-genesis-pin <64 hex>
+   app-hash       <128 hex>
+   ```
+
+   A version-7 chain id is the hash of the document with its `app_hash`
+   field blanked, so it does **not** contain the app-hash: two nodes can
+   print the same `chain-id` and still hold different genesis state. The
+   `chain-id` AND the `app-hash` must be identical on **every** node before
+   any node is started. A node whose `app-hash` differs from the others'
+   must not be started. (The `app-hash` line is printed for version 7
+   only; for versions 5 and 6 the chain id already contains it.)
+
 ## What the check script does not prove
 
 - It does not verify that a key is a valid ML-DSA-87 key — `--derive`
@@ -203,5 +285,11 @@ allocation; the nine pools alone total 680M — 300M treasury rows plus
   pass: which files are the Foundation's keys is the ceremony's trust
   input.
 - It checks amounts against the decisions as written (tokenomics
-  2026-09-22 §1; treasury pools 2026-09-28). If a decision file changes,
-  the script's tables must change with it.
+  2026-09-22 §1; treasury pools 2026-09-28) — the built-in tables for
+  versions 5 and 6 without `--values`, the values file's tables otherwise.
+  If a decision file changes, the built-in tables (or your values file)
+  must change with it.
+- For version 7 it does not judge a `[param]` value against its range, the
+  pins or the switch literals (the builder fills and checks those against
+  its own compiled tables when the config is parsed); it checks only that
+  each id is a governed one, named once, with a base-10 value.
