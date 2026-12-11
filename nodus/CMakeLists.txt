@@ -318,6 +318,9 @@ set(NODUS_SOURCES
     # State sync SS-4: EVM flat-table rebuild with root recomputation, over
     # the engine's own encoders (plan §3.2, §5.4 item 3 d / f, U-13).
     src/witness/nodus_witness_ss_evm.c
+    # State sync SS-4: the joiner's driver (syncer + ABCI application +
+    # hand-off), sans-I/O (plan §5.4, DV-16, §5.5).
+    src/witness/nodus_witness_ss_joiner.c
     # State sync SS-3 / SS-4: the backfill walk's emit_row / rooted id written
     # onto the restore database (plan §5.3 item 4, §5.4 item 4).
     src/witness/nodus_witness_ss_join.c
@@ -4723,6 +4726,9 @@ if(NODUS_EVM_ENABLED)
     # compared with the independent full-rebuild oracle, one negative per
     # table (plan §3.2, §5.4 item 3 d / f).
     register_witness_test(test_ss_evm)
+    # State sync SS-4 joiner driver with mock p2p / provider rows: DV-16
+    # through the joiner, the failed-work bound (plan §5.4, §2.3 DV-16).
+    register_witness_test(test_ss_joiner)
     target_include_directories(test_ss_evm PRIVATE ${SHARED_DIR}/evm)
 endif()
 
