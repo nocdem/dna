@@ -776,6 +776,11 @@ if(NOT WIN32)
         # HF-11 P4 (Z-34): the client read service - the read-only dnac_*
         # methods on reader threads, off the consensus loop. Not EVM-only.
         src/witness/nodus_witness_read_svc.c
+        # State sync SS-3 core (plan docs/plans/approved/2026-12-10-statesync.md
+        # section 5.3): the state provider and the backfill verifier. No
+        # caller yet - the AD-5 channel and the store writes wait.
+        src/witness/nodus_witness_ss_provider.c
+        src/witness/nodus_witness_ss_backfill.c
         src/witness/nodus_witness_spend_preimage.c
         src/witness/nodus_witness_validator.c
         src/witness/nodus_witness_delegation.c
@@ -2750,6 +2755,17 @@ add_test(NAME test_v2_restart_gate COMMAND test_v2_restart_gate)
 add_executable(test_v2_preflight tests/test_v2_preflight.c)
 target_link_libraries(test_v2_preflight nodus dsa nodus crypto)
 add_test(NAME test_v2_preflight COMMAND test_v2_preflight)
+
+# State sync SS-3 core: the state provider (A5 mapping, DV-2, DV-11) and the
+# backfill verifier (DV-9, G1-G3), both over mock hosts. Each file header
+# states what it proves / requires / leaves behind / how it can lie.
+add_executable(test_ss_provider tests/test_ss_provider.c)
+target_link_libraries(test_ss_provider nodus dsa nodus crypto)
+add_test(NAME test_ss_provider COMMAND test_ss_provider)
+
+add_executable(test_ss_backfill tests/test_ss_backfill.c)
+target_link_libraries(test_ss_backfill nodus dsa nodus crypto)
+add_test(NAME test_ss_backfill COMMAND test_ss_backfill)
 
 # Ledger V2 S4 — domain manifest/registry/readiness codec: oracle-pinned
 # KATs, round-trip byte identity, unknown-enum / ordering / coherence
