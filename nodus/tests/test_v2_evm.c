@@ -704,7 +704,8 @@ static int drop_s20_objects(sqlite3 *db) {
             "(name LIKE 'v2_supply_%' OR name LIKE 'v2_trie_l%' OR "
             "name LIKE 'v2_valtot_%') "
             "ORDER BY name", -1, &st, NULL) != SQLITE_OK) return -1;
-    /* 6 supply + 24 S20 trie + 18 S21 trie + 3 S21 totals triggers = 51 */
+    /* 6 supply + 24 S20 trie + 18 S21 trie + 3 S21 totals + 6 S22 trie
+     * triggers = 57 */
     char names[64][40];
     size_t n = 0;
     int rc;
@@ -733,6 +734,13 @@ static int drop_s20_objects(sqlite3 *db) {
      * rebuilds it. Rows are carried over (the fixture holds none beyond
      * the historical limits). */
     return sqlite3_exec(db,
+        /* HF-11 (S22): the governance tables and the third capture gate (the
+         * triggers v2_trie_l14_* / v2_trie_l15_* matched 'v2_trie_l%' above).
+         * Left behind they make the S22 rung's `INSERT INTO v2_trie_state_g8
+         * (id, capture) VALUES (1, 0)` (nodus_witness_v2_schema.c s22_create)
+         * a primary-key conflict and the rung refuses the database. */
+        "DROP TABLE v2_gov_votes; DROP TABLE v2_gov_proposals;"
+        "DROP TABLE v2_trie_state_g8;"
         /* HF-10 WP1: the S21 tables (their triggers went above) */
         "DROP TABLE v2_slash_record; DROP TABLE v2_evidence_committed;"
         "DROP TABLE v2_evidence_pending; DROP TABLE v2_trie_state_g7;"
@@ -1497,8 +1505,11 @@ static int test_shape(void) {
     /* storage reward v1 (main merge order, QEVM first): GEN_STORAGE (4)
      * is built on the EVM generation; HF-7 P1d: GEN_ROOTS (5), built on
      * GEN_STORAGE; HF-9 WP3: GEN_TRIE (6), built on GEN_ROOTS; HF-10
-     * WP7: GEN_SLASH (7), built on GEN_TRIE, is the newest compiled one */
-    CHECK(nodus_runtime_generation_count() == NODUS_RT_GEN_SLASH &&
+     * WP7: GEN_SLASH (7), built on GEN_TRIE; HF-11: GEN_GOV (8), built on
+     * GEN_SLASH (nodus_witness_runtime.h:379-386, NODUS_RT_GEN_MAX), is the
+     * newest compiled one */
+    CHECK(nodus_runtime_generation_count() == NODUS_RT_GEN_GOV &&
+          NODUS_RT_GEN_GOV == NODUS_RT_GEN_SLASH + 1u &&
           NODUS_RT_GEN_SLASH == NODUS_RT_GEN_TRIE + 1u &&
           NODUS_RT_GEN_TRIE == NODUS_RT_GEN_ROOTS + 1u &&
           NODUS_RT_GEN_ROOTS == NODUS_RT_GEN_STORAGE + 1u &&
@@ -1733,9 +1744,10 @@ static int test_edge(void) {
     {
         uint32_t ver = 0;
         CHECK(nodus_witness_db_schema_version(A.w, &ver) == 0 &&
-              ver == NODUS_V2_SCHEMA_VERSION_S21,
-              "the reopened seeded chain is S21 (the at-open rung since "
-              "HF-10 WP1; S20 since HF-9, S19 since HF-7 P1b)"); OK();
+              ver == NODUS_V2_SCHEMA_VERSION_S22,
+              "the reopened seeded chain is S22 (the at-open rung since "
+              "HF-11, nodus_witness.c witness_open_migrate_s20; S21 since "
+              "HF-10 WP1, S20 since HF-9, S19 since HF-7 P1b)"); OK();
     }
 
     /* heights 1..3: the twins agree on everything the vote row is not */
@@ -3849,8 +3861,8 @@ static int test_upgrade(void) {
         CHECK(fx_reopen(&fx) == 0, "the production open path"); OK();
         uint32_t ver = 0;
         CHECK(nodus_witness_db_schema_version(fx.w, &ver) == 0 &&
-              ver == NODUS_V2_SCHEMA_VERSION_S21,
-              "migrated through S17, S18, S19 and S20 to S21"); OK();
+              ver == NODUS_V2_SCHEMA_VERSION_S22,
+              "migrated through S17, S18, S19, S20 and S21 to S22"); OK();
         CHECK(q1(fx.w, "SELECT COUNT(*) FROM v2_validator_roles") == 0,
               "v2_validator_roles exists, empty"); OK();
         CHECK(q1(fx.w, "SELECT COUNT(*) FROM v2_replay") == 0 &&
@@ -3916,7 +3928,7 @@ static int test_upgrade(void) {
         CHECK(fx_reopen(&fx) == 0, "the production open path"); OK();
         uint32_t ver = 0;
         CHECK(nodus_witness_db_schema_version(fx.w, &ver) == 0 &&
-              ver == NODUS_V2_SCHEMA_VERSION_S21, "climbed to S21"); OK();
+              ver == NODUS_V2_SCHEMA_VERSION_S22, "climbed to S22"); OK();
         CHECK(q1(fx.w, "SELECT COUNT(*) FROM pragma_index_info("
                        "'evm_receipts_by_pos')") == 2 &&
               q1(fx.w, "SELECT COUNT(*) FROM pragma_index_info("
