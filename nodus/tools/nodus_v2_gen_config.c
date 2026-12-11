@@ -59,7 +59,13 @@ typedef enum {
      * multisig.md ONAY 2): one [genesis_output] block per genesis coin,
      * 0 .. NODUS_V2_GEN_MAX_GENOUTS of them, in FILE ORDER — the order is
      * each coin's index in its identity, never sorted. */
-    NV2GC_SCOPE_GENOUT
+    NV2GC_SCOPE_GENOUT,
+    /* Mainnet genesis (config_version 7, plan D1): one [param] block per
+     * GOVERNED parameter value the operator names (V7-8). Optional; an id
+     * the operator does not name takes the builder's compiled default
+     * (nodus_witness_v2_gen_v7_fill_closure). The switch rows are never
+     * the file's — the builder writes them from its compiled tables. */
+    NV2GC_SCOPE_PARAM
 } nv2gc_scope_t;
 
 /* Every key of the open scope, as a bit in a "seen" mask. The mask is
@@ -127,6 +133,10 @@ enum {
      * values (121 raw/unit; 10^11 raw), this file states none. */
     NV2GC_K_GAS_PRICE      = 1u << 19,
     NV2GC_K_TC_FEE         = 1u << 20,
+    /* config_version 7 only, REQUIRED there: the rule-set generation the
+     * chain is born at. Never defaulted from the build's newest
+     * generation — one document must derive one chain on every build. */
+    NV2GC_K_BIRTH_GEN      = 1u << 21,
     NV2GC_V3_REQUIRED      = NV2GC_K_GENESIS_TIME | NV2GC_K_INITIAL_HEIGHT,
 
     /* NV2GC_SCOPE_VALIDATOR */
@@ -139,6 +149,11 @@ enum {
      * the empty name, which the reference allows (types/genesis.go:34 is
      * a plain string and ValidateAndComplete never looks at it). */
     NV2GC_K_NAME           = 1u << 5,
+    /* config_version 7 only, REQUIRED there (V7-2): the 64-byte owner of
+     * the validator's self-delegation — the Foundation key layout input.
+     * Not in NV2GC_VAL_REQUIRED (that mask is version-independent);
+     * nv2gc_close_scope adds it when the file says version 7. */
+    NV2GC_K_OWNER          = 1u << 6,
     NV2GC_VAL_REQUIRED     = NV2GC_K_PUBKEY     | NV2GC_K_UNSTAKE_PK |
                              NV2GC_K_UNSTAKE_FP | NV2GC_K_SELF_STAKE |
                              NV2GC_K_COMMISSION,
@@ -161,7 +176,12 @@ enum {
     /* HF-10 (config_version 6 only), OPTIONAL: the vesting lock. Absent
      * is 0 (never locked). Not in NV2GC_GENOUT_REQUIRED. */
     NV2GC_K_GO_UNLOCK      = 1u << 2,
-    NV2GC_GENOUT_REQUIRED  = NV2GC_K_GO_OWNER | NV2GC_K_GO_AMOUNT
+    NV2GC_GENOUT_REQUIRED  = NV2GC_K_GO_OWNER | NV2GC_K_GO_AMOUNT,
+
+    /* NV2GC_SCOPE_PARAM (config_version 7) */
+    NV2GC_K_PARAM_ID       = 1u << 0,
+    NV2GC_K_PARAM_VALUE    = 1u << 1,
+    NV2GC_PARAM_REQUIRED   = NV2GC_K_PARAM_ID | NV2GC_K_PARAM_VALUE
 };
 
 /* ── byte classification: EXPLICIT, never <ctype.h> ──────────────────
@@ -431,7 +451,13 @@ static int nv2gc_close_scope(nv2gc_state_t *st, size_t lineno) {
     const char *what;
     switch (st->scope) {
         case NV2GC_SCOPE_VALIDATOR:  need = NV2GC_VAL_REQUIRED;
+                                     /* V7-2: version 7 requires the owner */
+                                     if (st->cfg->config_version ==
+                                         NODUS_V2_GEN_CONFIG_VERSION_V7)
+                                         need |= NV2GC_K_OWNER;
                                      what = "a [validator] block";  break;
+        case NV2GC_SCOPE_PARAM:      need = NV2GC_PARAM_REQUIRED;
+                                     what = "a [param] block";      break;
         case NV2GC_SCOPE_ALLOCATION: need = NV2GC_ALLOC_REQUIRED;
                                      what = "an [allocation] block"; break;
         case NV2GC_SCOPE_TREASURY:   need = NV2GC_TREAS_REQUIRED;
@@ -536,6 +562,28 @@ static int nv2gc_open_scope(nv2gc_state_t *st, nv2gc_scope_t s,
             return -1;
         }
         st->cfg->n_genesis_outputs++;
+    } else if (s == NV2GC_SCOPE_PARAM) {
+        /* The file's governed values exist only in a version-7 document
+         * (the top-level section, config_version included, is complete
+         * before the first block header). Repeats and unknown ids are
+         * judged by nodus_witness_v2_gen_v7_fill_closure — one authority
+         * per rule; here only the array bound. */
+        if (st->cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V7) {
+            fprintf(stderr,
+                    "genesis config line %zu: a [param] block exists only "
+                    "under config_version = 7; a version-5 or version-6 "
+                    "document has no field for it and would drop it "
+                    "silently.\n", lineno);
+            return -1;
+        }
+        if (st->cfg->param_row_count >= NODUS_V2_GEN_MAX_PARAM_ROWS) {
+            fprintf(stderr,
+                    "genesis config line %zu: more than %u [param] blocks "
+                    "— the config array bound.\n",
+                    lineno, (unsigned)NODUS_V2_GEN_MAX_PARAM_ROWS);
+            return -1;
+        }
+        st->cfg->param_row_count++;
     }
 
     st->scope = s;
@@ -675,17 +723,39 @@ static int nv2gc_assign_top(nv2gc_state_t *st, const char *key,
          * build derives. */
         if (nv2gc_u64(val, &v) != 0 ||
             (v != (uint64_t)NODUS_V2_GEN_CONFIG_VERSION_V5 &&
-             v != (uint64_t)NODUS_V2_GEN_CONFIG_VERSION_V6)) {
+             v != (uint64_t)NODUS_V2_GEN_CONFIG_VERSION_V6 &&
+             v != (uint64_t)NODUS_V2_GEN_CONFIG_VERSION_V7)) {
             nv2gc_bad_value(lineno, key,
-                "expected 5 or 6 (the cometbft genesis document with the "
+                "expected 5, 6 or 7 (the cometbft genesis document with the "
                 "nine [treasury] pools and the [genesis_output] blocks; 6 "
-                "adds the optional per-output `unlock_block`). Version "
+                "adds the optional per-output `unlock_block`; 7, the "
+                "mainnet document of a chain born at a rule-set "
+                "generation, adds `birth_generation`, a per-validator "
+                "`owner` and the optional [param] blocks). Version "
                 "4 (no genesis outputs), 3 (no treasury) and 2 (the pure-V2 "
                 "chain) are not schemas this build derives.");
             return -1;
         }
         st->cfg->config_version = (uint32_t)v;
         st->top_seen |= NV2GC_K_CONFIG_VERSION;
+        return 0;
+    }
+    if (strcmp(key, "birth_generation") == 0) {
+        /* V7-4. Whether the file's version is 7 is judged at EOF (the
+         * top-level keys come in any order), where a version-5 or
+         * version-6 file naming it is refused rather than dropped. */
+        if (nv2gc_mark(st, NV2GC_K_BIRTH_GEN, key, lineno) != 0) return -1;
+        uint64_t v = 0;
+        if (nv2gc_u64(val, &v) != 0 || v > (uint64_t)UINT32_MAX) {
+            nv2gc_bad_value(lineno, key,
+                "expected a base-10 integer — the rule-set generation the "
+                "chain is born at (this build accepts 8). The field is a "
+                "uint32_t and an out-of-range value is refused, not "
+                "truncated.");
+            return -1;
+        }
+        st->cfg->birth_generation = (uint32_t)v;
+        st->top_seen |= NV2GC_K_BIRTH_GEN;
         return 0;
     }
     if (strcmp(key, "consensus_protocol") == 0) {
@@ -777,6 +847,28 @@ static int nv2gc_assign_validator(nv2gc_state_t *st, const char *key,
             return -1;
         }
         v->commission_bps = (uint16_t)tmp;
+        return 0;
+    }
+    /* V7-2 (config_version 7 only): the validator's owner address, 128
+     * lowercase hex characters = 64 raw bytes. The version is known here —
+     * the top-level section is complete before the first block header. */
+    if (strcmp(key, "owner") == 0) {
+        if (st->cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V7) {
+            nv2gc_bad_value(lineno, key,
+                "`owner` exists only under config_version = 7; a version-5 "
+                "or version-6 document has no field for it and would drop "
+                "it silently.");
+            return -1;
+        }
+        if (nv2gc_mark(st, NV2GC_K_OWNER, key, lineno) != 0) return -1;
+        if (nv2gc_hex(val, sizeof(v->owner), v->owner) != 0) {
+            nv2gc_bad_value(lineno, key,
+                "expected exactly 128 LOWERCASE hex characters — the owner "
+                "ADDRESS of the validator's self-delegation (the "
+                "Foundation key layout input; all-zero is refused by the "
+                "builder).");
+            return -1;
+        }
         return 0;
     }
     /* The Comet row's display name (a version-3 field). It is stored at the
@@ -911,12 +1003,14 @@ static int nv2gc_assign_genout(nv2gc_state_t *st, const char *key,
     if (strcmp(key, "unlock_block") == 0) {
         /* HF-10 vesting lock. The top-level section (config_version
          * included) is complete before the first block header, so the
-         * version is known here. */
-        if (st->cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V6) {
+         * version is known here. Versions 6 AND 7 carry the field (plan
+         * §13 C-2: the gate is "version >= 6"; an absent version reads
+         * 0 and is refused too). */
+        if (st->cfg->config_version < NODUS_V2_GEN_CONFIG_VERSION_V6) {
             nv2gc_bad_value(lineno, key,
-                "`unlock_block` exists only under config_version = 6; a "
-                "version-5 document has no field for it and would drop it "
-                "silently.");
+                "`unlock_block` exists only under config_version = 6 or 7; "
+                "a version-5 document has no field for it and would drop "
+                "it silently.");
             return -1;
         }
         if (nv2gc_mark(st, NV2GC_K_GO_UNLOCK, key, lineno) != 0) return -1;
@@ -932,6 +1026,43 @@ static int nv2gc_assign_genout(nv2gc_state_t *st, const char *key,
         return 0;
     }
     return 1;                                /* not a genesis-output key */
+}
+
+/* Mainnet genesis (config_version 7) — one GOVERNED parameter value, stored
+ * at its FILE position in cfg->param_rows (the n-th [param] block fills
+ * param_rows[n-1]). Parsing proves REPRESENTABILITY only: that the id is a
+ * governed one, appears once, and its value is in the scalar rules' range
+ * are the builder's (nodus_witness_v2_gen_v7_fill_closure, then
+ * gen_plan_build) — one authority per rule. */
+static int nv2gc_assign_param(nv2gc_state_t *st, const char *key,
+                              const char *val, size_t lineno) {
+    nodus_v2_gen_param_row_t *r =
+        &st->cfg->param_rows[st->cfg->param_row_count - 1u];
+
+    if (strcmp(key, "param_id") == 0) {
+        if (nv2gc_mark(st, NV2GC_K_PARAM_ID, key, lineno) != 0) return -1;
+        uint64_t tmp = 0;
+        if (nv2gc_u64(val, &tmp) != 0 || tmp > (uint64_t)UINT8_MAX) {
+            nv2gc_bad_value(lineno, key,
+                "expected a base-10 integer 0 .. 255 — the chain-config "
+                "parameter id (the field is a uint8_t; an out-of-range "
+                "value is refused, not truncated).");
+            return -1;
+        }
+        r->param_id = (uint8_t)tmp;
+        return 0;
+    }
+    if (strcmp(key, "value") == 0) {
+        if (nv2gc_mark(st, NV2GC_K_PARAM_VALUE, key, lineno) != 0) return -1;
+        if (nv2gc_u64(val, &r->value) != 0) {
+            nv2gc_bad_value(lineno, key,
+                "expected a base-10 unsigned 64-bit integer (the "
+                "parameter's raw value).");
+            return -1;
+        }
+        return 0;
+    }
+    return 1;                                       /* not a param key */
 }
 
 /* ── the parse ───────────────────────────────────────────────────── */
@@ -1026,13 +1157,17 @@ int nodus_v2_gen_config_parse_file(const char *path,
             } else if (strcmp(s, "[genesis_output]") == 0) {
                 if (nv2gc_open_scope(&st, NV2GC_SCOPE_GENOUT,
                                      lineno) != 0) goto out;
+            } else if (strcmp(s, "[param]") == 0) {
+                if (nv2gc_open_scope(&st, NV2GC_SCOPE_PARAM,
+                                     lineno) != 0) goto out;
             } else {
                 char echo[NV2GC_ECHO_MAX + 4];
                 nv2gc_echo(s, echo);
                 fprintf(stderr,
                         "genesis config line %zu: unknown block header '%s' "
-                        "— only [validator], [allocation], [treasury] and "
-                        "[genesis_output] exist.\n", lineno, echo);
+                        "— only [validator], [allocation], [treasury], "
+                        "[genesis_output] and (version 7) [param] exist.\n",
+                        lineno, echo);
                 goto out;
             }
             continue;
@@ -1110,6 +1245,8 @@ int nodus_v2_gen_config_parse_file(const char *path,
                 ar = nv2gc_assign_treasury(&st, key, val, lineno); break;
             case NV2GC_SCOPE_GENOUT:
                 ar = nv2gc_assign_genout(&st, key, val, lineno); break;
+            case NV2GC_SCOPE_PARAM:
+                ar = nv2gc_assign_param(&st, key, val, lineno); break;
             default:
                 ar = nv2gc_assign_top(&st, key, val, lineno); break;
         }
@@ -1131,6 +1268,7 @@ int nodus_v2_gen_config_parse_file(const char *path,
                     : st.scope == NV2GC_SCOPE_ALLOCATION ? "an [allocation] block"
                     : st.scope == NV2GC_SCOPE_TREASURY ? "a [treasury] block"
                     : st.scope == NV2GC_SCOPE_GENOUT ? "a [genesis_output] block"
+                    : st.scope == NV2GC_SCOPE_PARAM ? "a [param] block"
                     : "the top-level section");
             goto out;
         }
@@ -1172,6 +1310,26 @@ int nodus_v2_gen_config_parse_file(const char *path,
                 "not derived by "
                 "this build, and an absent version is refused rather than "
                 "guessed.\n");
+        goto out;
+    }
+    /* V7-4: `birth_generation` is REQUIRED under version 7 and exists only
+     * there. Absent is never a value (never defaulted from this build's
+     * newest generation — one document must derive one chain on every
+     * build), and a version-5 or version-6 file naming it would have it
+     * silently dropped by the encoding. */
+    if (st.cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7) {
+        if (!(st.top_seen & NV2GC_K_BIRTH_GEN)) {
+            fprintf(stderr,
+                    "genesis config: a version-7 document must name "
+                    "`birth_generation` (the rule-set generation the chain "
+                    "is born at). It is never defaulted.\n");
+            goto out;
+        }
+    } else if (st.top_seen & NV2GC_K_BIRTH_GEN) {
+        fprintf(stderr,
+                "genesis config: `birth_generation` exists only under "
+                "config_version = 7; a version-5 or version-6 document has "
+                "no field for it and would drop it silently.\n");
         goto out;
     }
     /* W-A: EXACTLY the nine [treasury] blocks — refused HERE with a
@@ -1225,7 +1383,8 @@ int nodus_v2_gen_config_parse_file(const char *path,
      * "version-2 file carrying a version-3 key" refusal that stood before
      * this block is gone with version 2, tokenomics-v3 P4.) */
     if (st.cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V5 ||
-        st.cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V6) {
+        st.cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V6 ||
+        st.cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7) {
         if ((st.top_seen & NV2GC_V3_REQUIRED) != NV2GC_V3_REQUIRED) {
             fprintf(stderr,
                     "genesis config: a version-3 document must name BOTH "
@@ -1297,7 +1456,8 @@ int nodus_v2_gen_config_parse_file(const char *path,
          * equal to the builder's instead of overwritten, so a file can
          * never be silently "corrected" into a different chain. */
         if (st.cfg->config_version != dflt->config_version &&
-            st.cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V6) {
+            st.cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V6 &&
+            st.cfg->config_version != NODUS_V2_GEN_CONFIG_VERSION_V7) {
             fprintf(stderr, "genesis config: internal — config_version %u "
                     "is not the builder's %u.\n",
                     (unsigned)st.cfg->config_version,
@@ -1323,6 +1483,37 @@ int nodus_v2_gen_config_parse_file(const char *path,
         /* app_hash and chain_id stay ZERO: they are OUTPUTS of the
          * derivation (the ledger's global root, then the hash of the
          * completed document) and no file may supply them. */
+
+        /* ── version 7: the build-filled fields (plan D1, D6) ─────────
+         * BEFORE the Comet rows below: _v3_fill_comet_rows runs
+         * gen_plan_build, which is where the version-7 rules live, so
+         * the owners (parsed above), the evidence parameters, the pins
+         * and the parameter rows must all be in place first.
+         *   · evidence: a late-born chain has no generation-7 edge to
+         *     install N and D, so the document carries the vote-bound
+         *     values — written here only where the file named none (a
+         *     named value that differs is refused by gen_plan_build);
+         *   · pins and rows: this build's compiled tuples and literals,
+         *     with the file's [param] blocks kept as the governed values
+         *     and every unnamed governed id at its compiled default. */
+        if (st.cfg->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7) {
+            if (!(st.top_seen & NV2GC_K_EV_MAX_AGE_NB))
+                st.cfg->consensus_params.evidence.max_age_num_blocks =
+                    (int64_t)DNAC_HF10_MAX_AGE_BLOCKS;
+            if (!(st.top_seen & NV2GC_K_EV_MAX_AGE_NS))
+                st.cfg->consensus_params.evidence.max_age_duration_ns =
+                    (int64_t)DNAC_HF10_MAX_AGE_DURATION_NS;
+            if (nodus_witness_v2_gen_v7_fill_closure(st.cfg) != 0) {
+                fprintf(stderr,
+                        "genesis config: the version-7 pins and parameter "
+                        "rows could not be filled for birth_generation %u "
+                        "(an unaccepted generation, a [param] block for an "
+                        "id that is not a governed parameter, or a repeated "
+                        "id) — the builder's reason is logged above.\n",
+                        (unsigned)st.cfg->birth_generation);
+                goto out;
+            }
+        }
 
         /* The Comet rows. Each [validator] block's name was stored at
          * its FILE position; the public key is copied to the same

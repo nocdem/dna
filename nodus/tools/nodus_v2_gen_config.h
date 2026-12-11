@@ -158,6 +158,27 @@
  * INT64_MAX or malformed is refused. The coin is spendable from height
  * unlock_block + 1. No schedule value is written by this tool.
  *
+ * `config_version = 7` (mainnet genesis, plan 2026-12-11-mainnet-genesis
+ * D1: the version-6 document for a chain BORN at a rule-set generation)
+ * adds, and only under 7 (naming any of them under 5 or 6 is refused —
+ * the encodings have no place for them and would drop them silently):
+ *   - the top-level `birth_generation = <u32>`, REQUIRED, never
+ *     defaulted (this build accepts 8);
+ *   - `owner = <128 lowercase hex chars>` in EVERY [validator] block,
+ *     REQUIRED — the owner address of that validator's self-delegation
+ *     (the Foundation key layout input; not all-zero);
+ *   - optional `[param]` blocks (`param_id = <u8>`, `value = <u64>`), one
+ *     per GOVERNED parameter value the operator names (ids 4, 10-13, 15,
+ *     19-21, 25); every governed id left unnamed takes this build's
+ *     compiled default;
+ *   - evidence_max_age_num_blocks / evidence_max_age_duration_ns default
+ *     to the generation-7 vote-bound values (a late-born chain has no
+ *     edge to install them); a named value that differs is refused.
+ * The ruleset pins and the switch rows are NEVER the file's: the parser
+ * calls nodus_witness_v2_gen_v7_fill_closure, which writes this build's
+ * compiled tuples and literals into the document body so they are bound
+ * into the chain id. `unlock_block` is accepted under 6 and 7.
+ *
  * `unstake_destination_fp` is the destination ADDRESS as 128 lowercase
  * hex characters — a single-key SHA3-512(pubkey) or an M-of-N multisig
  * address (general multisig, decision 2026-09-29-general-multisig.md:
