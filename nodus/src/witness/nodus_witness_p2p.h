@@ -281,6 +281,17 @@ struct nodus_witness;
  *  list as 0x72). A peer of an older build does not list it and is never
  *  sent to on it (cmt_p2p_peer.c peer_has_channel). */
 #define NODUS_P2P_CH_STFETCH  0x73
+
+/** State sync backfill / light-block range transport (AD-5 and AD-6; plan
+ *  docs/plans/approved/2026-12-10-statesync.md §2.4, §5.3 item 5). The id is
+ *  RESERVED here, with the collision check of the AD-5 row done by
+ *  tests/test_ss_channels.c against every channel id of the nodus host and
+ *  of the reference reactors (0x00, 0x20-0x23, 0x30, 0x38, 0x40, 0x60, 0x61,
+ *  0x70-0x73) and the NodeInfo channel-count bound. NOT YET REGISTERED in the
+ *  host's NodeInfo or switch: the message envelope's per-message count M and
+ *  the receive cap wait for the SS-0 measurements (plan §5.3.5), and a
+ *  channel must not be advertised before a reactor answers on it. */
+#define NODUS_P2P_CH_SSBACKFILL 0x62
 /** 1, as the other nodus channels: an answer (≤ ~610 KB) must never
  *  starve votes. */
 #define NODUS_P2P_STFETCH_PRIORITY     1

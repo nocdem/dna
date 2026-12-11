@@ -3407,6 +3407,10 @@ target_include_directories(test_ss_config PRIVATE
 target_link_libraries(test_ss_config nodus dsa nodus crypto)
 add_test(NAME test_ss_config COMMAND test_ss_config)
 
+# State sync: the channel-id collision check of the AD-5 row (0x62); header
+# macros only, no environment, no compile flag.
+register_witness_test(test_ss_channels)
+
 # O15J Faz 3 — test_v2_activation and test_v2_seam are GONE with the
 # activation ceremony they covered (the committed activation record and
 # its codecs, the type-15/16 apply matrices, the boundary state machine,
