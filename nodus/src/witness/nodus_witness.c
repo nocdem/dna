@@ -2237,8 +2237,13 @@ static witness_bsync_t *witness_bsync_new(nodus_witness_t *witness,
     bh.switch_to_consensus                = wb_switch_to_consensus;
     lim.max_txs      = node->limits.max_txs;
     lim.max_evidence = node->limits.max_evidence;
-    if (cmt_bsync_reactor_init(&wb->r, node->state, block_sync, local_addr,
-                               local_addr_len, &bh, &lim) != CMT_OK) {
+    /* state sync: a node whose block store is empty and whose state was
+     * bootstrapped at S (the restore's durable unit wrote the offline
+     * height) resumes at S + 1 (reactor.go:86-92); every other node passes
+     * 0 and is built exactly as before */
+    if (cmt_bsync_reactor_init_ex(&wb->r, node->state, block_sync, local_addr,
+                                  local_addr_len, &bh, &lim,
+                                  node->offline_state_sync_height) != CMT_OK) {
         QGP_LOG_ERROR(LOG_TAG, "%s", "the block sync reactor could not be "
                       "built (store and state heights disagree?)");
         witness_bsync_destroy(wb);

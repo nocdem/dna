@@ -12948,3 +12948,62 @@ is not enabled is refused, naming `sudo nodus-cli package add <name>`. Operator 
   --dry-run` against a fake package and a fake systemctl — a first install plans all three,
   a split host keeps its enabled set, the combined refusal, core alone. Exit 77 = SKIPPED (the
   host has `/etc/nodus.conf` or a nodus drop-in), never a pass; it does not prove the lock.
+
+---
+
+## 20. State sync (plan `docs/plans/approved/2026-12-10-statesync.md`, branch `main-ss-int`)
+
+A node with an empty disk can restore the ledger at an epoch-boundary height S from a snapshot and
+block-sync from S+1 instead of replaying from block 1. This section describes what exists in the
+tree; the parts not wired yet are listed at the end. No consensus byte, root or block-validity rule
+changes: a node that never restores behaves as before (the only per-block addition is the
+node-local attendance capture below).
+
+**Catalog** (`nodus_witness_ss_catalog.{c,h}`): every table of the ledger database with its class
+(A rooted and shipped, A* shipped and bound by a digest, C rebuilt, D excluded) and, for each
+streamed column, one storage class, nullability and a length bound (EXACT, MAX or PENDING until
+the SS-0 measurements fix it). Tests: `test_ss_catalog` (T-CAT), `test_ss_residual` (T-RES).
+
+**Attendance capture** (`nodus_witness_v2_epoch.c`): between the attendance digest and the reset
+the boundary copies the `v2_attendance` rows into the node-local `v2_attendance_prereset`
+(K24 item 3). Both node-local state-sync tables (`v2_attendance_prereset`,
+`v2_evidence_body_cache`) are created on demand by `nodus_witness_db_ss_node_tables_ensure`, not by a
+schema rung (a rung would have to be accepted by every `ver != S22` comparer in the apply path).
+
+**Stream** (`nodus_witness_ss_stream.{c,h}`): tag `NODUS.SNAP.v1`; per table a 24-byte header
+(tag, table index, column count) and rows of `type, u32 length, bytes` (INTEGER 8 bytes big
+endian); streamed columns only, rows in primary-key order; then the AD-7 evidence section
+(duplicate-vote bodies, hash order) and the AD-9 block-id section (one record per published
+segment). Chunks of 8 MiB hashed with SHA3-512; metadata = chunk count + chunk hashes; snapshot
+hash = SHA3-512(metadata). The streaming decoder allocates its working memory before any wire
+byte, refuses a length from its 4 bytes, and returns a reason code for every refusal
+(`nss_dec_err_t`). A PENDING column is refused unless the host sets `pending_len_cap`
+(production keeps 0 until SS-0). Test: `test_ss_stream` (T-Z1 byte identity, T-ATT, T-NEG decoder).
+
+**Restore** (`nodus_witness_ss_restore.{c,h}`, `nodus_ss_restore_finish`): on the decoded schema-only
+database, in one transaction: derived columns, attendance digest check + reset, evidence bodies,
+consensus-key re-derivation, distribution state, running totals, the storage-assignment family
+(`nodus_witness_ss_storage_rebuild`), the three keyed tries and their capture gates, every head's
+root recomputed from the tables, and the composed GLOBAL root compared with the light-verified
+AppHash of header S+1. A snapshot with EVM flat state or pool notes is refused (`NSR_UNSUPPORTED`):
+their stored roots have no recomputation yet. Test: `test_ss_roundtrip` (T-RT).
+
+**Durable unit and adoption** (`nodus_witness_ss_unit.{c,h}`): in one transaction the genesis
+document and bundle (copied from the verified live database), the bootstrapped state at S, the
+seen commit, the offline height S, the snapshot-origin record (`ssOrigin` in `cmt_state`) and the
+`v2_blocks` tip row; backfilled header / commit / full validator-set rows below the block-store
+base (`nodus_cmt_ss_backfill_put`, pruned with the evidence window by `nodus_cmt_ss_backfill_prune`,
+called from `nodus_cmt_bs_prune_blocks`); adoption is one `rename`. Preflight check 5 reads the
+origin record instead of block 1 on such a database. Test: `test_ss_unit`.
+
+**Hand-off**: the block-sync reactor accepts the offline state-sync height
+(`cmt_bsync_reactor_init_ex`), starting at S+1 and marked state-synced; the node start keeps the
+offline height while the block store is empty (DV-10) and resets it as before once a block is
+saved. Test: `test_cmt_ss_handoff`.
+
+**Not wired yet**: the snapshot producer (files, serving, the block-saved hook), the application
+side of the statesync host rows (offer / apply chunk / info), the joiner flow in
+`nodus_witness_v2_join.c`, the AD-5 channel, the R1 walk (SS-R) with its retention, EVM / pool
+rebuilders, and the SS-0 length bounds. SS-R hook points: `nodus_cmt_ss_backfill_prune` (retained
+change-height rows are exempted at the marked line) and the root-source interface of
+`nodus_witness_ss_provider`.

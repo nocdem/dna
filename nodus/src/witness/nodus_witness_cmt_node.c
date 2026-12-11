@@ -2375,7 +2375,19 @@ int nodus_cmt_node_init(nodus_cmt_node_t *n, nodus_witness_t *w,
 
     /* ── 10. node.go:414-417 — SetOfflineStateSyncHeight(0) ───────────
      * The reference PANICS on failure; node-local, CMT_FAULT. */
-    if (nodus_cmt_ss_set_offline_state_sync_height(&n->store, 0) != CMT_OK) {
+    /* State sync (plan docs/plans/approved/2026-12-10-statesync.md DV-10,
+     * §5.4 item 7): the reference resets the key on EVERY start, so a
+     * restart between the restore's bootstrap and the first saved block
+     * would find the key at 0 with an empty store and panic ("the operator
+     * needs to manually delete the state and blockstores", node.go:254-
+     * 255). Here the key set by the restore is KEPT while the block store
+     * is still empty and the key is non-zero; it is reset at the first
+     * start after block S+1 is saved (store height > 0). Every other node
+     * (a store with blocks, or an empty store with no key) resets exactly
+     * as before. */
+    if (!(nodus_cmt_bs_height(&n->store) == 0 &&
+          n->offline_state_sync_height > 0) &&
+        nodus_cmt_ss_set_offline_state_sync_height(&n->store, 0) != CMT_OK) {
         QGP_LOG_ERROR(LOG_TAG, "%s", "failed to reset the offline state sync "
                       "height");
         goto fail;

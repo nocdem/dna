@@ -419,6 +419,10 @@ static int on_seg(void *ud, uint64_t k, const uint8_t *ids, size_t n) {
     return 0;
 }
 
+/* test_ss_roundtrip.c includes this file as a helper library
+ * (SS_STREAM_LIB): the stream sink, read-only connections, the schema-only
+ * restore database and the stream scanner. */
+#ifndef SS_STREAM_LIB
 int main(void) {
     fixture_t A, A2;
     uint64_t divh = 0;
@@ -745,3 +749,4 @@ int main(void) {
     printf("T-STREAM PASS\n");
     return 0;
 }
+#endif /* SS_STREAM_LIB */

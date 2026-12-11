@@ -4041,6 +4041,13 @@ static const char *V2_SS_EVIDENCE_BODY_CACHE_DDL =
     "  bytes BLOB NOT NULL CHECK(typeof(bytes)='blob')"
     ") WITHOUT ROWID";
 
+int nodus_witness_db_ss_reseed_totals(nodus_witness_t *w) {
+    if (!w || !w->db) return -1;
+    if (sqlite3_get_autocommit(w->db)) return -1;      /* inside a txn only */
+    if (exec_sql(w, V2_S20_SUPPLY_RESEED_SQL) != 0) return -1;
+    return exec_sql(w, V2_S21_TOTALS_RESEED_SQL);
+}
+
 int nodus_witness_db_ss_node_tables_ensure(nodus_witness_t *w) {
     if (!w || !w->db) return -1;
     if (exec_sql(w, V2_SS_ATTENDANCE_PRERESET_DDL) != 0) return -1;

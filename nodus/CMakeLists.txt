@@ -299,6 +299,11 @@ set(NODUS_SOURCES
     # State sync SS-1 / SS-4: the canonical snapshot stream — encoder,
     # chunker and streaming decoder over the catalog (plan §5.1.2, §5.4.2).
     src/witness/nodus_witness_ss_stream.c
+    # State sync SS-4: the restore verifier and rebuilders (plan §5.4.3).
+    src/witness/nodus_witness_ss_restore.c
+    # State sync SS-4: the durable unit, the backfill rows' v2_blocks writer
+    # and the adoption rename (plan §5.4 items 4, 5, 7).
+    src/witness/nodus_witness_ss_unit.c
 
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every
@@ -2467,6 +2472,12 @@ add_test(NAME test_cmt_bsync_pool COMMAND test_cmt_bsync_pool)
 add_executable(test_cmt_bsync_reactor tests/test_cmt_bsync_reactor.c)
 target_link_libraries(test_cmt_bsync_reactor nodus dsa nodus crypto)
 add_test(NAME test_cmt_bsync_reactor COMMAND test_cmt_bsync_reactor)
+
+# State sync SS-4 hand-off (plan §5.4 item 7, DV-10): the reactor's offline
+# state-sync height (cmt_bsync_reactor_init_ex); inert stub hosts.
+add_executable(test_cmt_ss_handoff tests/test_cmt_ss_handoff.c)
+target_link_libraries(test_cmt_ss_handoff nodus dsa nodus crypto)
+add_test(NAME test_cmt_ss_handoff COMMAND test_cmt_ss_handoff)
 
 # cometbft @v0.38.27 → C port, statesync (package SS-2): one test binary per
 # module, each documents what it proves, what it needs and how it can lie.
@@ -4658,6 +4669,13 @@ if(NODUS_EVM_ENABLED)
     # from test_ss_residual.c as a library), the K24 attendance capture, the
     # byte-identical stream, the decoder round trip and its reason codes.
     register_witness_test(test_ss_stream)
+    # State sync SS-4 T-RT / T-Z1 (restored vs replaying) / T-NEG restore
+    # half: restore at S = 22 E, then the same blocks to 28 E on both chains.
+    # Long (about 28 E blocks on the original; minutes at E = 720).
+    register_witness_test(test_ss_roundtrip)
+    # State sync SS-4 durable unit, backfill rows and their prune, adoption,
+    # snapshot-origin preflight (plan §5.4 items 4-7, T-CR crash half).
+    register_witness_test(test_ss_unit)
 endif()
 
 # HF-9 T-5, WP2 part (plan §5, §12): the eight keyed Patricia tries — S20
