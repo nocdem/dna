@@ -17,9 +17,10 @@
 #     with OLD_CHECKER=<path>) and the current checker are run on the SAME
 #     fixtures, passing and failing, and their exit code, stdout and
 #     stderr must be byte-identical. With `--values testnet_v3.values` a
-#     passing version-5/6 file gives the same stdout and exit code as
-#     without it (the shipped values file says what the built-in
-#     constants say).
+#     passing version-5/6 file gives the same exit code and the same
+#     stdout except its final "[ok]" line, which names the values file's
+#     amounts instead of "decision amounts" (the shipped values file says
+#     what the built-in constants say).
 #  B. `--values` IS AN INPUT: an alternative table (a different Founder
 #     amount and total) passes a document written for it and is refused
 #     by the built-in table of the old checker; each way a values file can
@@ -243,12 +244,20 @@ rc_is "A: no Foundation arguments is a failure, never a skip" "$NEW" "$T/v5ok.co
 # tables on a passing version-5 / version-6 file
 for v in 5 6; do
     conf="$T/v${v}ok.conf"
-    run_one "$NEW" "$conf" "${CHECK_ARGS[@]}"; base="$R"
+    # the final "[ok] <conf>: ..." line is the one line that names where the
+    # amounts came from, so it is the one line left out of the comparison
+    run_one "$NEW" "$conf" "${CHECK_ARGS[@]}"; base="$R"; base_rc="$RC"
     run_one "$NEW" "$conf" "${CHECK_ARGS[@]}" --values "$VALUES_TESTNET"
-    if [ "$R" = "$base" ]; then ok; else
+    if [ "$RC" = 0 ] && [ "$base_rc" = 0 ] &&
+       [ "$(printf '%s\n' "$base" | grep -vF "[ok] $conf:")" = \
+         "$(printf '%s\n' "$R" | grep -vF "[ok] $conf:")" ]; then ok; else
         bad "A: v$v with --values testnet_v3.values differs from the built-in tables"
         diff <(printf '%s\n' "$base") <(printf '%s\n' "$R") | head -12
     fi
+    case "$R" in
+        *"[ok] $conf: version, markers, Rule P.2, values-file amounts"*) ok ;;
+        *) bad "A: the --values success line does not name the values file's amounts" ;;
+    esac
 done
 
 # ── B. --values is an input ───────────────────────────────────────────

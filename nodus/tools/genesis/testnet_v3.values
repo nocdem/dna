@@ -7,8 +7,9 @@
 # tables from the file instead of its built-in constants. WITHOUT --values
 # a version-5 or version-6 config is checked against the same numbers
 # built into the script, so this file and the built-in constants must say
-# the same thing for the testnet; tests/test_check_genesis_conf.sh checks
-# that. A version-7 (mainnet) config REQUIRES --values; write its own file
+# the same thing for the testnet; test_check_genesis_conf.sh (this
+# directory) checks that a passing testnet document passes under both.
+# A version-7 (mainnet) config REQUIRES --values; write its own file
 # from the mainnet tokenomics, in this format. This file is a FORMAT
 # EXAMPLE for that, not mainnet numbers.
 #

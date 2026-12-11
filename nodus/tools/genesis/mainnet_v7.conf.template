@@ -101,7 +101,12 @@ gas_price_raw_per_unit = REPLACE_ME_GAS_PRICE_RAW_PER_UNIT
 token_create_fee_raw   = REPLACE_ME_TOKEN_CREATE_FEE_RAW
 
 # ─────────────────────────────────────────────────────────────────────
-# THE GENESIS VALIDATORS (the count is the values file's `validator_count`)
+# THE GENESIS VALIDATORS
+#
+# EXACTLY DNAC_COMMITTEE_SIZE (7) blocks: the builder's Rule P.1 refuses
+# any other count, for version 7 as for 5 and 6 (gen_plan_build,
+# nodus_witness_v2_gen.c). The checker compares the count with the values
+# file's `validator_count`.
 #
 # Each block is one validator:
 #   pubkey                     the validator's ML-DSA-87 public key
@@ -130,7 +135,6 @@ token_create_fee_raw   = REPLACE_ME_TOKEN_CREATE_FEE_RAW
 #   commission_bps             PLACEHOLDER 500 (5 %): the validator's own
 #                              choice, at most the values file's
 #                              `max_commission_bps`.
-# Copy a block to add a validator; delete one to remove it.
 # ─────────────────────────────────────────────────────────────────────
 
 [validator]
@@ -296,16 +300,24 @@ amount = REPLACE_ME_GENESIS_OUTPUT_5_AMOUNT
 # parameter; the value is part of the hashed document, so it is bound
 # into the chain id. The ten governed ids are:
 #
-#    4  committee target size          (DNAC_TARGET_ACTIVE_DEFAULT)
-#   10  name price, 3 characters       (DNAC_NAME_PRICE_3P_DEFAULT)
-#   11  name price, 4 characters       (DNAC_NAME_PRICE_4P_DEFAULT)
-#   12  name price, 5 characters       (DNAC_NAME_PRICE_5P_DEFAULT)
-#   13  name price, 6+ characters      (DNAC_NAME_PRICE_6P_DEFAULT)
-#   15  EVM block gas limit            (DNAC_EVM_BLOCK_GAS_LIMIT_DEFAULT)
-#   19  minimum validator stake        (DNAC_HF6_STAKE_MIN_DEFAULT)
-#   20  validator power cap, bps       (DNAC_HF6_POWER_CAP_BPS_DEFAULT)
-#   21  storage bond                   (DNAC_HF6_STORAGE_BOND_DEFAULT)
-#   25  storage copies                 (DNAC_STORAGE_COPIES_DEFAULT)
+#    4  target size of the active validator set (DNAC_TARGET_ACTIVE_DEFAULT)
+#   10  NAME_REGISTER price of a 3-character name, raw units
+#                                      (DNAC_NAME_PRICE_3P_DEFAULT)
+#   11  the same for a 4-character name (DNAC_NAME_PRICE_4P_DEFAULT)
+#   12  the same for a 5-character name (DNAC_NAME_PRICE_5P_DEFAULT)
+#   13  the same for a name of 6 or more characters
+#                                      (DNAC_NAME_PRICE_6P_DEFAULT)
+#   15  EVM block gas limit: the bound on the declared gas of a block's EVM
+#       legs and the block environment's GASLIMIT
+#                                      (DNAC_EVM_BLOCK_GAS_LIMIT_DEFAULT)
+#   19  validator bond floor            (DNAC_HF6_STAKE_MIN_DEFAULT)
+#   20  validator power cap ratio, basis points
+#                                      (DNAC_HF6_POWER_CAP_BPS_DEFAULT)
+#   21  storage-node registration bond  (DNAC_HF6_STORAGE_BOND_DEFAULT)
+#   25  storage copies: holders per storage segment
+#                                      (DNAC_STORAGE_COPIES_DEFAULT)
+#   (The meaning of each id is the comment on its DNAC_CFG_* entry in
+#   dnac/include/dnac/dnac.h; the range is that parameter's scalar rule.)
 #
 # DELETE a block to take the compiled default named in parentheses (the
 # config tool writes it into the document, so the value is still bound
