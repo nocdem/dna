@@ -3331,10 +3331,13 @@ int nodus_witness_v2_gen_stored_doc(nodus_witness_t *w,
          * before the genesis state does), so this check proves the
          * chain_id field and every other field of a stored version-7
          * document and no longer detects an altered app_hash field. That
-         * field is detected by preflight check 5
-         * (NODUS_V2_PF_GENESIS_APP_HASH_MISMATCH, which blocks arming of
-         * ingress) and by InitChain at height 0, and for a joiner by the
-         * derive-and-compare of the bundle adopt. The precondition for the
+         * field is compared with the ledger's committed root by
+         * preflight check 5 (nodus_witness_v2_preflight.c: a mismatch
+         * adds NODUS_V2_PF_GENESIS_APP_HASH_MISMATCH) and by InitChain at
+         * height 0 (nodus_witness_cmt_app.c, deviation R3-C1a-1), and for
+         * a joiner by the derive-and-compare of the bundle adopt
+         * (nodus_witness_v2_bundle.c: app_hash == the root genesis_cmt
+         * just computed). The precondition for the
          * edit is write access to this node's own database, which already
          * permits equal or greater harm — a contract change, not a new
          * attack. */
