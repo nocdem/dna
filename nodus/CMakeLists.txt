@@ -292,6 +292,11 @@ set(NODUS_SOURCES
     src/witness/nodus_witness_rt_native.c
     src/witness/nodus_witness_domreg.c
 
+    # State sync SS-1 (docs/plans/approved/2026-12-10-statesync.md §3.2,
+    # §5.1.1): the frozen table / column catalog — constant data, read by
+    # nothing in the node yet (tests T-CAT / T-RES below).
+    src/witness/nodus_witness_ss_catalog.c
+
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every
     # root; written only with the node flag addr_history_index on.
@@ -4572,6 +4577,23 @@ register_witness_test(test_supply_totals)
 # sort, answers equal to NOT INDEXED oracles, the LIMITed listing flat in
 # the coin count. A real derived chain; no environment, no compile flag.
 register_witness_test(test_utxo_owner_index)
+
+# State sync SS-1 (plan docs/plans/approved/2026-12-10-statesync.md §6):
+# T-CAT — the frozen table / column catalog against a freshly derived S22
+# chain, the plan's class table and the stored data; the domain_readiness
+# source scan reads the sources under NODUS_SRC_DIR. T-RES — the residual
+# columns mutated on a copy, 28 E blocks on copy and original across
+# boundaries, payday, a delayed segment publication and a settlement at
+# generation 8; exit 77 (ctest SKIPPED) when columns remain unexercised.
+# Both need the chain fixture, which is EVM-only. No environment; T-RES
+# is long (about 20 000 blocks per chain at E = 720, minutes).
+if(NODUS_EVM_ENABLED)
+    register_witness_test(test_ss_catalog)
+    target_compile_definitions(test_ss_catalog PRIVATE
+        NODUS_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")
+    register_witness_test(test_ss_residual)
+    set_tests_properties(test_ss_residual PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 # HF-9 T-5, WP2 part (plan §5, §12): the eight keyed Patricia tries — S20
 # triggers, node store, flush, build from rows, capture checks, the
