@@ -10,6 +10,7 @@
 
 #include "crypto/hash/qgp_sha3.h"
 #include "crypto/utils/qgp_log.h"
+#include "dnac/dnac.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -160,6 +161,34 @@ int nodus_ss_app_row_list(void *ctx, const cmt_ss_snapshot_t **out, size_t *n) {
     int k = nodus_ss_list(a->snapshot_dir, a->serve, SERVE_MAX);
     if (k < 0) return CMT_FAULT;
     a->n_serve = (size_t)k;
+#ifdef QGP_FAULT_INJECT
+    /* TEST ONLY (-DQGP_FAULT_INJECT=ON, Debug builds; the stagef scenario
+     * test_ss_join.sh sets it on ONE node's restart): NODUS_FAULT_SS_FORGED_
+     * SNAPSHOT=<m> (1..1000) makes this node advertise one more snapshot
+     * than it holds: a copy of its newest with the height m epochs higher
+     * (above the chain's tip) and the first byte of its hash flipped - "a
+     * peer advertising a wrong root". Its chunks do not exist. */
+    {
+        const char *e = getenv("NODUS_FAULT_SS_FORGED_SNAPSHOT");
+        long m = e ? strtol(e, NULL, 10) : 0;
+        if (m >= 1 && m <= 1000 && a->n_serve > 0 && a->n_serve < SERVE_MAX) {
+            size_t best = 0, i;
+            nodus_ss_snap_info_t *f = &a->serve[a->n_serve];
+            for (i = 1; i < a->n_serve; i++)
+                if (a->serve[i].S > a->serve[best].S) best = i;
+            *f = a->serve[best];
+            f->metadata = malloc(f->metadata_len ? f->metadata_len : 1u);
+            if (f->metadata) {
+                if (f->metadata_len)
+                    memcpy(f->metadata, a->serve[best].metadata,
+                           f->metadata_len);
+                f->S += (uint64_t)m * (uint64_t)DNAC_EPOCH_LENGTH;
+                f->hash[0] ^= 0xffu;
+                a->n_serve++;
+            }
+        }
+    }
+#endif
     for (size_t i = 0; i < a->n_serve; i++) {
         cmt_ss_snapshot_t *v = &a->serve_view[i];
         cmt_ss_snapshot_init(v);
@@ -191,6 +220,13 @@ int nodus_ss_app_row_load_chunk(void *ctx, uint64_t height, uint32_t format,
     int r = nodus_ss_load_chunk(a->snapshot_dir, height, index, &d, &l);
     if (r == 1) return CMT_OK;               /* the reference's nil chunk */
     if (r != 0) return CMT_FAULT;
+#ifdef QGP_FAULT_INJECT
+    /* TEST ONLY (-DQGP_FAULT_INJECT=ON, Debug builds): NODUS_FAULT_SS_CORRUPT_
+     * CHUNK=1 flips one bit in the middle of every chunk this node serves -
+     * "a corrupt serving peer" (stagef test_ss_join.sh, ONE node's restart) */
+    if (l > 0 && getenv("NODUS_FAULT_SS_CORRUPT_CHUNK") != NULL)
+        d[l / 2u] ^= 0x01u;
+#endif
     a->serve_chunk = d;
     *chunk = d;
     *len = l;

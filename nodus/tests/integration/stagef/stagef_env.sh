@@ -1635,12 +1635,26 @@ stagef_write_nodus_json() {
     if [ "${STAGEF_ADDR_HISTORY_INDEX:-0}" = "1" ]; then
         addr_index=$',\n  "addr_history_index": true'
     fi
+    # STAGEF_STATE_SYNC=1 (state sync plan docs/plans/approved/2026-12-10-
+    # statesync.md, scenario test_ss_join.sh): every node SERVES state sync
+    # (state_sync_serve: channels 0x60 / 0x61 / 0x62, the retained change
+    # pairs) and PRODUCES a snapshot at every boundary S with (S / E) %
+    # STAGEF_SNAPSHOT_INTERVAL_EPOCHS == 0 (default 1: every boundary), keeping
+    # STAGEF_SNAPSHOT_KEEP (default 3). Read at bring-up only; unset (the
+    # default) writes the file exactly as before, so every other scenario
+    # runs on unchanged nodes.
+    local state_sync=""
+    if [ "${STAGEF_STATE_SYNC:-0}" = "1" ]; then
+        state_sync=$',\n  "state_sync_serve": true'
+        state_sync+=$',\n  "snapshot_interval_epochs": '"${STAGEF_SNAPSHOT_INTERVAL_EPOCHS:-1}"
+        state_sync+=$',\n  "snapshot_keep": '"${STAGEF_SNAPSHOT_KEEP:-3}"
+    fi
     cat > "$BASE_DIR/nodus.json" <<NJ
 {
   "require_peer_auth": true,
   "network_file": "$(stagef_network_file)",
   "allow_duplicate_ip": true,
-  "addr_book_strict": false${addr_index}
+  "addr_book_strict": false${addr_index}${state_sync}
 }
 NJ
 }
@@ -1718,6 +1732,45 @@ stagef_write_node_config() {
 # stagef_remove_node_config N — node N goes back to the shared config at
 # its next start.
 stagef_remove_node_config() { rm -f "$BASE_DIR/node$1/nodus.json"; }
+
+# stagef_write_node_ss_join_config N [TRUST_HEIGHT TRUST_HASH] — state sync
+# (scenario test_ss_join.sh): $BASE_DIR/node<N>/nodus.json = the shared
+# $BASE_DIR/nodus.json plus `"state_sync_join": true` and, when given, the
+# operator's own root `"state_sync_trust_height": TRUST_HEIGHT` (integer
+# >= 1) with `"state_sync_trust_hash": "TRUST_HASH"` (128 hex characters;
+# nodus_node_config.c refuses one without the other). Same write discipline
+# as stagef_write_node_config (temp file + rename; refuses a shared file that
+# does not end in `}` or already names a key written here; takes effect at
+# node N's NEXT start; stagef_remove_node_config undoes it).
+stagef_write_node_ss_join_config() {
+    local n="$1" th="${2:-}" tx="${3:-}" shared out tmp body extra
+    shared="$BASE_DIR/nodus.json"
+    out="$BASE_DIR/node$n/nodus.json"
+    tmp="$out.tmp.$$"
+    [ -f "$shared" ] || { echo "[FAIL] stagef_write_node_ss_join_config: no $shared" >&2; return 1; }
+    if [ -n "$th$tx" ]; then
+        case "$th" in ''|*[!0-9]*|0) echo "[FAIL] stagef_write_node_ss_join_config: trust height '$th' is not an integer >= 1" >&2; return 1 ;; esac
+        [ "${#tx}" = 128 ] && [ -z "${tx//[0-9a-fA-F]/}" ] \
+            || { echo "[FAIL] stagef_write_node_ss_join_config: trust hash is not 128 hex characters" >&2; return 1; }
+    fi
+    body="$(cat "$shared")"
+    case "$body" in
+        *'"state_sync_join"'*|*'"state_sync_trust_height"'*)
+            echo "[FAIL] stagef_write_node_ss_join_config: $shared already names a state sync join key" >&2; return 1 ;;
+        *'}') ;;
+        *) echo "[FAIL] stagef_write_node_ss_join_config: $shared does not end in '}'" >&2; return 1 ;;
+    esac
+    body="${body%\}}"
+    while [ "${body%$'\n'}" != "$body" ]; do body="${body%$'\n'}"; done
+    extra=$',\n  "state_sync_join": true'
+    if [ -n "$th" ]; then
+        extra+=$',\n  "state_sync_trust_height": '"$th"
+        extra+=$',\n  "state_sync_trust_hash": "'"$tx"'"'
+    fi
+    printf '%s%s\n}\n' "$body" "$extra" > "$tmp" \
+        || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$out"
+}
 
 # stagef_network_file_pin — the pin currently in the network file ("" if
 # empty or the file is absent).
