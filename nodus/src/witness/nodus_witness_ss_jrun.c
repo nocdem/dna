@@ -1,0 +1,1143 @@
+/**
+ * @file nodus_witness_ss_jrun.c
+ * @brief State sync: the joiner's run. Contract: nodus_witness_ss_jrun.h.
+ */
+
+#define _GNU_SOURCE
+#include "witness/nodus_witness_ss_jrun.h"
+
+#include "witness/nodus_witness_db.h"
+#include "witness/nodus_witness_ss_backfill.h"
+#include "witness/nodus_witness_ss_bfclient.h"
+#include "witness/nodus_witness_ss_bffetch.h"
+#include "witness/nodus_witness_ss_gdoc.h"
+#include "witness/nodus_witness_ss_join.h"
+#include "witness/nodus_witness_ss_provider.h"
+#include "witness/nodus_witness_ss_r1mem.h"
+#include "witness/nodus_witness_ss_r1store.h"
+#include "witness/nodus_witness_ss_root.h"
+#include "witness/nodus_witness_ss_unit.h"
+#include "witness/nodus_witness_v2_gen.h"
+#include "witness/nodus_witness_v2_schema.h"
+#include "nodus/nodus_chain_config.h"
+
+#include "dnac/cmt_light_client.h"
+#include "dnac/cmt_light_store.h"
+#include "dnac/cmt_state.h"
+#include "dnac/dnac.h"
+
+#include "crypto/utils/qgp_log.h"
+
+#include <errno.h>
+#include <pthread.h>
+#include <sqlite3.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define LOG_TAG "W_SS_JRUN"
+
+/* ══ parameters ═══════════════════════════════════════════════════════ */
+
+static cmt_time_t wall_now(void *ctx)
+{
+    struct timespec ts;
+    cmt_time_t t;
+    (void)ctx;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    t.seconds = (int64_t)ts.tv_sec;
+    t.nanos = (int32_t)ts.tv_nsec;
+    return t;
+}
+
+void nss_jrun_params_default(nss_jrun_params_t *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->epoch_length = (uint64_t)DNAC_EPOCH_LENGTH;
+    p->evidence_window_n = (int64_t)DNAC_HF10_MAX_AGE_BLOCKS;
+    /* plan 4.4 item 2: an honest pruned node keeps 120 960 blocks; a
+     * snapshot must lie inside that with a margin of two epochs */
+    p->recent_window = 120960;
+    p->recent_margin = 2 * (int64_t)DNAC_EPOCH_LENGTH;
+    p->block_protocol = (uint64_t)CMT_BLOCK_PROTOCOL;
+    p->max_reask = 3;
+    p->max_examine_attempts = 3;
+    p->trusting_period_ns = (int64_t)48 * 3600 * 1000000000LL;     /* K25-2 */
+    /* plan 4.3 item 6: snapshot interval (24 epochs) x E + E */
+    p->backwards_cap = 25u * (uint64_t)DNAC_EPOCH_LENGTH;
+    p->peer_wait_polls = 600;                                      /* 60 s */
+    p->discovery_budget_ms = 300000;                               /* 5 min */
+    p->now = wall_now;
+}
+
+static nss_jrun_params_t g_params;
+static bool g_params_set;
+
+void nss_jrun_params_set(const nss_jrun_params_t *p)
+{
+    if (p) { g_params = *p; g_params_set = true; }
+    else g_params_set = false;
+}
+
+void nss_jrun_params_get(nss_jrun_params_t *out)
+{
+    if (g_params_set) *out = g_params;
+    else nss_jrun_params_default(out);
+    if (!out->now) out->now = wall_now;
+}
+#define params_get nss_jrun_params_get
+
+/* ══ the run ══════════════════════════════════════════════════════════ */
+
+enum { K_APP = 0, K_STATE = 1, K_COMMIT = 2, K_N = 3 };
+enum { SL_IDLE = 0, SL_QUEUED, SL_RUNNING, SL_OK, SL_REJECT };
+
+typedef struct {
+    int      st;
+    uint64_t S;
+    uint8_t  hash[CMT_TMHASH_SIZE];
+    size_t   hash_len;
+    void    *handle;
+    uint64_t version;
+} slot_t;
+
+/* a state / commit handle handed to the syncer */
+enum { H_STATE = 0x5354, H_COMMIT = 0x434d };
+typedef struct {
+    int                  tag;
+    cmt_state_storage_t *storage;
+    cmt_state_t          st;
+} state_h_t;
+typedef struct {
+    int                    tag;
+    cmt_light_block_buf_t *lb;
+} commit_h_t;
+
+/* the host rows' shim contexts: one ctx per row table */
+typedef struct {
+    nss_bf_fetch_t *f;
+    nss_r1_mem_t   *mem;
+} r1ctx_t;
+typedef struct {
+    nss_bf_fetch_t      *f;
+    nodus_ss_bf_store_t *store;
+} bfctx_t;
+typedef struct {
+    nss_bf_fetch_t *f;
+    size_t          idx;
+} mpctx_t;
+
+struct nss_jrun {
+    nodus_witness_t *w;                       /* loop only                   */
+    nss_jrun_params_t prm;
+    char     data_dir[512];
+    char     restore_dir[560];
+    char     restore_path[640];
+    char     genesis_path[512];
+    uint8_t  chain32[32];
+    nss_gdoc_t *gd;
+    nss_bf_client_t *client;
+    bool     manual;
+    int64_t  trust_h;
+    uint8_t  trust_hash[64];
+    uint64_t back_cap;
+    char     light_path[560];
+    void    *user;                            /* the loop's bookkeeping     */
+
+    pthread_t th;
+    bool      th_on;
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    bool      stop;
+    int       state;
+    nss_r1_result_t term;
+    bool      term_manual;
+    int       root_kind;
+    slot_t    slot[K_N];
+
+    /* finish */
+    bool      fin_req;
+    int       fin_phase;                      /* FIN_*                        */
+    int       fin_result;                     /* 1 done, 0 failed            */
+    nodus_ss_app_result_t fin_res;
+    void     *fin_state, *fin_commit;
+    bool      restore_open;                   /* the loop's open_restore     */
+
+    /* worker-owned */
+    nss_bf_fetch_t *fetch;
+    r1ctx_t     r1c;
+    nss_r1_mem_t *mem;
+    nss_root_r1_t *r1;
+    nss_root_lc_t *lc;
+    cmt_light_store_db_t *lstore_db;
+    cmt_light_store_t     lstore;
+    nodus_ss_root_source_t src;
+    nodus_ss_provider_t   *prov;
+    nodus_ss_peer_provider_t *holders;
+    cmt_light_client_peer_t  *lcpeers;
+    mpctx_t  *mpc;
+    int64_t   newest;
+};
+
+/* ══ R1 host shims (one ctx per table) ════════════════════════════════ */
+
+static int r1_fetch(void *c, size_t p, int64_t f, int64_t t, size_t mx,
+                    cmt_light_block_buf_t **o, size_t oc, size_t *on, bool *mo)
+{
+    return nss_bf_fetch_window(((r1ctx_t *)c)->f, p, f, t, mx, o, oc, on, mo);
+}
+static int r1_range(void *c, size_t p, int64_t *lo, int64_t *hi)
+{
+    return nss_bf_fetch_range(((r1ctx_t *)c)->f, p, lo, hi);
+}
+static void r1_reject(void *c, size_t p, int rs, int64_t h)
+{
+    nss_bf_fetch_reject(((r1ctx_t *)c)->f, p, rs, h);
+}
+static int r1_put(void *c, const cmt_light_block_t *lb)
+{
+    return nss_r1_mem_put(((r1ctx_t *)c)->mem, lb);
+}
+static int r1_floor(void *c, int64_t h, cmt_light_block_buf_t *o, bool *f)
+{
+    return nss_r1_mem_floor(((r1ctx_t *)c)->mem, h, o, f);
+}
+
+/* ══ the manual root's providers over the 0x62 fetches ════════════════ */
+
+static int mp_fetch(void *ctx, int64_t h, cmt_light_block_buf_t *out,
+                    cmt_light_provider_error_t *err)
+{
+    mpctx_t *m = ctx;
+    return nss_bf_fetch_light_block(m->f, m->idx, h, out, err);
+}
+static int mp_record(void *ctx, const cmt_pb_evidence_t *ev)
+{
+    (void)ctx; (void)ev;
+    QGP_LOG_ERROR(LOG_TAG, "%s", "the light client recorded a light client "
+                  "attack: the join stops (K25-10)");
+    return CMT_OK;
+}
+
+/* ══ the consensus parameters row of the provider (DV-2) ═══════════════ */
+
+static int jr_params(void *ctx, int64_t height, cmt_consensus_params_t *out)
+{
+    nss_jrun_t *r = ctx;
+    cmt_light_block_buf_t *b = cmt_light_block_buf_new();
+    bool back = false;
+    int code = 0, rc;
+
+    if (!b) return CMT_FAULT;
+    rc = r->src.light_block(r->src.ctx, height, b, &back, &code);
+    if (rc != CMT_OK) {
+        cmt_light_block_buf_free(b);
+        return rc == CMT_FAULT ? CMT_FAULT : CMT_REJECT;
+    }
+    rc = nss_gdoc_consensus_params(r->gd, b->header.consensus_hash,
+                                   b->header.consensus_hash_len, out);
+    cmt_light_block_buf_free(b);
+    return rc;
+}
+
+/* ══ phase A ══════════════════════════════════════════════════════════ */
+
+static void sleep_ms(long ms)
+{
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+static bool stopped(nss_jrun_t *r)
+{
+    bool s;
+    pthread_mutex_lock(&r->mu);
+    s = r->stop;
+    pthread_mutex_unlock(&r->mu);
+    return s;
+}
+
+static void set_state(nss_jrun_t *r, int st)
+{
+    pthread_mutex_lock(&r->mu);
+    r->state = st;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+}
+
+static void set_terminal(nss_jrun_t *r, const nss_r1_result_t *res, bool manual)
+{
+    pthread_mutex_lock(&r->mu);
+    r->term = *res;
+    r->term_manual = manual;
+    r->state = NSS_JR_TERMINAL;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+}
+
+/* the manual or stored root: the one light client over the peers */
+static int build_lc(nss_jrun_t *r, bool has_root)
+{
+    size_t n = r->fetch->n_peers, i, np = 0;
+    nss_root_lc_config_t cfg;
+    cmt_light_client_error_t err;
+    size_t idlen;
+    int rc;
+    const uint8_t *chain_id = nss_gdoc_chain_id(r->gd, &idlen);
+
+    if (n < 2) {
+        QGP_LOG_WARN(LOG_TAG, "%s", "a manual root needs a primary and at "
+                     "least one witness (the init agreement of K25 item 9): "
+                     "fewer peers are connected");
+        return CMT_REJECT;
+    }
+    r->holders = calloc(n, sizeof(*r->holders));
+    r->lcpeers = calloc(n, sizeof(*r->lcpeers));
+    r->mpc = calloc(n, sizeof(*r->mpc));
+    if (!r->holders || !r->lcpeers || !r->mpc) return CMT_FAULT;
+    for (i = 0; i < n; i++) {
+        nodus_ss_peer_t pe;
+        size_t l = strlen(r->fetch->peers[i]);
+        r->mpc[i].f = r->fetch;
+        r->mpc[i].idx = i;
+        memset(&pe, 0, sizeof(pe));
+        pe.ctx = &r->mpc[i];
+        pe.fetch = mp_fetch;
+        pe.record_evidence = mp_record;
+        if (nodus_ss_peer_provider_init(&r->holders[np], chain_id, idlen, &pe,
+                                        &r->lcpeers[np].provider) != CMT_OK)
+            continue;
+        r->lcpeers[np].id = (const uint8_t *)r->fetch->peers[i];
+        r->lcpeers[np].id_len = l > CMT_LIGHT_CLIENT_PEER_ID_MAX
+                                    ? CMT_LIGHT_CLIENT_PEER_ID_MAX : l;
+        np++;
+    }
+    if (np < 2) return CMT_REJECT;
+
+    if (!r->lstore_db) {
+        if (cmt_light_store_db_open(r->light_path, chain_id, idlen,
+                                    r->prm.block_protocol, &r->lstore_db)
+            != CMT_OK) {
+            QGP_LOG_ERROR(LOG_TAG, "the light store %s cannot be opened",
+                          r->light_path);
+            return CMT_FAULT;
+        }
+        cmt_light_store_db_bind(r->lstore_db, &r->lstore);
+    }
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.chain_id = chain_id;
+    cfg.chain_id_len = idlen;
+    cfg.trusting_period_ns = r->prm.trusting_period_ns;
+    cfg.has_root = has_root;
+    if (has_root) {
+        cfg.trust_height = r->trust_h;
+        memcpy(cfg.trust_hash, r->trust_hash, 64);
+    }
+    cfg.primary = r->lcpeers[0];
+    cfg.witnesses = &r->lcpeers[1];
+    cfg.n_witnesses = np - 1;
+    cfg.store = &r->lstore;
+    cmt_light_client_options_default(&cfg.opts);
+    cfg.opts.block_protocol = r->prm.block_protocol;
+    cfg.opts.max_trace_len = 64u;
+    cfg.opts.max_verify_steps = 4096u;
+    cfg.opts.max_skipping_cache = 4096u;
+    cfg.opts.max_backwards_steps = r->back_cap;
+    cfg.now = r->prm.now;
+    cfg.now_ctx = r->prm.now_ctx;
+    memset(&err, 0, sizeof(err));
+    rc = nss_root_lc_new(&cfg, &r->lc, &err);
+    if (rc != CMT_OK) {
+        QGP_LOG_WARN(LOG_TAG, "the %s root was refused by the light client "
+                     "(code %d)", has_root ? "manual" : "stored", err.code);
+        if (err.code == CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED ||
+            err.code == CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK) {
+            nss_r1_result_t t;
+            memset(&t, 0, sizeof(t));
+            t.code = NSS_R1_ATTACK;
+            set_terminal(r, &t, true);
+            return CMT_REJECT;
+        }
+        return rc;
+    }
+    nss_root_lc_source(r->lc, &r->src);
+    return CMT_OK;
+}
+
+/* R1: the genesis anchor and the walk to the newest advertised height */
+static int build_r1(nss_jrun_t *r)
+{
+    nss_r1_config_t cfg;
+    nss_r1_host_t host;
+    nss_r1_result_t res;
+    size_t i, alen = 0, clen = 0;
+    int64_t newest = 0, rec_hi;
+    const uint8_t *ah = nss_gdoc_app_hash(r->gd, &alen);
+    const uint8_t *cid = nss_gdoc_chain_id(r->gd, &clen);
+    int rc;
+
+    for (i = 0; i < r->fetch->n_peers; i++)
+        if (r->fetch->peer_hi[i] > newest) newest = r->fetch->peer_hi[i];
+    r->newest = newest;
+    r->mem = nss_r1_mem_new(r->prm.block_protocol);
+    if (!r->mem) return CMT_FAULT;
+    r->r1c.f = r->fetch;
+    r->r1c.mem = r->mem;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.chain_id = cid;
+    cfg.chain_id_len = clen;
+    cfg.block_protocol = r->prm.block_protocol;
+    cfg.initial_height = nss_gdoc_initial_height(r->gd);
+    cfg.epoch_length = r->prm.epoch_length;
+    cfg.genesis_set = nss_gdoc_validators(r->gd);
+    if (alen > CMT_TMHASH_SIZE) return CMT_FAULT;
+    memcpy(cfg.genesis_app_hash, ah, alen);
+    cfg.genesis_app_hash_len = alen;
+    cfg.now = r->prm.now(r->prm.now_ctx);
+    cfg.max_clock_drift = CMT_LIGHT_CLIENT_DEFAULT_MAX_CLOCK_DRIFT;
+    /* the walk costs about one request per epoch; the detector and its
+     * examine walks spend from the same budget (plan 4.4 item 4) */
+    rec_hi = newest > 0 ? newest : (int64_t)r->prm.epoch_length * 16;
+    cfg.max_requests = 8u * ((uint64_t)rec_hi / r->prm.epoch_length + 16u) +
+                       2048u;
+    cfg.max_reask = r->prm.max_reask;
+    cfg.max_examine_attempts = r->prm.max_examine_attempts;
+    cfg.min_match = 1;
+
+    memset(&host, 0, sizeof(host));
+    host.ctx = &r->r1c;
+    host.peer_count = r->fetch->n_peers;
+    host.peer_range = r1_range;
+    host.fetch = r1_fetch;
+    host.reject_peer = r1_reject;
+    host.pair_put = r1_put;
+    host.pair_floor = r1_floor;
+    r->r1 = nss_root_r1_new(&cfg, &host, r->prm.recent_window,
+                            r->prm.recent_margin);
+    if (!r->r1) return CMT_FAULT;
+    nss_root_r1_source(r->r1, &r->src);
+
+    QGP_LOG_INFO(LOG_TAG, "the automatic root: anchoring at the genesis and "
+                 "walking to height %lld over %zu peers",
+                 (long long)newest, r->fetch->n_peers);
+    rc = nss_root_r1_walk(r->r1, newest, &res);
+    if (rc == CMT_OK) return CMT_OK;
+    if (rc == CMT_FAULT) return CMT_FAULT;
+    QGP_LOG_WARN(LOG_TAG, "the root walk ended without a root (code %d, "
+                 "reason %d, height %lld, %llu requests)", res.code,
+                 res.reason, (long long)res.height,
+                 (unsigned long long)res.requests);
+    if (res.code == NSS_R1_ATTACK || res.code == NSS_R1_UNRESOLVED)
+        set_terminal(r, &res, false);
+    return CMT_REJECT;
+}
+
+static bool file_exists(const char *p)
+{
+    struct stat st;
+    return stat(p, &st) == 0;
+}
+
+static void *jr_main(void *arg);
+
+/* phase A. true = READY */
+static bool phase_a(nss_jrun_t *r)
+{
+    unsigned polls;
+    int rc;
+    nodus_ss_provider_config_t pc;
+    size_t clen = 0;
+    const uint8_t *cid = nss_gdoc_chain_id(r->gd, &clen);
+
+    r->fetch = calloc(1, sizeof(*r->fetch));
+    if (!r->fetch) return false;
+    for (polls = 0;; polls++) {
+        nss_bf_fetch_init(r->fetch, r->client, r->prm.block_protocol);
+        if (r->prm.fetch_timeout_ns > 0)
+            r->fetch->timeout_ns = r->prm.fetch_timeout_ns;
+        if (r->prm.fetch_busy_wait_ns > 0)
+            r->fetch->busy_wait_ns = r->prm.fetch_busy_wait_ns;
+        if (r->fetch->n_peers >= 1) break;
+        if (polls >= r->prm.peer_wait_polls || stopped(r)) {
+            QGP_LOG_WARN(LOG_TAG, "%s", "no peer answered on the range "
+                         "channel in time: the attempt falls back");
+            return false;
+        }
+        sleep_ms(100);
+    }
+
+    if (r->manual) {
+        rc = build_lc(r, true);
+        r->root_kind = NODUS_SS_ROOT_MANUAL;
+    } else if (file_exists(r->light_path) &&
+               (rc = build_lc(r, false)) == CMT_OK) {
+        r->root_kind = NODUS_SS_ROOT_STORED;
+    } else {
+        if (r->state == NSS_JR_TERMINAL) return false;
+        if (r->lc) { nss_root_lc_free(r->lc); r->lc = NULL; }
+        rc = build_r1(r);
+        r->root_kind = NODUS_SS_ROOT_R1;
+    }
+    if (rc != CMT_OK) return false;
+
+    memset(&pc, 0, sizeof(pc));
+    pc.chain_id = cid;
+    pc.chain_id_len = clen;
+    pc.initial_height = nss_gdoc_initial_height(r->gd);
+    pc.block_protocol = r->prm.block_protocol;
+    pc.min_witnesses = 1;
+    pc.root = r->src;
+    pc.consensus_params = jr_params;
+    pc.params_ctx = r;
+    if (nodus_ss_provider_new(&pc, &r->prov) != CMT_OK) return false;
+    return true;
+}
+
+/* ══ phase B: one provider request ════════════════════════════════════ */
+
+/* R1: prepare(S) before the provider asks; the manual and stored roots need
+ * none. CMT_OK = go on. */
+static int prepare(nss_jrun_t *r, uint64_t S)
+{
+    nss_r1_result_t res;
+    int rc;
+
+    if (!r->r1) return CMT_OK;
+    rc = nss_root_r1_prepare(r->r1, (int64_t)S, &res);
+    if (rc == CMT_OK) return CMT_OK;
+    if (rc == CMT_REJECT &&
+        (res.code == NSS_R1_ATTACK || res.code == NSS_R1_UNRESOLVED))
+        set_terminal(r, &res, false);
+    else if (rc == CMT_REJECT)
+        QGP_LOG_WARN(LOG_TAG, "snapshot %llu: no usable root (code %d, "
+                     "reason %d)", (unsigned long long)S, res.code,
+                     res.reason);
+    return rc;
+}
+
+/* after a provider error: a terminal outcome of the root */
+static void after_error(nss_jrun_t *r, const nodus_ss_error_t *err)
+{
+    nss_r1_result_t t;
+
+    if (r->r1 && nss_root_r1_terminal(r->r1, &t) != NSS_R1_OK) {
+        set_terminal(r, &t, false);
+        return;
+    }
+    if (r->lc && err->code == NODUS_SS_ERR_ROOT &&
+        (err->root_code == CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK ||
+         err->root_code == CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED)) {
+        memset(&t, 0, sizeof(t));
+        t.code = NSS_R1_ATTACK;
+        set_terminal(r, &t, true);
+    }
+}
+
+static void serve_one(nss_jrun_t *r, int kind, uint64_t S)
+{
+    nodus_ss_error_t err;
+    slot_t out;
+    int rc;
+
+    memset(&out, 0, sizeof(out));
+    memset(&err, 0, sizeof(err));
+    rc = prepare(r, S);
+    if (rc != CMT_OK) goto done_reject;
+    if (kind == K_APP) {
+        out.hash_len = 0;
+        rc = nodus_ss_provider_app_hash(r->prov, (int64_t)S, out.hash,
+                                        &out.hash_len, &err);
+    } else if (kind == K_STATE) {
+        state_h_t *h = calloc(1, sizeof(*h));
+        if (!h) goto done_reject;
+        h->tag = H_STATE;
+        h->storage = calloc(1, sizeof(*h->storage));
+        if (!h->storage || cmt_state_init(&h->st, h->storage) != CMT_OK) {
+            free(h->storage);
+            free(h);
+            goto done_reject;
+        }
+        rc = nodus_ss_provider_state(r->prov, (int64_t)S, &h->st, NULL, &err);
+        if (rc == CMT_OK) {
+            out.handle = h;
+            out.version = h->st.version.consensus.app;
+        } else {
+            free(h->storage);
+            free(h);
+        }
+    } else {
+        commit_h_t *h = calloc(1, sizeof(*h));
+        if (!h) goto done_reject;
+        h->tag = H_COMMIT;
+        h->lb = cmt_light_block_buf_new();
+        if (!h->lb) { free(h); goto done_reject; }
+        rc = nodus_ss_provider_commit(r->prov, (int64_t)S, h->lb, &err);
+        if (rc == CMT_OK) out.handle = h;
+        else { cmt_light_block_buf_free(h->lb); free(h); }
+    }
+    if (rc != CMT_OK) {
+        QGP_LOG_WARN(LOG_TAG, "the provider refused %s(%llu): code %d at "
+                     "height %lld (root code %d)",
+                     kind == K_APP ? "AppHash" : kind == K_STATE ? "State"
+                                                                  : "Commit",
+                     (unsigned long long)S, err.code, (long long)err.height,
+                     err.root_code);
+        after_error(r, &err);
+        goto done_reject;
+    }
+    pthread_mutex_lock(&r->mu);
+    r->slot[kind].hash_len = out.hash_len;
+    memcpy(r->slot[kind].hash, out.hash, CMT_TMHASH_SIZE);
+    r->slot[kind].handle = out.handle;
+    r->slot[kind].version = out.version;
+    r->slot[kind].st = SL_OK;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+    return;
+done_reject:
+    pthread_mutex_lock(&r->mu);
+    r->slot[kind].st = SL_REJECT;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+}
+
+/* ══ phase C: the finish ══════════════════════════════════════════════ */
+
+/* the backfill walk's host rows share ONE ctx (a bfctx_t): thin shims split
+ * it into the fetch object and the store */
+static int bf_fetch(void *c, size_t p, int64_t f, int64_t t, size_t mx,
+                    cmt_light_block_buf_t **o, size_t oc, size_t *on, bool *mo)
+{
+    return nss_bf_fetch_window(((bfctx_t *)c)->f, p, f, t, mx, o, oc, on, mo);
+}
+static int bf_range(void *c, size_t p, int64_t *lo, int64_t *hi)
+{
+    return nss_bf_fetch_range(((bfctx_t *)c)->f, p, lo, hi);
+}
+static void bf_reject(void *c, size_t p, int rs, int64_t h)
+{
+    nss_bf_fetch_reject(((bfctx_t *)c)->f, p, rs, h);
+}
+static int bf_emit(void *c, const nodus_ss_bf_row_t *row)
+{
+    return nodus_ss_bf_store_emit(((bfctx_t *)c)->store, row);
+}
+static int bf_rooted(void *c, int64_t h, uint8_t out[CMT_TMHASH_SIZE],
+                     bool *found)
+{
+    return nodus_ss_bf_store_rooted_id(((bfctx_t *)c)->store, h, out, found);
+}
+
+static void close_witness(nodus_witness_t *R)
+{
+    if (!R) return;
+    R->v2_runtime_table = NULL;
+    R->v2_runtime_table_n = 0;
+    if (R->db) sqlite3_close(R->db);
+    free(R);
+}
+
+/* the retained R1 pairs and the scan marks, into the restore database */
+static int write_pairs(nss_jrun_t *r, nodus_witness_t *R)
+{
+    nss_r1store_ctx_t cx;
+    cmt_light_block_buf_t *b;
+    size_t i, n;
+    int rc = -1;
+    uint8_t one = 1;
+
+    if (!r->mem) return 0;                       /* a manual root: none     */
+    b = cmt_light_block_buf_new();
+    if (!b) return -1;
+    if (nss_r1store_ensure(R->db) != 0 ||
+        sqlite3_exec(R->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+        goto out;
+    cx.db = R->db;
+    cx.block_protocol = r->prm.block_protocol;
+    n = nss_r1_mem_count(r->mem);
+    for (i = 0; i < n; i++) {
+        bool found = false;
+        int64_t h = nss_r1_mem_height_at(r->mem, i);
+
+        if (nss_r1_mem_floor(r->mem, h, b, &found) != CMT_OK || !found ||
+            nss_r1store_put_row(&cx, &b->lb) != CMT_OK)
+            goto rollback;
+    }
+    /* the walk verified every change pair from the genesis to its newest
+     * height: the one-time fill is complete, and the retention tick scans
+     * on from there */
+    if (nss_r1store_scan_put(R->db, nss_root_r1_trusted_height(r->r1)) != 0 ||
+        nss_r1store_put(R->db, NSS_R1_ROW_FILL, &one, 1) != 0 ||
+        sqlite3_exec(R->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+        goto rollback;
+    rc = 0;
+    goto out;
+rollback:
+    sqlite3_exec(R->db, "ROLLBACK", NULL, NULL, NULL);
+out:
+    cmt_light_block_buf_free(b);
+    return rc;
+}
+
+static int jr_finish(nss_jrun_t *r)
+{
+    nodus_witness_t *R = r->fin_res.R;
+    uint64_t S = r->fin_res.S;
+    nodus_ss_bf_store_t *store = NULL;
+    nss_bf_fetch_t *f2 = NULL;
+    cmt_light_block_buf_t *nb = NULL;
+    nodus_ss_bf_host_t host;
+    nodus_ss_bf_config_t cfg;
+    nodus_ss_bf_result_t bres;
+    bfctx_t bc;
+    nodus_ss_unit_in_t in;
+    state_h_t *sh = r->fin_state;
+    commit_h_t *ch = r->fin_commit;
+    size_t clen = 0;
+    const uint8_t *cid = nss_gdoc_chain_id(r->gd, &clen);
+    int64_t low;
+    uint64_t span;
+    bool back = false;
+    int code = 0, rc, ret = -1;
+
+    if (!R) return -1;
+    if (!sh || !ch || prepare(r, S) != CMT_OK) goto out;
+    nb = cmt_light_block_buf_new();
+    store = calloc(1, sizeof(*store));
+    f2 = calloc(1, sizeof(*f2));
+    if (!nb || !store || !f2) goto out;
+    /* the light-verified header S+1 anchors the backfill walk */
+    if (r->src.light_block(r->src.ctx, (int64_t)S + 1, nb, &back, &code)
+        != CMT_OK) {
+        QGP_LOG_WARN(LOG_TAG, "%s", "header S+1 is no longer available "
+                     "from the root");
+        goto out;
+    }
+    low = nodus_ss_bf_low_height(nss_gdoc_initial_height(r->gd), (int64_t)S,
+                                 r->prm.evidence_window_n);
+    if (low < 1) goto out;
+    span = (uint64_t)((int64_t)S - low + 1);
+
+    nss_bf_fetch_init(f2, r->client, r->prm.block_protocol);
+    if (r->prm.fetch_timeout_ns > 0) f2->timeout_ns = r->prm.fetch_timeout_ns;
+    if (r->prm.fetch_busy_wait_ns > 0)
+        f2->busy_wait_ns = r->prm.fetch_busy_wait_ns;
+    if (nodus_ss_bf_store_open(store, R, r->fin_res.app_hash) != 0) goto out;
+    bc.f = f2;
+    bc.store = store;
+    memset(&host, 0, sizeof(host));
+    host.ctx = &bc;                          /* the shims split it again    */
+    host.peer_count = f2->n_peers;
+    host.peer_range = bf_range;
+    host.fetch = bf_fetch;
+    host.reject_peer = bf_reject;
+    host.emit_row = bf_emit;
+    host.rooted_block_id = bf_rooted;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.chain_id = cid;
+    cfg.chain_id_len = clen;
+    cfg.block_protocol = r->prm.block_protocol;
+    /* G3 bounds of this download: twice the range in blocks, and the
+     * requests of that many windows with generous slack for BUSY answers */
+    cfg.limits.window = NSS_BF_M;
+    cfg.limits.total_max_blocks = 2u * span + 64u;
+    cfg.limits.per_peer_max_blocks = cfg.limits.total_max_blocks;
+    cfg.limits.total_max_requests = 4u * (span / NSS_BF_M + 16u) + 1024u;
+    cfg.limits.per_peer_max_requests = cfg.limits.total_max_requests;
+    memset(&bres, 0, sizeof(bres));
+    QGP_LOG_INFO(LOG_TAG, "backfill of %llu heights [%lld, %llu] below the "
+                 "snapshot over %zu peers", (unsigned long long)span,
+                 (long long)low, (unsigned long long)S, f2->n_peers);
+    rc = nodus_ss_bf_run(&cfg, &host, nb->lb.signed_header->header, low, &bres);
+    if (rc != CMT_OK || bres.code != NODUS_SS_BF_OK) {
+        QGP_LOG_WARN(LOG_TAG, "the backfill ended at height %lld (rc %d, "
+                     "code %d, %llu requests)", (long long)bres.next_height,
+                     rc, bres.code, (unsigned long long)bres.requests);
+        (void)nodus_ss_bf_store_close(store, false);
+        goto out;
+    }
+    if (nodus_ss_bf_store_close(store, true) != 0) goto out;
+
+    if (write_pairs(r, R) != 0) {
+        QGP_LOG_WARN(LOG_TAG, "%s", "the retained change pairs could not be "
+                     "written onto the restore database");
+        goto out;
+    }
+
+    /* the durable unit (DV-5): one transaction */
+    memset(&in, 0, sizeof(in));
+    in.S = S;
+    memcpy(in.snapshot_hash, r->fin_res.snapshot_hash, 64);
+    memcpy(in.app_hash, r->fin_res.app_hash, 64);
+    in.state = &sh->st;
+    in.seen_commit = ch->lb->lb.signed_header->commit;
+    in.header_s = ch->lb->lb.signed_header->header;
+    in.block_id_s = &ch->lb->lb.signed_header->commit->block_id;
+    in.live_db_path = r->genesis_path;
+    if (nodus_ss_unit_write(R, &in) != 0) {
+        QGP_LOG_WARN(LOG_TAG, "%s", "the durable unit was not written");
+        goto out;
+    }
+    ret = 0;
+out:
+    /* the worker owns R from the hand-off on: it is closed here (the file
+     * stays for the rename, or for discard) */
+    close_witness(R);
+    r->fin_res.R = NULL;
+    cmt_light_block_buf_free(nb);
+    free(store);
+    free(f2);
+    return ret;
+}
+
+/* ══ the worker ═══════════════════════════════════════════════════════ */
+
+enum { FIN_NONE = 0, FIN_REQ, FIN_RUN, FIN_DONE };
+
+static void *jr_main(void *arg)
+{
+    nss_jrun_t *r = arg;
+
+    if (!phase_a(r)) {
+        pthread_mutex_lock(&r->mu);
+        if (r->state == NSS_JR_WALKING) r->state = NSS_JR_FAILED;
+        pthread_cond_broadcast(&r->cv);
+        pthread_mutex_unlock(&r->mu);
+        return NULL;
+    }
+    set_state(r, NSS_JR_READY);
+    for (;;) {
+        int kind = -1, k;
+        uint64_t S = 0;
+        bool fin = false;
+
+        pthread_mutex_lock(&r->mu);
+        for (;;) {
+            if (r->stop) { pthread_mutex_unlock(&r->mu); return NULL; }
+            for (k = 0; k < K_N && kind < 0; k++) {
+                if (r->slot[k].st == SL_QUEUED) {
+                    kind = k;
+                    S = r->slot[k].S;
+                    r->slot[k].st = SL_RUNNING;
+                }
+            }
+            if (kind < 0 && r->fin_phase == FIN_REQ) {
+                fin = true;
+                r->fin_phase = FIN_RUN;
+            }
+            if (kind >= 0 || fin) break;
+            pthread_cond_wait(&r->cv, &r->mu);
+        }
+        pthread_mutex_unlock(&r->mu);
+        if (kind >= 0) {
+            serve_one(r, kind, S);
+        } else {
+            int rc = jr_finish(r);
+            pthread_mutex_lock(&r->mu);
+            r->fin_result = rc == 0 ? 1 : 0;
+            r->fin_phase = FIN_DONE;
+            pthread_cond_broadcast(&r->cv);
+            pthread_mutex_unlock(&r->mu);
+        }
+    }
+}
+
+/* ══ the loop's side ══════════════════════════════════════════════════ */
+
+nss_jrun_t *nss_jrun_start(nodus_witness_t *w, const nodus_v2_join_derived_t *d)
+{
+    nss_jrun_t *r;
+
+    if (!w || !d || !d->valid) return NULL;
+    r = calloc(1, sizeof(*r));
+    if (!r) return NULL;
+    r->w = w;
+    params_get(&r->prm);
+    snprintf(r->data_dir, sizeof(r->data_dir), "%s", w->data_path);
+    snprintf(r->restore_dir, sizeof(r->restore_dir), "%s/.v2join.restore",
+             w->data_path);
+    snprintf(r->light_path, sizeof(r->light_path), "%s/state_sync_light.db",
+             w->data_path);
+    snprintf(r->genesis_path, sizeof(r->genesis_path), "%s", d->genesis_path);
+    memcpy(r->chain32, d->chain32, 32);
+    if (w->config.state_sync_trust_height > 0) {
+        r->manual = true;
+        r->trust_h = (int64_t)w->config.state_sync_trust_height;
+        memcpy(r->trust_hash, w->config.state_sync_trust_hash, 64);
+    }
+    r->back_cap = w->config.state_sync_backwards_cap > 0
+                      ? w->config.state_sync_backwards_cap
+                      : r->prm.backwards_cap;
+    r->gd = nss_gdoc_load(r->genesis_path);
+    r->client = nss_bf_client_new();
+    if (!r->gd || !r->client) goto fail;
+    pthread_mutex_init(&r->mu, NULL);
+    pthread_cond_init(&r->cv, NULL);
+    w->ss_bf_client = (struct nss_bf_client *)r->client;
+    nss_jrun_pump(r);                   /* the peer snapshot, before the worker */
+    if (pthread_create(&r->th, NULL, jr_main, r) != 0) {
+        w->ss_bf_client = NULL;
+        pthread_cond_destroy(&r->cv);
+        pthread_mutex_destroy(&r->mu);
+        goto fail;
+    }
+    r->th_on = true;
+    return r;
+fail:
+    nss_gdoc_free(r->gd);
+    nss_bf_client_free(r->client);
+    free(r);
+    return NULL;
+}
+
+void nss_jrun_free(nss_jrun_t *r)
+{
+    int k;
+
+    if (!r) return;
+    pthread_mutex_lock(&r->mu);
+    r->stop = true;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+    nss_bf_client_stop(r->client);       /* wakes a fetch waiting for an answer */
+    if (r->th_on) pthread_join(r->th, NULL);
+    nodus_ss_provider_free(r->prov);
+    nss_root_r1_free(r->r1);
+    nss_root_lc_free(r->lc);
+    if (r->lstore_db) cmt_light_store_db_close(r->lstore_db);
+    nss_r1_mem_free(r->mem);
+    free(r->fetch);
+    free(r->holders);
+    free(r->lcpeers);
+    free(r->mpc);
+    for (k = 0; k < K_N; k++)
+        if (r->slot[k].handle) nss_jrun_row_release(r->slot[k].handle);
+    if (r->fin_res.R) close_witness(r->fin_res.R);
+    nss_gdoc_free(r->gd);
+    if (r->w) r->w->ss_bf_client = NULL;
+    nss_bf_client_free(r->client);
+    pthread_cond_destroy(&r->cv);
+    pthread_mutex_destroy(&r->mu);
+    free(r);
+}
+
+void *nss_jrun_user(nss_jrun_t *r) { return r ? r->user : NULL; }
+void nss_jrun_set_user(nss_jrun_t *r, void *u) { if (r) r->user = u; }
+
+int nss_jrun_state(nss_jrun_t *r)
+{
+    int s;
+    if (!r) return NSS_JR_FAILED;
+    pthread_mutex_lock(&r->mu);
+    s = r->state;
+    pthread_mutex_unlock(&r->mu);
+    return s;
+}
+
+void nss_jrun_terminal(nss_jrun_t *r, nss_r1_result_t *res, bool *manual)
+{
+    if (!r) return;
+    pthread_mutex_lock(&r->mu);
+    if (res) *res = r->term;
+    if (manual) *manual = r->term_manual;
+    pthread_mutex_unlock(&r->mu);
+}
+
+int nss_jrun_root_kind(nss_jrun_t *r)
+{
+    int k;
+    if (!r) return 0;
+    pthread_mutex_lock(&r->mu);
+    k = r->root_kind;
+    pthread_mutex_unlock(&r->mu);
+    return k;
+}
+
+void nss_jrun_pump(nss_jrun_t *r)
+{
+    nss_bf_io_t io;
+    if (!r) return;
+    nodus_witness_ss_bfclient_io(r->w, &io);
+    nss_bf_client_pump(r->client, &io);
+}
+
+/* ══ the provider rows ════════════════════════════════════════════════ */
+
+static int row_poll(nss_jrun_t *r, int kind, uint64_t S, slot_t *copy)
+{
+    slot_t *s;
+    int ret = CMT_SS_ROW_PENDING;
+
+    if (!r) return CMT_REJECT;
+    pthread_mutex_lock(&r->mu);
+    s = &r->slot[kind];
+    if (r->state == NSS_JR_FAILED || r->state == NSS_JR_TERMINAL) {
+        ret = CMT_REJECT;
+        goto out;
+    }
+    if (r->state == NSS_JR_WALKING) goto out;           /* PENDING */
+    if (s->st != SL_IDLE && s->S != S) {
+        if (s->st == SL_RUNNING) goto out;              /* the old one runs */
+        if (s->st == SL_OK && s->handle) {
+            void *h = s->handle;
+            s->handle = NULL;
+            pthread_mutex_unlock(&r->mu);
+            nss_jrun_row_release(h);
+            pthread_mutex_lock(&r->mu);
+        }
+        s->st = SL_IDLE;
+    }
+    switch (s->st) {
+    case SL_IDLE:
+        s->S = S;
+        s->st = SL_QUEUED;
+        pthread_cond_broadcast(&r->cv);
+        break;
+    case SL_OK:
+        *copy = *s;
+        s->handle = NULL;
+        s->st = SL_IDLE;
+        ret = CMT_OK;
+        break;
+    case SL_REJECT:
+        s->st = SL_IDLE;
+        ret = CMT_REJECT;
+        break;
+    default:
+        break;                                          /* QUEUED / RUNNING */
+    }
+out:
+    pthread_mutex_unlock(&r->mu);
+    return ret;
+}
+
+int nss_jrun_row_app_hash(nss_jrun_t *r, uint64_t S, uint8_t out[64], size_t *len)
+{
+    slot_t c;
+    int rc = row_poll(r, K_APP, S, &c);
+    if (rc == CMT_OK) { memcpy(out, c.hash, CMT_TMHASH_SIZE); *len = c.hash_len; }
+    return rc;
+}
+
+int nss_jrun_row_state(nss_jrun_t *r, uint64_t S, void **handle,
+                       uint64_t *app_version)
+{
+    slot_t c;
+    int rc = row_poll(r, K_STATE, S, &c);
+    if (rc == CMT_OK) { *handle = c.handle; *app_version = c.version; }
+    return rc;
+}
+
+int nss_jrun_row_commit(nss_jrun_t *r, uint64_t S, void **handle)
+{
+    slot_t c;
+    int rc = row_poll(r, K_COMMIT, S, &c);
+    if (rc == CMT_OK) *handle = c.handle;
+    return rc;
+}
+
+void nss_jrun_row_release(void *handle)
+{
+    int tag;
+    if (!handle) return;
+    memcpy(&tag, handle, sizeof(tag));
+    if (tag == H_STATE) {
+        state_h_t *h = handle;
+        free(h->storage);
+        free(h);
+    } else if (tag == H_COMMIT) {
+        commit_h_t *h = handle;
+        cmt_light_block_buf_free(h->lb);
+        free(h);
+    }
+}
+
+/* ══ the restore database ═════════════════════════════════════════════ */
+
+int nss_jrun_open_restore(nss_jrun_t *r, uint64_t S, nodus_witness_t **out)
+{
+    nodus_witness_t *R;
+    char hex[33];
+    int i;
+
+    (void)S;
+    if (!r || !out) return -1;
+    R = calloc(1, sizeof(*R));
+    if (!R) return -1;
+    R->cached_committee_epoch_start = UINT64_MAX;
+    R->host = r->w->host;                  /* identity only; no signing here */
+    nodus_witness_v2_scratch_clear(r->restore_dir);
+    if (mkdir(r->restore_dir, 0700) != 0 && errno != EEXIST) goto fail;
+    snprintf(R->data_path, sizeof(R->data_path), "%s", r->restore_dir);
+    for (i = 0; i < 16; i++) snprintf(hex + i * 2, 3, "%02x", r->chain32[i]);
+    snprintf(r->restore_path, sizeof(r->restore_path), "%s/witness_%s.db",
+             r->restore_dir, hex);
+    /* the schema-only, genesis-less database the restore decoder fills: the
+     * same creation and migrations the derivation of the genesis ran */
+    if (nodus_witness_create_chain_db(R, r->chain32) != 0) goto fail;
+    R->v2_successor = 1;
+    if (nodus_witness_db_migrate_v2s20(R) != 0 ||
+        nodus_chain_config_db_migrate(R) != 0 ||
+        nodus_witness_db_migrate_v2s22(R) != 0)
+        goto fail;
+    r->restore_open = true;
+    *out = R;
+    return 0;
+fail:
+    close_witness(R);
+    nodus_witness_v2_scratch_clear(r->restore_dir);
+    return -1;
+}
+
+void nss_jrun_close_restore(nss_jrun_t *r, nodus_witness_t *R)
+{
+    close_witness(R);
+    if (r) {
+        nodus_witness_v2_scratch_clear(r->restore_dir);
+        r->restore_open = false;
+    }
+}
+
+void nss_jrun_discard(nss_jrun_t *r)
+{
+    if (r) nodus_witness_v2_scratch_clear(r->restore_dir);
+}
+
+/* ══ the finish ═══════════════════════════════════════════════════════ */
+
+int nss_jrun_finish_start(nss_jrun_t *r, const nodus_ss_app_result_t *res,
+                          void *state_handle, void *commit_handle)
+{
+    if (!r || !res || !state_handle || !commit_handle) return -1;
+    pthread_mutex_lock(&r->mu);
+    if (r->fin_phase != FIN_NONE || r->state != NSS_JR_READY) {
+        pthread_mutex_unlock(&r->mu);
+        return -1;
+    }
+    r->fin_res = *res;
+    r->fin_state = state_handle;
+    r->fin_commit = commit_handle;
+    r->fin_phase = FIN_REQ;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+    return 0;
+}
+
+int nss_jrun_finish_state(nss_jrun_t *r, const char **restore_path)
+{
+    int ret = -1;
+
+    if (!r) return 0;
+    pthread_mutex_lock(&r->mu);
+    if (r->fin_phase == FIN_DONE) {
+        ret = r->fin_result;
+        if (ret == 1 && restore_path) *restore_path = r->restore_path;
+    }
+    pthread_mutex_unlock(&r->mu);
+    return ret;
+}

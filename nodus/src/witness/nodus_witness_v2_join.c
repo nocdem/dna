@@ -437,6 +437,13 @@ int nodus_witness_v2_join_derive(nodus_witness_t *w,
         w->v2_join.ss_derived != NULL) return -1;
     d = calloc(1, sizeof(*d));
     if (!d) return -1;
+    {
+        /* a restore database left by an earlier attempt that did not end
+         * cleanly (SS-5: deleted at the next start) */
+        char rdir[640];
+        snprintf(rdir, sizeof(rdir), "%s/.v2join.restore", w->data_path);
+        join_scratch_clear(rdir);
+    }
     if (join_derive(w, d) != JOIN_ADOPTED) { free(d); return -1; }
     w->v2_join.ss_derived = d;
     *out = d;
@@ -469,6 +476,18 @@ static void join_halt_local_fault(nodus_witness_t *w) {
     QGP_LOG_ERROR(LOG_TAG, "%s", "the adopted chain is on disk but this "
                   "process could not open or serve it — joining stopped, "
                   "this witness is halted; restart the node");
+}
+
+/* State sync: the join ends WITHOUT an adoption and without a local fault
+ * (an attack lock, an unresolved conflict): nothing more is pulled and the
+ * bundle is dropped. The witness keeps running (it serves what a node with
+ * no chain serves); a restart decides what happens next. */
+void nodus_witness_v2_join_halt(nodus_witness_t *w) {
+    if (!w) return;
+    w->v2_join.active = 0;
+    w->v2_join.src[0] = '\0';
+    w->v2_join.awaiting = false;
+    join_reset_acc(w);
 }
 
 /* State sync: install the database restored by a verified state sync (the

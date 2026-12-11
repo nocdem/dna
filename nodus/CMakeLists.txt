@@ -345,6 +345,11 @@ set(NODUS_SOURCES
     # State sync SS-R: the root sources of the state provider (R1 adapter,
     # manual root, stored root; plan §4.3 items 5 and 6).
     src/witness/nodus_witness_ss_root.c
+    # State sync: the genesis facts of the verified genesis-only database
+    # (R1 anchor, DV-2 parameters) and the joiner's run (worker thread,
+    # provider rows, finishing hand-off; plan §5.3, §5.4).
+    src/witness/nodus_witness_ss_gdoc.c
+    src/witness/nodus_witness_ss_jrun.c
 
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every
@@ -2824,6 +2829,13 @@ add_test(NAME test_ss_provider COMMAND test_ss_provider)
 add_executable(test_ss_r1 tests/test_ss_r1.c)
 target_link_libraries(test_ss_r1 nodus dsa nodus crypto)
 add_test(NAME test_ss_r1 COMMAND test_ss_r1)
+
+# State sync: the genesis facts of the pin-verified genesis-only database
+# (R1 anchor inputs, DV-2 consensus parameters).
+add_executable(test_ss_gdoc tests/test_ss_gdoc.c)
+target_link_libraries(test_ss_gdoc nodus dsa nodus crypto)
+target_compile_definitions(test_ss_gdoc PRIVATE NODUS_WITNESS_INTERNAL_API)
+add_test(NAME test_ss_gdoc COMMAND test_ss_gdoc)
 
 # State sync SS-R: the root sources (R1 adapter, manual root, stored root).
 add_executable(test_ss_root tests/test_ss_root.c)

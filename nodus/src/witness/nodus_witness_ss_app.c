@@ -131,6 +131,10 @@ void nodus_ss_app_work(const nodus_ss_app_t *a, unsigned *attempts,
     if (bytes) *bytes = a->bytes;
 }
 
+void *nodus_ss_app_host_ud(const nodus_ss_app_t *a) {
+    return a ? a->cfg.host_ud : NULL;
+}
+
 int nodus_ss_app_take_result(nodus_ss_app_t *a, nodus_ss_app_result_t *out) {
     if (!a || !out || !a->restored || !a->R) return 1;
     memset(out, 0, sizeof(*out));

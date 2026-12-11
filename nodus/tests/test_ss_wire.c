@@ -83,6 +83,21 @@ static void t_decide(void) {
     o = in; o.active = true; o.outcome = 1; o.finish_ok = true;
     CHECK(nodus_ss_wire_decide(&o) == NSS_JOIN_RESTORED, "verified restore + "
           "hand-off -> restored");
+    /* the attack lock (plan 4.4 item 3, K25-10): a locked node that would
+     * start an attempt is refused; the lock changes nothing for a node that
+     * would not join by state sync anyway, nor for a running attempt */
+    o = in; o.locked = true;
+    CHECK(nodus_ss_wire_decide(&o) == NSS_JOIN_REFUSE, "locked + would "
+          "start -> refused (no attempt, no adoption)");
+    o = in; o.locked = true; o.setting_join = false;
+    CHECK(nodus_ss_wire_decide(&o) == NSS_JOIN_TODAY, "locked, setting off "
+          "-> today (the lock is state sync's)");
+    o = in; o.locked = true; o.tried = true;
+    CHECK(nodus_ss_wire_decide(&o) == NSS_JOIN_TODAY, "locked, already "
+          "tried -> today");
+    o = in; o.locked = true; o.active = true; o.syncing = true;
+    CHECK(nodus_ss_wire_decide(&o) == NSS_JOIN_WAIT, "locked flag does not "
+          "stop a running attempt (the caller never sets it then)");
 }
 
 /* ── hosts ──────────────────────────────────────────────────────────────── */

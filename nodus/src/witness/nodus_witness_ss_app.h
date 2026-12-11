@@ -126,6 +126,10 @@ typedef struct {
 } nodus_ss_app_result_t;
 int nodus_ss_app_take_result(nodus_ss_app_t *a, nodus_ss_app_result_t *out);
 
+/** The `host_ud` the adapter was configured with (the provider rows of a
+ *  host whose rows share the adapter's context find their witness here). */
+void *nodus_ss_app_host_ud(const nodus_ss_app_t *a);
+
 /** Failed-work counters (tests, the join's report). */
 void nodus_ss_app_work(const nodus_ss_app_t *a, unsigned *attempts,
                        uint64_t *bytes);

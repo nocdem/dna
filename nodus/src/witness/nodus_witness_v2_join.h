@@ -109,6 +109,11 @@ int nodus_witness_v2_join_derive(nodus_witness_t *w,
  *  with no adoption and no fallback). */
 void nodus_witness_v2_join_derived_release(nodus_witness_t *w);
 
+/** The join ends without an adoption and without a fault (an attack lock or
+ *  an unresolved conflict): the joiner is deactivated and the bundle
+ *  dropped; the caller releases the derivation. */
+void nodus_witness_v2_join_halt(nodus_witness_t *w);
+
 /** Install the restored database at `restore_path`; see the .c comment.
  *  0 installed, -1 not installed (fall back), -2 local fault (halted). */
 int nodus_witness_v2_join_install_restored(nodus_witness_t *w,

@@ -20,15 +20,23 @@
  * sync from genesis) and logs why. A node without the setting runs exactly
  * today's code path: `try_begin` answers 0 before touching anything.
  *
- * THE TRANSPORT IS NOT THERE YET (AD-5, plan §2.4: the light-block range
- * channel waits for the SS-0 measurements). The state provider rows
- * (app_hash / state / commit) therefore answer "unavailable" and the restore
- * rows' `open_restore` refuses: the syncer rejects every offered snapshot
- * at its AppHash step and the attempt ends with no restore, so the join
- * falls back cleanly. `finish` (backfill, durable unit, adoption: the pieces
- * of nodus_witness_ss_join.h / nodus_witness_ss_unit.h) is the one place the
- * hand-off will be wired once those rows exist; until then it refuses and
- * closes the restore database.
+ * THE ATTEMPT (plan §5.3, §5.4 items 5 and 7, §4.3, §4.4). `try_begin`
+ * derives and VERIFIES the genesis-only database first
+ * (nodus_witness_v2_join_derive: kept, it is the fallback's database and
+ * the attempt's genesis document) and starts a RUN (nodus_witness_ss_jrun.h):
+ * one worker thread that chooses the root (a manual root of nodus.json, a
+ * stored light block, else R1 from the genesis) and answers the reactor's
+ * provider rows. `poll`, from the join tick, then drives:
+ *   root walk -> the reactor's sync (0x60 / 0x61) -> the restore, verified
+ *   against the light-verified AppHash -> the finish on the worker (backfill,
+ *   retained pairs, durable unit) -> the install of the restored database
+ *   (nodus_witness_v2_join_install_restored).
+ * Any failure that is not a lock or an unresolved conflict ends in TODAY's
+ * adoption of the kept genesis-only database. An R1 ATTACK stops the join
+ * and writes NSS_WIRE_LOCK_FILE into the data directory; a restart refuses
+ * to join (NSS_JOIN_REFUSE) until the file is wiped or a manual root is
+ * given. An UNRESOLVED conflict stops the join with
+ * NSS_WIRE_UNRESOLVED_FILE and no lock: a restart tries again.
  *
  * Copyright (c) 2026 nocdem - SPDX-License-Identifier: Apache-2.0
  */
@@ -53,8 +61,15 @@ typedef enum {
     NSS_JOIN_WAIT,             /* the attempt is running                      */
     NSS_JOIN_FALLBACK,         /* the attempt ended without a restore: adopt
                                 * now (today's path) and log the reason      */
-    NSS_JOIN_RESTORED          /* verified restore handed off and adopted    */
+    NSS_JOIN_RESTORED,         /* verified restore handed off and adopted    */
+    NSS_JOIN_REFUSE            /* an attack lock is on disk and no manual root
+                                * is given: no attempt, no adoption (plan 4.4
+                                * item 3, K25-10)                            */
 } nss_join_action_t;
+
+/** The records a stopped join leaves in the data directory. */
+#define NSS_WIRE_LOCK_FILE        "state_sync_attack.lock"
+#define NSS_WIRE_UNRESOLVED_FILE  "state_sync_unresolved.record"
 
 typedef struct {
     bool setting_join;         /* nodus_witness_config_t.state_sync_join     */
@@ -67,6 +82,8 @@ typedef struct {
     bool syncing;              /* the reactor's sync has not ended           */
     int  outcome;              /* 0 none, 1 verified restore, 2 failed       */
     bool finish_ok;            /* the hand-off (backfill, unit, adoption) ok */
+    bool locked;               /* NSS_WIRE_LOCK_FILE exists and no manual root
+                                * is configured                              */
 } nss_join_in_t;
 
 nss_join_action_t nodus_ss_wire_decide(const nss_join_in_t *in);
@@ -78,10 +95,13 @@ int nodus_ss_wire_bind(nodus_witness_t *w);
 void nodus_ss_wire_free(nodus_witness_t *w);
 
 /** Join: 1 = an attempt was started (the caller defers its adoption and
- *  calls _poll every tick), 0 = today's path (the caller adopts now). */
+ *  calls _poll every tick), 0 = today's path (the caller adopts now),
+ *  2 = the join is refused (locked): the joiner is halted, nothing adopts. */
 int nodus_ss_wire_try_begin(nodus_witness_t *w);
 /** Join: 1 = still running (the caller returns); 0 = the attempt ended
- *  without a restore (the caller adopts now, today's path). */
+ *  without a restore (the caller adopts now, today's path, on the kept
+ *  derivation); 2 = the join is over (the restored database is installed, or
+ *  the join stopped on an attack / unresolved conflict): the caller returns. */
 int nodus_ss_wire_poll(nodus_witness_t *w);
 
 #ifdef __cplusplus
