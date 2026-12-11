@@ -26,6 +26,7 @@
 #include "witness/nodus_witness_v2_claims.h"
 #include "witness/nodus_witness_db.h"
 #include "witness/nodus_witness_p2p.h"   /* the 0x70 channel (P2P-PORT F5) */
+#include "witness/nodus_witness_ss_wire.h" /* state sync attempt (off by default) */
 #include "witness/nodus_witness_host.h" /* the pin (host config)          */
 #include "nodus/nodus_chain_config.h"
 
@@ -390,10 +391,26 @@ static void join_halt_local_fault(nodus_witness_t *w) {
                   "this witness is halted; restart the node");
 }
 
+/* Adopt the complete bundle and react to the result: today's step, shared by
+ * the direct path and by the fallback of a state sync attempt. */
+static void join_adopt_and_react(nodus_witness_t *w) {
+    int adopt = join_adopt(w);
+    if (adopt == JOIN_LOCAL_FAULT) {
+        join_halt_local_fault(w);
+    } else if (adopt != JOIN_ADOPTED) {
+        /* Rejected: the whole bundle came from the source, so the source
+         * is excluded (join_fail_source drops the buffer) and the tick
+         * re-pulls from offset 0 from the next peer. */
+        join_fail_source(w, "its bundle failed at adopt");
+    }
+}
+
 void nodus_witness_v2_join_handle_gbundle_r(nodus_witness_t *w,
                                             const char *peer_id,
                                             const nodus_t3_w_v2_gbundle_r_t *r) {
     if (!w || !peer_id || !r || !w->v2_join.active) return;
+    /* a state sync attempt is running: the bundle is complete and waits */
+    if (w->v2_join.ss_active) return;
 
     /* Red-team H2: a chunk is taken ONLY as the answer to this joiner's
      * one outstanding request — from the peer it asked, for the offset
@@ -466,15 +483,12 @@ void nodus_witness_v2_join_handle_gbundle_r(nodus_witness_t *w,
     QGP_LOG_INFO(LOG_TAG, "genesis bundle fully received (%zu bytes) from "
                  "%s — re-deriving against the local pin",
                  w->v2_join.acc_len, w->v2_join.src);
-    int adopt = join_adopt(w);
-    if (adopt == JOIN_LOCAL_FAULT) {
-        join_halt_local_fault(w);
-    } else if (adopt != JOIN_ADOPTED) {
-        /* Rejected: the whole bundle came from the source, so the source
-         * is excluded (join_fail_source drops the buffer) and the tick
-         * re-pulls from offset 0 from the next peer. */
-        join_fail_source(w, "its bundle failed at adopt");
-    }
+    /* State sync (only with the node setting state_sync_join; otherwise
+     * try_begin answers 0 and the next line is today's code path): an
+     * attempt runs BEFORE the genesis-only database is adopted, driven by
+     * nodus_witness_v2_join_tick; the bundle stays held meanwhile. */
+    if (nodus_ss_wire_try_begin(w)) return;
+    join_adopt_and_react(w);
 }
 
 /* Say — at most once a minute — WHY a joiner is not asking anyone.
@@ -496,6 +510,15 @@ static void join_diag(nodus_witness_t *w, uint64_t now, const char *why) {
 
 void nodus_witness_v2_join_tick(nodus_witness_t *w) {
     if (!w || !w->v2_join.active) return;
+
+    /* A state sync attempt (state_sync_join) runs between the complete
+     * bundle and its adoption: drive it; when it ends without a restore
+     * the bundle is adopted exactly as without state sync. */
+    if (w->v2_join.ss_active) {
+        if (nodus_ss_wire_poll(w)) return;
+        join_adopt_and_react(w);
+        return;
+    }
 
     uint64_t now = join_mono_ms();
     int n_peers = nodus_witness_p2p_peer_count(w->p2p);

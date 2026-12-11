@@ -85,6 +85,29 @@ int main(void) {
         if (rc != 1) fprintf(stderr, "accepted: %s (rc %d)\n", bad[i], rc);
         CHECK(rc == 1, "a malformed value makes the load fail");
     }
+    /* the reactor settings: default OFF, booleans only */
+    CHECK(load(path, "{}", &cfg) == -1 && !cfg.witness.state_sync_serve &&
+          !cfg.witness.state_sync_join, "no keys: state sync serve / join OFF");
+    CHECK(load(path, "{\"state_sync_serve\":true}", &cfg) == -1 &&
+          cfg.witness.state_sync_serve && !cfg.witness.state_sync_join,
+          "serve only");
+    CHECK(load(path, "{\"state_sync_join\":true,\"state_sync_serve\":false}",
+               &cfg) == -1 && !cfg.witness.state_sync_serve &&
+          cfg.witness.state_sync_join, "join only");
+    CHECK(load(path, "{\"state_sync_serve\":true,\"state_sync_join\":true}",
+               &cfg) == -1 && cfg.witness.state_sync_serve &&
+          cfg.witness.state_sync_join, "both");
+    {
+        static const char *const badb[] = {
+            "{\"state_sync_serve\":1}", "{\"state_sync_serve\":\"true\"}",
+            "{\"state_sync_join\":0}", "{\"state_sync_join\":null}",
+        };
+        for (size_t i = 0; i < sizeof(badb) / sizeof(badb[0]); i++) {
+            int rc = load(path, badb[i], &cfg);
+            if (rc != 1) fprintf(stderr, "accepted: %s (rc %d)\n", badb[i], rc);
+            CHECK(rc == 1, "a non-boolean state sync setting refuses the start");
+        }
+    }
     char cmd[300];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     if (system(cmd) != 0) { /* leftover reported by ls */ }

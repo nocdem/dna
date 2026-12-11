@@ -575,6 +575,28 @@ gossip_bad:
         }
     }
 
+    /* State sync SS-2 / SS-4 (plan §5.2, §5.4.5): the statesync reactor on
+     * channels 0x60 / 0x61 (nodus_witness.h nodus_witness_config_t
+     * state_sync_serve / state_sync_join). Both default false = no reactor and
+     * a byte-identical NodeInfo. A non-boolean value refuses the start.
+     * Never a consensus input - nodes may differ. */
+    {
+        static const char *const keys[2] = {"state_sync_serve",
+                                            "state_sync_join"};
+        bool *dst[2] = {&cfg->witness.state_sync_serve,
+                        &cfg->witness.state_sync_join};
+        for (int k = 0; k < 2; k++) {
+            if (!json_object_object_get_ex(root, keys[k], &val)) continue;
+            if (!json_object_is_type(val, json_type_boolean)) {
+                QGP_LOG_ERROR(LOG_TAG_CFG, "%s must be true or false",
+                              keys[k]);
+                json_object_put(root);
+                return -1;
+            }
+            *dst[k] = json_object_get_boolean(val) ? true : false;
+        }
+    }
+
     /* Component split S3 (nodus_server.h witness_external). Default
      * false = the in-process witness; a non-boolean value refuses the
      * start, like addr_history_index. nodus-witness requires it to be

@@ -13,6 +13,7 @@
 #include "witness/nodus_witness_handlers.h"
 #include "witness/nodus_witness_v2_pools.h"  /* S7 startup check      */
 #include "witness/nodus_witness_ss_tables.h" /* state sync node tables */
+#include "witness/nodus_witness_ss_wire.h"   /* state sync reactor binding */
 #include "witness/nodus_witness_v2_schema.h" /* the at-open S19 rung
                                               * (HF-7 P1b; was S18)   */
 #include "witness/nodus_witness_v2_gate.h"      /* O15B activation gate  */
@@ -3190,6 +3191,14 @@ int nodus_witness_init(nodus_witness_t *witness,
         }
     }
 
+    /* State sync (plan §5.2, §5.4.5): bind the statesync reactor ONLY when
+     * the host registered it (state_sync_serve / state_sync_join, both OFF by
+     * default: then this call does nothing). A bind failure is logged and
+     * leaves the node running without state sync. */
+    if (witness->p2p) {
+        (void)nodus_ss_wire_bind(witness);
+    }
+
     /* R3 W4 — the PR 3 Yol B / C6 auto-bootstrap state machine
      * (nodus_witness_bootstrap_start, DISCOVER/HAVE_CHAIN/FETCH_GENESIS)
      * stood here. It is deleted with the closed consensus lane: its
@@ -3218,6 +3227,7 @@ int nodus_witness_init(nodus_witness_t *witness,
              * host's threads and sockets here. */
             nodus_witness_p2p_free(witness->p2p);
             witness->p2p = NULL;
+            nodus_ss_wire_free(witness);
             return -1;
         }
     }
@@ -3439,6 +3449,7 @@ void nodus_witness_close(nodus_witness_t *witness) {
 
     nodus_witness_p2p_free(witness->p2p);
     witness->p2p = NULL;
+    nodus_ss_wire_free(witness);        /* after the host: its rows end here */
 
     /* Z-35 — the dnac_v3_block decode kept between requests (heap only). */
     nodus_witness_v3_block_cache_free(witness);

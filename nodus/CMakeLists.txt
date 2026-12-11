@@ -321,6 +321,9 @@ set(NODUS_SOURCES
     # State sync SS-4: the joiner's driver (syncer + ABCI application +
     # hand-off), sans-I/O (plan §5.4, DV-16, §5.5).
     src/witness/nodus_witness_ss_joiner.c
+    # State sync: the witness-side wiring of the 0x60 / 0x61 reactor and the
+    # pinned joiner's attempt, both behind node settings (default OFF).
+    src/witness/nodus_witness_ss_wire.c
     # State sync SS-3 / SS-4: the backfill walk's emit_row / rooted id written
     # onto the restore database (plan §5.3 item 4, §5.4 item 4).
     src/witness/nodus_witness_ss_join.c
@@ -3413,6 +3416,11 @@ add_test(NAME test_ss_config COMMAND test_ss_config)
 # State sync: the channel-id collision check of the AD-5 row (0x62); header
 # macros only, no environment, no compile flag.
 register_witness_test(test_ss_channels)
+
+# State sync: the reactor registration behind node settings (real loopback
+# p2p hosts: NodeInfo channel list off / serve / join) and the pinned
+# joiner's decision table (plan §5.2, §5.4.5, U-17).
+register_witness_test(test_ss_wire)
 
 # O15J Faz 3 — test_v2_activation and test_v2_seam are GONE with the
 # activation ceremony they covered (the committed activation record and

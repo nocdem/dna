@@ -159,6 +159,16 @@ typedef struct {
      * them yet: until it does they are set only by embedders and tests. */
     unsigned snapshot_interval_epochs;
     unsigned snapshot_keep;
+    /* State sync SS-2 / SS-4 (plan §5.2, §5.4): the statesync reactor on
+     * channels 0x60 / 0x61 (nodus_witness_p2p.h). BOTH default OFF; with both
+     * OFF the host registers no reactor and lists no channel it does not list
+     * today (its NodeInfo is byte-identical). `state_sync_serve`: serve the
+     * snapshots on disk (sensible together with snapshot_interval_epochs);
+     * `state_sync_join`: a pinned joiner tries a state sync before block sync
+     * from genesis (nodus_witness_ss_wire.h). Node-local, never a consensus
+     * input; nodus.json "state_sync_serve" / "state_sync_join" (booleans). */
+    bool state_sync_serve;
+    bool state_sync_join;
 } nodus_witness_config_t;
 
 /* The compiled defaults of the settings above. The refusal budget (16), the
@@ -953,7 +963,18 @@ typedef struct nodus_witness {
         char     excl[NODUS_V2_JOIN_EXCLUDE_MAX][NODUS_V2_JOIN_ID_CAP];
         int      n_excl;
         int      excl_next;
+        /* State sync (nodus_witness_ss_wire.h; only with the node setting
+         * `state_sync_join`): a state sync attempt is running between the
+         * complete bundle and its adoption. `ss_tried` = one attempt per
+         * process (a failure falls back to today's adoption for good). */
+        bool     ss_active;
+        bool     ss_tried;
+        uint64_t ss_start_ms;
     } v2_join;
+    /** State sync: the ABCI application bound to the p2p statesync reactor
+     *  (serving and/or joining); NULL = none (the default). Owned by the
+     *  witness, freed in nodus_witness_close. */
+    struct nodus_ss_app *ss_app;
 
     /* ── FLEET-TM-R3 W3 package C2a — the cometbft server binding ──────
      *
