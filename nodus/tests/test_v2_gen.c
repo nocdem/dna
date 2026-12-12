@@ -3604,7 +3604,7 @@ static int test_v7_decoder(void) {
     }
     const uint16_t rows_bad[] = { NODUS_V2_GEN_MAX_PARAM_ROWS + 1, 0x0100,
                                   0xFFFF };
-    for (size_t i = 0; i < sizeof(rows_bad); i++) {
+    for (size_t i = 0; i < sizeof(rows_bad) / sizeof(rows_bad[0]); i++) {
         memcpy(m, enc, len);
         m[ext + 236] = (uint8_t)(rows_bad[i] >> 8);
         m[ext + 237] = (uint8_t)rows_bad[i];

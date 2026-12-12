@@ -37,10 +37,13 @@
 #include <json-c/json.h>
 
 #include "crypto/utils/qgp_safe_string.h"   /* Phase 03: unsafe-string poison guard */
+#endif
+
+/* Outside the json-c guard: the require_peer_auth refusal in
+ * nodus_node_config_parse logs in every build. */
 #include "crypto/utils/qgp_log.h"
 
 #define LOG_TAG_CFG "NODUS_CFG"
-#endif
 
 static void usage(const char *prog, const char *title) {
     fprintf(stderr, "%s v%s\n", title, NODUS_VERSION_STRING);
