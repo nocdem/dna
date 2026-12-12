@@ -18,6 +18,11 @@
  *     at once with NSS_R1_WHY_NO_DATA: no request is sent, no peer is marked
  *     unusable, nothing latches, and an honest snapshot offered AFTER it is
  *     taken; once a peer advertises the height the same S is attempted;
+ *   · a walk the host abandons (a peer forged its range advertisement above
+ *     the forged S+2, so the early refusal does not apply): it stops between
+ *     two requests with NSS_R1_WHY_CANCELLED, latches nothing, is not
+ *     remembered, and the honest snapshot offered next is taken from the same
+ *     object within a bounded number of requests;
  *   · an old-key forgery: one honest pruned witness -> ATTACK, latched: every
  *     later prepare and every light_block answers the attack code;
  *   · a conflicting witness that cannot be examined -> UNRESOLVED, latched;
@@ -218,6 +223,85 @@ static int t_r1_snapshot_above_advertised(void)
     T(nss_root_r1_prepare(x, NH, &res) == CMT_REJECT, "unservable header");
     T(g.m.p[0].calls + g.m.p[1].calls > calls0,
       "an advertised height is not refused early: the walk asks the peers");
+    ret = 0;
+out:
+    nss_root_r1_free(x);
+    rig_stop(&g);
+    return ret;
+}
+
+/* the loop thread abandons the running snapshot after the Nth request of the
+ * walk (what row_poll does when the syncer asks for another S) */
+static int  g_abandon;
+static int  g_fetch_n, g_abandon_after;
+static bool abandon_flag(void *c) { (void)c; return g_abandon != 0; }
+static int abandon_fetch(void *c, size_t p, int64_t f, int64_t t, size_t mx,
+                         cmt_light_block_buf_t **o, size_t oc, size_t *on,
+                         bool *mo)
+{
+    if (++g_fetch_n == g_abandon_after) g_abandon = 1;
+    return s_fetch(c, p, f, t, mx, o, oc, on, mo);
+}
+
+/* T-HX15 RUN B, the part the early refusal cannot cover: a peer that ALSO
+ * forges its range advertisement above the forged S+2. The walk toward S+2
+ * would scan every epoch; once the syncer asks for another snapshot the walk
+ * is abandoned between two requests, answers FAILED / CANCELLED, latches
+ * nothing, is not remembered, and the honest snapshot offered next is taken
+ * from the same object (its request budget barely touched). */
+static int t_r1_abandoned_walk(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_host_t h;
+    nss_r1_result_t res;
+    nss_root_r1_t *x = NULL;
+    int calls_at_cancel, ret = 1;
+
+    memset(&g, 0, sizeof(g));
+    g.m.n = 2;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_pruned(&g.m.p[1], 26);
+    g.m.p[0].hi = NH + 5000;              /* the forged range advertisement */
+    g.mem = nss_r1_mem_new(CMT_BLOCK_PROTOCOL);
+    if (g.mem == NULL) goto out;
+    memset(&h, 0, sizeof(h));
+    h.ctx         = &g;
+    h.peer_count  = g.m.n;
+    h.peer_range  = s_range;
+    h.fetch       = abandon_fetch;
+    h.cancelled   = abandon_flag;
+    h.reject_peer = s_reject;
+    h.pair_put    = s_put;
+    h.pair_floor  = s_floor;
+    x = nss_root_r1_new(&cfg, &h, 100, 0);
+    if (x == NULL) goto out;
+    g_abandon = 0;
+    g_fetch_n = 0;
+    g_abandon_after = 1000000;            /* never, for the first walk */
+    T(nss_root_r1_walk(x, NH, &res) == CMT_OK, "walk to the newest");
+
+    g_fetch_n = 0;
+    g_abandon_after = 5;
+    T(nss_root_r1_prepare(x, NH + 1000, &res) == CMT_REJECT &&
+      res.code == NSS_R1_FAILED && res.reason == NSS_R1_WHY_CANCELLED,
+      "the abandoned walk answers FAILED / CANCELLED");
+    calls_at_cancel = g_fetch_n;
+    T(calls_at_cancel <= 6, "it stops within a request of the abandon");
+    T(nss_root_r1_terminal(x, &res) == NSS_R1_OK, "it latches nothing");
+
+    g_abandon = 0;                        /* the worker takes the next S */
+    g_abandon_after = 1000000;
+    T(nss_root_r1_prepare(x, 26, &res) == CMT_OK && res.code == NSS_R1_OK,
+      "the honest snapshot offered next is taken");
+    T(g_fetch_n - calls_at_cancel < 40,
+      "and costs a bounded number of requests");
+    /* the abandoned S is not remembered: asked again, it is walked again */
+    g_fetch_n = 0;
+    T(nss_root_r1_prepare(x, NH + 1000, &res) == CMT_REJECT &&
+      g_fetch_n > 6, "the cancelled answer was not cached");
     ret = 0;
 out:
     nss_root_r1_free(x);
@@ -574,6 +658,7 @@ int main(void)
     if (t_r1_basic() != 0) goto out;
     if (t_r1_stale_does_not_latch() != 0) goto out;
     if (t_r1_snapshot_above_advertised() != 0) goto out;
+    if (t_r1_abandoned_walk() != 0) goto out;
     if (t_r1_attack_latches() != 0) goto out;
     if (t_r1_unresolved_latches() != 0) goto out;
     if (t_r1_silent_peer_is_no_witness() != 0) goto out;

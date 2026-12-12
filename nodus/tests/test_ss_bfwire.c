@@ -23,6 +23,9 @@
  *          worker keeps waiting; a late answer after the deadline is dropped
  *          and frees nothing twice; a peer that left, a failed send and a
  *          stop each end the wait with their own status.
+ *  REFRESH nss_bf_fetch_refresh_heights follows a peer by its id string: the
+ *          same id listed again with different bytes after the NUL keeps and
+ *          updates its advertised height; no advertisement reads as none.
  *
  * ── FLAGS vs ENVIRONMENT ───────────────────────────────────────────────
  *  None. In-process, one worker thread, no network, no file.
@@ -42,6 +45,7 @@
 #define _GNU_SOURCE
 
 #include "witness/nodus_witness_ss_bfclient.h"
+#include "witness/nodus_witness_ss_bffetch.h"
 #include "witness/nodus_witness_ss_bfwire.h"
 
 #include "dnac/cmt_light_block.h"
@@ -375,7 +379,65 @@ static void t_client(void) {
     nss_bf_client_free(c);
 }
 
+/* ── the fetch object's height refresh ────────────────────────────────── */
+
+/* a host that fills the id rows with a filler byte BEFORE the NUL-terminated
+ * id, the way the real io_peers leaves the caller's stack bytes after it */
+static unsigned char g_filler;
+static int64_t g_hi_now;
+
+static size_t rf_peers(void *ctx, char (*ids)[NSS_BFC_PEER_CAP], size_t cap) {
+    (void)ctx;
+    if (cap < 1) return 0;
+    memset(ids[0], g_filler, NSS_BFC_PEER_CAP);
+    memcpy(ids[0], "peerA", 6);
+    return 1;
+}
+static bool rf_height(void *ctx, const char *peer, int64_t *hi) {
+    (void)ctx;
+    if (strcmp(peer, "peerA") != 0) return false;
+    *hi = g_hi_now;
+    return true;
+}
+
+/* nss_bf_fetch_refresh_heights matches a peer by its id string, not by the
+ * bytes after the NUL: the same peer, listed again with different trailing
+ * bytes, keeps (and updates) its advertised height; a peer that is no longer
+ * listed reads 0. Falsely passes if the mock filler happened to be equal. */
+static void t_fetch_refresh(void) {
+    nss_bf_client_t *c = nss_bf_client_new();
+    mock_t m;
+    nss_bf_io_t io = { &m, m_send, m_has, rf_peers, rf_height };
+    nss_bf_fetch_t *f = calloc(1, sizeof(*f));
+    int64_t lo = 0, hi = 0;
+
+    CHECK(c != NULL && f != NULL, "client and fetch object");
+    if (!c || !f) { nss_bf_client_free(c); free(f); return; }
+    memset(&m, 0, sizeof(m));
+    g_filler = 0xAA;
+    g_hi_now = 1500;
+    nss_bf_client_pump(c, &io);
+    nss_bf_fetch_init(f, c, 0);
+    CHECK(f->n_peers == 1 && f->peer_hi[0] == 1500, "initial height");
+
+    g_filler = 0xBB;                 /* same id, other bytes after the NUL */
+    g_hi_now = 1600;
+    nss_bf_client_pump(c, &io);
+    nss_bf_fetch_refresh_heights(f);
+    CHECK(nss_bf_fetch_range(f, 0, &lo, &hi) == CMT_OK && hi == 1600,
+          "a same-id peer keeps its height across different trailing bytes "
+          "(got %lld)", (long long)f->peer_hi[0]);
+
+    g_hi_now = 0;                    /* now advertises none */
+    nss_bf_client_pump(c, &io);
+    nss_bf_fetch_refresh_heights(f);
+    CHECK(nss_bf_fetch_range(f, 0, &lo, &hi) == CMT_REJECT, "no advertisement");
+    nss_bf_client_free(c);
+    free(f);
+}
+
 int main(void) {
+    t_fetch_refresh();
     t_sizes();
     t_request();
     t_response();
