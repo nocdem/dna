@@ -13,6 +13,11 @@
  *     outside S..S+2, the source refuses (NSS_ROOT_R1_NOT_PREPARED);
  *   · the recency rule refuses a snapshot too old for the newest height
  *     (NSS_ROOT_R1_STALE) WITHOUT latching: a newer snapshot is then taken;
+ *   · a snapshot whose S+2 lies above the highest height any peer advertises
+ *     (a forged advertisement far above the chain, T-HX15 RUN B) is refused
+ *     at once with NSS_R1_WHY_NO_DATA: no request is sent, no peer is marked
+ *     unusable, nothing latches, and an honest snapshot offered AFTER it is
+ *     taken; once a peer advertises the height the same S is attempted;
  *   · an old-key forgery: one honest pruned witness -> ATTACK, latched: every
  *     later prepare and every light_block answers the attack code;
  *   · a conflicting witness that cannot be examined -> UNRESOLVED, latched;
@@ -167,6 +172,56 @@ out:
     nss_root_r1_free(x);
     rig_stop(&g);
     cmt_light_block_buf_free(out);
+    return ret;
+}
+
+/* T-HX15 RUN B: a forged snapshot far above the chain is offered first, an
+ * honest one after it. The forged one must not spend a request, must not make
+ * the peers unusable (the honest one needs them) and must not latch. */
+static int t_r1_snapshot_above_advertised(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    nss_root_r1_t *x = NULL;
+    int calls0, ret = 1;
+
+    memset(&g, 0, sizeof(g));
+    g.m.n = 2;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_pruned(&g.m.p[1], 26);
+    x = root_start(&g, &cfg, 100, 0);
+    if (x == NULL) goto out;
+    T(nss_root_r1_walk(x, NH, &res) == CMT_OK, "walk to the newest");
+    calls0 = g.m.p[0].calls + g.m.p[1].calls;
+
+    /* the forged snapshot: S+2 = NH + 1002, peers advertise NH */
+    T(nss_root_r1_prepare(x, NH + 1000, &res) == CMT_REJECT &&
+      res.code == NSS_R1_FAILED && res.reason == NSS_R1_WHY_NO_DATA,
+      "a snapshot above every advertised height is refused with NO_DATA");
+    T(g.m.p[0].calls + g.m.p[1].calls == calls0,
+      "the refusal sends no request");
+    T(nss_root_r1_terminal(x, &res) == NSS_R1_OK, "it is not terminal");
+
+    /* the honest snapshot after it */
+    T(nss_root_r1_prepare(x, 26, &res) == CMT_OK && res.code == NSS_R1_OK,
+      "the honest snapshot offered after it is taken");
+
+    /* the refusal is not remembered: the advertisement is read each time.
+     * A peer now advertises NH + 3 (the chain advanced): S + 2 = NH + 2 is
+     * attempted, i.e. the walk asks the peers (they do not hold it, so it
+     * fails, but not by the early refusal). */
+    g.m.p[0].hi = NH + 3;
+    calls0 = g.m.p[0].calls + g.m.p[1].calls;
+    T(nss_root_r1_prepare(x, NH, &res) == CMT_REJECT, "unservable header");
+    T(g.m.p[0].calls + g.m.p[1].calls > calls0,
+      "an advertised height is not refused early: the walk asks the peers");
+    ret = 0;
+out:
+    nss_root_r1_free(x);
+    rig_stop(&g);
     return ret;
 }
 
@@ -518,6 +573,7 @@ int main(void)
     if (r1_fixture_up() != 0) goto out;
     if (t_r1_basic() != 0) goto out;
     if (t_r1_stale_does_not_latch() != 0) goto out;
+    if (t_r1_snapshot_above_advertised() != 0) goto out;
     if (t_r1_attack_latches() != 0) goto out;
     if (t_r1_unresolved_latches() != 0) goto out;
     if (t_r1_silent_peer_is_no_witness() != 0) goto out;
