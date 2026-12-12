@@ -70,9 +70,8 @@
  *             the fact cleared are admitted.
  *
  * NOT here (stated, not hidden):
- *   - T-5b (late-born vs generation-1 + the edges, unit level): needs a
- *     chain REACHED by the seven edges; the edge fixtures live in the
- *     harness scenarios (test_cmt_hf9/10/11.sh, WP-5 / T-9).
+ *   - T-5b (late-born vs generation-1 + the edges, unit level): its own
+ *     test, test_genesis_t5b.c; the harness edges are test_cmt_hf9/10/11.sh.
  *   - T-5c (the trie helper vs the state-sync restore sequence): the
  *     restore code is on another branch. nodus_witness_v2_trie_build_for_
  *     generation is written to be compared with it
