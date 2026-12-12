@@ -355,6 +355,11 @@ gov_cli() {                # NODE LOG ARGS... — nodus-cli governance ..., own 
 usage_out=$(timeout 60 "$CLI" -s 127.0.0.1 -p 14999 governance propose 2>&1 || true)
 WINDOW=$(sed -n 's/.*The vote lasts \([0-9][0-9]*\) blocks.*/\1/p' <<< "$usage_out" | head -1)
 [[ "$WINDOW" =~ ^[0-9]+$ ]] || { printf '%s\n' "$usage_out" >&2; die "the CLI's 'governance propose' usage names no voting window — not an HF-11 build"; }
+# A governance item is judged against the committee snapshot of its epoch
+# and epoch 0 stores none (nodus-cli.c gov session: "cannot land before
+# block E + 1"; the same rule on every chain, not a born-chain property):
+# reach epoch 1 first.
+[ "$(tip_of "$REF")" -gt "$E" ] || { advance $(( E + 1 )); wait_all $(( E + 1 )); }
 t_gov=$(tip_of "$REF")
 # SAFETY-class: the effective height clears the tally block (proposal height + WINDOW) by the SAFETY grace
 EFF=$(( t_gov + 1 + WINDOW + 1 + GRACE_SAF + 100 ))

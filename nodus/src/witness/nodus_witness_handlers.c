@@ -2582,8 +2582,13 @@ static void handle_dnac_ruleset_info(nodus_witness_t *w,
                     H = 0;
                     ok = 1;
                 } else {
+                    /* v == 0: a chain BORN at generation >= 2 (a
+                     * version-7 document) commits every switch row at
+                     * effective height 0 — in force from block 1, so no
+                     * generation-1 block exists and H = 0 (mainnet
+                     * genesis plan D3). A live-voted row is > 0. */
                     sqlite3_int64 v = sqlite3_column_int64(st, 0);
-                    if (v > 0) { H = (uint64_t)v; ok = 1; }
+                    if (v >= 0) { H = (uint64_t)v; ok = 1; }
                 }
             }
         }

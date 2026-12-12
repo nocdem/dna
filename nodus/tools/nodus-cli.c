@@ -1779,8 +1779,11 @@ static int cli_local_ruleset_facts(nodus_witness_t *wr,
             if (sqlite3_column_type(st, 0) == SQLITE_NULL) {
                 ok = 1;
             } else {
+                /* v == 0: a chain born at generation >= 2 holds the
+                 * row at effective height 0 (no generation-1 block);
+                 * the same rule as handle_dnac_ruleset_info. */
                 sqlite3_int64 v = sqlite3_column_int64(st, 0);
-                if (v > 0) { H = (uint64_t)v; ok = 1; }
+                if (v >= 0) { H = (uint64_t)v; ok = 1; }
             }
         }
     }
@@ -8035,7 +8038,9 @@ static int cmd_ruleset_info(const char *server_ip, uint16_t server_port) {
     for (int b = 0; b < 64; b++) printf("%02x", ri.policy_digest[b]);
     printf("\n  RULESET_GEN2 height H=%llu%s\n",
            (unsigned long long)ri.gen2_height,
-           ri.gen2_height ? "" : " (no vote committed)");
+           ri.gen2_height ? ""
+           : ri.generation >= NODUS_RT_GEN_2 ? " (in force from block 1)"
+                                              : " (no vote committed)");
     printf("  node D2=0x%016llx  this CLI D2=0x%016llx%s\n",
            (unsigned long long)ri.d2,
            (unsigned long long)DNAC_CFG_RULESET_GEN2_D2,
