@@ -66,6 +66,11 @@ typedef struct {
 void nss_bf_fetch_init(nss_bf_fetch_t *f, nss_bf_client_t *client,
                        uint64_t block_protocol);
 
+/** Re-read the advertised latest height of every peer of the snapshot from
+ *  the client (the loop keeps it current); a peer no longer listed reads 0.
+ *  The peer list itself (indices) never changes. Worker thread only. */
+void nss_bf_fetch_refresh_heights(nss_bf_fetch_t *f);
+
 /** The light provider's `light_block` for peer `idx`: height >= 1 only
  *  (AD-5 has no "latest": a 0 answers LIGHT_BLOCK_NOT_FOUND). An empty answer
  *  is LIGHT_BLOCK_NOT_FOUND, BUSY / silence is NO_RESPONSE, an answer that

@@ -219,6 +219,11 @@ int nss_r1_walk_to(nss_r1_t *r, int64_t target, nss_r1_result_t *res);
 /** The height of the trusted block (0 before the anchor). */
 int64_t nss_r1_trusted_height(const nss_r1_t *r);
 
+/** The highest latest-height any peer advertises RIGHT NOW (asks the host's
+ *  `peer_range` row each call, so a host that refreshes its view is seen),
+ *  0 when no peer advertises one or the host has no such row. */
+int64_t nss_r1_advertised_high(const nss_r1_t *r);
+
 /**
  * The verified light block at `height` (<= the walked newest height), taken
  * from the retained pair at or below it and one step: used for S, S+1, S+2

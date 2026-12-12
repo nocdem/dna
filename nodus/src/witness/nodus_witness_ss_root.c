@@ -108,6 +108,31 @@ int nss_root_r1_prepare(nss_root_r1_t *x, int64_t S, nss_r1_result_t *res)
     x->prepared = false;
     x->stale = false;
 
+    /* A snapshot whose S+2 lies above the highest height any peer
+     * advertises now cannot be verified: no peer can serve that header, and
+     * the walk toward it would hold the worker for the whole provider
+     * deadline of every honest snapshot offered after it (a forged
+     * advertisement far above the chain, plan 6 T-HX15). Refuse it at once
+     * with the no-data reason, without a request and without latching or
+     * remembering the answer: the chain advancing makes the same S usable
+     * later. No advertisement at all leaves the walk as it was. */
+    {
+        int64_t high = nss_r1_advertised_high(x->r);
+
+        if (high >= 1 && S + 2 > high &&
+            S + 2 > nss_r1_trusted_height(x->r)) {
+            memset(&local, 0, sizeof(local));
+            local.code   = NSS_R1_FAILED;
+            local.reason = NSS_R1_WHY_NO_DATA;
+            local.height = S;
+            *res = local;
+            QGP_LOG_WARN(LOG_TAG, "snapshot %lld: its header %lld lies above "
+                         "the highest height any peer advertises (%lld)",
+                         (long long)S, (long long)(S + 2), (long long)high);
+            return CMT_REJECT;
+        }
+    }
+
     rc = nss_root_r1_walk(x, S + 2, &local);          /* anchor + walk to S+2 */
     if (rc != CMT_OK) {
         *res = local;

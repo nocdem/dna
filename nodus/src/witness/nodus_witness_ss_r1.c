@@ -176,6 +176,25 @@ int64_t nss_r1_trusted_height(const nss_r1_t *r)
     return (r != NULL && r->have_trusted) ? height_of(r->trusted) : 0;
 }
 
+int64_t nss_r1_advertised_high(const nss_r1_t *r)
+{
+    int64_t best = 0;
+    size_t  i;
+
+    if (r == NULL || r->host.peer_range == NULL) {
+        return 0;
+    }
+    for (i = 0; i < r->host.peer_count; i++) {
+        int64_t lo = 0, hi = 0;
+
+        if (r->host.peer_range(r->host.ctx, i, &lo, &hi) == CMT_OK &&
+            hi > best) {
+            best = hi;
+        }
+    }
+    return best;
+}
+
 static void res_init(nss_r1_result_t *res)
 {
     memset(res, 0, sizeof(*res));

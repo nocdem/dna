@@ -32,6 +32,24 @@ void nss_bf_fetch_init(nss_bf_fetch_t *f, nss_bf_client_t *client,
                                         NSS_BFC_PEERS_MAX);
 }
 
+void nss_bf_fetch_refresh_heights(nss_bf_fetch_t *f)
+{
+    char    ids[NSS_BFC_PEERS_MAX][NSS_BFC_PEER_CAP];
+    int64_t hi[NSS_BFC_PEERS_MAX];
+    size_t  n, i, k;
+
+    if (!f || !f->client) return;
+    n = nss_bf_client_peers_ex(f->client, ids, hi, NSS_BFC_PEERS_MAX);
+    for (i = 0; i < f->n_peers; i++) {
+        f->peer_hi[i] = 0;                    /* a peer that left: none     */
+        for (k = 0; k < n; k++)
+            if (memcmp(f->peers[i], ids[k], NSS_BFC_PEER_CAP) == 0) {
+                f->peer_hi[i] = hi[k];
+                break;
+            }
+    }
+}
+
 int nss_bf_fetch_range(void *ctx, size_t peer, int64_t *lo, int64_t *hi)
 {
     nss_bf_fetch_t *f = ctx;

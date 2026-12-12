@@ -555,6 +555,9 @@ static int prepare(nss_jrun_t *r, uint64_t S)
     int rc;
 
     if (!r->r1) return CMT_OK;
+    /* the advertised heights as of now, not as of the root's build: the
+     * root refuses a snapshot above them at once (nss_root_r1_prepare) */
+    nss_bf_fetch_refresh_heights(r->fetch);
     rc = nss_root_r1_prepare(r->r1, (int64_t)S, &res);
     if (rc == CMT_OK) return CMT_OK;
     if (rc == CMT_REJECT &&
