@@ -31,6 +31,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <sqlite3.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -122,6 +123,7 @@ typedef struct {
 typedef struct {
     nss_bf_fetch_t *f;
     nss_r1_mem_t   *mem;
+    atomic_int     *abandon;     /* set by the loop (row_poll), read by the walk */
 } r1ctx_t;
 typedef struct {
     nss_bf_fetch_t      *f;
@@ -159,6 +161,11 @@ struct nss_jrun {
     bool      term_manual;
     int       root_kind;
     slot_t    slot[K_N];
+    /* the syncer asked for another snapshot while this one's root walk still
+     * ran: the walk stops between two requests (nss_r1_host_t.cancelled).
+     * Set under mu with a slot RUNNING, cleared under mu when the worker
+     * takes the next request. */
+    atomic_int abandon;
 
     /* finish */
     bool      fin_req;
@@ -194,6 +201,11 @@ static int r1_fetch(void *c, size_t p, int64_t f, int64_t t, size_t mx,
 static int r1_range(void *c, size_t p, int64_t *lo, int64_t *hi)
 {
     return nss_bf_fetch_range(((r1ctx_t *)c)->f, p, lo, hi);
+}
+static bool r1_cancelled(void *c)
+{
+    r1ctx_t *x = c;
+    return x->abandon && atomic_load(x->abandon) != 0;
 }
 static void r1_reject(void *c, size_t p, int rs, int64_t h)
 {
@@ -387,6 +399,7 @@ static int build_r1(nss_jrun_t *r)
     if (!r->mem) return CMT_FAULT;
     r->r1c.f = r->fetch;
     r->r1c.mem = r->mem;
+    r->r1c.abandon = &r->abandon;
 
     memset(&cfg, 0, sizeof(cfg));
     cfg.chain_id = cid;
@@ -414,6 +427,7 @@ static int build_r1(nss_jrun_t *r)
     host.ctx = &r->r1c;
     host.peer_count = r->fetch->n_peers;
     host.peer_range = r1_range;
+    host.cancelled = r1_cancelled;
     host.fetch = r1_fetch;
     host.reject_peer = r1_reject;
     host.pair_put = r1_put;
@@ -887,6 +901,7 @@ static void *jr_main(void *arg)
                     kind = k;
                     S = r->slot[k].S;
                     r->slot[k].st = SL_RUNNING;
+                    atomic_store(&r->abandon, 0);   /* a new request */
                 }
             }
             if (kind < 0 && r->fin_phase == FIN_REQ) {
@@ -1045,7 +1060,12 @@ static int row_poll(nss_jrun_t *r, int kind, uint64_t S, slot_t *copy)
     }
     if (r->state == NSS_JR_WALKING) goto out;           /* PENDING */
     if (s->st != SL_IDLE && s->S != S) {
-        if (s->st == SL_RUNNING) goto out;              /* the old one runs */
+        if (s->st == SL_RUNNING) {                      /* the old one runs */
+            /* the syncer has moved on: the old root walk must not hold the
+             * worker (T-HX15 RUN B); it stops between two requests */
+            atomic_store(&r->abandon, 1);
+            goto out;
+        }
         if (s->st == SL_OK && s->handle) {
             void *h = s->handle;
             s->handle = NULL;

@@ -136,7 +136,11 @@ int nss_root_r1_prepare(nss_root_r1_t *x, int64_t S, nss_r1_result_t *res)
     rc = nss_root_r1_walk(x, S + 2, &local);          /* anchor + walk to S+2 */
     if (rc != CMT_OK) {
         *res = local;
-        if (rc == CMT_REJECT && !x->terminal) {
+        /* an abandoned walk is no verdict on S: not remembered, so the
+         * same S asked again is walked again */
+        if (rc == CMT_REJECT && !x->terminal &&
+            !(local.code == NSS_R1_FAILED &&
+              local.reason == NSS_R1_WHY_CANCELLED)) {
             x->prepared = true; x->prepared_s = S; x->last_rc = rc;
             x->last = local;
         }

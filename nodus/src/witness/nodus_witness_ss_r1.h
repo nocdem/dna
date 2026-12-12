@@ -117,6 +117,8 @@ extern "C" {
 #define NSS_R1_WHY_BAD_STEP    4   /* a step failed after the re-asks       */
 #define NSS_R1_WHY_NO_DATA     5   /* a needed height is held by nobody     */
 #define NSS_R1_WHY_NO_WITNESS  6   /* fewer matching witnesses than needed  */
+#define NSS_R1_WHY_CANCELLED   7   /* the host abandoned the walk between two
+                                    * requests; nothing latches or is kept   */
 
 /** Reasons a peer is rejected through `reject_peer` (G2). */
 #define NSS_R1_REJ_BAD_SHAPE   1   /* does not decode / wrong chain / height */
@@ -169,6 +171,13 @@ typedef struct {
     /** OPTIONAL. The range peer advertised (block-sync status); CMT_OK with
      *  lo..hi, anything else = no advertisement. */
     int (*peer_range)(void *ctx, size_t peer, int64_t *lo, int64_t *hi);
+
+    /** OPTIONAL. True when the host no longer wants this walk (the syncer
+     *  moved to another snapshot). Read between two requests of a walk, from
+     *  the thread that runs it; the host sets it from another thread. The
+     *  walk then ends FAILED / NSS_R1_WHY_CANCELLED: the blocks it verified
+     *  stay, no peer is marked, nothing latches, the budget is unchanged. */
+    bool (*cancelled)(void *ctx);
 
     /** REQUIRED. The AD-5 range request: the light blocks `peer` holds in
      *  [from, to], ascending, at most `max_count` (caller buffers, `out_cap`

@@ -43,7 +43,9 @@ void nss_bf_fetch_refresh_heights(nss_bf_fetch_t *f)
     for (i = 0; i < f->n_peers; i++) {
         f->peer_hi[i] = 0;                    /* a peer that left: none     */
         for (k = 0; k < n; k++)
-            if (memcmp(f->peers[i], ids[k], NSS_BFC_PEER_CAP) == 0) {
+            /* the id is a string: the bytes after its NUL are not part of it
+             * (the host writes the row from a stack buffer) */
+            if (strncmp(f->peers[i], ids[k], NSS_BFC_PEER_CAP) == 0) {
                 f->peer_hi[i] = hi[k];
                 break;
             }

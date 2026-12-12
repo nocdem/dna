@@ -32,7 +32,8 @@
 #define R1_REG 32u
 
 /* walk_with_peer() results */
-enum { WS_OK = 0, WS_STEP_FAIL, WS_PEER_DEAD, WS_BOUND, WS_FAULT };
+enum { WS_OK = 0, WS_STEP_FAIL, WS_PEER_DEAD, WS_BOUND, WS_FAULT,
+       WS_CANCEL };
 /* fetch_range() results */
 enum { FR_OK = 0, FR_BAD, FR_SILENT, FR_BOUND, FR_FAULT };
 
@@ -501,6 +502,15 @@ static uint64_t first_epoch_above(int64_t t, uint64_t e)
     return t < 2 ? 0u : ((uint64_t)(t - 2)) / e + 1u;
 }
 
+/* The host abandoned this walk (the syncer asked for another snapshot while
+ * this one was still being verified). Checked between two requests of a WALK
+ * only: the detector and verify_at never stop on it, because a request that
+ * fails there is read as an unresolved witness and would latch. */
+static bool walk_cancelled(const nss_r1_t *r)
+{
+    return r->host.cancelled != NULL && r->host.cancelled(r->host.ctx);
+}
+
 /* One pass of the epoch scan and the final step with ONE peer, from the
  * trusted block. The trusted block only ever advances by a verified step. */
 static int walk_with_peer(nss_r1_t *r, size_t peer, int64_t target)
@@ -516,6 +526,10 @@ static int walk_with_peer(nss_r1_t *r, size_t peer, int64_t target)
         int64_t a_h = (int64_t)(k * e + 1u);
         int64_t b_h = (int64_t)(k * e + 2u);
         cmt_light_block_buf_t *a, *b;
+
+        if (walk_cancelled(r)) {
+            return WS_CANCEL;
+        }
 
         rc = fetch_range(r, peer, a_h, b_h, R1_PAIR, &n);
         if (rc == FR_FAULT) {
@@ -576,6 +590,9 @@ static int walk_with_peer(nss_r1_t *r, size_t peer, int64_t target)
     }
 
     if (t < target) {
+        if (walk_cancelled(r)) {
+            return WS_CANCEL;
+        }
         rc = fetch_range(r, peer, target, target, 1u, &n);
         if (rc == FR_FAULT) {
             return WS_FAULT;
@@ -628,6 +645,9 @@ int nss_r1_walk_to(nss_r1_t *r, int64_t target, nss_r1_result_t *res)
         ws = walk_with_peer(r, peer, target);
         if (ws == WS_OK) {
             return ok(res, r);
+        }
+        if (ws == WS_CANCEL) {
+            return fail(res, r, NSS_R1_WHY_CANCELLED, target);
         }
         if (ws == WS_FAULT) {
             return CMT_FAULT;
