@@ -97,7 +97,7 @@
 #     edge fired and the tuple has been generation 8's since the first row.
 #     Log lines are node-local text; the chain facts are the stored rows.
 #   - VESTING: the refusal observed is the CLIENT's and the NODE's listing:
-#     the node lists only coins unlocked at its tip (nodus-cli.c:6953-6955),
+#     the node lists only coins unlocked at its tip (nodus-cli.c:6952-6956),
 #     the CLI selects from that list and submits nothing; nodus-cli can not
 #     be made to submit a locked coin, so the CHAIN's own refusal of a
 #     hand-built early spend is NOT exercised here (unit coverage). The
