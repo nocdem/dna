@@ -3291,6 +3291,13 @@ if(NODUS_EVM_ENABLED)
     target_link_options(test_genesis_born PRIVATE
                         -Wl,--wrap=nodus_witness_v2_chain_id)
     set_tests_properties(test_genesis_born PROPERTIES SKIP_RETURN_CODE 77)
+    # Plan row T-5b: the differential between a generation-1 genesis climbed
+    # through every edge by the engine's block lane and a chain born at
+    # generation 8 (same validators, same blocks, compared table by table;
+    # every expected difference listed in the test, an unlisted one fails).
+    # No link option is needed (no chain-id wrap). Exit 77 as above.
+    register_witness_test(test_genesis_t5b)
+    set_tests_properties(test_genesis_t5b PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # O16A — the genesis config TEXT form and the three wiring corrections
