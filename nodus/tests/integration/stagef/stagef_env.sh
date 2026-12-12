@@ -1235,11 +1235,22 @@ stagef_cmt_wait_row() {
 # submission → rc 2). There is no wall-clock cap on the whole call.
 # ──────────────────────────────────────────────────────────────────────
 
-# The funder / submission nodes, and the fee each pump step pays: the
-# CLI's own default, max(DNAC_MIN_FEE_RAW, NODUS_W_BASE_TX_FEE) — both
-# 1 000 000 raw (dnac/include/dnac/dnac.h:143,
-# nodus/include/nodus/nodus_types.h:266) — passed explicitly so the
-# helper's "amount = coin − fee" arithmetic and the CLI can never disagree.
+# The funder / submission nodes, and STAGEF_PUMP_FEE_RAW: the chain's fee
+# FLOOR, max(DNAC_MIN_FEE_RAW, NODUS_W_BASE_TX_FEE) — both 1 000 000 raw
+# (dnac/include/dnac/dnac.h:143, nodus/include/nodus/nodus_types.h:266).
+# The helpers use it only as the "a coin above the fee exists" pre-check.
+# A pump step does NOT pass it as --fee and does NOT compute an amount: it
+# runs `--amount all`, so the CLI picks the coin AND the amount from ONE
+# coin listing (nodus_v2_spend_plan: the largest eligible coin, 1 input,
+# 1 output, amount = coin − fee) and pays the chain's own fee,
+# max(floor, units × gas price) (nodus-cli.c v2-envelope spend usage).
+# The earlier form — amount = (largest coin read from a node DATABASE) −
+# fee, --fee 1000000 — read the coin and built the spend at two moments:
+# when a block between them gave the funder a LARGER coin (a reward
+# payout at a payout boundary), the CLI took that coin, the spend gained
+# a change output (1 in / 2 out = 8886 units, × gas price 121 = 1 075 206
+# raw > the fixed fee) and the CLI refused it (dev run 2026-12-12, born at
+# generation 8, E=15: tip 119, payout coins at block 120).
 STAGEF_PUMP_FUNDER_NODE="${STAGEF_PUMP_FUNDER_NODE:-3}"
 STAGEF_PUMP_SUBMIT_NODE="${STAGEF_PUMP_SUBMIT_NODE:-1}"
 STAGEF_PUMP_FEE_RAW=1000000
@@ -1411,12 +1422,13 @@ stagef_cmt_pump_to() {
             fi
             continue                # the claim itself may have reached TARGET
         fi
-        # --no-consolidation: the step is 1-in/1-out at the fixed fee; since
-        # 0.25.2 the planner would otherwise sweep the funder's small coins in.
+        # --amount all: 1-in/1-out, coin and amount chosen by the CLI from
+        # one listing, the chain's own fee (see STAGEF_PUMP_FEE_RAW above).
+        # --no-consolidation: since 0.25.2 the planner would otherwise sweep
+        # the funder's small coins in.
         if ! out=$("$STAGEF_NODUSCLI_BIN" -s 127.0.0.1 -p "$port" \
                    v2-envelope spend --keys "$keys" --to "$fp" \
-                   --amount "$(( amt - STAGEF_PUMP_FEE_RAW ))" \
-                   --fee "$STAGEF_PUMP_FEE_RAW" --no-consolidation \
+                   --amount all --no-consolidation \
                    --submit "127.0.0.1:$port" 2>&1); then
             echo "[pump] v2-envelope spend failed at tip $h:" >&2
             printf '%s\n' "$out" >&2

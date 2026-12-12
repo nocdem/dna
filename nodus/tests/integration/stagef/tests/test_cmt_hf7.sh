@@ -941,7 +941,7 @@ P_AMT=$(stagef_pump_largest "$(db_of 1)")
 p_log="$LOGD/spend_P.log"
 "$CLI" -s 127.0.0.1 -p "$(stagef_tcp_port "$STAGEF_PUMP_SUBMIT_NODE")" \
     v2-envelope spend --keys "$P_KEYS" --to "$P_FP" \
-    --amount "$(( P_AMT - STAGEF_PUMP_FEE_RAW ))" --fee "$STAGEF_PUMP_FEE_RAW" --no-consolidation \
+    --amount all --no-consolidation \
     --submit "127.0.0.1:$(stagef_tcp_port "$STAGEF_PUMP_SUBMIT_NODE")" > "$p_log" 2>&1 \
     || { cat "$p_log" >&2; die "P (the pump-path spend at tip A−1) was REFUSED"; }
 cat "$p_log"

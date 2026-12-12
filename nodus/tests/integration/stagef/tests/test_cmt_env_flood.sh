@@ -46,9 +46,10 @@
 #
 # WHAT IT LEAVES BEHIND
 #   The PUMP identity's K largest coins are each replaced by ONE new coin
-#   (a self-send of coin − fee; with the default equal-sized batch there
-#   is no change output), so its coin count is unchanged and each of
-#   those coins is STAGEF_PUMP_FEE_RAW smaller. The chain is at least one
+#   (`--amount all`: a self-send of coin − fee, 1 input, 1 output, never a
+#   change output whatever the coin sizes), so its coin count is unchanged
+#   and each of those coins is smaller by the fee the CLI paid (the chain
+#   floor STAGEF_PUMP_FEE_RAW while units × gas price stays below it). The chain is at least one
 #   block further on. Nothing is killed or restarted.
 #
 # HOW IT CAN LIE
@@ -136,13 +137,17 @@ if [ "${n_coins:-0}" -lt "$FLOOD_MIN" ]; then
     exit 99
 fi
 K="$n_coins"
-# Every envelope must be covered by ONE coin: the smallest of the K
-# largest coins pays amount + fee exactly, the larger ones leave change.
+# Every envelope spends ONE whole coin (`--amount all --count K`: the K
+# largest coins, each coin − fee to itself, 1 input / 1 output). The
+# earlier form (a fixed amount = the Kth coin − 1 000 000, --fee 1000000)
+# gave every larger coin a change output: 1 in / 2 out = 8886 units,
+# × gas price 121 (ON from block 1 on every harness chain,
+# stagef_up_v2.sh) = 1 075 206 raw > that fixed fee, so the CLI refused
+# the batch unless all K coins were equal.
 kth=$(printf '%s\n' "$coins" | sed -n "${K}p")
-amount=$(( kth - STAGEF_PUMP_FEE_RAW ))
-[ "$amount" -ge 1 ] || die "the ${K}th-largest pump coin ($kth) cannot pay the fee $STAGEF_PUMP_FEE_RAW"
+[ "$kth" -gt "$STAGEF_PUMP_FEE_RAW" ] || die "the ${K}th-largest pump coin ($kth) cannot pay the fee floor $STAGEF_PUMP_FEE_RAW"
 stagef_sentinel SETUP_OK   # W4-H: the runner turns PASS-without-ASSERT_RUN into FAIL
-echo "[ok] PUMP identity: $K spendable coin(s) (>= $FLOOD_MIN); each spend sends $amount raw to itself, fee $STAGEF_PUMP_FEE_RAW"
+echo "[ok] PUMP identity: $K spendable coin(s) (>= $FLOOD_MIN); each spend sends one whole coin minus the fee to itself"
 
 stagef_cmt_diff_at_floor "pre-cmt-env-flood" || exit 2
 
@@ -153,7 +158,7 @@ log="$BASE_DIR/cmtenvflood.log"
 port=$(stagef_tcp_port "$REF")
 submit_start=$(date +%s)
 if ! "$CLI" -s 127.0.0.1 -p "$port" v2-envelope spend --keys "$PUMP" \
-       --to "$pump_fp" --amount "$amount" --fee "$STAGEF_PUMP_FEE_RAW" \
+       --to "$pump_fp" --amount all --no-consolidation \
        --count "$K" --submit "127.0.0.1:$port" > "$log" 2>&1; then
     cat "$log" >&2
     die "the envelope batch submission failed (CheckTx refusal or the client) — see above"
