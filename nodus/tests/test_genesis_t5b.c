@@ -111,6 +111,7 @@
 #include "witness/nodus_witness_roots_v2.h"
 #include "witness/nodus_witness_rt_evm.h"
 #include "witness/nodus_witness_runtime.h"
+#include "witness/nodus_witness_v2_econ.h"
 #include "witness/nodus_witness_v2_gen.h"
 #include "witness/nodus_witness_v2_schema.h"
 #include "witness/nodus_witness_v2_trie.h"
@@ -727,6 +728,7 @@ static void post_registry(void);
 static void post_manifests(void);
 static void post_balance_copy(void);
 static void post_trie_roots(void);
+static void post_assign_state(void);
 
 static const rule_t RULES[] = {
     { "chain_config_history", P_CUSTOM, NULL,
@@ -756,10 +758,15 @@ static const rule_t RULES[] = {
       "equation's right-hand side'); last_tx_hash = the document's "
       "source_commit (nodus_witness_v2_gen.c:95)", post_supply },
     { "v2_blocks", P_MASK, "block_id,prev_block_id,domain_updates_root,"
-      "domains_root,global_root,vset_hash,header,qc",
+      "domains_root,global_root,vset_hash",
       "every block hash commits the roots (state, validators) and the "
       "chain-id-bound fixture block store; the heights, epochs and tx "
-      "counts are compared", post_blocks },
+      "counts are compared (the header / qc columns no longer exist: "
+      "nodus_witness_v2_schema.c:1571-1575 drops them at S14)", post_blocks },
+    { "v2_storage_assign_state", P_CUSTOM, NULL,
+      "the generation-6 storage edge's one-use state row: G1 only (the edge "
+      "runs on G1); a born chain writes it at its first freeze",
+      post_assign_state },
     { "v2_domain_heads", P_MASK, "head,domain_height,last_updated_global,"
       "last_upd_hash",
       "head history: G1's heads moved with every edge DomainUpdate; B8's "
@@ -841,6 +848,25 @@ static void compare_table(const char *name) {
     const pol_t pol = r ? r->pol : P_EQUAL;
     const int in_a = table_exists(SA.db, name);
     const int in_b = table_exists(SB.db, name);
+    if (!in_a && in_b && strcmp(name, "v2_genesis_bundle") == 0) {
+        /* EXPECTED, listed: the late-born derivation's own product. The
+         * table is created lazily by nodus_witness_v2_bundle.c
+         * ensure_bundle_table (:297-:305, "only a successor derivation ever
+         * writes it") and written once by the derivation's step 12
+         * (nodus_witness_v2_gen.c:4653 nodus_witness_v2_bundle_persist).
+         * A generation-1 genesis (TIER B here; the ceremony's version-3
+         * derivation on a live chain) never runs that call, and the
+         * generation-4..8 edges never touch the table: G1 would not have it
+         * live either. No reader of generation-8 consensus state reads it:
+         * its consumers are the joiner path (nodus_witness_p2p.c:1533). */
+        printf("  %-28s B8 ONLY   (the late-born derivation's genesis "
+               "bundle: nodus_witness_v2_gen.c:4653; a joiner-serving frame, "
+               "no consensus reader)\n", name);
+        CHECK(qi(SB.db, "SELECT COUNT(*) FROM v2_genesis_bundle WHERE id = 1")
+              == 1 && qi(SB.db, "SELECT COUNT(*) FROM v2_genesis_bundle") == 1,
+              "B8: exactly the one genesis bundle row (id = 1)");
+        return;
+    }
     if (!in_a || !in_b) {
         printf("  %-28s TABLE ONLY ON %s\n", name, in_a ? "G1" : "B8");
         CHECK(0, "a table present on one chain only");
@@ -992,6 +1018,46 @@ static void post_dist(void) {
            (long long)nb);
     CHECK(na == 0, "G1 (FIXTURE): no distribution committed");
     CHECK(nb == 1, "B8: the ceremony's claim distribution");
+}
+
+/* v2_storage_assign_state: the generation-6 storage edge's state row.
+ * G1: written ONCE by nodus_witness_storage_gen6_transition at the end of
+ *     block HA-1 (nodus_witness_v2_storage.c:2443; the row is written by
+ *     st_basis_store :2590 with copies = R0 = DNAC_STORAGE_COPIES_DEFAULT,
+ *     boundary = H2 = the last boundary below the edge = 0, xfer = 0 when no
+ *     frozen set(H2) exists). B8: no edge ever ran, so no row.
+ * The reader (st_assign_boundary, nodus_witness_v2_storage.c:2113-2132)
+ * accepts "no state" exactly at the FIRST generation-6 freeze - "legitimate
+ * only as the very first freeze (no set(B - E) exists)" - and writes the
+ * row there with st_basis_store(rewrite = !present) (:2353). The first
+ * boundary is B = E: `B > E` is false, so a born chain takes the no-state
+ * branch cleanly (pr = 1), with copies_old = R and an empty basis, which is
+ * G1's state (copies = R, basis empty: v2_storage_assign_basis EQUAL). The
+ * test's last block is below E, so the first freeze has not happened on
+ * either chain: the only difference is the not-yet-written row. */
+static void post_assign_state(void) {
+    int64_t na = qi(SA.db, "SELECT COUNT(*) FROM v2_storage_assign_state");
+    int64_t nb = qi(SB.db, "SELECT COUNT(*) FROM v2_storage_assign_state");
+    printf("      v2_storage_assign_state rows: G1=%lld B8=%lld (G1: the "
+           "generation-6 edge's row; B8: written at its first freeze, "
+           "nodus_witness_v2_storage.c:2113-2132 / :2353)\n",
+           (long long)na, (long long)nb);
+    CHECK((uint64_t)LAST_H < E_LEN,
+          "the compare height is below the first epoch boundary: neither "
+          "chain has frozen a storage set");
+    CHECK(na == 1 && nb == 0,
+          "EXPECTED: the storage state row exists on G1 only");
+    CHECK(qi(SA.db, "SELECT COUNT(*) FROM v2_storage_assign_state WHERE "
+                    "id = 1 AND copies = 4 AND boundary = 0 AND xfer = 0")
+          == 1 && DNAC_STORAGE_COPIES_DEFAULT == 4,
+          "EXPECTED: G1's row is the edge's (copies = the default 4, "
+          "boundary = H2 = 0, xfer = 0: no frozen set(H2) at the edge)");
+    CHECK(qi(SA.db, "SELECT COUNT(*) FROM v2_storage_sets") == 0 &&
+          qi(SB.db, "SELECT COUNT(*) FROM v2_storage_sets") == 0 &&
+          qi(SA.db, "SELECT COUNT(*) FROM v2_storage_assign_basis") == 0 &&
+          qi(SB.db, "SELECT COUNT(*) FROM v2_storage_assign_basis") == 0,
+          "no frozen set and an empty basis on both chains: the no-state "
+          "branch of the first freeze reads exactly what G1's row says");
 }
 
 /* ── chain_config_history ────────────────────────────────────────────── */
@@ -1157,7 +1223,25 @@ static void post_cc(void) {
 
     /* (e) the IN-FORCE value of every parameter agrees at the compare
      * height: what the generation-8 readers see */
-    for (int e = 0; e < 5; e++) {
+    /* the economic band 200-202 lies ABOVE the governed-parameter id range:
+     * nodus_chain_config_get_u64 refuses it by design
+     * (nodus_witness_chain_config.c:134 CC_PARAM_SLOTS, :508 "param_id >=
+     * CC_PARAM_SLOTS: a CALLER bug"; nodus_chain_config.h:94 "their own
+     * loader"). Its reader is nodus_witness_v2_econ_params_load, which also
+     * validates the committed values against this build. */
+    {
+        nodus_v2_econ_params_t pa, pb;
+        CHECK(nodus_witness_v2_econ_params_load(SA.w, &pa) == 0 &&
+              nodus_witness_v2_econ_params_load(SB.w, &pb) == 0 &&
+              pa.present == 1 && pb.present == 1 &&
+              pa.blocks_per_year == pb.blocks_per_year &&
+              pa.decimal_unit == pb.decimal_unit &&
+              pa.epoch_length == pb.epoch_length &&
+              pa.epoch_length == E_LEN,
+              "the economic band (200-202) loads, validated, and reads the "
+              "same on both chains");
+    }
+    for (int e = 3; e < 5; e++) {
         uint64_t ga = 0, gb = 0;
         CHECK(nodus_chain_config_get_u64(SA.w, (uint8_t)ECON[e], LAST_H,
                                          ~0ULL, &ga) == 0 &&
@@ -1409,24 +1493,48 @@ static void post_manifests(void) {
            (long long)hb);
     CHECK(qi(SB.db, "SELECT COUNT(*) FROM v2_manifests") == 1 && hb == 0,
           "B8: the one genesis manifest");
-    CHECK(ga.domain_count == 3 && gb.domain_count == 3,
-          "both latest manifests name three domains");
-    for (uint16_t i = 0; i < 3 && i < ga.domain_count && i < gb.domain_count;
+    /* The global manifest is a GENESIS document: only the genesis block
+     * writes a v2_manifests row (nodus_witness_v2_apply.c:9571
+     * nodus_witness_v2_manifest_commit(..., 0, 0), the sole caller outside
+     * the claims module); none of the seven edges does. G1's therefore
+     * stays the generation-1 genesis manifest (FIXTURE: the two domains
+     * TIER B seeds, v2_genesis_fixture.h v2x_seed_manifest) while the edges
+     * rewrite the REGISTRY rows (domain_registry) through
+     * nodus_witness_domreg_generation_switch / register_active
+     * (nodus_witness_domreg.c:566, nodus_witness_v2_apply.c:5526). A live
+     * generation-1 chain derived by the ceremony has the same shape: one
+     * genesis manifest naming the genesis-time domain manifests. */
+    CHECK(qi(SA.db, "SELECT COUNT(*) FROM v2_manifests") == 1 && ha == 0,
+          "G1: the one genesis manifest (no edge writes a global manifest)");
+    CHECK(ga.domain_count == 2 && gb.domain_count == 3,
+          "EXPECTED (FIXTURE / birth): G1's genesis manifest names SYSTEM "
+          "and CORE (the EVM domain is registered by the edge), B8's names "
+          "all three");
+    for (uint16_t i = 0; i < 2 && i < ga.domain_count && i < gb.domain_count;
          i++) {
         CHECK(ga.domains[i].domain_id == gb.domains[i].domain_id,
               "the same domains in the same order");
-        const side_t *sides[2] = { &SA, &SB };
-        const dna_gman_t *gm[2] = { &ga, &gb };
-        for (int sd = 0; sd < 2; sd++) {
-            dna_domain_manifest_t dm;
-            uint8_t h[64];
-            CHECK(nodus_witness_domreg_get(sides[sd]->w,
-                      gm[sd]->domains[i].domain_id, NULL, &dm, NULL) == 0 &&
-                  dna_domman_hash(&dm, h) == 0 &&
-                  memcmp(h, gm[sd]->domains[i].manifest_hash, 64) == 0,
-                  "each chain's latest global manifest names its own "
-                  "registry's current domain manifests");
-        }
+    }
+    for (uint16_t i = 0; i < gb.domain_count; i++) {
+        dna_domain_manifest_t dm;
+        uint8_t h[64];
+        CHECK(nodus_witness_domreg_get(SB.w, gb.domains[i].domain_id, NULL,
+                                       &dm, NULL) == 0 &&
+              dna_domman_hash(&dm, h) == 0 &&
+              memcmp(h, gb.domains[i].manifest_hash, 64) == 0,
+              "B8: the genesis manifest names the registry's current domain "
+              "manifests (born at generation 8)");
+    }
+    for (uint16_t i = 0; i < ga.domain_count; i++) {
+        dna_domain_manifest_t dm;
+        uint8_t h[64];
+        CHECK(nodus_witness_domreg_get(SA.w, ga.domains[i].domain_id, NULL,
+                                       &dm, NULL) == 0 &&
+              dna_domman_hash(&dm, h) == 0 &&
+              memcmp(h, ga.domains[i].manifest_hash, 64) != 0,
+              "EXPECTED: G1's genesis manifest names the generation-1 "
+              "domain manifests, which the generation switches have since "
+              "replaced in the registry");
     }
     CHECK(ga.dist_present == 0 && gb.dist_present == 1,
           "EXPECTED (FIXTURE): G1's manifest has no claim distribution, "
@@ -1505,10 +1613,20 @@ static void post_balance_copy(void) {
 
 /* ── v2_trie_roots and the per-chain invariants ──────────────────────── */
 
-/* the legs whose rows differ between the chains: 7 (validator_set_snapshots:
- * ruleset-1 vs ruleset-2 genesis snapshots), 9 (validators + roles: ids),
- * 10 (delegations: keyed by id; delegated_at_block), 13 (chain_config_
- * history: heights, tx_hash, nonce, governed rows). Every other leg's rows
+/* the legs whose rows differ between the chains, each with its listed cause:
+ *  7  validator_set_snapshots (nodus_witness_v2_trie.c:228
+ *     "SELECT epoch_start, snapshot_hash"): G1's epoch-0 / epoch-E genesis
+ *     snapshots are ruleset 1, B8's ruleset 2 (post_snapshots), and the
+ *     snapshot entries carry the chain-bound validator ids;
+ *  9  validators + v2_validator_roles: the key AND the leaf body begin with
+ *     validator_id (nodus_witness_validator.h leaf layout, offset 0), and
+ *     validator_id = dna_validator_id_migrated(chain_id, pk): the two chains
+ *     have different chain ids, so every id differs while every other
+ *     column compares EQUAL (the tables, through the id map);
+ *  10 delegations: keyed by delegator_hash || validator_hash (both ids,
+ *     nodus_witness_v2_trie.h leg 10) and delegated_at_block (8 vs 1);
+ *  13 chain_config_history: effective heights, tx_hash, nonce and the ten
+ *     governed rows (post_cc). Every other leg's rows
  * are byte-equal on both chains (their tables compare EQUAL without any id
  * rewriting) and their stored roots must be too. */
 static int leg_expected_to_differ(int leg) {
@@ -1516,6 +1634,14 @@ static int leg_expected_to_differ(int leg) {
 }
 
 static void post_trie_roots(void) {
+    /* the cause of legs 9 and 10: the two chains' ids differ, validator by
+     * validator, because their chain ids do */
+    CHECK(memcmp(SA.chain32, SB.chain32, 32) != 0,
+          "the two chains have different chain ids");
+    for (int k = 0; k < SA.ids.n; k++)
+        CHECK(memcmp(SA.ids.id[k], SB.ids.id[k], 64) != 0,
+              "EXPECTED: a validator's id is chain-bound, so it differs "
+              "between the chains (legs 9 and 10 are keyed by it)");
     for (int leg = 1; leg <= NODUS_V2_TRIE_LEGS_G8; leg++) {
         uint8_t ra[64], rb[64];
         CHECK(nodus_witness_v2_trie_leg_root(SA.w, leg, ra) == 0 &&
