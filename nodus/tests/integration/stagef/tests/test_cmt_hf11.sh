@@ -439,7 +439,7 @@ pump_s() {                 # DB TARGET — rc 0 reached, 1 stall, 2 spend droppe
             continue
         fi
         if ! out=$("$STAGEF_NODUSCLI_BIN" -s 127.0.0.1 -p "$port" v2-envelope spend --keys "$keys" --to "$fp" \
-                   --amount "$(( amt - STAGEF_PUMP_FEE_RAW ))" --fee "$STAGEF_PUMP_FEE_RAW" --no-consolidation \
+                   --amount all --no-consolidation \
                    --submit "127.0.0.1:$port" 2>&1); then
             echo "[pump] v2-envelope spend failed at tip $h:" >&2; printf '%s\n' "$out" >&2; return 3
         fi
