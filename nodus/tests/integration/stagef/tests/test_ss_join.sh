@@ -289,10 +289,24 @@ parts_at_or_below() {   # count of 'P:<h>:<i>' keys with h <= $2
 min_meta_height() {   # all 'H:<h>' keys
     sqlite3 "$1" "SELECT MIN(CAST(substr(CAST(key AS TEXT),3) AS INTEGER)) FROM cmt_blockstore WHERE hex(substr(key,1,2))='483A';" 2>/dev/null || true
 }
-backfill_low() {
-    local hx
+backfill_low() {   # "" when absent or malformed
+    # the value is the store's signed varint (nodus_cmt_int64_to_bytes,
+    # nodus_witness_cmt_store.c:321-335: zigzag, 7 bits per byte, low group
+    # first, high bit = more), NOT a fixed 8-byte integer
+    local hx i b ux=0 shift=0
     hx=$(sqlite3 "$1" "SELECT hex(value) FROM cmt_state WHERE key=CAST('ssBackfillLow' AS BLOB);" 2>/dev/null || true)
-    if [ "${#hx}" = 16 ]; then echo $(( 16#$hx )); else echo ""; fi
+    [ -n "$hx" ] && [ $(( ${#hx} % 2 )) = 0 ] && [ "${#hx}" -le 20 ] || { echo ""; return; }
+    for (( i = 0; i < ${#hx}; i += 2 )); do
+        b=$(( 16#${hx:i:2} ))
+        ux=$(( ux | ((b & 0x7f) << shift) ))
+        if [ "$b" -lt 128 ]; then
+            [ $(( i + 2 )) = "${#hx}" ] || { echo ""; return; }   # bytes after the last group
+            if (( ux & 1 )); then echo $(( ~(ux >> 1) )); else echo $(( ux >> 1 )); fi
+            return
+        fi
+        shift=$(( shift + 7 ))
+    done
+    echo ""   # no terminating byte
 }
 
 # catch_up LABEL DB — DB's chain reaches the fleet's tip (progress-bounded);
