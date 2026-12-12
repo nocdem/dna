@@ -1477,6 +1477,44 @@ static int test_t4_single_use(void) {
                  "GOV_PROPOSE judges it by the full scalar + stateful rules",
                  (unsigned)id);
         CHECK(nodus_cc_id_defined(id, real.judging_generation) == 1, msg);
+        /* Ids 7 (HF2_ACTIVE), 8 (HF3_ACTIVE) and 17 (DELEGATE_NAME_REQUIRED)
+         * carry NO single-use rule in source: 7 and 8 sit in the "no
+         * stateful rule" group (nodus_witness_chain_config.c:1596-1599), 17
+         * only needs generation >= 2 (:1570-1580); their scalar rules admit
+         * exactly value 1 (:872-884). The plan's single-use evidence
+         * (§2.2) covers the other eight ids only; plan T-4's "a vote for any
+         * switch id refused" is corrected for these three (plan errata
+         * 2026-12-12). What holds for them: a repeat vote can only carry 1,
+         * an "off" value is refused, and the value in force (the only thing
+         * the engine reads, nodus_witness_v2_apply.c:1106-1120, :1145-1159,
+         * :1180-1194) is 1 before and after its effective height — a repeat
+         * row changes no behaviour. */
+        const int no_single_use = (id == 7 || id == 8 || id == 17);
+        if (no_single_use) {
+            snprintf(msg, sizeof(msg), "id %u: a repeat vote with value 1 "
+                     "is admitted (no single-use rule for this id)",
+                     (unsigned)id);
+            CHECK(gp == 0 && st == 0 && v == 1, msg);
+            snprintf(msg, sizeof(msg), "id %u: an \"off\" vote (value 0) is "
+                     "refused by GOV_PROPOSE (scalar rule, one-way switch)",
+                     (unsigned)id);
+            CHECK(nodus_gov_propose_rules(id, 0, signed_at, vb, eff, nonce,
+                                          &real, rows) != 0, msg);
+            const uint64_t at[3] = { h, eff, eff + E_LEN };
+            for (int k = 0; k < 3; k++) {
+                uint64_t cur = 0;
+                snprintf(msg, sizeof(msg), "id %u: value in force at height "
+                         "%llu is 1 (a repeat row cannot change it)",
+                         (unsigned)id, (unsigned long long)at[k]);
+                CHECK(nodus_chain_config_get_u64(c.w, id, at[k], 0, &cur)
+                      == 0 && cur == 1, msg);
+            }
+            snprintf(msg, sizeof(msg), "id %u: the committee path refuses at "
+                     "the transition gate (A == 0, chain_config.c:1768), and "
+                     "admits it with A == 1", (unsigned)id);
+            CHECK(tg != 0 && tg_ctl == 0, msg);
+            continue;
+        }
         snprintf(msg, sizeof(msg), "id %u: GOV_PROPOSE refuses a vote "
                  "(single use)", (unsigned)id);
         CHECK(gp != 0, msg);
