@@ -40,6 +40,34 @@
  *             joiner: a bundle whose document has an honest body and a
  *             wrong app_hash is refused AFTER a derivation and a clean
  *             retry succeeds.
+ *   §5b T-8  app_hash under option A, on a STORED version-7 document of a
+ *             fresh chain (zero blocks): (a) with one app_hash byte altered
+ *             and written back through nodus_cmt_store_set, the stored-
+ *             document reader still passes (it does not re-derive the
+ *             app_hash) and the chain id is unchanged; (b)
+ *             nodus_witness_v2_preflight raises
+ *             NODUS_V2_PF_GENESIS_APP_HASH_MISMATCH (nodus_witness_v2_
+ *             preflight.c:355-356, the n_blocks == 0 branch) and neither
+ *             GENESIS_MALFORMED nor CHAIN_ID_DISAGREEMENT, and writes
+ *             nothing; (c) InitChain at height 0 refuses that document at
+ *             nodus_witness_cmt_app.c:1657-1664 (the app_hash comparison,
+ *             NOT the chain-id comparison at :1630-1637 or the validator
+ *             comparison) — and the same request with the honest document
+ *             restored is accepted, so the refusal is the app_hash alone.
+ *   §6  T-4 (single use)  on the late-born chain every switch id of the
+ *             generation-8 registry — {7, 8, 9, 14, 17, 18, 22, 23, 24, 26,
+ *             27} — has exactly one committed row (effective 0). A vote for
+ *             each id is judged on the two admission paths a generation-8
+ *             chain has, at RULE level (see HOW IT CAN LIE):
+ *             stake governance (nodus_gov_propose_rules, the function the
+ *             GOV_PROPOSE exec calls, nodus_witness_rt_native.c:7391) and
+ *             the committee CHAIN_CONFIG path (the transition gate,
+ *             nodus_cc_transition_rules, nodus_witness_chain_config.c:
+ *             1768 — the first refusal of the exec, rt_native.c:8703, and
+ *             of the 0x71 approval answer, chain_config.c:2121 — then the
+ *             stateful rules). Rule (a) "any committed row of this id" is
+ *             isolated per id with a labelled control: the same facts with
+ *             the fact cleared are admitted.
  *
  * NOT here (stated, not hidden):
  *   - T-5b (late-born vs generation-1 + the edges, unit level): needs a
@@ -49,12 +77,34 @@
  *     restore code is on another branch. nodus_witness_v2_trie_build_for_
  *     generation is written to be compared with it
  *     (nodus_witness_ss_restore.c:603-606).
- *   - T-4's "a vote for a switch id is refused (single use)" and T-8's
- *     preflight / InitChain app_hash refusals: those rules are exercised
- *     by the CHAIN_CONFIG vote and the preflight tests on a chain that
- *     has them; not rebuilt here.
+ *   - A REALLY signed GOV_PROPOSE / CHAIN_CONFIG envelope through the
+ *     engine: the fixture's committee keys are synthetic byte patterns
+ *     (v2_genesis_fixture.h v2x_cfg_make), nobody holds their secret keys,
+ *     so §6 judges the RULES, not an admission. The CheckTx / exec seat
+ *     checks, signatures and the "H must be above the first epoch
+ *     boundary" shape rule (rtn_gov_shape) are not exercised.
  *
  * HOW IT CAN LIE
+ *   - §6 reads the single-use facts with the 0x71 approval answer's own
+ *     reads (nodus_witness_chain_config.c:2204-2264, transcribed in
+ *     derive_facts); the engine reads the same rows through
+ *     nodus_witness_v2_apply.c env_* (:1333-1375). A divergence between
+ *     those two derivations would not show here. A refusal is only
+ *     evidence of rule (a) where the matching cleared-fact control is
+ *     admitted; for the ids the generation's rule also refuses by another
+ *     branch (14, 18, 22, 24, 26, 27 need the judging generation to be the
+ *     id's BASE generation, a generation-8 chain is not) the isolation is
+ *     the pure stateful_rules_ex call at the base generation, and the
+ *     GOV_PROPOSE / committee calls at generation 8 are refused for that
+ *     reason too — their verdict is asserted, the branch is pinned by the
+ *     isolated call.
+ *   - §6 applies no block: the rules are pure over the facts and the
+ *     height is a parameter (h = 40 E + 5). A rule that read the block
+ *     store would not be seen.
+ *   - §5b writes the altered document with nodus_cmt_store_set, the
+ *     production writer, but at a height where no block exists; the
+ *     tip >= 1 branch of the preflight (block 1's header) is another
+ *     test's (test_v2_preflight.c:830-860).
  *   - The linker wrap of nodus_witness_v2_chain_id (CMake: -Wl,--wrap) sees
  *     only calls from OTHER translation units. A call from inside
  *     nodus_witness_v2_claims.c itself (nodus_witness_v2_claim_admit) is
@@ -96,7 +146,9 @@
 #include "v2_genesis_fixture.h"
 
 #include "witness/nodus_witness_cmt_app.h"
+#include "witness/nodus_witness_cmt_store.h"
 #include "witness/nodus_witness_domreg.h"
+#include "witness/nodus_witness_v2_preflight.h"
 #include "witness/nodus_witness_roots_v2.h"
 #include "witness/nodus_witness_rt_evm.h"
 #include "witness/nodus_witness_runtime.h"
@@ -1069,6 +1121,391 @@ static int test_t8_refusals(void) {
     return 0;
 }
 
+/* ── §5b T-8 app_hash under option A ─────────────────────────────────── */
+
+static int has_issue(const nodus_v2_preflight_report_t *r,
+                     nodus_v2_pf_issue_t id) {
+    for (size_t i = 0; i < r->n_issues; i++)
+        if (r->issues[i] == id) return 1;
+    return 0;
+}
+
+/* Replace the stored genesisDoc row by the canonical encoding of `cfg`,
+ * through the production writer (nodus_cmt_store_set). 0 / -1. */
+static int store_doc(nodus_witness_t *w, const nodus_v2_gen_config_t *cfg) {
+    uint8_t *doc = NULL;
+    size_t dlen = 0;
+    if (nodus_witness_v2_gen_v3_encode(cfg, &doc, &dlen) != 0 || !doc)
+        return -1;
+    int ok = -1;
+    nodus_cmt_store_t s;
+    if (nodus_cmt_store_init(&s, w->db, false) == CMT_OK) {
+        ok = (nodus_cmt_store_set(&s, true, NODUS_V2_GEN_GENESIS_DOC_KEY,
+                                  doc, dlen) == CMT_OK) ? 0 : -1;
+        nodus_cmt_store_release(&s);
+    }
+    free(doc);
+    return ok;
+}
+
+/* InitChain (the §4b projection) over the Comet document projected from
+ * `stored`. The request is the honest one — chain id, initial height and
+ * the document's own validator rows — so only the document's app_hash can
+ * make the answer differ. 0 with *rc_out the InitChain verdict / -1 on a
+ * fixture fault. */
+static int init_chain_rc(v2x_chain_t *c, const nodus_v2_gen_config_t *stored,
+                         int *rc_out) {
+    cmt_genesis_doc_t *doc = calloc(1, sizeof(*doc));
+    cmt_genesis_validator_t *gv = calloc(NODUS_V2_GEN_MAX_VALIDATORS,
+                                         sizeof(*gv));
+    cmt_pb_validator_update_t *vals = calloc(NODUS_V2_GEN_MAX_VALIDATORS,
+                                             sizeof(*vals));
+    nodus_cmt_app_ledger_t *app = calloc(1, sizeof(*app));
+    int ret = -1;
+    if (doc && gv && vals && app &&
+        nodus_witness_v2_gen_to_cmt_doc(stored, doc, gv,
+                                        NODUS_V2_GEN_MAX_VALIDATORS) == 0) {
+        nodus_abci_request_init_chain_t req;
+        nodus_abci_response_init_chain_t resp;
+        memset(&req, 0, sizeof(req));
+        for (size_t i = 0; i < doc->validators_len; i++) {
+            vals[i].pub_key = doc->validators[i].pub_key;
+            vals[i].power   = doc->validators[i].power;
+        }
+        memcpy(req.chain_id, c->chain32, 32);
+        req.chain_id_len   = 32;
+        req.initial_height = doc->initial_height;
+        req.validators     = vals;
+        req.validators_len = doc->validators_len;
+        if (nodus_cmt_app_ledger_init(app, c->w, doc) == CMT_OK) {
+            *rc_out = nodus_cmt_app_init_chain(app, &req, &resp);
+            nodus_cmt_app_ledger_release(app);
+            ret = 0;
+        }
+    }
+    free(app);
+    free(vals);
+    free(gv);
+    free(doc);
+    return ret;
+}
+
+static int test_t8_app_hash_under_a(void) {
+    printf("§5b T-8 app_hash under option A: stored reader, preflight, "
+           "InitChain\n");
+    v2x_chain_t c;
+    v2x_cfgbox_t box;
+    CHECK(born_box(&box, 0x00, NULL, 0) == 0, "fixture");
+    OK();
+    CHECK(v2x_chain_open_cfg(&c, "ahA", &box) == 0, "derive and open");
+    OK();
+    CHECK(q1(c.w->db, "SELECT COUNT(*) FROM v2_blocks") == 0,
+          "zero blocks: the preflight takes its n_blocks == 0 branch "
+          "(nodus_witness_v2_preflight.c:350-356)");
+
+    nodus_v2_gen_config_t *honest = calloc(1, sizeof(*honest));
+    nodus_v2_gen_config_t *bad = calloc(1, sizeof(*bad));
+    nodus_v2_gen_alloc_t *ha = NULL, *ba = NULL;
+    CHECK(honest && bad &&
+          nodus_witness_v2_gen_stored_doc(c.w, honest, &ha) == 0 &&
+          honest->config_version == NODUS_V2_GEN_CONFIG_VERSION_V7,
+          "the stored document is the honest version-7 one");
+    OK();
+
+    /* control: before the tamper the preflight does not raise issue 17 */
+    nodus_v2_preflight_report_t r;
+    uint8_t before[64], after[64];
+    memset(&r, 0, sizeof(r));
+    CHECK(nodus_witness_v2_preflight(c.w, &r) == 0, "preflight runs");
+    CHECK(!has_issue(&r, NODUS_V2_PF_GENESIS_APP_HASH_MISMATCH),
+          "control: the honest document raises no app_hash mismatch");
+
+    /* the tamper: one app_hash byte of a version-7 document, re-encoded
+     * canonically and written back */
+    memcpy(bad, honest, sizeof(*bad));
+    bad->app_hash[0] ^= 0x01;
+    CHECK(memcmp(bad->app_hash, honest->app_hash, 64) != 0, "altered");
+    {
+        uint8_t id2[32];
+        CHECK(nodus_witness_v2_gen_chain_id(bad, id2) == 0 &&
+              memcmp(id2, c.chain32, 32) == 0,
+              "an altered app_hash does not move the version-7 chain id");
+    }
+    CHECK(store_doc(c.w, bad) == 0, "the altered document is stored");
+    OK();
+
+    /* (a) the stored reader passes and returns the altered bytes */
+    {
+        nodus_v2_gen_config_t *back = calloc(1, sizeof(*back));
+        nodus_v2_gen_alloc_t *bka = NULL;
+        CHECK(back && nodus_witness_v2_gen_stored_doc(c.w, back, &bka) == 0,
+              "(a) the stored-document reader accepts the altered version-7 "
+              "document (it does not re-derive the app_hash)");
+        OK();
+        CHECK(memcmp(back->app_hash, bad->app_hash, 64) == 0 &&
+              memcmp(back->app_hash, honest->app_hash, 64) != 0,
+              "(a) and it hands back the altered app_hash");
+        CHECK(memcmp(back->chain_id, c.chain32, sizeof(c.chain32)) == 0,
+              "(a) with the chain id unchanged");
+        free(bka);
+        free(back);
+    }
+
+    /* (b) the preflight, read-only */
+    CHECK(v2x_db_digest(c.w, before) == 0, "digest before");
+    memset(&r, 0, sizeof(r));
+    CHECK(nodus_witness_v2_preflight(c.w, &r) == 0, "preflight runs");
+    CHECK(v2x_db_digest(c.w, after) == 0 && memcmp(before, after, 64) == 0,
+          "(b) the preflight wrote nothing");
+    CHECK(has_issue(&r, NODUS_V2_PF_GENESIS_APP_HASH_MISMATCH),
+          "(b) NODUS_V2_PF_GENESIS_APP_HASH_MISMATCH (preflight.c:355-356)");
+    CHECK(!has_issue(&r, NODUS_V2_PF_GENESIS_MALFORMED),
+          "(b) not GENESIS_MALFORMED: the stored reader passed");
+    CHECK(!has_issue(&r, NODUS_V2_PF_CHAIN_ID_DISAGREEMENT),
+          "(b) not CHAIN_ID_DISAGREEMENT: the chain id did not move");
+    CHECK(r.ready == 0, "(b) not ready");
+
+    /* (c) InitChain at height 0: refused on the altered document, accepted
+     * on the honest one with the very same request */
+    {
+        int rc = -12345;
+        CHECK(init_chain_rc(&c, bad, &rc) == 0 && rc == CMT_FAULT,
+              "(c) InitChain refuses the altered document "
+              "(nodus_witness_cmt_app.c:1657-1664)");
+        CHECK(store_doc(c.w, honest) == 0, "the honest document is restored");
+        OK();
+        rc = -12345;
+        CHECK(init_chain_rc(&c, honest, &rc) == 0 && rc == CMT_OK,
+              "(c) control: the same request over the honest document is "
+              "accepted, so the refusal above is the app_hash comparison "
+              "alone");
+    }
+    free(ha);
+    free(ba);
+    free(bad);
+    free(honest);
+    v2x_chain_close(&c);
+    OK();
+    printf("  ok\n");
+    return 0;
+}
+
+/* ── §6 T-4 single use of the switch ids ─────────────────────────────── */
+
+/* The 0x71 approval answer's fact derivation (nodus_witness_chain_config.c:
+ * 2204-2264), transcribed: the height-bound reads for params 7, 8 and 5, the
+ * "any committed row of this id, any effective height" reads (param read at
+ * INT64_MAX, presence == return 0) for the single-use ids, the SYSTEM
+ * runtime's generation, the chain's initial height. 0 / -1. */
+static int cfg_any_row(nodus_witness_t *w, uint8_t id) {
+    uint64_t v = 0;
+    int rc = nodus_chain_config_get_u64(w, id, (uint64_t)INT64_MAX, 0ULL, &v);
+    return rc < 0 ? -1 : (rc == 0 ? 1 : 0);
+}
+
+static int derive_facts(nodus_witness_t *w, uint64_t h,
+                        nodus_cc_state_facts_t *f) {
+    uint64_t v7 = 0, v8 = 0, v5 = 0;
+    const nodus_domain_runtime_t *rt = NULL;
+    memset(f, 0, sizeof(*f));
+    if (nodus_chain_config_get_u64(w, (uint8_t)DNAC_CFG_HF2_ACTIVE, h, 0ULL,
+                                   &v7) < 0 ||
+        nodus_chain_config_get_u64(w, (uint8_t)DNAC_CFG_HF3_ACTIVE, h, 0ULL,
+                                   &v8) < 0 ||
+        nodus_chain_config_get_u64(w, 5, h, 0ULL, &v5) < 0)
+        return -1;
+    f->hf2_active   = (uint8_t)(v7 == DNAC_CFG_HF2_ACTIVE_ON ? 1u : 0u);
+    f->hf3_active   = (uint8_t)(v8 == DNAC_CFG_HF3_ACTIVE_ON ? 1u : 0u);
+    f->gas_price_on = (uint8_t)(v5 != 0ULL ? 1u : 0u);
+    int r9 = cfg_any_row(w, (uint8_t)DNAC_CFG_RULESET_GEN2);
+    int r14 = cfg_any_row(w, (uint8_t)DNAC_CFG_EVM_ACTIVE);
+    int r16 = cfg_any_row(w, 16);
+    int r18 = cfg_any_row(w, (uint8_t)DNAC_CFG_RULESET_GEN_ROLES);
+    int r22 = cfg_any_row(w, (uint8_t)DNAC_CFG_RULESET_GEN_ROOTS);
+    int r23 = cfg_any_row(w, (uint8_t)DNAC_CFG_MLDSA_ACTIVE);
+    int r24 = cfg_any_row(w, (uint8_t)DNAC_CFG_RULESET_GEN_TRIE);
+    int r26 = cfg_any_row(w, (uint8_t)DNAC_CFG_RULESET_GEN_SLASH);
+    int r27 = cfg_any_row(w, (uint8_t)DNAC_CFG_RULESET_GEN_GOV);
+    if (r9 < 0 || r14 < 0 || r16 < 0 || r18 < 0 || r22 < 0 || r23 < 0 ||
+        r24 < 0 || r26 < 0 || r27 < 0)
+        return -1;
+    f->ruleset_gen2_voted         = (uint8_t)r9;
+    f->evm_active_voted           = (uint8_t)r14;
+    f->ruleset_gen_storage_voted  = (uint8_t)r16;
+    f->ruleset_gen_roles_voted    = (uint8_t)r18;
+    f->ruleset_gen_roots_voted    = (uint8_t)r22;
+    f->mldsa_active_voted         = (uint8_t)r23;
+    f->ruleset_gen_trie_voted     = (uint8_t)r24;
+    f->ruleset_gen_slash_voted    = (uint8_t)r26;
+    f->ruleset_gen_gov_voted      = (uint8_t)r27;
+    if (nodus_witness_v2_runtime_for(w, DNA_DOMAIN_SYSTEM, 1, &rt) != 0 ||
+        !rt)
+        return -1;
+    f->judging_generation = rt->generation;
+    if (nodus_witness_v2_chain_initial_height(w, &f->chain_initial_height)
+        != 0)
+        return -1;
+    return 0;
+}
+
+/* the single-use fact of a switch id; NULL for an id whose stateful rule
+ * has none (7, 8: "no stateful rule"; 17: generation >= 2 only —
+ * nodus_witness_chain_config.c:1596-1599, :1570-1580) */
+static uint8_t *voted_field(nodus_cc_state_facts_t *f, uint8_t id) {
+    switch (id) {
+        case 9:  return &f->ruleset_gen2_voted;
+        case 14: return &f->evm_active_voted;
+        case 18: return &f->ruleset_gen_roles_voted;
+        case 22: return &f->ruleset_gen_roots_voted;
+        case 23: return &f->mldsa_active_voted;
+        case 24: return &f->ruleset_gen_trie_voted;
+        case 26: return &f->ruleset_gen_slash_voted;
+        case 27: return &f->ruleset_gen_gov_voted;
+        default: return NULL;
+    }
+}
+
+/* the generation under which the id's stateful rule judges a vote (its
+ * "exactly the base generation" rule); ids with no such rule keep the
+ * chain's own */
+static uint32_t base_generation(uint8_t id, uint32_t real) {
+    switch (id) {
+        case 14: return NODUS_RT_GEN_EVM_BASE;
+        case 18: return NODUS_RT_GEN_STORAGE_BASE;
+        case 22: return NODUS_RT_GEN_ROOTS_BASE;
+        case 24: return NODUS_RT_GEN_TRIE_BASE;
+        case 26: return NODUS_RT_GEN_SLASH_BASE;
+        case 27: return NODUS_RT_GEN_GOV_BASE;
+        default: return real;
+    }
+}
+
+/* Plan T-4, "a vote for any switch id refused (single use)", on the
+ * late-born chain. Every verdict is printed before any assertion can stop
+ * the run, so one failing id does not hide the others. Run LAST: CHECK
+ * latches g_fail and every later OK() would bail. */
+static int test_t4_single_use(void) {
+    printf("§6 T-4 a vote for each switch id on a late-born chain\n");
+    v2x_chain_t c;
+    v2x_cfgbox_t box;
+    CHECK(born_box(&box, 0x00, NULL, 0) == 0, "fixture");
+    OK();
+    CHECK(v2x_chain_open_cfg(&c, "single", &box) == 0, "derive and open");
+    OK();
+    const nodus_v2_gen_config_t *cfg = c.box.cfg;
+    /* a vote at height h for effective h + 7: neither effective nor
+     * effective - 1 is an epoch boundary (E >= 15), effective is >= 257
+     * blocks past the first height (param 14's window), valid_before is
+     * ahead of both. The rules are pure over (facts, these numbers). */
+    const uint64_t h = 40 * E_LEN + 5;
+    const uint64_t eff = h + 7, signed_at = h, vb = eff + 1000, nonce = 1;
+
+    nodus_cc_state_facts_t real;
+    CHECK(derive_facts(c.w, h, &real) == 0, "the facts read from the chain");
+    OK();
+    CHECK(real.judging_generation == BORN,
+          "the SYSTEM registry judges at generation 8");
+    CHECK(real.hf2_active == 1 && real.hf3_active == 1,
+          "the document's param 7 / 8 rows are in force at the vote height");
+    uint64_t act = 99;
+    CHECK(nodus_chain_config_gov_activation(c.w, &act) == 0 && act == 0,
+          "A(HF-11), the param-27 row's effective, is 0 on a late-born "
+          "chain (every row is effective at 0)");
+    OK();
+
+    /* controls: the same bounds and facts admit a vote that is not a switch
+     * id, so a refusal below is about the id and not about the numbers */
+    {
+        const uint64_t v25 = doc_param(cfg, (uint8_t)DNAC_CFG_STORAGE_COPIES);
+        CHECK(v25 != UINT64_MAX, "the document carries the governed row 25");
+        CHECK(nodus_gov_propose_rules((uint8_t)DNAC_CFG_STORAGE_COPIES, v25,
+                                      signed_at, vb, eff, nonce, &real, 0)
+              == 0, "control: GOV_PROPOSE admits an in-range vote for "
+              "governed id 25 under these numbers");
+        CHECK(nodus_chain_config_stateful_rules_ex(
+                  (uint8_t)DNAC_CFG_STORAGE_COPIES, eff, &real) == 0,
+              "control: the stateful rules admit governed id 25");
+        CHECK(nodus_cc_transition_rules((uint8_t)DNAC_CFG_STORAGE_COPIES,
+                                        real.judging_generation, h, act, eff)
+              != 0, "the committee path's transition gate refuses even the "
+              "governed id 25 while A(HF-11) is 0 "
+              "(nodus_witness_chain_config.c:1768)");
+    }
+
+    for (size_t i = 0; i < sizeof(SWITCH_IDS); i++) {
+        const uint8_t id = SWITCH_IDS[i];
+        const uint64_t v = doc_param(cfg, id);
+        char msg[160];
+        uint64_t rows = 0;
+        int have_rows = nodus_chain_config_id_rows(c.w, id, &rows);
+
+        /* stake governance: the full scalar + stateful branch of a DEFINED
+         * id (nodus_witness_chain_config.c:1668-1683) */
+        int gp = nodus_gov_propose_rules(id, v, signed_at, vb, eff, nonce,
+                                         &real, rows);
+        /* committee path: the transition gate, then the stateful rules */
+        int tg = nodus_cc_transition_rules(id, real.judging_generation, h,
+                                           act, eff);
+        int tg_ctl = nodus_cc_transition_rules(id, real.judging_generation,
+                                               h, 1, eff);
+        int st = nodus_chain_config_stateful_rules_ex(id, eff, &real);
+        /* rule (a) isolated: the id's own base generation, every other
+         * precondition met, the single-use fact as read from the chain —
+         * then cleared */
+        nodus_cc_state_facts_t iso = real;
+        iso.judging_generation = base_generation(id, real.judging_generation);
+        iso.hf2_active = iso.hf3_active = iso.gas_price_on = 1;
+        iso.chain_initial_height = 1;
+        uint8_t *vf = voted_field(&iso, id);
+        int fact = vf ? (int)*vf : -1;
+        int iso_real = nodus_chain_config_stateful_rules_ex(id, eff, &iso);
+        int iso_ctl = iso_real;
+        if (vf) {
+            *vf = 0;
+            iso_ctl = nodus_chain_config_stateful_rules_ex(id, eff, &iso);
+        }
+        printf("  id %2u: rows %llu | GOV_PROPOSE %2d | committee gate %2d "
+               "(A=1: %2d) | stateful at gen 8 %2d | single use isolated "
+               "%2d (fact %d), fact cleared %2d\n", (unsigned)id,
+               (unsigned long long)rows, gp, tg, tg_ctl, st, iso_real, fact,
+               iso_ctl);
+
+        snprintf(msg, sizeof(msg), "id %u: exactly one committed row, "
+                 "readable", (unsigned)id);
+        CHECK(have_rows == 0 && rows == 1, msg);
+        snprintf(msg, sizeof(msg), "id %u: defined by generation 8, so "
+                 "GOV_PROPOSE judges it by the full scalar + stateful rules",
+                 (unsigned)id);
+        CHECK(nodus_cc_id_defined(id, real.judging_generation) == 1, msg);
+        snprintf(msg, sizeof(msg), "id %u: GOV_PROPOSE refuses a vote "
+                 "(single use)", (unsigned)id);
+        CHECK(gp != 0, msg);
+        snprintf(msg, sizeof(msg), "id %u: the committee path refuses at "
+                 "the transition gate (A == 0, chain_config.c:1768), and "
+                 "admits it with A == 1", (unsigned)id);
+        CHECK(tg != 0 && tg_ctl == 0, msg);
+        snprintf(msg, sizeof(msg), "id %u: the committee path's stateful "
+                 "rules refuse a vote (single use)", (unsigned)id);
+        CHECK(st != 0, msg);
+        snprintf(msg, sizeof(msg), "id %u: rule (a) isolated at the id's "
+                 "base generation refuses (single use)", (unsigned)id);
+        CHECK(iso_real != 0, msg);
+        if (vf) {
+            snprintf(msg, sizeof(msg), "id %u: the single-use fact read "
+                     "from the chain is 1", (unsigned)id);
+            CHECK(fact == 1, msg);
+            snprintf(msg, sizeof(msg), "id %u: control — the same facts "
+                     "with the single-use fact cleared are admitted, so the "
+                     "refusal above is rule (a) alone", (unsigned)id);
+            CHECK(iso_ctl == 0, msg);
+        }
+    }
+    v2x_chain_close(&c);
+    OK();
+    printf("  ok\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== mainnet genesis WP-2 / WP-4: a chain born at generation "
            "%u ===\n\n", (unsigned)BORN);
@@ -1090,6 +1527,8 @@ int main(void) {
     if (test_t7b_powers())     return 1;
     if (test_t7a_initchain())  return 1;
     if (test_t8_refusals())    return 1;
+    if (test_t8_app_hash_under_a()) return 1;
+    if (test_t4_single_use())  return 1;     /* LAST: prints every verdict */
     if (g_fail) return 1;
     printf("\nALL GENESIS-BORN TESTS PASSED (%d checks)\n", g_checks);
     return 0;
