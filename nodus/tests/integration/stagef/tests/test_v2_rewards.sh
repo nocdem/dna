@@ -188,19 +188,23 @@ stagef_cmt_diff_at_floor "pre-v2-rewards" || exit 2
 # (nodus_witness_v2_settlement_apply reads exactly that one). Prints the
 # members' voter_ids (64 hex = the first 32 bytes of the fingerprint),
 # one per line. Layout: shared/dnac/vset_wire.h — DNA_VSET_HDR_LEN 78,
-# DNA_VSET_ENTRY_LEN 2642, voter_id first in each entry.
+# voter_id first in each entry; the entry length is the snapshot's own
+# (WP-5, a chain born at generation 8 stores ruleset-2 snapshots of
+# 2770-byte entries, ruleset-1 snapshots are 2642: stagef_vset_geometry).
 VSET_HDR=78
-VSET_ENTRY=2642
 members_of() {   # members_of EPOCH_START
-    local n i
+    local n i geo entry
     n=$(sqlite3 "$ref_db" "SELECT active_count FROM validator_set_snapshots
                             WHERE epoch_start = $1;") \
         || die "snapshot($1) read failed"
     case "$n" in ''|*[!0-9]*) die "snapshot($1) is absent on node$REF" ;; esac
     [ "$n" -gt 0 ] || die "snapshot($1) has no member"
+    geo=$(stagef_vset_geometry "$ref_db" "$1") \
+        || die "snapshot($1) on node$REF has a selection_ruleset this scenario does not know (neither 1 nor 2)"
+    entry="${geo% *}"
     for i in $(seq 0 $(( n - 1 ))); do
         sqlite3 "$ref_db" "SELECT lower(hex(substr(snapshot_blob,
-                             $(( VSET_HDR + i * VSET_ENTRY + 1 )), 32)))
+                             $(( VSET_HDR + i * entry + 1 )), 32)))
                              FROM validator_set_snapshots
                             WHERE epoch_start = $1;"
     done

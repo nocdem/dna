@@ -40,6 +40,26 @@
 #   frozen apart from its bond, and counted in its power — on every node
 #   alike.*
 #
+# BORN AT GENERATION 8 (WP-5, STAGEF_BIRTH_GENERATION=8 at bring-up)
+#   The genesis document says `birth_generation = 8`
+#   (stagef_env.sh stagef_birth_generation; unset reads 1 and everything
+#   above is today's scenario, literal for literal). A chain born there holds
+#   node 1's 10M as the HF-6 migration shaped the testnet's: validators.self_stake
+#   is the BOND (the document's STAKE_MIN, 2M by default), the rest is a
+#   self-delegation owned by node 1 (its owner IS its own fingerprint here)
+#   under the validator's id. The scenario then asserts the same five facts
+#   with the generation-4 keys: the validator is named to the CLI by its
+#   validator_id; the delegation row is (delegator_hash = node 1's
+#   fingerprint, validator_hash = the id) and grows by AMOUNT; self_stake
+#   stays the bond; the frozen copy holds (kind 0, owner = the id) = the bond
+#   and (kind 1, owner = node 1) = the self-delegation total; node 1's
+#   total_stake in the first snapshot built from it (ruleset 2, 2770-byte
+#   entries: stagef_vset_geometry) is +AMOUNT. The exact-10M statement
+#   becomes: bond + the self-delegation read before >= 10M.
+#   Extra false-pass mode there: "+AMOUNT in total_stake" is read from the
+#   snapshot's raw stake field, not from the capped power cometbft is told
+#   (the cap, param 20, cannot bind at seven equal validators).
+#
 # WHAT IT REQUIRES
 #   ⚠ A SHORT-EPOCH BINARY, exported BEFORE stagef_up_v2.sh, or it skips
 #   (rc 99):
@@ -110,8 +130,13 @@ AMOUNT=100000000000000                   # 1M NODUS (>= DNAC_MIN_DELEGATION)
 SELF_BOND=1000000000000000               # DNAC_SELF_STAKE_AMOUNT, exact
 MARGIN=100000000000                      # 1 000 NODUS of fee headroom
 VSET_HDR=78                              # shared/dnac/vset_wire.h
-VSET_ENTRY=2642
-VSET_TOTAL_OFF=2624                      # voter_id 32 + pubkey 2592
+# the entry length and the total_stake offset depend on the snapshot's own
+# ruleset (stagef_vset_geometry): 2642 / 2624 under ruleset 1, 2770 / 2752
+# under ruleset 2 — read per snapshot below, never assumed
+# WP-5: the generation the chain was BORN at (the genesis document's
+# birth_generation; 1 when it has none). >= 4: the validator is keyed by its
+# validator_id and owned by node 1 — see "BORN AT GENERATION 8" above.
+BORN=$(stagef_birth_generation)
 
 die() { echo "[FAIL] $*" >&2; exit 1; }
 
@@ -131,6 +156,26 @@ PK=$(xxd -p -c 99999 "$KEYS/nodus.pk")
 FP=$(cat "$KEYS/nodus.fp")
 [ "${#PK}" = 5184 ] && [ "${#FP}" = 128 ] || die "node$NODE's key or fingerprint has the wrong length"
 VOTER="${FP:0:64}"
+# WP-5 — the three things that differ by birth generation: how the validator
+# is NAMED to the CLI (its pubkey below generation 4, its validator_id from
+# it — nodus-cli.c:5307-5332 and :5556), which delegations row is its self-delegation
+# (delegator_pubkey / validator_pubkey below 4; delegator_hash = the owner's
+# fingerprint and validator_hash = the validator_id from 4), and which
+# balance-copy rows carry it (validator_fp = delegator_fp below 4;
+# validator_fp = validator_id, kind-0 owner = validator_id, kind-1 owner =
+# the delegator's fingerprint from 4 — nodus_witness_v2_econ.c:383-470).
+# Generation 1 keeps today's literals.
+if [ "$BORN" -ge 4 ]; then
+    VID=$(sqlite3 "$ref_db" "SELECT lower(hex(pubkey_hash)) FROM validators WHERE lower(hex(pubkey)) = '$PK';" 2>/dev/null || true)
+    [ "${#VID}" = 128 ] || die "node$NODE has no 128-hex validator_id in validators.pubkey_hash (got '${VID:0:20}')"
+    VALIDATOR_ARG="$VID"
+    DELEG_WHERE="lower(hex(delegator_hash)) = '$FP' AND lower(hex(validator_hash)) = '$VID'"
+    COPY_WHERE="validator_fp = X'$VID'"
+else
+    VALIDATOR_ARG="$PK"
+    DELEG_WHERE="lower(hex(delegator_pubkey)) = '$PK' AND lower(hex(validator_pubkey)) = '$PK'"
+    COPY_WHERE="validator_fp = X'$FP' AND owner_fp = X'$FP'"
+fi
 # Every nodus-cli call below holds node $NODE's key; a node refuses a client
 # holding its own key (reflection, 4001 plan 4.4), so they dial the next node.
 # The chain is read from node $REF's database.
@@ -161,6 +206,17 @@ echo "[ok] epoch length $E_LEN, head $head0, pace $pace (worst case ${worst_case
 
 # node 1 must be a BONDED genesis validator (ACTIVE 0 or ELIGIBLE 4 —
 # the DELEGATE target rule) holding exactly the self-bond
+if [ "$BORN" -ge 4 ]; then
+    # Born at generation >= 4 the 10M a genesis validator holds is split at
+    # block 1 into its BOND (the document's param-19 value, read from the
+    # row — STAKE_MIN, 2M NODUS by default) and a self-delegation owned by
+    # the validator's owner for the rest (plan D5, the shape the HF-6
+    # migration writes). Read the bond from the row; the 10M is asserted as
+    # bond + the self-delegation below, once that row is read.
+    SELF_BOND=$(sqlite3 "$ref_db" "SELECT self_stake FROM validators WHERE lower(hex(pubkey)) = '$PK';" 2>/dev/null || true)
+    [[ "$SELF_BOND" =~ ^[0-9]+$ ]] && [ "$SELF_BOND" -gt 0 ] && [ "$SELF_BOND" -lt 1000000000000000 ] \
+        || die "node$NODE's bond '${SELF_BOND:-absent}' is not in (0, 10M) — not a generation-4+ genesis validator row"
+fi
 vrow=$(sqlite3 "$ref_db" "SELECT status || '|' || self_stake || '|' || active_since_block
                             FROM validators WHERE lower(hex(pubkey)) = '$PK';" 2>/dev/null || true)
 case "$vrow" in
@@ -169,7 +225,11 @@ case "$vrow" in
 esac
 asb="${vrow##*|}"
 [ "$asb" -le 1 ] || die "node$NODE is not a GENESIS validator (active_since_block $asb)"
-echo "[ok] node$NODE is a bonded genesis validator with exactly the 10M self-bond"
+if [ "$BORN" -ge 4 ]; then
+    echo "[ok] node$NODE is a bonded genesis validator (validator_id ${VID:0:16}…) holding the bond $SELF_BOND"
+else
+    echo "[ok] node$NODE is a bonded genesis validator with exactly the 10M self-bond"
+fi
 
 stagef_cmt_diff_at_floor "pre-cmt-self-delegate" || exit 2
 
@@ -213,18 +273,24 @@ fi
 
 # ── the BEFORE values (deltas, so a re-run's top-up still proves) ────
 deleg_before=$(sqlite3 "$ref_db" \
-    "SELECT COALESCE(SUM(amount),0) FROM delegations
-      WHERE lower(hex(delegator_pubkey)) = '$PK' AND lower(hex(validator_pubkey)) = '$PK';" \
+    "SELECT COALESCE(SUM(amount),0) FROM delegations WHERE $DELEG_WHERE;" \
     2>/dev/null || echo ERR)
 tot_before=$(sqlite3 "$ref_db" \
     "SELECT total_delegated || '|' || external_delegated FROM validators
       WHERE lower(hex(pubkey)) = '$PK';" 2>/dev/null || echo ERR)
 case "$deleg_before|$tot_before" in *ERR*|*'||'*) die "could not read node$NODE's delegation state" ;; esac
+if [ "$BORN" -ge 4 ]; then
+    # the exact genesis stake, split: bond + the owner's self-delegation
+    # (>= : a re-run on the same cluster has topped the row up already)
+    [ $(( SELF_BOND + deleg_before )) -ge 1000000000000000 ] \
+        || die "node$NODE's bond $SELF_BOND + its self-delegation $deleg_before is below the exact genesis stake 10M — not the generation-4 genesis shape"
+    echo "[ok] node$NODE holds bond $SELF_BOND + self-delegation $deleg_before (>= the exact genesis stake 10M)"
+fi
 
 # ── Stage 1: the self-delegation ─────────────────────────────────────
 dlog="$BASE_DIR/selfdeleg_envelope_dry.log"
 if ! "$CLI" -s 127.0.0.1 -p "$port" v2-envelope delegate \
-       --keys "$KEYS" --validator "$PK" --amount "$AMOUNT" --dry-run > "$dlog" 2>&1; then
+       --keys "$KEYS" --validator "$VALIDATOR_ARG" --amount "$AMOUNT" --dry-run > "$dlog" 2>&1; then
     cat "$dlog" >&2
     die "the self-DELEGATE envelope could not be BUILT (self-check against node $REF failed)"
 fi
@@ -235,7 +301,7 @@ echo "[ok] self-DELEGATE envelope builds and self-checks (dry run, nothing submi
 t0=$(stagef_cmt_tip "$ref_db")
 slog="$BASE_DIR/selfdeleg_envelope.log"
 if ! "$CLI" -s 127.0.0.1 -p "$port" v2-envelope delegate \
-       --keys "$KEYS" --validator "$PK" --amount "$AMOUNT" \
+       --keys "$KEYS" --validator "$VALIDATOR_ARG" --amount "$AMOUNT" \
        --submit "127.0.0.1:$port" > "$slog" 2>&1; then
     cat "$slog" >&2
     die "the self-DELEGATE envelope was REJECTED (CheckTx) — Rule S still in force, or read the log above"
@@ -264,9 +330,7 @@ for n in $(seq 1 "$STAGEF_COMMITTEE_SIZE"); do
     stagef_cmt_wait_height "$db" "$h" 2 >/dev/null \
         || die "node$n never reached height $h (mesh replication stalled)"
     got=$(sqlite3 "$db" \
-        "SELECT (SELECT COALESCE(SUM(amount),0) FROM delegations
-                  WHERE lower(hex(delegator_pubkey)) = '$PK'
-                    AND lower(hex(validator_pubkey)) = '$PK')
+        "SELECT (SELECT COALESCE(SUM(amount),0) FROM delegations WHERE $DELEG_WHERE)
              || '|' || self_stake || '|' || total_delegated || '|' || external_delegated
            FROM validators WHERE lower(hex(pubkey)) = '$PK';" 2>/dev/null || echo ERR)
     [ "$got" = "$row_want" ] || die "node$n: self-delegation|self_stake|total_delegated|external_delegated = '$got', want '$row_want'"
@@ -288,16 +352,18 @@ tot_after=$(sqlite3 "$ref_db" "SELECT total_delegated FROM validators WHERE lowe
 
 # node 1's total_stake in snapshot(E0) as a decimal, "" when not seated
 total_in() {   # total_in DB EPOCH_START
-    local db="$1" e0="$2" n i vid hex
+    local db="$1" e0="$2" n i vid hex geo entry toff
     n=$(sqlite3 "$db" "SELECT active_count FROM validator_set_snapshots WHERE epoch_start = $e0;" 2>/dev/null || true)
     case "$n" in ''|*[!0-9]*) die "snapshot($e0) is absent on $db" ;; esac
+    geo=$(stagef_vset_geometry "$db" "$e0") || die "snapshot($e0) on $db has a selection_ruleset this scenario does not know (neither 1 nor 2)"
+    entry="${geo% *}"; toff="${geo#* }"
     for i in $(seq 0 $(( n - 1 ))); do
         vid=$(sqlite3 "$db" "SELECT lower(hex(substr(snapshot_blob,
-                              $(( VSET_HDR + i * VSET_ENTRY + 1 )), 32)))
+                              $(( VSET_HDR + i * entry + 1 )), 32)))
                               FROM validator_set_snapshots WHERE epoch_start = $e0;")
         if [ "$vid" = "$VOTER" ]; then
             hex=$(sqlite3 "$db" "SELECT hex(substr(snapshot_blob,
-                                   $(( VSET_HDR + i * VSET_ENTRY + VSET_TOTAL_OFF + 1 )), 8))
+                                   $(( VSET_HDR + i * entry + toff + 1 )), 8))
                                    FROM validator_set_snapshots WHERE epoch_start = $e0;")
             echo "$(( 16#$hex ))"
             return 0
@@ -317,8 +383,8 @@ for n in $(seq 1 "$STAGEF_COMMITTEE_SIZE"); do
         || die "node$n never reached height $target"
     got=$(sqlite3 "$db" \
         "SELECT kind || '|' || amount FROM v2_balance_copy
-          WHERE epoch_start = $nb AND validator_fp = X'$FP' AND owner_fp = X'$FP'
-          ORDER BY owner_fp ASC, kind ASC;" 2>/dev/null || echo ERR)
+          WHERE epoch_start = $nb AND $COPY_WHERE
+          ORDER BY kind ASC;" 2>/dev/null || echo ERR)
     [ "$got" = "$copy_want" ] \
         || die "node$n: copy($nb) rows owned by node$NODE under node$NODE = '$(printf '%s' "$got" | tr '\n' ' ')', want '$(printf '%s' "$copy_want" | tr '\n' ' ')'"
 done

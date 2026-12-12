@@ -99,10 +99,28 @@
 #   `claim->nullifier` at the ledger, not the client's `tx_hash`, so it
 #   was never the trap Defect 1 is.)
 #
+# BORN AT GENERATION 8 (WP-5, STAGEF_BIRTH_GENERATION=8 at bring-up)
+#   The genesis document says `birth_generation = 8`
+#   (stagef_env.sh stagef_birth_generation reads it; unset reads 1 and
+#   every line above and below is today's scenario). On such a chain the
+#   exact-10M `v2-envelope stake` is refused by the CLI (nodus-cli.c:5536)
+#   and the chain: a validator is an OWNER (the staker) bonding a separate
+#   consensus key that consents. The same property is then proven with the
+#   generation-4 layout: `name register` (HF-8's name rule is in force from
+#   block 1), a fresh consensus key KS (stagef_hf6_owner.sh), `validator
+#   consent --op stake`, `v2-envelope stake2 --bond STAKE_MIN` (2M NODUS) —
+#   all seven nodes apply it identically, and the new validator row (key KS,
+#   owner = the staker, bond STAKE_MIN) is on 7/7. Compile flags: the
+#   bring-up's (an EVM build whose epoch length has a D7 / D8 literal).
+#   Extra false-pass mode there: the consensus key is a fresh identity no
+#   node runs, so the validator never signs (as the generation-1 bond never
+#   did) — only the apply and the row are proven, not that it could vote.
+#
 # WHAT IT LEAVES BEHIND
 #   Node 3's allocation is claimed and its leaf is spent forever. Part of
 #   it is bonded into a validator record that stays. Two blocks, not one.
-#   Nothing is killed or restarted.
+#   Nothing is killed or restarted. Born at generation 8: also one name
+#   ('stakeruserv2') owned by v2user and $BASE_DIR/v2stake_ks (the key KS).
 #
 # HOW IT CAN LIE
 #   - **A second run FAILS on the claim, correctly** — the leaf is spent.
@@ -173,6 +191,13 @@ REF=1
 CONF="$BASE_DIR/v2_genesis.conf"
 CLI="${STAGEF_NODUSCLI_BIN:-$STAGEF_REPO_ROOT/nodus/build/nodus-cli}"
 BOND=1000000000000000      # DNAC_SELF_STAKE_AMOUNT — the exact genesis bond
+# WP-5: a chain BORN at generation >= 4 (STAGEF_BIRTH_GENERATION=8 at bring-up,
+# recorded in the genesis document) refuses the legacy exact-10M `stake`; the
+# staker bonds the chain's STAKE_MIN with `stake2` (DNAC_HF6_STAKE_MIN_DEFAULT,
+# 2M NODUS — the document's param-19 row is the compiled default, the bring-up
+# writes no [param] block). The generation-1 path below is untouched.
+BORN=$(stagef_birth_generation)
+BOND2=200000000000000
 COMMISSION=500
 
 die() { echo "[FAIL] $*" >&2; exit 1; }
@@ -285,6 +310,7 @@ echo "[ok] the user identity funded by its own claim (tip $t0 -> $t1, live tip w
 # (shared/dnac/env_wire.h intent_id preimage), so a block landing
 # between a dry run and the submit would give the two builds DIFFERENT
 # intent_ids and an unwinnable wait (a false RED at 20 heights).
+if [ "$BORN" -lt 4 ]; then
 dlog="$BASE_DIR/v2stake_envelope_dry.log"
 if ! "$CLI" -s 127.0.0.1 -p "$port" v2-envelope stake \
        --keys "$keys" --bond "$BOND" --commission "$COMMISSION" \
@@ -306,6 +332,61 @@ fi
 intent_id=$(awk '/^ *intent_id=/{sub(/^ *intent_id=/,""); print}' "$slog")
 [ "${#intent_id}" = 128 ] || die "could not read a 64-byte intent_id from the stake SUBMIT output"
 echo "[ok] stake envelope APPROVED into the mempool (bond=$BOND commission=${COMMISSION}bps, intent_id=${intent_id:0:16}...)"
+else
+# ── BORN AT GENERATION >= 4 (mainnet genesis tool, WP-5): the chain refuses
+# the legacy `stake` layout (nodus-cli.c:5536 "the chain refuses the legacy
+# `v2-envelope stake` layout; use `v2-envelope stake2`") and a validator is
+# an OWNER bonding a SEPARATE consensus key that consents. Three steps, each
+# the pattern of test_cmt_hf8_gen5.sh (":690-712", ":1049-1078"):
+#   (a) HF-8 is in force from block 1 on a late-born chain (param 17 is a
+#       switch row at height 0), so the staker needs an on-chain NAME —
+#       `name register` first (a 6+ character name, the cheap price tier);
+#   (b) a fresh consensus key KS (the harness's own identity maker,
+#       stagef_hf6_owner.sh: ANY nodus-server build generates it) consents
+#       to this owner with `validator consent --op stake`;
+#   (c) `v2-envelope stake2 --keys <owner> --consent <file> --bond <STAKE_MIN>`.
+# The new validator's key is KS, not the staker's node-style identity: the
+# eighth validator runs no node, exactly as the generation-1 bond did.
+S_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+STAKER_FP="$destfp"
+NAME_S="stakeruserv2"
+nlog="$BASE_DIR/v2stake_name.log"
+if ! "$CLI" -s 127.0.0.1 -p "$port" name register "$NAME_S" --keys "$keys" \
+       --submit "127.0.0.1:$port" > "$nlog" 2>&1; then
+    cat "$nlog" >&2
+    die "name register $NAME_S from the staker failed (see $nlog) — HF-8 needs a named staker on a late-born chain"
+fi
+hn=$(stagef_cmt_wait_row "$sdb" \
+    "SELECT COUNT(*) FROM v2_names WHERE name = CAST('$NAME_S' AS BLOB)
+       AND lower(hex(owner)) = lower('$STAKER_FP');" 4) && wrc=0 || wrc=$?
+[ "$wrc" = 0 ] || die "the v2_names row '$NAME_S' -> the staker did not land (wait rc=$wrc, tip $hn)"
+echo "[ok] the staker registered '$NAME_S' (tip $hn): HF-8's name rule is satisfied"
+
+kslog="$BASE_DIR/v2stake_consensus_key.log"
+bash "$S_DIR/stagef_hf6_owner.sh" "$BASE_DIR/v2stake_ks" "$STAGEF_NODUS_BIN" > "$kslog" 2>&1 \
+    || { cat "$kslog" >&2; die "could not generate the fresh consensus key (see $kslog)"; }
+KS_ID="$BASE_DIR/v2stake_ks/identity"
+[ -s "$KS_ID/nodus.pk" ] && [ -s "$KS_ID/nodus.sk" ] || die "the fresh consensus key has no nodus.pk / nodus.sk"
+KS_PK=$(xxd -p -c 99999 "$KS_ID/nodus.pk")
+t_c=$(tip)
+clog="$BASE_DIR/v2stake_consent.log"
+consent="$BASE_DIR/v2stake_consent.bin"
+"$CLI" -s 127.0.0.1 -p "$port" -i "$KS_ID" validator consent --op stake \
+    --owner "$STAKER_FP" --expiry $(( t_c + 300 )) --out "$consent" > "$clog" 2>&1 \
+    || { cat "$clog" >&2; die "the consent of the fresh key for ${STAKER_FP:0:16}… was refused (see $clog)"; }
+[ -s "$consent" ] || die "the consent file $consent is empty"
+
+slog="$BASE_DIR/v2stake_envelope.log"
+if ! "$CLI" -s 127.0.0.1 -p "$port" v2-envelope stake2 \
+       --keys "$keys" --consent "$consent" --bond "$BOND2" --commission "$COMMISSION" \
+       --submit "127.0.0.1:$port" > "$slog" 2>&1; then
+    cat "$slog" >&2
+    die "stake2 envelope was REJECTED (CheckTx admission failed) — read the log above BEFORE assuming consensus"
+fi
+intent_id=$(awk '/^ *intent_id=/{sub(/^ *intent_id=/,""); print; exit}' "$slog")
+[ "${#intent_id}" = 128 ] || die "could not read a 64-byte intent_id from the stake2 SUBMIT output"
+echo "[ok] stake2 envelope APPROVED into the mempool (owner ${STAKER_FP:0:16}…, consensus key ${KS_PK:0:16}…, bond=$BOND2 commission=${COMMISSION}bps, intent_id=${intent_id:0:16}...)"
+fi
 
 # The chain must move AT ALL after the stake submission (liveness only —
 # NOT proof the stake itself was included; without SOME delta here the
@@ -369,6 +450,21 @@ for n in $(seq 1 "$STAGEF_COMMITTEE_SIZE"); do
     fi
 done
 echo "[ok] validator table identical on all $STAGEF_COMMITTEE_SIZE nodes ($first)"
+if [ "$BORN" -ge 4 ]; then
+    # the new validator is keyed by validator_id and owned by the staker:
+    # exactly one validators row whose pubkey is KS, joined to a
+    # v2_validator_roles row naming the staker as owner (hf8_gen5 :1082-1088),
+    # with the bond the envelope carried (STAKE_MIN; self-delegation none)
+    for n in $(seq 1 "$STAGEF_COMMITTEE_SIZE"); do
+        got=$(sqlite3 "$(stagef_node_chain_db "$n")" \
+            "SELECT COUNT(*) || ':' || COALESCE(MIN(v.self_stake), -1) FROM validators v
+               JOIN v2_validator_roles r ON r.validator_id = v.pubkey_hash
+              WHERE lower(hex(r.owner_fp)) = lower('$STAKER_FP')
+                AND lower(hex(v.pubkey)) = '$KS_PK';" 2>/dev/null || echo ERR)
+        [ "$got" = "1:$BOND2" ] || die "node$n: the new validator (owner the staker, key KS) reads '$got', want '1:$BOND2'"
+    done
+    echo "[ok] 7/7: one validator owned by the staker with the consensus key KS, bond $BOND2 raw (the chain's STAKE_MIN)"
+fi
 
 stagef_sentinel ASSERT_RUN   # the terminal assertion is next
 stagef_cmt_diff_at_floor "post-v2-stake" || exit 2

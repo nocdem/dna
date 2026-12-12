@@ -54,6 +54,24 @@
 #   rotate out. The cost is honesty about what the value proves: see HOW
 #   IT CAN LIE.
 #
+# BORN AT GENERATION 8 (WP-5, STAGEF_BIRTH_GENERATION=8 at bring-up)
+#   The committee-approved path this scenario drives does not exist on a
+#   chain born at generation 8: the param-27 row sits at height 0, the
+#   transition gate answers "activation height unknown" and fails closed
+#   (nodus_witness_chain_config.c:1765-1768, called from :2121), so every
+#   seat refuses the proposal (":2124 the committee-approved path is closed
+#   for this change"). The scenario then runs the vote path the chain has —
+#   `nodus-cli governance propose` then six `governance vote yes` — with
+#   the same parameter (TARGET_ACTIVE_COUNT) and value (32): the proposal
+#   row and the vote rows are asserted identical 7/7, and no committee row
+#   exists before the tally. The row a PASSED proposal commits (status 3,
+#   commit_block = the tally block) is asserted only when the build's voting
+#   window — read from the CLI's usage text — is <= 100 blocks (a
+#   -DDNAC_GOV_WINDOW_BLOCKS=45 short-epoch build); on the production
+#   window (17 280 blocks) the scenario prints MISSING COVERAGE and exits 99
+#   (never a pass). Unset STAGEF_BIRTH_GENERATION reads 1: everything below
+#   is today's scenario, untouched.
+#
 # WHAT IT REQUIRES
 #   ⚠ **A SHORT-GRACE BINARY. Both halves, or it skips.**
 #     compile: -DDNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS=15
@@ -166,6 +184,130 @@ fi
 
 tip0=$(stagef_cmt_tip "$ref_db")
 [ "$tip0" -ge 0 ] || die "no Comet block on node$REF yet"
+
+# ── BORN AT GENERATION 8 (WP-5; see the header) ─────────────────────
+# The committee-approved path below does not exist on such a chain: the
+# param-27 row is at height 0, nodus_chain_config_gov_activation answers 0
+# and nodus_cc_transition_rules fails closed on a generation >= 8 chain
+# with no known activation height (nodus_witness_chain_config.c:1765-1768),
+# so every seat refuses "the committee-approved path is closed for this
+# change (HF-11 transition)" (:2121-2127). The vote path IS the stake-
+# weighted `governance propose | vote` (HF-11), which this branch runs with
+# the same parameter and value: the proposal and the votes land identically
+# on 7/7; the TALLY — the row a passed proposal commits — happens a voting
+# window later (the CLI's own usage text names it; 17 280 blocks on a
+# production-window build) and is asserted only when that window is short
+# enough to pump through (<= 100 blocks); otherwise the scenario says so
+# and exits 99. Below generation 8 nothing here runs.
+BORN=$(stagef_birth_generation)
+if [ "$BORN" -ge 8 ]; then
+    GOV_LOG="$BASE_DIR/cc_born"
+    mkdir -p "$GOV_LOG"
+    E_LEN="${STAGEF_EPOCH_LENGTH:-720}"
+    usage_out=$(timeout 60 "$CLI" -s 127.0.0.1 -p 14999 governance propose 2>&1 || true)
+    WINDOW=$(sed -n 's/.*The vote lasts \([0-9][0-9]*\) blocks.*/\1/p' <<< "$usage_out" | head -1)
+    [[ "$WINDOW" =~ ^[0-9]+$ ]] || { printf '%s\n' "$usage_out" >&2; die "the CLI's 'governance propose' usage names no voting window — not an HF-11 build"; }
+    tool_cfg() {   # NODE -> the two-key tool config naming that node's identity and data dir (the wrapper adds --config for `chain-config propose` only)
+        local nd f; nd="$(stagef_node_dir "$1")"; f="$nd/cli-tool-ccborn.json"
+        printf '{"identity_path": "%s", "data_path": "%s"}\n' "$nd/identity" "$nd/data" > "$f"
+        echo "$f"
+    }
+    gov_cli() {    # NODE LOG ARGS... — nodus-cli governance ..., own node, own key (test_cmt_hf11.sh)
+        local n="$1" log="$2" grc=0; shift 2
+        "$CLI" -s 127.0.0.1 -p "$(stagef_tcp_port "$n")" -i "$(stagef_node_dir "$n")/identity" governance "$@" \
+            --config "$(tool_cfg "$n")" > "$log" 2>&1 || grc=$?
+        cat "$log"
+        [ "$grc" = 0 ] || die "nodus-cli governance $1 on node$n exited $grc (see $log)"
+    }
+    gov_dump() {   # NODE -> proposals (key:status:height:value) and votes (key:option:height), ascending
+        sqlite3 "$(stagef_node_chain_db "$1")" \
+            "SELECT 'p|' || hex(pkey) || ':' || status || ':' || proposal_height || ':' || new_value FROM v2_gov_proposals ORDER BY pkey;
+             SELECT 'v|' || hex(pkey) || ':' || opt || ':' || vote_height FROM v2_gov_votes ORDER BY pkey;" 2>/dev/null || echo ERR
+    }
+    same_gov() {   # LABEL — the governance rows identical on every node; sets GOV_REF
+        local label="$1" n first="" d
+        for n in $(seq 1 "$STAGEF_COMMITTEE_SIZE"); do
+            d=$(gov_dump "$n"); [ "$d" != ERR ] || die "$label: node$n's governance tables are unreadable"
+            if [ -z "$first" ]; then first="$d"; GOV_REF="$d"
+            elif [ "$d" != "$first" ]; then die "$label: node$n's governance rows DIFFER from node1's"; fi
+        done
+    }
+    # SAFETY-class parameter: the effective height must clear the tally block
+    # (proposal height + WINDOW) by the SAFETY grace; the proposal lands within
+    # a few blocks of the tip read here, 100 blocks of margin cover it
+    # (test_cmt_hf11.sh does the same arithmetic, ":797-801").
+    EFF=$(( tip0 + 1 + WINDOW + 1 + STAGEF_CC_GRACE_SAFETY + 100 ))
+    while [ $(( EFF % E_LEN )) = 0 ] || [ $(( (EFF - 1) % E_LEN )) = 0 ]; do EFF=$(( EFF + 1 )); done
+    KEY=$(printf '%08x%016x' 4 "$EFF" | tr 'a-f' 'A-F')
+    echo "[ok] born at generation $BORN: node$REF at tip $tip0 proposes TARGET_ACTIVE_COUNT=32 effective $EFF through \`governance propose\` (voting window $WINDOW blocks)"
+    stagef_cmt_diff_at_floor "pre-cc-propose" || exit 2
+    gov_cli "$REF" "$GOV_LOG/propose.log" propose --param-id 4 --value 32 --effective "$EFF"
+    row_h=$(stagef_cmt_wait_row "$ref_db" \
+        "SELECT COUNT(*) FROM v2_gov_proposals WHERE hex(pkey) = '$KEY';") \
+        || { rc=$?; [ "$rc" -eq 1 ] && die "stalled waiting for the proposal row"; \
+             die "the proposal row did not land within the height budget (dropped, not delayed)"; }
+    for n in $(seq 1 "$STAGEF_COMMITTEE_SIZE"); do
+        stagef_cmt_wait_height "$(stagef_node_chain_db "$n")" "$row_h" 3 >/dev/null \
+            || die "node$n never reached height $row_h (mesh replication stalled)"
+    done
+    same_gov "proposal landed"
+    [ "$(grep -c '^p|' <<< "$GOV_REF")" = 1 ] || die "expected exactly one proposal row, got: $GOV_REF"
+    PROP_H=$(sed -n "s/^p|$KEY:[0-9]*:\\([0-9]*\\):.*/\\1/p" <<< "$GOV_REF")
+    [[ "$PROP_H" =~ ^[0-9]+$ ]] || die "could not read the proposal height from: $GOV_REF"
+    T_TALLY=$(( PROP_H + WINDOW ))
+    [ "$EFF" -ge $(( T_TALLY + 1 + STAGEF_CC_GRACE_SAFETY )) ] \
+        || die "internal: effective $EFF is below the tally block $T_TALLY + 1 + grace $STAGEF_CC_GRACE_SAFETY (the proposal landed later than the margin allowed)"
+    echo "[ok] the proposal row (height $PROP_H, tally block $T_TALLY) is identical on $STAGEF_COMMITTEE_SIZE/$STAGEF_COMMITTEE_SIZE"
+    for n in $(seq 1 $(( STAGEF_COMMITTEE_SIZE - 1 ))); do
+        gov_cli "$n" "$GOV_LOG/vote_node$n.log" vote --param-id 4 --effective "$EFF" --option yes
+    done
+    vote_h=$(stagef_cmt_wait_row "$ref_db" \
+        "SELECT CASE WHEN COUNT(*) = $(( STAGEF_COMMITTEE_SIZE - 1 )) THEN 1 ELSE 0 END FROM v2_gov_votes;") \
+        || { rc=$?; [ "$rc" -eq 1 ] && die "stalled waiting for the vote rows"; die "the vote rows did not all land within the height budget"; }
+    for n in $(seq 1 "$STAGEF_COMMITTEE_SIZE"); do
+        stagef_cmt_wait_height "$(stagef_node_chain_db "$n")" "$vote_h" 3 >/dev/null \
+            || die "node$n never reached height $vote_h (mesh replication stalled)"
+    done
+    same_gov "votes landed"
+    [ "$(grep -c '^v|' <<< "$GOV_REF")" = $(( STAGEF_COMMITTEE_SIZE - 1 )) ] \
+        || die "expected $(( STAGEF_COMMITTEE_SIZE - 1 )) vote rows (nodes 1-$(( STAGEF_COMMITTEE_SIZE - 1 )) yes), got: $GOV_REF"
+    echo "[ok] $(( STAGEF_COMMITTEE_SIZE - 1 )) vote rows identical on $STAGEF_COMMITTEE_SIZE/$STAGEF_COMMITTEE_SIZE"
+    # the committee-approved path is closed: no committee row for param 4 at EFF was committed
+    [ "$(sqlite3 "$ref_db" "SELECT COUNT(*) FROM chain_config_history WHERE param_id = 4 AND effective_block = $EFF;")" = 0 ] \
+        || die "a chain_config_history row (4, $EFF) exists before the tally block $T_TALLY — it did not come from the vote"
+    if [ "$WINDOW" -gt 100 ]; then
+        stagef_sentinel ASSERT_RUN
+        stagef_cmt_diff_at_floor "post-cc-propose" || exit 2
+        echo "[MISSING COVERAGE] the tally and the row it commits: the voting window is $WINDOW blocks (> 100) — the proposal and the votes landed 7/7, the"
+        echo "       passed proposal's chain_config_history row appears only at block $T_TALLY. A build with -DDNAC_GOV_WINDOW_BLOCKS=45 on a short-epoch chain reaches it."
+        echo "[SKIP] born at generation $BORN, voting window $WINDOW: the committed-row clause did not run — exiting 99 (a skip is not a pass)"
+        exit 99
+    fi
+    stagef_cmt_advance_to "$ref_db" $(( T_TALLY + 1 )) 4 >/dev/null || die "the chain did not reach the tally block $T_TALLY + 1"
+    first=""; rows=""
+    for n in $(seq 1 "$STAGEF_COMMITTEE_SIZE"); do
+        stagef_cmt_wait_height "$(stagef_node_chain_db "$n")" $(( T_TALLY + 1 )) 3 >/dev/null || die "node$n never reached height $(( T_TALLY + 1 ))"
+        st=$(sqlite3 "$(stagef_node_chain_db "$n")" "SELECT status FROM v2_gov_proposals WHERE hex(pkey) = '$KEY';" 2>/dev/null || echo ERR)
+        [ "$st" = 3 ] || die "node$n: the proposal has status '$st' after its tally block, expected 3 (passed: 6/7 of the power voted yes)"
+        r=$(sqlite3 "$(stagef_node_chain_db "$n")" \
+            "SELECT new_value || ':' || commit_block || ':' || hex(tx_hash) FROM chain_config_history WHERE param_id = 4 AND effective_block = $EFF;" 2>/dev/null || echo ERR)
+        rows="$rows node$n=$r"
+        if [ -z "$first" ]; then first="$r"
+        elif [ "$r" != "$first" ]; then die "the chain_config_history row DIFFERS across nodes:$rows"; fi
+    done
+    case "$first" in ""|ERR) die "no chain_config_history row (4, $EFF) after the tally";; esac
+    [ "${first%%:*}" = 32 ] || die "the committed row carries value ${first%%:*}, expected 32"
+    cb="${first#*:}"; cb="${cb%%:*}"
+    [ "$cb" = "$T_TALLY" ] || die "the row's commit_block is $cb, expected the tally block $T_TALLY"
+    echo "[ok] the proposal PASSED on 7/7 (status 3) and its row (4, $EFF, value 32, commit_block $cb) is byte-identical on 7/7"
+    stagef_sentinel ASSERT_RUN
+    stagef_cmt_diff_at_floor "post-cc-propose" || exit 2
+    stagef_sentinel PASS
+    echo ""
+    echo "[PASS] born at generation $BORN: \`governance propose\` + six yes votes passed their window and committed a"
+    echo "       byte-identical chain_config_history row on all $STAGEF_COMMITTEE_SIZE nodes (the committee-approved path being closed on such a chain)."
+    exit 0
+fi
 # TARGET_ACTIVE_COUNT is a SAFETY-CRITICAL param
 # (nodus_chain_config_grace_for_param) — the grace floor is
 # STAGEF_CC_GRACE_SAFETY blocks past the candidate height. Generous
