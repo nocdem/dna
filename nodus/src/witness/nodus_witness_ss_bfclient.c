@@ -166,6 +166,7 @@ void nss_bf_client_pump(nss_bf_client_t *c, const nss_bf_io_t *io)
 {
     if (!c || !io || !io->send || !io->has_peer || !io->peers) return;
     char ids[NSS_BFC_PEERS_MAX][NSS_BFC_PEER_CAP];
+    memset(ids, 0, sizeof(ids));          /* rows are copied whole below */
     size_t n = io->peers(io->ctx, ids, NSS_BFC_PEERS_MAX);
     int64_t hi[NSS_BFC_PEERS_MAX];
     for (size_t i = 0; i < n; i++) {
