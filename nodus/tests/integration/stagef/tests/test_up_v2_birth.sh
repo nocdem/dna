@@ -272,9 +272,14 @@ run_up none
 CONF_UNSET="$UP_BASE/v2_genesis.conf"
 key_set "$CONF_UNSET" > "$WORK/keys_unset"
 grep -q '^config_version *= 5$' "$CONF_UNSET" || die "unset: config_version is not 5"
-for k in birth_generation owner unlock_block; do
+for k in birth_generation unlock_block; do
     grep -q "^$k" "$CONF_UNSET" && die "unset: the document carries '$k'"
 done
+# `owner` is a version-7 key only inside [validator]; the version-5 document
+# already carries `owner` in the multisig [output] (stagef_up_v2.sh, the
+# MSIG_ADDR output), so only a validator-block owner is a new key here
+[ "$(awk '/^\[validator\]/{v=1; next} /^\[/{v=0} v && $1=="owner"{n++} END{print n+0}' "$CONF_UNSET")" = 0 ] \
+    || die "unset: a [validator] block carries 'owner'"
 ! grep -q 'app-hash' "$UP_OUT" || die "unset: the bring-up output names an app-hash"
 [ ! -e "$UP_BASE/v2_genesis_app_hash" ] || die "unset: v2_genesis_app_hash exists"
 ! grep -q 'birth generation' "$UP_OUT" || die "unset: the bring-up printed a birth-generation line"
