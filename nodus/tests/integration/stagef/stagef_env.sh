@@ -91,7 +91,10 @@ export STAGEF_MODE STAGEF_MIXEDW_SPLIT_NODES STAGEF_MIXEDS_SPLIT_NODES
 export STAGEF_MIXED_SPLIT_NODES
 
 # Pointer file — stagef_up_v2.sh writes, stagef_down.sh reads+removes.
-STAGEF_POINTER=/tmp/stagef_current
+# Overridable ONLY so the hermetic bring-up test (tests/test_up_v2_birth.sh,
+# which runs stagef_up_v2.sh against a stub server) cannot touch a real
+# run's pointer; every harness run leaves it unset, which is the old line.
+STAGEF_POINTER="${STAGEF_POINTER:-/tmp/stagef_current}"
 export STAGEF_POINTER
 
 # BASE_DIR is either passed in as env (when stagef_up_v2.sh creates it)
@@ -1726,4 +1729,96 @@ stagef_network_file_pin() {
     f="$(stagef_network_file)"
     [ -f "$f" ] || { echo ""; return 0; }
     sed -n 's/^[[:space:]]*"v2_genesis_pin":[[:space:]]*"\([0-9a-fA-F]*\)".*/\1/p' "$f" | head -1
+}
+
+# ──────────────────────────────────────────────────────────────────────
+# MAINNET GENESIS TOOL, WP-5 (plan docs/plans/approved/2026-12-11-mainnet-
+# genesis.md) — a chain BORN at a rule-set generation
+# ──────────────────────────────────────────────────────────────────────
+
+# stagef_birth_generation — the rule-set generation the running chain was
+# born at: the `birth_generation` key of $BASE_DIR/v2_genesis.conf (a
+# version-7 document, written by stagef_up_v2.sh when STAGEF_BIRTH_
+# GENERATION=8), 1 when the file has none (the version-5 document of every
+# bring-up before and without the knob). Read from the file the fleet was
+# derived from, never from the environment: a scenario run with --scenarios
+# from another shell must see what the cluster was born with. No RPC, no
+# output beyond the number.
+stagef_birth_generation() {
+    local conf="${BASE_DIR:-}/v2_genesis.conf" g=""
+    if [ -f "$conf" ]; then
+        g=$(sed -n 's/^birth_generation[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$conf" | head -1)
+    fi
+    echo "${g:-1}"
+}
+
+# stagef_vset_geometry DB EPOCH_START — "ENTRY_LEN TOTAL_STAKE_OFFSET" of the
+# stored validator-set snapshot, chosen by the snapshot's own
+# selection_ruleset (header bytes 11-14, u32 BE; shared/dnac/vset_wire.h):
+#   ruleset 1  2642 2624   voter_id 32 | pubkey 2592 | total_stake 8 | self_bond 8 |
+#                          commission 2
+#   ruleset 2  2770 2752   voter_id 32 | validator_id 64 | owner_fp 64 |
+#                          consensus_pk 2592 | total_stake 8 | self_bond 8 |
+#                          commission 2
+# Source: dna_vset_encode_ex, shared/dnac/vset_wire.c:231-248 (the order the
+# ruleset-2 bytes are written in) and vset_wire.h:60-90. voter_id is the first
+# 32 bytes of an entry in both. Prints nothing and returns 1 when the snapshot
+# is absent or its ruleset is neither 1 nor 2 (a caller must not guess a
+# layout).
+stagef_vset_geometry() {
+    local db="$1" e0="$2" rs
+    rs=$(sqlite3 "$db" "SELECT hex(substr(snapshot_blob, 11, 4)) FROM validator_set_snapshots
+                         WHERE epoch_start = $e0;" 2>/dev/null || true)
+    case "$rs" in
+        00000001) echo "2642 2624" ;;
+        00000002) echo "2770 2752" ;;
+        *) return 1 ;;
+    esac
+}
+
+# stagef_check_fleet_app_hash LOG... — plan section 13 C-1, version 7 only.
+# Each LOG is one node's derivation output (stagef_up_v2.sh's
+# $BASE_DIR/node<N>/derive.log). A version-7 chain id does NOT contain the
+# genesis app_hash, so two nodes can print the same chain id and still hold
+# different genesis state; the ceremony prints the persisted document's
+# `app-hash <128 lowercase hex>` (64 bytes, NODUS_V2_GEN_APP_HASH_LEN,
+# nodus_witness_v2_gen.h:387; nodus_node_config_witness.c prints it on a
+# rerun too). Returns 0 only when EVERY log carries exactly one such line,
+# with exactly one field after the tag, 128 lowercase hex, and all are equal.
+# Otherwise prints the first reason on stderr (naming the log) and returns 1.
+# Called by stagef_up_v2.sh BEFORE any node is spawned; never called for
+# versions 5 and 6 (their ceremony prints no app-hash line).
+stagef_check_fleet_app_hash() {
+    local log tag h extra first="" first_log="" n
+    if [ $# -lt 1 ]; then
+        echo "[FAIL] app-hash check: no derivation log was given" >&2
+        return 1
+    fi
+    for log in "$@"; do
+        if [ ! -f "$log" ]; then
+            echo "[FAIL] app-hash check: $log does not exist" >&2
+            return 1
+        fi
+        n=$(grep -c '^app-hash' "$log" || true)
+        if [ "$n" != 1 ]; then
+            echo "[FAIL] app-hash check: $log carries $n 'app-hash' line(s), want exactly 1 — a version-7 chain id does not contain the app-hash, so a node that printed none (or two) cannot be compared with the fleet" >&2
+            return 1
+        fi
+        tag=""; h=""; extra=""
+        read -r tag h extra < <(grep '^app-hash' "$log")
+        if [ "$tag" != "app-hash" ] || [ -n "$extra" ] || [[ ! "$h" =~ ^[0-9a-f]{128}$ ]]; then
+            echo "[FAIL] app-hash check: the app-hash line of $log is malformed (want 'app-hash <128 lowercase hex>'): '${h:0:40}…' (${#h} chars${extra:+, trailing field})" >&2
+            return 1
+        fi
+        if [ -z "$first" ]; then
+            first="$h"; first_log="$log"
+        elif [ "$h" != "$first" ]; then
+            echo "[FAIL] app-hash check: the app-hash in $log differs from the one in $first_log although the chain id may be equal — the nodes hold DIFFERENT genesis states; none may be started" >&2
+            echo "       $first_log: $first" >&2
+            echo "       $log: $h" >&2
+            return 1
+        fi
+    done
+    STAGEF_FLEET_APP_HASH="$first"
+    return 0
 }

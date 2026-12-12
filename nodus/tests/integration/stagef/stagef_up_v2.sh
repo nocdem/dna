@@ -72,6 +72,37 @@
 #   Set (a positive integer without leading zeros, <= 10^17), a DIFFERENT
 #   chain id; export BEFORE bring-up.
 #
+#   STAGEF_BIRTH_GENERATION (default unset = 1; mainnet genesis tool WP-5,
+#   plan docs/plans/approved/2026-12-11-mainnet-genesis.md D9): unset or 1 is
+#   today's bring-up BYTE FOR BYTE — a version-5 document, the live testnet's
+#   path, no new line of output, no new file. 8 writes a VERSION-7 document
+#   (config_version = 7, birth_generation = 8): a chain born with every hard
+#   fork through HF-11 active at block 1 (its registry at generation 8, a
+#   committed row for every switch id, empty edges). The config tool fills
+#   what the build owns — the three ruleset pins, the switch rows, the
+#   governed defaults and the HF-10 evidence window (nodus_v2_gen_config.c
+#   :1499-1515) — so the file carries only: the key, a per-validator `owner`
+#   (HERE the node's own fingerprint: its key can then sign owner operations
+#   and no owner-override build is needed — the compiled Foundation owner is
+#   never applied on a late-born chain, plan D3), and ONE vesting genesis
+#   output (10 DNAC to the v2probe identity, locked until block
+#   STAGEF_BIRTH_VEST_UNLOCK_BLOCK, default 40, an integer >= 10; read only
+#   with 8). Requires an EVM-enabled build whose epoch length and governance
+#   window have a compiled D7 / D8 literal (production, or the short-epoch
+#   flags plus -DDNAC_GOV_WINDOW_BLOCKS=45, plan section 7) — a build without
+#   them REFUSES the document at the derivation (exit 5), loudly. 8 together
+#   with STAGEF_EVIDENCE_MAX_AGE_BLOCKS / _DURATION_NS is refused (exit 2):
+#   a version-7 document at generation >= 7 must carry the HF-10 values.
+#   Any other value is refused (exit 2). Export BEFORE bring-up: it is a
+#   different chain id. Scenarios read it from the document
+#   (stagef_env.sh stagef_birth_generation), not from the environment.
+#   Plan section 13 C-1: for 8 the bring-up compares BOTH the chain id AND
+#   the full genesis app-hash that every node's ceremony printed
+#   (stagef_check_fleet_app_hash) before any node is started, and refuses a
+#   missing, malformed or unequal one (exit 6). A version-7 chain id does not
+#   contain the app-hash, so equal chain ids alone prove nothing about equal
+#   genesis state. The shared value is left in $BASE_DIR/v2_genesis_app_hash.
+#
 #   P2P-PORT F6: on a server that reads the network file (its -h lists
 #   --network-file) the bring-up also needs a nodus-cli that prints
 #   "P2P ID:" from `whoami` (STAGEF_NODUSCLI_BIN, or STAGEF_P2PID_CLI) to
@@ -269,6 +300,28 @@ case "$MODE" in
     *) echo "[FAIL] STAGEF_MODE='$MODE' — must be combined, splitw, mixedw, splits, mixeds, split or mixed" >&2; exit 2 ;;
 esac
 echo "[ok] mode: $MODE"
+
+# ── 0b. STAGEF_BIRTH_GENERATION (mainnet genesis tool, WP-5) ────────
+# Every value and every combination that can only fail later is refused
+# HERE, before a single process is started. Unset and 1 print nothing and
+# change nothing below (the version-5 path).
+BIRTH_GEN="${STAGEF_BIRTH_GENERATION:-1}"
+VEST_UNLOCK="${STAGEF_BIRTH_VEST_UNLOCK_BLOCK:-40}"
+case "$BIRTH_GEN" in
+    1) ;;
+    8)
+        case "$VEST_UNLOCK" in
+            ''|*[!0-9]*|0*) echo "[FAIL] STAGEF_BIRTH_VEST_UNLOCK_BLOCK='$VEST_UNLOCK' — must be a positive integer without leading zeros, >= 10" >&2; exit 2 ;;
+        esac
+        [ "$VEST_UNLOCK" -ge 10 ] || { echo "[FAIL] STAGEF_BIRTH_VEST_UNLOCK_BLOCK=$VEST_UNLOCK — must be >= 10 (the bring-up's own blocks come first)" >&2; exit 2; }
+        if [ -n "${STAGEF_EVIDENCE_MAX_AGE_BLOCKS:-}" ] || [ -n "${STAGEF_EVIDENCE_MAX_AGE_DURATION_NS:-}" ]; then
+            echo "[FAIL] STAGEF_BIRTH_GENERATION=8 with STAGEF_EVIDENCE_MAX_AGE_BLOCKS / _DURATION_NS — a version-7 document at generation >= 7 must carry the HF-10 evidence window (the derivation refuses any other); unset them" >&2
+            exit 2
+        fi
+        echo "[ok] birth generation: 8 — a version-7 genesis document (every hard fork through HF-11 active at block 1)"
+        ;;
+    *) echo "[FAIL] STAGEF_BIRTH_GENERATION='$BIRTH_GEN' — must be unset, 1 or 8" >&2; exit 2 ;;
+esac
 
 # stagef_env.sh takes BASE_DIR from the pointer file when one exists;
 # a bring-up creates its own, the same way the now-deleted stagef_up.sh
@@ -580,7 +633,13 @@ GENESIS_TIME_MS=$(($(date -u +%s%N) / 1000000))
 # message says so explicitly). 1 is written down as the operator's
 # choice, not derived from anything.
 INITIAL_HEIGHT=1
-echo "[ok] version-5 keys: config_version=5 genesis_time_ms=$GENESIS_TIME_MS initial_height=$INITIAL_HEIGHT"
+if [ "$BIRTH_GEN" = 8 ]; then
+    # WP-5: config_version = 7 (below) — the version-6 document plus the
+    # birth generation and a per-validator owner; the same two version-3 keys.
+    echo "[ok] version-7 keys: config_version=7 birth_generation=8 genesis_time_ms=$GENESIS_TIME_MS initial_height=$INITIAL_HEIGHT"
+else
+    echo "[ok] version-5 keys: config_version=5 genesis_time_ms=$GENESIS_TIME_MS initial_height=$INITIAL_HEIGHT"
+fi
 
 SELF_STAKE=1000000000000000          # DNAC_SELF_STAKE_AMOUNT: 10M x 10^8
 # ONE ALLOCATION PER NODE, not one for the whole chain.
@@ -726,6 +785,24 @@ TOTAL=$(( TOTAL + PUMP_ALLOC * PUMP_LEAVES * (PUMP_IDS - 1) ))
 # Archive storage reward harness: pool 1's balance (0 when unset — the
 # total, and the line that writes it, unchanged).
 TOTAL=$(( TOTAL + POOL1_BAL ))
+# ── Born at generation 8 (WP-5): ONE VESTING GENESIS OUTPUT ──────────
+# A version-6/7 genesis output may carry `unlock_block` (HF-10: the coin is
+# locked until that block; a spend is valid from the block AFTER it —
+# nodus_v2_gen_config.c unlock_block help text). One 10 DNAC coin, owned by
+# the v2probe identity (a single-key address the born-gen-8 scenario holds
+# the key of; the probe's own claim leaf is a separate coin), listed AFTER
+# the multisig output so that output keeps index 0 (test_cmt_multisig.sh
+# selects the genesis coin by output_index 0). Written ONLY for 8: unset / 1
+# adds 0 to the total and writes no line, as every knob above.
+VEST_AMOUNT=0
+VEST_OWNER=""
+if [ "$BIRTH_GEN" = 8 ]; then
+    VEST_AMOUNT=1000000000               # 10 DNAC, deliberately tiny
+    VEST_OWNER=$(cat "$PROBE_DIR/identity/nodus.fp")
+    [ "${#VEST_OWNER}" = 128 ] || { echo "[FAIL] the probe identity has no 128-hex fingerprint — no owner for the vesting output" >&2; exit 4; }
+    TOTAL=$(( TOTAL + VEST_AMOUNT ))
+    echo "[ok] vesting genesis output: $VEST_AMOUNT raw to the probe identity ${VEST_OWNER:0:16}..., locked until block $VEST_UNLOCK"
+fi
 echo "[ok] reward reserve: reward_pool_initial=$REWARD_POOL payout_interval_epochs=$PAYOUT_INTERVAL"
 
 CONF="$BASE_DIR/v2_genesis.conf"
@@ -743,7 +820,17 @@ CONF="$BASE_DIR/v2_genesis.conf"
     # default: the evidence window's two halves when
     # STAGEF_EVIDENCE_MAX_AGE_BLOCKS / _DURATION_NS are set (block pruning
     # harness, test_cmt_prune.sh — see the knobs above).
-    echo "config_version        = 5"
+    if [ "$BIRTH_GEN" = 8 ]; then
+        # WP-5: the version-7 document. `birth_generation` is REQUIRED there
+        # and exists only there; the pins, the switch rows, the governed
+        # defaults and the HF-10 evidence window are filled by the config
+        # tool from the build (nodus_v2_gen_config.c:1499-1515), so no
+        # [param] block and no evidence key is written.
+        echo "config_version        = 7"
+        echo "birth_generation      = 8"
+    else
+        echo "config_version        = 5"
+    fi
     echo "genesis_time_ms       = $GENESIS_TIME_MS"
     echo "initial_height        = $INITIAL_HEIGHT"
     echo "total_supply_raw      = $TOTAL"
@@ -780,6 +867,12 @@ CONF="$BASE_DIR/v2_genesis.conf"
         echo ""
         echo "[validator]"
         echo "pubkey                     = $pk"
+        # WP-5, version 7 only: the validator's OWNER — here the node's own
+        # fingerprint (see the header: its key signs owner operations; the
+        # chain's genesis self-delegation is owned by it).
+        if [ "$BIRTH_GEN" = 8 ]; then
+            echo "owner                      = $fp"
+        fi
         # The destination ADDRESS is the node's own fingerprint here (the
         # production genesis names the Foundation multisig address); the
         # builder checks its SHAPE only. The destination PUBKEY must be
@@ -909,6 +1002,18 @@ CONF="$BASE_DIR/v2_genesis.conf"
         echo "owner  = $MSIG_ADDR"
         echo "amount = $MSIG_GENOUT"
     fi
+    # WP-5, version 7 only: the vesting output (above) — a genesis output
+    # that carries `unlock_block`; its index is its position in this file.
+    if [ "$BIRTH_GEN" = 8 ]; then
+        echo ""
+        echo "[genesis_output]"
+        echo "owner  = $VEST_OWNER"
+        echo "amount = $VEST_AMOUNT"
+        echo "unlock_block = $VEST_UNLOCK"
+        # recorded for the born-gen-8 scenario, which reads the coin by owner
+        # and amount and the lock by this number
+        printf '%s\n' "$VEST_UNLOCK" > "$BASE_DIR/vest_unlock_block"
+    fi
 } > "$CONF"
 echo "[ok] v2_genesis.conf built ($C validators, $(( C + 1 + PUMP_LEAVES * PUMP_IDS + 1 + CANDIDATES )) allocations incl. $PUMP_LEAVES pump x $PUMP_IDS identit(y/ies) + 1 probe + $CANDIDATES candidate leaves, $(stat -c%s "$CONF") bytes)"
 
@@ -948,6 +1053,27 @@ done
 echo "[ok] all $C nodes derived a byte-identical chain"
 echo "     chain-id       $CHAIN_ID"
 echo "     v2-genesis-pin $GENESIS_PIN"
+
+# WP-5, plan section 13 C-1 — VERSION 7 ONLY. The version-7 chain id does not
+# contain the genesis app-hash (it is the hash of the document with the
+# app-hash blanked), so seven equal chain ids prove nothing about seven equal
+# genesis STATES. The ceremony prints the persisted document's `app-hash`
+# (also on a rerun); every node's value must be present, well-formed and
+# equal BEFORE anything below starts a node. With 7 equal validators a 4/3
+# split of the fleet halts; a 5/2 split lets the five continue and the two
+# reject block 1 (plan section 13 C-1, blue team) — either way, never start.
+# Versions 5 and 6 (BIRTH_GEN 1) print no such line and are not asked.
+if [ "$BIRTH_GEN" = 8 ]; then
+    app_logs=()
+    for n in $(seq 1 "$C"); do app_logs+=("$(stagef_node_dir "$n")/derive.log"); done
+    stagef_check_fleet_app_hash "${app_logs[@]}" || {
+        echo "[FAIL] the fleet's version-7 genesis app-hashes are not one value — nothing was started" >&2
+        exit 6
+    }
+    printf '%s\n' "$STAGEF_FLEET_APP_HASH" > "$BASE_DIR/v2_genesis_app_hash"
+    echo "[ok] all $C nodes printed the same genesis app-hash"
+    echo "     app-hash       $STAGEF_FLEET_APP_HASH"
+fi
 
 # P2P-PORT F6 — pin-auto, asserted: exactly ONE ceremony run (the first)
 # wrote the pin, every later one found it already equal, and the file now
@@ -1295,6 +1421,10 @@ echo "  mode:           $MODE"
 echo "  chain-id:       $CHAIN_ID"
 echo "  v2-genesis-pin: $GENESIS_PIN"
 echo "  config:         $CONF"
+if [ "$BIRTH_GEN" = 8 ]; then
+    echo "  born at generation 8: app-hash $STAGEF_FLEET_APP_HASH"
+    echo "  vesting output: $VEST_AMOUNT raw to the probe identity, locked until block $VEST_UNLOCK"
+fi
 echo "  user identity:  $USER_DIR/identity  (NOT a validator; owns leaf $(( C + 1 )))"
 echo ""
 echo "Teardown: bash $(dirname "$0")/stagef_down.sh"

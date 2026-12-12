@@ -41,11 +41,12 @@
 #
 # WHAT IT REQUIRES
 #   Compile flags: NONE. Environment: none of its own (it sets STAGEF_NODUS_BIN,
-#   STAGEF_NODUSCLI_REAL, STAGEF_POINTER for the child it runs and nothing
-#   else). Tools: openssl, xxd, awk, sed.
-#   Ports: none. It does NOT need, and must not run beside, a harness owner's
-#   cluster only for tidiness — it touches no /tmp/stagef_current (it passes
-#   its own STAGEF_POINTER) and no port.
+#   STAGEF_NODUSCLI_BIN — the harness wrapper then runs the stub as its real
+#   nodus-cli — and STAGEF_POINTER for the child it runs, nothing else).
+#   Tools: openssl, xxd, awk, sed.
+#   Ports: none, no process but the stub. It touches no /tmp/stagef_current
+#   (it passes its own STAGEF_POINTER; stagef_env.sh honours an override only
+#   for this test), so it can run beside a harness owner's cluster.
 #
 # WHAT IT LEAVES BEHIND
 #   Nothing: its scratch directory and the /tmp/stagef-<timestamp> directories
@@ -166,7 +167,7 @@ run_up() {
     sleep 1                                  # stagef_up_v2.sh names BASE_DIR by the second
     UP_OUT="$WORK/up_${case_}_$RANDOM.out"
     env STUB_CALL_LOG="$CALLS" STUB_CASE="$case_" STAGEF_POINTER="$POINTER" \
-        STAGEF_NODUS_BIN="$STUB" STAGEF_NODUSCLI_REAL="$STUB_CLI" "$@" \
+        STAGEF_NODUS_BIN="$STUB" STAGEF_NODUSCLI_BIN="$STUB_CLI" "$@" \
         bash "$HERE/stagef_up_v2.sh" > "$UP_OUT" 2>&1 &
     up=$!
     for k in $(seq 1 120); do
