@@ -29,6 +29,14 @@
  *   stops, the walk restarts from the trusted block with one peer and ends
  *   OK with the honest seven pairs and at least one gap restart. Before the
  *   fix honest peer 0 was marked dead here.
+ *  OMISSION BUDGET (t_walk_omission_budget): peers 0 and 2 both answer (9, 10)
+ *   with the equal-set forgery and max_reask is 1. The prefetching walk fails
+ *   on peer 0's honest (17, 18) with several sources (restart without blame,
+ *   not counted); the one-peer restart takes peer 0, which now is the only
+ *   source of the failing step and is marked dead (the one counted re-ask);
+ *   peer 1 completes the walk: OK, two gap restarts, peer 0 the only dead
+ *   peer. Counting the unblamed restart (the code before this change) ends
+ *   FAILED / BAD_STEP here.
  *  ONE REQUEST BOUND (t_walk_request_bound): with peer 1 giving "no usable
  *   answer" (every position it was given is asked of another peer: extra
  *   requests) and max_requests 4..500, the peers never see more requests
@@ -554,6 +562,54 @@ out:
     return ret;
 }
 
+/* The restart without blame does not use up a re-ask: with max_reask 1 a
+ * second omitter (peer 0) is still met and blamed, and the walk completes. */
+static int t_walk_omission_budget(void)
+{
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    uint8_t  *forged = NULL;
+    size_t    flen = 0;
+    uint8_t   hh[CMT_TMHASH_SIZE];
+    cmt_light_block_buf_t *b = cmt_light_block_buf_new();
+    int       i, ret = 1;
+
+    T(b != NULL, "alloc");
+    T(build_block(&forged, &flen, hh, 10, SET_A, SET_A, 0xFu, "app", 0,
+                  g_real.hash[9], -1) == 0, "equal-set block");
+    four_honest(&g_rig);
+    g_rig.m.p[2].override_enc[10] = forged;
+    g_rig.m.p[2].override_len[10] = flen;
+    g_rig.m.p[0].override_enc[10] = forged;
+    g_rig.m.p[0].override_len[10] = flen;
+    mock_reset(&g_mt);
+    cfg.prefetch_window = 8u;
+    cfg.prefetch_per_peer = 2u;
+    cfg.max_reask = 1u;
+    T(rig_start_mt(&g_rig, &cfg) == 0, "rig");
+    T(nss_r1_anchor(g_rig.r, &res) == CMT_OK, "anchor");
+    T(nss_r1_walk_to(g_rig.r, NH, &res) == CMT_OK && res.code == NSS_R1_OK,
+      "the walk completes: the unblamed restart used no re-ask");
+    T(res.reasks == 2u, "two gap restarts: one without blame, one blamed");
+    T(!nss_r1_peer_usable(g_rig.r, 0u), "peer 0, the one-peer restart's "
+      "only source of the failing step, is marked dead");
+    T(nss_r1_peer_usable(g_rig.r, 1u) && nss_r1_peer_usable(g_rig.r, 2u) &&
+      nss_r1_peer_usable(g_rig.r, 3u), "no other peer is marked dead");
+    T(nss_r1_trusted_height(g_rig.r) == NH, "trusted = target");
+    for (i = 9; i <= 10; i++) {
+        bool found = false;
+
+        T(nss_r1_mem_floor(g_rig.mem, i, b, &found) == CMT_OK && found &&
+          hash_is(b, &g_real, i), "the honest pair is the one retained");
+    }
+    ret = 0;
+out:
+    rig_stop(&g_rig);
+    free(forged);
+    cmt_light_block_buf_free(b);
+    return ret;
+}
+
 /* ONE request bound for the walk: hits are not counted again, every engine
  * request and direct fetch counts, the peers see what is reported. With a
  * peer that gives no usable answer (its position is asked of another: an
@@ -613,6 +669,7 @@ int main(void)
     if (t_walk_equiv() != 0) goto fx;
     if (t_walk_bad_peer() != 0) goto fx;
     if (t_walk_omission_blame() != 0) goto fx;
+    if (t_walk_omission_budget() != 0) goto fx;
     if (t_walk_bound() != 0) goto fx;
     if (t_walk_request_bound() != 0) goto fx;
     printf("test_ss_prefetch: PASS (%d checks)\n", g_checks);

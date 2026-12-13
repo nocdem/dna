@@ -48,6 +48,10 @@ struct nss_r1 {
     bool    *usable;                    /* per peer, for this object          */
     uint64_t requests;
     unsigned reasks;
+    unsigned free_reasks;               /* restarts that blamed nobody (at
+                                         * most one per walk: the prefetch
+                                         * is off after it), not counted
+                                         * against max_reask                 */
     bool     had_step_fail;
     bool     has_ok_peer;
     size_t   ok_peer;                   /* the peer of the last good step     */
@@ -850,9 +854,14 @@ static int walk_to_inner(nss_r1_t *r, int64_t target, nss_r1_result_t *res)
                              (long long)height_of(r->trusted));
                 nss_pf_free(r->pf);
                 r->pf = NULL;
+                r->free_reasks++;
             }
             r->had_step_fail = true;
-            if (++r->reasks > r->cfg.max_reask) {
+            /* max_reask bounds the restarts that blame a peer: the one
+             * restart without blame does not use up a re-ask the hostile
+             * peers would otherwise each cost (plan 4.3 item 4: the walk
+             * stops when no peer supplies the gap) */
+            if (++r->reasks - r->free_reasks > r->cfg.max_reask) {
                 return fail(res, r, NSS_R1_WHY_BAD_STEP, target);
             }
         }

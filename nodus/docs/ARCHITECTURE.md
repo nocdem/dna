@@ -13124,14 +13124,17 @@ document and follows each validator-set change forward (plan 4.3). `nodus_witnes
   omission by one can make a later step fail on another's honest answer: the walk therefore records
   who answered the positions since the trusted block last advanced; when a step fails and they were
   more than one peer it blames NOBODY, stops the prefetch for the rest of that walk and restarts
-  from the trusted block with one peer (counted as a re-ask); the peer that then omits or lies is
-  the only source of the failing step and is blamed as before.
+  from the trusted block with one peer; the peer that then omits or lies is the only source of the
+  failing step and is blamed as before. That one restart without blame is not counted against
+  `max_reask` (it bounds the restarts that blame a peer), so several hostile peers cost the walk
+  no more re-asks than without the prefetch.
 
 Tests: `test_ss_r1` (walk, forgeries, omission, detector, the three BUG-01 corrections),
 `test_ss_fill`, `test_ss_retention` (the tick on every node, the gap marker, the cache prune),
 `test_ss_prefetch` (the engine's concurrency, window, per-peer bound and blame; the R1 walk over N
 mock peers equal to the unprefetched walk; a forged block from one peer; an omitted change pair from
-one peer with the failing step on another: nobody blamed; the one request bound with a silent peer).
+one peer with the failing step on another: nobody blamed, and that restart leaves the re-ask budget
+to the hostile peers' own blamed restarts; the one request bound with a silent peer).
 
 ### 20.5 Root sources and the state provider
 

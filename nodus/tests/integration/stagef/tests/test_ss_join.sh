@@ -223,7 +223,8 @@
 #     rejects that peer and the loop goes on with another), the R1 walk's last
 #     pair or final step (at most two gap restarts for node 2 in one walk: one
 #     without blame when several peers answered the positions since the
-#     trusted block, one with it; the joiner's max_reask is 3), the fill after
+#     trusted block, which max_reask does not count, and one with it; the
+#     joiner's max_reask is 3), the fill after
 #     the restore. The join's restore and 7/7 checks would show a failure.
 #   - RUN E's elapsed seconds run from the node's spawn to the adoption line,
 #     polled once a second (whole seconds, +/- 1): they include the root walk,

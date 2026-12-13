@@ -48,7 +48,9 @@
  * peer that omits a real change pair makes the next step fail (its set is
  * not the trusted one); the walk then restarts from the last VERIFIED block
  * with another peer, up to `max_reask` times, and ends FAILED (liveness,
- * never an accepted header). An answer outside the request, out of order,
+ * never an accepted header). A restart that blames nobody (a failing step
+ * on answers of several prefetching peers, at most one per walk) is not
+ * counted: `max_reask` bounds the restarts that blame a peer. An answer outside the request, out of order,
  * duplicated or above the count rejects the peer.
  *
  * THE DETECTOR (DV-14). Witnesses are every peer other than the one that
@@ -159,7 +161,8 @@ typedef struct {
     int64_t        max_clock_drift;    /* ns; the future-time bound         */
     /** Bounds, ALL required (zero is refused). */
     uint64_t       max_requests;       /* requests of one walk              */
-    unsigned       max_reask;          /* gap restarts of one walk          */
+    unsigned       max_reask;          /* gap restarts of one walk that
+                                        * blame a peer                      */
     unsigned       max_examine_attempts;  /* detector rounds                 */
     size_t         min_match;          /* witnesses that must match (>= 1)  */
     /** OPTIONAL pipelining of the epoch walk (plan 4.3 items 4 and 6: the
