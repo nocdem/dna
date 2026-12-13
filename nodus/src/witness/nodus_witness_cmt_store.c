@@ -2521,8 +2521,11 @@ int nodus_cmt_ss_backfill_prune(nodus_cmt_store_t *s, const cmt_state_t *state)
         if (h == 1) {
             continue;                   /* H:1 is never deleted (DV-13) */
         }
-        /* SS-R HOOK: a height that holds a retained R1 change-height light
-         * block (plan §4.3.3) is skipped here, never deleted. */
+        /* Retained R1 change-height light blocks (plan §4.3.3) are NOT kept
+         * by skipping them here: they are copied into the node-local table
+         * cmt_ss_r1 by the retention tick (nodus_witness_ss_r1store.h) and
+         * served from it (nss_r1store_next), so this prune deletes the
+         * CometBFT rows below the window as the reference does. */
         key_block_meta(h, key);
         rc = nodus_cmt_store_delete(s, false, key);
         if (rc == CMT_OK) {

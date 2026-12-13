@@ -162,6 +162,19 @@ typedef struct {
     unsigned       max_reask;          /* gap restarts of one walk          */
     unsigned       max_examine_attempts;  /* detector rounds                 */
     size_t         min_match;          /* witnesses that must match (>= 1)  */
+    /** OPTIONAL pipelining of the epoch walk (plan 4.3 items 4 and 6: the
+     *  requests are "spread over peers and pipelined"). 0 = off: one request
+     *  at a time to one peer (the default of a zero-initialised config).
+     *  Otherwise the answers of the next `prefetch_window` (<= 32) epoch
+     *  pairs are requested concurrently from the usable peers, at most
+     *  `prefetch_per_peer` (0 = 2) at once to one peer, by helper threads
+     *  that call `host.fetch` (it must then be thread-safe) - see
+     *  nodus_witness_ss_bffetch.h nss_pf_*. The walk takes a prefetched
+     *  answer where it would have asked and checks it exactly as a direct
+     *  one; a peer whose answer fails a check is rejected as before. The
+     *  helper threads never exceed the remaining `max_requests`. */
+    unsigned       prefetch_window;
+    unsigned       prefetch_per_peer;
 } nss_r1_config_t;
 
 typedef struct {

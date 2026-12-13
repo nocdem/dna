@@ -43,7 +43,9 @@
 extern "C" {
 #endif
 
-#define NSS_BFC_SLOTS      8u
+/* the prefetch engine's NSS_PF_WINDOW_MAX (32) requests in flight, plus the
+ * worker's own and the detector's */
+#define NSS_BFC_SLOTS     40u
 #define NSS_BFC_PEER_CAP   80          /* = NODUS_SS_BF_PEER_ID_CAP */
 #define NSS_BFC_PEERS_MAX  64u
 

@@ -155,8 +155,9 @@ typedef struct {
      * worker, opens no extra connection and writes no file).
      * `snapshot_keep`: finished snapshots kept on disk (0 is taken as 1 when
      * production is on). Node-local, never a consensus input - nodes may
-     * differ. The config loader (tools/nodus_node_config.c) does not read
-     * them yet: until it does they are set only by embedders and tests. */
+     * differ. The config loader reads them (tools/nodus_node_config.c
+     * :547-575, nodus.json keys of the same names); state_sync_serve /
+     * state_sync_join are read at :580-590. */
     unsigned snapshot_interval_epochs;
     unsigned snapshot_keep;
     /* State sync SS-2 / SS-4 (plan §5.2, §5.4): the statesync reactor on

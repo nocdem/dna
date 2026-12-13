@@ -292,7 +292,21 @@ void nodus_witness_ss_fill_tick(nodus_witness_t *w)
     }
     now = mono_ms();
 
-    if (f->phase == PH_DONE) return;
+    if (f->phase == PH_DONE) {
+        /* the retention tick clears the marker when it finds a gap between
+         * its watermark and the block-store base (nss_r1store_note_gap): the
+         * fill then runs again, so a finished fill keeps looking */
+        if (now < f->next_check_ms) return;
+        f->next_check_ms = now + NSS_FILL_CHECK_MS;
+        if (sqlite3_get_autocommit(w->db) == 0 || nss_fill_marker(w->db))
+            return;
+        QGP_LOG_INFO(LOG_TAG, "%s", "the fill marker was cleared (a gap "
+                     "below the block-store base): the one-time fill runs "
+                     "again");
+        f->phase = PH_IDLE;
+        f->attempts = 0;
+        return;
+    }
 
     if (f->phase == PH_RUNNING) {
         nss_bf_io_t io;

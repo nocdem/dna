@@ -73,6 +73,8 @@ void nss_jrun_params_default(nss_jrun_params_t *p)
     p->max_walk_requests = 200000;
     p->walk_budget_ms = 1800000;                                   /* 30 min */
     p->detect_fetch_timeout_ms = 4000;
+    p->prefetch_window = NSS_PF_WINDOW_MAX;
+    p->prefetch_per_peer = NSS_PF_PER_PEER_DEF;
     p->now = wall_now;
 }
 
@@ -129,9 +131,11 @@ typedef struct {
     nss_bf_fetch_t      *f;
     nodus_ss_bf_store_t *store;
 } bfctx_t;
+struct nss_jrun;
 typedef struct {
     nss_bf_fetch_t *f;
     size_t          idx;
+    struct nss_jrun *r;          /* the run: its backwards prefetch          */
 } mpctx_t;
 
 struct nss_jrun {
@@ -189,6 +193,17 @@ struct nss_jrun {
     cmt_light_client_peer_t  *lcpeers;
     mpctx_t  *mpc;
     int64_t   newest;
+    /* the manual / stored root's backwards walk: the light client asks the
+     * heights below its first trusted block one at a time; the prefetch
+     * (nodus_witness_ss_bffetch.h) has them requested from several peers
+     * ahead of it. Worker thread only. */
+    nss_pf_t *pf;
+    uint64_t  pf_S;                           /* the snapshot it was built for */
+    int64_t   pf_top, pf_low;                 /* plan: top, top-1 ... low     */
+    cmt_light_block_buf_t *pf_tmp;
+    int64_t   pf_last_h;                      /* the last prefetched answer   */
+    size_t    pf_last_src;                    /* handed to the light client   */
+    bool      pf_last_valid;
 };
 
 /* ══ R1 host shims (one ctx per table) ════════════════════════════════ */
@@ -222,11 +237,140 @@ static int r1_floor(void *c, int64_t h, cmt_light_block_buf_t *o, bool *f)
 
 /* ══ the manual root's providers over the 0x62 fetches ════════════════ */
 
+/* The backwards walk of the manual or stored root (plan 4.3 items 4 and 6):
+ * the light client fetches one height at a time and checks each (its own
+ * ValidateBasic / height / hash-chain checks run on whatever this row
+ * returns). With a prefetch running the block may already be here, fetched
+ * from another peer: it is copied into the light client's buffer and is as
+ * untrusted as a direct answer. A height asked AGAIN right after it was
+ * handed out means the light client rejected that block (it then replaces
+ * its primary and re-asks): the peer that sent it is blamed and not used
+ * for the rest of the walk. Anything not prefetched is asked of the
+ * provider's own peer, as before. */
 static int mp_fetch(void *ctx, int64_t h, cmt_light_block_buf_t *out,
                     cmt_light_provider_error_t *err)
 {
     mpctx_t *m = ctx;
+    nss_jrun_t *r = m->r;
+
+    if (r && r->pf && r->pf_tmp && h >= r->pf_low && h <= r->pf_top) {
+        cmt_light_block_buf_t *slot[1] = { r->pf_tmp };
+        size_t n = 0, src = 0;
+        bool more = false;
+
+        if (r->pf_last_valid && r->pf_last_h == h) {
+            nss_pf_blame(r->pf, r->pf_last_src);
+            QGP_LOG_WARN(LOG_TAG, "height %lld asked again: the block "
+                         "peer %zu sent for it was not accepted",
+                         (long long)h, r->pf_last_src);
+        }
+        r->pf_last_valid = false;
+        if (nss_pf_take(r->pf, h, h, slot, 1u, &n, &more, &src)) {
+            uint8_t *bytes = NULL;
+            size_t len = 0;
+            bool ok = false;
+
+            r->pf_tmp = slot[0];
+            if (n == 1u && r->pf_tmp->lb.signed_header != NULL &&
+                r->pf_tmp->lb.signed_header->header != NULL &&
+                r->pf_tmp->lb.signed_header->header->height == h &&
+                cmt_light_block_encode(&r->pf_tmp->lb, &bytes, &len) ==
+                    CMT_OK) {
+                ok = cmt_light_block_decode(bytes, len,
+                                            r->prm.block_protocol, out) ==
+                     CMT_OK;
+            }
+            free(bytes);
+            if (ok) {
+                r->pf_last_h = h;
+                r->pf_last_src = src;
+                r->pf_last_valid = true;
+                if (err) {
+                    err->code = CMT_LIGHT_PROVIDER_ERR_NONE;
+                    err->reason = 0;
+                }
+                return CMT_OK;
+            }
+        }
+    }
     return nss_bf_fetch_light_block(m->f, m->idx, h, out, err);
+}
+
+/* the plan of the backwards walk: top, top - 1, ... low */
+static bool back_plan(void *ctx, uint64_t idx, int64_t *from, int64_t *to,
+                      size_t *max_count)
+{
+    const nss_jrun_t *r = ctx;
+    int64_t h = r->pf_top - (int64_t)idx;
+
+    if (h < r->pf_low || h < 1) return false;
+    *from = h;
+    *to = h;
+    *max_count = 1u;
+    return true;
+}
+
+static void back_prefetch_stop(nss_jrun_t *r)
+{
+    nss_pf_free(r->pf);
+    r->pf = NULL;
+    cmt_light_block_buf_free(r->pf_tmp);
+    r->pf_tmp = NULL;
+    r->pf_last_valid = false;
+}
+
+/* Start the prefetch of the heights between the light client's first
+ * trusted block and snapshot S (the manual / stored root's walk reaches
+ * S + 2, S + 1 and S by going down). Nothing to pipeline below two heights
+ * or with fewer than two peers: the walk then asks one at a time. */
+static void back_prefetch_start(nss_jrun_t *r, uint64_t S)
+{
+    nss_pf_config_t pc;
+    int64_t first = 0, count;
+
+    if (r->pf && r->pf_S == S) return;
+    if (r->pf) back_prefetch_stop(r);
+    if (r->prm.prefetch_window == 0u || !r->lc ||
+        !r->lstore.first_light_block_height || r->fetch->n_peers < 2u)
+        return;
+    if (r->lstore.first_light_block_height(r->lstore.ctx, &first) != CMT_OK ||
+        first <= 1)
+        return;
+    /* the heights S, S + 1, S + 2 are the targets: the light client also
+     * asks its WITNESSES for them (the cross-check of the target must come
+     * from the witness itself), so they are never served from the prefetch;
+     * the walk down to S + 3 is only the primary's */
+    r->pf_top = first - 1;
+    r->pf_low = (int64_t)S + 3;
+    count = r->pf_top - r->pf_low + 1;
+    if (count < 2) return;
+    if ((uint64_t)count > r->back_cap) {
+        r->pf_low = r->pf_top - (int64_t)r->back_cap + 1;
+        count = (int64_t)r->back_cap;
+    }
+    r->pf_tmp = cmt_light_block_buf_new();
+    if (!r->pf_tmp) return;
+    memset(&pc, 0, sizeof(pc));
+    pc.fetch = nss_bf_fetch_window;
+    pc.fetch_ctx = r->fetch;
+    pc.plan = back_plan;
+    pc.plan_ctx = r;
+    pc.n_peers = r->fetch->n_peers;
+    pc.window = r->prm.prefetch_window > NSS_PF_WINDOW_MAX
+                    ? NSS_PF_WINDOW_MAX : r->prm.prefetch_window;
+    pc.per_peer = r->prm.prefetch_per_peer;
+    pc.budget = (uint64_t)count + (uint64_t)count / 8u + 8u;
+    pc.out_cap = 1u;
+    r->pf = nss_pf_new(&pc);
+    if (!r->pf) {
+        cmt_light_block_buf_free(r->pf_tmp);
+        r->pf_tmp = NULL;
+        return;
+    }
+    r->pf_S = S;
+    QGP_LOG_INFO(LOG_TAG, "the backwards walk from height %lld down to %lld "
+                 "is prefetched from %zu peers", (long long)first,
+                 (long long)r->pf_low, r->fetch->n_peers);
 }
 static int mp_record(void *ctx, const cmt_pb_evidence_t *ev)
 {
@@ -316,6 +460,7 @@ static int build_lc(nss_jrun_t *r, bool has_root)
         size_t l = strlen(r->fetch->peers[i]);
         r->mpc[i].f = r->fetch;
         r->mpc[i].idx = i;
+        r->mpc[i].r = r;
         memset(&pe, 0, sizeof(pe));
         pe.ctx = &r->mpc[i];
         pe.fetch = mp_fetch;
@@ -422,6 +567,8 @@ static int build_r1(nss_jrun_t *r)
     cfg.max_reask = r->prm.max_reask;
     cfg.max_examine_attempts = r->prm.max_examine_attempts;
     cfg.min_match = 1;
+    cfg.prefetch_window = r->prm.prefetch_window;
+    cfg.prefetch_per_peer = r->prm.prefetch_per_peer;
 
     memset(&host, 0, sizeof(host));
     host.ctx = &r->r1c;
@@ -568,7 +715,11 @@ static int prepare(nss_jrun_t *r, uint64_t S)
     nss_r1_result_t res;
     int rc;
 
-    if (!r->r1) return CMT_OK;
+    if (!r->r1) {
+        /* a manual or stored root: the backwards walk's prefetch for S */
+        back_prefetch_start(r, S);
+        return CMT_OK;
+    }
     /* the advertised heights as of now, not as of the root's build: the
      * root refuses a snapshot above them at once (nss_root_r1_prepare) */
     nss_bf_fetch_refresh_heights(r->fetch);
@@ -989,6 +1140,7 @@ void nss_jrun_free(nss_jrun_t *r)
     pthread_mutex_unlock(&r->mu);
     nss_bf_client_stop(r->client);       /* wakes a fetch waiting for an answer */
     if (r->th_on) pthread_join(r->th, NULL);
+    back_prefetch_stop(r);               /* its threads use r->fetch          */
     nodus_ss_provider_free(r->prov);
     nss_root_r1_free(r->r1);
     nss_root_lc_free(r->lc);

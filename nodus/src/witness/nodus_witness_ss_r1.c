@@ -8,6 +8,7 @@
 
 #include "witness/nodus_witness_ss_r1.h"
 #include "witness/nodus_witness_ss_r1mem.h"
+#include "witness/nodus_witness_ss_bffetch.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -51,6 +52,11 @@ struct nss_r1 {
     bool     has_ok_peer;
     size_t   ok_peer;                   /* the peer of the last good step     */
     bool     peer_rejected;             /* a served block failed a check      */
+    nss_pf_t *pf;                       /* the epoch walk's prefetch, only
+                                         * while nss_r1_walk_to runs          */
+    size_t   last_src;                  /* the peer that answered the last
+                                         * fetch_range (a prefetched answer
+                                         * is another peer's than the walk's) */
     /* the heights this object VERIFIED and their header hashes: the detector
      * compares exactly these blocks, and a later re-fetch that differs is an
      * equivocating primary (BUG-01 correction 3) */
@@ -235,9 +241,18 @@ static bool pick(const nss_r1_t *r, size_t *out)
     return false;
 }
 
+/* a peer is not asked again by this object, nor by its prefetch */
+static void mark_dead(nss_r1_t *r, size_t peer)
+{
+    r->usable[peer] = false;
+    if (r->pf != NULL) {
+        nss_pf_blame(r->pf, peer);
+    }
+}
+
 static void reject(nss_r1_t *r, size_t peer, int reason, int64_t height)
 {
-    r->usable[peer]  = false;
+    mark_dead(r, peer);
     r->peer_rejected = true;
     QGP_LOG_WARN(LOG_TAG, "peer %zu rejected at height %lld (reason %d)",
                  peer, (long long)height, reason);
@@ -254,22 +269,40 @@ static void reject(nss_r1_t *r, size_t peer, int reason, int64_t height)
 static int fetch_range(nss_r1_t *r, size_t peer, int64_t from, int64_t to,
                        size_t max, size_t *n_out)
 {
-    size_t  n = 0, k;
-    bool    more = false;
-    int     rc;
+    size_t  n = 0, k, src = 0;
+    bool    more = false, hit = false;
+    int     rc = CMT_OK;
 
     *n_out = 0;
     if (r->requests >= r->cfg.max_requests) {
         return FR_BOUND;
     }
     r->requests++;
-    rc = r->host.fetch(r->host.ctx, peer, from, to, max, r->cand, R1_PAIR,
-                       &n, &more);
+    /* The walk's prefetch (plan 4.3 items 4 and 6) may already hold the
+     * answer, fetched from another peer: it is taken where the request
+     * would have been sent and then checked below EXACTLY as a direct
+     * answer. An answer that is not the full count asked (a peer that does
+     * not hold the heights) is not used: the walking peer is asked, as it
+     * always was. */
+    if (r->pf != NULL &&
+        nss_pf_take(r->pf, from, to, r->cand, R1_PAIR, &n, &more, &src)) {
+        if (n == max && src < r->host.peer_count) {
+            hit = true;
+            peer = src;           /* from here on `peer` = who answered   */
+        }
+    }
+    if (!hit) {
+        n = 0;
+        more = false;
+        rc = r->host.fetch(r->host.ctx, peer, from, to, max, r->cand, R1_PAIR,
+                           &n, &more);
+    }
+    r->last_src = peer;
     if (rc == CMT_FAULT) {
         return FR_FAULT;
     }
     if (rc != CMT_OK) {
-        r->usable[peer] = false;
+        mark_dead(r, peer);
         return FR_SILENT;
     }
     if (n > max || n > R1_PAIR) {
@@ -586,7 +619,7 @@ static int walk_with_peer(nss_r1_t *r, size_t peer, int64_t target)
         }
         t = b_h;
         r->has_ok_peer = true;
-        r->ok_peer     = peer;
+        r->ok_peer     = r->last_src;
     }
 
     if (t < target) {
@@ -604,7 +637,7 @@ static int walk_with_peer(nss_r1_t *r, size_t peer, int64_t target)
             return WS_PEER_DEAD;
         }
         if (n != 1u || height_of(r->cand[0]) != target) {
-            r->usable[peer] = false;        /* does not hold the target     */
+            mark_dead(r, r->last_src);      /* does not hold the target     */
             return WS_PEER_DEAD;
         }
         rc = do_step(r, r->trusted, r->cand[0]);
@@ -618,16 +651,99 @@ static int walk_with_peer(nss_r1_t *r, size_t peer, int64_t target)
             return WS_FAULT;
         }
         r->has_ok_peer = true;
-        r->ok_peer     = peer;
+        r->ok_peer     = r->last_src;
     }
     return WS_OK;
 }
 
+/* the prefetch plan of one walk: the epoch pairs from epoch k0 up to the
+ * target, then the target itself when the last pair does not end on it */
+typedef struct {
+    uint64_t k0, e, n_pairs;
+    int64_t  target;
+    bool     has_final;
+} walk_plan_t;
+
+static bool walk_plan(void *ctx, uint64_t idx, int64_t *from, int64_t *to,
+                      size_t *max_count)
+{
+    const walk_plan_t *p = (const walk_plan_t *)ctx;
+
+    if (idx < p->n_pairs) {
+        *from = (int64_t)((p->k0 + idx) * p->e + 1u);
+        *to = (int64_t)((p->k0 + idx) * p->e + 2u);
+        *max_count = R1_PAIR;
+        return true;
+    }
+    if (idx == p->n_pairs && p->has_final) {
+        *from = p->target;
+        *to = p->target;
+        *max_count = 1u;
+        return true;
+    }
+    return false;
+}
+
+static int walk_to_inner(nss_r1_t *r, int64_t target, nss_r1_result_t *res);
+
 int nss_r1_walk_to(nss_r1_t *r, int64_t target, nss_r1_result_t *res)
 {
+    walk_plan_t plan;
+    nss_pf_config_t pc;
+    int64_t t0;
+    size_t i, usable_n = 0;
+    int rc;
+
     if (r == NULL || res == NULL) {
         return CMT_FAULT;
     }
+    if (r->cfg.prefetch_window == 0u || !r->have_trusted ||
+        target < height_of(r->trusted) ||
+        r->requests >= r->cfg.max_requests) {
+        return walk_to_inner(r, target, res);
+    }
+    /* the pipelined walk (nss_r1_config_t.prefetch_window): the same walk,
+     * with the answers of the next epochs requested ahead from the usable
+     * peers; every check below is the walk's own */
+    t0 = height_of(r->trusted);
+    plan.e = r->cfg.epoch_length;
+    plan.k0 = first_epoch_above(t0, plan.e);
+    plan.target = target;
+    plan.n_pairs = (target >= 2 && (uint64_t)(target - 2) / plan.e >= plan.k0)
+                       ? (uint64_t)(target - 2) / plan.e - plan.k0 + 1u : 0u;
+    {
+        int64_t last_b = plan.n_pairs > 0u
+            ? (int64_t)((plan.k0 + plan.n_pairs - 1u) * plan.e + 2u) : t0;
+        plan.has_final = last_b < target;
+    }
+    for (i = 0; i < r->host.peer_count; i++) {
+        if (r->usable[i]) {
+            usable_n++;
+        }
+    }
+    memset(&pc, 0, sizeof(pc));
+    pc.fetch = r->host.fetch;
+    pc.fetch_ctx = r->host.ctx;
+    pc.plan = walk_plan;
+    pc.plan_ctx = &plan;
+    pc.n_peers = r->host.peer_count;
+    pc.usable = r->usable;
+    pc.window = r->cfg.prefetch_window > NSS_PF_WINDOW_MAX
+                    ? NSS_PF_WINDOW_MAX : r->cfg.prefetch_window;
+    pc.per_peer = r->cfg.prefetch_per_peer;
+    pc.budget = r->cfg.max_requests - r->requests;
+    pc.out_cap = R1_PAIR;
+    if (usable_n >= 2u && (plan.n_pairs > 0u || plan.has_final)) {
+        r->pf = nss_pf_new(&pc);          /* NULL: the walk goes unpipelined */
+    }
+    rc = walk_to_inner(r, target, res);
+    nss_pf_free(r->pf);
+    r->pf = NULL;
+    return rc;
+}
+
+static int walk_to_inner(nss_r1_t *r, int64_t target, nss_r1_result_t *res)
+{
     res_init(res);
     if (!r->have_trusted || target < height_of(r->trusted)) {
         res->code = NSS_R1_BAD_CONFIG;
@@ -658,8 +774,10 @@ int nss_r1_walk_to(nss_r1_t *r, int64_t target, nss_r1_result_t *res)
         if (ws == WS_STEP_FAIL) {
             /* the gap restarts from the last VERIFIED block with another
              * peer; this one omitted or lied (plan 4.3 item 4). Nothing was
-             * accepted: the trusted block moved only by verified steps. */
-            r->usable[peer]  = false;
+             * accepted: the trusted block moved only by verified steps.
+             * The liar is whoever ANSWERED the failing step: with the
+             * prefetch that is not always the walking peer. */
+            mark_dead(r, r->last_src);
             r->had_step_fail = true;
             if (++r->reasks > r->cfg.max_reask) {
                 return fail(res, r, NSS_R1_WHY_BAD_STEP, target);

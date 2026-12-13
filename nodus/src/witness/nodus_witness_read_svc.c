@@ -1549,8 +1549,8 @@ static void bf_stop(nodus_witness_t *w)
 void nodus_witness_ss_bf_tick(nodus_witness_t *w)
 {
     if (!w) return;
-    /* SS-R retention (nodus_witness_ss_r1store.h): a no-op unless the node
-     * setting state_sync_serve or state_sync_join is on */
+    /* SS-R retention (nodus_witness_ss_r1store.h): runs on every node,
+     * whatever state_sync_serve / state_sync_join say (plan 4.3 item 3) */
     (void)nodus_witness_ss_r1_retain_tick(w);
     if (!w->config.state_sync_serve) return;
     /* a replaced (or closed) database handle: the readers hold the old file */

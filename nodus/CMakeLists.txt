@@ -2854,6 +2854,22 @@ add_executable(test_ss_backfill tests/test_ss_backfill.c)
 target_link_libraries(test_ss_backfill nodus dsa nodus crypto)
 add_test(NAME test_ss_backfill COMMAND test_ss_backfill)
 
+# State sync fix package: the retention tick on every node (F1), the
+# retention gap marker (F2), the evidence body cache prune (F3).
+add_executable(test_ss_retention tests/test_ss_retention.c)
+target_link_libraries(test_ss_retention nodus dsa nodus crypto)
+target_compile_definitions(test_ss_retention PRIVATE NODUS_WITNESS_INTERNAL_API)
+add_test(NAME test_ss_retention COMMAND test_ss_retention)
+
+# State sync fix package (F6): the bounded parallel light-block prefetch, the
+# R1 walk and the backwards walk over N mock peers (includes test_ss_r1.c).
+add_executable(test_ss_prefetch tests/test_ss_prefetch.c)
+target_link_libraries(test_ss_prefetch nodus dsa nodus crypto pthread)
+add_test(NAME test_ss_prefetch COMMAND test_ss_prefetch)
+
+# State sync fix package (F4): the AD-9 segment linkage of the restore.
+# EVM-only (the restore code is built with it): registered in the block below.
+
 # Ledger V2 S4 — domain manifest/registry/readiness codec: oracle-pinned
 # KATs, round-trip byte identity, unknown-enum / ordering / coherence
 # negatives, empty-registry root == frozen S2 placeholder.
@@ -4788,6 +4804,14 @@ if(NODUS_EVM_ENABLED)
     # block-saved entry pinning state S for the worker, keep-N, the evidence
     # host's refusal of a stream with a hole (plan §5.1 items 3, 4, 6, 7).
     register_witness_test(test_ss_worker)
+    # State sync fix package F4 / F9: the AD-9 segment linkage of the restore
+    # (in-memory database); the store-dependent half of T-BF (evidence below S
+    # validates after a restore; the evidence body cache across a restart).
+    register_witness_test(test_ss_restore_link)
+    add_executable(test_ss_bfstore tests/test_ss_bfstore.c)
+    target_link_libraries(test_ss_bfstore nodus dsa kem nodus crypto pthread)
+    target_compile_definitions(test_ss_bfstore PRIVATE NODUS_WITNESS_INTERNAL_API)
+    add_test(NAME test_ss_bfstore COMMAND test_ss_bfstore)
     # State sync SS-4 ABCI application: offer / apply chunk / info over the
     # decoder and the restore verifier, DV-16 peer rejection, the failed-work
     # bound, the serving rows. Part 2 builds the T-RES chain to S = 22 E

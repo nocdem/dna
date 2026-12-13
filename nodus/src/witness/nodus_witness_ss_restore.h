@@ -104,6 +104,11 @@ typedef struct {
     uint64_t n_evidence;
     uint64_t n_segments;
     int      evidence_error;        /* the first NSR_EVIDENCE reason, else 0 */
+    uint64_t seg_prev_k;            /* AD-9 linkage: the last segment written
+                                     * (0 = none yet) ...                    */
+    uint8_t  seg_last_id[64];       /* ... and its last block id, the
+                                     * prev_block_id of the next segment's
+                                     * first row                             */
 } nodus_ss_restore_ctx_t;
 
 void nodus_ss_restore_ctx_init(nodus_ss_restore_ctx_t *c, nodus_witness_t *R,

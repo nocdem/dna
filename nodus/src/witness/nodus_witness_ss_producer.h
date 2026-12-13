@@ -12,6 +12,11 @@
  * from the block-saved hook, NOT yet wired - see the report) decides WHEN:
  * only at S % E == 0, every I epochs, S >= B1 + 2E, generation >= 7.
  *
+ * A snapshot of more than CMT_SS_DEFAULT_MAX_SNAPSHOT_CHUNKS (4096) chunks
+ * is NOT produced (a QGP_LOG_WARN, the partial directory removed, -1): the
+ * joiner's reactor stops a peer that advertises more (cmt_ss_messages.c
+ * validate), so such a snapshot could never be fetched.
+ *
  * `meta` = u64 S BE ‖ u32 format ‖ u32 chunk count ‖ snapshot hash (64) ‖
  * AD-3 metadata (4 + 64n). Listing and chunk loading serve the reactor's
  * list_snapshots / load_snapshot_chunk rows.

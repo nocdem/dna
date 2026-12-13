@@ -14,6 +14,7 @@
 
 #include "crypto/utils/qgp_log.h"
 
+#include "dnac/dnac.h"
 #include "witness/nodus_witness_cmt_store.h"
 #include "witness/nodus_witness_db.h"
 #include "witness/nodus_witness_read_svc.h"
@@ -291,6 +292,66 @@ int64_t nss_r1store_copy(sqlite3 *src, sqlite3 *dst)
     return rc == SQLITE_DONE ? n : -1;
 }
 
+int nss_r1store_note_gap(sqlite3 *db, int64_t wm, int64_t base,
+                         bool *cleared)
+{
+    sqlite3_stmt *st = NULL;
+    int           rc;
+
+    if (cleared != NULL) {
+        *cleared = false;
+    }
+    if (db == NULL) {
+        return -1;
+    }
+    if (!(wm > 0 && wm + 1 < base)) {
+        return 0;
+    }
+    if (sqlite3_prepare_v2(db, "DELETE FROM cmt_ss_r1 WHERE height = ?1", -1,
+                           &st, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_int64(st, 1, NSS_R1_ROW_FILL);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) {
+        return -1;
+    }
+    QGP_LOG_WARN(LOG_TAG, "heights %lld..%lld were never examined and are "
+                 "below the block-store base: the one-time fill is cleared "
+                 "to run again", (long long)(wm + 1), (long long)(base - 1));
+    if (cleared != NULL) {
+        *cleared = true;
+    }
+    return 0;
+}
+
+int64_t nss_r1store_prune_evidence_cache(sqlite3 *db, int64_t tip)
+{
+    sqlite3_stmt *st = NULL;
+    int64_t       floor_h = tip - (int64_t)DNAC_HF10_MAX_AGE_BLOCKS;
+    int64_t       n;
+
+    if (db == NULL) {
+        return -1;
+    }
+    if (floor_h <= 0) {
+        return 0;
+    }
+    if (sqlite3_prepare_v2(db, "DELETE FROM v2_evidence_body_cache "
+                           "WHERE height < ?1", -1, &st, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_int64(st, 1, floor_h);
+    if (sqlite3_step(st) != SQLITE_DONE) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    sqlite3_finalize(st);
+    n = (int64_t)sqlite3_changes(db);
+    return n;
+}
+
 /* ══ the retention tick ═══════════════════════════════════════════════ */
 
 static bool same_vals_hash(const cmt_header_t *a, const cmt_header_t *b)
@@ -329,8 +390,10 @@ int nodus_witness_ss_r1_retain_tick(nodus_witness_t *w)
     bool                     in_txn = false;
     int                      ret = -1;
 
-    if (w == NULL || w->db == NULL ||
-        !(w->config.state_sync_serve || w->config.state_sync_join)) {
+    /* Not gated on state_sync_serve / state_sync_join: plan 4.3 item 3 has
+     * EVERY node keep the change-height pairs it still holds, so that a
+     * later serve/join (or an archive-less network) finds them. */
+    if (w == NULL || w->db == NULL) {
         return 0;
     }
     if (sqlite3_get_autocommit(w->db) == 0) {
@@ -369,7 +432,8 @@ int nodus_witness_ss_r1_retain_tick(nodus_witness_t *w)
     }
     first = wm + 1;
     if (first < base) {
-        first = base;                   /* below the base: not recoverable  */
+        first = base;                   /* below the base: not recoverable
+                                         * here; see the gap rule below    */
     }
     last = tip - 1;
     if (last > first + (int64_t)NSS_R1_SCAN_BUDGET - 1) {
@@ -384,6 +448,14 @@ int nodus_witness_ss_r1_retain_tick(nodus_witness_t *w)
         goto out;
     }
     in_txn = true;
+
+    /* a gap after the first scan: heights [wm + 1, base - 1] were never
+     * examined and are gone from the stores; clearing the fill marker in
+     * THIS transaction makes the one-time fill walk again from the genesis
+     * anchor to the new base (nss_r1store_note_gap) */
+    if (nss_r1store_note_gap(w->db, wm, base, NULL) != 0) {
+        goto out;
+    }
 
     /* the block before `first`, for the first comparison (held unless
      * `first` is the base) */
@@ -424,6 +496,13 @@ int nodus_witness_ss_r1_retain_tick(nodus_witness_t *w)
     }
     in_txn = false;
     ret = 0;
+    /* node-local housekeeping of the restored node's evidence-body cache,
+     * outside any transaction of ours; a fault is logged and retried at the
+     * next working tick, it does not undo the scan */
+    if (nss_r1store_prune_evidence_cache(w->db, (int64_t)tip_u) < 0) {
+        QGP_LOG_WARN(LOG_TAG, "%s", "pruning v2_evidence_body_cache failed; "
+                     "retried at the next tick");
+    }
 out:
     if (in_txn) {
         sqlite3_exec(w->db, "ROLLBACK", NULL, NULL, NULL);

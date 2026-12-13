@@ -26,6 +26,10 @@
  *   NOT PINNED the entry skips (NSW_NOT_PINNED) when the pinned state is not
  *             S (tip S + 1 after one more block is "not due" first; the
  *             pinned guard itself is hit with a tampered captured row count).
+ *   CHUNK CAP a snapshot of more than CMT_SS_DEFAULT_MAX_SNAPSHOT_CHUNKS
+ *             chunks (1-byte chunks over the same state) is not produced: -1,
+ *             no snapshot info, no meta file, the partial directory removed
+ *             (a joiner would stop the advertising peer).
  *   KEEP      keep = 1 leaves only the newest finished snapshot.
  *   EVIDENCE  a committed evidence hash that is in no block and no cache makes
  *             the production FAIL (counts.failed, no meta file): a stream is
@@ -63,6 +67,7 @@
 #include "test_ss_residual.c"
 #pragma GCC diagnostic pop
 
+#include "dnac/cmt_ss_messages.h"
 #include "witness/nodus_witness_ss_producer.h"
 #include "witness/nodus_witness_ss_stream.h"
 #include "witness/nodus_witness_ss_worker.h"
@@ -206,6 +211,31 @@ int main(void) {
     CHECK(nodus_ss_produce(dbpath, dir2, S, CHUNK, &P, NULL, &ref) == 0,
           "reference production");
     CHECK(ref.chunks > 0, "reference has chunks");
+
+    /* ── CHUNK CAP (F5): a snapshot above CMT_SS_DEFAULT_MAX_SNAPSHOT_CHUNKS
+     * is not produced: 1-byte chunks make the stream of this state far more
+     * than 4096 chunks; nothing is advertised and the partial directory is
+     * removed, as for any unfinished production */
+    {
+        char dirc[640];
+        nodus_ss_snap_info_t over;
+        memset(&over, 0, sizeof(over));
+        snprintf(dirc, sizeof(dirc), "/tmp/test_ss_worker_d_%d", (int)getpid());
+        rm_tree(dirc);
+        CHECK(nodus_ss_produce(dbpath, dirc, S, 1, &P, NULL, &over) != 0,
+              "F5: a snapshot of more than %u chunks is not produced",
+              (unsigned)CMT_SS_DEFAULT_MAX_SNAPSHOT_CHUNKS);
+        CHECK(over.metadata == NULL && over.chunks == 0,
+              "F5: no snapshot info is filled");
+        CHECK(!has_meta(dirc, S), "F5: no meta file");
+        {
+            char sd[800];
+            snprintf(sd, sizeof(sd), "%s/%llu", dirc, (unsigned long long)S);
+            CHECK(access(sd, F_OK) != 0,
+                  "F5: the partial directory is removed");
+        }
+        rm_tree(dirc);
+    }
 
     /* ── HOOK: the worker path ─────────────────────────────────────────── */
     nodus_ss_worker_t *wk = nodus_ss_worker_new_ex(dbpath, dir, 1, 1, CHUNK,

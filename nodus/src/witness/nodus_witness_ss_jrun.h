@@ -105,6 +105,14 @@ typedef struct {
                                      * restore by then; once a restore began
                                      * the app's failed-work bound and the
                                      * syncer's chunk timeouts govern         */
+    unsigned prefetch_window;       /* plan 4.3 items 4 and 6: the walks (the R1
+                                     * epoch walk, a manual or stored root's
+                                     * backwards walk) request this many
+                                     * positions ahead from several peers
+                                     * (<= 32); 0 = one request at a time.
+                                     * Default 32 (PROPOSAL)                  */
+    unsigned prefetch_per_peer;     /* in flight to one peer; 0 = 2, the
+                                     * serving default peer_inflight_max      */
     int64_t  fetch_timeout_ns;      /* one request's deadline; 0 = default    */
     int64_t  fetch_busy_wait_ns;    /* the wait between BUSY retries; 0 = def */
     cmt_time_t (*now)(void *ctx);   /* the reference's own clock read         */

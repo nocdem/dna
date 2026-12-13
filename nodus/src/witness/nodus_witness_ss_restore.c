@@ -30,6 +30,7 @@
 #include "dnac/ledger_roots_v2.h"
 #include "dnac/manifest_wire.h"
 
+#include <inttypes.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,12 +133,23 @@ out:
 
 /* AD-9 record whose root the decoder verified: written as id-only
  * v2_blocks rows (plan §5.4 item 4; prev_block_id = the id of h - 1, the
- * first height's linkage is zero) */
+ * first height's linkage is zero). The decoder hands the segments over in
+ * strictly ascending k; the first row of segment k >= 2 links to the last id
+ * of segment k - 1, kept in the context. A stream whose segment is not the
+ * direct successor of the previous one (or does not start at k = 1) has no
+ * id for h - 1 and is refused: AD-9 carries EVERY published segment. */
 static int on_segment(void *ud, uint64_t k, const uint8_t *ids, size_t n) {
     nodus_ss_restore_ctx_t *c = ud;
     sqlite3_stmt *st = NULL;
     static const uint8_t zero64[64] = { 0 };
     const uint64_t first = (k - 1) * (uint64_t)n + 1;
+    if (k == 0 || n == 0 || c->seg_prev_k != k - 1) {
+        QGP_LOG_ERROR(LOG_TAG, "AD-9 segment %" PRIu64 " does not follow "
+                      "segment %" PRIu64 ": no id for the height before it",
+                      k, c->seg_prev_k);
+        return -1;
+    }
+    const uint8_t *prev0 = k == 1 ? zero64 : c->seg_last_id;
     if (sqlite3_prepare_v2(c->R->db,
             "INSERT OR REPLACE INTO v2_blocks (global_height, block_id, "
             "prev_block_id, epoch, tx_root, domain_updates_root, "
@@ -151,14 +163,18 @@ static int on_segment(void *ud, uint64_t k, const uint8_t *ids, size_t n) {
         sqlite3_reset(st);
         sqlite3_bind_int64(st, 1, (sqlite3_int64)h);
         sqlite3_bind_blob(st, 2, ids + i * 64, 64, SQLITE_STATIC);
-        sqlite3_bind_blob(st, 3, i ? ids + (i - 1) * 64 : zero64, 64,
+        sqlite3_bind_blob(st, 3, i ? ids + (i - 1) * 64 : prev0, 64,
                           SQLITE_STATIC);
         sqlite3_bind_int64(st, 4, (sqlite3_int64)(h / DNAC_EPOCH_LENGTH));
                                         /* nodus_v2_epoch_for_height */
         if (sqlite3_step(st) != SQLITE_DONE) ret = -1;
     }
     sqlite3_finalize(st);
-    if (ret == 0) c->n_segments++;
+    if (ret == 0) {
+        c->n_segments++;
+        c->seg_prev_k = k;
+        memcpy(c->seg_last_id, ids + (n - 1) * 64, 64);
+    }
     return ret;
 }
 

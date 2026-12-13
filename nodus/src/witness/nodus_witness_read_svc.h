@@ -313,8 +313,12 @@ nodus_read_svc_t *nodus_witness_read_svc_of(const nodus_witness_t *w);
  * height, plus the initial height when its rows are still held, ascending.
  * Backfilled rows below the base are NEVER served (U-8): the base is read
  * inside the answer's read transaction and tested before any row is read.
- * SS-R HOOK (retained R1 change-height pairs, plan §4.3.3): `next_held`
- * of nodus_ss_bf_serve_range, an enumerator, NULL here.
+ * RETAINED R1 CHANGE-HEIGHT PAIRS (plan §4.3.3): they live in their own
+ * node-local table `cmt_ss_r1` (nodus_witness_ss_r1store.h), outside the
+ * CometBFT stores. nodus_ss_bf_serve_range enumerates them through
+ * `next_held` when a caller passes one (the tests); NULL means the node's own
+ * table, read with nss_r1store_next (read_svc.c, the loop that serves the
+ * heights below the base).
  *
  * COST ACCOUNTING = LIGHT BLOCKS BUILT. A request of `count` heights costs
  * `count` tokens at admission from BOTH the node-wide bucket and the
@@ -440,9 +444,10 @@ void nodus_ss_bf_svc_free(nodus_ss_bf_svc_t *svc);
  *  light blocks built, `*examined` = heights examined (store reads); both
  *  optional. WORK IS BOUNDED BY HEIGHTS EXAMINED: at most
  *  max_count x NSS_BF_EXAM_FACTOR per request, however many are absent.
- *  `next_held(ctx, from)` (NULL = none) is the SS-R hook, an ENUMERATOR: the
- *  least height >= from, below the base, the node holds as a retained change
- *  pair (0 = none); it is called once per candidate, never once per height.
+ *  `next_held(ctx, from)` is an ENUMERATOR of the retained change pairs: the
+ *  least height >= from, below the base, held as a retained change pair (0 =
+ *  none); it is called once per candidate, never once per height. NULL = the
+ *  node's own retention table (cmt_ss_r1, nss_r1store_next).
  *  @return 0; 1 = the examined bound ran out before any block (the caller
  *  answers BUSY; `more` alone could not tell the asker where to continue);
  *  -1 when the read or the build failed (BUSY too). */

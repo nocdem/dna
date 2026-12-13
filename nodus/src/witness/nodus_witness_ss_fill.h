@@ -7,10 +7,16 @@
  *        the change-height chain by the walk itself ... and stores the
  *        rows").
  *
- * WHY. The retention tick (nodus_witness_ss_r1store.h) keeps the pairs of
- * every height the node still holds; it cannot recover those below the
- * block-store base. Until the fill has run on a non-archive node, only the
- * archives can serve R1 or be examined as witnesses (plan 4.4).
+ * WHY. The retention tick (nodus_witness_ss_r1store.h, which runs on EVERY
+ * node) keeps the pairs of every height the node still holds; it cannot
+ * recover those below the block-store base. Until the fill has run on a
+ * non-archive node, only the archives can serve R1 or be examined as
+ * witnesses (plan 4.4). The fill is tied to the settings below because the
+ * 0x62 channel it walks over is registered only when state_sync_serve or
+ * state_sync_join is on: pairs pruned BEFORE the tick first ran on a node
+ * are restored by the fill once one of the settings is turned on. A gap the
+ * tick finds later (its watermark behind the block-store base) clears the
+ * marker; the finished fill notices that and walks again.
  *
  * WHAT. A node with state_sync_serve / state_sync_join on, a chain database
  * and a block-store base above the initial height, and no fill marker, runs

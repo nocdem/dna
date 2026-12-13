@@ -7,6 +7,7 @@
 #include "witness/nodus_witness_ss_producer.h"
 
 #include "crypto/utils/qgp_log.h"
+#include "dnac/cmt_ss_messages.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -22,6 +23,7 @@
 
 typedef struct {
     char     dir[600];
+    uint64_t S;
     int      fail;
 } prod_ctx_t;
 
@@ -46,6 +48,19 @@ static int chunk_cb(void *ud, uint32_t index, const uint8_t *data, size_t len,
     prod_ctx_t *c = ud;
     char p[700];
     (void)hash;
+    /* A joiner stops a peer that advertises more chunks than its cap
+     * (CMT_SS_DEFAULT_MAX_SNAPSHOT_CHUNKS, cmt_ss_messages.c validate), so a
+     * snapshot above the cap could never be fetched: stop at the first chunk
+     * past it instead of writing the rest of the stream to disk. */
+    if (index >= CMT_SS_DEFAULT_MAX_SNAPSHOT_CHUNKS) {
+        QGP_LOG_WARN(LOG_TAG, "snapshot %" PRIu64 " has more than %u chunks "
+                     "(chunk %u reached; the chunk size %zu is too small for "
+                     "this state): not produced, a joiner would refuse it",
+                     c->S, (unsigned)CMT_SS_DEFAULT_MAX_SNAPSHOT_CHUNKS,
+                     (unsigned)index + 1u, len);
+        c->fail = 1;
+        return -1;
+    }
     snprintf(p, sizeof(p), "%s/chunk.%u", c->dir, (unsigned)index);
     if (write_file(p, data, len) != 0) { c->fail = 1; return -1; }
     return 0;
@@ -85,6 +100,7 @@ int nodus_ss_produce_pinned(sqlite3 *db, const char *dir, uint64_t S,
     (void)mkdir(dir, 0700);
     prod_ctx_t c;
     memset(&c, 0, sizeof(c));
+    c.S = S;
     snprintf(c.dir, sizeof(c.dir), "%s/%" PRIu64, dir, S);
     rm_snapshot_dir(c.dir);                     /* an earlier unfinished try */
     if (mkdir(c.dir, 0700) != 0) {
