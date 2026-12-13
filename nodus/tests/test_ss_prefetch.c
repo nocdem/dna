@@ -21,6 +21,20 @@
  *     the other positions are misses (the consumer asks directly), no wait;
  *   · an out-of-order take (position 3 first) is a hit and costs the window
  *     nothing: 0, 1, 2 are still hits; a range not in the plan is a miss.
+ *  OMISSION BLAME (t_walk_omission_blame): peer 2 answers the change epoch
+ *   (9, 10) with a forged block of equal validators_hash (skipped by the walk
+ *   without a signature check); the next change pair (17, 18) is answered by
+ *   honest peer 0 and fails its step. Nobody is blamed (no peer rejected, no
+ *   peer marked dead: nss_r1_peer_usable true for all four), the prefetch
+ *   stops, the walk restarts from the trusted block with one peer and ends
+ *   OK with the honest seven pairs and at least one gap restart. Before the
+ *   fix honest peer 0 was marked dead here.
+ *  ONE REQUEST BOUND (t_walk_request_bound): with peer 1 giving "no usable
+ *   answer" (every position it was given is asked of another peer: extra
+ *   requests) and max_requests 4..500, the peers never see more requests
+ *   than the bound, the reported request count equals what the peers saw (a
+ *   taken answer is not counted again), a bound below the nine requests the
+ *   walk needs ends FAILED / BOUND and 500 completes.
  *  R1 WALK (the production walk over the fixture chain: REAL ML-DSA-87
  *  signatures, three set changes, E = 4; peers are mocks that sleep 4 ms)
  *   · the SAME walk with prefetch_window 8 over 4 honest peers and without
@@ -50,7 +64,12 @@
  *  Concurrency is observed with 4 ms sleeps in the mock: on a very loaded
  *  host the requests could still overlap less, so the checks are "more than
  *  one", never an exact number. The mock peers are the test_ss_r1.c ones
- *  (a list of held heights); epoch length 4 stands for 720.
+ *  (a list of held heights); epoch length 4 stands for 720. The omission
+ *  test relies on the engine giving positions 0..7 to peers 0, 1, 2, 3, 0,
+ *  1, 2, 3 (the pick is serialised under the engine's lock and round
+ *  robin); if that order changed the "a gap restart happened" check would
+ *  fail rather than pass. In the bound test the nine-request minimum holds
+ *  for the fixture chain (anchor + eight epoch pairs, target 30, E = 4).
  *
  * Copyright (c) 2026 nocdem - SPDX-License-Identifier: Apache-2.0
  */
@@ -296,6 +315,10 @@ static int mt_fetch(void *c, size_t peer, int64_t from, int64_t to,
     *more = false;
     mock_enter(&g_mt, peer);
     usleep(SLEEP_US);
+    if (g_mt.reject_peer >= 0 && (size_t)g_mt.reject_peer == peer) {
+        mock_leave(&g_mt, peer);            /* "no usable answer"          */
+        return CMT_REJECT;
+    }
     for (h = from; h <= to && n < max_count && n < out_cap; h++) {
         const uint8_t *e;
         size_t         l;
@@ -474,6 +497,112 @@ out:
     return ret;
 }
 
+/* A hostile peer answers a CHANGE epoch's pair with a forged pair of equal
+ * validators_hash; the walk skips such a pair without a signature check. The
+ * step after it fails on an HONEST peer's change pair, whose answer is not
+ * the omitter's: nobody is blamed, the walk restarts from the trusted block
+ * with one peer and completes with the honest result. */
+static int t_walk_omission_blame(void)
+{
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    uint8_t  *forged = NULL;
+    size_t    flen = 0;
+    uint8_t   hh[CMT_TMHASH_SIZE];
+    cmt_light_block_buf_t *b = cmt_light_block_buf_new();
+    int       i, ret = 1;
+
+    T(b != NULL, "alloc");
+    /* block 10 of the hostile peer: set A (as block 9), so (9, 10) looks
+     * like "no change"; well formed, the honest block 9 as its parent */
+    T(build_block(&forged, &flen, hh, 10, SET_A, SET_A, 0xFu, "app", 0,
+                  g_real.hash[9], -1) == 0, "equal-set block");
+    four_honest(&g_rig);
+    /* the first eight plan positions go to peers 0, 1, 2, 3, 0, 1, 2, 3: the
+     * pair (9, 10) is position 2 (peer 2, hostile), the first honest change
+     * pair (17, 18) is position 4 (peer 0): that step fails on peer 0's
+     * answer, the skipped pair was peer 2's */
+    g_rig.m.p[2].override_enc[10] = forged;
+    g_rig.m.p[2].override_len[10] = flen;
+    mock_reset(&g_mt);
+    cfg.prefetch_window = 8u;
+    cfg.prefetch_per_peer = 2u;
+    T(rig_start_mt(&g_rig, &cfg) == 0, "rig");
+    T(nss_r1_anchor(g_rig.r, &res) == CMT_OK, "anchor");
+    T(nss_r1_walk_to(g_rig.r, NH, &res) == CMT_OK && res.code == NSS_R1_OK,
+      "the walk completes with the honest result");
+    T(res.reasks >= 1u, "the omission was met (a gap restart happened)");
+    T(nss_r1_trusted_height(g_rig.r) == NH, "trusted = target");
+    T(nss_r1_mem_count(g_rig.mem) == 7u, "seven retained blocks");
+    for (i = 9; i <= 10; i++) {
+        bool found = false;
+
+        T(nss_r1_mem_floor(g_rig.mem, i, b, &found) == CMT_OK && found &&
+          hash_is(b, &g_real, i), "the honest pair is the one retained");
+    }
+    for (i = 0; i < 4; i++) {
+        T(g_rig.m.p[i].rejected == 0, "no peer rejected for a skipped pair");
+        T(nss_r1_peer_usable(g_rig.r, (size_t)i),
+          "no peer (above all no honest answerer) is marked dead because "
+          "of the omission");
+    }
+    ret = 0;
+out:
+    rig_stop(&g_rig);
+    free(forged);
+    cmt_light_block_buf_free(b);
+    return ret;
+}
+
+/* ONE request bound for the walk: hits are not counted again, every engine
+ * request and direct fetch counts, the peers see what is reported. With a
+ * peer that gives no usable answer (its position is asked of another: an
+ * extra request) the peers never see more than max_requests in all. */
+static int t_walk_request_bound(void)
+{
+    static const uint64_t bound[] = { 4, 6, 8, 9, 10, 11, 12, 500 };
+    size_t k;
+    int ret = 1;
+
+    for (k = 0; k < sizeof(bound) / sizeof(bound[0]); k++) {
+        nss_r1_config_t cfg = base_cfg();
+        nss_r1_result_t ra, rw;
+        int rca, rcw;
+
+        memset(&ra, 0, sizeof(ra));
+        memset(&rw, 0, sizeof(rw));
+        four_honest(&g_rig);
+        mock_reset(&g_mt);
+        g_mt.reject_peer = 1;                 /* peer 1: no usable answer  */
+        cfg.max_requests = bound[k];
+        cfg.prefetch_window = 8u;
+        cfg.prefetch_per_peer = 2u;
+        if (rig_start_mt(&g_rig, &cfg) != 0) goto out;
+        rca = nss_r1_anchor(g_rig.r, &ra);
+        rcw = rca == CMT_OK ? nss_r1_walk_to(g_rig.r, NH, &rw) : CMT_REJECT;
+        if (rca != CMT_OK) rw = ra;
+        T(g_mt.calls_all <= (int)bound[k],
+          "the peers saw no more requests than max_requests (misses and "
+          "retries included)");
+        T(rw.requests == (uint64_t)g_mt.calls_all,
+          "the result reports the requests actually sent (a hit is not "
+          "counted again)");
+        if (bound[k] == 500u) {
+            T(rcw == CMT_OK && rw.code == NSS_R1_OK,
+              "a roomy bound completes the walk past the silent peer");
+            T(g_mt.calls[1] >= 1, "the silent peer was asked (a miss)");
+        } else if (bound[k] < 9u) {
+            /* the walk needs the anchor and eight pairs: 9 requests */
+            T(rcw == CMT_REJECT && rw.code == NSS_R1_FAILED &&
+              rw.reason == NSS_R1_WHY_BOUND, "a bound below 9 ends BOUND");
+        }
+        rig_stop(&g_rig);
+    }
+    ret = 0;
+out:
+    return ret;
+}
+
 int main(void)
 {
     int rc = 1;
@@ -483,7 +612,9 @@ int main(void)
     if (r1_fixture_up() != 0) goto out;
     if (t_walk_equiv() != 0) goto fx;
     if (t_walk_bad_peer() != 0) goto fx;
+    if (t_walk_omission_blame() != 0) goto fx;
     if (t_walk_bound() != 0) goto fx;
+    if (t_walk_request_bound() != 0) goto fx;
     printf("test_ss_prefetch: PASS (%d checks)\n", g_checks);
     rc = 0;
 fx:

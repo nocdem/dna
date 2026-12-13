@@ -171,8 +171,14 @@ typedef struct {
      *  that call `host.fetch` (it must then be thread-safe) - see
      *  nodus_witness_ss_bffetch.h nss_pf_*. The walk takes a prefetched
      *  answer where it would have asked and checks it exactly as a direct
-     *  one; a peer whose answer fails a check is rejected as before. The
-     *  helper threads never exceed the remaining `max_requests`. */
+     *  one; a peer whose answer fails a check is rejected as before.
+     *  `max_requests` bounds the requests actually SENT: an answer taken
+     *  from the prefetch is not counted again, every helper-thread request
+     *  and every direct fetch counts against one shared counter checked
+     *  before sending (`nss_r1_result_t.requests` reports it). A failed step
+     *  whose answers since the last verified step came from more than one
+     *  peer blames nobody: the prefetch stops for the rest of that walk and
+     *  the gap restarts from the trusted block with one peer. */
     unsigned       prefetch_window;
     unsigned       prefetch_per_peer;
 } nss_r1_config_t;
@@ -240,6 +246,11 @@ int nss_r1_walk_to(nss_r1_t *r, int64_t target, nss_r1_result_t *res);
 
 /** The height of the trusted block (0 before the anchor). */
 int64_t nss_r1_trusted_height(const nss_r1_t *r);
+
+/** Whether this object still asks `peer` (false after the walk blamed it,
+ *  it gave no usable answer or `peer` is out of range). Read by the tests
+ *  that pin down who is blamed. */
+bool nss_r1_peer_usable(const nss_r1_t *r, size_t peer);
 
 /** The highest latest-height any peer advertises RIGHT NOW (asks the host's
  *  `peer_range` row each call, so a host that refreshes its view is seen),

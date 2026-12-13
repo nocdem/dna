@@ -13089,7 +13089,11 @@ document and follows each validator-set change forward (plan 4.3). `nodus_witnes
   above 0 and the next block to scan, watermark + 1, is below the block-store base (the node was
   offline while peers pruned, or the table was created late), the pairs in between cannot be
   recovered by the tick; the fill marker is cleared in the SAME transaction as the watermark move,
-  so the one-time fill runs again. A node-local tick also deletes the `v2_evidence_body_cache`
+  so the one-time fill runs again, and a gap row (`NSS_R1_ROW_GAP`) is written there too: a fill
+  that is already RUNNING has no marker to clear and keeps its older target, and its last batch
+  (read in the batch's own transaction) then writes the rows but NOT the marker; the fill returns
+  to idle (counted as an attempt, WARN) and runs again with the new base. A starting fill clears
+  the gap row. A node-local tick also deletes the `v2_evidence_body_cache`
   rows whose evidence height is below tip − `DNAC_HF10_MAX_AGE_BLOCKS` (expired, never served by a
   snapshot again), outside any open transaction (`nss_r1store_prune_evidence_cache`).
 - **One-time fill** (`nodus_witness_ss_fill.c`): on a node whose block-store base is above the
@@ -13106,15 +13110,28 @@ document and follows each validator-set change forward (plan 4.3). `nodus_witnes
   derived from the walk's own length (never from what a peer advertises). The window slides in
   position order; S, S+1 and S+2 are NOT prefetched (the provider reads them from one source). A
   prefetched answer is UNTRUSTED input: it reaches the same checks (`fetch_range`, the light
-  client's own steps) as an answer to a direct request, and a step that fails on a prefetched
-  block blames the peer that served it. Only the timing and the choice of peer change; nothing
-  that decides acceptance does. A fetched answer is taken only when it holds the full requested
-  range (a short answer is re-asked directly).
+  client's own steps) as an answer to a direct request. Only the timing and the choice of peer
+  change; nothing that decides acceptance does. A fetched answer is taken only when it holds the
+  full requested range (a short answer is re-asked directly).
+  **Request bound.** The R1 walk's `max_requests` bounds the requests actually SENT: the engine's
+  threads and the walk's direct fetches share ONE atomic counter (`nss_pf_config_t.shared_requests`,
+  `req_reserve` in `nodus_witness_ss_r1.c`), reserved before sending; an answer taken from the
+  prefetch is not counted again, a miss or a retry on another peer is, and the result's `requests`
+  is that counter (the backwards walk's engine has its own budget, no shared counter).
+  **Blame.** A step that fails on a single-source walk blames the peer that answered it
+  (`mark_dead`, the gap restarts from the last verified block with another peer). A pair whose
+  validators_hash is equal is skipped without a signature check, so with several answering peers an
+  omission by one can make a later step fail on another's honest answer: the walk therefore records
+  who answered the positions since the trusted block last advanced; when a step fails and they were
+  more than one peer it blames NOBODY, stops the prefetch for the rest of that walk and restarts
+  from the trusted block with one peer (counted as a re-ask); the peer that then omits or lies is
+  the only source of the failing step and is blamed as before.
 
 Tests: `test_ss_r1` (walk, forgeries, omission, detector, the three BUG-01 corrections),
 `test_ss_fill`, `test_ss_retention` (the tick on every node, the gap marker, the cache prune),
 `test_ss_prefetch` (the engine's concurrency, window, per-peer bound and blame; the R1 walk over N
-mock peers equal to the unprefetched walk; a forged block from one peer).
+mock peers equal to the unprefetched walk; a forged block from one peer; an omitted change pair from
+one peer with the failing step on another: nobody blamed; the one request bound with a silent peer).
 
 ### 20.5 Root sources and the state provider
 
@@ -13256,10 +13273,10 @@ chunk answers while the decimal number in the file (shared by every node that ca
 under `flock`) is above 0, taking one off per answer; `NODUS_FAULT_SS_FORGED_SNAPSHOT=<m>` advertises
 one more snapshot, m epochs above the newest, with a wrong hash. In `nodus_witness_read_svc.c`
 (`nodus_ss_bf_serve_range`), `NODUS_FAULT_SS_DISAGREE=<m>` makes the node a disagreeing provider: the
-first single-height request for a height >= m (the shape of the detector's comparison fetch) latches
-that height, and from then on every light block of that height it serves has a changed AppHash and a
-recomputed commit block id (valid shape, signatures that do not verify). All are read only in a
-fault-inject build.
+every light block of height >= m it serves, in every request shape to every asker, has a changed
+AppHash and a recomputed commit block id (valid shape, signatures that do not verify); no request
+order decides, so the node never verifies a step at or above m and the detector always asks it at
+S + 2. All are read only in a fault-inject build.
 
 **Scenario** `nodus/tests/integration/stagef/tests/test_ss_join.sh` (README row): a wiped committee
 node joins by state sync; asserts the origin record, the block-store base S+1 (read once block S+1 is
@@ -13270,5 +13287,6 @@ serving peers, so the first answer the joiner gets is certainly corrupt and an h
 follows, with a forged snapshot, and (RUN B2) a disagreeing provider that the detector must examine
 and remove while the join still restores; a wrong manual root falls back to a full block sync (RUN C);
 a correct manual root above S restores through the backwards walk and the scenario prints the seconds
-it took (RUN E). It needs a cluster brought up with
+it took (RUN E; the prefetch log line is asserted by the snapshot the node really restored: due
+exactly when the root's height minus S minus 3 is at least 2, otherwise MISSING COVERAGE). It needs a cluster brought up with
 `STAGEF_STATE_SYNC=1` and driven to a snapshot, and is not in the default sweep.

@@ -147,7 +147,16 @@ typedef struct {
     const bool     *usable;       /* per peer, copied; NULL = all usable      */
     unsigned        window;       /* positions ahead, 1..NSS_PF_WINDOW_MAX    */
     unsigned        per_peer;     /* in flight per peer; 0 = the default      */
-    uint64_t        budget;       /* requests the engine may issue in all     */
+    uint64_t        budget;       /* requests the engine may issue in all; with
+                                   * `shared_requests`: the LIMIT of that
+                                   * counter                                 */
+    /** OPTIONAL. A counter shared with the consumer (it increments it with
+     *  its own direct fetches, atomically): every request the engine sends
+     *  first reserves one (compare-and-swap, only while the counter is below
+     *  `budget`), so engine requests and the consumer's direct fetches obey
+     *  ONE bound. NULL = the engine counts its own requests against
+     *  `budget`. */
+    uint64_t       *shared_requests;
     size_t          out_cap;      /* blocks per answer, 1..NSS_PF_BLOCKS_MAX  */
 } nss_pf_config_t;
 

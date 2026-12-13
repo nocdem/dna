@@ -63,10 +63,10 @@
 #   RUN B2 (fault-inject build, as RUN B; plan section 6 row T-HX "disagreeing
 #   providers"). Node 2 carries NODUS_FAULT_SS_DISAGREE=<the newest common
 #   snapshot height S>: nodus_ss_bf_serve_range (nodus_witness_read_svc.c)
-#   latches the first single-height request for a height >= S (the shape of
-#   the R1 detector's comparison fetch) and from then on serves, for that
-#   height in any request shape, a light block whose AppHash differs and whose
-#   commit block id is recomputed: it passes LightBlock.ValidateBasic and
+#   serves EVERY light block of height >= S, in every request shape and for
+#   every asker, with an AppHash that differs and a commit block id that is
+#   recomputed (no first-request latch: which peer happened to walk or fetch
+#   first decides nothing): it passes LightBlock.ValidateBasic and
 #   conflicts with the honest block, but its signatures do not verify. The
 #   joiner (wiped, honest peers otherwise) must END RESTORED with node 2
 #   examined and removed: its log carries "witness <i> serves a block at
@@ -102,14 +102,31 @@
 #   state_sync_attack.lock): a wrong root is a refused root, not an attack.
 #
 #   RUN E (always). A CORRECT manual root ABOVE the snapshot height: the
-#   operator's root (state_sync_trust_height = a recent committed height T > S,
+#   operator's root (state_sync_trust_height = TE, a recent committed height,
 #   state_sync_trust_hash = its real block id from node 1) is accepted by the
-#   light client, the backwards walk from T down to S + 3 runs (log line "the
-#   backwards walk from height <T-1> down to <S+3> is prefetched from <n>
+#   light client, the backwards walk from TE down to S + 3 runs (log line "the
+#   backwards walk from height <TE> down to <S+3> is prefetched from <n>
 #   peers" - the bounded parallel prefetch of plan 4.3 item 6), and the join
 #   ENDS RESTORED (assertions 1-6, 7/7 state_root). The wall-clock seconds from
 #   the node's start to the adoption line are PRINTED ("[measured] RUN E: ...")
 #   and asserted nothing: they are a measurement, not a bound.
+#   WHEN THE PREFETCH LINE IS DUE (nodus_witness_ss_jrun.c back_prefetch_start):
+#   the heights S + 3 .. TE - 1 are prefetched, so the line exists exactly when
+#   TE - 1 - (S + 3) + 1 = TE - S - 3 >= 2, i.e. S <= TE - 5, for the snapshot
+#   S the joiner actually restores (the syncer takes the newest snapshot the
+#   peers advertise, cmt_ss_pool_best; one above TE is verified forward and has
+#   no backwards walk; snapshot heights are multiples of E x
+#   STAGEF_SNAPSHOT_INTERVAL_EPOCHS). The script therefore (1) waits, tip-
+#   progress-bounded, until the tip T sits at least 8 blocks after the last
+#   snapshot boundary B (TE = T - 3 >= B + 5, so every snapshot up to B has
+#   TE - S - 3 >= 2) and at least 3 blocks before the next boundary (so the
+#   next snapshot is unlikely to appear while the joiner discovers), and (2)
+#   after the restore reads the S the node really restored (the ssOrigin
+#   record) and asserts the line EXACTLY by that S: present with "down to
+#   <S+3>" when TE - S - 3 >= 2, ABSENT when it is not. When a boundary
+#   snapshot still appeared during the join (S > TE - 5: honest, possible), the
+#   walk legitimately does not run: that is printed as MISSING COVERAGE, never
+#   a pass and never a failure.
 #
 # NOT COVERED HERE (printed as MISSING COVERAGE, never a pass)
 #   - "disagreeing providers" with two validly SIGNED conflicting chains: the
@@ -188,12 +205,17 @@
 #     fewer than 3 nodes, or a snapshot with so many chunks that corrupt answers
 #     would reject every peer, is outside the counter's arithmetic (N - 2
 #     corrupt answers, N - 1 peers).
-#   - RUN B2 relies on the detector asking node 2 (every peer but the walk's
-#     own serving peer is a witness, nss_r1_detect) at a height >= S with a
-#     single-height request, and on node 2 not having served the latched
-#     height inside a range to the main walk before that (it then would be
-#     blamed there and not examined): the examine lines are REQUIRED, their
-#     absence FAILS (it does not skip).
+#   - RUN B2 relies on the detector asking node 2 at S + 2 (nss_r1_detect asks
+#     every peer except the one that answered the walk's last verified step,
+#     ok_peer; a peer the walk found dead is still asked). Node 2 serves a
+#     wrong block at EVERY height >= S, so it never verifies a step at or
+#     above S, never becomes that peer, and its S + 2 answer
+#     always differs from ours: the examine lines are REQUIRED and their
+#     absence FAILS (it does not skip). Node 2's other answers for this join
+#     (heights below S: the backfill, the R1 walk's earlier pairs) are honest;
+#     a pair or block of height >= S it is asked for (the walk's last pair,
+#     the fill after the restore) is rejected / not used and asked of an
+#     honest peer, which the join's restore and 7/7 checks would show.
 #   - RUN E's elapsed seconds run from the node's spawn to the adoption line,
 #     polled once a second (whole seconds, +/- 1): they include the root walk,
 #     the snapshot download, the restore and the backfill, not only the
@@ -779,10 +801,25 @@ echo "[ok] RUN C: no origin record, $hp block part(s) at or below $BEST (a full 
 echo "[info] RUN E ($ROW): a manual root with the real block id of a recent committed height above S"
 RE_TIP=$(fleet_tip)
 [[ "$RE_TIP" =~ ^[0-9]+$ ]] || die "RUN E: node$REF's tip is unreadable ('$RE_TIP')"
+# the tip must sit 8..SI-3 blocks after the last snapshot boundary B (header:
+# WHEN THE PREFETCH LINE IS DUE); progress-bounded waits, at most three
+RE_SI=$(( E * ${STAGEF_SNAPSHOT_INTERVAL_EPOCHS:-1} ))
+for _ in 1 2 3; do
+    RE_B=$(( RE_TIP / RE_SI * RE_SI ))
+    if [ $(( RE_TIP - RE_B )) -lt 8 ]; then
+        RE_WANT=$(( RE_B + 8 ))
+    elif [ $(( RE_B + RE_SI - RE_TIP )) -lt 3 ]; then
+        RE_WANT=$(( RE_B + RE_SI + 8 ))
+    else
+        break
+    fi
+    RE_TIP=$(stagef_cmt_wait_height "$ref_db" "$RE_WANT" 3) \
+        || die "RUN E: the chain did not reach height $RE_WANT (stuck at $RE_TIP) for the manual root"
+done
 RE_S=$(newest_common_snapshot)
 TE=$(( RE_TIP - 3 ))
-[ "$TE" -gt $(( RE_S + 3 )) ] \
-    || die "RUN E: the tip $RE_TIP leaves no committed height above the newest snapshot S=$RE_S + 3 for the manual root"
+[ "$RE_S" -ge 1 ] && [ "$TE" -ge $(( RE_S + 5 )) ] \
+    || echo "[info] RUN E: tip $RE_TIP, snapshot boundary step $RE_SI: the newest snapshot S=$RE_S is not 5 below the root $TE (the line is then asserted by the restored S only)"
 real_e=$(sqlite3 "$ref_db" "SELECT lower(hex(block_id)) FROM v2_blocks WHERE global_height=$TE;")
 [ "${#real_e}" = 128 ] || die "RUN E: node$REF has no 64-byte block id at height $TE"
 stagef_write_node_ss_join_config "$VICTIM" "$TE" "$real_e" || die "cannot write node$VICTIM's manual-root config"
@@ -799,11 +836,24 @@ case "$oc" in
     *) tail -40 "$vlog" >&2; die "RUN E: neither a restore nor a fallback within $ATTEMPTS attempts" ;;
 esac
 echo "[measured] RUN E: node$VICTIM spawned to the adoption line in $(( RE_T1 - RE_T0 )) s (manual root at height $TE, tip $RE_TIP, snapshot S>=$RE_S; whole seconds, +/- 1)"
-grep -qE "the backwards walk from height [0-9]+ down to [0-9]+ is prefetched from [0-9]+ peers" "$vlog" \
-    || die "RUN E: no 'the backwards walk from height ... is prefetched from ... peers' line - the manual root above S did not walk backwards to the snapshot"
 check_restored "RUN E" "$(vdb)" "$vlog" "$VID"
 stagef_cmt_diff_at_floor "RUN E" || exit 2
-echo "[ok] RUN E: a correct manual root above S restored the node (the backwards walk ran), 7/7 state_root agree"
+# the line is asserted by the snapshot the joiner ACTUALLY restored (the
+# header: WHEN THE PREFETCH LINE IS DUE): the heights S+3 .. TE-1 are
+# prefetched, needing at least two of them
+RE_SU=$(origin_s "$(vdb)")
+[[ "$RE_SU" =~ ^[0-9]+$ ]] || die "RUN E: the restored node has no snapshot-origin record ('$RE_SU')"
+RE_CNT=$(( TE - RE_SU - 3 ))
+RE_LINE="the backwards walk from height [0-9]+ down to $(( RE_SU + 3 )) is prefetched from [0-9]+ peers"
+if [ "$RE_CNT" -ge 2 ]; then
+    grep -qE "$RE_LINE" "$vlog" \
+        || die "RUN E: restored snapshot S=$RE_SU with the manual root at $TE ($RE_CNT heights S+3..TE-1 to prefetch): no '$RE_LINE' line - the manual root above S did not walk backwards to the snapshot"
+    echo "[ok] RUN E: a correct manual root above S restored the node (snapshot S=$RE_SU, root $TE: $RE_CNT heights prefetched), 7/7 state_root agree"
+else
+    ! grep -qE "$RE_LINE" "$vlog" \
+        || die "RUN E: restored snapshot S=$RE_SU with the manual root at $TE ($RE_CNT heights to prefetch, fewer than 2): a prefetch line for S+3=$(( RE_SU + 3 )) was logged"
+    missing "RUN E: the joiner restored snapshot S=$RE_SU, newer than the manual root $TE allows a backwards prefetch for ($RE_CNT heights between S+3 and the root, at least 2 needed; a boundary snapshot appeared during the join): the join restored, 7/7 state_root agree, the prefetched backwards walk did not run"
+fi
 
 # ── the node is back on the shared config ──────────────────────────────
 stagef_remove_node_config "$VICTIM"

@@ -927,21 +927,17 @@ static int add_height(nodus_cmt_store_t *st, int64_t h, int64_t tip,
 #ifdef QGP_FAULT_INJECT
 /* TEST ONLY (-DQGP_FAULT_INJECT=ON, Debug builds; the stagef scenario
  * test_ss_join.sh sets it on ONE node's restart): NODUS_FAULT_SS_DISAGREE=<m>
- * makes this node a provider that DISAGREES. The first single-height request
- * (from == to, count 1: the shape of the R1 detector's comparison fetch) for a
- * height h >= m latches h; from then on EVERY light block of height h this
- * node serves, in any request shape (the detector's examine walk reads it from
- * a range), has its AppHash first byte flipped and the commit's block id
- * recomputed to the new header hash. Such a block still passes
- * LightBlock.ValidateBasic (the header hash matches the commit's block id) but
- * differs from the honest block and fails the signature check: it makes the
- * detector examine the witness and find it bad (nodus_witness_ss_r1.c
- * examine, EX_BAD). Blocks of other heights, and the honest block before the
- * latch, are served unchanged. */
-static _Atomic int64_t g_fault_disagree_h;
-
-static void fault_disagree(const nss_bf_req_t *req, nss_bf_resp_t *resp,
-                           uint8_t **lbs)
+ * makes this node a provider that DISAGREES: EVERY light block of height
+ * h >= m this node serves, in every request shape (a single height, a range,
+ * the walk's pair, the detector's examine walk), has its AppHash first byte
+ * flipped and the commit's block id recomputed to the new header hash. Such a
+ * block still passes LightBlock.ValidateBasic (the header hash matches the
+ * commit's block id) but differs from the honest block and fails the
+ * signature check: it makes the detector examine the witness and find it bad
+ * (nodus_witness_ss_r1.c examine, EX_BAD). No request order decides the
+ * outcome (an earlier version latched the first single-height request, so
+ * which peer walked mattered). Blocks of height < m are served unchanged. */
+static void fault_disagree(nss_bf_resp_t *resp, uint8_t **lbs)
 {
     const char *e = getenv("NODUS_FAULT_SS_DISAGREE");
     long long m = e ? strtoll(e, NULL, 10) : 0;
@@ -953,21 +949,13 @@ static void fault_disagree(const nss_bf_req_t *req, nss_bf_resp_t *resp,
     for (size_t k = 0; k < resp->n; k++) {
         uint8_t id[CMT_TMHASH_SIZE], *nb = NULL;
         size_t nl = 0;
-        int64_t h, latched;
+        int64_t h;
 
         if (cmt_light_block_decode(lbs[k], resp->lb_len[k], CMT_BLOCK_PROTOCOL,
                                    b) != CMT_OK || b->header.app_hash_len == 0)
             continue;
         h = b->header.height;
         if (h < (int64_t)m) continue;
-        latched = atomic_load(&g_fault_disagree_h);
-        if (latched == 0 && req->from_height == h && req->to_height == h &&
-            req->max_count == 1) {
-            int64_t none = 0;
-            (void)atomic_compare_exchange_strong(&g_fault_disagree_h, &none, h);
-            latched = atomic_load(&g_fault_disagree_h);
-        }
-        if (latched != h) continue;
         b->header.app_hash[0] ^= 0x01u;
         if (cmt_header_hash(&b->header, id) != CMT_OK) continue;
         memcpy(b->commit.block_id.hash, id, CMT_TMHASH_SIZE);
@@ -1050,7 +1038,7 @@ int nodus_ss_bf_serve_range(sqlite3 *db, int64_t initial_height,
             cand = initial_height;
         /* the SS-R retained pairs: the caller's enumerator when given (the
          * tests), else the node's own retention table (one statement; 0 when
-         * the table does not exist, i.e. with state sync off) */
+         * the table does not exist: before the retention tick's first run) */
         {
             int64_t k = next_held ? next_held(extra_ctx, from)
                                   : nss_r1store_next(db, from);
@@ -1095,7 +1083,7 @@ int nodus_ss_bf_serve_range(sqlite3 *db, int64_t initial_height,
     }
     resp.more = more;
 #ifdef QGP_FAULT_INJECT
-    fault_disagree(req, &resp, lbs);
+    fault_disagree(&resp, lbs);
 #endif
     {
         size_t n = nss_bf_resp_encoded_len(&resp);

@@ -42,7 +42,8 @@ bool nss_fill_marker(sqlite3 *db)
 }
 
 int nss_fill_drain(sqlite3 *db, nss_r1_mem_t *mem, size_t *cursor,
-                   size_t max_rows, uint64_t block_protocol, bool *done)
+                   size_t max_rows, uint64_t block_protocol, bool *done,
+                   bool *gapped)
 {
     nss_r1store_ctx_t cx;
     cmt_light_block_buf_t *b;
@@ -51,7 +52,8 @@ int nss_fill_drain(sqlite3 *db, nss_r1_mem_t *mem, size_t *cursor,
     int rc = -1;
 
     if (done) *done = false;
-    if (!db || !mem || !cursor || max_rows == 0 || !done) return -1;
+    if (gapped) *gapped = false;
+    if (!db || !mem || !cursor || max_rows == 0 || !done || !gapped) return -1;
     if (sqlite3_get_autocommit(db) == 0) return -1;     /* never join a txn */
     b = cmt_light_block_buf_new();
     if (!b) return -1;
@@ -70,10 +72,20 @@ int nss_fill_drain(sqlite3 *db, nss_r1_mem_t *mem, size_t *cursor,
             nss_r1store_put_row(&cx, &b->lb) != CMT_OK)
             goto rollback;
     }
-    if (end == n && nss_r1store_put(db, NSS_R1_ROW_FILL, &one, 1) != 0)
-        goto rollback;                                   /* marker LAST     */
-    if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+    if (end == n) {
+        /* the retention tick found a gap (nss_r1store_note_gap) while this
+         * fill ran with its older target: the rows stay, the marker does
+         * not, and the fill runs again with the new base. Read in THIS
+         * transaction, the tick's writes are its own transactions. */
+        if (nss_r1store_gap_pending(db))
+            *gapped = true;
+        else if (nss_r1store_put(db, NSS_R1_ROW_FILL, &one, 1) != 0)
+            goto rollback;                               /* marker LAST     */
+    }
+    if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        *gapped = false;
         goto rollback;
+    }
     *cursor = end;
     *done = (end == n);
     rc = 0;
@@ -332,11 +344,25 @@ void nodus_witness_ss_fill_tick(nodus_witness_t *w)
     }
 
     if (f->phase == PH_DRAIN) {
-        bool done = false;
+        bool done = false, gapped = false;
 
         if (nss_fill_drain(w->db, f->mem, &f->cursor, NSS_FILL_BATCH,
-                           (uint64_t)CMT_BLOCK_PROTOCOL, &done) != 0)
+                           (uint64_t)CMT_BLOCK_PROTOCOL, &done,
+                           &gapped) != 0)
             return;                    /* a transaction is open: next tick */
+        if (done && gapped) {
+            /* the rows are kept, no marker: run again to the new base */
+            f->attempts++;
+            f->next_check_ms = now + NSS_FILL_CHECK_MS;
+            nss_r1_mem_free(f->mem);
+            f->mem = NULL;
+            f->phase = PH_IDLE;
+            QGP_LOG_WARN(LOG_TAG, "a gap below the block-store base was "
+                         "found while the fill ran: no marker written, the "
+                         "fill runs again (attempt %u of %u)", f->attempts,
+                         NSS_FILL_ATTEMPTS);
+            return;
+        }
         if (done) {
             QGP_LOG_INFO(LOG_TAG, "the one-time fill is complete: %zu "
                          "change pairs retained", f->cursor);
@@ -362,6 +388,9 @@ void nodus_witness_ss_fill_tick(nodus_witness_t *w)
     }
     if (nodus_witness_p2p_peer_count(w->p2p) < 1 || w->ss_bf_client != NULL)
         return;                        /* no peer to ask / the client is busy */
+    /* the target is the base of this moment; a gap the tick finds from now
+     * on (a newer base) is recorded for the last batch (nss_fill_drain) */
+    if (nss_r1store_gap_clear(w->db) != 0) return;
 
     {
         const char *p = sqlite3_db_filename(w->db, "main");

@@ -317,6 +317,12 @@ int nss_r1store_note_gap(sqlite3 *db, int64_t wm, int64_t base,
     if (rc != SQLITE_DONE) {
         return -1;
     }
+    /* a fill that is RUNNING has no marker to delete and keeps its older
+     * target: the gap row tells its last batch not to write the marker
+     * (nss_fill_drain); a fill that starts later clears it */
+    if (nss_r1store_put(db, NSS_R1_ROW_GAP, (const uint8_t *)"\1", 1) != 0) {
+        return -1;
+    }
     QGP_LOG_WARN(LOG_TAG, "heights %lld..%lld were never examined and are "
                  "below the block-store base: the one-time fill is cleared "
                  "to run again", (long long)(wm + 1), (long long)(base - 1));
@@ -324,6 +330,37 @@ int nss_r1store_note_gap(sqlite3 *db, int64_t wm, int64_t base,
         *cleared = true;
     }
     return 0;
+}
+
+bool nss_r1store_gap_pending(sqlite3 *db)
+{
+    uint8_t *b = NULL;
+    size_t   n = 0;
+    bool     found = false;
+
+    if (nss_r1store_get(db, NSS_R1_ROW_GAP, &b, &n, &found) != 0) {
+        return false;
+    }
+    free(b);
+    return found;
+}
+
+int nss_r1store_gap_clear(sqlite3 *db)
+{
+    sqlite3_stmt *st = NULL;
+    int           rc;
+
+    if (db == NULL) {
+        return -1;
+    }
+    if (sqlite3_prepare_v2(db, "DELETE FROM cmt_ss_r1 WHERE height = ?1", -1,
+                           &st, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_int64(st, 1, NSS_R1_ROW_GAP);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 0 : -1;
 }
 
 int64_t nss_r1store_prune_evidence_cache(sqlite3 *db, int64_t tip)

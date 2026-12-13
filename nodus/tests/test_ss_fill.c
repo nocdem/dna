@@ -16,6 +16,14 @@
  *  · IDEMPOTENT: a second full drain (a restart before the marker) leaves
  *    the same seven rows and the marker; a drain with no table yet creates
  *    it;
+ *  · GAP DURING A FILL: with the gap row present (what the retention tick
+ *    writes in its own transaction when it finds watermark + 1 < base while
+ *    the fill is running), batches before the last are unaffected, and the
+ *    LAST batch keeps all seven rows, writes NO marker and reports `gapped`;
+ *    after the gap row is cleared (a new fill starting) the same drain writes
+ *    the marker. Falsely passing: only if nss_fill_drain ignored the gap row
+ *    AND nss_fill_marker were unreadable; the marker check after the clean
+ *    drain rules that out;
  *  · a transaction already open on the database is never joined (-1, nothing
  *    written) - the loop's drain must not nest inside the consensus loop's
  *    own transaction;
@@ -60,7 +68,7 @@ static int t_fill(void)
     char path[] = "test_ss_fill.XXXXXX";
     sqlite3 *db = NULL;
     size_t cursor = 0;
-    bool done = true;
+    bool done = true, gapped = true;
     uint8_t *lb = NULL;
     size_t len = 0;
     int64_t at = 0;
@@ -80,14 +88,17 @@ static int t_fill(void)
 
     T(!nss_fill_marker(db), "no table: not marked");
     /* batches of three: 3, 6, 7 rows; the marker only with the last row */
-    T(nss_fill_drain(db, g.mem, &cursor, 3, CMT_BLOCK_PROTOCOL, &done) == 0 &&
+    T(nss_fill_drain(db, g.mem, &cursor, 3, CMT_BLOCK_PROTOCOL, &done,
+                     &gapped) == 0 &&
       !done && cursor == 3 && nss_r1store_count(db) == 3, "batch 1: 3 rows");
     T(!nss_fill_marker(db), "no marker after batch 1");
-    T(nss_fill_drain(db, g.mem, &cursor, 3, CMT_BLOCK_PROTOCOL, &done) == 0 &&
+    T(nss_fill_drain(db, g.mem, &cursor, 3, CMT_BLOCK_PROTOCOL, &done,
+                     &gapped) == 0 &&
       !done && cursor == 6 && nss_r1store_count(db) == 6, "batch 2: 6 rows");
     T(!nss_fill_marker(db), "no marker after batch 2");
-    T(nss_fill_drain(db, g.mem, &cursor, 3, CMT_BLOCK_PROTOCOL, &done) == 0 &&
-      done && cursor == 7 && nss_r1store_count(db) == 7, "batch 3: 7 rows");
+    T(nss_fill_drain(db, g.mem, &cursor, 3, CMT_BLOCK_PROTOCOL, &done,
+                     &gapped) == 0 &&
+      done && !gapped && cursor == 7 && nss_r1store_count(db) == 7, "batch 3: 7 rows");
     T(nss_fill_marker(db), "the marker with the last row");
 
     /* the rows are the verified blocks at the walk's heights */
@@ -102,14 +113,42 @@ static int t_fill(void)
 
     /* idempotent: a restart before the marker writes the same rows again */
     cursor = 0;
-    T(nss_fill_drain(db, g.mem, &cursor, 100, CMT_BLOCK_PROTOCOL, &done) == 0 &&
+    T(nss_fill_drain(db, g.mem, &cursor, 100, CMT_BLOCK_PROTOCOL, &done,
+                     &gapped) == 0 &&
       done && nss_r1store_count(db) == 7 && nss_fill_marker(db),
       "a second full drain: the same seven rows, the marker");
+
+    /* a gap found by the retention tick while the fill ran (no marker to
+     * delete: note_gap writes the gap row): the last batch writes the rows
+     * and NOT the marker, and reports the gap */
+    T(nss_r1store_gap_clear(db) == 0, "clear");
+    T(sqlite3_exec(db, "DELETE FROM cmt_ss_r1 WHERE height >= 1 OR "
+                   "height = -1", NULL, NULL, NULL) == SQLITE_OK &&
+      nss_r1store_count(db) == 0 && !nss_fill_marker(db),
+      "a fresh fill: no rows, no marker");
+    T(nss_r1store_note_gap(db, 50, 52, NULL) == 0 &&
+      nss_r1store_gap_pending(db), "the tick records a gap (wm 50, base 52)");
+    cursor = 0;
+    T(nss_fill_drain(db, g.mem, &cursor, 3, CMT_BLOCK_PROTOCOL, &done,
+                     &gapped) == 0 && !done && !gapped && cursor == 3,
+      "a non-last batch is unaffected by the gap row");
+    T(nss_fill_drain(db, g.mem, &cursor, 100, CMT_BLOCK_PROTOCOL, &done,
+                     &gapped) == 0 && done && gapped && cursor == 7 &&
+      nss_r1store_count(db) == 7 && !nss_fill_marker(db),
+      "the last batch with a gap: seven rows kept, NO marker, gapped");
+    /* the fill starts again (clears the gap row) and finishes: the marker */
+    T(nss_r1store_gap_clear(db) == 0 && !nss_r1store_gap_pending(db),
+      "the new fill clears the gap row");
+    cursor = 0;
+    T(nss_fill_drain(db, g.mem, &cursor, 100, CMT_BLOCK_PROTOCOL, &done,
+                     &gapped) == 0 && done && !gapped && nss_fill_marker(db),
+      "without a gap the same drain writes the marker");
 
     /* a transaction already open is never joined */
     cursor = 0;
     T(sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK, "begin");
-    T(nss_fill_drain(db, g.mem, &cursor, 3, CMT_BLOCK_PROTOCOL, &done) == -1 &&
+    T(nss_fill_drain(db, g.mem, &cursor, 3, CMT_BLOCK_PROTOCOL, &done,
+                     &gapped) == -1 &&
       cursor == 0, "refused inside an open transaction, nothing advanced");
     T(sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL) == SQLITE_OK, "rollback");
     ret = 0;

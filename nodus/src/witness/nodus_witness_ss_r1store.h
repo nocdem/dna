@@ -69,6 +69,8 @@ extern "C" {
 
 #define NSS_R1_ROW_SCAN     0      /* the watermark row                       */
 #define NSS_R1_ROW_FILL   (-1)     /* the one-time-fill marker row            */
+#define NSS_R1_ROW_GAP    (-2)     /* a gap was found since the last fill
+                                    * started (nss_r1store_note_gap)          */
 
 /** CREATE TABLE IF NOT EXISTS. @return 0 / -1. */
 int nss_r1store_ensure(sqlite3 *db);
@@ -96,9 +98,19 @@ int64_t nss_r1store_count(sqlite3 *db);
 
 /** The gap rule of the tick. When `wm` > 0 and `wm + 1` < `base`, deletes the
  *  fill marker row (NSS_R1_ROW_FILL) on `db` (inside the caller's
- *  transaction) so the one-time fill runs again; `*cleared` (may be NULL) is
- *  true then. No gap: nothing is touched. @return 0 / -1. */
+ *  transaction) so the one-time fill runs again, and writes the gap row
+ *  (NSS_R1_ROW_GAP): a fill that is already running (no marker to delete,
+ *  an older target) must not write its marker (nss_fill_drain); `*cleared`
+ *  (may be NULL) is true then. No gap: nothing is touched. The tick moves
+ *  the watermark past the gap in the same transaction, so the rule itself
+ *  cannot be re-read later: the gap row is its record. @return 0 / -1. */
 int nss_r1store_note_gap(sqlite3 *db, int64_t wm, int64_t base, bool *cleared);
+
+/** Whether the gap row is present (false also when the table is missing). */
+bool nss_r1store_gap_pending(sqlite3 *db);
+/** Delete the gap row: a fill clears it when it starts (its target is the
+ *  base of that moment). @return 0 / -1. */
+int nss_r1store_gap_clear(sqlite3 *db);
 
 /** Delete the rows of v2_evidence_body_cache whose height is below `tip` -
  *  DNAC_HF10_MAX_AGE_BLOCKS (nothing when that is <= 0). One statement; the

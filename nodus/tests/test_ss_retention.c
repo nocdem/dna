@@ -111,11 +111,14 @@ static void t_gap(const char *path)
           nss_fill_marker(db), "F2: a base below the watermark is no gap");
     CHECK(nss_r1store_note_gap(db, 50, 50, NULL) == 0 && nss_fill_marker(db),
           "F2: NULL cleared accepted, no gap");
+    CHECK(!nss_r1store_gap_pending(db), "F2: no gap row after no-gap cases");
 
     /* a gap: heights 51 is below the base 52 and was never examined */
     CHECK(nss_r1store_note_gap(db, 50, 52, &cleared) == 0 && cleared,
           "F2: wm 50, base 52 is a gap");
     CHECK(!nss_fill_marker(db), "F2: the fill marker is cleared");
+    CHECK(nss_r1store_gap_pending(db), "F2: the gap row is written (a running "
+          "fill's last batch reads it)");
     CHECK(nss_r1store_count(db) == 1 && nss_r1store_next(db, 1) == 9,
           "F2: the retained block survives");
     {
@@ -126,6 +129,9 @@ static void t_gap(const char *path)
     /* no marker present: still not an error */
     CHECK(nss_r1store_note_gap(db, 50, 99, &cleared) == 0 && cleared &&
           !nss_fill_marker(db), "F2: a gap with no marker is not an error");
+    CHECK(nss_r1store_count(db) == 1, "F2: meta rows are not retained blocks");
+    CHECK(nss_r1store_gap_clear(db) == 0 && !nss_r1store_gap_pending(db),
+          "F2: the gap row is cleared when a fill starts");
     sqlite3_close(db);
 }
 

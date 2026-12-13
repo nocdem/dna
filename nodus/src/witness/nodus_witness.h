@@ -1009,8 +1009,9 @@ typedef struct nodus_witness {
     struct nss_bf_client *ss_bf_client;
     /** State sync SS-R retention (nodus_witness_ss_r1store.h): the database
      *  handle whose retained-pair table has been ensured (one ensure per
-     *  handle); NULL = none. Only ever set with state_sync_serve or
-     *  state_sync_join on. */
+     *  handle); NULL = none. Set by the retention tick on EVERY node (the
+     *  tick is not tied to state_sync_serve / state_sync_join; only the
+     *  one-time fill is). */
     const void *ss_r1_db_seen;
     /** State sync SS-R one-time fill (nodus_witness_ss_fill.h): the loop's
      *  control block, created at the first tick with state_sync_serve or

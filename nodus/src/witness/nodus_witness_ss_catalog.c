@@ -804,8 +804,9 @@ static const nodus_ss_table_t g_catalog[] = {
         "§5.4.5)"),
     TBL(cmt_ss_r1, D_, LAZY, "node-local SS-R retention: the light blocks "
         "of the initial height and of both blocks of every validator-set "
-        "change pair, plus a scan watermark; created only with "
-        "state_sync_serve / state_sync_join, never streamed (plan §4.3.3)"),
+        "change pair, plus a scan watermark, the fill marker and the gap row; "
+        "created by the retention tick on every node, never streamed "
+        "(plan §4.3.3)"),
     TBL(v2_trie_dirty, D_, FRESH, "empty at a block end"),
     TBL(v2_trie_dirty2, D_, FRESH, "empty at a block end"),
     TBL(v2_trie_shadow_state, D_, FRESH, "shadow run, never touches "

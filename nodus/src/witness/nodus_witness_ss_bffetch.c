@@ -278,6 +278,31 @@ static int pf_pick_peer(nss_pf_t *p, const pf_slot_t *s, size_t *out,
     return 0;
 }
 
+/* the request bound is spent (a cheap look; pf_reserve decides) */
+static bool pf_spent(const nss_pf_t *p)
+{
+    if (p->cfg.shared_requests)
+        return __atomic_load_n(p->cfg.shared_requests, __ATOMIC_ACQUIRE) >=
+               p->cfg.budget;
+    return p->issued >= p->cfg.budget;
+}
+
+/* count one request about to be sent; false = the bound is spent */
+static bool pf_reserve(const nss_pf_t *p)
+{
+    uint64_t c;
+
+    if (!p->cfg.shared_requests)
+        return p->issued < p->cfg.budget;
+    c = __atomic_load_n(p->cfg.shared_requests, __ATOMIC_ACQUIRE);
+    do {
+        if (c >= p->cfg.budget) return false;
+    } while (!__atomic_compare_exchange_n(p->cfg.shared_requests, &c, c + 1u,
+                                          false, __ATOMIC_ACQ_REL,
+                                          __ATOMIC_ACQUIRE));
+    return true;
+}
+
 static void *pf_main(void *arg)
 {
     nss_pf_t *p = arg;
@@ -308,7 +333,7 @@ static void *pf_main(void *arg)
                 s->to = t;
                 s->max = m;
             }
-            if (p->issued >= p->cfg.budget) {
+            if (pf_spent(p)) {
                 s->state = PF_FAIL;             /* the budget is spent     */
                 pthread_cond_broadcast(&p->cv);
                 continue;
@@ -327,6 +352,12 @@ static void *pf_main(void *arg)
             continue;
         }
 
+        if (!pf_reserve(p)) {                   /* the consumer spent the
+                                                 * last request meanwhile  */
+            c->state = PF_FAIL;
+            pthread_cond_broadcast(&p->cv);
+            continue;
+        }
         c->state = PF_RUN;
         c->tried |= (uint64_t)1u << peer;
         p->inflight[peer]++;

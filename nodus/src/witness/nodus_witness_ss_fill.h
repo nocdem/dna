@@ -67,13 +67,18 @@ bool nss_fill_marker(sqlite3 *db);
 /**
  * Write up to `max_rows` retained pairs of `mem`, from index `*cursor`, in
  * ONE transaction; advance `*cursor`. When the last pair is written the
- * marker row is written in the same transaction and `*done` is true. A
- * transaction already open on `db` is never joined: -1 with nothing written.
- * Idempotent (INSERT OR REPLACE).
+ * marker row is written in the same transaction and `*done` is true, UNLESS
+ * the gap row is present in that transaction (the retention tick found a gap
+ * below the block-store base while the fill ran with its older target,
+ * nss_r1store_note_gap): then the rows are kept, no marker is written and
+ * `*gapped` is true (with `*done`), so the caller runs the fill again with
+ * the new base. A transaction already open on `db` is never joined: -1 with
+ * nothing written. Idempotent (INSERT OR REPLACE).
  * @return 0 / -1 (nothing was committed).
  */
 int nss_fill_drain(sqlite3 *db, nss_r1_mem_t *mem, size_t *cursor,
-                   size_t max_rows, uint64_t block_protocol, bool *done);
+                   size_t max_rows, uint64_t block_protocol, bool *done,
+                   bool *gapped);
 
 /** From the witness tick (loop thread). A no-op unless a fill is due. */
 void nodus_witness_ss_fill_tick(nodus_witness_t *w);

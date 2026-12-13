@@ -57,6 +57,12 @@ struct nss_r1 {
     size_t   last_src;                  /* the peer that answered the last
                                          * fetch_range (a prefetched answer
                                          * is another peer's than the walk's) */
+    /* who answered the positions used since the trusted block last advanced
+     * (src_reset): one peer, or several. A pair of equal validators_hash is
+     * skipped without a signature check, so with several answering peers a
+     * failing step does not tell which of them omitted (walk_to_inner). */
+    bool     src_any, src_multi;
+    size_t   src_first;
     /* the heights this object VERIFIED and their header hashes: the detector
      * compares exactly these blocks, and a later re-fetch that differs is an
      * equivocating primary (BUG-01 correction 3) */
@@ -183,6 +189,11 @@ int64_t nss_r1_trusted_height(const nss_r1_t *r)
     return (r != NULL && r->have_trusted) ? height_of(r->trusted) : 0;
 }
 
+bool nss_r1_peer_usable(const nss_r1_t *r, size_t peer)
+{
+    return r != NULL && peer < r->host.peer_count && r->usable[peer];
+}
+
 int64_t nss_r1_advertised_high(const nss_r1_t *r)
 {
     int64_t best = 0;
@@ -202,6 +213,43 @@ int64_t nss_r1_advertised_high(const nss_r1_t *r)
     return best;
 }
 
+/* r->requests counts the requests SENT: the prefetch's helper threads add to
+ * it too, so it is only touched atomically (bound reserved before sending) */
+static uint64_t req_load(const nss_r1_t *r)
+{
+    return __atomic_load_n(&r->requests, __ATOMIC_ACQUIRE);
+}
+
+static bool req_reserve(nss_r1_t *r)
+{
+    uint64_t c = __atomic_load_n(&r->requests, __ATOMIC_ACQUIRE);
+
+    do {
+        if (c >= r->cfg.max_requests) {
+            return false;
+        }
+    } while (!__atomic_compare_exchange_n(&r->requests, &c, c + 1u, false,
+                                          __ATOMIC_ACQ_REL,
+                                          __ATOMIC_ACQUIRE));
+    return true;
+}
+
+static void src_reset(nss_r1_t *r)
+{
+    r->src_any = false;
+    r->src_multi = false;
+}
+
+static void src_note(nss_r1_t *r, size_t peer)
+{
+    if (!r->src_any) {
+        r->src_any = true;
+        r->src_first = peer;
+    } else if (r->src_first != peer) {
+        r->src_multi = true;
+    }
+}
+
 static void res_init(nss_r1_result_t *res)
 {
     memset(res, 0, sizeof(*res));
@@ -214,7 +262,7 @@ static int fail(nss_r1_result_t *res, const nss_r1_t *r, int reason,
     res->code     = NSS_R1_FAILED;
     res->reason   = reason;
     res->height   = height;
-    res->requests = r->requests;
+    res->requests = req_load(r);
     res->reasks   = r->reasks;
     return CMT_REJECT;
 }
@@ -222,7 +270,7 @@ static int fail(nss_r1_result_t *res, const nss_r1_t *r, int reason,
 static int ok(nss_r1_result_t *res, const nss_r1_t *r)
 {
     res->code     = NSS_R1_OK;
-    res->requests = r->requests;
+    res->requests = req_load(r);
     res->reasks   = r->reasks;
     return CMT_OK;
 }
@@ -274,16 +322,14 @@ static int fetch_range(nss_r1_t *r, size_t peer, int64_t from, int64_t to,
     int     rc = CMT_OK;
 
     *n_out = 0;
-    if (r->requests >= r->cfg.max_requests) {
-        return FR_BOUND;
-    }
-    r->requests++;
     /* The walk's prefetch (plan 4.3 items 4 and 6) may already hold the
      * answer, fetched from another peer: it is taken where the request
      * would have been sent and then checked below EXACTLY as a direct
      * answer. An answer that is not the full count asked (a peer that does
      * not hold the heights) is not used: the walking peer is asked, as it
-     * always was. */
+     * always was. The request of a taken answer was counted when the engine
+     * sent it; a direct fetch is counted here, BEFORE it is sent (one bound
+     * for the engine and the walk, nss_r1_config_t.max_requests). */
     if (r->pf != NULL &&
         nss_pf_take(r->pf, from, to, r->cand, R1_PAIR, &n, &more, &src)) {
         if (n == max && src < r->host.peer_count) {
@@ -292,12 +338,16 @@ static int fetch_range(nss_r1_t *r, size_t peer, int64_t from, int64_t to,
         }
     }
     if (!hit) {
+        if (!req_reserve(r)) {
+            return FR_BOUND;
+        }
         n = 0;
         more = false;
         rc = r->host.fetch(r->host.ctx, peer, from, to, max, r->cand, R1_PAIR,
                            &n, &more);
     }
     r->last_src = peer;
+    src_note(r, peer);
     if (rc == CMT_FAULT) {
         return FR_FAULT;
     }
@@ -521,6 +571,7 @@ int nss_r1_anchor(nss_r1_t *r, nss_r1_result_t *res)
         }
         r->has_ok_peer = true;
         r->ok_peer     = peer;
+        src_reset(r);
         return ok(res, r);
     }
     return fail(res, r, r->had_step_fail ? NSS_R1_WHY_BAD_ANCHOR
@@ -554,6 +605,8 @@ static int walk_with_peer(nss_r1_t *r, size_t peer, int64_t target)
     size_t   n;
     int      rc;
 
+    src_reset(r);                           /* a pass starts at the trusted
+                                             * block: its answers only */
     for (k = first_epoch_above(t, e);
          (int64_t)(k * e + 2u) <= target; k++) {
         int64_t a_h = (int64_t)(k * e + 1u);
@@ -620,6 +673,7 @@ static int walk_with_peer(nss_r1_t *r, size_t peer, int64_t target)
         t = b_h;
         r->has_ok_peer = true;
         r->ok_peer     = r->last_src;
+        src_reset(r);                       /* the trusted block advanced   */
     }
 
     if (t < target) {
@@ -652,6 +706,7 @@ static int walk_with_peer(nss_r1_t *r, size_t peer, int64_t target)
         }
         r->has_ok_peer = true;
         r->ok_peer     = r->last_src;
+        src_reset(r);
     }
     return WS_OK;
 }
@@ -731,7 +786,8 @@ int nss_r1_walk_to(nss_r1_t *r, int64_t target, nss_r1_result_t *res)
     pc.window = r->cfg.prefetch_window > NSS_PF_WINDOW_MAX
                     ? NSS_PF_WINDOW_MAX : r->cfg.prefetch_window;
     pc.per_peer = r->cfg.prefetch_per_peer;
-    pc.budget = r->cfg.max_requests - r->requests;
+    pc.budget = r->cfg.max_requests;      /* the shared counter's limit   */
+    pc.shared_requests = &r->requests;
     pc.out_cap = R1_PAIR;
     if (usable_n >= 2u && (plan.n_pairs > 0u || plan.has_final)) {
         r->pf = nss_pf_new(&pc);          /* NULL: the walk goes unpipelined */
@@ -739,6 +795,8 @@ int nss_r1_walk_to(nss_r1_t *r, int64_t target, nss_r1_result_t *res)
     rc = walk_to_inner(r, target, res);
     nss_pf_free(r->pf);
     r->pf = NULL;
+    /* the helper threads are joined: the requests actually sent */
+    res->requests = req_load(r);
     return rc;
 }
 
@@ -777,7 +835,22 @@ static int walk_to_inner(nss_r1_t *r, int64_t target, nss_r1_result_t *res)
              * accepted: the trusted block moved only by verified steps.
              * The liar is whoever ANSWERED the failing step: with the
              * prefetch that is not always the walking peer. */
-            mark_dead(r, r->last_src);
+            if (!r->src_multi) {
+                mark_dead(r, r->last_src);
+            } else {
+                /* the positions since the last verified block came from
+                 * several peers and a pair of equal validators_hash is
+                 * skipped without a signature check: the failing answer's
+                 * peer cannot be told from the one that omitted. Nobody is
+                 * blamed; the prefetch stops for the rest of this walk and
+                 * the gap restarts from the trusted block with one peer. */
+                QGP_LOG_WARN(LOG_TAG, "a step failed on answers of several "
+                             "peers: nobody blamed, the walk restarts from "
+                             "height %lld without the prefetch",
+                             (long long)height_of(r->trusted));
+                nss_pf_free(r->pf);
+                r->pf = NULL;
+            }
             r->had_step_fail = true;
             if (++r->reasks > r->cfg.max_reask) {
                 return fail(res, r, NSS_R1_WHY_BAD_STEP, target);
