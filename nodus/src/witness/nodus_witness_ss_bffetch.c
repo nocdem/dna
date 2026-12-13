@@ -482,13 +482,29 @@ bool nss_pf_take(nss_pf_t *p, int64_t from, int64_t to,
         pf_slot_t *s = &p->slot[i % p->cfg.window];
         size_t     b;
 
-        if (s->idx != i || s->state == PF_DONE || s->from != from ||
-            s->to != to || (s->state == PF_FREE && s->tried == 0u))
-            continue;
-        /* in flight, or on its way to another peer: wait for it */
-        while (!p->stop && s->idx == i &&
-               (s->state == PF_RUN ||
-                (s->state == PF_FREE && s->tried != 0u)))
+        if (s->idx == i) {
+            if (s->state == PF_DONE || s->from != from || s->to != to)
+                continue;
+        } else {
+            /* a position of the plan that no worker has picked up yet (the
+             * consumer can reach it first): it is still this position's
+             * slot until the consumer passes it, so wait for its answer
+             * like an issued one. Skipping it would be a timing-dependent
+             * miss that also leaves the window stuck at it (it is never
+             * consumed) while a worker still fetches it. */
+            int64_t f = 0, t = 0;
+            size_t  m = 0;
+
+            if (i >= p->end ||
+                !p->cfg.plan(p->cfg.plan_ctx, i, &f, &t, &m) ||
+                m == 0u || m > p->cfg.out_cap || f != from || t != to)
+                continue;
+        }
+        /* not answered yet (not picked up, in flight, or on its way to
+         * another peer): wait until a worker parks an answer or gives up
+         * (PF_FAIL: budget spent, every usable peer tried, a fault) */
+        while (!p->stop &&
+               (s->idx != i || s->state == PF_RUN || s->state == PF_FREE))
             pthread_cond_wait(&p->cv, &p->mu);
         if (s->idx == i && s->state == PF_READY && !p->stop) {
             for (b = 0; b < out_cap; b++) {     /* hand the buffers over   */

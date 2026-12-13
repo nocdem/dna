@@ -77,10 +77,13 @@ static size_t unhex(const char *hex, uint8_t *out)
     return n;
 }
 
-/* Encode `m`, compare with the hex vector, decode it back. */
+/* Encode `m`, compare with the hex vector, decode it back. The decoded
+ * message borrows its bytes fields from the input (cmt_ss_msg_unmarshal), and
+ * the callers check `back` after this returns: the input therefore outlives
+ * the call (static), valid until the next vector(). */
 static int vector(const cmt_ss_msg_t *m, const char *hex, cmt_ss_msg_t *back)
 {
-    uint8_t want[128];
+    static uint8_t want[128];
     uint8_t buf[128];
     size_t  wl = unhex(hex, want);
     size_t  n = 0;

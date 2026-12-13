@@ -558,6 +558,8 @@ static int ss_crash_run(const ss_unit_crash_ctx_t *cx)
             if (rc == NSS_FAULT_EXIT)
                 printf("T-CR ok: %-34s -> batch rolled back, live old\n",
                        "backfill, inside a batch");
+            free(c.metas);           /* loaded by the parent for the child */
+            c.metas = NULL;
         }
         if ((long long)S >= (long long)NSS_BF_BATCH + 4) {
             if (prep_case(cx, "backfill2", &c) != 0) { CCHECK(0, "prep"); }
@@ -587,6 +589,8 @@ static int ss_crash_run(const ss_unit_crash_ctx_t *cx)
                 if (rc == NSS_FAULT_EXIT)
                     printf("T-CR ok: %-34s -> committed batch kept\n",
                            "backfill, after a batch");
+                free(c.metas);
+                c.metas = NULL;
             }
         } else {
             printf("T-CR NOTE: the backfill case after a committed batch "
