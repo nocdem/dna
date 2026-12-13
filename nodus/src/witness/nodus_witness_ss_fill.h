@@ -16,7 +16,12 @@
  * state_sync_join is on: pairs pruned BEFORE the tick first ran on a node
  * are restored by the fill once one of the settings is turned on. A gap the
  * tick finds later (its watermark behind the block-store base) clears the
- * marker; the finished fill notices that and walks again.
+ * marker and writes a gap row; the finished fill notices the missing marker
+ * and walks again, and a fill that is RUNNING at that moment (it holds the
+ * older target) writes its rows but not its marker (nss_fill_drain) and
+ * walks again to the new base. A gap found while a fill runs with a target
+ * equal to the current base also costs one such re-walk (one of the
+ * NSS_FILL_ATTEMPTS): the gap row cannot tell the two cases apart.
  *
  * WHAT. A node with state_sync_serve / state_sync_join on, a chain database
  * and a block-store base above the initial height, and no fill marker, runs

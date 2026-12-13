@@ -125,8 +125,13 @@
 #   record) and asserts the line EXACTLY by that S: present with "down to
 #   <S+3>" when TE - S - 3 >= 2, ABSENT when it is not. When a boundary
 #   snapshot still appeared during the join (S > TE - 5: honest, possible), the
-#   walk legitimately does not run: that is printed as MISSING COVERAGE, never
-#   a pass and never a failure.
+#   walk legitimately does not run (the light client verifies a height at or
+#   above the root forwards, cmt_light_client.c verify_light_block: no error,
+#   only no backwards walk): that is printed as MISSING COVERAGE, never a pass
+#   and never a failure. The 3-block margin is about 3 x
+#   STAGEF_CMT_EMPTY_INTERVAL_MS (60 s default) on an idle chain, plus the
+#   snapshot production after the boundary; on a busy chain blocks are faster
+#   and the margin shorter in time. Not measured here.
 #
 # NOT COVERED HERE (printed as MISSING COVERAGE, never a pass)
 #   - "disagreeing providers" with two validly SIGNED conflicting chains: the
@@ -211,11 +216,15 @@
 #     wrong block at EVERY height >= S, so it never verifies a step at or
 #     above S, never becomes that peer, and its S + 2 answer
 #     always differs from ours: the examine lines are REQUIRED and their
-#     absence FAILS (it does not skip). Node 2's other answers for this join
-#     (heights below S: the backfill, the R1 walk's earlier pairs) are honest;
-#     a pair or block of height >= S it is asked for (the walk's last pair,
-#     the fill after the restore) is rejected / not used and asked of an
-#     honest peer, which the join's restore and 7/7 checks would show.
+#     absence FAILS (it does not skip). Node 2's answers below S are honest. A
+#     block of height >= S it is asked for fails its check and that peer is
+#     dropped, the heights asked of the next one: the backfill [low, S]
+#     (nodus_witness_ss_backfill.c: a block whose header chain check fails
+#     rejects that peer and the loop goes on with another), the R1 walk's last
+#     pair or final step (at most two gap restarts for node 2 in one walk: one
+#     without blame when several peers answered the positions since the
+#     trusted block, one with it; the joiner's max_reask is 3), the fill after
+#     the restore. The join's restore and 7/7 checks would show a failure.
 #   - RUN E's elapsed seconds run from the node's spawn to the adoption line,
 #     polled once a second (whole seconds, +/- 1): they include the root walk,
 #     the snapshot download, the restore and the backfill, not only the

@@ -14,7 +14,10 @@
  *      deleted and the retained blocks and the watermark row are untouched;
  *      base 51 (no gap), a base at or below the watermark and the very first
  *      scan (watermark 0, base 100) leave the marker in place. A database
- *      with no marker is not an error.
+ *      with no marker is not an error. A gap also writes the gap row
+ *      (NSS_R1_ROW_GAP, nss_r1store_gap_pending): no gap writes none; the
+ *      row is not a retained block (count unchanged) and nss_r1store_gap_clear
+ *      removes it. (The drain's reading of it: test_ss_fill.c.)
  *  F3  nss_r1store_prune_evidence_cache deletes exactly the
  *      v2_evidence_body_cache rows whose height is below
  *      tip - DNAC_HF10_MAX_AGE_BLOCKS (the producer's window) and keeps the
