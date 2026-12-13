@@ -13078,8 +13078,11 @@ document and follows each validator-set change forward (plan 4.3). `nodus_witnes
   `UNRESOLVED` (item 4). A NOT_FOUND is benign only ABOVE the witness's own latest height. A
   conflicting header is examined by running the same walk from the pinned genesis with the witness
   as the only source: verified = two valid chains = `NSS_R1_ATTACK`; a witness that served a block
-  failing a check is rejected; a conflict that cannot be examined (no data, the shared request
-  budget) = `NSS_R1_UNRESOLVED` (never a match, never a lock). The detector compares exactly the
+  failing a check is rejected (a shape or hash check, or a step whose block does not verify by
+  itself: the reference's `ErrInvalidHeader` or an error it does not wrap); a conflict that cannot
+  be examined (no data, a skip the trusted set cannot bridge because the witness lacks a change pair
+  = `ErrNewValSetCantBeTrusted`, the shared request budget) = `NSS_R1_UNRESOLVED` (never a match,
+  never a lock). The detector compares exactly the
   blocks the walk verified; a re-fetch that differs is an equivocating primary (ATTACK).
 - **Retention** (`nodus_witness_ss_r1store.c`, table `cmt_ss_r1`): the light blocks of the initial
   height and of both blocks of every change height, never pruned, written by a bounded retention

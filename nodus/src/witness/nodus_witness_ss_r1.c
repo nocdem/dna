@@ -56,6 +56,13 @@ struct nss_r1 {
     bool     has_ok_peer;
     size_t   ok_peer;                   /* the peer of the last good step     */
     bool     peer_rejected;             /* a served block failed a check      */
+    /* a step failed on a block that does not verify by itself: the reference's
+     * ErrInvalidHeader or an error it does not wrap (light/verifier.go:54-75,
+     * :113-128), or a block at a trusted height with another hash. Never set
+     * for ErrNewValSetCantBeTrusted (the trusted set signed too little: an
+     * honest node that lacks a change pair). Read by examine only, where the
+     * one peer answered every block */
+    bool     served_invalid;
     nss_pf_t *pf;                       /* the epoch walk's prefetch, only
                                          * while nss_r1_walk_to runs          */
     size_t   last_src;                  /* the peer that answered the last
@@ -390,20 +397,27 @@ static int fetch_range(nss_r1_t *r, size_t peer, int64_t from, int64_t to,
 
 /* One call of the verify function, no trusting-period check (U-20), trust
  * level 2/3. CMT_OK, CMT_REJECT, CMT_FAULT. */
-static int do_step(const nss_r1_t *r, const cmt_light_block_buf_t *from,
+static int do_step(nss_r1_t *r, const cmt_light_block_buf_t *from,
                    cmt_light_block_buf_t *to)
 {
     cmt_light_error_t err;
     cmt_fraction_t    level;
+    int               rc;
 
+    memset(&err, 0, sizeof(err));
     level.numerator   = R1_LEVEL_NUM;
     level.denominator = R1_LEVEL_DEN;
-    return cmt_light_verify_no_expiry(from->lb.signed_header,
-                                      from->lb.validator_set,
-                                      to->lb.signed_header,
-                                      to->lb.validator_set, r->cfg.now,
-                                      r->cfg.max_clock_drift, level,
-                                      r->cfg.block_protocol, &err);
+    rc = cmt_light_verify_no_expiry(from->lb.signed_header,
+                                    from->lb.validator_set,
+                                    to->lb.signed_header,
+                                    to->lb.validator_set, r->cfg.now,
+                                    r->cfg.max_clock_drift, level,
+                                    r->cfg.block_protocol, &err);
+    if (rc == CMT_REJECT &&
+        err.code != CMT_LIGHT_ERR_NEW_VAL_SET_CANT_BE_TRUSTED) {
+        r->served_invalid = true;
+    }
+    return rc;
 }
 
 /* A deep copy of a light block through its own codec (the buffers hold
@@ -651,6 +665,8 @@ static int walk_with_peer(nss_r1_t *r, size_t peer, int64_t target)
             if (cmt_header_hash(hdr_of(a), ha) != CMT_OK ||
                 cmt_header_hash(hdr_of(r->trusted), ht) != CMT_OK ||
                 memcmp(ha, ht, CMT_TMHASH_SIZE) != 0) {
+                r->served_invalid = true;   /* another block at a trusted
+                                             * height */
                 return WS_STEP_FAIL;
             }
         } else {
@@ -1057,18 +1073,25 @@ static int examine(nss_r1_t *r, size_t wpeer, int64_t height,
     /* A walk that fails because the witness lacks a block or a change pair
      * (a pruned node before the one-time fill) cannot be examined: UNRES,
      * never a bad witness. EX_BAD only when the witness SERVED a block that
-     * failed a shape, hash or signature check (the sub-walk rejected it). */
+     * failed a shape, hash or signature check: the sub-walk rejected it, or
+     * one of its steps failed on a block that does not verify by itself
+     * (served_invalid; the witness is the sub-walk's only peer, so it served
+     * every block of the step). A step that fails only because the trusted
+     * set signed too little (ErrNewValSetCantBeTrusted, the skip over an
+     * omitted change pair) stays UNRES. */
     rc = nss_r1_anchor(sub, &sres);
     if (rc == CMT_FAULT) {
         verdict = EX_FAULT;
     } else if (rc != CMT_OK) {
-        verdict = sub->peer_rejected ? EX_BAD : EX_UNRES;
+        verdict = (sub->peer_rejected || sub->served_invalid)
+                      ? EX_BAD : EX_UNRES;
     } else {
         rc = nss_r1_walk_to(sub, height, &sres);
         if (rc == CMT_FAULT) {
             verdict = EX_FAULT;
         } else if (rc != CMT_OK) {
-            verdict = sub->peer_rejected ? EX_BAD : EX_UNRES;
+            verdict = (sub->peer_rejected || sub->served_invalid)
+                          ? EX_BAD : EX_UNRES;
         } else {
             uint8_t h2[CMT_TMHASH_SIZE];
 

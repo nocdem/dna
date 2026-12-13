@@ -66,8 +66,9 @@
  * conflicting header is examined by running this same walk from the
  * pinned genesis with the witness as the only source: verified = two
  * valid chains = NSS_R1_ATTACK (the caller stops and locks, K25-10); not
- * verifiable (it served blocks that fail a check) = a bad witness, removed;
- * not examinable (no data, bound) = UNRESOLVED. UNRESOLVED never adopts and
+ * verifiable (it served blocks that fail a check, a step's block that does
+ * not verify by itself included) = a bad witness, removed; not examinable
+ * (no data, a change pair it lacks, bound) = UNRESOLVED. UNRESOLVED never adopts and
  * never locks.
  *
  * DETERMINISM. Node-local; no consensus byte. Peers are visited in index

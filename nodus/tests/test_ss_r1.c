@@ -1277,6 +1277,98 @@ out:
     return ret;
 }
 
+/* A DISAGREEING block of the real chain at height h, built as the stagef
+ * fault NODUS_FAULT_SS_DISAGREE builds it (nodus_witness_read_svc.c
+ * fault_disagree): AppHash first byte flipped and the commit's block id set
+ * to the new header hash. It passes LightBlock.ValidateBasic (the header hash
+ * matches the commit's block id) but its commit signatures sign the honest
+ * block id, so it fails the signature checks of a step. */
+static int disagree_block(int64_t h, uint8_t **enc, size_t *len)
+{
+    cmt_light_block_buf_t *b = cmt_light_block_buf_new();
+    uint8_t id[CMT_TMHASH_SIZE];
+    int ret = 1;
+
+    *enc = NULL;
+    *len = 0;
+    if (b == NULL) return 1;
+    if (cmt_light_block_decode(g_real.enc[h], g_real.len[h],
+                               CMT_BLOCK_PROTOCOL, b) != CMT_OK ||
+        b->header.app_hash_len == 0) goto out;
+    b->header.app_hash[0] ^= 0x01u;
+    if (cmt_header_hash(&b->header, id) != CMT_OK) goto out;
+    memcpy(b->commit.block_id.hash, id, CMT_TMHASH_SIZE);
+    if (cmt_light_block_encode(&b->lb, enc, len) != CMT_OK) goto out;
+    ret = 0;
+out:
+    cmt_light_block_buf_free(b);
+    return ret;
+}
+
+/* plan 4.4 (nodus_witness_ss_r1.c examine): a witness that SERVES a block
+ * failing a signature check is a bad witness and is removed (EX_BAD); only a
+ * witness that could not be examined (it lacks a block or a change pair,
+ * t_detect_budget, t_detect_pruned_before_fill) is unresolved. The witness
+ * below serves the real chain unchanged below `from` and a disagreeing block
+ * at every height >= `from` (the stagef RUN B2 provider). from = 27: its
+ * examine walk fails on the ADJACENT final step 26 -> 27 (the new set's > 2/3
+ * check, the reference's ErrInvalidHeader). from = 25: it fails on the
+ * NON-ADJACENT step to 25 of the change pair (25, 26) (the trusted set's
+ * signatures do not verify: the reference's unwrapped Trusting error, neither
+ * ErrNewValSetCantBeTrusted nor a missing block). WHY THIS FAILS ON THE OLD
+ * BEHAVIOUR: the sub-walk's step failure only marked the witness unusable
+ * (peer_rejected stayed false), so examine answered EX_UNRES and the outcome
+ * was UNRESOLVED, the witness never removed. */
+static int t_detect_bad_witness(void)
+{
+    static rig_t g;
+    static const int64_t froms[] = { 27, 25 };
+    nss_r1_config_t cfg;
+    nss_r1_result_t res;
+    uint8_t *bad[NH + 2];
+    size_t   badlen[NH + 2];
+    size_t   f;
+    int64_t  h;
+    int      ret = 1;
+
+    memset(bad, 0, sizeof(bad));
+    for (f = 0; f < sizeof(froms) / sizeof(froms[0]); f++) {
+        for (h = froms[f]; h <= NH; h++) {
+            free(bad[h]);
+            if (disagree_block(h, &bad[h], &badlen[h]) != 0) goto out;
+        }
+        memset(&g, 0, sizeof(g));
+        g.m.n = 3;
+        peer_init(&g.m.p[0], &g_real);         /* the primary              */
+        peer_init(&g.m.p[1], &g_real);         /* the disagreeing witness  */
+        peer_init(&g.m.p[2], &g_real);         /* an honest witness        */
+        hold_all(&g.m.p[0]);
+        hold_all(&g.m.p[1]);
+        hold_all(&g.m.p[2]);
+        for (h = froms[f]; h <= NH; h++) {
+            g.m.p[1].override_enc[h] = bad[h];
+            g.m.p[1].override_len[h] = badlen[h];
+        }
+        cfg = base_cfg();
+        if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+        T(nss_r1_detect(g.r, 27, NH, &res) == CMT_OK && res.code == NSS_R1_OK,
+          "a witness serving blocks that fail a signature check is removed, "
+          "the honest witness matches: OK, not UNRESOLVED");
+        T(res.unresolved == 0u && res.matched == 1u,
+          "nothing unresolved, the honest witness matched");
+        T(g.m.p[1].rejected >= 1 &&
+          g.m.p[1].last_reason == NSS_R1_REJ_BAD_STEP,
+          "the disagreeing witness was rejected as a bad witness");
+        T(g.m.p[2].rejected == 0, "the honest witness was not rejected");
+        rig_stop(&g);
+    }
+    ret = 0;
+out:
+    rig_stop(&g);
+    for (h = 0; h < NH + 2; h++) free(bad[h]);
+    return ret;
+}
+
 /* ══ main ═════════════════════════════════════════════════════════════ */
 
 /* The fixture (keys, sets, the real and the forged chain), shared with
@@ -1332,6 +1424,7 @@ int main(void)
     if (t_detect_pruned_before_fill() != 0) goto out;
     if (t_detect_budget() != 0) goto out;
     if (t_detect_bound_to_verified() != 0) goto out;
+    if (t_detect_bad_witness() != 0) goto out;
     printf("test_ss_r1: PASS (%d checks, epoch length %u)\n", g_checks, EPOCH);
     rc = 0;
 out:
