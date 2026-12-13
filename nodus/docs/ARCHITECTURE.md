@@ -13027,7 +13027,9 @@ committed and hands the connection to a worker thread, which writes the snapshot
 (`nodus_witness_ss_producer.c`, directory `<db dir>/snapshots`). `nodus_witness_ss_app.c` is the
 ABCI adapter over the reactor's rows: serving (`list` / `load chunk`) and restoring (`offer` /
 `apply chunk` / `info`), with the failed-work bound of DV-16 (`max_restore_attempts`,
-`max_download_bytes`). The reactor itself (`shared/dnac/cmt_ss_*.c`) is the port of cometbft
+`max_download_bytes`). The producer refuses a snapshot of more than `CMT_SS_DEFAULT_MAX_SNAPSHOT_CHUNKS`
+(4096) chunks: it logs a warning with the count, removes the partial directory and produces
+nothing for that S (a joiner's syncer would refuse such a snapshot anyway). The reactor itself (`shared/dnac/cmt_ss_*.c`) is the port of cometbft
 `statesync/`, driven from the witness loop on channels 0x60 / 0x61, bound by
 `nodus_ss_wire_bind`. Tests: `test_ss_app`, `test_ss_worker`, `test_cmt_ss_*`.
 
@@ -13081,17 +13083,38 @@ document and follows each validator-set change forward (plan 4.3). `nodus_witnes
   blocks the walk verified; a re-fetch that differs is an equivocating primary (ATTACK).
 - **Retention** (`nodus_witness_ss_r1store.c`, table `cmt_ss_r1`): the light blocks of the initial
   height and of both blocks of every change height, never pruned, written by a bounded retention
-  tick on the loop (only with `state_sync_serve` or `state_sync_join` on) and served by AD-5 below
-  the base.
+  tick on the loop (on EVERY node: the tick is part of block pruning's correctness, plan 4.3 item 3,
+  not of serving; only the one-time fill below is gated by `state_sync_serve` / `state_sync_join`)
+  and served by AD-5 below the base. **Gap** (`nss_r1store_note_gap`): when the scan watermark is
+  above 0 and the next block to scan, watermark + 1, is below the block-store base (the node was
+  offline while peers pruned, or the table was created late), the pairs in between cannot be
+  recovered by the tick; the fill marker is cleared in the SAME transaction as the watermark move,
+  so the one-time fill runs again. A node-local tick also deletes the `v2_evidence_body_cache`
+  rows whose evidence height is below tip − `DNAC_HF10_MAX_AGE_BLOCKS` (expired, never served by a
+  snapshot again), outside any open transaction (`nss_r1store_prune_evidence_cache`).
 - **One-time fill** (`nodus_witness_ss_fill.c`): on a node whose block-store base is above the
   initial height the tick cannot recover the pairs below the base. One worker thread walks R1
   from the genesis to the base against the peers and keeps the verified pairs in memory; the loop
   drains them into `cmt_ss_r1` in batches of 32 outside any open transaction, the marker row
   (`NSS_R1_ROW_FILL`) in the transaction of the last row. The worker never writes the live database.
-  Idempotent across restarts, at most 3 attempts per process.
+  Idempotent across restarts, at most 3 attempts per process; a cleared marker (the gap above)
+  re-arms it.
+- **Prefetch** (`nodus_witness_ss_bffetch.c` `nss_pf`, plan 4.3 items 4 and 6): the R1 epoch walk
+  and the backwards walk of a manual root above S request the next positions (up to
+  `prefetch_window` = 32) from several peers at once, `prefetch_per_peer` = 2 in flight to one peer
+  (the serving default `peer_inflight_max`), round-robin over the peers, with a request budget
+  derived from the walk's own length (never from what a peer advertises). The window slides in
+  position order; S, S+1 and S+2 are NOT prefetched (the provider reads them from one source). A
+  prefetched answer is UNTRUSTED input: it reaches the same checks (`fetch_range`, the light
+  client's own steps) as an answer to a direct request, and a step that fails on a prefetched
+  block blames the peer that served it. Only the timing and the choice of peer change; nothing
+  that decides acceptance does. A fetched answer is taken only when it holds the full requested
+  range (a short answer is re-asked directly).
 
 Tests: `test_ss_r1` (walk, forgeries, omission, detector, the three BUG-01 corrections),
-`test_ss_fill`.
+`test_ss_fill`, `test_ss_retention` (the tick on every node, the gap marker, the cache prune),
+`test_ss_prefetch` (the engine's concurrency, window, per-peer bound and blame; the R1 walk over N
+mock peers equal to the unprefetched walk; a forged block from one peer).
 
 ### 20.5 Root sources and the state provider
 
@@ -13160,9 +13183,15 @@ kept genesis-only database (the unchanged second half of `join_adopt`).
   `state_sync_unresolved.record`, nothing is adopted and nothing is locked; a restart tries again,
   or a manual root is the other way out.
 
-Nothing in the join runs on the consensus loop but sends, receives and bounded batches. Tests:
+Nothing in the join runs on the consensus loop but sends, receives and bounded batches. The AD-9
+segment section of the stream is written as id-only `v2_blocks` rows whose `prev_block_id` is the
+id of the height before; the first row of segment k links to the last id of segment k - 1, and a
+segment that is not the direct successor of the previous one (or does not start at k = 1) is refused
+(`nodus_witness_ss_restore.c` `on_segment`). Tests:
 `test_ss_wire` (the decision table, the lock), `test_ss_joiner`, `test_ss_unit`,
-`test_ss_backfill`, `test_witness_p2p` (the unchanged adoption path).
+`test_ss_backfill`, `test_ss_restore_link` (the AD-9 linkage), `test_ss_bfstore` (evidence below S
+validates against the backfilled stores; the evidence body cache across a restart),
+`test_witness_p2p` (the unchanged adoption path).
 
 The root phase is bounded by values that do not come from a peer (PROPOSALS, `nss_jrun_params_t`):
 a request ceiling of 200 000 for the walk, the detector and its examine walks, and a 30-minute
@@ -13221,14 +13250,25 @@ backfill. At the next start of a node that has the pin, `nodus_witness_v2_join_a
 `.v2join.restore` and `.v2join.tmp` (G-C2: a crash never requires manual deletion); before this,
 nothing removed them for a node that was no longer a joiner or had `state_sync_join` off.
 
-**Serving faults** (same flag, `nodus_witness_ss_app.c`): `NODUS_FAULT_SS_CORRUPT_CHUNK` flips a bit
-of every chunk the node serves; `NODUS_FAULT_SS_FORGED_SNAPSHOT=<m>` advertises one more snapshot, m
-epochs above the newest, with a wrong hash. Both are read only in a fault-inject build.
+**Serving faults** (same flag): in `nodus_witness_ss_app.c`, `NODUS_FAULT_SS_CORRUPT_CHUNK` flips a
+bit of every chunk the node serves; `NODUS_FAULT_SS_CORRUPT_BUDGET=<file>` flips a bit of the next
+chunk answers while the decimal number in the file (shared by every node that carries the variable,
+under `flock`) is above 0, taking one off per answer; `NODUS_FAULT_SS_FORGED_SNAPSHOT=<m>` advertises
+one more snapshot, m epochs above the newest, with a wrong hash. In `nodus_witness_read_svc.c`
+(`nodus_ss_bf_serve_range`), `NODUS_FAULT_SS_DISAGREE=<m>` makes the node a disagreeing provider: the
+first single-height request for a height >= m (the shape of the detector's comparison fetch) latches
+that height, and from then on every light block of that height it serves has a changed AppHash and a
+recomputed commit block id (valid shape, signatures that do not verify). All are read only in a
+fault-inject build.
 
 **Scenario** `nodus/tests/integration/stagef/tests/test_ss_join.sh` (README row): a wiped committee
 node joins by state sync; asserts the origin record, the block-store base S+1 (read once block S+1 is
 saved), the backfill window from the worker's log line, that it signs above the tip it caught up to
 and 7/7 state_root; an extra unbonded node (fresh identity) does the same and matches node 1's block
-row; a fault-inject fleet adds two corrupt peers and a forged snapshot; a wrong manual root falls
-back to a full block sync. It needs a cluster brought up with
+row; a fault-inject fleet adds (RUN B) a shared counter of N - 2 corrupt chunk answers across all
+serving peers, so the first answer the joiner gets is certainly corrupt and an honest one certainly
+follows, with a forged snapshot, and (RUN B2) a disagreeing provider that the detector must examine
+and remove while the join still restores; a wrong manual root falls back to a full block sync (RUN C);
+a correct manual root above S restores through the backwards walk and the scenario prints the seconds
+it took (RUN E). It needs a cluster brought up with
 `STAGEF_STATE_SYNC=1` and driven to a snapshot, and is not in the default sweep.

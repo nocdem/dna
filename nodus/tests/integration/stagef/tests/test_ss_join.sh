@@ -37,19 +37,47 @@
 #   equals node 1's (the "+1" of "7/7 + 1 state_root"). It does not vote (it is
 #   not bonded).
 #   RUN B (only when EVERY node runs a -DQGP_FAULT_INJECT=ON build, see FLAGS).
-#   The same join of node 6 while nodes 2 and 3 flip one bit of every snapshot
-#   chunk they serve (NODUS_FAULT_SS_CORRUPT_CHUNK) and node 5 advertises one
-#   snapshot it does not hold, 100 epochs above the chain, with a wrong hash
-#   (NODUS_FAULT_SS_FORGED_SNAPSHOT=100): it STILL ends restored from the real
-#   snapshot (assertions 1-6). A corrupt chunk fails the chunk-hash check of
-#   the metadata (nodus_witness_ss_app.c nodus_ss_app_row_apply: RETRY + refetch
-#   + the sender rejected, two retry events of the 32 the syncer allows per
-#   snapshot, cmt_ss_syncer.h CMT_SS_DEFAULT_MAX_SNAPSHOT_RETRIES); the log
-#   guard lines are "chunk <i> does not match the snapshot metadata" and the
-#   forged snapshot's "Discovered new snapshot height=<S>" followed by a
-#   rejection / failure line. A guard line that is absent means the faulty peer
-#   was not exercised by this join: the negative is printed as MISSING
-#   COVERAGE, never as a pass.
+#   The same join of node 6 while EVERY other node (1-5 and 7, six serving
+#   peers) carries NODUS_FAULT_SS_CORRUPT_BUDGET=<one shared counter file>
+#   holding N - 2 = 5: each chunk answer any of them serves takes one off the
+#   counter and flips one bit of the chunk, until it reads 0 (flock; the file
+#   is the only state shared between the nodes). The first chunk the joiner is
+#   given is therefore CERTAINLY corrupt, the number of corrupt answers is
+#   exactly 5 and so at most 5 of the 6 peers can be rejected: an honest
+#   answer certainly follows. Node 5 also advertises one snapshot it does not
+#   hold, 100 epochs above the chain, with a wrong hash
+#   (NODUS_FAULT_SS_FORGED_SNAPSHOT=100). The join STILL ends restored from the
+#   real snapshot (assertions 1-6), and this is asserted, not hoped for:
+#     - the counter file reads 0 afterwards and the nodes' logs carry exactly
+#       5 "QGP_FAULT_INJECT: serving a corrupt chunk" lines;
+#     - the joiner's log carries "chunk <i> does not match the snapshot
+#       metadata" (nodus_witness_ss_app.c nodus_ss_app_row_apply: RETRY +
+#       refetch + the sender rejected; at most 5 retry events of the 32 the
+#       syncer allows per snapshot, cmt_ss_syncer.h
+#       CMT_SS_DEFAULT_MAX_SNAPSHOT_RETRIES) and no more such lines than
+#       corrupt answers were served;
+#     - the forged snapshot's "Discovered new snapshot height=<S>" is
+#       followed by a rejection / failure line (this one is not forced by the
+#       counter: node 5's advertisement may not be seen, and is then printed
+#       as MISSING COVERAGE).
+#   RUN B2 (fault-inject build, as RUN B; plan section 6 row T-HX "disagreeing
+#   providers"). Node 2 carries NODUS_FAULT_SS_DISAGREE=<the newest common
+#   snapshot height S>: nodus_ss_bf_serve_range (nodus_witness_read_svc.c)
+#   latches the first single-height request for a height >= S (the shape of
+#   the R1 detector's comparison fetch) and from then on serves, for that
+#   height in any request shape, a light block whose AppHash differs and whose
+#   commit block id is recomputed: it passes LightBlock.ValidateBasic and
+#   conflicts with the honest block, but its signatures do not verify. The
+#   joiner (wiped, honest peers otherwise) must END RESTORED with node 2
+#   examined and removed: its log carries "witness <i> serves a block at
+#   height <h> that differs from ours: examining it from the pinned genesis"
+#   and "witness <i> examined: its conflicting block does not verify from the
+#   pinned genesis, the witness is removed" (nodus_witness_ss_r1.c examine /
+#   nss_r1_detect, EX_BAD) and node 2's log carries "serving a disagreeing
+#   light block"; no attack lock, assertions 1-6 and 7/7 + the joiner's
+#   state_root. (Two validly SIGNED conflicting chains still cannot be
+#   produced by the harness: the attack outcome stays with test_ss_r1 /
+#   test_ss_root / test_ss_wire.)
 #   RUN D (fault-inject build, as RUN B; plan section 6 row T-CR "between
 #   adoption and S+1 (twice, DV-10)" at node level). Node 6, wiped, joins with
 #   NODUS_FAULT_SS_POINT=adopt.after_rename: the process ends right after the
@@ -73,10 +101,21 @@
 #   replay), the node reaches the tip and 7/7 agree. It is NOT locked (no
 #   state_sync_attack.lock): a wrong root is a refused root, not an attack.
 #
+#   RUN E (always). A CORRECT manual root ABOVE the snapshot height: the
+#   operator's root (state_sync_trust_height = a recent committed height T > S,
+#   state_sync_trust_hash = its real block id from node 1) is accepted by the
+#   light client, the backwards walk from T down to S + 3 runs (log line "the
+#   backwards walk from height <T-1> down to <S+3> is prefetched from <n>
+#   peers" - the bounded parallel prefetch of plan 4.3 item 6), and the join
+#   ENDS RESTORED (assertions 1-6, 7/7 state_root). The wall-clock seconds from
+#   the node's start to the adoption line are PRINTED ("[measured] RUN E: ...")
+#   and asserted nothing: they are a measurement, not a bound.
+#
 # NOT COVERED HERE (printed as MISSING COVERAGE, never a pass)
-#   - "disagreeing providers": two validly signed conflicting chains cannot be
-#     produced by the harness (a signing tool for forged blocks does not
-#     exist); the attack / unresolved outcomes are the unit tests test_ss_r1,
+#   - "disagreeing providers" with two validly SIGNED conflicting chains: the
+#     harness cannot produce one (a signing tool for forged blocks does not
+#     exist); RUN B2 covers the bad-witness half (examine -> EX_BAD -> removal);
+#     the attack / unresolved outcomes are the unit tests test_ss_r1,
 #     test_ss_root (t_r1_attack_latches, t_r1_unresolved_latches) and test_ss_wire.
 #   - T-HX720's refusal-path-only variant (no snapshot reachable at production
 #     constants: OfferSnapshot REJECT for S < B1 + 2E, no join to a snapshot):
@@ -98,31 +137,38 @@
 #     on its own (that run's own header); otherwise this scenario SKIPs 99.
 #   * sqlite3, openssl.
 # FLAGS vs ENVIRONMENT
-#   compile flags : none for RUN A, the extra node and RUN C. RUN B needs
-#                   -DQGP_FAULT_INJECT=ON with -DCMAKE_BUILD_TYPE=Debug on
-#                   nodus-server AND nodus-cli of ONE build (CMake refuses the
-#                   flag in Release); the hooks are nodus_witness_ss_app.c
-#                   (serve rows). Detected from the startup line "consensus
-#                   build constants: ... fault_inject ON" on all nodes
-#                   (test_cmt_hf10.sh's way); none ON = RUN B is MISSING
-#                   COVERAGE; a mixed fleet FAILS.
+#   compile flags : none for RUN A, the extra node, RUN C and RUN E. RUN B,
+#                   RUN B2 and RUN D need -DQGP_FAULT_INJECT=ON with
+#                   -DCMAKE_BUILD_TYPE=Debug on nodus-server AND nodus-cli of
+#                   ONE build (CMake refuses the flag in Release); the hooks
+#                   are nodus_witness_ss_app.c (serve rows: corrupt chunk,
+#                   forged snapshot), nodus_witness_read_svc.c
+#                   nodus_ss_bf_serve_range (the disagreeing provider) and
+#                   nodus_witness_ss_fault.h (crash points). Detected from the
+#                   startup line "consensus build constants: ... fault_inject
+#                   ON" on all nodes (test_cmt_hf10.sh's way); none ON = those
+#                   runs are MISSING COVERAGE; a mixed fleet FAILS.
 #   environment   : STAGEF_STATE_SYNC=1 (bring-up), STAGEF_SNAPSHOT_INTERVAL_
 #                   EPOCHS (default 1), STAGEF_SNAPSHOT_KEEP (default 3),
 #                   STAGEF_EPOCH_LENGTH, BASE_DIR from the active run; and,
-#                   set by THIS script on one node's restart only,
-#                   NODUS_FAULT_SS_CORRUPT_CHUNK=1 / NODUS_FAULT_SS_FORGED_
-#                   SNAPSHOT=100 (never exported by the caller); and on two
+#                   set by THIS script on a node's restart only (never
+#                   exported by the caller): NODUS_FAULT_SS_CORRUPT_BUDGET=
+#                   $BASE_DIR/ss_corrupt_budget on nodes 1-5 and 7 and
+#                   NODUS_FAULT_SS_FORGED_SNAPSHOT=100 on node 5 (RUN B),
+#                   NODUS_FAULT_SS_DISAGREE=<S> on node 2 (RUN B2); and on two
 #                   starts of node 6 in RUN D, NODUS_FAULT_SS_POINT=
 #                   adopt.after_rename / start.offline_kept.
 # WHAT IT LEAVES BEHIND
-#   Node 6 is wiped and rejoined up to FOUR times (A, B, D, C; RUN D starts
-#   it four times, two of them end at a crash point): its identity is
+#   Node 6 is wiped and rejoined up to SEVEN times (A, B, B2, D, C, E; RUN D
+#   starts it four times, two of them end at a crash point): its identity is
 #   kept, its nodus.log is truncated at each wipe, every restart appends pids to
 #   pids.txt, $BASE_DIR/node6/nodus.json (the state_sync_join config) is removed
-#   at the end, and nodes 2, 3 and 5 are restarted WITHOUT the fault variables
-#   after RUN B. The extra node lives in $BASE_DIR/ss_extra (identity, data,
-#   nodus.json, nodus.log; its pid in pids.txt) and runs until the harness is
-#   torn down. The chain advances throughout; nothing is voted by the script.
+#   at the end, and the nodes given fault variables (1-5, 7 in RUN B; 2 in RUN
+#   B2) are restarted WITHOUT them afterwards. $BASE_DIR/ss_corrupt_budget (the
+#   counter file, left at 0) stays. The extra node lives in $BASE_DIR/ss_extra
+#   (identity, data, nodus.json, nodus.log; its pid in pids.txt) and runs until
+#   the harness is torn down. The chain advances throughout; nothing is voted by
+#   the script.
 # HOW IT CAN LIE
 #   - "It restarted" is not "it state-synced": the assertions are the origin
 #     record, the block-store base, the backfill line and the log lines, not
@@ -136,8 +182,22 @@
 #     progress-bounded (stagef_cmt_wait_height / wait_row on the chain's tip);
 #     the attempt counts are JUDGMENT, not measured: a slow machine FAILS with
 #     the log tail, it is never retried or raised to turn green.
-#   - RUN B's corrupt and forged peers are not forced to be asked; the guard
-#     lines decide covered or MISSING COVERAGE.
+#   - RUN B's corrupt answers are forced (the counter makes the first answer
+#     corrupt whichever peer is asked), but the forged snapshot's advertisement
+#     is not: its guard line decides covered or MISSING COVERAGE. A fleet with
+#     fewer than 3 nodes, or a snapshot with so many chunks that corrupt answers
+#     would reject every peer, is outside the counter's arithmetic (N - 2
+#     corrupt answers, N - 1 peers).
+#   - RUN B2 relies on the detector asking node 2 (every peer but the walk's
+#     own serving peer is a witness, nss_r1_detect) at a height >= S with a
+#     single-height request, and on node 2 not having served the latched
+#     height inside a range to the main walk before that (it then would be
+#     blamed there and not examined): the examine lines are REQUIRED, their
+#     absence FAILS (it does not skip).
+#   - RUN E's elapsed seconds run from the node's spawn to the adoption line,
+#     polled once a second (whole seconds, +/- 1): they include the root walk,
+#     the snapshot download, the restore and the backfill, not only the
+#     backwards walk; the walk's own line is asserted separately.
 #   - RUN C's "a full replay" check reads block parts at or below the snapshot
 #     height; a node whose pruning had removed them by then would fail it (not
 #     reachable within 7 x 24 x E blocks).
@@ -406,15 +466,18 @@ check_restored() {
     fi
 }
 
-# restart_node N [VAR=VALUE] — TERM then spawn; with a variable it is in the
+# restart_node N [VAR=VALUE ...] — TERM then spawn; the variables are in the
 # environment of that one start only
 restart_node() {
-    local n="$1" var="${2:-}" src=0 ndb
+    local n="$1" src=0 ndb v
+    shift
+    local vars=("$@")
     stagef_stop_node "$n" TERM || src=$?
     [ "$src" = 0 ] || die "stopping node$n failed (rc=$src)"
-    if [ -n "$var" ]; then
-        # the variable is exported in a subshell: this one start only
-        ( export "$var"; stagef_spawn_node "$n" ) || die "node$n did not come back with $var"
+    if [ "${#vars[@]}" -gt 0 ]; then
+        # the variables are exported in a subshell: this one start only
+        ( for v in "${vars[@]}"; do export "$v"; done; stagef_spawn_node "$n" ) \
+            || die "node$n did not come back with ${vars[*]}"
     else
         stagef_spawn_node "$n" || die "node$n did not come back"
     fi
@@ -491,26 +554,51 @@ if [ "$fi_on" != 0 ] && [ "$fi_on" != "$N_NODES" ]; then
     die "$fi_on of $N_NODES nodes run a fault-inject build and $fi_other do not - the fleet must be one build"
 fi
 if [ "$fi_on" = "$N_NODES" ]; then
-    echo "[info] RUN B ($ROW): nodes 2 and 3 serve corrupt chunks, node 5 advertises a forged snapshot"
-    restart_node 2 "NODUS_FAULT_SS_CORRUPT_CHUNK=1"
-    restart_node 3 "NODUS_FAULT_SS_CORRUPT_CHUNK=1"
-    restart_node 5 "NODUS_FAULT_SS_FORGED_SNAPSHOT=100"
-    for n in 2 3 5; do
+    echo "[info] RUN B ($ROW): every serving peer corrupts the first chunk answers (shared counter), node 5 advertises a forged snapshot"
+    BUDGET_FILE="$BASE_DIR/ss_corrupt_budget"
+    NPEERS=$(( N_NODES - 1 ))                # every node but the joiner serves
+    BUDGET=$(( N_NODES - 2 ))                # one fewer corrupt answer than peers
+    [ "$BUDGET" -ge 1 ] || die "RUN B: $N_NODES nodes leave no corrupt-answer budget"
+    echo "$BUDGET" > "$BUDGET_FILE"
+    for n in $(seq 1 "$N_NODES"); do
+        [ "$n" = "$VICTIM" ] && continue
+        if [ "$n" = 5 ]; then
+            restart_node "$n" "NODUS_FAULT_SS_CORRUPT_BUDGET=$BUDGET_FILE" "NODUS_FAULT_SS_FORGED_SNAPSHOT=100"
+        else
+            restart_node "$n" "NODUS_FAULT_SS_CORRUPT_BUDGET=$BUDGET_FILE"
+        fi
         pid=$(stagef_node_core_pid "$n") || die "node$n has no unique core pid"
-        case "$n" in
-            2|3) v="NODUS_FAULT_SS_CORRUPT_CHUNK=1" ;;
-            *)   v="NODUS_FAULT_SS_FORGED_SNAPSHOT=100" ;;
-        esac
-        grep -qzxF "$v" "/proc/$pid/environ" || die "node$n's process $pid does not carry $v"
+        grep -qzxF "NODUS_FAULT_SS_CORRUPT_BUDGET=$BUDGET_FILE" "/proc/$pid/environ" \
+            || die "node$n's process $pid does not carry NODUS_FAULT_SS_CORRUPT_BUDGET"
+        if [ "$n" = 5 ]; then
+            grep -qzxF "NODUS_FAULT_SS_FORGED_SNAPSHOT=100" "/proc/$pid/environ" \
+                || die "node5's process $pid does not carry NODUS_FAULT_SS_FORGED_SNAPSHOT"
+        fi
     done
     BEST_B=$(newest_common_snapshot)
     FORGED_S=$(( BEST_B + 100 * E ))
+    # the restarts above served nothing to a joiner: the budget is untouched
+    [ "$(tr -d '[:space:]' < "$BUDGET_FILE")" = "$BUDGET" ] \
+        || die "RUN B: the corrupt-answer counter moved before the join ($(cat "$BUDGET_FILE"), expected $BUDGET)"
     wipe_victim
     start_victim
     wait_outcome "$vlog" && oc=0 || oc=$?
-    [ "$oc" = 0 ] || { tail -40 "$vlog" >&2; die "RUN B: the join did not end restored (outcome $oc: 1 fallback, 2 attack, 3 unresolved, 9 timeout) - a corrupt peer and a forged snapshot must not stop an honest restore"; }
+    [ "$oc" = 0 ] || { tail -40 "$vlog" >&2; die "RUN B: the join did not end restored (outcome $oc: 1 fallback, 2 attack, 3 unresolved, 9 timeout) - corrupt peers (fewer corrupt answers than peers) and a forged snapshot must not stop an honest restore"; }
     check_restored "RUN B" "$(vdb)" "$vlog" "$VID"
     stagef_cmt_diff_at_floor "RUN B" || exit 2
+    left=$(tr -d '[:space:]' < "$BUDGET_FILE")
+    [ "$left" = 0 ] || die "RUN B: the corrupt-answer counter reads '$left' after the join (expected 0: all $BUDGET corrupt answers were served)"
+    served=0
+    for n in $(seq 1 "$N_NODES"); do
+        [ "$n" = "$VICTIM" ] && continue
+        c=$(grep -c 'QGP_FAULT_INJECT: serving a corrupt chunk' "$(stagef_node_log "$n")" || true)
+        served=$(( served + c ))
+    done
+    [ "$served" = "$BUDGET" ] || die "RUN B: the nodes' logs show $served corrupt chunk answers, expected exactly $BUDGET"
+    rej=$(grep -c 'does not match the snapshot metadata' "$vlog" || true)
+    [ "$rej" -ge 1 ] && [ "$rej" -le "$BUDGET" ] \
+        || die "RUN B: the joiner's log has $rej 'does not match the snapshot metadata' line(s), expected 1..$BUDGET (the first chunk answer is corrupt)"
+    echo "[ok] RUN B: $served corrupt chunk answers served by $NPEERS peers, $rej failed the metadata hash check and their senders were rejected; an honest peer's answer followed and the join restored"
     after=$(sed -n "/Discovered new snapshot height=$FORGED_S\\b/,\$p" "$vlog")
     if [ -n "$after" ] \
        && grep -qE "Snapshot rejected|Snapshot content invalid|Snapshot senders rejected|failed to fetch and verify|Timed out waiting for snapshot chunks" <<<"$after"; then
@@ -518,18 +606,43 @@ if [ "$fi_on" = "$N_NODES" ]; then
     else
         missing "RUN B: the log has no discovered-then-rejected sequence for the forged snapshot (height $FORGED_S): node 5's advertisement was not seen by this join, the negative is not shown"
     fi
-    if grep -q 'does not match the snapshot metadata' "$vlog"; then
-        echo "[ok] RUN B: a corrupt chunk failed the metadata hash check and its sender was rejected"
-    else
-        missing "RUN B: no 'does not match the snapshot metadata' line: the corrupt peers (nodes 2, 3) were not asked for a chunk by this join, the negative is not shown"
-    fi
     # the fault variables are gone from the next start of those nodes
+    for n in $(seq 1 "$N_NODES"); do
+        [ "$n" = "$VICTIM" ] && continue
+        restart_node "$n"
+    done
+    echo "[ok] RUN B: every serving node restarted without the fault variables"
+
+    # ── RUN B2: a disagreeing provider (node 2) is examined and removed ──
+    echo "[info] RUN B2 ($ROW): node 2 serves a disagreeing light block at the snapshot height"
+    BEST_D=$(newest_common_snapshot)
+    restart_node 2 "NODUS_FAULT_SS_DISAGREE=$BEST_D"
+    pid=$(stagef_node_core_pid 2) || die "node2 has no unique core pid"
+    grep -qzxF "NODUS_FAULT_SS_DISAGREE=$BEST_D" "/proc/$pid/environ" \
+        || die "node2's process $pid does not carry NODUS_FAULT_SS_DISAGREE"
+    wipe_victim
+    start_victim
+    wait_outcome "$vlog" && oc=0 || oc=$?
+    case "$oc" in
+        0) ;;
+        2) die "RUN B2: STATE SYNC ATTACK - a witness whose block does not verify must be removed, not taken for an attack" ;;
+        3) die "RUN B2: STATE SYNC UNRESOLVED CONFLICT - the conflicting witness was not resolved (examined) in the bound" ;;
+        *) tail -40 "$vlog" >&2; die "RUN B2: the join did not end restored (outcome $oc: 1 fallback, 9 timeout)" ;;
+    esac
+    check_restored "RUN B2" "$(vdb)" "$vlog" "$VID"
+    stagef_cmt_diff_at_floor "RUN B2" || exit 2
+    grep -qE 'witness [0-9]+ serves a block at height [0-9]+ that differs from ours: examining it from the pinned genesis' "$vlog" \
+        || die "RUN B2: no 'examining it from the pinned genesis' line in the joiner's log - the detector did not examine the disagreeing witness"
+    grep -qE 'witness [0-9]+ examined: its conflicting block does not verify from the pinned genesis, the witness is removed' "$vlog" \
+        || die "RUN B2: the examined witness was not removed (no 'the witness is removed' line)"
+    grep -q 'serving a disagreeing light block' "$(stagef_node_log 2)" \
+        || die "RUN B2: node 2's log shows no disagreeing light block served"
+    [ ! -e "$nd/data/state_sync_attack.lock" ] || die "RUN B2: a bad witness wrote the attack lock"
+    echo "[ok] RUN B2: the detector examined the disagreeing witness, found its block unverifiable from the pinned genesis and removed it; the join restored, 7/7 + the joiner's state_root agree"
     restart_node 2
-    restart_node 3
-    restart_node 5
-    echo "[ok] RUN B: nodes 2, 3 and 5 restarted without the fault variables"
+    echo "[ok] RUN B2: node 2 restarted without the fault variable"
 else
-    missing "RUN B ($ROW: a corrupt serving peer, a peer advertising a wrong root): needs -DQGP_FAULT_INJECT=ON -DCMAKE_BUILD_TYPE=Debug on nodus-server and nodus-cli (the startup line reports fault_inject off or absent on $fi_other/$N_NODES nodes)"
+    missing "RUN B / RUN B2 ($ROW: corrupt serving peers, a peer advertising a wrong root, a disagreeing provider): need -DQGP_FAULT_INJECT=ON -DCMAKE_BUILD_TYPE=Debug on nodus-server and nodus-cli (the startup line reports fault_inject off or absent on $fi_other/$N_NODES nodes)"
 fi
 
 # ════════════════════════════════════════════════════════════════════
@@ -660,16 +773,50 @@ hp=$(parts_at_or_below "$(vdb)" "$BEST")
     || die "RUN C: no block part at or below height $BEST ('$hp') - a fallback replays the chain from block 1"
 echo "[ok] RUN C: no origin record, $hp block part(s) at or below $BEST (a full replay), 7/7 agree"
 
+# ════════════════════════════════════════════════════════════════════
+# RUN E - a CORRECT manual root above the snapshot height
+# ════════════════════════════════════════════════════════════════════
+echo "[info] RUN E ($ROW): a manual root with the real block id of a recent committed height above S"
+RE_TIP=$(fleet_tip)
+[[ "$RE_TIP" =~ ^[0-9]+$ ]] || die "RUN E: node$REF's tip is unreadable ('$RE_TIP')"
+RE_S=$(newest_common_snapshot)
+TE=$(( RE_TIP - 3 ))
+[ "$TE" -gt $(( RE_S + 3 )) ] \
+    || die "RUN E: the tip $RE_TIP leaves no committed height above the newest snapshot S=$RE_S + 3 for the manual root"
+real_e=$(sqlite3 "$ref_db" "SELECT lower(hex(block_id)) FROM v2_blocks WHERE global_height=$TE;")
+[ "${#real_e}" = 128 ] || die "RUN E: node$REF has no 64-byte block id at height $TE"
+stagef_write_node_ss_join_config "$VICTIM" "$TE" "$real_e" || die "cannot write node$VICTIM's manual-root config"
+wipe_victim
+RE_T0=$(date +%s)
+start_victim
+wait_outcome "$vlog" && oc=0 || oc=$?
+RE_T1=$(date +%s)
+case "$oc" in
+    0) ;;
+    1) tail -40 "$vlog" >&2; die "RUN E: the join fell back to block sync from genesis with a CORRECT manual root above S" ;;
+    2) die "RUN E: STATE SYNC ATTACK with a correct manual root" ;;
+    3) die "RUN E: STATE SYNC UNRESOLVED CONFLICT with a correct manual root" ;;
+    *) tail -40 "$vlog" >&2; die "RUN E: neither a restore nor a fallback within $ATTEMPTS attempts" ;;
+esac
+echo "[measured] RUN E: node$VICTIM spawned to the adoption line in $(( RE_T1 - RE_T0 )) s (manual root at height $TE, tip $RE_TIP, snapshot S>=$RE_S; whole seconds, +/- 1)"
+grep -qE "the backwards walk from height [0-9]+ down to [0-9]+ is prefetched from [0-9]+ peers" "$vlog" \
+    || die "RUN E: no 'the backwards walk from height ... is prefetched from ... peers' line - the manual root above S did not walk backwards to the snapshot"
+check_restored "RUN E" "$(vdb)" "$vlog" "$VID"
+stagef_cmt_diff_at_floor "RUN E" || exit 2
+echo "[ok] RUN E: a correct manual root above S restored the node (the backwards walk ran), 7/7 state_root agree"
+
 # ── the node is back on the shared config ──────────────────────────────
 stagef_remove_node_config "$VICTIM"
 
-missing "disagreeing providers (two validly signed conflicting chains): the harness cannot sign a forged chain - unit tests test_ss_r1 / test_ss_root / test_ss_wire cover the attack and unresolved outcomes"
+missing "disagreeing providers with two validly SIGNED conflicting chains: the harness cannot sign a forged chain - RUN B2 covers the bad-witness half; unit tests test_ss_r1 / test_ss_root / test_ss_wire cover the attack and unresolved outcomes"
 stagef_sentinel ASSERT_RUN
 stagef_cmt_diff_at_floor "post-ss-join" || exit 2
 stagef_sentinel PASS
 echo ""
 echo "[PASS] $ROW at epoch length $E: node$VICTIM, wiped, joined by state sync at S=$SO_A, block-synced"
 echo "       to the tip, voted and agreed 7/7; an extra unbonded node did the same (7/7 + 1); a wrong"
-echo "       manual root was refused and fell back to a full block sync."
+echo "       manual root was refused and fell back to a full block sync; a correct manual root above S"
+echo "       restored through the backwards walk; with a fault-inject build corrupt chunk answers and a"
+echo "       disagreeing provider did not stop the restore."
 [ -z "$MISSING" ] || echo "$MISSING"
 exit 0

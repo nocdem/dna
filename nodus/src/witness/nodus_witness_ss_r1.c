@@ -939,6 +939,9 @@ static int examine(nss_r1_t *r, size_t wpeer, int64_t height,
     int         verdict = EX_UNRES;
     int         rc;
 
+    QGP_LOG_WARN(LOG_TAG, "witness %zu serves a block at height %lld that "
+                 "differs from ours: examining it from the pinned genesis",
+                 wpeer, (long long)height);
     memset(&x, 0, sizeof(x));
     x.parent = r;
     x.peer   = wpeer;
@@ -1195,6 +1198,10 @@ int nss_r1_detect(nss_r1_t *r, int64_t s2, int64_t newest,
                         goto out;
                     }
                     if (ex == EX_BAD) {
+                        QGP_LOG_WARN(LOG_TAG, "witness %zu examined: its "
+                                     "conflicting block does not verify from "
+                                     "the pinned genesis, the witness is "
+                                     "removed", i);
                         reject(r, i, NSS_R1_REJ_BAD_STEP, cmp[c]);
                         wok[i] = false;
                         all    = false;

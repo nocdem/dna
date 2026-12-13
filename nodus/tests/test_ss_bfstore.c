@@ -72,6 +72,7 @@
 #include "witness/nodus_witness_cmt_host.h"
 #include "witness/nodus_witness_cmt_store.h"
 #include "witness/nodus_witness_ss_restore.h"
+#include "witness/nodus_witness_ss_unit.h"
 #include "witness/nodus_witness_ss_worker.h"
 
 #include <sqlite3.h>

@@ -924,6 +924,66 @@ static int add_height(nodus_cmt_store_t *st, int64_t h, int64_t tip,
     return 0;
 }
 
+#ifdef QGP_FAULT_INJECT
+/* TEST ONLY (-DQGP_FAULT_INJECT=ON, Debug builds; the stagef scenario
+ * test_ss_join.sh sets it on ONE node's restart): NODUS_FAULT_SS_DISAGREE=<m>
+ * makes this node a provider that DISAGREES. The first single-height request
+ * (from == to, count 1: the shape of the R1 detector's comparison fetch) for a
+ * height h >= m latches h; from then on EVERY light block of height h this
+ * node serves, in any request shape (the detector's examine walk reads it from
+ * a range), has its AppHash first byte flipped and the commit's block id
+ * recomputed to the new header hash. Such a block still passes
+ * LightBlock.ValidateBasic (the header hash matches the commit's block id) but
+ * differs from the honest block and fails the signature check: it makes the
+ * detector examine the witness and find it bad (nodus_witness_ss_r1.c
+ * examine, EX_BAD). Blocks of other heights, and the honest block before the
+ * latch, are served unchanged. */
+static _Atomic int64_t g_fault_disagree_h;
+
+static void fault_disagree(const nss_bf_req_t *req, nss_bf_resp_t *resp,
+                           uint8_t **lbs)
+{
+    const char *e = getenv("NODUS_FAULT_SS_DISAGREE");
+    long long m = e ? strtoll(e, NULL, 10) : 0;
+    cmt_light_block_buf_t *b;
+
+    if (m < 1 || resp->n == 0) return;
+    b = cmt_light_block_buf_new();
+    if (!b) return;
+    for (size_t k = 0; k < resp->n; k++) {
+        uint8_t id[CMT_TMHASH_SIZE], *nb = NULL;
+        size_t nl = 0;
+        int64_t h, latched;
+
+        if (cmt_light_block_decode(lbs[k], resp->lb_len[k], CMT_BLOCK_PROTOCOL,
+                                   b) != CMT_OK || b->header.app_hash_len == 0)
+            continue;
+        h = b->header.height;
+        if (h < (int64_t)m) continue;
+        latched = atomic_load(&g_fault_disagree_h);
+        if (latched == 0 && req->from_height == h && req->to_height == h &&
+            req->max_count == 1) {
+            int64_t none = 0;
+            (void)atomic_compare_exchange_strong(&g_fault_disagree_h, &none, h);
+            latched = atomic_load(&g_fault_disagree_h);
+        }
+        if (latched != h) continue;
+        b->header.app_hash[0] ^= 0x01u;
+        if (cmt_header_hash(&b->header, id) != CMT_OK) continue;
+        memcpy(b->commit.block_id.hash, id, CMT_TMHASH_SIZE);
+        if (cmt_light_block_encode(&b->lb, &nb, &nl) != CMT_OK) continue;
+        if (nl == 0 || nl > NSS_BF_LB_BOUND) { free(nb); continue; }
+        free(lbs[k]);
+        lbs[k] = nb;
+        resp->lb[k] = nb;
+        resp->lb_len[k] = nl;
+        QGP_LOG_WARN(LOG_TAG, "QGP_FAULT_INJECT: serving a disagreeing light "
+                     "block at height %lld", (long long)h);
+    }
+    cmt_light_block_buf_free(b);
+}
+#endif
+
 int nodus_ss_bf_serve_range(sqlite3 *db, int64_t initial_height,
                             const nss_bf_req_t *req,
                             int64_t (*next_held)(void *ctx, int64_t from),
@@ -1034,6 +1094,9 @@ int nodus_ss_bf_serve_range(sqlite3 *db, int64_t initial_height,
         goto done;
     }
     resp.more = more;
+#ifdef QGP_FAULT_INJECT
+    fault_disagree(req, &resp, lbs);
+#endif
     {
         size_t n = nss_bf_resp_encoded_len(&resp);
         uint8_t *m = n ? malloc(n) : NULL;

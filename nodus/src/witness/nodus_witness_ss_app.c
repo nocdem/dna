@@ -13,6 +13,11 @@
 #include "dnac/dnac.h"
 
 #include <inttypes.h>
+#ifdef QGP_FAULT_INJECT
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -152,6 +157,36 @@ int nodus_ss_app_take_result(nodus_ss_app_t *a, nodus_ss_app_result_t *out) {
 
 /* ── serving rows ───────────────────────────────────────────────────────── */
 
+#ifdef QGP_FAULT_INJECT
+/* NODUS_FAULT_SS_CORRUPT_BUDGET (see nodus_ss_app_row_load_chunk): true when
+ * one corrupt answer was taken off the shared counter file. Any failure to
+ * read or write the file serves the chunk honestly. */
+static bool corrupt_budget_take(void) {
+    const char *path = getenv("NODUS_FAULT_SS_CORRUPT_BUDGET");
+    bool taken = false;
+    if (!path || !*path) return false;
+    int fd = open(path, O_RDWR);
+    if (fd < 0) return false;
+    if (flock(fd, LOCK_EX) == 0) {
+        char buf[32];
+        ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+        if (n > 0) {
+            buf[n] = '\0';
+            long left = strtol(buf, NULL, 10);
+            if (left > 0) {
+                int m = snprintf(buf, sizeof(buf), "%ld\n", left - 1);
+                if (m > 0 && ftruncate(fd, 0) == 0 &&
+                    pwrite(fd, buf, (size_t)m, 0) == (ssize_t)m)
+                    taken = true;
+            }
+        }
+        (void)flock(fd, LOCK_UN);
+    }
+    close(fd);
+    return taken;
+}
+#endif
+
 int nodus_ss_app_row_list(void *ctx, const cmt_ss_snapshot_t **out, size_t *n) {
     nodus_ss_app_t *a = ctx;
     serve_clear(a);
@@ -226,6 +261,19 @@ int nodus_ss_app_row_load_chunk(void *ctx, uint64_t height, uint32_t format,
      * "a corrupt serving peer" (stagef test_ss_join.sh, ONE node's restart) */
     if (l > 0 && getenv("NODUS_FAULT_SS_CORRUPT_CHUNK") != NULL)
         d[l / 2u] ^= 0x01u;
+    /* NODUS_FAULT_SS_CORRUPT_BUDGET=<file>: the file holds one decimal
+     * number, the corrupt chunk answers still to be served, shared by every
+     * node that carries the variable (flock on the file). Each served chunk
+     * takes one off while it is above 0 and is corrupted (one bit); at 0 the
+     * chunks are served as they are. With more serving peers than the number,
+     * the joiner's FIRST chunk answer is certainly corrupt and an honest
+     * answer certainly follows: a deterministic corrupt-peer negative that
+     * leaves a clean peer (test_ss_join.sh RUN B). */
+    if (l > 0 && corrupt_budget_take()) {
+        d[l / 2u] ^= 0x01u;
+        QGP_LOG_WARN(LOG_TAG, "QGP_FAULT_INJECT: serving a corrupt chunk %u "
+                     "of snapshot %" PRIu64, (unsigned)index, height);
+    }
 #endif
     a->serve_chunk = d;
     *chunk = d;
