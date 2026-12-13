@@ -15,6 +15,7 @@
  */
 
 #include "witness/nodus_witness_cmt_node.h"
+#include "witness/nodus_witness_ss_fault.h"  /* NSS_FAULT_POINT (test builds) */
 
 #include <stdlib.h>
 #include <string.h>
@@ -2421,6 +2422,13 @@ int nodus_cmt_node_init(nodus_cmt_node_t *n, nodus_witness_t *w,
      * start after block S+1 is saved (store height > 0). Every other node
      * (a store with blocks, or an empty store with no key) resets exactly
      * as before. */
+    if (nodus_cmt_bs_height(&n->store) == 0 &&
+        n->offline_state_sync_height > 0) {
+        /* test builds only: the start that KEPT the key ends here, before
+         * any block is saved (the second crash between adoption and S+1 of
+         * test_ss_join.sh RUN D) */
+        NSS_FAULT_POINT("start.offline_kept");
+    }
     if (!(nodus_cmt_bs_height(&n->store) == 0 &&
           n->offline_state_sync_height > 0) &&
         nodus_cmt_ss_set_offline_state_sync_height(&n->store, 0) != CMT_OK) {

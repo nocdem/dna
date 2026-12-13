@@ -49,6 +49,9 @@ typedef struct {
     unsigned in_batch;
     uint64_t rows;                    /* rows written                      */
     uint8_t  app_hash_after[64];      /* AppHash of header (next height)   */
+    int64_t  initial_height;          /* the genesis document's initial
+                                       * height; 0 = unknown (no row is
+                                       * then treated as the first block)  */
 } nodus_ss_bf_store_t;
 
 /** Open the stores on `R`; `anchor_app_hash` = the trusted AppHash of

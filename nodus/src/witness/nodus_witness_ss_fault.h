@@ -29,6 +29,16 @@
  *   adopt.before_rename   nodus_ss_unit_adopt, sidecars removed, rename not
  *                         yet done
  *   adopt.after_rename    nodus_ss_unit_adopt, after the rename
+ *   start.offline_kept    nodus_cmt_node_init (nodus_witness_cmt_node.c), a
+ *                         start that KEEPS the offline state sync height
+ *                         (empty block store, key > 0, DV-10), before any
+ *                         block is saved
+ *
+ * Besides nss_fault_arm, a process is armed by the environment variable
+ * NODUS_FAULT_SS_POINT=<name>[:<nth>] (read once, at the first point
+ * reached; ignored when a point is already armed). An armed hit writes one
+ * line "QGP_FAULT_INJECT: state sync crash point <name> hit <n>, exit 77"
+ * to stderr before it ends the process.
  *
  * Copyright (c) 2026 nocdem - SPDX-License-Identifier: Apache-2.0
  */

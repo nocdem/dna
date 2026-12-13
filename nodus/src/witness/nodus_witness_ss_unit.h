@@ -104,8 +104,12 @@ int nodus_ss_unit_write(nodus_witness_t *R, const nodus_ss_unit_in_t *in);
  *  header's LastBlockID, vset_hash = ValidatorsHash, global_root = the
  *  AppHash of the NEXT header (`app_hash_after`), epoch from the height; the
  *  columns no header carries (tx_root, domain_updates_root, domains_root,
- *  tx_count) are zero / 0. INSERT OR REPLACE. @return 0 / -1. */
+ *  tx_count) are zero / 0. `first_block`: `height` is the chain's
+ *  initial height, whose header carries the reference's empty LastBlockID;
+ *  prev_block_id is then 64 zero bytes, as the normal commit path writes
+ *  it. INSERT OR REPLACE. @return 0 / -1. */
 int nodus_ss_unit_put_v2_block(nodus_witness_t *R, int64_t height,
+                               bool first_block,
                                const cmt_header_t *header,
                                const uint8_t app_hash_after[64]);
 

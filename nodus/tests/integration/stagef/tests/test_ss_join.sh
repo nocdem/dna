@@ -50,6 +50,19 @@
 #   rejection / failure line. A guard line that is absent means the faulty peer
 #   was not exercised by this join: the negative is printed as MISSING
 #   COVERAGE, never as a pass.
+#   RUN D (fault-inject build, as RUN B; plan section 6 row T-CR "between
+#   adoption and S+1 (twice, DV-10)" at node level). Node 6, wiped, joins with
+#   NODUS_FAULT_SS_POINT=adopt.after_rename: the process ends right after the
+#   rename that adopts the restored database (nodus_ss_unit_adopt), before
+#   block S+1. Its second start, with NODUS_FAULT_SS_POINT=start.offline_kept,
+#   ends inside nodus_cmt_node_init right after the DV-10 branch kept the
+#   offline state sync height (empty block store). After each crash the live
+#   database holds the origin record S, the offline height S and no block part.
+#   The third start (no variable) resumes block sync at S+1 without a second
+#   restore (assertions 1-6, same S, no adoption line), and the fourth start
+#   (blocks saved) resets the offline height to 0. Each crash is identified by
+#   its line "QGP_FAULT_INJECT: state sync crash point <name> hit 1, exit 77"
+#   (nss_fault_point, stderr = the node's log) and the process being gone.
 #   RUN C (always). A WRONG manual root (state_sync_trust_height of a real
 #   height with a header hash whose first nibble is changed): phase_a of
 #   nodus_witness_ss_jrun.c takes the manual branch ONLY (no fall-through to
@@ -68,8 +81,6 @@
 #   - T-HX720's refusal-path-only variant (no snapshot reachable at production
 #     constants: OfferSnapshot REJECT for S < B1 + 2E, no join to a snapshot):
 #     not implemented; without a snapshot this scenario SKIPs 99.
-#   - a kill and restart of the node between the adoption and block S + 1
-#     (test_ss_crash covers the store level only).
 #
 # WHAT IT REQUIRES
 #   * A cluster brought up by stagef_up_v2.sh with STAGEF_STATE_SYNC=1 (every
@@ -100,9 +111,12 @@
 #                   STAGEF_EPOCH_LENGTH, BASE_DIR from the active run; and,
 #                   set by THIS script on one node's restart only,
 #                   NODUS_FAULT_SS_CORRUPT_CHUNK=1 / NODUS_FAULT_SS_FORGED_
-#                   SNAPSHOT=100 (never exported by the caller).
+#                   SNAPSHOT=100 (never exported by the caller); and on two
+#                   starts of node 6 in RUN D, NODUS_FAULT_SS_POINT=
+#                   adopt.after_rename / start.offline_kept.
 # WHAT IT LEAVES BEHIND
-#   Node 6 is wiped and rejoined up to THREE times (A, B, C): its identity is
+#   Node 6 is wiped and rejoined up to FOUR times (A, B, D, C; RUN D starts
+#   it four times, two of them end at a crash point): its identity is
 #   kept, its nodus.log is truncated at each wipe, every restart appends pids to
 #   pids.txt, $BASE_DIR/node6/nodus.json (the state_sync_join config) is removed
 #   at the end, and nodes 2, 3 and 5 are restarted WITHOUT the fault variables
@@ -289,12 +303,15 @@ parts_at_or_below() {   # count of 'P:<h>:<i>' keys with h <= $2
 min_meta_height() {   # all 'H:<h>' keys
     sqlite3 "$1" "SELECT MIN(CAST(substr(CAST(key AS TEXT),3) AS INTEGER)) FROM cmt_blockstore WHERE hex(substr(key,1,2))='483A';" 2>/dev/null || true
 }
-backfill_low() {   # "" when absent or malformed
+backfill_low() { state_int "$1" ssBackfillLow; }   # "" when absent or malformed
+offline_h() { state_int "$1" offlineStateSyncHeightKey; }   # DV-10 key
+# state_int DB KEY — a cmt_state integer; "" when absent or malformed
+state_int() {
     # the value is the store's signed varint (nodus_cmt_int64_to_bytes,
     # nodus_witness_cmt_store.c:321-335: zigzag, 7 bits per byte, low group
     # first, high bit = more), NOT a fixed 8-byte integer
     local hx i b ux=0 shift=0
-    hx=$(sqlite3 "$1" "SELECT hex(value) FROM cmt_state WHERE key=CAST('ssBackfillLow' AS BLOB);" 2>/dev/null || true)
+    hx=$(sqlite3 "$1" "SELECT hex(value) FROM cmt_state WHERE key=CAST('$2' AS BLOB);" 2>/dev/null || true)
     [ -n "$hx" ] && [ $(( ${#hx} % 2 )) = 0 ] && [ "${#hx}" -le 20 ] || { echo ""; return; }
     for (( i = 0; i < ${#hx}; i += 2 )); do
         b=$(( 16#${hx:i:2} ))
@@ -513,6 +530,93 @@ if [ "$fi_on" = "$N_NODES" ]; then
     echo "[ok] RUN B: nodes 2, 3 and 5 restarted without the fault variables"
 else
     missing "RUN B ($ROW: a corrupt serving peer, a peer advertising a wrong root): needs -DQGP_FAULT_INJECT=ON -DCMAKE_BUILD_TYPE=Debug on nodus-server and nodus-cli (the startup line reports fault_inject off or absent on $fi_other/$N_NODES nodes)"
+fi
+
+# ════════════════════════════════════════════════════════════════════
+# RUN D - two crashes between the adoption and block S + 1 (DV-10, plan
+# section 6 row T-CR at node level; fault-inject build only)
+# ════════════════════════════════════════════════════════════════════
+# wait_crash LABEL PID POINT — PID ends on POINT's diagnostic line
+# (nss_fault_point writes it to stderr = this node's log just before
+# _exit(77)); any other end of the attempt fails
+wait_crash() {
+    local label="$1" pid="$2" point="$3" i
+    for i in $(seq 1 "$ATTEMPTS"); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            grep -qF "QGP_FAULT_INJECT: state sync crash point $point hit 1, exit 77" "$vlog" \
+                || { tail -30 "$vlog" >&2; die "$label: node$VICTIM (pid $pid) ended without the crash line of $point"; }
+            echo "[ok] $label: node$VICTIM ended at the crash point $point (pid $pid gone)"
+            return 0
+        fi
+        grep -q 'falling back to block sync from genesis' "$vlog" && die "$label: the join fell back to block sync from genesis"
+        grep -q 'the restored database is adopted' "$vlog" && die "$label: the adoption completed - the crash point $point was not reached"
+        sleep 1
+    done
+    die "$label: node$VICTIM (pid $pid) still runs after $ATTEMPTS s - the crash point $point was not reached"
+}
+# check_crashed LABEL — the live database right after a crash between the
+# adoption and S + 1: origin S, offline height S, no block saved; sets CR_S
+check_crashed() {
+    local label="$1" db so oh mp
+    db=$(vdb)
+    [ -n "$db" ] && [ -f "$db" ] || die "$label: no live chain database after the crash (the rename had completed)"
+    so=$(origin_s "$db")
+    [[ "$so" =~ ^[0-9]+$ ]] && [ $(( so % E )) = 0 ] || die "$label: the live database has no snapshot-origin record at an epoch boundary ('$so')"
+    oh=$(offline_h "$db")
+    [ "$oh" = "$so" ] || die "$label: the offline state sync height is '$oh', expected S=$so (DV-10 keeps it until block S+1 is saved)"
+    mp=$(min_part_height "$db")
+    [ -z "$mp" ] || die "$label: a block part (lowest height $mp) exists - the crash was not before block S+1"
+    [ -z "$CR_S" ] || [ "$CR_S" = "$so" ] || die "$label: origin S=$so differs from the first crash's S=$CR_S"
+    CR_S="$so"
+    echo "[ok] $label: live database = origin S=$so, offline height S, empty block store"
+}
+if [ "$fi_on" = "$N_NODES" ]; then
+    echo "[info] RUN D ($ROW): node$VICTIM crashes after the adopting rename, then again at the start that keeps the offline height"
+    CR_S=""
+    wipe_victim
+    ( export NODUS_FAULT_SS_POINT=adopt.after_rename; start_victim ) \
+        || die "RUN D: node$VICTIM did not come up with NODUS_FAULT_SS_POINT=adopt.after_rename"
+    pid=$(stagef_node_core_pid "$VICTIM") || die "RUN D: node$VICTIM has no unique core pid"
+    grep -qzxF "NODUS_FAULT_SS_POINT=adopt.after_rename" "/proc/$pid/environ" \
+        || die "RUN D: node$VICTIM's process $pid does not carry NODUS_FAULT_SS_POINT"
+    wait_crash "RUN D crash 1" "$pid" adopt.after_rename
+    check_crashed "RUN D crash 1"
+    # the second start reads the kept key and ends before any block (it may
+    # end before its client port opens: spawned directly, not via start_victim)
+    pid=$( export NODUS_FAULT_SS_POINT=start.offline_kept
+           stagef_spawn_core "$VICTIM" --v2-genesis-pin "$PIN" )
+    echo "$pid" >> "$BASE_DIR/pids.txt"
+    wait_crash "RUN D crash 2" "$pid" start.offline_kept
+    check_crashed "RUN D crash 2"
+    # the third start is clean: block sync resumes at S + 1
+    start_victim
+    check_restored "RUN D" "$(vdb)" "$vlog" "$VID"
+    [ "$ORIGIN_S" = "$CR_S" ] || die "RUN D: origin S=$ORIGIN_S after the restart differs from S=$CR_S at the crashes"
+    grep -q 'the restored database is adopted' "$vlog" \
+        && die "RUN D: an adoption line appeared after the crash - the node restored a second time instead of resuming"
+    # the next start after block S + 1 resets the key (DV-10)
+    stagef_stop_node "$VICTIM" TERM || die "RUN D: stopping node$VICTIM failed"
+    # The client port listens before the witness is built (nodus_server.c
+    # nodus_tcp_listen, then chain_open), and the stored height is already
+    # near the fleet's tip, so neither start_victim nor the catch-up wait
+    # proves the reset ran. The reset is inside nodus_cmt_node_init, which
+    # returns before nodus_witness.c prints "cometbft startup table built":
+    # wait (attempt-bounded) for that line in the bytes this start appended.
+    voff=$(stat -c %s "$vlog")
+    start_victim
+    built=0
+    for _ in $(seq 1 "$ATTEMPTS"); do
+        tail -c +"$(( voff + 1 ))" "$vlog" | grep -q 'cometbft startup table built' && { built=1; break; }
+        sleep 1
+    done
+    [ "$built" = 1 ] || die "RUN D: node$VICTIM's fourth start printed no 'cometbft startup table built' line within $ATTEMPTS attempts"
+    stagef_cmt_wait_height "$(vdb)" "$(fleet_tip)" 3 >/dev/null || die "RUN D: node$VICTIM did not catch up after its fourth start"
+    oh=$(offline_h "$(vdb)")
+    [ -z "$oh" ] || [ "$oh" = 0 ] || die "RUN D: the offline state sync height is '$oh' after a start with blocks saved (DV-10 resets it to 0)"
+    echo "[ok] RUN D: two crashes between the adoption and S+1 ended restored at S=$CR_S without a second restore; the next start reset the offline height"
+    stagef_cmt_diff_at_floor "RUN D" || exit 2
+else
+    missing "RUN D ($ROW: crashes between the adoption and S+1, DV-10 at node level): needs the fault-inject build of RUN B"
 fi
 
 # ════════════════════════════════════════════════════════════════════

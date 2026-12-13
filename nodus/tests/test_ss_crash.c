@@ -72,8 +72,9 @@
  *    its fixture (gfx_* / bx_*) is static inside that file with its own main:
  *    reusing it needs a library guard in test_cmt_node.c, which is outside
  *    this package's whitelist, and then a restored database to run it on.
- *    The harness scenario of T-HX15 does not restart between adoption and
- *    S + 1 either: MISSING COVERAGE, printed below.
+ *    The node-level restart between adoption and S + 1 (twice) is the
+ *    stagef scenario test_ss_join.sh RUN D (crash points adopt.after_rename
+ *    and start.offline_kept, armed by NODUS_FAULT_SS_POINT).
  *  - The copies come from VACUUM INTO: the files' journal mode is the
  *    default, not the WAL mode of a live node; a WAL node's recovery is
  *    sqlite's.
@@ -744,9 +745,10 @@ static int ss_crash_run(const ss_unit_crash_ctx_t *cx)
                "stale restore file, other S");
     }
 
-    printf("T-CR NOTE: MISSING COVERAGE - the node start's own DV-10 branch "
-           "(nodus_witness_cmt_node.c) is not run here; disk full during the "
-           "backfill is not simulated\n");
+    printf("T-CR NOTE: the node start's own DV-10 branch "
+           "(nodus_witness_cmt_node.c) is not run here (stagef test_ss_join.sh "
+           "RUN D runs it); MISSING COVERAGE - disk full during the backfill "
+           "is not simulated\n");
     {
         char cmd[260];
         snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_base);

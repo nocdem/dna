@@ -805,6 +805,11 @@ static int jr_finish(nss_jrun_t *r)
     if (r->prm.fetch_busy_wait_ns > 0)
         f2->busy_wait_ns = r->prm.fetch_busy_wait_ns;
     if (nodus_ss_bf_store_open(store, R, r->fin_res.app_hash) != 0) goto out;
+    {
+        /* an initial height of 0 means 1 (nodus_ss_bf_low_height) */
+        const int64_t ih = nss_gdoc_initial_height(r->gd);
+        store->initial_height = ih == 0 ? 1 : ih;
+    }
     bc.f = f2;
     bc.store = store;
     memset(&host, 0, sizeof(host));

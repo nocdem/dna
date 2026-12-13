@@ -43,7 +43,10 @@ int nodus_ss_bf_store_emit(void *ctx, const nodus_ss_bf_row_t *row) {
                       (long long)row->height);
         return CMT_FAULT;
     }
-    if (nodus_ss_unit_put_v2_block(s->R, row->height, row->header,
+    if (nodus_ss_unit_put_v2_block(s->R, row->height,
+                                   s->initial_height > 0 &&
+                                   row->height == s->initial_height,
+                                   row->header,
                                    s->app_hash_after) != 0) {
         QGP_LOG_ERROR(LOG_TAG, "backfill row %lld: the v2_blocks row was not "
                       "written", (long long)row->height);

@@ -28,6 +28,11 @@
  *     validator-set row), `backfill_low` is S-2, a prune with unexpired
  *     evidence changes nothing, a prune with every height expired deletes
  *     the rows and moves `backfill_low` past them;
+ *   - FIRST BLOCK: the v2_blocks row of the chain's initial height, whose
+ *     header carries the reference's empty LastBlockID, is written with a
+ *     prev_block_id of 64 zero bytes (as the normal commit path); the same
+ *     empty LastBlockID at any other height, and a LastBlockID of a length
+ *     other than 0 or 64, are refused;
  *   - ADOPTION: the restore database is renamed over the live path; the
  *     live database opened afterwards holds the origin record; a stale
  *     restore file is discarded;
@@ -552,6 +557,53 @@ int main(void) {
                        "rooted_block_id answers from the v2_blocks row");
                 (void)nodus_ss_bf_store_close(&bs2, true);
                 free(mb);
+            }
+
+            /* the chain's first block (deus E=720 join, 2026-12-13: the
+             * backfill reached height 1 and put_v2_block refused its empty
+             * LastBlockID, so the join fell back to block sync). Height 1
+             * with first_block: prev_block_id = 64 zero bytes, as the normal
+             * commit path writes it; the same empty LastBlockID at a height
+             * that is not the first block, or without first_block, is
+             * refused. Written to a fresh database so no fixture row moves. */
+            {
+                fixture_t F;
+                static cmt_header_t h1;
+                uint8_t ah[64], pb[64], z[64];
+                memset(ah, 0x44, 64);
+                memset(z, 0, 64);
+                UCHECK(fresh_schema(&F, "ufb") == 0, "first-block database");
+                h1 = hdr_s;
+                h1.height = 1;
+                h1.last_block_id.hash_len = 0;
+                memset(h1.last_block_id.hash, 0, sizeof(h1.last_block_id.hash));
+                h1.validators_hash_len = 64;
+                UCHECK(nodus_ss_unit_put_v2_block(F.w, 1, true, &h1, ah) == 0,
+                       "first block: empty LastBlockID accepted");
+                int got1 = 0;
+                sqlite3_stmt *q1 = NULL;
+                if (sqlite3_prepare_v2(F.w->db, "SELECT prev_block_id FROM "
+                        "v2_blocks WHERE global_height = 1", -1, &q1, NULL)
+                    == SQLITE_OK && sqlite3_step(q1) == SQLITE_ROW &&
+                    sqlite3_column_bytes(q1, 0) == 64) {
+                    memcpy(pb, sqlite3_column_blob(q1, 0), 64);
+                    got1 = 1;
+                }
+                if (q1) sqlite3_finalize(q1);
+                UCHECK(got1 && memcmp(pb, z, 64) == 0,
+                       "first block: prev_block_id is 64 zero bytes");
+                h1.height = 2;
+                UCHECK(nodus_ss_unit_put_v2_block(F.w, 2, false, &h1, ah) == -1,
+                       "empty LastBlockID at a height that is not the first "
+                       "block is refused");
+                UCHECK(count_sql(F.w->db, "SELECT COUNT(*) FROM v2_blocks "
+                       "WHERE global_height = 2") == 0,
+                       "the refused height wrote no row");
+                h1.last_block_id.hash_len = 32;
+                UCHECK(nodus_ss_unit_put_v2_block(F.w, 1, true, &h1, ah) == -1,
+                       "a LastBlockID that is neither empty nor 64 bytes is "
+                       "refused even on the first block");
+                fx_close(&F);
             }
 
             /* prune: unexpired evidence deletes nothing (the emitted row

@@ -40,10 +40,48 @@ void nss_fault_arm(const char *name, unsigned nth)
     snprintf(g_fault_name, sizeof(g_fault_name), "%s", name);
 }
 
+/* NODUS_FAULT_SS_POINT=<name>[:<nth>] arms one point for a whole process
+ * (the stagef scenario test_ss_join.sh sets it on ONE start of the joining
+ * node); read once, at the first point reached, and only while nothing was
+ * armed by nss_fault_arm (the unit tests arm explicitly). */
+static void fault_arm_from_env(void)
+{
+    static int checked;
+    const char *e;
+    const char *colon;
+    char name[sizeof(g_fault_name)];
+    unsigned long nth = 1;
+    size_t len;
+
+    if (checked) return;
+    checked = 1;
+    if (g_fault_name[0] != '\0') return;
+    e = getenv("NODUS_FAULT_SS_POINT");
+    if (e == NULL || e[0] == '\0') return;
+    colon = strchr(e, ':');
+    len = colon ? (size_t)(colon - e) : strlen(e);
+    if (len == 0 || len >= sizeof(name)) return;
+    memcpy(name, e, len);
+    name[len] = '\0';
+    if (colon) {
+        char *end = NULL;
+        nth = strtoul(colon + 1, &end, 10);
+        if (end == colon + 1 || *end != '\0' || nth == 0 || nth > 1000u) return;
+    }
+    nss_fault_arm(name, (unsigned)nth);
+}
+
 void nss_fault_point(const char *name)
 {
+    fault_arm_from_env();
     if (g_fault_name[0] == '\0' || strcmp(name, g_fault_name) != 0) return;
-    if (++g_fault_hits == g_fault_nth) _exit(NSS_FAULT_EXIT);
+    if (++g_fault_hits == g_fault_nth) {
+        /* test diagnostic, unbuffered, before the process ends: the harness
+         * cannot read the exit status of a node it did not fork */
+        fprintf(stderr, "QGP_FAULT_INJECT: state sync crash point %s hit %u, "
+                "exit %d\n", name, g_fault_hits, NSS_FAULT_EXIT);
+        _exit(NSS_FAULT_EXIT);
+    }
 }
 #endif /* QGP_FAULT_INJECT */
 
@@ -58,6 +96,7 @@ static int exec(sqlite3 *db, const char *sql) {
 }
 
 int nodus_ss_unit_put_v2_block(nodus_witness_t *R, int64_t height,
+                               bool first_block,
                                const cmt_header_t *header,
                                const uint8_t app_hash_after[64]) {
     if (!R || !R->db || !header || !app_hash_after || height < 1) return -1;
@@ -67,7 +106,15 @@ int nodus_ss_unit_put_v2_block(nodus_witness_t *R, int64_t height,
                       (long long)height);
         return -1;
     }
-    if (header->last_block_id.hash_len != 64 || header->validators_hash_len != 64) {
+    /* The chain's first block carries the reference's empty LastBlockID
+     * (CometBFT v0.38.27 state/validation.go:56 compares it with the genesis
+     * state's empty LastBlockID at InitialHeight); the normal commit path
+     * stores that as 64 zero bytes (nodus_witness_v2_apply.c, the first
+     * Comet block). Every other height carries a 64-byte LastBlockID. */
+    static const uint8_t zero64[64] = { 0 };
+    const bool empty_prev = first_block && header->last_block_id.hash_len == 0;
+    if ((!empty_prev && header->last_block_id.hash_len != 64) ||
+        header->validators_hash_len != 64) {
         QGP_LOG_ERROR(LOG_TAG, "header %lld: LastBlockID / ValidatorsHash "
                       "are %zu / %zu bytes, not 64", (long long)height,
                       header->last_block_id.hash_len,
@@ -83,7 +130,8 @@ int nodus_ss_unit_put_v2_block(nodus_witness_t *R, int64_t height,
             "?5, ?6, 0)", -1, &st, NULL) != SQLITE_OK) return -1;
     sqlite3_bind_int64(st, 1, height);
     sqlite3_bind_blob(st, 2, id, 64, SQLITE_STATIC);
-    sqlite3_bind_blob(st, 3, header->last_block_id.hash, 64, SQLITE_STATIC);
+    sqlite3_bind_blob(st, 3, empty_prev ? zero64 : header->last_block_id.hash,
+                      64, SQLITE_STATIC);
     sqlite3_bind_int64(st, 4, (sqlite3_int64)((uint64_t)height /
                                               DNAC_EPOCH_LENGTH));
     sqlite3_bind_blob(st, 5, app_hash_after, 64, SQLITE_STATIC);
@@ -176,7 +224,7 @@ int nodus_ss_unit_write(nodus_witness_t *R, const nodus_ss_unit_in_t *in) {
         QGP_LOG_ERROR(LOG_TAG, "%s", "the origin record was not written");
         goto out;
     }
-    if (nodus_ss_unit_put_v2_block(R, (int64_t)in->S, in->header_s,
+    if (nodus_ss_unit_put_v2_block(R, (int64_t)in->S, false, in->header_s,
                                    in->app_hash) != 0) {
         QGP_LOG_ERROR(LOG_TAG, "%s", "the v2_blocks tip row was not written");
         goto out;
