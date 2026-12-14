@@ -5,8 +5,9 @@
  *
  * READ-ONLY: files are opened for reading, directories are listed; the
  * only process started is the fixed argv the caller passes to
- * nodus_node_status_run. No clock, no randomness, nothing here is a
- * consensus input.
+ * nodus_node_status_run. No clock value is read (the clock-sync check asks
+ * the kernel only whether NTP keeps the clock synchronized), no randomness,
+ * nothing here is a consensus input.
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
@@ -23,6 +24,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/timex.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -34,7 +36,10 @@
 #include "nodus/nodus_types.h"          /* NODUS_DEFAULT_*_PORT          */
 #include "witness/nodus_witness.h"      /* NODUS_SEG_DIR_DEFAULT         */
 
+#include "crypto/utils/qgp_log.h"
 #include "crypto/utils/qgp_safe_string.h"   /* Phase 03: unsafe-string poison guard */
+
+#define LOG_TAG "NODUS_CLOCK"
 
 static void ns_err(char *err, size_t errcap, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
@@ -512,6 +517,36 @@ int nodus_node_status_yes_no(const char *s) {
     if (strcmp(s, "yes") == 0) return 1;
     if (strcmp(s, "no") == 0) return 0;
     return -1;
+}
+
+int nodus_node_status_clock_verdict(int adjtimex_rc) {
+    if (adjtimex_rc < 0) return -1;
+    return adjtimex_rc == TIME_ERROR ? 0 : 1;
+}
+
+int nodus_node_status_clock_synced(void) {
+    struct timex tx;
+    memset(&tx, 0, sizeof(tx));          /* modes = 0: read only */
+    return nodus_node_status_clock_verdict(adjtimex(&tx));
+}
+
+int nodus_node_status_warn_clock(const char *who) {
+    int synced = nodus_node_status_clock_synced();
+    if (synced == 0) {
+        QGP_LOG_WARN(LOG_TAG, "%s: the system clock is NOT synchronized by a "
+                     "time service (NTP). Witness questions carry a deadline "
+                     "10 s ahead and blocks more than 60 s ahead of this "
+                     "clock are refused, so a drifting clock makes this node "
+                     "miss answers and blocks. Turn NTP on: sudo timedatectl "
+                     "set-ntp true; then 'timedatectl' must show 'System clock "
+                     "synchronized: yes'.", who ? who : "nodus");
+    } else if (synced < 0) {
+        QGP_LOG_WARN(LOG_TAG, "%s: could not read whether the system clock "
+                     "is synchronized (adjtimex failed); check 'timedatectl' "
+                     "shows 'System clock synchronized: yes'.",
+                     who ? who : "nodus");
+    }
+    return synced;
 }
 
 int nodus_node_status_in_sync(uint64_t local, uint64_t network) {

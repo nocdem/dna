@@ -56,6 +56,7 @@
 #include "dht/nodus_dht_ipc.h"
 #include "crypto/nodus_identity.h"
 #include "crypto/utils/qgp_log.h"
+#include "client/nodus_node_status.h"   /* the startup clock-sync warning */
 
 #include <sys/file.h>
 #include <errno.h>
@@ -243,6 +244,7 @@ int main(int argc, char **argv) {
                                                          : "/tmp");
     fprintf(stderr, "  IPC socket: %s\n", sock_path);
     fprintf(stderr, "  4002 dials: authenticated encrypted sessions, role required\n");
+    nodus_node_status_warn_clock("nodus-storage");
 
     while (!g_stop) {
         nodus_dht_ipc_poll(ipc, 50);

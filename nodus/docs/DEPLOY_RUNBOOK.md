@@ -1987,7 +1987,13 @@ rate limit bounds what it can draw.
 **3. Keep the clock in sync (NTP).** A probe carries the validator's wall-clock deadline (10 s ahead);
 the storage node refuses a request whose deadline its own clock has passed (`LATE`). Node NTP is
 already an operational obligation (the 60 s block-time tolerance of block validation); for probes a
-skew of several seconds already starts costing answers.
+skew of several seconds already starts costing answers. `website/install-node.sh` turns NTP on before
+it builds (starts an installed chrony / ntpsec / ntp / openntpd, or installs `systemd-timesyncd` and
+runs `timedatectl set-ntp true`) and stops, without building, when `NTPSynchronized` is not `yes`
+within 120 s. `nodus-core` (or the combined `nodus-server`), `nodus-witness` and `nodus-storage` each
+log one `NODUS_CLOCK` warning at start when the kernel reports the clock as not synchronized
+(`adjtimex(2)` read-only, `TIME_ERROR`; `src/client/nodus_node_status.c`) — a warning only, the
+process keeps running and nothing in consensus reads it.
 
 **4. Consent / register / exit / status — the node consents, the OWNER acts (HF-6 slice 6b-3;
 `nodus-cli storage consent|register|exit|status`).** Everything here runs under rule-set generation

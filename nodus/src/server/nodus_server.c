@@ -26,6 +26,7 @@
 #include "crypto/enc/qgp_mlkem.h"
 #include "crypto/hash/qgp_sha3.h"
 #include "crypto/utils/qgp_log.h"
+#include "client/nodus_node_status.h"   /* the startup clock-sync warning */
 
 #define LOG_TAG "NODUS_SRV"
 
@@ -2659,6 +2660,11 @@ int nodus_server_run(nodus_server_t *srv) {
     fprintf(stderr, "  UDP port: %d\n", srv->udp.port);
     if (srv->config.storage_external)
         fprintf(stderr, "  Storage: external (nodus-storage)\n");
+    /* nodus-core (witness and storage external) and the combined
+     * nodus-server both start here. */
+    nodus_node_status_warn_clock((srv->config.witness_external ||
+                                  srv->config.storage_external)
+                                 ? "nodus-core" : "nodus-server");
 
     while (srv->running && !srv->stop_requested) {
         /* Read budget: while either transport has connections left on its
