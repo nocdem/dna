@@ -13082,7 +13082,9 @@ document and follows each validator-set change forward (plan 4.3). `nodus_witnes
   itself: the reference's `ErrInvalidHeader` or an error it does not wrap); a conflict that cannot
   be examined (no data, a skip the trusted set cannot bridge because the witness lacks a change pair
   = `ErrNewValSetCantBeTrusted`, the shared request budget) = `NSS_R1_UNRESOLVED` (never a match,
-  never a lock). The detector compares exactly the
+  never a lock). A rejected witness stays removed for the rest of the join: a later detection
+  (the next snapshot tried) does not ask it again (the reference's `removeWitnesses`,
+  `light/client.go:1019-1034`). The detector compares exactly the
   blocks the walk verified; a re-fetch that differs is an equivocating primary (ATTACK).
 - **Retention** (`nodus_witness_ss_r1store.c`, table `cmt_ss_r1`): the light blocks of the initial
   height and of both blocks of every change height, never pruned, written by a bounded retention

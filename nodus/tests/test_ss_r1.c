@@ -47,6 +47,8 @@
  *     rejected; every peer silent = FAILED (not UNRESOLVED); a CONFLICTING
  *     witness that answers once and then goes silent stays UNRESOLVED
  *     (item 4), also beside a matching accomplice.
+ *   · a witness removed as bad by one detection is not asked again by a
+ *     later detection of the same join (reference removeWitnesses);
  *
  * ── WHAT IT REQUIRES ───────────────────────────────────────────────────
  * A default build. No flags, no environment, no network, no clock, no
@@ -1369,6 +1371,63 @@ out:
     return ret;
 }
 
+/* reference light/client.go:1019-1034 removeWitnesses: a witness found bad
+ * leaves the client's witness list for good, so a later detection does not
+ * ask it again. The joiner runs one detection per snapshot it tries (one
+ * nss_r1 object per join, nodus_witness_ss_root.c prepare); here the
+ * disagreeing witness of t_detect_bad_witness is removed by the first
+ * detection and the second one (the next snapshot) must not ask or examine
+ * it again. WHY THIS FAILS ON THE OLD BEHAVIOUR: nss_r1_detect rebuilt its
+ * witness list from every peer on each call, so the removed witness was
+ * asked, examined from the pinned genesis and rejected again on every
+ * snapshot - in stagef RUN B2 each examination ran inside the snapshot's
+ * 30 s provider row and pushed the joiner onto older snapshots. */
+static int t_detect_removed_stays_removed(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg;
+    nss_r1_result_t res;
+    uint8_t *bad[NH + 2];
+    size_t   badlen[NH + 2];
+    int64_t  h;
+    int      calls_after_first, ret = 1;
+
+    memset(bad, 0, sizeof(bad));
+    for (h = 27; h <= NH; h++) {
+        if (disagree_block(h, &bad[h], &badlen[h]) != 0) goto out;
+    }
+    memset(&g, 0, sizeof(g));
+    g.m.n = 3;
+    peer_init(&g.m.p[0], &g_real);             /* the primary              */
+    peer_init(&g.m.p[1], &g_real);             /* the disagreeing witness  */
+    peer_init(&g.m.p[2], &g_real);             /* an honest witness        */
+    hold_all(&g.m.p[0]);
+    hold_all(&g.m.p[1]);
+    hold_all(&g.m.p[2]);
+    for (h = 27; h <= NH; h++) {
+        g.m.p[1].override_enc[h] = bad[h];
+        g.m.p[1].override_len[h] = badlen[h];
+    }
+    cfg = base_cfg();
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 27, NH, &res) == CMT_OK && res.code == NSS_R1_OK,
+      "first detection: the disagreeing witness is removed, OK");
+    T(g.m.p[1].rejected == 1, "rejected once by the first detection");
+    calls_after_first = g.m.p[1].calls;
+    T(nss_r1_detect(g.r, 28, NH, &res) == CMT_OK && res.code == NSS_R1_OK &&
+      res.matched == 1u && res.unresolved == 0u,
+      "second detection (the next snapshot): OK, the honest witness matched");
+    T(g.m.p[1].calls == calls_after_first,
+      "the removed witness is not asked again by a later detection");
+    T(g.m.p[1].rejected == 1, "and is not examined and rejected again");
+    T(g.m.p[2].rejected == 0, "the honest witness was not rejected");
+    ret = 0;
+out:
+    rig_stop(&g);
+    for (h = 0; h < NH + 2; h++) free(bad[h]);
+    return ret;
+}
+
 /* ══ main ═════════════════════════════════════════════════════════════ */
 
 /* The fixture (keys, sets, the real and the forged chain), shared with
@@ -1425,6 +1484,7 @@ int main(void)
     if (t_detect_budget() != 0) goto out;
     if (t_detect_bound_to_verified() != 0) goto out;
     if (t_detect_bad_witness() != 0) goto out;
+    if (t_detect_removed_stays_removed() != 0) goto out;
     printf("test_ss_r1: PASS (%d checks, epoch length %u)\n", g_checks, EPOCH);
     rc = 0;
 out:

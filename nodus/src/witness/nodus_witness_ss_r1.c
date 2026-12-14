@@ -46,6 +46,11 @@ struct nss_r1 {
     cmt_light_block_buf_t *floor;       /* verify_at / examine scratch       */
     bool     have_trusted;
     bool    *usable;                    /* per peer, for this object          */
+    bool    *rejected;                  /* per peer: rejected for its data by
+                                         * this object; never a witness of a
+                                         * later detection either (reference
+                                         * light/client.go:1019-1034
+                                         * removeWitnesses)                  */
     uint64_t requests;
     unsigned reasks;
     unsigned free_reasks;               /* restarts that blamed nobody (at
@@ -167,11 +172,12 @@ nss_r1_t *nss_r1_new(const nss_r1_config_t *cfg, const nss_r1_host_t *host)
     r->cfg  = *cfg;
     r->host = *host;
     r->usable  = (bool *)calloc(host->peer_count, sizeof(bool));
+    r->rejected = (bool *)calloc(host->peer_count, sizeof(bool));
     r->trusted = cmt_light_block_buf_new();
     r->floor   = cmt_light_block_buf_new();
     r->cand[0] = cmt_light_block_buf_new();
     r->cand[1] = cmt_light_block_buf_new();
-    if (r->usable == NULL || r->trusted == NULL || r->floor == NULL ||
+    if (r->usable == NULL || r->rejected == NULL || r->trusted == NULL || r->floor == NULL ||
         r->cand[0] == NULL || r->cand[1] == NULL) {
         nss_r1_free(r);
         return NULL;
@@ -192,6 +198,7 @@ void nss_r1_free(nss_r1_t *r)
     cmt_light_block_buf_free(r->cand[0]);
     cmt_light_block_buf_free(r->cand[1]);
     free(r->usable);
+    free(r->rejected);
     free(r);
 }
 
@@ -312,6 +319,7 @@ static void mark_dead(nss_r1_t *r, size_t peer)
 static void reject(nss_r1_t *r, size_t peer, int reason, int64_t height)
 {
     mark_dead(r, peer);
+    r->rejected[peer] = true;
     r->peer_rejected = true;
     QGP_LOG_WARN(LOG_TAG, "peer %zu rejected at height %lld (reason %d)",
                  peer, (long long)height, reason);
@@ -1147,8 +1155,13 @@ int nss_r1_detect(nss_r1_t *r, int64_t s2, int64_t newest,
         ret = CMT_REJECT;
         goto out;
     }
+    /* the witnesses: every peer but the primary that supplied the
+     * verified block, less the peers this object already rejected for their
+     * data - in this detection or an earlier one of the same join (the
+     * reference removes a bad witness from the client's list for good,
+     * light/client.go:1019-1034 removeWitnesses, detector.go:87-98) */
     for (i = 0; i < np; i++) {
-        wok[i] = !(r->has_ok_peer && i == r->ok_peer);
+        wok[i] = !r->rejected[i] && !(r->has_ok_peer && i == r->ok_peer);
     }
 
     for (attempt = 0; attempt < r->cfg.max_examine_attempts; attempt++) {

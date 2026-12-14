@@ -54,7 +54,9 @@
  * duplicated or above the count rejects the peer.
  *
  * THE DETECTOR (DV-14). Witnesses are every peer other than the one that
- * served the walk, with no set filter, that ANSWER the compare request
+ * served the walk, with no set filter and none this object has rejected
+ * (a rejected peer stays removed for every later detection of the join,
+ * reference light/client.go:1019-1034), that ANSWER the compare request
  * (plan 4.4 item 1): a peer that gives no usable answer (silence, BUSY after
  * the host's bounded tries) is not a witness for this detection - neither a
  * match nor a conflict, and not rejected; with no answering witness at all
