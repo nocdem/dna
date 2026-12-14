@@ -27,7 +27,12 @@
  *     later prepare and every light_block answers the attack code;
  *   · a conflicting witness that cannot be examined -> UNRESOLVED, latched;
  *   · a connected peer that never answers a compare request is not a witness
- *     (plan 4.4 item 1): with a matching witness beside it the result is OK.
+ *     (plan 4.4 item 1): with a matching witness beside it the result is OK;
+ *   · the screen between the walk and the first prepare (T-HX15 RUN B2): a
+ *     witness disagreeing at the newest height is examined THERE, found bad
+ *     and removed; the prepare that follows neither asks nor examines it
+ *     again and is OK with the honest witness - so the examination (a walk
+ *     from the pinned genesis) no longer runs inside a 30 s provider row.
  *  Manual / stored roots (the one light client)
  *   · root at or below S: S, S+1, S+2 verified forwards, `backwards` false;
  *   · the same root with a clock past the trusting period: refused;
@@ -423,6 +428,63 @@ out:
     return ret;
 }
 
+/* T-HX15 RUN B2 (5189f262c, deus 2026-12-14): the examination of a
+ * disagreeing witness from the pinned genesis took 79 s at height ~1487
+ * (epoch length 15) inside the syncer's 30 s app-hash rows, so every
+ * offered snapshot timed out. nss_root_r1_screen runs the newest-height
+ * detection before any row. */
+static int t_r1_screen_removes_bad_witness(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    nss_root_r1_t *x = NULL;
+    uint8_t *bad[NH + 2];
+    size_t   badlen[NH + 2];
+    int64_t  h;
+    int      calls_after_screen, ret = 1;
+
+    memset(bad, 0, sizeof(bad));
+    for (h = 27; h <= NH; h++) {
+        if (disagree_block(h, &bad[h], &badlen[h]) != 0) goto out;
+    }
+    memset(&g, 0, sizeof(g));
+    g.m.n = 3;
+    peer_init(&g.m.p[0], &g_real);             /* the primary              */
+    peer_init(&g.m.p[1], &g_real);             /* the disagreeing witness  */
+    peer_init(&g.m.p[2], &g_real);             /* an honest pruned witness */
+    hold_all(&g.m.p[0]);
+    hold_all(&g.m.p[1]);
+    hold_pruned(&g.m.p[2], 26);
+    for (h = 27; h <= NH; h++) {
+        g.m.p[1].override_enc[h] = bad[h];
+        g.m.p[1].override_len[h] = badlen[h];
+    }
+    x = root_start(&g, &cfg, 100, 0);
+    if (x == NULL) goto out;
+    T(nss_root_r1_walk(x, NH, &res) == CMT_OK, "walk to the newest");
+    T(g.m.p[1].rejected == 0, "the walk itself did not meet the bad witness "
+      "(not a vacuous screen)");
+    T(nss_root_r1_screen(x, &res) == CMT_OK, "screen: OK");
+    T(g.m.p[1].rejected == 1, "the screen examined the disagreeing witness "
+      "and removed it");
+    T(g.m.p[2].rejected == 0, "the honest witness was not removed");
+    T(nss_root_r1_terminal(x, &res) == NSS_R1_OK, "nothing latched");
+    calls_after_screen = g.m.p[1].calls;
+    T(nss_root_r1_prepare(x, 26, &res) == CMT_OK && res.code == NSS_R1_OK &&
+      res.matched == 1u && res.unresolved == 0u,
+      "the first snapshot's prepare: OK, the honest witness matched");
+    T(g.m.p[1].calls == calls_after_screen,
+      "the removed witness is neither asked nor examined by the prepare");
+    T(g.m.p[1].rejected == 1, "and not rejected a second time");
+    ret = 0;
+out:
+    nss_root_r1_free(x);
+    rig_stop(&g);
+    for (h = 0; h < NH + 2; h++) free(bad[h]);
+    return ret;
+}
+
 /* ══ manual and stored roots ══════════════════════════════════════════ */
 
 typedef struct {
@@ -662,6 +724,7 @@ int main(void)
     if (t_r1_attack_latches() != 0) goto out;
     if (t_r1_unresolved_latches() != 0) goto out;
     if (t_r1_silent_peer_is_no_witness() != 0) goto out;
+    if (t_r1_screen_removes_bad_witness() != 0) goto out;
     if (t_lc_forward_expired_backwards_cap_stored() != 0) goto out;
     printf("test_ss_root: PASS (%d checks, epoch length %u)\n", g_checks,
            EPOCH);

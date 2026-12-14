@@ -13086,6 +13086,14 @@ document and follows each validator-set change forward (plan 4.3). `nodus_witnes
   (the next snapshot tried) does not ask it again (the reference's `removeWitnesses`,
   `light/client.go:1019-1034`). The detector compares exactly the
   blocks the walk verified; a re-fetch that differs is an equivocating primary (ATTACK).
+  **When it runs.** Once at the end of the root phase, before the syncer asks for any snapshot
+  (`nss_root_r1_screen`: the newest height only), and then in every `nss_root_r1_prepare(S)` (S+2
+  and the newest). The examination walks from the pinned genesis, so its length grows with the
+  chain (79 s at height ~1487, epoch length 15, T-HX15 RUN B2 on deus 2026-12-14); inside a
+  provider row it outlasted the syncer's 30 s deadline of every snapshot offered meanwhile. The
+  root phase runs under its own budget (30 min), and a witness it removes is not examined again by
+  the rows. A witness that conflicts only at an S+2 below the newest height is still examined
+  inside that snapshot's row; it is then removed and the next snapshot proceeds.
 - **Retention** (`nodus_witness_ss_r1store.c`, table `cmt_ss_r1`): the light blocks of the initial
   height and of both blocks of every change height, never pruned, written by a bounded retention
   tick on the loop (on EVERY node: the tick is part of block pruning's correctness, plan 4.3 item 3,

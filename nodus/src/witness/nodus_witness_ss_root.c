@@ -91,6 +91,29 @@ int nss_root_r1_walk(nss_root_r1_t *x, int64_t target, nss_r1_result_t *res)
     return rc;
 }
 
+int nss_root_r1_screen(nss_root_r1_t *x, nss_r1_result_t *res)
+{
+    nss_r1_result_t local;
+    int64_t newest;
+    int rc;
+
+    if (!x || !res) return CMT_FAULT;
+    memset(res, 0, sizeof(*res));
+    res->code = NSS_R1_OK;
+    if (x->terminal) return terminal_answer(x, res);
+    newest = nss_r1_trusted_height(x->r);
+    if (newest < 1) return CMT_OK;                /* nothing walked yet     */
+    rc = nss_r1_detect(x->r, newest, newest, &local);
+    *res = local;
+    if (rc == CMT_FAULT) return CMT_FAULT;
+    if (rc != CMT_OK &&
+        (local.code == NSS_R1_ATTACK || local.code == NSS_R1_UNRESOLVED)) {
+        latch(x, res);
+        return CMT_REJECT;
+    }
+    return CMT_OK;
+}
+
 int nss_root_r1_prepare(nss_root_r1_t *x, int64_t S, nss_r1_result_t *res)
 {
     nss_r1_result_t local;

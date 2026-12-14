@@ -94,6 +94,23 @@ void nss_root_r1_free(nss_root_r1_t *r);
  *  `res`; CMT_FAULT. */
 int nss_root_r1_walk(nss_root_r1_t *r, int64_t target, nss_r1_result_t *res);
 
+/** Between phase one and phase two, before the syncer asks for any
+ *  snapshot: the detector (DV-14) at the newest trusted height only - the
+ *  newest-height compare of plan 4.4 item 2, the examination of item 3 and
+ *  the removal of item 4. A conflicting witness is examined by a walk from
+ *  the pinned genesis whose length grows with the chain (79 s at height
+ *  ~1487, epoch length 15, T-HX15 RUN B2); run inside a provider row it
+ *  would outlast the syncer's 30 s deadline of every snapshot offered
+ *  during it. Here it runs under the root phase's budget instead, and a
+ *  witness found bad stays removed for the rest of the join, so the rows'
+ *  own detection (prepare) does not examine it again. ATTACK and
+ *  UNRESOLVED latch exactly as in prepare. Every other outcome (e.g. no
+ *  witness matched yet) decides nothing: each prepare(S) still runs the
+ *  full detection at S+2 and the newest height.
+ *  @return CMT_OK (`res` carries the detector's counts); CMT_REJECT with
+ *  `res` for ATTACK / UNRESOLVED; CMT_FAULT. */
+int nss_root_r1_screen(nss_root_r1_t *r, nss_r1_result_t *res);
+
 /** Phase two for the snapshot at height `S` (idempotent for the same S).
  *  @return CMT_OK (S, S+1, S+2 may be asked from the source); CMT_REJECT
  *  with `res` (code NSS_R1_FAILED for a failed attempt including the

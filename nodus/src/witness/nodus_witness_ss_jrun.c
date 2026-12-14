@@ -614,7 +614,20 @@ static int build_r1(nss_jrun_t *r)
         if (nt == 0) tg[nt++] = 0;
         for (k = 0; k < nt; k++) {
             rc = nss_root_r1_walk(r->r1, tg[k], &res);
-            if (rc == CMT_OK) return CMT_OK;
+            if (rc == CMT_OK) {
+                /* the newest-height detection now, before READY: an
+                 * examination from the pinned genesis must not run on the
+                 * syncer's 30 s provider rows (nss_root_r1_screen) */
+                rc = nss_root_r1_screen(r->r1, &res);
+                if (rc == CMT_OK) return CMT_OK;
+                if (rc == CMT_FAULT) return CMT_FAULT;
+                QGP_LOG_WARN(LOG_TAG, "the detection at the newest height "
+                             "%lld ended the join (code %d, height %lld)",
+                             (long long)nss_root_r1_trusted_height(r->r1),
+                             res.code, (long long)res.height);
+                set_terminal(r, &res, false);
+                return CMT_REJECT;
+            }
             if (rc == CMT_FAULT) return CMT_FAULT;
             QGP_LOG_WARN(LOG_TAG, "the root walk to height %lld ended without "
                          "a root (code %d, reason %d, height %lld, %llu "
