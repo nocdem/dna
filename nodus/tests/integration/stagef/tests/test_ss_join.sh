@@ -230,6 +230,21 @@
 #     polled once a second (whole seconds, +/- 1): they include the root walk,
 #     the snapshot download, the restore and the backfill, not only the
 #     backwards walk; the walk's own line is asserted separately.
+#   - THE SEAT GUARD (seat_ready, at the start of RUN A, B, B2, D, C and E,
+#     before each run fixes its snapshot, root or fault values): every wipe of
+#     the victim costs attendance, and Rule N retires a validator that misses
+#     the bar (signed_count * 10000 >= E * 5000) in two duty epochs in a row.
+#     The T-HX15 run of 2026-12-14 on f87e210c8 lost node 6's seat at boundary
+#     1500 (B2's and D's joins fell in the epochs ending 1485 and 1500) and
+#     RUN E's vote check then failed as "it does not vote". The guard waits,
+#     block-distance bounded (2E + bar + 2 heights), until node REF reads node
+#     6's row as status 0, consecutive_missed_epochs 0 and signed_count >= bar
+#     in the epoch in progress; a join then loses the seat only by an absence
+#     longer than 2E - bar blocks (22 at E = 15, 1080 at E = 720), and a lost
+#     seat FAILS with its own precondition message. It adds a wait of up to
+#     2E + bar heights per run (at E = 720 the first run waits up to about one
+#     half epoch for 360 signatures). It cannot pass a join that does not
+#     vote: the vote check after the join is unchanged.
 #   - RUN C's "a full replay" check reads block parts at or below the snapshot
 #     height; a node whose pruning had removed them by then would fail it (not
 #     reachable within 7 x 24 x E blocks).
@@ -330,6 +345,12 @@ nd=$(stagef_node_dir "$VICTIM")
 vlog=$(stagef_node_log "$VICTIM")
 VID=$(stagef_voter_id "$nd/identity/nodus.pk")
 [ "${#VID}" = 64 ] || die "cannot derive node$VICTIM's voter id from $nd/identity/nodus.pk"
+# the victim's consensus key as node REF's validators row stores it (the raw
+# 2592-byte nodus.pk), for the seat guard below
+VPK=$(od -An -tx1 -v "$nd/identity/nodus.pk" | tr -d ' \n')
+[ "${#VPK}" = 5184 ] || die "node$VICTIM's nodus.pk is not 2592 bytes (${#VPK} hex digits)"
+[ "$(sqlite3 "$ref_db" "SELECT COUNT(*) FROM validators WHERE lower(hex(pubkey))='$VPK';")" = 1 ] \
+    || die "node$REF has no single validators row for node$VICTIM's key"
 
 stagef_cmt_diff_at_floor "pre-ss-join" || exit 2
 
@@ -434,6 +455,47 @@ catch_up() {
     echo "[ok] $label: the node is at tip $vt"
 }
 
+# seat_ready LABEL - the Rule N guard, run at the start of every run that
+# wipes the victim (before the run fixes its snapshot, root or fault values,
+# so the wait cannot move them). Rule N (nodus_witness_v2_epoch.c v2ep_rule_n)
+# retires a validator whose duty epochs miss the attendance bar
+# DNAC_AUTO_RETIRE_EPOCHS = 2 times in a row; the bar
+# (nodus_witness_v2_attendance_meets_bar) is signed_count * 10000 >=
+# E * DNAC_LIVENESS_THRESHOLD_BPS (5000, dnac.h), and signed_count is reset
+# at every boundary (v2ep_attendance_reset). A wipe while the epoch in
+# progress has not yet met the bar lets two joins in a row, or one join
+# across a boundary, cost the victim its seat: the T-HX15 run of 2026-12-14
+# (f87e210c8) lost node 6's seat at boundary 1500 that way (B2 and D both
+# fell in the epochs ending 1485 and 1500), and RUN E's vote check could
+# never pass. The guard waits - block distance, no clock - until node REF's
+# row for the victim reads status ACTIVE (0), consecutive_missed_epochs 0
+# and v2_attendance signed_count >= the bar: the epoch in progress is then
+# attended, and a join costs the seat only if it misses the bar in the
+# next two epochs, an absence of more than 2E - bar blocks (22 at E = 15,
+# 1080 at E = 720). A seat already lost is a precondition failure with its
+# own message, never "it does not vote".
+BAR=$(( (E * 5000 + 9999) / 10000 ))
+seat_state() {   # "status|consecutive missed|signed_count" on node REF
+    sqlite3 "$ref_db" "SELECT v.status || '|' || v.consecutive_missed_epochs || '|' || COALESCE((SELECT a.signed_count FROM v2_attendance a WHERE lower(hex(a.voter_id))='$VID'),0) FROM validators v WHERE lower(hex(v.pubkey))='$VPK';"
+}
+seat_ready() {
+    local label="$1" st wrc=0 h
+    st=$(seat_state)
+    [ "${st%%|*}" = 0 ] \
+        || die "$label: precondition: node$VICTIM holds no seat (status|missed epochs|signed this epoch = $st on node$REF) - Rule N retired it, a voting join cannot be asserted"
+    h=$(stagef_cmt_wait_row "$ref_db" \
+        "SELECT COUNT(*) FROM validators v JOIN v2_attendance a ON lower(hex(a.voter_id))='$VID' WHERE lower(hex(v.pubkey))='$VPK' AND v.status=0 AND v.consecutive_missed_epochs=0 AND a.signed_count >= $BAR;" \
+        3 $(( 2 * E + BAR + 2 ))) || wrc=$?
+    st=$(seat_state)
+    case "$wrc" in
+        0) ;;
+        1) die "$label: precondition: the chain stalled at $h while waiting for node$VICTIM's attended epoch ($st)" ;;
+        *) die "$label: precondition: node$VICTIM did not reach status 0, no missed epoch and $BAR signatures this epoch within $(( 2 * E + BAR + 2 )) heights (at $h: $st)" ;;
+    esac
+    [ "${st%%|*}" = 0 ] || die "$label: precondition: node$VICTIM lost its seat while the guard waited ($st)"
+    echo "[ok] $label: node$VICTIM holds its seat, no missed epoch, $(echo "$st" | cut -d'|' -f3) of $BAR signatures this epoch at height $h (the Rule N guard)"
+}
+
 # check_restored LABEL DB LOG VOTER — assertions 1-5 of RUN A / RUN B / the
 # extra node (VOTER = the voter id to check the vote of, "" = no vote check).
 # Sets ORIGIN_S.
@@ -493,7 +555,7 @@ check_restored() {
         # up to (it signed before the wipe: a height above S proves nothing)
         stagef_cmt_wait_row "$ref_db" \
             "SELECT COUNT(*) FROM v2_attendance WHERE lower(hex(voter_id))='$voter' AND COALESCE(last_signed_height,-1) > $CATCH_TIP;" 3 60 >/dev/null \
-            || die "$label: the node's attendance row on node$REF never shows a signed height above its catch-up tip $CATCH_TIP (it does not vote)"
+            || die "$label: the node's attendance row on node$REF never shows a signed height above its catch-up tip $CATCH_TIP (it does not vote; seat status|missed epochs|signed this epoch = $(seat_state))"
         echo "[ok] $label: the node signs above its catch-up tip $CATCH_TIP (v2_attendance on node$REF)"
     fi
 }
@@ -522,6 +584,7 @@ restart_node() {
 # RUN A - plain state sync join of node 6
 # ════════════════════════════════════════════════════════════════════
 echo "[info] RUN A ($ROW): node$VICTIM joins by state sync, no faults"
+seat_ready "RUN A"
 stagef_write_node_ss_join_config "$VICTIM" || die "cannot write node$VICTIM's state_sync_join config"
 wipe_victim
 start_victim
@@ -587,6 +650,7 @@ if [ "$fi_on" != 0 ] && [ "$fi_on" != "$N_NODES" ]; then
 fi
 if [ "$fi_on" = "$N_NODES" ]; then
     echo "[info] RUN B ($ROW): every serving peer corrupts the first chunk answers (shared counter), node 5 advertises a forged snapshot"
+    seat_ready "RUN B"
     BUDGET_FILE="$BASE_DIR/ss_corrupt_budget"
     NPEERS=$(( N_NODES - 1 ))                # every node but the joiner serves
     BUDGET=$(( N_NODES - 2 ))                # one fewer corrupt answer than peers
@@ -647,6 +711,7 @@ if [ "$fi_on" = "$N_NODES" ]; then
 
     # ── RUN B2: a disagreeing provider (node 2) is examined and removed ──
     echo "[info] RUN B2 ($ROW): node 2 serves a disagreeing light block at the snapshot height"
+    seat_ready "RUN B2"
     BEST_D=$(newest_common_snapshot)
     restart_node 2 "NODUS_FAULT_SS_DISAGREE=$BEST_D"
     pid=$(stagef_node_core_pid 2) || die "node2 has no unique core pid"
@@ -717,6 +782,7 @@ check_crashed() {
 }
 if [ "$fi_on" = "$N_NODES" ]; then
     echo "[info] RUN D ($ROW): node$VICTIM crashes after the adopting rename, then again at the start that keeps the offline height"
+    seat_ready "RUN D"
     CR_S=""
     wipe_victim
     ( export NODUS_FAULT_SS_POINT=adopt.after_rename; start_victim ) \
@@ -768,6 +834,7 @@ fi
 # RUN C - a wrong manual root is refused, the join falls back to block sync
 # ════════════════════════════════════════════════════════════════════
 echo "[info] RUN C ($ROW): a manual root with a wrong header hash"
+seat_ready "RUN C"
 TH="$BEST"
 real=$(sqlite3 "$ref_db" "SELECT lower(hex(block_id)) FROM v2_blocks WHERE global_height=$TH;")
 [ "${#real}" = 128 ] || die "RUN C: node$REF has no 64-byte block id at height $TH"
@@ -809,6 +876,7 @@ echo "[ok] RUN C: no origin record, $hp block part(s) at or below $BEST (a full 
 # RUN E - a CORRECT manual root above the snapshot height
 # ════════════════════════════════════════════════════════════════════
 echo "[info] RUN E ($ROW): a manual root with the real block id of a recent committed height above S"
+seat_ready "RUN E"
 RE_TIP=$(fleet_tip)
 [[ "$RE_TIP" =~ ^[0-9]+$ ]] || die "RUN E: node$REF's tip is unreadable ('$RE_TIP')"
 # the tip must sit 8..SI-3 blocks after the last snapshot boundary B (header:
