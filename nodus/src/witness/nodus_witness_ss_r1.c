@@ -51,11 +51,15 @@ struct nss_r1 {
                                          * later detection either (reference
                                          * light/client.go:1019-1034
                                          * removeWitnesses)                  */
-    bool    *fed;                       /* per peer: it answered a position
-                                         * this object's walk used (src_note);
-                                         * such a peer is never an independent
-                                         * witness of the walk's blocks, whose
-                                         * ProposerPriority no hash binds     */
+    bool    *fed;                       /* per peer: it answered a fetch of
+                                         * nss_r1_verify_at, i.e. it supplied
+                                         * a block of S, S+1 or S+2 (the
+                                         * walk's own pair fetches, which the
+                                         * prefetch spreads over every peer,
+                                         * do not count); such a peer is never
+                                         * an independent witness of those
+                                         * blocks, whose ProposerPriority no
+                                         * hash binds                        */
     uint64_t requests;
     unsigned reasks;
     unsigned free_reasks;               /* restarts that blamed nobody (at
@@ -269,7 +273,6 @@ static void src_reset(nss_r1_t *r)
 
 static void src_note(nss_r1_t *r, size_t peer)
 {
-    r->fed[peer] = true;
     if (!r->src_any) {
         r->src_any = true;
         r->src_first = peer;
@@ -957,6 +960,7 @@ int nss_r1_verify_at(nss_r1_t *r, int64_t height, cmt_light_block_buf_t *out,
         if (rc != FR_OK) {
             continue;
         }
+        r->fed[r->last_src] = true;     /* supplied a block of the set */
         if (n != 1u || height_of(r->cand[0]) != height) {
             r->usable[peer] = false;
             continue;

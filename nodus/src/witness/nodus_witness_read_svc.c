@@ -2083,5 +2083,6 @@ static void ss_serve_stop(nodus_witness_t *w)
 {
     nodus_ss_serve_svc_t *svc = w->ss_serve_svc;
     w->ss_serve_svc = NULL;
+    w->ss_serve_tried = false;       /* a later start (new adapter) may retry */
     nodus_ss_serve_svc_free(svc);
 }

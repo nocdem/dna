@@ -13192,8 +13192,9 @@ implementations:
   R1 source sets `priority_cross_check`: the provider runs the DV-11 full-vector comparison (K25-3,
   `cmt_light_priorities_equal`, the comparator of the light client's detector) on S, S+1 and S+2
   although they were reached forwards. The witnesses of that check are the peers that answered NO
-  position of the walk (`nss_r1_witness_count` / `nss_r1_witness_block`): the supplier of a set
-  cannot corroborate it. A diverging vector rejects the snapshot; with no independent answering
+  block of S, S+1 or S+2 (`nss_r1_witness_count` / `nss_r1_witness_block`; the walk's own pair
+  fetches, which the prefetch spreads over every peer, do not make a peer a supplier): the supplier
+  of a set cannot corroborate it. A diverging vector rejects the snapshot; with no independent answering
   peer the set is not adopted (`WITNESS_SHORT`). The R1 clock is read per verification step
   (`cfg.now` is a callback, as the reference reads `time.Now()` at every verification), by the walk
   and by the one-time fill alike.
@@ -13272,6 +13273,15 @@ provider row; with four or more silent witnesses that row's deadline can still b
 snapshot is rejected (its result stays latched for its S).
 
 ### 20.7 What the unit tests do not cover
+
+Two gaps of the final-review fix package: (a) the R1 priority cross-check has no single test through
+`nodus_ss_provider_state` over the real R1 adapter (the R1 fixture chain's headers carry a
+ConsensusHash and part-set headers that the provider's DV-2 and D-2 checks refuse); it is covered in
+halves, the adapter's witness choice in `test_ss_root` / `test_ss_prefetch` and the provider's
+comparison with `priority_cross_check` set in `test_ss_provider`. (b) The glue that serves 0x60 / 0x61
+off the loop (`nodus_witness_p2p.c` `ss_serve_row`, the hook install in `nodus_witness_p2p_ss_bind`,
+`nodus_witness_read_svc.c` `ss_serve_tick`) has no unit test; `test_ss_serve` covers the pool and the
+reactor's serve row, and only the join scenario of section 20.8 exercises the wiring.
 
 The end-to-end join over real loopback hosts (a peer serving the bundle, the snapshot, the light
 blocks and the 0x62 channel to a joiner that adopts the result) has no unit test. Three links are

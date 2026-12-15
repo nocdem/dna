@@ -152,9 +152,10 @@ out:
     return ret;
 }
 
-/* DV-11 witnesses under R1: never the peer that supplied the walk; the
- * block a witness answers is its own; with no independent peer the count is
- * zero (the provider then refuses with WITNESS_SHORT, test_ss_provider.c) */
+/* DV-11 witnesses under R1: never a peer that supplied a block of S..S+2
+ * (the walk's own pair fetches make nobody a supplier); the block a witness
+ * answers is its own; with no independent peer the count is zero (the
+ * provider then refuses with WITNESS_SHORT, test_ss_provider.c) */
 static int t_r1_priority_witnesses(void)
 {
     static rig_t g;
@@ -175,9 +176,9 @@ static int t_r1_priority_witnesses(void)
     if (out == NULL || x == NULL) goto out;
     nss_root_r1_source(x, &src);
     T(nss_root_r1_walk(x, NH, &res) == CMT_OK, "walk");
-    T(src.witness_count(x) == 0u, "the supplier alone is no witness");
-    T(src.witness_light_block(x, 0, 26, out, &perr) == CMT_REJECT,
-      "no witness row answers");
+    /* the walk's own pair fetches (which the prefetch spreads over every
+     * peer) make nobody a supplier of S..S+2: only verify_at does */
+    T(src.witness_count(x) == 1u, "the walk alone supplies none of S..S+2");
     nss_root_r1_free(x);
     x = NULL;
     rig_stop(&g);
@@ -195,7 +196,18 @@ static int t_r1_priority_witnesses(void)
     if (x == NULL) goto out;
     nss_root_r1_source(x, &src);
     T(nss_root_r1_walk(x, NH, &res) == CMT_OK, "walk");
-    T(src.witness_count(x) == 1u, "the second peer is the witness");
+    T(nss_root_r1_prepare(x, 26, &res) == CMT_OK, "prepare(26)");
+    {
+        bool back = false;
+        int  rc_code = 0, h;
+
+        for (h = 26; h <= 28; h++) {     /* the provider reads S..S+2 first */
+            T(src.light_block(x, h, out, &back, &rc_code) == CMT_OK,
+              "S..S+2 supplied");
+        }
+    }
+    T(src.witness_count(x) == 1u, "the second peer is the witness; the "
+      "supplier of S..S+2 is not");
     T(src.witness_light_block(x, 0, 27, out, &perr) == CMT_OK &&
       hash_is(out, &g_real, 27), "witness 0 answers its own block at 27");
     T(g.m.p[1].calls >= 1 && g.m.p[0].calls >= 1,

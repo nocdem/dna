@@ -409,6 +409,11 @@ static int t_walk_equiv(void)
         T(nss_r1_walk_to(g_rig.r, NH, &res) == CMT_OK && res.code == NSS_R1_OK,
           "the walk reaches the target");
         T(nss_r1_trusted_height(g_rig.r) == NH, "trusted = target");
+        /* the prefetch spreads the walk's pair fetches over every peer; none
+         * of that makes a peer a supplier of S..S+2 (K25-3 witnesses): with
+         * four honest peers all four stay independent witnesses */
+        T(nss_r1_witness_count(g_rig.r) == 4u,
+          "a pipelined walk leaves every peer an independent witness");
         T(nss_r1_mem_count(g_rig.mem) == 7u, "seven retained blocks");
         for (i = 0; i < 7; i++) {
             bool found = false;
