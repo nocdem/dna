@@ -239,9 +239,14 @@
 #     RUN E's vote check then failed as "it does not vote". The guard waits,
 #     block-distance bounded (2E + bar + 2 heights), until node REF reads node
 #     6's row as status 0, consecutive_missed_epochs 0 and signed_count >= bar
-#     in the epoch in progress; a join then loses the seat only by an absence
-#     longer than 2E - bar blocks (22 at E = 15, 1080 at E = 720), and a lost
-#     seat FAILS with its own precondition message. It adds a wait of up to
+#     in the epoch in progress. A join then loses the seat only if node 6
+#     misses two epochs in a row (nodus_witness_v2_attendance_meets_bar:
+#     fewer than bar signatures in the epoch, or no signature in the last
+#     DNAC_SETTLEMENT_ATTENDANCE_WINDOW_BLOCKS = 120 heights before its
+#     boundary). The shortest absence that does that is 2(E - bar) + 2 = 16
+#     heights at E = 15, and at E = 720 about 121 + (E - bar + 1) = 482 heights
+#     (the recency window before one boundary, then the bar in the next
+#     epoch). A lost seat FAILS with its own precondition message. It adds a wait of up to
 #     2E + bar heights per run (at E = 720 the first run waits up to about one
 #     half epoch for 360 signatures). It cannot pass a join that does not
 #     vote: the vote check after the join is unchanged.
