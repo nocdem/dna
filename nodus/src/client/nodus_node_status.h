@@ -155,6 +155,31 @@ int nodus_node_status_run(const char *const argv[], char *out, size_t cap,
  *  `show -p NTPSynchronized --value`). */
 int nodus_node_status_yes_no(const char *s);
 
+/**
+ * The clock-sync verdict from an adjtimex(2) return value: TIME_ERROR is
+ * "the system clock is not synchronized to a reliable server" (STA_UNSYNC
+ * or STA_CLOCKERR set, or a PPS fault — man 2 adjtimex, RETURN VALUE).
+ * @return 1 synchronized, 0 not synchronized, -1 the call failed (rc < 0).
+ */
+int nodus_node_status_clock_verdict(int adjtimex_rc);
+
+/**
+ * Whether a time service (NTP) keeps this machine's clock synchronized,
+ * read from the kernel with adjtimex(2) in read-only mode (modes = 0: no
+ * privilege needed, nothing is changed). The wall-clock value itself is
+ * not read; this is a startup diagnostic only, never a consensus input.
+ * @return as nodus_node_status_clock_verdict.
+ */
+int nodus_node_status_clock_synced(void);
+
+/**
+ * Startup check of the three node processes: logs one warning line when
+ * nodus_node_status_clock_synced() is 0 (or cannot be read). The node keeps
+ * running either way. `who` names the process in the line.
+ * @return the nodus_node_status_clock_synced() value.
+ */
+int nodus_node_status_warn_clock(const char *who);
+
 /** 1 when `local` is at most NODUS_NODE_STATUS_BEHIND_OK blocks below
  *  `network` (a local tip at or above it is in sync), else 0. */
 int nodus_node_status_in_sync(uint64_t local, uint64_t network);
