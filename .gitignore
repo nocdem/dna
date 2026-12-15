@@ -106,3 +106,12 @@ website/downloads/
 
 # Python bytecode left by the shared/dnac/tests oracles
 __pycache__/
+
+# Inputs the fuzz runs generate locally (tracked seed files stay tracked); operator 2026-12-16: ignore, keep on disk
+nodus/tests/fuzz/corpus/
+messenger/tests/fuzz/corpus/
+
+# Local machine files, kept out of the repository (operator 2026-12-16: "Yerinde kalsın, yok say")
+scripts/wiki-weekly.sh
+scripts/p-sessions-launch.sh
+VOCABULARY.md
