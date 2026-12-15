@@ -149,9 +149,9 @@ int nodus_witness_domreg_init_genesis(nodus_witness_t *w);
  *     root — what head_activate compares (operator answer to Q-4,
  *     2026-12-12: "Evet, aynı formülleri kullanabilirsin.");
  *   - the runtime self-check first, then each runtime's state_init
- *     (idempotent-or-conflict, so a caller that ran them earlier — the
- *     late-born seeder runs them ahead of the trie build — changes
- *     nothing), then the records. Idempotent-or-conflict like
+ *     (idempotent-or-conflict, so a caller that ran them earlier changes
+ *     nothing; the late-born seeder runs them only here, after its trie
+ *     build), then the records. Idempotent-or-conflict like
  *     init_genesis: a byte-identical existing record is a no-op, a
  *     differing one is -2.
  * Inside the caller's transaction (or autocommit, as init_genesis).

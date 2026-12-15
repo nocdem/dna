@@ -474,8 +474,8 @@ int nodus_witness_domreg_init_genesis_gen(nodus_witness_t *w,
     /* Activation-time domain-state initialization FIRST (the init_genesis
      * order): the commitments below and head_activate's comparison see
      * the SAME initialized state. Idempotent-or-conflict, so a caller
-     * that ran them before (the late-born seeder does, ahead of the
-     * trie build) changes nothing. */
+     * that ran them before changes nothing (the late-born seeder runs
+     * them only here, after its trie build). */
     for (size_t i = 0; i < n; i++)
         if (table[i].state_init &&
             table[i].state_init(&table[i], (struct nodus_witness *)w, 0) != 0)
