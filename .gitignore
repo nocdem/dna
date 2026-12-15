@@ -92,6 +92,12 @@ nodus/deploy/nodus.conf.example
 CLAUDE.md
 **/CLAUDE.md
 .claude/
+# Other agents' instruction files and folders (operator 2026-12-16: "claude md ve agents md yi ve bizim zimbirtilarimizi gitignore a koy")
+AGENTS.md
+**/AGENTS.md
+.codex/
+**/.codex/
+.agents/
 
 # clangd per-project compilation-database pointers (local dev tooling)
 .clangd
