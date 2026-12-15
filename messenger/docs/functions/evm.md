@@ -365,6 +365,37 @@ design rev 3 §5.
 
 ## 7. Client SDK EVM read RPC (`nodus/include/nodus/nodus.h`)
 
+### CLI runtime-code report (`nodus/tools/evm/evm_code_query.h`)
+
+`nodus-cli -s <IP> [-p <port>] evm code <address> [--json]
+[--chain-id <64hex>] [--at-height <positive-u64>]` exposes the existing code
+reader with chain identity and block metadata. It changes no wire method.
+
+| Function | Description |
+|----------|-------------|
+| `int nodus_evm_code_parse(int argc, const char *const *argv, nodus_evm_code_opts_t *opts, char *err, size_t err_size)` | Parses only arguments after `evm code`, with no I/O. Exactly one full 32-byte EVM address; optional `--json`, nonzero 32-byte `--chain-id`, and positive decimal uint64 `--at-height`, each at most once. Rejects missing/extra arguments, invalid addresses, overflow and unrelated options before opening the CLI session. Address parsing delegates to `nodus_evm_addr_parse`; chain hex delegates to `nodus_evm_hex_bytes`. Returns 0 or -1 with a diagnostic. |
+| `int nodus_evm_code_query(nodus_client_t *client, const nodus_evm_code_opts_t *opts, char **report_out, char *err, size_t err_size)` | Receives the already connected CLI client; calls `nodus_client_dnac_chain_id32`, `nodus_client_evm_code`, `nodus_client_dnac_v3_block` at the returned height (index 0, `NODUS_DNAC_V3_BLOCK_BUDGET_MIN`), then the chain reader again. Requires stable nonzero chain identity, expected chain/height equality when supplied, nonzero code height, matching block height, block tip at least that height, and a sane pointer/length within `EVM_MAX_CODE_SIZE` (24,576). Frees all SDK responses even on error. Returns 0 and a complete allocated report (caller `free()`), or -1 with NULL output and a diagnostic. No printing, retries, session ownership or independent verification. |
+
+`nodus_evm_code_opts_t` contains `address[32]`, `chain_id[32]`, `at_height`,
+and booleans `has_chain_id`, `has_height`, `json`. `cmd_evm` uses the strict
+parser before `t8_session`, closes the connection after the query, and only
+then prints the completed report. Other EVM commands retain their own parser.
+
+The JSON schema is `nodus/evm-code/v1`: `address`, `chainId`, full `code`,
+`codeSize` in bytes, `block:{height,id,globalRoot,timeMs}`,
+`trust:"connected-node"`, `independentVerification:false`. Hex is lowercase
+with `0x`; block ID/root are 64 bytes. Height/time are decimal strings and
+code size is a bounded JSON number. Empty code is successful `"0x"` / 0,
+distinct from query failure. Text includes the same fields and trust warning.
+
+`--at-height` is an equality guard on the current code height, not an archive
+query. `globalRoot` is the post-block global state root, not the same header's
+AppHash. The same node supplies all answers: neither a cross-call atomic
+snapshot nor a proof binds the code to the block/root. Tests and limitations:
+`nodus/tests/README-evm-code.md`.
+
+### Existing typed reads
+
 The §18 EVM read RPC. Every answer is ONE node's COMMITTED tip state,
 read-only; `"h"` is the committed tip except for receipts and logs (their
 INCLUSION height). A node whose EVM domain is not active answers

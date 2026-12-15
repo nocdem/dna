@@ -97,6 +97,7 @@
                                                  * envelope builder         */
 #include "client/nodus_evm_abi.h"              /* Nodus EVM: ABI text layer  */
 #include "client/nodus_evm_attest.h"           /* `evm attest`: the message  */
+#include "evm/evm_code_query.h"               /* `evm code`: checked read   */
 #include "crypto/hash/keccak256.h"             /* Nodus EVM: ABI selectors  */
 #include <sys/wait.h>                          /* Nodus EVM: --solc         */
 #endif
@@ -12785,6 +12786,10 @@ static void evm_usage(void) {
         "Usage (smart contracts, the EVM domain):\n"
         "  evm address --keys <dir>                  this key's 32-byte EVM address (offline)\n"
         "  evm balance [<address>] [--keys <dir>]    nonce and balance\n"
+        "  evm code <address> [--json] [--chain-id <64 hex>]\n"
+        "           [--at-height <H>]               current runtime code + block metadata\n"
+        "                                            H asserts the current height; no archive read\n"
+        "                                            node-reported, no independent verification\n"
         "  evm deploy (<bytecode-hex> | --solc <file.sol>:<Contract>)\n"
         "             [--solc-bin <path>] [--args \"(t1,t2)\" v1 v2 ...]\n"
         "  evm send <address> <sig> [args ...]       a state-changing call\n"
@@ -12986,6 +12991,33 @@ done:
 static int cmd_evm(const char *server_ip, uint16_t server_port, int argc,
                    char **argv, int cmd_start) {
     const char *sub = cmd_start + 1 < argc ? argv[cmd_start + 1] : "";
+    if (!strcmp(sub, "code")) {
+        nodus_evm_code_opts_t code_opts;
+        char err[256] = "";
+        if (nodus_evm_code_parse(argc - cmd_start - 2,
+                (const char *const *)(argv + cmd_start + 2), &code_opts,
+                err, sizeof(err)) != 0) {
+            fprintf(stderr, "evm code: %s\n", err);
+            return 1;
+        }
+        if (!server_ip) {
+            fprintf(stderr, "evm code requires -s <node>\n");
+            return 1;
+        }
+        nodus_client_t client;
+        if (t8_session(&client, server_ip, server_port) != 0) return 1;
+        char *report = NULL;
+        int rc = nodus_evm_code_query(&client, &code_opts, &report,
+                                      err, sizeof(err));
+        nodus_client_close(&client);
+        if (rc == 0 && (fputs(report, stdout) == EOF || fflush(stdout) == EOF)) {
+            snprintf(err, sizeof(err), "could not write code report");
+            rc = -1;
+        }
+        free(report);
+        if (rc != 0) fprintf(stderr, "evm code: %s\n", err);
+        return rc == 0 ? 0 : 1;
+    }
     evm_tx_opts_t o;
     memset(&o, 0, sizeof(o));
     const char *pos[NODUS_EVM_ABI_MAX_ARGS + 4];
@@ -13657,7 +13689,7 @@ static void usage(const char *prog) {
     fprintf(stderr, "  hf9-shadow [h]   One row of the node's HF-9 shadow log (key=value lines; h 0/none = newest)\n");
     fprintf(stderr, "  name register <name> --keys <dir> (--dry-run | --submit ip:port) [--fee <raw>]\n");
     fprintf(stderr, "  name lookup <name> | name of <fp128>   On-chain names (one node's answer)\n");
-    fprintf(stderr, "  evm (address | balance | deploy | send | call | encode | attest |\n");
+    fprintf(stderr, "  evm (address | balance | code | deploy | send | call | encode | attest |\n");
     fprintf(stderr, "       deposit | withdraw | redeem | receipt | logs) ...\n");
     fprintf(stderr, "                   Smart contracts (`evm` alone: usage; `evm attest` signs an\n");
     fprintf(stderr, "                   ML-DSA-87 attestation, offline with --chain-id)\n");

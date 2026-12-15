@@ -3360,6 +3360,22 @@ if(NODUS_EVM_ENABLED)
         NODUS_CLI_PATH="$<TARGET_FILE:nodus-cli>")
     add_dependencies(test_evm_attest_cli nodus-cli)
     add_test(NAME test_evm_attest_cli COMMAND test_evm_attest_cli)
+
+    # `evm code`: real parser/report helper with deterministic SDK stubs;
+    # malformed arguments also exercise the built CLI before any session.
+    add_executable(test_evm_code_cli tests/test_evm_code_cli.c
+        tools/evm/evm_code_query.c)
+    target_include_directories(test_evm_code_cli PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_evm_code_cli nodus dsa nodus)
+    target_compile_options(test_evm_code_cli PRIVATE -Wall -Wextra
+        -fno-builtin-free)
+    target_link_options(test_evm_code_cli PRIVATE -Wl,--wrap=free)
+    target_compile_definitions(test_evm_code_cli PRIVATE
+        NODUS_CLI_PATH="$<TARGET_FILE:nodus-cli>")
+    add_dependencies(test_evm_code_cli nodus-cli)
+    add_test(NAME test_evm_code_cli COMMAND test_evm_code_cli)
+    set_tests_properties(test_evm_code_cli PROPERTIES TIMEOUT 30)
 endif()
 
 # Ledger V2 O12 S2 — the engine-mandatory epoch boundary: the derivation
@@ -4273,6 +4289,9 @@ add_executable(nodus-cli
     # Same parser the derivation itself uses, so the two cannot drift.
     tools/nodus_v2_gen_config.c
     ${DNAC_TX_WIRE_SOURCES})
+if(NODUS_EVM_ENABLED)
+    target_sources(nodus-cli PRIVATE tools/evm/evm_code_query.c)
+endif()
 target_link_libraries(nodus-cli nodus dsa nodus)
 target_compile_options(nodus-cli PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_include_directories(nodus-cli PRIVATE

@@ -215,6 +215,10 @@ read from the chain:
 Usage (smart contracts, the EVM domain):
   evm address --keys <dir>                  this key's 32-byte EVM address (offline)
   evm balance [<address>] [--keys <dir>]    nonce and balance
+  evm code <address> [--json] [--chain-id <64 hex>]
+           [--at-height <H>]               current runtime code + block metadata
+                                            H asserts the current height; no archive read
+                                            node-reported, no independent verification
   evm deploy (<bytecode-hex> | --solc <file.sol>:<Contract>)
              [--solc-bin <path>] [--args "(t1,t2)" v1 v2 ...]
   evm send <address> <sig> [args ...]       a state-changing call
@@ -267,6 +271,49 @@ ABI types: uint<M> int<M> bool address bytes<M> bytes string, and T[]
 (The default path is `EVM_SOLC_DEFAULT`, `tools/nodus-cli.c:6396`; the 32-byte-address Solidity compiler is built from `nodus/tools/evm/solc/` — see its README.)
 
 `evm attest "<Name(t1,…)>" <contract> <nonce> <expiry> [v1 …] --keys <dir> [--chain-id <64 hex>]` (the ML-DSA-87 companion library's signing command; design `docs/plans/2026-10-22-mldsa87-companion-library-design.md` §1.3, §1.6; decision `2026-10-21-mldsa87-evm-precompile.md` item 2) builds the attested message `abi.encode(TAG_ATTEST_V1, chainid, contract, actionType, nonce, expiry, signer, p1…pn)` in ONE encode — so at most 9 parameters — where `actionType` = keccak256 of the canonical action text (types only, `uint` written `uint256`, the name a Solidity identifier; an empty name or a return list is refused), the chain id is a full 32-byte word, `expiry` must fit uint64, `signer` is the `--keys` identity's EVM address (SHA3-512(pk)[0..32]) and the message may not exceed 65 536 bytes. It signs with the identity key under the FIPS 204 context `nodus.evm.attest.v1` (19 bytes), requires a 4627-byte signature and verifies it again under the same context before printing (fail closed). Output, plain lowercase hex with no `0x`: `action`, `actionType`, `chain`, `contract`, `nonce`, `expiry`, `signer`, `message`, `pubkey`, `signature` — the `pubkey` and `signature` lines are the `bytes` arguments of the consuming contract's function, sent by anyone with `evm send`. It never submits anything and clears the loaded secret key on every exit. The chain id is `--chain-id` when given (then no node is needed: the command is offline with no `-s`), else the chain id the `-s` connection was opened for (the built-in id, or the global `--chain-id` before the command) — the node's own answer (`dnac_supply` `chain_id32`) must equal it, or nothing is signed (BUGS.md C-15: the node's word alone never chooses the chain an attestation is valid on); with both, the command's `--chain-id` is used and a mismatch with the node is reported as a warning. Signing is hedged, so the signature differs per run; the message does not. Code: `src/client/nodus_evm_attest.{c,h}` (message + signature) over `src/client/nodus_evm_abi.{c,h}` (the ABI text layer moved out of `tools/nodus-cli.c`). The ABI parser is strictly canonical since this command: an integer width or bytes size is plain decimal digits only and is range-checked before any narrowing (`uint4294967552`, `uint+8`, `uint 8`, `bytes+1`, `uint08` are refused), and a function name is a Solidity identifier (`1Approve` is refused) — for `evm encode|send|call|deploy` too. Tests: `test_evm_abi`, `test_evm_attest` (incl. the chain-id choice `nodus_evm_attest_pick_chain`), `test_evm_attest_cli` (the last one runs the built `nodus-cli` offline: the printed fields, the signature under the context and not under the empty one, six refusals; EVM build only).
+
+`evm code` retrieves the complete deployed runtime bytecode using the existing
+C SDK and the node's committed-tip read. For example, with a full 32-byte EVM
+address and the expected 32-byte chain ID:
+
+```bash
+nodus-cli -s <node-IP> -p 4001 evm code <address> --json --chain-id <chain-id>
+```
+
+Address and chain ID accept 64 hex digits with an optional `0x` prefix; the
+address uses the existing mixed-case checksum rules. The chain ID must be
+nonzero. `--at-height <H>` optionally asserts that the returned current code
+height equals a positive decimal uint64; it does **not** request historical
+state. Options may appear anywhere after `code`, each at most once. Unknown
+options, extra addresses and transaction options such as `--keys`, `--submit`
+and `--value` are errors before any client session opens.
+
+JSON schema `nodus/evm-code/v1` has `address`, `chainId`, `code` (complete
+lowercase `0x` hex), `codeSize` (bytes), and `block` with `height`, `id`,
+`globalRoot`, `timeMs`. Block ID and root are 64 bytes in `0x` hex. All 64-bit
+numbers are decimal strings; `codeSize` is a JSON number bounded by the EVM's
+24,576-byte runtime code limit. An address with no runtime code succeeds with
+`"code":"0x","codeSize":0`. It does not prove that a contract implements an
+expected interface. Query errors never become empty-code success results.
+
+On the same connection the command reads chain identity, code, metadata for
+the returned height, then chain identity again. It requires stable nonzero
+chain identity, optional expected chain/height equality, matching block height
+and a block-query tip at least that height. Missing, malformed or mismatched
+answers fail with a nonzero exit and a diagnostic on stderr; no successful
+result is printed until every check passes. There is no automatic retry or
+node fallback. The existing CLI transport identity and connection policy apply;
+wallet keys are unnecessary.
+
+The result explicitly carries `"trust":"connected-node"` and
+`"independentVerification":false`; text mode states the same limitation.
+`globalRoot` is the post-block global state root, **not that header's AppHash**.
+The same node reports code and metadata; this is neither an atomic cross-call
+snapshot nor a cryptographic proof binding the code to that root or block.
+A node can lie consistently. Applications must compare the returned code with
+their expected implementation and retain this trust boundary. This command
+adds no HTTP RPC. Tests and their evidence limits:
+[`tests/README-evm-code.md`](tests/README-evm-code.md).
 
 `evm logs --pretty` prints a readable layout — one block per log (block, item index, log index, contract, transaction, topics, the data split into 32-byte words) and an "N event log(s) found." footer; without it the output stays one `h=… x=… li=… address=… tx=…` line per log plus its `topic`/`data` lines and an `N log(s)` count, for scripts. Either way the "more: next --cursor" line follows when the node stopped early. The connection and debug lines (`Using random identity: …` when no `-i` is given, the client's `[NODUS_CLIENT] …` connect lines) go to stderr, so `2>/dev/null` hides them and leaves only the result on stdout. (The transport's `TCP_CONN: …` lines are no longer printed: they are debug-level log lines.)
 
