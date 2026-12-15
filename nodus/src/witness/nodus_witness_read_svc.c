@@ -1638,6 +1638,11 @@ void nodus_witness_ss_bf_disable(nodus_witness_t *w)
  * Contract: nodus_witness_read_svc.h "0x60 / 0x61 serving". */
 
 #include "witness/nodus_witness_ss_app.h"
+_Static_assert(NODUS_SS_SERVE_DEFAULT_PEER_INFLIGHT >= CMT_SS_DEFAULT_CHUNK_FETCHERS,
+               "a joiner's concurrent chunk requests to one peer must be admitted");
+_Static_assert(NODUS_SS_SERVE_DEFAULT_PEER_INFLIGHT * NODUS_SS_SERVE_CHUNK_RESERVE <=
+                   NODUS_SS_SERVE_DEFAULT_HELD_BYTES,
+               "one joiner's concurrent chunk jobs fit the reserved-bytes bound");
 
 #undef LOG_TAG
 #define LOG_TAG "WITNESS-SSSERVE"

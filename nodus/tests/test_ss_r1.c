@@ -1624,6 +1624,64 @@ out:
     return ret;
 }
 
+/* K25-3 under R1, the retained-block path: nss_r1_verify_at answers a
+ * height the walk RETAINED (a change pair, here 25/26) from the store with
+ * no fetch. The peer that supplied that retained block supplied a block of
+ * S..S+2 and must not be counted as an independent ProposerPriority witness.
+ * Peer 0 holds the whole chain and supplies the walk; peer 1 holds 27..NH
+ * only, so it supplied nothing. A height in the store with NO recorded
+ * supplier (put there by someone else) leaves no witness at all.
+ * HOW IT CAN LIE: pick() takes the first usable peer, so peer 0 supplies the
+ * whole walk; if that order changed, peer 1 could never supply 25/26 anyway
+ * (it does not hold them), so the first count still separates the cases. */
+static int t_retained_supplier_not_witness(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    cmt_light_block_buf_t *out = cmt_light_block_buf_new();
+    cmt_light_block_buf_t *b13 = cmt_light_block_buf_new();
+    int ret = 1, h;
+
+    memset(&g, 0, sizeof(g));
+    g.m.n = 2;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    hold_all(&g.m.p[0]);
+    for (h = 27; h <= NH; h++) g.m.p[1].held[h] = true;
+    if (out == NULL || b13 == NULL || rig_start(&g, &cfg, true) != 0) goto out;
+
+    T(nss_r1_anchor(g.r, &res) == CMT_OK && res.code == NSS_R1_OK, "anchor");
+    T(nss_r1_walk_to(g.r, NH, &res) == CMT_OK && res.code == NSS_R1_OK, "walk");
+    T(nss_r1_witness_count(g.r) == 2u, "before S..S+2 is read nobody is a supplier");
+    /* S = 25: S and S+1 are the retained change pair, answered from the store */
+    T(nss_r1_verify_at(g.r, 25, out, &res) == CMT_OK && hash_is(out, &g_real, 25),
+      "S from the retained pair");
+    T(nss_r1_verify_at(g.r, 26, out, &res) == CMT_OK && hash_is(out, &g_real, 26),
+      "S+1 from the retained pair");
+    T(nss_r1_witness_count(g.r) == 1u,
+      "the supplier of the retained pair is no witness of S, S+1");
+    T(nss_r1_witness_block(g.r, 0, 26, out) == CMT_REJECT,
+      "the one witness left is peer 1 (it does not hold 26)");
+    T(nss_r1_witness_block(g.r, 0, 27, out) == CMT_OK && hash_is(out, &g_real, 27),
+      "the witness answers its own block");
+    /* a store row this object did not retain: its supplier is unknown */
+    T(cmt_light_block_decode(g_real.enc[13], g_real.len[13], CMT_BLOCK_PROTOCOL,
+                             b13) == CMT_OK &&
+      nss_r1_mem_put(g.mem, &b13->lb) == CMT_OK, "a row put by someone else");
+    T(nss_r1_verify_at(g.r, 13, out, &res) == CMT_OK && hash_is(out, &g_real, 13),
+      "answered from that row");
+    T(nss_r1_witness_count(g.r) == 0u &&
+      nss_r1_witness_block(g.r, 0, 27, out) == CMT_REJECT,
+      "an unknown supplier leaves no independent witness");
+    ret = 0;
+out:
+    rig_stop(&g);
+    cmt_light_block_buf_free(out);
+    cmt_light_block_buf_free(b13);
+    return ret;
+}
+
 /* ══ main ═════════════════════════════════════════════════════════════ */
 
 /* The fixture (keys, sets, the real and the forged chain), shared with
@@ -1683,6 +1741,7 @@ int main(void)
     if (t_detect_bound_to_verified() != 0) goto out;
     if (t_detect_bad_witness() != 0) goto out;
     if (t_detect_removed_stays_removed() != 0) goto out;
+    if (t_retained_supplier_not_witness() != 0) goto out;
     printf("test_ss_r1: PASS (%d checks, epoch length %u)\n", g_checks, EPOCH);
     rc = 0;
 out:

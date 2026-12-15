@@ -54,8 +54,10 @@
  *
  * FALSE-PASS RISKS of CHUNKS: the fixture chunks are 4 KiB, not 8 MiB, so the
  * byte bound is proved on the reservation constants, not on real memory; the
- * round-robin pick of the serving pool is not asserted (per-requester
- * in-flight 1 leaves one job per requester); the reactor's stop path and the
+ * round-robin pick of the serving pool is not asserted; the DEFAULT
+ * per-requester bound is asserted to admit one joiner's
+ * CMT_SS_DEFAULT_CHUNK_FETCHERS concurrent chunk requests (t_serve_bounds
+ * (3)), not measured against a real joiner; the reactor's stop path and the
  * p2p host wiring (nodus_witness_p2p.c ss_serve_row, nodus_witness_read_svc.c
  * ss_serve_tick) are NOT exercised here: a bug in that glue (the hook not
  * installed, the tick not delivering) would pass this test.
@@ -1408,8 +1410,10 @@ static void t_serve_bounds(void) {
     cap_reset(&g_pool);
     if (sv_fx_open(&f) != 0) { CHECK(0, "fixture"); goto out; }
 
-    /* (1) the table bound and the per-requester bound, the worker held */
+    /* (1) the table bound and the per-requester bound (set to 1 here to
+     * prove the mechanism; the default is (3) below), the worker held */
     lim = sv_lim(1, 3, 8ull * NODUS_SS_SERVE_CHUNK_RESERVE);
+    lim.peer_inflight_max = 1;
     latch_close();
     svc = nodus_ss_serve_svc_new(f.dir, &lim);
     CHECK(svc != NULL, "pool (1)");
@@ -1466,6 +1470,28 @@ static void t_serve_bounds(void) {
     c = nodus_ss_serve_svc_counters(svc);
     CHECK(c.reserved_bytes == 0 && c.reserved_peak == lim.held_bytes_max,
           "the reservation is released on delivery");
+    nodus_ss_serve_svc_free(svc);
+    svc = NULL;
+    cap_reset(&g_pool);
+
+    /* (3) the DEFAULT limits admit one joiner's concurrent chunk requests to
+     * one peer (its CMT_SS_DEFAULT_CHUNK_FETCHERS fetchers) and refuse only
+     * the request beyond them: a normal joiner loses no request to a drop */
+    nodus_ss_serve_limits_default(&lim);
+    latch_close();
+    svc = nodus_ss_serve_svc_new(f.dir, &lim);
+    CHECK(svc != NULL, "pool (3)");
+    if (!svc) goto out;
+    for (uint32_t i = 0; i < CMT_SS_DEFAULT_CHUNK_FETCHERS; i++)
+        CHECK(nodus_ss_serve_svc_submit(svc, "joiner", CMT_SS_CHUNK_CHANNEL, SV_S1, 1, i % 3u) == 0,
+              "each of the joiner's concurrent chunk requests is admitted");
+    CHECK(nodus_ss_serve_svc_submit(svc, "joiner", CMT_SS_CHUNK_CHANNEL, SV_S1, 1, 0) ==
+          NODUS_SS_SERVE_SUBMIT_BUSY_PEER, "a request beyond its fetchers is refused");
+    latch_open();
+    sv_drain(svc);
+    c = nodus_ss_serve_svc_counters(svc);
+    CHECK(c.delivered == CMT_SS_DEFAULT_CHUNK_FETCHERS && c.refused_peer == 1 &&
+          c.reserved_bytes == 0, "all four answered, one refused, nothing reserved after");
     nodus_ss_serve_svc_free(svc);
     svc = NULL;
     cap_reset(&g_pool);

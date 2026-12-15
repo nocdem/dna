@@ -13048,7 +13048,10 @@ reads and the marshalling run on `NODUS_SS_SERVE_DEFAULT_WORKERS` (2) worker thr
 core as the inline rows (`nodus_ss_app_serve_request`, `cmt_ss_build_*`), so an answer is
 byte-identical to the inline one; the loop sends finished answers, at most
 `NODUS_SS_SERVE_DEFAULT_DELIVER_PER_TICK` (2) jobs per tick. Admission is decided from counters
-alone, before any file access: one job per requester (the reference's serial routine), a table of 8
+alone, before any file access: at most 4 jobs per requester (`NODUS_SS_SERVE_DEFAULT_PEER_INFLIGHT`,
+checked at compile time to be at least the joiner's `CMT_SS_DEFAULT_CHUNK_FETCHERS` = 4, which ask
+one peer for up to four chunks at once; the reference queues them on that peer's receive routine,
+so a lower bound would drop a normal joiner's requests), a table of 8
 jobs node-wide, 64 requester slots, and 80 MiB of RESERVED response bytes (a chunk job reserves the
 file read and the marshalled copy that coexist, 16 781 312 bytes: four at a time; a list job 3 MiB).
 Service among requesters is round robin. A refused request is DROPPED, as the reactor drops an
@@ -13193,8 +13196,10 @@ implementations:
   `cmt_light_priorities_equal`, the comparator of the light client's detector) on S, S+1 and S+2
   although they were reached forwards. The witnesses of that check are the peers that answered NO
   block of S, S+1 or S+2 (`nss_r1_witness_count` / `nss_r1_witness_block`; the walk's own pair
-  fetches, which the prefetch spreads over every peer, do not make a peer a supplier): the supplier
-  of a set cannot corroborate it. A diverging vector rejects the snapshot; with no independent answering
+  fetches, which the prefetch spreads over every peer, do not make a peer a supplier, EXCEPT that a
+  block of S..S+2 answered from a retained change pair or the anchor - no fetch - marks the peer that
+  supplied that retained block, recorded when it was retained; a retained height with no recorded
+  supplier leaves no witness): the supplier of a set cannot corroborate it. A diverging vector rejects the snapshot; with no independent answering
   peer the set is not adopted (`WITNESS_SHORT`). The R1 clock is read per verification step
   (`cfg.now` is a callback, as the reference reads `time.Now()` at every verification), by the walk
   and by the one-time fill alike.

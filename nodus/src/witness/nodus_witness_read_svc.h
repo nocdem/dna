@@ -503,8 +503,12 @@ nodus_ss_bf_svc_t *nodus_witness_ss_bf_svc_of(const nodus_witness_t *w);
  * the file reads and the marshalling run on a bounded number of worker
  * threads; the loop delivers finished answers, a bounded number per tick.
  *   - admission is decided BEFORE any file access, from counters alone;
- *   - per requester at most `peer_inflight_max` (1, as the reference's one
- *     serial routine per peer) job in any state;
+ *   - per requester at most `peer_inflight_max` jobs in any state: the
+ *     joiner's own chunk fetchers (CMT_SS_DEFAULT_CHUNK_FETCHERS = 4,
+ *     reference config.go:892) ask ONE peer for up to four chunks at once,
+ *     and the reference queues them on that peer's receive routine rather
+ *     than dropping them; a bound below the fetcher count would drop a
+ *     normal joiner's requests, each costing its chunk request timeout;
  *   - node-wide: `workers` threads, `queue_cap` jobs in the table, and
  *     `held_bytes_max` RESERVED response bytes (a chunk job reserves the
  *     file read and the marshalled copy that coexist, a list job the
@@ -522,8 +526,9 @@ nodus_ss_bf_svc_t *nodus_witness_ss_bf_svc_of(const nodus_witness_t *w);
 /* jobs in the table (queued + running + finished and not yet delivered),
  * node-wide: eight requesters served at once, the rest dropped */
 #define NODUS_SS_SERVE_DEFAULT_QUEUE          8u
-/* the reference serves one peer's requests serially */
-#define NODUS_SS_SERVE_DEFAULT_PEER_INFLIGHT  1u
+/* one joiner's concurrent chunk requests to one peer: its chunk fetchers
+ * (CMT_SS_DEFAULT_CHUNK_FETCHERS, checked in nodus_witness_read_svc.c) */
+#define NODUS_SS_SERVE_DEFAULT_PEER_INFLIGHT  4u
 #define NODUS_SS_SERVE_DEFAULT_PEERS          64u
 /* a chunk job reserves 2 x NSS_CHUNK_SIZE_DEFAULT + 4 KiB (16 781 312): the
  * file buffer and the marshalled copy are alive together. 80 MiB therefore

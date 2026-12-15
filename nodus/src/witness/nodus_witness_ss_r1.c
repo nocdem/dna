@@ -94,6 +94,15 @@ struct nss_r1 {
     struct { int64_t h; uint8_t hash[CMT_TMHASH_SIZE]; } reg[R1_REG];
     size_t   reg_n, reg_next;
     bool     equivocated;
+    /* who supplied each block this object retained with pair_put (the
+     * anchor and both blocks of every change pair). nss_r1_verify_at may
+     * answer S, S+1 or S+2 from such a retained block without a fetch; its
+     * supplier is then marked `fed` from here (K25-3). A retained height
+     * with no recorded supplier (a store this object did not fill) leaves
+     * no independent witness at all (`fed_unknown`) */
+    struct nss_r1_psrc { int64_t h; size_t src; } *psrc;
+    size_t   psrc_n, psrc_cap;
+    bool     fed_unknown;
 };
 
 /* ══ small helpers ════════════════════════════════════════════════════ */
@@ -212,6 +221,7 @@ void nss_r1_free(nss_r1_t *r)
     free(r->usable);
     free(r->rejected);
     free(r->fed);
+    free(r->psrc);
     free(r);
 }
 
@@ -278,6 +288,43 @@ static void src_note(nss_r1_t *r, size_t peer)
         r->src_first = peer;
     } else if (r->src_first != peer) {
         r->src_multi = true;
+    }
+}
+
+/* the supplier of a block retained with pair_put (see `psrc`) */
+static int psrc_add(nss_r1_t *r, int64_t h, size_t src)
+{
+    if (r->psrc_n == r->psrc_cap) {
+        size_t cap = r->psrc_cap ? 2u * r->psrc_cap : 16u;
+        struct nss_r1_psrc *n = (struct nss_r1_psrc *)realloc(
+                                    r->psrc, cap * sizeof(*n));
+
+        if (n == NULL) {
+            return CMT_FAULT;
+        }
+        r->psrc = n;
+        r->psrc_cap = cap;
+    }
+    r->psrc[r->psrc_n].h = h;
+    r->psrc[r->psrc_n].src = src;
+    r->psrc_n++;
+    return CMT_OK;
+}
+
+/* every peer recorded as a supplier of retained height `h` is `fed` */
+static void psrc_mark_fed(nss_r1_t *r, int64_t h)
+{
+    size_t i;
+    bool   any = false;
+
+    for (i = 0; i < r->psrc_n; i++) {
+        if (r->psrc[i].h == h && r->psrc[i].src < r->host.peer_count) {
+            r->fed[r->psrc[i].src] = true;
+            any = true;
+        }
+    }
+    if (!any) {
+        r->fed_unknown = true;      /* no supplier known: no witness either */
     }
 }
 
@@ -606,7 +653,8 @@ int nss_r1_anchor(nss_r1_t *r, nss_r1_result_t *res)
             continue;
         }
         if (set_trusted(r, r->cand[0]) != CMT_OK ||
-            r->host.pair_put(r->host.ctx, &r->trusted->lb) != CMT_OK) {
+            r->host.pair_put(r->host.ctx, &r->trusted->lb) != CMT_OK ||
+            psrc_add(r, initial, r->last_src) != CMT_OK) {
             return CMT_FAULT;
         }
         r->has_ok_peer = true;
@@ -709,6 +757,8 @@ static int walk_with_peer(nss_r1_t *r, size_t peer, int64_t target)
         }
         if (r->host.pair_put(r->host.ctx, &a->lb) != CMT_OK ||
             r->host.pair_put(r->host.ctx, &b->lb) != CMT_OK ||
+            psrc_add(r, a_h, r->last_src) != CMT_OK ||
+            psrc_add(r, b_h, r->last_src) != CMT_OK ||
             set_trusted(r, b) != CMT_OK) {
             return WS_FAULT;
         }
@@ -932,7 +982,11 @@ int nss_r1_verify_at(nss_r1_t *r, int64_t height, cmt_light_block_buf_t *out,
         return fail(res, r, NSS_R1_WHY_NO_DATA, height);
     }
     if (height_of(r->floor) == height) {
-        int rr = reg_check(r, r->floor, res);
+        int rr;
+
+        /* a retained block: its supplier supplied a block of the set */
+        psrc_mark_fed(r, height);
+        rr = reg_check(r, r->floor, res);
 
         if (rr < 0 || lb_copy(r, out, &r->floor->lb) != CMT_OK) {
             return CMT_FAULT;
@@ -1016,7 +1070,7 @@ size_t nss_r1_witness_count(const nss_r1_t *r)
 {
     size_t p, n = 0;
 
-    if (r == NULL) {
+    if (r == NULL || r->fed_unknown) {
         return 0u;
     }
     for (p = 0; p < r->host.peer_count; p++) {
@@ -1037,7 +1091,7 @@ int nss_r1_witness_block(nss_r1_t *r, size_t i, int64_t height,
     if (r == NULL || out == NULL) {
         return CMT_FAULT;
     }
-    if (!indep_peer(r, i, &peer) || !req_reserve(r)) {
+    if (r->fed_unknown || !indep_peer(r, i, &peer) || !req_reserve(r)) {
         return CMT_REJECT;
     }
     rc = r->host.fetch(r->host.ctx, peer, height, height, 1u, r->cand,
