@@ -832,7 +832,7 @@ static void t_held_bytes(fx_t *f) {
 typedef struct {
     nss_bf_client_t *c;
     nodus_ss_bf_svc_t *svc;
-    volatile int stop;
+    int stop;                    /* atomic: set by the test, read by the loop thread */
     int delivered_busy;
 } loop_t;
 
@@ -869,7 +869,7 @@ static void lp_deliver(void *user, const char *peer, const uint8_t *msg, size_t 
 static void *lp_thread(void *a) {
     loop_t *l = a;
     nss_bf_io_t io = { l, lp_send, lp_has, lp_peers };
-    while (!l->stop) {                       /* the "loop": pump and poll */
+    while (!__atomic_load_n(&l->stop, __ATOMIC_ACQUIRE)) {   /* the "loop": pump and poll */
         nss_bf_client_pump(l->c, &io);
         nodus_ss_bf_svc_poll(l->svc, lp_deliver, l);
         sched_yield();
@@ -942,7 +942,7 @@ static void t_loop(fx_t *f) {
     CHECK(rc == CMT_OK && res.code == NODUS_SS_BF_OK,
           "the backfill walk over 0x62 finished (rc %d code %d next %lld)", rc,
           res.code, (long long)res.next_height);
-    lp.stop = 1;
+    __atomic_store_n(&lp.stop, 1, __ATOMIC_RELEASE);
     pthread_join(th, NULL);
     nodus_ss_bf_counters_t cn = nodus_ss_bf_svc_counters(svc);
     CHECK(cn.loop_runs == 0 && cn.built >= (uint64_t)(TIP0 - 1 - BASE + 1),
