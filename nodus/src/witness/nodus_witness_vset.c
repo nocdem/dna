@@ -921,10 +921,13 @@ int nodus_witness_vset_commit_genesis_at(nodus_witness_t *w,
      * vset_target_for_epoch reads (:438-440), so the conclusion stands —
      * but it now rests on the param, not on the table being empty.
      *
-     * HF-6 slice 5d: both at NODUS_RT_GEN_1 — a chain born on this
-     * binary starts at generation 1 (design rev 6 §8), so the genesis
-     * snapshots are ruleset 1 (and the bootstrap path they take emits no
-     * ids a ruleset-2 entry would need). */
+     * Both snapshots are built at `key_gen`, the chain's birth
+     * generation: nodus_witness_vset_commit_genesis passes
+     * NODUS_RT_GEN_1 (ruleset 1, HF-6 slice 5d, design rev 6 §8); a
+     * version-7 document born at a later generation passes its birth
+     * generation (gen_seed_vset_v7 in nodus_witness_v2_gen.c), and from
+     * NODUS_RT_GEN_STORAGE the snapshots carry selection ruleset 2
+     * (vset_build_snapshot). */
     if (vset_build_and_store(w, 0ULL, block_height, key_gen) != 0)
         return -1;
     if (vset_build_and_store(w, (uint64_t)DNAC_EPOCH_LENGTH,

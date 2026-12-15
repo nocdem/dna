@@ -510,8 +510,7 @@ static uint64_t gen_reward_pool(const nodus_v2_gen_config_t *cfg) {
  * (HF-10 — the version-5 document whose genesis-output entries carry
  * unlock_block) and 7 (mainnet genesis — see the version-7 block below).
  * A version-7 document is derived by nodus_witness_v2_gen_seed_from_doc
- * (its version-7 branch: chain id first, birth generation, trie helper),
- * in EVM-enabled builds only. */
+ * (its version-7 branch), in EVM-enabled builds only. */
 static int gen_version_ok(uint32_t v) {
     return v == NODUS_V2_GEN_CONFIG_VERSION_V5 ||
            v == NODUS_V2_GEN_CONFIG_VERSION_V6 ||

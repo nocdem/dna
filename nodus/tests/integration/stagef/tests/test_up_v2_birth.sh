@@ -276,7 +276,7 @@ for k in birth_generation unlock_block; do
     grep -q "^$k" "$CONF_UNSET" && die "unset: the document carries '$k'"
 done
 # `owner` is a version-7 key only inside [validator]; the version-5 document
-# already carries `owner` in the multisig [output] (stagef_up_v2.sh, the
+# already carries `owner` in the multisig [genesis_output] (stagef_up_v2.sh, the
 # MSIG_ADDR output), so only a validator-block owner is a new key here
 [ "$(awk '/^\[validator\]/{v=1; next} /^\[/{v=0} v && $1=="owner"{n++} END{print n+0}' "$CONF_UNSET")" = 0 ] \
     || die "unset: a [validator] block carries 'owner'"
