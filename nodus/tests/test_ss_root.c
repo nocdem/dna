@@ -139,8 +139,9 @@ static int t_r1_basic(void)
     T(src.light_block(x, 29, out, &back, &rc_code) == CMT_REJECT &&
       rc_code == NSS_ROOT_R1_NOT_PREPARED, "S+3 is not answered");
     T(nss_root_r1_prepare(x, 26, &res) == CMT_OK, "prepare is idempotent");
-    /* K25-3 under R1: the three sets' ProposerPriority is cross-checked by
-     * the provider with the peers that supplied nothing of the walk */
+    /* DV-11 under R1: the three sets' ProposerPriority is cross-checked by
+     * the provider (K25-3 full-vector comparison) with the peers that
+     * supplied no block nss_r1_verify_at answered */
     T(src.priority_cross_check, "the R1 source asks for the DV-11 check");
     T(src.witness_count(x) == 1u, "the witness is the one peer the walk did "
       "not use");

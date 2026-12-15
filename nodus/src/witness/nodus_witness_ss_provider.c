@@ -438,8 +438,8 @@ int nodus_ss_provider_state(nodus_ss_provider_t *p, int64_t height,
     /* DV-11 — a backward walk runs no detector, and no hash commits to
      * ProposerPriority: ask the witnesses. The R1 detector compares header
      * hashes only, so under R1 the same check runs on the forward blocks
-     * (K25-3: full-vector comparison, with a witness that did not supply
-     * the set; none answering is WITNESS_SHORT). */
+     * (K25-3: full-vector comparison; the witness did not supply the set,
+     * final-review blue team finding 2; none answering is WITNESS_SHORT). */
     cross = backwards || p->root.priority_cross_check;
     if (cross) {
         for (i = 0; i < 3; i++) {

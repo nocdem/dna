@@ -238,9 +238,10 @@ static int r1_light_block(void *ctx, int64_t height, cmt_light_block_buf_t *out,
     return rc;
 }
 
-/* The witnesses of DV-11 under R1: the peers that supplied nothing of the
- * walk (K25-3: the supplier of a set cannot corroborate its own
- * ProposerPriority vector). */
+/* The witnesses of DV-11 under R1: the peers nss_r1_witness_count counts,
+ * defined in nodus_witness_ss_r1.h (the supplier of a set cannot
+ * corroborate its own ProposerPriority vector — final-review blue team,
+ * finding 2). */
 static size_t r1_witness_count(void *ctx)
 {
     const nss_root_r1_t *x = ctx;

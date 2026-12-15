@@ -97,7 +97,7 @@ struct nss_r1 {
     /* who supplied each block this object retained with pair_put (the
      * anchor and both blocks of every change pair). nss_r1_verify_at may
      * answer S, S+1 or S+2 from such a retained block without a fetch; its
-     * supplier is then marked `fed` from here (K25-3). A retained height
+     * supplier is then marked `fed` from here (DV-11). A retained height
      * with no recorded supplier (a store this object did not fill) leaves
      * no independent witness at all (`fed_unknown`) */
     struct nss_r1_psrc { int64_t h; size_t src; } *psrc;
@@ -1047,9 +1047,10 @@ int nss_r1_verify_at(nss_r1_t *r, int64_t height, cmt_light_block_buf_t *out,
     }
 }
 
-/* ══ independent witnesses of the walk's blocks (K25-3) ═══════════════ */
+/* ══ independent witnesses of S..S+2 (DV-11) ═════════════════════════ */
 
-/* the peers that did not supply the walk and were not rejected: the i-th */
+/* the peers not marked `fed` (nss_r1_verify_at suppliers) and not rejected:
+ * the i-th */
 static bool indep_peer(const nss_r1_t *r, size_t i, size_t *peer)
 {
     size_t p, k = 0;

@@ -277,10 +277,14 @@ int nss_r1_verify_at(nss_r1_t *r, int64_t height, cmt_light_block_buf_t *out,
                      nss_r1_result_t *res);
 
 /**
- * K25-3 / DV-11 under R1: the witnesses of the blocks S..S+2 are the peers
- * that did not answer any position this object's walk used and were not
- * rejected for their data (the supplier of a set cannot corroborate it; no
- * hash binds ProposerPriority). `count` is the number of them now;
+ * DV-11 under R1: the witnesses of the blocks S..S+2 are the peers that
+ * answered no nss_r1_verify_at fetch of this object (S, S+1, S+2 and the
+ * detector's compared heights) and supplied no retained block that
+ * nss_r1_verify_at answered for S..S+2, and were not rejected for their data.
+ * The supplier of a set cannot corroborate it (final-review blue team,
+ * finding 2); no hash binds ProposerPriority. A retained height with no
+ * recorded supplier leaves no witness. The comparison itself is K25-3's
+ * full-vector one, done by the provider. `count` is the number of them now;
  * `witness_block` asks the i-th (0 <= i < count) for the light block at
  * `height` into caller-owned `out`, one request of the object's budget.
  * @return CMT_OK; CMT_REJECT on silence, NOT_FOUND, an unusable answer, an

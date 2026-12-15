@@ -757,8 +757,8 @@ channel, starts no state sync thread, writes no snapshot file, and runs the join
 above unchanged. It does keep three node-local tables that no root, vote or
 block validity reads: when its database opens it creates `v2_attendance_prereset`
 (each epoch boundary copies the attendance counts into it, inside the boundary
-transaction) and `v2_evidence_body_cache` (`nodus_witness.c`, function
-`nodus_witness_db_ss_node_tables_ensure`), and on every witness tick, whatever
+transaction) and `v2_evidence_body_cache` (function `nodus_witness_db_ss_node_tables_ensure`, defined in
+`nodus_witness_v2_schema.c` and called from `nodus_witness.c` at database open), and on every witness tick, whatever
 the two settings say (plan 4.3 item 3), the retention tick keeps the
 validator-set change-height light blocks it still holds in the table `cmt_ss_r1`
 (`nodus_witness_ss_r1store.c`). This section was written from the source as

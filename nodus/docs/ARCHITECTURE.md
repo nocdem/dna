@@ -13195,7 +13195,8 @@ implementations:
   R1 source sets `priority_cross_check`: the provider runs the DV-11 full-vector comparison (K25-3,
   `cmt_light_priorities_equal`, the comparator of the light client's detector) on S, S+1 and S+2
   although they were reached forwards. The witnesses of that check are the peers that answered NO
-  block of S, S+1 or S+2 (`nss_r1_witness_count` / `nss_r1_witness_block`; the walk's own pair
+  `nss_r1_verify_at` fetch - S, S+1, S+2 and the detector's compared heights - (`nss_r1_witness_count` /
+  `nss_r1_witness_block`; this rule is the final-review blue team's finding 2 defence; the walk's own pair
   fetches, which the prefetch spreads over every peer, do not make a peer a supplier, EXCEPT that a
   block of S..S+2 answered from a retained change pair or the anchor - no fetch - marks the peer that
   supplied that retained block, recorded when it was retained; a retained height with no recorded
