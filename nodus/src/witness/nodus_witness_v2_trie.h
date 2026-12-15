@@ -351,9 +351,10 @@ int nodus_witness_v2_trie_g8_edge(nodus_witness_t *w);
  *    4. zero dirty rows in both dirty tables. The dirty tables are NOT
  *       cleared (the edges' rule): a dirty row here means a write reached a
  *       leg table after its gate was set, which is a fault of the caller.
- *  The state-sync restore (worktree main-ss-int, nodus_witness_ss_restore.c
- *  :603-606) runs the same sequence inline; the two are compared by the
- *  tests (plan T-5c) before either adopts the other.
+ *  The state-sync restore runs the same build and gate steps in
+ *  nodus_ss_restore_build_tries (nodus_witness_ss_restore.c), without this
+ *  function's shape, gate-0 and dirty-0 checks; test_genesis_t5c compares the
+ *  two on the same rows (plan T-5c).
  *  @return 0 / -1 (reason in the log); the caller rolls the transaction back
  *  on -1 — nothing here does. */
 int nodus_witness_v2_trie_build_for_generation(nodus_witness_t *w,
