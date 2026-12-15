@@ -239,6 +239,17 @@ static int t_engine(void)
     nss_pf_free(p);
     p = NULL;
 
+    /* the production window (nss_jrun_params defaults: NSS_PF_WINDOW_MAX,
+     * NSS_PF_PER_PEER_DEF) must start: the manual-root walk of RUN E uses it */
+    mock_reset(&m);
+    m.base_h = 1000;
+    p = eng_new(&m, NSS_PF_WINDOW_MAX, 434);
+    T(p != NULL, "engine up at the production window");
+    for (i = 0; i < 24; i++)
+        T(take_one(p, m.base_h + i, &src) == 1, "production window: hit");
+    nss_pf_free(p);
+    p = NULL;
+
     /* a peer with no usable answer is not asked again */
     mock_reset(&m);
     m.base_h = 1000;

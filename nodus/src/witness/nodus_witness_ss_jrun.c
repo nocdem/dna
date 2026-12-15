@@ -331,11 +331,22 @@ static void back_prefetch_start(nss_jrun_t *r, uint64_t S)
     if (r->pf && r->pf_S == S) return;
     if (r->pf) back_prefetch_stop(r);
     if (r->prm.prefetch_window == 0u || !r->lc ||
-        !r->lstore.first_light_block_height || r->fetch->n_peers < 2u)
+        !r->lstore.first_light_block_height || r->fetch->n_peers < 2u) {
+        QGP_LOG_INFO(LOG_TAG, "snapshot %llu: no backwards prefetch (window "
+                     "%u, light client %s, store query %s, %zu peers)",
+                     (unsigned long long)S, r->prm.prefetch_window,
+                     r->lc ? "built" : "none",
+                     r->lstore.first_light_block_height ? "bound" : "unbound",
+                     r->fetch->n_peers);
         return;
+    }
     if (r->lstore.first_light_block_height(r->lstore.ctx, &first) != CMT_OK ||
-        first <= 1)
+        first <= 1) {
+        QGP_LOG_INFO(LOG_TAG, "snapshot %llu: no backwards prefetch (the "
+                     "light store's lowest height is %lld)",
+                     (unsigned long long)S, (long long)first);
         return;
+    }
     /* the heights S, S + 1, S + 2 are the targets: the light client also
      * asks its WITNESSES for them (the cross-check of the target must come
      * from the witness itself), so they are never served from the prefetch;
@@ -343,7 +354,12 @@ static void back_prefetch_start(nss_jrun_t *r, uint64_t S)
     r->pf_top = first - 1;
     r->pf_low = (int64_t)S + 3;
     count = r->pf_top - r->pf_low + 1;
-    if (count < 2) return;
+    if (count < 2) {
+        QGP_LOG_INFO(LOG_TAG, "snapshot %llu: no backwards prefetch (%lld "
+                     "heights between S + 3 and the root)",
+                     (unsigned long long)S, (long long)count);
+        return;
+    }
     if ((uint64_t)count > r->back_cap) {
         r->pf_low = r->pf_top - (int64_t)r->back_cap + 1;
         count = (int64_t)r->back_cap;
@@ -363,6 +379,10 @@ static void back_prefetch_start(nss_jrun_t *r, uint64_t S)
     pc.out_cap = 1u;
     r->pf = nss_pf_new(&pc);
     if (!r->pf) {
+        QGP_LOG_WARN(LOG_TAG, "snapshot %llu: the backwards prefetch could "
+                     "not start (%lld heights, %zu peers)",
+                     (unsigned long long)S, (long long)count,
+                     r->fetch->n_peers);
         cmt_light_block_buf_free(r->pf_tmp);
         r->pf_tmp = NULL;
         return;
