@@ -410,8 +410,14 @@ static const live_t *live_find(const char *name) {
 
 static const char *const DOMREG_ALLOWED_CALLS[] = {
     /* the read-side and genesis / generation functions the engine calls
-     * today (grep over nodus/src at this base) */
-    "get", "root", "init_genesis", "generation_switch", "register_active",
+     * today (grep over nodus/src at this base). init_genesis_gen is the
+     * genesis seed for a chain born at any generation (mainnet genesis
+     * tool, plan docs/plans/approved/2026-12-11-mainnet-genesis.md D4); it
+     * calls init_genesis itself for generation 1 inside nodus_witness_
+     * domreg.c and touches no readiness / schedule / boundary row
+     * (nodus_witness_domreg.c nodus_witness_domreg_init_genesis_gen), so
+     * init_genesis no longer has a caller outside that file. */
+    "get", "root", "init_genesis_gen", "generation_switch", "register_active",
 };
 #define N_DOMREG_ALLOWED \
     (sizeof(DOMREG_ALLOWED_CALLS) / sizeof(DOMREG_ALLOWED_CALLS[0]))
