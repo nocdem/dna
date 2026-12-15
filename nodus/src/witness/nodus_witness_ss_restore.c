@@ -598,6 +598,17 @@ int nodus_ss_restore_storage_check(nodus_witness_t *R, char *detail,
     return NSR_OK;
 }
 
+/* ── the keyed-trie step (step 5) ────────────────────────────────────── */
+
+int nodus_ss_restore_build_tries(nodus_witness_t *R, uint32_t gen) {
+    if (nodus_witness_v2_trie_build_all(R) != 0 ||
+        nodus_witness_v2_trie_set_capture(R, 1) != 0 ||
+        nodus_witness_v2_trie_g7_edge(R) != 0 ||
+        (gen >= NODUS_RT_GEN_GOV && nodus_witness_v2_trie_g8_edge(R) != 0))
+        return -1;
+    return 0;
+}
+
 /* ── the whole sequence ──────────────────────────────────────────────── */
 
 int nodus_ss_restore_finish(nodus_ss_restore_ctx_t *c,
@@ -657,10 +668,7 @@ int nodus_ss_restore_finish(nodus_ss_restore_ctx_t *c,
     NSS_FAULT_POINT("restore.rebuild");              /* hit 3: after storage */
 
     rep->step = 5;
-    if (nodus_witness_v2_trie_build_all(R) != 0 ||
-        nodus_witness_v2_trie_set_capture(R, 1) != 0 ||
-        nodus_witness_v2_trie_g7_edge(R) != 0 ||
-        (gen >= NODUS_RT_GEN_GOV && nodus_witness_v2_trie_g8_edge(R) != 0)) {
+    if (nodus_ss_restore_build_tries(R, gen) != 0) {
         set_detail(rep, "a keyed-trie build or capture-gate step refused");
         r = NSR_TRIE; goto fail;
     }

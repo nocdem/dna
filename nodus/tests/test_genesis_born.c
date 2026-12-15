@@ -72,10 +72,10 @@
  * NOT here (stated, not hidden):
  *   - T-5b (late-born vs generation-1 + the edges, unit level): its own
  *     test, test_genesis_t5b.c; the harness edges are test_cmt_hf9/10/11.sh.
- *   - T-5c (the trie helper vs the state-sync restore sequence): the
- *     restore code is on another branch. nodus_witness_v2_trie_build_for_
- *     generation is written to be compared with it
- *     (nodus_witness_ss_restore.c:603-606).
+ *   - T-5c (the trie helper vs the state-sync restore sequence): its own
+ *     test, test_genesis_t5c.c (nodus_witness_v2_trie_build_for_generation
+ *     against nodus_ss_restore_build_tries, the function nodus_ss_restore_
+ *     finish calls).
  *   - A REALLY signed GOV_PROPOSE / CHAIN_CONFIG envelope through the
  *     engine: the fixture's committee keys are synthetic byte patterns
  *     (v2_genesis_fixture.h v2x_cfg_make), nobody holds their secret keys,
@@ -317,46 +317,11 @@ static int compare_databases(sqlite3 *a, sqlite3 *b, const char *what) {
 
 /* ── the version-7 fixture ───────────────────────────────────────────── */
 
-static void owner_for(uint8_t out[64], int k) {
-    for (int b = 0; b < 64; b++) out[b] = (uint8_t)(0x40 + 7 * k + (b & 0x1F));
-}
-
-/* A complete version-7 document from the fixture's version-3 composition:
- * owners (validator 0 owns itself — owner == SHA3-512(its key) — the
- * others a Foundation-like address, so both delegation pubkey shapes are
- * exercised), the generation-7 evidence parameters, the build-filled
- * closure, the Comet rows. `prefill` may name governed rows first. */
+/* A complete version-7 document born at BORN (generation 8): the shared
+ * fixture builder, v2_genesis_fixture.h v2x_born_cfg_make. */
 static int born_box(v2x_cfgbox_t *b, uint8_t salt,
                     const nodus_v2_gen_param_row_t *prefill, size_t n_pre) {
-    if (v2x_cfg_make(b, salt) != 0) return -1;
-    nodus_v2_gen_config_t *c = b->cfg;
-    c->config_version   = NODUS_V2_GEN_CONFIG_VERSION_V7;
-    c->birth_generation = BORN;
-    for (uint16_t k = 0; k < c->n_validators; k++) {
-        if (k == 0) {
-            if (qgp_sha3_512(c->validators[0].pubkey, DNAC_PUBKEY_SIZE,
-                             c->validators[0].owner) != 0) {
-                v2x_cfg_free(b);
-                return -1;
-            }
-        } else {
-            owner_for(c->validators[k].owner, (int)k);
-        }
-    }
-    c->consensus_params.evidence.max_age_num_blocks =
-        (int64_t)DNAC_HF10_MAX_AGE_BLOCKS;
-    c->consensus_params.evidence.max_age_duration_ns =
-        (int64_t)DNAC_HF10_MAX_AGE_DURATION_NS;
-    c->param_row_count = 0;
-    for (size_t i = 0; i < n_pre; i++) c->param_rows[i] = prefill[i];
-    c->param_row_count = (uint16_t)n_pre;
-    if (nodus_witness_v2_gen_v7_fill_closure(c) != 0 ||
-        nodus_witness_v2_gen_v3_fill_comet_rows(c) != 0 ||
-        nodus_witness_v2_gen_v3_validate(c) != 0) {
-        v2x_cfg_free(b);
-        return -1;
-    }
-    return 0;
+    return v2x_born_cfg_make(b, salt, BORN, prefill, n_pre);
 }
 
 static uint64_t doc_param(const nodus_v2_gen_config_t *c, uint8_t id) {

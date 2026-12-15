@@ -136,6 +136,19 @@ typedef struct {
 int nodus_ss_restore_storage_check(nodus_witness_t *R, char *detail,
                                    size_t detail_cap);
 
+/** Step e (step 5 of nodus_ss_restore_finish): the keyed tries and the
+ *  capture gates of the restored rows, inside the caller's transaction:
+ *  nodus_witness_v2_trie_build_all (L1-L8), nodus_witness_v2_trie_set_
+ *  capture(1), nodus_witness_v2_trie_g7_edge (L9-L13), and from generation
+ *  NODUS_RT_GEN_GOV nodus_witness_v2_trie_g8_edge (L14-L15). `gen` is the
+ *  restored chain's key generation, which the caller has already checked is
+ *  >= NODUS_RT_GEN_SLASH (this function does not: the g7 edge is
+ *  unconditional). The sequence nodus_ss_restore_finish runs, exported so
+ *  that the genesis test (plan T-5c) calls the same code and not a copy.
+ *  @return 0, or -1 when any build / edge / gate step refused (the reason is
+ *  in the trie module's log); the caller rolls the transaction back. */
+int nodus_ss_restore_build_tries(nodus_witness_t *R, uint32_t gen);
+
 /** Steps a..h above. `trusted_app_hash` = AppHash of the light-verified
  *  header S+1 (= the GLOBAL root after block S). @return NSR_OK or the
  *  reason; R is rolled back on failure. */

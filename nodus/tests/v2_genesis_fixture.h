@@ -394,6 +394,56 @@ static int v2x_cfg_make(v2x_cfgbox_t *b, uint8_t salt) {
     return 0;
 }
 
+/* The owner of validator k >= 1 of a version-7 fixture: a Foundation-like
+ * address (not SHA3-512 of the validator's own key). */
+static inline void v2x_born_owner_for(uint8_t out[64], int k) {
+    for (int b = 0; b < 64; b++) out[b] = (uint8_t)(0x40 + 7 * k + (b & 0x1F));
+}
+
+/** A complete VERSION-7 document (a chain BORN at generation `birth`) from
+ *  the version-3 composition of v2x_cfg_make: owners (validator 0 owns
+ *  itself — owner == SHA3-512(its key) — the others a Foundation-like
+ *  address, so both delegation pubkey shapes are exercised), the
+ *  generation-7 evidence parameters, the build-filled closure, the Comet
+ *  rows. `prefill` may name governed rows first. Moved here unchanged from
+ *  test_genesis_born.c (born_box) so test_genesis_t5c.c uses the SAME
+ *  fixture; `birth` is the one new parameter (test_genesis_born passes
+ *  NODUS_RT_GEN_GOV, its former constant). 0 / -1. */
+static inline int v2x_born_cfg_make(v2x_cfgbox_t *b, uint8_t salt,
+                                    uint32_t birth,
+                                    const nodus_v2_gen_param_row_t *prefill,
+                                    size_t n_pre) {
+    if (v2x_cfg_make(b, salt) != 0) return -1;
+    nodus_v2_gen_config_t *c = b->cfg;
+    c->config_version   = NODUS_V2_GEN_CONFIG_VERSION_V7;
+    c->birth_generation = birth;
+    for (uint16_t k = 0; k < c->n_validators; k++) {
+        if (k == 0) {
+            if (qgp_sha3_512(c->validators[0].pubkey, DNAC_PUBKEY_SIZE,
+                             c->validators[0].owner) != 0) {
+                v2x_cfg_free(b);
+                return -1;
+            }
+        } else {
+            v2x_born_owner_for(c->validators[k].owner, (int)k);
+        }
+    }
+    c->consensus_params.evidence.max_age_num_blocks =
+        (int64_t)DNAC_HF10_MAX_AGE_BLOCKS;
+    c->consensus_params.evidence.max_age_duration_ns =
+        (int64_t)DNAC_HF10_MAX_AGE_DURATION_NS;
+    c->param_row_count = 0;
+    for (size_t i = 0; i < n_pre; i++) c->param_rows[i] = prefill[i];
+    c->param_row_count = (uint16_t)n_pre;
+    if (nodus_witness_v2_gen_v7_fill_closure(c) != 0 ||
+        nodus_witness_v2_gen_v3_fill_comet_rows(c) != 0 ||
+        nodus_witness_v2_gen_v3_validate(c) != 0) {
+        v2x_cfg_free(b);
+        return -1;
+    }
+    return 0;
+}
+
 typedef struct {
     nodus_witness_t *w;               /* multi-MB — heap, never stack   */
     v2x_cfgbox_t     box;             /* the config the chain came from */

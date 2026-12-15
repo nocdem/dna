@@ -3460,6 +3460,13 @@ if(NODUS_EVM_ENABLED)
     # No link option is needed (no chain-id wrap). Exit 77 as above.
     register_witness_test(test_genesis_t5b)
     set_tests_properties(test_genesis_t5b PROPERTIES SKIP_RETURN_CODE 77)
+    # Plan row T-5c: the genesis trie helper (nodus_witness_v2_trie_build_
+    # for_generation) against the state-sync restore's trie step
+    # (nodus_ss_restore_build_tries) on the same genesis rows: equal leg
+    # sets, roots and capture gates, zero dirty keys. Overlap generations 7
+    # and 8. No link option. Exit 77 as above.
+    register_witness_test(test_genesis_t5c)
+    set_tests_properties(test_genesis_t5c PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # O16A — the genesis config TEXT form and the three wiring corrections
