@@ -12948,3 +12948,413 @@ is not enabled is refused, naming `sudo nodus-cli package add <name>`. Operator 
   --dry-run` against a fake package and a fake systemctl — a first install plans all three,
   a split host keeps its enabled set, the combined refusal, core alone. Exit 77 = SKIPPED (the
   host has `/etc/nodus.conf` or a nodus drop-in), never a pass; it does not prove the lock.
+
+---
+
+## 20. State sync (plan `docs/plans/approved/2026-12-10-statesync.md`, branch `main-ss-int`)
+
+A node with an empty disk can restore the ledger at an epoch-boundary height S from a snapshot and
+block-sync from S+1 instead of replaying from block 1. This section describes what exists in the
+tree; the parts not wired yet are listed at the end. No consensus byte, root or block-validity rule
+changes: a node that never restores behaves as before (the only per-block addition is the
+node-local attendance capture below).
+
+**Catalog** (`nodus_witness_ss_catalog.{c,h}`): every table of the ledger database with its class
+(A rooted and shipped, A* shipped and bound by a digest, C rebuilt, D excluded) and, for each
+streamed column, one storage class, nullability and a length bound that is the column's WRITER's
+(EXACT or MAX, each at least the SS-0 observed maximum; no column is left PENDING). Tests:
+`test_ss_catalog` (T-CAT), `test_ss_residual` (T-RES).
+
+**Attendance capture** (`nodus_witness_v2_epoch.c`): between the attendance digest and the reset
+the boundary copies the `v2_attendance` rows into the node-local `v2_attendance_prereset`
+(K24 item 3). Both node-local state-sync tables (`v2_attendance_prereset`,
+`v2_evidence_body_cache`) are created at database open (`witness_post_open_gate` calls
+`nodus_witness_db_ss_node_tables_ensure`), so no boundary or restore transaction runs DDL; they are not a
+schema rung (a rung would have to be accepted by every `ver != S22` comparer in the apply path).
+
+**Stream** (`nodus_witness_ss_stream.{c,h}`): tag `NODUS.SNAP.v1`; per table a 24-byte header
+(tag, table index, column count) and rows of `type, u32 length, bytes` (INTEGER 8 bytes big
+endian); streamed columns only, rows in primary-key order; then the AD-7 evidence section
+(duplicate-vote bodies, hash order) and the AD-9 block-id section (one record per published
+segment). Chunks of 8 MiB hashed with SHA3-512; metadata = chunk count + chunk hashes; snapshot
+hash = SHA3-512(metadata). The streaming decoder allocates its working memory before any wire
+byte, refuses a length from its 4 bytes, and returns a reason code for every refusal
+(`nss_dec_err_t`). A column that were ever added to the catalog without a bound (PENDING) is
+refused unless the host sets `pending_len_cap`; production keeps 0. Test: `test_ss_stream` (T-Z1
+byte identity, T-ATT, T-NEG decoder).
+
+**Restore** (`nodus_witness_ss_restore.{c,h}`, `nodus_ss_restore_finish`): on the decoded schema-only
+database, in one transaction: derived columns, attendance digest check + reset, evidence bodies,
+consensus-key re-derivation, distribution state, running totals, the storage-assignment family
+(`nodus_witness_ss_storage_rebuild`), the three keyed tries and their capture gates, every head's
+root recomputed from the tables, and the composed GLOBAL root compared with the light-verified
+AppHash of header S+1. The EVM flat rows are rebuilt into tries and code references and the pool note
+tree and nullifier log are replayed, each with its stored root recomputed
+(`nodus_witness_ss_evm.c`, `nodus_witness_ss_pools.c`). Test: `test_ss_roundtrip` (T-RT).
+
+**Durable unit and adoption** (`nodus_witness_ss_unit.{c,h}`): in one transaction the genesis
+document and bundle (copied from the verified live database), the bootstrapped state at S, the
+seen commit, the offline height S, the snapshot-origin record (`ssOrigin` in `cmt_state`) and the
+`v2_blocks` tip row; backfilled header / commit / full validator-set rows below the block-store
+base (`nodus_cmt_ss_backfill_put`, pruned with the evidence window by `nodus_cmt_ss_backfill_prune`,
+called from `nodus_cmt_bs_prune_blocks`); adoption is one `rename`. Preflight check 5 reads the
+origin record instead of block 1 on such a database. Test: `test_ss_unit`.
+
+**Hand-off**: the block-sync reactor accepts the offline state-sync height
+(`cmt_bsync_reactor_init_ex`), starting at S+1 and marked state-synced; the node start keeps the
+offline height while the block store is empty (DV-10) and resets it as before once a block is
+saved. Test: `test_cmt_ss_handoff`.
+
+### 20.1 Settings and what is off by default
+
+Every part below is behind node settings (nodus.json) that default OFF. With `state_sync_serve` and
+`state_sync_join` both off a node registers no state-sync channel (its NodeInfo is byte-identical to
+a node without this code), starts no state-sync thread, writes no snapshot file, and runs the same
+join path as before. It still keeps three node-local tables that no root, vote or block validity
+reads: `v2_attendance_prereset` and `v2_evidence_body_cache` are created when the database opens
+(`nodus_witness_db_ss_node_tables_ensure`; the boundary transaction copies the attendance counts
+into the first), and the retention tick (every node, section 20.4) fills `cmt_ss_r1`.
+
+| nodus.json key | Meaning |
+|---|---|
+| `snapshot_interval_epochs`, `snapshot_keep` | produce a snapshot at every boundary S with `(S/E) % I == 0`, keep that many (0 = off) |
+| `state_sync_serve` | register 0x60 / 0x61 / 0x62; serve snapshots, AD-5 light blocks, retain change pairs |
+| `state_sync_join` | a pinned joiner tries a state sync before block sync from genesis |
+| `state_sync_trust_height` + `state_sync_trust_hash` | the operator's own root (K25-1), 128 hex characters of SHA3-512; both or neither |
+| `state_sync_backwards_cap` | the longest backwards walk of a manual root above S (default 25 x E) |
+
+### 20.2 Producer and serving
+
+`nodus_witness_ss_worker.c`: the block-saved hook pins one read transaction on the loop after block S
+committed and hands the connection to a worker thread, which writes the snapshot files
+(`nodus_witness_ss_producer.c`, directory `<db dir>/snapshots`). `nodus_witness_ss_app.c` is the
+ABCI adapter over the reactor's rows: serving (`list` / `load chunk`) and restoring (`offer` /
+`apply chunk` / `info`), with the failed-work bound of DV-16 (`max_restore_attempts`,
+`max_download_bytes`). The producer refuses a snapshot of more than `CMT_SS_DEFAULT_MAX_SNAPSHOT_CHUNKS`
+(4096) chunks: it logs a warning with the count, removes the partial directory and produces
+nothing for that S (a joiner's syncer would refuse such a snapshot anyway). The reactor itself (`shared/dnac/cmt_ss_*.c`) is the port of cometbft
+`statesync/`, driven from the witness loop on channels 0x60 / 0x61, bound by
+`nodus_ss_wire_bind`. Tests: `test_ss_app`, `test_ss_worker`, `test_cmt_ss_*`.
+
+**Serving 0x60 / 0x61 is off the loop.** The reference answers a peer's SnapshotsRequest and
+ChunkRequest on that peer's own receive routine (`statesync/reactor.go:125-198`,
+`p2p/conn/connection.go:238,590,678`), so a flooding peer stalls only itself. The witness runs the
+4004 receive and consensus on one loop, and a chunk request is a fixed 8 MiB file read plus an 8 MiB
+marshal for a request of a few tens of bytes. On a node with `state_sync_serve` the reactor therefore
+hands each validated request to a serve row (`cmt_ss_reactor_set_serve`, installed by
+`nodus_witness_p2p_ss_bind`); the row only ADMITS it (`nodus_ss_serve_svc_submit`, in
+`nodus_witness_read_svc.c`, started by the loop tick once the snapshot directory is known). The file
+reads and the marshalling run on `NODUS_SS_SERVE_DEFAULT_WORKERS` (2) worker threads, over the same
+core as the inline rows (`nodus_ss_app_serve_request`, `cmt_ss_build_*`), so an answer is
+byte-identical to the inline one; the loop sends finished answers, at most
+`NODUS_SS_SERVE_DEFAULT_DELIVER_PER_TICK` (2) jobs per tick. Admission is decided from counters
+alone, before any file access: at most 4 jobs per requester (`NODUS_SS_SERVE_DEFAULT_PEER_INFLIGHT`,
+checked at compile time to be at least the joiner's `CMT_SS_DEFAULT_CHUNK_FETCHERS` = 4, which ask
+one peer for up to four chunks at once; the reference queues them on that peer's receive routine,
+so a lower bound would drop a normal joiner's requests), a table of 8
+jobs node-wide, 64 requester slots, and 80 MiB of RESERVED response bytes (a chunk job reserves the
+file read and the marshalled copy that coexist, 16 781 312 bytes: four at a time; a list job 3 MiB).
+Service among requesters is round robin. A refused request is DROPPED, as the reactor drops an
+unsendable response; the joiner's own chunk timeout re-asks elsewhere. A peer that disconnects has
+its queued jobs removed and its running job discarded; shutdown joins the workers and drops the rest.
+Every limit is node-local and a proposal (not measured on this path), named next to the AD-5 ones in
+`nodus_witness_read_svc.h`. A joiner-only node (`state_sync_join` without serve) keeps the inline
+path: it holds no snapshot file, so nothing is read there. Tests: `test_ss_serve` (CHUNKS group).
+
+### 20.3 Channel 0x62: the AD-5 light-block range
+
+A request (`request_id`, `from`, `to`, `max_count <= M`) is answered with the light blocks (header,
+canonical commit, validator set; the `dnac_light_block` codec) the responder HOLDS in the range,
+ascending, at most `M = 8`, with a `more` flag and a `busy` field (`nodus_witness_ss_bfwire.c`; the
+receive cap 8 MiB is derived from M and the 128-validator maximum and pinned by a static assert).
+**Held** = heights at or above the block-store base, the initial height, and the retained change
+pairs below the base; backfilled evidence-window rows below the base are never served.
+Serving (`nodus_witness_read_svc.c`, `nodus_ss_bf_svc`) runs on reader threads with their own
+read-only connections, never on the consensus loop: per-requester in-flight, node-wide and
+requester tables, a held-bytes bound, token buckets counted in light blocks built, round-robin
+among requesters, and a bound on the heights EXAMINED per request (`max_count x 4`). The joiner's
+side is `nodus_witness_ss_bfclient.c`: an outstanding-request table between a worker thread (which
+blocks, bounded) and the loop (which sends and receives); a response is matched on kind, peer and
+request id before any light block is decoded. The loop publishes each peer's advertised latest
+height with the peer snapshot (`nss_bf_io_t.peer_height`, the held block-sync status), which
+the R1 detector reads (`nss_bf_fetch_range`). Only peers that LIST channel 0x62 in their NodeInfo are
+published (`nodus_witness_p2p_peer_has_channel`): a witness is a peer that can answer the range
+request. Fetches: `nodus_witness_ss_bffetch.c`. Tests:
+`test_ss_bfwire`, `test_ss_serve`, `test_ss_channels`.
+
+### 20.4 SS-R: the automatic root R1, the retained pairs, the detector
+
+R1 gives the state provider a root without a static node list: it anchors at the pinned genesis
+document and follows each validator-set change forward (plan 4.3). `nodus_witness_ss_r1.c`:
+
+- **Anchor**: the light block at the initial height must name the chain, have the genesis set's hash,
+  a commit with more than 2/3 of the genesis set's power and the genesis AppHash.
+- **Walk**: validator updates take effect two blocks after an epoch boundary, so every change height
+  is `k*E + 2`; for each epoch the walker asks for the two-height range `[k*E+1, k*E+2]`, and when
+  the validators hash differs it steps to `c-1` and then adjacent to `c`, then to the target. Every
+  step is ONE call of `cmt_light_verify_no_expiry` (the verifier WITHOUT the trusting-period check,
+  U-20, DV-12 accepted by the operator) at trust level 2/3: a non-adjacent step needs more than
+  2/3 of the TRUSTED set and more than 2/3 of the new set. It never bisects. An omitted pair makes
+  the next step fail; the walk re-asks the gap from other peers (`max_reask`) and otherwise ends
+  FAILED (liveness, never an accepted header).
+- **Detector** (`nss_r1_detect`, DV-14): witnesses are every connected peer other than the walk's
+  primary, with NO validator-set filter. Compared heights: S+2 and the newest height (re-taken at
+  the witness's own latest, also when that is BELOW S+2: the primary's block at the witness's tip is
+  verified from the trusted chain, so a lagging honest witness exposes a forged chain taller than
+  the real tip; a match below S+2 rules out a fork there but does not count toward `min_match`).
+  A witness is a peer that ANSWERS the compare request (plan 4.4 item 1):
+  a peer that stays silent or BUSY after the host's bounded tries is not a witness for that
+  detection (neither match nor conflict, not rejected); no answering witness at all is `FAILED`
+  (today's adoption); a witness that already served a conflicting header and then goes silent stays
+  `UNRESOLVED` (item 4). A NOT_FOUND is benign only ABOVE the witness's own latest height. A
+  conflicting header is examined by running the same walk from the pinned genesis with the witness
+  as the only source: verified = two valid chains = `NSS_R1_ATTACK`; a witness that served a block
+  failing a check is rejected (a shape or hash check, or a step whose block does not verify by
+  itself: the reference's `ErrInvalidHeader` or an error it does not wrap); a conflict that cannot
+  be examined (no data, a skip the trusted set cannot bridge because the witness lacks a change pair
+  = `ErrNewValSetCantBeTrusted`, the shared request budget) = `NSS_R1_UNRESOLVED` (never a match,
+  never a lock). A rejected witness stays removed for the rest of the join: a later detection
+  (the next snapshot tried) does not ask it again (the reference's `removeWitnesses`,
+  `light/client.go:1019-1034`). The detector compares exactly the
+  blocks the walk verified; a re-fetch that differs is an equivocating primary (ATTACK).
+  **When it runs.** Once at the end of the root phase, before the syncer asks for any snapshot
+  (`nss_root_r1_screen`: the newest height only), and then in every `nss_root_r1_prepare(S)` (S+2
+  and the newest). The examination walks from the pinned genesis, so its length grows with the
+  chain (79 s at height ~1487, epoch length 15, T-HX15 RUN B2 on deus 2026-12-14); inside a
+  provider row it outlasted the syncer's 30 s deadline of every snapshot offered meanwhile. The
+  root phase runs under its own budget (30 min), and a witness it removes is not examined again by
+  the rows. A witness that conflicts only at an S+2 below the newest height is still examined
+  inside that snapshot's row; it is then removed and the next snapshot proceeds.
+- **Retention** (`nodus_witness_ss_r1store.c`, table `cmt_ss_r1`): the light blocks of the initial
+  height and of both blocks of every change height, never pruned, written by a bounded retention
+  tick on the loop (on EVERY node: the tick is part of block pruning's correctness, plan 4.3 item 3,
+  not of serving; only the one-time fill below is gated by `state_sync_serve` / `state_sync_join`)
+  and served by AD-5 below the base. **Gap** (`nss_r1store_note_gap`): when the scan watermark is
+  above 0 and the next block to scan, watermark + 1, is below the block-store base (the node was
+  offline while peers pruned, or the table was created late), the pairs in between cannot be
+  recovered by the tick; the fill marker is cleared in the SAME transaction as the watermark move,
+  so the one-time fill runs again, and a gap row (`NSS_R1_ROW_GAP`) is written there too: a fill
+  that is already RUNNING has no marker to clear and keeps its older target, and its last batch
+  (read in the batch's own transaction) then writes the rows but NOT the marker; the fill returns
+  to idle (counted as an attempt, WARN) and runs again with the new base. A starting fill clears
+  the gap row. A node-local tick also deletes the `v2_evidence_body_cache`
+  rows whose evidence height is below tip − `DNAC_HF10_MAX_AGE_BLOCKS` (expired, never served by a
+  snapshot again), outside any open transaction (`nss_r1store_prune_evidence_cache`).
+- **One-time fill** (`nodus_witness_ss_fill.c`): on a node whose block-store base is above the
+  initial height the tick cannot recover the pairs below the base. One worker thread walks R1
+  from the genesis to the base against the peers and keeps the verified pairs in memory; the loop
+  drains them into `cmt_ss_r1` in batches of 32 outside any open transaction, the marker row
+  (`NSS_R1_ROW_FILL`) in the transaction of the last row. The worker never writes the live database.
+  Idempotent across restarts, at most 3 attempts per process; a cleared marker (the gap above)
+  re-arms it.
+- **Prefetch** (`nodus_witness_ss_bffetch.c` `nss_pf`, plan 4.3 items 4 and 6): the R1 epoch walk
+  and the backwards walk of a manual root above S request the next positions (up to
+  `prefetch_window` = 32) from several peers at once, `prefetch_per_peer` = 2 in flight to one peer
+  (the serving default `peer_inflight_max`), round-robin over the peers, with a request budget
+  derived from the walk's own length (never from what a peer advertises). The window slides in
+  position order; S, S+1 and S+2 are NOT prefetched (the provider reads them from one source). A
+  prefetched answer is UNTRUSTED input: it reaches the same checks (`fetch_range`, the light
+  client's own steps) as an answer to a direct request. Only the timing and the choice of peer
+  change; nothing that decides acceptance does. A fetched answer is taken only when it holds the
+  full requested range (a short answer is re-asked directly).
+  **Request bound.** The R1 walk's `max_requests` bounds the requests actually SENT: the engine's
+  threads and the walk's direct fetches share ONE atomic counter (`nss_pf_config_t.shared_requests`,
+  `req_reserve` in `nodus_witness_ss_r1.c`), reserved before sending; an answer taken from the
+  prefetch is not counted again, a miss or a retry on another peer is, and the result's `requests`
+  is that counter (the backwards walk's engine has its own budget, no shared counter).
+  **Blame.** A step that fails on a single-source walk blames the peer that answered it
+  (`mark_dead`, the gap restarts from the last verified block with another peer). A pair whose
+  validators_hash is equal is skipped without a signature check, so with several answering peers an
+  omission by one can make a later step fail on another's honest answer: the walk therefore records
+  who answered the positions since the trusted block last advanced; when a step fails and they were
+  more than one peer it blames NOBODY, stops the prefetch for the rest of that walk and restarts
+  from the trusted block with one peer; the peer that then omits or lies is the only source of the
+  failing step and is blamed as before. That one restart without blame is not counted against
+  `max_reask` (it bounds the restarts that blame a peer), so several hostile peers cost the walk
+  no more re-asks than without the prefetch.
+
+Tests: `test_ss_r1` (walk, forgeries, omission, detector, the three BUG-01 corrections),
+`test_ss_fill`, `test_ss_retention` (the tick on every node, the gap marker, the cache prune),
+`test_ss_prefetch` (the engine's concurrency, window, per-peer bound and blame; the R1 walk over N
+mock peers equal to the unprefetched walk; a forged block from one peer; an omitted change pair from
+one peer with the failing step on another: nobody blamed, and that restart leaves the re-ask budget
+to the hostile peers' own blamed restarts; the one request bound with a silent peer).
+
+### 20.5 Root sources and the state provider
+
+`nodus_witness_ss_provider.c` is the state provider (reference `stateprovider.go`): the S, S+1, S+2
+light blocks, the app hash of header S+1 (verified together with S+2), the consensus state of S,
+over a root source (`nodus_ss_root_source_t`). `nodus_witness_ss_root.c` has the three
+implementations:
+
+- **R1** (`nss_root_r1_*`): `walk` is phase one (anchor and walk to the newest advertised height);
+  `prepare(S)` walks on to S+2, applies the recency rule (S+2 must be at least newest minus the
+  retention window of an honest pruned node plus a margin) and runs the detector. ATTACK and
+  UNRESOLVED are LATCHED: every later call answers them, because a provider row can only answer
+  "reject". The R1 detector compares header hashes only and no hash binds ProposerPriority, so the
+  R1 source sets `priority_cross_check`: the provider runs the DV-11 full-vector comparison (K25-3,
+  `cmt_light_priorities_equal`, the comparator of the light client's detector) on S, S+1 and S+2
+  although they were reached forwards. The witnesses of that check are the peers that answered NO
+  `nss_r1_verify_at` fetch - S, S+1, S+2 and the detector's compared heights - (`nss_r1_witness_count` /
+  `nss_r1_witness_block`; this rule is the final-review blue team's finding 2 defence; the walk's own pair
+  fetches, which the prefetch spreads over every peer, do not make a peer a supplier, EXCEPT that a
+  block of S..S+2 answered from a retained change pair or the anchor - no fetch - marks the peer that
+  supplied that retained block, recorded when it was retained; a retained height with no recorded
+  supplier leaves no witness): the supplier of a set cannot corroborate it. A diverging vector rejects the snapshot; with no independent answering
+  peer the set is not adopted (`WITNESS_SHORT`). The R1 clock is read per verification step
+  (`cfg.now` is a callback, as the reference reads `time.Now()` at every verification), by the walk
+  and by the one-time fill alike.
+- **Manual root** (`state_sync_trust_height` / `_hash`): the one light client. A root at or below S:
+  S, S+1, S+2 are verified forwards with the client's detector and the 48 h trusting period (an
+  older root is refused by the verifier). A root above S: S is reached by the backwards walk (no
+  expiry check on that path, K25-8 target check, counted against the backwards cap) and the
+  provider then compares the full proposer-priority vector with the witnesses (DV-11, K25-3).
+- **Stored root**: a restart over the stored light block (`<data dir>/state_sync_light.db`).
+
+**DV-2** (`nodus_witness_ss_gdoc.c`): the consensus parameters are not taken from a peer. There are two
+fixed candidates (the genesis document's, and the same with the HF-10 evidence update of the
+generation-7 edge); which of them is in force is a fact of the chain at S+1. The header's ConsensusHash cannot say:
+it binds only `block.max_bytes` and `block.max_gas` (cometbft v0.38.27 `types/params.go:270-292`), so
+the two candidates hash equal. The provider's State row (asked before the chunks, so before the
+restore database holds anything) carries the genesis candidate. After the restore is verified
+against the app hash, the worker's finish reads `chain_config_history` of the restored database with
+the node's own edge predicate (`nodus_witness_v2_apply.c` `phase_6b_gen7_edge`: the param-26 row
+effective at or below S+1 and absent at the first block), picks the candidate, checks its hash
+against header(S+1).ConsensusHash (a mismatch ends the attempt in today's adoption) and only then
+lets the durable unit persist the State. Tests: `test_ss_provider`, `test_ss_root`, `test_ss_gdoc`.
+
+### 20.6 The joiner
+
+A pinned joiner pulls the genesis bundle on 0x70 as before. With `state_sync_join` on, once the
+bundle is complete `nodus_ss_wire_try_begin` first DERIVES AND VERIFIES the genesis-only database
+against the pin (`nodus_witness_v2_join_derive`, the first half of the old `join_adopt`; the database
+stays in `.v2join.tmp`) and starts a RUN (`nodus_witness_ss_jrun.c`): one worker thread owns all
+fetching (the light client, the R1 walk and the backfill are synchronous; `nss_bf_client` is the
+mailbox to the loop). `nodus_ss_wire_poll`, from the join tick, drives the attempt:
+
+1. **Root** (worker): the manual root, else a stored light block, else R1 - the genesis document is
+   read from the derived database, the anchor and the walk to the newest advertised height run
+   BEFORE the sync starts (the reference's 30-second provider deadline could not hold the walk).
+2. **Sync** (loop): `start_sync` on 0x60 / 0x61. The provider rows (AppHash, State, Commit) are
+   answered from a mailbox: PENDING until the worker has the answer (R1 `prepare(S)` first). The
+   restore database is a schema-only database in `.v2join.restore` (`open_restore`). A sync that
+   has not taken a snapshot for a restore within the discovery budget (5 minutes) falls back.
+3. **Finish** (worker, after the restore verified against the light-verified AppHash): the
+   backfill walk of the evidence window onto the restore database (`nodus_ss_bf_run` with the
+   AD-5 fetches, hashes only, AD-9 ids), the retained R1 pairs into `cmt_ss_r1` with the fill marker
+   and the scan watermark, then the durable unit (`nodus_ss_unit_write`); the worker closes the
+   database.
+4. **Install** (loop): `nodus_witness_v2_join_install_restored` renames the restored database in
+   place of the genesis-only one and opens it by the same scan and live-init a restart takes; block
+   sync continues at S+1 (the offline height S, DV-10).
+
+**Outcomes.** Every failure that is not one of the two below (no snapshot, no peer, a failed fetch, a
+failed restore check, no witness, a stale snapshot, a failed finish) ends in TODAY's adoption of the
+kept genesis-only database (the unchanged second half of `join_adopt`).
+- ATTACK (a conflicting header verifies from the pinned genesis): the join stops, the run is freed,
+  `state_sync_attack.lock` is written into the data directory and a restart refuses to join
+  (`NSS_JOIN_REFUSE`) until the file is wiped or a manual root is given. For a manual root the
+  light client's own store lock (K25-10) is the lock.
+- UNRESOLVED (a conflicting witness could not be examined within the bound): the join stops with
+  `state_sync_unresolved.record`, nothing is adopted and nothing is locked; a restart tries again,
+  or a manual root is the other way out.
+
+Nothing in the join runs on the consensus loop but sends, receives and bounded batches. The AD-9
+segment section of the stream is written as id-only `v2_blocks` rows whose `prev_block_id` is the
+id of the height before; the first row of segment k links to the last id of segment k - 1, and a
+segment that is not the direct successor of the previous one (or does not start at k = 1) is refused
+(`nodus_witness_ss_restore.c` `on_segment`). Tests:
+`test_ss_wire` (the decision table, the lock), `test_ss_joiner`, `test_ss_unit`,
+`test_ss_backfill`, `test_ss_restore_link` (the AD-9 linkage), `test_ss_bfstore` (evidence below S
+validates against the backfilled stores; the evidence body cache across a restart),
+`test_witness_p2p` (the unchanged adoption path).
+
+The root phase is bounded by values that do not come from a peer (PROPOSALS, `nss_jrun_params_t`):
+a request ceiling of 200 000 for the walk, the detector and its examine walks, and a 30-minute
+wall budget for phase A after which the attempt falls back. The advertised heights are only
+candidate targets (the four highest, tried from the highest; a walk to an unservable height keeps
+what it verified and the next lower target continues). After the walk the detector's compares use a
+4-second request deadline and one BUSY retry, because they run inside the syncer's 30-second
+provider row; with four or more silent witnesses that row's deadline can still be exceeded and the
+snapshot is rejected (its result stays latched for its S).
+
+### 20.7 What the unit tests do not cover
+
+Two gaps of the final-review fix package: (a) the R1 priority cross-check has no single test through
+`nodus_ss_provider_state` over the real R1 adapter (the R1 fixture chain's headers carry a
+ConsensusHash and part-set headers that the provider's DV-2 and D-2 checks refuse); it is covered in
+halves, the adapter's witness choice in `test_ss_root` / `test_ss_prefetch` and the provider's
+comparison with `priority_cross_check` set in `test_ss_provider`. (b) The glue that serves 0x60 / 0x61
+off the loop (`nodus_witness_p2p.c` `ss_serve_row`, the hook install in `nodus_witness_p2p_ss_bind`,
+`nodus_witness_read_svc.c` `ss_serve_tick`) has no unit test; `test_ss_serve` covers the pool and the
+reactor's serve row, and only the join scenario of section 20.8 exercises the wiring.
+
+The end-to-end join over real loopback hosts (a peer serving the bundle, the snapshot, the light
+blocks and the 0x62 channel to a joiner that adopts the result) has no unit test. Three links are
+missing, each a fixture no test in this tree provides:
+
+1. A chain that BOTH re-derives from its bundle to its pin AND stands at a snapshot generation
+   (7 or higher, `nodus_ss_restore_finish`) on an epoch boundary S >= 3E. The chain that reaches a
+   boundary at generation 8 (`test_ss_residual` / `test_ss_stream` / `test_ss_roundtrip` /
+   `test_ss_unit`, built with `v2x_seed_genesis`) has a stored genesis document that is not the
+   ceremony's (`v2_genesis_fixture.h`: its database keeps the name the test gave it and its document
+   is not the ledger's own), so its bundle cannot re-derive to a pin; `v2x_chain_open`, which is the
+   ceremony's exact chain, is not driven through the generation ladder or to a boundary by any test.
+2. Real signed light blocks over the ledger chain: the anchor, S, S+1, S+2 and the newest height,
+   with the AppHash of S+1 equal to the restored root. The ledger fixture's host stores stand-in
+   commits and headers without a LastBlockID (`test_ss_unit.c` lines 214 and 265: "does not
+   convert", "carries no LastBlockID"); `test_ss_r1.c` signs light chains, but over its own
+   validator sets and no ledger.
+3. Loopback hosts that run the producer worker, the read service, the reactor and the 0x70 bundle
+   serving for such a chain (`test_witness_p2p` builds real hosts for 0x70 only).
+
+The worker (`nodus_witness_ss_jrun.c`), the loop state machine (`nodus_ss_wire_poll`) and the fill
+worker are therefore exercised only through their pieces: `test_ss_root`, `test_ss_gdoc` (DV-2 on
+the real derived chain), `test_ss_fill`, `test_ss_wire` (decision table, the lock through
+`try_begin`, `nodus_witness_p2p_peer_has_channel` over a live connection, the scratch removal of
+`nodus_witness_v2_join_arm`), `test_witness_p2p` (the unchanged adoption path through the split)
+and `test_ss_roundtrip` / `test_ss_unit` (the restore and the durable unit), and by the Genesis
+Protocol scenario `test_ss_join.sh` (below), which is the orchestrator's.
+
+### 20.8 Crash points and the harness scenario
+
+**Crash points** (`nodus_witness_ss_fault.h`, plan 5.5): `NSS_FAULT_POINT("<name>")` is an empty
+expression unless the build has `-DQGP_FAULT_INJECT=ON` (Debug only), so a normal build, and a node
+with both state sync settings off, is byte-for-byte unchanged. Names: `restore.chunk_apply`,
+`restore.rebuild` (hits 1 to 4: pools, EVM, storage assignment, keyed tries), `backfill.row`,
+`unit.before_commit`, `unit.after_commit`, `adopt.before_rename`, `adopt.after_rename`. A test arms
+one name (`nss_fault_arm`), its Nth hit ends the process with `_exit(77)`. `test_ss_crash` (registered
+only with the option on) forks a child per point over copies of the verified restore database and
+of the genesis-only live database and asserts the sentinel status, then that the live path is the
+old state or the complete restored state, never a mix; two kills between adoption and S+1; a stale
+restore file of an older attempt with another S. Not covered: the node start's own DV-10 branch
+(`nodus_witness_cmt_node.c`). `test_cmt_node.c` runs `nodus_cmt_node_init` over derived chains that
+replayed blocks, never over a restored database, and its fixture is private to that file (a
+library guard there would be needed, outside the state sync whitelist); disk full during the
+backfill. At the next start of a node that has the pin, `nodus_witness_v2_join_arm` removes
+`.v2join.restore` and `.v2join.tmp` (G-C2: a crash never requires manual deletion); before this,
+nothing removed them for a node that was no longer a joiner or had `state_sync_join` off.
+
+**Serving faults** (same flag): in `nodus_witness_ss_app.c`, `NODUS_FAULT_SS_CORRUPT_CHUNK` flips a
+bit of every chunk the node serves; `NODUS_FAULT_SS_CORRUPT_BUDGET=<file>` flips a bit of the next
+chunk answers while the decimal number in the file (shared by every node that carries the variable,
+under `flock`) is above 0, taking one off per answer; `NODUS_FAULT_SS_FORGED_SNAPSHOT=<m>` advertises
+one more snapshot, m epochs above the newest, with a wrong hash. In `nodus_witness_read_svc.c`
+(`nodus_ss_bf_serve_range`), `NODUS_FAULT_SS_DISAGREE=<m>` makes the node a disagreeing provider: the
+every light block of height >= m it serves, in every request shape to every asker, has a changed
+AppHash and a recomputed commit block id (valid shape, signatures that do not verify); no request
+order decides, so the node never verifies a step at or above m and the detector always asks it at
+S + 2. All are read only in a fault-inject build.
+
+**Scenario** `nodus/tests/integration/stagef/tests/test_ss_join.sh` (README row): a wiped committee
+node joins by state sync; asserts the origin record, the block-store base S+1 (read once block S+1 is
+saved), the backfill window from the worker's log line, that it signs above the tip it caught up to
+and 7/7 state_root; an extra unbonded node (fresh identity) does the same and matches node 1's block
+row; a fault-inject fleet adds (RUN B) a shared counter of N - 2 corrupt chunk answers across all
+serving peers, so the first answer the joiner gets is certainly corrupt and an honest one certainly
+follows, with a forged snapshot, and (RUN B2) a disagreeing provider that the detector must examine
+and remove while the join still restores; a wrong manual root falls back to a full block sync (RUN C);
+a correct manual root above S restores through the backwards walk and the scenario prints the seconds
+it took (RUN E; the prefetch log line is asserted by the snapshot the node really restored: due
+exactly when the root's height minus S minus 3 is at least 2, otherwise MISSING COVERAGE). It needs a cluster brought up with
+`STAGEF_STATE_SYNC=1` and driven to a snapshot, and is not in the default sweep.

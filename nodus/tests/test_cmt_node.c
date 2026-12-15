@@ -3013,15 +3013,17 @@ static int t_mempool_keep_invalid_false(void)
 
 #ifdef NODUS_EVM_ENABLED
 /**
- * HF-9 WP5 (plan §11): the node's OWN executor carries the shadow run's
- * after-block hook. Proves: after `nodus_cmt_node_init` the node's block
- * executor (`n->be`) has `on_block_saved` = nodus_witness_v2_shadow_after_
- * commit with the witness as its argument, so a live block reaches the
- * shadow job (the hook's gating by `hf9_shadow` is inside the job; a
- * zero-initialised config is off, test_hf9_shadow.c D1). Flags: the EVM
- * build only (the shadow run is EVM-only). Leaves: the fixture's temp
- * directory (removed by gfx_close). Can falsely pass: it proves the
- * binding, not that apply_block calls it (test_cmt_app.c, T-15 iv, does).
+ * HF-9 WP5 (plan §11): the node's OWN executor carries the after-block hook.
+ * Since state sync SS-1 (fa04be61e) the one hook slot holds the node's
+ * wrapper node_block_saved (nodus_witness_cmt_node.c), which calls
+ * nodus_witness_v2_shadow_after_commit (EVM builds) and then the snapshot
+ * trigger; the wrapper is static, so the test proves the slot is bound
+ * (non-NULL) with the witness as its argument and that it is no longer the
+ * bare shadow job. Flags: the EVM build only (the shadow run is EVM-only).
+ * Leaves: the fixture's temp directory (removed by gfx_close). Can falsely
+ * pass: it proves the binding, not that the wrapper calls the shadow job
+ * (read in node_block_saved) or that apply_block calls the hook
+ * (test_cmt_app.c, T-15 iv, does).
  */
 static int t_block_saved_hook_bound(void)
 {
@@ -3035,9 +3037,11 @@ static int t_block_saved_hook_bound(void)
     opts_default(&g, &o);
     CHECK(nodus_cmt_node_init(n, g.w, &o) == CMT_OK, "the node starts");
     CHECK(n->be != NULL &&
-          n->be->on_block_saved == nodus_witness_v2_shadow_after_commit &&
+          n->be->on_block_saved != NULL &&
+          n->be->on_block_saved != nodus_witness_v2_shadow_after_commit &&
           n->be->on_block_saved_arg == g.w,
-          "the node's executor carries the shadow hook, bound to the witness");
+          "the node's executor carries the after-block wrapper (shadow job "
+          "+ snapshot trigger), bound to the witness");
     nodus_cmt_node_release(n);
     free(n);
     gfx_close(&g);

@@ -210,6 +210,7 @@
 #include "dnac/cmt_conr.h"
 #include "dnac/cmt_memr.h"
 #include "dnac/cmt_bsync_reactor.h"
+#include "dnac/cmt_ss_reactor.h"     /* the state sync reactor (0x60/0x61) */
 #include "dnac/cmt_time.h"
 
 #include "nodus/nodus_types.h"
@@ -281,6 +282,21 @@ struct nodus_witness;
  *  list as 0x72). A peer of an older build does not list it and is never
  *  sent to on it (cmt_p2p_peer.c peer_has_channel). */
 #define NODUS_P2P_CH_STFETCH  0x73
+
+/** State sync backfill / light-block range transport (AD-5 and AD-6; plan
+ *  docs/plans/approved/2026-12-10-statesync.md §2.4, §5.3 item 5). The id is
+ *  RESERVED here, with the collision check of the AD-5 row done by
+ *  tests/test_ss_channels.c against every channel id of the nodus host and
+ *  of the reference reactors (0x00, 0x20-0x23, 0x30, 0x38, 0x40, 0x60, 0x61,
+ *  0x70-0x73) and the NodeInfo channel-count bound. REGISTERED, with 0x60 /
+ *  0x61 and ONLY with them, when state_sync_serve or state_sync_join is on
+ *  (nodus_witness_p2p_ss_channels): a request is answered by the serving
+ *  pool of nodus_witness_read_svc.h, a response is the joiner's
+ *  (nodus_witness_ss_bfclient.h). The per-message count M and the receive
+ *  cap are nodus_witness_ss_bfwire.h's (NSS_BF_M, NSS_BF_RECV_CAP), derived
+ *  from the largest light block at 128 validators and checked against
+ *  SS-0 item 3. */
+#define NODUS_P2P_CH_SSBACKFILL 0x62
 /** 1, as the other nodus channels: an answer (≤ ~610 KB) must never
  *  starve votes. */
 #define NODUS_P2P_STFETCH_PRIORITY     1
@@ -350,6 +366,11 @@ bool nodus_witness_p2p_peer_id_at(const nodus_witness_p2p_t *p, int i,
                                   char out[CMT_P2P_ID_CAP]);
 /** Whether `peer_id` is in the switch's peer set now (a connected peer). */
 bool nodus_witness_p2p_has_peer(const nodus_witness_p2p_t *p, const char *peer_id);
+/** Whether the connected peer `peer_id` advertises channel `ch` in its
+ *  NodeInfo (cmt_p2p_peer.c peer_has_channel: a send on a channel the peer
+ *  does not list is refused). False for an unknown peer. */
+bool nodus_witness_p2p_peer_has_channel(const nodus_witness_p2p_t *p,
+                                        const char *peer_id, uint8_t ch);
 /** The consensus / mempool index (0 .. CMT_CONR_MAX_PEERS−1) the connected
  *  peer `peer_id` holds, or -1 (not connected, or connected without an
  *  index — THE CONSENSUS SEAM's full table). Read-only (tests). */
@@ -581,6 +602,64 @@ cmt_bsync_reactor_t *nodus_witness_p2p_bsync(const nodus_witness_p2p_t *p);
 bool nodus_witness_p2p_bsync_status_held(const nodus_witness_p2p_t *p,
                                          const char *peer_id,
                                          int64_t *out_height);
+
+/* ══ the state sync reactor (channels 0x60 / 0x61) ═════════════════════
+ *
+ * Plan docs/plans/approved/2026-12-10-statesync.md §5.2, §5.4.5, U-17.
+ * REGISTERED ONLY when a node setting enables it (nodus_witness_config_t
+ * state_sync_serve / state_sync_join, both default OFF). With both off the
+ * host builds exactly the reactors and the NodeInfo channel list it builds
+ * without this code: no reactor, no 0x60 / 0x61, byte-identical NodeInfo.
+ * Registration happens at host creation, so it is independent of the
+ * successor chain: a pinned joiner (no chain yet) has the channels as soon
+ * as its host exists (U-17).
+ *
+ * THREADS: none. The host is driven from the witness loop (the file header);
+ * receive, the syncer's tick and the binding all run there.
+ *
+ * Until `nodus_witness_p2p_ss_bind` the reactor does not exist: a message
+ * on 0x60 / 0x61 is dropped (a node that lists the channel but has nothing
+ * bound answers nothing). */
+
+/** The channel ids a node with these settings lists beyond today's set:
+ *  0 ids when both are off, else {0x60, 0x61, 0x62} (written to `out`, at
+ *  least 3 slots; 0x62 = the AD-5 range request / response, answered by the
+ *  serving pool of nodus_witness_read_svc.h and the joiner's client of
+ *  nodus_witness_ss_bfclient.h, neither of which needs the 0x60 / 0x61
+ *  reactor to be bound). Pure. */
+size_t nodus_witness_p2p_ss_channels(bool serve, bool join, uint8_t out[3]);
+
+/** The channel ids this host ADVERTISES in its NodeInfo (the bytes peers
+ *  see), in NodeInfo order; PEX 0x00 is appended by the host. Tests and
+ *  diagnostics. @return the count (0 on NULL). */
+size_t nodus_witness_p2p_node_channels(const nodus_witness_p2p_t *p,
+                                       uint8_t out[CMT_P2P_MAX_NUM_CHANNELS]);
+
+/** Whether this host registered the reactor (the settings above). */
+bool nodus_witness_p2p_ss_enabled(const nodus_witness_p2p_t *p);
+
+/** Build the reactor over `rows` and start it. `rows->ctx` is the context of
+ *  the ABCI rows (list_snapshots, load_snapshot_chunk, offer_snapshot,
+ *  apply_snapshot_chunk, info), the provider rows (app_hash, state, commit,
+ *  release_handle) and `mono`; the p2p rows (send, broadcast,
+ *  stop_peer_for_error) are the host's, whatever `rows` holds. A second bind
+ *  replaces nothing: @return CMT_OK; CMT_REJECT when not enabled or already
+ *  bound; CMT_FAULT on an invalid config / allocation failure. */
+int nodus_witness_p2p_ss_bind(nodus_witness_p2p_t *p,
+                              const cmt_ss_config_t *cfg,
+                              const cmt_ss_host_t *rows);
+bool nodus_witness_p2p_ss_bound(const nodus_witness_p2p_t *p);
+
+/** Start a sync (SnapshotsRequest broadcast); see cmt_ss_reactor_start_sync. */
+int  nodus_witness_p2p_ss_start_sync(nodus_witness_p2p_t *p);
+/** One tick of the running sync (cmt_ss_reactor_tick). */
+int  nodus_witness_p2p_ss_tick(nodus_witness_p2p_t *p, int64_t *deadline_ns);
+bool nodus_witness_p2p_ss_syncing(const nodus_witness_p2p_t *p);
+/** Move the finished sync's outcome out (cmt_ss_reactor_take_result) /
+ *  release it through the bound rows. */
+int  nodus_witness_p2p_ss_take_result(nodus_witness_p2p_t *p, cmt_ss_result_t *out);
+void nodus_witness_p2p_ss_release_result(nodus_witness_p2p_t *p, cmt_ss_result_t *r);
+void nodus_witness_p2p_ss_cancel(nodus_witness_p2p_t *p);
 
 #ifdef __cplusplus
 }

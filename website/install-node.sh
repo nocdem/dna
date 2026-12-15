@@ -10,7 +10,8 @@
 #
 #   sudo bash install-node.sh
 #
-# What it does: checks the machine, installs the build tools, downloads the
+# What it does: checks the machine, installs the build tools, makes sure a
+# time service (NTP) keeps the clock synchronized (stops if it cannot), downloads the
 # Nodus source, builds it, packages it with nodus/deploy/make-dist.sh and
 # installs it with that package's install.sh (three services: nodus-core,
 # nodus-storage, nodus-witness). On a machine that already runs a node
@@ -82,6 +83,87 @@ SPLIT_UNITS=(nodus-core nodus-storage nodus-witness)
 say()  { printf '%s: %s\n' "$PROG" "$*"; }
 warn() { printf '%s: WARNING: %s\n' "$PROG" "$*" >&2; }
 die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Clock. A node needs a clock kept by a time service (NTP): a witness's
+# question to a storage node carries a deadline 10 s ahead, and a block whose
+# time is 60 s or more ahead of the node's clock is refused. A real run (not
+# --build-only) makes sure a time service keeps the clock synchronized before
+# the long build starts, and stops when it cannot (operator 2026-12-14).
+# "Synchronized" is timedatectl's NTPSynchronized=yes.
+# ---------------------------------------------------------------------------
+CLOCK_WAIT_SECONDS=120
+# Time services other than systemd-timesyncd that a server may already use.
+# One of them installed but stopped is started, never replaced: installing
+# systemd-timesyncd next to it would make apt remove it.
+OTHER_TIME_SERVICES=(chrony ntpsec ntp openntpd)
+
+clock_synced() {
+    [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)" = "yes" ]
+}
+
+# unit_installed NAME — 0 when NAME.service exists on this machine.
+unit_installed() {
+    [ -n "$(systemctl list-unit-files --no-legend "$1.service" 2>/dev/null || true)" ]
+}
+
+# ensure_clock_sync — returns with the clock synchronized, or stops.
+#  1. already synchronized: nothing is changed;
+#  2. a time service is running (systemd-timesyncd or one of
+#     OTHER_TIME_SERVICES): wait for it;
+#  3. one of OTHER_TIME_SERVICES is installed but stopped: enable and start it;
+#  4. otherwise: install systemd-timesyncd when timedatectl has no NTP
+#     service to switch on (CanNTP is not yes), then timedatectl set-ntp true;
+# then wait at most CLOCK_WAIT_SECONDS for NTPSynchronized=yes.
+ensure_clock_sync() {
+    command -v timedatectl >/dev/null 2>&1 ||
+        die "timedatectl not found — it is part of systemd and shows whether the clock is synchronized. The build was not started; the node was not installed or changed."
+    if clock_synced; then
+        say "Clock: synchronized (NTP)."
+        return 0
+    fi
+    local svc running="" stopped=""
+    for svc in systemd-timesyncd "${OTHER_TIME_SERVICES[@]}"; do
+        if systemctl is-active --quiet "$svc.service" 2>/dev/null; then
+            running=$svc
+            break
+        fi
+    done
+    if [ -z "$running" ]; then
+        for svc in "${OTHER_TIME_SERVICES[@]}"; do
+            if unit_installed "$svc"; then
+                stopped=$svc
+                break
+            fi
+        done
+    fi
+    if [ -n "$running" ]; then
+        say "Clock: not synchronized yet; the time service $running is running — waiting for it..."
+    elif [ -n "$stopped" ]; then
+        say "Clock: not synchronized; starting the installed time service $stopped..."
+        systemctl enable --now "$stopped.service" </dev/null ||
+            die "could not start $stopped.service (see: journalctl -u $stopped -n 50). The build was not started; the node was not installed or changed."
+    else
+        if [ "$(timedatectl show -p CanNTP --value 2>/dev/null || true)" != "yes" ]; then
+            say "Clock: no time service is installed — installing systemd-timesyncd (apt-get)..."
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                systemd-timesyncd </dev/null ||
+                die "apt-get install systemd-timesyncd failed. The build was not started; the node was not installed or changed."
+        fi
+        say "Clock: turning NTP on (timedatectl set-ntp true)..."
+        timedatectl set-ntp true </dev/null ||
+            die "timedatectl set-ntp true failed — NTP could not be turned on. The build was not started; the node was not installed or changed."
+    fi
+    local waited=0
+    while ! clock_synced; do
+        if [ "$waited" -ge "$CLOCK_WAIT_SECONDS" ]; then
+            die "the clock is still not synchronized after $CLOCK_WAIT_SECONDS seconds. A node needs a clock kept by NTP. Common causes: outgoing UDP port 123 is blocked by a firewall, or (in a container such as LXC or OpenVZ) the clock belongs to the host — ask the provider. 'timedatectl timesync-status' shows what the time service sees. Run this installer again when 'timedatectl' shows 'System clock synchronized: yes'. The build was not started; the node was not installed or changed."
+        fi
+        sleep 3
+        waited=$((waited + 3))
+    done
+    say "Clock: synchronized (NTP)."
+}
 
 # Host firewall check for the ports the node needs (read-only; used only when
 # ufw is not in use). fw_blockers prints one line per firewall that, for a new
@@ -242,6 +324,11 @@ Options:
 On a machine that already runs a Nodus node installed with this script
 (/etc/nodus.conf and nodus-core.service enabled) it updates that node and
 keeps its key, its settings and its chain data.
+
+Before the build it makes sure a time service (NTP) keeps the clock
+synchronized: it starts an installed one, or installs systemd-timesyncd and
+turns NTP on. It stops, without building, when the clock does not become
+synchronized within 2 minutes.
 EOF
 }
 
@@ -484,6 +571,11 @@ main() {
     fi
     say "Build tools present."
 
+    # --- 2b. clock (real runs only; before the long build) -------------------
+    if [ "$opt_build_only" -eq 0 ]; then
+        ensure_clock_sync
+    fi
+
     # --- 3. source -----------------------------------------------------------
     say "Getting the Nodus source ($NODUS_BRANCH of $NODUS_REPO) into $src_dir..."
     local reuse=0 url top
@@ -668,16 +760,7 @@ EOF
         [ -n "$identity_dir" ] || identity_dir="$IDENTITY_DIR"
     fi
 
-    # --- 8. clock ------------------------------------------------------------
-    local ntp=""
-    if command -v timedatectl >/dev/null 2>&1; then
-        ntp=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)
-    fi
-    if [ "$ntp" = "yes" ]; then
-        say "Clock: synchronized (NTP)."
-    else
-        warn "the clock is not shown as synchronized (NTP). A witness's question to this node carries a deadline 10 seconds ahead; a clock that is a few seconds off makes the node miss answers. Turn NTP on, for example: sudo timedatectl set-ntp true — then check that 'timedatectl' shows 'System clock synchronized: yes'."
-    fi
+    # --- 8. clock: checked in step 2b, before the build ----------------------
 
     # --- 9. firewall (new installs only) ---------------------------------------
     if [ "$mode" = "install" ]; then

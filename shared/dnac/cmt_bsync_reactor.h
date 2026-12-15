@@ -381,7 +381,10 @@ typedef struct {
     /* poolRoutine (:318-572) */
     bool                 routine_running;
     bool                 routine_dead;               /* BS-7 */
-    bool                 state_synced;               /* :318 — always false */
+    bool                 state_synced;               /* :318 — set by the offline
+                                                      * state-sync height (init_ex) */
+    bool                 offline_synced;             /* init_ex used the offline
+                                                      * height (reactor.go:86-92) */
     uint64_t             blocks_synced;              /* :334 */
     bool                 initial_commit_has_extensions; /* :344 */
     bool                 did_process;                /* :342 1-deep */
@@ -409,6 +412,25 @@ int cmt_bsync_reactor_init(cmt_bsync_reactor_t *bcR, const cmt_state_t *state,
                            bool block_sync, const uint8_t *local_addr,
                            size_t local_addr_len, const cmt_bsync_host_t *host,
                            const cmt_bsync_limits_t *limits);
+
+/**
+ * State sync (plan docs/plans/approved/2026-12-10-statesync.md §5.4 item 7):
+ * the same constructor with the reference's `offlineStateSyncHeight`
+ * argument (reactor.go:71-124, the branch at :86-92). When the block store
+ * is empty (height 0) and `offline_state_sync_height` > 0, the store height
+ * used for the agreement check and for the pool's start (`+ 1`) IS the
+ * offline height, and the reactor marks itself state-synced (reactor.go:153-
+ * 169): its consensus hand-over then skips the WAL replay (:431). With
+ * `offline_state_sync_height` 0, or a non-empty store, this is exactly
+ * `cmt_bsync_reactor_init`, which calls it with 0.
+ */
+int cmt_bsync_reactor_init_ex(cmt_bsync_reactor_t *bcR,
+                              const cmt_state_t *state, bool block_sync,
+                              const uint8_t *local_addr,
+                              size_t local_addr_len,
+                              const cmt_bsync_host_t *host,
+                              const cmt_bsync_limits_t *limits,
+                              int64_t offline_state_sync_height);
 
 /** C-only: frees the pool, the state storage and everything held. Does
  *  not call any host row. NULL is a no-op. */

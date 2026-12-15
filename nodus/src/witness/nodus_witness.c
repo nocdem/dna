@@ -12,6 +12,9 @@
 #include "witness/nodus_witness_storage_holder.h"   /* segment files (B2b-2) */
 #include "witness/nodus_witness_handlers.h"
 #include "witness/nodus_witness_v2_pools.h"  /* S7 startup check      */
+#include "witness/nodus_witness_ss_tables.h" /* state sync node tables */
+#include "witness/nodus_witness_ss_wire.h"   /* state sync reactor binding */
+#include "witness/nodus_witness_ss_fill.h"   /* state sync one-time fill */
 #include "witness/nodus_witness_v2_schema.h" /* the at-open S19 rung
                                               * (HF-7 P1b; was S18)   */
 #include "witness/nodus_witness_v2_gate.h"      /* O15B activation gate  */
@@ -1105,6 +1108,20 @@ static int witness_post_open_gate(nodus_witness_t *witness,
     if (nodus_witness_db_s20_reseed(witness) != 0) {
         fprintf(stderr, "%s: the S20 supply totals could not be seeded "
                 "for %s — refusing the database (fail closed)\n",
+                LOG_TAG, db_path);
+        sqlite3_close(witness->db);
+        witness->db = NULL;
+        return -1;
+    }
+    /* State sync (plan docs/plans/approved/2026-12-10-statesync.md §5.1.5,
+     * §5.4.5): the two node-local tables (v2_attendance_prereset,
+     * v2_evidence_body_cache) are created HERE, at database open, so that
+     * no DDL ever runs inside a boundary transaction. They are in no root
+     * and read by no block execution. A failure refuses the database like
+     * the steps around it. */
+    if (nodus_witness_db_ss_node_tables_ensure(witness) != 0) {
+        fprintf(stderr, "%s: the state sync node-local tables could not be "
+                "ensured for %s — refusing the database (fail closed)\n",
                 LOG_TAG, db_path);
         sqlite3_close(witness->db);
         witness->db = NULL;
@@ -2237,8 +2254,13 @@ static witness_bsync_t *witness_bsync_new(nodus_witness_t *witness,
     bh.switch_to_consensus                = wb_switch_to_consensus;
     lim.max_txs      = node->limits.max_txs;
     lim.max_evidence = node->limits.max_evidence;
-    if (cmt_bsync_reactor_init(&wb->r, node->state, block_sync, local_addr,
-                               local_addr_len, &bh, &lim) != CMT_OK) {
+    /* state sync: a node whose block store is empty and whose state was
+     * bootstrapped at S (the restore's durable unit wrote the offline
+     * height) resumes at S + 1 (reactor.go:86-92); every other node passes
+     * 0 and is built exactly as before */
+    if (cmt_bsync_reactor_init_ex(&wb->r, node->state, block_sync, local_addr,
+                                  local_addr_len, &bh, &lim,
+                                  node->offline_state_sync_height) != CMT_OK) {
         QGP_LOG_ERROR(LOG_TAG, "%s", "the block sync reactor could not be "
                       "built (store and state heights disagree?)");
         witness_bsync_destroy(wb);
@@ -3170,6 +3192,14 @@ int nodus_witness_init(nodus_witness_t *witness,
         }
     }
 
+    /* State sync (plan §5.2, §5.4.5): bind the statesync reactor ONLY when
+     * the host registered it (state_sync_serve / state_sync_join, both OFF by
+     * default: then this call does nothing). A bind failure is logged and
+     * leaves the node running without state sync. */
+    if (witness->p2p) {
+        (void)nodus_ss_wire_bind(witness);
+    }
+
     /* R3 W4 — the PR 3 Yol B / C6 auto-bootstrap state machine
      * (nodus_witness_bootstrap_start, DISCOVER/HAVE_CHAIN/FETCH_GENESIS)
      * stood here. It is deleted with the closed consensus lane: its
@@ -3198,6 +3228,7 @@ int nodus_witness_init(nodus_witness_t *witness,
              * host's threads and sockets here. */
             nodus_witness_p2p_free(witness->p2p);
             witness->p2p = NULL;
+            nodus_ss_wire_free(witness);
             return -1;
         }
     }
@@ -3306,6 +3337,11 @@ void nodus_witness_tick(nodus_witness_t *witness) {
          * inside (NODUS_STHOLD_TICK_MS, _EXPORT_HEIGHTS). Node-local — it
          * never writes the database. */
         nodus_witness_sthold_tick(witness);
+        /* State sync SS-R (plan 4.3 item 3): the one-time fill of the
+         * retained change pairs, on a node with state_sync_serve or
+         * state_sync_join on. Returns at once otherwise; the walk runs on
+         * its own worker thread and only bounded batches are written here. */
+        nodus_witness_ss_fill_tick(witness);
     } else {
         /* O15E Faz D — pinned-genesis joiner: pull the genesis bundle
          * while a fresh node has a pin but no successor chain yet.
@@ -3416,9 +3452,13 @@ void nodus_witness_close(nodus_witness_t *witness) {
     /* The archive holder's runtime: its open segment build is closed
      * (the partial file stays and is resumed at the next start). */
     nodus_witness_sthold_free(witness);
+    /* State sync: the fill's worker stops and joins BEFORE the host and the
+     * database go (it holds the request table; no database handle). */
+    nodus_witness_ss_fill_free(witness);
 
     nodus_witness_p2p_free(witness->p2p);
     witness->p2p = NULL;
+    nodus_ss_wire_free(witness);        /* after the host: its rows end here */
 
     /* Z-35 — the dnac_v3_block decode kept between requests (heap only). */
     nodus_witness_v3_block_cache_free(witness);

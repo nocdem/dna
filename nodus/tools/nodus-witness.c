@@ -59,6 +59,7 @@
 #include "witness/nodus_witness_read_svc.h"   /* HF-11 P4: the read service */
 #include "crypto/nodus_identity.h"
 #include "crypto/utils/qgp_log.h"
+#include "client/nodus_node_status.h"   /* the startup clock-sync warning */
 
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -383,6 +384,7 @@ int main(int argc, char **argv) {
             (int)nodus_witness_p2p_listen_port(w->p2p),
             w->p2p ? "" : " (not opened)");
     fprintf(stderr, "  IPC socket: %s\n", sock_path);
+    nodus_node_status_warn_clock("nodus-witness");
 
     /* nodus_witness_tick waits up to 50 ms in the 4004 poll — but only
      * while it runs and its p2p host exists. Without a p2p host (no

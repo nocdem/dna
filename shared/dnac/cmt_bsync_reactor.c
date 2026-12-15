@@ -140,6 +140,18 @@ int cmt_bsync_reactor_init(cmt_bsync_reactor_t *bcR, const cmt_state_t *state,
                            size_t local_addr_len, const cmt_bsync_host_t *host,
                            const cmt_bsync_limits_t *limits)
 {
+    return cmt_bsync_reactor_init_ex(bcR, state, block_sync, local_addr,
+                                     local_addr_len, host, limits, 0);
+}
+
+int cmt_bsync_reactor_init_ex(cmt_bsync_reactor_t *bcR,
+                              const cmt_state_t *state, bool block_sync,
+                              const uint8_t *local_addr,
+                              size_t local_addr_len,
+                              const cmt_bsync_host_t *host,
+                              const cmt_bsync_limits_t *limits,
+                              int64_t offline_state_sync_height)
+{
     cmt_bsync_pool_host_t ph;
     int64_t               store_height = 0;
     int64_t               start_height;
@@ -183,11 +195,21 @@ int cmt_bsync_reactor_init(cmt_bsync_reactor_t *bcR, const cmt_state_t *state,
         return CMT_FAULT;
     }
 
-    /* :83-96 — the store and the state must agree. `offlineStateSyncHeight`
-     * is always 0 in this port (no state sync, BS-9). */
+    /* :83-96 — the store and the state must agree. */
     if (host->bs_height(host->exec_ctx, &store_height) != CMT_OK) {
         cmt_bsync_reactor_free(bcR);
         return CMT_FAULT;
+    }
+    /* :86-92 — "If state sync was performed offline and the stores were
+     * bootstrapped to height H the state store's lastHeight will be H while
+     * blockstore's Height and Base are still 0": an empty store takes the
+     * offline height instead (a 0 offline height changes nothing). The node
+     * then resumed from a state-synced base, so the consensus hand-over
+     * skips the WAL replay as after an online state sync (reactor.go:153-
+     * 169 `stateSynced`, :431). */
+    if (store_height == 0 && offline_state_sync_height > 0) {      /* :86-92 */
+        store_height = offline_state_sync_height;
+        bcR->offline_synced = true;
     }
     if (state->last_block_height != store_height) {                /* :93 */
         QGP_LOG_ERROR(LOG_TAG, "state (%lld) and store (%lld) height "
@@ -252,7 +274,7 @@ int cmt_bsync_reactor_start(cmt_bsync_reactor_t *bcR)
     bcR->switch_next_ns   = now_ns +
         bcR->switch_to_consensus_ms * CMT_BSYNC_NS_PER_MS;          /* :331 */
     bcR->blocks_synced    = 0;                                     /* :334 */
-    bcR->state_synced     = false;                                 /* :142 */
+    bcR->state_synced     = bcR->offline_synced;                   /* :142 */
     bcR->did_process      = false;                                 /* :342 */
     /* :344 — initialCommitHasExtensions */
     bcR->initial_commit_has_extensions = false;

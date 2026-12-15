@@ -1008,3 +1008,19 @@ has one: 873 keys, 0 missing) and all pages now load `app.js?v=` with its curren
 and sitemap carry the new page and the two images. Before the change all 44 published files were
 byte-identical with the live root. `npm run check` passed; headless Chromium over 18 pages × 5 widths ×
 2 languages (180 runs): no overflow, no browser or request errors, menu and footer links present.
+
+**2026-12-14 — node installer makes NTP mandatory.** Operator: "Tamam, senin önerilerine devam edelim."
+(proposal: the installer installs and turns on the system time service itself and stops when the clock
+does not synchronize). `install-node.sh` step 2b (`ensure_clock_sync`, real runs only, before the build):
+already synchronized → nothing changed; a running time service → wait; an installed but stopped chrony /
+ntpsec / ntp / openntpd → `systemctl enable --now` (systemd-timesyncd is not installed next to it); none →
+`apt-get install systemd-timesyncd` when `timedatectl` reports `CanNTP` not `yes`, then
+`timedatectl set-ntp true`; at most 120 s for `NTPSynchronized=yes`, otherwise the run stops with the
+causes (UDP 123 blocked, container clock owned by the host) and "The build was not started". The old
+step 8 warning is removed. The script hash in `wiki/content.mjs` (EN and TR) is updated to the new file;
+the previous wiki hash (5425dd0f…) was already stale against the repository script (three later script
+commits had not updated it). Checks: `bash -n`; `node --test test/install-node-clock.test.mjs` 8/8
+(fake timedatectl / systemctl / apt-get, PATH isolated); `npm test` 19/19; `npm run build:portals`,
+`npm run check`; the real function on three synchronized Debian machines returned "Clock: synchronized
+(NTP)." without changing anything. Not published: the site deploy needs the operator's word.
+

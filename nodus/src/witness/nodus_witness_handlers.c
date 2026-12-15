@@ -5511,6 +5511,22 @@ int nodus_witness_v3_block_build(nodus_witness_t *w, nodus_cmt_store_t *store,
         goto done;
     }
 
+    /* the block store must hold the height on EVERY request — a cached
+     * decode of a block pruned since is never an answer.
+     * State sync (plan docs/plans/approved/2026-12-10-statesync.md §5.4
+     * item 4, U-9): this check comes BEFORE the ledger row is read. A node
+     * restored from a snapshot holds `v2_blocks` rows below its block-store
+     * base that carry FILLER columns (tx_root, domain_updates_root, ...,
+     * tx_count; plan §5.4.4) — they are never an answer here because the
+     * block store, which a restore leaves empty below S + 1, does not hold
+     * those heights, so no filler column is ever read by this handler. */
+    if (height < (uint64_t)nodus_cmt_bs_base(store) ||
+        height > (uint64_t)nodus_cmt_bs_height(store)) {
+        v3b_fail(&c, NODUS_ERR_NOT_FOUND,
+                 "block not held by this node's block store");
+        goto done;
+    }
+
     /* the ledger's row for the height */
     {
         sqlite3_stmt *st = NULL;
@@ -5542,14 +5558,6 @@ int nodus_witness_v3_block_build(nodus_witness_t *w, nodus_cmt_store_t *store,
         sqlite3_finalize(st);
     }
 
-    /* the block store must hold the height on EVERY request — a cached
-     * decode of a block pruned since is never an answer */
-    if (height < (uint64_t)nodus_cmt_bs_base(store) ||
-        height > (uint64_t)nodus_cmt_bs_height(store)) {
-        v3b_fail(&c, NODUS_ERR_NOT_FOUND,
-                 "block not held by this node's block store");
-        goto done;
-    }
     /* Z-35: the meta and the stored response are read on every request;
      * only the decoded block is kept (v3b_cache_usable says when it may
      * stand in for a fresh LoadBlock) */

@@ -1185,6 +1185,21 @@ int nodus_witness_storage_holders_at(nodus_witness_t *w, uint64_t k,
     int g = nodus_witness_storage_gen6_at(w, X);
     if (g < 0) return -1;
     if (g) {
+        /* State sync U-12 (plan docs/plans/approved/2026-12-10-statesync.md
+         * §3.3 PO-1): the frozen set of X must exist. Sets below the
+         * retention floor (B - 2E) are pruned on every node, and a restored
+         * node never held those below S - 2E: without this check the rows
+         * query answers "no holders" (rc 0, 0 rows) for such an X where a
+         * node that kept the rows would answer real holders. Absent = -1,
+         * as eligible_segments already answers. The one caller
+         * (nodus_witness_storage_holder.c, X in {H, H - E}) treats a
+         * non-zero return and an empty list identically, and both X are
+         * inside the retained window on a replaying node. */
+        nodus_storage_set_t *have = calloc(1, sizeof(*have));
+        if (!have) return -1;
+        int sg = nodus_witness_storage_set_get(w, X, have);
+        free(have);
+        if (sg != 0) return -1;
         /* the rows of k active at X: from_h <= X < to_h (or current) */
         sqlite3_stmt *st = NULL;
         if (sqlite3_prepare_v2(w->db,

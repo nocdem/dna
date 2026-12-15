@@ -328,6 +328,29 @@ int cmt_light_verify(const cmt_signed_header_t *trusted_header,
                      cmt_light_error_t *err);
 
 /**
+ * State sync R1 (docs/plans/approved/2026-12-10-statesync.md section 4.3
+ * item 2, DV-12; U-20 settled): `Verify()` WITHOUT the trusting-period
+ * check (:46-48, :105-107). Nothing else differs from `cmt_light_verify`:
+ * adjacency dispatch, verifyNewHeaderAndVals (including the future-time
+ * check, which reads the caller's `now`: R1 passes the wall clock of the
+ * joining node, the reference's own clock read), the trust-level test of
+ * the non-adjacent case and the > 2/3 test of the new set. The R1 walk
+ * calls it with trust level 2/3 (cmt_light_validate_trust_level allows
+ * [1/3, 1]). No other caller uses it: `cmt_light_verify` and the two
+ * typed entry points keep the check.
+ * @return as cmt_light_verify.
+ */
+int cmt_light_verify_no_expiry(const cmt_signed_header_t *trusted_header,
+                               cmt_validator_set_t *trusted_vals,
+                               const cmt_signed_header_t *untrusted_header,
+                               cmt_validator_set_t *untrusted_vals,
+                               cmt_time_t now,
+                               int64_t max_clock_drift,
+                               cmt_fraction_t trust_level,
+                               uint64_t block_protocol,
+                               cmt_light_error_t *err);
+
+/**
  * cometbft@v0.38.26 light/verifier.go:194-204 — `ValidateTrustLevel()`:
  * "checks that trustLevel is within the allowed range [1/3, 1] … 1/3 is
  * the minimum amount of trust needed which does not break the security

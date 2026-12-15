@@ -547,6 +547,112 @@ gossip_bad:
         }
     }
 
+    /* State sync SS-1 (plan docs/plans/approved/2026-12-10-statesync.md
+     * §5.1 items 3 and 7) - the snapshot producer's node settings
+     * (nodus_witness.h nodus_witness_config_t snapshot_interval_epochs /
+     * snapshot_keep). Absent = 0 = snapshot production OFF (the default:
+     * no worker, no extra connection, no file). `snapshot_interval_epochs`
+     * I > 0 produces a snapshot at every epoch boundary S with
+     * (S / E) % I == 0; `snapshot_keep` finished snapshots stay on disk
+     * (absent or 0 = 1 once production is on). A non-integer, negative or
+     * over-width value refuses the start. Never a consensus input - nodes
+     * may differ. */
+    {
+        static const char *const keys[2] = {"snapshot_interval_epochs",
+                                            "snapshot_keep"};
+        unsigned *dst[2] = {&cfg->witness.snapshot_interval_epochs,
+                            &cfg->witness.snapshot_keep};
+        for (int k = 0; k < 2; k++) {
+            if (!json_object_object_get_ex(root, keys[k], &val)) continue;
+            int64_t v = json_object_get_int64(val);
+            if (!json_object_is_type(val, json_type_int) || v < 0 ||
+                v > UINT32_MAX) {
+                QGP_LOG_ERROR(LOG_TAG_CFG, "%s must be an integer 0..%u "
+                              "(snapshot_interval_epochs 0 = snapshot "
+                              "production is off)", keys[k],
+                              (unsigned)UINT32_MAX);
+                json_object_put(root);
+                return -1;
+            }
+            *dst[k] = (unsigned)v;
+        }
+    }
+
+    /* State sync SS-2 / SS-4 (plan §5.2, §5.4.5): the statesync reactor on
+     * channels 0x60 / 0x61 (nodus_witness.h nodus_witness_config_t
+     * state_sync_serve / state_sync_join). Both default false = no reactor and
+     * a byte-identical NodeInfo. A non-boolean value refuses the start.
+     * Never a consensus input - nodes may differ. */
+    {
+        static const char *const keys[2] = {"state_sync_serve",
+                                            "state_sync_join"};
+        bool *dst[2] = {&cfg->witness.state_sync_serve,
+                        &cfg->witness.state_sync_join};
+        for (int k = 0; k < 2; k++) {
+            if (!json_object_object_get_ex(root, keys[k], &val)) continue;
+            if (!json_object_is_type(val, json_type_boolean)) {
+                QGP_LOG_ERROR(LOG_TAG_CFG, "%s must be true or false",
+                              keys[k]);
+                json_object_put(root);
+                return -1;
+            }
+            *dst[k] = json_object_get_boolean(val) ? true : false;
+        }
+    }
+
+    /* State sync SS-R manual root (plan §4.3 items 5 and 6, K25-1): the
+     * operator's own root, nodus.json "state_sync_trust_height" (an integer
+     * >= 1) together with "state_sync_trust_hash" (128 hex characters, the
+     * 64-byte SHA3-512 block hash at that height) - either alone, or a
+     * malformed value, refuses the start. "state_sync_backwards_cap" (an
+     * integer >= 1) bounds the backwards walk of a root above the snapshot
+     * (absent = the compiled default). Absent = the automatic root. Only
+     * read with state_sync_join on. Never a consensus input. */
+    {
+        struct json_object *vh = NULL, *vx = NULL;
+        bool have_h = json_object_object_get_ex(root, "state_sync_trust_height",
+                                                &vh);
+        bool have_x = json_object_object_get_ex(root, "state_sync_trust_hash",
+                                                &vx);
+        if (have_h != have_x) {
+            QGP_LOG_ERROR(LOG_TAG_CFG, "state_sync_trust_height and "
+                          "state_sync_trust_hash go together");
+            json_object_put(root);
+            return -1;
+        }
+        if (have_h) {
+            int64_t th = json_object_get_int64(vh);
+            const char *hx = json_object_is_type(vx, json_type_string)
+                                 ? json_object_get_string(vx) : NULL;
+            bool ok = json_object_is_type(vh, json_type_int) && th >= 1 &&
+                      hx && strlen(hx) == 128 &&
+                      strspn(hx, "0123456789abcdefABCDEF") == 128;
+            if (!ok) {
+                QGP_LOG_ERROR(LOG_TAG_CFG, "state_sync_trust_height must be "
+                              "an integer >= 1 and state_sync_trust_hash 128 "
+                              "hex characters");
+                json_object_put(root);
+                return -1;
+            }
+            for (int i = 0; i < 64; i++) {
+                char b[3] = { hx[i * 2], hx[i * 2 + 1], 0 };
+                cfg->witness.state_sync_trust_hash[i] =
+                    (uint8_t)strtoul(b, NULL, 16);
+            }
+            cfg->witness.state_sync_trust_height = (uint64_t)th;
+        }
+        if (json_object_object_get_ex(root, "state_sync_backwards_cap", &val)) {
+            int64_t cap = json_object_get_int64(val);
+            if (!json_object_is_type(val, json_type_int) || cap < 1) {
+                QGP_LOG_ERROR(LOG_TAG_CFG, "state_sync_backwards_cap must be "
+                              "an integer >= 1");
+                json_object_put(root);
+                return -1;
+            }
+            cfg->witness.state_sync_backwards_cap = (uint64_t)cap;
+        }
+    }
+
     /* Component split S3 (nodus_server.h witness_external). Default
      * false = the in-process witness; a non-boolean value refuses the
      * start, like addr_history_index. nodus-witness requires it to be

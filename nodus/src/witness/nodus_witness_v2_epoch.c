@@ -11,6 +11,7 @@
  */
 
 #include "witness/nodus_witness_v2_epoch.h"
+#include "witness/nodus_witness_ss_tables.h" /* state sync: attendance capture */
 #include "witness/nodus_witness_v2_econ.h"   /* O15J Faz 2 — settlement */
 #include "witness/nodus_witness_v2_slash.h"  /* HF-10 WP3: step 1d      */
 #include "witness/nodus_witness_validator.h"
@@ -1889,6 +1890,54 @@ static int v2ep_attendance_digest(nodus_witness_t *w, uint64_t epoch_start) {
     return 0;
 }
 
+/* ── state sync (plan docs/plans/approved/2026-12-10-statesync.md §5.1.5,
+ * K24 item 3): the pre-reset attendance capture ───────────────────────────
+ * Copies the `v2_attendance` rows EXACTLY as the digest just read them into
+ * the node-local `v2_attendance_prereset`, replacing the previous boundary's
+ * copy. Runs between the digest and the reset (the only moment the epoch's
+ * counts still exist), inside the boundary transaction. The table is in no
+ * root and read by no block execution: it changes no state root, vote or
+ * block validity. The snapshot producer streams it as the A* attendance
+ * section; the restorer checks its digest against the rooted
+ * `v2_attendance_epoch(S - E)` row and then applies the reset.
+ * The table is created at database open (witness_post_open_gate ->
+ * nodus_witness_db_ss_node_tables_ensure): no DDL runs inside the boundary
+ * transaction, and a database without the table fails the boundary here
+ * ("no such table" in the log) instead of creating it. */
+static int v2ep_attendance_capture(nodus_witness_t *w,
+                                   uint64_t boundary_height) {
+    char *err = NULL;
+    if (sqlite3_exec(w->db, "DELETE FROM v2_attendance_prereset", NULL, NULL,
+                     &err) != SQLITE_OK) {
+        QGP_LOG_ERROR(LOG_TAG, "attendance capture clear failed: %s",
+                      err ? err : "?");
+        if (err) sqlite3_free(err);
+        return -1;
+    }
+    sqlite3_stmt *ins = NULL;
+    if (sqlite3_prepare_v2(w->db,
+            "INSERT INTO v2_attendance_prereset "
+            "(voter_id, signed_count, last_signed_height, boundary_height) "
+            "SELECT voter_id, signed_count, last_signed_height, ?1 "
+            "FROM v2_attendance ORDER BY voter_id ASC", -1, &ins, NULL)
+        != SQLITE_OK) {
+        QGP_LOG_ERROR(LOG_TAG, "attendance capture prepare failed: %s",
+                      sqlite3_errmsg(w->db));
+        return -1;
+    }
+    sqlite3_bind_int64(ins, 1, (sqlite3_int64)boundary_height);
+    int rc = sqlite3_step(ins);
+    sqlite3_finalize(ins);
+    if (rc != SQLITE_DONE) {
+        QGP_LOG_ERROR(LOG_TAG, "attendance capture insert failed at "
+                      "boundary %llu (rc=%d): %s",
+                      (unsigned long long)boundary_height, rc,
+                      sqlite3_errmsg(w->db));
+        return -1;
+    }
+    return 0;
+}
+
 /* ── tokenomics-v3 P1: the attendance reset ───────────────────────────
  * `signed_count` only — `last_signed_height` is the P2 watermark Rule N
  * needs at the NEXT boundary and is never reset. MUST run AFTER the
@@ -2362,6 +2411,14 @@ static int v2ep_boundary(nodus_witness_t *w, uint64_t global_height,
     if (fault && fault(fault_ud, NODUS_V2_EPST_ATTENDANCE_DIGEST,
                        UINT32_MAX))
         return -2;
+
+    /* state sync (K24 item 3): keep the rows the digest just covered, in
+     * the node-local table, before the reset zeroes them. */
+    if (v2ep_attendance_capture(w, global_height) != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "attendance capture failed at boundary %llu",
+                      (unsigned long long)global_height);
+        return -2;
+    }
 
     /* ── ATTENDANCE RESET (tokenomics-v3 P1) ──────────────────────────
      * The ONLY writer of this reset on this lane — every node enters the

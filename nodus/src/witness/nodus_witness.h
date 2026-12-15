@@ -147,6 +147,44 @@ typedef struct {
      * Node-local, never a consensus input. */
     unsigned read_service_readers;
     unsigned read_service_queue;
+    /* State sync SS-1 (plan docs/plans/approved/2026-12-10-statesync.md
+     * §5.0, §5.1 items 3 and 7) - the snapshot producer's node settings.
+     * `snapshot_interval_epochs` I: a snapshot is produced at the epoch
+     * boundaries S with (S / E) % I == 0; 0 = snapshot production OFF (the
+     * zero-initialised default: a node that is not configured creates no
+     * worker, opens no extra connection and writes no file).
+     * `snapshot_keep`: finished snapshots kept on disk (0 is taken as 1 when
+     * production is on). Node-local, never a consensus input - nodes may
+     * differ. The config loader reads them (tools/nodus_node_config.c
+     * :547-575, nodus.json keys of the same names); state_sync_serve /
+     * state_sync_join are read at :580-590. */
+    unsigned snapshot_interval_epochs;
+    unsigned snapshot_keep;
+    /* State sync SS-2 / SS-4 (plan §5.2, §5.4): the statesync reactor on
+     * channels 0x60 / 0x61 (nodus_witness_p2p.h). BOTH default OFF; with both
+     * OFF the host registers no reactor and lists no channel it does not list
+     * today (its NodeInfo is byte-identical). `state_sync_serve`: serve the
+     * snapshots on disk (sensible together with snapshot_interval_epochs);
+     * `state_sync_join`: a pinned joiner tries a state sync before block sync
+     * from genesis (nodus_witness_ss_wire.h). Node-local, never a consensus
+     * input; nodus.json "state_sync_serve" / "state_sync_join" (booleans). */
+    bool state_sync_serve;
+    bool state_sync_join;
+    /* State sync SS-R manual root (plan §4.3 items 5 and 6, K25-1: the
+     * operator's own root; nodus.json "state_sync_trust_height" /
+     * "state_sync_trust_hash"; the plan's `--trust-height` / `--trust-hash`
+     * as node settings). `state_sync_trust_height` 0 = none (the automatic
+     * root R1 is used); otherwise the 64-byte block hash at that height,
+     * which the loader refuses to take alone. A manual root is also the way out of a join
+     * that stopped (an attack lock or an unresolved conflict). Only read
+     * with state_sync_join on. Node-local, never a consensus input. */
+    uint64_t state_sync_trust_height;
+    uint8_t  state_sync_trust_hash[64];
+    /* The longest backwards walk of a manual root above S, in headers
+     * (plan §4.3 item 6: snapshot interval x E + E); 0 = the compiled
+     * default of nodus_witness_ss_wire.c. nodus.json
+     * "state_sync_backwards_cap". */
+    uint64_t state_sync_backwards_cap;
 } nodus_witness_config_t;
 
 /* The compiled defaults of the settings above. The refusal budget (16), the
@@ -659,6 +697,11 @@ typedef struct nodus_witness {
      *  latch - 1 once the FAULTED status could not be written. Node-local
      *  memory only; never read by any consensus path. */
     int         hf9_shadow_latched;
+    /** State sync SS-1 (nodus_witness_ss_worker.h): the snapshot producer
+     *  worker - NULL when snapshot production is off (the default). Created
+     *  and freed by nodus_witness_cmt_node.c next to the block-saved hook
+     *  that feeds it; node-local, never read by a consensus path. */
+    struct nodus_ss_worker *ss_worker;
     /** HF-9 WP6 (nodus_witness_state_proof.h): the `dnac_state_proof`
      *  service - NULL = not enabled (every request is answered
      *  NODUS_ERR_RATE_LIMITED before any read; plan §17: no numeric limit is
@@ -936,7 +979,50 @@ typedef struct nodus_witness {
         char     excl[NODUS_V2_JOIN_EXCLUDE_MAX][NODUS_V2_JOIN_ID_CAP];
         int      n_excl;
         int      excl_next;
+        /* State sync (nodus_witness_ss_wire.h; only with the node setting
+         * `state_sync_join`): a state sync attempt is running between the
+         * complete bundle and its adoption. `ss_tried` = one attempt per
+         * process (a failure falls back to today's adoption for good). */
+        bool     ss_active;
+        bool     ss_tried;
+        uint64_t ss_start_ms;
+        /* The verified genesis-only database derived BEFORE the attempt
+         * and kept until the attempt ends (nodus_witness_v2_join.h); NULL
+         * without state sync. Heap, freed by the join code. */
+        struct nodus_v2_join_derived *ss_derived;
+        /* The attempt's run object (nodus_witness_ss_jrun.h); NULL when no
+         * attempt is running. */
+        struct nss_jrun *ss_run;
     } v2_join;
+    /** State sync: the ABCI application bound to the p2p statesync reactor
+     *  (serving and/or joining); NULL = none (the default). Owned by the
+     *  witness, freed in nodus_witness_close. */
+    struct nodus_ss_app *ss_app;
+    /** State sync AD-5 serving (nodus_witness_read_svc.h, "AD-5 serving"):
+     *  the reader pool that builds the light-block range answers of channel
+     *  0x62 off the consensus loop. NULL until the node setting
+     *  state_sync_serve is on and the database is file-backed. */
+    struct nodus_ss_bf_svc *ss_bf_svc;
+    const void *ss_bf_db_seen;
+    /** State sync 0x60 / 0x61 serving (nodus_witness_read_svc.h, "0x60 / 0x61
+     *  serving"): the worker pool that reads snapshot files and builds the
+     *  answers off the consensus loop. NULL until the node setting
+     *  state_sync_serve is on and the snapshot directory is known. */
+    struct nodus_ss_serve_svc *ss_serve_svc;
+    bool ss_serve_tried;       /* one start attempt per witness lifetime */
+    /** State sync AD-6 client (nodus_witness_ss_bfclient.h): the joiner's
+     *  outstanding 0x62 requests; NULL when no attempt is running. */
+    struct nss_bf_client *ss_bf_client;
+    /** State sync SS-R retention (nodus_witness_ss_r1store.h): the database
+     *  handle whose retained-pair table has been ensured (one ensure per
+     *  handle); NULL = none. Set by the retention tick on EVERY node (the
+     *  tick is not tied to state_sync_serve / state_sync_join; only the
+     *  one-time fill is). */
+    const void *ss_r1_db_seen;
+    /** State sync SS-R one-time fill (nodus_witness_ss_fill.h): the loop's
+     *  control block, created at the first tick with state_sync_serve or
+     *  state_sync_join on; NULL otherwise. Freed by nodus_witness_close. */
+    struct nss_fill *ss_fill;
 
     /* ── FLEET-TM-R3 W3 package C2a — the cometbft server binding ──────
      *

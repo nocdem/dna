@@ -7,6 +7,7 @@
  */
 
 #include "witness/nodus_witness_v2_schema.h"
+#include "witness/nodus_witness_ss_tables.h"  /* state sync node-local tables */
 #include "dnac/ledger_roots_v2.h"   /* DNA_V2_STORAGE_ACTIVE / EXITING */
 
 #include <sqlite3.h>
@@ -4006,6 +4007,58 @@ static int s22_create(nodus_witness_t *w) {
 int nodus_witness_db_s22_shape_ok(nodus_witness_t *w) {
     if (!w || !w->db) return -1;
     return s22_shape_ok(w);
+}
+
+/* ── State sync node-local tables (plan docs/plans/approved/2026-12-10-
+ * statesync.md §3.2 rows v2_attendance_prereset / v2_evidence_body_cache,
+ * §5.1.5, §5.4.5). NOT a schema rung: both tables are in no root and read by
+ * no block execution, and a rung (S23) would have to be accepted by every
+ * `ver != S22` comparer of the apply path. They are created idempotently at
+ * database open (witness_post_open_gate in nodus_witness.c), never inside a
+ * boundary or restore transaction. ─────────────────────────────────────── */
+
+/* The pre-reset attendance rows of the LATEST epoch boundary (K24 item 3).
+ * One boundary at a time: every row carries the boundary height it was
+ * captured at. */
+static const char *V2_SS_ATTENDANCE_PRERESET_DDL =
+    "CREATE TABLE IF NOT EXISTS v2_attendance_prereset ("
+    "  voter_id BLOB NOT NULL PRIMARY KEY CHECK(typeof(voter_id)='blob' AND "
+    "length(voter_id)=32),"
+    "  signed_count INTEGER NOT NULL CHECK(typeof(signed_count)='integer'),"
+    "  last_signed_height INTEGER NOT NULL CHECK("
+    "typeof(last_signed_height)='integer'),"
+    "  boundary_height INTEGER NOT NULL CHECK("
+    "typeof(boundary_height)='integer' AND boundary_height >= 0)"
+    ") WITHOUT ROWID";
+
+/* The verified duplicate-vote evidence bodies a RESTORED node received
+ * (AD-7); `height` is the evidence's own height (the pruning column). */
+static const char *V2_SS_EVIDENCE_BODY_CACHE_DDL =
+    "CREATE TABLE IF NOT EXISTS v2_evidence_body_cache ("
+    "  hash BLOB NOT NULL PRIMARY KEY CHECK(typeof(hash)='blob' AND "
+    "length(hash)=64),"
+    "  height INTEGER NOT NULL CHECK(typeof(height)='integer' AND "
+    "height >= 0),"
+    "  bytes BLOB NOT NULL CHECK(typeof(bytes)='blob')"
+    ") WITHOUT ROWID";
+
+int nodus_witness_db_ss_reseed_totals(nodus_witness_t *w) {
+    if (!w || !w->db) return -1;
+    if (sqlite3_get_autocommit(w->db)) return -1;      /* inside a txn only */
+    if (exec_sql(w, V2_S20_SUPPLY_RESEED_SQL) != 0) return -1;
+    return exec_sql(w, V2_S21_TOTALS_RESEED_SQL);
+}
+
+int nodus_witness_db_ss_node_tables_ensure(nodus_witness_t *w) {
+    if (!w || !w->db) return -1;
+    if (exec_sql(w, V2_SS_ATTENDANCE_PRERESET_DDL) != 0) return -1;
+    if (exec_sql(w, V2_SS_EVIDENCE_BODY_CACHE_DDL) != 0) return -1;
+    /* a same-name table of another definition is refused, never adopted */
+    if (table_ddl_exact(w, "v2_attendance_prereset",
+                        V2_SS_ATTENDANCE_PRERESET_DDL) != 1) return -1;
+    if (table_ddl_exact(w, "v2_evidence_body_cache",
+                        V2_SS_EVIDENCE_BODY_CACHE_DDL) != 1) return -1;
+    return 0;
 }
 
 int nodus_witness_db_s22_trie_capture(nodus_witness_t *w, int *capture) {

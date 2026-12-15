@@ -26,8 +26,9 @@
  *      node now starts with this genesis" is to run, right here, the
  *      SAME construction a process start runs. From the next tick on it
  *      is an ordinary successor node whose catch-up runs through the
- *      consensus reactor's own stored-part gossip — there is no
- *      blocksync in this port (D-23 rev 7 item 18).
+ *      block-sync reactor (cmt_bsync_reactor, built by witness_bsync_new
+ *      in nodus_witness.c; D-23 rev 7 item 18 predates its wiring) and,
+ *      once caught up, the consensus reactor's stored-part gossip.
  *
  * THE PIN IS THE ONLY TRUST ANCHOR, and it is LOCAL: it arrives through
  * node configuration / CLI (nodus_server_config.v2_genesis_pin, handed
@@ -82,6 +83,41 @@ int nodus_witness_v2_join_active(nodus_witness_t *w);
  * Called from the witness tick.
  */
 void nodus_witness_v2_join_tick(nodus_witness_t *w);
+
+/* ── state sync (plan docs/plans/approved/2026-12-10-statesync.md §5.4.5) ──
+ * The adoption in two halves. `derive` re-derives the genesis from the
+ * complete bundle against the local pin and KEEPS the verified
+ * database in a scratch directory (`w->v2_join.ss_derived`); today's
+ * adoption and the fallback of a failed state sync attempt install that
+ * database unchanged, a verified state sync installs the restored
+ * database instead. Used only by nodus_witness_ss_wire.c. */
+typedef struct nodus_v2_join_derived {
+    char    scratch_dir[512];   /* <data>/.v2join.tmp, holds the database    */
+    char    genesis_path[512];  /* the verified genesis-only database        */
+    char    real_path[512];     /* where the adopted database goes           */
+    uint8_t chain32[32];        /* the chain id the derivation produced      */
+    bool    valid;              /* the scratch directory still holds it      */
+} nodus_v2_join_derived_t;
+
+/** Derive and verify; 0 = `*out` points at the derivation held in
+ *  `w->v2_join.ss_derived`; -1 = the bundle did not re-derive to the pin
+ *  (nothing kept). Requires the complete bundle (the join is active). */
+int nodus_witness_v2_join_derive(nodus_witness_t *w,
+                                 nodus_v2_join_derived_t **out);
+
+/** Drop the held derivation and its scratch directory (an attempt that ends
+ *  with no adoption and no fallback). */
+void nodus_witness_v2_join_derived_release(nodus_witness_t *w);
+
+/** The join ends without an adoption and without a fault (an attack lock or
+ *  an unresolved conflict): the joiner is deactivated and the bundle
+ *  dropped; the caller releases the derivation. */
+void nodus_witness_v2_join_halt(nodus_witness_t *w);
+
+/** Install the restored database at `restore_path`; see the .c comment.
+ *  0 installed, -1 not installed (fall back), -2 local fault (halted). */
+int nodus_witness_v2_join_install_restored(nodus_witness_t *w,
+                                           const char *restore_path);
 
 /** Whether `peer_id` is excluded as a genesis-bundle source for the rest
  *  of this join attempt (its total changed, it refused or left

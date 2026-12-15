@@ -75,7 +75,7 @@ rollout must cover every node in the observed current deployment.
 | HF-7 the roots generation (nodus 0.26.17; param 22 `RULESET_GEN_ROOTS`, rule-set generation 5 — **in force since 282684**, voted in 281957) — a binary that carries witness schema **S19** (`v2_replay` + `v2_domain_heads.last_upd_hash`; the generation-5 edge refuses any other schema) | Expected: **Rolling**, one node at a time, every node through **§4.1** as for HF-5 / HF-6 (S19 is a schema migration). The `RULESET_GEN_ROOTS` vote is a §2.2 procedure, ONLY after 7/7 run the new binary and their D5 startup lines are identical: `HF-7 rule-set generation 5 vote D5 0x6f4c60640dd57094 (param 22 RULESET_GEN_ROOTS, switch spec v1), built from git commit …` (printed after the HF-6 D4 line by `nodus_witness.c`; an EVM-enabled build re-derives D5 at start and refuses to start on a mismatch) |
 | HF-9 the keyed-trie generation (rule-set generation 6; param 24 `RULESET_GEN_TRIE`, param 25 `STORAGE_COPIES`) — nodus 0.26.35 (operator 2026-11-08: "versiyonu güncelle") — **VOTED in 621821, IN FORCE from 639200** (edge at the end of 639199, 2026-11-10 10:59:48Z; edge line, roots 639198-639202 and the 639360 boundary line identical 8/8, read 2026-11-10 11:28Z) (operator 2026-11-09: "2 epoc sonra oylama yapip alalim canliya hf9 u", then "gönder onaylıyorum.") — a binary that carries witness schema **S20** (supply running totals, the keyed-trie tables, the 24 dirty-capture triggers, the retained-assignment tables; `nodus_witness_v2_schema.h`) | Expected: **Rolling**, one node at a time, every node through **§4.1** as for HF-5 / HF-6 / HF-7 (S20 is a schema migration: the previous binary does not open an S20 database, so each node needs its pre-S20 data-directory copy before the new binary starts). The `RULESET_GEN_TRIE` vote is a §2.2 procedure ("HF-9" below), ONLY after every node runs the new binary and their D6 startup lines are identical: `HF-9 rule-set generation 6 vote D6 0x1f12a7f0b824ae45 (param 24 RULESET_GEN_TRIE, switch spec v1), built from git commit …` (printed after the HF-7 D5 line by `nodus_witness.c`; an EVM-enabled build re-derives D6 at start and refuses to start on a mismatch), and after the shadow window below |
 | HF-10 the slash generation (rule-set generation 7; param 26 `RULESET_GEN_SLASH`) — a binary that carries witness schema **S21** (`v2_slash_record`, `v2_evidence_committed`, `v2_evidence_pending`, the second capture gate `v2_trie_state_g7`, `v2_trie_dirty2`, 18 further dirty-capture triggers, `v2_validator_totals`; `nodus_witness_v2_schema.h`). Release: nodus 0.26.37 / DNAC 0.22.4 (operator 2026-12-08: "hardfork bitirelim once"). **VOTED in 1163263, IN FORCE from 1190000** ("Live hard forks" below). | Expected: **Rolling**, one node at a time, every node through **§4.1** as for HF-9 (S21 is a schema migration: the previous binary does not open an S21 database, so each node needs its pre-S21 data-directory copy before the new binary starts). The `RULESET_GEN_SLASH` vote is a §2.2 procedure ("HF-10" below), ONLY after every node runs the new binary and their D7 startup lines are identical: `HF-10 rule-set generation 7 vote D7 0x<16 hex> (param 26 RULESET_GEN_SLASH, switch spec v1, epoch length <E>), built from git commit …` (printed after the HF-9 D6 line by `nodus_witness.c`; an EVM-enabled build re-derives D7 at start and refuses to start on a mismatch). Before the vote the new binary decides every block as the previous one (the second gate is 0, the evidence pool is inert, phase 6d' and step 1d do not run) |
-| HF-11 the governance generation (rule-set generation 8; param 27 `RULESET_GEN_GOV`, value D8) — nodus 0.26.38 / DNAC 0.22.5, a binary that carries witness schema **S22** (governance tables; the previous binary refuses an S22 database, `nodus_witness_v2_schema.c` "unknown schema version"). **VOTED in 1190570, effective 1208000** ("Live hard forks" below). | Expected: **Rolling**, one node at a time, every node through **§4.1** (pre-S22 data-directory copy before the new binary starts). The param-27 vote ONLY after every node runs 0.26.38 (the last `Nodus v0.26.38 running` line on every node, same commit); this binary prints no D8 startup line (D4-D7 lines only), so the pre-vote comparison is the version line and commit. Procedure: "Procedure from rule-set generation 8 (HF-11)" below. |
+| HF-11 the governance generation (rule-set generation 8; param 27 `RULESET_GEN_GOV`, value D8) — nodus 0.26.38 / DNAC 0.22.5, a binary that carries witness schema **S22** (governance tables; the previous binary refuses an S22 database, `nodus_witness_v2_schema.c` "unknown schema version"). **VOTED in 1190570, IN FORCE from 1208000** ("Live hard forks" below). | Expected: **Rolling**, one node at a time, every node through **§4.1** (pre-S22 data-directory copy before the new binary starts). The param-27 vote ONLY after every node runs 0.26.38 (the last `Nodus v0.26.38 running` line on every node, same commit); this binary prints no D8 startup line (D4-D7 lines only), so the pre-vote comparison is the version line and commit. Procedure: "Procedure from rule-set generation 8 (HF-11)" below. |
 | Logging, metrics, non-consensus tooling | Rolling, one node at a time |
 
 **Why activation coordination matters:** during a rolling window the cluster runs mixed
@@ -746,6 +746,87 @@ actually produced; a 128-hex value is refused outright. `--derive-v2-genesis` an
 mutually exclusive and the binary refuses both together — deriving and joining
 are opposite intents.
 
+### Joining by state sync instead of replaying from block 1 (optional, off by default)
+
+Plan `docs/plans/approved/2026-12-10-statesync.md`; design and tests:
+`ARCHITECTURE.md` section 20. A joiner that has the pin above can restore a
+snapshot of the chain taken by other nodes at an epoch boundary S, fetch the
+evidence window below S, and block-sync only from S + 1. Nothing changes in the
+chain rules for a node with both settings off: it registers no state sync
+channel, starts no state sync thread, writes no snapshot file, and runs the join
+above unchanged. It does keep three node-local tables that no root, vote or
+block validity reads: when its database opens it creates `v2_attendance_prereset`
+(each epoch boundary copies the attendance counts into it, inside the boundary
+transaction) and `v2_evidence_body_cache` (function `nodus_witness_db_ss_node_tables_ensure`, defined in
+`nodus_witness_v2_schema.c` and called from `nodus_witness.c` at database open), and on every witness tick, whatever
+the two settings say (plan 4.3 item 3), the retention tick keeps the
+validator-set change-height light blocks it still holds in the table `cmt_ss_r1`
+(`nodus_witness_ss_r1store.c`). This section was written from the source as
+built; it has not been run on a live chain.
+
+**Settings** (`nodus.json`, node-local, all default off; a malformed value
+refuses the start):
+
+| Key | On whom | Meaning |
+|---|---|---|
+| `state_sync_serve` | the nodes that serve | registers channels 0x60 / 0x61 / 0x62: serves snapshots and the light-block range, and keeps the retained validator-set change pairs |
+| `snapshot_interval_epochs` = I, `snapshot_keep` = K | the nodes that produce | a snapshot at every boundary S with (S / E) % I == 0, K of them kept on disk under `<data dir>/snapshots/<S>/` (`meta`, `chunk.<i>`); 0 = no production |
+| `state_sync_join` | the joiner | try a state sync before block sync from genesis |
+| `state_sync_trust_height` + `state_sync_trust_hash` | the joiner, optional | the operator's own root (below); both or neither |
+| `state_sync_backwards_cap` | the joiner, optional | the longest backwards walk of a manual root above S (default 25 x E) |
+
+A snapshot is produced only at S % E == 0, only for S >= B1 + 2E (B1 = the first
+generation-6 boundary) and only at a rule-set generation of 7 or higher (plan
+5.1.3). The joiner needs at least two connected peers that list channel 0x62 (a
+primary and a witness), and free disk for the restore database, which is built
+in `<data dir>/.v2join.restore` and is about the size of the chain state.
+
+**Procedure.**
+
+1. On the serving nodes set `state_sync_serve`, `snapshot_interval_epochs`
+   and `snapshot_keep`; restart (a settings change takes effect at the next
+   start). A snapshot appears after the next qualifying boundary:
+   `ls <data dir>/snapshots/*/meta`.
+2. On the joiner: an empty data directory, the pin (`--v2-genesis-pin`, see
+   above) and `"state_sync_join": true`. The joiner pulls the genesis bundle as
+   before, derives and verifies the genesis-only database against the pin, and
+   keeps it in `.v2join.tmp` as the fallback. It then chooses its root (below),
+   restores the snapshot, backfills the evidence window, writes the durable
+   unit and installs the restored database; block sync continues at S + 1.
+   One attempt is made per process start.
+3. Read the node log for the outcome (below).
+
+**Where the root comes from.** In this order: the manual root, else the light
+block stored by an earlier attempt (`<data dir>/state_sync_light.db`), else the
+automatic root: a walk from the pinned genesis document that follows every
+validator-set change forward and is checked against every connected peer that
+answers (plan 4.3, 4.4). The automatic root needs no setting. A manual root is
+the operator's own: `state_sync_trust_height` = a height H, and
+`state_sync_trust_hash` = the 128 hex characters of the SHA3-512 header hash of
+block H, taken from a node the operator trusts and NOT from the joiner's peers,
+for example `sqlite3 <that node's witness db> "SELECT lower(hex(block_id)) FROM
+v2_blocks WHERE global_height = <H>"`. A root at or below S must be younger
+than the 48-hour trusting period; a root above S is reached backwards, counted
+against `state_sync_backwards_cap`. A root the primary does not confirm is
+refused ("the manual root was refused by the light client") and the attempt
+falls back, below.
+
+**Outcomes and what to do** (log lines of the node; the same path logs a reason
+for every one):
+
+| Outcome | Log line | Disk | What the operator does |
+|---|---|---|---|
+| Restored | `the restored database is adopted: block sync continues at the snapshot height + 1` | the node holds the chain from S (its evidence window below S is backfilled) | nothing; it block-syncs to the tip |
+| Fell back | `state sync ended (<reason>): falling back to block sync from genesis` | the genesis-only database is adopted as without state sync | nothing is required; the join continues as it always did. The reason names what failed (no snapshot taken within the 5-minute discovery budget, no peer, a failed fetch, a failed restore check, no answering witness, a stale snapshot, a failed finish). One attempt per start: restart the node to try again |
+| ATTACK | `STATE SYNC ATTACK: two chains verify from the pinned genesis ...` | `state_sync_attack.lock` in the data directory; nothing adopted | the node stops joining and refuses to join at every restart. Two validly signed chains exist from the pinned genesis: investigate the peers and the pin before anything else. The way out is the operator's own root: set `state_sync_trust_height` / `_hash` (the lock is then ignored for that root) or, only after the investigation, delete the file. With a manual root, the light client's own store lock is the lock |
+| UNRESOLVED | `STATE SYNC UNRESOLVED CONFLICT: a witness holds another header ...` | `state_sync_unresolved.record`; nothing adopted, no lock | a peer holds a conflicting header and could not be examined within the bounded attempts (a silent or pruned peer that conflicts). Restart to try again, or give a manual root. The record names the height and the peer index |
+
+A peer that does not answer the range request is not counted as a witness for
+the automatic root; a conflicting peer that cannot be examined is the
+UNRESOLVED case. A node that restarts after a killed attempt removes the
+leftovers of that attempt (`.v2join.restore`, `.v2join.tmp`) itself; no manual
+deletion is needed.
+
 ---
 
 ## 2. Stop-all deploy
@@ -864,7 +945,7 @@ time; text names the vote block and the effective block), plus the Wiki fork lis
 | **HF EVM-ML-DSA** — the ML-DSA hard fork (**VOTED in 306182, effective 306911**, row identical 8/8; named by the operator 2026-10-22, "bunun adı da hf evm-ms-dsa olsun" — a name, not a number, so "HF-9" stays the keyed-tree fork; decision `docs/plans/decisions/2026-10-21-mldsa87-evm-precompile.md`) | from H a call to the tag address `0x66e24906…9cce` runs the ML-DSA-87 verification precompile (fixed context `nodus.evm.attest.v1`, 25 000 + 12 gas per 32-byte message word, message ≤ 65 536 B, output = the signer's 32-byte address or empty); below H the address is an ordinary account. Route B: the EVM rule-set tuple stays v2, no generation switch, no edge procedure. Grace ERGONOMIC 720 blocks (operator, 2026-10-21). Binaries on every node BEFORE the vote; the activation height is put to the operator first. Stateful vote rules (`nodus_witness_chain_config.c`, `CC_PARAM_MLDSA_ACTIVE`): (a) single use — any committed param-23 row refuses every further vote; (b) generation 3 (EVM) or later in force; (c) H − 1 not an epoch boundary. Every node logs `ML-DSA-87 precompile vote D 0x6994c9b548381d5c (param 23 MLDSA_ACTIVE)` at start-up after re-deriving D from its compiled precompile constants (it refuses to start on a mismatch) — compare that line 8/8 before the vote. Harness: `nodus/tests/integration/stagef/tests/test_cmt_mldsa.sh` (standalone, ONE short-epoch build; **PASS 2026-10-22** at E15; its README row lists what it does not cover — generation 3 only, no OLD/NEW rolling upgrade) | 23 `MLDSA_ACTIVE` | 7607927450973511004 (0x6994c9b548381d5c, `DNAC_CFG_MLDSA_ACTIVE_D`; tag `NDS.MLDSAACT.v1` and the 115-byte preimage DECIDED by the operator 2026-10-22; the oracle `shared/dnac/tests/nodus_mldsa_activation_oracle.py` is SELF-DERIVED, re-derived independently from the decision text 2026-10-22 — MATCH) | 306182 | 306911 | 0.26.22 | `884DAC93662229BE` |
 | **HF-9** — the keyed-trie generation (**VOTED in 621821, IN FORCE from 639200** (edge at the end of 639199, 2026-11-10 10:59:48Z; edge line, roots 639198-639202 and the 639360 boundary line identical 8/8, read 2026-11-10 11:28Z), row identical 8/8, read 2026-11-09 12:34Z; operator 2026-11-09: "gönder onaylıyorum."; shadow-window acceptance record `docs/plans/2026-11-09-hf9-shadow-acceptance.md` (local); plan `docs/plans/approved/2026-11-04-hf9.md`; mechanism `ARCHITECTURE.md` "HF-9"; procedure "HF-9" below) | rule-set generation 6 (SYSTEM v12 / CORE v11 — generation 5's descriptors with only the version moved), from generation 5 only: at the end of A−1 the registry switches 5 → 6, the eight keyed Patricia tries (utxo, tokens, claims, names, registry, segments, validator-set snapshots, attendance) are built from the rows and the dirty capture is switched on; compositions `NDS.CORE.v4` / `NDS.SYS.v7` / `NDS.STOR.v3`; from the first storage boundary at or after A segment holders are chosen by rendezvous (highest SHA3-512 score), R copies from param 25 (default 4, range 4..16), member cap 1024 (256 before). Grace SAFETY (`DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS`, 17 280 in a production build). Requires witness schema **S20** at the edge. Harness: `nodus/tests/integration/stagef/tests/test_cmt_hf9.sh` (stagef README row states what it ran and what it does not cover). The vote is judged under generation EXACTLY 5, once, with HF-2 active, and neither `H−1` nor `H` an epoch boundary | 24 `RULESET_GEN_TRIE` (then 25 `STORAGE_COPIES`, votable only under generation 6, wait one epoch) | 2239036617079959109 (D6 = 0x1f12a7f0b824ae45, `DNAC_CFG_RULESET_GEN_TRIE_D` in `dnac.h`, from `shared/dnac/tests/hf9_vote_oracle.py`; binds the generation-6 pins, the 5 → 6 spec version 1, the compiled Foundation owner and the constants [1024, 4, 4, 16]) | 621821 | 639200 | 0.26.35 | `849FD420098EB9F6` |
 | **HF-10** — the slash generation (**VOTED in 1163263, IN FORCE from 1190000** (edge at the end of 1189999, 2026-12-11 02:47:13Z; every node logged `HF-10: rule-set generation 6 -> 7 … at the end of height 1189999`; global_root and block_id at 1189999, 1190000, 1190001, 1190010 identical 8/8, read 2026-12-11 02:54Z), row identical 8/8; 8/8 (7 Foundation + 62.171.136.77) on nodus 0.26.37 before the vote; operator 2026-12-09: "10. hard fork icin yuksekligi onayliorum", "oylamaya onay veriyorum"; proposed from EU-5, round 1 7/7 approvals; plan `docs/plans/approved/2026-12-04-hf10.md` (local); procedure "HF-10" below) | rule-set generation 7: the double-vote evidence pool and slashing, attack evidence, trie legs 9-13 and the second dirty capture (witness schema **S21**); grace SAFETY (17 280 in a production build); judged under generation EXACTLY 6, once, with HF-2 active, neither `H−1` nor `H` an epoch boundary | 26 `RULESET_GEN_SLASH` | 8205476130458692126 (D7 = 0x71dfb510f0efea1e, `DNAC_CFG_RULESET_GEN_SLASH_D` in `dnac.h`) | 1163263 | 1190000 | 0.26.37 | `731363910D4E587C` |
-| **HF-11** — the governance generation (**VOTED in 1190570, effective 1208000** (edge at the end of 1207999; not yet reached when this row was written), row (param 27, value 2046839542645648332, effective 1208000, commit 1190570) identical 8/8 (md5 8468bb51b618), read 2026-12-11 right after its commit; 8/8 (7 Foundation + 62.171.136.77) on nodus 0.26.38 `986030b9a` before the vote, 0 pending chain_config rows at tip 1190568; operator 2026-12-11: "1 uygun 2 evet 3 evet" (height 1208000, pre-vote inventory, main casts the vote); proposed from EU-5, round 1 7/7 approvals; plan `docs/plans/approved/2026-12-09-hf11.md` (local); procedure "Procedure from rule-set generation 8 (HF-11)" below) | rule-set generation 8: the validators' stake-weighted governance (`nodus-cli governance propose|vote|status`, GOV_PROPOSE / GOV_VOTE, tally after 17 280 blocks), the cometbft v0.38.27 block-time median from the activation height, the lagging-binary stop (witness schema **S22**); grace SAFETY (17 280); judged under generation EXACTLY 7, once, with HF-2 active, neither `H−1` nor `H` an epoch boundary | 27 `RULESET_GEN_GOV` | 2046839542645648332 (D8 = 0x1c67d5b82b9debcc, `DNAC_CFG_RULESET_GEN_GOV_D` in `dnac.h`) | 1190570 | 1208000 | 0.26.38 | `78E281F402DB830A` |
+| **HF-11** — the governance generation (**VOTED in 1190570, IN FORCE from 1208000** (edge at the end of 1207999, block 1208000 at 2026-12-12 10:33:17Z; every Foundation node logged `HF-11: rule-set generation 7 -> 8 … at the end of height 1207999` once, 0 error-priority lines in nodus-witness/nodus-core over the following 5 h; global_root at 1208100 identical 7/7 on the Foundation nodes, read 2026-12-12 11:00Z; 62.171.136.77 not read), row (param 27, value 2046839542645648332, effective 1208000, commit 1190570) identical 8/8 (md5 8468bb51b618), read 2026-12-11 right after its commit; 8/8 (7 Foundation + 62.171.136.77) on nodus 0.26.38 `986030b9a` before the vote, 0 pending chain_config rows at tip 1190568; operator 2026-12-11: "1 uygun 2 evet 3 evet" (height 1208000, pre-vote inventory, main casts the vote); proposed from EU-5, round 1 7/7 approvals; plan `docs/plans/approved/2026-12-09-hf11.md` (local); procedure "Procedure from rule-set generation 8 (HF-11)" below) | rule-set generation 8: the validators' stake-weighted governance (`nodus-cli governance propose|vote|status`, GOV_PROPOSE / GOV_VOTE, tally after 17 280 blocks), the cometbft v0.38.27 block-time median from the activation height, the lagging-binary stop (witness schema **S22**); grace SAFETY (17 280); judged under generation EXACTLY 7, once, with HF-2 active, neither `H−1` nor `H` an epoch boundary | 27 `RULESET_GEN_GOV` | 2046839542645648332 (D8 = 0x1c67d5b82b9debcc, `DNAC_CFG_RULESET_GEN_GOV_D` in `dnac.h`) | 1190570 | 1208000 | 0.26.38 | `78E281F402DB830A` |
 Read 2026-10-20: HF-7 ACTIVE on 8/8 (the 7 Foundation nodes + the operator's node 62.171.136.77,
 all on nodus 0.26.17 `540b9238a`, rolled one at a time before the vote, schema S19 at open, no backups
 by the operator's choice) — before the vote the four newly rooted tables were compared read-only on
@@ -1987,7 +2068,13 @@ rate limit bounds what it can draw.
 **3. Keep the clock in sync (NTP).** A probe carries the validator's wall-clock deadline (10 s ahead);
 the storage node refuses a request whose deadline its own clock has passed (`LATE`). Node NTP is
 already an operational obligation (the 60 s block-time tolerance of block validation); for probes a
-skew of several seconds already starts costing answers.
+skew of several seconds already starts costing answers. `website/install-node.sh` turns NTP on before
+it builds (starts an installed chrony / ntpsec / ntp / openntpd, or installs `systemd-timesyncd` and
+runs `timedatectl set-ntp true`) and stops, without building, when `NTPSynchronized` is not `yes`
+within 120 s. `nodus-core` (or the combined `nodus-server`), `nodus-witness` and `nodus-storage` each
+log one `NODUS_CLOCK` warning at start when the kernel reports the clock as not synchronized
+(`adjtimex(2)` read-only, `TIME_ERROR`; `src/client/nodus_node_status.c`) — a warning only, the
+process keeps running and nothing in consensus reads it.
 
 **4. Consent / register / exit / status — the node consents, the OWNER acts (HF-6 slice 6b-3;
 `nodus-cli storage consent|register|exit|status`).** Everything here runs under rule-set generation

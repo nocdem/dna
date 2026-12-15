@@ -16,7 +16,14 @@
  *     other names do not) and its byte total; a missing directory;
  *   - the chain database: the smallest canonical witness_<32hex>.db is
  *     chosen, its -wal / -shm are added, non-canonical names are ignored;
- *   - the fixed-argv runner, the yes/no answer and the in-sync judgement.
+ *   - the fixed-argv runner, the yes/no answer and the in-sync judgement;
+ *   - the clock-sync verdict from an adjtimex(2) return value (TIME_ERROR
+ *     is "not synchronized", a negative value is "could not read", every
+ *     other state is "synchronized"), and the live read-only call answers
+ *     one of the three. The live call cannot force an unsynchronized
+ *     kernel clock, so the "not synchronized" branch is proved by the
+ *     verdict function only; the live check passes whatever this machine's
+ *     NTP state is (it proves the call works, not the machine's clock).
  * Fixtures are created under a mkdtemp directory in /tmp and removed. No
  * network; the runner test starts /bin/echo only.
  */
@@ -28,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/timex.h>
 #include <unistd.h>
 
 #define TEST(name) do { printf("  %-60s", name); } while(0)
@@ -432,6 +440,31 @@ static void test_in_sync(void) {
     PASS();
 }
 
+static void test_clock_verdict(void) {
+    TEST("clock sync: adjtimex verdict");
+    if (nodus_node_status_clock_verdict(TIME_ERROR) != 0 ||
+        nodus_node_status_clock_verdict(TIME_OK) != 1 ||
+        nodus_node_status_clock_verdict(TIME_INS) != 1 ||
+        nodus_node_status_clock_verdict(TIME_DEL) != 1 ||
+        nodus_node_status_clock_verdict(TIME_OOP) != 1 ||
+        nodus_node_status_clock_verdict(TIME_WAIT) != 1 ||
+        nodus_node_status_clock_verdict(-1) != -1) {
+        FAIL("mapping"); return;
+    }
+    PASS();
+}
+
+static void test_clock_live(void) {
+    TEST("clock sync: read-only kernel call answers");
+    int v = nodus_node_status_clock_synced();
+    if (v != 1 && v != 0) { FAIL("adjtimex read failed"); return; }
+    if (nodus_node_status_warn_clock("test_node_status") != v) {
+        FAIL("warn_clock returned a different verdict"); return;
+    }
+    printf("(this machine: %s) ", v ? "synchronized" : "NOT synchronized");
+    PASS();
+}
+
 int main(void) {
     snprintf(ROOT, sizeof(ROOT), "/tmp/test_node_status.XXXXXX");
     if (!mkdtemp(ROOT)) {
@@ -459,6 +492,8 @@ int main(void) {
     test_run();
     test_yes_no();
     test_in_sync();
+    test_clock_verdict();
+    test_clock_live();
 
     rm_tree(ROOT);
     printf("\n%d passed, %d failed\n", passed, failed);

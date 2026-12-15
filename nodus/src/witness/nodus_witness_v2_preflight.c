@@ -23,6 +23,7 @@
 #include "witness/nodus_witness_v2_gen.h"
 #include "witness/nodus_witness_v2_schema.h"
 #include "witness/nodus_witness_cmt_store.h"
+#include "witness/nodus_witness_ss_tables.h"   /* snapshot-origin record */
 #include "crypto/utils/qgp_log.h"
 
 #define LOG_TAG "WITNESS_V2_PREFL"
@@ -354,6 +355,41 @@ int nodus_witness_v2_preflight(nodus_witness_t *w,
                 pf_add(out, NODUS_V2_PF_INSPECTION_FAULT);
             } else if (memcmp(doc_app_hash, committed_root, 64) != 0) {
                 pf_add(out, NODUS_V2_PF_GENESIS_APP_HASH_MISMATCH);
+            }
+        } else if (nodus_ss_origin_present(w->db) != 0) {
+            /* State sync (plan docs/plans/approved/2026-12-10-statesync.md
+             * §5.4.6, K24 item 1 "a snapshot-origin preflight invariant
+             * (not block 1)"): a database restored from a snapshot has no
+             * block 1 (pruned nodes delete its commit, and the restore
+             * does not backfill it). Its origin record names the snapshot
+             * height S and the light-verified AppHash of header S+1; the
+             * ledger must still hold exactly that root at S. The check
+             * stays bound to the chain: the app hash in the record came
+             * from a header the light client verified, and the root in
+             * v2_blocks(S) was recomputed from the restored rows. */
+            uint64_t os = 0;
+            uint8_t oh[64], oa[64], row[64];
+            int orc = nodus_ss_origin_read(w->db, &os, oh, oa);
+            if (orc != 0) {
+                pf_add(out, NODUS_V2_PF_INSPECTION_FAULT);
+            } else {
+                sqlite3_stmt *st = NULL;
+                int found = 0;
+                if (sqlite3_prepare_v2(w->db, "SELECT global_root FROM "
+                        "v2_blocks WHERE global_height = ?1", -1, &st, NULL)
+                    == SQLITE_OK) {
+                    sqlite3_bind_int64(st, 1, (sqlite3_int64)os);
+                    if (sqlite3_step(st) == SQLITE_ROW &&
+                        sqlite3_column_bytes(st, 0) == 64) {
+                        memcpy(row, sqlite3_column_blob(st, 0), 64);
+                        found = 1;
+                    }
+                }
+                if (st) sqlite3_finalize(st);
+                if (!found)
+                    pf_add(out, NODUS_V2_PF_INSPECTION_FAULT);
+                else if (memcmp(oa, row, 64) != 0)
+                    pf_add(out, NODUS_V2_PF_GENESIS_APP_HASH_MISMATCH);
             }
         } else {
             nodus_cmt_store_t s;

@@ -13,6 +13,7 @@
  */
 
 #include "witness/nodus_witness_cmt_store.h"
+#include "witness/nodus_witness_ss_unit.h"      /* state sync: backfill rows */
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1490,6 +1491,11 @@ int nodus_cmt_bs_prune_blocks(nodus_cmt_store_t *s, int64_t height,
         batch_abort(s);
         return CMT_FAULT;
     }
+    /* state sync (DV-13 a): rows backfilled below the base are deleted when
+     * their evidence has expired; a node with no backfill writes nothing */
+    if (nodus_cmt_ss_backfill_prune(s, state) != CMT_OK) {
+        return CMT_FAULT;
+    }
     *out_pruned = pruned;
     *out_evidence_point = evidence_point;                            /* :439 */
     return CMT_OK;
@@ -2372,5 +2378,181 @@ int nodus_cmt_ss_get_offline_state_sync_height(nodus_cmt_store_t *s,
         return CMT_FAULT;                                            /* :750-752, panic */
     }
     *out = h;
+    return CMT_OK;
+}
+
+/* ══ state sync: the backfilled rows below the block-store base ═════════
+ * Plan docs/plans/approved/2026-12-10-statesync.md §5.3.4, DV-9, DV-13 a.
+ * The reference has no such rows (DV-9). They are what a restored node
+ * needs so that evidence naming a height below the snapshot validates:
+ * the evidence loader reads `H:h`, `C:h` and the validator set of h by key,
+ * with no base check (nodus_witness_cmt_host.c:2793-2837). Nothing below the
+ * base is ever SERVED (block sync advertises the base; the light block RPC
+ * answers NOT_FOUND below it). */
+
+int nodus_cmt_ss_backfill_low(nodus_cmt_store_t *s, int64_t *low)
+{
+    const uint8_t *v;
+    size_t         n;
+
+    if (!s || !low) {
+        return CMT_FAULT;
+    }
+    *low = 0;
+    if (nodus_cmt_store_get(s, true, NSS_BACKFILL_LOW_KEY, &v, &n) != CMT_OK) {
+        return CMT_FAULT;
+    }
+    if (n == 0) {
+        return CMT_OK;
+    }
+    *low = nodus_cmt_int64_from_bytes(v, n);
+    return *low < 0 ? CMT_FAULT : CMT_OK;
+}
+
+static int backfill_set_low(nodus_cmt_store_t *s, int64_t low)
+{
+    uint8_t bz[10];
+    size_t  n = nodus_cmt_int64_to_bytes(low, bz);
+
+    return nodus_cmt_store_set(s, true, NSS_BACKFILL_LOW_KEY, bz, n);
+}
+
+int nodus_cmt_ss_backfill_put(nodus_cmt_store_t *s, int64_t height,
+                              const cmt_block_id_t *block_id,
+                              const cmt_header_t *header,
+                              const cmt_commit_t *commit,
+                              const cmt_validator_set_t *set)
+{
+    nodus_cmt_block_meta_t *meta;
+    cmt_pb_commit_t         pbc;
+    char                    key[NODUS_CMT_STORE_KEY_MAX];
+    size_t                  n = 0;
+    int64_t                 low = 0;
+    int                     rc;
+
+    if (!s || !block_id || !header || !commit || !set || height < 1) {
+        return CMT_FAULT;
+    }
+    meta = (nodus_cmt_block_meta_t *)malloc(sizeof(*meta));
+    if (!meta) {
+        return CMT_FAULT;
+    }
+    memset(meta, 0, sizeof(*meta));
+    meta->block_id   = *block_id;
+    meta->header     = *header;
+    meta->block_size = 0;
+    meta->num_txs    = 0;
+    rc = cmt_pb_store_block_meta_marshal(meta, s->buf, s->buf_cap, &n);
+    free(meta);
+    if (rc != CMT_OK) {
+        return CMT_FAULT;
+    }
+    key_block_meta(height, key);
+    if (nodus_cmt_store_set(s, false, key, s->buf, n) != CMT_OK) {
+        return CMT_FAULT;
+    }
+    if (cmt_commit_to_proto(commit, &pbc) != CMT_OK ||
+        cmt_pb_commit_marshal(&pbc, s->buf, s->buf_cap, &n) != CMT_OK) {
+        return CMT_FAULT;
+    }
+    key_block_commit(height, key);
+    if (nodus_cmt_store_set(s, false, key, s->buf, n) != CMT_OK) {
+        return CMT_FAULT;
+    }
+    /* a FULL validators row: height == last_height_changed, so
+     * save_validators_info stores the set itself and no reader replays
+     * proposer priorities from another height (:630) */
+    rc = save_validators_info(s, height, height, set);
+    if (rc != CMT_OK) {
+        return rc;
+    }
+    if (nodus_cmt_ss_backfill_low(s, &low) != CMT_OK) {
+        return CMT_FAULT;
+    }
+    if ((low == 0 || height < low) && backfill_set_low(s, height) != CMT_OK) {
+        return CMT_FAULT;
+    }
+    return CMT_OK;
+}
+
+int nodus_cmt_ss_backfill_prune(nodus_cmt_store_t *s, const cmt_state_t *state)
+{
+    nodus_cmt_block_meta_t *meta;
+    char                    key[NODUS_CMT_STORE_KEY_MAX];
+    int64_t                 low = 0, h;
+    int                     rc = CMT_OK;
+
+    if (!s || !state) {
+        return CMT_FAULT;
+    }
+    if (nodus_cmt_ss_backfill_low(s, &low) != CMT_OK) {
+        return CMT_FAULT;
+    }
+    if (low == 0) {
+        return CMT_OK;                  /* no backfill on this node: no write */
+    }
+    meta = (nodus_cmt_block_meta_t *)malloc(sizeof(*meta));
+    if (!meta) {
+        return CMT_FAULT;
+    }
+    /* Expiry only grows towards lower heights, so the walk from the lowest
+     * row stops at the first unexpired one. A missing row ENDS the walk, it
+     * is not passed over: no gap can lie between `low` and the base. The
+     * backfill writes every height of [low, S] (nodus_ss_bf_store_emit, one
+     * row per height of the verified chain, nodus_witness_ss_join.c, the
+     * only caller of nodus_cmt_ss_backfill_put),
+     * the block store holds the heights from the base up, and this prune
+     * deletes strictly upwards from `low` and moves `low` to the first row
+     * it keeps (H:1, kept forever, is passed over only while it is `low`
+     * itself, and `low` then moves above it). So the rows from `low` up to the
+     * base are contiguous and the walk meets a missing row only at the end
+     * of what was written, where nothing is left to delete (DV-13 a). */
+    for (h = low; h < s->base || s->base == 0; h++) {
+        bool found = false;
+
+        if (state->last_block_height <= h) {
+            break;
+        }
+        rc = nodus_cmt_bs_load_block_meta(s, h, meta, &found);
+        if (rc != CMT_OK) {
+            free(meta);
+            return CMT_FAULT;
+        }
+        if (!found) {
+            break;                      /* a gap ends the walk */
+        }
+        if (!nodus_cmt_is_evidence_expired(state->last_block_height,
+                                           state->last_block_time, h,
+                                           meta->header.time,
+                                           &state->consensus_params.evidence)) {
+            break;
+        }
+        if (h == 1) {
+            continue;                   /* H:1 is never deleted (DV-13) */
+        }
+        /* Retained R1 change-height light blocks (plan §4.3.3) are NOT kept
+         * by skipping them here: they are copied into the node-local table
+         * cmt_ss_r1 by the retention tick (nodus_witness_ss_r1store.h) and
+         * served from it (nss_r1store_next), so this prune deletes the
+         * CometBFT rows below the window as the reference does. */
+        key_block_meta(h, key);
+        rc = nodus_cmt_store_delete(s, false, key);
+        if (rc == CMT_OK) {
+            key_block_commit(h, key);
+            rc = nodus_cmt_store_delete(s, false, key);
+        }
+        if (rc == CMT_OK) {
+            key_validators(h, key);
+            rc = nodus_cmt_store_delete(s, true, key);
+        }
+        if (rc != CMT_OK) {
+            free(meta);
+            return CMT_FAULT;
+        }
+    }
+    free(meta);
+    if (h != low && backfill_set_low(s, h) != CMT_OK) {
+        return CMT_FAULT;
+    }
     return CMT_OK;
 }

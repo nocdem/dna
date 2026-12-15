@@ -23,6 +23,8 @@
 #include "dnac/cmt_evr.h"
 #include "witness/nodus_witness_committee.h"
 #include "witness/nodus_witness_v2_join.h"
+#include "witness/nodus_witness_read_svc.h"          /* 0x62 requests (AD-5) */
+#include "witness/nodus_witness_ss_bfclient.h"       /* 0x62 responses (AD-6) */
 #include "witness/nodus_witness_v2_sync2.h"
 #include "witness/nodus_witness_storage_reporter.h"  /* channel 0x72 */
 #include "witness/nodus_witness_storage_holder.h"    /* channel 0x73 */
@@ -117,6 +119,8 @@ typedef struct {
  * admission"). No reference counterpart: the reference has no index
  * table (a peer is a map key, consensus/reactor.go). */
 #define NODUS_P2P_STOP_LANE_EVICT   440
+/* state sync (statesync/reactor.go:107-120): + cmt_ss_stop_reason_t */
+#define NODUS_P2P_STOP_SS_BASE      450
 
 struct nodus_witness_p2p {
     nodus_witness_t            *w;
@@ -133,6 +137,15 @@ struct nodus_witness_p2p {
     cmt_p2p_ch_desc_t           sp_desc[1];      /* 0x72 archive probe */
     cmt_p2p_ch_desc_t           sf_desc[1];      /* 0x73 segment fetch */
     cmt_p2p_ch_desc_t           ev_desc[1];      /* 0x38 evidence (HF-10) */
+    /* 0x60 / 0x61 state sync (registered ONLY with a node setting; see
+     * nodus_witness_p2p.h "the state sync reactor"). `ss` is NULL until
+     * nodus_witness_p2p_ss_bind. */
+    bool                        ss_on;
+    cmt_p2p_ch_desc_t           ss_desc[3];      /* 0x60, 0x61, 0x62 */
+    cmt_ss_reactor_t           *ss;
+    cmt_ss_host_t               ss_rows;         /* the binder's rows    */
+    char                        ss_stop_id[CMT_P2P_ID_CAP];
+    int                         ss_stop_reason;  /* 0 = none pending     */
     int64_t                     evr_last_ns;     /* last broadcast pass (monotonic; 0 = none) */
     cmt_evr_cursor_t            evr_cursor;      /* where the next pass resumes in the pending store */
 
@@ -1668,6 +1681,306 @@ static void sf_receive(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
     }
 }
 
+/* ── 0x60 / 0x61 — the state sync reactor (statesync/reactor.go; ported in
+ * shared/dnac/cmt_ss_reactor.c). Present only with a node setting. The host
+ * is driven from the witness loop, so receive, the syncer's tick and the
+ * binding share one thread; the stop the reactor asks for during a receive
+ * is applied right after it returns (the host DEFERS it, cmt_ss_syncer.h).
+ * The one exception is SERVING: a serving node's 0x60 / 0x61 requests are
+ * admitted here and answered by worker threads (ss_serve_row below). */
+
+size_t nodus_witness_p2p_ss_channels(bool serve, bool join, uint8_t out[3])
+{
+    if (!serve && !join) {
+        return 0;
+    }
+    out[0] = CMT_SS_SNAPSHOT_CHANNEL;
+    out[1] = CMT_SS_CHUNK_CHANNEL;
+    out[2] = NODUS_P2P_CH_SSBACKFILL;      /* AD-5 / AD-6 range transport */
+    return 3;
+}
+
+size_t nodus_witness_p2p_node_channels(const nodus_witness_p2p_t *p,
+                                       uint8_t out[CMT_P2P_MAX_NUM_CHANNELS])
+{
+    const cmt_p2p_node_info_t *ni;
+    cmt_p2p_ni_span_t sp;
+
+    if (p == NULL || p->host.ni == NULL) {
+        return 0;
+    }
+    ni = p->host.ni;
+    sp = ni->f[CMT_P2P_NI_CHANNELS];
+    if (sp.len > CMT_P2P_MAX_NUM_CHANNELS ||
+        (size_t)sp.off + sp.len > sizeof(ni->arena)) {
+        return 0;
+    }
+    memcpy(out, ni->arena + sp.off, sp.len);
+    return sp.len;
+}
+
+bool nodus_witness_p2p_ss_enabled(const nodus_witness_p2p_t *p)
+{
+    return p != NULL && p->ss_on;
+}
+
+bool nodus_witness_p2p_ss_bound(const nodus_witness_p2p_t *p)
+{
+    return p != NULL && p->ss != NULL;
+}
+
+static const cmt_p2p_ch_desc_t *ss_channels(void *ctx, int *n)
+{
+    *n = 3;
+    return ((nodus_witness_p2p_t *)ctx)->ss_desc;
+}
+
+static void ss_add_peer(void *ctx, cmt_p2p_peer_t *peer)
+{
+    nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
+
+    if (p->ss != NULL) {
+        (void)cmt_ss_reactor_add_peer(p->ss, cmt_p2p_peer_id(peer));
+    }
+}
+
+static void ss_remove_peer(void *ctx, cmt_p2p_peer_t *peer, int reason)
+{
+    nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
+
+    (void)reason;
+    if (p->ss != NULL) {
+        cmt_ss_reactor_remove_peer(p->ss, cmt_p2p_peer_id(peer));
+    }
+    /* its queued snapshot / chunk jobs are removed, a running one is dropped
+     * when it finishes (nodus_witness_read_svc.h, 0x60 / 0x61 serving) */
+    nodus_witness_ss_serve_peer_gone(p->w, cmt_p2p_peer_id(peer));
+}
+
+/* The reactor's serve row (cmt_ss_reactor_set_serve): a SnapshotsRequest or
+ * ChunkRequest is only ADMITTED here, on the loop; the file reads and the
+ * marshalling run on the serving workers, the answers go out from the loop's
+ * tick (nodus_witness_ss_bf_tick). Refused = dropped. */
+static int ss_serve_row(void *ctx, const char *peer_id, uint8_t channel,
+                        uint64_t height, uint32_t format, uint32_t index)
+{
+    nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
+
+    return nodus_witness_ss_serve_submit(p->w, peer_id, channel, height, format,
+                                         index);
+}
+
+static void ss_receive(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
+                       const uint8_t *msg, size_t len)
+{
+    nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
+
+    if (ch_id == NODUS_P2P_CH_SSBACKFILL) {
+        /* AD-5 / AD-6 (nodus_witness_ss_bfwire.h): a request is answered by
+         * the serving pool, a response belongs to the joiner's client; both
+         * run on this (the loop's) thread and neither needs the reactor. An
+         * envelope neither can read stops the peer, as every channel's
+         * undecodable message does. */
+        int kind = NSS_BF_KIND_NONE;
+        uint64_t rid = 0;
+        int rc = -1;
+
+        if (p->w != NULL && nss_bf_peek(msg, len, &kind, &rid) == 0) {
+            rc = kind == NSS_BF_KIND_REQUEST
+                     ? nodus_witness_ss_bf_receive(p->w, cmt_p2p_peer_id(src),
+                                                   msg, len)
+                     : nodus_witness_ss_bfclient_receive(p->w,
+                                                         cmt_p2p_peer_id(src),
+                                                         msg, len);
+        }
+        if (rc != 0) {
+            cmt_p2p_switch_stop_peer_for_error(&p->host.sw, src,
+                                               NODUS_P2P_STOP_SS_BASE +
+                                               CMT_SS_STOP_UNDECODABLE);
+        }
+        return;
+    }
+    if (p->ss == NULL) {
+        return;                 /* nothing bound: the message is dropped */
+    }
+    p->ss_stop_reason = 0;
+    (void)cmt_ss_reactor_receive(p->ss, ch_id, cmt_p2p_peer_id(src), msg, len);
+    if (p->ss_stop_reason != 0) {
+        cmt_p2p_switch_stop_peer_for_error(&p->host.sw, src,
+                                           NODUS_P2P_STOP_SS_BASE +
+                                           p->ss_stop_reason);
+        p->ss_stop_reason = 0;
+    }
+}
+
+/* the p2p rows of the reactor's host */
+static bool ss_row_send(void *ctx, const char *peer_id, uint8_t channel,
+                        const uint8_t *msg, size_t len)
+{
+    return nodus_witness_p2p_send((nodus_witness_p2p_t *)ctx, peer_id, channel,
+                                  msg, len);
+}
+
+static void ss_row_broadcast(void *ctx, uint8_t channel, const uint8_t *msg,
+                             size_t len)
+{
+    nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
+
+    (void)cmt_p2p_switch_broadcast(&p->host.sw, channel, msg, len);
+}
+
+static void ss_row_stop(void *ctx, const char *peer_id, int reason)
+{
+    nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
+
+    (void)peer_id;                  /* only the receive path asks: its src */
+    p->ss_stop_reason = reason != 0 ? reason : 1;
+}
+
+/* the binder's rows, behind the host's single ctx */
+#define SS_FWD(p) (&((nodus_witness_p2p_t *)(p))->ss_rows)
+static int ss_row_list(void *c, const cmt_ss_snapshot_t **o, size_t *n)
+{
+    return SS_FWD(c)->list_snapshots(SS_FWD(c)->ctx, o, n);
+}
+static int ss_row_load(void *c, uint64_t h, uint32_t f, uint32_t i,
+                       const uint8_t **ck, size_t *l, bool *found)
+{
+    return SS_FWD(c)->load_snapshot_chunk(SS_FWD(c)->ctx, h, f, i, ck, l, found);
+}
+static int ss_row_offer(void *c, const cmt_ss_snapshot_t *s, int *r)
+{
+    return SS_FWD(c)->offer_snapshot(SS_FWD(c)->ctx, s, r);
+}
+static int ss_row_apply(void *c, uint32_t i, const uint8_t *ck, size_t l,
+                        const char *who, cmt_ss_apply_resp_t *r)
+{
+    return SS_FWD(c)->apply_snapshot_chunk(SS_FWD(c)->ctx, i, ck, l, who, r);
+}
+static int ss_row_info(void *c, cmt_ss_info_t *o)
+{
+    return SS_FWD(c)->info(SS_FWD(c)->ctx, o);
+}
+static int ss_row_app_hash(void *c, uint64_t h, uint8_t o[CMT_TMHASH_SIZE],
+                           size_t *l)
+{
+    return SS_FWD(c)->app_hash(SS_FWD(c)->ctx, h, o, l);
+}
+static int ss_row_state(void *c, uint64_t h, void **hd, uint64_t *v)
+{
+    return SS_FWD(c)->state(SS_FWD(c)->ctx, h, hd, v);
+}
+static int ss_row_commit(void *c, uint64_t h, void **hd)
+{
+    return SS_FWD(c)->commit(SS_FWD(c)->ctx, h, hd);
+}
+static void ss_row_release(void *c, void *hd)
+{
+    if (SS_FWD(c)->release_handle != NULL) {
+        SS_FWD(c)->release_handle(SS_FWD(c)->ctx, hd);
+    }
+}
+
+int nodus_witness_p2p_ss_bind(nodus_witness_p2p_t *p, const cmt_ss_config_t *cfg,
+                              const cmt_ss_host_t *rows)
+{
+    cmt_ss_host_t h;
+
+    if (p == NULL || cfg == NULL || rows == NULL) {
+        return CMT_FAULT;
+    }
+    if (!p->ss_on || p->ss != NULL) {
+        return CMT_REJECT;
+    }
+    if (rows->list_snapshots == NULL || rows->load_snapshot_chunk == NULL ||
+        rows->offer_snapshot == NULL || rows->apply_snapshot_chunk == NULL ||
+        rows->info == NULL || rows->app_hash == NULL || rows->state == NULL ||
+        rows->commit == NULL || rows->mono == NULL) {
+        return CMT_FAULT;
+    }
+    p->ss = (cmt_ss_reactor_t *)calloc(1, sizeof(*p->ss));
+    if (p->ss == NULL) {
+        return CMT_FAULT;
+    }
+    p->ss_rows = *rows;
+    memset(&h, 0, sizeof(h));
+    h.ctx = p;
+    h.send = ss_row_send;
+    h.broadcast = ss_row_broadcast;
+    h.stop_peer_for_error = ss_row_stop;
+    h.list_snapshots = ss_row_list;
+    h.load_snapshot_chunk = ss_row_load;
+    h.offer_snapshot = ss_row_offer;
+    h.apply_snapshot_chunk = ss_row_apply;
+    h.info = ss_row_info;
+    h.app_hash = ss_row_app_hash;
+    h.state = ss_row_state;
+    h.commit = ss_row_commit;
+    h.release_handle = ss_row_release;
+    h.mono = rows->mono;
+    h.mono_ctx = rows->mono_ctx;
+    {
+        int rc = cmt_ss_reactor_init(p->ss, cfg, &h);
+
+        if (rc == CMT_OK) {
+            rc = cmt_ss_reactor_start(p->ss);
+        }
+        if (rc == CMT_OK && p->w != NULL && p->w->config.state_sync_serve) {
+            /* a serving node answers off the consensus loop; a joiner that
+             * serves nothing keeps the inline path (no file is read there) */
+            cmt_ss_reactor_set_serve(p->ss, ss_serve_row, p);
+        }
+        if (rc != CMT_OK) {
+            free(p->ss);
+            p->ss = NULL;
+            return rc == CMT_REJECT ? CMT_REJECT : CMT_FAULT;
+        }
+    }
+    return CMT_OK;
+}
+
+int nodus_witness_p2p_ss_start_sync(nodus_witness_p2p_t *p)
+{
+    return p != NULL && p->ss != NULL ? cmt_ss_reactor_start_sync(p->ss)
+                                      : CMT_FAULT;
+}
+
+int nodus_witness_p2p_ss_tick(nodus_witness_p2p_t *p, int64_t *deadline_ns)
+{
+    if (deadline_ns != NULL) {
+        *deadline_ns = INT64_MAX;
+    }
+    return p != NULL && p->ss != NULL
+               ? cmt_ss_reactor_tick(p->ss, deadline_ns) : CMT_FAULT;
+}
+
+bool nodus_witness_p2p_ss_syncing(const nodus_witness_p2p_t *p)
+{
+    return p != NULL && p->ss != NULL && cmt_ss_reactor_syncing(p->ss);
+}
+
+int nodus_witness_p2p_ss_take_result(nodus_witness_p2p_t *p,
+                                     cmt_ss_result_t *out)
+{
+    return p != NULL && p->ss != NULL ? cmt_ss_reactor_take_result(p->ss, out)
+                                      : CMT_REJECT;
+}
+
+void nodus_witness_p2p_ss_release_result(nodus_witness_p2p_t *p,
+                                         cmt_ss_result_t *r)
+{
+    if (p != NULL && p->ss != NULL && r != NULL) {
+        cmt_ss_result_release(r, &p->ss->host);
+    }
+}
+
+void nodus_witness_p2p_ss_cancel(nodus_witness_p2p_t *p)
+{
+    if (p != NULL && p->ss != NULL) {
+        cmt_ss_reactor_cancel_sync(p->ss);
+    }
+}
+
 /* 0x38 — the evidence reactor (HF-10 WP2; the message rules are
  * cmt_evr.c, the pool is the node's evbind). GATED: until the evidence
  * pool is attached to the node AND the rule set (generation >= 7) is in
@@ -2492,13 +2805,18 @@ static void no_peer_check(nodus_witness_p2p_t *p, bool at_start);   /* M4 */
 /* The seven reactors this host registers (CONSENSUS first — its InitPeer
  * assigns the index; header "the REACTORS"). */
 #define NODUS_W_P2P_N_REACTORS 8
+/* + the state sync reactor, registered only with a node setting */
+#define NODUS_W_P2P_MAX_REACTORS (NODUS_W_P2P_N_REACTORS + 1)
 
 nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
                                            const nodus_witness_p2p_params_t *prm)
 {
     nodus_witness_p2p_t *p;
     nodus_p2p_host_params_t hp;
-    cmt_p2p_reactor_t rs[NODUS_W_P2P_N_REACTORS];
+    cmt_p2p_reactor_t rs[NODUS_W_P2P_MAX_REACTORS];
+    size_t n_reactors = NODUS_W_P2P_N_REACTORS;
+    uint8_t ss_ids[3];
+    size_t n_ss = 0;
     uint8_t chans[CMT_P2P_MAX_NUM_CHANNELS];
     size_t n_chans = 0;
     int i;
@@ -2526,6 +2844,37 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
     chans[n_chans++] = NODUS_P2P_CH_STPROBE;
     chans[n_chans++] = NODUS_P2P_CH_STFETCH;
     chans[n_chans++] = CMT_EVR_CHANNEL;
+    /* State sync (0x60 / 0x61): ONLY with a node setting. Both off = the
+     * list above, unchanged, and no ninth reactor. */
+    if (w != NULL) {
+        n_ss = nodus_witness_p2p_ss_channels(w->config.state_sync_serve,
+                                             w->config.state_sync_join,
+                                             ss_ids);
+    }
+    if (n_ss != 0) {
+        cmt_ss_channel_desc_t cd[2];
+
+        p->ss_on = true;
+        cmt_ss_reactor_get_channels(cd);
+        for (i = 0; i < 2; i++) {
+            p->ss_desc[i].id = cd[i].id;
+            p->ss_desc[i].priority = cd[i].priority;
+            p->ss_desc[i].send_queue_capacity = cd[i].send_queue_capacity;
+            p->ss_desc[i].recv_buffer_capacity = 0;
+            p->ss_desc[i].recv_message_capacity = (int)cd[i].recv_message_capacity;
+            chans[n_chans++] = ss_ids[i];
+        }
+        /* 0x62: the AD-5 range request / response. Priority 1 like every
+         * nodus channel (an answer must never starve votes); 4 send slots
+         * hold the per-requester in-flight bound of the serving pool; one
+         * receive capacity both ways (nodus_witness_ss_bfwire.h). */
+        p->ss_desc[2].id = NODUS_P2P_CH_SSBACKFILL;
+        p->ss_desc[2].priority = NODUS_P2P_STFETCH_PRIORITY;
+        p->ss_desc[2].send_queue_capacity = NODUS_P2P_STFETCH_SEND_QUEUE;
+        p->ss_desc[2].recv_buffer_capacity = 0;
+        p->ss_desc[2].recv_message_capacity = (int)NSS_BF_RECV_CAP;
+        chans[n_chans++] = ss_ids[2];
+    }
 
     make_reactor(p, &rs[0], "CONSENSUS", cons_channels, cons_init_peer,
                  cons_add_peer, cons_remove_peer, cons_receive);
@@ -2558,7 +2907,11 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
     hp.channels = chans;
     hp.n_channels = n_chans;
     hp.reactors = rs;
-    hp.n_reactors = NODUS_W_P2P_N_REACTORS;
+    if (p->ss_on) {
+        make_reactor(p, &rs[n_reactors++], "STATESYNC", ss_channels, noop_peer,
+                     ss_add_peer, ss_remove_peer, ss_receive);
+    }
+    hp.n_reactors = n_reactors;
     hp.policy.ctx = p;
     hp.policy.is_bonded = h_is_bonded;
     hp.policy.bonded_count = h_bonded_count;
@@ -2602,6 +2955,10 @@ void nodus_witness_p2p_free(nodus_witness_p2p_t *p)
     /* switch stop (book saved), worker stop, PEX, switch, transport,
      * book, sockets, mutex, NodeInfo — and our record wiped. */
     nodus_p2p_host_free(&p->host);
+    if (p->ss != NULL) {
+        cmt_ss_reactor_free(p->ss);
+        free(p->ss);
+    }
     free(p->bonded);
     free(p->gb_bundle);
     free(p->recv_arena.buf);
@@ -2717,6 +3074,19 @@ bool nodus_witness_p2p_peer_id_at(const nodus_witness_p2p_t *p, int i,
 bool nodus_witness_p2p_has_peer(const nodus_witness_p2p_t *p, const char *peer_id)
 {
     return p != NULL && nodus_p2p_host_has_peer(&p->host, peer_id);
+}
+
+bool nodus_witness_p2p_peer_has_channel(const nodus_witness_p2p_t *p,
+                                        const char *peer_id, uint8_t ch)
+{
+    const cmt_p2p_peer_t *peer;
+
+    if (p == NULL || peer_id == NULL || !p->host.sw_init) {
+        return false;
+    }
+    peer = cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&p->host.sw), peer_id);
+    return peer != NULL &&
+           cmt_p2p_node_info_has_channel(cmt_p2p_peer_node_info(peer), ch);
 }
 
 int nodus_witness_p2p_lane_index(const nodus_witness_p2p_t *p, const char *peer_id)

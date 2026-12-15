@@ -292,6 +292,67 @@ set(NODUS_SOURCES
     src/witness/nodus_witness_rt_native.c
     src/witness/nodus_witness_domreg.c
 
+    # State sync SS-1 (docs/plans/approved/2026-12-10-statesync.md §3.2,
+    # §5.1.1): the frozen table / column catalog — constant data, read by
+    # nothing in the node yet (tests T-CAT / T-RES below).
+    src/witness/nodus_witness_ss_catalog.c
+    # State sync SS-1 / SS-4: the canonical snapshot stream — encoder,
+    # chunker and streaming decoder over the catalog (plan §5.1.2, §5.4.2).
+    src/witness/nodus_witness_ss_stream.c
+    # State sync SS-4: the restore verifier and rebuilders (plan §5.4.3).
+    src/witness/nodus_witness_ss_restore.c
+    # State sync SS-4: the durable unit, the backfill rows' v2_blocks writer
+    # and the adoption rename (plan §5.4 items 4, 5, 7).
+    src/witness/nodus_witness_ss_unit.c
+    # State sync SS-1: the snapshot files (produce / list / load / prune).
+    src/witness/nodus_witness_ss_producer.c
+    # State sync SS-1: the producer trigger (block-saved hook), the worker
+    # thread and the evidence host (plan §5.1 items 3, 4, 6).
+    src/witness/nodus_witness_ss_worker.c
+    # State sync SS-4 / SS-1: the ABCI snapshot application over the
+    # syncer's host rows (plan §5.4 items 1-3, DV-16; serving rows §5.1.7).
+    src/witness/nodus_witness_ss_app.c
+    # State sync SS-4: pool note tree rebuilt from the rows and the nullifier
+    # log replay (plan §3.2, §5.4 item 3 d / f).
+    src/witness/nodus_witness_ss_pools.c
+    # State sync SS-4: EVM flat-table rebuild with root recomputation, over
+    # the engine's own encoders (plan §3.2, §5.4 item 3 d / f, U-13).
+    src/witness/nodus_witness_ss_evm.c
+    # State sync SS-4: the joiner's driver (syncer + ABCI application +
+    # hand-off), sans-I/O (plan §5.4, DV-16, §5.5).
+    src/witness/nodus_witness_ss_joiner.c
+    # State sync: the witness-side wiring of the 0x60 / 0x61 reactor and the
+    # pinned joiner's attempt, both behind node settings (default OFF).
+    src/witness/nodus_witness_ss_wire.c
+    # State sync SS-3 / SS-4: the backfill walk's emit_row / rooted id written
+    # onto the restore database (plan §5.3 item 4, §5.4 item 4).
+    src/witness/nodus_witness_ss_join.c
+    # State sync AD-5 / AD-6: the 0x62 range request / response codec and the
+    # joiner's request table (the serving pool is in nodus_witness_read_svc.c).
+    src/witness/nodus_witness_ss_bfwire.c
+    src/witness/nodus_witness_ss_bfclient.c
+    # State sync AD-6 / SS-3: the worker's synchronous fetches (one light block,
+    # one backfill window) over the request table.
+    src/witness/nodus_witness_ss_bffetch.c
+    # State sync SS-R: the automatic root R1 (genesis-anchored walk over the
+    # validator-set change heights, the detector over unfiltered witnesses)
+    # and its in-memory pair store (plan §4.3, §4.4, DV-12, DV-14, DV-15).
+    src/witness/nodus_witness_ss_r1.c
+    src/witness/nodus_witness_ss_r1mem.c
+    # State sync SS-R retention: the node-local retained change-height table,
+    # the loop's retention tick and the R1 rows over a database (plan §4.3.3).
+    src/witness/nodus_witness_ss_r1store.c
+    # State sync SS-R: the root sources of the state provider (R1 adapter,
+    # manual root, stored root; plan §4.3 items 5 and 6).
+    src/witness/nodus_witness_ss_root.c
+    # State sync: the genesis facts of the verified genesis-only database
+    # (R1 anchor, DV-2 parameters) and the joiner's run (worker thread,
+    # provider rows, finishing hand-off; plan §5.3, §5.4).
+    src/witness/nodus_witness_ss_gdoc.c
+    src/witness/nodus_witness_ss_jrun.c
+    # State sync SS-R: the one-time fill of the retained change pairs.
+    src/witness/nodus_witness_ss_fill.c
+
     # Node-local address history index + the dnac_addr_history answer
     # (decision 2026-10-01-node-address-history-index.md) — out of every
     # root; written only with the node flag addr_history_index on.
@@ -371,6 +432,9 @@ set(NODUS_SOURCES
     # archive-era loaders (decision docs/plans/decisions/2026-10-05-
     # archive-reward-bytes-approved.md).
     src/witness/nodus_witness_v2_storage.c
+    # State sync PO-1 (plan docs/plans/approved/2026-12-10-statesync.md
+    # §3.3): the storage-assignment family rebuilt from rooted inputs.
+    src/witness/nodus_witness_ss_storage_rebuild.c
     # Archive reward, package B2b-1 — the transport-independent half of the
     # archive probe: the channel 0x72 wire, the serving side's checks and
     # answer builder, the reporter's verification chain against its own
@@ -649,6 +713,19 @@ set(NODUS_SOURCES
     ${SHARED_DIR}/dnac/cmt_bsync_pool.c
     ${SHARED_DIR}/dnac/cmt_bsync_reactor.c
 
+    # cometbft @v0.38.27 → C port — statesync/ (approved plan
+    # 2026-12-10-statesync.md, package SS-2): messages.go + the channel
+    # 0x60/0x61 proto codec, snapshots.go (the snapshot pool), chunks.go
+    # (the chunk queue on disk), syncer.go (the restore state machine) and
+    # reactor.go (serve + feed the syncer). Tick-driven, host callbacks for
+    # the ABCI snapshot calls and the state provider. NOT yet registered on
+    # the witness p2p host (channels 0x60/0x61 wait for the HF-11 merge).
+    ${SHARED_DIR}/dnac/cmt_ss_messages.c
+    ${SHARED_DIR}/dnac/cmt_ss_snapshots.c
+    ${SHARED_DIR}/dnac/cmt_ss_chunks.c
+    ${SHARED_DIR}/dnac/cmt_ss_syncer.c
+    ${SHARED_DIR}/dnac/cmt_ss_reactor.c
+
     # Ledger V2 O15B — canonical BlockMessage v1 wire codec. Structure and
     # bounds ONLY: it computes no consensus value and touches no committed
     # state, so it can never become a second engine. Production-dormant with
@@ -758,6 +835,11 @@ if(NOT WIN32)
         # HF-11 P4 (Z-34): the client read service - the read-only dnac_*
         # methods on reader threads, off the consensus loop. Not EVM-only.
         src/witness/nodus_witness_read_svc.c
+        # State sync SS-3 core (plan docs/plans/approved/2026-12-10-statesync.md
+        # section 5.3): the state provider and the backfill verifier. No
+        # caller yet - the AD-5 channel and the store writes wait.
+        src/witness/nodus_witness_ss_provider.c
+        src/witness/nodus_witness_ss_backfill.c
         src/witness/nodus_witness_spend_preimage.c
         src/witness/nodus_witness_validator.c
         src/witness/nodus_witness_delegation.c
@@ -2439,6 +2521,34 @@ add_executable(test_cmt_bsync_reactor tests/test_cmt_bsync_reactor.c)
 target_link_libraries(test_cmt_bsync_reactor nodus dsa nodus crypto)
 add_test(NAME test_cmt_bsync_reactor COMMAND test_cmt_bsync_reactor)
 
+# State sync SS-4 hand-off (plan §5.4 item 7, DV-10): the reactor's offline
+# state-sync height (cmt_bsync_reactor_init_ex); inert stub hosts.
+add_executable(test_cmt_ss_handoff tests/test_cmt_ss_handoff.c)
+target_link_libraries(test_cmt_ss_handoff nodus dsa nodus crypto)
+add_test(NAME test_cmt_ss_handoff COMMAND test_cmt_ss_handoff)
+
+# cometbft @v0.38.27 → C port, statesync (package SS-2): one test binary per
+# module, each documents what it proves, what it needs and how it can lie.
+add_executable(test_cmt_ss_messages tests/test_cmt_ss_messages.c)
+target_link_libraries(test_cmt_ss_messages nodus dsa nodus crypto)
+add_test(NAME test_cmt_ss_messages COMMAND test_cmt_ss_messages)
+
+add_executable(test_cmt_ss_snapshots tests/test_cmt_ss_snapshots.c)
+target_link_libraries(test_cmt_ss_snapshots nodus dsa nodus crypto)
+add_test(NAME test_cmt_ss_snapshots COMMAND test_cmt_ss_snapshots)
+
+add_executable(test_cmt_ss_chunks tests/test_cmt_ss_chunks.c)
+target_link_libraries(test_cmt_ss_chunks nodus dsa nodus crypto)
+add_test(NAME test_cmt_ss_chunks COMMAND test_cmt_ss_chunks)
+
+add_executable(test_cmt_ss_syncer tests/test_cmt_ss_syncer.c)
+target_link_libraries(test_cmt_ss_syncer nodus dsa nodus crypto)
+add_test(NAME test_cmt_ss_syncer COMMAND test_cmt_ss_syncer)
+
+add_executable(test_cmt_ss_reactor tests/test_cmt_ss_reactor.c)
+target_link_libraries(test_cmt_ss_reactor nodus dsa nodus crypto)
+add_test(NAME test_cmt_ss_reactor COMMAND test_cmt_ss_reactor)
+
 # cometbft @709fd12b → C port, fleet P2P-PORT phase F1 —
 # p2p/conn/secret_connection_test.go: the handshake over an in-memory pipe
 # with REAL ML-KEM-1024 + ML-DSA-87 keys, the ReadWrite chunking case,
@@ -2711,6 +2821,55 @@ add_executable(test_v2_preflight tests/test_v2_preflight.c)
 target_link_libraries(test_v2_preflight nodus dsa nodus crypto)
 add_test(NAME test_v2_preflight COMMAND test_v2_preflight)
 
+# State sync SS-3 core: the state provider (A5 mapping, DV-2, DV-11) and the
+# backfill verifier (DV-9, G1-G3), both over mock hosts. Each file header
+# states what it proves / requires / leaves behind / how it can lie.
+add_executable(test_ss_provider tests/test_ss_provider.c)
+target_link_libraries(test_ss_provider nodus dsa nodus crypto)
+add_test(NAME test_ss_provider COMMAND test_ss_provider)
+
+add_executable(test_ss_r1 tests/test_ss_r1.c)
+target_link_libraries(test_ss_r1 nodus dsa nodus crypto)
+add_test(NAME test_ss_r1 COMMAND test_ss_r1)
+
+# State sync: the genesis facts of the pin-verified genesis-only database
+# (R1 anchor inputs, DV-2 consensus parameters).
+add_executable(test_ss_gdoc tests/test_ss_gdoc.c)
+target_link_libraries(test_ss_gdoc nodus dsa nodus crypto)
+target_compile_definitions(test_ss_gdoc PRIVATE NODUS_WITNESS_INTERNAL_API)
+add_test(NAME test_ss_gdoc COMMAND test_ss_gdoc)
+
+# State sync SS-R: the loop's side of the one-time fill (batched drain, the
+# marker last).
+add_executable(test_ss_fill tests/test_ss_fill.c)
+target_link_libraries(test_ss_fill nodus dsa nodus crypto)
+add_test(NAME test_ss_fill COMMAND test_ss_fill)
+
+# State sync SS-R: the root sources (R1 adapter, manual root, stored root).
+add_executable(test_ss_root tests/test_ss_root.c)
+target_link_libraries(test_ss_root nodus dsa nodus crypto)
+add_test(NAME test_ss_root COMMAND test_ss_root)
+
+add_executable(test_ss_backfill tests/test_ss_backfill.c)
+target_link_libraries(test_ss_backfill nodus dsa nodus crypto)
+add_test(NAME test_ss_backfill COMMAND test_ss_backfill)
+
+# State sync fix package: the retention tick on every node (F1), the
+# retention gap marker (F2), the evidence body cache prune (F3).
+add_executable(test_ss_retention tests/test_ss_retention.c)
+target_link_libraries(test_ss_retention nodus dsa nodus crypto)
+target_compile_definitions(test_ss_retention PRIVATE NODUS_WITNESS_INTERNAL_API)
+add_test(NAME test_ss_retention COMMAND test_ss_retention)
+
+# State sync fix package (F6): the bounded parallel light-block prefetch, the
+# R1 walk and the backwards walk over N mock peers (includes test_ss_r1.c).
+add_executable(test_ss_prefetch tests/test_ss_prefetch.c)
+target_link_libraries(test_ss_prefetch nodus dsa nodus crypto pthread)
+add_test(NAME test_ss_prefetch COMMAND test_ss_prefetch)
+
+# State sync fix package (F4): the AD-9 segment linkage of the restore.
+# EVM-only (the restore code is built with it): registered in the block below.
+
 # Ledger V2 S4 — domain manifest/registry/readiness codec: oracle-pinned
 # KATs, round-trip byte identity, unknown-enum / ordering / coherence
 # negatives, empty-registry root == frozen S2 placeholder.
@@ -2825,6 +2984,9 @@ register_witness_test(test_storage_hrw_runtime)
 # HF-9 WP4 (plan §12 T-9, the storage-assignment part) - deterministic work
 # counters of the generation-6 freeze constant while the history grows.
 register_witness_test(test_hf9_growth)
+# State sync plan row T-SA (§6, PO-1): the rebuilt storage-assignment family
+# equals the replayed one over a scratch S20 chain (see the test header).
+register_witness_test(test_ss_storage_rebuild)
 endif()
 
 # HF-6 sub-slice 3c — owner authority and the generation-4 call layouts of
@@ -3325,6 +3487,36 @@ target_include_directories(test_v2_gen_config PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 target_link_libraries(test_v2_gen_config nodus dsa nodus crypto)
 add_test(NAME test_v2_gen_config COMMAND test_v2_gen_config)
+
+# State sync SS-1: the nodus.json snapshot_interval_epochs / snapshot_keep
+# keys through the real loader (plan §5.1 items 3, 7). Same link as
+# test_v2_gen_config; no environment, no compile flag.
+add_executable(test_ss_config
+    tests/test_ss_config.c
+    tools/nodus_v2_gen_config.c
+    tools/nodus_node_config.c)
+target_compile_definitions(test_ss_config PRIVATE NODUS_WITNESS_INTERNAL_API)
+target_include_directories(test_ss_config PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+target_link_libraries(test_ss_config nodus dsa nodus crypto)
+add_test(NAME test_ss_config COMMAND test_ss_config)
+
+# State sync: the channel-id collision check of the AD-5 row (0x62); header
+# macros only, no environment, no compile flag.
+register_witness_test(test_ss_channels)
+
+# State sync: the reactor registration behind node settings (real loopback
+# p2p hosts: NodeInfo channel list off / serve / join) and the pinned
+# joiner's decision table (plan §5.2, §5.4.5, U-17).
+register_witness_test(test_ss_wire)
+
+# State sync AD-5 / AD-6: the 0x62 codec and the derived sizes, the joiner's
+# request table (parked / sent / answered / late / unsolicited), the serving
+# pool's rows, bounds and round robin, and U-19 (a flood plus a backfill
+# against a node whose writer keeps committing). In-process; no port, no
+# environment, no compile flag.
+register_witness_test(test_ss_bfwire)
+register_witness_test(test_ss_serve)
 
 # O15J Faz 3 — test_v2_activation and test_v2_seam are GONE with the
 # activation ceremony they covered (the committed activation record and
@@ -4597,6 +4789,73 @@ register_witness_test(test_supply_totals)
 # sort, answers equal to NOT INDEXED oracles, the LIMITed listing flat in
 # the coin count. A real derived chain; no environment, no compile flag.
 register_witness_test(test_utxo_owner_index)
+
+# State sync SS-1 (plan docs/plans/approved/2026-12-10-statesync.md §6):
+# T-CAT — the frozen table / column catalog against a freshly derived S22
+# chain, the plan's class table and the stored data; the domain_readiness
+# source scan reads the sources under NODUS_SRC_DIR. T-RES — the residual
+# columns mutated on a copy, 28 E blocks on copy and original across
+# boundaries, payday, a delayed segment publication and a settlement at
+# generation 8; exit 77 (ctest SKIPPED) when columns remain unexercised.
+# Both need the chain fixture, which is EVM-only. No environment; T-RES
+# is long (about 20 000 blocks per chain at E = 720, minutes).
+if(NODUS_EVM_ENABLED)
+    register_witness_test(test_ss_catalog)
+    target_compile_definitions(test_ss_catalog PRIVATE
+        NODUS_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")
+    register_witness_test(test_ss_residual)
+    set_tests_properties(test_ss_residual PROPERTIES SKIP_RETURN_CODE 77)
+    # State sync SS-1 / SS-4 codec (plan §6 T-Z1, T-ATT, T-NEG decoder half):
+    # two twin chains to the boundary S = 4E on the T-RES fixture (included
+    # from test_ss_residual.c as a library), the K24 attendance capture, the
+    # byte-identical stream, the decoder round trip and its reason codes.
+    register_witness_test(test_ss_stream)
+    # State sync SS-4 T-RT / T-Z1 (restored vs replaying) / T-NEG restore
+    # half: restore at S = 22 E, then the same blocks to 28 E on both chains.
+    # Long (about 28 E blocks on the original; minutes at E = 720).
+    register_witness_test(test_ss_roundtrip)
+    # State sync SS-4 durable unit, backfill rows and their prune, adoption,
+    # snapshot-origin preflight (plan §5.4 items 4-7, T-CR crash half).
+    register_witness_test(test_ss_unit)
+    # State sync SS-5 T-CR: the process is killed at named points of the
+    # restore, backfill, unit and adoption path (nodus_witness_ss_fault.h,
+    # compiled only with QGP_FAULT_INJECT). The target exists only with
+    # -DQGP_FAULT_INJECT=ON (a Debug build: cmake -B build-fi
+    # -DQGP_FAULT_INJECT=ON); same fixture and cost as test_ss_unit.
+    if(QGP_FAULT_INJECT)
+        register_witness_test(test_ss_crash)
+    endif()
+    # State sync SS-1 producer worker: schedule rule, off by default, the
+    # block-saved entry pinning state S for the worker, keep-N, the evidence
+    # host's refusal of a stream with a hole (plan §5.1 items 3, 4, 6, 7).
+    register_witness_test(test_ss_worker)
+    # State sync fix package F4 / F9: the AD-9 segment linkage of the restore
+    # (in-memory database); the store-dependent half of T-BF (evidence below S
+    # validates after a restore; the evidence body cache across a restart).
+    register_witness_test(test_ss_restore_link)
+    add_executable(test_ss_bfstore tests/test_ss_bfstore.c)
+    target_link_libraries(test_ss_bfstore nodus dsa kem nodus crypto pthread)
+    target_compile_definitions(test_ss_bfstore PRIVATE NODUS_WITNESS_INTERNAL_API)
+    add_test(NAME test_ss_bfstore COMMAND test_ss_bfstore)
+    # State sync SS-4 ABCI application: offer / apply chunk / info over the
+    # decoder and the restore verifier, DV-16 peer rejection, the failed-work
+    # bound, the serving rows. Part 2 builds the T-RES chain to S = 22 E
+    # (minutes at E = 720).
+    register_witness_test(test_ss_app)
+    # State sync SS-4 EVM rebuild: flat rows -> tries / code refs, roots
+    # compared with the independent full-rebuild oracle, one negative per
+    # table (plan §3.2, §5.4 item 3 d / f).
+    register_witness_test(test_ss_evm)
+    # State sync SS-4 joiner driver with mock p2p / provider rows: DV-16
+    # through the joiner, the failed-work bound (plan §5.4, §2.3 DV-16).
+    register_witness_test(test_ss_joiner)
+    target_include_directories(test_ss_evm PRIVATE ${SHARED_DIR}/evm)
+    # State sync SS-0 measurement tool (plan §5.0 items 1-8): run by hand on a
+    # disposable copy of a witness database, never by ctest (no add_test).
+    add_executable(ss0_measure tools/ss0_measure.c)
+    target_link_libraries(ss0_measure nodus dsa nodus)
+    target_compile_definitions(ss0_measure PRIVATE NODUS_WITNESS_INTERNAL_API)
+endif()
 
 # HF-9 T-5, WP2 part (plan §5, §12): the eight keyed Patricia tries — S20
 # triggers, node store, flush, build from rows, capture checks, the
