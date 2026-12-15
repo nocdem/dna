@@ -238,15 +238,30 @@ static int r1_light_block(void *ctx, int64_t height, cmt_light_block_buf_t *out,
     return rc;
 }
 
-static size_t r1_witness_count(void *ctx) { (void)ctx; return 0; }
+/* The witnesses of DV-11 under R1: the peers that supplied nothing of the
+ * walk (K25-3: the supplier of a set cannot corroborate its own
+ * ProposerPriority vector). */
+static size_t r1_witness_count(void *ctx)
+{
+    const nss_root_r1_t *x = ctx;
+
+    return x ? nss_r1_witness_count(x->r) : 0u;
+}
 
 static int r1_witness_light_block(void *ctx, size_t i, int64_t height,
                                   cmt_light_block_buf_t *out,
                                   cmt_light_provider_error_t *err)
 {
-    (void)ctx; (void)i; (void)height; (void)out;
-    if (err) { err->code = CMT_LIGHT_PROVIDER_ERR_NO_RESPONSE; err->reason = 0; }
-    return CMT_REJECT;
+    nss_root_r1_t *x = ctx;
+    int rc;
+
+    if (!x || !out) return CMT_FAULT;
+    rc = nss_r1_witness_block(x->r, i, height, out);
+    if (rc != CMT_OK && rc != CMT_FAULT && err) {
+        err->code = CMT_LIGHT_PROVIDER_ERR_NO_RESPONSE;
+        err->reason = 0;
+    }
+    return rc;
 }
 
 void nss_root_r1_source(nss_root_r1_t *x, nodus_ss_root_source_t *out)
@@ -255,6 +270,7 @@ void nss_root_r1_source(nss_root_r1_t *x, nodus_ss_root_source_t *out)
     memset(out, 0, sizeof(*out));
     out->ctx = x;
     out->kind = NODUS_SS_ROOT_R1;
+    out->priority_cross_check = true;   /* the R1 detector compares hashes only */
     out->light_block = r1_light_block;
     out->witness_count = r1_witness_count;
     out->witness_light_block = r1_witness_light_block;

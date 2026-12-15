@@ -1597,6 +1597,9 @@ static void bf_stop(nodus_witness_t *w)
     nodus_ss_bf_svc_free(svc);
 }
 
+static void ss_serve_tick(nodus_witness_t *w);     /* 0x60 / 0x61 serving, below */
+static void ss_serve_stop(nodus_witness_t *w);
+
 void nodus_witness_ss_bf_tick(nodus_witness_t *w)
 {
     if (!w) return;
@@ -1622,9 +1625,463 @@ void nodus_witness_ss_bf_tick(nodus_witness_t *w)
         }
     }
     if (w->ss_bf_svc) nodus_ss_bf_svc_poll(w->ss_bf_svc, bf_deliver, w);
+    ss_serve_tick(w);
 }
 
 void nodus_witness_ss_bf_disable(nodus_witness_t *w)
 {
     if (w && w->ss_bf_svc) bf_stop(w);
+    if (w) ss_serve_stop(w);
+}
+
+/* ══ 0x60 / 0x61 serving: snapshot lists and chunks, off the loop ═════════
+ * Contract: nodus_witness_read_svc.h "0x60 / 0x61 serving". */
+
+#include "witness/nodus_witness_ss_app.h"
+
+#undef LOG_TAG
+#define LOG_TAG "WITNESS-SSSERVE"
+
+void nodus_ss_serve_limits_default(nodus_ss_serve_limits_t *l)
+{
+    if (!l) return;
+    memset(l, 0, sizeof(*l));
+    l->workers = NODUS_SS_SERVE_DEFAULT_WORKERS;
+    l->queue_cap = NODUS_SS_SERVE_DEFAULT_QUEUE;
+    l->peer_inflight_max = NODUS_SS_SERVE_DEFAULT_PEER_INFLIGHT;
+    l->peers_max = NODUS_SS_SERVE_DEFAULT_PEERS;
+    l->held_bytes_max = NODUS_SS_SERVE_DEFAULT_HELD_BYTES;
+    l->deliver_per_tick = NODUS_SS_SERVE_DEFAULT_DELIVER_PER_TICK;
+}
+
+enum { SJ_IDLE = 0, SJ_QUEUED = 1, SJ_RUNNING = 2, SJ_DONE = 3 };
+
+typedef struct {
+    int      state;                         /* under mu */
+    unsigned slot;                          /* requester slot */
+    char     peer[NODUS_SS_BF_PEER_ID_CAP];
+    uint8_t  channel;
+    uint64_t height;
+    uint32_t format, index;
+    uint64_t reserve;                       /* bytes reserved at admission */
+    bool     cancel;                        /* the requester left (under mu) */
+    cmt_ss_out_msg_t out[CMT_SS_RECENT_SNAPSHOTS];
+    size_t   n_out;
+} ssjob_t;
+
+typedef struct {
+    bool     used;
+    char     id[NODUS_SS_BF_PEER_ID_CAP];
+    unsigned inflight;                      /* jobs in any non-IDLE state */
+} sspeer_t;
+
+struct nodus_ss_serve_svc {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int             stop;
+    nodus_ss_serve_limits_t lim;
+    char           *dir;
+    ssjob_t        *jobs;
+    sspeer_t       *peers;
+    unsigned        rr;                     /* last served requester slot */
+    unsigned        poll_at;                /* next job slot polled */
+    unsigned        free_count;
+    unsigned        queued_count;
+    uint64_t        reserved;               /* under mu */
+    pthread_t      *th;
+    unsigned        started;
+    pthread_t       creator;
+    atomic_uint_fast64_t submitted, refused_full, refused_peer, refused_peers,
+                         refused_bytes, started_n, finished_n, delivered,
+                         discarded, loop_runs, reserved_peak;
+};
+
+static _Atomic(void (*)(void *, const char *, uint8_t)) g_ss_hook;
+static _Atomic(void *) g_ss_hook_ctx;
+
+void nodus_ss_serve_svc_set_stage_hook(void (*fn)(void *ctx, const char *peer_id,
+                                                  uint8_t channel),
+                                       void *ctx)
+{
+    atomic_store(&g_ss_hook_ctx, ctx);
+    atomic_store(&g_ss_hook, fn);
+}
+
+/* the job's reservation is released and the slot returns to the table; under mu */
+static void ss_release(struct nodus_ss_serve_svc *svc, ssjob_t *j)
+{
+    if (svc->peers[j->slot].inflight > 0) svc->peers[j->slot].inflight--;
+    svc->reserved -= j->reserve;
+    memset(j, 0, sizeof(*j));
+    j->state = SJ_IDLE;
+    svc->free_count++;
+}
+
+/* the next queued job in ROUND-ROBIN order over requester slots; under mu */
+static ssjob_t *ss_pick(struct nodus_ss_serve_svc *svc)
+{
+    unsigned np = svc->lim.peers_max;
+    for (unsigned k = 1; k <= np; k++) {
+        unsigned slot = (svc->rr + k) % np;
+        for (unsigned i = 0; i < svc->lim.queue_cap; i++) {
+            ssjob_t *j = &svc->jobs[i];
+            if (j->state == SJ_QUEUED && j->slot == slot) {
+                svc->rr = slot;
+                return j;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void *ss_worker_main(void *arg)
+{
+    struct nodus_ss_serve_svc *svc = arg;
+    for (;;) {
+        pthread_mutex_lock(&svc->mu);
+        while (!svc->stop && svc->queued_count == 0)
+            pthread_cond_wait(&svc->cv, &svc->mu);
+        if (svc->stop) {
+            pthread_mutex_unlock(&svc->mu);
+            return NULL;
+        }
+        ssjob_t *j = ss_pick(svc);
+        if (!j) {                           /* queued_count disagrees */
+            svc->queued_count = 0;
+            pthread_mutex_unlock(&svc->mu);
+            continue;
+        }
+        j->state = SJ_RUNNING;
+        svc->queued_count--;
+        /* the request fields are copied out: the table slot stays ours but a
+         * peer_gone may flag it while the files are read */
+        char     peer[NODUS_SS_BF_PEER_ID_CAP];
+        uint8_t  channel = j->channel;
+        uint64_t height = j->height;
+        uint32_t format = j->format, index = j->index;
+        memcpy(peer, j->peer, sizeof(peer));
+        pthread_mutex_unlock(&svc->mu);
+
+        atomic_fetch_add(&svc->started_n, 1);
+        if (pthread_equal(pthread_self(), svc->creator))
+            atomic_fetch_add(&svc->loop_runs, 1);
+        {
+            void (*hook)(void *, const char *, uint8_t) = atomic_load(&g_ss_hook);
+            if (hook) hook(atomic_load(&g_ss_hook_ctx), peer, channel);
+        }
+        cmt_ss_out_msg_t out[CMT_SS_RECENT_SNAPSHOTS];
+        size_t n = 0;
+        memset(out, 0, sizeof(out));
+        if (nodus_ss_app_serve_request(svc->dir, channel, height, format, index,
+                                       out, &n) != CMT_OK)
+            n = 0;                          /* a read fault: nothing to send */
+        atomic_fetch_add(&svc->finished_n, 1);
+
+        pthread_mutex_lock(&svc->mu);
+        memcpy(j->out, out, sizeof(out));
+        j->n_out = n;
+        j->state = SJ_DONE;
+        pthread_mutex_unlock(&svc->mu);
+    }
+}
+
+nodus_ss_serve_svc_t *nodus_ss_serve_svc_new(const char *snapshot_dir,
+                                             const nodus_ss_serve_limits_t *lim)
+{
+    if (!snapshot_dir || !lim || lim->workers == 0 || lim->queue_cap == 0 ||
+        lim->peer_inflight_max == 0 || lim->peers_max == 0 ||
+        lim->held_bytes_max == 0 || lim->deliver_per_tick == 0)
+        return NULL;
+    struct nodus_ss_serve_svc *svc = calloc(1, sizeof(*svc));
+    if (!svc) return NULL;
+    pthread_mutex_init(&svc->mu, NULL);
+    pthread_cond_init(&svc->cv, NULL);
+    svc->creator = pthread_self();
+    svc->lim = *lim;
+    svc->free_count = lim->queue_cap;
+    svc->rr = lim->peers_max - 1;           /* the first pick is slot 0 */
+    svc->dir = strdup(snapshot_dir);
+    svc->jobs = calloc(lim->queue_cap, sizeof(*svc->jobs));
+    svc->peers = calloc(lim->peers_max, sizeof(*svc->peers));
+    svc->th = calloc(lim->workers, sizeof(*svc->th));
+    if (!svc->dir || !svc->jobs || !svc->peers || !svc->th) goto bad;
+    for (unsigned i = 0; i < lim->workers; i++) {
+        if (pthread_create(&svc->th[i], NULL, ss_worker_main, svc) != 0)
+            goto bad;
+        svc->started++;
+    }
+    return svc;
+bad:
+    nodus_ss_serve_svc_free(svc);
+    return NULL;
+}
+
+int nodus_ss_serve_svc_submit(nodus_ss_serve_svc_t *svc, const char *peer_id,
+                              uint8_t channel, uint64_t height, uint32_t format,
+                              uint32_t index)
+{
+    if (!svc || !peer_id || strlen(peer_id) >= NODUS_SS_BF_PEER_ID_CAP ||
+        (channel != CMT_SS_SNAPSHOT_CHANNEL && channel != CMT_SS_CHUNK_CHANNEL))
+        return NODUS_SS_SERVE_SUBMIT_FAULT;
+    const uint64_t reserve = channel == CMT_SS_CHUNK_CHANNEL
+                                 ? NODUS_SS_SERVE_CHUNK_RESERVE
+                                 : NODUS_SS_SERVE_LIST_RESERVE;
+    int rc = NODUS_SS_SERVE_SUBMIT_OK;
+
+    pthread_mutex_lock(&svc->mu);
+    /* the requester's slot */
+    sspeer_t *p = NULL;
+    unsigned slot = 0;
+    for (unsigned i = 0; i < svc->lim.peers_max; i++)
+        if (svc->peers[i].used && strcmp(svc->peers[i].id, peer_id) == 0) {
+            p = &svc->peers[i];
+            slot = i;
+            break;
+        }
+    if (!p) {
+        for (unsigned i = 0; i < svc->lim.peers_max; i++)
+            if (!svc->peers[i].used) { p = &svc->peers[i]; slot = i; break; }
+        if (!p)                              /* reclaim an idle requester */
+            for (unsigned i = 0; i < svc->lim.peers_max; i++)
+                if (svc->peers[i].inflight == 0) {
+                    p = &svc->peers[i];
+                    slot = i;
+                    break;
+                }
+        if (!p) {
+            rc = NODUS_SS_SERVE_SUBMIT_BUSY_PEERS;
+            atomic_fetch_add(&svc->refused_peers, 1);
+            goto out;
+        }
+        memset(p, 0, sizeof(*p));
+        p->used = true;
+        snprintf(p->id, sizeof(p->id), "%s", peer_id);
+    }
+    if (p->inflight >= svc->lim.peer_inflight_max) {
+        rc = NODUS_SS_SERVE_SUBMIT_BUSY_PEER;
+        atomic_fetch_add(&svc->refused_peer, 1);
+        goto out;
+    }
+    if (svc->free_count == 0) {
+        rc = NODUS_SS_SERVE_SUBMIT_BUSY_FULL;
+        atomic_fetch_add(&svc->refused_full, 1);
+        goto out;
+    }
+    if (svc->reserved + reserve > svc->lim.held_bytes_max) {
+        rc = NODUS_SS_SERVE_SUBMIT_BUSY_BYTES;
+        atomic_fetch_add(&svc->refused_bytes, 1);
+        goto out;
+    }
+    {
+        ssjob_t *j = NULL;
+        for (unsigned i = 0; i < svc->lim.queue_cap; i++)
+            if (svc->jobs[i].state == SJ_IDLE) { j = &svc->jobs[i]; break; }
+        if (!j) {                           /* free_count disagrees: refuse */
+            rc = NODUS_SS_SERVE_SUBMIT_BUSY_FULL;
+            atomic_fetch_add(&svc->refused_full, 1);
+            goto out;
+        }
+        memset(j, 0, sizeof(*j));
+        j->slot = slot;
+        snprintf(j->peer, sizeof(j->peer), "%s", peer_id);
+        j->channel = channel;
+        j->height = height;
+        j->format = format;
+        j->index = index;
+        j->reserve = reserve;
+        j->state = SJ_QUEUED;
+        p->inflight++;
+        svc->free_count--;
+        svc->queued_count++;
+        svc->reserved += reserve;
+        {
+            uint64_t peak = atomic_load(&svc->reserved_peak);
+            if (svc->reserved > peak) atomic_store(&svc->reserved_peak, svc->reserved);
+        }
+        atomic_fetch_add(&svc->submitted, 1);
+        pthread_cond_signal(&svc->cv);
+    }
+out:
+    pthread_mutex_unlock(&svc->mu);
+    return rc;
+}
+
+static void ss_free_out(ssjob_t *j)
+{
+    for (size_t k = 0; k < CMT_SS_RECENT_SNAPSHOTS; k++) free(j->out[k].bytes);
+}
+
+size_t nodus_ss_serve_svc_poll(nodus_ss_serve_svc_t *svc,
+                               nodus_ss_serve_done_fn done, void *user)
+{
+    size_t n = 0;
+    if (!svc || !done) return 0;
+    /* a rotating start: no job slot is polled ahead of another forever */
+    for (unsigned k = 0; k < svc->lim.queue_cap && n < svc->lim.deliver_per_tick; k++) {
+        unsigned i = (svc->poll_at + k) % svc->lim.queue_cap;
+        ssjob_t *j = &svc->jobs[i];
+        char peer[NODUS_SS_BF_PEER_ID_CAP];
+        cmt_ss_out_msg_t out[CMT_SS_RECENT_SNAPSHOTS];
+        size_t n_out;
+        bool cancel;
+        pthread_mutex_lock(&svc->mu);
+        if (j->state != SJ_DONE) { pthread_mutex_unlock(&svc->mu); continue; }
+        memcpy(peer, j->peer, sizeof(peer));
+        memcpy(out, j->out, sizeof(out));
+        n_out = j->n_out;
+        cancel = j->cancel;
+        memset(j->out, 0, sizeof(j->out));
+        ss_release(svc, j);
+        pthread_mutex_unlock(&svc->mu);
+        if (cancel) {
+            atomic_fetch_add(&svc->discarded, 1);
+        } else {
+            for (size_t m = 0; m < n_out; m++)
+                done(user, peer, out[m].channel, out[m].bytes, out[m].len);
+            atomic_fetch_add(&svc->delivered, 1);
+            n++;
+        }
+        for (size_t m = 0; m < CMT_SS_RECENT_SNAPSHOTS; m++) free(out[m].bytes);
+        svc->poll_at = (i + 1) % svc->lim.queue_cap;
+    }
+    return n;
+}
+
+void nodus_ss_serve_svc_peer_gone(nodus_ss_serve_svc_t *svc, const char *peer_id)
+{
+    if (!svc || !peer_id) return;
+    pthread_mutex_lock(&svc->mu);
+    for (unsigned i = 0; i < svc->lim.queue_cap; i++) {
+        ssjob_t *j = &svc->jobs[i];
+        if (j->state == SJ_IDLE || strcmp(j->peer, peer_id) != 0) continue;
+        if (j->state == SJ_QUEUED) {         /* never started: no file access */
+            svc->queued_count--;
+            ss_release(svc, j);
+        } else {
+            j->cancel = true;                /* discarded when polled */
+        }
+    }
+    pthread_mutex_unlock(&svc->mu);
+}
+
+nodus_ss_serve_counters_t nodus_ss_serve_svc_counters(nodus_ss_serve_svc_t *svc)
+{
+    nodus_ss_serve_counters_t c;
+    memset(&c, 0, sizeof(c));
+    if (!svc) return c;
+    c.submitted = atomic_load(&svc->submitted);
+    c.refused_full = atomic_load(&svc->refused_full);
+    c.refused_peer = atomic_load(&svc->refused_peer);
+    c.refused_peers = atomic_load(&svc->refused_peers);
+    c.refused_bytes = atomic_load(&svc->refused_bytes);
+    c.started = atomic_load(&svc->started_n);
+    c.finished = atomic_load(&svc->finished_n);
+    c.delivered = atomic_load(&svc->delivered);
+    c.discarded = atomic_load(&svc->discarded);
+    c.loop_runs = atomic_load(&svc->loop_runs);
+    c.reserved_peak = atomic_load(&svc->reserved_peak);
+    pthread_mutex_lock(&svc->mu);
+    c.reserved_bytes = svc->reserved;
+    pthread_mutex_unlock(&svc->mu);
+    return c;
+}
+
+static size_t ss_count(nodus_ss_serve_svc_t *svc, int state)
+{
+    size_t n = 0;
+    if (!svc) return 0;
+    pthread_mutex_lock(&svc->mu);
+    for (unsigned i = 0; i < svc->lim.queue_cap; i++)
+        if (svc->jobs[i].state == state) n++;
+    pthread_mutex_unlock(&svc->mu);
+    return n;
+}
+size_t nodus_ss_serve_svc_queued(nodus_ss_serve_svc_t *s)    { return ss_count(s, SJ_QUEUED); }
+size_t nodus_ss_serve_svc_running(nodus_ss_serve_svc_t *s)   { return ss_count(s, SJ_RUNNING); }
+size_t nodus_ss_serve_svc_published(nodus_ss_serve_svc_t *s) { return ss_count(s, SJ_DONE); }
+
+size_t nodus_ss_serve_svc_inflight(nodus_ss_serve_svc_t *svc, const char *peer_id)
+{
+    size_t n = 0;
+    if (!svc || !peer_id) return 0;
+    pthread_mutex_lock(&svc->mu);
+    for (unsigned i = 0; i < svc->lim.peers_max; i++)
+        if (svc->peers[i].used && strcmp(svc->peers[i].id, peer_id) == 0)
+            n = svc->peers[i].inflight;
+    pthread_mutex_unlock(&svc->mu);
+    return n;
+}
+
+void nodus_ss_serve_svc_free(nodus_ss_serve_svc_t *svc)
+{
+    if (!svc) return;
+    pthread_mutex_lock(&svc->mu);
+    svc->stop = 1;
+    pthread_cond_broadcast(&svc->cv);
+    pthread_mutex_unlock(&svc->mu);
+    for (unsigned i = 0; i < svc->started; i++) pthread_join(svc->th[i], NULL);
+    for (unsigned i = 0; svc->jobs && i < svc->lim.queue_cap; i++)
+        ss_free_out(&svc->jobs[i]);
+    free(svc->jobs);
+    free(svc->peers);
+    free(svc->th);
+    free(svc->dir);
+    pthread_cond_destroy(&svc->cv);
+    pthread_mutex_destroy(&svc->mu);
+    free(svc);
+}
+
+/* ── the witness binding (the loop) ─────────────────────────────────────── */
+
+nodus_ss_serve_svc_t *nodus_witness_ss_serve_svc_of(const nodus_witness_t *w)
+{
+    return w ? w->ss_serve_svc : NULL;
+}
+
+int nodus_witness_ss_serve_submit(nodus_witness_t *w, const char *peer_id,
+                                  uint8_t channel, uint64_t height,
+                                  uint32_t format, uint32_t index)
+{
+    if (!w || !w->ss_serve_svc) return CMT_REJECT;
+    return nodus_ss_serve_svc_submit(w->ss_serve_svc, peer_id, channel, height,
+                                     format, index) == NODUS_SS_SERVE_SUBMIT_OK
+               ? CMT_OK : CMT_REJECT;
+}
+
+void nodus_witness_ss_serve_peer_gone(nodus_witness_t *w, const char *peer_id)
+{
+    if (w && w->ss_serve_svc) nodus_ss_serve_svc_peer_gone(w->ss_serve_svc, peer_id);
+}
+
+static void ss_deliver(void *user, const char *peer, uint8_t channel,
+                       const uint8_t *msg, size_t len)
+{
+    nodus_witness_t *w = user;
+    if (w->p2p) (void)nodus_witness_p2p_send(w->p2p, peer, channel, msg, len);
+}
+
+/* every tick: start the pool once the snapshot directory is known, deliver
+ * (a bounded number of) finished answers */
+static void ss_serve_tick(nodus_witness_t *w)
+{
+    if (!w->ss_serve_svc && !w->ss_serve_tried && w->ss_app) {
+        const char *dir = nodus_ss_app_snapshot_dir((const nodus_ss_app_t *)w->ss_app);
+        if (dir) {
+            nodus_ss_serve_limits_t lim;
+            w->ss_serve_tried = true;        /* one attempt */
+            nodus_ss_serve_limits_default(&lim);
+            w->ss_serve_svc = nodus_ss_serve_svc_new(dir, &lim);
+            if (!w->ss_serve_svc)
+                QGP_LOG_ERROR(LOG_TAG, "%s", "the snapshot serving pool could "
+                              "not start: 0x60 / 0x61 requests are dropped");
+        }
+    }
+    if (w->ss_serve_svc) nodus_ss_serve_svc_poll(w->ss_serve_svc, ss_deliver, w);
+}
+
+static void ss_serve_stop(nodus_witness_t *w)
+{
+    nodus_ss_serve_svc_t *svc = w->ss_serve_svc;
+    w->ss_serve_svc = NULL;
+    nodus_ss_serve_svc_free(svc);
 }

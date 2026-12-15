@@ -488,6 +488,145 @@ void nodus_witness_ss_bf_disable(nodus_witness_t *w);
 /** The pool of `w` (tests). */
 nodus_ss_bf_svc_t *nodus_witness_ss_bf_svc_of(const nodus_witness_t *w);
 
+/* ══ 0x60 / 0x61 serving: snapshot lists and chunks, off the loop ════════
+ * Plan docs/plans/approved/2026-12-10-statesync.md §5.1 "Serving cost
+ * bounded", §5.3 item 5 (the pattern of the AD-5 pool above); reference
+ * statesync/reactor.go:125-198, p2p/conn/connection.go:238,590,678.
+ *
+ * The reference answers a peer's SnapshotsRequest and ChunkRequest on that
+ * peer's OWN receive routine: it reads the chunk, then Send blocks while the
+ * peer's send queue is full, so a flooding peer stalls only itself and
+ * consensus runs elsewhere. The witness runs the 4004 receive and consensus
+ * on ONE loop, so the same work there would give any free-identity peer a
+ * fixed 8 MiB file read + 8 MiB marshal per request of a few tens of bytes.
+ * Instead (cmt_ss_reactor_set_serve): the loop only ADMITS the request;
+ * the file reads and the marshalling run on a bounded number of worker
+ * threads; the loop delivers finished answers, a bounded number per tick.
+ *   - admission is decided BEFORE any file access, from counters alone;
+ *   - per requester at most `peer_inflight_max` (1, as the reference's one
+ *     serial routine per peer) job in any state;
+ *   - node-wide: `workers` threads, `queue_cap` jobs in the table, and
+ *     `held_bytes_max` RESERVED response bytes (a chunk job reserves the
+ *     file read and the marshalled copy that coexist, a list job the
+ *     largest ten snapshot adverts);
+ *   - service among requesters is ROUND ROBIN;
+ *   - a refusal (full / busy / bytes) is a DROP, as the reactor drops an
+ *     unsendable response; nothing is answered "missing" for it, so the
+ *     joiner's own chunk timeout retries elsewhere.
+ * Every value is NODE-LOCAL (no wire, consensus or chain byte depends on
+ * it) and a PROPOSAL, set from the plan's measured chunk size (8 MiB) and the
+ * AD-5 values above; they are not tied to a measurement of this path. */
+/* two threads: one file read per core is what a chunk costs; more would only
+ * let one burst fill the byte bound faster */
+#define NODUS_SS_SERVE_DEFAULT_WORKERS        2u
+/* jobs in the table (queued + running + finished and not yet delivered),
+ * node-wide: eight requesters served at once, the rest dropped */
+#define NODUS_SS_SERVE_DEFAULT_QUEUE          8u
+/* the reference serves one peer's requests serially */
+#define NODUS_SS_SERVE_DEFAULT_PEER_INFLIGHT  1u
+#define NODUS_SS_SERVE_DEFAULT_PEERS          64u
+/* a chunk job reserves 2 x NSS_CHUNK_SIZE_DEFAULT + 4 KiB (16 781 312): the
+ * file buffer and the marshalled copy are alive together. 80 MiB therefore
+ * holds four chunk jobs at once (4 x 16 781 312 = 67 125 248; a fifth would
+ * need 83 906 560 > 83 886 080) */
+#define NODUS_SS_SERVE_DEFAULT_HELD_BYTES     (80ull * 1024u * 1024u)
+/* each delivery hands one answer (at most one chunk, 8 MiB) to a peer's send
+ * queue: two per loop tick bound the loop's copy work */
+#define NODUS_SS_SERVE_DEFAULT_DELIVER_PER_TICK 2u
+/* reservations (bytes) */
+#define NODUS_SS_SERVE_CHUNK_RESERVE (2ull * 8ull * 1024u * 1024u + 4096ull)
+/* ten adverts of at most 4 + 64 x 4096 = 262 148 bytes of metadata + the
+ * hash and framing: 10 x 262 400 < 3 MiB */
+#define NODUS_SS_SERVE_LIST_RESERVE  (3ull * 1024u * 1024u)
+
+typedef struct {
+    unsigned workers;
+    unsigned queue_cap;
+    unsigned peer_inflight_max;
+    unsigned peers_max;
+    uint64_t held_bytes_max;
+    unsigned deliver_per_tick;
+} nodus_ss_serve_limits_t;
+
+void nodus_ss_serve_limits_default(nodus_ss_serve_limits_t *l);
+
+typedef struct nodus_ss_serve_svc nodus_ss_serve_svc_t;
+
+typedef enum {
+    NODUS_SS_SERVE_SUBMIT_OK         = 0,
+    NODUS_SS_SERVE_SUBMIT_BUSY_FULL  = 1,   /* table full                    */
+    NODUS_SS_SERVE_SUBMIT_BUSY_PEER  = 2,   /* requester's in-flight bound   */
+    NODUS_SS_SERVE_SUBMIT_BUSY_PEERS = 3,   /* no requester slot             */
+    NODUS_SS_SERVE_SUBMIT_BUSY_BYTES = 4,   /* reserved-bytes bound          */
+    NODUS_SS_SERVE_SUBMIT_FAULT      = -1   /* bad call                      */
+} nodus_ss_serve_submit_t;
+
+typedef struct {
+    uint64_t submitted, refused_full, refused_peer, refused_peers,
+             refused_bytes;
+    uint64_t started;          /* worker side: jobs that touched a file       */
+    uint64_t finished;
+    uint64_t delivered;        /* answers handed to the loop's send           */
+    uint64_t discarded;        /* finished answers dropped (peer gone)        */
+    uint64_t loop_runs;        /* a job run on the creating thread: stays 0   */
+    uint64_t reserved_bytes;   /* reserved now                                */
+    uint64_t reserved_peak;
+} nodus_ss_serve_counters_t;
+
+/** Start the pool over the snapshot directory `snapshot_dir` (copied). NULL on
+ *  bad limits or any failure. */
+nodus_ss_serve_svc_t *nodus_ss_serve_svc_new(const char *snapshot_dir,
+                                             const nodus_ss_serve_limits_t *l);
+
+/** Loop side: admit one validated request (`channel` 0x60 or 0x61; for 0x60
+ *  `height`, `format`, `index` are ignored). Never reads a file, never blocks
+ *  on a worker. A non-OK result means the request is DROPPED. */
+int nodus_ss_serve_svc_submit(nodus_ss_serve_svc_t *svc, const char *peer_id,
+                              uint8_t channel, uint64_t height, uint32_t format,
+                              uint32_t index);
+
+/** One finished answer message for `peer_id` on `channel`, valid for the
+ *  call only. */
+typedef void (*nodus_ss_serve_done_fn)(void *user, const char *peer_id,
+                                       uint8_t channel, const uint8_t *msg,
+                                       size_t len);
+
+/** Loop side: deliver finished answers, AT MOST `deliver_per_tick` jobs per
+ *  call (round robin over the table). @return jobs delivered. */
+size_t nodus_ss_serve_svc_poll(nodus_ss_serve_svc_t *svc,
+                               nodus_ss_serve_done_fn done, void *user);
+
+/** A requester disconnected: its queued jobs are removed, a running or
+ *  finished one is discarded when it completes / is polled. */
+void nodus_ss_serve_svc_peer_gone(nodus_ss_serve_svc_t *svc,
+                                  const char *peer_id);
+
+nodus_ss_serve_counters_t nodus_ss_serve_svc_counters(nodus_ss_serve_svc_t *svc);
+size_t nodus_ss_serve_svc_queued(nodus_ss_serve_svc_t *svc);
+size_t nodus_ss_serve_svc_running(nodus_ss_serve_svc_t *svc);
+size_t nodus_ss_serve_svc_published(nodus_ss_serve_svc_t *svc);
+/** Tests: jobs of `peer_id` in any state. */
+size_t nodus_ss_serve_svc_inflight(nodus_ss_serve_svc_t *svc, const char *peer_id);
+/** TEST SEAM: called on a worker before it touches a file (NULL = none). Set
+ *  only while no job is in flight. */
+void nodus_ss_serve_svc_set_stage_hook(void (*fn)(void *ctx, const char *peer_id,
+                                                  uint8_t channel),
+                                       void *ctx);
+/** Stop the workers (a job in progress finishes), join them, free. Answers
+ *  not yet delivered are dropped. NULL-safe. */
+void nodus_ss_serve_svc_free(nodus_ss_serve_svc_t *svc);
+
+/** Loop: the reactor's serve row (nodus_witness_p2p.c installs it when the
+ *  node serves). @return CMT_OK when taken; CMT_REJECT when refused or the
+ *  pool is absent (the request is dropped). */
+int nodus_witness_ss_serve_submit(nodus_witness_t *w, const char *peer_id,
+                                  uint8_t channel, uint64_t height,
+                                  uint32_t format, uint32_t index);
+/** Loop: a peer left (the 4004 host's remove-peer). NULL-safe. */
+void nodus_witness_ss_serve_peer_gone(nodus_witness_t *w, const char *peer_id);
+/** The pool of `w` (tests). */
+nodus_ss_serve_svc_t *nodus_witness_ss_serve_svc_of(const nodus_witness_t *w);
+
 #ifdef __cplusplus
 }
 #endif

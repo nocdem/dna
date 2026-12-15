@@ -187,15 +187,18 @@ static bool corrupt_budget_take(void) {
 }
 #endif
 
-int nodus_ss_app_row_list(void *ctx, const cmt_ss_snapshot_t **out, size_t *n) {
-    nodus_ss_app_t *a = ctx;
-    serve_clear(a);
-    *out = NULL;
-    *n = 0;
-    if (!a->snapshot_dir) return CMT_OK;
-    int k = nodus_ss_list(a->snapshot_dir, a->serve, SERVE_MAX);
+/* The snapshots held under `dir`, newest first. REENTRANT (no adapter state):
+ * the row below and the serving worker threads (nodus_ss_app_serve_request)
+ * share it. `serve[0 .. *n_out)` own heap metadata the caller frees; `view`
+ * borrows from `serve`. */
+static int serve_list_core(const char *dir, nodus_ss_snap_info_t serve[SERVE_MAX],
+                           cmt_ss_snapshot_t view[SERVE_MAX], size_t *n_out) {
+    size_t n_serve = 0;
+    *n_out = 0;
+    if (!dir) return CMT_OK;
+    int k = nodus_ss_list(dir, serve, SERVE_MAX);
     if (k < 0) return CMT_FAULT;
-    a->n_serve = (size_t)k;
+    n_serve = (size_t)k;
 #ifdef QGP_FAULT_INJECT
     /* TEST ONLY (-DQGP_FAULT_INJECT=ON, Debug builds; the stagef scenario
      * test_ss_join.sh sets it on ONE node's restart): NODUS_FAULT_SS_FORGED_
@@ -206,53 +209,66 @@ int nodus_ss_app_row_list(void *ctx, const cmt_ss_snapshot_t **out, size_t *n) {
     {
         const char *e = getenv("NODUS_FAULT_SS_FORGED_SNAPSHOT");
         long m = e ? strtol(e, NULL, 10) : 0;
-        if (m >= 1 && m <= 1000 && a->n_serve > 0 && a->n_serve < SERVE_MAX) {
+        if (m >= 1 && m <= 1000 && n_serve > 0 && n_serve < SERVE_MAX) {
             size_t best = 0, i;
-            nodus_ss_snap_info_t *f = &a->serve[a->n_serve];
-            for (i = 1; i < a->n_serve; i++)
-                if (a->serve[i].S > a->serve[best].S) best = i;
-            *f = a->serve[best];
+            nodus_ss_snap_info_t *f = &serve[n_serve];
+            for (i = 1; i < n_serve; i++)
+                if (serve[i].S > serve[best].S) best = i;
+            *f = serve[best];
             f->metadata = malloc(f->metadata_len ? f->metadata_len : 1u);
             if (f->metadata) {
                 if (f->metadata_len)
-                    memcpy(f->metadata, a->serve[best].metadata,
+                    memcpy(f->metadata, serve[best].metadata,
                            f->metadata_len);
                 f->S += (uint64_t)m * (uint64_t)DNAC_EPOCH_LENGTH;
                 f->hash[0] ^= 0xffu;
-                a->n_serve++;
+                n_serve++;
             }
         }
     }
 #endif
-    for (size_t i = 0; i < a->n_serve; i++) {
-        cmt_ss_snapshot_t *v = &a->serve_view[i];
+    for (size_t i = 0; i < n_serve; i++) {
+        cmt_ss_snapshot_t *v = &view[i];
         cmt_ss_snapshot_init(v);
-        v->height = a->serve[i].S;
-        v->format = a->serve[i].format;
-        v->chunks = a->serve[i].chunks;
-        v->hash = a->serve[i].hash;
+        v->height = serve[i].S;
+        v->format = serve[i].format;
+        v->chunks = serve[i].chunks;
+        v->hash = serve[i].hash;
         v->hash_len = NSS_HASH_LEN;
-        v->metadata = a->serve[i].metadata;
-        v->metadata_len = a->serve[i].metadata_len;
+        v->metadata = serve[i].metadata;
+        v->metadata_len = serve[i].metadata_len;
     }
-    *out = a->serve_view;
-    *n = a->n_serve;
+    *n_out = n_serve;
     return CMT_OK;
 }
 
-int nodus_ss_app_row_load_chunk(void *ctx, uint64_t height, uint32_t format,
-                                uint32_t index, const uint8_t **chunk,
-                                size_t *len, bool *found) {
+int nodus_ss_app_row_list(void *ctx, const cmt_ss_snapshot_t **out, size_t *n) {
     nodus_ss_app_t *a = ctx;
-    free(a->serve_chunk);
-    a->serve_chunk = NULL;
-    *chunk = NULL;
-    *len = 0;
+    size_t cnt = 0;
+    serve_clear(a);
+    *out = NULL;
+    *n = 0;
+    int rc = serve_list_core(a->snapshot_dir, a->serve, a->serve_view, &cnt);
+    if (rc != CMT_OK) return rc;
+    a->n_serve = cnt;
+    *out = a->serve_view;
+    *n = cnt;
+    return CMT_OK;
+}
+
+/* One chunk of snapshot `height` from `dir`. REENTRANT (no adapter state).
+ * CMT_OK with *found false = the reference's nil chunk; CMT_FAULT = a read
+ * fault. On found, `*d` is malloc'd (the caller frees). */
+static int serve_chunk_core(const char *dir, uint64_t height, uint32_t format,
+                            uint32_t index, uint8_t **d_out, size_t *l_out,
+                            bool *found) {
+    *d_out = NULL;
+    *l_out = 0;
     *found = false;
-    if (!a->snapshot_dir || format != NSS_SNAPSHOT_FORMAT) return CMT_OK;
+    if (!dir || format != NSS_SNAPSHOT_FORMAT) return CMT_OK;
     uint8_t *d = NULL;
     size_t l = 0;
-    int r = nodus_ss_load_chunk(a->snapshot_dir, height, index, &d, &l);
+    int r = nodus_ss_load_chunk(dir, height, index, &d, &l);
     if (r == 1) return CMT_OK;               /* the reference's nil chunk */
     if (r != 0) return CMT_FAULT;
 #ifdef QGP_FAULT_INJECT
@@ -275,11 +291,65 @@ int nodus_ss_app_row_load_chunk(void *ctx, uint64_t height, uint32_t format,
                      "of snapshot %" PRIu64, (unsigned)index, height);
     }
 #endif
+    *d_out = d;
+    *l_out = l;
+    *found = true;
+    return CMT_OK;
+}
+
+int nodus_ss_app_row_load_chunk(void *ctx, uint64_t height, uint32_t format,
+                                uint32_t index, const uint8_t **chunk,
+                                size_t *len, bool *found) {
+    nodus_ss_app_t *a = ctx;
+    uint8_t *d = NULL;
+    size_t l = 0;
+    free(a->serve_chunk);
+    a->serve_chunk = NULL;
+    *chunk = NULL;
+    *len = 0;
+    *found = false;
+    int rc = serve_chunk_core(a->snapshot_dir, height, format, index, &d, &l,
+                              found);
+    if (rc != CMT_OK) return rc;
     a->serve_chunk = d;
     *chunk = d;
     *len = l;
-    *found = true;
     return CMT_OK;
+}
+
+const char *nodus_ss_app_snapshot_dir(const nodus_ss_app_t *a) {
+    return a ? a->snapshot_dir : NULL;
+}
+
+int nodus_ss_app_serve_request(const char *snapshot_dir, uint8_t channel,
+                               uint64_t height, uint32_t format, uint32_t index,
+                               cmt_ss_out_msg_t out[CMT_SS_RECENT_SNAPSHOTS],
+                               size_t *n_out) {
+    int rc = CMT_FAULT;
+    if (!out || !n_out) return CMT_FAULT;
+    *n_out = 0;
+    if (channel == CMT_SS_SNAPSHOT_CHANNEL) {
+        nodus_ss_snap_info_t serve[SERVE_MAX];
+        cmt_ss_snapshot_t view[SERVE_MAX];
+        size_t cnt = 0;
+        memset(serve, 0, sizeof(serve));
+        rc = serve_list_core(snapshot_dir, serve, view, &cnt);
+        if (rc == CMT_OK) *n_out = cmt_ss_build_snapshot_responses(view, cnt, out);
+        for (size_t i = 0; i < SERVE_MAX; i++) free(serve[i].metadata);
+        return rc;
+    }
+    if (channel == CMT_SS_CHUNK_CHANNEL) {
+        uint8_t *d = NULL;
+        size_t l = 0;
+        bool found = false;
+        rc = serve_chunk_core(snapshot_dir, height, format, index, &d, &l, &found);
+        if (rc == CMT_OK &&
+            cmt_ss_build_chunk_response(height, format, index, d, l, found, &out[0]))
+            *n_out = 1;
+        free(d);
+        return rc;
+    }
+    return CMT_REJECT;
 }
 
 /* ── restoring rows ─────────────────────────────────────────────────────── */

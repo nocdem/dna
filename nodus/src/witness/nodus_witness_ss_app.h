@@ -56,6 +56,7 @@
 #include "witness/nodus_witness_ss_restore.h"
 #include "witness/nodus_witness_ss_stream.h"
 
+#include "dnac/cmt_ss_reactor.h"
 #include "dnac/cmt_ss_syncer.h"
 
 #include <stdbool.h>
@@ -109,6 +110,29 @@ int  nodus_ss_app_row_apply(void *ctx, uint32_t index, const uint8_t *chunk,
                             size_t len, const char *sender,
                             cmt_ss_apply_resp_t *resp);
 int  nodus_ss_app_row_info(void *ctx, cmt_ss_info_t *out);
+
+/** The directory this adapter serves snapshots from (owned by the adapter),
+ *  NULL when the node serves none. */
+const char *nodus_ss_app_snapshot_dir(const nodus_ss_app_t *a);
+
+/**
+ * Serving a request off the consensus loop (plan section 5.1 "Serving cost
+ * bounded"; cmt_ss_reactor_set_serve). Reads `snapshot_dir`'s files and
+ * builds the answer to ONE validated request, with no adapter state, so the
+ * serving worker threads (nodus_witness_read_svc.h, nodus_ss_serve_svc) call
+ * it concurrently; the rows above share its core, so an inline answer and a
+ * worker's are byte-identical.
+ *   channel 0x60: the SnapshotsResponses (at most CMT_SS_RECENT_SNAPSHOTS),
+ *   channel 0x61: the ChunkResponse for (height, format, index); an absent
+ *                 chunk is the `missing` answer.
+ * `out[0 .. *n_out)` are filled; the caller frees each `bytes`.
+ * @return CMT_OK; CMT_FAULT on a read fault (nothing to send, as the inline
+ *         path logs and sends nothing); CMT_REJECT for another channel.
+ */
+int nodus_ss_app_serve_request(const char *snapshot_dir, uint8_t channel,
+                               uint64_t height, uint32_t format, uint32_t index,
+                               cmt_ss_out_msg_t out[CMT_SS_RECENT_SNAPSHOTS],
+                               size_t *n_out);
 
 /** Convenience for a host with no other rows (tests): sets `ctx` to `a` and
  *  the five rows; every other row is left as it was. */

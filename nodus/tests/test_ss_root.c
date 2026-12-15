@@ -72,7 +72,8 @@ static void r1_lib_keep(void)
     (void)t_omitted_pair; (void)t_answer_rules; (void)t_recency;
     (void)t_no_expiry; (void)t_detect_ok; (void)t_detect_attack;
     (void)t_detect_silent_conflict; (void)t_detect_silent_witness;
-    (void)t_detect_old_target;
+    (void)t_detect_old_target; (void)t_detect_lagging_witness;
+    (void)t_clock_per_verification;
     (void)t_detect_pruned_before_fill; (void)t_detect_budget;
     (void)t_detect_bound_to_verified;
 }
@@ -138,8 +139,72 @@ static int t_r1_basic(void)
     T(src.light_block(x, 29, out, &back, &rc_code) == CMT_REJECT &&
       rc_code == NSS_ROOT_R1_NOT_PREPARED, "S+3 is not answered");
     T(nss_root_r1_prepare(x, 26, &res) == CMT_OK, "prepare is idempotent");
-    T(src.witness_count(x) == 0u, "R1 reaches nothing backwards: no witness "
-      "rows are needed");
+    /* K25-3 under R1: the three sets' ProposerPriority is cross-checked by
+     * the provider with the peers that supplied nothing of the walk */
+    T(src.priority_cross_check, "the R1 source asks for the DV-11 check");
+    T(src.witness_count(x) == 1u, "the witness is the one peer the walk did "
+      "not use");
+    ret = 0;
+out:
+    nss_root_r1_free(x);
+    rig_stop(&g);
+    cmt_light_block_buf_free(out);
+    return ret;
+}
+
+/* DV-11 witnesses under R1: never the peer that supplied the walk; the
+ * block a witness answers is its own; with no independent peer the count is
+ * zero (the provider then refuses with WITNESS_SHORT, test_ss_provider.c) */
+static int t_r1_priority_witnesses(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    nodus_ss_root_source_t src;
+    cmt_light_provider_error_t perr;
+    cmt_light_block_buf_t *out = cmt_light_block_buf_new();
+    nss_root_r1_t *x = NULL;
+    int ret = 1;
+
+    /* (1) supplier only: one peer, which supplied everything */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_real);
+    hold_all(&g.m.p[0]);
+    x = root_start(&g, &cfg, 100, 0);
+    if (out == NULL || x == NULL) goto out;
+    nss_root_r1_source(x, &src);
+    T(nss_root_r1_walk(x, NH, &res) == CMT_OK, "walk");
+    T(src.witness_count(x) == 0u, "the supplier alone is no witness");
+    T(src.witness_light_block(x, 0, 26, out, &perr) == CMT_REJECT,
+      "no witness row answers");
+    nss_root_r1_free(x);
+    x = NULL;
+    rig_stop(&g);
+
+    /* (2) two peers: the supplier (peer 0) and an independent one (peer 1,
+     * pruned: it holds 26..30 only) */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 2;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_pruned(&g.m.p[1], 26);
+    cfg = base_cfg();
+    x = root_start(&g, &cfg, 100, 0);
+    if (x == NULL) goto out;
+    nss_root_r1_source(x, &src);
+    T(nss_root_r1_walk(x, NH, &res) == CMT_OK, "walk");
+    T(src.witness_count(x) == 1u, "the second peer is the witness");
+    T(src.witness_light_block(x, 0, 27, out, &perr) == CMT_OK &&
+      hash_is(out, &g_real, 27), "witness 0 answers its own block at 27");
+    T(g.m.p[1].calls >= 1 && g.m.p[0].calls >= 1,
+      "the supplier answered the walk, the witness the cross-check");
+    T(src.witness_light_block(x, 0, 12, out, &perr) == CMT_REJECT &&
+      perr.code == CMT_LIGHT_PROVIDER_ERR_NO_RESPONSE,
+      "a height the witness does not hold is silence");
+    T(src.witness_light_block(x, 1, 27, out, &perr) == CMT_REJECT,
+      "an index past the count is refused");
     ret = 0;
 out:
     nss_root_r1_free(x);
@@ -718,6 +783,7 @@ int main(void)
     r1_lib_keep();
     if (r1_fixture_up() != 0) goto out;
     if (t_r1_basic() != 0) goto out;
+    if (t_r1_priority_witnesses() != 0) goto out;
     if (t_r1_stale_does_not_latch() != 0) goto out;
     if (t_r1_snapshot_above_advertised() != 0) goto out;
     if (t_r1_abandoned_walk() != 0) goto out;

@@ -25,7 +25,15 @@
  *   · U-20: cmt_light_verify_no_expiry accepts a trusted header a century
  *     older than `now` where cmt_light_verify (the reference rule) refuses
  *     it, and the future-time check still applies in the no-expiry call;
+ *   · the clock is read per verification step: a header stamped after the
+ *     run started is accepted, now + drift == the header's time is refused,
+ *     one nanosecond below is accepted, a far-future header is refused;
  *   detector
+ *   · a witness whose latest height is BELOW S+2 is compared at its latest
+ *     height: a lagging honest witness detects a forged chain taller than
+ *     the real tip (ATTACK at its own tip); on the real chain it raises no
+ *     alarm, and its match below S+2 does not count toward min_match; a
+ *     NOT_FOUND below its latest height is UNRESOLVED;
  *   · two honest peers agree: OK, matched = 2;
  *   · old-key forgery (the attacker holds every key of the genesis set):
  *     the primary serves a forged chain that verifies from the pinned
@@ -417,6 +425,14 @@ static void hold_pruned(mpeer_t *p, int window_lo)
     for (h = window_lo; h <= NH; h++) p->held[h] = true;
 }
 
+/* an honest node whose latest height is `top`: every block 1..top */
+static void hold_to(mpeer_t *p, int top)
+{
+    int h;
+
+    for (h = 1; h <= top; h++) p->held[h] = true;
+}
+
 static int m_range(void *ctx, size_t peer, int64_t *lo, int64_t *hi)
 {
     mhost_t *m = (mhost_t *)ctx;
@@ -480,6 +496,18 @@ typedef struct {
     nss_r1_t     *r;
 } rig_t;
 
+/* the injected wall clock (BUG-01 correction: read per verification step, the
+ * reference reads time.Now() at every verification); `g_reads` counts reads */
+static cmt_time_t g_clock;
+static int        g_reads;
+
+static cmt_time_t test_clock(void *ctx)
+{
+    (void)ctx;
+    g_reads++;
+    return g_clock;
+}
+
 static nss_r1_config_t base_cfg(void)
 {
     nss_r1_config_t c;
@@ -493,8 +521,11 @@ static nss_r1_config_t base_cfg(void)
     c.genesis_set          = &g_set[SET_A].vs;
     cmt_tmhash_sum((const uint8_t *)"genesis", 7, c.genesis_app_hash);
     c.genesis_app_hash_len = CMT_TMHASH_SIZE;
-    c.now                  = cmt_time_add_ns((cmt_time_t){ BTIME, 0 },
+    g_clock                = cmt_time_add_ns((cmt_time_t){ BTIME, 0 },
                                              100000 * SECOND);
+    g_reads                = 0;
+    c.now                  = test_clock;
+    c.now_ctx              = NULL;
     c.max_clock_drift      = 10 * SECOND;
     c.max_requests         = 500;
     c.max_reask            = 3;
@@ -738,7 +769,7 @@ static int t_one_third_forgery(void)
       "decode the control blocks");
     T(cmt_light_verify_no_expiry(ab->lb.signed_header, ab->lb.validator_set,
                                  fb->lb.signed_header, fb->lb.validator_set,
-                                 cfg.now, cfg.max_clock_drift, third,
+                                 g_clock, cfg.max_clock_drift, third,
                                  CMT_BLOCK_PROTOCOL, &err) == CMT_OK,
       "control: accepted at 1/3");
     ret = 0;
@@ -886,6 +917,80 @@ out:
     return ret;
 }
 
+/* The clock is read per verification step (the reference's time.Now() at every
+ * verification, statesync/stateprovider.go:94,106,117,146): a header produced
+ * AFTER the walk started is accepted, the drift boundary is exact, and a
+ * genuinely future header is refused. Header h of the real chain is stamped
+ * BTIME + 10*h seconds; the drift is 10 s; "from the future" is
+ * header time >= now + drift (cmt_light_verifier.c). */
+static int t_clock_per_verification(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    int ret = 1;
+
+    /* (1) the run starts at BTIME + 100 s; by the time the walk runs the
+     * clock reads BTIME + 1000 s: blocks 17 .. 30 (stamped up to +300 s) were
+     * produced after the start and are accepted */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_real);
+    hold_all(&g.m.p[0]);
+    g_clock = cmt_time_add_ns((cmt_time_t){ BTIME, 0 }, 100 * SECOND);
+    if (rig_start(&g, &cfg, true) != 0) goto out;
+    T(nss_r1_anchor(g.r, &res) == CMT_OK, "anchor");
+    g_clock = cmt_time_add_ns((cmt_time_t){ BTIME, 0 }, 1000 * SECOND);
+    g_reads = 0;
+    T(nss_r1_walk_to(g.r, NH, &res) == CMT_OK && nss_r1_trusted_height(g.r) == NH,
+      "a header produced after the run started is accepted");
+    T(g_reads >= 2, "the clock is read at each step, not once");
+    rig_stop(&g);
+
+    /* (2) the boundary: block 2 is stamped BTIME + 20 s. now + drift == its
+     * time is refused, one nanosecond more is accepted */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_real);
+    hold_all(&g.m.p[0]);
+    cfg = base_cfg();
+    if (rig_start(&g, &cfg, true) != 0) goto out;
+    T(nss_r1_anchor(g.r, &res) == CMT_OK, "anchor");
+    g_clock = cmt_time_add_ns((cmt_time_t){ BTIME, 0 }, 10 * SECOND);
+    T(nss_r1_walk_to(g.r, 2, &res) == CMT_REJECT &&
+      nss_r1_trusted_height(g.r) == 1,
+      "now + drift == the header's time: from the future, refused");
+    rig_stop(&g);
+
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_real);
+    hold_all(&g.m.p[0]);
+    cfg = base_cfg();
+    if (rig_start(&g, &cfg, true) != 0) goto out;
+    T(nss_r1_anchor(g.r, &res) == CMT_OK, "anchor");
+    g_clock = cmt_time_add_ns((cmt_time_t){ BTIME, 0 }, 10 * SECOND + 1);
+    T(nss_r1_walk_to(g.r, 2, &res) == CMT_OK && nss_r1_trusted_height(g.r) == 2,
+      "just below the bound: accepted");
+    rig_stop(&g);
+
+    /* (3) a genuinely future header: the clock is far behind it */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 1;
+    peer_init(&g.m.p[0], &g_real);
+    hold_all(&g.m.p[0]);
+    cfg = base_cfg();
+    if (rig_start(&g, &cfg, true) != 0) goto out;
+    T(nss_r1_anchor(g.r, &res) == CMT_OK, "anchor");
+    g_clock = (cmt_time_t){ BTIME, 0 };
+    T(nss_r1_walk_to(g.r, NH, &res) == CMT_REJECT &&
+      nss_r1_trusted_height(g.r) < NH, "a future header is refused");
+    ret = 0;
+out:
+    rig_stop(&g);
+    return ret;
+}
+
 /* ══ detector tests ═══════════════════════════════════════════════════ */
 
 /* the walk of the primary (peer 0) up to `newest` on chain `c` */
@@ -939,8 +1044,8 @@ static int t_detect_ok(void)
     peer_init(&g.m.p[0], &g_real);
     peer_init(&g.m.p[1], &g_real);
     hold_all(&g.m.p[0]);
-    g.m.p[1].held[1] = true;
-    g.m.p[1].hi = 8;                  /* its own latest height is 8       */
+    hold_to(&g.m.p[1], 8);            /* its own latest height is 8       */
+    g.m.p[1].hi = 8;
     cfg = base_cfg();
     if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
     T(nss_r1_detect(g.r, 29, NH, &res) == CMT_REJECT &&
@@ -1133,6 +1238,97 @@ static int t_detect_old_target(void)
       res.code == NSS_R1_UNRESOLVED && res.unresolved >= 1u,
       "an old target the honest witnesses cannot answer is not adopted");
     T(res.matched == 1u, "the accomplice matched, which decides nothing");
+    ret = 0;
+out:
+    rig_stop(&g);
+    return ret;
+}
+
+/* Plan 4.4 item 2 / DV-14: a witness whose latest height is BELOW S+2 is
+ * compared at its own latest height. The forged chain is taller than the real
+ * tip (30 vs the witness's 20) and departs from the real one at height 6. */
+static int t_detect_lagging_witness(void)
+{
+    static rig_t g;
+    nss_r1_config_t cfg = base_cfg();
+    nss_r1_result_t res;
+    int ret = 1;
+
+    /* (1) forged primary + a matching accomplice + ONE honest witness that
+     * lags (latest 20 < S+2 = 27): detected at 20, by the lagging witness */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 3;
+    peer_init(&g.m.p[0], &g_forged);
+    peer_init(&g.m.p[1], &g_forged);       /* the accomplice               */
+    peer_init(&g.m.p[2], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_all(&g.m.p[1]);
+    hold_to(&g.m.p[2], 20);
+    g.m.p[2].hi = 20;
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 27, NH, &res) == CMT_REJECT &&
+      res.code == NSS_R1_ATTACK, "a lagging honest witness detects the "
+      "forged taller chain");
+    T(res.peer == 2u && res.height == 20 &&
+      memcmp(res.conflict_hash, g_real.hash[20], CMT_TMHASH_SIZE) == 0 &&
+      memcmp(res.primary_hash, g_forged.hash[20], CMT_TMHASH_SIZE) == 0,
+      "the record names the lagging witness, its latest height, both hashes");
+    rig_stop(&g);
+
+    /* (2) the real chain, one lagging honest witness and one full witness: no
+     * false alarm; the lagging witness's match below S+2 is NOT counted
+     * (matched = 1, not 2) */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 3;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    peer_init(&g.m.p[2], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_all(&g.m.p[1]);
+    hold_to(&g.m.p[2], 20);
+    g.m.p[2].hi = 20;
+    cfg = base_cfg();
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 27, NH, &res) == CMT_OK && res.code == NSS_R1_OK,
+      "no false alarm on the real chain");
+    T(res.matched == 1u && res.unresolved == 0u,
+      "the lagging witness's match below S+2 does not count toward min_match");
+    rig_stop(&g);
+
+    /* (3) the real chain with ONLY the lagging witness: nothing corroborates
+     * S+2, so min_match is not met (no OK from a lower-height match) */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 2;
+    peer_init(&g.m.p[0], &g_real);
+    peer_init(&g.m.p[1], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_to(&g.m.p[1], 20);
+    g.m.p[1].hi = 20;
+    cfg = base_cfg();
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 27, NH, &res) == CMT_REJECT &&
+      res.code == NSS_R1_FAILED && res.reason == NSS_R1_WHY_NO_WITNESS &&
+      res.matched == 0u && res.unresolved == 0u,
+      "a match below S+2 alone never satisfies min_match");
+    rig_stop(&g);
+
+    /* (4) a NOT_FOUND BELOW the witness's own latest height (it advertises 20
+     * and lacks block 20) is unresolved, never benign: the accomplice's match
+     * does not carry the forged chain to OK */
+    memset(&g, 0, sizeof(g));
+    g.m.n = 3;
+    peer_init(&g.m.p[0], &g_forged);
+    peer_init(&g.m.p[1], &g_forged);
+    peer_init(&g.m.p[2], &g_real);
+    hold_all(&g.m.p[0]);
+    hold_all(&g.m.p[1]);
+    hold_to(&g.m.p[2], 19);
+    g.m.p[2].hi = 20;
+    cfg = base_cfg();
+    if (rig_start(&g, &cfg, true) != 0 || primary_walk(&g, NH) != 0) goto out;
+    T(nss_r1_detect(g.r, 27, NH, &res) == CMT_REJECT &&
+      res.code == NSS_R1_UNRESOLVED && res.unresolved >= 1u,
+      "a NOT_FOUND below the witness's latest height is unresolved");
     ret = 0;
 out:
     rig_stop(&g);
@@ -1475,11 +1671,13 @@ int main(void)
     if (t_answer_rules() != 0) goto out;
     if (t_recency() != 0) goto out;
     if (t_no_expiry() != 0) goto out;
+    if (t_clock_per_verification() != 0) goto out;
     if (t_detect_ok() != 0) goto out;
     if (t_detect_attack() != 0) goto out;
     if (t_detect_silent_conflict() != 0) goto out;
     if (t_detect_silent_witness() != 0) goto out;
     if (t_detect_old_target() != 0) goto out;
+    if (t_detect_lagging_witness() != 0) goto out;
     if (t_detect_pruned_before_fill() != 0) goto out;
     if (t_detect_budget() != 0) goto out;
     if (t_detect_bound_to_verified() != 0) goto out;

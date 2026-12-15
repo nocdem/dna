@@ -576,7 +576,8 @@ static int build_r1(nss_jrun_t *r)
     if (alen > CMT_TMHASH_SIZE) return CMT_FAULT;
     memcpy(cfg.genesis_app_hash, ah, alen);
     cfg.genesis_app_hash_len = alen;
-    cfg.now = r->prm.now(r->prm.now_ctx);
+    cfg.now = r->prm.now;                /* read per verification step     */
+    cfg.now_ctx = r->prm.now_ctx;
     cfg.max_clock_drift = CMT_LIGHT_CLIENT_DEFAULT_MAX_CLOCK_DRIFT;
     /* the walk costs about one request per epoch; the detector and its
      * examine walks spend from the same budget (plan 4.4 item 4). The budget

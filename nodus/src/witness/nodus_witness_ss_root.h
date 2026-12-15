@@ -36,8 +36,12 @@
  * outcomes apart (plan 4.4 items 3-4: ATTACK stops and locks; UNRESOLVED
  * stops without a lock; every other failure is a failed attempt only).
  * `light_block` answers only for a prepared, accepted S, and never
- * reports `backwards` (S..S+2 are reached forwards, so DV-11 does not
- * apply).
+ * reports `backwards` (S..S+2 are reached forwards). The R1 detector
+ * compares header hashes only, and no hash binds ProposerPriority, so the
+ * source sets `priority_cross_check`: the provider compares the full
+ * ProposerPriority vector (DV-11, K25-3) of S, S+1 and S+2 with the peers
+ * that supplied none of the walk (`witness_count` / `witness_light_block`,
+ * nss_r1_witness_*); with none answering the set is not adopted.
  *
  * MANUAL / STORED (item 6). `nss_root_lc_*` over cmt_light_client:
  *   - root at or below S: the reference rules as they are - a trusted

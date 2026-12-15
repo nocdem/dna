@@ -51,6 +51,11 @@ struct nss_r1 {
                                          * later detection either (reference
                                          * light/client.go:1019-1034
                                          * removeWitnesses)                  */
+    bool    *fed;                       /* per peer: it answered a position
+                                         * this object's walk used (src_note);
+                                         * such a peer is never an independent
+                                         * witness of the walk's blocks, whose
+                                         * ProposerPriority no hash binds     */
     uint64_t requests;
     unsigned reasks;
     unsigned free_reasks;               /* restarts that blamed nobody (at
@@ -158,7 +163,8 @@ nss_r1_t *nss_r1_new(const nss_r1_config_t *cfg, const nss_r1_host_t *host)
         host->pair_floor == NULL || host->peer_count == 0u ||
         cfg->chain_id == NULL || cfg->chain_id_len == 0u ||
         cfg->block_protocol == 0u || cfg->epoch_length < 2u ||
-        cfg->genesis_set == NULL || cfg->genesis_app_hash_len == 0u ||
+        cfg->genesis_set == NULL || cfg->now == NULL ||
+        cfg->genesis_app_hash_len == 0u ||
         cfg->genesis_app_hash_len > CMT_TMHASH_SIZE ||
         cfg->max_requests == 0u || cfg->max_reask == 0u ||
         cfg->max_examine_attempts == 0u || cfg->min_match == 0u ||
@@ -173,11 +179,13 @@ nss_r1_t *nss_r1_new(const nss_r1_config_t *cfg, const nss_r1_host_t *host)
     r->host = *host;
     r->usable  = (bool *)calloc(host->peer_count, sizeof(bool));
     r->rejected = (bool *)calloc(host->peer_count, sizeof(bool));
+    r->fed     = (bool *)calloc(host->peer_count, sizeof(bool));
     r->trusted = cmt_light_block_buf_new();
     r->floor   = cmt_light_block_buf_new();
     r->cand[0] = cmt_light_block_buf_new();
     r->cand[1] = cmt_light_block_buf_new();
-    if (r->usable == NULL || r->rejected == NULL || r->trusted == NULL || r->floor == NULL ||
+    if (r->usable == NULL || r->rejected == NULL || r->fed == NULL ||
+        r->trusted == NULL || r->floor == NULL ||
         r->cand[0] == NULL || r->cand[1] == NULL) {
         nss_r1_free(r);
         return NULL;
@@ -199,6 +207,7 @@ void nss_r1_free(nss_r1_t *r)
     cmt_light_block_buf_free(r->cand[1]);
     free(r->usable);
     free(r->rejected);
+    free(r->fed);
     free(r);
 }
 
@@ -260,6 +269,7 @@ static void src_reset(nss_r1_t *r)
 
 static void src_note(nss_r1_t *r, size_t peer)
 {
+    r->fed[peer] = true;
     if (!r->src_any) {
         r->src_any = true;
         r->src_first = peer;
@@ -418,7 +428,8 @@ static int do_step(nss_r1_t *r, const cmt_light_block_buf_t *from,
     rc = cmt_light_verify_no_expiry(from->lb.signed_header,
                                     from->lb.validator_set,
                                     to->lb.signed_header,
-                                    to->lb.validator_set, r->cfg.now,
+                                    to->lb.validator_set,
+                                    r->cfg.now(r->cfg.now_ctx),
                                     r->cfg.max_clock_drift, level,
                                     r->cfg.block_protocol, &err);
     if (rc == CMT_REJECT &&
@@ -978,6 +989,66 @@ int nss_r1_verify_at(nss_r1_t *r, int64_t height, cmt_light_block_buf_t *out,
     }
 }
 
+/* ══ independent witnesses of the walk's blocks (K25-3) ═══════════════ */
+
+/* the peers that did not supply the walk and were not rejected: the i-th */
+static bool indep_peer(const nss_r1_t *r, size_t i, size_t *peer)
+{
+    size_t p, k = 0;
+
+    for (p = 0; p < r->host.peer_count; p++) {
+        if (r->fed[p] || r->rejected[p]) {
+            continue;
+        }
+        if (k++ == i) {
+            *peer = p;
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t nss_r1_witness_count(const nss_r1_t *r)
+{
+    size_t p, n = 0;
+
+    if (r == NULL) {
+        return 0u;
+    }
+    for (p = 0; p < r->host.peer_count; p++) {
+        if (!r->fed[p] && !r->rejected[p]) {
+            n++;
+        }
+    }
+    return n;
+}
+
+int nss_r1_witness_block(nss_r1_t *r, size_t i, int64_t height,
+                         cmt_light_block_buf_t *out)
+{
+    size_t peer, n = 0;
+    bool   more = false;
+    int    rc;
+
+    if (r == NULL || out == NULL) {
+        return CMT_FAULT;
+    }
+    if (!indep_peer(r, i, &peer) || !req_reserve(r)) {
+        return CMT_REJECT;
+    }
+    rc = r->host.fetch(r->host.ctx, peer, height, height, 1u, r->cand,
+                       R1_PAIR, &n, &more);
+    if (rc == CMT_FAULT) {
+        return CMT_FAULT;
+    }
+    if (rc != CMT_OK || n != 1u || hdr_of(r->cand[0]) == NULL ||
+        height_of(r->cand[0]) != height) {
+        return CMT_REJECT;                 /* silence / NOT_FOUND / odd      */
+    }
+    /* the caller checks the block's shape and compares it with ours */
+    return lb_copy(r, out, &r->cand[0]->lb) == CMT_OK ? CMT_OK : CMT_FAULT;
+}
+
 /* ══ the detector (DV-14) ═════════════════════════════════════════════ */
 
 /* the examine walk's pair store: encoded blocks in memory, keyed by height,
@@ -1172,7 +1243,8 @@ int nss_r1_detect(nss_r1_t *r, int64_t s2, int64_t newest,
             size_t  ncmp = 0, c;
             int64_t lo = 0, hi = 0;
             bool    has_range = false, all = true, pending = false;
-            bool    any_match = false;   /* a lagging witness proves nothing */
+            bool    any_match = false;   /* a match at S+2 or above; a
+                                          * lagging witness proves nothing */
 
             if (!wok[i]) {
                 continue;
@@ -1180,11 +1252,16 @@ int nss_r1_detect(nss_r1_t *r, int64_t s2, int64_t newest,
             has_range = r->host.peer_range != NULL &&
                         r->host.peer_range(r->host.ctx, i, &lo, &hi) == CMT_OK;
             cmp[ncmp++] = s2;
-            /* the newest height is re-taken at the witness's own latest */
+            /* the newest height is re-taken at the witness's own latest
+             * (plan 4.4 item 2). A witness whose latest height is BELOW S+2
+             * is compared there as well: the primary's block at that height
+             * is verified from the trusted chain below, so a forged chain
+             * that departs from the real one is caught by a lagging honest
+             * witness; a match below S+2 does not count (any_match). */
             if (has_range && hi >= 1) {
                 int64_t at = hi < newest ? hi : newest;
 
-                if (at > s2) {
+                if (at != s2) {
                     cmp[ncmp++] = at;
                 }
             } else if (newest > s2) {
@@ -1281,7 +1358,11 @@ int nss_r1_detect(nss_r1_t *r, int64_t s2, int64_t newest,
                     goto out;
                 }
                 if (memcmp(mh, th, CMT_TMHASH_SIZE) == 0) {
-                    any_match = true;              /* a match at this height */
+                    /* only a match at S+2 or above corroborates the root; a
+                     * match at a lower height only rules out a fork there */
+                    if (cmp[c] >= s2) {
+                        any_match = true;
+                    }
                     continue;
                 }
                 /* a conflicting header: examine it from the pinned genesis */

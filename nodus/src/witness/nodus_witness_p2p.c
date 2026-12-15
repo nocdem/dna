@@ -1685,7 +1685,9 @@ static void sf_receive(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
  * shared/dnac/cmt_ss_reactor.c). Present only with a node setting. The host
  * is driven from the witness loop, so receive, the syncer's tick and the
  * binding share one thread; the stop the reactor asks for during a receive
- * is applied right after it returns (the host DEFERS it, cmt_ss_syncer.h). */
+ * is applied right after it returns (the host DEFERS it, cmt_ss_syncer.h).
+ * The one exception is SERVING: a serving node's 0x60 / 0x61 requests are
+ * admitted here and answered by worker threads (ss_serve_row below). */
 
 size_t nodus_witness_p2p_ss_channels(bool serve, bool join, uint8_t out[3])
 {
@@ -1750,6 +1752,22 @@ static void ss_remove_peer(void *ctx, cmt_p2p_peer_t *peer, int reason)
     if (p->ss != NULL) {
         cmt_ss_reactor_remove_peer(p->ss, cmt_p2p_peer_id(peer));
     }
+    /* its queued snapshot / chunk jobs are removed, a running one is dropped
+     * when it finishes (nodus_witness_read_svc.h, 0x60 / 0x61 serving) */
+    nodus_witness_ss_serve_peer_gone(p->w, cmt_p2p_peer_id(peer));
+}
+
+/* The reactor's serve row (cmt_ss_reactor_set_serve): a SnapshotsRequest or
+ * ChunkRequest is only ADMITTED here, on the loop; the file reads and the
+ * marshalling run on the serving workers, the answers go out from the loop's
+ * tick (nodus_witness_ss_bf_tick). Refused = dropped. */
+static int ss_serve_row(void *ctx, const char *peer_id, uint8_t channel,
+                        uint64_t height, uint32_t format, uint32_t index)
+{
+    nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
+
+    return nodus_witness_ss_serve_submit(p->w, peer_id, channel, height, format,
+                                         index);
 }
 
 static void ss_receive(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
@@ -1906,6 +1924,11 @@ int nodus_witness_p2p_ss_bind(nodus_witness_p2p_t *p, const cmt_ss_config_t *cfg
 
         if (rc == CMT_OK) {
             rc = cmt_ss_reactor_start(p->ss);
+        }
+        if (rc == CMT_OK && p->w != NULL && p->w->config.state_sync_serve) {
+            /* a serving node answers off the consensus loop; a joiner that
+             * serves nothing keeps the inline path (no file is read there) */
+            cmt_ss_reactor_set_serve(p->ss, ss_serve_row, p);
         }
         if (rc != CMT_OK) {
             free(p->ss);

@@ -335,6 +335,7 @@ int nodus_ss_provider_state(nodus_ss_provider_t *p, int64_t height,
     uint8_t  hash_s[CMT_TMHASH_SIZE], hash_n[CMT_TMHASH_SIZE];
     uint8_t  set_x[CMT_TMHASH_SIZE], cons[CMT_TMHASH_SIZE];
     bool     backwards = false;
+    bool     cross     = false;
     size_t   least     = 0u;
     int      rc        = CMT_REJECT;
     int      i;
@@ -435,8 +436,12 @@ int nodus_ss_provider_state(nodus_ss_provider_t *p, int64_t height,
     }
 
     /* DV-11 — a backward walk runs no detector, and no hash commits to
-     * ProposerPriority: ask the witnesses. */
-    if (backwards) {
+     * ProposerPriority: ask the witnesses. The R1 detector compares header
+     * hashes only, so under R1 the same check runs on the forward blocks
+     * (K25-3: full-vector comparison, with a witness that did not supply
+     * the set; none answering is WITNESS_SHORT). */
+    cross = backwards || p->root.priority_cross_check;
+    if (cross) {
         for (i = 0; i < 3; i++) {
             size_t agreed = 0u;
 
@@ -482,8 +487,8 @@ int nodus_ss_provider_state(nodus_ss_provider_t *p, int64_t height,
 
     if (info != NULL) {
         info->reached_backwards = backwards;
-        info->cross_checked     = backwards;
-        info->witnesses_agreed  = backwards ? least : 0u;
+        info->cross_checked     = cross;
+        info->witnesses_agreed  = cross ? least : 0u;
     }
     rc = CMT_OK;
 

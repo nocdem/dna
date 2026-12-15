@@ -157,10 +157,11 @@ static int f_floor(void *c, int64_t h, cmt_light_block_buf_t *o, bool *fd)
     return nss_r1_mem_floor(((fctx_t *)c)->mem, h, o, fd);
 }
 
-static cmt_time_t wall_now(void)
+static cmt_time_t wall_now(void *ctx)
 {
     struct timespec ts;
     cmt_time_t t;
+    (void)ctx;
     clock_gettime(CLOCK_REALTIME, &ts);
     t.seconds = (int64_t)ts.tv_sec;
     t.nanos = (int32_t)ts.tv_nsec;
@@ -203,7 +204,8 @@ static void *fill_main(void *arg)
     cfg.genesis_set = nss_gdoc_validators(f->gd);
     memcpy(cfg.genesis_app_hash, ah, alen);
     cfg.genesis_app_hash_len = alen;
-    cfg.now = wall_now();
+    cfg.now = wall_now;                 /* read per verification step      */
+    cfg.now_ctx = NULL;
     cfg.max_clock_drift = CMT_LIGHT_CLIENT_DEFAULT_MAX_CLOCK_DRIFT;
     cfg.max_requests = 8u * ((uint64_t)f->target / f->epoch + 16u) + 2048u;
     cfg.max_reask = 3;

@@ -2496,8 +2496,16 @@ int nodus_cmt_ss_backfill_prune(nodus_cmt_store_t *s, const cmt_state_t *state)
         return CMT_FAULT;
     }
     /* Expiry only grows towards lower heights, so the walk from the lowest
-     * row stops at the first unexpired one. A row that is missing is passed
-     * over (a gap is a height the walk never wrote). */
+     * row stops at the first unexpired one. A missing row ENDS the walk, it
+     * is not passed over: no gap can lie between `low` and the base. The
+     * backfill writes every height of [low, S] (nodus_ss_bf_store_emit, one
+     * row per height of the verified chain, nodus_witness_ss_backfill.c),
+     * the block store holds the heights from the base up, and this prune
+     * deletes strictly upwards from `low` and moves `low` to the first row
+     * it keeps (H:1, kept forever, is passed over only while it is `low`
+     * itself, and `low` then moves above it). So the rows from `low` up to the
+     * base are contiguous and the walk meets a missing row only at the end
+     * of what was written, where nothing is left to delete (DV-13 a). */
     for (h = low; h < s->base || s->base == 0; h++) {
         bool found = false;
 

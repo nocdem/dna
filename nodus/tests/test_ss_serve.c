@@ -37,6 +37,28 @@
  *          consistent snapshot (consecutive heights, decodable), the tip
  *          grows between windows, and commit progress equals K + extension.
  *          Progress is COUNTED (iterations, commits, builds), never timed.
+ *  CHUNKS  0x60 / 0x61 serving off the loop (the pool nodus_ss_serve_svc_* and
+ *          the reactor's serve row), over snapshot files written by hand:
+ *          the pool's answers for a held chunk, an absent chunk (`missing`)
+ *          and the snapshot list are BYTE-IDENTICAL to the inline reactor's
+ *          and the reactor with a serve row sends nothing itself and calls no
+ *          file-reading host row; a refused request is dropped; with the
+ *          worker held before any file access, the table bound, the
+ *          per-requester bound (1) and the reserved-bytes bound refuse at
+ *          admission (counted: `started` stays at the admitted jobs) while a
+ *          second and third requester are still served afterwards; at most
+ *          `deliver_per_tick` answers leave per poll; a requester that left
+ *          has its queued job removed and its running job discarded, with the
+ *          reservation released; shutdown with jobs running and queued joins
+ *          without a leak (run under ASan/TSan by the orchestrator).
+ *
+ * FALSE-PASS RISKS of CHUNKS: the fixture chunks are 4 KiB, not 8 MiB, so the
+ * byte bound is proved on the reservation constants, not on real memory; the
+ * round-robin pick of the serving pool is not asserted (per-requester
+ * in-flight 1 leaves one job per requester); the reactor's stop path and the
+ * p2p host wiring (nodus_witness_p2p.c ss_serve_row, nodus_witness_read_svc.c
+ * ss_serve_tick) are NOT exercised here: a bug in that glue (the hook not
+ * installed, the tick not delivering) would pass this test.
  *
  * ── FLAGS vs ENVIRONMENT ───────────────────────────────────────────────
  *  None. In-process: a database file under /tmp (mkdtemp), reader threads,
@@ -66,7 +88,11 @@
 #include "witness/nodus_witness_ss_bfwire.h"
 #include "witness/nodus_witness_ss_unit.h"   /* nodus_cmt_ss_backfill_put */
 #include "witness/nodus_witness_ss_r1store.h"
+#include "witness/nodus_witness_ss_app.h"    /* nodus_ss_app_serve_request */
+#include "witness/nodus_witness_ss_stream.h"
 
+#include "dnac/cmt_ss_messages.h"
+#include "dnac/cmt_ss_reactor.h"
 #include "dnac/cmt_block.h"
 #include "dnac/cmt_light_block.h"
 #include "dnac/cmt_merkle.h"
@@ -1040,6 +1066,507 @@ static void t_u19(fx_t *f) {
     nodus_ss_bf_svc_free(svc);
 }
 
+/* ══ 0x60 / 0x61 serving off the loop (plan §5.1 "Serving cost bounded") ═══
+ * The pool of nodus_witness_read_svc.h (nodus_ss_serve_svc_*) and the
+ * reactor's serve row (cmt_ss_reactor_set_serve). Snapshot files are written
+ * by hand into a temporary directory: meta (format, chunk count, hash,
+ * metadata) and chunk.<i>. Progress is COUNTED (stage hook, counters), never
+ * timed. */
+
+#define SV_S1      100u
+#define SV_S2      200u
+#define SV_CHUNKS  3u
+
+static pthread_mutex_t g_lm = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_lc = PTHREAD_COND_INITIALIZER;
+static int             g_open;      /* 1: the workers pass the hook          */
+static int             g_in;        /* workers that reached the hook         */
+
+/* TEST SEAM: holds a worker after it began a job and before it reads a file */
+static void latch_hook(void *ctx, const char *peer, uint8_t channel) {
+    (void)ctx; (void)peer; (void)channel;
+    pthread_mutex_lock(&g_lm);
+    g_in++;
+    while (!g_open) pthread_cond_wait(&g_lc, &g_lm);
+    pthread_mutex_unlock(&g_lm);
+}
+static void latch_close(void) {
+    pthread_mutex_lock(&g_lm);
+    g_open = 0; g_in = 0;
+    pthread_mutex_unlock(&g_lm);
+    nodus_ss_serve_svc_set_stage_hook(latch_hook, NULL);
+}
+static void latch_open(void) {
+    pthread_mutex_lock(&g_lm);
+    g_open = 1;
+    pthread_cond_broadcast(&g_lc);
+    pthread_mutex_unlock(&g_lm);
+}
+static void latch_wait_in(int n) {
+    for (;;) {
+        int v;
+        pthread_mutex_lock(&g_lm);
+        v = g_in;
+        pthread_mutex_unlock(&g_lm);
+        if (v >= n) return;
+        sched_yield();
+    }
+}
+
+static void sv_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
+}
+
+static int sv_write(const char *path, const uint8_t *d, size_t n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int ok = fwrite(d, 1, n, f) == n;
+    return (fclose(f) == 0 && ok) ? 0 : -1;
+}
+
+/* one finished snapshot S: meta + SV_CHUNKS chunk files of different sizes */
+static int sv_snapshot(const char *dir, uint64_t S) {
+    char p[256];
+    uint8_t meta[16 + NSS_HASH_LEN + 4 + 64 * SV_CHUNKS];
+    uint8_t chunk[4096 + 64];
+    memset(meta, 0, sizeof(meta));
+    sv_be32(meta + 8, NSS_SNAPSHOT_FORMAT);
+    sv_be32(meta + 12, SV_CHUNKS);
+    pat(meta + 16, NSS_HASH_LEN, (uint8_t)S);
+    pat(meta + 16 + NSS_HASH_LEN, 4 + 64 * SV_CHUNKS, (uint8_t)(S + 1));
+    snprintf(p, sizeof(p), "%s/%llu", dir, (unsigned long long)S);
+    if (mkdir(p, 0700) != 0) return -1;
+    snprintf(p, sizeof(p), "%s/%llu/meta", dir, (unsigned long long)S);
+    if (sv_write(p, meta, sizeof(meta)) != 0) return -1;
+    for (uint32_t i = 0; i < SV_CHUNKS; i++) {
+        snprintf(p, sizeof(p), "%s/%llu/chunk.%u", dir, (unsigned long long)S, i);
+        pat(chunk, sizeof(chunk), (uint8_t)(S + i));
+        if (sv_write(p, chunk, 4096u + 8u * i) != 0) return -1;
+    }
+    return 0;
+}
+
+typedef struct { char dir[64]; } svfx_t;
+
+static int sv_fx_open(svfx_t *f) {
+    memset(f, 0, sizeof(*f));
+    snprintf(f->dir, sizeof(f->dir), "/tmp/ss-serve-snap-XXXXXX");
+    if (!mkdtemp(f->dir)) { f->dir[0] = 0; return -1; }
+    return (sv_snapshot(f->dir, SV_S1) == 0 && sv_snapshot(f->dir, SV_S2) == 0)
+               ? 0 : -1;
+}
+static void sv_fx_close(svfx_t *f) {
+    if (f->dir[0]) nftw(f->dir, rm_cb, 8, FTW_DEPTH | FTW_PHYS);
+}
+
+/* what a send / delivery captured */
+#define CAP_MAX 16
+typedef struct {
+    size_t   n;
+    uint8_t  ch[CAP_MAX];
+    uint8_t *b[CAP_MAX];
+    size_t   l[CAP_MAX];
+    char     peer[CAP_MAX][80];
+} cap_t;
+static cap_t g_inl, g_pool;      /* the inline reactor's sends, the pool's */
+static int   g_row_loads, g_row_lists;   /* the host rows' (file reading) calls */
+
+static void cap_add(cap_t *c, const char *peer, uint8_t ch, const uint8_t *m, size_t l) {
+    if (c->n >= CAP_MAX) return;
+    c->b[c->n] = malloc(l ? l : 1u);
+    if (!c->b[c->n]) return;
+    memcpy(c->b[c->n], m, l);
+    c->l[c->n] = l;
+    c->ch[c->n] = ch;
+    snprintf(c->peer[c->n], sizeof(c->peer[0]), "%s", peer);
+    c->n++;
+}
+static void cap_reset(cap_t *c) {
+    for (size_t i = 0; i < c->n; i++) free(c->b[i]);
+    memset(c, 0, sizeof(*c));
+}
+static bool cap_same(const cap_t *a, const cap_t *b) {
+    if (a->n != b->n) return false;
+    for (size_t i = 0; i < a->n; i++)
+        if (a->ch[i] != b->ch[i] || a->l[i] != b->l[i] ||
+            memcmp(a->b[i], b->b[i], a->l[i]) != 0) return false;
+    return true;
+}
+
+static bool sv_send(void *ctx, const char *peer, uint8_t ch, const uint8_t *m, size_t l) {
+    (void)ctx;
+    cap_add(&g_inl, peer, ch, m, l);
+    return true;
+}
+static void sv_bcast(void *ctx, uint8_t ch, const uint8_t *m, size_t l) {
+    (void)ctx; (void)ch; (void)m; (void)l;
+}
+static void sv_stop(void *ctx, const char *peer, int reason) {
+    (void)ctx; (void)peer; (void)reason;
+}
+static int sv_open(void *u, uint64_t S, nodus_witness_t **R) {
+    (void)u; (void)S; *R = NULL;
+    return -1;
+}
+static void sv_close(void *u, nodus_witness_t *R) { (void)u; (void)R; }
+
+/* host rows that COUNT the file-reading calls and answer a fault: a reactor
+ * that has handed serving to the pool must never reach them */
+static int sv_count_list(void *c, const cmt_ss_snapshot_t **o, size_t *n) {
+    (void)c; (void)o; (void)n;
+    g_row_lists++;
+    return CMT_FAULT;
+}
+static int sv_count_load(void *c, uint64_t h, uint32_t f, uint32_t i,
+                         const uint8_t **ck, size_t *l, bool *found) {
+    (void)c; (void)h; (void)f; (void)i; (void)ck; (void)l; (void)found;
+    g_row_loads++;
+    return CMT_FAULT;
+}
+
+static nodus_ss_app_t *sv_app(const char *dir) {
+    nodus_ss_app_cfg_t c;
+    memset(&c, 0, sizeof(c));
+    c.epoch_length = 1;
+    c.max_chunks = 16;
+    c.max_chunk_bytes = 8u * 1024u * 1024u;
+    c.limits.max_stream_bytes = 1;
+    c.limits.max_rows_per_table = 1;
+    c.limits.max_evidence_len = 1;
+    c.max_restore_attempts = 1;
+    c.max_download_bytes = 1;
+    c.snapshot_dir = dir;
+    c.open_restore = sv_open;
+    c.close_restore = sv_close;
+    return nodus_ss_app_new(&c);
+}
+
+/* a reactor over the adapter's real rows (inline answers) or, with
+ * `counting`, over rows that only count (the pool answers) */
+static int sv_reactor(cmt_ss_reactor_t *r, nodus_ss_app_t *a, bool counting) {
+    cmt_ss_host_t h;
+    cmt_ss_config_t cc;
+    memset(&h, 0, sizeof(h));
+    nodus_ss_app_fill_host(a, &h);
+    h.send = sv_send;
+    h.broadcast = sv_bcast;
+    h.stop_peer_for_error = sv_stop;
+    if (counting) {
+        h.list_snapshots = sv_count_list;
+        h.load_snapshot_chunk = sv_count_load;
+    }
+    cmt_ss_config_default(&cc);
+    if (cmt_ss_reactor_init(r, &cc, &h) != CMT_OK) return -1;
+    return cmt_ss_reactor_start(r) == CMT_OK ? 0 : -1;
+}
+
+static size_t sv_encode(const cmt_ss_msg_t *m, uint8_t *buf, size_t cap) {
+    size_t n = cmt_ss_msg_size(m), w = 0;
+    if (n == 0 || n > cap || cmt_ss_msg_marshal(m, buf, cap, &w) != CMT_OK) return 0;
+    return w;
+}
+
+/* feed a validated request to a reactor */
+static int sv_feed_chunk(cmt_ss_reactor_t *r, const char *peer, uint64_t S, uint32_t idx) {
+    uint8_t buf[64];
+    cmt_ss_msg_t m;
+    cmt_ss_msg_init(&m);
+    m.kind = CMT_SS_MSG_CHUNK_REQUEST;
+    m.height = S; m.format = NSS_SNAPSHOT_FORMAT; m.index = idx;
+    size_t n = sv_encode(&m, buf, sizeof(buf));
+    return n ? cmt_ss_reactor_receive(r, CMT_SS_CHUNK_CHANNEL, peer, buf, n) : CMT_FAULT;
+}
+static int sv_feed_list(cmt_ss_reactor_t *r, const char *peer) {
+    uint8_t buf[64];
+    cmt_ss_msg_t m;
+    cmt_ss_msg_init(&m);
+    m.kind = CMT_SS_MSG_SNAPSHOTS_REQUEST;
+    size_t n = sv_encode(&m, buf, sizeof(buf));
+    return n ? cmt_ss_reactor_receive(r, CMT_SS_SNAPSHOT_CHANNEL, peer, buf, n) : CMT_FAULT;
+}
+
+/* the reactor's serve row -> the pool */
+static int sv_serve_row(void *ctx, const char *peer, uint8_t ch, uint64_t h,
+                        uint32_t f, uint32_t i) {
+    return nodus_ss_serve_svc_submit((nodus_ss_serve_svc_t *)ctx, peer, ch, h, f, i)
+               == NODUS_SS_SERVE_SUBMIT_OK ? CMT_OK : CMT_REJECT;
+}
+static int sv_refuse_row(void *ctx, const char *peer, uint8_t ch, uint64_t h,
+                         uint32_t f, uint32_t i) {
+    (void)ctx; (void)peer; (void)ch; (void)h; (void)f; (void)i;
+    return CMT_REJECT;
+}
+
+static void sv_done(void *user, const char *peer, uint8_t ch, const uint8_t *m, size_t l) {
+    (void)user;
+    cap_add(&g_pool, peer, ch, m, l);
+}
+
+/* poll until `n` jobs are delivered or discarded in total */
+static void sv_drain(nodus_ss_serve_svc_t *svc) {
+    while (nodus_ss_serve_svc_queued(svc) + nodus_ss_serve_svc_running(svc) +
+           nodus_ss_serve_svc_published(svc) > 0) {
+        (void)nodus_ss_serve_svc_poll(svc, sv_done, NULL);
+        sched_yield();
+    }
+}
+
+static nodus_ss_serve_limits_t sv_lim(unsigned workers, unsigned queue,
+                                      uint64_t held) {
+    nodus_ss_serve_limits_t l;
+    nodus_ss_serve_limits_default(&l);
+    l.workers = workers;
+    l.queue_cap = queue;
+    l.held_bytes_max = held;
+    return l;
+}
+
+/* The pool's answer is BYTE-IDENTICAL to the inline reactor's, for a held
+ * chunk, a missing chunk and the snapshot list; the reactor with a serve row
+ * answers nothing itself and calls no file-reading row. */
+static void t_serve_identical(void) {
+    svfx_t f;
+    nodus_ss_app_t *a = NULL;
+    cmt_ss_reactor_t inl, via;
+    nodus_ss_serve_svc_t *svc = NULL;
+    nodus_ss_serve_limits_t lim;
+    int inl_ok = 0, via_ok = 0;
+
+    nodus_ss_serve_svc_set_stage_hook(NULL, NULL);
+    cap_reset(&g_inl); cap_reset(&g_pool);
+    g_row_loads = g_row_lists = 0;
+    if (sv_fx_open(&f) != 0 || !(a = sv_app(f.dir))) {
+        CHECK(0, "the serving fixture did not open");
+        goto out;
+    }
+    inl_ok = sv_reactor(&inl, a, false) == 0;
+    via_ok = sv_reactor(&via, a, true) == 0;
+    CHECK(inl_ok && via_ok, "reactors up");
+    if (!inl_ok || !via_ok) goto out;
+    lim = sv_lim(2, 8, NODUS_SS_SERVE_DEFAULT_HELD_BYTES);
+    svc = nodus_ss_serve_svc_new(f.dir, &lim);
+    CHECK(svc != NULL, "the pool starts");
+    if (!svc) goto out;
+    cmt_ss_reactor_set_serve(&via, sv_serve_row, svc);
+
+    /* a held chunk, an absent chunk (the `missing` answer), the list */
+    CHECK(sv_feed_chunk(&inl, "peerA", SV_S2, 1) == CMT_OK && g_inl.n == 1,
+          "inline chunk answer");
+    CHECK(sv_feed_chunk(&via, "peerA", SV_S2, 1) == CMT_OK && g_inl.n == 1,
+          "the serve row answers nothing on the receive thread");
+    sv_drain(svc);
+    CHECK(g_pool.n == 1 && g_inl.n == 1 && g_pool.ch[0] == CMT_SS_CHUNK_CHANNEL &&
+          g_pool.l[0] == g_inl.l[0] && memcmp(g_pool.b[0], g_inl.b[0], g_inl.l[0]) == 0,
+          "a held chunk: byte-identical");
+    cap_reset(&g_inl); cap_reset(&g_pool);
+
+    CHECK(sv_feed_chunk(&inl, "peerA", SV_S2, 9) == CMT_OK && g_inl.n == 1, "inline missing");
+    CHECK(sv_feed_chunk(&via, "peerA", SV_S2, 9) == CMT_OK, "missing, pool");
+    sv_drain(svc);
+    CHECK(cap_same(&g_inl, &g_pool) && g_pool.n == 1, "an absent chunk: the same `missing` answer");
+    cap_reset(&g_inl); cap_reset(&g_pool);
+
+    CHECK(sv_feed_list(&inl, "peerA") == CMT_OK && g_inl.n == 2, "inline list: two snapshots");
+    CHECK(sv_feed_list(&via, "peerA") == CMT_OK, "list, pool");
+    sv_drain(svc);
+    CHECK(cap_same(&g_inl, &g_pool) && g_pool.n == 2, "the snapshot list: the same two messages, same order");
+    CHECK(g_row_loads == 0 && g_row_lists == 0,
+          "no file-reading row was called on the receive thread");
+    {
+        nodus_ss_serve_counters_t c = nodus_ss_serve_svc_counters(svc);
+        CHECK(c.submitted == 3 && c.delivered == 3 && c.loop_runs == 0 &&
+              c.reserved_bytes == 0, "three admitted and delivered, none on the creator, reservation released");
+    }
+
+    /* a row that refuses: the request is dropped, nothing answered, no row called */
+    cap_reset(&g_inl); cap_reset(&g_pool);
+    cmt_ss_reactor_set_serve(&via, sv_refuse_row, NULL);
+    CHECK(sv_feed_chunk(&via, "peerA", SV_S2, 1) == CMT_OK &&
+          sv_feed_list(&via, "peerA") == CMT_OK && g_inl.n == 0 &&
+          g_row_loads == 0 && g_row_lists == 0,
+          "a refused request is dropped: nothing sent, nothing read");
+out:
+    nodus_ss_serve_svc_free(svc);
+    if (inl_ok) cmt_ss_reactor_free(&inl);
+    if (via_ok) cmt_ss_reactor_free(&via);
+    nodus_ss_app_free(a);
+    sv_fx_close(&f);
+    cap_reset(&g_inl); cap_reset(&g_pool);
+}
+
+/* Saturation is refused BEFORE any file access (counted: the worker's
+ * `started` never grows past the admitted jobs), one requester cannot hold
+ * more than its in-flight bound, a second requester is still served, and the
+ * reserved-bytes bound refuses a job that would not fit. */
+static void t_serve_bounds(void) {
+    svfx_t f;
+    nodus_ss_serve_svc_t *svc = NULL;
+    nodus_ss_serve_limits_t lim;
+    nodus_ss_serve_counters_t c;
+
+    cap_reset(&g_pool);
+    if (sv_fx_open(&f) != 0) { CHECK(0, "fixture"); goto out; }
+
+    /* (1) the table bound and the per-requester bound, the worker held */
+    lim = sv_lim(1, 3, 8ull * NODUS_SS_SERVE_CHUNK_RESERVE);
+    latch_close();
+    svc = nodus_ss_serve_svc_new(f.dir, &lim);
+    CHECK(svc != NULL, "pool (1)");
+    if (!svc) goto out;
+    CHECK(nodus_ss_serve_svc_submit(svc, "p1", CMT_SS_CHUNK_CHANNEL, SV_S1, 1, 0) == 0,
+          "p1 admitted");
+    latch_wait_in(1);                            /* the worker is inside job 1 */
+    CHECK(nodus_ss_serve_svc_submit(svc, "p1", CMT_SS_CHUNK_CHANNEL, SV_S1, 1, 1) ==
+          NODUS_SS_SERVE_SUBMIT_BUSY_PEER, "p1 may not hold a second job");
+    CHECK(nodus_ss_serve_svc_inflight(svc, "p1") == 1, "p1 in flight: 1");
+    CHECK(nodus_ss_serve_svc_submit(svc, "p2", CMT_SS_CHUNK_CHANNEL, SV_S1, 1, 2) == 0 &&
+          nodus_ss_serve_svc_submit(svc, "p3", CMT_SS_SNAPSHOT_CHANNEL, 0, 0, 0) == 0,
+          "legitimate second and third requesters are admitted");
+    CHECK(nodus_ss_serve_svc_submit(svc, "p4", CMT_SS_CHUNK_CHANNEL, SV_S1, 1, 0) ==
+              NODUS_SS_SERVE_SUBMIT_BUSY_FULL &&
+          nodus_ss_serve_svc_submit(svc, "p5", CMT_SS_SNAPSHOT_CHANNEL, 0, 0, 0) ==
+              NODUS_SS_SERVE_SUBMIT_BUSY_FULL, "the table bound refuses");
+    c = nodus_ss_serve_svc_counters(svc);
+    CHECK(c.submitted == 3 && c.refused_peer == 1 && c.refused_full == 2 && c.started == 1,
+          "refusals counted; only the admitted, started job reached a worker");
+    CHECK(nodus_ss_serve_svc_running(svc) == 1 && nodus_ss_serve_svc_queued(svc) == 2,
+          "one running, two queued");
+    latch_open();
+    sv_drain(svc);
+    c = nodus_ss_serve_svc_counters(svc);
+    CHECK(c.delivered == 3 && c.started == 3 && c.finished == 3 && c.loop_runs == 0,
+          "p1, p2 and p3 are served after the refusals; none on the creating thread");
+    CHECK(g_pool.n >= 3, "their answers were delivered");
+    nodus_ss_serve_svc_free(svc);
+    svc = NULL;
+    cap_reset(&g_pool);
+
+    /* (2) the reserved-bytes bound: one chunk job and one list job fit, a
+     * further chunk or list does not; nothing is read for the refused */
+    lim = sv_lim(1, 8, NODUS_SS_SERVE_CHUNK_RESERVE + NODUS_SS_SERVE_LIST_RESERVE);
+    latch_close();
+    svc = nodus_ss_serve_svc_new(f.dir, &lim);
+    CHECK(svc != NULL, "pool (2)");
+    if (!svc) goto out;
+    CHECK(nodus_ss_serve_svc_submit(svc, "p1", CMT_SS_CHUNK_CHANNEL, SV_S1, 1, 0) == 0,
+          "a chunk job fits");
+    latch_wait_in(1);
+    CHECK(nodus_ss_serve_svc_submit(svc, "p2", CMT_SS_CHUNK_CHANNEL, SV_S1, 1, 0) ==
+          NODUS_SS_SERVE_SUBMIT_BUSY_BYTES, "a second chunk job does not fit");
+    CHECK(nodus_ss_serve_svc_submit(svc, "p3", CMT_SS_SNAPSHOT_CHANNEL, 0, 0, 0) == 0,
+          "a list job still fits");
+    CHECK(nodus_ss_serve_svc_submit(svc, "p4", CMT_SS_SNAPSHOT_CHANNEL, 0, 0, 0) ==
+          NODUS_SS_SERVE_SUBMIT_BUSY_BYTES, "a second list job does not");
+    c = nodus_ss_serve_svc_counters(svc);
+    CHECK(c.refused_bytes == 2 && c.reserved_bytes == lim.held_bytes_max &&
+          c.started == 1, "two refused by the byte bound, the reservation at its bound, one started");
+    latch_open();
+    sv_drain(svc);
+    c = nodus_ss_serve_svc_counters(svc);
+    CHECK(c.reserved_bytes == 0 && c.reserved_peak == lim.held_bytes_max,
+          "the reservation is released on delivery");
+    nodus_ss_serve_svc_free(svc);
+    svc = NULL;
+    cap_reset(&g_pool);
+out:
+    nodus_ss_serve_svc_set_stage_hook(NULL, NULL);
+    latch_open();
+    nodus_ss_serve_svc_free(svc);
+    sv_fx_close(&f);
+    cap_reset(&g_pool);
+}
+
+/* At most `deliver_per_tick` answers go out per poll; a requester that
+ * disconnects has its queued job removed and its running job discarded. */
+static void t_serve_tick_and_gone(void) {
+    svfx_t f;
+    nodus_ss_serve_svc_t *svc = NULL;
+    nodus_ss_serve_limits_t lim;
+    nodus_ss_serve_counters_t c;
+    char id[8];
+
+    cap_reset(&g_pool);
+    nodus_ss_serve_svc_set_stage_hook(NULL, NULL);
+    if (sv_fx_open(&f) != 0) { CHECK(0, "fixture"); goto out; }
+
+    /* (1) four finished answers, two delivered per poll */
+    lim = sv_lim(2, 8, NODUS_SS_SERVE_DEFAULT_HELD_BYTES);
+    lim.deliver_per_tick = 2;
+    svc = nodus_ss_serve_svc_new(f.dir, &lim);
+    CHECK(svc != NULL, "pool (1)");
+    if (!svc) goto out;
+    for (int i = 0; i < 4; i++) {
+        snprintf(id, sizeof(id), "q%d", i);
+        CHECK(nodus_ss_serve_svc_submit(svc, id, CMT_SS_CHUNK_CHANNEL, SV_S1, 1, 0) == 0, "admit");
+    }
+    while (nodus_ss_serve_svc_published(svc) < 4) sched_yield();
+    CHECK(nodus_ss_serve_svc_poll(svc, sv_done, NULL) == 2 && g_pool.n == 2,
+          "one poll delivers at most deliver_per_tick answers");
+    CHECK(nodus_ss_serve_svc_poll(svc, sv_done, NULL) == 2 && g_pool.n == 4,
+          "the next poll delivers the rest");
+    nodus_ss_serve_svc_free(svc);
+    svc = NULL;
+    cap_reset(&g_pool);
+
+    /* (2) a requester that left: queued job removed, running job discarded */
+    lim = sv_lim(1, 4, NODUS_SS_SERVE_DEFAULT_HELD_BYTES);
+    latch_close();
+    svc = nodus_ss_serve_svc_new(f.dir, &lim);
+    CHECK(svc != NULL, "pool (2)");
+    if (!svc) goto out;
+    CHECK(nodus_ss_serve_svc_submit(svc, "gone-running", CMT_SS_CHUNK_CHANNEL, SV_S1, 1, 0) == 0,
+          "admit running");
+    latch_wait_in(1);
+    CHECK(nodus_ss_serve_svc_submit(svc, "gone-queued", CMT_SS_CHUNK_CHANNEL, SV_S1, 1, 1) == 0 &&
+          nodus_ss_serve_svc_submit(svc, "stays", CMT_SS_CHUNK_CHANNEL, SV_S1, 1, 2) == 0,
+          "admit queued");
+    nodus_ss_serve_svc_peer_gone(svc, "gone-queued");
+    nodus_ss_serve_svc_peer_gone(svc, "gone-running");
+    CHECK(nodus_ss_serve_svc_inflight(svc, "gone-queued") == 0 &&
+          nodus_ss_serve_svc_queued(svc) == 1, "the queued job is removed at once");
+    latch_open();
+    sv_drain(svc);
+    c = nodus_ss_serve_svc_counters(svc);
+    CHECK(c.delivered == 1 && c.discarded == 1 && c.started == 2 && c.reserved_bytes == 0,
+          "only the remaining requester is answered; the running job was discarded; no reservation left");
+    CHECK(g_pool.n == 1 && strcmp(g_pool.peer[0], "stays") == 0, "the answer went to the right peer");
+out:
+    nodus_ss_serve_svc_set_stage_hook(NULL, NULL);
+    latch_open();
+    nodus_ss_serve_svc_free(svc);
+    sv_fx_close(&f);
+    cap_reset(&g_pool);
+}
+
+/* Shutdown with jobs in flight: running jobs finish, queued and finished
+ * answers are dropped, nothing leaks (the sanitizers' check) and nothing hangs. */
+static void t_serve_shutdown(void) {
+    svfx_t f;
+    nodus_ss_serve_svc_t *svc;
+    nodus_ss_serve_limits_t lim = sv_lim(2, 8, NODUS_SS_SERVE_DEFAULT_HELD_BYTES);
+    char id[8];
+
+    nodus_ss_serve_svc_set_stage_hook(NULL, NULL);
+    if (sv_fx_open(&f) != 0) { CHECK(0, "fixture"); return; }
+    latch_close();
+    nodus_ss_serve_svc_set_stage_hook(latch_hook, NULL);
+    svc = nodus_ss_serve_svc_new(f.dir, &lim);
+    CHECK(svc != NULL, "pool");
+    if (svc) {
+        for (int i = 0; i < 6; i++) {
+            snprintf(id, sizeof(id), "s%d", i);
+            (void)nodus_ss_serve_svc_submit(svc, id, CMT_SS_CHUNK_CHANNEL, SV_S1, 1,
+                                            (uint32_t)(i % 3));
+        }
+        latch_wait_in(2);                /* two jobs running, four queued */
+        latch_open();
+        nodus_ss_serve_svc_free(svc);    /* joins: a running job finishes */
+    }
+    nodus_ss_serve_svc_set_stage_hook(NULL, NULL);
+    sv_fx_close(&f);
+}
+
 int main(void) {
     cmt_consensus_params_t p;
     for (int k = 0; k < NK; k++) {
@@ -1068,6 +1595,10 @@ int main(void) {
     t_rate_node(&f);
     t_held_bytes(&f);
     t_u19(&f);
+    t_serve_identical();
+    t_serve_bounds();
+    t_serve_tick_and_gone();
+    t_serve_shutdown();
     fx_close(&f);
     if (g_fail) {
         fprintf(stderr, "T-SERVE FAIL: %d check(s)\n", g_fail);

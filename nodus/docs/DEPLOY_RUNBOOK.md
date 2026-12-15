@@ -751,10 +751,18 @@ are opposite intents.
 Plan `docs/plans/approved/2026-12-10-statesync.md`; design and tests:
 `ARCHITECTURE.md` section 20. A joiner that has the pin above can restore a
 snapshot of the chain taken by other nodes at an epoch boundary S, fetch the
-evidence window below S, and block-sync only from S + 1. Nothing changes for a
-node with both settings off: it registers no state sync channel, creates no
-table, thread or file, and runs the join above unchanged. This section was
-written from the source as built; it has not been run on a live chain.
+evidence window below S, and block-sync only from S + 1. Nothing changes in the
+chain rules for a node with both settings off: it registers no state sync
+channel, starts no state sync thread, writes no snapshot file, and runs the join
+above unchanged. It does keep three node-local tables that no root, vote or
+block validity reads: when its database opens it creates `v2_attendance_prereset`
+(each epoch boundary copies the attendance counts into it, inside the boundary
+transaction) and `v2_evidence_body_cache` (`nodus_witness.c`, function
+`nodus_witness_db_ss_node_tables_ensure`), and on every witness tick, whatever
+the two settings say (plan 4.3 item 3), the retention tick keeps the
+validator-set change-height light blocks it still holds in the table `cmt_ss_r1`
+(`nodus_witness_ss_r1store.c`). This section was written from the source as
+built; it has not been run on a live chain.
 
 **Settings** (`nodus.json`, node-local, all default off; a malformed value
 refuses the start):

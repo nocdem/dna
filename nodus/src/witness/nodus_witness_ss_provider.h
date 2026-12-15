@@ -38,7 +38,10 @@
  *   DV-3  Light blocks come from 4004 peers, not HTTP RPC servers.
  *   DV-11 Whenever any of S, S+1, S+2 was reached BACKWARDS by the root
  *         source, the full ProposerPriority vector of the three sets is
- *         compared with at least `min_witnesses` witnesses (K25-3).
+ *         compared with at least `min_witnesses` witnesses (K25-3). A source
+ *         whose own detector compares header hashes only (R1) sets
+ *         `priority_cross_check`: the same comparison then runs on forward
+ *         blocks too, against witnesses that did not supply them.
  *   D-1   Software = CMT_SOFTWARE_VERSION (this node's own Nodus version,
  *         record atlas-dec-157739c22040e385e1096932fc7d3a63, cmt_state.h),
  *         where the reference writes version.TMCoreSemVer.
@@ -119,6 +122,13 @@ typedef struct {
 typedef struct {
     void *ctx;
     int   kind;                      /* NODUS_SS_ROOT_* */
+
+    /** true: the source's own detector compares header hashes only (R1,
+     *  DV-14), so the provider runs the DV-11 ProposerPriority cross-check
+     *  (K25-3) on S, S+1, S+2 even when they were reached forwards. The
+     *  light client's detector (manual / stored roots) compares the full
+     *  vector itself (light/detector.go:211-216), so those leave it false. */
+    bool  priority_cross_check;
 
     /** The verified light block at `height`, into caller-owned `out`.
      *  `*backwards` is set true when the source reached the height by the

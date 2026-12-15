@@ -28,7 +28,11 @@
  *     WITNESS_CONFLICT, a silent witness adds nothing (and with none agreeing
  *     -> WITNESS_SHORT), a second witness that diverges stops the call; a
  *     forward-only walk makes no witness call (the detector of the root
- *     source covers it);
+ *     source covers it); a root source that sets priority_cross_check (the
+ *     R1 adapter, whose detector compares header hashes only) gets the same
+ *     comparison on FORWARD blocks: a matching witness is accepted, a
+ *     diverging vector is rejected, no independent witness is WITNESS_SHORT
+ *     (the adapter's witness choice is tested in test_ss_root.c);
  *   - configuration: min_witnesses 0, a missing required row and an overlong
  *     chain id are refused;
  *   - the peer light-provider binding: negative height is CMT_FAULT, errors of
@@ -450,6 +454,11 @@ static int mparams_get(void *ctx, int64_t height, cmt_consensus_params_t *out)
     return CMT_OK;
 }
 
+/* true: the mock root declares itself an R1 source (kind R1,
+ * priority_cross_check): the provider checks the priorities of FORWARD
+ * blocks too, as the real R1 adapter asks (nss_root_r1_source) */
+static bool g_r1_root = false;
+
 static nodus_ss_provider_t *prov_new(mroot_t *m, mparams_t *pm, size_t min_wit,
                                      int64_t initial)
 {
@@ -463,7 +472,8 @@ static nodus_ss_provider_t *prov_new(mroot_t *m, mparams_t *pm, size_t min_wit,
     cfg.block_protocol      = CMT_BLOCK_PROTOCOL;
     cfg.min_witnesses       = min_wit;
     cfg.root.ctx            = m;
-    cfg.root.kind           = NODUS_SS_ROOT_MANUAL;
+    cfg.root.kind           = g_r1_root ? NODUS_SS_ROOT_R1 : NODUS_SS_ROOT_MANUAL;
+    cfg.root.priority_cross_check = g_r1_root;
     cfg.root.light_block    = mroot_light_block;
     cfg.root.witness_count  = mroot_witness_count;
     cfg.root.witness_light_block = mroot_witness_light_block;
@@ -886,6 +896,78 @@ static int t_dv11(void)
     return 0;
 }
 
+/* K25-3 under R1: S, S+1, S+2 are reached FORWARDS (no backwards flag), and
+ * the R1 detector compares header hashes only, so the provider compares the
+ * full ProposerPriority vector with a witness that is not the supplier. */
+static int t_dv11_r1_forward(void)
+{
+    cspec_t  sp = base_spec();
+    cspec_t  forged = base_spec();
+    chain_t  c, w_same, w_forged_prio;
+    mroot_t  m;
+    mparams_t pm = {0, 0};
+    nodus_ss_provider_t *p;
+    cmt_state_t st;
+    nodus_ss_state_info_t info;
+    nodus_ss_error_t err;
+
+    forged.prio_salt = 1000;     /* same headers, other priorities */
+    CHECK(mk_chain(&c, &sp) == 0, "chain");
+    CHECK(mk_chain(&w_same, &sp) == 0, "witness same");
+    CHECK(mk_chain(&w_forged_prio, &forged) == 0, "witness forged priorities");
+    memset(&m, 0, sizeof(m));
+    m.primary = &c;
+    m.bw_lo = 1; m.bw_hi = 0;                      /* nothing backwards    */
+    g_r1_root = true;
+    p = prov_new(&m, &pm, 1, 0);
+    g_r1_root = false;
+    CHECK(p != NULL, "provider over an R1-kind root");
+
+    /* (1) a matching independent witness: accepted, cross-checked */
+    m.wit[0] = &w_same; m.nwit = 1;
+    state_fresh(&st);
+    CHECK(nodus_ss_provider_state(p, S_H, &st, &info, &err) == CMT_OK,
+          "a matching independent witness is accepted");
+    CHECK(!info.reached_backwards && info.cross_checked &&
+          info.witnesses_agreed == 1 && m.witness_calls == 3,
+          "all three forward heights were compared");
+
+    /* (2) the independent witness holds another priority vector: rejected,
+     * nothing written */
+    m.wit[0] = &w_forged_prio; m.witness_calls = 0;
+    state_fresh(&st);
+    CHECK(nodus_ss_provider_state(p, S_H, &st, NULL, &err) == CMT_REJECT &&
+          err.code == NODUS_SS_ERR_PRIORITIES_DIVERGE && err.index == 0 &&
+          err.height == S_H, "a diverging vector under R1 is rejected");
+    CHECK(cmt_state_is_empty(&st), "nothing written on a divergence");
+
+    /* (3) no independent witness at all (the supplier is the only peer):
+     * the set is not adopted */
+    m.nwit = 0;
+    state_fresh(&st);
+    CHECK(nodus_ss_provider_state(p, S_H, &st, NULL, &err) == CMT_REJECT &&
+          err.code == NODUS_SS_ERR_WITNESS_SHORT,
+          "no independent answer: not adopted");
+    CHECK(cmt_state_is_empty(&st), "nothing written without a witness");
+
+    /* (4) the control: the same forward walk under a MANUAL-kind root asks
+     * nobody (the light client's detector covers it) */
+    m.wit[0] = &w_forged_prio; m.nwit = 1; m.witness_calls = 0;
+    nodus_ss_provider_free(p);
+    p = prov_new(&m, &pm, 1, 0);
+    CHECK(p != NULL, "provider over a manual-kind root");
+    state_fresh(&st);
+    CHECK(nodus_ss_provider_state(p, S_H, &st, &info, &err) == CMT_OK &&
+          m.witness_calls == 0 && !info.cross_checked,
+          "control: a manual root's forward walk is not re-checked here");
+    OK();
+    nodus_ss_provider_free(p);
+    chain_free(&c);
+    chain_free(&w_same);
+    chain_free(&w_forged_prio);
+    return 0;
+}
+
 static int t_config(void)
 {
     mroot_t   m;
@@ -1061,7 +1143,8 @@ int main(void)
     }
     if (t_mapping(0) != 0 || t_mapping(7) != 0 || t_initial_height_kept() != 0 ||
         t_app_hash_and_commit() != 0 || t_params() != 0 ||
-        t_links_and_errors() != 0 || t_dv11() != 0 || t_config() != 0 ||
+        t_links_and_errors() != 0 || t_dv11() != 0 ||
+        t_dv11_r1_forward() != 0 || t_config() != 0 ||
         t_peer_provider() != 0) {
         free(g_storage);
         return 1;

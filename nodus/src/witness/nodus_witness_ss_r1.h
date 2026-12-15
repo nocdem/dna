@@ -22,10 +22,10 @@
  * WHAT THIS MODULE IS. Sans-I/O: no thread, no socket, no store of its own.
  * Light blocks come through `fetch` (the AD-5 range row, the same shape as
  * the backfill walk's), the retained change-height pairs go through
- * `pair_put` / `pair_floor`. The walk reads no clock: `cfg.now` is the one
- * clock value the caller passes (the joining node's wall clock, the
- * reference's own clock read in light/client.go; the future-time check of
- * verifyNewHeaderAndVals is the only place it is read).
+ * `pair_put` / `pair_floor`. The walk reads one clock, `cfg.now`, the
+ * caller's wall clock (the reference's own clock read: time.Now() at every
+ * verification); it is read once per verification step and only by the
+ * future-time check of verifyNewHeaderAndVals.
  *
  * THE STEP RULE (DV-15, U-20 settled). The walk is an explicit step list:
  *   anchor -> for each epoch k in ascending order whose change pair
@@ -159,8 +159,12 @@ typedef struct {
     cmt_validator_set_t *genesis_set;
     uint8_t        genesis_app_hash[CMT_TMHASH_SIZE];
     size_t         genesis_app_hash_len;
-    /** The clock value of the future-time check (see the header). */
-    cmt_time_t     now;
+    /** The wall clock of the future-time check (see the header), REQUIRED.
+     *  Read once per verification step, as the reference reads time.Now()
+     *  at every verification (statesync/stateprovider.go:94,106,117,146);
+     *  never one value kept for a whole join. */
+    cmt_time_t   (*now)(void *ctx);
+    void          *now_ctx;
     int64_t        max_clock_drift;    /* ns; the future-time bound         */
     /** Bounds, ALL required (zero is refused). */
     uint64_t       max_requests;       /* requests of one walk              */
@@ -273,10 +277,28 @@ int nss_r1_verify_at(nss_r1_t *r, int64_t height, cmt_light_block_buf_t *out,
                      nss_r1_result_t *res);
 
 /**
+ * K25-3 / DV-11 under R1: the witnesses of the blocks S..S+2 are the peers
+ * that did not answer any position this object's walk used and were not
+ * rejected for their data (the supplier of a set cannot corroborate it; no
+ * hash binds ProposerPriority). `count` is the number of them now;
+ * `witness_block` asks the i-th (0 <= i < count) for the light block at
+ * `height` into caller-owned `out`, one request of the object's budget.
+ * @return CMT_OK; CMT_REJECT on silence, NOT_FOUND, an unusable answer, an
+ *         exhausted budget or an unknown `i`; CMT_FAULT.
+ */
+size_t nss_r1_witness_count(const nss_r1_t *r);
+int nss_r1_witness_block(nss_r1_t *r, size_t i, int64_t height,
+                         cmt_light_block_buf_t *out);
+
+/**
  * Item 3 / section 4.4: the detector. `s2` = the height S+2 and `newest` =
  * the newest height the walk reached; both must already be verified by this
  * object. Compares at S+2 and, per witness, at min(newest, the witness's
- * own latest height).
+ * own latest height) - also when that is BELOW S+2 (a lagging honest
+ * witness still exposes a forged chain at its own tip; the primary's block
+ * there is verified from the trusted chain first). A NOT_FOUND above the
+ * witness's latest height is benign, at or below it unresolved. Only a
+ * match at S+2 or above counts toward min_match.
  * @return CMT_OK with res->code NSS_R1_OK (>= min_match witnesses matched,
  *         none unresolved); CMT_REJECT with NSS_R1_ATTACK / NSS_R1_UNRESOLVED /
  *         NSS_R1_FAILED(NO_WITNESS); CMT_FAULT.

@@ -80,10 +80,32 @@ typedef struct {
     size_t  recv_message_capacity;  /* 4 000 000 / 16 000 000         */
 } cmt_ss_channel_desc_t;
 
+/** One built response, ready for `host.send` on `channel`; `bytes` is
+ *  malloc'd, owned by the holder. */
+typedef struct {
+    uint8_t  channel;
+    uint8_t *bytes;
+    size_t   len;
+} cmt_ss_out_msg_t;
+
+/**
+ * The serve row (C-only, optional; see cmt_ss_reactor_set_serve): takes one
+ * VALIDATED request instead of the reactor answering it inline. `channel` is
+ * 0x60 (a snapshots request: `height`, `format`, `index` are 0) or 0x61 (a
+ * chunk request). Called on the receive thread; it must not block and must
+ * not read a file. @return CMT_OK when the request was taken (the host
+ * answers later through `cmt_ss_build_*` and `host.send`); anything else =
+ * refused for capacity, dropped exactly as an unsendable response is.
+ */
+typedef int (*cmt_ss_serve_fn)(void *ctx, const char *peer_id, uint8_t channel,
+                               uint64_t height, uint32_t format, uint32_t index);
+
 /** reactor.go:36-49 — `type Reactor struct`. Private; use the functions. */
 typedef struct {
     cmt_ss_config_t   cfg;
     cmt_ss_host_t     host;
+    cmt_ss_serve_fn   serve;        /* NULL: answered inline (the default) */
+    void             *serve_ctx;
     bool              running;
     cmt_ss_syncer_t  *syncer;       /* NULL outside a sync (DV-7)        */
     cmt_ss_result_t   result;       /* the last sync's outcome            */
@@ -104,6 +126,39 @@ void cmt_ss_reactor_get_channels(cmt_ss_channel_desc_t out[2]);
  */
 int cmt_ss_reactor_init(cmt_ss_reactor_t *r, const cmt_ss_config_t *cfg,
                         const cmt_ss_host_t *host);
+
+/**
+ * C-only. Hand the serving of SnapshotsRequest (0x60) and ChunkRequest (0x61)
+ * to the host: every validated request goes to `fn` instead of being
+ * answered on the receive thread, whose `list_snapshots` /
+ * `load_snapshot_chunk` rows read files. The reference serves a peer's
+ * requests on that peer's own receive routine, so a flooding peer stalls
+ * only itself; a single-threaded host (the witness loop, which also runs
+ * consensus) needs the work elsewhere. The answer is built by the two pure,
+ * thread-safe functions below and sent with `host.send` from the host's own
+ * thread. `fn == NULL` restores the inline answer. Call after init.
+ */
+void cmt_ss_reactor_set_serve(cmt_ss_reactor_t *r, cmt_ss_serve_fn fn, void *ctx);
+
+/**
+ * The SnapshotsResponse messages of reactor.go:125-145 for `list` (the best
+ * CMT_SS_RECENT_SNAPSHOTS by height then format, :231-263), one per snapshot
+ * that fits the channel cap (SS2-D5). Pure and thread-safe: no host row.
+ * @return the count written to `out`; the caller frees each `bytes`.
+ */
+size_t cmt_ss_build_snapshot_responses(const cmt_ss_snapshot_t *list, size_t n,
+                                       cmt_ss_out_msg_t out[CMT_SS_RECENT_SNAPSHOTS]);
+
+/**
+ * The ChunkResponse of reactor.go:174-198: `found == false` is the
+ * `missing` answer, `chunk` is borrowed. Pure and thread-safe.
+ * @return true with `out` filled (the caller frees `out->bytes`); false when
+ *         the message exceeds the channel cap (SS2-D5) or on allocation
+ *         failure.
+ */
+bool cmt_ss_build_chunk_response(uint64_t height, uint32_t format, uint32_t index,
+                                 const uint8_t *chunk, size_t len, bool found,
+                                 cmt_ss_out_msg_t *out);
 
 /** C-only: frees a running sync (without calling a host row except
  *  `release_handle`) and the held result. NULL is a no-op. */

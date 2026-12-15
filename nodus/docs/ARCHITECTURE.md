@@ -13009,8 +13009,11 @@ saved. Test: `test_cmt_ss_handoff`.
 
 Every part below is behind node settings (nodus.json) that default OFF. With `state_sync_serve` and
 `state_sync_join` both off a node registers no state-sync channel (its NodeInfo is byte-identical to
-a node without this code), creates no table, no thread, no file, and runs the same join path as
-before.
+a node without this code), starts no state-sync thread, writes no snapshot file, and runs the same
+join path as before. It still keeps three node-local tables that no root, vote or block validity
+reads: `v2_attendance_prereset` and `v2_evidence_body_cache` are created when the database opens
+(`nodus_witness_db_ss_node_tables_ensure`; the boundary transaction copies the attendance counts
+into the first), and the retention tick (every node, section 20.4) fills `cmt_ss_r1`.
 
 | nodus.json key | Meaning |
 |---|---|
@@ -13032,6 +13035,28 @@ ABCI adapter over the reactor's rows: serving (`list` / `load chunk`) and restor
 nothing for that S (a joiner's syncer would refuse such a snapshot anyway). The reactor itself (`shared/dnac/cmt_ss_*.c`) is the port of cometbft
 `statesync/`, driven from the witness loop on channels 0x60 / 0x61, bound by
 `nodus_ss_wire_bind`. Tests: `test_ss_app`, `test_ss_worker`, `test_cmt_ss_*`.
+
+**Serving 0x60 / 0x61 is off the loop.** The reference answers a peer's SnapshotsRequest and
+ChunkRequest on that peer's own receive routine (`statesync/reactor.go:125-198`,
+`p2p/conn/connection.go:238,590,678`), so a flooding peer stalls only itself. The witness runs the
+4004 receive and consensus on one loop, and a chunk request is a fixed 8 MiB file read plus an 8 MiB
+marshal for a request of a few tens of bytes. On a node with `state_sync_serve` the reactor therefore
+hands each validated request to a serve row (`cmt_ss_reactor_set_serve`, installed by
+`nodus_witness_p2p_ss_bind`); the row only ADMITS it (`nodus_ss_serve_svc_submit`, in
+`nodus_witness_read_svc.c`, started by the loop tick once the snapshot directory is known). The file
+reads and the marshalling run on `NODUS_SS_SERVE_DEFAULT_WORKERS` (2) worker threads, over the same
+core as the inline rows (`nodus_ss_app_serve_request`, `cmt_ss_build_*`), so an answer is
+byte-identical to the inline one; the loop sends finished answers, at most
+`NODUS_SS_SERVE_DEFAULT_DELIVER_PER_TICK` (2) jobs per tick. Admission is decided from counters
+alone, before any file access: one job per requester (the reference's serial routine), a table of 8
+jobs node-wide, 64 requester slots, and 80 MiB of RESERVED response bytes (a chunk job reserves the
+file read and the marshalled copy that coexist, 16 781 312 bytes: four at a time; a list job 3 MiB).
+Service among requesters is round robin. A refused request is DROPPED, as the reactor drops an
+unsendable response; the joiner's own chunk timeout re-asks elsewhere. A peer that disconnects has
+its queued jobs removed and its running job discarded; shutdown joins the workers and drops the rest.
+Every limit is node-local and a proposal (not measured on this path), named next to the AD-5 ones in
+`nodus_witness_read_svc.h`. A joiner-only node (`state_sync_join` without serve) keeps the inline
+path: it holds no snapshot file, so nothing is read there. Tests: `test_ss_serve` (CHUNKS group).
 
 ### 20.3 Channel 0x62: the AD-5 light-block range
 
@@ -13071,7 +13096,10 @@ document and follows each validator-set change forward (plan 4.3). `nodus_witnes
   FAILED (liveness, never an accepted header).
 - **Detector** (`nss_r1_detect`, DV-14): witnesses are every connected peer other than the walk's
   primary, with NO validator-set filter. Compared heights: S+2 and the newest height (re-taken at
-  the witness's own latest). A witness is a peer that ANSWERS the compare request (plan 4.4 item 1):
+  the witness's own latest, also when that is BELOW S+2: the primary's block at the witness's tip is
+  verified from the trusted chain, so a lagging honest witness exposes a forged chain taller than
+  the real tip; a match below S+2 rules out a fork there but does not count toward `min_match`).
+  A witness is a peer that ANSWERS the compare request (plan 4.4 item 1):
   a peer that stays silent or BUSY after the host's bounded tries is not a witness for that
   detection (neither match nor conflict, not rejected); no answering witness at all is `FAILED`
   (today's adoption); a witness that already served a conflicting header and then goes silent stays
@@ -13160,7 +13188,15 @@ implementations:
   `prepare(S)` walks on to S+2, applies the recency rule (S+2 must be at least newest minus the
   retention window of an honest pruned node plus a margin) and runs the detector. ATTACK and
   UNRESOLVED are LATCHED: every later call answers them, because a provider row can only answer
-  "reject".
+  "reject". The R1 detector compares header hashes only and no hash binds ProposerPriority, so the
+  R1 source sets `priority_cross_check`: the provider runs the DV-11 full-vector comparison (K25-3,
+  `cmt_light_priorities_equal`, the comparator of the light client's detector) on S, S+1 and S+2
+  although they were reached forwards. The witnesses of that check are the peers that answered NO
+  position of the walk (`nss_r1_witness_count` / `nss_r1_witness_block`): the supplier of a set
+  cannot corroborate it. A diverging vector rejects the snapshot; with no independent answering
+  peer the set is not adopted (`WITNESS_SHORT`). The R1 clock is read per verification step
+  (`cfg.now` is a callback, as the reference reads `time.Now()` at every verification), by the walk
+  and by the one-time fill alike.
 - **Manual root** (`state_sync_trust_height` / `_hash`): the one light client. A root at or below S:
   S, S+1, S+2 are verified forwards with the client's detector and the 48 h trusting period (an
   older root is refused by the verifier). A root above S: S is reached by the backwards walk (no
