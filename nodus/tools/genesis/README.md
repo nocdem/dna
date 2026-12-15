@@ -253,12 +253,18 @@ is not a base-10 integer, or a gap in a series is refused outright.
        --foundation-pubkey keyA/nodus.pk --foundation-pubkey keyB/nodus.pk \
        --foundation-pubkey keyC/nodus.pk
    ```
-4. Copy the one checked file to every node and derive there:
-   `nodus-server --derive-v2-genesis genesis.conf -d <data dir>` (a build
-   that implements the late-born derivation, work package WP-2 of the
-   plan; until then a version-7 file is refused at this step, and the
-   checker cannot derive it either).
-5. **Compare TWO values, not one.** The one-shot prints, on every node and
+4. Optionally check by derivation with the real binary, as for versions 5
+   and 6: add `--derive /path/to/nodus-server` to the command of step 3. The
+   checker runs `nodus-server --derive-v2-genesis genesis.conf -d <tmp>` in
+   a throw-away directory and prints `chain-id <64 hex>` — only the chain
+   id, not the app-hash. The binary must be an EVM-enabled build with the
+   production constants: a build without the EVM, or one whose epoch length
+   or governance window has no compiled vote literal, refuses a version-7
+   file (epoch lengths 720, 15 and 30 and windows 17280 and 45 have a
+   literal in `dnac/include/dnac/dnac.h`).
+5. Copy the one checked file to every node and derive there:
+   `nodus-server --derive-v2-genesis genesis.conf -d <data dir>`.
+6. **Compare TWO values, not one.** The one-shot prints, on every node and
    on an idempotent rerun alike,
 
    ```
@@ -274,6 +280,29 @@ is not a base-10 integer, or a gap in a series is refused outright.
    any node is started. A node whose `app-hash` differs from the others'
    must not be started. (The `app-hash` line is printed for version 7
    only; for versions 5 and 6 the chain id already contains it.)
+
+What the derivation does with the document, the chain-id rule and how a
+joiner verifies: `nodus/docs/ARCHITECTURE.md` section 21. The operator
+procedure around this file: `nodus/docs/DEPLOY_RUNBOOK.md` section 1.6.
+
+### Testing the tooling
+
+`bash nodus/tools/genesis/test_check_genesis_conf.sh` — needs bash 4+ and
+git (part A reads the checker as committed at `5d7c92557` with `git show`;
+`OLD_CHECKER=<path>` overrides). It builds its fixtures in a temporary
+directory, removes it, runs no chain binary and reads no real key. It
+proves: the checker's behaviour for versions 5 and 6 is byte-identical to
+the version before version 7 existed (part A); `--values` is an input and
+every way a values file can be wrong is refused (B); a complete version-7
+document passes and each version-7 mistake is refused as a minimal pair
+against it (C); the template, every marker filled with a fixture value,
+passes the checker, the unfilled one is refused and the template carries no
+tokenomics number (D). It does **not** prove that the parser or the
+derivation accept a document, or that a Foundation address is right (its
+`nodus-cli` is a mock printing one fixed address). The derivation is
+tested by `test_v2_gen`, `test_genesis_born`, `test_genesis_t5b` and
+`test_genesis_t5c` in the Nodus build (EVM-enabled build for the last
+three).
 
 ## What the check script does not prove
 

@@ -646,8 +646,9 @@ The shape (abridged — the `[treasury]`, W-C fee keys and
 `[genesis_output]` blocks are in the template):
 
 ```
-config_version         = 5          # REQUIRED; only 5 is accepted
-                                    # (general multisig; 4 = W-A/W-C)
+config_version         = 5          # REQUIRED; 5, 6 or 7 is accepted (this block
+                                    # shows version 5, general multisig; 6 adds
+                                    # `unlock_block`; 7 = mainnet, §1.6; 4 is retired)
 genesis_time_ms        = <UTC ms, written ONCE, the same in every copy>
 initial_height         = 1
 total_supply_raw       = 100000000000000000
@@ -826,6 +827,112 @@ the automatic root; a conflicting peer that cannot be examined is the
 UNRESOLVED case. A node that restarts after a killed attempt removes the
 leftovers of that attempt (`.v2join.restore`, `.v2join.tmp`) itself; no manual
 deletion is needed.
+
+---
+
+## 1.6 Mainnet genesis — a chain born at rule-set generation 8 (genesis document version 7)
+
+Governing records: the approved plan `docs/plans/approved/2026-12-11-mainnet-genesis.md` and the operator's answers
+`docs/plans/decisions/2026-12-11-mainnet-genesis-answers.md`. What the derivation does and why:
+`ARCHITECTURE.md` section 21. The template, the checker and its test: `nodus/tools/genesis/README.md`.
+This is the procedure for a NEW chain whose first block already runs every hard fork up to generation 8; it is not a
+hard fork of a running chain and it does not authorize a wipe of the testnet. The testnet documents are versions 5 and
+6 (§1.5) and stay as they are. No mainnet amount, key or time is written in this repository: the operator supplies
+them (decision `2026-10-23-mainnet-scope-over-date.md`, "Change 2026-11-26": the tokenomics are expected to change).
+
+### What the binary must be
+
+- An EVM-enabled build with the production schedule constants (`epoch_length` 720, `blocks_per_year` 6307200,
+  `decimal_unit` 100000000 — the template carries them). The document is refused by a build without the EVM
+  (`NODUS_RT_GEN_MAX` is 2 there, so the birth generation 8 is not accepted) and by a build whose epoch length or
+  governance window has no compiled generation-7 / generation-8 vote literal (epoch lengths 720, 15 and 30; windows 17280
+  and 45 — `dnac.h`, `DNAC_CFG_RULESET_GEN_SLASH_D` and `DNAC_CFG_RULESET_GEN_GOV_D`; the config tool refuses the
+  file and its log names "no compiled literal for switch id").
+- Every validator and every joining node must run a binary with the SAME compiled ruleset tuples and switch literals:
+  the document carries them (three pins and eleven switch rows), and a binary whose own values differ refuses the
+  document at the derivation, at a joiner's pin check and at every open of the stored document.
+
+### Preparing the document
+
+1. **Decide the amounts and write the values file.** Copy `nodus/tools/genesis/testnet_v3.values` and change the
+   amounts: `total_supply_raw`, `reward_pool_initial`, `gas_price_raw_per_unit`, `token_create_fee_raw`,
+   `validator_count`, `self_stake_raw`, `max_commission_bps`, `allocation_<n>`, `treasury_<n>` (1..9) and
+   `genesis_output_<n>`. Every key is required, none may repeat or be invented; the checker never falls back to the
+   testnet numbers for version 7.
+2. **Copy the template:** `cp nodus/tools/genesis/mainnet_v7.conf.template genesis.conf`, then replace every
+   `REPLACE_ME_` marker: the birth generation (`8`), the genesis time (UTC milliseconds, written once), the seven
+   validator public keys and their `owner` (128 lowercase hex, not all zero: the address that owns that validator's
+   genesis self-delegation), the Foundation multisig address, the amounts of the values file and the `[param]` values.
+   Keep the number of `[allocation]` and `[genesis_output]` blocks equal to the values file's; the order of the genesis
+   outputs is part of the chain. A `[param]` block can be deleted: the config tool then writes that governed
+   parameter's compiled default into the document (ids 4, 10-13, 15, 19-21, 25); the three ruleset pins, the eleven
+   switch rows and the generation-7 evidence window are always filled by the tool from the binary and are not file keys.
+3. **Check the filled file:**
+   ```bash
+   nodus/tools/genesis/check_genesis_conf.sh genesis.conf --values mainnet.values \
+       --cli /path/to/nodus-cli --foundation-m 2 \
+       --foundation-pubkey keyA/nodus.pk --foundation-pubkey keyB/nodus.pk \
+       --foundation-pubkey keyC/nodus.pk
+   ```
+   Exit 0 = every check passed; exit 1 = at least one failed (each is printed); exit 2 = usage error. `--values` is
+   REQUIRED for a version-7 file. The checker reads the amount and fee tables from that file, recomputes the
+   Foundation multisig address through `nodus-cli msig address`, and checks the version-7 keys (birth generation, owner
+   per validator, `[param]` blocks naming governed ids only, each once). It does not judge a `[param]` value against its
+   range or the pins: the config tool and the derivation do.
+4. **Check by derivation, with the real binary:** add `--derive /path/to/nodus-server` to the command above. The checker
+   runs `nodus-server --derive-v2-genesis genesis.conf -d <temporary directory>`, prints `chain-id <64 hex>` and removes the
+   directory. It prints only the chain id; the app-hash comes from the ceremony in the next section.
+
+### The ceremony
+
+Same file, byte for byte, on every validator (`sha256sum genesis.conf` must match on all of them); same preconditions as
+§1.5 (no foreign chain database in the data directory, no leftover `.bootstrap_in_progress` / `.recovery_in_progress`).
+On each validator:
+
+```
+nodus-server --derive-v2-genesis genesis.conf -d "$DATA_DIR"
+```
+
+(`--network-file <path>` additionally writes the derived chain id into an empty pin of that network file.) For a
+version-7 document it prints three lines, also when the command is repeated on a data directory that already holds this
+chain:
+
+```
+chain-id       <64 hex>
+v2-genesis-pin <64 hex>
+app-hash       <128 hex>
+```
+
+**Compare TWO values on every node, `chain-id` and `app-hash`.** A version-7 chain id is the hash of the document with
+its `app_hash` blanked, so it does not contain the app-hash: two nodes can print the same chain id and hold different
+genesis state. A node whose `app-hash` differs from the others' must not be started. Versions 5 and 6 print no
+`app-hash` line (their chain id already contains it). Start the fleet only after both values are identical on all
+nodes.
+
+### What each node pins and checks
+
+- **The document pins the binary.** The three ruleset identity tuples and the switch literals are fields of the
+  document and therefore of the chain id; a node whose binary computes other values refuses to derive, to join, or to
+  open the stored document.
+- **A joining node pins the chain id.** `nodus-server --v2-genesis-pin <chain-id> -d "$DATA_DIR"` (§1.5, "Joining a node
+  to an existing V2 chain"). The joiner pulls the genesis bundle and (1) recomputes the carried document's chain id and
+  refuses before writing anything unless it equals the pin; (2) derives the genesis ledger from the document with the
+  same function the ceremony uses; (3) requires the stored `chain_id == pin` AND `app_hash == the root that derivation
+  just computed`; (4) requires the derived base tables to equal the carried bundle byte for byte. A bundle with an honest
+  body and a wrong `app_hash` passes (1) and is refused after the derivation; the joiner's scratch directory is cleared
+  before each attempt and after a failed one (`nodus_witness_v2_join.c:248`, `:345`).
+- **A running node checks the `app_hash` at start.** For a version-7 chain the chain id no longer detects an altered
+  `app_hash` field of the stored document; preflight check 5 (`GENESIS_APP_HASH_MISMATCH`) and InitChain at height 0
+  compare it with the ledger's committed root instead.
+
+### Testing the tooling
+
+`bash nodus/tools/genesis/test_check_genesis_conf.sh` (no chain binary, fixtures only, nothing left behind) tests the
+checker and the template. The derivation and the born-at-8 engine are tested by `test_v2_gen`, `test_genesis_born`,
+`test_genesis_t5b` and `test_genesis_t5c` (`cd nodus/build && ctest -R 'test_v2_gen$|test_genesis_born|test_genesis_t5b|test_genesis_t5c'`;
+the three genesis tests are registered only in an EVM-enabled build, `nodus/CMakeLists.txt:3438-3470`), and the harness
+scenarios `test_up_v2_birth.sh` / `test_cmt_born_gen8.sh` with `STAGEF_BIRTH_GENERATION=8`
+(`nodus/tests/integration/stagef/README.md`).
 
 ---
 
@@ -1528,7 +1635,7 @@ above. The row for the table "Live hard forks" is added only after the vote, fro
    it refuses, so after the vote commits recovery is forward (a fixed new binary), never a rewind.
 9. **Not in this procedure:** the evidence-submission limiter values (`NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC`,
    `NODUS_EVIDENCE_CONN_RATE_PER_SEC`) are placeholders in the source until measured; the proof service stays disabled (no
-   production code enables it); a generation ≥ 7 genesis is deferred with the mainnet genesis work; Z-33 is not changed.
+   production code enables it); a generation ≥ 7 genesis (a chain born at generation 8) is the mainnet genesis work, §1.6, and not part of this vote; Z-33 is not changed.
 
 **A node that missed the vote (still on the old binary when R committed):**
 - **How it shows in the log.** When the vote names a param id beyond the old build's id space

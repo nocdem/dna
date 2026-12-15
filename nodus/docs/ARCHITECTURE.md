@@ -6469,10 +6469,11 @@ padding and API are unchanged; `test_keccak256` pins known answers). Each librar
 with exactly the flags `shared/evm/Makefile` gives it, never nodus's (`CMakeLists.txt:793-845`).
 
 **Domain separators.** Seven new tags — `NDS.EVMROOT.v1`, `NDS.EVMMETA.v1`, `NDS.EVMRCPT.v1`,
-`NDS.EVMWITHDRAW.v1`, `NDS.EVMTKT.v1`, `NDS.SUPPLY.v3`, `NDS.EVMACT.v1` — are **PROPOSED, operator
-approval pending** (`decisions/2026-10-04-nodus-evm-domain-tags.md`; `domain_wire.h:358`,
-`ledger_roots_v2.h:259-262`). None is live (no chain has the EVM active); after activation a
-change is a hard fork.
+`NDS.EVMWITHDRAW.v1`, `NDS.EVMTKT.v1`, `NDS.SUPPLY.v3`, `NDS.EVMACT.v1` — were proposed in
+`decisions/2026-10-04-nodus-evm-domain-tags.md` (`domain_wire.h:358`, `ledger_roots_v2.h:259-262`) and
+were **approved as they are** by the operator on 2026-10-06 (`decisions/2026-10-06-hf5-evm-activation.md`
+item 2, "OLDUĞU GİBİ onaylanır"; status line "ONAYLI — operatör: evet gonder"). The HF-5 activation row of
+`DEPLOY_RUNBOOK.md` §2.2 records effective height 79757; a change of a tag is a hard fork.
 
 **What is NOT done.**
 - **The gas values.** `NODUS_RT_EVM_TX_GAS_CAP` = 30 000 000, the param-15 default and range,
@@ -12212,8 +12213,8 @@ generation-6 edge's schema check.
 **The second capture gate and the flush.** The existing one-row `v2_trie_state` cannot take a second value, and the
 S21 triggers must not capture leg 9+ keys under generation 6 (the generation-6 flush drains legs 1-8 only and phase
 13-bis faults on any leftover dirty row). So `v2_trie_state_g7(id = 1, capture)` is written 0 by the S21 rung and 1
-only by the edge (`nodus_witness_v2_trie_set_capture_g7`); a generation ≥ 7 genesis is not delivered (the plan's DF-4,
-deferred with the mainnet genesis work). The block-start check `nodus_witness_v2_trie_gate_check(w, gen)`: generation
+only by the edge (`nodus_witness_v2_trie_set_capture_g7`) or, on a chain born at generation 7 or later, by
+`nodus_witness_v2_trie_build_for_generation` (section 21); the edge itself is unchanged. The block-start check `nodus_witness_v2_trie_gate_check(w, gen)`: generation
 ≤ 5 → both gates 0; generation 6 → first 1, second 0; generation ≥ 7 → both 1 with the S20 shape (24 triggers) and
 the S21 shape (the six tables, 18 + 3 triggers) intact. The 8-pre flush is `nodus_witness_v2_trie_flush_for_generation`:
 ceiling `NODUS_V2_TRIE_LEGS` (8) below generation 7 and `NODUS_V2_TRIE_LEGS_G7` (13) from it, judged on the post-6c
@@ -12448,7 +12449,7 @@ replay from genesis, and on a fault-inject build the double sign, its evidence a
 README row of `test_cmt_hf10.sh` says why).
 
 **What is not in this section:** an activation height and the vote itself (the operator's), the vesting schedule values, a
-generation ≥ 7 genesis, Z-33 (not changed by this hard fork, operator: "biri bunu yaparsa 128 tane validatore ihtiyac
+generation ≥ 7 genesis (delivered later by the mainnet genesis work, section 21), Z-33 (not changed by this hard fork, operator: "biri bunu yaparsa 128 tane validatore ihtiyac
 duyar. burda bir mantik yok"), the evidence-submission limiter values (placeholders above) and the proof service's limits
 (unset).
 
@@ -13358,3 +13359,152 @@ a correct manual root above S restores through the backwards walk and the scenar
 it took (RUN E; the prefetch log line is asserted by the snapshot the node really restored: due
 exactly when the root's height minus S minus 3 is at least 2, otherwise MISSING COVERAGE). It needs a cluster brought up with
 `STAGEF_STATE_SYNC=1` and driven to a snapshot, and is not in the default sweep.
+
+## 21. Mainnet genesis — a chain born at a rule-set generation (genesis document version 7)
+
+Governing records: the approved plan `docs/plans/approved/2026-12-11-mainnet-genesis.md` and the operator's
+answers `docs/plans/decisions/2026-12-11-mainnet-genesis-answers.md` (option A with closure for the chain id; the
+governed values written into the document; the migrated-validator id formula for genesis validators). This section
+describes what the tree does; it is separate from section 20 (state sync) and from the version-5 / version-6 text
+elsewhere in this file, which stays true for those versions. Operator procedure: `DEPLOY_RUNBOOK.md` §1.6; the
+tool and its checker: `nodus/tools/genesis/README.md`.
+
+**What it is.** Until version 7 a chain was born at rule-set generation 1 and every later fork arrived as an
+edge (a vote and a height). A version-7 document names the generation the chain is born at
+(`birth_generation`); the derivation writes that generation's state directly and runs no edge, so every fork up
+to the birth generation is in force from the first block. This build accepts one birth generation, 8
+(`gen_v7_birth_ok`, `nodus_witness_v2_gen.c:620-632`, table `GEN_V7_SWITCH_B8` `:568-579`); a build without the EVM
+has `NODUS_RT_GEN_MAX` = 2 (`nodus_witness_runtime.h:386-388`) and refuses the document. The accepted set and
+every compiled table are keyed by the document's own `birth_generation`, never by `NODUS_RT_GEN_MAX`
+(`:555-561`), so a later binary with a generation 9 still reads a stored birth-8 document. Versions 5 and 6 keep their
+bytes and their derivation (`gen_v7_ext_is_zero`, `:676-696`, refuses any version-7 field under them).
+
+**Document, version 7** (`gen_version_ok` `:514-518`; encoder `gen_encode_planned` `:1533-`, tail `:2860-2884`;
+strict decoder `:3249-3292`; no trailing byte is accepted). It is the version-6 document plus:
+
+| Field | Position | Width | Rule |
+|---|---|---|---|
+| `config_version` | existing | u32 BE | 7 |
+| `owner` | end of every body validator entry (entries stay in pubkey-ascending order) | 64 bytes | not all zero (`gen_v7_rules` `:766-776`) |
+| genesis-output entries | unchanged from version 6 (owner 64, amount u64, `unlock_block` u64) | 80 | "version >= 6" (`gen_genout_enc_len` `:523-526`) |
+| `birth_generation` | after the last genesis output | u32 BE | an accepted generation (8) |
+| `pin_count`, `pins[]` | next | u8, then 77 bytes each: domain_id u32 ‖ runtime_kind u8 ‖ runtime_abi u32 ‖ ruleset_version u32 ‖ ruleset_hash 64 | count and every tuple equal the compiled tuples of the records the derivation registers (`gen_v7_compiled_pins` `:639-664`): SYSTEM and CORE of the birth generation, and the EVM record of the newest generation at or below the birth generation that has an EVM slot (generation 3 for birth 8) |
+| `param_row_count`, `param_rows[]` | next | u16 BE, then 9 bytes each: param_id u8 ‖ value u64 BE | exactly 21 rows for birth 8 (11 switch rows + 10 governed rows), strictly ascending by id; a duplicate or out-of-order row is refused, never sorted |
+
+Switch rows (ids 7, 8, 9, 14, 17, 18, 22, 23, 24, 26, 27) must equal this build's compiled literals
+(`gen_v7_rules` `:811-857`). Governed rows (ids 4, 10, 11, 12, 13, 15, 19, 20, 21, 25) must pass the scalar rules
+of `nodus_chain_config_scalar_rules` and must all be present in the encoded document (`GEN_V7_GOVERNED`
+`:586-597`). The config *file* may omit a governed `[param]` block: `nodus_witness_v2_gen_v7_fill_closure`
+(`:906-974`, called by the parser `nodus_v2_gen_config.c:1499-1515`) writes the compiled default of each omitted
+governed id, the three pins and the switch rows, and the evidence window of generation 7
+(`DNAC_HF10_MAX_AGE_BLOCKS` / `_DURATION_NS`) where the file names none; a document whose evidence window differs
+is refused (`gen_v7_rules` `:888-901`). The bond of the genesis self-delegation is the governed STAKE_MIN row (id
+19); a bond that leaves no self-delegation out of `DNAC_SELF_STAKE_AMOUNT` is refused (`:869-886`).
+Consequence, stated: a compiled default cannot shape the genesis state outside the chain id, because the document
+carries every governed value.
+
+**Chain id for version 7** (`nodus_witness_v2_gen_chain_id`, `nodus_witness_v2_gen.c:2915-2939`). Versions 5 and 6
+hash the document with only its own `chain_id` blanked. Version 7 blanks `chain_id` AND `app_hash`: the one
+branch is `zero_app_hash = (config_version == 7)` (`:2926-2927`). The chain id is then the first 32 bytes of
+SHA3-512 over exactly the encoding that `nodus_witness_v2_gen_v3_source_commit` hashes (`:2941-2954`, same flags),
+so a version-7 chain id equals `source_commit[0..31]` byte for byte (read from the two functions; both call the
+same encoder with `zero_chain_id = 1, zero_app_hash = 1`). It is known before the derivation writes any state,
+which the genesis validator ids need. Every recomputation uses this one function: the stored reader's check 4
+(`nodus_witness_v2_gen_stored_doc`, `:3865`), the producer (`nodus_witness_v2_gen_derive_v3`, `:4377`) and
+the joiner's pin precheck (`nodus_witness_v2_bundle.c:538-553`).
+
+What that changes, and what it does not:
+- The `app_hash` field of a version-7 document is no longer inside its chain id. The stored reader's check 4 proves
+  the `chain_id` field and every other field, not `app_hash` (its comment, `:3848-3862`). The `app_hash` is compared
+  with the ledger's committed root by three checks of this project: preflight check 5
+  (`NODUS_V2_PF_GENESIS_APP_HASH_MISMATCH`, `nodus_witness_v2_preflight.c:355-357`), InitChain at height 0
+  (`nodus_witness_cmt_app.c:1657-1663`) and, for a joiner, the derive-and-compare below. They are not behaviour of
+  the CometBFT reference.
+- The chain id therefore does not contain the genesis app-hash: two nodes can print the same `chain-id` and hold
+  different genesis state. The ceremony one-shot prints `app-hash <128 hex>` for a version-7 document only
+  (`nodus_node_config_witness.c:344-345`, `:371-372`, `:380-384`), also on an idempotent rerun, and the operator compares both values
+  (runbook §1.6). Versions 5 and 6 print nothing new.
+- The derivation recomputes the chain id over the completed document and aborts if it differs from the value
+  computed at the start (`nodus_witness_v2_gen_derive_v3`, `:4377-4389`).
+
+**Derivation, in the order the code runs it.** The producer is `nodus_witness_v2_gen_derive_v3` (`:4157-`), the
+joiner reaches the same shared seeder through the bundle adopt; both call `nodus_witness_v2_gen_seed_from_doc`
+(`:3919-`).
+1. Validate the document and build the plan (`gen_plan_build` → `gen_v7_rules`): Rule P.1 and P.2, owners, pins,
+   rows, the evidence window.
+2. `chain32 = nodus_witness_v2_gen_chain_id(cfg)` (`:3947-3952`); passed as a parameter to the one step that needs
+   it. The handle's chain-id cache is not written and no handle-level chain-id reader is called on the scratch
+   handle (record `2026-09-26-chain-id-cache.md` is unchanged by this).
+3. `v2_successor = 1`; the chain-config table, then the schema ladder to S22 (`nodus_witness_db_migrate_v2s22`;
+   versions 5 and 6 stop at S20) (`:3993-3997`).
+4. `gen_seed_state` (`:1954-`): the tables the generation-4 migration fills on the testnet must be empty
+   (`GEN_V7_EMPTY_TABLES` `:1636-1642`), then `gen_seed_validators_v7` (`:1681-`): per validator
+   `validator_id = dna_validator_id_migrated(chain32, pubkey)` (the formula `SHA3-512("NDS.VALMIG.v1"…)` of the hf5
+   design, applied to genesis validators; adaptation approved by the operator 2026-12-11, answers file), a
+   `validators` row with `self_stake` = the bond, a `v2_validator_roles` row with the document's `owner`, the
+   consensus-key row and one self-delegation of `DNAC_SELF_STAKE_AMOUNT - bond` at the document's initial height
+   (0 means 1); then the five economic chain-config rows and the document's 21 parameter rows, all at effective
+   block 0 with `tx_hash = source_commit` (`:2118-2182`).
+5. Validator-set snapshots of epochs 0 and E at ruleset 2 (`gen_seed_vset_v7` → `nodus_witness_vset_commit_genesis_at`,
+   `nodus_witness_vset.c:882-`); the committee bootstrap builds each candidate from its v2 row when the key generation
+   is at least 4 (`committee_bootstrap_v2_for_epoch`, `nodus_witness_committee.c:332`, selected at `:415`). The document's Comet
+   powers are compared with the powers of snapshot 0 and refused if they differ (`gen_check_powers_v7`,
+   `:1897-`; InitChain makes the same comparison, so it is moved to ceremony time).
+6. From generation 6: `nodus_witness_v2_trie_build_for_generation(w2, birth)` inside one transaction (`:4031-4047`).
+   See "The trie helper" below.
+7. The registry of the birth generation, `nodus_witness_domreg_init_genesis_gen(w, birth)`
+   (`nodus_witness_domreg.c:420-502`): SYSTEM and CORE of the generation, and for generation 3 and later the EVM
+   record (its tuple must re-derive `DNAC_CFG_EVM_ACTIVE_D`); each runtime's `state_init` hook runs first, then each
+   manifest's genesis root is the runtime's payload root or state root. For birth generation 1 it calls the
+   unchanged `nodus_witness_domreg_init_genesis`. The global manifest names three domains (SYSTEM, CORE, EVM) from the EVM
+   generation on, two before (`:4061`).
+8. `nodus_witness_v2_genesis_cmt_gen(w, birth, …)` (`nodus_witness_v2_apply.c:9419-`): for birth generation 5 or
+   later it writes the epoch-0 balance copy BEFORE the activation heads read the SYSTEM root, because the SYSTEM root
+   from generation 5 commits it (`:9582-9590`); below 5 it is written after every root as before (`:9727`). A
+   chain born with keyed tries then asserts zero dirty trie keys (`:9739-9746`). The returned root is the document's
+   `app_hash`.
+9. Producer only: `app_hash` and the chain id are filled in, the document is encoded and stored under
+   `NODUS_V2_GEN_GENESIS_DOC_KEY`.
+
+**The trie helper** (`nodus_witness_v2_trie_build_for_generation(w, gen)`, `nodus_witness_v2_trie.c:1968-2022`,
+contract `nodus_witness_v2_trie.h:337-360`). Inside a transaction, over the final genesis rows: refuses
+`gen < NODUS_RT_GEN_TRIE` (6); requires the S20 trie shape, from generation 7 the S21 shape and from 8 the S22
+shape; requires the first capture gate to read 0; builds legs L1-L8 (`nodus_witness_v2_trie_build_all`), requires
+zero dirty keys and sets the first gate; from generation 7 runs `nodus_witness_v2_trie_g7_edge` (L9-L13, second
+gate), from 8 `nodus_witness_v2_trie_g8_edge` (L14-L15, third gate); finally requires zero dirty keys in both dirty
+tables. It does not clear the dirty tables and does not roll back; the caller does. Relation to state sync:
+`nodus_ss_restore_build_tries(R, gen)` (`nodus_witness_ss_restore.c:603-610`) runs the same build and gate calls for
+a restored database (`build_all`, first gate, g7 edge always, g8 edge from generation 8) without the helper's shape,
+gate-0 and dirty-0 checks, and `nodus_ss_restore_finish` refuses `gen < 7` (`:643`). The two are separate
+functions; the state-sync restore does not call the helper. `test_genesis_t5c` (`nodus/tests/test_genesis_t5c.c`)
+derives a chain born at generation 8 twice from the same document, resets both databases to the state both
+functions require (all three gates 0, trie tables empty), runs the helper on one and the restore step on the other
+for the overlap generations 7 and 8, and requires equal leg sets, gate values, zero dirty keys, equal leg roots,
+node-store row count and whole-database digest; a negative control (one delegation removed) must change a root.
+
+**Joiner.** A node joining with `--v2-genesis-pin <chain id>` pulls the bundle and, on a scratch database
+(`nodus_witness_v2_bundle.c`): (1) decodes the carried document, recomputes its chain id with the version-aware
+function and refuses before any database write unless it equals the pin (`:538-553`); (2) derives the ledger from the
+document with the producer's own `nodus_witness_v2_gen_seed_from_doc` and `nodus_witness_v2_genesis_cmt_gen`
+(`:577-592`); (3) stores the document and requires `chain_id == pin` AND `app_hash == the root genesis_cmt just
+computed` (`:612-625`); (4) serialises the derived base tables and requires byte equality with the carried frame
+(`:644-645`). So a bundle with an honest body and a wrong `app_hash` passes the pin precheck and is refused after
+the derivation; the pin authenticates the document minus its `app_hash`, the derivation authenticates the
+`app_hash`. A joiner whose binary has other compiled pins or switch literals refuses the document in step 1/2 (the
+closure equalities run inside `gen_plan_build`, which every encoder caller and the stored reader run).
+
+**Residue of the build-identity trust assumption** (header `nodus_witness_v2_gen.h:136-173`, narrowed for version
+7): bound into the chain id by value are the three ruleset identity tuples and every switch literal (so the
+EVM activation digest, the vote literals and their constants); not bound are the derivation logic itself (row
+writers, snapshot builder, trie / payload / root compositions, schema DDL, constants that only select a row shape)
+and the CORE native pool configuration compiled into `nodus_rt_core_state_init`. A rule for later forks, stated in the
+plan as a proposal and not enforced by code: a new generation adds its table to `GEN_V7_SWITCH_*` and its accepted
+birth generation.
+
+**Tests.** `test_v2_gen` (format, parser cases), `test_genesis_born` (determinism, committed state, engine across
+three epochs, powers, refusals), `test_genesis_t5b` (differential: a generation-1 genesis plus every edge against a
+chain born at 8), `test_genesis_t5c` (above); all registered in `nodus/CMakeLists.txt:3438-3470`. The three genesis
+tests exist only in an EVM-enabled build (`if(NODUS_EVM_ENABLED)`), and exit 77 (reported as skipped, never as passed)
+when the build's constants have no D7 / D8 literal (`:3436-3455`). Scripts: `nodus/tools/genesis/test_check_genesis_conf.sh`
+(checker and template, no chain binary); harness scenarios `test_up_v2_birth.sh` and `test_cmt_born_gen8.sh`
+(`STAGEF_BIRTH_GENERATION=8`, `nodus/tests/integration/stagef/README.md`).
