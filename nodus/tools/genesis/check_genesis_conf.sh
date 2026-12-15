@@ -91,8 +91,8 @@
 #  parser refuses them; this script's behaviour for 5 and 6 is unchanged).
 #
 # WHAT IT DOES NOT CHECK — the builder is the authority on these and
-# refuses them itself (so run --derive before the ceremony; a version-7
-# document cannot be derived until the late-born derivation exists, WP-2):
+# refuses them itself (so run --derive before the ceremony; it derives a
+# version-7 document only in an EVM-enabled build):
 #   - that a pubkey is a valid ML-DSA-87 key;
 #   - every other genesis rule of gen_plan_build / _v3_validate.
 #

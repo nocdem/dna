@@ -40,8 +40,8 @@
 #     carries no tokenomics number.
 #
 # WHAT IT DOES NOT PROVE: that the parser or the builder accept the
-# document (nodus's test_v2_gen_config does the parser; the derivation of a
-# version-7 document is WP-2), or that a Foundation address is right: the
+# document (nodus's test_v2_gen_config does the parser; test_genesis_born
+# and the harness do the version-7 derivation), or that a Foundation address is right: the
 # nodus-cli here is a MOCK that prints a fixed address for any keys — it
 # stands in only for the one line the checker reads (`... address <hex>`).
 # The fixture numbers are the TESTNET tables (and one alternative table);
