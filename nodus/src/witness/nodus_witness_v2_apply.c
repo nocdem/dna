@@ -9617,12 +9617,11 @@ int nodus_witness_v2_genesis_cmt_gen(nodus_witness_t *w,
 
         /* HF-7 P1c-1: the genesis generation decides the composition the
          * same way phase 13 does (doms_roots_on — doms[0] is SYSTEM,
-         * checked above). A generation-1 registry genesis
-         * (nodus_witness_domreg_init_genesis_gen with birth 1) gives 0 and
-         * the generation-1 bytes; a birth generation >= ROOTS (a version-7
-         * document) activates every head with the sentinel column and
-         * composes DomainHead v2 + GLOBAL v2 over the (empty) replay
-         * relation. */
+         * checked above).
+         * A birth-1 registry genesis gives 0 and the
+         * generation-1 bytes; a birth generation >= ROOTS (version 7)
+         * activates every head with the sentinel column and composes
+         * DomainHead v2 + GLOBAL v2 over the (empty) replay relation. */
         const int roots_v2 = doms_roots_on(doms, n_dom);
         uint8_t (*gluh)[64] = calloc(n_dom, sizeof(*gluh));
         if (!gluh) {
