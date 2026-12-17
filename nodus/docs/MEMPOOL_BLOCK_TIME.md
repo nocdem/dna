@@ -141,7 +141,7 @@ time with `env_batch_max`/`env_cap`/`claim_cap`/`mixed_item_cap`).
 ## Block time
 
 Cadence is two NODE settings, not chain rules (D-4 rev 3;
-`nodus_witness_cmt_node.c:1760-1761`):
+`nodus_witness_cmt_node.c:1901-1902`):
 
 | Setting | Value |
 |---|---|

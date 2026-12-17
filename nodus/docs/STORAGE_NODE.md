@@ -183,7 +183,7 @@ latest block, `network height` the highest block of the first three witnesses in
 less. `chain id check` must say `[OK]`. The same screen shows the services, the disk, the clock
 (NTP) and the storage role; a value it cannot read is printed as `unknown (<reason>)`.
 
-Or by hand: `nodus-cli -s 127.0.0.1 ruleset-info` (first line: `tip=<height> generation=4`) and
+Or by hand: `nodus-cli -s 127.0.0.1 ruleset-info` (first line: `tip=<height> generation=<n> (governs tip+1)`) and
 the latest block on [scan.nodusnetwork.io](https://scan.nodusnetwork.io). Register only when
 the two are close (a few blocks apart).
 

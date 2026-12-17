@@ -55,7 +55,7 @@ int qgp_dsa87_verify(const uint8_t *sig, size_t siglen,
 
 // Signing with a FIPS 204 context string (detached signature)
 // The library forms pre = 0 || ctxlen || ctx and passes it alongside m
-// (shared/crypto/sign/dsa/sign.c:279-295; verify :439-458). ctx is NOT
+// (shared/crypto/sign/dsa/sign.c:306-326; verify :487-495). ctx is NOT
 // part of the message and must never be prepended to it by the caller.
 // ctx: context string, may be NULL only when ctxlen == 0
 // ctxlen: context length, at most QGP_DSA87_CTX_MAX_BYTES

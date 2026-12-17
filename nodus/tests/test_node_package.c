@@ -623,7 +623,7 @@ static void test_texts(void) {
     v = verdict(&u, NODUS_NP_ACT_REMOVE, NODUS_NP_PKG_STORAGE, NULL, NULL);
     nodus_node_package_verdict_text(&v, NODUS_NP_ACT_REMOVE,
                                     NODUS_NP_PKG_STORAGE, t, sizeof(t));
-    CHECK(strcmp(t, "not available yet: a known DHT defect (BUGS.md D-23) "
+    CHECK(strcmp(t, "not available yet: a known DHT defect (D-23) "
                     "must be fixed first \xe2\x80\x94 nothing was changed\n")
           == 0, t);
     TEST("registered: names the owner and where to leave");
@@ -1100,9 +1100,8 @@ static void test_main(void) {
     set_units("disabled\n", "enabled\n", "enabled\n", "enabled\n");
     TEST("remove storage: refused, no lock, no systemctl call");
     CHECK(run_main("remove", "storage", &s, lock, cfg, out, sizeof(out)) == 1
-          && strstr(out, "not available yet: a known DHT defect (BUGS.md "
-                         "D-23)") && !exists("main.lock") &&
-          !exists("argv.log"), out);
+          && strstr(out, "not available yet: a known DHT defect (D-23)")
+          && !exists("main.lock") && !exists("argv.log"), out);
 
     clear_flags();
     set_units("disabled\n", "enabled\n", "enabled\n", "disabled\n");

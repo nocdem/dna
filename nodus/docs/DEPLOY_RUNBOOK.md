@@ -41,10 +41,10 @@ SHA-256 / RIPEMD-160 precompiles use vendored, pinned code — blst and trezor-c
 as its signed upstream tarball and built from it on the host, so every host that builds
 nodus with `NODUS_EVM_ENABLED` needs **`m4`** (GMP's configure stops with "No usable m4 in
 $PATH" without it — `gmp-6.3.0/configure:25644`) and **`xz`** (`tar -xJf`,
-`shared/evm/Makefile:241`), plus `sha256sum` (the tarball hash is checked before
-extraction, `:240`) and **`xxd`** (it embeds the KZG trusted setup into the build;
+`shared/evm/Makefile:321`), plus `sha256sum` (the tarball hash is checked before
+extraction, `:320`) and **`xxd`** (it embeds the KZG trusted setup into the build;
 `nodus/CMakeLists.txt` stops with "xxd is required to embed the KZG trusted setup"
-without it, as `shared/evm/Makefile:210` needs it too). Install them before the first
+without it, as `shared/evm/Makefile:282` needs it too). Install them before the first
 `git pull && make` of such a build: `apt install m4 xz-utils xxd`.
 
 Deploy is **ORCHESTRATOR/operator-only and always requires explicit permission.**
@@ -212,7 +212,7 @@ it never does: download or delete a program (all five stay installed), delete a
 package's data (it stays on disk, so adding the package back does not resync from
 scratch; the partial-wipe gate is not touched), or touch the identity (the key is only
 loaded read-only, for the registration read). Refused, nothing changed: `remove storage`
-in this version (BUGS.md D-23: a node whose storage is off keeps being chosen as a DHT
+in this version (defect D-23, a DHT defect recorded as out of scope: a node whose storage is off keeps being chosen as a DHT
 replica — it ships after that is fixed and proven on a multi-node test); the combined
 layout (`nodus.service` enabled); both layouts or a package without `nodus-core`
 enabled; `nodus.service` running beside enabled split units; a unit state that cannot
@@ -487,9 +487,9 @@ operation and does not replace the network chain.
 
 **First: find the real data directory. Do not assume it.**
 
-`data_path` defaults to `/var/lib/nodus` (`nodus/tools/nodus-server.c:162`) but is
-overridden by `data_path` in the node's config (`nodus-server.c:113-114`) or by `-d`
-(`:178`). (Until 0.19.x a log line in the since-deleted `nodus_witness_peer.c`
+`data_path` defaults to `/var/lib/nodus` (`nodus/tools/nodus_node_config.c:715`) but is
+overridden by `data_path` in the node's config (`nodus_node_config.c:370`) or by `-d`
+(`:753`, `:827`). (Until 0.19.x a log line in the since-deleted `nodus_witness_peer.c`
 pointed at `/var/lib/nodus/data/`; the source no longer names that path.) So:
 
 ```bash
@@ -583,7 +583,7 @@ produces a DIFFERENT chain that cannot join — a loud refusal, not a silent spl
    the old chain's `cs.wal` replays the OLD chain's round messages at start.
    The second line matters from the SECOND version-3 wipe on. The
    version-3 signer records the last height it signed in
-   `$DATA_DIR/priv_validator_state.json` (`nodus_witness.c:1625`) and
+   `$DATA_DIR/priv_validator_state.json` (`nodus_witness.c:2363`) and
    refuses to sign any lower height (`shared/dnac/cmt_privval.c:117-118`,
    the reference's height-regression rule). A leftover file from the
    previous chain therefore stops the node voting on the new one, and with
@@ -930,7 +930,7 @@ nodes.
 `bash nodus/tools/genesis/test_check_genesis_conf.sh` (no chain binary, fixtures only, nothing left behind) tests the
 checker and the template. The derivation and the born-at-8 engine are tested by `test_v2_gen`, `test_genesis_born`,
 `test_genesis_t5b` and `test_genesis_t5c` (`cd nodus/build && ctest -R 'test_v2_gen$|test_genesis_born|test_genesis_t5b|test_genesis_t5c'`;
-the three genesis tests are registered only in an EVM-enabled build, `nodus/CMakeLists.txt:3438-3470`), and the harness
+the three genesis tests are registered only in an EVM-enabled build, `nodus/CMakeLists.txt:3454-3485`), and the harness
 scenarios `test_up_v2_birth.sh` / `test_cmt_born_gen8.sh` with `STAGEF_BIRTH_GENERATION=8`
 (`nodus/tests/integration/stagef/README.md`).
 
@@ -1507,14 +1507,14 @@ state what the source does and what the plan requires before the vote.
 2. **Compare the D6 startup line on every node BEFORE the vote.** `journalctl -u nodus | grep 'HF-9 rule-set generation'` (three-process
    host: the `nodus-witness` unit) — the LAST such line, tag `WITNESS`, must be identical on every node:
    `HF-9 rule-set generation 6 vote D6 0x1f12a7f0b824ae45 (param 24 RULESET_GEN_TRIE, switch spec v1), built from git commit <sha>`
-   (`nodus_witness.c:2945-2952`), together with the `consensus build constants:` line printed after it (as for HF-4). A different D6
+   (`nodus_witness.c:2986-2992`), together with the `consensus build constants:` line printed after it (as for HF-4). A different D6
    means a different generation 6; a different commit, or `-dirty` / `-status-unknown` / `unknown`, means the nodes are not provably the
    same source — settle it before the vote. An EVM-enabled build re-derives D6 at start from the compiled pins, owner and constants and
    refuses to start on a mismatch; a harness build that overrides the owner needs that owner's D6 as well
    (`-DDNAC_CFG_RULESET_GEN_TRIE_D`, `stagef_hf6_owner.sh` prints all four flags). Any short-epoch or fault-injection constants line must
    never reach a validator.
 3. **The shadow window (plan D9, D12, §11) — before the vote.** With the node-local configuration key `"hf9_shadow"` in the node's JSON
-   configuration (`"on"`, `"full"` or `"off"`; `nodus_node_config.c:423-435`; the parser's default is ON, `:510`; anything else refuses the
+   configuration (`"on"`, `"full"` or `"off"`; `nodus_node_config.c:465-475`; the parser's default is ON, `:726`, `:803`; anything else refuses the
    start) the candidate binary seeds its own keyed tries from the rows after the node has caught up with the live chain, then after every
    committed block recomputes the eight leg roots and the four compositions into node-local tables (`v2_trie_shadow_*`), never inside a
    block transaction and never into a consensus table. Plan: about 1-2 days (the operator's example), on all nodes including the
@@ -1536,11 +1536,11 @@ state what the source does and what the plan requires before the vote.
    judged under rule-set generation EXACTLY 5 (HF-7 in force); (d) `H−1` is not an epoch boundary and (e) `H` is not an epoch boundary
    either — choose `<H>` with `H % 720 ∉ {0, 1}` (720 = `DNAC_EPOCH_LENGTH` in a production build). Grace is SAFETY (`nodus_chain_config_grace_for_param`,
    `DNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS`; 17 280 blocks in a production build, operator "4.24."): the check is `effective >= (the vote's block
-   height) + grace` (`nodus_witness_chain_config.c:1700-1708`, `nodus_witness_rt_native.c:7885-7891`). The row must appear identically on
+   height) + grace` (`nodus_witness_chain_config.c:1700-1708`, `nodus_witness_rt_native.c:8735-8742`). The row must appear identically on
    every node (`chain_config_history`: param_id 24). Then add the row to "Live hard forks" above in the same push, read back from every node.
 5. **At the edge** every node logs once, at the end of block `H−1`:
    `HF-9: rule-set generation 5 -> 6, the eight keyed tries built and the dirty capture on at the end of height <H-1> (param 24 RULESET_GEN_TRIE, D6 0x1f12a7f0b824ae45); height <H> is judged under generation 6`
-   (`nodus_witness_v2_apply.c:5641-5650`, tag `W_V2APPLY` as the HF-4 / HF-7 edge lines). The edge builds the eight tries from the rows and requires the
+   (`nodus_witness_v2_apply.c:6115-6122`, tag `W_V2APPLY` as the HF-4 / HF-7 edge lines). The edge builds the eight tries from the rows and requires the
    incremental root to equal a full rebuild for every leg; a mismatch, a malformed row, an interrupted scan or a missing trigger is a node FAULT at
    block `H−1` (the node stops and does not vote). At each epoch boundary from then on, every node writes a **TEMPORARY** log line (tag `CMT-APP`)
    `HF9-BOUNDARY-ROOTS h=<height> global=<128 hex> leg1=<128 hex> … leg8=<128 hex>` (decision `docs/plans/decisions/2026-11-06-hf9-boundary-leg-root-log.md`;
@@ -1952,7 +1952,7 @@ holds old blocks:
 ```
 
 A value that is not an integer ≥ 0 refuses the start at config load — the parser is
-`load_config_json` in `tools/nodus_node_config.c` (:382-392, called at :556), the ONE
+`load_config_json` in `tools/nodus_node_config.c` (:303-699; the `retain_blocks` check at :427-436, called at :808), the ONE
 file every binary links (`nodus/CMakeLists.txt`: nodus-server, nodus-witness,
 nodus-storage, nodus-core), so a malformed value refuses **nodus-core, nodus-storage,
 nodus-witness and nodus-server alike**. A valid value is used only by the process that
@@ -2529,7 +2529,7 @@ reading: the static site remains on EU-6 while browser/extension connect directl
 to the bot host's HTTPS address; item 77: Sepolia/test USDT; items 99/102: the
 question limit on the bot host's web server). What the service is and how it behaves:
 `nodus/docs/SWAP_BOT.md`. It is a plain service of its own; it changes no consensus rule and needs no rolling / stop-all
-procedure. **Install, key placement and bot-host HTTPS/site deployment are the ORCHESTRATOR's steps on the operator's word.** The binary exists only when the build found libcurl (`nodus/CMakeLists.txt:4027-4031,4073-4077`).
+procedure. **Install, key placement and bot-host HTTPS/site deployment are the ORCHESTRATOR's steps on the operator's word.** The binary exists only when the build found libcurl (`nodus/CMakeLists.txt:4418-4424,4445-4463`).
 
 **1. Binary, user, directories, files** (the build produces `nodus/build/nodus-amm`; how the file reaches the host is the
 ORCHESTRATOR's deploy step and is not chosen here):
@@ -2546,18 +2546,18 @@ keeps `/var/lib/nodus-amm` at 0700 and it is the only writable path.
 **2. Key placement (the operator's own step; the bot creates no key and no command prints an address).**
 - Ethereum key: a file with exactly 64 hex digits (an optional newline) at `/var/lib/nodus-amm/keys/eth.key`, owner `nodus-amm`,
   mode **0600**. The bot refuses to start when the file is missing, not a regular file, or has any group or other permission bit
-  (`nodus/tools/amm/amm_main.c:253-257`).
+  (`nodus/tools/amm/amm_main.c:287-292`).
 ```
 chown nodus-amm:nodus-amm /var/lib/nodus-amm/keys/eth.key && chmod 0600 /var/lib/nodus-amm/keys/eth.key
 ```
 - Nodus identity: the six files `nodus.pk`, `nodus.sk`, `nodus.kyber_pk`, `nodus.kyber_sk`, `nodus.mlkem_pk`, `nodus.mlkem_sk` in
   `/var/lib/nodus-amm/keys/nodus/`, owner `nodus-amm`, mode 0600. They are loaded read-only: a missing, short or mismatched file
-  refuses the start and nothing is regenerated (`src/crypto/nodus_identity.c:582-636`). The loader itself does not test the mode;
+  refuses the start and nothing is regenerated (`src/crypto/nodus_identity.c:594-640`). The loader itself does not test the mode;
   0600 is this procedure's choice. Never the witness's identity.
 - The operator needs the two Foundation addresses (the Ethereum address of `eth.key`, 40 hex; the Nodus address of the identity,
   128 hex) for the config. **Unknown from source: which command creates these keys or prints these addresses** — `nodus-amm` has
   neither (`amm_main.c` accepts only `--config`), and the plan defers key file handling (plan section 20). The bot refuses to start
-  unless each configured address matches its key (`amm_main.c:380`, `:406`).
+  unless each configured address matches its key (`amm_main.c:454`, `:480`).
 - No key material goes into this runbook, the config example, Git or a message.
 
 **3. Config.** Edit `/etc/nodus-amm.conf`; every `REPLACE_…` line must be written or the service refuses to start. Test-phase values:
@@ -2667,7 +2667,7 @@ nodus/build/nodus-cli cluster-status <host1:4001> <host2:4001> ...
 ```
 
 `cluster-status` prints, per node, `STATUS / HEIGHT / PEERS / UPTIME / DF% /
-WALL_CLOCK / STATE_ROOT` (`nodus/tools/nodus-cli.c:500-560`).
+WALL_CLOCK / STATE_ROOT` (`nodus/tools/nodus-cli.c:968-1031`).
 
 **R3 W4 package H — on a version-3 chain `STATE_ROOT` is the committed
 GLOBAL ROOT of the tip** (`nodus_server.c` `handle_t2_status`: on a

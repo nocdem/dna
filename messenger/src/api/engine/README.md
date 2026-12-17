@@ -22,7 +22,7 @@ is the `add_library(dna ...)` source list in `messenger/CMakeLists.txt`.
 | `dna_engine_groups.c` | Group CRUD, GEK encryption, invitations |
 | `dna_engine_helpers.c` | Shared utility functions |
 | `dna_engine_identity.c` | Identity create/load, profiles |
-| `dna_engine_lifecycle.c` | Engine pause/resume (mobile background) |
+| `dna_engine_lifecycle.c` | Engine pause/resume (no-op stubs since v0.9.7) and presence pause/resume |
 | `dna_engine_listeners.c` | DHT key subscriptions (outbox, presence, ACK) |
 | `dna_engine_logging.c` | Log level/tags config, debug log API |
 | `dna_engine_media.c` | Media upload/download, outbox queue |

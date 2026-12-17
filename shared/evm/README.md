@@ -85,10 +85,12 @@ provide `qgp_randombytes` (the ML-DSA signer in `libevm_deps.a`, `dsa/sign.c`,
 references it; the node links `shared/crypto/utils/qgp_random.c`). Build host
 needs: a C11 compiler and a C++ compiler (mcl), `xxd` (the KZG trusted setup
 is embedded), `sha256sum`, `xz` and `m4` (the GMP tarball is checked,
-extracted and configured), python3 (the u256 / addr32 oracles), OpenSSL ≥
-3.0.7 development headers (checked by `#error`, `evm_precompile.c:202-203`),
+extracted and configured), python3 (the u256 / addr32 oracles), OpenSSL development headers
+and `libcrypto` (the shared SHA3-512 `crypto/hash/qgp_sha3.c`; precompiles
+0x02 and 0x03 no longer use OpenSSL and no minimum version is checked; a
+little-endian target is required, `#error` at `evm_precompile.c:213`),
 json-c (the state-test runner only). Inside nodus the same sources are built by
-`nodus/CMakeLists.txt` with the Makefile's flags (`:783-969`).
+`nodus/CMakeLists.txt` with the Makefile's flags (`:1059-1260`, `NODUS_EVM_ENABLED`).
 
 ## Conformance
 
@@ -186,7 +188,8 @@ what was verified.
 | Precompile | Library | Pin | Record |
 |---|---|---|---|
 | 0x01 ecrecover | libsecp256k1 (recovery module) | `v0.8.0`, commit `6e2c8bc4ecdc6e71dbe7a368f360d8d453ce435d`; tag signature verified 2026-10-05 | `third_party/secp256k1/PINNED.md` |
-| 0x02 sha256, 0x03 ripemd160 | OpenSSL (system library) | minimum **3.0.7** — not pinned | `evm_precompile.c:202-203`, `:224` |
+| 0x02 sha256 | blst (`blst_sha256`, the blst pinned below) | `v0.3.17`, commit `54e6e55674722fc2797ebb4bbb71b26d881eb4b8` | `third_party/blst/PINNED.md`, `evm_precompile.c:219-224` |
+| 0x03 ripemd160 | trezor-crypto `ripemd160.c` + `memzero.c` | commit `78184de0a4b840f4be1cf4c565eba4c6692af5ef` (a commit pin, no release tag) | `third_party/ripemd160/PINNED.md` |
 | 0x05 modexp | GMP | `6.3.0` signed release tarball, sha256 `a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898` | `third_party/gmp/PINNED.md` |
 | 0x06-0x08 bn254 | mcl (C++, behind its C API) | `v4.20`, commit `828c95660fdc9bffd351f069b2c4c20beebe2060`; one local patch (no `MCL_CPU` environment override) | `third_party/mcl/PINNED.md` |
 | 0x0a point evaluation | c-kzg-4844 | `v2.1.8`, commit `e125905e5e01186e6ccb7a0ced4845bf7eddbcfe` (built against blst v0.3.17, not its own submodule pin) | `third_party/c-kzg-4844/PINNED.md` |
@@ -201,13 +204,12 @@ what was verified.
 ADX (`third_party/mcl/PINNED.md`, local patch 2).
 
 **Start-up self-test** — `evm_precompile_selftest_report(&failed)`
-(`evm_precompile.h:35-49`, `evm_precompile.c:1672-1720`): OpenSSL ≥ 3.0.7
-loaded, SHA-256 and RIPEMD-160 from its default provider, mcl's bn254
+(`evm_precompile.h:42-55`, `evm_precompile.c:2826-2878`): mcl's bn254
 initialisation, the KZG trusted setup, then known-answer vectors for 0x01,
 0x02, 0x03, 0x05, 0x06, 0x08, 0x09, 0x0a, 0x0b, 0x0f and 0x11 (`PC_KATS`,
-`evm_precompile.c:1491-1626` — 11 of the 17; at least one per library family).
+`evm_precompile.c:1530-1665` — 11 of the 17; at least one per library family).
 On failure it names the missing capability. The node runs it on every start and
-refuses to start on a failure (`nodus/src/witness/nodus_witness.c:2616-2639`).
+refuses to start on a failure (`nodus/src/witness/nodus_witness.c:2897-2905`).
 It also checks the ML-DSA-87 precompile (below): its address is recomputed as
 SHA3-512 of its tag and compared with the committed constant, and its rows
 (`PC_KATS32`, keyed by a 32-byte address) run with the switch on, whether or
@@ -278,6 +280,6 @@ in this directory.
 
 - The gas limits the chain uses (per-transaction cap, block gas limit, read
   caps) are node constants in `nodus/src/witness/nodus_witness_runtime.h` and
-  chain-config parameter 15 — placeholders until the measurement gate (`bench/`).
-- OpenSSL is a minimum version, not a pinned implementation (open operator
-  question).
+  chain-config parameter 15. The HF-5 activation decision (2026-10-06) accepted the
+  compiled constants unmeasured as they are (a change needs a new hard fork);
+  parameter 15 defaults to 30 000 000 and can be changed by vote.

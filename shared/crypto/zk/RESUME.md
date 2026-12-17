@@ -3798,7 +3798,7 @@ cd /opt/dna/shared/crypto/zk
 make clean && make test
 ```
 
-Expected (2026-07-14): 57 test binaries GREEN, 0 warnings, all grounded against external references (Plonky3 pin `82cfad73`, NIST KAT, OpenSSL, FIPS-202).
+Expected: every binary in the `TESTS` list of `Makefile` GREEN (89 entries on 2026-12-17; the 2026-07-14 figure was 57), 0 warnings, all grounded against external references (Plonky3 pin `82cfad73`, NIST KAT, OpenSSL, FIPS-202).
 
 ---
 
@@ -3892,7 +3892,7 @@ Owed without compensation per user instruction 2026-05-23. Sequence (each requir
 
 ## Critical conventions (these remain locked)
 
-1. **SHA3-512 (FIPS-202) for ALL hashing** — chain-level, proof-internal, AND in-AIR.
+1. **Hashing is split (HASH DECISION 2026-07-14, above):** chain-level tx-hash = SHA3-512 (FIPS-202); proof-internal hashing (transcript, Merkle MMCS, FRI) and in-AIR commitments = Poseidon2 over Goldilocks.
 2. **Goldilocks² over `x² − 7`** — Plonky3 pinned commit `82cfad73`.
 3. **Plonky3 commit pin `82cfad73`** — bump requires design-doc revision + full vector re-validation.
 4. **No Rust at runtime** — Plonky3 oracle is build-time only. Production binaries are pure C.

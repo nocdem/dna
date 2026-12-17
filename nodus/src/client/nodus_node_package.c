@@ -323,7 +323,7 @@ static size_t np_text_build(const nodus_np_verdict_t *v,
         break;
     case NODUS_NP_R_STORAGE_UNAVAILABLE:
         np_cat(out, cap, &n, "not available yet: a known DHT defect "
-               "(BUGS.md D-23) must be fixed first \xe2\x80\x94 nothing was "
+               "(D-23) must be fixed first \xe2\x80\x94 nothing was "
                "changed\n");
         break;
     case NODUS_NP_R_NOT_READ:

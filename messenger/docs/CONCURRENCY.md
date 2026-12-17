@@ -7,7 +7,7 @@ cross-thread synchronization is annotated with a
 
 Introduced by Phase 2 (concurrency-safety) which closed SEC-04, SEC-05,
 THR-01, THR-02, and THR-03 as one coordinated batch.
-See `.planning/phases/02-concurrency-safety/` for the plans and summaries.
+The phase plans and summaries (`.planning/phases/02-concurrency-safety/`) are not in the repository.
 
 ## Acquisition Rule
 
@@ -64,7 +64,7 @@ The eleven engine mutexes (field name — protects — internal header line):
 - **`background_threads_mutex`** (line 943) — `setup_listeners_running`
   and `stabilization_retry_running` state flags (paired with
   `background_thread_exit_cond`).
-- **`state_mutex`** (line 882) — protects engine lifecycle state
+- **`state_mutex`** (line 956) — protects engine lifecycle state
   transitions (v0.6.107+).
 
 ### Destroy-Path Invariant (SEC-05, Plan 02-02)
@@ -296,8 +296,8 @@ See `messenger/tests/tsan.supp` for the header comment.
 ## Phase History
 
 - **Phase 2 (this document introduced):** SEC-04, SEC-05, THR-01, THR-02,
-  THR-03 closed as one coordinated batch. See
-  `.planning/phases/02-concurrency-safety/` for the plans and summaries.
+  THR-03 closed as one coordinated batch. The phase plans and
+  summaries (`.planning/phases/02-concurrency-safety/`) are not in the repository.
   - Plan 02-01 (SEC-04): L2 `gek_lock` added
   - Plan 02-02 (SEC-05): L1 destroy-path invariant + atomic promotion
   - Plan 02-03 (THR-02): L3 `g_nodus_init_mutex` added

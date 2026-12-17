@@ -16,15 +16,9 @@ Domain-layer DHT wrappers used by the messenger for offline messaging, groups, p
 
 **Directory:** `dht/core/`
 
-### 9.1 DHT Listen Helpers (`dht_listen.h`)
+### 9.1 DHT Listen Helpers — REMOVED
 
-Thin wrappers that register subscriptions with Nodus under a messenger-specific listener table.
-
-| Function | Description |
-|----------|-------------|
-| `size_t dht_listen(dht_context_t*, const uint8_t*, size_t, dht_listen_callback_t, void*)` | Start listening (wrapper for `dht_listen_ex` with NULL cleanup) |
-| `void dht_cancel_listen(dht_context_t*, size_t)` | Cancel a single listen subscription |
-| `size_t dht_listen_ex(dht_context_t*, const uint8_t*, size_t, dht_listen_callback_t, void*, dht_listen_cleanup_t)` | Listen with cleanup callback |
+`dht_listen.h` no longer exists: `dht_listen`, `dht_listen_ex` and `dht_cancel_listen` have no definition in the tree (only source comments still name them). Use `nodus_ops_listen()` / `nodus_ops_listen_v2()` (Section 12).
 
 ### 9.2 DHT Keyserver (`dht_keyserver.h`)
 
@@ -430,7 +424,7 @@ Details: `nodus/docs/ARCHITECTURE.md` Client SDK → "Timeouts and the clock",
 A caller's `nodus_tcp_send` and the read thread's write drain inside `nodus_tcp_poll`
 used to touch one connection's write buffer with no common lock; one frame could leave
 the socket twice, and a realloc under the other thread's write crashed the process
-(`nodus/BUGS.md`, regression `nodus/tests/test_client_concurrent_send.c`).
+(regression `nodus/tests/test_client_concurrent_send.c`).
 
 | Function / field | Description |
 |----------|-------------|

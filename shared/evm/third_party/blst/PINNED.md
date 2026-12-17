@@ -1,4 +1,4 @@
-# blst — vendored source (Nodus EVM precompiles 0x0a-0x11)
+# blst — vendored source (Nodus EVM precompiles 0x0a-0x11, and the SHA-256 of precompile 0x02 via `blst_sha256`)
 
 | Field | Value |
 |---|---|

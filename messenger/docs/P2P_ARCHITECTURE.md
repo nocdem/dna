@@ -42,7 +42,7 @@ The Nodus client SDK runs an internal read thread that continuously reads the TC
 
 **How it works:**
 - The read thread starts automatically after `nodus_client_connect()` completes authentication
-- It uses blocking `epoll_wait` on the TCP socket -- zero CPU usage while idle (kernel wait queue)
+- It waits in `nodus_tcp_poll(tcp, 100)` (`read_thread_fn` in `nodus/src/client/nodus_client.c`): an `epoll_wait` bounded at 100 ms, so an idle thread sleeps in the kernel and wakes about ten times a second
 - When a push notification arrives (value_changed, ch_ntf, offline messages), the read thread processes it immediately and invokes the registered callback
 - `nodus_client_poll()` is now a no-op when the read thread is running (returns 0 immediately)
 - The read thread stops on `nodus_client_close()` or `nodus_client_force_disconnect()`
@@ -58,7 +58,7 @@ The Nodus client SDK runs an internal read thread that continuously reads the TC
 - `ch_ntf` -- Channel post notifications
 - Offline message delivery
 
-**Battery impact:** Zero. The read thread uses blocking `epoll_wait`, which puts the thread on the kernel's wait queue. No CPU spin, no periodic wakeups.
+**Battery impact:** Small. The read thread sleeps in the kernel between wakeups (no CPU spin), but its 100 ms bounded wait wakes it about ten times a second even when idle.
 
 ### Presence System (Nodus-native, v0.9.0+)
 

@@ -613,7 +613,7 @@ static void test_strict_cross_domain_rejects(void) {
 
     /* ⚠ NOT ASSERTED: that sig07 and sig08 differ byte-for-byte. That
      * would be VACUOUS. DILITHIUM_RANDOMIZED_SIGNING is defined
-     * (shared/crypto/sign/dsa/config.h:6), so sign.c:288-289 draws a
+     * (shared/crypto/sign/dsa/config.h:6), so sign.c:315-316 draws a
      * fresh `rnd` per call and ANY two signatures differ — including the
      * two RAW ones the pre-Faz-2A code produced. The check would pass
      * against the very defect it appeared to test.

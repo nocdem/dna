@@ -1365,7 +1365,7 @@ static int invariants_ok(nodus_witness_t *w) {
  * commits is applied to it too with the SAME envelope bytes, and the two
  * results must match field for field. ML-DSA-87 signing here is HEDGED
  * (shared/crypto/sign/dsa/config.h:6 DILITHIUM_RANDOMIZED_SIGNING →
- * sign.c:288 draws fresh randomness), so envelopes built separately for
+ * sign.c:316 draws fresh randomness), so envelopes built separately for
  * two chains carry different signatures and wire ids — different inputs,
  * not a determinism check. */
 static fixture_t *g_mirror = NULL;

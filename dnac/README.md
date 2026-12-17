@@ -21,7 +21,7 @@ The chain is implemented in three layers of the monorepo:
 | Layer | Location | Contents |
 |---|---|---|
 | **Client** (this directory) | `dnac/` | Wallet, UTXO management, TX builders, witness RPC client, client-side chain verification |
-| **Canonical codecs** | `shared/dnac/` | Wire formats compiled byte-identical into both the client (`libdna`) and the validator (`libnodus`); also the CometBFT v0.38.26 port (`cmt_*`, validator side only) |
+| **Canonical codecs** | `shared/dnac/` | Wire formats compiled byte-identical into both the client (`libdna`) and the validator (`libnodus`); also the CometBFT port (`cmt_*`, validator side only; v0.38.27, with the v0.38.26 block-time median kept for blocks below the HF-11 height) |
 | **Consensus** | `nodus/src/witness/` | The validator embedded in `nodus-server`: Ledger V2 engine + CometBFT host (see `nodus/README.md`) |
 
 ## Features (client-side)
@@ -297,7 +297,7 @@ TCP 4001; AES-256-GCM after an ML-KEM-1024 or Kyber1024 round-3 key
 exchange) as `dnac_*` verbs — spend, utxo, history, ledger/ledger-range,
 block/block-range, tx, committee, delegations, validator-list, roster,
 supply, token queries, fee info. Consensus itself — the ported CometBFT
-v0.38.26 rounds (propose → prevote → precommit → commit, more than 2/3 of
+v0.38.27 rounds (propose → prevote → precommit → commit, more than 2/3 of
 the voting power of the epoch's validator-set snapshot) — runs between
 validators on TCP 4004.
 
@@ -452,7 +452,8 @@ responder.
 
 The Nodus Chain testnet runs the **Ledger V2** architecture: a
 domain-partitioned state model, multi-leg envelope transactions and the
-literal C port of CometBFT v0.38.26 as consensus. The consensus side lives
+literal C port of CometBFT v0.38.27 as consensus (blocks below the HF-11
+height keep the v0.38.26 block-time median). The consensus side lives
 entirely in `nodus-server` (see [`../nodus/README.md`](../nodus/README.md)).
 There is no V1 chain any more and no migration from it: the testnet started
 from a fresh genesis on 30 September 2026. On the client side:

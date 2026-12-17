@@ -7,8 +7,7 @@ throughput is measured with `nodus/tests/integration/stagef/bench_tps_v2.sh`.
 ## Current inventory
 
 This checkout contains `micro_v0.17.7.json` only. It does not contain a
-cluster baseline, and the audited Nodus header reports v0.26.35
-(2026-11-13 source snapshot). Do not treat
+cluster baseline, and the Nodus header reports v0.26.38. Do not treat
 the available file as a current-version performance claim; capture a new
 host-specific baseline before running a release regression gate.
 

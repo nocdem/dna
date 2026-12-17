@@ -20,7 +20,7 @@ the host, direct browser connection, pinned node and limits). This file describe
 One Linux service, `nodus-amm`, that runs on the operator's node machine
 (62.171.136.77, givens item 75), next to the witness and the faucet but as its
 own user with its own keys. It listens on **127.0.0.1 only**
-(`nodus/tools/amm/amm_http.c:892-932`, log line `amm_main.c:494`). The service itself is plain loopback HTTP. The later 2026-11-11 decision
+(`nodus/tools/amm/amm_http.c:913-953`, log line `amm_main.c:563`). The service itself is plain loopback HTTP. The later 2026-11-11 decision
 (givens 100–102, superseding the forwarding/tunnel reading of 75/99(3)) keeps the
 static site on EU-6 and has the browser and extension reach the bot directly at
 `https://62.171.136.77`. The bot host's HTTPS server proxies `/amm/` to its own
@@ -29,9 +29,9 @@ loopback service; EU-6 does not forward to the bot. Source templates:
 `website/swap-site/bot.js`. These are source/decision facts, not a fresh live
 server or certificate check.
 
-`nodus-amm --config <file>` (`amm_main.c:313-319`). It is the CMake target
-`amm_main` with output name `nodus-amm` (`nodus/CMakeLists.txt:4061-4072`), built
-only when libcurl is found (`nodus/CMakeLists.txt:4027-4031,4073-4077`). The program talks
+`nodus-amm --config <file>` (`amm_main.c:347`). It is the CMake target
+`amm_main` with output name `nodus-amm` (`nodus/CMakeLists.txt:4450-4452`), built
+only when libcurl is found (`nodus/CMakeLists.txt:4416-4420`). The program talks
 to: the configured Nodus node (pinned identity), the configured Ethereum
 JSON-RPC providers and the ETH price sources over HTTPS (libcurl). Givens 103/104
 record the 2026-11-11 test-phase choice of EU-6 as the pinned Nodus node; do not infer
@@ -52,29 +52,29 @@ connection is checked again.
 Two keys, both the operator's to place; **the bot creates no key**:
 
 - the Ethereum key: a file of exactly 64 hex digits, mode with no group or other
-  bit (`amm_main.c:253-277`: the bot refuses to start otherwise);
+  bit (`amm_main.c:285-310`: the bot refuses to start otherwise);
 - the Nodus identity directory, loaded read-only with
-  `nodus_identity_load_readonly` (`amm_main.c:331`; it never writes, a missing or
+  `nodus_identity_load_readonly` (`amm_main.c:406`; it never writes, a missing or
   short file is an error, `src/crypto/nodus_identity.c:582-636`).
 
 The bot refuses to start unless `foundation_eth` is the address of the Ethereum
-key (`amm_main.c:380`) and `foundation_nodus` is the address of the Nodus
-identity (`amm_main.c:406`).
+key (`amm_main.c:454`) and `foundation_nodus` is the address of the Nodus
+identity (`amm_main.c:480`).
 
 ## 2. What it does
 
 All routes are JSON on 127.0.0.1 (`amm_http.h` header comment, `amm_http_route`
-at `amm_http.c:696`). Any other path is 404, a wrong method is 405.
+at `amm_http.c:793`). Any other path is 404, a wrong method is 405.
 
 | Route | What it does |
 |---|---|
-| `POST /amm/quote` | The site's price question, unsigned, exactly one of two shapes. `usdt_to_nodus`: two keys, `{"direction":"usdt_to_nodus","amount":"<raw>"}`. `nodus_to_usdt`: three keys, `{"direction":"nodus_to_usdt","amount":"<raw>","destination":"0x<40 lowercase hex>"}`, where `destination` is the Ethereum address the user would receive the USDT at; the estimated fee in the answer is the fee the payer plans for `transfer(destination, number)` (below). A `nodus_to_usdt` question with only two keys is what a page script cached from before the bot's update sends: it gets HTTP 400 `{"approved":false,"reason":"page_out_of_date"}` and no estimate is computed for another address. A `destination` that is not `0x` and 40 lowercase hex digits, or a `destination` on `usdt_to_nodus`, is 400 `bad_request` (`amm_http.c:316-358`, `amm_http.h` header comment). Answer: an approval (indicative output before the network fee, estimated fee, a random 32-bit request number, time it holds, where to pay) or `{"approved":false,"reason":"<word>"}`. A question holds no room (givens item 94). The approval row stores the estimate only, not the destination: the swap's destination is the one the signed request carries. |
+| `POST /amm/quote` | The site's price question, unsigned, exactly one of two shapes. `usdt_to_nodus`: two keys, `{"direction":"usdt_to_nodus","amount":"<raw>"}`. `nodus_to_usdt`: three keys, `{"direction":"nodus_to_usdt","amount":"<raw>","destination":"0x<40 lowercase hex>"}`, where `destination` is the Ethereum address the user would receive the USDT at; the estimated fee in the answer is the fee the payer plans for `transfer(destination, number)` (below). A `nodus_to_usdt` question with only two keys is what a page script cached from before the bot's update sends: it gets HTTP 400 `{"approved":false,"reason":"page_out_of_date"}` and no estimate is computed for another address. A `destination` that is not `0x` and 40 lowercase hex digits, or a `destination` on `usdt_to_nodus`, is 400 `bad_request` (`amm_http.c:317-379`, `amm_http.h` header comment). Answer: an approval (indicative output before the network fee, estimated fee, a random 32-bit request number, time it holds, where to pay) or `{"approved":false,"reason":"<word>"}`. A question holds no room (givens item 94). The approval row stores the estimate only, not the destination: the swap's destination is the one the signed request carries. |
 | `POST /amm/swap` | The paying extension's signed request. The answer is a delivery result only (`received` true or false with a reason). |
 | `GET /amm/swap/<request number>` | The state of one swap. |
 | `POST /amm/liquidity/quote` | The add question: one side's amount; answer is the exact pair at the pool's ratio and where to pay each side; below `liquidity_min_nodus` it answers `below_minimum`. |
 | `POST /amm/liquidity/add` | The provider's two signed halves (Ethereum key and Nodus key). |
 | `POST /amm/liquidity/withdraw` | The provider's signed withdrawal (Nodus key only). Acts after `liquidity_wait_eth_blocks` Ethereum blocks; this call pays nothing. |
-| `GET /amm/status` | Reserves, settings in force (limits, validity, commission, chain id, signing name and origin, `usdtContract`, `liquidityMinNodus`), the three pause flags, `stopped`, in-flight and room left, the Foundation's addresses and the Nodus chain id (`amm_http.c:642-694`). |
+| `GET /amm/status` | Reserves, settings in force (limits, validity, commission, chain id, signing name and origin, `usdtContract`, `liquidityMinNodus`), the three pause flags, `stopped`, in-flight and room left, the Foundation's addresses and the Nodus chain id (`amm_http.c:687-739`). |
 
 **The two swap directions** (`amm_engine.h` header, "THE FLOW"):
 
@@ -249,7 +249,7 @@ config file and applied by restart (plan section 16; `amm_cfg.h`):
 `swaps_paused` (no new swap approvals), `liquidity_paused` (no new liquidity
 requests), `payouts_paused` (nothing signed or broadcast; every payout stays
 queued). `/amm/status` shows them and a `stopped` flag that is true while a swap
-is in state `unknown` (`amm_engine.c:1638`). A required fact that cannot be read
+is in state `unknown` (`amm_engine.c:2046`). A required fact that cannot be read
 (provider quorum missing, a Nodus block not held, a price known from too few
 sources) leaves the swap in its state; it is never read as zero or "not found"
 (plan section 17).
@@ -274,8 +274,8 @@ transition is one transaction. After a restart: watchers resume from stored
 cursors, stored-but-unconfirmed payouts are looked up on chain and never rebuilt,
 open approvals are not re-checked against changed limits (plan section 17 and 15).
 A second instance is refused by an exclusive lock on `lock_path`, taken before
-any key is read (`amm_main.c:323-329`). On SIGTERM or SIGINT the HTTP loop stops,
-the worker is joined and the secret key is wiped from memory (`amm_main.c:472-493`).
+any key is read (`amm_main.c:398-404`). On SIGTERM or SIGINT the HTTP loop stops,
+the worker is joined and the secret key is wiped from memory (`amm_main.c:565-597`).
 
 **Refusals to start** (each logs its reason): a config file that is refused
 (unknown key, duplicate, malformed value, out of bounds, missing required key,
@@ -322,7 +322,7 @@ local resolver only. If one is IPv6-only, `AF_INET6` has to be added to the unit
 
 `key = value` lines, strict. Comments only at the start of a line. Full commented
 example: `nodus/deploy/nodus-amm.conf.example`. Parser: `nodus/tools/amm/amm_cfg.c`
-(table `:29-68`, defaults `:111-142`, non-number keys `:289-352`). Every number
+(table `:31-75`, defaults `:117-147`, non-number keys `:296-371`). Every number
 is at most UINT64_MAX/4. Units: USDT raw = 10^-6, NODUS raw = 10^-8.
 
 | Key | Required | Default | Bounds | Source |
@@ -374,7 +374,7 @@ Cross-key rules refused at load: `eth_quorum` above the number of providers,
 `swap_max_usdt` above `inflight_max_usdt`, `swap_min_usdt` above `swap_max_usdt`,
 `eth_price_min_sources` above the number listed, bound 1 not below bound 2, counts
 decreasing, `eth_reorg_window_blocks` below `eth_conf_count_3`
-(`amm_cfg.c:388-426`). Values that the plan leaves "DEFERRED" have no default and
+(`amm_cfg.c:400-437`). Values that the plan leaves "DEFERRED" have no default and
 no value is named here; the Foundation writes them.
 
 ## 6. What it does NOT do (plan section 20, deferred; not built)
@@ -405,4 +405,4 @@ no value is named here; the Foundation writes them.
 
 `nodus/tests/test_amm_*.c`; run with `ctest -R amm`. `amm_main.c` itself needs a
 live node and keys, so no test runs it; it is only compiled (comment at
-`nodus/CMakeLists.txt:4034-4039`).
+`nodus/CMakeLists.txt:4445-4449`).

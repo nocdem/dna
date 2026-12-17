@@ -71,14 +71,14 @@ The main public API for DNA Connect. All UI/FFI bindings use these functions.
 
 | Function | Description |
 |----------|-------------|
-| `dna_request_id_t dna_engine_send_message(...)` | Send message to contact (P2P + DHT fallback) |
+| `dna_request_id_t dna_engine_send_message(...)` | Send message to contact (queued to the DHT outbox; messenger_send_message has no P2P path) |
 | `int dna_engine_queue_message(...)` | Queue message for async sending |
 | `int dna_engine_get_message_queue_capacity(...)` | Get message queue capacity |
 | `int dna_engine_get_message_queue_size(...)` | Get current message queue size |
 | `int dna_engine_set_message_queue_capacity(...)` | Set message queue capacity |
 | `dna_request_id_t dna_engine_get_conversation(...)` | Get conversation with contact |
 | `dna_request_id_t dna_engine_get_conversation_page(...)` | Get conversation page (paginated, newest first) |
-| `dna_request_id_t dna_engine_check_offline_messages(...)` | Force check for offline messages (publishes watermarks) |
+| `dna_request_id_t dna_engine_check_offline_messages(...)` | Force check for offline messages (publishes ACKs) |
 | `dna_request_id_t dna_engine_check_offline_messages_cached(...)` | Check offline messages without publishing watermarks (v0.6.15+, for background service) |
 | `dna_request_id_t dna_engine_check_offline_messages_from(...)` | Check offline messages from specific contact |
 | `int dna_engine_delete_message_sync(...)` | Delete message from local database |
@@ -150,7 +150,7 @@ The main public API for DNA Connect. All UI/FFI bindings use these functions.
 |----------|-------------|
 | `size_t dna_engine_listen_outbox(dna_engine_t*, const char*)` | Start listening for updates to contact's outbox |
 | `void dna_engine_cancel_outbox_listener(dna_engine_t*, const char*)` | Cancel outbox listener |
-| `int dna_engine_listen_all_contacts(dna_engine_t*)` | Start all listeners (outbox + watermark), waits for DHT ready. Presence listeners removed (v0.9.0+, Nodus-native). |
+| `int dna_engine_listen_all_contacts(dna_engine_t*)` | Start all listeners (outbox + ACK), waits for DHT ready. Presence listeners removed (v0.9.0+, Nodus-native). |
 | `void dna_engine_cancel_all_outbox_listeners(dna_engine_t*)` | Cancel all outbox listeners |
 | `int dna_engine_refresh_listeners(dna_engine_t*)` | Refresh all DHT listeners |
 

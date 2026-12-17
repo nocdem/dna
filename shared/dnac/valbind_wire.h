@@ -37,7 +37,7 @@
  * Signature: ML-DSA-87 over the 2765 message bytes with FIPS 204
  * ctx = ASCII "nodus.valbind.v1" (16 bytes, no NUL). The library forms
  * pre = 0 ‖ 16 ‖ ctx and passes it alongside msg (shared/crypto/sign/dsa/
- * sign.c:262-295, verify :439-458). The ctx is NOT part of the message;
+ * sign.c:306-326, verify :487-495). The ctx is NOT part of the message;
  * there is no fallback to an empty-ctx signature.
  *
  * Expiry rule: accepted at height h iff expiry ≥ h AND expiry − h ≤ 720

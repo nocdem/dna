@@ -276,7 +276,7 @@ User sends → PENDING(0) → DHT PUT
 - Sender marks ALL sent messages as RECEIVED when ACK updates
 
 **ACK System:**
-- Key format: `SHA3-512(recipient + ":ack:" + sender)`
+- Key format: base `recipient + ":ack:" + sender + ":" + SALT_HEX` (salt required since CORE-04; the DHT key is derived from it)
 - Value: 8-byte Unix timestamp
 - TTL: 30 days
 
@@ -385,7 +385,7 @@ Note: v9 added GEK group tables (groups, group_members, group_geks, pending_invi
 ### 3.2 Header Structure (C Definition)
 
 ```c
-// Source: messenger/messages.c:47-55
+// Source: codec/seal_multi_codec.c:41-50
 typedef struct {
     char magic[8];              // "PQSIGENC"
     uint8_t version;            // 0x08 (Category 5 + encrypted timestamp)
@@ -400,7 +400,7 @@ typedef struct {
 ### 3.3 Recipient Entry Structure (C Definition)
 
 ```c
-// Source: messenger/messages.c:57-60
+// Source: codec/seal_multi_codec.c:52-55
 typedef struct {
     uint8_t kyber_ciphertext[1568];   // Kyber1024 ciphertext
     uint8_t wrapped_dek[40];          // AES-wrapped DEK (32-byte + 8-byte IV)
@@ -477,7 +477,7 @@ Messages containing media use `media_ref` type in the plaintext payload (JSON):
 
 ### 4.1 Function: `messenger_encrypt_multi_recipient()`
 
-**Source:** `messenger/messages.c:74-307`
+**Source:** `codec/seal_multi_codec.c:74-310`
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -571,7 +571,7 @@ Messages containing media use `media_ref` type in the plaintext payload (JSON):
 
 ### 5.1 Function: `messenger_read_message()` / `dna_decrypt_message_raw()`
 
-**Source:** `messenger/messages.c:592-747`
+**Source:** `messenger/dna_api.c:431-463` (`dna_decrypt_message_raw`), caller `messenger/messages.c:684` (`messenger_read_message`)
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -711,7 +711,6 @@ execution restrictions make P2P connections unreliable.
 |------|----------|---------|
 | 4000 | UDP | Nodus Kademlia (peer discovery) |
 | 4001 | TCP | Nodus Client (DHT operations) |
-| 4001 | TCP | P2P Messaging |
 
 **Source:** `transport/transport.h:20-25`
 
@@ -769,7 +768,7 @@ execution restrictions make P2P connections unreliable.
 │                                                                             │
 │  ACK SYSTEM (v15: replaces watermarks):                                     │
 │  ───────────────────────────────────────                                    │
-│  - ACK Key: SHA3-512(recipient + ":ack:" + sender)                          │
+│  - ACK Key: SHA3-512(recipient + ":ack:" + sender + ":" + SALT_HEX)         │
 │  - ACK TTL: 30 days                                                         │
 │  - Used for: RECEIVED status notifications (per-contact, not per-message)   │
 │  - Simplified: single timestamp instead of per-message seq_num tracking     │
@@ -777,7 +776,7 @@ execution restrictions make P2P connections unreliable.
 │  BENEFITS vs v1:                                                            │
 │  ───────────────                                                            │
 │  ✓ No watermark pruning needed (TTL auto-expire)                            │
-│  ✓ Bounded storage (max 500 msgs/day × 7 days = 3500 max)                   │
+│  ✓ Bounded storage (max 50 msgs/day × 7 days = 350 max)                     │
 │  ✓ Parallel sync (3 days fetched simultaneously)                            │
 │  ✓ Clock-skew tolerant (+/- 1 day buffer)                                   │
 │  ✓ Consistent with group outbox architecture                                │
@@ -1588,17 +1587,17 @@ CREATE TABLE IF NOT EXISTS group_messages (
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `messenger/messages.c` | 74-307 | Multi-recipient encryption |
+| `codec/seal_multi_codec.c` | 74-310 | Multi-recipient encryption |
 | `messenger/messages.c` | 309-499 | Send message flow |
-| `messenger/messages.c` | 592-747 | Read/decrypt message |
+| `dna_api.c` | 431-463 | Decrypt message (`dna_decrypt_message_raw`); `messenger/messages.c:684` read wrapper |
 | `messenger/messages.h` | 34-90 | Message API definitions |
 
 ### 12.2 Data Structures
 
 | File | Lines | Structure |
 |------|-------|-----------|
-| `messenger/messages.c` | 47-55 | `messenger_enc_header_t` |
-| `messenger/messages.c` | 57-60 | `messenger_recipient_entry_t` |
+| `codec/seal_multi_codec.c` | 41-50 | `messenger_enc_header_t` |
+| `codec/seal_multi_codec.c` | 52-55 | `messenger_recipient_entry_t` |
 | `messenger.h` | 66-76 | `message_info_t` |
 | `message_backup.h` | 48-61 | `backup_message_t` |
 | `dna_messenger_flutter/lib/models/` | - | Flutter message models |
@@ -1620,16 +1619,16 @@ CREATE TABLE IF NOT EXISTS group_messages (
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `transport/transport.h` | 1-320 | P2P transport API |
+| `transport/transport.h` | 1-183 | Transport API (DHT/presence; P2P messaging removed) |
 | `transport/transport.c` | - | P2P implementation |
-| `dht/shared/dht_offline_queue.h` | 1-237 | Offline queue API |
+| `dht/shared/dht_offline_queue.h` | 1-294 | Offline queue API |
 | `transport/internal/transport_offline.c` | 64-170 | Offline message polling |
 
 ### 12.5 GEK System
 
 | File | Lines | Purpose |
 |------|-------|---------|
-| `messenger/gek.h` | 1-399 | GEK management + IKP API |
+| `messenger/gek.h` | 1-717 | GEK management + IKP API |
 | `messenger/gek.c` | - | GEK implementation |
 | `messenger/groups.h` | 1-266 | Group management API |
 | `messenger/groups.c` | - | Group implementation |

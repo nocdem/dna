@@ -294,7 +294,7 @@ The receive-page note `#pq-recovery-note` ("Recover this address with your
 Nodus recovery phrase. Native chain wallets may derive different addresses.")
 is hidden when the selected chain is in `PQ_NATIVE_WORD_CHAINS`
 (`src/pq/networks.js:35`: `tidecoin`, `soqucoin`, `xion`, `splendor`); the hide
-sites are `src/app.js:999` and `extension/src/ui/wallet-screen.js:145`. The
+sites are `src/app.js:1079` and `extension/src/ui/wallet-screen.js:164`. The
 note stays for the other PQ chains.
 
 ### Source pins and execution boundary
@@ -757,7 +757,7 @@ For Caddy, `deploy/Caddyfile` serves the static files and supplies the response 
 - **A sent contact request is a chat you can write in (0.1.99, 2026-10-12).** Operator: "birine friend request gönderdiğimiz zaman onu bizim direkt kontak listemize eklese. Pending olarak kalsa ama … chat şeyine bassak"; of the two ways put to him (write only after acceptance, or write now and deliver on acceptance) he chose the second ("birinci yoldan devam edelim"). The person a request was sent to (`state.outgoing`) is shown in Chats with a "Request sent" mark until they answer (`messages.js` `pendingOf` / `chatPeerOf`, `renderChats`); opening it shows "Waiting for … to accept your contact request" and the composer works. A message written there goes to our outbox under the salt offered in the request (`publishOutbox`), the same salt the contact uses once they accept (`completeOutgoing` takes our offered salt; the receiver's Accept takes the request's salt), and the receiver's first check of a new contact reads the full 8 day buckets (`text.js` `contactNeedsFullSync`), so what was written in the last 7 days (`OUTBOX_LIFETIME_SECONDS`) reaches them. A publish that failed is tried again by the next check round, and on open, as for contacts. It is NOT a contact: the contacts screen, the contact list on the network, the request rules (HIGH-7 auto-approval only with our pending request) and the message checks still see only `state.contacts`; Shared vaults still offer only contacts. Withdrawing the request removes the chat from the list; the messages stay on this device. The add-contact result now says "They are in your chats now: you can write to them, and they read it once they accept." Tests: `test/browser-connect-requests.js` (the pending row and its mark, not a contact, the note, a message published with the offered salt to their ID, after acceptance the same conversation with no mark; it fails on 0.1.98's `messages.js` at the "Request sent" row); node --test 441/441 with parity builds, test:connect / browser / security / vaults / messages / requests. How the test can lie: the network is an in-memory fake; nothing proves the receiver's real check returns a message written before acceptance — that path is the same outbox read a contact's message takes.
 - **Contact requests: one press, one request, and the result is plain (0.1.98, 2026-10-12).** Operator: "send request dedim … herhangi bir şey söylemedi. Bir daha bastım … sonra iki tane request gönderdi … tuşa bastıktan sonra belli olsun"; "trader'a iki tane connection request'im gözüküyor". Causes (`messages.js` addContact): the add button stayed pressable while a name was looked up or a request was sent, and the only feedback was the small grey hint line above the buttons; the "already requested" check reads `state.outgoing`, which was updated only after the send finished, so a second press sent again and `state.outgoing.push` kept two pending entries for one ID. Now one add runs at a time (`adding`; a redraw never unlocks it), the button says what runs ("Looking up…", "Sending…"), the result is a highlighted line ("✓ Request sent to trader1976. They appear in your contacts once they accept.", errors in amber, `.add-status`), a send replaces any pending entry for that ID, and pending entries already doubled are made one when Messages opens. Typing a new ID clears the last result. Tests: `test/browser-connect-requests.js` (two submits in a row: one `nc_request_new`, the highlighted result, the button back to "Send request"); node --test 441/441 with parity builds, test:connect / browser / security / vaults / messages / requests.
 - **A saved wallet keeps its own identity; an unasked "accepted" says so; the two unrun paths tested (0.1.97, 2026-10-12).** Operator: "4'ü düzelt … 6 test … 7 id saklanabilir … başka saklanabilecek bir şey varsa o da saklanabilir". **Own identity** (decision 2026-10-02-device-cache-only-when-saved, addendum): a saved wallet keeps, encrypted under its own HKDF info (`activity-storage.js` `serializeIdentity` / `parseIdentity` / `checkIdentity`, storage key `nodus.identity.v1`), the receive-only addresses derived after unlock (NODUS = Nodus Connect's own ID, Cellframe, Ixios — `app.js` `noteIdentity` at each derivation) and the own chain name and picture the page last showed (`connect-main.js` reports them through `wallet-extensions.js` `reportOwnIdentity`). On unlock they are shown at once (`showKeptIdentity`: the `ownIdentityKept` event to the shell; the portfolio rows of those addresses, deferred until the wallet view is drawn) while the addresses are derived again; a derived address always wins and is the only one used to sign, receive or connect; a kept name is shown like any unconfirmed name until a lookup answers; typed words keep nothing; deleting the saved wallet deletes it. The saved-wallet unlock now also derives the NODUS address first (0.1.96 did so only for typed words: `deriveOwnAddresses`). Measured, Connect build, CPU 6×, no node, 3 runs each, unlock click → own ID: 1.40–1.56 s before, now with the wallet view itself (0.90–0.94 s; the view 0.86–0.91 s before). **Unasked acceptance (BUGS W-09)**: an acceptance with no pending request of ours on this device (shown since 0.1.95) reads "Says they accepted a contact request from you. This device has no record of sending one — accept only if you know them." instead of their system-looking note. **Tests for the paths 0.1.96 could not run in a browser**: the "Sent from here" decision is now a pure function (`activity-storage.js` `sentRowsToShow`) and the payment-card copy rule too (`actions.js` `copyCards`); unit tests cover a confirmed send leaving only once the chain list shows it (hex without case, NODUS by wire, no page = nothing leaves) and the earliest confirmed card being the payment whatever order the cards were confirmed in. Tests: `test/activity-storage.test.js` (sentRowsToShow; identity record round trip, wrong key / wallet refused, bad shapes refused), `test/connect-actions.test.js` (copyCards), `test/browser-connect-requests.js` (the unasked-acceptance line), `test/browser-smoke.js` (a saved wallet writes its identity record; deleting the wallet leaves the storage empty); node --test 441/441 with parity builds (0 skipped), test:connect / browser / security / vaults / messages / requests.
-- **Review fixes for 0.1.91–0.1.95; the last balance stays while reconnecting; the NODUS address first (0.1.96, 2026-10-12).** A defensive review of 0.1.91–0.1.95 (three read-only lenses, every claim re-read at source; BUGS.md W-05…W-08) found no HIGH and three MEDIUM, fixed here with the LOWs. Operator: "Başta yap, evet"; "disconnect olduktan sonra reconnect olana kadar en son balansları yüklese"; startup speed: "risksiz". **Activity (W-05, W-08)**: since 0.1.91 a confirmed send left "Sent from here" (and the saved Activity) at confirmation, before the account history was read again — on Ethereum finality is ~15 min and the history is read at most every 30 min — so it could be in neither list while the page said "listed below". Now a confirmed send leaves only once the chain's list SHOWS it — its wire or block (NODUS, `localRowsToShow`) or its hash (`renderActivity` marks it `listed`; `activity-storage.js` `confirmedOnChainList` needs `listed` and the LIVE status, so a row saved confirmed and not re-checked yet stays visible and abandonable); until then it is shown and saved. A confirmation on a network with account history triggers one history read (at most every 30 s) while that network is shown, and every history read re-draws Activity. **Payment cards (W-06)**: "a copy" is decided over all confirmed cards of one direction and wire — the earliest is the payment, whatever order they were confirmed in (a later card confirmed first and kept no longer stays a second "Received"); saving a verdict is out of the history-read block, with its own log line ("a verdict could not be saved"), so a failed save no longer turns this check's verdicts into "could not be found"; verdicts are set on the CURRENT record before saving, and `saveUpdated` carries a newer verdict over an older copy (delivery / publish marks); "Check now" pressed during a check runs one more check right after it. The 0.1.94 note that "Check now" opens no message menu proved nothing (a card's bubble has no menu) — the comment and the test now say so. **Contact requests (W-07)**: declined senders are `{ fp, at }`, one entry each, forgotten after 7 days as in the app (`dna_engine_contacts.c:786-787`) and at most 200 (`text.js` `declinedNow` / `addDeclined`; `store.js` checks every entry; a bare ID saved before counts from now) — a stranger's flood of requests, declined, can no longer fill the one 64 KiB state record and stop every save. **Own name**: Messages passes whether its own lookup answered (`onIdentity` 5th argument), so its confirmed "no name" clears a kept name in the shell as the wallet's does. **Balances (W-08)**: Refresh pressed during an automatic read cancels it and reads at once (it was refused without a word); "Last refresh" moves only when a read brought something; a successful price read replaces every quote (a quote the source no longer vouches for is dropped); the page-shown check runs after the page's own handlers (an idle page is locked first, then nothing is read); changing an endpoint no longer triggers an automatic read 30 s later; a long card amount wraps. **Last balance while reconnecting** (new): a network with no balance source for the moment — NODUS while its connection is made or made again — shows the balance last read for its address, as "Last read HH:MM" (never priced, never in the total); `setNetwork` keeps the address, and the NODUS address reaches the portfolio as soon as it is derived, so a saved wallet's kept NODUS balance shows before the connection. **Startup**: the NODUS address (Connect's own ID) is derived first, Cellframe and Ixios after it (`nodusAddressFirst`); measured on the Connect build, CPU slowed 6×, no node, 3 runs each: ID 1.85–2.01 s → 1.66–1.73 s after the click, wallet open unchanged (~1 s). Tests: `test/activity-storage.test.js` (kept until listed; live status decides), `test/connect-ui.test.js` (declined: once, 7 days, capped at 200, < 40 KB), `test/balance-refresh.test.js` (an unavailable network shows its last balance), `test/browser-smoke.js` (a confirmed Ethereum send the account history does not list stays, also after a reload from the saved copy); node --test 438/438 with parity builds (0 skipped), test:connect / browser / security / vaults / messages / requests. How it can lie: the path where the history DOES list the send (and it leaves) and the copy rule's out-of-order case are read in the source, not run in a browser test; the Samsung bubble fix and the connection-lost display need a phone / a live node.
+- **Review fixes for 0.1.91–0.1.95; the last balance stays while reconnecting; the NODUS address first (0.1.96, 2026-10-12).** A defensive review of 0.1.91–0.1.95 (three read-only lenses, every claim re-read at source; BUGS.md W-05…W-08) found no HIGH and three MEDIUM, fixed here with the LOWs. Operator: "Başta yap, evet"; "disconnect olduktan sonra reconnect olana kadar en son balansları yüklese"; startup speed: "risksiz". **Activity (W-05, W-08)**: since 0.1.91 a confirmed send left "Sent from here" (and the saved Activity) at confirmation, before the account history was read again — on Ethereum finality is ~15 min and the history is read at most every 30 min — so it could be in neither list while the page said "listed below". Now a confirmed send leaves only once the chain's list SHOWS it — its wire or block (NODUS, `localRowsToShow`) or its hash (`renderActivity` marks it `listed`; `activity-storage.js` `confirmedOnChainList` needs `listed` and the LIVE status, so a row saved confirmed and not re-checked yet stays visible and abandonable); until then it is shown and saved. A confirmation on a network with account history triggers one history read (at most every 30 s) while that network is shown, and every history read re-draws Activity. **Payment cards (W-06)**: "a copy" is decided over all confirmed cards of one direction and wire — the earliest is the payment, whatever order they were confirmed in (a later card confirmed first and kept no longer stays a second "Received"); saving a verdict is out of the history-read block, with its own log line ("a verdict could not be saved"), so a failed save no longer turns this check's verdicts into "could not be found"; verdicts are set on the CURRENT record before saving, and `saveUpdated` carries a newer verdict over an older copy (delivery / publish marks); "Check now" pressed during a check runs one more check right after it. The 0.1.94 note that "Check now" opens no message menu proved nothing (a card's bubble has no menu) — the comment and the test now say so. **Contact requests (W-07)**: declined senders are `{ fp, at }`, one entry each, forgotten after 7 days as in the app (`messenger/src/api/engine/dna_engine_contacts.c:785-786`) and at most 200 (`text.js` `declinedNow` / `addDeclined`; `store.js` checks every entry; a bare ID saved before counts from now) — a stranger's flood of requests, declined, can no longer fill the one 64 KiB state record and stop every save. **Own name**: Messages passes whether its own lookup answered (`onIdentity` 5th argument), so its confirmed "no name" clears a kept name in the shell as the wallet's does. **Balances (W-08)**: Refresh pressed during an automatic read cancels it and reads at once (it was refused without a word); "Last refresh" moves only when a read brought something; a successful price read replaces every quote (a quote the source no longer vouches for is dropped); the page-shown check runs after the page's own handlers (an idle page is locked first, then nothing is read); changing an endpoint no longer triggers an automatic read 30 s later; a long card amount wraps. **Last balance while reconnecting** (new): a network with no balance source for the moment — NODUS while its connection is made or made again — shows the balance last read for its address, as "Last read HH:MM" (never priced, never in the total); `setNetwork` keeps the address, and the NODUS address reaches the portfolio as soon as it is derived, so a saved wallet's kept NODUS balance shows before the connection. **Startup**: the NODUS address (Connect's own ID) is derived first, Cellframe and Ixios after it (`nodusAddressFirst`); measured on the Connect build, CPU slowed 6×, no node, 3 runs each: ID 1.85–2.01 s → 1.66–1.73 s after the click, wallet open unchanged (~1 s). Tests: `test/activity-storage.test.js` (kept until listed; live status decides), `test/connect-ui.test.js` (declined: once, 7 days, capped at 200, < 40 KB), `test/balance-refresh.test.js` (an unavailable network shows its last balance), `test/browser-smoke.js` (a confirmed Ethereum send the account history does not list stays, also after a reload from the saved copy); node --test 438/438 with parity builds (0 skipped), test:connect / browser / security / vaults / messages / requests. How it can lie: the path where the history DOES list the send (and it leaves) and the copy rule's out-of-order case are read in the source, not run in a browser test; the Samsung bubble fix and the connection-lost display need a phone / a live node.
 - **Contact requests: an acceptance is never dropped when this device lost its own pending request (0.1.95, 2026-10-12).** Operator: "A, B'ye istek gönderiyor … kabul ediyor … ekranında yok hala"; "Nodus Connect lazım … patlamasın iki kontaktın zımbırtısı". Cause: `messages.js` syncRequests skipped every acceptance (`request.acceptance === true`) that had no pending outgoing request on this device, citing the app's HIGH-7 rule. A memory-only session (typed words) or another device does not keep that record, so A sent the request, B accepted, and A silently dropped the acceptance — B had A, A never had B. HIGH-7 in the app (`messenger/src/api/engine/dna_engine_contacts.c:555-591`) forbids only the AUTOMATIC approval without our pending request; such an acceptance is stored there as an ordinary incoming request. Now the page does the same: it is shown under Contact requests with Accept / Decline (no automatic approval; a decline is kept and nothing is written). The change came as commit 1975b658 (2026-10-09, pushed to the GitHub mirror only), merged here; its test `test/browser-connect-requests.js` never passed as committed because its page loaded messenger.css without style.css (the hidden profile screen covered the buttons) — fixed, documented, and wired as `npm run test:requests`: it fails on 0.1.94 at "the acceptance must remain visible" and passes now. node --test 436/436 with parity builds (0 skipped), test:connect / browser / security / vaults / messages / requests.
 - **Payment cards: a settled verdict is kept; "Check now" (0.1.94, 2026-10-12).** Operator: "payment gönderdikten sonra chatten waiting for chain diye kalıyor"; "bir kere validate edildikten sonra her seferinde check etmesine gerek yok … üstüne bastığın zaman check etse yeterli"; "denied ise denied olarak göstermeli ve o şekilde kalmalı … valid ise … o şekilde kalması önemli". Until now a card's verdict lived only in this session (`transferVerdicts`), so every unlock checked every card again. Now a verdict that is final on the chain's evidence — "Sent / Received · block H", "Not confirmed by your account history" (the wire is there with other values), "a copy" — is stored on the card's own message record (`verdict`, `messages.js` keptVerdict / cardVerdict, saved with `saveUpdated`; a saved wallet keeps it across unlocks, typed words only for the session) and is never read again. "Waiting for the chain" and "Could not be found …" are not kept: they are checked after the message rounds as before, and at once with the card's new "Check now" button (which, like a link, opens no message menu). The stuck "Waiting for the chain" itself is NOT explained yet: the card's id and the node's history id are the same preflight wire_id on both sides (`adapters/nodus.js` builtWire ↔ `nodus_witness_addr_index.c:498`), and the history is owner-gated so it could not be read from here; each check now writes one session-log line ("Payment cards: N checked against M history rows …; not found yet: <first 8 hex of each wire>") so the next stuck card can be traced. Tests: `test/browser-messages.js` ("Check now" settles a waiting card to "Sent · block 950" once the history holds it; a settled card offers no button; the menu stays closed). How it can lie: the harness wallet keeps memory only, so keeping the verdict across an unlock is read in the source, not run.
 - **Balances update by themselves; message bubbles no longer squeezed on Samsung Internet (0.1.93, 2026-10-12).** Operator: "bir süre sonra kaç para değerimiz olduğu siliniyor … silinmeden önce refresh etse … settings'e koyabilirsin, 5 dakikada bir 10 dakikada bir … herhangi bir chain'i klikleyip bir şey göndermek istediğimiz zaman o chain'i de arka planda güncellesin", and a phone screenshot (Samsung Internet, connect.nodusnetwork.io) where "Yes" stood one letter wide and every bubble was about 48 px narrower than its text. **Balances**: until now balances and prices were read only when the wallet opened and on Refresh (`portfolio-view.js` refresh); after 5 minutes a balance was "out of date" and left the total, prices after 15 (`portfolio.js` BALANCE_MAX_AGE / PRICE_MAX_AGE). Now Device & settings has "Update balances automatically" — every 2 / **5 (default)** / 10 minutes or Off (`src/balance-refresh.js`, kept in this browser as `nodus.balanceRefreshMinutes`; a missing or unknown value gives 5). While it is on and the page is shown, every network and the prices are read again in the background (`setAutoRefresh` / `autoTick`, checked every 30 s, nothing read while the page is hidden, read at once when it is shown again after the interval); the shown values stay on screen while they are read, a failed automatic read keeps them, and a balance counts until two minutes past its next read (`portfolioSnapshot` `balanceMaxAge` = minutes + 2, never shorter than the 5-minute default) — so nothing is crossed out between reads, and a balance that could not be read goes out of date as before. Choosing a network (Send / Receive) reads that network's balance and the prices again in the background when they are older than a minute (`freshen`, from `setSelected`). **Bubbles**: since 0.1.89 the 48 px gap beside a bubble was padding on its row (`.message-row`, sized by its content) and the bubble's width a percentage of that row; the screenshot's widths are each bubble's text minus about 48 px, i.e. a row sized WITHOUT its own padding. Now the gap is the row's own max-width (`calc(100% - 48px)` of the message line, whose width is the list's) and the bubble's limit is a plain 560 px — no padding and no percentage of a content-sized box (`messenger.css`). Not reproduced here: Chromium and WebKit (WebKitGTK 2.50) drew the old rules correctly at 320–390 px; the change keeps their drawing the same (checked in both) and is to be confirmed on the phone. Tests: `test/balance-refresh.test.js` (choices, storage, the longer count while reading automatically), `test/connect-smoke.js` (the control, its default and storage), `test/browser-messages.js` (at 360 px every short text stays on one line in its bubble); node --test 436/436 with parity builds (0 skipped), test:connect / browser / security / vaults / messages.
@@ -853,8 +853,8 @@ RPC balance requests contain public addresses. Both providers see connection
 information such as the browser's IP. No seed, private key or password is sent.
 
 The estimate's USD total covers only the 14 configured native/token balances.
-**NODUS and CPUNK are excluded from the total**: Nodus remains address-only
-(no balance at all), and CPUNK's balance is shown alongside the other assets
+**NODUS and CPUNK are excluded from the total**: Nodus's balance (testnet, unpriced) is read
+through the Nodus connection, and CPUNK's balance is shown alongside the other assets
 but has no price display or USD value, so it never affects the total or the
 "all balances included" completeness message. Custom tokens, other accounts
 and unsupported networks are not discovered.
@@ -867,8 +867,11 @@ Partial totals are explicitly marked incomplete; no known positive value means
 an unavailable total rather than a misleading $0. A verified all-zero portfolio
 can display $0 without prices. A balance counts as current for five minutes and
 a quote for fifteen; a 30-second display check moves older values out of the
-total. Refresh all requests new data; there are no background polling requests
-or automatic retries.
+total. Refresh all requests new data; Device & settings also has "Update balances
+automatically" (every 2, 5 (default) or 10 minutes, or Off), which reads again by itself
+while the page is shown; a read balance then counts in the total until it is two
+minutes older than the chosen interval (`src/portfolio-view.js` `setAutoRefresh`,
+`portfolioSnapshot` `balanceMaxAge`). A failed read is not retried by itself.
 Lock cancels in-flight reads, clears the portfolio and rejects late replies.
 Endpoint changes invalidate the old snapshot and require Refresh all.
 
@@ -902,9 +905,9 @@ tests, not a new independent security audit; no real transfers are made.
 
 Earn is specifically for delegating native NODUS to witnesses and managing those
 delegations, using DNA Connect's witness selection/delegation flow as a reference.
-Trade is the separate future DEX/swap area. Neither integration is enabled in
-this release. The web wallet currently derives and displays the native Nodus
-address; native balance reads and transactions require a separate integration.
+Trade is the separate future DEX/swap area. Earn is built and appears once the wallet is connected to the Nodus network;
+Trade is only a disabled "Swap" button marked "Soon". The web wallet reads the native
+NODUS balance and sends NODUS through the Nodus send module.
 
 ## Wallet loading (0.1.11)
 
@@ -1090,7 +1093,7 @@ The command fails on connection errors or malformed responses; it does not test 
 
 Ethereum uses keyless PublicNode and Solana uses the keyless Solana Vibe Station public HTTPS endpoint; BSC and TRON retain the native repository providers. Actual production availability, quotas and CORS access must be verified from the deployment origin. Ethereum/BSC and Solana endpoints may be changed for this tab; network identities are checked before reads and sends. A user-selected RPC sees public addresses and signed transactions. No seed or private key is transmitted. There is no backend relay or API-key service, and no silent endpoint fallback.
 
-Chain SDKs, not the existing native C binaries, implement browser signing; existing Connect/Nodus code is unchanged. Real mainnet transfers have not been executed during development. This slice derives and displays the native Nodus address locally; it does not query a Nodus balance or send native transactions. Global transaction history indexing, custom-token discovery, ZK, claims, DEX/swap and tokenomics changes are outside this release.
+Chain SDKs, not the existing native C binaries, implement browser signing; existing Connect/Nodus code is unchanged. Real mainnet transfers have not been executed during development. The wallet derives the native Nodus address locally and, through the Nodus send module, reads the NODUS balance and sends NODUS (see the 0.1.25 and later entries). Global transaction history indexing, custom-token discovery, ZK, claims, DEX/swap and tokenomics changes are outside this release.
 
 ## Remove temporary Cellframe support
 
@@ -1648,18 +1651,18 @@ Decision: `docs/plans/decisions/2026-09-25-web-wallet-solana-kit.md` (operator,
   with `maxRetries: 0` and preflight on, returned-ID match. kit returns RPC
   integers as `bigint`; the adapter rejects any fee, balance, rent, block height
   or `lastValidBlockHeight` that is not a non-negative bigint, and the blockhash
-  must have a 32-byte base58 shape (`src/adapters/solana.js:66-68`). The
+  must have a 32-byte base58 shape (`src/adapters/solana.js:69-71`). The
   recipient token account lookup (`getAccountInfo`) counts as "absent" only for a
   well-formed `{ value: null }` and as "present" only for a well-formed account
   object; any other reply stops the send with `RPC returned an invalid recipient
-  token account.` (`src/adapters/solana.js:57-64, 120-122`) — web3.js's
+  token account.` (`src/adapters/solana.js:60-67, 123-124`) — web3.js's
   response validation rejected such replies too.
   `lastValidBlockHeight` is handed to activity tracking as a Number, as before.
   kit's production error texts ("Solana error #…; Decode this error by running
   npx …") never reach the UI: RPC errors become `RPC rejected …` text
-  (`src/adapters/solana.js:32-38`), and errors from building, compiling, signing
+  (`src/adapters/solana.js:35-41`), and errors from building, compiling, signing
   or encoding the transaction become `Invalid Solana transaction …` text
-  (`src/adapters/solana.js:42-54`); a recipient that is a program address (for
+  (`src/adapters/solana.js:45-57`); a recipient that is a program address (for
   example SOL sent to the System Program address) reads `Invalid Solana
   transaction: the recipient is a program address and cannot receive this
   transfer.`
@@ -1667,21 +1670,21 @@ Decision: `docs/plans/decisions/2026-09-25-web-wallet-solana-kit.md` (operator,
   - The signature check and the 1232-byte size check (web3.js did both inside
     `serialize()`, i.e. just before broadcast, after the activity record was
     written) now run at signing time, before `onBroadcast` writes the activity
-    record (`src/adapters/solana.js:147-149`). A transaction that fails either
+    record (`src/adapters/solana.js:75-88, 150-152`). A transaction that fails either
     check is therefore never recorded.
   - New guard `Unexpected Solana transaction signers.`: the compiled transaction
-    must require exactly one signature, the wallet's (`src/adapters/solana.js:74`).
+    must require exactly one signature, the wallet's (`src/adapters/solana.js:77`).
   - web3.js checked the JSON-RPC reply shape: `jsonrpc` must be `'2.0'` and `id`
     must be a string, with `result` or `error` (`createRpcResult`,
     `@solana/web3.js/lib/index.browser.esm.js:3967-3977` in 1.99.0). kit reads
     `error`/`result` and checks neither `jsonrpc` nor `id`. Jayson never matched
     the reply id to the request either. The adapter's transport only rejects a reply that is
-    not a JSON object (`src/adapters/solana.js:26`).
+    not a JSON object (`src/adapters/solana.js:29`).
   - If `getMinimumBalanceForRentExemption` returns an RPC error, the send stops;
     web3.js returned 0 rent and continued.
 - **Signing stays noble over the raw buffer.** kit's key-pair signers hold the
   Ed25519 key as a non-extractable WebCrypto key that lock cannot overwrite, so
-  they are not used. `src/adapters/solana.js:72-85` signs the compiled message
+  they are not used. `src/adapters/solana.js:75-88` signs the compiled message
   with `ed25519.sign(message, secretKey.subarray(0, 32))` — the call web3.js
   1.99.0 made (`ed25519.sign(message, secretKey.slice(0, 32))`). The wallet no
   longer makes web3.js's `.slice(0, 32)` copy of the seed; `@noble/curves` still
@@ -1691,11 +1694,11 @@ Decision: `docs/plans/decisions/2026-09-25-web-wallet-solana-kit.md` (operator,
   signature against the fee payer's key and refuses a transaction over the
   1232-byte limit. The recipient on-curve check keeps web3.js's exact test,
   `ed25519.ExtendedPoint.fromHex` on the 32 address bytes
-  (`src/adapters/solana-token.js:8`).
+  (`src/adapters/solana-token.js:9`).
 - **Transport keeps the rpc-transport.js protections.** kit's default HTTP
   transport calls the global `fetch` and accepts no custom one. The adapter
   builds kit's RPC from its own transport (`createSolanaRpcFromTransport`,
-  `src/adapters/solana.js:21-29`) that posts through `rpcFetch`, so the response
+  `src/adapters/solana.js:24-32`) that posts through `rpcFetch`, so the response
   size limit, stream bound, JSON shape check, 15 s timeout, no-redirect /
   no-credentials request and the public endpoint's read pacing all still apply;
   bodies are serialized and parsed with kit's bigint-preserving JSON helpers.
@@ -2048,11 +2051,11 @@ UI (`src/app.js` wiring is untested).
 ## Ixios moves to `src/pq/ixios`; the build switch is removed
 
 The Ixios modules moved from `src/ixios/` to `src/pq/ixios/`
-(`src/app.js:29` imports `./pq/ixios/network.js`; `vite.extension.config.js:33-34`
+(`src/app.js:34` imports `./pq/ixios/network.js`; `vite.extension.config.js:33-34`
 names `src/pq/ixios/verify.js` and `derive.js`). The `VITE_ENABLE_IXIOS`
 environment switch is removed: `package.json` scripts `build` and
 `build:connect` are plain `vite build` (with `--config vite.connect.config.js`
-for Connect), and `src/app.js:679-682` registers the Ixios network
+for Connect), and `src/app.js:768-771` registers the Ixios network
 unconditionally. Web Ixios send stays off (rows above and the table at the top
 of this file). The dated sections below describe the flag as it was.
 
@@ -2295,13 +2298,11 @@ Files: `crypto/nodus-send-wasm.c` (entry points), `scripts/build-nodus-send-wasm
 glue), `crypto/nodus-send-native-vector.c` + `scripts/build-nodus-send-native-vector.sh`
 (parity vector), `test/nodus-send-wasm.test.js`.
 
-**Not enabled:** `NODUS_SEND_NETWORK` in `src/nodus/send-module.js` is `null`,
-so `nodusSendModuleFactory` is `null` and nothing on the live site changes. It
+**Settings (at this section's date: not enabled, `NODUS_SEND_NETWORK` was `null`; it is
+now an object, `src/nodus/send-module.js:90`, so `nodusSendModuleFactory` is set):** it
 takes the testnet chain id (64 hex), the accepted validators' key fingerprints
 (128 hex each, SHA3-512 of the ML-DSA-87 public key) and their WebSocket
-endpoints (IPv4 + port; `wss`, or `ws` only for `127.0.0.1`). None of these is
-in this tree; they come from the operator once the nodes' WebSocket entries
-are open (package (f)).
+endpoints (IPv4 + port; `wss`, or `ws` only for `127.0.0.1`).
 
 What the module does (every chain rule is the shared C code, not this wallet):
 
@@ -2710,7 +2711,7 @@ NODUS client (`src/nodus/client.js` with `nodusSendModuleFactory`, the same
 `send.wasm` that carries the Messages exports), and builds the Messages core
 on it (`createNodusConnectCore({ nodus })`). Lock: Messages core, then the
 client, then the store, then the single-tab lock. History records are sealed
-as UTF-8 JSON of at most 65536 bytes (`nc_wasm.c` `NC_HIST_PT_MAX`).
+as UTF-8 JSON of at most 1,048,576 bytes (`nc_wasm.c` `NC_HIST_PT_MAX`; 65,536 until 0.1.112).
 
 **Contact recovery (0.1.144; browser sources).** A fresh ordinary request
 from an existing contact appears as **Reconnect / Decline**. Reconnect keeps
@@ -2875,7 +2876,8 @@ NODUS send would knock each other off.
   vault id; K never leaves module memory. `nc_hist_encrypt` /
   `nc_hist_decrypt` return / take nonce, ciphertext and tag separately and
   the invocation counter as a decimal string (refused at 2^32). A record's
-  plaintext is capped at 64 KiB (its hex crosses `ccall` on the 1 MiB C
+  plaintext is capped at 1 MiB (`NC_HIST_PT_MAX`, passed through the heap input
+  buffer; the cap was 64 KiB until 0.1.112, when the hex crossed `ccall` on the 1 MiB C
   stack).
 - JS: `src/nodus/send-module.js` offers `connect(run)` (queued) and
   `connectSync(run)` (never suspends), limited to `nc_*` names;
@@ -2924,10 +2926,9 @@ only `src/connect-main.js` imports `src/connect/ui/`, and the shell's styles
 live in `src/connect/ui/messenger.css`; `test/connect-smoke.js` checks
 `dist/` for the shell, the Messages navigation and UI strings. (The
 string "Message history" in the wallet's `app.js` chunk is the saved-wallet
-delete text of 0.1.37, not Messages UI.) Ixios is a build flag in both:
-`VITE_ENABLE_IXIOS=true npm run build:connect` for the same set as the wallet
-site (history: the flag is removed; `npm run build:connect` builds Ixios
-unconditionally).
+delete text of 0.1.37, not Messages UI.) Ixios is built into both
+unconditionally: `npm run build:connect` builds the same network set as the wallet
+site (the former `VITE_ENABLE_IXIOS` build flag is removed).
 
 **Wallet extensions in Connect.** `src/connect-main.js` registers, before
 `src/app.js` loads: Messages, the own-name display, the shared vaults
@@ -3272,9 +3273,9 @@ not reach Contacts (Messages opens there only locally, with no contact).
 The node's validator list reply now carries each validator's delegator count
 (`dlg`, of the chain's 2048-per-validator cap) and the shared client decodes
 it (`nodus_dnac_validator_list_entry_t.has_delegator_count` /
-`delegator_count`); the wallet does NOT show it yet — `send.wasm` has no
-getter for it, and the export list and `src/nodus/send-module.js` are not
-changed.
+`delegator_count`); at this section's date the wallet did not show it; it now does
+(`nsw_val_delegators` in `crypto/nodus-send-wasm.c`, read by `src/nodus/send-module.js`
+and shown as slots/maximum in `src/app.js`).
 
 ## Smart contracts — the Nodus EVM domain (unreleased, wired, not run in a browser)
 
@@ -3399,7 +3400,7 @@ Missing before anyone can use it:
 `scripts/build-nodus-send-wasm.sh`; a deployment's receipt address is then
 checked against it (`createdCheck`). "as reported by the node; not checked"
 remains only for a receipt `cr` with no locally computed address,
-`src/evm/ui.js:390-391`.)
+`src/evm/ui.js:430`.)
 
 Tests (written; how they can lie is in each file's header):
 `test/evm-units.test.js`, `test/evm-address.test.js` (checksums against the

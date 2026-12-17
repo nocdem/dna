@@ -7,8 +7,9 @@
 # Host (test phase, givens item 75): the operator's node 62.171.136.77, next
 # to the faucet. The bot runs as its OWN user (not root, not the witness's, not
 # the faucet's), holds its OWN keys (never the witness key), listens on
-# 127.0.0.1 ONLY — the host opens no public port; the swap site's server (EU-6)
-# forwards /amm/ to it (givens item 61). It never creates a key: the Nodus key
+# 127.0.0.1 ONLY; the bot host's own HTTPS server proxies /amm/ to it and EU-6
+# does not forward to the bot (givens items 100-102, 2026-11-11;
+# nodus/docs/SWAP_BOT.md section 1). It never creates a key: the Nodus key
 # directory is loaded read-only and the Ethereum key is a file the operator
 # places.
 #

@@ -239,8 +239,10 @@ files outside that allowlist. This server is for local previews.
   with Canvas 2D.
 - `visuals.js`: one-time scroll reveals, pointer lighting/depth, reading progress,
   and reduced-motion handling.
-- `assets/artwork/`: thirteen original WebP artworks: two homepage compositions,
-  seven product illustrations, three network services and one manifesto scene.
+- `assets/artwork/`: eighteen WebP artworks: two homepage compositions,
+  seven product illustrations, three network services, one manifesto scene and five
+  for the browser extension page (`extension-v3.webp`, `extension-card-v3.webp` and
+  three `extension-shot-*.webp` screenshots), plus the sharing image `nodus-share-v1.jpg`.
   Nodus EVM uses `evm-v2.webp`, matching the other products' glass/metal style;
   its earlier hand-drawn `evm-v1.svg` is retained as source history only.
   Product artwork appears in the directory and its matching detail page;

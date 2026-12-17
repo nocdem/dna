@@ -258,8 +258,8 @@ The Spillway Protocol manages offline message delivery using a sender-based outb
   ACK (v15, delivery confirmation):
   Recipients publish ACK timestamp per sender
 
-  ACK Key (unsalted): SHA3-512(recipient_fp + ":ack:" + sender_fp)
   ACK Key (salted):   SHA3-512(recipient_fp + ":ack:" + sender_fp + ":" + SALT_HEX)
+               (no unsalted form: dht_generate_ack_key returns -1 without a salt)
   Value:         8-byte Unix timestamp (big-endian)
   TTL:           30 days
   Purpose:       RECEIVED status notifications
@@ -498,7 +498,7 @@ key = SHA3-512(base_string)
 |-----------|-------------|-----|
 | **Presence** | `{fingerprint}` | 7 days |
 | **Outbox** | `{sender}:outbox:{recipient}:{day}` or `{sender}:outbox:{recipient}:{day}:{salt}` | 7 days |
-| **ACK** | `{recipient}:ack:{sender}` or `{recipient}:ack:{sender}:{salt}` | 30 days |
+| **ACK** | `{recipient}:ack:{sender}:{salt}` (salted only) | 30 days |
 | **Profile** | `{fingerprint}:profile` | 365 days |
 | **Name Lookup** | `{name}:lookup` | 365 days |
 | **Contact Requests** | `{fingerprint}:requests` | 7 days |

@@ -39,7 +39,6 @@ Internal DNA engine implementation with async task queue.
 
 | Function | Description |
 |----------|-------------|
-| `void dna_handle_list_identities(dna_engine_t*, dna_task_t*)` | Handle list identities |
 | `void dna_handle_create_identity(dna_engine_t*, dna_task_t*)` | Handle create identity |
 | `void dna_handle_load_identity(dna_engine_t*, dna_task_t*)` | Handle load identity |
 | `void dna_handle_register_name(dna_engine_t*, dna_task_t*)` | Handle register name |
@@ -197,7 +196,7 @@ The contact/group sync handlers also appear under P2P/Presence above; the backup
 | `void dna_handle_restore_groups_from_dht(dna_engine_t*, dna_task_t*)` | Restore all groups from DHT |
 | `void dna_handle_sync_group_by_uuid(dna_engine_t*, dna_task_t*)` | Sync a single group by UUID |
 
-Backup/restore run on joinable worker threads joined in `dna_engine_destroy` (thread-safety fix, verified 2026-07-08 — see `messenger/BUGS.md`).
+Backup/restore run on joinable worker threads joined in `dna_engine_destroy` (thread-safety fix, verified 2026-07-08).
 
 ### Address Book (`dna_engine_addressbook.c`)
 
@@ -275,7 +274,6 @@ Backup/restore run on joinable worker threads joined in `dna_engine_destroy` (th
 
 | Function | Description |
 |----------|-------------|
-| `int dna_scan_identities(const char*, char***, int*)` | Scan for identity files |
 | `void dna_free_task_params(dna_task_t*)` | Free task parameters |
 
 ---

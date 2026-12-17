@@ -66,7 +66,7 @@ its message codecs (`messenger/codec/`).
 │            │            │            │            │  default     │
 ├────────────┴────────────┴────────────┼────────────┴──────────────┤
 │  DHT: 512-bit keyspace, k = 8,       │  Nodus Chain validator:   │
-│  Dilithium5-signed values, 7-day TTL │  CometBFT v0.38.26 port,  │
+│  Dilithium5-signed values, 7-day TTL │  CometBFT v0.38.27 port,  │
 │  SQLite storage, media blobs         │  Ledger V2 engine         │
 └──────────────────────────────────────┴───────────────────────────┘
 ```
@@ -82,7 +82,7 @@ its message codecs (`messenger/codec/`).
 
 ### Nodus Chain
 
-- **Consensus** — a literal C port of **CometBFT v0.38.26** (`shared/dnac/cmt_*`; the v0.38.27 block-time median applies from the HF-11 height),
+- **Consensus** — a literal C port of **CometBFT v0.38.27** (`shared/dnac/cmt_*`; blocks below the HF-11 height keep the v0.38.26 block-time median),
   with SHA3-512 hashes and ML-DSA-87 (Dilithium5) votes. Every validator must
   reach a byte-identical state for every block.
 - **Block pace** — a compiled node setting, not a governed parameter: a 4 s

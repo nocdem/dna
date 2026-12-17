@@ -135,7 +135,7 @@ int qgp_dsa87_sign_ctx(uint8_t *sig, size_t *siglen,
 
     // Call upstream Dilithium5 detached signature (ML-DSA-87) with the
     // FIPS 204 context: the library forms pre = 0 || ctxlen || ctx
-    // (dsa/sign.c:262-295). ctx is never prepended to m here.
+    // (dsa/sign.c:306-326). ctx is never prepended to m here.
     QGP_BENCH_START(QGP_BENCH_DILITHIUM_SIGN);
     int _rc = pqcrystals_dilithium5_ref_signature(sig, siglen, m, mlen,
                                                   ctx, ctxlen, sk);
@@ -159,7 +159,7 @@ int qgp_dsa87_verify_ctx(const uint8_t *sig, size_t siglen,
     }
 
     // Call upstream Dilithium5 signature verification (ML-DSA-87) with the
-    // FIPS 204 context (dsa/sign.c:439-458). No fallback to the empty-ctx
+    // FIPS 204 context (dsa/sign.c:487-495). No fallback to the empty-ctx
     // verify: a ctx signature checks under exactly this ctx or not at all.
     QGP_BENCH_START(QGP_BENCH_DILITHIUM_VERIFY);
     int _rc = pqcrystals_dilithium5_ref_verify(sig, siglen, m, mlen,

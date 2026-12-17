@@ -53,7 +53,7 @@ flags below; `include/` is copied whole.
 -I include -DMCL_FP_BIT=256 -DMCL_FR_BIT=256 -DMCL_DONT_USE_XBYAK
 -DMCL_BINT_ASM=0 -DMCL_MSM=0`.
 
-- No GMP: `MCL_USE_GMP` is not defined, so `include/mcl/config.hpp:68-70`
+- No GMP: `MCL_USE_GMP` is not defined, so `include/mcl/config.hpp:72-73`
   selects mcl's own `Vint` big integers (`MCL_USE_VINT`).
 - No JIT: `MCL_DONT_USE_XBYAK` (Xbyak generates machine code at run time
   into executable memory; avoided).

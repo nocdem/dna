@@ -11,7 +11,7 @@ decoders with a 32-bit `size_t`. Layout follows `messenger/tests/fuzz/` and
 
 | Target | Entry points | Covers |
 |---|---|---|
-| `fuzz_t2_decode` | `nodus_frame_decode` + `nodus_frame_validate` (`src/protocol/nodus_wire.c:41`), `nodus_t2_decode` (`src/protocol/nodus_tier2.c:2898`), `nodus_value_verify` on every decoded value, `nodus_t2_msg_free` | A complete TCP frame is unwrapped first; anything else is decoded as a tier-2 payload. After the handshake that payload is the plaintext a node produced, so a malicious or buggy node controls all of it. |
+| `fuzz_t2_decode` | `nodus_frame_decode` + `nodus_frame_validate` (`src/protocol/nodus_wire.c:41`), `nodus_t2_decode` (`src/protocol/nodus_tier2.c:3149`), `nodus_value_verify` on every decoded value, `nodus_t2_msg_free` | A complete TCP frame is unwrapped first; anything else is decoded as a tier-2 payload. After the handshake that payload is the plaintext a node produced, so a malicious or buggy node controls all of it. |
 | `fuzz_cbor` | `cbor_decode_skip_signed`, `cbor_decode_peek` / `_next` / `_int`, `cbor_map_find` (`src/protocol/nodus_cbor.h`) | Skip-walk, flat walk that reads every byte of every returned bstr/tstr slice (an out-of-range slice fails here, under ASan), and a map key lookup. |
 | `fuzz_value` | `nodus_value_deserialize` (`src/core/nodus_value.c:305`), `nodus_value_verify`, `nodus_value_serialize`, `nodus_value_free` | The signed value the web core's read primitive checks before acting on it (design §1.4 R0, §5 G10); decoded values are re-serialised. |
 

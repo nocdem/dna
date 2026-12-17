@@ -1,6 +1,6 @@
 # Nodus — Architecture Documentation
 
-**Version:** 0.19.19 | **Language:** C (pure) | **License:** Proprietary | **Last Updated:** 2026-08-27 (header/deployment pass; foundational body from 2026-04-24)
+**Version:** 0.26.38 | **Language:** C (pure) | **License:** Proprietary | **Last Updated:** 2026-08-27 (header/deployment pass; foundational body from 2026-04-24)
 
 > **Note (2026-04-24):** This document captures Nodus's foundational architecture (motivation, two-tier protocol, wire format, storage). Features landed since v0.10.11 — F17 committee enforcement, stake-delegation v1, hard-fork mechanism (`DNAC_TX_CHAIN_CONFIG`), Genesis Protocol harness, inflation — are documented in the later sections of this document (`dnac/docs/plans/` no longer exists, and `nodus/CLAUDE.md` is a local, git-ignored file that is not part of the repository). The architecture below still applies; those features extend it rather than replace it.
 
@@ -76,8 +76,7 @@ Nodus uses a two-tier protocol architecture:
   Cluster heartbeats (UDP)
 - **Tier 2 (T2)** — Client-to-server: authentication, DHT operations, channel messaging,
   real-time push notifications (all TCP)
-- **Tier 3 (T3)** — DNAC witness: BFT consensus for double-spend prevention, UTXO
-  management, hub/spoke TX/block queries (TCP, authenticated sessions)
+- **Tier 3 (T3)** — historical name of the DNAC witness transport; now the witness consensus runs on TCP 4004 as the ported cometbft p2p layer (no ND/CBOR tier-3 envelope)
 
 ### Directory Structure
 
@@ -252,7 +251,6 @@ nodus/
 │   ├── test_cmt_byzantine.c   # cometbft port R2-BYZ: TestByzantineConflictingProposalsWithPartition — 4 nodes, byzantine proposer, partition heals, all honest nodes commit the SAME block; + 2 C-only scenarios; + R3 W3 P0: the two part-set-bound OBLIGATION scenarios (atlas-dec-247e5c0e…): forged +2/3 prevotes for a BlockID the bound refuses → every honest node reaches setProposal / addVote / enterPrecommit, signs nil, commits an honest block later (parts_cap clause); forged precommits too → enterCommit parks the node with no block (MAX_PARTS clause)
 │   ├── test_cmt_app.c         # cometbft port R3-C1a: the application over a REAL version-3 chain — InitChain as a genesis check, FinalizeBlock with per-item SAVEPOINT isolation, both crash windows, Commit as the COMMIT, CheckTx (incl. the signature stage, the per-item dry run, the pending conflict set and the light recheck), PrepareProposal / ProcessProposal (incl. the envelope-byte trim, the seam's refusal-kind handling with a seam-run count, the refused-chain_config / refill / claims-past-the-window fixes, the mempool lifetime rule, row-identity conflict keys, the unit-aware pack and fee-per-unit ordering); 45 cases
 │   ├── test_cmt_node.c        # cometbft port R3-C1c: the startup table — genesis document loader (row / provider / refusals), the Handshaker's height cases and BOTH crash windows healed (real app / mock app), LoadOrGenFilePV, init/start/release; 14 cases
-│   ├── test_cmt_net.c         # cometbft port R3 W3 C2b: the transport glue (nodus_witness_cmt_net) — peer-set scan over a hand-built witness peer table driving a REAL cmt_conr/cmt_memr pair, send refused for a down/quarantined slot, verb 35/39 receive routing, receive-before-tick, the 64 MiB receive-arena runway + latches, deferred close bookkeeping, scan waits for both reactors; 8 cases
 │   ├── test_witness_ipc.c     # split S3: the IPC chain backend against the witness IPC listener over a real socket (test handlers stand in for the witness)
 │   ├── split_linked.cmake     # split S3: `nm` link gate — nodus-witness links no core entry point (ctest `test_split_linked`)
 │   ├── dht_link_probe.c       # split S4: never-run probe referencing only the core -> DHT entry points
@@ -1097,15 +1095,7 @@ PONG, the cluster module:
 
 ### DHT Pubkey Registry
 
-Every nodus server publishes its identity to the DHT key `"nodus:pk"` with a 10-minute TTL.
-This allows any node or client to discover all active servers via `GET_ALL("nodus:pk")`.
-The witness roster for DNAC BFT consensus is built from this registry.
-
-**Published payload** (CBOR map, Dilithium5-signed):
-```
-{ "id": <node_id[64]>, "pk": <dilithium5_pk[2592]>, "ip": "x.x.x.x",
-  "port": <witness_port>, "kpk": <kyber1024_pk[1568]> }
-```
+The DHT `nodus:pk` registry and the witness roster built from it are deleted (P2P-PORT F5); validator addresses travel as self-signed ADDR records over the 4004 PEX reactor (see the witness p2p sections).
 
 The `get_servers()` response also includes a 16-byte Dilithium fingerprint prefix
 per server (`"fp"` field), enabling TOFU key caching on the client side.
@@ -1113,6 +1103,10 @@ per server (`"fp"` field), enabling TOFU key caching on the client side.
 ---
 
 ## 9. Channels & Replication (v0.8.0+)
+
+> **Status:** not built. The `nodus` target compiles the channel service out with
+> `NODUS_CHANNELS_DISABLED` (`nodus/CMakeLists.txt:1310`), so no node listens on TCP 4003
+> for channels (Ports table, section 13). This section describes the design as written for v0.8.0.
 
 ### Channel Model
 
@@ -1152,7 +1146,7 @@ The channel system is split into 4 modules in `nodus/src/channel/`:
 |--------|------|---------------|
 | **Channel Server** | `nodus_channel_server.c/h` | TCP 4003 listener, session management, client/node auth, message dispatch |
 | **PRIMARY** | `nodus_channel_primary.c/h` | Post handling, signature verification, DHT announcement, subscriber broadcast |
-| **Replication** | `nodus_channel_replication.c/h` | BACKUP replication, hinted handoff (SQLite, 24h TTL, 30s retry), incremental sync |
+| **Replication** | `nodus_channel_replication.c/h` | BACKUP replication, hinted handoff (SQLite, 24h TTL, 60s retry), incremental sync |
 | **Ring Management** | `nodus_channel_ring.c/h` | Heartbeat-based dead detection (15s interval, 45s timeout), ring version tracking |
 
 **Key design principle:** The cluster module has NOTHING to do with channels. Ring management uses
@@ -1204,7 +1198,7 @@ When a node joins/leaves the cluster, the hashring changes:
 3. Client disconnects from old PRIMARY and reconnects to new PRIMARY
 4. On reconnect, client issues `ch_get(since=last_received_at)` to catch up missed posts
 
-**Hinted handoff retry** runs every 30 seconds (`NODUS_HINTED_RETRY_SEC`), querying distinct
+**Hinted handoff retry** runs every 60 seconds (`NODUS_HINTED_RETRY_SEC`), querying distinct
 node_ids and looking up current IP:port via the routing table. Successfully delivered entries
 are deleted; failed entries have their retry count incremented.
 
@@ -1218,7 +1212,7 @@ The server uses a single-threaded, event-driven architecture based on Linux `epo
 (edge-triggered):
 
 ```c
-/* nodus_server_run (nodus_server.c:3212-3318), the channel server lines omitted */
+/* nodus_server_run (nodus_server.c:2625-2790), the channel server lines omitted */
 while (srv->running && !srv->stop_requested) {
     nodus_tcp_poll(&srv->tcp, poll_ms);          // TCP 4001 + WebSocket entry
     nodus_tcp_ws_sweep(&srv->tcp, now);          // only when the WS entry is enabled
@@ -1238,11 +1232,11 @@ while (srv->running && !srv->stop_requested) {
 `nodus_dht_tick` runs, in this order: hinted-handoff retry, subscription cleanup (every
 60 s) and renewal, the iterative lookup engine, batch forward, bucket refresh, storage
 cleanup, republish, media republish, WAL checkpoint, incremental vacuum
-(`nodus_dht_server.c:4764-4806`). Before split S4 these were direct calls in the loop
+(`nodus_dht_server.c:4458`, `nodus_dht_tick`). Before split S4 these were direct calls in the loop
 body; their order relative to each other and to the core ticks is unchanged.
 
 > Read budgets as of 2026-09-30 (P2 hardening, branch `p2-dht-fix`):
-> - **TCP:** each `nodus_tcp_poll` waits 50 ms, or 0 ms when either TCP transport or the UDP socket still has queued input (`nodus_tcp_read_pending`, `nodus_udp_read_pending`) — or, since split S3, when the chain backend's own transport does (`srv->chain->ops->read_pending`), or, since split S4, the DHT backend's (`srv->dht->ops->read_pending`) — `nodus_server.c:3225-3230` and `:3242-3247`. Both in-process backends always answer false, so the combined binary's timings are unchanged; the IPC chain backend answers for its Unix-socket transport ("Component split", S3).
+> - **TCP:** each `nodus_tcp_poll` waits 50 ms, or 0 ms when either TCP transport or the UDP socket still has queued input (`nodus_tcp_read_pending`, `nodus_udp_read_pending`) — or, since split S3, when the chain backend's own transport does (`srv->chain->ops->read_pending`), or, since split S4, the DHT backend's (`srv->dht->ops->read_pending`) — `nodus_server.c:2668-2712`. Both in-process backends always answer false, so the combined binary's timings are unchanged; the IPC chain backend answers for its Unix-socket transport ("Component split", S3).
 > - **UDP 4000:** the socket is not in any epoll the loop waits on; `nodus_udp_poll` runs once per iteration and reads at most `NODUS_UDP_POLL_BUDGET` (64) datagrams. When it stops at the budget it sets `budget_hit`, so the next iteration does not block its TCP polls — the cap bounds one call's work without a throughput ceiling.
 > - **Unauthenticated client connections** (4001 / WebSocket) are closed by `idle_timeout_sweep` either after 15 s idle or 30 s after `connected_at` (`IDLE_ABSOLUTE_UNAUTH`), whichever comes first; the sweep runs every 30 s.
 > - **Media `m_put`** refuses a chunk index ≥ the request's chunk count, a non-first chunk with no stored metadata or with an index ≥ the STORED chunk count, and `ttl == 0` (media rate limit intentionally not added — operator 2026-09-30). The `m_sv` replication receive path does not apply these checks yet.
@@ -1294,7 +1288,7 @@ LISTEN keys (up to `NODUS_MAX_LISTEN_KEYS` = 128 per session) and the put-rate w
 empties it where it clears the session ("Component split", S4).
 
 Sessions are cleared on disconnect. The server supports up to `NODUS_MAX_SESSIONS`
-(= `NODUS_TCP_MAX_CONNS`, `dht/nodus_dht.h:49`) concurrent clients.
+(= `NODUS_TCP_MAX_CONNS`, `dht/nodus_dht.h:51`) concurrent clients.
 
 **Sessions per identity.** One identity (client fingerprint) may hold up to
 `NODUS_MAX_SESSIONS_PER_IDENTITY` = 4 live authenticated sessions on one node
@@ -1428,9 +1422,9 @@ TCP frames are dispatched through `dispatch_t2()`:
    `get`, `get_all`, `get_batch`, `cnt_batch`, `listen`, `unlisten`, `ch_list`,
    `ch_search`, `ch_get`, `m_put`, `m_meta`, `m_chunk`) go to the DHT through
    `srv->dht->ops->client_frame` with the session's slot and authenticated identity
-   (`nodus_server.c:2172-2187`; the DHT's `nodus_dht_client_request` then picks
-   `handle_t2_put`, `handle_t2_get`, …, `nodus_dht_server.c:4264-4304`); `ping`,
-   `servers`, `status` and `circ_*` stay in core (`nodus_server.c:2188-2199`).
+   (`nodus_server.c:1440`; the DHT's `nodus_dht_client_request` then picks
+   `handle_t2_put`, `handle_t2_get`, …, `nodus_dht_server.c:3957-3997`); `ping`,
+   `servers`, `status` and `circ_*` stay in core (`nodus_server.c:1444-1452`).
 
 There is no T1 decode fallback on the client port. Inter-node traffic uses its
 own authenticated transport and dispatcher.
@@ -1461,7 +1455,7 @@ Server configuration via JSON file (default: `/etc/nodus.conf`):
   default; see below)
 
 **`"witness_external": true`** (or `--witness-external`; boolean, a non-boolean value
-refuses the start, `tools/nodus_node_config.c:678-686`; default false) makes
+refuses the start, `tools/nodus_node_config.c:656-668`; default false) makes
 `nodus-server` start no witness: TCP 4004 and the chain database then belong to the
 separate `nodus-witness` process, reached over `<data_path>/witness.sock`. Split S3,
 see "Component split" below; not for production yet.
@@ -1718,7 +1712,7 @@ fill again.
 
 **`nodus.addr_seq` does not move in the combined binary.** The p2p address-record
 sequence file (`NODUS_P2P_ADDR_SEQ_FILE` = `"nodus.addr_seq"`,
-`nodus/src/net/nodus_p2p_host.c:1372` since N3, 0.26.15 — it was in `nodus_witness_p2p.c`
+`nodus/src/net/nodus_p2p_host.c:1392` since N3, 0.26.15 — it was in `nodus_witness_p2p.c`
 before) is written under `seq_dir` (`nodus_p2p_host.c:1415`, `:1441`);
 `nodus_server_witness_host_config` fills `seq_dir = identity_path`
 (`nodus_server.h:371`) and the witness falls back to `data_path` only when `seq_dir`
@@ -1767,6 +1761,13 @@ after cluster setup: IPC (`:3018`) when `witness_external`, otherwise in-process
 with the loud ERROR block, exactly as a failed witness init did before. IPC: -1 (socket
 path too long) → `goto fail` (`:3019-3024`), -2 → `goto fail`.
 
+**Isolation in the combined binary.** The combined binary has no witness IPC, so the
+per-connection read budget of the IPC socket (`NODUS_WITNESS_IPC_READ_BUDGET_FRAMES` = 8,
+`nodus/src/witness/nodus_witness_ipc.c:41-44`) does not apply there: client requests reach
+the witness through the in-process backend. Core, DHT, storage and the validator share one
+process, so a crash in any of them also stops the validator. Only the three-process layout
+(`nodus-core`, `nodus-storage`, `nodus-witness`) separates them.
+
 **Witness-side file code moved out of `nodus_server.c`** to
 `nodus/src/witness/nodus_witness_network_file.{c,h}` (no server dependency):
 
@@ -1798,7 +1799,7 @@ in `tools/nodus_node_config.c`, `run_derive_v2_genesis`; before S3 in
 
 CMake: `src/server/nodus_chain_backend_inproc.c` and
 `src/witness/nodus_witness_network_file.c` are added to the `nodus` library
-(`nodus/CMakeLists.txt:551-563`, which since S3 also lists
+(`nodus/CMakeLists.txt:808-819`, which since S3 also lists
 `src/server/nodus_chain_backend_ipc.c` and `src/witness/nodus_witness_ipc.c`). Tests that construct a witness now pass a
 `nodus_witness_host_t` to `nodus_witness_init` (some fill it from a test server with
 `nodus_server_witness_host`, e.g. `test_cmt_live`): `test_addr_index`, `test_cc_appr`,
@@ -1892,7 +1893,7 @@ transport), and only in the opt-in `witness_external` mode. In the combined bina
 `unix_path` was set by a successful listen, and the `!is_unix` checks (`:1090`,
 `:2889`) never see an AF_UNIX connection.
 
-Tests: `test_tcp_unix` (new, `nodus/CMakeLists.txt:1252-1260`, unconditional — socket mode 0600, frame
+Tests: `test_tcp_unix` (new, `nodus/CMakeLists.txt:2086-2088`, unconditional — socket mode 0600, frame
 round-trip both ways, `SO_PEERCRED` refusal of a wrong uid on the real accept path plus
 the decision function with injected credentials, stale / live / regular-file handling at
 the path, unlink on close; own `mkdtemp` dir, no ports); `test_identity` gained the
@@ -1920,7 +1921,7 @@ chain database**, dials nothing at init, and logs
 in core.
 
 **The `nodus-witness` binary** (`nodus/tools/nodus-witness.c`; CMake target
-`nodus/CMakeLists.txt:2634-2646`). Same command line and same config file as
+`nodus/CMakeLists.txt:4592-4606`). Same command line and same config file as
 `nodus-server` — both mains call `nodus_node_config_load` (`tools/nodus_node_config.c:705`,
 item 18), so `--derive-v2-genesis` works here too, compiled with this binary's chain
 constants; the DHT/core-only settings are read and not used (`nodus-witness.c:12-16`).
@@ -2092,7 +2093,7 @@ combined binary's WARNING lines on failure (not fatal).
   pin check all live there; item 9) and the same config (item 18), each with
   `witness_external` set.
 
-**Link gate.** `test_split_linked` (`nodus/CMakeLists.txt:3944-3950`,
+**Link gate.** `test_split_linked` (`nodus/CMakeLists.txt:4662-4665`,
 `tests/split_linked.cmake`) runs `nm --defined-only` on the linked `nodus-witness`: no
 global text symbol `nodus_server_init`, `nodus_cluster_init`, `nodus_storage_open`,
 `nodus_presence_tick` may be present, and `nodus_witness_init`, `nodus_witness_p2p_new`,
@@ -2101,7 +2102,7 @@ a missing `nm` fails closed. That is why `nodus_server_witness_host_config` and
 `nodus_server_network_file_target` are `static inline` in `nodus_server.h` and why
 `nodus_witness_ipc.h` includes no server header.
 
-**Tests.** `test_witness_ipc` (`nodus/CMakeLists.txt:1860-1865`): the IPC backend against
+**Tests.** `test_witness_ipc` (`nodus/CMakeLists.txt:2120-2122`): the IPC backend against
 the witness listener over a real socket in a `mkdtemp` dir, test handlers standing in for
 the witness (it proves the IPC, not the chain) — preface key/token reach the handler and
 `find_session_conn`; the reply reaches the client unchanged; `cc_collect` routing;
@@ -2325,7 +2326,7 @@ process fills the same members itself (`nodus_dht_ipc_host`, S5b below):
   execute core code that reads core's inter-node pool and cluster table synchronously,
   inside the DHT's call.
 
-**Link gate: `test_dht_linked`** (`nodus/CMakeLists.txt:2691-2696`,
+**Link gate: `test_dht_linked`** (`nodus/CMakeLists.txt:4682-4685`,
 `tests/dht_link_probe.c`, `tests/dht_linked.cmake`). `dht_link_probe` is never run: it
 takes the address of every core → DHT entry point in `nodus_dht.h` (`nodus_dht_init`,
 `_open`, `_stop`, `_close`, `_session_opened`, `_session_closed`, `_client_request`,
@@ -3210,7 +3211,7 @@ fingerprint list and `has_chain_id`; a zeroed configuration fails initialization
 before opening a socket. Local-tool mode on the node's Unix socket is exempt.
 The network dial installs the trusted list before the connection can complete;
 the shared encrypted-session callback opens the session and records the verified
-responder key. See `nodus_client.c:773–800,965–1063` and §5.
+responder key. See `nodus_client.c:824–870,1016–1106` and §5.
 
 The AUTH_OK/Kyber table and pin-order discussion below describe the earlier
 2026-09-29 handshake. They are historical migration evidence, not optional-pin
@@ -3548,11 +3549,11 @@ strategy in this deployment** — it is a budget of three attempts in five
 minutes, after which the node is down until an operator intervenes, and it
 would retire the node's DHT role along with its witness role. That is why the
 witness's chain-database open **waits inside the process** instead of exiting
-(O15L Faz 2, `nodus_witness.c:542-545` and `witness_db_open_path` `:753-804`:
+(O15L Faz 2, `nodus_witness.c:581-602` and `witness_db_open_path` `:889-940`:
 `NODUS_W_DB_OPEN_ATTEMPTS = 3`, the `NODUS_W_DB_BUSY_TIMEOUT_MS` budget divided
 per attempt, plus a fixed 250 ms pause), and why a witness that cannot start
 inside the combined `nodus-server` runs **degraded rather than fatal**
-(`nodus_server.c:2881-2943`, the `WITNESS MODULE INIT FAILED — THIS NODE IS
+(`nodus_server.c:2477-2541`, the `WITNESS MODULE INIT FAILED — THIS NODE IS
 RUNNING DEGRADED` block). The split `nodus-witness` is the opposite on purpose: it
 exits 1 and its unit restarts it (decision item 11). See §15, *Witness startup and
 chain-database faults*.
@@ -3593,7 +3594,7 @@ refuse, nothing changed. The layout's units are stopped, binaries installed atom
 | 4001 | TCP | Client connections (T2) + circuit relay |
 | 4002 | TCP | Inter-node: replication, heartbeat, circuit forwarding |
 | 4003 | TCP | Legacy channel service; listener compiled out by `NODUS_CHANNELS_DISABLED` in the repository CMake target |
-| 4004 | TCP | Witness BFT (T3) |
+| 4004 | TCP | Witness consensus: the ported cometbft p2p layer (no tier-3 envelope) |
 
 ### Identity Management
 
@@ -3635,7 +3636,7 @@ to `/usr/local/bin/`, and restarts the systemd service.
 
 ### Test Suite
 
-~125 test source files / 200+ ctest entries today (see `nodus/CLAUDE.md` Test Coverage for the current map). The table below is the foundational-era snapshot:
+~379 test source files / 370 ctest entries today (`ctest -N`) (see `nodus/CLAUDE.md` Test Coverage for the current map). The table below is the foundational-era snapshot:
 
 | Test File | Module Tested | Test Count |
 |-----------|---------------|------------|
@@ -3653,7 +3654,6 @@ to `/usr/local/bin/`, and restarts the systemd service.
 | `test_client.c` | Client SDK | ~8 |
 | `test_server.c` | Server integration | ~7 |
 | `test_tier3.c` | T3 (DNAC BFT) protocol encode/decode — 18 legacy sections + 8 cometbft envelope sections (R3 W3 C2b: method table incl. retired 28-34 → NULL/0, round trip × 5 verbs, strict `{m: bstr}` key set with a control first, ceiling at `m_cap` accepted through the real encoder AND through a hand-built frame, `m_cap+1` refused by the decoder's pass-2 cap (the hand-built frame is proven to fit first), verify wrong key, the universal negative-integer pin, the max_msg_size table, the MEASURED envelope overhead ≤ 8192, the mempool ceiling pin against `cmt_memr_get_channels`) | 26 |
-| `test_cmt_net.c` | The transport glue over the witness peer table (R3 W3 C2b) — see the tests tree above; 8 cases | 8 |
 | `test_witness_verify.c` | TX verification (hash, sig, balance) | ~10 |
 
 ### Integration Tests
@@ -3728,6 +3728,11 @@ the same names and their result types; libdna's `dnac_witness_replay`,
 `nodus_witness_block_get` and `nodus_witness_nullifier_exists` stay (consensus callers).
 
 ### cometbft envelope verbs 35-39 and the transport glue (R3 W3 C2b, 2026-09-16 — protocol version 7)
+
+> **Status: history.** The tier-3 envelope with verbs 35-39, `NODUS_T3_BFT_PROTOCOL_VER`, the
+> glue `src/witness/nodus_witness_cmt_net.{h,c}` and its NETSTATS counters were deleted on
+> 2026-09-27 (nodus 0.20.0, commit `1e9285922`); witness traffic on 4004 now uses the ported
+> cometbft p2p layer (section "The 4004 p2p port" below). The text keeps the 2026-09-16 design.
 
 The wave-1 Tendermint verbs 28-34 (field-by-field CBOR copies of the nine reactor messages,
 with `shared/dnac/tm_bounds.h`) are RETIRED — deleted, the numbers never reused (D-16 rev 5).
@@ -3952,6 +3957,11 @@ transaction per node at block capacity trial B,
   README, "The TPS bench").
 
 ### cometbft @709fd12b literal port — R1 types layer (`shared/dnac/cmt_*`, DORMANT, zero consumers)
+
+> **Status: history.** "DORMANT" and "zero consumers" in this and the following R1–R3 sections
+> describe the code on the dates given. Since R3 W3 the port is the running consensus, and the
+> reference pin moved from cometbft v0.38.19 (`709fd12b`) to v0.38.27 (blocks below the HF-11
+> height keep the v0.38.26 block-time median).
 
 On 2026-09-09 the Tendermint migration became a function-by-function port of cometbft
 v0.38.19 (commit `709fd12b`, `BlockProtocol` 11) into C under `shared/dnac/cmt_*`
@@ -4414,7 +4424,7 @@ per-epoch digest enters `system_state_root` through a NEW leg.
   `consecutive_missed_epochs` is SET (not conditionally incremented via
   two separate UPDATEs) to `miss ? +1 : 0` for evaluated rows, `0` for
   every other bonded row. Two consecutive misses
-  (`DNAC_AUTO_RETIRE_EPOCHS`, 3 → 2, `dnac.h:255`), weight floor
+  (`DNAC_AUTO_RETIRE_EPOCHS`, 3 → 2, `dnac.h:326`), weight floor
   permitting → AUTO_RETIRED, `active_count -= retire_count`.
 - **D-11 — AUTO_RETIRED graduates the SAME way RETIRING does, deferred
   until it actually leaves the effective set (round 5).**
@@ -4628,7 +4638,7 @@ recipient).
   `DNAC_UNDELEGATE_LOCK_EPOCHS` = 12, `dnac/include/dnac/dnac.h:172`,
   decision §1 "Delegator bekleme süresi 12 epoch"). `L(h)` — the power
   exit boundary — is pinned in ONE function,
-  `nodus_v2_power_exit_boundary` (`nodus_witness_v2_epoch.c:1473`):
+  `nodus_v2_power_exit_boundary` (`nodus_witness_v2_epoch.c:2636`):
   `nb(h) = ⌈h/E⌉·E` (h itself at a boundary, because a block's
   transactions run before its boundary), `L(h) = nb(h) + 2E` since P3
   (the change enters copy(nb), is first used by the selection at nb+E,
@@ -4650,7 +4660,7 @@ recipient).
 - **P2-7 — payday.** When `(H / E) % payout_interval_epochs == 0`
   (the committed genesis document's value; 24 on a chain with no stored
   document, a FAULT on a version-3 successor without one —
-  `nodus_witness_v2_payout_interval`, `:420`) every accrual row, owner_fp
+  `nodus_witness_v2_payout_interval`, `nodus_witness_v2_econ.c:674`) every accrual row, owner_fp
   ASC, becomes one CORE UTXO through the typed effect path (owner = fp
   hex, unlock 0, tx_hash = `settlement_tx_hash(H)`, nullifier kind 0x22
   `NODUS_V2_SETTLE_KIND_ACCRUAL`, index 400 + rank) and the table is
@@ -5589,8 +5599,8 @@ reservation), and the version bump makes a generation-1 SYSTEM envelope fail pre
 cheaply after the switch. Descriptor names, runtime kind and ABI, hooks and auth allowlists
 are the same in both generations. `nodus_domain_runtime_t.generation` says which generation
 an entry is (`NODUS_RT_GEN_1`, `NODUS_RT_GEN_2`, `NODUS_RT_GEN_MAX` = 2 at HF-4; since Nodus EVM
-`NODUS_RT_GEN_MAX` is 3 = `NODUS_RT_GEN_EVM` in a build with `NODUS_EVM_ENABLED` and stays 2
-otherwise, `nodus_witness_runtime.h:211-215` — see "Nodus EVM (HF-5, v0.24.0)"); it is not hashed and
+`NODUS_RT_GEN_MAX` is 8 = `NODUS_RT_GEN_GOV` in a build with `NODUS_EVM_ENABLED` and stays 2
+otherwise, `nodus_witness_runtime.h:386-388` — see "Nodus EVM (HF-5, v0.24.0)"); it is not hashed and
 not an identity axis, and a synthetic test runtime leaves it 0, which every "generation ≥ 2"
 gate reads as "not generation 2" (the fail-closed direction). Lookups:
 - `nodus_runtime_builtin_table` = generation 1 ONLY (SYSTEM then CORE, exactly the two
@@ -5882,7 +5892,7 @@ composition tag stays `"NDS.CORE.v2"`.
   `get`, `listen`, …) do not check. **nodus-light** (`tools/nodus-light.c`
   `light_compat_check` / `light_compat_judge`): at start on the primary and on each node-list
   refresh on the node the refresh asks, one `dnac_ruleset_info`; the outcome of
-  `nodus_ruleset_compat` against `NODUS_LIGHT_GEN_MAX` (= `NODUS_RT_GEN_ROOTS`, a header macro:
+  `nodus_ruleset_compat` against `NODUS_LIGHT_GEN_MAX` (= `NODUS_RT_GEN_GOV`, a header macro:
   `nodus_runtime_generation_count` does not link into the Windows build, and a build without
   `NODUS_EVM_ENABLED` — every Windows build — compiles generations 1-2 only; the EVM build
   `_Static_assert`s `NODUS_RT_GEN_MAX == NODUS_LIGHT_GEN_MAX`, so a new generation stops the
@@ -5927,7 +5937,7 @@ margin. `name register` builds through the shared library `src/client/nodus_v2_n
 too. The offline `v2-envelope chain-config --db` takes the same two facts from its local
 database (`cli_local_ruleset_facts`), and the msig sign / combine paths judge an export with
 the CORE generation its own leg names (`cli_core_runtime_for_env`). The generated pins header
-carries every generation (`NODUS_PIN_GEN_COUNT` 2; generation 1 = the unprefixed `NODUS_PIN_*`
+carries every generation (`NODUS_PIN_GEN_COUNT` 8; generation 1 = the unprefixed `NODUS_PIN_*`
 set, generation 2 = `NODUS_PIN_G2_*`); readers `nodus_v2_pins_generation_count`,
 `nodus_v2_pins_tuples`, `nodus_v2_ruleset_from_pins_gen` and
 `nodus_v2_stake_ruleset_from_pins_gen` take the generation; `nodus_v2_ruleset_from_pins` /
@@ -6123,7 +6133,7 @@ with `stdc++`, `:956-958`) — the one C++ exception, k1 operator item 5.
 - *The generation.* `NODUS_RT_GEN_EVM` = 3 = SYSTEM v8 (a meter policy that prices ops 1..9),
   CORE v6 (rule 9 EVMFUND, the reserve in the supply leaf and the invariant), EVM v2
   (`runtime.h:173-180`); it is built on `NODUS_RT_GEN_EVM_BASE` = generation 2
-  (`runtime.h:207-211`); `NODUS_RT_GEN_MAX` is 3 under `NODUS_EVM_ENABLED`, else 2
+  (`runtime.h:207-211`); `NODUS_RT_GEN_MAX` is 8 (`NODUS_RT_GEN_GOV`) under `NODUS_EVM_ENABLED`, else 2
   (`runtime.h:212-222`). The EVM
   ruleset identity (version 2 + the 64-byte hash a client binds, `6af8346d…4bf4465f`, E4 of the
   oracle below) is a header constant, re-derived by `nodus_witness_runtime_selfcheck` on every
@@ -6283,7 +6293,9 @@ stays there, locked, and counts in `wei_live`.
   bridge ops reserve nothing beyond the read). So the failure path can never run out of units.
   `DNA_METER_EVM_W_GAS` = 1, `DNA_METER_EVM_FAIL_RESERVE` = 4 096 units, the failure result = 1
   effect of ≤ 287 bytes, stream caps 16 384 effects / 4 MiB (`shared/dnac/res_meter.h:425-455`)
-  — **all compiled placeholders pending the measurement gate**. On a bounded per-domain budget
+  — compiled constants, accepted unmeasured by the HF-5 activation decision (2026-10-06,
+  `docs/plans/decisions/2026-10-06-hf5-evm-activation.md` item 3; a change needs a new hard
+  fork). On a bounded per-domain budget
   (impossible for the EVM domain from HF-3 on) a failure path that does not fit is a refusal of
   the item (`:2125-2139`, the code's own "HONEST LABEL").
 - *Receipts.* The receipt of the applied outcome is hashed — `SHA3-512` over `"NDS.EVMRCPT.v1\0\0"
@@ -6478,9 +6490,11 @@ item 2, "OLDUĞU GİBİ onaylanır"; status line "ONAYLI — operatör: evet gon
 **What is NOT done.**
 - **The gas values.** `NODUS_RT_EVM_TX_GAS_CAP` = 30 000 000, the param-15 default and range,
   the read caps (`NODUS_RT_EVM_READS_BASE`, `NODUS_RT_EVM_MAX_READ_BYTES` = 32 MiB), `w_gas`,
-  FAIL_RESERVE, the stream caps, the ticket gas and the RPC budget are compiled placeholders
-  (`runtime.h:588-612`, `res_meter.h:425-455`); the voted `EVM_BLOCK_GAS_LIMIT` and the per-tx
-  cap are chosen by the operator from the measurement gate at the vote (design §8, §15 item 3;
+  FAIL_RESERVE, the stream caps, the ticket gas and the RPC budget are compiled constants
+  (`nodus_witness_runtime.h`, `res_meter.h:425-455`). The HF-5 activation decision (2026-10-06,
+  item 3) accepted them unmeasured as they are; changing one needs a new hard fork. The block
+  gas limit (param 15) defaults to 30 000 000 and can be changed by vote. The design text
+  had planned a measurement gate before the vote (design §8, §15 item 3;
   red-team 2 summary items 2-3 — a receipt over the 5 MiB frame becomes reachable around
   50-55 M gas per transaction, an unverified estimate there). Since the per-tx cap is part of
   D, changing it changes the vote value.
@@ -7216,7 +7230,7 @@ The caller of a non-ledger source vouches that each 0-answer is the canonical ha
 answers the same until the build is freed, discarded or finished (the contract; nothing enforces it).
 
 **P-B4 — the file layer.** `nodus/src/storage/nodus_fs.{h,c}` (common source list,
-`nodus/CMakeLists.txt:149`): open (write-truncate / read-write-create / read), close, positional
+`nodus/CMakeLists.txt:175`): open (write-truncate / read-write-create / read), close, positional
 write-all / read-all with 64-bit offsets, one read, fsync, size, truncate, directory sync, rename-replace,
 unlink-if-exists, exists, is-dir, mkdir, mkdir -p. On Linux / Android each is the call, flags and mode
 (0600 files, 0700 directories) the segment code issued before — the one change: `nodus_fs.c` is compiled
@@ -7230,8 +7244,8 @@ code is mapped (`ENOENT`, `EEXIST`, `EACCES`, `EBUSY` for a pending delete, `ENA
 
 **What is portable, what is Linux-only.** `nodus_witness_storage_segment.c` — the layout, the build from
 verified pieces, the resume scan, the atomic publish, the reader, the deletion — moved to the COMMON
-source list (`nodus/CMakeLists.txt:354`) and compiles for Windows. Its store- / witness-backed half moved
-to `nodus_witness_storage_segment_export.c`, in the Linux-only list (`nodus/CMakeLists.txt:765` as of P-B2):
+source list (`nodus/CMakeLists.txt:451`) and compiles for Windows. Its store- / witness-backed half moved
+to `nodus_witness_storage_segment_export.c`, in the Linux-only list (`nodus/CMakeLists.txt:878` as of P-B2):
 `nodus_seg_store_has`, `nodus_seg_export_step` (export from this node's block store),
 `nodus_seg_valset_from_store` (validators(k·17280) from the state store) and `nodus_seg_probe_sample`
 (the 0x72 sample from a held file, through the witness's probe module). The declarations stay in one
@@ -7325,10 +7339,10 @@ opens no socket, reads no clock, writes no file. Memory: (P + 1) × 64 bytes (1.
 one answer buffer — heap only; a restart starts the pass again.
 
 **Portable.** The light node runs on Windows, so the list and the 0x73 wire it speaks are in the COMMON
-source list (`nodus/CMakeLists.txt:359`, `:365`): the wire's encode / decode (`nodus_stfetch_req_*`,
+source list (`nodus/CMakeLists.txt:462`, `:456`): the wire's encode / decode (`nodus_stfetch_req_*`,
 `nodus_stfetch_ans_*`, the shape rule and the field rule `nodus_stfetch_req_valid`, formerly a file-static)
 moved unchanged out of `nodus_witness_storage_fetch.c` into `nodus_witness_storage_fetch_wire.c`; the serving
-side (the piece from a block / state store or a held file, the admission) stays Linux-only (`:766`).
+side (the piece from a block / state store or a held file, the admission) stays Linux-only (`:879`).
 
 **Not here.** No caller yet: the light node's 0x73 transport (the 4004 host on Windows), its assignment and
 its serving of 0x72 / 0x73 wait for HF-7 (K25-7); no `nodus-light` command (it speaks 4001 only and has no
@@ -10257,7 +10271,7 @@ numbered register row (R-P2P-n) in the local design doc
   `nodus_witness_cmt_net.c`, `nodus_witness_peer.{c,h}`, the DHT
   `nodus:pk` roster and the chain-quorum quarantine are deleted.
   `NODUS_T3_BFT_PROTOCOL_VER` is deleted (last value 7); the p2p protocol
-  version is `CMT_P2P_PROTOCOL_VERSION` 8 (`cmt_p2p_nodeinfo.h:83`).
+  version is `CMT_P2P_PROTOCOL_VERSION` 8 (`cmt_p2p_nodeinfo.h:85`).
 - **Handshake (R-P2P-9, operator-approved).** The reference's X25519/ed25519/
   merlin/HKDF-SHA256 become: ML-KEM-1024 encapsulation to the responder's
   static key (`nodus.mlkem_*`), one SHA3-512 transcript tagged
@@ -10418,7 +10432,7 @@ Governing record: `docs/plans/decisions/2026-10-19-kurultay-26b-summary.md` (loc
 APPROVED by the operator 2026-10-19, order N1 → N3); design
 `docs/plans/2026-10-19-net-layer-design.md` rev 1 §9 and the N1 review outcome §10 (local).
 Files: `nodus/src/net/nodus_net_poll.{h,c}` (in the common `NODUS_SOURCES` list,
-`nodus/CMakeLists.txt:134-137`, so it compiles on every platform); function reference:
+`nodus/CMakeLists.txt:160-163`, so it compiles on every platform); function reference:
 `messenger/docs/functions/transport.md` "Nodus network readiness layer".
 
 **What it is.** One portable answer to "which registered sockets are ready for what", plus
@@ -10458,9 +10472,8 @@ registered `NODUS_NET_OUT | NODUS_NET_IN | NODUS_NET_CONNECT` (the Linux arm str
 `NODUS_NET_IN`; `nodus_p2p_io_wait` waits through `nodus_net_poll_wait(…, evs, 64)` (batch 64
 unchanged, `:455`, `:482`); the worker's wake is `nodus_net_poll_wake(&p->io.poll)` (`:885`);
 the connect probe is `nodus_net_probe_connect` (`:707-738`; Windows arm `:712`, Linux arm `:723`). Since N3 the host file is in the
-common source list (`nodus/CMakeLists.txt:138-143`) and compiles for Windows; the witness
-bindings `nodus_witness_p2p.c` stay in the `if(NOT WIN32)` list (`nodus/CMakeLists.txt:620`,
-`:704`). `nodus_tcp`, `nodus_udp`, the DHT server's bf set and the
+common source list (`nodus/CMakeLists.txt:164-169`) and compiles for Windows; the witness
+bindings `nodus_witness_p2p.c` stay in the `if(NOT WIN32)` list (`nodus/CMakeLists.txt:833`, inside `if(NOT WIN32)` from `:745`). `nodus_tcp`, `nodus_udp`, the DHT server's bf set and the
 4002 inter-node dialer do NOT use the layer yet — they move in packages N2a (tcp / client SDK /
 inter-dial) and N2b (udp / bf), each merging alone (design §9 R8). The witness-free 4004 host
 is package N3 (next subsection). Design §10 moved three Windows gaps of the 4004 host from N1
@@ -10505,8 +10518,8 @@ without `_del`), up to `cap` registered handles that `getsockopt(SO_TYPE)` answe
 **Known gap — a reused handle value.** A handle VALUE that Windows has already reused for a new
 socket passes the `SO_TYPE` check and is not evicted (`nodus_net_poll.c:691-693`,
 `nodus_net_poll.h:200-201`). The known source of "closed without `_del`" is
-`nodus_client_force_disconnect`, which closes the socket outside the transport (root `BUGS.md`
-C-06). Per design §10, fixing C-06 is the gate before package N2a moves `nodus_tcp` onto the
+`nodus_client_force_disconnect`, which closes the socket outside the transport (root `FIXED.md`
+C-06, closed). Per design §10, fixing C-06 is the gate before package N2a moves `nodus_tcp` onto the
 layer. Today no Windows caller of the layer exists, so the gap is not reachable.
 
 **Connect probe and its Linux-only caller.** `nodus_net_probe_connect` returns > 0 finished,
@@ -10527,7 +10540,7 @@ Wine's emulation; native Windows has not been seen. The fair rotation replaces K
 "every ready socket at once" by the operator's word (2026-10-20).
 
 **Test.** `test_net_poll` (9 cases, `main` at `nodus/tests/test_net_poll.c:629-643`; ctest `TIMEOUT 120`
-as a hang guard only, `nodus/CMakeLists.txt:2219-2224`) exercises the Linux epoll arm:
+as a hang guard only, `nodus/CMakeLists.txt:2603-2608`) exercises the Linux epoll arm:
 add / mod / del, level vs edge, `RDHUP` / `HUP` / `ERR` kept apart, the wake from another
 thread (a wait without limit, which only the wake can end) and its drain, a wake and a ready
 socket in one wait, the connect probe (refused and succeeded), the wait cap (2 of 3; 64
@@ -10544,7 +10557,7 @@ Governing records: `docs/plans/decisions/2026-10-19-kurultay-26b-summary.md` (lo
 does not change; `docs/plans/decisions/2026-10-16-kurultay-25-summary.md`), the 4004 port
 records of `docs/plans/decisions/2026-09-26-witness-port-session.md`; design
 `docs/plans/2026-10-19-net-layer-design.md` §11 (local). Files:
-`nodus/src/net/nodus_p2p_host.{h,c}` (common source list, `nodus/CMakeLists.txt:138-143`);
+`nodus/src/net/nodus_p2p_host.{h,c}` (common source list, `nodus/CMakeLists.txt:164-169`);
 function reference: `messenger/docs/functions/transport.md` "Nodus witness-free 4004 host".
 
 **What moved, what stayed.** The part of the 4004 host that needs no witness moved out of
@@ -10703,7 +10716,7 @@ this: the nodus-storage gate FORBIDS the global symbol `nodus_p2p_host_init`
 (`nodus/tests/storage_linked.cmake:30-43`), and the nodus-witness gate REQUIRES it
 (`nodus/tests/split_linked.cmake:31-38`).
 
-**Test.** `test_p2p_host` (`nodus/tests/test_p2p_host.c`; ctest `nodus/CMakeLists.txt:2272-2280`):
+**Test.** `test_p2p_host` (`nodus/tests/test_p2p_host.c`; ctest `nodus/CMakeLists.txt:2668-2670`):
 two witness-free hosts with fresh REAL ML-DSA-87 / ML-KEM-1024 identities and an all-NULL
 policy on 127.0.0.1 (kernel-chosen ports), PEX off; the persistent dial connects with
 key-derived IDs; a caller's reactor on test channel 0x7E carries a 37-byte and a 1500-byte
@@ -11222,17 +11235,17 @@ accepts it for all three commands, `parse_args` `:395-398`.)
 **Options** (`parse_args`, `:383-455`; constants `:103-161`):
 - `--data DIR` — required; `run` creates DIR if missing (`:947-951`). The store is
   `DIR/light.db` (`NODUS_LIGHT_STORE_FILE`), one SQLite file whose store prefix is the
-  32-byte chain id, so a file is bound to one chain (`:48-50`).
+  32-byte chain id, so a file is bound to one chain (`:137-138`, `:251`).
 - `--trust-height H` (≥ 1) and `--trust-hash HEX` (128 hex = the SHA3-512 header hash of
   block H) — `run` only, and only together (`:399-406`, `:440-443`, `:938-945`).
 - `--node host:port:pinfp` — repeatable, at most `NODUS_LIGHT_MAX_NODES` = 16; parsed from
   the right so a host may contain colons; the pin is 128 hex (SHA3-512 of the node's
   server key). With no `--node` the compiled default table is used. At least
   `NODUS_LIGHT_MIN_NODES` = 2 (a primary and one witness; the library refuses zero
-  witnesses and item 9 needs two agreeing identities) (`:153-156`, `:285-320`,
+  witnesses and item 9 needs two agreeing identities) (`:247-248`, `:285-320`,
   `:408-422`, `:444-453`).
 - `--interval S` — seconds between `Update` calls, 1..86400, default 10
-  (`NODUS_LIGHT_DEFAULT_INTERVAL_S`, `NODUS_LIGHT_MAX_INTERVAL_S`, `:144-146`,
+  (`NODUS_LIGHT_DEFAULT_INTERVAL_S`, `NODUS_LIGHT_MAX_INTERVAL_S`, `:237-238`,
   `:423-430`).
 - `--chain-id HEX` — 64 hex (32 bytes); default the compiled testnet chain
   `a48d1a78…6114` (`NODUS_LIGHT_CHAIN_ID_HEX`, `nodus_light_checkpoint.h:47-49`). Another
@@ -12000,7 +12013,7 @@ implemented); the compositions are this project's, SELF-CONSISTENT with the inde
 SELF-CONSISTENT — they rest on the plan's rule "only ruleset_version bumped"). The client pins table (`nodus_v2_spend.c`), the
 ruleset switch list in the handlers and `nodus-light` follow generation 6 (commit `41ed2f152`).
 
-**The vote: param 24 `RULESET_GEN_TRIE`** (`dnac.h:975-1006`, id 24; `DNAC_CFG_PARAM_MAX_ID` = `DNAC_CFG_STORAGE_COPIES` = 25). Scalar rule
+**The vote: param 24 `RULESET_GEN_TRIE`** (`dnac.h:975-1006`, id 24; `DNAC_CFG_PARAM_MAX_ID` was `DNAC_CFG_STORAGE_COPIES` at HF-9; now `DNAC_CFG_RULESET_GEN_GOV` = 25). Scalar rule
 (`nodus_witness_chain_config.c:891`): EXACTLY `DNAC_CFG_RULESET_GEN_TRIE_D` = **D6 = `0x1f12a7f0b824ae45`** (decimal 2239036617079959109,
 `dnac.h:1615`, owner K8). D6 = the first 8 bytes big-endian, top bit cleared, of the HF-6 ROLEGEN constructor `dna_rolegen_vote_digest`:
 SHA3-512(TAG16 `"NDS.ROLEGEN.v1"` ‖ u32 BE 6 ‖ u32 BE 5 ‖ generation-6 SYSTEM ruleset_hash[64] (v12) ‖ generation-6 CORE ruleset_hash[64] (v11) ‖
@@ -12159,7 +12172,7 @@ only `ruleset_version` moved (SYSTEM 12 → 13, CORE 11 → 12: `nodus_ruleset_p
 13, `NODUS_PIN_G7_CORE_RULESET_VERSION` 12); neither the rule lists, the type lists nor the policy lists changed — the
 version bump is itself the rule (every generation-6 envelope carries the old ruleset hash and is refused from A),
 and generation 7, like 3-6, exists only in an EVM-enabled build (`NODUS_RT_GEN_MAX`). `NODUS_PIN_GEN_COUNT` is 7 for
-clients. Param 26 is `DNAC_CFG_RULESET_GEN_SLASH` = `DNAC_CFG_PARAM_MAX_ID` (`dnac.h`, mirrored `CC_PARAM_RULESET_GEN_SLASH`
+clients. Param 26 is `DNAC_CFG_RULESET_GEN_SLASH` = 26, `DNAC_CFG_PARAM_MAX_ID` at HF-10, now GOV (`dnac.h`, mirrored `CC_PARAM_RULESET_GEN_SLASH`
 in `nodus_witness_chain_config.c`, pinned by static asserts). Its value is exactly **D7**, `DNAC_CFG_RULESET_GEN_SLASH_D`:
 the first 8 bytes big-endian, top bit cleared, of the ROLEGEN constructor `dna_rolegen_vote_digest(7, 6, SYSTEM-gen-7
 hash, CORE-gen-7 hash, spec version 1, Foundation owner, 6 constants)` — a 272-byte preimage (the HF-6 / HF-7 / HF-9
@@ -12238,7 +12251,7 @@ validator-set root (L7), domain registry, manifest, attendance (L8), treasury, s
 stmem — the twelve legs of SYS v7 in v7 order with the first three replaced as named — then slash-record root (L11) and
 committed-evidence root (L12). Selected only by a SYSTEM runtime of generation ≥ 7; the per-block full scan of
 validators, delegations and `chain_config_history` ends from the edge. CORE's composition is unchanged. The proof
-service's leg range is 1..13 from the SLASH generation (`NODUS_STATE_PROOF_LEGS` 13, `NODUS_STATE_PROOF_KEY_MAX` 128;
+service's leg range is 1..13 from the SLASH generation (`NODUS_STATE_PROOF_LEGS` is 15 since HF-11, legs 14-15 from the GOV generation; `NODUS_STATE_PROOF_KEY_MAX` 128;
 `dna_v2_state_proof_cp_verify_v8` over the SYS v8 sequences: leg 9 position 0, leg 10 position 1, leg 11 position 12,
 leg 12 position 13, leg 13 position 2); the service itself is still enabled by no production code (see HF-9 above).
 The supply check reads the trigger-kept `v2_validator_totals` instead of summing `validators` (S21).
@@ -12424,7 +12437,7 @@ verifies the evidence itself and, if valid, the penalty above lands on the valid
 trusting period is a time limit and the evidence window N is a block count (N = 83 E − 1 blocks); the node does not claim
 that they coincide — at the 60 480-block / 3.5-day pace recorded in K25-2, N ≈ 3.4 days exceeds 48 h, but if blocks run
 faster, evidence of an attack inside the trusting period can already be expired. `nodus-light`'s `NODUS_LIGHT_GEN_MAX` is
-generation 7; `nodus-light` still computes no state root.
+generation 8 (`NODUS_RT_GEN_GOV`); `nodus-light` still computes no state root.
 
 **Client builders** (`nodus/include/nodus/nodus_v2_spend.h`, `nodus_v2_{spend,msig,name,stake,evm}.c`, the wallet module
 `web-wallet/crypto/nodus-send-wasm.c` and its built `web-wallet/src/nodus/send.wasm`, shared by the web wallet, Connect and
@@ -12532,8 +12545,8 @@ original schema milestone.
 ### Witness startup and chain-database faults
 
 A node scans its data directory for `witness_<chain_id>.db` at startup
-(`nodus_witness_scan_chain_db`, `nodus_witness.c:835`). That scan has **three**
-outcomes, not two (`:831-833`):
+(`nodus_witness_scan_chain_db`, `nodus_witness.c:1470`). That scan has **three**
+outcomes, not two (`:1466-1468`):
 
 | Code | Meaning | What the node does |
 |---|---|---|
@@ -12542,34 +12555,36 @@ outcomes, not two (`:831-833`):
 | `NODUS_W_SCAN_UNUSABLE_PERMANENT` (−3) | a chain database is present and permanently unusable, the post-open integrity gate refused it, or the data directory itself could not be read | **refuse witness init** |
 
 The chain id is parsed from the **filename** and installed *before* the open
-(`:926`), so a node whose open fails still holds the identity it had. Only
+(`:1561`), so a node whose open fails still holds the identity it had. Only
 `ABSENT` prints `no chain DB found — pre-genesis state`; every other non-zero
 return prints an explicit `REFUSING START` block naming which class it was and
-returns −1 (`:1344-1367`). The reason is not severity theatre: a node that
+returns −1 (`:3112-3135`). The reason is not severity theatre: a node that
 believes it is pre-genesis enters bootstrap, and a bootstrapping node may
 create a chain database or adopt a peer's genesis **beside the chain it
 already has and cannot see**.
 
 **Error classes are separated on the sqlite PRIMARY code (`rc & 0xff`)**, so an
 extended code such as `SQLITE_BUSY_RECOVERY` classifies as `SQLITE_BUSY`
-(`witness_db_err_class`, `:338-353`):
+(`witness_db_err_class`, `:534-548`):
 
 - **transient** — `SQLITE_BUSY`, `SQLITE_LOCKED`, `SQLITE_IOERR`,
   `SQLITE_FULL`, `SQLITE_CANTOPEN`, `SQLITE_NOMEM`, `SQLITE_PROTOCOL`. Retried
   up to `NODUS_W_DB_OPEN_ATTEMPTS` (3) times, each attempt carrying
   `NODUS_W_DB_BUSY_TIMEOUT_MS / 3` of busy timeout so the **aggregate** lock
   wait is unchanged at `NODUS_W_DB_BUSY_TIMEOUT_MS`
-  (`nodus/include/nodus/nodus_types.h:241`, 5000 ms), with a fixed 250 ms pause
-  between attempts (`:404-407`, `:549-589`).
+  (`nodus/include/nodus/nodus_types.h:344`, 5000 ms), with a fixed 250 ms pause
+  between attempts (`:603`, `:889-925`).
 - **permanent** — `SQLITE_NOTADB`, `SQLITE_CORRUPT`, `SQLITE_PERM`,
   `SQLITE_AUTH` and anything the build does not recognise. **Never retried** —
   an unrecognised code fails closed rather than looping.
 
 **A failed witness init does not kill the process.** `nodus_server_init` opens
-the witness through `nodus_chain_backend_inproc_open` (`nodus_server.c:3030-3035`);
-when it returns -1 the backend has already freed the witness and left
-`srv->chain` NULL, and init continues (`:3036-3102`); only -2 (out of memory)
-fails init (`goto fail`) — nodus is
+the witness through the chain backend: in the combined binary `be->chain_open`
+(the in-process backend, `nodus_server.c:2468-2472`), in split mode
+`nodus_chain_backend_ipc_open` (`:2450`). When the in-process open returns -1 the
+backend has already freed the witness and left `srv->chain` NULL, and init continues
+after the degraded-node block (`:2477-2539`); only -2 (out of memory) fails init
+(`goto fail`, `:2473-2476`) — nodus is
 dual-role, the DHT half is unaffected, and exiting would spend the
 `StartLimitBurst=3` budget described in §13 and retire the DHT role too. The
 node is therefore **degraded, and says so loudly**: a multi-line `ERROR:` block
@@ -12579,16 +12594,16 @@ the cause is named, and that the process is deliberately not exiting.
 Witness-less operation is a defined mode, not a latent crash: every server
 call into the chain goes through `srv->chain` (the S1 chain backend, §10
 "Component split") and each is guarded by `if (srv->chain)` — the loop tick
-(`nodus_server.c:3271-3272`), the `status` chain fields (`:963-964`),
-`dnac_cc_collect` (`:2113`), the genesis-marker write (`:3152`), the 4004 port
-log (`:3202-3203`) and close (`:3339-3342`); a post-auth `dnac_*` method on a
+(`nodus_server.c:2728-2729`), the `status` chain fields (`:877-878`),
+`dnac_cc_collect` (`:1352`, `:1366`), the genesis-marker write (`:2594-2597`,
+`:2741-2749`) and close (`:2808-2811`); a post-auth `dnac_*` method on a
 node with no chain is answered with `NODUS_ERR_PROTOCOL_ERROR` "witness module
-not enabled" (`:2122-2137`). A witness-less node opens no port 4004 at all —
+not enabled" (`NODUS_CHAIN_NO_WITNESS_MSG`, `:1377-1392`). A witness-less node opens no port 4004 at all —
 the p2p host lives inside the witness (P2P-PORT F5 deleted the tier-3
 dispatcher `nodus_witness_dispatch_t3` and its two server call sites,
-`nodus_witness.c:2833-2843`). The witness entry points keep their own NULL
-checks (`nodus_witness_tick`, `nodus_witness.c:2767`;
-`nodus_witness_dispatch_dnac`, `:2849`).
+`nodus_witness.c:3353-3362`). The witness entry points keep their own NULL
+checks (`nodus_witness_tick`, `nodus_witness.c:3258`;
+`nodus_witness_dispatch_dnac`, `:3365`).
 
 ---
 
