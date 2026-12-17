@@ -118,7 +118,7 @@ The repository does not claim an independently validated cryptographic module.
 
 ### Download
 
-Pre-built binaries: **[GitLab Releases](https://gitlab.cpunk.io/cpunk/dna/-/releases)**
+Pre-built binaries are not distributed at present; build from source below.
 
 ### Build from Source
 
@@ -248,8 +248,7 @@ cd messenger
 
 ## Links
 
-- **GitLab (Primary):** https://gitlab.cpunk.io/cpunk/dna
-- **GitHub (Mirror):** https://github.com/nocdem/dna
+- **GitHub:** https://github.com/nocdem/dna
 - **Website:** https://nodusnetwork.io
 - **Telegram:** [@chippunk_official](https://t.me/chippunk_official)
 

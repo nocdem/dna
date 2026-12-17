@@ -567,7 +567,6 @@ export ANDROID_NDK=/path/to/ndk
 
 ### Support
 
-- GitLab: https://gitlab.cpunk.io/cpunk/dna
 - GitHub: https://github.com/nocdem/dna
 - Telegram: @chippunk_official
 

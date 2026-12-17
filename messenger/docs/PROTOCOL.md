@@ -951,4 +951,4 @@ See `docs/functions/calls.md`.
 ---
 
 **Maintained by:** DNA Connect Team
-**Repository:** https://gitlab.cpunk.io/cpunk/dna
+**Repository:** https://github.com/nocdem/dna

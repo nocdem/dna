@@ -249,8 +249,7 @@ rules. Read the current chain parameters before registering.
 - **Web Wallet:** https://wallet.nodusnetwork.io
 - **Scan:** https://scan.nodusnetwork.io
 - **Wiki:** https://wiki.nodusnetwork.io
-- **GitLab (Primary):** https://gitlab.cpunk.io/cpunk/dna
-- **GitHub (Mirror):** https://github.com/nocdem/dna
+- **GitHub:** https://github.com/nocdem/dna
 - **Telegram:** [@chippunk_official](https://t.me/chippunk_official)
 
 ---

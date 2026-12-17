@@ -45,7 +45,7 @@ Co-Authored-By: Claude <noreply@anthropic.com>
 **Commit Types:** `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `debug`
 
 **Tags and release scope:**
-- `[BUILD]` applies only to changes touching the messenger/app build under root `CLAUDE.md`; the CI workflow also has an explicit GitLab web-trigger path.
+- `[BUILD]` applies only to changes touching the messenger/app build under root `CLAUDE.md`; its CI file `.gitlab-ci.yml` ran on the GitLab server retired on 2026-12-07.
 - `[RELEASE]` / `[ENFORCED]` are legacy markers from the historical guide. `release` / `release enforced` commands are retired; these markers do not establish a supported release flow or permission to deploy.
 - A push is not a release. Nodus version-title convention is `release(nodus): <version>`; root `CLAUDE.md` states that a Nodus release flow is future work.
 
@@ -74,27 +74,14 @@ Co-Authored-By: Claude Opus 4.7 (1M context) <noreply@anthropic.com>
 
 ---
 
-## Push to Both Repos (Authorised Deliveries)
+## Push (Authorised Deliveries)
 
-For a delivery already authorised under root `CLAUDE.md` **PERMISSIONS AND BUDGET**, its authorised session pushes to **both** GitLab and GitHub, **GitLab FIRST** (CI runs there). Subagents never push. Existing permission remains valid within its stated scope; verify the outgoing commits belong to that delivery before pushing:
+For a delivery already authorised under root `CLAUDE.md` **PERMISSIONS AND BUDGET**, its authorised session pushes to GitHub only. GitLab was retired on 2026-12-07; there is no `gitlab` remote. Subagents never push. Existing permission remains valid within its stated scope; verify the outgoing commits belong to that delivery before pushing:
 
 ```bash
-git push gitlab main    # GitLab FIRST (primary: CI/CD, builds)
-git push origin main    # GitHub second (mirror: public, community)
+git log --oneline origin/main..main
+git push origin main
 ```
-
-**NEVER** push only to GitHub. GitLab is the primary repo where CI pipelines run.
-
-**Or use the script:**
-```bash
-./push_both.sh
-```
-
-The script:
-- Checks for uncommitted changes
-- Verifies remotes are configured
-- Pushes to both repos
-- Color-coded output
 
 ---
 
@@ -103,7 +90,6 @@ The script:
 If remotes are not configured:
 
 ```bash
-git remote add gitlab ssh://git@gitlab.cpunk.io:10000/cpunk/dna.git
 git remote add origin git@github.com:nocdem/dna.git
 ```
 
@@ -215,4 +201,3 @@ git pull --no-rebase  # Use merge strategy
 
 **See also:**
 - `messenger/CLAUDE.md` — development guidelines (code style, testing, i18n)
-- [push_both.sh](../push_both.sh) - Automated dual-repo push script

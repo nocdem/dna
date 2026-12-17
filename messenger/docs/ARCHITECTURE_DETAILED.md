@@ -216,8 +216,7 @@ DNA Connect is a post-quantum end-to-end encrypted messenger with integrated cry
 ├── dna_config.c/h            # Configuration
 │
 ├── CMakeLists.txt            # Build configuration
-├── build-cross-compile.sh    # Windows cross-compile
-└── push_both.sh              # Dual-repo push script
+└── build-cross-compile.sh    # Windows cross-compile
 ```
 
 ### Module Organization Philosophy
