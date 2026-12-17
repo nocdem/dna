@@ -355,8 +355,8 @@ void *dna_engine_stabilization_retry_thread(void *arg) {
      * Profile publish only happens on keygen/name-register/profile-edit.
      * If the initial publish failed (e.g., DHT not ready), the identity
      * would be lost. This ensures it's always in DHT after stabilization.
-     * Wall posts: daily buckets have 30-day TTL matching max post age,
-     * no republish needed (v0.9.141+). */
+     * Wall posts: daily buckets are EXCLUSIVE values with no TTL
+     * (dna_wall.c), so no republish is needed. */
     if (engine->identity_loaded) {
         QGP_LOG_INFO(LOG_TAG, "[RETRY] Step 0: republishing own profile to DHT");
         dna_auto_republish_own_profile(engine);

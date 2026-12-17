@@ -5,7 +5,10 @@
  *   SHA3-512("dna:wall:<fingerprint>")
  *
  * Posts are signed with Dilithium5 for authenticity.
- * Max 50 posts per user, 30-day TTL, text-only (MVP).
+ * Max 50 posts per user, text-only (MVP). Day buckets and meta are EXCLUSIVE
+ * values (nodus_ops_put_str_exclusive): no TTL, they do not expire on the
+ * network (nodus_value.c). Operator 2026-12-17: when the wall comes to Nodus
+ * Connect, posts expire from the network after 30 days.
  */
 
 #include "dna_wall.h"

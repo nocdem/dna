@@ -5,7 +5,8 @@
  *   SHA3-512("dna:wall:<fingerprint>")
  *
  * Posts are signed with Dilithium5 for authenticity.
- * Max 50 posts per user, 30-day TTL.
+ * Max 50 posts per user. Day buckets and meta are EXCLUSIVE values with no
+ * TTL (see dna_wall.c); comments and likes expire after 30 days.
  *
  * Wall Comments (v0.7.0+):
  * - Comments stored under separate multi-owner DHT key per post
