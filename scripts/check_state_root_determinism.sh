@@ -26,8 +26,8 @@
 #   1 — compilers both built successfully AND their state_root
 #       outputs diverge (actual determinism failure)
 #
-# CI-ready. Not wired into .gitlab-ci.yml yet; a follow-up task will
-# add it alongside the u128 gate. On first CI enablement, set
+# CI-ready. Not wired into any CI (the GitLab CI file .gitlab-ci.yml was
+# removed on 2026-12-17). On first CI enablement, set
 # STRICT_BUILD=1 to promote alternate-compiler build failures
 # back to hard-fail.
 

@@ -1,6 +1,6 @@
 # P2P Architecture - Transport Layer
 
-**Current Version:** Nodus v0.19.19, Messenger v0.11.18 | **Last Updated:** 2026-08-27 (header pass; body verified 2026-04-24)
+**Current Version:** Nodus v0.26.38, Messenger v0.11.36 | **Last Updated:** 2026-08-27 (header pass; body verified 2026-04-24)
 
 ## Overview
 
@@ -85,7 +85,7 @@ With the internal read thread, push notifications for new offline messages arriv
 | File | Purpose |
 |------|---------|
 | `messenger/transport/transport.c` | Transport layer core (DHT bootstrap, offline queue) |
-| `messenger/transport/messenger_transport.c` | Messenger-transport integration |
+| `messenger/messenger_transport.c` | Messenger-transport integration |
 | `messenger/dht/shared/nodus_ops.c` | Nodus singleton convenience wrappers |
 | `messenger/dht/shared/nodus_init.c` | Nodus lifecycle, known_nodes TOFU cache, bootstrap order |
 | `nodus/src/client/nodus_client.c` | Client SDK with internal read thread |

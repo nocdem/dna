@@ -62,7 +62,7 @@ Authoritative status: `shared/crypto/zk/RESUME.md` (top block).
 - [x] Implement range proof **verification** (full STARK verifier stack, `make test` GREEN 36 gates)
 - [ ] Implement range proof **generation** — **prover [MISSING]** (~2–4 months)
 - [ ] **B1 trace↔TX binding [OPEN]**, full FRI param pin, consensus integration (before-consensus MUST-FIX)
-- [ ] Wallet auto-split for outputs > 2^52 (`dnac/BUGS.md` P3)
+- [ ] Wallet auto-split for outputs > 2^52 (old `dnac/BUGS.md` (file no longer exists) P3)
 - [ ] **Confidential / hidden amounts (v4)** — Poseidon2 in-AIR commitment, deferred
 - Proof size ~100 KB acceptable (chunked DHT)
 

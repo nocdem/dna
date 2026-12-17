@@ -41,27 +41,27 @@ thread MUST NOT hold more than one L1 lock simultaneously.
 
 The eleven engine mutexes (field name — protects — internal header line):
 
-- **`message_queue.mutex`** (line 712) — `dna_message_queue_t` entries,
+- **`message_queue.mutex`** (line 783) — `dna_message_queue_t` entries,
   capacity, size, next_slot_id for the async fire-and-forget message send
   queue.
-- **`name_cache_mutex`** (line 808) — `name_cache[]` fingerprint→display-name
+- **`name_cache_mutex`** (line 882) — `name_cache[]` fingerprint→display-name
   lookup table and `name_cache_count`.
-- **`outbox_listeners_mutex`** (line 816) — `outbox_listeners[]` and
+- **`outbox_listeners_mutex`** (line 890) — `outbox_listeners[]` and
   `outbox_listener_count` for real-time offline-message notifications.
-- **`contact_request_listener_mutex`** (line 822) — single
+- **`contact_request_listener_mutex`** (line 896) — single
   `contact_request_listener` state (DHT token + active flag).
-- **`ack_listeners_mutex`** (line 827) — `ack_listeners[]` and
+- **`ack_listeners_mutex`** (line 901) — `ack_listeners[]` and
   `ack_listener_count` for v15 delivery-confirmation listeners.
-- **`channel_listeners_mutex`** (line 836) — `channel_listeners[]` and
+- **`channel_listeners_mutex`** (line 910) — `channel_listeners[]` and
   `channel_listener_count` for channel post notifications.
-- **`group_listen_mutex`** (line 842) — `group_listen_contexts[]` and
+- **`group_listen_mutex`** (line 916) — `group_listen_contexts[]` and
   `group_listen_count` for group outbox listeners.
-- **`event_mutex`** (line 848) — `event_callback`, `event_user_data`, and
+- **`event_mutex`** (line 922) — `event_callback`, `event_user_data`, and
   `callback_disposing` for the public event callback dispatch.
-- **`task_mutex`** (line 855) — serializes producers into `task_queue`
+- **`task_mutex`** (line 929) — serializes producers into `task_queue`
   (the MPSC-via-mutex contract — see THR-03 section below), and paired
   with `task_cond` for worker thread wake-up.
-- **`background_threads_mutex`** (line 869) — `setup_listeners_running`
+- **`background_threads_mutex`** (line 943) — `setup_listeners_running`
   and `stabilization_retry_running` state flags (paired with
   `background_thread_exit_cond`).
 - **`state_mutex`** (line 882) — protects engine lifecycle state
@@ -93,7 +93,7 @@ write them from their own pthreads. Plain `bool` was a data race.
 
 - **File:** `messenger/messenger/gek.c`
 - **Type:** `pthread_rwlock_t` with `PTHREAD_RWLOCK_INITIALIZER` (default policy)
-- **Protects:** `gek_kem_pubkey`, `gek_kem_privkey` (the two static KEM-key pointers)
+- **Protects:** `gek_kem_pubkey`, `gek_kem_privkey`, `gek_mlkem_pubkey`, `gek_mlkem_privkey` (the four static KEM-key pointers)
 - **Read pattern:** `rdlock` → copy pointer contents into a stack buffer →
   `unlock` → work with the copy → `qgp_secure_memzero` the stack buffer
 - **Write pattern:** allocate new buffers outside the lock →
@@ -103,18 +103,20 @@ write them from their own pthreads. Plain `bool` was a data race.
 
 | Function               | rdlock line | Purpose                              |
 |------------------------|-------------|--------------------------------------|
-| `gek_get_kem_pubkey`   | 241         | copy pubkey to caller stack          |
-| `gek_encrypt_*` helper | 304         | copy privkey for local derivation    |
-| `gek_decrypt_*` helper | 375         | copy privkey for KEM decapsulation   |
-| (internal helper)      | 1609        | copy privkey for a secondary path    |
-| (internal helper)      | 1733        | copy pubkey for a secondary path     |
+| `gek_store`            | 124         | copy pubkey for KEM encapsulation    |
+| `gek_load`             | 187         | copy privkey for KEM decapsulation   |
+| `gek_load_active`      | 258         | copy privkey for KEM decapsulation   |
+| `gek_get_mlkem_keys`   | 568         | copy ML-KEM pubkey and privkey       |
+| `gek_export_plain_entries` | 1778    | copy privkey for a secondary path    |
+| `gek_import_plain_entries` | 1902    | copy pubkey for a secondary path     |
 
 **Write sites (gek.c):**
 
 | Function              | wrlock line | Pattern                                        |
 |-----------------------|-------------|------------------------------------------------|
-| `gek_set_kem_keys`    | 615         | malloc+memcpy outside → wrlock → swap → unlock |
-| `gek_clear_kem_keys`  | 639         | wrlock → memzero + free + NULL both pointers   |
+| `gek_set_kem_keys`    | 498         | malloc+memcpy outside → wrlock → swap → unlock |
+| `gek_set_mlkem_keys`  | 537         | malloc+memcpy outside → wrlock → swap → unlock |
+| `gek_clear_kem_keys`  | 587         | wrlock → memzero + free + NULL all four pointers |
 
 ### Writer-preference policy — NOT USED
 
@@ -173,11 +175,11 @@ runs init twice. The messenger does not fork, so this is not a concern.
 ## L4 — g_queue_mutex (THR-01, Plan 02-04)
 
 - **File:** `messenger/dht/shared/dht_offline_queue.c`
-- **Type:** `pthread_mutex_t` with `PTHREAD_MUTEX_INITIALIZER` (line 23,
+- **Type:** `pthread_mutex_t` with `PTHREAD_MUTEX_INITIALIZER` (line 21,
   pre-existing)
 - **Protects:** `g_outbox_cache[]`
 - **Sole live access path:** `dht_offline_queue_sync_pending` (lines
-  ~1035-1080) is the only function in the file that touches
+  ~349-393) is the only function in the file that touches
   `g_outbox_cache[]`. It locks `g_queue_mutex` at entry and unlocks at
   return. The lock site is annotated with `/* CONCURRENCY.md L4 */`.
 

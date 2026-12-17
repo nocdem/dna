@@ -13,7 +13,7 @@
 #   1 — compilers disagree, or build/run failure on an installed compiler
 #
 # Self-contained: only standard tools (gcc, clang, cmp, diff, bash).
-# Not wired into CI yet — a separate task will add this to .gitlab-ci.yml.
+# Not wired into any CI (the GitLab CI file .gitlab-ci.yml was removed on 2026-12-17).
 
 set -euo pipefail
 

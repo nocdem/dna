@@ -288,9 +288,10 @@ def build_canonical_json(payload: dict, version: int) -> str:
 
 | Error | Cause | User Message |
 |-------|-------|--------------|
-| Missing required fields | QR lacks `origin`, `session_id`, `nonce`, or `callback` | "Invalid authorization request" |
-| Expired request | `expires_at` < current time | "Request expired" |
-| Invalid callback URL | Malformed or non-HTTPS | "Callback URL must use HTTPS" |
+| Missing required fields | QR lacks `origin`, `session_id`, `nonce`, or `callback` | "Missing required auth fields (origin, session_id, nonce, or callback)" |
+| Expired request | `expires_at` < current time | "Auth request has expired" |
+| Invalid callback URL | Unparseable URL | "Invalid callback URL" |
+| Non-HTTPS callback | Callback scheme is not https | "Callback URL must use HTTPS" |
 | Missing `rp_id` (v2+) | QR lacks `rp_id` | "Missing rp_id in QR payload (v2+)" |
 | Missing `rp_id_hash` (v3) | QR lacks `rp_id_hash` | "Missing rp_id_hash in QR payload (v3)" |
 | Origin mismatch | Origin host doesn't match `rp_id` | "Origin host does not match rp_id" |
@@ -433,7 +434,7 @@ if (payload.type == QrPayloadType.auth) {
 
 ## C API Reference
 
-See [functions/public-api.md](functions/public-api.md) §1.20 for native signing functions:
+See [functions/public-api.md](functions/public-api.md) §1.21 for native signing functions:
 
 | Function | Description |
 |----------|-------------|

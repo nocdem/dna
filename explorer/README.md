@@ -49,7 +49,7 @@ no node change.
 
 Design: `docs/plans/2026-09-28-scan-v3-design.md` (items 4-5) and the
 decision `docs/plans/decisions/2026-09-28-scan-v3-query.md` (both
-local-only, not committed — see `feedback_plans_dir_local_only`). The v1
+local-only, not committed — `docs/plans/` is not in git, root CLAUDE.md PLANNING). The v1
 design (`docs/plans/2026-07-21-dnac-explorer-design.md`) describes the
 ledger-sequence indexer this version replaces.
 
@@ -464,7 +464,7 @@ available when this optional source is unavailable.
    `systemctl daemon-reload && systemctl enable --now dna-explorerd`.
 3. **Frontend (static site):** the Nodus Scan frontend is `website/scan/`,
    published to `scan.nodusnetwork.io` per `website/deploy/README.md` —
-   **scp only, never rsync** (`feedback_no_rsync`). `website/scan/app.js`
+   **scp only, never rsync** (`website/deploy/README.md`). `website/scan/app.js`
    reads the JSON shapes above; publish it together with the 0.2.0 backend.
 4. **nginx:** install `deploy/scan.cpunk.io.nginx.conf` to
    `/etc/nginx/sites-available/`, symlink into `sites-enabled/`,
@@ -493,7 +493,7 @@ rewards endpoints against recorded source rows and existing endpoints.
 
 Server deployment (installing the systemd unit, DNS, certbot, enabling the
 service) requires explicit user approval before being executed
-(`feedback_never_deploy_without_permission`) — this README documents the
+(root CLAUDE.md PERMISSIONS AND BUDGET) — this README documents the
 procedure, it is not run autonomously.
 
 ## Determinism & threat model (summary)

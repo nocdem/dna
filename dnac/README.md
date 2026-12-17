@@ -1,6 +1,6 @@
 # DNAC — Nodus Chain Client Library
 
-**Version:** v0.22.3 (`dnac/include/dnac/version.h`)
+**Version:** v0.22.5 (`dnac/include/dnac/version.h`)
 
 DNAC is the **client side** of **Nodus Chain** (formerly "DNA Chain") — the
 post-quantum UTXO blockchain whose coin is NODUS, a public testnet since
@@ -51,8 +51,8 @@ The chain is implemented in three layers of the monorepo:
   proposal is accepted only for a parameter the RUNNING consensus reads
   — the one list is `dnac_cfg_param_read_by_consensus`
   (`dnac/include/dnac/dnac.h`), consumed by both the witness's scalar
-  rules and this library's mirror: ids 4 and 5 at 0.20.3 (4 through 15
-  today — below). Id 2
+  rules and this library's mirror: ids 4 and 5 at 0.20.3 (the full
+  list today is given at the end of this item). Id 2
   (`BLOCK_INTERVAL_SEC`) is refused — the Comet lane's block pace is a
   compile-time node setting and never reads it — but it is NOT retired:
   the number and its [1, 15] definition stay, and a consensus that reads

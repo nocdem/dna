@@ -428,15 +428,6 @@ Contacts (2):
 
 ---
 
-### `contact add <name|fingerprint>` - Add Contact
-
-```bash
-dna-connect-cli contact add bob
-dna-connect-cli contact add 5a8f2c3d4e6b7a9c...
-```
-
----
-
 ### `contact remove <fingerprint>` - Remove Contact
 
 ```bash
@@ -585,13 +576,13 @@ Peer 5a8f2c3d... is OFFLINE
 
 ## NAT Traversal Commands (DEPRECATED)
 
-> **Deprecated since v0.4.61 (STUN/TURN removal).** ICE/STUN/TURN were removed to prevent IP leakage to third-party servers. All messaging now uses DHT-only (Spillway protocol). The code still exists for backward compatibility but these features are non-functional.
+> **Deprecated since v0.4.61 (STUN/TURN removal).** ICE/STUN/TURN were removed to prevent IP leakage to third-party servers. All messaging now uses DHT-only (Spillway protocol). The CLI no longer has these commands; they are rejected as unknown command groups.
 
 ### `stun-test` - DEPRECATED
 ### `ice-status` - DEPRECATED
 ### `turn-creds` - DEPRECATED
 
-These commands are non-functional and return deprecation messages. They are retained only for backward compatibility.
+These commands no longer exist in the CLI (unknown command group).
 
 ---
 
@@ -1002,9 +993,9 @@ These warnings appear during normal operation and don't indicate errors:
 | Executable | `/opt/dna/messenger/build/cli/dna-connect-cli` |
 | Source | `cli/main.c`, `cli/cli_commands.c` |
 | Default data | `~/.dna/` |
-| Identity keys | `~/.dna/<fingerprint>/keys/` |
-| Wallets | `~/.dna/<fingerprint>/wallets/` |
-| Database | `~/.dna/<fingerprint>/db/` |
+| Identity keys | `~/.dna/keys/` |
+| Wallets | `~/.dna/wallets/` |
+| Database | `~/.dna/db/` |
 
 ---
 

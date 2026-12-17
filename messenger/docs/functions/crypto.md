@@ -343,8 +343,8 @@ untouched by this port — this note is about the ML-KEM path only.)
 
 | Function | Description |
 |----------|-------------|
-| `void cbd_eta1(poly*, const uint8_t*)` | Centered binomial distribution (eta1) |
-| `void cbd_eta2(poly*, const uint8_t*)` | Centered binomial distribution (eta2) |
+| `void poly_cbd_eta1(poly*, const uint8_t*)` | Centered binomial distribution (eta1) |
+| `void poly_cbd_eta2(poly*, const uint8_t*)` | Centered binomial distribution (eta2) |
 
 ### 6.7 Reduction (`reduce.h`)
 
@@ -400,7 +400,7 @@ Internal Dilithium5 (ML-DSA-87) implementation from pq-crystals reference.
 | `int crypto_sign_open(uint8_t*, size_t*, const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*)` | Verify and open signed message |
 | `int crypto_sign_signature_internal(...)` | Internal signature with randomness |
 | `int crypto_sign_verify_internal(...)` | Internal verification |
-| `static inline void dilithium_secure_clear(void *ptr, size_t len)` (`secure_clear.h`, NEW in `908f76102`) | Zeroes `len` bytes through volatile stores so the compiler keeps the cleanup. Header-only so the native library and the standalone, import-free WASM builds share it. Clears named memory buffers; does NOT promise erasure of register spills (the header's own words). Used by `sign.c`, `fips202.c`, `poly.c`, `polyvec.c` and `qgp_dilithium.c`. Regression test `dsa/test/test_rng_failure.c` is standalone (build command in its header) and is linked into no CMake target — BUGS.md K-04. |
+| `static inline void dilithium_secure_clear(void *ptr, size_t len)` (`secure_clear.h`, NEW in `908f76102`) | Zeroes `len` bytes through volatile stores so the compiler keeps the cleanup. Header-only so the native library and the standalone, import-free WASM builds share it. Clears named memory buffers; does NOT promise erasure of register spills (the header's own words). Used by `sign.c`, `fips202.c`, `poly.c`, `polyvec.c` and `qgp_dilithium.c`. Regression test `dsa/test/test_rng_failure.c` is built as the CMake target `test_mldsa_rng_failure` (ctest `mldsa_rng_failure`, `shared/crypto/tests/pq_chains/CMakeLists.txt:26-33`); K-04 is closed in FIXED.md. |
 
 ### 7.2 Level-Specific API (`api.h`)
 

@@ -11,7 +11,7 @@ Root `CLAUDE.md` governs Git authority and verification. DNA Connect and its Flu
 DNA Connect is developed by a **collaborative team**. Our workflow prioritizes:
 - **Merge over rebase** - Preserve commit history for team visibility
 - **Clear communication** - Document changes thoroughly
-- **Authorised delivery** - Follow root `CLAUDE.md` ownership, permission and dual-repository delivery rules
+- **Authorised delivery** - Follow root `CLAUDE.md` ownership, permission and GitHub delivery rules
 
 ---
 
@@ -32,7 +32,7 @@ DNA Connect is developed by a **collaborative team**. Our workflow prioritizes:
 
 **Format:**
 ```
-type(scope): Short summary (vX.Y.Z) [BUILD]
+type(scope): Short summary (vX.Y.Z)
 
 Detailed description:
 - What changed
@@ -45,11 +45,11 @@ Co-Authored-By: Claude <noreply@anthropic.com>
 **Commit Types:** `feat`, `fix`, `refactor`, `docs`, `test`, `chore`, `debug`
 
 **Tags and release scope:**
-- `[BUILD]` applies only to changes touching the messenger/app build under root `CLAUDE.md`; its CI file `.gitlab-ci.yml` ran on the GitLab server retired on 2026-12-07.
+- `[BUILD]` is retired: it triggered the CI file `.gitlab-ci.yml` on the GitLab server retired on 2026-12-07; the file and the tag were removed on 2026-12-17 (operator).
 - `[RELEASE]` / `[ENFORCED]` are legacy markers from the historical guide. `release` / `release enforced` commands are retired; these markers do not establish a supported release flow or permission to deploy.
 - A push is not a release. Nodus version-title convention is `release(nodus): <version>`; root `CLAUDE.md` states that a Nodus release flow is future work.
 
-**Version in Message:** Include version bump in parentheses: `feat: something (v0.11.5) [BUILD]`
+**Version in Message:** Include version bump in parentheses: `feat: something (v0.11.5)`
 
 **Historical example (preserved):**
 ```

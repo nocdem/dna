@@ -218,7 +218,7 @@ Example (1 recipient, 100-byte plaintext):
 | v0.08 | Added encrypted timestamp (replay protection) |
 | — (KEM Faz 1, 2026-09-23) | Header byte stays 0x08; `enc_key_type` gains value 3 (ML-KEM-1024) alongside 2 (round-3, legacy) and is now VALIDATED on decrypt (previously parsed but never checked). No header version bump — v0x09 (per-recipient alg byte) is deferred to Faz 3. |
 
-**Source:** `messenger/messages.c`, `messenger/dna_api.c` (`dna_encrypt_message_raw_alg`/`dna_decrypt_message_raw_alg`)
+**Source:** `messenger/messages.c`, `dna_api.c`, `codec/seal_multi_codec.c` (`dna_encrypt_message_raw_alg`/`dna_decrypt_message_raw_alg`)
 
 ---
 
@@ -527,10 +527,11 @@ key = SHA3-512("alice:lookup")
 
 ```c
 // Generate ACK key (Spillway Protocol, v15+)
-void dht_generate_ack_key(
+// Returns 0 on success, -1 on error (a NULL salt is rejected)
+int dht_generate_ack_key(
     const char *recipient,   // ACK owner
     const char *sender,      // Message sender
-    const uint8_t *salt,     // 32-byte per-contact salt (NULL = unsalted)
+    const uint8_t *salt,     // 32-byte per-contact salt (REQUIRED)
     uint8_t *key_out         // 64-byte output
 );
 ```

@@ -202,10 +202,9 @@ DNA Connect is a post-quantum end-to-end encrypted messenger with integrated cry
 │   └── CMakeLists.txt        # Build configuration
 │
 ├── vendor/                   # Third-party libraries
-│   ├── secp256k1/            # Bitcoin's EC library (for ETH/BTC)
-│   └── nativefiledialog-extended/
+│   ├── nlohmann/             # JSON header library
+│   └── secp256k1/            # Bitcoin's EC library (for ETH/BTC)
 │
-├── bootstrap/                # Bootstrap server
 ├── tests/                    # Unit tests
 ├── win32/                    # Windows compatibility
 │
@@ -243,6 +242,7 @@ cmake/
 ├── WindowsBuild.cmake    # Windows/MinGW/MSVC configuration
 ├── AndroidBuild.cmake    # Android NDK configuration
 ├── Dependencies.cmake    # External dependency management
+├── Secp256k1.cmake       # secp256k1 vendor build
 └── ~~Libjuice.cmake~~    # Removed v0.4.61
 ```
 
@@ -697,11 +697,6 @@ EU-1: 164.68.105.227:4000
 EU-2: 164.68.116.180:4000
 ```
 
-**Runtime Bootstrap:**
-```c
-int dht_context_bootstrap_runtime(dht_context_t *ctx, const char *ip, uint16_t port);
-```
-
 ### 5.5 Media Storage (v0.9.147+)
 
 **Nodus Tier 2 Commands:**
@@ -812,9 +807,6 @@ transport_t* transport_init(
 int transport_start(transport_t *ctx);
 void transport_stop(transport_t *ctx);
 void transport_free(transport_t *ctx);
-
-// Presence (Nodus-native, v0.9.0+)
-int transport_register_presence(transport_t *ctx);  // No-op (presence tracked by Nodus server)
 
 // Offline messaging (DHT Spillway)
 int transport_check_offline_messages(transport_t *ctx, const char *sender_fp,
@@ -1525,7 +1517,7 @@ dna_request_id_t dna_engine_get_registered_name(engine, callback, user_data);
 
 | Screen | Location | Purpose |
 |--------|----------|---------|
-| Home | `lib/screens/home/` | Main navigation |
+| Home | `lib/screens/home_screen.dart` | Main navigation |
 | Chat | `lib/screens/chat/` | Message history, input |
 | Contacts | `lib/screens/contacts/` | Contact list |
 | Wallet | `lib/screens/wallet/` | Balances, transactions |

@@ -98,7 +98,7 @@ SHA3-512 hashing, Bitcoin-style v3.0 identity (1 TPS, full history).
 - [ ] **B1 trace↔TX binding** — [OPEN] (a sound proof is vacuous without it;
       red-team before any prover merges)
 - [ ] Full FRI parameter pin + consensus integration (CMake link, Genesis 7/7)
-- [ ] Wallet auto-split for outputs > 2^52 (~45M DNAC) — `dnac/BUGS.md` P3
+- [ ] Wallet auto-split for outputs > 2^52 (~45M DNAC) — old `dnac/BUGS.md` (file no longer exists) P3
 
 **Confidential (hidden amounts) = DEFERRED to v4** (Poseidon2 in-AIR commitment;
 deep-research found no grounded in-AIR SHA3 sponge). v3 ships **transparent** — the

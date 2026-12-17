@@ -225,8 +225,8 @@ cd messenger
 |-----------|---------|
 | C Library (in this tree) | v0.11.36 |
 | Flutter App (last version, frozen) | v1.0.0-rc241 |
-| Nodus | v0.26.35 |
-| DNAC | v0.22.3 |
+| Nodus | v0.26.38 |
+| DNAC | v0.22.5 |
 
 ---
 

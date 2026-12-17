@@ -82,7 +82,7 @@ its message codecs (`messenger/codec/`).
 
 ### Nodus Chain
 
-- **Consensus** — a literal C port of **CometBFT v0.38.26** (`shared/dnac/cmt_*`),
+- **Consensus** — a literal C port of **CometBFT v0.38.26** (`shared/dnac/cmt_*`; the v0.38.27 block-time median applies from the HF-11 height),
   with SHA3-512 hashes and ML-DSA-87 (Dilithium5) votes. Every validator must
   reach a byte-identical state for every block.
 - **Block pace** — a compiled node setting, not a governed parameter: a 4 s
@@ -208,7 +208,7 @@ Source identifiers keep their older `dna` / `dnac` names (`libdna`,
 | Nodus | v0.26.38 | `nodus/include/nodus/nodus_types.h` |
 | Nodus Chain client (DNAC) | v0.22.5 | `dnac/include/dnac/version.h` |
 | C library (libdna) | v0.11.36 | `messenger/include/dna/version.h` |
-| Nodus Web Wallet | v0.1.173 | `web-wallet/package.json` |
+| Nodus Web Wallet | v0.1.182 | `web-wallet/package.json` |
 | DNA Connect Flutter app (frozen) | v1.0.0-rc241 | `messenger/dna_messenger_flutter/pubspec.yaml` |
 
 ---

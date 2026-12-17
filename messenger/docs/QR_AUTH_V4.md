@@ -305,6 +305,8 @@ RP binding is enforced via `rp_id_hash` inside the signed `st` token. The phone 
 | `Missing origin in st payload` | Decoded payload lacks `origin` |
 | `Missing rp_id_hash in st payload` | Decoded payload lacks `rp_id_hash` |
 | `Missing nonce in st payload` | Decoded payload lacks `nonce` |
+| `Missing issued_at in st payload` | Decoded payload lacks `issued_at` |
+| `Missing expires_at in st payload` | Decoded payload lacks `expires_at` |
 | `Auth request has expired` | Current time > `expires_at` |
 
 ### Server-Side Errors
