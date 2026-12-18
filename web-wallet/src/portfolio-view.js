@@ -166,8 +166,10 @@ export function createPortfolio({ readBalances, readPrices = defaultReadPrices, 
   // The last balance read per asset, bound to the network it was read on (src/portfolio.js createKeptBalances): a row is
   // shown, valued and exported only while its own network is the chain's current one, so a test-network read (Sepolia ETH
   // under `ethereum:ETH`) never stands in for the main network's balance. The network identity comes from `networks`.
+  // A token row is also bound to the contract it was read from (`contractFor`): the asset key names the symbol only.
   const kept = createKeptBalances({ networkIdFor: chain => networkIdOf(networks[chain]),
-    pricedFor: key => assets.find(asset => asset.key === key)?.priceId !== undefined });
+    pricedFor: key => assets.find(asset => asset.key === key)?.priceId !== undefined,
+    contractFor: key => assets.find(asset => asset.key === key)?.address });
   // The kept rows already replaced by a fresh read this session (for the debug line), and the kept-row count last shown.
   const replaced = new Set(); let lastKeptCount = 0;
   // The price of a row: the quote of this session when there is one, else the one that was kept (only for a priced asset on

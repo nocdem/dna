@@ -280,6 +280,11 @@ try {
   assert.match(await page.locator('#wallet-storage-state').innerText(), /Temporary session/);
   await page.locator('#page-settings .page-back').click();
   await page.waitForFunction(() => location.hash === '');
+  // Back and the browser's Back return to the wallet view on the queued
+  // hashchange (src/app.js .page-back handler, hashchange listener), after
+  // location.hash is already '': wait for the view (bounded by the page
+  // timeout), as walletView() above does, instead of reading it at once.
+  await page.locator('#wallet-home').waitFor({ state: 'visible' });
   assert.equal(await page.locator('#wallet-home').isVisible(), true);
   assert.equal(await page.locator('#page-settings').isVisible(), false);
   assert.equal(await page.evaluate(() => scrollY), walletScrolled);
@@ -287,6 +292,7 @@ try {
   await openPage('wallet-activity');
   assert.equal(await page.evaluate(() => document.activeElement.id), 'activity-title');
   await page.goBack(); await page.waitForFunction(() => location.hash === '');
+  await page.locator('#wallet-home').waitFor({ state: 'visible' });
   assert.equal(await page.locator('#wallet-home').isVisible(), true);
   assert.equal(await page.locator('#page-wallet-activity').isVisible(), false);
   // Logs: a page of its own, linked from Device & settings; open only there.

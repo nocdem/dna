@@ -94,15 +94,23 @@ export function networkIdOf(network) {
   const selected = typeof network.networkId === 'string' ? network.networkId.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 24) : '';
   return `test:${selected ? `${selected}:` : ''}${network.chainId ?? ''}:${host}`.slice(0, 64);
 }
-// The kept balances of one wallet, one row per asset key: { units: bigint, observedAt, address, network, price? }. Pure
-// bookkeeping (portfolio-view.js drives it): `networkIdFor(chain)` is the chain's current network identity and
-// `pricedFor(assetKey)` says whether the asset has a price identity on its current network. A row is visible, exported and
-// priced only while its own network is the chain's current one; a test-network row never carries a price.
-export function createKeptBalances({ networkIdFor, pricedFor }) {
+// The kept balances of one wallet, one row per asset key: { units: bigint, observedAt, address, network, contract?, price? }.
+// Pure bookkeeping (portfolio-view.js drives it): `networkIdFor(chain)` is the chain's current network identity,
+// `pricedFor(assetKey)` says whether the asset has a price identity on its current network and `contractFor(assetKey)` is the
+// contract address the asset key reads now (the `address` of a CHAINS token; undefined for a native coin and for an asset
+// without one, such as a NODUS token identified by its tokenId, whose rows behave as before). A row is visible, exported and
+// priced only while its own network is the chain's current one and its stored contract equals the asset's current one: the
+// key names the symbol only (`tron:USDD`), so a balance read from a replaced contract (0.1.183: TRON USDD moved from the
+// retired 2022 contract to the current one) never stands in for the new contract's balance. A row of a contract token saved
+// without a contract (an older build) is not shown or exported; the fresh read replaces it. A test-network row never carries
+// a price.
+export function createKeptBalances({ networkIdFor, pricedFor, contractFor = () => undefined }) {
   let rows = {};
   const chainOf = key => key.split(':')[0];
-  const current = key => rows[key]?.network === networkIdFor(chainOf(key));
+  const sameContract = key => (rows[key]?.contract ?? null) === (contractFor(key) ?? null);
+  const current = key => rows[key]?.network === networkIdFor(chainOf(key)) && sameContract(key);
   const copy = k => ({ units: k.units, observedAt: k.observedAt, address: k.address, network: k.network,
+    ...(k.contract ? { contract: k.contract } : {}),
     ...(k.price ? { price: { units: k.price.units, observedAt: k.price.observedAt } } : {}) });
   return {
     // Saved rows. A row without a network (written before rows carried one) is dropped: a fresh read replaces it.
@@ -118,8 +126,10 @@ export function createKeptBalances({ networkIdFor, pricedFor }) {
       const network = networkIdFor(chain);
       for (const [key, value] of Object.entries(result)) {
         if (value.state !== 'ready') continue;
-        const price = pricedFor(key) ? (quotes[key] ?? (rows[key]?.network === network ? rows[key].price : undefined)) : undefined;
-        rows[key] = { units: value.units, observedAt: value.observedAt, address, network, ...(price ? { price: { units: price.units, observedAt: price.observedAt } } : {}) };
+        const price = pricedFor(key) ? (quotes[key] ?? (rows[key]?.network === network && sameContract(key) ? rows[key].price : undefined)) : undefined;
+        const contract = contractFor(key);
+        rows[key] = { units: value.units, observedAt: value.observedAt, address, network, ...(contract ? { contract } : {}),
+          ...(price ? { price: { units: price.units, observedAt: price.observedAt } } : {}) };
       }
     },
     // A price read replaces the kept price of the rows of the current network whose asset is priced; true when one changed.
@@ -142,7 +152,7 @@ export function createKeptBalances({ networkIdFor, pricedFor }) {
     // The rows to save: current network only, units and price units as decimal strings.
     out() {
       return Object.fromEntries(Object.entries(rows).filter(([key]) => current(key)).map(([key, k]) => [key, { units: k.units.toString(), observedAt: k.observedAt, address: k.address, network: k.network,
-        ...(k.price ? { price: { units: k.price.units.toString(), observedAt: k.price.observedAt } } : {}) }]));
+        ...(k.contract ? { contract: k.contract } : {}), ...(k.price ? { price: { units: k.price.units.toString(), observedAt: k.price.observedAt } } : {}) }]));
     },
   };
 }

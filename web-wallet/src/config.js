@@ -31,7 +31,7 @@ export const CHAINS = {
     { url: 'https://api.trongrid.io', label: 'TronGrid' }], tokens: [
     { symbol: 'USDT', decimals: 6, address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t' },
     { symbol: 'USDC', decimals: 6, address: 'TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8' },
-    { symbol: 'USDD', decimals: 18, address: 'TPYmHEhy5n8TCEfYGqW2rPxsghSfzghPDn' }] },
+    { symbol: 'USDD', decimals: 18, address: 'TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz' }] },
 };
 // Read-only Cellframe network, shown alongside the sendable chains above but kept
 // out of CHAINS: src/wallet.js's adapter map has no 'cellframe' entry, so

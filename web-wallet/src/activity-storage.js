@@ -156,11 +156,13 @@ export async function serializeBalances(id, entries, key) {
   // to the balance so the total can be shown at once on the next open (an older build ignores the field).
   // `network`: the identity of the network the balance was read on (src/portfolio.js networkIdOf): a row is shown only for
   // that network, and a row saved without one (an older build) is dropped on load.
+  // `contract` (optional, 0.1.183): the token contract the balance was read from (src/portfolio.js createKeptBalances); an
+  // older build ignores the field, and a token row saved without it is not shown by this build.
   const selected = Object.entries(entries).slice(0, BALANCES_MAX).map(([asset, e]) => [asset, { units: e.units, observedAt: e.observedAt, address: e.address,
-    ...(e.network !== undefined ? { network: e.network } : {}), ...(e.price ? { price: { units: e.price.units, observedAt: e.price.observedAt } } : {}) }]);
+    ...(e.network !== undefined ? { network: e.network } : {}), ...(e.contract !== undefined ? { contract: e.contract } : {}), ...(e.price ? { price: { units: e.price.units, observedAt: e.price.observedAt } } : {}) }]);
   return sealRecord(BALANCES_CONTEXT, id, Object.fromEntries(selected), key, BALANCES_MAX_PLAIN, 'balances');
 }
-// -> { assetKey: { units: bigint, observedAt, address, network, price? } }; anything that does
+// -> { assetKey: { units: bigint, observedAt, address, network, contract?, price? } }; anything that does
 // not authenticate or check out throws (the caller then shows nothing kept).
 export async function parseBalances(text, id, key, now = Date.now()) {
   if (!text) return {};
@@ -176,7 +178,8 @@ export async function parseBalances(text, id, key, now = Date.now()) {
     // A legacy row (no network) is dropped, not assumed to be mainnet; a network that is present must be well formed.
     if (e.network === undefined) continue;
     if (typeof e.network !== 'string' || !/^[A-Za-z0-9:._-]{1,64}$/.test(e.network)) throw new Error('Invalid saved balances.');
-    out[asset] = { units: BigInt(e.units), observedAt: e.observedAt, address: e.address, network: e.network, ...(p ? { price: { units: BigInt(p.units), observedAt: p.observedAt } } : {}) };
+    if (e.contract !== undefined && (typeof e.contract !== 'string' || !/^[A-Za-z0-9]{1,128}$/.test(e.contract))) throw new Error('Invalid saved balances.');
+    out[asset] = { units: BigInt(e.units), observedAt: e.observedAt, address: e.address, network: e.network, ...(e.contract !== undefined ? { contract: e.contract } : {}), ...(p ? { price: { units: BigInt(p.units), observedAt: p.observedAt } } : {}) };
   }
   return out;
 }

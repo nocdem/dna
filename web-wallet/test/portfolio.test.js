@@ -411,3 +411,36 @@ test('a failure is written again after the notes are reset for a new wallet sess
   notes.failed('ixios', network, 'Connection unavailable');
   assert.equal(lines().length, 1, 'and still not twice');
 });
+
+// ---- Kept token balances are bound to the contract they were read from (0.1.183) ----
+// Proves a kept TRON USDD row read from the retired 2022 contract (TPYmHEhy...) — or saved by an older build with no contract —
+// is neither shown, valued nor exported for the `tron:USDD` key that now reads the current contract (TXDk8mbt...), while a row
+// read from the current contract is shown, exported with its contract and survives a reload. A native coin (no contract) is
+// unaffected. Fails on 141ac2a34, where the kept row is bound to its network only and the old contract's balance shows under
+// the new USDD row while the fresh read is pending. Could falsely pass if no row were ever kept: the matching row is asserted
+// visible and exported first. Plain node test, no flags or environment, writes nothing.
+const USDD_OLD = 'TPYmHEhy5n8TCEfYGqW2rPxsghSfzghPDn', USDD_NEW = 'TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz';
+function contractStore(contracts) {
+  return P.createKeptBalances({ networkIdFor: () => 'main', pricedFor: () => true, contractFor: key => contracts[key] });
+}
+test('a kept token balance read from another contract is not shown, valued or exported', () => {
+  const store = contractStore({ 'tron:USDD': USDD_NEW });
+  store.read('tron', readReady('tron:USDD', 5n * 10n ** 18n, now - 1000), 'Twallet', { 'tron:USDD': { units: PRICE, observedAt: now - 1000 } });
+  assert.equal(store.raw()['tron:USDD'].contract, USDD_NEW);
+  assert.deepEqual(Object.keys(store.visible({ tron: 'Twallet' })), ['tron:USDD']);
+  assert.equal(store.out()['tron:USDD'].contract, USDD_NEW);
+  const kept = row => ({ units: 7n * 10n ** 18n, observedAt: now - 1000, address: 'Twallet', network: 'main', price: { units: PRICE, observedAt: now - 1000 }, ...row });
+  for (const saved of [kept({ contract: USDD_OLD }), kept({})]) {
+    const reopened = contractStore({ 'tron:USDD': USDD_NEW, 'tron:TRX': undefined });
+    reopened.load({ 'tron:USDD': saved, 'tron:TRX': kept({ units: 3n }) });
+    assert.deepEqual(Object.keys(reopened.visible({ tron: 'Twallet' })), ['tron:TRX'], 'only the native row and never the other contract');
+    assert.deepEqual(Object.keys(reopened.out()), ['tron:TRX']);
+    const snap = portfolioSnapshot({ 'tron:USDD': { state: 'loading' } }, {}, now, ASSETS.filter(a => a.key === 'tron:USDD'), reopened.visible({ tron: 'Twallet' }));
+    assert.equal(snap.rows[0].balance, null); assert.equal(snap.rows[0].keptAt, undefined); assert.equal(snap.total, null);
+    reopened.read('tron', readReady('tron:USDD', 1n, now), 'Twallet', {});
+    assert.equal(reopened.raw()['tron:USDD'].price, undefined, 'the other contract\'s kept price is not carried over');
+  }
+  const back = contractStore({ 'tron:USDD': USDD_NEW });
+  back.load(store.raw());
+  assert.deepEqual(Object.keys(back.visible({ tron: 'Twallet' })), ['tron:USDD']);
+});

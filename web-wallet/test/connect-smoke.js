@@ -242,6 +242,14 @@ try {
   // Back to the wallet view through the rail's Portfolio link (as test/browser-smoke.js walletView does).
   await page.locator('.wallet-navigation a[href="#"]').click();
   await page.waitForFunction(() => location.hash === '');
+  // The Portfolio link's href is "#": the app's click handler leaves it to the
+  // browser (src/app.js document click handler: no page of that name), and the
+  // wallet view returns only when the queued `hashchange` event runs
+  // routeFromHash (src/app.js `hashchange` listener). location.hash is already
+  // '' before that event, so an immediate isVisible() raced it (failed 2 of 3
+  // runs on the unchanged 0.1.182 build, deus, 2026-12-18). Bounded wait for the
+  // view (page default timeout 10 s): it still fails if the view never returns.
+  await page.locator('#wallet-home').waitFor({ state: 'visible' });
   assert.equal(await page.locator('#wallet-home').isVisible(), true);
   await page.locator('.wallet-navigation a[href="#settings"]').click();
   assert.equal(await page.locator('#device-panel').isVisible(), true);
@@ -279,6 +287,10 @@ try {
   assert.equal(await page.locator('#session-logs').evaluate(node => node.open), false);
   await page.locator('#page-settings .page-back').click();
   await page.waitForFunction(() => location.hash === '');
+  // Back steps through window.history.back() when the page was opened from the
+  // wallet view (src/app.js .page-back handler): the view returns on the queued
+  // hashchange, after location.hash is already '' (same race as above).
+  await page.locator('#wallet-home').waitFor({ state: 'visible' });
   assert.equal(await page.locator('#wallet-home').isVisible(), true);
   assert.equal(await page.locator('#device-panel').isVisible(), false);
   assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('href')), '#settings');

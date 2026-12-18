@@ -68,6 +68,17 @@ test('every rpcOptions entry is a valid, unique HTTPS URL, and index 0 matches t
   assert.equal(CELLFRAME.rpcOptions.length, 1);
 });
 
+// 0.1.183: the TRON USDD entry is the current Decentralized USD contract
+// (TXDk8mbt..., issued 2025-01-20, 18 decimals); the 2022 contract TPYmHEhy...
+// is now labelled USDDOLD on Tronscan and must not be shown or sent as USDD.
+test('TRON token list carries the current USDD contract, not the retired one', () => {
+  const usdd = CHAINS.tron.tokens.filter(t => t.symbol === 'USDD');
+  assert.equal(usdd.length, 1);
+  assert.equal(usdd[0].address, 'TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz');
+  assert.equal(usdd[0].decimals, 18);
+  assert.ok(!CHAINS.tron.tokens.some(t => t.address === 'TPYmHEhy5n8TCEfYGqW2rPxsghSfzghPDn'));
+});
+
 // 0.1.114 (operator 2026-10-13: "Tek seçenekli ağlarda gizle"): the network
 // connection settings are offered only where there are two or more providers.
 test('connection settings are offered only for networks with a choice of providers', () => {

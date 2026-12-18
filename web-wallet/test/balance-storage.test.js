@@ -86,3 +86,17 @@ test('saved balances: a legacy row without a network is dropped on load, a test-
   assert.deepEqual(Object.keys(back).sort(), ['bsc:BNB', 'solana:SOL']);
   assert.equal(back['solana:SOL'].network, sepolia); assert.equal(back['bsc:BNB'].network, 'main');
 });
+
+// Proves a token row's contract (0.1.183, src/portfolio.js createKeptBalances) goes through the encrypted record, a row
+// without one is unchanged, and a malformed contract is refused. Could falsely pass if the field were dropped on both sides:
+// the exact round-trip value is asserted. Plain node test, no flags or environment, writes nothing.
+test('saved balances: a token row keeps its contract and a malformed contract is refused', async () => {
+  const key = await balancesKeyFor(phrase, id), contract = 'TXDk8mbtRbXeYuMNS83CfKPaYYT8XWv9Hz';
+  const token = { 'tron:USDD': { units: '5', observedAt: 1790000000000, address: 'Twallet', network: 'main', contract } };
+  const back = await parseBalances(await serializeBalances(id, { ...entries, ...token }, key), id, key, 1790000000000);
+  assert.deepEqual(back['tron:USDD'], { units: 5n, observedAt: 1790000000000, address: 'Twallet', network: 'main', contract });
+  assert.equal(Object.hasOwn(back['ethereum:ETH'], 'contract'), false);
+  for (const bad of ['', 'x'.repeat(129), 'T/bad', 7]) {
+    await assert.rejects(parseBalances(await serializeBalances(id, { 'tron:USDD': { ...token['tron:USDD'], contract: bad } }, key), id, key, 1790000000000), /Invalid saved balances/);
+  }
+});
