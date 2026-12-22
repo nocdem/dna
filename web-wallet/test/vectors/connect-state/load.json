@@ -11,6 +11,21 @@
   "state":"{\"version\":1,\"nextSeq\":\"8\",\"contacts\":[{\"fp\":\"#A#\",\"salt\":\"#SA#\",\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{\"#A#\":\"100\"},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{\"#A#\":\"200\"},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}}",
   "map":{"#A#":"#c7#"}}},
 
+{"kind":"load","name":"a state saved by the release before the new network (no own in the header net; seenOwn, a listed contact, a kept own profile) loads as before, byte for byte",
+ "header":"{\"version\":2,\"nextSeq\":\"8\",\"ids\":[\"#c1#\",\"#c2#\"],\"removed\":[],\"declined\":[],\"vaults\":{},\"groups\":{},\"net\":{\"v\":1,\"seenOwn\":{\"profile\":\"1700000002\",\"list\":\"1700000003\"}}}",
+ "records":[{"id":"#c1#","json":"{\"fp\":\"#1#\",\"profile\":{\"id\":\"#p3#\",\"at\":\"1700000000\",\"name\":\"me\"}}"},
+            {"id":"#c2#","json":"{\"fp\":\"#A#\",\"contact\":{},\"net\":{\"v\":1,\"salt\":\"#SA#\",\"listed\":true}}"}],
+ "expect":{"status":"ok",
+  "state":"{\"version\":1,\"nextSeq\":\"8\",\"contacts\":[{\"fp\":\"#A#\",\"salt\":\"#SA#\",\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{\"#1#\":{\"id\":\"#p3#\",\"at\":\"1700000000\",\"name\":\"me\"}},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1700000002\",\"list\":\"1700000003\"}}",
+  "map":{"#1#":"#c1#","#A#":"#c2#"}}},
+
+{"kind":"load","name":"own in the header net loads back after seenOwn (the new network's memory: generation, own profile number)",
+ "header":"{\"version\":2,\"nextSeq\":\"1\",\"ids\":[],\"removed\":[],\"declined\":[],\"vaults\":{},\"groups\":{},\"net\":{\"v\":1,\"seenOwn\":{\"profile\":\"6\"},\"own\":{\"gen\":\"1\",\"profileSeq\":\"7\"}}}",
+ "records":[],
+ "expect":{"status":"ok",
+  "state":"{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"6\"},\"own\":{\"gen\":\"1\",\"profileSeq\":\"7\"}}",
+  "map":{}}},
+
 {"kind":"load","name":"a record the header does not list is ignored (only the header's ids are authoritative)",
  "header":"{\"version\":2,\"nextSeq\":\"1\",\"ids\":[],\"removed\":[],\"declined\":[],\"vaults\":{},\"groups\":{},\"net\":{\"v\":1}}",
  "records":[{"id":"#c9#","json":"not json"}],

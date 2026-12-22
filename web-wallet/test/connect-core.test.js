@@ -242,6 +242,52 @@ test('core: profileUpdate and contactsAdd pass firstOk to the module as 0 / 1', 
   assert.equal(JSON.parse(list[1].args[0])[0].salt, SALT);
 });
 
+// New DHT (plan 4.7, 4.10, 7.3, 7.5; package P6b). What it proves: ownSet
+// hands the module exactly three values (named as 0/1, the profile floor as a
+// decimal text, the renewal flag as 0/1) and refuses anything that is not a
+// decimal number before the module is reached; a profile update and a contact
+// list add carry the store result (`put`) and the number of the record they
+// were applied to (`readSeq`) up to the screen code. How it can lie: the
+// module is the fake's; the C side of ownSet is checked by the native tests.
+test('core: ownSet passes named, floor and renewList to the module; update and add carry put and readSeq', async () => {
+  const sent = [];
+  const answers = {
+    nc_unlock: { fingerprint: FP, fresh: false },
+    nc_profile_update: { status: 'failed', read: { outcome: 'found', why: 'none' }, created: false, put_rc: 0, version: '4', read_seq: '1794000000',
+      put: { outcome: 'refused', stored_by: 0, asked: 3, reason: 'life_too_long', seq: '1794000001', end: '1796591999', retried: false } },
+    nc_contacts_add: { status: 'published', outcome: 'found', why: 'none', created: false, count_before: '1', count_after: '2', salt_kept: '0', put_rc: 0, read_seq: '1794000005',
+      put: { outcome: 'stored', stored_by: 3, asked: 3, reason: 'none', seq: '1794000006', end: '0', retried: true } }
+  };
+  let last;
+  const api = {
+    num: (name, types, args) => { sent.push({ name, types, args }); last = name; return name === 'nc_words_alloc' ? 64 : 0; },
+    call: async name => { last = name; return 0; },
+    str: name => (name === 'nc_result' ? JSON.stringify(answers[last] ?? {}) : ''),
+    heap: () => new Uint8Array(4096)
+  };
+  const nodus = { state: 'ready', fingerprint: FP, localConnectable: true,
+    connect: async run => run(api), connectLocal: async run => run(api), connectSync: run => run(api) };
+  const core = createNodusConnectCore({ nodus });
+  await core.unlock({ words: new TextEncoder().encode('alpha beta gamma') });
+  core.ownSet({ named: true, floor: '1794000000', renewList: true });
+  core.ownSet({});
+  core.ownSet({ named: 'yes', floor: '', renewList: 1 });
+  const own = sent.filter(c => c.name === 'nc_own_set');
+  assert.deepEqual(own.map(c => c.types), [['number', 'string', 'number'], ['number', 'string', 'number'], ['number', 'string', 'number']]);
+  assert.deepEqual(own.map(c => c.args), [[1, '1794000000', 1], [0, '', 0], [0, '', 0]], 'only a literal true counts');
+  assert.throws(() => core.ownSet({ floor: '-1' }), /Invalid sequence number/);
+  assert.throws(() => core.ownSet({ floor: 'later' }), /Invalid sequence number/);
+  assert.equal(sent.filter(c => c.name === 'nc_own_set').length, 3, 'a refused value never reached the module');
+  const p = await core.profileUpdate({ bio: 'x' });
+  assert.equal(p.status, 'failed');
+  assert.equal(p.readSeq, '1794000000');
+  assert.deepEqual(p.put, { outcome: 'refused', stored_by: 0, asked: 3, reason: 'life_too_long', seq: '1794000001', end: '1796591999', retried: false });
+  const l = await core.contactsAdd([{ fp: OTHER }]);
+  assert.equal(l.status, 'published');
+  assert.equal(l.readSeq, '1794000005');
+  assert.equal(l.put.outcome, 'stored'); assert.equal(l.put.retried, true);
+});
+
 // Web 0.1.89: the module names a reaction / delete notice by `kind`; any
 // other value (or none) maps to 'chat', never passed through.
 test('core: a day answer carries each message\'s kind; unknown kinds map to chat', async () => {

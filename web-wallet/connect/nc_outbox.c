@@ -29,17 +29,10 @@
 
 #define LOG_TAG "NC_OUTBOX"
 
-/* SHA3-512 of the bucket key string (nodus_ops_put_str / _get_str). */
-static int outbox_key(const char *sender_fp, const char *recipient_fp,
-                      uint64_t day, const uint8_t salt[NC_SALT_LEN],
-                      nodus_key_t *key) {
-    char s[512];
-    if (dht_dm_outbox_make_key(sender_fp, recipient_fp, day, salt, s,
-                               sizeof(s)) != 0)
-        return -1;
-    nc_key_str(s, key);
-    return 0;
-}
+/* The bucket is the OWNED record nc_addr_outbox of the sender (plan 7.3):
+ * the label "outbox:<recipient fp>:<day>:<salt hex>" no longer carries the
+ * sender in front, the key derivation binds it. dht_dm_outbox_make_key stays
+ * in the codec for the messenger. */
 
 int nc_outbox_build(const nc_keys_t *keys, const nc_peer_t *peer,
                     const nc_outmsg_t *msgs, size_t n,
@@ -112,20 +105,25 @@ done:
 
 int nc_outbox_publish(const nc_ctx_t *ctx, const nc_peer_t *peer,
                       const uint8_t salt[NC_SALT_LEN], uint64_t day,
-                      const nc_outmsg_t *msgs, size_t n, uint8_t *alg_out) {
+                      const nc_outmsg_t *msgs, size_t n, uint8_t *alg_out,
+                      nc_put_t *put) {
     if (!ctx || !ctx->keys || !peer || !salt) return NC_ERR_ARG;
     /* CORE-04: no salt, no send (messages.c:517-529) — `salt` is required
-     * by the signature above; dht_dm_outbox_make_key refuses NULL too. */
-    nodus_key_t key;
-    if (outbox_key(ctx->keys->fp, peer->fp, day, salt, &key) != 0)
+     * by the signature above; nc_addr_outbox refuses NULL too. */
+    nc_addr_t addr;
+    if (nc_addr_outbox(ctx->keys->fp, peer->fp, day, salt, &addr) != 0)
         return NC_ERR_ARG;
     uint8_t *blob = NULL;
     size_t len = 0;
     int rc = nc_outbox_build(ctx->keys, peer, msgs, n, &blob, &len, alg_out);
     if (rc != NC_OK) return rc;
-    rc = nc_put(ctx, &key, blob, len, NODUS_VALUE_EPHEMERAL, DNA_DM_OUTBOX_TTL,
-                nodus_identity_value_id(&ctx->keys->id));
+    /* 7 days from now: the messages' own expiry is their time + the same
+     * span (DNA_DM_OUTBOX_TTL). */
+    nc_put_t local;
+    if (!put) put = &local;
+    rc = nc_put_blind(ctx, &addr, blob, len, ctx->now + NC_LIFE_WEEK_SEC, put);
     free(blob);
+    if (rc == 0 && put->outcome != NODUS_DPUT_STORED) rc = NC_ERR_NOT_STORED;
     return rc;
 }
 
@@ -216,16 +214,13 @@ void nc_inbox_clear(nc_inbox_t *in) {
     in->count = 0;
 }
 
-/* The key of one day bucket of `peer`'s outbox to this identity and its
- * owner (the peer is the sender, this identity the recipient —
- * dht_dm_outbox_sync_day). 0 / -1. */
-static int outbox_day_key(const nc_ctx_t *ctx, const nc_peer_t *peer,
-                          const uint8_t salt[NC_SALT_LEN], uint64_t day,
-                          nodus_key_t *key, nodus_key_t *owner) {
-    if (outbox_key(peer->fp, ctx->keys->fp, day, salt, key) != 0 ||
-        nc_fp_parse(peer->fp, owner) != 0)
-        return -1;
-    return 0;
+/* The address of one day bucket of `peer`'s outbox to this identity: the
+ * OWNED record of the peer (the peer is the sender, this identity the
+ * recipient — dht_dm_outbox_sync_day). 0 / -1. */
+static int outbox_day_addr(const nc_ctx_t *ctx, const nc_peer_t *peer,
+                           const uint8_t salt[NC_SALT_LEN], uint64_t day,
+                           nc_addr_t *addr) {
+    return nc_addr_outbox(peer->fp, ctx->keys->fp, day, salt, addr);
 }
 
 static int outbox_day_finish(const nc_ctx_t *ctx, const nc_peer_t *peer,
@@ -238,10 +233,10 @@ int nc_outbox_fetch_day(const nc_ctx_t *ctx, const nc_peer_t *peer,
     memset(out, 0, sizeof(*out));
     if (!ctx || !ctx->keys || !peer || !salt) return NC_ERR_ARG;
 
-    nodus_key_t key, owner;
-    if (outbox_day_key(ctx, peer, salt, day, &key, &owner) != 0)
+    nc_addr_t addr;
+    if (outbox_day_addr(ctx, peer, salt, day, &addr) != 0)
         return NC_ERR_ARG;
-    nc_read_one(ctx, &key, &owner, &out->read);
+    nc_read_one(ctx, &addr, &out->read);
     return outbox_day_finish(ctx, peer, skip_blob, out);
 }
 
@@ -255,18 +250,17 @@ int nc_outbox_fetch_days(const nc_ctx_t *ctx, const nc_peer_t *peer,
     for (size_t i = 0; i < n; i++) rcs[i] = NC_ERR_ARG;
     if (!ctx || !ctx->keys || !peer || !salt) return NC_ERR_ARG;
 
-    /* The days whose key derives (the single call answers NC_ERR_ARG for
-     * the others without reading), compacted for one pipelined read. */
-    nodus_key_t keys[NC_READ_MANY_MAX], owners[NC_READ_MANY_MAX];
+    /* The days whose address derives (the single call answers NC_ERR_ARG for
+     * the others without reading), compacted for one frame of gets. */
+    nc_addr_t addrs[NC_READ_MANY_MAX];
     nc_read_t reads[NC_READ_MANY_MAX];
     size_t at[NC_READ_MANY_MAX], m = 0;
     for (size_t i = 0; i < n; i++) {
-        if (outbox_day_key(ctx, peer, salt, days[i].day, &keys[m],
-                           &owners[m]) != 0)
+        if (outbox_day_addr(ctx, peer, salt, days[i].day, &addrs[m]) != 0)
             continue;
         at[m++] = i;
     }
-    if (m > 0 && nc_read_owner_many(ctx, keys, owners, m, reads) != NC_OK)
+    if (m > 0 && nc_read_owner_many(ctx, addrs, m, reads) != NC_OK)
         return NC_ERR_INTERNAL;           /* m is within 1..NC_READ_MANY_MAX */
     for (size_t j = 0; j < m; j++) {
         nc_inbox_t *out = &outs[at[j]];
@@ -286,7 +280,7 @@ static int outbox_day_finish(const nc_ctx_t *ctx, const nc_peer_t *peer,
 
     dht_offline_message_t *msgs = NULL;
     size_t count = 0;
-    const nodus_value_t *v = out->read.value;
+    const nc_row_t *v = out->read.value;
     if (qgp_sha3_256(v->data, v->data_len, out->blob) != 0) {
         nc_read_clear(&out->read);
         out->read.outcome = NC_UNREADABLE;
@@ -371,24 +365,18 @@ static int outbox_day_finish(const nc_ctx_t *ctx, const nc_peer_t *peer,
     return NC_OK;
 }
 
-/* SHA3-512(dht_generate_ack_key(...)): the codec hashes the base string,
- * nodus_ops_put / _get hash those 64 bytes again (nodus_ops.c:116-126). */
-static int ack_key(const char *recipient, const char *sender,
-                   const uint8_t salt[NC_SALT_LEN], nodus_key_t *key) {
-    uint8_t k64[64];
-    if (dht_generate_ack_key(recipient, sender, salt, k64) != 0) return -1;
-    nc_key_bytes(k64, sizeof(k64), key);
-    return 0;
-}
+/* The acknowledgement is the OWNED record nc_addr_ack of the recipient
+ * (plan 7.3): label "ack:<sender fp>:<salt hex>". dht_generate_ack_key stays
+ * in the codec for the messenger. */
 
 int nc_ack_publish(const nc_ctx_t *ctx, const char *peer_fp,
-                   const uint8_t salt[NC_SALT_LEN], uint64_t ack_ts) {
+                   const uint8_t salt[NC_SALT_LEN], uint64_t ack_ts,
+                   nc_put_t *put) {
     if (!ctx || !ctx->keys || !peer_fp || !salt || ack_ts == 0)
         return NC_ERR_ARG;
-    nodus_key_t chk, key;
-    if (nc_fp_parse(peer_fp, &chk) != 0) return NC_ERR_ARG;
+    nc_addr_t addr;
     /* I am the recipient (ACK owner), the peer the sender (:136-138). */
-    if (ack_key(ctx->keys->fp, peer_fp, salt, &key) != 0) return NC_ERR_ARG;
+    if (nc_addr_ack(ctx->keys->fp, peer_fp, salt, &addr) != 0) return NC_ERR_ARG;
     /* The value: 8 bytes big-endian unix seconds — dht_ack_value_encode,
      * the function dht_publish_ack calls (NC-1b). The app puts its clock
      * there (dht_offline_queue.c:148); the web puts the newest sender
@@ -397,17 +385,21 @@ int nc_ack_publish(const nc_ctx_t *ctx, const char *peer_fp,
      * dna_engine_listeners.c:866-895). */
     uint8_t value[8];
     dht_ack_value_encode(ack_ts, value);
-    return nc_put(ctx, &key, value, sizeof(value), NODUS_VALUE_EPHEMERAL,
-                  DHT_ACK_TTL, 1 /* value_id 1, :160-163 */);
+    /* 30 days minus 1 hour from now (L9) */
+    nc_put_t local;
+    if (!put) put = &local;
+    int rc = nc_put_blind(ctx, &addr, value, sizeof(value),
+                          ctx->now + NC_LIFE_LIMIT_SEC, put);
+    if (rc == 0 && put->outcome != NODUS_DPUT_STORED) rc = NC_ERR_NOT_STORED;
+    return rc;
 }
 
-/* The key of `peer`'s ACK for this identity's messages and its owner (the
- * peer: it is the recipient of those messages, :136-138). 0 / -1. */
-static int ack_read_key(const nc_ctx_t *ctx, const char *peer_fp,
-                        const uint8_t salt[NC_SALT_LEN],
-                        nodus_key_t *key, nodus_key_t *owner) {
-    if (!ctx || !ctx->keys || !salt || nc_fp_parse(peer_fp, owner) != 0 ||
-        ack_key(peer_fp, ctx->keys->fp, salt, key) != 0)
+/* The address of `peer`'s ACK for this identity's messages: the OWNED record
+ * of the peer (it is the recipient of those messages, :136-138). 0 / -1. */
+static int ack_read_addr(const nc_ctx_t *ctx, const char *peer_fp,
+                         const uint8_t salt[NC_SALT_LEN], nc_addr_t *addr) {
+    if (!ctx || !ctx->keys || !salt ||
+        nc_addr_ack(peer_fp, ctx->keys->fp, salt, addr) != 0)
         return -1;
     return 0;
 }
@@ -420,13 +412,13 @@ void nc_ack_read(const nc_ctx_t *ctx, const char *peer_fp,
     if (ack_ts) *ack_ts = 0;
     if (!raw) return;
     memset(raw, 0, sizeof(*raw));
-    nodus_key_t owner, key;
-    if (ack_read_key(ctx, peer_fp, salt, &key, &owner) != 0) {
+    nc_addr_t addr;
+    if (ack_read_addr(ctx, peer_fp, salt, &addr) != 0) {
         raw->outcome = NC_UNREADABLE;
         raw->why = NC_WHY_BAD_RECORD;
         return;
     }
-    nc_read_one(ctx, &key, &owner, raw);
+    nc_read_one(ctx, &addr, raw);
     ack_finish(raw, ack_ts);
 }
 
@@ -434,7 +426,7 @@ void nc_ack_read(const nc_ctx_t *ctx, const char *peer_fp,
  * and its decode. Shared by nc_ack_read and nc_contact_reads_many. */
 static void ack_finish(nc_read_t *raw, uint64_t *ack_ts) {
     if (raw->outcome != NC_FOUND) return;
-    const nodus_value_t *v = raw->value;
+    const nc_row_t *v = raw->value;
     if (v->data_len != 8) {                     /* ack_listen_callback */
         nc_read_clear(raw);
         raw->outcome = NC_UNREADABLE;
@@ -470,17 +462,16 @@ int nc_contact_reads_many(const nc_ctx_t *ctx, nc_contact_reads_t *c,
     }
     if (!ctx || !ctx->keys) return NC_ERR_ARG;
 
-    /* Every key of every contact, in order — [ACK, day 0, day 1, ...] per
-     * contact — each with its owner, the peer (the same key and owner
-     * nc_ack_read / nc_outbox_fetch_day derive). A key that does not
+    /* Every address of every contact, in order — [ACK, day 0, day 1, ...]
+     * per contact — each the peer's OWNED record (the same address
+     * nc_ack_read / nc_outbox_fetch_day derive). An address that does not
      * derive is answered as the single call answers it, without a read:
      * the ACK UNREADABLE(BAD_RECORD), a day NC_ERR_ARG. */
-    nodus_key_t  *keys   = calloc(NC_CONTACT_READS_KEYS, sizeof(*keys));
-    nodus_key_t  *owners = calloc(NC_CONTACT_READS_KEYS, sizeof(*owners));
+    nc_addr_t    *addrs  = calloc(NC_CONTACT_READS_KEYS, sizeof(*addrs));
     nc_read_t    *reads  = calloc(NC_CONTACT_READS_KEYS, sizeof(*reads));
     reads_slot_t *slots  = calloc(NC_CONTACT_READS_KEYS, sizeof(*slots));
-    if (!keys || !owners || !reads || !slots) {
-        free(keys); free(owners); free(reads); free(slots);
+    if (!addrs || !reads || !slots) {
+        free(addrs); free(reads); free(slots);
         return NC_ERR_INTERNAL;
     }
     size_t m = 0;
@@ -493,8 +484,7 @@ int nc_contact_reads_many(const nc_ctx_t *ctx, nc_contact_reads_t *c,
             c[i].ack.why = NC_WHY_BAD_RECORD;
             continue;
         }
-        if (ack_read_key(ctx, c[i].peer->fp, c[i].salt, &keys[m],
-                         &owners[m]) == 0) {
+        if (ack_read_addr(ctx, c[i].peer->fp, c[i].salt, &addrs[m]) == 0) {
             slots[m].contact = i;
             slots[m].day = -1;
             m++;
@@ -503,8 +493,8 @@ int nc_contact_reads_many(const nc_ctx_t *ctx, nc_contact_reads_t *c,
             c[i].ack.why = NC_WHY_BAD_RECORD;
         }
         for (size_t d = 0; d < c[i].n_days; d++) {
-            if (outbox_day_key(ctx, c[i].peer, c[i].salt, c[i].days[d].day,
-                               &keys[m], &owners[m]) != 0)
+            if (outbox_day_addr(ctx, c[i].peer, c[i].salt, c[i].days[d].day,
+                                &addrs[m]) != 0)
                 continue;
             slots[m].contact = i;
             slots[m].day = (int)d;
@@ -512,14 +502,14 @@ int nc_contact_reads_many(const nc_ctx_t *ctx, nc_contact_reads_t *c,
         }
     }
 
-    /* The reads, NC_READ_MANY_MAX keys per nc_read_owner_many call (its
-     * first pages pipelined NC_READ_PIPELINE at once, each key read exactly
-     * as nc_read_one reads it); each answer is finished at once by the code
-     * the single calls run, so at most one call's raw rows are held. */
+    /* The reads, NC_READ_MANY_MAX (the 8 gets of one frame) per
+     * nc_read_owner_many call, each address read exactly as nc_read_one
+     * reads it; each answer is finished at once by the code the single calls
+     * run, so at most one call's raw rows are held. */
     int rc = NC_OK;
     for (size_t w = 0; w < m; w += NC_READ_MANY_MAX) {
         size_t k = m - w < NC_READ_MANY_MAX ? m - w : NC_READ_MANY_MAX;
-        if (nc_read_owner_many(ctx, &keys[w], &owners[w], k, &reads[w]) != NC_OK) {
+        if (nc_read_owner_many(ctx, &addrs[w], k, &reads[w]) != NC_OK) {
             rc = NC_ERR_INTERNAL;        /* k is within 1..NC_READ_MANY_MAX */
             break;
         }
@@ -537,6 +527,6 @@ int nc_contact_reads_many(const nc_ctx_t *ctx, nc_contact_reads_t *c,
             }
         }
     }
-    free(keys); free(owners); free(reads); free(slots);
+    free(addrs); free(reads); free(slots);
     return rc;               /* every outs[d] is the caller's to clear     */
 }

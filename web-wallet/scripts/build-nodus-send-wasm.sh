@@ -218,6 +218,8 @@ sources=(
   connect/nc_contactlist.c
   # groups codec (G1 nc_group.h; exports nc_group_* in nc_wasm.c, G2)
   connect/nc_group.c
+  # the own group day bucket: read, unite, store
+  connect/nc_group_net.c
   # P7 stage 1 (design docs/plans/2026-10-13-connect-core-p7-state-design.md
   # rev 2): the state schema v2 codec (exports nc_state_project /
   # nc_state_load in nc_wasm.c) and the JavaScript-compatible JSON layer it
@@ -252,6 +254,11 @@ sources=(
   $root/nodus/src/protocol/nodus_cbor.c
   $root/nodus/src/protocol/nodus_wire.c
   $root/nodus/src/core/nodus_value.c
+  # the new DHT's record (build, sign, check, select) and its client wire
+  # (M5 dput, M6 dget): the same files the node and the client library
+  # compile (docs/plans/approved/2026-12-22-new-dht-kademlia.md 4.7, 7.1)
+  $root/nodus/src/kad/kad_record.c
+  $root/nodus/src/kad/kad_client_wire.c
   $root/nodus/src/crypto/nodus_sign.c
   $root/nodus/src/crypto/nodus_identity.c
   $root/nodus/src/crypto/nodus_channel_crypto.c
@@ -473,6 +480,10 @@ exports_common=(
   nc_profile_get nc_profile_load nc_profile_update
   nc_requests_get nc_request_new nc_request_approve nc_request_withdraw
   nc_salt_get nc_salt_pick nc_salt_reconcile
+  # nc_own_set: what the page knows about the own account (named, own profile
+  # number floor) before the writes of profile, contact list and groups.
+  # Synchronous, no network, outside the op bracket, like nc_salt_pick.
+  nc_own_set
   nc_contacts_get nc_contacts_add
   nc_day_today nc_outbox_send nc_outbox_get nc_outbox_get_days
   nc_ack_send nc_ack_get nc_contact_reads
@@ -602,5 +613,18 @@ else
   mkdir -p "$out"
   build NODUS_SEND_RELEASE node "$out/send-node.mjs" "${exports_common[@]}"
   build NODUS_SEND_TEST_FIXED_RANDOM node "$out/send-test-node.mjs" "${exports_common[@]}" "${exports_test[@]}"
+  # The node's own test of one DHT record (nodus/tests/test_kad_record.c: byte
+  # vectors, signature, checks, selection), linked with the very objects of the
+  # shipped module's flags (no ASYNCIFY: nothing it calls waits):
+  # test/connect-record-wasm.test.js runs it.
+  "$EMCC_BIN" -c -O2 -std=gnu11 -Wall -Wextra -Werror \
+    -I$root/nodus/include -I$root/nodus/src -I$root/shared \
+    $root/nodus/tests/test_kad_record.c -o "$work/test_kad_record.o"
+  "$EMCC_BIN" -O2 -Werror "$work/test_kad_record.o" "$work"/obj-NODUS_SEND_RELEASE-node/*.o \
+    "$JSONC_WASM_PREFIX/lib/libjson-c.a" "$OPENSSL_WASM_PREFIX/lib/libcrypto.a" \
+    -Wl,--wrap=malloc -sENVIRONMENT=node -sEXIT_RUNTIME=1 \
+    -sSTACK_SIZE=1048576 -sINITIAL_MEMORY=67108864 \
+    -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=268435456 \
+    -o "$out/test-kad-record.cjs"
   ls -l "$out"
 fi

@@ -14,6 +14,16 @@
  *     record; Q2 = a: the codecs are compiled verbatim from messenger/codec/.
  *   2026-09-25-web-wallet-nodus-send-transport.md — C->WASM, one thread,
  *     Asyncify, pinned server keys, ML-KEM only when pinned, one op queue.
+ *   2026-12-22-new-dht-plan-approval.md (items 2, 3, 4), 2026-12-22-new-dht-
+ *     clean-start.md, 2026-12-22-connect-not-on-testnet.md and the approved
+ *     plan docs/plans/approved/2026-12-22-new-dht-kademlia.md — since package
+ *     P6b every record is a signed record of the new DHT (nodus/src/kad/
+ *     kad_record.h): kind OWNED or OPEN, a 64-byte label (table K2, section
+ *     7.3), a signed end time, written with nodus_client_dput and read with
+ *     nodus_client_dget. Nothing here builds a record a second time: the
+ *     bytes, the signature and the three checks of a read are kad_record's.
+ *     The old put / get / get_all / batch calls and nodus_value_t are not
+ *     used by Connect any more.
  *
  * THIS IS A LIBRARY. It owns no session and no global state: every call
  * takes an nc_ctx_t the caller fills (the tier-2 client, the identity keys,
@@ -41,6 +51,8 @@
 #define NC_CORE_H
 
 #include "nodus/nodus.h"
+#include "kad/kad_record.h"
+#include "kad/kad_client_wire.h"
 #include "crypto/sign/qgp_dilithium.h"
 #include "crypto/enc/qgp_mlkem.h"
 #include "dht/client/dna_profile.h"
@@ -91,6 +103,20 @@ void nc_keys_wipe(nc_keys_t *k);
 
 /* ── Context ───────────────────────────────────────────────────────── */
 
+/* The highest sequence number this library signed per record key, kept by
+ * the caller so that two writes of one record in the same second get two
+ * numbers (plan 4.10, PROPOSAL: "sign with the greater of the clock and that
+ * record's number plus one"; section 16, N7). The library owns no global
+ * state, so the table lives in the caller. A small ring: only writes of the
+ * same second can tie. */
+#define NC_SEQMEM_SLOTS 64
+typedef struct {
+    nodus_key_t key[NC_SEQMEM_SLOTS];
+    uint64_t    seq[NC_SEQMEM_SLOTS];
+    size_t      used;
+    size_t      next;
+} nc_seqmem_t;
+
 typedef struct {
     nodus_client_t     *client;     /* READY tier-2 session (caller owns)   */
     const nc_keys_t    *keys;
@@ -101,6 +127,27 @@ typedef struct {
      * sets it per call (nc_wasm.c first_begin) from the page's device
      * memory, because a strict EMPTY now means a replica answered. */
     bool                fresh;
+    /* true: this identity has a chain name (the page looked it up: its three
+     * outcomes stay in the page, src/connect/ui/messages.js chainNameOf). Only
+     * then may the own profile and contact list be signed with "no end"
+     * (R11, plan 7.3); without it they end 30 days minus 1 hour from now. */
+    bool                named;
+    /* A replacement never ends before the version it replaces (plan 4.7,
+     * "Which version wins"): the own profile and contact list read in the
+     * same call carry the end they were signed with; one that has "no end"
+     * is not replaced by a call without a name (NC_PROFILE_WAIT /
+     * NC_LIST_WAIT), and a replacement never ends before the one it replaces. */
+    /* The highest sequence number of the own profile this device has seen or
+     * signed (plan 4.10, item 2). A fetched own profile with a lower number
+     * is neither shown nor used as the base of a change: UNREADABLE(STALE_COPY).
+     * 0 = nothing remembered. */
+    uint64_t            profile_floor;
+    /* Renewal of the own contact list (plan 7.3, L10): the page sets it when
+     * the list it read has less than 10 days left; nc_contactlist_add then
+     * stores the union again even when it holds nothing new. */
+    bool                renew_list;
+    /* Optional, see nc_seqmem_t; NULL = the clock and the base record only. */
+    nc_seqmem_t        *seqmem;
     /* Checked before every network call; set by the caller's cancel/lock
      * (a synchronous export). A set flag makes the call return NC_ERR_CANCELLED
      * without touching the network. The browser entry points it at the
@@ -127,9 +174,9 @@ typedef struct {
 /* ── R0: the read primitive (design §1.4 R0, §2.1, §6.4 F1/F5) ──────── */
 
 typedef enum {
-    NC_FOUND      = 0,   /* a value that verified (and has the expected owner) */
-    NC_EMPTY      = 1,   /* the node answered with no value — NOT proof of
-                          * absence (design §2.1)                              */
+    NC_FOUND      = 0,   /* a record that passed the three checks of 4.7      */
+    NC_EMPTY      = 1,   /* at least 5 of the 8 holders answered "nothing" —
+     * NOT proof of absence (4.7, "What FOUND and EMPTY do not prove")        */
     NC_UNREADABLE = 2    /* anything else: never leads to a write              */
 } nc_outcome_t;
 
@@ -139,180 +186,245 @@ typedef enum {
     NC_WHY_NOT_CONNECTED, /* the client is not READY (-1 before any request)  */
     NC_WHY_TIMEOUT,       /* NODUS_ERR_TIMEOUT                                 */
     NC_WHY_NODE_ERROR,    /* an error reply (node_rc holds the code)           */
-    NC_WHY_UNDECODABLE,   /* the node sent a value that did not decode (F1)    */
-    NC_WHY_BAD_SIGNATURE, /* nodus_value_verify failed                         */
-    NC_WHY_WRONG_KEY,     /* the value is signed for a different DHT key       */
-    NC_WHY_WRONG_OWNER,   /* the value's owner is not the expected writer      */
-    NC_WHY_BAD_RECORD,    /* the value verified but its content did not
+    NC_WHY_UNDECODABLE,   /* the answer did not decode, or a record in it was
+                           * not authentic / not the one asked for (the
+                           * client library says only "could not")            */
+    NC_WHY_BAD_RECORD,    /* the record checked but its content did not
                            * (record decode / record signature / binding)     */
-    NC_WHY_TOO_LARGE      /* an owner-filtered read still had pages left
-                           * after NC_READ_MAX_PAGES: the owner's newest row
-                           * may be among the unread ones (nc_read_all)       */
+    NC_WHY_TOO_LARGE,     /* an OPEN key still had pages left after
+                           * NC_READ_MAX_PAGES: the read was cut short, never
+                           * "absent" (9.3a)                                  */
+    NC_WHY_UNAVAILABLE,   /* the node could not look: fewer than 5 holders
+                           * gave a usable answer (UNAVAILABLE)               */
+    NC_WHY_BUSY,          /* UNAVAILABLE with the reason busy                  */
+    NC_WHY_LOOKUP_CUT,    /* UNAVAILABLE with the reason lookup cut            */
+    NC_WHY_EXPIRED_HERE,  /* every record of the answer had expired by THIS
+                           * device's clock: neither EMPTY nor "absent"        */
+    NC_WHY_STALE_COPY     /* the own profile came back with a sequence number
+                           * lower than the one this device has seen (4.10)   */
 } nc_why_t;
 
 const char *nc_why_str(nc_why_t why);
 const char *nc_outcome_str(nc_outcome_t o);
 
+/* ── Records of the new DHT (plan 4.7, 7.1 to 7.3) ──────────────────── */
+
+/**
+ * One record as the callers see it: who wrote it, its two numbers and its
+ * body. A row in an nc_read_t is one allocation (this struct, then the body;
+ * `data` points just behind it) and is freed with nc_row_free. A row handed
+ * to a page callback (nc_read_open) is BORROWED: it is valid inside the
+ * callback only.
+ */
+typedef struct {
+    nodus_key_t    owner_fp;    /* the writer's fingerprint                  */
+    uint64_t       seq;         /* the record's sequence number              */
+    uint64_t       end;         /* signed end time, 0 = no end               */
+    const uint8_t *data;
+    size_t         data_len;
+} nc_row_t;
+
+void nc_row_free(nc_row_t *row);
+
+/**
+ * Where a record lives: its kind and its 64-byte label (table K2). `who`:
+ * OWNED, the owner (it enters the key; required); OPEN, the one writer a read
+ * is limited to ("only this writer"; optional, not in the key).
+ */
+typedef struct {
+    uint8_t     kind;                      /* KAD_KIND_OWNED / _OPEN          */
+    uint8_t     label[KAD_LABEL_BYTES];
+    nodus_key_t who;
+    bool        has_who;
+} nc_addr_t;
+
+/** The key of an address (kad_key_derive). 0, or -1 (OWNED without an owner,
+ *  unknown kind). */
+int nc_addr_key(const nc_addr_t *a, nodus_key_t *key_out);
+
+/* The labels of table K2 (plan 7.3, with its Errata). Each fills `a` and
+ * returns 0, or -1 for an argument that does not parse (a fingerprint is 128
+ * lowercase hex characters). A label is SHA3-512 of the string shown; the
+ * kind and the owner enter the key, not the label (C1). */
+/** Profile: OWNED by `fp`, label SHA3-512("profile"). */
+int nc_addr_profile(const char *fp, nc_addr_t *a);
+/** Contact list: OWNED by `fp`, label SHA3-512("contactlist"). */
+int nc_addr_contactlist(const char *fp, nc_addr_t *a);
+/** Contact request box of `recipient_fp`: OPEN, label
+ *  SHA3-512("<recipient fp>:requests"); `writer_fp` (nullable) limits a read
+ *  to that writer's entry. */
+int nc_addr_requests(const char *recipient_fp, const char *writer_fp,
+                     nc_addr_t *a);
+/** Salt agreement of a pair: OPEN, label SHA3-512("<smaller fp>:<greater
+ *  fp>:salt_agreement"), the two fingerprints ordered as strings;
+ *  `writer_fp` (nullable) as above. */
+int nc_addr_salt(const char *fp_a, const char *fp_b, const char *writer_fp,
+                 nc_addr_t *a);
+/** Direct-message outbox: OWNED by `sender_fp`, label SHA3-512("outbox:
+ *  <recipient fp>:<day>:<salt as 64 lowercase hex>"). */
+int nc_addr_outbox(const char *sender_fp, const char *recipient_fp,
+                   uint64_t day, const uint8_t salt[NC_SALT_LEN],
+                   nc_addr_t *a);
+/** Acknowledgement: OWNED by `recipient_fp`, label SHA3-512("ack:<sender
+ *  fp>:<salt as 64 lowercase hex>"). */
+int nc_addr_ack(const char *recipient_fp, const char *sender_fp,
+                const uint8_t salt[NC_SALT_LEN], nc_addr_t *a);
+/** Group head, key packet or record: OWNED by `owner`, the label is the 64
+ *  bytes nc_group_addr returned, unchanged. */
+int nc_addr_group_owned(const uint8_t label[KAD_LABEL_BYTES],
+                        const nodus_key_t *owner, nc_addr_t *a);
+/** Group bucket of a day: OPEN, the label is the 64 bytes nc_group_addr
+ *  returned for the outbox purpose; `writer` (nullable) limits a read. */
+int nc_addr_group_bucket(const uint8_t label[KAD_LABEL_BYTES],
+                         const nodus_key_t *writer, nc_addr_t *a);
+
+/** What a record signed by Connect lasts (plan 7.3, L8, L9): 30 days minus 1
+ *  hour for what Connect signs at the limit (profile and contact list of an
+ *  identity without a chain name, salt agreement, acknowledgement), 7 days
+ *  for the contact request box, the outbox and the group bucket. */
+#define NC_LIFE_LIMIT_SEC  (KAD_LIFE_MAX_SEC - 3600u)
+#define NC_LIFE_WEEK_SEC   (7u * 24u * 3600u)
+
 typedef struct {
     nc_outcome_t   outcome;
     nc_why_t       why;
     int            node_rc;     /* the client's return code, kept for logs   */
-    nodus_value_t *value;       /* FOUND only; freed by nc_read_clear        */
-    size_t         foreign;     /* owner-filtered reads (nc_read_one with an
-                                 * owner, nc_profile_read): verified values
-                                 * of ANOTHER owner the node sent for the
-                                 * key — never used, reported so the UI can
-                                 * say someone is interfering. A node that
-                                 * applies the owner filter sends none.
-                                 * 0 for a read without an owner.            */
+    nc_row_t      *value;       /* FOUND only; freed by nc_read_clear        */
+    uint8_t        usable;      /* the node's counts of the answer ("ok",    */
+    uint8_t        asked;       /* "n"); 0 when there was none               */
 } nc_read_t;
 
 void nc_read_clear(nc_read_t *r);
 
 /**
- * Classify one GET answer. PURE: a function of (rc, value, key, owner) only —
- * no clock, no I/O (design §4 D4). Takes ownership of `value` (kept in
- * out->value on FOUND, freed otherwise). `expect_owner` NULL = any owner.
- *   rc 0 + value verifies + key_hash == key + owner ok   -> FOUND
- *   rc NODUS_ERR_NOT_FOUND                                -> EMPTY
- *   everything else                                       -> UNREADABLE(why)
+ * Classify the answer to ONE get. PURE: a function of (rc, the library's
+ * result) only — no clock, no I/O. `rc` is what nodus_client_dget returned
+ * for the call this get was part of; `r` the result of this get (it is read,
+ * not freed). The best record by the selection rule becomes out->value.
+ *   FOUND with a record that passed the three checks        -> FOUND
+ *   FOUND with no record (all expired by this clock)         -> UNREADABLE
+ *                                                              (EXPIRED_HERE)
+ *   EMPTY                                                    -> EMPTY
+ *   UNAVAILABLE                                              -> UNREADABLE
+ *                               (BUSY / LOOKUP_CUT / UNAVAILABLE by "rs")
+ *   COULD NOT                                                -> UNREADABLE
+ *                               (TIMEOUT, NOT_CONNECTED, NODE_ERROR from rc /
+ *                               the node's error frame, else UNDECODABLE)
+ * Everything but EMPTY and FOUND never opens a write.
  */
-void nc_classify_one(int rc, nodus_value_t *value, const nodus_key_t *key,
-                     const nodus_key_t *expect_owner, nc_read_t *out);
+void nc_classify_get(int rc, const nodus_dget_result_t *r, nc_read_t *out);
 
 /**
- * One value at `key`.
- *   expect_owner NULL: one strict GET (nodus_client_get_strict) +
- *     nc_classify_one.
- *   expect_owner set: the owner-filtered paged read nc_read_all(key,
- *     [expect_owner]) and ONE row of it, picked with nc_row_before. A
- *     single GET is not used: the node's single GET returns the highest-seq
- *     row of ANY owner unless an EXCLUSIVE row exists (nodus_storage.c
- *     GET_SQL :43-46), so a stranger's newer row would shadow the owner's.
- *       >= 1 verified row of the owner, and no item that was undecodable /
- *         failed its signature / was signed for another key -> FOUND;
- *       an owner row plus such an item -> UNREADABLE with that why (the
- *         item may be the owner's newest row: fail closed);
- *       only rows of other owners -> UNREADABLE(WRONG_OWNER);
- *       no item at all -> EMPTY; error / too large -> UNREADABLE.
- *     out->foreign = rows of other owners the node sent, on every outcome.
+ * One record at `a`: one dget. OWNED: the owner's record (the key is bound to
+ * the owner, so nobody else's can come back). OPEN: the entry of `a->who`
+ * only (has_who required); an OPEN key read as a whole is nc_read_open.
  */
-void nc_read_one(const nc_ctx_t *ctx, const nodus_key_t *key,
-                 const nodus_key_t *expect_owner, nc_read_t *out);
+void nc_read_one(const nc_ctx_t *ctx, const nc_addr_t *a, nc_read_t *out);
 
-/** a before b in the node's single-GET order (nodus_storage.c GET_SQL
- *  :43-46: EXCLUSIVE first, then highest seq), plus a total tie-break on
- *  the lowest value_id so the choice never depends on reply order. Every
- *  field used is covered by the value signature. */
-bool nc_row_before(const nodus_value_t *a, const nodus_value_t *b);
-
-/* Pages one nc_read_all loop reads at most (per owner). One page is at most
- * NODUS_GET_ALL_PAGE_MAX_BYTES (2 MiB) of rows; 8 pages cover the 16 MiB a
- * single owner may store (NODUS_STORAGE_OWNER_MAX_BYTES). */
-#define NC_READ_MAX_PAGES 8
-
-typedef struct {
-    nc_outcome_t    outcome;     /* FOUND: >= 1 accepted value; EMPTY: the
-                                  * node sent no item at all; UNREADABLE:
-                                  * an error, or items but none accepted     */
-    nc_why_t        why;         /* UNREADABLE only                          */
-    int             node_rc;
-    /* A get_all answer is NEVER complete (design §6.4 F5): a value missing
-     * from `values` may exist. Always true when outcome == NC_FOUND.        */
-    bool            partial;
-    /* Owner-less read only: the node still had pages after
-     * NC_READ_MAX_PAGES; `values` holds what was read. (An owner-filtered
-     * read in that state is UNREADABLE(TOO_LARGE) instead.) Kept by
-     * nc_read_all_clear, like the counters.                                 */
-    bool            truncated;
-    nodus_value_t **values;      /* accepted values, in reply order          */
-    size_t          count;
-    size_t          undecodable; /* items that did not decode (F1)           */
-    size_t          bad_sig;     /* dropped: nodus_value_verify failed        */
-    size_t          wrong_key;   /* dropped: signed for another key           */
-    size_t          wrong_owner; /* dropped: owner not in the allowed list    */
-} nc_read_all_t;
-
-void nc_read_all_clear(nc_read_all_t *r);
-
-/** Classify one GET_ALL answer. PURE, takes ownership of `vals`. `owners` /
- *  `n_owners` = the allowed writers (0 = any). */
-void nc_classify_all(int rc, nodus_value_t **vals, size_t count,
-                     size_t undecodable, const nodus_key_t *key,
-                     const nodus_key_t *owners, size_t n_owners,
-                     nc_read_all_t *out);
+/* Keys one nc_read_owner_many call reads at most: the gets of one frame (L18). */
+#define NC_READ_MANY_MAX  KAD_CW_MAX_GETS
 
 /**
- * Paged, owner-filtered GET_ALL (nodus_client_get_all_page_strict, DHT
- * Package A) + nc_classify_all.
- *   n_owners == 0: one paging loop over every owner;
- *   n_owners  > 0: one paging loop PER owner, with that owner's filter.
- * Each loop reads while the node says "more", at most NC_READ_MAX_PAGES
- * pages; the rows of every loop are concatenated (reply order) and the
- * undecodable counts summed, then classified exactly as one get_all answer
- * (rows of another key / owner and bad signatures are COUNTED, never
- * silently dropped — a node may ignore the filter). The cancel flag is
- * checked before every page.
- *   any page error -> UNREADABLE (why from the rc; NODUS_ERR_UNAVAILABLE =
- *     NODE_ERROR; an error is never EMPTY);
- *   a legacy reply (a node that predates paging: no "more") with no row ->
- *     UNREADABLE(NODE_ERROR), never EMPTY (node_rc NODUS_ERR_UNAVAILABLE);
- *   pages left after NC_READ_MAX_PAGES: owner-filtered ->
- *     UNREADABLE(TOO_LARGE); owner-less -> what was read, truncated = true
- *     (UNREADABLE(TOO_LARGE) when not one item was read — rows remain, so
- *     the answer is not EMPTY).
- */
-void nc_read_all(const nc_ctx_t *ctx, const nodus_key_t *key,
-                 const nodus_key_t *owners, size_t n_owners,
-                 nc_read_all_t *out);
-
-/* Keys one nc_read_owner_many call reads at most, and how many of their
- * first pages are in flight at once. The node's forwarded-lookup slots
- * (NODUS_BF_MAX_BATCHES, 16) are shared by every user of that node: one
- * reader takes at most 4 of them. */
-#define NC_READ_MANY_MAX  8
-#define NC_READ_PIPELINE  4
-
-/**
- * nc_read_one(ctx, &keys[i], &owners[i], &outs[i]) for i < n (n <=
- * NC_READ_MANY_MAX), every key with its own owner — the SAME read per key
- * (the owner-filtered paged nc_read_all and one row of it, every rule of
- * nc_read_one above, fail closed), with the first pages PIPELINED: in waves
- * of NC_READ_PIPELINE keys, the first page request of every key of the
- * wave is sent before the first reply is awaited
- * (nodus_client_get_all_page_strict_many: one strict request per key,
- * never a batch request). A key whose answer has more pages continues
- * with its own sequential page requests, up to NC_READ_MAX_PAGES. The
- * cancel flag is checked before every wave and before every later page;
- * a key whose read ends cancelled is UNREADABLE(CANCELLED) as in
- * nc_read_one. outs[i] is exactly what nc_read_one would return for that
- * key; free each with nc_read_clear.
+ * nc_read_one(ctx, &addrs[i], &outs[i]) for i < n (n <= NC_READ_MANY_MAX) in
+ * ONE dget frame. outs[i] is what nc_read_one would return for that address;
+ * free each with nc_read_clear.
  * @return NC_OK, or NC_ERR_ARG (NULL arrays, n == 0, n > NC_READ_MANY_MAX)
  *         with nothing read.
  */
-int nc_read_owner_many(const nc_ctx_t *ctx, const nodus_key_t *keys,
-                       const nodus_key_t *owners, size_t n, nc_read_t *outs);
+int nc_read_owner_many(const nc_ctx_t *ctx, const nc_addr_t *addrs, size_t n,
+                       nc_read_t *outs);
+
+/* Pages one nc_read_open reads at most. A group's day bucket can hold one
+ * entry of up to 1 MiB for each of 64 members (nc_group.h): 64 MiB, 32 pages
+ * of 2 MiB; the bound is 64 pages (128 MiB) so a full bucket is read to its
+ * end (9.3a). Pages beyond it end the read UNREADABLE(TOO_LARGE), never
+ * "absent". Memory is one page at a time. */
+#define NC_READ_MAX_PAGES 64
+
+/** One page of an OPEN read: `n` rows in writer order, strictly increasing,
+ *  borrowed for the call. Return 0 to read on, anything else to stop (the
+ *  read ends UNREADABLE(CANCELLED) with `stopped` set; no later page is
+ *  asked). */
+typedef int (*nc_page_fn)(void *user, const nc_row_t *rows, size_t n);
+
+typedef struct {
+    nc_outcome_t outcome;   /* FOUND: >= 1 row was handed to the callback and
+                             * the last page said "no more"; EMPTY: the first
+                             * answer was EMPTY; UNREADABLE: any page could
+                             * not be read — the read was cut short, and what
+                             * the callback got so far is NOT the whole key  */
+    nc_why_t     why;
+    int          node_rc;
+    size_t       pages;     /* pages that were read                         */
+    size_t       rows;      /* rows handed to the callback                  */
+    size_t       expired;   /* rows left out: expired by this clock         */
+    bool         stopped;   /* the callback asked to stop                   */
+} nc_open_t;
 
 /**
- * One signed PUT under the own identity (the nodus_ops.c do_put shape,
- * :75-112): nodus_value_create + nodus_value_sign + nodus_client_put_ex,
- * seq = unix seconds (nodus_ops.c:93). The seq exists only because the
- * frozen app writes the same slots with the same rule; nothing in this core
- * assumes a node keeps the higher seq (design §6.4 F4: the entry node stores
- * a client PUT with INSERT OR REPLACE). Returns 0, the node's NODUS_ERR_*,
- * -1 (not connected / encode) or NC_ERR_CANCELLED / NC_ERR_INTERNAL.
+ * Read an OPEN key: one dget per page, each continued from the cursor the
+ * node returned ("more", "next"), until "more" is false (9.3a), at most
+ * NC_READ_MAX_PAGES pages. Every returned record passed the three checks
+ * (kad_record_check_read through the client library). A page that cannot be
+ * read ends the read UNREADABLE; a read that was cut short is never EMPTY.
+ * `a->who` limits the read to one writer (then one page at most). The cancel
+ * flag is checked before every page.
  */
-int nc_put(const nc_ctx_t *ctx, const nodus_key_t *key,
-           const uint8_t *data, size_t data_len,
-           nodus_value_type_t type, uint32_t ttl, uint64_t value_id);
+void nc_read_open(const nc_ctx_t *ctx, const nc_addr_t *a, nc_page_fn fn,
+                  void *user, nc_open_t *out);
 
-/* ── DHT key derivations (design §1.4 R7) ──────────────────────────── */
+/** The result of one store (M5). The zero value is COULD NOT. */
+typedef struct {
+    nodus_dput_outcome_t outcome;   /* STORED / STALE / NOT_STORED / REFUSED;
+                                     * COULD_NOT when rc != 0                 */
+    int      rc;            /* nodus_client_dput's return: 0 = an answer;
+                             * else a node error code, NODUS_ERR_TIMEOUT, -1
+                             * (nothing sent) or NC_ERR_*                     */
+    uint8_t  stored_by;     /* nodes that answered STORED ("ack")            */
+    uint8_t  asked;         /* nodes asked ("n")                              */
+    uint8_t  reason;        /* KAD_REASON_*, NOT STORED and REFUSED           */
+    uint64_t seq;           /* the sequence number that was signed            */
+    uint64_t end;           /* the end time that was signed, 0 = no end       */
+    bool     retried;       /* a STALE was answered by one read and one more
+                             * signed record (4.10, PROPOSAL)                 */
+} nc_put_t;
 
-/** SHA3-512 of a key STRING — what nodus_ops_*_str do (nodus_ops.c:69-71). */
-void nc_key_str(const char *s, nodus_key_t *out);
-/** SHA3-512 of raw key BYTES — what nodus_ops_put/get do (nodus_ops.c:64-66).
- *  Used on the already-hashed request-inbox and ACK keys (double hash). */
-void nc_key_bytes(const uint8_t *b, size_t n, nodus_key_t *out);
+/**
+ * One signed store of `body` under the own identity at `a` (OWNED: the owner
+ * must be this identity; OPEN: its own entry). The sequence number is the
+ * greater of ctx->now, `base_seq` + 1 when `base_seq` is not 0 (the sequence
+ * number of the checked record this change was made on), and the highest
+ * number this library signed for the key + 1 (ctx->seqmem). `end` is signed
+ * as given. No STALE handling: that is nc_put_blind's, or the caller's when
+ * it must apply its change to the newer version. Returns res->rc.
+ */
+int nc_put(const nc_ctx_t *ctx, const nc_addr_t *a, const uint8_t *body,
+           size_t body_len, uint64_t end, uint64_t base_seq, nc_put_t *res);
+
+/**
+ * nc_put for a body that does not depend on what the key holds (outbox,
+ * acknowledgement, salt agreement, request, group record): on STALE it reads
+ * the own record at `a` once, and when that read is FOUND it signs the same
+ * body again with `base_seq` = that record's number (the number in the STALE
+ * answer is never used) and an end no earlier than that record's. At most one
+ * retry. NOT for a body made from what the key holds (profile, contact list,
+ * group day bucket): those read again and apply their change to the newer
+ * version. Returns res->rc.
+ */
+int nc_put_blind(const nc_ctx_t *ctx, const nc_addr_t *a, const uint8_t *body,
+                 size_t body_len, uint64_t end, nc_put_t *res);
+
+/**
+ * Withdraw the own entry at an OPEN `a`: an empty body signed with the same
+ * end time as the record it withdraws (4.7, "Which version wins"), numbered
+ * above it. The record is read first, in this call. res->rc is 0 and
+ * `*nothing` is set when there was nothing to withdraw (EMPTY); an
+ * UNREADABLE read writes nothing and returns NC_ERR_UNREADABLE. Returns
+ * res->rc.
+ */
+#define NC_ERR_UNREADABLE  -4   /* the read a write is based on could not be made */
+int nc_withdraw(const nc_ctx_t *ctx, const nc_addr_t *a, bool *nothing,
+                nc_put_t *res);
 
 /** 128 lowercase hex -> nodus_key_t. 0 / -1. */
 int nc_fp_parse(const char *hex, nodus_key_t *out);
@@ -330,31 +442,17 @@ typedef struct {
 /* ── R1: profile (Anchor record "<fp>:profile") ────────────────────── */
 
 /**
- * Read and verify a profile (own AND peer): R0 as a GET_ALL filtered to
- * owner = fp (nc_read_one with expect_owner = fp, i.e. the paged
- * nc_read_all with owners = [fp]) — NOT a single GET. The node's
- * single GET returns the highest-seq row of ANY owner unless an EXCLUSIVE
- * row exists (nodus_storage.c GET_SQL :43-46), so a stranger's newer
- * PERMANENT row at "<fp>:profile" would shadow the owner's record; get-all
- * returns every owner's row (atlas-dec-f6c5aca3: multi-writer locations are
- * read with get-all).
- *   >= 1 verified row of the owner, and no item that was undecodable /
- *     failed its signature / was signed for another key -> the owner's row
- *     chosen as the node's single GET orders (EXCLUSIVE first, then highest
- *     seq; tie: lowest value_id) -> the record checks below -> FOUND;
- *   an owner row plus an undecodable / bad-signature / wrong-key item ->
- *     UNREADABLE with that why (such an item cannot come from honest
- *     storage, its owner cannot be attributed, and it may be the owner's
- *     newest row — an older base would roll the version back);
- *   only rows of other owners -> UNREADABLE(WRONG_OWNER), as R0 maps a
- *     value of another writer (design rev 5 §1.4 R0);
- *   no item at all -> EMPTY; error -> UNREADABLE.
- * raw->foreign = verified rows of other owners, on every outcome.
- * Record checks (keyserver_lookup.c:95-150): dna_identity_from_json,
- * ML-DSA-87 signature over dna_identity_to_json_unsigned, and
- * SHA3-512(dilithium_pubkey) == fp. A value that passes R0 but fails a
- * record check is UNREADABLE(BAD_RECORD). On FOUND *identity_out is the
- * decoded record (dna_identity_free), and `peer_out` (nullable) is filled.
+ * Read and verify a profile (own AND peer): one dget of the OWNED record
+ * (nc_addr_profile) — the key is bound to the owner, so no other writer's
+ * record can answer for it (4.7). The body then passes the record checks
+ * (keyserver_lookup.c:95-150): dna_identity_from_json, ML-DSA-87 signature
+ * over dna_identity_to_json_unsigned, and SHA3-512(dilithium_pubkey) == fp.
+ * A record that passes R0 but fails a record check is UNREADABLE(BAD_RECORD).
+ * For the OWN profile (fp == ctx->keys->fp) a record whose sequence number is
+ * below ctx->profile_floor is UNREADABLE(STALE_COPY): not shown, not a base
+ * (4.10, item 2). On FOUND *identity_out is the decoded record
+ * (dna_identity_free), `peer_out` (nullable) is filled, and raw->value
+ * carries the record's sequence number and end time.
  */
 void nc_profile_read(const nc_ctx_t *ctx, const char *fp, nc_read_t *raw,
                      dna_unified_identity_t **identity_out,
@@ -372,37 +470,27 @@ int nc_profile_check(const char *fp, const uint8_t *data, size_t len,
                      dna_unified_identity_t **identity_out,
                      nc_peer_t *peer_out);
 
-/**
- * The app's registered-name check (dht_keyserver_reverse_lookup,
- * messenger/dht/keyserver/keyserver_lookup.c:186-283), owner-filtered:
- * `name` (the profile's registered_name) is VERIFIED only when the
- * "<name>:lookup" record written BY `fp` itself — or, if the name has upper
- * case, the "<lowercased name>:lookup" record (keyserver_names.c:121-126
- * writes that form; keyserver_publish.c:65 the name as given) — holds `fp`
- * in its first 128 bytes. Names the app's validator refuses
- * (dht_keyserver_is_valid_registered_name, keyserver_lookup.c:161-182) are
- * never verified. Design §1.9 G9: only a verified name is shown as a name.
- * Returns 1 verified, 0 not verified, -1 could not read (show the ID).
- */
-int nc_name_verify(const nc_ctx_t *ctx, const char *fp, const char *name);
-
 typedef enum {
-    NC_PROFILE_PUBLISHED = 0,  /* PUT accepted                                */
+    NC_PROFILE_PUBLISHED = 0,  /* STORED: at least one node holds it           */
     NC_PROFILE_WAIT      = 1,  /* read EMPTY for a restored identity, or
-                                * UNREADABLE: nothing written, retry later    */
-    NC_PROFILE_TAKEN     = 2,  /* NODUS_ERR_KEY_OWNED: the key is owned by
-                                * someone else; terminal, never retried      */
-    NC_PROFILE_FAILED    = 3,  /* the PUT itself failed (node error, timeout)
-                                * — the next attempt re-reads first          */
-    NC_PROFILE_BAD_PATCH = 4   /* the edit was refused before any I/O         */
+                                * UNREADABLE, or the remembered end is "no
+                                * end" and this call has no name: nothing
+                                * written, retry later                         */
+    NC_PROFILE_FAILED    = 2,  /* the store itself did not end STORED (NOT
+                                * STORED, REFUSED, STALE twice, no answer):
+                                * res->put says which — the next attempt
+                                * re-reads first                               */
+    NC_PROFILE_BAD_PATCH = 3   /* the edit was refused before any I/O         */
 } nc_profile_status_t;
 
 typedef struct {
     nc_profile_status_t status;
     nc_read_t           read;         /* the read that decided (value freed) */
-    int                 put_rc;       /* the PUT's return code, if any       */
+    nc_put_t            put;          /* the store, if one was made          */
     bool                created;      /* first publish (Q1 path)             */
     uint32_t            version;      /* record version written              */
+    uint64_t            read_seq;     /* sequence number of the record read
+                                       * (FOUND), else 0                     */
 } nc_profile_result_t;
 
 /**
@@ -416,13 +504,15 @@ typedef struct {
  * update wipes alvin, messenger/BUGS.md:36 — not carried).
  *   FOUND -> copy, apply patch, attach own mlkem_pubkey (outside the signed
  *            part, keyserver_profiles.c:121-124), timestamp, version++, sign
- *            dna_identity_to_json_unsigned, PUT dna_identity_to_json
- *            EXCLUSIVE, ttl 0, value_id = nodus_identity_value_id
- *            (operator decision 2026-09-30 "bu şekilde yapalım").
+ *            dna_identity_to_json_unsigned, store the JSON as the body of the
+ *            OWNED record: end = "no end" with ctx->named, else 30 days minus
+ *            1 hour (NC_LIFE_LIMIT_SEC); sequence number = the greater of the
+ *            clock and the read record's number + 1.
+ *   STALE -> the whole flow once more: read again, check, apply the change
+ *            to that version, sign above it (4.10, PROPOSAL).
  *   EMPTY and ctx->fresh -> the first-time record of keyserver_profiles.c
  *            :43-75 without a name, then as above (created = true).
  *   EMPTY and !fresh, or UNREADABLE -> NC_PROFILE_WAIT, nothing written.
- *   PUT -> NODUS_ERR_KEY_OWNED -> NC_PROFILE_TAKEN.
  */
 int nc_profile_publish(const nc_ctx_t *ctx, const char *patch_json,
                        nc_profile_result_t *res);
@@ -445,24 +535,33 @@ int nc_request_build(const nc_keys_t *keys, const char *recipient_fp,
                      const char *message, const uint8_t *salt, uint64_t now,
                      uint8_t **out, size_t *out_len);
 
-/** Build + PUT to SHA3-512(SHA3-512("<recipient>:requests")), EPHEMERAL,
- *  ttl 604800, value_id = dht_fingerprint_to_value_id(own fp)
- *  (dht_contact_request.c:203-218; nodus_ops_put double hash). */
+/* The return of every write below (request, accept, cancel, outbox,
+ * acknowledgement, salt, group): NC_OK when the store ended STORED (for a
+ * withdrawal also when there was nothing to withdraw); NC_ERR_NOT_STORED when
+ * the node answered but not STORED (NOT STORED, REFUSED, STALE after its one
+ * retry); else the client's return (a node error code, NODUS_ERR_TIMEOUT, -1
+ * nothing sent) or NC_ERR_*. `put` (nullable) always says what happened. */
+#define NC_ERR_NOT_STORED  -5
+
+/** Build + store into the OPEN request box of `recipient_fp` (plan 7.3): the
+ *  entry ends 7 days from now, as today. */
 int nc_request_send(const nc_ctx_t *ctx, const char *recipient_fp,
-                    const char *message, const uint8_t *salt);
+                    const char *message, const uint8_t *salt, nc_put_t *put);
 
 /** ACCEPT (design §6.4 F3): the reciprocal request the frozen app sends on
  *  approve — message NC_CONTACT_ACCEPTED_MSG, the requester's salt echoed
  *  (NULL when the request carried none -> v1), dna_engine_contacts.c
  *  :690-751. */
 int nc_request_accept(const nc_ctx_t *ctx, const char *requester_fp,
-                      const uint8_t *salt_or_null);
+                      const uint8_t *salt_or_null, nc_put_t *put);
 
-/** CANCEL own request in `recipient_fp`'s inbox: 1 byte {0}, ttl 1,
- *  EPHEMERAL, same key and value_id (dht_cancel_contact_request,
- *  dht_contact_request.c:354-393; the app calls it after an auto-approve,
- *  dna_engine_contacts.c:580). */
-int nc_request_cancel(const nc_ctx_t *ctx, const char *recipient_fp);
+/** WITHDRAW the own request in `recipient_fp`'s box: an empty body with the
+ *  same end time as the entry it withdraws (plan 4.7); the entry is read
+ *  first. Nothing there (EMPTY) is success; an unreadable box writes nothing
+ *  (NC_ERR_UNREADABLE). The app calls it after an auto-approve
+ *  (dna_engine_contacts.c:580). */
+int nc_request_cancel(const nc_ctx_t *ctx, const char *recipient_fp,
+                      nc_put_t *put);
 
 typedef struct {
     char     sender_fp[NC_FP_HEX_LEN + 1];
@@ -481,22 +580,26 @@ typedef struct {
 } nc_request_t;
 
 typedef struct {
-    nc_read_all_t  read;         /* values freed; counters kept             */
+    nc_open_t      read;         /* how the paged read of the box ended      */
     nc_request_t  *items;
     size_t         count;
     size_t         bad_request;  /* dropped: codec decode / verify / expiry,
-                                  * or the DHT owner is not the sender      */
-    size_t         cancelled;    /* 1-byte cancel markers skipped           */
+                                  * or the writer of the entry is not the
+                                  * sender named in it                       */
+    size_t         cancelled;    /* withdrawn entries (empty body) skipped   */
 } nc_requests_t;
 
 void nc_requests_clear(nc_requests_t *r);
-/** get_all of the own inbox; PARTIAL by nature (F5). */
+/** The own request box read to its end (9.3a: paged from the cursor until
+ *  "more" is false). A read that was cut short is UNREADABLE (never "no
+ *  requests"); `items` then holds the requests of the pages that were read:
+ *  each passed its checks, there may be more. */
 int  nc_requests_fetch(const nc_ctx_t *ctx, nc_requests_t *out);
 
 /* ── R3: per-contact salt agreement (read, reconcile, gated publish) ── */
 
 typedef struct {
-    nc_read_all_t read;          /* counters; values freed                  */
+    nc_read_t     read;          /* the outcome of both parties' entries     */
     bool          found;         /* >= 1 authenticated, decryptable salt    */
     uint8_t       salt[NC_SALT_LEN];
     size_t        authenticated; /* packets whose signature verified AND whose
@@ -532,12 +635,15 @@ nc_salt_pkt_t nc_salt_packet_check(const nc_keys_t *keys, const nc_peer_t *peer,
                                    uint8_t salt_out[NC_SALT_LEN]);
 
 /**
- * get_all on SHA3-512(salt_agreement_make_key(me, peer)) (string hashed —
- * nodus_ops_get_all_str), DHT signature + owner in {me, peer}, then per
- * value nc_salt_packet_check and the native choice (dht_salt_agreement.c
- * salt_agreement_fetch_internal :217-349): at most 16 salts, identical salts
- * collapse, else the lowest SHA3-512 wins.
- * `found` false is NOT "no agreement exists" (F5) — no publish follows.
+ * The OPEN key of the pair (nc_addr_salt), read for the two parties' entries
+ * only — "only this writer" for me and for the peer, in one dget frame (the
+ * present filter that keeps only the two parties' entries stays, plan
+ * Errata 7.3) — then per entry nc_salt_packet_check and the native choice
+ * (dht_salt_agreement.c salt_agreement_fetch_internal :217-349): identical
+ * salts collapse, else the lowest SHA3-512 wins. read.outcome: UNREADABLE
+ * when either read could not be made; EMPTY when both said "nothing"; FOUND
+ * otherwise. `found` false is NOT "no agreement exists" (F5) — no publish
+ * follows.
  */
 int nc_salt_read(const nc_ctx_t *ctx, const nc_peer_t *peer,
                  nc_salt_read_t *out);
@@ -577,15 +683,15 @@ typedef enum {
     NC_SALT_SYNC_WAIT             = 2, /* UNREADABLE; FOUND without a usable
                                         * salt; or EMPTY for a restored
                                         * identity (Q1): nothing written      */
-    NC_SALT_SYNC_FAILED           = 3  /* the PUT failed (put_rc)            */
+    NC_SALT_SYNC_FAILED           = 3  /* the store did not end STORED (put)  */
 } nc_salt_sync_status_t;
 
 typedef struct {
     nc_salt_sync_status_t status;
-    nc_salt_read_t        read;        /* the read that decided (values freed) */
+    nc_salt_read_t        read;        /* the read that decided               */
     nc_salt_choice_t      choice;      /* NONE when status is WAIT            */
     uint8_t               chosen[NC_SALT_LEN]; /* the salt to keep locally    */
-    int                   put_rc;
+    nc_put_t              put;         /* the store, if one was made          */
 } nc_salt_sync_t;
 
 void nc_salt_sync_clear(nc_salt_sync_t *s);
@@ -597,9 +703,8 @@ void nc_salt_sync_clear(nc_salt_sync_t *s);
  *   publish wanted with a DHT salt (mismatch)          -> publish the winner;
  *   publish wanted, EMPTY (local only): ctx->fresh     -> publish local,
  *                                       restored       -> WAIT (Q1).
- * Publish = nc_salt_build + PUT EPHEMERAL, SALT_AGREEMENT_TTL, value_id =
- * nodus_identity_value_id (salt_agreement_publish_internal ->
- * nodus_ops_put_str, key string hashed once). `local_or_null` all-zero
+ * Publish = nc_salt_build + one store of the own OPEN entry (nc_put_blind),
+ * ending 30 days minus 1 hour from now (L9). `local_or_null` all-zero
  * counts as unset (salt_agreement_verify). The caller stores `chosen`
  * unless the status is WAIT. Read + write in one call (design §6.4 F4).
  */
@@ -621,18 +726,20 @@ typedef struct {
     size_t        invalid;     /* stored entries that are not a 128-char
                                 * lowercase-hex fingerprint (not in items)  */
     uint64_t      timestamp;   /* the list's JSON timestamp                 */
+    uint64_t      seq;         /* the record's sequence number (FOUND)      */
+    uint64_t      end;         /* the record's end time (FOUND), 0 = none   */
 } nc_contactlist_t;
 
 void nc_contactlist_clear(nc_contactlist_t *l);
 
 /**
- * Read the own list: R0 on SHA3-512("<fp>:contactlist") (string hashed
- * once, nodus_ops_get_str; dht_contactlist.c make_base_key) with owner =
- * own fp, then what dht_contactlist_fetch does: dht_contactlist_blob_parse,
+ * Read the own list: one dget of the OWNED record (nc_addr_contactlist), then
+ * what dht_contactlist_fetch does: dht_contactlist_blob_parse,
  * dna_decrypt_message_raw with the own round-3 key, sender fingerprint 64
  * bytes + dna_verify_seal_authorship under the own ML-DSA key,
  * dht_contactlist_deserialize_from_json. A value that passes R0 but fails
- * any of these is UNREADABLE(BAD_RECORD).
+ * any of these is UNREADABLE(BAD_RECORD). `seq` and `end` are the record's
+ * (FOUND only).
  */
 void nc_contactlist_read(const nc_ctx_t *ctx, nc_contactlist_t *out);
 
@@ -650,13 +757,14 @@ int nc_contactlist_build(const nc_keys_t *keys, const nc_contact_t *items,
                          uint8_t **out, size_t *out_len);
 
 typedef enum {
-    NC_LIST_PUBLISHED = 0,  /* PUT accepted                                  */
+    NC_LIST_PUBLISHED = 0,  /* STORED: at least one node holds it            */
     NC_LIST_UNCHANGED = 1,  /* FOUND list already holds every entry: no PUT  */
-    NC_LIST_WAIT      = 2,  /* UNREADABLE, or EMPTY for a restored identity */
-    NC_LIST_TAKEN     = 3,  /* NODUS_ERR_KEY_OWNED: the key is owned by
-                             * someone else; terminal                       */
-    NC_LIST_FAILED    = 4,  /* the PUT failed; the next attempt re-reads     */
-    NC_LIST_REFUSED   = 5   /* bad input, or the stored list has entries this
+    NC_LIST_WAIT      = 2,  /* UNREADABLE, or EMPTY for a restored identity,
+                             * or the remembered end is "no end" and this
+                             * call has no name: nothing written            */
+    NC_LIST_FAILED    = 3,  /* the store did not end STORED (put says why);
+                             * the next attempt re-reads                     */
+    NC_LIST_REFUSED   = 4   /* bad input, or the stored list has entries this
                              * core would not carry over (invalid > 0):
                              * nothing written                              */
 } nc_list_status_t;
@@ -665,7 +773,9 @@ typedef struct {
     nc_list_status_t status;
     nc_outcome_t     read_outcome;
     nc_why_t         read_why;
-    int              put_rc;
+    nc_put_t         put;             /* the store, if one was made         */
+    uint64_t         read_seq;        /* sequence number of the list read
+                                       * (FOUND), else 0                    */
     bool             created;         /* first list (Q1 path)               */
     size_t           count_before;    /* entries in the list read           */
     size_t           count_after;     /* entries written (>= count_before)  */
@@ -684,10 +794,14 @@ typedef struct {
  *   EMPTY   -> ctx->fresh: `add` becomes the first list (created = true);
  *              restored identity: WAIT (Q1);
  *   UNREADABLE -> WAIT.
- * Nothing new -> UNCHANGED (no PUT). PUT EXCLUSIVE, ttl 0, value_id =
- * nodus_identity_value_id (dht_contactlist_publish ->
- * nodus_ops_put_str_exclusive). Every `add` fingerprint must be 128
- * lowercase hex, no duplicates within `add`; n_add >= 1.
+ * Nothing new -> UNCHANGED (no store). Otherwise the list is the UNION of
+ * the list read and `add` (plan 4.10, item 1), stored as the OWNED record
+ * (nc_addr_contactlist): end = "no end" with ctx->named, else 30 days minus 1
+ * hour; sequence number above the read record's. STALE: the flow is run once
+ * more from the read (4.10, PROPOSAL); a second read that shows no version
+ * above the refused one is not built on: FAILED. Every `add` fingerprint must
+ * be 128 lowercase hex, no duplicates within `add`; n_add >= 1, or 0 with
+ * ctx->renew_list (a device without contacts renews the list as it is).
  */
 int nc_contactlist_add(const nc_ctx_t *ctx, const nc_contact_t *add,
                        size_t n_add, nc_list_result_t *res);
@@ -716,12 +830,13 @@ int nc_outbox_build(const nc_keys_t *keys, const nc_peer_t *peer,
                     const nc_outmsg_t *msgs, size_t n,
                     uint8_t **blob, size_t *blob_len, uint8_t *alg_out);
 
-/** Build + PUT under SHA3-512(dht_dm_outbox_make_key(me, peer, day, salt))
- *  EPHEMERAL, ttl DNA_DM_OUTBOX_TTL, own value_id (messages.c:540-544).
- *  `day` = dht_dm_outbox_get_day_bucket() at the caller. */
+/** Build + store as the OWNED record nc_addr_outbox(me, peer, day, salt),
+ *  ending 7 days from now (nc_put_blind). `day` =
+ *  dht_dm_outbox_get_day_bucket() at the caller. */
 int nc_outbox_publish(const nc_ctx_t *ctx, const nc_peer_t *peer,
                       const uint8_t salt[NC_SALT_LEN], uint64_t day,
-                      const nc_outmsg_t *msgs, size_t n, uint8_t *alg_out);
+                      const nc_outmsg_t *msgs, size_t n, uint8_t *alg_out,
+                      nc_put_t *put);
 
 /* The kinds of an authentic 1:1 plaintext the page handles
  * (nc_plaintext_kind). Web 0.1.89 returns reactions and delete notices
@@ -790,7 +905,7 @@ int nc_plaintext_kind(const uint8_t *pt, size_t len);
 
 /**
  * ONE day bucket of `peer`'s outbox to this identity (dht_dm_outbox_sync_day
- * :414-474): strict GET, owner = peer. On FOUND out->blob is SHA3-256 of
+ * :414-474): one dget of the peer's OWNED record. On FOUND out->blob is SHA3-256 of
  * the value; when `skip_blob` (nullable, 32 bytes) equals it the bucket is
  * the one the caller already processed and stored, so it is NOT decoded
  * (out->unchanged, no items) — the app's blob hash cache,
@@ -817,8 +932,8 @@ typedef struct {
 /**
  * nc_outbox_fetch_day for up to NC_READ_MANY_MAX days of ONE peer's outbox
  * (same peer, same salt). The bucket reads go through nc_read_owner_many
- * (first pages pipelined, NC_READ_PIPELINE at once; each key read exactly
- * as nc_read_one reads it); every day's answer is then processed by the
+ * (one dget frame; each key read exactly as nc_read_one reads it); every
+ * day's answer is then processed by the
  * SAME code as nc_outbox_fetch_day's (blob hash, skip_blob, codec,
  * decrypt, authorship gate, chat / other / dropped). outs[i] / rcs[i] are
  * what nc_outbox_fetch_day(ctx, peer, salt, days[i].day,
@@ -835,19 +950,20 @@ int nc_outbox_fetch_days(const nc_ctx_t *ctx, const nc_peer_t *peer,
                          nc_inbox_t *outs, int *rcs);
 
 /** ACK that this identity has STORED `peer`'s messages (G11: the caller
- *  calls this only after its store transaction completed). Key =
- *  SHA3-512(dht_generate_ack_key(me, peer, salt)), value =
- *  dht_ack_value_encode(ack_ts) (8 bytes BE unix seconds — the app's wire
- *  value, dht_offline_queue.c dht_publish_ack), EPHEMERAL, ttl DHT_ACK_TTL,
- *  value_id 1. `ack_ts` is NOT this device's clock (the app's :148): it is
- *  the newest SENDER timestamp this identity has durably stored from
- *  `peer`, so the ACK never covers a message that was not received. 0 is
- *  refused (nothing stored, nothing to acknowledge). */
+ *  calls this only after its store transaction completed). The OWNED record
+ *  nc_addr_ack(me, peer, salt), value = dht_ack_value_encode(ack_ts) (8 bytes
+ *  BE unix seconds — the app's wire value, dht_offline_queue.c
+ *  dht_publish_ack), ending 30 days minus 1 hour from now. `ack_ts` is NOT
+ *  this device's clock (the app's :148): it is the newest SENDER timestamp
+ *  this identity has durably stored from `peer`, so the ACK never covers a
+ *  message that was not received. 0 is refused (nothing stored, nothing to
+ *  acknowledge). */
 int nc_ack_publish(const nc_ctx_t *ctx, const char *peer_fp,
-                   const uint8_t salt[NC_SALT_LEN], uint64_t ack_ts);
+                   const uint8_t salt[NC_SALT_LEN], uint64_t ack_ts,
+                   nc_put_t *put);
 
-/** Read `peer`'s ACK for messages this identity sent (owner = peer, value
- *  exactly 8 bytes, dht_ack_value_decode — dht_offline_queue.c
+/** Read `peer`'s ACK for messages this identity sent (the peer's OWNED
+ *  record, value exactly 8 bytes, dht_ack_value_decode — dht_offline_queue.c
  *  ack_listen_callback). On FOUND *ack_ts is the ACK value: the app writes
  *  its own clock there, the web the newest of OUR timestamps it stored. It
  *  is a watermark, not a list: the caller treats a message as delivered
@@ -886,15 +1002,13 @@ typedef struct {
  *   nc_ack_read(ctx, c[i].peer->fp, c[i].salt, &c[i].ack, &c[i].ack_ts) and
  *   nc_outbox_fetch_days(ctx, c[i].peer, c[i].salt, c[i].days, c[i].n_days,
  *                        c[i].outs, c[i].rcs)
- * would answer — the same keys, owners (the peer) and per-key read
- * (nc_read_one with an owner: the owner-filtered paged read, every rule of
- * nc_read_one, fail closed), and after it the same code (the ACK's 8-byte
- * value; a day's blob hash, skip_blob, codec, decrypt, authorship gate).
- * Only the scheduling differs: the keys of ALL the contacts go through
- * nc_read_owner_many, NC_READ_MANY_MAX keys per call (first pages
- * pipelined, NC_READ_PIPELINE in flight at once — never more), each call's
- * answers finished before the next call. At most NC_CONTACT_READS_KEYS keys:
- * NC_CONTACT_READS_KEYS / NC_READ_PIPELINE waves. No write.
+ * would answer — the same addresses and per-key read (nc_read_one on the
+ * peer's OWNED record), and after it the same code (the ACK's 8-byte value;
+ * a day's blob hash, skip_blob, codec, decrypt, authorship gate). Only the
+ * scheduling differs: the addresses of ALL the contacts go through
+ * nc_read_owner_many, NC_READ_MANY_MAX (the 8 gets of one frame) per call,
+ * each call's answers finished before the next call. At most
+ * NC_CONTACT_READS_KEYS keys. No write.
  * Free every c[i].outs[d] with nc_inbox_clear (on every return) and
  * c[i].ack with nc_read_clear.
  * @return NC_OK; NC_ERR_ARG (c NULL, n == 0, n > NC_CONTACT_READS_MAX, a

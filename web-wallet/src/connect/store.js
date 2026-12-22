@@ -272,10 +272,22 @@ export async function deleteVaultHistory(vaultId, storage, counterStorage) {
 // the network ('profile', 'list') — the device memory of ui/text.js
 // firstRecordAllowed: once seen, an EMPTY answer never creates that record
 // again from this device. An older version ignores the key.
+//
+// `own` (new DHT, plan 7.3 / 9.3 / 4.10): the own records on the network —
+// { gen, profileSeq, profileEnd, listEnd }, decimal strings. `gen`: the
+// network generation (a constant of this build, ui/text.js NETWORK_GENERATION)
+// this state last ran against; a different one resets, once, the memory the
+// plan names (seenOwn, each contact's `listed`, profileCache) and keeps
+// contacts, history and keys. `profileSeq`: the highest sequence number of the
+// own profile seen or signed (an older fetched copy is not used). `profileEnd`
+// / `listEnd`: the end time of the own profile / list as last read or signed
+// ('0' = no end), for renewal and for the EMPTY expected after it. An older
+// version ignores the key.
 export function emptyState() {
-  return { version: 1, nextSeq: '1', contacts: [], outgoing: [], declined: [], removed: [], acks: {}, ackSent: {}, profileCache: {}, dmSync: {}, chainNames: {}, chainNoName: {}, vaults: {}, groups: {}, seenOwn: {} };
+  return { version: 1, nextSeq: '1', contacts: [], outgoing: [], declined: [], removed: [], acks: {}, ackSent: {}, profileCache: {}, dmSync: {}, chainNames: {}, chainNoName: {}, vaults: {}, groups: {}, seenOwn: {}, own: {} };
 }
 export const SEEN_OWN_KINDS = Object.freeze(['profile', 'list']);
+export const OWN_KEYS = Object.freeze(['gen', 'profileSeq', 'profileEnd', 'listEnd']);
 const isMap = value => value && typeof value === 'object' && !Array.isArray(value);
 const HEX128_KEY = /^[0-9a-f]{128}$/;
 // Optional browser-owned metadata, outside the C-projected contact state.
@@ -307,7 +319,7 @@ export function checkState(value) {
   // A state saved before `ackSent`, `profileCache`, `dmSync`, `chainNames`,
   // `chainNoName`, `vaults` or `groups` existed gets the default (same
   // version).
-  if (value && value.version === 1) for (const key of ['ackSent', 'profileCache', 'dmSync', 'chainNames', 'chainNoName', 'vaults', 'groups', 'seenOwn']) if (value[key] === undefined) value[key] = {};
+  if (value && value.version === 1) for (const key of ['ackSent', 'profileCache', 'dmSync', 'chainNames', 'chainNoName', 'vaults', 'groups', 'seenOwn', 'own']) if (value[key] === undefined) value[key] = {};
   // … and before `removed` existed, likewise (an empty list).
   if (value && value.version === 1 && value.removed === undefined) value.removed = [];
   if (!value || value.version !== 1 || !U64.test(String(value.nextSeq)) || !Array.isArray(value.contacts) ||
@@ -318,6 +330,7 @@ export function checkState(value) {
       !value.acks || typeof value.acks !== 'object' ||
       !isMap(value.ackSent) || !isMap(value.profileCache) || !isMap(value.dmSync) || !isMap(value.chainNames) || !isMap(value.chainNoName) || !isMap(value.vaults) || !isMap(value.groups) ||
       !isMap(value.seenOwn) || Object.entries(value.seenOwn).some(([kind, at]) => !SEEN_OWN_KINDS.includes(kind) || !U64.test(String(at))) ||
+      !isMap(value.own) || Object.entries(value.own).some(([key, n]) => !OWN_KEYS.includes(key) || !U64.test(String(n))) ||
       Object.entries(value.groups).some(([gid, e]) => !HEX64_KEY.test(gid) || !isMap(e) || typeof e.id !== 'string' || !/^g\d{20}$/.test(e.id) || !U64.test(String(e.at))) ||
       Object.values(value.profileCache).some(e => !isMap(e) || typeof e.id !== 'string' || !PROFILE_RECORD_ID.test(e.id) ||
         !U64.test(String(e.at)) || typeof e.name !== 'string') ||

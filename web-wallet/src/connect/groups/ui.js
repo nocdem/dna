@@ -167,7 +167,7 @@ export function createGroupsView(h) {
 
   function bannerText(g) {
     if (g.status === 'removed') return 'You are no longer in this group. Earlier messages stay on this device.';
-    if (g.problem === 'taken') return 'This group\'s address on the network is held by someone else. The group cannot be changed.';
+    if (g.problem === 'no_name') return 'A group needs a name registered for your ID. Until you have one, changes to this group wait; messages still work.';
     if (g.problem === 'damaged') return 'This group could not be read from this device\'s storage. It cannot be changed here.';
     if (g.problem === 'member_key') return `${g.problemFp ? h.displayName(g.problemFp) : 'A member'} cannot receive the group's protection with their current app. Remove them to change the group.`;
     if (g.problem === 'conflict' || g.problem === 'stale') return 'This group was changed from another device. Changes made here wait; messages still work.';

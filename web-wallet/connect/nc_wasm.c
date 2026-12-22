@@ -42,9 +42,9 @@
  *     queue can put a wallet operation between two sync steps (design §6.4
  *     F7). The exceptions are the gated writes — nc_profile_update,
  *     nc_salt_reconcile, nc_contacts_add, nc_group_put,
- *     nc_group_bucket_send: a read then at most one write (at most two
- *     request timeouts) — the PUT must not be split from the read it is
- *     based on (§6.4 F4). No export loops over groups; two loop over keys:
+ *     nc_group_bucket_send: a read then at most one write, and both once
+ *     more when the store is answered STALE (at most four request timeouts)
+ *     — the store must not be split from the read it is based on (§6.4 F4). No export loops over groups; two loop over keys:
  *     - nc_outbox_get_days (web 0.1.73) over days: up to NC_READ_MANY_MAX
  *       (8) day buckets of ONE contact, read with the same strict request
  *       per day, first pages pipelined NC_READ_PIPELINE (4) at a time —
@@ -86,6 +86,7 @@
 
 #include "nc_core.h"
 #include "nc_group.h"
+#include "nc_group_net.h"
 #include "nc_history.h"
 
 #include "dht/shared/dht_dm_outbox.h"
@@ -166,7 +167,7 @@ static int fail(const char *fmt, ...) {
 }
 
 /* A send whose library rc may be a node's answer code (nc_put returns
- * nodus_client_put_ex's rc unchanged, nc_read.c nc_put; the NC_ERR_* codes
+ * nodus_client_dput's rc unchanged, nc_read.c nc_put; the NC_ERR_* codes
  * are negative). NODUS_ERR_RATE_LIMITED -> the wallet's busy text (the same
  * words as nodus-send-wasm.c NSW_BUSY_TEXT) and the busy mark; any other rc
  * -> `fmt` exactly as fail() would. @return -1. */
@@ -186,6 +187,23 @@ static int fail_rc(int rc, const char *fmt, ...) {
     g_error_busy = 0;
     QGP_LOG_WARN(LOG_TAG, "%s", g_error);
     return -1;
+}
+
+/* A write that did not end STORED, in plain words (plan 7.5, item 8): this
+ * node refused the record as too long-lived, or the nodes asked did ("not
+ * stored"), for a record this module signed at the limit: the clock of this
+ * device is ahead; any other failure
+ * is "could not store" with nothing lost (the text stays on the device and
+ * is tried again by the caller, as before). No codes, no counts. */
+static int fail_put(int rc, const nc_put_t *p) {
+    if (rc == NODUS_ERR_RATE_LIMITED)
+        return fail_rc(rc, "unused");
+    if (p && (p->outcome == NODUS_DPUT_REFUSED || p->outcome == NODUS_DPUT_NOT_STORED) &&
+        p->reason == KAD_REASON_LIFE_TOO_LONG && p->end != 0)
+        return fail("Check the clock of this device. It is set too far ahead, "
+                    "so the network refused this. Nothing was lost.");
+    return fail("Could not store this on the network right now. Nothing was "
+                "lost; it stays on this device and will be tried again.");
 }
 
 /* The host's reason (nc_host_error) as this export's, with its busy mark. */
@@ -229,6 +247,51 @@ static void add_read(json_object *o, nc_outcome_t outcome, nc_why_t why) {
     json_object_object_add(o, "outcome",
                            json_object_new_string(nc_outcome_str(outcome)));
     json_object_object_add(o, "why", json_object_new_string(nc_why_str(why)));
+}
+
+/* The reason a node gave for a refusal or a store that no node took, in
+ * words of the page's own (the screen text is the page's, plan 7.5). */
+static const char *reason_str(uint8_t r) {
+    switch (r) {
+    case KAD_REASON_NONE:             return "none";
+    case KAD_REASON_INVALID:          return "invalid";
+    case KAD_REASON_KEY_MISMATCH:     return "key_mismatch";
+    case KAD_REASON_EXPIRED:          return "expired";
+    case KAD_REASON_LIFE_TOO_LONG:    return "life_too_long";
+    case KAD_REASON_BODY_TOO_LARGE:   return "body_too_large";
+    case KAD_REASON_OWNER_FULL:       return "owner_full";
+    case KAD_REASON_NODE_FULL:        return "node_full";
+    case KAD_REASON_CHAIN_UNREADABLE: return "chain_unreadable";
+    case KAD_REASON_BUSY:             return "busy";
+    case KAD_REASON_LOOKUP_CUT:       return "lookup_cut";
+    }
+    return "unknown";
+}
+
+static const char *dput_str(nodus_dput_outcome_t o) {
+    switch (o) {
+    case NODUS_DPUT_STORED:     return "stored";
+    case NODUS_DPUT_STALE:      return "stale";
+    case NODUS_DPUT_NOT_STORED: return "not_stored";
+    case NODUS_DPUT_REFUSED:    return "refused";
+    default:                    return "could_not";
+    }
+}
+
+/* What a store ended as (plan 4.7: stored / stale / not stored / refused,
+ * with the counts and the reason), as the "put" member of a result. `rc` is
+ * the library's return, kept as "put_rc" for the page. */
+static void add_put(json_object *o, const nc_put_t *p) {
+    json_object *j = json_object_new_object();
+    json_object_object_add(j, "outcome", json_object_new_string(dput_str(p->outcome)));
+    json_object_object_add(j, "stored_by", json_object_new_int(p->stored_by));
+    json_object_object_add(j, "asked", json_object_new_int(p->asked));
+    json_object_object_add(j, "reason", json_object_new_string(reason_str(p->reason)));
+    json_object_object_add(j, "seq", jstr_u64(p->seq));
+    json_object_object_add(j, "end", jstr_u64(p->end));
+    json_object_object_add(j, "retried", json_object_new_boolean(p->retried));
+    json_object_object_add(o, "put", j);
+    json_object_object_add(o, "put_rc", json_object_new_int(p->rc));
 }
 
 static int parse_salt(const char *hex, uint8_t out[NC_SALT_LEN]) {
@@ -301,6 +364,10 @@ static int parse_hex_fixed(const char *hex, uint8_t *out, size_t n) {
 
 static nc_keys_t      g_keys;
 static nc_ctx_t       g_ctx;
+/* The highest sequence number this module signed per key, kept for the
+ * session (nc_seqmem_t): two writes of one key in one second get different
+ * numbers (plan 4.10). */
+static nc_seqmem_t    g_seqmem;
 static char          *g_words;          /* the caller's words, until unlock */
 static size_t         g_words_len;
 static uint8_t        g_hist_key[NC_HISTORY_KEY_LEN];
@@ -420,6 +487,8 @@ int nc_unlock(int fresh) {
     g_ctx.client = NULL;                    /* bound by session_ok          */
     g_ctx.keys = &g_keys;
     g_ctx.fresh = fresh ? true : false;
+    memset(&g_seqmem, 0, sizeof(g_seqmem));
+    g_ctx.seqmem = &g_seqmem;
     g_ctx.cancel = nc_host_cancel();
     g_unlocked = 1;
 
@@ -444,6 +513,29 @@ static bool first_begin(int first_ok) {
     bool was = g_ctx.fresh;
     if (first_ok) g_ctx.fresh = true;
     return was;
+}
+
+/* What the page knows about the own account, given before the writes of the
+ * own profile and contact list (synchronous, no network, outside the op
+ * bracket like nc_salt_pick):
+ *   named      1 only when the page READ this identity's chain name and it is
+ *              not empty (R11, src/connect/ui/messages.js chainNameOf); 0 for
+ *              no name and for a name that could not be read. Only 1 lets a
+ *              record be signed with "no end" (plan 7.3, L8).
+ *   floor_dec  the highest sequence number of the own profile this device has
+ *              seen or signed, decimal, "" or "0" = none (plan 4.10 item 2).
+ *   renew_list 1 when the own contact list read last has less than 10 days
+ *              left: the next nc_contacts_add stores the union again even
+ *              when it holds nothing new (plan 7.3, L10).
+ * @return 0, or -1 (nc_error). */
+int nc_own_set(int named, const char *floor_dec, int renew_list) {
+    uint64_t f = 0;
+    if (floor_dec && floor_dec[0] && parse_u64(floor_dec, &f) != 0)
+        return fail("Invalid sequence number.");
+    g_ctx.named = named ? true : false;
+    g_ctx.profile_floor = f;
+    g_ctx.renew_list = renew_list ? true : false;
+    return 0;
 }
 
 /* ── R1 ─────────────────────────────────────────────────────────────── */
@@ -492,17 +584,17 @@ int nc_profile_get(const char *fp) {
     nc_profile_read(&g_ctx, fp, &raw, &id, &peer);
     json_object *o = json_object_new_object();
     add_read(o, raw.outcome, raw.why);
-    /* rows of another owner at the profile key: someone is interfering */
-    json_object_object_add(o, "foreign", jstr_u64(raw.foreign));
     if (raw.outcome == NC_FOUND && id) {
         json_object *p = profile_json(id);
-        /* "name": the registered name ONLY when nc_name_verify proved it
-         * (design §1.9 G9); otherwise "" and the UI shows the ID with the
-         * claim beside it. */
-        bool verified = id->has_registered_name &&
-                        nc_name_verify(&g_ctx, fp, id->registered_name) == 1;
-        json_object_object_add(p, "name",
-                               json_object_new_string(verified ? id->registered_name : ""));
+        /* "name": the "<name>:lookup" row that proved a registered name has
+         * no label in table K2 (plan 7.3), so nothing here can prove one:
+         * "" and the UI shows the ID with the claim beside it; a chain name
+         * comes from the chain (ui/chain-names.js). */
+        json_object_object_add(p, "name", json_object_new_string(""));
+        json_object_object_add(p, "seq", jstr_u64(raw.value->seq));
+        /* the end time of the record read (0 = no end): what the page keeps
+         * to renew the own profile before it ends (plan 7.3, L10) */
+        json_object_object_add(p, "end", jstr_u64(raw.value->end));
         json_object_object_add(o, "profile", p);
         /* the signed row as read, for the page's profile cache
          * (nc_profile_load); it is checked again when loaded */
@@ -554,16 +646,16 @@ int nc_profile_update(const char *patch_json, int first_ok) {
     int rc = nc_profile_publish(&g_ctx, patch_json, &r);
     g_ctx.fresh = was;
     if (rc != NC_OK) return nc_end(fail("Profile update did not run (%d).", rc));
-    static const char *const ST[] = { "published", "wait", "taken", "failed", "bad_patch" };
+    static const char *const ST[] = { "published", "wait", "failed", "bad_patch" };
     json_object *o = json_object_new_object();
     json_object_object_add(o, "status", json_object_new_string(ST[r.status]));
     json_object *rd = json_object_new_object();
     add_read(rd, r.read.outcome, r.read.why);
-    json_object_object_add(rd, "foreign", jstr_u64(r.read.foreign));
     json_object_object_add(o, "read", rd);
     json_object_object_add(o, "created", json_object_new_boolean(r.created));
-    json_object_object_add(o, "put_rc", json_object_new_int(r.put_rc));
+    add_put(o, &r.put);
     json_object_object_add(o, "version", jstr_u64(r.version));
+    json_object_object_add(o, "read_seq", jstr_u64(r.read_seq));
     return nc_end(set_result(o));
 }
 
@@ -577,14 +669,14 @@ int nc_requests_get(void) {
     if (rc != NC_OK) return nc_end(fail("Contact requests could not be read (%d).", rc));
     json_object *o = json_object_new_object();
     add_read(o, r.read.outcome, r.read.why);
-    json_object_object_add(o, "partial", json_object_new_boolean(true));
-    /* The node had pages left after NC_READ_MAX_PAGES (nc_read_all). */
-    json_object_object_add(o, "truncated",
-                           json_object_new_boolean(r.read.truncated));
+    /* The box is read from the returned cursor until "more" is false (9.3a):
+     * a cut-short read is "unreadable", and "requests" then holds those of
+     * the pages that were read; the counts say how the read went. */
+    json_object_object_add(o, "partial", json_object_new_boolean(false));
+    json_object_object_add(o, "truncated", json_object_new_boolean(false));
+    json_object_object_add(o, "pages", jstr_u64(r.read.pages));
+    json_object_object_add(o, "expired", jstr_u64(r.read.expired));
     json_object *c = json_object_new_object();
-    json_object_object_add(c, "undecodable", jstr_u64(r.read.undecodable));
-    json_object_object_add(c, "bad_signature", jstr_u64(r.read.bad_sig));
-    json_object_object_add(c, "wrong_key", jstr_u64(r.read.wrong_key));
     json_object_object_add(c, "bad_request", jstr_u64(r.bad_request));
     json_object_object_add(c, "cancelled", jstr_u64(r.cancelled));
     json_object_object_add(o, "dropped", c);
@@ -614,13 +706,15 @@ int nc_request_new(const char *fp, const char *message) {
     uint8_t salt[NC_SALT_LEN];
     if (qgp_platform_random(salt, sizeof(salt)) != 0)
         return nc_end(fail("No randomness available."));
-    int rc = nc_request_send(&g_ctx, fp, message && message[0] ? message : NULL, salt);
+    nc_put_t put = { 0 };
+    int rc = nc_request_send(&g_ctx, fp, message && message[0] ? message : NULL, salt, &put);
     if (rc != 0) {
         nc_wipe(salt, sizeof(salt));
-        return nc_end(fail_rc(rc, "Contact request was not sent (%d).", rc));
+        return nc_end(fail_put(rc, &put));
     }
     json_object *o = json_object_new_object();
     json_object_object_add(o, "salt", jhex(salt, sizeof(salt)));
+    add_put(o, &put);
     nc_wipe(salt, sizeof(salt));
     return nc_end(set_result(o));
 }
@@ -634,18 +728,31 @@ int nc_request_approve(const char *fp, const char *salt_hex) {
         if (parse_salt(salt_hex, salt) != 0) return nc_end(fail("Invalid salt."));
         sp = salt;
     }
-    int rc = nc_request_accept(&g_ctx, fp, sp);
+    nc_put_t put = { 0 };
+    int rc = nc_request_accept(&g_ctx, fp, sp, &put);
     nc_wipe(salt, sizeof(salt));
-    if (rc != 0) return nc_end(fail_rc(rc, "Acceptance was not sent (%d).", rc));
-    return nc_end(set_result(json_object_new_object()));
+    if (rc != 0) return nc_end(fail_put(rc, &put));
+    json_object *o = json_object_new_object();
+    add_put(o, &put);
+    return nc_end(set_result(o));
 }
 
+/* The withdrawal is an empty body with the same end time as the entry it
+ * withdraws (plan 4.7); the entry is read first. Nothing to withdraw is a
+ * success ("nothing": true). A box that could not be read writes nothing and
+ * is reported, never taken as "no request". */
 int nc_request_withdraw(const char *fp) {
     if (nc_begin() != 0) return -1;
     if (session_ok() != 0) return nc_end(-1);
-    int rc = nc_request_cancel(&g_ctx, fp);
-    if (rc != 0) return nc_end(fail_rc(rc, "Request was not withdrawn (%d).", rc));
-    return nc_end(set_result(json_object_new_object()));
+    nc_put_t put = { 0 };
+    int rc = nc_request_cancel(&g_ctx, fp, &put);
+    if (rc == NC_ERR_UNREADABLE)
+        return nc_end(fail("Could not check the request on the network right "
+                           "now. Nothing was changed."));
+    if (rc != 0) return nc_end(fail_put(rc, &put));
+    json_object *o = json_object_new_object();
+    add_put(o, &put);
+    return nc_end(set_result(o));
 }
 
 /* ── R3 ─────────────────────────────────────────────────────────────── */
@@ -718,7 +825,7 @@ int nc_salt_reconcile(const char *fp, const char *local_hex) {
     json_object_object_add(o, "choice", json_object_new_string(CH[s.choice]));
     json_object_object_add(o, "salt", (s.status == NC_SALT_SYNC_WAIT || s.choice == NC_SALT_NONE)
                                           ? NULL : jhex(s.chosen, NC_SALT_LEN));
-    json_object_object_add(o, "put_rc", json_object_new_int(s.put_rc));
+    add_put(o, &s.put);
     nc_salt_sync_clear(&s);
     return nc_end(set_result(o));
 }
@@ -734,6 +841,10 @@ int nc_contacts_get(void) {
     add_read(o, l.read.outcome, l.read.why);
     json_object_object_add(o, "invalid", jstr_u64(l.invalid));
     json_object_object_add(o, "timestamp", jstr_u64(l.timestamp));
+    /* sequence number and end time of the record read (end 0 = no end): the
+     * page keeps the end to renew the list before it ends (plan 7.3, L10) */
+    json_object_object_add(o, "seq", jstr_u64(l.seq));
+    json_object_object_add(o, "end", jstr_u64(l.end));
     json_object *a = json_object_new_array();
     for (size_t i = 0; i < l.count; i++) {
         json_object *e = json_object_new_object();
@@ -753,11 +864,13 @@ int nc_contacts_add(const char *add_json, int first_ok) {
     if (session_ok() != 0) return nc_end(-1);
     json_object *arr = add_json ? json_tokener_parse(add_json) : NULL;
     size_t n = arr && json_object_is_type(arr, json_type_array) ? json_object_array_length(arr) : 0;
-    if (n == 0 || n > 4096) {
+    /* [] renews the list as it is (nc_own_set renew_list) */
+    if (!arr || !json_object_is_type(arr, json_type_array) ||
+        (n == 0 && !g_ctx.renew_list) || n > 4096) {
         if (arr) json_object_put(arr);
         return nc_end(fail("Invalid contact list."));
     }
-    nc_contact_t *c = calloc(n, sizeof(*c));
+    nc_contact_t *c = calloc(n ? n : 1, sizeof(*c));
     if (!c) { json_object_put(arr); return nc_end(fail("Out of memory.")); }
     for (size_t i = 0; i < n; i++) {
         json_object *e = json_object_array_get_idx(arr, i), *jf, *js;
@@ -788,7 +901,7 @@ int nc_contacts_add(const char *add_json, int first_ok) {
     nc_wipe(c, n * sizeof(*c));
     free(c);
     if (rc != NC_OK) return nc_end(fail("Contact list update did not run (%d).", rc));
-    static const char *const ST[] = { "published", "unchanged", "wait", "taken", "failed", "refused" };
+    static const char *const ST[] = { "published", "unchanged", "wait", "failed", "refused" };
     json_object *o = json_object_new_object();
     json_object_object_add(o, "status", json_object_new_string(ST[r.status]));
     add_read(o, r.read_outcome, r.read_why);
@@ -796,7 +909,8 @@ int nc_contacts_add(const char *add_json, int first_ok) {
     json_object_object_add(o, "count_before", jstr_u64(r.count_before));
     json_object_object_add(o, "count_after", jstr_u64(r.count_after));
     json_object_object_add(o, "salt_kept", jstr_u64(r.salt_kept));
-    json_object_object_add(o, "put_rc", json_object_new_int(r.put_rc));
+    json_object_object_add(o, "read_seq", jstr_u64(r.read_seq));
+    add_put(o, &r.put);
     return nc_end(set_result(o));
 }
 
@@ -846,12 +960,14 @@ int nc_outbox_send(const char *fp, const char *salt_hex, const char *msgs_json) 
     }
     uint64_t day = dht_dm_outbox_get_day_bucket();
     uint8_t alg = 0;
-    int rc = nc_outbox_publish(&g_ctx, peer, salt, day, m, n, &alg);
+    nc_put_t put = { 0 };
+    int rc = nc_outbox_publish(&g_ctx, peer, salt, day, m, n, &alg, &put);
     free(m);
     json_object_put(arr);
     nc_wipe(salt, sizeof(salt));
-    if (rc != 0) return nc_end(fail_rc(rc, "Messages were not sent (%d).", rc));
+    if (rc != 0) return nc_end(fail_put(rc, &put));
     json_object *o = json_object_new_object();
+    add_put(o, &put);
     json_object_object_add(o, "day", jstr_u64(day));
     json_object_object_add(o, "alg", json_object_new_int(alg));
     json_object_object_add(o, "count", jstr_u64(n));
@@ -1003,10 +1119,13 @@ int nc_ack_send(const char *fp, const char *salt_hex, const char *ack_ts_dec) {
     if (parse_u64(ack_ts_dec, &ack_ts) != 0 || ack_ts == 0)
         return nc_end(fail("Invalid delivery confirmation."));
     if (parse_salt(salt_hex, salt) != 0) return nc_end(fail("Invalid salt."));
-    int rc = nc_ack_publish(&g_ctx, fp, salt, ack_ts);
+    nc_put_t put = { 0 };
+    int rc = nc_ack_publish(&g_ctx, fp, salt, ack_ts, &put);
     nc_wipe(salt, sizeof(salt));
-    if (rc != 0) return nc_end(fail_rc(rc, "Delivery confirmation was not sent (%d).", rc));
-    return nc_end(set_result(json_object_new_object()));
+    if (rc != 0) return nc_end(fail_put(rc, &put));
+    json_object *o = json_object_new_object();
+    add_put(o, &put);
+    return nc_end(set_result(o));
 }
 
 int nc_ack_get(const char *fp, const char *salt_hex) {
@@ -2058,26 +2177,41 @@ int nc_group_json_read(const char *json) {
  * see such rows (they read with the owner, R2-4). Every other UNREADABLE
  * is "wait": nothing written. */
 
-#define NC_GROUP_BUCKET_TTL (7u * 24u * 3600u)   /* decision item 10: 7 days */
-
-/* The DHT key of (purpose, group_id, secret, x): SHA3-512 of the "ncg:"
- * string (nc_group_addr; the DHT layer hashes the string once more, as
- * nodus_ops_*_str do — nc_key_str). */
-static int group_dht_key(int purpose, const char *group_id_hex, const char *secret_hex,
-                         uint64_t x, uint8_t gid[NC_GROUP_ID_LEN], nodus_key_t *key) {
+/* The record address of (purpose, group_id, secret, x) on the new DHT (plan
+ * 7.3, table K2): the label is the 64 bytes nc_group_addr returns, unchanged.
+ * HEAD, key packet and record are OWNED by the group owner (`owner`, the
+ * pinned owner for a read, this identity for a write; the owner is in the
+ * key, so nobody else can hold the address); the day bucket is OPEN, one
+ * entry per writer (`owner` = NULL: the whole key). */
+static int group_addr_of(int purpose, const char *group_id_hex, const char *secret_hex,
+                         uint64_t x, uint8_t gid[NC_GROUP_ID_LEN],
+                         const nodus_key_t *owner, nc_addr_t *addr) {
     uint8_t sec[NC_GROUP_SECRET_LEN], k[NC_GROUP_DIGEST_LEN];
-    char s[NC_GROUP_ADDR_STR_LEN + 1];
     if (purpose < NC_GROUP_PURPOSE_HEAD || purpose > NC_GROUP_PURPOSE_OUTBOX ||
         parse_hex_fixed(group_id_hex, gid, NC_GROUP_ID_LEN) != 0 ||
         parse_hex_fixed(secret_hex, sec, sizeof(sec)) != 0) {
         nc_wipe(sec, sizeof(sec));
         return fail("Invalid group address input.");
     }
-    int rc = nc_group_addr((nc_group_purpose_t)purpose, gid, sec, x, k, s);
+    int rc = nc_group_addr((nc_group_purpose_t)purpose, gid, sec, x, k, NULL);
     nc_wipe(sec, sizeof(sec));
     if (rc != NC_GROUP_OK) return fail("Group address input refused (version or day out of range).");
-    nc_key_str(s, key);
-    return 0;
+    if (purpose == NC_GROUP_PURPOSE_OUTBOX)
+        rc = nc_addr_group_bucket(k, owner, addr);
+    else
+        rc = owner ? nc_addr_group_owned(k, owner, addr) : -1;
+    nc_wipe(k, sizeof(k));
+    return rc == 0 ? 0 : fail("Invalid group address input.");
+}
+
+/* The end of a group record this identity writes: "no end" only when the
+ * page named this identity's chain name (plan 7.3, K2, 7.4: "the owner has a
+ * chain name"). Without one nothing is written (the caller's "no_name"):
+ * the plan does not say what an owner without a name does, and a record
+ * that expires after 30 days would silently lose the group. */
+static bool group_end_ok(uint64_t *end) {
+    *end = 0;
+    return g_ctx.named;
 }
 
 /* Fresh group secrets from the module's one random source (nodus-send-
@@ -2111,14 +2245,13 @@ int nc_group_leave(const char *group_id_hex) {
     return set_result(o);
 }
 
-/* ONE value at a HEAD (1), KEY PACKET (2) or RECORD (3) address, read with
- * the pinned owner (R2-4: nc_read_one with expect_owner, the owner-filtered
- * paged read — a stranger's row never shadows the owner's). secret_hex:
- * addr_secret (1, 2) or salt_v (3); x_dec: 0 | v | v. owner_fp: the pinned
- * owner. One bounded network step. Result { outcome: found | empty |
- * unreadable, why, foreign (rows of other owners the node sent), data (hex,
- * found only) }. A found value over its structure's size (HEAD 4,817 B, a
- * packet of 64 members, a record of 64) is "unreadable" / "bad_record". */
+/* ONE value at a HEAD (1), KEY PACKET (2) or RECORD (3) address: the OWNED
+ * record of the pinned owner (the key is derived from the owner, so a
+ * stranger's row cannot be at it). secret_hex: addr_secret (1, 2) or salt_v
+ * (3); x_dec: 0 | v | v. owner_fp: the pinned owner. One bounded network
+ * step. Result { outcome: found | empty | unreadable, why, data (hex, found
+ * only) }. A found value over its structure's size (HEAD 4,817 B, a packet
+ * of 64 members, a record of 64) is "unreadable" / "bad_record". */
 int nc_group_get(int purpose, const char *group_id_hex, const char *secret_hex,
                  const char *x_dec, const char *owner_fp) {
     if (nc_begin() != 0) return -1;
@@ -2127,12 +2260,13 @@ int nc_group_get(int purpose, const char *group_id_hex, const char *secret_hex,
         return nc_end(fail("Day buckets are read with nc_group_bucket_fetch."));
     uint8_t gid[NC_GROUP_ID_LEN];
     uint64_t x;
-    nodus_key_t key, owner;
+    nodus_key_t owner;
+    nc_addr_t addr;
     if (parse_u64(x_dec, &x) != 0) return nc_end(fail("Invalid group address input."));
-    if (group_dht_key(purpose, group_id_hex, secret_hex, x, gid, &key) != 0) return nc_end(-1);
     if (nc_fp_parse(owner_fp, &owner) != 0) return nc_end(fail("Invalid Nodus address."));
+    if (group_addr_of(purpose, group_id_hex, secret_hex, x, gid, &owner, &addr) != 0) return nc_end(-1);
     nc_read_t raw;
-    nc_read_one(&g_ctx, &key, &owner, &raw);
+    nc_read_one(&g_ctx, &addr, &raw);
     size_t cap = purpose == NC_GROUP_PURPOSE_HEAD ? NC_GROUP_HEAD_LEN
                : purpose == NC_GROUP_PURPOSE_KEY_PACKET ? NC_GROUP_KP_MAX : NC_GROUP_REC_MAX;
     json_object *o = json_object_new_object();
@@ -2144,7 +2278,6 @@ int nc_group_get(int purpose, const char *group_id_hex, const char *secret_hex,
         if (raw.outcome == NC_FOUND && raw.value)
             json_object_object_add(o, "data", jhex(raw.value->data, raw.value->data_len));
     }
-    json_object_object_add(o, "foreign", jstr_u64(raw.foreign));
     nc_read_clear(&raw);
     return nc_end(set_result(o));
 }
@@ -2165,12 +2298,14 @@ int nc_group_get(int purpose, const char *group_id_hex, const char *secret_hex,
  *   found packet / record with other bytes                 -> conflict (a
  *     version is never replaced, design §3; R2-2: the owner republishes the
  *     exact staged bytes)
- *   empty (or only other owners' rows), or an older HEAD   -> PUT:
- *     HEAD EXCLUSIVE, packet / record PERMANENT, ttl 0, value_id =
- *     nodus_identity_value_id (decision item 10, R2-4).
- * Result { status: published | unchanged | wait | stale | conflict | taken
- * | failed, outcome, why, foreign, put_rc }. "taken" = NODUS_ERR_KEY_OWNED:
- * the EXCLUSIVE HEAD address is held by someone else — terminal. */
+ *   empty, or an older HEAD                                -> store the own
+ *     OWNED record, "no end" (decision item 10: permanent; plan 7.3).
+ * The group's own checks of the head's version and digest above are kept
+ * unchanged (plan 4.10, item 3). Result { status: published | unchanged |
+ * wait | stale | conflict | no_name | failed, outcome, why, put }. "no_name":
+ * the page did not give a chain name for this identity (nc_own_set), so
+ * nothing was written. The old "taken" does not exist: the key is the
+ * owner's own. */
 int nc_group_put(int purpose, const char *group_id_hex, const char *secret_hex,
                  const char *x_dec) {
     size_t vl;
@@ -2179,14 +2314,14 @@ int nc_group_put(int purpose, const char *group_id_hex, const char *secret_hex,
     if (session_ok() != 0) { in_free(val, vl); return nc_end(-1); }
     uint8_t gid[NC_GROUP_ID_LEN];
     uint64_t x;
-    nodus_key_t key;
+    nc_addr_t addr;
     if (!val) return nc_end(fail("Nothing to publish."));
     if (purpose == NC_GROUP_PURPOSE_OUTBOX) {
         in_free(val, vl);
         return nc_end(fail("Day buckets are sent with nc_group_bucket_send."));
     }
     if (parse_u64(x_dec, &x) != 0 ||
-        group_dht_key(purpose, group_id_hex, secret_hex, x, gid, &key) != 0) {
+        group_addr_of(purpose, group_id_hex, secret_hex, x, gid, &g_keys.id.node_id, &addr) != 0) {
         in_free(val, vl);
         return nc_end(g_error[0] ? -1 : fail("Invalid group address input."));
     }
@@ -2215,13 +2350,13 @@ int nc_group_put(int purpose, const char *group_id_hex, const char *secret_hex,
     }
 
     nc_read_t raw;
-    nc_read_one(&g_ctx, &key, &g_keys.id.node_id, &raw);
+    nc_read_one(&g_ctx, &addr, &raw);
     const char *status = NULL;
     bool put = false;
-    if (raw.outcome == NC_UNREADABLE && raw.why != NC_WHY_WRONG_OWNER) {
+    if (raw.outcome == NC_UNREADABLE) {
         status = "wait";
     } else if (raw.outcome == NC_FOUND && raw.value) {
-        const nodus_value_t *f = raw.value;
+        const nc_row_t *f = raw.value;
         if (f->data_len == vl && memcmp(f->data, val, vl) == 0) {
             status = "unchanged";
         } else if (purpose == NC_GROUP_PURPOSE_HEAD) {
@@ -2240,22 +2375,41 @@ int nc_group_put(int purpose, const char *group_id_hex, const char *secret_hex,
             status = "conflict";
         }
     } else {
-        put = true;                              /* empty, or only other owners' rows */
+        put = true;                              /* empty */
     }
-    int put_rc = 0;
+    nc_put_t pr;
+    memset(&pr, 0, sizeof(pr));
+    uint64_t end;
+    if (put && !group_end_ok(&end)) {
+        status = "no_name";
+        put = false;
+    }
     if (put) {
-        put_rc = nc_put(&g_ctx, &key, val, vl,
-                        purpose == NC_GROUP_PURPOSE_HEAD ? NODUS_VALUE_EXCLUSIVE
-                                                         : NODUS_VALUE_PERMANENT,
-                        0, nodus_identity_value_id(&g_keys.id));
-        status = put_rc == 0 ? "published" : put_rc == NODUS_ERR_KEY_OWNED ? "taken" : "failed";
+        /* base = the record read in this same call (a replaced HEAD is signed
+         * above its number); STALE reads it again once (4.10) */
+        uint64_t base = raw.outcome == NC_FOUND && raw.value ? raw.value->seq : 0;
+        int rc = nc_put(&g_ctx, &addr, val, vl, end, base, &pr);
+        if (rc == 0 && pr.outcome == NODUS_DPUT_STALE) {
+            nc_read_t again;
+            nc_read_one(&g_ctx, &addr, &again);
+            if (again.outcome == NC_FOUND && again.value) {
+                /* group code's own checks stay: a HEAD or any record that
+                 * another device of this owner wrote meanwhile is not
+                 * overwritten blindly — it is reported as stale */
+                status = purpose == NC_GROUP_PURPOSE_HEAD ? "stale" : "conflict";
+            } else {
+                status = "failed";
+            }
+            nc_read_clear(&again);
+        } else {
+            status = rc == 0 && pr.outcome == NODUS_DPUT_STORED ? "published" : "failed";
+        }
     }
     in_free(val, vl);
     json_object *o = json_object_new_object();
     json_object_object_add(o, "status", json_object_new_string(status));
     add_read(o, raw.outcome, raw.why);
-    json_object_object_add(o, "foreign", jstr_u64(raw.foreign));
-    json_object_object_add(o, "put_rc", json_object_new_int(put_rc));
+    add_put(o, &pr);
     nc_read_clear(&raw);
     return nc_end(set_result(o));
 }
@@ -2279,8 +2433,8 @@ static int u32_args(const char *v_dec, const char *day_dec, uint32_t *v, uint32_
  *     whose message_id it lacks (so a node that answered "empty" for an
  *     existing row loses nothing this device sent); nothing new ->
  *     unchanged (no PUT); over 100 items or 1 MiB -> full (nothing written);
- *   PUT EPHEMERAL, ttl 7 days, value_id = nodus_identity_value_id (one row
- *     per sender, decision item 10).
+ *   stored as the own OPEN entry of the day, 7 days (nc_group_net.h
+ *     nc_group_bucket_add, which does all of the above).
  * Result { status: published | unchanged | wait | refused | full | failed,
  * outcome, why, count, put_rc, ids: [message_id hex of the bucket on the
  * network after this call — published / unchanged only] }. */
@@ -2292,114 +2446,66 @@ int nc_group_bucket_send(const char *group_id_hex, const char *salt_hex, const c
     if (session_ok() != 0) { in_free(in, il); return nc_end(-1); }
     uint8_t gid[NC_GROUP_ID_LEN];
     uint32_t v, day;
-    nodus_key_t key;
+    nc_addr_t addr;
     if (!in) return nc_end(fail("No group message to send."));
     if (u32_args(v_dec, day_dec, &v, &day) != 0 ||
-        group_dht_key(NC_GROUP_PURPOSE_OUTBOX, group_id_hex, salt_hex, day, gid, &key) != 0) {
+        group_addr_of(NC_GROUP_PURPOSE_OUTBOX, group_id_hex, salt_hex, day, gid,
+                      &g_keys.id.node_id, &addr) != 0) {
         in_free(in, il);
         return nc_end(g_error[0] ? -1 : fail("Invalid group bucket input."));
     }
-    const uint8_t *own = g_keys.id.node_id.bytes;
-    /* the page's items */
-    const uint8_t *pi[NC_GROUP_BUCKET_ITEMS_MAX];
-    size_t pl[NC_GROUP_BUCKET_ITEMS_MAX], pn = 0;
-    uint8_t pid[NC_GROUP_BUCKET_ITEMS_MAX][NC_GROUP_MSG_ID_LEN];
-    for (size_t off = 0; off < il;) {
-        nc_group_msg_t m;
-        if (pn == NC_GROUP_BUCKET_ITEMS_MAX ||
-            nc_group_msg_parse(in + off, il - off, false, &m) != NC_GROUP_OK ||
-            memcmp(m.group_id, gid, NC_GROUP_ID_LEN) != 0 || m.v != v || m.day != day ||
-            memcmp(m.sender_fp, own, NC_GROUP_FP_LEN) != 0) {
-            in_free(in, il);
-            return nc_end(fail("A group message to send is not this bucket's: nothing was sent."));
-        }
-        pi[pn] = in + off;
-        pl[pn] = m.item_len;
-        memcpy(pid[pn], m.message_id, NC_GROUP_MSG_ID_LEN);
-        pn++;
-        off += m.item_len;
-    }
-
-    nc_read_t raw;
-    nc_read_one(&g_ctx, &key, &g_keys.id.node_id, &raw);
-    const char *status = NULL;
-    nc_group_msg_t *base = NULL;
-    size_t bn = 0;
-    if (raw.outcome == NC_UNREADABLE && raw.why != NC_WHY_WRONG_OWNER) {
-        status = "wait";
-    } else if (raw.outcome == NC_FOUND && raw.value) {
-        int rc = nc_group_bucket_decode(raw.value->data, raw.value->data_len, gid, v, day,
-                                        &base, &bn);
-        if (rc == NC_GROUP_FAULT) {
-            nc_read_clear(&raw);
-            in_free(in, il);
-            return nc_end(fail("Group bucket could not be read (fault)."));
-        }
-        if (rc != NC_GROUP_OK || (bn > 0 && memcmp(base[0].sender_fp, own, NC_GROUP_FP_LEN) != 0))
-            status = "refused";
-    }
-
-    /* union: the row's items, then the page's new ones */
-    const uint8_t *all[NC_GROUP_BUCKET_ITEMS_MAX];
-    size_t all_len[NC_GROUP_BUCKET_ITEMS_MAX], an = 0, added = 0;
-    if (!status) {
-        for (size_t i = 0; i < bn && an < NC_GROUP_BUCKET_ITEMS_MAX; i++) {
-            all[an] = base[i].h;
-            all_len[an++] = base[i].item_len;
-        }
-        for (size_t j = 0; j < pn && !status; j++) {
-            bool have = false;
-            for (size_t i = 0; i < bn && !have; i++)
-                have = memcmp(base[i].message_id, pid[j], NC_GROUP_MSG_ID_LEN) == 0;
-            for (size_t k = 0; k < j && !have; k++)   /* a repeat inside the page's set */
-                have = memcmp(pid[k], pid[j], NC_GROUP_MSG_ID_LEN) == 0;
-            if (have) continue;
-            if (an == NC_GROUP_BUCKET_ITEMS_MAX) { status = "full"; break; }
-            all[an] = pi[j];
-            all_len[an++] = pl[j];
-            added++;
-        }
-        if (!status && added == 0) status = "unchanged";
-    }
-    int put_rc = 0;
-    if (!status) {
-        uint8_t *bucket = NULL;
-        size_t bl = 0;
-        int rc = nc_group_bucket_encode(all, all_len, an, &bucket, &bl);
-        if (rc == NC_GROUP_FAULT) {
-            free(base);
-            nc_read_clear(&raw);
-            in_free(in, il);
-            return nc_end(fail("Group bucket could not be written (fault)."));
-        }
-        if (rc != NC_GROUP_OK) {
-            status = "full";                       /* over 1 MiB */
-        } else {
-            put_rc = nc_put(&g_ctx, &key, bucket, bl, NODUS_VALUE_EPHEMERAL,
-                            NC_GROUP_BUCKET_TTL, nodus_identity_value_id(&g_keys.id));
-            status = put_rc == 0 ? "published" : "failed";
-        }
-        free(bucket);                              /* ciphertexts and signatures */
-    }
-    json_object *o = json_object_new_object();
-    json_object_object_add(o, "status", json_object_new_string(status));
-    add_read(o, raw.outcome, raw.why);
-    json_object_object_add(o, "put_rc", json_object_new_int(put_rc));
-    bool listed = strcmp(status, "published") == 0 || strcmp(status, "unchanged") == 0;
-    json_object_object_add(o, "count", jstr_u64(listed ? an : 0));
-    json_object *ids = json_object_new_array();
-    if (listed) {
-        for (size_t i = 0; i < an; i++) {
-            nc_group_msg_t m;
-            if (nc_group_msg_parse(all[i], all_len[i], true, &m) == NC_GROUP_OK)
-                json_object_array_add(ids, jhex(m.message_id, NC_GROUP_MSG_ID_LEN));
-        }
-    }
-    json_object_object_add(o, "ids", ids);
-    free(base);                                    /* pointers into raw.value */
-    nc_read_clear(&raw);
+    nc_bucket_result_t *r = calloc(1, sizeof(*r));
+    if (!r) { in_free(in, il); return nc_end(fail("Out of memory.")); }
+    int rc = nc_group_bucket_add(&g_ctx, &addr, gid, v, day, in, il, r);
     in_free(in, il);
+    if (rc != NC_OK) {
+        free(r);
+        return nc_end(rc == NC_ERR_ARG
+                          ? fail("A group message to send is not this bucket's: nothing was sent.")
+                          : fail("Group bucket could not be written (fault)."));
+    }
+    static const char *const ST[] = { "published", "unchanged", "wait", "refused", "full", "failed" };
+    json_object *o = json_object_new_object();
+    json_object_object_add(o, "status", json_object_new_string(ST[r->status]));
+    add_read(o, r->outcome, r->why);
+    add_put(o, &r->put);
+    json_object_object_add(o, "count", jstr_u64(r->count));
+    json_object *ids = json_object_new_array();
+    for (size_t i = 0; i < r->count; i++)
+        json_object_array_add(ids, jhex(r->ids[i], NC_GROUP_MSG_ID_LEN));
+    json_object_object_add(o, "ids", ids);
+    free(r);
     return nc_end(set_result(o));
+}
+
+/* What nc_group_bucket_fetch keeps while the pages of the key go by. */
+typedef struct {
+    json_object   *a;                  /* the opened entries                  */
+    const uint8_t *gid;
+    uint32_t       v, day;
+    const uint8_t *gk;
+    int            fault;
+} bucket_walk_t;
+
+/* One page of the day key: each entry is opened at once (its writer is the
+ * entry's owner, plan 4.7: an OPEN entry is signed by its writer); a page
+ * is borrowed and is gone when this returns. A withdrawn (empty) entry is
+ * an entry that does not decode and shows as "bad_structure", as any bucket
+ * that is not one does. Non-zero stops the walk (a fault). */
+static int bucket_page(void *user, const nc_row_t *rows, size_t n) {
+    bucket_walk_t *w = user;
+    for (size_t i = 0; i < n; i++) {
+        json_object *e = json_object_new_object();
+        char owner[NC_FP_HEX_LEN + 1];
+        fp_hex(rows[i].owner_fp.bytes, owner);
+        json_object_object_add(e, "owner", json_object_new_string(owner));
+        if (bucket_entry(e, rows[i].data, rows[i].data_len, w->gid, w->v, w->day,
+                         w->gk, rows[i].owner_fp.bytes) != 0)
+            w->fault = 1;
+        json_object_array_add(w->a, e);
+        if (w->fault) return 1;
+    }
+    return 0;
 }
 
 /* Every sender's day bucket of (group, v, day): one owner-less paged read
@@ -2419,39 +2525,33 @@ int nc_group_bucket_fetch(const char *group_id_hex, const char *salt_hex, const 
     if (session_ok() != 0) return nc_end(-1);
     uint8_t gid[NC_GROUP_ID_LEN], gk[NC_GROUP_KEY_LEN];
     uint32_t v, day;
-    nodus_key_t key;
+    nc_addr_t addr;
     if (u32_args(v_dec, day_dec, &v, &day) != 0)
         return nc_end(fail("Invalid group bucket input."));
-    if (group_dht_key(NC_GROUP_PURPOSE_OUTBOX, group_id_hex, salt_hex, day, gid, &key) != 0)
+    if (group_addr_of(NC_GROUP_PURPOSE_OUTBOX, group_id_hex, salt_hex, day, gid,
+                      NULL, &addr) != 0)
         return nc_end(-1);
     if (parse_hex_fixed(group_key_hex, gk, sizeof(gk)) != 0)
         return nc_end(fail("Invalid group key."));
-    nc_read_all_t all;
-    nc_read_all(&g_ctx, &key, NULL, 0, &all);
+    /* The whole OPEN key, from the returned cursor until "more" is false
+     * (plan 9.3a): each page's entries are opened as they arrive and only
+     * the opened result is kept, so the memory held is the result and one
+     * page, never every page. A read cut short is "unreadable", never "no
+     * more messages". */
+    bucket_walk_t w;
+    memset(&w, 0, sizeof(w));
+    w.a = json_object_new_array();
+    w.gid = gid; w.v = v; w.day = day; w.gk = gk;
+    nc_open_t open;
+    nc_read_open(&g_ctx, &addr, bucket_page, &w, &open);
     json_object *o = json_object_new_object();
-    add_read(o, all.outcome, all.why);
-    json_object_object_add(o, "truncated", json_object_new_boolean(all.truncated));
-    json_object *c = json_object_new_object();
-    json_object_object_add(c, "undecodable", jstr_u64(all.undecodable));
-    json_object_object_add(c, "bad_signature", jstr_u64(all.bad_sig));
-    json_object_object_add(c, "wrong_key", jstr_u64(all.wrong_key));
-    json_object_object_add(o, "dropped", c);
-    json_object *a = json_object_new_array();
-    int fault = 0;
-    for (size_t i = 0; i < all.count && !fault; i++) {
-        const nodus_value_t *val = all.values[i];
-        json_object *e = json_object_new_object();
-        char owner[NC_FP_HEX_LEN + 1];
-        fp_hex(val->owner_fp.bytes, owner);
-        json_object_object_add(e, "owner", json_object_new_string(owner));
-        if (bucket_entry(e, val->data, val->data_len, gid, v, day, gk, val->owner_fp.bytes) != 0)
-            fault = 1;
-        json_object_array_add(a, e);
-    }
-    json_object_object_add(o, "buckets", a);
-    nc_read_all_clear(&all);
+    add_read(o, open.outcome, open.why);
+    json_object_object_add(o, "truncated", json_object_new_boolean(false));
+    json_object_object_add(o, "pages", jstr_u64(open.pages));
+    json_object_object_add(o, "expired", jstr_u64(open.expired));
+    json_object_object_add(o, "buckets", w.a);
     nc_wipe(gk, sizeof(gk));
-    if (fault) {
+    if (w.fault || !w.a) {
         json_object_put(o);
         return nc_end(fail("Group bucket could not be read (fault)."));
     }

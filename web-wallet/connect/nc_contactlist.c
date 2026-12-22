@@ -33,15 +33,8 @@
 
 #define LOG_TAG "NC_CLIST"
 
-/* "<fp>:contactlist" (dht_contactlist.c make_base_key), hashed once as a
- * string (nodus_ops_get_str / nodus_ops_put_str_exclusive). The app passes
- * the identity fingerprint here (contacts.c -> ctx->identity, set from the
- * 128-char fingerprint by dna_engine_identity.c -> messenger_init). */
-static void list_key(const char *fp, nodus_key_t *key) {
-    char s[NC_FP_HEX_LEN + 16];
-    snprintf(s, sizeof(s), "%s:contactlist", fp);
-    nc_key_str(s, key);
-}
+/* The list is the OWNED record of the table K2 label "contactlist"
+ * (nc_addr_contactlist, plan 7.3). */
 
 void nc_contactlist_clear(nc_contactlist_t *l) {
     if (!l) return;
@@ -134,16 +127,17 @@ done:
 void nc_contactlist_read(const nc_ctx_t *ctx, nc_contactlist_t *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    nodus_key_t owner, key;
-    if (!ctx || !ctx->keys || nc_fp_parse(ctx->keys->fp, &owner) != 0) {
+    nc_addr_t addr;
+    if (!ctx || !ctx->keys || nc_addr_contactlist(ctx->keys->fp, &addr) != 0) {
         out->read.outcome = NC_UNREADABLE;
         out->read.why = NC_WHY_BAD_RECORD;
         return;
     }
-    list_key(ctx->keys->fp, &key);
-    nc_read_one(ctx, &key, &owner, &out->read);
+    nc_read_one(ctx, &addr, &out->read);
     if (out->read.outcome != NC_FOUND) return;
-    const nodus_value_t *v = out->read.value;
+    const nc_row_t *v = out->read.value;
+    out->seq = v->seq;
+    out->end = v->end;
     int rc = decode_blob(ctx->keys, v->data, v->data_len, out);
     nc_read_clear(&out->read);
     if (rc != 0) {
@@ -232,32 +226,38 @@ done:
     return rc;
 }
 
-int nc_contactlist_add(const nc_ctx_t *ctx, const nc_contact_t *add,
-                       size_t n_add, nc_list_result_t *res) {
-    if (!res) return NC_ERR_ARG;
+/* One pass: read, union, store. *stale is set when the store answered STALE
+ * (the caller runs the pass once more from a fresh read). `beaten` != 0: that
+ * second pass; the list read must be the newer version that beat the store
+ * numbered `beaten`, never an older one. */
+static int add_once(const nc_ctx_t *ctx, const nc_contact_t *add, size_t n_add,
+                    uint64_t beaten, nc_list_result_t *res, bool *stale) {
+    *stale = false;
     memset(res, 0, sizeof(*res));
-    if (!ctx || !ctx->keys || ctx->now == 0) return NC_ERR_ARG;
-
-    /* The input: 128 lowercase hex each, no duplicates. */
-    if (!add || n_add == 0) { res->status = NC_LIST_REFUSED; return NC_OK; }
-    for (size_t i = 0; i < n_add; i++) {
-        nodus_key_t chk;
-        if (nc_fp_parse(add[i].fp, &chk) != 0) { res->status = NC_LIST_REFUSED; return NC_OK; }
-        for (size_t j = 0; j < i; j++)
-            if (strcmp(add[i].fp, add[j].fp) == 0) { res->status = NC_LIST_REFUSED; return NC_OK; }
-    }
 
     /* The base of the write is a read made in this same call. */
     nc_contactlist_t cur;
     nc_contactlist_read(ctx, &cur);
     res->read_outcome = cur.read.outcome;
     res->read_why = cur.read.why;
+    res->read_seq = cur.read.outcome == NC_FOUND ? cur.seq : 0;
+    uint64_t base_end = cur.end;
     if (cur.read.outcome == NC_EMPTY && ctx->fresh) {
         res->created = true;
     } else if (cur.read.outcome != NC_FOUND) {
         /* UNREADABLE, or EMPTY for a restored identity (Q1): no write. */
         nc_contactlist_clear(&cur);
         res->status = NC_LIST_WAIT;
+        return NC_OK;
+    } else if (cur.end == 0 && !ctx->named) {
+        /* the list read has "no end": a replacement never ends before the
+         * version it replaces (4.7), and this call has no name to sign it */
+        nc_contactlist_clear(&cur);
+        res->status = NC_LIST_WAIT;
+        return NC_OK;
+    } else if (beaten != 0 && cur.seq < beaten) {
+        nc_contactlist_clear(&cur);
+        res->status = NC_LIST_FAILED;
         return NC_OK;
     } else if (cur.invalid > 0) {
         /* Rewriting would drop entries this core cannot carry over. */
@@ -270,10 +270,10 @@ int nc_contactlist_add(const nc_ctx_t *ctx, const nc_contact_t *add,
     const size_t cap = cur.count + n_add;
     uint8_t *blob = NULL;
     size_t blob_len = 0;
-    nc_contact_t *merged = calloc(cap, sizeof(*merged));
+    nc_contact_t *merged = calloc(cap ? cap : 1, sizeof(*merged));
     if (!merged) { nc_contactlist_clear(&cur); return NC_ERR_INTERNAL; }
     size_t n = 0;
-    bool changed = res->created;
+    bool changed = res->created || (ctx->renew_list && cur.end != 0);
     for (size_t i = 0; i < cur.count; i++) merged[n++] = cur.items[i];
     for (size_t i = 0; i < n_add; i++) {
         size_t j;
@@ -302,21 +302,61 @@ int nc_contactlist_add(const nc_ctx_t *ctx, const nc_contact_t *add,
     rc = nc_contactlist_build(ctx->keys, merged, n, ctx->now,   /* the caller's clock */
                               &blob, &blob_len);
     if (rc != NC_OK) goto done;
-    nodus_key_t key;
-    list_key(ctx->keys->fp, &key);
-    rc = nc_put(ctx, &key, blob, blob_len, NODUS_VALUE_EXCLUSIVE, 0,
-                nodus_identity_value_id(&ctx->keys->id));
-    res->put_rc = rc;
+    nc_addr_t addr;
+    if (nc_addr_contactlist(ctx->keys->fp, &addr) != 0) { rc = NC_ERR_ARG; goto done; }
+    /* "no end" only with a chain name; else 30 days minus 1 hour (L9); never
+     * before the end of the version it replaces */
+    uint64_t end = ctx->named ? 0 : ctx->now + NC_LIFE_LIMIT_SEC;
+    if (end != 0 && end < base_end) end = base_end;
+    rc = nc_put(ctx, &addr, blob, blob_len, end, res->read_seq, &res->put);
     res->count_after = n;
     if (rc == NC_ERR_CANCELLED) goto done;
-    if (rc == 0) res->status = NC_LIST_PUBLISHED;
-    else if (rc == NODUS_ERR_KEY_OWNED) res->status = NC_LIST_TAKEN;
-    else res->status = NC_LIST_FAILED;
+    if (rc == 0 && res->put.outcome == NODUS_DPUT_STALE) {
+        *stale = true;
+        res->status = NC_LIST_FAILED;
+    } else if (rc == 0 && res->put.outcome == NODUS_DPUT_STORED) {
+        res->status = NC_LIST_PUBLISHED;
+    } else {
+        res->status = NC_LIST_FAILED;
+    }
     rc = NC_OK;
 
 done:
     free(blob);
     memset(merged, 0, cap * sizeof(*merged));
     free(merged);
+    return rc;
+}
+
+int nc_contactlist_add(const nc_ctx_t *ctx, const nc_contact_t *add,
+                       size_t n_add, nc_list_result_t *res) {
+    if (!res) return NC_ERR_ARG;
+    memset(res, 0, sizeof(*res));
+    if (!ctx || !ctx->keys || ctx->now == 0) return NC_ERR_ARG;
+
+    /* The input: 128 lowercase hex each, no duplicates; none only to renew. */
+    if ((!add && n_add > 0) || (n_add == 0 && !ctx->renew_list)) {
+        res->status = NC_LIST_REFUSED;
+        return NC_OK;
+    }
+    for (size_t i = 0; i < n_add; i++) {
+        nodus_key_t chk;
+        if (nc_fp_parse(add[i].fp, &chk) != 0) { res->status = NC_LIST_REFUSED; return NC_OK; }
+        for (size_t j = 0; j < i; j++)
+            if (strcmp(add[i].fp, add[j].fp) == 0) { res->status = NC_LIST_REFUSED; return NC_OK; }
+    }
+
+    /* STALE (4.10, PROPOSAL): read again, apply the change to that version,
+     * sign above its number. One more pass; the number in the answer is never
+     * used. */
+    bool stale = false;
+    int rc = add_once(ctx, add, n_add, 0, res, &stale);
+    if (rc == NC_OK && stale) {
+        QGP_LOG_INFO(LOG_TAG, "contact list store was STALE: reading it again");
+        const nc_put_t first = res->put;
+        rc = add_once(ctx, add, n_add, first.seq, res, &stale);
+        if (res->put.seq == 0) res->put = first;     /* nothing was sent again */
+        else res->put.retried = true;
+    }
     return rc;
 }

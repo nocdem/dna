@@ -177,8 +177,10 @@ typedef enum {
  * Refused: an unknown purpose; HEAD with x != 0; KEY_PACKET / RECORD with
  * x == 0 or x > 2^32 - 1 (v is a u32 >= 1); OUTBOX with x > 2^32 - 1 (day
  * is a u32). `str_out` (nullable) = "ncg:" || lowercase hex(K), NUL
- * terminated. The DHT layer hashes that string once more (nc_key_str,
- * nc_read.c) — not done here.
+ * terminated. On the new DHT the label of the record is the 64 bytes K
+ * itself (plan 7.3, table K2): nc_addr_group_owned (HEAD, key packet and
+ * record, OWNED by the group owner) and nc_addr_group_bucket (day bucket,
+ * OPEN) take `k_out`; the string is no longer hashed again.
  */
 int nc_group_addr(nc_group_purpose_t purpose,
                   const uint8_t group_id[NC_GROUP_ID_LEN],

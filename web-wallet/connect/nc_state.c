@@ -158,7 +158,7 @@ static int u64_of(nc_sb_t *t, const nc_jv_t *v) {
 static const nc_jv_t EMPTY_OBJ = { .kind = NC_JV_OBJ };
 static const nc_jv_t EMPTY_ARR = { .kind = NC_JV_ARR };
 static const char *const DEFAULT_MAPS[] = {
-    "ackSent", "profileCache", "dmSync", "chainNames", "chainNoName", "vaults", "groups", "seenOwn"
+    "ackSent", "profileCache", "dmSync", "chainNames", "chainNoName", "vaults", "groups", "seenOwn", "own"
 };
 static const nc_jv_t *field(const nc_jv_t *root, const char *key) {
     const nc_jv_t *v = nc_jv_get(root, key);
@@ -203,11 +203,18 @@ static int check_state(nc_sb_t *t, const nc_jv_t *root) {
     const nc_jv_t *dm = field(root, "dmSync"), *cn = field(root, "chainNames");
     const nc_jv_t *cnn = field(root, "chainNoName"), *vaults = field(root, "vaults");
     const nc_jv_t *groups = field(root, "groups"), *seen = field(root, "seenOwn");
+    const nc_jv_t *own = field(root, "own");
     if (!is_obj(ack_sent) || !is_obj(pc) || !is_obj(dm) || !is_obj(cn) || !is_obj(cnn) ||
-        !is_obj(vaults) || !is_obj(groups) || !is_obj(seen)) return 0;
+        !is_obj(vaults) || !is_obj(groups) || !is_obj(seen) || !is_obj(own)) return 0;
     for (size_t i = 0; i < seen->len; i++) {
         if (!live(seen, i)) continue;
         if (!(key_is(seen, i, "profile") || key_is(seen, i, "list")) || !u64_of(t, seen->v[i])) return 0;
+    }
+    /* store.js OWN_KEYS: the own records on the network (plan 7.3, 9.3, 4.10) */
+    for (size_t i = 0; i < own->len; i++) {
+        if (!live(own, i)) continue;
+        if (!(key_is(own, i, "gen") || key_is(own, i, "profileSeq") || key_is(own, i, "profileEnd") ||
+              key_is(own, i, "listEnd")) || !u64_of(t, own->v[i])) return 0;
     }
     for (size_t i = 0; i < groups->len; i++) {
         if (!live(groups, i)) continue;
@@ -335,7 +342,7 @@ static void id_maps(const nc_jv_t *root, const nc_jv_t *maps[N_ID_MAPS]) {
 
 static const char *const V1_KEYS[] = {
     "version", "nextSeq", "contacts", "outgoing", "declined", "removed", "acks", "ackSent",
-    "profileCache", "dmSync", "chainNames", "chainNoName", "vaults", "groups", "seenOwn", "listTaken"
+    "profileCache", "dmSync", "chainNames", "chainNoName", "vaults", "groups", "seenOwn", "own", "listTaken"
 };
 static const char *const CONTACT_KEYS[] = { "fp", "salt", "listed" };
 static const char *const OUTGOING_KEYS[] = { "fp", "salt", "at" };
@@ -579,6 +586,18 @@ static int w_header(nc_sb_t *b, const nc_jv_t *root, const ent_t *e, const size_
         if (sl) { if (sp) nc_sb_putc(b, ','); w_key(b, "list"); w_u64(b, sl); }
         nc_sb_putc(b, '}');
     }
+    /* own: the own records on the network, fixed key order, only those set */
+    static const char *const OWN_ORDER[] = { "gen", "profileSeq", "profileEnd", "listEnd" };
+    const nc_jv_t *own = field(root, "own");
+    int own_any = 0;
+    for (size_t k = 0; k < N_OF(OWN_ORDER); k++) {
+        const nc_jv_t *ov = nc_jv_get(own, OWN_ORDER[k]);
+        if (!ov) continue;
+        nc_sb_puts(b, own_any ? "," : ",\"own\":{");
+        own_any = 1;
+        w_key(b, OWN_ORDER[k]); w_u64(b, ov);
+    }
+    if (own_any) nc_sb_putc(b, '}');
     const nc_jv_t *lt = nc_jv_get(root, "listTaken");
     if (lt && lt->kind == NC_JV_TRUE) nc_sb_puts(b, ",\"listTaken\":true");
     nc_sb_puts(b, "}}");
@@ -1016,6 +1035,10 @@ static void w_v1(nc_sb_t *b, const nc_jv_t *h, nc_jv_t *const *recs, size_t n) {
     nc_sb_putc(b, ',');
     w_key(b, "seenOwn");
     if ((v = nc_jv_get(hnet, "seenOwn")) != NULL) jv_write(b, v); else nc_sb_puts(b, "{}");
+    /* `own` is written only when the header holds it: a state that never had
+     * the key loads back byte-identical to what the older release wrote, and
+     * the page's checkState gives the missing key its default. */
+    if ((v = nc_jv_get(hnet, "own")) != NULL) { nc_sb_putc(b, ','); w_key(b, "own"); jv_write(b, v); }
     if ((v = nc_jv_get(hnet, "listTaken")) != NULL) { nc_sb_putc(b, ','); w_key(b, "listTaken"); jv_write(b, v); }
     nc_sb_putc(b, '}');
 }

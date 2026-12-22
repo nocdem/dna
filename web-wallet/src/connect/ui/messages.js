@@ -45,11 +45,12 @@
 import { createNodusConnectCore, acceptanceMayAutoApprove, CONTACT_ACCEPTED_MSG, CONTACT_READS_MAX } from '../core.js';
 import { openHistoryStore, memoryHistoryStore, StorageError } from '../store.js';
 import {
-  parseContactInput, requestRefusal, profilePatch, profileStatusText, contactListStatusText, senderClockLabel, shownAt,
+  parseContactInput, requestRefusal, profilePatch, profileStatusText, contactListStatusText, requestsNote, senderClockLabel, shownAt,
   pendingOutbox, hasUndelivered, compareLocal, receivedKey,
   publishedSeqs, markPublished, markDelivered, ackToSend, ackAllowed, messageStatus, avatarPatch, AVATAR_UPLOAD_MAX_B64,
-  checkOrder, contactDays, contactNeedsFullSync, profileFresh, contactNames, mergeListedContacts, removeContact, unremoveContact,
+  checkOrder, contactDays, contactNeedsFullSync, profileFresh, contactNames, mergeListedContacts, offerMissingContacts, removeContact, unremoveContact,
   firstRecordAllowed, markOwnRecordSeen, declinedNow, isDeclined, addDeclined, undecline,
+  applyNetworkGeneration, ownProfileFloor, rememberOwnProfileSeq, rememberOwnEnd, ownRecordRenewalDue, ownRecordEnded, profileAgainPatch,
   shortId, inspectUntrusted,
   updatingStageText, checkingContactsText, roundStartLine, stageLine, stageStartLine, contactStartLine, contactStepLine,
   contactLine, roundDoneLine
@@ -135,11 +136,16 @@ let core, store, state, requestRecovery, messages = [], ownFp, ownProfile, fresh
 let generation = 0, syncTimer, syncing = false;
 let checkRound = 0;                      // message check rounds started this session (session log only)
 let sending = false;                     // a composer send is being kept on this device (send)
-let requests = [], selectedFp, eraseArmed = false, profileTaken = false;
+let requests = [], selectedFp, eraseArmed = false;
+// How the last read of the request box ended: '' not read yet, 'read', or
+// 'unread' (it could not be read, or not to its end). "No new requests." is
+// said only after 'read'.
+let requestsRead = '';
 let contactListReadNote = '', contactListNeedsSave = false, contactListReadable = false;
 const accepting = new Map();             // fp -> generation-specific action token
 const acceptanceSent = new Map();        // successful send, awaiting durable completion
 let mlkemRepublishTried = false;         // the own profile was republished with the ML-KEM key this open (checkOwnAccount)
+let renewalTried = false;                // the own profile was renewed (L10) this open
 let removeArmed;                         // the contact whose "Remove" was pressed once (asks to confirm)
 let addResolved;                         // { name, owner }: the add box's chain name, looked up and shown, awaiting confirmation
 // Web 0.1.89 (message actions): the message the composer replies to, the
@@ -234,10 +240,10 @@ function wipe() {
   try { c?.lock(); } catch { /* the rest must still run */ }
   try { store?.close(); } catch { /* same */ }
   store = undefined; state = undefined; requestRecovery = undefined; messages = []; ownFp = undefined; ownProfile = undefined;
-  fresh = false; vaultId = null; requests = []; selectedFp = undefined; nodusClient = undefined;
+  fresh = false; vaultId = null; requests = []; requestsRead = ''; selectedFp = undefined; nodusClient = undefined;
   contactListReadNote = ''; contactListNeedsSave = false; contactListReadable = false;
   accepting.clear(); acceptanceSent.clear();
-  eraseArmed = false; profileTaken = false; mlkemRepublishTried = false; ownNameConfirmed = false; removeArmed = undefined; addResolved = undefined;
+  eraseArmed = false; mlkemRepublishTried = false; renewalTried = false; ownNameConfirmed = false; removeArmed = undefined; addResolved = undefined;
   replyTo = undefined; menuFor = undefined; menuAnchor = undefined; jumpNew = 0;
   payFor = undefined; transferCheckAt = 0; transferChecking = false; transferAgain = false;
   netStarted = false; online = false; caughtUp = false; groups = undefined;
@@ -364,6 +370,11 @@ async function openLocal(gen) {
     state.outgoing = [...new Map(state.outgoing.map(o => [o.fp, o])).values()];
     messages = [...store.messages];
     for (const p of store.profiles) kept.set(p.fp, { id: p.id, record: p.record });
+    // The clean start (plan 9.3): the first run against a new network
+    // generation forgets what the old network showed; contacts, history and
+    // keys stay. The reset is saved with the first save of this open and is
+    // made again, harmlessly, on a later open if nothing was saved before.
+    if (applyNetworkGeneration(state)) kept.clear();
     for (const v of store.vaults || []) vaultRecs.set(v.address, { id: v.id, value: v.value });
     // Groups: what this device keeps (store.js groupRecords / groupMessages);
     // no network until the network phase.
@@ -453,28 +464,60 @@ if (typeof document !== 'undefined') document.addEventListener('visibilitychange
 // be read (nothing is written then), when an EMPTY answer contradicts what
 // this device has seen, or when the first profile could not be published.
 async function checkOwnAccount(gen) {
+  // The own chain name decides whether a record may be signed with "no end"
+  // (plan 7.3, R11): it is read first. A name that could not be read counts as
+  // no name for the writes (a record with an end is written; one that has no
+  // end is not replaced), and is read again on a later round.
+  await ensureChainName(ownFp);
+  if (gen !== generation) return false;
+  syncOwn();
   let own = await core.profileGet(ownFp);
   if (gen !== generation) return false;
   const before = ownProfile;
   if (own.outcome === 'found') {
+    // The end time of the record read is the remembered one (L10), and its
+    // number is given to the module before anything is built on this read: an
+    // older copy found by the next read is then not a base (4.10 item 2).
+    let changed = rememberOwnProfileSeq(state, own.profile.seq);
+    changed = rememberOwnEnd(state, 'profile', own.profile.end) || changed;
+    syncOwn();
     if (profileNeedsMlkem(own.profile) && !mlkemRepublishTried) {
       mlkemRepublishTried = true;
       own = await republishWithMlkem(gen, own);
       if (gen !== generation) return false;
+    } else if (ownRecordRenewalDue(state, 'profile', nowSeconds()) && !renewalTried) {
+      renewalTried = true;
+      own = await renewOwnProfile(gen, own);
+      if (gen !== generation) return false;
     }
     ownProfile = own.profile;
-    if (markOwnRecordSeen(state, 'profile', nowSeconds())) await persist();
+    const seen = markOwnRecordSeen(state, 'profile', nowSeconds());
+    // `own` may be the read back after a store: never older than the floor.
+    // The earlier read is kept when that one failed; its end is not the newest.
+    if (u64(own.profile.seq) >= u64(ownProfileFloor(state) || '0')) {
+      const seq = rememberOwnProfileSeq(state, own.profile.seq), end = rememberOwnEnd(state, 'profile', own.profile.end);
+      changed = seq || end || changed;
+    }
+    if (seen || changed) await persist();
     if (gen !== generation) return false;
     await keepProfile(ownFp, own);
     if (gen !== generation) return false;
-  } else if (own.outcome === 'empty' && firstRecordAllowed(state, ownFp, 'profile')) {
-    const made = await core.profileUpdate({}, { firstOk: true });
+  } else if (own.outcome === 'empty' && firstRecordAllowed(state, ownFp, 'profile', nowSeconds())) {
+    // After its end has passed the profile is made again from what this device
+    // kept of it (plan 4.8 rule 5); a first profile starts empty.
+    const again = ownRecordEnded(state, 'profile', nowSeconds());
+    const patch = again ? profileAgainPatch(before) : {};
+    const made = await core.profileUpdate(patch, { firstOk: true });
     if (gen !== generation) return false;
-    if (made.status !== 'published') throw new Closed(profileStatusText(made.status));
-    logCheck('Own profile: none on the network yet; the first one was published');
-    if (markOwnRecordSeen(state, 'profile', nowSeconds())) await persist();
+    if (made.status !== 'published') throw new Closed(profileStatusText(made.status, made.put));
+    logCheck(again ? 'Own profile: it had reached its end; it was published again' : 'Own profile: none on the network yet; the first one was published');
+    rememberOwnPut(made);
+    markOwnRecordSeen(state, 'profile', nowSeconds());
+    await persist();
     if (gen !== generation) return false;
-    ownProfile = null;
+    ownProfile = again ? before : null;
+  } else if (own.outcome === 'unreadable' && own.why === 'stale_copy') {
+    throw new Closed('Your account could not be read from the network right now: only an older copy of your profile was found. Nothing was changed. Checking again automatically.');
   } else throw new Closed('Your account could not be read from the network right now. Nothing was changed. Checking again automatically.');
   // The edit fields are refilled only if the user has not typed in them
   // while the network was being read.
@@ -482,6 +525,44 @@ async function checkOwnAccount(gen) {
   if (fields.bio === (was.bio || '') && fields.location === (was.location || '') && fields.website === (was.website || '')) fillProfile();
   else { fillOwnAvatar(); fillNameLine(); }
   return true;
+}
+
+// What the writes of the own records need from this page (core.ownSet, plan
+// 4.10 item 2, 7.3, L10): whether the own chain name is known (then a record
+// may have "no end"), the highest own-profile number seen or signed (an older
+// fetched copy is neither shown nor used as a base), and whether the own list
+// is due for renewal. Called before every step that can write them.
+function syncOwn() {
+  keptChainName(ownFp);
+  core.ownSet({ named: !!chainNameOf(ownFp), floor: ownProfileFloor(state), renewList: ownRecordRenewalDue(state, 'list', nowSeconds()) });
+}
+// A store of the own profile or list that went through: its number and end
+// time are remembered (the number only goes up) and given to the module at
+// once, before the next read. Saved by the caller.
+function rememberOwnPut(result) {
+  if (!result?.put || result.put.outcome !== 'stored') return;
+  rememberOwnProfileSeq(state, result.put.seq);
+  rememberOwnEnd(state, 'profile', result.put.end);
+  syncOwn();
+}
+// L10: less than 10 days remain of the own profile; it is signed again with
+// the same content (an empty edit keeps every field) and a new end. A failure
+// is logged and tried again on a later open; it never closes Messages.
+async function renewOwnProfile(gen, own) {
+  try {
+    const made = await core.profileUpdate({});
+    if (gen !== generation) return own;
+    if (made.status !== 'published') { logCheck(`Own profile: renewal was not written (${made.status}); tried again on a later open`, true); return own; }
+    rememberOwnPut(made);
+    await persist();
+    const again = await core.profileGet(ownFp);
+    if (gen !== generation) return own;
+    if (again.outcome === 'found') { logCheck('Own profile: renewed before it ends'); return again; }
+    return own;
+  } catch (error) {
+    if (gen === generation) logFailure('Own profile: renewal failed; tried again on a later open', error);
+    return own;
+  }
 }
 
 // A found own profile without the ML-KEM key (written by an older DNA
@@ -505,10 +586,10 @@ async function republishWithMlkem(gen, own) {
     const made = await core.profileUpdate({});
     if (gen !== generation) return own;
     if (made.status !== 'published') {
-      if (made.status === 'taken') { profileTaken = true; logCheck('Own profile: adding the ML-KEM key was not written (the profile address is taken)', true); }
-      else logCheck(`Own profile: adding the ML-KEM key was not written (${made.status}); tried again on a later open`, true);
+      logCheck(`Own profile: adding the ML-KEM key was not written (${made.status}); tried again on a later open`, true);
       return own;
     }
+    rememberOwnPut(made);
     const again = await core.profileGet(ownFp);
     if (gen !== generation) return own;
     if (again.outcome === 'found' && !profileNeedsMlkem(again.profile)) {
@@ -619,6 +700,13 @@ async function mergeContactList(gen) {
   // EMPTY is readable, but first creation still uses firstRecordAllowed
   // below (W-04), including saved/reopened wallets. UNREADABLE never writes.
   contactListReadable = list.outcome === 'found' || list.outcome === 'empty';
+  if (list.outcome === 'empty' && ownRecordEnded(state, 'list', nowSeconds())) {
+    // The list reached its end time (plan 7.3: a record without a chain name
+    // ends after 30 days): EMPTY is the expected answer, the network holds
+    // none of the contacts any more, and they are offered to it again.
+    for (const c of state.contacts) c.listed = false;
+    contactListNeedsSave = true;
+  }
   if (list.outcome !== 'found') {
     contactListReadNote = list.outcome === 'empty'
       ? 'The network returned an empty contact-list answer. Local contacts are kept; checking again automatically.'
@@ -626,29 +714,41 @@ async function mergeContactList(gen) {
     return;
   }
   const seen = markOwnRecordSeen(state, 'list', nowSeconds());
-  if (mergeListedContacts(state, list.contacts, ownFp) || seen) contactListNeedsSave = true;
+  // The end time of the list read is the remembered one (renewal, L10).
+  const ended = rememberOwnEnd(state, 'list', list.end);
+  const merged = mergeListedContacts(state, list.contacts, ownFp);
+  // Contacts of this device that the list read lacks go to publishContacts.
+  const offered = offerMissingContacts(state, list.contacts);
+  if (merged || offered || seen || ended) contactListNeedsSave = true;
   if (contactListNeedsSave) { await persist(); if (gen !== generation) return; contactListNeedsSave = false; }
   contactListReadNote = '';
 }
 
 // Contacts this device has that the network list may lack: merge-only add
-// (core.contactsAdd). 'wait' is retried on the next check; 'taken' stops.
-// The FIRST list is created only while this device has never seen the own
-// list on the network (W-04, text.js firstRecordAllowed).
+// (core.contactsAdd). 'wait' is retried on the next check. The FIRST list is
+// created only while this device has never seen the own list on the network,
+// or after its remembered end has passed (W-04, text.js firstRecordAllowed).
+// When less than 10 days remain of the list on the network, it is stored again
+// with a new end (L10; core.ownSet renewList), also by a device that has no
+// contact. EVERY contact of this device is given, not only the missing ones:
+// the module reads the list again, and what it signs is the union with them,
+// whatever version that read finds (plan 4.10 item 1).
 async function publishContacts(gen) {
-  if (state.listTaken || !contactListReadable) return;
+  if (!contactListReadable) return;
   const missing = state.contacts.filter(c => !c.listed);
-  if (!missing.length) return;
-  const result = await core.contactsAdd(missing.map(c => ({ fp: c.fp, salt: c.salt || undefined })),
-    { firstOk: firstRecordAllowed(state, ownFp, 'list') });
+  if (!missing.length && !ownRecordRenewalDue(state, 'list', nowSeconds())) return;
+  const entries = [...state.contacts];
+  syncOwn();
+  const result = await core.contactsAdd(entries.map(c => ({ fp: c.fp, salt: c.salt || undefined })),
+    { firstOk: firstRecordAllowed(state, ownFp, 'list', nowSeconds()) });
   if (gen !== generation) return;
   if (result.status === 'published' || result.status === 'unchanged') {
-    for (const c of missing) c.listed = true;
+    for (const c of entries) c.listed = true;
     markOwnRecordSeen(state, 'list', nowSeconds());
+    if (result.status === 'published' && result.put?.outcome === 'stored') rememberOwnEnd(state, 'list', result.put.end);
     await persist();
   }
-  else if (result.status === 'taken') { state.listTaken = true; await persist(); }
-  const note = contactListStatusText(result.status);
+  const note = contactListStatusText(result.status, result.put);
   if (note && gen === generation) feedback.addStatus = note;
 }
 
@@ -753,7 +853,10 @@ async function ensureChainName(fp, keep = false, opened = false) {
   const now = nowSeconds();
   const after = chainNameAfterLookup(state.chainNames[fp], found, { keep, now });
   chainNames.set(fp, after.name);
-  if (own) ownNameConfirmed = !!after.name;
+  if (own) {
+    ownNameConfirmed = !!after.name;
+    syncOwn();                  // a name answered now lets the next records have "no end" (core.ownSet)
+  }
   if (after.entry) state.chainNames[fp] = after.entry; else delete state.chainNames[fp];
   const none = chainNoNameAfterLookup(state.chainNoName[fp], found, { keep: keep && contact, now });
   if (none.at !== null) state.chainNoName[fp] = none.at; else delete state.chainNoName[fp];
@@ -1060,9 +1163,13 @@ async function syncRequests(gen) {
   state.declined = declinedNow(state.declined, nowSeconds());
   const pending = new Set(state.outgoing.map(o => o.fp));
   const latest = new Map();
-  const shownBefore = requests.map(r => `${r.sender}|${r.timestamp}`).join();
+  const shownBefore = requestsRead + requests.map(r => `${r.sender}|${r.timestamp}`).join();
   let completed = false;
-  for (const request of result.requests || []) {
+  // A box that could not be read, or not to its end, is not an empty one: the
+  // requests known here stay (until they expire), with those of the pages read.
+  const unread = result.outcome === 'unreadable', nowSec = BigInt(nowSeconds());
+  const known = unread ? requests.filter(r => !requestTimeValid(r.expiry) || u64(r.expiry) > nowSec) : [];
+  for (const request of [...known, ...(result.requests || [])]) {
     if (!request || !HEX128.test(request.sender) || request.sender === ownFp) continue;
     if (!requestIsNewer(request.timestamp, undefined)) continue;
     const response = request.acceptance === true && request.message === CONTACT_ACCEPTED_MSG;
@@ -1088,7 +1195,8 @@ async function syncRequests(gen) {
     });
   }
   requests = [...latest.values()];
-  if (gen === generation && (completed || requests.map(r => `${r.sender}|${r.timestamp}`).join() !== shownBefore)) render();
+  requestsRead = unread ? 'unread' : 'read';
+  if (gen === generation && (completed || requestsRead + requests.map(r => `${r.sender}|${r.timestamp}`).join() !== shownBefore)) render();
 }
 
 // They accepted our request: use their established salt before our pending
@@ -2133,7 +2241,7 @@ function renderRequests() {
         ? 'The reply was sent, but saving the result failed. Retry saves it without sending another reply.'
         : 'An earlier acceptance attempt may not have completed. Retry only if you want to send the acceptance again.' }) : null,
       el('div', { className: 'request-actions' }, button(request.retry ? 'Retry' : contactOf(request.sender) ? 'Reconnect' : 'Accept', () => void accept(request), 'small'), button('Decline', () => void decline(request), 'secondary small')))
-  )) : [el('li', { className: 'contact-empty', text: 'No new requests.' })]));
+  )) : []), ...(requests.length && requestsRead !== 'unread' ? [] : [el('li', { className: 'contact-empty', text: requestsNote(requestsRead, requests.length) })]));
 
   ui.outgoingList.replaceChildren(...(state.outgoing.length ? state.outgoing.map(o => el('li', { className: 'request-row' },
     avatar(o.fp),
@@ -2941,16 +3049,19 @@ async function saveProfile(event) {
   if (remote) { event.preventDefault(); return requestView('profileSave', { bio: fields.bio, location: fields.location, website: fields.website }); }
   event.preventDefault();
   const gen = generation;
-  if (profileTaken) return;
   if (!online) { feedback.profileStatus = 'Your profile can be saved once Messages is connected to the network.'; return; }
   try {
     const patch = profilePatch({ bio: fields.bio, location: fields.location, website: fields.website });
     feedback.profileStatus = 'Saving…';
+    syncOwn();
     const result = await core.profileUpdate(patch);
     if (gen !== generation) return;
-    feedback.profileStatus = profileStatusText(result.status);
-    if (result.status === 'published') { ownProfile = { ...(ownProfile || {}), ...patch }; fillProfile(); }
-    if (result.status === 'taken') profileTaken = true;
+    feedback.profileStatus = profileStatusText(result.status, result.put);
+    if (result.status === 'published') {
+      ownProfile = { ...(ownProfile || {}), ...patch }; fillProfile();
+      rememberOwnPut(result);
+      await persist();
+    }
   } catch (error) { if (gen === generation) { feedback.profileStatus = /https|Invalid profile/.test(error.message) ? error.message : 'Saving failed. Try again later.'; logFailure('Saving the profile failed', error); } if (!ui) throw error; }
 }
 
@@ -2999,17 +3110,21 @@ async function pickAvatar(file) {
 async function saveAvatar(b64) {
   if (remote) return requestView('avatarSave', { b64 });
   const gen = generation;
-  if (profileTaken || ui?.avatarChange.disabled) return;
+  if (ui?.avatarChange.disabled) return;
   if (!online) { feedback.avatarStatus = 'Your picture can be saved once Messages is connected to the network.'; return; }
   if (ui) ui.avatarChange.disabled = ui.avatarRemove.disabled = true;
   try {
     const patch = avatarPatch(b64);
     feedback.avatarStatus = 'Saving…';
+    syncOwn();
     const result = await core.profileUpdate(patch);
     if (gen !== generation) return;
-    feedback.avatarStatus = result.status === 'published' ? (b64 ? 'Your picture was saved.' : 'Your picture was removed.') : profileStatusText(result.status);
-    if (result.status === 'published') { ownProfile = { ...(ownProfile || {}), ...patch }; fillOwnAvatar(); render(); }
-    if (result.status === 'taken') profileTaken = true;
+    feedback.avatarStatus = result.status === 'published' ? (b64 ? 'Your picture was saved.' : 'Your picture was removed.') : profileStatusText(result.status, result.put);
+    if (result.status === 'published') {
+      ownProfile = { ...(ownProfile || {}), ...patch }; fillOwnAvatar(); render();
+      rememberOwnPut(result);
+      await persist();
+    }
   } catch (error) { if (gen === generation) feedback.avatarStatus = 'Saving failed. Try again later.'; if (!ui) throw error; }
   finally { if (gen === generation && ui) ui.avatarChange.disabled = ui.avatarRemove.disabled = false; }
 }
@@ -3254,6 +3369,7 @@ function snapshot() {
     profiles: people.map(fp => ({ fp, profile: profilePublic(profiles.get(fp)), chain: chainNameOf(fp), answered: chainAsked.has(fp), nameStatus: groupNameStatus(fp) })),
     groups: listed.map(g => ({ ...groupPublic(g), messages: groups.conversation(g.gid).map(m => pick(m, ['group', 'fp', 'seq', 'dir', 'text', 'at', 'published', 'failed'])) })),
     invitations: open ? (groups?.invitations() || []).map(g => pick(g, ['gid', 'name', 'owner', 'ownerName'])) : [],
+    requestsRead: open ? requestsRead : '',
     read: open ? [...lastRead].map(([fp, seq]) => [fp, String(seq)]) : [],
     transferVerdicts: open ? [...transferVerdicts] : [],
     diagnostics: open ? [...diags].map(([fp, diag]) => [fp, diagText(diag)]) : [],
@@ -3284,7 +3400,7 @@ function applySnapshot(value) {
     contacts: value.contacts.map(c => ({ fp: c.fp, salt: c.ready ? true : null })),
     outgoing: value.outgoing.map(c => ({ fp: c.fp, salt: c.ready ? true : null, at: c.at }))
   } : undefined;
-  messages = value.messages || []; requests = value.requests || [];
+  messages = value.messages || []; requests = value.requests || []; requestsRead = value.requestsRead || '';
   profiles.clear(); chainNames.clear(); chainAsked.clear(); remoteNameStatus.clear();
   for (const person of value.profiles || []) {
     if (person.profile) profiles.set(person.fp, person.profile);

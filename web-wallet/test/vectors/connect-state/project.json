@@ -44,6 +44,21 @@
    {"id":"#c4#","fp":"#1#","json":"{\"fp\":\"#1#\",\"profile\":{\"id\":\"#p3#\",\"at\":\"1700000000\",\"name\":\"me\"},\"chainName\":{\"name\":\"punk\",\"at\":\"1700000001\"}}"}],
   "v1":"{\"version\":1,\"nextSeq\":\"5\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{\"#1#\":{\"id\":\"#p3#\",\"at\":\"1700000000\",\"name\":\"me\"}},\"dmSync\":{},\"chainNames\":{\"#1#\":{\"name\":\"punk\",\"at\":\"1700000001\"}},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1700000002\"}}"}},
 
+{"kind":"project","name":"own (new DHT, plan 9.3/7.3/4.10): generation, own profile number and the end times go into the header net after seenOwn, in the fixed order gen, profileSeq, profileEnd, listEnd","map":"{}",
+ "state":"{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"6\"},\"own\":{\"listEnd\":\"1795000000\",\"gen\":\"1\",\"profileEnd\":\"0\",\"profileSeq\":\"1794000000\"}}",
+ "expect":{"status":"ok","nextSeq":"1",
+  "header":"{\"version\":2,\"nextSeq\":\"1\",\"ids\":[],\"removed\":[],\"declined\":[],\"vaults\":{},\"groups\":{},\"net\":{\"v\":1,\"seenOwn\":{\"profile\":\"6\"},\"own\":{\"gen\":\"1\",\"profileSeq\":\"1794000000\",\"profileEnd\":\"0\",\"listEnd\":\"1795000000\"}}}",
+  "records":[],
+  "v1":"{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"6\"},\"own\":{\"gen\":\"1\",\"profileSeq\":\"1794000000\",\"profileEnd\":\"0\",\"listEnd\":\"1795000000\"}}"}},
+
+{"kind":"project","name":"checkState: an unknown own key","map":"{}",
+ "state":"{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"own\":{\"other\":\"1\"}}",
+ "expect":{"status":"invalid","reason":"checkState"}},
+
+{"kind":"project","name":"checkState: an own value that is not a decimal number","map":"{}",
+ "state":"{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"own\":{\"gen\":\"x\"}}",
+ "expect":{"status":"invalid","reason":"checkState"}},
+
 {"kind":"project","name":"a removed contact keeps its ack values, so its record stays (text.js:549-561)","map":"{}",
  "state":"{\"version\":1,\"nextSeq\":\"10\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[\"#B#\"],\"acks\":{\"#B#\":\"50\"},\"ackSent\":{\"#B#\":\"60\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}}",
  "expect":{"status":"ok","nextSeq":"11",

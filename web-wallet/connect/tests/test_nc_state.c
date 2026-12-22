@@ -430,7 +430,7 @@ static int run_vector_file(const char *path) {
         const nc_jv_t *v = arr->v[i];
         const nc_jv_t *kind = jstrv(v, "kind"), *name = jstrv(v, "name");
         char where[512];
-        snprintf(where, sizeof(where), "%s[%zu] %s", path, i, name ? name->s : "?");
+        snprintf(where, sizeof(where), "%.400s[%zu] %.80s", path, i, name ? name->s : "?");
         if (kind && nc_js_str_eq(kind->s, kind->n, "doc")) continue;   /* the file's notes */
         if (kind && nc_js_str_eq(kind->s, kind->n, "project")) ran += run_project(where, v);
         else if (kind && nc_js_str_eq(kind->s, kind->n, "load")) ran += run_load(where, v);

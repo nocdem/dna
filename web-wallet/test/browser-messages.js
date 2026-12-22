@@ -183,15 +183,18 @@ try {
     const C = '3c'.repeat(64);
     window.__peer = {};
     window.__profileReads = {};
-    const profile = fp => ({ outcome: 'found', why: 'none', foreign: '0', record: '{}',
-      profile: { fingerprint: fp, ...(fp === B && window.__peer.name ? { name: window.__peer.name } : {}), claimed_name: '', bio: fp === B ? (window.__peer.bio || 'Building on Nodus.\nLikes quiet chains.') : '', location: fp === B ? 'Istanbul' : '', website: fp === B ? 'https://nodusnetwork.io' : '', avatar_base64: '', wallets: {}, socials: {}, has_mlkem: true, version: '3', timestamp: '1' } });
+    // New DHT (plan 4.7, P6b): a found profile carries the sequence number and
+    // the end time of the record read (0 = no end: the fake never asks for a
+    // renewal, which would depend on the real clock); no "foreign" count.
+    const profile = fp => ({ outcome: 'found', why: 'none', record: '{}',
+      profile: { fingerprint: fp, seq: '1791500000', end: '0', ...(fp === B && window.__peer.name ? { name: window.__peer.name } : {}), claimed_name: '', bio: fp === B ? (window.__peer.bio || 'Building on Nodus.\nLikes quiet chains.') : '', location: fp === B ? 'Istanbul' : '', website: fp === B ? 'https://nodusnetwork.io' : '', avatar_base64: '', wallets: {}, socials: {}, has_mlkem: true, version: '3', timestamp: '1' } });
     const day = (d, messages = []) => ({ outcome: messages.length ? 'found' : 'empty', why: 'none', day: d, blob: messages.length ? 'ab'.repeat(32) : undefined, unchanged: false, dropped: '0', other: '0', messages });
     const answers = {
       nc_unlock: () => ({ fingerprint: OWN, fresh: false }),
       nc_profile_get: args => { if (window.__evicted && args[0] === B) window.__evicted = false; return profile(args[0]); },
-      nc_contacts_get: () => ({ outcome: 'found', why: 'none', invalid: '0', timestamp: '1', contacts: [{ fp: B, salt: SALT }, { fp: C, salt: SALT }] }),
-      nc_contacts_add: () => ({ status: 'unchanged', outcome: 'found', why: 'none', created: false, count_before: '1', count_after: '1', salt_kept: '0', put_rc: 0 }),
-      nc_requests_get: () => ({ outcome: 'empty', why: 'none', partial: true, truncated: false, dropped: {}, requests: [] }),
+      nc_contacts_get: () => ({ outcome: 'found', why: 'none', invalid: '0', timestamp: '1', seq: '1791500000', end: '0', contacts: [{ fp: B, salt: SALT }, { fp: C, salt: SALT }] }),
+      nc_contacts_add: () => ({ status: 'unchanged', outcome: 'found', why: 'none', created: false, count_before: '1', count_after: '1', salt_kept: '0', read_seq: '1', put_rc: 0, put: { outcome: 'could_not', stored_by: 0, asked: 0, reason: 'none', seq: '0', end: '0', retried: false } }),
+      nc_requests_get: () => ({ outcome: 'empty', why: 'none', pages: 1, expired: 0, dropped: {}, requests: [] }),
       nc_salt_reconcile: () => ({ status: 'nothing_to_write', outcome: 'found', why: 'none', wrong_pair: '0', choice: 'keep_local', salt: SALT, put_rc: 0 }),
       // W-10 (0.1.100): the first read finds B's keys gone from the module's
       // 64-entry cache, as nc_wasm.c answers then; they come back only when

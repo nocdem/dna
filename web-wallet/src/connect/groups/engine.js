@@ -105,7 +105,10 @@ import {
 
 const HEX128 = /^[0-9a-f]{128}$/;
 const BUCKET_ITEMS_MAX = 100;              // bytes item 5: <= 100 items per sender per day
-const HARD = new Set(['conflict', 'stale', 'taken']);
+// 'no_name': the owner has no chain name, and a group record has no end time
+// (plan 7.3, 9.3): nothing is written; the owner is told, and the step is
+// tried again at the next check (a name registered later lets it through).
+const HARD = new Set(['conflict', 'stale', 'no_name']);
 
 function hexToBytes(hex) {
   const out = new Uint8Array(hex.length / 2);
@@ -396,7 +399,7 @@ export function createGroupsEngine(deps) {
   // Publishes the staged version: record, packet, then HEAD (design §3:
   // HEAD LAST). Each step is a gated write (core.groupPut reads the own row
   // first): 'wait' / 'failed' stop here for this check; 'conflict' /
-  // 'stale' / 'taken' stop it with a problem shown to the owner. Once the
+  // 'stale' / 'no_name' stop it with a problem shown to the owner. Once the
   // HEAD is out the version is applied — members added / removed in the
   // view only now — and the joiners' welcomes are queued. true = applied.
   async function continueStage(gid) {
@@ -443,10 +446,10 @@ export function createGroupsEngine(deps) {
   // (decision 5); then send the welcomes.
   async function ownerSync(gid) {
     let g = groups.get(gid);
-    // 'taken' (the HEAD address is held by someone else) and 'damaged' are
-    // terminal; 'member_key' waits for the owner to remove that member
-    // (removeMember clears it) instead of re-reading every profile each check.
-    if (g.problem === 'taken' || g.problem === 'damaged' || g.problem === 'member_key') return;
+    // 'damaged' is terminal; 'member_key' waits for the owner to remove that
+    // member (removeMember clears it) instead of re-reading every profile each
+    // check. 'no_name' is not terminal: the stage is tried again below.
+    if (g.problem === 'damaged' || g.problem === 'member_key') return;
     if (g.stage && !await continueStage(gid)) return;
     g = groups.get(gid);
     const K = g.hw && keyOf(g, g.hw.v);

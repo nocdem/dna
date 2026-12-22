@@ -53,16 +53,17 @@ try {
     const OWN = '1a'.repeat(64), B = '2b'.repeat(64), SALT = '11'.repeat(32), TODAY = '20370';
     const hex = s => Array.from(new TextEncoder().encode(s), b => b.toString(16).padStart(2, '0')).join('');
     const inbox = [{ seq: '1', sender_ts: '1791500001', text_hex: hex('hello from B'), kind: 'chat' }];
-    const profile = fp => ({ outcome: 'found', why: 'none', foreign: '0', record: '{}',
-      profile: { fingerprint: fp, claimed_name: '', bio: '', location: '', website: '', avatar_base64: '', wallets: {}, socials: {}, has_mlkem: true, version: '3', timestamp: '1' } });
+    // New DHT (P6b): a found profile carries the number and end of its record.
+    const profile = fp => ({ outcome: 'found', why: 'none', record: '{}',
+      profile: { fingerprint: fp, seq: '1791500000', end: '0', claimed_name: '', bio: '', location: '', website: '', avatar_base64: '', wallets: {}, socials: {}, has_mlkem: true, version: '3', timestamp: '1' } });
     const day = (d, messages = []) => ({ outcome: messages.length ? 'found' : 'empty', why: 'none', day: d, blob: messages.length ? 'ab'.repeat(32) : undefined, unchanged: false, dropped: '0', other: '0', messages });
     window.__sent = []; window.__unknown = [];
     const answers = {
       nc_unlock: () => ({ fingerprint: OWN, fresh: false }),
       nc_profile_get: args => profile(args[0]),
       nc_contacts_get: () => ({ outcome: 'found', why: 'none', invalid: '0', timestamp: '1', contacts: [{ fp: B, salt: SALT }] }),
-      nc_contacts_add: () => ({ status: 'unchanged', outcome: 'found', why: 'none', created: false, count_before: '1', count_after: '1', salt_kept: '0', put_rc: 0 }),
-      nc_requests_get: () => { window.__requestReads = (window.__requestReads || 0) + 1; return { outcome: 'empty', why: 'none', partial: true, truncated: false, dropped: {}, requests: [] }; },
+      nc_contacts_add: () => ({ status: 'unchanged', outcome: 'found', why: 'none', created: false, count_before: '1', count_after: '1', salt_kept: '0', read_seq: '1', put_rc: 0, put: { outcome: 'could_not', stored_by: 0, asked: 0, reason: 'none', seq: '0', end: '0', retried: false } }),
+      nc_requests_get: () => { window.__requestReads = (window.__requestReads || 0) + 1; return { outcome: 'empty', why: 'none', pages: 1, expired: 0, dropped: {}, requests: [] }; },
       nc_salt_reconcile: () => ({ status: 'nothing_to_write', outcome: 'found', why: 'none', wrong_pair: '0', choice: 'keep_local', salt: SALT, put_rc: 0 }),
       nc_contact_reads: args => ({ contacts: JSON.parse(args[0]).map(c => ({ ack: { outcome: 'empty', why: 'none' }, days: c.days.map(x => day(x.day, x.day === TODAY ? inbox : [])) })) }),
       nc_outbox_send: args => { window.__sent.push(JSON.parse(args[2]).map(m => m.text)); return { day: TODAY, alg: 1, count: String(JSON.parse(args[2]).length) }; },

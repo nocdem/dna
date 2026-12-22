@@ -13,17 +13,28 @@
 #   cmake .. && make && ctest --output-on-failure
 #
 # Tests (what each proves is in its file header):
-#   test_nc_classify     R0 classifier matrix + server list + salt choice (pure)
+#   test_nc_classify     the K2 labels and keys of the new DHT (plan 4.2, 7.3)
+#                        against hand-written hex and a locally computed
+#                        SHA3-512; the classifier of a dget answer (found /
+#                        empty / unavailable, with the reason); server list +
+#                        salt choice (pure)
 #   test_nc_wire         request / acceptance / cancel bytes: deserialize +
 #                        fingerprint + signature over the codec's signing
 #                        preimage; outbox blob decrypt
 #                        + authorship; alg selection; salt packet v1;
 #                        contact-list blob read as the app's fetch does; ACK
 #                        value; key derivation (pure, no network)
-#   test_nc_fault_matrix R0 against a fake node over real tier-2: timeout,
-#                        empty, bad signature, wrong owner, undecodable — no
-#                        PUT on UNREADABLE; Q1 create gate; KEY_OWNED = taken;
-#                        the same gates for the contact list and the salt
+#   test_nc_fault_matrix the read and the signed store against a fake node on
+#                        the new DHT (the node's secret connection and the
+#                        library's dput / dget frames): every outcome and
+#                        reason of a read and of a store; no store after an
+#                        unreadable read; Q1 create gate; STALE read again
+#                        and signed above the record read; withdrawal with
+#                        the same end; OPEN keys read to the end of the
+#                        cursor; the same gates for the contact list and the
+#                        salt. (Replaces the tier-2 fake node of R0; the
+#                        "address taken" cases have no equivalent: a key
+#                        now holds the writer's own fingerprint, plan 4.2.)
 #   test_nc_history      NC-4a at-rest history crypto: NIST HMAC-SHA3-256
 #                        KAT, root = app SQLCipher derivation, HKDF key,
 #                        AES-GCM records, AAD framing, invocation budget
@@ -113,6 +124,7 @@ set(NC_SOURCES
   ${CONNECT_DIR}/nc_history.c
   ${CONNECT_DIR}/nc_contactlist.c
   ${CONNECT_DIR}/nc_group.c
+  ${CONNECT_DIR}/nc_group_net.c
   # P1 rules (design 2026-10-12-connect-core-p1-rules-design.md rev 2)
   ${CONNECT_DIR}/nc_jsjson.c
   ${CONNECT_DIR}/nc_payload.c
@@ -141,6 +153,9 @@ set(NC_SOURCES
   ${ROOT}/nodus/src/protocol/nodus_cbor.c
   ${ROOT}/nodus/src/protocol/nodus_wire.c
   ${ROOT}/nodus/src/core/nodus_value.c
+  # the new DHT's record and client wire (same files as the wasm build)
+  ${ROOT}/nodus/src/kad/kad_record.c
+  ${ROOT}/nodus/src/kad/kad_client_wire.c
   ${ROOT}/nodus/src/crypto/nodus_sign.c
   ${ROOT}/nodus/src/crypto/nodus_identity.c
   ${ROOT}/nodus/src/crypto/nodus_channel_crypto.c
@@ -210,6 +225,9 @@ foreach(t test_nc_classify test_nc_wire test_nc_fault_matrix)
   target_compile_options(${t} PRIVATE -Wall -Wextra -Wno-unused-parameter -Werror)
   add_test(NAME ${t} COMMAND ${t})
 endforeach()
+# The fake node of test_nc_fault_matrix attaches the secret-connection
+# responder through the shared test helper of the node tests.
+target_include_directories(test_nc_fault_matrix PRIVATE ${ROOT}/nodus/tests)
 
 # NC-4a: the app's SQLCipher key derivation is compiled in to compare the
 # history root against it; no SQLCipher library is linked — the unit's

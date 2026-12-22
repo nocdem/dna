@@ -53,17 +53,21 @@
 //     fingerprint) and its keys are held as after a read; `name` (the
 //     verified name of that read, or '') is kept only if it is still the
 //     record's registered name. Rejects when the record fails.
-//   core.profileUpdate(patch, { firstOk }?) -> { status, read, created, putRc, version }
+//   core.profileUpdate(patch, { firstOk }?) -> { status, read, created, putRc,
+//       put, readSeq, version }
 //     firstOk (default false): an EMPTY read may create the FIRST profile —
 //     the page passes it when this device never saw the own profile on the
 //     network (ui/text.js firstRecordAllowed; W-04, nc_wasm.c first_begin).
 //     status 'published' | 'wait' (nothing written: retry later) |
-//     'taken' (the key is owned by someone else: terminal, show "profile
-//     address taken", never retry) | 'failed' | 'bad_patch'.
-//   core.requestsFetch() -> { outcome, why, partial: true, dropped, requests }
+//     'failed' (put: how the store ended) | 'bad_patch'. put (plan 4.7):
+//     { outcome: 'stored' | 'stale' | 'not_stored' | 'refused' | 'could_not',
+//       stored_by, asked, reason, seq, end, retried }. readSeq: the sequence
+//     number of the record the change was applied to.
+//   core.requestsFetch() -> { outcome, why, pages, expired, dropped, requests }
 //     requests[i]: { sender, claimed_name (never show as a name), message,
-//     timestamp, expiry, salt (hex | null), acceptance }. A get_all answer is
-//     never complete (design §6.4 F5).
+//     timestamp, expiry, salt (hex | null), acceptance }. The request box is
+//     an OPEN key read from the returned cursor until "more" is false (plan
+//     9.3a); a read cut short is 'unreadable', never a shorter list.
 //   core.requestSend(fp, message) -> { salt }   store salt as pending-outgoing
 //   core.requestAccept(fp, saltHex | null)      the app's ACCEPT (F3)
 //   core.requestCancel(fp)                      withdraw own request
@@ -81,10 +85,17 @@
 //     contacts: [{ fp, salt | null }] }   the own list; 'empty' is NOT proof
 //     of absence
 //   core.contactsAdd([{ fp, salt? }], { firstOk }?) -> { status, outcome, why, created,
-//     countBefore, countAfter, saltKept, putRc }   MERGE ONLY into the list
-//     read in the same call: status 'published' | 'unchanged' | 'wait'
-//     (unreadable, or empty without firstOk) | 'taken' (terminal) |
-//     'failed' | 'refused'. firstOk: as profileUpdate, for the own list.
+//     countBefore, countAfter, saltKept, putRc, put, readSeq }   MERGE ONLY
+//     into the list read in the same call: status 'published' | 'unchanged'
+//     | 'wait' (unreadable, or empty without firstOk) | 'failed' | 'refused'
+//     (put: as profileUpdate). firstOk: as profileUpdate, for the own list.
+//   core.ownSet({ named, floor, renewList })   synchronous: what the page
+//     knows about the own account before the writes of the profile, list and
+//     group records (nc_wasm.c nc_own_set): `named` true only when the own
+//     chain name was read and is not empty (then "no end" may be signed),
+//     `floor` the highest own profile sequence number this device has seen or
+//     signed, `renewList` true when the own list has less than 10 days left
+//     (the next contactsAdd stores the union again).
 //   core.dayToday() -> '<unix day>'             synchronous
 //   core.outboxPublish(fp, saltHex, [{ seq, ts, text }]) -> { day, alg, count }
 //     one 1:1 message send: the WHOLE pending set for that contact for today
@@ -159,16 +170,17 @@
 //   network (ONE gated step each; the writes read the own row first, in the
 //   same call — nc_wasm.c nc_group_put / nc_group_bucket_send):
 //     core.groupGet({ purpose, gid, secret, x, owner }) -> { outcome, why,
-//       foreign, data? }   purpose 'head' | 'packet' | 'record'
+//       data? }   purpose 'head' | 'packet' | 'record'
 //     core.groupPut({ purpose, gid, secret, x, value: Uint8Array }) ->
 //       { status: 'published' | 'unchanged' | 'wait' | 'stale' |
-//         'conflict' | 'taken' | 'failed', outcome, why, putRc }
+//         'conflict' | 'no_name' (the owner has no chain name: a group
+//         record has no end, plan 7.3) | 'failed', outcome, why, putRc, put }
 //     core.groupBucketSend({ gid, salt, v, day, items: [itemHex] }) ->
 //       { status: 'published' | 'unchanged' | 'wait' | 'refused' | 'full' |
 //         'failed', ids: [message_id] }   items: EVERY own item this device
 //       keeps for that bucket
 //     core.groupBucketFetch({ gid, salt, v, day, key }) -> { outcome, why,
-//       truncated, dropped, buckets: [{ owner, status, sender?, messages:
+//       pages, expired, dropped, buckets: [{ owner, status, sender?, messages:
 //       [{ messageId, timestampMs, status, text? }] }] }
 //   Large inputs (a packet, a bucket's items) cross through the module's
 //   heap input buffer (nc_group_in_alloc), filled and consumed in ONE queue
@@ -450,7 +462,7 @@ export function createNodusConnectCore({ nodus } = {}) {
       if (!patch || typeof patch !== 'object') throw new Error('Invalid profile edit.');
       b.check(await b.call('nc_profile_update', ['string', 'number'], [JSON.stringify(patch), firstOk === true ? 1 : 0]));
       const r = b.result();
-      return { status: r.status, read: r.read, created: r.created, putRc: r.put_rc, version: r.version };
+      return { status: r.status, read: r.read, created: r.created, putRc: r.put_rc, put: r.put, readSeq: r.read_seq, version: r.version };
     }),
     requestsFetch: op(async b => { b.check(await b.call('nc_requests_get')); return b.result(); }),
     requestSend: op(async (b, who, message = '') => {
@@ -464,11 +476,12 @@ export function createNodusConnectCore({ nodus } = {}) {
     saltReconcile: op(async (b, who, localHex = null) => {
       b.check(await b.call('nc_salt_reconcile', ['string', 'string'], [fp(who), salt(localHex, { optional: true })]));
       const r = b.result();
-      return { status: r.status, outcome: r.outcome, why: r.why, choice: r.choice, salt: r.salt, putRc: r.put_rc };
+      return { status: r.status, outcome: r.outcome, why: r.why, choice: r.choice, salt: r.salt, putRc: r.put_rc, put: r.put };
     }),
     contactsGet: op(async b => { b.check(await b.call('nc_contacts_get')); return b.result(); }),
     contactsAdd: op(async (b, entries, { firstOk = false } = {}) => {
-      if (!Array.isArray(entries) || entries.length === 0 || entries.length > 4096) throw new Error('Invalid contact list.');
+      // [] is taken by the module only to renew the list as it is (ownSet renewList)
+      if (!Array.isArray(entries) || entries.length > 4096) throw new Error('Invalid contact list.');
       const list = entries.map(e => {
         if (!e) throw new Error('Invalid contact list.');
         return { fp: fp(e.fp), salt: salt(e.salt, { optional: true }) || null };
@@ -476,7 +489,8 @@ export function createNodusConnectCore({ nodus } = {}) {
       b.check(await b.call('nc_contacts_add', ['string', 'number'], [JSON.stringify(list), firstOk === true ? 1 : 0]));
       const r = b.result();
       return { status: r.status, outcome: r.outcome, why: r.why, created: r.created,
-        countBefore: r.count_before, countAfter: r.count_after, saltKept: r.salt_kept, putRc: r.put_rc };
+        countBefore: r.count_before, countAfter: r.count_after, saltKept: r.salt_kept, putRc: r.put_rc,
+        put: r.put, readSeq: r.read_seq };
     }),
     saltPick(localHex = null, dhtHex = null) {
       return sync(b => {
@@ -485,6 +499,16 @@ export function createNodusConnectCore({ nodus } = {}) {
       });
     },
     dayToday() { return sync(b => b.str('nc_day_today')); },
+    // What the page knows about the own account, given before the writes of
+    // the own profile, contact list and group records (nc_wasm.c nc_own_set):
+    // `named` true only when the own chain name was READ and is not empty
+    // (a record may then be signed with "no end", plan 7.3 L8); `floor` the
+    // highest sequence number of the own profile this device has seen or
+    // signed (decimal string, '' for none; plan 4.10 item 2).
+    ownSet({ named = false, floor = '', renewList = false } = {}) {
+      if (floor !== '' && !U64.test(String(floor))) throw new Error('Invalid sequence number.');
+      return sync(b => { b.check(b.num('nc_own_set', ['number', 'string', 'number'], [named === true ? 1 : 0, String(floor), renewList === true ? 1 : 0])); return {}; });
+    },
     outboxPublish: op(async (b, who, saltHex, messages) => {
       if (!Array.isArray(messages) || messages.length === 0 || messages.length > 1000) throw new Error('Invalid message list.');
       const list = messages.map(m => {
@@ -652,7 +676,7 @@ export function createNodusConnectCore({ nodus } = {}) {
       putIn(b, value);
       b.check(await b.call('nc_group_put', ['number', 'string', 'string', 'string'], args));
       const r = b.result();
-      return { status: r.status, outcome: r.outcome, why: r.why, foreign: r.foreign, putRc: r.put_rc };
+      return { status: r.status, outcome: r.outcome, why: r.why, putRc: r.put_rc, put: r.put };
     }),
     groupBucketSend: op(async (b, { gid, salt: saltV, v, day, items } = {}) => {
       if (!Array.isArray(items) || items.length === 0 || items.length > 100) throw new Error('Invalid group message list.');
@@ -664,7 +688,7 @@ export function createNodusConnectCore({ nodus } = {}) {
       putIn(b, all);
       b.check(await b.call('nc_group_bucket_send', ['string', 'string', 'string', 'string'], args));
       const r = b.result();
-      return { status: r.status, outcome: r.outcome, why: r.why, count: r.count, putRc: r.put_rc, ids: Array.isArray(r.ids) ? r.ids : [] };
+      return { status: r.status, outcome: r.outcome, why: r.why, count: r.count, putRc: r.put_rc, put: r.put, ids: Array.isArray(r.ids) ? r.ids : [] };
     }),
     groupBucketFetch: op(async (b, { gid, salt: saltV, v, day, key } = {}) => {
       b.check(await b.call('nc_group_bucket_fetch', ['string', 'string', 'string', 'string', 'string'],
@@ -674,7 +698,7 @@ export function createNodusConnectCore({ nodus } = {}) {
         owner: e.owner, status: e.status, sender: e.sender,
         messages: (e.messages || []).map(m => ({ messageId: m.message_id, timestampMs: m.timestamp_ms, status: m.status, text: m.status === 'ok' && typeof m.text_hex === 'string' ? hexToText(m.text_hex) : undefined }))
       }));
-      return { outcome: r.outcome, why: r.why, truncated: r.truncated === true, dropped: r.dropped, buckets };
+      return { outcome: r.outcome, why: r.why, pages: r.pages, expired: r.expired, dropped: r.dropped, buckets };
     }),
     lock
   };

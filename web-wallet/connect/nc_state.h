@@ -115,7 +115,14 @@
  *      "declined":[<"fp"> | {"fp":…,"at":"N"}, …],
  *      "vaults":{"<addr>":{"id":"v…","at":"N"},…},
  *      "groups":{"<gid>":{"id":"g…","at":"N"},…},
- *      "net":{"v":1[,"seenOwn":{["profile":"N"][,"list":"N"]}][,"listTaken":true]}}
+ *      "net":{"v":1[,"seenOwn":{["profile":"N"][,"list":"N"]}]
+ *             [,"own":{["gen":"N"][,"profileSeq":"N"][,"profileEnd":"N"][,"listEnd":"N"]}]
+ *             [,"listTaken":true]}}
+ *   "own" (new DHT, docs/plans/approved/2026-12-22-new-dht-kademlia.md 4.10,
+ *   7.3, 9.3; store.js OWN_KEYS): the network generation of this build the
+ *   state last ran against, the highest own-profile sequence number seen or
+ *   signed, and the end times of the own profile and list; each a U64 text, an
+ *   unknown key or a non-U64 value is the checkState refusal.
  *   known ID ('c' + 20 digits):
  *     {"fp":"<128 hex>"[,"contact":{}][,"pending":{"at":"N"}]
  *      [,"profile":{"id":"p…","at":"N","name":"…"}]
@@ -150,8 +157,9 @@
  *             "map": { "<fp>": "c…", … } }.
  * The canonical v1 object: the keys of emptyState in its order
  * (version, nextSeq, contacts, outgoing, declined, removed, acks, ackSent,
- * profileCache, dmSync, chainNames, chainNoName, vaults, groups, seenOwn)
- * then "listTaken": true when set; contacts {fp, salt (hex | null),
+ * profileCache, dmSync, chainNames, chainNoName, vaults, groups, seenOwn),
+ * then "own" when the header holds it (a state that never had the key loads
+ * back byte-identical to the older release's), then "listTaken": true when set; contacts {fp, salt (hex | null),
  * listed} and outgoing {fp, salt (hex | null), at}, both in ascending id
  * order, as are the per-ID maps. Because LOAD is checked by re-projection,
  * v1 -> v2 -> v1 is the identity on this canonical form (§2.1), and

@@ -68,14 +68,15 @@ try {
           num: name => {
             if (name === 'nc_words_alloc') return 64;
             if (name === 'nc_lock') return 0;
+            if (name === 'nc_own_set') { result = {}; return 0; }
             throw new Error(`Unexpected local export: ${name}`);
           },
           str: name => name === 'nc_day_today' ? '20735' : JSON.stringify(result),
           call: async (name, types, args = []) => {
             switch (name) {
               case 'nc_unlock': result = { fingerprint: owner, fresh: false }; break;
-              case 'nc_profile_get': result = { outcome: 'found', profile: { fingerprint: args[0], has_mlkem: true } }; break;
-              case 'nc_contacts_get': result = { outcome: 'found', contacts: structuredClone(network.contacts[owner] || []) }; break;
+              case 'nc_profile_get': result = { outcome: 'found', profile: { fingerprint: args[0], has_mlkem: true, seq: '1791500000', end: '0' } }; break;
+              case 'nc_contacts_get': result = { outcome: 'found', contacts: structuredClone(network.contacts[owner] || []), seq: '1791500000', end: '0' }; break;
               case 'nc_requests_get': result = { outcome: 'found', requests: structuredClone(network.inbox[owner] || []) }; break;
               case 'nc_request_new':
               case 'nc_request_approve':

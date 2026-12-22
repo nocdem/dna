@@ -12,6 +12,7 @@
 // indexedDB.deleteDatabase (the request's events only, not a database).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   databaseNameForVault, messageRecordId, plaintextBytes, parsePlaintext, PLAINTEXT_MAX,
   encodeRecord, decodeRecord, encodeCounter, decodeCounter, nextCounter, budgetAllows, MAX_INVOCATIONS,
@@ -27,7 +28,9 @@ import {
   needFullSync, fullDays, SMART_SYNC_FULL_SECONDS, contactNeedsFullSync, contactDays, checkOrder, profileFresh, PROFILE_CACHE_SECONDS,
   CHECK_STAGES, updatingStageText, checkingContactsText, roundStartLine, stageLine, stageStartLine, contactStartLine, contactStepLine,
   saltShortText, daysRead, contactLine, roundDoneLine, removeContact,
-  ownRecordSeen, firstRecordAllowed, markOwnRecordSeen
+  ownRecordSeen, firstRecordAllowed, markOwnRecordSeen,
+  NETWORK_GENERATION, applyNetworkGeneration, ownProfileFloor, rememberOwnProfileSeq, rememberOwnEnd,
+  ownRecordEnded, ownRecordRenewalDue, putFailureText, contactListStatusText, offerMissingContacts, profileAgainPatch
 } from '../src/connect/ui/text.js';
 import { scrubLogText } from '../src/session-log.js';
 import {
@@ -308,11 +311,22 @@ test('websites are links only for https: URLs', () => {
   assert.throws(() => profilePatch({ bio: 5 }));
 });
 
-test('profile statuses are plain words; "taken" says it cannot be changed here', () => {
-  assert.match(profileStatusText('taken'), /cannot be changed/);
+// New DHT (plan 4.2 K2, 7.5): a key is the writer's own, so there is no
+// "address taken" status any more (it was an old-behaviour assertion:
+// profileStatusText('taken') said "cannot be changed"); a store that did not
+// go through says "could not store" with nothing lost, and a refusal as too
+// long for a record signed at the limit says "check the clock" (plan 7.5).
+test('profile statuses are plain words; a failed store says so, a clock too far ahead says check the clock', () => {
   assert.match(profileStatusText('wait'), /nothing was changed/);
-  for (const s of ['published', 'wait', 'taken', 'failed', 'bad_patch', undefined]) {
+  assert.match(profileStatusText('failed', { outcome: 'not_stored', reason: 'node_full' }), /could not be saved on the network/);
+  assert.doesNotMatch(profileStatusText('failed', { outcome: 'not_stored', reason: 'node_full' }), /tried again/, 'an edit is not repeated by itself, so it is not promised');
+  assert.match(profileStatusText('failed', { outcome: 'not_stored', reason: 'node_full' }), /Nothing was lost/);
+  assert.match(profileStatusText('failed', { outcome: 'refused', reason: 'life_too_long' }), /Check the clock of this device/);
+  assert.doesNotMatch(profileStatusText('failed', { outcome: 'refused', reason: 'invalid' }), /clock/i);
+  assert.equal(profileStatusText('taken'), 'Saving failed. Try again later.', 'the old status is no longer known');
+  for (const s of ['published', 'wait', 'failed', 'bad_patch', undefined]) {
     assert.doesNotMatch(profileStatusText(s), /DHT|fingerprint|salt|nonce|EXCLUSIVE/i);
+    assert.doesNotMatch(profileStatusText(s, { outcome: 'refused', reason: 'life_too_long', stored_by: 0, asked: 3 }), /\d|DHT|reason|code/i, 'plain words: no codes, no counts');
   }
 });
 
@@ -1064,6 +1078,165 @@ test('first records: the saved state keeps seenOwn and refuses a damaged one', (
     const v = emptyState(); v.seenOwn = bad;
     assert.throws(() => checkState(v), StorageError, JSON.stringify(bad));
   }
+});
+
+// ── the new network (docs/plans/approved/2026-12-22-new-dht-kademlia.md 9.3,
+// 7.3 L10, 4.10 item 2; package P6b) ─────────────────────────────────────
+// What these prove: the clean start (applyNetworkGeneration), the own-profile
+// number and end memory, renewal and "ended", and the plain-words messages.
+// Build flags / environment: none. They leave nothing behind. How they can
+// lie: they run the page's pure helpers on objects they build; that the page
+// calls them in the right order is checked by test/browser-messages.js.
+function todaysReleaseState(own) {
+  // a state as the release before this one saved it: no `own` key at all
+  const s = emptyState(); delete s.own;
+  s.seenOwn = { profile: '1791500000', list: '1791500001' };
+  s.contacts.push({ fp: 'aa'.repeat(64), salt: 'bb'.repeat(32), listed: true }, { fp: 'cc'.repeat(64), salt: null, listed: true });
+  s.profileCache[own] = { id: 'p' + '1'.padStart(20, '0'), at: '5', name: 'me' };
+  s.profileCache['aa'.repeat(64)] = { id: 'p' + '2'.padStart(20, '0'), at: '5', name: 'a' };
+  s.acks['aa'.repeat(64)] = '100'; s.ackSent['aa'.repeat(64)] = '90'; s.dmSync['aa'.repeat(64)] = '200';
+  s.removed.push('dd'.repeat(64)); s.listTaken = true;
+  return s;
+}
+test('clean start: a state of the release before runs the reset once and keeps contacts, history and keys', () => {
+  const own = 'ab'.repeat(64);
+  const s = checkState(todaysReleaseState(own));
+  assert.deepEqual(s.own, {}, 'an old state gets the default');
+  assert.equal(applyNetworkGeneration(s), true, 'the first run against this generation resets');
+  // the list of plan 9.3 — the three items that have a field in this state.
+  // The fourth, publications waiting for the old network, has none: what waits
+  // is read from the message history (hasUndelivered), which stays
+  assert.deepEqual(s.seenOwn, {}, 'the memory that the own profile and list were seen');
+  assert.ok(s.contacts.every(c => c.listed === false), 'the per-contact "is in the network list" flag');
+  assert.deepEqual(s.profileCache, {}, 'cached network copies of profiles');
+  assert.equal(s.listTaken, undefined);
+  assert.equal(s.own.gen, NETWORK_GENERATION);
+  // what stays
+  assert.deepEqual(s.contacts.map(c => c.fp), ['aa'.repeat(64), 'cc'.repeat(64)]);
+  assert.equal(s.contacts[0].salt, 'bb'.repeat(32), 'the contact and its salt');
+  assert.deepEqual(s.removed, ['dd'.repeat(64)]);
+  assert.equal(s.acks['aa'.repeat(64)], '100'); assert.equal(s.ackSent['aa'.repeat(64)], '90'); assert.equal(s.dmSync['aa'.repeat(64)], '200');
+  // once: the second run does nothing, and a first record is allowed again
+  assert.equal(applyNetworkGeneration(s), false);
+  assert.equal(firstRecordAllowed(s, own, 'profile'), true, 'after the reset an EMPTY may create the profile');
+  assert.equal(firstRecordAllowed(s, own, 'list'), true);
+  assert.doesNotThrow(() => checkState(structuredClone(s)), 'the reset state is a valid saved state');
+  // a state of ANOTHER generation resets again; the number is the build's, never a node's
+  const other = structuredClone(s); other.own.gen = String(BigInt(NETWORK_GENERATION) + 1n);
+  other.seenOwn = { profile: '1' };
+  assert.equal(applyNetworkGeneration(other), true);
+  assert.deepEqual(other.seenOwn, {});
+  assert.equal(other.own.gen, NETWORK_GENERATION);
+});
+
+// The state of the release before, as the C loader (nc_state_load_json)
+// answers it: the shared vector test/vectors/connect-state/load.json
+// ("a state saved by the release before ...") is checked byte for byte by the
+// native test_nc_state and, with the wasm, by test/connect-state-wasm.test.js;
+// its expected v1 object is what the page gets from store.js on open. Here
+// that object goes on through checkState and the reset. How it can lie: the
+// vector's expected state is only as good as those two byte-for-byte runs.
+test('clean start through the load path: the loaded state of the release before resets once and keeps contact, salt and kept keys', () => {
+  const vectors = JSON.parse(readFileSync(new URL('./vectors/connect-state/load.json', import.meta.url), 'utf8'));
+  const v = vectors.find(x => x.kind === 'load' && x.name.startsWith('a state saved by the release before'));
+  assert.ok(v, 'the vector exists');
+  const OWN = '1'.repeat(128), A = 'a'.repeat(128), SA = 'a'.repeat(64);
+  const text = v.expect.state.replaceAll('#1#', OWN).replaceAll('#A#', A).replaceAll('#SA#', SA).replaceAll('#p3#', 'p00000000000000000003');
+  const loaded = checkState(JSON.parse(text));
+  assert.equal(loaded.contacts[0].listed, true);
+  assert.equal(loaded.seenOwn.profile, '1700000002');
+  assert.deepEqual(loaded.own, {}, 'no own key in the old state: the default');
+  assert.equal(applyNetworkGeneration(loaded), true);
+  assert.deepEqual(loaded.seenOwn, {});
+  assert.equal(loaded.contacts.length, 1);
+  assert.equal(loaded.contacts[0].fp, A);
+  assert.equal(loaded.contacts[0].salt, SA, 'the contact and its salt stay');
+  assert.equal(loaded.contacts[0].listed, false, 'the contact is offered to the new, empty network list');
+  assert.deepEqual(loaded.profileCache, {});
+  assert.equal(firstRecordAllowed(loaded, OWN, 'profile'), true);
+  assert.equal(firstRecordAllowed(loaded, OWN, 'list'), true);
+  assert.equal(applyNetworkGeneration(loaded), false, 'once');
+  const own = vectors.find(x => x.kind === 'load' && x.name.startsWith('own in the header net'));
+  const kept = checkState(JSON.parse(own.expect.state));
+  assert.deepEqual(kept.own, { gen: '1', profileSeq: '7' });
+  assert.equal(applyNetworkGeneration(kept, '1'), false, 'a state already at this generation is not reset again');
+});
+
+test('own profile number: only goes up, and a remembered number is the floor', () => {
+  const s = emptyState();
+  assert.equal(ownProfileFloor(s), '');
+  assert.equal(rememberOwnProfileSeq(s, '1794000000'), true);
+  assert.equal(rememberOwnProfileSeq(s, '1793999999'), false, 'a lower number is never taken');
+  assert.equal(rememberOwnProfileSeq(s, '1794000000'), false);
+  assert.equal(rememberOwnProfileSeq(s, 'x'), false);
+  assert.equal(rememberOwnProfileSeq(s, '0'), false);
+  assert.equal(ownProfileFloor(s), '1794000000');
+  assert.equal(rememberOwnProfileSeq(s, '1794000001'), true);
+  assert.equal(ownProfileFloor(s), '1794000001');
+  const bad = emptyState(); bad.own = { gen: 'x' };
+  assert.throws(() => checkState(bad), StorageError);
+  const unknown = emptyState(); unknown.own = { other: '1' };
+  assert.throws(() => checkState(unknown), StorageError);
+});
+
+test('end times: renewal when less than 10 days remain; after the end an EMPTY is expected and the record is created again', () => {
+  const own = 'ab'.repeat(64), DAY = 86400, now = 1791500000;
+  const s = emptyState(); s.seenOwn = { profile: '1', list: '1' };
+  assert.equal(ownRecordRenewalDue(s, 'profile', String(now)), false, 'no end remembered');
+  assert.equal(rememberOwnEnd(s, 'profile', String(now + 30 * DAY - 3600)), true);
+  assert.equal(rememberOwnEnd(s, 'profile', String(now + 30 * DAY - 3600)), false);
+  assert.equal(ownRecordRenewalDue(s, 'profile', String(now)), false, 'about 30 days remain');
+  assert.equal(ownRecordRenewalDue(s, 'profile', String(now + 20 * DAY - 3601)), false, 'just over 10 days remain');
+  assert.equal(ownRecordRenewalDue(s, 'profile', String(now + 20 * DAY)), true, 'less than 10 days remain');
+  assert.equal(ownRecordRenewalDue(s, 'profile', String(now + 30 * DAY)), false, 'ended: that is creation, not renewal');
+  assert.equal(ownRecordEnded(s, 'profile', String(now + 30 * DAY - 3600)), true, 'at the end time it is gone');
+  assert.equal(ownRecordEnded(s, 'profile', String(now + 30 * DAY - 3601)), false);
+  // after the end an EMPTY answer is expected: seen memory no longer blocks the first record
+  assert.equal(firstRecordAllowed(s, own, 'profile', String(now)), false, 'before the end: EMPTY is a wrong answer');
+  assert.equal(firstRecordAllowed(s, own, 'profile', String(now + 30 * DAY)), true, 'after the end: created again');
+  assert.equal(firstRecordAllowed(s, own, 'list', String(now + 30 * DAY)), false, 'the list has no remembered end: unchanged rule');
+  // "no end" (a name): never renewed, never expected EMPTY
+  rememberOwnEnd(s, 'list', '0');
+  assert.equal(ownRecordRenewalDue(s, 'list', String(now + 400 * DAY)), false);
+  assert.equal(ownRecordEnded(s, 'list', String(now + 400 * DAY)), false);
+  assert.equal(firstRecordAllowed(s, own, 'list', String(now + 400 * DAY)), false);
+  assert.equal(rememberOwnEnd(s, 'salt', '1'), false);
+  assert.equal(rememberOwnEnd(s, 'list', 'soon'), false);
+});
+
+test('messages: "check the clock" only for a refusal as too long; "could not store" otherwise; plain words', () => {
+  assert.match(putFailureText({ outcome: 'refused', reason: 'life_too_long' }), /^Check the clock of this device\./);
+  for (const put of [undefined, { outcome: 'not_stored', reason: 'node_full' }, { outcome: 'not_stored', reason: 'owner_full' },
+    { outcome: 'refused', reason: 'invalid' }, { outcome: 'could_not', reason: 'none' }, { outcome: 'stale', reason: 'none' }]) {
+    const text = putFailureText(put);
+    assert.match(text, /^Could not store this on the network right now\./);
+    assert.match(text, /Nothing was lost; it stays on this device and will be tried again\./);
+  }
+  assert.doesNotMatch(putFailureText({ outcome: 'refused', reason: 'life_too_long', stored_by: 0, asked: 3 }), /\d/, 'no counts, no codes');
+  for (const outcome of ['refused', 'not_stored'])        // this node's word, or that of the nodes asked
+    assert.match(putFailureText({ outcome, reason: 'life_too_long', end: '1796591999' }), /^Check the clock/, 'a record signed at the limit, with an end');
+  assert.match(putFailureText({ outcome: 'refused', reason: 'life_too_long', end: '0' }), /^Could not store/, 'a record with no end refused as too long is not a clock problem');
+  assert.match(contactListStatusText('failed', { outcome: 'refused', reason: 'life_too_long' }), /Check the clock/);
+  assert.match(contactListStatusText('failed', { outcome: 'not_stored' }), /Nothing was lost/);
+  assert.equal(contactListStatusText('taken'), 'Your contact list could not be updated on the network. It will be tried again.');
+});
+
+test('contacts are compared with a fetched list by content (plan 4.10 item 1)', () => {
+  const A = 'aa'.repeat(64), B = 'bb'.repeat(64), C = 'cc'.repeat(64);
+  const s = { contacts: [{ fp: A, salt: '1', listed: true }, { fp: B, salt: null, listed: true }, { fp: C, salt: '3', listed: false }] };
+  assert.equal(offerMissingContacts(s, [{ fp: A, salt: '1' }, { fp: B }]), false, 'the list has what this device has');
+  assert.equal(offerMissingContacts(s, [{ fp: A, salt: null }, { fp: B, salt: '9' }]), true);
+  assert.deepEqual(s.contacts.map(c => c.listed), [false, true, false], 'the salt is missing there; a salt only the list has is no reason');
+  assert.equal(offerMissingContacts(s, []), true);
+  assert.deepEqual(s.contacts.map(c => c.listed), [false, false, false]);
+});
+
+test('a profile whose end has passed is made again from what the device kept (plan 4.8 rule 5)', () => {
+  assert.deepEqual(profileAgainPatch(null), {});
+  assert.deepEqual(profileAgainPatch({ fingerprint: 'x', name: 'n', claimed_name: 'n', seq: '1', end: '2', has_mlkem: true, bio: 'b', location: '', website: 'https://a.b',
+    avatar_base64: 'QQ==', wallets: { eth: '0x1', sol: '', other: 'x' }, socials: { x: '@a' } }),
+  { bio: 'b', website: 'https://a.b', avatar_base64: 'QQ==', wallets: { eth: '0x1' }, socials: { x: '@a' } }, 'only the fields an edit may carry');
+  assert.deepEqual(profileAgainPatch({ bio: 5, wallets: {}, socials: null }), {});
 });
 
 // Web 0.1.89: only https links become clickable; trailing punctuation stays

@@ -31,19 +31,13 @@
 /* dht_salt_agreement.c salt_agreement_fetch_internal: "Max 16 valid values" */
 #define NC_SALT_MAX_VALID 16
 
-/* salt_agreement_make_key gives a hex string; nodus_ops_get_all_str /
- * nodus_ops_put_str hash that string (nodus_ops.c hash_str). */
-static int salt_key(const char *my_fp, const char *peer_fp, nodus_key_t *key) {
-    char key_hex[300];
-    if (salt_agreement_make_key(my_fp, peer_fp, key_hex, sizeof(key_hex)) != 0)
-        return -1;
-    nc_key_str(key_hex, key);
-    return 0;
-}
+/* The key of the pair is the OPEN key nc_addr_salt (plan 7.3, Errata: the
+ * label is SHA3-512 of "<min fp>:<max fp>:salt_agreement", taken once from
+ * the string, not from the hex string salt_agreement_make_key returns). */
 
 void nc_salt_read_clear(nc_salt_read_t *r) {
     if (!r) return;
-    nc_read_all_clear(&r->read);
+    nc_read_clear(&r->read);
     memset(r->salt, 0, sizeof(r->salt));
 }
 
@@ -92,23 +86,39 @@ int nc_salt_read(const nc_ctx_t *ctx, const nc_peer_t *peer,
     if (!ctx || !ctx->keys || !peer) return NC_ERR_ARG;
     const nc_keys_t *keys = ctx->keys;
 
-    nodus_key_t key;
-    if (salt_key(keys->fp, peer->fp, &key) != 0) return NC_ERR_ARG;
-
-    /* G10: only the two parties may write this key. */
-    nodus_key_t owners[2];
-    if (nc_fp_parse(keys->fp, &owners[0]) != 0 ||
-        nc_fp_parse(peer->fp, &owners[1]) != 0)
+    /* G10: only the two parties may write this key. Their two entries are
+     * asked for by writer, in one frame; nothing else on the key is read. */
+    nc_addr_t addrs[2];
+    nc_read_t got[2];
+    if (nc_addr_salt(keys->fp, peer->fp, keys->fp, &addrs[0]) != 0 ||
+        nc_addr_salt(keys->fp, peer->fp, peer->fp, &addrs[1]) != 0)
         return NC_ERR_ARG;
-    nc_read_all(ctx, &key, owners, 2, &out->read);
-    if (out->read.outcome != NC_FOUND) return NC_OK;
+    int rrc = nc_read_owner_many(ctx, addrs, 2, got);
+    if (rrc != NC_OK) return rrc;
+    if (got[0].outcome == NC_UNREADABLE || got[1].outcome == NC_UNREADABLE) {
+        /* one of the two could not be read: never "no agreement" */
+        out->read.outcome = NC_UNREADABLE;
+        out->read.why = got[0].outcome == NC_UNREADABLE ? got[0].why : got[1].why;
+        out->read.node_rc = got[0].outcome == NC_UNREADABLE ? got[0].node_rc
+                                                            : got[1].node_rc;
+        nc_read_clear(&got[0]);
+        nc_read_clear(&got[1]);
+        return NC_OK;
+    }
+    if (got[0].outcome == NC_EMPTY && got[1].outcome == NC_EMPTY) {
+        out->read.outcome = NC_EMPTY;
+        return NC_OK;
+    }
+    out->read.outcome = NC_FOUND;
 
     /* The native collection loop, salt_agreement_fetch_internal, with the
-     * pair binding of nc_salt_packet_check. */
+     * pair binding of nc_salt_packet_check. An empty body is a withdrawn
+     * entry and counts as nothing. */
     uint8_t valid[NC_SALT_MAX_VALID][NC_SALT_LEN];
     size_t n_valid = 0;
-    for (size_t i = 0; i < out->read.count && n_valid < NC_SALT_MAX_VALID; i++) {
-        const nodus_value_t *v = out->read.values[i];
+    for (size_t i = 0; i < 2 && n_valid < NC_SALT_MAX_VALID; i++) {
+        const nc_row_t *v = got[i].outcome == NC_FOUND ? got[i].value : NULL;
+        if (!v || v->data_len == 0) continue;
         uint8_t salt[NC_SALT_LEN];
         nc_salt_pkt_t pk = nc_salt_packet_check(keys, peer, v->data,
                                                 v->data_len, salt);
@@ -121,7 +131,8 @@ int nc_salt_read(const nc_ctx_t *ctx, const nc_peer_t *peer,
     if (out->wrong_pair > 0)
         QGP_LOG_WARN(LOG_TAG, "%zu salt packet(s) signed for another pair "
                      "dropped", out->wrong_pair);
-    nc_read_all_clear(&out->read);
+    nc_read_clear(&got[0]);
+    nc_read_clear(&got[1]);
 
     if (n_valid == 0) { memset(valid, 0, sizeof(valid)); return NC_OK; }
 
@@ -276,22 +287,22 @@ int nc_salt_sync(const nc_ctx_t *ctx, const nc_peer_t *peer,
     }
 
     /* Publish the winner, as salt_agreement_verify does on a mismatch and
-     * on its migration path: PUT EPHEMERAL, SALT_AGREEMENT_TTL, own
-     * value_id (salt_agreement_publish_internal -> nodus_ops_put_str). */
+     * on its migration path: the own entry of the OPEN key, ending 30 days
+     * minus 1 hour from now (L9). */
     uint8_t *packet = NULL;
     size_t len = 0;
     rc = nc_salt_build(ctx->keys, peer, res->chosen, &packet, &len);
     if (rc != NC_OK) return rc;
-    nodus_key_t key;
-    if (salt_key(ctx->keys->fp, peer->fp, &key) != 0) {
+    nc_addr_t addr;
+    if (nc_addr_salt(ctx->keys->fp, peer->fp, NULL, &addr) != 0) {
         free(packet);
         return NC_ERR_ARG;
     }
-    rc = nc_put(ctx, &key, packet, len, NODUS_VALUE_EPHEMERAL,
-                SALT_AGREEMENT_TTL, nodus_identity_value_id(&ctx->keys->id));
+    rc = nc_put_blind(ctx, &addr, packet, len, ctx->now + NC_LIFE_LIMIT_SEC,
+                      &res->put);
     free(packet);
-    res->put_rc = rc;
     if (rc == NC_ERR_CANCELLED) return rc;
-    res->status = rc == 0 ? NC_SALT_SYNC_PUBLISHED : NC_SALT_SYNC_FAILED;
+    res->status = rc == 0 && res->put.outcome == NODUS_DPUT_STORED
+                      ? NC_SALT_SYNC_PUBLISHED : NC_SALT_SYNC_FAILED;
     return NC_OK;
 }

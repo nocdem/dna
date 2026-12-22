@@ -31,21 +31,11 @@
 
 #define LOG_TAG "NC_REQUEST"
 
-/* F6: requests use the codec's value_id (first 16 hex chars of the SENDER
- * fingerprint, big-endian, contact_request_codec.c:58-86) — deliberately not
- * nodus_identity_value_id (first 8 bytes of node_id, little-endian). */
-static uint64_t request_value_id(const char *sender_fp) {
-    return dht_fingerprint_to_value_id(sender_fp);
-}
-
-/* SHA3-512(SHA3-512("<fp>:requests")): dht_generate_requests_inbox_key
- * hashes the string, nodus_ops_put / nodus_ops_get_all hash those 64 bytes
- * again (nodus_ops.c:116-126, :241-256). */
-static void inbox_key(const char *fp, nodus_key_t *key) {
-    uint8_t inbox[64];
-    dht_generate_requests_inbox_key(fp, inbox);
-    nc_key_bytes(inbox, sizeof(inbox), key);
-}
+/* The old value_id (F6) and the double-hashed inbox key are gone: the entry
+ * belongs to its writer by the record itself, one entry per writer
+ * (plan 4.7), and the label is SHA3-512("<fp>:requests") taken once
+ * (nc_addr_requests). dht_generate_requests_inbox_key stays in the codec for
+ * the messenger. */
 
 int nc_request_build(const nc_keys_t *keys, const char *recipient_fp,
                      const char *message, const uint8_t *salt, uint64_t now,
@@ -131,73 +121,74 @@ done:
     return rc;
 }
 
+/* The request is the own entry of the OPEN request box of the recipient
+ * (nc_addr_requests): it ends 7 days from now, as the request's own expiry
+ * does (plan 7.3). */
 static int request_put(const nc_ctx_t *ctx, const char *recipient_fp,
-                       const char *message, const uint8_t *salt) {
+                       const char *message, const uint8_t *salt, nc_put_t *put) {
     if (!ctx || !ctx->keys) return NC_ERR_ARG;
     uint8_t *bytes = NULL;
     size_t len = 0;
+    nc_addr_t addr;
+    if (nc_addr_requests(recipient_fp, NULL, &addr) != 0) return NC_ERR_ARG;
     int rc = nc_request_build(ctx->keys, recipient_fp, message, salt, ctx->now,
                               &bytes, &len);
     if (rc != NC_OK) return rc;
-    nodus_key_t key;
-    inbox_key(recipient_fp, &key);
-    rc = nc_put(ctx, &key, bytes, len, NODUS_VALUE_EPHEMERAL,
-                DHT_CONTACT_REQUEST_DEFAULT_TTL,
-                request_value_id(ctx->keys->fp));
+    nc_put_t local;
+    if (!put) put = &local;
+    rc = nc_put_blind(ctx, &addr, bytes, len, ctx->now + NC_LIFE_WEEK_SEC, put);
     free(bytes);
+    if (rc == 0 && put->outcome != NODUS_DPUT_STORED) rc = NC_ERR_NOT_STORED;
     return rc;
 }
 
 int nc_request_send(const nc_ctx_t *ctx, const char *recipient_fp,
-                    const char *message, const uint8_t *salt) {
-    return request_put(ctx, recipient_fp, message, salt);
+                    const char *message, const uint8_t *salt, nc_put_t *put) {
+    return request_put(ctx, recipient_fp, message, salt, put);
 }
 
 int nc_request_accept(const nc_ctx_t *ctx, const char *requester_fp,
-                      const uint8_t *salt_or_null) {
+                      const uint8_t *salt_or_null, nc_put_t *put) {
     return request_put(ctx, requester_fp, NC_CONTACT_ACCEPTED_MSG,
-                       salt_or_null);
+                       salt_or_null, put);
 }
 
-int nc_request_cancel(const nc_ctx_t *ctx, const char *recipient_fp) {
+int nc_request_cancel(const nc_ctx_t *ctx, const char *recipient_fp,
+                      nc_put_t *put) {
     if (!ctx || !ctx->keys) return NC_ERR_ARG;
-    nodus_key_t chk;
-    if (nc_fp_parse(recipient_fp, &chk) != 0) return NC_ERR_ARG;
-    nodus_key_t key;
-    inbox_key(recipient_fp, &key);
-    const uint8_t empty_data[1] = { 0 };       /* dht_contact_request.c:375 */
-    return nc_put(ctx, &key, empty_data, sizeof(empty_data),
-                  NODUS_VALUE_EPHEMERAL, 1, request_value_id(ctx->keys->fp));
+    nc_addr_t addr;
+    if (nc_addr_requests(recipient_fp, NULL, &addr) != 0) return NC_ERR_ARG;
+    bool nothing = false;
+    int rc = nc_withdraw(ctx, &addr, &nothing, put);
+    if (rc == 0 && !nothing && put && put->outcome != NODUS_DPUT_STORED)
+        rc = NC_ERR_NOT_STORED;
+    return rc;
 }
 
 void nc_requests_clear(nc_requests_t *r) {
     if (!r) return;
-    nc_read_all_clear(&r->read);
     free(r->items);
     r->items = NULL;
     r->count = 0;
 }
 
-int nc_requests_fetch(const nc_ctx_t *ctx, nc_requests_t *out) {
-    if (!out) return NC_ERR_ARG;
-    memset(out, 0, sizeof(*out));
-    if (!ctx || !ctx->keys) return NC_ERR_ARG;
+/* One page of the box: every entry is checked and folded in; the page is
+ * borrowed, so nothing of it is kept. */
+typedef struct {
+    nc_requests_t *out;
+    size_t         cap;
+    dht_contact_request_t *r;
+    bool           failed;
+} fold_t;
 
-    nodus_key_t key;
-    inbox_key(ctx->keys->fp, &key);
-    nc_read_all(ctx, &key, NULL, 0, &out->read);
-    if (out->read.outcome != NC_FOUND) return NC_OK;
-
-    out->items = calloc(out->read.count, sizeof(nc_request_t));
-    dht_contact_request_t *r = calloc(1, sizeof(*r));
-    if (!out->items || !r) {
-        free(r);
-        nc_requests_clear(out);
-        return NC_ERR_INTERNAL;
-    }
-    for (size_t i = 0; i < out->read.count; i++) {
-        const nodus_value_t *v = out->read.values[i];
-        if (v->data_len == 1) { out->cancelled++; continue; }
+static int fold_page(void *user, const nc_row_t *rows, size_t n) {
+    fold_t *f = user;
+    nc_requests_t *out = f->out;
+    for (size_t i = 0; i < n; i++) {
+        const nc_row_t *v = &rows[i];
+        /* a withdrawn entry has an empty body (plan 4.7) */
+        if (v->data_len == 0) { out->cancelled++; continue; }
+        dht_contact_request_t *r = f->r;
         memset(r, 0, sizeof(*r));
         nodus_key_t sender;
         if (dht_deserialize_contact_request(v->data, v->data_len, r) != 0 ||
@@ -207,18 +198,29 @@ int nc_requests_fetch(const nc_ctx_t *ctx, nc_requests_t *out) {
             out->bad_request++;
             continue;
         }
-        /* One entry per sender: the newest timestamp, the first in reply
-         * order on a tie (deterministic for a given reply). */
+        /* One entry per sender: the newest timestamp, the first read on a
+         * tie (the order of a key's entries is by writer, so this is the
+         * same on every device). */
         nc_request_t *slot = NULL;
+        bool skip = false;
         for (size_t j = 0; j < out->count; j++) {
             if (strcmp(out->items[j].sender_fp, r->sender_fingerprint) == 0) {
-                slot = r->timestamp > out->items[j].timestamp
-                           ? &out->items[j] : NULL;
-                if (!slot) goto next;
+                if (r->timestamp > out->items[j].timestamp) slot = &out->items[j];
+                else skip = true;
                 break;
             }
         }
-        if (!slot) slot = &out->items[out->count++];
+        if (skip) continue;
+        if (!slot) {
+            if (out->count == f->cap) {
+                size_t ncap = f->cap ? f->cap * 2 : 16;
+                nc_request_t *grown = realloc(out->items, ncap * sizeof(*grown));
+                if (!grown) { f->failed = true; return 1; }
+                out->items = grown;
+                f->cap = ncap;
+            }
+            slot = &out->items[out->count++];
+        }
         memset(slot, 0, sizeof(*slot));
         memcpy(slot->sender_fp, r->sender_fingerprint, NC_FP_HEX_LEN);
         memcpy(slot->sender_name, r->sender_name, sizeof(slot->sender_name));
@@ -230,9 +232,29 @@ int nc_requests_fetch(const nc_ctx_t *ctx, nc_requests_t *out) {
         slot->has_salt = r->has_dht_salt;
         if (r->has_dht_salt) memcpy(slot->salt, r->dht_salt, NC_SALT_LEN);
         slot->is_acceptance = strcmp(slot->message, NC_CONTACT_ACCEPTED_MSG) == 0;
-    next:;
     }
-    free(r);
-    nc_read_all_clear(&out->read);     /* values freed, counters kept */
+    return 0;
+}
+
+int nc_requests_fetch(const nc_ctx_t *ctx, nc_requests_t *out) {
+    if (!out) return NC_ERR_ARG;
+    memset(out, 0, sizeof(*out));
+    if (!ctx || !ctx->keys) return NC_ERR_ARG;
+
+    nc_addr_t addr;
+    if (nc_addr_requests(ctx->keys->fp, NULL, &addr) != 0) return NC_ERR_ARG;
+    fold_t f = { .out = out, .cap = 0, .r = calloc(1, sizeof(dht_contact_request_t)),
+                 .failed = false };
+    if (!f.r) return NC_ERR_INTERNAL;
+    /* 9.3a: from the returned cursor until "more" is false, a page at a time;
+     * the memory held is the folded list, never the pages. */
+    nc_read_open(ctx, &addr, fold_page, &f, &out->read);
+    free(f.r);
+    if (f.failed) {
+        nc_requests_clear(out);
+        return NC_ERR_INTERNAL;
+    }
+    /* UNREADABLE: a cut-short read is not "no requests"; what the pages read
+     * held stays in the list (nc_core.h). */
     return NC_OK;
 }

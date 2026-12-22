@@ -223,26 +223,38 @@ export function profilePatch({ bio = '', location = '', website = '' } = {}) {
   return { bio, location, website: website.trim() };
 }
 
-// Plain words for core.profileUpdate statuses (thin-core decision, "Profil
-// yazımı": 'taken' is terminal and never retried).
-export function profileStatusText(status) {
+// Plain words for core.profileUpdate statuses. On the new network a key is
+// the writer's own (the key holds the writer's fingerprint), so there is no
+// "address taken" outcome any more (plan 4.2, K2). `put` (optional): how a
+// failed store ended; it picks the clock message (putFailureText).
+export function profileStatusText(status, put) {
   switch (status) {
     case 'published': return 'Your profile was saved.';
     case 'wait': return 'Your profile could not be read from the network right now, so nothing was changed. Try again in a minute.';
-    case 'taken': return 'Your profile address is already held by someone else. It cannot be changed from here.';
     case 'bad_patch': return 'One of the fields is too long or not allowed.';
+    case 'failed': return clockAhead(put) ? putFailureText(put) : 'Your profile could not be saved on the network right now. Nothing was lost. Try again in a minute.';
     default: return 'Saving failed. Try again later.';
   }
 }
 
 // Plain words for core.contactsAdd statuses.
-export function contactListStatusText(status) {
+export function contactListStatusText(status, put) {
   switch (status) {
     case 'published': case 'unchanged': return '';
     case 'wait': return 'Your contact list on the network could not be read right now; this contact is kept on this device and will be added there later.';
-    case 'taken': return 'Your contact list address on the network is held by someone else. Contacts are kept on this device only.';
+    case 'failed': return putFailureText(put).replace(/^Could not store this on the network right now\./, 'Your contact list could not be stored on the network right now.');
     default: return 'Your contact list could not be updated on the network. It will be tried again.';
   }
+}
+
+// The last line of the request list. "No new requests." only after a read that
+// reached the end of the box; `read`: '' not read yet, 'read', 'unread'.
+export function requestsNote(read, shown) {
+  if (read === 'read') return 'No new requests.';
+  if (read !== 'unread') return 'Contact requests have not been read yet.';
+  return shown > 0
+    ? 'There may be more requests: not all of them could be read from the network right now. Checking again automatically.'
+    : 'Contact requests could not be read from the network right now. Checking again automatically.';
 }
 
 // The time a message shows (0.1.104, operator: "attığın mesajların tarihi
@@ -540,6 +552,21 @@ export function mergeListedContacts(state, entries, ownFp) {
   return changed;
 }
 
+// The union of the plan (docs/plans/approved/2026-12-22-new-dht-kademlia.md
+// 4.10 item 1), by content: a contact of this device that the network list just
+// read lacks, or lists without the salt this device holds, is offered to it
+// again (messages.js publishContacts) — the list read may be an older version.
+// Called after mergeListedContacts, with the same list. True = changed.
+export function offerMissingContacts(state, entries) {
+  const onList = new Map((entries || []).map(entry => [entry?.fp, entry]));
+  let changed = false;
+  for (const c of state.contacts) {
+    const entry = onList.get(c.fp);
+    if (c.listed && (!entry || (c.salt && !entry.salt))) { c.listed = false; changed = true; }
+  }
+  return changed;
+}
+
 // Removes a contact on THIS device (the user's "Remove contact"): it leaves
 // the contact list, its ID goes on state.removed (so the network list does
 // not bring it back), and what was kept to check its messages goes too —
@@ -578,15 +605,119 @@ export function unremoveContact(state, fp) {
 // on the network (its memory, state.seenOwn), in which case an EMPTY is a
 // wrong answer to wait out, never a reason to write. Older states: a kept
 // own profile (profileCache) or a contact marked listed counts as seen.
-export function ownRecordSeen(state, ownFp, kind) {
+//
+// New DHT (docs/plans/approved/2026-12-22-new-dht-kademlia.md 7.3, 9.3): a
+// record with an end time is gone once that end has passed, so an EMPTY
+// answer after the remembered end (state.own.profileEnd / listEnd) is the
+// EXPECTED answer and the record is created again (`nowSec`, optional).
+export function ownRecordSeen(state, ownFp, kind, nowSec) {
   if (!state) return true;
+  if (nowSec !== undefined && ownRecordEnded(state, kind, nowSec)) return false;
   if (state.seenOwn && state.seenOwn[kind] !== undefined) return true;
   if (kind === 'profile') return !!(state.profileCache && ownFp && state.profileCache[ownFp]);
   if (kind === 'list') return Array.isArray(state.contacts) && state.contacts.some(c => c && c.listed === true);
   return true;                                   // an unknown kind: never create
 }
-export function firstRecordAllowed(state, ownFp, kind) {
-  return !ownRecordSeen(state, ownFp, kind);
+export function firstRecordAllowed(state, ownFp, kind, nowSec) {
+  return !ownRecordSeen(state, ownFp, kind, nowSec);
+}
+
+// ── own records on the new network (plan 7.3, 9.3, 4.10) ───────────────
+// state.own = { gen, profileSeq, profileEnd, listEnd }: decimal strings.
+//   gen         the network generation this state last ran against
+//   profileSeq  the highest sequence number of the own profile this device
+//               has seen or signed (an older fetched copy is not used)
+//   profileEnd / listEnd
+//               the end time (unix seconds) of the own profile / list as last
+//               read or signed; '0' = no end. Renewal and "ended" read these.
+// The number is a constant of this build, never taken from a node's answer, so
+// a node cannot make a device forget what it has seen. The first run against
+// a new generation forgets, once, exactly what the plan names (9.3): the
+// memory that the own profile and list were seen; each contact's flag that it
+// is in the network list; the cached network copies of profiles; the own
+// sequence/end memory of the old network. Contacts, history and keys stay.
+export const NETWORK_GENERATION = '1';
+const RENEW_WITHIN_SECONDS = 10n * 86400n;      // L10: renew when less than 10 days remain
+export function applyNetworkGeneration(state, generation = NETWORK_GENERATION) {
+  if (!state || (state.own && state.own.gen === generation)) return false;
+  state.seenOwn = {};
+  for (const c of state.contacts || []) if (c && typeof c === 'object') c.listed = false;
+  state.profileCache = {};
+  delete state.listTaken;
+  state.own = { gen: generation };
+  return true;
+}
+export function ownProfileFloor(state) {
+  const seq = state?.own?.profileSeq;
+  return typeof seq === 'string' && U64.test(seq) ? seq : '';
+}
+// Raises the remembered own-profile number (never lowers it); true = changed.
+export function rememberOwnProfileSeq(state, seq) {
+  if (!state || typeof seq !== 'string' || !U64.test(seq) || seq === '0') return false;
+  if (!state.own) state.own = {};
+  const had = state.own.profileSeq;
+  if (had !== undefined && BigInt(had) >= BigInt(seq)) return false;
+  state.own.profileSeq = seq;
+  return true;
+}
+// The end time of the own record of `kind` as last read or signed ('0' = no
+// end); it replaces the earlier one. True = changed.
+export function rememberOwnEnd(state, kind, end) {
+  const key = kind === 'profile' ? 'profileEnd' : kind === 'list' ? 'listEnd' : null;
+  if (!state || !key || typeof end !== 'string' || !U64.test(end)) return false;
+  if (!state.own) state.own = {};
+  if (state.own[key] === end) return false;
+  state.own[key] = end;
+  return true;
+}
+const ownEndOf = (state, kind) => {
+  const end = state?.own?.[kind === 'profile' ? 'profileEnd' : 'listEnd'];
+  return typeof end === 'string' && U64.test(end) ? BigInt(end) : null;
+};
+// The remembered end of the own record has passed: an EMPTY answer is expected.
+export function ownRecordEnded(state, kind, nowSec) {
+  const end = ownEndOf(state, kind);
+  return end !== null && end !== 0n && U64.test(String(nowSec)) && BigInt(nowSec) >= end;
+}
+// Less than 10 days remain of a record that has an end (L10).
+export function ownRecordRenewalDue(state, kind, nowSec) {
+  const end = ownEndOf(state, kind);
+  if (end === null || end === 0n || !U64.test(String(nowSec))) return false;
+  const now = BigInt(nowSec);
+  return now < end && end - now < RENEW_WITHIN_SECONDS;
+}
+
+// The edit that makes the own profile again after its end has passed: what this
+// device kept of it. An empty edit when it kept nothing (the first profile).
+export function profileAgainPatch(profile) {
+  const patch = {};
+  if (!profile || typeof profile !== 'object') return patch;
+  const text = (from, to, keys) => { for (const k of keys) if (typeof from?.[k] === 'string' && from[k] !== '') to[k] = from[k]; };
+  text(profile, patch, ['bio', 'location', 'website', 'avatar_base64']);
+  for (const [part, keys] of [['wallets', ['backbone', 'eth', 'sol', 'trx', 'bsc']],
+    ['socials', ['telegram', 'x', 'github', 'facebook', 'instagram', 'linkedin', 'google']]]) {
+    const level = {};
+    text(profile[part], level, keys);
+    if (Object.keys(level).length) patch[part] = level;
+  }
+  return patch;
+}
+
+// Plain words for a store that did not go through (plan 7.5: English only; no
+// codes or counts). `put` is the result's { outcome, reason } (nc_wasm.c
+// add_put). A record signed at the limit that the network refuses as too long
+// means this device's clock runs ahead: this node says "refused" for an entry
+// of an open key, the nodes asked say it ("not_stored") for an owned record.
+// "No end" (end '0') is refused for another reason (no chain name).
+function clockAhead(put) {
+  return !!put && (put.outcome === 'refused' || put.outcome === 'not_stored') &&
+    put.reason === 'life_too_long' && String(put.end) !== '0';
+}
+export function putFailureText(put) {
+  if (clockAhead(put)) {
+    return 'Check the clock of this device. It is set too far ahead, so the network refused this. Nothing was lost.';
+  }
+  return 'Could not store this on the network right now. Nothing was lost; it stays on this device and will be tried again.';
 }
 // Remembers that the own record of `kind` exists on the network (read
 // found, or written). True when the state changed (the caller saves it).

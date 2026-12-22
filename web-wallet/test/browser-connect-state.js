@@ -191,7 +191,8 @@ try {
   assert.deepEqual(first.dropped, [], 'nothing dropped');
   assert.deepEqual(first.storeDropped, []);
   // D1: A, B (contacts), C (pending only), D (map only) -> c20..c23; nextSeq 20 -> 24.
-  assert.deepEqual(first.state, { ...first.v1, nextSeq: '24' }, 'the state equals the v1 state, nextSeq advanced by the four ids');
+  // `own` (the own records on the new network) did not exist then: the default.
+  assert.deepEqual(first.state, { ...first.v1, nextSeq: '24', own: {} }, 'the state equals the v1 state, nextSeq advanced by the four ids');
   assert.deepEqual(first.after.stateIds, [id('c', 20), id('c', 21), id('c', 22), id('c', 23), id('g', 12), id('p', 10), 'state', id('v', 11)]);
   assert.deepEqual(first.after.messageIds, [id('m', 13)]);
   assert.equal(first.seeded, '5');

@@ -1,7 +1,16 @@
-/* Nodus Connect thin core — R0, the three-outcome read, and the one PUT
- * helper (design rev 5 §1.4 R0 / R7, §2.1, §6.4 F1 / F4 / F5).
+/* Nodus Connect thin core — R0, the three-outcome read, and the one signed
+ * store, on the records of the new DHT (design rev 5 §1.4 R0 / R7, §2.1;
+ * docs/plans/approved/2026-12-22-new-dht-kademlia.md 4.6, 4.7, 4.10, 7.3).
  *
- * The classifiers are pure functions of the reply (design §4 D4): no clock,
+ * Nothing here builds, signs or checks a record a second time: kad_record.c
+ * builds and signs it, nodus_client_dput / nodus_client_dget (kad_client_wire)
+ * send it and apply the three checks of 4.7 (authentic, what was asked for,
+ * live) to every record that comes back. This file only maps those results
+ * to the three outcomes of Connect (FOUND, EMPTY, UNREADABLE), derives the
+ * labels of table K2, and decides the sequence number and the end time of
+ * what Connect signs.
+ *
+ * The classifiers are pure functions of the answer (design §4 D4): no clock,
  * no retry, no I/O. Retries are the caller's schedule; a retry never turns
  * UNREADABLE into a write.
  *
@@ -11,11 +20,10 @@
 
 #include "nc_core.h"
 
-#include "client/nodus_client_strict.h"
-#include "core/nodus_value.h"
 #include "crypto/nodus_sign.h"
 #include "crypto/utils/qgp_log.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -29,11 +37,13 @@ const char *nc_why_str(nc_why_t why) {
     case NC_WHY_TIMEOUT:       return "timeout";
     case NC_WHY_NODE_ERROR:    return "node_error";
     case NC_WHY_UNDECODABLE:   return "undecodable";
-    case NC_WHY_BAD_SIGNATURE: return "bad_signature";
-    case NC_WHY_WRONG_KEY:     return "wrong_key";
-    case NC_WHY_WRONG_OWNER:   return "wrong_owner";
     case NC_WHY_BAD_RECORD:    return "bad_record";
     case NC_WHY_TOO_LARGE:     return "too_large";
+    case NC_WHY_UNAVAILABLE:   return "unavailable";
+    case NC_WHY_BUSY:          return "busy";
+    case NC_WHY_LOOKUP_CUT:    return "lookup_cut";
+    case NC_WHY_EXPIRED_HERE:  return "expired_here";
+    case NC_WHY_STALE_COPY:    return "stale_copy";
     }
     return "unknown";
 }
@@ -45,14 +55,6 @@ const char *nc_outcome_str(nc_outcome_t o) {
     case NC_UNREADABLE: return "unreadable";
     }
     return "unknown";
-}
-
-void nc_key_str(const char *s, nodus_key_t *out) {
-    nodus_hash((const uint8_t *)s, strlen(s), out);
-}
-
-void nc_key_bytes(const uint8_t *b, size_t n, nodus_key_t *out) {
-    nodus_hash(b, n, out);
 }
 
 int nc_fp_parse(const char *hex, nodus_key_t *out) {
@@ -71,411 +73,594 @@ int nc_fp_parse(const char *hex, nodus_key_t *out) {
     return 0;
 }
 
-/* The client's rc -> why, for everything that is not 0 / NOT_FOUND. */
-static nc_why_t why_from_rc(int rc) {
-    if (rc == NODUS_ERR_TIMEOUT)        return NC_WHY_TIMEOUT;
-    if (rc == NODUS_ERR_PROTOCOL_ERROR) return NC_WHY_UNDECODABLE;
-    if (rc == -1)                       return NC_WHY_NOT_CONNECTED;
-    if (rc == NC_ERR_CANCELLED)         return NC_WHY_CANCELLED;
-    /* The node could not look (DHT Package A): an error, never "empty". */
-    if (rc == NODUS_ERR_UNAVAILABLE)    return NC_WHY_NODE_ERROR;
-    return NC_WHY_NODE_ERROR;
-}
+/* ── rows ─────────────────────────────────────────────────────────── */
 
-/* One value against the DHT rules the core enforces on every read (G10). */
-static nc_why_t check_value(const nodus_value_t *v, const nodus_key_t *key,
-                            const nodus_key_t *owners, size_t n_owners) {
-    if (nodus_value_verify(v) != 0) return NC_WHY_BAD_SIGNATURE;
-    if (memcmp(v->key_hash.bytes, key->bytes, NODUS_KEY_BYTES) != 0)
-        return NC_WHY_WRONG_KEY;
-    if (n_owners == 0) return NC_WHY_NONE;
-    for (size_t i = 0; i < n_owners; i++)
-        if (memcmp(v->owner_fp.bytes, owners[i].bytes, NODUS_KEY_BYTES) == 0)
-            return NC_WHY_NONE;
-    return NC_WHY_WRONG_OWNER;
+void nc_row_free(nc_row_t *row) {
+    if (!row) return;
+    memset(row, 0, sizeof(*row));
+    free(row);
 }
 
 void nc_read_clear(nc_read_t *r) {
     if (!r) return;
-    if (r->value) nodus_value_free(r->value);
+    nc_row_free(r->value);
     r->value = NULL;
 }
 
-void nc_classify_one(int rc, nodus_value_t *value, const nodus_key_t *key,
-                     const nodus_key_t *expect_owner, nc_read_t *out) {
+/* One allocation: the row, then the body. */
+static nc_row_t *row_copy(const kad_record_t *rec) {
+    nc_row_t *row = malloc(sizeof(*row) + rec->body_len);
+    if (!row) return NULL;
+    row->owner_fp = rec->writer;
+    row->seq = rec->seq;
+    row->end = rec->end;
+    row->data_len = rec->body_len;
+    uint8_t *body = (uint8_t *)(row + 1);
+    if (rec->body_len) memcpy(body, rec->body, rec->body_len);
+    row->data = body;
+    return row;
+}
+
+/* ── addresses: the labels of table K2 (plan 7.3, Errata) ──────────── */
+
+/* A label is SHA3-512 of a string (SHA3-512 taken once). */
+static int label_of(const char *s, uint8_t label[KAD_LABEL_BYTES]) {
+    nodus_key_t h;
+    if (nodus_hash((const uint8_t *)s, strlen(s), &h) != 0) return -1;
+    memcpy(label, h.bytes, KAD_LABEL_BYTES);
+    memset(&h, 0, sizeof(h));
+    return 0;
+}
+
+static void addr_init(nc_addr_t *a, uint8_t kind) {
+    memset(a, 0, sizeof(*a));
+    a->kind = kind;
+}
+
+static int addr_who(nc_addr_t *a, const char *fp) {
+    if (nc_fp_parse(fp, &a->who) != 0) return -1;
+    a->has_who = true;
+    return 0;
+}
+
+int nc_addr_key(const nc_addr_t *a, nodus_key_t *key_out) {
+    if (!a || !key_out) return -1;
+    if (a->kind == KAD_KIND_OWNED && !a->has_who) return -1;
+    return kad_key_derive(a->kind, a->has_who ? &a->who : NULL, a->label,
+                          key_out);
+}
+
+int nc_addr_profile(const char *fp, nc_addr_t *a) {
+    if (!a) return -1;
+    addr_init(a, KAD_KIND_OWNED);
+    if (addr_who(a, fp) != 0 || label_of("profile", a->label) != 0) goto bad;
+    return 0;
+bad:
+    memset(a, 0, sizeof(*a));
+    return -1;
+}
+
+int nc_addr_contactlist(const char *fp, nc_addr_t *a) {
+    if (!a) return -1;
+    addr_init(a, KAD_KIND_OWNED);
+    if (addr_who(a, fp) != 0 || label_of("contactlist", a->label) != 0) goto bad;
+    return 0;
+bad:
+    memset(a, 0, sizeof(*a));
+    return -1;
+}
+
+int nc_addr_requests(const char *recipient_fp, const char *writer_fp,
+                     nc_addr_t *a) {
+    nodus_key_t chk;
+    char s[NC_FP_HEX_LEN + 16];
+    if (!a) return -1;
+    addr_init(a, KAD_KIND_OPEN);
+    if (nc_fp_parse(recipient_fp, &chk) != 0) goto bad;
+    snprintf(s, sizeof(s), "%s:requests", recipient_fp);
+    if (label_of(s, a->label) != 0) goto bad;
+    if (writer_fp && addr_who(a, writer_fp) != 0) goto bad;
+    return 0;
+bad:
+    memset(a, 0, sizeof(*a));
+    return -1;
+}
+
+int nc_addr_salt(const char *fp_a, const char *fp_b, const char *writer_fp,
+                 nc_addr_t *a) {
+    nodus_key_t chk;
+    char s[2 * NC_FP_HEX_LEN + 24];
+    if (!a) return -1;
+    addr_init(a, KAD_KIND_OPEN);
+    if (nc_fp_parse(fp_a, &chk) != 0 || nc_fp_parse(fp_b, &chk) != 0) goto bad;
+    /* the two fingerprints ordered as strings */
+    const char *lo = strcmp(fp_a, fp_b) <= 0 ? fp_a : fp_b;
+    const char *hi = lo == fp_a ? fp_b : fp_a;
+    snprintf(s, sizeof(s), "%s:%s:salt_agreement", lo, hi);
+    if (label_of(s, a->label) != 0) goto bad;
+    if (writer_fp && addr_who(a, writer_fp) != 0) goto bad;
+    return 0;
+bad:
+    memset(a, 0, sizeof(*a));
+    return -1;
+}
+
+static void salt_hex(const uint8_t salt[NC_SALT_LEN], char out[2 * NC_SALT_LEN + 1]) {
+    static const char H[] = "0123456789abcdef";
+    for (size_t i = 0; i < NC_SALT_LEN; i++) {
+        out[2 * i] = H[salt[i] >> 4];
+        out[2 * i + 1] = H[salt[i] & 15];
+    }
+    out[2 * NC_SALT_LEN] = '\0';
+}
+
+int nc_addr_outbox(const char *sender_fp, const char *recipient_fp,
+                   uint64_t day, const uint8_t salt[NC_SALT_LEN],
+                   nc_addr_t *a) {
+    nodus_key_t chk;
+    char sh[2 * NC_SALT_LEN + 1];
+    char s[NC_FP_HEX_LEN + 128];
+    if (!a) return -1;
+    addr_init(a, KAD_KIND_OWNED);
+    /* CORE-04: no salt, no key (dht_dm_outbox_make_key refuses it too) */
+    if (!salt || nc_fp_parse(recipient_fp, &chk) != 0 ||
+        addr_who(a, sender_fp) != 0)
+        goto bad;
+    salt_hex(salt, sh);
+    snprintf(s, sizeof(s), "outbox:%s:%llu:%s", recipient_fp,
+             (unsigned long long)day, sh);
+    if (label_of(s, a->label) != 0) goto bad;
+    return 0;
+bad:
+    memset(a, 0, sizeof(*a));
+    return -1;
+}
+
+int nc_addr_ack(const char *recipient_fp, const char *sender_fp,
+                const uint8_t salt[NC_SALT_LEN], nc_addr_t *a) {
+    nodus_key_t chk;
+    char sh[2 * NC_SALT_LEN + 1];
+    char s[NC_FP_HEX_LEN + 96];
+    if (!a) return -1;
+    addr_init(a, KAD_KIND_OWNED);
+    if (!salt || nc_fp_parse(sender_fp, &chk) != 0 ||
+        addr_who(a, recipient_fp) != 0)
+        goto bad;
+    salt_hex(salt, sh);
+    snprintf(s, sizeof(s), "ack:%s:%s", sender_fp, sh);
+    if (label_of(s, a->label) != 0) goto bad;
+    return 0;
+bad:
+    memset(a, 0, sizeof(*a));
+    return -1;
+}
+
+int nc_addr_group_owned(const uint8_t label[KAD_LABEL_BYTES],
+                        const nodus_key_t *owner, nc_addr_t *a) {
+    if (!a) return -1;
+    addr_init(a, KAD_KIND_OWNED);
+    if (!label || !owner) return -1;
+    memcpy(a->label, label, KAD_LABEL_BYTES);
+    a->who = *owner;
+    a->has_who = true;
+    return 0;
+}
+
+int nc_addr_group_bucket(const uint8_t label[KAD_LABEL_BYTES],
+                         const nodus_key_t *writer, nc_addr_t *a) {
+    if (!a) return -1;
+    addr_init(a, KAD_KIND_OPEN);
+    if (!label) return -1;
+    memcpy(a->label, label, KAD_LABEL_BYTES);
+    if (writer) {
+        a->who = *writer;
+        a->has_who = true;
+    }
+    return 0;
+}
+
+/* ── the classifier ───────────────────────────────────────────────── */
+
+/* Why a get that came back COULD NOT did, from the call's return code. */
+static nc_why_t why_from_rc(int rc, int node_error) {
+    if (rc == NODUS_ERR_TIMEOUT)        return NC_WHY_TIMEOUT;
+    if (rc == NC_ERR_CANCELLED)         return NC_WHY_CANCELLED;
+    if (rc == -1)                       return NC_WHY_NOT_CONNECTED;
+    if (node_error != 0 || rc > 0 )     return rc == NODUS_ERR_PROTOCOL_ERROR
+                                               ? NC_WHY_UNDECODABLE
+                                               : NC_WHY_NODE_ERROR;
+    /* rc 0: an answer that did not decode, or a record in it that was not
+     * authentic or not the one asked for (the library says only "could not") */
+    return NC_WHY_UNDECODABLE;
+}
+
+void nc_classify_get(int rc, const nodus_dget_result_t *r, nc_read_t *out) {
     memset(out, 0, sizeof(*out));
     out->node_rc = rc;
-    if (rc == 0 && value) {
-        nc_why_t why = check_value(value, key, expect_owner,
-                                   expect_owner ? 1 : 0);
-        if (why == NC_WHY_NONE) {
-            out->outcome = NC_FOUND;
-            out->value = value;
-            return;
-        }
-        nodus_value_free(value);
-        out->outcome = NC_UNREADABLE;
-        out->why = why;
-        return;
-    }
-    if (value) nodus_value_free(value);
-    if (rc == NODUS_ERR_NOT_FOUND) {
-        out->outcome = NC_EMPTY;
-        return;
-    }
     out->outcome = NC_UNREADABLE;
-    /* rc 0 without a value cannot come from nodus_client_get_strict; it is
-     * classified as undecodable rather than guessed as empty. */
-    out->why = rc == 0 ? NC_WHY_UNDECODABLE : why_from_rc(rc);
-}
-
-bool nc_row_before(const nodus_value_t *a, const nodus_value_t *b) {
-    bool ax = a->type == NODUS_VALUE_EXCLUSIVE, bx = b->type == NODUS_VALUE_EXCLUSIVE;
-    if (ax != bx) return ax;
-    if (a->seq != b->seq) return a->seq > b->seq;
-    return a->value_id < b->value_id;
-}
-
-static void read_all_impl(const nc_ctx_t *ctx, const nodus_key_t *key,
-                          const nodus_key_t *owners, size_t n_owners,
-                          nodus_page_req_t *first, nc_read_all_t *out);
-
-/* R0 for one owner's value (nc_core.h nc_read_one, expect_owner set): the
- * owner-filtered get-all, then one row of it. `first` (nullable): that
- * get-all's first page, already requested (nc_read_owner_many); NULL = the
- * read requests it itself. Ownership of first->vals moves here. */
-static void read_owner_one(const nc_ctx_t *ctx, const nodus_key_t *key,
-                           const nodus_key_t *owner, nodus_page_req_t *first,
-                           nc_read_t *out) {
-    nc_read_all_t all;
-    read_all_impl(ctx, key, owner, 1, first, &all);
-    memset(out, 0, sizeof(*out));
-    out->outcome = all.outcome;
-    out->why = all.why;
-    out->node_rc = all.node_rc;
-    out->foreign = all.wrong_owner;
-    if (all.outcome != NC_FOUND) {
-        nc_read_all_clear(&all);
+    if (!r) {
+        out->why = why_from_rc(rc, 0);
+        if (out->why == NC_WHY_UNDECODABLE && rc == 0)
+            out->why = NC_WHY_NOT_CONNECTED;
         return;
     }
-    /* An item that did not decode, failed its signature or is signed for
-     * another key may be the owner's newest row: no answer (fail closed). */
-    nc_why_t dropped = all.undecodable ? NC_WHY_UNDECODABLE
-                     : all.bad_sig     ? NC_WHY_BAD_SIGNATURE
-                     : all.wrong_key   ? NC_WHY_WRONG_KEY
-                     : NC_WHY_NONE;
-    if (dropped != NC_WHY_NONE) {
-        nc_read_all_clear(&all);
-        out->outcome = NC_UNREADABLE;
-        out->why = dropped;
-        QGP_LOG_INFO(LOG_TAG, "GET(owner) unreadable: %s next to the owner's "
-                     "row", nc_why_str(dropped));
-        return;
-    }
-    size_t best = 0;
-    for (size_t i = 1; i < all.count; i++)
-        if (nc_row_before(all.values[i], all.values[best])) best = i;
-    out->value = all.values[best];
-    all.values[best] = NULL;
-    nc_read_all_clear(&all);
-}
-
-void nc_read_one(const nc_ctx_t *ctx, const nodus_key_t *key,
-                 const nodus_key_t *expect_owner, nc_read_t *out) {
-    if (expect_owner) {
-        read_owner_one(ctx, key, expect_owner, NULL, out);
-        return;
-    }
-    if (!ctx || !ctx->client || !key) {
-        nc_classify_one(-1, NULL, key, expect_owner, out);
-        return;
-    }
-    if (ctx->cancel && *ctx->cancel) {
-        nc_classify_one(NC_ERR_CANCELLED, NULL, key, expect_owner, out);
-        return;
-    }
-    nodus_value_t *v = NULL;
-    int rc = nodus_client_get_strict(ctx->client, key, &v);
-    nc_classify_one(rc, v, key, expect_owner, out);
-    if (out->outcome == NC_UNREADABLE)
-        QGP_LOG_INFO(LOG_TAG, "GET unreadable: %s (rc=%d)",
-                     nc_why_str(out->why), rc);
-}
-
-void nc_read_all_clear(nc_read_all_t *r) {
-    if (!r) return;
-    for (size_t i = 0; i < r->count; i++) nodus_value_free(r->values[i]);
-    free(r->values);
-    r->values = NULL;
-    r->count = 0;
-}
-
-void nc_classify_all(int rc, nodus_value_t **vals, size_t count,
-                     size_t undecodable, const nodus_key_t *key,
-                     const nodus_key_t *owners, size_t n_owners,
-                     nc_read_all_t *out) {
-    memset(out, 0, sizeof(*out));
-    out->node_rc = rc;
-    out->undecodable = undecodable;
-    if (rc != 0) {
-        for (size_t i = 0; i < count; i++) nodus_value_free(vals[i]);
-        free(vals);
-        /* An error reply carrying NOT_FOUND reads as the single GET's
-         * NOT_FOUND does: EMPTY (which never authorises a write for a
-         * restored identity either). */
-        if (rc == NODUS_ERR_NOT_FOUND && undecodable == 0) {
-            out->outcome = NC_EMPTY;
+    out->usable = r->usable;
+    out->asked = r->asked;
+    switch (r->outcome) {
+    case NODUS_DGET_FOUND: {
+        if (r->count == 0 || !r->recs) {
+            /* every record had expired by this clock: neither EMPTY nor
+             * "absent" (nodus.h, nodus_dget_result_t) */
+            out->why = NC_WHY_EXPIRED_HERE;
             return;
         }
-        out->outcome = NC_UNREADABLE;
-        out->why = why_from_rc(rc);
-        return;
-    }
-    /* Accepted values are compacted in place, reply order kept. */
-    size_t kept = 0;
-    nc_why_t last_drop = NC_WHY_NONE;
-    for (size_t i = 0; i < count; i++) {
-        nc_why_t why = check_value(vals[i], key, owners, n_owners);
-        if (why == NC_WHY_NONE) { vals[kept++] = vals[i]; continue; }
-        if (why == NC_WHY_BAD_SIGNATURE)   out->bad_sig++;
-        else if (why == NC_WHY_WRONG_KEY)  out->wrong_key++;
-        else                               out->wrong_owner++;
-        last_drop = why;
-        nodus_value_free(vals[i]);
-        vals[i] = NULL;
-    }
-    if (kept > 0) {
+        /* a key of one writer has one record; if a node sent several, the
+         * selection rule picks the same one on every device */
+        size_t best = 0;
+        for (size_t i = 1; i < r->count; i++)
+            if (kad_record_cmp(&r->recs[i], &r->recs[best]) > 0) best = i;
+        out->value = row_copy(&r->recs[best]);
+        if (!out->value) {
+            out->why = NC_WHY_NODE_ERROR;
+            return;
+        }
         out->outcome = NC_FOUND;
-        out->partial = true;                 /* F5: never complete          */
-        out->values = vals;
-        out->count = kept;
         return;
     }
-    free(vals);
-    if (count == 0 && undecodable == 0) {
+    case NODUS_DGET_EMPTY:
         out->outcome = NC_EMPTY;
         return;
-    }
-    out->outcome = NC_UNREADABLE;
-    out->why = count == 0 ? NC_WHY_UNDECODABLE : last_drop;
-}
-
-/* Local only: an owner-filtered read with pages left (never a node code —
- * those are positive — nor an NC_ERR_*). */
-#define NC_RC_TOO_LARGE (-1000)
-
-/* Rows of every page of every loop of one nc_read_all, in reply order. */
-typedef struct {
-    nodus_value_t **vals;
-    size_t          count;
-    size_t          undecodable;
-} page_acc_t;
-
-static int acc_append(page_acc_t *acc, nodus_value_t **vals, size_t n) {
-    if (n == 0) return 0;
-    nodus_value_t **grown = realloc(acc->vals,
-                                    (acc->count + n) * sizeof(*grown));
-    if (!grown) return -1;
-    memcpy(grown + acc->count, vals, n * sizeof(*grown));
-    acc->vals = grown;
-    acc->count += n;
-    return 0;
-}
-
-/* Frees the rows a pipelined first page still holds (a read that ended
- * before taking them). */
-static void first_page_free(nodus_page_req_t *first) {
-    if (!first) return;
-    for (size_t i = 0; i < first->count; i++) nodus_value_free(first->vals[i]);
-    free(first->vals);
-    first->vals = NULL;
-    first->count = 0;
-}
-
-/* One paging loop (owner NULL = every owner): reads while the node says
- * "more", at most NC_READ_MAX_PAGES pages, cancel checked before every
- * page. Returns 0 or the first page's error (the rows read so far stay in
- * acc; the caller frees them). *more_left = pages remained after the cap.
- * `first` (nullable): page 0's answer, already requested with this key and
- * owner and no cursor (nodus_client_get_all_page_strict_many) — it takes
- * the place of page 0's request only; every check below runs on it
- * unchanged. Its rows move into acc (or are freed). */
-static int read_pages(const nc_ctx_t *ctx, const nodus_key_t *key,
-                      const nodus_key_t *owner, page_acc_t *acc,
-                      bool *more_left, nodus_page_req_t *first) {
-    nodus_dht_page_cursor_t cursor;
-    bool have_cursor = false;
-    *more_left = false;
-    for (int page = 0; page < NC_READ_MAX_PAGES; page++) {
-        nodus_value_t **vals = NULL;
-        size_t n = 0, undecodable = 0;
-        bool more = false, legacy = false;
-        nodus_dht_page_cursor_t next;
-        int rc;
-        if (page == 0 && first) {
-            rc = first->rc;
-            vals = first->vals;
-            n = first->count;
-            more = first->more;
-            next = first->cursor;
-            legacy = first->legacy;
-            undecodable = first->undecodable;
-            first->vals = NULL;
-            first->count = 0;
-        } else {
-            if (ctx->cancel && *ctx->cancel) return NC_ERR_CANCELLED;
-            rc = nodus_client_get_all_page_strict(ctx->client, key, owner,
-                                                  have_cursor ? &cursor : NULL,
-                                                  &vals, &n, &more, &next,
-                                                  &legacy, &undecodable);
-        }
-        if (rc != 0) {
-            /* The client returns no row with an error; freed in case. */
-            for (size_t i = 0; i < n; i++) nodus_value_free(vals[i]);
-            free(vals);
-            return rc;
-        }
-        acc->undecodable += undecodable;
-        if (acc_append(acc, vals, n) != 0) {
-            for (size_t i = 0; i < n; i++) nodus_value_free(vals[i]);
-            free(vals);
-            return NC_ERR_INTERNAL;
-        }
-        free(vals);
-        if (legacy && n == 0) {
-            /* A node that predates paging answers empty both for an empty
-             * key and when it could not look: not EMPTY. */
-            QGP_LOG_INFO(LOG_TAG, "GET_ALL(page): legacy reply without a row "
-                         "— unreadable, not empty");
-            return NODUS_ERR_UNAVAILABLE;
-        }
-        if (!more) return 0;
-        cursor = next;
-        have_cursor = true;
-    }
-    *more_left = true;
-    return 0;
-}
-
-/* nc_read_all, with an optional pipelined first page for the FIRST loop
- * (first != NULL only with n_owners == 1: nc_read_owner_many). Every path
- * frees first's rows if it does not take them. */
-static void read_all_impl(const nc_ctx_t *ctx, const nodus_key_t *key,
-                          const nodus_key_t *owners, size_t n_owners,
-                          nodus_page_req_t *first, nc_read_all_t *out) {
-    if (!ctx || !ctx->client || !key) {
-        first_page_free(first);
-        nc_classify_all(-1, NULL, 0, 0, key, owners, n_owners, out);
+    case NODUS_DGET_UNAVAILABLE:
+        out->why = r->reason == KAD_REASON_BUSY       ? NC_WHY_BUSY
+                 : r->reason == KAD_REASON_LOOKUP_CUT ? NC_WHY_LOOKUP_CUT
+                                                      : NC_WHY_UNAVAILABLE;
         return;
+    case NODUS_DGET_COULD_NOT:
+    default:
+        out->why = why_from_rc(rc, r->node_error);
+        return;
+    }
+}
+
+/* ── reads ────────────────────────────────────────────────────────── */
+
+static void fail_read(nc_read_t *out, nc_why_t why, int rc) {
+    memset(out, 0, sizeof(*out));
+    out->outcome = NC_UNREADABLE;
+    out->why = why;
+    out->node_rc = rc;
+}
+
+/* The get of one address. 0, or -1 (the address is not readable as it is). */
+static int req_of(const nc_addr_t *a, nodus_dget_req_t *req) {
+    memset(req, 0, sizeof(*req));
+    req->kind = a->kind;
+    if (nc_addr_key(a, &req->key) != 0) return -1;
+    /* OWNED: the owner is in the key, no filter. OPEN: "only this writer". */
+    req->writer = (a->kind == KAD_KIND_OPEN && a->has_who) ? &a->who : NULL;
+    req->after = NULL;
+    return 0;
+}
+
+void nc_read_one(const nc_ctx_t *ctx, const nc_addr_t *a, nc_read_t *out) {
+    if (!out) return;
+    if (!ctx || !ctx->client || !a) { fail_read(out, NC_WHY_NOT_CONNECTED, -1); return; }
+    if (ctx->cancel && *ctx->cancel) { fail_read(out, NC_WHY_CANCELLED, NC_ERR_CANCELLED); return; }
+    nodus_dget_req_t req;
+    /* a single OPEN entry is asked for by its writer; the whole key is
+     * nc_read_open's */
+    if (req_of(a, &req) != 0 || (a->kind == KAD_KIND_OPEN && !a->has_who)) {
+        fail_read(out, NC_WHY_BAD_RECORD, NC_ERR_ARG);
+        return;
+    }
+    nodus_dget_result_t res;
+    memset(&res, 0, sizeof(res));
+    int rc = nodus_client_dget(ctx->client, &req, 1, ctx->now, 0, &res);
+    nc_classify_get(rc, &res, out);
+    nodus_dget_results_free(&res, 1);
+    if (out->outcome == NC_UNREADABLE)
+        QGP_LOG_INFO(LOG_TAG, "GET unreadable: %s (rc=%d)", nc_why_str(out->why), rc);
+}
+
+int nc_read_owner_many(const nc_ctx_t *ctx, const nc_addr_t *addrs, size_t n,
+                       nc_read_t *outs) {
+    if (!addrs || !outs || n == 0 || n > NC_READ_MANY_MAX) return NC_ERR_ARG;
+    memset(outs, 0, n * sizeof(*outs));
+    if (!ctx || !ctx->client) {
+        for (size_t i = 0; i < n; i++) fail_read(&outs[i], NC_WHY_NOT_CONNECTED, -1);
+        return NC_OK;
     }
     if (ctx->cancel && *ctx->cancel) {
-        first_page_free(first);
-        nc_classify_all(NC_ERR_CANCELLED, NULL, 0, 0, key, owners, n_owners,
-                        out);
-        return;
+        for (size_t i = 0; i < n; i++) fail_read(&outs[i], NC_WHY_CANCELLED, NC_ERR_CANCELLED);
+        return NC_OK;
     }
-    page_acc_t acc;
-    memset(&acc, 0, sizeof(acc));
-    int rc = 0;
-    bool more_left = false;
-    size_t loops = n_owners > 0 ? n_owners : 1;
-    for (size_t i = 0; i < loops && rc == 0; i++) {
-        bool left = false;
-        rc = read_pages(ctx, key, n_owners > 0 ? &owners[i] : NULL, &acc,
-                        &left, i == 0 ? first : NULL);
-        more_left = more_left || left;
-    }
-    first_page_free(first);              /* read_pages took it: a no-op    */
-    if (rc == 0 && more_left && n_owners > 0) rc = NC_RC_TOO_LARGE;
-    if (rc != 0) {
-        /* Never through nc_classify_all's rc path: its NOT_FOUND -> EMPTY
-         * branch must not turn a page error into EMPTY. */
-        for (size_t i = 0; i < acc.count; i++) nodus_value_free(acc.vals[i]);
-        free(acc.vals);
-        memset(out, 0, sizeof(*out));
-        out->outcome = NC_UNREADABLE;
-        out->undecodable = acc.undecodable;
-        if (rc == NC_RC_TOO_LARGE) {
-            out->why = NC_WHY_TOO_LARGE;
-        } else {
-            out->why = why_from_rc(rc);
-            out->node_rc = rc;
+    /* The addresses that can be asked for go in one frame; the others are
+     * answered as nc_read_one answers them, without a read. */
+    nodus_dget_req_t reqs[NC_READ_MANY_MAX];
+    size_t at[NC_READ_MANY_MAX], m = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (req_of(&addrs[i], &reqs[m]) != 0 ||
+            (addrs[i].kind == KAD_KIND_OPEN && !addrs[i].has_who)) {
+            fail_read(&outs[i], NC_WHY_BAD_RECORD, NC_ERR_ARG);
+            continue;
         }
-        QGP_LOG_INFO(LOG_TAG, "GET_ALL unreadable: %s (rc=%d)",
-                     nc_why_str(out->why), rc);
-        return;
+        at[m++] = i;
     }
-    nc_classify_all(0, acc.vals, acc.count, acc.undecodable, key, owners,
-                    n_owners, out);
-    out->truncated = more_left;          /* owner-less only (rc 0 here)    */
-    if (more_left) {
-        QGP_LOG_INFO(LOG_TAG, "GET_ALL: pages left after %d — the answer is "
-                     "truncated", NC_READ_MAX_PAGES);
-        /* Rows remain at the node: "no item" is not what it said. */
-        if (out->outcome == NC_EMPTY) {
-            out->outcome = NC_UNREADABLE;
-            out->why = NC_WHY_TOO_LARGE;
-        }
-    }
-    if (out->outcome == NC_UNREADABLE)
-        QGP_LOG_INFO(LOG_TAG, "GET_ALL unreadable: %s",
-                     nc_why_str(out->why));
-}
-
-void nc_read_all(const nc_ctx_t *ctx, const nodus_key_t *key,
-                 const nodus_key_t *owners, size_t n_owners,
-                 nc_read_all_t *out) {
-    read_all_impl(ctx, key, owners, n_owners, NULL, out);
-}
-
-int nc_read_owner_many(const nc_ctx_t *ctx, const nodus_key_t *keys,
-                       const nodus_key_t *owners, size_t n, nc_read_t *outs) {
-    if (!keys || !owners || !outs || n == 0 || n > NC_READ_MANY_MAX)
-        return NC_ERR_ARG;
-    memset(outs, 0, n * sizeof(*outs));
-    for (size_t w = 0; w < n; w += NC_READ_PIPELINE) {
-        size_t m = n - w < NC_READ_PIPELINE ? n - w : NC_READ_PIPELINE;
-        nodus_page_req_t reqs[NC_READ_PIPELINE];
-        memset(reqs, 0, sizeof(reqs));
-        bool sent = false;
-        /* No client / cancelled: nothing is sent; read_owner_one answers
-         * each key as nc_read_one would (-1 / CANCELLED, no network). */
-        if (ctx && ctx->client && !(ctx->cancel && *ctx->cancel)) {
-            for (size_t j = 0; j < m; j++) {
-                reqs[j].key = &keys[w + j];
-                reqs[j].owner_fp = &owners[w + j];
-                reqs[j].after = NULL;
-            }
-            sent = nodus_client_get_all_page_strict_many(ctx->client, reqs,
-                                                         m) == 0;
-        }
-        for (size_t j = 0; j < m; j++)
-            read_owner_one(ctx, &keys[w + j], &owners[w + j],
-                           sent ? &reqs[j] : NULL, &outs[w + j]);
-    }
+    if (m == 0) return NC_OK;
+    nodus_dget_result_t res[NC_READ_MANY_MAX];
+    memset(res, 0, sizeof(res));
+    int rc = nodus_client_dget(ctx->client, reqs, m, ctx->now, 0, res);
+    for (size_t j = 0; j < m; j++) nc_classify_get(rc, &res[j], &outs[at[j]]);
+    nodus_dget_results_free(res, m);
     return NC_OK;
 }
 
-int nc_put(const nc_ctx_t *ctx, const nodus_key_t *key,
-           const uint8_t *data, size_t data_len,
-           nodus_value_type_t type, uint32_t ttl, uint64_t value_id) {
-    if (!ctx || !ctx->client || !ctx->keys || !key || ctx->now == 0) return NC_ERR_ARG;
-    if (ctx->cancel && *ctx->cancel) return NC_ERR_CANCELLED;
-    if (!nodus_client_is_ready(ctx->client)) return -1;
-
-    const nodus_identity_t *id = &ctx->keys->id;
-    uint64_t seq = ctx->now;                       /* the caller's clock (nc_ctx_t now) */
-    nodus_value_t *val = NULL;
-    if (nodus_value_create(key, data, data_len, type, ttl, value_id, seq,
-                           &id->pk, &val) != 0)
-        return NC_ERR_INTERNAL;
-    if (nodus_value_sign(val, &id->sk) != 0) {
-        nodus_value_free(val);
-        return NC_ERR_INTERNAL;
+void nc_read_open(const nc_ctx_t *ctx, const nc_addr_t *a, nc_page_fn fn,
+                  void *user, nc_open_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->outcome = NC_UNREADABLE;
+    if (!ctx || !ctx->client || !a || !fn || a->kind != KAD_KIND_OPEN) {
+        out->why = ctx && ctx->client ? NC_WHY_BAD_RECORD : NC_WHY_NOT_CONNECTED;
+        out->node_rc = ctx && ctx->client ? NC_ERR_ARG : -1;
+        return;
     }
-    int rc = nodus_client_put_ex(ctx->client, key, data, data_len, type, ttl,
-                                 value_id, seq, &val->signature, 0);
-    nodus_value_free(val);
-    if (rc != 0) QGP_LOG_INFO(LOG_TAG, "PUT refused or failed (rc=%d)", rc);
+    nodus_dget_req_t req;
+    if (req_of(a, &req) != 0) {
+        out->why = NC_WHY_BAD_RECORD;
+        out->node_rc = NC_ERR_ARG;
+        return;
+    }
+    nodus_key_t cursor;
+    bool have_cursor = false, first_empty = false, last_page = false;
+    for (size_t page = 0; page < NC_READ_MAX_PAGES; page++) {
+        if (ctx->cancel && *ctx->cancel) {
+            out->why = NC_WHY_CANCELLED;
+            out->node_rc = NC_ERR_CANCELLED;
+            return;
+        }
+        req.after = have_cursor ? &cursor : NULL;
+        nodus_dget_result_t res;
+        memset(&res, 0, sizeof(res));
+        int rc = nodus_client_dget(ctx->client, &req, 1, ctx->now, 0, &res);
+        out->pages = page + 1;
+        out->node_rc = rc;
+        if (res.outcome == NODUS_DGET_EMPTY) {
+            /* the first answer: nothing under the key. A later one: nothing
+             * after the cursor any more — the end of the key. */
+            if (page == 0) first_empty = true;
+            nodus_dget_results_free(&res, 1);
+            last_page = true;
+            break;
+        }
+        if (res.outcome != NODUS_DGET_FOUND) {
+            nc_read_t why;
+            nc_classify_get(rc, &res, &why);
+            out->why = why.why;
+            nodus_dget_results_free(&res, 1);
+            QGP_LOG_INFO(LOG_TAG, "OPEN page %zu unreadable: %s — cut short",
+                         page, nc_why_str(out->why));
+            return;                       /* cut short: never "absent"      */
+        }
+        out->expired += res.expired;
+        bool more = res.more;
+        if (res.count > 0) {
+            nc_row_t *rows = malloc(res.count * sizeof(*rows));
+            if (!rows) {
+                nodus_dget_results_free(&res, 1);
+                out->why = NC_WHY_NODE_ERROR;
+                return;
+            }
+            for (size_t i = 0; i < res.count; i++) {
+                rows[i].owner_fp = res.recs[i].writer;
+                rows[i].seq = res.recs[i].seq;
+                rows[i].end = res.recs[i].end;
+                rows[i].data = res.recs[i].body;
+                rows[i].data_len = res.recs[i].body_len;
+            }
+            int stop = fn(user, rows, res.count);
+            out->rows += res.count;
+            free(rows);
+            if (stop != 0) {
+                nodus_dget_results_free(&res, 1);
+                out->stopped = true;
+                out->why = NC_WHY_CANCELLED;
+                return;
+            }
+        }
+        if (more) {
+            cursor = res.next;
+            have_cursor = true;
+        }
+        nodus_dget_results_free(&res, 1);
+        if (!more) { last_page = true; break; }
+    }
+    if (!last_page) {
+        /* pages remain after the bound: cut short, never "absent" (9.3a) */
+        out->why = NC_WHY_TOO_LARGE;
+        return;
+    }
+    if (out->rows > 0) {
+        out->outcome = NC_FOUND;
+    } else if (first_empty) {
+        out->outcome = NC_EMPTY;
+    } else if (out->expired > 0) {
+        out->why = NC_WHY_EXPIRED_HERE;    /* all expired by this clock       */
+    } else {
+        out->outcome = NC_EMPTY;           /* the quorum said nothing after
+                                            * the cursor and nothing before   */
+    }
+}
+
+/* ── writes ───────────────────────────────────────────────────────── */
+
+static const nodus_key_t *seqmem_find(const nc_seqmem_t *m, const nodus_key_t *k,
+                                      uint64_t *seq) {
+    if (!m) return NULL;
+    for (size_t i = 0; i < m->used; i++)
+        if (memcmp(m->key[i].bytes, k->bytes, NODUS_KEY_BYTES) == 0) {
+            *seq = m->seq[i];
+            return &m->key[i];
+        }
+    return NULL;
+}
+
+static void seqmem_note(nc_seqmem_t *m, const nodus_key_t *k, uint64_t seq) {
+    if (!m) return;
+    for (size_t i = 0; i < m->used; i++)
+        if (memcmp(m->key[i].bytes, k->bytes, NODUS_KEY_BYTES) == 0) {
+            if (seq > m->seq[i]) m->seq[i] = seq;
+            return;
+        }
+    size_t at = m->used < NC_SEQMEM_SLOTS ? m->used++ : m->next;
+    m->key[at] = *k;
+    m->seq[at] = seq;
+    if (at == m->next) m->next = (m->next + 1) % NC_SEQMEM_SLOTS;
+}
+
+int nc_put(const nc_ctx_t *ctx, const nc_addr_t *a, const uint8_t *body,
+           size_t body_len, uint64_t end, uint64_t base_seq, nc_put_t *res) {
+    nc_put_t dummy;
+    if (!res) res = &dummy;
+    memset(res, 0, sizeof(*res));
+    res->outcome = NODUS_DPUT_COULD_NOT;
+    res->rc = NC_ERR_ARG;
+    if (!ctx || !ctx->client || !ctx->keys || !a || ctx->now == 0 ||
+        (!body && body_len > 0) || body_len > KAD_BODY_MAX || base_seq == UINT64_MAX)
+        return res->rc;
+    /* what is written is the own record: OWNED under the own fingerprint, or
+     * the own entry of an OPEN key */
+    if (a->kind == KAD_KIND_OWNED &&
+        (!a->has_who || memcmp(a->who.bytes, ctx->keys->id.node_id.bytes, NODUS_KEY_BYTES) != 0))
+        return res->rc;
+    if (ctx->cancel && *ctx->cancel) { res->rc = NC_ERR_CANCELLED; return res->rc; }
+    if (!nodus_client_is_ready(ctx->client)) { res->rc = -1; return res->rc; }
+
+    kad_record_t *rec = calloc(1, sizeof(*rec));
+    if (!rec) { res->rc = NC_ERR_INTERNAL; return res->rc; }
+    rec->kind = a->kind;
+    memcpy(rec->label, a->label, KAD_LABEL_BYTES);
+    rec->pk = ctx->keys->id.pk;
+    rec->end = end;
+    rec->body = body;
+    rec->body_len = body_len;
+    /* the greater of the clock, the base record's number + 1 and the highest
+     * number this library signed for this key + 1 (4.10, PROPOSAL) */
+    uint64_t seq = ctx->now;
+    if (base_seq != 0 && base_seq + 1 > seq) seq = base_seq + 1;
+    nodus_key_t key;
+    if (kad_key_derive(a->kind, a->kind == KAD_KIND_OWNED ? &ctx->keys->id.node_id : NULL,
+                       a->label, &key) != 0) {
+        free(rec);
+        res->rc = NC_ERR_ARG;
+        return res->rc;
+    }
+    uint64_t mem = 0;
+    if (seqmem_find(ctx->seqmem, &key, &mem) && mem != UINT64_MAX && mem + 1 > seq)
+        seq = mem + 1;
+    rec->seq = seq;
+    if (kad_record_sign(rec, &ctx->keys->id.sk) != 0) {
+        memset(rec, 0, sizeof(*rec));
+        free(rec);
+        res->rc = NC_ERR_INTERNAL;
+        return res->rc;
+    }
+    nodus_dput_result_t pr;
+    memset(&pr, 0, sizeof(pr));
+    int rc = nodus_client_dput(ctx->client, rec, 0, &pr);
+    memset(rec, 0, sizeof(*rec));
+    free(rec);
+    res->rc = rc;
+    res->outcome = pr.outcome;
+    res->stored_by = pr.stored_by;
+    res->asked = pr.asked;
+    res->reason = pr.reason;
+    res->seq = seq;
+    res->end = end;
+    /* sent (whether or not an answer came): the next write of this key is
+     * numbered above it */
+    if (rc != -1) seqmem_note(ctx->seqmem, &key, seq);
+    if (rc != 0 || pr.outcome != NODUS_DPUT_STORED)
+        QGP_LOG_INFO(LOG_TAG, "PUT not stored: rc=%d outcome=%d reason=%u ack=%u/%u",
+                     rc, (int)pr.outcome, (unsigned)pr.reason,
+                     (unsigned)pr.stored_by, (unsigned)pr.asked);
+    return res->rc;
+}
+
+/* The own address of `a`: OWNED is already; an OPEN key is read for the own
+ * entry only. */
+static void own_addr(const nc_ctx_t *ctx, const nc_addr_t *a, nc_addr_t *own) {
+    *own = *a;
+    if (a->kind == KAD_KIND_OPEN) {
+        own->who = ctx->keys->id.node_id;
+        own->has_who = true;
+    }
+}
+
+int nc_put_blind(const nc_ctx_t *ctx, const nc_addr_t *a, const uint8_t *body,
+                 size_t body_len, uint64_t end, nc_put_t *res) {
+    nc_put_t dummy;
+    if (!res) res = &dummy;
+    int rc = nc_put(ctx, a, body, body_len, end, 0, res);
+    if (rc != 0 || res->outcome != NODUS_DPUT_STALE) return rc;
+    /* STALE: a newer version exists. Read it again, check it (the library
+     * does), and sign above ITS number — the number in the STALE answer is
+     * never used (a lying node could make a device sign the largest number). */
+    nc_addr_t own;
+    nc_read_t rd;
+    own_addr(ctx, a, &own);
+    nc_read_one(ctx, &own, &rd);
+    if (rd.outcome != NC_FOUND || !rd.value) {
+        nc_read_clear(&rd);
+        return rc;                         /* still STALE: the caller reports */
+    }
+    uint64_t base = rd.value->seq, base_end = rd.value->end;
+    nc_read_clear(&rd);
+    /* a replacement never ends before the version it replaces (4.7) */
+    if (end != 0 && (base_end == 0 || base_end > end)) end = base_end;
+    nc_put_t again;
+    rc = nc_put(ctx, a, body, body_len, end, base, &again);
+    again.retried = true;
+    *res = again;
     return rc;
+}
+
+int nc_withdraw(const nc_ctx_t *ctx, const nc_addr_t *a, bool *nothing,
+                nc_put_t *res) {
+    nc_put_t dummy;
+    if (!res) res = &dummy;
+    memset(res, 0, sizeof(*res));
+    if (nothing) *nothing = false;
+    if (!ctx || !ctx->keys || !a || a->kind != KAD_KIND_OPEN) {
+        res->rc = NC_ERR_ARG;
+        return res->rc;
+    }
+    nc_addr_t own;
+    own_addr(ctx, a, &own);
+    /* STALE: the version read was not the newest; once more from the read, as
+     * in nc_put_blind (4.10) */
+    for (int attempt = 0;; attempt++) {
+        nc_read_t rd;
+        nc_read_one(ctx, &own, &rd);
+        if (rd.outcome == NC_EMPTY ||
+            (rd.outcome == NC_FOUND && rd.value && rd.value->data_len == 0)) {
+            /* nothing there, or already withdrawn */
+            nc_read_clear(&rd);
+            if (nothing) *nothing = true;
+            return NC_OK;
+        }
+        if (rd.outcome != NC_FOUND || !rd.value) {
+            res->rc = NC_ERR_UNREADABLE;
+            nc_read_clear(&rd);
+            return res->rc;
+        }
+        /* an empty body, the same end time, a number above the version it
+         * withdraws (4.7: never a replacement that ends before the one it
+         * replaces) */
+        uint64_t end = rd.value->end, base = rd.value->seq;
+        nc_read_clear(&rd);
+        int rc = nc_put(ctx, a, NULL, 0, end, base, res);
+        res->retried = attempt > 0;
+        if (rc != 0 || res->outcome != NODUS_DPUT_STALE || attempt > 0) return rc;
+    }
 }

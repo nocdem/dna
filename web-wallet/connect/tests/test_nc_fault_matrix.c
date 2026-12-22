@@ -1,130 +1,165 @@
 /**
- * Nodus Connect thin core — R0 fault matrix against a node over real
- * tier-2 (package NC-2; design rev 5 §1.4 R0 / R1, §2.1, §6.4 F1; thin-core
- * decision S3 + Q1 + the EXCLUSIVE profile-write decision).
+ * Nodus Connect thin core — the three-outcome read and the signed store
+ * against a fake node, on the new DHT (package P6b of
+ * docs/plans/approved/2026-12-22-new-dht-kademlia.md: 4.6, 4.7, 4.10, 7.3,
+ * 7.5, 9.3a, T10; before it, design rev 5 §1.4 R0 / R1, §2.1, §6.4 F1,
+ * thin-core decision S3 + Q1).
  *
  * The REAL nodus client (compiled from the same sources as the wasm build)
- * talks to a fake node built the way nodus/tests/test_client_spend_status.c
- * builds its fake (nodus_tcp_t + nodus_t2_* encoders, plain auth_ok,
- * unencrypted session). The fake answers GET / GET_ALL with a reply chosen
- * per case and counts every PUT it receives.
+ * talks to a fake node: the secret-connection responder of
+ * nodus/tests/nodus_test_session.h (the client only connects to a node it has
+ * pinned), plus a frame handler that decodes the client's "dput" and "dget"
+ * requests with the library's own wire module and answers them with the
+ * library's own encoders (kad_client_wire). The fake keeps a small table of
+ * records so a store and the read that follows see each other; scripted
+ * answers (STALE, NOT STORED, REFUSED with a reason) override it per case.
+ * Every record the fake receives is checked with kad_record_authentic, so a
+ * record Connect built that the node code would refuse fails here too.
  *
- * What it proves:
- *   F1  timeout (the node never answers)      -> UNREADABLE(timeout)
- *   F2  empty result                          -> EMPTY
- *   F3  a value with a broken DHT signature   -> UNREADABLE(bad_signature)
- *   F4  a value owned by another identity     -> UNREADABLE(wrong_owner)
- *   F5  a "val" that does not decode (F1)     -> UNREADABLE(undecodable)
- *   F6  a good own profile                    -> FOUND, record verified
- *   W1  profile update after F1/F3/F4/F5-type answers: status "wait" and
- *       the node received ZERO PUTs (UNREADABLE never leads to a write)
- *   W2  EMPTY for a restored identity (fresh = false): "wait", zero PUTs (Q1)
- *   W3  EMPTY for a fresh identity (fresh = true): one PUT, type EXCLUSIVE,
- *       ttl 0, value_id = nodus_identity_value_id; the record verifies and
- *       carries the edited field (created = true)
- *   W4  FOUND: one EXCLUSIVE PUT; the record keeps the fields it did not
- *       edit (bio from the node), version = node version + 1
- *   W5  the PUT answered NODUS_ERR_KEY_OWNED -> status "taken" (terminal)
- *   (F1..F6 and W1..W5 read the profile with get_all since the shadowing
- *   fix: the fake answers get_all with "vals", a single GET with "val".)
- *   P1  profile shadowing: a stranger's PERMANENT row with seq 2^40 next
- *       to the owner's PERMANENT seq-1 row (the node's single GET would
- *       return the stranger's) -> FOUND with the OWNER's record, foreign 1
- *   P2  the stranger's row alone -> UNREADABLE(wrong_owner), foreign 1 —
- *       never FOUND. Chosen over EMPTY because design rev 5 §1.4 R0 maps
- *       "a value whose owner_fp is not the expected writer" to UNREADABLE
- *   P3  ... and the write gate waits with zero PUTs even for a fresh identity
- *   P4  shadow + update: the base is the owner's record (version 5 -> 6,
- *       unedited bio kept), one EXCLUSIVE PUT, foreign 1 reported
- *   P5  owner row + an item that does not decode -> UNREADABLE(undecodable)
- *   P6  ... and zero PUTs (the item may be the owner's newer row)
- *   C1  a profile row kept from a FOUND read passes nc_profile_check again
- *       (same keys) — the page's profile cache (profile_cache.h:40)
- *   C2  the same row under another fingerprint is refused
- *   C3  the row with one byte changed inside the signed part is refused
- *   B1  a day bucket read with no skip hash is decoded and its SHA3-256
- *       blob hash is set
- *   B2  the same bucket with that hash as skip_blob: FOUND, unchanged,
- *       nothing decoded (the app's blob cache, dht_dm_outbox.c:30-80)
- *   B3  a skip hash of another bucket: decoded as usual
- *   (B1-B3 read the fake's profile row as a bucket: it does not decode as
- *   messages, which is enough to tell "decoded" from "skipped"; they do
- *   not prove anything about real message decoding.)
- *   (Since the paged reads — DHT Package A, nc_read_all — every get_all the
- *   core sends carries "pg" (+ "own" for an owner-filtered read); the fake
- *   answers it as a paging node, "more": false unless a mode below asks
- *   for more pages, and still serves every mode above. Expectations of the
- *   cases above are unchanged.)
- *   N1  the owner's row on page 2 behind more = true + "next" -> FOUND; two
- *       page requests, both with "own" = the owner's fp
- *   N2  an owner-filtered read with pages left after NC_READ_MAX_PAGES ->
- *       UNREADABLE(too_large) after exactly NC_READ_MAX_PAGES requests;
- *       profile and contact-list writes wait with zero PUTs (fresh too)
- *   N3  a pre-paging reply ("vals": [], no "more") -> UNREADABLE(node_error),
- *       never EMPTY; zero PUTs even for a fresh identity
- *   N4  error 21 (unavailable) -> UNREADABLE(node_error), zero PUTs
- *   N5  the owner-less request inbox past NC_READ_MAX_PAGES: truncated; with
- *       nothing read UNREADABLE(too_large), not EMPTY
- *   Q1  get_all of the request inbox whose only item does not decode ->
- *       UNREADABLE, never EMPTY
- *   L1  contact-list add after timeout / bad signature / undecodable: wait,
- *       zero PUTs (even for a fresh identity)
- *   L2  contact-list add, EMPTY, restored identity: wait, zero PUTs (Q1)
- *   L3  EMPTY, fresh: one PUT, EXCLUSIVE, ttl 0, own value_id; the bytes,
- *       served back, read as the own list (CLST blob, self-Seal, authorship)
- *   L4  FOUND: merge only — the stored entry keeps its position and salt
- *       (a different salt for it is counted, not written), the new entry
- *       is appended
- *   L5  FOUND already holding every entry: unchanged, zero PUTs
- *   L6  a list sealed by another identity under the own DHT owner:
- *       UNREADABLE(bad_record), zero PUTs
- *   L7  first list answered NODUS_ERR_KEY_OWNED -> taken
- *   S1  salt sync after a timeout: wait, zero PUTs
- *   S2  salt sync, EMPTY + a local salt, restored identity: wait, zero PUTs
- *   S3  salt sync, EMPTY and no local salt: nothing to write
- *   S4  salt sync, EMPTY + a local salt, fresh identity: one EPHEMERAL PUT,
- *       ttl SALT_AGREEMENT_TTL, own value_id, a v1 packet (PACKET_TOTAL_SIZE)
- *       whose signature verifies under the own key and whose peer entry the
- *       peer's round-3 key unwraps to the local salt
+ * What it proves (parameters: default build, no flag; the clock is the
+ * context's `now`, never a real one):
+ *   F1  the node never answers                  -> UNREADABLE(timeout)
+ *   F2  EMPTY                                   -> EMPTY
+ *   F3  UNAVAILABLE (busy / lookup cut / other) -> UNREADABLE with its reason,
+ *       never EMPTY
+ *   F4  every record expired by this device's clock (a clock one hour fast)
+ *       -> UNREADABLE(expired_here), not EMPTY and not found; with a second
+ *       record that has not expired, that one is returned and the expired one
+ *       is left out alone
+ *   F5  an answer that does not decode / a record signed by another key than
+ *       the one asked for / an error frame -> UNREADABLE
+ *   F6  a good own profile                      -> FOUND, record verified, seq
+ *       and end of the record returned
+ *   W1  a profile update after every UNREADABLE answer: status "wait" and the
+ *       node received ZERO stores (an unreadable read never leads to a write)
+ *   W2  EMPTY for a restored identity: "wait", zero stores (Q1)
+ *   W3  EMPTY for a fresh identity: one store; OWNED, the label of table K2
+ *       ("profile", hashed here), end = now + 30 days - 1 hour without a
+ *       chain name and "no end" with one; the record is authentic; the stored
+ *       sequence number is the clock
+ *   W4  FOUND: one store, version = read version + 1, unedited fields kept,
+ *       sequence number = max(clock, read seq + 1)
+ *   W5  two stores of one key in the same second get different, rising
+ *       sequence numbers (4.10)
+ *   W6  STALE: the store is answered STALE with a huge newer number; the
+ *       identity reads the key again, applies the change to THAT version and
+ *       signs above ITS number (never the number in the answer); two stores
+ *       and one read in between; the second store carries the newer
+ *       version's fields; W6d: when the read after STALE does not show the
+ *       newer version either, nothing is signed on the older one: FAILED, one
+ *       store (the caller tries again later)
+ *   W7  NOT STORED (owner full, node full, chain unreadable, busy, lookup
+ *       cut), REFUSED (invalid, key mismatch, expired, life too long, body
+ *       too large) and COULD NOT (no answer to the store) come back as
+ *       FAILED with their counts and reasons; none is turned into STORED
+ *   W8  a fetched own profile with a lower sequence number than the device
+ *       has seen -> UNREADABLE(stale_copy), and the update waits with zero
+ *       stores
+ *   W9  the fetched record has "no end" and the call has no chain name: wait,
+ *       zero stores (a replacement never ends before the one it replaces)
+ *   L1  contact list: after an unreadable read, wait, zero stores
+ *   L2  EMPTY + restored identity: wait, zero stores
+ *   L3  EMPTY + fresh: one store, label "contactlist", the list reads back
+ *   L4  FOUND: the list written is the UNION of the fetched list and the
+ *       device's contacts; the fetched entry keeps its place and salt
+ *   L5  FOUND already holding every entry: unchanged, zero stores
+ *   L6  a list sealed by another identity under the own key -> UNREADABLE
+ *       (bad_record), zero stores
+ *   L7  STALE: another device's newer list appears after the first store;
+ *       read again, union applied to THAT list, one more store signed above
+ *       its number; the list held afterwards has both devices' entries
+ *   L8  a list read with "no end" and no chain name: wait; with the name:
+ *       written again with no end
+ *   L9  renewal (plan L10): with the page's renewal flag and nothing new the
+ *       union is stored again with a new end; without it, nothing is stored;
+ *       L9c: the same with no contact on the device
+ *   R1  request: one OPEN store under the box label "<recipient>:requests",
+ *       end = now + 7 days
+ *   R2  the request box is read from the cursor until "more" is false: three
+ *       pages -> all entries, three page requests; R2f: twenty pages (more than
+ *       the 8 the old reader stopped at) are read to their end; a page that
+ *       cannot be read in the middle -> UNREADABLE with the entries of the
+ *       pages read; a box longer than NC_READ_MAX_PAGES pages ->
+ *       UNREADABLE(too_large) with the entries read so far (many strangers'
+ *       entries cannot hide the ones already read)
+ *   R3  withdrawal: an empty body with the SAME end as the entry withdrawn,
+ *       a sequence number above it; nothing there -> success, zero stores;
+ *       an unreadable box -> NC_ERR_UNREADABLE, zero stores
+ *   S1  salt: after a timeout wait, zero stores; EMPTY restored: wait; EMPTY
+ *       with no local salt: nothing to write; EMPTY fresh with a local salt:
+ *       one OPEN store, ending now + 30 days - 1 hour, a v1 packet whose
+ *       signature verifies; the read asks for the two parties' entries only
+ *       ("only this writer" for me and for the peer, one frame)
+ *   O1  outbox and acknowledgement: one OWNED store each with the label of
+ *       table K2 (hashed here); outbox ends in 7 days, acknowledgement in
+ *       30 days - 1 hour
+ *   O2  a day bucket the peer wrote is read at the label of table K2; a body
+ *       that is not a bucket is UNREADABLE-or-FOUND-with-nothing, never EMPTY
+ *       (the repeat read with the bucket's hash, "unchanged", needs a real
+ *       encrypted bucket: covered by test_nc_wire and the browser tests)
+ *   O3  a blind store answered STALE is repeated with an end no earlier than
+ *       the version it replaces
+ *   G1  group day bucket: the own entry read, united with the device's items,
+ *       stored; the same items again -> unchanged, zero stores; an item of
+ *       another day -> refused before any read
+ *   G2  STALE: another device of this identity added a message meanwhile: the
+ *       second store holds ITS message too, above its number, ending no
+ *       earlier; G3: the read after STALE shows no newer version: FAILED, one
+ *       store; G4: an own entry that does not decode is not overwritten
+ *
+ * Old behaviour this file used to assert, and what stands in its place (plan
+ * 4.2 K2, 4.7, 7.3; none of it is merely deleted):
+ *   - "stranger's row shadows the owner's / foreign count" (R1, P1-P3): a key
+ *     now holds one writer's records and the fingerprint is part of an OWNED
+ *     key, so another writer's row cannot occupy it; F5 keeps the case that a
+ *     record not signed by the owner is never FOUND.
+ *   - "KEY_OWNED = taken" (profile, contact list, group head): the status
+ *     "taken" does not exist any more (plan 4.2); a store ends as W7 / W6.
+ *   - "name verify (<name>:lookup)": the row has no label in table K2; the
+ *     claimed name is shown as a claim only (the plan's 7.3 row list).
+ *   - bad signature / wrong owner of a tier-2 value: the library checks the
+ *     signature and the key itself (kad_record_authentic, kad_read_*); the
+ *     case that remains reachable from the page is F5.
+ *   - the old get_all page bound of 8 pages: now R2d (a box that never ends).
  *
  * What it requires: the native build of web-wallet/connect/tests; no
- * environment. Ports: the fake listens on 127.0.0.1:0 (kernel-chosen).
- * The client's request timeout is set to 1500 ms so F1 completes; that is
- * the case's input, not a tuned wait (every other case is answered).
+ * environment. Ports: the fake listens on 127.0.0.1:0 (kernel-chosen). A case
+ * in which the fake gives no answer (F1, W1a, L1, S1a: reads; W7h: the store)
+ * waits the library's own bound, NODUS_DGET_TIMEOUT_MS (35 s) for a read and
+ * NODUS_DPUT_TIMEOUT_MS (25 s) for a store — about 3 minutes in all; the bound
+ * is the library's, not set or shortened here, and every other case is
+ * answered at once.
  * What it leaves behind: nothing (fake thread joined, client closed).
  *
  * How it can lie:
- *   - A real node cannot be made to serve a bad signature or an
- *     undecodable value; the fake does, so F3/F5 prove the client-side
- *     classification only.
- *   - "Zero PUTs" is counted at the fake: a PUT the client failed to send
- *     would also count zero — W3/W4, L3/L4 and S4 show the same code paths
- *     do send.
- *   - P1-P6: the fake decides what get_all returns and in which order (it
- *     sends seq DESC as nodus_storage.c GET_ALL_SQL does); they prove the
- *     client-side choice, not that a real node keeps both rows. A real
- *     node's get_all is also never complete (design §6.4 F5): the owner's
- *     row can be missing from a real answer, which reads as P2.
- *   - The fake never applies "own": it sends the rows of its mode whatever
- *     the filter (as a node that ignores it would). F4, W1c and P1-P4 thus
- *     pin the client's counting of a foreign row; a real Package A node
- *     filters by owner, sends no foreign row, and answers F4 / P2 / P3 as
- *     an empty page (EMPTY — for a fresh identity P3 would then write).
- *   - N1-N5 prove the client's paging loop against the fake's cursors, not
- *     a real node's page budget (nodus_storage_get_all_page).
- *   - L3/L4 read the PUT back with the same C that wrote it: they prove the
+ *   - The fake's answers are scripted: F3-F5 prove the client-side
+ *     classification only, not that a node sends such answers.
+ *   - "Zero stores" is counted at the fake: a store the client failed to send
+ *     would also count zero — W3/W4, L3/L4, S1 and R1 show the same code
+ *     paths do send.
+ *   - The table is the fake's, written to behave as the node's selection rule
+ *     (higher seq wins, else STALE); a node that behaves differently is not
+ *     covered. Replication to several nodes is not simulated: "stored by"
+ *     counts are the script's.
+ *   - Reads of one key through several nodes (the quorum of 5) are the
+ *     library's and tested in nodus/tests/test_kad_client.c; here a get is
+ *     one frame answered once.
+ *   - L3/L4 read the store back with the same C that wrote it: they prove the
  *     core agrees with the codecs it compiles, not that the frozen app reads
- *     the list (NC-3's job against real app records).
+ *     the list.
  */
 
 #include "nc_core.h"
+#include "nc_group_net.h"
 #include "codec/salt_agreement_codec.h"
 #include "transport/nodus_tcp.h"
-#include "protocol/nodus_tier2.h"
 #include "protocol/nodus_cbor.h"
-#include "core/nodus_value.h"
+#include "kad/kad_record.h"
+#include "kad/kad_client_wire.h"
 #include "crypto/nodus_sign.h"
 #include "crypto/nodus_identity.h"
+#include "crypto/hash/qgp_sha3.h"
+#include "nodus_test_session.h"
 
 #include <json-c/json.h>
 #include <pthread.h>
@@ -132,6 +167,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int passed, failed;
 #define CHECK(cond, name) do {                                        \
@@ -143,67 +179,351 @@ static const char *WORDS =
     "abandon abandon abandon abandon abandon abandon abandon abandon "
     "abandon abandon abandon abandon abandon abandon abandon abandon "
     "abandon abandon abandon abandon abandon abandon abandon art";
+static const char *WORDS_PEER =
+    "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo "
+    "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote";
+
+#define NOW 1791500000ULL
+#define DAY 86400ULL
+
+/* ── the fake node ───────────────────────────────────────────────────── */
 
 typedef enum {
-    M_TIMEOUT = 0, M_EMPTY, M_GOOD, M_BAD_SIG, M_WRONG_OWNER, M_UNDECODABLE,
-    M_VALS_JUNK,
-    M_PAYLOAD,         /* g_fake.serve as an own EXCLUSIVE value            */
-    M_SHADOW,          /* get_all: stranger PERMANENT high seq + owner row  */
-    M_FOREIGN_ONLY,    /* get_all: the stranger's row alone                 */
-    M_OWNER_PLUS_JUNK, /* get_all: owner row + an item that does not decode */
-    M_PAGED_OWNER,     /* paged get_all: page 1 empty + more/next, page 2
-                        * (asked with that cursor) = the owner's row        */
-    M_ENDLESS,         /* paged get_all: every page empty + more = true     */
-    M_LEGACY_EMPTY,    /* any read: a pre-paging reply ("vals": [], no
-                        * "more")                                           */
-    M_UNAVAILABLE      /* any read: error NODUS_ERR_UNAVAILABLE (21)        */
-} mode_t_;
+    G_TIMEOUT = 0, /* no answer                                              */
+    G_TABLE,       /* answer from the table (EMPTY when nothing is there)    */
+    G_BUSY, G_CUT, G_UNAVAIL,          /* UNAVAILABLE with a reason          */
+    G_JUNK,        /* a frame that does not decode                           */
+    G_ERROR,       /* an error frame                                         */
+    G_FAIL_PAGE2   /* the table, but the second page is UNAVAILABLE          */
+} gmode_t;
+
+#define TABLE_MAX 128
+#define SCRIPT_MAX 8
+#define HIST_MAX 16
+
+typedef struct { kad_record_t r; uint8_t *body; } trec_t;
 
 typedef struct {
     nodus_tcp_t     *tcp;
-    _Atomic int      mode;
-    _Atomic int      put_reply;     /* 0 = ok, else an error code */
-    _Atomic int      puts;
-    _Atomic int      page_reqs;     /* get_all requests with "pg" / "after" */
-    _Atomic int      own_reqs;      /* ... of which "own" = the own fp      */
+    nodus_inter_session_module_t *mod;
+    nodus_identity_t node;
+    _Atomic int      gmode;
     _Atomic bool     stop;
     pthread_t        tid;
     uint8_t         *buf;
-    /* last PUT */
     pthread_mutex_t  mu;
-    int              put_type;
-    uint32_t         put_ttl;
-    uint64_t         put_vid;
-    char            *put_data;
-    size_t           put_len;
-    /* M_PAYLOAD: the bytes served (set while the fake is idle) */
-    uint8_t         *serve;
-    size_t           serve_len;
+    /* the table */
+    trec_t           table[TABLE_MAX];
+    int              ntable;
+    size_t           page_recs;          /* records per answer page          */
+    /* scripted store answers, consumed in order; none left = the table rule */
+    kad_cw_put_ans_t script[SCRIPT_MAX];
+    int              nscript, script_at;
+    /* what came in */
+    int              puts, gets, get_frames;
+    trec_t           hist[HIST_MAX];     /* every record received, in order  */
+    int              nhist;
+    bool             had_writer_filter[KAD_CW_MAX_GETS];
+    nodus_key_t      saw_writer[KAD_CW_MAX_GETS];
+    size_t           last_get_n;
+    int              pages_asked;
+    int              not_authentic;
+    /* a record the fake installs in its table right after the n-th store of a
+     * case arrived (another device that wrote meanwhile: W6, L7) */
+    bool             has_install;
+    int              install_after;
+    trec_t           install;
+    _Atomic int      encode_failed;      /* a scripted frame that did not encode */
 } fake_t;
 
-#define FAKE_BUF (1024 * 1024)
+#define FAKE_BUF (4 * 1024 * 1024)
 static fake_t g_fake;
-static nc_keys_t *g_keys;
-static nc_keys_t *g_peer_keys;
-static nodus_key_t g_own_fp;            /* g_keys->fp as a key */
+static nc_keys_t *g_keys, *g_peer_keys;
 static nodus_identity_t *g_stranger;
 
-static void resp_header(cbor_encoder_t *enc, uint32_t txn) {
-    cbor_encode_map(enc, 4);
-    cbor_encode_cstr(enc, "t"); cbor_encode_uint(enc, txn);
-    cbor_encode_cstr(enc, "y"); cbor_encode_cstr(enc, "r");
-    cbor_encode_cstr(enc, "q"); cbor_encode_cstr(enc, "result");
+static void trec_free(trec_t *t) {
+    free(t->body);
+    memset(t, 0, sizeof(*t));
 }
 
-/* A valid own profile record, bio "from-dht", version 5. */
-static char *profile_json(void) {
+static int trec_copy(trec_t *dst, const kad_record_t *src) {
+    memset(dst, 0, sizeof(*dst));
+    dst->r = *src;
+    dst->body = malloc(src->body_len ? src->body_len : 1);
+    if (!dst->body) return -1;
+    if (src->body_len) memcpy(dst->body, src->body, src->body_len);
+    dst->r.body = dst->body;
+    return 0;
+}
+
+static void fake_reset_counts(void) {
+    pthread_mutex_lock(&g_fake.mu);
+    g_fake.puts = g_fake.gets = g_fake.get_frames = 0;
+    for (int i = 0; i < g_fake.nhist; i++) trec_free(&g_fake.hist[i]);
+    g_fake.nhist = 0;
+    g_fake.pages_asked = 0;
+    g_fake.not_authentic = 0;
+    g_fake.nscript = g_fake.script_at = 0;
+    if (g_fake.has_install) trec_free(&g_fake.install);
+    g_fake.has_install = false;
+    pthread_mutex_unlock(&g_fake.mu);
+}
+
+static void table_clear(void) {
+    pthread_mutex_lock(&g_fake.mu);
+    for (int i = 0; i < g_fake.ntable; i++) trec_free(&g_fake.table[i]);
+    g_fake.ntable = 0;
+    g_fake.page_recs = 1000;
+    pthread_mutex_unlock(&g_fake.mu);
+}
+
+/* table order: by key, then writer */
+static int trec_cmp(const trec_t *a, const trec_t *b) {
+    int c = memcmp(a->r.key.bytes, b->r.key.bytes, NODUS_KEY_BYTES);
+    return c ? c : memcmp(a->r.writer.bytes, b->r.writer.bytes, NODUS_KEY_BYTES);
+}
+
+/* caller holds mu; replaces the record of the same (key, writer) */
+static void table_put(const kad_record_t *r) {
+    trec_t t;
+    if (trec_copy(&t, r) != 0) return;
+    for (int i = 0; i < g_fake.ntable; i++) {
+        if (trec_cmp(&g_fake.table[i], &t) == 0) {
+            trec_free(&g_fake.table[i]);
+            g_fake.table[i] = t;
+            return;
+        }
+    }
+    if (g_fake.ntable == TABLE_MAX) { trec_free(&t); return; }
+    int at = g_fake.ntable;
+    while (at > 0 && trec_cmp(&g_fake.table[at - 1], &t) > 0) {
+        g_fake.table[at] = g_fake.table[at - 1];
+        at--;
+    }
+    g_fake.table[at] = t;
+    g_fake.ntable++;
+}
+
+static const trec_t *table_find(const nodus_key_t *key, const nodus_key_t *writer) {
+    for (int i = 0; i < g_fake.ntable; i++)
+        if (memcmp(g_fake.table[i].r.key.bytes, key->bytes, NODUS_KEY_BYTES) == 0 &&
+            (!writer || memcmp(g_fake.table[i].r.writer.bytes, writer->bytes, NODUS_KEY_BYTES) == 0))
+            return &g_fake.table[i];
+    return NULL;
+}
+
+/* A signed record by `id` (kind, label from a string) for the table. */
+static int label_str(const char *s, uint8_t label[64]) {
+    return qgp_sha3_512((const uint8_t *)s, strlen(s), label);
+}
+
+static int make_rec(kad_record_t *r, const nodus_identity_t *id, uint8_t kind,
+                    const uint8_t label[64], const uint8_t *body, size_t n,
+                    uint64_t seq, uint64_t end) {
+    memset(r, 0, sizeof(*r));
+    r->kind = kind;
+    memcpy(r->label, label, 64);
+    r->pk = id->pk;
+    r->seq = seq;
+    r->end = end;
+    r->body = body;
+    r->body_len = n;
+    return kad_record_sign(r, &id->sk);
+}
+
+static void table_add(const nodus_identity_t *id, uint8_t kind, const char *label,
+                      const uint8_t *body, size_t n, uint64_t seq, uint64_t end) {
+    uint8_t l[64];
+    kad_record_t r;
+    if (label_str(label, l) != 0 || make_rec(&r, id, kind, l, body, n, seq, end) != 0) {
+        printf("FATAL: table record\n");
+        exit(1);
+    }
+    pthread_mutex_lock(&g_fake.mu);
+    table_put(&r);
+    pthread_mutex_unlock(&g_fake.mu);
+}
+
+/* A frame that did not encode is the TEST's defect (a combination the wire
+ * rules forbid), never an answer: it is counted and fails the run, not
+ * dropped into a client timeout. */
+static void send_frame(nodus_tcp_conn_t *conn, size_t len, int rc) {
+    if (rc != 0) { atomic_fetch_add(&g_fake.encode_failed, 1); return; }
+    if (len > 0) nodus_tcp_send(conn, g_fake.buf, len);
+}
+
+static void answer_put(nodus_tcp_conn_t *conn, const kad_cw_put_req_t *req) {
+    size_t len = 0;
+    kad_cw_put_ans_t a;
+    memset(&a, 0, sizeof(a));
+    a.txn = req->head.txn;
+    uint8_t why = 0;
+    if (kad_record_authentic(&req->rec, &why) != KAD_OK) g_fake.not_authentic++;
+    bool scripted = g_fake.script_at < g_fake.nscript;
+    if (scripted) {
+        a = g_fake.script[g_fake.script_at++];
+        a.txn = req->head.txn;
+        if (a.code == 0) return;           /* scripted: the node never answers this store */
+    } else {
+        /* the node's own rule: a record that does not beat the one held is
+         * STALE (higher seq, then later end, then greater bytes) */
+        const trec_t *held = table_find(&req->rec.key, &req->rec.writer);
+        if (held && kad_record_cmp(&held->r, &req->rec) >= 0) {
+            a.code = KAD_PUT_STALE; a.ack = 0; a.asked = 3;
+            a.has_seq = true; a.newer_seq = held->r.seq;
+        } else {
+            a.code = KAD_PUT_STORED; a.ack = 3; a.asked = 3;
+            table_put(&req->rec);
+        }
+    }
+    if (a.code == KAD_PUT_STORED && scripted) table_put(&req->rec);
+    int rc = kad_cw_put_ans_encode(&a, g_fake.buf, FAKE_BUF, &len);
+    send_frame(conn, len, rc);
+    /* another device wrote meanwhile: its record appears after this store */
+    if (g_fake.has_install && g_fake.puts == g_fake.install_after) {
+        table_put(&g_fake.install.r);
+        trec_free(&g_fake.install);
+        g_fake.has_install = false;
+    }
+}
+
+static void answer_get(nodus_tcp_conn_t *conn, const kad_cw_get_req_t *req) {
+    int mode = atomic_load(&g_fake.gmode);
+    g_fake.last_get_n = req->n;
+    g_fake.get_frames++;
+    for (size_t i = 0; i < req->n; i++) {
+        const kad_cw_get_t *g = &req->gets[i];
+        g_fake.gets++;
+        g_fake.had_writer_filter[i] = g->has_writer;
+        if (g->has_writer) g_fake.saw_writer[i] = g->writer;
+        if (g->has_after) g_fake.pages_asked++;
+        size_t len = 0;
+        int rc = -1;
+        switch (mode) {
+        case G_TIMEOUT:
+            return;
+        case G_BUSY: case G_CUT: case G_UNAVAIL:
+            rc = kad_cw_get_ans_encode(req->head.txn, (uint8_t)i, KAD_GET_UNAVAILABLE, 0, 8,
+                                       mode == G_BUSY ? KAD_REASON_BUSY :
+                                       mode == G_CUT ? KAD_REASON_LOOKUP_CUT : 0,
+                                       NULL, 0, false, NULL, g_fake.buf, FAKE_BUF, &len);
+            break;
+        case G_JUNK: {
+            /* an answer to this very request whose body has an unknown field:
+             * the member "ok" renamed */
+            static const uint8_t ok_key[3] = { 0x62, 'o', 'k' };
+            rc = kad_cw_get_ans_encode(req->head.txn, (uint8_t)i, KAD_GET_EMPTY, 5, 8, 0,
+                                       NULL, 0, false, NULL, g_fake.buf, FAKE_BUF, &len);
+            uint8_t *at = NULL;
+            for (size_t b = 0; rc == 0 && b + 3 <= len && !at; b++)
+                if (memcmp(g_fake.buf + b, ok_key, 3) == 0) at = g_fake.buf + b;
+            if (at) at[2] = 'q'; else rc = -1;
+            break;
+        }
+        case G_ERROR:
+            rc = kad_cw_error_encode(req->head.txn, NODUS_ERR_UNAVAILABLE, "unavailable",
+                                     g_fake.buf, FAKE_BUF, &len);
+            break;
+        default: {                        /* G_TABLE and G_FAIL_PAGE2 */
+            if (mode == G_FAIL_PAGE2 && g->has_after) {
+                rc = kad_cw_get_ans_encode(req->head.txn, (uint8_t)i, KAD_GET_UNAVAILABLE, 0, 8,
+                                           KAD_REASON_BUSY, NULL, 0, false, NULL,
+                                           g_fake.buf, FAKE_BUF, &len);
+                break;
+            }
+            static kad_record_t sel[TABLE_MAX];   /* the fake's thread only, under mu */
+            size_t n = 0;
+            bool more = false;
+            for (int t = 0; t < g_fake.ntable; t++) {
+                const kad_record_t *r = &g_fake.table[t].r;
+                if (memcmp(r->key.bytes, g->key.bytes, NODUS_KEY_BYTES) != 0) continue;
+                if (g->has_writer && memcmp(r->writer.bytes, g->writer.bytes, NODUS_KEY_BYTES) != 0) continue;
+                if (g->has_after && memcmp(r->writer.bytes, g->after.bytes, NODUS_KEY_BYTES) <= 0) continue;
+                if (n == g_fake.page_recs) { more = true; break; }
+                sel[n++] = *r;
+            }
+            if (n == 0)
+                rc = kad_cw_get_ans_encode(req->head.txn, (uint8_t)i, KAD_GET_EMPTY, 5, 8, 0,
+                                           NULL, 0, false, NULL, g_fake.buf, FAKE_BUF, &len);
+            else
+                rc = kad_cw_get_ans_encode(req->head.txn, (uint8_t)i, KAD_GET_FOUND, 5, 8, 0,
+                                           sel, n, more, more ? &sel[n - 1].writer : NULL,
+                                           g_fake.buf, FAKE_BUF, &len);
+            break;
+        }
+        }
+        send_frame(conn, len, rc);
+    }
+}
+
+static void on_frame(nodus_tcp_conn_t *conn, const uint8_t *payload, size_t len, void *ctx) {
+    (void)ctx;
+    kad_cw_peek_t pk;
+    if (kad_cw_peek(payload, len, &pk) != KAD_OK || pk.type != 'q') return;
+    pthread_mutex_lock(&g_fake.mu);
+    if (pk.is_put) {
+        kad_cw_put_req_t *req = calloc(1, sizeof(*req));
+        if (req && kad_cw_put_req_decode(payload, len, req) == KAD_OK) {
+            g_fake.puts++;
+            if (g_fake.nhist < HIST_MAX && trec_copy(&g_fake.hist[g_fake.nhist], &req->rec) == 0)
+                g_fake.nhist++;
+            answer_put(conn, req);
+        }
+        free(req);
+    } else if (pk.is_get) {
+        kad_cw_get_req_t *req = calloc(1, sizeof(*req));
+        if (req && kad_cw_get_req_decode(payload, len, req) == KAD_OK) answer_get(conn, req);
+        free(req);
+    }
+    pthread_mutex_unlock(&g_fake.mu);
+}
+
+static void *fake_thread(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_fake.stop)) nodus_tcp_poll(g_fake.tcp, 10);
+    return NULL;
+}
+
+static int fake_start(void) {
+    memset(&g_fake, 0, sizeof(g_fake));
+    pthread_mutex_init(&g_fake.mu, NULL);
+    g_fake.page_recs = 1000;
+    g_fake.tcp = calloc(1, sizeof(nodus_tcp_t));
+    g_fake.buf = malloc(FAKE_BUF);
+    if (!g_fake.tcp || !g_fake.buf || nodus_identity_generate(&g_fake.node) != 0 ||
+        nodus_tcp_init(g_fake.tcp, -1) != 0)
+        return -1;
+    g_fake.tcp->on_frame = on_frame;
+    if (!(g_fake.mod = nts_attach(g_fake.tcp, &g_fake.node)) ||
+        nodus_tcp_listen(g_fake.tcp, "127.0.0.1", 0) != 0)
+        return -1;
+    return pthread_create(&g_fake.tid, NULL, fake_thread, NULL) == 0 ? 0 : -1;
+}
+
+static void fake_stop(void) {
+    atomic_store(&g_fake.stop, true);
+    pthread_join(g_fake.tid, NULL);
+    table_clear();
+    fake_reset_counts();
+    nodus_tcp_close(g_fake.tcp);
+    nodus_inter_session_free(g_fake.mod);
+    nodus_identity_clear(&g_fake.node);
+    free(g_fake.tcp);
+    free(g_fake.buf);
+    pthread_mutex_destroy(&g_fake.mu);
+}
+
+/* ── helpers ─────────────────────────────────────────────────────────── */
+
+/* A valid own profile record, bio `bio`, version `version`. */
+static char *profile_json(const char *bio, uint32_t version) {
     dna_unified_identity_t *id = dna_identity_create();
     if (!id) return NULL;
     memcpy(id->fingerprint, g_keys->fp, NC_FP_HEX_LEN);
     memcpy(id->dilithium_pubkey, g_keys->id.pk.bytes, sizeof(id->dilithium_pubkey));
     memcpy(id->kyber_pubkey, g_keys->kyber_pk, sizeof(id->kyber_pubkey));
-    snprintf(id->bio, sizeof(id->bio), "from-dht");
-    id->version = 5;
+    snprintf(id->bio, sizeof(id->bio), "%s", bio);
+    id->version = version;
     id->timestamp = 1700000000ULL;
     char *u = dna_identity_to_json_unsigned(id);
     size_t sl = sizeof(id->signature);
@@ -216,286 +536,68 @@ static char *profile_json(void) {
     return json;
 }
 
-/* One signed, serialised DHT value of `owner` at `key`. */
-static int sign_value(const nodus_key_t *key, const nodus_identity_t *owner,
-                      const uint8_t *data, size_t data_len,
-                      nodus_value_type_t type, uint64_t seq, int corrupt,
-                      uint8_t **out, size_t *out_len) {
-    nodus_value_t *v = NULL;
-    int rc = nodus_value_create(key, data, data_len, type, 0,
-                                nodus_identity_value_id(owner), seq,
-                                &owner->pk, &v);
-    if (rc != 0 || nodus_value_sign(v, &owner->sk) != 0) {
-        nodus_value_free(v);
-        return -1;
-    }
-    if (corrupt) v->signature.bytes[5] ^= 0x01;
-    rc = nodus_value_serialize(v, out, out_len);
-    nodus_value_free(v);
-    return rc;
+static void table_profile(const char *bio, uint32_t version, uint64_t seq, uint64_t end) {
+    char *j = profile_json(bio, version);
+    table_add(&g_keys->id, KAD_KIND_OWNED, "profile", (const uint8_t *)j, strlen(j), seq, end);
+    free(j);
 }
 
-/* The mode's value: the served payload (M_PAYLOAD) or the good own
- * profile, EXCLUSIVE, seq 1. */
-static int value_bytes(const nodus_key_t *key, const nodus_identity_t *owner,
-                       int corrupt, uint8_t **out, size_t *out_len) {
-    if (atomic_load(&g_fake.mode) == M_PAYLOAD)
-        return sign_value(key, owner, g_fake.serve, g_fake.serve_len,
-                          NODUS_VALUE_EXCLUSIVE, 1, corrupt, out, out_len);
-    char *json = profile_json();
-    if (!json) return -1;
-    int rc = sign_value(key, owner, (const uint8_t *)json, strlen(json),
-                        NODUS_VALUE_EXCLUSIVE, 1, corrupt, out, out_len);
-    free(json);
-    return rc;
+/* the i-th record the fake received, or NULL */
+static const kad_record_t *got(int i) {
+    return i >= 0 && i < g_fake.nhist ? &g_fake.hist[i].r : NULL;
 }
 
-/* F1 shape: a stranger's PERMANENT row at the profile key with a seq far
- * above the owner's. In M_SHADOW the owner's row is PERMANENT too (what
- * the frozen app's update leaves), so no row is EXCLUSIVE and the node's
- * single GET (nodus_storage.c GET_SQL :43-46, seq DESC) would return the
- * stranger's row. Its data is not a profile: if the core ever chose it,
- * the record checks would fail and the read would not be FOUND. */
-#define SHADOW_SEQ (1ULL << 40)
-static const char SHADOW_DATA[] = "{\"shadow\":1}";
-
-static int stranger_row(const nodus_key_t *key, uint8_t **out, size_t *out_len) {
-    return sign_value(key, g_stranger, (const uint8_t *)SHADOW_DATA,
-                      sizeof(SHADOW_DATA) - 1, NODUS_VALUE_PERMANENT,
-                      SHADOW_SEQ, 0, out, out_len);
+static bool label_is(const kad_record_t *r, const char *s) {
+    uint8_t l[64];
+    return r && label_str(s, l) == 0 && memcmp(l, r->label, 64) == 0;
 }
 
-/* The owner's good profile as the frozen app leaves it after an update:
- * PERMANENT (keyserver_profiles.c:199-201), seq 1. */
-static int owner_row_permanent(const nodus_key_t *key, uint8_t **out,
-                               size_t *out_len) {
-    char *json = profile_json();
-    if (!json) return -1;
-    int rc = sign_value(key, &g_keys->id, (const uint8_t *)json, strlen(json),
-                        NODUS_VALUE_PERMANENT, 1, 0, out, out_len);
-    free(json);
-    return rc;
+static bool authentic(const kad_record_t *r) {
+    uint8_t why;
+    return r && kad_record_authentic(r, &why) == KAD_OK;
 }
 
-/* The cursor M_PAGED_OWNER hands out after page 1 (and expects back). */
-static const uint64_t PAGE1_NEXT_VID = 0;
-
-static void enc_cursor(cbor_encoder_t *enc, const nodus_key_t *owner,
-                       uint64_t vid) {
-    cbor_encode_map(enc, 2);
-    cbor_encode_cstr(enc, "o"); cbor_encode_bstr(enc, owner->bytes, NODUS_KEY_BYTES);
-    cbor_encode_cstr(enc, "v"); cbor_encode_uint(enc, vid);
+static int puts_now(void) {
+    pthread_mutex_lock(&g_fake.mu);
+    int n = g_fake.puts;
+    pthread_mutex_unlock(&g_fake.mu);
+    return n;
 }
 
-/* "r" of a paged get_all reply (nodus_t2_result_page's shape): "vals" with
- * the given items, "more", and "next" when more. */
-static void enc_page(cbor_encoder_t *enc, const uint8_t *const *items,
-                     const size_t *lens, size_t n, bool more,
-                     const nodus_key_t *next_owner, uint64_t next_vid) {
-    cbor_encode_map(enc, more ? 3 : 2);
-    cbor_encode_cstr(enc, "vals");
-    cbor_encode_array(enc, n);
-    for (size_t i = 0; i < n; i++) cbor_encode_bstr(enc, items[i], lens[i]);
-    cbor_encode_cstr(enc, "more"); cbor_encode_bool(enc, more);
-    if (more) {
-        cbor_encode_cstr(enc, "next");
-        enc_cursor(enc, next_owner, next_vid);
-    }
+/* The device's memory of the numbers it signed (nc_seqmem_t); every case
+ * starts with none, so a case's expected number depends on that case only. */
+static nc_seqmem_t g_seqmem;
+
+static void begin(gmode_t mode) {
+    table_clear();
+    fake_reset_counts();
+    memset(&g_seqmem, 0, sizeof(g_seqmem));
+    atomic_store(&g_fake.gmode, mode);
 }
 
-/* `paged`: a get_all that carried "pg" / "after". Every mode below except
- * M_LEGACY_EMPTY answers it as a paging node (plus "more"); the fake never
- * applies "own" — it sends the rows of its mode whatever the filter, as a
- * node that ignores the filter would, so the client-side classification of
- * a foreign row stays under test. */
-static void send_get_reply(nodus_tcp_conn_t *conn, const nodus_tier2_msg_t *msg,
-                           bool all) {
-    int mode = atomic_load(&g_fake.mode);
-    if (mode == M_TIMEOUT) return;
-    uint32_t txn = msg->txn_id;
-    const nodus_key_t *key = &msg->key;
-    bool paged = all && (msg->page || msg->has_after);
-    size_t out = 0;
-    if (mode == M_UNAVAILABLE) {
-        if (nodus_t2_error(txn, NODUS_ERR_UNAVAILABLE, "unavailable",
-                           g_fake.buf, FAKE_BUF, &out) == 0)
-            nodus_tcp_send(conn, g_fake.buf, out);
-        return;
-    }
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, g_fake.buf, FAKE_BUF);
-    resp_header(&enc, txn);
-    cbor_encode_cstr(&enc, "r");
-    uint8_t *vb = NULL, *vb2 = NULL;
-    size_t vl = 0, vl2 = 0;
-    static const uint8_t junk[3] = { 1, 2, 3 };
-    static const nodus_key_t zero_fp;
-    switch (mode) {
-    case M_EMPTY:
-        if (paged) enc_page(&enc, NULL, NULL, 0, false, NULL, 0);
-        else cbor_encode_map(&enc, 0);
-        break;
-    case M_LEGACY_EMPTY:     /* a pre-paging node: no "more", ever */
-        cbor_encode_map(&enc, all ? 1 : 0);
-        if (all) { cbor_encode_cstr(&enc, "vals"); cbor_encode_array(&enc, 0); }
-        break;
-    case M_GOOD:
-    case M_PAYLOAD:
-    case M_BAD_SIG:
-    case M_WRONG_OWNER:
-        if (value_bytes(key, mode == M_WRONG_OWNER ? g_stranger : &g_keys->id,
-                        mode == M_BAD_SIG, &vb, &vl) != 0) return;
-        cbor_encode_map(&enc, paged ? 2 : 1);
-        /* get_all answers "vals" (client_get_all_impl reads only that) */
-        cbor_encode_cstr(&enc, all ? "vals" : "val");
-        if (all) cbor_encode_array(&enc, 1);
-        cbor_encode_bstr(&enc, vb, vl);
-        if (paged) { cbor_encode_cstr(&enc, "more"); cbor_encode_bool(&enc, false); }
-        free(vb);
-        break;
-    case M_UNDECODABLE:
-        cbor_encode_map(&enc, paged ? 2 : 1);
-        cbor_encode_cstr(&enc, all ? "vals" : "val");
-        if (all) cbor_encode_array(&enc, 1);
-        cbor_encode_bstr(&enc, junk, sizeof(junk));
-        if (paged) { cbor_encode_cstr(&enc, "more"); cbor_encode_bool(&enc, false); }
-        break;
-    case M_VALS_JUNK:
-        cbor_encode_map(&enc, paged ? 2 : 1);
-        cbor_encode_cstr(&enc, "vals");
-        cbor_encode_array(&enc, 1);
-        cbor_encode_bstr(&enc, junk, sizeof(junk));
-        if (paged) { cbor_encode_cstr(&enc, "more"); cbor_encode_bool(&enc, false); }
-        break;
-    case M_SHADOW:          /* get_all only: [stranger, owner] (seq DESC) */
-    case M_FOREIGN_ONLY:    /* get_all only: [stranger]                   */
-    case M_OWNER_PLUS_JUNK: /* get_all only: [owner, junk]                */
-        if (!all) return;
-        if (mode != M_OWNER_PLUS_JUNK && stranger_row(key, &vb, &vl) != 0) return;
-        if (mode != M_FOREIGN_ONLY && owner_row_permanent(key, &vb2, &vl2) != 0) {
-            free(vb);
-            return;
-        }
-        cbor_encode_map(&enc, paged ? 2 : 1);
-        cbor_encode_cstr(&enc, "vals");
-        cbor_encode_array(&enc, mode == M_FOREIGN_ONLY ? 1 : 2);
-        if (vb) cbor_encode_bstr(&enc, vb, vl);
-        if (vb2) cbor_encode_bstr(&enc, vb2, vl2);
-        if (mode == M_OWNER_PLUS_JUNK) cbor_encode_bstr(&enc, junk, sizeof(junk));
-        if (paged) { cbor_encode_cstr(&enc, "more"); cbor_encode_bool(&enc, false); }
-        free(vb);
-        free(vb2);
-        break;
-    case M_PAGED_OWNER:
-        if (!paged) return;
-        if (msg->has_after &&
-            memcmp(msg->after.owner.bytes, zero_fp.bytes, NODUS_KEY_BYTES) == 0 &&
-            msg->after.vid == PAGE1_NEXT_VID) {
-            /* page 2: the owner's good profile row, last page */
-            if (value_bytes(key, &g_keys->id, 0, &vb, &vl) != 0) return;
-            const uint8_t *items[1] = { vb };
-            enc_page(&enc, items, &vl, 1, false, NULL, 0);
-            free(vb);
-        } else {
-            /* page 1 — also the answer to a page-2 request that lost the
-             * cursor, so such a client pages until NC_READ_MAX_PAGES */
-            enc_page(&enc, NULL, NULL, 0, true, &zero_fp, PAGE1_NEXT_VID);
-        }
-        break;
-    case M_ENDLESS:
-        if (!paged) return;
-        /* an advancing cursor that never ends */
-        enc_page(&enc, NULL, NULL, 0, true, &zero_fp,
-                 msg->has_after ? msg->after.vid + 1 : 1);
-        break;
-    default:
-        return;
-    }
-    size_t len = cbor_encoder_len(&enc);
-    if (len > 0 && !enc.error) nodus_tcp_send(conn, g_fake.buf, len);
+/* The fake installs `r` (another device's record) right after the n-th store
+ * of this case arrives. */
+static void install_after_put(int n, const kad_record_t *r) {
+    pthread_mutex_lock(&g_fake.mu);
+    if (trec_copy(&g_fake.install, r) == 0) { g_fake.has_install = true; g_fake.install_after = n; }
+    pthread_mutex_unlock(&g_fake.mu);
 }
 
-static void on_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
-                     size_t len, void *ctx) {
-    (void)ctx;
-    nodus_tier2_msg_t msg;
-    memset(&msg, 0, sizeof(msg));
-    if (nodus_t2_decode(payload, len, &msg) != 0) { nodus_t2_msg_free(&msg); return; }
-    size_t out = 0;
-    if (strcmp(msg.method, "hello") == 0) {
-        uint8_t nonce[NODUS_NONCE_LEN];
-        nodus_random(nonce, NODUS_NONCE_LEN);
-        if (nodus_t2_challenge(msg.txn_id, nonce, g_fake.buf, FAKE_BUF, &out) == 0)
-            nodus_tcp_send(conn, g_fake.buf, out);
-    } else if (strcmp(msg.method, "auth") == 0) {
-        uint8_t token[NODUS_SESSION_TOKEN_LEN];
-        memset(token, 0x5a, sizeof(token));
-        if (nodus_t2_auth_ok(msg.txn_id, token, g_fake.buf, FAKE_BUF, &out) == 0)
-            nodus_tcp_send(conn, g_fake.buf, out);
-    } else if (strcmp(msg.method, "get") == 0 || strcmp(msg.method, "get_all") == 0) {
-        bool all = strcmp(msg.method, "get_all") == 0;
-        if (all && (msg.page || msg.has_after)) {
-            atomic_fetch_add(&g_fake.page_reqs, 1);
-            if (msg.has_own &&
-                memcmp(msg.own_fp.bytes, g_own_fp.bytes, NODUS_KEY_BYTES) == 0)
-                atomic_fetch_add(&g_fake.own_reqs, 1);
-        }
-        send_get_reply(conn, &msg, all);
-    } else if (strcmp(msg.method, "put") == 0) {
-        atomic_fetch_add(&g_fake.puts, 1);
-        pthread_mutex_lock(&g_fake.mu);
-        g_fake.put_type = (int)msg.val_type;
-        g_fake.put_ttl = msg.ttl;
-        g_fake.put_vid = msg.vid;
-        free(g_fake.put_data);
-        g_fake.put_data = malloc(msg.data_len + 1);
-        g_fake.put_len = 0;
-        if (g_fake.put_data) {
-            memcpy(g_fake.put_data, msg.data, msg.data_len);
-            g_fake.put_data[msg.data_len] = '\0';
-            g_fake.put_len = msg.data_len;
-        }
-        pthread_mutex_unlock(&g_fake.mu);
-        int err = atomic_load(&g_fake.put_reply);
-        if (err ? nodus_t2_error(msg.txn_id, err, "owned", g_fake.buf, FAKE_BUF, &out) == 0
-                : nodus_t2_put_ok(msg.txn_id, g_fake.buf, FAKE_BUF, &out) == 0)
-            nodus_tcp_send(conn, g_fake.buf, out);
-    }
-    nodus_t2_msg_free(&msg);
+static void script_put(uint8_t code, uint8_t ack, uint8_t asked, uint8_t reason,
+                       bool has_seq, uint64_t newer) {
+    pthread_mutex_lock(&g_fake.mu);
+    kad_cw_put_ans_t *a = &g_fake.script[g_fake.nscript++];
+    memset(a, 0, sizeof(*a));
+    a->code = code; a->ack = ack; a->asked = asked; a->reason = reason;
+    a->has_seq = has_seq; a->newer_seq = newer;
+    pthread_mutex_unlock(&g_fake.mu);
 }
 
-static void *fake_thread(void *arg) {
-    (void)arg;
-    while (!atomic_load(&g_fake.stop)) nodus_tcp_poll(g_fake.tcp, 20);
-    return NULL;
-}
+/* ── reads (F) ───────────────────────────────────────────────────────── */
 
-static int fake_start(void) {
-    memset(&g_fake, 0, sizeof(g_fake));
-    pthread_mutex_init(&g_fake.mu, NULL);
-    g_fake.tcp = calloc(1, sizeof(nodus_tcp_t));
-    g_fake.buf = malloc(FAKE_BUF);
-    if (!g_fake.tcp || !g_fake.buf) return -1;
-    if (nodus_tcp_init(g_fake.tcp, -1) != 0) return -1;
-    g_fake.tcp->on_frame = on_frame;
-    if (nodus_tcp_listen(g_fake.tcp, "127.0.0.1", 0) != 0) return -1;
-    return pthread_create(&g_fake.tid, NULL, fake_thread, NULL) == 0 ? 0 : -1;
-}
-
-static void fake_stop(void) {
-    atomic_store(&g_fake.stop, true);
-    pthread_join(g_fake.tid, NULL);
-    nodus_tcp_close(g_fake.tcp);
-    free(g_fake.tcp);
-    free(g_fake.buf);
-    free(g_fake.put_data);
-    free(g_fake.serve);
-    pthread_mutex_destroy(&g_fake.mu);
-}
-
-static void read_case(const nc_ctx_t *ctx, int mode, nc_outcome_t want,
+static void read_case(const nc_ctx_t *ctx, gmode_t mode, nc_outcome_t want,
                       nc_why_t why, const char *name) {
-    atomic_store(&g_fake.mode, mode);
+    begin(mode);
     nc_read_t raw;
     dna_unified_identity_t *id = NULL;
     nc_profile_read(ctx, g_keys->fp, &raw, &id, NULL);
@@ -505,465 +607,837 @@ static void read_case(const nc_ctx_t *ctx, int mode, nc_outcome_t want,
     nc_read_clear(&raw);
 }
 
-static void write_gate_case(nc_ctx_t *ctx, int mode, bool fresh,
-                            const char *name) {
-    atomic_store(&g_fake.mode, mode);
-    atomic_store(&g_fake.puts, 0);
+static void test_reads(nc_ctx_t *ctx) {
+    read_case(ctx, G_TIMEOUT, NC_UNREADABLE, NC_WHY_TIMEOUT, "F1 timeout -> UNREADABLE(timeout)");
+    read_case(ctx, G_TABLE, NC_EMPTY, NC_WHY_NONE, "F2 EMPTY -> EMPTY");
+    read_case(ctx, G_BUSY, NC_UNREADABLE, NC_WHY_BUSY, "F3 UNAVAILABLE(busy) -> UNREADABLE(busy), never EMPTY");
+    read_case(ctx, G_CUT, NC_UNREADABLE, NC_WHY_LOOKUP_CUT, "F3 UNAVAILABLE(lookup cut) -> UNREADABLE(lookup_cut)");
+    read_case(ctx, G_UNAVAIL, NC_UNREADABLE, NC_WHY_UNAVAILABLE, "F3 UNAVAILABLE -> UNREADABLE(unavailable)");
+    read_case(ctx, G_JUNK, NC_UNREADABLE, NC_WHY_UNDECODABLE, "F5 an answer that does not decode -> UNREADABLE");
+    read_case(ctx, G_ERROR, NC_UNREADABLE, NC_WHY_NODE_ERROR, "F5 an error frame -> UNREADABLE(node_error)");
+
+    /* F6 a good own profile; seq and end come back */
+    begin(G_TABLE);
+    table_profile("from-dht", 5, 7, NOW + DAY);
+    nc_read_t raw;
+    dna_unified_identity_t *id = NULL;
+    nc_profile_read(ctx, g_keys->fp, &raw, &id, NULL);
+    CHECK(raw.outcome == NC_FOUND && id && strcmp(id->bio, "from-dht") == 0 && id->version == 5 &&
+          raw.value && raw.value->seq == 7 && raw.value->end == NOW + DAY,
+          "F6 good own profile -> FOUND, record verified, seq and end of the record");
+    dna_identity_free(id);
+    nc_read_clear(&raw);
+
+    /* F5b a record signed by another key under the own key is not usable as a
+     * whole (the library: not asked for) */
+    begin(G_TABLE);
+    {
+        uint8_t l[64];
+        kad_record_t r;
+        nodus_key_t own;
+        nc_fp_parse(g_keys->fp, &own);
+        label_str("profile", l);
+        make_rec(&r, g_stranger, KAD_KIND_OWNED, l, (const uint8_t *)"{}", 2, 5, NOW + DAY);
+        /* the fake serves it under the OWN key: key and writer as the stranger's
+         * record has them differ from what was asked for */
+        kad_key_derive(KAD_KIND_OWNED, &own, l, &r.key);
+        pthread_mutex_lock(&g_fake.mu);
+        table_put(&r);
+        pthread_mutex_unlock(&g_fake.mu);
+    }
+    dna_unified_identity_t *id2 = NULL;
+    nc_profile_read(ctx, g_keys->fp, &raw, &id2, NULL);
+    CHECK(raw.outcome == NC_UNREADABLE && !id2,
+          "F5 a record that is not the owner's under the owner's key -> UNREADABLE, never FOUND");
+    nc_read_clear(&raw);
+
+    /* F4 a clock one hour fast: the record ended 30 minutes ago by it */
+    begin(G_TABLE);
+    table_profile("soon-gone", 3, 4, NOW + 1800);
+    nc_ctx_t fast = *ctx;
+    fast.now = NOW + 3600;
+    nc_profile_read(&fast, g_keys->fp, &raw, &id2, NULL);
+    CHECK(raw.outcome == NC_UNREADABLE && raw.why == NC_WHY_EXPIRED_HERE && !id2,
+          "F4 every record expired by this clock (clock 1 h fast) -> UNREADABLE(expired_here), not EMPTY");
+    nc_read_clear(&raw);
+
+    /* F4b an OPEN key: the expired entry is left out alone, the other stays */
+    begin(G_TABLE);
+    {
+        nc_addr_t a;
+        nc_addr_requests(g_keys->fp, NULL, &a);
+        char lab[NC_FP_HEX_LEN + 16];
+        snprintf(lab, sizeof(lab), "%s:requests", g_keys->fp);
+        table_add(g_stranger, KAD_KIND_OPEN, lab, (const uint8_t *)"old", 3, 1, NOW + 1800);
+        table_add(&g_peer_keys->id, KAD_KIND_OPEN, lab, (const uint8_t *)"new", 3, 1, NOW + DAY);
+    }
+    typedef struct { size_t n; int old_seen; int new_seen; } cnt_t;
+    cnt_t cnt = { 0, 0, 0 };
+    int count_fn(void *u, const nc_row_t *rows, size_t n);
+    nc_open_t op;
+    nc_addr_t ra;
+    nc_addr_requests(g_keys->fp, NULL, &ra);
+    nc_read_open(&fast, &ra, count_fn, &cnt, &op);
+    CHECK(op.outcome == NC_FOUND && cnt.new_seen == 1 && cnt.old_seen == 0 && op.expired == 1,
+          "F4b OPEN key, clock 1 h fast: the expired entry is left out alone, the other is returned");
+}
+
+int count_fn(void *u, const nc_row_t *rows, size_t n) {
+    typedef struct { size_t n; int old_seen; int new_seen; } cnt_t;
+    cnt_t *c = u;
+    for (size_t i = 0; i < n; i++) {
+        c->n++;
+        if (rows[i].data_len == 3 && memcmp(rows[i].data, "old", 3) == 0) c->old_seen++;
+        if (rows[i].data_len == 3 && memcmp(rows[i].data, "new", 3) == 0) c->new_seen++;
+    }
+    return 0;
+}
+
+/* ── the own profile (W) ─────────────────────────────────────────────── */
+
+static void write_gate_case(nc_ctx_t *ctx, gmode_t mode, bool fresh, const char *name) {
+    begin(mode);
     ctx->fresh = fresh;
     nc_profile_result_t r;
     int rc = nc_profile_publish(ctx, "{\"bio\":\"edited\"}", &r);
-    CHECK(rc == NC_OK && r.status == NC_PROFILE_WAIT &&
-          atomic_load(&g_fake.puts) == 0, name);
+    CHECK(rc == NC_OK && r.status == NC_PROFILE_WAIT && puts_now() == 0, name);
 }
 
-/* The PUT the fake received: an EXCLUSIVE own-value_id record that
- * verifies, with `bio` and `version`. */
-static int put_record_ok(const char *bio, uint32_t version) {
-    pthread_mutex_lock(&g_fake.mu);
-    int ok = g_fake.put_type == NODUS_VALUE_EXCLUSIVE && g_fake.put_ttl == 0 &&
-             g_fake.put_vid == nodus_identity_value_id(&g_keys->id) &&
-             g_fake.put_data != NULL;
-    dna_unified_identity_t *id = NULL;
-    if (ok) ok = dna_identity_from_json(g_fake.put_data, &id) == 0 && id;
-    pthread_mutex_unlock(&g_fake.mu);
-    if (ok) {
-        char *u = dna_identity_to_json_unsigned(id);
-        ok = u && qgp_dsa87_verify(id->signature, sizeof(id->signature),
-                                   (const uint8_t *)u, strlen(u),
-                                   id->dilithium_pubkey) == 0 &&
-             strcmp(id->bio, bio) == 0 && id->version == version &&
-             id->has_mlkem_pubkey &&
-             memcmp(id->mlkem_pubkey, g_keys->mlkem_pk, sizeof(id->mlkem_pubkey)) == 0;
-        free(u);
+static void test_profile_writes(nc_ctx_t *ctx) {
+    ctx->named = false;
+    write_gate_case(ctx, G_TIMEOUT, true, "W1a timeout: wait, zero stores (even fresh)");
+    write_gate_case(ctx, G_BUSY, true, "W1b UNAVAILABLE: wait, zero stores");
+    write_gate_case(ctx, G_JUNK, true, "W1c undecodable: wait, zero stores");
+    write_gate_case(ctx, G_ERROR, true, "W1d error frame: wait, zero stores");
+    write_gate_case(ctx, G_TABLE, false, "W2 EMPTY, restored identity: wait, zero stores (Q1)");
+
+    uint8_t plabel[64];
+    label_str("profile", plabel);
+
+    /* W3 EMPTY, fresh, no chain name */
+    {
+        begin(G_TABLE);
+        ctx->fresh = true;
+        nc_profile_result_t r;
+        int rc = nc_profile_publish(ctx, "{\"bio\":\"hello\",\"wallets\":{\"eth\":\"0xabc\"}}", &r);
+        const kad_record_t *s = got(0);
+        CHECK(rc == NC_OK && r.status == NC_PROFILE_PUBLISHED && r.created && puts_now() == 1 &&
+              s && s->kind == KAD_KIND_OWNED && label_is(s, "profile") && authentic(s) &&
+              s->end == NOW + NC_LIFE_LIMIT_SEC && s->seq == NOW && r.put.outcome == NODUS_DPUT_STORED &&
+              r.put.stored_by == 3 && r.put.asked == 3,
+              "W3 EMPTY, fresh, no name: one OWNED store, label profile, end = now + 30 d - 1 h, seq = clock");
+        CHECK(NC_LIFE_LIMIT_SEC == 30u * 86400u - 3600u, "W3b the limit minus 1 hour is 2 588 400 s");
     }
-    dna_identity_free(id);
+    /* W3c the same with a chain name: no end */
+    {
+        begin(G_TABLE);
+        ctx->fresh = true;
+        ctx->named = true;
+        nc_profile_result_t r;
+        int rc = nc_profile_publish(ctx, "{\"bio\":\"hello\"}", &r);
+        const kad_record_t *s = got(0);
+        CHECK(rc == NC_OK && r.status == NC_PROFILE_PUBLISHED && s && s->end == 0 && authentic(s),
+              "W3c with a chain name: end is 0 (no end)");
+        ctx->named = false;
+    }
+    /* W4 FOUND */
+    {
+        begin(G_TABLE);
+        table_profile("from-dht", 5, NOW + 500, NOW + 10 * DAY);   /* a number above the clock */
+        ctx->fresh = false;
+        nc_profile_result_t r;
+        int rc = nc_profile_publish(ctx, "{\"location\":\"Istanbul\"}", &r);
+        const kad_record_t *s = got(0);
+        CHECK(rc == NC_OK && r.status == NC_PROFILE_PUBLISHED && !r.created && r.version == 6 &&
+              puts_now() == 1 && s && s->seq == NOW + 501 && authentic(s) &&
+              s->end == NOW + NC_LIFE_LIMIT_SEC,
+              "W4 FOUND: one store, version + 1, seq = max(clock, read seq + 1), end 30 d - 1 h");
+        dna_unified_identity_t *back = NULL;
+        char *body = s ? strndup((const char *)s->body, s->body_len) : NULL;
+        CHECK(body && dna_identity_from_json(body, &back) == 0 && back &&
+              strcmp(back->bio, "from-dht") == 0,
+              "W4b the unedited field (bio from the node) is kept");
+        dna_identity_free(back);
+        free(body);
+    }
+    /* W5 two stores in one second */
+    {
+        begin(G_TABLE);
+        table_profile("a", 1, 1, NOW + 10 * DAY);
+        ctx->fresh = false;
+        nc_profile_result_t r1, r2;
+        nc_profile_publish(ctx, "{\"bio\":\"one\"}", &r1);
+        nc_profile_publish(ctx, "{\"bio\":\"two\"}", &r2);
+        const kad_record_t *a = got(0), *b = got(1);
+        CHECK(a && b && b->seq > a->seq && a->seq == NOW && b->seq == NOW + 1 && puts_now() == 2,
+              "W5 two stores of one key in the same second get different, rising numbers");
+    }
+    /* W6 STALE */
+    {
+        begin(G_TABLE);
+        table_profile("base", 5, 100, NOW + 10 * DAY);
+        /* the first store is answered STALE, with a number far above anything real */
+        script_put(KAD_PUT_STALE, 0, 3, 0, true, 0xFFFFFFFFFFFFFF00ULL);
+        ctx->fresh = false;
+        /* another device wrote meanwhile: its newer version (seq above the
+         * clock, version 9) appears in the node's table right after the first
+         * store arrived */
+        char *j = profile_json("from-other-device", 9);
+        {
+            uint8_t l[64];
+            kad_record_t r;
+            label_str("profile", l);
+            make_rec(&r, &g_keys->id, KAD_KIND_OWNED, l, (const uint8_t *)j, strlen(j),
+                     NOW + 700, NOW + 10 * DAY);
+            install_after_put(1, &r);
+        }
+        free(j);
+        nc_profile_result_t r;
+        int rc = nc_profile_publish(ctx, "{\"location\":\"Ankara\"}", &r);
+        const kad_record_t *a = got(0), *b = got(1);
+        CHECK(rc == NC_OK && r.status == NC_PROFILE_PUBLISHED && puts_now() == 2 && r.put.retried &&
+              a && b && a->seq == NOW,
+              "W6 STALE: the flow ran once more from a fresh read: two stores, the second reported as retried");
+        CHECK(b && b->seq == NOW + 701 && b->seq < 0xFFFFFFFFFFFFFF00ULL && authentic(b),
+              "W6b the second store is signed above the record read again (its seq + 1); the number in the STALE answer is never used");
+        char *body = b ? strndup((const char *)b->body, b->body_len) : NULL;
+        dna_unified_identity_t *back = NULL;
+        CHECK(body && dna_identity_from_json(body, &back) == 0 && back &&
+              strcmp(back->bio, "from-other-device") == 0 && back->version == 10 && r.version == 10 &&
+              strstr(body, "Ankara") != NULL,
+              "W6c the change was applied to THAT version: its fields kept (bio), version + 1, the edit made");
+        dna_identity_free(back);
+        free(body);
+    }
+    /* W6d STALE, and the version that beat ours cannot be found */
+    {
+        begin(G_TABLE);
+        table_profile("older", 5, 100, NOW + 10 * DAY);
+        script_put(KAD_PUT_STALE, 0, 3, 0, true, NOW + 700);
+        nc_profile_result_t r;
+        int rc = nc_profile_publish(ctx, "{\"location\":\"Ankara\"}", &r);
+        CHECK(rc == NC_OK && r.status == NC_PROFILE_FAILED && r.put.outcome == NODUS_DPUT_STALE && puts_now() == 1,
+              "W6d STALE and the read shows only the older version: nothing is signed on it, FAILED, one store");
+    }
+    /* W7 NOT STORED / REFUSED with reasons */
+    {
+        struct { uint8_t code, ack, reason; const char *name; } cases[] = {
+            { KAD_PUT_NOT_STORED, 0, KAD_REASON_NODE_FULL,  "W7a NOT STORED (node full)" },
+            { KAD_PUT_NOT_STORED, 0, KAD_REASON_OWNER_FULL, "W7b NOT STORED (owner full)" },
+            { KAD_PUT_REFUSED,    0, KAD_REASON_LIFE_TOO_LONG, "W7c REFUSED (life too long)" },
+            { KAD_PUT_REFUSED,    0, KAD_REASON_INVALID,    "W7d REFUSED (invalid)" },
+            { KAD_PUT_NOT_STORED, 0, KAD_REASON_CHAIN_UNREADABLE, "W7e NOT STORED (chain unreadable)" },
+            { KAD_PUT_NOT_STORED, 0, KAD_REASON_BUSY,       "W7f NOT STORED (busy)" },
+            { KAD_PUT_NOT_STORED, 0, KAD_REASON_LOOKUP_CUT, "W7g NOT STORED (lookup cut)" },
+            { KAD_PUT_REFUSED,    0, KAD_REASON_KEY_MISMATCH, "W7i REFUSED (key mismatch)" },
+            { KAD_PUT_REFUSED,    0, KAD_REASON_EXPIRED,    "W7j REFUSED (expired)" },
+            { KAD_PUT_REFUSED,    0, KAD_REASON_BODY_TOO_LARGE, "W7k REFUSED (body too large)" },
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            begin(G_TABLE);
+            ctx->fresh = true;
+            script_put(cases[i].code, cases[i].ack, 3, cases[i].reason, false, 0);
+            nc_profile_result_t r;
+            int rc = nc_profile_publish(ctx, "{\"bio\":\"x\"}", &r);
+            char nm[96];
+            snprintf(nm, sizeof(nm), "%s: FAILED with its outcome, reason and counts", cases[i].name);
+            CHECK(rc == NC_OK && r.status == NC_PROFILE_FAILED &&
+                  (int)r.put.outcome == (int)(cases[i].code == KAD_PUT_REFUSED ? NODUS_DPUT_REFUSED
+                                                                              : NODUS_DPUT_NOT_STORED) &&
+                  r.put.reason == cases[i].reason && r.put.stored_by == 0 && r.put.asked == 3 &&
+                  puts_now() == 1, nm);
+        }
+        /* W7h COULD NOT: the node never answers the store (the library's own wait) */
+        begin(G_TABLE);
+        ctx->fresh = true;
+        script_put(0, 0, 0, 0, false, 0);
+        nc_profile_result_t r;
+        int rc = nc_profile_publish(ctx, "{\"bio\":\"x\"}", &r);
+        CHECK(rc == NC_OK && r.status == NC_PROFILE_FAILED && r.put.outcome == NODUS_DPUT_COULD_NOT &&
+              puts_now() == 1,
+              "W7h COULD NOT (no answer to the store): FAILED, never stored");
+    }
+    /* W8 the device has seen a newer own profile */
+    {
+        begin(G_TABLE);
+        table_profile("old-copy", 5, 10, NOW + 10 * DAY);
+        ctx->fresh = false;
+        ctx->profile_floor = 11;
+        nc_read_t raw;
+        nc_profile_read(ctx, g_keys->fp, &raw, NULL, NULL);
+        CHECK(raw.outcome == NC_UNREADABLE && raw.why == NC_WHY_STALE_COPY,
+              "W8 a fetched own profile with a lower number than the device has seen -> UNREADABLE(stale_copy)");
+        nc_read_clear(&raw);
+        nc_profile_result_t r;
+        int rc = nc_profile_publish(ctx, "{\"bio\":\"y\"}", &r);
+        CHECK(rc == NC_OK && r.status == NC_PROFILE_WAIT && puts_now() == 0,
+              "W8b ... and the update waits with zero stores (never written over the newer one)");
+        ctx->profile_floor = 0;
+    }
+    /* W9 the fetched record has "no end", this call has no name */
+    {
+        begin(G_TABLE);
+        table_profile("named", 5, 10, 0);
+        ctx->fresh = false;
+        ctx->named = false;
+        nc_profile_result_t r;
+        int rc = nc_profile_publish(ctx, "{\"bio\":\"z\"}", &r);
+        CHECK(rc == NC_OK && r.status == NC_PROFILE_WAIT && puts_now() == 0,
+              "W9 the record read has no end and no chain name is given: wait, zero stores");
+        ctx->named = true;
+        rc = nc_profile_publish(ctx, "{\"bio\":\"z\"}", &r);
+        const kad_record_t *s = got(0);
+        CHECK(rc == NC_OK && r.status == NC_PROFILE_PUBLISHED && s && s->end == 0,
+              "W9b with the chain name the replacement is written, again with no end");
+        ctx->named = false;
+    }
+}
+
+/* ── the contact list (L) ────────────────────────────────────────────── */
+
+static const char *FP_X =
+    "aa11111111111111111111111111111111111111111111111111111111111111"
+    "1111111111111111111111111111111111111111111111111111111111111111";
+static const char *FP_Y =
+    "bb22222222222222222222222222222222222222222222222222222222222222"
+    "2222222222222222222222222222222222222222222222222222222222222222";
+static const char *FP_Z =
+    "cc33333333333333333333333333333333333333333333333333333333333333"
+    "3333333333333333333333333333333333333333333333333333333333333333";
+
+static void table_list(const nc_keys_t *keys, const nc_contact_t *items, size_t n,
+                       uint64_t seq, uint64_t end) {
+    uint8_t *blob = NULL;
+    size_t len = 0;
+    if (nc_contactlist_build(keys, items, n, NOW, &blob, &len) != NC_OK) {
+        printf("FATAL: list build\n");
+        exit(1);
+    }
+    table_add(&keys->id, KAD_KIND_OWNED, "contactlist", blob, len, seq, end);
+    free(blob);
+}
+
+static nc_contact_t contact(const char *fp, int salt_byte) {
+    nc_contact_t c;
+    memset(&c, 0, sizeof(c));
+    memcpy(c.fp, fp, NC_FP_HEX_LEN);
+    if (salt_byte) { c.has_salt = true; memset(c.salt, salt_byte, NC_SALT_LEN); }
+    return c;
+}
+
+static void test_contact_list(nc_ctx_t *ctx) {
+    nc_contact_t add[2] = { contact(FP_Y, 0x22), contact(FP_Z, 0) };
+    nc_list_result_t r;
+    ctx->named = false;
+
+    /* L1 after an unreadable read */
+    {
+        gmode_t modes[3] = { G_TIMEOUT, G_BUSY, G_JUNK };
+        int all = 1;
+        for (int i = 0; i < 3; i++) {
+            begin(modes[i]);
+            ctx->fresh = true;
+            all = all && nc_contactlist_add(ctx, add, 2, &r) == NC_OK &&
+                  r.status == NC_LIST_WAIT && puts_now() == 0;
+        }
+        CHECK(all, "L1 contact list after timeout / unavailable / undecodable: wait, zero stores (even fresh)");
+    }
+    begin(G_TABLE);
+    ctx->fresh = false;
+    CHECK(nc_contactlist_add(ctx, add, 2, &r) == NC_OK && r.status == NC_LIST_WAIT && puts_now() == 0,
+          "L2 EMPTY, restored identity: wait, zero stores (Q1)");
+    /* L3 EMPTY fresh */
+    begin(G_TABLE);
+    ctx->fresh = true;
+    int rc = nc_contactlist_add(ctx, add, 2, &r);
+    const kad_record_t *s = got(0);
+    CHECK(rc == NC_OK && r.status == NC_LIST_PUBLISHED && r.created && puts_now() == 1 && s &&
+          s->kind == KAD_KIND_OWNED && label_is(s, "contactlist") && authentic(s) &&
+          s->end == NOW + NC_LIFE_LIMIT_SEC && s->seq == NOW,
+          "L3 EMPTY, fresh: one OWNED store, label contactlist, end 30 d - 1 h");
+    nc_contactlist_t back;
+    nc_contactlist_read(ctx, &back);
+    CHECK(back.read.outcome == NC_FOUND && back.count == 2 && strcmp(back.items[0].fp, FP_Y) == 0 &&
+          back.items[0].has_salt && back.items[0].salt[0] == 0x22 && strcmp(back.items[1].fp, FP_Z) == 0 &&
+          back.seq == NOW,
+          "L3b the stored list reads back as the own list (CLST blob, self-Seal, authorship)");
+    nc_contactlist_clear(&back);
+
+    /* L4 FOUND: the union of the fetched list and the device's contacts */
+    {
+        begin(G_TABLE);
+        nc_contact_t held[2] = { contact(FP_X, 0x11), contact(FP_Y, 0x99) };
+        table_list(g_keys, held, 2, 50, NOW + 10 * DAY);
+        ctx->fresh = false;
+        nc_contact_t dev[2] = { contact(FP_Y, 0x22), contact(FP_Z, 0x33) };
+        rc = nc_contactlist_add(ctx, dev, 2, &r);
+        s = got(0);
+        nc_contactlist_t u;
+        memset(&u, 0, sizeof(u));
+        int ok = 0;
+        if (s) {
+            /* serve the written record back and read it */
+            nc_contactlist_read(ctx, &u);
+            ok = u.read.outcome == NC_FOUND && u.count == 3 && strcmp(u.items[0].fp, FP_X) == 0 &&
+                 strcmp(u.items[1].fp, FP_Y) == 0 && u.items[1].salt[0] == 0x99 &&
+                 strcmp(u.items[2].fp, FP_Z) == 0;
+        }
+        CHECK(rc == NC_OK && r.status == NC_LIST_PUBLISHED && r.salt_kept == 1 && r.count_before == 2 &&
+              r.count_after == 3 && s && s->seq == NOW && ok,
+              "L4 FOUND: the list written is the union; the fetched entries keep place and salt (a different salt counted, not written)");
+        nc_contactlist_clear(&u);
+    }
+    /* L5 unchanged */
+    {
+        begin(G_TABLE);
+        nc_contact_t held[2] = { contact(FP_X, 0x11), contact(FP_Y, 0x22) };
+        table_list(g_keys, held, 2, 50, NOW + 10 * DAY);
+        nc_contact_t dev[1] = { contact(FP_Y, 0x22) };
+        CHECK(nc_contactlist_add(ctx, dev, 1, &r) == NC_OK && r.status == NC_LIST_UNCHANGED && puts_now() == 0,
+              "L5 the fetched list already holds every entry: unchanged, zero stores");
+    }
+    /* L6 a list sealed by another identity under the own key */
+    {
+        begin(G_TABLE);
+        nc_contact_t held[1] = { contact(FP_X, 0x11) };
+        uint8_t *blob = NULL;
+        size_t len = 0;
+        nc_contactlist_build(g_peer_keys, held, 1, NOW, &blob, &len);
+        table_add(&g_keys->id, KAD_KIND_OWNED, "contactlist", blob, len, 5, NOW + DAY);
+        free(blob);
+        nc_contact_t dev[1] = { contact(FP_Z, 0) };
+        nc_contactlist_t l;
+        nc_contactlist_read(ctx, &l);
+        CHECK(l.read.outcome == NC_UNREADABLE && l.read.why == NC_WHY_BAD_RECORD,
+              "L6 a list sealed by another identity -> UNREADABLE(bad_record)");
+        nc_contactlist_clear(&l);
+        CHECK(nc_contactlist_add(ctx, dev, 1, &r) == NC_OK && r.status == NC_LIST_WAIT && puts_now() == 0,
+              "L6b ... and nothing is written");
+    }
+    /* L7 STALE: read again, union on the newer list, one more store */
+    {
+        begin(G_TABLE);
+        nc_contact_t held[1] = { contact(FP_X, 0x11) };
+        table_list(g_keys, held, 1, 50, NOW + 10 * DAY);
+        script_put(KAD_PUT_STALE, 0, 3, 0, true, 0xFFFFFFFFFFFFFF00ULL);
+        /* another device added Y meanwhile: its list (seq above the clock)
+         * appears right after the first store arrived */
+        {
+            nc_contact_t newer[2] = { contact(FP_X, 0x11), contact(FP_Y, 0x22) };
+            uint8_t *blob = NULL;
+            size_t blen = 0;
+            uint8_t l[64];
+            kad_record_t nr;
+            nc_contactlist_build(g_keys, newer, 2, NOW, &blob, &blen);
+            label_str("contactlist", l);
+            make_rec(&nr, &g_keys->id, KAD_KIND_OWNED, l, blob, blen, NOW + 700, NOW + 10 * DAY);
+            install_after_put(1, &nr);
+            free(blob);
+        }
+        nc_contact_t dev[1] = { contact(FP_Z, 0) };
+        rc = nc_contactlist_add(ctx, dev, 1, &r);
+        const kad_record_t *a = got(0), *b = got(1);
+        CHECK(rc == NC_OK && r.status == NC_LIST_PUBLISHED && puts_now() == 2 && r.put.retried && a && b &&
+              a->seq == NOW && b->seq == NOW + 701 && authentic(b),
+              "L7 STALE: the flow ran once more from a fresh read; the second store is signed above the record read again, never the number in the answer");
+        nc_contactlist_t u;
+        nc_contactlist_read(ctx, &u);
+        CHECK(u.read.outcome == NC_FOUND && u.count == 3 && strcmp(u.items[0].fp, FP_X) == 0 &&
+              strcmp(u.items[1].fp, FP_Y) == 0 && strcmp(u.items[2].fp, FP_Z) == 0,
+              "L7b the list now held is the newer list plus the device's contact (the other device's entry is not lost)");
+        nc_contactlist_clear(&u);
+    }
+    /* L9 renewal (L10 of the plan): the page says less than 10 days remain; the
+     * union is stored again although it holds nothing new, with a new end */
+    {
+        begin(G_TABLE);
+        nc_contact_t held[1] = { contact(FP_X, 0x11) };
+        table_list(g_keys, held, 1, 50, NOW + 5 * DAY);
+        nc_contact_t dev[1] = { contact(FP_X, 0x11) };
+        CHECK(nc_contactlist_add(ctx, dev, 1, &r) == NC_OK && r.status == NC_LIST_UNCHANGED && puts_now() == 0,
+              "L9a without the renewal flag nothing new is nothing stored");
+        nc_ctx_t renew = *ctx;
+        renew.renew_list = true;
+        rc = nc_contactlist_add(&renew, dev, 1, &r);
+        s = got(0);
+        CHECK(rc == NC_OK && r.status == NC_LIST_PUBLISHED && puts_now() == 1 && s && authentic(s) &&
+              s->end == NOW + NC_LIFE_LIMIT_SEC && s->seq == NOW,
+              "L9b with the renewal flag the list is stored again with a new end (30 d - 1 h) and a number above the old one");
+        begin(G_TABLE);
+        table_list(g_keys, held, 1, 50, NOW + 5 * DAY);
+        rc = nc_contactlist_add(&renew, NULL, 0, &r);
+        s = got(0);
+        nc_contactlist_t u;
+        nc_contactlist_read(ctx, &u);
+        CHECK(rc == NC_OK && r.status == NC_LIST_PUBLISHED && s && s->end == NOW + NC_LIFE_LIMIT_SEC &&
+              u.read.outcome == NC_FOUND && u.count == 1 && strcmp(u.items[0].fp, FP_X) == 0,
+              "L9c a device with no contact renews the list too, with the entries it holds");
+        nc_contactlist_clear(&u);
+        CHECK(nc_contactlist_add(ctx, NULL, 0, &r) == NC_OK && r.status == NC_LIST_REFUSED,
+              "L9d without the renewal flag an empty addition is refused");
+    }
+    /* L8 a list with "no end" is not replaced without a name */
+    {
+        begin(G_TABLE);
+        nc_contact_t held[1] = { contact(FP_X, 0x11) };
+        table_list(g_keys, held, 1, 50, 0);
+        nc_contact_t dev[1] = { contact(FP_Z, 0) };
+        ctx->named = false;
+        CHECK(nc_contactlist_add(ctx, dev, 1, &r) == NC_OK && r.status == NC_LIST_WAIT && puts_now() == 0,
+              "L8 the list read has no end and no chain name is given: wait, zero stores");
+        ctx->named = true;
+        rc = nc_contactlist_add(ctx, dev, 1, &r);
+        s = got(0);
+        CHECK(rc == NC_OK && r.status == NC_LIST_PUBLISHED && s && s->end == 0,
+              "L8b with the name the list is written again with no end");
+        ctx->named = false;
+    }
+}
+
+/* ── requests (R) ────────────────────────────────────────────────────── */
+
+static void test_requests(nc_ctx_t *ctx) {
+    nodus_key_t peer_fp;
+    nc_fp_parse(g_peer_keys->fp, &peer_fp);
+    char box[NC_FP_HEX_LEN + 16];
+    snprintf(box, sizeof(box), "%s:requests", g_peer_keys->fp);
+
+    /* R1 send */
+    begin(G_TABLE);
+    nc_put_t put;
+    uint8_t salt[NC_SALT_LEN];
+    memset(salt, 0x5c, sizeof(salt));
+    int rc = nc_request_send(ctx, g_peer_keys->fp, "hello", salt, &put);
+    const kad_record_t *s = got(0);
+    CHECK(rc == 0 && puts_now() == 1 && s && s->kind == KAD_KIND_OPEN && label_is(s, box) &&
+          authentic(s) && s->end == NOW + 7 * DAY && put.outcome == NODUS_DPUT_STORED,
+          "R1 request: one OPEN store under the box label \"<recipient>:requests\", end = now + 7 days");
+
+    /* R2 the own box, read from the cursor to its end */
+    begin(G_TABLE);
+    g_fake.page_recs = 2;
+    {
+        char own_box[NC_FP_HEX_LEN + 16];
+        snprintf(own_box, sizeof(own_box), "%s:requests", g_keys->fp);
+        /* five writers: the peer sent one real request (signed, for this
+         * box); four generated writers left bodies that are not requests */
+        for (int i = 0; i < 5; i++) {
+            nodus_identity_t *id = calloc(1, sizeof(*id));
+            nodus_identity_generate(id);
+            if (i == 0) {
+                uint8_t *bytes = NULL;
+                size_t blen = 0;
+                /* the codec compares the request's own expiry with the real
+                 * clock, not with this test's NOW */
+                nc_request_build(g_peer_keys, g_keys->fp, "page", NULL,
+                                 (uint64_t)time(NULL), &bytes, &blen);
+                table_add(&g_peer_keys->id, KAD_KIND_OPEN, own_box, bytes, blen, 1, NOW + 7 * DAY);
+                free(bytes);
+            } else {
+                table_add(id, KAD_KIND_OPEN, own_box, (const uint8_t *)"junk", 4, 1, NOW + 7 * DAY);
+            }
+            nodus_identity_clear(id);
+            free(id);
+        }
+    }
+    nc_requests_t rq;
+    CHECK(nc_requests_fetch(ctx, &rq) == NC_OK && rq.read.outcome == NC_FOUND && rq.read.pages == 3 &&
+          rq.read.rows == 5 && rq.count == 1 && rq.bad_request == 4,
+          "R2 the request box is read from the cursor until more is false: three pages, five entries, one request, four dropped");
+    nc_requests_clear(&rq);
+    pthread_mutex_lock(&g_fake.mu);
+    int asked = g_fake.pages_asked;
+    pthread_mutex_unlock(&g_fake.mu);
+    CHECK(asked == 2, "R2b pages two and three were asked with the cursor");
+
+    atomic_store(&g_fake.gmode, G_FAIL_PAGE2);
+    CHECK(nc_requests_fetch(ctx, &rq) == NC_OK && rq.read.outcome == NC_UNREADABLE && rq.read.rows == 2 &&
+          rq.count + rq.bad_request == 2,
+          "R2c a page that cannot be read in the middle -> UNREADABLE (never a shorter box), with the entries of the page read");
+    nc_requests_clear(&rq);
+
+    /* twenty pages, the request on the page its writer's place gives it */
+    begin(G_TABLE);
+    g_fake.page_recs = 1;
+    {
+        char own_box[NC_FP_HEX_LEN + 16];
+        snprintf(own_box, sizeof(own_box), "%s:requests", g_keys->fp);
+        uint8_t *bytes = NULL;
+        size_t blen = 0;
+        nc_request_build(g_peer_keys, g_keys->fp, "far", NULL, (uint64_t)time(NULL), &bytes, &blen);
+        table_add(&g_peer_keys->id, KAD_KIND_OPEN, own_box, bytes, blen, 1, NOW + 7 * DAY);
+        free(bytes);
+        nodus_identity_t *id = calloc(1, sizeof(*id));
+        for (int i = 0; i < 19; i++) {
+            nodus_identity_generate(id);
+            table_add(id, KAD_KIND_OPEN, own_box, (const uint8_t *)"junk", 4, 1, NOW + 7 * DAY);
+        }
+        nodus_identity_clear(id);
+        free(id);
+    }
+    CHECK(nc_requests_fetch(ctx, &rq) == NC_OK && rq.read.outcome == NC_FOUND && rq.read.pages == 20 &&
+          rq.read.rows == 20 && rq.count == 1 && strcmp(rq.items[0].message, "far") == 0,
+          "R2f a key of twenty pages is read to its end");
+    nc_requests_clear(&rq);
+
+    /* a box with more pages than the bound: 70 writers, one entry per page */
+    begin(G_TABLE);
+    g_fake.page_recs = 1;
+    {
+        char own_box[NC_FP_HEX_LEN + 16];
+        snprintf(own_box, sizeof(own_box), "%s:requests", g_keys->fp);
+        /* one real request among them */
+        uint8_t *bytes = NULL;
+        size_t blen = 0;
+        nc_request_build(g_peer_keys, g_keys->fp, "among", NULL, (uint64_t)time(NULL), &bytes, &blen);
+        table_add(&g_peer_keys->id, KAD_KIND_OPEN, own_box, bytes, blen, 1, NOW + 7 * DAY);
+        free(bytes);
+        nodus_identity_t *id = calloc(1, sizeof(*id));
+        for (int i = 0; i < 70; i++) {
+            nodus_identity_generate(id);
+            table_add(id, KAD_KIND_OPEN, own_box, (const uint8_t *)"junk", 4, 1, NOW + 7 * DAY);
+        }
+        nodus_identity_clear(id);
+        free(id);
+    }
+    CHECK(nc_requests_fetch(ctx, &rq) == NC_OK && rq.read.outcome == NC_UNREADABLE &&
+          rq.read.why == NC_WHY_TOO_LARGE && rq.count + rq.bad_request == NC_READ_MAX_PAGES,
+          "R2d a box longer than the bound -> UNREADABLE(too_large), with every entry read so far");
+    nc_requests_clear(&rq);
+    pthread_mutex_lock(&g_fake.mu);
+    CHECK(g_fake.gets == NC_READ_MAX_PAGES, "R2e exactly NC_READ_MAX_PAGES page requests were made");
+    pthread_mutex_unlock(&g_fake.mu);
+
+    /* R3 withdrawal */
+    begin(G_TABLE);
+    table_add(&g_keys->id, KAD_KIND_OPEN, box, (const uint8_t *)"mine", 4, 7, NOW + 3 * DAY);
+    rc = nc_request_cancel(ctx, g_peer_keys->fp, &put);
+    s = got(0);
+    CHECK(rc == 0 && puts_now() == 1 && s && s->body_len == 0 && s->end == NOW + 3 * DAY &&
+          s->seq > 7 && authentic(s) && label_is(s, box),
+          "R3 withdrawal: an empty body with the SAME end time as the entry, a number above it");
+    begin(G_TABLE);
+    CHECK(nc_request_cancel(ctx, g_peer_keys->fp, &put) == 0 && puts_now() == 0,
+          "R3b nothing there: success, zero stores");
+    /* the entry read was not the newest: the first store is answered STALE */
+    begin(G_TABLE);
+    table_add(&g_keys->id, KAD_KIND_OPEN, box, (const uint8_t *)"mine", 4, 7, NOW + 3 * DAY);
+    script_put(KAD_PUT_STALE, 0, 8, 0, true, 999999999999ULL);
+    rc = nc_request_cancel(ctx, g_peer_keys->fp, &put);
+    s = got(1);
+    CHECK(rc == 0 && puts_now() == 2 && put.outcome == NODUS_DPUT_STORED && put.retried &&
+          s && s->body_len == 0 && s->end == NOW + 3 * DAY && s->seq < 999999999999ULL && authentic(s),
+          "R3d STALE: read again and withdrawn once more; the number in the answer is not used");
+    begin(G_BUSY);
+    CHECK(nc_request_cancel(ctx, g_peer_keys->fp, &put) == NC_ERR_UNREADABLE && puts_now() == 0,
+          "R3c the box cannot be read: NC_ERR_UNREADABLE, zero stores");
+}
+
+/* ── salt, outbox, acknowledgement (S, O) ────────────────────────────── */
+
+static void test_salt_outbox(nc_ctx_t *ctx) {
+    nc_peer_t *peer = calloc(1, sizeof(*peer));
+    memcpy(peer->fp, g_peer_keys->fp, NC_FP_HEX_LEN + 1);
+    memcpy(peer->kyber_pk, g_peer_keys->kyber_pk, sizeof(peer->kyber_pk));
+    memcpy(peer->mlkem_pk, g_peer_keys->mlkem_pk, sizeof(peer->mlkem_pk));
+    peer->has_mlkem = true;
+    uint8_t local[NC_SALT_LEN];
+    memset(local, 0x77, sizeof(local));
+    nc_salt_sync_t s;
+
+    begin(G_TIMEOUT);
+    ctx->fresh = true;
+    CHECK(nc_salt_sync(ctx, peer, local, &s) == NC_OK && s.status == NC_SALT_SYNC_WAIT && puts_now() == 0,
+          "S1a salt after a timeout: wait, zero stores");
+    nc_salt_sync_clear(&s);
+    begin(G_TABLE);
+    ctx->fresh = false;
+    CHECK(nc_salt_sync(ctx, peer, local, &s) == NC_OK && s.status == NC_SALT_SYNC_WAIT && puts_now() == 0,
+          "S1b EMPTY + a local salt, restored identity: wait, zero stores");
+    nc_salt_sync_clear(&s);
+    ctx->fresh = true;
+    CHECK(nc_salt_sync(ctx, peer, NULL, &s) == NC_OK && s.status == NC_SALT_SYNC_NOTHING_TO_WRITE &&
+          puts_now() == 0, "S1c EMPTY and no local salt: nothing to write");
+    nc_salt_sync_clear(&s);
+    begin(G_TABLE);
+    int rc = nc_salt_sync(ctx, peer, local, &s);
+    const kad_record_t *r = got(0);
+    char lab[2 * NC_FP_HEX_LEN + 24];
+    const char *lo = strcmp(g_keys->fp, peer->fp) <= 0 ? g_keys->fp : peer->fp;
+    const char *hi = lo == g_keys->fp ? peer->fp : g_keys->fp;
+    snprintf(lab, sizeof(lab), "%s:%s:salt_agreement", lo, hi);
+    CHECK(rc == NC_OK && s.status == NC_SALT_SYNC_PUBLISHED && puts_now() == 1 && r &&
+          r->kind == KAD_KIND_OPEN && label_is(r, lab) && authentic(r) && r->end == NOW + NC_LIFE_LIMIT_SEC,
+          "S1d EMPTY + a local salt, fresh: one OPEN store under the pair label, ends 30 d - 1 h");
+    pthread_mutex_lock(&g_fake.mu);
+    bool two = g_fake.get_frames == 1 && g_fake.last_get_n == 2 && g_fake.had_writer_filter[0] &&
+               g_fake.had_writer_filter[1];
+    nodus_key_t me, pe;
+    nc_fp_parse(g_keys->fp, &me);
+    nc_fp_parse(peer->fp, &pe);
+    two = two && memcmp(g_fake.saw_writer[0].bytes, me.bytes, 64) == 0 &&
+          memcmp(g_fake.saw_writer[1].bytes, pe.bytes, 64) == 0;
+    pthread_mutex_unlock(&g_fake.mu);
+    CHECK(two, "S1e the read asked for the two parties' entries only, 'only this writer' for me and the peer, in one frame");
+    nc_salt_sync_clear(&s);
+
+    /* O1 outbox and acknowledgement */
+    begin(G_TABLE);
+    nc_outmsg_t m = { .seq = 1, .timestamp = NOW - 5, .text = "hi" };
+    nc_put_t put;
+    rc = nc_outbox_publish(ctx, peer, local, 20809, &m, 1, NULL, &put);
+    r = got(0);
+    char ob[NC_FP_HEX_LEN + 128];
+    char sh[2 * NC_SALT_LEN + 1];
+    for (size_t i = 0; i < NC_SALT_LEN; i++) snprintf(sh + 2 * i, 3, "%02x", local[i]);
+    snprintf(ob, sizeof(ob), "outbox:%s:20809:%s", peer->fp, sh);
+    CHECK(rc == 0 && r && r->kind == KAD_KIND_OWNED && label_is(r, ob) && authentic(r) &&
+          r->end == NOW + 7 * DAY,
+          "O1a outbox: one OWNED store, label outbox:<recipient>:<day>:<salt>, ends in 7 days");
+    begin(G_TABLE);
+    rc = nc_ack_publish(ctx, peer->fp, local, NOW - 3, &put);
+    r = got(0);
+    snprintf(ob, sizeof(ob), "ack:%s:%s", peer->fp, sh);
+    CHECK(rc == 0 && r && r->kind == KAD_KIND_OWNED && label_is(r, ob) && authentic(r) &&
+          r->end == NOW + NC_LIFE_LIMIT_SEC && r->body_len == 8,
+          "O1b acknowledgement: one OWNED store, label ack:<sender>:<salt>, ends in 30 d - 1 h, 8-byte value");
+
+    /* O2 a day bucket the peer wrote under its own key is read at the label of
+     * table K2; a body that is not a bucket is never EMPTY */
+    begin(G_TABLE);
+    {
+        char s2[NC_FP_HEX_LEN + 128];
+        snprintf(s2, sizeof(s2), "outbox:%s:20809:%s", g_keys->fp, sh);
+        table_add(&g_peer_keys->id, KAD_KIND_OWNED, s2, (const uint8_t *)"not-a-bucket", 12, 1, NOW + DAY);
+    }
+    nc_inbox_t in;
+    CHECK(nc_outbox_fetch_day(ctx, peer, local, 20809, NULL, &in) == NC_OK && in.read.outcome != NC_EMPTY,
+          "O2a a day bucket under the peer's key is read (a bucket that does not decode is not EMPTY)");
+    nc_inbox_clear(&in);
+
+    /* O3 another device of this identity, its clock an hour ahead, wrote the
+     * same bucket: ours is answered STALE and repeated */
+    begin(G_TABLE);
+    snprintf(ob, sizeof(ob), "outbox:%s:20809:%s", peer->fp, sh);
+    table_add(&g_keys->id, KAD_KIND_OWNED, ob, (const uint8_t *)"theirs", 6, NOW + 3600, NOW + 3600 + 7 * DAY);
+    rc = nc_outbox_publish(ctx, peer, local, 20809, &m, 1, NULL, &put);
+    r = got(1);
+    CHECK(rc == 0 && puts_now() == 2 && put.retried && r && r->seq == NOW + 3601 && r->end == NOW + 3600 + 7 * DAY &&
+          put.end == r->end,
+          "O3 the repeated store ends no earlier than the version it replaces");
+    free(peer);
+}
+
+/* ── the own group day bucket (G) ────────────────────────────────────── */
+
+typedef struct { uint8_t *p; size_t n; uint8_t id[NC_GROUP_MSG_ID_LEN]; } item_t;
+
+static const uint8_t GID[NC_GROUP_ID_LEN] = { 0x51 }, GKEY[NC_GROUP_KEY_LEN] = { 0x52 };
+
+static item_t group_item(uint64_t ts_ms, const char *text) {
+    item_t it = { 0 };
+    if (nc_group_msg_seal(GKEY, GID, 1, g_keys->id.node_id.bytes, ts_ms, (const uint8_t *)text,
+                          strlen(text), g_keys->id.pk.bytes, g_keys->id.sk.bytes, it.id, &it.p, &it.n) != NC_GROUP_OK) {
+        printf("FATAL: group item\n");
+        exit(1);
+    }
+    return it;
+}
+
+/* the ids of a stored bucket are exactly want[0..n), in order */
+static bool bucket_holds(const kad_record_t *r, uint32_t day, const item_t *const *want, size_t n) {
+    nc_group_msg_t *it = NULL;
+    size_t c = 0;
+    bool ok = r && nc_group_bucket_decode(r->body, r->body_len, GID, 1, day, &it, &c) == NC_GROUP_OK && c == n;
+    for (size_t i = 0; ok && i < n; i++) ok = memcmp(it[i].message_id, want[i]->id, NC_GROUP_MSG_ID_LEN) == 0;
+    free(it);
     return ok;
 }
 
-/* ── R1 shadowing (get-all filtered to the owner) ─────────────────────── */
+static void test_group_bucket(nc_ctx_t *ctx) {
+    const uint64_t ms = NOW * 1000u;
+    uint32_t day = 0;
+    nc_group_day(ms, &day);
+    uint8_t label[KAD_LABEL_BYTES];
+    memset(label, 0x5a, sizeof(label));
+    nc_addr_t addr;
+    nc_addr_group_bucket(label, &g_keys->id.node_id, &addr);
+    item_t a = group_item(ms, "from this device"), b = group_item(ms + 1, "from the other device"),
+           old = group_item(ms - DAY * 1000u, "yesterday");
+    nc_bucket_result_t *r = calloc(1, sizeof(*r));
+    const item_t *one[1] = { &a }, *both[2] = { &b, &a };
 
-static void test_profile_shadow(nc_ctx_t *ctx) {
-    /* P1: stranger's high-seq PERMANENT row + the owner's row -> the
-     * owner's record, foreign counted. */
-    atomic_store(&g_fake.mode, M_SHADOW);
-    nodus_key_t own;
-    nc_fp_parse(g_keys->fp, &own);
-    nc_read_t raw;
-    dna_unified_identity_t *id = NULL;
-    nc_profile_read(ctx, g_keys->fp, &raw, &id, NULL);
-    CHECK(raw.outcome == NC_FOUND && raw.foreign == 1 && id &&
-          strcmp(id->bio, "from-dht") == 0 && id->version == 5 && raw.value &&
-          memcmp(raw.value->owner_fp.bytes, own.bytes, NODUS_KEY_BYTES) == 0 &&
-          raw.value->seq == 1,
-          "P1 shadow: stranger row seq 2^40 + owner row -> FOUND, owner's record, foreign 1");
-    dna_identity_free(id);
-    nc_read_clear(&raw);
+    begin(G_TABLE);
+    int rc = nc_group_bucket_add(ctx, &addr, GID, 1, day, a.p, a.n, r);
+    const kad_record_t *s = got(0);
+    CHECK(rc == NC_OK && r->status == NC_BUCKET_PUBLISHED && r->count == 1 && puts_now() == 1 && authentic(s) &&
+          s->kind == KAD_KIND_OPEN && s->end == NOW + 7 * DAY && bucket_holds(s, day, one, 1),
+          "G1 an empty day: one OPEN store with the item, ends in 7 days");
+    rc = nc_group_bucket_add(ctx, &addr, GID, 1, day, a.p, a.n, r);
+    CHECK(rc == NC_OK && r->status == NC_BUCKET_UNCHANGED && r->count == 1 && puts_now() == 1,
+          "G1b the same item again: unchanged, no store");
+    begin(G_BUSY);
+    CHECK(nc_group_bucket_add(ctx, &addr, GID, 1, day, a.p, a.n, r) == NC_OK && r->status == NC_BUCKET_WAIT &&
+          puts_now() == 0, "G1c the own entry cannot be read: wait, zero stores");
+    begin(G_TABLE);
+    CHECK(nc_group_bucket_add(ctx, &addr, GID, 1, day, old.p, old.n, r) == NC_ERR_ARG && puts_now() == 0 &&
+          g_fake.gets == 0, "G1d an item of another day: refused, nothing read or stored");
 
-    /* P2: the stranger's row alone -> not FOUND. R0 (design rev 5 §1.4 R0,
-     * nc_classify_all) maps a value of another writer to UNREADABLE; the
-     * write gate then waits, even for a fresh identity. */
-    atomic_store(&g_fake.mode, M_FOREIGN_ONLY);
-    id = NULL;
-    nc_profile_read(ctx, g_keys->fp, &raw, &id, NULL);
-    CHECK(raw.outcome == NC_UNREADABLE && raw.why == NC_WHY_WRONG_OWNER &&
-          raw.foreign == 1 && !id && !raw.value,
-          "P2 foreign row alone -> UNREADABLE(wrong_owner), foreign 1, never FOUND");
-    dna_identity_free(id);
-    nc_read_clear(&raw);
-    write_gate_case(ctx, M_FOREIGN_ONLY, true,
-                    "P3 foreign row alone, fresh identity: wait, zero PUTs");
+    /* the other device's bucket { b }: numbered and ending an hour later */
+    const uint8_t *bp[1] = { b.p };
+    size_t bn[1] = { b.n }, bl = 0;
+    uint8_t *bucket = NULL;
+    kad_record_t theirs;
+    nc_group_bucket_encode(bp, bn, 1, &bucket, &bl);
+    make_rec(&theirs, &g_keys->id, KAD_KIND_OPEN, label, bucket, bl, NOW + 3600, NOW + 3600 + 7 * DAY);
+    begin(G_TABLE);
+    script_put(KAD_PUT_STALE, 0, 8, 0, true, 0xFFFFFFFFFFFFFF00ULL);
+    install_after_put(1, &theirs);
+    rc = nc_group_bucket_add(ctx, &addr, GID, 1, day, a.p, a.n, r);
+    s = got(1);
+    CHECK(rc == NC_OK && r->status == NC_BUCKET_PUBLISHED && puts_now() == 2 && r->put.retried && authentic(s) &&
+          r->count == 2 && bucket_holds(s, day, both, 2),
+          "G2 STALE: the second store holds the other device's message and this one's");
+    CHECK(s && s->seq == NOW + 3601 && s->end == NOW + 3600 + 7 * DAY,
+          "G2b ... above that version's number, ending no earlier than it");
 
-    /* P4: shadow + an update: the base is the owner's record (bio kept,
-     * version 5 + 1), one EXCLUSIVE PUT; foreign reported. */
-    atomic_store(&g_fake.mode, M_SHADOW);
-    atomic_store(&g_fake.puts, 0);
-    atomic_store(&g_fake.put_reply, 0);
-    ctx->fresh = false;
-    nc_profile_result_t r;
-    int rc = nc_profile_publish(ctx, "{\"location\":\"Ankara\"}", &r);
-    CHECK(rc == NC_OK && r.status == NC_PROFILE_PUBLISHED && !r.created &&
-          r.read.foreign == 1 && r.version == 6 && atomic_load(&g_fake.puts) == 1 &&
-          put_record_ok("from-dht", 6),
-          "P4 shadow + update: base = owner's record, one EXCLUSIVE PUT, foreign 1");
-
-    /* P5: the owner's row + an item that does not decode -> UNREADABLE
-     * (the item may be the owner's newer row), zero PUTs. */
-    read_case(ctx, M_OWNER_PLUS_JUNK, NC_UNREADABLE, NC_WHY_UNDECODABLE,
-              "P5 owner row + undecodable item -> UNREADABLE(undecodable)");
-    write_gate_case(ctx, M_OWNER_PLUS_JUNK, true,
-                    "P6 owner row + undecodable item: wait, zero PUTs");
-    ctx->fresh = false;
-}
-
-/* ── Profile cache: a kept row is checked again (nc_profile_check) ───── */
-
-static void test_profile_cache(nc_ctx_t *ctx) {
-    atomic_store(&g_fake.mode, M_GOOD);
-    nc_read_t raw;
-    nc_profile_read(ctx, g_keys->fp, &raw, NULL, NULL);
-    CHECK(raw.outcome == NC_FOUND && raw.value, "C0 good own profile read for the cache cases");
-    if (raw.outcome != NC_FOUND || !raw.value) { nc_read_clear(&raw); return; }
-    size_t len = raw.value->data_len;
-    uint8_t *kept = malloc(len);
-    if (!kept) { nc_read_clear(&raw); CHECK(0, "C0 allocation"); return; }
-    memcpy(kept, raw.value->data, len);
-    nc_read_clear(&raw);
-
-    dna_unified_identity_t *id = NULL;
-    nc_peer_t peer;
-    memset(&peer, 0, sizeof(peer));
-    CHECK(nc_profile_check(g_keys->fp, kept, len, &id, &peer) == 0 && id &&
-          strcmp(id->bio, "from-dht") == 0 && strcmp(peer.fp, g_keys->fp) == 0 &&
-          memcmp(peer.dsa_pk, g_keys->id.pk.bytes, sizeof(peer.dsa_pk)) == 0,
-          "C1 kept profile row: passes the record checks again, same keys");
-    dna_identity_free(id);
-
-    id = NULL;
-    CHECK(nc_profile_check(g_peer_keys->fp, kept, len, &id, NULL) != 0 && !id,
-          "C2 kept row under another fingerprint: refused");
-
-    /* a changed byte inside the signed part: "from-dht" -> "from-dhT" */
-    uint8_t *edited = malloc(len);
-    const char *at = NULL;
-    if (edited) {
-        memcpy(edited, kept, len);
-        for (size_t i = 0; i + 8 <= len; i++)
-            if (memcmp(edited + i, "from-dht", 8) == 0) { edited[i + 7] = 'T'; at = "x"; break; }
-    }
-    id = NULL;
-    CHECK(edited && at && nc_profile_check(g_keys->fp, edited, len, &id, NULL) != 0 && !id,
-          "C3 kept row with one changed byte: refused (signature)");
-    free(edited);
-    free(kept);
-}
-
-/* ── Day bucket blob skip (the app's blob cache, dht_dm_outbox.c:30-80) ─ */
-
-static void serve_payload(const uint8_t *b, size_t n);
-
-static void test_blob_skip(nc_ctx_t *ctx) {
-    /* The fake serves one fixed payload (M_PAYLOAD; the DHT value around it
-     * is signed afresh per answer, its data is not) owned by this identity;
-     * read as a day bucket of the "peer" = this identity it is FOUND, does
-     * not decode as messages (BAD_RECORD), and its blob hash is set. (M_GOOD
-     * cannot be used: the profile inside is re-signed per answer, and an
-     * ML-DSA signature differs each time.) */
-    static const char bucket[] = "a fixed day bucket that is not a message list";
-    serve_payload((const uint8_t *)bucket, sizeof(bucket) - 1);
-    nc_peer_t self;
-    memset(&self, 0, sizeof(self));
-    memcpy(self.fp, g_keys->fp, NC_FP_HEX_LEN);
-    memcpy(self.dsa_pk, g_keys->id.pk.bytes, sizeof(self.dsa_pk));
-    uint8_t salt[NC_SALT_LEN];
-    memset(salt, 0x5a, sizeof(salt));
-    nc_inbox_t first;
-    int rc = nc_outbox_fetch_day(ctx, &self, salt, 20000, NULL, &first);
-    uint8_t zero[32] = {0};
-    CHECK(rc == NC_OK && first.read.outcome == NC_UNREADABLE &&
-          first.read.why == NC_WHY_BAD_RECORD && !first.unchanged &&
-          memcmp(first.blob, zero, sizeof(zero)) != 0,
-          "B1 no skip hash: the bucket is decoded (here: refused), its blob hash is set");
-    uint8_t blob[32];
-    memcpy(blob, first.blob, sizeof(blob));
-    nc_inbox_clear(&first);
-
-    nc_inbox_t again;
-    rc = nc_outbox_fetch_day(ctx, &self, salt, 20000, blob, &again);
-    CHECK(rc == NC_OK && again.read.outcome == NC_FOUND && again.unchanged &&
-          again.count == 0 && memcmp(again.blob, blob, sizeof(blob)) == 0,
-          "B2 skip hash equal to the bucket: FOUND, unchanged, nothing decoded");
-    nc_inbox_clear(&again);
-
-    blob[0] ^= 1;
-    nc_inbox_t other;
-    rc = nc_outbox_fetch_day(ctx, &self, salt, 20000, blob, &other);
-    CHECK(rc == NC_OK && !other.unchanged && other.read.outcome == NC_UNREADABLE,
-          "B3 skip hash of another bucket: decoded as usual");
-    nc_inbox_clear(&other);
-}
-
-/* ── Paged, owner-filtered reads (DHT Package A) ─────────────────────── */
-
-static void list_gate_case(nc_ctx_t *ctx, int mode, bool fresh, const char *name);
-
-static void reset_page_counters(void) {
-    atomic_store(&g_fake.page_reqs, 0);
-    atomic_store(&g_fake.own_reqs, 0);
-}
-
-static void test_paging(nc_ctx_t *ctx) {
-    /* N1: the owner's row is on page 2, behind more = true + a cursor. The
-     * read follows the cursor, sends "own" = the owner's fp on both pages,
-     * and finds the row. */
-    reset_page_counters();
-    read_case(ctx, M_PAGED_OWNER, NC_FOUND, NC_WHY_NONE,
-              "N1 owner row on page 2 (more + next) -> FOUND");
-    CHECK(atomic_load(&g_fake.page_reqs) == 2 && atomic_load(&g_fake.own_reqs) == 2,
-          "N1 two page requests, both owner-filtered to the owner's fp");
-
-    /* N2: more than NC_READ_MAX_PAGES pages for an owner-filtered read ->
-     * UNREADABLE(too_large) after exactly NC_READ_MAX_PAGES requests; the
-     * write gate then waits with zero PUTs, even for a fresh identity. */
-    reset_page_counters();
-    read_case(ctx, M_ENDLESS, NC_UNREADABLE, NC_WHY_TOO_LARGE,
-              "N2 owner-filtered read past NC_READ_MAX_PAGES -> UNREADABLE(too_large)");
-    CHECK(atomic_load(&g_fake.page_reqs) == NC_READ_MAX_PAGES,
-          "N2 stops after NC_READ_MAX_PAGES page requests");
-    write_gate_case(ctx, M_ENDLESS, true,
-                    "N2b too large, fresh identity: wait, zero PUTs");
-    list_gate_case(ctx, M_ENDLESS, true,
-                   "N2c contact list too large, fresh identity: wait, zero PUTs");
-
-    /* N3: a pre-paging node's empty reply ("vals": [], no "more") is not
-     * EMPTY: UNREADABLE(node_error), zero PUTs even for a fresh identity. */
-    read_case(ctx, M_LEGACY_EMPTY, NC_UNREADABLE, NC_WHY_NODE_ERROR,
-              "N3 legacy empty reply -> UNREADABLE(node_error), never EMPTY");
-    write_gate_case(ctx, M_LEGACY_EMPTY, true,
-                    "N3b legacy empty, fresh identity: wait, zero PUTs");
-    list_gate_case(ctx, M_LEGACY_EMPTY, true,
-                   "N3c contact list, legacy empty, fresh identity: wait, zero PUTs");
-
-    /* N4: the node could not look (error 21) -> UNREADABLE(node_error). */
-    read_case(ctx, M_UNAVAILABLE, NC_UNREADABLE, NC_WHY_NODE_ERROR,
-              "N4 error 21 (unavailable) -> UNREADABLE(node_error)");
-    write_gate_case(ctx, M_UNAVAILABLE, true,
-                    "N4b unavailable, fresh identity: wait, zero PUTs");
-
-    /* N5: the owner-less request inbox past NC_READ_MAX_PAGES: truncated,
-     * and with not one item read it is UNREADABLE(too_large), not EMPTY. */
-    {
-        atomic_store(&g_fake.mode, M_ENDLESS);
-        reset_page_counters();
-        nc_requests_t rq;
-        int rc = nc_requests_fetch(ctx, &rq);
-        CHECK(rc == NC_OK && rq.read.outcome == NC_UNREADABLE &&
-              rq.read.why == NC_WHY_TOO_LARGE && rq.read.truncated &&
-              rq.count == 0 && atomic_load(&g_fake.page_reqs) == NC_READ_MAX_PAGES &&
-              atomic_load(&g_fake.own_reqs) == 0,
-              "N5 request inbox past NC_READ_MAX_PAGES: truncated, nothing read -> UNREADABLE(too_large)");
-        nc_requests_clear(&rq);
-    }
-    ctx->fresh = false;
-}
-
-/* ── R4 / R3 gated writes ─────────────────────────────────────────────── */
-
-static const char *WORDS_PEER =
-    "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo "
-    "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote";
-
-static void serve_payload(const uint8_t *b, size_t n) {
-    free(g_fake.serve);
-    g_fake.serve = malloc(n ? n : 1);
-    if (g_fake.serve) memcpy(g_fake.serve, b, n);
-    g_fake.serve_len = g_fake.serve ? n : 0;
-    atomic_store(&g_fake.mode, M_PAYLOAD);
-}
-
-/* G9 name check (nc_name_verify): a registered name is shown only when the
- * "<name>:lookup" record written BY that identity holds its fingerprint.
- * Live check of punk / chip / nocdem: tools/nc_live_read "name check". */
-static void test_name_verify(nc_ctx_t *ctx) {
-    const char *fp = g_keys->fp;
-    serve_payload((const uint8_t *)fp, NC_FP_HEX_LEN);
-    CHECK(nc_name_verify(ctx, fp, "alice") == 1,
-          "N6 own lookup record holding the own fp -> name VERIFIED");
-    serve_payload((const uint8_t *)g_peer_keys->fp, NC_FP_HEX_LEN);
-    CHECK(nc_name_verify(ctx, fp, "alice") == 0,
-          "N7 own lookup record holding ANOTHER fp -> not verified");
-    atomic_store(&g_fake.mode, M_WRONG_OWNER);
-    CHECK(nc_name_verify(ctx, fp, "alice") != 1,
-          "N8 lookup record written by a stranger -> never verified");
-    atomic_store(&g_fake.mode, M_EMPTY);
-    CHECK(nc_name_verify(ctx, fp, "Alice") == 0,
-          "N9 no lookup record (both spellings) -> not verified");
-    atomic_store(&g_fake.mode, M_TIMEOUT);
-    CHECK(nc_name_verify(ctx, fp, "alice") == -1,
-          "N10 node did not answer -> could not read (-1), never verified");
-    serve_payload((const uint8_t *)fp, NC_FP_HEX_LEN);
-    CHECK(nc_name_verify(ctx, fp, "0123456789abcdef01") == 0 &&
-          nc_name_verify(ctx, fp, "punk...") == 0 &&
-          nc_name_verify(ctx, fp, "") == 0,
-          "N11 names the app's validator refuses are never verified");
-}
-
-static void contact(nc_contact_t *c, const char *fp, uint8_t salt_byte) {
-    memset(c, 0, sizeof(*c));
-    memcpy(c->fp, fp, NC_FP_HEX_LEN);
-    if (salt_byte) { c->has_salt = true; memset(c->salt, salt_byte, NC_SALT_LEN); }
-}
-
-static void list_gate_case(nc_ctx_t *ctx, int mode, bool fresh, const char *name) {
-    atomic_store(&g_fake.mode, mode);
-    atomic_store(&g_fake.puts, 0);
-    ctx->fresh = fresh;
-    nc_contact_t add;
-    contact(&add, g_peer_keys->fp, 0x11);
-    nc_list_result_t r;
-    int rc = nc_contactlist_add(ctx, &add, 1, &r);
-    CHECK(rc == NC_OK && r.status == NC_LIST_WAIT && atomic_load(&g_fake.puts) == 0, name);
-}
-
-/* The last PUT as an EXCLUSIVE own contact list: serve it back and read it. */
-static size_t put_list_readback(nc_ctx_t *ctx, nc_contactlist_t *out) {
+    begin(G_TABLE);
+    script_put(KAD_PUT_STALE, 0, 8, 0, true, NOW + 3600);
+    rc = nc_group_bucket_add(ctx, &addr, GID, 1, day, a.p, a.n, r);
+    CHECK(rc == NC_OK && r->status == NC_BUCKET_FAILED && r->count == 0 && puts_now() == 1,
+          "G3 STALE and the newer version cannot be found: FAILED, one store");
+    begin(G_TABLE);
+    make_rec(&theirs, &g_keys->id, KAD_KIND_OPEN, label, bucket, bl, 5, NOW + DAY);
     pthread_mutex_lock(&g_fake.mu);
-    int ok = g_fake.put_type == NODUS_VALUE_EXCLUSIVE && g_fake.put_ttl == 0 &&
-             g_fake.put_vid == nodus_identity_value_id(&g_keys->id) && g_fake.put_data;
-    uint8_t *copy = ok ? malloc(g_fake.put_len) : NULL;
-    size_t len = g_fake.put_len;
-    if (copy) memcpy(copy, g_fake.put_data, len);
+    table_put(&theirs);
     pthread_mutex_unlock(&g_fake.mu);
-    memset(out, 0, sizeof(*out));
-    if (!copy) return (size_t)-1;
-    serve_payload(copy, len);
-    free(copy);
-    nc_contactlist_read(ctx, out);
-    return out->read.outcome == NC_FOUND ? out->count : (size_t)-1;
-}
+    script_put(KAD_PUT_STALE, 0, 8, 0, true, NOW + 3600);
+    rc = nc_group_bucket_add(ctx, &addr, GID, 1, day, a.p, a.n, r);
+    CHECK(rc == NC_OK && r->status == NC_BUCKET_FAILED && r->put.outcome == NODUS_DPUT_STALE && puts_now() == 1,
+          "G3b the same with an older version still visible: nothing is signed on it");
 
-static void test_contactlist_gate(nc_ctx_t *ctx) {
-    list_gate_case(ctx, M_TIMEOUT, true, "L1a list add, timeout: wait, zero PUTs (even fresh)");
-    list_gate_case(ctx, M_BAD_SIG, true, "L1b list add, bad signature: wait, zero PUTs");
-    list_gate_case(ctx, M_UNDECODABLE, true, "L1c list add, undecodable: wait, zero PUTs");
-    list_gate_case(ctx, M_EMPTY, false, "L2 list add, EMPTY for a restored identity: wait, zero PUTs (Q1)");
-
-    /* L3: EMPTY + fresh -> the first list, one EXCLUSIVE PUT that reads back. */
-    atomic_store(&g_fake.mode, M_EMPTY);
-    atomic_store(&g_fake.puts, 0);
-    atomic_store(&g_fake.put_reply, 0);
-    ctx->fresh = true;
-    nc_contact_t first;
-    contact(&first, g_peer_keys->fp, 0x11);
-    nc_list_result_t r;
-    int rc = nc_contactlist_add(ctx, &first, 1, &r);
-    nc_contactlist_t back;
-    size_t n = (rc == NC_OK && r.status == NC_LIST_PUBLISHED && r.created &&
-                atomic_load(&g_fake.puts) == 1) ? put_list_readback(ctx, &back) : (size_t)-1;
-    CHECK(n == 1 && strcmp(back.items[0].fp, g_peer_keys->fp) == 0 && back.items[0].has_salt &&
-          back.items[0].salt[0] == 0x11,
-          "L3 EMPTY, fresh: one EXCLUSIVE own-value_id PUT; the list reads back (CLST, self-Seal, authorship)");
-    nc_contactlist_clear(&back);
-
-    /* L4: FOUND (the list above is served) + a new contact -> merge: the
-     * stored entry first and unchanged, the new one appended. */
-    ctx->fresh = false;
-    atomic_store(&g_fake.puts, 0);
-    nc_contact_t more[2];
-    contact(&more[0], g_peer_keys->fp, 0x22);          /* same fp, other salt */
-    contact(&more[1], g_stranger->fingerprint, 0);     /* new, no salt */
-    rc = nc_contactlist_add(ctx, more, 2, &r);
-    n = (rc == NC_OK && r.status == NC_LIST_PUBLISHED && !r.created && r.count_before == 1 &&
-         r.count_after == 2 && r.salt_kept == 1 && atomic_load(&g_fake.puts) == 1)
-            ? put_list_readback(ctx, &back) : (size_t)-1;
-    CHECK(n == 2 && strcmp(back.items[0].fp, g_peer_keys->fp) == 0 &&
-          back.items[0].salt[0] == 0x11 &&
-          strcmp(back.items[1].fp, g_stranger->fingerprint) == 0 && !back.items[1].has_salt,
-          "L4 FOUND: merge only — stored entry and its salt kept, new entry appended");
-    nc_contactlist_clear(&back);
-
-    /* L5: nothing new -> no PUT. */
-    atomic_store(&g_fake.puts, 0);
-    rc = nc_contactlist_add(ctx, more, 2, &r);
-    CHECK(rc == NC_OK && r.status == NC_LIST_UNCHANGED && atomic_load(&g_fake.puts) == 0,
-          "L5 FOUND with every entry already stored: unchanged, zero PUTs");
-
-    /* L6: a list sealed by another identity, served under the own DHT
-     * owner -> the Seal/authorship check fails -> wait, zero PUTs. */
-    uint8_t *alien = NULL;
-    size_t alien_len = 0;
-    nc_contact_t one;
-    contact(&one, g_keys->fp, 0);
-    rc = nc_contactlist_build(g_peer_keys, &one, 1, 1700000000ULL, &alien, &alien_len);
-    if (rc == NC_OK) serve_payload(alien, alien_len);
-    free(alien);
-    atomic_store(&g_fake.puts, 0);
-    nc_contact_t add;
-    contact(&add, g_peer_keys->fp, 0);
-    rc = nc_contactlist_add(ctx, &add, 1, &r);
-    CHECK(rc == NC_OK && r.status == NC_LIST_WAIT && r.read_outcome == NC_UNREADABLE &&
-          r.read_why == NC_WHY_BAD_RECORD && atomic_load(&g_fake.puts) == 0,
-          "L6 list not sealed by the own key: UNREADABLE(bad_record), zero PUTs");
-
-    /* L7: KEY_OWNED on the first list -> taken. */
-    atomic_store(&g_fake.mode, M_EMPTY);
-    atomic_store(&g_fake.puts, 0);
-    atomic_store(&g_fake.put_reply, NODUS_ERR_KEY_OWNED);
-    ctx->fresh = true;
-    rc = nc_contactlist_add(ctx, &first, 1, &r);
-    CHECK(rc == NC_OK && r.status == NC_LIST_TAKEN && atomic_load(&g_fake.puts) == 1,
-          "L7 KEY_OWNED -> taken (one attempt)");
-    atomic_store(&g_fake.put_reply, 0);
-    ctx->fresh = false;
-}
-
-static void test_salt_gate(nc_ctx_t *ctx) {
-    nc_peer_t peer;
-    memset(&peer, 0, sizeof(peer));
-    memcpy(peer.fp, g_peer_keys->fp, NC_FP_HEX_LEN);
-    memcpy(peer.dsa_pk, g_peer_keys->id.pk.bytes, sizeof(peer.dsa_pk));
-    memcpy(peer.kyber_pk, g_peer_keys->kyber_pk, sizeof(peer.kyber_pk));
-    uint8_t local[NC_SALT_LEN];
-    memset(local, 0x5c, sizeof(local));
-    nc_salt_sync_t s;
-
-    atomic_store(&g_fake.mode, M_TIMEOUT);
-    atomic_store(&g_fake.puts, 0);
-    ctx->fresh = true;
-    int rc = nc_salt_sync(ctx, &peer, local, &s);
-    CHECK(rc == NC_OK && s.status == NC_SALT_SYNC_WAIT && atomic_load(&g_fake.puts) == 0,
-          "S1 salt sync, timeout: wait, zero PUTs (even fresh)");
-    nc_salt_sync_clear(&s);
-
-    atomic_store(&g_fake.mode, M_EMPTY);
-    atomic_store(&g_fake.puts, 0);
-    ctx->fresh = false;
-    rc = nc_salt_sync(ctx, &peer, local, &s);
-    CHECK(rc == NC_OK && s.status == NC_SALT_SYNC_WAIT && atomic_load(&g_fake.puts) == 0,
-          "S2 salt sync, EMPTY + local salt, restored identity: wait, zero PUTs (Q1)");
-    nc_salt_sync_clear(&s);
-
-    atomic_store(&g_fake.puts, 0);
-    rc = nc_salt_sync(ctx, &peer, NULL, &s);
-    CHECK(rc == NC_OK && s.status == NC_SALT_SYNC_NOTHING_TO_WRITE && s.choice == NC_SALT_NONE &&
-          atomic_load(&g_fake.puts) == 0,
-          "S3 salt sync, EMPTY and no local salt: nothing to write");
-    nc_salt_sync_clear(&s);
-
-    atomic_store(&g_fake.puts, 0);
-    ctx->fresh = true;
-    rc = nc_salt_sync(ctx, &peer, local, &s);
-    int ok = rc == NC_OK && s.status == NC_SALT_SYNC_PUBLISHED && atomic_load(&g_fake.puts) == 1 &&
-             memcmp(s.chosen, local, NC_SALT_LEN) == 0;
+    begin(G_TABLE);
+    make_rec(&theirs, &g_keys->id, KAD_KIND_OPEN, label, (const uint8_t *)"junk", 4, 5, NOW + DAY);
     pthread_mutex_lock(&g_fake.mu);
-    ok = ok && g_fake.put_type == NODUS_VALUE_EPHEMERAL && g_fake.put_ttl == SALT_AGREEMENT_TTL &&
-         g_fake.put_vid == nodus_identity_value_id(&g_keys->id) &&
-         g_fake.put_len == PACKET_TOTAL_SIZE;
-    uint8_t peer_bin[FP_BIN_SIZE], got[NC_SALT_LEN];
-    ok = ok && salt_agreement_fp_hex_to_bin(g_peer_keys->fp, peer_bin) == 0 &&
-         salt_agreement_packet_verify_signature((const uint8_t *)g_fake.put_data, g_fake.put_len,
-                                                PACKET_DATA_SIZE, g_keys->id.pk.bytes, NULL) == 0 &&
-         salt_agreement_packet_decrypt_salt((const uint8_t *)g_fake.put_data, g_fake.put_len,
-                                            peer_bin, g_peer_keys->kyber_sk, NULL, got) == 0 &&
-         memcmp(got, local, NC_SALT_LEN) == 0;
+    table_put(&theirs);
     pthread_mutex_unlock(&g_fake.mu);
-    CHECK(ok, "S4 salt sync, EMPTY + local salt, fresh: one EPHEMERAL v1 PUT the peer decrypts");
-    nc_salt_sync_clear(&s);
-    ctx->fresh = false;
+    CHECK(nc_group_bucket_add(ctx, &addr, GID, 1, day, a.p, a.n, r) == NC_OK && r->status == NC_BUCKET_REFUSED &&
+          puts_now() == 0, "G4 an own entry that does not decode is not overwritten");
+    free(bucket);
+    free(a.p); free(b.p); free(old.p);
+    free(r);
 }
+
+/* ── main ────────────────────────────────────────────────────────────── */
 
 int main(void) {
-    printf("=== Nodus Connect: R0 fault matrix (fake node, real client) ===\n");
+    printf("=== Nodus Connect: read and signed store against a fake node on the new DHT ===\n");
     g_keys = calloc(1, sizeof(*g_keys));
     g_peer_keys = calloc(1, sizeof(*g_peer_keys));
     g_stranger = calloc(1, sizeof(*g_stranger));
     if (!g_keys || !g_peer_keys || !g_stranger || nc_keys_from_words(WORDS, g_keys) != 0 ||
-        nc_keys_from_words(WORDS_PEER, g_peer_keys) != 0 ||
-        nodus_identity_generate(g_stranger) != 0) {
+        nc_keys_from_words(WORDS_PEER, g_peer_keys) != 0 || nodus_identity_generate(g_stranger) != 0) {
         printf("FATAL: identities\n");
-        return 1;
-    }
-    if (nc_fp_parse(g_keys->fp, &g_own_fp) != 0) {
-        printf("FATAL: own fingerprint\n");
         return 1;
     }
     if (fake_start() != 0) { printf("FATAL: fake node\n"); return 1; }
@@ -976,6 +1450,7 @@ int main(void) {
     cfg.server_count = 1;
     cfg.connect_timeout_ms = 3000;
     cfg.request_timeout_ms = 1500;
+    nts_trust(&cfg, &g_fake.node);
     if (!c || nodus_client_init(c, &cfg, &g_keys->id) != 0 ||
         nodus_client_connect(c) != 0 || !nodus_client_is_ready(c)) {
         printf("FATAL: client did not connect to the fake node\n");
@@ -983,79 +1458,25 @@ int main(void) {
     }
     static int cancel_flag;
     nc_ctx_t ctx = { .client = c, .keys = g_keys, .fresh = false, .cancel = &cancel_flag,
-                     .now = 1791500000u };     /* the library reads no clock (nc_ctx_t now) */
+                     .now = NOW, .seqmem = &g_seqmem };
 
-    read_case(&ctx, M_TIMEOUT, NC_UNREADABLE, NC_WHY_TIMEOUT, "F1 timeout -> UNREADABLE(timeout)");
-    read_case(&ctx, M_EMPTY, NC_EMPTY, NC_WHY_NONE, "F2 empty -> EMPTY");
-    read_case(&ctx, M_BAD_SIG, NC_UNREADABLE, NC_WHY_BAD_SIGNATURE, "F3 bad DHT signature -> UNREADABLE");
-    read_case(&ctx, M_WRONG_OWNER, NC_UNREADABLE, NC_WHY_WRONG_OWNER, "F4 wrong owner -> UNREADABLE");
-    read_case(&ctx, M_UNDECODABLE, NC_UNREADABLE, NC_WHY_UNDECODABLE, "F5 undecodable val -> UNREADABLE (F1)");
-    read_case(&ctx, M_GOOD, NC_FOUND, NC_WHY_NONE, "F6 good own profile -> FOUND");
-
-    write_gate_case(&ctx, M_TIMEOUT, true, "W1a timeout: wait, zero PUTs (even fresh)");
-    write_gate_case(&ctx, M_BAD_SIG, true, "W1b bad signature: wait, zero PUTs");
-    write_gate_case(&ctx, M_WRONG_OWNER, true, "W1c wrong owner: wait, zero PUTs");
-    write_gate_case(&ctx, M_UNDECODABLE, true, "W1d undecodable: wait, zero PUTs");
-    write_gate_case(&ctx, M_EMPTY, false, "W2 EMPTY, restored identity: wait, zero PUTs (Q1)");
-
-    {
-        atomic_store(&g_fake.mode, M_EMPTY);
-        atomic_store(&g_fake.puts, 0);
-        atomic_store(&g_fake.put_reply, 0);
-        ctx.fresh = true;
-        nc_profile_result_t r;
-        int rc = nc_profile_publish(&ctx, "{\"bio\":\"hello\",\"wallets\":{\"eth\":\"0xabc\"}}", &r);
-        CHECK(rc == NC_OK && r.status == NC_PROFILE_PUBLISHED && r.created &&
-              atomic_load(&g_fake.puts) == 1 && put_record_ok("hello", 1),
-              "W3 EMPTY, fresh identity: one EXCLUSIVE PUT, record verifies");
-    }
-    {
-        atomic_store(&g_fake.mode, M_GOOD);
-        atomic_store(&g_fake.puts, 0);
-        ctx.fresh = false;
-        nc_profile_result_t r;
-        int rc = nc_profile_publish(&ctx, "{\"location\":\"Istanbul\"}", &r);
-        CHECK(rc == NC_OK && r.status == NC_PROFILE_PUBLISHED && !r.created &&
-              r.version == 6 && atomic_load(&g_fake.puts) == 1 &&
-              put_record_ok("from-dht", 6),
-              "W4 FOUND: one EXCLUSIVE PUT keeping unedited fields, version + 1");
-    }
-    {
-        atomic_store(&g_fake.mode, M_GOOD);
-        atomic_store(&g_fake.puts, 0);
-        atomic_store(&g_fake.put_reply, NODUS_ERR_KEY_OWNED);
-        nc_profile_result_t r;
-        int rc = nc_profile_publish(&ctx, "{\"bio\":\"x\"}", &r);
-        CHECK(rc == NC_OK && r.status == NC_PROFILE_TAKEN &&
-              r.put_rc == NODUS_ERR_KEY_OWNED && atomic_load(&g_fake.puts) == 1,
-              "W5 KEY_OWNED -> taken (one attempt, no retry)");
-        atomic_store(&g_fake.put_reply, 0);
-    }
-    test_profile_shadow(&ctx);
-    test_profile_cache(&ctx);
-    test_blob_skip(&ctx);
-    test_paging(&ctx);
-    {
-        atomic_store(&g_fake.mode, M_VALS_JUNK);
-        nc_requests_t rq;
-        int rc = nc_requests_fetch(&ctx, &rq);
-        CHECK(rc == NC_OK && rq.read.outcome == NC_UNREADABLE &&
-              rq.read.why == NC_WHY_UNDECODABLE && rq.count == 0,
-              "Q1 request inbox with only an undecodable item -> UNREADABLE");
-        nc_requests_clear(&rq);
-    }
-    test_contactlist_gate(&ctx);
-    test_salt_gate(&ctx);
-    test_name_verify(&ctx);
+    test_reads(&ctx);
+    test_profile_writes(&ctx);
+    test_contact_list(&ctx);
+    test_requests(&ctx);
+    test_salt_outbox(&ctx);
+    test_group_bucket(&ctx);
+    CHECK(atomic_load(&g_fake.encode_failed) == 0,
+          "Z1 every scripted answer encoded (a combination the wire rules forbid would be a defect of this test)");
 
     nodus_client_close(c);
     free(c);
     fake_stop();
     nc_keys_wipe(g_keys);
     nc_keys_wipe(g_peer_keys);
-    free(g_peer_keys);
     nodus_identity_clear(g_stranger);
     free(g_keys);
+    free(g_peer_keys);
     free(g_stranger);
     printf("=== Results: %d passed, %d failed ===\n", passed, failed);
     return failed ? 1 : 0;

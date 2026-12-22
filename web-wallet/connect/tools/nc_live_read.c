@@ -226,10 +226,10 @@ static bool read_profile(const nc_ctx_t *ctx, const char *record,
     printf("  fp: %.16s...\n", fp);
     bool found = raw.outcome == NC_FOUND && id;
     if (found) print_profile_summary(id);
-    /* G9: the registered name is shown only when nc_name_verify proves it */
+    /* The registered name is a claim here: its lookup row has no label in the
+     * new DHT's table K2, so nothing in this tool proves it. */
     if (found && id->has_registered_name)
-        printf("  name check: %s\n",
-               nc_name_verify(ctx, fp, id->registered_name) == 1 ? "VERIFIED" : "not verified");
+        printf("  name claim: %s (not proved by this read)\n", id->registered_name);
     if (id) dna_identity_free(id);
     nc_read_clear(&raw);
     return found;
@@ -380,11 +380,10 @@ int main(int argc, char **argv) {
     } else {
         print_read("contact requests", rq.read.outcome, rq.read.why,
                    rq.read.node_rc);
-        printf("  requests: %zu (bad: %zu, cancel markers: %zu, "
-               "undecodable: %zu, bad_sig: %zu, wrong_key: %zu; "
-               "a get_all answer is never complete)\n",
-               rq.count, rq.bad_request, rq.cancelled, rq.read.undecodable,
-               rq.read.bad_sig, rq.read.wrong_key);
+        printf("  requests: %zu (bad: %zu, withdrawn: %zu, pages: %zu, "
+               "rows: %zu, expired: %zu; read to the end of the key)\n",
+               rq.count, rq.bad_request, rq.cancelled, rq.read.pages,
+               rq.read.rows, rq.read.expired);
         for (size_t i = 0; i < rq.count; i++)
             printf("    from %.16s...%s%s\n", rq.items[i].sender_fp,
                    rq.items[i].is_acceptance ? " acceptance" : "",
@@ -417,9 +416,9 @@ int main(int argc, char **argv) {
                 print_read("salt agreement", sr.read.outcome, sr.read.why,
                            sr.read.node_rc);
                 printf("  salt present: %s (packets authenticated: %zu, "
-                       "values accepted: %zu, wrong_owner: %zu)\n",
+                       "wrong pair: %zu)\n",
                        sr.found ? "yes" : "no", sr.authenticated,
-                       sr.read.count, sr.read.wrong_owner);
+                       sr.wrong_pair);
                 if (sr.found) {
                     memcpy(agreed_salt, sr.salt, NC_SALT_LEN);
                     agreed_found = true;
