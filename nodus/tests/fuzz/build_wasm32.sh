@@ -13,7 +13,7 @@
 # directories and libFuzzer crash files are passed by path.
 #
 # Compile set = the files web-wallet/scripts/build-nodus-send-wasm.sh links
-# for the same decoders (nodus_tier2 / nodus_cbor / nodus_wire / nodus_value
+# for the same decoders (nodus_tier2 / nodus_cbor / nodus_wire
 # / nodus_sign + shared SHA3 + ML-DSA-87), plus fuzz_driver.c,
 # fuzz_wasm_platform.c (randomness / memzero) and fuzz_wasm_log.c (QGP log
 # back end). OpenSSL's libcrypto (SHA3 through EVP) comes from the same
@@ -64,7 +64,7 @@ fi
 
 mkdir -p "$OUT_DIR"
 
-# nodus_tier2.h pulls in nodus_media_storage.h, which includes <sqlite3.h>
+# nodus_tier2.h pulls in channel/nodus_channel_store.h, which includes <sqlite3.h>
 # for declarations only; no sqlite code is compiled or linked. Same trick as
 # web-wallet/scripts/build-nodus-send-wasm.sh (SQLITE3_H).
 inc="$(mktemp -d)"
@@ -78,7 +78,9 @@ common_sources=(
   "$nodus/src/protocol/nodus_tier2.c"
   "$nodus/src/protocol/nodus_cbor.c"
   "$nodus/src/protocol/nodus_wire.c"
-  "$nodus/src/core/nodus_value.c"
+  "$nodus/src/kad/kad_record.c"
+  "$nodus/src/kad/kad_client_wire.c"
+  "$nodus/src/kad/kad_wire.c"
   "$nodus/src/crypto/nodus_sign.c"
   "$root/shared/crypto/hash/qgp_sha3.c"
   "$root/shared/crypto/sign/qgp_dilithium.c"
@@ -107,7 +109,7 @@ ldflags=(
   "$OPENSSL_WASM_PREFIX/lib/libcrypto.a"
 )
 
-for target in fuzz_t2_decode fuzz_cbor fuzz_value; do
+for target in fuzz_t2_decode fuzz_cbor fuzz_kad; do
   echo "== $target (wasm32)"
   "$EMCC_BIN" "${cflags[@]}" "$here/$target.c" "${common_sources[@]}" \
     "${ldflags[@]}" -o "$OUT_DIR/$target.js"

@@ -115,7 +115,7 @@
 #      commands. Ctrl-C, SIGTERM and SIGHUP (an SSH drop) also print them
 #      — run this inside tmux / screen on a remote host.
 #
-# Never wiped, never touched: chain data, nodus.db, every identity file
+# Never wiped, never touched: chain data, dht.db, every identity file
 # other than nodus.addr_seq, an existing /etc/nodus.conf.
 
 set -eu

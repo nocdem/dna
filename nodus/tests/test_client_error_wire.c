@@ -3,9 +3,8 @@
  * out-of-memory pending slot (C-10 b, C-07), over a real client and a fake
  * node on 127.0.0.1.
  *
- * The REAL client runs against a fake node built like test_client_strict_get.c
- * builds its fake (nodus_tcp_t + the 4001 session module of
- * nodus_test_session.h). The fake answers "dnac_utxo" with a reply shape
+ * The REAL client runs against a fake node (nodus_tcp_t + the 4001 session
+ * module of nodus_test_session.h). The fake answers "dnac_utxo" with a reply shape
  * chosen per case and counts the requests it received.
  *
  * What it proves:

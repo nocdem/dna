@@ -13,7 +13,7 @@
  * Case 1 (deterministic, the pass/fail evidence): nodus_client_t, its
  * send_mutex and wbuf_mutex are public, so the test pins the interleaving.
  *   T (main) locks client->send_mutex.
- *   S (sender thread) issues one put. OLD code: S reads client->conn
+ *   S (sender thread) issues one dput. OLD code: S reads client->conn
  *     (non-NULL), then blocks on send_mutex. NEW code: S blocks first and
  *     reads client->conn only once it holds the lock.
  *   T sleeps SETTLE_MS so S reaches the lock.
@@ -39,9 +39,9 @@
  * the test hung on both old and new code.
  *
  * Case 2 (stress, supplementary): a fake node (secret-connection responder,
- * nodus_test_session.h) answers "put" and, on every DROP_EVERY-th put, closes
- * the connection (node-side teardown). SENDERS threads keep issuing puts
- * while the main thread condemns the connection ROUNDS times. Pass: puts
+ * nodus_test_session.h) answers "dput" and, on every DROP_EVERY-th dput, closes
+ * the connection (node-side teardown). SENDERS threads keep issuing dputs
+ * while the main thread condemns the connection ROUNDS times. Pass: dputs
  * return, some succeed, the client is READY after every round. This case did
  * NOT fail on the old code under ASan; it guards against deadlocks and
  * crashes in the teardown path only.
@@ -86,6 +86,10 @@
 #define DWELL_MS       500      /* case 1: time for the read thread to close the conn */
 #define DET_ITERS      3
 #define JOIN_MS        20000    /* longest wait for any thread */
+/* The client's request timeout and the timeout every dput is given: dput
+ * would otherwise wait its own default (NODUS_DPUT_TIMEOUT_MS, 25 s), longer
+ * than JOIN_MS, for an answer a torn-down connection never sends. */
+#define REQUEST_TIMEOUT_MS 2000
 
 static int g_pass, g_fail;
 #define CHECK(cond, name) do { \
@@ -106,20 +110,41 @@ static struct {
 static void on_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
                      size_t len, void *ctx) {
     (void)ctx;
-    nodus_tier2_msg_t msg;
-    memset(&msg, 0, sizeof(msg));
-    if (nodus_t2_decode(payload, len, &msg) != 0) { nodus_t2_msg_free(&msg); return; }
-    size_t out = 0;
-    if (strcmp(msg.method, "put") == 0) {
-        int n = atomic_fetch_add(&g_fake.puts, 1) + 1;
-        if (n % DROP_EVERY == 0) {
-            /* node-side teardown: no answer, the connection closes */
-            nodus_tcp_disconnect(g_fake.tcp, conn);
-        } else if (nodus_t2_put_ok(msg.txn_id, g_fake.buf, FAKE_BUF, &out) == 0) {
-            nodus_tcp_send(conn, g_fake.buf, out);
-        }
+    kad_cw_peek_t pk;
+    if (kad_cw_peek(payload, len, &pk) != KAD_OK || pk.type != 'q' || !pk.is_put)
+        return;
+    int n = atomic_fetch_add(&g_fake.puts, 1) + 1;
+    if (n % DROP_EVERY == 0) {
+        /* node-side teardown: no answer, the connection closes */
+        nodus_tcp_disconnect(g_fake.tcp, conn);
+        return;
     }
-    nodus_t2_msg_free(&msg);
+    kad_cw_put_ans_t ans;
+    memset(&ans, 0, sizeof(ans));
+    ans.txn = pk.txn;
+    ans.code = KAD_PUT_STORED;
+    ans.ack = 1;
+    ans.asked = 1;
+    size_t out = 0;
+    if (kad_cw_put_ans_encode(&ans, g_fake.buf, FAKE_BUF, &out) == 0)
+        nodus_tcp_send(conn, g_fake.buf, out);
+}
+
+/* One signed record of PAYLOAD body bytes for a dput (the staying request:
+ * the old put call this test used is removed with the old DHT). */
+static int make_record(const nodus_identity_t *id, uint64_t seq,
+                       uint8_t body[PAYLOAD], kad_record_t *r) {
+    memset(r, 0, sizeof(*r));
+    r->kind = KAD_KIND_OWNED;
+    snprintf((char *)r->label, sizeof(r->label), "disconnect-%llu",
+             (unsigned long long)seq);
+    r->pk = id->pk;
+    r->seq = seq;
+    r->end = nodus_time_now() + 3600;
+    memset(body, (int)(seq & 0xff), PAYLOAD);
+    r->body = body;
+    r->body_len = PAYLOAD;
+    return kad_record_sign(r, &id->sk);
 }
 
 static void *fake_thread(void *arg) {
@@ -129,26 +154,24 @@ static void *fake_thread(void *arg) {
 }
 
 typedef struct {
-    nodus_client_t *client;
-    atomic_bool    *stop;
-    int             sent;     /* puts that returned */
-    int             ok;       /* of those, rc == 0 */
+    nodus_client_t         *client;
+    const nodus_identity_t *id;
+    atomic_bool            *stop;
+    int                     sent;     /* dputs that returned */
+    int                     ok;       /* of those, rc == 0 */
 } sender_t;
 
 static void *sender_fn(void *arg) {
     sender_t *s = (sender_t *)arg;
     uint8_t data[PAYLOAD];
-    nodus_key_t key;
-    nodus_sig_t sig;
-    memset(&sig, 0, sizeof(sig));
+    kad_record_t rec;
     uint64_t seq = 0;
     while (!atomic_load(s->stop)) {
         seq++;
-        memset(data, (int)(seq & 0xff), sizeof(data));
-        memset(&key, (int)(seq & 0x7f) + 1, sizeof(key));
-        int rc = nodus_client_put_ex(s->client, &key, data, sizeof(data),
-                                     NODUS_VALUE_EPHEMERAL, 60, 1, seq,
-                                     &sig, 0);
+        int rc = -1;
+        nodus_dput_result_t res;
+        if (make_record(s->id, seq, data, &rec) == 0)
+            rc = nodus_client_dput(s->client, &rec, REQUEST_TIMEOUT_MS, &res);
         s->sent++;
         if (rc == 0) s->ok++;
         if (rc != 0) {
@@ -213,29 +236,31 @@ static void condemn_conn_locked(nodus_client_t *client) {
 
 typedef struct {
     nodus_client_t *client;
+    kad_record_t    rec;      /* signed before the thread starts */
     int             rc;
 } one_put_t;
 
 static void *one_put_fn(void *arg) {
     one_put_t *p = (one_put_t *)arg;
-    uint8_t data[PAYLOAD];
-    nodus_key_t key;
-    nodus_sig_t sig;
-    memset(data, 0x5a, sizeof(data));
-    memset(&key, 0x11, sizeof(key));
-    memset(&sig, 0, sizeof(sig));
-    STEP("S: put issued");
-    p->rc = nodus_client_put_ex(p->client, &key, data, sizeof(data),
-                                NODUS_VALUE_EPHEMERAL, 60, 1, 1, &sig, 0);
-    STEP("S: put returned rc=%d", p->rc);
+    nodus_dput_result_t res;
+    STEP("S: dput issued");
+    p->rc = nodus_client_dput(p->client, &p->rec, REQUEST_TIMEOUT_MS, &res);
+    STEP("S: dput returned rc=%d", p->rc);
     return NULL;
 }
 
 /* Case 1: one deterministic interleaving of a send against a teardown. */
-static void deterministic_case(nodus_client_t *client) {
+static void deterministic_case(nodus_client_t *client, const nodus_identity_t *id) {
+    uint8_t body[PAYLOAD];
     for (int it = 0; it < DET_ITERS; it++) {
         pthread_t s;
-        one_put_t put = { client, 0 };
+        one_put_t put;
+        memset(&put, 0, sizeof(put));
+        put.client = client;
+        if (make_record(id, (uint64_t)it + 1, body, &put.rec) != 0) {
+            CHECK(false, "case 1: record signed");
+            return;
+        }
 
         STEP("case 1 iteration %d: T locks send_mutex", it);
         pthread_mutex_lock(&client->send_mutex);
@@ -249,11 +274,15 @@ static void deterministic_case(nodus_client_t *client) {
         bool joined = s_ok && join_bounded(s, JOIN_MS, "S");
         STEP("T: S joined=%d", (int)joined);
         CHECK(joined, "case 1: sender returned");
+        if (!joined) {          /* S still uses put and body of this frame */
+            fflush(stdout);
+            _Exit(1);
+        }
 
         bool ready = wait_ready(client);
         STEP("T: client ready=%d", (int)ready);
         CHECK(ready, "case 1: client READY again (reconnected)");
-        if (!joined || !ready) return;
+        if (!ready) return;
     }
 }
 
@@ -287,7 +316,7 @@ int main(void) {
     cfg.servers[0].port = g_fake.tcp->port;
     cfg.server_count = 1;
     cfg.connect_timeout_ms = 3000;
-    cfg.request_timeout_ms = 2000;
+    cfg.request_timeout_ms = REQUEST_TIMEOUT_MS;
     cfg.auto_reconnect = true;
     cfg.reconnect_min_ms = 10;
     cfg.reconnect_max_ms = 100;
@@ -299,7 +328,7 @@ int main(void) {
         return 1;
     }
 
-    deterministic_case(client);
+    deterministic_case(client, id);
 
     atomic_bool stop;
     atomic_init(&stop, false);
@@ -307,6 +336,7 @@ int main(void) {
     sender_t st[SENDERS];
     for (int i = 0; i < SENDERS; i++) {
         st[i].client = client;
+        st[i].id = id;
         st[i].stop = &stop;
         st[i].sent = 0;
         st[i].ok = 0;
@@ -329,15 +359,18 @@ int main(void) {
     atomic_store(&stop, true);
     int sent = 0, ok = 0;
     for (int i = 0; i < SENDERS; i++) {
-        if (!join_bounded(th[i], JOIN_MS, "stress sender")) return 1;
+        if (!join_bounded(th[i], JOIN_MS, "stress sender")) {
+            fflush(stdout);
+            _Exit(1);           /* the sender still uses st and client */
+        }
         sent += st[i].sent;
         ok += st[i].ok;
     }
 
     CHECK(not_ready == 0, "client returned to READY after every resume");
     CHECK(nodus_client_is_ready(client), "client READY at the end");
-    CHECK(sent > 0 && ok > 0, "puts returned and some succeeded");
-    printf("  [info] puts returned=%d ok=%d fake_puts=%d rounds=%d\n",
+    CHECK(sent > 0 && ok > 0, "dputs returned and some succeeded");
+    printf("  [info] dputs returned=%d ok=%d fake_dputs=%d rounds=%d\n",
            sent, ok, atomic_load(&g_fake.puts), ROUNDS);
 
     nodus_client_close(client);

@@ -2,15 +2,15 @@
  * Nodus — Client SDK
  *
  * Public API for applications connecting to Nodus servers.
- * Supports DHT operations, channel messaging, multi-server failover,
- * and auto-reconnect with exponential backoff.
+ * Supports DHT operations (dput / dget), channel messaging, multi-server
+ * failover, and auto-reconnect with exponential backoff.
  *
  * Usage:
  *   nodus_client_t client;
  *   nodus_client_config_t cfg = { .servers = {{"1.2.3.4", 4001}}, .server_count = 1 };
  *   nodus_client_init(&client, &cfg, &identity);
  *   nodus_client_connect(&client);
- *   nodus_client_put(&client, &key, data, len, type, ttl, vid, seq, &sig);
+ *   nodus_client_dput(&client, &record, timeout_ms, &result);
  *   nodus_client_close(&client);
  *
  * @file nodus.h
@@ -20,8 +20,7 @@
 #define NODUS_H
 
 #include "nodus/nodus_types.h"
-#include "core/nodus_media_storage.h"
-#include "kad/kad_record.h"          /* the new DHT: dput / dget            */
+#include "kad/kad_record.h"         /* the new DHT: dput / dget            */
 #include "kad/kad_client_wire.h"
 #include "channel/nodus_channel_store.h"
 #include "crypto/nodus_channel_crypto.h"
@@ -33,7 +32,6 @@ extern "C" {
 #endif
 
 #define NODUS_CLIENT_MAX_SERVERS   8
-#define NODUS_CLIENT_MAX_LISTENS  128
 #define NODUS_CLIENT_MAX_CH_SUBS   32
 
 /* ── Connection state ───────────────────────────────────────────── */
@@ -55,11 +53,6 @@ typedef struct {
 
 /* ── Callbacks ──────────────────────────────────────────────────── */
 
-/** Called when a LISTEN key's value changes. */
-typedef void (*nodus_on_value_changed_fn)(const nodus_key_t *key,
-                                           const nodus_value_t *val,
-                                           void *user_data);
-
 /** Called when a channel post notification arrives. */
 typedef void (*nodus_on_ch_post_fn)(const uint8_t channel_uuid[NODUS_UUID_BYTES],
                                      const nodus_channel_post_t *post,
@@ -73,10 +66,6 @@ typedef void (*nodus_on_ch_ring_changed_fn)(const uint8_t channel_uuid[NODUS_UUI
 typedef void (*nodus_on_state_change_fn)(nodus_client_state_t old_state,
                                           nodus_client_state_t new_state,
                                           void *user_data);
-
-/** Progress callback for media upload/download operations. */
-typedef void (*nodus_media_progress_cb)(size_t bytes_sent, size_t total_bytes,
-                                         void *user_data);
 
 /* ── Configuration ──────────────────────────────────────────────── */
 
@@ -94,7 +83,6 @@ typedef struct {
     int     reconnect_max_ms;       /* Default: 30000 */
 
     /* Callbacks */
-    nodus_on_value_changed_fn   on_value_changed;
     nodus_on_ch_post_fn         on_ch_post;
     nodus_on_state_change_fn    on_state_change;
     void                       *callback_data;
@@ -178,14 +166,16 @@ typedef void (*nodus_circuit_inbound_cb)(struct nodus_client *client,
 struct nodus_circuit_handle {
     struct nodus_client       *client;
     uint64_t                   cid;             /* Locally-known cid */
-    bool                       in_use;
-    bool                       closed;
+    /* Atomic: the read thread closes a circuit while the application's thread
+     * asks whether it may still send. */
+    _Atomic bool               in_use;
+    _Atomic bool               closed;
     nodus_circuit_data_cb      on_data;
     nodus_circuit_close_cb     on_close;
     void                      *user;
     /* E2E encryption (onion layer — relay-blind) */
     nodus_channel_crypto_t     e2e_crypto;
-    bool                       e2e_active;
+    _Atomic bool               e2e_active;
 };
 
 #define NODUS_CLIENT_MAX_CIRCUITS  16
@@ -221,10 +211,8 @@ typedef struct nodus_client {
     uint32_t               keepalive_txn;  /* txn of the last keepalive ping (sent with no pending slot) */
     bool                   keepalive_open; /* its pong has not arrived yet */
 
-    /* Active subscriptions (for re-subscribe on reconnect) */
-    nodus_key_t            listen_keys[NODUS_CLIENT_MAX_LISTENS];
-    int                    listen_count;
-    uint8_t                ch_subs[NODUS_CLIENT_MAX_CH_SUBS][NODUS_UUID_BYTES];
+    /* Active channel subscriptions (for re-subscribe on reconnect) */
+    uint8_t               ch_subs[NODUS_CLIENT_MAX_CH_SUBS][NODUS_UUID_BYTES];
     int                    ch_sub_count;
 
     /* Concurrent request handling */
@@ -382,314 +370,6 @@ void nodus_client_close(nodus_client_t *client);
  */
 void nodus_client_force_disconnect(nodus_client_t *client);
 
-/* ── DHT Operations ─────────────────────────────────────────────── */
-
-/**
- * Store a signed value on the DHT.
- * The value must already be signed (sig parameter).
- *
- * @return 0 on success, error code on failure
- */
-int nodus_client_put(nodus_client_t *client,
-                      const nodus_key_t *key,
-                      const uint8_t *data, size_t data_len,
-                      nodus_value_type_t type, uint32_t ttl,
-                      uint64_t vid, uint64_t seq,
-                      const nodus_sig_t *sig);
-
-/**
- * Same as nodus_client_put(), but waits up to timeout_ms milliseconds for
- * the server response instead of config.request_timeout_ms. Use for large
- * payloads or mobile links where the default 10s is too tight.
- *
- * Passing timeout_ms <= 0 falls back to config.request_timeout_ms.
- *
- * @return 0 on success, error code on failure
- */
-int nodus_client_put_ex(nodus_client_t *client,
-                         const nodus_key_t *key,
-                         const uint8_t *data, size_t data_len,
-                         nodus_value_type_t type, uint32_t ttl,
-                         uint64_t vid, uint64_t seq,
-                         const nodus_sig_t *sig,
-                         int timeout_ms);
-
-/**
- * Retrieve a single value by key (latest version).
- * Caller must free *val_out with nodus_value_free().
- *
- * @return 0 on success, NODUS_ERR_NOT_FOUND if missing
- */
-int nodus_client_get(nodus_client_t *client,
-                      const nodus_key_t *key,
-                      nodus_value_t **val_out);
-
-/**
- * Retrieve all values for a key (all writers).
- * Caller must free each value with nodus_value_free().
- *
- * @return 0 on success (count may be 0)
- */
-int nodus_client_get_all(nodus_client_t *client,
-                          const nodus_key_t *key,
-                          nodus_value_t ***vals_out,
-                          size_t *count_out);
-
-/* ── Owner-filtered get + paged get_all (DHT Package A) ─────────── */
-
-/**
- * One position in a key's rows: the storage primary key (owner_fp,
- * value_id). Pages run in PK order — owner_fp ascending bytewise, then
- * value_id ascending compared as SIGNED int64.
- */
-typedef struct {
-    nodus_key_t owner_fp;
-    uint64_t    value_id;
-} nodus_dht_page_cursor_t;
-
-/**
- * Retrieve one owner's newest value for a key (request "own").
- * Same request, timeout and ownership rules as nodus_client_get();
- * caller frees *val_out with nodus_value_free(). The value is NOT
- * signature-verified here (as with nodus_client_get).
- *
- * @return 0 on success,
- *         NODUS_ERR_NOT_FOUND     the node has no row of that owner,
- *         NODUS_ERR_UNAVAILABLE   the node could not look (no forward slot /
- *                                 no forward answered), OR it returned a row
- *                                 of another owner (a node that predates the
- *                                 owner filter) — never reported as absent,
- *         NODUS_ERR_PROTOCOL_ERROR the row is of another key, or an error
- *                                 reply without a valid code,
- *         NODUS_ERR_TIMEOUT, another node error code, or -1 (bad args /
- *         not connected / local allocation).
- */
-int nodus_client_get_owner(nodus_client_t *client,
-                            const nodus_key_t *key,
-                            const nodus_key_t *owner_fp,
-                            nodus_value_t **val_out);
-
-/**
- * Retrieve one page of a key's values (request "pg", plus "after" when
- * `after` is given and "own" when `owner_fp` is given).
- *
- * Start with after = NULL; while *more_out is true, call again with
- * after = the returned *cursor_out. Every returned row carries the asked
- * key, is past `after` and (with owner_fp) belongs to that owner; the
- * client drops anything else.
- *
- * A node that predates paging ignores "pg" / "after" / "own" and answers
- * with a plain get_all reply (no "more"). Its completeness is UNKNOWN: the
- * old node may have capped the reply, or answered empty because it could
- * not look. Such a reply sets *legacy_out = true and *more_out = false —
- * it is NOT a statement that no rows remain. A legacy reply with no row
- * left after the filtering above is NODUS_ERR_UNAVAILABLE, never an empty
- * success. The values are NOT signature-verified here.
- * Caller frees each value with nodus_value_free() and the array with free().
- *
- * @param owner_fp    NULL = every owner
- * @param after       NULL = first page
- * @param vals_out    page rows (NULL when the page is empty)
- * @param more_out    true = rows remain after this page
- * @param cursor_out  the next page's `after` (zeroed when !*more_out)
- * @param legacy_out  true = the node predates paging; the rows returned are
- *                    what it sent, completeness unknown (false on error)
- * @return 0 on success (a paging node's page may be empty),
- *         NODUS_ERR_UNAVAILABLE   the node could not look, or a legacy
- *                                 reply had no row of the asked page —
- *                                 not "empty",
- *         NODUS_ERR_PROTOCOL_ERROR more without a cursor, a cursor that
- *                                 does not advance past `after`, a cursor
- *                                 without more = true, or an error reply
- *                                 without a valid code,
- *         NODUS_ERR_TIMEOUT, another node error code, or -1.
- */
-int nodus_client_get_all_page(nodus_client_t *client,
-                               const nodus_key_t *key,
-                               const nodus_key_t *owner_fp,
-                               const nodus_dht_page_cursor_t *after,
-                               nodus_value_t ***vals_out,
-                               size_t *count_out,
-                               bool *more_out,
-                               nodus_dht_page_cursor_t *cursor_out,
-                               bool *legacy_out);
-
-/**
- * nodus_client_get_all_page, STRICT (the strict-read family of
- * src/client/nodus_client_strict.h): the same request ("pg", plus "after" /
- * "own") and the same protocol checks on "more" / "next" / the cursor, but
- * the caller classifies the rows itself:
- *   - rows of another key, and (with owner_fp) of another owner, are
- *     RETURNED, not dropped — a reader that counts them (Nodus Connect,
- *     web-wallet/connect/nc_read.c) needs to see them;
- *   - rows outside the page bounds (at or before `after`, or past "next"
- *     when more = true) are dropped AND counted into *undecodable_out: a
- *     paging node never sends them, so they are a protocol anomaly;
- *   - *undecodable_out also counts the "vals" items that did not decode (a
- *     non-byte-string item, a value nodus_value_deserialize refused, an
- *     item past NODUS_MAX_WIRE_VALUES), read from the raw reply as
- *     nodus_client_get_all_strict does; when the raw reply could not be
- *     kept the call is NODUS_ERR_PROTOCOL_ERROR;
- *   - a legacy reply (no "more") keeps its meaning (*legacy_out = true,
- *     *more_out = false, completeness unknown) but is NOT turned into
- *     NODUS_ERR_UNAVAILABLE when it carries no row: it returns 0 with
- *     count 0 and *legacy_out = true, and the caller decides (Connect reads
- *     it as unreadable, never as empty).
- * Error replies map as in nodus_client_get_all_page. The values are NOT
- * signature-verified here. Caller frees each value with nodus_value_free()
- * and the array with free().
- *
- * @param undecodable_out  required (NULL = -1)
- * @return 0 on success (the page may be empty; see legacy above),
- *         NODUS_ERR_UNAVAILABLE   the node could not look,
- *         NODUS_ERR_PROTOCOL_ERROR more without a cursor, a cursor that does
- *                                 not advance past `after`, a cursor without
- *                                 more = true, an error reply without a
- *                                 valid code, or the raw reply not kept,
- *         NODUS_ERR_TIMEOUT, another node error code, or -1.
- */
-int nodus_client_get_all_page_strict(nodus_client_t *client,
-                                     const nodus_key_t *key,
-                                     const nodus_key_t *owner_fp,
-                                     const nodus_dht_page_cursor_t *after,
-                                     nodus_value_t ***vals_out,
-                                     size_t *count_out,
-                                     bool *more_out,
-                                     nodus_dht_page_cursor_t *cursor_out,
-                                     bool *legacy_out,
-                                     size_t *undecodable_out);
-
-/** Most requests one nodus_client_get_all_page_strict_many call carries. */
-#define NODUS_CLIENT_PAGE_PIPELINE_MAX 8
-
-/** One request of nodus_client_get_all_page_strict_many: the arguments of
- *  nodus_client_get_all_page_strict (in) and its answer (out). The pointers
- *  in the request half must stay valid for the whole call. */
-typedef struct {
-    /* in */
-    const nodus_key_t             *key;          /**< required              */
-    const nodus_key_t             *owner_fp;     /**< NULL = every owner    */
-    const nodus_dht_page_cursor_t *after;        /**< NULL = first page     */
-    /* out — exactly what nodus_client_get_all_page_strict returns */
-    int                            rc;
-    nodus_value_t                **vals;         /**< caller frees          */
-    size_t                         count;
-    bool                           more;
-    nodus_dht_page_cursor_t        cursor;
-    bool                           legacy;
-    size_t                         undecodable;
-} nodus_page_req_t;
-
-/**
- * nodus_client_get_all_page_strict for up to NODUS_CLIENT_PAGE_PIPELINE_MAX
- * keys at once, PIPELINED on the one session: every request is sent before
- * the first reply is awaited. NOT a batch request — each key gets its own
- * strict paged GET_ALL frame (the same frame, the same reply checks, the
- * same undecodable count), so each node-side read keeps its own forwarded
- * lookup (the node's get_batch does not: it forwards only keys with no
- * local row, to one peer).
- *
- * Per item, reqs[i].rc and the answer fields are what
- * nodus_client_get_all_page_strict(key, owner_fp, after, ...) would have
- * returned: 0, NODUS_ERR_UNAVAILABLE, NODUS_ERR_PROTOCOL_ERROR,
- * NODUS_ERR_TIMEOUT (that request's own reply did not come within the
- * client's request timeout, measured from its own send), another node
- * error code, or -1 (not connected / no pending slot / local allocation /
- * send failure). An item's failure does not affect the others. Replies are
- * matched by transaction id, never by position.
- *
- * Caller frees each reqs[i].vals[j] with nodus_value_free() and each
- * reqs[i].vals with free(), on every rc.
- *
- * @return 0 (every reqs[i].rc set, -1 for all when the client is not
- *         ready), or -1 with nothing sent: reqs NULL, n == 0,
- *         n > NODUS_CLIENT_PAGE_PIPELINE_MAX, or a key NULL.
- */
-int nodus_client_get_all_page_strict_many(nodus_client_t *client,
-                                          nodus_page_req_t *reqs, size_t n);
-
-/* ── Batch DHT Operations ───────────────────────────────────────── */
-
-/** Result for one key in a get_batch response */
-typedef struct {
-    nodus_key_t     key;
-    nodus_value_t **vals;
-    size_t          count;
-} nodus_batch_result_t;
-
-/** Result for one key in a count_batch response */
-typedef struct {
-    nodus_key_t     key;
-    size_t          count;
-    bool            has_mine;
-} nodus_count_result_t;
-
-/**
- * Batch get_all: retrieve all values for multiple keys in one request.
- * Caller must free results with nodus_client_free_batch_result().
- *
- * @param keys           Array of keys to query
- * @param key_count      Number of keys (1..32)
- * @param results_out    Output: heap-allocated array of per-key results
- * @param result_count_out  Number of results (== key_count on success)
- * @return 0 on success, error code on failure
- */
-int nodus_client_get_batch(nodus_client_t *client,
-                            const nodus_key_t *keys, int key_count,
-                            nodus_batch_result_t **results_out,
-                            int *result_count_out);
-
-/**
- * nodus_client_get_batch() plus the per-key "could not look" marker
- * (DHT Package A). Same request frame, same results and ownership
- * (free with nodus_client_free_batch_result()).
- *
- * unavail_out[i] is true when the node marked result i ("u": true) as not
- * looked up (no forward slot / no forward answered): an empty result i is
- * then NOT "no values". A node that predates the marker never sets it, so
- * false only means "not marked". All key_count entries are zeroed first.
- * On success *result_count_out == key_count and results[i].key == keys[i]
- * (a node answers every asked key in the asked order).
- *
- * @param unavail_out  caller array of key_count bools (required)
- * @return 0 on success,
- *         NODUS_ERR_PROTOCOL_ERROR the reply does not carry exactly
- *                                 key_count entries, an entry's key is not
- *                                 keys[i] at its position, or an error
- *                                 reply without a valid code,
- *         NODUS_ERR_UNAVAILABLE, NODUS_ERR_TIMEOUT, another node error
- *         code, or -1 (bad args / not connected / local allocation).
- *         On any non-zero return *results_out is NULL.
- */
-int nodus_client_get_batch_ex(nodus_client_t *client,
-                               const nodus_key_t *keys, int key_count,
-                               nodus_batch_result_t **results_out,
-                               int *result_count_out,
-                               bool *unavail_out);
-
-/**
- * Batch count: get value counts + has_mine for multiple keys in one request.
- * Caller must free results with nodus_client_free_count_result().
- *
- * @param keys           Array of keys to query
- * @param key_count      Number of keys (1..32)
- * @param my_fp          Caller fingerprint for has_mine check (NULL to skip)
- * @param results_out    Output: heap-allocated array of per-key results
- * @param result_count_out  Number of results
- * @return 0 on success, error code on failure
- */
-int nodus_client_count_batch(nodus_client_t *client,
-                              const nodus_key_t *keys, int key_count,
-                              const nodus_key_t *my_fp,
-                              nodus_count_result_t **results_out,
-                              int *result_count_out);
-
-/** Free results from nodus_client_get_batch(). */
-void nodus_client_free_batch_result(nodus_batch_result_t *results, int count);
-
-/** Free results from nodus_client_count_batch(). */
-void nodus_client_free_count_result(nodus_count_result_t *results, int count);
-
 /**
  * Address and port of the node this client is connected to. Safe from any
  * thread: the connection cannot be freed meanwhile (reading client->conn and
@@ -702,9 +382,8 @@ int nodus_client_endpoint(nodus_client_t *client, char *ip_out, size_t ip_cap,
  *
  * Governing record: docs/plans/approved/2026-12-22-new-dht-kademlia.md
  * (4.6, 4.7, 4.10, 7.4 L16 L18 L28, 7.5 M5 and M6). The bytes are
- * kad_client_wire's. The calls block like the calls above and take no
- * callback. The old put / get / get_all / batch calls stay until the
- * wallet moves to these (package P6b).
+ * kad_client_wire's. The calls block and take no callback. They replaced
+ * the old put / get / get_all / batch / listen / media calls, which are gone.
  *
  * The results of the plan are kept apart and never merged:
  *   store   STORED, STALE, NOT STORED, REFUSED
@@ -839,21 +518,6 @@ int nodus_client_dget(nodus_client_t *client, const nodus_dget_req_t *reqs,
 
 /** Free what nodus_client_dget filled in: out[0..n). Safe on a zeroed array. */
 void nodus_dget_results_free(nodus_dget_result_t *out, size_t n);
-
-/**
- * Subscribe to changes on a DHT key.
- * Notifications delivered via on_value_changed callback.
- *
- * @return 0 on success
- */
-int nodus_client_listen(nodus_client_t *client,
-                         const nodus_key_t *key);
-
-/**
- * Unsubscribe from a DHT key.
- */
-int nodus_client_unlisten(nodus_client_t *client,
-                           const nodus_key_t *key);
 
 /**
  * Request list of cluster servers from the connected server.
@@ -3133,56 +2797,6 @@ int nodus_client_dnac_delegations(nodus_client_t *client,
  * Free heap allocation inside a delegations result.
  */
 void nodus_client_free_delegations_result(nodus_dnac_delegations_result_t *result);
-
-/* ── Media Operations ──────────────────────────────────────────────── */
-
-/**
- * Upload a media chunk to the DHT.
- * For chunk_index=0, provides metadata (chunk_count, total_size, media_type, ttl, encrypted).
- * Server responds with put_ok; complete_out is set true when all chunks received.
- *
- * @return 0 on success, error code on failure
- */
-int nodus_client_media_put(nodus_client_t *client,
-                           const uint8_t content_hash[64],
-                           uint32_t chunk_index, uint32_t chunk_count,
-                           uint64_t total_size, uint8_t media_type,
-                           bool encrypted, uint32_t ttl,
-                           const uint8_t *data, size_t data_len,
-                           const nodus_sig_t *sig,
-                           bool *complete_out,
-                           nodus_media_progress_cb progress_cb,
-                           void *progress_user_data);
-
-/**
- * Get media metadata (chunk count, size, type, completion status).
- * Caller provides pre-allocated meta_out.
- *
- * @return 0 on success, NODUS_ERR_NOT_FOUND if missing
- */
-int nodus_client_media_get_meta(nodus_client_t *client,
-                                const uint8_t content_hash[64],
-                                nodus_media_meta_t *meta_out);
-
-/**
- * Download a single media chunk by index.
- * Caller must free(*data_out).
- *
- * @return 0 on success, NODUS_ERR_NOT_FOUND if missing
- */
-int nodus_client_media_get_chunk(nodus_client_t *client,
-                                 const uint8_t content_hash[64],
-                                 uint32_t chunk_index,
-                                 uint8_t **data_out, size_t *data_len_out);
-
-/**
- * Check if media exists and is complete on the DHT.
- *
- * @return 0 on success (exists_out set), error code on failure
- */
-int nodus_client_media_exists(nodus_client_t *client,
-                              const uint8_t content_hash[64],
-                              bool *exists_out);
 
 /* ── Utility ────────────────────────────────────────────────────── */
 

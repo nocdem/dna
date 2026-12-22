@@ -1,8 +1,9 @@
 # Nodus fuzz targets
 
 libFuzzer harnesses for the decoders a **client** runs on bytes a node sends:
-the tier-2 reply decode, the CBOR decoder under it, and the signed DHT value
-decode. Added by web Connect package NC-5 (`docs/plans/2026-09-24-web-connect-design.md`
+the tier-2 reply decode, the CBOR decoder under it, and the messages and signed
+records of the DHT (for these also what a node reads from a client and from
+another node). Added by web Connect package NC-5 (`docs/plans/2026-09-24-web-connect-design.md`
 rev 5, §5 A2 / §8) because the browser build of the tier-2 client runs these
 decoders with a 32-bit `size_t`. Layout follows `messenger/tests/fuzz/` and
 `messenger/docs/FUZZING.md`.
@@ -11,14 +12,13 @@ decoders with a 32-bit `size_t`. Layout follows `messenger/tests/fuzz/` and
 
 | Target | Entry points | Covers |
 |---|---|---|
-| `fuzz_t2_decode` | `nodus_frame_decode` + `nodus_frame_validate` (`src/protocol/nodus_wire.c:41`), `nodus_t2_decode` (`src/protocol/nodus_tier2.c:3149`), `nodus_value_verify` on every decoded value, `nodus_t2_msg_free` | A complete TCP frame is unwrapped first; anything else is decoded as a tier-2 payload. After the handshake that payload is the plaintext a node produced, so a malicious or buggy node controls all of it. |
+| `fuzz_t2_decode` | `nodus_frame_decode` + `nodus_frame_validate` (`src/protocol/nodus_wire.c:41`), `nodus_t2_decode` (`src/protocol/nodus_tier2.c`), `nodus_t2_msg_free` | A complete TCP frame is unwrapped first; anything else is decoded as a tier-2 payload. After the handshake that payload is the plaintext a node produced, so a malicious or buggy node controls all of it. |
 | `fuzz_cbor` | `cbor_decode_skip_signed`, `cbor_decode_peek` / `_next` / `_int`, `cbor_map_find` (`src/protocol/nodus_cbor.h`) | Skip-walk, flat walk that reads every byte of every returned bstr/tstr slice (an out-of-range slice fails here, under ASan), and a map key lookup. |
-| `fuzz_value` | `nodus_value_deserialize` (`src/core/nodus_value.c:305`), `nodus_value_verify`, `nodus_value_serialize`, `nodus_value_free` | The signed value the web core's read primitive checks before acting on it (design §1.4 R0, §5 G10); decoded values are re-serialised. |
+| `fuzz_kad` | `kad_cw_*_decode`, `kad_cw_recs_next`, `kad_cw_peek` (`src/kad/kad_client_wire.h`), `kad_wire_classify`, `kad_wire_decode` (`src/kad/kad_wire.h`), `kad_record_authentic` on every decoded record | Every message of the DHT, client to node and node to node; reads every borrowed byte; asserts that an accepted store request encodes again to a request with the same record digest |
 
-`fuzz_seed_gen` writes the seed corpora with the real encoders
-(`nodus_value_create/_sign/_serialize`, `nodus_t2_result` / `_result_multi` /
-`_result_empty` / `_error` / `_pong` / `_put_ok` / `_value_changed` /
-`_challenge` / `_auth_ok`, `nodus_frame_encode`). The signing key is fixed
+`fuzz_seed_gen` writes the seed corpora with the real encoders (`nodus_t2_error`
+/ `_pong` / `_challenge` / `_auth_ok`, `nodus_frame_encode`, `kad_cw_*_encode`,
+`kad_wire_*`). The key that signs the record of `kad/` is fixed
 (`nodus_identity_from_seed`); signatures are randomized
 (`shared/crypto/sign/dsa/config.h:6`), so a re-run writes different — equally
 valid — bytes.
@@ -28,9 +28,9 @@ valid — bytes.
 ```bash
 cd nodus
 mkdir -p build-fuzz && cd build-fuzz
-CC=clang cmake -DNODUS_FUZZ=ON ..
-make -j$(nproc) fuzz_t2_decode fuzz_cbor fuzz_value fuzz_seed_gen
-./fuzz_seed_gen ../tests/fuzz/corpus        # writes value/ t2_decode/ cbor/
+CC=clang CXX=clang++ cmake -DNODUS_FUZZ=ON ..
+make -j$(nproc) fuzz_t2_decode fuzz_cbor fuzz_kad fuzz_seed_gen
+./fuzz_seed_gen ../tests/fuzz/corpus        # writes t2_decode/ cbor/ kad/
 ```
 
 `NODUS_FUZZ` (default OFF, `nodus/CMakeLists.txt`, last block) compiles the
@@ -42,7 +42,7 @@ own build directory. Nothing is registered with ctest.
 ```bash
 ./fuzz_t2_decode ../tests/fuzz/corpus/t2_decode/ -max_total_time=600
 ./fuzz_cbor      ../tests/fuzz/corpus/cbor/      -max_total_time=600
-./fuzz_value     ../tests/fuzz/corpus/value/     -max_total_time=600
+./fuzz_kad       ../tests/fuzz/corpus/kad/       -max_total_time=600
 ./fuzz_t2_decode crash-<hash>                    # reproduce a finding
 ```
 
@@ -84,7 +84,7 @@ development files (`libc6-dev-i386`) or i386 OpenSSL. With them installed,
   session (`nodus_inter_session.c` with `shared/dnac/cmt_p2p_secret.c`), its
   ML-KEM handshake or encrypted records. They also do not drive the separate
   circuit E2E record layer that still uses `nodus_channel_crypto.c`.
-- **Signature forgery.** `nodus_value_verify` runs on every decoded value, but
+- **Signature forgery.** `kad_record_authentic` runs on every decoded record, but
   a random signature does not verify, so code behind a successful verify gets
   coverage only from the seed values.
 - **Uninstrumented code.** `dsa` / `kem` (crypto) and OpenSSL are linked

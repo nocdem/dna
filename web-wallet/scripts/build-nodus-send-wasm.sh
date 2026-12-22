@@ -97,7 +97,7 @@ mode="${1:-release}"
 # nsw_stake_core, which runs only after the last wait. Also expected, not
 # re-measured.
 # The Messages exports of NC-4b (nc_*) have the shape export -> nc_* library
-# -> nodus_client_get_strict / get_all / put_ex -> wait_response ->
+# -> nodus_client_dget / dput -> wait_response ->
 # emscripten_sleep; their records, identities and value lists are on the
 # heap or in static storage. Their frames were NOT measured from a
 # --profiling-funcs disassembly: expected to hold, not measured.
@@ -253,7 +253,6 @@ sources=(
   $root/nodus/src/protocol/nodus_tier2.c
   $root/nodus/src/protocol/nodus_cbor.c
   $root/nodus/src/protocol/nodus_wire.c
-  $root/nodus/src/core/nodus_value.c
   # the new DHT's record (build, sign, check, select) and its client wire
   # (M5 dput, M6 dget): the same files the node and the client library
   # compile (docs/plans/approved/2026-12-22-new-dht-kademlia.md 4.7, 7.1)

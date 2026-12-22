@@ -3,13 +3,17 @@
  *
  * CBOR encode/decode for client↔server messages.
  * Auth: hello, challenge, auth, auth_ok
- * DHT:  put, get, get_all, listen, unlisten, ping/pong
- * Push: result, error, value_changed
+ * Misc: ping/pong, servers, status, presence, circuits, channels
+ * Push: error
+ *
+ * The methods of the old DHT (put, get, get_all, get_batch, cnt_batch, listen,
+ * unlisten, m_put, m_meta, m_chunk) are gone from this file: the DHT's client
+ * messages are kad/kad_client_wire.h's.
  */
 
 #include "protocol/nodus_tier2.h"
 #include "protocol/nodus_cbor.h"
-#include "core/nodus_value.h"
+#include "core/nodus_map_keys.h"
 
 #include <limits.h>
 #include <string.h>
@@ -32,7 +36,7 @@ static char *portable_strndup(const char *s, size_t n) {
 
 /* Circuit / inter-node method-prefix checks (for decoder dispatch on
  * shared keys like "cid", "d", "code" that appear in both circ_* and
- * ri_* methods as well as legacy methods like put). */
+ * ri_* methods as well as the channel post). */
 #define IS_CIRC_METHOD(m) (strncmp((m), "circ_", 5) == 0)
 #define IS_RI_METHOD(m)   (strncmp((m), "ri_", 3) == 0)
 
@@ -77,38 +81,6 @@ static int finish(cbor_encoder_t *enc, size_t *out_len) {
     return 0;
 }
 
-/* DHT Package A (S2/S3): optional read options. Each helper adds nothing
- * for an unset option, so a caller without options encodes the exact
- * pre-Package-A frame. */
-static size_t t2_read_opts_count(const nodus_t2_read_opts_t *opts) {
-    if (!opts) return 0;
-    return (opts->own ? 1u : 0u) + (opts->page ? 1u : 0u) + (opts->after ? 1u : 0u);
-}
-
-static void enc_cursor(cbor_encoder_t *enc, const nodus_t2_cursor_t *c) {
-    cbor_encode_map(enc, 2);
-    cbor_encode_cstr(enc, "o");
-    cbor_encode_bstr(enc, c->owner.bytes, NODUS_KEY_BYTES);
-    cbor_encode_cstr(enc, "v");
-    cbor_encode_uint(enc, c->vid);
-}
-
-static void enc_read_opts(cbor_encoder_t *enc, const nodus_t2_read_opts_t *opts) {
-    if (!opts) return;
-    if (opts->own) {
-        cbor_encode_cstr(enc, "own");
-        cbor_encode_bstr(enc, opts->own->bytes, NODUS_KEY_BYTES);
-    }
-    if (opts->page) {
-        cbor_encode_cstr(enc, "pg");
-        cbor_encode_bool(enc, true);
-    }
-    if (opts->after) {
-        cbor_encode_cstr(enc, "after");
-        enc_cursor(enc, opts->after);
-    }
-}
-
 /* ── Client → Nodus encode ───────────────────────────────────────── */
 
 int nodus_t2_hello(uint32_t txn, const nodus_pubkey_t *pk,
@@ -137,107 +109,6 @@ int nodus_t2_auth(uint32_t txn, const nodus_sig_t *sig,
     cbor_encode_map(&enc, 1);
     cbor_encode_cstr(&enc, "sig");
     cbor_encode_bstr(&enc, sig->bytes, NODUS_SIG_BYTES);
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_put(uint32_t txn, const uint8_t *token,
-                  const nodus_key_t *key, const uint8_t *data, size_t data_len,
-                  nodus_value_type_t type, uint32_t ttl,
-                  uint64_t vid, uint64_t seq,
-                  const nodus_sig_t *sig,
-                  uint8_t *buf, size_t cap, size_t *out_len) {
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_query_header(&enc, 5, txn, "put");
-    enc_token(&enc, token);
-    cbor_encode_cstr(&enc, "a");
-    cbor_encode_map(&enc, 7);
-    cbor_encode_cstr(&enc, "k");
-    cbor_encode_bstr(&enc, key->bytes, NODUS_KEY_BYTES);
-    cbor_encode_cstr(&enc, "d");
-    cbor_encode_bstr(&enc, data, data_len);
-    cbor_encode_cstr(&enc, "type");
-    cbor_encode_uint(&enc, (uint64_t)type);
-    cbor_encode_cstr(&enc, "ttl");
-    cbor_encode_uint(&enc, ttl);
-    cbor_encode_cstr(&enc, "vid");
-    cbor_encode_uint(&enc, vid);
-    cbor_encode_cstr(&enc, "seq");
-    cbor_encode_uint(&enc, seq);
-    cbor_encode_cstr(&enc, "sig");
-    cbor_encode_bstr(&enc, sig->bytes, NODUS_SIG_BYTES);
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_get(uint32_t txn, const uint8_t *token,
-                  const nodus_key_t *key,
-                  uint8_t *buf, size_t cap, size_t *out_len) {
-    return nodus_t2_get_owner(txn, token, key, NULL, buf, cap, out_len);
-}
-
-int nodus_t2_get_owner(uint32_t txn, const uint8_t *token,
-                        const nodus_key_t *key, const nodus_key_t *own,
-                        uint8_t *buf, size_t cap, size_t *out_len) {
-    nodus_t2_read_opts_t opts = { .own = own, .page = false, .after = NULL };
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_query_header(&enc, 5, txn, "get");
-    enc_token(&enc, token);
-    cbor_encode_cstr(&enc, "a");
-    cbor_encode_map(&enc, 1 + t2_read_opts_count(&opts));
-    cbor_encode_cstr(&enc, "k");
-    cbor_encode_bstr(&enc, key->bytes, NODUS_KEY_BYTES);
-    enc_read_opts(&enc, &opts);
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_get_all(uint32_t txn, const uint8_t *token,
-                      const nodus_key_t *key,
-                      uint8_t *buf, size_t cap, size_t *out_len) {
-    return nodus_t2_get_all_ex(txn, token, key, NULL, buf, cap, out_len);
-}
-
-int nodus_t2_get_all_ex(uint32_t txn, const uint8_t *token,
-                         const nodus_key_t *key,
-                         const nodus_t2_read_opts_t *opts,
-                         uint8_t *buf, size_t cap, size_t *out_len) {
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_query_header(&enc, 5, txn, "get_all");
-    enc_token(&enc, token);
-    cbor_encode_cstr(&enc, "a");
-    cbor_encode_map(&enc, 1 + t2_read_opts_count(opts));
-    cbor_encode_cstr(&enc, "k");
-    cbor_encode_bstr(&enc, key->bytes, NODUS_KEY_BYTES);
-    enc_read_opts(&enc, opts);
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_listen(uint32_t txn, const uint8_t *token,
-                     const nodus_key_t *key,
-                     uint8_t *buf, size_t cap, size_t *out_len) {
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_query_header(&enc, 5, txn, "listen");
-    enc_token(&enc, token);
-    cbor_encode_cstr(&enc, "a");
-    cbor_encode_map(&enc, 1);
-    cbor_encode_cstr(&enc, "k");
-    cbor_encode_bstr(&enc, key->bytes, NODUS_KEY_BYTES);
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_unlisten(uint32_t txn, const uint8_t *token,
-                       const nodus_key_t *key,
-                       uint8_t *buf, size_t cap, size_t *out_len) {
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_query_header(&enc, 5, txn, "unlisten");
-    enc_token(&enc, token);
-    cbor_encode_cstr(&enc, "a");
-    cbor_encode_map(&enc, 1);
-    cbor_encode_cstr(&enc, "k");
-    cbor_encode_bstr(&enc, key->bytes, NODUS_KEY_BYTES);
     return finish(&enc, out_len);
 }
 
@@ -466,220 +337,6 @@ int nodus_t2_ri_close(uint32_t txn, uint64_t cid,
     return finish(&enc, out_len);
 }
 
-/* ── Media operations (Client → Nodus) ──────────────────────────── */
-
-int nodus_t2_media_put(uint32_t txn, const uint8_t *token,
-                       const uint8_t content_hash[64],
-                       uint32_t chunk_index, uint32_t chunk_count,
-                       uint64_t total_size, uint8_t media_type,
-                       uint32_t ttl, bool encrypted,
-                       const uint8_t *data, size_t data_len,
-                       const nodus_sig_t *sig,
-                       uint8_t *buf, size_t cap, size_t *out_len) {
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_query_header(&enc, 5, txn, "m_put");
-    enc_token(&enc, token);
-    cbor_encode_cstr(&enc, "a");
-    cbor_encode_map(&enc, 9);
-    cbor_encode_cstr(&enc, "mh");
-    cbor_encode_bstr(&enc, content_hash, 64);
-    cbor_encode_cstr(&enc, "ci");
-    cbor_encode_uint(&enc, chunk_index);
-    cbor_encode_cstr(&enc, "cc");
-    cbor_encode_uint(&enc, chunk_count);
-    cbor_encode_cstr(&enc, "tsz");
-    cbor_encode_uint(&enc, total_size);
-    cbor_encode_cstr(&enc, "mt");
-    cbor_encode_uint(&enc, media_type);
-    cbor_encode_cstr(&enc, "ttl");
-    cbor_encode_uint(&enc, ttl);
-    cbor_encode_cstr(&enc, "menc");
-    cbor_encode_bool(&enc, encrypted);
-    cbor_encode_cstr(&enc, "d");
-    cbor_encode_bstr(&enc, data, data_len);
-    cbor_encode_cstr(&enc, "sig");
-    cbor_encode_bstr(&enc, sig->bytes, NODUS_SIG_BYTES);
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_media_get_meta(uint32_t txn, const uint8_t *token,
-                            const uint8_t content_hash[64],
-                            uint8_t *buf, size_t cap, size_t *out_len) {
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_query_header(&enc, 5, txn, "m_meta");
-    enc_token(&enc, token);
-    cbor_encode_cstr(&enc, "a");
-    cbor_encode_map(&enc, 1);
-    cbor_encode_cstr(&enc, "mh");
-    cbor_encode_bstr(&enc, content_hash, 64);
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_media_get_chunk(uint32_t txn, const uint8_t *token,
-                             const uint8_t content_hash[64],
-                             uint32_t chunk_index,
-                             uint8_t *buf, size_t cap, size_t *out_len) {
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_query_header(&enc, 5, txn, "m_chunk");
-    enc_token(&enc, token);
-    cbor_encode_cstr(&enc, "a");
-    cbor_encode_map(&enc, 2);
-    cbor_encode_cstr(&enc, "mh");
-    cbor_encode_bstr(&enc, content_hash, 64);
-    cbor_encode_cstr(&enc, "ci");
-    cbor_encode_uint(&enc, chunk_index);
-    return finish(&enc, out_len);
-}
-
-/* ── Batch operations (Client → Nodus) ──────────────────────────── */
-
-int nodus_t2_get_batch(uint32_t txn, const uint8_t *token,
-                        const nodus_key_t *keys, int key_count,
-                        uint8_t *buf, size_t cap, size_t *out_len) {
-    return nodus_t2_get_batch_ex(txn, token, keys, key_count, NULL,
-                                  buf, cap, out_len);
-}
-
-int nodus_t2_get_batch_ex(uint32_t txn, const uint8_t *token,
-                           const nodus_key_t *keys, int key_count,
-                           const nodus_t2_read_opts_t *opts,
-                           uint8_t *buf, size_t cap, size_t *out_len) {
-    if (!keys || key_count < 1 || key_count > NODUS_MAX_BATCH_KEYS) return -1;
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_query_header(&enc, 5, txn, "get_batch");
-    enc_token(&enc, token);
-    cbor_encode_cstr(&enc, "a");
-    cbor_encode_map(&enc, 1 + t2_read_opts_count(opts));
-    cbor_encode_cstr(&enc, "ks");
-    cbor_encode_array(&enc, (size_t)key_count);
-    for (int i = 0; i < key_count; i++)
-        cbor_encode_bstr(&enc, keys[i].bytes, NODUS_KEY_BYTES);
-    enc_read_opts(&enc, opts);
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_count_batch(uint32_t txn, const uint8_t *token,
-                          const nodus_key_t *keys, int key_count,
-                          const nodus_key_t *caller_fp,
-                          uint8_t *buf, size_t cap, size_t *out_len) {
-    if (!keys || key_count < 1 || key_count > NODUS_MAX_BATCH_KEYS) return -1;
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_query_header(&enc, 5, txn, "cnt_batch");
-    enc_token(&enc, token);
-    cbor_encode_cstr(&enc, "a");
-    cbor_encode_map(&enc, caller_fp ? 2 : 1);
-    cbor_encode_cstr(&enc, "ks");
-    cbor_encode_array(&enc, (size_t)key_count);
-    for (int i = 0; i < key_count; i++)
-        cbor_encode_bstr(&enc, keys[i].bytes, NODUS_KEY_BYTES);
-    if (caller_fp) {
-        cbor_encode_cstr(&enc, "fp");
-        cbor_encode_bstr(&enc, caller_fp->bytes, NODUS_KEY_BYTES);
-    }
-    return finish(&enc, out_len);
-}
-
-/* ── Batch responses (Nodus → Client) ───────────────────────────── */
-
-int nodus_t2_result_get_batch(uint32_t txn,
-                               const nodus_key_t *keys, int key_count,
-                               nodus_value_t ***vals_per_key,
-                               const size_t *counts_per_key,
-                               uint8_t *buf, size_t cap, size_t *out_len) {
-    return nodus_t2_result_get_batch_ex(txn, keys, key_count, vals_per_key,
-                                         counts_per_key, NULL, NULL,
-                                         buf, cap, out_len);
-}
-
-int nodus_t2_result_get_batch_ex(uint32_t txn,
-                                  const nodus_key_t *keys, int key_count,
-                                  nodus_value_t ***vals_per_key,
-                                  const size_t *counts_per_key,
-                                  const nodus_t2_page_info_t *pages,
-                                  const bool *unavail,
-                                  uint8_t *buf, size_t cap, size_t *out_len) {
-    if (!keys || key_count < 1) return -1;
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_response_header(&enc, 4, txn, "result");
-    cbor_encode_cstr(&enc, "r");
-    cbor_encode_map(&enc, 1);
-    cbor_encode_cstr(&enc, "batch");
-    cbor_encode_array(&enc, (size_t)key_count);
-    for (int i = 0; i < key_count; i++) {
-        size_t vc = counts_per_key ? counts_per_key[i] : 0;
-        bool with_next = pages && pages[i].more && pages[i].has_next;
-        /* Rev 3 R-d: "nx" only beside more = true */
-        bool with_nx = pages && pages[i].more && pages[i].has_nx;
-        bool with_u = unavail && unavail[i];
-        cbor_encode_map(&enc, (size_t)2 + (pages ? (with_next ? 2 : 1) : 0) +
-                              (with_nx ? 1 : 0) + (with_u ? 1 : 0));
-        cbor_encode_cstr(&enc, "k");
-        cbor_encode_bstr(&enc, keys[i].bytes, NODUS_KEY_BYTES);
-        cbor_encode_cstr(&enc, "vs");
-        cbor_encode_array(&enc, vc);
-        for (size_t j = 0; j < vc; j++) {
-            uint8_t *vbuf = NULL;
-            size_t vlen = 0;
-            if (vals_per_key && vals_per_key[i] && vals_per_key[i][j] &&
-                nodus_value_serialize(vals_per_key[i][j], &vbuf, &vlen) == 0) {
-                cbor_encode_bstr(&enc, vbuf, vlen);
-                free(vbuf);
-            } else {
-                cbor_encode_bstr(&enc, (const uint8_t *)"", 0);
-            }
-        }
-        if (pages) {
-            cbor_encode_cstr(&enc, "more");
-            cbor_encode_bool(&enc, pages[i].more);
-            if (with_next) {
-                cbor_encode_cstr(&enc, "next");
-                enc_cursor(&enc, &pages[i].next);
-            }
-            if (with_nx) {
-                cbor_encode_cstr(&enc, "nx");
-                cbor_encode_uint(&enc, pages[i].nx);
-            }
-        }
-        if (with_u) {
-            /* Rev 2 item 15: this key could not be looked up */
-            cbor_encode_cstr(&enc, "u");
-            cbor_encode_bool(&enc, true);
-        }
-    }
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_result_count_batch(uint32_t txn,
-                                 const nodus_key_t *keys, int key_count,
-                                 const size_t *counts,
-                                 const bool *has_mine,
-                                 uint8_t *buf, size_t cap, size_t *out_len) {
-    if (!keys || key_count < 1) return -1;
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_response_header(&enc, 4, txn, "result");
-    cbor_encode_cstr(&enc, "r");
-    cbor_encode_map(&enc, 1);
-    cbor_encode_cstr(&enc, "counts");
-    cbor_encode_array(&enc, (size_t)key_count);
-    for (int i = 0; i < key_count; i++) {
-        cbor_encode_map(&enc, 3);
-        cbor_encode_cstr(&enc, "k");
-        cbor_encode_bstr(&enc, keys[i].bytes, NODUS_KEY_BYTES);
-        cbor_encode_cstr(&enc, "c");
-        cbor_encode_uint(&enc, counts ? counts[i] : 0);
-        cbor_encode_cstr(&enc, "my");
-        cbor_encode_bool(&enc, has_mine ? has_mine[i] : false);
-    }
-    return finish(&enc, out_len);
-}
-
 /* ── Channel operations (Client → Nodus) ─────────────────────────── */
 
 int nodus_t2_ch_create(uint32_t txn, const uint8_t *token,
@@ -790,29 +447,6 @@ int nodus_t2_ch_unsubscribe(uint32_t txn, const uint8_t *token,
     cbor_encode_map(&enc, 1);
     cbor_encode_cstr(&enc, "ch");
     cbor_encode_bstr(&enc, uuid, NODUS_UUID_BYTES);
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_ch_member_update(uint32_t txn, const uint8_t *token,
-                              const uint8_t ch_uuid[NODUS_UUID_BYTES],
-                              uint8_t action,
-                              const nodus_key_t *target_fp,
-                              const nodus_sig_t *sig,
-                              uint8_t *buf, size_t cap, size_t *out_len) {
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_query_header(&enc, 5, txn, "ch_mu");
-    enc_token(&enc, token);
-    cbor_encode_cstr(&enc, "a");
-    cbor_encode_map(&enc, 4);
-    cbor_encode_cstr(&enc, "ch");
-    cbor_encode_bstr(&enc, ch_uuid, NODUS_UUID_BYTES);
-    cbor_encode_cstr(&enc, "act");
-    cbor_encode_uint(&enc, action);
-    cbor_encode_cstr(&enc, "tfp");
-    cbor_encode_bstr(&enc, target_fp->bytes, NODUS_KEY_BYTES);
-    cbor_encode_cstr(&enc, "sig");
-    cbor_encode_bstr(&enc, sig->bytes, NODUS_SIG_BYTES);
     return finish(&enc, out_len);
 }
 
@@ -1009,88 +643,6 @@ int nodus_t2_key_ack(uint32_t txn, const uint8_t *nonce_s,
     return finish(&enc, out_len);
 }
 
-int nodus_t2_result(uint32_t txn, const nodus_value_t *val,
-                     uint8_t *buf, size_t cap, size_t *out_len) {
-    uint8_t *vbuf = NULL;
-    size_t vlen = 0;
-    if (nodus_value_serialize(val, &vbuf, &vlen) != 0)
-        return -1;
-
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_response_header(&enc, 4, txn, "result");
-    cbor_encode_cstr(&enc, "r");
-    cbor_encode_map(&enc, 1);
-    cbor_encode_cstr(&enc, "val");
-    cbor_encode_bstr(&enc, vbuf, vlen);
-
-    free(vbuf);
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_result_multi(uint32_t txn, nodus_value_t **vals, size_t count,
-                           uint8_t *buf, size_t cap, size_t *out_len) {
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_response_header(&enc, 4, txn, "result");
-    cbor_encode_cstr(&enc, "r");
-    cbor_encode_map(&enc, 1);
-    cbor_encode_cstr(&enc, "vals");
-    cbor_encode_array(&enc, count);
-
-    for (size_t i = 0; i < count; i++) {
-        uint8_t *vbuf = NULL;
-        size_t vlen = 0;
-        if (nodus_value_serialize(vals[i], &vbuf, &vlen) != 0) {
-            return -1;
-        }
-        cbor_encode_bstr(&enc, vbuf, vlen);
-        free(vbuf);
-    }
-
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_result_empty(uint32_t txn,
-                           uint8_t *buf, size_t cap, size_t *out_len) {
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_response_header(&enc, 4, txn, "result");
-    cbor_encode_cstr(&enc, "r");
-    cbor_encode_map(&enc, 0);
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_result_page(uint32_t txn, nodus_value_t **vals, size_t count,
-                          const nodus_t2_page_info_t *page,
-                          uint8_t *buf, size_t cap, size_t *out_len) {
-    bool more = page && page->more;
-    bool with_next = more && page->has_next;
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_response_header(&enc, 4, txn, "result");
-    cbor_encode_cstr(&enc, "r");
-    cbor_encode_map(&enc, with_next ? 3 : 2);
-    cbor_encode_cstr(&enc, "vals");
-    cbor_encode_array(&enc, count);
-    for (size_t i = 0; i < count; i++) {
-        uint8_t *vbuf = NULL;
-        size_t vlen = 0;
-        if (!vals || !vals[i] ||
-            nodus_value_serialize(vals[i], &vbuf, &vlen) != 0)
-            return -1;
-        cbor_encode_bstr(&enc, vbuf, vlen);
-        free(vbuf);
-    }
-    cbor_encode_cstr(&enc, "more");
-    cbor_encode_bool(&enc, more);
-    if (with_next) {
-        cbor_encode_cstr(&enc, "next");
-        enc_cursor(&enc, &page->next);
-    }
-    return finish(&enc, out_len);
-}
-
 int nodus_t2_error(uint32_t txn, int code, const char *msg,
                     uint8_t *buf, size_t cap, size_t *out_len) {
     cbor_encoder_t enc;
@@ -1106,98 +658,11 @@ int nodus_t2_error(uint32_t txn, int code, const char *msg,
     return finish(&enc, out_len);
 }
 
-int nodus_t2_value_changed(uint32_t txn, const nodus_key_t *key,
-                            const nodus_value_t *val,
-                            uint8_t *buf, size_t cap, size_t *out_len) {
-    uint8_t *vbuf = NULL;
-    size_t vlen = 0;
-    if (nodus_value_serialize(val, &vbuf, &vlen) != 0)
-        return -1;
-
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_query_header(&enc, 4, txn, "value_changed");
-    cbor_encode_cstr(&enc, "a");
-    cbor_encode_map(&enc, 2);
-    cbor_encode_cstr(&enc, "k");
-    cbor_encode_bstr(&enc, key->bytes, NODUS_KEY_BYTES);
-    cbor_encode_cstr(&enc, "val");
-    cbor_encode_bstr(&enc, vbuf, vlen);
-
-    free(vbuf);
-    return finish(&enc, out_len);
-}
-
 int nodus_t2_pong(uint32_t txn,
                    uint8_t *buf, size_t cap, size_t *out_len) {
     cbor_encoder_t enc;
     cbor_encoder_init(&enc, buf, cap);
     enc_response_header(&enc, 3, txn, "pong");
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_put_ok(uint32_t txn,
-                     uint8_t *buf, size_t cap, size_t *out_len) {
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_response_header(&enc, 4, txn, "put_ok");
-    cbor_encode_cstr(&enc, "r");
-    cbor_encode_map(&enc, 0);
-    return finish(&enc, out_len);
-}
-
-/* ── Media responses (Nodus → Client) ───────────────────────────── */
-
-int nodus_t2_media_put_ok(uint32_t txn, uint32_t chunk_index, bool complete,
-                          uint8_t *buf, size_t cap, size_t *out_len) {
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_response_header(&enc, 4, txn, "m_put_ok");
-    cbor_encode_cstr(&enc, "r");
-    cbor_encode_map(&enc, 2);
-    cbor_encode_cstr(&enc, "ci");
-    cbor_encode_uint(&enc, chunk_index);
-    cbor_encode_cstr(&enc, "cmp");
-    cbor_encode_bool(&enc, complete);
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_media_meta_result(uint32_t txn, const nodus_media_meta_t *meta,
-                               uint8_t *buf, size_t cap, size_t *out_len) {
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_response_header(&enc, 4, txn, "m_meta_r");
-    cbor_encode_cstr(&enc, "r");
-    cbor_encode_map(&enc, 7);
-    cbor_encode_cstr(&enc, "mh");
-    cbor_encode_bstr(&enc, meta->content_hash, 64);
-    cbor_encode_cstr(&enc, "mt");
-    cbor_encode_uint(&enc, meta->media_type);
-    cbor_encode_cstr(&enc, "tsz");
-    cbor_encode_uint(&enc, meta->total_size);
-    cbor_encode_cstr(&enc, "cc");
-    cbor_encode_uint(&enc, meta->chunk_count);
-    cbor_encode_cstr(&enc, "menc");
-    cbor_encode_bool(&enc, meta->encrypted);
-    cbor_encode_cstr(&enc, "ttl");
-    cbor_encode_uint(&enc, meta->ttl);
-    cbor_encode_cstr(&enc, "cmp");
-    cbor_encode_bool(&enc, meta->complete);
-    return finish(&enc, out_len);
-}
-
-int nodus_t2_media_chunk_result(uint32_t txn, uint32_t chunk_index,
-                                const uint8_t *data, size_t data_len,
-                                uint8_t *buf, size_t cap, size_t *out_len) {
-    cbor_encoder_t enc;
-    cbor_encoder_init(&enc, buf, cap);
-    enc_response_header(&enc, 4, txn, "m_chunk_r");
-    cbor_encode_cstr(&enc, "r");
-    cbor_encode_map(&enc, 2);
-    cbor_encode_cstr(&enc, "ci");
-    cbor_encode_uint(&enc, chunk_index);
-    cbor_encode_cstr(&enc, "d");
-    cbor_encode_bstr(&enc, data, data_len);
     return finish(&enc, out_len);
 }
 
@@ -1691,56 +1156,17 @@ int nodus_t2_ch_ring_rejoin(uint32_t txn,
  * Two rules keep every heap field single-owner:
  *   1. Every map — top level, "a", "r" and each array-entry map — refuses
  *      a repeated text key (nodus_map_key_once, nodus_map_keys.h). A repeated
- *      "val"/"d"/"vals"/... used to overwrite and leak the previous
- *      allocation on every repeat; a repeated top-level "a" re-ran the
- *      whole args branch.
+ *      "d"/"fps"/... used to overwrite and leak the previous allocation on
+ *      every repeat; a repeated top-level "a" re-ran the whole args branch.
  *   2. Several heap fields are reachable from different keys in different
- *      maps (batch_keys: "ks" in "a", "batch"/"counts" in "r"; pq_fps:
- *      "fps" / "ps"; data: "d" in "a" and in "r"; value: "val" in both).
- *      A site that allocates such a field refuses the frame when the field
- *      is already owned, so a count (batch_key_count, pq_count, ...) is
- *      only ever written by the site that allocated what it counts.
+ *      maps (pq_fps: "fps" / "ps"). A site that allocates such a field
+ *      refuses the frame when the field is already owned, so a count
+ *      (pq_count, ...) is only ever written by the site that allocated what
+ *      it counts.
  * An allocation failure refuses the frame too: skipping the array's
  * elements would leave the stream mid-array.
  * No encoder in this file writes a key twice into one map, so these rules
  * refuse only malformed input. Every -1 is freed by nodus_t2_decode(). */
-
-/* The batch_* fields are owned by exactly one of "ks", "batch", "counts". */
-static bool t2_batch_owned(const nodus_tier2_msg_t *msg) {
-    return msg->batch_keys || msg->batch_vals || msg->batch_val_counts ||
-           msg->batch_counts || msg->batch_has_mine || msg->batch_page ||
-           msg->batch_unavail;
-}
-
-/* DHT Package A: a cursor map {"o": bstr(64), "v": uint}. Unknown keys
- * inside are skipped; a repeated key, a missing "o"/"v" or a wrong type
- * refuses the frame (-1), see the read-option note in nodus_tier2.h. */
-static int t2_decode_cursor(cbor_decoder_t *dec, nodus_t2_cursor_t *out) {
-    cbor_item_t m = cbor_decode_next(dec);
-    if (m.type != CBOR_ITEM_MAP) return -1;
-    nodus_map_keys_t cks;
-    memset(&cks, 0, sizeof(cks));
-    bool have_o = false, have_v = false;
-    for (size_t i = 0; i < m.count; i++) {
-        cbor_item_t k = cbor_decode_next(dec);
-        if (k.type != CBOR_ITEM_TSTR) return -1;
-        if (nodus_map_key_once(&cks, k.tstr.ptr, k.tstr.len) != 0) return -1;
-        if (k.tstr.len == 1 && k.tstr.ptr[0] == 'o') {
-            cbor_item_t v = cbor_decode_next(dec);
-            if (v.type != CBOR_ITEM_BSTR || v.bstr.len != NODUS_KEY_BYTES) return -1;
-            memcpy(out->owner.bytes, v.bstr.ptr, NODUS_KEY_BYTES);
-            have_o = true;
-        } else if (k.tstr.len == 1 && k.tstr.ptr[0] == 'v') {
-            cbor_item_t v = cbor_decode_next(dec);
-            if (v.type != CBOR_ITEM_UINT) return -1;
-            out->vid = v.uint_val;
-            have_v = true;
-        } else {
-            cbor_decode_skip(dec);
-        }
-    }
-    return (have_o && have_v) ? 0 : -1;
-}
 
 /* The pq_* fields are owned by exactly one of "fps" (a) or "ps" (r). */
 static bool t2_pq_owned(const nodus_tier2_msg_t *msg) {
@@ -1971,13 +1397,7 @@ static int t2_decode_body(const uint8_t *buf, size_t len, nodus_tier2_msg_t *msg
                         msg->has_key_nonce = true;
                     }
                 }
-                /* k (put/get/listen key) */
-                else if (akey.tstr.len == 1 && akey.tstr.ptr[0] == 'k') {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_BSTR && val.bstr.len == NODUS_KEY_BYTES)
-                        memcpy(msg->key.bytes, val.bstr.ptr, NODUS_KEY_BYTES);
-                }
-                /* d (put data / circ_data / ri_data payload) */
+                /* d (ch_post body / circ_data / ri_data payload) */
                 else if (akey.tstr.len == 1 && akey.tstr.ptr[0] == 'd') {
                     cbor_item_t val = cbor_decode_next(&dec);
                     if (val.type == CBOR_ITEM_BSTR && val.bstr.len > 0) {
@@ -1998,7 +1418,7 @@ static int t2_decode_body(const uint8_t *buf, size_t len, nodus_tier2_msg_t *msg
                                 msg->has_ri = true;
                             }
                         } else {
-                            if (msg->data) return -1;   /* "d" in "r" too */
+                            if (msg->data) return -1;   /* a repeated "d" */
                             msg->data = malloc(val.bstr.len);
                             if (msg->data) {
                                 memcpy(msg->data, val.bstr.ptr, val.bstr.len);
@@ -2007,43 +1427,11 @@ static int t2_decode_body(const uint8_t *buf, size_t len, nodus_tier2_msg_t *msg
                         }
                     }
                 }
-                /* type (put) */
-                else if (akey.tstr.len == 4 && memcmp(akey.tstr.ptr, "type", 4) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_UINT)
-                        msg->val_type = (nodus_value_type_t)val.uint_val;
-                }
-                /* ttl (put) */
-                else if (akey.tstr.len == 3 && memcmp(akey.tstr.ptr, "ttl", 3) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_UINT)
-                        msg->ttl = (uint32_t)val.uint_val;
-                }
-                /* vid (put) */
-                else if (akey.tstr.len == 3 && memcmp(akey.tstr.ptr, "vid", 3) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_UINT)
-                        msg->vid = val.uint_val;
-                }
-                /* seq (put) */
-                else if (akey.tstr.len == 3 && memcmp(akey.tstr.ptr, "seq", 3) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_UINT)
-                        msg->seq = val.uint_val;
-                }
                 /* ra (channel received_at — ch_get, ch_ntf, ch_rep) */
                 else if (akey.tstr.len == 2 && memcmp(akey.tstr.ptr, "ra", 2) == 0) {
                     cbor_item_t val = cbor_decode_next(&dec);
                     if (val.type == CBOR_ITEM_UINT)
                         msg->ch_received_at = val.uint_val;
-                }
-                /* val (value_changed, serialized value) */
-                else if (akey.tstr.len == 3 && memcmp(akey.tstr.ptr, "val", 3) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_BSTR) {
-                        if (msg->value) return -1;      /* "val" in "r" too */
-                        nodus_value_deserialize(val.bstr.ptr, val.bstr.len, &msg->value);
-                    }
                 }
                 /* ch (channel UUID) */
                 else if (akey.tstr.len == 2 && memcmp(akey.tstr.ptr, "ch", 2) == 0) {
@@ -2194,97 +1582,6 @@ static int t2_decode_body(const uint8_t *buf, size_t len, nodus_tier2_msg_t *msg
                     if (val.type == CBOR_ITEM_BSTR && val.bstr.len == NODUS_KEY_BYTES)
                         memcpy(msg->ch_mu_target_fp.bytes, val.bstr.ptr, NODUS_KEY_BYTES);
                 }
-                /* mh (media: content hash SHA3-512) */
-                else if (akey.tstr.len == 2 && memcmp(akey.tstr.ptr, "mh", 2) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_BSTR && val.bstr.len == 64) {
-                        memcpy(msg->media_hash, val.bstr.ptr, 64);
-                        msg->has_media = true;
-                    }
-                }
-                /* ci (media: chunk index) */
-                else if (akey.tstr.len == 2 && memcmp(akey.tstr.ptr, "ci", 2) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_UINT) {
-                        msg->media_chunk_idx = (uint32_t)val.uint_val;
-                        msg->has_media = true;
-                    }
-                }
-                /* cc (media: chunk count) */
-                else if (akey.tstr.len == 2 && memcmp(akey.tstr.ptr, "cc", 2) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_UINT) {
-                        msg->media_chunk_count = (uint32_t)val.uint_val;
-                        msg->has_media = true;
-                    }
-                }
-                /* tsz (media: total size) */
-                else if (akey.tstr.len == 3 && memcmp(akey.tstr.ptr, "tsz", 3) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_UINT) {
-                        msg->media_total_size = val.uint_val;
-                        msg->has_media = true;
-                    }
-                }
-                /* mt (media: media type) */
-                else if (akey.tstr.len == 2 && memcmp(akey.tstr.ptr, "mt", 2) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_UINT) {
-                        msg->media_type = (uint8_t)val.uint_val;
-                        msg->has_media = true;
-                    }
-                }
-                /* menc (media: encrypted flag) */
-                else if (akey.tstr.len == 4 && memcmp(akey.tstr.ptr, "menc", 4) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_BOOL) {
-                        msg->media_encrypted = val.bool_val;
-                        msg->has_media = true;
-                    }
-                }
-                /* ks (get_batch / cnt_batch: key array) */
-                else if (akey.tstr.len == 2 && memcmp(akey.tstr.ptr, "ks", 2) == 0) {
-                    cbor_item_t arr = cbor_decode_next(&dec);
-                    if (arr.type == CBOR_ITEM_ARRAY && arr.count > 0) {
-                        /* batch_key_count must describe THIS allocation —
-                         * never a "batch"/"counts" array's in "r". */
-                        if (t2_batch_owned(msg)) return -1;
-                        size_t bk_cap = arr.count > NODUS_MAX_BATCH_KEYS ?
-                                        NODUS_MAX_BATCH_KEYS : arr.count;
-                        msg->batch_keys = calloc(bk_cap, sizeof(nodus_key_t));
-                        if (!msg->batch_keys) return -1;
-                        msg->batch_key_count = 0;
-                        for (size_t k = 0; k < arr.count; k++) {
-                            cbor_item_t vi = cbor_decode_next(&dec);
-                            if (vi.type == CBOR_ITEM_BSTR &&
-                                vi.bstr.len == NODUS_KEY_BYTES &&
-                                (size_t)msg->batch_key_count < bk_cap) {
-                                memcpy(msg->batch_keys[msg->batch_key_count].bytes,
-                                       vi.bstr.ptr, NODUS_KEY_BYTES);
-                                msg->batch_key_count++;
-                            }
-                        }
-                    }
-                }
-                /* own (DHT Package A S2: owner fingerprint filter) */
-                else if (akey.tstr.len == 3 && memcmp(akey.tstr.ptr, "own", 3) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type != CBOR_ITEM_BSTR || val.bstr.len != NODUS_KEY_BYTES)
-                        return -1;
-                    memcpy(msg->own_fp.bytes, val.bstr.ptr, NODUS_KEY_BYTES);
-                    msg->has_own = true;
-                }
-                /* pg (DHT Package A S3: paged read from the first row) */
-                else if (akey.tstr.len == 2 && memcmp(akey.tstr.ptr, "pg", 2) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type != CBOR_ITEM_BOOL) return -1;
-                    msg->page = val.bool_val;
-                }
-                /* after (DHT Package A S3: page cursor {o, v}) */
-                else if (akey.tstr.len == 5 && memcmp(akey.tstr.ptr, "after", 5) == 0) {
-                    if (t2_decode_cursor(&dec, &msg->after) != 0) return -1;
-                    msg->has_after = true;
-                }
                 else {
                     cbor_decode_skip(&dec);
                 }
@@ -2374,207 +1671,6 @@ static int t2_decode_body(const uint8_t *buf, size_t len, nodus_tier2_msg_t *msg
                     if (val.type == CBOR_ITEM_BSTR && val.bstr.len == NODUS_NONCE_LEN) {
                         memcpy(msg->key_nonce, val.bstr.ptr, NODUS_NONCE_LEN);
                         msg->has_key_nonce = true;
-                    }
-                }
-                /* val (result single) */
-                else if (rkey.tstr.len == 3 && memcmp(rkey.tstr.ptr, "val", 3) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_BSTR) {
-                        if (msg->value) return -1;      /* "val" in "a" too */
-                        nodus_value_deserialize(val.bstr.ptr, val.bstr.len, &msg->value);
-                    }
-                }
-                /* vals (result multi) */
-                else if (rkey.tstr.len == 4 && memcmp(rkey.tstr.ptr, "vals", 4) == 0) {
-                    cbor_item_t arr = cbor_decode_next(&dec);
-                    if (arr.type == CBOR_ITEM_ARRAY && arr.count > 0) {
-                        if (msg->values) return -1;
-                        size_t cap = arr.count > NODUS_MAX_WIRE_VALUES ? NODUS_MAX_WIRE_VALUES : arr.count;
-                        msg->values = calloc(cap, sizeof(nodus_value_t *));
-                        if (!msg->values) return -1;
-                        msg->value_count = 0;
-                        for (size_t k = 0; k < arr.count; k++) {
-                            cbor_item_t vi = cbor_decode_next(&dec);
-                            if (vi.type == CBOR_ITEM_BSTR && msg->value_count < cap) {
-                                nodus_value_t *v = NULL;
-                                if (nodus_value_deserialize(vi.bstr.ptr, vi.bstr.len, &v) == 0)
-                                    msg->values[msg->value_count++] = v;
-                            }
-                        }
-                    }
-                }
-                /* more (DHT Package A S3: paged get_all reply) */
-                else if (rkey.tstr.len == 4 && memcmp(rkey.tstr.ptr, "more", 4) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type != CBOR_ITEM_BOOL) return -1;
-                    msg->more = val.bool_val;
-                    msg->has_more = true;
-                }
-                /* next (DHT Package A S3: paged get_all reply cursor) */
-                else if (rkey.tstr.len == 4 && memcmp(rkey.tstr.ptr, "next", 4) == 0) {
-                    if (t2_decode_cursor(&dec, &msg->next) != 0) return -1;
-                    msg->has_next = true;
-                }
-                /* batch (get_batch result: array of {k, vs}) */
-                else if (rkey.tstr.len == 5 && memcmp(rkey.tstr.ptr, "batch", 5) == 0) {
-                    cbor_item_t arr = cbor_decode_next(&dec);
-                    if (arr.type == CBOR_ITEM_ARRAY && arr.count > 0) {
-                        if (t2_batch_owned(msg)) return -1;
-                        size_t bk_cap = arr.count > NODUS_MAX_BATCH_KEYS ?
-                                        NODUS_MAX_BATCH_KEYS : arr.count;
-                        msg->batch_keys = calloc(bk_cap, sizeof(nodus_key_t));
-                        msg->batch_vals = calloc(bk_cap, sizeof(nodus_value_t **));
-                        msg->batch_val_counts = calloc(bk_cap, sizeof(size_t));
-                        msg->batch_page = calloc(bk_cap, sizeof(nodus_t2_page_info_t));
-                        msg->batch_unavail = calloc(bk_cap, sizeof(bool));
-                        if (!msg->batch_keys || !msg->batch_vals ||
-                            !msg->batch_val_counts || !msg->batch_page ||
-                            !msg->batch_unavail)
-                            return -1;
-                        msg->batch_key_count = 0;
-                        for (size_t ki = 0; ki < arr.count; ki++) {
-                            cbor_item_t emap = cbor_decode_next(&dec);
-                            if (emap.type != CBOR_ITEM_MAP) continue;
-                            if ((size_t)msg->batch_key_count >= bk_cap) {
-                                for (size_t m = 0; m < emap.count; m++) {
-                                    cbor_decode_skip(&dec);
-                                    cbor_decode_skip(&dec);
-                                }
-                                continue;
-                            }
-                            int bi = msg->batch_key_count;
-                            /* Commit the slot BEFORE parsing it: a refusal
-                             * inside this entry then leaves batch_vals[bi]
-                             * inside the range nodus_t2_msg_free() walks.
-                             * The slot is calloc-zeroed (NULL / 0). */
-                            msg->batch_key_count++;
-                            nodus_map_keys_t eks;
-                            memset(&eks, 0, sizeof(eks));
-                            for (size_t m = 0; m < emap.count; m++) {
-                                cbor_item_t ek = cbor_decode_next(&dec);
-                                if (ek.type != CBOR_ITEM_TSTR) {
-                                    cbor_decode_skip(&dec); continue;
-                                }
-                                T2_KEY_ONCE(eks, ek);
-                                if (ek.tstr.len == 1 && ek.tstr.ptr[0] == 'k') {
-                                    cbor_item_t ev = cbor_decode_next(&dec);
-                                    if (ev.type == CBOR_ITEM_BSTR &&
-                                        ev.bstr.len == NODUS_KEY_BYTES)
-                                        memcpy(msg->batch_keys[bi].bytes,
-                                               ev.bstr.ptr, NODUS_KEY_BYTES);
-                                } else if (ek.tstr.len == 2 &&
-                                           memcmp(ek.tstr.ptr, "vs", 2) == 0) {
-                                    cbor_item_t varr = cbor_decode_next(&dec);
-                                    if (varr.type == CBOR_ITEM_ARRAY) {
-                                        /* batch_val_counts[bi] counts only
-                                         * THIS allocation of vc slots. */
-                                        if (msg->batch_vals[bi]) return -1;
-                                        size_t vc = varr.count > NODUS_MAX_WIRE_VALUES ?
-                                                    NODUS_MAX_WIRE_VALUES : varr.count;
-                                        if (vc > 0) {
-                                            msg->batch_vals[bi] = calloc(vc,
-                                                sizeof(nodus_value_t *));
-                                            if (!msg->batch_vals[bi]) return -1;
-                                        }
-                                        for (size_t vi2 = 0; vi2 < varr.count; vi2++) {
-                                            cbor_item_t vitem = cbor_decode_next(&dec);
-                                            if (vitem.type == CBOR_ITEM_BSTR &&
-                                                msg->batch_val_counts[bi] < vc) {
-                                                nodus_value_t *v = NULL;
-                                                if (nodus_value_deserialize(
-                                                        vitem.bstr.ptr, vitem.bstr.len,
-                                                        &v) == 0)
-                                                    msg->batch_vals[bi][
-                                                        msg->batch_val_counts[bi]++] = v;
-                                            }
-                                        }
-                                    }
-                                } else if (ek.tstr.len == 4 &&
-                                           memcmp(ek.tstr.ptr, "more", 4) == 0) {
-                                    /* DHT Package A S3: per-key page flag */
-                                    cbor_item_t ev = cbor_decode_next(&dec);
-                                    if (ev.type != CBOR_ITEM_BOOL) return -1;
-                                    msg->batch_page[bi].more = ev.bool_val;
-                                } else if (ek.tstr.len == 4 &&
-                                           memcmp(ek.tstr.ptr, "next", 4) == 0) {
-                                    /* DHT Package A S3: per-key next cursor */
-                                    if (t2_decode_cursor(&dec,
-                                            &msg->batch_page[bi].next) != 0)
-                                        return -1;
-                                    msg->batch_page[bi].has_next = true;
-                                } else if (ek.tstr.len == 2 &&
-                                           memcmp(ek.tstr.ptr, "nx", 2) == 0) {
-                                    /* Rev 3 R-d: est of the row the
-                                     * responder stopped on */
-                                    cbor_item_t ev = cbor_decode_next(&dec);
-                                    if (ev.type != CBOR_ITEM_UINT) return -1;
-                                    msg->batch_page[bi].nx = ev.uint_val;
-                                    msg->batch_page[bi].has_nx = true;
-                                } else if (ek.tstr.len == 1 && ek.tstr.ptr[0] == 'u') {
-                                    /* Rev 2 item 15: per-key could-not-look */
-                                    cbor_item_t ev = cbor_decode_next(&dec);
-                                    if (ev.type != CBOR_ITEM_BOOL) return -1;
-                                    msg->batch_unavail[bi] = ev.bool_val;
-                                } else {
-                                    cbor_decode_skip(&dec);
-                                }
-                            }
-                        }
-                    }
-                }
-                /* counts (count_batch result: array of {k, c, my}) */
-                else if (rkey.tstr.len == 6 && memcmp(rkey.tstr.ptr, "counts", 6) == 0) {
-                    cbor_item_t arr = cbor_decode_next(&dec);
-                    if (arr.type == CBOR_ITEM_ARRAY && arr.count > 0) {
-                        if (t2_batch_owned(msg)) return -1;
-                        size_t bk_cap = arr.count > NODUS_MAX_BATCH_KEYS ?
-                                        NODUS_MAX_BATCH_KEYS : arr.count;
-                        msg->batch_keys = calloc(bk_cap, sizeof(nodus_key_t));
-                        msg->batch_counts = calloc(bk_cap, sizeof(size_t));
-                        msg->batch_has_mine = calloc(bk_cap, sizeof(bool));
-                        if (!msg->batch_keys || !msg->batch_counts || !msg->batch_has_mine)
-                            return -1;
-                        msg->batch_key_count = 0;
-                        for (size_t ki = 0; ki < arr.count; ki++) {
-                            cbor_item_t emap = cbor_decode_next(&dec);
-                            if (emap.type != CBOR_ITEM_MAP) continue;
-                            if ((size_t)msg->batch_key_count >= bk_cap) {
-                                for (size_t m = 0; m < emap.count; m++) {
-                                    cbor_decode_skip(&dec);
-                                    cbor_decode_skip(&dec);
-                                }
-                                continue;
-                            }
-                            int ci = msg->batch_key_count;
-                            nodus_map_keys_t eks;
-                            memset(&eks, 0, sizeof(eks));
-                            for (size_t m = 0; m < emap.count; m++) {
-                                cbor_item_t ek = cbor_decode_next(&dec);
-                                if (ek.type != CBOR_ITEM_TSTR) {
-                                    cbor_decode_skip(&dec); continue;
-                                }
-                                T2_KEY_ONCE(eks, ek);
-                                if (ek.tstr.len == 1 && ek.tstr.ptr[0] == 'k') {
-                                    cbor_item_t ev = cbor_decode_next(&dec);
-                                    if (ev.type == CBOR_ITEM_BSTR &&
-                                        ev.bstr.len == NODUS_KEY_BYTES)
-                                        memcpy(msg->batch_keys[ci].bytes,
-                                               ev.bstr.ptr, NODUS_KEY_BYTES);
-                                } else if (ek.tstr.len == 1 && ek.tstr.ptr[0] == 'c') {
-                                    cbor_item_t ev = cbor_decode_next(&dec);
-                                    if (ev.type == CBOR_ITEM_UINT)
-                                        msg->batch_counts[ci] = (size_t)ev.uint_val;
-                                } else if (ek.tstr.len == 2 &&
-                                           memcmp(ek.tstr.ptr, "my", 2) == 0) {
-                                    cbor_item_t ev = cbor_decode_next(&dec);
-                                    if (ev.type == CBOR_ITEM_BOOL)
-                                        msg->batch_has_mine[ci] = ev.bool_val;
-                                } else {
-                                    cbor_decode_skip(&dec);
-                                }
-                            }
-                            msg->batch_key_count++;
-                        }
                     }
                 }
                 /* ra (ch_post_ok: assigned received_at) */
@@ -2988,82 +2084,6 @@ static int t2_decode_body(const uint8_t *buf, size_t len, nodus_tier2_msg_t *msg
                     if (val.type == CBOR_ITEM_BOOL)
                         msg->ring_agree = val.bool_val;
                 }
-                /* mh (media response: content hash) */
-                else if (rkey.tstr.len == 2 && memcmp(rkey.tstr.ptr, "mh", 2) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_BSTR && val.bstr.len == 64) {
-                        memcpy(msg->media_hash, val.bstr.ptr, 64);
-                        msg->has_media = true;
-                    }
-                }
-                /* ci (media response: chunk index) */
-                else if (rkey.tstr.len == 2 && memcmp(rkey.tstr.ptr, "ci", 2) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_UINT) {
-                        msg->media_chunk_idx = (uint32_t)val.uint_val;
-                        msg->has_media = true;
-                    }
-                }
-                /* cc (media response: chunk count) */
-                else if (rkey.tstr.len == 2 && memcmp(rkey.tstr.ptr, "cc", 2) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_UINT) {
-                        msg->media_chunk_count = (uint32_t)val.uint_val;
-                        msg->has_media = true;
-                    }
-                }
-                /* tsz (media response: total size) */
-                else if (rkey.tstr.len == 3 && memcmp(rkey.tstr.ptr, "tsz", 3) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_UINT) {
-                        msg->media_total_size = val.uint_val;
-                        msg->has_media = true;
-                    }
-                }
-                /* mt (media response: media type) */
-                else if (rkey.tstr.len == 2 && memcmp(rkey.tstr.ptr, "mt", 2) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_UINT) {
-                        msg->media_type = (uint8_t)val.uint_val;
-                        msg->has_media = true;
-                    }
-                }
-                /* menc (media response: encrypted flag) */
-                else if (rkey.tstr.len == 4 && memcmp(rkey.tstr.ptr, "menc", 4) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_BOOL) {
-                        msg->media_encrypted = val.bool_val;
-                        msg->has_media = true;
-                    }
-                }
-                /* cmp (media response: complete flag) */
-                else if (rkey.tstr.len == 3 && memcmp(rkey.tstr.ptr, "cmp", 3) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_BOOL) {
-                        msg->media_complete = val.bool_val;
-                        msg->has_media = true;
-                    }
-                }
-                /* d (media response: chunk data) */
-                else if (rkey.tstr.len == 1 && rkey.tstr.ptr[0] == 'd') {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_BSTR && val.bstr.len > 0) {
-                        if (msg->data) return -1;       /* "d" in "a" too */
-                        msg->data = malloc(val.bstr.len);
-                        if (msg->data) {
-                            memcpy(msg->data, val.bstr.ptr, val.bstr.len);
-                            msg->data_len = val.bstr.len;
-                        }
-                    }
-                }
-                /* ttl (media response: TTL) */
-                else if (rkey.tstr.len == 3 && memcmp(rkey.tstr.ptr, "ttl", 3) == 0) {
-                    cbor_item_t val = cbor_decode_next(&dec);
-                    if (val.type == CBOR_ITEM_UINT) {
-                        msg->ttl = (uint32_t)val.uint_val;
-                        msg->has_media = true;
-                    }
-                }
                 /* code (error) */
                 else if (rkey.tstr.len == 4 && memcmp(rkey.tstr.ptr, "code", 4) == 0) {
                     cbor_item_t val = cbor_decode_next(&dec);
@@ -3124,16 +2144,6 @@ void nodus_t2_msg_free(nodus_tier2_msg_t *msg) {
     msg->data = NULL;
     if (msg->circ_data) { free(msg->circ_data); msg->circ_data = NULL; msg->circ_data_len = 0; }
     if (msg->ri_data) { free(msg->ri_data); msg->ri_data = NULL; msg->ri_data_len = 0; }
-    if (msg->value) {
-        nodus_value_free(msg->value);
-        msg->value = NULL;
-    }
-    if (msg->values) {
-        for (size_t i = 0; i < msg->value_count; i++)
-            nodus_value_free(msg->values[i]);
-        free(msg->values);
-        msg->values = NULL;
-    }
     if (msg->ch_posts) {
         for (size_t i = 0; i < msg->ch_post_count; i++)
             free(msg->ch_posts[i].body);
@@ -3160,30 +2170,4 @@ void nodus_t2_msg_free(nodus_tier2_msg_t *msg) {
     msg->os_fps = NULL;
     free(msg->os_last_seen);
     msg->os_last_seen = NULL;
-
-    /* Batch fields */
-    if (msg->batch_vals) {
-        for (int i = 0; i < msg->batch_key_count; i++) {
-            if (msg->batch_vals[i]) {
-                for (size_t j = 0; j < (msg->batch_val_counts ?
-                     msg->batch_val_counts[i] : 0); j++)
-                    nodus_value_free(msg->batch_vals[i][j]);
-                free(msg->batch_vals[i]);
-            }
-        }
-        free(msg->batch_vals);
-        msg->batch_vals = NULL;
-    }
-    free(msg->batch_val_counts);
-    msg->batch_val_counts = NULL;
-    free(msg->batch_keys);
-    msg->batch_keys = NULL;
-    free(msg->batch_counts);
-    msg->batch_counts = NULL;
-    free(msg->batch_has_mine);
-    msg->batch_has_mine = NULL;
-    free(msg->batch_page);
-    msg->batch_page = NULL;
-    free(msg->batch_unavail);
-    msg->batch_unavail = NULL;
 }

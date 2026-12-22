@@ -3,14 +3,13 @@
  *
  * Encode/decode client↔server messages:
  *   Auth: hello, challenge, auth, auth_ok
- *   DHT:  put, get, get_all, listen, unlisten, ping/pong
- *   Push: result, error, value_changed
+ *   Misc: ping/pong, servers, status, presence, circuits, channels
+ *   Push: error
  *
- * The methods of the OLD DHT (put, get, get_all, get_batch, cnt_batch, listen,
- * unlisten, m_put, m_meta, m_chunk) are served by no node any more: a node
- * answers them "unknown method". Both directions stay here for the client
- * library, which keeps its side of them until Connect has moved to dput and
- * dget (kad/kad_client_wire.h), and for the tests that play its node.
+ * The methods of the old DHT (put, get, get_all, get_batch, cnt_batch, listen,
+ * unlisten, m_put, m_meta, m_chunk) are not here any more: no node serves
+ * them and the client library does not send them. The DHT's client messages
+ * (dput, dget) are kad/kad_client_wire.h's.
  *
  * @file nodus_tier2.h
  */
@@ -19,80 +18,12 @@
 #define NODUS_TIER2_H
 
 #include "nodus/nodus_types.h"
-#include "core/nodus_value.h"
-#include "core/nodus_media_storage.h"
 #include "channel/nodus_hashring.h"
 #include "channel/nodus_channel_store.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* ── DHT Package A: owner filter + opt-in paging (S2/S3) ────────────
- *
- * Every key below is OPTIONAL; a peer that predates it skips the unknown
- * key (decoder: unknown keys are skipped) and answers as before.
- *
- *   request "a" (get, get_all, get_batch):
- *     "own"   bstr(64)                      owner fingerprint filter
- *   request "a" (get_all, get_batch):
- *     "pg"    bool (true)                   page from the first row
- *     "after" map {"o": bstr(64), "v": uint} page strictly after this PK
- *   reply "r" (paged get_all):
- *     "vals"  array of serialized values    (always present, may be empty)
- *     "more"  bool                          rows remain after this page
- *     "next"  map {"o": bstr(64), "v": uint} cursor for the next page
- *                                           (present only when more)
- *   reply "r" "batch" entry (paged get_batch): {"k","vs"} + "more" (+"next")
- *     "nx"    uint                          (rev 3 R-d; only with more = true,
- *                                           node-to-node 4002 replies only)
- *                                           NODUS_VALUE_SERIALIZED_EST of the
- *                                           row the responder stopped on — the
- *                                           row that did not fit its budget
- *   reply "r" "batch" entry (any get_batch, rev 2 item 15):
- *     "u"     bool (true)                   this key could NOT be looked up
- *                                           (storage fault / no forward
- *                                           answered); "vs" is then empty
- *                                           and means "unknown", not "none".
- *                                           Sent only as true; absent = looked.
- *
- * An old decoder skips "u" and reads the entry as empty — the reply it saw
- * before this key existed.
- *
- * Page order is the storage PRIMARY KEY order: owner_fp ASC (bytewise),
- * then value_id ASC compared as SIGNED int64 (nodus_storage_get_all_page).
- * "v" carries the raw uint64 value_id bits.
- *
- * A malformed new key (wrong CBOR type — "nx" not a uint included —, "own"/"o"
- * not 64 bytes, a cursor map without both "o" and "v") refuses the whole frame
- * (decode -1): a
- * silently ignored cursor would restart a paged read at page 1 forever. */
-
-/** One primary-key position: (owner_fp, value_id). */
-typedef struct {
-    nodus_key_t owner;
-    uint64_t    vid;
-} nodus_t2_cursor_t;
-
-/** Read options for get / get_all / get_batch. NULL or all-unset = legacy
- *  frame, byte-identical to the encoder without options. */
-typedef struct {
-    const nodus_key_t       *own;    /**< owner filter, NULL = every owner */
-    bool                     page;   /**< "pg": paged read from the start */
-    const nodus_t2_cursor_t *after;  /**< "after": continue after this PK */
-} nodus_t2_read_opts_t;
-
-/** Page outcome of one paged key. */
-typedef struct {
-    bool              more;      /**< rows remain after this page */
-    bool              has_next;  /**< next is set (only when more) */
-    nodus_t2_cursor_t next;      /**< last PK included in this page */
-    /* Rev 3 R-d — 4002 get_batch entries only (nodus_t2_result_get_batch_ex);
-     * nodus_t2_result_page never sends it. */
-    bool              has_nx;    /**< nx is set (sent only when more) */
-    uint64_t          nx;        /**< NODUS_VALUE_SERIALIZED_EST of the row
-                                  *   the responder stopped on */
-} nodus_t2_page_info_t;
 
 /* ── Client → Nodus encode ───────────────────────────────────────── */
 
@@ -102,42 +33,6 @@ int nodus_t2_hello(uint32_t txn, const nodus_pubkey_t *pk,
 
 int nodus_t2_auth(uint32_t txn, const nodus_sig_t *sig,
                    uint8_t *buf, size_t cap, size_t *out_len);
-
-int nodus_t2_put(uint32_t txn, const uint8_t *token,
-                  const nodus_key_t *key, const uint8_t *data, size_t data_len,
-                  nodus_value_type_t type, uint32_t ttl,
-                  uint64_t vid, uint64_t seq,
-                  const nodus_sig_t *sig,
-                  uint8_t *buf, size_t cap, size_t *out_len);
-
-int nodus_t2_get(uint32_t txn, const uint8_t *token,
-                  const nodus_key_t *key,
-                  uint8_t *buf, size_t cap, size_t *out_len);
-
-int nodus_t2_get_all(uint32_t txn, const uint8_t *token,
-                      const nodus_key_t *key,
-                      uint8_t *buf, size_t cap, size_t *out_len);
-
-/** "get" with an optional owner filter ("own"). own == NULL produces the
- *  frame nodus_t2_get() produces, byte for byte. */
-int nodus_t2_get_owner(uint32_t txn, const uint8_t *token,
-                        const nodus_key_t *key, const nodus_key_t *own,
-                        uint8_t *buf, size_t cap, size_t *out_len);
-
-/** "get_all" with optional "own" / "pg" / "after". opts == NULL (or every
- *  option unset) produces the frame nodus_t2_get_all() produces. */
-int nodus_t2_get_all_ex(uint32_t txn, const uint8_t *token,
-                         const nodus_key_t *key,
-                         const nodus_t2_read_opts_t *opts,
-                         uint8_t *buf, size_t cap, size_t *out_len);
-
-int nodus_t2_listen(uint32_t txn, const uint8_t *token,
-                     const nodus_key_t *key,
-                     uint8_t *buf, size_t cap, size_t *out_len);
-
-int nodus_t2_unlisten(uint32_t txn, const uint8_t *token,
-                       const nodus_key_t *key,
-                       uint8_t *buf, size_t cap, size_t *out_len);
 
 int nodus_t2_ping(uint32_t txn, const uint8_t *token,
                    uint8_t *buf, size_t cap, size_t *out_len);
@@ -288,13 +183,6 @@ int nodus_t2_ch_unsubscribe(uint32_t txn, const uint8_t *token,
                               const uint8_t uuid[NODUS_UUID_BYTES],
                               uint8_t *buf, size_t cap, size_t *out_len);
 
-int nodus_t2_ch_member_update(uint32_t txn, const uint8_t *token,
-                              const uint8_t ch_uuid[NODUS_UUID_BYTES],
-                              uint8_t action,
-                              const nodus_key_t *target_fp,
-                              const nodus_sig_t *sig,
-                              uint8_t *buf, size_t cap, size_t *out_len);
-
 int nodus_t2_ch_member_update_ok(uint32_t txn,
                                   uint8_t *buf, size_t cap, size_t *out_len);
 
@@ -315,87 +203,6 @@ int nodus_t2_ch_get(uint32_t txn, const uint8_t *token,
 int nodus_t2_ch_list_ok(uint32_t txn,
                          const nodus_channel_meta_t *metas, size_t count,
                          uint8_t *buf, size_t cap, size_t *out_len);
-
-/* ── Media operations (Client → Nodus) ──────────────────────────── */
-
-int nodus_t2_media_put(uint32_t txn, const uint8_t *token,
-                       const uint8_t content_hash[64],
-                       uint32_t chunk_index, uint32_t chunk_count,
-                       uint64_t total_size, uint8_t media_type,
-                       uint32_t ttl, bool encrypted,
-                       const uint8_t *data, size_t data_len,
-                       const nodus_sig_t *sig,
-                       uint8_t *buf, size_t cap, size_t *out_len);
-
-int nodus_t2_media_get_meta(uint32_t txn, const uint8_t *token,
-                            const uint8_t content_hash[64],
-                            uint8_t *buf, size_t cap, size_t *out_len);
-
-int nodus_t2_media_get_chunk(uint32_t txn, const uint8_t *token,
-                             const uint8_t content_hash[64],
-                             uint32_t chunk_index,
-                             uint8_t *buf, size_t cap, size_t *out_len);
-
-/* ── Media responses (Nodus → Client) ───────────────────────────── */
-
-int nodus_t2_media_put_ok(uint32_t txn, uint32_t chunk_index, bool complete,
-                          uint8_t *buf, size_t cap, size_t *out_len);
-
-int nodus_t2_media_meta_result(uint32_t txn, const nodus_media_meta_t *meta,
-                               uint8_t *buf, size_t cap, size_t *out_len);
-
-int nodus_t2_media_chunk_result(uint32_t txn, uint32_t chunk_index,
-                                const uint8_t *data, size_t data_len,
-                                uint8_t *buf, size_t cap, size_t *out_len);
-
-/* ── Batch operations (Client → Nodus) ──────────────────────────── */
-
-/** Client → Nodus: batch get_all for multiple keys */
-int nodus_t2_get_batch(uint32_t txn, const uint8_t *token,
-                        const nodus_key_t *keys, int key_count,
-                        uint8_t *buf, size_t cap, size_t *out_len);
-
-/** get_batch with optional "own" / "pg" / "after" (node-to-node forward on
- *  4002; the cursor applies to every key). opts == NULL produces the frame
- *  nodus_t2_get_batch() produces. */
-int nodus_t2_get_batch_ex(uint32_t txn, const uint8_t *token,
-                           const nodus_key_t *keys, int key_count,
-                           const nodus_t2_read_opts_t *opts,
-                           uint8_t *buf, size_t cap, size_t *out_len);
-
-/** Client → Nodus: batch count for multiple keys (+ has_mine check) */
-int nodus_t2_count_batch(uint32_t txn, const uint8_t *token,
-                          const nodus_key_t *keys, int key_count,
-                          const nodus_key_t *caller_fp,
-                          uint8_t *buf, size_t cap, size_t *out_len);
-
-/* ── Batch responses (Nodus → Client) ───────────────────────────── */
-
-/** Nodus → Client: batch get_all result (per-key value arrays) */
-int nodus_t2_result_get_batch(uint32_t txn,
-                               const nodus_key_t *keys, int key_count,
-                               nodus_value_t ***vals_per_key,
-                               const size_t *counts_per_key,
-                               uint8_t *buf, size_t cap, size_t *out_len);
-
-/** Batch get result with per-key page info ("more", "next" in each entry)
- *  and per-key could-not-look markers ("u": true where unavail[i]).
- *  pages == NULL and (unavail == NULL or all false) produce the frame
- *  nodus_t2_result_get_batch() produces, byte for byte. */
-int nodus_t2_result_get_batch_ex(uint32_t txn,
-                                  const nodus_key_t *keys, int key_count,
-                                  nodus_value_t ***vals_per_key,
-                                  const size_t *counts_per_key,
-                                  const nodus_t2_page_info_t *pages,
-                                  const bool *unavail,
-                                  uint8_t *buf, size_t cap, size_t *out_len);
-
-/** Nodus → Client: batch count result (per-key count + has_mine) */
-int nodus_t2_result_count_batch(uint32_t txn,
-                                 const nodus_key_t *keys, int key_count,
-                                 const size_t *counts,
-                                 const bool *has_mine,
-                                 uint8_t *buf, size_t cap, size_t *out_len);
 
 /* ── Nodus → Client encode ───────────────────────────────────────── */
 
@@ -437,33 +244,11 @@ int nodus_t2_key_init(uint32_t txn, const uint8_t *kem_ct,
 int nodus_t2_key_ack(uint32_t txn, const uint8_t *nonce_s,
                       uint8_t *buf, size_t cap, size_t *out_len);
 
-int nodus_t2_result(uint32_t txn, const nodus_value_t *val,
-                     uint8_t *buf, size_t cap, size_t *out_len);
-
-int nodus_t2_result_multi(uint32_t txn, nodus_value_t **vals, size_t count,
-                           uint8_t *buf, size_t cap, size_t *out_len);
-
-int nodus_t2_result_empty(uint32_t txn,
-                           uint8_t *buf, size_t cap, size_t *out_len);
-
-/** Paged get_all reply: "vals" (always, may be empty) + "more" + "next"
- *  (only when page->more && page->has_next). */
-int nodus_t2_result_page(uint32_t txn, nodus_value_t **vals, size_t count,
-                          const nodus_t2_page_info_t *page,
-                          uint8_t *buf, size_t cap, size_t *out_len);
-
 int nodus_t2_error(uint32_t txn, int code, const char *msg,
                     uint8_t *buf, size_t cap, size_t *out_len);
 
-int nodus_t2_value_changed(uint32_t txn, const nodus_key_t *key,
-                            const nodus_value_t *val,
-                            uint8_t *buf, size_t cap, size_t *out_len);
-
 int nodus_t2_pong(uint32_t txn,
                    uint8_t *buf, size_t cap, size_t *out_len);
-
-int nodus_t2_put_ok(uint32_t txn,
-                     uint8_t *buf, size_t cap, size_t *out_len);
 
 /* ── Channel responses (Nodus → Client) ──────────────────────────── */
 
@@ -614,16 +399,8 @@ typedef struct {
     nodus_key_t     fp;             /* hello: client fingerprint */
     nodus_sig_t     sig;            /* auth: signature */
     uint8_t         nonce[NODUS_NONCE_LEN];  /* challenge nonce */
-    nodus_key_t     key;            /* put/get/listen key */
-    uint8_t        *data;           /* put: payload (heap) */
+    uint8_t        *data;           /* ch_post: body (heap) */
     size_t          data_len;
-    nodus_value_type_t val_type;    /* put: type */
-    uint32_t        ttl;            /* put: ttl */
-    uint64_t        vid;            /* put: value_id */
-    uint64_t        seq;            /* put: seq */
-    nodus_value_t  *value;          /* result: single value (heap) */
-    nodus_value_t **values;         /* result_multi: array (heap) */
-    size_t          value_count;
 
     /* Channel fields */
     uint8_t         channel_uuid[NODUS_UUID_BYTES];
@@ -686,25 +463,6 @@ typedef struct {
     uint64_t       *os_last_seen;   /* Last seen timestamps (heap) */
     int             os_count;
 
-    /* Batch get/count fields */
-    nodus_key_t    *batch_keys;       /* Array of keys (heap) */
-    int             batch_key_count;
-    nodus_value_t ***batch_vals;      /* get_batch: per-key value arrays (heap) */
-    size_t         *batch_val_counts; /* get_batch: value count per key (heap) */
-    size_t         *batch_counts;     /* count_batch: value count per key (heap) */
-    bool           *batch_has_mine;   /* count_batch: client has value for key (heap) */
-    nodus_key_t     batch_caller_fp;  /* count_batch: caller fingerprint */
-
-    /* Media fields */
-    uint8_t         media_hash[64];       /* content_hash (SHA3-512) */
-    uint32_t        media_chunk_idx;      /* chunk index */
-    uint32_t        media_chunk_count;    /* total chunks (chunk 0 only) */
-    uint64_t        media_total_size;     /* total bytes (chunk 0 only) */
-    uint8_t         media_type;           /* 0=image, 1=video, 2=audio */
-    bool            media_encrypted;      /* true=DM/group, false=wall */
-    bool            media_complete;       /* put_ok: all chunks received? */
-    bool            has_media;            /* true if media fields present */
-
     /* Circuit fields (Faz 1) */
     uint64_t        circ_cid;
     nodus_key_t     circ_peer_fp;
@@ -760,24 +518,6 @@ typedef struct {
     bool            has_mlkem_pk;
     nodus_sig_t     mpk_sig;            /* auth_ok: Dilithium5 sig over (mlkem_pk || nonce) */
     bool            has_mpk_sig;
-
-    /* DHT Package A (S2/S3) — request args ("a") */
-    nodus_key_t       own_fp;           /* "own": owner filter */
-    bool              has_own;
-    bool              page;             /* "pg": paged read from the start */
-    nodus_t2_cursor_t after;            /* "after": continue after this PK */
-    bool              has_after;
-    /* DHT Package A (S3) — paged reply ("r") */
-    bool              more;             /* "more" */
-    bool              has_more;
-    nodus_t2_cursor_t next;             /* "next" */
-    bool              has_next;
-    /* Per "batch" entry page info (heap, allocated with "batch"; an entry
-     * without "more"/"next" stays zeroed). */
-    nodus_t2_page_info_t *batch_page;
-    /* Per "batch" entry could-not-look marker "u" (rev 2 item 15; heap,
-     * allocated with "batch"; false unless the entry carried "u": true). */
-    bool                 *batch_unavail;
 
     /* Error */
     int             error_code;

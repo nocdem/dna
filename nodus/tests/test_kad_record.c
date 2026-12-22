@@ -513,8 +513,8 @@ static void test_signature(void) {
     sign_other("nodus.dht.record.v", 18);
     sign_other("nodus.valbind.v1", 16);
 
-    /* today's untagged value: key || data || type || ttl || value id || seq,
-     * little-endian, empty context (src/core/nodus_value.c) */
+    /* the old DHT's untagged value: key || data || type || ttl || value id || seq,
+     * little-endian, empty context */
     make_rec(&r, KAD_KIND_OWNED, 5, NOW + DAY);
     uint8_t *p = put(m, r.key.bytes, 64);
     p = put(p, r.body, r.body_len);

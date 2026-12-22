@@ -152,7 +152,6 @@ set(NC_SOURCES
   ${ROOT}/nodus/src/protocol/nodus_tier2.c
   ${ROOT}/nodus/src/protocol/nodus_cbor.c
   ${ROOT}/nodus/src/protocol/nodus_wire.c
-  ${ROOT}/nodus/src/core/nodus_value.c
   # the new DHT's record and client wire (same files as the wasm build)
   ${ROOT}/nodus/src/kad/kad_record.c
   ${ROOT}/nodus/src/kad/kad_client_wire.c

@@ -437,8 +437,8 @@ static void test_unauth_rejected(void) {
     TEST("unauthenticated request is refused (closed, nothing written)");
 
     /* A second connection that never runs the secret-connection handshake:
-     * a plain GET frame. The node parses nothing before a session opens, so
-     * it closes the connection and writes no byte. */
+     * a plain ping request frame. The node parses nothing before a session
+     * opens, so it closes the connection and writes no byte. */
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) { FAIL("socket"); return; }
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(TS_TCP_PORT)};
@@ -447,13 +447,11 @@ static void test_unauth_rejected(void) {
         close(fd); FAIL("connect2"); return;
     }
 
-    nodus_key_t key;
-    memset(&key, 0x42, sizeof(key));
     uint8_t buf[4096], fr[4200];
     size_t len = 0;
     uint8_t zero_token[NODUS_SESSION_TOKEN_LEN];
     memset(zero_token, 0, sizeof(zero_token));
-    nodus_t2_get(1, zero_token, &key, buf, sizeof(buf), &len);
+    nodus_t2_ping(1, zero_token, buf, sizeof(buf), &len);
     size_t fn = nodus_frame_encode(fr, sizeof(fr), buf, (uint32_t)len);
     (void)send(fd, fr, fn, MSG_NOSIGNAL);
 

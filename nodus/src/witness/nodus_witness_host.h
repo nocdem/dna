@@ -43,10 +43,10 @@ struct nodus_tcp_conn;
  *
  * Without this marker, the gate cannot distinguish two file-level
  * indistinguishable states:
- *   - fresh node mid-bootstrap (storage opens populated nodus.db +
- *     channels.db before FETCH_GENESIS lands the first witness DB)
+ *   - fresh node mid-bootstrap (before FETCH_GENESIS lands the first
+ *     witness DB)
  *   - post-genesis node where the operator wiped only witness_*.db
- * Both look like (nodus=Y, channels=Y, witness=N) on disk.
+ * Both look like "no witness database" on disk.
  *
  * The marker is itself wipeable. Threat model: catches operator
  * MISTAKES (rm of one DB by accident), not a determined adversary

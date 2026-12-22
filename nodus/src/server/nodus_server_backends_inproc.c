@@ -7,7 +7,7 @@
  * and it holds nodus_server_init, so every binary or test that calls
  * nodus_server_init gets exactly what it had before the seam. nodus-core
  * does not reference this object (it calls nodus_server_init_ex with
- * nodus_server_backends_ipc), so the static link leaves nodus_dht_server.c
+ * nodus_server_backends_ipc), so the static link leaves kad/kad_host.c
  * and nodus_witness.c out of it (tests/core_linked.cmake).
  *
  * @file nodus_server_backends_inproc.c

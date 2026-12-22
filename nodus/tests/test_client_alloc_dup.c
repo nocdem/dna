@@ -114,7 +114,10 @@ int main(void) {
     uint8_t f1[256], f2[256];
     size_t l1 = 0, l2 = 0;
     CHECK(nodus_t2_pong(7, f1, sizeof(f1), &l1) == 0);
-    CHECK(nodus_t2_put_ok(7, f2, sizeof(f2), &l2) == 0);
+    /* A different answer (an error frame) for the same txn: replacing the
+     * first reply would change its method. */
+    CHECK(nodus_t2_error(7, NODUS_ERR_PROTOCOL_ERROR, "second",
+                         f2, sizeof(f2), &l2) == 0);
 
     tcp->on_frame(NULL, f1, l1, tcp->cb_ctx);
     CHECK(atomic_load(&cp->ready));

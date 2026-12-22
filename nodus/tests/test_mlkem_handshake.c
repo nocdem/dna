@@ -95,7 +95,6 @@
 #include "crypto/enc/qgp_mlkem.h"
 #include "crypto/enc/kem/fips202.h"   /* shake256(): the D10 coins step, re-derived in the KAT */
 #include "crypto/hash/qgp_sha3.h"
-#include "core/nodus_value.h"
 #include "nodus_test_session.h"
 
 #include <stdio.h>

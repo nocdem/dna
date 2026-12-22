@@ -2,8 +2,9 @@
  * Nodus — Client SDK Test
  *
  * Tests the public nodus_client API against a local test server.
- * Exercises connect, auth, DHT dput/dget, channel create/post/get/subscribe;
- * the calls of the old DHT get the node's error for an unknown method.
+ * Exercises connect, auth, DHT dput/dget, channel create/post/get/subscribe.
+ * That the node refuses every method of the old DHT is test_server's
+ * test_old_methods_unknown (the client library has no old call to send).
  * Fixture: peer authentication is required; the server is the only node of its
  * role list. No extra compile flags/environment; teardown removes the test
  * directory. Setup failure fails the test rather than skipping assertions.
@@ -13,8 +14,6 @@
 #include "server/nodus_server.h"
 #include "crypto/nodus_sign.h"
 #include "crypto/nodus_identity.h"
-#include "core/nodus_value.h"
-#include "client/nodus_client_strict.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -270,32 +269,6 @@ static void test_dput_dget(void) {
     else FAIL("dget");
 }
 
-static void test_old_calls(void) {
-    TEST("client calls of the old DHT are refused, session stays");
-    nodus_key_t key;
-    nodus_hash((const uint8_t *)"test-key", 8, &key);
-    static const char data[] = "old";
-    nodus_value_t *val = NULL, *got = NULL;
-    if (nodus_value_create(&key, (const uint8_t *)data, sizeof(data),
-                           NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                           1, 0, &client_id.pk, &val) != 0 ||
-        nodus_value_sign(val, &client_id.sk) != 0) {
-        FAIL("fixture"); nodus_value_free(val); return;
-    }
-    int put = nodus_client_put(&client, &key, (const uint8_t *)data, sizeof(data),
-                               NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                               1, 0, &val->signature);
-    nodus_value_free(val);
-    int get = nodus_client_get_strict(&client, &key, &got);
-    int listen = nodus_client_listen(&client, &key);
-    if (put == NODUS_ERR_PROTOCOL_ERROR && get == NODUS_ERR_PROTOCOL_ERROR && !got &&
-        listen == NODUS_ERR_PROTOCOL_ERROR && nodus_client_is_ready(&client))
-        PASS();
-    else
-        FAIL("expected the unknown-method error for put, get and listen");
-    if (got) nodus_value_free(got);
-}
-
 /* ── Channel tests (via nodus_ch_conn_t on TCP 15103) ──────────── */
 
 static uint8_t test_ch_uuid[NODUS_UUID_BYTES];
@@ -498,7 +471,6 @@ int main(void) {
     test_fingerprint();
     test_state_check();
     test_dput_dget();
-    test_old_calls();
 #ifndef NODUS_CHANNELS_DISABLED
     test_ch_connect();
     if (nodus_channel_is_ready(&ch_conn)) {

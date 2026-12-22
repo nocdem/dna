@@ -271,15 +271,6 @@ uint64_t nodus_ops_value_id(void);
  */
 const char *nodus_ops_fingerprint(void);
 
-/**
- * Global value_changed dispatcher — set as on_value_changed callback.
- * Routes notifications to per-key listener callbacks.
- * Do not call directly; pass to nodus_client_config_t.on_value_changed.
- */
-void nodus_ops_dispatch(const nodus_key_t *key,
-                        const nodus_value_t *val,
-                        void *user_data);
-
 /* ── Channel operations (TCP 4003) ─────────────────────────────── */
 
 /** Callback for channel post push notifications */

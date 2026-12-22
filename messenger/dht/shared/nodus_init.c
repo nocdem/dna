@@ -7,7 +7,6 @@
  * - Identity stored as value type (no malloc/free → no ASAN leak)
  * - Always calls nodus_singleton_close() on cleanup (shutdown leak fix)
  * - Single init/close path (no borrowed context complexity)
- * - nodus_ops_dispatch is the only value_changed callback
  * - Non-blocking init: connect happens in background thread
  *
  * @file nodus_init.c
@@ -851,7 +850,6 @@ static void* nodus_connect_thread_fn(void *arg) {
         nodus_client_config_t nconfig;
         memset(&nconfig, 0, sizeof(nconfig));
         nconfig.auto_reconnect = true;
-        nconfig.on_value_changed = nodus_ops_dispatch;
         nconfig.on_state_change = on_state_change;
         load_fallback_nodes(&nconfig);
 
@@ -941,7 +939,6 @@ int nodus_messenger_init(const nodus_identity_t *identity) {
     nodus_client_config_t nconfig;
     memset(&nconfig, 0, sizeof(nconfig));
     nconfig.auto_reconnect = true;
-    nconfig.on_value_changed = nodus_ops_dispatch;
     nconfig.on_state_change = on_state_change;
 
     /* ── Try sources in order: known_nodes → config → hardcoded fallback ── */

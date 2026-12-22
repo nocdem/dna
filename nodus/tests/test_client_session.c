@@ -60,16 +60,15 @@
  *      4 KiB send buffer (partial writes) with some of them waiting in the
  *      pending queue (asserted), calls each frame's callback from the owner
  *      thread, at least twice, with strictly increasing counts of that
- *      frame's bytes ending at its total (operator 2026-11-02: media_put
- *      progress comes back). It can falsely pass only if the owner's poll
+ *      frame's bytes ending at its total (operator 2026-11-02: an upload's
+ *      progress comes back; the client's media calls are removed with the old
+ *      DHT, the transport's progress path stays). It can falsely pass only if the owner's poll
  *      drained the queue before the check; then pending_count == 0 fails it.
  *      A second block leaves fourteen frames in all three places that hold a
  *      callback (written in part, sealed and queued, still plaintext), then
  *      calls nodus_tcp_progress_cancel for each context and marks it released
- *      (the caller's return, as nodus_client_media_put does on every exit):
+ *      (the caller's return, as the removed media upload did on every exit):
  *      all frames still arrive and no callback runs on a released context.
- *      nodus_client_media_put itself is not driven (its timeout is 30 s or
- *      more); its exits call the same cancel (nodus_client.c).
  *   Part C, the real nodus_client_t against that server (polled by a thread
  *   of this test):
  *  14. A config without a trusted list, with a negative count, or without a

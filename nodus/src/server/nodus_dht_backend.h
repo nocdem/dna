@@ -83,15 +83,6 @@ typedef struct {
 
     /** End the DHT and free the backend (`b` is invalid afterwards). */
     void (*close)(nodus_dht_backend_t *b);
-
-    /** NOT USED BY THE DHT: it learns of nodes from its own sessions only
-     *  (4.4). Core's cluster table (consensus/nodus_cluster.c, on ALIVE and on
-     *  DEAD) still calls these two; both implementations do nothing. They go
-     *  together with those two calls. */
-    void (*peer_seen)(nodus_dht_backend_t *b, nodus_dht_peer_seen_t kind,
-                      const nodus_key_t *node_id, const char *ip,
-                      uint16_t udp_port, uint16_t tcp_port);
-    void (*peer_dead)(nodus_dht_backend_t *b, const nodus_key_t *node_id);
 } nodus_dht_backend_ops_t;
 
 struct nodus_dht_backend {

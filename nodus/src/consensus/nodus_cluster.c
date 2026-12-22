@@ -179,12 +179,6 @@ void nodus_cluster_tick(nodus_cluster_t *cluster) {
         if (old_state != peer->state) {
             sync_ring(cluster, peer, old_state);
             state_changed = true;
-
-            /* Remove dead nodes from routing table to prevent stale
-             * replication (the routing table is the DHT's: split S4) */
-            if (peer->state == NODUS_NODE_DEAD) {
-                srv->dht->ops->peer_dead(srv->dht, &peer->node_id);
-            }
         }
     }
 
@@ -224,16 +218,6 @@ void nodus_cluster_on_pong(nodus_cluster_t *cluster,
         peer->state = NODUS_NODE_ALIVE;
         sync_ring(cluster, peer, old_state);
         elect_leader(cluster);
-
-        /* Inject into Kademlia routing table so replication can find this peer
-         * immediately (otherwise routing table stays empty until UDP discovery
-         * completes, causing PUT replication to silently drop data). The
-         * routing table is the DHT's (split S4): a peer-seen ALIVE event. */
-        nodus_server_t *s = (nodus_server_t *)cluster->srv;
-        s->dht->ops->peer_seen(s->dht, NODUS_DHT_PEER_ALIVE, &peer->node_id,
-                               peer->ip, peer->udp_port, peer->tcp_port);
-        fprintf(stderr, "CLUSTER: injected %s:%d into routing table\n",
-                peer->ip, peer->udp_port);
     }
 }
 

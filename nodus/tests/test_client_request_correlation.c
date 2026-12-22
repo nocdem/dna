@@ -9,7 +9,7 @@
  *
  *   - Ids are allocated with atomic_fetch_add on client->next_txn and
  *     next_txn is reset ONLY in nodus_client_init, so within a session
- *     an id is never reused.
+ *     an id comes again only after 2^32 requests.
  *   - The matcher requires in_use AND an exact txn equality; there is no
  *     positional or fallback match.
  *   - free_pending clears in_use but leaves txn set, so a reply for an
@@ -213,7 +213,10 @@ int main(void) {
         uint8_t f1[256], f2[256];
         size_t l1 = 0, l2 = 0;
         CHECK_EQ(nodus_t2_pong(77, f1, sizeof(f1), &l1), 0);
-        CHECK_EQ(nodus_t2_put_ok(77, f2, sizeof(f2), &l2), 0);
+        /* The second frame is a different answer (an error frame) for the
+         * same txn: replacing the first would change the method. */
+        CHECK_EQ(nodus_t2_error(77, NODUS_ERR_PROTOCOL_ERROR, "second",
+                                f2, sizeof(f2), &l2), 0);
 
         /* First response: delivered as before. */
         tcp->on_frame(NULL, f1, l1, tcp->cb_ctx);

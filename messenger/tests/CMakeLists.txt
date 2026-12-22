@@ -48,7 +48,7 @@ include_directories(
     ${DNA_ROOT}/include
     ${DNA_ROOT}/dht/client  # dna_profile.h (transitively included by dht_keyserver.h)
     ${DNA_ROOT}/../nodus/include  # nodus/nodus_types.h (THR-02 test_nodus_init_concurrent)
-    ${DNA_ROOT}/../nodus/src      # nodus/nodus.h transitively needs core/nodus_media_storage.h (Phase 6 wave 0)
+    ${DNA_ROOT}/../nodus/src      # nodus/nodus.h includes kad/kad_record.h
     ${SHARED_DIR}          # shared/crypto/utils/*.h, shared/crypto/bip39/*.h
 )
 

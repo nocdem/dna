@@ -27,7 +27,7 @@ typedef void (*nodus_messenger_status_cb_t)(bool is_connected, void *user_data);
  * Initialize and connect the Nodus singleton with the given identity.
  *
  * Loads bootstrap nodes from dna_config, inits the singleton,
- * connects, and wires up the nodus_ops_dispatch callback.
+ * and connects.
  *
  * @param identity  Caller's identity (value-copied internally)
  * @return 0 on success, -1 on error

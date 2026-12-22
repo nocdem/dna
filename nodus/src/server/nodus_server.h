@@ -10,7 +10,7 @@
 #ifndef NODUS_SERVER_H
 #define NODUS_SERVER_H
 
-#include <signal.h>                /* sig_atomic_t — see stop_requested */
+#include <stdatomic.h>             /* see stop_requested */
 #include <string.h>                /* the static inline config helpers */
 
 #include "nodus/nodus_types.h"
@@ -36,7 +36,7 @@
 #include "circuit/nodus_circuit.h"
 #include "circuit/nodus_inter_circuit.h"
 #include "crypto/nodus_channel_crypto.h"
-#include "protocol/nodus_tier2.h"   /* nodus_t2_cursor_t / page info (DHT Package A) */
+#include "protocol/nodus_tier2.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -324,7 +324,7 @@ typedef struct nodus_server {
     /* Process start time for cluster-status uptime field (Task 0.2) */
     uint64_t                start_time;
 
-    bool                    running;
+    _Atomic bool            running;
 
     /* Set by nodus_server_stop(), which nodus-server calls from its
      * SIGINT/SIGTERM handler. SEPARATE from `running` because
@@ -335,9 +335,9 @@ typedef struct nodus_server {
      * would ignore the signal for the rest of its life. The Stage F
      * harness kills its short-lived identity-generation spawns exactly
      * in that window, so it hit this intermittently and hung
-     * stagef_up.sh in `wait`. sig_atomic_t because a signal handler
-     * writes it. */
-    volatile sig_atomic_t   stop_requested;
+     * stagef_up.sh in `wait`. Atomic because a signal handler or
+     * another thread writes it (lock-free atomics are both). */
+    atomic_int              stop_requested;
 } nodus_server_t;
 
 /**

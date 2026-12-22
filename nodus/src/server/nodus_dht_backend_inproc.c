@@ -78,16 +78,6 @@ static void inproc_close(nodus_dht_backend_t *b) {
     free(b);
 }
 
-static void inproc_peer_seen(nodus_dht_backend_t *b, nodus_dht_peer_seen_t kind,
-                             const nodus_key_t *node_id, const char *ip,
-                             uint16_t udp_port, uint16_t tcp_port) {
-    (void)b; (void)kind; (void)node_id; (void)ip; (void)udp_port; (void)tcp_port;
-}
-
-static void inproc_peer_dead(nodus_dht_backend_t *b, const nodus_key_t *node_id) {
-    (void)b; (void)node_id;
-}
-
 static const nodus_dht_backend_ops_t inproc_ops = {
     .client_frame     = inproc_client_frame,
     .inter_frame      = inproc_inter_frame,
@@ -99,8 +89,6 @@ static const nodus_dht_backend_ops_t inproc_ops = {
     .tick             = inproc_tick,
     .stop             = inproc_stop,
     .close            = inproc_close,
-    .peer_seen        = inproc_peer_seen,
-    .peer_dead        = inproc_peer_dead,
 };
 
 int nodus_dht_backend_inproc_new(const nodus_dht_host_t *host,

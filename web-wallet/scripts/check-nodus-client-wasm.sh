@@ -60,7 +60,6 @@ sources=(
   nodus/src/protocol/nodus_tier2.c
   nodus/src/protocol/nodus_cbor.c
   nodus/src/protocol/nodus_wire.c
-  nodus/src/core/nodus_value.c
   nodus/src/crypto/nodus_sign.c
   nodus/src/crypto/nodus_identity.c
   nodus/src/crypto/nodus_channel_crypto.c

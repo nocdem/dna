@@ -1,8 +1,8 @@
 /**
  * Nodus — Convenience Operations Layer Implementation
  *
- * Direct wrapper around nodus_singleton for DHT operations.
- * Handles key hashing, value creation, signing, and listener dispatch.
+ * Direct wrapper around nodus_singleton: presence and channels. The old
+ * DHT operations of nodus_ops.h report failure at once.
  *
  * The nodus client supports concurrent requests internally —
  * no external serialization needed.
@@ -14,7 +14,6 @@
 #include "client/nodus_singleton.h"
 #include "crypto/nodus_sign.h"
 #include "crypto/nodus_identity.h"
-#include "core/nodus_value.h"
 #include "crypto/utils/qgp_log.h"
 
 #include <stdlib.h>
@@ -22,41 +21,6 @@
 #include <stdio.h>
 #include <time.h>
 #include <inttypes.h>
-
-/* ── Listener tracking ─────────────────────────────────────────── */
-
-#define MAX_OPS_LISTENERS 1024
-
-typedef struct {
-    size_t                      token;
-    nodus_key_t                 key;
-    nodus_ops_listen_cb_t       callback;       /* v1 — NULL if v2 listener */
-    nodus_ops_listen_cb_v2_t    callback_v2;    /* v2 — NULL if v1 listener */
-    void                       *user_data;
-    nodus_ops_listen_cleanup_t  cleanup;
-    bool                        active;
-} ops_listener_t;
-
-static ops_listener_t g_listeners[MAX_OPS_LISTENERS];
-static size_t g_next_token = 1;
-
-/* Mutex protecting g_listeners[] and g_next_token.
- * Pattern: lock → read/write fields → unlock → invoke callbacks outside lock. */
-#ifdef _WIN32
-  #include <windows.h>
-  static CRITICAL_SECTION g_listener_cs;
-  static int g_listener_cs_init = 0;
-  static void listener_lock(void) {
-      if (!g_listener_cs_init) { InitializeCriticalSection(&g_listener_cs); g_listener_cs_init = 1; }
-      EnterCriticalSection(&g_listener_cs);
-  }
-  static void listener_unlock(void) { LeaveCriticalSection(&g_listener_cs); }
-#else
-  #include <pthread.h>
-  static pthread_mutex_t g_listener_mutex = PTHREAD_MUTEX_INITIALIZER;
-  static void listener_lock(void)   { pthread_mutex_lock(&g_listener_mutex); }
-  static void listener_unlock(void) { pthread_mutex_unlock(&g_listener_mutex); }
-#endif
 
 /* ── Internal helpers ──────────────────────────────────────────── */
 
@@ -70,45 +34,23 @@ static void hash_str(const char *str, nodus_key_t *out) {
     nodus_hash((const uint8_t *)str, strlen(str), out);
 }
 
-/** Internal PUT: sign and store with pre-hashed key.
- *  timeout_ms <= 0 → use client default. */
+/** The old DHT client calls (put, get, get_all, batch, listen, media) are
+ *  removed from the client library; this library is end of life
+ *  and its functions that needed them report failure at once. Returns -1. */
+static int ops_removed(const char *fn) {
+    QGP_LOG_ERROR("NODUS_OPS", "%s: the old DHT calls are removed from the "
+                  "client library; use nodus_client_dput / nodus_client_dget", fn);
+    return -1;
+}
+
+/** Internal PUT: the old DHT put is removed, so it fails at once. */
 static int do_put(const nodus_key_t *k,
                   const uint8_t *data, size_t data_len,
                   nodus_value_type_t type, uint32_t ttl,
                   uint64_t vid, int timeout_ms) {
-    nodus_client_t *c = nodus_singleton_get();
-    if (!c || !nodus_client_is_ready(c)) {
-        if (c) nodus_singleton_release();
-        return -1;
-    }
-
-    const nodus_identity_t *id = nodus_singleton_identity();
-    if (!id) { nodus_singleton_release(); return -1; }
-
-    if (vid == 0) vid = nodus_identity_value_id(id);
-
-    /* Create and sign the value.
-     * seq = current UTC timestamp so put_if_newer on replica nodes
-     * always accepts a newer PUT (fixes replication with seq=0). */
-    uint64_t seq = (uint64_t)time(NULL);
-    nodus_value_t *val = NULL;
-    if (nodus_value_create(k, data, data_len, type, ttl,
-                            vid, seq, &id->pk, &val) != 0) {
-        nodus_singleton_release();
-        return -1;
-    }
-    if (nodus_value_sign(val, &id->sk) != 0) {
-        nodus_value_free(val);
-        nodus_singleton_release();
-        return -1;
-    }
-
-    int rc = nodus_client_put_ex(c, k, data, data_len,
-                                  type, ttl, vid, seq, &val->signature,
-                                  timeout_ms);
-    nodus_value_free(val);
-    nodus_singleton_release();
-    return rc;
+    (void)k; (void)data; (void)data_len; (void)type; (void)ttl;
+    (void)vid; (void)timeout_ms;
+    return ops_removed("nodus_ops_put");
 }
 
 /* ── PUT operations ────────────────────────────────────────────── */
@@ -183,30 +125,11 @@ int nodus_ops_put_str_exclusive(const char *str_key,
 
 int nodus_ops_get(const uint8_t *key, size_t key_len,
                   uint8_t **data_out, size_t *len_out) {
+    (void)key; (void)key_len;
     if (!data_out || !len_out) return -1;
     *data_out = NULL;
     *len_out = 0;
-
-    nodus_client_t *c = nodus_singleton_get();
-    if (!c || !nodus_client_is_ready(c)) {
-        if (c) nodus_singleton_release();
-        return -1;
-    }
-
-    nodus_key_t k;
-    hash_key(key, key_len, &k);
-
-    nodus_value_t *val = NULL;
-    int rc = nodus_client_get(c, &k, &val);
-    nodus_singleton_release();
-    if (rc != 0 || !val) return -1;
-
-    *data_out = malloc(val->data_len);
-    if (!*data_out) { nodus_value_free(val); return -1; }
-    memcpy(*data_out, val->data, val->data_len);
-    *len_out = val->data_len;
-    nodus_value_free(val);
-    return 0;
+    return ops_removed("nodus_ops_get");
 }
 
 int nodus_ops_get_str(const char *str_key,
@@ -214,126 +137,30 @@ int nodus_ops_get_str(const char *str_key,
     if (!str_key || !data_out || !len_out) return -1;
     *data_out = NULL;
     *len_out = 0;
-
-    nodus_client_t *c = nodus_singleton_get();
-    if (!c || !nodus_client_is_ready(c)) {
-        if (c) nodus_singleton_release();
-        return -1;
-    }
-
-    nodus_key_t k;
-    hash_str(str_key, &k);
-
-    nodus_value_t *val = NULL;
-    int rc = nodus_client_get(c, &k, &val);
-    nodus_singleton_release();
-    if (rc != 0) return rc;
-    if (!val) return NODUS_ERR_NOT_FOUND;
-
-    *data_out = malloc(val->data_len);
-    if (!*data_out) { nodus_value_free(val); return -1; }
-    memcpy(*data_out, val->data, val->data_len);
-    *len_out = val->data_len;
-    nodus_value_free(val);
-    return 0;
+    return ops_removed("nodus_ops_get_str");
 }
 
 int nodus_ops_get_all(const uint8_t *key, size_t key_len,
                       uint8_t ***values_out, size_t **lens_out,
                       size_t *count_out) {
+    (void)key; (void)key_len;
     if (!values_out || !lens_out || !count_out) return -1;
     *values_out = NULL;
     *lens_out = NULL;
     *count_out = 0;
-
-    nodus_client_t *c = nodus_singleton_get();
-    if (!c || !nodus_client_is_ready(c)) {
-        if (c) nodus_singleton_release();
-        return -1;
-    }
-
-    nodus_key_t k;
-    hash_key(key, key_len, &k);
-
-    nodus_value_t **vals = NULL;
-    size_t count = 0;
-    int rc = nodus_client_get_all(c, &k, &vals, &count);
-    nodus_singleton_release();
-    if (rc != 0 || count == 0) return (rc == 0) ? 0 : -1;
-
-    *values_out = calloc(count, sizeof(uint8_t *));
-    *lens_out = calloc(count, sizeof(size_t));
-    if (!*values_out || !*lens_out) {
-        free(*values_out); free(*lens_out);
-        *values_out = NULL; *lens_out = NULL;
-        for (size_t i = 0; i < count; i++) nodus_value_free(vals[i]);
-        free(vals);
-        return -1;
-    }
-
-    for (size_t i = 0; i < count; i++) {
-        (*values_out)[i] = malloc(vals[i]->data_len);
-        if ((*values_out)[i]) {
-            memcpy((*values_out)[i], vals[i]->data, vals[i]->data_len);
-            (*lens_out)[i] = vals[i]->data_len;
-        }
-        nodus_value_free(vals[i]);
-    }
-    free(vals);
-    *count_out = count;
-    return 0;
+    return ops_removed("nodus_ops_get_all");
 }
 
 int nodus_ops_get_all_with_ids(const uint8_t *key, size_t key_len,
                                uint8_t ***values_out, size_t **lens_out,
                                uint64_t **vids_out, size_t *count_out) {
+    (void)key; (void)key_len;
     if (!values_out || !lens_out || !vids_out || !count_out) return -1;
     *values_out = NULL;
     *lens_out = NULL;
     *vids_out = NULL;
     *count_out = 0;
-
-    nodus_client_t *c = nodus_singleton_get();
-    if (!c || !nodus_client_is_ready(c)) {
-        if (c) nodus_singleton_release();
-        return -1;
-    }
-
-    nodus_key_t k;
-    hash_key(key, key_len, &k);
-
-    nodus_value_t **vals = NULL;
-    size_t count = 0;
-    int rc = nodus_client_get_all(c, &k, &vals, &count);
-    nodus_singleton_release();
-    if (rc != 0 || count == 0) {
-        *count_out = 0;
-        return (rc == 0) ? 0 : -1;
-    }
-
-    *values_out = calloc(count, sizeof(uint8_t *));
-    *lens_out = calloc(count, sizeof(size_t));
-    *vids_out = calloc(count, sizeof(uint64_t));
-    if (!*values_out || !*lens_out || !*vids_out) {
-        free(*values_out); free(*lens_out); free(*vids_out);
-        *values_out = NULL; *lens_out = NULL; *vids_out = NULL;
-        for (size_t i = 0; i < count; i++) nodus_value_free(vals[i]);
-        free(vals);
-        return -1;
-    }
-
-    for (size_t i = 0; i < count; i++) {
-        (*values_out)[i] = malloc(vals[i]->data_len);
-        if ((*values_out)[i]) {
-            memcpy((*values_out)[i], vals[i]->data, vals[i]->data_len);
-            (*lens_out)[i] = vals[i]->data_len;
-        }
-        (*vids_out)[i] = vals[i]->value_id;
-        nodus_value_free(vals[i]);
-    }
-    free(vals);
-    *count_out = count;
-    return 0;
+    return ops_removed("nodus_ops_get_all_with_ids");
 }
 
 int nodus_ops_get_all_str(const char *str_key,
@@ -361,61 +188,7 @@ int nodus_ops_get_batch_str(const char **str_keys, int key_count,
     if (key_count < 1 || key_count > NODUS_MAX_BATCH_KEYS) return -1;
     *results_out = NULL;
     *count_out = 0;
-
-    nodus_client_t *c = nodus_singleton_get();
-    if (!c || !nodus_client_is_ready(c)) {
-        if (c) nodus_singleton_release();
-        return -1;
-    }
-
-    /* Hash string keys */
-    nodus_key_t *keys = calloc((size_t)key_count, sizeof(nodus_key_t));
-    if (!keys) { nodus_singleton_release(); return -1; }
-    for (int i = 0; i < key_count; i++)
-        hash_str(str_keys[i], &keys[i]);
-
-    nodus_batch_result_t *batch = NULL;
-    int batch_count = 0;
-    int rc = nodus_client_get_batch(c, keys, key_count, &batch, &batch_count);
-    nodus_singleton_release();
-    free(keys);
-    if (rc != 0) return -1;
-
-    /* Convert nodus types to ops types */
-    nodus_ops_batch_result_t *results = calloc((size_t)batch_count,
-                                                sizeof(nodus_ops_batch_result_t));
-    if (!results) {
-        nodus_client_free_batch_result(batch, batch_count);
-        return -1;
-    }
-
-    for (int i = 0; i < batch_count; i++) {
-        snprintf(results[i].str_key, sizeof(results[i].str_key), "%s",
-                 i < key_count ? str_keys[i] : "");
-        size_t n = batch[i].count;
-        if (n > 0 && batch[i].vals) {
-            results[i].values = calloc(n, sizeof(uint8_t *));
-            results[i].lens = calloc(n, sizeof(size_t));
-            if (results[i].values && results[i].lens) {
-                for (size_t j = 0; j < n; j++) {
-                    if (batch[i].vals[j] && batch[i].vals[j]->data_len > 0) {
-                        results[i].values[j] = malloc(batch[i].vals[j]->data_len);
-                        if (results[i].values[j]) {
-                            memcpy(results[i].values[j], batch[i].vals[j]->data,
-                                   batch[i].vals[j]->data_len);
-                            results[i].lens[j] = batch[i].vals[j]->data_len;
-                        }
-                    }
-                }
-                results[i].count = n;
-            }
-        }
-    }
-
-    nodus_client_free_batch_result(batch, batch_count);
-    *results_out = results;
-    *count_out = batch_count;
-    return 0;
+    return ops_removed("nodus_ops_get_batch_str");
 }
 
 int nodus_ops_count_batch_str(const char **str_keys, int key_count,
@@ -425,48 +198,7 @@ int nodus_ops_count_batch_str(const char **str_keys, int key_count,
     if (key_count < 1 || key_count > NODUS_MAX_BATCH_KEYS) return -1;
     *results_out = NULL;
     *count_out = 0;
-
-    nodus_client_t *c = nodus_singleton_get();
-    if (!c || !nodus_client_is_ready(c)) {
-        if (c) nodus_singleton_release();
-        return -1;
-    }
-
-    /* Hash string keys */
-    nodus_key_t *keys = calloc((size_t)key_count, sizeof(nodus_key_t));
-    if (!keys) { nodus_singleton_release(); return -1; }
-    for (int i = 0; i < key_count; i++)
-        hash_str(str_keys[i], &keys[i]);
-
-    /* Use identity's node_id (== owner_fp in DHT values) for has_mine */
-    const nodus_identity_t *id = nodus_singleton_identity();
-    const nodus_key_t *my_fp = id ? &id->node_id : NULL;
-
-    nodus_count_result_t *batch = NULL;
-    int batch_count = 0;
-    int rc = nodus_client_count_batch(c, keys, key_count, my_fp, &batch, &batch_count);
-    nodus_singleton_release();
-    free(keys);
-    if (rc != 0) return -1;
-
-    nodus_ops_count_result_t *results = calloc((size_t)batch_count,
-                                                sizeof(nodus_ops_count_result_t));
-    if (!results) {
-        nodus_client_free_count_result(batch, batch_count);
-        return -1;
-    }
-
-    for (int i = 0; i < batch_count; i++) {
-        snprintf(results[i].str_key, sizeof(results[i].str_key), "%s",
-                 i < key_count ? str_keys[i] : "");
-        results[i].count = batch[i].count;
-        results[i].has_mine = batch[i].has_mine;
-    }
-
-    nodus_client_free_count_result(batch, batch_count);
-    *results_out = results;
-    *count_out = batch_count;
-    return 0;
+    return ops_removed("nodus_ops_count_batch_str");
 }
 
 void nodus_ops_free_batch_result(nodus_ops_batch_result_t *results, int count) {
@@ -489,249 +221,32 @@ void nodus_ops_free_count_result(nodus_ops_count_result_t *results, int count) {
 
 /* ── LISTEN operations ─────────────────────────────────────────── */
 
-void nodus_ops_dispatch(const nodus_key_t *key,
-                        const nodus_value_t *val,
-                        void *user_data) {
-    (void)user_data;
-
-    /* Snapshot matching listeners under lock, invoke outside lock.
-     * This prevents deadlock if a callback calls cancel_listen. */
-    typedef struct {
-        int                        idx;
-        nodus_ops_listen_cb_t      callback;
-        nodus_ops_listen_cb_v2_t   callback_v2;
-        void                      *user_data;
-    } match_t;
-    match_t matches[32];
-    int match_count = 0;
-
-    listener_lock();
-    for (int i = 0; i < MAX_OPS_LISTENERS && match_count < 32; i++) {
-        if (!g_listeners[i].active) continue;
-        if (nodus_key_cmp(&g_listeners[i].key, key) != 0) continue;
-        matches[match_count].idx = i;
-        matches[match_count].callback = g_listeners[i].callback;
-        matches[match_count].callback_v2 = g_listeners[i].callback_v2;
-        matches[match_count].user_data = g_listeners[i].user_data;
-        match_count++;
-    }
-    listener_unlock();
-
-    /* Invoke callbacks outside lock */
-    for (int m = 0; m < match_count; m++) {
-        bool keep;
-        if (matches[m].callback_v2) {
-            keep = matches[m].callback_v2(
-                val ? val->data : NULL,
-                val ? val->data_len : 0,
-                false,
-                val ? val->owner_fp.bytes : NULL,
-                matches[m].user_data
-            );
-        } else {
-            keep = matches[m].callback(
-                val ? val->data : NULL,
-                val ? val->data_len : 0,
-                false,
-                matches[m].user_data
-            );
-        }
-        if (!keep) {
-            nodus_ops_listen_cleanup_t cleanup_fn = NULL;
-            void *cleanup_data = NULL;
-
-            listener_lock();
-            int idx = matches[m].idx;
-            if (g_listeners[idx].active) {
-                g_listeners[idx].active = false;
-                cleanup_fn = g_listeners[idx].cleanup;
-                cleanup_data = g_listeners[idx].user_data;
-            }
-            listener_unlock();
-
-            if (cleanup_fn)
-                cleanup_fn(cleanup_data);
-        }
-    }
-}
-
 size_t nodus_ops_listen(const uint8_t *key, size_t key_len,
                         nodus_ops_listen_cb_t callback,
                         void *user_data,
                         nodus_ops_listen_cleanup_t cleanup) {
-    nodus_client_t *c = nodus_singleton_get();
-    if (!c || !nodus_client_is_ready(c) || !key || !callback) {
-        if (c) nodus_singleton_release();
-        return 0;
-    }
-
-    nodus_key_t k;
-    hash_key(key, key_len, &k);
-
-    /* Register LISTEN on the server.
-     * NODUS_ERR_TIMEOUT is treated as a "soft success": the server may
-     * already have registered the subscription (only the listen_ok response
-     * was lost). We still install the callback so late push events are
-     * dispatched, and nodus_client_listen has already tracked the key in
-     * its listen_keys[] for reconnect retry. Any other error is a hard fail. */
-    int rc = nodus_client_listen(c, &k);
-    nodus_singleton_release();
-    if (rc != 0 && rc != NODUS_ERR_TIMEOUT) return 0;
-    if (rc == NODUS_ERR_TIMEOUT) {
-        QGP_LOG_WARN("NODUS_OPS", "nodus_ops_listen: LISTEN timed out, installing callback anyway (soft-success)");
-    }
-
-    /* Track locally for callback dispatch */
-    size_t token = 0;
-    listener_lock();
-    for (int i = 0; i < MAX_OPS_LISTENERS; i++) {
-        if (!g_listeners[i].active) {
-            g_listeners[i].token = g_next_token++;
-            g_listeners[i].key = k;
-            g_listeners[i].callback = callback;
-            g_listeners[i].callback_v2 = NULL;
-            g_listeners[i].user_data = user_data;
-            g_listeners[i].cleanup = cleanup;
-            g_listeners[i].active = true;
-            token = g_listeners[i].token;
-            break;
-        }
-    }
-    listener_unlock();
-    return token;
+    (void)key; (void)key_len; (void)callback; (void)user_data; (void)cleanup;
+    ops_removed("nodus_ops_listen");
+    return 0;
 }
 
 size_t nodus_ops_listen_v2(const uint8_t *key, size_t key_len,
                            nodus_ops_listen_cb_v2_t callback,
                            void *user_data,
                            nodus_ops_listen_cleanup_t cleanup) {
-    nodus_client_t *c = nodus_singleton_get();
-    if (!c || !nodus_client_is_ready(c) || !key || !callback) {
-        if (c) nodus_singleton_release();
-        return 0;
-    }
-
-    nodus_key_t k;
-    hash_key(key, key_len, &k);
-
-    /* Same soft-success semantics as nodus_ops_listen: NODUS_ERR_TIMEOUT
-     * still installs the callback so late events dispatch and reconnect
-     * resubscribes. Other errors are hard failures. */
-    int rc = nodus_client_listen(c, &k);
-    nodus_singleton_release();
-    if (rc != 0 && rc != NODUS_ERR_TIMEOUT) return 0;
-    if (rc == NODUS_ERR_TIMEOUT) {
-        QGP_LOG_WARN("NODUS_OPS", "nodus_ops_listen_v2: LISTEN timed out, installing callback anyway (soft-success)");
-    }
-
-    size_t token = 0;
-    listener_lock();
-    for (int i = 0; i < MAX_OPS_LISTENERS; i++) {
-        if (!g_listeners[i].active) {
-            g_listeners[i].token = g_next_token++;
-            g_listeners[i].key = k;
-            g_listeners[i].callback = NULL;
-            g_listeners[i].callback_v2 = callback;
-            g_listeners[i].user_data = user_data;
-            g_listeners[i].cleanup = cleanup;
-            g_listeners[i].active = true;
-            token = g_listeners[i].token;
-            break;
-        }
-    }
-    listener_unlock();
-    return token;
+    (void)key; (void)key_len; (void)callback; (void)user_data; (void)cleanup;
+    ops_removed("nodus_ops_listen_v2");
+    return 0;
 }
 
-void nodus_ops_cancel_listen(size_t token) {
-    nodus_key_t key;
-    nodus_ops_listen_cleanup_t cleanup_fn = NULL;
-    void *cleanup_data = NULL;
-    bool found = false;
+/* No listener can be registered any more, so there is none to cancel. */
+void nodus_ops_cancel_listen(size_t token) { (void)token; }
 
-    listener_lock();
-    for (int i = 0; i < MAX_OPS_LISTENERS; i++) {
-        if (g_listeners[i].active && g_listeners[i].token == token) {
-            key = g_listeners[i].key;
-            cleanup_fn = g_listeners[i].cleanup;
-            cleanup_data = g_listeners[i].user_data;
-            g_listeners[i].active = false;
-            found = true;
-            break;
-        }
-    }
-    listener_unlock();
+void nodus_ops_cancel_all(void) { }
 
-    if (found) {
-        nodus_client_t *c = nodus_singleton_get();
-        if (c && nodus_client_is_ready(c)) {
-            nodus_client_unlisten(c, &key);
-            nodus_singleton_release();
-        } else if (c) {
-            nodus_singleton_release();
-        }
-        if (cleanup_fn)
-            cleanup_fn(cleanup_data);
-    }
-}
+size_t nodus_ops_listen_count(void) { return 0; }
 
-void nodus_ops_cancel_all(void) {
-    /* Collect all active listeners under lock */
-    typedef struct {
-        nodus_key_t                 key;
-        nodus_ops_listen_cleanup_t  cleanup;
-        void                       *user_data;
-    } entry_t;
-    /* M-28: heap-allocate to avoid large stack frame (MAX_OPS_LISTENERS=1024) */
-    entry_t *entries = malloc(MAX_OPS_LISTENERS * sizeof(entry_t));
-    if (!entries) return;
-    int count = 0;
-
-    listener_lock();
-    for (int i = 0; i < MAX_OPS_LISTENERS; i++) {
-        if (g_listeners[i].active) {
-            entries[count].key = g_listeners[i].key;
-            entries[count].cleanup = g_listeners[i].cleanup;
-            entries[count].user_data = g_listeners[i].user_data;
-            count++;
-            g_listeners[i].active = false;
-        }
-    }
-    listener_unlock();
-
-    /* Unlisten + cleanup outside lock */
-    nodus_client_t *c = nodus_singleton_get();
-    for (int i = 0; i < count; i++) {
-        if (c && nodus_client_is_ready(c))
-            nodus_client_unlisten(c, &entries[i].key);
-        if (entries[i].cleanup)
-            entries[i].cleanup(entries[i].user_data);
-    }
-    if (c) nodus_singleton_release();
-    free(entries);
-}
-
-size_t nodus_ops_listen_count(void) {
-    size_t count = 0;
-    listener_lock();
-    for (int i = 0; i < MAX_OPS_LISTENERS; i++)
-        if (g_listeners[i].active) count++;
-    listener_unlock();
-    return count;
-}
-
-bool nodus_ops_is_listener_active(size_t token) {
-    bool active = false;
-    listener_lock();
-    for (int i = 0; i < MAX_OPS_LISTENERS; i++) {
-        if (g_listeners[i].token == token) {
-            active = g_listeners[i].active;
-            break;
-        }
-    }
-    listener_unlock();
-    return active;
-}
+bool nodus_ops_is_listener_active(size_t token) { (void)token; return false; }
 
 /* ── Presence ──────────────────────────────────────────────────── */
 
@@ -846,7 +361,6 @@ const char *nodus_ops_fingerprint(void) {
 
 #define LOG_TAG_CH "NODUS_OPS_CH"
 #define NODUS_OPS_CH_MAX_CONNS   32
-#define NODUS_OPS_CH_KEY_PREFIX  "dna:channel:nodes:"
 
 typedef struct {
     uint8_t           channel_uuid[NODUS_UUID_BYTES];
@@ -929,175 +443,15 @@ static int ch_pool_find_empty_locked(void) {
 }
 
 /**
- * Parse DHT announcement CBOR to extract node list.
- * Format: {"version": N, "nodes": [{"ip": "...", "port": N, "nid": <key>}, ...]}
- * Returns number of nodes parsed, or -1 on error.
- */
-typedef struct {
-    char     ip[64];
-    uint16_t port;
-} ch_node_info_t;
-
-static int ch_parse_dht_nodes(const uint8_t *data, size_t data_len,
-                                ch_node_info_t *nodes, int max_nodes) {
-    if (!data || data_len == 0 || !nodes || max_nodes <= 0) return -1;
-
-    cbor_decoder_t dec;
-    cbor_decoder_init(&dec, data, data_len);
-
-    /* Expect top-level map */
-    cbor_item_t item = cbor_decode_next(&dec);
-    if (item.type != CBOR_ITEM_MAP) return -1;
-    size_t map_count = item.count;
-
-    /* Find "nodes" key */
-    size_t nodes_array_len = 0;
-    bool found_nodes = false;
-    for (size_t i = 0; i < map_count; i++) {
-        cbor_item_t key_item = cbor_decode_next(&dec);
-        if (key_item.type == CBOR_ITEM_TSTR &&
-            key_item.tstr.len == 5 &&
-            memcmp(key_item.tstr.ptr, "nodes", 5) == 0) {
-            cbor_item_t arr = cbor_decode_next(&dec);
-            if (arr.type != CBOR_ITEM_ARRAY) return -1;
-            nodes_array_len = arr.count;
-            found_nodes = true;
-            break;
-        } else {
-            /* Skip value */
-            cbor_decode_skip(&dec);
-        }
-    }
-
-    if (!found_nodes) return -1;
-
-    int count = 0;
-    for (size_t n = 0; n < nodes_array_len && count < max_nodes; n++) {
-        cbor_item_t map_item = cbor_decode_next(&dec);
-        if (map_item.type != CBOR_ITEM_MAP) { cbor_decode_skip(&dec); continue; }
-        size_t node_map_count = map_item.count;
-
-        char ip[64] = {0};
-        uint16_t port = 0;
-
-        for (size_t m = 0; m < node_map_count; m++) {
-            cbor_item_t k = cbor_decode_next(&dec);
-            if (k.type == CBOR_ITEM_TSTR && k.tstr.len == 2 &&
-                memcmp(k.tstr.ptr, "ip", 2) == 0) {
-                cbor_item_t v = cbor_decode_next(&dec);
-                if (v.type == CBOR_ITEM_TSTR && v.tstr.len < sizeof(ip)) {
-                    memcpy(ip, v.tstr.ptr, v.tstr.len);
-                    ip[v.tstr.len] = '\0';
-                }
-            } else if (k.type == CBOR_ITEM_TSTR && k.tstr.len == 4 &&
-                       memcmp(k.tstr.ptr, "port", 4) == 0) {
-                cbor_item_t v = cbor_decode_next(&dec);
-                if (v.type == CBOR_ITEM_UINT)
-                    port = (uint16_t)v.uint_val;
-            } else {
-                cbor_decode_skip(&dec);
-            }
-        }
-
-        if (ip[0] && port > 0) {
-            memcpy(nodes[count].ip, ip, sizeof(ip));
-            nodes[count].port = port;
-            count++;
-        }
-    }
-
-    return count;
-}
-
-/**
- * Discover responsible nodes via DHT and connect to the first available.
- * Returns a connected nodus_ch_conn_t* or NULL.
- * Caller must NOT hold pool lock.
+ * Connect to a node that serves the channel. This looked the channel's nodes
+ * up in the old DHT (nodus_client_get), which is removed: the
+ * old messenger library cannot find a channel node any more, so it reports
+ * failure at once. Nothing is repaired here.
+ * Returns NULL. Caller must NOT hold pool lock.
  */
 static nodus_ch_conn_t *ch_pool_connect(const uint8_t channel_uuid[NODUS_UUID_BYTES]) {
-    const nodus_identity_t *id = nodus_singleton_identity();
-    if (!id) return NULL;
-
-    /* Build DHT key: "dna:channel:nodes:" + raw channel_uuid bytes
-     * (matches nodus_ring_announce_to_dht which hashes prefix + raw UUID) */
-    uint8_t key_input[256];
-    const char *prefix = NODUS_OPS_CH_KEY_PREFIX;
-    size_t prefix_len = strlen(prefix);
-    memcpy(key_input, prefix, prefix_len);
-    memcpy(key_input + prefix_len, channel_uuid, NODUS_UUID_BYTES);
-
-    /* Hash to get the DHT key (SHA3-512) */
-    nodus_key_t dht_key;
-    nodus_hash(key_input, prefix_len + NODUS_UUID_BYTES, &dht_key);
-
-    /* GET from DHT */
-    nodus_client_t *c = nodus_singleton_get();
-    if (!c || !nodus_client_is_ready(c)) {
-        if (c) nodus_singleton_release();
-        return NULL;
-    }
-
-    nodus_value_t *val = NULL;
-    int rc = nodus_client_get(c, &dht_key, &val);
-
-    ch_node_info_t nodes[8];
-    int node_count = 0;
-
-    if (rc == 0 && val && val->data && val->data_len > 0) {
-        node_count = ch_parse_dht_nodes(val->data, val->data_len, nodes, 8);
-        nodus_value_free(val);
-    }
-
-    /* Fallback: use current server IP with port 4003 */
-    if (node_count <= 0) {
-        QGP_LOG_INFO(LOG_TAG_CH, "No DHT nodes found, using fallback server");
-        node_count = 1;
-        /* Access current connected server from client config */
-        int idx = c->server_idx;
-        if (idx >= 0 && idx < c->config.server_count) {
-            memcpy(nodes[0].ip, c->config.servers[idx].ip, sizeof(nodes[0].ip));
-        } else {
-            memcpy(nodes[0].ip, c->config.servers[0].ip, sizeof(nodes[0].ip));
-        }
-        nodes[0].port = NODUS_DEFAULT_CH_PORT;
-    }
-
-    nodus_singleton_release();
-
-    /* Try each node until one connects */
-    for (int i = 0; i < node_count; i++) {
-        nodus_ch_conn_t *conn = calloc(1, sizeof(nodus_ch_conn_t));
-        if (!conn) continue;
-
-        rc = nodus_channel_init(conn, nodes[i].ip, nodes[i].port,
-                                  id, ch_pool_on_post, NULL);
-        if (rc != 0) {
-            free(conn);
-            continue;
-        }
-
-        /* Wire ring-changed callback so we auto-disconnect on ring change */
-        conn->on_ring_changed = ch_pool_on_ring_changed;
-        conn->ring_changed_data = NULL;
-
-        rc = nodus_channel_connect(conn);
-        if (rc != 0) {
-            nodus_channel_close(conn);
-            free(conn);
-            QGP_LOG_WARN(LOG_TAG_CH, "Failed to connect to %s:%u",
-                          nodes[i].ip, (unsigned)nodes[i].port);
-            continue;
-        }
-
-        /* Auto-subscribe so server pushes new posts to us */
-        nodus_ch_conn_subscribe(conn, channel_uuid);
-
-        QGP_LOG_INFO(LOG_TAG_CH, "Connected to channel node %s:%u",
-                      nodes[i].ip, (unsigned)nodes[i].port);
-        return conn;
-    }
-
-    QGP_LOG_ERROR(LOG_TAG_CH, "Failed to connect to any channel node");
+    (void)channel_uuid;
+    ops_removed("ch_pool_connect (channel node lookup)");
     return NULL;
 }
 
@@ -1459,257 +813,28 @@ void nodus_ops_ch_disconnect(const uint8_t channel_uuid[16]) {
 
 /* ── Media Operations ─────────────────────────────────────────────── */
 
-#define LOG_TAG_MEDIA "MEDIA_OPS"
-
-/* Context for multi-chunk progress aggregation */
-typedef struct {
-    nodus_ops_media_progress_cb user_cb;
-    void                       *user_data;
-    size_t                      chunk_offset;  /* bytes from previous chunks */
-    size_t                      total_bytes;   /* total data_len */
-} _media_progress_ctx_t;
-
-/* Internal TCP-level callback → aggregates chunk offset + TCP bytes */
-static void _media_tcp_progress(size_t tcp_sent, size_t tcp_total,
-                                 void *ctx) {
-    _media_progress_ctx_t *p = (_media_progress_ctx_t *)ctx;
-    if (p && p->user_cb) {
-        /* Estimate: TCP overhead is small, use data_len ratio.
-         * tcp_sent/tcp_total gives fraction of this chunk sent. */
-        size_t chunk_data_len = p->total_bytes - p->chunk_offset;
-        if (chunk_data_len > NODUS_OPS_MEDIA_CHUNK_SIZE)
-            chunk_data_len = NODUS_OPS_MEDIA_CHUNK_SIZE;
-        size_t chunk_sent = (tcp_total > 0)
-            ? (size_t)((double)tcp_sent / tcp_total * chunk_data_len)
-            : chunk_data_len;
-        p->user_cb(p->chunk_offset + chunk_sent, p->total_bytes, p->user_data);
-    }
-}
-
 int nodus_ops_media_put(const uint8_t content_hash[64],
                         const uint8_t *data, size_t data_len,
                         uint8_t media_type, bool encrypted, uint32_t ttl,
                         uint32_t start_chunk,
                         nodus_ops_media_progress_cb progress_cb,
                         void *progress_user_data) {
-    if (!content_hash || !data || data_len == 0) return -1;
-
-    nodus_client_t *c = nodus_singleton_get();
-    if (!c || !nodus_client_is_ready(c)) {
-        if (c) nodus_singleton_release();
-        return -1;
-    }
-
-    /* Dedup: check if already uploaded */
-    bool exists = false;
-    int rc = nodus_client_media_exists(c, content_hash, &exists);
-    if (rc == 0 && exists) {
-        QGP_LOG_INFO(LOG_TAG_MEDIA, "media already uploaded, skipping");
-        /* Report 100% progress for dedup case */
-        if (progress_cb) progress_cb(data_len, data_len, progress_user_data);
-        nodus_singleton_release();
-        return 0;
-    }
-
-    const nodus_identity_t *id = nodus_singleton_identity();
-    if (!id) {
-        nodus_singleton_release();
-        return -1;
-    }
-
-    uint32_t chunk_count = (uint32_t)((data_len + NODUS_OPS_MEDIA_CHUNK_SIZE - 1)
-                                       / NODUS_OPS_MEDIA_CHUNK_SIZE);
-
-    _media_progress_ctx_t pctx = {
-        .user_cb     = progress_cb,
-        .user_data   = progress_user_data,
-        .chunk_offset = 0,
-        .total_bytes = data_len,
-    };
-
-    const int max_retries = 3;
-
-    if (start_chunk > 0) {
-        QGP_LOG_INFO(LOG_TAG_MEDIA, "resuming from chunk %u/%u", start_chunk, chunk_count);
-    }
-
-    for (uint32_t i = 0; i < chunk_count; i++) {
-        size_t offset = (size_t)i * NODUS_OPS_MEDIA_CHUNK_SIZE;
-        size_t chunk_len = data_len - offset;
-        if (chunk_len > NODUS_OPS_MEDIA_CHUNK_SIZE)
-            chunk_len = NODUS_OPS_MEDIA_CHUNK_SIZE;
-
-        /* Skip already-sent chunks (resume) */
-        if (i < start_chunk) {
-            size_t skip_end = offset + chunk_len;
-            if (progress_cb) progress_cb(skip_end, data_len, progress_user_data);
-            continue;
-        }
-
-        const uint8_t *chunk_data = data + offset;
-        pctx.chunk_offset = offset;
-
-        /* Sign the chunk data */
-        nodus_sig_t sig;
-        if (nodus_sign(&sig, chunk_data, chunk_len, &id->sk) != 0) {
-            QGP_LOG_ERROR(LOG_TAG_MEDIA, "failed to sign chunk %u", i);
-            nodus_singleton_release();
-            return -1;
-        }
-
-        bool complete = false;
-        bool chunk_ok = false;
-
-        for (int attempt = 0; attempt <= max_retries; attempt++) {
-            if (attempt > 0) {
-                QGP_LOG_WARN(LOG_TAG_MEDIA, "retrying chunk %u/%u (attempt %d/%d)",
-                             i, chunk_count, attempt, max_retries);
-
-                /* Wait for reconnect if client disconnected */
-                nodus_singleton_release();
-                for (int wait = 0; wait < 10; wait++) {
-                    struct timespec ts = { .tv_sec = 1, .tv_nsec = 0 };
-                    nanosleep(&ts, NULL);
-                    c = nodus_singleton_get();
-                    if (c && nodus_client_is_ready(c)) break;
-                    if (c) nodus_singleton_release();
-                    c = NULL;
-                    QGP_LOG_DEBUG(LOG_TAG_MEDIA, "waiting for reconnect... (%d/10)", wait + 1);
-                }
-                if (!c || !nodus_client_is_ready(c)) {
-                    QGP_LOG_ERROR(LOG_TAG_MEDIA, "reconnect timeout, aborting upload");
-                    if (c) nodus_singleton_release();
-                    return -1;
-                }
-            }
-
-            rc = nodus_client_media_put(c, content_hash, i, chunk_count,
-                                        (uint64_t)data_len, media_type,
-                                        encrypted, ttl,
-                                        chunk_data, chunk_len,
-                                        &sig, &complete,
-                                        progress_cb ? _media_tcp_progress : NULL,
-                                        progress_cb ? &pctx : NULL);
-            if (rc == 0) {
-                chunk_ok = true;
-                break;
-            }
-            QGP_LOG_ERROR(LOG_TAG_MEDIA, "media_put chunk %u/%u failed: %d (attempt %d)",
-                          i, chunk_count, rc, attempt);
-        }
-
-        if (!chunk_ok) {
-            QGP_LOG_ERROR(LOG_TAG_MEDIA, "chunk %u/%u failed after %d retries, aborting",
-                          i, chunk_count, max_retries);
-            nodus_singleton_release();
-            return -1;
-        }
-
-        QGP_LOG_DEBUG(LOG_TAG_MEDIA, "uploaded chunk %u/%u (%zu bytes)%s",
-                      i, chunk_count, chunk_len, complete ? " [complete]" : "");
-
-        if (complete) break;
-    }
-
-    nodus_singleton_release();
-    QGP_LOG_INFO(LOG_TAG_MEDIA, "media upload done (%zu bytes, %u chunks)",
-                 data_len, chunk_count);
-    return 0;
+    (void)content_hash; (void)data; (void)data_len; (void)media_type;
+    (void)encrypted; (void)ttl; (void)start_chunk; (void)progress_cb;
+    (void)progress_user_data;
+    return ops_removed("nodus_ops_media_put");
 }
 
 int nodus_ops_media_get(const uint8_t content_hash[64],
                         uint8_t **data_out, size_t *data_len_out) {
-    if (!content_hash || !data_out || !data_len_out) return -1;
-
-    *data_out = NULL;
-    *data_len_out = 0;
-
-    nodus_client_t *c = nodus_singleton_get();
-    if (!c || !nodus_client_is_ready(c)) {
-        if (c) nodus_singleton_release();
-        return -1;
-    }
-
-    /* Fetch metadata */
-    nodus_media_meta_t meta;
-    int rc = nodus_client_media_get_meta(c, content_hash, &meta);
-    if (rc != 0) {
-        QGP_LOG_ERROR(LOG_TAG_MEDIA, "media_get_meta failed: %d", rc);
-        nodus_singleton_release();
-        return -1;
-    }
-
-    if (meta.total_size == 0 || meta.chunk_count == 0) {
-        QGP_LOG_ERROR(LOG_TAG_MEDIA, "invalid meta: size=%" PRIu64 " chunks=%u",
-                      meta.total_size, meta.chunk_count);
-        nodus_singleton_release();
-        return -1;
-    }
-
-    uint8_t *buf = malloc(meta.total_size);
-    if (!buf) {
-        QGP_LOG_ERROR(LOG_TAG_MEDIA, "malloc failed for %" PRIu64 " bytes",
-                      meta.total_size);
-        nodus_singleton_release();
-        return -1;
-    }
-
-    size_t total_written = 0;
-    for (uint32_t i = 0; i < meta.chunk_count; i++) {
-        uint8_t *chunk_data = NULL;
-        size_t chunk_len = 0;
-
-        rc = nodus_client_media_get_chunk(c, content_hash, i,
-                                          &chunk_data, &chunk_len);
-        if (rc != 0) {
-            QGP_LOG_ERROR(LOG_TAG_MEDIA, "media_get_chunk %u/%u failed: %d",
-                          i, meta.chunk_count, rc);
-            free(buf);
-            nodus_singleton_release();
-            return -1;
-        }
-
-        if (total_written + chunk_len > meta.total_size) {
-            QGP_LOG_ERROR(LOG_TAG_MEDIA, "chunk overflow: %zu + %zu > %" PRIu64,
-                          total_written, chunk_len, meta.total_size);
-            free(chunk_data);
-            free(buf);
-            nodus_singleton_release();
-            return -1;
-        }
-
-        memcpy(buf + total_written, chunk_data, chunk_len);
-        total_written += chunk_len;
-        free(chunk_data);
-    }
-
-    nodus_singleton_release();
-
-    *data_out = buf;
-    *data_len_out = total_written;
-    QGP_LOG_INFO(LOG_TAG_MEDIA, "media download done (%zu bytes, %u chunks)",
-                 total_written, meta.chunk_count);
-    return 0;
+    (void)content_hash;
+    if (data_out) *data_out = NULL;
+    if (data_len_out) *data_len_out = 0;
+    return ops_removed("nodus_ops_media_get");
 }
 
 int nodus_ops_media_exists(const uint8_t content_hash[64], bool *exists) {
-    if (!content_hash || !exists) return -1;
-
-    *exists = false;
-
-    nodus_client_t *c = nodus_singleton_get();
-    if (!c || !nodus_client_is_ready(c)) {
-        if (c) nodus_singleton_release();
-        return -1;
-    }
-
-    int rc = nodus_client_media_exists(c, content_hash, exists);
-    nodus_singleton_release();
-
-    if (rc != 0) {
-        QGP_LOG_ERROR(LOG_TAG_MEDIA, "media_exists failed: %d", rc);
-        return -1;
-    }
-
-    return 0;
+    (void)content_hash;
+    if (exists) *exists = false;
+    return ops_removed("nodus_ops_media_exists");
 }

@@ -18,6 +18,7 @@
 #include "nodus/nodus_types.h"
 #include "crypto/nodus_channel_crypto.h"
 #include "transport/nodus_ws.h"
+#include <stdatomic.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -332,9 +333,11 @@ typedef struct nodus_tcp_conn {
      * out_overflow: the connection is condemned — its output passed the
      *   ceiling or a frame could not be queued, or the owner asked
      *   (nodus_tcp_request_close). It takes no further send and is closed at
-     *   the end of the current nodus_tcp_poll, never inside the send path. */
+     *   the end of the current nodus_tcp_poll, never inside the send path.
+     *   Atomic: a sender sets it under the write lock while the poll thread
+     *   looks at it without that lock. */
     bool                   read_paused;
-    bool                   out_overflow;
+    _Atomic bool           out_overflow;
 
     /* Witness IPC socket of one core client session: the per-IP key of the
      * client's address, taken from the ipc_hello "ip" field by the witness
@@ -500,7 +503,7 @@ typedef struct nodus_tcp {
      * out_overflow_closed: lifetime count of connections closed this way. */
     size_t                    out_pause_bytes;
     size_t                    out_ceiling_bytes;
-    int                       out_overflow_count;
+    _Atomic int               out_overflow_count;   /* read like out_overflow */
     uint64_t                  out_overflow_closed;
 } nodus_tcp_t;
 

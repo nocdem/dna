@@ -76,12 +76,6 @@ typedef struct {
     uint16_t    tcp_port;
 } nodus_dht_peer_addr_t;
 
-/** The one kind of peer event consensus/nodus_cluster.c still reports; the DHT
- *  does not use it (see peer_seen in server/nodus_dht_backend.h). */
-typedef enum {
-    NODUS_DHT_PEER_ALIVE = 3
-} nodus_dht_peer_seen_t;
-
 /* ── The host view (DHT → core) ──────────────────────────────────── */
 
 /**

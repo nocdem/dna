@@ -3,24 +3,23 @@
  *
  * What it proves:
  *   - nodus_t2_decode / nodus_t1_decode refuse (-1) a frame in which any
- *     map repeats a key: top level ("a"), "a" ("val", "d", "name", t1 "id"),
- *     "r" ("val", "vals", "batch", t1 "id"), and array-entry maps ("vs" inside a
- *     batch entry, "d" inside a posts entry). Before the fix every repeat
- *     re-ran an allocation over the previous one and leaked it — on the
- *     server this is pre-auth (nodus_server.c decodes before its auth gate).
- *   - A heap field reachable from two maps is written once per frame:
- *     "ks" in "a" + "batch" in "r", "counts" + "batch", "val" in "a" and
- *     in "r" are refused (the "ks"+"batch" pair used to leave
- *     batch_key_count describing a different allocation than batch_vals,
- *     and nodus_t2_msg_free then walked batch_vals past its end).
+ *     map repeats a key: top level ("a"), "a" ("d", "name", t1 "id"),
+ *     "r" (t1 "id"), and array-entry maps ("d" inside a posts entry; "posts"
+ *     repeated in "r"). Before the fix every repeat re-ran an allocation over
+ *     the previous one and leaked it — on the server this is pre-auth
+ *     (nodus_server.c decodes before its auth gate).
+ *   - A heap field reachable from two maps is written once per frame: "fps"
+ *     in "a" + "ps" in "r" (both own pq_fps / pq_count) are refused in both
+ *     orders. This replaces the old "ks" + "batch" case, whose keys are gone.
  *   - A map with more than NODUS_MAP_MAX_KEYS text keys is refused, so the
  *     duplicate check can never be outrun.
- *   - nodus_value_deserialize refuses a non-NULL *val_out (leaving it
- *     untouched), a repeated key, and any "type" outside {1,2,3} — 259
- *     signs as 3 (low byte) but would miss every EXCLUSIVE check — and
- *     nodus_value_create refuses the same types.
  *   - Well-formed frames from this tree's own encoders still decode
- *     (value_changed, result_get_batch, ch_posts, t1 ping / pong).
+ *     (ch_posts, t1 ping / pong).
+ *   The cases for the keys of the old DHT ("val", "vals", "batch", "ks",
+ *   "counts") and for nodus_value_deserialize / nodus_value_create are gone
+ *   with those decoders and with core/nodus_value.c: the decoder no longer
+ *   reads those keys, so nothing is allocated for them. A repeated one is
+ *   still refused, like any repeated key of a recorded map.
  *
  * Leak coverage: every refused frame is decoded and freed
  * DUPKEY_ITERATIONS times; under ASan/LSan any allocation the refusal
@@ -36,7 +35,7 @@
 #include "protocol/nodus_tier1.h"
 #include "protocol/nodus_tier2.h"
 #include "protocol/nodus_cbor.h"
-#include "core/nodus_value.h"
+#include "core/nodus_map_keys.h"      /* NODUS_MAP_MAX_KEYS */
 #include "crypto/nodus_sign.h"
 #include "crypto/utils/qgp_log.h"
 
@@ -61,38 +60,6 @@ static uint8_t g_frame[65536];
 
 /* ── Fixtures ────────────────────────────────────────────────────── */
 
-/* A serialized value of the given type. Built without a signature — no
- * decoder under test verifies one. Returns heap bytes (caller frees). */
-static uint8_t *value_bytes(uint64_t type, const char *data, size_t *len_out) {
-    nodus_value_t v;
-    memset(&v, 0, sizeof(v));
-    nodus_hash((const uint8_t *)"dupkey:key", 10, &v.key_hash);
-    v.type = (nodus_value_type_t)type;
-    v.ttl = 3600;
-    v.value_id = 1;
-    v.seq = 1;
-    v.data = (uint8_t *)data;
-    v.data_len = strlen(data);
-    uint8_t *out = NULL;
-    if (nodus_value_serialize(&v, &out, len_out) != 0) return NULL;
-    return out;
-}
-
-static nodus_value_t *value_obj(const char *data) {
-    nodus_value_t *v = calloc(1, sizeof(*v));
-    if (!v) return NULL;
-    nodus_hash((const uint8_t *)"dupkey:key", 10, &v->key_hash);
-    v->type = NODUS_VALUE_EPHEMERAL;
-    v->ttl = 3600;
-    v->value_id = 1;
-    v->seq = 1;
-    v->data_len = strlen(data);
-    v->data = malloc(v->data_len);
-    if (!v->data) { free(v); return NULL; }
-    memcpy(v->data, data, v->data_len);
-    return v;
-}
-
 static void frame_head(cbor_encoder_t *e, size_t top_count,
                        const char *y, const char *method) {
     cbor_encoder_init(e, g_frame, sizeof(g_frame));
@@ -110,8 +77,7 @@ static void t2_expect(const char *name, size_t len, int want) {
         nodus_tier2_msg_t msg;
         int rc = nodus_t2_decode(g_frame, len, &msg);
         if (rc != want) ok = 0;
-        if (rc != 0 && (msg.value || msg.values || msg.data ||
-                        msg.batch_keys || msg.batch_vals || msg.ch_posts ||
+        if (rc != 0 && (msg.data || msg.ch_posts ||
                         msg.ch_name || msg.pq_fps))
             ok = 0;
         nodus_t2_msg_free(&msg);
@@ -131,22 +97,9 @@ static void t1_expect(const char *name, size_t len, int want) {
 
 /* ── Tier 2: repeated keys ───────────────────────────────────────── */
 
-static void test_t2_dup_val_in_args(void) {
-    size_t vlen = 0;
-    uint8_t *vb = value_bytes(NODUS_VALUE_EPHEMERAL, "v", &vlen);
-    cbor_encoder_t e;
-    frame_head(&e, 4, "q", "value_changed");
-    cbor_encode_cstr(&e, "a");
-    cbor_encode_map(&e, 2);
-    cbor_encode_cstr(&e, "val"); cbor_encode_bstr(&e, vb, vlen);
-    cbor_encode_cstr(&e, "val"); cbor_encode_bstr(&e, vb, vlen);
-    t2_expect("t2: repeated \"val\" in \"a\"", cbor_encoder_len(&e), -1);
-    free(vb);
-}
-
 static void test_t2_dup_d_in_args(void) {
     cbor_encoder_t e;
-    frame_head(&e, 4, "q", "put");
+    frame_head(&e, 4, "q", "ch_post");
     cbor_encode_cstr(&e, "a");
     cbor_encode_map(&e, 2);
     cbor_encode_cstr(&e, "d"); cbor_encode_bstr(&e, (const uint8_t *)"aaaa", 4);
@@ -165,173 +118,49 @@ static void test_t2_dup_name_in_args(void) {
 }
 
 static void test_t2_dup_top_level_a(void) {
-    size_t vlen = 0;
-    uint8_t *vb = value_bytes(NODUS_VALUE_EPHEMERAL, "v", &vlen);
     cbor_encoder_t e;
-    frame_head(&e, 5, "q", "value_changed");
-    cbor_encode_cstr(&e, "a");
-    cbor_encode_map(&e, 1);
-    cbor_encode_cstr(&e, "val"); cbor_encode_bstr(&e, vb, vlen);
-    cbor_encode_cstr(&e, "a");
-    cbor_encode_map(&e, 1);
-    cbor_encode_cstr(&e, "val"); cbor_encode_bstr(&e, vb, vlen);
-    t2_expect("t2: repeated top-level \"a\"", cbor_encoder_len(&e), -1);
-    free(vb);
-}
-
-static void test_t2_dup_val_in_result(void) {
-    size_t vlen = 0;
-    uint8_t *vb = value_bytes(NODUS_VALUE_PERMANENT, "v", &vlen);
-    cbor_encoder_t e;
-    frame_head(&e, 4, "r", "result");
-    cbor_encode_cstr(&e, "r");
-    cbor_encode_map(&e, 2);
-    cbor_encode_cstr(&e, "val"); cbor_encode_bstr(&e, vb, vlen);
-    cbor_encode_cstr(&e, "val"); cbor_encode_bstr(&e, vb, vlen);
-    t2_expect("t2: repeated \"val\" in \"r\"", cbor_encoder_len(&e), -1);
-    free(vb);
-}
-
-static void test_t2_val_in_args_and_result(void) {
-    size_t vlen = 0;
-    uint8_t *vb = value_bytes(NODUS_VALUE_PERMANENT, "v", &vlen);
-    cbor_encoder_t e;
-    frame_head(&e, 5, "r", "result");
-    cbor_encode_cstr(&e, "a");
-    cbor_encode_map(&e, 1);
-    cbor_encode_cstr(&e, "val"); cbor_encode_bstr(&e, vb, vlen);
-    cbor_encode_cstr(&e, "r");
-    cbor_encode_map(&e, 1);
-    cbor_encode_cstr(&e, "val"); cbor_encode_bstr(&e, vb, vlen);
-    t2_expect("t2: \"val\" in both \"a\" and \"r\"", cbor_encoder_len(&e), -1);
-    free(vb);
-}
-
-static void test_t2_dup_vals(void) {
-    size_t vlen = 0;
-    uint8_t *vb = value_bytes(NODUS_VALUE_EPHEMERAL, "v", &vlen);
-    cbor_encoder_t e;
-    frame_head(&e, 4, "r", "result");
-    cbor_encode_cstr(&e, "r");
-    cbor_encode_map(&e, 2);
-    cbor_encode_cstr(&e, "vals");
-    cbor_encode_array(&e, 2);
-    cbor_encode_bstr(&e, vb, vlen);
-    cbor_encode_bstr(&e, vb, vlen);
-    cbor_encode_cstr(&e, "vals");
-    cbor_encode_array(&e, 1);
-    cbor_encode_bstr(&e, vb, vlen);
-    t2_expect("t2: repeated \"vals\" in \"r\"", cbor_encoder_len(&e), -1);
-    free(vb);
-}
-
-static void enc_batch_entry(cbor_encoder_t *e, const nodus_key_t *k,
-                            const uint8_t *vb, size_t vlen, int vs_times) {
-    cbor_encode_map(e, (size_t)(1 + vs_times));
-    cbor_encode_cstr(e, "k"); cbor_encode_bstr(e, k->bytes, NODUS_KEY_BYTES);
-    for (int i = 0; i < vs_times; i++) {
-        cbor_encode_cstr(e, "vs");
-        cbor_encode_array(e, 1);
-        cbor_encode_bstr(e, vb, vlen);
+    frame_head(&e, 5, "q", "ch_post");
+    for (int r = 0; r < 2; r++) {
+        cbor_encode_cstr(&e, "a");
+        cbor_encode_map(&e, 1);
+        cbor_encode_cstr(&e, "d"); cbor_encode_bstr(&e, (const uint8_t *)"x", 1);
     }
+    t2_expect("t2: repeated top-level \"a\"", cbor_encoder_len(&e), -1);
 }
 
-static void test_t2_dup_batch(void) {
-    size_t vlen = 0;
-    uint8_t *vb = value_bytes(NODUS_VALUE_EPHEMERAL, "v", &vlen);
+/* "fps" (args) and "ps" (results) both own pq_fps / pq_count: a frame that
+ * carries both would let the second site write over the first one's
+ * allocation (t2_pq_owned, nodus_tier2.c). Both orders are refused. */
+static void test_t2_fps_and_ps(void) {
     nodus_key_t k;
-    nodus_hash((const uint8_t *)"bk", 2, &k);
-    cbor_encoder_t e;
-    frame_head(&e, 4, "r", "get_batch");
-    cbor_encode_cstr(&e, "r");
-    cbor_encode_map(&e, 2);
-    cbor_encode_cstr(&e, "batch");
-    cbor_encode_array(&e, 2);
-    enc_batch_entry(&e, &k, vb, vlen, 1);
-    enc_batch_entry(&e, &k, vb, vlen, 1);
-    cbor_encode_cstr(&e, "batch");
-    cbor_encode_array(&e, 1);
-    enc_batch_entry(&e, &k, vb, vlen, 1);
-    t2_expect("t2: repeated \"batch\" in \"r\"", cbor_encoder_len(&e), -1);
-    free(vb);
-}
-
-/* The refusal lands INSIDE an entry whose "vs" array is already allocated;
- * that slot must still be freed (LSan half of the case). */
-static void test_t2_dup_vs_in_batch_entry(void) {
-    size_t vlen = 0;
-    uint8_t *vb = value_bytes(NODUS_VALUE_EPHEMERAL, "v", &vlen);
-    nodus_key_t k;
-    nodus_hash((const uint8_t *)"bk", 2, &k);
-    cbor_encoder_t e;
-    frame_head(&e, 4, "r", "get_batch");
-    cbor_encode_cstr(&e, "r");
-    cbor_encode_map(&e, 1);
-    cbor_encode_cstr(&e, "batch");
-    cbor_encode_array(&e, 1);
-    enc_batch_entry(&e, &k, vb, vlen, 2);
-    t2_expect("t2: repeated \"vs\" inside a batch entry",
-              cbor_encoder_len(&e), -1);
-    free(vb);
-}
-
-/* "ks" (args) and "batch" (results) both own batch_keys/batch_key_count:
- * 3 keys in "ks" against a 1-slot batch_vals used to make msg_free walk
- * batch_vals[1..2] past its allocation. Both orders are refused. */
-static void test_t2_ks_and_batch(void) {
-    size_t vlen = 0;
-    uint8_t *vb = value_bytes(NODUS_VALUE_EPHEMERAL, "v", &vlen);
-    nodus_key_t k;
-    nodus_hash((const uint8_t *)"bk", 2, &k);
+    nodus_hash((const uint8_t *)"pq", 2, &k);
 
     for (int order = 0; order < 2; order++) {
         cbor_encoder_t e;
-        frame_head(&e, 5, "r", "get_batch");
+        frame_head(&e, 5, "r", "presence");
         for (int part = 0; part < 2; part++) {
             if ((part == 0) == (order == 0)) {
-                cbor_encode_cstr(&e, "r");
-                cbor_encode_map(&e, 1);
-                cbor_encode_cstr(&e, "batch");
-                cbor_encode_array(&e, 1);
-                enc_batch_entry(&e, &k, vb, vlen, 1);
-            } else {
                 cbor_encode_cstr(&e, "a");
                 cbor_encode_map(&e, 1);
-                cbor_encode_cstr(&e, "ks");
+                cbor_encode_cstr(&e, "fps");
                 cbor_encode_array(&e, 3);
                 for (int j = 0; j < 3; j++)
                     cbor_encode_bstr(&e, k.bytes, NODUS_KEY_BYTES);
+            } else {
+                cbor_encode_cstr(&e, "r");
+                cbor_encode_map(&e, 1);
+                cbor_encode_cstr(&e, "ps");
+                cbor_encode_array(&e, 1);
+                cbor_encode_map(&e, 2);
+                cbor_encode_cstr(&e, "fp");
+                cbor_encode_bstr(&e, k.bytes, NODUS_KEY_BYTES);
+                cbor_encode_cstr(&e, "pi"); cbor_encode_uint(&e, 1);
             }
         }
-        t2_expect(order == 0 ? "t2: \"batch\" then \"ks\" (count desync)"
-                             : "t2: \"ks\" then \"batch\" (count desync)",
+        t2_expect(order == 0 ? "t2: \"fps\" then \"ps\" (one owner per field)"
+                             : "t2: \"ps\" then \"fps\" (one owner per field)",
                   cbor_encoder_len(&e), -1);
     }
-    free(vb);
-}
-
-static void test_t2_counts_and_batch(void) {
-    size_t vlen = 0;
-    uint8_t *vb = value_bytes(NODUS_VALUE_EPHEMERAL, "v", &vlen);
-    nodus_key_t k;
-    nodus_hash((const uint8_t *)"bk", 2, &k);
-    cbor_encoder_t e;
-    frame_head(&e, 4, "r", "cnt_batch");
-    cbor_encode_cstr(&e, "r");
-    cbor_encode_map(&e, 2);
-    cbor_encode_cstr(&e, "counts");
-    cbor_encode_array(&e, 3);
-    for (int j = 0; j < 3; j++) {
-        cbor_encode_map(&e, 2);
-        cbor_encode_cstr(&e, "k"); cbor_encode_bstr(&e, k.bytes, NODUS_KEY_BYTES);
-        cbor_encode_cstr(&e, "c"); cbor_encode_uint(&e, 1);
-    }
-    cbor_encode_cstr(&e, "batch");
-    cbor_encode_array(&e, 1);
-    enc_batch_entry(&e, &k, vb, vlen, 1);
-    t2_expect("t2: \"counts\" and \"batch\" in one \"r\"",
-              cbor_encoder_len(&e), -1);
-    free(vb);
 }
 
 static void test_t2_dup_d_in_post(void) {
@@ -386,33 +215,8 @@ static void test_t2_key_cap(void) {
 /* ── Tier 2: honest frames still decode ──────────────────────────── */
 
 static void test_t2_wellformed(void) {
-    nodus_value_t *v0 = value_obj("zero");
-    nodus_value_t *v1 = value_obj("one");
-    nodus_key_t keys[2];
-    nodus_hash((const uint8_t *)"wk0", 3, &keys[0]);
-    nodus_hash((const uint8_t *)"wk1", 3, &keys[1]);
     size_t len = 0;
-
-    int rc = nodus_t2_value_changed(9, &keys[0], v0, g_frame, sizeof(g_frame), &len);
     nodus_tier2_msg_t msg;
-    int drc = rc == 0 ? nodus_t2_decode(g_frame, len, &msg) : -1;
-    CHECK(drc == 0 && msg.value && msg.value->data_len == 4 &&
-          memcmp(msg.value->data, "zero", 4) == 0,
-          "t2: value_changed round-trip");
-    if (drc == 0) nodus_t2_msg_free(&msg);
-
-    nodus_value_t *k0v[] = { v0, v1 };
-    nodus_value_t *k1v[] = { v1 };
-    nodus_value_t **per_key[] = { k0v, k1v };
-    size_t counts[] = { 2, 1 };
-    rc = nodus_t2_result_get_batch(10, keys, 2, per_key, counts,
-                                   g_frame, sizeof(g_frame), &len);
-    drc = rc == 0 ? nodus_t2_decode(g_frame, len, &msg) : -1;
-    CHECK(drc == 0 && msg.batch_key_count == 2 &&
-          msg.batch_val_counts[0] == 2 && msg.batch_val_counts[1] == 1 &&
-          nodus_key_cmp(&msg.batch_keys[1], &keys[1]) == 0,
-          "t2: result_get_batch round-trip");
-    if (drc == 0) nodus_t2_msg_free(&msg);
 
     static char body0[] = "first";
     static char body1[] = "second";
@@ -420,16 +224,13 @@ static void test_t2_wellformed(void) {
     memset(posts, 0, sizeof(posts));
     posts[0].received_at = 1; posts[0].body = body0; posts[0].body_len = 5;
     posts[1].received_at = 2; posts[1].body = body1; posts[1].body_len = 6;
-    rc = nodus_t2_ch_posts(11, posts, 2, g_frame, sizeof(g_frame), &len);
-    drc = rc == 0 ? nodus_t2_decode(g_frame, len, &msg) : -1;
+    int rc = nodus_t2_ch_posts(11, posts, 2, g_frame, sizeof(g_frame), &len);
+    int drc = rc == 0 ? nodus_t2_decode(g_frame, len, &msg) : -1;
     CHECK(drc == 0 && msg.ch_post_count == 2 &&
           msg.ch_posts[1].body_len == 6 &&
           memcmp(msg.ch_posts[1].body, "second", 6) == 0,
           "t2: ch_posts round-trip");
     if (drc == 0) nodus_t2_msg_free(&msg);
-
-    nodus_value_free(v0);
-    nodus_value_free(v1);
 }
 
 /* ── Tier 1 ──────────────────────────────────────────────────────── */
@@ -476,92 +277,13 @@ static void test_t1_wellformed(void) {
           "t1: pong round-trip");
 }
 
-/* ── nodus_value ─────────────────────────────────────────────────── */
-
-static void test_value_type_set(void) {
-    for (uint64_t t = 1; t <= 3; t++) {
-        size_t len = 0;
-        uint8_t *b = value_bytes(t, "ok", &len);
-        nodus_value_t *out = NULL;
-        int rc = b ? nodus_value_deserialize(b, len, &out) : -1;
-        CHECK(rc == 0 && out && (uint64_t)out->type == t,
-              "value: types 1/2/3 decode");
-        nodus_value_free(out);
-        free(b);
-    }
-
-    const uint64_t bad[] = { 0, 4, 259, 0x100000003ULL };
-    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-        /* serialize writes (uint64_t)val->type — encode the wide value
-         * directly instead, so 0x100000003 reaches the wire intact. */
-        cbor_encoder_t e;
-        cbor_encoder_init(&e, g_frame, sizeof(g_frame));
-        cbor_encode_map(&e, 3);
-        cbor_encode_cstr(&e, "type"); cbor_encode_uint(&e, bad[i]);
-        cbor_encode_cstr(&e, "ttl");  cbor_encode_uint(&e, 60);
-        cbor_encode_cstr(&e, "data"); cbor_encode_bstr(&e, (const uint8_t *)"x", 1);
-        nodus_value_t *out = NULL;
-        int rc = nodus_value_deserialize(g_frame, cbor_encoder_len(&e), &out);
-        CHECK(rc == -1 && out == NULL, "value: type outside {1,2,3} refused");
-    }
-
-    nodus_key_t k;
-    nodus_pubkey_t pk;
-    memset(&pk, 0x5A, sizeof(pk));
-    nodus_hash((const uint8_t *)"create", 6, &k);
-    nodus_value_t *made = NULL;
-    CHECK(nodus_value_create(&k, (const uint8_t *)"x", 1,
-                             (nodus_value_type_t)259, 60, 1, 1, &pk, &made) == -1 &&
-          made == NULL, "value: create refuses type 259");
-    CHECK(nodus_value_create(&k, (const uint8_t *)"x", 1,
-                             (nodus_value_type_t)0, 60, 1, 1, &pk, &made) == -1 &&
-          made == NULL, "value: create refuses type 0");
-}
-
-static void test_value_into_nonnull(void) {
-    size_t len = 0;
-    uint8_t *b = value_bytes(NODUS_VALUE_EPHEMERAL, "keep", &len);
-    nodus_value_t *first = NULL;
-    int rc = b ? nodus_value_deserialize(b, len, &first) : -1;
-    nodus_value_t *held = first;
-    int rc2 = b ? nodus_value_deserialize(b, len, &first) : 0;
-    CHECK(rc == 0 && rc2 == -1 && first == held,
-          "value: deserialize into non-NULL refused, pointer untouched");
-    nodus_value_free(first);
-    free(b);
-}
-
-static void test_value_dup_key(void) {
-    cbor_encoder_t e;
-    cbor_encoder_init(&e, g_frame, sizeof(g_frame));
-    cbor_encode_map(&e, 3);
-    cbor_encode_cstr(&e, "type"); cbor_encode_uint(&e, NODUS_VALUE_EPHEMERAL);
-    cbor_encode_cstr(&e, "data"); cbor_encode_bstr(&e, (const uint8_t *)"one", 3);
-    cbor_encode_cstr(&e, "data"); cbor_encode_bstr(&e, (const uint8_t *)"two", 3);
-    int ok = 1;
-    for (int i = 0; i < DUPKEY_ITERATIONS; i++) {
-        nodus_value_t *out = NULL;
-        if (nodus_value_deserialize(g_frame, cbor_encoder_len(&e), &out) != -1 ||
-            out != NULL)
-            ok = 0;
-    }
-    CHECK(ok, "value: repeated \"data\" refused");
-}
-
 int main(void) {
     QGP_LOG_INFO(LOG_TAG, "=== Nodus decoder duplicate-key tests ===");
 
-    test_t2_dup_val_in_args();
     test_t2_dup_d_in_args();
     test_t2_dup_name_in_args();
     test_t2_dup_top_level_a();
-    test_t2_dup_val_in_result();
-    test_t2_val_in_args_and_result();
-    test_t2_dup_vals();
-    test_t2_dup_batch();
-    test_t2_dup_vs_in_batch_entry();
-    test_t2_ks_and_batch();
-    test_t2_counts_and_batch();
+    test_t2_fps_and_ps();
     test_t2_dup_d_in_post();
     test_t2_dup_posts();
     test_t2_key_cap();
@@ -569,10 +291,6 @@ int main(void) {
 
     test_t1_dup();
     test_t1_wellformed();
-
-    test_value_type_set();
-    test_value_into_nonnull();
-    test_value_dup_key();
 
     QGP_LOG_INFO(LOG_TAG, "=== Results: %d passed, %d failed ===", passed, failed);
     return failed > 0 ? 1 : 0;

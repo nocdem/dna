@@ -1,9 +1,8 @@
 /**
  * Nodus — duplicate-key refusal for CBOR map decoders
  *
- * Shared by the protocol decoders (nodus_tier2.c), the client's reply decoders
- * (nodus_client.c) and the old DHT value's (nodus_value.c, whose header this
- * was a part of). No encoder in this tree writes the same key twice into one
+ * Shared by the protocol decoders (nodus_tier2.c) and the client's reply
+ * decoders (nodus_client.c). No encoder in this tree writes the same key twice into one
  * map, so a repeated key is always a malformed or hostile frame — and a decoder
  * that stores into one field per key would either overwrite (leaking a heap
  * field) or append twice (running a count past its allocation). Every text key

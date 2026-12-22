@@ -326,7 +326,14 @@ static nodus_server_t srv_a, srv_b;
  * Admission fixture: common test chain and validator role on both nodes.
  * Flags/environment: none. Existing per-process temporary dirs removed.
  * Delivery assertions still require a real authenticated cross-node session. */
-static void fixture_tick(nodus_chain_backend_t *b) { (void)b; }
+/* main asks for a presence sync now; the server does it on its own thread. */
+static atomic_bool sync_a, sync_b;
+static _Thread_local nodus_server_t *own_srv;       /* this thread's server */
+static void fixture_tick(nodus_chain_backend_t *b) {
+    (void)b;
+    if (own_srv && atomic_exchange(own_srv == &srv_a ? &sync_a : &sync_b, false))
+        own_srv->presence.last_sync = 0;
+}
 static bool fixture_pending(nodus_chain_backend_t *b) { (void)b; return false; }
 static bool fixture_open(nodus_chain_backend_t *b) { (void)b; return true; }
 static void fixture_status(nodus_chain_backend_t *b, nodus_t2_status_info_t *out) {
@@ -424,12 +431,20 @@ static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  init_cond = PTHREAD_COND_INITIALIZER;
 static bool srv_a_ready = false, srv_a_done = false;
 static bool srv_b_ready = false, srv_b_done = false;
+static bool peers_given = false;    /* main has written both cluster tables */
 
 static void srv_init_outcome(bool *done, bool *ready_flag, bool ready) {
     pthread_mutex_lock(&init_lock);
     *ready_flag = ready;
     *done = true;
     pthread_cond_broadcast(&init_cond);
+    pthread_mutex_unlock(&init_lock);
+}
+
+/* A server runs only once main has written its cluster table. */
+static void wait_peers_given(void) {
+    pthread_mutex_lock(&init_lock);
+    while (!peers_given) pthread_cond_wait(&init_cond, &init_lock);
     pthread_mutex_unlock(&init_lock);
 }
 
@@ -453,6 +468,8 @@ static void *srv_a_thread(void *arg) {
     }
     give_routing(&srv_a, &ops_a, routing_of_a);
     srv_init_outcome(&srv_a_done, &srv_a_ready, true);
+    wait_peers_given();
+    own_srv = &srv_a;
     nodus_server_run(&srv_a);
     nodus_server_close(&srv_a);
     snprintf(cmd, sizeof(cmd), "rm -rf %s", cfg.data_path); system(cmd);
@@ -479,6 +496,8 @@ static void *srv_b_thread(void *arg) {
     }
     give_routing(&srv_b, &ops_b, routing_of_b);
     srv_init_outcome(&srv_b_done, &srv_b_ready, true);
+    wait_peers_given();
+    own_srv = &srv_b;
     nodus_server_run(&srv_b);
     nodus_server_close(&srv_b);
     snprintf(cmd, sizeof(cmd), "rm -rf %s", cfg.data_path); system(cmd);
@@ -490,11 +509,11 @@ static void *srv_b_thread(void *arg) {
 typedef struct {
     uint8_t  received_data[65536];
     size_t   received_len;
-    volatile bool got_data;
-    volatile bool got_close;
+    atomic_bool got_data;
+    atomic_bool got_close;
     nodus_circuit_handle_t *inbound_handle;
     nodus_key_t inbound_peer_fp;
-    volatile bool got_inbound;
+    atomic_bool got_inbound;
 } ctx_t;
 
 static void on_data_cb(nodus_circuit_handle_t *h, const uint8_t *d, size_t n, void *u) {
@@ -509,10 +528,10 @@ static void on_inbound_cb(struct nodus_client *cl, const nodus_key_t *peer_fp,
     ctx_t *c = (ctx_t *)u;
     c->inbound_peer_fp = *peer_fp;
     c->inbound_handle = h;
-    c->got_inbound = true;
     nodus_circuit_attach(h, on_data_cb, on_close_cb, u);
+    c->got_inbound = true;          /* last: main uses the handle after it */
 }
-static bool wait_for(volatile bool *flag, int timeout_ms) {
+static bool wait_for(atomic_bool *flag, int timeout_ms) {
     int e = 0; while (!*flag && e < timeout_ms) { struct timespec t = {0, 10*1000*1000}; nanosleep(&t, NULL); e += 10; }
     return *flag;
 }
@@ -566,7 +585,6 @@ int main(void) {
     bool ready = srv_a_ready && srv_b_ready;
     pthread_mutex_unlock(&init_lock);
     if (!ready) { FAIL("servers not ready"); return 1; }
-    struct timespec settle = {0, 200*1000*1000}; nanosleep(&settle, NULL);
 
     /* Manually cluster-peer the two servers (ALIVE state, no heartbeat wait) */
     nodus_cluster_add_peer(&srv_a.cluster, &srv_b.identity.node_id,
@@ -578,6 +596,10 @@ int main(void) {
                             "127.0.0.1", 16000, 16002);
     srv_b.cluster.peers[0].state = NODUS_NODE_ALIVE;
     srv_b.cluster.peers[0].last_seen = (uint64_t)time(NULL);
+    pthread_mutex_lock(&init_lock);
+    peers_given = true;
+    pthread_cond_broadcast(&init_cond);
+    pthread_mutex_unlock(&init_lock);
 
     /* Two user identities */
     nodus_identity_t id_u1, id_u2;
@@ -614,8 +636,8 @@ int main(void) {
 
     /* Force immediate presence_sync broadcast from both servers by resetting last_sync.
      * The server main loop calls nodus_presence_tick() every iteration. */
-    srv_a.presence.last_sync = 0;
-    srv_b.presence.last_sync = 0;
+    atomic_store(&sync_a, true);
+    atomic_store(&sync_b, true);
 
     /* ── User2 registers inbound callback ───────────────────────── */
     ctx_t ctx_u2; memset(&ctx_u2, 0, sizeof(ctx_u2));

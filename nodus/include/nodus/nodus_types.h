@@ -109,22 +109,10 @@ extern "C" {
 #define NODUS_SESSION_TOKEN_LEN 32
 #define NODUS_NONCE_LEN         32
 
-/* DHT value limits */
+/* Value limits still named by nodus_server.c (the response buffer and the
+ * channel-post block) and by the old messenger library. */
 #define NODUS_DEFAULT_TTL       604800      /* 7 days in seconds */
-#define NODUS_PERMANENT_TTL     0           /* 0 = never expires */
 #define NODUS_MAX_VALUE_SIZE    (4 * 1024 * 1024)   /* 4 MB value payload */
-#define NODUS_MAX_VALUES_PER_OWNER 10000
-
-/* get_all response caps — DoS protection. Row cap aligns with the
- * per-message wire cap; byte cap bounds memory when many writers store
- * large values under one key. Both enforced in nodus_storage_get_all. */
-#define NODUS_GET_ALL_MAX_ROWS   10000
-#define NODUS_GET_ALL_MAX_BYTES  (16 * 1024 * 1024)  /* 16 MB */
-
-/* Paged get_all (opt-in): one page carries at most this many SERIALIZED
- * value bytes (NODUS_VALUE_SERIALIZED_EST, core/nodus_storage.h); a single
- * row larger than the budget is returned alone. Operator 2026-10-01: 2 MB. */
-#define NODUS_GET_ALL_PAGE_MAX_BYTES (2 * 1024 * 1024)  /* 2 MiB */
 
 /* Channel limits */
 #define NODUS_UUID_BYTES        16          /* UUID v4 */
@@ -132,24 +120,15 @@ extern "C" {
 #define NODUS_CHANNEL_RETENTION (7 * 86400) /* 7 days */
 #define NODUS_MAX_HINTED_POSTS  1000
 #define NODUS_HINTED_RETRY_SEC  60
-#define NODUS_HINT_MAX_RETRIES  3       /* Delete hint after N failed delivery attempts */
 #define NODUS_HINTED_TTL_SEC    86400       /* 24h */
 #define NODUS_MAX_CH_SESSIONS   1024        /* Max channel TCP 4003 connections (must match NODUS_TCP_MAX_CONNS) */
-
-/* Rate limiting defaults */
-#define NODUS_RATE_PUTS_PER_MIN  60
 
 /* Cluster heartbeat */
 #define NODUS_CLUSTER_HEARTBEAT_SEC 10
 #define NODUS_CLUSTER_SUSPECT_SEC   30
 
-/* DHT replication */
-#define NODUS_ROUTING_STALE_SEC    3600    /* 1 hour — filter stale entries in find_closest */
-#define NODUS_BUCKET_REFRESH_SEC   900     /* 15 min — bucket refresh via FIND_NODE */
-#define NODUS_REPUBLISH_SEC        600     /* 10 min — periodic republish cycle */
-#define NODUS_MEDIA_REPUBLISH_SEC  14400   /* 4 hours */
-#define NODUS_REPUBLISH_BATCH      5       /* Values per main loop tick during republish */
-#define NODUS_CLEANUP_SEC          3600    /* 1 hour — storage cleanup interval */
+/* Housekeeping intervals */
+#define NODUS_CLEANUP_SEC         3600    /* 1 hour — storage cleanup interval */
 #define NODUS_WAL_CHECKPOINT_SEC   300     /* 5 min — WAL checkpoint interval */
 #define NODUS_VACUUM_SEC           3600    /* 1 hour — incremental vacuum interval */
 #define NODUS_STATS_DUMP_SEC       300     /* 5 min — send diagnostics dump interval */
@@ -183,28 +162,11 @@ extern "C" {
  *            nodus_tcp.c keeps the ceiling above PAUSE + one maximal frame. */
 #define NODUS_CLIENT_OUT_PAUSE_BYTES    ((size_t)1 * 1024 * 1024)
 #define NODUS_CLIENT_OUT_CEILING_BYTES  ((size_t)12 * 1024 * 1024)
-#define NODUS_HINT_OFFLINE_SKIP_SEC 3600   /* 1 hour — skip hinted handoff for long-offline peers */
-#define NODUS_REPLICATION_MIN      3      /* Min successful sends before skipping hinted handoff */
-
-/* Iterative Kademlia FIND_NODE lookup engine (UDP-based). Replaces the
- * old TCP FIND_VALUE state machine. Values are fetched via BF forward
- * over TCP after FIND_NODE discovers the K-closest peers. */
-#define NODUS_LOOKUP_MAX_INFLIGHT      32      /* Max concurrent iterative lookups */
-#define NODUS_LOOKUP_TIMEOUT_MS        10000   /* Overall per-lookup timeout */
-#define NODUS_LOOKUP_QUERY_TIMEOUT_MS  3000    /* Per-UDP-query timeout */
-#define NODUS_LOOKUP_MAX_CANDIDATES    128     /* Shortlist size (K*16) */
-#define NODUS_LOOKUP_MAX_QUERIED       128     /* Visited/queried set size */
-#define NODUS_LOOKUP_CONVERGE_ROUNDS   3       /* Rounds with unchanged closest_k → done */
-#define NODUS_UDP_MAX_VALUE_SIZE       1200    /* Max value size to return via UDP */
-
-#define NODUS_SV_MAX_PER_SEC       200     /* Rate limit inter-node STORE_VALUE */
-#define NODUS_FV_MAX_PER_SEC       100     /* Rate limit UDP FIND_VALUE responses */
 
 /* Wire array count caps (HIGH-13: prevent OOM from untrusted CBOR counts) */
 #define NODUS_MAX_WIRE_FPS         1000    /* Max fingerprints per message */
-#define NODUS_MAX_WIRE_VALUES      10000   /* Max values per message */
 #define NODUS_MAX_WIRE_POSTS       10000   /* Max channel posts per message */
-#define NODUS_MAX_BATCH_KEYS       32      /* Max keys per get_batch request */
+#define NODUS_MAX_BATCH_KEYS       32      /* Cap still read by messenger (dna_engine_wall.c, nodus_ops.c) */
 
 /* Tier 3: Witness/BFT consensus (DNAC) */
 #define NODUS_T3_MAX_WITNESSES      128

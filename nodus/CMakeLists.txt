@@ -136,10 +136,6 @@ endif()
 # ── Nodus library sources ───────────────────────────────────────────
 # Client SDK + protocol + crypto: all platforms (TCP is cross-platform)
 set(NODUS_SOURCES
-    # Core
-    # The value of the old DHT: only the client library's old methods use it
-    src/core/nodus_value.c
-
     # DHT record core: pure functions, all platforms and the browser module
     src/kad/kad_record.c
     # DHT client wire (M5 dput, M6 dget): pure functions, all platforms and
@@ -1618,11 +1614,6 @@ add_executable(test_wire tests/test_wire.c)
 target_link_libraries(test_wire nodus)
 add_test(NAME test_wire COMMAND test_wire)
 
-# Value test (needs extra nodus for circular dep: dsa -> qgp_randombytes -> nodus)
-add_executable(test_value tests/test_value.c)
-target_link_libraries(test_value nodus dsa nodus)
-add_test(NAME test_value COMMAND test_value)
-
 # DHT record core (src/kad/kad_record.c): byte vectors, signature context,
 # CBOR strictness, lifetime rule, reader's check, selection rule, distance.
 # No network, no files, no clock.
@@ -1740,12 +1731,6 @@ add_executable(test_tier2 tests/test_tier2.c)
 target_link_libraries(test_tier2 nodus dsa nodus)
 add_test(NAME test_tier2 COMMAND test_tier2)
 
-# The old DHT's client methods, own / pg / after / more / next wire (the
-# client library keeps its side for now). In-process, no sockets.
-add_executable(test_tier2_owner_page tests/test_tier2_owner_page.c)
-target_link_libraries(test_tier2_owner_page nodus dsa nodus)
-add_test(NAME test_tier2_owner_page COMMAND test_tier2_owner_page)
-
 # Split item 29: an answer of the DHT reaches only the session generation
 # that asked (DHT guard, core guard, both). In-process, no sockets, no file.
 add_executable(test_origin_gen tests/test_origin_gen.c)
@@ -1829,20 +1814,6 @@ target_compile_definitions(test_client_validator_list PRIVATE
                            NODUS_CLIENT_TEST_SEAM=1)
 add_test(NAME test_client_validator_list COMMAND test_client_validator_list)
 
-# DHT Package A (client): nodus_client_get_owner / nodus_client_get_all_page /
-# nodus_client_get_batch_ex reply handling — absent "more" = legacy
-# (completeness unknown; empty legacy = UNAVAILABLE), rows <= cursor / of
-# other owners / of other keys dropped, UNAVAILABLE and STALE surfaced, an
-# error without a valid code = PROTOCOL_ERROR, get_batch "u" surfaced. Same seam
-# as test_client_dup_array (nodus_client.c compiled into the test with
-# NODUS_CLIENT_TEST_SEAM=1; in-process, no sockets).
-add_executable(test_client_get_owner_page tests/test_client_get_owner_page.c
-               src/client/nodus_client.c)
-target_link_libraries(test_client_get_owner_page nodus dsa nodus)
-target_compile_definitions(test_client_get_owner_page PRIVATE
-                           NODUS_CLIENT_TEST_SEAM=1)
-add_test(NAME test_client_get_owner_page COMMAND test_client_get_owner_page)
-
 # C-07 / C-08: the pending-slot allocators (an allocation failure must not
 # publish the slot) and the channel client's duplicate-reply guard. Same seam
 # as test_client_dup_array (nodus_client.c compiled into the test with
@@ -1894,11 +1865,6 @@ set_tests_properties(test_circuit_cross_live PROPERTIES RUN_SERIAL TRUE)
 add_executable(circuit_latency_probe tests/circuit_latency_probe.c)
 target_link_libraries(circuit_latency_probe nodus dsa nodus pthread)
 
-# Media Tier 2 protocol test
-add_executable(test_media_tier2 tests/test_media_tier2.c)
-target_link_libraries(test_media_tier2 nodus dsa nodus)
-add_test(NAME test_media_tier2 COMMAND test_media_tier2)
-
 # Tier 3 protocol test (BFT CBOR)
 add_executable(test_tier3 tests/test_tier3.c)
 target_link_libraries(test_tier3 nodus dsa nodus)
@@ -1936,25 +1902,6 @@ add_test(NAME test_client_pin COMMAND test_client_pin)
 add_executable(test_client_spend_status tests/test_client_spend_status.c)
 target_link_libraries(test_client_spend_status nodus dsa kem nodus pthread)
 add_test(NAME test_client_spend_status COMMAND test_client_spend_status)
-
-# nodus_client_get_all_page_strict_many (web 0.1.73): every strict page
-# request in flight before the first reply is awaited; replies routed by
-# txn (the fake answers in reverse order, and only once it holds every
-# request of a case); per-item TIMEOUT / UNAVAILABLE / undecodable /
-# legacy kept apart. Real client vs a fake server on 127.0.0.1:0
-# (test_client_spend_status.c's fake pattern). Default build, no
-# environment.
-add_executable(test_client_pipeline tests/test_client_pipeline.c)
-target_link_libraries(test_client_pipeline nodus dsa kem nodus pthread)
-add_test(NAME test_client_pipeline COMMAND test_client_pipeline)
-
-# Strict GET / GET_ALL (Nodus Connect web design rev 5 §6.4 F1): a value
-# the node sent that does not decode is NODUS_ERR_PROTOCOL_ERROR / counted
-# as undecodable, never "not found"; the lenient calls are unchanged. Real
-# client vs a fake server on 127.0.0.1:0 (test_client_pin.c's fake pattern).
-add_executable(test_client_strict_get tests/test_client_strict_get.c)
-target_link_libraries(test_client_strict_get nodus dsa kem nodus pthread)
-add_test(NAME test_client_strict_get COMMAND test_client_strict_get)
 
 # O15C-D — request/result correlation: a response never reaches the
 # wrong request, and a reply to an abandoned request is not captured.
@@ -5074,24 +5021,25 @@ endif()
 add_subdirectory(tests/bench)
 
 # ── Fuzz targets (libFuzzer, opt-in, default OFF) ────────────────────
-# Web Connect package NC-5: the tier-2 reply decode, the CBOR decoder and
-# the signed-value decode a browser client runs on bytes a node sends.
+# Web Connect package NC-5: the tier-2 reply decode and the CBOR decoder a
+# browser client runs on bytes a node sends; fuzz_kad: the DHT's messages and
+# signed records, from a node and from a client.
 # Needs clang and its OWN build directory — the whole `nodus` library is
 # compiled with -fsanitize=fuzzer-no-link,address so libFuzzer sees
 # coverage inside the decoders, not only in the harness:
 #   mkdir build-fuzz && cd build-fuzz
-#   CC=clang cmake -DNODUS_FUZZ=ON .. && make fuzz_t2_decode fuzz_cbor fuzz_value fuzz_seed_gen
+#   CC=clang CXX=clang++ cmake -DNODUS_FUZZ=ON .. && make fuzz_t2_decode fuzz_cbor fuzz_kad fuzz_seed_gen
 # Nothing here is registered with ctest. Usage, seeds, the wasm32 build and
 # what these targets cannot find: tests/fuzz/README.md.
 option(NODUS_FUZZ "Build libFuzzer fuzz targets (requires clang)" OFF)
 if(NODUS_FUZZ)
     if(NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
-        message(FATAL_ERROR "NODUS_FUZZ requires clang: CC=clang cmake -DNODUS_FUZZ=ON ..")
+        message(FATAL_ERROR "NODUS_FUZZ requires clang: CC=clang CXX=clang++ cmake -DNODUS_FUZZ=ON ..")
     endif()
     set(NODUS_FUZZ_FLAGS -fsanitize=fuzzer-no-link,address -fno-omit-frame-pointer -g -O1)
     target_compile_options(nodus PRIVATE ${NODUS_FUZZ_FLAGS})
 
-    foreach(_fuzz_target fuzz_t2_decode fuzz_cbor fuzz_value)
+    foreach(_fuzz_target fuzz_t2_decode fuzz_cbor fuzz_kad)
         add_executable(${_fuzz_target} tests/fuzz/${_fuzz_target}.c)
         target_compile_options(${_fuzz_target} PRIVATE
             -fsanitize=fuzzer,address -fno-omit-frame-pointer -g -O1 -Wall -Wextra)
@@ -5106,5 +5054,5 @@ if(NODUS_FUZZ)
     target_link_options(fuzz_seed_gen PRIVATE -fsanitize=address)
     target_link_libraries(fuzz_seed_gen nodus dsa nodus)
 
-    message(STATUS "NODUS_FUZZ=ON: fuzz_t2_decode fuzz_cbor fuzz_value fuzz_seed_gen")
+    message(STATUS "NODUS_FUZZ=ON: fuzz_t2_decode fuzz_cbor fuzz_kad fuzz_seed_gen")
 endif()

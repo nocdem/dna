@@ -45,7 +45,7 @@
  * the DHT. The orchestrator checks the object file with `nm -u`:
  *   nc_put, nc_profile_publish, nc_request_send, nc_request_accept,
  *   nc_request_cancel, nc_salt_sync, nc_contactlist_add, nc_outbox_publish,
- *   nc_ack_publish, nodus_client_put, nodus_client_put_ex, and any other
+ *   nc_ack_publish, nodus_client_dput, and any other
  *   *_publish / *_send / *_accept / *_cancel / *_add / *_sync function.
  *
  * Copyright (c) 2026 nocdem

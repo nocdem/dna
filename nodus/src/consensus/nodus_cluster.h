@@ -70,12 +70,8 @@ void nodus_cluster_add_peer(nodus_cluster_t *cluster,
  * on it, so two seeds that hash alike become one peer.
  *
  * Derived from "ip:udp_port". Deriving it from the IP alone collapsed
- * every co-located seed onto a single entry: the heartbeat then reached
- * one peer, the only cluster-side `nodus_routing_insert` (that peer's
- * ALIVE transition) filled one routing slot, and
- * `nodus_server_replicate_value` replicated every DHT value to exactly
- * one node — which starved a joining witness's `nodus:pk` registry entry
- * and left it stuck in bootstrap DISCOVER. See nodus/BUGS.md (O15B.1).
+ * every co-located seed onto a single entry, so the heartbeat reached
+ * one peer only. See nodus/BUGS.md (O15B.1).
  *
  * Process-local: nothing derived here is written to a database, sent on
  * the wire, or used in consensus.

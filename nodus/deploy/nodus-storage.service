@@ -1,6 +1,6 @@
 # Nodus split S6 — the DHT / STORAGE of a three-process node (decision
 # docs/plans/decisions/2026-10-01-nodus-component-split.md items 7, 10, 16,
-# 19): nodus.db, channels.db, routing, replication and its own outbound
+# 19): the DHT file (dht.db), routing, replication and its own outbound
 # 4002 dials; listens only on <data_path>/storage.sock (no TCP/UDP port of
 # its own). Reads the identity core created and never writes it (item 10).
 #

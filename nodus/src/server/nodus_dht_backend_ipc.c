@@ -604,16 +604,6 @@ static void ipcd_close(nodus_dht_backend_t *b) {
     free(ib);
 }
 
-static void ipcd_peer_seen(nodus_dht_backend_t *b, nodus_dht_peer_seen_t kind,
-                           const nodus_key_t *node_id, const char *ip,
-                           uint16_t udp_port, uint16_t tcp_port) {
-    (void)b; (void)kind; (void)node_id; (void)ip; (void)udp_port; (void)tcp_port;
-}
-
-static void ipcd_peer_dead(nodus_dht_backend_t *b, const nodus_key_t *node_id) {
-    (void)b; (void)node_id;
-}
-
 static const nodus_dht_backend_ops_t ipc_ops = {
     .client_frame     = ipcd_client_frame,
     .inter_frame      = ipcd_inter_frame,
@@ -625,8 +615,6 @@ static const nodus_dht_backend_ops_t ipc_ops = {
     .tick             = ipcd_tick,
     .stop             = ipcd_stop,
     .close            = ipcd_close,
-    .peer_seen        = ipcd_peer_seen,
-    .peer_dead        = ipcd_peer_dead,
 };
 
 void nodus_dht_backend_ipc_test_set_caps(nodus_dht_backend_t *b,

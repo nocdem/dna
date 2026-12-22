@@ -10,11 +10,15 @@
  * and a realloc under the other thread's write crashed the process. Found by
  * the Nodus Connect fault matrix under load (nodus/BUGS.md).
  *
- * How: a fake node (nodus_tcp on its own thread) answers hello / auth / put
- * and counts every PUT by its txn id. SENDERS threads each issue PUTS large
- * PUTs (PAYLOAD bytes — far above one write(2), so the read thread's drain
- * gets work) through one connected client. Every put must return 0, every
- * txn must arrive exactly once, and the total must be SENDERS * PUTS.
+ * How: a fake node (nodus_tcp on its own thread) answers every dput with a
+ * STORED answer and counts every dput by its txn id. SENDERS threads each
+ * issue PUTS large dputs (a signed record with a PAYLOAD-byte body — far
+ * above one write(2), so the read thread's drain gets work) through one
+ * connected client. Every dput must return 0 with the STORED outcome, every
+ * txn must arrive exactly once, and the total must be SENDERS * PUTS * ROUNDS.
+ * (The old put call this test used is removed with the old DHT; dput is the
+ * staying request that carries a large body. The race under test is in the
+ * transport's write path, which is the same for every request.)
  *
  * Handshake (4001 plan 4.2, step 7): the fake node is a secret-connection
  * responder (nodus_test_session.h) and the client carries its fingerprint and
@@ -49,6 +53,9 @@
 #define PAYLOAD   (192 * 1024)
 #define MAX_TXN   4096
 #define FAKE_BUF  4096
+/* The client's request timeout and the timeout every dput is given (dput
+ * would otherwise use its own default, NODUS_DPUT_TIMEOUT_MS). */
+#define REQUEST_TIMEOUT_MS 20000
 
 static int g_pass, g_fail;
 #define CHECK(cond, name) do { \
@@ -71,18 +78,21 @@ static struct {
 static void on_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
                      size_t len, void *ctx) {
     (void)ctx;
-    nodus_tier2_msg_t msg;
-    memset(&msg, 0, sizeof(msg));
-    if (nodus_t2_decode(payload, len, &msg) != 0) { nodus_t2_msg_free(&msg); return; }
+    kad_cw_peek_t pk;
+    if (kad_cw_peek(payload, len, &pk) != KAD_OK || pk.type != 'q' || !pk.is_put)
+        return;
+    atomic_fetch_add(&g_fake.puts, 1);
+    if (pk.txn < MAX_TXN) atomic_fetch_add(&g_fake.seen[pk.txn], 1);
+    else atomic_fetch_add(&g_fake.out_of_range, 1);
+    kad_cw_put_ans_t ans;
+    memset(&ans, 0, sizeof(ans));
+    ans.txn = pk.txn;
+    ans.code = KAD_PUT_STORED;
+    ans.ack = 1;
+    ans.asked = 1;
     size_t out = 0;
-    if (strcmp(msg.method, "put") == 0) {
-        atomic_fetch_add(&g_fake.puts, 1);
-        if (msg.txn_id < MAX_TXN) atomic_fetch_add(&g_fake.seen[msg.txn_id], 1);
-        else atomic_fetch_add(&g_fake.out_of_range, 1);
-        if (nodus_t2_put_ok(msg.txn_id, g_fake.buf, FAKE_BUF, &out) == 0)
-            nodus_tcp_send(conn, g_fake.buf, out);
-    }
-    nodus_t2_msg_free(&msg);
+    if (kad_cw_put_ans_encode(&ans, g_fake.buf, FAKE_BUF, &out) == 0)
+        nodus_tcp_send(conn, g_fake.buf, out);
 }
 
 static void *fake_thread(void *arg) {
@@ -92,23 +102,30 @@ static void *fake_thread(void *arg) {
 }
 
 typedef struct {
-    nodus_client_t *client;
-    int             failures;
+    nodus_client_t         *client;
+    const nodus_identity_t *id;
+    int                     failures;
 } sender_t;
 
 static void *sender_fn(void *arg) {
     sender_t *s = (sender_t *)arg;
     uint8_t *data = malloc(PAYLOAD);
     if (!data) { s->failures = PUTS; return NULL; }
-    nodus_key_t key;
-    nodus_sig_t sig;
-    memset(&sig, 0, sizeof(sig));
     for (int i = 0; i < PUTS; i++) {
         memset(data, (int)(i & 0xff), PAYLOAD);
-        memset(&key, (int)(i + 1), sizeof(key));
-        if (nodus_client_put_ex(s->client, &key, data, PAYLOAD,
-                                NODUS_VALUE_EPHEMERAL, 60, 1, (uint64_t)i + 1,
-                                &sig, 0) != 0)
+        kad_record_t r;
+        memset(&r, 0, sizeof(r));
+        r.kind = KAD_KIND_OWNED;
+        snprintf((char *)r.label, sizeof(r.label), "concurrent-%d", i);
+        r.pk = s->id->pk;
+        r.seq = (uint64_t)i + 1;
+        r.end = nodus_time_now() + 3600;
+        r.body = data;
+        r.body_len = PAYLOAD;
+        nodus_dput_result_t res;
+        if (kad_record_sign(&r, &s->id->sk) != 0 ||
+            nodus_client_dput(s->client, &r, REQUEST_TIMEOUT_MS, &res) != 0 ||
+            res.outcome != NODUS_DPUT_STORED)
             s->failures++;
     }
     free(data);
@@ -145,7 +162,7 @@ int main(void) {
     cfg.servers[0].port = g_fake.tcp->port;
     cfg.server_count = 1;
     cfg.connect_timeout_ms = 3000;
-    cfg.request_timeout_ms = 20000;
+    cfg.request_timeout_ms = REQUEST_TIMEOUT_MS;
     nts_trust(&cfg, &g_fake.node);
     if (!id || !client || nodus_identity_generate(id) != 0 ||
         nodus_client_init(client, &cfg, id) != 0 ||
@@ -160,6 +177,7 @@ int main(void) {
         sender_t st[SENDERS];
         for (int i = 0; i < SENDERS; i++) {
             st[i].client = client;
+            st[i].id = id;
             st[i].failures = 0;
             if (pthread_create(&th[i], NULL, sender_fn, &st[i]) != 0) {
                 printf("FATAL: sender thread\n");
@@ -174,7 +192,7 @@ int main(void) {
 
     int total = SENDERS * PUTS * ROUNDS;
     int dup = 0, missing = 0;
-    /* txn ids start after hello (1) and auth (2); every put gets its own */
+    /* every dput gets its own txn id */
     int seen_total = 0;
     for (int t = 0; t < MAX_TXN; t++) {
         int c = atomic_load(&g_fake.seen[t]);
@@ -183,11 +201,11 @@ int main(void) {
     }
     missing = total - seen_total;
 
-    CHECK(failures == 0, "every PUT returned 0 (its reply arrived)");
+    CHECK(failures == 0, "every dput returned 0 and STORED (its reply arrived)");
     CHECK(atomic_load(&g_fake.out_of_range) == 0, "every txn id within the counted range");
-    CHECK(dup == 0, "no PUT reached the node twice");
-    CHECK(missing == 0, "every PUT reached the node");
-    CHECK(atomic_load(&g_fake.puts) == total, "frames received == PUTs sent");
+    CHECK(dup == 0, "no dput reached the node twice");
+    CHECK(missing == 0, "every dput reached the node");
+    CHECK(atomic_load(&g_fake.puts) == total, "frames received == dputs sent");
     printf("  [info] sent=%d received=%d distinct=%d duplicated_txns=%d failures=%d\n",
            total, atomic_load(&g_fake.puts), seen_total, dup, failures);
 

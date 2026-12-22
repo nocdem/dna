@@ -44,6 +44,13 @@
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
+/* The sanitizer keeps freed blocks back for a while (256 MiB by default). A
+ * 32-bit program has 2 GiB in all, shadow memory included: with the default a
+ * few hundred thousand inputs that each allocate and free some 600 KiB end in
+ * "out of memory" although nothing leaks. */
+const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "quarantine_size_mb=16"; }
+
 static uint64_t g_rng_state = 1;
 
 static uint64_t rng_next(void) {
