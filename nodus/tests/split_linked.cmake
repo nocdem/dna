@@ -4,7 +4,7 @@
 # witness runs as its own process (items 5, 22) and only core owns the
 # server, cluster, storage and presence roles. A source-level test cannot
 # show what the LINKED binary contains: one stray call from a witness-side
-# file into nodus_server.c (or nodus_cluster.c, nodus_storage.c, ...) makes
+# file into nodus_server.c (or nodus_cluster.c, kad_store.c, ...) makes
 # the static library pull that whole object into nodus-witness, and the
 # witness process would then carry — and could start — core's code. This
 # inspects the linked artefact with `nm`.
@@ -22,7 +22,8 @@ cmake_minimum_required(VERSION 3.10)
 set(_FORBIDDEN
     nodus_server_init
     nodus_cluster_init
-    nodus_storage_open
+    kad_store_open
+    kad_node_new
     nodus_presence_tick)
 
 # The witness's own — present, so a pass cannot come from an empty symbol

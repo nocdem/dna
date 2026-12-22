@@ -60,7 +60,8 @@ static void usage(const char *prog, const char *title) {
     fprintf(stderr, "  -d <data_dir>     Data directory (default: /var/lib/nodus)\n");
     fprintf(stderr, "  -s [id@]<ip:port> Add seed node (repeatable). With id@ (the\n");
     fprintf(stderr, "                    node's 64-hex p2p ID) the node is also a\n");
-    fprintf(stderr, "                    witness-port persistent peer at port + 4.\n");
+    fprintf(stderr, "                    witness-port persistent peer at port + 4,\n");
+    fprintf(stderr, "                    and a first contact of the DHT.\n");
     fprintf(stderr, "  --v2-genesis-pin <64hex>\n");
     fprintf(stderr, "                    JOIN an existing chain: the local trust\n");
     fprintf(stderr, "                    anchor (the 32-byte chain id) a pulled\n");
@@ -159,14 +160,25 @@ static int parse_seed(const char *str, char *ip, size_t ip_len, uint16_t *port) 
     return 0;
 }
 
+/* nodus_p2p_config_add_persistent (net/nodus_p2p_host.c) without its object:
+ * nodus-core and nodus-storage do not link the 4004 host. */
+static int add_persistent(nodus_p2p_config_t *c, const char *s) {
+    if (c->n_persistent_peers >= NODUS_P2P_MAX_PEER_LIST) return -1;
+    snprintf(c->persistent_peers[c->n_persistent_peers],
+             sizeof(c->persistent_peers[0]), "%s", s);
+    c->n_persistent_peers++;
+    return 0;
+}
+
 /* P2P-PORT F5 — one seed entry (`-s` / "seed_nodes"): "ip:udp_port" seeds
- * the DHT cluster, as before; "id@ip:udp_port" ALSO makes that node a
- * witness-port persistent peer "id@ip:(udp_port + 4)" — the same "+4"
- * witness-port derivation the deleted seed dial used
- * (nodus_witness_peer.c before F5). An entry without an ID cannot be a
- * persistent peer: the 4004 p2p layer never dials unpinned (R-P2P-33).
- * Split S5b: the persistent-peer half only with the witness-side parts
- * (`w`); without them (nodus-storage) an "id@" entry adds its DHT seed.
+ * the cluster, as before; "id@ip:udp_port" ALSO makes that node a
+ * persistent peer "id@ip:(udp_port + 4)" — the same "+4" witness-port
+ * derivation the deleted seed dial used (nodus_witness_peer.c before F5). An
+ * entry without an ID cannot be one: neither the 4004 p2p layer (R-P2P-33) nor
+ * the DHT dials unpinned. Without the witness-side parts (`w` NULL) the list
+ * has no 4004 use; nodus-storage takes the DHT's first contacts from it, as
+ * nodus-server's own DHT does (docs/plans/approved/2026-12-22-new-dht-
+ * kademlia.md 4.9).
  * @return 0; -1 malformed / full. */
 static int add_seed_entry(nodus_server_config_t *cfg, const char *s,
                           const nodus_node_config_witness_t *w) {
@@ -178,7 +190,7 @@ static int add_seed_entry(nodus_server_config_t *cfg, const char *s,
                    sizeof(cfg->seed_nodes[0]),
                    &cfg->seed_ports[cfg->seed_count]) != 0)
         return -1;
-    if (at && w) {
+    if (at) {
         char pp[CMT_P2P_NETADDR_STR_MAX];
         const char *ip = cfg->seed_nodes[cfg->seed_count];
         bool v6 = strchr(ip, ':') != NULL && ip[0] != '[';
@@ -187,8 +199,8 @@ static int add_seed_entry(nodus_server_config_t *cfg, const char *s,
                          (unsigned)(cfg->seed_ports[cfg->seed_count] + 4));
 
         if (n < 0 || (size_t)n >= sizeof(pp) ||
-            w->p2p_add_persistent(&cfg->p2p, pp) != 0) {
-            fprintf(stderr, "seed %s: witness persistent peer list full or "
+            (w ? w->p2p_add_persistent : add_persistent)(&cfg->p2p, pp) != 0) {
+            fprintf(stderr, "seed %s: persistent peer list full or "
                     "entry too long\n", s);
             return -1;
         }
@@ -916,8 +928,8 @@ int nodus_node_config_parse(int argc, char **argv, const char *title,
 
     /* P2P-PORT F6 — a running node READS the network file, never writes
      * it (nodus_node_config_witness.c network_file_apply). Split S5b:
-     * nodus-storage reads none of what it carries (the pin, the 4004
-     * peers) and does not load it. */
+     * nodus-core uses none of what it carries (the pin, the peers);
+     * nodus-storage uses the peers and loads it itself. */
     if (network_file && w) {
         if (w->network_file_apply(network_file, &config) != 0)
             return 1;

@@ -1,59 +1,51 @@
 /**
  * Nodus — Storage process entry point (component split S5b)
  *
- * The DHT / storage half (Kademlia routing, the iterative lookup engine,
- * replication, republish, hinted handoff, listen subscriptions, batch
- * forward, nodus.db with media, channels.db) as its own process, decision
- * docs/plans/decisions/2026-10-01-nodus-component-split.md:
- *   - core (nodus-server with "storage_external") reaches it over
- *     <data_path>/storage.sock (items 7, 19; dht/nodus_dht_ipc.h) and keeps
- *     4000 / 4001 / 4002, sessions, cluster and presence (items 3, 4);
- *   - this process dials the peers' 4002 itself — replication, republish,
- *     hinted retry, listen forwarding, batch forward — on its own pool,
- *     with the shared pinned dialer (items 16, 28); it listens on no
- *     network port;
+ * The DHT (docs/plans/approved/2026-12-22-new-dht-kademlia.md; src/kad/) as
+ * its own process, decision docs/plans/decisions/2026-10-01-nodus-component-
+ * split.md:
+ *   - core (nodus-server with "storage_external", or nodus-core) reaches it
+ *     over <data_path>/storage.sock (items 7, 19; dht/nodus_dht_ipc.h) and
+ *     keeps 4000 / 4001 / 4002, sessions, cluster and presence (items 3, 4);
+ *   - this process dials other nodes' 4002 itself, on its own pool, every dial
+ *     pinned (item 16); it listens on no network port;
  *   - identity files are only READ here and a missing one refuses the
  *     start (item 10); the 4002 handshake signs with the identity's key;
- *   - the partial-wipe gate runs in core (item 9), in nodus-witness
- *     (operator ruling 2026-10-08) and here — this process runs
- *     the SAME check (server/nodus_partial_wipe.c) before it opens
- *     nodus.db / channels.db, which would otherwise recreate a wiped file
- *     before core's gate looks (nodus_dht_ipc_open_storage).
+ *   - the start-up check on a lost chain database (server/nodus_partial_wipe.h)
+ *     runs in core, in nodus-witness and here, before dht.db is opened
+ *     (nodus_dht_ipc_open).
  *
  * Same command line and same config file as nodus-server
  * (nodus_node_config.c, item 18 — nodus_node_config_load_storage: the 4004
- * p2p keys and the network file are not read, --derive-v2-genesis is
- * refused). Read here: data_path, identity_path,
- * require_peer_auth (the 4002 handshake of the dialed connections),
- * external_ip / bind_ip and peer_port (this node's own entry in the hash
- * ring, as nodus_server_init gives the in-process DHT). Everything else is
- * read and not used.
+ * p2p keys are not read, --derive-v2-genesis is refused). Read here:
+ * data_path, identity_path, peer_port (this node's own 4002 port, which its
+ * requests to other nodes state), and the DHT's first contacts: the seeds
+ * written with an id, and `persistent_peers` of the network file
+ * ("network_file" / --network-file), loaded with the reader the witness uses.
+ * A network file that reader refuses refuses the start, as it does there; its
+ * pin is not looked at. Everything else is read and not used.
  *
  * storage_external is REQUIRED ("storage_external": true or
  * --storage-external): without it the same config would make a
- * nodus-server beside this process open nodus.db and channels.db itself —
- * two DHTs with one identity on one data_path. The process refuses to
- * start (exit 1) unless the loaded config has it, and holds an exclusive
- * lock on <data_path>/NODUS_STORAGE_LOCK_NAME for its lifetime, so a
- * second nodus-storage on one data_path refuses too.
+ * nodus-server beside this process open dht.db itself — two DHTs with one
+ * identity on one data_path. The process refuses to start (exit 1) unless the
+ * loaded config has it, and holds an exclusive lock on
+ * <data_path>/NODUS_STORAGE_LOCK_NAME for its lifetime, so a second
+ * nodus-storage on one data_path refuses too.
  *
- * Loop: the IPC socket and the outbound pool (nodus_dht_ipc_poll, up to
- * 50 ms while idle), the runtime's own periodic work (nodus_dht_ipc_tick),
- * then ping-before-evict BEFORE the DHT's tick (Fable S5 g10: core ran the
- * evict sweep right after its cluster tick, ahead of the DHT tick; there
- * is no cluster tick here), then the DHT's tick (hinted retry,
- * subscriptions, lookups, batch forward, bucket refresh, cleanup,
- * republish, WAL checkpoint, vacuum).
+ * Loop: the IPC socket and the DHT's sessions (nodus_dht_ipc_poll, up to
+ * 50 ms while idle), then the periodic work (nodus_dht_ipc_tick).
  *
  * Usage:
  *   nodus-storage -c <config.json> --storage-external [-i <identity_dir>]
- *                 [-d <data_dir>] [-b <bind_ip>] [-p <peer_port>] [-h]
+ *                 [-d <data_dir>] [-p <peer_port>] [-s <id@ip:udp_port>]
+ *                 [--network-file <path>] [-h]
  */
 
 #include "nodus_node_config.h"
 #include "server/nodus_server.h"          /* nodus_server_config_t (type) */
-#include "dht/nodus_dht.h"
 #include "dht/nodus_dht_ipc.h"
+#include "witness/nodus_witness_network_file.h"
 #include "crypto/nodus_identity.h"
 #include "crypto/utils/qgp_log.h"
 #include "client/nodus_node_status.h"   /* the startup clock-sync warning */
@@ -71,8 +63,8 @@
 #define LOG_TAG "NODUS_STORAGE"
 
 /* The lock file under data_path ("/tmp" when empty, as the IPC socket).
- * Its name matches none of the patterns the data directory's scans look
- * for (witness_<hex>.db*, nodus.db, channels.db). */
+ * Its name matches no pattern the data directory's scans look for
+ * (witness_<hex>.db*). */
 #define NODUS_STORAGE_LOCK_NAME  "nodus-storage.lock"
 
 static volatile sig_atomic_t g_stop = 0;
@@ -105,7 +97,7 @@ static int take_data_lock(const char *data_path) {
         if (errno == EWOULDBLOCK)
             QGP_LOG_ERROR(LOG_TAG, "%s is held by another nodus-storage on "
                           "this data directory — not starting a second "
-                          "DHT on the same databases", path);
+                          "DHT on the same store", path);
         else
             QGP_LOG_ERROR(LOG_TAG, "cannot lock %s: %s — not starting",
                           path, strerror(errno));
@@ -115,13 +107,51 @@ static int take_data_lock(const char *data_path) {
     return fd;
 }
 
+/* The network file's persistent peers, added to the seeds with an id that the
+ * parse put into p2p.persistent_peers. @return 0, or -1 refused (logged). */
+static int add_network_file_peers(nodus_server_config_t *config) {
+    if (!config->network_file[0])
+        return 0;
+#ifdef NODUS_HAS_JSONC
+    nodus_p2p_config_t *p2p = &config->p2p;
+    nodus_network_file_t *nf = malloc(sizeof(*nf));
+    if (!nf || nodus_network_file_load(config->network_file, nf) != 0) {
+        fprintf(stderr, "NODUS_STORAGE: network file %s was REFUSED (the lines "
+                "above say why) — not starting\n", config->network_file);
+        free(nf);
+        return -1;
+    }
+    for (int i = 0; i < nf->n_peers; i++) {
+        bool known = false;
+        for (int j = 0; j < p2p->n_persistent_peers && !known; j++)
+            known = strcmp(p2p->persistent_peers[j], nf->peers[i]) == 0;
+        if (known)
+            continue;
+        if (p2p->n_persistent_peers == NODUS_P2P_MAX_PEER_LIST) {
+            QGP_LOG_WARN(LOG_TAG, "more than %d first contacts — the rest of "
+                         "%s is not used", NODUS_P2P_MAX_PEER_LIST,
+                         config->network_file);
+            break;
+        }
+        memcpy(p2p->persistent_peers[p2p->n_persistent_peers++], nf->peers[i],
+               sizeof(nf->peers[i]));
+    }
+    free(nf);
+    return 0;
+#else
+    fprintf(stderr, "NODUS_STORAGE: a network file is configured but this "
+            "build has no json-c — not starting\n");
+    return -1;
+#endif
+}
+
 int main(int argc, char **argv) {
     nodus_server_config_t config;
     memset(&config, 0, sizeof(config));
 
     /* The parse without the witness-side parts (no 4004 p2p section, no
-     * network file, no derivation one-shot): this binary links no witness
-     * object (tests/storage_linked.cmake). */
+     * derivation one-shot): this binary links no witness entry point
+     * (tests/storage_linked.cmake). */
     int exit_code = nodus_node_config_load_storage(argc, argv, "Nodus Storage",
                                                    &config);
     if (exit_code >= 0)
@@ -129,15 +159,18 @@ int main(int argc, char **argv) {
 
     /* The misconfiguration guard: a config without storage_external is one
      * a nodus-server would read as "run the DHT in-process" — a second DHT
-     * with this identity on these databases. */
+     * with this identity on this store. */
     if (!config.storage_external) {
         QGP_LOG_ERROR(LOG_TAG, "%s", "the loaded config does not set "
                       "storage_external (\"storage_external\": true or "
                       "--storage-external). nodus-storage runs only beside a "
                       "nodus-server that has it too — otherwise that server "
-                      "opens nodus.db and channels.db itself. Not starting.");
+                      "opens dht.db itself. Not starting.");
         return 1;
     }
+
+    if (add_network_file_peers(&config) != 0)
+        return 1;
 
     signal(SIGINT, sighandler);
     signal(SIGTERM, sighandler);
@@ -175,89 +208,54 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    nodus_dht_ipc_t *ipc = nodus_dht_ipc_new(&identity,
-                                             config.require_peer_auth);
-    nodus_dht_t *dht = calloc(1, sizeof(*dht));
-    if (!ipc || !dht) {
+    int code = 1;
+    nodus_dht_ipc_t *ipc = nodus_dht_ipc_new(&identity);
+    if (!ipc) {
         fprintf(stderr, "NODUS_STORAGE: failed to allocate the storage "
                 "runtime\n");
-        nodus_dht_ipc_free(ipc);
-        free(dht);
-        nodus_identity_clear(&identity);
-        return 1;
+        goto out;
     }
 
-    /* The DHT, with this process's host view (dht/nodus_dht_ipc.h): phase
-     * one, then the databases, the routing table and the hash ring with
-     * this node at its advertised address — the values nodus_server_init
-     * gives the in-process DHT. */
-    nodus_dht_host_t host;
-    nodus_dht_ipc_host(ipc, &host);
-    if (nodus_dht_init(dht, &host) != 0) {
-        fprintf(stderr, "NODUS_STORAGE: DHT init failed (batch-forward epoll) "
-                "— exiting\n");
-        nodus_dht_ipc_free(ipc);
-        free(dht);
-        nodus_identity_clear(&identity);
-        return 1;
-    }
-    uint16_t self_peer_port = config.peer_port ? config.peer_port
-                                               : NODUS_DEFAULT_PEER_PORT;
-    const char *self_ip = config.external_ip[0] ? config.external_ip
-                                                : config.bind_ip;
-    /* The partial-wipe gate first (decision item 9 — the same check core
-     * runs), then the databases. */
-    int orc = nodus_dht_ipc_open_storage(dht, config.data_path, self_ip,
-                                         self_peer_port);
+    nodus_dht_open_t open_with = {
+        .data_path = config.data_path,
+        .peer_port = config.peer_port ? config.peer_port
+                                      : NODUS_DEFAULT_PEER_PORT,
+        .first = config.p2p.persistent_peers,
+        .first_count = config.p2p.n_persistent_peers
+    };
+    int orc = nodus_dht_ipc_open(ipc, &open_with);
     if (orc != 0) {
-        if (orc == -2)
-            fprintf(stderr, "NODUS_STORAGE: the partial-wipe gate refused "
-                    "the data directory (the line above says why) — not "
-                    "starting; nothing was opened or created\n");
-        else
-            fprintf(stderr, "NODUS_STORAGE: a database under \"%s\" did not "
-                    "open (the lines above say which) — exiting\n",
-                    config.data_path[0] ? config.data_path : "/tmp");
-        nodus_dht_stop(dht);
-        nodus_dht_close(dht);
-        nodus_dht_ipc_free(ipc);
-        free(dht);
-        nodus_identity_clear(&identity);
-        return 1;
+        fprintf(stderr, orc == -2
+                ? "NODUS_STORAGE: not starting (the line above says why); "
+                  "nothing was opened or created\n"
+                : "NODUS_STORAGE: the DHT did not open (the lines above say "
+                  "why) — exiting\n");
+        goto out;
     }
-    nodus_dht_ipc_attach(ipc, dht);
-
     if (nodus_dht_ipc_listen(ipc, sock_path) != 0) {
         fprintf(stderr, "NODUS_STORAGE: cannot listen on %s (the lines above "
                 "say why) — exiting\n", sock_path);
-        nodus_dht_stop(dht);
-        nodus_dht_close(dht);
-        nodus_dht_ipc_free(ipc);
-        free(dht);
-        nodus_identity_clear(&identity);
-        return 1;
+        goto out;
     }
 
     fprintf(stderr, "Nodus storage v%s running\n", NODUS_VERSION_STRING);
     fprintf(stderr, "  Identity: %s\n", identity.fingerprint);
     fprintf(stderr, "  Data: %s\n", config.data_path[0] ? config.data_path
-                                                         : "/tmp");
+                                                         : "(memory only)");
     fprintf(stderr, "  IPC socket: %s\n", sock_path);
+    fprintf(stderr, "  First contacts: %d\n", config.p2p.n_persistent_peers);
     fprintf(stderr, "  4002 dials: authenticated encrypted sessions, role required\n");
     nodus_node_status_warn_clock("nodus-storage");
 
     while (!g_stop) {
         nodus_dht_ipc_poll(ipc, 50);
         nodus_dht_ipc_tick(ipc);
-        nodus_dht_evict_tick(dht);
-        nodus_dht_tick(dht);
     }
 
     fprintf(stderr, "Nodus storage: stopping\n");
-    nodus_dht_stop(dht);
+    code = 0;
+out:
     nodus_dht_ipc_free(ipc);
-    nodus_dht_close(dht);
-    free(dht);
     nodus_identity_clear(&identity);
-    return 0;
+    return code;
 }

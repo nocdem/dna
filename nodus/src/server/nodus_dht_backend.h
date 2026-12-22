@@ -1,24 +1,20 @@
 /**
- * Nodus — DHT backend (the server's ONE door to its DHT / storage half)
+ * Nodus — DHT backend (the server's ONE door to the DHT)
  *
- * Decision docs/plans/decisions/2026-10-01-nodus-component-split.md, step
- * S4 "core/storage in-process seam" (items 2-4, 16, 17): every call the
- * server's core (sessions, 4001 / WebSocket / 4002 / UDP 4000, cluster,
- * presence) makes into the DHT goes through this interface, as a message:
- * a session is an origin slot, a peer is (node id, ip, ports), a frame is
+ * Decision docs/plans/decisions/2026-10-01-nodus-component-split.md (items
+ * 2-4, 16, 17): every call the server's core (sessions, 4001 / WebSocket /
+ * 4002, presence) makes into the DHT goes through this interface, as a
+ * message: a session is an origin slot, a peer is (node id, ip), a frame is
  * bytes. The DHT answers through its host view (dht/nodus_dht.h,
- * nodus_dht_host_t). Each operation below is a call site the server had
- * before the seam; none adds behaviour.
+ * nodus_dht_host_t). The DHT: docs/plans/approved/2026-12-22-new-dht-
+ * kademlia.md (4.12, 9.2).
  *
  * Implementations:
  *   - nodus_dht_backend_inproc.c — the DHT in this process (the combined
- *     nodus-server). Calls the dht/nodus_dht.h functions directly.
+ *     nodus-server).
  *   - nodus_dht_backend_ipc.c — split S5b: the DHT is the separate
  *     `nodus-storage` process, reached over <data_path>/storage.sock
  *     (dht/nodus_dht_ipc.h; nodus.json "storage_external": true).
- *
- * HOT = per client put / get or per replicated value; COLD = periodic,
- * per peer heartbeat, per session open / close, or on failure only.
  *
  * @file nodus_dht_backend.h
  */
@@ -32,9 +28,7 @@
 
 #include "nodus/nodus_types.h"
 #include "dht/nodus_dht.h"
-#include "dht/nodus_dht_ipc.h"     /* nodus_dht_ipc_member_t (S5b) */
-#include "protocol/nodus_tier1.h"
-#include "protocol/nodus_tier2.h"
+#include "kad/kad_record.h"     /* kad_name_t */
 
 #ifdef __cplusplus
 extern "C" {
@@ -43,98 +37,61 @@ extern "C" {
 typedef struct nodus_dht_backend nodus_dht_backend_t;
 
 typedef struct {
-    /** HOT — an authenticated client request (after the token check)
-     *  whose method is the DHT's (put, get, get_all, get_batch, cnt_batch,
-     *  listen, unlisten, ch_list, ch_search, ch_get, m_put, m_meta,
-     *  m_chunk). `payload`/`len` is the frame; `msg` its decode (passed
-     *  in-process so the frame is not parsed twice). `client_fp` /
-     *  `client_pk`: the session's authenticated identity. Replies go to
-     *  (CLIENT, slot) through the DHT host's send_to_origin. */
+    /** An authenticated client's request whose method is dput or dget and
+     *  whose envelope is well formed (kad_cw_peek). `client_fp`: the session's
+     *  identity. `txn_id`: the request's, for an answer when the DHT cannot be
+     *  reached. Answers go to (CLIENT, slot). */
     void (*client_frame)(nodus_dht_backend_t *b, int slot,
                          const nodus_key_t *client_fp,
-                         const nodus_pubkey_t *client_pk,
-                         const uint8_t *payload, size_t len,
-                         nodus_tier2_msg_t *msg);
+                         const uint8_t *payload, size_t len, uint32_t txn_id);
 
-    /** HOT — a 4002 T2 frame with a DHT method (fv, get_batch, m_sv),
-     *  after core's handshake / F3 gates. Replies go to (INTER, slot).
-     *  `peer_fp` / `peer_ip`: as for inter_t1 — the in-process DHT does not
-     *  read them; the IPC backend puts them in the origin's preface (split
-     *  S5b), whichever of the two ops opens it. */
+    /** A 4002 frame that is the DHT's (kad_wire_classify: new or old), on a
+     *  session a peer opened. `peer_fp`: its proven identity; `peer_ip`: its
+     *  address ("" when none). Answers go to (INTER, slot). */
     void (*inter_frame)(nodus_dht_backend_t *b, int slot,
                         const nodus_key_t *peer_fp, const char *peer_ip,
-                        const uint8_t *payload, size_t len,
-                        nodus_tier2_msg_t *msg);
+                        const uint8_t *payload, size_t len);
 
-    /** HOT (sv = replication) — a 4002 T1 frame (sv, sub, unsub, ntf)
-     *  after core's F2 gate. `peer_fp`: core's session identity of that
-     *  peer; `peer_ip`: its connection's address ("" when none). */
-    void (*inter_t1)(nodus_dht_backend_t *b, int slot,
-                     const nodus_key_t *peer_fp, const char *peer_ip,
-                     const uint8_t *payload, size_t len,
-                     nodus_tier1_msg_t *t1);
-
-    /** HOT in a large cluster, COLD at 7 nodes — a UDP 4000 T1 datagram
-     *  that is not ping / pong (fn, fn_r, sv, fv). */
-    void (*udp_frame)(nodus_dht_backend_t *b, const char *from_ip,
-                      uint16_t from_port, const uint8_t *payload, size_t len,
-                      nodus_tier1_msg_t *msg);
-
-    /** COLD — core saw a peer (UDP ping / pong, cluster ALIVE);
-     *  nodus_dht_peer_seen_t says which and fixes the order. */
-    void (*peer_seen)(nodus_dht_backend_t *b, nodus_dht_peer_seen_t kind,
-                      const nodus_key_t *node_id, const char *ip,
-                      uint16_t udp_port, uint16_t tcp_port);
-
-    /** COLD — core's cluster marked a member DEAD. */
-    void (*peer_dead)(nodus_dht_backend_t *b, const nodus_key_t *node_id);
-
-    /** COLD — core's session in `origin`'s slot got a connection / was
-     *  cleared. Opened: `origin.gen` is the new session's generation (fresh
-     *  from core's server-wide counter, decision item 29); the DHT records
-     *  it and every reply it sends later must carry it. Closed: the shadow
-     *  is cleared whatever `origin.gen` (the ended session's) says. */
+    /** Core's session in `origin`'s slot got a connection / was cleared.
+     *  Opened: `origin.gen` is the new session's generation (decision item
+     *  29); every answer carries it. Closed: the session is ended whatever
+     *  `origin.gen` says. */
     void (*session_opened)(nodus_dht_backend_t *b, nodus_dht_origin_t origin);
     void (*session_closed)(nodus_dht_backend_t *b, nodus_dht_origin_t origin);
 
-    /** COLD — core's inter-node transport could not queue a frame
-     *  (pending-full): park it in the hinted-handoff table. SYNCHRONOUS
-     *  result (nodus_dht_hint_store) — core's log line names it. */
-    int  (*hint_store)(nodus_dht_backend_t *b, const nodus_key_t *node_id,
-                       const char *ip, uint16_t port,
-                       const uint8_t *frame, size_t len);
+    /** The answer to the DHT's question "has this fingerprint a chain name"
+     *  (ask_name of the host view / of nodus_dht_ipc_core_t). */
+    void (*name_answer)(nodus_dht_backend_t *b, uint64_t ask, kad_name_t name);
 
-    /** COLD (presence sync, every NODUS_PRESENCE_SYNC_SEC) — the routing
-     *  table's peers, node id + address (nodus_dht_routing_snapshot); the
-     *  node id is the identity the presence dial pins (decision item 30).
-     *  In-process it
-     *  is read at the call, the very moment the server read the routing
-     *  buckets before the seam; split S5 answers it from the snapshot the
-     *  storage process pushes (decision item 17). @return the count. */
+    /** The routing table's contacts, node id + address (presence sync, every
+     *  NODUS_PRESENCE_SYNC_SEC); the node id is the identity the presence dial
+     *  pins (decision item 30). In-process it is read at the call; IPC answers
+     *  from the snapshot the storage process pushed last (item 17).
+     *  @return the count. */
     int  (*routing_snapshot)(nodus_dht_backend_t *b,
                              nodus_dht_peer_addr_t *out, int max);
 
     /** true while the backend's own transport has input left on its
-     *  pending-read list, so the server loop's polls must not block. In-
-     *  process: always false (the DHT has no transport of its own; its
-     *  batch-forward epoll is polled without waiting inside `tick`), so the
-     *  combined binary's poll timings are unchanged. */
+     *  pending-read list, so the server loop's polls must not block. */
     bool (*read_pending)(nodus_dht_backend_t *b);
 
-    /** Ping-before-evict sweep — the loop runs it right after the cluster
-     *  tick (nodus_dht_evict_tick). */
-    void (*evict_tick)(nodus_dht_backend_t *b);
-
-    /** The DHT's periodic work — the loop runs it right after the presence
-     *  tick (nodus_dht_tick). */
+    /** The backend's work — once per server loop pass. */
     void (*tick)(nodus_dht_backend_t *b);
 
-    /** First step of a shutdown: abandon lookups and batch forwards. */
+    /** First step of a shutdown. */
     void (*stop)(nodus_dht_backend_t *b);
 
-    /** Close the DHT's databases and free the backend (`b` is invalid
-     *  afterwards). */
+    /** End the DHT and free the backend (`b` is invalid afterwards). */
     void (*close)(nodus_dht_backend_t *b);
+
+    /** NOT USED BY THE DHT: it learns of nodes from its own sessions only
+     *  (4.4). Core's cluster table (consensus/nodus_cluster.c, on ALIVE and on
+     *  DEAD) still calls these two; both implementations do nothing. They go
+     *  together with those two calls. */
+    void (*peer_seen)(nodus_dht_backend_t *b, nodus_dht_peer_seen_t kind,
+                      const nodus_key_t *node_id, const char *ip,
+                      uint16_t udp_port, uint16_t tcp_port);
+    void (*peer_dead)(nodus_dht_backend_t *b, const nodus_key_t *node_id);
 } nodus_dht_backend_ops_t;
 
 struct nodus_dht_backend {
@@ -144,30 +101,20 @@ struct nodus_dht_backend {
 /* ── In-process implementation (nodus_dht_backend_inproc.c) ───────── */
 
 /**
- * Create the DHT in this process — phase one (nodus_dht_init), run where
- * nodus_server_init set this state up before the seam: before the
- * identity is loaded. `host` is copied; `host->identity` must outlive the
- * backend.
- * @return 0 `*out` set; -1 the batch-forward epoll could not be created
- *         (logged), `*out` NULL; -2 out of memory, `*out` NULL.
+ * Create the DHT in this process — phase one, before the identity is loaded.
+ * `host` is copied; `host->identity` must outlive the backend.
+ * @return 0 `*out` set; -1 bad argument; -2 out of memory; `*out` NULL.
  */
 int nodus_dht_backend_inproc_new(const nodus_dht_host_t *host,
                                  nodus_dht_backend_t **out);
 
-/**
- * Phase two (nodus_dht_open), after the identity is loaded: the
- * databases, the routing table, the hash ring.
- * @return 0, -1 a database did not open (logged; `close` releases what
- *         did).
- */
-int nodus_dht_backend_inproc_open(nodus_dht_backend_t *b, const char *data_path,
-                                  const char *self_ip, uint16_t self_peer_port);
+/** Phase two, after the identity is loaded: the store, the pool, the node.
+ *  @return 0, -1 (logged; `close` releases what was opened). */
+int nodus_dht_backend_inproc_open(nodus_dht_backend_t *b,
+                                  const nodus_dht_open_t *open);
 
-/**
- * The in-process DHT state behind `b` (an in-process backend only), for
- * the unit tests that set it up or inspect it directly.
- */
-nodus_dht_t *nodus_dht_backend_inproc_state(nodus_dht_backend_t *b);
+/** The DHT behind `b` (an in-process backend only), for the unit tests. */
+struct kad_host *nodus_dht_backend_inproc_kad(nodus_dht_backend_t *b);
 
 /* ── IPC implementation (nodus_dht_backend_ipc.c) — split S5b ─────── */
 
@@ -187,16 +134,13 @@ nodus_dht_t *nodus_dht_backend_inproc_state(nodus_dht_backend_t *b);
  * NODUS_TCP_MAX_CONNS (1024) connections; the storage end must also fit
  * the control connection and the origin connections core has closed but
  * the storage process has not yet seen close. 64 slots are kept for those
- * (the S3 rule, NODUS_CHAIN_IPC_MAX_SESSION_CONNS). More concurrent
- * DHT-active sessions need a second listener socket (S6+).
+ * (the S3 rule, NODUS_CHAIN_IPC_MAX_SESSION_CONNS).
  *
- * The total is split per kind (S5b fix round F4), so one kind can never
- * starve the other — e.g. a flood of client sessions doing DHT requests
- * cannot leave no room for the 4002 sessions that carry replication:
+ * The total is split per kind, so one kind can never starve the other — e.g. a
+ * flood of client sessions doing DHT requests cannot leave no room for the
+ * 4002 sessions of other nodes:
  *   - 4002 (INTER) origins: 128. Each is a peer node that dialled this
- *     node's 4002 and sent a DHT frame: at most every routing / cluster
- *     peer, plus their redials (at 7 nodes: ≤ 2 × 6 in steady state;
- *     the cluster table holds ≤ 16 members, decision 27).
+ *     node's 4002 and sent a DHT frame.
  *   - client origins: the rest, 832.
  * A client session beyond its cap gets NODUS_DHT_NO_STORAGE_MSG; a 4002
  * frame beyond its cap is dropped (rate-limited WARN), as when storage is
@@ -207,28 +151,24 @@ nodus_dht_t *nodus_dht_backend_inproc_state(nodus_dht_backend_t *b);
 #define NODUS_DHT_IPC_MAX_CLIENT_ORIGINS  \
     (NODUS_DHT_IPC_MAX_ORIGIN_CONNS - NODUS_DHT_IPC_MAX_INTER_ORIGINS)
 
-/**
- * What core gives its IPC backend (nodus_server_dht_ipc_core): the two
- * sends the DHT's host view has in-process (a frame to an origin's
- * session, generation-checked; a datagram from UDP 4000), the decision-32
- * close, and a read of core's cluster membership for the decision-27
- * snapshot.
- */
+/** What core gives its IPC backend (nodus_server_dht_ipc_core). */
 typedef struct {
+    /** Write a frame to an origin's session, generation-checked. */
     int  (*send_to_origin)(void *ctx, nodus_dht_origin_t origin,
                            const uint8_t *frame, size_t len);
-    int  (*udp_send)(void *ctx, const uint8_t *payload, size_t len,
-                     const char *ip, uint16_t port);
     /** The storage process closed this origin's connection (or went away):
-     *  core ends that session — a client reconnects and re-LISTENs, a 4002
-     *  peer redials (decision item 32; never a silent re-dial). Only for
-     *  the session of `origin.gen`. */
+     *  core ends that session — a client reconnects, a 4002 peer redials
+     *  (decision item 32; never a silent re-dial). Only for the session of
+     *  `origin.gen`. */
     void (*close_origin)(void *ctx, nodus_dht_origin_t origin);
-    /** Fill `out` with core's cluster members (node id, offline seconds),
-     *  in cluster order, at most `max`. @return the count. */
-    int  (*members)(void *ctx, nodus_dht_ipc_member_t *out, int max);
+    /** The bytes a client's connection holds that the network has not taken
+     *  yet; 0 when the session is gone. */
+    uint64_t (*unsent)(void *ctx, nodus_dht_origin_t origin);
     bool (*status)(void *ctx, uint8_t ci[32], uint64_t *height, bool *chain_here);
     int (*roles)(void *ctx, nodus_inter_role_list_t *out);
+    /** Has `fp` a chain name. 0: the backend's name_answer op is called with
+     *  `ask`, possibly before this returns; -1: it cannot be asked now. */
+    int (*ask_name)(void *ctx, const nodus_key_t *fp, uint64_t ask);
     void *ctx;
 } nodus_dht_ipc_core_t;
 
@@ -249,7 +189,7 @@ int nodus_dht_backend_ipc_open(const char *data_path,
                                nodus_dht_backend_t **out);
 
 /* ════════════════════════════════════════════════════════════════════
- * INTERNAL — exposed ONLY so tests/test_dht_ipc.c can drive the IPC backend
+ * INTERNAL — exposed ONLY so tests/test_kad_ipc.c can drive the IPC backend
  * in-process. Not an API: no other module calls these.
  * ════════════════════════════════════════════════════════════════════ */
 

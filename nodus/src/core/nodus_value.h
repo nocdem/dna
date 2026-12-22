@@ -4,6 +4,10 @@
  * Create, sign, verify, serialize/deserialize NodusValue.
  * Signature covers: key + data + type + ttl + vid + seq
  *
+ * The value of the OLD DHT. No node stores or serves one any more; it stays for
+ * the client library's old methods until Connect has moved to the records of
+ * kad/kad_record.h.
+ *
  * @file nodus_value.h
  */
 
@@ -11,6 +15,7 @@
 #define NODUS_VALUE_H
 
 #include "nodus/nodus_types.h"
+#include "core/nodus_map_keys.h"    /* nodus_client.c takes it from here */
 
 #ifdef __cplusplus
 extern "C" {
@@ -92,35 +97,6 @@ int nodus_value_deserialize(const uint8_t *buf, size_t len,
  * refuse such values instead.
  */
 bool nodus_value_type_valid(uint64_t type);
-
-/* ── Duplicate-key refusal for CBOR map decoders ─────────────────────
- *
- * Shared by the decoders that include this header (nodus_value.c,
- * nodus_tier1.c, nodus_tier2.c, nodus_client.c). No encoder in this tree
- * writes the same key twice into one map, so a repeated key is always a
- * malformed or hostile frame — and a decoder that stores into one field per
- * key would either overwrite (leaking a heap field) or append twice (running
- * a count past its allocation). Every text key of a map is recorded here and
- * a second occurrence refuses the whole decode. A map with more than
- * NODUS_MAP_MAX_KEYS text keys is refused too, so the check stays complete.
- * Same discipline as the v3d_keys_t reader in nodus_client.c. */
-#define NODUS_MAP_MAX_KEYS 64
-
-typedef struct {
-    const char *p[NODUS_MAP_MAX_KEYS];
-    size_t      l[NODUS_MAP_MAX_KEYS];
-    size_t      n;
-} nodus_map_keys_t;
-
-/**
- * Record one text key of a map.
- *
- * @param ks       Per-map key set (zero-initialised by the caller per map)
- * @param key      Key bytes (points into the frame being decoded)
- * @param key_len  Key length
- * @return 0 if the key is new, -1 if it was already seen or the set is full
- */
-int nodus_map_key_once(nodus_map_keys_t *ks, const char *key, size_t key_len);
 
 /**
  * Free a NodusValue (and its data buffer).

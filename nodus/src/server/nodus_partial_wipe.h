@@ -1,12 +1,16 @@
 /**
- * Nodus — the partial-wipe boot gate (H-10, PR 3 / E5)
+ * Nodus — the start-up check on a lost chain database, and its marker
  *
- * Split S5b (decision docs/plans/decisions/2026-10-01-nodus-component-
- * split.md item 9): the check moved out of nodus_server.c into its own
- * object, unchanged, so the nodus-storage process can run the SAME check
- * before it opens nodus.db / channels.db (which would otherwise recreate a
- * wiped file before core's gate looks). Core still runs it first thing in
- * nodus_server_init. No server dependency: a data path in, a verdict out.
+ * One object for the three programs that run it before they open anything in
+ * the data directory: core (nodus_server_init_ex), nodus-storage
+ * (nodus_dht_ipc_open) and nodus-witness (tools/nodus-witness.c). No server
+ * dependency: a data path in, a verdict out.
+ *
+ * Governing records: docs/plans/decisions/2026-10-01-nodus-component-split.md
+ * item 9; docs/plans/approved/2026-12-22-new-dht-kademlia.md 9.2 (R23): only
+ * the chain database is checked. The DHT's file is not: a node without it fills
+ * it again from the network. nodus.db and channels.db of the old DHT are not
+ * looked at.
  *
  * @file nodus_partial_wipe.h
  */
@@ -19,27 +23,34 @@ extern "C" {
 #endif
 
 /**
- * PR 3 / E5 — Partial-wipe XOR check (H-10 mitigation).
+ * May this node start on `data_path`? The genesis marker
+ * (NODUS_PARTIAL_WIPE_GENESIS_MARKER, witness/nodus_witness_host.h) says that
+ * the node has had a chain:
  *
- * The 3 SQLite DB files under <data_path> (nodus.db, channels.db,
- * any witness_<hex>.db) MUST be in a consistent state at boot, but
- * the invariant is gated on the genesis marker
- * NODUS_PARTIAL_WIPE_GENESIS_MARKER (witness/nodus_witness_host.h):
+ *   an interrupted first download (.bootstrap_in_progress)  → yes: the
+ *                       witness cleans it up itself
+ *   no marker                                              → yes
+ *   the marker, and a chain database witness_<32 lowercase
+ *                       hex digits>.db, the witness's own rule → yes
+ *   the marker, and no chain database                      → NO
+ *   the marker or the directory could not be read          → NO
  *
- *   - marker absent  -> pre-genesis (fresh node or mid-bootstrap),
- *                       any subset of the 3 DBs is allowed; pass
- *   - marker present + all 3 absent  -> someone wiped DBs but left
- *                                       the marker; treat as fresh
- *   - marker present + all 3 present -> normal running, pass
- *   - marker present + 1 or 2 present -> partial wipe, REFUSE START
+ * On NO one line on standard error (the units send it to the journal) says
+ * what is missing, that the node will not start, and what to do.
  *
- * MUST be called BEFORE nodus_storage_open / nodus_channel_store_open
- * — those calls auto-create the missing files and defeat detection.
- *
- * Returns: 0 on consistent state (caller proceeds),
- *         -1 on partial-wipe detected (caller MUST refuse init).
+ * MUST be called BEFORE any database is opened or created.
+ * @return 0 yes, -1 no.
  */
 int nodus_server_check_partial_wipe(const char *data_path);
+
+/**
+ * Write the marker: the chain of this node is open. Called by both writers,
+ * core and nodus-witness, when their chain is open and until it succeeds once.
+ * Writing it again changes nothing.
+ * @return 0 the marker is there; -1 it could not be written (the reason is on
+ *         standard error): the check above does not protect this node yet.
+ */
+int nodus_server_write_genesis_marker(const char *data_path);
 
 #ifdef __cplusplus
 }

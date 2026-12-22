@@ -379,7 +379,10 @@ kad_store_t *kad_store_open(const char *path, const nodus_key_t *node_id,
         if (create_schema(st) != 0) goto fail;
     } else if (ver == SCHEMA_VERSION) {
         if (meta_node_id_same(st) != 1) {
-            QGP_LOG_ERROR(LOG_TAG, "dht.db was made for another node id");
+            QGP_LOG_ERROR(LOG_TAG, "%s was made for another node id: this "
+                          "node's identity has changed. Delete the file to "
+                          "begin with an empty one; the network fills it again",
+                          path);
             goto fail;
         }
     } else {

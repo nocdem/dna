@@ -143,8 +143,8 @@ typedef struct {
      * component-split.md items 7, 16, 19, 31, 32): the DHT / storage half
      * runs as its own process (`nodus-storage`) and this server reaches it
      * over the Unix socket <data_path>/storage.sock
-     * (server/nodus_dht_backend_ipc.c) instead of opening nodus.db and
-     * channels.db itself. nodus.json "storage_external": true /
+     * (server/nodus_dht_backend_ipc.c) instead of opening dht.db
+     * itself. nodus.json "storage_external": true /
      * `--storage-external` (tools/nodus_node_config.c, beside
      * witness_external); default false = the in-process DHT,
      * unchanged. When true this server keeps 4000 / 4001 / 4002, sessions,
@@ -193,8 +193,7 @@ typedef struct {
     nodus_pubkey_t      client_pk;
     bool                authenticated;
 
-    /* Per-session rate limiting (the DHT methods' sv / fv windows are the
-     * DHT's: nodus_dht_inter_session_t) */
+    /* Per-session rate limiting (the DHT counts its own requests) */
     uint64_t            ps_window_start;
     int                 ps_count;
     uint64_t            cr_window_start;
@@ -230,9 +229,6 @@ typedef struct {
      * does not change. */
     uint8_t             nonce[NODUS_NONCE_LEN];
     bool                nonce_pending;
-
-    /* The session's LISTEN keys and put-rate window are the DHT's
-     * (nodus_dht_session_t, same slot). */
 
     /* Circuit table (VPN mesh Faz 1) */
     nodus_circuit_table_t   circuits;
@@ -280,9 +276,8 @@ typedef struct nodus_server {
      * (witness->p2p, nodus_witness_p2p.h). */
     nodus_udp_t             udp;
 
-    /* The DHT / storage half (routing, lookups, replication, nodus.db,
-     * channels.db), behind the DHT backend (split S4,
-     * server/nodus_dht_backend.h). Set by nodus_server_init. */
+    /* The DHT, behind the DHT backend (server/nodus_dht_backend.h). Set by
+     * nodus_server_init. */
     nodus_dht_backend_t    *dht;
 
     /* Consensus */
@@ -291,14 +286,10 @@ typedef struct nodus_server {
     /* The witness module, behind the chain backend (NULL when its init
      * failed — the node runs without consensus) */
     nodus_chain_backend_t  *chain;
-    /* The partial-wipe marker has been written by this process: at the end
-     * of nodus_server_init, or (split S3 witness_external / S5b
-     * storage_external) by nodus_server_run once the chain is open and the
-     * DHT's databases exist (nodus_server_marker_dbs_ready). Read only in
-     * those two modes. */
+    /* The genesis marker HAS been written by this process: at the end of
+     * nodus_server_init, or by nodus_server_run once the chain is open. */
     bool                    genesis_marker_armed;
-    /* S5b: the second the run loop last asked nodus_server_marker_dbs_ready
-     * (it stats two files; once a second at most while waiting). */
+    /* The second the run loop last tried (once a second while waiting). */
     uint64_t                last_marker_check;
 
     /* Presence tracking (connected clients, cluster-wide) */
@@ -354,7 +345,7 @@ typedef struct nodus_server {
  * table (decision docs/plans/decisions/2026-10-01-nodus-component-split.md
  * items 2, 12). nodus_server.c references no in-process DHT or witness
  * object by name: nodus-core links the IPC table and nothing pulls
- * nodus_dht_server.c / nodus_witness.c into it (tests/core_linked.cmake).
+ * kad_host.c / nodus_witness.c into it (tests/core_linked.cmake).
  *
  *   admit      NULL, or called first with the config: non-zero refuses the
  *              start (logged by the callee) before anything is opened.
@@ -373,8 +364,7 @@ typedef struct {
     int (*admit)(const nodus_server_config_t *config);
     int (*check_pin)(const char *data_path, const uint8_t pin[32]);
     int (*dht_new)(const nodus_dht_host_t *host, nodus_dht_backend_t **out);
-    int (*dht_open)(nodus_dht_backend_t *b, const char *data_path,
-                    const char *self_ip, uint16_t self_peer_port);
+    int (*dht_open)(nodus_dht_backend_t *b, const nodus_dht_open_t *open);
     int (*chain_open)(const nodus_witness_host_t *host,
                       const nodus_witness_config_t *config,
                       nodus_chain_backend_t **out);
@@ -431,21 +421,9 @@ void nodus_server_inter_chain_refresh(nodus_server_t *srv);
 int nodus_server_init_ex(nodus_server_t *srv, const nodus_server_config_t *config,
                          const nodus_server_backends_t *be);
 
-/* nodus_server_check_partial_wipe (PR 3 / E5, H-10) is declared in
- * server/nodus_partial_wipe.h, included above — its own object since
- * split S5b, so nodus-storage links it without this server. */
-
-/**
- * Split S5b — may this server arm the partial-wipe marker now, as far as the
- * DHT's two databases go? The marker asserts "all three databases are real"
- * (O16A, nodus_server_init). The in-process DHT has opened nodus.db and
- * channels.db before the marker is armed, so: true. With
- * `storage_external` this process opens neither — nodus-storage does, and
- * may not have yet — so: true only when both files exist under data_path
- * ("/tmp" when empty), the rule tools/nodus-witness.c (core_dbs_present)
- * applies from the other side. Reads the file system only (stat).
- */
-bool nodus_server_marker_dbs_ready(const nodus_server_config_t *cfg);
+/* nodus_server_check_partial_wipe and nodus_server_write_genesis_marker are
+ * declared in server/nodus_partial_wipe.h, included above — their own object,
+ * so nodus-storage and nodus-witness link them without this server. */
 
 /* ── S1 witness seam ──────────────────────────────────────────────────
  *
@@ -555,20 +533,18 @@ void nodus_server_close(nodus_server_t *srv);
 
 /**
  * Fill the DHT's host view from this server: `identity` points at
- * `srv->identity`; send_to_origin writes to `srv->sessions[slot].conn` /
- * `srv->inter_sessions[slot].conn` when that session's dht_gen equals the
- * origin's generation (else nothing is sent, -1); udp_send uses `srv->udp`;
- * inter_send
- * is the inter-node pool send (`srv->inter_tcp`); hint_wanted asks
- * `srv->cluster`.
+ * `srv->identity`; send_to_origin, close_origin and unsent act on
+ * `srv->sessions[slot].conn` / `srv->inter_sessions[slot].conn` when that
+ * session's dht_gen equals the origin's generation (else nothing happens);
+ * status and roles are what the server read of the chain last; ask_name goes to
+ * the witness behind `srv->chain`.
  */
 void nodus_server_dht_host(nodus_server_t *srv, nodus_dht_host_t *out);
 
 /**
  * Core's outbound 4002 dial — find-or-dial on `srv->inter_tcp`, shared by
- * every outbound site core has: the DHT host's inter_send (replication,
- * republish, hinted retry), presence p_sync and circuits (decision
- * 2026-10-01-nodus-component-split item 30).
+ * every outbound site core has: presence p_sync and circuits (decision
+ * 2026-10-01-nodus-component-split item 30). The DHT dials its own sessions.
  *
  * Find (nodus_server_inter_find): with `expected_node_id` NULL, the first
  * pool entry for ip:port is returned as it is, whatever it is (unchanged
@@ -708,7 +684,7 @@ int nodus_sessions_evict_plan(const nodus_session_t *sessions, int n,
  * INTERNAL — exposed ONLY so unit tests can drive them in-process
  * (tests/test_inter_circuit_uaf.c, test_inter_preauth_gate.c,
  * test_bf_forward_frames.c, test_inter_role_split.c). Not an API: no other
- * module calls these. The DHT Package A helpers are in dht/nodus_dht.h.
+ * module calls these.
  * ════════════════════════════════════════════════════════════════════ */
 
 /** F1: a 4002 conn is going away — close every inter-circuit routed over
@@ -732,15 +708,6 @@ void nodus_server_dispatch_inter_frame(nodus_server_t *srv,
 /** The body of the 4002 transport's on_disconnect callback (F1 circuit
  *  release + inter session clear), for in-process tests. */
 void nodus_server_inter_disconnected(nodus_server_t *srv, nodus_tcp_conn_t *conn);
-
-/** The 4002 transport's pending-full hook (`ctx` = the server): a frame to
- *  an authenticated cluster member that neither wbuf nor the pending queue
- *  could take is parked in the DHT hint table ONLY if it is a DHT
- *  replication frame (T1 "sv" / T2 "m_sv" query); anything else is dropped
- *  with a log line (split S5a, decision item 33). For in-process tests. */
-void nodus_server_on_pending_full(nodus_tcp_conn_t *conn,
-                                  const uint8_t *payload, size_t len,
-                                  void *ctx);
 
 #ifdef __cplusplus
 }

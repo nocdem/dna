@@ -2,9 +2,11 @@
  * Nodus — Server Integration Test
  *
  * Starts a server, connects a client, authenticates,
- * then tests PUT/GET/LISTEN round-trips.
- * Fixture: peer authentication is required; the round-trip assertions stay
- * unchanged. No extra compile flags/environment; teardown removes the test
+ * then tests the DHT requests of a client: dput and dget round-trip and their
+ * malformed forms, and every method of the old DHT is an unknown method now
+ * (docs/plans/approved/2026-12-22-new-dht-kademlia.md 7.6).
+ * Fixture: peer authentication is required; the server is the only node of its
+ * role list. No extra compile flags/environment; teardown removes the test
  * directory. Setup failure fails the test rather than skipping assertions.
  */
 
@@ -15,6 +17,8 @@
 #include "crypto/nodus_identity.h"
 #include "nodus/nodus_types.h"
 #include "protocol/nodus_wire.h"
+#include "protocol/nodus_cbor.h"
+#include "kad/kad_client_wire.h"
 #include "nodus_test_session.h"
 
 #include <arpa/inet.h>
@@ -84,6 +88,31 @@ static void server_init_outcome(bool ready) {
 #define TS_CH_PORT      13903
 #define TS_WITNESS_PORT 13904
 
+/* The server's chain backend (nodus_test_session.h) with one more answer: the
+ * role list, on which this server is the only node. Its DHT is then the whole
+ * network: every closest set is this node. */
+static nodus_key_t only_node;
+static int only_node_roles(nodus_chain_backend_t *b, nodus_inter_role_list_t *out) {
+    (void)b;
+    memset(out, 0, sizeof(*out));
+    out->height = 1;
+    out->validators[0] = only_node;
+    out->validator_count = 1;
+    return 1;
+}
+static int only_node_chain(const nodus_witness_host_t *host,
+                           const nodus_witness_config_t *cfg,
+                           nodus_chain_backend_t **out) {
+    static nodus_chain_backend_ops_t ops;
+    int rc = nts_new_chain(host, cfg, out);
+    if (rc != 0) return rc;
+    only_node = host->identity->node_id;
+    ops = *(*out)->ops;
+    ops.roles = only_node_roles;
+    (*out)->ops = &ops;
+    return 0;
+}
+
 static void *server_thread(void *arg) {
     (void)arg;
 
@@ -110,6 +139,7 @@ static void *server_thread(void *arg) {
      * runs it with a backend that reports an open chain and the test chain id. */
     nodus_server_backends_t be;
     nts_fake_chain_be(&be);
+    be.chain_open = only_node_chain;
     if (nodus_server_init_ex(&server, &config, &be) != 0) {
         fprintf(stderr, "server init failed\n");
         server_init_outcome(false);
@@ -183,21 +213,23 @@ static volatile bool resp_ready = false;
 static uint32_t next_txn = 1;
 static uint8_t proto_buf[32768];
 
-/* Track message types seen (for multi-message tests) */
-static volatile bool seen_put_ok = false;
-static volatile bool seen_value_changed = false;
+/* The same frame as it came: the answers to dput and dget have their own
+ * decoders (kad/kad_client_wire.h). */
+static uint8_t last_raw[65536];
+static size_t last_raw_len = 0;
 
 static void on_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
                       size_t len, void *ctx) {
     (void)conn; (void)ctx;
     nodus_t2_msg_free(&last_resp);
     memset(&last_resp, 0, sizeof(last_resp));
-    if (nodus_t2_decode(payload, len, &last_resp) == 0) {
-        resp_ready = true;
-        /* Track specific message types */
-        if (strcmp(last_resp.method, "put_ok") == 0) seen_put_ok = true;
-        if (strcmp(last_resp.method, "value_changed") == 0) seen_value_changed = true;
+    last_raw_len = 0;
+    if (len <= sizeof(last_raw)) {
+        memcpy(last_raw, payload, len);
+        last_raw_len = len;
     }
+    (void)nodus_t2_decode(payload, len, &last_resp);
+    resp_ready = true;
 }
 
 static void on_disconnect(nodus_tcp_conn_t *conn, void *ctx) {
@@ -284,100 +316,120 @@ static void test_ping(void) {
     PASS();
 }
 
-static void test_put_get(void) {
-    TEST("PUT + GET round-trip");
+/* The DHT's requests: a signed record stored and read back unchanged. */
+static void test_dput_dget(void) {
+    TEST("dput + dget round-trip");
+    static const char body[] = "hello nodus";
+    kad_record_t r;
+    memset(&r, 0, sizeof(r));
+    r.kind = KAD_KIND_OWNED;
+    memcpy(r.label, "test_server", 11);
+    r.pk = client_id.pk;
+    r.seq = 1;
+    r.end = nodus_time_now() + 3600;
+    r.body = (const uint8_t *)body;
+    r.body_len = sizeof(body);
+    if (kad_record_sign(&r, &client_id.sk) != 0) { FAIL("sign"); return; }
 
-    /* Hash the key */
-    nodus_key_t key;
-    nodus_hash((const uint8_t *)"test-key", 8, &key);
-
-    /* Create and sign value */
-    const char *data = "hello nodus";
-    size_t data_len = strlen(data);
-
-    nodus_value_t *val = NULL;
-    nodus_value_create(&key, (const uint8_t *)data, data_len,
-                        NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                        1, 1, &client_id.pk, &val);
-    nodus_value_sign(val, &client_id.sk);
-
-    /* PUT */
     size_t len = 0;
     uint32_t txn = next_txn++;
-    nodus_t2_put(txn, session_token, &key, (const uint8_t *)data, data_len,
-                  NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                  1, 1, &val->signature,
-                  proto_buf, sizeof(proto_buf), &len);
+    if (kad_cw_put_req_encode(txn, NULL, &r, proto_buf, sizeof(proto_buf), &len) != 0) {
+        FAIL("encode dput"); return;
+    }
     nodus_tcp_send(client_conn, proto_buf, len);
-    nodus_value_free(val);
-
-    if (!wait_response(5000)) { FAIL("no PUT response"); return; }
-    if (last_resp.type == 'e') {
-        char buf[256];
-        snprintf(buf, sizeof(buf), "PUT error: [%d] %s",
-                 last_resp.error_code, last_resp.error_msg);
-        FAIL(buf); return;
+    if (!wait_response(5000)) { FAIL("no dput answer"); return; }
+    kad_cw_put_ans_t put;
+    if (kad_cw_put_ans_decode(last_raw, last_raw_len, &put) != KAD_OK ||
+        put.txn != txn || put.code != KAD_PUT_STORED || put.ack != 1 || put.asked != 1) {
+        FAIL("dput not STORED by the one node"); return;
     }
 
-    /* GET */
+    kad_cw_get_t get;
+    memset(&get, 0, sizeof(get));
+    get.kind = r.kind;
+    get.key = r.key;
     txn = next_txn++;
-    nodus_t2_get(txn, session_token, &key, proto_buf, sizeof(proto_buf), &len);
+    if (kad_cw_get_req_encode(txn, NULL, &get, 1, proto_buf, sizeof(proto_buf), &len) != 0) {
+        FAIL("encode dget"); return;
+    }
     nodus_tcp_send(client_conn, proto_buf, len);
-
-    if (!wait_response(5000)) { FAIL("no GET response"); return; }
-    if (!last_resp.value) { FAIL("no value in GET response"); return; }
-    if (last_resp.value->data_len != data_len ||
-        memcmp(last_resp.value->data, data, data_len) != 0) {
-        FAIL("data mismatch"); return;
+    if (!wait_response(5000)) { FAIL("no dget answer"); return; }
+    static kad_cw_get_ans_t ans;
+    static kad_record_t got;
+    nodus_key_t want, have;
+    if (kad_cw_get_ans_decode(last_raw, last_raw_len, &ans) != KAD_OK ||
+        ans.txn != txn || ans.index != 0 || ans.code != KAD_GET_FOUND ||
+        ans.rec_count != 1 || kad_cw_recs_next(&ans.recs, &got) != 1) {
+        FAIL("dget did not find the record"); return;
+    }
+    if (kad_record_authentic(&got, NULL) != KAD_OK ||
+        kad_record_digest(&got, &have) != 0 || kad_record_digest(&r, &want) != 0 ||
+        nodus_key_cmp(&have, &want) != 0 || got.body_len != sizeof(body) ||
+        memcmp(got.body, body, sizeof(body)) != 0) {
+        FAIL("another record came back"); return;
     }
     PASS();
 }
 
-static void test_listen_notify(void) {
-    TEST("LISTEN + PUT triggers VALUE_CHANGED");
+/* {"t":txn,"y":"q","q":method,"tok":token,"a":{}} */
+static size_t bare_request(uint32_t txn, const char *method) {
+    cbor_encoder_t e;
+    cbor_encoder_init(&e, proto_buf, sizeof(proto_buf));
+    cbor_encode_map(&e, 5);
+    cbor_encode_cstr(&e, "t"); cbor_encode_uint(&e, txn);
+    cbor_encode_cstr(&e, "y"); cbor_encode_cstr(&e, "q");
+    cbor_encode_cstr(&e, "q"); cbor_encode_cstr(&e, method);
+    cbor_encode_cstr(&e, "tok");
+    cbor_encode_bstr(&e, session_token, NODUS_SESSION_TOKEN_LEN);
+    cbor_encode_cstr(&e, "a"); cbor_encode_map(&e, 0);
+    return cbor_encoder_len(&e);
+}
 
-    /* Subscribe to a key */
-    nodus_key_t key;
-    nodus_hash((const uint8_t *)"watch-key", 9, &key);
-
-    size_t len = 0;
+/* One request without its fields: the error of protocol code, and which text. */
+static bool refused_with(const char *method, const char *text, char *why, size_t cap) {
     uint32_t txn = next_txn++;
-    nodus_t2_listen(txn, session_token, &key,
-                     proto_buf, sizeof(proto_buf), &len);
+    size_t len = bare_request(txn, method);
     nodus_tcp_send(client_conn, proto_buf, len);
-
-    if (!wait_response(5000)) { FAIL("no LISTEN response"); return; }
-    if (last_resp.type == 'e') { FAIL("LISTEN error"); return; }
-
-    /* PUT to the same key → should get VALUE_CHANGED notification */
-    const char *data = "notified!";
-    size_t data_len = strlen(data);
-
-    nodus_value_t *val = NULL;
-    nodus_value_create(&key, (const uint8_t *)data, data_len,
-                        NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                        2, 1, &client_id.pk, &val);
-    nodus_value_sign(val, &client_id.sk);
-
-    txn = next_txn++;
-    nodus_t2_put(txn, session_token, &key, (const uint8_t *)data, data_len,
-                  NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                  2, 1, &val->signature,
-                  proto_buf, sizeof(proto_buf), &len);
-    nodus_tcp_send(client_conn, proto_buf, len);
-    nodus_value_free(val);
-
-    /* Both PUT_OK and VALUE_CHANGED may arrive in the same poll cycle.
-     * The on_frame callback tracks both via seen_put_ok/seen_value_changed flags. */
-    seen_put_ok = false;
-    seen_value_changed = false;
-
-    for (int attempts = 0; attempts < 50 && (!seen_put_ok || !seen_value_changed); attempts++) {
-        resp_ready = false;
-        nodus_tcp_poll(&client_tcp, 100);
+    if (!wait_response(5000)) {
+        snprintf(why, cap, "%s: no answer", method);
+        return false;
     }
+    if (last_resp.type != 'e' || last_resp.txn_id != txn ||
+        last_resp.error_code != NODUS_ERR_PROTOCOL_ERROR ||
+        (text && strcmp(last_resp.error_msg, text) != 0)) {
+        snprintf(why, cap, "%s: type %c code %d \"%s\"", method,
+                 last_resp.type ? last_resp.type : '-', last_resp.error_code,
+                 last_resp.error_msg);
+        return false;
+    }
+    return true;
+}
 
-    if (!seen_value_changed) { FAIL("no VALUE_CHANGED received"); return; }
+static void test_old_methods_unknown(void) {
+    TEST("the old DHT's methods are unknown methods");
+    static const char *const gone[] = {
+        "put", "get", "get_all", "get_batch", "cnt_batch", "listen", "unlisten",
+        "m_put", "m_meta", "m_chunk"
+    };
+    char why[256];
+    for (size_t i = 0; i < sizeof(gone) / sizeof(gone[0]); i++)
+        if (!refused_with(gone[i], "unknown method", why, sizeof(why))) {
+            FAIL(why); return;
+        }
+    PASS();
+}
+
+static void test_dht_malformed(void) {
+    TEST("dput and dget without fields: an error, the session stays");
+    char why[256];
+    if (!refused_with("dput", NULL, why, sizeof(why)) ||
+        !refused_with("dget", NULL, why, sizeof(why))) { FAIL(why); return; }
+    size_t len = 0;
+    nodus_t2_ping(next_txn++, session_token, proto_buf, sizeof(proto_buf), &len);
+    nodus_tcp_send(client_conn, proto_buf, len);
+    if (!wait_response(5000) || strcmp(last_resp.method, "pong") != 0) {
+        FAIL("the session is gone"); return;
+    }
     PASS();
 }
 
@@ -418,86 +470,6 @@ static void test_unauth_rejected(void) {
     close(fd);
     if (!eof) { FAIL("connection stayed open"); return; }
     if (got != 0) { FAIL("the node wrote bytes to an unauthenticated peer"); return; }
-    PASS();
-}
-
-static void test_rate_limit(void) {
-    TEST("rate limiting on PUT");
-
-    /* We can't easily trigger rate limiting in a test (would need 60+ PUTs),
-     * so just verify the mechanism exists by doing a few PUTs successfully */
-    nodus_key_t key;
-    nodus_hash((const uint8_t *)"rate-test", 9, &key);
-    int successes = 0;
-
-    for (int i = 0; i < 5; i++) {
-        char data[32];
-        snprintf(data, sizeof(data), "val-%d", i);
-        size_t data_len = strlen(data);
-
-        nodus_value_t *val = NULL;
-        nodus_value_create(&key, (const uint8_t *)data, data_len,
-                            NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                            (uint64_t)(100 + i), (uint64_t)(i + 1),
-                            &client_id.pk, &val);
-        nodus_value_sign(val, &client_id.sk);
-
-        size_t len = 0;
-        uint32_t txn = next_txn++;
-        nodus_t2_put(txn, session_token, &key, (const uint8_t *)data, data_len,
-                      NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                      (uint64_t)(100 + i), (uint64_t)(i + 1), &val->signature,
-                      proto_buf, sizeof(proto_buf), &len);
-        nodus_tcp_send(client_conn, proto_buf, len);
-        nodus_value_free(val);
-
-        /* Consume all responses (put_ok + possibly value_changed from listener) */
-        for (int j = 0; j < 5; j++) {
-            if (!wait_response(500)) break;
-            if (last_resp.type != 'e') successes++;
-        }
-    }
-
-    if (successes < 5) {
-        char buf[64];
-        snprintf(buf, sizeof(buf), "expected >= 5 successes, got %d", successes);
-        FAIL(buf); return;
-    }
-    PASS();
-}
-
-static void test_get_all(void) {
-    TEST("GET_ALL returns multiple values");
-
-    /* Drain any leftover notifications from previous tests */
-    for (int i = 0; i < 10; i++) {
-        resp_ready = false;
-        nodus_tcp_poll(&client_tcp, 50);
-    }
-
-    /* We stored several values under "rate-test" key with different value_ids */
-    nodus_key_t key;
-    nodus_hash((const uint8_t *)"rate-test", 9, &key);
-
-    size_t len = 0;
-    uint32_t txn = next_txn++;
-    nodus_t2_get_all(txn, session_token, &key, proto_buf, sizeof(proto_buf), &len);
-    nodus_tcp_send(client_conn, proto_buf, len);
-
-    /* Wait for response, skipping any stale notifications */
-    bool got_result = false;
-    for (int attempts = 0; attempts < 50 && !got_result; attempts++) {
-        if (wait_response(200)) {
-            if (last_resp.type == 'r' && strcmp(last_resp.method, "value_changed") != 0)
-                got_result = true;
-        }
-    }
-
-    if (!got_result) { FAIL("no GET_ALL response"); return; }
-    /* Should have at least 1 value (storage may deduplicate by key+owner+vid) */
-    if (last_resp.value_count == 0 && !last_resp.value) {
-        FAIL("no values returned"); return;
-    }
     PASS();
 }
 
@@ -965,11 +937,10 @@ int main(void) {
     if (client_conn) test_auth();
     if (authenticated) {
         test_ping();
-        test_put_get();
-        test_listen_notify();
+        test_dput_dget();
+        test_old_methods_unknown();
+        test_dht_malformed();
         test_unauth_rejected();
-        test_rate_limit();
-        test_get_all();
         test_presence_query();
         test_presence_query_unknown();
         test_presence_query_mixed();

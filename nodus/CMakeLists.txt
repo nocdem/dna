@@ -137,10 +137,8 @@ endif()
 # Client SDK + protocol + crypto: all platforms (TCP is cross-platform)
 set(NODUS_SOURCES
     # Core
+    # The value of the old DHT: only the client library's old methods use it
     src/core/nodus_value.c
-    src/core/nodus_routing.c
-    src/core/nodus_storage.c
-    src/core/nodus_media_storage.c
 
     # DHT record core: pure functions, all platforms and the browser module
     src/kad/kad_record.c
@@ -791,12 +789,12 @@ if(NOT WIN32)
         # (tests/core_linked.cmake).
         src/server/nodus_server_backends_inproc.c
         src/server/nodus_server_backends_ipc.c
-        # Split S4 — the DHT / storage half: its handlers, ticks and state
-        # (dht/nodus_dht.h), reached only through server/nodus_dht_backend.h.
-        # No core-only symbol (auth, presence, cluster, sessions) is
-        # referenced from these TUs (test_dht_linked).
-        src/dht/nodus_dht_server.c
-        src/dht/nodus_dht_media.c
+        # The owner of the DHT node (src/kad/ above): store file, clock, its
+        # own 4002 sessions, the clients' dput and dget. Run by nodus-storage
+        # and by the combined nodus-server, reached by core only through
+        # server/nodus_dht_backend.h. No core-only symbol (auth, presence,
+        # cluster, sessions) is referenced from it (test_dht_linked).
+        src/kad/kad_host.c
         src/server/nodus_auth.c
         src/server/nodus_presence.c
         # Split S5a (decision item 28): the DIALER side of the 4002
@@ -805,19 +803,18 @@ if(NOT WIN32)
         # Knows no server, session or transport type.
         src/server/nodus_inter_dial.c
         # Split S4 (decision 2026-10-01-nodus-component-split.md): the
-        # server's one door to its DHT / storage half, in-process
-        # implementation (server/nodus_dht_backend.h).
+        # server's one door to the DHT, in-process implementation
+        # (server/nodus_dht_backend.h).
         src/server/nodus_dht_backend_inproc.c
         # Split S5b — the IPC implementation of the same door (core side of
         # <data_path>/storage.sock, "storage_external"), the storage side's
-        # runtime (listener, origin shadows, control connection, its own
-        # outbound 4002 pool — the nodus-storage process) and the frame
-        # codec both ends link. The two dht/ TUs include no server header
-        # but the shared dialer's (tests/storage_linked.cmake).
+        # runtime (listener, origins, control connection — the nodus-storage
+        # process) and the frame codec both ends link. The two dht/ TUs
+        # reference no server object (tests/storage_linked.cmake).
         src/server/nodus_dht_backend_ipc.c
         src/dht/nodus_dht_ipc.c
-        # Split S5b — the H-10 partial-wipe boot gate in its own object, so
-        # nodus-storage runs the same check as core before opening nodus.db.
+        # The start-up check on a lost chain database and its marker, in an
+        # object of their own: core, nodus-storage and nodus-witness run them.
         src/server/nodus_partial_wipe.c
         src/dht/nodus_dht_ipc_wire.c
         # Split S1 (decision 2026-10-01-nodus-component-split.md): the
@@ -1713,44 +1710,6 @@ add_executable(test_identity_load_or_create tests/test_identity_load_or_create.c
 target_link_libraries(test_identity_load_or_create nodus dsa kem nodus)
 add_test(NAME test_identity_load_or_create COMMAND test_identity_load_or_create)
 
-# Routing table test
-add_executable(test_routing tests/test_routing.c)
-target_link_libraries(test_routing nodus dsa nodus)
-add_test(NAME test_routing COMMAND test_routing)
-
-# Shared fixture for storage tests (unique mkstemp path + WAL/SHM cleanup).
-# Used as a source dep by every storage test below so the .o is rebuilt
-# when the helper changes.
-set(NODUS_TEST_STORAGE_HELPER tests/test_storage_helper.c)
-
-# Storage test
-add_executable(test_storage tests/test_storage.c ${NODUS_TEST_STORAGE_HELPER})
-target_link_libraries(test_storage nodus dsa nodus)
-add_test(NAME test_storage COMMAND test_storage)
-
-# DHT Package A storage tests (F5 owner quota, F7 stale put, F4 hint caps,
-# owner-scoped + paged reads)
-add_executable(test_storage_owner_quota tests/test_storage_owner_quota.c ${NODUS_TEST_STORAGE_HELPER})
-target_link_libraries(test_storage_owner_quota nodus dsa nodus)
-add_test(NAME test_storage_owner_quota COMMAND test_storage_owner_quota)
-
-add_executable(test_storage_put_stale tests/test_storage_put_stale.c ${NODUS_TEST_STORAGE_HELPER})
-target_link_libraries(test_storage_put_stale nodus dsa nodus)
-add_test(NAME test_storage_put_stale COMMAND test_storage_put_stale)
-
-add_executable(test_hinted_caps tests/test_hinted_caps.c ${NODUS_TEST_STORAGE_HELPER})
-target_link_libraries(test_hinted_caps nodus dsa nodus)
-add_test(NAME test_hinted_caps COMMAND test_hinted_caps)
-
-add_executable(test_storage_get_all_page tests/test_storage_get_all_page.c ${NODUS_TEST_STORAGE_HELPER})
-target_link_libraries(test_storage_get_all_page nodus dsa nodus)
-add_test(NAME test_storage_get_all_page COMMAND test_storage_get_all_page)
-
-# Media storage test
-add_executable(test_media_storage tests/test_media_storage.c)
-target_link_libraries(test_media_storage nodus dsa nodus)
-add_test(NAME test_media_storage COMMAND test_media_storage)
-
 # Hash ring test
 add_executable(test_hashring tests/test_hashring.c)
 target_link_libraries(test_hashring nodus dsa nodus)
@@ -1781,28 +1740,14 @@ add_executable(test_tier2 tests/test_tier2.c)
 target_link_libraries(test_tier2 nodus dsa nodus)
 add_test(NAME test_tier2 COMMAND test_tier2)
 
-# DHT Package A (server + wire): own / pg / after / more / next wire,
-# forwarded-read merge (S1/F6), originator paging (S3), could-not-look
-# (S6), inter-circuit lifetime (F1/F1b), 4002 pre-auth / pre-key gate
-# (F2/F3). All in-process, no sockets.
+# The old DHT's client methods, own / pg / after / more / next wire (the
+# client library keeps its side for now). In-process, no sockets.
 add_executable(test_tier2_owner_page tests/test_tier2_owner_page.c)
 target_link_libraries(test_tier2_owner_page nodus dsa nodus)
 add_test(NAME test_tier2_owner_page COMMAND test_tier2_owner_page)
 
-add_executable(test_bf_merge_pure tests/test_bf_merge_pure.c)
-target_link_libraries(test_bf_merge_pure nodus dsa kem nodus)
-add_test(NAME test_bf_merge_pure COMMAND test_bf_merge_pure)
-
-add_executable(test_get_all_paging tests/test_get_all_paging.c)
-target_link_libraries(test_get_all_paging nodus dsa kem nodus)
-add_test(NAME test_get_all_paging COMMAND test_get_all_paging)
-
-add_executable(test_get_unavailable tests/test_get_unavailable.c)
-target_link_libraries(test_get_unavailable nodus dsa kem nodus)
-add_test(NAME test_get_unavailable COMMAND test_get_unavailable)
-
-# Split item 29: a deferred DHT reply reaches only the session generation
-# that asked (DHT guard, core guard, both). In-process, no sockets, no store.
+# Split item 29: an answer of the DHT reaches only the session generation
+# that asked (DHT guard, core guard, both). In-process, no sockets, no file.
 add_executable(test_origin_gen tests/test_origin_gen.c)
 target_link_libraries(test_origin_gen nodus dsa kem nodus)
 add_test(NAME test_origin_gen COMMAND test_origin_gen)
@@ -1814,20 +1759,14 @@ add_executable(test_session_limit tests/test_session_limit.c)
 target_link_libraries(test_session_limit nodus dsa kem nodus)
 add_test(NAME test_session_limit COMMAND test_session_limit)
 
-# Split S5a item 30: core's outbound 4002 dials (presence p_sync, circuits,
-# the DHT's inter_send) pin the expected peer identity; the routing
+# Split S5a item 30: core's outbound 4002 dials (presence p_sync, circuits)
+# pin the expected peer identity; the routing
 # snapshot carries node_id. One loopback listener, no event loop run.
 # Split S5a item 28: the shared 4002 dialer handshake module against an
 # in-memory peer (correct pin, wrong / missing pin, bad kpk_sig, downgrade).
 add_executable(test_inter_dial tests/test_inter_dial.c)
 target_link_libraries(test_inter_dial nodus dsa kem nodus)
 add_test(NAME test_inter_dial COMMAND test_inter_dial)
-
-# Split S5a item 33: the 4002 pending-full hook parks only DHT replication
-# frames (sv / m_sv) in the hint table; p_sync, ri_*, replies are dropped.
-add_executable(test_pending_full_hint tests/test_pending_full_hint.c)
-target_link_libraries(test_pending_full_hint nodus dsa kem nodus)
-add_test(NAME test_pending_full_hint COMMAND test_pending_full_hint)
 
 add_executable(test_presence_dial_pin tests/test_presence_dial_pin.c)
 target_link_libraries(test_presence_dial_pin nodus dsa kem nodus)
@@ -1841,22 +1780,10 @@ add_executable(test_inter_preauth_gate tests/test_inter_preauth_gate.c)
 target_link_libraries(test_inter_preauth_gate nodus dsa kem nodus)
 add_test(NAME test_inter_preauth_gate COMMAND test_inter_preauth_gate)
 
-# DHT Package A rev 2: forward path driven with crafted 4002 reply frames
-# (items 11-16, responder storage fault) and the 4002 handshake role split
-# (item 7). In-process, no sockets; the frames test uses the storage fixture.
-add_executable(test_bf_forward_frames tests/test_bf_forward_frames.c ${NODUS_TEST_STORAGE_HELPER})
-target_link_libraries(test_bf_forward_frames nodus dsa kem nodus)
-add_test(NAME test_bf_forward_frames COMMAND test_bf_forward_frames)
-
+# The 4002 handshake role split. In-process, no sockets.
 add_executable(test_inter_role_split tests/test_inter_role_split.c)
 target_link_libraries(test_inter_role_split nodus dsa kem nodus)
 add_test(NAME test_inter_role_split COMMAND test_inter_role_split)
-
-# DHT Package A (A3): the batch-forward receive reads the frame header
-# little-endian like the wire, checks version, bounds length by the buffer.
-add_executable(test_bf_recv_frame tests/test_bf_recv_frame.c)
-target_link_libraries(test_bf_recv_frame nodus dsa kem nodus)
-add_test(NAME test_bf_recv_frame COMMAND test_bf_recv_frame)
 
 # P0-A (2026-09-28): tier-1 / tier-2 / value decoders refuse a repeated map
 # key and a heap field written from two maps; value types outside {1,2,3}.
@@ -2194,20 +2121,15 @@ add_executable(test_witness_ipc tests/test_witness_ipc.c)
 target_link_libraries(test_witness_ipc nodus dsa nodus)
 add_test(NAME test_witness_ipc COMMAND test_witness_ipc)
 
-# Component split S5b: the DHT IPC (dht/nodus_dht_ipc.c, the nodus-storage
-# runtime, with a real DHT in a mkdtemp dir) against the core's IPC DHT
-# backend (server/nodus_dht_backend_ipc.c) over a real storage.sock —
-# routing / membership snapshots, preface fp+pk / fp+ip, replies and
-# cross-origin pushes addressed by generation, UDP relay and peer-event
-# order, decision 32 (storage closes an origin → core ends that session),
-# deterministic slot-reuse reorder with held connections, decision 31
-# (control down → the error at once, no dial), both queue bounds, full
-# snapshot re-push on reconnect, origin generation over sockets, and the
-# storage_external partial-wipe marker rule. One loopback listener on an
-# ephemeral port; no fixed port.
-add_executable(test_dht_ipc tests/test_dht_ipc.c)
-target_link_libraries(test_dht_ipc nodus dsa nodus)
-add_test(NAME test_dht_ipc COMMAND test_dht_ipc)
+# The DHT behind the storage program's boundary: dht/nodus_dht_ipc.c (the
+# nodus-storage runtime with a real DHT in a mkdtemp dir) against core's IPC
+# DHT backend (server/nodus_dht_backend_ipc.c) over a real storage.sock, and
+# other nodes played over real 4002 sessions on kernel-chosen loopback ports.
+# What it proves and how it can lie: its header.
+add_executable(test_kad_ipc tests/test_kad_ipc.c)
+target_link_libraries(test_kad_ipc nodus dsa kem nodus crypto)
+target_compile_options(test_kad_ipc PRIVATE -Wall -Wextra)
+add_test(NAME test_kad_ipc COMMAND test_kad_ipc)
 
 # Split S5b fix round F2: frames queued in a 4002 dial's auth queue are
 # re-sent ENCRYPTED, in order, when the channel key is set
@@ -3746,13 +3668,13 @@ target_link_libraries(test_witness_bootstrap_orphan_sentinel nodus dsa nodus)
 add_test(NAME test_witness_bootstrap_orphan_sentinel
          COMMAND test_witness_bootstrap_orphan_sentinel)
 
-# PR 3 / E5 — H-10 partial-wipe XOR check on the 3 SQLite DBs.
-# RED until the GREEN commit replaces the no-op stub in nodus_server.c.
-add_executable(test_server_partial_wipe_xor
-                tests/test_server_partial_wipe_xor.c)
-target_link_libraries(test_server_partial_wipe_xor nodus dsa nodus)
-add_test(NAME test_server_partial_wipe_xor
-         COMMAND test_server_partial_wipe_xor)
+# The start-up check on a lost chain database and the genesis marker
+# (server/nodus_partial_wipe.c): every state of the data directory, the refusal
+# line, the marker written and not written, and the server's own use of both.
+add_executable(test_partial_wipe tests/test_partial_wipe.c)
+target_link_libraries(test_partial_wipe nodus dsa kem nodus)
+target_compile_options(test_partial_wipe PRIVATE -Wall -Wextra)
+add_test(NAME test_partial_wipe COMMAND test_partial_wipe)
 
 # RFC 6962 Merkle domain tag tests (Phase 2 / Tasks 2.1, 2.2, 2.4)
 add_executable(test_merkle_domain_tags tests/test_merkle_domain_tags.c)
@@ -4235,34 +4157,10 @@ target_link_options(test_witness_bind_faults PRIVATE
 add_test(NAME test_witness_bind_faults COMMAND test_witness_bind_faults)
 
 # Replication phase tests
-add_executable(test_put_if_newer tests/test_put_if_newer.c ${NODUS_TEST_STORAGE_HELPER})
-target_link_libraries(test_put_if_newer nodus dsa nodus)
-add_test(NAME test_put_if_newer COMMAND test_put_if_newer)
-
-add_executable(test_routing_stale tests/test_routing_stale.c)
-target_link_libraries(test_routing_stale nodus dsa nodus)
-add_test(NAME test_routing_stale COMMAND test_routing_stale)
-
-add_executable(test_bucket_refresh tests/test_bucket_refresh.c)
-target_link_libraries(test_bucket_refresh nodus dsa nodus)
-add_test(NAME test_bucket_refresh COMMAND test_bucket_refresh)
-
-add_executable(test_hinted_handoff tests/test_hinted_handoff.c ${NODUS_TEST_STORAGE_HELPER})
-target_link_libraries(test_hinted_handoff nodus dsa nodus)
-add_test(NAME test_hinted_handoff COMMAND test_hinted_handoff)
-
-add_executable(test_fetch_batch tests/test_fetch_batch.c ${NODUS_TEST_STORAGE_HELPER})
-target_link_libraries(test_fetch_batch nodus dsa nodus)
-add_test(NAME test_fetch_batch COMMAND test_fetch_batch)
-
 # Channel rewrite protocol test
 add_executable(test_channel_protocol tests/test_channel_protocol.c)
 target_link_libraries(test_channel_protocol nodus dsa nodus)
 add_test(NAME test_channel_protocol COMMAND test_channel_protocol)
-
-add_executable(test_storage_cleanup tests/test_storage_cleanup.c ${NODUS_TEST_STORAGE_HELPER})
-target_link_libraries(test_storage_cleanup nodus dsa nodus)
-add_test(NAME test_storage_cleanup COMMAND test_storage_cleanup)
 
 # Channel server session management test
 add_executable(test_channel_server tests/test_channel_server.c)
@@ -4681,14 +4579,20 @@ endif()
 # 2026-10-01-nodus-component-split items 7, 10, 16, 19). Same command line
 # and config file as nodus-server (tools/nodus_node_config.c, item 18 —
 # WITHOUT nodus_node_config_witness.c and nodus_v2_gen_config.c: no 4004
-# p2p section, no network file, no derivation one-shot). It must not link
-# the server, auth, cluster, presence or witness: test_storage_linked
-# checks the symbol table.
+# p2p section, no derivation one-shot). It must not link the server, auth,
+# cluster, presence or witness: test_storage_linked checks the symbol table.
+# The network file's reader (the DHT's first contacts) shares its source file
+# with the witness's chain-pin check, which reaches into the witness: that file
+# is compiled here once more, one section per function, and what the reader does
+# not use is left out by the linker.
 add_executable(nodus-storage
     tools/nodus-storage.c
-    tools/nodus_node_config.c)
+    tools/nodus_node_config.c
+    src/witness/nodus_witness_network_file.c)
 target_link_libraries(nodus-storage nodus dsa nodus)
-target_compile_options(nodus-storage PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_link_options(nodus-storage PRIVATE -Wl,--gc-sections)
+target_compile_options(nodus-storage PRIVATE -Wall -Wextra
+    -Wno-unused-parameter -ffunction-sections)
 target_include_directories(nodus-storage PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 if(JSONC_FOUND)
@@ -4746,7 +4650,7 @@ add_test(NAME test_core_linked
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/core_linked.cmake)
 
 # Split S4 — LINK GATE for the DHT / storage half: a never-run probe that
-# references only the core -> DHT entry points (dht/nodus_dht.h), so its
+# references only the core -> DHT entry points (kad/kad_host.h), so its
 # linked symbol table is the closure of the DHT objects; `nm` must find no
 # server / auth / presence / cluster entry point in it and must find the
 # DHT's own (tests/dht_linked.cmake).

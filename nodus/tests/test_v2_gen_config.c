@@ -1299,40 +1299,22 @@ static int test_derive_idempotency_and_marker(void) {
 
     /* ── §6 — DERIVATION MUST *NOT* ARM THE PARTIAL-WIPE GATE ────────
      *
-     * This assertion is the inverse of what an earlier cut of this work
-     * asserted, and the inversion is the point.
+     * The marker does not mean "a chain exists" but "this node has completed
+     * a start with a chain" (server/nodus_partial_wipe.h). The derivation is
+     * the ceremony before any start: it may run on another host, and its
+     * result is copied from there. Core or the witness writes the marker when
+     * it has the chain open. So: after a derivation and before any program has
+     * run, the marker MUST be absent.
      *
-     * That cut wrote the marker here, reasoning that a derived chain
-     * should arm the gate the way a legacy genesis does. It was wrong.
-     * The marker does not mean "a chain exists" — it means "this node
-     * has completed a normal boot with a chain", because the gate it
-     * arms (nodus_server_check_partial_wipe) demands that nodus.db,
-     * channels.db and witness_*.db be all-present or all-absent. The
-     * builder creates exactly ONE of those three, and the gate runs
-     * BEFORE nodus_server_init creates the other two. A marker written
-     * here therefore fails the gate on the very next start of a freshly
-     * provisioned host — and the refusal's printed remedy is to delete
-     * all three databases, i.e. the chain just derived.
-     *
-     * The write now lives on the success path of nodus_server_init,
-     * after all three databases are open. So: after a derivation and
-     * before any server has run, the marker MUST be absent.
-     *
-     * ⚠ WHAT THIS TEST DOES NOT COVER, stated so nobody reads a green
-     * run as more than it is: the server-side write itself. Reaching it
-     * needs nodus_server_init, which binds sockets and is out of scope
-     * for this suite. The gate's own behaviour is covered separately by
-     * test_server_partial_wipe_xor; the WRITE is covered by neither.
-     * That is uncovered ground, not passing ground. */
+     * The write itself and the check that reads it: test_partial_wipe. */
     {
         char marker[256], scratch[256];
         snprintf(marker,  sizeof(marker),  "%s/%s", dir,
                  NODUS_PARTIAL_WIPE_GENESIS_MARKER);
         snprintf(scratch, sizeof(scratch), "%s/v2gen.tmp", dir);
         CHECK(!path_exists(marker),
-              "derivation does NOT write the partial-wipe marker — the "
-              "other two databases do not exist yet, so arming the gate "
-              "here would refuse the next start");
+              "derivation does NOT write the partial-wipe marker — no "
+              "program has started with this chain yet");
         CHECK(!path_exists(scratch),
               "the scratch directory is gone");
     }

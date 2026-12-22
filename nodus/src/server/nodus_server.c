@@ -1,17 +1,19 @@
 /**
  * Nodus — Server Core Implementation
  *
- * Dual-transport event loop: UDP (Kademlia) + TCP (data + clients).
+ * Dual-transport event loop: UDP (cluster heartbeat) + TCP (data + clients).
  * Handles: auth, sessions, PING, presence, circuits, the 4002 handshake,
- * cluster heartbeat, status — and routes the DHT's requests (PUT, GET,
- * GET_ALL, LISTEN, Kademlia queries, replication frames) to the DHT half
- * through server/nodus_dht_backend.h (split S4; the DHT code is
- * dht/nodus_dht_server.c).
+ * cluster heartbeat, status — and routes the DHT's frames (dput and dget of
+ * clients, the 4002 frames of other nodes) to the DHT through
+ * server/nodus_dht_backend.h (the DHT is src/kad/).
  */
 
 #include "server/nodus_server.h"
 #include "server/nodus_chain_backend.h"     /* the witness, behind one door */
 #include "witness/nodus_witness_ipc.h"      /* NODUS_WITNESS_IPC_SOCK_NAME (S3) */
+#include "dht/nodus_dht_ipc.h"              /* NODUS_DHT_IPC_SOCK_NAME (S5b) */
+#include "kad/kad_client_wire.h"            /* the methods dput and dget */
+#include "kad/kad_wire.h"                   /* whose a 4002 frame is */
 #include "channel/nodus_channel_server.h"
 #include "channel/nodus_channel_replication.h"
 #include "channel/nodus_channel_ring.h"
@@ -54,11 +56,13 @@ static uint8_t resp_buf[RESP_BUF_SIZE];
 
 /* Channel post signature verification is now in nodus_channel_primary.c */
 
-/* Forward declaration for inter_tcp pool send (the DHT host's inter_send) */
-static int dht_republish_send(nodus_server_t *srv, const char *ip,
-                               uint16_t port,
-                               const nodus_key_t *expected_node_id,
-                               const uint8_t *frame, size_t flen);
+/* The channel server took its store, its hash ring and its signed DHT values
+ * from the old DHT, which is removed. It is compiled out (nodus/CMakeLists.txt
+ * NODUS_CHANNELS_DISABLED), and its parts below still name them; before it runs
+ * again it needs those of its own. */
+#ifndef NODUS_CHANNELS_DISABLED
+#error "the channel server has no store and no hash ring: give it its own first"
+#endif
 
 /* ── Session management ──────────────────────────────────────────── */
 
@@ -139,20 +143,6 @@ static nodus_cluster_peer_t *find_cluster_peer_by_idx(nodus_server_t *srv, uint8
         if (pi == peer_idx) return p;
     }
     return NULL;
-}
-
-/* DHT Package A rev 2 item 9: is node_id a member of this node's cluster
- * (srv->cluster.peers — the configured seeds, whose placeholder id is
- * replaced by the real one on the first PONG)? Any state counts: a hint is
- * exactly for a member that is down. Hints (replication failures, pending-
- * full frames) are persisted only for members; any other peer relies on
- * the periodic republish. */
-static bool cluster_knows_peer(const nodus_server_t *srv, const nodus_key_t *node_id) {
-    for (int i = 0; i < srv->cluster.peer_count; i++) {
-        if (nodus_key_cmp(&srv->cluster.peers[i].node_id, node_id) == 0)
-            return true;
-    }
-    return false;
 }
 
 /* Tear down all circuits owned by this session: notify bridge peers,
@@ -307,103 +297,6 @@ static void dht_send_stats_dump(nodus_server_t *srv) {
     }
 }
 
-/* ── Phase 3: Pending-full hint fallback ─────────────────────────── */
-
-/* Split S5a, decision item 33: only a DHT REPLICATION frame may be parked
- * in the hint table — the rule is nodus_inter_frame_is_replication
- * (server/nodus_inter_dial.c, shared with nodus-storage's pool since S5b). */
-
-/* Invoked by the TCP layer when a send cannot fit into wbuf AND the
- * per-conn pending queue is also at its cap. A DHT replication frame is
- * persisted to the DHT hinted handoff table so it can be delivered when
- * the peer has drained — same path that periodic republish already uses.
- * Any other frame is dropped (decision item 33).
- *
- * Dedup key policy: the authenticated peer identity (peer_id), so
- * retries bucket with the canonical node_id. DHT Package A F4: a conn
- * without an authenticated peer_id persists nothing (the former synthetic
- * SHA3-512("ip:port") fallback is gone); the per-peer and whole-table caps
- * live in nodus_storage_hinted_insert. */
-void nodus_server_on_pending_full(nodus_tcp_conn_t *conn,
-                                  const uint8_t *payload, size_t len,
-                                  void *ctx) {
-    nodus_server_t *srv = (nodus_server_t *)ctx;
-    if (!srv || !conn || !payload) return;
-
-    /* F4: persist hints ONLY for an authenticated peer identity. peer_id is
-     * set after a verified auth on the accepting side and after the
-     * identity pin check on the dialing side (dispatch_inter auth_ok). An
-     * unauthenticated conn (no peer_id) gets nothing persisted — previously
-     * a synthetic SHA3-512("ip:port") id let any unauthenticated conn that
-     * stopped reading fill the hint table. */
-    if (!conn->peer_id_set) {
-        fprintf(stderr,
-                "PENDING_FULL: peer=%s:%u len=%zu not authenticated — frame "
-                "DROPPED (no hint)\n",
-                conn->ip, (unsigned)conn->port, len);
-        return;
-    }
-    /* Rev 2 item 9: and only for a member of this node's cluster. Any
-     * authenticated identity (keys are free) could otherwise park frames in
-     * the hint table; non-members rely on the periodic republish. */
-    if (!cluster_knows_peer(srv, &conn->peer_id)) {
-        QGP_LOG_WARN(LOG_TAG, "PENDING_FULL: peer=%s:%u len=%zu not a cluster "
-                     "member — frame DROPPED (no hint)",
-                     conn->ip, (unsigned)conn->port, len);
-        return;
-    }
-    /* Decision item 33: only DHT replication frames are parked; p_sync,
-     * ri_*, notifications, subscriptions and relayed replies are dropped
-     * (their senders repeat them or their requester times out). */
-    if (!nodus_inter_frame_is_replication(payload, len)) {
-        QGP_LOG_WARN(LOG_TAG, "PENDING_FULL: peer=%s:%u len=%zu not a "
-                     "replication frame — frame DROPPED (no hint)",
-                     conn->ip, (unsigned)conn->port, len);
-        return;
-    }
-    nodus_key_t dedup_id;
-    memcpy(&dedup_id, &conn->peer_id, sizeof(dedup_id));
-    const char *id_source = "peer_id";
-
-    /* Build a fully framed wire blob (hint drain resends it as-is). */
-    size_t frame_size = NODUS_FRAME_HEADER_SIZE + len;
-    uint8_t *framed = malloc(frame_size);
-    if (!framed) {
-        fprintf(stderr, "PENDING_FULL: malloc failed (peer=%s:%u len=%zu)\n",
-                conn->ip, (unsigned)conn->port, len);
-        return;
-    }
-    size_t written = nodus_frame_encode(framed, frame_size, payload, (uint32_t)len);
-    if (written != frame_size) {
-        fprintf(stderr, "PENDING_FULL: frame_encode failed (peer=%s:%u len=%zu)\n",
-                conn->ip, (unsigned)conn->port, len);
-        free(framed);
-        return;
-    }
-
-    /* The hint table is the DHT's (nodus.db): parked there through the
-     * seam, with the insert's result back for the log lines below. */
-    int rc = srv->dht->ops->hint_store(srv->dht, &dedup_id,
-                                       conn->ip, conn->port,
-                                       framed, frame_size);
-    free(framed);
-
-    if (rc != 0) {
-        /* rc -3: a hint cap (per peer / whole table) is reached — the frame
-         * is DROPPED; the transport still reports the send as queued
-         * (nodus_tcp.c pending-full path), the 10-minute republish repeats
-         * replication frames. */
-        fprintf(stderr,
-                "PENDING_FULL: hint %s (peer=%s:%u len=%zu id=%s rc=%d) — frame DROPPED\n",
-                rc == NODUS_STORAGE_RC_QUOTA ? "cap reached" : "insert failed",
-                conn->ip, (unsigned)conn->port, len, id_source, rc);
-        return;
-    }
-    fprintf(stderr,
-            "PENDING_FULL: peer=%s:%u len=%zu queued to hint table (id=%s)\n",
-            conn->ip, (unsigned)conn->port, len, id_source);
-}
-
 /* ── Outbound 4002 dial (find-or-dial, identity pinned) ────────────── */
 
 nodus_tcp_conn_t *nodus_server_inter_find(nodus_server_t *srv, const char *ip,
@@ -420,19 +313,6 @@ nodus_tcp_conn_t *nodus_server_inter_dial(nodus_server_t *srv, const char *ip,
     if (!srv) return NULL;
     /* on_inter_connect handles auth_required + hello */
     return nodus_inter_pool_dial(&srv->inter_tcp, ip, port, expected_node_id);
-}
-
-/* ── Periodic republish (via inter_tcp pool) ────────────────────── */
-
-/** Send a pre-framed replication payload via persistent inter_tcp pool
- *  (nodus_inter_pool_send_framed — shared with nodus-storage's own pool).
- *  Returns 0 on success, -1 on failure (caller should use hinted handoff). */
-static int dht_republish_send(nodus_server_t *srv, const char *ip,
-                               uint16_t port,
-                               const nodus_key_t *expected_node_id,
-                               const uint8_t *frame, size_t flen) {
-    return nodus_inter_pool_send_framed(&srv->inter_tcp, ip, port,
-                                        expected_node_id, frame, flen);
 }
 
 /* ── Circuit handlers (VPN mesh Faz 1) ────────────────────────────── */
@@ -1049,19 +929,21 @@ static void dispatch_inter(nodus_server_t *srv, nodus_inter_session_t *sess,
                             const uint8_t *payload, size_t len) {
     /* Only the session transport calls this with network input, after open.
      * The public entry point is also the post-admission test seam. */
+
+    /* The DHT's frames, and those of the old DHT that nodes not yet updated
+     * still send (the DHT drops them and says so once a minute): 7.6. */
+    if (kad_wire_classify(payload, len) != KAD_FRAME_OTHER) {
+        srv->dht->ops->inter_frame(srv->dht, inter_origin_slot(sess),
+                                   &sess->client_fp,
+                                   sess->conn ? sess->conn->ip : "",
+                                   payload, len);
+        return;
+    }
+
     nodus_tier2_msg_t msg;
     memset(&msg, 0, sizeof(msg));
     if (nodus_t2_decode(payload, len, &msg) == 0) {
-        if (strcmp(msg.method, "fv") == 0) {
-            /* Inter-node FIND_VALUE — the DHT's (nodus_dht_inter_request) */
-            srv->dht->ops->inter_frame(srv->dht, inter_origin_slot(sess),
-                                       &sess->client_fp,
-                                       sess->conn ? sess->conn->ip : "",
-                                       payload, len, &msg);
-            nodus_t2_msg_free(&msg);
-            return;
-
-        } else if (strcmp(msg.method, "p_sync") == 0) {
+        if (strcmp(msg.method, "p_sync") == 0) {
             /* Inter-node presence sync (per-session rate limit) */
             uint64_t ps_now = nodus_time_now();
             if (ps_now != sess->ps_window_start) { sess->ps_window_start = ps_now; sess->ps_count = 0; }
@@ -1080,30 +962,6 @@ static void dispatch_inter(nodus_server_t *srv, nodus_inter_session_t *sess,
             nodus_t2_msg_free(&msg);
             return;
 
-        }
-
-        if (strcmp(msg.method, "get_batch") == 0) {
-            /* Inter-node forwarded get_batch — local-only, no re-forward:
-             * the DHT's (nodus_dht_inter_request) */
-            srv->dht->ops->inter_frame(srv->dht, inter_origin_slot(sess),
-                                       &sess->client_fp,
-                                       sess->conn ? sess->conn->ip : "",
-                                       payload, len, &msg);
-            nodus_t2_msg_free(&msg);
-            return;
-        }
-
-        /* ch_rep, ring_check, ring_ack, ring_evict now go via TCP 4003 (channel server) */
-
-        if (strcmp(msg.method, "m_sv") == 0 && msg.has_media) {
-            /* Inter-node media replication: store replicated media chunk —
-             * the DHT's (nodus_dht_inter_request) */
-            srv->dht->ops->inter_frame(srv->dht, inter_origin_slot(sess),
-                                       &sess->client_fp,
-                                       sess->conn ? sess->conn->ip : "",
-                                       payload, len, &msg);
-            nodus_t2_msg_free(&msg);
-            return;
         }
 
         /* Inter-node circuit forwarding (VPN mesh Faz 1) */
@@ -1133,41 +991,15 @@ static void dispatch_inter(nodus_server_t *srv, nodus_inter_session_t *sess,
             return;
         }
 
-        /* T2 decode succeeded but method is not a known T2 inter-node method.
-         * Fall through to T1 decode — sv payloads can parse as valid T2 CBOR. */
+        /* A method no one here knows: dropped, the session stays (7.6). */
+        QGP_LOG_DEBUG(LOG_TAG, "INTER_TCP: unknown method '%s'",
+                      msg.method[0] ? msg.method : "(empty)");
         nodus_t2_msg_free(&msg);
-    }
-
-    /* Decode once, dispatch by T1 method (FIX-C6).
-     * Prior code decoded twice and silently dropped non-sv T1 methods
-     * (sub/unsub/ntf) because the second branch only triggered on decode
-     * failure. It also leaked the first decode's value when re-decoding. */
-    nodus_tier1_msg_t t1msg;
-    memset(&t1msg, 0, sizeof(t1msg));
-    if (nodus_t1_decode(payload, len, &t1msg) == 0) {
-        if ((strcmp(t1msg.method, "sv") == 0 && t1msg.value) ||
-            strcmp(t1msg.method, "sub") == 0 ||
-            strcmp(t1msg.method, "unsub") == 0 ||
-            (strcmp(t1msg.method, "ntf") == 0 && t1msg.value)) {
-            /* STORE_VALUE (replication), SUBSCRIBE_FWD / unsubscribe (a
-             * remote listener), NOTIFY (for a local listener) — the DHT's
-             * (nodus_dht_inter_t1), with this session's peer identity */
-            srv->dht->ops->inter_t1(srv->dht, inter_origin_slot(sess),
-                                    &sess->client_fp,
-                                    sess->conn ? sess->conn->ip : "",
-                                    payload, len, &t1msg);
-
-        } else {
-            QGP_LOG_DEBUG(LOG_TAG, "INTER_TCP: unknown T1 method '%s'",
-                           t1msg.method[0] ? t1msg.method : "(empty)");
-        }
-
-        nodus_t1_msg_free(&t1msg);
         return;
     }
 
     QGP_LOG_WARN(LOG_TAG, "unrecognized 4002 frame, len=%zu", len);
-    nodus_t1_msg_free(&t1msg);
+    nodus_t2_msg_free(&msg);
 }
 
 void nodus_server_dispatch_inter_frame(nodus_server_t *srv,
@@ -1185,9 +1017,9 @@ static uint64_t session_gen_next(nodus_server_t *srv) {
     return ++srv->next_session_gen;
 }
 
-/* The DHT's shadow of a 4002 session (its rate windows) is reset wherever
- * core's session is (connect, accept, disconnect). `gen`: the generation
- * of the session opened, or of the one that ended. */
+/* The DHT is told where core's 4002 session begins and ends (connect,
+ * accept, disconnect). `gen`: the generation of the session opened, or of the
+ * one that ended. */
 static void inter_session_dht(nodus_server_t *srv, nodus_tcp_conn_t *conn,
                               uint64_t gen, bool opened) {
     nodus_dht_origin_t o = { NODUS_DHT_ORIGIN_INTER, conn->slot, gen };
@@ -1421,25 +1253,23 @@ static void dispatch_t2(nodus_server_t *srv, nodus_session_t *sess,
         return;
     }
 
-    /* Dispatch to handler. The DHT methods (values, listen, channels
-     * directory, media) go to the DHT with this session's slot and
-     * authenticated identity (nodus_dht_client_request). */
-    if (strcmp(msg.method, "put") == 0 ||
-        strcmp(msg.method, "get") == 0 ||
-        strcmp(msg.method, "get_all") == 0 ||
-        strcmp(msg.method, "get_batch") == 0 ||
-        strcmp(msg.method, "cnt_batch") == 0 ||
-        strcmp(msg.method, "listen") == 0 ||
-        strcmp(msg.method, "unlisten") == 0 ||
-        strcmp(msg.method, "ch_list") == 0 ||
-        strcmp(msg.method, "ch_search") == 0 ||
-        strcmp(msg.method, "ch_get") == 0 ||
-        strcmp(msg.method, "m_put") == 0 ||
-        strcmp(msg.method, "m_meta") == 0 ||
-        strcmp(msg.method, "m_chunk") == 0)
-        srv->dht->ops->client_frame(srv->dht, (int)(sess - srv->sessions),
-                                    &sess->client_fp, &sess->client_pk,
-                                    payload, len, &msg);
+    /* Dispatch to handler. dput and dget go to the DHT with this session's
+     * slot and authenticated identity; their fields are read there. The methods
+     * of the old DHT are unknown methods now. */
+    if (strcmp(msg.method, KAD_CW_METHOD_PUT) == 0 ||
+        strcmp(msg.method, KAD_CW_METHOD_GET) == 0) {
+        kad_cw_peek_t pk;
+        if (kad_cw_peek(payload, len, &pk) == KAD_OK && pk.type == 'q') {
+            srv->dht->ops->client_frame(srv->dht, (int)(sess - srv->sessions),
+                                        &sess->client_fp, payload, len, pk.txn);
+        } else {
+            size_t rlen = 0;
+            nodus_t2_error(msg.txn_id, NODUS_ERR_PROTOCOL_ERROR,
+                            "malformed DHT request", resp_buf, sizeof(resp_buf),
+                            &rlen);
+            nodus_tcp_send(sess->conn, resp_buf, rlen);
+        }
+    }
     else if (strcmp(msg.method, "ping") == 0)
         handle_t2_ping(srv, sess, &msg);
     else if (strcmp(msg.method, "servers") == 0)
@@ -1462,7 +1292,7 @@ static void dispatch_t2(nodus_server_t *srv, nodus_session_t *sess,
     nodus_t2_msg_free(&msg);
 }
 
-/* ── Tier 1 UDP handler (Kademlia routing) ───────────────────────── */
+/* ── Tier 1 UDP handler (cluster heartbeat) ──────────────────────── */
 
 static void handle_udp_message(const uint8_t *payload, size_t len,
                                 const char *from_ip, uint16_t from_port,
@@ -1471,10 +1301,8 @@ static void handle_udp_message(const uint8_t *payload, size_t len,
 
     nodus_tier1_msg_t msg;
     memset(&msg, 0, sizeof(msg));
-    if (nodus_t1_decode(payload, len, &msg) != 0) {
-        nodus_t1_msg_free(&msg);
+    if (nodus_t1_decode(payload, len, &msg) != 0)
         return;
-    }
 
     if (strcmp(msg.method, "ping") == 0) {
         /* Respond with PONG */
@@ -1483,34 +1311,15 @@ static void handle_udp_message(const uint8_t *payload, size_t len,
                        resp_buf, sizeof(resp_buf), &rlen);
         nodus_udp_send(&srv->udp, resp_buf, rlen, from_ip, from_port);
 
-        /* Update routing table (ping-before-evict if bucket full) and
-         * cancel any pending eviction for this peer — a received PING
-         * proves the peer is alive (same as PONG). The DHT's. */
-        srv->dht->ops->peer_seen(srv->dht, NODUS_DHT_PEER_PING, &msg.node_id,
-                                 from_ip, from_port,
-                                 from_port + 2 /* Peer TCP = UDP + 2 */);
+        /* A received PING proves the peer is alive, as a PONG does. */
         nodus_cluster_on_pong(&srv->cluster, &msg.node_id, from_ip, from_port);
 
     } else if (strcmp(msg.method, "pong") == 0) {
-        /* Update routing table + cluster health (IP-aware for seed discovery) */
-        srv->dht->ops->peer_seen(srv->dht, NODUS_DHT_PEER_PONG_TOUCH, &msg.node_id,
-                                 from_ip, from_port, from_port + 2);
+        /* Cluster health (IP-aware for seed discovery) */
         nodus_cluster_on_pong(&srv->cluster, &msg.node_id, from_ip, from_port);
-
-        /* Cancel pending evictions for this peer (it responded), and
-         * insert it into the routing table if new — the DHT's. */
-        srv->dht->ops->peer_seen(srv->dht, NODUS_DHT_PEER_PONG, &msg.node_id,
-                                 from_ip, from_port,
-                                 from_port + 2 /* Peer TCP = UDP + 2 */);
-
-    } else if (strcmp(msg.method, "fn") == 0 || strcmp(msg.method, "fn_r") == 0 ||
-               strcmp(msg.method, "sv") == 0 || strcmp(msg.method, "fv") == 0) {
-        /* FIND_NODE, NODES_FOUND, STORE_VALUE, FIND_VALUE — the DHT's
-         * (nodus_dht_udp_request); its replies leave from this socket. */
-        srv->dht->ops->udp_frame(srv->dht, from_ip, from_port, payload, len, &msg);
     }
-
-    nodus_t1_msg_free(&msg);
+    /* The DHT has no UDP message (4.3): fn, fn_r, sv and fv of nodes not yet
+     * updated are dropped here. */
 }
 
 /* ── TCP callbacks ───────────────────────────────────────────────── */
@@ -1523,7 +1332,7 @@ static void session_chain_closed(nodus_server_t *srv, nodus_tcp_conn_t *conn) {
         srv->chain->ops->session_closed(srv->chain, conn);
 }
 
-/* The DHT's shadow of a client session follows core's: opened where
+/* The DHT is told where a client session begins and ends: opened where
  * `sess->conn` is set (with the session's fresh generation), closed where
  * the session is cleared (`gen`: the generation of the one that ended). */
 static void session_dht_opened(nodus_server_t *srv, nodus_tcp_conn_t *conn,
@@ -1794,9 +1603,8 @@ static void ch_startup_rejoin(nodus_server_t *srv)
 }
 #endif /* !NODUS_CHANNELS_DISABLED */
 
-/* PR 3 / E5 — the partial-wipe XOR check (H-10),
- * nodus_server_check_partial_wipe, lives in server/nodus_partial_wipe.c
- * since split S5b (nodus-storage runs it too). */
+/* The start-up check on a lost chain database and its marker live in
+ * server/nodus_partial_wipe.c (nodus-storage and nodus-witness run it too). */
 
 /* ── S1 witness seam — the host this server gives its witness ───── */
 
@@ -1854,50 +1662,40 @@ static int server_dht_send_to_origin(void *ctx, nodus_dht_origin_t origin,
     return nodus_tcp_send(isess->conn, frame, len);
 }
 
-/* A T1 datagram from this node's UDP 4000 socket. */
-static int server_dht_udp_send(void *ctx, const uint8_t *payload, size_t len,
-                               const char *ip, uint16_t port) {
-    nodus_server_t *srv = ctx;
-    return nodus_udp_send(&srv->udp, payload, len, ip, port);
-}
-
-/* A pre-framed frame over the inter-node pool (dht_republish_send). */
-static int server_dht_inter_send(void *ctx, const char *ip, uint16_t port,
-                                 const nodus_key_t *expected_peer_id,
-                                 const uint8_t *frame, size_t flen) {
-    nodus_server_t *srv = ctx;
-    return dht_republish_send(srv, ip, port, expected_peer_id, frame, flen);
-}
-
-/* Hints only for a member of this node's cluster (item 9) seen less than
- * NODUS_HINT_OFFLINE_SKIP_SEC ago — the test every hint writer made
- * before the seam. */
-static bool server_dht_hint_wanted(void *ctx, const nodus_key_t *node_id) {
+/* What a client's connection holds that the network has not taken yet (L25). */
+static uint64_t server_dht_unsent(void *ctx, nodus_dht_origin_t origin) {
     const nodus_server_t *srv = ctx;
-    if (!cluster_knows_peer(srv, node_id)) return false;
-    return nodus_cluster_peer_offline_secs(&srv->cluster, node_id) <
-           NODUS_HINT_OFFLINE_SKIP_SEC;
+    if (!srv || origin.kind != NODUS_DHT_ORIGIN_CLIENT || origin.slot < 0 ||
+        origin.slot >= NODUS_MAX_SESSIONS)
+        return 0;
+    const nodus_session_t *sess = &srv->sessions[origin.slot];
+    if (sess->dht_gen != origin.gen || !sess->conn) return 0;
+    return (sess->conn->wlen - sess->conn->wpos) + sess->conn->pending_bytes;
 }
 
-void nodus_server_dht_host(nodus_server_t *srv, nodus_dht_host_t *out) {
-    memset(out, 0, sizeof(*out));
-    out->identity       = &srv->identity;
-    out->ctx            = srv;
-    out->send_to_origin = server_dht_send_to_origin;
-    out->udp_send       = server_dht_udp_send;
-    out->inter_send     = server_dht_inter_send;
-    out->hint_wanted    = server_dht_hint_wanted;
-    out->inter_status   = server_inter_status;
-    out->inter_role     = server_inter_role;
+static const nodus_inter_role_list_t *server_dht_roles(void *ctx) {
+    const nodus_server_t *srv = ctx;
+    return srv->inter_roles_have ? &srv->inter_roles : NULL;
 }
 
-/* ── S5b — what this server gives the IPC DHT backend ───────────── */
+/* The DHT's question "has this fingerprint a chain name" goes to the witness
+ * behind the chain backend; its answer comes back here, at once or later. */
+static void server_dht_name_known(void *ctx, uint64_t ask, kad_name_t name) {
+    nodus_server_t *srv = ctx;
+    srv->dht->ops->name_answer(srv->dht, ask, name);
+}
 
-/* Decision 32: nodus-storage closed the connection of the session in
- * `origin` (or went away) — end that session, if it is still the one of
- * that generation. The client reconnects and re-LISTENs; a 4002 peer
- * redials. The disconnect runs this server's own on_*_disconnect, which
- * clears the session as for any other close. */
+static int server_dht_ask_name(void *ctx, const nodus_key_t *fp, uint64_t ask) {
+    nodus_server_t *srv = ctx;
+    if (!srv->chain || !srv->chain->ops->name) return -1;
+    srv->chain->ops->name(srv->chain, fp, ask, server_dht_name_known, srv);
+    return 0;
+}
+
+/* Decision 32, and a 4002 session of which a DHT frame did not decode (7.6):
+ * end the session in `origin`, if it is still the one of that generation. The
+ * client reconnects; a 4002 peer redials. The disconnect runs this server's own
+ * on_*_disconnect, which clears the session as for any other close. */
 static void server_dht_close_origin(void *ctx, nodus_dht_origin_t origin) {
     nodus_server_t *srv = ctx;
     if (!srv || origin.slot < 0) return;
@@ -1914,24 +1712,19 @@ static void server_dht_close_origin(void *ctx, nodus_dht_origin_t origin) {
     nodus_tcp_disconnect(&srv->inter_tcp, isess->conn);
 }
 
-/* Decision 27: core's cluster members (node id + offline seconds), in
- * cluster order — the input of hint_wanted / the pending-full membership
- * check on the storage side. */
-_Static_assert(NODUS_DHT_IPC_MEMBERS_MAX == NODUS_CLUSTER_MAX_PEERS,
-               "a membership snapshot holds the whole cluster");
-
-static int server_dht_members(void *ctx, nodus_dht_ipc_member_t *out, int max) {
-    const nodus_server_t *srv = ctx;
-    if (!srv || !out) return 0;
-    int n = 0;
-    for (int i = 0; i < srv->cluster.peer_count && n < max; i++) {
-        out[n].node_id = srv->cluster.peers[i].node_id;
-        out[n].offline_secs = nodus_cluster_peer_offline_secs(
-            &srv->cluster, &srv->cluster.peers[i].node_id);
-        n++;
-    }
-    return n;
+void nodus_server_dht_host(nodus_server_t *srv, nodus_dht_host_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->identity       = &srv->identity;
+    out->ctx            = srv;
+    out->send_to_origin = server_dht_send_to_origin;
+    out->close_origin   = server_dht_close_origin;
+    out->unsent         = server_dht_unsent;
+    out->status         = server_inter_status;
+    out->roles          = server_dht_roles;
+    out->ask_name       = server_dht_ask_name;
 }
+
+/* ── S5b — what this server gives the IPC DHT backend ───────────── */
 
 static bool server_storage_status(void *ctx, uint8_t ci[32], uint64_t *height,
                                    bool *chain_here) {
@@ -1943,53 +1736,23 @@ static bool server_storage_status(void *ctx, uint8_t ci[32], uint64_t *height,
 static void server_dht_ipc_core(nodus_server_t *srv, nodus_dht_ipc_core_t *out) {
     memset(out, 0, sizeof(*out));
     out->send_to_origin = server_dht_send_to_origin;
-    out->udp_send       = server_dht_udp_send;
     out->close_origin   = server_dht_close_origin;
-    out->members        = server_dht_members;
+    out->unsent         = server_dht_unsent;
     out->status         = server_storage_status;
     out->roles          = server_storage_roles;
+    out->ask_name       = server_dht_ask_name;
     out->ctx            = srv;
 }
 
-bool nodus_server_marker_dbs_ready(const nodus_server_config_t *cfg) {
-    if (!cfg) return false;
-    if (!cfg->storage_external) return true;
-    static const char *const names[] = { "nodus.db", "channels.db" };
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        char p[640];
-        struct stat st;
-        int n = snprintf(p, sizeof(p), "%s/%s",
-                         cfg->data_path[0] ? cfg->data_path : "/tmp", names[i]);
-        if (n < 0 || (size_t)n >= sizeof(p) || stat(p, &st) != 0)
-            return false;
-    }
-    return true;
-}
-
-/* Arm the partial-wipe gate: write NODUS_PARTIAL_WIPE_GENESIS_MARKER under
- * `data_path` (see "O16A — ARM THE PARTIAL-WIPE GATE" in nodus_server_init
- * for when this may run). Not fatal, but loud. */
-static void server_write_genesis_marker(const char *data_path) {
-    char marker[640];
-    int mk = snprintf(marker, sizeof(marker), "%s/%s",
-                      data_path[0] ? data_path : "/tmp",
-                      NODUS_PARTIAL_WIPE_GENESIS_MARKER);
-    if (mk < 0 || (size_t)mk >= sizeof(marker)) {
-        fprintf(stderr,
-            "NODUS_SRV: WARNING data path too long to form %s — the "
-            "partial-wipe gate stays OPEN on this node\n",
-            NODUS_PARTIAL_WIPE_GENESIS_MARKER);
-    } else {
-        FILE *mf = fopen(marker, "w");
-        if (mf) {
-            fclose(mf);
-        } else {
-            fprintf(stderr,
-                "NODUS_SRV: WARNING failed to write %s: %s — the "
-                "partial-wipe gate stays OPEN on this node's next "
-                "boot\n", marker, strerror(errno));
-        }
-    }
+/* The genesis marker says that this node has had a chain (nodus_partial_wipe.h).
+ * Written when the chain is open, once; "armed" only when it was really
+ * written, so a failed write is tried again. */
+static void server_arm_genesis_marker(nodus_server_t *srv) {
+    if (srv->genesis_marker_armed || !srv->chain ||
+        !srv->chain->ops->chain_open(srv->chain))
+        return;
+    srv->genesis_marker_armed =
+        nodus_server_write_genesis_marker(srv->config.data_path) == 0;
 }
 
 /* ── Public API ──────────────────────────────────────────────────── */
@@ -2086,12 +1849,9 @@ int nodus_server_init_ex(nodus_server_t *srv, const nodus_server_config_t *confi
     bool have_chsrv = false;
 #endif
 
-    /* PR 3 / E5 — H-10 partial-wipe XOR boot gate. MUST run BEFORE
-     * nodus_storage_open / nodus_channel_store_open below — those
-     * calls auto-create missing files and would silently mask a
-     * partial-wipe accident. Skip when no persistent data_path is
-     * configured (dev/test default falls back to /tmp inside the
-     * storage opens). */
+    /* The start-up check on a lost chain database (nodus_partial_wipe.h),
+     * before anything is opened or created. Skipped when no persistent
+     * data_path is configured (dev/test). */
     if (config->data_path[0] != '\0') {
         if (nodus_server_check_partial_wipe(config->data_path) != 0) {
             return -1;
@@ -2119,10 +1879,8 @@ int nodus_server_init_ex(nodus_server_t *srv, const nodus_server_config_t *confi
         }
     }
 
-    /* The DHT half, phase one (S4 seam, nodus_dht_init): batch-forward
-     * fds, republish jitter, lookup txn counter, batch-forward epoll —
-     * here, before the identity is loaded, as before the seam. Its host
-     * view points at srv->identity, which is filled just below. */
+    /* The DHT half, phase one: nothing is opened yet. Its host view points at
+     * srv->identity, which is filled just below. */
     {
         int drc;
         if (config->storage_external) {
@@ -2167,20 +1925,24 @@ int nodus_server_init_ex(nodus_server_t *srv, const nodus_server_config_t *confi
         nodus_identity_generate(&srv->identity);
     }
 
-    /* The DHT half, phase two (nodus_dht_open): nodus.db (values + media),
-     * channels.db + default channels, the routing table, the hash ring
-     * with this node at its advertised address and peer port. */
+    /* The DHT half, phase two: dht.db, its own 4002 sessions, the node. Its
+     * first contacts are the persistent peers (4.9): of the network file, of
+     * nodus.json, and the seeds written with an id. */
     if (config->storage_external) {
         fprintf(stderr, "STORAGE: external — served by the nodus-storage "
                 "process over %s/%s\n",
                 config->data_path[0] ? config->data_path : "/tmp",
                 NODUS_DHT_IPC_SOCK_NAME);
     } else {
-        uint16_t self_peer_port = config->peer_port ? config->peer_port : NODUS_DEFAULT_PEER_PORT;
-        const char *self_ip = config->external_ip[0] ? config->external_ip : config->bind_ip;
+        nodus_dht_open_t dopen = {
+            .data_path = config->data_path,
+            .peer_port = config->peer_port ? config->peer_port
+                                           : NODUS_DEFAULT_PEER_PORT,
+            .first = srv->config.p2p.persistent_peers,
+            .first_count = srv->config.p2p.n_persistent_peers
+        };
         /* be->dht_open is non-NULL: checked with dht_new above */
-        if (be->dht_open(srv->dht, config->data_path,
-                         self_ip, self_peer_port) != 0)
+        if (be->dht_open(srv->dht, &dopen) != 0)
             goto fail;
     }
 
@@ -2201,7 +1963,7 @@ int nodus_server_init_ex(nodus_server_t *srv, const nodus_server_config_t *confi
     /* Client port only (BUGS.md D-17, decision 2026-10-14-kurultay-20-summary.md
      * item 4): a connection that does not read its answers is paused, then
      * closed — never left open with answers dropped. The inter-node
-     * transport below keeps its hint-table fallback and sets neither. */
+     * transport below sets neither. */
     srv->tcp.out_pause_bytes   = NODUS_CLIENT_OUT_PAUSE_BYTES;
     srv->tcp.out_ceiling_bytes = NODUS_CLIENT_OUT_CEILING_BYTES;
 
@@ -2230,10 +1992,6 @@ int nodus_server_init_ex(nodus_server_t *srv, const nodus_server_config_t *confi
     srv->inter_tcp.cb_ctx        = srv;
     srv->inter_tcp.auth_required = srv->config.require_peer_auth;
     srv->inter_tcp.auth_ctx      = &srv->identity;
-    /* Phase 3: hint-table fallback when pending queue is saturated. */
-    srv->inter_tcp.on_pending_full   = nodus_server_on_pending_full;
-    srv->inter_tcp.pending_full_ctx  = srv;
-
     nodus_inter_session_config_t inter_cfg = {
         .identity = &srv->identity,
         .inbound_depth = NODUS_INTER_JOB_DEPTH,
@@ -2538,64 +2296,15 @@ int nodus_server_init_ex(nodus_server_t *srv, const nodus_server_config_t *confi
             "node.\n");
     }
 
-    /* ── O16A — ARM THE PARTIAL-WIPE GATE, HERE AND NOWHERE ELSE ──────
-     *
-     * WHAT THE MARKER ASSERTS. Not "a chain exists" — "this node has
-     * completed a normal boot with a chain". That distinction is the
-     * whole reason this write sits at the bottom of init rather than
-     * where a chain is first produced. The gate it arms
-     * (nodus_server_check_partial_wipe, called near the top of this
-     * function) demands that nodus.db, channels.db and witness_*.db be
-     * all-present or all-absent, and refuses the start otherwise. The
-     * three are not functionally coupled; the rule is an ACCIDENT
-     * DETECTOR for an operator who removed one of them by hand
-     * (docs/BOOTSTRAP.md, "Operator wiped one of the 3 SQLite DBs by
-     * accident"). Arming it is only honest once all three are real.
-     *
-     * WHY NOT IN THE V2 GENESIS BUILDER. That was the first cut and it
-     * was wrong: the genesis derivation (nodus_witness_v2_gen_derive_v3
-     * today; the version-2 nodus_witness_v2_gen_derive where the defect
-     * was found is deleted, tokenomics-v3 P4) runs as an offline one-shot
-     * that creates exactly ONE of the three, and this gate runs BEFORE
-     * nodus_storage_open and nodus_channel_store_open create the other
-     * two. A marker written there fails the gate on the very next start
-     * of a freshly provisioned host, and the refusal's printed remedy is
-     * to delete all three — the chain the ceremony just produced.
-     *
-     * WHAT THIS PLACEMENT ALSO FIXES, for free:
-     *   - a crash or a failed write during the ceremony self-heals on the
-     *     next boot, because this runs on every successful start;
-     *   - a node that JOINED rather than derived is covered, which the
-     *     builder-side write structurally could not do — the joiner
-     *     builds in its own scratch directory (nodus_witness_v2_join.c)
-     *     and nodus_witness_create_chain_db's own marker write lands
-     *     there and is discarded with it (nodus_witness.c:1173-1180);
-     *   - a legacy node keeps the behaviour it already had: its
-     *     create_chain_db wrote the marker at genesis, and re-writing an
-     *     existing file changes nothing.
-     *
-     * GATED ON AN OPEN CHAIN. The backend's `chain_open` (the witness's
-     * `db` non-NULL) holds only when a chain database was found and
-     * opened (nodus_witness_scan_chain_db).
-     * A pre-genesis node has no chain, has not crossed the boundary the
-     * marker records, and must not arm the gate — doing so would make
-     * its perfectly legitimate two-of-three state a refusal.
-     *
-     * NOT FATAL, BUT LOUD. A node is not worse off for a missing marker
-     * than it is today, and the next boot retries; but a gate silently
-     * staying open is exactly what an operator would never otherwise
-     * learn. The file's presence is the signal — its contents are never
-     * read. */
-    /* Split S5b: with storage_external this process opened neither DHT
-     * database; nodus-storage may not have created them yet, and a marker
-     * armed now would refuse this host's next start (marker + chain DB +
-     * no nodus.db). nodus_server_marker_dbs_ready says "both exist" (always
-     * true in-process); otherwise nodus_server_run arms it once they do. */
-    if (srv->chain && srv->chain->ops->chain_open(srv->chain) &&
-        nodus_server_marker_dbs_ready(&srv->config)) {
-        server_write_genesis_marker(config->data_path);
-        srv->genesis_marker_armed = true;
-    }
+    /* The genesis marker: "this node has had a chain". Written here, on every
+     * start that finds one open, and not where a chain is first made: the
+     * offline genesis derivation and a joiner build in a scratch directory
+     * (nodus_witness_v2_join.c), whose own marker is discarded with it. A node
+     * whose chain opens later — it joins while running, or its witness is
+     * another process that has not answered yet — is served by
+     * nodus_server_run. A failed write is not fatal, but loud, and tried
+     * again. */
+    server_arm_genesis_marker(srv);
 
     nodus_server_inter_chain_refresh(srv);
     return 0;
@@ -2615,7 +2324,7 @@ fail:
     if (have_tcp) nodus_tcp_close(&srv->tcp);
     nodus_inter_session_free(srv->client_session);
     srv->client_session = NULL;
-    /* The DHT's databases (those it opened) and its batch-forward epoll */
+    /* The DHT: what it opened */
     srv->dht->ops->close(srv->dht);
     srv->dht = NULL;
     nodus_identity_clear(&srv->identity);
@@ -2718,9 +2427,6 @@ int nodus_server_run(nodus_server_t *srv) {
         /* Cluster: send heartbeats, check peer health */
         nodus_cluster_tick(&srv->cluster);
 
-        /* Ping-before-evict: evict LRU peers that didn't respond (DHT) */
-        srv->dht->ops->evict_tick(srv->dht);
-
         /* CRIT-4: Disconnect idle TCP connections */
         idle_timeout_sweep(srv);
 
@@ -2729,25 +2435,13 @@ int nodus_server_run(nodus_server_t *srv) {
             srv->chain->ops->tick(srv->chain);
         nodus_server_inter_chain_refresh(srv);
 
-        /* Split S3: with the witness in nodus-witness, init could not see
-         * its chain (no status answer yet), so the partial-wipe marker is
-         * armed here, once, when the witness first reports an open chain
-         * — this process has opened nodus.db and channels.db by now, so
-         * "all three are real" holds as at the end of init (O16A). */
-        /* Split S5b: with storage_external the same holds for the DHT's
-         * two databases — armed once the chain is open AND nodus-storage
-         * has created both (nodus_server_marker_dbs_ready; looked at once a
-         * second while waiting, not every pass). */
-        if ((srv->config.witness_external || srv->config.storage_external) &&
-            !srv->genesis_marker_armed &&
-            srv->chain && srv->chain->ops->chain_open(srv->chain)) {
+        /* The genesis marker of a chain that opened after init, looked at once
+         * a second until it is written. */
+        if (!srv->genesis_marker_armed) {
             uint64_t now_s = nodus_time_now();
             if (now_s != srv->last_marker_check) {
                 srv->last_marker_check = now_s;
-                if (nodus_server_marker_dbs_ready(&srv->config)) {
-                    server_write_genesis_marker(srv->config.data_path);
-                    srv->genesis_marker_armed = true;
-                }
+                server_arm_genesis_marker(srv);
             }
         }
 
@@ -2776,10 +2470,8 @@ int nodus_server_run(nodus_server_t *srv) {
         /* Presence: expire stale entries + broadcast local list to peers */
         nodus_presence_tick(srv);
 
-        /* The DHT's periodic work (nodus_dht_tick): hinted-handoff retry,
-         * subscription cleanup + renewal, lookups, batch forward, bucket
-         * refresh, storage cleanup, republish, media republish, WAL
-         * checkpoint, incremental vacuum — in that order. */
+        /* The DHT's own work: its sessions, lookups, republish and expiry, or
+         * the socket to nodus-storage. */
         srv->dht->ops->tick(srv->dht);
 
         /* Phase 1 visibility: per-peer send counter dump (every 5 min) */
@@ -2800,8 +2492,7 @@ void nodus_server_stop(nodus_server_t *srv) {
 void nodus_server_close(nodus_server_t *srv) {
     if (!srv) return;
 
-    /* The DHT's in-flight lookups (callback data freed) and batch
-     * forwards; NULL after a failed init (released there). */
+    /* NULL after a failed init (released there). */
     if (srv->dht)
         srv->dht->ops->stop(srv->dht);
 
@@ -2820,7 +2511,7 @@ void nodus_server_close(nodus_server_t *srv) {
     nodus_inter_session_free(srv->inter_session);
     srv->inter_session = NULL;
     nodus_udp_close(&srv->udp);
-    /* The DHT's databases (media, values, channels) */
+    /* The DHT: its store, its own sessions */
     if (srv->dht) {
         srv->dht->ops->close(srv->dht);
         srv->dht = NULL;

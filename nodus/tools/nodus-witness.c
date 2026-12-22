@@ -25,10 +25,9 @@
  * combined binary does not take that lock: doing so would change what it
  * does today — e.g. two of them on one data_path would newly refuse.)
  *
- * Right after that lock it runs the H-10 partial-wipe gate core and
- * nodus-storage run (server/nodus_partial_wipe.h) and exits 1 on a
- * half-wiped data directory (operator ruling 2026-10-08 in the decision
- * above).
+ * Right after that lock it runs the start-up check core and nodus-storage run
+ * (server/nodus_partial_wipe.h) and exits 1 when this node has had a chain and
+ * its database is missing (operator ruling 2026-10-08 in the decision above).
  *
  * The p2p address-record sequence file (nodus.addr_seq) is written in
  * the DATA directory here, never in the identity directory: only core
@@ -75,8 +74,8 @@
 #define LOG_TAG "NODUS_WITNESS"
 
 /* The lock file under data_path ("/tmp" when empty, as the IPC socket).
- * Its name matches none of the patterns the data directory's scans look
- * for (witness_<hex>.db*, nodus.db, channels.db). */
+ * Its name matches no pattern the data directory's scans look for
+ * (witness_<hex>.db*). */
 #define NODUS_WITNESS_LOCK_NAME  "nodus-witness.lock"
 
 /* The p2p address-record sequence file's name — NODUS_P2P_ADDR_SEQ_FILE,
@@ -91,55 +90,20 @@ static void sighandler(int sig) {
     g_stop = 1;
 }
 
-/* The partial-wipe gate's marker (NODUS_PARTIAL_WIPE_GENESIS_MARKER): this
- * node completed a normal start with a chain. The combined binary writes
- * it at the END of nodus_server_init, when its witness has a chain open —
- * and, by then, nodus.db and channels.db exist too (see the O16A comment
- * there: the gate demands all three DBs or none, and a marker armed while
- * only the chain DB exists refuses the next start of a freshly derived
- * host). This process does not open those two, and may start before core
- * has created them; so it writes the marker only when the chain is open
- * AND both core databases are already present — the same "all three are
- * real" condition. Otherwise core arms it (nodus_server_run, external
- * mode). The gate itself runs in core AND here (main, right after the
- * data-directory lock): decision 2026-10-01-nodus-component-split.md,
- * operator ruling 2026-10-08 — the witness refuses a half-wiped data
- * directory too, instead of opening the surviving chain database. */
-static bool core_dbs_present(const char *data_path) {
-    static const char *const names[] = { "nodus.db", "channels.db" };
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        char p[640];
-        struct stat st;
-        int n = snprintf(p, sizeof(p), "%s/%s",
-                         data_path[0] ? data_path : "/tmp", names[i]);
-        if (n < 0 || (size_t)n >= sizeof(p) || stat(p, &st) != 0)
-            return false;
-    }
-    return true;
-}
-
-/* Not fatal, but loud (the combined binary's rule). */
-static void write_genesis_marker(const char *data_path) {
-    char marker[640];
-    int mk = snprintf(marker, sizeof(marker), "%s/%s",
-                      data_path[0] ? data_path : "/tmp",
-                      NODUS_PARTIAL_WIPE_GENESIS_MARKER);
-    if (mk < 0 || (size_t)mk >= sizeof(marker)) {
-        fprintf(stderr,
-            "NODUS_WITNESS: WARNING data path too long to form %s — the "
-            "partial-wipe gate stays OPEN on this node\n",
-            NODUS_PARTIAL_WIPE_GENESIS_MARKER);
-        return;
-    }
-    FILE *mf = fopen(marker, "w");
-    if (mf) {
-        fclose(mf);
-    } else {
-        fprintf(stderr,
-            "NODUS_WITNESS: WARNING failed to write %s: %s — the "
-            "partial-wipe gate stays OPEN on this node's next boot\n",
-            marker, strerror(errno));
-    }
+/* The genesis marker says that this node has had a chain
+ * (server/nodus_partial_wipe.h). Core writes it too (nodus_server_run); here it
+ * is written when this process has the chain open, at the start or when it
+ * joined one while running. "Armed" only when it was really written: a failed
+ * write is loud and tried again, once a second. The check that reads it runs in
+ * core, in nodus-storage and here (main, right after the data-directory lock). */
+static void arm_genesis_marker(const nodus_witness_t *w, const char *data_path) {
+    static bool armed = false;
+    static uint64_t last_try = 0;
+    if (armed || !w->db) return;
+    uint64_t now = nodus_time_now();
+    if (now == last_try) return;
+    last_try = now;
+    armed = nodus_server_write_genesis_marker(data_path) == 0;
 }
 
 /* An exclusive lock on <data_path>/NODUS_WITNESS_LOCK_NAME, held until the
@@ -246,28 +210,17 @@ int main(int argc, char **argv) {
     if (take_data_lock(config.data_path) < 0)
         return 1;
 
-    /* The H-10 partial-wipe gate — the SAME check core (nodus_server_init)
-     * and nodus-storage (nodus_dht_ipc_open_storage) run, skipped on the
-     * same condition (no persistent data_path). Decision 2026-10-01-
-     * nodus-component-split.md, operator ruling 2026-10-08: on a half-wiped
-     * data directory the witness refuses too, fail closed, instead of
-     * opening the surviving chain database and voting alone while core and
-     * storage sit in their restart loops. After the lock (whose file,
-     * NODUS_WITNESS_LOCK_NAME, matches none of the gate's three names);
-     * before the pin check below, so the gate's message wins on a
-     * half-wiped directory (core's order); before anything opens or creates
-     * a database or a socket. The gate prints its own
-     * "PARTIAL WIPE DETECTED … REFUSING START" line on stderr. */
+    /* The start-up check on a lost chain database — the SAME check core
+     * (nodus_server_init) and nodus-storage (nodus_dht_ipc_open) run, skipped
+     * on the same condition (no persistent data_path). Decision 2026-10-01-
+     * nodus-component-split.md, operator ruling 2026-10-08: the witness refuses
+     * too, fail closed. A witness that started here would arm the pinned joiner
+     * as if this node had never had a chain. After the lock; before the pin
+     * check below and before anything opens or creates a database or a socket.
+     * Its one line on stderr says what is missing and what to do. */
     if (config.data_path[0] != '\0' &&
-        nodus_server_check_partial_wipe(config.data_path) != 0) {
-        QGP_LOG_ERROR(LOG_TAG, "PARTIAL WIPE DETECTED at %s — the partial-"
-                      "wipe gate refused the data directory; not starting",
-                      config.data_path);
-        fprintf(stderr, "NODUS_WITNESS: PARTIAL WIPE DETECTED — the partial-"
-                "wipe gate refused the data directory (the line above says "
-                "why) — not starting; no database was opened or created\n");
+        nodus_server_check_partial_wipe(config.data_path) != 0)
         return 1;
-    }
 
     /* The network file's pin-at-start check, against the chain this
      * process is about to open (nodus_server_init runs the same check in
@@ -357,8 +310,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (w->db && core_dbs_present(config.data_path))
-        write_genesis_marker(config.data_path);
+    arm_genesis_marker(w, config.data_path);
 
     /* HF-11 P4 (Z-34): client reads run on reader threads, off the
      * consensus loop. The limits are this node's settings (the defaults are
@@ -398,6 +350,7 @@ int main(int argc, char **argv) {
      * for it, so leftover IPC input can wait up to that 50 ms. */
     while (!g_stop) {
         nodus_witness_tick(w);
+        arm_genesis_marker(w, config.data_path);
         nodus_witness_ipc_poll(ipc, (w->running && w->p2p) ? 0 : 50);
     }
 

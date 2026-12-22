@@ -9,7 +9,7 @@
  * order step 7). What is left, and what each case proves:
  *   - drive (a): a real client and a real node (fake chain backend, test
  *     chain id) open a secret-connection session (ML-KEM-1024 only) and an
- *     encrypted put + get round trip works; the client reports the node's
+ *     encrypted dput + dget round trip works; the client reports the node's
  *     key as server_dil_pk.
  *   - D4: an inbound E2E circuit with no matching key is refused (client
  *     without an ML-KEM key; the 4001 client needs none).
@@ -30,7 +30,7 @@
  *   (a) new client <-> new server (both ML-KEM-capable): the client's
  *       do_auth() picks alg=1 whenever the server's mpk/mpk_sig verify.
  *       Proven two ways: client.has_cached_server_mlkem becomes true only
- *       on that path (nodus_client.c), and an encrypted DHT put+get
+ *       on that path (nodus_client.c), and an encrypted DHT dput+dget
  *       roundtrip succeeds end-to-end (a session-key mismatch would fail
  *       AEAD decrypt and the request would time out — so success proves
  *       both sides derived the IDENTICAL key).
@@ -49,7 +49,7 @@
  *       AUTH_OK carries no mpk/mpk_sig, so the client's do_auth() never
  *       takes the ML-KEM branch and falls back to Kyber round-3 — proven
  *       by has_cached_server_kyber == true && has_cached_server_mlkem ==
- *       false, plus a put+get roundtrip.
+ *       false, plus a dput+dget roundtrip.
  *
  * Also (N6 "Also:"): nodus_identity_from_seed() ML-KEM determinism, and
  * nodus_identity_load() auto-generating + saving a missing ML-KEM keypair.
@@ -155,6 +155,31 @@ typedef struct {
     nodus_server_t    *server;
 } server_thread_arg_t;
 
+/* The server's chain backend (nodus_test_session.h) with one more answer: the
+ * role list, on which this server is the only node. Its DHT is then the whole
+ * network: every closest set is this node. */
+static nodus_key_t only_node;
+static int only_node_roles(nodus_chain_backend_t *b, nodus_inter_role_list_t *out) {
+    (void)b;
+    memset(out, 0, sizeof(*out));
+    out->height = 1;
+    out->validators[0] = only_node;
+    out->validator_count = 1;
+    return 1;
+}
+static int only_node_chain(const nodus_witness_host_t *host,
+                           const nodus_witness_config_t *cfg,
+                           nodus_chain_backend_t **out) {
+    static nodus_chain_backend_ops_t ops;
+    int rc = nts_new_chain(host, cfg, out);
+    if (rc != 0) return rc;
+    only_node = host->identity->node_id;
+    ops = *(*out)->ops;
+    ops.roles = only_node_roles;
+    (*out)->ops = &ops;
+    return 0;
+}
+
 static void *server_thread_fn(void *arg_) {
     server_thread_arg_t *arg = (server_thread_arg_t *)arg_;
     test_server_ctx_t *ctx = arg->ctx;
@@ -167,6 +192,7 @@ static void *server_thread_fn(void *arg_) {
      * reporting an open chain and the test chain id (nodus_test_session.h). */
     nodus_server_backends_t be;
     nts_fake_chain_be(&be);
+    be.chain_open = only_node_chain;
     if (nodus_server_init_ex(arg->server, &ctx->config, &be) != 0) {
         fprintf(stderr, "test_mlkem_handshake: server init failed\n");
         free(arg);
@@ -255,28 +281,35 @@ static bool run_client_drive(uint16_t server_tcp_port, const nodus_identity_t *s
             memcmp(client.server_dil_pk.bytes, server_id->pk.bytes, NODUS_PK_BYTES) == 0;
 
     if (ok) {
-        nodus_key_t key;
-        nodus_hash((const uint8_t *)"mlkem-handshake-drive", 21, &key);
-        const char *data = "faz-1 kem migration handshake payload";
-        nodus_value_t *val = NULL;
-        if (nodus_value_create(&key, (const uint8_t *)data, strlen(data),
-                                NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                                1, 0, &client_id.pk, &val) != 0 || !val) {
-            ok = false;
-        } else {
-            nodus_value_sign(val, &client_id.sk);
-            ok = (nodus_client_put(&client, &key, (const uint8_t *)data, strlen(data),
-                                    NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                                    1, 0, &val->signature) == 0);
-            nodus_value_free(val);
-        }
-
+        /* A client's record there and back through the session: its bytes come
+         * back unchanged only when both directions decrypt. */
+        static const char data[] = "faz-1 kem migration handshake payload";
+        kad_record_t r;
+        nodus_dput_result_t put;
+        nodus_dget_req_t req;
+        nodus_dget_result_t got;
+        memset(&r, 0, sizeof(r));
+        memset(&put, 0, sizeof(put));
+        memset(&req, 0, sizeof(req));
+        memset(&got, 0, sizeof(got));
+        r.kind = KAD_KIND_OWNED;
+        memcpy(r.label, "mlkem", 5);
+        r.pk = client_id.pk;
+        r.seq = 1;
+        r.end = nodus_time_now() + 3600;
+        r.body = (const uint8_t *)data;
+        r.body_len = sizeof(data);
+        ok = kad_record_sign(&r, &client_id.sk) == 0 &&
+             nodus_client_dput(&client, &r, 5000, &put) == 0 &&
+             put.outcome == NODUS_DPUT_STORED;
         if (ok) {
-            nodus_value_t *got = NULL;
-            ok = (nodus_client_get(&client, &key, &got) == 0) && got &&
-                 got->data_len == strlen(data) &&
-                 memcmp(got->data, data, strlen(data)) == 0;
-            if (got) nodus_value_free(got);
+            req.kind = r.kind;
+            req.key = r.key;
+            ok = nodus_client_dget(&client, &req, 1, 0, 5000, &got) == 0 &&
+                 got.outcome == NODUS_DGET_FOUND && got.count == 1 &&
+                 got.recs[0].body_len == sizeof(data) &&
+                 memcmp(got.recs[0].body, data, sizeof(data)) == 0;
+            nodus_dget_results_free(&got, 1);
         }
     }
 
@@ -286,7 +319,7 @@ static bool run_client_drive(uint16_t server_tcp_port, const nodus_identity_t *s
 }
 
 static void test_drive_a_new_client_new_server(void) {
-    TEST("drive (a): client <-> node -> secret connection, put/get round trip");
+    TEST("drive (a): client <-> node -> secret connection, dput/dget round trip");
 
     test_server_ctx_t sctx;
     /* D1 (N1 delta 1): nodus_server_t is ~21.27 MB (sizeof, measured via
@@ -309,7 +342,7 @@ static void test_drive_a_new_client_new_server(void) {
 
     /* The 4001 session is the secret connection (ML-KEM-1024 only): the
      * client became READY (the node's key was in its trusted list and the
-     * chain ids matched) and an encrypted put + get round trip worked (a key
+     * chain ids matched) and an encrypted dput + dget round trip worked (a key
      * mismatch would fail the AEAD and the request would time out). */
     if (ok && server_key_seen)
         PASS();

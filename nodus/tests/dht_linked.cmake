@@ -1,13 +1,12 @@
-# Component split S4 — LINK GATE for the DHT / storage half.
+# Component split S4 — LINK GATE for the DHT.
 #
-# Decision docs/plans/decisions/2026-10-01-nodus-component-split.md: S4
-# separates the DHT half (dht/nodus_dht_server.c, dht/nodus_dht_media.c)
-# from core inside the combined binary, every crossing behind the seam
-# (server/nodus_dht_backend.h one way, nodus_dht_host_t the other) so S5 can
-# put the DHT into its own process. A source-level check cannot show what
-# the DHT objects actually call: one stray direct call into nodus_server.c,
-# nodus_auth.c, nodus_presence.c or nodus_cluster.c makes the static
-# library pull that whole object in, and the S5 storage process would carry
+# Decision docs/plans/decisions/2026-10-01-nodus-component-split.md: the DHT
+# (src/kad/, its owner kad/kad_host.c) is separated from core, every crossing
+# behind the seam (server/nodus_dht_backend.h one way, nodus_dht_host_t the
+# other), so that it runs in a process of its own. A source-level check cannot
+# show what the DHT objects actually call: one stray direct call into
+# nodus_server.c, nodus_auth.c, nodus_presence.c or nodus_cluster.c makes the
+# static library pull that whole object in, and the storage process would carry
 # — and could start — core's code.
 #
 # dht_link_probe references every core -> DHT entry point and nothing else,
@@ -42,16 +41,16 @@ set(_FORBIDDEN
     nodus_dht_backend_inproc_new)
 
 # The DHT's own — present, so a pass cannot come from an empty symbol table,
-# the wrong file, or an `nm` that silently failed. handle_t2_media_put proves
-# the media TU is in the closure; nodus_storage_open and
-# nodus_routing_try_insert that the storage / routing objects it owns are.
+# the wrong file, or an `nm` that silently failed. kad_node_new,
+# kad_store_open and kad_routing_new prove that the node, the store and the
+# routing table are in the closure.
 set(_REQUIRED
-    nodus_dht_init
-    nodus_dht_client_request
-    nodus_dht_tick
-    handle_t2_media_put
-    nodus_storage_open
-    nodus_routing_try_insert)
+    kad_host_new
+    kad_host_client_frame
+    kad_host_tick
+    kad_node_new
+    kad_store_open
+    kad_routing_new)
 
 find_program(NM_EXE NAMES nm)
 if(NOT NM_EXE)

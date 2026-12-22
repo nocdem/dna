@@ -6,6 +6,12 @@
  *   DHT:  put, get, get_all, listen, unlisten, ping/pong
  *   Push: result, error, value_changed
  *
+ * The methods of the OLD DHT (put, get, get_all, get_batch, cnt_batch, listen,
+ * unlisten, m_put, m_meta, m_chunk) are served by no node any more: a node
+ * answers them "unknown method". Both directions stay here for the client
+ * library, which keeps its side of them until Connect has moved to dput and
+ * dget (kad/kad_client_wire.h), and for the tests that play its node.
+ *
  * @file nodus_tier2.h
  */
 
@@ -459,9 +465,6 @@ int nodus_t2_pong(uint32_t txn,
 int nodus_t2_put_ok(uint32_t txn,
                      uint8_t *buf, size_t cap, size_t *out_len);
 
-int nodus_t2_listen_ok(uint32_t txn,
-                        uint8_t *buf, size_t cap, size_t *out_len);
-
 /* ── Channel responses (Nodus → Client) ──────────────────────────── */
 
 int nodus_t2_ch_create_ok(uint32_t txn,
@@ -514,16 +517,6 @@ int nodus_t2_presence_result(uint32_t txn,
 /** Nodus → Nodus: inter-node presence sync (no auth). */
 int nodus_t2_presence_sync(uint32_t txn, const nodus_key_t *fps, int count,
                              uint8_t *buf, size_t cap, size_t *out_len);
-
-/* ── Inter-Nodus media replication ────────────────────────────────── */
-
-/** Encode a media chunk for inter-node replication (Nodus → Nodus, no auth).
- * Method: "m_sv". Contains meta fields + chunk data for one chunk. */
-int nodus_t2_media_store_value(uint32_t txn,
-                               const nodus_media_meta_t *meta,
-                               uint32_t chunk_index,
-                               const uint8_t *data, size_t data_len,
-                               uint8_t *buf, size_t cap, size_t *out_len);
 
 /* ── Inter-Nodus replication ──────────────────────────────────────── */
 

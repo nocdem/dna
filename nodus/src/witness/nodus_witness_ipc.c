@@ -135,6 +135,35 @@ static int witness_h_roles(void *ctx, nodus_inter_role_list_t *out) {
     return nodus_witness_roles_build(ctx, out);
 }
 
+/* The read of dnac_name_of (nodus_witness_handlers.c handle_dnac_name_of), the
+ * same row and the same shape check, without a client to answer. */
+kad_name_t nodus_witness_name_known(nodus_witness_t *w, const nodus_key_t *fp) {
+    sqlite3_stmt *s = NULL;
+    kad_name_t known = KAD_NAME_UNREADABLE;
+
+    if (!w || !w->db || !fp) return KAD_NAME_UNREADABLE;
+    if (sqlite3_prepare_v2(w->db, "SELECT name FROM v2_names WHERE owner = ?1",
+                           -1, &s, NULL) == SQLITE_OK &&
+        sqlite3_bind_blob(s, 1, fp->bytes, NODUS_KEY_BYTES,
+                          SQLITE_TRANSIENT) == SQLITE_OK) {
+        int rc = sqlite3_step(s);
+        if (rc == SQLITE_DONE) {
+            known = KAD_NAME_NONE;
+        } else if (rc == SQLITE_ROW) {
+            const uint8_t *name = sqlite3_column_blob(s, 0);
+            int len = sqlite3_column_bytes(s, 0);
+            if (name && dnac_name_bytes_ok(name, (size_t)len))
+                known = KAD_NAME_HAS;
+        }
+    }
+    sqlite3_finalize(s);
+    return known;
+}
+
+static kad_name_t witness_h_name(void *ctx, const nodus_key_t *fp) {
+    return nodus_witness_name_known(ctx, fp);
+}
+
 /* ── Handlers bound to a witness ─────────────────────────────────── */
 
 static void witness_h_dispatch_dnac(void *ctx, nodus_tcp_conn_t *conn,
@@ -182,6 +211,7 @@ void nodus_witness_ipc_handlers_for(nodus_witness_t *w,
     out->cc_collect    = witness_h_cc_collect;
     out->status        = witness_h_status;
     out->roles         = witness_h_roles;
+    out->name          = witness_h_name;
     out->own_pk        = witness_h_own_pk;
     out->ctx           = w;
 }
@@ -405,8 +435,62 @@ static void ipc_on_session_frame(nodus_witness_ipc_t *ipc, ipc_slot_t *s,
     nodus_t2_msg_free(&msg);
 }
 
+/* Exactly {"q":"ipc_name","t":uint,"fp":bstr 64}, in any order. */
+static bool ipc_parse_name(const uint8_t *p, size_t len, uint64_t *ask,
+                           nodus_key_t *fp) {
+    enum { K_Q = 1, K_T = 2, K_FP = 4 };
+    unsigned seen = 0;
+    cbor_decoder_t dec;
+    cbor_decoder_init(&dec, p, len);
+    cbor_item_t m = cbor_decode_next(&dec);
+    if (m.type != CBOR_ITEM_MAP || m.count != 3) return false;
+    for (size_t i = 0; i < 3; i++) {
+        cbor_item_t k = cbor_decode_next(&dec);
+        if (k.type != CBOR_ITEM_TSTR) return false;
+        cbor_item_t v = cbor_decode_next(&dec);
+        if (k.tstr.len == 1 && k.tstr.ptr[0] == 'q') {
+            if (v.type != CBOR_ITEM_TSTR ||
+                v.tstr.len != strlen(NODUS_WITNESS_IPC_Q_NAME) ||
+                memcmp(v.tstr.ptr, NODUS_WITNESS_IPC_Q_NAME, v.tstr.len) != 0)
+                return false;
+            seen |= K_Q;
+        } else if (k.tstr.len == 1 && k.tstr.ptr[0] == 't') {
+            if (v.type != CBOR_ITEM_UINT) return false;
+            *ask = v.uint_val;
+            seen |= K_T;
+        } else if (k.tstr.len == 2 && memcmp(k.tstr.ptr, "fp", 2) == 0) {
+            if (v.type != CBOR_ITEM_BSTR || v.bstr.len != NODUS_KEY_BYTES)
+                return false;
+            memcpy(fp->bytes, v.bstr.ptr, NODUS_KEY_BYTES);
+            seen |= K_FP;
+        }
+    }
+    return !dec.error && dec.pos == len && seen == (K_Q | K_T | K_FP);
+}
+
+static void ipc_answer_name(nodus_witness_ipc_t *ipc, nodus_tcp_conn_t *conn,
+                            uint64_t ask, const nodus_key_t *fp) {
+    kad_name_t name = ipc->h.name ? ipc->h.name(ipc->h.ctx, fp)
+                                  : KAD_NAME_UNREADABLE;
+    uint8_t buf[64];
+    cbor_encoder_t enc;
+    cbor_encoder_init(&enc, buf, sizeof(buf));
+    cbor_encode_map(&enc, 3);
+    cbor_encode_cstr(&enc, "q"); cbor_encode_cstr(&enc, NODUS_WITNESS_IPC_Q_NAME);
+    cbor_encode_cstr(&enc, "t"); cbor_encode_uint(&enc, ask);
+    cbor_encode_cstr(&enc, "n"); cbor_encode_uint(&enc, (uint64_t)name);
+    nodus_tcp_send(conn, buf, cbor_encoder_len(&enc));
+}
+
 static void ipc_on_ctl_frame(nodus_witness_ipc_t *ipc, nodus_tcp_conn_t *conn,
                              const uint8_t *payload, size_t len) {
+    uint64_t ask = 0;
+    nodus_key_t fp;
+    if (ipc_parse_name(payload, len, &ask, &fp)) {
+        ipc_answer_name(ipc, conn, ask, &fp);
+        return;
+    }
+
     char q[32];
     bool has_pk = false, has_tk = false;
     uint8_t pk[NODUS_PK_BYTES];
@@ -419,7 +503,7 @@ static void ipc_on_ctl_frame(nodus_witness_ipc_t *ipc, nodus_tcp_conn_t *conn,
         (strcmp(q, NODUS_WITNESS_IPC_Q_STATUS) != 0 &&
          strcmp(q, NODUS_WITNESS_IPC_Q_ROLES) != 0) ||
         has_pk || has_tk || has_ip) {
-        ipc_refuse(ipc, conn, "control frame is not ipc_status or ipc_roles");
+        ipc_refuse(ipc, conn, "control frame is not ipc_status, ipc_roles or ipc_name");
         return;
     }
 

@@ -45,18 +45,19 @@ set(_FORBIDDEN
 
 # The storage process's own — present, so a pass cannot come from an empty
 # symbol table, the wrong file, or an `nm` that silently failed.
-#   nodus_dht_init / nodus_storage_open / nodus_routing_try_insert /
-#     handle_t2_media_put — the DHT, its stores, its routing table and the
-#     media TU;
+#   kad_host_new / kad_node_new / kad_store_open / kad_routing_new — the DHT:
+#     its owner, its node, its store, its routing table;
 #   nodus_dht_ipc_new — the storage-side IPC runtime;
+#   nodus_network_file_load — the network file's own reader (first contacts);
 #   nodus_inter_session_start — the SHARED 4002 session (decision item 28):
 #     the process dials with core's handshake code, not a copy.
 set(_REQUIRED
-    nodus_dht_init
-    nodus_storage_open
-    nodus_routing_try_insert
-    handle_t2_media_put
+    kad_host_new
+    kad_node_new
+    kad_store_open
+    kad_routing_new
     nodus_dht_ipc_new
+    nodus_network_file_load
     nodus_inter_session_start)
 
 find_program(NM_EXE NAMES nm)

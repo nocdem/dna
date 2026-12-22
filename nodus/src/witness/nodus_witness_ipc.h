@@ -48,6 +48,11 @@
  *                  va/st arrays of 64-byte fingerprints, sorted ascending.
  *                  At most 128 validators and 256 storage nodes; a fault
  *                  answers ok=false with both arrays empty.
+ *                  {"q":"ipc_name","t":uint,"fp":bstr 64} has this fingerprint
+ *                  a chain name (asked for the DHT, docs/plans/approved/
+ *                  2026-12-22-new-dht-kademlia.md 4.7, 4.12); answered with
+ *                  {"q":"ipc_name","t":the same,"n":1 it has | 2 it has none |
+ *                   3 the chain cannot be read now}, in the order asked.
  *
  *   tool (the node's own tools on its own machine: chain-config propose,
  *   consent, the node package duties read):
@@ -86,6 +91,7 @@
 #include "nodus/nodus_types.h"
 #include "protocol/nodus_tier2.h"           /* nodus_t2_status_info_t */
 #include "server/nodus_inter_session.h"     /* bounded role list */
+#include "kad/kad_record.h"                 /* kad_name_t */
 
 #ifdef __cplusplus
 extern "C" {
@@ -103,6 +109,7 @@ struct nodus_witness;
 #define NODUS_WITNESS_IPC_Q_TOOL      "ipc_tool"
 #define NODUS_WITNESS_IPC_Q_STATUS    "ipc_status"
 #define NODUS_WITNESS_IPC_Q_ROLES     "ipc_roles"
+#define NODUS_WITNESS_IPC_Q_NAME      "ipc_name"
 
 /**
  * The ONE routing rule for client tier-2 methods the chain serves: the
@@ -219,6 +226,8 @@ typedef struct {
                        uint32_t txn_id);
     void (*status)(void *ctx, nodus_witness_ipc_status_t *out);
     int (*roles)(void *ctx, nodus_inter_role_list_t *out);
+    /* NULL: every question is answered "cannot be read now". */
+    kad_name_t (*name)(void *ctx, const nodus_key_t *fp);
     /* This node's own identity key, or NULL when unknown. A `tool`
      * connection is served as this key; without it the kind is refused. */
     const nodus_pubkey_t *(*own_pk)(void *ctx);
@@ -241,6 +250,11 @@ void nodus_witness_status_fill(struct nodus_witness *w,
 /* 1 = complete list (including empty), -1 = database fault or overflow.
  * Validator hashes are computed from pubkey, never pubkey_hash. */
 int nodus_witness_roles_build(struct nodus_witness *w, nodus_inter_role_list_t *out);
+
+/* Does this fingerprint own a name on the chain, by the committed state (the
+ * row dnac_name_of answers from). KAD_NAME_UNREADABLE without a chain and on
+ * any database fault, never KAD_NAME_NONE. Read only; loop thread. */
+kad_name_t nodus_witness_name_known(struct nodus_witness *w, const nodus_key_t *fp);
 
 void nodus_witness_ipc_handlers_for(struct nodus_witness *w,
                                     nodus_witness_ipc_handlers_t *out);

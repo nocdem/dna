@@ -84,6 +84,11 @@ static bool inproc_chain_open(nodus_chain_backend_t *b) {
     return inproc_w(b)->db != NULL;
 }
 
+static void inproc_name(nodus_chain_backend_t *b, const nodus_key_t *fp,
+                        uint64_t ask, nodus_chain_name_fn cb, void *ctx) {
+    cb(ctx, ask, nodus_witness_name_known(inproc_w(b), fp));
+}
+
 static int inproc_listen_port(nodus_chain_backend_t *b, bool *opened) {
     nodus_witness_t *w = inproc_w(b);
 
@@ -141,6 +146,7 @@ static const nodus_chain_backend_ops_t inproc_ops = {
     .status        = inproc_status,
     .chain_open    = inproc_chain_open,
     .roles         = inproc_roles,
+    .name          = inproc_name,
     .listen_port   = inproc_listen_port,
     .dispatch_dnac = inproc_dispatch_dnac,
     .cc_collect    = inproc_cc_collect,

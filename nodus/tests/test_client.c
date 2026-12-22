@@ -2,9 +2,10 @@
  * Nodus — Client SDK Test
  *
  * Tests the public nodus_client API against a local test server.
- * Exercises connect, auth, DHT put/get/listen, channel create/post/get/subscribe.
- * Fixture: peer authentication is required; existing client assertions stay
- * unchanged. No extra compile flags/environment; teardown removes the test
+ * Exercises connect, auth, DHT dput/dget, channel create/post/get/subscribe;
+ * the calls of the old DHT get the node's error for an unknown method.
+ * Fixture: peer authentication is required; the server is the only node of its
+ * role list. No extra compile flags/environment; teardown removes the test
  * directory. Setup failure fails the test rather than skipping assertions.
  */
 
@@ -13,6 +14,7 @@
 #include "crypto/nodus_sign.h"
 #include "crypto/nodus_identity.h"
 #include "core/nodus_value.h"
+#include "client/nodus_client_strict.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,6 +55,31 @@ static void server_init_outcome(bool ready) {
     pthread_mutex_unlock(&init_lock);
 }
 
+/* The server's chain backend (nodus_test_session.h) with one more answer: the
+ * role list, on which this server is the only node. Its DHT is then the whole
+ * network: every closest set is this node. */
+static nodus_key_t only_node;
+static int only_node_roles(nodus_chain_backend_t *b, nodus_inter_role_list_t *out) {
+    (void)b;
+    memset(out, 0, sizeof(*out));
+    out->height = 1;
+    out->validators[0] = only_node;
+    out->validator_count = 1;
+    return 1;
+}
+static int only_node_chain(const nodus_witness_host_t *host,
+                           const nodus_witness_config_t *cfg,
+                           nodus_chain_backend_t **out) {
+    static nodus_chain_backend_ops_t ops;
+    int rc = nts_new_chain(host, cfg, out);
+    if (rc != 0) return rc;
+    only_node = host->identity->node_id;
+    ops = *(*out)->ops;
+    ops.roles = only_node_roles;
+    (*out)->ops = &ops;
+    return 0;
+}
+
 static void *server_thread(void *arg) {
     (void)arg;
     nodus_server_config_t config;
@@ -82,6 +109,7 @@ static void *server_thread(void *arg) {
      * test chain id (nodus_test_session.h). */
     nodus_server_backends_t be;
     nts_fake_chain_be(&be);
+    be.chain_open = only_node_chain;
     if (nodus_server_init_ex(&server, &config, &be) != 0) {
         fprintf(stderr, "server init failed\n");
         server_init_outcome(false);
@@ -99,15 +127,8 @@ static void *server_thread(void *arg) {
 
 /* ── Callback tracking ──────────────────────────────────────────── */
 
-static volatile bool got_value_changed = false;
 static volatile bool got_ch_post_notify = false;
 static volatile bool got_state_ready = false;
-
-static void on_value_changed(const nodus_key_t *key, const nodus_value_t *val,
-                              void *user_data) {
-    (void)key; (void)val; (void)user_data;
-    got_value_changed = true;
-}
 
 static void on_ch_post(const uint8_t channel_uuid[16],
                         const nodus_channel_post_t *post,
@@ -179,7 +200,6 @@ static void test_init(void) {
     cfg.servers[0].port = 15101;
     cfg.server_count = 1;
     cfg.auto_reconnect = true;
-    cfg.on_value_changed = on_value_changed;
     cfg.on_ch_post = on_ch_post;
     cfg.on_state_change = on_state_change;
     nts_trust(&cfg, &server.identity);
@@ -209,115 +229,71 @@ static void test_fingerprint(void) {
         FAIL("fingerprint mismatch");
 }
 
-static void test_put(void) {
-    TEST("client put DHT value");
+static void test_dput_dget(void) {
+    TEST("client dput and dget through the node's DHT");
+    static const char body[] = "hello from client SDK";
+    kad_record_t r;
+    memset(&r, 0, sizeof(r));
+    r.kind = KAD_KIND_OWNED;
+    memcpy(r.label, "test_client", 11);
+    r.pk = client_id.pk;
+    r.seq = 1;
+    r.end = nodus_time_now() + 3600;
+    r.body = (const uint8_t *)body;
+    r.body_len = sizeof(body);
+    if (kad_record_sign(&r, &client_id.sk) != 0) { FAIL("sign"); return; }
+
+    nodus_dput_result_t put;
+    memset(&put, 0, sizeof(put));
+    if (nodus_client_dput(&client, &r, 5000, &put) != 0 ||
+        put.outcome != NODUS_DPUT_STORED || put.stored_by != 1 || put.asked != 1) {
+        FAIL("dput not STORED by the one node"); return;
+    }
+
+    nodus_dget_req_t req[2];
+    nodus_dget_result_t got[2];
+    nodus_key_t missing = r.key;
+    missing.bytes[9] ^= 1;
+    memset(req, 0, sizeof(req));
+    memset(got, 0, sizeof(got));
+    req[0].kind = req[1].kind = r.kind;
+    req[0].key = r.key;
+    req[1].key = missing;
+    int rc = nodus_client_dget(&client, req, 2, 0, 5000, got);
+    /* One node's word is not the five that "empty" needs. */
+    bool ok = rc == 0 && got[0].outcome == NODUS_DGET_FOUND && got[0].count == 1 &&
+              got[0].recs[0].body_len == sizeof(body) &&
+              memcmp(got[0].recs[0].body, body, sizeof(body)) == 0 &&
+              got[1].outcome == NODUS_DGET_UNAVAILABLE && got[1].usable == 1;
+    nodus_dget_results_free(got, 2);
+    if (ok) PASS();
+    else FAIL("dget");
+}
+
+static void test_old_calls(void) {
+    TEST("client calls of the old DHT are refused, session stays");
     nodus_key_t key;
     nodus_hash((const uint8_t *)"test-key", 8, &key);
-
-    const char *data = "hello from client SDK";
-    nodus_value_t *val = NULL;
-    nodus_value_create(&key, (const uint8_t *)data, strlen(data),
-                        NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                        1, 0, &client_id.pk, &val);
-    nodus_value_sign(val, &client_id.sk);
-
-    int rc = nodus_client_put(&client, &key,
-                               (const uint8_t *)data, strlen(data),
+    static const char data[] = "old";
+    nodus_value_t *val = NULL, *got = NULL;
+    if (nodus_value_create(&key, (const uint8_t *)data, sizeof(data),
+                           NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
+                           1, 0, &client_id.pk, &val) != 0 ||
+        nodus_value_sign(val, &client_id.sk) != 0) {
+        FAIL("fixture"); nodus_value_free(val); return;
+    }
+    int put = nodus_client_put(&client, &key, (const uint8_t *)data, sizeof(data),
                                NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
                                1, 0, &val->signature);
     nodus_value_free(val);
-
-    if (rc == 0) PASS();
-    else FAIL("put failed");
-}
-
-static void test_get(void) {
-    TEST("client get DHT value");
-    nodus_key_t key;
-    nodus_hash((const uint8_t *)"test-key", 8, &key);
-
-    nodus_value_t *val = NULL;
-    int rc = nodus_client_get(&client, &key, &val);
-
-    if (rc == 0 && val && val->data_len > 0 &&
-        memcmp(val->data, "hello from client SDK", 21) == 0) {
+    int get = nodus_client_get_strict(&client, &key, &got);
+    int listen = nodus_client_listen(&client, &key);
+    if (put == NODUS_ERR_PROTOCOL_ERROR && get == NODUS_ERR_PROTOCOL_ERROR && !got &&
+        listen == NODUS_ERR_PROTOCOL_ERROR && nodus_client_is_ready(&client))
         PASS();
-    } else {
-        FAIL("get failed or data mismatch");
-    }
-    if (val) nodus_value_free(val);
-}
-
-static void test_get_not_found(void) {
-    TEST("client get returns NOT_FOUND for missing key");
-    nodus_key_t key;
-    nodus_hash((const uint8_t *)"nonexistent-key-xyz", 19, &key);
-
-    nodus_value_t *val = NULL;
-    int rc = nodus_client_get(&client, &key, &val);
-
-    if (rc == NODUS_ERR_NOT_FOUND && val == NULL) PASS();
-    else FAIL("expected NOT_FOUND");
-    if (val) nodus_value_free(val);
-}
-
-static void test_listen(void) {
-    TEST("client listen + value_changed notification");
-
-    nodus_key_t key;
-    nodus_hash((const uint8_t *)"listen-key", 10, &key);
-
-    int rc = nodus_client_listen(&client, &key);
-    if (rc != 0) { FAIL("listen failed"); return; }
-
-    /* Now PUT with the same key using a second client */
-    nodus_client_t client2;
-    nodus_identity_t id2;
-    nodus_identity_generate(&id2);
-
-    nodus_client_config_t cfg2;
-    memset(&cfg2, 0, sizeof(cfg2));
-    snprintf(cfg2.servers[0].ip, sizeof(cfg2.servers[0].ip), "127.0.0.1");
-    cfg2.servers[0].port = 15101;
-    cfg2.server_count = 1;
-    nts_trust(&cfg2, &server.identity);
-    nodus_client_init(&client2, &cfg2, &id2);
-    nodus_client_connect(&client2);
-
-    const char *data = "update";
-    nodus_value_t *val = NULL;
-    nodus_value_create(&key, (const uint8_t *)data, strlen(data),
-                        NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                        1, 0, &id2.pk, &val);
-    nodus_value_sign(val, &id2.sk);
-    /* Reset flag BEFORE PUT — read thread may deliver notification instantly */
-    got_value_changed = false;
-    nodus_client_put(&client2, &key, (const uint8_t *)data, strlen(data),
-                      NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                      1, 0, &val->signature);
-    nodus_value_free(val);
-
-    /* Wait for the read thread to deliver the notification */
-    for (int i = 0; i < 500 && !got_value_changed; i++) {
-        struct timespec ts = { 0, 10000000L }; /* 10ms */
-        nanosleep(&ts, NULL);
-    }
-
-    if (got_value_changed) PASS();
-    else FAIL("no value_changed notification");
-
-    nodus_client_close(&client2);
-    nodus_identity_clear(&id2);
-}
-
-static void test_unlisten(void) {
-    TEST("client unlisten removes subscription");
-    nodus_key_t key;
-    nodus_hash((const uint8_t *)"listen-key", 10, &key);
-
-    int rc = nodus_client_unlisten(&client, &key);
-    if (rc == 0 && client.listen_count == 0) PASS();
-    else FAIL("unlisten failed");
+    else
+        FAIL("expected the unknown-method error for put, get and listen");
+    if (got) nodus_value_free(got);
 }
 
 /* ── Channel tests (via nodus_ch_conn_t on TCP 15103) ──────────── */
@@ -521,11 +497,8 @@ int main(void) {
     test_connect();
     test_fingerprint();
     test_state_check();
-    test_put();
-    test_get();
-    test_get_not_found();
-    test_listen();
-    test_unlisten();
+    test_dput_dget();
+    test_old_calls();
 #ifndef NODUS_CHANNELS_DISABLED
     test_ch_connect();
     if (nodus_channel_is_ready(&ch_conn)) {

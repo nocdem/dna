@@ -34,6 +34,7 @@
 #include "witness/nodus_witness_host.h"
 #include "witness/nodus_witness.h"          /* nodus_witness_config_t */
 #include "server/nodus_inter_session.h"     /* nodus_inter_role_list_t */
+#include "kad/kad_record.h"                 /* kad_name_t */
 
 #ifdef __cplusplus
 extern "C" {
@@ -49,6 +50,9 @@ struct nodus_tcp_conn;
 #define NODUS_CHAIN_NO_WITNESS_MSG  "witness module not enabled"
 
 typedef struct nodus_chain_backend nodus_chain_backend_t;
+
+/** The answer to `name` below: KAD_NAME_HAS, _NONE or _UNREADABLE. */
+typedef void (*nodus_chain_name_fn)(void *ctx, uint64_t ask, kad_name_t name);
 
 typedef struct {
     /** One pass of the chain's own work (the 4004 p2p host and the
@@ -75,6 +79,15 @@ typedef struct {
      * only when the holder needs a new epoch. IPC: return the held list;
      * status answers trigger the whole-list query, never a peer lookup. */
     int (*roles)(nodus_chain_backend_t *b, nodus_inter_role_list_t *out);
+
+    /** Has this fingerprint a chain name, by the committed state (for the DHT:
+     *  docs/plans/approved/2026-12-22-new-dht-kademlia.md 4.7, 4.12). `cb` is
+     *  called once with `ask`, possibly before this returns, unless the
+     *  backend is closed first. In-process: read at once. IPC: asked on the
+     *  control connection; when that is lost, or too many questions are open,
+     *  the answer is KAD_NAME_UNREADABLE. */
+    void (*name)(nodus_chain_backend_t *b, const nodus_key_t *fp, uint64_t ask,
+                 nodus_chain_name_fn cb, void *ctx);
 
     /** The bound 4004 port (0 when none); `*opened` = the p2p host exists. */
     int  (*listen_port)(nodus_chain_backend_t *b, bool *opened);

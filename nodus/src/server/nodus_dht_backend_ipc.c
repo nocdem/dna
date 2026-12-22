@@ -1,9 +1,9 @@
 /**
  * Nodus — DHT backend, IPC implementation (split S5b)
  *
- * The DHT / storage half is the separate `nodus-storage` process (decision
+ * The DHT is the separate `nodus-storage` process (decision
  * docs/plans/decisions/2026-10-01-nodus-component-split.md items 7, 16, 17,
- * 19, 27, 29, 31, 32); this server reaches it over the Unix socket
+ * 19, 29, 31, 32); this server reaches it over the Unix socket
  * <data_path>/storage.sock. Frame formats and the storage side:
  * dht/nodus_dht_ipc.h, dht/nodus_dht_ipc.c.
  *
@@ -14,55 +14,37 @@
  *
  *  - Origin connections (item 19): a session's first DHT frame dials one
  *    connection and sends the ds_origin preface (kind, slot, the session's
- *    generation, this backend's boot id, and the identity the DHT reads:
- *    the client's fp + pk, or the 4002 peer's fp + address); every later
- *    DHT frame of that session goes down the same connection, unchanged,
- *    and every frame the storage process writes on it goes to the session
- *    through core's send_to_origin (generation-checked, item 29). Session
- *    open and close travel on this connection ONLY (ORCHESTRATOR ruling on
- *    Fable S5 H2): `session_opened` sends nothing — it records the
- *    generation and closes a connection left from the slot's previous
- *    session; `session_closed` closes the connection (its EOF is the
- *    storage side's "session closed").
+ *    generation, this backend's boot id, the session's identity and a 4002
+ *    peer's address); every later DHT frame of that session goes down the same
+ *    connection, unchanged, and every frame the storage process writes on it
+ *    goes to the session through core's send_to_origin (generation-checked,
+ *    item 29). Session open and close travel on this connection ONLY:
+ *    `session_opened` sends nothing — it records the generation and closes a
+ *    connection left from the slot's previous session; `session_closed` closes
+ *    the connection (its EOF is the storage side's "session closed").
  *  - Decision 31: with no CONFIRMED control connection (storage not
  *    reachable, or it has not answered on a new one yet — F6), past its
  *    kind's cap (NODUS_DHT_IPC_MAX_CLIENT_ORIGINS /
- *    NODUS_DHT_IPC_MAX_INTER_ORIGINS — F4), or with the session's queue at
+ *    NODUS_DHT_IPC_MAX_INTER_ORIGINS), or with the session's queue at
  *    NODUS_DHT_IPC_QUEUE_MAX, a client DHT request is answered AT ONCE with
  *    NODUS_ERR_UNAVAILABLE / NODUS_DHT_NO_STORAGE_MSG and nothing is
  *    dialled or queued. A 4002 DHT frame in the same state is dropped (a
- *    rate-limited WARN); the remote side's own timeout / republish covers
- *    it. A request already forwarded when storage goes away gets no
- *    answer from it — but see the next point.
- *  - Decision 32: when an origin connection closes and THIS backend did
- *    not close it (the storage process closed it — e.g. its reply bound —
- *    or went away), core ends that session through close_origin: the
- *    client reconnects and re-LISTENs, never a silent re-dial that would
- *    leave it believing its listens are still in place. A send fault on an
- *    origin connection does the same.
- *  - The control connection: dialled on the first `tick`, re-dialled with a
- *    bounded backoff while storage is down. It counts as up only once
- *    storage's first frame (its routing snapshot) has arrived on it; the
- *    backoff is reset only then, and one that closes before that is a
- *    failed dial (F6). Carries, in call order, UDP
- *    4000 datagrams for the DHT (dropped — the newest — past
- *    NODUS_DHT_IPC_CTL_QUEUE_MAX), peer_seen / peer_dead, and core's
- *    membership snapshot (item 27: on change, at least every
- *    NODUS_DHT_IPC_SNAPSHOT_MAX_SEC, in full on every (re)connect); and
- *    back, datagrams to send from UDP 4000 and the routing snapshot
- *    (item 17) that `routing_snapshot` answers from — the last one
- *    received, kept while storage is away (presence keeps dialling the
- *    peers it knew). Never closed for a bound. A control frame the
- *    transport refuses or loses is counted and WARNed (rate-limited); a
- *    lost membership snapshot is re-sent at the next check, a lost
- *    peer_dead is re-sent once the control connection is confirmed, a
- *    lost peer_seen / datagram is repeated by the next heartbeat (F1).
- *  - hint_store: no DHT frame leaves through core's 4002 pool any more
- *    (storage dials its own, item 16), so core's pending-full filter passes
- *    no frame to it; it logs and refuses.
+ *    rate-limited WARN): its sender has a time-out.
+ *  - Decision 32: when the storage process closes an origin connection (or
+ *    goes away), core ends that session (close_origin) — never a silent
+ *    re-dial.
+ *  - The control connection: dialled on the first tick, re-dialled with a
+ *    bounded backoff; it counts as up (CONFIRMED) only when the storage's
+ *    first frame has arrived on it; the backoff is reset only then, and one
+ *    that closes before that is a failed dial (F6). It answers the storage
+ *    process's questions about the chain (status, role list, chain names),
+ *    receives the routing snapshot (item 17) that `routing_snapshot` answers
+ *    from — the last one received, kept while storage is away — and tells how
+ *    much of the answers has left for each client (ds_ack, L25). Never closed
+ *    for a bound.
  *
- * Clock: nodus_time_mono_ms only schedules this node's own dialling and
- * snapshot pushes; nothing here is a consensus input.
+ * Clock: nodus_time_mono_ms only schedules this node's own dialling; nothing
+ * here is a consensus input.
  *
  * @file nodus_dht_backend_ipc.c
  */
@@ -91,6 +73,10 @@
 typedef struct {
     nodus_tcp_conn_t *ipc;      /* the origin connection, or NULL */
     uint64_t          gen;      /* the session's generation (0 = none) */
+    /* Of the frames that came back on `ipc` (client sessions): the bytes
+     * handed to the session, and those the storage process was told are gone. */
+    uint64_t          given;
+    uint64_t          acked;
 } ob_origin_t;
 
 typedef struct {
@@ -104,8 +90,7 @@ typedef struct {
     ob_origin_t             inter[NODUS_MAX_INTER_SESSIONS];
     /* Indexed by the IPC connection's slot (this backend's pool). */
     int                     by_ipc[NODUS_TCP_MAX_CONNS];
-    /* Open origin connections and their caps, per kind (F4:
-     * NODUS_DHT_IPC_MAX_CLIENT_ORIGINS / _INTER_ORIGINS; lowered only by the
+    /* Open origin connections and their caps, per kind (lowered only by the
      * test hook nodus_dht_backend_ipc_test_set_caps). */
     int                     n_origins[2];
     int                     cap[2];
@@ -124,21 +109,9 @@ typedef struct {
     uint64_t                ctl_next_dial_ms;
     uint64_t                ctl_backoff_ms;
     bool                    ctl_down_logged;
-    /* F1: control frames core could not hand to the transport. */
+    /* Control frames core could not hand to the transport. */
     uint64_t                ctl_lost;
     uint64_t                ctl_lost_logged_ms;
-    /* F1: peer_dead events that could not be sent — re-sent (cluster
-     * order) on the next tick with a confirmed control connection. */
-    nodus_key_t             dead_retry[NODUS_DHT_IPC_MEMBERS_MAX];
-    int                     dead_retry_n;
-
-    /* Membership snapshot (item 27). */
-    nodus_dht_ipc_member_t  mbr_last[NODUS_DHT_IPC_MEMBERS_MAX];
-    int                     mbr_last_n;
-    bool                    mbr_force;   /* push even when unchanged */
-    bool                    mbr_now;     /* ... without waiting a check */
-    uint64_t                mbr_pushed_ms;
-    uint64_t                mbr_checked_ms;
 
     /* Routing snapshot (item 17): the last one storage pushed. */
     nodus_dht_peer_addr_t  *rt;
@@ -168,14 +141,15 @@ static ob_origin_t *ob_origin(ipc_be_t *ib, nodus_dht_origin_kind_t kind,
     return slot < NODUS_MAX_INTER_SESSIONS ? &ib->inter[slot] : NULL;
 }
 
-/* A dropped 4002 frame / datagram, logged at most every OB_DROP_LOG_MS. */
-static void ob_drop(ipc_be_t *ib, const char *what) {
+/* A dropped 4002 frame, logged at most every OB_DROP_LOG_MS. */
+static void ob_drop(ipc_be_t *ib) {
     ib->drops++;
     uint64_t now = nodus_time_mono_ms();
     if (now - ib->drop_logged_ms < OB_DROP_LOG_MS) return;
     ib->drop_logged_ms = now;
-    QGP_LOG_WARN(LOG_TAG, "%s dropped — nodus-storage %s (%llu dropped so "
-                 "far)", what, ib->ctl ? "is not taking it" : "is not reachable",
+    QGP_LOG_WARN(LOG_TAG, "4002 DHT frame dropped — nodus-storage %s (%llu "
+                 "dropped so far)", ib->ctl ? "is not taking it"
+                                            : "is not reachable",
                  (unsigned long long)ib->drops);
 }
 
@@ -196,9 +170,7 @@ static void ob_close(ipc_be_t *ib, ob_origin_t *o) {
  * reached, or the dial / preface failed. */
 static nodus_tcp_conn_t *ob_origin_conn(ipc_be_t *ib,
                                         nodus_dht_origin_kind_t kind, int slot,
-                                        const nodus_key_t *fp,
-                                        const nodus_pubkey_t *pk,
-                                        const char *ip) {
+                                        const nodus_key_t *fp, const char *ip) {
     ob_origin_t *o = ob_origin(ib, kind, slot);
     if (!o) return NULL;
     if (o->ipc) return o->ipc;
@@ -220,42 +192,30 @@ static nodus_tcp_conn_t *ob_origin_conn(ipc_be_t *ib,
         return NULL;
     }
 
-    nodus_dht_ipc_preface_t *pf = calloc(1, sizeof(*pf));
-    uint8_t *buf = malloc(NODUS_PK_BYTES + 512);
-    if (!pf || !buf) {
-        free(pf);
-        free(buf);
-        return NULL;
-    }
-    pf->origin.kind = kind;
-    pf->origin.slot = slot;
-    pf->origin.gen = o->gen;
-    memcpy(pf->boot, ib->boot, NODUS_DHT_IPC_BOOT_LEN);
-    if (fp) pf->fp = *fp;
-    if (kind == NODUS_DHT_ORIGIN_CLIENT) {
-        if (pk) pf->pk = *pk;
-    } else {
-        snprintf(pf->ip, sizeof(pf->ip), "%s", ip ? ip : "");
-    }
-    size_t n = nodus_dht_ipc_encode_origin(pf, buf, NODUS_PK_BYTES + 512);
-    free(pf);
+    nodus_dht_ipc_preface_t pf;
+    uint8_t buf[NODUS_DHT_IPC_FRAME_MAX];
+    memset(&pf, 0, sizeof(pf));
+    pf.origin.kind = kind;
+    pf.origin.slot = slot;
+    pf.origin.gen = o->gen;
+    memcpy(pf.boot, ib->boot, NODUS_DHT_IPC_BOOT_LEN);
+    if (fp) pf.fp = *fp;
+    snprintf(pf.ip, sizeof(pf.ip), "%s", ip ? ip : "");
+    size_t n = nodus_dht_ipc_encode_origin(&pf, buf, sizeof(buf));
 
     nodus_tcp_conn_t *c = n ? nodus_tcp_unix_connect(&ib->tcp, ib->path,
                                                      NODUS_TCP_UNIX_UID_SELF)
                             : NULL;
-    if (!c) {
-        free(buf);
-        return NULL;
-    }
+    if (!c) return NULL;
     if (nodus_tcp_send(c, buf, n) != 0) {
-        free(buf);
         ib->closing = true;
         nodus_tcp_disconnect(&ib->tcp, c);
         ib->closing = false;
         return NULL;
     }
-    free(buf);
     o->ipc = c;
+    o->given = 0;
+    o->acked = 0;
     ib->by_ipc[c->slot] = (int)kind * NODUS_TCP_MAX_CONNS + slot;
     ib->n_origins[k]++;
     return c;
@@ -272,7 +232,7 @@ static void ob_no_storage(ipc_be_t *ib, nodus_dht_origin_t origin,
 }
 
 /* A send fault on an origin connection (allocation, peer gone): the
- * connection is useless, and with it the session's listens — end the
+ * connection is useless, and with it the session's open requests — end the
  * session (decision 32). */
 static void ob_fault(ipc_be_t *ib, nodus_dht_origin_t origin) {
     ob_origin_t *o = ob_origin(ib, origin.kind, origin.slot);
@@ -286,13 +246,13 @@ static void ob_fault(ipc_be_t *ib, nodus_dht_origin_t origin) {
 }
 
 /* Forward one frame of (kind, slot). @return 0 forwarded; -1 not (the
- * caller answers / drops). */
+ * caller answers / drops); -2 the session was ended. */
 static int ob_forward(ipc_be_t *ib, nodus_dht_origin_kind_t kind, int slot,
-                      const nodus_key_t *fp, const nodus_pubkey_t *pk,
-                      const char *ip, const uint8_t *payload, size_t len) {
+                      const nodus_key_t *fp, const char *ip,
+                      const uint8_t *payload, size_t len) {
     ob_origin_t *o = ob_origin(ib, kind, slot);
     if (!o) return -1;
-    nodus_tcp_conn_t *c = ob_origin_conn(ib, kind, slot, fp, pk, ip);
+    nodus_tcp_conn_t *c = ob_origin_conn(ib, kind, slot, fp, ip);
     if (!c) return -1;
     /* Per-origin bound (NODUS_DHT_IPC_QUEUE_MAX): storage is not taking
      * this session's frames as fast as they come. Refuse this one; the
@@ -307,51 +267,6 @@ static int ob_forward(ipc_be_t *ib, nodus_dht_origin_kind_t kind, int slot,
 }
 
 /* ── Control connection ──────────────────────────────────────────── */
-
-static int ob_ctl_send(ipc_be_t *ib, const uint8_t *p, size_t n,
-                       const char *what);
-
-static void ob_members_tick(ipc_be_t *ib, uint64_t now) {
-    if (!ib->ctl || !ib->core.members) return;
-    /* A new control connection's full push goes out at once (mbr_now); a
-     * retry after a failed or lost push waits for the next check. */
-    if (!ib->mbr_now && now - ib->mbr_checked_ms < NODUS_DHT_IPC_SNAPSHOT_CHECK_MS)
-        return;
-    ib->mbr_now = false;
-    ib->mbr_checked_ms = now;
-
-    nodus_dht_ipc_member_t m[NODUS_DHT_IPC_MEMBERS_MAX];
-    memset(m, 0, sizeof(m));
-    int n = ib->core.members(ib->core.ctx, m, NODUS_DHT_IPC_MEMBERS_MAX);
-    if (n < 0) n = 0;
-    /* Projected change: the member set, or a member crossing the hint
-     * threshold. The offline seconds themselves move every second; the 30 s
-     * re-push carries them. */
-    bool changed = n != ib->mbr_last_n;
-    for (int i = 0; i < n && !changed; i++) {
-        bool was = ib->mbr_last[i].offline_secs < NODUS_HINT_OFFLINE_SKIP_SEC;
-        bool is  = m[i].offline_secs < NODUS_HINT_OFFLINE_SKIP_SEC;
-        changed = nodus_key_cmp(&m[i].node_id, &ib->mbr_last[i].node_id) != 0 ||
-                  was != is;
-    }
-    bool due = now - ib->mbr_pushed_ms >=
-               (uint64_t)NODUS_DHT_IPC_SNAPSHOT_MAX_SEC * 1000;
-    if (!changed && !due && !ib->mbr_force) return;
-
-    uint8_t buf[64 + NODUS_DHT_IPC_MEMBERS_MAX * (NODUS_KEY_BYTES + 16)];
-    size_t len = nodus_dht_ipc_encode_members(m, n, buf, sizeof(buf));
-    /* Cleared before the send: the pending-full hook sets it again when
-     * the frame was lost (ob_on_pending_full). */
-    ib->mbr_force = false;
-    if (len == 0 || ob_queued(ib->ctl) >= NODUS_DHT_IPC_CTL_QUEUE_MAX ||
-        ob_ctl_send(ib, buf, len, "membership snapshot") != 0) {
-        ib->mbr_force = true;      /* retried at the next check */
-        return;
-    }
-    memcpy(ib->mbr_last, m, sizeof(ib->mbr_last));
-    ib->mbr_last_n = n;
-    ib->mbr_pushed_ms = now;
-}
 
 static void ob_ctl_tick(ipc_be_t *ib, uint64_t now) {
     if (ib->ctl) return;
@@ -384,13 +299,10 @@ static void ob_ctl_tick(ipc_be_t *ib, uint64_t now) {
     ib->ctl_confirmed = false;
     ib->by_ipc[c->slot] = OB_CTL;
     ib->rt_logged = false;
-    /* Full re-push of the membership snapshot on every (re)connect; the
-     * storage side re-pushes its routing snapshot on a new control
-     * connection — that first frame confirms it (ob_on_ctl_frame). The
+    /* What was told on the last one may be lost: it is told again. The
      * backoff is NOT reset here (F6): a socket that accepts and closes at
      * once must not be re-dialled at the minimum delay forever. */
-    ib->mbr_force = true;
-    ib->mbr_now = true;
+    for (int i = 0; i < NODUS_MAX_SESSIONS; i++) ib->client[i].acked = 0;
 }
 
 /* F6: the first frame from storage on a new control connection. */
@@ -403,59 +315,57 @@ static void ob_ctl_confirm(ipc_be_t *ib) {
                  ib->path);
 }
 
-/* F1: send one control frame. A failure (allocation, the transport's
- * refusal, or a frame its pending-full hook reports lost — ob_on_pending_
- * full) is never silent: counted, and a WARN at most every
- * OB_DROP_LOG_MS. @return 0 handed to the transport, -1 not. */
-static int ob_ctl_send(ipc_be_t *ib, const uint8_t *p, size_t n,
-                       const char *what) {
-    if (!ib->ctl || n == 0) return -1;
-    if (nodus_tcp_send(ib->ctl, p, n) == 0) return 0;
+/* A control frame the transport refused, or reported lost, is never silent. */
+static void ob_ctl_lost(ipc_be_t *ib) {
     ib->ctl_lost++;
     uint64_t now = nodus_time_mono_ms();
-    if (now - ib->ctl_lost_logged_ms >= OB_DROP_LOG_MS) {
-        ib->ctl_lost_logged_ms = now;
-        QGP_LOG_WARN(LOG_TAG, "a %s for nodus-storage could not be sent on "
-                     "the control connection (%llu control frame(s) lost so "
-                     "far)", what, (unsigned long long)ib->ctl_lost);
-    }
+    if (now - ib->ctl_lost_logged_ms < OB_DROP_LOG_MS) return;
+    ib->ctl_lost_logged_ms = now;
+    QGP_LOG_WARN(LOG_TAG, "a control frame for nodus-storage could not be sent "
+                 "(%llu lost so far)", (unsigned long long)ib->ctl_lost);
+}
+
+/* @return 0 handed to the transport, -1 not. */
+static int ob_ctl_send(ipc_be_t *ib, const uint8_t *p, size_t n) {
+    if (!ib->ctl) return -1;
+    if (n > 0 && ob_queued(ib->ctl) < NODUS_DHT_IPC_CTL_QUEUE_MAX &&
+        nodus_tcp_send(ib->ctl, p, n) == 0)
+        return 0;
+    ob_ctl_lost(ib);
     return -1;
 }
 
-/* F1: a peer_dead that did not go out is kept (dedup, at most one per
- * cluster member) and re-sent by ob_dead_retry_tick. */
-static void ob_dead_retry_add(ipc_be_t *ib, const nodus_key_t *id) {
-    for (int i = 0; i < ib->dead_retry_n; i++)
-        if (nodus_key_cmp(&ib->dead_retry[i], id) == 0) return;
-    if (ib->dead_retry_n < NODUS_DHT_IPC_MEMBERS_MAX)
-        ib->dead_retry[ib->dead_retry_n++] = *id;
-}
-
-static void ob_dead_retry_tick(ipc_be_t *ib) {
-    if (!ib->ctl || !ib->ctl_confirmed || ib->dead_retry_n == 0) return;
-    int kept = 0;
-    for (int i = 0; i < ib->dead_retry_n; i++) {
-        uint8_t buf[128];
-        size_t n = nodus_dht_ipc_encode_dead(&ib->dead_retry[i], buf,
-                                             sizeof(buf));
-        if (ob_ctl_send(ib, buf, n, "peer_dead (retry)") != 0)
-            ib->dead_retry[kept++] = ib->dead_retry[i];
+/* How much of the answers each client has taken since (L25). A client that
+ * reads nothing makes no frame here: only progress is told. */
+static void ob_ack_tick(ipc_be_t *ib) {
+    if (!ib->ctl || !ib->ctl_confirmed) return;
+    for (int i = 0; i < NODUS_MAX_SESSIONS; i++) {
+        ob_origin_t *o = &ib->client[i];
+        if (!o->ipc || o->acked == o->given) continue;
+        nodus_dht_origin_t origin = { NODUS_DHT_ORIGIN_CLIENT, i, o->gen };
+        /* The connection may hold other bytes too: then too little is told,
+         * never too much. */
+        uint64_t held = ib->core.unsent(ib->core.ctx, origin);
+        uint64_t gone = held < o->given ? o->given - held : 0;
+        if (gone <= o->acked) continue;
+        uint8_t buf[NODUS_DHT_IPC_FRAME_MAX];
+        size_t n = nodus_dht_ipc_encode_ack(i, o->gen, gone, buf, sizeof(buf));
+        if (ob_ctl_send(ib, buf, n) != 0) return;   /* again next pass */
+        o->acked = gone;
     }
-    ib->dead_retry_n = kept;
 }
 
 /* ── Transport callbacks ─────────────────────────────────────────── */
 
-/* F1: the IPC transport could neither buffer nor queue a frame (its pending
- * FIFO is full) and the frame is LOST although the send reported 0.
- * Control connection: counted + WARN; a lost membership snapshot is pushed
- * again at the next check, a lost peer_dead is queued for re-sending (the
- * other kinds repeat by themselves). Origin connection: cannot happen by
- * construction — ob_forward refuses at NODUS_DHT_IPC_QUEUE_MAX (4 MiB),
- * below the write buffer's one-frame ceiling — logged if it ever does. */
+/* The IPC transport could neither buffer nor queue a frame (its pending FIFO
+ * is full) and the frame is LOST although the send reported 0. Neither kind of
+ * connection gets there by construction: both are refused at 4 MiB queued,
+ * below the write buffer's one-frame ceiling. Logged if one ever does; a lost
+ * acknowledgement is told again. */
 static void ob_on_pending_full(nodus_tcp_conn_t *conn, const uint8_t *payload,
                                size_t len, void *ctx) {
     ipc_be_t *ib = (ipc_be_t *)ctx;
+    (void)payload;
     if (!ib || !conn) return;
     if (conn != ib->ctl) {
         QGP_LOG_WARN(LOG_TAG, "a frame for nodus-storage on an origin "
@@ -463,26 +373,41 @@ static void ob_on_pending_full(nodus_tcp_conn_t *conn, const uint8_t *payload,
                      len);
         return;
     }
-    ib->ctl_lost++;
-    nodus_dht_ipc_msg_t *msg = ib->msg_scratch;
-    if (payload && nodus_dht_ipc_decode(payload, len, msg, NULL, 0) == 0) {
-        if (msg->type == NODUS_DHT_IPC_MSG_DEAD)
-            ob_dead_retry_add(ib, &msg->node_id);
-        else if (msg->type == NODUS_DHT_IPC_MSG_MEMBERS)
-            ib->mbr_force = true;
-    }
-    uint64_t now = nodus_time_mono_ms();
-    if (now - ib->ctl_lost_logged_ms >= OB_DROP_LOG_MS) {
-        ib->ctl_lost_logged_ms = now;
-        QGP_LOG_WARN(LOG_TAG, "a control frame for nodus-storage was lost "
-                     "(transport queue full; %llu control frame(s) lost so "
-                     "far)", (unsigned long long)ib->ctl_lost);
-    }
+    for (int i = 0; i < NODUS_MAX_SESSIONS; i++) ib->client[i].acked = 0;
+    ob_ctl_lost(ib);
+}
+
+static void ob_answer_status(ipc_be_t *ib) {
+    nodus_dht_ipc_msg_t *a = ib->msg_scratch;
+    uint8_t buf[NODUS_DHT_IPC_FRAME_MAX];
+    memset(a, 0, sizeof(*a));
+    if (ib->core.status)
+        a->chain_open = ib->core.status(ib->core.ctx, a->chain_id, &a->height,
+                                        &a->chain_here);
+    size_t n = nodus_dht_ipc_encode_status(a, buf, sizeof(buf));
+    (void)ob_ctl_send(ib, buf, n);
+}
+
+static void ob_answer_roles(ipc_be_t *ib) {
+    nodus_inter_role_list_t list = {0};
+    int rc = ib->core.roles ? ib->core.roles(ib->core.ctx, &list) : -1;
+    bool ok = rc == 1 && list.validator_count <= DNAC_MAX_VALIDATORS &&
+              list.storage_count <= DNA_V2_STORAGE_SET_CAP;
+    if (!ok)
+        QGP_LOG_ERROR(LOG_TAG, "%s", "ds_roles chain backend read failed or "
+                      "list exceeds bound");
+    uint8_t buf[NODUS_WITNESS_IPC_ROLES_FRAME_MAX];
+    size_t n = nodus_dht_ipc_encode_roles(&list, ok, buf, sizeof(buf));
+    (void)ob_ctl_send(ib, buf, n);
+}
+
+static void ob_send_name(ipc_be_t *ib, uint64_t ask, kad_name_t name) {
+    uint8_t buf[NODUS_DHT_IPC_FRAME_MAX];
+    size_t n = nodus_dht_ipc_encode_name(ask, name, buf, sizeof(buf));
+    (void)ob_ctl_send(ib, buf, n);
 }
 
 static void ob_on_ctl_frame(ipc_be_t *ib, const uint8_t *payload, size_t len) {
-    /* Scratch allocated once (nodus_dht_backend_ipc_open): most control
-     * frames are ds_udps datagrams, one per DHT UDP reply. */
     nodus_dht_ipc_msg_t *msg = ib->msg_scratch;
     nodus_dht_peer_addr_t *rt = ib->rt_scratch;
     if (nodus_dht_ipc_decode(payload, len, msg, rt,
@@ -490,33 +415,19 @@ static void ob_on_ctl_frame(ipc_be_t *ib, const uint8_t *payload, size_t len) {
         QGP_LOG_WARN(LOG_TAG, "malformed control frame from nodus-storage "
                      "(len=%zu) — dropped", len);
     } else if (msg->type == NODUS_DHT_IPC_MSG_STATUS && !msg->answer) {
-        nodus_dht_ipc_msg_t a = {0}; uint8_t buf[256];
-        if (ib->core.status)
-            a.chain_open = ib->core.status(ib->core.ctx,a.chain_id,&a.height,&a.chain_here);
-        size_t n = nodus_dht_ipc_encode_status(&a,buf,sizeof(buf));
-        if (n && ib->ctl && (ib->ctl->wlen-ib->ctl->wpos)+ib->ctl->pending_bytes <
-                            NODUS_DHT_IPC_CTL_QUEUE_MAX)
-            nodus_tcp_send(ib->ctl,buf,n);
+        ob_answer_status(ib);
     } else if (msg->type == NODUS_DHT_IPC_MSG_ROLES && !msg->answer) {
-        nodus_inter_role_list_t list={0};
-        int rc=ib->core.roles ? ib->core.roles(ib->core.ctx,&list) : -1;
-        bool ok=rc==1 && list.validator_count<=DNAC_MAX_VALIDATORS &&
-                        list.storage_count<=DNA_V2_STORAGE_SET_CAP;
-        if (!ok) QGP_LOG_ERROR(LOG_TAG,"%s","ds_roles chain backend read failed or list exceeds bound");
-        uint8_t buf[NODUS_WITNESS_IPC_ROLES_FRAME_MAX];
-        size_t n=nodus_dht_ipc_encode_roles(&list,ok,buf,sizeof(buf));
-        if (n && ib->ctl && (ib->ctl->wlen-ib->ctl->wpos)+ib->ctl->pending_bytes <
-                            NODUS_DHT_IPC_CTL_QUEUE_MAX)
-            nodus_tcp_send(ib->ctl,buf,n);
-    } else if (msg->type == NODUS_DHT_IPC_MSG_UDP_OUT) {
-        /* A T1 datagram the DHT sends — from this node's UDP 4000. */
-        ib->core.udp_send(ib->core.ctx, msg->payload, msg->payload_len,
-                          msg->ip, msg->port);
+        ob_answer_roles(ib);
+    } else if (msg->type == NODUS_DHT_IPC_MSG_NAME && !msg->answer) {
+        uint64_t ask = msg->ask;
+        nodus_key_t fp = msg->fp;
+        if (!ib->core.ask_name ||
+            ib->core.ask_name(ib->core.ctx, &fp, ask) != 0)
+            ob_send_name(ib, ask, KAD_NAME_UNREADABLE);
     } else if (msg->type == NODUS_DHT_IPC_MSG_ROUTING) {
         /* Logged on the first snapshot of a control connection and when
-         * the count changes — the harness's evidence that the routing
-         * table storage filled from this core's peer events came back
-         * (stagef splits / mixeds bring-up). */
+         * the count changes — the harness's evidence that the routing table
+         * of nodus-storage came to core (stagef splits / mixeds bring-up). */
         if (!ib->rt_logged || msg->routing_count != ib->rt_n)
             QGP_LOG_INFO(LOG_TAG, "routing snapshot from nodus-storage: %d "
                          "peer(s)", msg->routing_count);
@@ -544,14 +455,16 @@ static void ob_on_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
     int slot = idx % NODUS_TCP_MAX_CONNS;
     ob_origin_t *o = ob_origin(ib, kind, slot);
     if (!o || o->ipc != conn) return;
-    /* A reply or push for the session — to it unchanged, only while it is
-     * the session of this generation (core's send_to_origin checks). */
-    nodus_dht_origin_t origin = { kind, slot, o->gen };
-    nodus_dht_ipc_msg_t control;
-    if (nodus_dht_ipc_decode(payload,len,&control,NULL,0)==0 &&
-        (control.type==NODUS_DHT_IPC_MSG_ROLES || control.type==NODUS_DHT_IPC_MSG_STATUS)) {
-        nodus_tcp_disconnect(&ib->tcp,conn); return;
+    if (nodus_dht_ipc_is_control(payload, len)) {
+        /* Not storage's to ask here: the connection is closed and, as for any
+         * close not made by this backend, its session ended. */
+        nodus_tcp_disconnect(&ib->tcp, conn);
+        return;
     }
+    /* An answer for the session — to it unchanged, only while it is the
+     * session of this generation (core's send_to_origin checks). */
+    nodus_dht_origin_t origin = { kind, slot, o->gen };
+    o->given += len;
     ib->core.send_to_origin(ib->core.ctx, origin, payload, len);
 }
 
@@ -596,8 +509,8 @@ static void ob_on_disconnect(nodus_tcp_conn_t *conn, void *ctx) {
     if (ib->n_origins[k] < ib->cap[k])
         ib->cap_logged[k] = false;
     if (!ib->closing) {
-        /* Decision 32: storage closed it (or went away) — its shadow and
-         * listen keys are gone; the session is ended, not re-dialled. */
+        /* Decision 32: storage closed it (or went away) — its open requests
+         * are gone; the session is ended, not re-dialled. */
         nodus_dht_origin_t origin = { kind, slot, o->gen };
         QGP_LOG_WARN(LOG_TAG, "nodus-storage closed the %s session slot=%d "
                      "gen=%llu — ending that session (decision 32)",
@@ -611,89 +524,24 @@ static void ob_on_disconnect(nodus_tcp_conn_t *conn, void *ctx) {
 
 static void ipcd_client_frame(nodus_dht_backend_t *b, int slot,
                               const nodus_key_t *client_fp,
-                              const nodus_pubkey_t *client_pk,
                               const uint8_t *payload, size_t len,
-                              nodus_tier2_msg_t *msg) {
+                              uint32_t txn_id) {
     ipc_be_t *ib = ipc_be(b);
     ob_origin_t *o = ob_origin(ib, NODUS_DHT_ORIGIN_CLIENT, slot);
-    if (!o || !msg) return;
+    if (!o) return;
     nodus_dht_origin_t origin = { NODUS_DHT_ORIGIN_CLIENT, slot, o->gen };
-    int rc = ob_forward(ib, NODUS_DHT_ORIGIN_CLIENT, slot, client_fp,
-                        client_pk, NULL, payload, len);
-    if (rc == -1)
-        ob_no_storage(ib, origin, msg->txn_id);
+    if (ob_forward(ib, NODUS_DHT_ORIGIN_CLIENT, slot, client_fp, NULL, payload,
+                   len) == -1)
+        ob_no_storage(ib, origin, txn_id);
 }
 
 static void ipcd_inter_frame(nodus_dht_backend_t *b, int slot,
                              const nodus_key_t *peer_fp, const char *peer_ip,
-                             const uint8_t *payload, size_t len,
-                             nodus_tier2_msg_t *msg) {
-    (void)msg;   /* the storage side re-decodes the payload */
+                             const uint8_t *payload, size_t len) {
     ipc_be_t *ib = ipc_be(b);
-    if (ob_forward(ib, NODUS_DHT_ORIGIN_INTER, slot, peer_fp, NULL, peer_ip,
-                   payload, len) == -1)
-        ob_drop(ib, "4002 DHT frame");
-}
-
-static void ipcd_inter_t1(nodus_dht_backend_t *b, int slot,
-                          const nodus_key_t *peer_fp, const char *peer_ip,
-                          const uint8_t *payload, size_t len,
-                          nodus_tier1_msg_t *t1) {
-    (void)t1;
-    ipc_be_t *ib = ipc_be(b);
-    if (ob_forward(ib, NODUS_DHT_ORIGIN_INTER, slot, peer_fp, NULL, peer_ip,
-                   payload, len) == -1)
-        ob_drop(ib, "4002 DHT frame");
-}
-
-static void ipcd_udp_frame(nodus_dht_backend_t *b, const char *from_ip,
-                           uint16_t from_port, const uint8_t *payload,
-                           size_t len, nodus_tier1_msg_t *msg) {
-    (void)msg;
-    ipc_be_t *ib = ipc_be(b);
-    if (!ib->ctl || ob_queued(ib->ctl) >= NODUS_DHT_IPC_CTL_QUEUE_MAX) {
-        ob_drop(ib, "UDP datagram");
-        return;
-    }
-    uint8_t buf[NODUS_MAX_FRAME_UDP + 160];
-    if (len > NODUS_MAX_FRAME_UDP) return;
-    size_t n = nodus_dht_ipc_encode_udp(NODUS_DHT_IPC_Q_UDP_IN, from_ip,
-                                        from_port, payload, len,
-                                        buf, sizeof(buf));
-    if (n > 0)
-        (void)ob_ctl_send(ib, buf, n, "UDP datagram");
-}
-
-/* COLD, and in call order on the one control connection (peer_seen's four
- * kinds keep their order around core's cluster update). Not held back by
- * NODUS_DHT_IPC_CTL_QUEUE_MAX, but they CAN be lost — storage away (no or
- * an unconfirmed control connection), or the transport refusing / losing
- * the frame (counted and WARNed, ob_ctl_send / ob_on_pending_full):
- *   - a lost peer_seen is repaired by the next heartbeat round, which
- *     reports the same peer again (cluster ping / pong);
- *   - a lost peer_dead has no such repeat, so it is kept and re-sent
- *     (ob_dead_retry_tick) once the control connection is confirmed; a
- *     peer_dead that happened while storage was away entirely is not
- *     queued (storage starts from an empty routing table then). */
-static void ipcd_peer_seen(nodus_dht_backend_t *b, nodus_dht_peer_seen_t kind,
-                           const nodus_key_t *node_id, const char *ip,
-                           uint16_t udp_port, uint16_t tcp_port) {
-    ipc_be_t *ib = ipc_be(b);
-    if (!ib->ctl || !node_id || !ip) return;
-    uint8_t buf[256];
-    size_t n = nodus_dht_ipc_encode_seen(kind, node_id, ip, udp_port,
-                                         tcp_port, buf, sizeof(buf));
-    if (n > 0)
-        (void)ob_ctl_send(ib, buf, n, "peer_seen");
-}
-
-static void ipcd_peer_dead(nodus_dht_backend_t *b, const nodus_key_t *node_id) {
-    ipc_be_t *ib = ipc_be(b);
-    if (!ib->ctl || !node_id) return;
-    uint8_t buf[128];
-    size_t n = nodus_dht_ipc_encode_dead(node_id, buf, sizeof(buf));
-    if (n > 0 && ob_ctl_send(ib, buf, n, "peer_dead") != 0)
-        ob_dead_retry_add(ib, node_id);
+    if (ob_forward(ib, NODUS_DHT_ORIGIN_INTER, slot, peer_fp, peer_ip, payload,
+                   len) == -1)
+        ob_drop(ib);
 }
 
 static void ipcd_session_opened(nodus_dht_backend_t *b,
@@ -717,17 +565,9 @@ static void ipcd_session_closed(nodus_dht_backend_t *b,
     o->gen = 0;
 }
 
-static int ipcd_hint_store(nodus_dht_backend_t *b, const nodus_key_t *node_id,
-                           const char *ip, uint16_t port,
-                           const uint8_t *frame, size_t len) {
-    (void)b;
-    (void)node_id;
-    (void)frame;
-    QGP_LOG_WARN(LOG_TAG, "pending-full frame for %s:%u (len=%zu) not parked: "
-                 "the hint table is nodus-storage's and no DHT frame leaves "
-                 "through this process's 4002 pool", ip ? ip : "?",
-                 (unsigned)port, len);
-    return -1;
+static void ipcd_name_answer(nodus_dht_backend_t *b, uint64_t ask,
+                             kad_name_t name) {
+    ob_send_name(ipc_be(b), ask, name);
 }
 
 static int ipcd_routing_snapshot(nodus_dht_backend_t *b,
@@ -743,18 +583,11 @@ static bool ipcd_read_pending(nodus_dht_backend_t *b) {
     return nodus_tcp_read_pending(&ipc_be(b)->tcp);
 }
 
-/* Ping-before-evict runs in nodus-storage, before its own tick. */
-static void ipcd_evict_tick(nodus_dht_backend_t *b) {
-    (void)b;
-}
-
 static void ipcd_tick(nodus_dht_backend_t *b) {
     ipc_be_t *ib = ipc_be(b);
-    uint64_t now = nodus_time_mono_ms();
-    ob_ctl_tick(ib, now);
-    ob_members_tick(ib, now);
-    ob_dead_retry_tick(ib);
+    ob_ctl_tick(ib, nodus_time_mono_ms());
     nodus_tcp_poll(&ib->tcp, 0);
+    ob_ack_tick(ib);
 }
 
 static void ipcd_stop(nodus_dht_backend_t *b) {
@@ -771,22 +604,29 @@ static void ipcd_close(nodus_dht_backend_t *b) {
     free(ib);
 }
 
+static void ipcd_peer_seen(nodus_dht_backend_t *b, nodus_dht_peer_seen_t kind,
+                           const nodus_key_t *node_id, const char *ip,
+                           uint16_t udp_port, uint16_t tcp_port) {
+    (void)b; (void)kind; (void)node_id; (void)ip; (void)udp_port; (void)tcp_port;
+}
+
+static void ipcd_peer_dead(nodus_dht_backend_t *b, const nodus_key_t *node_id) {
+    (void)b; (void)node_id;
+}
+
 static const nodus_dht_backend_ops_t ipc_ops = {
     .client_frame     = ipcd_client_frame,
     .inter_frame      = ipcd_inter_frame,
-    .inter_t1         = ipcd_inter_t1,
-    .udp_frame        = ipcd_udp_frame,
-    .peer_seen        = ipcd_peer_seen,
-    .peer_dead        = ipcd_peer_dead,
     .session_opened   = ipcd_session_opened,
     .session_closed   = ipcd_session_closed,
-    .hint_store       = ipcd_hint_store,
+    .name_answer      = ipcd_name_answer,
     .routing_snapshot = ipcd_routing_snapshot,
     .read_pending     = ipcd_read_pending,
-    .evict_tick       = ipcd_evict_tick,
     .tick             = ipcd_tick,
     .stop             = ipcd_stop,
     .close            = ipcd_close,
+    .peer_seen        = ipcd_peer_seen,
+    .peer_dead        = ipcd_peer_dead,
 };
 
 void nodus_dht_backend_ipc_test_set_caps(nodus_dht_backend_t *b,
@@ -810,8 +650,8 @@ int nodus_dht_backend_ipc_open(const char *data_path,
                                nodus_dht_backend_t **out) {
     if (!out) return -1;
     *out = NULL;
-    if (!data_path || !core || !core->send_to_origin || !core->udp_send ||
-        !core->close_origin)
+    if (!data_path || !core || !core->send_to_origin || !core->close_origin ||
+        !core->unsent)
         return -1;
 
     ipc_be_t *ib = calloc(1, sizeof(*ib));

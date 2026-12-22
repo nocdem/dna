@@ -6,7 +6,7 @@
  * 4001 plan 4.5 / operator 2026-11-02 "ayar dosyasında kalsın.": the loader
  * reads client_session_depth / client_session_workers, leaves them 0 (the
  * code's defaults) when absent, and refuses a value that is not a positive
- * integer.
+ * integer. A seed with an id also becomes a first contact of the DHT.
  * Flags: NODUS_TEST_INTER_CONFIG=1. Environment: none. Temporary config is unlinked. A mere
  * parse failure cannot pass: a valid positive config must load both flags.
  * Only the rejected entry-point invocation runs; no server is started. */
@@ -79,6 +79,21 @@ static int check_genesis_pins(const char *path) {
     printf("Genesis pin grammar: %d cases, %d failures\n", cases, failures);
     return failures;
 }
+/* A seed written with an id is a first contact of the DHT: the programs without
+ * the witness-side parts (nodus-storage) get it in p2p.persistent_peers too, once,
+ * with the CHAIN port (udp + 4); a seed without an id is only a seed. */
+static void check_seed_ids(const char *path) {
+#define SEED_ID "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    raw_file(path,"{\"storage_external\":true,\"witness_external\":true,"
+                  "\"seed_nodes\":[\"" SEED_ID "@127.0.0.1:4000\",\"127.0.0.2:4000\"]}");
+    char *argv[]={"nodus-storage","-c",(char *)path,NULL};
+    nodus_server_config_t cfg={0};
+    optind=1;
+    CHECK(nodus_node_config_load_storage(3,argv,"Nodus storage",&cfg)==-1);
+    CHECK(cfg.seed_count==2 && cfg.seed_ports[0]==4000 && !strcmp(cfg.seed_nodes[0],"127.0.0.1"));
+    CHECK(cfg.p2p.n_persistent_peers==1);
+    CHECK(!strcmp(cfg.p2p.persistent_peers[0],SEED_ID "@127.0.0.1:4004"));
+}
 int main(void) {
     char path[]="/tmp/nodus_inter_config_XXXXXX";
     int fd=mkstemp(path); CHECK(fd>=0); close(fd);
@@ -106,6 +121,7 @@ int main(void) {
     CHECK(nodus_core_entry(3,argv)==1);
     config_file(path,true);
     int pin_failures=check_genesis_pins(path);
+    check_seed_ids(path);
     CHECK(unlink(path)==0);
     CHECK(pin_failures==0); return 0;
 }

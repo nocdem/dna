@@ -1,95 +1,55 @@
 #!/usr/bin/env bash
 # ════════════════════════════════════════════════════════════════════
-# test_v2_partial_wipe.sh — the H-10 boot gate, armed on a V2 chain
+# test_v2_partial_wipe.sh — the start-up check on a lost chain database
 # ════════════════════════════════════════════════════════════════════
 #
 # WHAT IT PROVES
-#   That a Ledger V2 node which has lost exactly ONE of its three SQLite
-#   databases REFUSES TO START, instead of booting half-wiped. The
-#   property that would be false if it failed: *an operator who deletes
-#   one file by accident is stopped, not silently degraded.*
+#   That a node which has had a chain and has LOST ITS CHAIN DATABASE
+#   refuses to start, and says what is missing, that it will not start and
+#   the two ways out (server/nodus_partial_wipe.h; docs/plans/approved/
+#   2026-12-22-new-dht-kademlia.md 9.2, R23). The property that would be
+#   false if it failed: *an operator who deletes the chain database by
+#   accident is stopped, not silently turned into a new joiner.*
 #
-#   And, inseparably, that the marker which ARMS that gate is present on
-#   a V2 node at all. It is not obvious that it would be: the marker is
-#   written by nodus_server_init on a successful boot with a chain
-#   (v0.19.37), and on a V2 chain nothing else can write it — the
-#   derivation's own write lands in a scratch directory that is
-#   discarded, and there is no genesis transaction to trigger the legacy
-#   path. Before v0.19.37 a derived V2 node had NO marker, this gate was
-#   disarmed on every one of them, and a half-wiped node booted happily
-#   into the bootstrap state machine.
+#   That the marker which ARMS the check is present on a node with a chain,
+#   whether or not the old DHT's files nodus.db and channels.db exist: they
+#   were part of the rule before the new DHT, no program opens them now.
 #
-# WHY THIS IS NOT test_bootstrap_partial_wipe.sh WITH A DIFFERENT NAME
-#   (that legacy scenario was deleted with the legacy lane in R3 W4)
-#   That scenario RESTORED the victim by letting it re-bootstrap from
-#   peers, which is the legacy recovery path and does not exist on V2 —
-#   it fails at its restore step on a V2 cluster, which is what sent this
-#   work here in the first place. Recovery here is the V2 one: wipe
-#   everything and rejoin on the genesis pin.
-#
-# R3 W3 (C2d) — THE GATE ITSELF DID NOT MOVE
-#   `nodus_server_check_partial_wipe` (nodus_server.c) and the
-#   marker write after a successful open (nodus_server.c, gated only on
-#   `srv->chain && srv->chain->ops->chain_open(srv->chain)` since split
-#   S1 — the in-process backend's chain_open is `w->db != NULL`,
-#   nodus_chain_backend_inproc.c) are lane-agnostic: file presence and an open chain
-#   handle, nothing about which consensus runs on it. Read for this
-#   package and confirmed unchanged — this scenario's core mechanism
-#   needed NO rewrite. What changed is the RESTORE step below: it is
-#   still the pin-based join, but the joined node now comes up as a
-#   COMETBFT witness, not a Ledger V2 one, and the anti-vacuity check
-#   added below reads for that role.
+#   That nothing else refuses: with the marker present and the chain
+#   database in place, a node whose dht.db (and nodus.db, channels.db, where
+#   an update left them) is gone BOOTS. The DHT's records come back from
+#   the other holders.
 #
 # WHAT IT REQUIRES
 #   Compile flags: NONE. A default nodus/build binary.
 #   Environment: none. Needs $BASE_DIR/v2_genesis_pin for the restore,
 #   which stagef_up_v2.sh writes. On a witness-split victim the
-#   nodus-witness binary (STAGEF_NODUSWITNESS_BIN, the one the bring-up
-#   used) must carry the witness gate (nodus-witness.c, 2026-10-08); an
-#   older nodus-witness FAILS the witness refusal assertion, by design.
+#   nodus-witness binary is STAGEF_NODUSWITNESS_BIN, the one the bring-up
+#   used, of the same build.
 #
-# SPLIT S6 — RUNS IN EVERY MODE
-#   The gate's owner is the CORE (nodus_server_init_ex runs
-#   nodus_server_check_partial_wipe first, in nodus-server and nodus-core
-#   alike; decision 2026-10-01-nodus-component-split.md item 9), so
-#   `try_boot` starts the victim's core ONLY — its core binary with the
+# RUNS IN EVERY MODE
+#   The check runs in the CORE (nodus_server_init_ex, in nodus-server and
+#   nodus-core alike; decision 2026-10-01-nodus-component-split.md item 9),
+#   so `try_boot` starts the victim's core ONLY — its core binary with the
 #   mode's `--*-external` flags (stagef_core_cmd), never a bare
 #   nodus-server, which on a split node's data directory would be a
 #   combined server. Every other start / stop of the victim — the first
 #   stop, the EXIT trap's restore, the final pin rejoin — uses
 #   stagef_stop_node / stagef_spawn_node, i.e. ALL of the node's
 #   processes: a nodus-witness or nodus-storage left running would hold
-#   the very database files this scenario moves. It used to SKIP (99) on a
-#   split victim.
+#   the very database files this scenario moves.
 #
-# THE WITNESS GATE (operator ruling 2026-10-08, decision 2026-10-01-
+# THE WITNESS (operator ruling 2026-10-08, decision 2026-10-01-
 # nodus-component-split.md "Canlıya alma öncesi iki OPEN maddenin kararı")
-#   nodus-witness runs the SAME gate itself (tools/nodus-witness.c main,
-#   right after its data-directory lock, before the network-file pin
-#   check and before the chain database opens) and exits 1 on a half-wiped
-#   directory — fail closed, instead of opening the surviving chain
-#   database while core and nodus-storage refuse. On a WITNESS-SPLIT
+#   nodus-witness runs the SAME check itself (tools/nodus-witness.c main,
+#   right after its data-directory lock) and exits 1. On a WITNESS-SPLIT
 #   victim (stagef_node_is_split: splitw, split) `try_boot_witness` starts
 #   the victim's nodus-witness ALONE (stagef_spawn_witness — the bring-up's
-#   argv; no core, no storage) on the same half-wiped directory:
-#     - each of the three single-file wipes: the core refuses (try_boot,
-#       as before) AND the witness refuses — its own new witness.log bytes
-#       carry `PARTIAL WIPE DETECTED` (the gate's line; nodus-witness adds
-#       its own `NODUS_WITNESS: PARTIAL WIPE DETECTED …` line after it);
-#     - the negative control (nodus.db missing, marker removed): the
-#       witness must demonstrably BOOT — a NEW `Nodus witness v… running`
-#       line, printed only after witness init and its IPC listen — and it
-#       runs BEFORE the core's control, because a booting core can
-#       recreate nodus.db (nodus-server --witness-external opens it) and
-#       arm the marker, after which the directory is no longer half-wiped.
-#       After the witness attempt the scenario asserts nodus.db and the
-#       marker are STILL absent (the witness creates neither: it does not
-#       open nodus.db, and it writes the marker only when nodus.db and
-#       channels.db exist — nodus-witness.c core_dbs_present).
-#   Combined mode has no nodus-witness: the gate there is the combined
-#   server's (try_boot). splits has no witness process either. In mixedw /
-#   mixed node 5 is NOT a split node (STAGEF_MIX*_SPLIT_NODES=3), so those
-#   modes run no witness attempt — see HOW IT CAN LIE.
+#   argv; no core, no storage) in the same states: it refuses, and in the
+#   negative control it demonstrably boots (a NEW `Nodus witness v… running`
+#   line, printed only after witness init and its IPC listen).
+#   nodus-storage runs the check too (nodus_dht_ipc_open); that is
+#   test_partial_wipe's (ctest), no process of it is started alone here.
 #
 # WHAT IT LEAVES BEHIND
 #   Node 5 with a rebuilt data directory (wiped and re-adopted) under a
@@ -99,59 +59,39 @@
 #   witness.log, which the restore then truncates like the rest; their
 #   SIGKILL leaves `nodus-witness.lock` and possibly a stale
 #   `witness.sock` in the data directory (the restart re-locks the one and
-#   re-creates the other; neither is a database the gate counts).
-#   Node 5's boot.log (core attempts). Nothing else.
+#   re-creates the other). Node 5's boot.log (core attempts). Nothing else.
 #
 # HOW IT CAN LIE
-#   - **"It did not come up" is not "the gate refused it".** A node can
-#     fail to start for a dozen reasons. The assertion is the gate's own
+#   - **"It did not come up" is not "the check refused it".** A node can
+#     fail to start for a dozen reasons. The assertion is the check's own
 #     line, `PARTIAL WIPE DETECTED`, in that boot's log — and the log is
 #     truncated before each attempt so a line from an earlier attempt
 #     cannot be counted.
-#   - **All three files must be tried.** Removing only one of them would
-#     leave two thirds of the gate unmeasured, and the three are found by
-#     different code (two by name, the witness DB by a directory scan).
-#   - **The marker's absence must be tried too, or the gate could be
-#     passing for the wrong reason.** The scenario removes the marker and
-#     asserts the SAME half-wiped directory now demonstrably BOOTS (the
-#     TCP port actually accepts a connection, not merely "the process
-#     did not exit") — which is what proves the refusals above came from
-#     the marker being armed rather than from the missing file alone.
-#   - **DELTA 1 (verifier UNCOVERED FINDING 5, fixed).** `try_boot` used
-#     to decide the whole verdict off one fixed `sleep 8` — a gate that
-#     refused correctly but later than 8 s read as "booted", and the
-#     negative control's `!= "refused"` check would then misread that
-#     late refusal as proof the gate was disarmed. Replaced with a
-#     bounded 30 s POLL for either real outcome (the refusal line, or the
-#     TCP port actually listening); the negative control now requires the
-#     POSITIVE "booted" result specifically, not merely "anything but
-#     refused".
-#   - **The attempt-loop bounds elsewhere in this script (the restore's
-#     rejoin wait) are LOG-LINE / height bounds, the same shape as
-#     bring-up's own anti-vacuity loop — bounded by ATTEMPTS, not by a
-#     single fixed sleep deciding a verdict. `try_boot`'s old `sleep 8`
-#     was the one exception, and DELTA 1 above is what removed it.**
+#   - **The marker's absence must be tried too, or the refusal could come
+#     from something else.** With the marker removed the SAME directory,
+#     without a chain database, must demonstrably BOOT (the TCP port
+#     accepts a connection, not merely "the process did not exit").
+#   - **A node without its chain database and without the marker is a new
+#     joiner**: the harness's network file has the pin and the peers, so it
+#     may begin to download the chain the moment it runs. What such an
+#     attempt created is removed before the next one (fresh_joiner_files),
+#     and the saved chain database comes back only after that.
+#   - **"dht.db is missing" needs a DHT in the core to say much.** Where the
+#     victim's storage is external (splits, split) the core alone never opens
+#     dht.db, and the attempt shows only that the check does not look at it.
+#   - **The bounds are polls for a real outcome** (30 s in try_boot, 90 x 1 s
+#     in try_boot_witness): the refusal line, or a listening port / a running
+#     line. The controls require the POSITIVE result "booted", not merely
+#     "anything but refused".
 #   - **rc=99 means the cluster was not V2.** Coverage that did not
 #     happen.
-#   - **The witness gate is exercised ONLY on a witness-split victim
+#   - **The witness's check is exercised ONLY on a witness-split victim
 #     (splitw, split).** combined, splits, mixedw, mixeds and mixed (node 5
 #     is combined or storage-only there) print `[info] … no nodus-witness
-#     attempt` and PASS on the core path alone — the witness gate's
-#     coverage did not happen in those runs.
-#   - **The witness's "booted" is its running line, not a port.** A
-#     nodus-witness alone opens no client TCP port; the positive outcome
-#     is a NEW `Nodus witness v… running` line in the bytes witness.log
-#     gained after that spawn (the bring-up's own signal and its 90 x 1 s
-#     bound, stagef_spawn_node), never "the process is still alive". As in
-#     try_boot, a process that died is judged on its final log, read once
-#     more; and the attempt does not return until the SIGKILLed witness has
-#     exited, so its data-directory lock cannot make the NEXT attempt die
-#     as "held by another nodus-witness".
+#     attempt` and PASS on the core path alone.
 #   - **A witness attempt after a core attempt is meaningful only if the
-#     core created nothing.** Before every witness refusal attempt the
-#     scenario asserts the removed file is still absent (a refusing core
-#     opens nothing); the negative control runs the witness FIRST and
-#     asserts afterwards that nodus.db and the marker are still absent.
+#     core created nothing.** The scenario asserts that the chain database
+#     is still absent before the witness's refusal attempt.
 #
 # ════════════════════════════════════════════════════════════════════
 set -euo pipefail
@@ -176,12 +116,15 @@ stagef_sentinel SETUP_OK   # W4-H: the runner turns PASS-without-ASSERT_RUN into
 nd=$(stagef_node_dir "$VICTIM")
 data="$nd/data"
 
-# The marker is the precondition for everything below. On a V2 chain its
-# presence IS the v0.19.37 server-side write — nothing else could have
-# put it there.
+# The marker is the precondition for everything below. Core or the witness
+# wrote it when the chain was open; nothing else could have put it there.
 [ -f "$data/.witness_db_seen" ] || die \
-  "node$VICTIM has no .witness_db_seen, so the H-10 gate is DISARMED on it — this is the pre-v0.19.37 state and every refusal below would be untestable"
-echo "[ok] the partial-wipe marker is present (the gate is armed)"
+  "node$VICTIM has a chain and no .witness_db_seen, so the check is DISARMED on it"
+if [ -e "$data/nodus.db" ] || [ -e "$data/channels.db" ]; then
+    echo "[ok] the marker is present (the check is armed); files of the old DHT are there too"
+else
+    echo "[ok] the marker is present (the check is armed) on a node without nodus.db and channels.db"
+fi
 
 vlog=$(stagef_node_log "$VICTIM")   # the WITNESS lines: witness.log when split
 
@@ -212,7 +155,7 @@ stop_victim() {
 # own failure. Under `set -e` a `die` (or any failing command) leaves the
 # victim exactly like that. This trap runs on a NON-ZERO exit only: it
 # puts back whatever this scenario moved out of the victim's data
-# directory (the per-target backups and the two marker-probe files) and
+# directory (the backups and the marker) and
 # restarts the victim from its now-intact directory — the ordinary
 # restart `test_v2_restart_convergence.sh` performs, not the pin
 # rejoin (nothing was wiped). It does NOT wait for the victim to catch
@@ -221,19 +164,38 @@ stop_victim() {
 # does nothing. `PW_DOWN` is raised at the first stop and cleared once
 # the pin rejoin has been asserted.
 PW_DOWN=0
+
+# Remove what a node that started without a chain database and without the
+# marker may have made: the beginning of a download and a new marker. Called
+# only while the node's own chain database is in pw_backup_chain.
+fresh_joiner_files() {
+    rm -f "${data:?}"/witness_*.db "${data:?}"/witness_*.db-wal "${data:?}"/witness_*.db-shm \
+          "${data:?}/.witness_db_seen" "${data:?}/.bootstrap_in_progress"
+}
+
 pw_cleanup() {
     local rc=$?
     [ "$rc" -ne 0 ] || return 0
     [ "$PW_DOWN" -eq 1 ] || return 0
     echo "[cleanup] rc=$rc with node$VICTIM down — restoring its files and restarting it" >&2
-    stop_victim || echo "[cleanup] stopping node$VICTIM failed (the [FAIL] line above) — restoring anyway" >&2
+    # Never move database files under a process that is still alive: rc 2 is
+    # "survived SIGKILL". (rc 1 nothing ran, rc 3 fewer ran than the mode has:
+    # everything is stopped.)
+    local down=0
+    stagef_stop_node "$VICTIM" KILL || down=$?
+    if [ "$down" = 2 ]; then
+        echo "[cleanup] a process of node$VICTIM is still alive — its files are NOT restored; they are in $BASE_DIR/pw_backup_*" >&2
+        return 0
+    fi
+    if compgen -G "$BASE_DIR/pw_backup_chain/witness_*.db" >/dev/null; then
+        fresh_joiner_files      # what a control attempt may have begun
+    fi
     for b in "$BASE_DIR"/pw_backup_*; do
         [ -d "$b" ] || continue
         mv "$b"/* "$data"/ 2>/dev/null || true
         rmdir "$b" 2>/dev/null || true
     done
-    [ -f "$BASE_DIR/pw_probe_nodus.db" ] && mv "$BASE_DIR/pw_probe_nodus.db" "$data/nodus.db"
-    [ -f "$BASE_DIR/pw_probe_marker" ]   && mv "$BASE_DIR/pw_probe_marker" "$data/.witness_db_seen"
+    [ -f "$BASE_DIR/pw_probe_marker" ] && mv "$BASE_DIR/pw_probe_marker" "$data/.witness_db_seen"
     # The pin is passed on EVERY restart here: with a chain database
     # present it is inert (nodus_witness_v2_join_arm returns before
     # arming when `w->db` is open), and if the failure happened AFTER the
@@ -351,85 +313,91 @@ try_boot_witness() {
     return 0
 }
 
-# The removed file is still absent — a witness attempt after a core attempt
-# is on the half-wiped directory only if the core created nothing.
-target_absent() {
-    if [ "$1" = "witness" ]; then
-        ! compgen -G "$data/witness_*.db" >/dev/null
-    else
-        [ ! -e "$data/$1" ]
-    fi
+chain_db_absent() { ! compgen -G "$data/witness_*.db" >/dev/null; }
+
+# The refusal says what is missing, that the node will not start and both ways
+# out, in one line. $1: the log, $2: where this attempt's bytes begin (1-based).
+refusal_line_complete() {
+    local line
+    line=$(tail -c +"$2" "$1" | grep 'PARTIAL WIPE DETECTED' || true)
+    [ "$(printf '%s\n' "$line" | wc -l)" = 1 ] || return 1
+    case "$line" in
+        *"chain database"*"will not start"*"restore the chain database from a backup"*".witness_db_seen"*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 if stagef_node_is_split "$VICTIM"; then
-    echo "[info] $(stagef_mode): node$VICTIM's witness is split — the gate is also asserted on its nodus-witness started alone"
+    echo "[info] $(stagef_mode): node$VICTIM's witness is split — the check is also asserted on its nodus-witness started alone"
 else
-    echo "[info] $(stagef_mode): node$VICTIM has no nodus-witness — no nodus-witness attempt; the witness gate is NOT covered by this run"
+    echo "[info] $(stagef_mode): node$VICTIM has no nodus-witness — no nodus-witness attempt; the witness's own check is NOT covered by this run"
 fi
 
 stagef_cmt_diff_at_floor "pre-v2-partial-wipe" || exit 2
 PW_DOWN=1   # from here on, an abnormal exit must put node$VICTIM back
 stop_victim || die "stopping node$VICTIM failed (a process survived SIGKILL, or the node was not whole — the [FAIL] line above)"
 
-# ── Each of the three, one at a time ────────────────────────────────
-# Found by different code: nodus.db and channels.db by name, the witness
-# database by a directory scan for witness_*.db. Removing only one would
-# leave two thirds of the gate unmeasured.
-for target in nodus.db channels.db witness; do
-    bak="$BASE_DIR/pw_backup_$target"
-    rm -rf "$bak"; mkdir -p "$bak"
-    if [ "$target" = "witness" ]; then
-        mv "$data"/witness_*.db* "$bak"/ 2>/dev/null || die "no witness DB to move"
-    else
-        mv "$data/$target" "$bak"/ || die "no $target to move"
-        mv "$data/$target"-wal "$bak"/ 2>/dev/null || true
-        mv "$data/$target"-shm "$bak"/ 2>/dev/null || true
+# ── Files whose loss is no reason to refuse ─────────────────────────
+bak="$BASE_DIR/pw_backup_dht"
+rm -rf "${bak:?}"; mkdir -p "$bak"
+moved=""
+for f in dht.db nodus.db channels.db; do
+    if [ -e "$data/$f" ]; then
+        mv "$data/$f"* "$bak"/ || die "moving $f failed"
+        moved="$moved $f"
     fi
-
-    r=$(try_boot)
-    [ "$r" = "refused" ] || die \
-      "with $target missing the node reported '$r', not a refusal — the H-10 gate did not fire and a half-wiped node would have booted"
-    echo "[ok] $target missing -> REFUSING START"
-
-    if stagef_node_is_split "$VICTIM"; then
-        target_absent "$target" || die \
-          "$target reappeared after the core's refused boot — the directory is no longer half-wiped, so a witness attempt now would prove nothing"
-        r=$(try_boot_witness)
-        [ "$r" = "refused" ] || die \
-          "with $target missing node$VICTIM's nodus-witness (started alone) reported '$r', not a refusal — the witness runs no partial-wipe gate and would open the surviving chain database"
-        echo "[ok] $target missing -> nodus-witness REFUSING START"
-    fi
-
-    mv "$bak"/* "$data"/ 2>/dev/null || true
-    rmdir "$bak" 2>/dev/null || true
 done
+[ -e "$bak/dht.db" ] || die "node$VICTIM has no dht.db: its DHT never opened its store"
+r=$(try_boot)
+[ "$r" = "booted" ] || die \
+  "with the marker and the chain database present and$moved missing the node reported '$r' instead of booting"
+echo "[ok]$moved missing -> boots: only the chain database is asked for"
+rm -f "${data:?}"/dht.db "${data:?}"/dht.db-wal "${data:?}"/dht.db-shm
+mv "$bak"/* "$data"/ || die "putting$moved back failed"
+rmdir "$bak"
+
+# ── The chain database ──────────────────────────────────────────────
+bak="$BASE_DIR/pw_backup_chain"
+rm -rf "${bak:?}"; mkdir -p "$bak"
+mv "$data"/witness_*.db* "$bak"/ || die "no chain database to move"
+r=$(try_boot)
+[ "$r" = "refused" ] || die \
+  "with the chain database missing the node reported '$r', not a refusal — a node that lost its chain would have started as a new joiner"
+refusal_line_complete "$nd/boot.log" 1 || die \
+  "the refusal is not the one line that names the chain database, says that the node will not start and gives both ways out"
+echo "[ok] chain database missing -> the core will not start"
+
+if stagef_node_is_split "$VICTIM"; then
+    chain_db_absent || die \
+      "a chain database appeared after the core's refused boot — a witness attempt now would prove nothing"
+    wfrom=$(( $(stat -c %s "$(stagef_node_witness_log "$VICTIM")" 2>/dev/null || echo 0) + 1 ))
+    r=$(try_boot_witness)
+    [ "$r" = "refused" ] || die \
+      "with the chain database missing node$VICTIM's nodus-witness (started alone) reported '$r', not a refusal"
+    refusal_line_complete "$(stagef_node_witness_log "$VICTIM")" "$wfrom" || die \
+      "the witness's refusal is not the one complete line"
+    echo "[ok] chain database missing -> nodus-witness will not start"
+fi
 
 # ── The other half: without the marker the SAME state must boot ─────
-# This is what proves the three refusals came from an ARMED gate and not
-# from the missing file on its own.
-mv "$data/nodus.db" "$BASE_DIR/pw_probe_nodus.db"
+# This is what proves the refusals came from the ARMED check and not from the
+# missing file on its own. It is also the second way out the line names.
 mv "$data/.witness_db_seen" "$BASE_DIR/pw_probe_marker"
-# The witness's control FIRST (header): a booting core may recreate
-# nodus.db and arm the marker, after which this is no longer the
-# half-wiped, unarmed directory.
 if stagef_node_is_split "$VICTIM"; then
     r=$(try_boot_witness)
     [ "$r" = "booted" ] || die \
-      "node$VICTIM's nodus-witness did not demonstrably BOOT with no marker (result: '$r') — either it refused (its gate fires for some other reason and the witness refusals above prove nothing about it) or it printed no running line within the bound"
-    [ ! -e "$data/nodus.db" ] && [ ! -e "$data/.witness_db_seen" ] || die \
-      "nodus.db or the marker exists after the witness's control boot — the witness created one, so the core's control below would not run on the half-wiped, unarmed directory"
-    echo "[ok] same half-wiped directory with NO marker -> nodus-witness boots ($r): its refusals above were the ARMED gate"
+      "node$VICTIM's nodus-witness did not demonstrably BOOT with no marker (result: '$r')"
+    echo "[ok] the same directory with NO marker -> nodus-witness boots: its refusal above was the ARMED check"
+    fresh_joiner_files
 fi
 r=$(try_boot)
-mv "$BASE_DIR/pw_probe_nodus.db" "$data/nodus.db"
-mv "$BASE_DIR/pw_probe_marker" "$data/.witness_db_seen"
-# DELTA 1 (finding 5) — requires the POSITIVE outcome "booted", not
-# merely "not refused". A "timeout" or "died-other" result is NEITHER a
-# refusal NOR proof the same directory boots — `!= "refused"` let either
-# one through as if it were.
 [ "$r" = "booted" ] || die \
-  "the node did not demonstrably BOOT with no marker (result: '$r') — either it refused (the gate is firing for some other reason and the three results above prove nothing about it) or it neither refused nor came up listening within the bound"
-echo "[ok] same half-wiped directory with NO marker -> boots ($r): the refusals above were the ARMED gate"
+  "the node did not demonstrably BOOT with no marker (result: '$r') — either it refused (then the refusals above prove nothing about the marker) or it neither refused nor came up listening within the bound"
+echo "[ok] the same directory with NO marker -> boots: the refusal above was the ARMED check"
+fresh_joiner_files
+mv "$bak"/* "$data"/ || die "putting the chain database back failed"
+rmdir "$bak"
+mv "$BASE_DIR/pw_probe_marker" "$data/.witness_db_seen"
 
 # ── Restore, the V2 way ─────────────────────────────────────────────
 # Not by re-bootstrapping from peers — that is the legacy path and does
@@ -488,6 +456,6 @@ stagef_cmt_diff_at_floor "post-v2-partial-wipe" || exit 2
 
 stagef_sentinel PASS
 echo ""
-echo "[PASS] the H-10 boot gate is ARMED on a Ledger V2 node and refused all"
-echo "       three single-file wipes; with the marker removed the same directory"
-echo "       booted, which is what makes those three refusals mean something."
+echo "[PASS] a node that lost its chain database will not start and says why; the"
+echo "       loss of dht.db stops nothing; with the marker removed the same"
+echo "       directory booted, which is what makes the refusal mean something."

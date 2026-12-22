@@ -26,7 +26,6 @@
 #include "nodus/nodus_types.h"
 #include "crypto/nodus_identity.h"
 #include "consensus/nodus_cluster.h"
-#include "core/nodus_routing.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -111,6 +110,40 @@ static int fixture_server(nodus_server_t *srv, const nodus_server_config_t *cfg)
     be.chain_open = fixture_chain;
     return nodus_server_init_ex(srv, cfg, &be);
 }
+/* Presence syncs to the contacts of the DHT's routing table. How two DHTs find
+ * each other is test_inter_layout's subject; here each server's table is given:
+ * the other server, by the id the chain fixture has. Asked and answered on that
+ * server's own thread. */
+static int fixture_routing(const nodus_server_t *me, uint16_t port,
+                           nodus_dht_peer_addr_t *out, int max) {
+    int n = 0;
+    pthread_mutex_lock(&fixture_lock);
+    if (fixture_count == 2 && max > 0) {
+        bool first = nodus_key_cmp(&fixture_peers[0], &me->identity.node_id) == 0;
+        memset(out, 0, sizeof(*out));
+        out->node_id = fixture_peers[first ? 1 : 0];
+        snprintf(out->ip, sizeof(out->ip), "127.0.0.1");
+        out->tcp_port = port;
+        n = 1;
+    }
+    pthread_mutex_unlock(&fixture_lock);
+    return n;
+}
+static int routing_of_a(nodus_dht_backend_t *b, nodus_dht_peer_addr_t *out, int max) {
+    (void)b; return fixture_routing(&srv_a, 17002, out, max);
+}
+static int routing_of_b(nodus_dht_backend_t *b, nodus_dht_peer_addr_t *out, int max) {
+    (void)b; return fixture_routing(&srv_b, 16002, out, max);
+}
+static void give_routing(nodus_server_t *srv, nodus_dht_backend_ops_t *ops,
+                         int (*routing)(nodus_dht_backend_t *,
+                                        nodus_dht_peer_addr_t *, int)) {
+    *ops = *srv->dht->ops;
+    ops->routing_snapshot = routing;
+    srv->dht->ops = ops;
+}
+static nodus_dht_backend_ops_t ops_a, ops_b;
+
 /* srv_*_done: that server's nodus_server_init has RETURNED, success or
  * failure; srv_*_ready: it succeeded. main waits for both outcomes, not for
  * a time budget: init runs the witness start checks (the EVM precompile
@@ -143,6 +176,7 @@ static void *srv_a_thread(void *arg) {
         srv_init_outcome(&srv_a_done, &srv_a_ready, false);
         return NULL;
     }
+    give_routing(&srv_a, &ops_a, routing_of_a);
     srv_init_outcome(&srv_a_done, &srv_a_ready, true);
     nodus_server_run(&srv_a);
     nodus_server_close(&srv_a);
@@ -162,6 +196,7 @@ static void *srv_b_thread(void *arg) {
         srv_init_outcome(&srv_b_done, &srv_b_ready, false);
         return NULL;
     }
+    give_routing(&srv_b, &ops_b, routing_of_b);
     srv_init_outcome(&srv_b_done, &srv_b_ready, true);
     nodus_server_run(&srv_b);
     nodus_server_close(&srv_b);
@@ -260,19 +295,11 @@ int main(void) {
     if (!srv_ok) { fprintf(stderr, "servers not ready\n"); return 2; }
     struct timespec settle = {0, 200*1000*1000}; nanosleep(&settle, NULL);
 
-    /* Cluster-peer + routing (same as cross-live harness) */
+    /* Cluster-peer (same as cross-live harness) */
     nodus_cluster_add_peer(&srv_a.cluster, &srv_b.identity.node_id, "127.0.0.1", 17000, 17002);
     srv_a.cluster.peers[0].state = NODUS_NODE_ALIVE; srv_a.cluster.peers[0].last_seen = (uint64_t)time(NULL);
     nodus_cluster_add_peer(&srv_b.cluster, &srv_a.identity.node_id, "127.0.0.1", 16000, 16002);
     srv_b.cluster.peers[0].state = NODUS_NODE_ALIVE; srv_b.cluster.peers[0].last_seen = (uint64_t)time(NULL);
-    nodus_peer_t rp_b = {0}; rp_b.node_id = srv_b.identity.node_id;
-    snprintf(rp_b.ip, sizeof(rp_b.ip), "127.0.0.1"); rp_b.udp_port = 17000; rp_b.tcp_port = 17002;
-    rp_b.last_seen = (uint64_t)time(NULL);
-    nodus_routing_insert(&nodus_dht_backend_inproc_state(srv_a.dht)->routing, &rp_b);
-    nodus_peer_t rp_a = {0}; rp_a.node_id = srv_a.identity.node_id;
-    snprintf(rp_a.ip, sizeof(rp_a.ip), "127.0.0.1"); rp_a.udp_port = 16000; rp_a.tcp_port = 16002;
-    rp_a.last_seen = (uint64_t)time(NULL);
-    nodus_routing_insert(&nodus_dht_backend_inproc_state(srv_b.dht)->routing, &rp_a);
 
     nodus_identity_t id_u1, id_u2;
     uint8_t s1[32], s2[32]; memset(s1, 0x33, 32); memset(s2, 0x44, 32);

@@ -75,6 +75,17 @@ typedef struct {
     uint8_t           token[NODUS_SESSION_TOKEN_LEN];
 } ipc_session_t;
 
+/* Open chain-name questions at one time: what the DHT lets wait
+ * (KAD_NAME_WAITS). */
+#define IPC_NAMES_MAX   256
+
+typedef struct {
+    uint64_t            number;    /* "t" of the question */
+    uint64_t            ask;       /* the asker's own     */
+    nodus_chain_name_fn cb;
+    void               *ctx;
+} ipc_name_t;
+
 typedef struct {
     nodus_chain_backend_t       base;          /* first member: ops */
     nodus_tcp_t                 tcp;
@@ -97,6 +108,11 @@ typedef struct {
     nodus_witness_ipc_status_t  snap;
     bool                        roles_have;
     nodus_inter_role_list_t      roles;
+
+    /* Chain-name questions sent on `ctl` and not answered yet. */
+    ipc_name_t                  names[IPC_NAMES_MAX];
+    int                         n_names;
+    uint64_t                    last_name;
 } ipc_backend_t;
 
 static ipc_backend_t *ipc_be(nodus_chain_backend_t *b) {
@@ -229,6 +245,80 @@ static void ipc_ctl_tick(ipc_backend_t *ib) {
         ipc_ctl_send_q(ib, NODUS_WITNESS_IPC_Q_STATUS);
         ib->ctl_last_query_ms = now;
     }
+}
+
+/* ── Chain names (asked for the DHT) ─────────────────────────────── */
+
+/* Answer the open question at `i`; the order of the others stays. */
+static void ipc_name_settle(ipc_backend_t *ib, int i, kad_name_t name) {
+    ipc_name_t q = ib->names[i];
+    ib->n_names--;
+    memmove(&ib->names[i], &ib->names[i + 1],
+            (size_t)(ib->n_names - i) * sizeof(ib->names[0]));
+    q.cb(q.ctx, q.ask, name);
+}
+
+/* {"q":"ipc_name","t":uint,"n":1..3}: true, whether or not it answers an open
+ * question. */
+static bool ipc_on_name(ipc_backend_t *ib, const uint8_t *p, size_t len) {
+    enum { K_Q = 1, K_T = 2, K_N = 4 };
+    unsigned seen = 0;
+    uint64_t number = 0, name = 0;
+    cbor_decoder_t dec;
+    cbor_decoder_init(&dec, p, len);
+    cbor_item_t m = cbor_decode_next(&dec);
+    if (m.type != CBOR_ITEM_MAP || m.count != 3) return false;
+    for (size_t i = 0; i < 3; i++) {
+        cbor_item_t k = cbor_decode_next(&dec);
+        if (k.type != CBOR_ITEM_TSTR || k.tstr.len != 1) return false;
+        cbor_item_t v = cbor_decode_next(&dec);
+        if (k.tstr.ptr[0] == 'q') {
+            if (v.type != CBOR_ITEM_TSTR ||
+                v.tstr.len != strlen(NODUS_WITNESS_IPC_Q_NAME) ||
+                memcmp(v.tstr.ptr, NODUS_WITNESS_IPC_Q_NAME, v.tstr.len) != 0)
+                return false;
+            seen |= K_Q;
+        } else if (v.type != CBOR_ITEM_UINT) {
+            return false;
+        } else if (k.tstr.ptr[0] == 't') {
+            number = v.uint_val;
+            seen |= K_T;
+        } else if (k.tstr.ptr[0] == 'n') {
+            name = v.uint_val;
+            seen |= K_N;
+        }
+    }
+    if (dec.error || dec.pos != len || seen != (K_Q | K_T | K_N) ||
+        (name != KAD_NAME_HAS && name != KAD_NAME_NONE &&
+         name != KAD_NAME_UNREADABLE))
+        return false;
+    for (int i = 0; i < ib->n_names; i++)
+        if (ib->names[i].number == number) {
+            ipc_name_settle(ib, i, (kad_name_t)name);
+            break;
+        }
+    return true;
+}
+
+static void ipcb_name(nodus_chain_backend_t *b, const nodus_key_t *fp,
+                      uint64_t ask, nodus_chain_name_fn cb, void *ctx) {
+    ipc_backend_t *ib = ipc_be(b);
+    uint8_t buf[NODUS_WITNESS_IPC_CTL_FRAME_MAX];
+    uint64_t number = ib->last_name + 1;
+    cbor_encoder_t enc;
+    cbor_encoder_init(&enc, buf, sizeof(buf));
+    cbor_encode_map(&enc, 3);
+    cbor_encode_cstr(&enc, "q"); cbor_encode_cstr(&enc, NODUS_WITNESS_IPC_Q_NAME);
+    cbor_encode_cstr(&enc, "t"); cbor_encode_uint(&enc, number);
+    cbor_encode_cstr(&enc, "fp");
+    cbor_encode_bstr(&enc, fp->bytes, NODUS_KEY_BYTES);
+    if (!ib->ctl || ib->n_names == IPC_NAMES_MAX ||
+        nodus_tcp_send(ib->ctl, buf, cbor_encoder_len(&enc)) != 0) {
+        cb(ctx, ask, KAD_NAME_UNREADABLE);
+        return;
+    }
+    ib->last_name = number;
+    ib->names[ib->n_names++] = (ipc_name_t){ number, ask, cb, ctx };
 }
 
 /* ── Session sockets ─────────────────────────────────────────────── */
@@ -371,6 +461,7 @@ static void ipc_on_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
 
     if (cs == IPC_SLOT_CTL && conn == ib->ctl) {
         nodus_witness_ipc_status_t st;
+        if (ipc_on_name(ib, payload, len)) return;
         if (ipc_status_decode(payload, len, &st) != 0) {
             nodus_inter_role_list_t list; bool ok;
             if (nodus_inter_roles_decode(NODUS_WITNESS_IPC_Q_ROLES,payload,len,&list,&ok)==0) {
@@ -412,6 +503,8 @@ static void ipc_on_disconnect(nodus_tcp_conn_t *conn, void *ctx) {
         ib->ctl_next_dial_ms = nodus_time_mono_ms() + ib->ctl_backoff_ms;
         QGP_LOG_WARN(LOG_TAG, "control connection to the witness lost (%s) "
                      "— chain status unavailable until it is back", ib->path);
+        while (ib->n_names > 0)
+            ipc_name_settle(ib, 0, KAD_NAME_UNREADABLE);
         return;
     }
     if (cs >= 0 && ib->sess[cs].ipc == conn) {
@@ -504,6 +597,7 @@ static const nodus_chain_backend_ops_t ipc_ops = {
     .status         = ipcb_status,
     .chain_open     = ipcb_chain_open,
     .roles          = ipcb_roles,
+    .name           = ipcb_name,
     .listen_port    = ipcb_listen_port,
     .dispatch_dnac  = ipcb_dispatch_dnac,
     .cc_collect     = ipcb_cc_collect,

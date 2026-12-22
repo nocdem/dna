@@ -292,6 +292,13 @@ void kad_node_get(kad_node_t *n, uint64_t conn, const nodus_key_t *identity,
 /** The connection is gone: its reads end, its stores go on, nobody is told. */
 void kad_node_client_gone(kad_node_t *n, uint64_t conn, const kad_now_t *now);
 
+/** Answers to reads that the owner still holds because their clients have not
+ *  taken them: `held` returns their bytes, and they count against KAD_READ_ROOM
+ *  as the reservations do (L25). It is called from inside the functions above and
+ *  must not call back. When they become fewer the owner calls kad_node_tick: a
+ *  read may be waiting for the room. Without this call nothing is counted. */
+void kad_node_count_held(kad_node_t *n, uint64_t (*held)(void *ctx), void *ctx);
+
 /* ── Reading ─────────────────────────────────────────────────────── */
 
 void                 kad_node_counters(const kad_node_t *n, kad_counters_t *out);

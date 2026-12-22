@@ -74,28 +74,12 @@ int nodus_value_sign_payload(const nodus_value_t *val,
     return 0;
 }
 
-/* ── Type / map-key validation ───────────────────────────────────── */
+/* ── Type validation ─────────────────────────────────────────────── */
 
 bool nodus_value_type_valid(uint64_t type) {
     return type == NODUS_VALUE_EPHEMERAL ||
            type == NODUS_VALUE_PERMANENT ||
            type == NODUS_VALUE_EXCLUSIVE;
-}
-
-int nodus_map_key_once(nodus_map_keys_t *ks, const char *key, size_t key_len) {
-    if (!ks || (!key && key_len > 0))
-        return -1;
-    for (size_t j = 0; j < ks->n; j++) {
-        if (ks->l[j] == key_len &&
-            (key_len == 0 || memcmp(ks->p[j], key, key_len) == 0))
-            return -1;                           /* duplicate key       */
-    }
-    if (ks->n >= NODUS_MAP_MAX_KEYS)
-        return -1;                               /* check must stay complete */
-    ks->p[ks->n] = key;
-    ks->l[ks->n] = key_len;
-    ks->n++;
-    return 0;
 }
 
 /* ── Create ──────────────────────────────────────────────────────── */

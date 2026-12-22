@@ -299,9 +299,8 @@ void nodus_presence_tick(struct nodus_server *srv) {
         return;
 
     /* HIGH-4: Heap-allocate peer array to avoid a large stack allocation.
-     * The routing table is the DHT's (split S4): its peer addresses — the
-     * active entries in bucket order, as read here before the seam — come
-     * through the DHT backend, read at this very moment (in-process). */
+     * The routing table is the DHT's: its contacts come through the DHT
+     * backend. */
     nodus_dht_peer_addr_t *peers = malloc(sizeof(nodus_dht_peer_addr_t) *
                                           PRESENCE_MAX_PEERS);
     if (!peers) return;
@@ -366,16 +365,20 @@ void nodus_presence_tick(struct nodus_server *srv) {
                      "%d over the per-tick cap of %d (next tick)",
                      dials, backed_off, capped, NODUS_PRESENCE_DIAL_CAP);
 
-    /* Clean up stale outgoing p_sync connections: disconnect any is_nodus
-     * connection whose IP is no longer in the routing table.
-     * Match by IP only — inbound connections use ephemeral ports that
-     * won't match the routing table's port 4002, so port comparison
-     * would incorrectly close all inbound inter-node connections. */
+    /* Clean up stale outgoing p_sync connections: disconnect a connection
+     * this node dialled whose IP is no longer in the routing table.
+     * A connection a peer opened is not this node's to clean up: every role
+     * holder may ask this node over it, whether or not this node has it in its
+     * own table, and closing it would cut a DHT request off. The idle sweep
+     * ends it when nothing is said on it. Nor is one to a cluster member:
+     * circuits go over those (nodus_server.c handle_t2_circ_open). */
     for (int i = 0; i < NODUS_TCP_MAX_CONNS; i++) {
         nodus_tcp_conn_t *c = srv->inter_tcp.pool[i];
-        if (!c || !c->is_nodus) continue;
+        if (!c || !c->is_nodus || !c->auth_initiated_by_us) continue;
 
         bool found = false;
+        for (int p = 0; p < srv->cluster.peer_count && !found; p++)
+            found = strcmp(srv->cluster.peers[p].ip, c->ip) == 0;
         for (int p = 0; p < peer_count; p++) {
             if (strcmp(peers[p].ip, c->ip) == 0) {
                 found = true;

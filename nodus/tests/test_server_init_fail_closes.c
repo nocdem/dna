@@ -63,6 +63,10 @@ static void build_config(nodus_server_config_t *config) {
     config->require_peer_auth = true;
     snprintf(config->data_path, sizeof(config->data_path),
              "/tmp/nodus_initfail_test_%d", (int)getpid());
+    /* One identity for both inits, as a node has: the store of the DHT belongs
+     * to it. */
+    snprintf(config->identity_path, sizeof(config->identity_path), "%s",
+             config->data_path);
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "mkdir -p %s", config->data_path);
     if (system(cmd) != 0) { /* best-effort; storage open reports failure */ }

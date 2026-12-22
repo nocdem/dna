@@ -1,17 +1,27 @@
 /* Suite selection flag: -DNODUS_TEST_INTER_LAYOUT=1; ordinary target uses
  * the other branch. This only selects test fixtures, not protocol constants. */
 #if defined(NODUS_TEST_INTER_LAYOUT)
-/* Build plan 4.3: real core 4002, storage pool and batch forward in both
- * layouts. Fixed ports 24400..24402 and 24410..24412: run serially.
+/* Two DHT nodes over real 4002 sessions, one of them in both split layouts:
+ * the receiver is a combined server, the other node is core with the storage
+ * program's runtime, its chain in core or behind the witness's socket.
+ * Proves: no dial before the chain is known; a first contact in the form of
+ * persistent_peers is found, dialled with its id pinned and enters both routing
+ * tables and core's snapshot; core's own 4002 pool works beside the storage
+ * program's (two admitted sessions, p_sync delivered); a store of core's client
+ * is taken by both nodes after each asked its chain for the writer's name, and
+ * is read from both.
+ * Fixed ports 24400..24402 and 24410..24412: run serially.
  * Flags: NODUS_TEST_INTER_LAYOUT=1; also ASan/UBSan. Environment: none. Temporary directories,
- * sockets, workers and identities are removed. Positive controls require
- * two independently admitted connections at the receiver and a completed
- * batch; merely starting a dial cannot pass. The witness below is a local
- * control-plane fixture, with real session crypto on the network path. */
+ * sockets, workers and identities are removed. How it could pass falsely: it
+ * asks for the counts 2 of 2, which one node alone cannot give; merely starting
+ * a dial cannot pass. The witness below is a local control-plane fixture, with
+ * real session crypto on the network path. */
 #include "server/nodus_server.h"
 #include "server/nodus_dht_backend.h"
 #include "dht/nodus_dht_ipc.h"
+#include "kad/kad_client_wire.h"
 #include "witness/nodus_witness_ipc.h"
+#include "protocol/nodus_tier2.h"
 #include "protocol/nodus_wire.h"
 #include "crypto/nodus_identity.h"
 #include "server/nodus_presence.h"
@@ -32,8 +42,7 @@ typedef struct {
     uint64_t height;
 } chain_t;
 static nodus_server_t *receiver,*core;
-static uint64_t storage_now;
-static uint64_t storage_clock(void *ctx) { (void)ctx; return storage_now; }
+static unsigned names; /* questions for a chain name, all nodes */
 static void tick(nodus_chain_backend_t *b) { (void)b; }
 static bool pending(nodus_chain_backend_t *b) { (void)b; return false; }
 static bool chain_open(nodus_chain_backend_t *b) { return ((chain_t *)b)->known; }
@@ -58,12 +67,18 @@ static int roles(nodus_chain_backend_t *b,nodus_inter_role_list_t *out) {
     c->roles++;
     peers(out,c->validator,c->storage,c->height); return c->answer;
 }
+static void name(nodus_chain_backend_t *b,const nodus_key_t *fp,uint64_t ask,
+                 nodus_chain_name_fn cb,void *ctx) {
+    (void)b; names++;
+    CHECK(nodus_key_cmp(fp,&core->identity.node_id)==0);
+    cb(ctx,ask,KAD_NAME_HAS);
+}
 static int port(nodus_chain_backend_t *b,bool *opened) { (void)b; *opened=false; return 0; }
 static void session_closed(nodus_chain_backend_t *b,nodus_tcp_conn_t *c) { (void)b; (void)c; }
 static void close_chain(nodus_chain_backend_t *b) { free(b); }
 static const nodus_chain_backend_ops_t ops={
     .tick=tick,.read_pending=pending,.status=status,.chain_open=chain_open,
-    .roles=roles,.listen_port=port,.session_closed=session_closed,.close=close_chain
+    .roles=roles,.name=name,.listen_port=port,.session_closed=session_closed,.close=close_chain
 };
 static int new_chain(const nodus_witness_host_t *h,const nodus_witness_config_t *cfg,
                        nodus_chain_backend_t **out) {
@@ -71,7 +86,7 @@ static int new_chain(const nodus_witness_host_t *h,const nodus_witness_config_t 
     c->known=true; c->validator=true; c->answer=1; c->height=1;
     c->base.ops=&ops; *out=&c->base; return 0;
 }
-typedef struct { unsigned statuses,roles; } witness_t;
+typedef struct { unsigned statuses,roles,names; } witness_t;
 static void wstatus(void *ctx,nodus_witness_ipc_status_t *st) {
     witness_t *w=ctx; w->statuses++; memset(st,0,sizeof(*st));
     st->chain_open=true; st->height=1; memcpy(st->chain_id,ci,32);
@@ -79,6 +94,11 @@ static void wstatus(void *ctx,nodus_witness_ipc_status_t *st) {
 }
 static int wroles(void *ctx,nodus_inter_role_list_t *out) {
     ((witness_t *)ctx)->roles++; peers(out,true,false,1); return 1;
+}
+static kad_name_t wname(void *ctx,const nodus_key_t *fp) {
+    ((witness_t *)ctx)->names++; names++;
+    CHECK(nodus_key_cmp(fp,&core->identity.node_id)==0);
+    return KAD_NAME_HAS;
 }
 static void wdispatch(void *ctx,nodus_tcp_conn_t *c,const uint8_t *p,size_t n,
                        const char *method,uint32_t txn) {
@@ -90,9 +110,14 @@ static void wcollect(void *ctx,nodus_tcp_conn_t *c,const uint8_t pk[NODUS_PK_BYT
     (void)pk; (void)token; wdispatch(ctx,c,p,n,"",txn);
 }
 static nodus_dht_ipc_t *storage;
-static nodus_dht_t *dht;
 static nodus_witness_ipc_t *witness;
-static int max_open;
+static int open_now(void) {
+    int open=0;
+    for(int i=0;i<NODUS_TCP_MAX_CONNS;++i)
+        if(nodus_inter_session_is_open(receiver->inter_tcp.pool[i])) open++;
+    return open;
+}
+/* One pass of the three programs and of the receiver; it waits at most 1 ms. */
 static void pump(void) {
     core->chain->ops->tick(core->chain);
     nodus_server_inter_chain_refresh(core);
@@ -100,13 +125,12 @@ static void pump(void) {
     core->dht->ops->tick(core->dht);
     nodus_dht_ipc_poll(storage,1); nodus_dht_ipc_tick(storage);
     nodus_witness_ipc_poll(witness,0);
+    nodus_tcp_poll(&core->inter_tcp,0);
     nodus_tcp_poll(&receiver->inter_tcp,0);
-    int open=0;
-    for(int i=0;i<NODUS_TCP_MAX_CONNS;++i)
-        if(nodus_inter_session_is_open(receiver->inter_tcp.pool[i])) open++;
-    if(open>max_open) max_open=open;
-    nodus_dht_tick(dht);
+    receiver->dht->ops->tick(receiver->dht);
 }
+#define PUMPS 20000u
+#define UNTIL(x) do { unsigned left_=PUMPS; while(!(x) && left_--) pump(); CHECK(x); } while(0)
 static nodus_server_t *new_server(const char *dir,int base,bool split,bool external) {
     nodus_server_config_t cfg={0};
     snprintf(cfg.bind_ip,sizeof(cfg.bind_ip),"127.0.0.1");
@@ -131,142 +155,136 @@ static void old_hello(void) {
     CHECK(got==0 || (got<0 && errno==ECONNRESET));
     CHECK(receiver->inter_tcp.count==0); close(fd);
 }
-static void origin_queries(nodus_dht_host_t *host, const char *sock) {
-    /* Storage -> core: a control query on an existing origin closes it. */
-    for(unsigned which=0;which<2;++which) {
-        nodus_dht_origin_t o={NODUS_DHT_ORIGIN_CLIENT,12,which+1};
-        core->dht->ops->session_opened(core->dht,o);
-        uint8_t p[512],token[NODUS_SESSION_TOKEN_LEN]={0}; size_t n=0;
-        nodus_key_t key={{0x66}};
-        CHECK(nodus_t2_listen(20+which,token,&key,p,sizeof(p),&n)==0);
-        nodus_tier2_msg_t m={0}; CHECK(nodus_t2_decode(p,n,&m)==0);
-        core->dht->ops->client_frame(core->dht,12,&core->identity.node_id,
-                                      &core->identity.pk,p,n,&m);
-        nodus_t2_msg_free(&m);
-        for(unsigned i=0;i<1000 && !dht->sessions[12].open;++i) pump();
-        CHECK(dht->sessions[12].open);
-        n=which ? nodus_dht_ipc_encode_status(NULL,p,sizeof(p)) :
-                  nodus_dht_ipc_encode_roles(NULL,true,p,sizeof(p));
-        CHECK(n && host->send_to_origin(host->ctx,o,p,n)==0);
-        for(unsigned i=0;i<1000 && dht->sessions[12].open;++i) pump();
-        CHECK(!dht->sessions[12].open);
-    }
-    /* Core -> storage: the same queries are refused on origin carriers.
-     * This raw control replaces the fixture core at the end of the case. */
-    nodus_tcp_t raw; CHECK(nodus_tcp_init(&raw,-1)==0);
-    nodus_tcp_conn_t *ctl=nodus_tcp_unix_connect(&raw,sock,NODUS_TCP_UNIX_UID_SELF); CHECK(ctl);
-    uint8_t boot[8]; memset(boot,0x88,sizeof(boot));
-    uint8_t buf[NODUS_PK_BYTES+512];
-    size_t n=nodus_dht_ipc_encode_ctl(boot,buf,sizeof(buf));
-    CHECK(n && nodus_tcp_send(ctl,buf,n)==0);
-    for(unsigned i=0;i<20;++i) {
-        nodus_tcp_poll(&raw,0); nodus_dht_ipc_poll(storage,1); nodus_dht_ipc_tick(storage);
-    }
-    for(unsigned which=0;which<2;++which) {
-        nodus_tcp_conn_t *c=nodus_tcp_unix_connect(&raw,sock,NODUS_TCP_UNIX_UID_SELF); CHECK(c);
-        int slot=c->slot;
-        nodus_dht_ipc_preface_t pf={0};
-        pf.origin=(nodus_dht_origin_t){NODUS_DHT_ORIGIN_CLIENT,40+(int)which,1};
-        memcpy(pf.boot,boot,8); pf.fp=core->identity.node_id; pf.pk=core->identity.pk;
-        n=nodus_dht_ipc_encode_origin(&pf,buf,sizeof(buf));
-        CHECK(n && nodus_tcp_send(c,buf,n)==0);
-        n=which ? nodus_dht_ipc_encode_status(NULL,buf,sizeof(buf)) :
-                  nodus_dht_ipc_encode_roles(NULL,true,buf,sizeof(buf));
-        CHECK(n && nodus_tcp_send(c,buf,n)==0);
-        for(unsigned i=0;i<1000 && raw.pool[slot];++i) {
-            nodus_tcp_poll(&raw,0); nodus_dht_ipc_poll(storage,1); nodus_dht_ipc_tick(storage);
+/* A client of the core: a session whose connection is one end of a socket pair,
+ * so what core writes to it is read here as the client would. */
+static int client_fd=-1;
+static nodus_tcp_conn_t *client_conn;
+static nodus_dht_origin_t client_origin={NODUS_DHT_ORIGIN_CLIENT,12,77};
+static void client_open(void) {
+    int sv[2]; CHECK(socketpair(AF_UNIX,SOCK_STREAM,0,sv)==0);
+    client_fd=sv[1];
+    client_conn=calloc(1,sizeof(*client_conn)); CHECK(client_conn);
+    client_conn->fd=sv[0]; client_conn->slot=client_origin.slot;
+    client_conn->state=NODUS_CONN_CONNECTED;
+    core->sessions[client_origin.slot].conn=client_conn;
+    core->sessions[client_origin.slot].dht_gen=client_origin.gen;
+    core->dht->ops->session_opened(core->dht,client_origin);
+}
+static void client_close(void) {
+    core->dht->ops->session_closed(core->dht,client_origin);
+    memset(&core->sessions[client_origin.slot],0,sizeof(core->sessions[0]));
+    close(client_conn->fd); close(client_fd);
+    free(client_conn->wbuf); free(client_conn->rbuf); free(client_conn->pending_buf);
+    free(client_conn);
+}
+/* One request; its one answer, a frame's payload, in `out`. */
+static size_t client_ask(const uint8_t *p,size_t n,uint32_t txn,uint8_t *out,size_t cap) {
+    static uint8_t in[65536]; size_t have=0; nodus_frame_t fr={0};
+    nodus_key_t who={{0x33}};
+    core->dht->ops->client_frame(core->dht,client_origin.slot,&who,p,n,txn);
+    for(unsigned i=0;i<PUMPS;++i) {
+        pump();
+        ssize_t got=recv(client_fd,in+have,sizeof(in)-have,MSG_DONTWAIT);
+        if(got>0) have+=(size_t)got;
+        if(have && nodus_frame_decode(in,have,&fr)>0) {
+            CHECK(fr.payload_len<=cap); memcpy(out,fr.payload,fr.payload_len);
+            return fr.payload_len;
         }
-        CHECK(!raw.pool[slot]);
     }
-    nodus_tcp_close(&raw);
+    CHECK(!"the client got no answer"); return 0;
+}
+/* A store without an end from core's client: both nodes ask their chain for the
+ * writer's name, both take it; then it is read from both. */
+static void put_and_get(void) {
+    static const uint8_t body[]="two nodes";
+    static uint8_t p[16384],a[16384]; size_t n=0;
+    kad_record_t r={0}; kad_cw_put_ans_t put; kad_cw_get_t want={0};
+    static kad_cw_get_ans_t get;
+    r.kind=KAD_KIND_OWNED; r.label[0]=0x55; r.pk=core->identity.pk; r.seq=1;
+    r.body=body; r.body_len=sizeof(body);
+    CHECK(kad_record_sign(&r,&core->identity.sk)==0);
+    client_open();
+    CHECK(kad_cw_put_req_encode(7,NULL,&r,p,sizeof(p),&n)==0);
+    size_t an=client_ask(p,n,7,a,sizeof(a));
+    CHECK(kad_cw_put_ans_decode(a,an,&put)==KAD_OK && put.txn==7);
+    CHECK(put.code==KAD_PUT_STORED && put.ack==2 && put.asked==2);
+    want.kind=r.kind; want.key=r.key;
+    CHECK(kad_cw_get_req_encode(8,NULL,&want,1,p,sizeof(p),&n)==0);
+    an=client_ask(p,n,8,a,sizeof(a));
+    CHECK(kad_cw_get_ans_decode(a,an,&get)==KAD_OK && get.txn==8);
+    CHECK(get.code==KAD_GET_FOUND && get.ok==2 && get.asked==2 && get.rec_count==1);
+    client_close();
+}
+static bool knows(nodus_server_t *srv,const nodus_server_t *other) {
+    nodus_dht_peer_addr_t r[4];
+    if(srv->dht->ops->routing_snapshot(srv->dht,r,4)!=1) return false;
+    CHECK(nodus_key_cmp(&r[0].node_id,&other->identity.node_id)==0);
+    CHECK(!strcmp(r[0].ip,"127.0.0.1") && r[0].tcp_port==other->config.peer_port);
+    return true;
 }
 
 static void layout(bool external) {
     char remote_dir[]="/tmp/nodus_inter_remote_XXXXXX";
     char local_dir[]="/tmp/nodus_inter_local_XXXXXX";
     CHECK(mkdtemp(remote_dir) && mkdtemp(local_dir));
-    max_open=0; witness=NULL; receiver=core=NULL;
+    names=0; witness=NULL; receiver=core=NULL;
     receiver=new_server(remote_dir,24400,false,false);
     core=new_server(local_dir,24410,true,external);
     old_hello();
-    storage_now=100;
-    storage=nodus_dht_ipc_new_clock(&core->identity,true,storage_clock,NULL); CHECK(storage);
-    nodus_dht_host_t host; nodus_dht_ipc_host(storage,&host);
-    dht=calloc(1,sizeof(*dht)); CHECK(dht && nodus_dht_init(dht,&host)==0);
-    CHECK(nodus_dht_ipc_open_storage(dht,local_dir,"127.0.0.1",24412)==0);
-    nodus_dht_ipc_attach(storage,dht);
+    storage=nodus_dht_ipc_new(&core->identity); CHECK(storage);
+    /* The one first contact: the receiver, as persistent_peers names it — the
+     * first 32 bytes of its id and its CHAIN port, 4004 beside 4002. */
+    char first[1][CMT_P2P_NETADDR_STR_MAX];
+    snprintf(first[0],sizeof(first[0]),"%.64s@127.0.0.1:%d",
+             receiver->identity.fingerprint,receiver->config.peer_port+2);
+    nodus_dht_open_t open_with={.data_path=local_dir,.peer_port=24412,
+                                .first=(const char (*)[CMT_P2P_NETADDR_STR_MAX])first,
+                                .first_count=1};
+    /* Core's chain is a stand-in that is open, so core has written the genesis
+     * marker; a node with an open chain also has its database file, and the
+     * storage program's start-up check looks for it. */
+    char db[200]; snprintf(db,sizeof(db),"%s/witness_00000000000000000000000000000000.db",local_dir);
+    FILE *f=fopen(db,"w"); CHECK(f && fclose(f)==0);
+    CHECK(nodus_dht_ipc_open(storage,&open_with)==0);
     char sock[160]; CHECK(nodus_dht_ipc_sock_path(local_dir,sock,sizeof(sock))==0);
     CHECK(nodus_dht_ipc_listen(storage,sock)==0);
-    uint8_t id[32]; uint64_t height;
-    CHECK(!host.inter_status(host.ctx,id,&height)); /* no control/answer */
-    nodus_key_t fp={{0x71}};
-    uint8_t p[256],fr[264]; size_t n=0;
-    CHECK(nodus_t2_presence_sync(1,&fp,1,p,sizeof(p),&n)==0);
-    size_t fn=nodus_frame_encode(fr,sizeof(fr),p,(uint32_t)n); CHECK(fn);
-    CHECK(host.inter_send(host.ctx,"127.0.0.1",24402,&receiver->identity.node_id,fr,fn)==-1);
     if(!external) ((chain_t *)core->chain)->known=false;
     for(unsigned i=0;i<30;++i) pump();
-    CHECK(!host.inter_status(host.ctx,id,&height));
-    CHECK(host.inter_send(host.ctx,"127.0.0.1",24402,&receiver->identity.node_id,fr,fn)==-1);
     CHECK(receiver->inter_tcp.count==0); /* no chain or witness => no dial */
     witness_t w={0};
     nodus_witness_ipc_handlers_t handlers={
-        .dispatch_dnac=wdispatch,.cc_collect=wcollect,.status=wstatus,.roles=wroles,.ctx=&w
+        .dispatch_dnac=wdispatch,.cc_collect=wcollect,.status=wstatus,.roles=wroles,
+        .name=wname,.ctx=&w
     };
     witness=nodus_witness_ipc_new(&handlers); CHECK(witness);
     CHECK(nodus_witness_ipc_sock_path(local_dir,sock,sizeof(sock))==0);
     CHECK(nodus_witness_ipc_listen(witness,sock)==0);
     if(!external) ((chain_t *)core->chain)->known=true;
-    bool known=false;
-    for(unsigned i=0;i<10000 && !known;++i) { pump(); known=host.inter_status(host.ctx,id,&height); }
-    CHECK(known && height==1 && !memcmp(id,ci,32));
-    bool va=false,st=false;
-    for(unsigned i=0;i<10000 && host.inter_role(host.ctx,&receiver->identity.node_id,&va,&st)!=1;++i) pump();
-    CHECK(host.inter_role(host.ctx,&receiver->identity.node_id,&va,&st)==1 && va && !st);
-    CHECK(host.inter_send(host.ctx,"127.0.0.1",24402,&receiver->identity.node_id,fr,fn)==0);
-    for(unsigned i=0;i<10000 && !max_open;++i) pump();
-    CHECK(max_open==1);
-    for(unsigned i=0;i<30;++i) pump();
-    if(external) {
-        CHECK(w.roles>0);
-        CHECK(w.roles==2); /* independent whole-list query from core and storage */
-    } else {
-        CHECK(((chain_t *)core->chain)->roles>0);
-        CHECK(w.statuses==0 && w.roles==0); /* no witness connection */
-    }
-    /* Queue a client batch miss; the batch opens its own admitted socket. */
-    nodus_dht_peer_seen(dht,NODUS_DHT_PEER_ALIVE,&receiver->identity.node_id,
-                         "127.0.0.1",24400,24402);
-    nodus_dht_origin_t origin={NODUS_DHT_ORIGIN_CLIENT,0,1};
-    nodus_dht_session_opened(dht,origin);
-    uint8_t token[NODUS_SESSION_TOKEN_LEN]={0}; nodus_key_t key={{0x55}};
-    CHECK(nodus_t2_get_batch_ex(7,token,&key,1,NULL,p,sizeof(p),&n)==0);
-    nodus_tier2_msg_t msg={0}; CHECK(nodus_t2_decode(p,n,&msg)==0);
-    nodus_dht_client_request(dht,0,&core->identity.node_id,&core->identity.pk,&msg);
-    nodus_t2_msg_free(&msg);
-    for(unsigned i=0;i<10000 && max_open<2;++i) pump();
-    CHECK(max_open==2);
-    for(unsigned i=0;i<10000;++i) {
-        bool active=false;
-        for(int j=0;j<NODUS_BF_MAX_BATCHES;++j) active |= dht->bf_state.batches[j].active;
-        if(!active) break;
-        pump();
-    }
-    for(int j=0;j<NODUS_BF_MAX_BATCHES;++j) CHECK(!dht->bf_state.batches[j].active);
-    /* Arbitrarily many admission lookups do not ask for another list.
-     * An absent fingerprint is a complete negative answer, with no query. */
+
+    /* The storage program dials its first contact; core reads the contact from
+     * its snapshot, and the receiver has the node that dialled in its own. */
+    UNTIL(knows(core,receiver));
+    UNTIL(knows(receiver,core));
+    CHECK(open_now()==1);
+
+    /* Core's own 4002 pool beside it: p_sync on a second admitted session. */
+    nodus_key_t fp={{0x71}}; uint8_t p[256]; size_t n=0;
+    CHECK(nodus_t2_presence_sync(1,&fp,1,p,sizeof(p),&n)==0);
+    nodus_tcp_conn_t *c=nodus_server_inter_dial(core,"127.0.0.1",24402,&receiver->identity.node_id);
+    CHECK(c && nodus_tcp_send(c,p,n)==0);
+    UNTIL(receiver->presence.count==1);
+    CHECK(open_now()==2);
+
+    put_and_get();
+    CHECK(names==2);                            /* once by each node */
+    if(external) CHECK(w.roles>0 && w.names==1);
+    else CHECK(w.statuses==0 && w.roles==0 && w.names==0); /* no witness connection */
+
+    /* The role list is not asked for again while the height stands. */
     unsigned queries=external ? w.roles : ((chain_t *)core->chain)->roles;
-    for(unsigned k=0;k<NODUS_TCP_MAX_CONNS+2u;++k) {
-        nodus_key_t query_fp={{0}};
-        memcpy(query_fp.bytes,&k,sizeof(k)); query_fp.bytes[63]=0xa9;
-        va=st=false;
-        CHECK(host.inter_role(host.ctx,&query_fp,&va,&st)==1 && !va && !st);
-    }
     for(unsigned i=0;i<20;++i) pump();
     CHECK(queries==(external ? w.roles : ((chain_t *)core->chain)->roles));
-    CHECK(nodus_dht_ipc_sock_path(local_dir,sock,sizeof(sock))==0);
-    origin_queries(&host,sock);
-    nodus_dht_stop(dht); nodus_dht_close(dht); free(dht);
+
     nodus_dht_ipc_free(storage);
     nodus_server_close(core); nodus_server_close(receiver);
     free(core); free(receiver); nodus_witness_ipc_free(witness); witness=NULL;
@@ -287,7 +305,6 @@ int main(void) { layout(false); layout(true); return 0; }
 #include "nodus/nodus_types.h"
 #include "crypto/nodus_identity.h"
 #include "consensus/nodus_cluster.h"
-#include "core/nodus_routing.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -358,6 +375,40 @@ static int fixture_server(nodus_server_t *srv, nodus_server_config_t *cfg) {
     be.chain_open=fixture_chain; cfg->require_peer_auth=true;
     return nodus_server_init_ex(srv,cfg,&be);
 }
+/* Presence syncs to the contacts of the DHT's routing table. How two DHTs find
+ * each other is test_inter_layout's subject; here each server's table is given:
+ * the other server, by the id the chain fixture has. Asked and answered on that
+ * server's own thread. */
+static int fixture_routing(const nodus_server_t *me, uint16_t port,
+                           nodus_dht_peer_addr_t *out, int max) {
+    int n = 0;
+    pthread_mutex_lock(&fixture_lock);
+    if (fixture_count == 2 && max > 0) {
+        bool first = nodus_key_cmp(&fixture_peers[0], &me->identity.node_id) == 0;
+        memset(out, 0, sizeof(*out));
+        out->node_id = fixture_peers[first ? 1 : 0];
+        snprintf(out->ip, sizeof(out->ip), "127.0.0.1");
+        out->tcp_port = port;
+        n = 1;
+    }
+    pthread_mutex_unlock(&fixture_lock);
+    return n;
+}
+static int routing_of_a(nodus_dht_backend_t *b, nodus_dht_peer_addr_t *out, int max) {
+    (void)b; return fixture_routing(&srv_a, 17002, out, max);
+}
+static int routing_of_b(nodus_dht_backend_t *b, nodus_dht_peer_addr_t *out, int max) {
+    (void)b; return fixture_routing(&srv_b, 16002, out, max);
+}
+static void give_routing(nodus_server_t *srv, nodus_dht_backend_ops_t *ops,
+                         int (*routing)(nodus_dht_backend_t *,
+                                        nodus_dht_peer_addr_t *, int)) {
+    *ops = *srv->dht->ops;
+    ops->routing_snapshot = routing;
+    srv->dht->ops = ops;
+}
+static nodus_dht_backend_ops_t ops_a, ops_b;
+
 /* srv_*_done: set by that server's thread once nodus_server_init has
  * RETURNED, success or failure; srv_*_ready: it succeeded. main waits for
  * both outcomes, not for a time budget: init runs the witness start checks
@@ -400,6 +451,7 @@ static void *srv_a_thread(void *arg) {
         srv_init_outcome(&srv_a_done, &srv_a_ready, false);
         return NULL;
     }
+    give_routing(&srv_a, &ops_a, routing_of_a);
     srv_init_outcome(&srv_a_done, &srv_a_ready, true);
     nodus_server_run(&srv_a);
     nodus_server_close(&srv_a);
@@ -425,6 +477,7 @@ static void *srv_b_thread(void *arg) {
         srv_init_outcome(&srv_b_done, &srv_b_ready, false);
         return NULL;
     }
+    give_routing(&srv_b, &ops_b, routing_of_b);
     srv_init_outcome(&srv_b_done, &srv_b_ready, true);
     nodus_server_run(&srv_b);
     nodus_server_close(&srv_b);
@@ -525,25 +578,6 @@ int main(void) {
                             "127.0.0.1", 16000, 16002);
     srv_b.cluster.peers[0].state = NODUS_NODE_ALIVE;
     srv_b.cluster.peers[0].last_seen = (uint64_t)time(NULL);
-
-    /* Also add to routing tables — presence p_sync broadcasts to routing peers,
-     * not cluster peers. tcp_port here is the inter-node port (UDP+2). The
-     * routing table is the in-process DHT's (split S4). */
-    nodus_peer_t rp_b = {0};
-    rp_b.node_id = srv_b.identity.node_id;
-    snprintf(rp_b.ip, sizeof(rp_b.ip), "127.0.0.1");
-    rp_b.udp_port = 17000;
-    rp_b.tcp_port = 17002;
-    rp_b.last_seen = (uint64_t)time(NULL);
-    nodus_routing_insert(&nodus_dht_backend_inproc_state(srv_a.dht)->routing, &rp_b);
-
-    nodus_peer_t rp_a = {0};
-    rp_a.node_id = srv_a.identity.node_id;
-    snprintf(rp_a.ip, sizeof(rp_a.ip), "127.0.0.1");
-    rp_a.udp_port = 16000;
-    rp_a.tcp_port = 16002;
-    rp_a.last_seen = (uint64_t)time(NULL);
-    nodus_routing_insert(&nodus_dht_backend_inproc_state(srv_b.dht)->routing, &rp_a);
 
     /* Two user identities */
     nodus_identity_t id_u1, id_u2;

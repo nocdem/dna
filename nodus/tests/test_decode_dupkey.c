@@ -3,8 +3,8 @@
  *
  * What it proves:
  *   - nodus_t2_decode / nodus_t1_decode refuse (-1) a frame in which any
- *     map repeats a key: top level ("a"), "a" ("val", "d", "name"),
- *     "r" ("val", "vals", "batch"), and array-entry maps ("vs" inside a
+ *     map repeats a key: top level ("a"), "a" ("val", "d", "name", t1 "id"),
+ *     "r" ("val", "vals", "batch", t1 "id"), and array-entry maps ("vs" inside a
  *     batch entry, "d" inside a posts entry). Before the fix every repeat
  *     re-ran an allocation over the previous one and leaked it — on the
  *     server this is pre-auth (nodus_server.c decodes before its auth gate).
@@ -20,7 +20,7 @@
  *     signs as 3 (low byte) but would miss every EXCLUSIVE check — and
  *     nodus_value_create refuses the same types.
  *   - Well-formed frames from this tree's own encoders still decode
- *     (value_changed, result_get_batch, ch_posts, t1 sv / fv_r / fn_r).
+ *     (value_changed, result_get_batch, ch_posts, t1 ping / pong).
  *
  * Leak coverage: every refused frame is decoded and freed
  * DUPKEY_ITERATIONS times; under ASan/LSan any allocation the refusal
@@ -125,8 +125,6 @@ static void t1_expect(const char *name, size_t len, int want) {
         nodus_tier1_msg_t msg;
         int rc = nodus_t1_decode(g_frame, len, &msg);
         if (rc != want) ok = 0;
-        if (rc != 0 && msg.value) ok = 0;
-        nodus_t1_msg_free(&msg);
     }
     CHECK(ok, name);
 }
@@ -436,83 +434,46 @@ static void test_t2_wellformed(void) {
 
 /* ── Tier 1 ──────────────────────────────────────────────────────── */
 
-static void test_t1_dup_val(void) {
-    size_t vlen = 0;
-    uint8_t *vb = value_bytes(NODUS_VALUE_EPHEMERAL, "v", &vlen);
+static void test_t1_dup(void) {
+    nodus_key_t k;
+    nodus_hash((const uint8_t *)"t1", 2, &k);
     const char *where[2] = { "a", "r" };
+    cbor_encoder_t e;
     for (int w = 0; w < 2; w++) {
-        cbor_encoder_t e;
-        frame_head(&e, 4, w == 0 ? "q" : "r", w == 0 ? "sv" : "fv_r");
+        frame_head(&e, 4, w == 0 ? "q" : "r", w == 0 ? "ping" : "pong");
         cbor_encode_cstr(&e, where[w]);
         cbor_encode_map(&e, 2);
-        cbor_encode_cstr(&e, "val"); cbor_encode_bstr(&e, vb, vlen);
-        cbor_encode_cstr(&e, "val"); cbor_encode_bstr(&e, vb, vlen);
-        t1_expect(w == 0 ? "t1: repeated \"val\" in \"a\""
-                         : "t1: repeated \"val\" in \"r\"",
+        cbor_encode_cstr(&e, "id"); cbor_encode_bstr(&e, k.bytes, NODUS_KEY_BYTES);
+        cbor_encode_cstr(&e, "id"); cbor_encode_bstr(&e, k.bytes, NODUS_KEY_BYTES);
+        t1_expect(w == 0 ? "t1: repeated \"id\" in \"a\""
+                         : "t1: repeated \"id\" in \"r\"",
                   cbor_encoder_len(&e), -1);
     }
 
-    cbor_encoder_t e;
-    frame_head(&e, 5, "q", "ntf");
-    cbor_encode_cstr(&e, "a");
-    cbor_encode_map(&e, 1);
-    cbor_encode_cstr(&e, "val"); cbor_encode_bstr(&e, vb, vlen);
-    cbor_encode_cstr(&e, "r");
-    cbor_encode_map(&e, 1);
-    cbor_encode_cstr(&e, "val"); cbor_encode_bstr(&e, vb, vlen);
-    t1_expect("t1: \"val\" in both \"a\" and \"r\"", cbor_encoder_len(&e), -1);
-
-    frame_head(&e, 5, "q", "sv");
+    frame_head(&e, 5, "q", "ping");
     for (int r = 0; r < 2; r++) {
         cbor_encode_cstr(&e, "a");
         cbor_encode_map(&e, 1);
-        cbor_encode_cstr(&e, "val"); cbor_encode_bstr(&e, vb, vlen);
+        cbor_encode_cstr(&e, "id"); cbor_encode_bstr(&e, k.bytes, NODUS_KEY_BYTES);
     }
     t1_expect("t1: repeated top-level \"a\"", cbor_encoder_len(&e), -1);
-    free(vb);
-}
-
-static void test_t1_target_and_k(void) {
-    nodus_key_t k;
-    nodus_hash((const uint8_t *)"t1", 2, &k);
-    cbor_encoder_t e;
-    frame_head(&e, 4, "q", "fv");
-    cbor_encode_cstr(&e, "a");
-    cbor_encode_map(&e, 2);
-    cbor_encode_cstr(&e, "target"); cbor_encode_bstr(&e, k.bytes, NODUS_KEY_BYTES);
-    cbor_encode_cstr(&e, "k");      cbor_encode_bstr(&e, k.bytes, NODUS_KEY_BYTES);
-    t1_expect("t1: \"target\" and \"k\" (one field) refused",
-              cbor_encoder_len(&e), -1);
 }
 
 static void test_t1_wellformed(void) {
-    nodus_value_t *v = value_obj("hello");
+    nodus_key_t k;
     size_t len = 0;
     nodus_tier1_msg_t msg;
+    nodus_hash((const uint8_t *)"t1", 2, &k);
 
-    int rc = nodus_t1_store_value(3, v, g_frame, sizeof(g_frame), &len);
+    int rc = nodus_t1_ping(3, &k, g_frame, sizeof(g_frame), &len);
     int drc = rc == 0 ? nodus_t1_decode(g_frame, len, &msg) : -1;
-    CHECK(drc == 0 && msg.has_value && msg.value->data_len == 5,
-          "t1: store_value round-trip");
-    if (drc == 0) nodus_t1_msg_free(&msg);
+    CHECK(drc == 0 && msg.txn_id == 3 && nodus_key_cmp(&msg.node_id, &k) == 0,
+          "t1: ping round-trip");
 
-    rc = nodus_t1_value_found(4, v, g_frame, sizeof(g_frame), &len);
+    rc = nodus_t1_pong(4, &k, g_frame, sizeof(g_frame), &len);
     drc = rc == 0 ? nodus_t1_decode(g_frame, len, &msg) : -1;
-    CHECK(drc == 0 && msg.has_value, "t1: value_found round-trip");
-    if (drc == 0) nodus_t1_msg_free(&msg);
-
-    nodus_peer_t peers[2];
-    memset(peers, 0, sizeof(peers));
-    snprintf(peers[0].ip, sizeof(peers[0].ip), "10.0.0.1");
-    snprintf(peers[1].ip, sizeof(peers[1].ip), "10.0.0.2");
-    peers[1].udp_port = 4000;
-    rc = nodus_t1_nodes_found(5, peers, 2, g_frame, sizeof(g_frame), &len);
-    drc = rc == 0 ? nodus_t1_decode(g_frame, len, &msg) : -1;
-    CHECK(drc == 0 && msg.peer_count == 2 && msg.peers[1].udp_port == 4000,
-          "t1: nodes_found round-trip");
-    if (drc == 0) nodus_t1_msg_free(&msg);
-
-    nodus_value_free(v);
+    CHECK(drc == 0 && msg.txn_id == 4 && nodus_key_cmp(&msg.node_id, &k) == 0,
+          "t1: pong round-trip");
 }
 
 /* ── nodus_value ─────────────────────────────────────────────────── */
@@ -606,8 +567,7 @@ int main(void) {
     test_t2_key_cap();
     test_t2_wellformed();
 
-    test_t1_dup_val();
-    test_t1_target_and_k();
+    test_t1_dup();
     test_t1_wellformed();
 
     test_value_type_set();

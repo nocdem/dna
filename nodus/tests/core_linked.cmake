@@ -7,7 +7,7 @@
 # 12). A source-level test cannot show what the LINKED binary contains: one
 # reference from a core-side file to an in-process constructor
 # (nodus_dht_backend_inproc_new, nodus_chain_backend_inproc_open, ...) makes
-# the static library pull nodus_dht_server.c / nodus_witness.c into
+# the static library pull kad_host.c / nodus_witness.c into
 # nodus-core, and the core process would then carry — and could start — a
 # second DHT or witness. This inspects the linked artefact with `nm`.
 #
@@ -22,8 +22,10 @@ cmake_minimum_required(VERSION 3.10)
 
 # In-process DHT / storage / witness entry points — none may be in core.
 set(_FORBIDDEN
-    nodus_storage_open
-    nodus_routing_try_insert
+    kad_store_open
+    kad_node_new
+    kad_host_new
+    nodus_dht_ipc_new
     nodus_witness_init
     nodus_dht_backend_inproc_new
     nodus_chain_backend_inproc_open)
