@@ -144,6 +144,9 @@ set(NODUS_SOURCES
 
     # DHT record core: pure functions, all platforms and the browser module
     src/kad/kad_record.c
+    # DHT routing table and node lookup: transport and clock are passed in
+    src/kad/kad_routing.c
+    src/kad/kad_lookup.c
 
     # Circuit (VPN mesh)
     src/circuit/nodus_circuit.c
@@ -1621,6 +1624,20 @@ target_link_libraries(test_kad_record nodus dsa nodus)
 target_compile_options(test_kad_record PRIVATE -Wall -Wextra)
 target_link_options(test_kad_record PRIVATE -Wl,--wrap=malloc)
 add_test(NAME test_kad_record COMMAND test_kad_record)
+
+# DHT routing table (src/kad/kad_routing.c) against a recording transport.
+# No network, no files, no clock.
+add_executable(test_kad_routing tests/test_kad_routing.c)
+target_link_libraries(test_kad_routing nodus dsa nodus)
+target_compile_options(test_kad_routing PRIVATE -Wall -Wextra)
+add_test(NAME test_kad_routing COMMAND test_kad_routing)
+
+# DHT node lookup (src/kad/kad_lookup.c) on the simulated network
+# (tests/kad_sim.c): simulated clock, no sockets, no files.
+add_executable(test_kad_lookup tests/test_kad_lookup.c tests/kad_sim.c)
+target_link_libraries(test_kad_lookup nodus dsa nodus)
+target_compile_options(test_kad_lookup PRIVATE -Wall -Wextra)
+add_test(NAME test_kad_lookup COMMAND test_kad_lookup)
 
 # Identity test
 add_executable(test_identity tests/test_identity.c)
