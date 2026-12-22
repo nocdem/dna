@@ -1,5 +1,7 @@
 # DNA Connect - Message System Documentation
 
+> **2026-12-22:** this document describes the retired messenger on the old DHT (values with `put`, `get`, `get_all`, `listen`). That DHT was replaced by a Kademlia DHT with signed records and different client messages (`dput`, `dget`); the present text is [../../nodus/docs/DHT.md](../../nodus/docs/DHT.md). The body below is not updated.
+
 **Version:** v0.14 (KEM Faz 1: dual-key ML-KEM-1024 rollout, backward compatible)
 **Last Updated:** 2026-09-23
 **Versions reported at 2026-09-23 sync:** library v0.11.20 | Nodus v0.19.64

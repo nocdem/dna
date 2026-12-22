@@ -56,15 +56,16 @@ After `w_genesis_rsp` is validated, the bootstrap path creates the chain DB and 
 | H-5 | Persist `current_view + last_prepared` across restart so VIEW_CHANGE post-restart carries highest prepared cert | `pbft_state` table (singleton CHECK id=1) loaded in `nodus_witness_init` |
 | H-7 | Atomic chain DB write via sentinel `.bootstrap_in_progress` + cleanup on next boot if found stale (orphan recovery) | `nodus_witness_check_orphan_bootstrap_sentinel` in `nodus_witness_init` |
 | H-9 | Mixed-version cluster fail-fast: if any peer reports an older `nodus_version` during DISCOVER, exit(3) | `nodus_witness_bootstrap_any_peer_older` in `bootstrap_tick` |
-| H-10 | Partial-wipe XOR boot gate: 3 SQLite DBs (nodus.db, channels.db, witness_*.db) MUST be all-present or all-absent post-genesis | `nodus_server_check_partial_wipe` in `nodus_server_init` (marker-gated; sentinel-takes-precedence). The marker is WRITTEN at the bottom of `nodus_server_init` — see below |
+| H-10 | Partial-wipe boot gate: when the marker `.witness_db_seen` is present, the chain database `witness_<chain id>.db` MUST exist (since 2026-12-22 the gate no longer looks at `nodus.db`, `channels.db` or `dht.db`; it was a three-database all-or-none rule before) | `nodus_server_check_partial_wipe` in `nodus_server_init` (marker-gated; sentinel-takes-precedence). The marker is WRITTEN at the bottom of `nodus_server_init` — see below |
 | H-11 | systemd `RestartSec` envelope handles outer recovery after 10 attempts exhausted (exit 2) | `bootstrap_tick` |
 
 ### Who writes `.witness_db_seen`, and why it is not written where a chain is born (v0.19.37)
 
 **The marker does not mean "a chain exists". It means "this node has
 completed a normal boot with a chain".** That is the only state in which the
-invariant H-10 enforces is true, because the gate demands all three databases
-and only a completed `nodus_server_init` has created all three.
+invariant H-10 enforces is true, because the gate demands the chain database
+and only a node that has booted with a chain has created it (before 2026-12-22 the gate demanded
+three databases, `nodus.db`, `channels.db` and the chain database).
 
 In the combined binary it is written in exactly one place: the success path at
 the bottom of `nodus_server_init`, guarded on
@@ -73,10 +74,10 @@ the bottom of `nodus_server_init`, guarded on
 `inproc_chain_open` in `nodus_chain_backend_inproc.c` — the S1 witness seam replaced
 the former `srv->witness->db` test with this, same condition). In split mode
 (`witness_external`, split S3) init cannot see the chain yet, so two more writers
-exist, both under the same "all three databases are real" rule: `nodus_server_run`
+exist, both under the same rule that the chain must really be open: `nodus_server_run`
 writes it once when the witness first reports an open chain, and `nodus-witness`
-writes it only when its chain is open AND `nodus.db` and `channels.db` exist in the
-shared data directory (`tools/nodus-witness.c`). A pre-genesis
+writes it once its own chain is open (since 2026-12-22 no other database is
+required; the marker counts as armed only once it was really written). A pre-genesis
 node has no chain, has not crossed the boundary the marker records, and must not
 arm the gate — arming it would turn its legitimate two-of-three state into a
 refusal.
@@ -85,13 +86,15 @@ refusal.
 `nodus_witness_v2_gen_derive_v3` (the only derivation since tokenomics-v3 P4
 deleted the version-2 `nodus_witness_v2_gen_derive`, where this was first
 found) runs as an offline one-shot (`nodus-server
---derive-v2-genesis`) that creates exactly ONE of the three databases, and the
-H-10 gate runs BEFORE `nodus_storage_open` and `nodus_channel_store_open` create
-the other two. A marker written there fails the gate on the very next start of a
-freshly provisioned host — and the refusal's printed remedy is to delete all
-three databases, i.e. the chain the ceremony just produced. An earlier cut of
-that work did exactly this; `nodus/tests/test_v2_gen_config.c` §6 now pins the
-inverse (after a derivation, the marker must be ABSENT).
+--derive-v2-genesis`) that creates exactly ONE of the three databases the gate
+then demanded (history: before 2026-12-22 the gate ran BEFORE the two other
+databases were created, so a marker written there failed it on the very next
+start of a freshly provisioned host, and the printed remedy was to delete all
+three databases, i.e. the chain the ceremony just produced). An earlier cut of
+that work did exactly this; `nodus/tests/test_v2_gen_config.c` §6 pins the
+inverse (after a derivation, the marker must be ABSENT), and the builder still
+writes no marker. The gate now looks only at the chain database, so the reason above
+no longer applies; the pin on the builder was not re-examined for this document.
 
 The `nodus_server_init` placement also covers two cases the builder-side write
 structurally could not:
@@ -107,7 +110,7 @@ structurally could not:
 Legacy nodes are unaffected: `create_chain_db` still writes the marker at
 genesis, and re-writing an existing file changes nothing.
 
-⚠ **Coverage, stated honestly.** `tests/test_server_partial_wipe_xor.c` covers
+⚠ **Coverage, stated honestly.** `tests/test_partial_wipe.c` (it replaced `test_server_partial_wipe_xor.c`) covers
 the GATE. `tests/test_v2_gen_config.c` §6 covers the builder NOT writing the
 marker. **The `nodus_server_init` write itself is covered by neither** —
 reaching it needs a server that binds sockets. That is uncovered ground, not
@@ -137,29 +140,28 @@ Override the packed version (`MAJOR<<16 | MINOR<<8 | PATCH`) advertised in `w_id
 
 ## Recovery procedures
 
-### Operator wiped one of the 3 SQLite DBs by accident
+### The chain database was lost by accident
 
-The H-10 partial-wipe XOR boot gate refuses start with:
+The partial-wipe boot gate (`nodus_partial_wipe.c`) refuses start when the marker `.witness_db_seen` exists and no chain database `witness_<chain id>.db` does. It prints (the data path and the marker's path are filled in):
 
 ```
-NODUS_SRV: PARTIAL WIPE DETECTED at /var/lib/nodus/data — nodus.db=… channels.db=… witness_*.db=…
-(genesis marker .witness_db_seen present). REFUSING START. After this node has crossed
-genesis the 3 SQLite DBs MUST be all-present (normal boot) or all-absent (treated as
-fresh-restart). Investigate the missing file(s); restore from backup, OR wipe ALL 3 DBs
-(keep the marker) to trigger a clean re-bootstrap from peers, OR wipe ALL 3 DBs AND
-the marker to force a fresh first-boot path.
+PARTIAL WIPE DETECTED, REFUSING START: the chain database (witness_<chain id>.db) is
+missing in <data path>, but .witness_db_seen says that this node has had a chain. The
+node will not start. Two ways out: restore the chain database from a backup; or delete
+<marker> to let the node join the network again from zero.
 ```
 
 Choose:
-1. **Restore from backup** (preferred if you have a recent witness DB snapshot).
-2. **Wipe ALL 3 DBs, keep the marker** — node enters DISCOVER, auto-bootstraps from peers via this PR's protocol. State_root reconverges via sync.
-3. **Wipe ALL 3 DBs AND `.witness_db_seen`** — fresh first-boot path; works only if the cluster has a leader you can submit `genesis-create` against.
+1. **Restore the chain database from a backup** (preferred if you have a recent witness DB snapshot).
+2. **Delete the marker `.witness_db_seen`** — the node joins the network again from zero.
+
+If the data directory or the marker cannot be read, the node also refuses ("REFUSING START: the data directory … could not be read"); make it readable and start again. The files `dht.db`, `nodus.db` and `channels.db` are not checked and do not matter to this gate.
 
 ### Mid-bootstrap crash
 
 If the FETCH_GENESIS path crashes between writing `.bootstrap_in_progress` and the chain DB landing, on next boot:
 
-1. `nodus_server_init` → partial-wipe gate sees sentinel present, defers (option 2 above).
+1. `nodus_server_init` → partial-wipe gate sees sentinel present and skips the check.
 2. `nodus_witness_init` → orphan-sentinel cleanup detects the sentinel + any partial `witness_<hex>.db`, archives the partial DB to `archive/<timestamp>_witness_*`, removes the sentinel.
 3. Logs `WITNESS: ORPHAN BOOTSTRAP SENTINEL detected at … (prior FETCH_GENESIS crashed) — archiving any partial witness_*.db files and clearing sentinel`, then `WITNESS: orphan-sentinel cleanup complete — DISCOVER will restart`.
 4. DISCOVER restarts cleanly.
@@ -183,7 +185,7 @@ Recovery: finish the rolling upgrade on all peers, then restart the fresh node.
 | `tests/test_witness_bootstrap_mixed_version.c` | H-9 helper detects older peer (8 cases) |
 | `tests/test_witness_bootstrap_chain_q_rate_limit.c` | H-1 helper (7 cases) |
 | `tests/test_witness_bootstrap_nonce_stale.c` | C-4 stale-nonce filter (5 cases including stale, fresh, mixed, dup-peer, non-DISCOVER) |
-| `tests/test_server_partial_wipe_xor.c` | H-10 marker-gated XOR (13 cases) |
+| `tests/test_partial_wipe.c` | H-10 marker-gated chain-database check (replaced `test_server_partial_wipe_xor.c`) |
 | `tests/integration/stagef/tests/test_bootstrap_join_live.sh` | F2 — full auto-bootstrap journey including orphan recovery (Phase A + B) |
 | `tests/integration/stagef/tests/test_bootstrap_cold_dr.sh` | F3 — cold-bootstrap C-2 cabal-bypass log |
 | `tests/integration/stagef/tests/test_bootstrap_mixed_version.sh` | F4 — H-9 exit 3 via `--mock-nodus-version` |

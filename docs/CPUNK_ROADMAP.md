@@ -43,7 +43,7 @@
 - [x] Technical Specification (`docs/CPUNK_TECHNICAL_SPEC.md`)
 
 ### Not Started
-- [ ] JSON-RPC API (port TBD; NOT 4002, which is inter-node replication)
+- [ ] JSON-RPC API (port TBD; NOT 4002, which is the inter-node port for DHT and cluster traffic)
 - [ ] Staking (TX_STAKE_LOCK, TX_STAKE_UNLOCK)
 - [ ] Proof of Space (challenge-response)
 - [ ] Emission (TX_REWARD, halving)
@@ -103,7 +103,7 @@
 
 ```
 File: nodus/src/server/nodus_rpc.c (new)
-- Add HTTP listener on RPC port (TBD; NOT 4002, which is inter-node replication)
+- Add HTTP listener on RPC port (TBD; NOT 4002, which is the inter-node port for DHT and cluster traffic)
 - Parse JSON-RPC 2.0 requests
 - Route to handler functions
 - Return JSON responses

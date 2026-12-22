@@ -20,7 +20,7 @@ This directory provides a function-level reference for the DNA Connect codebase.
 | **DNA API** | [dna-api.md](dna-api.md) | Low-level cryptographic API (`dna_api.h`) |
 | **Messenger** | [messenger.md](messenger.md) | Core messenger + message backup |
 | **Cryptography** | [crypto.md](crypto.md) | Utils, KEM (Kyber), DSA (Dilithium), BIP39/BIP32 |
-| **DHT** | [dht.md](dht.md) | Core, Shared, and Client DHT operations |
+| **DHT** | [dht.md](dht.md) | Core, Shared, and Client DHT operations of the retired messenger on the old DHT; its section 15 lists the client calls `nodus_client_dput` / `nodus_client_dget` and the Connect core of the new DHT (the DHT itself: `nodus/docs/DHT.md`) |
 | **Transport** | [transport.md](transport.md) | DHT transport layer (presence, offline queue) + the nodus network readiness layer `nodus_net_poll` (`nodus/src/net/nodus_net_poll.h`, net-layer package N1: readiness set, connect probe, socket shims, `NODUS_NET_IS_*` error classes) and the 4004 host io-seam fields it changed + the witness-free 4004 host `nodus_p2p_host` (`nodus/src/net/nodus_p2p_host.h`, net-layer package N3: config, socket host `nodus_p2p_io_*`, policy rows, `_init` / `_start` / `_poll` / poll steps / `_free`, accessors) |
 | **Database** | [database.md](database.md) | SQLite databases (contacts, cache, profiles) |
 | **Blockchain** | [blockchain.md](blockchain.md) | Multi-chain wallet (Cellframe, ETH, Solana, TRON) |

@@ -17,7 +17,7 @@
 Nodus is a post-quantum network built from one pure-C server, `nodus-server`.
 Every node carries two things at once:
 
-- a **Kademlia DHT** that stores and replicates signed records, and
+- a **Kademlia DHT** that keeps each signed record on the 8 nodes closest to its key, and
 - a **validator** of **Nodus Chain**, a UTXO blockchain whose coin is **NODUS**.
 
 On top of the network sit the **Nodus Web Wallet** and, next, **Nodus Connect**
@@ -61,13 +61,13 @@ its message codecs (`messenger/codec/`).
 │                          nodus-server                            │
 ├────────────┬────────────┬────────────┬────────────┬──────────────┤
 │  UDP 4000  │  TCP 4001  │  TCP 4002  │  TCP 4004  │  ws (local)  │
-│  Kademlia  │  Clients   │ Inter-node │ Chain p2p  │  Browsers,   │
-│  discovery │  DHT + RPC │ replication│ (CometBFT) │  off by      │
-│            │            │            │            │  default     │
+│  Cluster   │  Clients   │ Inter-node │ Chain p2p  │  Browsers,   │
+│  heartbeat │  DHT + RPC │ DHT +      │ (CometBFT) │  off by      │
+│  ping/pong │            │ cluster    │            │  default     │
 ├────────────┴────────────┴────────────┼────────────┴──────────────┤
 │  DHT: 512-bit keyspace, k = 8,       │  Nodus Chain validator:   │
-│  Dilithium5-signed values, 7-day TTL │  CometBFT v0.38.27 port,  │
-│  SQLite storage, media blobs         │  Ledger V2 engine         │
+│  ML-DSA-87-signed records, end time  │  CometBFT v0.38.27 port,  │
+│  up to 30 days, SQLite storage       │  Ledger V2 engine         │
 └──────────────────────────────────────┴───────────────────────────┘
 ```
 
@@ -231,7 +231,7 @@ Source identifiers keep their older `dna` / `dnac` names (`libdna`,
 
 ## Network
 
-Anyone can run a Nodus DHT node. Nodes store and replicate signed records and
+Holders of a chain role (validators and storage nodes) run the Nodus DHT. Nodes store signed records and
 cannot decrypt end-to-end encrypted content; they can observe the network and
 protocol metadata required to accept connections and operate the DHT.
 Deployments that require transport anonymity need an additional anonymity layer.

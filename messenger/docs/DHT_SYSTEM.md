@@ -1,5 +1,7 @@
 # DHT System Documentation
 
+> **2026-12-22:** this document describes the retired messenger on the old DHT (values with `put`, `get`, `get_all`, `listen`). That DHT was replaced by a Kademlia DHT with signed records and different client messages (`dput`, `dget`); the present text is [../../nodus/docs/DHT.md](../../nodus/docs/DHT.md). The body below is not updated.
+
 **Last Updated:** 2026-09-23 (KEM Faz 1: identity record mlkem_pubkey, dht_keyserver_publish/_update signatures corrected + extended; body otherwise largely from the 2026-04-24 audit)
 **Phase:** 7 (Flutter UI)
 **Versions reported at 2026-09-23 sync:** Messenger v0.11.20 | Nodus v0.19.64

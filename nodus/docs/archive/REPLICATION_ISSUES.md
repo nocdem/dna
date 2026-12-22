@@ -1,3 +1,5 @@
+> **ARCHIVED 2026-12-22** — This file describes the replication of the old DHT (replication, hinted handoff, `put_if_newer`), which was removed when the Kademlia DHT replaced it. Kept for history; do not treat as current behaviour. The present text is [../DHT.md](../DHT.md).
+
 # Nodus — Critical Replication Issues
 
 **Date:** 2026-03-08 | **Status:** RESOLVED (2026-03-08) | **Severity:** Was CRITICAL

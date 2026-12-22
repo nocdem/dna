@@ -22,6 +22,8 @@ are historical design claims, not a guarantee of that failure path. See
 [GEK_ROTATION_DESIGN.md](GEK_ROTATION_DESIGN.md) for the dated limitation notice
 and governing replacement-group decision.
 
+**Note 2026-12-22 (the DHT under these formats):** the formats below were written for the retired messenger on the old DHT (values stored with `put`, read with `get`, `get_all`, `get_batch`, `listen`; media with `m_put`, `m_meta`, `m_chunk`; a node-to-node `fn`, `fn_r`, `sv`, `fv`, `m_sv`, `get_batch`, `sub`, `unsub`, `ntf`). Those client and node messages no longer exist. The DHT now stores signed records under 512-bit keys and has two client messages, `dput` (store one record: answers STORED, STALE, NOT STORED, REFUSED) and `dget` (read 1 to 8 keys: answers FOUND, EMPTY, UNAVAILABLE), plus node-to-node `kfn`, `kst`, `kgt`, `kof` inside the encrypted 4002 session. Their fields, record bytes, codes and limits are in [../../nodus/docs/DHT.md](../../nodus/docs/DHT.md) (sections 2, 8 and 9). Nodus Connect (`web-wallet/connect/`) maps its records to the new DHT as listed in section 15 of that file; the DHT keys written in sections 3 and 4 below (`SHA3-512(... + ":salt_agreement")` and similar) are the old keys, and the new labels and end times are in the same section 15.
+
 ---
 
 ## Protocol Summary
@@ -790,6 +792,8 @@ Media attachments (voice messages, video clips, images) are stored in DHT using 
 **Supported types:** Voice messages, video, images
 
 **Source:** `dht/shared/nodus_ops.c` (`nodus_ops_media_put/get/exists`), server side `nodus/src/core/nodus_media_storage.c`
+
+**2026-12-22:** the server side (`nodus_media_storage.c`, the `m_put` / `m_meta` / `m_chunk` messages) was removed with the old DHT; media chunks are not stored by the new DHT (a record body is at most 4 MiB, `nodus/docs/DHT.md`).
 
 ### Salt Agreement Protocol (per-contact DHT outbox privacy)
 

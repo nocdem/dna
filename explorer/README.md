@@ -525,7 +525,7 @@ signs nothing, votes on nothing, and cannot cause a chain split.
 **Threat model (adversary: anonymous Internet client + a malicious or
 buggy witness):**
 - **G1** — no chain write path: the daemon never calls a TX-submit/spend
-  Nodus API, enforced by a grep gate (`grep -rn "dnac_spend\|nodus_client_put\|nodus_client_dnac_spend\|dnac_send\|dnac_tx_submit" explorer/src/` must be empty).
+  Nodus API, enforced by a grep gate (`grep -rn "dnac_spend\|nodus_client_put\|nodus_client_dput\|nodus_client_dnac_spend\|dnac_send\|dnac_tx_submit" explorer/src/` must be empty).
 - **G2** — witness cluster not exposed: public HTTP terminates at nginx;
   the daemon speaks outbound-only Nodus T2, no inbound path to any witness.
   The HTTP thread holds ONE chain client of its own, used for read-only

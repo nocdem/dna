@@ -1233,6 +1233,22 @@ Opt-in (`witness_external`); the default combined `nodus-server` is unchanged. C
 
 ## 20. Component split S4 — core/DHT state split + seam (decision `docs/plans/decisions/2026-10-01-nodus-component-split.md` items 2-4, 16, 17; `nodus/src/dht/nodus_dht.h`, `nodus/src/server/nodus_dht_backend.h`, `nodus/src/dht/nodus_dht_media.h`)
 
+> **Status 2026-12-22.** The tables below describe the seam as it was built with the old DHT; the old DHT behind it was removed. Gone: `nodus_dht_t` and every `nodus_dht_*` entry point and `nodus_dht_bf_*` / keyset helper named below (`nodus_dht_init`, `_open`, `_stop`, `_close`, `_client_request`, `_inter_request`, `_inter_t1`, `_udp_request`, `_peer_seen`, `_peer_dead`, `_hint_store`, `_routing_snapshot`, `_evict_tick`, `_tick`, `_replicate_value`, `_replicate_media_chunk`), `nodus_dht_media.h` with its handlers, and `nodus_dht_server.c`. What remains in `nodus/src/dht/nodus_dht.h` is the origin type `nodus_dht_origin_t` (`kind` CLIENT / INTER, `slot`, `gen`), `nodus_dht_peer_addr_t` (`node_id`, `ip`, `tcp_port`), the host view `nodus_dht_host_t` (`identity`, `ctx`, `send_to_origin`, `close_origin`, `unsent`, `status`, `roles`, `ask_name`) and `nodus_dht_open_t` (`data_path`, `peer_port`, `first`, `first_count`). The backend door `nodus_dht_backend_ops_t` (`nodus/src/server/nodus_dht_backend.h`) has the operations `client_frame`, `inter_frame`, `session_opened`, `session_closed`, `name_answer`, `routing_snapshot`, `read_pending`, `tick`, `stop`, `close`. The DHT is `nodus/src/kad/` and is described in `nodus/docs/DHT.md`.
+
+**Current backend door** (`nodus/src/server/nodus_dht_backend.h`, struct `nodus_dht_backend_ops_t`; `b` is the `nodus_dht_backend_t *`; the in-process backend is `nodus_dht_backend_inproc.c`, the IPC backend `nodus_dht_backend_ipc.c`):
+
+| Operation | Contract |
+|---|---|
+| `void client_frame(b, int slot, const nodus_key_t *client_fp, const uint8_t *payload, size_t len, uint32_t txn_id)` | An authenticated client's `dput` or `dget` with a well-formed envelope (`kad_cw_peek`). `client_fp` is the session identity; `txn_id` is the request's, for an answer when the DHT cannot be reached. Answers go to (CLIENT, slot). |
+| `void inter_frame(b, int slot, const nodus_key_t *peer_fp, const char *peer_ip, const uint8_t *payload, size_t len)` | A 4002 frame that belongs to the DHT (`kad_wire_classify`: new or old method) on a session a peer opened; `peer_fp` is its proven identity, `peer_ip` its address or "". Answers go to (INTER, slot). |
+| `void session_opened(b, nodus_dht_origin_t origin)` / `void session_closed(b, nodus_dht_origin_t origin)` | Core's session in that slot got a connection / was cleared. On open `origin.gen` is the new generation and every answer carries it; on close the session ends whatever `origin.gen` says. |
+| `void name_answer(b, uint64_t ask, kad_name_t name)` | The answer to the DHT's question "has this fingerprint a chain name" (`ask_name`). |
+| `int routing_snapshot(b, nodus_dht_peer_addr_t *out, int max)` | The routing table's contacts (node id, address) for presence sync; in-process it is read at the call, over IPC from the last snapshot the storage process pushed. Returns the count. |
+| `bool read_pending(b)` | True while the backend's transport has input left on its pending-read list, so the server loop's polls must not block. |
+| `void tick(b)` / `void stop(b)` / `void close(b)` | The backend's work once per server loop pass / first step of a shutdown / end the DHT and free the backend. |
+
+The rows below are the history of the seam as it was built with the old DHT; none of the functions in them exists any more except the origin and peer-address types named in the banner.
+
 Inside the combined `nodus-server`, the DHT / storage half (routing, lookups, replication / republish / hinted handoff, subscriptions, batch forward, `nodus.db`, `channels.db`) has its own state `nodus_dht_t` and code in `nodus/src/dht/`; core reaches it only through `srv->dht` (`nodus_dht_backend_t`), the DHT reaches core only through `nodus_dht_host_t`. Stated as no behaviour change (commits `6185ff2b`, `b6bd6d3f`, `8eced563`). A session is an ORIGIN `{kind, slot}`, never a pointer. Narrative, crossing map, open S5 items: `nodus/docs/ARCHITECTURE.md` §10 "Component split", S4.
 
 **Types** (`nodus_dht.h`):

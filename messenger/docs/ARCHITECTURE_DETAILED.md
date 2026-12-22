@@ -1,5 +1,7 @@
 # DNA Connect - Comprehensive Architecture Documentation
 
+> **2026-12-22:** the parts of this document that describe the DHT (values with `put`, `get`, `get_all`, `listen`) describe the retired messenger on the old DHT. That DHT was replaced by a Kademlia DHT with signed records and different client messages (`dput`, `dget`); the present text is [../../nodus/docs/DHT.md](../../nodus/docs/DHT.md). The body below is not updated.
+
 **Versions reported at 2026-08-27 sync:** library 0.11.18 | Nodus v0.19.19 | Flutter v1.0.0-rc241 | **Phase at sync:** 7 (Flutter UI)
 
 > **Current scope (2026-11-13):** DNA Connect is EOL. This reference mixes

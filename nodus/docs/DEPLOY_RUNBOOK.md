@@ -119,7 +119,7 @@ open. The rollback to the combined unit stays available per host.
 --witness-external`): UDP 4000, TCP 4001 (+ the WebSocket entry), the 4002 listener,
 cluster, presence, circuits, the partial-wipe gate, and the identity — it is the only
 process that creates or writes `identity/`. `nodus-storage.service` (`--storage-external`):
-`nodus.db`, `channels.db`, routing, replication, its own outbound 4002 dials; no port of
+the DHT (`dht.db`, routing table, lookups, keeping copies — see `DHT.md`), its own outbound 4002 dials; no port of
 its own, `<data_path>/storage.sock`. `nodus-witness.service` (`--witness-external`): 4004
 and consensus, the chain database, `<data_path>/witness.sock`. Same `/etc/nodus.conf`, same
 `/var/lib/nodus`. The `--*-external` flags are on the units' command lines, NOT in the
@@ -172,7 +172,7 @@ and the `After=` makes systemd finish the stop before the start (`Conflicts=` al
 implies no ordering — systemd.unit(5); a stop job is always ordered before a start job
 whichever direction the order names). Not exercised on a host in S6 — do not rely on it
 as the switch procedure; the steps below stop one layout explicitly. Two layouts at once
-on one data directory would mean two DHTs on one `nodus.db` and two signers with one
+on one data directory would mean two DHTs on one `dht.db` and two signers with one
 validator key.
 
 **Switch a host to three processes** (test host; consensus bytes, `app_hash` and the 4004
@@ -591,7 +591,8 @@ produces a DIFFERENT chain that cannot join — a loud refusal, not a silent spl
    binary (v0.18.x) never writes the file, so the first cutover is
    unaffected. Only chain files go: `nodus.db`, `channels.db`,
    `identity/` and `archive/` stay — they are the DHT/Connect store and
-   the node's identity.
+   the node's identity. (History of 2026-12: that ceremony ran before the
+   Kademlia DHT; the file of the current DHT is `dht.db`, see §2.10.)
 2b. **Check for leftover sentinels.** Two dot-files live beside the chain and
    **survive step 2** — `rm witness_*` does not match a name starting with a
    dot:
@@ -2657,6 +2658,45 @@ USDT are refused until the other is live; `usdt_to_nodus` questions are unaffect
 money. Install the bot on 62.171.136.77 and deploy the swap site to EU-6 within minutes of each other and record both times. A
 browser tab opened before the site deployment still holds the old page script until it is reloaded, and shows
 "The bot refused: page_out_of_date." for a NODUS to USDT question.
+
+---
+
+## 2.10 The Kademlia DHT — roll-out procedure, `dht.db`, start-up check, old files
+
+This section is a procedure. It states no release number and does not say that any node runs the new DHT; read the version and the running state from the node. What the DHT does is in `DHT.md`.
+
+**What changes for an operator.**
+- The DHT keeps its records in `<data_path>/dht.db` (`nodus-server`, or `nodus-storage` in the split layout). The file is created on the first start, is stamped with the node id and carries `PRAGMA user_version=1`; a file of another version or another node id is not opened, and a combined `nodus-server` refuses to start on it (see `DHT.md`, section 12).
+- The new DHT starts empty. The old files `nodus.db` (with `-wal` and `-shm`) and `channels.db` are not read, converted or opened by any program of this version.
+- No new setting. A node finds the DHT through the `persistent_peers` of its network file and through `seed_nodes` entries written `id@ip:udp_port` (read as `id@ip:udp_port+4`); an entry without an id is not used. A node dials another node's DHT on its chain port minus 2 (`DHT.md`, section 10). At start the node logs a line "role list of height N: X of Y first contacts are on it"; X = 0 means no first contact is a chain-role holder.
+- Only holders of a chain role take part. A node that is not on the role list is neither asked nor answered.
+- Core, `nodus-storage` and `nodus-witness` of one node must be of the same release; mixed releases on one node are not supported (the IPC preface is version 2).
+- Frames of the old DHT (`fn`, `fn_r`, `sv`, `fv`, `m_sv`, `get_batch`, `sub`, `unsub`, `ntf`) are dropped with at most one log line a minute per session. A node that has not been updated therefore does not take part in the new DHT, and an updated node ignores it.
+
+**The changed start-up check** (`nodus_partial_wipe.c`). The check no longer looks at `nodus.db`, `channels.db` or `dht.db`. If the marker `.witness_db_seen` is present and no chain database `witness_<32 lowercase hex>.db` is, the node refuses to start; the message names what is missing and the two ways out: restore the chain database, or delete the marker to rejoin from zero. An unreadable marker or directory also refuses. The sentinel `.bootstrap_in_progress` skips the check; no marker means start. Check the node's log for this message when a node exits right after its data directory was touched.
+
+**Roll-out, one node at a time.**
+1. Record the commit the node runs now (rollback target, §4).
+2. Update and build as in §0, on every program of that node (`nodus-core`, `nodus-storage`, `nodus-witness`, or the combined `nodus-server`).
+3. Restart the node's programs together (§0 "restart order").
+4. Verify on that node: the programs run; the log shows the role-list line above with X greater than 0 once other updated nodes exist; the chain height and `state_root` agree with the others (§3).
+5. Next node. A DHT read can only be answered EMPTY when at least 5 holders give a usable answer (`DHT.md`, section 6), so before 5 nodes are updated a read can answer UNAVAILABLE; this is the expected state during roll-out, not a fault.
+6. Wallet and Connect releases that use `dput` and `dget` are published only after at least 5 nodes run the new DHT (so that EMPTY and STORED can occur). Browsers that are not updated cannot use a node that has been updated: the old messages `put`, `get` and `listen` are unknown methods there.
+7. Check one store and one read through different nodes with `nodus-cli`:
+   ```bash
+   nodus-cli -s <node A> put rollout-check one
+   nodus-cli -s <node B> get rollout-check          # same identity (-i) or --owner <fingerprint>
+   ```
+   Exit codes of `put`: 0 STORED, 2 STALE, 3 NOT STORED, 4 REFUSED, 5 COULD NOT; of `get`: 0 FOUND, 2 EMPTY, 3 UNAVAILABLE, 5 COULD NOT. The record lives at most 1 day by default (`--ttl`).
+
+**Rollback.** §4 applies unchanged for the binaries. `dht.db` stays on disk; a node rolled back to a release of the old DHT does not read it and starts from its old files, which have to be still present (see below).
+
+**The old DHT files — a separate step, per node, that needs the operator's word.**
+`nodus.db`, `nodus.db-wal`, `nodus.db-shm` and `channels.db` in `<data_path>` are not opened by any program of this version, and deleting them is not part of the roll-out. Delete them only on a node that the operator has named, after:
+1. a search of the source at the release the node runs shows that no program opens those file names (state the command and its result in the record);
+2. the operator has confirmed deletion for that node, once the old data is known to be no longer needed (it is not copied into the new DHT).
+
+Deletion cannot be undone; take a copy first if the data might still be wanted. Use literal absolute paths in the delete command.
 
 ---
 

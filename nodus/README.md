@@ -14,18 +14,17 @@
 
 ## What is Nodus?
 
-Nodus provides the distributed hash table (DHT) that stores, replicates and pushes signed records, and **Nodus Chain** — the post-quantum UTXO chain whose coin is NODUS (public testnet since 30 September 2026). A deployment can run the combined `nodus-server` or split core, DHT storage and chain-witness processes; at least one of the witness or storage packages must be enabled. Running a witness process does not by itself register its key as a validator or give it a committee seat. The DHT is open — anyone can run a Nodus node and join; a new validator self-bond must meet chain-config parameter 19 `STAKE_MIN` (compiled default 2M NODUS) under generation 4 or later, with node consent and the applicable on-chain-name requirement.
+Nodus provides the distributed hash table (DHT) that stores signed records on the 8 nodes closest to each key (a post-quantum Kademlia, see [docs/DHT.md](docs/DHT.md)), and **Nodus Chain** — the post-quantum UTXO chain whose coin is NODUS (public testnet since 30 September 2026). A deployment can run the combined `nodus-server` or split core, DHT storage and chain-witness processes; at least one of the witness or storage packages must be enabled. Running a witness process does not by itself register its key as a validator or give it a committee seat. Only holders of a chain role (validators and storage nodes) take part in the DHT; a node joins through the `persistent_peers` of its network file. A new validator self-bond must meet chain-config parameter 19 `STAKE_MIN` (compiled default 2M NODUS) under generation 4 or later, with node consent and the applicable on-chain-name requirement.
 
 - **C** — written in C. One exception: the standalone non-Windows build (`cd nodus/build && cmake ..`) compiles the Nodus EVM engine, whose bn254 precompiles use the vendored C++ library mcl behind its C API, so `nodus-server` links `libstdc++` (`nodus/CMakeLists.txt`, `NODUS_EVM_ENABLED`). The messenger tree's libnodus and a Windows build stay C-only and carry no EVM
 - **Dilithium5 signatures** — All stored values cryptographically signed using the ML-DSA-87 algorithm profile; no validation or certification claim
 - **ML-KEM-1024 encrypted sessions** — Client TCP 4001, the WebSocket entry and inter-node TCP 4002 use the shared SecretConnection machine with ML-KEM-1024 and ML-DSA-87 authentication. The 2026-10-28 approved encrypted-session design replaces the former handshake all at once; current node sessions do not fall back to Kyber round-3. See "Session Encryption" below.
-- **Cluster management** — Heartbeat-based health monitoring with Kademlia replication
-- **512-bit keyspace** — Kademlia routing with k=8 buckets
-- **7-day TTL** — Values persist across restarts with SQLite storage
+- **Cluster management** — Heartbeat-based health monitoring (UDP `ping` / `pong`)
+- **512-bit keyspace** — Kademlia routing with k=8 buckets; each record is kept by the 8 closest nodes (see `docs/DHT.md`)
+- **Signed end time of up to 30 days** — Records persist across restarts in the SQLite file `dht.db`
 - **CBOR wire format** — Efficient binary serialization
 - **Embedded Nodus Chain validator** — a literal C port of CometBFT v0.38.27 drives the Ledger V2 engine
 - **Circuit relay** — Peer-to-peer VPN mesh with optional per-circuit E2E encryption; it is not onion-routed
-- **Media storage and replication** — Binary blob storage with cluster-wide replication
 - **Multi-token support** — Custom token creation (`TOKEN_CREATE`) on Nodus Chain
 - **Nodus EVM (HF-5, 0.24.0)** — smart contracts as the chain's third domain, gated by the committed `EVM_ACTIVE` vote. The runbook records activation at height 79757, read on 2026-10-07; this is a dated record, not a fresh live check (see "Nodus EVM" below)
 - **Browser entry** — an optional WebSocket listener for the web wallet, off by default
@@ -39,27 +38,26 @@ Nodus provides the distributed hash table (DHT) that stores, replicates and push
 │                           nodus-server                               │
 ├──────────┬──────────┬──────────┬───────────────────┬─────────────────┤
 │ UDP 4000 │ TCP 4001 │ TCP 4002 │ TCP 4004          │ ws_port         │
-│ Kademlia │ Client   │ Inter-   │ Chain p2p         │ WebSocket       │
-│          │          │ node     │ (CometBFT port)   │ (127.0.0.1,     │
-│ ping     │ auth     │ repl.    │ secret conn.      │  off by         │
-│ find_node│ dht_put  │ heartbt  │  ML-KEM-1024      │  default)       │
-│ store    │ dht_get  │ circuit  │ consensus,        │ same verbs as   │
-│ find_val │ get_batch│ fwd      │ mempool, block-   │ TCP 4001        │
-│          │ cnt_batch│          │ sync, PEX         │                 │
-│          │ listen   │          │ reactors          │                 │
+│ Cluster  │ Client   │ Inter-   │ Chain p2p         │ WebSocket       │
+│ heartbeat│          │ node     │ (CometBFT port)   │ (127.0.0.1,     │
+│ ping     │ auth     │ DHT      │ secret conn.      │  off by         │
+│ pong     │ dput     │ messages │  ML-KEM-1024      │  default)       │
+│          │ dget     │ heartbt  │ consensus,        │ same verbs as   │
+│          │          │ circuit  │ mempool, block-   │ TCP 4001        │
+│          │          │ fwd      │ sync, PEX         │                 │
+│          │          │          │ reactors          │                 │
 │          │ presence │          │                   │                 │
 │          │ circuits │          │                   │                 │
-│          │ media    │          │                   │                 │
 │          │ dnac_*   │          │                   │                 │
 ├──────────┴──────────┴──────────┼───────────────────┴─────────────────┤
 │  KEM + AES-256-GCM on 4001/4002│  Nodus Chain validator              │
 ├─────────────────────┬──────────┴──────────┬──────────────────────────┤
 │  Kademlia Routing   │  Cluster Management │  Ledger V2 engine        │
 │  512-bit keyspace   │  Heartbeat health   │  CometBFT v0.38.27 port  │
-│  k=8 buckets        │  K-closest repl.    │  (shared/dnac/cmt_*)     │
+│  k=8 buckets        │  (UDP ping/pong)    │  (shared/dnac/cmt_*)     │
 ├─────────────────────┼─────────────────────┼──────────────────────────┤
-│  SQLite Storage     │  Presence Table     │  Media Storage           │
-│  7-day TTL          │  45s TTL, p_sync 30s│  Binary blobs            │
+│  SQLite Storage     │  Presence Table     │                          │
+│  dht.db, end time   │  45s TTL, p_sync 30s│                          │
 └─────────────────────┴─────────────────────┴──────────────────────────┘
 ```
 
@@ -67,9 +65,9 @@ Nodus provides the distributed hash table (DHT) that stores, replicates and push
 
 | Port | Protocol | Purpose |
 |------|----------|---------|
-| UDP 4000 | Kademlia | Peer discovery (ping, find_node, store, find_value) |
-| TCP 4001 | Client | Auth, dht_put, dht_get, get_batch, cnt_batch, listen, presence, circuits, media, and the chain RPCs (`dnac_*`) |
-| TCP 4002 | Inter-node | Cluster replication, heartbeat, circuit forwarding |
+| UDP 4000 | Cluster heartbeat | `ping` and `pong` only; no DHT message travels over UDP |
+| TCP 4001 | Client | Auth, `dput`, `dget`, presence, circuits, and the chain RPCs (`dnac_*`) |
+| TCP 4002 | Inter-node | DHT messages (find node, store, get, offer), heartbeat, circuit forwarding |
 | TCP 4004 | Chain p2p | The ported CometBFT p2p layer: secret connection (ML-KEM-1024 + AES-256-GCM), consensus / mempool / block-sync / PEX reactors |
 | `ws_port` (e.g. 4005) | WebSocket | Optional browser entry to the client protocol; listens on `127.0.0.1` only, a local TLS proxy serves it (see "Configuration") |
 
@@ -88,8 +86,10 @@ nodus/
 ├── src/
 │   ├── server/      # Server event loop (epoll), nodus_server.c — core: auth, sessions, presence,
 │   │                #   circuits, 4002 handshake, cluster heartbeat; the DHT backend door (split S4)
-│   ├── dht/         # The DHT / storage half: nodus_dht.h (state + seam), nodus_dht_server.c
-│   │                #   (DHT handlers, lookups, replication, republish), nodus_dht_media.c (split S4)
+│   ├── dht/         # The seam between the server core and the DHT: nodus_dht.h and the
+│   │                #   core-to-storage IPC (nodus_dht_ipc*.c)
+│   ├── kad/         # The DHT itself (kad_*.c): records, store (dht.db), routing table, lookup,
+│   │                #   messages, the node; see docs/DHT.md
 │   ├── client/      # Client SDK, nodus_client.c
 │   ├── protocol/    # Wire protocol, Tier 1 + Tier 2 dispatch
 │   ├── core/        # Kademlia routing, storage
@@ -121,7 +121,7 @@ make -j$(nproc)
 Produces:
 - `nodus-server` — the combined node binary (DHT + the in-process chain witness; with `witness_external` / `storage_external` it leaves that half to `nodus-witness` / `nodus-storage`)
 - `nodus-core` — the core of a three-process node (component split S6): UDP 4000, client TCP 4001, the 4002 listener, cluster, presence, circuits, the partial-wipe gate, identity creation; reaches `nodus-storage` and `nodus-witness` over Unix sockets only. Refuses to start unless both `storage_external` and `witness_external` are set; no `--derive-v2-genesis`.
-- `nodus-storage` — the DHT / storage half (`nodus.db`, `channels.db`, routing, replication) as its own process (component split S5b); refuses to start unless `storage_external` is set. Not to be confused with a **storage node** of the archive reward: that role is held by the process that keeps the chain (`nodus-witness`, or `nodus-server`) — see "Storage reward" below and `docs/STORAGE_NODE.md`.
+- `nodus-storage` — the DHT half (`dht.db`, routing table, lookups, keeping copies; see `docs/DHT.md`) as its own process (component split S5b); refuses to start unless `storage_external` is set. Not to be confused with a **storage node** of the archive reward: that role is held by the process that keeps the chain (`nodus-witness`, or `nodus-server`) — see "Storage reward" below and `docs/STORAGE_NODE.md`.
 - `nodus-witness` — the chain witness (4004 p2p + consensus) as its own process (component split S3); refuses to start unless the config sets `witness_external`.
 - Same options and config file for all four. The three-process layout is the one all seven live nodes run since 2026-10-09 (`docs/DEPLOY_RUNBOOK.md` "Three-process node", with its two open items); the combined `nodus-server` stays for rollback. Systemd units for both are in `deploy/`. See `docs/ARCHITECTURE.md` §10 "Component split".
 - `nodus-cli` — CLI tool for testing and chain operations
@@ -179,7 +179,7 @@ tuple match (as before). A node older than the method, a storage-only
 node or no answer prints nothing extra. The answer is reused by the same
 command's own `dnac_ruleset_info` on that session (no second request).
 `status` silences stderr, so it shows the verdict as a `this CLI:` line in
-its Chain section (`[OK]` / `[WARN]`). The DHT verbs on the raw session (`ping`, `put`, `get`, `listen`, `presence`,
+its Chain section (`[OK]` / `[WARN]`). The DHT verbs on the raw session (`ping`, `put`, `get`, `presence`,
 `hold`, `servers`, `cluster-status`, `ch_listen`) do not check.
 
 The envelope and
@@ -333,12 +333,12 @@ ctest --output-on-failure    # count: see `ctest -N` (and `ctest -N -L bench`). 
 | Protocol | `test_tier1`, `test_tier3`, `test_wire`, `test_cbor` |
 | Auth | `test_inter_auth`, `test_identity` (+ the read-only loader, split S2), `test_sign_domain_separation` |
 | Component split S2 — local IPC | `test_tcp_unix` (Unix domain socket entry: mode 0600, frames both ways, `SO_PEERCRED` refusal, stale / live / regular-file path handling, unlink on close) |
-| Component split S3 — `nodus-witness` + IPC chain backend | `test_witness_ipc` (core's IPC chain backend against the witness IPC listener over a real socket, test handlers in place of the witness: preface key/token reach the handler and `find_session_conn`, reply relayed unchanged, `dnac_cc_collect` routing, `session_closed` → no session, status snapshot round-trip, non-preface first frame closed, no witness / control connection down → the "witness module not enabled" error and no session dial, the per-session queue bound, `read_pending`); `test_split_linked` (an `nm` gate: the linked `nodus-witness` carries no `nodus_server_init` / `nodus_cluster_init` / `nodus_storage_open` / `nodus_presence_tick`, and does carry the witness's own entry points) |
-| Component split S6 — `nodus-core` | `test_core_linked` (an `nm` gate on the linked `nodus-core`: no `nodus_storage_open` / `nodus_routing_try_insert` / `nodus_witness_init` / `nodus_dht_backend_inproc_new` / `nodus_chain_backend_inproc_open`; carries `nodus_auth_handle_auth` / `nodus_presence_tick` / `nodus_cluster_tick` / `nodus_inter_circuit_table_init` / `nodus_dht_backend_ipc_open` / `nodus_chain_backend_ipc_open`) |
-| Component split S4 — core/DHT seam | `test_dht_linked` (an `nm` gate on the never-run `dht_link_probe`, which references only the core → DHT entry points of `dht/nodus_dht.h`: the DHT objects must reach no `nodus_server_init` / `nodus_server_dht_host` / `nodus_auth_handle_auth` / `nodus_presence_tick` / `nodus_cluster_init` / `nodus_cluster_tick` / `nodus_dht_backend_inproc_new`, and must carry `nodus_dht_init` / `nodus_dht_client_request` / `nodus_dht_tick` / `handle_t2_media_put` / `nodus_storage_open` / `nodus_routing_try_insert`); `test_bf_forward_frames` and `test_bf_recv_frame` call the renamed `nodus_dht_bf_*`; `test_bf_forward_frames`, `test_inter_preauth_gate`, `test_circuit_cross_live` (and `circuit_latency_probe`) reach the DHT state through `nodus_dht_backend_inproc_state` |
+| Component split S3 — `nodus-witness` + IPC chain backend | `test_witness_ipc` (core's IPC chain backend against the witness IPC listener over a real socket, test handlers in place of the witness: preface key/token reach the handler and `find_session_conn`, reply relayed unchanged, `dnac_cc_collect` routing, `session_closed` → no session, status snapshot round-trip, non-preface first frame closed, no witness / control connection down → the "witness module not enabled" error and no session dial, the per-session queue bound, `read_pending`); `test_split_linked` (an `nm` gate: the linked `nodus-witness` carries no `nodus_server_init` / `nodus_cluster_init` / `kad_store_open` / `kad_node_new` / `nodus_presence_tick`, and does carry the witness's own entry points) |
+| Component split S6 — `nodus-core` | `test_core_linked` (an `nm` gate on the linked `nodus-core`: no `kad_store_open` / `kad_node_new` / `kad_host_new` / `nodus_dht_ipc_new` / `nodus_witness_init` / `nodus_dht_backend_inproc_new` / `nodus_chain_backend_inproc_open`; carries `nodus_auth_session_authenticated` / `nodus_presence_tick` / `nodus_cluster_tick` / `nodus_inter_circuit_table_init` / `nodus_dht_backend_ipc_open` / `nodus_chain_backend_ipc_open`) |
+| Component split S4 — core/DHT seam | `test_dht_linked` (an `nm` gate on the never-run `dht_link_probe`, which references only the core → DHT entry points of `dht/nodus_dht.h`: the DHT objects must reach no `nodus_server_init` / `nodus_server_dht_host` / `nodus_auth_session_authenticated` / `nodus_presence_tick` / `nodus_cluster_init` / `nodus_cluster_tick` / `nodus_dht_backend_inproc_new`, and must carry `kad_host_new` / `kad_host_client_frame` / `kad_host_tick` / `kad_node_new` / `kad_store_open` / `kad_routing_new`) |
 | Channels | `test_channel_*` (channel system currently disabled in production) |
 | Circuits (VPN mesh) | `test_circuit_wire`, `test_circuit_table`, `test_circuit_live` |
-| Media / DHT features | `test_media_storage`, `test_media_tier2`, `test_put_if_newer`, `test_hinted_handoff` |
+| DHT | `test_kad_record`, `test_kad_store`, `test_kad_routing`, `test_kad_lookup`, `test_kad_wire`, `test_kad_node`, `test_kad_replication`, `test_kad_faults`, `test_kad_ipc`, `test_kad_client`, `test_partial_wipe` (the tests of the old DHT — `test_media_storage`, `test_media_tier2`, `test_put_if_newer`, `test_hinted_handoff` and the others — were removed with it) |
 | Presence / Server | `test_presence`, `test_server` |
 | Witness (the ledger side; the legacy PBFT lane's tests are gone with it, R3 W4) | `test_witness_verify`, `test_vset_*`, `test_qc_v2`, `test_witness_state_root_failclose`, `test_v2_seam_linked` (an `nm` gate: no old-lane symbol is linked into `nodus-server`) |
 | cometbft literal port, R1 types (live since R3 W3; the only consensus since R3 W4) | `test_cmt_pb`, `test_cmt_merkle`, `test_cmt_bits`, `test_cmt_safemath`, `test_cmt_time`, `test_cmt_block`, `test_cmt_vote`, `test_cmt_part_set`, `test_cmt_validator_set`, `test_cmt_results`, `test_cmt_params`, `test_cmt_genesis`, `test_cmt_validation`, `test_cmt_evidence`, `test_cmt_state` |
@@ -428,7 +428,7 @@ in full first.
 }
 ```
 
-A `seed_nodes` entry `"ip:udp_port"` seeds the DHT. Written as `"id@ip:udp_port"` it also makes that node a persistent peer of the chain p2p layer on `udp_port + 4` — the 4004 layer never dials a peer whose ID is not pinned. Other keys the loader reads: `ws_port`, `require_peer_auth`, `addr_history_index`, `witness_external` / `storage_external` (booleans, default false — see "Build" above), `network_file`, `ch_port`, and the p2p tuning keys (`moniker`, `send_rate`, `recv_rate`, `dial_timeout`, `handshake_timeout`, …).
+A `seed_nodes` entry `"ip:udp_port"` without an id is not used by the DHT. Written as `"id@ip:udp_port"` it is a first contact of the DHT (see `docs/DHT.md`) and also makes that node a persistent peer of the chain p2p layer on `udp_port + 4` — the 4004 layer never dials a peer whose ID is not pinned. Other keys the loader reads: `ws_port`, `require_peer_auth`, `addr_history_index`, `witness_external` / `storage_external` (booleans, default false — see "Build" above), `network_file`, `ch_port`, and the p2p tuning keys (`moniker`, `send_rate`, `recv_rate`, `dial_timeout`, `handshake_timeout`, …).
 
 **WebSocket entry (browsers — web wallet / Nodus Connect), off by default.**
 `"ws_port": 4005` opens a plain WebSocket listener of the client port on
@@ -494,27 +494,18 @@ nodus_client_config_t cfg = { .servers = {{"203.0.113.10", 4001}}, .server_count
 nodus_client_init(&client, &cfg, &identity);   /* identity: the caller's nodus_identity_t */
 nodus_client_connect(&client);                  /* KEM handshake + AES-256-GCM */
 
-/* Store a value — the caller signs it with Dilithium5 */
-nodus_client_put(&client, &key, data, data_len, type, ttl, vid, seq, &sig);
+/* Store a record — the caller builds and signs it (kad_record_sign, ML-DSA-87);
+ * the result says STORED / STALE / NOT STORED / REFUSED / COULD NOT */
+nodus_dput_result_t put_res;
+nodus_client_dput(&client, &rec, timeout_ms, &put_res);
 
-/* Read one value / every value stored under a key */
-nodus_client_get(&client, &key, &val);
-nodus_client_get_all(&client, &key, &vals, &count);
+/* Read one or several keys (up to 8 per call); one result per request */
+nodus_dget_result_t get_res[8];
+nodus_client_dget(&client, reqs, n, now, timeout_ms, get_res);
+nodus_dget_results_free(get_res, n);
 
-/* Batch read, batch count */
-nodus_client_get_batch(&client, keys, key_count, &results, &result_count);
-nodus_client_count_batch(&client, keys, key_count, &my_fp, &counts, &count_n);
-
-/* Subscribe to key changes, presence query */
-nodus_client_listen(&client, &key);
+/* Presence query */
 nodus_client_presence_query(&client, fps, fp_count, &presence);
-
-/* Media: chunked put, metadata + chunk get */
-nodus_client_media_put(&client, content_hash, chunk_index, chunk_count, total_size,
-                       media_type, encrypted, ttl, chunk, chunk_len, &sig,
-                       &complete, progress_cb, progress_user_data);
-nodus_client_media_get_meta(&client, content_hash, &meta);
-nodus_client_media_get_chunk(&client, content_hash, chunk_index, &chunk_out, &chunk_out_len);
 
 nodus_client_close(&client);
 ```
@@ -588,9 +579,10 @@ Source: `src/circuit/`
 | [Mempool & Block Time](docs/MEMPOOL_BLOCK_TIME.md) | Mempool, block timing, witness rounds |
 | [Bootstrap](docs/BOOTSTRAP.md) | Node bootstrap procedure |
 | [Circuit Protocol](docs/CIRCUIT_PROTOCOL.md) | Circuit relay protocol specification |
-| [Replication Issues](docs/REPLICATION_ISSUES.md) | Known replication issues and fixes |
-| [DNA Nodus Deployment](../messenger/docs/DNA_NODUS.md) | Full deployment guide |
-| [DHT System](../messenger/docs/DHT_SYSTEM.md) | DHT architecture |
+| [DHT](docs/DHT.md) | The DHT: records, lookup, storing, reading, keeping copies, messages, limits |
+| [Replication Issues (archived)](docs/archive/REPLICATION_ISSUES.md) | Replication issues of the old DHT, kept for history |
+| [DNA Nodus Deployment (retired)](../messenger/docs/DNA_NODUS.md) | Describes the retired messenger on the old DHT |
+| [DHT System (retired)](../messenger/docs/DHT_SYSTEM.md) | Describes the retired messenger on the old DHT; the present text is [docs/DHT.md](docs/DHT.md) |
 | [P2P Architecture](../messenger/docs/P2P_ARCHITECTURE.md) | Transport layer |
 
 ---

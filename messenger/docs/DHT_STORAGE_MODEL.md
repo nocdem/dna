@@ -1,5 +1,7 @@
 # DHT Storage Model
 
+> **2026-12-22:** this document describes the retired messenger on the old DHT (values with `put`, `get`, `get_all`, `listen`). That DHT was replaced by a Kademlia DHT with signed records and different client messages (`dput`, `dget`); the present text is [../../nodus/docs/DHT.md](../../nodus/docs/DHT.md). The body below is not updated.
+
 **Last Updated:** 2026-08-27 (constants/salt pass)
 **Version:** Library v0.11.18 | Nodus v0.19.19
 **Status:** Verified from source code (2026-04-10); constants re-verified 2026-08-27

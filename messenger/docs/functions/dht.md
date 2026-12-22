@@ -9,6 +9,8 @@ Domain-layer DHT wrappers used by the messenger for offline messaging, groups, p
 > - Need PUT/GET on an arbitrary key? Use `nodus_ops_put()` / `nodus_ops_get()` from `dht/shared/nodus_ops.h`.
 > - Need LISTEN on a key? Use `nodus_ops_listen()` / `nodus_ops_listen_v2()`.
 > - Need chunked large values / media? Use `nodus_ops_media_put()` / `nodus_ops_media_get()` (replaces the removed `dht_chunked_*`).
+>
+> **2026-12-22:** the three pointers above and the sections 9 to 13 describe the retired messenger and its `nodus_ops_*` layer over the old client calls (`put`, `get`, `get_all`, `get_batch`, `cnt_batch`, `listen`, media), which were removed from the Nodus client together with the old DHT. The present client calls, `dput` and `dget`, and the records are in section 15 below and in `nodus/docs/DHT.md`.
 
 ---
 
@@ -453,7 +455,7 @@ Decision `docs/plans/decisions/2026-10-01-nodus-component-split.md` items 7 (UDS
 
 ### 12.9 Nodus server DHT half — component split S4 (`nodus/src/dht/nodus_dht.h`, `nodus/src/server/nodus_dht_backend.h`)
 
-The nodus server's own DHT / storage half (routing table, lookups, replication, republish, hinted handoff, listen subscriptions, batch forward, `nodus.db`, `channels.db`) has its own state `nodus_dht_t` and API (`nodus_dht_*`, `nodus_dht_backend_*`, `nodus_server_dht_host`) since split S4; `nodus_server_replicate_value` / `_media_chunk` and `nodus_server_bf_*` are now `nodus_dht_replicate_value` / `_media_chunk` and `nodus_dht_bf_*`, and the media handlers moved to `nodus/src/dht/nodus_dht_media.h` with `(nodus_dht_t *dht, int slot, …)` signatures. Server-side only — the client SDK (`nodus.h`) and `nodus_ops` are unchanged. Entries: `ledger.md` §20. Narrative: `nodus/docs/ARCHITECTURE.md` §10 "Component split", S4.
+**Superseded 2026-12-22:** the `nodus_dht_t` state and `nodus_dht_*` API named here were removed with the old DHT; the seam that remains (origins, host view, backend door) is listed in `ledger.md` §20 and the DHT itself is `nodus/docs/DHT.md`. History follows. The nodus server's own DHT / storage half (routing table, lookups, replication, republish, hinted handoff, listen subscriptions, batch forward, `nodus.db`, `channels.db`) has its own state `nodus_dht_t` and API (`nodus_dht_*`, `nodus_dht_backend_*`, `nodus_server_dht_host`) since split S4; `nodus_server_replicate_value` / `_media_chunk` and `nodus_server_bf_*` are now `nodus_dht_replicate_value` / `_media_chunk` and `nodus_dht_bf_*`, and the media handlers moved to `nodus/src/dht/nodus_dht_media.h` with `(nodus_dht_t *dht, int slot, …)` signatures. Server-side only — the client SDK (`nodus.h`) and `nodus_ops` are unchanged. Entries: `ledger.md` §20. Narrative: `nodus/docs/ARCHITECTURE.md` §10 "Component split", S4.
 
 ### 12.10 Plain TCP listener on Windows (`nodus/src/transport/nodus_tcp.h`, 2026-10-16)
 
@@ -560,7 +562,7 @@ compiling the matching I/O file already compiles (`dht_lib`, the fuzz targets,
 
 ---
 
-## 15. Nodus Connect thin core (`web-wallet/connect/`, NC-2) + strict nodus reads
+## 15. Nodus Connect thin core (`web-wallet/connect/`, NC-2) + the client calls of the new DHT
 
 **Not part of libdna.** The web thin core (Web Connect design rev 5 §1.4,
 package NC-2) is a separate C library under `web-wallet/connect/`, compiled to
@@ -569,46 +571,32 @@ WebAssembly by `web-wallet/scripts/build-connect-wasm.sh` and natively by
 `dna_api.c` and `dht/client/dna_profile.c` as-is. Full contracts: the header
 `web-wallet/connect/nc_core.h`.
 
-**Nodus client additions** (`nodus/src/client/nodus_client_strict.h`,
-defined in `nodus/src/client/nodus_client.c`; `nodus_client_get` /
-`nodus_client_get_all` unchanged):
+**Nodus client calls on the new DHT** (`nodus/include/nodus/nodus.h`; messages and codes in `nodus/docs/DHT.md`, section 9). Since 2026-12-22 these replace every earlier client call (`nodus_client_put`, `get`, `get_all`, `get_batch`, `get_batch_ex`, `cnt_batch`, `listen`, `unlisten`, the media calls, and `nodus_client_strict.h` with `get_strict`, `get_all_strict`, `get_owner`, `get_all_page`, `get_all_page_strict`, `get_all_page_strict_many`, `reply_value_shape`), which no longer exist:
 
 | Function | Description |
 |----------|-------------|
-| `int nodus_client_reply_value_shape(const uint8_t *raw, size_t raw_len, nodus_reply_value_shape_t *out)` | Pure walk of a raw tier-2 reply: does `"r"` carry `"val"` / `"vals"`, how many items. 0 / -1 |
-| `int nodus_client_get_strict(nodus_client_t*, const nodus_key_t*, nodus_value_t **val_out)` | GET; a `"val"` that did not decode → `NODUS_ERR_PROTOCOL_ERROR`, never `NODUS_ERR_NOT_FOUND` (design §6.4 F1) |
-| `int nodus_client_get_all_strict(nodus_client_t*, const nodus_key_t*, nodus_value_t ***vals_out, size_t *count_out, size_t *undecodable_out)` | GET_ALL; decoded values + the count of items that did not decode |
-
-Strict getters answer an error frame without a valid code (0, absent, > INT_MAX) as `NODUS_ERR_PROTOCOL_ERROR` (DHT Package A, 2026-10-01); the lenient getters are unchanged.
-
-**DHT Package A client additions** (`nodus/include/nodus/nodus.h`, defined in `nodus/src/client/nodus_client.c`; existing functions unchanged):
-
-| Function | Description |
-|----------|-------------|
-| `int nodus_client_get_owner(nodus_client_t*, const nodus_key_t *key, const nodus_key_t *owner_fp, nodus_value_t **val_out)` | GET filtered to one owner's newest row (sends `own`). 0 / `NODUS_ERR_NOT_FOUND` / `NODUS_ERR_UNAVAILABLE` (node could not look, or an old node returned another owner's row) / `NODUS_ERR_PROTOCOL_ERROR` (row of another key or bad error frame) |
-| `int nodus_client_get_all_page(nodus_client_t*, const nodus_key_t *key, const nodus_key_t *owner_fp, const nodus_dht_page_cursor_t *after, nodus_value_t ***vals_out, size_t *count_out, bool *more_out, nodus_dht_page_cursor_t *cursor_out, bool *legacy_out)` | Paged GET_ALL (`pg`, `after`, optional `own`); re-filters key / owner / cursor; `legacy_out` = the node predates paging (completeness unknown; an empty legacy page → `NODUS_ERR_UNAVAILABLE`) |
-| `int nodus_client_get_all_page_strict(nodus_client_t*, const nodus_key_t *key, const nodus_key_t *owner_fp, const nodus_dht_page_cursor_t *after, nodus_value_t ***vals_out, size_t *count_out, bool *more_out, nodus_dht_page_cursor_t *cursor_out, bool *legacy_out, size_t *undecodable_out)` | Same request and `more` / `next` / cursor checks as `nodus_client_get_all_page`, for a caller that classifies rows itself (Nodus Connect `nc_read_all`): rows of another key / owner are RETURNED; rows outside the page bounds are dropped and counted into `undecodable_out` together with `"vals"` items that did not decode (raw reply, as `get_all_strict`); an empty legacy reply is 0 / count 0 / `legacy_out` true (caller decides). `undecodable_out` required (NULL → -1) |
-| `int nodus_client_get_all_page_strict_many(nodus_client_t*, nodus_page_req_t *reqs, size_t n)` | `nodus_client_get_all_page_strict` for `n` ≤ `NODUS_CLIENT_PAGE_PIPELINE_MAX` (8) keys, PIPELINED (every frame sent before the first reply is awaited; NOT a `get_batch`). `nodus_page_req_t`: in `key` / `owner_fp` / `after`, out `rc` / `vals` / `count` / `more` / `cursor` / `legacy` / `undecodable` — per item exactly the single strict call's answer (`NODUS_ERR_TIMEOUT` measured from that item's own send); replies matched by txn. 0 = every `rc` set (all -1 when not ready); -1 = NULL `reqs`, `n` 0 or > 8, or a NULL key — nothing sent. Caller frees each `vals` |
-| `int nodus_client_get_batch_ex(nodus_client_t*, const nodus_key_t *keys, int key_count, nodus_batch_result_t **results_out, int *result_count_out, bool *unavail_out)` | As `nodus_client_get_batch` plus a per-key "could not look" flag (`"u"`); refuses a reply whose entry count or keys do not match the request |
-
+| `int nodus_client_dput(nodus_client_t *client, const kad_record_t *rec, int timeout_ms, nodus_dput_result_t *out)` | Store one signed record (`kad_record_sign` builds it). Returns 0 when an answer arrived, `NODUS_ERR_TIMEOUT`, `NODUS_ERR_PROTOCOL_ERROR`, a node error code (`out->node_error`) or -1 (nothing sent); every non-zero return leaves `outcome` COULD NOT. `out`: `outcome` (STORED / STALE / NOT_STORED / REFUSED / COULD_NOT), `stored_by`, `asked`, `reason`, `has_newer_seq`, `newer_seq`, `node_error`. COULD NOT is the zero value and means no answer; it is never read as STORED |
+| `int nodus_client_dget(nodus_client_t *client, const nodus_dget_req_t *reqs, size_t n, uint64_t now, int timeout_ms, nodus_dget_result_t *out)` | Read `n` keys (1 to 8) in one frame; returns 0 when every get got an answer frame, `NODUS_ERR_TIMEOUT` when some got none, a node error code, or -1 (nothing sent); one `out[i]` per request, all initialised also on failure: `outcome` (FOUND / EMPTY / UNAVAILABLE / COULD_NOT), `usable`, `asked`, `reason`, `node_error`, `recs`, `count`, `expired`, `more`, `next`, `frame`. Records that are not authentic, not what was asked for, or ended by `now` are not returned as FOUND |
+| `void nodus_dget_results_free(nodus_dget_result_t *out, size_t n)` | Free what `nodus_client_dget` filled in; safe on a zeroed array |
 **Thin core library** (`web-wallet/connect/nc_core.h`):
 
 | Function | Description |
 |----------|-------------|
 | `int nc_keys_from_words(const char *words, nc_keys_t *out)` / `void nc_keys_wipe(nc_keys_t*)` | Words → ML-DSA-87 identity, round-3 Kyber, ML-KEM-1024 (the app's derivation) |
-| `void nc_classify_one(int rc, nodus_value_t*, const nodus_key_t *key, const nodus_key_t *expect_owner, nc_read_t*)` | R0, pure: FOUND / EMPTY / UNREADABLE(why) |
-| `void nc_read_one(const nc_ctx_t*, const nodus_key_t*, const nodus_key_t *expect_owner, nc_read_t*)` / `void nc_read_clear(nc_read_t*)` | no owner: strict GET + classify; with an owner: the owner-filtered paged `nc_read_all` and one row (by `nc_row_before`), UNREADABLE if an undecodable / bad-signature / wrong-key item came with it, `foreign` = rows of other owners |
-| `bool nc_row_before(const nodus_value_t *a, const nodus_value_t *b)` | the single-GET order: EXCLUSIVE first, then highest seq, then lowest value_id |
-| `void nc_classify_all(int rc, nodus_value_t **vals, size_t count, size_t undecodable, const nodus_key_t *key, const nodus_key_t *owners, size_t n_owners, nc_read_all_t*)` | R0 for GET_ALL, pure; FOUND is always partial |
-| `void nc_read_all(const nc_ctx_t*, const nodus_key_t*, const nodus_key_t *owners, size_t n_owners, nc_read_all_t*)` / `void nc_read_all_clear(nc_read_all_t*)` | paged GET_ALL (`nodus_client_get_all_page_strict`): one loop, or one per owner with `own`; ≤ `NC_READ_MAX_PAGES` (8) pages per loop; page error / empty legacy reply → UNREADABLE; pages left → owner-filtered UNREADABLE(`too_large`), owner-less `truncated`; then `nc_classify_all` |
-| `int nc_read_owner_many(const nc_ctx_t*, const nodus_key_t *keys, const nodus_key_t *owners, size_t n, nc_read_t *outs)` | `nc_read_one(keys[i], owners[i])` for `n` ≤ `NC_READ_MANY_MAX` (8) keys, the same read and rules per key; first pages pipelined `NC_READ_PIPELINE` (4) at a time (`nodus_client_get_all_page_strict_many`), later pages sequential per key; cancel checked before every wave and page. `NC_OK` / `NC_ERR_ARG` |
-| `int nc_put(const nc_ctx_t*, const nodus_key_t*, const uint8_t*, size_t, nodus_value_type_t, uint32_t ttl, uint64_t value_id)` | one signed PUT (the `nodus_ops.c do_put` shape) |
-| `void nc_key_str(const char*, nodus_key_t*)` / `void nc_key_bytes(const uint8_t*, size_t, nodus_key_t*)` / `int nc_fp_parse(const char*, nodus_key_t*)` | DHT key hashing (string / bytes), fingerprint parse |
+| `int nc_addr_key(const nc_addr_t *a, nodus_key_t *key_out)`; `int nc_addr_profile(const char *fp, nc_addr_t *a)`, `nc_addr_contactlist`, `nc_addr_requests`, `nc_addr_salt`, `nc_addr_outbox`, `nc_addr_ack`, `nc_addr_group_owned`, `nc_addr_group_bucket` | Where a record lives: kind (OWNED / OPEN), 64-byte label (SHA3-512 of the strings in `nodus/docs/DHT.md` section 15) and writer. 0, or -1 for an argument that does not parse |
+| `void nc_classify_get(int rc, const nodus_dget_result_t *r, nc_read_t *out)` | Pure: FOUND / EMPTY / UNREADABLE(why) from one `dget` answer; the best record by the selection rule becomes `out->value`. Only EMPTY and FOUND can open a write |
+| `void nc_read_one(const nc_ctx_t*, const nc_addr_t*, nc_read_t*)` / `void nc_read_clear(nc_read_t*)` | One record at an address: one `dget`. OWNED: the owner's record; OPEN: the entry of `a->who` only |
+| `int nc_read_owner_many(const nc_ctx_t*, const nc_addr_t *addrs, size_t n, nc_read_t *outs)` | `nc_read_one` for `n` ≤ `NC_READ_MANY_MAX` (8) addresses in ONE `dget` frame. `NC_OK` / `NC_ERR_ARG` |
+| `void nc_read_open(const nc_ctx_t*, const nc_addr_t*, nc_page_fn fn, void *user, nc_open_t *out)` | Read an OPEN key page by page (`more`, `next`), at most `NC_READ_MAX_PAGES` (64) pages; rows are borrowed inside the callback; a read cut short is UNREADABLE, never EMPTY |
+| `int nc_put(const nc_ctx_t*, const nc_addr_t*, const uint8_t *body, size_t body_len, uint64_t end, uint64_t base_seq, nc_put_t *res)` | One signed store under the own identity; sequence number = greater of the clock, `base_seq` + 1 and the highest this library signed for the key + 1; no STALE handling |
+| `int nc_put_blind(const nc_ctx_t*, const nc_addr_t*, const uint8_t *body, size_t body_len, uint64_t end, nc_put_t *res)` | `nc_put` for a body that does not depend on what the key holds; on STALE reads the own record once and signs the same body again (at most one retry) |
+| `int nc_withdraw(const nc_ctx_t*, const nc_addr_t*, bool *nothing, nc_put_t *res)` | Withdraw the own entry: an empty body with the same end, numbered above it; the record is read first. Unreadable → `NC_ERR_UNREADABLE`, nothing written |
+| `int nc_fp_parse(const char *hex, nodus_key_t *out)` | 128 lowercase hex → `nodus_key_t`. 0 / -1 |
 | `const char *nc_why_str(nc_why_t)` / `const char *nc_outcome_str(nc_outcome_t)` | names |
 | `void nc_profile_read(const nc_ctx_t*, const char *fp, nc_read_t*, dna_unified_identity_t**, nc_peer_t*)` | R1 read + the app's record checks |
-| `int nc_profile_publish(const nc_ctx_t*, const char *patch_json, nc_profile_result_t*)` | R1 update / Q1-gated create, EXCLUSIVE |
-| `int nc_request_build(const nc_keys_t*, const char *recipient_fp, const char *message, const uint8_t *salt, uint8_t **out, size_t *out_len)` | R2 request bytes, signed over `dht_contact_request_signing_preimage` (NC-1b), checked with the codec's verify |
-| `int nc_request_send(...)` / `int nc_request_accept(...)` / `int nc_request_cancel(...)` | R2 PUTs (send, the app's ACCEPT, cancel) |
+| `int nc_profile_publish(const nc_ctx_t*, const char *patch_json, nc_profile_result_t*)` | R1 update / Q1-gated create; stores the OWNED record `profile` with end "no end" when `ctx->named`, else `NC_LIFE_LIMIT_SEC` from now; STALE reads and signs again once |
+| `int nc_request_build(const nc_keys_t*, const char *recipient_fp, const char *message, const uint8_t *salt, uint64_t now, uint8_t **out, size_t *out_len)` | R2 request bytes, signed over `dht_contact_request_signing_preimage` (NC-1b), checked with the codec's verify |
+| `int nc_request_send(const nc_ctx_t*, const char *recipient_fp, const char *message, const uint8_t *salt, nc_put_t *put)` / `int nc_request_accept(const nc_ctx_t*, const char *requester_fp, const uint8_t *salt_or_null, nc_put_t *put)` / `int nc_request_cancel(const nc_ctx_t*, const char *recipient_fp, nc_put_t *put)` | R2 stores into the OPEN request box (ends 7 days from now): send, the app's ACCEPT, cancel (= withdraw: empty body, same end). `NC_OK` when STORED (a withdrawal also when nothing was there); `NC_ERR_NOT_STORED` (-5) when the node answered but not STORED |
 | `int nc_requests_fetch(const nc_ctx_t*, nc_requests_t*)` / `void nc_requests_clear(nc_requests_t*)` | R2 inbox |
 | `int nc_salt_read(const nc_ctx_t*, const nc_peer_t*, nc_salt_read_t*)` / `void nc_salt_read_clear(nc_salt_read_t*)` | R3 read |
 | `nc_salt_choice_t nc_salt_choose(const uint8_t *local, const uint8_t *dht, uint8_t chosen[32], bool *republish_wanted)` | R3 reconcile rule, pure |
@@ -616,11 +604,12 @@ Strict getters answer an error frame without a valid code (0, absent, > INT_MAX)
 | `int nc_salt_sync(const nc_ctx_t*, const nc_peer_t*, const uint8_t *local_or_null, nc_salt_sync_t*)` / `void nc_salt_sync_clear(nc_salt_sync_t*)` | R3 read + reconcile + gated publish: UNREADABLE / FOUND-without-usable-salt / EMPTY-for-a-restored-identity → WAIT, no write |
 | `void nc_contactlist_read(const nc_ctx_t*, nc_contactlist_t*)` / `void nc_contactlist_clear(nc_contactlist_t*)` | R4 read: R0 (owner = own fp) + `dht_contactlist_blob_parse` + self-Seal decode + authorship + JSON parse; any record failure = UNREADABLE(bad_record) |
 | `int nc_contactlist_build(const nc_keys_t*, const nc_contact_t*, size_t, uint64_t timestamp, uint8_t **out, size_t *out_len)` | R4 value as `dht_contactlist_publish` builds it (JSON, ML-DSA-87, self-Seal round-3, `dht_contactlist_blob_encode`), read back before it is returned |
-| `int nc_contactlist_add(const nc_ctx_t*, const nc_contact_t *add, size_t n_add, nc_list_result_t*)` | R4 merge-only add into the list read in the same call; EXCLUSIVE, ttl 0, own value_id; UNREADABLE / EMPTY-for-a-restored-identity → WAIT |
-| `int nc_outbox_build(...)` / `int nc_outbox_publish(...)` | R5 day blob (2-recipient Seal, alg all-or-nothing) + PUT |
+| `int nc_contactlist_add(const nc_ctx_t*, const nc_contact_t *add, size_t n_add, nc_list_result_t*)` | R4 merge-only add into the list read in the same call; stored as the OWNED record `contactlist` (end "no end" when `ctx->named`, else `NC_LIFE_LIMIT_SEC`; `n_add` 0 allowed with `ctx->renew_list`); UNREADABLE / EMPTY-for-a-restored-identity → WAIT |
+| `int nc_outbox_build(...)` / `int nc_outbox_publish(...)` | R5 day blob (2-recipient Seal, alg all-or-nothing); publish stores it as the OWNED record `nc_addr_outbox` ending 7 days from now |
 | `int nc_outbox_fetch_day(const nc_ctx_t*, const nc_peer_t*, const uint8_t salt[32], uint64_t day, const uint8_t *skip_blob, nc_inbox_t*)` / `void nc_inbox_clear(nc_inbox_t*)` | R5 one bucket + authorship gate; `skip_blob` (nullable, 32 B) = the bucket's SHA3-256 already stored → not decoded (`unchanged`) |
 | `int nc_outbox_fetch_days(const nc_ctx_t*, const nc_peer_t*, const uint8_t salt[32], const nc_outbox_day_req_t *days, size_t n, nc_inbox_t *outs, int *rcs)` | R5 up to 8 buckets of one peer: reads via `nc_read_owner_many`, then each day through `nc_outbox_fetch_day`'s own post-read code; `outs[i]` / `rcs[i]` = that day's single-call answer |
-| `int nc_ack_publish(const nc_ctx_t*, const char *peer_fp, const uint8_t salt[32])` / `void nc_ack_read(..., nc_read_t*, uint64_t *ack_ts)` | R5 ACK (value via `dht_ack_value_encode` / `_decode`, NC-1b) |
+| `int nc_ack_publish(const nc_ctx_t*, const char *peer_fp, const uint8_t salt[NC_SALT_LEN], uint64_t ack_ts, nc_put_t *put)` / `void nc_ack_read(const nc_ctx_t*, const char *peer_fp, const uint8_t salt[NC_SALT_LEN], nc_read_t *raw, uint64_t *ack_ts)` | R5 ACK: the recipient's OWNED record, value exactly 8 bytes (`dht_ack_value_encode` / `_decode`, NC-1b); a watermark, not a list |
+| `int nc_own_set(int named, const char *floor_dec, int renew_list)` | wasm export (`nc_wasm.c`): whether the account has a chain name, the lowest own-profile sequence number (decimal) and whether the list is to be renewed; no network, outside the operation bracket |
 | `int nc_servers_parse(const char *json, nc_servers_t*, char *why, size_t why_len)` | embedded server list (`nodus-connect-servers` v1, `kind`-tagged entries) |
 
 The WebAssembly exports (`nc_unlock`, `nc_profile_get`, `nc_outbox_send`, …)

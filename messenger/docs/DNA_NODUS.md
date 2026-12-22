@@ -1,5 +1,7 @@
 # DNA Nodus - Post-Quantum DHT Network
 
+> **2026-12-22:** this document describes the retired messenger on the old DHT (values with `put`, `get`, `get_all`, `listen`). That DHT was replaced by a Kademlia DHT with signed records and different client messages (`dput`, `dget`); the present text is [../../nodus/docs/DHT.md](../../nodus/docs/DHT.md). The body below is not updated.
+
 **Version reported at last sync:** Nodus v0.19.19 | **Last Updated:** 2026-08-27
 
 > **Reference scope (2026-11-13):** The network topology, PBFT/mempool

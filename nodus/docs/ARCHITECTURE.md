@@ -36,8 +36,8 @@ built from the ground up for post-quantum security.
 - CBOR wire protocol with custom encoder/decoder (no external CBOR library)
 - Heartbeat-based cluster membership
 - Consistent hash ring for channel-to-node assignment
-- Client SDK with auto-reconnect, multi-server failover, and real-time push
-- SQLite persistent storage with TTL-based expiry
+- Client SDK with auto-reconnect and multi-server failover
+- SQLite persistent storage (`dht.db`) with a signed end time per record
 
 **Scale:** ~17,000+ lines of C across 32 source files and 15 test files. External
 dependencies: OpenSSL (random bytes), SQLite (storage), and json-c (server config parsing).
@@ -58,7 +58,7 @@ Nodus uses a two-tier protocol architecture:
 │   │   App   │  │   App   │  │   App   │                      │
 │   └────┬────┘  └────┬────┘  └────┬────┘                      │
 │        │            │            │     Tier 2 (TCP 4001)      │
-│        │    Dilithium5 Auth      │     PUT/GET/LISTEN         │
+│        │    Dilithium5 Auth      │     dput / dget            │
 │        ▼            ▼            ▼                            │
 ├──────────────────────────────────────────────────────────────┤
 │                     NODUS CLUSTER                            │
@@ -66,16 +66,16 @@ Nodus uses a two-tier protocol architecture:
 │   │ nodus-01 │◄─┤ nodus-02 │◄─┤ nodus-03 │                  │
 │   │  (US-1)  │─►│  (EU-1)  │─►│  (EU-2)  │                  │
 │   └──────────┘  └──────────┘  └──────────┘                   │
-│        Tier 1: UDP 4000 (Kademlia) + TCP 4002 (replication)  │
+│        Tier 1: UDP 4000 (heartbeat) + TCP 4002 (DHT, see DHT.md) │
 │        TCP 4003: Channel system (PRIMARY/BACKUP per channel) │
-│        Cluster heartbeat + hash ring + value replication        │
+│        Cluster heartbeat + hash ring + DHT (8 closest nodes) │
 └──────────────────────────────────────────────────────────────┘
 ```
 
-- **Tier 1 (T1)** — Server-to-server: Kademlia routing (UDP), value replication (TCP),
-  Cluster heartbeats (UDP)
-- **Tier 2 (T2)** — Client-to-server: authentication, DHT operations, channel messaging,
-  real-time push notifications (all TCP)
+- **Tier 1 (T1)** — Server-to-server: cluster heartbeats (UDP `ping` / `pong`). The DHT's
+  server-to-server messages travel in the encrypted TCP 4002 session ([DHT.md](DHT.md))
+- **Tier 2 (T2)** — Client-to-server: authentication, DHT operations (`dput`, `dget`), channel messaging
+  (all TCP)
 - **Tier 3 (T3)** — historical name of the DNAC witness transport; now the witness consensus runs on TCP 4004 as the ported cometbft p2p layer (no ND/CBOR tier-3 envelope)
 
 ### Directory Structure
@@ -89,9 +89,11 @@ nodus/
 │   └── nodus.h                # Public client SDK API
 ├── src/
 │   ├── core/
-│   │   ├── nodus_value.c      # DHT value create/sign/verify/serialize
-│   │   ├── nodus_routing.c    # Kademlia routing table (512 buckets × k=8)
-│   │   └── nodus_storage.c    # SQLite persistent value storage
+│   │   └── nodus_map_keys.h   # strict CBOR map-key helper (every key once)
+│   ├── kad/                   # the DHT (see DHT.md): kad_record (record bytes, signature, checks),
+│   │   │                      #   kad_store (dht.db), kad_routing, kad_lookup, kad_wire (4002 messages),
+│   │   │                      #   kad_client_wire (dput / dget), kad_node (+ _client, _keep), kad_host
+│   │   │                      #   (glue to sessions, role list, first contacts), kad_transport
 │   ├── protocol/
 │   │   ├── nodus_cbor.c       # Custom CBOR encoder/decoder
 │   │   ├── nodus_wire.c       # Wire frame format ("ND" + version + length)
@@ -142,14 +144,10 @@ nodus/
 │   │   (src/bft/ — the T1 Tendermint core of 2026-09-08 — was DELETED in R2,
 │   │    2026-09-11, as a second implementation of what the cometbft port
 │   │    under shared/dnac/cmt_*.c provides; see "cometbft literal port" below)
-│   ├── dht/                   # the DHT / storage half (split S4; includes no server header —
-│   │   │                      #   test_dht_linked)
-│   │   ├── nodus_dht.h        # its state (nodus_dht_t), its view of core (nodus_dht_host_t),
-│   │   │                      #   origins, session shadows, the core -> DHT entry points
-│   │   ├── nodus_dht_server.c # DHT handlers, lookup engine, batch forward, replication,
-│   │   │                      #   republish, hinted handoff, subscriptions, ticks, lifecycle
-│   │   │                      #   (moved out of nodus_server.c by split S4)
-│   │   └── nodus_dht_media.c/h # m_put / m_meta / m_chunk handlers (was server/nodus_media_handler.c/h)
+│   ├── dht/                   # the seam between the server core and the DHT (split S4; includes no
+│   │   │                      #   server header — test_dht_linked)
+│   │   ├── nodus_dht.h        # its view of core (nodus_dht_host_t), origins, the core -> DHT entry points
+│   │   ├── nodus_dht_ipc.h/.c # the core <-> nodus-storage IPC (split S5b); nodus_dht_ipc_wire.c
 │   ├── server/
 │   │   ├── nodus_server.c     # Server event loop, auth, sessions, presence, circuits, 4002
 │   │   │                      #   handshake, cluster heartbeat, status; the host side of the DHT seam
@@ -191,9 +189,9 @@ nodus/
 │   ├── test_cbor.c            # CBOR encoder/decoder tests
 │   ├── test_tier1.c           # T1 protocol tests
 │   ├── test_tier2.c           # T2 protocol tests
-│   ├── test_value.c           # Value create/sign/verify tests
-│   ├── test_routing.c         # Routing table tests
-│   ├── test_storage.c         # SQLite storage tests
+│   ├── test_kad_*.c           # the DHT: record, store, routing, lookup, wire, node, replication,
+│   │                          #   faults, ipc, client (kad_net.c/h, kad_sim.c/h are their test network)
+│   ├── test_partial_wipe.c    # the start-up check of the data directory
 │   ├── test_identity.c        # Identity generation tests
 │   ├── test_identity_load_or_create.c # Server identity start-up rule: create only when neither key file exists
 │   ├── test_hashring.c        # Hash ring tests
@@ -362,28 +360,26 @@ repeated key is always a malformed or hostile frame. The decoders refuse it
 | `nodus_t2_decode`, `nodus_t1_decode` | Every map — the top level, `"a"`, `"r"` and each array-entry map (batch, counts, posts, channels, presence, servers, ring, peer list) — accepts each text key once; a repeat fails the whole decode (`-1`). A map with more than `NODUS_MAP_MAX_KEYS` (64) text keys is refused, so the check is always complete. |
 | `nodus_t2_decode` (cross-map) | A heap field reachable from two maps is written once per frame: `batch_*` (`"ks"` in `"a"` / `"batch"` / `"counts"`), `pq_*` (`"fps"` / `"ps"`), `data` (`"d"` in `"a"` / `"r"`), `value` (`"val"` in `"a"` / `"r"`). A second writer fails the decode, so each count (`batch_key_count`, `pq_count`, …) describes the allocation it counts. An allocation failure fails the decode too. |
 | `nodus_t1_decode` | `"target"` and `"k"` fill one field — both in one `"a"` is refused. A malformed `"nodes"` list fails the decode. |
-| `nodus_value_deserialize` | Refuses a repeated key, a non-NULL `*val_out` (nothing allocated, pointer untouched), and any `"type"` outside {1, 2, 3} — see §6. |
+| `nodus_value_deserialize` (history, removed 2026-12-22) | Refused a repeated key and any `"type"` outside {1, 2, 3}. Records of the DHT are decoded by `kad_record_decode`, which accepts each field exactly once ([DHT.md](DHT.md), section 2.5). |
 | Client `nodus_client_dnac_*` reply decoders | Each key of the `"r"` map once (a repeat → `NODUS_ERR_PROTOCOL_ERROR`, result freed); entry writes bounded by the array actually allocated; a server `"count"` is informational — `result.count` is always the decoded length. `cc_collect`, `v3_block` and `balance` decoders already worked this way (`v3d_keys_t`). |
 
 Every `-1` from `nodus_t2_decode` / `nodus_t1_decode` has already freed the
 message and left it zeroed, so a caller's own `*_msg_free()` afterwards is a
 no-op. Well-formed frames decode exactly as before; this is refusal of
 malformed input only, not a wire-format change. The shared helper is
-`nodus_map_key_once()` (`src/core/nodus_value.h`). Tests:
+`nodus_map_key_once()` (`src/core/nodus_map_keys.h`). Tests:
 `tests/test_decode_dupkey.c`, `tests/test_client_dup_array.c`.
 
 ---
 
 ## 4. Tier 1 Protocol — Server-to-Server
 
-Tier 1 handles inter-node communication for Kademlia routing and value replication.
+Tier 1 on UDP carries only the cluster heartbeat. The DHT's inter-node messages (find node, store, get, offer) are not tier 1: they are CBOR frames inside the encrypted TCP 4002 session and are described in [DHT.md](DHT.md), sections 8 and 13. (Until 2026-12-22 tier 1 also carried `fn`, `fn_r`, `sv`, `sv_ack`, `fv`, `fv_r`, `sub`, `unsub` and `ntf` for the old DHT; they were removed, and a node drops such a frame without closing the session.)
 
 ### Transport
 
-- **UDP** — Kademlia discovery (PING/PONG, FIND_NODE). Limited to 1400 bytes (safe MTU).
-- **TCP** — Value operations (STORE, FIND_VALUE). Required because a single serialized
-  `NodusValue` is ~7.3 KB (Dilithium5 public key 2592B + signature 4627B + data + metadata),
-  which exceeds UDP MTU.
+- **UDP** — cluster heartbeat only (`ping` / `pong`). Limited to 1400 bytes (safe MTU). No DHT message travels over UDP.
+- **TCP 4002** — every DHT message, inside the authenticated encrypted session.
 
 ### Message Types
 
@@ -391,19 +387,6 @@ Tier 1 handles inter-node communication for Kademlia routing and value replicati
 |--------|------|-----------|-------------|
 | `ping` | query | UDP | Heartbeat — includes sender's node_id |
 | `pong` | response | UDP | Heartbeat response — includes responder's node_id |
-| `fn` | query | UDP | FIND_NODE — find k closest nodes to target |
-| `fn_r` | response | UDP | NODES_FOUND — returns array of peer info |
-| `sv` | query | UDP/TCP | STORE_VALUE — replicate a signed value (rate-limited: 200/s) |
-| `sv_ack` | response | UDP | STORE acknowledgement |
-| `fv` | query | TCP | FIND_VALUE — retrieve value by key (rate-limited: 100/s) |
-| `fv_r` | response | TCP | VALUE_FOUND — returns value or closest nodes |
-| `sub` | query | TCP | SUBSCRIBE — watch a key for changes (*) |
-| `unsub` | query | TCP | UNSUBSCRIBE — stop watching a key (*) |
-| `ntf` | query | TCP | NOTIFY — push value change to subscriber (*) |
-
-(*) `sub`, `unsub`, and `ntf` are defined in the T1 protocol layer (`nodus_tier1.c`) but
-are not yet dispatched in the server. Inter-node value subscriptions currently use T2
-`listen`/`value_changed` via TCP replication.
 
 ### CBOR Field Reference
 
@@ -417,53 +400,9 @@ are not yet dispatched in the server. Inter-node value subscriptions currently u
 {"t": txn, "y": "r", "q": "pong", "r": {"id": <bytes[64]>}}
 ```
 
-**FIND_NODE** (`"q": "fn"`):
-```
-{"t": txn, "y": "q", "q": "fn", "a": {"target": <bytes[64]>}}
-```
-
-**NODES_FOUND** (`"q": "fn_r"`):
-```
-{"t": txn, "y": "r", "q": "fn_r", "r": {"nodes": [
-    {"id": <bytes[64]>, "ip": "1.2.3.4", "up": 4000, "tp": 4001}, …
-]}}
-```
-
-**STORE_VALUE** (`"q": "sv"`):
-```
-{"t": txn, "y": "q", "q": "sv", "a": {"val": <bytes(serialized NodusValue)>}}
-```
-
-The `val` field contains a CBOR-serialized `NodusValue` (see Section 6).
-
 ### Kademlia Routing
 
-- **Key space:** 512 bits (SHA3-512)
-- **Buckets:** 512 (one per bit of key space)
-- **Bucket size (k):** 8 nodes
-- **Parallel lookups (α):** 3
-- **DHT replication:** K=8 closest nodes (via `nodus_routing_find_closest()`)
-- **Channel replication (R):** 3 (via consistent hash ring, separate system)
-- **Distance metric:** XOR of 64-byte node IDs
-- **Stale threshold:** `NODUS_ROUTING_STALE_SEC` (3600s) — entries older than 1h excluded from `find_closest()`
-- **Bucket refresh:** Every `NODUS_BUCKET_REFRESH_SEC` (900s), stale buckets refreshed via FIND_NODE with random key (`nodus_key_random_in_bucket()`)
-
-**Bucket index** = count of leading zero bits in `XOR(self_id, peer_id)`. Peers with a
-longer common prefix (closer in key space) go into higher-numbered buckets.
-
-**Dead peer removal:** When the cluster module marks a peer DEAD (60s timeout), `nodus_routing_remove()` is called. Dead peers can recover via the PING handler calling `nodus_cluster_on_pong()`.
-
-**Eviction policy:** LRU — when a bucket is full, the least-recently-seen entry is replaced
-by the new peer.
-
-### Node Discovery Flow
-
-1. Server starts with seed nodes configured in `/etc/nodus.conf`
-2. Sends UDP PING to each seed node
-3. On PONG, learns the seed's real node_id (replaces IP-hash placeholder)
-4. Inserts seed into routing table
-5. Sends FIND_NODE(self_id) to discover nearby peers
-6. Iteratively queries returned peers until no closer nodes are found
+The routing table, the lookup and the joining of the DHT are in `src/kad/` and are described in [DHT.md](DHT.md), sections 3, 4 and 10: 512-bit keys, 512 buckets of 8 contacts, 3 requests at a time, only chain-role holders, contacts entered only after a pinned dial and an answer. The cluster's own membership (heartbeat, DEAD after 60 s) is section 8 below and does not feed the DHT table.
 
 ---
 
@@ -667,83 +606,16 @@ dispatcher uses the authenticated connection identity; it neither requires nor
 compares a request `"tok"`. Retained examples carrying that field show the legacy
 request shape, not a current authentication requirement.
 
+The DHT's client operations are the two messages `dput` (store one record) and `dget` (read 1 to 8 keys). Their fields, answers and error codes are in [DHT.md](DHT.md), section 9; they are not repeated here. The old operations `put`, `get`, `get_all`, `get_batch`, `cnt_batch`, `listen`, `unlisten` and the pushes `value_changed`, `put_ok`, `listen_ok` no longer exist; a node answers them with the error "unknown method".
+
 | Method | Direction | Description |
 |--------|-----------|-------------|
-| `put` | C→S | Store a signed value |
-| `get` | C→S | Retrieve latest value by key |
-| `get_all` | C→S | Retrieve all values for a key (all writers) |
-| `get_batch` | C→S | Batch get_all for N keys (max 32) in one request |
-| `cnt_batch` | C→S | Batch count + has_mine for N keys (no data transfer) |
-| `listen` | C→S | Subscribe to value changes on a key |
-| `unlisten` | C→S | Unsubscribe from a key |
+| `dput` | C→S | Store one signed record (answer: STORED / STALE / NOT STORED / REFUSED) |
+| `dget` | C→S | Read 1 to 8 keys, one answer frame per key (FOUND / EMPTY / UNAVAILABLE) |
 | `ping` | C→S | Keepalive |
 | `servers` | C→S | Get list of cluster nodes |
-| `put_ok` | S→C | PUT acknowledgement |
-| `result` | S→C | GET result (single value) |
-| `result` (multi) | S→C | GET_ALL result (value array) |
-| `result` (batch) | S→C | GET_BATCH result (per-key value arrays) |
-| `result` (counts) | S→C | CNT_BATCH result (per-key count + has_mine) |
-| `listen_ok` | S→C | LISTEN acknowledgement |
 | `pong` | S→C | Keepalive response |
-| `value_changed` | S→C | Push notification: watched key updated |
 | `error` | S→C | Error response with code and message |
-
-**PUT** (`"q": "put"`):
-```
-{"t": txn, "y": "q", "q": "put", "tok": <bytes[32]>, "a": {
-    "k": <bytes[64]>,        # SHA3-512 key hash
-    "d": <bytes>,            # Data payload
-    "type": <uint>,          # 1=ephemeral, 2=permanent
-    "ttl": <uint>,           # Seconds (0=permanent)
-    "vid": <uint64>,         # Value ID
-    "seq": <uint64>,         # Sequence number
-    "sig": <bytes[4627]>     # Dilithium5 signature
-}}
-```
-
-**GET** (`"q": "get"`):
-```
-{"t": txn, "y": "q", "q": "get", "tok": <bytes[32]>, "a": {"k": <bytes[64]>}}
-```
-
-**VALUE_CHANGED** (push, `"q": "value_changed"`):
-```
-{"t": 0, "y": "q", "q": "value_changed", "a": {
-    "k": <bytes[64]>,
-    "val": <bytes(serialized NodusValue)>
-}}
-```
-
-**GET_BATCH** (`"q": "get_batch"`) — v0.9.20+:
-```
-{"t": txn, "y": "q", "q": "get_batch", "tok": <bytes[32]>, "a": {
-    "ks": [<bytes[64]>, <bytes[64]>, ...]    # Array of key hashes (max 32)
-}}
-```
-Response:
-```
-{"t": txn, "y": "r", "q": "result", "r": {"batch": [
-    {"k": <bytes[64]>, "vs": [<serialized_value>, ...]},
-    {"k": <bytes[64]>, "vs": []},
-    ...
-]}}
-```
-
-**CNT_BATCH** (`"q": "cnt_batch"`) — v0.9.20+:
-```
-{"t": txn, "y": "q", "q": "cnt_batch", "tok": <bytes[32]>, "a": {
-    "ks": [<bytes[64]>, <bytes[64]>, ...],   # Array of key hashes (max 32)
-    "fp": <bytes[64]>                         # Caller fingerprint for has_mine check
-}}
-```
-Response:
-```
-{"t": txn, "y": "r", "q": "result", "r": {"counts": [
-    {"k": <bytes[64]>, "c": <uint>, "my": <bool>},
-    {"k": <bytes[64]>, "c": <uint>, "my": <bool>},
-    ...
-]}}
-```
 
 **ERROR** (`"y": "e"`):
 ```
@@ -782,7 +654,7 @@ before application dispatch; these old verbs do not bypass that outer layer.
 The legacy dispatcher allowed certain messages without tier-2 authentication:
 
 - `hello` / `auth` — the handshake itself
-- `sv` — inter-node DHT value replication (verified by value signature)
+- `sv` — inter-node DHT value replication (verified by value signature; the method no longer exists)
 - `ch_rep` — inter-node channel post replication
 
 All other methods return `NODUS_ERR_NOT_AUTHENTICATED` (code 1) if the session is not
@@ -826,52 +698,9 @@ signed 30/30, 7/7 identical. Tool and script: `tests/integration/stagef/bench_rp
 
 ## 6. Core Data Structures
 
-### NodusValue
+### The DHT record
 
-The fundamental unit of DHT storage. Every value is cryptographically signed by its owner.
-
-```c
-typedef struct {
-    nodus_key_t     key_hash;       // SHA3-512 of the logical key (64 bytes)
-    uint64_t        value_id;       // Writer-specific identifier
-    uint8_t        *data;           // Payload (configured value-data cap: 4 MiB)
-    size_t          data_len;
-    nodus_value_type_t type;        // EPHEMERAL (0x01), PERMANENT (0x02) or EXCLUSIVE (0x03)
-    uint32_t        ttl;            // Seconds until expiry (0 = permanent)
-    uint64_t        created_at;     // Unix timestamp
-    uint64_t        expires_at;     // 0 if permanent
-    uint64_t        seq;            // Sequence number for updates
-    nodus_pubkey_t  owner_pk;       // Dilithium5 public key (2592 bytes)
-    nodus_key_t     owner_fp;       // SHA3-512(owner_pk) (64 bytes)
-    nodus_sig_t     signature;      // Dilithium5 signature (4627 bytes)
-} nodus_value_t;
-```
-
-**Signature payload** (concatenation, signed with Dilithium5):
-```
-key_hash    (64 bytes)
-data        (variable)
-type        (1 byte)
-ttl         (4 bytes, LE)
-value_id    (8 bytes, LE)
-seq         (8 bytes, LE)
-```
-
-**CBOR serialization** (10-field map):
-```
-{"key": <bytes[64]>, "vid": <uint64>, "data": <bytes>, "type": <uint>,
- "ttl": <uint>, "created": <uint64>, "seq": <uint64>, "owner": <bytes[2592]>,
- "owner_fp": <bytes[64]>, "sig": <bytes[4627]>}
-```
-
-A typical serialized value is ~7.3 KB due to Dilithium5 key/signature sizes.
-
-**Legal types.** Only EPHEMERAL (1), PERMANENT (2) and EXCLUSIVE (3) exist
-(`nodus_value_type_valid`). The signature payload carries only the low byte
-of the type, so a wider integer such as 259 would verify as 3 while failing
-every `type == NODUS_VALUE_EXCLUSIVE` check; `nodus_value_deserialize` (T1
-replication) and `nodus_value_create` (the T2 PUT path) refuse any other
-value, including an absent `"type"` (0).
+The unit of DHT storage is the record (`kad_record_t`, `src/kad/kad_record.h`): a kind (OWNED or OPEN), a 64-byte label, a writer, a sequence number, a signed end time, a body of up to 4 MiB, the writer's ML-DSA-87 public key and the signature. The signed bytes (214 fixed bytes plus the body), the signature context `nodus.dht.record.v1`, the 8-field CBOR map and the rule that picks the better of two versions are in [DHT.md](DHT.md), section 2. The earlier `NodusValue` (`nodus_value.c`, a 10-field map with `vid`, `type`, `ttl`) was removed on 2026-12-22 together with `nodus_value_t` and its signature payload.
 
 ### nodus_identity_t
 
@@ -914,17 +743,7 @@ Used for: node IDs, DHT key hashes, fingerprints, XOR distance calculations.
 
 ### Routing Table
 
-```c
-typedef struct {
-    nodus_key_t    self_id;
-    nodus_bucket_t buckets[512];    // 512 buckets
-} nodus_routing_t;
-
-typedef struct {
-    struct { nodus_peer_t peer; bool active; } entries[8];  // k=8
-    int count;
-} nodus_bucket_t;
-```
+The DHT's routing table (`kad_routing_t`, `src/kad/kad_routing.h`) has 512 buckets of 8 contacts; its rules for entering, removing and grouping contacts are in [DHT.md](DHT.md), section 4. The old `nodus_routing_t` (`src/core/nodus_routing.c`) was removed.
 
 ### Channel Post
 
@@ -1219,31 +1038,26 @@ while (srv->running && !srv->stop_requested) {
     nodus_tcp_poll(&srv->inter_tcp, poll_ms);    // TCP 4002
     nodus_udp_poll(&srv->udp);                   // UDP 4000 (budgeted, non-blocking)
     nodus_cluster_tick(&srv->cluster);           // heartbeats + health checks
-    srv->dht->ops->evict_tick(srv->dht);         // DHT: ping-before-evict sweep (split S4)
     idle_timeout_sweep(srv);                     // CRIT-4 idle connections
     srv->chain->ops->tick(srv->chain);           // witness: 4004 p2p host + consensus (if srv->chain)
     /* split S3, witness_external only: arm the partial-wipe marker once */
     nodus_presence_tick(srv);                    // presence expiry + p_sync
-    srv->dht->ops->tick(srv->dht);               // DHT periodic work (split S4, nodus_dht_tick)
+    srv->dht->ops->tick(srv->dht);               // DHT periodic work (backend op `tick`, DHT.md section 13)
     dht_send_stats_dump(srv);                    // per-peer 4002 send counters (core)
 }
 ```
 
-`nodus_dht_tick` runs, in this order: hinted-handoff retry, subscription cleanup (every
-60 s) and renewal, the iterative lookup engine, batch forward, bucket refresh, storage
-cleanup, republish, media republish, WAL checkpoint, incremental vacuum
-(`nodus_dht_server.c:4458`, `nodus_dht_tick`). Before split S4 these were direct calls in the loop
-body; their order relative to each other and to the core ticks is unchanged.
+The DHT's periodic work (lookups in flight, bucket refresh, republish, maintenance, expiry sweep, first-contact retry) runs inside the backend operation `tick` (`kad_host_tick`, `src/kad/kad_host.c`); what each part does is in [DHT.md](DHT.md), sections 3, 4, 7 and 10. The older ping-before-evict sweep, hinted-handoff retry, subscription cleanup and batch forward no longer exist.
 
 > Read budgets as of 2026-09-30 (P2 hardening, branch `p2-dht-fix`):
 > - **TCP:** each `nodus_tcp_poll` waits 50 ms, or 0 ms when either TCP transport or the UDP socket still has queued input (`nodus_tcp_read_pending`, `nodus_udp_read_pending`) — or, since split S3, when the chain backend's own transport does (`srv->chain->ops->read_pending`), or, since split S4, the DHT backend's (`srv->dht->ops->read_pending`) — `nodus_server.c:2668-2712`. Both in-process backends always answer false, so the combined binary's timings are unchanged; the IPC chain backend answers for its Unix-socket transport ("Component split", S3).
 > - **UDP 4000:** the socket is not in any epoll the loop waits on; `nodus_udp_poll` runs once per iteration and reads at most `NODUS_UDP_POLL_BUDGET` (64) datagrams. When it stops at the budget it sets `budget_hit`, so the next iteration does not block its TCP polls — the cap bounds one call's work without a throughput ceiling.
 > - **Unauthenticated client connections** (4001 / WebSocket) are closed by `idle_timeout_sweep` either after 15 s idle or 30 s after `connected_at` (`IDLE_ABSOLUTE_UNAUTH`), whichever comes first; the sweep runs every 30 s.
-> - **Media `m_put`** refuses a chunk index ≥ the request's chunk count, a non-first chunk with no stored metadata or with an index ≥ the STORED chunk count, and `ttl == 0` (media rate limit intentionally not added — operator 2026-09-30). The `m_sv` replication receive path does not apply these checks yet.
-> - **get_all / get_batch** answer an explicit error frame when the reply cannot be encoded (previously no reply, and the client waited for its timeout).
-> - **Value decode** refuses a value whose unsigned `created_at + ttl` would overflow (it would otherwise wrap to `expires_at == 0`, "never expires").
+> - (The 2026-09-30 notes on media `m_put`, `get_all` / `get_batch` error frames and value decode concerned the old DHT, which was removed on 2026-12-22.)
 
 ### DHT Package A (2026-10-01, branch `p2-pkg-a`)
+
+> **Superseded 2026-12-22 — history.** The parts "Storage admission", "Reads", "Client SDK", "Pipelined strict page reads" and "Forwarded-read slots" below describe the old DHT (`nodus_storage.c`, `get_all`, `get_batch`, hinted handoff, batch forward), which was removed; the present limits, reads and client calls are in [DHT.md](DHT.md), sections 9 and 11, and the new store is `dht.db` (section 12). Only the part "4002 session" (role split of the handshake, circuits released with their connection, `require_peer_auth`) describes code that remains.
 
 Design `docs/plans/2026-10-01-dht-ownership-root-fix-design.md` §10 (local) and plan `docs/plans/2026-10-01-dht-package-a-plan.md` rev 1-3 (local). EXCLUSIVE/lock semantics, the value signature payload and value serialization are UNCHANGED.
 
@@ -1280,12 +1094,7 @@ Each TCP 4001 connection is assigned a **session** (`nodus_session_t`,
 - Authentication state (nonce, public key, fingerprint, token, `auth_seq`)
 - Circuit table, protocol version
 
-Since split S4 the DHT keeps its own **shadow** of the same slot
-(`nodus_dht_session_t`, `dht/nodus_dht.h:479-489`): an `open` flag, the active DHT
-LISTEN keys (up to `NODUS_MAX_LISTEN_KEYS` = 128 per session) and the put-rate window
-(`NODUS_RATE_PUTS_PER_MIN` = 60 per 60 s, `rate_check_put`,
-`nodus_dht_server.c:152-162`). Core opens the shadow where it sets `sess->conn` and
-empties it where it clears the session ("Component split", S4).
+Since split S4 the DHT keeps its own view of the same slot: the origin (`{kind, slot, generation}`) the backend is told about with `session_opened` / `session_closed`, and, per client session, the stores-per-minute window (`KAD_HOST_PUTS_PER_MIN` = 60, `src/kad/kad_host.h`). There are no listen keys any more (change notices were removed with the old DHT). Core tells the backend where it sets `sess->conn` and where it clears the session ("Component split", S4).
 
 Sessions are cleared on disconnect. The server supports up to `NODUS_MAX_SESSIONS`
 (= `NODUS_TCP_MAX_CONNS`, `dht/nodus_dht.h:51`) concurrent clients.
@@ -1418,13 +1227,13 @@ TCP frames are dispatched through `dispatch_t2()`:
    drops it. `hello`, `auth` and `key_init` are no longer client-port methods.
 3. **Connection identity:** the request token is neither required nor compared;
    the authenticated connection key identifies the caller.
-4. **Handler dispatch**: method name → handler. Since split S4 the DHT methods (`put`,
-   `get`, `get_all`, `get_batch`, `cnt_batch`, `listen`, `unlisten`, `ch_list`,
-   `ch_search`, `ch_get`, `m_put`, `m_meta`, `m_chunk`) go to the DHT through
+4. **Handler dispatch**: method name → handler. The DHT methods `dput` and `dget` go to the DHT through
    `srv->dht->ops->client_frame` with the session's slot and authenticated identity
-   (`nodus_server.c:1440`; the DHT's `nodus_dht_client_request` then picks
-   `handle_t2_put`, `handle_t2_get`, …, `nodus_dht_server.c:3957-3997`); `ping`,
-   `servers`, `status` and `circ_*` stay in core (`nodus_server.c:1444-1452`).
+   (`nodus_server.c:1256-1263`; the DHT is described in [DHT.md](DHT.md), section 9); `ping`,
+   `servers`, `status` and `circ_*` stay in core. The old DHT methods (`put`, `get`,
+   `get_all`, `get_batch`, `cnt_batch`, `listen`, `unlisten`, `m_put`, `m_meta`,
+   `m_chunk`) are answered "unknown method" (history: they were handled by
+   `handle_t2_put` and its siblings in `nodus_dht_server.c`, removed 2026-12-22).
 
 There is no T1 decode fallback on the client port. Inter-node traffic uses its
 own authenticated transport and dispatcher.
@@ -1447,9 +1256,9 @@ Server configuration via JSON file (default: `/etc/nodus.conf`):
 ```
 
 **Ports:**
-- **UDP 4000** — Kademlia peer discovery (Tier 1)
-- **TCP 4001** — Client DHT operations + auth (Tier 2)
-- **TCP 4002** — Inter-node replication (Tier 1 TCP)
+- **UDP 4000** — cluster heartbeat, `ping` / `pong` only (Tier 1)
+- **TCP 4001** — Client DHT operations (`dput`, `dget`) + auth (Tier 2)
+- **TCP 4002** — Inter-node DHT messages and cluster traffic (encrypted session)
 - **TCP 4003** — Channel system: client posts + inter-node replication (dedicated)
 - **TCP `ws_port`, 127.0.0.1 only** — WebSocket entry of the client port (off by
   default; see below)
@@ -1604,7 +1413,7 @@ substitute its own key and own the resulting channel key, making every downstrea
 AEAD property moot. Three gates, all **fail-closed**, on both dialer paths (the
 inter-node session — since split S5a the shared module `server/nodus_inter_dial.c`,
 see "Component split", S5a — and the DHT batch-forward's own copy). Every outbound
-dial core makes (replication / republish / hinted retry, presence `p_sync`, circuits)
+dial core makes (presence `p_sync`, circuits; before 2026-12-22 also the old DHT's replication, republish and hinted retry)
 records the pin through `nodus_server_inter_dial`; before S5a the presence and circuit
 dials recorded none and were refused at gate 3's "no expected peer identity" check:
 
@@ -1643,8 +1452,7 @@ subsection under Tier 2, §5 above, for the full four-site rule and the governin
 decision record).
 
 Data is stored in:
-- `<data_path>/nodus.db` — DHT value storage (SQLite)
-- `<data_path>/channels.db` — Channel post storage (SQLite)
+- `<data_path>/dht.db` — DHT record storage (SQLite; [DHT.md](DHT.md) section 12). The files `nodus.db` (with `-wal`, `-shm`) and `channels.db` of the old DHT are no longer opened by any program; their removal is a separate step ([DEPLOY_RUNBOOK.md](DEPLOY_RUNBOOK.md), "The old DHT files")
 - `<identity_path>/nodus.pk`, `nodus.sk`, `nodus.fp` — Node identity (created only when
   neither key file exists; an unloadable one refuses the start — §13 "Identity Management")
 
@@ -1794,8 +1602,7 @@ in `tools/nodus_node_config.c`, `run_derive_v2_genesis`; before S3 in
 `nodus_witness_check_chain_pin` (`:356`).
 
 **`nodus_server_check_partial_wipe` stays in the server** (`nodus_server.h:312`,
-`nodus_server.c:2517`): it inspects all three DBs (`nodus.db`, `channels.db`,
-`witness_*.db`) and the decision gives the partial-wipe gate to core (item 9).
+`nodus_server.c:2517`): since 2026-12-22 it no longer inspects `nodus.db`, `channels.db` or `dht.db`; it checks only that, when the marker `.witness_db_seen` exists, a chain database `witness_<hex>.db` exists ([DHT.md](DHT.md) section 14, `nodus_partial_wipe.c`). The decision still gives the partial-wipe gate to core (item 9).
 
 CMake: `src/server/nodus_chain_backend_inproc.c` and
 `src/witness/nodus_witness_network_file.c` are added to the `nodus` library
@@ -2067,6 +1874,8 @@ connection):
 it has input left (see the §10 "Event Loop" read-budget note). `nodus-witness`:
 see "Not done yet".
 
+> **Superseded 2026-12-22 (history).** This paragraph describes the earlier gate that demanded `nodus.db`, `channels.db` and the chain database together. The marker is now written once the chain is open, by core and by `nodus-witness` alike, and the gate looks only at the chain database ([DHT.md](DHT.md) section 14).
+
 **Partial-wipe marker in external mode** (commit `546da3d1`). The gate demands all
 three DBs or none (O16A), so the marker `NODUS_PARTIAL_WIPE_GENESIS_MARKER` may only be
 written once `nodus.db`, `channels.db` AND the chain DB are real. `nodus-witness` does
@@ -2130,6 +1939,8 @@ above. Harness: `STAGEF_MODE=splitw` / `mixedw` (`tests/integration/stagef/READM
   below). No installer yet (item 26 — S7).
 
 #### S4 — core/DHT state split + seam, in the combined binary (commits `6185ff2b`, `b6bd6d3f`, `8eced563`)
+
+> **Status 2026-12-22.** The seam described here (origins `{kind, slot, generation}`, the host view `nodus_dht_host_t`, the backend door `nodus_dht_backend.h`, in-process and IPC implementations) remains. The DHT behind it was replaced: `nodus_dht_server.c`, `nodus_dht_media.c`, `nodus_storage.c`, `nodus_routing.c`, `nodus_value.c`, the hinted handoff, batch forward, listen subscriptions, media and `channels.db` handling named in this part no longer exist, and the backend operations are now client_frame, inter_frame, session_opened, session_closed, name_answer, routing_snapshot, read_pending, tick, stop and close. Read the text below as the history of the split; the present DHT is [DHT.md](DHT.md), section 13.
 
 Decision items 2-4, 16, 17. Before S4 the DHT / storage half — Kademlia routing, the
 iterative lookup engine, replication / republish / hinted handoff, listen subscriptions,
@@ -2383,6 +2194,8 @@ core sessions):
 
 #### S5a — 4002 connection fixes before the storage process (decision items 28, 30, 33)
 
+> **History (2026-12-22):** this part describes the old DHT's use of port 4002 (replication, republish, hinted retry, batch forward). That DHT was replaced; the connection fixes of the dial and gate logic that are not specific to it still stand. The current DHT is described in [DHT.md](DHT.md).
+
 (`nodus_server.c` line numbers in this S5a part are those of commit `f1d48425`. S5b
 moved the find-or-dial bodies, `dht_republish_send`'s body, `pending_full_is_replication`
 and the dialer's host-side sync / gate opening into `server/nodus_inter_dial.c` — see
@@ -2587,6 +2400,8 @@ format or crypto change):
   S5b batch forward does — the module is no core object, so the gate is unaffected).
 
 #### S5b — the `nodus-storage` process + the IPC DHT backend (decision items 7, 16, 17, 19, 27, 28, 29, 31, 32, 34)
+
+> **Status 2026-12-22.** `nodus-storage`, `storage_external`, `<data_path>/storage.sock` and the IPC backend remain; what runs inside `nodus-storage` is the new DHT (file `dht.db`, no `nodus.db` / `channels.db`, no `evict_tick` (not among the backend operations), no hinted handoff, no cluster membership snapshot in the backend operations). The IPC frames are now `ds_origin`, `ds_ctl`, `ds_status`, `ds_roles`, `ds_name`, `ds_rt` and `ds_ack` (preface version 2); the test is `test_kad_ipc` (was `test_dht_ipc`). Present text: [DHT.md](DHT.md), section 13. The part below is the history of how the process was built.
 
 The DHT / storage half can run as its own process, `nodus-storage`
 (`tools/nodus-storage.c`), beside a `nodus-server` started with **`storage_external`**
@@ -2952,12 +2767,12 @@ bool nodus_client_is_ready(const nodus_client_t *client);
 void nodus_client_close(nodus_client_t *client);
 
 // DHT
-int nodus_client_put(…);           // Store a signed value
-int nodus_client_get(…);           // Retrieve latest value
-int nodus_client_get_all(…);       // Retrieve all values for key
-int nodus_client_listen(…);        // Subscribe to value changes
-int nodus_client_unlisten(…);      // Unsubscribe
+int nodus_client_dput(client, rec, timeout_ms, out);        // Store one signed record
+int nodus_client_dget(client, reqs, n, now, timeout_ms, out); // Read 1 to 8 keys
+void nodus_dget_results_free(out, n);                       // Free what dget filled in
 int nodus_client_get_servers(…);   // Get cluster node list
+// (put, get, get_all, get_batch, cnt_batch, listen, unlisten and the media calls were
+//  removed on 2026-12-22; see DHT.md section 9)
 
 // Channels
 int nodus_client_ch_create(…);     // Create channel
@@ -3353,12 +3168,11 @@ The same client and transport sources compile for the browser wallet with emcc
 
 ### Callbacks
 
-Three callback types for asynchronous events:
+Callback types for asynchronous events:
 
 ```c
-// DHT value change (from LISTEN)
-typedef void (*nodus_on_value_changed_fn)(const nodus_key_t *key,
-                                           const nodus_value_t *val, void *user_data);
+// (The DHT value-change callback of the old DHT was removed 2026-12-22;
+// the new DHT has no change notices.)
 // Channel post notification
 typedef void (*nodus_on_ch_post_fn)(const uint8_t channel_uuid[16],
                                      const nodus_channel_post_t *post, void *user_data);
@@ -3408,6 +3222,8 @@ startup sync operations (previously 9-31s delay on Android).
 ---
 
 ## 12. Messenger Integration
+
+**Note 2026-12-22:** the operations table below (`nodus_ops_put`, `nodus_ops_get`, `nodus_ops_listen`, …) describes the retired messenger's layer over the old client calls `put`, `get`, `get_all` and `listen`, which no longer exist; the present client calls and records are in [DHT.md](DHT.md), sections 9 and 15.
 
 **Legacy integration scope:** The operations/lifecycle descriptions below record
 the Messenger integration, not successful access to the current network.
@@ -3590,9 +3406,9 @@ refuse, nothing changed. The layout's units are stopped, binaries installed atom
 
 | Port | Protocol | Purpose |
 |------|----------|---------|
-| 4000 | UDP | Kademlia discovery (T1 PING/PONG/FIND_NODE) |
-| 4001 | TCP | Client connections (T2) + circuit relay |
-| 4002 | TCP | Inter-node: replication, heartbeat, circuit forwarding |
+| 4000 | UDP | Cluster heartbeat (ping/pong only; other UDP messages are dropped) |
+| 4001 | TCP | Client connections (T2: `dput`, `dget`, chain methods) + circuit relay |
+| 4002 | TCP | Inter-node: DHT messages (`kfn`, `kst`, `kgt`, `kof`), heartbeat, circuit forwarding |
 | 4003 | TCP | Legacy channel service; listener compiled out by `NODUS_CHANNELS_DISABLED` in the repository CMake target |
 | 4004 | TCP | Witness consensus: the ported cometbft p2p layer (no tier-3 envelope) |
 
@@ -3644,9 +3460,12 @@ to `/usr/local/bin/`, and restarts the systemd service.
 | `test_cbor.c` | CBOR encoder/decoder; RFC 8949 §3.1 signed-integer vectors, rejects, legacy pin (`cbor_decode_next` on `0x20` stays ERROR), `cbor_decode_skip_signed` negatives + parity with `cbor_decode_skip` (13 shapes + depth 33) | 26 |
 | `test_tier1.c` | T1 protocol encode/decode | ~12 |
 | `test_tier2.c` | T2 protocol encode/decode | ~18 |
-| `test_value.c` | Value create/sign/verify/serialize | ~12 |
-| `test_routing.c` | Kademlia routing table | ~14 |
-| `test_storage.c` | SQLite DHT storage | ~10 |
+| `test_kad_record.c` | DHT record: bytes, signature, checks, selection | — |
+| `test_kad_store.c` | `dht.db`: storing, reading, limits, offers | — |
+| `test_kad_routing.c`, `test_kad_lookup.c` | Routing table, address groups, lookup | — |
+| `test_kad_wire.c`, `test_kad_client.c` | Node-to-node and client messages | — |
+| `test_kad_node.c`, `test_kad_replication.c`, `test_kad_faults.c` | The node, keeping copies, faults | — |
+| `test_kad_ipc.c`, `test_partial_wipe.c` | Core to storage IPC; start-up check | — |
 | `test_identity.c` | Identity generation/save/load | ~8 |
 | `test_hashring.c` | Consistent hash ring | ~10 |
 | `test_channel_store.c` | Channel storage | ~10 |
