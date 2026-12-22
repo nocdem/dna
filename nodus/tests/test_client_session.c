@@ -383,8 +383,9 @@ static void to_4004_transport(void) {
     CHECK(cmt_p2p_pubkey_to_id(ids[1].pk.bytes, idhex) == CMT_OK);
     cmt_p2p_node_info_t *ni = calloc(1, sizeof(*ni)); CHECK(ni);
     static const uint8_t chans[] = {0x30};
+    static const char chain_id[32] = "test-chain";  /* 32 bytes are read */
     cmt_p2p_node_info_params_t nip; memset(&nip, 0, sizeof(nip));
-    nip.block_version = CMT_BLOCK_PROTOCOL; nip.node_id = idhex; nip.chain_id = "test-chain";
+    nip.block_version = CMT_BLOCK_PROTOCOL; nip.node_id = idhex; nip.chain_id = chain_id;
     nip.version = "0.19.80"; nip.channels = chans; nip.n_channels = sizeof(chans);
     nip.moniker = "t"; nip.tx_index = "off"; nip.rpc_address = ""; nip.listen_addr = "10.0.0.2:4004";
     CHECK(cmt_p2p_node_info_make(ni, &nip) == CMT_P2P_ERR_NONE);
@@ -1097,7 +1098,7 @@ static void node_chain_unknown(void) {
  * polled by a thread of this test while the client runs its own read thread. */
 #include "nodus/nodus.h"
 
-static volatile bool g_pump_stop;
+static _Atomic bool g_pump_stop;
 static void *pump_thread(void *arg) {
     (void)arg;
     while (!g_pump_stop) nodus_tcp_poll(&g_srv.tcp, 5);

@@ -144,6 +144,9 @@ set(NODUS_SOURCES
 
     # DHT record core: pure functions, all platforms and the browser module
     src/kad/kad_record.c
+    # DHT client wire (M5 dput, M6 dget): pure functions, all platforms and
+    # the browser module
+    src/kad/kad_client_wire.c
     # DHT record store: one SQLite file (dht.db)
     src/kad/kad_store.c
     # DHT routing table and node lookup: transport and clock are passed in
@@ -1648,6 +1651,13 @@ add_executable(test_kad_lookup tests/test_kad_lookup.c tests/kad_sim.c)
 target_link_libraries(test_kad_lookup nodus dsa nodus)
 target_compile_options(test_kad_lookup PRIVATE -Wall -Wextra)
 add_test(NAME test_kad_lookup COMMAND test_kad_lookup)
+
+# DHT client (src/kad/kad_client_wire.c, nodus_client_dput / nodus_client_dget)
+# against a scripted peer on a kernel-chosen loopback port: no fixed port.
+add_executable(test_kad_client tests/test_kad_client.c)
+target_link_libraries(test_kad_client nodus dsa kem nodus pthread)
+target_compile_options(test_kad_client PRIVATE -Wall -Wextra)
+add_test(NAME test_kad_client COMMAND test_kad_client)
 
 # Identity test
 add_executable(test_identity tests/test_identity.c)

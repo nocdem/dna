@@ -25,6 +25,7 @@
 #include "dnac/dnac.h"                /* HF-4: dnac_name_bytes_ok         */
 #include "crypto/hash/qgp_sha3.h"     /* Nodus EVM §18: the receipt digest */
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
@@ -276,6 +277,22 @@ static void client_set_conn(nodus_client_t *client, nodus_tcp_conn_t *conn) {
     pthread_mutex_unlock(&client->send_mutex);
 }
 
+int nodus_client_endpoint(nodus_client_t *client, char *ip_out, size_t ip_cap,
+                          uint16_t *port_out) {
+    if (!client || !ip_out || ip_cap == 0 || !port_out)
+        return -1;
+    int rc = -1;
+    pthread_mutex_lock(&client->send_mutex);        /* see client_set_conn */
+    const nodus_tcp_conn_t *conn = (const nodus_tcp_conn_t *)client->conn;
+    if (conn && conn->ip[0] && conn->port > 0) {
+        snprintf(ip_out, ip_cap, "%s", conn->ip);
+        *port_out = conn->port;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&client->send_mutex);
+    return rc;
+}
+
 static int send_request(nodus_client_t *client, const uint8_t *payload, size_t len) {
     pthread_mutex_lock(&client->send_mutex);
     nodus_tcp_conn_t *conn = (nodus_tcp_conn_t *)client->conn;
@@ -402,6 +419,13 @@ static void free_pending(nodus_client_t *client, nodus_pending_t *p) {
         free(p->response);
     }
     free(p->raw_response);
+    /* frames of a dput / dget slot that nobody took (a call that gave up) */
+    for (int i = 0; i < KAD_CW_MAX_GETS; i++) {
+        free(p->kad_frame[i]);
+        p->kad_frame[i] = NULL;
+        p->kad_frame_len[i] = 0;
+    }
+    p->kad_kind = 0;
     p->in_use = false;
     pthread_mutex_unlock(&client->pending_mutex);
 }
@@ -450,6 +474,103 @@ static bool wait_response(nodus_client_t *client, nodus_pending_t *req, int time
 
 /* ── TCP Callbacks ──────────────────────────────────────────────── */
 
+/* The frames of nodus_client_dput and nodus_client_dget (M5, M6).
+ *
+ * They are NOT decoded by the Tier-2 decoder below: an answer of M6 carries
+ * "next" as the 64-byte last writer, where the Tier-2 decoder reads a paged
+ * get_all cursor (a map) and refuses the whole frame, and one dget gets one
+ * frame per position under ONE txn, which a single-response slot cannot hold.
+ * So this runs first, on the raw bytes, and decides by the slot: a frame
+ * belongs to a dput / dget slot (nodus_pending_t.kad_kind) or it is not this
+ * function's. The read thread only copies the frame into its position; the
+ * decoding and the signature checks run in the thread that called dput /
+ * dget, after it has taken the frames.
+ *
+ *   - answer ('r') of dput / dget: stored in the slot of its txn when that
+ *     slot is the matching kind and not yet complete, at its position (dput:
+ *     0; dget: "i"), each position once. A repeated position, a position the
+ *     call did not ask for, a frame for a slot that is complete or of another
+ *     kind, and a frame for no slot are dropped. The slot is complete when
+ *     every asked position holds a frame: then `ready` is set, and a frame
+ *     arriving after that is dropped here (the C-04 rule, for these slots).
+ *   - error frame ('e') for such a slot: its code is kept and the slot is
+ *     complete. An error frame for any other txn is the ordinary path's.
+ *   - everything else returns false, untouched: every other request keeps the
+ *     one-response rule of the code below, byte for byte.
+ * Returns true when the frame was this function's (stored or dropped). */
+static bool client_on_kad_frame(nodus_client_t *client, const uint8_t *payload,
+                                size_t len) {
+    kad_cw_peek_t pk;
+    if (kad_cw_peek(payload, len, &pk) != KAD_OK)
+        return false;
+    bool answer = pk.type == 'r' && (pk.is_put || pk.is_get);
+    if (!answer && pk.type != 'e')
+        return false;
+
+    int err_code = 0;
+    if (pk.type == 'e') {
+        uint32_t etxn, ecode;
+        const char *emsg;
+        size_t emsg_len;
+        if (kad_cw_error_decode(payload, len, &etxn, &ecode, &emsg,
+                                &emsg_len) != KAD_OK)
+            return false;                       /* the ordinary path decides */
+        err_code = (ecode > 0 && ecode <= (uint32_t)INT_MAX)
+                       ? (int)ecode : NODUS_ERR_PROTOCOL_ERROR;
+    }
+
+    uint8_t *copy = NULL;
+    if (answer) {
+        copy = malloc(len);
+        if (!copy) {
+            QGP_LOG_ERROR(LOG_TAG, "DHT answer dropped: out of memory (%zu bytes)", len);
+            return true;
+        }
+        memcpy(copy, payload, len);
+    }
+
+    pthread_mutex_lock(&client->pending_mutex);
+    nodus_pending_t *slot = nodus_client_pending_find(client, pk.txn);
+    bool kad_slot = slot && slot->kad_kind != 0;
+    if (pk.type == 'e' && !kad_slot) {
+        pthread_mutex_unlock(&client->pending_mutex);
+        return false;
+    }
+
+    bool stored = false;
+    if (kad_slot && !atomic_load(&slot->ready)) {
+        if (pk.type == 'e') {
+            slot->kad_err = err_code;
+            atomic_store(&slot->ready, true);
+            stored = true;
+        } else if ((pk.is_put && slot->kad_kind == KAD_CW_PUT) ||
+                   (pk.is_get && slot->kad_kind == KAD_CW_GET)) {
+            unsigned pos = pk.is_put ? 0u : (pk.has_index ? pk.index : 8u);
+            if (pos < slot->kad_expect && !(slot->kad_have & (1u << pos))) {
+                slot->kad_frame[pos] = copy;
+                slot->kad_frame_len[pos] = len;
+                slot->kad_have |= (uint8_t)(1u << pos);
+                stored = true;
+                if (slot->kad_have == (uint8_t)((1u << slot->kad_expect) - 1u))
+                    atomic_store(&slot->ready, true);
+            }
+        }
+    }
+    pthread_mutex_unlock(&client->pending_mutex);
+
+    if (!stored) {
+        free(copy);
+        QGP_LOG_WARN(LOG_TAG,
+                     "DHT frame for txn %u dropped (%s): type=%c",
+                     pk.txn,
+                     !slot ? "no pending slot, or the call already returned"
+                           : !kad_slot ? "not a dput/dget slot"
+                                       : "slot complete, other kind, or its position taken or not asked",
+                     pk.type);
+    }
+    return true;
+}
+
 static void client_on_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
                              size_t len, void *ctx) {
     (void)conn;
@@ -472,6 +593,9 @@ static void client_on_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
         QGP_LOG_WARN(LOG_TAG, "frame with a malformed envelope dropped (%zu bytes)", len);
         return;
     }
+    /* answers of dput / dget are the raw-frame path's (client_on_kad_frame) */
+    if (client_on_kad_frame(client, payload, len))
+        return;
     if (nodus_t2_decode(payload, len, &tmp) != 0) {
         /* nodus_t2_decode() already freed a refused frame; this keeps the
          * server's "free after every decode" pattern and is a no-op. */
@@ -741,6 +865,21 @@ static void client_on_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
                      (tmp.txn_id < (uint32_t)atomic_load(&client->next_txn))
                          ? "late reply to a request we already abandoned"
                          : "txn id never issued by this client");
+        nodus_t2_msg_free(&tmp);
+        return;
+    }
+
+    /* A dput / dget slot takes its frames only through client_on_kad_frame:
+     * what reaches this point for such a slot (a frame that does not decode
+     * as one of the DHT frames, a request-typed frame) is dropped. */
+    if (slot->kad_kind != 0) {
+        pthread_mutex_unlock(&client->pending_mutex);
+        QGP_LOG_WARN(LOG_TAG,
+                     "frame for a dput/dget txn %u dropped (not a DHT answer): "
+                     "method=%s type=%c",
+                     tmp.txn_id,
+                     tmp.method[0] ? tmp.method : "(none)",
+                     tmp.type ? tmp.type : '?');
         nodus_t2_msg_free(&tmp);
         return;
     }
@@ -2322,6 +2461,287 @@ void nodus_client_free_batch_result(nodus_batch_result_t *results, int count) {
 void nodus_client_free_count_result(nodus_count_result_t *results, int count) {
     (void)count;
     free(results);
+}
+
+/* ── New DHT: dput and dget (M5, M6) ────────────────────────────── */
+
+/* Mark a freshly allocated slot as a dput / dget slot BEFORE its request is
+ * sent, so the read thread routes the answer frames to it
+ * (client_on_kad_frame). */
+static void kad_slot_arm(nodus_client_t *client, nodus_pending_t *req,
+                         uint8_t kind, uint8_t expect) {
+    pthread_mutex_lock(&client->pending_mutex);
+    req->kad_kind = kind;
+    req->kad_expect = expect;
+    pthread_mutex_unlock(&client->pending_mutex);
+}
+
+/* End the collection of a dput / dget slot, whether it completed or the wait
+ * gave up: under ONE hold of pending_mutex the frames are detached from the
+ * slot and every position is marked taken, so a frame the read thread
+ * receives from now on is dropped (client_on_kad_frame) and nothing the
+ * caller holds is written again. Returns the error frame's code, or 0. The
+ * caller owns the returned frames and calls free_pending on the slot. */
+static int kad_slot_take(nodus_client_t *client, nodus_pending_t *req,
+                         uint8_t *frame[KAD_CW_MAX_GETS],
+                         size_t frame_len[KAD_CW_MAX_GETS]) {
+    pthread_mutex_lock(&client->pending_mutex);
+    for (int i = 0; i < KAD_CW_MAX_GETS; i++) {
+        frame[i] = req->kad_frame[i];
+        frame_len[i] = req->kad_frame_len[i];
+        req->kad_frame[i] = NULL;
+        req->kad_frame_len[i] = 0;
+    }
+    int err = req->kad_err;
+    req->kad_have = 0xFF;
+    atomic_store(&req->ready, true);
+    pthread_mutex_unlock(&client->pending_mutex);
+    return err;
+}
+
+int nodus_client_dput(nodus_client_t *client, const kad_record_t *rec,
+                      int timeout_ms, nodus_dput_result_t *out) {
+    if (!out)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    if (!client || !rec || !nodus_client_is_ready(client))
+        return -1;
+    /* A record that is not authentic is a caller's mistake and would only
+     * spend one of the node's stores of the minute (L18): never sent. */
+    if (kad_record_authentic(rec, NULL) != KAD_OK) {
+        QGP_LOG_ERROR(LOG_TAG, "DPUT: the record is not authentic - not sent");
+        return -1;
+    }
+    if (timeout_ms <= 0)
+        timeout_ms = NODUS_DPUT_TIMEOUT_MS;
+
+    /* the record's map, its body, and the envelope with its token */
+    size_t cap = (size_t)KAD_RECORD_CBOR_OVERHEAD + rec->body_len + 512;
+    uint8_t *buf = malloc(cap);
+    if (!buf)
+        return -1;
+    uint32_t txn = atomic_fetch_add(&client->next_txn, 1);
+    nodus_pending_t *req = alloc_pending(client, txn);
+    if (!req) { free(buf); return -1; }
+    kad_slot_arm(client, req, KAD_CW_PUT, 1);
+
+    size_t len = 0;
+    if (kad_cw_put_req_encode(txn, client->token, rec, buf, cap, &len) != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "DPUT encode failed (body_len=%zu)", rec->body_len);
+        free_pending(client, req); free(buf); return -1;
+    }
+    if (send_request(client, buf, len) != 0) {
+        free_pending(client, req); free(buf); return -1;
+    }
+    free(buf);
+
+    (void)wait_response(client, req, timeout_ms);
+    uint8_t *frame[KAD_CW_MAX_GETS];
+    size_t frame_len[KAD_CW_MAX_GETS];
+    int err = kad_slot_take(client, req, frame, frame_len);
+    free_pending(client, req);
+
+    int rc = NODUS_ERR_TIMEOUT;          /* no frame, no error frame: no answer */
+    if (frame[0]) {
+        kad_cw_put_ans_t ans;
+        if (kad_cw_put_ans_decode(frame[0], frame_len[0], &ans) == KAD_OK) {
+            out->outcome = (nodus_dput_outcome_t)ans.code;
+            out->stored_by = ans.ack;
+            out->asked = ans.asked;
+            out->reason = ans.reason;
+            out->has_newer_seq = ans.has_seq;
+            out->newer_seq = ans.newer_seq;
+            rc = 0;
+        } else {
+            QGP_LOG_WARN(LOG_TAG, "DPUT: the answer does not decode");
+            rc = NODUS_ERR_PROTOCOL_ERROR;
+        }
+    } else if (err > 0) {
+        out->node_error = err;
+        rc = err;
+    }
+    for (int i = 0; i < KAD_CW_MAX_GETS; i++)
+        free(frame[i]);
+    return rc;
+}
+
+/* Turn one answer frame into the result of its get. Takes the frame: it is
+ * either kept in res->frame (the bodies of res->recs point into it) or freed.
+ * On any failure res stays zero: COULD NOT.
+ *
+ * Everything the plan puts on the client (4.7, Reading) is here, in this
+ * order: the frame decodes; it is the answer to this position; the answer
+ * does not contradict itself (FOUND needs one usable answer, EMPTY needs
+ * Q); then every record passes kad_record_check_read against THIS get: a
+ * record that is not authentic or not what was asked for makes the whole
+ * answer COULD NOT, a record that has only expired is left out alone; last,
+ * the page: "more" is refused for a read of one writer, and the cursor must
+ * move past the one asked from. The signature checks run here, in the
+ * caller's thread, never on the read thread. */
+static void dget_classify(const nodus_dget_req_t *rq, unsigned index,
+                          uint8_t *frame, size_t frame_len, uint64_t now,
+                          nodus_dget_result_t *res) {
+    kad_cw_get_ans_t ans;
+    kad_record_t *scratch = NULL;
+    kad_record_t *recs = NULL;
+    size_t kept = 0, expired = 0;
+
+    if (kad_cw_get_ans_decode(frame, frame_len, &ans) != KAD_OK ||
+        ans.index != index) {
+        QGP_LOG_WARN(LOG_TAG, "DGET %u: the answer does not decode", index);
+        goto could_not;
+    }
+    if ((ans.code == KAD_GET_FOUND && ans.ok < 1) ||
+        (ans.code == KAD_GET_EMPTY && ans.ok < KAD_CW_EMPTY_QUORUM)) {
+        QGP_LOG_WARN(LOG_TAG, "DGET %u: the answer contradicts its own counts "
+                     "(code %u, usable %u)", index, (unsigned)ans.code,
+                     (unsigned)ans.ok);
+        goto could_not;
+    }
+    if (ans.more && (rq->writer ||
+                     (rq->after && nodus_key_cmp(&ans.next, rq->after) <= 0))) {
+        QGP_LOG_WARN(LOG_TAG, "DGET %u: a page that does not move the cursor "
+                     "forward is refused", index);
+        goto could_not;
+    }
+
+    if (ans.rec_count > 0) {
+        kad_request_t kr;
+        memset(&kr, 0, sizeof(kr));
+        kr.kind = rq->kind;
+        kr.key = rq->key;
+        kr.writer = rq->writer;
+        kr.after = rq->after;
+
+        scratch = malloc(sizeof(*scratch));
+        recs = calloc(ans.rec_count, sizeof(*recs));
+        if (!scratch || !recs)
+            goto could_not;
+        for (;;) {
+            int r = kad_cw_recs_next(&ans.recs, scratch);
+            if (r < 0)
+                goto could_not;
+            if (r == 0)
+                break;
+            switch (kad_record_check_read(scratch, &kr, now)) {
+            case KAD_READ_OK:
+                recs[kept++] = *scratch;
+                break;
+            case KAD_READ_EXPIRED:
+                expired++;
+                break;
+            default:
+                QGP_LOG_WARN(LOG_TAG, "DGET %u: a record is not authentic or "
+                             "not what was asked for - answer refused", index);
+                goto could_not;
+            }
+        }
+    }
+
+    res->outcome = (nodus_dget_outcome_t)ans.code;
+    res->usable = ans.ok;
+    res->asked = ans.asked;
+    res->reason = ans.reason;
+    res->more = ans.more;
+    if (ans.more)
+        res->next = ans.next;
+    res->expired = expired;
+    res->count = kept;
+    if (kept > 0) {
+        res->recs = recs;
+        res->frame = frame;
+        recs = NULL;
+        frame = NULL;
+    }
+    free(scratch);
+    free(recs);
+    free(frame);
+    return;
+
+could_not:
+    free(scratch);
+    free(recs);
+    free(frame);
+    memset(res, 0, sizeof(*res));
+}
+
+int nodus_client_dget(nodus_client_t *client, const nodus_dget_req_t *reqs,
+                      size_t n, uint64_t now, int timeout_ms,
+                      nodus_dget_result_t *out) {
+    if (!out || n < 1 || n > KAD_CW_MAX_GETS)
+        return -1;
+    memset(out, 0, n * sizeof(*out));
+    if (!client || !reqs || !nodus_client_is_ready(client))
+        return -1;
+
+    kad_cw_get_t gets[KAD_CW_MAX_GETS];
+    memset(gets, 0, sizeof(gets));
+    for (size_t i = 0; i < n; i++) {
+        if (reqs[i].kind != KAD_KIND_OWNED && reqs[i].kind != KAD_KIND_OPEN)
+            return -1;
+        gets[i].kind = reqs[i].kind;
+        gets[i].key = reqs[i].key;
+        if (reqs[i].writer) {
+            gets[i].has_writer = true;
+            gets[i].writer = *reqs[i].writer;
+        }
+        if (reqs[i].after) {
+            gets[i].has_after = true;
+            gets[i].after = *reqs[i].after;
+        }
+    }
+    if (timeout_ms <= 0)
+        timeout_ms = NODUS_DGET_TIMEOUT_MS;
+
+    uint8_t buf[4096];                   /* 8 gets of at most about 240 bytes */
+    uint32_t txn = atomic_fetch_add(&client->next_txn, 1);
+    size_t len = 0;
+    if (kad_cw_get_req_encode(txn, client->token, gets, n, buf, sizeof(buf),
+                              &len) != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "DGET encode failed (%zu gets)", n);
+        return -1;
+    }
+    nodus_pending_t *req = alloc_pending(client, txn);
+    if (!req)
+        return -1;
+    kad_slot_arm(client, req, KAD_CW_GET, (uint8_t)n);
+    if (send_request(client, buf, len) != 0) {
+        free_pending(client, req);
+        return -1;
+    }
+
+    (void)wait_response(client, req, timeout_ms);
+    uint8_t *frame[KAD_CW_MAX_GETS];
+    size_t frame_len[KAD_CW_MAX_GETS];
+    int err = kad_slot_take(client, req, frame, frame_len);
+    free_pending(client, req);
+    if (now == 0)
+        now = nodus_time_now();          /* the time of the check, not of the ask */
+
+    int rc = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (frame[i]) {
+            dget_classify(&reqs[i], (unsigned)i, frame[i], frame_len[i], now,
+                          &out[i]);
+            frame[i] = NULL;             /* taken by dget_classify */
+        } else {
+            out[i].node_error = err;
+            rc = err > 0 ? err : NODUS_ERR_TIMEOUT;
+        }
+    }
+    for (int i = (int)n; i < KAD_CW_MAX_GETS; i++)
+        free(frame[i]);                  /* positions that were not asked */
+    return rc;
+}
+
+void nodus_dget_results_free(nodus_dget_result_t *out, size_t n) {
+    if (!out)
+        return;
+    for (size_t i = 0; i < n; i++) {
+        free(out[i].recs);
+        free(out[i].frame);
+        memset(&out[i], 0, sizeof(out[i]));
+    }
 }
 
 /* Track subscription in client->listen_keys[] so resubscribe_all() retries

@@ -8,9 +8,8 @@
  *
  * Commands:
  *   ping                       Ping the server
- *   put <key> <value>          Store a DHT value
- *   get <key>                  Retrieve a DHT value
- *   listen <key>               Subscribe to key changes
+ *   put <key text> <value text>  Store one signed DHT test record
+ *   get <key text>             Read it back
  *   whoami                     Show identity info
  */
 
@@ -450,78 +449,363 @@ static int cmd_ping(void) {
     return 0;
 }
 
-static int cmd_put(const char *key_str, const char *value_str) {
-    /* Hash the key */
-    nodus_key_t key;
-    nodus_hash((const uint8_t *)key_str, strlen(key_str), &key);
+/* ── put / get on the new DHT (M5 dput, M6 dget) ────────────────────
+ *
+ * Own nodus_client_t session, like `witness`, as THIS identity. The command
+ * line writes and reads ITS OWN test records: not Connect's (their labels
+ * are fixed by table K2 of the plan). A test record is:
+ *   kind    OWNED (one record per key, readable only under its writer's
+ *           fingerprint) unless --open (one entry per writer under a key)
+ *   label   SHA3-512 of the key text given on the command line, the way
+ *           Connect's labels are SHA3-512 of a text (7.3)
+ *   seq     the clock in seconds unless --seq: a later put replaces an
+ *           earlier one, as Connect's sequence number does (4.10)
+ *   end     now + --ttl seconds, 86400 by default, at most 30 days: a node
+ *           refuses a longer life from a writer without a chain name (L8);
+ *           this command never signs "no end"
+ *   body    the value text
+ * An OWNED record is read back with the SAME identity (-i <dir>; a random
+ * identity is a different writer every run) or with --owner <its
+ * fingerprint, 128 hex digits>. Exit codes tell the outcomes apart; the
+ * numbers are in the help text (usage). */
 
-    /* Build sign payload: key + data + type + ttl + vid + seq */
-    const uint8_t *data = (const uint8_t *)value_str;
-    size_t data_len = strlen(value_str);
+#define CLI_DHT_EXIT_USAGE       1    /* bad arguments, local failure        */
+#define CLI_DHT_EXIT_ALT         2    /* put: STALE        get: EMPTY        */
+#define CLI_DHT_EXIT_THIRD       3    /* put: NOT STORED   get: UNAVAILABLE  */
+#define CLI_DHT_EXIT_REFUSED     4    /* put: REFUSED                        */
+#define CLI_DHT_EXIT_COULD_NOT   5    /* no answer, or an answer not usable  */
 
-    /* Sign the value */
-    nodus_value_t *val = NULL;
-    nodus_value_create(&key, data, data_len,
-                        NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                        1, 0, &identity.pk, &val);
-    nodus_value_sign(val, &identity.sk);
+static const char *cli_reason_name(uint8_t r) {
+    switch (r) {
+    case KAD_REASON_NONE:             return "none";
+    case KAD_REASON_INVALID:          return "invalid record";
+    case KAD_REASON_KEY_MISMATCH:     return "key does not match";
+    case KAD_REASON_EXPIRED:          return "expired";
+    case KAD_REASON_LIFE_TOO_LONG:    return "life too long";
+    case KAD_REASON_BODY_TOO_LARGE:   return "body too large";
+    case KAD_REASON_OWNER_FULL:       return "owner's room used up";
+    case KAD_REASON_NODE_FULL:        return "node full";
+    case KAD_REASON_CHAIN_UNREADABLE: return "chain not readable now";
+    case KAD_REASON_BUSY:             return "busy";
+    case KAD_REASON_LOOKUP_CUT:       return "lookup cut";
+    default:                          return "unknown";
+    }
+}
 
-    /* Send PUT */
-    size_t len = 0;
-    uint32_t txn = next_txn++;
-    nodus_t2_put(txn, session_token, &key, data, data_len,
-                  NODUS_VALUE_EPHEMERAL, NODUS_DEFAULT_TTL,
-                  1, 0, &val->signature,
-                  proto_buf, sizeof(proto_buf), &len);
-    nodus_tcp_send(server_conn, proto_buf, len);
-    nodus_value_free(val);
+/* A body for the terminal: printable ASCII as it is, anything else \xNN. */
+static void cli_print_body(const uint8_t *body, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (body[i] >= 0x20 && body[i] < 0x7f && body[i] != '\\')
+            putchar(body[i]);
+        else
+            printf("\\x%02x", body[i]);
+    }
+}
 
-    if (!wait_response(5000)) {
-        fprintf(stderr, "No response to PUT\n");
+static void cli_print_hex(const uint8_t *b, size_t n) {
+    for (size_t i = 0; i < n; i++) printf("%02x", b[i]);
+}
+
+/* The label of a test record: SHA3-512 of the key text. */
+static int cli_dht_label(const char *text, uint8_t label[KAD_LABEL_BYTES]) {
+    return qgp_sha3_512((const uint8_t *)text, strlen(text), label);
+}
+
+/* Connect a nodus_client_t to host:port for put / get. 0, or 1 with a
+ * message. The caller closes it on 0. */
+static int cli_dht_connect(nodus_client_t *client, const char *server_ip,
+                           uint16_t server_port) {
+    nodus_client_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    snprintf(cfg.servers[0].ip, sizeof(cfg.servers[0].ip), "%s", server_ip);
+    cfg.servers[0].port = server_port;
+    cfg.server_count    = 1;
+    cfg.auto_reconnect  = false;
+    if (nodus_client_init(client, &cfg, &identity) != 0) {
+        fprintf(stderr, "client_init failed\n");
         return 1;
     }
-
-    if (last_response.type == 'e') {
-        fprintf(stderr, "PUT error: [%d] %s\n",
-                last_response.error_code, last_response.error_msg);
+    if (cli_client_connect(client) != 0) {
+        fprintf(stderr, "client connect failed (%s:%u)\n", server_ip,
+                (unsigned)server_port);
+        nodus_client_close(client);
         return 1;
     }
-
-    printf("PUT ok (key=%s)\n", key_str);
     return 0;
 }
 
-static int cmd_get(const char *key_str) {
-    nodus_key_t key;
-    nodus_hash((const uint8_t *)key_str, strlen(key_str), &key);
+static int cli_dht_put_usage(void) {
+    fprintf(stderr,
+        "Usage: put [--open] [--seq <N>] [--ttl <seconds>] <key text> <value text>\n"
+        "  Stores one signed test record of this identity (DHT, message dput).\n"
+        "  --open   one entry per writer under a shared key (default: OWNED, one\n"
+        "           record per key, readable only under this identity's fingerprint)\n"
+        "  --seq    sequence number (default: the clock in seconds; a higher one replaces)\n"
+        "  --ttl    life in seconds, 1 to 2592000 (default 86400); a node refuses\n"
+        "           more than 30 days from a writer without a chain name\n"
+        "  The key text is hashed (SHA3-512) into the record's label; the value text is\n"
+        "  the body. Use -i <dir> so a later `get` finds the same identity.\n"
+        "  Exit: 0 STORED, 2 STALE (a newer version exists), 3 NOT STORED,\n"
+        "        4 REFUSED, 5 COULD NOT (no answer or an answer not usable),\n"
+        "        1 bad arguments or a local failure\n");
+    return CLI_DHT_EXIT_USAGE;
+}
 
-    size_t len = 0;
-    uint32_t txn = next_txn++;
-    nodus_t2_get(txn, session_token, &key, proto_buf, sizeof(proto_buf), &len);
-    nodus_tcp_send(server_conn, proto_buf, len);
+static int cmd_put(const char *server_ip, uint16_t server_port,
+                   int argc, char **argv, int optind_cmd) {
+    uint8_t  kind = KAD_KIND_OWNED;
+    bool     have_seq = false;
+    uint64_t seq = 0;
+    uint64_t ttl = 86400;
+    const char *text[2] = { NULL, NULL };
+    int ntext = 0;
 
-    if (!wait_response(5000)) {
-        fprintf(stderr, "No response to GET\n");
-        return 1;
+    for (int a = optind_cmd + 1; a < argc; a++) {
+        if (strcmp(argv[a], "--open") == 0) {
+            kind = KAD_KIND_OPEN;
+        } else if (strcmp(argv[a], "--seq") == 0 && a + 1 < argc) {
+            if (cli_u64(argv[++a], UINT64_MAX, &seq) != 0) {
+                fprintf(stderr, "--seq must be an unsigned number\n");
+                return cli_dht_put_usage();
+            }
+            have_seq = true;
+        } else if (strcmp(argv[a], "--ttl") == 0 && a + 1 < argc) {
+            if (cli_u64(argv[++a], KAD_LIFE_MAX_SEC, &ttl) != 0 || ttl < 1) {
+                fprintf(stderr, "--ttl must be 1 to %u seconds\n",
+                        (unsigned)KAD_LIFE_MAX_SEC);
+                return cli_dht_put_usage();
+            }
+        } else if (argv[a][0] == '-' && argv[a][1] == '-') {
+            fprintf(stderr, "unknown option %s\n", argv[a]);
+            return cli_dht_put_usage();
+        } else if (ntext < 2) {
+            text[ntext++] = argv[a];
+        } else {
+            return cli_dht_put_usage();
+        }
+    }
+    if (ntext != 2)
+        return cli_dht_put_usage();
+    size_t body_len = strlen(text[1]);
+    if (body_len > KAD_BODY_MAX) {
+        fprintf(stderr, "the value text is longer than %u bytes\n",
+                (unsigned)KAD_BODY_MAX);
+        return CLI_DHT_EXIT_USAGE;
     }
 
-    if (last_response.type == 'e') {
-        fprintf(stderr, "GET error: [%d] %s\n",
-                last_response.error_code, last_response.error_msg);
-        return 1;
+    uint64_t now = nodus_time_now();
+    kad_record_t *rec = calloc(1, sizeof(*rec));     /* about 7.5 KB */
+    if (!rec) { fprintf(stderr, "out of memory\n"); return CLI_DHT_EXIT_USAGE; }
+    rec->kind = kind;
+    rec->pk = identity.pk;
+    rec->seq = have_seq ? seq : now;
+    rec->end = now + ttl;
+    rec->body = (const uint8_t *)text[1];
+    rec->body_len = body_len;
+    if (cli_dht_label(text[0], rec->label) != 0 ||
+        kad_record_sign(rec, &identity.sk) != 0) {
+        fprintf(stderr, "could not build and sign the record\n");
+        free(rec);
+        return CLI_DHT_EXIT_USAGE;
     }
 
-    if (last_response.value) {
-        printf("Value: %.*s\n", (int)last_response.value->data_len,
-               (char *)last_response.value->data);
-        printf("  seq=%lu vid=%lu type=%d\n",
-               (unsigned long)last_response.value->seq,
-               (unsigned long)last_response.value->value_id,
-               last_response.value->type);
-    } else {
-        printf("(empty result)\n");
+    nodus_client_t client;
+    if (cli_dht_connect(&client, server_ip, server_port) != 0) {
+        free(rec);
+        return CLI_DHT_EXIT_USAGE;
     }
-    return 0;
+    nodus_dput_result_t res;
+    int rc = nodus_client_dput(&client, rec, 0, &res);
+    nodus_client_close(&client);
+
+    printf("kind=%s key=", kind == KAD_KIND_OWNED ? "OWNED" : "OPEN");
+    cli_print_hex(rec->key.bytes, NODUS_KEY_BYTES);
+    printf(" seq=%llu end=%llu\n", (unsigned long long)rec->seq,
+           (unsigned long long)rec->end);
+    free(rec);
+
+    int exit_code = CLI_DHT_EXIT_COULD_NOT;
+    switch (res.outcome) {
+    case NODUS_DPUT_STORED:
+        printf("STORED: %u of %u nodes asked answered STORED\n",
+               (unsigned)res.stored_by, (unsigned)res.asked);
+        exit_code = 0;
+        break;
+    case NODUS_DPUT_STALE:
+        printf("STALE: a newer version exists");
+        if (res.has_newer_seq)
+            printf(" (its sequence number %llu, information only)",
+                   (unsigned long long)res.newer_seq);
+        printf("; %u of %u nodes asked answered STORED\n",
+               (unsigned)res.stored_by, (unsigned)res.asked);
+        exit_code = CLI_DHT_EXIT_ALT;
+        break;
+    case NODUS_DPUT_NOT_STORED:
+        printf("NOT STORED: no node took it; reason: %s; %u nodes asked\n",
+               cli_reason_name(res.reason), (unsigned)res.asked);
+        exit_code = CLI_DHT_EXIT_THIRD;
+        break;
+    case NODUS_DPUT_REFUSED:
+        printf("REFUSED: reason: %s; %u of %u nodes asked answered STORED\n",
+               cli_reason_name(res.reason), (unsigned)res.stored_by,
+               (unsigned)res.asked);
+        exit_code = CLI_DHT_EXIT_REFUSED;
+        break;
+    case NODUS_DPUT_COULD_NOT:
+    default:
+        fprintf(stderr, "COULD NOT: ");
+        if (res.node_error)
+            fprintf(stderr, "the node answered with error %d\n", res.node_error);
+        else if (rc == NODUS_ERR_TIMEOUT)
+            fprintf(stderr, "no answer (time-out or lost session)\n");
+        else if (rc == NODUS_ERR_PROTOCOL_ERROR)
+            fprintf(stderr, "the answer does not decode\n");
+        else {
+            fprintf(stderr, "nothing was sent\n");
+            exit_code = CLI_DHT_EXIT_USAGE;     /* a local failure */
+        }
+        break;
+    }
+    return exit_code;
+}
+
+static int cli_dht_get_usage(void) {
+    fprintf(stderr,
+        "Usage: get [--open] [--owner <fp 128 hex>] [--writer <fp 128 hex>]\n"
+        "           [--after <fp 128 hex>] <key text>\n"
+        "  Reads the record(s) under the label SHA3-512(<key text>) (DHT, message dget).\n"
+        "  default  OWNED record of this identity; --owner reads another identity's\n"
+        "  --open   OPEN key: one entry per writer, in writer order, one page\n"
+        "  --writer only this writer's entry (OPEN)    --after  the page cursor (OPEN):\n"
+        "           the writers after this one; the answer prints the next cursor\n"
+        "  Exit: 0 FOUND, 2 EMPTY (the node asked enough holders and none has it),\n"
+        "        3 UNAVAILABLE (the node could not look), 5 COULD NOT (no answer or an\n"
+        "        answer not usable), 1 bad arguments or a local failure\n");
+    return CLI_DHT_EXIT_USAGE;
+}
+
+static int cmd_get(const char *server_ip, uint16_t server_port,
+                   int argc, char **argv, int optind_cmd) {
+    uint8_t     kind = KAD_KIND_OWNED;
+    nodus_key_t owner, writer, after;
+    bool        have_owner = false, have_writer = false, have_after = false;
+    const char *text = NULL;
+
+    for (int a = optind_cmd + 1; a < argc; a++) {
+        if (strcmp(argv[a], "--open") == 0) {
+            kind = KAD_KIND_OPEN;
+        } else if (strcmp(argv[a], "--owner") == 0 && a + 1 < argc) {
+            if (cli_hex_n(argv[++a], owner.bytes, NODUS_KEY_BYTES) != 0) {
+                fprintf(stderr, "--owner must be 128 hex digits\n");
+                return cli_dht_get_usage();
+            }
+            have_owner = true;
+        } else if (strcmp(argv[a], "--writer") == 0 && a + 1 < argc) {
+            if (cli_hex_n(argv[++a], writer.bytes, NODUS_KEY_BYTES) != 0) {
+                fprintf(stderr, "--writer must be 128 hex digits\n");
+                return cli_dht_get_usage();
+            }
+            have_writer = true;
+        } else if (strcmp(argv[a], "--after") == 0 && a + 1 < argc) {
+            if (cli_hex_n(argv[++a], after.bytes, NODUS_KEY_BYTES) != 0) {
+                fprintf(stderr, "--after must be 128 hex digits\n");
+                return cli_dht_get_usage();
+            }
+            have_after = true;
+        } else if (argv[a][0] == '-' && argv[a][1] == '-') {
+            fprintf(stderr, "unknown option %s\n", argv[a]);
+            return cli_dht_get_usage();
+        } else if (!text) {
+            text = argv[a];
+        } else {
+            return cli_dht_get_usage();
+        }
+    }
+    if (!text || (have_owner && kind == KAD_KIND_OPEN))
+        return cli_dht_get_usage();
+
+    nodus_dget_req_t rq;
+    memset(&rq, 0, sizeof(rq));
+    rq.kind = kind;
+    uint8_t label[KAD_LABEL_BYTES];
+    nodus_key_t own_fp;
+    if (cli_dht_label(text, label) != 0 ||
+        kad_writer_fp(&identity.pk, &own_fp) != 0 ||
+        kad_key_derive(kind, have_owner ? &owner : &own_fp, label, &rq.key) != 0) {
+        fprintf(stderr, "could not derive the key\n");
+        return CLI_DHT_EXIT_USAGE;
+    }
+    rq.writer = have_writer ? &writer : NULL;
+    rq.after = have_after ? &after : NULL;
+
+    nodus_client_t client;
+    if (cli_dht_connect(&client, server_ip, server_port) != 0)
+        return CLI_DHT_EXIT_USAGE;
+    nodus_dget_result_t res;
+    int rc = nodus_client_dget(&client, &rq, 1, 0, 0, &res);
+    nodus_client_close(&client);
+
+    printf("kind=%s key=", kind == KAD_KIND_OWNED ? "OWNED" : "OPEN");
+    cli_print_hex(rq.key.bytes, NODUS_KEY_BYTES);
+    printf("\n");
+
+    int exit_code = CLI_DHT_EXIT_COULD_NOT;
+    switch (res.outcome) {
+    case NODUS_DGET_FOUND:
+        printf("FOUND: %zu record(s); %u of %u nodes gave a usable answer\n",
+               res.count, (unsigned)res.usable, (unsigned)res.asked);
+        if (res.expired)
+            printf("  %zu record(s) had expired by this clock and were left out\n",
+                   res.expired);
+        for (size_t i = 0; i < res.count; i++) {
+            const kad_record_t *r = &res.recs[i];
+            printf("  writer=");
+            cli_print_hex(r->writer.bytes, NODUS_KEY_BYTES);
+            printf(" seq=%llu end=%llu body(%zu)=",
+                   (unsigned long long)r->seq, (unsigned long long)r->end,
+                   r->body_len);
+            cli_print_body(r->body, r->body_len);
+            printf("\n");
+        }
+        if (res.more) {
+            printf("  more: next page after writer ");
+            cli_print_hex(res.next.bytes, NODUS_KEY_BYTES);
+            printf("  (--after)\n");
+        }
+        exit_code = 0;
+        break;
+    case NODUS_DGET_EMPTY:
+        printf("EMPTY: %u of %u nodes gave a usable answer and none holds it\n",
+               (unsigned)res.usable, (unsigned)res.asked);
+        exit_code = CLI_DHT_EXIT_ALT;
+        break;
+    case NODUS_DGET_UNAVAILABLE:
+        printf("UNAVAILABLE: the node could not look (%u of %u usable answers)",
+               (unsigned)res.usable, (unsigned)res.asked);
+        if (res.reason)
+            printf("; reason: %s", cli_reason_name(res.reason));
+        printf("\n");
+        exit_code = CLI_DHT_EXIT_THIRD;
+        break;
+    case NODUS_DGET_COULD_NOT:
+    default:
+        fprintf(stderr, "COULD NOT: ");
+        if (res.node_error)
+            fprintf(stderr, "the node answered with error %d\n", res.node_error);
+        else if (rc == NODUS_ERR_TIMEOUT)
+            fprintf(stderr, "no answer (time-out or lost session)\n");
+        else if (rc == 0)
+            fprintf(stderr, "the answer was not usable (it does not decode, "
+                    "holds a record that is not what was asked for, or "
+                    "contradicts itself)\n");
+        else {
+            fprintf(stderr, "nothing was sent\n");
+            exit_code = CLI_DHT_EXIT_USAGE;     /* a local failure */
+        }
+        break;
+    }
+    nodus_dget_results_free(&res, 1);
+    return exit_code;
 }
 
 /* P2P-PORT F6 — `witness`: the committee as THIS node's chain states it.
@@ -850,47 +1134,6 @@ static int cmd_coins(const char *server_ip, uint16_t server_port) {
                 (int)NODUS_DNAC_MAX_UTXO_RESULTS);
     nodus_client_free_utxo_result(&r);
     nodus_client_close(&client);
-    return 0;
-}
-
-static int cmd_listen(const char *key_str) {
-    nodus_key_t key;
-    nodus_hash((const uint8_t *)key_str, strlen(key_str), &key);
-
-    size_t len = 0;
-    uint32_t txn = next_txn++;
-    nodus_t2_listen(txn, session_token, &key,
-                     proto_buf, sizeof(proto_buf), &len);
-    nodus_tcp_send(server_conn, proto_buf, len);
-
-    if (!wait_response(5000)) {
-        fprintf(stderr, "No response to LISTEN\n");
-        return 1;
-    }
-
-    if (last_response.type == 'e') {
-        fprintf(stderr, "LISTEN error: [%d] %s\n",
-                last_response.error_code, last_response.error_msg);
-        return 1;
-    }
-
-    printf("Listening on key '%s'. Press Ctrl+C to stop.\n", key_str);
-
-    /* Wait for notifications */
-    while (running) {
-        response_ready = false;
-        nodus_tcp_poll(&transport, 1000);
-
-        if (response_ready) {
-            if (strcmp(last_response.method, "value_changed") == 0 &&
-                last_response.value) {
-                printf("[notify] %.*s\n",
-                       (int)last_response.value->data_len,
-                       (char *)last_response.value->data);
-            }
-        }
-    }
-
     return 0;
 }
 
@@ -13671,9 +13914,15 @@ static void usage(const char *prog) {
     fprintf(stderr, "\nCommands:\n");
     fprintf(stderr, "  whoami           Show identity\n");
     fprintf(stderr, "  ping             Ping server\n");
-    fprintf(stderr, "  put <key> <val>  Store DHT value\n");
-    fprintf(stderr, "  get <key>        Retrieve DHT value\n");
-    fprintf(stderr, "  listen <key>     Subscribe to key changes\n");
+    fprintf(stderr, "  put [--open] [--seq N] [--ttl S] <key text> <value text>\n");
+    fprintf(stderr, "                   Store one signed test record (OWNED by this identity by\n");
+    fprintf(stderr, "                   default; label = SHA3-512 of the key text; seq = the clock;\n");
+    fprintf(stderr, "                   life --ttl seconds, default 86400, at most 30 days).\n");
+    fprintf(stderr, "                   Exit: 0 STORED, 2 STALE, 3 NOT STORED, 4 REFUSED, 5 COULD NOT\n");
+    fprintf(stderr, "  get [--open] [--owner FP] [--writer FP] [--after FP] <key text>\n");
+    fprintf(stderr, "                   Read it back (use the same -i identity, or --owner).\n");
+    fprintf(stderr, "                   Exit: 0 FOUND, 2 EMPTY, 3 UNAVAILABLE, 5 COULD NOT\n");
+    fprintf(stderr, "                   (`put` / `get` with no argument: their own help)\n");
     fprintf(stderr, "  servers          List cluster servers\n");
     fprintf(stderr, "  presence [fp..]  Query presence (self + optional fps)\n");
     fprintf(stderr, "  hold             Stay connected (test presence visibility)\n");
@@ -13992,6 +14241,16 @@ int main(int argc, char **argv) {
         return rc;
     }
 
+    /* put, get: their own nodus_client_t session (dput, dget), as THIS
+     * identity — the record is signed with its key. */
+    if (strcmp(command, "put") == 0 || strcmp(command, "get") == 0) {
+        int rc = strcmp(command, "put") == 0
+                     ? cmd_put(server_ip, server_port, argc, argv, optind)
+                     : cmd_get(server_ip, server_port, argc, argv, optind);
+        nodus_identity_clear(&identity);
+        return rc;
+    }
+
     /* witness: its own nodus_client_t session (dnac_committee). */
     if (strcmp(command, "witness") == 0) {
         int rc = cmd_witness(server_ip, server_port);
@@ -14248,31 +14507,10 @@ int main(int argc, char **argv) {
         rc = cmd_ping();
     } else if (strcmp(command, "servers") == 0) {
         rc = cmd_servers();
-    } else if (strcmp(command, "put") == 0) {
-        if (optind + 2 >= argc) {
-            fprintf(stderr, "Usage: put <key> <value>\n");
-            rc = 1;
-        } else {
-            rc = cmd_put(argv[optind + 1], argv[optind + 2]);
-        }
-    } else if (strcmp(command, "get") == 0) {
-        if (optind + 1 >= argc) {
-            fprintf(stderr, "Usage: get <key>\n");
-            rc = 1;
-        } else {
-            rc = cmd_get(argv[optind + 1]);
-        }
     } else if (strcmp(command, "presence") == 0) {
         rc = cmd_presence(argc, argv, optind);
     } else if (strcmp(command, "hold") == 0) {
         rc = cmd_presence_hold();
-    } else if (strcmp(command, "listen") == 0) {
-        if (optind + 1 >= argc) {
-            fprintf(stderr, "Usage: listen <key>\n");
-            rc = 1;
-        } else {
-            rc = cmd_listen(argv[optind + 1]);
-        }
     } else {
         fprintf(stderr, "Unknown command: %s\n", command);
         rc = 1;

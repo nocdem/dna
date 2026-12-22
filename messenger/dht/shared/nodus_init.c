@@ -1189,16 +1189,9 @@ int nodus_messenger_get_connected_endpoint(char *ip_out, size_t ip_len,
     nodus_client_t *client = nodus_singleton_get();
     if (!client) return -1;
 
-    int rc = -1;
-    /* Same read pattern as the TOFU snapshot above: the live connection
-     * (client->conn), never config.servers[server_idx] — the index can
+    /* The live connection, never config.servers[server_idx] — the index can
      * be stale after failover. */
-    nodus_tcp_conn_t *conn = (nodus_tcp_conn_t *)client->conn;
-    if (conn && conn->ip[0] && conn->port > 0) {
-        snprintf(ip_out, ip_len, "%s", conn->ip);
-        *port_out = conn->port;
-        rc = 0;
-    }
+    int rc = nodus_client_endpoint(client, ip_out, ip_len, port_out);
     nodus_singleton_release();
     return rc;
 }

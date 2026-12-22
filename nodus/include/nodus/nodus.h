@@ -21,6 +21,8 @@
 
 #include "nodus/nodus_types.h"
 #include "core/nodus_media_storage.h"
+#include "kad/kad_record.h"          /* the new DHT: dput / dget            */
+#include "kad/kad_client_wire.h"
 #include "channel/nodus_channel_store.h"
 #include "crypto/nodus_channel_crypto.h"
 #include <pthread.h>
@@ -138,6 +140,21 @@ typedef struct {
     size_t      raw_response_len;
     _Atomic bool ready;
     bool        in_use;
+
+    /* DHT put and get (nodus_client_dput / nodus_client_dget): the slot of
+     * such a call takes the answer FRAMES, raw, not one decoded response.
+     * kad_kind 0 is an ordinary slot and none of the fields below is used
+     * (it keeps the one-response rule of client_on_frame, C-04). A dput slot
+     * takes one frame (position 0); a dget slot takes one frame per
+     * position, each position once, in any order. Everything below is
+     * written by the read thread and read by the caller only under
+     * pending_mutex. */
+    uint8_t     kad_kind;       /* 0, KAD_CW_PUT or KAD_CW_GET              */
+    uint8_t     kad_expect;     /* positions the caller waits for           */
+    uint8_t     kad_have;       /* bit i: position i holds its frame        */
+    int         kad_err;        /* an error frame came: its code (> 0)      */
+    uint8_t    *kad_frame[KAD_CW_MAX_GETS];     /* malloc'd copies          */
+    size_t      kad_frame_len[KAD_CW_MAX_GETS];
 } nodus_pending_t;
 
 /* ── Circuit (VPN mesh Faz 1) ───────────────────────────────────── */
@@ -182,11 +199,11 @@ struct nodus_tcp_conn;
 typedef struct nodus_client {
     nodus_client_config_t  config;
     nodus_identity_t       identity;
-    nodus_client_state_t   state;
+    _Atomic nodus_client_state_t state; /* the read thread writes, callers poll it */
 
     /* TCP transport (opaque — managed internally) */
     void                  *tcp;        /* nodus_tcp_t* */
-    void                  *conn;       /* nodus_tcp_conn_t* */
+    _Atomic(void *)        conn;       /* nodus_tcp_conn_t*; written under send_mutex */
 
     /* Session */
     uint8_t                token[NODUS_SESSION_TOKEN_LEN];
@@ -672,6 +689,156 @@ void nodus_client_free_batch_result(nodus_batch_result_t *results, int count);
 
 /** Free results from nodus_client_count_batch(). */
 void nodus_client_free_count_result(nodus_count_result_t *results, int count);
+
+/**
+ * Address and port of the node this client is connected to. Safe from any
+ * thread: the connection cannot be freed meanwhile (reading client->conn and
+ * following it is not). 0, or -1 when there is no connection.
+ */
+int nodus_client_endpoint(nodus_client_t *client, char *ip_out, size_t ip_cap,
+                          uint16_t *port_out);
+
+/* ── New DHT: dput and dget (M5 and M6) ───────────────────────────────
+ *
+ * Governing record: docs/plans/approved/2026-12-22-new-dht-kademlia.md
+ * (4.6, 4.7, 4.10, 7.4 L16 L18 L28, 7.5 M5 and M6). The bytes are
+ * kad_client_wire's. The calls block like the calls above and take no
+ * callback. The old put / get / get_all / batch calls stay until the
+ * wallet moves to these (package P6b).
+ *
+ * The results of the plan are kept apart and never merged:
+ *   store   STORED, STALE, NOT STORED, REFUSED
+ *   read    FOUND, EMPTY, UNAVAILABLE
+ * plus COULD NOT, which is this library's own and is the zero value: no
+ * answer in time, a lost session, an error frame, an answer that does not
+ * decode, or an answer that fails a check below. COULD NOT is never EMPTY
+ * and never STORED; a caller that reads a zeroed result reads COULD NOT.
+ *
+ * "Now" for the live check of a returned record is the wall clock in
+ * seconds, read when the answers are in. The library reads it with nodus_time_now() (the transport's wall
+ * clock, compiled into the browser module too, and the clock this file
+ * already reads for its own log lines); a caller that holds its own clock
+ * (a test, or a browser page) passes it instead. 0 means "read it".
+ */
+
+/** The result of one dput. The zero value is COULD NOT. */
+typedef enum {
+    NODUS_DPUT_COULD_NOT  = 0,
+    NODUS_DPUT_STORED     = KAD_PUT_STORED,     /* at least one node holds it */
+    NODUS_DPUT_STALE      = KAD_PUT_STALE,      /* a newer version exists     */
+    NODUS_DPUT_NOT_STORED = KAD_PUT_NOT_STORED, /* no node took it            */
+    NODUS_DPUT_REFUSED    = KAD_PUT_REFUSED     /* the node refused it        */
+} nodus_dput_outcome_t;
+
+typedef struct {
+    nodus_dput_outcome_t outcome;
+    uint8_t  stored_by;         /**< nodes that answered STORED ("ack")       */
+    uint8_t  asked;             /**< nodes asked ("n")                        */
+    uint8_t  reason;            /**< KAD_REASON_*, NOT STORED and REFUSED     */
+    bool     has_newer_seq;     /**< STALE                                    */
+    uint64_t newer_seq;         /**< information only: never sign from it (4.10) */
+    int      node_error;        /**< the code of an error frame, else 0       */
+} nodus_dput_result_t;
+
+/** The result of one get of a dget. The zero value is COULD NOT. */
+typedef enum {
+    NODUS_DGET_COULD_NOT   = 0,
+    NODUS_DGET_FOUND       = KAD_GET_FOUND,
+    NODUS_DGET_EMPTY       = KAD_GET_EMPTY,
+    NODUS_DGET_UNAVAILABLE = KAD_GET_UNAVAILABLE
+} nodus_dget_outcome_t;
+
+/** One get: what to read. The pointers must stay valid for the call. */
+typedef struct {
+    uint8_t            kind;     /**< KAD_KIND_OWNED or KAD_KIND_OPEN         */
+    nodus_key_t        key;      /**< the record key (kad_key_derive)         */
+    const nodus_key_t *writer;   /**< only this writer; NULL = any            */
+    const nodus_key_t *after;    /**< page cursor: writers after this one;
+                                  *   NULL = from the start                   */
+} nodus_dget_req_t;
+
+/**
+ * The answer to one get. Own it: free it with nodus_dget_results_free.
+ *
+ * recs[0..count) are the records that passed all three checks of 4.7
+ * against THIS request (kad_record_check_read: authentic, what was asked
+ * for, live by `now`), in writer order. Their bodies point into `frame`,
+ * which the result owns: they are valid until the result is freed.
+ * `expired` counts the records of the answer that were authentic and asked
+ * for but had expired by `now`: each was left out alone and the answer stays
+ * usable. So FOUND can come with count 0 when every record had expired by
+ * this clock: that is neither EMPTY nor "absent".
+ * An answer holding a record that is not authentic or not what was asked
+ * for is not usable as a whole: the outcome is COULD NOT.
+ * Also COULD NOT: an answer that does not decode; FOUND with no usable
+ * answer, EMPTY with fewer usable answers than KAD_CW_EMPTY_QUORUM (a node
+ * contradicting itself); "more" with "only this writer"; a cursor that does
+ * not advance (`next` not after the request's cursor).
+ */
+typedef struct {
+    nodus_dget_outcome_t outcome;
+    uint8_t       usable;       /**< usable answers ("ok")                    */
+    uint8_t       asked;        /**< nodes asked ("n")                        */
+    uint8_t       reason;       /**< UNAVAILABLE: busy / lookup cut, else 0   */
+    int           node_error;   /**< the code of an error frame, else 0       */
+    kad_record_t *recs;         /**< heap array of `count` records            */
+    size_t        count;
+    size_t        expired;
+    bool          more;         /**< a next page exists                       */
+    nodus_key_t   next;         /**< the cursor of the next page, with `more` */
+    uint8_t      *frame;        /**< owns the bytes the bodies point into     */
+} nodus_dget_result_t;
+
+/** Waits of the two calls: L28 (store 20 s, read 30 s at the node) plus the 5 s
+ *  the plan adds for the client. A timeout_ms of 0 or less means these. */
+#define NODUS_DPUT_TIMEOUT_MS  25000
+#define NODUS_DGET_TIMEOUT_MS  35000
+
+/**
+ * Store one signed record (M5). The record must be authentic
+ * (kad_record_authentic): a record that is not is refused here and never
+ * sent. On the 4001 session the answer comes from the node the client is
+ * connected to, which stored it on the nodes closest to its key.
+ *
+ * @return 0                        an answer arrived and decoded: out->outcome
+ *                                  is STORED, STALE, NOT STORED or REFUSED
+ *         NODUS_ERR_TIMEOUT        no answer in timeout_ms, or the session was
+ *                                  lost: out->outcome COULD NOT
+ *         NODUS_ERR_PROTOCOL_ERROR an answer arrived that does not decode
+ *         a node error code        an error frame: out->node_error
+ *         -1                       nothing was sent: bad arguments, not ready,
+ *                                  the record is not authentic or does not
+ *                                  encode, no pending slot, send failed
+ *         out is zeroed first; every non-zero return leaves outcome COULD NOT.
+ */
+int nodus_client_dput(nodus_client_t *client, const kad_record_t *rec,
+                      int timeout_ms, nodus_dput_result_t *out);
+
+/**
+ * Read 1 to KAD_CW_MAX_GETS keys in one frame (M6). The node answers each
+ * with its own frame; they may arrive in any order and are matched to
+ * their get by position. out has n entries, out[i] answers reqs[i]; they are
+ * all initialised here, also on failure, and the caller frees them with
+ * nodus_dget_results_free.
+ *
+ * @return 0                        every get got an answer frame (each may
+ *                                  still be COULD NOT: see nodus_dget_result_t)
+ *         NODUS_ERR_TIMEOUT        at least one get got no frame in
+ *                                  timeout_ms, or the session was lost; those
+ *                                  are COULD NOT, the others are as answered
+ *         a node error code        an error frame ended the call: the gets
+ *                                  without a frame are COULD NOT with
+ *                                  node_error set
+ *         -1                       nothing was sent: bad arguments (n out of
+ *                                  1..8, a NULL pointer, an unknown kind),
+ *                                  not ready, no pending slot, send failed
+ */
+int nodus_client_dget(nodus_client_t *client, const nodus_dget_req_t *reqs,
+                      size_t n, uint64_t now, int timeout_ms,
+                      nodus_dget_result_t *out);
+
+/** Free what nodus_client_dget filled in: out[0..n). Safe on a zeroed array. */
+void nodus_dget_results_free(nodus_dget_result_t *out, size_t n);
 
 /**
  * Subscribe to changes on a DHT key.
