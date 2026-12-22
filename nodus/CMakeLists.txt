@@ -142,6 +142,9 @@ set(NODUS_SOURCES
     src/core/nodus_storage.c
     src/core/nodus_media_storage.c
 
+    # DHT record core: pure functions, all platforms and the browser module
+    src/kad/kad_record.c
+
     # Circuit (VPN mesh)
     src/circuit/nodus_circuit.c
     src/circuit/nodus_inter_circuit.c
@@ -1609,6 +1612,15 @@ add_test(NAME test_wire COMMAND test_wire)
 add_executable(test_value tests/test_value.c)
 target_link_libraries(test_value nodus dsa nodus)
 add_test(NAME test_value COMMAND test_value)
+
+# DHT record core (src/kad/kad_record.c): byte vectors, signature context,
+# CBOR strictness, lifetime rule, reader's check, selection rule, distance.
+# No network, no files, no clock.
+add_executable(test_kad_record tests/test_kad_record.c)
+target_link_libraries(test_kad_record nodus dsa nodus)
+target_compile_options(test_kad_record PRIVATE -Wall -Wextra)
+target_link_options(test_kad_record PRIVATE -Wl,--wrap=malloc)
+add_test(NAME test_kad_record COMMAND test_kad_record)
 
 # Identity test
 add_executable(test_identity tests/test_identity.c)
