@@ -144,6 +144,8 @@ set(NODUS_SOURCES
 
     # DHT record core: pure functions, all platforms and the browser module
     src/kad/kad_record.c
+    # DHT record store: one SQLite file (dht.db)
+    src/kad/kad_store.c
     # DHT routing table and node lookup: transport and clock are passed in
     src/kad/kad_routing.c
     src/kad/kad_lookup.c
@@ -1624,6 +1626,14 @@ target_link_libraries(test_kad_record nodus dsa nodus)
 target_compile_options(test_kad_record PRIVATE -Wall -Wextra)
 target_link_options(test_kad_record PRIVATE -Wl,--wrap=malloc)
 add_test(NAME test_kad_record COMMAND test_kad_record)
+
+# DHT record store (src/kad/kad_store.c): admission, limits, selection,
+# pages, the two times, iteration, offers, hand-off removal, sweep, counters.
+# One temporary SQLite file in a fresh directory under /tmp; no network.
+add_executable(test_kad_store tests/test_kad_store.c)
+target_link_libraries(test_kad_store nodus dsa nodus)
+target_compile_options(test_kad_store PRIVATE -Wall -Wextra)
+add_test(NAME test_kad_store COMMAND test_kad_store)
 
 # DHT routing table (src/kad/kad_routing.c) against a recording transport.
 # No network, no files, no clock.
