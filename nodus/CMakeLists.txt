@@ -152,6 +152,11 @@ set(NODUS_SOURCES
     # DHT routing table and node lookup: transport and clock are passed in
     src/kad/kad_routing.c
     src/kad/kad_lookup.c
+    # DHT messages between nodes, and the node logic on top of the four above
+    src/kad/kad_wire.c
+    src/kad/kad_node.c
+    src/kad/kad_node_client.c
+    src/kad/kad_node_keep.c
 
     # Circuit (VPN mesh)
     src/circuit/nodus_circuit.c
@@ -1658,6 +1663,25 @@ add_executable(test_kad_client tests/test_kad_client.c)
 target_link_libraries(test_kad_client nodus dsa kem nodus pthread)
 target_compile_options(test_kad_client PRIVATE -Wall -Wextra)
 add_test(NAME test_kad_client COMMAND test_kad_client)
+
+# DHT messages between nodes (src/kad/kad_wire.c): every field of M1 to M4.
+# No network, no files, no clock.
+add_executable(test_kad_wire tests/test_kad_wire.c)
+target_link_libraries(test_kad_wire nodus dsa nodus)
+target_compile_options(test_kad_wire PRIVATE -Wall -Wextra)
+add_test(NAME test_kad_wire COMMAND test_kad_wire)
+
+# DHT node logic (src/kad/kad_node*.c): whole nodes on the simulated network
+# (tests/kad_net.c on tests/kad_sim.c), simulated clock, no sockets. The stores
+# are SQLite files in a fresh directory under /tmp. The measurements T9 and T13
+# read their sizes from the environment, see the headers of the tests.
+foreach(kad_test node replication faults)
+    add_executable(test_kad_${kad_test} tests/test_kad_${kad_test}.c
+                   tests/kad_net.c tests/kad_sim.c)
+    target_link_libraries(test_kad_${kad_test} nodus dsa nodus)
+    target_compile_options(test_kad_${kad_test} PRIVATE -Wall -Wextra)
+    add_test(NAME test_kad_${kad_test} COMMAND test_kad_${kad_test})
+endforeach()
 
 # Identity test
 add_executable(test_identity tests/test_identity.c)

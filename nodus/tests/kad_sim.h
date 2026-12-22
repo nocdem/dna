@@ -154,6 +154,7 @@ bool kad_sim_break(kad_sim_t *s, int opener, int peer);
 const nodus_key_t *kad_sim_id(const kad_sim_t *s, int node);
 kad_contact_t      kad_sim_contact(const kad_sim_t *s, int node);
 int                kad_sim_find(const kad_sim_t *s, const nodus_key_t *id);
+bool               kad_sim_up(const kad_sim_t *s, int node);
 kad_routing_t     *kad_sim_table(kad_sim_t *s, int node);
 kad_lookups_t     *kad_sim_engine(kad_sim_t *s, int node);
 uint64_t           kad_sim_now(const kad_sim_t *s);

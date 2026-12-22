@@ -571,6 +571,10 @@ int kad_sim_find(const kad_sim_t *s, const nodus_key_t *id) {
     return -1;
 }
 
+bool kad_sim_up(const kad_sim_t *s, int node) {
+    return node_at(s, node)->state == NODE_UP;
+}
+
 kad_routing_t *kad_sim_table(kad_sim_t *s, int node) {
     return node_at(s, node)->rt;
 }
