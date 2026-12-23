@@ -443,7 +443,8 @@ test('requests: an old-format entry is never listed as a request', async t => {
 // are read with it in the same round, and the step is asked again in the next one; "none" (no salt on either side) is
 // not asked again and is no failure; and a request accepted from a contact without a salt says so in its own words
 // while the step waits, with nothing sent. Breaks: messages.js startContactCheck: `return false` when the status is
-// "wait"; leave out `saltChecked.add(fp)`; in accept leave out `result.status === 'wait' || !result.salt`. Falsely: a
+// "wait"; leave out `saltChecked.add(fp)`; in accept leave out `result.status === 'wait' || !result.salt`;
+// after the step throw an Error when `result.choice` is "none" (both of the first two). Falsely: a
 // module that fails instead of answering "wait" (that is test/connect-memory-wasm.test.js, third test).
 const WAIT = { status: 'wait', outcome: 'unreadable', why: 'busy', wrong_pair: '0', old_packets: '0', choice: 'none', salt: null };
 const count = (calls, name) => calls.filter(x => x === name).length;
@@ -456,6 +457,7 @@ test('salt step: "wait" keeps the held salt, the contact is read with it and ask
   const before = count(calls, 'nc_salt_reconcile');
   await session.action('sync');
   assert.equal(count(calls, 'nc_salt_reconcile'), before + 1, 'asked again');
+  assert.doesNotMatch(session.snapshot().feedback.sync, /could not be checked/, 'waiting is no failure of the contact');
 });
 
 test('salt step: "none" is an answer: not asked again, no read without a salt', async t => {
@@ -464,6 +466,8 @@ test('salt step: "none" is an answer: not asked again, no read without a salt', 
     nc_salt_reconcile: () => ({ ...WAIT, status: 'nothing_to_write', outcome: 'empty', why: 'none' }),
   } });
   assert.equal(count(calls, 'nc_salt_reconcile'), 1);
+  assert.match(session.snapshot().feedback.sync, /^Last checked /, 'the round in which it was asked has ended');
+  assert.doesNotMatch(session.snapshot().feedback.sync, /could not be checked/, 'and "none" is no failure of the contact');
   await session.action('sync');
   assert.equal(count(calls, 'nc_salt_reconcile'), 1, 'not asked again in this session');
   assert.equal(count(calls, 'nc_contact_reads'), 0, 'nothing is read without a salt');
