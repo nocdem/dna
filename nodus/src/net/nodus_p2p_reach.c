@@ -87,6 +87,7 @@ typedef struct {
     bool          confirmed;      /* this node's own listener saw it         */
     uint64_t      asked_epoch;
     bool          cleared;        /* ask again at the next epoch tick        */
+    uint32_t      paid;           /* dial data sent for this request         */
     bool          data_refused;
     bool          closed;         /* no request is open; the ids are kept    */
     uint8_t       old[ASK_OLD_IDS][NODUS_REACH_ID_LEN];  /* earlier ids      */
@@ -150,6 +151,7 @@ typedef struct {
 } rec_open_t;
 
 struct nodus_p2p_reach {
+    uint64_t              data_paid;      /* asker: dial data sent, all requests */
     nodus_p2p_host_t     *h;
     cmt_p2p_transport_t   rt;
     bool                  rt_init;
@@ -820,6 +822,7 @@ void nodus_p2p_reach_stats(const nodus_p2p_host_t *h, nodus_p2p_reach_stats_t *s
     for (i = 0; i < ASK_CAP; i++) {
         st->asks += r->asks[i].used && !r->asks[i].closed ? 1 : 0;
     }
+    st->data_paid = r->data_paid;
     st->events_dropped = r->ev_dropped;
 }
 
@@ -926,7 +929,8 @@ static void step_entry(nodus_p2p_reach_t *r, entry_t *e, int64_t now)
     if (e->state == E_FREE) {
         return;
     }
-    if (now >= e->deadline_ns) {
+    if (now >= e->deadline_ns &&
+        !(r->test_silent && c != NULL && e->state == E_SEND)) {   /* TEST ONLY: below */
         if (c == NULL) {
             if (!cmt_p2p_transport_cancel(&r->rt, e->slot, e->gen)) {
                 return;              /* its result is about to arrive */
@@ -946,7 +950,9 @@ static void step_entry(nodus_p2p_reach_t *r, entry_t *e, int64_t now)
     switch (e->state) {
     case E_SEND:
         if (r->test_silent) {
-            return;                  /* TEST ONLY: authenticated, then mute */
+            return;                  /* TEST ONLY: authenticated, then mute, and
+                                      * the connection ends by the asker's time-out
+                                      * alone (both sides have the same one) */
         }
         if (!can_seal(c)) {
             return;
@@ -1387,10 +1393,14 @@ static int svc_on_data_request(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
     if (match <= 0) {
         return match;                      /* -1: DATA_REQUEST nobody asked for */
     }
-    if (m->nbytes > NODUS_P2P_REACH_DATA_ASKER_MAX || !r->cfg.pay_data) {
+    /* The bound is for the whole request, not for one message: a checker that
+     * repeats its dial (3 for one address) asks 3 x 30 000 bytes. */
+    if (!r->cfg.pay_data || a->data_refused ||
+        m->nbytes > NODUS_P2P_REACH_DATA_ASKER_MAX - a->paid) {
         a->data_refused = true;            /* refused: the checker will end it */
         return 0;
     }
+    a->paid += m->nbytes;
     memset(zero, 0, sizeof(zero));
     for (left = m->nbytes; left > 0;) {
         size_t n = left > NODUS_REACH_DATA_CHUNK_MAX ? NODUS_REACH_DATA_CHUNK_MAX
@@ -1401,6 +1411,7 @@ static int svc_on_data_request(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
             return 0;
         }
         left -= (uint32_t)n;
+        r->data_paid += n;
     }
     return 0;
 }
@@ -1877,9 +1888,16 @@ static void svc_tick(nodus_p2p_reach_t *r, int64_t now)
         }
         switch (q->st) {
         case R_NOTICED:
-            if (now >= q->t_ns) {              /* no READY: the end of the queue */
-                q->st = R_QUEUED;
-                q->seq = ++r->seq;
+            if (now >= q->t_ns) {              /* no READY */
+                if (q->member) {               /* the end of the queue */
+                    q->st = R_QUEUED;
+                    q->seq = ++r->seq;
+                } else {
+                    /* a silent stranger gives its place back: there are two
+                     * for all strangers, and it may ask again after 60 s */
+                    send_answer(r, q, NODUS_REACH_CODE_BUSY, 0);
+                    q->st = R_DONE;
+                }
             }
             break;
         case R_DATA:

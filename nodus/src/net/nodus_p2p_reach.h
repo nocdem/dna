@@ -39,7 +39,8 @@
  * `nodus_p2p_host_params_t.reach_channel`; `nodus_p2p_reach_enable` then
  * turns the service on. Asker: `nodus_p2p_reach_ask` sends REQUEST; NOTICE
  * opens the window and is answered with READY; DATA_REQUEST is paid only by
- * a node with `pay_data` (and never above 100 000 bytes); ANSWER is kept.
+ * a node with `pay_data` (never above 100 000 bytes for one request);
+ * ANSWER is kept.
  * Checker: REQUEST goes into a queue (8 dial places for members, 2 for
  * others, a member is never answered busy, a non-member is served once in
  * 60 s), NOTICE / READY, DATA_REQUEST / DATA before a dial to an address
@@ -92,15 +93,15 @@ extern "C" {
  *    release A, 5.11) ───────────────────────────────────────────────── */
 /** The port a mode-0 request may name unless addr_book_strict is off. */
 #define NODUS_P2P_REACH_PORT        4004
-/** DATA_REQUEST always asks this many bytes; an asker refuses above the
- *  second number. */
+/** DATA_REQUEST always asks this many bytes; an asker sends at most the
+ *  second number for one request of its own, all DATA_REQUESTs together. */
 #define NODUS_P2P_REACH_DATA_BYTES      30000
 #define NODUS_P2P_REACH_DATA_ASKER_MAX  100000
 /** Dials at once: for members, and separately for everyone else. */
 #define NODUS_P2P_REACH_PLACES_MEMBER   8
 #define NODUS_P2P_REACH_PLACES_OTHER    2
-/** READY must follow NOTICE within this; else the request goes to the end
- *  of the queue. The data wait after DATA_REQUEST uses the same bound. */
+/** READY must follow NOTICE within this; else a member's request goes to the
+ *  end of the queue and a non-member's is answered busy. The data wait after DATA_REQUEST uses the same bound. */
 #define NODUS_P2P_REACH_READY_WAIT_NS   (5LL * 1000 * 1000 * 1000)
 /** A non-member is served once in this. */
 #define NODUS_P2P_REACH_OTHER_INTERVAL_NS (60LL * 1000 * 1000 * 1000)
@@ -195,6 +196,7 @@ typedef struct {
     int  dialing;              /* checker: dials in progress                */
     int  asks;                 /* asker: open requests                      */
     int  events_dropped;       /* events lost to a full queue               */
+    uint64_t data_paid;        /* asker: dial data bytes sent since enable  */
 } nodus_p2p_reach_stats_t;
 
 /** Build the pool (and, when the host carries the channel, the service)
