@@ -88,34 +88,52 @@
  *                   and leaves the file uncut; the honest source then
  *                   resumes at height 4. The ledger rows / table are
  *                   restored before each check.
- *  light_hashlist  the light node's hash list (storage package P-B2,
- *                   storage/nodus_light_hashlist.h; design 2026-10-19-
- *                   windows-light-storage §3 B2): anchored at header(P+1),
- *                   the backward header pass over fake 0x73 peers whose
- *                   honest answer is nodus_stfetch_answer_build over the
- *                   fixture store. (i) one honest peer: exactly P − 1
- *                   requests, all accepted; bounded steps (10 headers);
- *                   an unfinished list answers "absent"; the finished
- *                   list equals v2_blocks.block_id (G.v2) at every height
- *                   1 … P+1 and answers nothing at 0 or P+2. (iii) a
- *                   segment built with nodus_seg_build_open_src over the
- *                   list, every piece fetched as 0x73 answers, publishes
- *                   .dat / .idx / .ok byte-identical to the full node's
- *                   export (17 300 pieces). (ii) two peers, the FIRST
- *                   answer for ten requests bad — silent, not an answer,
- *                   another request's answer, a refusal, no header, an
- *                   undecodable header, header(h+2), a changed chain id
- *                   (the last request, header(2)), a later time, a changed
- *                   app_hash — each refused for its own reason (the last
- *                   three by VerifyBackwards), the other peer asked, one
- *                   request more each, the list still equal; the top
- *                   request (header(P)) included. One lying peer alone:
- *                   NODUS_LHL_STEP_ROUND and no progress; three bad peers:
- *                   each asked once, then ROUND; an honest peer joining
- *                   restores progress; a transport fault stops the step;
- *                   the constructor refuses k = 0, an anchor of another
- *                   height (k = 2), k·P+1 beyond int64, NULLs and an
- *                   anchor without a 64-byte last_block_id.
+ *  hashlist_build  (storage package 5; replaces the case light_hashlist of
+ *                   the removed storage/nodus_light_hashlist.*, whose
+ *                   backward header pass the table-6 answer made
+ *                   unnecessary) T8 "the right one builds a file": the P
+ *                   hashes of segment 1 as ONE answer (64 × P bytes,
+ *                   G.v2[1 … P]) against the proven Root(1)
+ *                   (dna_v2_segment_root), the hash of height P+1 from
+ *                   the downloader; a list with one hash changed is
+ *                   refused (NODUS_HL_ROOT); the accepted list is the
+ *                   build's hash source and every piece, fetched through
+ *                   the portable client (storage/nodus_seg_fetch.h) from
+ *                   the serving side's own answers over the fixture
+ *                   store, publishes .dat / .idx / .ok byte-identical to
+ *                   the full node's export, in exactly one request per
+ *                   part + the set + the commit. Break: in
+ *                   nodus_seg_hashlist_src answer height last + 1 from
+ *                   row 0 → the build refuses header(P) (V_HEADER_HASH)
+ *                   and the fetch never completes (bounded: the case
+ *                   fails). Leaves a directory under the test root.
+ *                   Falsely: a hash source that returns G.v2 for ANY
+ *                   height (this one answers 1 for heights outside).
+ *  file_check      (storage package 5, T7, plan 5.4 last paragraph) a file
+ *                   already on disk. The decision (nodus_seg_file_use):
+ *                   recorded with this Root(k) → used; otherwise checked.
+ *                   (1) a good COPIED file: nodus_seg_open_checked takes
+ *                   it out of the published state (it is not held during
+ *                   the check), the resume scan verifies every record, the
+ *                   client reports COMPLETE with NOT ONE request sent, it
+ *                   is published again byte for byte. (2) a byte of the
+ *                   record of height P − 10 damaged while the marker says
+ *                   held: the scan stops AT that height, the file is cut
+ *                   exactly there, only the rest (11 heights, the set, the
+ *                   commit) is fetched — none below the damage — and the
+ *                   result equals the original. (3) a crash at each step
+ *                   of taking it out of the published state (the file
+ *                   layer's n-th unlink or rename fails without effect,
+ *                   n = 1 … all of them): afterwards the segment is
+ *                   either still held with its files untouched or not
+ *                   held, and a restart checks it again and publishes the
+ *                   same bytes; also a crash after the move back. Break:
+ *                   in nodus_seg_unpublish skip the marker's unlink → the
+ *                   segment stays held during the check (check 1). Leaves
+ *                   directories under the test root (removed with it).
+ *                   Falsely: a good file passing because the scan was
+ *                   skipped (check 1 needs `build_next == 1` AFTER the
+ *                   scan and the damaged copy shows the scan runs).
  *  completeness    nothing is written for a piece that fails: a tampered
  *                   part (V_PROOF), a part with another index, a header
  *                   of another height / another chain position; K8a: the
@@ -200,15 +218,10 @@
  * nodus_witness_sthold_on_msg itself (the serving side's message entry)
  * is not driven here. hash_src: a source whose answer at one height
  * changes between two calls is not exercised (the contract forbids it,
- * nothing enforces it). light_hashlist: the anchor is header(P+1) taken
- * from the fixture, NOT verified by a light client here
- * (nodus_light_hashlist_new_from_client — the light client's call — is
- * not driven; the light client is test_cmt_light_client's subject); the
- * fixture chain is a fixed four-validator set with headers one second
- * apart, so the file's own hash and block_id checks (refusal reasons HASH
- * and BLOCK_ID) are never reached — VerifyBackwards refuses every changed
- * header first — and a pass at P = 17 280 over a real 4004 transport
- * (timeouts, a peer that answers late) is not run.
+ * nothing enforces it). hashlist_build / file_check: the peer is the
+ * serving side's own answer builder, called in the same thread (no 4004
+ * transport, no time-out); a crash is the file layer failing at the n-th
+ * unlink or rename without effect, not a process death.
  *
  * Requirements: a default build; no environment (NODUS_SEG_WIN_FIXTURE is
  * optional, win_fixture above — it leaves its <dir> behind). Writes under a fresh
@@ -226,7 +239,7 @@
 #include "witness/nodus_witness_storage_holder.h"
 #include "witness/nodus_witness_storage_probe.h"
 #include "witness/nodus_witness_v2_storage.h"
-#include "storage/nodus_light_hashlist.h"
+#include "storage/nodus_seg_fetch.h"
 #include "storage/nodus_fs.h"
 
 #include "dnac/dnac.h"
@@ -2187,352 +2200,324 @@ static int t_hash_src(void) {
     return 0;
 }
 
-/* ══ light_hashlist (storage package P-B2) ═════════════════════════════
- * The light node's hash list (storage/nodus_light_hashlist.h): the anchor
- * header(P+1), the backward header pass over FAKE 0x73 peers whose honest
- * answer is the serving side's own (nodus_stfetch_answer_build over the
- * fixture store, exactly the bytes a full node sends), and a segment
- * built over the finished list. */
-
-#define LP_PEERS 3
-
-typedef enum {
-    LP_HONEST = 0,
-    LP_SILENT,      /* no answer                                        */
-    LP_GARBAGE,     /* three bytes: not a 0x73 answer                   */
-    LP_OTHER_RQ,    /* the honest answer to ANOTHER request             */
-    LP_REFUSE,      /* NOT_HELD                                         */
-    LP_NO_HDR,      /* right rq, the header left out (cont = 0 shape)   */
-    LP_HDR_GARBAGE, /* right rq, a header field 1 longer than the bytes */
-    LP_HEIGHT,      /* right rq, header(h+2) instead of header(h+1)     */
-    LP_CHAIN,       /* header(h+1) with one chain-id byte changed       */
-    LP_TIME,        /* header(h+1) 10 s LATER than the header above it  */
-    LP_FIELD,       /* header(h+1) with one app_hash byte changed       */
-    LP_FAULT        /* the transport reports a local fault (-1)         */
-} lp_kind_t;
+/* ══ hashlist_build, file_check (storage package 5) ═════════════════════
+ * The portable fetch client (storage/nodus_seg_fetch.h) over a REAL, whole
+ * segment: the hash list from ONE table-6 answer as the build's hash source
+ * (plan 5.4 "The hashes", T8: "right one builds a file"), and a file that is
+ * already on disk (5.4 last paragraph, T7: "a copied-in or damaged file on
+ * disk is not used"). The peer is the serving side's own answer builder over
+ * the fixture store — exactly the bytes a full node sends. */
 
 typedef struct {
-    lp_kind_t        kind[LP_PEERS];   /* each peer's standing behaviour   */
-    uint64_t         at_h[16];         /* the FIRST answer for request h    */
-    lp_kind_t        at_kind[16];      /* (whichever peer gets it) is this  */
-    bool             at_used[16];
-    size_t           n_at;
-    uint64_t         calls[LP_PEERS];
-    uint8_t         *tmp;              /* NODUS_STFETCH_MSG_MAX             */
-    cmt_pb_header_t *hd;
-} lp_ctx_t;
+    nodus_cmt_store_t *store;
+    uint8_t  reply[NODUS_STFETCH_MSG_MAX];
+    size_t   reply_len;
+    int      have_reply;
+    unsigned sends;
+    uint64_t min_h;
+} fh_t;
 
-/* The honest answer to `r` from the fixture store into `out`. */
-static int lp_honest(const nodus_stfetch_req_t *r, uint8_t *out, size_t cap,
-                     size_t *len) {
-    return nodus_stfetch_answer_build(&G.store, NULL, r, out, cap, len) ==
-           NODUS_STFETCH_OK ? 0 : -1;
+static fh_t FH;
+static const char FH_ID[65] =
+    "abababababababababababababababababababababababababababababababab";
+
+static int fh_holders(void *c, uint64_t k, int prev, uint8_t (*fp)[64],
+                      size_t cap, size_t *n) {
+    (void)c; (void)k; (void)prev; (void)fp; (void)cap;
+    *n = 0;
+    return 0;
 }
-
-/* Re-encode an OK answer in `ans` with header `hdr` (the body and the
- * proof kept). */
-static int lp_reencode(lp_ctx_t *c, uint8_t *ans, size_t cap, size_t *len,
-                       const uint8_t *hdr, size_t hl) {
-    nodus_stfetch_ans_view_t a;
-    if (nodus_stfetch_ans_decode(ans, *len, &a) != 0) return -1;
-    memcpy(c->tmp, ans, *len);              /* the view points into ans */
-    const size_t bo = (size_t)(a.body - ans), po = (size_t)(a.proof - ans);
-    uint8_t rq[64];
-    memcpy(rq, a.rq, 64);
-    return nodus_stfetch_ans_encode(rq, hdr, hl,
-                                    a.body_len ? c->tmp + bo : NULL,
-                                    a.body_len,
-                                    a.proof_len ? c->tmp + po : NULL,
-                                    a.proof_len, ans, cap, len);
+static int fh_peer_count(void *c) { (void)c; return 1; }
+static int fh_peer_id(void *c, int i, char out[NODUS_SEG_FETCH_PEER_ID_CAP]) {
+    (void)c;
+    if (i != 0) return 0;
+    memcpy(out, FH_ID, NODUS_SEG_FETCH_PEER_ID_CAP);
+    return 1;
 }
-
-static int lp_request(void *ctx, size_t peer, const uint8_t *req,
-                      size_t req_len, uint8_t *ans, size_t cap,
-                      size_t *ans_len) {
-    lp_ctx_t *c = ctx;
+static int fh_connected(void *c, const char *id) {
+    (void)c;
+    return strcmp(id, FH_ID) == 0;
+}
+static int fh_send(void *c, const char *id, const uint8_t *msg, size_t len) {
     nodus_stfetch_req_t r;
-    if (!c || peer >= LP_PEERS ||
-        nodus_stfetch_req_decode(req, req_len, &r) != 0)
-        return -1;
-    c->calls[peer]++;
-    lp_kind_t k = c->kind[peer];
-    for (size_t i = 0; i < c->n_at; i++)
-        if (!c->at_used[i] && c->at_h[i] == r.h) {
-            c->at_used[i] = true;
-            k = c->at_kind[i];
-            break;
-        }
-    if (k == LP_FAULT) return -1;
-    if (k == LP_SILENT) return 1;
-    if (k == LP_GARBAGE) {
-        ans[0] = NODUS_STFETCH_KIND_ANS; ans[1] = 0x55; ans[2] = 0xAA;
-        *ans_len = 3;
+    (void)c;
+    if (strcmp(id, FH_ID) != 0 || nodus_stfetch_req_decode(msg, len, &r) != 0)
         return 0;
-    }
-    if (k == LP_OTHER_RQ) {
-        nodus_stfetch_req_t o = r;
-        o.h = r.h > 1 ? r.h - 1u : r.h + 1u;
-        return lp_honest(&o, ans, cap, ans_len) == 0 ? 0 : -1;
-    }
-    if (k == LP_REFUSE) {
-        uint8_t rq[64];
-        if (nodus_stfetch_req_id(&r, rq) != 0 ||
-            nodus_stfetch_ans_refusal(rq, NODUS_STFETCH_REF_NOT_HELD, ans) != 0)
-            return -1;
-        *ans_len = NODUS_STFETCH_REFUSAL_LEN;
-        return 0;
-    }
-    if (lp_honest(&r, ans, cap, ans_len) != 0) return -1;
-    if (k == LP_HONEST) return 0;
-    if (k == LP_NO_HDR) return lp_reencode(c, ans, cap, ans_len, NULL, 0);
-    if (k == LP_HDR_GARBAGE) {
-        static const uint8_t bad[2] = { 0x0A, 0x7F };  /* field 1, 127 bytes
-                                                        * announced, none */
-        return lp_reencode(c, ans, cap, ans_len, bad, sizeof(bad));
-    }
-    uint8_t hb[NODUS_SEG_HEADER_MAX];
-    size_t hl = 0;
-    if (k == LP_HEIGHT) {
-        nodus_stfetch_req_t up = r;           /* h + 1 <= last: brings   */
-        up.h = r.h + 1u;                      /* header(h + 2)           */
-        nodus_stfetch_ans_view_t a;
-        size_t l2 = 0;
-        if (lp_honest(&up, c->tmp, NODUS_STFETCH_MSG_MAX, &l2) != 0 ||
-            nodus_stfetch_ans_decode(c->tmp, l2, &a) != 0 ||
-            a.hdr_len > sizeof(hb))
-            return -1;
-        memcpy(hb, a.hdr, a.hdr_len);
-        hl = a.hdr_len;
-    } else {
-        nodus_stfetch_ans_view_t a;
-        if (nodus_stfetch_ans_decode(ans, *ans_len, &a) != 0) return -1;
-        cmt_pb_header_init(c->hd);
-        if (cmt_pb_header_unmarshal(a.hdr, a.hdr_len, c->hd) != CMT_OK)
-            return -1;
-        if (k == LP_CHAIN) c->hd->chain_id[0] ^= 0x01;
-        else if (k == LP_TIME) c->hd->time.seconds += 10;
-        else if (k == LP_FIELD) c->hd->app_hash[0] ^= 0x01;
-        if (cmt_pb_header_marshal(c->hd, hb, sizeof(hb), &hl) != CMT_OK)
-            return -1;
-    }
-    return lp_reencode(c, ans, cap, ans_len, hb, hl);
+    FH.sends++;
+    if (FH.min_h == 0 || r.h < FH.min_h) FH.min_h = r.h;
+    FH.have_reply = nodus_stfetch_answer_build(FH.store, NULL, &r, FH.reply,
+                                               sizeof(FH.reply), &FH.reply_len)
+                        == NODUS_STFETCH_OK;
+    return 1;
 }
 
-/* Step `hl` to the end. @return the last step code. */
-static int lp_run(nodus_light_hashlist_t *hl, lp_ctx_t *c, size_t n_peers) {
-    const nodus_light_fetch_t f = { c, n_peers, lp_request };
-    int rc;
-    while ((rc = nodus_light_hashlist_step(hl, &f, 1000)) ==
-           NODUS_LHL_STEP_MORE) { }
+/* Fetch the rest of `b` from the fixture store through the client, bounded.
+ * @return 0 COMPLETE / 1 not complete within the bound / -1 fault. */
+static int fh_run(nodus_seg_build_t *b, int bound) {
+    nodus_seg_fetch_host_t host;
+    uint8_t me[64];
+    nodus_seg_fetch_t *f;
+    int64_t now = 100000;
+    int rc = 1;
+    memset(&host, 0, sizeof(host));
+    host.holders = fh_holders;
+    host.peer_count = fh_peer_count;
+    host.peer_id = fh_peer_id;
+    host.connected = fh_connected;
+    host.send = fh_send;
+    memset(me, 0x55, sizeof(me));
+    FH.store = &G.store;
+    FH.have_reply = 0;
+    FH.sends = 0;
+    FH.min_h = 0;
+    f = nodus_seg_fetch_new(&host, me);
+    if (!f) return -1;
+    nodus_seg_fetch_bind(f, b);
+    for (int i = 0; i < bound && rc == 1; i++) {
+        nodus_seg_fetch_ev_t ev = nodus_seg_fetch_tick(f, now);
+        if (ev == NODUS_SEG_FETCH_EV_NONE && FH.have_reply) {
+            FH.have_reply = 0;
+            (void)nodus_seg_fetch_on_message(f, FH_ID, FH.reply, FH.reply_len,
+                                             now, &ev);
+        }
+        if (ev == NODUS_SEG_FETCH_EV_COMPLETE) rc = 0;
+        else if (ev == NODUS_SEG_FETCH_EV_FAULT) rc = -1;
+        now += 1;
+    }
+    nodus_seg_fetch_unbind(f);
+    nodus_seg_fetch_free(f);
     return rc;
 }
 
-/* The finished list answers G.v2[h] over [1, P+1] and nothing outside. */
-static int lp_list_ok(const nodus_light_hashlist_t *hl) {
-    const nodus_seg_hash_src_t s = nodus_light_hashlist_src(hl);
-    uint8_t out[64];
-    for (uint64_t h = 1; h <= P_LEN + 1u; h++)
-        if (s.hash_at(s.ctx, h, out) != 0 || memcmp(out, G.v2[h], 64) != 0)
-            return 0;
-    return s.hash_at(s.ctx, 0, out) == 1 &&
-           s.hash_at(s.ctx, P_LEN + 2u, out) == 1;
+/* a complete segment 1 from the fixture: the P hashes, Root(1), the hash of
+ * height P + 1 */
+static int t_hashlist_build(void) {
+    char dir[512];
+    uint8_t root[64];
+    nodus_seg_hashlist_t *l = NULL;
+    nodus_seg_build_t *b = NULL;
+    nodus_seg_hash_src_t src;
+    unsigned parts2 = 0;
+
+    CHECK(dna_v2_segment_root(1, (const uint8_t (*)[64])G.v2[1], root) == 0,
+          "Root(1) over the fixture's block ids");
+    CHECK(nodus_seg_hashlist_new(1, G.v2[1], (size_t)P_LEN * 64u, root,
+                                 G.v2[P_LEN + 1], NODUS_HL_NEXT_DOWNLOADER, &l)
+              == NODUS_HL_OK && l, "the list from ONE answer is accepted");
+    /* the same list with one hash changed does not build a file */
+    {
+        uint8_t *bad = malloc((size_t)P_LEN * 64u);
+        nodus_seg_hashlist_t *x = NULL;
+        CHECK(bad != NULL, "alloc");
+        memcpy(bad, G.v2[1], (size_t)P_LEN * 64u);
+        bad[(size_t)(P_LEN / 2) * 64u] ^= 1;
+        CHECK(nodus_seg_hashlist_new(1, bad, (size_t)P_LEN * 64u, root,
+                                     G.v2[P_LEN + 1], NODUS_HL_NEXT_DOWNLOADER, &x)
+                  == NODUS_HL_ROOT && !x, "a changed list is refused (Root)");
+        free(bad);
+    }
+    CHECK(mk_sub("hl_build", dir, sizeof(dir)) == 0, "dir");
+    src = nodus_seg_hashlist_src(l);
+    CHECK(nodus_seg_build_open_src(dir, 1, &src, &b) == 0 && b &&
+          nodus_seg_build_resume_step(b, 1) == 1, "open over the list");
+    CHECK(fh_run(b, 100000) == 0, "every piece fetched and verified against the list");
+    for (uint64_t h = 7; h <= P_LEN; h += 1000) parts2++;
+    CHECK(FH.sends == (unsigned)P_LEN + parts2 + 2u,
+          "one request per part, the set and the commit");
+    CHECK(nodus_seg_build_finish(b) == 0, "published");
+    CHECK(same_as_export(dir), ".dat / .idx / .ok equal the full node's export");
+    nodus_seg_hashlist_free(l);
+    return 0;
 }
 
-static int t_light_hashlist(void) {
-    char dir[512];
-    uint8_t *ans = malloc(NODUS_STFETCH_MSG_MAX);
-    lp_ctx_t c;
-    memset(&c, 0, sizeof(c));
-    c.tmp = malloc(NODUS_STFETCH_MSG_MAX);
-    c.hd = calloc(1, sizeof(*c.hd));
-    cmt_pb_header_t *anchor = calloc(1, sizeof(*anchor));
-    cmt_pb_header_t *bad = calloc(1, sizeof(*bad));
-    CHECK(ans && c.tmp && c.hd && anchor && bad, "alloc");
+static int copy_file(const char *from, const char *to) {
+    size_t n = 0;
+    uint8_t *b = slurp(from, &n);
+    FILE *f;
+    int ok;
+    if (!b) return -1;
+    f = fopen(to, "wb");
+    ok = f && fwrite(b, 1, n, f) == n;
+    if (f && fclose(f) != 0) ok = 0;
+    free(b);
+    return ok ? 0 : -1;
+}
 
-    /* the anchor: header(P+1), the header the light client would verify
-     * (here taken from the fixture; the light client's own verification
-     * is test_cmt_light_client's subject) */
-    {
-        const nodus_stfetch_req_t r = { 1, P_LEN, 0, NODUS_STFETCH_CONT_FIRST };
-        nodus_stfetch_ans_view_t a;
-        size_t len = 0;
-        CHECK(lp_honest(&r, ans, NODUS_STFETCH_MSG_MAX, &len) == 0 &&
-              nodus_stfetch_ans_decode(ans, len, &a) == 0 && a.hdr_len > 0,
-              "header(P+1) from the serving side");
-        cmt_pb_header_init(anchor);
-        CHECK(cmt_pb_header_unmarshal(a.hdr, a.hdr_len, anchor) == CMT_OK &&
-              anchor->height == (int64_t)P_LEN + 1, "the anchor decodes");
-    }
+/* segment 1 as the export published it, copied into `dir` */
+static int copy_published(const char *dir) {
+    static const nodus_seg_file_t f[3] = {
+        NODUS_SEG_F_DAT, NODUS_SEG_F_IDX, NODUS_SEG_F_OK };
+    char a[NODUS_SEG_PATH_MAX], e[NODUS_SEG_PATH_MAX];
+    for (int i = 0; i < 3; i++)
+        if (nodus_seg_path(G.export_dir, 1, f[i], e, sizeof(e)) != 0 ||
+            nodus_seg_path(dir, 1, f[i], a, sizeof(a)) != 0 ||
+            copy_file(e, a) != 0)
+            return -1;
+    return 0;
+}
 
-    /* refusals of the constructor */
-    nodus_light_hashlist_t *hl = NULL;
-    CHECK(nodus_light_hashlist_new(0, anchor, CMT_BLOCK_PROTOCOL, &hl) == -1 &&
-          hl == NULL, "k = 0 refused");
-    CHECK(nodus_light_hashlist_new(2, anchor, CMT_BLOCK_PROTOCOL, &hl) == -1,
-          "an anchor that is not header(k·P+1) refused (k = 2)");
-    CHECK(nodus_light_hashlist_new(UINT64_MAX / P_LEN, anchor,
-                                   CMT_BLOCK_PROTOCOL, &hl) == -1,
-          "k·P+1 outside int64 refused");
-    CHECK(nodus_light_hashlist_new(1, NULL, CMT_BLOCK_PROTOCOL, &hl) == -1 &&
-          nodus_light_hashlist_new(1, anchor, CMT_BLOCK_PROTOCOL, NULL) == -1,
-          "NULL refused");
-    memcpy(bad, anchor, sizeof(*bad));
-    bad->last_block_id.hash_len = 0;
-    CHECK(nodus_light_hashlist_new(1, bad, CMT_BLOCK_PROTOCOL, &hl) == -1,
-          "an anchor without a 64-byte last_block_id refused");
+/* the crash seam: the n-th unlink or rename of the file layer fails without
+ * doing anything (the process died before it) */
+static int g_crash_at, g_ops;
+int __real_nodus_fs_unlink_if_exists(const char *path);
+int __wrap_nodus_fs_unlink_if_exists(const char *path);
+int __wrap_nodus_fs_unlink_if_exists(const char *path) {
+    g_ops++;
+    if (g_crash_at && g_ops == g_crash_at) { errno = EIO; return -1; }
+    return __real_nodus_fs_unlink_if_exists(path);
+}
+int __real_nodus_fs_rename(const char *from, const char *to);
+int __wrap_nodus_fs_rename(const char *from, const char *to);
+int __wrap_nodus_fs_rename(const char *from, const char *to) {
+    g_ops++;
+    if (g_crash_at && g_ops == g_crash_at) { errno = EIO; return -1; }
+    return __real_nodus_fs_rename(from, to);
+}
 
-    /* (i) one honest peer: P − 1 requests, the list == v2_blocks */
-    CHECK(nodus_light_hashlist_new(1, anchor, CMT_BLOCK_PROTOCOL, &hl) == 0 &&
-          nodus_light_hashlist_k(hl) == 1 &&
-          nodus_light_hashlist_next_height(hl) == P_LEN - 1u, "new");
-    {
-        const nodus_light_fetch_t f = { &c, 1, lp_request };
-        const nodus_seg_hash_src_t s = nodus_light_hashlist_src(hl);
-        uint8_t out[64];
-        CHECK(nodus_light_hashlist_step(hl, &f, 10) == NODUS_LHL_STEP_MORE &&
-              nodus_light_hashlist_next_height(hl) == P_LEN - 11u,
-              "ten headers per bounded step");
-        CHECK(s.hash_at(s.ctx, P_LEN + 1u, out) == 1 &&
-              s.hash_at(s.ctx, P_LEN, out) == 1,
-              "an unfinished list answers nothing (absent)");
-        CHECK(s.hash_at(NULL, 1, out) == -1, "a NULL ctx is a fault");
+/* open the segment of `dir` as a checked build and finish it from the file
+ * alone (no peer): 0 published / -1 */
+static int recover_and_publish(const char *dir) {
+    nodus_seg_hash_src_t src = nodus_seg_hash_src_ledger(G.db);
+    nodus_seg_build_t *b = NULL;
+    uint64_t h = 0;
+    uint32_t part = 0;
+    bool nh = false;
+    if (nodus_seg_open_checked(dir, 1, &src, &b) != 0 || !b) return -1;
+    while (nodus_seg_build_resume_step(b, 4096) == 0) { }
+    if (nodus_seg_build_next(b, &h, &part, &nh) != 1) {
+        nodus_seg_build_free(b);
+        return -1;
     }
-    CHECK(lp_run(hl, &c, 1) == NODUS_LHL_STEP_DONE &&
-          nodus_light_hashlist_next_height(hl) == 0, "complete");
-    {
-        const nodus_lhl_stats_t st = nodus_light_hashlist_stats(hl);
-        uint64_t refused = 0;
-        for (int i = 0; i < NODUS_LHL_R_COUNT; i++) refused += st.refused[i];
-        CHECK(st.requests == P_LEN - 1u && st.accepted == P_LEN - 1u &&
-              refused == 0, "P − 1 requests, every one accepted");
-    }
-    CHECK(lp_list_ok(hl), "the list equals v2_blocks.block_id over "
-          "[first, last + 1]");
-    {
-        const nodus_light_fetch_t f = { &c, 1, lp_request };
-        CHECK(nodus_light_hashlist_step(hl, &f, 10) == NODUS_LHL_STEP_DONE,
-              "a complete list stays complete");
-    }
+    return nodus_seg_build_finish(b);
+}
 
-    /* (iii) the segment built over the light list, its pieces fetched
-     * over 0x73 from the serving side, is byte-identical to the full
-     * node's export (design §5 — same supplied record bytes) */
-    {
-        CHECK(mk_sub("light", dir, sizeof(dir)) == 0, "dir");
-        const nodus_seg_hash_src_t s = nodus_light_hashlist_src(hl);
-        nodus_seg_build_t *b = NULL;
-        CHECK(nodus_seg_build_open_src(dir, 1, &s, &b) == 0 &&
-              nodus_seg_build_resume_step(b, 1) == 1, "open over the list");
-        int rc, n = 0;
-        while ((rc = fetch_one(b, NULL, &G.store, ans, 0)) == 0) n++;
-        CHECK(rc == -1 && nodus_seg_build_next(b, &(uint64_t){0},
-                                               &(uint32_t){0},
-                                               &(bool){false}) == 1,
-              "every piece fetched and verified against the light list");
-        CHECK(n == 17280 + 18 + 2, "one request per part, the set, the "
-              "commit");
-        CHECK(nodus_seg_build_finish(b) == 0, "published");
-        CHECK(same_as_export(dir), "the light-built .dat / .idx / .ok equal "
-              "the full node's export");
-    }
-    nodus_light_hashlist_free(hl);
-    hl = NULL;
+static int t_file_check(void) {
+    char dir[512], path[NODUS_SEG_PATH_MAX];
+    uint8_t root[64];
+    nodus_seg_hash_src_t src = nodus_seg_hash_src_ledger(G.db);
+    nodus_seg_build_t *b = NULL;
+    uint64_t h = 0;
+    uint32_t part = 0;
+    bool nh = false;
 
-    /* (ii) a wrong answer at any height is refused and the next peer asked:
-     * the first answer for each listed request is the bad one */
+    CHECK(dna_v2_segment_root(1, (const uint8_t (*)[64])G.v2[1], root) == 0, "Root(1)");
+
+    /* the decision: held and recorded with THIS root is used as it is, any
+     * other held file is checked */
+    CHECK(nodus_seg_file_use(nodus_seg_held(G.export_dir, 1), 1, root, root) ==
+          NODUS_SEG_FILE_USE, "completed by this program with this Root(k): used");
+    CHECK(nodus_seg_file_use(1, 0, NULL, root) == NODUS_SEG_FILE_CHECK,
+          "copied in / database lost: checked");
+
+    /* (1) a good copied file becomes held WITHOUT ONE REQUEST */
+    CHECK(mk_sub("fc_good", dir, sizeof(dir)) == 0, "dir");
+    CHECK(copy_published(dir) == 0 && nodus_seg_held(dir, 1) == 1, "a copy, held");
+    CHECK(nodus_seg_open_checked(dir, 1, &src, &b) == 0 && b, "opened as a build");
+    CHECK(nodus_seg_held(dir, 1) == 0, "during the check the segment is not held");
+    while (nodus_seg_build_resume_step(b, 4096) == 0) { }
+    CHECK(nodus_seg_build_next(b, &h, &part, &nh) == 1,
+          "the resume scan verified every record: nothing is missing");
     {
-        static const struct { uint64_t h; lp_kind_t k; } bad_at[] = {
-            { P_LEN - 1u, LP_SILENT },     /* the first request (header P)  */
-            { P_LEN - 2u, LP_GARBAGE },
-            { 9000,       LP_OTHER_RQ },
-            { 8000,       LP_REFUSE },
-            { 7000,       LP_NO_HDR },
-            { 6000,       LP_HDR_GARBAGE },
-            { 5000,       LP_HEIGHT },
-            { 3000,       LP_FIELD },
-            { 2,          LP_TIME },
-            { 1,          LP_CHAIN },      /* the last request (header 2)   */
-        };
-        memset(c.calls, 0, sizeof(c.calls));
-        c.n_at = sizeof(bad_at) / sizeof(bad_at[0]);
-        for (size_t i = 0; i < c.n_at; i++) {
-            c.at_h[i] = bad_at[i].h;
-            c.at_kind[i] = bad_at[i].k;
-            c.at_used[i] = false;
+        nodus_seg_fetch_host_t host;
+        uint8_t me[64];
+        nodus_seg_fetch_t *f;
+        nodus_seg_fetch_ev_t ev;
+        memset(&host, 0, sizeof(host));
+        host.holders = fh_holders;
+        host.peer_count = fh_peer_count;
+        host.peer_id = fh_peer_id;
+        host.connected = fh_connected;
+        host.send = fh_send;
+        memset(me, 0x55, sizeof(me));
+        FH.store = &G.store;
+        FH.sends = 0;
+        f = nodus_seg_fetch_new(&host, me);
+        CHECK(f != NULL, "client");
+        nodus_seg_fetch_bind(f, b);
+        ev = nodus_seg_fetch_tick(f, 1000);
+        CHECK(ev == NODUS_SEG_FETCH_EV_COMPLETE && FH.sends == 0,
+              "COMPLETE at once, not one request was sent");
+        nodus_seg_fetch_unbind(f);
+        nodus_seg_fetch_free(f);
+    }
+    CHECK(nodus_seg_build_finish(b) == 0 && nodus_seg_held(dir, 1) == 1 &&
+          same_as_export(dir), "held again, the bytes of the published file");
+
+    /* (2) a file damaged near its end: cut THERE, only the rest is fetched */
+    {
+        const uint64_t hd = P_LEN - 10u;
+        uint8_t idx[28 + 12 + 1];
+        char idxp[NODUS_SEG_PATH_MAX];
+        uint64_t off = 0;
+        int fd;
+        uint64_t sz = 0;
+        CHECK(mk_sub("fc_bad", dir, sizeof(dir)) == 0, "dir");
+        CHECK(copy_published(dir) == 0, "a copy");
+        CHECK(nodus_seg_path(dir, 1, NODUS_SEG_F_IDX, idxp, sizeof(idxp)) == 0 &&
+              (fd = nodus_fs_open_read(idxp)) >= 0 &&
+              nodus_fs_pread_all(fd, idx, 12, 28u + (hd - 1u) * 12u) == 0,
+              "the index entry of height P - 10");
+        nodus_fs_close(fd);
+        for (int i = 0; i < 8; i++) off = (off << 8) | idx[i];
+        CHECK(nodus_seg_path(dir, 1, NODUS_SEG_F_DAT, path, sizeof(path)) == 0 &&
+              (fd = nodus_fs_open_rw_create(path)) >= 0, "the data file");
+        {
+            uint8_t byte = 0;
+            CHECK(nodus_fs_pread_all(fd, &byte, 1, off + 20u) == 0, "read a byte");
+            byte ^= 0x5a;
+            CHECK(nodus_fs_pwrite_all(fd, &byte, 1, off + 20u) == 0, "damage it");
         }
-        CHECK(nodus_light_hashlist_new(1, anchor, CMT_BLOCK_PROTOCOL, &hl) == 0,
-              "new");
-        CHECK(lp_run(hl, &c, 2) == NODUS_LHL_STEP_DONE, "complete despite "
-              "ten bad answers (two peers: never a full round without one)");
-        for (size_t i = 0; i < c.n_at; i++)
-            CHECK(c.at_used[i], "every bad answer was sent");
-        const nodus_lhl_stats_t st = nodus_light_hashlist_stats(hl);
-        CHECK(st.accepted == P_LEN - 1u && st.requests == P_LEN - 1u + 10u,
-              "each bad answer cost one request more");
-        CHECK(st.refused[NODUS_LHL_R_SILENT] == 1 &&
-              st.refused[NODUS_LHL_R_ANSWER] == 1 &&
-              st.refused[NODUS_LHL_R_RQ] == 1 &&
-              st.refused[NODUS_LHL_R_REFUSED] == 1 &&
-              st.refused[NODUS_LHL_R_SHAPE] == 1 &&
-              st.refused[NODUS_LHL_R_HDR_DECODE] == 1 &&
-              st.refused[NODUS_LHL_R_HEIGHT] == 1 &&
-              st.refused[NODUS_LHL_R_BACKWARDS] == 3 &&
-              st.refused[NODUS_LHL_R_HASH] == 0 &&
-              st.refused[NODUS_LHL_R_BLOCK_ID] == 0,
-              "each refused for its reason (chain id, time and a changed "
-              "field: VerifyBackwards)");
-        CHECK(c.calls[0] > 0 && c.calls[1] > 0, "the peers rotated");
-        CHECK(lp_list_ok(hl), "the list still equals v2_blocks");
-        nodus_light_hashlist_free(hl);
-        hl = NULL;
-        c.n_at = 0;
+        nodus_fs_close(fd);
+        CHECK(nodus_seg_held(dir, 1) == 1, "the marker still says held (a damaged file)");
+        CHECK(nodus_seg_open_checked(dir, 1, &src, &b) == 0 && b, "opened as a build");
+        while (nodus_seg_build_resume_step(b, 4096) == 0) { }
+        CHECK(nodus_seg_build_next(b, &h, &part, &nh) == 0 && h == hd && part == 0 && nh,
+              "the scan stopped AT the damaged height, everything before it kept");
+        CHECK(nodus_seg_path(dir, 1, NODUS_SEG_F_DAT_TMP, path, sizeof(path)) == 0 &&
+              (fd = nodus_fs_open_read(path)) >= 0 && nodus_fs_size(fd, &sz) == 0,
+              "the partial file");
+        nodus_fs_close(fd);
+        CHECK(sz == off, "cut exactly at the damaged record");
+        CHECK(fh_run(b, 5000) == 0, "the rest is fetched");
+        CHECK(FH.min_h == hd, "no request below the damaged height");
+        CHECK(FH.sends == (unsigned)(P_LEN - hd + 1u) + 2u,
+              "one request per height from there (no extra parts in this range), the set and the commit");
+        CHECK(nodus_seg_build_finish(b) == 0 && same_as_export(dir),
+              "published, byte for byte the original file");
     }
 
-    /* a lying peer can delay, never inject (G1): alone it makes no
-     * progress; a full round of peers without a header is reported */
+    /* (3) a crash at each step of taking the file out of the published state */
     {
-        c.kind[0] = LP_CHAIN;
-        const nodus_light_fetch_t f1 = { &c, 1, lp_request };
-        CHECK(nodus_light_hashlist_new(1, anchor, CMT_BLOCK_PROTOCOL, &hl) == 0,
-              "new");
-        CHECK(nodus_light_hashlist_step(hl, &f1, 1000) == NODUS_LHL_STEP_ROUND &&
-              nodus_light_hashlist_next_height(hl) == P_LEN - 1u,
-              "one lying peer: a round without progress");
-        uint8_t out[64];
-        const nodus_seg_hash_src_t s = nodus_light_hashlist_src(hl);
-        CHECK(s.hash_at(s.ctx, P_LEN, out) == 1, "nothing is answered");
-
-        c.kind[0] = LP_SILENT;
-        c.kind[1] = LP_REFUSE;
-        c.kind[2] = LP_TIME;
-        const nodus_light_fetch_t f3 = { &c, 3, lp_request };
-        nodus_lhl_stats_t st0 = nodus_light_hashlist_stats(hl);
-        CHECK(nodus_light_hashlist_step(hl, &f3, 1000) == NODUS_LHL_STEP_ROUND,
-              "three bad peers: a round");
-        nodus_lhl_stats_t st1 = nodus_light_hashlist_stats(hl);
-        CHECK(st1.requests == st0.requests + 3u && st1.accepted == 0 &&
-              nodus_light_hashlist_next_height(hl) == P_LEN - 1u,
-              "each asked once, nothing accepted");
-
-        c.kind[1] = LP_HONEST;                   /* one honest peer joins */
-        CHECK(nodus_light_hashlist_step(hl, &f3, 5) == NODUS_LHL_STEP_MORE &&
-              nodus_light_hashlist_next_height(hl) == P_LEN - 6u,
-              "an honest peer: progress again");
-        c.kind[1] = LP_FAULT;
-        CHECK(nodus_light_hashlist_step(hl, &f3, 5) == NODUS_LHL_STEP_FAULT,
-              "a transport fault stops the step");
-        CHECK(nodus_light_hashlist_step(hl, NULL, 5) == NODUS_LHL_STEP_FAULT &&
-              nodus_light_hashlist_step(NULL, &f3, 5) == NODUS_LHL_STEP_FAULT,
-              "NULL");
-        nodus_light_hashlist_free(hl);
-        for (int i = 0; i < LP_PEERS; i++) c.kind[i] = LP_HONEST;
+        int n_ops;
+        CHECK(mk_sub("fc_count", dir, sizeof(dir)) == 0 && copy_published(dir) == 0, "dir");
+        g_ops = 0;
+        g_crash_at = 0;
+        CHECK(nodus_seg_open_checked(dir, 1, &src, &b) == 0 && b, "count the steps");
+        n_ops = g_ops;
+        nodus_seg_build_free(b);               /* a crash after the move back */
+        CHECK(n_ops >= 5 && n_ops < 40, "the steps are counted");
+        CHECK(nodus_seg_held(dir, 1) == 0, "the file is not held");
+        CHECK(recover_and_publish(dir) == 0 && nodus_seg_held(dir, 1) == 1 &&
+              same_as_export(dir),
+              "after a crash AFTER the move back the file is checked again and published");
+        for (int n = 1; n <= n_ops; n++) {
+            char nm[24];
+            int held;
+            snprintf(nm, sizeof(nm), "fc_crash%d", n);
+            CHECK(mk_sub(nm, dir, sizeof(dir)) == 0 && copy_published(dir) == 0, "dir");
+            g_ops = 0;
+            g_crash_at = n;
+            CHECK(nodus_seg_open_checked(dir, 1, &src, &b) == -1 && !b,
+                  "the step that crashed refused the open");
+            g_crash_at = 0;
+            held = nodus_seg_held(dir, 1);
+            CHECK(held == 0 || held == 1, "either still published or not held (never a half state)");
+            if (held == 1) CHECK(same_as_export(dir), "still published: the files untouched");
+            CHECK(recover_and_publish(dir) == 0 && nodus_seg_held(dir, 1) == 1 &&
+                  same_as_export(dir),
+                  "a restart ends with the published file, the same bytes");
+        }
     }
-
-    free(bad);
-    free(anchor);
-    free(c.hd);
-    free(c.tmp);
-    free(ans);
     return 0;
 }
 
@@ -2940,7 +2925,8 @@ int main(void) {
         { "roundtrip",       t_roundtrip },
         { "win_fixture",     t_win_fixture },
         { "hash_src",        t_hash_src },
-        { "light_hashlist",  t_light_hashlist },
+        { "hashlist_build",  t_hashlist_build },
+        { "file_check",      t_file_check },
         { "completeness",    t_completeness },
         { "reader_io_fault", t_reader_io_fault },
         { "build_open_fault", t_build_open_fault },

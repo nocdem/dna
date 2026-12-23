@@ -469,12 +469,12 @@ set(NODUS_SOURCES
     # nodus_witness_storage_fetch.c (the serving side) by storage package
     # P-B2 so the light node's header pass compiles on Windows.
     src/witness/nodus_witness_storage_fetch_wire.c
-    # Storage package P-B2 (windows-light-storage design 2026-10-19 §3
-    # B2): the light hash list of one historical segment — backward
-    # header chaining over 0x73 from one light-verified header, the
-    # segment build's hash source on a node without a ledger. No socket,
-    # no clock, no file; no caller yet (serving waits for HF-7).
-    src/storage/nodus_light_hashlist.c
+    # Light storage node, package 5 (plan docs/plans/approved/2026-12-23-
+    # light-storage-node.md §5.4, §11): the fetch client of the published
+    # files as a portable module (the full node's holder and the light node
+    # use it), the hash list from one table-6 answer, a file already on disk.
+    # No socket, thread, clock, database or witness type; both platforms.
+    src/storage/nodus_seg_fetch.c
     # Light storage node, package 6 (plan docs/plans/approved/2026-12-23-
     # light-storage-node.md §5.6, §6.4): the downloader of fresh blocks —
     # the span state machine, its spool file, the period writer over the
@@ -3957,10 +3957,10 @@ endif()
 # piece byte-identical to the export; resume after a torn partial file
 # and cut at a tampered record; the serving side's refusals; must-hold and
 # deletion over the one-epoch overlap; the 0x72 probe answered from the
-# file after the store is pruned; storage package P-B2's light hash list
-# (src/storage/nodus_light_hashlist.c, _fetch_wire.c) built by the backward
-# header pass over fake 0x73 peers, every bad answer refused, and a
-# segment over the list byte-identical to the export. Writes under a
+# file after the store is pruned; storage package 5's hash list from one
+# table-6 answer (src/storage/nodus_seg_fetch.c) and a file already on
+# disk checked, cut at damage and re-published after a crash at every
+# step, and a segment over the list byte-identical to the export. Writes under a
 # mkdtemp directory in $TMPDIR (removed at the end); in-memory databases;
 # no environment.
 register_witness_test(test_storage_segment)
@@ -3968,7 +3968,8 @@ register_witness_test(test_storage_segment)
 # read and truncate calls fail.
 target_link_options(test_storage_segment PRIVATE
     -Wl,--wrap=nodus_fs_size -Wl,--wrap=nodus_fs_pread_all
-    -Wl,--wrap=nodus_fs_read_once -Wl,--wrap=nodus_fs_truncate)
+    -Wl,--wrap=nodus_fs_read_once -Wl,--wrap=nodus_fs_truncate
+    -Wl,--wrap=nodus_fs_unlink_if_exists -Wl,--wrap=nodus_fs_rename)
 
 # Light storage node, package 6 (plan docs/plans/approved/2026-12-23-light-
 # storage-node.md §10 T9): the downloader of fresh blocks
@@ -3994,6 +3995,38 @@ target_link_options(test_span_fill PRIVATE -Wl,--wrap=nodus_fs_pread_all
                     -Wl,--wrap=cmt_bsync_validate_msg
                     -Wl,--wrap=readdir)
 register_witness_test(test_storage_db)
+
+# Light storage node, package 5 (plan docs/plans/approved/2026-12-23-light-
+# storage-node.md §11 package 5, §10 T7): test_holder_trace drives the full
+# node's holder (nodus_witness_storage_holder.c) tick and message entry
+# against fake peers and prints the TRACE of every request (peer, fields,
+# fake time) and of the segment file; main runs it on the old and on the new
+# holder and compares. The wraps are its fake peers (the p2p calls of the
+# holder, the monotonic clock, the tip, the sync flag) and one write failure.
+# No environment (HOLDER_TRACE_OUT=<path> optionally writes the trace).
+register_witness_test(test_holder_trace)
+target_link_options(test_holder_trace PRIVATE
+    -Wl,--wrap=nodus_p2p_mono_ns
+    -Wl,--wrap=nodus_witness_p2p_peer_count
+    -Wl,--wrap=nodus_witness_p2p_peer_id_at
+    -Wl,--wrap=nodus_witness_p2p_has_peer
+    -Wl,--wrap=nodus_witness_p2p_send
+    -Wl,--wrap=nodus_witness_v2_tip_height
+    -Wl,--wrap=cmt_conr_wait_sync
+    -Wl,--wrap=nodus_fs_pwrite_all)
+
+# Package 5, T7 and T8 (plan §10) as far as they need no host:
+# test_seg_fetch — the module's candidate order, dialling of unconnected
+# holders, a record asked for by name, a dial that never ends, more than 8
+# dials, an idle connection, the split of faults, the hash list from one
+# answer (P = 17280 and the short-epoch P), a file already on disk (used
+# without a request, cut where it is bad, a crash at each step of taking
+# it out of the published state). Real records from a generated segment
+# (parts, proofs, headers that hash to the ledger). No environment; a
+# mkdtemp directory in $TMPDIR, removed at the end.
+# Run: ctest -R 'test_seg_fetch|test_holder_trace|test_storage_segment'.
+register_witness_test(test_seg_fetch)
+target_link_options(test_seg_fetch PRIVATE -Wl,--wrap=nodus_fs_pwrite_all)
 
 # Role-based block retention (src/witness/nodus_witness_role_prune.c;
 # decision 2026-10-14-role-based-pruning.md) — the PURE decision only:

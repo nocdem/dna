@@ -22,6 +22,7 @@
 #include "witness/nodus_witness_cmt_node.h"        /* the store           */
 #include "witness/nodus_witness_p2p.h"             /* channel 0x73        */
 #include "witness/nodus_witness_host.h"            /* this node's identity */
+#include "storage/nodus_seg_fetch.h"               /* the fetch client     */
 
 #include "dnac/dnac.h"
 #include "dnac/cmt_conr.h"
@@ -54,30 +55,13 @@ struct nodus_sthold_rt {
     int64_t   open_after_ms;            /* backoff after a node fault     */
     int       mode;
     int       next_mode;                /* after the resume scan         */
-    /* the fetch client */
-    bool      out;
-    char      peer[CMT_P2P_ID_CAP];
-    uint8_t   rq[64];
-    nodus_stfetch_req_t req;
-    int64_t   deadline_ms;
-    size_t    cand;                     /* the next candidate index      */
-    bool      progressed;               /* a verified piece this round   */
-    int64_t   retry_at_ms;
+    /* the fetch client (storage/nodus_seg_fetch.h): created at the first
+     * job that fetches, bound to the open build while the job fetches */
+    nodus_seg_fetch_t *fetch;
 };
 
 static int64_t mono_ms(void) {
     return nodus_p2p_mono_ns(NULL) / 1000000;
-}
-
-static void fp_to_peer_id(const uint8_t fp[64], char out[CMT_P2P_ID_CAP]) {
-    static const char hexd[] = "0123456789abcdef";
-    _Static_assert(CMT_P2P_ID_CAP == 2 * 32 + 1,
-                   "a p2p ID is the hex of SHA3-512(pk)[0..31]");
-    for (int i = 0; i < 32; i++) {
-        out[2 * i] = hexd[fp[i] >> 4];
-        out[2 * i + 1] = hexd[fp[i] & 0x0F];
-    }
-    out[64] = '\0';
 }
 
 static int own_fp(nodus_witness_t *w, uint8_t out[64]) {
@@ -339,10 +323,7 @@ static void job_close(struct nodus_sthold_rt *rt, bool discard) {
     else nodus_seg_build_free(rt->job);
     rt->job = NULL;
     rt->mode = JOB_NONE;
-    rt->out = false;
-    rt->cand = 0;
-    rt->progressed = false;
-    rt->retry_at_ms = 0;
+    nodus_seg_fetch_unbind(rt->fetch);   /* the round, the cursor, the wait */
 }
 
 /* A node-side failure: close the job (its partial file stays) and open
@@ -404,109 +385,68 @@ static void assign(nodus_witness_t *w, struct nodus_sthold_rt *rt,
 
 /* ── the fetch client ────────────────────────────────────────────────── */
 
-/* The i-th candidate peer for segment k (header "THE FETCH CLIENT").
- * @return true and `out`, false when i is past the list. */
-static bool candidate(nodus_witness_t *w, uint64_t H, uint64_t k,
-                      const uint8_t me[64], size_t i,
-                      char out[CMT_P2P_ID_CAP]) {
-    /* the holders of one segment at H and at H - E: the buffer holds two
-     * lists of the capacity (16) plus the connected-peer tail */
-    char list[2 * DNA_V2_STORAGE_HOLDERS_CAP + 64][CMT_P2P_ID_CAP];
-    size_t n = 0;
+/* The fetch client is nodus/src/storage/nodus_seg_fetch.c (header "THE
+ * FETCH CLIENT"). These are its rows: what only a full node knows — the
+ * holders from the committed assignment rows, the 4004 host's connected
+ * peers, the send on 0x73. The dial / record / used rows stay UNSET here:
+ * the full node fetches from the peers it is connected to, as before (a
+ * second step connects the host's dial rows). */
+
+/* H of the tip now (the epoch the assignment is read at). @return 0 / -1 */
+static int epoch_now(nodus_witness_t *w, uint64_t *H) {
+    uint64_t tip = 0;
+    if (nodus_witness_v2_tip_height(w, &tip) != 0) return -1;
+    return nodus_stprobe_epoch_for_tip(tip, (uint64_t)DNAC_EPOCH_LENGTH, H);
+}
+
+static int row_holders(void *ctx, uint64_t k, int prev, uint8_t (*fp)[64],
+                       size_t cap, size_t *n_out) {
+    nodus_witness_t *w = ctx;
     sh_seg_t *segs = NULL;
     size_t n_segs = 0;
+    const uint8_t *root = NULL;
     const uint64_t E = (uint64_t)DNAC_EPOCH_LENGTH;
-    if (segs_load(w, &segs, &n_segs) == 0) {
-        const uint8_t *root = NULL;
-        for (size_t s = 0; s < n_segs; s++)
-            if (segs[s].k == k) root = segs[s].root;
-        for (int pass = 0; root && pass < 2; pass++) {
-            if (pass == 1 && H <= E) break;
-            const uint64_t X = pass == 0 ? H : H - E;
-            uint8_t hf[DNA_V2_STORAGE_HOLDERS_CAP][64];
-            size_t nh = 0;
-            /* whichever generation X belongs to: the assignment rows from
-             * 6, XOR over the frozen set below */
-            if (nodus_witness_storage_holders_at(w, k, root, X, hf, &nh)
-                != 0)
-                continue;
-            for (size_t j = 0; j < nh; j++) {
-                if (memcmp(hf[j], me, 64) == 0) continue;
-                char id[CMT_P2P_ID_CAP];
-                fp_to_peer_id(hf[j], id);
-                if (!nodus_witness_p2p_has_peer(w->p2p, id)) continue;
-                bool dup = false;
-                for (size_t q = 0; q < n && !dup; q++)
-                    dup = strcmp(list[q], id) == 0;
-                if (!dup) memcpy(list[n++], id, CMT_P2P_ID_CAP);
-            }
-        }
+    uint64_t H = 0, X;
+    uint8_t hf[DNA_V2_STORAGE_HOLDERS_CAP][64];
+    size_t nh = 0;
+    *n_out = 0;
+    if (cap < DNA_V2_STORAGE_HOLDERS_CAP || epoch_now(w, &H) != 0) return -1;
+    if (prev && H <= E) return 0;
+    if (segs_load(w, &segs, &n_segs) != 0) return 0;
+    for (size_t s = 0; s < n_segs; s++)
+        if (segs[s].k == k) root = segs[s].root;
+    X = prev ? H - E : H;
+    /* whichever generation X belongs to: the assignment rows from 6, XOR
+     * over the frozen set below */
+    if (root && nodus_witness_storage_holders_at(w, k, root, X, hf, &nh) == 0) {
+        for (size_t j = 0; j < nh; j++) memcpy(fp[j], hf[j], 64);
+        *n_out = nh;
     }
     free(segs);
-    const int np = nodus_witness_p2p_peer_count(w->p2p);
-    for (int p = 0; p < np && n < sizeof(list) / sizeof(list[0]); p++) {
-        char id[CMT_P2P_ID_CAP];
-        if (!nodus_witness_p2p_peer_id_at(w->p2p, p, id)) continue;
-        bool dup = false;
-        for (size_t q = 0; q < n && !dup; q++) dup = strcmp(list[q], id) == 0;
-        if (!dup) memcpy(list[n++], id, CMT_P2P_ID_CAP);
-    }
-    if (i >= n) return false;
-    memcpy(out, list[i], CMT_P2P_ID_CAP);
-    return true;
+    return 0;
 }
 
-/* The next peer: candidate `cand` (wrapping). A full round without
- * progress arms the retry wait. */
-static void rotate(struct nodus_sthold_rt *rt, const char *why) {
-    QGP_LOG_INFO(LOG_TAG, "segment %" PRIu64 ": fetch from %.16s.. %s — "
-                 "next peer", nodus_seg_build_k(rt->job), rt->peer, why);
-    rt->out = false;
-    rt->cand++;
+static int row_peer_count(void *ctx) {
+    nodus_witness_t *w = ctx;
+    return nodus_witness_p2p_peer_count(w->p2p);
 }
 
-/* Send the next request of the job. @return true sent / false nothing
- * sent this time. */
-static bool fetch_send(nodus_witness_t *w, struct nodus_sthold_rt *rt,
-                       const uint8_t me[64], uint64_t H, int64_t now) {
-    uint64_t h = 0;
-    uint32_t part = 0;
-    bool need_hdr = false;
-    if (nodus_seg_build_next(rt->job, &h, &part, &need_hdr) != 0)
-        return false;
-    const uint64_t k = nodus_seg_build_k(rt->job);
-    if (!candidate(w, H, k, me, rt->cand, rt->peer)) {
-        /* past the end of the list (the cursor only moves on a
-         * failure): a round with progress starts over at once; a round
-         * without any, or nobody connected, waits first */
-        const bool progressed = rt->progressed;
-        rt->cand = 0;
-        rt->progressed = false;
-        if (!progressed || !candidate(w, H, k, me, 0, rt->peer)) {
-            QGP_LOG_WARN(LOG_TAG, "segment %" PRIu64 ": no peer served a "
-                         "whole round — retry in %d s", k,
-                         NODUS_STFETCH_RETRY_MS / 1000);
-            rt->retry_at_ms = now + NODUS_STFETCH_RETRY_MS;
-            return false;
-        }
-    }
-    rt->req.k = nodus_seg_build_k(rt->job);
-    rt->req.h = h;
-    rt->req.part = part;
-    rt->req.cont = need_hdr ? NODUS_STFETCH_CONT_FIRST
-                            : NODUS_STFETCH_CONT_HAVE_HDR;
-    uint8_t msg[NODUS_STFETCH_REQ_MSG_LEN];
-    if (nodus_stfetch_req_encode(&rt->req, msg) != 0 ||
-        nodus_stfetch_req_id(&rt->req, rt->rq) != 0)
-        return false;
-    if (!nodus_witness_p2p_send(w->p2p, rt->peer, NODUS_P2P_CH_STFETCH, msg,
-                                sizeof(msg))) {
-        rotate(rt, "not reachable on 0x73");
-        return false;
-    }
-    rt->out = true;
-    rt->deadline_ms = now + NODUS_STFETCH_TIMEOUT_MS;
-    return true;
+static int row_peer_id(void *ctx, int i, char out[NODUS_SEG_FETCH_PEER_ID_CAP]) {
+    nodus_witness_t *w = ctx;
+    _Static_assert(NODUS_SEG_FETCH_PEER_ID_CAP == CMT_P2P_ID_CAP,
+                   "a p2p ID is the hex of SHA3-512(pk)[0..31]");
+    return nodus_witness_p2p_peer_id_at(w->p2p, i, out) ? 1 : 0;
+}
+
+static int row_connected(void *ctx, const char *id) {
+    nodus_witness_t *w = ctx;
+    return nodus_witness_p2p_has_peer(w->p2p, id) ? 1 : 0;
+}
+
+static int row_send(void *ctx, const char *id, const uint8_t *msg, size_t len) {
+    nodus_witness_t *w = ctx;
+    return nodus_witness_p2p_send(w->p2p, id, NODUS_P2P_CH_STFETCH, msg, len)
+               ? 1 : 0;
 }
 
 /* Publish a complete job. */
@@ -523,67 +463,31 @@ static void job_finish(struct nodus_sthold_rt *rt) {
     }
 }
 
-/* An answer to the outstanding request. */
-static void take_answer(nodus_witness_t *w, struct nodus_sthold_rt *rt,
-                        const nodus_stfetch_ans_view_t *a) {
-    if (a->code != NODUS_STFETCH_OK) {
-        char why[32];
-        snprintf(why, sizeof(why), "refused (code %u)", (unsigned)a->code);
-        rotate(rt, why);
-        return;
+/* What the fetch client reports back (header of nodus_seg_fetch.h). */
+static void fetch_event(struct nodus_sthold_rt *rt, nodus_seg_fetch_ev_t ev) {
+    if (ev == NODUS_SEG_FETCH_EV_COMPLETE) job_finish(rt);
+    else if (ev == NODUS_SEG_FETCH_EV_FAULT) job_fault(rt);
+}
+
+/* The job enters the FETCH mode (after the resume scan, or after an export
+ * that stopped): the client is bound to the open build. */
+static bool enter_fetch(nodus_witness_t *w, struct nodus_sthold_rt *rt,
+                        const uint8_t me[64]) {
+    if (!rt->fetch) {
+        nodus_seg_fetch_host_t host;
+        memset(&host, 0, sizeof(host));
+        host.ctx = w;
+        host.holders = row_holders;
+        host.peer_count = row_peer_count;
+        host.peer_id = row_peer_id;
+        host.connected = row_connected;
+        host.send = row_send;               /* dial, ask_record, used: unset */
+        rt->fetch = nodus_seg_fetch_new(&host, me);
+        if (!rt->fetch) return false;
     }
-    if (!nodus_stfetch_ans_shape_ok(&rt->req, a)) {
-        rotate(rt, "answered another shape");
-        return;
-    }
-    nodus_seg_v_t v = NODUS_SEG_V_OK;
-    if (a->hdr_len > 0)
-        v = nodus_seg_build_put_header(rt->job, rt->req.h, a->hdr, a->hdr_len);
-    if (v == NODUS_SEG_V_OK) {
-        if (rt->req.part == NODUS_SEG_PART_VALSET) {
-            v = nodus_seg_build_put_valset(rt->job, a->body, a->body_len);
-        } else if (rt->req.part == NODUS_SEG_PART_COMMIT) {
-            v = nodus_seg_build_put_commit(rt->job, a->body, a->body_len);
-        } else {
-            v = nodus_seg_build_put_part(rt->job, rt->req.h, rt->req.part,
-                                         a->body, a->body_len, a->proof,
-                                         a->proof_len);
-        }
-    }
-    if (v == NODUS_SEG_V_IO || v == NODUS_SEG_V_FAULT ||
-        v == NODUS_SEG_V_NO_LEDGER || v == NODUS_SEG_V_ORDER) {
-        /* this node, not the peer (its disk, its ledger): close — the
-         * partial file stays — and back off. A validator set or commit
-         * that does not verify (K8a) is the PEER's: next peer, below. */
-        QGP_LOG_ERROR(LOG_TAG, "segment %" PRIu64 ": %s while writing a "
-                      "fetched piece — job closed, resumed later",
-                      nodus_seg_build_k(rt->job), nodus_seg_v_str(v));
-        job_fault(rt);
-        return;
-    }
-    if (v != NODUS_SEG_V_OK) {
-        QGP_LOG_WARN(LOG_TAG, "segment %" PRIu64 ": piece from %.16s.. "
-                     "refused at height %" PRIu64 " (%s)",
-                     nodus_seg_build_k(rt->job), rt->peer, rt->req.h,
-                     nodus_seg_v_str(v));
-        rotate(rt, "sent a piece that does not verify");
-        return;
-    }
-    rt->out = false;
-    rt->progressed = true;
-    uint64_t h = 0;
-    uint32_t p = 0;
-    bool nh = false;
-    if (nodus_seg_build_next(rt->job, &h, &p, &nh) == 1) {
-        job_finish(rt);
-        return;
-    }
-    uint8_t me[64];
-    uint64_t tip = 0, H = 0;
-    if (own_fp(w, me) == 0 && nodus_witness_v2_tip_height(w, &tip) == 0 &&
-        nodus_stprobe_epoch_for_tip(tip, (uint64_t)DNAC_EPOCH_LENGTH, &H)
-            == 0)
-        (void)fetch_send(w, rt, me, H, mono_ms());
+    nodus_seg_fetch_bind(rt->fetch, rt->job);
+    rt->mode = JOB_FETCH;
+    return true;
 }
 
 /* ── the serving side ────────────────────────────────────────────────── */
@@ -640,15 +544,18 @@ int nodus_witness_sthold_on_msg(nodus_witness_t *w, const char *peer_id,
         return 0;
     }
     if (msg[0] == NODUS_STFETCH_KIND_ANS) {
-        nodus_stfetch_ans_view_t a;
-        if (nodus_stfetch_ans_decode(msg, len, &a) != 0) return -1;
-        if (!rt->job || rt->mode != JOB_FETCH || !rt->out ||
-            strcmp(rt->peer, peer_id) != 0 || memcmp(rt->rq, a.rq, 64) != 0) {
-            QGP_LOG_DEBUG(LOG_TAG, "unsolicited fetch answer from %s dropped",
-                          peer_id);
-            return 0;
+        nodus_seg_fetch_ev_t ev = NODUS_SEG_FETCH_EV_NONE;
+        if (!rt->fetch) {            /* no job fetched yet: only the shape */
+            nodus_stfetch_ans_view_t a;
+            return nodus_stfetch_ans_decode(msg, len, &a) != 0 ? -1 : 0;
         }
-        take_answer(w, rt, &a);
+        /* an undecodable message stops the peer; an answer that is not the
+         * one the outstanding request waits for (or a job that is not
+         * fetching) is dropped by the client */
+        if (nodus_seg_fetch_on_message(rt->fetch, peer_id, msg, len,
+                                       mono_ms(), &ev) != 0)
+            return -1;
+        fetch_event(rt, ev);
         return 0;
     }
     return -1;
@@ -728,6 +635,10 @@ void nodus_witness_sthold_tick(nodus_witness_t *w) {
         }
         if (rc == 0) return;
         rt->mode = rt->next_mode;
+        if (rt->mode == JOB_FETCH && !enter_fetch(w, rt, me)) {
+            job_fault(rt);
+            return;
+        }
     }
 
     if (rt->mode == JOB_EXPORT) {
@@ -740,36 +651,23 @@ void nodus_witness_sthold_tick(nodus_witness_t *w) {
             /* the store lost the range (pruned meanwhile) or disagrees
              * with v2_blocks: keep what is verified, fetch the rest */
             rt->no_export_k = nodus_seg_build_k(rt->job);
-            rt->mode = JOB_FETCH;
             QGP_LOG_WARN(LOG_TAG, "segment %" PRIu64 ": export stopped "
                          "(%s) — the rest is fetched", rt->no_export_k,
                          nodus_seg_v_str(why));
+            if (!enter_fetch(w, rt, me)) job_fault(rt);
         }
         return;
     }
 
-    if (rt->mode == JOB_FETCH) {
-        if (rt->out && now > rt->deadline_ms) rotate(rt, "timed out");
-        if (rt->out) return;
-        if (rt->retry_at_ms != 0) {
-            if (now < rt->retry_at_ms) return;
-            rt->retry_at_ms = 0;
-        }
-        uint64_t h = 0;
-        uint32_t p = 0;
-        bool nh = false;
-        if (nodus_seg_build_next(rt->job, &h, &p, &nh) == 1) {
-            job_finish(rt);
-            return;
-        }
-        (void)fetch_send(w, rt, me, H, now);
-    }
+    if (rt->mode == JOB_FETCH)
+        fetch_event(rt, nodus_seg_fetch_tick(rt->fetch, now));
 }
 
 void nodus_witness_sthold_free(nodus_witness_t *w) {
     if (!w || !w->sthold) return;
     struct nodus_sthold_rt *rt = w->sthold;
     nodus_seg_build_free(rt->job);
+    nodus_seg_fetch_free(rt->fetch);
     free(rt->want);
     free(rt->held);
     free(rt);

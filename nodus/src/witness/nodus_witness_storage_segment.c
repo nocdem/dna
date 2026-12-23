@@ -1198,6 +1198,15 @@ done:
     return ret;
 }
 
+int nodus_seg_unpublish(const char *dir, uint64_t k) {
+    char ok[NODUS_SEG_PATH_MAX], ok_tmp[NODUS_SEG_PATH_MAX];
+    if (!dir || nodus_seg_path(dir, k, NODUS_SEG_F_OK, ok, sizeof(ok)) != 0 ||
+        nodus_seg_path(dir, k, NODUS_SEG_F_OK_TMP, ok_tmp, sizeof(ok_tmp)) != 0)
+        return -1;
+    if (unlink_quiet(ok) != 0 || unlink_quiet(ok_tmp) != 0) return -1;
+    return nodus_fs_dir_sync(dir) == 0 ? 0 : -1;
+}
+
 int nodus_seg_delete(const char *dir, uint64_t k) {
     static const nodus_seg_file_t order[6] = {
         NODUS_SEG_F_OK, NODUS_SEG_F_OK_TMP, NODUS_SEG_F_IDX,
