@@ -110,6 +110,11 @@ extern "C" {
 #define NODUS_P2P_REACH_DIALS_PER_MEMBER 6
 /** One RECORD_REQUEST per peer in this. */
 #define NODUS_P2P_REACH_RECORD_INTERVAL_NS (1000LL * 1000 * 1000)
+/** A RECORD_REQUEST without an answer is waited for this long, then the peer
+ *  can be asked again (the other side drops a request that comes within the
+ *  interval above, and a message its queue has no room for). As long as the
+ *  fetch client waits after it asked (NODUS_SEG_FETCH_DIAL_WAIT_MS). */
+#define NODUS_P2P_REACH_RECORD_WAIT_NS  (7LL * 1000 * 1000 * 1000)
 /** The queue holds this many requests (1024 members + others, 6.3). */
 #define NODUS_P2P_REACH_QUEUE_MAX       2048
 /** The reason code the host's stop-peer call is given. */
@@ -267,7 +272,9 @@ void nodus_p2p_reach_address_changed(nodus_p2p_host_t *h);
 /** Ask the connected peer `peer_id` for the signed address record of the
  *  identity whose SHA3-512 key fingerprint is `fp` (one open per peer). The
  *  answer arrives as EV_RECORD after cmt_p2p_addrbook_add_signed. @return 0;
- *  -1 when the service is off, the peer is not connected or one is open. */
+ *  -1 when the service is off, the peer is not connected, one is open (for at
+ *  most NODUS_P2P_REACH_RECORD_WAIT_NS), or the peer left four without an
+ *  answer. An answer that comes after the wait is still taken. */
 int  nodus_p2p_reach_ask_record(nodus_p2p_host_t *h, const char *peer_id,
                                 const uint8_t fp[NODUS_REACH_FP_LEN]);
 

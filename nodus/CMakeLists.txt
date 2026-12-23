@@ -475,6 +475,10 @@ set(NODUS_SOURCES
     # use it), the hash list from one table-6 answer, a file already on disk.
     # No socket, thread, clock, database or witness type; both platforms.
     src/storage/nodus_seg_fetch.c
+    # Package 5, step 2: the client's dial / record / used rows over one 4004
+    # host (net/nodus_p2p_host.c and nodus_p2p_reach.c, both in the library on
+    # both platforms), for the full node now and the light program later.
+    src/storage/nodus_seg_fetch_p2p.c
     # Light storage node, package 6 (plan docs/plans/approved/2026-12-23-
     # light-storage-node.md §5.6, §6.4): the downloader of fresh blocks —
     # the span state machine, its spool file, the period writer over the
@@ -4050,6 +4054,19 @@ target_link_options(test_holder_trace PRIVATE
 # Run: ctest -R 'test_seg_fetch|test_holder_trace|test_storage_segment'.
 register_witness_test(test_seg_fetch)
 target_link_options(test_seg_fetch PRIVATE -Wl,--wrap=nodus_fs_pwrite_all)
+
+# Package 5, step 2, T7 on REAL 4004 hosts (loopback, each host on its own
+# 127.0.0.x, allow_duplicate_ip off, production filters except
+# addr_book_strict): the fetch client with the real adapter
+# (src/storage/nodus_seg_fetch_p2p.c) dials a holder from its signed record,
+# asks validators for a missing record over channel 0x74, keeps at most 8
+# connections, has the host close an idle one, and uses a connection again
+# for the next segment. Kernel-chosen ports; no environment; a mkdtemp
+# directory under /tmp, removed at the end. Run: ctest -R test_fetch_dial.
+add_executable(test_fetch_dial tests/test_fetch_dial.c)
+target_link_libraries(test_fetch_dial nodus dsa kem nodus crypto pthread)
+target_compile_definitions(test_fetch_dial PRIVATE NODUS_WITNESS_INTERNAL_API)
+add_test(NAME test_fetch_dial COMMAND test_fetch_dial)
 
 # Role-based block retention (src/witness/nodus_witness_role_prune.c;
 # decision 2026-10-14-role-based-pruning.md) — the PURE decision only:

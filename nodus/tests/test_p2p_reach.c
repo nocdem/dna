@@ -103,6 +103,9 @@
  *      same state is asked again: S18.)
  *  S21 Four DATA_REQUESTs of 30 000 bytes for ONE request: 90 000 bytes are
  *      paid, the fourth is refused (the bound is for the request).
+ *  S22 A RECORD_REQUEST without an answer: the peer can be asked again after
+ *      7 s; the answer that comes late is taken and costs nobody the
+ *      connection.
  *  S13 A REQUEST of 35 bytes and a NOTICE nobody asked for each stop the peer
  *      that sent them.
  *  Repeat distance: epoch 24 blocks, so 6; heights are the test's own
@@ -120,8 +123,8 @@
  *   S7  svc_on_request: change NODUS_P2P_REACH_PLACES_OTHER in the `others`
  *       test to 3.
  *   S8  r_claim: add `return false;` as its first statement.
- *   S9  step_entry: change `if (now >= e->deadline_ns) {` to
- *       `if (c == NULL && now >= e->deadline_ns) {`.
+ *   S9  step_entry: change `if (now >= e->deadline_ns &&` to
+ *       `if (c == NULL && now >= e->deadline_ns &&`.
  *   S18 ask_match: return -1 instead of `ask_was(a, id) ? 0 : -1` (the late
  *       NOTICE), or svc_on_ready: `return 0` -> `return -1` (the late READY).
  *   S19 svc_tick: change `if (rc > 0 && q->member)` to `if (rc != 0 && q->member)`
@@ -136,6 +139,9 @@
  *   S20 svc_tick R_NOTICED: change `if (q->member) {` to `if (1) {` (the
  *       silent two keep the places).
  *   S16 svc_on_record_answer: replace the add_signed call with `add = 0;`.
+ *   S22 nodus_p2p_reach_ask_record: change `now - o->at_ns <` to `0 <` (never
+ *       asked again), or svc_on_record_answer: `i < o->n_old` to `i < 0` (the
+ *       late answer stops the peer).
  *   S17 nodus_p2p_reach_epoch_tick: replace `a->asked_epoch != epoch` with
  *       `true`.
  *   S13 nodus_p2p_host.c reach_receive: delete the stop-peer call.
@@ -981,6 +987,24 @@ static void poll_alone(int node, int ms)
     } while ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < ms);
 }
 
+/* Every host but `except` (-1 = every host) is polled for `ms` by the clock. */
+static void poll_but(int except, int ms)
+{
+    struct timespec t0, t1;
+    int i;
+
+    (void)clock_gettime(CLOCK_MONOTONIC, &t0);
+    do {
+        for (i = 0; i < NNODES; i++) {
+            if (i != except && N[i].built) {
+                (void)nodus_p2p_host_poll(&N[i].h, 1);
+                collect(&N[i]);
+            }
+        }
+        (void)clock_gettime(CLOCK_MONOTONIC, &t1);
+    } while ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < ms);
+}
+
 /* The checker `node` holds `n` requests. */
 typedef struct {
     int node, n;
@@ -1649,6 +1673,43 @@ static int run_service(const char *root, const uint8_t chain[32])
         rw.seq = seq;
         CHECK(drive(all_mask(), pred_record_in_book, &rw, NULL, NULL),
               "S16: the record went through add_signed into A's book");
+    }
+
+    /* ── S22: a record request without an answer is waited for 7 s, not for
+     *         ever, and an answer that comes later costs nobody the connection ── */
+    new_case();
+    {
+        uint8_t fp[64], fp2[64];
+        const int wait_ms = (int)(NODUS_P2P_REACH_RECORD_WAIT_NS / 1000000) + 100;
+
+        CHECK(qgp_sha3_512(N[SR].id.pk.bytes, NODUS_PK_BYTES, fp) == 0 &&
+              qgp_sha3_512(N[SR2].id.pk.bytes, NODUS_PK_BYTES, fp2) == 0, "S22: fp");
+        poll_but(-1, 1100);                  /* B answers one a second */
+        CHECK(nodus_p2p_reach_ask_record(&N[SA].h, N[SB].sid, fp) == 0, "S22: ask");
+        poll_but(SB, wait_ms / 2);           /* B is not polled: no answer */
+        CHECK(nodus_p2p_reach_ask_record(&N[SA].h, N[SB].sid, fp2) != 0,
+              "S22: one open request per peer");
+        poll_but(SB, wait_ms / 2 + 100);
+        CHECK(nodus_p2p_reach_ask_record(&N[SA].h, N[SB].sid, fp2) == 0,
+              "S22: after 7 s B can be asked again");
+        poll_but(SB, SENT_MS);               /* both questions lie before B: it   */
+        memset(want, 0, sizeof(want));       /* answers the first, drops the other */
+        want[0].node = SA; want[0].kind = NODUS_P2P_REACH_EV_RECORD; want[0].code = -1;
+        want[0].peer = SB; want[0].min = 1;
+        want[1].node = -1;
+        w2.quiet = false;
+        CHECK(drive(all_mask(), pred_wait2, &w2, NULL, NULL), "S22: the late answer arrived");
+        ev = find_ev(SA, NODUS_P2P_REACH_EV_RECORD, -1, SB);
+        CHECK(ev != NULL && ev->found && memcmp(ev->fp, fp, 64) == 0,
+              "S22: it is the one to the first question");
+        poll_but(-1, wait_ms);
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_RECORD, -1, 0, SB) == 1 &&
+              nodus_p2p_host_has_peer(&N[SA].h, N[SB].sid),
+              "S22: the second got none, and B is still a peer");
+        CHECK(nodus_p2p_reach_ask_record(&N[SA].h, N[SB].sid, fp2) == 0,
+              "S22: B can be asked again after it, too");
+        want[0].min = 2;
+        CHECK(drive(all_mask(), pred_wait2, &w2, NULL, NULL), "S22: and answers");
     }
 
     /* ── S17: the full storage node's own question, once per epoch ── */

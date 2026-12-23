@@ -37,6 +37,7 @@ typedef struct {
     int      used;
     dstate_t st;
     int64_t  since;
+    bool     fresh;             /* our dial brought it, and it was not asked yet */
 } dial_t;
 
 struct nodus_seg_fetch {
@@ -53,6 +54,9 @@ struct nodus_seg_fetch {
     bool                   progressed;
     int64_t                retry_at_ms;
 
+    int64_t                now_ms;       /* the last time handed in           */
+    int64_t                full_at_ms;   /* a holder passed over because no
+                                          * place for fetching was free; 0 = no */
     dial_t                 dial[DIALS_CAP];
 };
 
@@ -89,6 +93,17 @@ void nodus_seg_fetch_free(nodus_seg_fetch_t *f) {
     free(f);
 }
 
+void nodus_seg_fetch_set_optional_rows(nodus_seg_fetch_t *f, void *opt_ctx,
+                                       int (*dial)(void *, const uint8_t[64], int64_t),
+                                       int (*ask_record)(void *, const uint8_t[64], int64_t),
+                                       void (*used)(void *, const char *, int64_t)) {
+    if (!f) return;
+    f->host.opt_ctx = opt_ctx;
+    f->host.dial = dial;
+    f->host.ask_record = ask_record;
+    f->host.used = used;
+}
+
 void nodus_seg_fetch_bind(nodus_seg_fetch_t *f, nodus_seg_build_t *b) {
     if (!f) return;
     f->b = b;
@@ -108,13 +123,30 @@ bool nodus_seg_fetch_outstanding(const nodus_seg_fetch_t *f) {
 
 /* ── the dials ───────────────────────────────────────────────────────── */
 
-static dial_t *dial_get(nodus_seg_fetch_t *f, const uint8_t fp[64]) {
+/* A connection of ours (D_OURS) that is gone, or that no request went to for
+ * NODUS_SEG_FETCH_IDLE_MS (the rule the host applies to its places), is no
+ * longer counted: it goes back to idle. */
+static void ours_refresh(nodus_seg_fetch_t *f, dial_t *d, int64_t now) {
+    char id[NODUS_SEG_FETCH_PEER_ID_CAP];
+    if (d->st != D_OURS) return;
+    fp_to_id(d->fp, id);
+    if (!f->host.connected(f->host.ctx, id) || now - d->since >= NODUS_SEG_FETCH_IDLE_MS)
+        d->st = D_IDLE;
+}
+
+/* The entry of this holder, or a free slot for it. A slot is free when it was
+ * never used, is idle, is a failure that has served its wait, or is a
+ * connection of ours that has gone: the table never fills up with the holders
+ * of old segments. NULL only when 64 holders are in a live state at once. */
+static dial_t *dial_get(nodus_seg_fetch_t *f, const uint8_t fp[64], int64_t now) {
     dial_t *free_slot = NULL;
     for (size_t i = 0; i < DIALS_CAP; i++) {
-        if (f->dial[i].used && memcmp(f->dial[i].fp, fp, 64) == 0)
-            return &f->dial[i];
-        if (!free_slot && (!f->dial[i].used || f->dial[i].st == D_IDLE))
-            free_slot = &f->dial[i];
+        dial_t *d = &f->dial[i];
+        if (d->used && memcmp(d->fp, fp, 64) == 0) return d;
+        if (!d->used) { if (!free_slot) free_slot = d; continue; }
+        ours_refresh(f, d, now);
+        if (d->st == D_FAILED && now - d->since >= NODUS_STFETCH_RETRY_MS) d->st = D_IDLE;
+        if (!free_slot && d->st == D_IDLE) free_slot = d;
     }
     if (!free_slot) return NULL;
     memset(free_slot, 0, sizeof(*free_slot));
@@ -124,29 +156,26 @@ static dial_t *dial_get(nodus_seg_fetch_t *f, const uint8_t fp[64]) {
 }
 
 /* The connections this module opened and counts: a dial under way, or one
- * that ended in a connection that is still there. A connection that went
- * (the host's idle close) frees its place. */
-static size_t dials_open(nodus_seg_fetch_t *f) {
+ * that ended in a connection that is still there and was used lately. A
+ * connection that went (the host's idle close) frees its place. */
+static size_t dials_open(nodus_seg_fetch_t *f, int64_t now) {
     size_t n = 0;
     for (size_t i = 0; i < DIALS_CAP; i++) {
         dial_t *d = &f->dial[i];
         if (!d->used) continue;
-        if (d->st == D_OURS) {
-            char id[NODUS_SEG_FETCH_PEER_ID_CAP];
-            fp_to_id(d->fp, id);
-            if (!f->host.connected(f->host.ctx, id)) d->st = D_IDLE;
-        }
+        ours_refresh(f, d, now);
         if (d->st == D_DIALLING || d->st == D_REDIAL || d->st == D_OURS) n++;
     }
     return n;
 }
 
 size_t nodus_seg_fetch_dials_open(const nodus_seg_fetch_t *f) {
-    return f ? dials_open((nodus_seg_fetch_t *)f) : 0;
+    return f ? dials_open((nodus_seg_fetch_t *)f, f->now_ms) : 0;
 }
 
 static void dial_ask_record(nodus_seg_fetch_t *f, dial_t *d, int64_t now) {
-    if (f->host.ask_record && f->host.ask_record(f->host.ctx, d->fp) == 1) {
+    if (f->host.ask_record &&
+        f->host.ask_record(f->host.opt_ctx, d->fp, now) == 1) {
         d->st = D_RECORD;
     } else {
         d->st = D_FAILED;
@@ -155,10 +184,13 @@ static void dial_ask_record(nodus_seg_fetch_t *f, dial_t *d, int64_t now) {
 }
 
 static void dial_start(nodus_seg_fetch_t *f, dial_t *d, int64_t now, int second) {
-    int r = f->host.dial(f->host.ctx, d->fp);
+    int r = f->host.dial(f->host.opt_ctx, d->fp, now);
     d->since = now;
     if (r == NODUS_SEG_FETCH_DIAL_UNDERWAY) {
         d->st = second ? D_REDIAL : D_DIALLING;
+    } else if (r == NODUS_SEG_FETCH_DIAL_FULL) {
+        d->st = D_IDLE;                   /* no place: the address is fine   */
+        f->full_at_ms = now;
     } else if (second) {
         d->st = D_FAILED;                 /* no address, or cannot, again  */
     } else {
@@ -166,9 +198,12 @@ static void dial_start(nodus_seg_fetch_t *f, dial_t *d, int64_t now, int second)
     }
 }
 
-/* Whether a dial or a record request is still inside its bounded wait: the
- * next look at the list is then due after that wait. */
+/* Whether a dial or a record request is still inside its bounded wait (or a
+ * holder was passed over for want of a place): the next look at the list is
+ * then due after that wait. */
 static bool dial_pending(const nodus_seg_fetch_t *f, int64_t now) {
+    if (f->full_at_ms != 0 && now - f->full_at_ms < NODUS_SEG_FETCH_DIAL_WAIT_MS)
+        return true;
     for (size_t i = 0; i < DIALS_CAP; i++) {
         const dial_t *d = &f->dial[i];
         if (d->used && (d->st == D_DIALLING || d->st == D_RECORD || d->st == D_REDIAL) &&
@@ -180,14 +215,17 @@ static bool dial_pending(const nodus_seg_fetch_t *f, int64_t now) {
 
 /* A holder that is not connected, met by the cursor. Never waits. */
 static void dial_service(nodus_seg_fetch_t *f, const uint8_t fp[64], int64_t now) {
-    dial_t *d = dial_get(f, fp);
-    if (!d) return;
+    dial_t *d = dial_get(f, fp, now);
+    if (!d) { f->full_at_ms = now; return; }     /* 64 live holders: passed over */
     switch (d->st) {
     case D_OURS:
         d->st = D_IDLE;                   /* it closed: nothing to wait for */
         /* fall through */
     case D_IDLE:
-        if (dials_open(f) >= NODUS_SEG_FETCH_MAX_DIALS) return;   /* passed over */
+        if (dials_open(f, now) >= NODUS_SEG_FETCH_MAX_DIALS) {    /* passed over:   */
+            f->full_at_ms = now;                                   /* no place, not  */
+            return;                                                /* a bad address  */
+        }
         dial_start(f, d, now, 0);
         return;
     case D_DIALLING:
@@ -196,7 +234,10 @@ static void dial_service(nodus_seg_fetch_t *f, const uint8_t fp[64], int64_t now
         return;
     case D_RECORD:
         if (now - d->since < NODUS_SEG_FETCH_DIAL_WAIT_MS) return;
-        if (dials_open(f) >= NODUS_SEG_FETCH_MAX_DIALS) return;
+        if (dials_open(f, now) >= NODUS_SEG_FETCH_MAX_DIALS) {
+            f->full_at_ms = now;
+            return;
+        }
         dial_start(f, d, now, 1);
         return;
     case D_REDIAL:
@@ -211,20 +252,52 @@ static void dial_service(nodus_seg_fetch_t *f, const uint8_t fp[64], int64_t now
 }
 
 /* A holder that is connected: if this module dialled it, it is one of ours. */
-static void dial_note_connected(nodus_seg_fetch_t *f, const uint8_t fp[64]) {
-    dial_t *d = NULL;
+static dial_t *dial_find(nodus_seg_fetch_t *f, const uint8_t fp[64]) {
     for (size_t i = 0; i < DIALS_CAP; i++)
-        if (f->dial[i].used && memcmp(f->dial[i].fp, fp, 64) == 0) d = &f->dial[i];
+        if (f->dial[i].used && memcmp(f->dial[i].fp, fp, 64) == 0) return &f->dial[i];
+    return NULL;
+}
+
+static void dial_note_connected(nodus_seg_fetch_t *f, const uint8_t fp[64], int64_t now) {
+    dial_t *d = dial_find(f, fp);
     if (!d) return;
-    if (d->st == D_DIALLING || d->st == D_REDIAL) d->st = D_OURS;
+    if (d->st == D_DIALLING || d->st == D_REDIAL) {
+        d->st = D_OURS;
+        d->since = now;
+        d->fresh = true;
+    }
     else if (d->st == D_RECORD || d->st == D_FAILED) d->st = D_IDLE;
+}
+
+/* At the end of a round: whether a holder of the list has something to do NOW
+ * that the cursor could not see when it passed it: its dial brought a
+ * connection it was not asked over yet, or its bounded wait (dial, record,
+ * second dial) is over and the next step is due. A silent peer in the list
+ * takes 10 s, longer than a dial; the holder must not wait another round's 30 s
+ * for it. Every such step changes the holder's state (dial_service, the
+ * request), so this is true a bounded number of times. */
+static bool dial_due(nodus_seg_fetch_t *f, const cand_t *L, size_t n, int64_t now) {
+    for (size_t j = 0; j < n; j++) {
+        const dial_t *d = L[j].holder ? dial_find(f, L[j].fp) : NULL;
+        if (!d) continue;
+        if (L[j].conn) {
+            if (d->fresh) return true;
+            continue;
+        }
+        if (now - d->since < NODUS_SEG_FETCH_DIAL_WAIT_MS) continue;
+        if (d->st == D_DIALLING || d->st == D_REDIAL) return true;
+        if (d->st == D_RECORD && dials_open(f, now) < NODUS_SEG_FETCH_MAX_DIALS)
+            return true;
+    }
+    return false;
 }
 
 /* ── the candidates ──────────────────────────────────────────────────── */
 
 /* header "ONE REQUEST IN FLIGHT, THE CANDIDATE ORDER". @return 0 / -1 (the
  * embedder's own state is not readable: nothing is sent this time). */
-static int build_list(nodus_seg_fetch_t *f, uint64_t k, cand_t *L, size_t *n_out) {
+static int build_list(nodus_seg_fetch_t *f, int64_t now, uint64_t k, cand_t *L,
+                      size_t *n_out) {
     size_t n = 0;
     for (int pass = 0; pass < 2; pass++) {
         uint8_t hf[NODUS_SEG_FETCH_HOLDERS_CAP][64];
@@ -246,7 +319,7 @@ static int build_list(nodus_seg_fetch_t *f, uint64_t k, cand_t *L, size_t *n_out
             memcpy(L[n].fp, hf[j], 64);
             L[n].holder = 1;
             L[n].conn = conn;
-            if (conn) dial_note_connected(f, hf[j]);
+            if (conn) dial_note_connected(f, hf[j], now);
             n++;
         }
     }
@@ -290,8 +363,9 @@ static bool fetch_send(nodus_seg_fetch_t *f, int64_t now) {
     if (!f->b || nodus_seg_build_next(f->b, &h, &part, &need_hdr) != 0)
         return false;
     k = nodus_seg_build_k(f->b);
-    if (build_list(f, k, L, &n) != 0) return false;
-    (void)dials_open(f);                       /* free the places of closed links */
+    f->now_ms = now;
+    if (build_list(f, now, k, L, &n) != 0) return false;
+    (void)dials_open(f, now);                  /* free the places of closed links */
     for (;;) {
         if (f->cand >= n) {
             /* past the end of the list (the cursor only moves on a
@@ -300,7 +374,7 @@ static bool fetch_send(nodus_seg_fetch_t *f, int64_t now) {
             const bool progressed = f->progressed;
             f->cand = 0;
             f->progressed = false;
-            if (!progressed || n == 0) {
+            if ((!progressed && !dial_due(f, L, n, now)) || n == 0) {
                 const int wait = dial_pending(f, now) ? NODUS_SEG_FETCH_DIAL_WAIT_MS
                                                       : NODUS_STFETCH_RETRY_MS;
                 QGP_LOG_WARN(LOG_TAG, "segment %" PRIu64 ": no peer served a "
@@ -318,6 +392,10 @@ static bool fetch_send(nodus_seg_fetch_t *f, int64_t now) {
         }
         break;
     }
+    if (L[f->cand].holder) {
+        dial_t *d = dial_find(f, L[f->cand].fp);
+        if (d) d->fresh = false;               /* asked now, whatever comes of it */
+    }
     memcpy(f->peer, L[f->cand].id, sizeof(f->peer));
     f->req.k = k;
     f->req.h = h;
@@ -333,7 +411,11 @@ static bool fetch_send(nodus_seg_fetch_t *f, int64_t now) {
     }
     f->out = true;
     f->deadline_ms = now + NODUS_STFETCH_TIMEOUT_MS;
-    if (f->host.used) f->host.used(f->host.ctx, f->peer, now);
+    if (f->host.used) f->host.used(f->host.opt_ctx, f->peer, now);
+    if (L[f->cand].holder) {                   /* a connection of ours is used:  */
+        dial_t *d = dial_find(f, L[f->cand].fp);   /* its idle time starts over  */
+        if (d && d->st == D_OURS) d->since = now;
+    }
     return true;
 }
 
@@ -402,7 +484,9 @@ nodus_seg_fetch_ev_t nodus_seg_fetch_tick(nodus_seg_fetch_t *f, int64_t now_ms) 
     uint64_t h = 0;
     uint32_t p = 0;
     bool nh = false;
-    if (!f || !f->b) return NODUS_SEG_FETCH_EV_NONE;
+    if (!f) return NODUS_SEG_FETCH_EV_NONE;
+    f->now_ms = now_ms;
+    if (!f->b) return NODUS_SEG_FETCH_EV_NONE;
     if (f->out && now_ms > f->deadline_ms) rotate(f, "timed out");
     if (f->out) return NODUS_SEG_FETCH_EV_NONE;
     if (f->retry_at_ms != 0) {

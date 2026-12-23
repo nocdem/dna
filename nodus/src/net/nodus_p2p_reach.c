@@ -28,6 +28,7 @@
 /* replaced / closed request ids an asker still knows (an honest checker's
  * message for one of them may be on its way) */
 #define ASK_OLD_IDS     4
+#define REC_OLD_FPS     4
 /* Tag of the pool's sockets in the host's shared readiness set: above every
  * slot number of the host's own io. */
 #define REACH_TAG_BASE  (1ULL << 40)
@@ -144,10 +145,17 @@ typedef struct {
     int64_t       used;           /* recency, for replacement                */
 } quota_t;
 
+/* The record requests to one peer: the open one, and those it left without an
+ * answer for NODUS_P2P_REACH_RECORD_WAIT_NS (a late answer to one of them is
+ * still an answer that was asked for). Kept until the peer goes. */
 typedef struct {
     bool     used;
+    bool     open;                         /* `fp` waits for its answer       */
     char     peer[CMT_P2P_ID_CAP];
     uint8_t  fp[NODUS_REACH_FP_LEN];
+    int64_t  at_ns;
+    int      n_old;
+    uint8_t  old[REC_OLD_FPS][NODUS_REACH_FP_LEN];
 } rec_open_t;
 
 struct nodus_p2p_reach {
@@ -1475,7 +1483,7 @@ static int svc_on_record_answer(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
     const char *peer = cmt_p2p_peer_id(src);
     rec_open_t *o = NULL;
     nodus_p2p_reach_event_t *ev;
-    int i, add = CMT_P2P_AB_ERR_NIL_ADDR;
+    int i, late = -1, add = CMT_P2P_AB_ERR_NIL_ADDR;
 
     for (i = 0; i < REC_OPEN_CAP; i++) {
         if (r->recs[i].used && strcmp(r->recs[i].peer, peer) == 0) {
@@ -1483,7 +1491,17 @@ static int svc_on_record_answer(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
             break;
         }
     }
-    if (o == NULL || memcmp(o->fp, m->fp, NODUS_REACH_FP_LEN) != 0) {
+    if (o != NULL && (!o->open || memcmp(o->fp, m->fp, NODUS_REACH_FP_LEN) != 0)) {
+        for (i = 0; i < o->n_old && late < 0; i++) {
+            if (memcmp(o->old[i], m->fp, NODUS_REACH_FP_LEN) == 0) {
+                late = i;                  /* asked, and not waited for any more */
+            }
+        }
+        if (late < 0) {
+            o = NULL;
+        }
+    }
+    if (o == NULL) {
         return -1;                         /* RECORD_ANSWER nobody asked for */
     }
     if (m->found && r->h->book != NULL) {
@@ -1507,7 +1525,12 @@ static int svc_on_record_answer(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
         ev->record_result = add;
         memcpy(ev->fp, m->fp, NODUS_REACH_FP_LEN);
     }
-    o->used = false;
+    if (late >= 0) {
+        o->n_old--;
+        memmove(o->old[late], o->old[o->n_old], NODUS_REACH_FP_LEN);
+    } else {
+        o->open = false;
+    }
     return 0;
 }
 
@@ -1580,7 +1603,7 @@ void nodus_p2p_reach_on_peer_gone(nodus_p2p_host_t *h, const char *peer_id)
     }
     for (i = 0; i < REC_OPEN_CAP; i++) {
         if (r->recs[i].used && strcmp(r->recs[i].peer, peer_id) == 0) {
-            r->recs[i].used = false;
+            memset(&r->recs[i], 0, sizeof(r->recs[i]));
         }
     }
 }
@@ -1724,26 +1747,47 @@ int nodus_p2p_reach_ask_record(nodus_p2p_host_t *h, const char *peer_id,
     nodus_p2p_reach_t *r = h != NULL ? h->reach : NULL;
     uint8_t b[NODUS_REACH_LEN_RECORD_REQUEST];
     rec_open_t *o = NULL;
+    int64_t now = now_ns();
     int i;
 
     if (r == NULL || !r->svc || peer_id == NULL || fp == NULL ||
         !nodus_p2p_host_has_peer(h, peer_id)) {
         return -1;
     }
-    for (i = 0; i < REC_OPEN_CAP; i++) {
-        if (r->recs[i].used && strcmp(r->recs[i].peer, peer_id) == 0) {
-            return -1;                     /* one open per peer */
+    for (i = 0; i < REC_OPEN_CAP; i++) {   /* this peer's entry, else a free one: */
+        rec_open_t *x = &r->recs[i];       /* never used, or with nothing left to come */
+
+        if (x->used && strcmp(x->peer, peer_id) == 0) {
+            o = x;
+            break;
         }
-        if (o == NULL && !r->recs[i].used) {
-            o = &r->recs[i];
+        if (o == NULL && (!x->used || (!x->open && x->n_old == 0))) {
+            o = x;
         }
     }
-    if (o == NULL ||
-        !nodus_p2p_host_send(h, peer_id, NODUS_REACH_CHANNEL, b,
+    if (o == NULL) {
+        return -1;
+    }
+    if (o->used && strcmp(o->peer, peer_id) == 0) {
+        if (o->open && now - o->at_ns < NODUS_P2P_REACH_RECORD_WAIT_NS) {
+            return -1;                     /* one open per peer */
+        }
+        if (o->open && o->n_old >= REC_OLD_FPS) {
+            return -1;                     /* it answers nothing: not asked again */
+        }
+    } else {
+        memset(o, 0, sizeof(*o));
+    }
+    if (!nodus_p2p_host_send(h, peer_id, NODUS_REACH_CHANNEL, b,
                              nodus_reach_enc_record_request(b, fp))) {
         return -1;
     }
+    if (o->open) {                         /* given up, its answer may still come */
+        memcpy(o->old[o->n_old++], o->fp, NODUS_REACH_FP_LEN);
+    }
     o->used = true;
+    o->open = true;
+    o->at_ns = now;
     snprintf(o->peer, sizeof(o->peer), "%s", peer_id);
     memcpy(o->fp, fp, NODUS_REACH_FP_LEN);
     return 0;

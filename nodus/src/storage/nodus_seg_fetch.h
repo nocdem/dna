@@ -47,7 +47,9 @@
  * the list a round WITH progress starts over at once; a round WITHOUT any,
  * or nobody to ask, waits NODUS_STFETCH_RETRY_MS — or, while a dial or a
  * record request is under way, only its bound (NODUS_SEG_FETCH_DIAL_WAIT_MS):
- * the holder it brings may be the only one there is.
+ * the holder it brings may be the only one there is. A round that took longer
+ * than such a wait (a silent peer takes 10 s) starts over at once when a holder
+ * of the list has become connected meanwhile or its next step is due.
  *
  * ── DIALLING OF KNOWN HOLDERS (only when the `dial` row is set) ──────────
  * A holder that is not connected is no longer skipped:
@@ -77,12 +79,38 @@
  * would cost more than the dial wins (plan 5.4: "Two passes of 17280
  * requests allow a round trip of at most 98 ms"), and an unreachable holder
  * must not stop the others.
- * At most NODUS_SEG_FETCH_MAX_DIALS = 8 connections opened FOR FETCHING at
- * once (plan 5.4): COUNTED IN THE MODULE — a dial that was started by this
- * module and whose holder is still connected or still dialling counts; a
- * ninth dial is not started (the holder is passed over as if it were
- * unreachable) until one of them is gone. A holder that was already
- * connected before the module looked is not counted and never dialled.
+ * THE TWO COUNTS OF 8 (plan 5.4, 5.7 "socket budget"). The module counts at
+ * most NODUS_SEG_FETCH_MAX_DIALS = 8 connections opened FOR FETCHING; the
+ * HOST (nodus_p2p_host.h budget.holder_places) holds at most 8 places and
+ * frees one only after NODUS_SEG_FETCH_IDLE_MS without a request. A dial
+ * that the module started and whose holder is still dialling or connected
+ * counts; a ninth is not started. The two counts differ in these states, and
+ * each is solved here:
+ *   1. the module's count is lower than the host's (places still held for
+ *      holders of an EARLIER segment; the module's states outlive
+ *      bind/unbind, so those count here too; places of a module that was
+ *      freed): the host answers NODUS_SEG_FETCH_DIAL_FULL.
+ *   2. a place is taken but the address is right (FULL, or the module's own
+ *      count at 8): the holder stays as it was (idle), NO record request is
+ *      made and no round waits NODUS_STFETCH_RETRY_MS for it: it is passed
+ *      over and looked at again after NODUS_SEG_FETCH_DIAL_WAIT_MS, as a
+ *      place is free again once another holder has had no request for 60 s.
+ *   3. a connection of the module's list that the host did not open for
+ *      fetching (a pinned validator that is a holder too, or one the switch
+ *      redialled): the host takes no place for it and never closes it for
+ *      idleness. The module counts it only while a request went to it within
+ *      NODUS_SEG_FETCH_IDLE_MS (the same rule the host applies to its
+ *      places), so it cannot hold one of the 8 for ever.
+ *   4. the host gave a failed dial's place back at once but the module still
+ *      waits for it (up to NODUS_SEG_FETCH_DIAL_WAIT_MS): the module counts
+ *      more than the host, never fewer — the cap is never exceeded.
+ *   5. a holder connected by a fetch dial of an earlier segment: the module
+ *      sees it as connected (no dial, its place is the host's), uses it in
+ *      its rank and calls `used` for it, which restarts the host's idle time.
+ *   6. a connection the host closed for idleness: `connected` answers 0, the
+ *      module frees its place and dials again when the holder is needed.
+ * A holder that was already connected before the module looked is not
+ * counted and never dialled.
  * Idle close is the HOST's: a connection opened for fetching is closed
  * after NODUS_SEG_FETCH_IDLE_MS = 60 000 ms without a request. The module
  * calls the optional `used(id, now)` row after every request it sends to a
@@ -167,16 +195,26 @@ extern "C" {
 #define NODUS_SEG_FETCH_HOLDERS_CAP  16u
 
 typedef enum {
-    NODUS_SEG_FETCH_DIAL_UNDERWAY = 1,  /* a dial was started                */
+    NODUS_SEG_FETCH_DIAL_UNDERWAY = 1,  /* a dial was started (or the holder
+                                         * is held / being dialled already)  */
     NODUS_SEG_FETCH_DIAL_NO_ADDRESS,    /* no signed address is known        */
-    NODUS_SEG_FETCH_DIAL_CANNOT         /* refused (a limit, a bad address)  */
+    NODUS_SEG_FETCH_DIAL_CANNOT,        /* refused (a bad address, no place
+                                         * at all, another peer on that IP)  */
+    NODUS_SEG_FETCH_DIAL_FULL           /* every place for fetch connections
+                                         * is taken: the ADDRESS is no worse
+                                         * for it — no record request, no
+                                         * long wait (header, "THE TWO COUNTS
+                                         * OF 8")                            */
 } nodus_seg_fetch_dial_t;
 
-/** The embedder's rows. `ctx` goes to every row. The first five are
- *  required; `dial`, `ask_record` and `used` are optional (NULL = not
- *  there): with `dial` NULL the client is the full node's of before. */
+/** The embedder's rows. `ctx` goes to the first five rows (required) and
+ *  `opt_ctx` to the three optional ones (`dial`, `ask_record`, `used`; NULL
+ *  = not there): with `dial` NULL the client is the full node's of before.
+ *  The optional rows may also be attached or taken away while the client
+ *  lives (nodus_seg_fetch_set_optional_rows). */
 typedef struct {
     void *ctx;
+    void *opt_ctx;
     /** The holders of segment k at H (prev = 0) or at H − E (prev = 1) as
      *  64-byte fingerprints, rank 0 first, into fp[0..cap); *n_out their
      *  number (0 when there are none or they cannot be told). @return 0, or
@@ -193,15 +231,16 @@ typedef struct {
     /** Send `msg` to the connected peer on channel 0x73. @return 1 queued /
      *  0 refused. */
     int  (*send)(void *ctx, const char *id, const uint8_t *msg, size_t len);
-    /** Optional: start a dial to the holder with this fingerprint (a
-     *  nodus_seg_fetch_dial_t). */
-    int  (*dial)(void *ctx, const uint8_t fp[64]);
-    /** Optional: ask for this holder's signed record by name. @return 1
-     *  asked / 0 could not. */
-    int  (*ask_record)(void *ctx, const uint8_t fp[64]);
+    /** Optional: start a dial to the holder with this fingerprint at `now_ms`
+     *  (a nodus_seg_fetch_dial_t). */
+    int  (*dial)(void *opt_ctx, const uint8_t fp[64], int64_t now_ms);
+    /** Optional: ask for this holder's signed record by name at `now_ms`
+     *  (the answer, if any, only changes what the next `dial` finds).
+     *  @return 1 asked / 0 could not. */
+    int  (*ask_record)(void *opt_ctx, const uint8_t fp[64], int64_t now_ms);
     /** Optional: the connection to `id` was used for a request at `now_ms`
      *  (the host's idle close counts from here). */
-    void (*used)(void *ctx, const char *id, int64_t now_ms);
+    void (*used)(void *opt_ctx, const char *id, int64_t now_ms);
 } nodus_seg_fetch_host_t;
 
 typedef struct nodus_seg_fetch nodus_seg_fetch_t;
@@ -212,6 +251,15 @@ typedef struct nodus_seg_fetch nodus_seg_fetch_t;
 nodus_seg_fetch_t *nodus_seg_fetch_new(const nodus_seg_fetch_host_t *host,
                                        const uint8_t me[64]);
 void nodus_seg_fetch_free(nodus_seg_fetch_t *f);
+
+/** Attach (or, with all NULL, take away) the three optional rows of a client
+ *  that lives already; the dial states it holds stay. The full node's
+ *  holder does this when its 4004 host's adapter is there
+ *  (nodus_seg_fetch_p2p.h). */
+void nodus_seg_fetch_set_optional_rows(nodus_seg_fetch_t *f, void *opt_ctx,
+                                       int (*dial)(void *, const uint8_t[64], int64_t),
+                                       int (*ask_record)(void *, const uint8_t[64], int64_t),
+                                       void (*used)(void *, const char *, int64_t));
 
 /** Start fetching for the open build `b` (not owned; the caller keeps it
  *  until nodus_seg_fetch_unbind). Resets the round, the cursor and the

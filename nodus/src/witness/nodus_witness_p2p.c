@@ -29,6 +29,7 @@
 #include "witness/nodus_witness_v2_sync2.h"
 #include "witness/nodus_witness_storage_reporter.h"  /* channel 0x72 */
 #include "witness/nodus_witness_storage_holder.h"    /* channel 0x73 */
+#include "storage/nodus_seg_fetch_p2p.h"             /* its dial / record rows */
 #include "protocol/nodus_tier3.h"
 #include "crypto/nodus_sign.h"
 #include "crypto/hash/qgp_sha3.h"
@@ -180,6 +181,11 @@ struct nodus_witness_p2p {
 
     /* M4 — the last "no persistent peers" ERROR (monotonic ms; 0 = none) */
     int64_t                     no_peer_logged_ms;
+    /* The fetch client's dial / record rows over this host (storage package
+     * 5, step 2; nodus/src/storage/nodus_seg_fetch_p2p.h). Owned here: the
+     * pass hands it the RECORD events and the time; the archive holder gets
+     * it from nodus_witness_p2p_poll (nodus_witness_sthold_set_fetch_p2p). */
+    nodus_seg_fetch_p2p_t      *fetchp;
 
     /* the consensus lane */
     cmt_conr_host_t             conr_host;
@@ -2935,6 +2941,14 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
     }
     hp.n_reactors = n_reactors;
     hp.reach_channel = true;             /* 0x74, plan 5.11 item 5 */
+    /* The fetch client dials the holders of a segment through the host
+     * (plan 5.4, 5.7): 8 places, closed after 60 s without a request. These
+     * two fields of the budget are the ONLY ones set; every other field stays
+     * 0, so a full node keeps its present rules. The only code that reads the
+     * two is nodus_p2p_host_holder_dial / holders_tick (net/nodus_p2p_host.c),
+     * which runs only when nodus_seg_fetch_p2p_dial calls it. */
+    hp.budget.holder_places = NODUS_P2P_BUDGET_HOLDER_PLACES;
+    hp.budget.holder_idle_ns = NODUS_P2P_BUDGET_IDLE_NS;
     hp.policy.ctx = p;
     hp.policy.is_bonded = h_is_bonded;
     hp.policy.bonded_count = h_bonded_count;
@@ -2961,7 +2975,22 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
         rc.epoch_len = (uint64_t)DNAC_EPOCH_LENGTH;
         rc.checker = true;
         rc.pay_data = true;
+        /* the RECORD answers of the fetch client's record requests arrive as
+         * events; every pass drains them (nodus_witness_p2p_poll) */
+        rc.events = true;
         if (nodus_p2p_reach_enable(&p->host, &rc) != 0) {
+            goto fail;
+        }
+    }
+    {
+        nodus_seg_fetch_p2p_cfg_t fc;
+
+        memset(&fc, 0, sizeof(fc));
+        fc.host = &p->host;
+        fc.ctx = p;
+        fc.is_asked = rr_is_checker;     /* a verified validator (a full node has no pins) */
+        p->fetchp = nodus_seg_fetch_p2p_new(&fc);
+        if (p->fetchp == NULL) {
             goto fail;
         }
     }
@@ -2992,6 +3021,15 @@ void nodus_witness_p2p_free(nodus_witness_p2p_t *p)
      * here, with no reply (the CLI's own request times out). */
     if (p->w != NULL && p->w->p2p == p) {
         nodus_witness_cc_collect_abort(p->w);
+    }
+    /* The fetch client's rows end here: the holder lets go of the adapter
+     * (its fetch client keeps no dial row), then it is freed. */
+    if (p->fetchp != NULL) {
+        if (p->w != NULL) {
+            nodus_witness_sthold_set_fetch_p2p(p->w, NULL);
+        }
+        nodus_seg_fetch_p2p_free(p->fetchp);
+        p->fetchp = NULL;
     }
     /* switch stop (book saved), worker stop, PEX, switch, transport,
      * book, sockets, mutex, NodeInfo — and our record wiped. */
@@ -3061,6 +3099,31 @@ static void no_peer_check(nodus_witness_p2p_t *p, bool at_start)
                   nodus_witness_p2p_peer_count(p));
 }
 
+/*
+ * The fetch client's rows (storage package 5, step 2), once per pass: every
+ * event of the reachability service is taken off its queue — a RECORD answer
+ * goes to the lookup it belongs to, every other kind is dropped, not kept
+ * (the full node uses no other event; the queue holds a bounded number) —,
+ * then the lookups' time-outs run, and the holder is handed the adapter (it
+ * attaches the dial / record / used rows to its fetch client; a store of
+ * the same pointer is nothing). Monotonic clock, node-local.
+ */
+static void fetchp_pass(nodus_witness_p2p_t *p)
+{
+    nodus_p2p_reach_event_t ev;
+    int64_t now_ms = nodus_p2p_mono_ns(NULL) / 1000000;
+
+    while (nodus_p2p_reach_next_event(&p->host, &ev)) {
+        if (ev.kind == NODUS_P2P_REACH_EV_RECORD) {
+            nodus_seg_fetch_p2p_on_event(p->fetchp, &ev, now_ms);
+        }
+    }
+    nodus_seg_fetch_p2p_poll(p->fetchp, now_ms);
+    if (p->w != NULL) {
+        nodus_witness_sthold_set_fetch_p2p(p->w, p->fetchp);
+    }
+}
+
 void nodus_witness_p2p_poll(nodus_witness_p2p_t *p, int timeout_ms)
 {
     if (p == NULL) {
@@ -3068,6 +3131,7 @@ void nodus_witness_p2p_poll(nodus_witness_p2p_t *p, int timeout_ms)
     }
     /* worker results, the socket wait, worker results, I/O, switch tick */
     nodus_p2p_host_poll_io(&p->host, timeout_ms);
+    fetchp_pass(p);
     lane_gc(p);
     nodus_p2p_host_pex_tick(&p->host);
     process_pending_stops(p);
