@@ -53,6 +53,11 @@
  *   thread (which also runs consensus) is never held for a whole segment.
  *
  * ── THE FETCH CLIENT ───────────────────────────────────────────────────
+ *   Implemented by the portable module nodus/src/storage/nodus_seg_fetch.*
+ *   (the light node uses it too); this file supplies its rows (holders from
+ *   the committed assignment, the 4004 host's peers, the send on 0x73) and
+ *   keeps the job, the tick and the publish. Unchanged behaviour, proven by
+ *   test_holder_trace. The text below is its contract as before.
  *   ONE request outstanding (one block in flight, from one peer). The
  *   peer order: the other holders of k (holders(k, H), then holders(k,
  *   H−E); their p2p ID is the hex of the REGISTERED node_fp[0..31]) that
@@ -98,6 +103,7 @@
 
 #include "witness/nodus_witness.h"
 #include "witness/nodus_witness_storage_fetch.h"
+#include "storage/nodus_seg_fetch.h"     /* NODUS_STFETCH_TIMEOUT_MS, _RETRY_MS */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -113,11 +119,10 @@ extern "C" {
 #define NODUS_STHOLD_EXPORT_HEIGHTS  32u
 /** Heights re-verified per pass of a resume scan. ⚠ NOT GROUNDED. */
 #define NODUS_STHOLD_SCAN_HEIGHTS    32u
-/** A fetch request unanswered this long moves to the next peer.
- *  ⚠ NOT GROUNDED — one answer is at most ≈ 610 KB. */
-#define NODUS_STFETCH_TIMEOUT_MS     10000
-/** After a full round of peers without progress. ⚠ NOT GROUNDED. */
-#define NODUS_STFETCH_RETRY_MS       30000
+/* NODUS_STFETCH_TIMEOUT_MS (10 000: a fetch request unanswered this long
+ * moves to the next peer) and NODUS_STFETCH_RETRY_MS (30 000: after a full
+ * round of peers without progress) are defined, with their values
+ * unchanged, in storage/nodus_seg_fetch.h, which this header includes. */
 /* There is no cap on the must-hold list: it is sized by the data (light
  * storage plan D-4; operator 2026-10-21, K29 Q4 "Olmaz bu"). */
 

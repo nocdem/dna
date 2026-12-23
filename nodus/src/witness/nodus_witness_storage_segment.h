@@ -567,6 +567,21 @@ int nodus_seg_part_split(const uint8_t *proto, size_t len,
                          uint8_t *proof_out, size_t *proof_len,
                          uint32_t *index_out);
 
+/** Take segment k out of the PUBLISHED state without touching its data: the
+ *  marker (and a marker temporary) go and the directory is made durable.
+ *  Order and crash behaviour: the marker is the first thing a build open
+ *  removes anyway (nodus_seg_build_open_src), so after this call — or after
+ *  a crash at ANY point of it — the files are either still held (the marker
+ *  was not removed yet) or a data file with no marker, which the next build
+ *  open takes back to the name the resume scan reads and RE-VERIFIES record
+ *  by record (header "ATOMIC PUBLISH" / "RESUME"). The data file of a
+ *  published segment is byte for byte what that scan reads: finish
+ *  truncates the .dat.tmp to its size and renames it (never rewrites it).
+ *  An absent marker is not an error. Used by nodus_seg_open_checked
+ *  (storage/nodus_seg_fetch.h) for a file whose origin is not recorded.
+ *  @return 0 / -1. */
+int nodus_seg_unpublish(const char *dir, uint64_t k);
+
 /** Delete every file of segment k in `dir` (the marker first, so the
  *  segment stops being held before its data goes), then fsync the
  *  directory. Absent files are not an error. @return 0 / -1. */
