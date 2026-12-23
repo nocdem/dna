@@ -102,8 +102,10 @@
  *      NODUS_SEG_FETCH_IDLE_MS (the same rule the host applies to its
  *      places), so it cannot hold one of the 8 for ever.
  *   4. the host gave a failed dial's place back at once but the module still
- *      waits for it (up to NODUS_SEG_FETCH_DIAL_WAIT_MS): the module counts
- *      more than the host, never fewer — the cap is never exceeded.
+ *      waits for it (up to NODUS_SEG_FETCH_DIAL_WAIT_MS, also when its
+ *      holder belongs to a segment that is done): the module counts more than
+ *      the host. A dial the host still tries after that time counts at the
+ *      host only (state 1).
  *   5. a holder connected by a fetch dial of an earlier segment: the module
  *      sees it as connected (no dial, its place is the host's), uses it in
  *      its rank and calls `used` for it, which restarts the host's idle time.

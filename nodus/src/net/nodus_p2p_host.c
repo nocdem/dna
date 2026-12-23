@@ -2473,8 +2473,10 @@ void nodus_p2p_host_holder_touch(nodus_p2p_host_t *h, const char *peer_id)
     }
 }
 
-/* A holder with no request for holder_idle_ns is closed (a pinned peer is
- * only forgotten, and so is one whose connection is not the one dialed here).
+/* A holder with no request for holder_idle_ns is closed (a pinned or a
+ * persistent peer is only forgotten, and so is one whose connection is not the
+ * one dialed here: this node wants a persistent peer for more than fetching,
+ * and a graceful stop is not followed by a new dial, switch.go:363-366).
  * One that is neither connected nor being dialed any more is forgotten at
  * once: a failed dial keeps no place. */
 static void holders_tick(nodus_p2p_host_t *h)
@@ -2495,7 +2497,7 @@ static void holders_tick(nodus_p2p_host_t *h)
             i++;
             continue;
         }
-        if (peer != NULL && peer->outbound &&
+        if (peer != NULL && peer->outbound && !cmt_p2p_peer_is_persistent(peer) &&
             cmt_p2p_switch_peer_class(&h->sw, na->id) != CMT_P2P_PEER_CLASS_PINNED) {
             QGP_LOG_INFO(LOG_TAG, "holder %s: no request for a while, closed", na->id);
             cmt_p2p_switch_stop_peer_gracefully(&h->sw, peer);

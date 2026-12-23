@@ -123,23 +123,39 @@ bool nodus_seg_fetch_outstanding(const nodus_seg_fetch_t *f) {
 
 /* ── the dials ───────────────────────────────────────────────────────── */
 
+/* A dial that ended in a connection: one of ours from now on. */
+static void dial_connected(dial_t *d, int64_t now) {
+    d->st = D_OURS;
+    d->since = now;
+    d->fresh = true;
+}
+
 /* A connection of ours (D_OURS) that is gone, or that no request went to for
  * NODUS_SEG_FETCH_IDLE_MS (the rule the host applies to its places), is no
- * longer counted: it goes back to idle. */
+ * longer counted: it goes back to idle. A dial whose holder is in no list any
+ * more (its segment is done) is looked at by nobody else: when it ended in a
+ * connection, that is one of ours too. */
 static void ours_refresh(nodus_seg_fetch_t *f, dial_t *d, int64_t now) {
     char id[NODUS_SEG_FETCH_PEER_ID_CAP];
-    if (d->st != D_OURS) return;
+    const bool dialling = d->st == D_DIALLING || d->st == D_REDIAL;
+    if (d->st != D_OURS && !dialling) return;
     fp_to_id(d->fp, id);
+    if (dialling) {
+        if (f->host.connected(f->host.ctx, id)) dial_connected(d, now);
+        return;
+    }
     if (!f->host.connected(f->host.ctx, id) || now - d->since >= NODUS_SEG_FETCH_IDLE_MS)
         d->st = D_IDLE;
 }
 
 /* The entry of this holder, or a free slot for it. A slot is free when it was
  * never used, is idle, is a failure that has served its wait, or is a
- * connection of ours that has gone: the table never fills up with the holders
- * of old segments. NULL only when 64 holders are in a live state at once. */
+ * connection of ours that has gone; when there is none, a dial or a record
+ * request that nobody has looked at for NODUS_STFETCH_RETRY_MS: the table
+ * never fills up with the holders of old segments. NULL only when 64 holders
+ * are in a live state at once. */
 static dial_t *dial_get(nodus_seg_fetch_t *f, const uint8_t fp[64], int64_t now) {
-    dial_t *free_slot = NULL;
+    dial_t *free_slot = NULL, *stale = NULL;
     for (size_t i = 0; i < DIALS_CAP; i++) {
         dial_t *d = &f->dial[i];
         if (d->used && memcmp(d->fp, fp, 64) == 0) return d;
@@ -147,7 +163,11 @@ static dial_t *dial_get(nodus_seg_fetch_t *f, const uint8_t fp[64], int64_t now)
         ours_refresh(f, d, now);
         if (d->st == D_FAILED && now - d->since >= NODUS_STFETCH_RETRY_MS) d->st = D_IDLE;
         if (!free_slot && d->st == D_IDLE) free_slot = d;
+        if (!stale && now - d->since >= NODUS_STFETCH_RETRY_MS &&
+            (d->st == D_DIALLING || d->st == D_RECORD || d->st == D_REDIAL))
+            stale = d;
     }
+    if (!free_slot) free_slot = stale;
     if (!free_slot) return NULL;
     memset(free_slot, 0, sizeof(*free_slot));
     memcpy(free_slot->fp, fp, 64);
@@ -155,16 +175,21 @@ static dial_t *dial_get(nodus_seg_fetch_t *f, const uint8_t fp[64], int64_t now)
     return free_slot;
 }
 
-/* The connections this module opened and counts: a dial under way, or one
- * that ended in a connection that is still there and was used lately. A
- * connection that went (the host's idle close) frees its place. */
+/* The connections this module opened and counts: a dial within its bounded
+ * wait, or one that ended in a connection that is still there and was used
+ * lately. A connection that went (the host's idle close) frees its place, and
+ * so does a dial whose wait is over: its state may stay for ever when its
+ * holder is in no list any more. */
 static size_t dials_open(nodus_seg_fetch_t *f, int64_t now) {
     size_t n = 0;
     for (size_t i = 0; i < DIALS_CAP; i++) {
         dial_t *d = &f->dial[i];
         if (!d->used) continue;
         ours_refresh(f, d, now);
-        if (d->st == D_DIALLING || d->st == D_REDIAL || d->st == D_OURS) n++;
+        if (d->st == D_OURS ||
+            ((d->st == D_DIALLING || d->st == D_REDIAL) &&
+             now - d->since < NODUS_SEG_FETCH_DIAL_WAIT_MS))
+            n++;
     }
     return n;
 }
@@ -261,11 +286,7 @@ static dial_t *dial_find(nodus_seg_fetch_t *f, const uint8_t fp[64]) {
 static void dial_note_connected(nodus_seg_fetch_t *f, const uint8_t fp[64], int64_t now) {
     dial_t *d = dial_find(f, fp);
     if (!d) return;
-    if (d->st == D_DIALLING || d->st == D_REDIAL) {
-        d->st = D_OURS;
-        d->since = now;
-        d->fresh = true;
-    }
+    if (d->st == D_DIALLING || d->st == D_REDIAL) dial_connected(d, now);
     else if (d->st == D_RECORD || d->st == D_FAILED) d->st = D_IDLE;
 }
 

@@ -596,7 +596,7 @@ int  nodus_p2p_host_set_dial_list(nodus_p2p_host_t *h, const char *const *addrs,
  * budget.holder_places at once. The caller tells the host that it asked
  * something over it with nodus_p2p_host_holder_touch; after
  * budget.holder_idle_ns without that the host closes the connection (a
- * pinned peer is only forgotten, never closed). A dial that failed gives its
+ * pinned or a persistent peer is only forgotten, never closed). A dial that failed gives its
  * place back at once. A peer that is connected already, or that something
  * else is dialing, was not opened for fetching: 0 is returned, it takes no
  * place and is not closed for being idle.
