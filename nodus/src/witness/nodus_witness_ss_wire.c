@@ -11,6 +11,7 @@
 #include "witness/nodus_witness_v2_gen.h"
 #include "witness/nodus_witness_v2_join.h"
 
+#include "storage/nodus_fs.h"   /* nodus_fs_fsync */
 #include "crypto/utils/qgp_log.h"
 #include "dnac/dnac.h"
 
@@ -66,7 +67,7 @@ static void write_record(const nodus_witness_t *w, const char *name,
             "walk_hash=%s\nwitness_hash=%s\nrequests=%llu\n", what,
             (long long)t->height, t->peer, h1, h2,
             (unsigned long long)t->requests);
-    if (fflush(f) != 0 || fsync(fileno(f)) != 0)
+    if (fflush(f) != 0 || nodus_fs_fsync(fileno(f)) != 0)
         QGP_LOG_ERROR(LOG_TAG, "the %s record %s was not flushed", what, p);
     fclose(f);
 }

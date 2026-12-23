@@ -21,7 +21,56 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#include <process.h>
+#endif
+
 #define LOG_TAG "CMT_SS"
+
+/* The two calls the chunk files need that Windows lacks. POSIX: O_CLOEXEC
+ * and mkdtemp, unchanged. Windows: _O_NOINHERIT is the close-on-exec flag
+ * of open(), and a chunk is bytes, so the descriptor is also BINARY — text
+ * mode would rewrite 0x0A and stop at 0x1A. mkdtemp has no counterpart:
+ * the six X are filled from the process id and an attempt counter, and
+ * _mkdir (which fails with EEXIST on a taken name) decides, so two queues
+ * never share a directory. */
+#ifdef _WIN32
+#define CHUNK_OFLAGS_EXTRA (_O_BINARY | _O_NOINHERIT)
+
+static char *chunk_mkdtemp(char *tmpl)
+{
+    static const char al[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    size_t            len  = strlen(tmpl);
+    unsigned          attempt;
+
+    if (len < 6u || strcmp(tmpl + len - 6u, "XXXXXX") != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    for (attempt = 0; attempt < 4096u; attempt++) {
+        unsigned v = (unsigned)_getpid() * 2654435761u + attempt * 2246822519u;
+        int      i;
+
+        for (i = 0; i < 6; i++) {
+            tmpl[len - 6u + (size_t)i] = al[v % 36u];
+            v /= 36u;
+        }
+        if (_mkdir(tmpl) == 0) {
+            return tmpl;
+        }
+        if (errno != EEXIST) {
+            return NULL;
+        }
+    }
+    errno = EEXIST;
+    return NULL;
+}
+#else
+#define CHUNK_OFLAGS_EXTRA O_CLOEXEC
+#define chunk_mkdtemp      mkdtemp
+#endif
 
 /* The path of chunk `index` inside the queue's directory. */
 static bool chunk_path(const cmt_ss_chunkq_t *q, uint32_t index, char *out, size_t cap)
@@ -45,11 +94,19 @@ int cmt_ss_chunkq_init(cmt_ss_chunkq_t *q, const cmt_ss_snapshot_t *snap,
         return CMT_REJECT;                                       /* :48-50 */
     }
     base = (temp_dir != NULL && temp_dir[0] != '\0') ? temp_dir : getenv("TMPDIR");
+#ifdef _WIN32
+    if (base == NULL || base[0] == '\0') {
+        base = getenv("TEMP");
+    }
+    if (base == NULL || base[0] == '\0') {
+        base = getenv("TMP");
+    }
+#endif
     if (base == NULL || base[0] == '\0') {
         base = "/tmp";
     }
     n = snprintf(q->dir, sizeof(q->dir), "%s/tm-statesync-XXXXXX", base);
-    if (n <= 0 || (size_t)n >= sizeof(q->dir) || mkdtemp(q->dir) == NULL) {
+    if (n <= 0 || (size_t)n >= sizeof(q->dir) || chunk_mkdtemp(q->dir) == NULL) {
         QGP_LOG_ERROR(LOG_TAG, "unable to create temp dir for state sync chunks");
         memset(q, 0, sizeof(*q));                                /* :44-47 */
         return CMT_FAULT;
@@ -78,7 +135,7 @@ int cmt_ss_chunkq_init(cmt_ss_chunkq_t *q, const cmt_ss_snapshot_t *snap,
 /* A read-write write of the whole buffer, mode 0600 (:86). */
 static int write_file(const char *path, const uint8_t *data, size_t len)
 {
-    int     fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int     fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | CHUNK_OFLAGS_EXTRA, 0600);
     size_t  done = 0;
 
     if (fd < 0) {
@@ -273,7 +330,7 @@ static int load_file(const cmt_ss_chunkq_t *q, uint32_t index, uint8_t **data,
     if (!chunk_path(q, index, path, sizeof(path))) {
         return -1;
     }
-    fd = open(path, O_RDONLY | O_CLOEXEC);
+    fd = open(path, O_RDONLY | CHUNK_OFLAGS_EXTRA);
     if (fd < 0) {
         return -1;
     }

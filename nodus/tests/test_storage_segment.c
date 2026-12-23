@@ -43,6 +43,10 @@
  *                   9000, 17280 — single and two-part blocks);
  *                   header(h+1) equals the marshalled meta; the commit
  *                   equals C:17280, the set the expected record; held == 1.
+ *  reader_io_fault  a size or read call that fails while a held segment is
+ *                   opened (marker, index size, index, data size) answers
+ *                   -1, never 0 "not held"; without the failure it is held
+ *                   before and after. Linker wraps, no file is changed.
  *  win_fixture      NOT a check: the producer of the Windows reader test's
  *                   fixture (nodus/tests/test_seg_file_win.c, package
  *                   P-B4). Only with NODUS_SEG_WIN_FIXTURE=<dir>: copies
@@ -1293,6 +1297,47 @@ static int t_completeness(void) {
 }
 
 /* ══ fetch_wire ════════════════════════════════════════════════════════ */
+
+/* reader_io_fault: linker wraps of the file layer (nodus/CMakeLists.txt);
+ * the g_io_*-th call from now fails, 0 = none. */
+static int g_io_size, g_io_pread, g_io_once;
+int __real_nodus_fs_size(int fd, uint64_t *size_out);
+int __wrap_nodus_fs_size(int fd, uint64_t *size_out);
+int __wrap_nodus_fs_size(int fd, uint64_t *size_out) {
+    if (g_io_size > 0 && --g_io_size == 0) { errno = EIO; return -1; }
+    return __real_nodus_fs_size(fd, size_out);
+}
+int __real_nodus_fs_pread_all(int fd, uint8_t *p, size_t n, uint64_t off);
+int __wrap_nodus_fs_pread_all(int fd, uint8_t *p, size_t n, uint64_t off);
+int __wrap_nodus_fs_pread_all(int fd, uint8_t *p, size_t n, uint64_t off) {
+    if (g_io_pread > 0 && --g_io_pread == 0) { errno = EIO; return -1; }
+    return __real_nodus_fs_pread_all(fd, p, n, off);
+}
+int64_t __real_nodus_fs_read_once(int fd, uint8_t *p, size_t n);
+int64_t __wrap_nodus_fs_read_once(int fd, uint8_t *p, size_t n);
+int64_t __wrap_nodus_fs_read_once(int fd, uint8_t *p, size_t n) {
+    if (g_io_once > 0 && --g_io_once == 0) { errno = EIO; return -1; }
+    return __real_nodus_fs_read_once(fd, p, n);
+}
+
+static int t_reader_io_fault(void) {
+    struct { int *which; int nth; const char *name; } f[] = {
+        { &g_io_once, 1, "the marker cannot be read: fault, not \"not held\"" },
+        { &g_io_size, 1, "the index size cannot be read: fault" },
+        { &g_io_pread, 1, "the index cannot be read: fault" },
+        { &g_io_size, 2, "the data file's size cannot be read: fault" },
+    };
+    CHECK(nodus_seg_held(G.export_dir, 1) == 1, "held");
+    for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++) {
+        *f[i].which = f[i].nth;
+        const int rc = nodus_seg_held(G.export_dir, 1);
+        const int used = *f[i].which == 0;
+        *f[i].which = 0;
+        CHECK(used && rc == -1, f[i].name);
+    }
+    CHECK(nodus_seg_held(G.export_dir, 1) == 1, "held again");
+    return 0;
+}
 
 static int t_fetch_wire(void) {
     nodus_stfetch_req_t r = { 3, 2 * P_LEN + 5, 1, NODUS_STFETCH_CONT_FIRST };
@@ -2825,6 +2870,7 @@ int main(void) {
         { "hash_src",        t_hash_src },
         { "light_hashlist",  t_light_hashlist },
         { "completeness",    t_completeness },
+        { "reader_io_fault", t_reader_io_fault },
         { "fetch_wire",      t_fetch_wire },
         { "fetch_e2e",       t_fetch_e2e },
         { "resume",          t_resume },

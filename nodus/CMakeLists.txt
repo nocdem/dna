@@ -183,6 +183,11 @@ set(NODUS_SOURCES
     # UTF-8 paths. POSIX: the segment file's own calls, unchanged; Windows:
     # CreateFileW / ReadFile / WriteFile / MoveFileExW over wide paths.
     src/storage/nodus_fs.c
+    # The storage functions a program without a witness database needs,
+    # moved unchanged out of nodus_witness_v2_storage.c and
+    # nodus_witness_storage_segment_export.c (both Linux-only): the
+    # position → height map and the 0x72 sample read from a segment file.
+    src/storage/nodus_storage_pure.c
 
     # Crypto
     src/crypto/nodus_sign.c
@@ -1061,9 +1066,29 @@ if(WIN32)
         src/witness/nodus_witness_cmt_privval.c
         src/witness/nodus_witness_v2_gen.c
         src/witness/nodus_witness_v2_join.c)
+
+    # The light storage node verifies trie proofs and rebuilds a trie from
+    # rows (docs/plans/approved/2026-12-23-light-storage-node.md §5). On
+    # Linux these five files are the EVM library's (nodus_evm, below, built
+    # only where the EVM runtime is); here they are pure C and join the
+    # common list. keccak256.c is the Keccak the full rebuild's reference
+    # mode and the Ethereum root checks use. Standalone only: the messenger
+    # tree (NODUS_STANDALONE=OFF) neither verifies trie proofs nor wants a
+    # second definition of keccak256.c, which its own library carries.
+    if(NODUS_STANDALONE)
+        list(APPEND NODUS_SOURCES
+            ${SHARED_DIR}/evm/trie/evm_trie.c
+            ${SHARED_DIR}/evm/trie/evm_trie_rlp.c
+            ${SHARED_DIR}/evm/trie/evm_trie_proof.c
+            ${SHARED_DIR}/evm/trie/evm_trie_full.c
+            ${SHARED_DIR}/crypto/hash/keccak256.c)
+    endif()
 endif()
 
 add_library(nodus STATIC ${NODUS_SOURCES})
+if(WIN32 AND NODUS_STANDALONE)
+    target_include_directories(nodus PUBLIC ${SHARED_DIR}/evm/trie)
+endif()
 
 if(NODUS_EVM_ENABLED)
     enable_language(CXX)
@@ -1448,15 +1473,33 @@ if(WIN32)
     target_link_options(test_seg_file_win PRIVATE -static)
 endif()
 
+# Storage package 1 — the pure storage functions (src/storage/
+# nodus_storage_pure.c), the trie proof verification and full rebuild, and
+# the segment reader, linked into ONE program, so the Windows source list
+# is proven by linking and not only by compiling. Built where those
+# sources are in the library: Windows (the common list above) and the
+# standalone Linux build (nodus_evm); not in the messenger tree. Linux runs
+# it as a ctest (below); on Windows it is run natively or under Wine
+# (static .exe, no ctest entry, as test_seg_file_win).
+if(NODUS_STANDALONE AND (WIN32 OR NODUS_EVM_ENABLED))
+    add_executable(test_storage_pure tests/test_storage_pure.c)
+    target_include_directories(test_storage_pure PRIVATE ${SHARED_DIR}/evm/trie)
+    target_link_libraries(test_storage_pure nodus dsa nodus)
+    target_compile_options(test_storage_pure PRIVATE -Wall -Wextra)
+    if(WIN32)
+        target_link_libraries(test_storage_pure ws2_32)
+        target_link_options(test_storage_pure PRIVATE -static)
+    endif()
+endif()
+
 # Everything below — the ctest suite, benches, the Genesis Protocol
 # harness tools, the server / witness / storage / core binaries, nodus-cli
-# and the fuzz targets — is Linux-only: it links Threads::Threads
-# (find_package(Threads) runs in the non-WIN32 branch above) or the
-# Linux-only source list (epoll, UDP, the witness). A Windows configure
+# and the fuzz targets — is Linux-only: it links the Linux-only source
+# list (epoll, UDP, the witness). A Windows configure
 # stops here, so it generates the library, nodus-light and the Windows-only
-# test executables declared above (test_net_poll_win, test_seg_file_win —
-# run natively or under Wine, no ctest entry); a Linux configure is
-# unchanged.
+# test executables declared above (test_net_poll_win, test_seg_file_win,
+# test_storage_pure — run natively or under Wine, no ctest entry there);
+# a Linux configure is unchanged.
 if(WIN32)
     return()
 endif()
@@ -3846,6 +3889,14 @@ endif()
 # databases only; no environment.
 register_witness_test(test_storage_probe)
 
+# Storage package 1 — the moved pure storage functions, the trie proof
+# verification and full rebuild, the segment reader (test_storage_pure.c;
+# target defined before the Windows return above). No environment, no
+# files left behind.
+if(NODUS_EVM_ENABLED)
+    add_test(NAME test_storage_pure COMMAND test_storage_pure)
+endif()
+
 # Storage reward v1, package B2b-2 — the archive segment FILE and the
 # channel 0x73 FETCH (src/witness/nodus_witness_storage_segment.c,
 # _fetch.c, _holder.c): export from a fixture block store holding a real
@@ -3863,6 +3914,10 @@ register_witness_test(test_storage_probe)
 # mkdtemp directory in $TMPDIR (removed at the end); in-memory databases;
 # no environment.
 register_witness_test(test_storage_segment)
+# Its case reader_io_fault makes the file layer's size and read calls fail.
+target_link_options(test_storage_segment PRIVATE
+    -Wl,--wrap=nodus_fs_size -Wl,--wrap=nodus_fs_pread_all
+    -Wl,--wrap=nodus_fs_read_once)
 
 # Role-based block retention (src/witness/nodus_witness_role_prune.c;
 # decision 2026-10-14-role-based-pruning.md) — the PURE decision only:

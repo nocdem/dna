@@ -183,6 +183,7 @@
 #define NODUS_WITNESS_V2_STORAGE_H
 
 #include "witness/nodus_witness.h"
+#include "storage/nodus_storage_pure.h"   /* nodus_storage_eligible_height */
 #include "dnac/ledger_ids.h"
 #include "dnac/ledger_roots_v2.h"
 #include "dnac/vset_wire.h"
@@ -511,12 +512,9 @@ int nodus_witness_storage_seat_owners(nodus_witness_t *w,
                                       const uint8_t chain_id[DNA_CHAIN_ID_LEN],
                                       uint8_t (*owner_out)[64]);
 
-/** Position → height within the eligible blocks (pure): the blocks of
- *  ks[0..n) (k strictly ascending) in ascending height; position p is
- *  height (ks[p / P] − 1)·P + 1 + p % P. @return 0 / -1 (out of range,
- *  a non-ascending list, overflow). */
-int nodus_storage_eligible_height(const uint64_t *ks, size_t n,
-                                  uint64_t position, uint64_t *height_out);
+/* nodus_storage_eligible_height (position → height within the eligible
+ * blocks, pure) is declared in storage/nodus_storage_pure.h, included at
+ * the top of this header. */
 
 #ifdef __cplusplus
 }

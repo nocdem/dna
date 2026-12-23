@@ -15,7 +15,7 @@
  */
 
 #include "witness/nodus_witness_storage_probe.h"
-#include "witness/nodus_witness_v2_storage.h"   /* nodus_storage_eligible_height */
+#include "storage/nodus_storage_pure.h"         /* nodus_storage_eligible_height */
 #include "witness/nodus_witness_runtime.h"      /* NODUS_RT_AUTHKIND_*,
                                                  * DNA_SYSRULE_STORAGE_REPORT */
 

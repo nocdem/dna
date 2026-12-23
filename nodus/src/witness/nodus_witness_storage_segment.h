@@ -165,6 +165,7 @@
  * header. Both compile on Windows (common source list). */
 #include "witness/nodus_witness_cmt_store.h"
 #include "witness/nodus_witness_storage_probe.h"   /* the §6 bounds        */
+#include "storage/nodus_storage_pure.h"            /* nodus_seg_probe_sample */
 #include "dnac/ledger_roots_v2.h"
 #include "dnac/cmt_block.h"
 #include "dnac/cmt_part_set.h"
@@ -456,14 +457,14 @@ int nodus_seg_build_finish(nodus_seg_build_t *b);
 
 /* ── export from this node's block store ────────────────────────────── */
 
-/* STORE- / WITNESS-BACKED (nodus_seg_store_has, nodus_seg_export_step,
- * nodus_seg_probe_sample and nodus_seg_valset_from_store below): defined
- * in nodus_witness_storage_segment_export.c, which is in the LINUX-ONLY
- * source list (a full node's block / state store; the probe module's
- * dependencies). Everything else in this header is defined in
- * nodus_witness_storage_segment.c, which is portable (package P-B4). A
- * Windows build links none of the four; calling one there is a link
- * error, never a silent stub. */
+/* STORE- / WITNESS-BACKED (nodus_seg_store_has, nodus_seg_export_step and
+ * nodus_seg_valset_from_store below): defined in
+ * nodus_witness_storage_segment_export.c, which is in the LINUX-ONLY
+ * source list (a full node's block / state store). Everything else in
+ * this header is defined in nodus_witness_storage_segment.c, which is
+ * portable (package P-B4), or — nodus_seg_probe_sample — in
+ * storage/nodus_storage_pure.c. A Windows build links none of the three;
+ * calling one there is a link error, never a silent stub. */
 
 /** Whether `store` holds everything segment k needs: blocks (k−1)·P+1 …
  *  k·P (their parts), the metas up to k·P+1 (the successor headers) and
@@ -496,18 +497,9 @@ int nodus_seg_export_step(nodus_seg_build_t *b, nodus_cmt_store_t *store,
 
 /* ── the archive probe from a file (0x72, package B2b-1's answer) ───── */
 
-/**
- * One 0x72 SAMPLE for height h from the held segment of h in `dir`:
- * header(h+1) and part index (x mod B, mod the part count — bytes doc §6)
- * with its proof, appended at *off exactly as
- * nodus_stprobe_sample_from_store would. @return NODUS_STPROBE_OK,
- * NODUS_STPROBE_REF_NOT_HELD (the segment is not held here),
- * NODUS_STPROBE_REF_FAULT.
- */
-nodus_stprobe_code_t nodus_seg_probe_sample(const char *dir,
-                                            const uint8_t x[64], uint64_t B,
-                                            uint64_t h, uint8_t *out,
-                                            size_t cap, size_t *off);
+/* nodus_seg_probe_sample (one 0x72 sample read from a held segment file)
+ * is declared in storage/nodus_storage_pure.h, included at the top; it is
+ * in the portable source list. */
 
 /* ── reading a held segment ─────────────────────────────────────────── */
 

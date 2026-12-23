@@ -26,6 +26,7 @@
 #include "dnac/cmt_state.h"
 #include "dnac/dnac.h"
 
+#include "storage/nodus_fs.h"   /* nodus_fs_mkdir */
 #include "crypto/utils/qgp_log.h"
 
 #include <errno.h>
@@ -1346,7 +1347,7 @@ int nss_jrun_open_restore(nss_jrun_t *r, uint64_t S, nodus_witness_t **out)
     R->cached_committee_epoch_start = UINT64_MAX;
     R->host = r->w->host;                  /* identity only; no signing here */
     nodus_witness_v2_scratch_clear(r->restore_dir);
-    if (mkdir(r->restore_dir, 0700) != 0 && errno != EEXIST) goto fail;
+    if (nodus_fs_mkdir(r->restore_dir) != 0 && errno != EEXIST) goto fail;
     snprintf(R->data_path, sizeof(R->data_path), "%s", r->restore_dir);
     for (i = 0; i < 16; i++) snprintf(hex + i * 2, 3, "%02x", r->chain32[i]);
     snprintf(r->restore_path, sizeof(r->restore_path), "%s/witness_%s.db",

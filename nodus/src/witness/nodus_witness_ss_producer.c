@@ -6,6 +6,7 @@
 
 #include "witness/nodus_witness_ss_producer.h"
 
+#include "storage/nodus_fs.h"   /* nodus_fs_fsync, nodus_fs_mkdir */
 #include "crypto/utils/qgp_log.h"
 #include "dnac/cmt_ss_messages.h"
 
@@ -38,7 +39,7 @@ static int write_file(const char *path, const uint8_t *d, size_t n) {
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
     int ok = (n == 0 || fwrite(d, 1, n, f) == n) && fflush(f) == 0 &&
-             fsync(fileno(f)) == 0;
+             nodus_fs_fsync(fileno(f)) == 0;
     ok = (fclose(f) == 0) && ok;
     return ok ? 0 : -1;
 }
@@ -97,13 +98,13 @@ int nodus_ss_produce_pinned(sqlite3 *db, const char *dir, uint64_t S,
                       "from (a snapshot is read inside ONE transaction)");
         return -1;
     }
-    (void)mkdir(dir, 0700);
+    (void)nodus_fs_mkdir(dir);
     prod_ctx_t c;
     memset(&c, 0, sizeof(c));
     c.S = S;
     snprintf(c.dir, sizeof(c.dir), "%s/%" PRIu64, dir, S);
     rm_snapshot_dir(c.dir);                     /* an earlier unfinished try */
-    if (mkdir(c.dir, 0700) != 0) {
+    if (nodus_fs_mkdir(c.dir) != 0) {
         sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
         return -1;
     }

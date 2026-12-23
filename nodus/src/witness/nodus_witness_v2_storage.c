@@ -1299,18 +1299,8 @@ done:
     return ret;
 }
 
-int nodus_storage_eligible_height(const uint64_t *ks, size_t n,
-                                  uint64_t position, uint64_t *height_out) {
-    if (!ks || !height_out || n == 0) return -1;
-    for (size_t i = 1; i < n; i++)
-        if (ks[i - 1] >= ks[i]) return -1;
-    const uint64_t seg = position / ST_P;
-    if (seg >= (uint64_t)n) return -1;
-    const uint64_t k = ks[seg];
-    if (k == 0 || k > UINT64_MAX / ST_P) return -1;
-    *height_out = (k - 1) * ST_P + 1 + position % ST_P;
-    return 0;
-}
+/* nodus_storage_eligible_height (position → height, pure) lives in
+ * storage/nodus_storage_pure.c, the portable file; this header includes it. */
 
 /* ══════════════════════════════════════════════════════════════════════
  * The storage boundary

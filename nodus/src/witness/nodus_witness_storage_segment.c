@@ -1006,6 +1006,8 @@ int nodus_seg_reader_open(const char *dir, uint64_t k,
     if (fd < 0) return errno == ENOENT ? 1 : -1;
     int64_t n = nodus_fs_read_once(fd, mark, sizeof(mark));
     nodus_fs_close(fd);
+    if (n < 0) return -1;                      /* a read fault says nothing
+                                                * about what is held */
     uint8_t want_tag[NODUS_SEG_TAG_LEN];
     tag16(NODUS_SEG_DONE_TAG, want_tag);
     if (n != (int64_t)NODUS_SEG_DONE_LEN ||
@@ -1030,13 +1032,13 @@ int nodus_seg_reader_open(const char *dir, uint64_t k,
     uint64_t fsize = 0;
     fd = nodus_fs_open_read(idxp);
     if (fd < 0) { ret = errno == ENOENT ? 1 : -1; goto bad; }
-    if (nodus_fs_size(fd, &fsize) != 0 ||
-        fsize != (uint64_t)NODUS_SEG_INDEX_LEN ||
-        nodus_fs_pread_all(fd, r->idx, NODUS_SEG_INDEX_LEN, 0) != 0) {
-        nodus_fs_close(fd);
-        goto bad;
-    }
+    if (nodus_fs_size(fd, &fsize) != 0)
+        ret = -1;
+    else if (fsize == (uint64_t)NODUS_SEG_INDEX_LEN)
+        ret = nodus_fs_pread_all(fd, r->idx, NODUS_SEG_INDEX_LEN, 0) != 0 ? -1 : 0;
     nodus_fs_close(fd);
+    if (ret != 0) goto bad;                    /* -1 fault, 1 another size */
+    ret = 1;
     {
         uint8_t hx[64];
         if (qgp_sha3_512(r->idx, NODUS_SEG_INDEX_LEN, hx) != 0) {
@@ -1067,8 +1069,8 @@ int nodus_seg_reader_open(const char *dir, uint64_t k,
     }
     r->fd = nodus_fs_open_read(datp);
     if (r->fd < 0) { ret = errno == ENOENT ? 1 : -1; goto bad; }
-    if (nodus_fs_size(r->fd, &fsize) != 0 || fsize != r->data_size)
-        goto bad;
+    if (nodus_fs_size(r->fd, &fsize) != 0) { ret = -1; goto bad; }
+    if (fsize != r->data_size) goto bad;
     *out = r;
     return 0;
 bad:
