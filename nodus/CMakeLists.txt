@@ -3915,6 +3915,31 @@ if(NODUS_EVM_ENABLED)
     add_test(NAME test_storage_pure COMMAND test_storage_pure)
 endif()
 
+# Light storage node, package 3 (plan docs/plans/approved/2026-12-23-light-
+# storage-node.md §10 T4, T5, T6): the rows method and its client decoder
+# (test_storage_rows_rpc), the reporter's H + 2 and the lists without a cap
+# (test_storage_reporter_h2), fair admission with the session key on both
+# entry paths, the readers a stranger never takes and the session places of
+# the split node (test_fair_admission - unix sockets under /tmp, NO TCP
+# port, so it may run in parallel with the others), and the T5 measurement
+# program (bench_storage_limits: a program, not a ctest entry). Only where the
+# EVM runtime is (the proof service lives there). Run the three tests with
+# `ctest -R 'test_storage_rows_rpc|test_storage_reporter_h2|test_fair_admission'`;
+# test_storage_rows_rpc and test_storage_reporter_h2 also at
+# -DDNAC_EPOCH_LENGTH=15 in a short-epoch build.
+if(NODUS_EVM_ENABLED)
+    register_witness_test(test_storage_rows_rpc)
+    register_witness_test(test_storage_reporter_h2)
+    register_witness_test(test_fair_admission)
+    add_executable(bench_storage_limits tests/bench_storage_limits.c)
+    target_link_libraries(bench_storage_limits nodus dsa nodus pthread)
+    target_compile_definitions(bench_storage_limits PRIVATE NODUS_WITNESS_INTERNAL_API)
+    target_compile_options(test_storage_rows_rpc PRIVATE -Wall -Wextra)
+    target_compile_options(test_storage_reporter_h2 PRIVATE -Wall -Wextra)
+    target_compile_options(test_fair_admission PRIVATE -Wall -Wextra)
+    target_compile_options(bench_storage_limits PRIVATE -Wall -Wextra)
+endif()
+
 # Storage reward v1, package B2b-2 — the archive segment FILE and the
 # channel 0x73 FETCH (src/witness/nodus_witness_storage_segment.c,
 # _fetch.c, _holder.c): export from a fixture block store holding a real

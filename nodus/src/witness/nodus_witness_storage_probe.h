@@ -146,10 +146,11 @@ extern "C" {
  *  local policy: an honest reporter sends ONE request per target per
  *  epoch. */
 #define NODUS_STPROBE_SERVE_GAP_MS   2000u
-/** The most eligible segments a probe is computed over (B <= this ×
- *  17280 blocks): 4096 segments = 70 778 880 blocks, decades at today's
- *  pace. A larger count is refused, never truncated. */
-#define NODUS_STPROBE_MAX_SEGS       4096u
+/* There is NO cap on the eligible segments a probe is computed over: the list
+ * is sized by the data (operator 2026-10-21, K29 Q4: "Olmaz bu" to a list
+ * with a future cliff; light storage plan D-4). The only bound is that
+ * B = n × P must fit a u64 (nodus_stprobe_samples refuses n above
+ * UINT64_MAX / P, which no chain reaches). */
 
 /** The STORAGE_REPORT envelope's declarations — the B2a engine test that
  *  applies reports end to end (nodus/tests/test_storage_b2.c rep_env). */
@@ -237,7 +238,7 @@ nodus_stprobe_code_t nodus_stprobe_req_check(const nodus_stprobe_req_t *req,
 
 /** For i = 0..2: x_i (bytes doc §6) and the sampled height h_i over the
  *  eligible segments `ks[0..n)` (k strictly ascending; B = n × 17280).
- *  @return 0 / -1 (n == 0, n > NODUS_STPROBE_MAX_SEGS, a bad list). */
+ *  @return 0 / -1 (n == 0, B = n × P above a u64, a bad list). */
 int nodus_stprobe_samples(const uint8_t nonce[DNA_V2_STORAGE_NONCE_LEN],
                           const uint8_t target_fp[64],
                           const uint64_t *ks, size_t n,
@@ -403,6 +404,20 @@ int nodus_stprobe_epoch_for_tip(uint64_t tip, uint64_t E, uint64_t *H_out);
  *  left for retries of targets not connected at their slot. */
 uint64_t nodus_stprobe_slot_height(uint64_t H, uint64_t E, size_t j,
                                    size_t n);
+
+/** The first block, after H, at which a probe of epoch H may leave: H + 2.
+ *  The seat set of snapshot(H) is the validator set in force from H+2 (a set
+ *  change announced at H takes effect at H+2, nodus/docs/ARCHITECTURE.md), and
+ *  a light storage node can verify it only from there; the operator decided on
+ *  2026-10-21 (K29 Q1) that witnesses wait for it (light storage plan §5.11
+ *  item 1, defect D-3). */
+#define NODUS_STPROBE_FIRST_PROBE_OFFSET  2u
+
+/** May the probe of a target whose slot is `slot` leave at committed tip
+ *  `tip` in epoch H? `slot <= tip` (the pacing of the function above) AND
+ *  `tip >= H + 2`. The later of the two always decides: a slot at H waits for
+ *  H + 2, the last slots (about 3E/4) are unchanged. */
+bool nodus_stprobe_probe_due(uint64_t H, uint64_t slot, uint64_t tip);
 
 /** The report window for epoch H at committed tip `tip`: the applying
  *  height tip + 1 must be in (H+E, H+E+⌊E/2⌋] (rt_native.c

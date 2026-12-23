@@ -151,11 +151,9 @@ static int cache_fill(nodus_witness_t *w, nodus_role_prune_rt_t *rt,
     rt->n_ks = 0;
     rt->first_open = 0;
     rt->cache_no_set = false;
-    uint64_t *ks = calloc(NODUS_STHOLD_MAX_SEGS, sizeof(*ks));
+    uint64_t *ks = NULL;               /* sized by the data, no cap (D-4) */
     size_t n = 0;
-    if (!ks) return -1;
-    const int rc = nodus_witness_sthold_must_hold(w, H, me, ks,
-                                                  NODUS_STHOLD_MAX_SEGS, &n);
+    const int rc = nodus_witness_sthold_must_hold_alloc(w, H, me, &ks, &n);
     if (rc < 0) {
         free(ks);
         return -1;

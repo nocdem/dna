@@ -5,6 +5,7 @@
  */
 #include "witness/nodus_witness_state_proof.h"
 
+#include "witness/nodus_witness_host.h"          /* find_session_conn */
 #include "witness/nodus_witness_roots_v2.h"
 #include "witness/nodus_witness_v2_produce.h"   /* nodus_witness_v2_tip_height */
 #include "witness/nodus_witness_v2_apply.h"     /* committed_global_root       */
@@ -585,6 +586,7 @@ struct nodus_state_proof_service {
     int             stop;
     unsigned        n;
     unsigned        rate;
+    unsigned        burst;              /* >= 1; the limits' burst, or rate  */
     job_t          *jobs;
     pthread_t      *th;
     unsigned        started;
@@ -647,6 +649,7 @@ nodus_state_proof_service_new(const char *db_path,
     atomic_init(&svc->loop_builds, 0);
     svc->creator = pthread_self();
     svc->rate = lim->rate_per_sec;
+    svc->burst = lim->burst ? lim->burst : lim->rate_per_sec;
     /* limit zero = not enabled: no reader, no thread, every request refused */
     svc->n = (lim->readers > 0 && lim->rate_per_sec > 0) ? lim->readers : 0;
     if (svc->n == 0) return svc;
@@ -689,12 +692,13 @@ nodus_state_proof_service_counters(nodus_state_proof_service_t *svc)
 static int limiter_check(const struct nodus_state_proof_service *s,
                          int64_t now, int64_t *new_tat)
 {
+    /* `burst` answers at once, the sustained rate `rate` a second */
     int64_t interval = 1000000000LL / (int64_t)s->rate;
     if (interval < 1) interval = 1;
-    if (now < 0 || now > INT64_MAX - (int64_t)(s->rate + 1) * interval)
+    if (now < 0 || now > INT64_MAX - (int64_t)(s->burst + 1) * interval)
         return 0;
     int64_t tat = s->tat_ns > now ? s->tat_ns : now;
-    if (tat - now > (int64_t)(s->rate - 1) * interval) return 0;
+    if (tat - now > (int64_t)(s->burst - 1) * interval) return 0;
     *new_tat = tat + interval;
     return 1;
 }
@@ -703,6 +707,27 @@ int nodus_state_proof_submit(nodus_state_proof_service_t *svc, int64_t now_ns,
                              const uint8_t *payload, size_t len,
                              uint32_t txn_id, const void *tag, size_t tag_len,
                              int *ec, char *em, size_t cap)
+{
+    return nodus_state_proof_submit_ex(svc, now_ns, payload, len, txn_id, tag,
+                                       tag_len, 0, ec, em, cap);
+}
+
+unsigned nodus_state_proof_service_idle(nodus_state_proof_service_t *svc)
+{
+    unsigned idle = 0;
+    if (!svc) return 0;
+    pthread_mutex_lock(&svc->mu);
+    for (unsigned i = 0; i < svc->n; i++)
+        if (svc->jobs[i].state == JOB_IDLE) idle++;
+    pthread_mutex_unlock(&svc->mu);
+    return idle;
+}
+
+int nodus_state_proof_submit_ex(nodus_state_proof_service_t *svc,
+                                int64_t now_ns, const uint8_t *payload,
+                                size_t len, uint32_t txn_id, const void *tag,
+                                size_t tag_len, unsigned keep_idle,
+                                int *ec, char *em, size_t cap)
 {
     if (!svc || !payload || tag_len > NODUS_STATE_PROOF_TAG_MAX ||
         (tag_len && !tag))
@@ -723,8 +748,19 @@ int nodus_state_proof_submit(nodus_state_proof_service_t *svc, int64_t now_ns,
     }
     job_t *job = NULL;
     pthread_mutex_lock(&svc->mu);
-    for (unsigned i = 0; i < svc->n; i++)
-        if (svc->jobs[i].state == JOB_IDLE) { job = &svc->jobs[i]; break; }
+    {
+        /* a request that must leave `keep_idle` readers idle (a stranger:
+         * the last free reader stays for members) takes one only while more
+         * than that many are idle */
+        unsigned idle = 0;
+        job_t *first = NULL;
+        for (unsigned i = 0; i < svc->n; i++)
+            if (svc->jobs[i].state == JOB_IDLE) {
+                if (!first) first = &svc->jobs[i];
+                idle++;
+            }
+        if (idle > keep_idle) job = first;
+    }
     if (job) {
         job->state = JOB_BUSY;
         job->txn = txn_id;
@@ -827,9 +863,19 @@ void nodus_state_proof_service_free(nodus_state_proof_service_t *svc,
 
 /* ── the witness binding (the loop) ───────────────────────────────────── */
 
+/* Who asked, as the read service keeps it (nodus_witness_read_svc.c
+ * route_tag_t): kind 1 = the transport's own identity (a session generation or
+ * the IPC serial); kind 2 = the session handle (public key + token) of a
+ * transport that carries neither - the combined node's client port - found
+ * again through host->find_session_conn. */
+enum { ROUTE_TRANSPORT = 1, ROUTE_SESSION = 2 };
+
 typedef struct {
     nodus_state_proof_conn_id_t id;
     uint32_t                    txn;
+    int                         kind;
+    uint8_t                     token[NODUS_SESSION_TOKEN_LEN];
+    uint8_t                     pk[NODUS_PK_BYTES];
 } conn_tag_t;
 
 /* The identity of the asking connection: the transport's session generation
@@ -893,6 +939,16 @@ void nodus_witness_state_proof_handle(nodus_witness_t *w,
                                       const uint8_t *payload, size_t len,
                                       uint32_t txn_id, int64_t now_ns)
 {
+    nodus_witness_state_proof_handle_ex(w, conn, payload, len, txn_id, now_ns,
+                                        0);
+}
+
+void nodus_witness_state_proof_handle_ex(nodus_witness_t *w,
+                                         struct nodus_tcp_conn *conn,
+                                         const uint8_t *payload, size_t len,
+                                         uint32_t txn_id, int64_t now_ns,
+                                         unsigned keep_idle)
+{
     int ec = 0;
     char em[96];
     if (!w || !conn || !payload) return;
@@ -909,14 +965,25 @@ void nodus_witness_state_proof_handle(nodus_witness_t *w,
     conn_tag_t t;
     memset(&t, 0, sizeof(t));
     t.txn = txn_id;
-    if (nodus_state_proof_conn_id_of(conn, &t.id) != 0) {
+    if (nodus_state_proof_conn_id_of(conn, &t.id) == 0) {
+        t.kind = ROUTE_TRANSPORT;
+    } else if (w->req_sess_pk && w->req_sess_token && w->host &&
+               w->host->find_session_conn) {
+        /* the combined node's client port: its connections carry no identity
+         * of their own, the session handle finds the connection again
+         * (the read service's rule, nodus_witness_read_svc.c) */
+        t.kind = ROUTE_SESSION;
+        memcpy(t.pk, w->req_sess_pk, sizeof(t.pk));
+        memcpy(t.token, w->req_sess_token, sizeof(t.token));
+    } else {
         /* no way to tell this connection from a replacement: fail closed */
         send_error_to(conn, txn_id, NODUS_ERR_INTERNAL_ERROR,
                       "internal error");
         return;
     }
-    if (nodus_state_proof_submit(w->state_proof, now_ns, payload, len, txn_id,
-                                 &t, sizeof(t), &ec, em, sizeof(em)) != 0)
+    if (nodus_state_proof_submit_ex(w->state_proof, now_ns, payload, len,
+                                    txn_id, &t, sizeof(t), keep_idle, &ec, em,
+                                    sizeof(em)) != 0)
         send_error_to(conn, txn_id, ec ? ec : NODUS_ERR_INTERNAL_ERROR,
                       ec ? em : "internal error");
 }
@@ -929,11 +996,20 @@ static void deliver(void *user, void *tag, uint8_t *frame, size_t flen,
                     const nodus_state_proof_stats_t *st, int dropped)
 {
     conn_tag_t t;
-    (void)user; (void)st;
+    nodus_witness_t *w = user;
+    (void)st;
     if (tag && !dropped) {
         memcpy(&t, tag, sizeof(t));
-        /* the connection that asked, if it is still the one in its slot */
-        nodus_tcp_conn_t *c = nodus_state_proof_conn_alive(&t.id);
+        /* the connection that asked, if it is still the one in its slot (or
+         * still the session that asked) */
+        nodus_tcp_conn_t *c = NULL;
+        if (t.kind == ROUTE_SESSION) {
+            if (w && w->host && w->host->find_session_conn)
+                c = w->host->find_session_conn(w->host->ctx, t.pk, t.token);
+            if (c && c->close_pending) c = NULL;
+        } else {
+            c = nodus_state_proof_conn_alive(&t.id);
+        }
         if (c) {
             if (frame) nodus_tcp_send(c, frame, flen);
             else send_error_to(c, t.txn, ec ? ec : NODUS_ERR_INTERNAL_ERROR,
@@ -946,12 +1022,55 @@ static void deliver(void *user, void *tag, uint8_t *frame, size_t flen,
 void nodus_witness_state_proof_poll(nodus_witness_t *w)
 {
     if (!w || !w->state_proof) return;
-    nodus_state_proof_poll(w->state_proof, deliver, NULL);
+    nodus_state_proof_poll(w->state_proof, deliver, w);
 }
 
 void nodus_witness_state_proof_disable(nodus_witness_t *w)
 {
     if (!w || !w->state_proof) return;
-    nodus_state_proof_service_free(w->state_proof, deliver, NULL);
+    nodus_state_proof_service_free(w->state_proof, deliver, w);
     w->state_proof = NULL;
+    /* The marker belongs to the service that was stopped: a database that is
+     * reopened at the SAME address (malloc reuses it) is a new handle and must
+     * be started again. "One attempt per handle" after a FAILED start is kept:
+     * that marker is set by nodus_witness_state_proof_ensure_with and stays,
+     * because a failed start leaves no service and so no disable. */
+    w->state_proof_db_seen = NULL;
+}
+
+int nodus_witness_state_proof_ensure_with(
+        nodus_witness_t *w, const nodus_state_proof_limits_t *limits)
+{
+    if (!w || !limits) return 0;
+    /* a replaced (or closed) database handle: the readers hold connections to
+     * the old file */
+    if (w->state_proof && w->state_proof_db_seen != (const void *)w->db)
+        nodus_witness_state_proof_disable(w);
+    if (w->state_proof) return 1;
+    if (!w->db) return 0;
+    /* one attempt per database handle */
+    if (w->state_proof_db_seen == (const void *)w->db) return 0;
+    w->state_proof_db_seen = w->db;
+    if (nodus_witness_state_proof_enable(w, limits) != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "%s", "the proof service could not start: "
+                      "dnac_state_proof stays RATE_LIMITED");
+        return 0;
+    }
+    return 1;
+}
+
+void nodus_witness_state_proof_ensure(nodus_witness_t *w)
+{
+#if NODUS_STATE_PROOF_PRODUCTION_ENABLED
+    /* only a version-3 chain has tries to prove */
+    if (!w || !w->v2_successor) return;
+    const nodus_state_proof_limits_t lim = {
+        NODUS_STATE_PROOF_PRODUCTION_READERS,
+        NODUS_STATE_PROOF_PRODUCTION_RATE,
+        NODUS_STATE_PROOF_PRODUCTION_BURST
+    };
+    (void)nodus_witness_state_proof_ensure_with(w, &lim);
+#else
+    (void)w;
+#endif
 }

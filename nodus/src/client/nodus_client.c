@@ -5185,11 +5185,13 @@ int nodus_dnac_state_proof_request_encode(uint32_t txn,
 
     if (len_out) *len_out = 0;
     if (!token || !keys || !key_lens || !buf || cap == 0 || !len_out ||
-        leg < 1 || leg > 8 || n_keys < 1 ||
+        leg < 1 || leg > NODUS_DNAC_STATE_PROOF_LEGS || n_keys < 1 ||
         n_keys > NODUS_DNAC_STATE_PROOF_MAX_KEYS)
         return -1;
     for (size_t i = 0; i < n_keys; i++)
-        if (!keys[i] || key_lens[i] == 0 || key_lens[i] > 64) return -1;
+        if (!keys[i] || key_lens[i] == 0 ||
+            key_lens[i] > NODUS_DNAC_STATE_PROOF_KEY_MAX)
+            return -1;
     cbor_encoder_init(&enc, buf, cap);
     enc_dnac_query(&enc, txn, token, "dnac_state_proof", 2);
     cbor_encode_cstr(&enc, "leg");
@@ -5456,6 +5458,288 @@ int nodus_client_dnac_state_proof(nodus_client_t *client, int leg,
     size_t clen = req->raw_response_len;
     free_pending(client, req);
     if (nodus_dnac_state_proof_decode(copy, clen, n_keys, out) != 0) {
+        free(copy);
+        return NODUS_ERR_PROTOCOL_ERROR;
+    }
+    *raw_out = copy;
+    return 0;
+}
+
+/* ── dnac_storage_rows (light storage node package 3; wire: nodus.h, plan
+ *    docs/plans/approved/2026-12-23-light-storage-node.md §6.1) - the v3d_*
+ *    hostile-reply discipline. Nothing here is a proof: the caller hashes the
+ *    rows against roots it verified. The decoder only refuses an answer whose
+ *    shape no honest node produces, and allocates nothing. ─────────────── */
+
+size_t nodus_dnac_storage_rows_row_len(unsigned t)
+{
+    switch (t) {
+    case NODUS_DNAC_STORAGE_ROWS_T_MEMBERS:  return 8 + 64 + 4 + 8;
+    case NODUS_DNAC_STORAGE_ROWS_T_SETS:     return 8 + 64;
+    case NODUS_DNAC_STORAGE_ROWS_T_SEGMENTS: return 8 + 64 + 8;
+    case NODUS_DNAC_STORAGE_ROWS_T_CONFIG:   return 1 + 8 + 8 + 8 + 8;
+    case NODUS_DNAC_STORAGE_ROWS_T_REGISTRY: return 64 + 64 + 8 + 1 + 8 + 8 + 4 + 8;
+    case NODUS_DNAC_STORAGE_ROWS_T_KEYS:     return 64 + 2592;
+    default:                                 return 0;
+    }
+}
+
+size_t nodus_dnac_storage_rows_key_len(unsigned t)
+{
+    switch (t) {
+    case NODUS_DNAC_STORAGE_ROWS_T_MEMBERS:  return 8 + 64;
+    case NODUS_DNAC_STORAGE_ROWS_T_SETS:     return 8;
+    case NODUS_DNAC_STORAGE_ROWS_T_SEGMENTS: return 8;
+    case NODUS_DNAC_STORAGE_ROWS_T_CONFIG:   return 1 + 8;
+    default:                                 return 0;
+    }
+}
+
+int nodus_dnac_storage_rows_request_encode(
+        uint32_t txn, const uint8_t token[NODUS_SESSION_TOKEN_LEN],
+        unsigned t, const uint8_t *after, size_t after_len,
+        const uint8_t (*fps)[64], size_t n_fps, uint64_t k,
+        uint8_t *buf, size_t cap, size_t *len_out)
+{
+    cbor_encoder_t enc;
+    size_t         len, nargs = 1;
+    const int      by_key = t >= 1 && t <= 4;
+    const int      by_fps = t == NODUS_DNAC_STORAGE_ROWS_T_REGISTRY ||
+                            t == NODUS_DNAC_STORAGE_ROWS_T_KEYS;
+
+    if (len_out) *len_out = 0;
+    if (!token || !buf || cap == 0 || !len_out || t < 1 || t > 7) return -1;
+    if (by_key) {
+        if (fps || n_fps || k) return -1;
+        if (after_len != 0 && after_len != nodus_dnac_storage_rows_key_len(t))
+            return -1;
+        if (after_len && !after) return -1;
+        if (after_len) nargs++;
+    } else if (by_fps) {
+        if (after || after_len || k || !fps || n_fps < 1 ||
+            n_fps > NODUS_DNAC_STORAGE_ROWS_MAX_FPS)
+            return -1;
+        for (size_t i = 1; i < n_fps; i++)
+            if (memcmp(fps[i - 1], fps[i], 64) >= 0) return -1;
+        nargs++;
+    } else {                                  /* t = 6 */
+        if (after || after_len || fps || n_fps || k == 0) return -1;
+        nargs++;
+    }
+    cbor_encoder_init(&enc, buf, cap);
+    enc_dnac_query(&enc, txn, token, "dnac_storage_rows", nargs);
+    cbor_encode_cstr(&enc, "t");
+    cbor_encode_uint(&enc, t);
+    if (by_key && after_len) {
+        cbor_encode_cstr(&enc, "after");
+        cbor_encode_bstr(&enc, after, after_len);
+    } else if (by_fps) {
+        cbor_encode_cstr(&enc, "fps");
+        cbor_encode_array(&enc, n_fps);
+        for (size_t i = 0; i < n_fps; i++)
+            cbor_encode_bstr(&enc, fps[i], 64);
+    } else if (t == NODUS_DNAC_STORAGE_ROWS_T_HASHES) {
+        cbor_encode_cstr(&enc, "k");
+        cbor_encode_uint(&enc, k);
+    }
+    len = cbor_encoder_len(&enc);
+    if (len == 0) return -1;
+    *len_out = len;
+    return 0;
+}
+
+static uint64_t sr_be64(const uint8_t *p)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
+    return v;
+}
+
+/* the key `after` is compared with: table 4's is param_id || effective_block,
+ * which is not contiguous in the row */
+static void sr_row_key(unsigned t, const uint8_t *r, uint8_t key[72])
+{
+    if (t == NODUS_DNAC_STORAGE_ROWS_T_CONFIG) {
+        key[0] = r[0];
+        memcpy(key + 1, r + 9, 8);
+    } else {
+        memcpy(key, r, nodus_dnac_storage_rows_key_len(t));
+    }
+}
+
+/* the numbers in the ranges of the leaf functions (ledger_roots_v2.h) and of
+ * the writers' int64 bound; the fail_streak columns are u32 */
+static int sr_row_ok(unsigned t, const uint8_t *r)
+{
+    const uint64_t i63 = (uint64_t)INT64_MAX;
+    switch (t) {
+    case NODUS_DNAC_STORAGE_ROWS_T_MEMBERS: {
+        uint64_t e = sr_be64(r), g = sr_be64(r + 76);
+        return e >= 1 && e <= i63 && g <= i63;
+    }
+    case NODUS_DNAC_STORAGE_ROWS_T_SETS: {
+        uint64_t e = sr_be64(r);
+        return e >= 1 && e <= i63;
+    }
+    case NODUS_DNAC_STORAGE_ROWS_T_SEGMENTS: {
+        uint64_t k = sr_be64(r), p = sr_be64(r + 72);
+        return k >= 1 && k <= i63 && p >= 1 && p <= i63;
+    }
+    case NODUS_DNAC_STORAGE_ROWS_T_CONFIG:
+        return sr_be64(r + 9) <= i63 && sr_be64(r + 17) <= i63 &&
+               sr_be64(r + 25) <= i63;
+    case NODUS_DNAC_STORAGE_ROWS_T_REGISTRY: {
+        uint64_t bond = sr_be64(r + 128), reg = sr_be64(r + 137),
+                 ex = sr_be64(r + 145), gr = sr_be64(r + 157);
+        return bond <= i63 && r[136] >= 1 && r[136] <= 3 && reg >= 1 &&
+               reg <= i63 && ex <= i63 && gr <= i63;
+    }
+    default:
+        return 1;
+    }
+}
+
+int nodus_dnac_storage_rows_decode(const uint8_t *raw, size_t raw_len,
+                                   unsigned t, const uint8_t *after,
+                                   size_t after_len,
+                                   const uint8_t (*fps)[64], size_t n_fps,
+                                   uint64_t p_blocks,
+                                   nodus_dnac_storage_rows_t *out)
+{
+    cbor_decoder_t dec;
+    size_t         mc;
+    v3d_keys_t     ks;
+    cbor_item_t    k, it;
+    unsigned       have = 0;
+    uint64_t       u;
+    const size_t   rl = nodus_dnac_storage_rows_row_len(t);
+    const size_t   kl = nodus_dnac_storage_rows_key_len(t);
+    const int      by_fps = t == NODUS_DNAC_STORAGE_ROWS_T_REGISTRY ||
+                            t == NODUS_DNAC_STORAGE_ROWS_T_KEYS;
+
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!raw || t < 1 || t > 7) return -1;
+    if (after_len != 0 && (kl == 0 || after_len != kl || !after)) return -1;
+    if (by_fps && (!fps || n_fps < 1 || n_fps > NODUS_DNAC_STORAGE_ROWS_MAX_FPS))
+        return -1;
+    if (t == NODUS_DNAC_STORAGE_ROWS_T_HASHES &&
+        (p_blocks == 0 || p_blocks > NODUS_DNAC_STORAGE_ROWS_MAX_BYTES / 64u))
+        return -1;
+    memset(&ks, 0, sizeof(ks));
+    if (find_response_map(raw, raw_len, &dec, &mc) != 0) return -1;
+    if (mc > V3D_MAX_KEYS || mc > v3d_left(&dec) / 2) return -1;
+    for (size_t i = 0; i < mc; i++) {
+        if (v3d_key(&dec, &ks, &k) != 0) goto bad;
+        if (KEY_EQ(k, "h")) {
+            if (v3d_u64(&dec, UINT64_MAX, &out->height) != 0) goto bad;
+            have |= 1u;
+        } else if (KEY_EQ(k, "t")) {
+            if (v3d_u64(&dec, UINT64_MAX, &u) != 0 || u != t) goto bad;
+            out->t = t;
+            have |= 2u;
+        } else if (KEY_EQ(k, "rows")) {
+            if (v3d_next(&dec, &it) != 0 || it.type != CBOR_ITEM_BSTR ||
+                it.bstr.len > NODUS_DNAC_STORAGE_ROWS_MAX_BYTES)
+                goto bad;
+            out->rows = it.bstr.ptr;
+            out->rows_len = it.bstr.len;
+            have |= 4u;
+        } else if (KEY_EQ(k, "more")) {
+            if (v3d_next(&dec, &it) != 0 || it.type != CBOR_ITEM_BOOL)
+                goto bad;
+            out->more = it.bool_val ? true : false;
+            have |= 8u;
+        } else if (v3d_skip(&dec, 0) != 0) {
+            goto bad;
+        }
+    }
+    if (dec.error || have != 15u) goto bad;
+
+    if (t == NODUS_DNAC_STORAGE_ROWS_T_HASHES) {
+        /* exactly 64 x P bytes: never a part of the list */
+        if (out->rows_len != (size_t)(p_blocks * 64u) || out->more) goto bad;
+        return 0;
+    }
+    if (rl == 0 || out->rows_len % rl != 0) goto bad;
+    {
+        const size_t n = out->rows_len / rl;
+        uint8_t prev[72], cur[72];
+        size_t  j = 0;
+        if (by_fps && (out->more || n > n_fps)) goto bad;
+        for (size_t i = 0; i < n; i++) {
+            const uint8_t *r = out->rows + i * rl;
+            if (!sr_row_ok(t, r)) goto bad;
+            if (by_fps) {
+                /* a row the node was asked for, in the order asked; a
+                 * fingerprint left out stays "unknown" */
+                while (j < n_fps && memcmp(fps[j], r, 64) != 0) j++;
+                if (j == n_fps) goto bad;
+                j++;
+                continue;
+            }
+            sr_row_key(t, r, cur);
+            if (i == 0) {
+                if (after_len && memcmp(cur, after, kl) <= 0) goto bad;
+            } else if (memcmp(cur, prev, kl) <= 0) {
+                goto bad;
+            }
+            memcpy(prev, cur, kl);
+        }
+    }
+    return 0;
+bad:
+    memset(out, 0, sizeof(*out));
+    return -1;
+}
+
+int nodus_client_dnac_storage_rows(nodus_client_t *client, unsigned t,
+                                   const uint8_t *after, size_t after_len,
+                                   const uint8_t (*fps)[64], size_t n_fps,
+                                   uint64_t k, uint64_t p_blocks,
+                                   nodus_dnac_storage_rows_t *out,
+                                   uint8_t **raw_out, int *server_err_out)
+{
+    if (server_err_out) *server_err_out = 0;
+    if (raw_out) *raw_out = NULL;
+    if (out) memset(out, 0, sizeof(*out));
+    if (!nodus_client_is_ready(client) || !out || !raw_out) return -1;
+
+    /* a request is at most 128 x 66 bytes of keys and a short header */
+    uint8_t *buf = malloc(CLIENT_BUF_SIZE);
+    if (!buf) return -1;
+    uint32_t txn = atomic_fetch_add(&client->next_txn, 1);
+    nodus_pending_t *req = alloc_pending(client, txn);
+    if (!req) { free(buf); return -1; }
+
+    size_t len = 0;
+    if (nodus_dnac_storage_rows_request_encode(txn, client->token, t, after,
+                                               after_len, fps, n_fps, k, buf,
+                                               CLIENT_BUF_SIZE, &len) != 0) {
+        free_pending(client, req); free(buf); return -1;
+    }
+    if (send_request(client, buf, len) != 0) {
+        free_pending(client, req); free(buf); return -1;
+    }
+    free(buf);
+
+    nodus_tier2_msg_t *resp = (nodus_tier2_msg_t *)req->response;
+    if (!wait_response(client, req, client->config.request_timeout_ms)) {
+        free_pending(client, req); return NODUS_ERR_TIMEOUT;
+    }
+    if (resp->type == 'e') {
+        int rc = client_error_rc(resp);
+        free_pending(client, req);
+        if (server_err_out) *server_err_out = rc;
+        return rc;
+    }
+    uint8_t *copy = malloc(req->raw_response_len ? req->raw_response_len : 1);
+    if (!copy) { free_pending(client, req); return -1; }
+    memcpy(copy, req->raw_response, req->raw_response_len);
+    size_t clen = req->raw_response_len;
+    free_pending(client, req);
+    if (nodus_dnac_storage_rows_decode(copy, clen, t, after, after_len, fps,
+                                       n_fps, p_blocks, out) != 0) {
         free(copy);
         return NODUS_ERR_PROTOCOL_ERROR;
     }

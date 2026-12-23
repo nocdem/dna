@@ -306,6 +306,277 @@ typedef int (*nodus_gauge_lookup_fn)(nodus_witness_t *w,
                                      nodus_witness_p2p_build_t *out);
 void nodus_witness_gauge_lookup_set(nodus_gauge_lookup_fn fn);
 
+/* ══════════════════════════════════════════════════════════════════════
+ * Light storage node, package 3 — fair admission on 4001 and the rows
+ * method
+ *
+ * Plan docs/plans/approved/2026-12-23-light-storage-node.md §5.11 "Fair
+ * admission", §6.1, §6.2; decisions 2026-10-16-dnac-light-block-rpc.md (B4:
+ * the node-wide total of 4 light blocks a second stays, a refusal comes
+ * before any read OF THE ANSWER - the light block's store, the proof's tries,
+ * the rows' tables; the admission itself reads the committed tip and, at an
+ * epoch change, the two frozen member sets, at most once a second; no cache),
+ * 2026-10-21-kurultay-29-summary.md (Q2 "Hep en
+ * yeni kanıt", Q4 "Olmaz bu": no list with a cap),
+ * 2026-12-23-kurultay-61-light-storage-node-summary.md (objection 8).
+ *
+ * THE PROBLEM. Light blocks, proofs and hash lists have one limit per node
+ * for everyone, and a 4001 identity is free: one stranger with a session to
+ * each node can take most of it, and light nodes then miss epochs, fail
+ * probes and lose pay.
+ *
+ * THE RULE (§5.11). Inside the node-wide total each kind has a part kept
+ * for MEMBERS - sessions whose authenticated key is in set(H) or set(H-E) -
+ * and a smaller part for everyone else. A member has its own small limit,
+ * counted by its KEY (a reconnect gains nothing). The members' bucket does
+ * not lie idle: a stranger whose own bucket is empty may take from it while
+ * it is FULL; it holds at least 2 answers, so a member that arrives suddenly
+ * still finds one. A stranger never takes the last free reader thread
+ * (stranger_reader_reserve). Hash lists (1.1 MB each) are for members only,
+ * and at most one is read at a time per node.
+ *
+ * NODE-LOCAL. Everything here decides only whether THIS node answers now:
+ * it reads committed data (the two frozen sets) and the node's monotonic
+ * wait clock through the caller, and nothing it keeps reaches a block, a
+ * vote, a root or replication. One thread (the witness loop) owns it.
+ *
+ * THE NUMBERS. The plan fixes only: light blocks 3 of 4 a second for
+ * members, proofs 2 readers / 2 a second with 1.5 of them for members, hash
+ * lists 1 a second, a bucket of at least 2 for members. Every other value
+ * below (the strangers' buckets, the per-key limits, the rows' rates) is a
+ * PROPOSAL of this package, a starting point for the T5 measurement
+ * (nodus/tests/bench_storage_limits.c); each can be replaced by -D at
+ * build time or, in a test, through nodus_witness_fair_adm_configure. The
+ * measured values go to the operator before release A (plan §5.11, "The
+ * limits").
+ * ══════════════════════════════════════════════════════════════════════ */
+
+typedef enum {
+    NODUS_ADM_LIGHT_BLOCK = 0,   /* dnac_light_block                       */
+    NODUS_ADM_PROOF       = 1,   /* dnac_state_proof                       */
+    NODUS_ADM_ROWS        = 2,   /* dnac_storage_rows, tables 1..5 and 7   */
+    NODUS_ADM_HASHLIST    = 3,   /* dnac_storage_rows, table 6             */
+    NODUS_ADM_KINDS       = 4
+} nodus_adm_kind_t;
+
+typedef enum {
+    NODUS_ADM_STRANGER = 0,
+    NODUS_ADM_MEMBER   = 1
+} nodus_adm_class_t;
+
+typedef enum {
+    NODUS_ADM_OK                  = 0,
+    NODUS_ADM_REFUSED_RATE        = 1,   /* the class's bucket is empty     */
+    NODUS_ADM_REFUSED_KEY         = 2,   /* the member's own limit          */
+    NODUS_ADM_REFUSED_NOT_MEMBER  = 3,   /* hash list, a stranger           */
+    NODUS_ADM_REFUSED_BUSY        = 4    /* a hash list is already read     */
+} nodus_adm_result_t;
+
+/* A bucket: one answer per `interval_ns`, `burst` answers at most; interval
+ * 0 = the bucket gives nothing. */
+typedef struct {
+    int64_t  member_interval_ns;
+    uint32_t member_burst;           /* >= 2 (the plan's "at least 2")      */
+    int64_t  stranger_interval_ns;
+    uint32_t stranger_burst;
+    int64_t  key_interval_ns;        /* one member's own limit, 0 = none    */
+    uint32_t key_burst;
+} nodus_adm_kind_limits_t;
+
+typedef struct {
+    nodus_adm_kind_limits_t kind[NODUS_ADM_KINDS];
+    /** Idle reader threads a stranger's request must leave free. */
+    unsigned stranger_reader_reserve;
+} nodus_adm_limits_t;
+
+/* answers per 1000 seconds, so that 1.5 a second is a whole number */
+#define NODUS_ADM_MILLI_NS(per_1000_s)  (1000000000000LL / (int64_t)(per_1000_s))
+
+/* Plan §5.11 "The limits": light blocks 3 of the node's 4 a second for
+ * members. The stranger part is the rest (1 a second). */
+#ifndef NODUS_ADM_LB_MEMBER_MILLI
+#define NODUS_ADM_LB_MEMBER_MILLI     3000
+#endif
+#ifndef NODUS_ADM_LB_STRANGER_MILLI
+#define NODUS_ADM_LB_STRANGER_MILLI   1000       /* 4 - 3 */
+#endif
+/* Plan §5.11: proofs 2 a second, 1.5 of them for members. */
+#ifndef NODUS_ADM_PROOF_MEMBER_MILLI
+#define NODUS_ADM_PROOF_MEMBER_MILLI  1500
+#endif
+#ifndef NODUS_ADM_PROOF_STRANGER_MILLI
+#define NODUS_ADM_PROOF_STRANGER_MILLI 500       /* 2 - 1.5 */
+#endif
+/* Plan §5.11: hash lists 1 a second, members only. */
+#ifndef NODUS_ADM_HASHLIST_MILLI
+#define NODUS_ADM_HASHLIST_MILLI      1000
+#endif
+/* PROPOSALS of this package (no plan number): the rows method, and every
+ * member's own limit. T5 measures them. */
+#ifndef NODUS_ADM_ROWS_MEMBER_MILLI
+#define NODUS_ADM_ROWS_MEMBER_MILLI   24000
+#endif
+#ifndef NODUS_ADM_ROWS_STRANGER_MILLI
+#define NODUS_ADM_ROWS_STRANGER_MILLI 8000
+#endif
+#ifndef NODUS_ADM_KEY_LB_MILLI
+#define NODUS_ADM_KEY_LB_MILLI        1000
+#endif
+#ifndef NODUS_ADM_KEY_PROOF_MILLI
+#define NODUS_ADM_KEY_PROOF_MILLI     500
+#endif
+#ifndef NODUS_ADM_KEY_ROWS_MILLI
+#define NODUS_ADM_KEY_ROWS_MILLI      4000
+#endif
+#ifndef NODUS_ADM_KEY_HASHLIST_MILLI
+#define NODUS_ADM_KEY_HASHLIST_MILLI  1000
+#endif
+#ifndef NODUS_ADM_STRANGER_READER_RESERVE
+#define NODUS_ADM_STRANGER_READER_RESERVE 1u     /* "never the last free reader" */
+#endif
+
+/* Bursts. The node-wide bucket BEHIND the admission (the light block's
+ * NODUS_LIGHT_BLOCK_RATE_PER_SEC, the proof service's burst) must hold at least
+ * the SUM of the members' and the strangers' burst of its kind, or strangers -
+ * their own part plus the one token they may borrow - could empty it while the
+ * members' bucket still holds an answer, and a member would be refused there
+ * although plan §5.11 promises it one. nodus_witness_handlers.c asserts the
+ * sums at compile time: light blocks 3 + 1 = 4 = the B4 bucket (decision
+ * 2026-10-16-dnac-light-block-rpc.md, unchanged), proofs 2 + 1 = 3 =
+ * NODUS_STATE_PROOF_PRODUCTION_BURST. Strangers' own bursts are therefore 1 for
+ * these two kinds. */
+#define NODUS_ADM_LB_MEMBER_BURST      3
+#define NODUS_ADM_LB_STRANGER_BURST    1
+#define NODUS_ADM_PROOF_MEMBER_BURST   2
+#define NODUS_ADM_PROOF_STRANGER_BURST 1
+
+/** The members' capacity: set(H) and set(H-E), 1024 each (DNA_V2_STORAGE_SET_CAP). */
+#define NODUS_ADM_MEMBERS_MAX  2048u
+
+void nodus_adm_limits_default(nodus_adm_limits_t *lim);
+
+typedef struct nodus_fair_adm nodus_fair_adm_t;
+
+/** `lim` NULL = nodus_adm_limits_default. NULL on a limit below the plan's
+ *  floor (a members' burst under 2) or an allocation failure. */
+nodus_fair_adm_t *nodus_fair_adm_new(const nodus_adm_limits_t *lim);
+void nodus_fair_adm_free(nodus_fair_adm_t *a);
+
+/** Replace the members (64-byte fingerprints, any order, duplicates
+ *  collapsed, at most NODUS_ADM_MEMBERS_MAX). A member that stays keeps its
+ *  own counters. @return 0 / -1. */
+int nodus_fair_adm_set_members(nodus_fair_adm_t *a,
+                               const uint8_t (*fps)[64], size_t n);
+bool nodus_fair_adm_is_member(const nodus_fair_adm_t *a, const uint8_t fp[64]);
+size_t nodus_fair_adm_member_count(const nodus_fair_adm_t *a);
+
+/** One admission at `now_ns` (the node's monotonic wait clock). `fp` is the
+ *  asker's authenticated key fingerprint, NULL when the connection has none
+ *  (a stranger). A refusal changes nothing. For NODUS_ADM_HASHLIST an OK
+ *  marks one list as being read: the caller MUST call
+ *  nodus_fair_adm_hashlist_done when that read has ended (answered, dropped
+ *  or never started). */
+nodus_adm_result_t nodus_fair_adm_admit(nodus_fair_adm_t *a,
+                                        nodus_adm_kind_t kind,
+                                        const uint8_t *fp, int64_t now_ns);
+void nodus_fair_adm_hashlist_done(nodus_fair_adm_t *a);
+
+typedef struct {
+    uint64_t admitted[2][NODUS_ADM_KINDS];     /* [class][kind]              */
+    uint64_t refused_rate[2][NODUS_ADM_KINDS];
+    uint64_t refused_key[NODUS_ADM_KINDS];
+    uint64_t refused_not_member[NODUS_ADM_KINDS];
+    uint64_t refused_busy;
+    uint64_t borrowed[NODUS_ADM_KINDS];        /* strangers served from the
+                                                * members' full bucket       */
+} nodus_fair_adm_counters_t;
+nodus_fair_adm_counters_t nodus_fair_adm_counters(const nodus_fair_adm_t *a);
+
+/* ── the witness binding ─────────────────────────────────────────────── */
+
+/** The witness's admission state, created with the defaults on first use.
+ *  NULL on allocation failure. */
+nodus_fair_adm_t *nodus_witness_fair_adm(nodus_witness_t *w);
+
+/** Replace the limits (tests, the T5 measurement). Members are kept.
+ *  @return 0 / -1. */
+int nodus_witness_fair_adm_configure(nodus_witness_t *w,
+                                     const nodus_adm_limits_t *lim);
+
+/** Load the members the way the chain defines them, when the epoch of the
+ *  committed tip changed: set(H) and set(H-E), H = floor(tip / E) x E, from
+ *  the committed rows (nodus_witness_storage_set_get). At most one read a
+ *  second. A set that does not exist counts as no members. @return 1 loaded,
+ *  0 nothing to do, -1 unreadable (the old members stay). */
+int nodus_witness_fair_adm_refresh(nodus_witness_t *w, int64_t now_ns);
+
+/** The authenticated key of the asker of `conn`, as a 64-byte fingerprint:
+ *  the session key the combined node hands to the dispatcher
+ *  (w->req_sess_pk, nodus_witness_dispatch_dnac_session) or, on the split
+ *  node, the key the witness IPC preface put on the connection
+ *  (conn->peer_id, nodus_witness_ipc.c). @return true when there is one. */
+bool nodus_witness_requester_fp(const nodus_witness_t *w,
+                                const struct nodus_tcp_conn *conn,
+                                uint8_t fp_out[64]);
+
+/** Idle reader threads a stranger's request must leave free (the limits'
+ *  stranger_reader_reserve; the default when there is no state). */
+unsigned nodus_witness_stranger_reader_reserve(nodus_witness_t *w);
+
+/** Is the key `fp` in set(H) or set(H-E) now? Refreshes first. */
+bool nodus_witness_key_is_member(nodus_witness_t *w, const uint8_t fp[64],
+                                 int64_t now_ns);
+
+/** Admit one request of `kind` from `conn`. `*member_out` tells the class.
+ *  A refusal is already answered on `conn` with RATE_LIMITED; @return true
+ *  admitted. */
+bool nodus_witness_admit_request(nodus_witness_t *w,
+                                 struct nodus_tcp_conn *conn,
+                                 nodus_adm_kind_t kind, uint32_t txn_id,
+                                 bool *member_out);
+
+/** A hash list read has ended (read service). NULL-safe. */
+void nodus_witness_fair_adm_hashlist_done(nodus_witness_t *w);
+
+/* ── dnac_storage_rows (plan §6.1; client side in nodus.h) ───────────── */
+
+/** The longest rows page: 1 105 920 bytes (the table 6 answer). */
+#define NODUS_STORAGE_ROWS_MAX_BYTES  1105920u
+#define NODUS_STORAGE_ROWS_MAX_FPS    128u
+
+typedef struct {
+    unsigned t;                                    /* 1..7                  */
+    uint8_t  after[72];
+    size_t   after_len;                            /* t = 1..4 only         */
+    uint8_t  fps[NODUS_STORAGE_ROWS_MAX_FPS][64];  /* t = 5, 7: ascending   */
+    size_t   n_fps;
+    uint64_t k;                                    /* t = 6                 */
+} nodus_storage_rows_req_t;
+
+/** Decode and validate a request frame. Nothing is read from the database
+ *  and nothing is allocated for a refused request.
+ *  @return 0, or -1 with NODUS_ERR_PROTOCOL_ERROR and a message. */
+int nodus_storage_rows_request_decode(const uint8_t *payload, size_t len,
+                                      nodus_storage_rows_req_t *out,
+                                      int *err_code, char *err_msg,
+                                      size_t err_cap);
+
+/** Build the answer for `req` from the database of `w` INSIDE the caller's
+ *  read transaction (the read service opens one per answer: one committed
+ *  snapshot). `*frame` is the complete T2 response frame (malloc'd).
+ *  `member` is the asker's class: table 6 is answered to members only (a
+ *  stranger gets RATE_LIMITED). @return 0, or -1 with the code (PROTOCOL_ERROR,
+ *  NOT_FOUND, RATE_LIMITED, INTERNAL_ERROR) and a message. */
+int nodus_storage_rows_build(nodus_witness_t *w,
+                             const nodus_storage_rows_req_t *req,
+                             bool member, uint32_t txn_id,
+                             uint8_t **frame, size_t *frame_len,
+                             int *err_code, char *err_msg, size_t err_cap);
+
+/** TEST SEAM: the most rows one page of tables 1..4 holds (0 = the byte
+ *  ceiling, the production state). Set by tests only, while nothing runs. */
+void nodus_storage_rows_set_page_rows(size_t rows);
+
 #ifdef __cplusplus
 }
 #endif

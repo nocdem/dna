@@ -117,7 +117,14 @@ typedef enum {
     NODUS_READ_M_NAME_LOOKUP,
     NODUS_READ_M_NAME_OF,
     NODUS_READ_M_VALIDATOR_LIST,
-    NODUS_READ_M_COUNT
+    NODUS_READ_M_COUNT,
+    /** Light storage node, package 3: `dnac_storage_rows`. Not in the table
+     *  of moved methods (nodus_read_method_of never returns it, so the
+     *  router's by-name route cannot reach it): it enters the service only
+     *  through nodus_witness_read_svc_route_rows, behind the fair admission
+     *  of nodus_witness_handlers.h. */
+    NODUS_READ_M_STORAGE_ROWS,
+    NODUS_READ_M_LAST
 } nodus_read_method_t;
 
 /** The method id of a request string, NODUS_READ_M_NONE when the method is
@@ -144,10 +151,21 @@ typedef struct {
     bool           set;            /* conn->peer_id_set */
     nodus_key_t    id;             /* conn->peer_id     */
     nodus_pubkey_t pk;             /* conn->peer_pk     */
+    /** Light storage node, package 3: the asker is a member of the storage
+     *  set (set(H) or set(H-E)), decided on the loop by the fair admission
+     *  (nodus_witness_handlers.h) before the job was queued. Only
+     *  `dnac_storage_rows` reads it. */
+    bool           member;
 } nodus_read_peer_t;
 
 void nodus_read_peer_capture(const struct nodus_tcp_conn *conn,
                              nodus_read_peer_t *peer);
+
+/** On a reader thread, inside a job: the class of the asker that the loop
+ *  decided (nodus_read_peer_t.member). false outside a job. Tests that call
+ *  a handler directly set it with nodus_read_job_set_member. */
+bool nodus_read_job_member(void);
+void nodus_read_job_set_member(bool member);
 
 /* ── the reply sink ────────────────────────────────────────────────── */
 
@@ -290,6 +308,27 @@ void nodus_witness_read_svc_disable(nodus_witness_t *w);
 
 /** The service of `w` (tests only). */
 nodus_read_svc_t *nodus_witness_read_svc_of(const nodus_witness_t *w);
+
+/** Reader threads of the service that hold no job (neither queued nor
+ *  running): n_readers - (queued + running), at least 0. Loop side, for the
+ *  rule that a stranger never takes the last free reader. 0 for NULL. */
+unsigned nodus_read_svc_idle_readers(nodus_read_svc_t *svc);
+
+/** The entry of `dnac_storage_rows` (nodus_witness_handlers.c, after the
+ *  fair admission): the request is queued for a reader thread of the
+ *  service, and a STRANGER's request only while more than `keep_idle`
+ *  readers are idle (the reader it would take is never the last free one).
+ *  `hashlist` marks the answer as a table-6 read: when it is delivered or
+ *  dropped the admission is told (nodus_witness_fair_adm_hashlist_done).
+ *  @return 1 queued; 2 refused, the error is already sent on `conn`
+ *  (RATE_LIMITED: no free reader or the table is full; PROTOCOL_ERROR: too
+ *  large); 0 not routed - no service, or a connection that cannot be told
+ *  from a replacement - and nothing was sent: the caller answers. */
+int nodus_witness_read_svc_route_rows(nodus_witness_t *w,
+                                      struct nodus_tcp_conn *conn,
+                                      const uint8_t *payload, size_t len,
+                                      uint32_t txn_id, bool member,
+                                      bool hashlist, unsigned keep_idle);
 
 /* ══ AD-5 serving: the state sync light-block range answers ═══════════════
  *

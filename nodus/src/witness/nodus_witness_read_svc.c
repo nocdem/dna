@@ -5,6 +5,7 @@
  */
 
 #include "witness/nodus_witness_read_svc.h"
+#include "witness/nodus_witness_handlers.h"   /* the fair admission's hash list flag */
 
 #include <stdatomic.h>
 #include <stdio.h>
@@ -75,6 +76,20 @@ void nodus_read_peer_capture(const struct nodus_tcp_conn *conn,
     peer->set = conn->peer_id_set;
     peer->id = conn->peer_id;
     peer->pk = conn->peer_pk;
+}
+
+/* The class of the asker of the job this thread is running. Thread-local like
+ * the capture: a reader runs one job at a time. */
+static __thread bool t_job_member;
+
+bool nodus_read_job_member(void)
+{
+    return t_job_member;
+}
+
+void nodus_read_job_set_member(bool member)
+{
+    t_job_member = member;
 }
 
 /* ── the reply sink (thread-local capture) ─────────────────────────── */
@@ -254,6 +269,7 @@ static void run_job(reader_t *r, job_t *j)
     r->conn->peer_id_set = j->peer.set;
     r->conn->peer_id = j->peer.id;
     r->conn->peer_pk = j->peer.pk;
+    t_job_member = j->peer.member;
 
     nodus_read_capture_begin(ans);
     if (sqlite3_exec(w->db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK) {
@@ -282,6 +298,7 @@ static void run_job(reader_t *r, job_t *j)
     if (sqlite3_get_autocommit(w->db) == 0)
         sqlite3_exec(w->db, "ROLLBACK", NULL, NULL, NULL);
     nodus_read_capture_end();
+    t_job_member = false;
 
     if (!in_txn) {
         /* never an empty answer: the asker is told the read failed */
@@ -397,7 +414,7 @@ int nodus_read_svc_submit(nodus_read_svc_t *svc, nodus_read_method_t m,
                           uint32_t txn_id, const void *tag, size_t tag_len)
 {
     if (!svc || !env || !peer || !payload || m <= NODUS_READ_M_NONE ||
-        m >= NODUS_READ_M_COUNT || tag_len > NODUS_READ_SVC_TAG_MAX ||
+        m >= NODUS_READ_M_LAST || tag_len > NODUS_READ_SVC_TAG_MAX ||
         (tag_len && !tag))
         return NODUS_READ_SUBMIT_FAULT;
     if (len > NODUS_READ_SVC_MAX_PAYLOAD) {
@@ -559,6 +576,7 @@ typedef struct {
 typedef struct {
     int      kind;
     uint32_t txn;       /* the request's txn: a dropped job still needs it */
+    uint8_t  hashlist;  /* a table-6 read: the admission is told at the end */
     conn_id_t id;
     uint8_t  token[NODUS_SESSION_TOKEN_LEN];
     uint8_t  pk[NODUS_PK_BYTES];
@@ -613,6 +631,10 @@ static void deliver(void *user, const void *tag, nodus_read_capture_t *ans,
         route_tag_t t;
         struct nodus_tcp_conn *c = NULL;
         memcpy(&t, tag, sizeof(t));
+        /* the one hash list read of the node has ended, whoever is still
+         * there to receive it */
+        if (t.hashlist)
+            nodus_witness_fair_adm_hashlist_done(w);
         if (t.kind == ROUTE_TRANSPORT)
             c = conn_alive(&t.id);
         else if (t.kind == ROUTE_SESSION && w->host &&
@@ -717,10 +739,23 @@ void nodus_witness_read_svc_disable(nodus_witness_t *w)
     nodus_witness_ss_bf_disable(w);     /* the AD-5 readers hold the file too */
 }
 
-int nodus_witness_read_svc_route(nodus_witness_t *w,
-                                 struct nodus_tcp_conn *conn,
-                                 const uint8_t *payload, size_t len,
-                                 nodus_read_method_t m, uint32_t txn_id)
+unsigned nodus_read_svc_idle_readers(nodus_read_svc_t *svc)
+{
+    unsigned busy = 0;
+    if (!svc) return 0;
+    pthread_mutex_lock(&svc->mu);
+    for (unsigned i = 0; i < svc->cap; i++)
+        if (svc->jobs[i].state == JOB_QUEUED || svc->jobs[i].state == JOB_RUNNING)
+            busy++;
+    pthread_mutex_unlock(&svc->mu);
+    return busy >= svc->n_readers ? 0 : svc->n_readers - busy;
+}
+
+/* the shared body: 1 queued, 2 refused with the error sent, 0 not routed */
+static int route_common(nodus_witness_t *w, struct nodus_tcp_conn *conn,
+                        const uint8_t *payload, size_t len,
+                        nodus_read_method_t m, uint32_t txn_id, bool member,
+                        bool hashlist, bool stranger_rule, unsigned keep_idle)
 {
     /* a capture on this thread is a caller comparing the inline answer
      * (the tests): serve it inline */
@@ -730,6 +765,7 @@ int nodus_witness_read_svc_route(nodus_witness_t *w,
     route_tag_t t;
     memset(&t, 0, sizeof(t));
     t.txn = txn_id;
+    t.hashlist = hashlist ? 1 : 0;
     if (conn_id_of(conn, &t.id) == 0) {
         t.kind = ROUTE_TRANSPORT;
     } else if (w->req_sess_pk && w->req_sess_token && w->host &&
@@ -743,16 +779,26 @@ int nodus_witness_read_svc_route(nodus_witness_t *w,
         return 0;
     }
 
+    /* a stranger never takes the last free reader (plan §5.11): refused
+     * before anything is copied */
+    if (stranger_rule && !member &&
+        nodus_read_svc_idle_readers(w->read_svc) <= keep_idle) {
+        send_error_now(conn, txn_id, NODUS_ERR_RATE_LIMITED,
+                       "the read service is busy, retry later");
+        return 2;
+    }
+
     nodus_read_env_t env;
     nodus_read_peer_t peer;
     nodus_read_env_capture(w, &env);
     nodus_read_peer_capture(conn, &peer);
+    peer.member = member;
 
     int rc = nodus_read_svc_submit(w->read_svc, m, &env, &peer, payload, len,
                                    txn_id, &t, sizeof(t));
     switch (rc) {
     case NODUS_READ_SUBMIT_OK:
-        break;
+        return 1;
     case NODUS_READ_SUBMIT_FULL:
         send_error_now(conn, txn_id, NODUS_ERR_RATE_LIMITED,
                        "the read service is busy, retry later");
@@ -766,7 +812,27 @@ int nodus_witness_read_svc_route(nodus_witness_t *w,
                        "allocation failed");
         break;
     }
-    return 1;
+    return 2;
+}
+
+int nodus_witness_read_svc_route(nodus_witness_t *w,
+                                 struct nodus_tcp_conn *conn,
+                                 const uint8_t *payload, size_t len,
+                                 nodus_read_method_t m, uint32_t txn_id)
+{
+    /* the moved methods: every refusal was answered, "taken" either way */
+    return route_common(w, conn, payload, len, m, txn_id, false, false,
+                        false, 0) != 0;
+}
+
+int nodus_witness_read_svc_route_rows(nodus_witness_t *w,
+                                      struct nodus_tcp_conn *conn,
+                                      const uint8_t *payload, size_t len,
+                                      uint32_t txn_id, bool member,
+                                      bool hashlist, unsigned keep_idle)
+{
+    return route_common(w, conn, payload, len, NODUS_READ_M_STORAGE_ROWS,
+                        txn_id, member, hashlist, true, keep_idle);
 }
 
 /* ══ AD-5 serving: the state sync light-block range answers ═══════════════

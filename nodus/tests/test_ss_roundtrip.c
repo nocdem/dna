@@ -27,6 +27,12 @@
  *   - T-Z1, restored vs replaying: at the boundary 24 E the original (which
  *     replayed from block 1) and the restored database produce
  *     byte-identical snapshot streams;
+ *   - table 6 of dnac_storage_rows (light storage node plan, T4): after the
+ *     continuation the restored database answers the 24 E block hashes of
+ *     segment 1 byte-identical to the original, the rows up to S being the
+ *     copied stand-in and those above S its own; with one row removed it
+ *     answers NOT_FOUND. Break: in sr_hashes (nodus_witness_handlers.c)
+ *     return 0 instead of 2 for a missing height;
  *   - T-NEG, restore half: a forged leaf value (a utxo amount), a forged
  *     pre-reset attendance count and a wrong trusted AppHash each end in
  *     their own reason code (never a silent adoption).
@@ -59,6 +65,7 @@
 #include "test_ss_stream.c"
 
 #include "witness/nodus_witness_ss_restore.h"
+#include "witness/nodus_witness_handlers.h"   /* dnac_storage_rows, table 6 */
 
 static int rt_bad;
 #define RCHECK(c, ...) do { if (!(c)) { rt_bad++; \
@@ -342,6 +349,49 @@ int main(void) {
                "events on the continuation: spend %d reports %d publication "
                "%d settlement %d", g_ev.spend_ok, g_ev.reports_ok,
                g_ev.publication, g_ev.settlement);
+    }
+
+    /* ── dnac_storage_rows, table 6, on the restored database (light storage
+     *    plan docs/plans/approved/2026-12-23-light-storage-node.md, T4): the
+     *    block hashes of the published segment 1 (heights 1 … 24 E) are the
+     *    same answer as from the original; with one row gone, below S or above
+     *    it, the restored node says NOT_FOUND instead of a short list ─────── */
+    if (!rt_bad) {
+        nodus_storage_rows_req_t q;
+        uint8_t *fa = NULL, *fr = NULL;
+        size_t la = 0, lr = 0;
+        int ec = 0;
+        char em[96];
+        memset(&q, 0, sizeof(q));
+        q.t = 6;
+        q.k = 1;
+        RCHECK(nodus_storage_rows_build(A.w, &q, true, 7, &fa, &la, &ec, em, sizeof(em)) == 0,
+               "table 6 on the original (%d)", ec);
+        RCHECK(nodus_storage_rows_build(R.w, &q, true, 7, &fr, &lr, &ec, em, sizeof(em)) == 0,
+               "table 6 on the restored database (%d)", ec);
+        RCHECK(fa && fr && la == lr && la > (size_t)DNA_V2_SEGMENT_BLOCKS * 64u &&
+               memcmp(fa, fr, la) == 0, "table 6: the restored node's answer is the "
+               "original's (%zu vs %zu bytes)", la, lr);
+        free(fa);
+        free(fr);
+        const uint64_t gone[2] = { S + 1, S / 2 };
+        for (int i = 0; i < 2; i++) {
+            char sql[96];
+            fr = NULL;
+            ec = 0;
+            snprintf(sql, sizeof(sql), "DELETE FROM v2_blocks WHERE global_height = %llu",
+                     (unsigned long long)gone[i]);
+            RCHECK(sqlite3_exec(R.w->db, "SAVEPOINT t6", NULL, NULL, NULL) == SQLITE_OK &&
+                   sqlite3_exec(R.w->db, sql, NULL, NULL, NULL) == SQLITE_OK &&
+                   sqlite3_changes(R.w->db) == 1, "one block row removed");
+            RCHECK(nodus_storage_rows_build(R.w, &q, true, 7, &fr, &lr, &ec, em,
+                                            sizeof(em)) == -1 && !fr &&
+                   ec == NODUS_ERR_NOT_FOUND, "a missing block: NOT_FOUND (%d)", ec);
+            RCHECK(sqlite3_exec(R.w->db, "ROLLBACK TO t6", NULL, NULL, NULL) == SQLITE_OK &&
+                   sqlite3_exec(R.w->db, "RELEASE t6", NULL, NULL, NULL) == SQLITE_OK,
+                   "the row is back");
+        }
+        if (!rt_bad) printf("T4 ok: table 6 on the restored database\n");
     }
 
     free(st.p);

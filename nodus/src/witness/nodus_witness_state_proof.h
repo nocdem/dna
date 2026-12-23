@@ -3,7 +3,8 @@
  * @brief HF-9 WP6 - the state proof service `dnac_state_proof` (plan
  *        docs/plans/approved/2026-11-04-hf9.md §10.2, §10.3, §10.4).
  *
- * WHAT IT ANSWERS. For a leg (1..8, plan §4.2) and 1..128 canonical keys: the
+ * WHAT IT ANSWERS. For a leg (1..15: plan §4.2 legs 1..8, HF-10 legs 9..13,
+ * HF-11 legs 14..15, NODUS_STATE_PROOF_LEGS) and 1..128 canonical keys: the
  * batch proof of §10.2 (the union of the per-key trie nodes, ascending by
  * SHA3-512 digest, one result per key in request order) and the composition
  * proof of §10.3 from the leg root up to the AppHash of header h + 1, h = the
@@ -24,22 +25,29 @@
  * apply: no root, validity, vote or block reads this service, and nothing it
  * keeps reaches one.
  *
- * ADMISSION. One node-wide limiter, whoever asks: above it, or when every
- * reader is busy, the answer is NODUS_ERR_RATE_LIMITED at once, BEFORE any
- * store read, with no queue (the dnac_light_block precedent, decision
+ * ADMISSION. One node-wide limiter: above it, or when every reader is busy,
+ * the answer is NODUS_ERR_RATE_LIMITED at once, BEFORE any store read, with
+ * no queue (the dnac_light_block precedent, decision
  * docs/plans/decisions/2026-10-16-dnac-light-block-rpc.md:8-14: "the bound is
  * NODE-WIDE ... above that it answers NODUS_ERR_RATE_LIMITED before reading
  * the store"). The light block's 4 per second belongs to that endpoint and
- * is not reused.
+ * is not reused. In front of the limiter the witness's fair admission
+ * (nodus_witness_handlers.h, plan docs/plans/approved/2026-12-23-light-
+ * storage-node.md §5.11) splits the total between members of the storage set
+ * and everyone else, gives each member its own limit counted by its key, and
+ * keeps the last idle reader for members (nodus_state_proof_submit_ex).
  *
- * THE NUMERIC LIMITS ARE NOT SET HERE. Plan §17: "the proof service's
- * numeric limits - node-wide rate, number of reader threads, per-request work
- * bound. No operator sentence sets them ... WP6 measures the worst-case build
- * cost per leg ...; the measured values and the proposed limits then go to
- * the operator. Until then the service is not enabled on a live node." So
- * there is NO production literal, NO config key and NO default: the service
- * is created only through nodus_state_proof_service_new with explicit limits
- * (tests do); a witness without one answers every `dnac_state_proof` request
+ * THE NUMERIC LIMITS. Plan §17 of the HF-9 plan: "the proof service's numeric
+ * limits - node-wide rate, number of reader threads, per-request work bound.
+ * No operator sentence sets them ... the measured values and the proposed
+ * limits then go to the operator. Until then the service is not enabled on a
+ * live node." The light storage plan §5.11 gives the starting values (2
+ * readers, 2 a second) and keeps the service OFF on live nodes until the
+ * operator sets the measured ones. So the production build carries a start
+ * with those COMPILED limits and NO configuration key, behind one constant:
+ * NODUS_STATE_PROOF_PRODUCTION_ENABLED, 0 until the operator sets the
+ * measured limits (nodus_witness_state_proof_ensure). While it is 0 a witness
+ * without a service answers every `dnac_state_proof` request
  * NODUS_ERR_RATE_LIMITED before any read - the admission rule above with a
  * limit of zero. A limit of zero readers or zero rate is the same answer.
  *
@@ -83,7 +91,8 @@ extern "C" {
 
 /** A decoded, validated request. */
 typedef struct {
-    int      leg;                           /* 1..13 (9..13: generation >= 7) */
+    int      leg;                           /* 1..15 (9..13: generation >= 7;
+                                             * 14..15: generation >= 8)       */
     size_t   n_keys;                                     /* 1..128          */
     size_t   key_len[NODUS_STATE_PROOF_MAX_KEYS];
     uint8_t  keys[NODUS_STATE_PROOF_MAX_KEYS][NODUS_STATE_PROOF_KEY_MAX];
@@ -91,8 +100,9 @@ typedef struct {
 
 /** Decode and validate the request frame (the T2 query map, "a": {"leg":
  *  uint, "keys": array of bstr}; every key exactly once, an unknown key is
- *  skipped): leg 1..8; 1..128 keys, no duplicate; key length 64 for legs
- *  1/2/3/5, 3..36 for leg 4, 8 for legs 6/7/8 (plan §10.2, A11 / F-19).
+ *  skipped): leg 1..15; 1..128 keys, no duplicate; key length 64 for legs
+ *  1/2/3/5 and 9/11/12, 3..36 for leg 4, 8 for legs 6/7/8, 128 for leg 10, 9
+ *  for leg 13, 12 / 76 for legs 14 / 15 (plan §10.2, A11 / F-19; key_len_ok).
  *  @return 0, or -1 with err_code NODUS_ERR_PROTOCOL_ERROR and a message. */
 int nodus_state_proof_request_decode(const uint8_t *payload, size_t len,
                                      nodus_state_proof_req_t *out,
@@ -142,6 +152,16 @@ typedef struct nodus_state_proof_service nodus_state_proof_service_t;
 typedef struct {
     unsigned readers;        /* reader threads; 0 = not enabled              */
     unsigned rate_per_sec;   /* node-wide builds per second; 0 = not enabled */
+    /** Answers the node-wide bucket holds at once (the sustained rate stays
+     *  rate_per_sec); 0 = rate_per_sec, the old behaviour. The fair admission
+     *  in front of the service (nodus_witness_handlers.h) divides the node's
+     *  answers into a members' part and a strangers' part; the node-wide
+     *  bucket must hold at least the SUM of their bursts, or strangers (their
+     *  own part plus the part they may borrow) can empty it while the members'
+     *  bucket still holds an answer, and a member is refused there although
+     *  plan §5.11 promises it one ("the bucket holds at least 2 answers, so a
+     *  member that arrives suddenly still finds one"). */
+    unsigned burst;
 } nodus_state_proof_limits_t;
 
 /** Start the service on the database `db_path` with explicit limits: one
@@ -176,11 +196,29 @@ nodus_state_proof_service_counters(nodus_state_proof_service_t *svc);
  *  poll callback with the answer.
  *  @return 0 handed to a reader (the answer comes through poll); -1 refused
  *  at once, err_code = NODUS_ERR_PROTOCOL_ERROR or NODUS_ERR_RATE_LIMITED. */
-#define NODUS_STATE_PROOF_TAG_MAX  64u
+/* 2816 bytes: the tag of a request from a transport that has no identity of
+ * its own (the combined node's client port) carries the session's public key
+ * and token, as the read service's does (NODUS_READ_SVC_TAG_MAX). */
+#define NODUS_STATE_PROOF_TAG_MAX  2816u
 int nodus_state_proof_submit(nodus_state_proof_service_t *svc, int64_t now_ns,
                              const uint8_t *payload, size_t len,
                              uint32_t txn_id, const void *tag, size_t tag_len,
                              int *err_code, char *err_msg, size_t err_cap);
+
+/** The same, for a request that must leave `keep_idle` readers idle: it is
+ *  handed off only while MORE than `keep_idle` readers hold no job (RATE_
+ *  LIMITED otherwise, and the limiter's token is not spent). A stranger passes
+ *  1, a member 0 (light storage plan §5.11: "strangers never take the last
+ *  free reader thread"). nodus_state_proof_submit is this with 0. */
+int nodus_state_proof_submit_ex(nodus_state_proof_service_t *svc,
+                                int64_t now_ns, const uint8_t *payload,
+                                size_t len, uint32_t txn_id, const void *tag,
+                                size_t tag_len, unsigned keep_idle,
+                                int *err_code, char *err_msg, size_t err_cap);
+
+/** Readers that hold no job right now (0 for NULL or a service without
+ *  readers). */
+unsigned nodus_state_proof_service_idle(nodus_state_proof_service_t *svc);
 
 /** A finished answer: `frame` (malloc'd, ownership passes to the callee) is
  *  the response frame, or NULL with err_code / err_msg when the build
@@ -219,12 +257,49 @@ void nodus_state_proof_service_free(nodus_state_proof_service_t *svc,
 struct nodus_tcp_conn;
 
 /** Enable the service of witness `w` with explicit limits on `w`'s own
- *  database file (a private read-only connection per reader). Nothing in the
- *  tree calls this in production: plan §17 holds the limits for the
- *  operator. @return 0, -1 (already enabled, an in-memory database, or a
- *  start failure). */
+ *  database file (a private read-only connection per reader). The production
+ *  start is nodus_witness_state_proof_ensure below; plan §17 of the HF-9 plan
+ *  holds the limits for the operator. @return 0, -1 (already enabled, an
+ *  in-memory database, or a start failure). */
 int nodus_witness_state_proof_enable(nodus_witness_t *w,
                                      const nodus_state_proof_limits_t *limits);
+
+/** The production switch (light storage plan §5.11 item 2). 0 until the
+ *  operator sets the measured limits: with 0 nothing starts and every request
+ *  stays RATE_LIMITED. Not a configuration key. */
+#ifndef NODUS_STATE_PROOF_PRODUCTION_ENABLED
+#define NODUS_STATE_PROOF_PRODUCTION_ENABLED  0
+#endif
+/** The compiled starting limits of the production start (plan §5.11, "The
+ *  limits": proofs 2 readers, 2 a second); the operator replaces them with the
+ *  measured ones before the switch above is set. */
+#ifndef NODUS_STATE_PROOF_PRODUCTION_READERS
+#define NODUS_STATE_PROOF_PRODUCTION_READERS  2u
+#endif
+#ifndef NODUS_STATE_PROOF_PRODUCTION_RATE
+#define NODUS_STATE_PROOF_PRODUCTION_RATE     2u
+#endif
+/** The node-wide bucket's burst: the members' burst 2 plus the strangers' burst
+ *  1 of the fair admission (NODUS_ADM_PROOF_MEMBER_BURST +
+ *  NODUS_ADM_PROOF_STRANGER_BURST; a _Static_assert in nodus_witness_handlers.c
+ *  keeps them together). The sustained rate is still 2 a second. */
+#ifndef NODUS_STATE_PROOF_PRODUCTION_BURST
+#define NODUS_STATE_PROOF_PRODUCTION_BURST    3u
+#endif
+
+/** The loop's per-pass start (nodus_witness_tick): with the production switch
+ *  set and the chain database open and file-backed, start the service with
+ *  the compiled limits, and restart it when the database handle is replaced
+ *  (the readers hold connections to the old file; one attempt per handle).
+ *  With the switch at 0 it does nothing. NULL-safe. */
+void nodus_witness_state_proof_ensure(nodus_witness_t *w);
+
+/** The same with the limits given: what the production start runs with the
+ *  compiled ones, and what tests and the measurement call. @return 1 running,
+ *  0 not running (no database, in memory, a start already failed on this
+ *  handle). */
+int nodus_witness_state_proof_ensure_with(
+        nodus_witness_t *w, const nodus_state_proof_limits_t *limits);
 
 /** 1 when the witness has a service (the handler then reads the clock). */
 int nodus_witness_state_proof_enabled(const nodus_witness_t *w);
@@ -238,6 +313,17 @@ void nodus_witness_state_proof_handle(nodus_witness_t *w,
                                       struct nodus_tcp_conn *conn,
                                       const uint8_t *payload, size_t len,
                                       uint32_t txn_id, int64_t now_ns);
+
+/** The same, leaving `keep_idle` readers idle (nodus_state_proof_submit_ex).
+ *  The connection is found again for the answer by the transport's own
+ *  identity (generation or IPC serial) or, on the combined node whose client
+ *  port carries none, by the session handle the dispatcher handed over
+ *  (w->req_sess_pk / req_sess_token, through host->find_session_conn). */
+void nodus_witness_state_proof_handle_ex(nodus_witness_t *w,
+                                         struct nodus_tcp_conn *conn,
+                                         const uint8_t *payload, size_t len,
+                                         uint32_t txn_id, int64_t now_ns,
+                                         unsigned keep_idle);
 
 /** Who asked: the transport, the slot, the session generation and the serial
  *  the witness IPC listener stamps into conn->user_data at accept (the IPC

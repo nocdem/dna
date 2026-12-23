@@ -116,6 +116,25 @@ nodus_stprobe_code_t nodus_witness_stprobe_serve(
         uint64_t E, uint64_t now_wall_ms,
         uint8_t *out, size_t cap, size_t *len_out);
 
+/** The eligible segments of `fp` at epoch H (nodus_witness_storage_eligible_
+ *  segments), k ascending, in a list sized by the data: no cap, so no number of
+ *  segments makes the probe fail (light storage plan D-4; operator 2026-10-21,
+ *  K29 Q4 "Olmaz bu"). `*ks_out` is malloc'd by this call (NULL when the list
+ *  is empty); free it with free().
+ *  @return 0 / 1 no storage_set(H) / -1 fault. */
+int nodus_witness_stprobe_eligible_alloc(nodus_witness_t *w, uint64_t H,
+                                         const uint8_t fp[64],
+                                         uint64_t **ks_out, size_t *n_out);
+
+/** TEST SEAM: one sending pass of the reporter (the very function the tick
+ *  runs, with a recorder in place of the p2p send) over `n` PENDING targets (n
+ *  at most NODUS_STPROBE_SENDS_PER_TICK) whose first slots are `slots[]`, in
+ *  epoch H at committed tip `tip`. `sent_out[i]` = 1 when target i left.
+ *  @return how many left. */
+size_t nodus_witness_stprobe_test_sending_pass(uint64_t H, const uint64_t *slots,
+                                               size_t n, uint64_t tip,
+                                               uint8_t *sent_out);
+
 /** Is a STORAGE_REPORT for (epoch_start H, seat) committed
  *  (v2_storage_reports)? Read-only. Exported for dnac_node_duties.
  *  @return 1 committed / 0 not / -1 fault (or H above INT64_MAX). */

@@ -118,8 +118,8 @@ extern "C" {
 #define NODUS_STFETCH_TIMEOUT_MS     10000
 /** After a full round of peers without progress. ⚠ NOT GROUNDED. */
 #define NODUS_STFETCH_RETRY_MS       30000
-/** The most must-hold segments computed (the probe's bound). */
-#define NODUS_STHOLD_MAX_SEGS        NODUS_STPROBE_MAX_SEGS
+/* There is no cap on the must-hold list: it is sized by the data (light
+ * storage plan D-4; operator 2026-10-21, K29 Q4 "Olmaz bu"). */
 
 /** This node's segment directory: <data_path>/<segment_dir or
  *  NODUS_SEG_DIR_DEFAULT>. @return 0 / -1 (no data path, a segment_dir
@@ -132,6 +132,17 @@ int nodus_witness_sthold_dir(nodus_witness_t *w, char *out, size_t cap);
 int nodus_witness_sthold_must_hold(nodus_witness_t *w, uint64_t H,
                                    const uint8_t me[64], uint64_t *ks,
                                    size_t cap, size_t *n_out);
+/* When the list is longer than `cap` the function writes the first `cap`
+ * entries, returns -1 and sets *n_out to the FULL count (0 on any other
+ * fault), so a caller can size a second call - which is what
+ * nodus_witness_sthold_must_hold_alloc does. */
+
+/** The same list in a buffer sized by the data: `*ks_out` is malloc'd by this
+ *  call (NULL when the list is empty), free it with free().
+ *  @return 0 / 1 no storage_set(H) / -1 fault. */
+int nodus_witness_sthold_must_hold_alloc(nodus_witness_t *w, uint64_t H,
+                                         const uint8_t me[64],
+                                         uint64_t **ks_out, size_t *n_out);
 
 /** Delete the files of every published segment in `dir` that `me` must
  *  not hold at epoch H (header "MUST HOLD"). Nothing is deleted unless

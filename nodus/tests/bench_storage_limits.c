@@ -1,0 +1,1252 @@
+/**
+ * @file nodus/tests/bench_storage_limits.c
+ * @brief T5 of the light storage node plan (package 3): the MEASUREMENT of the
+ *        4001 limits - not a test, it asserts nothing and prints numbers.
+ *
+ * Plan docs/plans/approved/2026-12-23-light-storage-node.md §5.11 ("The
+ * limits", "What a proof costs"), §10 row T5. The measured values and the
+ * members' part go to the operator before release A; the starting values the
+ * program runs with are the ones of nodus_witness_handlers.h (-D overridable).
+ *
+ * ── TWO MODES ───────────────────────────────────────────────────────────
+ *  legs   For each leg 1..15 the time of nodus_state_proof_build with 128
+ *         ABSENT keys of the leg's key shape (a worst case of the proof's own
+ *         work: every key walks a path to its absence), on a private read-only
+ *         context, repeated --repeat times: min / median / max in ms. It needs
+ *         a generation-8 database (--db PATH, a COPY of a node's or of the
+ *         harness's database: the program opens it read-only but a copy is
+ *         the rule), because the legs 5 to 15 exist only there. With
+ *         --grow-replay R it first writes R rows into the copy's v2_replay
+ *         table (the table every proof reads whole to build its root, plan
+ *         §5.11) - so the copy must be writable and disposable. Run it with the
+ *         copy as it is and again with --grow-replay 1000000 for "live" and
+ *         "grown".
+ *  load   The admission under competition. A witness over a database (a
+ *         fixture of --members members with their keys, or --db PATH with its
+ *         own members taken from its sets) serves the real handlers on its
+ *         loop thread; --active member threads run the refresh a light node
+ *         runs (table 1, 2, 3, 4, then 128 registry rows, 128 keys, and a proof
+ *         of leg 5 for those 128 keys) in a loop, each as a different member
+ *         key; --strangers threads ask as fast as the answers come, each with a
+ *         key of its own that is in no set. --mode split reaches the loop
+ *         through the witness's unix socket and the ipc_hello preface (the real
+ *         nodus_witness_ipc listener and handlers; the session key is
+ *         conn->peer_id); --mode combined reaches it the way the combined node
+ *         does, nodus_witness_dispatch_dnac_session with the session key in
+ *         w->req_sess_pk and the connection found again by host->find_session_conn
+ *         (a unix socket stands for the client port). Printed per class:
+ *         requests, answers, RATE_LIMITED, other errors, latency p50 / p95 /
+ *         max, and per member refresh: how long it took and how many refusals
+ *         it met. The admission counters and the read service's counters close
+ *         the report.
+ *
+ * ── THE EXACT COMMANDS (Main runs them; on deus-linux under /ai/nodus) ──
+ *   cd <build> && make bench_storage_limits
+ *   # proof cost per leg, live size and grown (a COPY of a generation-8 db):
+ *   ./bench_storage_limits legs --db /ai/nodus/<copy>/chain.db --repeat 5
+ *   ./bench_storage_limits legs --db /ai/nodus/<copy>/chain.db --repeat 5 --grow-replay 1000000
+ *   # admission, split node, 5 and 1024 members, strangers competing:
+ *   ./bench_storage_limits load --mode split --members 5    --active 5   --strangers 16 --seconds 60
+ *   ./bench_storage_limits load --mode split --members 1024 --active 64  --strangers 16 --seconds 60
+ *   # the same on the combined node:
+ *   ./bench_storage_limits load --mode combined --members 5    --active 5  --strangers 16 --seconds 60
+ *   ./bench_storage_limits load --mode combined --members 1024 --active 64 --strangers 16 --seconds 60
+ *   # a grown v2_replay table in the load (the proofs then cost what a live
+ *   # node's cost; needs a generation-8 --db copy, the fixture has no tries):
+ *   ./bench_storage_limits load --mode split --db /ai/nodus/<copy>/chain.db --active 32 --strangers 16 --seconds 60 --grow-replay 1000000
+ *   # the T5 cases beyond the plain load (each an option of `load`):
+ *   #   strangers getting the members' unused part (no member asks at all):
+ *   ./bench_storage_limits load --mode split --members 5 --strangers-only --strangers 16 --seconds 30
+ *   #   all session places taken (960 idle sessions held open at the witness, split only):
+ *   ./bench_storage_limits load --mode split --members 5 --active 5 --strangers 16 --idle-sessions 960 --seconds 60
+ *   #   one node down (the node serves nothing for 15 s from a third of the run):
+ *   ./bench_storage_limits load --mode split --members 5 --active 5 --strangers 16 --outage 15 --seconds 60
+ *   #   an epoch boundary (the member set changes at second 20: half leave, up to 4 strangers join):
+ *   ./bench_storage_limits load --mode split --members 1024 --active 64 --strangers 16 --boundary-at 20 --seconds 60
+ *   #   paging of the tables in the refresh (the member tables are small; force pages of 100 rows):
+ *   ./bench_storage_limits load --mode split --members 1024 --active 16 --strangers 4 --page-rows 100 --seconds 30
+ *   Options: --readers N (read service, default 4) --queue N (default 64)
+ *   --proof-readers N --proof-rate N (default 2 and 2, the plan's starting
+ *   values) --seconds T (default 20) --no-proofs. Every number is a whole
+ *   decimal of at least 1 (--active and --strangers: at least 0); anything
+ *   else, --repeat 0 included, is refused.
+ *
+ * ── WHAT IS AND IS NOT PRODUCED ─────────────────────────────────────────
+ *  - A refresh counts as complete only when every page was read (`more` false),
+ *    every answer decoded and none was an error; error answers are counted in
+ *    "other" and as FAILED refreshes, apart from RATE_LIMITED refusals.
+ *  - A refresh asks for a light block too (plan §5.2), but this program has no
+ *    consensus node: the handler answers NOT_FOUND before its admission, so the
+ *    light block path and its admission are NOT measured; the count of such
+ *    answers is printed. Measuring it needs a node with a block store.
+ *  - "legs" and "load --db" refuse to time anything unless a proof was really
+ *    produced and verified (the build verifies the batch and the composition
+ *    before it answers; the frame is then decoded and must carry one result per
+ *    key and a composition). --grow-replay changes a table that is part of the
+ *    committed root, so on the DISPOSABLE copy the tip row's global_root is
+ *    rewritten to the root the grown tables compose to (the service's own
+ *    comparison partner): the proof is complete and verifies, its AppHash is not
+ *    the chain's.
+ *  - "one node down" is the NODE's silence (nothing is polled for the window);
+ *    what the light client does meanwhile (another provider) is its program's,
+ *    so what is measured is the recovery and the backlog, not the client's
+ *    fallback. The 960 places are the core server's and are tested (E of
+ *    test_fair_admission.c); --idle-sessions loads the witness with that many
+ *    held sockets.
+ *
+ * ── WHAT IT DOES NOT COVER ──────────────────────────────────────────────
+ *  The fixture database has NO tries, so with a fixture the proofs are off and
+ *  proof timings come from --db only; its row answers are real. A warm cache is
+ *  the normal state of SQLite here; cold numbers need a fresh process and a
+ *  dropped page cache. The strangers are slower than the limit only if
+ *  --strangers is small: the stranger count is a parameter, report it with the
+ *  numbers. The T5 cases of the plan - strangers getting the members' unused
+ *  part, all places taken, one node down, a boundary - are the options below
+ *  and what each one is and is not is stated under "WHAT IS AND IS NOT
+ *  PRODUCED".
+ *
+ * ── LEFT BEHIND ─────────────────────────────────────────────────────────
+ *  load with a fixture: /tmp/bench_storage_limits_XXXXXX, removed at exit.
+ *  Nothing else is written; --grow-replay writes into the copy it is given.
+ */
+
+#include "witness/nodus_witness_v2_storage.h"
+#include "witness/nodus_witness.h"
+#include "witness/nodus_witness_db.h"
+#include "witness/nodus_witness_handlers.h"
+#include "witness/nodus_witness_host.h"
+#include "witness/nodus_witness_ipc.h"
+#include "witness/nodus_witness_read_svc.h"
+#include "witness/nodus_witness_state_proof.h"
+#include "witness/nodus_witness_roots_v2.h"      /* the proof legs (reanchor) */
+#include "witness/nodus_witness_v2_produce.h"   /* nodus_witness_v2_tip_height */
+#include "witness/nodus_witness_v2_schema.h"
+#include "nodus/nodus.h"
+#include "protocol/nodus_cbor.h"
+#include "protocol/nodus_tier2.h"
+#include "transport/nodus_tcp.h"
+
+#include "dnac/dnac.h"
+#include "dnac/ledger_roots_v2.h"
+#include "crypto/hash/qgp_sha3.h"
+
+#include <dirent.h>
+#include <pthread.h>
+#include <sqlite3.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define E_LEN  ((uint64_t)DNAC_EPOCH_LENGTH)
+
+static int64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static int cmp_i64(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void rmrf(const char *path) {
+    DIR *d = opendir(path);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            char c[512];
+            struct stat st;
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            snprintf(c, sizeof(c), "%s/%s", path, e->d_name);
+            if (lstat(c, &st) == 0) {
+                if (S_ISDIR(st.st_mode)) rmrf(c); else (void)unlink(c);
+            }
+        }
+        closedir(d);
+        (void)rmdir(path);
+    } else {
+        (void)unlink(path);
+    }
+}
+
+/* ── options ─────────────────────────────────────────────────────────── */
+
+typedef struct {
+    const char *cmd, *mode, *db;
+    unsigned members, active, strangers, readers, queue, proof_readers,
+             proof_rate, seconds, repeat;
+    uint64_t grow_replay;
+    int no_proofs;
+    unsigned idle_sessions;    /* split: extra idle sessions held open        */
+    unsigned outage;           /* seconds the loop does not serve, mid-run     */
+    unsigned boundary_at;      /* second at which the member set changes (0 = never) */
+    unsigned page_rows;        /* rows per page of tables 1..4 (0 = the byte ceiling) */
+} opts_t;
+
+/* A whole decimal number of at least `min` (and at most `max`): anything else
+ * (empty, a sign, trailing text, 0 where 1 is the least) is refused, never
+ * read as 0 (atoi) and never used as a divisor or a loop bound. */
+static int num(const char *v, uint64_t min, uint64_t max, uint64_t *out) {
+    char *end = NULL;
+    unsigned long long x;
+    if (!v || !*v || *v == '-' || *v == '+') return -1;
+    x = strtoull(v, &end, 10);
+    if (*end || x < min || x > max) return -1;
+    *out = x;
+    return 0;
+}
+
+static int parse(int argc, char **argv, opts_t *o) {
+    memset(o, 0, sizeof(*o));
+    o->mode = "split"; o->members = 5; o->active = 5; o->strangers = 4;
+    o->readers = 4; o->queue = 64; o->proof_readers = 2; o->proof_rate = 2;
+    o->seconds = 20; o->repeat = 5;
+    if (argc < 2) return -1;
+    o->cmd = argv[1];
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        const char *v = i + 1 < argc ? argv[i + 1] : NULL;
+        uint64_t x = 0;
+        if (!strcmp(a, "--no-proofs")) { o->no_proofs = 1; continue; }
+        if (!strcmp(a, "--strangers-only")) { o->active = 0; continue; }   /* the members' part unused */
+        if (!v) return -1;
+        if (!strcmp(a, "--mode")) o->mode = v;
+        else if (!strcmp(a, "--db")) o->db = v;
+        else if (!strcmp(a, "--members")) { if (num(v, 1, 1024, &x)) return -1; o->members = (unsigned)x; }
+        else if (!strcmp(a, "--active")) { if (num(v, 0, 4096, &x)) return -1; o->active = (unsigned)x; }
+        else if (!strcmp(a, "--strangers")) { if (num(v, 0, 4096, &x)) return -1; o->strangers = (unsigned)x; }
+        else if (!strcmp(a, "--readers")) { if (num(v, 1, 256, &x)) return -1; o->readers = (unsigned)x; }
+        else if (!strcmp(a, "--queue")) { if (num(v, 1, 65536, &x)) return -1; o->queue = (unsigned)x; }
+        else if (!strcmp(a, "--proof-readers")) { if (num(v, 1, 256, &x)) return -1; o->proof_readers = (unsigned)x; }
+        else if (!strcmp(a, "--proof-rate")) { if (num(v, 1, 100000, &x)) return -1; o->proof_rate = (unsigned)x; }
+        else if (!strcmp(a, "--seconds")) { if (num(v, 1, 86400, &x)) return -1; o->seconds = (unsigned)x; }
+        else if (!strcmp(a, "--repeat")) { if (num(v, 1, 1000000, &x)) return -1; o->repeat = (unsigned)x; }
+        else if (!strcmp(a, "--grow-replay")) { if (num(v, 1, 1ull << 40, &x)) return -1; o->grow_replay = x; }
+        else if (!strcmp(a, "--idle-sessions")) { if (num(v, 1, 1000, &x)) return -1; o->idle_sessions = (unsigned)x; }
+        else if (!strcmp(a, "--outage")) { if (num(v, 1, 86400, &x)) return -1; o->outage = (unsigned)x; }
+        else if (!strcmp(a, "--boundary-at")) { if (num(v, 1, 86400, &x)) return -1; o->boundary_at = (unsigned)x; }
+        else if (!strcmp(a, "--page-rows")) { if (num(v, 1, 1000000, &x)) return -1; o->page_rows = (unsigned)x; }
+        else return -1;
+        i++;
+    }
+    return 0;
+}
+
+static int grow_replay(sqlite3 *db, uint64_t rows) {
+    sqlite3_stmt *st = NULL;
+    if (!rows) return 0;
+    if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) return -1;
+    if (sqlite3_prepare_v2(db, "INSERT INTO v2_replay (tx_id, intent_id, "
+            "expiry_height) VALUES (?1, ?2, ?3)", -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    for (uint64_t i = 0; i < rows; i++) {
+        uint8_t a[64], b[64], pre[16] = "bench-replay";
+        for (int j = 0; j < 4; j++) pre[12 + j] = (uint8_t)(i >> (8 * j));
+        (void)qgp_sha3_512(pre, 16, a);
+        pre[0] ^= 0xFF;
+        (void)qgp_sha3_512(pre, 16, b);
+        sqlite3_reset(st);
+        sqlite3_bind_blob(st, 1, a, 64, SQLITE_STATIC);
+        sqlite3_bind_blob(st, 2, b, 64, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 3, (sqlite3_int64)(1 + i));
+        if (sqlite3_step(st) != SQLITE_DONE) { sqlite3_finalize(st); return -1; }
+    }
+    sqlite3_finalize(st);
+    return sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
+}
+
+/* v2_replay is one leaf of the committed global root (plan §5.11: every proof
+ * reads the whole table to build its root). Growing it makes the table's root
+ * differ from the AppHash committed in the tip row, and the service then
+ * refuses to build ("the legs do not compose to the committed AppHash"). On
+ * the DISPOSABLE copy this program is given, the tip row's global_root is
+ * rewritten to the root the grown tables now compose to (the legs' own
+ * computation, nodus_witness_proof_legs_load - the service's comparison
+ * partner), the way test_hf9_proof_service.c anchors its fixtures. The proof
+ * built afterwards is therefore complete and verifies; its AppHash is not the
+ * chain's, which a timing measurement does not need. @return 0 / -1. */
+static int reanchor(sqlite3 *db)
+{
+    nodus_witness_t *w = calloc(1, sizeof(*w));
+    nodus_witness_proof_legs_t legs;
+    sqlite3_stmt *st = NULL;
+    uint64_t tip = 0;
+    int rc = -1;
+    if (!w) return -1;
+    w->db = db;
+    memset(&legs, 0, sizeof(legs));
+    if (nodus_witness_v2_tip_height(w, &tip) == 0 && tip > 0 &&
+        nodus_witness_proof_legs_load(w, &legs) == 0 &&
+        sqlite3_prepare_v2(db, "UPDATE v2_blocks SET global_root = ?1 "
+                           "WHERE global_height = ?2", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_blob(st, 1, legs.global_root, 64, SQLITE_STATIC);
+        sqlite3_bind_int64(st, 2, (sqlite3_int64)tip);
+        if (sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(db) == 1) rc = 0;
+        sqlite3_finalize(st);
+    }
+    nodus_witness_proof_legs_free(&legs);
+    free(w);
+    return rc;
+}
+
+/* ── legs ────────────────────────────────────────────────────────────── */
+
+static size_t leg_key_len(int leg) {
+    switch (leg) {
+    case 4: return 36;
+    case 6: case 7: case 8: return 8;
+    case 10: return 128;
+    case 13: return 9;
+    case 14: return 12;
+    case 15: return 76;
+    default: return 64;
+    }
+}
+
+static int run_legs(const opts_t *o) {
+    if (!o->db) { fprintf(stderr, "legs needs --db PATH (a generation-8 copy)\n"); return 2; }
+    if (o->grow_replay) {
+        sqlite3 *db = NULL;
+        if (sqlite3_open_v2(o->db, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK ||
+            grow_replay(db, o->grow_replay) != 0 || reanchor(db) != 0) {
+            fprintf(stderr, "cannot grow v2_replay in %s and bring the copy to a "
+                    "consistent committed state\n", o->db);
+            if (db) sqlite3_close(db);
+            return 2;
+        }
+        sqlite3_close(db);
+        printf("v2_replay grown by %llu rows, tip row re-anchored\n",
+               (unsigned long long)o->grow_replay);
+    }
+    nodus_witness_t *ctx = nodus_state_proof_ctx_open(o->db);
+    if (!ctx) { fprintf(stderr, "cannot open %s read-only\n", o->db); return 2; }
+    int failed = 0;
+    printf("%-4s %-9s %-9s %-9s %s\n", "leg", "min_ms", "median_ms", "max_ms", "result");
+    for (int leg = 1; leg <= NODUS_STATE_PROOF_LEGS; leg++) {
+        nodus_state_proof_req_t *req = calloc(1, sizeof(*req));
+        int64_t *t = calloc(o->repeat ? o->repeat : 1, sizeof(*t));
+        int ec = 0;
+        char em[96] = "";
+        size_t rc_ok = 0;
+        if (!req || !t) return 2;
+        req->leg = leg;
+        req->n_keys = NODUS_STATE_PROOF_MAX_KEYS;
+        for (size_t i = 0; i < req->n_keys; i++) {
+            uint8_t pre[8] = "bench-k";
+            req->key_len[i] = leg_key_len(leg);
+            pre[7] = (uint8_t)leg;
+            for (size_t j = 0; j < req->key_len[i]; j++)
+                req->keys[i][j] = (uint8_t)(pre[j % 8] * 31u + i * 7u + j);
+        }
+        for (unsigned r = 0; r < o->repeat; r++) {
+            uint8_t *frame = NULL;
+            size_t flen = 0;
+            nodus_state_proof_stats_t st;
+            int64_t t0 = now_ns();
+            int rc = nodus_state_proof_build(ctx, req, 1, &frame, &flen, &st, &ec,
+                                             em, sizeof(em));
+            t[r] = now_ns() - t0;
+            /* a time counts only for a proof that was really produced and
+             * verified: the build verifies the batch against its leg root and
+             * the composition against the committed AppHash before it returns
+             * 0 (nodus_witness_state_proof.h); the frame is then read by the
+             * client decoder, which must find one result per key and a
+             * composition. Anything else is a failure of the run. */
+            if (rc == 0) {
+                nodus_dnac_state_proof_t p;
+                if (nodus_dnac_state_proof_decode(frame, flen, req->n_keys, &p) == 0) {
+                    if (p.n_res == req->n_keys && p.n_cp >= 1) rc_ok++;
+                    nodus_dnac_state_proof_free(&p);
+                }
+            }
+            free(frame);
+        }
+        qsort(t, o->repeat, sizeof(*t), cmp_i64);
+        if (rc_ok == o->repeat) {
+            printf("%-4d %-9.1f %-9.1f %-9.1f %s\n", leg, t[0] / 1e6,
+                   t[o->repeat / 2] / 1e6, t[o->repeat - 1] / 1e6, "ok");
+        } else {
+            printf("%-4d %-9s %-9s %-9s FAILED: %zu of %u builds produced a "
+                   "verified proof (%s)\n", leg, "-", "-", "-", rc_ok, o->repeat,
+                   ec ? em : "decode");
+            failed++;
+        }
+        free(req);
+        free(t);
+    }
+    nodus_state_proof_ctx_close(ctx);
+    if (failed) {
+        fprintf(stderr, "%d leg(s) produced no verified proof: no time is reported "
+                "for them; the database must be a generation-8 copy whose "
+                "committed state is consistent\n", failed);
+        return 1;
+    }
+    return 0;
+}
+
+/* ── load ────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    uint8_t pk[DNAC_PUBKEY_SIZE];
+    uint8_t fp[64];
+    uint8_t tk[NODUS_SESSION_TOKEN_LEN];
+} ident_t;
+
+static nodus_witness_t *g_w;
+static ident_t *g_members;             /* the members' keys, ascending by fp */
+static size_t   g_nmem;
+static char     g_dir[64], g_sock[NODUS_TCP_UNIX_PATH_MAX];   /* short: a unix socket path is under 108 bytes */
+static _Atomic int g_stop;
+static opts_t   g_o;
+
+/* the combined node's stand-in for the client port */
+static nodus_tcp_t       g_front;
+static nodus_witness_host_t g_host;
+typedef struct { nodus_tcp_conn_t *conn; uint8_t pk[NODUS_PK_BYTES];
+                 uint8_t tk[NODUS_SESSION_TOKEN_LEN]; int set; } fsess_t;
+static fsess_t g_fs[NODUS_TCP_MAX_CONNS];
+
+static nodus_tcp_conn_t *host_find(void *ctx, const uint8_t pk[NODUS_PK_BYTES],
+                                   const uint8_t tk[NODUS_SESSION_TOKEN_LEN]) {
+    (void)ctx;
+    for (int i = 0; i < NODUS_TCP_MAX_CONNS; i++)
+        if (g_fs[i].set && g_fs[i].conn && !g_fs[i].conn->close_pending &&
+            !memcmp(g_fs[i].pk, pk, NODUS_PK_BYTES) &&
+            !memcmp(g_fs[i].tk, tk, NODUS_SESSION_TOKEN_LEN))
+            return g_fs[i].conn;
+    return NULL;
+}
+
+static void front_on_frame(nodus_tcp_conn_t *conn, const uint8_t *p, size_t len,
+                           void *ctx) {
+    (void)ctx;
+    fsess_t *s = &g_fs[conn->slot];
+    if (!s->set) {                      /* the first frame: {"pk","tk"} */
+        cbor_decoder_t d;
+        cbor_decoder_init(&d, p, len);
+        cbor_item_t m = cbor_decode_next(&d);
+        if (m.type != CBOR_ITEM_MAP || m.count != 2) return;
+        for (int i = 0; i < 2; i++) {
+            cbor_item_t k = cbor_decode_next(&d), v = cbor_decode_next(&d);
+            if (k.type != CBOR_ITEM_TSTR || v.type != CBOR_ITEM_BSTR) return;
+            if (k.tstr.ptr[0] == 'p' && v.bstr.len == NODUS_PK_BYTES)
+                memcpy(s->pk, v.bstr.ptr, NODUS_PK_BYTES);
+            else if (k.tstr.ptr[0] == 't' && v.bstr.len == NODUS_SESSION_TOKEN_LEN)
+                memcpy(s->tk, v.bstr.ptr, NODUS_SESSION_TOKEN_LEN);
+        }
+        s->conn = conn;
+        s->set = 1;
+        return;
+    }
+    nodus_tier2_msg_t msg;
+    memset(&msg, 0, sizeof(msg));
+    if (nodus_t2_decode(p, len, &msg) != 0) { nodus_t2_msg_free(&msg); return; }
+    nodus_witness_dispatch_dnac_session(g_w, conn, s->pk, s->tk, p, len,
+                                        msg.method, msg.txn_id);
+    nodus_t2_msg_free(&msg);
+}
+
+static void front_on_disconnect(nodus_tcp_conn_t *conn, void *ctx) {
+    (void)ctx;
+    memset(&g_fs[conn->slot], 0, sizeof(g_fs[conn->slot]));
+}
+
+/* BOUNDARY (--boundary-at S): at second S the member set changes the way an
+ * epoch boundary changes it: set(H + E) is frozen = the first half of the old
+ * members plus the first strangers (they JOIN and become members), a block at
+ * H + E is committed (the tip, a copy of the old tip's row so that the proofs'
+ * committed root still matches), and the admission reloads the members at its
+ * next refresh (at most a second later). Members that leave stay members for
+ * this epoch (set(H) U set(H-E)), as on the chain. Runs on the LOOP thread (the
+ * witness's own handle). */
+static nodus_tcp_t g_idle;                /* the idle sessions' one client */
+static void fail_run(const char *why);
+static int memcmp_64(const void *a, const void *b) { return memcmp(a, b, 64); }
+static int64_t g_t0_ns;
+static const ident_t *g_join[4];
+static size_t g_njoin;
+
+static void do_boundary(void) {
+    uint64_t tip = 0, H1;
+    size_t n = g_nmem / 2 ? g_nmem / 2 : 1, total = n + g_njoin;
+    uint8_t (*fps)[64] = malloc(total * 64);
+    uint8_t sh[64];
+    sqlite3_stmt *st = NULL;
+    char sql[640];
+    if (!fps || nodus_witness_v2_tip_height(g_w, &tip) != 0) { free(fps); fail_run("boundary: tip unreadable"); return; }
+    H1 = (tip / E_LEN) * E_LEN + E_LEN;
+    for (size_t i = 0; i < n; i++) memcpy(fps[i], g_members[i].fp, 64);
+    for (size_t i = 0; i < g_njoin; i++) memcpy(fps[n + i], g_join[i]->fp, 64);
+    qsort(fps, total, 64, memcmp_64);
+    if (dna_v2_storage_set_hash_lim(H1, (const uint8_t (*)[64])fps, total,
+                                    DNA_V2_STORAGE_SET_CAP, sh) != 0 ||
+        sqlite3_exec(g_w->db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(g_w->db, "INSERT INTO v2_storage_sets (epoch_start, "
+                           "set_hash, member_count) VALUES (?1, ?2, ?3)", -1, &st, NULL) != SQLITE_OK) {
+        free(fps);
+        fail_run("boundary: the new set cannot be written");
+        return;
+    }
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)H1);
+    sqlite3_bind_blob(st, 2, sh, 64, SQLITE_STATIC);
+    sqlite3_bind_int(st, 3, (int)total);
+    sqlite3_step(st);
+    sqlite3_finalize(st);
+    sqlite3_prepare_v2(g_w->db, "INSERT INTO v2_storage_set_members (epoch_start, "
+                       "node_fp, fail_streak, grace_until) VALUES (?1, ?2, 0, 0)", -1, &st, NULL);
+    for (size_t i = 0; i < total; i++) {
+        sqlite3_reset(st);
+        sqlite3_bind_int64(st, 1, (sqlite3_int64)H1);
+        sqlite3_bind_blob(st, 2, fps[i], 64, SQLITE_STATIC);
+        sqlite3_step(st);
+    }
+    sqlite3_finalize(st);
+    snprintf(sql, sizeof(sql),
+             "INSERT INTO v2_blocks (global_height, block_id, prev_block_id, epoch, "
+             "tx_root, domain_updates_root, domains_root, global_root, vset_hash, "
+             "tx_count) SELECT %llu, randomblob(64), block_id, epoch, tx_root, "
+             "domain_updates_root, domains_root, global_root, vset_hash, tx_count "
+             "FROM v2_blocks WHERE global_height = %llu",
+             (unsigned long long)H1, (unsigned long long)tip);
+    if (sqlite3_exec(g_w->db, sql, NULL, NULL, NULL) != SQLITE_OK ||
+        sqlite3_exec(g_w->db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+        fail_run("boundary: the new tip cannot be written");
+    else
+        printf("[%.1f s] boundary: set(%llu) = %zu old members + %zu joiners\n",
+               (double)(now_ns() - g_t0_ns) / 1e9, (unsigned long long)H1, n, g_njoin);
+    free(fps);
+}
+
+static void *loop_main(void *arg) {
+    nodus_witness_ipc_t *ipc = arg;
+    int boundary_done = 0;
+    while (!atomic_load(&g_stop)) {
+        const double el = (double)(now_ns() - g_t0_ns) / 1e9;
+        /* OUTAGE (--outage S): the node does not serve for S seconds from a third
+         * of the run: its sockets are not polled, so requests wait unanswered, as
+         * to a client whose node is down; what is measured is the recovery */
+        if (g_o.outage && el >= g_o.seconds / 3.0 && el < g_o.seconds / 3.0 + g_o.outage) {
+            usleep(5000);
+            continue;
+        }
+        if (g_o.boundary_at && !boundary_done && el >= g_o.boundary_at) {
+            boundary_done = 1;
+            do_boundary();
+        }
+        if (ipc) nodus_witness_ipc_poll(ipc, 2);
+        else nodus_tcp_poll(&g_front, 2);
+        nodus_witness_read_svc_tick(g_w);
+        nodus_witness_state_proof_poll(g_w);
+    }
+    return NULL;
+}
+
+/* per-class results */
+typedef struct {
+    _Atomic uint64_t sent, answered, limited, other;
+    pthread_mutex_t  mu;
+    int64_t         *lat;
+    size_t           n, cap;
+    int64_t         *refresh;          /* members: per refresh, ns */
+    uint64_t        *refresh_ref;      /* refusals met in it */
+    size_t           nr, rcap;
+} cls_t;
+static cls_t g_cls[2];                 /* 0 = members, 1 = strangers */
+
+/* A failed allocation of a result buffer stops the run with an error: the old
+ * buffer is KEPT (never overwritten by a failed realloc) and the run does not
+ * go on to report numbers it silently lost samples of. */
+static _Atomic int g_fail;
+static _Atomic uint64_t g_refresh_failed;      /* refreshes that met an error answer */
+static _Atomic uint64_t g_lb_unserved;         /* light blocks the harness cannot serve */
+
+static void fail_run(const char *why) {
+    if (!atomic_exchange(&g_fail, 1)) fprintf(stderr, "bench_storage_limits: %s - the run is stopped\n", why);
+    atomic_store(&g_stop, 1);
+}
+
+static void rec(cls_t *c, int64_t lat) {
+    pthread_mutex_lock(&c->mu);
+    if (c->n == c->cap) {
+        size_t nc = c->cap ? c->cap * 2 : 4096;
+        int64_t *nb = realloc(c->lat, nc * sizeof(*c->lat));
+        if (!nb) {
+            pthread_mutex_unlock(&c->mu);
+            fail_run("out of memory for the latency samples");
+            return;
+        }
+        c->lat = nb;
+        c->cap = nc;
+    }
+    c->lat[c->n++] = lat;
+    pthread_mutex_unlock(&c->mu);
+}
+
+typedef struct { int cls; unsigned idx; ident_t id; } th_t;
+
+typedef struct {
+    nodus_tcp_t tcp;
+    nodus_tcp_conn_t *c;
+    int reply;                 /* -1 none yet */
+    uint8_t *raw;              /* the last answer frame (a copy), or NULL */
+    size_t raw_len;
+} cli_t;
+
+/* the answer frame of a request: 0 answered, 1 RATE_LIMITED, 2 another error;
+ * the frame is kept for the caller to read (pages, proofs) */
+static void cli_on_frame(nodus_tcp_conn_t *c, const uint8_t *p, size_t len, void *ctx) {
+    cli_t *cl = ctx;
+    nodus_tier2_msg_t m;
+    (void)c;
+    memset(&m, 0, sizeof(m));
+    free(cl->raw);
+    cl->raw = malloc(len ? len : 1);
+    if (cl->raw) { memcpy(cl->raw, p, len); cl->raw_len = len; }
+    else cl->raw_len = 0;
+    if (!cl->raw)
+        cl->reply = 2;
+    else if (nodus_t2_decode(p, len, &m) == 0)
+        cl->reply = m.type == 'e' ? (m.error_code == NODUS_ERR_RATE_LIMITED ? 1 : 2) : 0;
+    else
+        cl->reply = 2;
+    nodus_t2_msg_free(&m);
+}
+
+static int cli_open(cli_t *cl, const ident_t *id, const char *sock, int split) {
+    uint8_t first[NODUS_PK_BYTES + 128];
+    cbor_encoder_t e;
+    memset(cl, 0, sizeof(*cl));
+    cl->reply = -1;
+    nodus_tcp_init(&cl->tcp, -1);
+    cl->tcp.on_frame = cli_on_frame;
+    cl->tcp.cb_ctx = cl;
+    cl->c = nodus_tcp_unix_connect(&cl->tcp, sock, NODUS_TCP_UNIX_UID_SELF);
+    if (!cl->c) return -1;
+    cbor_encoder_init(&e, first, sizeof(first));
+    cbor_encode_map(&e, split ? 3 : 2);
+    if (split) { cbor_encode_cstr(&e, "q"); cbor_encode_cstr(&e, NODUS_WITNESS_IPC_Q_HELLO); }
+    cbor_encode_cstr(&e, "pk"); cbor_encode_bstr(&e, id->pk, NODUS_PK_BYTES);
+    cbor_encode_cstr(&e, "tk"); cbor_encode_bstr(&e, id->tk, NODUS_SESSION_TOKEN_LEN);
+    return nodus_tcp_send(cl->c, first, cbor_encoder_len(&e));
+}
+
+static int cli_call(cli_t *cl, const uint8_t *frame, size_t len, int64_t *lat) {
+    int64_t t0 = now_ns();
+    cl->reply = -1;
+    if (nodus_tcp_send(cl->c, frame, len) != 0) return -1;
+    while (cl->reply < 0 && !atomic_load(&g_stop)) {
+        nodus_tcp_poll(&cl->tcp, 2);
+        if (now_ns() - t0 > 60LL * 1000000000LL) return -1;
+    }
+    *lat = now_ns() - t0;
+    return cl->reply < 0 ? -1 : cl->reply;
+}
+
+static void account(cls_t *c, int r, int64_t lat) {
+    atomic_fetch_add(&c->sent, 1);
+    if (r == 0) { atomic_fetch_add(&c->answered, 1); rec(c, lat); }
+    else if (r == 1) atomic_fetch_add(&c->limited, 1);
+    else atomic_fetch_add(&c->other, 1);
+}
+
+/* Send `buf` until it is served: a RATE_LIMITED answer is retried after a back-off, as a
+ * client does. -1 closed or stopped, 0 answered, 2 an error answer. `lb` marks a
+ * light block request: this program has no consensus node, so the handler answers it
+ * NOT_FOUND ("serves no version-3 chain") BEFORE its admission - counted apart
+ * (g_lb_unserved), neither a refresh failure nor a stranger-or-member error. */
+static int call_served(cli_t *cl, cls_t *c, const uint8_t *buf, size_t len,
+                       uint64_t *refusals, int lb) {
+    for (;;) {
+        int64_t lat = 0;
+        int r = cli_call(cl, buf, len, &lat);
+        if (r < 0) return -1;
+        if (r == 2 && lb) { atomic_fetch_add(&g_lb_unserved, 1); return 0; }
+        account(c, r, lat);
+        if (r != 1) return r;
+        (*refusals)++;
+        usleep(20000);                                  /* a client's own back-off */
+        if (atomic_load(&g_stop)) return -1;
+    }
+}
+
+/* One refresh of a light storage node (plan §5.2): a light block, tables 1..4
+ * read page by page until `more` is false, 128 registry rows, 128 keys, and a
+ * proof of leg 5 for the 128. It counts as COMPLETE only when every page was
+ * read and no answer was an error; an error makes it a failed refresh
+ * (g_refresh_failed) and the error is counted apart in the class's "other".
+ * @return -1 stopped, 0 complete, 1 failed. */
+static int one_refresh(cli_t *cl, const th_t *t, cls_t *c, uint32_t *txn) {
+    uint8_t buf[16384];
+    size_t len = 0;
+    const int64_t r0 = now_ns();
+    uint64_t refusals = 0;
+    uint8_t fps[128][64];
+    const size_t nfp = g_nmem < 128 ? g_nmem : 128;
+    int bad = 0, r;
+    for (size_t i = 0; i < nfp; i++) memcpy(fps[i], g_members[i].fp, 64);
+
+    if (nodus_dnac_light_block_request_encode((*txn)++, t->id.tk, 0, buf,
+                                              sizeof(buf), &len) == 0 &&
+        call_served(cl, c, buf, len, &refusals, 1) < 0)
+        return -1;
+
+    for (unsigned tbl = 1; tbl <= 4 && !bad; tbl++) {
+        uint8_t after[72];
+        size_t after_len = 0;
+        for (unsigned page = 0; page < 1000000; page++) {
+            nodus_dnac_storage_rows_t out;
+            if (nodus_dnac_storage_rows_request_encode(
+                    (*txn)++, t->id.tk, tbl, after_len ? after : NULL, after_len,
+                    NULL, 0, 0, buf, sizeof(buf), &len) != 0) { bad = 1; break; }
+            r = call_served(cl, c, buf, len, &refusals, 0);
+            if (r < 0) return -1;
+            if (r == 2 || nodus_dnac_storage_rows_decode(
+                    cl->raw, cl->raw_len, tbl, after_len ? after : NULL, after_len,
+                    NULL, 0, (uint64_t)DNA_V2_SEGMENT_BLOCKS, &out) != 0) {
+                bad = 1;
+                break;
+            }
+            if (!out.more) break;                       /* every page read */
+            {   /* the key of the last row received */
+                const size_t rl = nodus_dnac_storage_rows_row_len(tbl);
+                const uint8_t *last;
+                if (out.rows_len < rl) { bad = 1; break; }
+                last = out.rows + out.rows_len - rl;
+                if (tbl == 4) { after[0] = last[0]; memcpy(after + 1, last + 9, 8); }
+                else memcpy(after, last, nodus_dnac_storage_rows_key_len(tbl));
+                after_len = nodus_dnac_storage_rows_key_len(tbl);
+            }
+        }
+    }
+    for (unsigned tbl = 5; tbl <= 7 && !bad; tbl += 2) {
+        nodus_dnac_storage_rows_t out;
+        if (nodus_dnac_storage_rows_request_encode(
+                (*txn)++, t->id.tk, tbl, NULL, 0, (const uint8_t (*)[64])fps, nfp,
+                0, buf, sizeof(buf), &len) != 0) { bad = 1; break; }
+        r = call_served(cl, c, buf, len, &refusals, 0);
+        if (r < 0) return -1;
+        if (r == 2 || nodus_dnac_storage_rows_decode(
+                cl->raw, cl->raw_len, tbl, NULL, 0, (const uint8_t (*)[64])fps, nfp,
+                (uint64_t)DNA_V2_SEGMENT_BLOCKS, &out) != 0)
+            bad = 1;
+    }
+    if (!bad && !g_o.no_proofs) {
+        const uint8_t *keys[128];
+        size_t kl[128];
+        nodus_dnac_state_proof_t p;
+        for (size_t i = 0; i < nfp; i++) { keys[i] = fps[i]; kl[i] = 64; }
+        if (nodus_dnac_state_proof_request_encode((*txn)++, t->id.tk, 5, keys, kl,
+                                                  nfp, buf, sizeof(buf), &len) != 0) {
+            bad = 1;
+        } else {
+            r = call_served(cl, c, buf, len, &refusals, 0);
+            if (r < 0) return -1;
+            /* a proof counts only when it decodes with one result per key and a
+             * composition (what the service verified before it answered) */
+            if (r == 2 || nodus_dnac_state_proof_decode(cl->raw, cl->raw_len, nfp, &p) != 0)
+                bad = 1;
+            else {
+                if (p.n_cp < 1) bad = 1;
+                nodus_dnac_state_proof_free(&p);
+            }
+        }
+    }
+    if (bad) {
+        atomic_fetch_add(&g_refresh_failed, 1);
+        return 1;
+    }
+    pthread_mutex_lock(&c->mu);
+    if (c->nr == c->rcap) {
+        size_t nc = c->rcap ? c->rcap * 2 : 256;
+        int64_t *a = realloc(c->refresh, nc * sizeof(*a));
+        uint64_t *b;
+        if (a) c->refresh = a;                          /* the old buffer is kept on a failure */
+        b = a ? realloc(c->refresh_ref, nc * sizeof(*b)) : NULL;
+        if (b) c->refresh_ref = b;
+        if (!a || !b) {
+            pthread_mutex_unlock(&c->mu);
+            fail_run("out of memory for the refresh samples");
+            return -1;
+        }
+        c->rcap = nc;
+    }
+    c->refresh[c->nr] = now_ns() - r0;
+    c->refresh_ref[c->nr++] = refusals;
+    pthread_mutex_unlock(&c->mu);
+    return 0;
+}
+
+static void *member_main(void *arg) {
+    th_t *t = arg;
+    cli_t cl;
+    cls_t *c = &g_cls[0];
+    if (cli_open(&cl, &t->id, g_sock, strcmp(g_o.mode, "split") == 0) != 0) return NULL;
+    uint32_t txn = 1;
+    while (!atomic_load(&g_stop)) {
+        const int rc = one_refresh(&cl, t, c, &txn);
+        if (rc < 0) break;                              /* closed / stopped */
+        if (rc == 0) continue;                          /* counted by one_refresh */
+    }
+    free(cl.raw);
+    nodus_tcp_close(&cl.tcp);
+    return NULL;
+}
+
+static void *stranger_main(void *arg) {
+    th_t *t = arg;
+    cli_t cl;
+    cls_t *c = &g_cls[1];
+    uint8_t buf[16384], fps[1][64];
+    size_t len = 0;
+    uint32_t txn = 1;
+    if (cli_open(&cl, &t->id, g_sock, strcmp(g_o.mode, "split") == 0) != 0) return NULL;
+    memcpy(fps[0], g_members[t->idx % g_nmem].fp, 64);
+    while (!atomic_load(&g_stop)) {
+        int64_t lat = 0;
+        int r;
+        /* alternate the cheap rows and (unless --no-proofs) the proof */
+        if (!g_o.no_proofs && (txn & 3u) == 0) {
+            const uint8_t *keys[1] = { fps[0] };
+            const size_t kl[1] = { 64 };
+            if (nodus_dnac_state_proof_request_encode(txn++, t->id.tk, 5, keys, kl, 1,
+                                                      buf, sizeof(buf), &len) != 0)
+                break;
+        } else if (nodus_dnac_storage_rows_request_encode(
+                       txn++, t->id.tk, 5, NULL, 0, (const uint8_t (*)[64])fps, 1, 0,
+                       buf, sizeof(buf), &len) != 0)
+            break;
+        r = cli_call(&cl, buf, len, &lat);
+        if (r < 0) break;
+        account(c, r, lat);                              /* no back-off: full speed */
+    }
+    free(cl.raw);
+    nodus_tcp_close(&cl.tcp);
+    return NULL;
+}
+
+static double pct(int64_t *v, size_t n, double p) {
+    if (!n) return 0;
+    qsort(v, n, sizeof(*v), cmp_i64);
+    size_t i = (size_t)(p * (double)(n - 1));
+    return (double)v[i] / 1e6;
+}
+
+static int fixture(void) {
+    uint8_t c16[16];
+    g_w = calloc(1, sizeof(*g_w));
+    if (!g_w) return -1;
+    snprintf(g_dir, sizeof(g_dir), "/tmp/bench_storage_limits_XXXXXX");
+    if (!mkdtemp(g_dir)) return -1;
+    snprintf(g_w->data_path, sizeof(g_w->data_path), "%s", g_dir);
+    memset(c16, 0x49, sizeof(c16));
+    if (nodus_witness_create_chain_db(g_w, c16) != 0 ||
+        nodus_witness_db_migrate_v2s20(g_w) != 0)
+        return -1;
+    return 0;
+}
+
+static int cmp_ident(const void *a, const void *b) {
+    return memcmp(((const ident_t *)a)->fp, ((const ident_t *)b)->fp, 64);
+}
+
+static int plant(unsigned n) {
+    sqlite3 *db = g_w->db;
+    sqlite3_stmt *st = NULL, *ns = NULL, *ms = NULL;
+    uint64_t H = 24 * E_LEN;
+    g_members = calloc(n, sizeof(*g_members));
+    if (!g_members) return -1;
+    for (unsigned i = 0; i < n; i++) {
+        ident_t *id = &g_members[i];
+        for (size_t j = 0; j < sizeof(id->pk); j++)
+            id->pk[j] = (uint8_t)(i * 131u + j * 7u + 3u);
+        id->pk[0] = (uint8_t)i; id->pk[1] = (uint8_t)(i >> 8); id->pk[2] = 0x5B;
+        (void)qgp_sha3_512(id->pk, sizeof(id->pk), id->fp);
+        memset(id->tk, (int)(i & 0xFF), sizeof(id->tk));
+    }
+    qsort(g_members, n, sizeof(*g_members), cmp_ident);
+    g_nmem = n;
+    sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
+    {
+        uint8_t (*fps)[64] = malloc((size_t)n * 64), sh[64];
+        if (!fps) return -1;
+        for (unsigned i = 0; i < n; i++) memcpy(fps[i], g_members[i].fp, 64);
+        if (dna_v2_storage_set_hash_lim(H, (const uint8_t (*)[64])fps, n,
+                                        DNA_V2_STORAGE_SET_CAP, sh) != 0)
+            return -1;
+        sqlite3_prepare_v2(db, "INSERT INTO v2_storage_sets (epoch_start, "
+                           "set_hash, member_count) VALUES (?1, ?2, ?3)", -1, &st, NULL);
+        sqlite3_bind_int64(st, 1, (sqlite3_int64)H);
+        sqlite3_bind_blob(st, 2, sh, 64, SQLITE_STATIC);
+        sqlite3_bind_int(st, 3, (int)n);
+        sqlite3_step(st);
+        sqlite3_finalize(st);
+        free(fps);
+    }
+    sqlite3_prepare_v2(db, "INSERT INTO v2_storage_set_members (epoch_start, "
+                       "node_fp, fail_streak, grace_until) VALUES (?1, ?2, 0, 0)",
+                       -1, &ms, NULL);
+    sqlite3_prepare_v2(db, "INSERT INTO v2_storage_nodes (node_fp, node_pk, "
+                       "payee_fp, bond, status, registered_height, exit_height, "
+                       "fail_streak, grace_until) VALUES (?1, ?2, zeroblob(64), "
+                       "100000, 1, 1, 0, 0, 0)", -1, &ns, NULL);
+    for (unsigned i = 0; i < n; i++) {
+        sqlite3_reset(ms);
+        sqlite3_bind_int64(ms, 1, (sqlite3_int64)H);
+        sqlite3_bind_blob(ms, 2, g_members[i].fp, 64, SQLITE_STATIC);
+        sqlite3_step(ms);
+        sqlite3_reset(ns);
+        sqlite3_bind_blob(ns, 1, g_members[i].fp, 64, SQLITE_STATIC);
+        sqlite3_bind_blob(ns, 2, g_members[i].pk, DNAC_PUBKEY_SIZE, SQLITE_STATIC);
+        sqlite3_step(ns);
+    }
+    sqlite3_finalize(ms);
+    sqlite3_finalize(ns);
+    sqlite3_exec(db, "INSERT INTO v2_storage_segments (k, root, published_height) "
+                 "VALUES (1, zeroblob(64), 5)", NULL, NULL, NULL);
+    {   /* the tip: one block row AT H = 24 E, so that floor(tip / E) x E is the
+         * boundary the set was planted at, at every epoch length */
+        char sql[512];
+        snprintf(sql, sizeof(sql),
+                 "INSERT INTO v2_blocks (global_height, block_id, "
+                 "prev_block_id, epoch, tx_root, domain_updates_root, "
+                 "domains_root, global_root, vset_hash, tx_count) "
+                 "VALUES (%llu, randomblob(64), zeroblob(64), 0, zeroblob(64), "
+                 "zeroblob(64), zeroblob(64), zeroblob(64), zeroblob(64), 0)",
+                 (unsigned long long)H);
+        if (sqlite3_exec(db, sql, NULL, NULL, NULL) != SQLITE_OK) {
+            fprintf(stderr, "fixture: no tip row: %s\n", sqlite3_errmsg(db));
+            return -1;
+        }
+    }
+    /* the rule-set row of generation 6 (parameter 24), in effect from block 1:
+     * without it a frozen set holds at most 256 members (generation 5) and a
+     * larger one is refused, so every member would be a stranger here */
+    if (sqlite3_exec(db, "INSERT INTO chain_config_history (param_id, new_value, "
+                         "effective_block, commit_block, tx_hash, proposal_nonce, "
+                         "created_at_unix) VALUES (24, 1, 1, 0, zeroblob(64), 1, 0)",
+                     NULL, NULL, NULL) != SQLITE_OK ||
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "fixture: %s\n", sqlite3_errmsg(db));
+        return -1;
+    }
+    {   /* the node itself must read the set as frozen, with every member */
+        nodus_storage_set_t *set = calloc(1, sizeof(*set));
+        const int rc = set ? nodus_witness_storage_set_get(g_w, H, set) : -1;
+        const uint32_t cnt = rc == 0 ? set->count : 0;
+        free(set);
+        if (rc != 0 || cnt != n) {
+            fprintf(stderr, "fixture: the node reads the set as rc %d, %u of %u members\n",
+                    rc, cnt, n);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* members from an existing database: the keys of set(H) from the registry */
+static int members_from_db(void) {
+    sqlite3_stmt *st = NULL;
+    uint64_t tip = 0;
+    if (nodus_witness_v2_tip_height(g_w, &tip) != 0) return -1;
+    const uint64_t H = (tip / E_LEN) * E_LEN;
+    if (sqlite3_prepare_v2(g_w->db,
+            "SELECT n.node_fp, n.node_pk FROM v2_storage_set_members m "
+            "JOIN v2_storage_nodes n ON n.node_fp = m.node_fp "
+            "WHERE m.epoch_start = ?1 ORDER BY m.node_fp", -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)H);
+    size_t cap = 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        if (g_nmem == cap) {
+            ident_t *nm;
+            cap = cap ? cap * 2 : 64;
+            nm = realloc(g_members, cap * sizeof(*g_members));
+            if (!nm) {                       /* the old buffer is kept and freed at exit */
+                sqlite3_finalize(st);
+                fprintf(stderr, "out of memory for the members\n");
+                return -1;
+            }
+            g_members = nm;
+        }
+        ident_t *id = &g_members[g_nmem];
+        memset(id, 0, sizeof(*id));
+        if (sqlite3_column_bytes(st, 0) != 64 ||
+            sqlite3_column_bytes(st, 1) != DNAC_PUBKEY_SIZE)
+            continue;
+        memcpy(id->fp, sqlite3_column_blob(st, 0), 64);
+        memcpy(id->pk, sqlite3_column_blob(st, 1), DNAC_PUBKEY_SIZE);
+        memset(id->tk, (int)(g_nmem & 0xFF), sizeof(id->tk));
+        g_nmem++;
+    }
+    sqlite3_finalize(st);
+    printf("members of set(%llu) from the database: %zu\n", (unsigned long long)H, g_nmem);
+    return g_nmem ? 0 : -1;
+}
+
+static void report(const char *name, cls_t *c, double secs) {
+    uint64_t ans = atomic_load(&c->answered), lim = atomic_load(&c->limited);
+    printf("%-9s sent %-8llu answered %-8llu (%.1f/s) rate_limited %-8llu other %-6llu  "
+           "latency ms p50 %.2f p95 %.2f max %.2f\n", name,
+           (unsigned long long)atomic_load(&c->sent), (unsigned long long)ans,
+           (double)ans / secs, (unsigned long long)lim,
+           (unsigned long long)atomic_load(&c->other), pct(c->lat, c->n, 0.5),
+           pct(c->lat, c->n, 0.95), pct(c->lat, c->n, 1.0));
+}
+
+static int run_load(const opts_t *o) {
+    const int split = strcmp(o->mode, "split") == 0;
+    nodus_witness_ipc_t *ipc = NULL;
+    pthread_t loop, *th;
+    th_t *ths;
+    unsigned nth = o->active + o->strangers;
+    g_o = *o;
+    o = &g_o;
+    if (!split && strcmp(o->mode, "combined") != 0) { fprintf(stderr, "--mode split|combined\n"); return 2; }
+    if (o->members > DNA_V2_STORAGE_SET_CAP) { fprintf(stderr, "--members at most 1024\n"); return 2; }
+    if (o->idle_sessions && !split) {
+        fprintf(stderr, "--idle-sessions is for --mode split: the session places are "
+                "the core server's, the witness holds one socket per session\n");
+        return 2;
+    }
+    if (!o->db && !g_o.no_proofs) {       /* the fixture has no tries: no proof can be produced */
+        g_o.no_proofs = 1;
+        printf("note: the fixture database has no tries, proofs are off (use --db)\n");
+    }
+    for (int i = 0; i < 2; i++) pthread_mutex_init(&g_cls[i].mu, NULL);
+
+    if (o->db) {
+        g_w = calloc(1, sizeof(*g_w));
+        if (!g_w || sqlite3_open_v2(o->db, &g_w->db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
+            fprintf(stderr, "cannot open %s\n", o->db);
+            return 2;
+        }
+        snprintf(g_dir, sizeof(g_dir), "/tmp/bench_storage_limits_XXXXXX");
+        if (!mkdtemp(g_dir)) return 2;
+        if (grow_replay(g_w->db, o->grow_replay) != 0 ||
+            (o->grow_replay && reanchor(g_w->db) != 0) || members_from_db() != 0) {
+            fprintf(stderr, "cannot prepare %s (grow, re-anchor, members)\n", o->db);
+            return 2;
+        }
+        if (!o->no_proofs) {              /* a proof must really be produced before a time is counted */
+            nodus_witness_t *ctx = nodus_state_proof_ctx_open(o->db);
+            nodus_state_proof_req_t *rq = calloc(1, sizeof(*rq));
+            uint8_t *frame = NULL;
+            size_t flen = 0;
+            int ec = 0;
+            char em[96] = "";
+            nodus_state_proof_stats_t st;
+            nodus_dnac_state_proof_t p;
+            int ok = 0;
+            if (ctx && rq) {
+                rq->leg = 5;
+                rq->n_keys = 1;
+                rq->key_len[0] = 64;
+                memset(rq->keys[0], 0x5A, 64);
+                ok = nodus_state_proof_build(ctx, rq, 1, &frame, &flen, &st, &ec, em, sizeof(em)) == 0 &&
+                     nodus_dnac_state_proof_decode(frame, flen, 1, &p) == 0;
+                if (ok) { ok = p.n_cp >= 1; nodus_dnac_state_proof_free(&p); }
+            }
+            free(frame); free(rq);
+            if (ctx) nodus_state_proof_ctx_close(ctx);
+            if (!ok) {
+                fprintf(stderr, "no verified proof can be produced from %s (%s): the "
+                        "measurement would count refusals, not proofs\n", o->db, em);
+                return 2;
+            }
+        }
+    } else {
+        if (fixture() != 0 || plant(o->members) != 0 || grow_replay(g_w->db, o->grow_replay) != 0) {
+            fprintf(stderr, "fixture failed\n");
+            return 2;
+        }
+    }
+    {   /* the loop's witness: the host and the services */
+        memset(&g_host, 0, sizeof(g_host));
+        g_host.find_session_conn = host_find;
+        if (!split) g_w->host = &g_host;
+        if (o->page_rows) nodus_storage_rows_set_page_rows(o->page_rows);
+        (void)nodus_witness_read_svc_configure(g_w, o->readers, o->queue);
+        if (!o->no_proofs) {
+            /* the node-wide bucket holds the members' and the strangers' bursts
+             * together (nodus_witness_handlers.h), whatever the rate */
+            const nodus_state_proof_limits_t lim = {
+                o->proof_readers, o->proof_rate,
+                o->proof_rate > NODUS_STATE_PROOF_PRODUCTION_BURST
+                    ? o->proof_rate : NODUS_STATE_PROOF_PRODUCTION_BURST };
+            if (nodus_witness_state_proof_ensure_with(g_w, &lim) != 1) {
+                fprintf(stderr, "the proof service could not start\n");
+                return 2;
+            }
+        }
+    }
+    snprintf(g_sock, sizeof(g_sock), "%s/%s.sock", g_dir, split ? "witness" : "front");
+    if (split) {
+        nodus_witness_ipc_handlers_t h;
+        nodus_witness_ipc_handlers_for(g_w, &h);
+        ipc = nodus_witness_ipc_new(&h);
+        if (!ipc || nodus_witness_ipc_listen(ipc, g_sock) != 0) { fprintf(stderr, "listen\n"); return 2; }
+    } else {
+        nodus_tcp_init(&g_front, -1);
+        g_front.on_frame = front_on_frame;
+        g_front.on_disconnect = front_on_disconnect;
+        if (nodus_tcp_unix_listen(&g_front, g_sock, NODUS_TCP_UNIX_UID_SELF) != 0) {
+            fprintf(stderr, "listen\n");
+            return 2;
+        }
+    }
+    printf("mode %s, members %zu, active %u, strangers %u, readers %u, queue %u, proofs %s "
+           "(%u readers, %u/s), %u s\n", o->mode, g_nmem, o->active, o->strangers,
+           o->readers, o->queue, o->no_proofs ? "off" : "on", o->proof_readers,
+           o->proof_rate, o->seconds);
+
+    ths = calloc(nth ? nth : 1, sizeof(*ths));
+    th = calloc(nth ? nth : 1, sizeof(*th));
+    if (!ths || !th) return 2;
+    /* The identities of the strangers first: the boundary promotes some of them */
+    for (unsigned i = o->active; i < nth; i++) {
+        ident_t *id = &ths[i].id;
+        for (size_t j = 0; j < sizeof(id->pk); j++)
+            id->pk[j] = (uint8_t)(i * 17u + j * 3u + 9u);
+        id->pk[0] = (uint8_t)i; id->pk[1] = 0xEE; id->pk[2] = 0x33;
+        (void)qgp_sha3_512(id->pk, sizeof(id->pk), id->fp);
+        memset(id->tk, 0xE0 + (int)(i & 0xF), sizeof(id->tk));
+        if (g_njoin < 4) g_join[g_njoin++] = id;
+    }
+    /* ALL SESSION PLACES TAKEN (--idle-sessions N, split): N idle sessions held
+     * open on the witness's socket by one extra client, as 960 light nodes that
+     * stay connected would; the load then runs against a witness that holds
+     * them. The core server's cap of 960 and the places kept for members are
+     * NOT here (they are the server's, tested in test_fair_admission.c E). */
+    if (o->idle_sessions) {
+        nodus_tcp_init(&g_idle, -1);
+        for (unsigned i = 0; i < o->idle_sessions; i++) {
+            ident_t *id = calloc(1, sizeof(*id));
+            uint8_t first[NODUS_PK_BYTES + 128];
+            cbor_encoder_t e;
+            nodus_tcp_conn_t *c;
+            if (!id) { fprintf(stderr, "out of memory\n"); return 2; }
+            for (size_t j = 0; j < sizeof(id->pk); j++)
+                id->pk[j] = (uint8_t)(i * 29u + j * 5u + 4u);
+            id->pk[0] = (uint8_t)i; id->pk[1] = (uint8_t)(i >> 8); id->pk[2] = 0x1D;
+            memset(id->tk, (int)(i & 0xFF), sizeof(id->tk));
+            cbor_encoder_init(&e, first, sizeof(first));
+            cbor_encode_map(&e, 3);
+            cbor_encode_cstr(&e, "q");  cbor_encode_cstr(&e, NODUS_WITNESS_IPC_Q_HELLO);
+            cbor_encode_cstr(&e, "pk"); cbor_encode_bstr(&e, id->pk, NODUS_PK_BYTES);
+            cbor_encode_cstr(&e, "tk"); cbor_encode_bstr(&e, id->tk, NODUS_SESSION_TOKEN_LEN);
+            free(id);
+            c = nodus_tcp_unix_connect(&g_idle, g_sock, NODUS_TCP_UNIX_UID_SELF);
+            if (!c || nodus_tcp_send(c, first, cbor_encoder_len(&e)) != 0) {
+                fprintf(stderr, "idle session %u could not be opened\n", i);
+                return 2;
+            }
+            nodus_witness_ipc_poll(ipc, 1);
+        }
+        printf("%u idle sessions held open\n", o->idle_sessions);
+    }
+    g_t0_ns = now_ns();
+    pthread_create(&loop, NULL, loop_main, ipc);
+    for (unsigned i = 0; i < nth; i++) {
+        const int member = i < o->active;
+        ths[i].cls = member ? 0 : 1;
+        ths[i].idx = i;
+        if (member) {
+            ths[i].id = g_members[i % g_nmem];
+        }                                 /* a stranger's key was made above: in no set */
+        pthread_create(&th[i], NULL, member ? member_main : stranger_main, &ths[i]);
+    }
+    const int64_t t0 = now_ns();
+    while ((double)(now_ns() - t0) / 1e9 < (double)o->seconds && !atomic_load(&g_fail)) {
+        if (o->idle_sessions) nodus_tcp_poll(&g_idle, 20);   /* the idle sessions stay open */
+        else usleep(20000);
+    }
+    atomic_store(&g_stop, 1);
+    for (unsigned i = 0; i < nth; i++) pthread_join(th[i], NULL);
+    pthread_join(loop, NULL);
+    const double secs = (double)(now_ns() - t0) / 1e9;
+
+    report("members", &g_cls[0], secs);
+    report("strangers", &g_cls[1], secs);
+    if (g_cls[0].nr) {
+        int64_t *v = g_cls[0].refresh;
+        uint64_t refs = 0;
+        for (size_t i = 0; i < g_cls[0].nr; i++) refs += g_cls[0].refresh_ref[i];
+        printf("member refreshes: %zu completed, time ms p50 %.1f p95 %.1f max %.1f, "
+               "refusals per refresh %.2f\n", g_cls[0].nr, pct(v, g_cls[0].nr, 0.5),
+               pct(v, g_cls[0].nr, 0.95), pct(v, g_cls[0].nr, 1.0),
+               (double)refs / (double)g_cls[0].nr);
+    } else {
+        printf("member refreshes: none completed\n");
+    }
+    printf("member refreshes FAILED (an error answer or an unreadable page, counted apart "
+           "from the refusals): %llu\n", (unsigned long long)atomic_load(&g_refresh_failed));
+    if (atomic_load(&g_lb_unserved))
+        printf("light blocks asked: %llu, answered NOT_FOUND by the handler before its "
+               "admission (this program has no consensus node, so the light block path "
+               "is not measured here)\n", (unsigned long long)atomic_load(&g_lb_unserved));
+    if (g_o.boundary_at)
+        printf("note: the %zu strangers that joined at the boundary are members from then on; they "
+               "keep asking at full speed and their answers stay in the \"strangers\" line (the "
+               "admission table below counts them as members, and their own limit as \"key\")\n",
+               g_njoin);
+    printf("members at the end: %zu\n", nodus_fair_adm_member_count(nodus_witness_fair_adm(g_w)));
+    {
+        nodus_fair_adm_counters_t c = nodus_fair_adm_counters(nodus_witness_fair_adm(g_w));
+        static const char *const kn[NODUS_ADM_KINDS] = { "light_block", "proof", "rows", "hashlist" };
+        printf("admission: member admitted / refused rate, stranger admitted / refused / borrowed, key refusals\n");
+        for (int k = 0; k < NODUS_ADM_KINDS; k++)
+            printf("  %-11s member %llu / %llu  stranger %llu / %llu / %llu  key %llu  not_member %llu\n",
+                   kn[k], (unsigned long long)c.admitted[1][k],
+                   (unsigned long long)c.refused_rate[1][k],
+                   (unsigned long long)c.admitted[0][k],
+                   (unsigned long long)c.refused_rate[0][k],
+                   (unsigned long long)c.borrowed[k], (unsigned long long)c.refused_key[k],
+                   (unsigned long long)c.refused_not_member[k]);
+        if (nodus_witness_read_svc_of(g_w)) {
+            nodus_read_svc_counters_t r = nodus_read_svc_counters(nodus_witness_read_svc_of(g_w));
+            printf("read service: submitted %llu finished %llu delivered %llu refused_full %llu\n",
+                   (unsigned long long)r.submitted, (unsigned long long)r.finished,
+                   (unsigned long long)r.delivered, (unsigned long long)r.refused_full);
+        }
+        if (g_w->state_proof) {
+            nodus_state_proof_counters_t p = nodus_state_proof_service_counters(g_w->state_proof);
+            printf("proof service: decoded %llu handed_off %llu refused_rate %llu refused_busy %llu builds_done %llu\n",
+                   (unsigned long long)p.decoded, (unsigned long long)p.handed_off,
+                   (unsigned long long)p.refused_rate, (unsigned long long)p.refused_busy,
+                   (unsigned long long)p.builds_done);
+        }
+    }
+    nodus_witness_state_proof_disable(g_w);
+    nodus_witness_read_svc_disable(g_w);
+    if (o->idle_sessions) nodus_tcp_close(&g_idle);
+    if (ipc) nodus_witness_ipc_free(ipc); else nodus_tcp_close(&g_front);
+    nodus_fair_adm_free(g_w->fair_adm);
+    sqlite3_close(g_w->db);
+    free(g_w);
+    rmrf(g_dir);
+    free(ths); free(th);
+    free(g_members);
+    if (atomic_load(&g_fail)) {
+        fprintf(stderr, "the run failed: the numbers above are not a measurement\n");
+        return 1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    opts_t o;
+    if (parse(argc, argv, &o) != 0 || (strcmp(o.cmd, "legs") && strcmp(o.cmd, "load"))) {
+        fprintf(stderr, "usage: %s legs --db PATH [--repeat N] [--grow-replay R]\n"
+                "       %s load [--mode split|combined] [--members N] [--active N] "
+                "[--strangers N] [--seconds T] [--db PATH] [--grow-replay R] "
+                "[--readers N] [--queue N] [--proof-readers N] [--proof-rate N] [--no-proofs]\n",
+                argv[0], argv[0]);
+        return 2;
+    }
+    return strcmp(o.cmd, "legs") == 0 ? run_legs(&o) : run_load(&o);
+}

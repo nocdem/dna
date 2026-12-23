@@ -204,6 +204,38 @@ static int own_fp(nodus_witness_t *w, uint8_t out[64]) {
                == 0 ? 0 : -1;
 }
 
+/* The eligible segments of `fp` at epoch H, in a list sized by the data (no
+ * cap: light storage plan D-4, K29 Q4 "Olmaz bu"). nodus_witness_storage_
+ * eligible_segments writes at most `cap` and reports the full count in *n_out
+ * when the list is longer (-1 with *n_out > 0); a first call with cap 0 learns
+ * the size, the second fills exactly that many. Both calls run on the loop
+ * between two blocks, so the list cannot change between them; a count that
+ * does differ is a fault. */
+int nodus_witness_stprobe_eligible_alloc(nodus_witness_t *w, uint64_t H,
+                                         const uint8_t fp[64],
+                                         uint64_t **ks_out, size_t *n_out) {
+    uint64_t scratch = 0;
+    size_t need = 0, got = 0;
+    if (!ks_out || !n_out) return -1;
+    *ks_out = NULL;
+    *n_out = 0;
+    int rc = nodus_witness_storage_eligible_segments(w, H, fp, &scratch, 0,
+                                                     &need);
+    if (rc == 1) return 1;
+    if (rc == 0) return 0;                   /* no eligible segment: empty */
+    if (need == 0) return -1;                /* a fault, not a long list   */
+    uint64_t *ks = malloc(need * sizeof(*ks));
+    if (!ks) return -1;
+    rc = nodus_witness_storage_eligible_segments(w, H, fp, ks, need, &got);
+    if (rc != 0 || got != need) {
+        free(ks);
+        return rc == 1 ? 1 : -1;
+    }
+    *ks_out = ks;
+    *n_out = need;
+    return 0;
+}
+
 /* ══════════════════════════════════════════════════════════════════════
  * The serving side
  * ════════════════════════════════════════════════════════════════════ */
@@ -227,8 +259,8 @@ nodus_stprobe_code_t nodus_witness_stprobe_serve(
     if (c != NODUS_STPROBE_OK) return c;
 
     nodus_storage_set_t *set = calloc(1, sizeof(*set));
-    uint64_t *ks = calloc(NODUS_STPROBE_MAX_SEGS, sizeof(*ks));
-    if (!set || !ks) { c = NODUS_STPROBE_REF_FAULT; goto done; }
+    uint64_t *ks = NULL;
+    if (!set) { c = NODUS_STPROBE_REF_FAULT; goto done; }
 
     /* 2. storage_set(H) here, the same S(H), this node a member */
     int rc = nodus_witness_storage_set_get(w, req->epoch_start, set);
@@ -249,8 +281,7 @@ nodus_stprobe_code_t nodus_witness_stprobe_serve(
      *    heights can only ever be blocks it is assigned (a peer cannot
      *    make it read any other block) */
     size_t n = 0;
-    rc = nodus_witness_storage_eligible_segments(w, req->epoch_start, me, ks,
-                                                 NODUS_STPROBE_MAX_SEGS, &n);
+    rc = nodus_witness_stprobe_eligible_alloc(w, req->epoch_start, me, &ks, &n);
     if (rc == 1) { c = NODUS_STPROBE_REF_UNKNOWN_SET; goto done; }
     if (rc != 0) { c = NODUS_STPROBE_REF_FAULT; goto done; }
     if (n == 0) { c = NODUS_STPROBE_REF_NO_BLOCKS; goto done; }
@@ -456,9 +487,7 @@ static void epoch_open(nodus_witness_t *w, stp_epoch_t *e, uint64_t H) {
         return;
     }
     e->t = calloc(e->set->count, sizeof(*e->t));
-    uint64_t *ks = calloc(NODUS_STPROBE_MAX_SEGS, sizeof(*ks));
-    if (!e->t || !ks) {
-        free(ks);
+    if (!e->t) {
         epoch_free(e);
         return;
     }
@@ -474,25 +503,24 @@ static void epoch_open(nodus_witness_t *w, stp_epoch_t *e, uint64_t H) {
             t->status = STP_NOPROBE;
             continue;
         }
+        /* the list is sized by the data: no cap (plan D-4) */
         size_t nk = 0;
-        int rc = nodus_witness_storage_eligible_segments(
-            w, H, t->fp, ks, NODUS_STPROBE_MAX_SEGS, &nk);
+        uint64_t *ks = NULL;
+        int rc = nodus_witness_stprobe_eligible_alloc(w, H, t->fp, &ks, &nk);
         if (rc != 0 || nk == 0) {
             if (rc != 0)
                 QGP_LOG_WARN(LOG_TAG, "eligible segments of %.16s.. at "
                              "H=%llu unreadable (rc=%d) — bit 0",
                              t->peer_id, (unsigned long long)H, rc);
+            free(ks);
             t->status = STP_NOPROBE;            /* B == 0 → no probe     */
             continue;
         }
-        t->ks = malloc(nk * sizeof(*t->ks));
-        if (!t->ks) { t->status = STP_NOPROBE; continue; }
-        memcpy(t->ks, ks, nk * sizeof(*ks));
+        t->ks = ks;
         t->n_ks = nk;
         t->B = (uint64_t)nk * DNA_V2_SEGMENT_BLOCKS;
         t->status = STP_PENDING;
     }
-    free(ks);
     e->H = H;
     e->seat = seat;
     e->active = true;
@@ -552,15 +580,65 @@ static bool probe_send(nodus_witness_t *w, stp_epoch_t *e, stp_target_t *t) {
     return true;
 }
 
-static void probes_due(nodus_witness_t *w, stp_epoch_t *e, uint64_t tip) {
+typedef bool (*stp_send_fn)(nodus_witness_t *w, stp_epoch_t *e, stp_target_t *t);
+
+/* The sending pass of one tick: the targets that are PENDING and due, at most
+ * NODUS_STPROBE_SENDS_PER_TICK of them, each through `send`. The one place
+ * that decides WHICH target leaves, and when: the slot AND tip >= H + 2
+ * (K29 Q1; nodus_stprobe_probe_due). The runtime passes probe_send; the test
+ * seam below passes a recorder, so a change to this decision is seen by a test
+ * that never touches the p2p host. */
+static void probes_due_with(nodus_witness_t *w, stp_epoch_t *e, uint64_t tip,
+                            stp_send_fn send) {
     uint32_t sent = 0;
     if (!e->active) return;
     for (uint32_t i = 0; i < e->set->count &&
                          sent < NODUS_STPROBE_SENDS_PER_TICK; i++) {
         stp_target_t *t = &e->t[i];
-        if (t->status != STP_PENDING || t->slot > tip) continue;
-        if (probe_send(w, e, t)) sent++;
+        if (t->status != STP_PENDING ||
+            !nodus_stprobe_probe_due(e->H, t->slot, tip))
+            continue;
+        if (send(w, e, t)) sent++;
     }
+}
+
+static void probes_due(nodus_witness_t *w, stp_epoch_t *e, uint64_t tip) {
+    probes_due_with(w, e, tip, probe_send);
+}
+
+/* test seam: marks the target sent, as a successful probe_send does */
+static bool record_send(nodus_witness_t *w, stp_epoch_t *e, stp_target_t *t) {
+    (void)w; (void)e;
+    t->status = STP_SENT;
+    return true;
+}
+
+size_t nodus_witness_stprobe_test_sending_pass(uint64_t H, const uint64_t *slots,
+                                               size_t n, uint64_t tip,
+                                               uint8_t *sent_out) {
+    stp_epoch_t e;
+    size_t sent = 0;
+    if (!slots || !sent_out || n == 0 || n > NODUS_STPROBE_SENDS_PER_TICK)
+        return 0;
+    memset(&e, 0, sizeof(e));
+    e.set = calloc(1, sizeof(*e.set));
+    e.t = calloc(n, sizeof(*e.t));
+    if (!e.set || !e.t) { free(e.set); free(e.t); return 0; }
+    e.set->count = (uint32_t)n;
+    e.H = H;
+    e.active = true;
+    for (size_t i = 0; i < n; i++) {
+        e.t[i].status = STP_PENDING;
+        e.t[i].slot = slots[i];
+    }
+    probes_due_with(NULL, &e, tip, record_send);
+    for (size_t i = 0; i < n; i++) {
+        sent_out[i] = e.t[i].status == STP_SENT;
+        sent += sent_out[i];
+    }
+    free(e.set);
+    free(e.t);
+    return sent;
 }
 
 /* SENT past its deadline → FAIL; with `closing`, PENDING → FAIL (the

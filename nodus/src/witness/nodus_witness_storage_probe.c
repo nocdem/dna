@@ -156,7 +156,8 @@ int nodus_stprobe_samples(const uint8_t nonce[DNA_V2_STORAGE_NONCE_LEN],
                           uint8_t x_out[DNA_V2_STORAGE_SAMPLES][64],
                           uint64_t h_out[DNA_V2_STORAGE_SAMPLES]) {
     if (!nonce || !target_fp || !ks || !x_out || !h_out) return -1;
-    if (n == 0 || n > NODUS_STPROBE_MAX_SEGS) return -1;
+    if (n == 0 || (uint64_t)n > UINT64_MAX / (uint64_t)DNA_V2_SEGMENT_BLOCKS)
+        return -1;
     const uint64_t B = (uint64_t)n * (uint64_t)DNA_V2_SEGMENT_BLOCKS;
     for (uint32_t i = 0; i < DNA_V2_STORAGE_SAMPLES; i++) {
         uint64_t pos = 0;
@@ -596,9 +597,18 @@ uint64_t nodus_stprobe_slot_height(uint64_t H, uint64_t E, size_t j,
                                    size_t n) {
     if (n == 0 || j >= n) return H;
     const uint64_t span = (E / 4u) * 3u + ((E % 4u) * 3u) / 4u; /* ⌊3E/4⌋ */
-    /* j < n <= 256 and span <= E: the product cannot wrap for any epoch
-     * length a chain could carry (E < 2^55) */
+    /* j < n <= DNA_V2_STORAGE_SET_CAP (1024; 256 up to generation 5) and
+     * span <= E: the product cannot wrap for any epoch length a chain could
+     * carry (E < 2^53) */
     return H + ((uint64_t)j * span) / (uint64_t)n;
+}
+
+bool nodus_stprobe_probe_due(uint64_t H, uint64_t slot, uint64_t tip) {
+    /* the operator's answer of 2026-10-21 (K29 Q1, "Witness'lar H+2'yi
+     * beklesin"): the snapshot(H) seat set is the one in force from H+2, so
+     * no probe leaves before the tip is H + 2, whatever the slot */
+    if (H > UINT64_MAX - NODUS_STPROBE_FIRST_PROBE_OFFSET) return false;
+    return slot <= tip && tip >= H + NODUS_STPROBE_FIRST_PROBE_OFFSET;
 }
 
 int nodus_stprobe_report_window(uint64_t H, uint64_t E, uint64_t tip,

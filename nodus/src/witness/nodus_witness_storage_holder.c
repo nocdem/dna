@@ -196,7 +196,11 @@ int nodus_witness_sthold_must_hold(nodus_witness_t *w, uint64_t H,
             size_t na = 0;
             if (nodus_witness_storage_member_ks(w, H, me, &all, &na) != 0)
                 goto done;
-            if (na > cap) { free(all); goto done; }
+            if (na > cap) {          /* too small: say how much is needed */
+                free(all);
+                *n_out = na;
+                goto done;
+            }
             for (size_t i = 0; i < na; i++) ks[i] = all[i];
             free(all);
             *n_out = na;
@@ -215,16 +219,41 @@ int nodus_witness_sthold_must_hold(nodus_witness_t *w, uint64_t H,
             want = in_holders(prev, segs[s].root, me, &err);
         if (err) goto done;
         if (!want) continue;
-        if (n >= cap) goto done;
-        ks[n++] = segs[s].k;
+        /* past `cap` the walk only counts: *n_out then says how many */
+        if (n < cap) ks[n] = segs[s].k;
+        n++;
     }
     *n_out = n;
-    ret = 0;
+    ret = n <= cap ? 0 : -1;
 done:
     free(segs);
     free(prev);
     free(cur);
     return ret;
+}
+
+int nodus_witness_sthold_must_hold_alloc(nodus_witness_t *w, uint64_t H,
+                                         const uint8_t me[64],
+                                         uint64_t **ks_out, size_t *n_out) {
+    uint64_t scratch = 0;
+    size_t need = 0, got = 0;
+    if (!ks_out || !n_out) return -1;
+    *ks_out = NULL;
+    *n_out = 0;
+    int rc = nodus_witness_sthold_must_hold(w, H, me, &scratch, 0, &need);
+    if (rc == 1) return 1;
+    if (rc == 0) return 0;                   /* nothing to hold: empty     */
+    if (need == 0) return -1;                /* a fault, not a long list   */
+    uint64_t *ks = malloc(need * sizeof(*ks));
+    if (!ks) return -1;
+    rc = nodus_witness_sthold_must_hold(w, H, me, ks, need, &got);
+    if (rc != 0 || got != need) {
+        free(ks);
+        return rc == 1 ? 1 : -1;
+    }
+    *ks_out = ks;
+    *n_out = need;
+    return 0;
 }
 
 static bool k_in(const uint64_t *ks, size_t n, uint64_t k) {
@@ -241,13 +270,11 @@ static bool k_in(const uint64_t *ks, size_t n, uint64_t k) {
 int nodus_witness_sthold_gc(nodus_witness_t *w, const char *dir, uint64_t H,
                             const uint8_t me[64]) {
     if (!w || !dir || !me) return -1;
-    uint64_t *ks = calloc(NODUS_STHOLD_MAX_SEGS, sizeof(*ks));
+    uint64_t *ks = NULL;               /* sized by the data, no cap (D-4) */
     sh_seg_t *segs = NULL;
     size_t n = 0, n_segs = 0;
     int deleted = -1;
-    if (!ks) return -1;
-    if (nodus_witness_sthold_must_hold(w, H, me, ks, NODUS_STHOLD_MAX_SEGS,
-                                       &n) != 0 ||
+    if (nodus_witness_sthold_must_hold_alloc(w, H, me, &ks, &n) != 0 ||
         segs_load(w, &segs, &n_segs) != 0)
         goto done;
     const uint64_t max_pub = n_segs ? segs[n_segs - 1].k : 0;
@@ -333,11 +360,9 @@ static void mark_held(struct nodus_sthold_rt *rt, uint64_t k) {
 /* Recompute must-hold for epoch H, delete what is no longer held. */
 static void assign(nodus_witness_t *w, struct nodus_sthold_rt *rt,
                    const char *dir, uint64_t H, const uint8_t me[64]) {
-    uint64_t *ks = calloc(NODUS_STHOLD_MAX_SEGS, sizeof(*ks));
+    uint64_t *ks = NULL;               /* sized by the data, no cap (D-4) */
     size_t n = 0;
-    if (!ks) return;
-    int rc = nodus_witness_sthold_must_hold(w, H, me, ks,
-                                            NODUS_STHOLD_MAX_SEGS, &n);
+    int rc = nodus_witness_sthold_must_hold_alloc(w, H, me, &ks, &n);
     if (rc != 0) {
         if (rc < 0)
             QGP_LOG_WARN(LOG_TAG, "must-hold at H=%" PRIu64 " unreadable — "

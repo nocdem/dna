@@ -3232,7 +3232,7 @@ done:
  * transition and P = B-E for the report), the node's
  * storage row, up to three storage sets (H for the overlap's membership,
  * H - E for the previous epoch's presence, P for the report), one
- * must-hold computation (NODUS_STHOLD_MAX_SEGS) and one report-row read.
+ * must-hold computation (sized by the data) and one report-row read.
  *
  * Unlike its neighbours, a fault AFTER the tip was read is not an error
  * reply but a successful reply with state UNKNOWN and a "why" — the caller
@@ -3545,11 +3545,9 @@ static const char *duty_compute(nodus_witness_t *w,
     {
         const uint64_t H = (T / E) * E;
         if (H > 0) {
-            uint64_t *ks = calloc(NODUS_STHOLD_MAX_SEGS, sizeof(*ks));
+            uint64_t *ks = NULL;      /* sized by the data, no cap (D-4) */
             size_t n = 0;
-            if (!ks) return "out of memory";
-            int mh = nodus_witness_sthold_must_hold(
-                w, H, my_fp, ks, NODUS_STHOLD_MAX_SEGS, &n);
+            int mh = nodus_witness_sthold_must_hold_alloc(w, H, my_fp, &ks, &n);
             free(ks);
             if (mh < 0) return "archive duty could not be computed";
             if (mh == 1) {
@@ -6177,6 +6175,13 @@ static void handle_dnac_light_block(nodus_witness_t *w,
         send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR, "internal error");
         return;
     }
+    /* Package 3 (plan §5.11): the members' part, the strangers' part and the
+     * member's own limit, counted by its key. Inside the node-wide total
+     * below, which is unchanged (decision B4): a refusal comes before any
+     * read of the store. */
+    if (!nodus_witness_admit_request(w, conn, NODUS_ADM_LIGHT_BLOCK, txn_id,
+                                     NULL))
+        return;
     if (nodus_witness_light_block_serve(&g_light_block_limiter, now_ns,
                                         &n->store, payload, len, txn_id,
                                         &frame, &frame_len, &ecode, emsg,
@@ -6449,10 +6454,13 @@ static void handle_dnac_light_evidence(nodus_witness_t *w,
  * on this loop; the loop only decodes, admits (one node-wide limiter) and
  * hands over, and the finished answer is sent from nodus_witness_tick
  * (nodus_witness_state_proof.h). The numeric limits are the operator's
- * decision after the WP6 measurement (plan §17): no production code enables
- * the service, so every request here is answered NODUS_ERR_RATE_LIMITED at
- * once, before any read. Without the EVM build there are no tries:
- * NODUS_ERR_NOT_FOUND.
+ * decision after the measurement (light storage plan §5.11): the production
+ * build carries a start with compiled limits that is OFF until the operator
+ * sets them (NODUS_STATE_PROOF_PRODUCTION_ENABLED), so on a live node every
+ * request here is answered NODUS_ERR_RATE_LIMITED at once, before any read.
+ * Once started, a request is admitted by class first (members' part, the
+ * member's own limit, the reader a stranger may not take). Without the EVM
+ * build there are no tries: NODUS_ERR_NOT_FOUND.
  * ════════════════════════════════════════════════════════════════════ */
 
 static void handle_dnac_state_proof(nodus_witness_t *w,
@@ -6461,7 +6469,8 @@ static void handle_dnac_state_proof(nodus_witness_t *w,
                                     uint32_t txn_id)
 {
 #ifdef NODUS_EVM_ENABLED
-    int64_t now_ns = 0;
+    int64_t  now_ns = 0;
+    unsigned keep_idle = 0;
     if (nodus_witness_state_proof_enabled(w)) {
         /* the node's MONOTONIC wait clock, for the admission only (the light
          * block's rule); a clock fault refuses without touching the limiter */
@@ -6473,8 +6482,19 @@ static void handle_dnac_state_proof(nodus_witness_t *w,
                        "internal error");
             return;
         }
+        /* Package 3 (plan §5.11): the members' part, the member's own
+         * limit, and the reader a stranger may not take - before the
+         * request is even decoded. The service's own node-wide limiter
+         * below stays the total. */
+        bool member = false;
+        if (!nodus_witness_admit_request(w, conn, NODUS_ADM_PROOF, txn_id,
+                                         &member))
+            return;
+        if (!member)
+            keep_idle = nodus_witness_stranger_reader_reserve(w);
     }
-    nodus_witness_state_proof_handle(w, conn, payload, len, txn_id, now_ns);
+    nodus_witness_state_proof_handle_ex(w, conn, payload, len, txn_id, now_ns,
+                                        keep_idle);
 #else
     (void)w; (void)payload; (void)len;
     send_error(conn, txn_id, NODUS_ERR_NOT_FOUND,
@@ -8365,6 +8385,979 @@ static void handle_dnac_upgrade_gauge(nodus_witness_t *w,
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * Light storage node, package 3 - fair admission (plan
+ * docs/plans/approved/2026-12-23-light-storage-node.md §5.11) and
+ * dnac_storage_rows (§6.1). Contract: nodus_witness_handlers.h.
+ * ════════════════════════════════════════════════════════════════════ */
+
+#include <time.h>
+
+_Static_assert(NODUS_LIGHT_BLOCK_RATE_PER_SEC >=
+               NODUS_ADM_LB_MEMBER_BURST + NODUS_ADM_LB_STRANGER_BURST,
+               "the light block bucket holds the members' and the strangers' "
+               "bursts together");
+#ifdef NODUS_EVM_ENABLED
+_Static_assert(NODUS_STATE_PROOF_PRODUCTION_BURST >=
+               NODUS_ADM_PROOF_MEMBER_BURST + NODUS_ADM_PROOF_STRANGER_BURST,
+               "the proof service's bucket holds the members' and the "
+               "strangers' bursts together");
+#endif
+
+/* ── the buckets ─────────────────────────────────────────────────────── */
+
+typedef struct {
+    uint8_t fp[64];                         /* first: the sort key           */
+    int64_t key_tat[NODUS_ADM_KINDS];       /* this member's own limits      */
+} adm_member_t;
+
+struct nodus_fair_adm {
+    nodus_adm_limits_t        lim;
+    adm_member_t             *m;            /* sorted by fp, unique          */
+    size_t                    n;
+    int64_t                   m_tat[NODUS_ADM_KINDS];   /* members' buckets  */
+    int64_t                   s_tat[NODUS_ADM_KINDS];   /* strangers'        */
+    bool                      hl_busy;      /* one hash list read at a time  */
+    nodus_fair_adm_counters_t c;
+    /* nodus_witness_fair_adm_refresh */
+    bool                      tried;
+    int64_t                   last_try_ns;
+    bool                      loaded;
+    bool                      complete;     /* set(H) was there              */
+    uint64_t                  loaded_H;
+};
+
+static int64_t adm_interval(int64_t per_1000_s)
+{
+    return per_1000_s > 0 ? NODUS_ADM_MILLI_NS(per_1000_s) : 0;
+}
+
+static void adm_kind_set(nodus_adm_kind_limits_t *k, int64_t member_milli,
+                         uint32_t member_burst, int64_t stranger_milli,
+                         uint32_t stranger_burst, int64_t key_milli,
+                         uint32_t key_burst)
+{
+    k->member_interval_ns = adm_interval(member_milli);
+    k->member_burst = member_burst;
+    k->stranger_interval_ns = adm_interval(stranger_milli);
+    k->stranger_burst = stranger_burst;
+    k->key_interval_ns = adm_interval(key_milli);
+    k->key_burst = key_burst;
+}
+
+void nodus_adm_limits_default(nodus_adm_limits_t *lim)
+{
+    if (!lim) return;
+    memset(lim, 0, sizeof(*lim));
+    adm_kind_set(&lim->kind[NODUS_ADM_LIGHT_BLOCK],
+                 NODUS_ADM_LB_MEMBER_MILLI, NODUS_ADM_LB_MEMBER_BURST,
+                 NODUS_ADM_LB_STRANGER_MILLI, NODUS_ADM_LB_STRANGER_BURST,
+                 NODUS_ADM_KEY_LB_MILLI, 2);
+    adm_kind_set(&lim->kind[NODUS_ADM_PROOF],
+                 NODUS_ADM_PROOF_MEMBER_MILLI, NODUS_ADM_PROOF_MEMBER_BURST,
+                 NODUS_ADM_PROOF_STRANGER_MILLI, NODUS_ADM_PROOF_STRANGER_BURST,
+                 NODUS_ADM_KEY_PROOF_MILLI, 2);
+    adm_kind_set(&lim->kind[NODUS_ADM_ROWS],
+                 NODUS_ADM_ROWS_MEMBER_MILLI, 8, NODUS_ADM_ROWS_STRANGER_MILLI,
+                 2, NODUS_ADM_KEY_ROWS_MILLI, 8);
+    /* hash lists: members only (no stranger bucket) */
+    adm_kind_set(&lim->kind[NODUS_ADM_HASHLIST],
+                 NODUS_ADM_HASHLIST_MILLI, 2, 0, 0,
+                 NODUS_ADM_KEY_HASHLIST_MILLI, 2);
+    lim->stranger_reader_reserve = NODUS_ADM_STRANGER_READER_RESERVE;
+}
+
+/* The bucket in its GCRA form (theoretical arrival time), as the light block
+ * limiter above: a token is there while the instant `tat` lies at most
+ * burst - 1 intervals ahead of now. A refusal changes nothing. */
+static bool adm_gcra_take(int64_t tat, int64_t interval, uint32_t burst,
+                          int64_t now, int64_t *new_tat)
+{
+    if (interval <= 0 || burst == 0 || now < 0) return false;
+    if ((int64_t)burst > (INT64_MAX / 4) / interval) return false;
+    const int64_t horizon = (int64_t)(burst + 1) * interval;
+    if (now > INT64_MAX - horizon) return false;
+    const int64_t t = tat > now ? tat : now;
+    if (t - now > (int64_t)(burst - 1) * interval) return false;
+    *new_tat = t + interval;
+    return true;
+}
+
+nodus_fair_adm_t *nodus_fair_adm_new(const nodus_adm_limits_t *lim)
+{
+    nodus_adm_limits_t d;
+    if (!lim) {
+        nodus_adm_limits_default(&d);
+        lim = &d;
+    }
+    /* the members' bucket always holds at least 2 answers: a stranger may
+     * take from it only while it is full and must leave one behind */
+    for (int k = 0; k < NODUS_ADM_KINDS; k++)
+        if (lim->kind[k].member_interval_ns <= 0 ||
+            lim->kind[k].member_burst < 2)
+            return NULL;
+    struct nodus_fair_adm *a = calloc(1, sizeof(*a));
+    if (!a) return NULL;
+    a->lim = *lim;
+    return a;
+}
+
+void nodus_fair_adm_free(nodus_fair_adm_t *a)
+{
+    if (!a) return;
+    free(a->m);
+    free(a);
+}
+
+static int adm_member_cmp(const void *x, const void *y)
+{
+    return memcmp(x, y, 64);
+}
+
+static adm_member_t *adm_find(const struct nodus_fair_adm *a,
+                              const uint8_t fp[64])
+{
+    size_t lo = 0, hi = a->n;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const int c = memcmp(a->m[mid].fp, fp, 64);
+        if (c == 0) return &a->m[mid];
+        if (c < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return NULL;
+}
+
+int nodus_fair_adm_set_members(nodus_fair_adm_t *a, const uint8_t (*fps)[64],
+                               size_t n)
+{
+    if (!a || (n && !fps) || n > NODUS_ADM_MEMBERS_MAX) return -1;
+    adm_member_t *nm = n ? calloc(n, sizeof(*nm)) : NULL;
+    if (n && !nm) return -1;
+    for (size_t i = 0; i < n; i++) memcpy(nm[i].fp, fps[i], 64);
+    if (n > 1) qsort(nm, n, sizeof(*nm), adm_member_cmp);
+    size_t u = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (u > 0 && memcmp(nm[u - 1].fp, nm[i].fp, 64) == 0) continue;
+        if (u != i) memcpy(nm[u].fp, nm[i].fp, 64);
+        u++;
+    }
+    /* a member that stays keeps its own counters */
+    for (size_t i = 0; i < u; i++) {
+        const adm_member_t *old = adm_find(a, nm[i].fp);
+        if (old) memcpy(nm[i].key_tat, old->key_tat, sizeof(nm[i].key_tat));
+    }
+    free(a->m);
+    a->m = nm;
+    a->n = u;
+    return 0;
+}
+
+bool nodus_fair_adm_is_member(const nodus_fair_adm_t *a, const uint8_t fp[64])
+{
+    return a && fp && adm_find(a, fp) != NULL;
+}
+
+size_t nodus_fair_adm_member_count(const nodus_fair_adm_t *a)
+{
+    return a ? a->n : 0;
+}
+
+nodus_adm_result_t nodus_fair_adm_admit(nodus_fair_adm_t *a,
+                                        nodus_adm_kind_t kind,
+                                        const uint8_t *fp, int64_t now_ns)
+{
+    if (!a || (int)kind < 0 || kind >= NODUS_ADM_KINDS) return NODUS_ADM_REFUSED_RATE;
+    const nodus_adm_kind_limits_t *L = &a->lim.kind[kind];
+    adm_member_t *m = fp ? adm_find(a, fp) : NULL;
+    int64_t nt = 0;
+
+    if (kind == NODUS_ADM_HASHLIST) {
+        /* members only, one read at a time: the other readers stay free */
+        if (!m) {
+            a->c.refused_not_member[kind]++;
+            return NODUS_ADM_REFUSED_NOT_MEMBER;
+        }
+        if (a->hl_busy) {
+            a->c.refused_busy++;
+            return NODUS_ADM_REFUSED_BUSY;
+        }
+    }
+    if (m) {
+        int64_t nkt = 0;
+        const bool keyed = L->key_interval_ns > 0;
+        if (keyed && !adm_gcra_take(m->key_tat[kind], L->key_interval_ns,
+                                    L->key_burst, now_ns, &nkt)) {
+            a->c.refused_key[kind]++;
+            return NODUS_ADM_REFUSED_KEY;
+        }
+        if (!adm_gcra_take(a->m_tat[kind], L->member_interval_ns,
+                           L->member_burst, now_ns, &nt)) {
+            a->c.refused_rate[NODUS_ADM_MEMBER][kind]++;
+            return NODUS_ADM_REFUSED_RATE;
+        }
+        if (keyed) m->key_tat[kind] = nkt;
+        a->m_tat[kind] = nt;
+        if (kind == NODUS_ADM_HASHLIST) a->hl_busy = true;
+        a->c.admitted[NODUS_ADM_MEMBER][kind]++;
+        return NODUS_ADM_OK;
+    }
+    /* a stranger: its own bucket, then the members' bucket while it is FULL
+     * (idle): the token taken leaves at least one of the >= 2 behind */
+    if (adm_gcra_take(a->s_tat[kind], L->stranger_interval_ns,
+                      L->stranger_burst, now_ns, &nt)) {
+        a->s_tat[kind] = nt;
+        a->c.admitted[NODUS_ADM_STRANGER][kind]++;
+        return NODUS_ADM_OK;
+    }
+    if (now_ns >= 0 && a->m_tat[kind] <= now_ns &&
+        adm_gcra_take(a->m_tat[kind], L->member_interval_ns, L->member_burst,
+                      now_ns, &nt)) {
+        a->m_tat[kind] = nt;
+        a->c.borrowed[kind]++;
+        a->c.admitted[NODUS_ADM_STRANGER][kind]++;
+        return NODUS_ADM_OK;
+    }
+    a->c.refused_rate[NODUS_ADM_STRANGER][kind]++;
+    return NODUS_ADM_REFUSED_RATE;
+}
+
+void nodus_fair_adm_hashlist_done(nodus_fair_adm_t *a)
+{
+    if (a) a->hl_busy = false;
+}
+
+nodus_fair_adm_counters_t nodus_fair_adm_counters(const nodus_fair_adm_t *a)
+{
+    nodus_fair_adm_counters_t c;
+    memset(&c, 0, sizeof(c));
+    if (a) c = a->c;
+    return c;
+}
+
+/* ── the witness binding ─────────────────────────────────────────────── */
+
+nodus_fair_adm_t *nodus_witness_fair_adm(nodus_witness_t *w)
+{
+    if (!w) return NULL;
+    if (!w->fair_adm) w->fair_adm = nodus_fair_adm_new(NULL);
+    return w->fair_adm;
+}
+
+int nodus_witness_fair_adm_configure(nodus_witness_t *w,
+                                     const nodus_adm_limits_t *lim)
+{
+    if (!w) return -1;
+    nodus_fair_adm_t *fresh = nodus_fair_adm_new(lim);
+    if (!fresh) return -1;
+    if (w->fair_adm) {
+        /* the members stay: they are the chain's, not a setting */
+        const struct nodus_fair_adm *old = w->fair_adm;
+        uint8_t (*fps)[64] = old->n ? malloc(old->n * 64) : NULL;
+        if (old->n && !fps) { nodus_fair_adm_free(fresh); return -1; }
+        for (size_t i = 0; i < old->n; i++) memcpy(fps[i], old->m[i].fp, 64);
+        const int rc = nodus_fair_adm_set_members(fresh, (const uint8_t (*)[64])fps,
+                                                  old->n);
+        free(fps);
+        if (rc != 0) { nodus_fair_adm_free(fresh); return -1; }
+        fresh->tried = old->tried;
+        fresh->last_try_ns = old->last_try_ns;
+        fresh->loaded = old->loaded;
+        fresh->complete = old->complete;
+        fresh->loaded_H = old->loaded_H;
+        nodus_fair_adm_free(w->fair_adm);
+    }
+    w->fair_adm = fresh;
+    return 0;
+}
+
+unsigned nodus_witness_stranger_reader_reserve(nodus_witness_t *w)
+{
+    nodus_fair_adm_t *a = nodus_witness_fair_adm(w);
+    return a ? a->lim.stranger_reader_reserve : NODUS_ADM_STRANGER_READER_RESERVE;
+}
+
+/* The node's monotonic wait clock (the light block handler's), CLOCK_MONOTONIC
+ * on a witness without a consensus node (tests, the measurement). Node-local
+ * scheduling only. */
+static bool adm_now(nodus_witness_t *w, int64_t *now_ns)
+{
+    nodus_cmt_node_t *n = (nodus_cmt_node_t *)w->cmt_node;
+    if (n && n->mono) return n->mono(n->mono_ctx, now_ns) == CMT_OK;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return false;
+    *now_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    return true;
+}
+
+int nodus_witness_fair_adm_refresh(nodus_witness_t *w, int64_t now_ns)
+{
+    nodus_fair_adm_t *a = nodus_witness_fair_adm(w);
+    if (!a || !w->db) return -1;
+    /* at most one read a second */
+    if (a->tried && now_ns >= a->last_try_ns &&
+        now_ns - a->last_try_ns < 1000000000LL)
+        return 0;
+    a->tried = true;
+    a->last_try_ns = now_ns;
+
+    uint64_t tip = 0;
+    if (nodus_witness_v2_tip_height(w, &tip) != 0) return -1;
+    const uint64_t E = (uint64_t)DNAC_EPOCH_LENGTH;
+    const uint64_t H = (tip / E) * E;
+    if (a->loaded && a->loaded_H == H && a->complete) return 0;
+
+    nodus_storage_set_t *cur = calloc(1, sizeof(*cur));
+    nodus_storage_set_t *prev = calloc(1, sizeof(*prev));
+    uint8_t (*all)[64] = calloc(NODUS_ADM_MEMBERS_MAX, 64);
+    int ret = -1;
+    if (!cur || !prev || !all) goto done;
+    /* set(H) and set(H-E); a set that does not exist (H = 0, the epochs
+     * before the first freeze) is no members; an unreadable one keeps the
+     * members of the last load */
+    const int rc_c = H >= E ? nodus_witness_storage_set_get(w, H, cur) : 1;
+    const int rc_p = H >= 2 * E ? nodus_witness_storage_set_get(w, H - E, prev) : 1;
+    if (rc_c < 0 || rc_p < 0) goto done;
+    size_t n = 0;
+    if (rc_c == 0)
+        for (uint32_t i = 0; i < cur->count && n < NODUS_ADM_MEMBERS_MAX; i++)
+            memcpy(all[n++], cur->fps[i], 64);
+    if (rc_p == 0)
+        for (uint32_t i = 0; i < prev->count && n < NODUS_ADM_MEMBERS_MAX; i++)
+            memcpy(all[n++], prev->fps[i], 64);
+    if (nodus_fair_adm_set_members(a, (const uint8_t (*)[64])all, n) != 0)
+        goto done;
+    a->loaded = true;
+    a->loaded_H = H;
+    a->complete = rc_c == 0;
+    ret = 1;
+done:
+    free(all);
+    free(prev);
+    free(cur);
+    return ret;
+}
+
+bool nodus_witness_requester_fp(const nodus_witness_t *w,
+                                const struct nodus_tcp_conn *conn,
+                                uint8_t fp_out[64])
+{
+    _Static_assert(NODUS_KEY_BYTES == 64, "a key fingerprint is 64 bytes");
+    if (!w || !fp_out) return false;
+    if (w->req_sess_pk) {
+        /* the combined node: the session's authenticated key, handed over
+         * by nodus_witness_dispatch_dnac_session */
+        nodus_pubkey_t pk;
+        nodus_key_t fp;
+        memcpy(pk.bytes, w->req_sess_pk, NODUS_PK_BYTES);
+        if (nodus_fingerprint(&pk, &fp) != 0) return false;
+        memcpy(fp_out, fp.bytes, 64);
+        return true;
+    }
+    /* the split node: the witness IPC preface put the session's key on the
+     * connection (nodus_witness_ipc.c, ipc_on_first_frame) */
+    if (conn && conn->peer_id_set) {
+        memcpy(fp_out, conn->peer_id.bytes, 64);
+        return true;
+    }
+    return false;
+}
+
+bool nodus_witness_key_is_member(nodus_witness_t *w, const uint8_t fp[64],
+                                 int64_t now_ns)
+{
+    nodus_fair_adm_t *a = nodus_witness_fair_adm(w);
+    if (!a || !fp) return false;
+    (void)nodus_witness_fair_adm_refresh(w, now_ns);
+    return nodus_fair_adm_is_member(a, fp);
+}
+
+void nodus_witness_fair_adm_hashlist_done(nodus_witness_t *w)
+{
+    if (w) nodus_fair_adm_hashlist_done(w->fair_adm);
+}
+
+bool nodus_witness_admit_request(nodus_witness_t *w,
+                                 struct nodus_tcp_conn *conn,
+                                 nodus_adm_kind_t kind, uint32_t txn_id,
+                                 bool *member_out)
+{
+    int64_t now_ns = 0;
+    uint8_t fp[64];
+    nodus_fair_adm_t *a = nodus_witness_fair_adm(w);
+    if (member_out) *member_out = false;
+    if (!a || !adm_now(w, &now_ns)) {
+        QGP_LOG_WARN(LOG_TAG, "%s", "fair admission: no state or the "
+                     "monotonic clock is unreadable, request refused");
+        send_error(conn, txn_id, NODUS_ERR_INTERNAL_ERROR, "internal error");
+        return false;
+    }
+    const bool have = nodus_witness_requester_fp(w, conn, fp);
+    (void)nodus_witness_fair_adm_refresh(w, now_ns);
+    const nodus_adm_result_t r = nodus_fair_adm_admit(a, kind, have ? fp : NULL,
+                                                      now_ns);
+    if (member_out) *member_out = have && nodus_fair_adm_is_member(a, fp);
+    switch (r) {
+    case NODUS_ADM_OK:
+        return true;
+    case NODUS_ADM_REFUSED_KEY:
+        send_error(conn, txn_id, NODUS_ERR_RATE_LIMITED,
+                   "per-key rate limit reached, retry later");
+        break;
+    case NODUS_ADM_REFUSED_NOT_MEMBER:
+        send_error(conn, txn_id, NODUS_ERR_RATE_LIMITED,
+                   "hash lists are served to members of the storage set only");
+        break;
+    case NODUS_ADM_REFUSED_BUSY:
+        send_error(conn, txn_id, NODUS_ERR_RATE_LIMITED,
+                   "a hash list is being read, retry later");
+        break;
+    default:
+        send_error(conn, txn_id, NODUS_ERR_RATE_LIMITED,
+                   "rate limit reached, ask another node");
+        break;
+    }
+    return false;
+}
+
+/* ── dnac_storage_rows ───────────────────────────────────────────────── */
+
+static size_t g_rows_page_rows;   /* TEST SEAM: 0 = the byte ceiling */
+
+void nodus_storage_rows_set_page_rows(size_t rows)
+{
+    g_rows_page_rows = rows;
+}
+
+#define SR_BAD(msg) do { if (ec) *ec = NODUS_ERR_PROTOCOL_ERROR;           \
+                         if (em && cap) snprintf(em, cap, "%s", (msg));    \
+                         return -1; } while (0)
+
+static size_t sr_row_len(unsigned t)
+{
+    switch (t) {
+    case 1: return 84;   case 2: return 72;  case 3: return 80;
+    case 4: return 33;   case 5: return 165;  case 7: return 2656;
+    default: return 0;
+    }
+}
+
+static size_t sr_key_len(unsigned t)
+{
+    switch (t) {
+    case 1: return 72;   case 2: case 3: return 8;   case 4: return 9;
+    default: return 0;
+    }
+}
+
+static uint64_t sr_get64(const uint8_t *p)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
+    return v;
+}
+
+static void sr_put64(uint8_t *p, uint64_t v)
+{
+    for (int i = 7; i >= 0; i--) { p[i] = (uint8_t)v; v >>= 8; }
+}
+
+static void sr_put32(uint8_t *p, uint32_t v)
+{
+    for (int i = 3; i >= 0; i--) { p[i] = (uint8_t)v; v >>= 8; }
+}
+
+int nodus_storage_rows_request_decode(const uint8_t *payload, size_t len,
+                                      nodus_storage_rows_req_t *out,
+                                      int *ec, char *em, size_t cap)
+{
+    cbor_decoder_t d;
+    size_t         n = 0;
+    unsigned       seen = 0;        /* 1 t, 2 after, 4 fps, 8 k */
+
+    if (!out) SR_BAD("no request");
+    memset(out, 0, sizeof(*out));
+    if (!payload || decode_args(payload, len, &d, &n) != 0)
+        SR_BAD("missing args map");
+    /* A RAISED decoder reports reaching the end of the input as an error
+     * (nodus_cbor.h), so a value that is owed and missing - the value of an
+     * unknown key, or anything inside an unknown container, cut off at the end
+     * of the frame - is a PROTOCOL_ERROR below (d.error) and not a quiet END.
+     * The frame is at most NODUS_MAX_FRAME_TCP bytes, so no array can hold
+     * more items than that. */
+    cbor_decoder_set_max_items(&d, NODUS_MAX_FRAME_TCP);
+    for (size_t i = 0; i < n; i++) {
+        cbor_item_t key = cbor_decode_next(&d);
+        if (key.type != CBOR_ITEM_TSTR)
+            SR_BAD("an argument key is not text");
+        if (key.tstr.len == 1 && key.tstr.ptr[0] == 't') {
+            cbor_item_t v = cbor_decode_next(&d);
+            if ((seen & 1u) || v.type != CBOR_ITEM_UINT || v.uint_val < 1 ||
+                v.uint_val > 7)
+                SR_BAD("t is not one integer 1..7");
+            out->t = (unsigned)v.uint_val;
+            seen |= 1u;
+        } else if (key.tstr.len == 5 && memcmp(key.tstr.ptr, "after", 5) == 0) {
+            cbor_item_t v = cbor_decode_next(&d);
+            if ((seen & 2u) || v.type != CBOR_ITEM_BSTR || v.bstr.len == 0 ||
+                v.bstr.len > sizeof(out->after))
+                SR_BAD("after is not one byte string of 1..72 bytes");
+            memcpy(out->after, v.bstr.ptr, v.bstr.len);
+            out->after_len = v.bstr.len;
+            seen |= 2u;
+        } else if (key.tstr.len == 3 && memcmp(key.tstr.ptr, "fps", 3) == 0) {
+            cbor_item_t a = cbor_decode_next(&d);
+            /* the count is checked at the header, before any element */
+            if ((seen & 4u) || a.type != CBOR_ITEM_ARRAY || a.count < 1 ||
+                a.count > NODUS_STORAGE_ROWS_MAX_FPS)
+                SR_BAD("fps is not one array of 1..128");
+            for (size_t j = 0; j < a.count; j++) {
+                cbor_item_t b = cbor_decode_next(&d);
+                if (b.type != CBOR_ITEM_BSTR || b.bstr.len != 64)
+                    SR_BAD("a fingerprint is not a byte string of 64 bytes");
+                memcpy(out->fps[j], b.bstr.ptr, 64);
+            }
+            out->n_fps = a.count;
+            seen |= 4u;
+        } else if (key.tstr.len == 1 && key.tstr.ptr[0] == 'k') {
+            cbor_item_t v = cbor_decode_next(&d);
+            if ((seen & 8u) || v.type != CBOR_ITEM_UINT)
+                SR_BAD("k is not one integer");
+            out->k = v.uint_val;
+            seen |= 8u;
+        } else {
+            cbor_decode_skip(&d);
+        }
+    }
+    if (d.error || !(seen & 1u)) SR_BAD("missing or invalid t");
+
+    const unsigned t = out->t;
+    if (t >= 1 && t <= 4) {
+        if (seen & (4u | 8u)) SR_BAD("tables 1..4 take only after");
+        if (out->after_len != 0 && out->after_len != sr_key_len(t))
+            SR_BAD("after has not the length of the table's key");
+        if (out->after_len) {
+            /* every number in a key is a committed int64 */
+            const uint64_t first = t == 4 ? sr_get64(out->after + 1)
+                                          : sr_get64(out->after);
+            if (first > (uint64_t)INT64_MAX) SR_BAD("after is out of range");
+        }
+    } else if (t == 5 || t == 7) {
+        if ((seen & (2u | 8u)) || !(seen & 4u))
+            SR_BAD("tables 5 and 7 take only fps");
+        for (size_t j = 1; j < out->n_fps; j++)
+            if (memcmp(out->fps[j - 1], out->fps[j], 64) >= 0)
+                SR_BAD("fps are not strictly ascending");
+    } else {                                                   /* t = 6 */
+        if ((seen & (2u | 4u)) || !(seen & 8u) || out->k == 0)
+            SR_BAD("table 6 takes only k >= 1");
+    }
+    return 0;
+}
+
+/* ── the rows of one snapshot ───────────────────────────────────────── */
+
+static bool sr_int(sqlite3_stmt *st, int c, int64_t lo, int64_t hi, int64_t *o)
+{
+    if (sqlite3_column_type(st, c) != SQLITE_INTEGER) return false;
+    const int64_t v = sqlite3_column_int64(st, c);
+    if (v < lo || v > hi) return false;
+    *o = v;
+    return true;
+}
+
+static const uint8_t *sr_blob(sqlite3_stmt *st, int c, int len)
+{
+    if (sqlite3_column_type(st, c) != SQLITE_BLOB ||
+        sqlite3_column_bytes(st, c) != len)
+        return NULL;
+    return sqlite3_column_blob(st, c);
+}
+
+/* Tables 1..4: rows after the key, ascending, one page. `buf` holds
+ * max_rows rows; *more is set when a further row exists. @return 0 / -1 (a
+ * read fault or a row that is not what its writer guarantees). */
+static int sr_page(sqlite3 *db, const nodus_storage_rows_req_t *req,
+                   size_t max_rows, uint8_t *buf, size_t *len, bool *more)
+{
+    static const char *const SQL[5] = {
+        NULL,
+        "SELECT epoch_start, node_fp, fail_streak, grace_until "
+        "FROM v2_storage_set_members "
+        "WHERE epoch_start > ?1 OR (epoch_start = ?1 AND node_fp > ?2) "
+        "ORDER BY epoch_start ASC, node_fp ASC LIMIT ?3",
+        "SELECT epoch_start, set_hash FROM v2_storage_sets "
+        "WHERE epoch_start > ?1 ORDER BY epoch_start ASC LIMIT ?3",
+        "SELECT k, root, published_height FROM v2_storage_segments "
+        "WHERE k > ?1 ORDER BY k ASC LIMIT ?3",
+        "SELECT param_id, new_value, effective_block, commit_block, "
+        "proposal_nonce FROM chain_config_history "
+        "WHERE param_id > ?1 OR (param_id = ?1 AND effective_block > ?2) "
+        "ORDER BY param_id ASC, effective_block ASC LIMIT ?3"
+    };
+    const size_t rl = sr_row_len(req->t);
+    sqlite3_stmt *st = NULL;
+    int rc, ret = -1;
+    size_t n = 0;
+
+    *len = 0;
+    *more = false;
+    if (sqlite3_prepare_v2(db, SQL[req->t], -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    /* the cursor: "nothing yet" is below every row */
+    switch (req->t) {
+    case 1:
+        sqlite3_bind_int64(st, 1, req->after_len ? (int64_t)sr_get64(req->after) : -1);
+        if (req->after_len)
+            sqlite3_bind_blob(st, 2, req->after + 8, 64, SQLITE_STATIC);
+        else
+            sqlite3_bind_blob(st, 2, "", 0, SQLITE_STATIC);
+        break;
+    case 2: case 3:
+        sqlite3_bind_int64(st, 1, req->after_len ? (int64_t)sr_get64(req->after) : -1);
+        break;
+    default:
+        sqlite3_bind_int64(st, 1, req->after_len ? (int64_t)req->after[0] : -1);
+        sqlite3_bind_int64(st, 2, req->after_len ? (int64_t)sr_get64(req->after + 1) : -1);
+        break;
+    }
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)max_rows + 1);
+
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        int64_t a = 0, b = 0, c = 0, d = 0, e = 0;
+        const uint8_t *p = NULL;
+        uint8_t *r;
+        if (n == max_rows) { *more = true; break; }
+        r = buf + n * rl;
+        switch (req->t) {
+        case 1:
+            if (!sr_int(st, 0, 1, INT64_MAX, &a) || !(p = sr_blob(st, 1, 64)) ||
+                !sr_int(st, 2, 0, UINT32_MAX, &b) ||
+                !sr_int(st, 3, 0, INT64_MAX, &c))
+                goto done;
+            sr_put64(r, (uint64_t)a);
+            memcpy(r + 8, p, 64);
+            sr_put32(r + 72, (uint32_t)b);
+            sr_put64(r + 76, (uint64_t)c);
+            break;
+        case 2:
+            if (!sr_int(st, 0, 1, INT64_MAX, &a) || !(p = sr_blob(st, 1, 64)))
+                goto done;
+            sr_put64(r, (uint64_t)a);
+            memcpy(r + 8, p, 64);
+            break;
+        case 3:
+            if (!sr_int(st, 0, 1, INT64_MAX, &a) || !(p = sr_blob(st, 1, 64)) ||
+                !sr_int(st, 2, 1, INT64_MAX, &b))
+                goto done;
+            sr_put64(r, (uint64_t)a);
+            memcpy(r + 8, p, 64);
+            sr_put64(r + 72, (uint64_t)b);
+            break;
+        default:
+            /* the bounds nodus_witness_v2_trie.c rd_chaincfg holds the rows to */
+            if (!sr_int(st, 0, 0, 255, &a) ||
+                !sr_int(st, 1, INT64_MIN, INT64_MAX, &b) ||
+                !sr_int(st, 2, 0, INT64_MAX, &c) ||
+                !sr_int(st, 3, 0, INT64_MAX, &d) ||
+                !sr_int(st, 4, 0, INT64_MAX, &e))
+                goto done;
+            r[0] = (uint8_t)a;
+            sr_put64(r + 1, (uint64_t)b);
+            sr_put64(r + 9, (uint64_t)c);
+            sr_put64(r + 17, (uint64_t)d);
+            sr_put64(r + 25, (uint64_t)e);
+            break;
+        }
+        n++;
+    }
+    if (*more || rc == SQLITE_DONE) {
+        *len = n * rl;
+        ret = 0;
+    }
+done:
+    sqlite3_finalize(st);
+    return ret;
+}
+
+/* Tables 5 and 7: one row per fingerprint asked, ascending, those not
+ * present left out. */
+static int sr_by_fp(sqlite3 *db, const nodus_storage_rows_req_t *req,
+                    uint8_t *buf, size_t *len)
+{
+    sqlite3_stmt *st = NULL;
+    size_t n = 0;
+    const size_t rl = sr_row_len(req->t);
+    int ret = -1;
+
+    *len = 0;
+    if (sqlite3_prepare_v2(db, req->t == 5
+            ? "SELECT node_fp, payee_fp, bond, status, registered_height, "
+              "exit_height, fail_streak, grace_until FROM v2_storage_nodes "
+              "WHERE node_fp = ?1"
+            : "SELECT node_fp, node_pk FROM v2_storage_nodes WHERE node_fp = ?1",
+            -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    for (size_t i = 0; i < req->n_fps; i++) {
+        int rc;
+        sqlite3_reset(st);
+        sqlite3_bind_blob(st, 1, req->fps[i], 64, SQLITE_STATIC);
+        rc = sqlite3_step(st);
+        if (rc == SQLITE_DONE) continue;          /* left out: "unknown" */
+        if (rc != SQLITE_ROW) goto done;
+        uint8_t *r = buf + n * rl;
+        const uint8_t *fp = sr_blob(st, 0, 64);
+        if (!fp || memcmp(fp, req->fps[i], 64) != 0) goto done;
+        if (req->t == 5) {
+            int64_t bond, status, reg, ex, fs, gr;
+            const uint8_t *py = sr_blob(st, 1, 64);
+            /* the registry scan's bounds (nodus_witness_roots_v2.c) */
+            if (!py || !sr_int(st, 2, 0, INT64_MAX, &bond) ||
+                !sr_int(st, 3, DNA_V2_STORAGE_ACTIVE, DNA_V2_STORAGE_RELEASED,
+                        &status) ||
+                !sr_int(st, 4, 1, INT64_MAX, &reg) ||
+                !sr_int(st, 5, 0, INT64_MAX, &ex) ||
+                !sr_int(st, 6, 0, UINT32_MAX, &fs) ||
+                !sr_int(st, 7, 0, INT64_MAX, &gr))
+                goto done;
+            memcpy(r, fp, 64);
+            memcpy(r + 64, py, 64);
+            sr_put64(r + 128, (uint64_t)bond);
+            r[136] = (uint8_t)status;
+            sr_put64(r + 137, (uint64_t)reg);
+            sr_put64(r + 145, (uint64_t)ex);
+            sr_put32(r + 153, (uint32_t)fs);
+            sr_put64(r + 157, (uint64_t)gr);
+        } else {
+            const uint8_t *pk = sr_blob(st, 1, DNAC_PUBKEY_SIZE);
+            if (!pk) goto done;
+            memcpy(r, fp, 64);
+            memcpy(r + 64, pk, DNAC_PUBKEY_SIZE);
+        }
+        n++;
+    }
+    *len = n * rl;
+    ret = 0;
+done:
+    sqlite3_finalize(st);
+    return ret;
+}
+
+/* Table 6: the P block hashes of segment k in height order. 1 = the segment
+ * is not published, 2 = a block of it is missing, -1 = a read fault. */
+static int sr_hashes(sqlite3 *db, uint64_t k, uint8_t *buf, size_t *len)
+{
+    const uint64_t P = (uint64_t)DNA_V2_SEGMENT_BLOCKS;
+    sqlite3_stmt *st = NULL;
+    int rc, ret = -1;
+
+    *len = 0;
+    if (k > (uint64_t)INT64_MAX / P) return 1;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM v2_storage_segments WHERE k = ?1",
+                           -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)k);
+    rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    st = NULL;
+    if (rc == SQLITE_DONE) return 1;
+    if (rc != SQLITE_ROW) return -1;
+
+    const uint64_t first = (k - 1) * P + 1, last = k * P;
+    if (sqlite3_prepare_v2(db, "SELECT global_height, block_id FROM v2_blocks "
+                           "WHERE global_height BETWEEN ?1 AND ?2 "
+                           "ORDER BY global_height ASC", -1, &st, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_int64(st, 1, (sqlite3_int64)first);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)last);
+    uint64_t expect = first;
+    ret = 2;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        int64_t h = 0;
+        const uint8_t *id;
+        /* a row that is there but is not what its writer guarantees (a
+         * height or a block id of the wrong type or length) is a READ FAULT
+         * (-1); a height that jumps past the one expected is a block that is
+         * not held (2). Neither is ever a part of the list. */
+        if (!sr_int(st, 0, 0, INT64_MAX, &h) || !(id = sr_blob(st, 1, 64))) {
+            ret = -1;
+            goto done;
+        }
+        if ((uint64_t)h != expect) goto done;               /* ret is 2 */
+        memcpy(buf + (expect - first) * 64, id, 64);
+        expect++;
+    }
+    if (rc != SQLITE_DONE) { ret = -1; goto done; }
+    if (expect == last + 1) {
+        *len = (size_t)(P * 64u);
+        ret = 0;
+    }
+done:
+    sqlite3_finalize(st);
+    return ret;
+}
+
+int nodus_storage_rows_build(nodus_witness_t *w,
+                             const nodus_storage_rows_req_t *req,
+                             bool member, uint32_t txn_id,
+                             uint8_t **frame, size_t *frame_len,
+                             int *ec, char *em, size_t cap)
+{
+    uint8_t *rows = NULL, *out = NULL;
+    size_t   rows_cap = 0, rows_len = 0, flen;
+    bool     more = false;
+    uint64_t h = 0;
+    int      rc = -1, code = NODUS_ERR_INTERNAL_ERROR;
+    const char *msg = "internal error";
+
+    if (frame) *frame = NULL;
+    if (frame_len) *frame_len = 0;
+    if (!w || !w->db || !req || !frame || !frame_len || req->t < 1 || req->t > 7)
+        goto fail;
+    if (req->t == 6 && !member) {
+        code = NODUS_ERR_RATE_LIMITED;
+        msg = "hash lists are served to members of the storage set only";
+        goto fail;
+    }
+    if (nodus_witness_v2_tip_height(w, &h) != 0) {
+        msg = "the committed height is unreadable";
+        goto fail;
+    }
+
+    if (req->t == 6)
+        rows_cap = (size_t)DNA_V2_SEGMENT_BLOCKS * 64u;
+    else if (req->t == 5 || req->t == 7)
+        rows_cap = req->n_fps * sr_row_len(req->t);
+    else
+        rows_cap = NODUS_STORAGE_ROWS_MAX_BYTES;
+    if (rows_cap > NODUS_STORAGE_ROWS_MAX_BYTES) {
+        msg = "the page would exceed the answer ceiling";
+        goto fail;
+    }
+    rows = malloc(rows_cap ? rows_cap : 1);
+    if (!rows) { msg = "allocation failed"; goto fail; }
+
+    if (req->t <= 4) {
+        size_t max_rows = NODUS_STORAGE_ROWS_MAX_BYTES / sr_row_len(req->t);
+        if (g_rows_page_rows && g_rows_page_rows < max_rows)
+            max_rows = g_rows_page_rows;
+        if (sr_page(w->db, req, max_rows, rows, &rows_len, &more) != 0) {
+            msg = "a committed row is unreadable or malformed";
+            goto fail;
+        }
+    } else if (req->t == 5 || req->t == 7) {
+        if (sr_by_fp(w->db, req, rows, &rows_len) != 0) {
+            msg = "a committed row is unreadable or malformed";
+            goto fail;
+        }
+    } else {
+        const int hr = sr_hashes(w->db, req->k, rows, &rows_len);
+        if (hr == 1 || hr == 2) {
+            code = NODUS_ERR_NOT_FOUND;
+            msg = hr == 1 ? "the segment is not published"
+                          : "a block of the segment is not held";
+            goto fail;
+        }
+        if (hr != 0) {
+            msg = "the block hashes are unreadable";
+            goto fail;
+        }
+    }
+
+    {
+        cbor_encoder_t enc;
+        const size_t ocap = rows_len + 192;
+        out = malloc(ocap);
+        if (!out) { msg = "allocation failed"; goto fail; }
+        cbor_encoder_init(&enc, out, ocap);
+        enc_dnac_response(&enc, txn_id, "dnac_storage_rows", 4);
+        cbor_encode_cstr(&enc, "h");    cbor_encode_uint(&enc, h);
+        cbor_encode_cstr(&enc, "t");    cbor_encode_uint(&enc, req->t);
+        cbor_encode_cstr(&enc, "rows"); cbor_encode_bstr(&enc, rows, rows_len);
+        cbor_encode_cstr(&enc, "more"); cbor_encode_bool(&enc, more);
+        flen = cbor_encoder_len(&enc);
+        if (flen == 0) { msg = "response buffer overflow"; goto fail; }
+    }
+    *frame = out;
+    *frame_len = flen;
+    out = NULL;
+    rc = 0;
+    goto done;
+fail:
+    if (ec) *ec = code;
+    if (em && cap) snprintf(em, cap, "%s", msg);
+    if (code == NODUS_ERR_INTERNAL_ERROR)
+        QGP_LOG_WARN(LOG_TAG, "dnac_storage_rows: %s", msg);
+done:
+    free(out);
+    free(rows);
+    return rc;
+}
+
+/* The reader's side (nodus_witness_read_method_run): decode, build, send. */
+static void handle_dnac_storage_rows(nodus_witness_t *w,
+                                     struct nodus_tcp_conn *conn,
+                                     const uint8_t *payload, size_t len,
+                                     uint32_t txn_id)
+{
+    nodus_storage_rows_req_t req;
+    uint8_t *frame = NULL;
+    size_t   flen = 0;
+    int      ec = 0;
+    char     em[96];
+
+    if (nodus_storage_rows_request_decode(payload, len, &req, &ec, em,
+                                          sizeof(em)) != 0 ||
+        nodus_storage_rows_build(w, &req, nodus_read_job_member(), txn_id,
+                                 &frame, &flen, &ec, em, sizeof(em)) != 0) {
+        send_error(conn, txn_id, ec ? ec : NODUS_ERR_INTERNAL_ERROR,
+                   ec ? em : "internal error");
+        return;
+    }
+    nodus_read_reply_send(conn, frame, flen);
+    free(frame);
+}
+
+/* The loop's side: refuse what is malformed, admit by class, then hand the
+ * request to a reader thread. What the loop reads of the database here is
+ * only the membership of the asker: the committed tip (one indexed MAX read)
+ * and, when the epoch of the tip changed or set(H) was missing, the two
+ * frozen sets (nodus_witness_fair_adm_refresh) - at most once a second, at
+ * most about 2 x 1024 member rows. No table of the answer is read on the loop
+ * and no reader is started for a refused request. */
+static void handle_dnac_storage_rows_loop(nodus_witness_t *w,
+                                          struct nodus_tcp_conn *conn,
+                                          const uint8_t *payload, size_t len,
+                                          uint32_t txn_id)
+{
+    nodus_storage_rows_req_t req;
+    int  ec = 0;
+    char em[96];
+    bool member = false;
+
+    if (nodus_storage_rows_request_decode(payload, len, &req, &ec, em,
+                                          sizeof(em)) != 0) {
+        send_error(conn, txn_id, ec, em);
+        return;
+    }
+    const bool hashlist = req.t == 6;
+    if (!nodus_witness_admit_request(w, conn,
+                                     hashlist ? NODUS_ADM_HASHLIST
+                                              : NODUS_ADM_ROWS,
+                                     txn_id, &member))
+        return;
+    const int rc = nodus_witness_read_svc_route_rows(
+        w, conn, payload, len, txn_id, member, hashlist,
+        nodus_witness_stranger_reader_reserve(w));
+    if (rc == 1) return;                    /* queued; the answer comes later */
+    if (hashlist) nodus_witness_fair_adm_hashlist_done(w);
+    if (rc == 2) return;                    /* refused, the error is sent    */
+    /* no read service, or a connection that cannot be told from a
+     * replacement: rows are never read on the consensus loop */
+    send_error(conn, txn_id, NODUS_ERR_RATE_LIMITED,
+               "storage rows are not served by this node");
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * Dispatch router
  * ════════════════════════════════════════════════════════════════════ */
 
@@ -8406,6 +9399,8 @@ int nodus_witness_read_method_run(nodus_witness_t *w,
     case NODUS_READ_M_VALIDATOR_LIST:
         handle_dnac_validator_list_query(w, conn, payload, len, txn_id);
         break;
+    case NODUS_READ_M_STORAGE_ROWS:
+        handle_dnac_storage_rows(w, conn, payload, len, txn_id); break;
     default:
         return -1;
     }
@@ -8417,6 +9412,14 @@ void nodus_witness_handle_dnac(nodus_witness_t *w,
                                 const uint8_t *payload, size_t len,
                                 const char *method, uint32_t txn_id) {
     if (!w || !conn || !payload || !method) return;
+
+    /* Light storage node, package 3: the rows method is admitted by class
+     * first (nodus_witness_handlers.h "fair admission") and only then handed
+     * to a reader; it is not in the read service's by-name table. */
+    if (strcmp(method, "dnac_storage_rows") == 0) {
+        handle_dnac_storage_rows_loop(w, conn, payload, len, txn_id);
+        return;
+    }
 
     /* HF-11 P4 (Z-34): a read method goes to the read service's reader
      * threads when the service runs and can answer this connection later;

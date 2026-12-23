@@ -631,6 +631,11 @@ static void witness_sleep_ms(long ms) {
  * this pointer used to read "the top OPEN entry" and rotted the moment
  * that entry was resolved and a newer one (F-10) took the top slot. */
 static int witness_db_open_fail(nodus_witness_t *witness) {
+#ifdef NODUS_EVM_ENABLED
+    /* the proof readers hold connections to this file: stopped before it is
+     * closed (a no-op, as no service starts before the open completes) */
+    nodus_witness_state_proof_disable(witness);
+#endif
     if (witness->db) {
         sqlite3_close(witness->db);
         witness->db = NULL;
@@ -722,6 +727,15 @@ static int witness_db_open_attempt(nodus_witness_t *witness,
      * handle the post-open gate accepted, never to the next one
      * (nodus_witness.h, v2_chain32_valid). */
     witness->v2_chain32_valid = false;
+#ifdef NODUS_EVM_ENABLED
+    /* every open of the chain database replaces the handle (the pointer is
+     * overwritten): a proof service on the old file is stopped first, as the
+     * read service restarts on a replaced handle (nodus_witness_read_svc.c) */
+    nodus_witness_state_proof_disable(witness);
+#endif
+    /* a new handle is a new start attempt, also after a failed one (at the
+     * same address) */
+    witness->state_proof_db_seen = NULL;
     int rc = sqlite3_open(db_path, &witness->db);
     if (rc != SQLITE_OK) {
         fprintf(stderr, "%s: failed to open %s: %s\n",
@@ -3262,6 +3276,12 @@ void nodus_witness_tick(nodus_witness_t *witness) {
      * the running check: an answer built before a stop is still sent. A
      * witness without the service does nothing here. */
     nodus_witness_state_proof_poll(witness);
+    /* The production start of the service with its compiled limits, and its
+     * restart on a replaced database handle: nothing while the switch
+     * NODUS_STATE_PROOF_PRODUCTION_ENABLED is 0 (light storage plan §5.11
+     * item 2: off on live nodes until the operator sets the measured
+     * limits). */
+    nodus_witness_state_proof_ensure(witness);
 #endif
     /* HF-11 P4 (Z-34): the read readers' finished answers come back to THIS
      * loop to be sent, and the service is started once the chain database
@@ -3462,6 +3482,11 @@ void nodus_witness_close(nodus_witness_t *witness) {
 
     /* Z-35 — the dnac_v3_block decode kept between requests (heap only). */
     nodus_witness_v3_block_cache_free(witness);
+
+    /* Light storage node, package 3: the fair admission's buckets (heap
+     * only; the reader threads that report to it were joined above). */
+    nodus_fair_adm_free(witness->fair_adm);
+    witness->fair_adm = NULL;
 
     if (witness->db) {
         sqlite3_close(witness->db);

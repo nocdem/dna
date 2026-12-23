@@ -1985,10 +1985,13 @@ int nodus_client_dnac_hf9_shadow(nodus_client_t *client, uint64_t height,
  * text keys, every key exactly once, an unknown key is skipped, integers CBOR
  * unsigned, opaque bytes CBOR byte strings).
  *
- * Request  "a": {"leg":  uint 1..8 (plan §4.2, L1..L8),
+ * Request  "a": {"leg":  uint 1..15 (plan §4.2, L1..L8; HF-10 legs 9..13;
+ *                        HF-11 legs 14..15),
  *                "keys": array of 1..128 bstr, no repeat - the canonical key
  *                        bytes of §4.2: 64 B for legs 1/2/3/5, 3..36 B for
- *                        leg 4, 8 B big-endian for legs 6/7/8}
+ *                        leg 4, 8 B big-endian for legs 6/7/8; the server
+ *                        holds each leg to its own length, up to 128 B
+ *                        (leg 10)}
  * Response "r": {"h":     uint  the latest committed height of the snapshot;
  *                               the composition chain ends at the AppHash of
  *                               header h + 1,
@@ -2020,8 +2023,15 @@ int nodus_client_dnac_hf9_shadow(nodus_client_t *client, uint64_t height,
 #define NODUS_DNAC_STATE_PROOF_MAX_NODES   (128u * 131u)
 #define NODUS_DNAC_STATE_PROOF_NODE_MAX    1060u
 #define NODUS_DNAC_STATE_PROOF_MAX_STEPS   5u
-#define NODUS_DNAC_STATE_PROOF_MAX_LEGS    12u
+/* The widest composition step of generation 8 (SYSTEM "NDS.SYS.v9") holds 16
+ * roots (shared/dnac/ledger_roots_v2.h DNA_V2_PROOF_LEGS_MAX); the limit was
+ * 12 until package 3 of the light storage node (defect D-2). */
+#define NODUS_DNAC_STATE_PROOF_MAX_LEGS    16u
 #define NODUS_DNAC_STATE_PROOF_MAX_SIB     64u
+/** The leg numbers the service knows, and the longest canonical key (leg 10:
+ *  two 64-byte hashes). */
+#define NODUS_DNAC_STATE_PROOF_LEGS        15
+#define NODUS_DNAC_STATE_PROOF_KEY_MAX     128u
 
 typedef struct {
     uint32_t t;                                /* 1 COMPOSE, 2 HEAD, 3 MERKLE */
@@ -2051,7 +2061,8 @@ typedef struct {
 } nodus_dnac_state_proof_t;
 
 /** Encode the `dnac_state_proof` request frame (the T2 query map with the
- *  session token): leg 1..8, `n_keys` 1..128 keys of `key_lens[i]` bytes.
+ *  session token): leg 1..15, `n_keys` 1..128 keys of `key_lens[i]` 1..128
+ *  bytes.
  *  @return 0 and `*len_out`; -1 on NULL, a bound or a buffer too small. */
 int nodus_dnac_state_proof_request_encode(uint32_t txn,
                                           const uint8_t token[NODUS_SESSION_TOKEN_LEN],
@@ -2087,6 +2098,110 @@ int nodus_client_dnac_state_proof(nodus_client_t *client, int leg,
                                   const size_t *key_lens, size_t n_keys,
                                   nodus_dnac_state_proof_t *out,
                                   uint8_t **raw_out, int *server_err_out);
+
+/* ── dnac_storage_rows - the committed rows the light storage node needs ─
+ * Plan docs/plans/approved/2026-12-23-light-storage-node.md §6.1 (the
+ * formats are fixed there). Read-only, answered on the node's reader threads
+ * from one committed snapshot. The tier-2 `dnac_*` conventions; all integers
+ * inside rows are big-endian.
+ *
+ * Request  "a": {"t": uint 1..7,
+ *                "after": bstr, optional, the key of the last row received
+ *                         (t = 1..4 only; 72 / 8 / 8 / 9 bytes),
+ *                "fps": array of 1..128 bstr of 64 bytes, strictly ascending
+ *                         (t = 5 and 7 only),
+ *                "k": uint (t = 6 only)}
+ * Response "r": {"h": uint committed height of the snapshot, "t": uint,
+ *                "rows": bstr, at most 1 105 920 bytes,
+ *                "more": bool (always false for t = 5..7)}
+ *
+ *   t  rows                 row bytes                                    len
+ *   1  set members          epoch_start u64, node_fp 64, fail_streak u32,
+ *                           grace_until u64                               84
+ *   2  set headers          epoch_start u64, set_hash 64                   72
+ *   3  segments             k u64, root 64, published_height u64           80
+ *   4  chain config         param_id u8, new_value u64, effective_block
+ *                           u64, commit_block u64, proposal_nonce u64      33
+ *   5  registry             node_fp 64, payee_fp 64, bond u64, status u8,
+ *                           registered u64, exit u64, fail_streak u32,
+ *                           grace_until u64 (no key)                      165
+ *   6  hashes               the P block hashes of segment k, height order;
+ *                           64 x P in all                                  -
+ *   7  member keys          node_fp 64, node_pk 2592                      2656
+ *
+ * Errors: PROTOCOL_ERROR (also the fixed text NODUS_DNAC_UNKNOWN_METHOD_MSG
+ * of an older node), NOT_FOUND (also table 6 when a block of the segment is
+ * missing), RATE_LIMITED, INTERNAL_ERROR. Table 6 is answered to members of
+ * the storage set only; another asker gets RATE_LIMITED.
+ *
+ * The answer is never trusted by itself. The decoder checks the shape before
+ * the caller uses a byte: a whole number of rows, keys strictly ascending and
+ * above `after`, every table 5 / 7 row one of the fingerprints asked and in
+ * ascending order (a row left out means "unknown", never "absent"), numbers
+ * in the ranges of the leaf functions, table 6 exactly 64 x P bytes. It
+ * allocates nothing: `rows` points INTO the raw reply. */
+#define NODUS_DNAC_STORAGE_ROWS_MAX_FPS    128u
+#define NODUS_DNAC_STORAGE_ROWS_MAX_BYTES  1105920u
+#define NODUS_DNAC_STORAGE_ROWS_T_MEMBERS   1u
+#define NODUS_DNAC_STORAGE_ROWS_T_SETS      2u
+#define NODUS_DNAC_STORAGE_ROWS_T_SEGMENTS  3u
+#define NODUS_DNAC_STORAGE_ROWS_T_CONFIG    4u
+#define NODUS_DNAC_STORAGE_ROWS_T_REGISTRY  5u
+#define NODUS_DNAC_STORAGE_ROWS_T_HASHES    6u
+#define NODUS_DNAC_STORAGE_ROWS_T_KEYS      7u
+
+typedef struct {
+    uint64_t       height;      /* "h": the snapshot's committed height     */
+    uint32_t       t;
+    const uint8_t *rows;        /* points INTO the raw reply                */
+    size_t         rows_len;
+    bool           more;
+} nodus_dnac_storage_rows_t;
+
+/** The row length of table `t` (1..5, 7); 0 for table 6 and for any other
+ *  value. */
+size_t nodus_dnac_storage_rows_row_len(unsigned t);
+
+/** The length of the `after` key of table `t` (1..4: 72, 8, 8, 9), else 0. */
+size_t nodus_dnac_storage_rows_key_len(unsigned t);
+
+/** Encode the request frame. `after` / `after_len` only for t = 1..4 (NULL, 0
+ *  for the first page); `fps` / `n_fps` (strictly ascending 64-byte values)
+ *  only for t = 5 and 7; `k` only for t = 6.
+ *  @return 0 and `*len_out`; -1 on NULL, a bound, an order or a buffer too
+ *  small. */
+int nodus_dnac_storage_rows_request_encode(
+        uint32_t txn, const uint8_t token[NODUS_SESSION_TOKEN_LEN],
+        unsigned t, const uint8_t *after, size_t after_len,
+        const uint8_t (*fps)[64], size_t n_fps, uint64_t k,
+        uint8_t *buf, size_t cap, size_t *len_out);
+
+/** Decode a raw response. `t`, `after`, `fps`, `n_fps` are the request's;
+ *  `p_blocks` is P of the chain (DNA_V2_SEGMENT_BLOCKS, 17280 at epoch length
+ *  720) and is read for t = 6 only. STRICT: "h", "t", "rows", "more" each
+ *  exactly once, unknown keys skipped, every check above BEFORE `out` is
+ *  filled.
+ *  @return 0; -1 malformed (`out` zeroed). */
+int nodus_dnac_storage_rows_decode(const uint8_t *raw, size_t raw_len,
+                                   unsigned t, const uint8_t *after,
+                                   size_t after_len,
+                                   const uint8_t (*fps)[64], size_t n_fps,
+                                   uint64_t p_blocks,
+                                   nodus_dnac_storage_rows_t *out);
+
+/** Ask a node for rows (one request, one page). `*raw_out` receives a
+ *  malloc'd copy of the reply that `out->rows` points into: the caller frees
+ *  it with free() AFTER it is done with `out`.
+ *  @return 0; the node's NODUS_ERR_* (also in *server_err_out; an older node
+ *  answers NODUS_ERR_PROTOCOL_ERROR with NODUS_DNAC_UNKNOWN_METHOD_MSG);
+ *  NODUS_ERR_TIMEOUT; NODUS_ERR_PROTOCOL_ERROR for a reply refused here; -1
+ *  invalid arguments / not ready / send. */
+int nodus_client_dnac_storage_rows(nodus_client_t *client, unsigned t,
+                                   const uint8_t *after, size_t after_len,
+                                   const uint8_t (*fps)[64], size_t n_fps,
+                                   uint64_t k, uint64_t p_blocks,
+                                   nodus_dnac_storage_rows_t *out,
+                                   uint8_t **raw_out, int *server_err_out);
 
 /**
  * Read the node's committed version-3 tip through the dnac_supply RPC

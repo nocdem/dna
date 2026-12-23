@@ -734,6 +734,15 @@ typedef struct nodus_witness {
      *  identity (the combined server's client port). */
     const uint8_t *req_sess_pk;
     const uint8_t *req_sess_token;
+    /** Light storage node, package 3 (nodus_witness_handlers.h "fair
+     *  admission"): the members' and strangers' buckets of the 4001 methods
+     *  light nodes use. Created on first use, freed by nodus_witness_close.
+     *  Loop-thread only; node-local, never read by a consensus path. */
+    struct nodus_fair_adm *fair_adm;
+    /** The database handle the proof service was last started against (by
+     *  address only, as read_db_seen): a replaced handle restarts it, a failed
+     *  start is not retried on the same handle. Loop-thread only. */
+    const void *state_proof_db_seen;
 
     /* P2P-PORT F5 — the startup chain-id quorum quarantine (Fix 3:
      * activated_at_sec, quarantined, chain_dissent_* / chain_agree_*) is

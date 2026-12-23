@@ -26,6 +26,7 @@
 #include "witness/nodus_witness_host.h"        /* host->identity (own key of a tool) */
 #include "witness/nodus_witness_db.h"          /* nodus_witness_block_height */
 #include "witness/nodus_witness_p2p.h"         /* nodus_witness_p2p_listen_port */
+#include "witness/nodus_witness_handlers.h"    /* nodus_witness_key_is_member (ipc_member) */
 #include "witness/nodus_witness_v2_apply.h"    /* nodus_witness_v2_committed_global_root (W4-H) */
 #include "transport/nodus_tcp.h"
 #include "protocol/nodus_cbor.h"
@@ -35,6 +36,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define LOG_TAG "WITNESS_IPC"
 
@@ -164,6 +166,25 @@ static kad_name_t witness_h_name(void *ctx, const nodus_key_t *fp) {
     return nodus_witness_name_known(ctx, fp);
 }
 
+/* Is this key in set(H) or set(H-E)? The committed rows, through the same
+ * admission state the 4001 methods use (nodus_witness_handlers.h). The loop's
+ * monotonic clock only paces the one-read-a-second refresh. */
+int nodus_witness_member_known(nodus_witness_t *w, const nodus_key_t *fp) {
+    struct timespec ts;
+    if (!w || !w->db || !fp) return -1;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    const int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL +
+                           (int64_t)ts.tv_nsec;
+    /* nodus_witness_key_is_member refreshes first; an unreadable refresh
+     * keeps the last members, which is what a "cannot be read" would only
+     * make worse for a member */
+    return nodus_witness_key_is_member(w, fp->bytes, now_ns) ? 1 : 0;
+}
+
+static int witness_h_member(void *ctx, const nodus_key_t *fp) {
+    return nodus_witness_member_known(ctx, fp);
+}
+
 /* ── Handlers bound to a witness ─────────────────────────────────── */
 
 static void witness_h_dispatch_dnac(void *ctx, nodus_tcp_conn_t *conn,
@@ -213,6 +234,7 @@ void nodus_witness_ipc_handlers_for(nodus_witness_t *w,
     out->roles         = witness_h_roles;
     out->name          = witness_h_name;
     out->own_pk        = witness_h_own_pk;
+    out->member        = witness_h_member;
     out->ctx           = w;
 }
 
@@ -435,9 +457,10 @@ static void ipc_on_session_frame(nodus_witness_ipc_t *ipc, ipc_slot_t *s,
     nodus_t2_msg_free(&msg);
 }
 
-/* Exactly {"q":"ipc_name","t":uint,"fp":bstr 64}, in any order. */
-static bool ipc_parse_name(const uint8_t *p, size_t len, uint64_t *ask,
-                           nodus_key_t *fp) {
+/* Exactly {"q":<qname>,"t":uint,"fp":bstr 64}, in any order: the question
+ * shape of ipc_name and ipc_member. */
+static bool ipc_parse_name(const uint8_t *p, size_t len, const char *qname,
+                           uint64_t *ask, nodus_key_t *fp) {
     enum { K_Q = 1, K_T = 2, K_FP = 4 };
     unsigned seen = 0;
     cbor_decoder_t dec;
@@ -450,8 +473,8 @@ static bool ipc_parse_name(const uint8_t *p, size_t len, uint64_t *ask,
         cbor_item_t v = cbor_decode_next(&dec);
         if (k.tstr.len == 1 && k.tstr.ptr[0] == 'q') {
             if (v.type != CBOR_ITEM_TSTR ||
-                v.tstr.len != strlen(NODUS_WITNESS_IPC_Q_NAME) ||
-                memcmp(v.tstr.ptr, NODUS_WITNESS_IPC_Q_NAME, v.tstr.len) != 0)
+                v.tstr.len != strlen(qname) ||
+                memcmp(v.tstr.ptr, qname, v.tstr.len) != 0)
                 return false;
             seen |= K_Q;
         } else if (k.tstr.len == 1 && k.tstr.ptr[0] == 't') {
@@ -482,12 +505,35 @@ static void ipc_answer_name(nodus_witness_ipc_t *ipc, nodus_tcp_conn_t *conn,
     nodus_tcp_send(conn, buf, cbor_encoder_len(&enc));
 }
 
+/* {"q":"ipc_member","t":uint,"n":0|1|2}: the answer to the core server's
+ * question whether a key is in set(H) or set(H-E). */
+static void ipc_answer_member(nodus_witness_ipc_t *ipc, nodus_tcp_conn_t *conn,
+                              uint64_t ask, const nodus_key_t *fp) {
+    int v = ipc->h.member ? ipc->h.member(ipc->h.ctx, fp) : -1;
+    uint64_t n = v == 1 ? NODUS_WITNESS_IPC_MEMBER_YES
+               : v == 0 ? NODUS_WITNESS_IPC_MEMBER_NO
+                        : NODUS_WITNESS_IPC_MEMBER_UNREADABLE;
+    uint8_t buf[64];
+    cbor_encoder_t enc;
+    cbor_encoder_init(&enc, buf, sizeof(buf));
+    cbor_encode_map(&enc, 3);
+    cbor_encode_cstr(&enc, "q");
+    cbor_encode_cstr(&enc, NODUS_WITNESS_IPC_Q_MEMBER);
+    cbor_encode_cstr(&enc, "t"); cbor_encode_uint(&enc, ask);
+    cbor_encode_cstr(&enc, "n"); cbor_encode_uint(&enc, n);
+    nodus_tcp_send(conn, buf, cbor_encoder_len(&enc));
+}
+
 static void ipc_on_ctl_frame(nodus_witness_ipc_t *ipc, nodus_tcp_conn_t *conn,
                              const uint8_t *payload, size_t len) {
     uint64_t ask = 0;
     nodus_key_t fp;
-    if (ipc_parse_name(payload, len, &ask, &fp)) {
+    if (ipc_parse_name(payload, len, NODUS_WITNESS_IPC_Q_NAME, &ask, &fp)) {
         ipc_answer_name(ipc, conn, ask, &fp);
+        return;
+    }
+    if (ipc_parse_name(payload, len, NODUS_WITNESS_IPC_Q_MEMBER, &ask, &fp)) {
+        ipc_answer_member(ipc, conn, ask, &fp);
         return;
     }
 

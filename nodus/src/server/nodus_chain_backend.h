@@ -165,6 +165,40 @@ int nodus_chain_backend_inproc_open(const nodus_witness_host_t *host,
 #define NODUS_CHAIN_IPC_MAX_SESSION_CONNS  (NODUS_TCP_MAX_CONNS - 64)
 
 /**
+ * Light storage node, package 3 (plan docs/plans/approved/2026-12-23-light-
+ * storage-node.md §5.11, "Session places on a split node"): of those 960
+ * places the last 64 go only to members of the storage set (set(H) or
+ * set(H-E)); a session beyond the first 896 gets a socket only when its key is
+ * a member. The core server asks the witness over the control connection
+ * (NODUS_WITNESS_IPC_Q_MEMBER, the way it asks about names) and keeps the
+ * answer for NODUS_CHAIN_IPC_MEMBER_TTL_MS. The question is asynchronous: the
+ * request that raised it is answered NODUS_CHAIN_NO_WITNESS_MSG, and the
+ * member's next request finds the answer. Without this a stranger that opens
+ * 960 sessions takes every place a light node needs.
+ */
+#define NODUS_CHAIN_IPC_MEMBER_PLACES      64
+#define NODUS_CHAIN_IPC_MEMBER_TTL_MS      30000
+/**
+ * An open member question is asked again after this long without an answer.
+ * 5000 ms is the age at which this backend already stops trusting its status
+ * snapshot (IPC_STATUS_STALE_MS): the witness answers a control question on its
+ * next loop pass (milliseconds), so five seconds of silence means the answer is
+ * lost or the witness is stuck, and a longer wait would only keep a member from
+ * a place. A late answer to a forgotten question is dropped.
+ */
+#define NODUS_CHAIN_IPC_MEMBER_ASK_AGE_MS  5000
+/**
+ * AGE OF A VERDICT. An answer is kept for NODUS_CHAIN_IPC_MEMBER_TTL_MS, so
+ * across an epoch boundary a verdict may be up to that old, in both directions:
+ * a key that has just LEFT set(H) / set(H-E) may still be treated as a member
+ * for up to 30 s (it can take one of the last 64 places that long), and a key
+ * that has just JOINED may be treated as a stranger for up to 30 s (it is
+ * refused one of the last 64 places until its entry expires, then asked
+ * again). The places are not consensus and nothing is lost by either: a
+ * refused member's light client asks another node.
+ */
+
+/**
  * Reach the witness of the separate `nodus-witness` process over the Unix
  * socket <data_path>/NODUS_WITNESS_IPC_SOCK_NAME ("/tmp" when data_path is
  * empty, as the server's own databases). Opens no socket yet: the control
@@ -180,6 +214,23 @@ int nodus_chain_backend_inproc_open(const nodus_witness_host_t *host,
  */
 int nodus_chain_backend_ipc_open(const char *data_path,
                                  nodus_chain_backend_t **out);
+
+/**
+ * TEST SEAM: lower the session cap and the places kept for members of an IPC
+ * backend (the production values are NODUS_CHAIN_IPC_MAX_SESSION_CONNS and
+ * NODUS_CHAIN_IPC_MEMBER_PLACES), so a test needs a handful of sockets, not
+ * 896. Ignored for an argument out of range or a backend that is not the IPC
+ * one's. Called before the first session.
+ */
+void nodus_chain_backend_ipc_test_set_places(nodus_chain_backend_t *b,
+                                             int max_sessions,
+                                             int member_places);
+
+/** TEST SEAM: shorten the age at which an unanswered member question is asked
+ *  again (NODUS_CHAIN_IPC_MEMBER_ASK_AGE_MS). Ignored for a backend that is not
+ *  the IPC one's. */
+void nodus_chain_backend_ipc_test_set_ask_age(nodus_chain_backend_t *b,
+                                              uint64_t ask_age_ms);
 
 #ifdef __cplusplus
 }

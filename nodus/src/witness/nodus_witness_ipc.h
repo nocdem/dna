@@ -232,7 +232,28 @@ typedef struct {
      * connection is served as this key; without it the kind is refused. */
     const nodus_pubkey_t *(*own_pk)(void *ctx);
     void  *ctx;
+    /* Light storage node, package 3 (plan §5.11, "Session places on a split
+     * node"): is this key in set(H) or set(H-E)? 1 yes, 0 no, -1 cannot be
+     * read now. NULL: every question is answered "cannot be read now". Last
+     * in the struct so a table built with designated initialisers without it
+     * keeps working. */
+    int (*member)(void *ctx, const nodus_key_t *fp);
 } nodus_witness_ipc_handlers_t;
+
+/** The member question and its answer on the control connection (the way
+ *  ipc_name asks about names): {"q":"ipc_member","t":uint,"fp":bstr 64} and
+ *  {"q":"ipc_member","t":uint,"n":0|1|2}, n = 1 member, 0 not a member, 2 not
+ *  readable now. An older witness answers an unknown control question by
+ *  refusing the control connection, so the core server asks only when its
+ *  last session places are in question. */
+#define NODUS_WITNESS_IPC_Q_MEMBER    "ipc_member"
+#define NODUS_WITNESS_IPC_MEMBER_NO         0
+#define NODUS_WITNESS_IPC_MEMBER_YES        1
+#define NODUS_WITNESS_IPC_MEMBER_UNREADABLE 2
+
+/** The member verdict of witness `w` for key fingerprint `fp`
+ *  (nodus_witness_key_is_member): 1 / 0 / -1 without a chain. */
+int nodus_witness_member_known(struct nodus_witness *w, const nodus_key_t *fp);
 
 typedef struct nodus_witness_ipc nodus_witness_ipc_t;
 

@@ -186,9 +186,15 @@ static void test_probe_samples(void) {
     CHECK(nodus_stprobe_samples(nonce, NULL, ks, 2, x, h) != 0, "no target");
     CHECK(nodus_stprobe_samples(nonce, target, NULL, 2, x, h) != 0, "no list");
     CHECK(nodus_stprobe_samples(nonce, target, ks, 0, x, h) != 0, "n = 0");
+    /* there is no 4096 cap any more (light storage plan D-4): the only bound
+     * is that B = n * P fits a u64 (the old line pinned n = 4097 refused; a
+     * list that long is now sized by the data and is tested in
+     * test_storage_reporter_h2.c) */
     CHECK(nodus_stprobe_samples(nonce, target, ks,
-                                (size_t)NODUS_STPROBE_MAX_SEGS + 1u, x, h) != 0,
-          "n above the bound");
+                                (size_t)(UINT64_MAX /
+                                         (uint64_t)DNA_V2_SEGMENT_BLOCKS) + 1u,
+                                x, h) != 0,
+          "n above the u64 bound of B = n x P");
 }
 
 /* ── C: nodus_seg_probe_sample ──────────────────────────────────────── */
