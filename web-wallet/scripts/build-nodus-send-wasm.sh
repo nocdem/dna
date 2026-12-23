@@ -548,8 +548,10 @@ exports_test=(nsw_test_random_buf nsw_test_random_load nsw_test_pins_tuple nsw_t
   # makes one coming request for memory fail, and the count of the failed
   # ones (connect/nc_memory.c, same condition;
   # test/connect-memory-wasm.test.js); the answer of a request write that
-  # ended in a call that lost memory (connect/nc_wasm.c, same condition)
-  nc_test_fail_malloc nc_test_memory_failures nc_test_req_answer)
+  # ended in a call that lost memory, and of a salt step for each of its ends
+  # (connect/nc_wasm.c, same condition)
+  nc_test_fail_malloc nc_test_memory_failures nc_test_req_answer
+  nc_test_salt_answer)
 
 join_exports() {
   local out="" name
@@ -569,6 +571,23 @@ sources_test_only=(
   connect/nc_rules.c
   connect/nc_rules_json.c
 )
+
+# The shipped objects carry no test entry (contact request plan 2026-12-23,
+# T-11): neither one of exports_test nor a function named *_test_* (those of
+# -DNC_HPKE_TEST: nc_hpke_test_*, nc_request_test_*). The symbol table goes to a
+# file first: piping emnm into `grep -q` under pipefail would fail on SIGPIPE,
+# not on absence; nc_hpke_open must be in it, or the table was not read.
+no_test_entries() {
+  local syms="$work/symbols-$1" names found; shift
+  "$(dirname "$EMCC_BIN")/emnm" "$@" > "$syms"
+  grep -qE ' T nc_hpke_open$' "$syms" || {
+    echo "build-nodus-send-wasm: the symbols of the shipped objects could not be read" >&2; exit 1; }
+  names="$(IFS='|'; echo "${exports_test[*]}")"
+  if found="$(grep -E " ($names|[A-Za-z0-9_]*_test_[A-Za-z0-9_]*)\$" "$syms")"; then
+    echo "build-nodus-send-wasm: a test entry is in the shipped objects:" >&2
+    echo "$found" >&2; exit 1
+  fi
+}
 
 # build <define> <environment> <output .js/.mjs> <exports...>
 build() {
@@ -594,6 +613,7 @@ build() {
       "$src" -o "$obj"
     objects+=("$obj")
   done
+  if [ "$define" = NODUS_SEND_RELEASE ]; then no_test_entries "$env" "${objects[@]}"; fi
   "$EMCC_BIN" -O2 -Werror "${objects[@]}" \
     "$JSONC_WASM_PREFIX/lib/libjson-c.a" "$OPENSSL_WASM_PREFIX/lib/libcrypto.a" \
     --no-entry \

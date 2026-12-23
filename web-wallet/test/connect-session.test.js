@@ -437,3 +437,45 @@ test('requests: an old-format entry is never listed as a request', async t => {
   assert.deepEqual(session.snapshot().requests, [], 'an old-format entry is not shown as a request');
   assert.equal(session.snapshot().oldFormatRequests, true);
 });
+
+// Proves what the page does with the two answers of the salt step that carry no salt (plan 4.8), from the real session
+// with a fake module: "wait" (the record could not be read) keeps the salt this device holds, the contact's messages
+// are read with it in the same round, and the step is asked again in the next one; "none" (no salt on either side) is
+// not asked again and is no failure; and a request accepted from a contact without a salt says so in its own words
+// while the step waits, with nothing sent. Breaks: messages.js startContactCheck: `return false` when the status is
+// "wait"; leave out `saltChecked.add(fp)`; in accept leave out `result.status === 'wait' || !result.salt`. Falsely: a
+// module that fails instead of answering "wait" (that is test/connect-memory-wasm.test.js, third test).
+const WAIT = { status: 'wait', outcome: 'unreadable', why: 'busy', wrong_pair: '0', old_packets: '0', choice: 'none', salt: null };
+const count = (calls, name) => calls.filter(x => x === name).length;
+
+test('salt step: "wait" keeps the held salt, the contact is read with it and asked again in the next round', async t => {
+  const { session, calls, log } = await opened(t, { over: { nc_salt_reconcile: () => WAIT } });
+  assert.ok(session.snapshot().messages.some(m => m.text === 'Hello from the fixture peer'), 'the messages are read');
+  const read = log.filter(x => x.name === 'nc_contact_reads').flatMap(x => JSON.parse(x.args[0]));
+  assert.ok(read.length > 0 && read.every(c => c.fp === PEER && c.salt === SALT), 'with the salt this device holds');
+  const before = count(calls, 'nc_salt_reconcile');
+  await session.action('sync');
+  assert.equal(count(calls, 'nc_salt_reconcile'), before + 1, 'asked again');
+});
+
+test('salt step: "none" is an answer: not asked again, no read without a salt', async t => {
+  const { session, calls } = await opened(t, { over: {
+    nc_contacts_get: () => ({ outcome: 'found', contacts: [{ fp: PEER, salt: null }], timestamp: '1', seq: '1793000000', end: '0' }),
+    nc_salt_reconcile: () => ({ ...WAIT, status: 'nothing_to_write', outcome: 'empty', why: 'none' }),
+  } });
+  assert.equal(count(calls, 'nc_salt_reconcile'), 1);
+  await session.action('sync');
+  assert.equal(count(calls, 'nc_salt_reconcile'), 1, 'not asked again in this session');
+  assert.equal(count(calls, 'nc_contact_reads'), 0, 'nothing is read without a salt');
+});
+
+test('salt step: accepting a request of a contact without a salt says that the salt could not be read, and sends nothing', async t => {
+  const { session, calls } = await opened(t, { over: {
+    nc_contacts_get: () => ({ outcome: 'found', contacts: [{ fp: PEER, salt: null }], timestamp: '1', seq: '1793000000', end: '0' }),
+    nc_requests_get: () => ({ requests: [{ sender: PEER, salt: SALT, timestamp: '1793400001', message: 'Hello again' }] }),
+    nc_salt_reconcile: () => WAIT,
+  } });
+  await session.action('contactAccept', { fp: PEER, timestamp: '1793400001' });
+  assert.match(session.snapshot().feedback.requestsStatus, /established messaging salt could not be read/);
+  assert.equal(count(calls, 'nc_request_approve'), 0);
+});

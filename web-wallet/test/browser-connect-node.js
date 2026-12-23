@@ -351,6 +351,14 @@ try {
   assert.equal(accC.answers, sentC.salt);
   step('3b request and acceptance with no profile read before: the module finds the keys in the call');
 
+  // No agreement record of A and C yet, and A hands in no salt: the module says
+  // "none" with an empty salt. (An answer with an empty field, not a failure.)
+  const noSalt = await A('saltReconcile', fpC, null);
+  assert.equal(noSalt.status, 'nothing_to_write', `no salt on either side: ${JSON.stringify(noSalt)}`);
+  assert.equal(noSalt.choice, 'none');
+  assert.equal(noSalt.salt, null);
+  step('3b2 salt agreement with nothing on either side: "none" and no salt, not an error');
+
   // 3c. nothing is sent to a fingerprint nobody wrote a profile for
   const noKey = randomBytes(64).toString('hex');
   await assert.rejects(A('requestSend', noKey, 'hello nobody'), error => error.message.includes(REQUEST_STATUS_TEXT.no_key), 'no key found: the status text, nothing sent');

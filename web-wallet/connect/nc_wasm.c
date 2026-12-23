@@ -965,6 +965,40 @@ int nc_salt_pick(const char *local_hex, const char *dht_hex) {
     return set_result_since(o, since);
 }
 
+/* What nc_salt_sync ended with, for the page. "salt" is null while the salt
+ * has to wait (the page keeps its own) and when neither side has one. Clears
+ * `s`. */
+static json_object *salt_answer(nc_salt_sync_t *s) {
+    static const char *const ST[] = { "nothing_to_write", "published", "wait", "failed" };
+    static const char *const CH[] = { "keep_local", "take_dht", "none" };
+    const bool has = s->status != NC_SALT_SYNC_WAIT && s->choice != NC_SALT_NONE;
+    json_object *o = json_object_new_object();
+    obj_add(o, "status", json_object_new_string(ST[s->status]));
+    add_read(o, s->read.read.outcome, s->read.read.why);
+    obj_add(o, "wrong_pair", jstr_u64(s->read.wrong_pair));
+    obj_add(o, "old_packets", jstr_u64(s->read.old_packets));
+    obj_add(o, "choice", json_object_new_string(CH[s->choice]));
+    obj_add_opt(o, "salt", has, has ? jhex(s->chosen, NC_SALT_LEN) : NULL);
+    add_put(o, &s->put);
+    nc_salt_sync_clear(s);
+    return o;
+}
+
+#ifdef NODUS_SEND_TEST_FIXED_RANDOM
+/* TEST ONLY (as nc_test_req_answer): the answer of a salt step that ended with
+ * `status` and `choice`, the chosen salt all 0x5a. */
+int nc_test_salt_answer(int status, int choice);
+int nc_test_salt_answer(int status, int choice) {
+    const unsigned long since = nc_memory_failures();
+    nc_salt_sync_t s;
+    memset(&s, 0, sizeof(s));
+    s.status = (nc_salt_sync_status_t)status;
+    s.choice = (nc_salt_choice_t)choice;
+    memset(s.chosen, 0x5a, sizeof(s.chosen));
+    return set_result_since(salt_answer(&s), since);
+}
+#endif
+
 /* Read + reconcile + (gated) publish; local_hex "" = no local salt. The
  * page stores "salt" unless status is "wait". An EMPTY read publishes the
  * local salt for every identity (first_begin(1), W-04): the record is this
@@ -988,19 +1022,7 @@ int nc_salt_reconcile(const char *fp, const char *local_hex) {
     g_ctx.fresh = was;
     nc_wipe(l, sizeof(l));
     if (rc != NC_OK) { nc_salt_sync_clear(&s); return nc_end(fail("Salt could not be reconciled (%d).", rc)); }
-    static const char *const ST[] = { "nothing_to_write", "published", "wait", "failed" };
-    static const char *const CH[] = { "keep_local", "take_dht", "none" };
-    json_object *o = json_object_new_object();
-    obj_add(o, "status", json_object_new_string(ST[s.status]));
-    add_read(o, s.read.read.outcome, s.read.read.why);
-    obj_add(o, "wrong_pair", jstr_u64(s.read.wrong_pair));
-    obj_add(o, "old_packets", jstr_u64(s.read.old_packets));
-    obj_add(o, "choice", json_object_new_string(CH[s.choice]));
-    obj_add(o, "salt", (s.status == NC_SALT_SYNC_WAIT || s.choice == NC_SALT_NONE)
-                                          ? NULL : jhex(s.chosen, NC_SALT_LEN));
-    add_put(o, &s.put);
-    nc_salt_sync_clear(&s);
-    return nc_end(set_result(o));
+    return nc_end(set_result(salt_answer(&s)));
 }
 
 /* ── R4 ─────────────────────────────────────────────────────────────── */

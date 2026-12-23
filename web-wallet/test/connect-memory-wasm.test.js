@@ -10,16 +10,20 @@
 // lost memory still says how it ended (plan 4.4: after "not sent" the page takes
 // its "accepting" mark back); memory lost while that answer is written makes the
 // call fail.
+// And a field that is empty on purpose is not lost memory: a salt step that has
+// to wait, or that found no salt on either side, answers with `salt` null and
+// does not fail.
 // One-line breaks: in connect/nc_wasm.c set_result_since leave out the
 // comparison with `since` (first test); in req_answer take `since` from
-// g_ctx.mem_failures (second test).
+// g_ctx.mem_failures (second test); in salt_answer write "salt" with obj_add
+// (third test).
 // Requires NODUS_SEND_PARITY_OUT (`scripts/build-nodus-send-wasm.sh parity`);
 // otherwise SKIP: a skip is not a pass. Leaves behind: nothing.
 // How it can lie: the test module has the hook that makes a request fail, the
 // shipped one has not (same file, connect/nc_memory.c); calls with a session
-// go through the same set_result and are not run here; the second test calls the
-// function that writes the answer, not the two exports that end with it (they
-// need a connected client); one request fails per run, never two.
+// go through the same set_result and are not run here; the second and the third
+// test call the function that writes the answer, not the exports that end with
+// it (they need a connected client); one request fails per run, never two.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
@@ -99,4 +103,19 @@ test('a request write says how it ended although the call lost memory before', {
     assert.notEqual(rc, 0, `request ${i}: memory was lost while the answer was written`);
   }
   assert.ok(failed >= 10, `only ${failed} requests were made to fail`);
+});
+
+test('a salt step that waits or finds no salt answers with none, not with a failure', { skip }, async () => {
+  const M = await load();
+  const str = name => M.ccall(name, 'string', [], []);
+  // connect/nc_core.h nc_salt_sync_status_t and nc_salt_choice_t, in their order
+  const ends = ['nothing_to_write', 'published', 'wait', 'failed'], choices = ['keep_local', 'take_dht', 'none'];
+  for (const [i, status] of ends.entries()) for (const [k, choice] of choices.entries()) {
+    const name = `${status}, ${choice}`;
+    assert.equal(M.ccall('nc_test_salt_answer', 'number', ['number', 'number'], [i, k]), 0, `${name}: ${str('nc_error')}`);
+    const got = JSON.parse(str('nc_result'));
+    assert.equal(got.status, status, name);
+    assert.equal(got.choice, choice, name);
+    assert.equal(got.salt, status === 'wait' || choice === 'none' ? null : '5a'.repeat(32), name);
+  }
 });
