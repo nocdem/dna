@@ -1,6 +1,6 @@
 # Nodus — Architecture Documentation
 
-**Version:** 0.26.38 | **Language:** C (pure) | **License:** Proprietary | **Last Updated:** 2026-08-27 (header/deployment pass; foundational body from 2026-04-24)
+**Version:** 0.27.0 | **Language:** C (pure) | **License:** Proprietary | **Last Updated:** 2026-08-27 (header/deployment pass; foundational body from 2026-04-24)
 
 > **Note (2026-04-24):** This document captures Nodus's foundational architecture (motivation, two-tier protocol, wire format, storage). Features landed since v0.10.11 — F17 committee enforcement, stake-delegation v1, hard-fork mechanism (`DNAC_TX_CHAIN_CONFIG`), Genesis Protocol harness, inflation — are documented in the later sections of this document (`dnac/docs/plans/` no longer exists, and `nodus/CLAUDE.md` is a local, git-ignored file that is not part of the repository). The architecture below still applies; those features extend it rather than replace it.
 

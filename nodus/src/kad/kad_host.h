@@ -95,8 +95,8 @@ extern "C" {
 #define KAD_HOST_WINDOW         6291456u
 
 /** L25, second half: answers to reads that clients have not taken yet, of all
- *  clients together (64 MiB, with KAD_READ_ROOM the 128 MiB of L25). Provisional
- *  like the rest of L25: the operator confirms it before the node release. */
+ *  clients together (64 MiB, with KAD_READ_ROOM the 128 MiB of L25). A
+ *  starting value like the rest of L25 (kad_node.h). */
 #define KAD_HOST_UNTAKEN_ROOM   67108864ull
 
 /** From a node's chain port to its node-to-node port. */

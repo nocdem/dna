@@ -86,8 +86,8 @@ extern "C" {
 #endif
 
 /* ── Limits ──────────────────────────────────────────────────────────
- * PROVISIONAL (plan 7.4, R26 item 9): the operator confirms or changes them after
- * T9 and T13. Of the same kind but used by the lower modules: KAD_REQUEST_MS,
+ * Confirmed by the operator on 2026-12-23 as STARTING VALUES (plan 7.4, R26 item
+ * 9), after T9 and T13; measured again on the live nodes. Of the same kind but used by the lower modules: KAD_REQUEST_MS,
  * KAD_ADDRS_MAX (kad_routing.h), KAD_LOOKUP_MS, KAD_LOOKUPS_MAX (kad_lookup.h),
  * KAD_STORE_MAINTAIN_SEC (kad_store.h). */
 
@@ -109,7 +109,7 @@ extern "C" {
 #define KAD_CONTINUE_MS        10000u   /* L28: all continuations of a page     */
 
 /* Bounds the plan asks for without a number (memory and work are bounded
- * whatever clients and nodes send). This module's values, provisional too. */
+ * whatever clients and nodes send). This module's values, starting values too. */
 #define KAD_NAME_MS            5000u    /* wait for a chain-name answer         */
 #define KAD_NAME_WAITS         256      /* records waiting for one ...          */
 #define KAD_NAME_ROOM          33554432ull      /* ... and their bytes, 32 MiB  */

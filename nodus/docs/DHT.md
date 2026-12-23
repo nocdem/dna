@@ -259,7 +259,7 @@ Source: `kad_host.c` (first contacts), `nodus/src/server/nodus_server.c`, `nodus
 
 ## 11. Limits and constants
 
-Each limit is a constant in the source file named. Values marked P are provisional: the header of `kad_node.h` says the operator confirms or changes them after the load measurements on the whole DHT, and it lists the same kind of constants in the lower modules (`KAD_REQUEST_MS`, `KAD_ADDRS_MAX`, `KAD_LOOKUP_MS`, `KAD_LOOKUPS_MAX`, `KAD_STORE_MAINTAIN_SEC`). The memory and work bounds that `kad_node.h` adds without a number from the design (`KAD_NAME_*`, `KAD_PUT_ROOM`, `KAD_PUT_CONN_ROOM`, `KAD_CLIENT_REQUESTS`, `KAD_CONNS_MAX`, `KAD_IDENTITIES_MAX`, `KAD_CORRECT_*`, `KAD_KEEP_*`, `KAD_TRANSFER_JOBS`, `KAD_NEWCOMER_ROOM`, `KAD_FIRST_MAX`) are described there as provisional too. Values not marked are decided values or values taken over from the earlier code (the per-owner and per-node limits, the body size, `KAD_Q`).
+Each limit is a constant in the source file named. Values marked P are starting values: the operator confirmed them on 2026-12-23 after the load measurements in simulation, and they are measured again on the live nodes. The header of `kad_node.h` lists the same kind of constants in the lower modules (`KAD_REQUEST_MS`, `KAD_ADDRS_MAX`, `KAD_LOOKUP_MS`, `KAD_LOOKUPS_MAX`, `KAD_STORE_MAINTAIN_SEC`). The memory and work bounds that `kad_node.h` adds without a number from the design (`KAD_NAME_*`, `KAD_PUT_ROOM`, `KAD_PUT_CONN_ROOM`, `KAD_CLIENT_REQUESTS`, `KAD_CONNS_MAX`, `KAD_IDENTITIES_MAX`, `KAD_CORRECT_*`, `KAD_KEEP_*`, `KAD_TRANSFER_JOBS`, `KAD_NEWCOMER_ROOM`, `KAD_FIRST_MAX`) are described there as starting values too. Values not marked are decided values or values taken over from the earlier code (the per-owner and per-node limits, the body size, `KAD_Q`).
 
 | Limit | Value | Source | |
 |---|---|---|---|
@@ -398,7 +398,7 @@ References: the Kademlia paper (Maymounkov and Mazières, 2002); S/Kademlia (Bau
 - A second node for Connect, to confirm a store, is not built.
 - Work on the node list is separate.
 - The byte order of the signed record (section 2.2) is a new layout with no reference counterpart; an independent check on 2026-12-22 found the encoding unambiguous and the signature context conforming to FIPS 204. Neither the signed bytes nor the context names a network, so a record signed for one network verifies on another that uses this format.
-- The limits marked P in section 11 are provisional.
+- The limits marked P in section 11 are starting values; real internet delay was not measured.
 - Not compared with this design because they were not read when it was written: pages 1 and 13 of the Kademlia paper; the provider store, the dual DHT, the "optimistic provide" and the network-size estimator of go-libp2p-kad-dht; the peer diversity filter of go-libp2p-kbucket beyond its function list; pages 1 to 3 and 7 to 10 of the S/Kademlia paper (introduction, background and evaluation).
 - Not built: ping of the oldest contact, replacement cache, bucket splitting, republish without lookups.
 - The rule that wall posts expire after 30 days is not built.
