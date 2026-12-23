@@ -111,6 +111,15 @@
  *  M20 chain.c attempt(): header_step never doubled .................... E
  *  M21 chain.h NLSC_WAIT_BUDGET_NS 60 s ................................ E
  *  M22 chain.c own_state(): EXITING only with in_h ..................... H
+ *  M24 chain.c attempt(): `pf.generation > ...` -> A_ROLE ............. J
+ *  M25 chain.c attempt(): the question for header h removed ........... E
+ *  M26 chain.c nlsc_refresh(): the cursor moves only on A_DONE ......... E
+ *  M27 chain.c fetch_list(): the deadline test removed ................. D
+ *  M28 chain.c fetch_list(): `memcmp(next, after, nl) <= 0` test removed D
+ *  M29 chain.c nlsc_serve_requests(): start 0 .......................... M
+ *  M30 light_storage.c nls_publish(): epoch_wanted cleared only when
+ *      covered ......................................................... F
+ *  M31 chain.c nlsc_sched(): the probe always at now_ns ................ K
  *  M23 chain.c seats_for(): `if (wr == 1)` -> always A_SOFT (no wait) .. H
  */
 
@@ -559,7 +568,9 @@ static size_t world_reg_rows(const world_t *w, const uint8_t (*fps)[64],
 
 enum { PM_OK = 0, PM_SILENT, PM_RATE, PM_UNKNOWN, PM_BAD, PM_FLIP_LR };
 enum { TK_NONE = 0, TK_DROP_IDX, TK_DROP_LAST, TK_FLIP, TK_STALE,
-       TK_ENDLESS };             /* full pages of rows, always "more"        */
+       TK_ENDLESS,               /* full pages of rows, always "more"        */
+       TK_STUCK,                 /* the same page again and again            */
+       TK_SLOW };                /* one row a page, a second each            */
 #define ENDLESS_PAGE ((size_t)(12800u * NODUS_SA_SEGMENT_ROW_LEN))   /* 1 MB  */
 
 typedef struct {
@@ -572,6 +583,7 @@ typedef struct {
     int      tk_arg;             /* TK_DROP_IDX: the row; TK_STALE: world    */
     int64_t  rows_h_delta;       /* added to every page height               */
     uint64_t rows_h_force;       /* if non-zero: every page height           */
+    uint64_t lie_h;              /* if non-zero: the height the proof names  */
     int      skip_reg_idx;       /* a registry row left out, -1 = none       */
     unsigned n_proof, n_rows[8];
 } snode_t;
@@ -599,6 +611,8 @@ typedef struct {
     unsigned busy;               /* callbacks entered with the mutex held    */
     unsigned bad_keys;           /* proofs asked with keys out of order etc. */
     size_t   last_asked_n;
+    size_t   first_node;         /* the first node asked for a proof since it
+                                  * was set to MAXN                          */
     unsigned rows_req[8];
     size_t   last_after_len[8];
     uint8_t  last_after[8][72];
@@ -618,6 +632,7 @@ static void env_init(env_t *e, nls_t *hub, const world_t **ws, size_t nw,
     memcpy(e->me, g_fp[ME], 64);
     e->now = 1000000000LL;
     e->visible_max = ws[0]->h + 1;
+    e->first_node = MAXN;
 }
 
 static void env_idle(env_t *e) {
@@ -740,6 +755,7 @@ static nlsc_reply_t io_proof(void *u, size_t node, const uint8_t (*keys)[64],
     int has_me = 0;
     env_idle(e);
     sn->n_proof++;
+    if (e->first_node == MAXN) e->first_node = node;
     e->last_asked_n = n_keys;
     if (n_keys < 1 || n_keys > 128) e->bad_keys++;
     for (size_t i = 0; i < n_keys; i++) {
@@ -781,7 +797,7 @@ static nlsc_reply_t io_proof(void *u, size_t node, const uint8_t (*keys)[64],
     }
     evm_trie_proof_set_free(&set);
     memset(out, 0, sizeof(*out));
-    out->h = w->h;
+    out->h = sn->lie_h ? sn->lie_h : w->h;
     out->generation = sn->gen ? sn->gen : NODUS_SA_RULESET_GEN;
     memcpy(out->lr, w->lr, 64);
     if (sn->mode == PM_FLIP_LR) out->lr[0] ^= 1;
@@ -853,10 +869,17 @@ static nlsc_reply_t io_rows(void *u, size_t node, unsigned t,
     ro = calloc(1, sizeof(*ro));
     if (!ro) return NLSC_R_SILENT;
     ro->kind = 2;
-    if (sn->tk_kind == TK_ENDLESS && sn->tk_table == t) {
-        buf = calloc(1, ENDLESS_PAGE);
+    if (sn->tk_table == t && (sn->tk_kind == TK_ENDLESS ||
+                              sn->tk_kind == TK_STUCK || sn->tk_kind == TK_SLOW)) {
+        uint64_t k = 0;                        /* segment rows, k ascending   */
+        len = sn->tk_kind == TK_ENDLESS ? ENDLESS_PAGE : NODUS_SA_SEGMENT_ROW_LEN;
+        buf = calloc(1, len);
         if (!buf) { free(ro); return NLSC_R_SILENT; }
-        len = ENDLESS_PAGE;
+        for (int i = 0; alen == 8 && i < 8; i++) k = k << 8 | after[i];
+        if (sn->tk_kind == TK_STUCK) k = 0;
+        for (size_t i = 0; i < len / NODUS_SA_SEGMENT_ROW_LEN; i++)
+            put_be64(++k, buf + i * NODUS_SA_SEGMENT_ROW_LEN);
+        if (sn->tk_kind == TK_SLOW) e->now += 1000000000LL;
         more = 1;
     } else if (t >= 1 && t <= 4) {
         size_t all_len, rl = row_len_of(t), cnt = 0, first = 0;
@@ -1265,6 +1288,24 @@ static int group_d(void) {
           "read up to the size of a list and not further");
     rig_close(&r);
 
+    snprintf(g_ctx, sizeof(g_ctx), "D a node that sends the same page again");
+    CHECK(rig_open(&r, ws, 3, 3, NULL) == 0, "rig");
+    r.env.node[0].tk_table = 3;
+    r.env.node[0].tk_kind = TK_STUCK;
+    CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "the next node");
+    CHECK(res.nodes_wrong == 1 && r.env.node[0].n_rows[3] == 2, "wrong at the second page");
+    rig_close(&r);
+
+    snprintf(g_ctx, sizeof(g_ctx), "D a node that takes for ever");
+    CHECK(rig_open(&r, ws, 3, 3, NULL) == 0, "rig");
+    r.env.node[0].tk_table = 3;
+    r.env.node[0].tk_kind = TK_SLOW;
+    CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "the next node");
+    CHECK(res.nodes_wrong == 0 &&
+          r.env.node[0].n_rows[3] == NLSC_NODE_TIME_NS / 1000000000LL + 1,
+          "left after its time, not blamed");
+    rig_close(&r);
+
     snprintf(g_ctx, sizeof(g_ctx), "D a proof that does not verify / is malformed");
     CHECK(rig_open(&r, ws, 3, 3, NULL) == 0, "rig");
     r.env.node[0].mode = PM_FLIP_LR;
@@ -1376,6 +1417,26 @@ static int group_e(void) {
     for (unsigned i = 0; i < r.env.n_hdr_log; i++)
         CHECK(r.env.hdr_log[i] == W0.h + 1, "only h + 1, never h");
     CHECK(res.req_proof == 1, "the same proof is kept while waiting");
+    rig_close(&r);
+
+    snprintf(g_ctx, sizeof(g_ctx), "E a node names a height the chain has not reached");
+    CHECK(rig_open(&r, ws, 3, 3, NULL) == 0, "rig");
+    r.env.node[0].lie_h = W0.h + 1000;
+    CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "the next node");
+    CHECK(res.waited_ns == 0 && res.nodes_wrong == 0 && r.env.node[1].n_proof == 1,
+          "it is not waited for");
+    CHECK(nls_latest_trusted(r.hub) == W0.h + 1, "and nothing of it is believed");
+    rig_close(&r);
+
+    snprintf(g_ctx, sizeof(g_ctx), "E no node stays the first one after a failure");
+    CHECK(rig_open(&r, ws, 3, 3, NULL) == 0, "rig");
+    r.env.visible_max = W0.h;            /* every node is waited for, in vain */
+    for (unsigned i = 0; i < 3; i++) {
+        const unsigned before = r.env.node[i].n_proof;
+        CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_NO_PROOF, "no proof");
+        CHECK(r.env.first_node == i && r.env.node[i].n_proof > before, "the next one first");
+        r.env.first_node = MAXN;
+    }
     rig_close(&r);
 
     snprintf(g_ctx, sizeof(g_ctx), "E a chain without transactions: 60 s a block");
@@ -1507,12 +1568,18 @@ static int group_f(void) {
     nls_ctx_release(c);
 
     snprintf(g_ctx, sizeof(g_ctx), "F epoch wanted by a probe");
-    nls_request_epoch(hub, 5000);
-    CHECK(nls_epoch_wanted(hub) == 5000, "recorded");
-    CHECK(nls_publish(hub, fake_ctx(hub, 200, 4, 8, 4999)) == NLS_PUB_REPLACED, "boundary below");
-    CHECK(nls_epoch_wanted(hub) == 5000, "not covered");
-    CHECK(nls_publish(hub, fake_ctx(hub, 201, 5, 8, 5000)) == NLS_PUB_REPLACED, "boundary equal");
+    nls_request_epoch(hub, 9 * E_LEN + 1);
+    CHECK(nls_epoch_wanted(hub) == 0, "no boundary: ignored");
+    nls_request_epoch(hub, 9 * E_LEN);
+    CHECK(nls_epoch_wanted(hub) == 9 * E_LEN, "recorded");
+    CHECK(nls_publish(hub, fake_ctx(hub, 200, 4, 8, 8 * E_LEN)) == NLS_PUB_REPLACED, "boundary below");
+    CHECK(nls_epoch_wanted(hub) == 0, "one refresh per request, whatever it reached");
+    nls_request_epoch(hub, 9 * E_LEN);
+    CHECK(nls_epoch_wanted(hub) == 9 * E_LEN, "asked again while a probe is held");
+    CHECK(nls_publish(hub, fake_ctx(hub, 201, 5, 8, 9 * E_LEN)) == NLS_PUB_REPLACED, "boundary equal");
     CHECK(nls_epoch_wanted(hub) == 0, "covered: cleared");
+    nls_request_epoch(hub, 9 * E_LEN);
+    CHECK(nls_epoch_wanted(hub) == 0, "an epoch the context covers needs nothing");
 
     snprintf(g_ctx, sizeof(g_ctx), "F threads");
     {
@@ -1599,9 +1666,9 @@ static int group_g(void) {
     CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_NO_PROOF, "no proof");
     CHECK(nls_askers_unserved(r.hub, r.env.now, age, g_fp[ME]) == 2,
           "nobody was served by it");
-    r.env.node[1].mode = PM_OK;
+    r.env.node[0].mode = PM_OK;                 /* asked second this time    */
     CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "the second node");
-    CHECK(r.env.node[0].n_proof > NLSC_ROUNDS && r.env.last_asked_n == 3,
+    CHECK(r.env.node[1].n_proof > NLSC_ROUNDS && r.env.last_asked_n == 3,
           "the second node is asked for the same askers");
     c = nls_acquire(r.hub);
     CHECK(c && nodus_sa_reg_of(c->sa, g_fp[4])->state == NODUS_SA_REG_PROVEN &&
@@ -2033,9 +2100,19 @@ static int group_j(void) {
     if (role_case("row 202 doubled", &s, NODUS_SA_EPOCH_ROW_DOUBLED,
                   NLS_ST_ROLE_REFUSED)) return 1;
 
+    snprintf(g_ctx, sizeof(g_ctx), "J one node says a newer generation: only its word");
+    CHECK(rig_open(&r, ws, 1, 3, NULL) == 0, "rig");
+    r.env.node[0].gen = NODUS_SA_RULESET_GEN + 1;
+    CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED &&
+          res.nodes_wrong == 0, "the next node gives a proof");
+    r.env.node[1].mode = r.env.node[2].mode = PM_SILENT;
+    CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_NO_PROOF,
+          "the others silent: no proof, and no word about an update");
+    rig_close(&r);
+
     snprintf(g_ctx, sizeof(g_ctx), "J a newer generation: update required");
     CHECK(rig_open(&r, ws, 1, 2, NULL) == 0, "rig");
-    r.env.node[0].gen = NODUS_SA_RULESET_GEN + 1;
+    r.env.node[0].gen = r.env.node[1].gen = NODUS_SA_RULESET_GEN + 1;
     CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_ROLE &&
           res.why == NODUS_SA_GENERATION, "generation 9");
     {
@@ -2071,6 +2148,7 @@ static void sched_base(nlsc_sched_in_t *in, uint64_t members) {
     in->last_check_ns = SEC(1000);
     in->retry_not_before_ns = -1;
     in->last_unknown_refresh_ns = -1;
+    in->last_probe_refresh_ns = -1;
     in->has_place = 1;
     in->last_set_epoch = 8 * E_LEN;
     in->seats = 8;
@@ -2179,6 +2257,11 @@ static int group_k(void) {
         nlsc_sched(&in, t0, &out);
         CHECK(out.why == NLSC_WHY_PROBE && out.at_ns == t0,
               "a probe naming the epoch starts it at once, before the order");
+        in.last_probe_refresh_ns = t0 - SEC(3);
+        nlsc_sched(&in, t0, &out);
+        CHECK(out.why == NLSC_WHY_PROBE && out.at_ns == t0 + SEC(7),
+              "the next one of that kind 10 s after the last");
+        in.last_probe_refresh_ns = -1;
         in.probe_epoch = 8 * E_LEN;           /* an epoch already verified */
         nlsc_sched(&in, t0, &out);
         CHECK(out.why == NLSC_WHY_BOUNDARY, "a probe of a verified epoch changes nothing");
@@ -2395,6 +2478,17 @@ static int group_m(void) {
     CHECK(b[8] == 1, "from node 1");
     free(b);
     CHECK(nls_lb_result(r.hub, 17280, &b, &len) == NLS_LB_NONE, "handed out once");
+
+    r.env.lb_nodes_silent = 0;           /* the host refused that block and asks
+                                          * again: another node answers       */
+    for (int i = 0; i < 3; i++) {
+        CHECK(nls_lb_request(r.hub, 17280) == 0, "again");
+        CHECK(nlsc_serve_requests(r.st, &r.io, r.hub) == 1, "served");
+        CHECK(nls_lb_result(r.hub, 17280, &b, &len) == NLS_LB_DONE && b &&
+              b[8] == (1 + i) % 3, "from the next node each time");
+        free(b);
+        b = NULL;
+    }
 
     r.env.lb_nodes_silent = 3;
     CHECK(nls_lb_request(r.hub, 5) == 0, "request");

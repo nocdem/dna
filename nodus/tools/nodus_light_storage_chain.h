@@ -22,7 +22,8 @@
  *     published context counts them as served.
  *  2. Header h + 1 and only that, waiting for it while it does not exist yet
  *     (the embedder's header_at answers NLSC_H_NOT_YET): header h is never
- *     used.
+ *     used. (It is asked for once, only to see that the chain has reached h:
+ *     a node that names a later height is not waited for.)
  *  3. nodus_sa_roots_from_composition: the roots bound to that header.
  *  4. Only the lists whose proven root changed since the last verified
  *     refresh are fetched: set members, set headers and chain config WHOLE
@@ -41,8 +42,12 @@
  *       ASK_AGAIN  no fault: a new proof and new rows from the same node
  *                  (at most NLSC_AGAIN_MAX times), then the next node;
  *       ROLE       stop; the outcome names the refusal and the hub's state
- *                  becomes UPDATE_REQUIRED (generation), EPOCH_DIFFERS or
- *                  ROLE_REFUSED; another node does not help;
+ *                  becomes EPOCH_DIFFERS or ROLE_REFUSED; it is proven, so
+ *                  another node does not help. A newer rule-set generation is
+ *                  the exception: this program cannot verify that proof, so
+ *                  it is one node's word; the others are asked, and only when
+ *                  none of them gives a proof and at least two nodes (or all
+ *                  there are) say the same, the state is UPDATE_REQUIRED;
  *       CALLER     NLSC_OUT_INTERNAL (our own argument was wrong).
  *     Silence, RATE_LIMITED, "unknown DNAC method" (an older node), a proof
  *     older than the latest verified header and a header h + 1 that does not
@@ -131,6 +136,10 @@ extern "C" {
 #define NLSC_PLACE_STEP_NS          (500LL * 1000000LL)
 /** plan 5.2: an unknown asker starts a refresh at most once per 10 s. */
 #define NLSC_UNKNOWN_ASKER_GAP_NS   (10LL * 1000000000LL)
+/** CHOSEN: a probe of an unverified epoch starts a refresh at once, and the
+ *  next one of that kind at the earliest this long after it: a peer that names
+ *  epochs the chain has not reached gets no refresh after refresh. */
+#define NLSC_PROBE_GAP_NS           (10LL * 1000000000LL)
 /** CHOSEN: after a refresh that ended without a context nothing starts
  *  another for this long (the refresh already waited inside; this stops a
  *  loop that would hammer the nodes when all of them answer wrongly at
@@ -150,6 +159,10 @@ extern "C" {
 #define NLSC_HEADER_STEP_MAX_NS     (16LL * 1000000000LL)
 /** CHOSEN: the wait after a full round without an answer; doubles per round. */
 #define NLSC_ROUND_WAIT_NS          (5LL * 1000000000LL)
+/** CHOSEN: the time one node gets for its lists (waits not counted). The
+ *  largest first refresh, 1024 members with all their keys, is about 3 MB: 25 s
+ *  on a line of 1 Mbit/s. A node that needs longer is left for the next one. */
+#define NLSC_NODE_TIME_NS           (120LL * 1000000000LL)
 /** CHOSEN: rounds over the nodes before a refresh gives up. */
 #define NLSC_ROUNDS                 3u
 /** CHOSEN: new proofs asked from one node after ASK_AGAIN (the chain moves
@@ -380,6 +393,7 @@ typedef struct {
     uint64_t probe_epoch;            /* nls_epoch_wanted(), 0 = none         */
     int      unknown_asker;          /* nls_askers_unserved() > 0            */
     int64_t  last_unknown_refresh_ns;/* < 0 = none                           */
+    int64_t  last_probe_refresh_ns;  /* < 0 = none                           */
     int      has_place;              /* in the last verified set             */
     uint64_t place;                  /* i, 0-based, ascending fingerprint    */
     uint64_t last_set_epoch;         /* epoch_start of that last verified set */

@@ -31,6 +31,7 @@ struct nlsc {
     nlsc_cfg_t cfg;
     uint64_t   run;                       /* refresh counter                */
     size_t     cursor;                    /* first node of the next refresh */
+    size_t     lb_cursor;                 /* first node of the next light block */
     /* the lists of the last verified refresh (raw rows) */
     uint8_t   *rows[L_N];
     size_t     rows_len[L_N];
@@ -240,8 +241,11 @@ void nlsc_sched(const nlsc_sched_in_t *in, int64_t now_ns,
     if (!in->have_ctx) {
         OFFER(NLSC_ACT_REFRESH, NLSC_WHY_FIRST, now_ns, 0, 1);
     } else {
-        if (in->probe_epoch > in->ctx_boundary)
-            OFFER(NLSC_ACT_REFRESH, NLSC_WHY_PROBE, now_ns, 1, 1);
+        if (in->probe_epoch > in->ctx_boundary) {
+            int64_t at = in->last_probe_refresh_ns < 0
+                ? now_ns : in->last_probe_refresh_ns + NLSC_PROBE_GAP_NS;
+            OFFER(NLSC_ACT_REFRESH, NLSC_WHY_PROBE, at, 1, 1);
+        }
         if (in->unknown_asker) {
             int64_t at = in->last_unknown_refresh_ns < 0
                 ? now_ns : in->last_unknown_refresh_ns + NLSC_UNKNOWN_ASKER_GAP_NS;
@@ -288,7 +292,8 @@ nlsc_sess_t nlsc_sessions(uint64_t members, int open, int work_running,
 
 typedef enum {
     A_DONE = 0, A_STALE, A_SOFT, A_WRONG, A_AGAIN, A_ROLE, A_LOCKED, A_STOP,
-    A_INTERNAL
+    A_INTERNAL,
+    A_NEWER                     /* the node says the chain runs newer rules  */
 } att_t;
 
 typedef struct {
@@ -377,19 +382,21 @@ static void count_req(nlsc_result_t *res, int l) {
 
 /* Read one list: pages of one node at one height. `prefix` bytes of w->p are
  * a cached start (segments only) after which the pages continue. Returns an
- * att_t: A_DONE, A_SOFT, A_WRONG, A_AGAIN (the pages named different
- * heights NLSC_PAGE_RESTARTS times: the chain moved under us). */
+ * att_t: A_DONE, A_SOFT (no answer, or not finished at `deadline_ns`),
+ * A_WRONG, A_AGAIN (the pages named different heights NLSC_PAGE_RESTARTS
+ * times: the chain moved under us). */
 static int fetch_list(const nlsc_io_t *io, size_t node, int l, wl_t *w,
-                      size_t prefix, nlsc_result_t *res) {
+                      size_t prefix, int64_t deadline_ns, nlsc_result_t *res) {
     unsigned restarts = 0;
     for (;;) {
-        uint8_t after[72];
+        uint8_t after[72], next[72];
         size_t alen = 0;
         uint64_t first_h = 0;
         w->len = prefix;
         if (prefix) alen = last_key(l, w->p, prefix, after);
-        for (unsigned page = 0;; page++) {       /* every page adds rows; the
-                                                  * list has a size limit     */
+        for (unsigned page = 0;; page++) {       /* every page goes on after the
+                                                  * one before; the list has a
+                                                  * size and a time limit     */
             nlsc_rows_t pg;
             nlsc_reply_t r;
             memset(&pg, 0, sizeof(pg));
@@ -417,7 +424,13 @@ static int fetch_list(const nlsc_io_t *io, size_t node, int l, wl_t *w,
                 w->h = first_h;
                 return A_DONE;
             }
-            alen = last_key(l, w->p, w->len, after);
+            {
+                const size_t nl = last_key(l, w->p, w->len, next);
+                if (alen && memcmp(next, after, nl) <= 0) return A_WRONG;
+                memcpy(after, next, nl);
+                alen = nl;
+            }
+            if (io->now_ns(io->user) > deadline_ns) return A_SOFT;
         }
         if (++restarts > NLSC_PAGE_RESTARTS) return A_AGAIN;
     }
@@ -607,6 +620,7 @@ static int attempt(nlsc_t *st, const nlsc_io_t *io, nls_t *hub, size_t node,
     nls_ctx_t *ctx = NULL;
     int have_pf = 0, rc = A_SOFT;
     int64_t now = io->now_ns(io->user), header_step = NLSC_HEADER_STEP_NS;
+    int64_t deadline;
 
     memset(&w, 0, sizeof(w));
     memset(&pf, 0, sizeof(pf));
@@ -636,6 +650,9 @@ static int attempt(nlsc_t *st, const nlsc_io_t *io, nls_t *hub, size_t node,
     /* not a fault of the content: an older node, or a proof the chain has
      * already left behind */
     if (pf.generation < NODUS_SA_RULESET_GEN) { rc = A_SOFT; goto out; }
+    /* a newer generation cannot be verified by this program, so it is only what
+     * this node says: ask the others (nlsc_refresh decides) */
+    if (pf.generation > NODUS_SA_RULESET_GEN) { rc = A_NEWER; goto out; }
     if (pf.h + 1 < latest.height) { rc = A_SOFT; goto out; }
     if (pf.h < st->last_h) { rc = A_SOFT; goto out; }
 
@@ -646,6 +663,16 @@ static int attempt(nlsc_t *st, const nlsc_io_t *io, nls_t *hub, size_t node,
         if (hr == NLSC_H_OK) break;
         if (hr == NLSC_H_LOCKED) { rc = A_LOCKED; goto out; }
         if (hr == NLSC_H_FAIL) { rc = A_SOFT; goto out; }
+        /* the state after block h needs block h: a node that names a height
+         * the chain has not reached is not waited for. Header h is asked for
+         * this alone; nothing of it is used */
+        if (header_step == NLSC_HEADER_STEP_NS && pf.h > latest.height) {
+            nlsc_header_t hh;
+            if (io->header_at(io->user, pf.h, &hh) != NLSC_H_OK) {
+                rc = A_SOFT;
+                goto out;
+            }
+        }
         wr = do_wait(io, res, header_step, NLSC_WAIT_HEADER);
         if (header_step < NLSC_HEADER_STEP_MAX_NS) header_step *= 2;
         if (wr == 1) { rc = A_SOFT; goto out; }
@@ -666,6 +693,7 @@ static int attempt(nlsc_t *st, const nlsc_io_t *io, nls_t *hub, size_t node,
     }
 
     /* 4. only the lists whose proven root changed */
+    deadline = io->now_ns(io->user) + NLSC_NODE_TIME_NS;
     {
         const uint8_t *proven[L_N] = { roots.stmem, roots.sets, roots.segments,
                                        roots.chaincfg };
@@ -691,9 +719,10 @@ static int attempt(nlsc_t *st, const nlsc_io_t *io, nls_t *hub, size_t node,
                     goto out;
                 }
                 x->cached = 1;
-                rc = fetch_list(io, node, l, x, st->rows_len[L_SEG], res);
+                rc = fetch_list(io, node, l, x, st->rows_len[L_SEG], deadline,
+                                res);
             } else {
-                rc = fetch_list(io, node, l, x, 0, res);
+                rc = fetch_list(io, node, l, x, 0, deadline, res);
             }
             if (rc != A_DONE) goto out;
         }
@@ -779,7 +808,7 @@ static int attempt(nlsc_t *st, const nlsc_io_t *io, nls_t *hub, size_t node,
     /* 6. member keys of set(H) and set(H - E), once each */
     if (sa->n_missing) {
         size_t off = 0;
-        while (off < sa->n_missing) {
+        while (off < sa->n_missing && io->now_ns(io->user) <= deadline) {
             uint8_t chunk[128][64];
             size_t cn = sa->n_missing - off < 128 ? sa->n_missing - off : 128;
             nodus_sa_key_t *got = NULL;
@@ -932,7 +961,7 @@ int nlsc_refresh(nlsc_t *st, const nlsc_io_t *io, nls_t *hub,
                  nlsc_result_t *res) {
     uint8_t wrong[NLSC_MAX_NODES];
     uint8_t extra[NLS_ASKERS_PER_PROOF][64];
-    size_t n, n_extra;
+    size_t n, n_extra, start, newer = 0;
     int64_t t0;
     if (!res) return -1;
     memset(res, 0, sizeof(*res));
@@ -949,13 +978,17 @@ int nlsc_refresh(nlsc_t *st, const nlsc_io_t *io, nls_t *hub,
     memset(wrong, 0, sizeof(wrong));
     n = io->node_count(io->user);
     if (n > NLSC_MAX_NODES) n = NLSC_MAX_NODES;
+    /* every refresh starts at the node after the one the refresh before
+     * started at, whatever came of it: no node stays the first one */
+    start = n ? st->cursor % n : 0;
+    st->cursor = start + 1;
     n_extra = nls_askers_pick(hub, t0, (int64_t)DNAC_EPOCH_LENGTH * NLSC_BLOCK_NS,
                               st->cfg.me, extra, NLS_ASKERS_PER_PROOF);
 
     for (unsigned round = 0; n && round < NLSC_ROUNDS; round++) {
         unsigned soft = 0;
         for (size_t k = 0; k < n; k++) {
-            const size_t node = (st->cursor + k) % n;
+            const size_t node = (start + k) % n;
             unsigned again = 0;
             int a;
             if (wrong[node]) continue;
@@ -970,7 +1003,6 @@ int nlsc_refresh(nlsc_t *st, const nlsc_io_t *io, nls_t *hub,
             }
             switch (a) {
             case A_DONE:
-                st->cursor = (st->cursor + 1) % n;
                 res->out = NLSC_OUT_PUBLISHED;
                 return 0;
             case A_STALE:
@@ -983,10 +1015,12 @@ int nlsc_refresh(nlsc_t *st, const nlsc_io_t *io, nls_t *hub,
                 wrong[node] = 1;          /* not asked again in this run     */
                 res->nodes_wrong++;
                 break;
-            case A_ROLE: {
-                nls_state_t s = res->why == NODUS_SA_GENERATION
-                    ? NLS_ST_UPDATE_REQUIRED
-                    : res->why == NODUS_SA_EPOCH_LENGTH_DIFFERS
+            case A_NEWER:
+                wrong[node] = 1;          /* not asked again, not blamed     */
+                newer++;
+                break;
+            case A_ROLE: {                /* proven, so no node can help     */
+                nls_state_t s = res->why == NODUS_SA_EPOCH_LENGTH_DIFFERS
                           ? NLS_ST_EPOCH_DIFFERS : NLS_ST_ROLE_REFUSED;
                 st->failures++;
                 res->out = NLSC_OUT_ROLE;
@@ -1016,6 +1050,14 @@ int nlsc_refresh(nlsc_t *st, const nlsc_io_t *io, nls_t *hub,
         }
     }
     st->failures++;
+    /* nobody gave a proof this program can verify, and two nodes (or the only
+     * ones there are) say why */
+    if (newer >= 2 || (newer && newer == n)) {
+        res->why = NODUS_SA_GENERATION;
+        res->out = NLSC_OUT_ROLE;
+        status_set(st, hub, NLS_ST_UPDATE_REQUIRED, NULL, res, t0);
+        return 0;
+    }
     res->out = NLSC_OUT_NO_PROOF;
     status_set(st, hub, res->why == NODUS_SA_REGISTRY_ROW
                    ? NLS_ST_STATUS_UNKNOWN : NLS_ST_NO_PROOF,
@@ -1026,13 +1068,15 @@ int nlsc_refresh(nlsc_t *st, const nlsc_io_t *io, nls_t *hub,
 size_t nlsc_serve_requests(nlsc_t *st, const nlsc_io_t *io, nls_t *hub) {
     uint64_t height;
     size_t served = 0;
-    (void)st;
-    if (!io || !io->light_block || !io->node_count) return 0;
+    if (!st || !io || !io->light_block || !io->node_count) return 0;
     while (nls_lb_take(hub, &height)) {
         uint8_t *bytes = NULL;
         size_t len = 0, n = io->node_count(io->user);
-        for (size_t node = 0; node < n; node++) {
-            if (io->light_block(io->user, node, height, &bytes, &len) ==
+        /* the host thread checks the block; when it refuses one it asks again,
+         * and that goes to another node first */
+        const size_t start = st->lb_cursor++;
+        for (size_t i = 0; i < n; i++) {
+            if (io->light_block(io->user, (start + i) % n, height, &bytes, &len) ==
                     NLSC_R_OK && bytes)
                 break;
             free(bytes);

@@ -138,8 +138,7 @@ nls_pub_t nls_publish(nls_t *hub, nls_ctx_t *c) {
     if (r == NLS_PUB_REPLACED) {
         old = hub->cur;
         hub->cur = c;                   /* the creator's reference is the hub's */
-        if (hub->epoch_wanted && c->boundary >= hub->epoch_wanted)
-            hub->epoch_wanted = 0;
+        hub->epoch_wanted = 0;          /* asked once more if still wanted     */
     } else {
         drop = c;
     }
@@ -207,6 +206,7 @@ uint64_t nls_conflicts(nls_t *hub) {
 /* ── requests ────────────────────────────────────────────────────────── */
 
 void nls_request_epoch(nls_t *hub, uint64_t epoch) {
+    if (epoch == 0 || epoch % (uint64_t)DNAC_EPOCH_LENGTH != 0) return;
     pthread_mutex_lock(&hub->mu);
     if (epoch > hub->epoch_wanted &&
         (!hub->cur || hub->cur->boundary < epoch))

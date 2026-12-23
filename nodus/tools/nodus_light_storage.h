@@ -188,13 +188,20 @@ uint64_t nls_conflicts(nls_t *hub);
 
 /* ── requests: host thread → chain thread ────────────────────────────── */
 
-/** A probe names epoch boundary `epoch` (H). Keeps the highest. */
+/** A probe names epoch boundary `epoch` (H). Keeps the highest; a number that
+ *  is no boundary is ignored. A peer can name any epoch, so the request holds
+ *  for ONE refresh: every publication ends it, also one that did not reach the
+ *  epoch. The host thread therefore repeats the request, once per pass, while
+ *  it holds a probe of an unverified epoch. */
 void nls_request_epoch(nls_t *hub, uint64_t epoch);
 /** The highest epoch a probe named that no published context covers, or 0.
  *  A context covers it when its boundary is >= it. */
 uint64_t nls_epoch_wanted(nls_t *hub);
 
-/** Remember that `fp` asked for a file at `now_ns`. */
+/** Remember that `fp` asked for a file at `now_ns`. The host thread hands over
+ *  only members of the current frozen set (plan 5.9: membership is checked
+ *  before the status), so the table holds at most a set's 1024 keys and no
+ *  stranger can push a member out. */
 void nls_request_asker(nls_t *hub, const uint8_t fp[64], int64_t now_ns);
 /** Entries that asked within `max_age_ns` of `now_ns` and were never put in
  *  a proof (the "unknown asker" of plan 5.2). `me` (this node's own key,
