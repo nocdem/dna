@@ -691,8 +691,9 @@ static int rd_evcommit(sqlite3_stmt *st, v2t_item_t *it) {
 /* L13 chain config (plan §7.2, R26): key = param_id (u8) ‖ effective_block
  * (BE8); value = the leaf hash of nodus_chain_config_compute_root over the
  * same 33-byte record, param_id u8 ‖ new_value ‖ effective_block ‖
- * commit_block ‖ proposal_nonce (all BE8) — SHA3-512(0x00 ‖ record)
- * (nodus_witness_chain_config.c cc_leaf_hash, :571-584). Row checks (the
+ * commit_block ‖ proposal_nonce (all BE8) — SHA3-512(0x00 ‖ record), the
+ * shared dna_v2_chain_config_leaf_hash (ledger_roots_v2.h), the same call
+ * nodus_chain_config_compute_root makes. Row checks (the
  * loader has none beyond the casts; these are the bounds the WRITERS already
  * guarantee, so an honest chain never trips them): every column an INTEGER;
  * param_id one byte (the vote rules refuse every id outside the known set,
@@ -722,16 +723,10 @@ static int rd_chaincfg(sqlite3_stmt *st, v2t_item_t *it) {
                       "(range)");
         return -1;
     }
-    uint8_t raw[1 + 8 * 4];
-    raw[0] = (uint8_t)pid;
-    put_be64((uint64_t)nv, raw + 1);
-    put_be64((uint64_t)eff, raw + 9);
-    put_be64((uint64_t)cb, raw + 17);
-    put_be64((uint64_t)nonce, raw + 25);
-    uint8_t pre[1 + sizeof(raw)];
-    pre[0] = 0x00;
-    memcpy(pre + 1, raw, sizeof(raw));
-    if (qgp_sha3_512(pre, sizeof(pre), it->val) != 0) return -1;
+    if (dna_v2_chain_config_leaf_hash((uint8_t)pid, (uint64_t)nv,
+                                      (uint64_t)eff, (uint64_t)cb,
+                                      (uint64_t)nonce, it->val) != 0)
+        return -1;
     it->key[0] = (uint8_t)pid;
     put_be64((uint64_t)eff, it->key + 1);
     it->key_len = 9;

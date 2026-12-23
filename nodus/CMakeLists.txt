@@ -1081,7 +1081,8 @@ if(WIN32)
             ${SHARED_DIR}/evm/trie/evm_trie_rlp.c
             ${SHARED_DIR}/evm/trie/evm_trie_proof.c
             ${SHARED_DIR}/evm/trie/evm_trie_full.c
-            ${SHARED_DIR}/crypto/hash/keccak256.c)
+            ${SHARED_DIR}/crypto/hash/keccak256.c
+            src/storage/nodus_storage_assign.c)
     endif()
 endif()
 
@@ -2207,6 +2208,23 @@ add_test(NAME test_roots_v2 COMMAND test_roots_v2)
 add_executable(test_roots_hf7 tests/test_roots_hf7.c)
 target_link_libraries(test_roots_hf7 nodus dsa nodus crypto)
 add_test(NAME test_roots_hf7 COMMAND test_roots_hf7)
+
+# Light storage node, package 2 (plan docs/plans/approved/2026-12-23-light-
+# storage-node.md §5.2, §5.3, §10 T2, T3, T10): the pure verification of a
+# state proof and its rows into the hold and probe lists
+# (src/storage/nodus_storage_assign.c). It calls evm_trie_full_root and
+# evm_trie_proof_verify_batch (nodus_evm), so it joins the library only
+# where the EVM runtime is; the Windows list above carries it with the trie
+# sources. test_storage_assign
+# drives the witness's real generation-6 boundary path and compares the lists
+# with the witness's own assignment table; test_storage_assign_verify
+# refuses each wrong input once. In-memory trie stores; test_storage_assign
+# writes a mkdtemp directory under /tmp (removed at the end). No environment.
+if(NODUS_EVM_ENABLED)
+    target_sources(nodus PRIVATE src/storage/nodus_storage_assign.c)
+    register_witness_test(test_storage_assign)
+    register_witness_test(test_storage_assign_verify)
+endif()
 
 # Ledger V2 S2 — BlockHeader V2 codec: oracle-pinned KATs, mutation sweep,
 # strict negatives, deterministic fuzz.

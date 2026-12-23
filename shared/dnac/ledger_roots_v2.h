@@ -1339,6 +1339,20 @@ int dna_v2_segment_leaf_hash_v2(uint64_t k,
                                 uint64_t published_height,
                                 uint8_t out[DNA_V2_ROOT_LEN]);
 
+/** The chain-config history leaf (one `chain_config_history` row; the leaf
+ *  of the legacy chain-config Merkle root and the value of trie leg L13) =
+ *  SHA3-512(0x00 ‖ param_id(1) ‖ new_value(8 BE) ‖ effective_block(8 BE) ‖
+ *  commit_block(8 BE) ‖ proposal_nonce(8 BE)) — a 34-byte preimage, the
+ *  33-byte record behind a 0x00 leaf prefix. Every u64 is encoded as
+ *  given: this function refuses nothing but a NULL `out` (the row checks
+ *  belong to the readers, as they did where the leaf was computed before).
+ *  @return 0 / -1 (NULL, digest failure). */
+int dna_v2_chain_config_leaf_hash(uint8_t param_id, uint64_t new_value,
+                                  uint64_t effective_block,
+                                  uint64_t commit_block,
+                                  uint64_t proposal_nonce,
+                                  uint8_t out[DNA_V2_ROOT_LEN]);
+
 /** S5 segments_root over v2 leaves, STRICTLY ascending k; inner tag
  *  "NDS.STSGNODE.v1" and empty root DNA_V2_EMPTY_STORAGE_SEGS UNCHANGED
  *  (§8.9 S5). dna_v2_segments_root (v1) is unchanged. @return 0 / -1. */

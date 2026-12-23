@@ -16,6 +16,7 @@
 #include "dnac/ledger_ids.h"          /* DNA_MAX_ACTIVE_VALIDATORS, dna_bft_quorum,
                                        * DNA_DOMAIN_SYSTEM                    */
 #include "dnac/dnac.h"                /* DNAC_CFG_* governance param ids      */
+#include "dnac/ledger_roots_v2.h"     /* dna_v2_chain_config_leaf_hash        */
 #include "dnac/env_wire.h"            /* dna_env_view_t, DNA_ENV_MAX_TOTAL_LEN */
 #include "dnac/env_preflight.h"       /* dna_env_preflight_status_t           */
 #include "dnac/res_meter.h"           /* dna_ck_add_u64                       */
@@ -594,23 +595,9 @@ int nodus_chain_config_get_u64(nodus_witness_t *w,
 }
 
 /* ============================================================================
- * Merkle helpers (local RFC6962, 0x00 leaf / 0x01 inner tags)
+ * Merkle helpers (local RFC6962, 0x00 leaf / 0x01 inner tags; the leaf hash
+ * is dna_v2_chain_config_leaf_hash, shared/dnac/ledger_roots_v2.c)
  * ========================================================================== */
-
-static int cc_leaf_hash(const uint8_t *raw, size_t len, uint8_t out[64]) {
-    EVP_MD_CTX *md = EVP_MD_CTX_new();
-    if (!md) return -1;
-    const uint8_t tag = 0x00;
-    if (EVP_DigestInit_ex(md, EVP_sha3_512(), NULL) != 1 ||
-        EVP_DigestUpdate(md, &tag, 1) != 1 ||
-        EVP_DigestUpdate(md, raw, len) != 1 ||
-        EVP_DigestFinal_ex(md, out, NULL) != 1) {
-        EVP_MD_CTX_free(md);
-        return -1;
-    }
-    EVP_MD_CTX_free(md);
-    return 0;
-}
 
 static int cc_inner_hash(const uint8_t l[64], const uint8_t r[64],
                           uint8_t out[64]) {
@@ -678,14 +665,9 @@ int nodus_chain_config_compute_root(nodus_witness_t *w, uint8_t out_root[64]) {
         uint64_t commit_block    = (uint64_t)sqlite3_column_int64(stmt, 3);
         uint64_t proposal_nonce  = (uint64_t)sqlite3_column_int64(stmt, 4);
 
-        uint8_t raw[1 + 8 + 8 + 8 + 8];
-        raw[0] = param_id;
-        be64_into(new_value,       raw + 1);
-        be64_into(effective_block, raw + 9);
-        be64_into(commit_block,    raw + 17);
-        be64_into(proposal_nonce,  raw + 25);
-
-        if (cc_leaf_hash(raw, sizeof(raw), leaves[n]) != 0) {
+        if (dna_v2_chain_config_leaf_hash(param_id, new_value,
+                                          effective_block, commit_block,
+                                          proposal_nonce, leaves[n]) != 0) {
             free(leaves);
             sqlite3_finalize(stmt);
             return -1;

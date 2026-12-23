@@ -1540,6 +1540,24 @@ int dna_v2_segment_leaf_hash_v2(uint64_t k,
     return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -1;
 }
 
+/* ── the chain-config history leaf (contract: ledger_roots_v2.h) ──────── */
+
+int dna_v2_chain_config_leaf_hash(uint8_t param_id, uint64_t new_value,
+                                  uint64_t effective_block,
+                                  uint64_t commit_block,
+                                  uint64_t proposal_nonce,
+                                  uint8_t out[DNA_V2_ROOT_LEN]) {
+    if (!out) return -1;
+    uint8_t pre[1 + 1 + 8 * 4];
+    pre[0] = 0x00;                                /* leaf prefix          */
+    pre[1] = param_id;
+    put_be64(new_value,       pre + 2);
+    put_be64(effective_block, pre + 10);
+    put_be64(commit_block,    pre + 18);
+    put_be64(proposal_nonce,  pre + 26);
+    return qgp_sha3_512(pre, sizeof(pre), out) == 0 ? 0 : -1;
+}
+
 int dna_v2_segments_root_v2(const uint64_t *ks,
                             const uint8_t (*roots)[DNA_V2_ROOT_LEN],
                             const uint64_t *published_heights,

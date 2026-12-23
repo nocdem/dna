@@ -1348,9 +1348,49 @@ static int test_s8(void) {
     return 0;
 }
 
+/* The chain-config history leaf, moved out of the witness into
+ * dna_v2_chain_config_leaf_hash. The pinned values are NOT from this C:
+ * they are hashlib.sha3_512(b"\x00" + param_id + BE8 new_value + BE8
+ * effective_block + BE8 commit_block + BE8 proposal_nonce).hexdigest()
+ * of Python 3, run on 2026-12-23 over (25, 6, 5040, 5000, 3),
+ * (202, 720, 0, 0, 0) and (255, 2^64-1, 2^63-1, 2^63-1, 2^63-1). The
+ * third vector pins that the function refuses no value: the readers own
+ * the range checks, as before the move. A green run proves the shared
+ * function gives the bytes the two witness callers computed before. */
+static int test_cc_leaf(void) {
+    static const struct {
+        uint8_t param; uint64_t v, eff, cb, nonce; const char *leaf;
+    } V[] = {
+        { 25, 6, 5040, 5000, 3,
+          "e2b2fc8d875e1fecc29a1b16bd2d9a5fb1f867f2c37788ec9e71aeacbb07d306"
+          "ab0a7f36117142abbc08553106fbf101cc411db4c1a7081718ea3ce76e5551f1" },
+        { 202, 720, 0, 0, 0,
+          "d5e70d205ae36c7e8779f71eb4f063148ee10a5127128030c8792ebbdeb25795"
+          "5af142213887ab256faf936bd9e4a8aafa7a0592f1194feef8d9a6be2c6f6e55" },
+        { 255, 0xFFFFFFFFFFFFFFFFull, 0x7FFFFFFFFFFFFFFFull,
+          0x7FFFFFFFFFFFFFFFull, 0x7FFFFFFFFFFFFFFFull,
+          "83b4f006738446409d3272f1adc383fc98b1b91e005a1a903bf9f57ceca76877"
+          "ba5ab524cb057613c4ec30f9fff9fd118d744d41d15d49036fdfecb82a8d647d" },
+    };
+    for (size_t i = 0; i < NELEM(V); i++) {
+        uint8_t h[64];
+        CHECK(dna_v2_chain_config_leaf_hash(V[i].param, V[i].v, V[i].eff,
+                                            V[i].cb, V[i].nonce, h) == 0,
+              "chain-config leaf");
+        CHECK(hex_eq(h, V[i].leaf, "chain-config leaf"),
+              "chain-config leaf KAT");
+        OK();
+    }
+    CHECK(dna_v2_chain_config_leaf_hash(1, 0, 0, 0, 0, NULL) == -1,
+          "chain-config leaf: NULL out refused");
+    OK();
+    return 0;
+}
+
 int main(void) {
     if (test_empty() || test_s1() || test_s2() || test_s3() || test_s4() ||
-        test_s5() || test_s6() || test_s7() || test_s8()) {
+        test_s5() || test_s6() || test_s7() || test_s8() ||
+        test_cc_leaf()) {
         fprintf(stderr, "test_roots_hf7: FAIL\n");
         return 1;
     }
