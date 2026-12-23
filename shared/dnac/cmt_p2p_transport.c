@@ -209,13 +209,16 @@ static int submit_job(cmt_p2p_transport_t *t, cmt_p2p_conn_t *c)
          * below logs it (no reference counterpart — Go's ID() of a nil
          * key cannot be logged uninitialised). */
         char claimed[CMT_P2P_ID_CAP] = "?";
+        bool known = id_of(cmt_p2p_sc_remote_pubkey(c->sc), claimed);
 
-        if (!id_of(cmt_p2p_sc_remote_pubkey(c->sc), claimed) ||
-            strcmp(claimed, c->dialed.id) != 0) {
+        if (!known || strcmp(claimed, c->dialed.id) != 0) {
             QGP_LOG_WARN(LOG_TAG, "conn.ID (%s) dialed ID (%s) mismatch — "
                          "aborted before Encaps", claimed, c->dialed.id);
             cmt_p2p_sc_abort(c->sc);
-            conn_fail(t, c, CMT_P2P_ERR_REJECTED_AUTH_FAILURE, NULL);
+            /* reach mode tells "another key" apart (netaddr.h) */
+            conn_fail(t, c, known && t->cfg.reach_mode
+                                ? CMT_P2P_ERR_REJECTED_OTHER_KEY
+                                : CMT_P2P_ERR_REJECTED_AUTH_FAILURE, NULL);
             return CMT_REJECT;
         }
     }
@@ -324,8 +327,42 @@ static int secret_done(cmt_p2p_transport_t *t, cmt_p2p_conn_t *c)
     }
     /* :432-445 — already enforced at ENCAPS (R-P2P-14); kept. */
     if (c->outbound && strcmp(c->remote_id, c->dialed.id) != 0) {
-        conn_fail(t, c, CMT_P2P_ERR_REJECTED_AUTH_FAILURE, NULL);
+        conn_fail(t, c, t->cfg.reach_mode ? CMT_P2P_ERR_REJECTED_OTHER_KEY
+                                          : CMT_P2P_ERR_REJECTED_AUTH_FAILURE, NULL);
         return CMT_REJECT;
+    }
+    /* A check connection that arrived on the ORDINARY transport from an IP
+     * the window does not name (plan 5.8, main's reading): when the host
+     * claims it by its authenticated key, it leaves the connection set and
+     * the inbound count here and is the host's from now on — it never
+     * starts NodeInfo and no result is queued for the switch. The socket,
+     * the slot and the memory stay with this transport (the host closes it
+     * through `cmt_p2p_transport_discard`). NULL row = never. */
+    if (!c->outbound && !t->cfg.reach_mode && t->host.claim_inbound != NULL &&
+        t->host.claim_inbound(t->host.ctx, c)) {
+        if (c->in_conn_set) {
+            cmt_p2p_conn_set_remove(&t->conns, &c->remote);
+            c->in_conn_set = false;
+        }
+        if (c->counted_inbound) {
+            t->n_inbound--;
+            c->counted_inbound = false;
+        }
+        c->deadline_ns = 0;
+        c->state = CMT_P2P_CONN_UPGRADED;
+        return CMT_OK;
+    }
+    if (t->cfg.reach_mode) {
+        /* A check connection (header, REACH MODE): authenticated, no
+         * NodeInfo. It is handed out as UPGRADED with no peer_ni, which
+         * wrap_peer refuses. */
+        c->deadline_ns = 0;
+        c->state = CMT_P2P_CONN_UPGRADED;
+        if (push_result(t, c->outbound, c, CMT_P2P_ERR_NONE, &c->dialed) != CMT_OK) {
+            conn_fail(t, c, CMT_FAULT, NULL);
+            return CMT_FAULT;
+        }
+        return CMT_OK;
     }
     if (start_node_info(t, c) != CMT_OK) {
         conn_fail(t, c, CMT_FAULT, NULL);
@@ -701,7 +738,12 @@ int cmt_p2p_transport_max_incoming(const cmt_p2p_transport_t *t)
     if (bonded < 0) {
         bonded = 0;
     }
-    return t->cfg.max_num_inbound_peers + t->cfg.n_unconditional_ids + bonded;
+    bonded += t->cfg.max_num_inbound_peers + t->cfg.n_unconditional_ids;
+    if (t->cfg.max_incoming_cap > 0 &&
+        (bonded <= 0 || bonded > t->cfg.max_incoming_cap)) {   /* 0 = unlimited */
+        bonded = t->cfg.max_incoming_cap;          /* the socket budget (5.7) */
+    }
+    return bonded;
 }
 
 bool cmt_p2p_transport_can_accept(const cmt_p2p_transport_t *t)
@@ -1254,4 +1296,20 @@ void cmt_p2p_transport_discard(cmt_p2p_transport_t *t, cmt_p2p_conn_t *conn)
     }
     conn_close_socket(t, conn);
     cmt_p2p_conn_free(conn);
+}
+
+bool cmt_p2p_transport_cancel(cmt_p2p_transport_t *t, int slot, uint64_t gen)
+{
+    cmt_p2p_conn_t *c = cmt_p2p_transport_conn(t, slot, gen);
+
+    if (c == NULL ||
+        (c->state != CMT_P2P_CONN_DIALING && c->state != CMT_P2P_CONN_SECRET)) {
+        return false;
+    }
+    if (c->state == CMT_P2P_CONN_SECRET) {
+        cmt_p2p_sc_abort(c->sc);               /* as the tick does at its deadline */
+    }
+    conn_close_socket(t, c);
+    cmt_p2p_conn_free(c);
+    return true;
 }

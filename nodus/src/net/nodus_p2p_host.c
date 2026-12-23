@@ -38,10 +38,12 @@
 #endif
 
 #include "net/nodus_p2p_host.h"
+#include "net/nodus_p2p_reach.h"
 
 #include "crypto/nodus_sign.h"
 #include "crypto/hash/qgp_sha3.h"
 #include "crypto/utils/qgp_log.h"
+#include "crypto/utils/qgp_platform.h"   /* qgp_secure_memzero */
 
 #include "dnac/cmt_block.h"         /* CMT_BLOCK_PROTOCOL            */
 
@@ -283,6 +285,13 @@ static nodus_p2p_sock_t *io_slot(nodus_p2p_io_t *io, int slot, bool grow)
     return &io->socks[slot];
 }
 
+/* The readiness set this io registers in: its own, or the host's when it
+ * was built with nodus_p2p_io_init_shared. */
+static nodus_net_poll_t *io_pl(nodus_p2p_io_t *io)
+{
+    return io->pl != NULL ? io->pl : &io->poll;
+}
+
 static void io_set_events(nodus_p2p_io_t *io, int slot, uint32_t events)
 {
     nodus_p2p_sock_t *s = &io->socks[slot];
@@ -290,7 +299,8 @@ static void io_set_events(nodus_p2p_io_t *io, int slot, uint32_t events)
     if (s->fd == NODUS_SOCK_INVALID || s->events == events) {
         return;
     }
-    if (nodus_net_poll_mod(&io->poll, s->fd, (uint64_t)slot, events) == 0) {
+    if (nodus_net_poll_mod(io_pl(io), s->fd, io->tag_base + (uint64_t)slot,
+                           events) == 0) {
         s->events = events;
     }
 }
@@ -309,7 +319,8 @@ static int io_register(nodus_p2p_io_t *io, int slot, nodus_sock_t fd,
     if (s == NULL) {
         return -1;
     }
-    if (nodus_net_poll_add(&io->poll, fd, (uint64_t)slot, events) != 0) {
+    if (nodus_net_poll_add(io_pl(io), fd, io->tag_base + (uint64_t)slot,
+                           events) != 0) {
         return -1;
     }
     s->fd = fd;
@@ -332,6 +343,21 @@ int nodus_p2p_io_init(nodus_p2p_io_t *io, bool with_wake)
     return nodus_net_poll_init(&io->poll, with_wake);
 }
 
+int nodus_p2p_io_init_shared(nodus_p2p_io_t *io, nodus_net_poll_t *shared,
+                             uint64_t tag_base)
+{
+    if (io == NULL || shared == NULL || tag_base == 0) {
+        return -1;
+    }
+    memset(io, 0, sizeof(*io));
+    io->listen_fd = NODUS_SOCK_INVALID;
+    io->last_served = -1;
+    io->pl = shared;
+    io->tag_base = tag_base;
+    io->shared = true;
+    return 0;
+}
+
 void nodus_p2p_io_free(nodus_p2p_io_t *io)
 {
     int i;
@@ -341,12 +367,20 @@ void nodus_p2p_io_free(nodus_p2p_io_t *io)
     }
     for (i = 0; i < io->n_socks; i++) {
         if (io->socks[i].fd != NODUS_SOCK_INVALID) {
+            if (io->shared) {
+                (void)nodus_net_poll_del(io->pl, io->socks[i].fd);
+            }
             (void)nodus_net_close(io->socks[i].fd);
         }
     }
     free(io->socks);
     if (io->listen_fd != NODUS_SOCK_INVALID) {
         (void)nodus_net_close(io->listen_fd);
+    }
+    if (io->shared) {                       /* the host's set stays the host's */
+        memset(io, 0, sizeof(*io));
+        io->listen_fd = NODUS_SOCK_INVALID;
+        return;
     }
     nodus_net_poll_free(&io->poll);         /* the wake, then the set */
     {
@@ -421,6 +455,16 @@ int nodus_p2p_io_dial(nodus_p2p_io_t *io, int slot, uint64_t gen,
         return -1;
     }
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const void *)&one, sizeof(one));
+    if (io->has_src) {                 /* TEST ONLY (nodus_p2p_io_t.src) */
+        struct sockaddr_storage bs;
+        socklen_t bl = 0;
+
+        if (ip_to_sockaddr(&io->src, 0, &bs, &bl) != 0 ||
+            bind(fd, (struct sockaddr *)&bs, bl) != 0) {
+            (void)nodus_net_close(fd);
+            return -1;
+        }
+    }
     if (connect(fd, (struct sockaddr *)&ss, sl) != 0 &&
         !NODUS_NET_IS_EINPROGRESS(nodus_net_errno())) {
         (void)nodus_net_close(fd);
@@ -433,6 +477,34 @@ int nodus_p2p_io_dial(nodus_p2p_io_t *io, int slot, uint64_t gen,
     return 0;
 }
 
+int nodus_p2p_io_set_source(nodus_p2p_io_t *io, const char *ip)
+{
+    cmt_p2p_ip_t a;
+
+    if (io == NULL) {
+        return -1;
+    }
+    if (ip == NULL || ip[0] == '\0') {
+        io->has_src = false;
+        return 0;
+    }
+    if (!cmt_p2p_ip_parse(ip, strlen(ip), &a)) {
+        return -1;
+    }
+    io->src = a;
+    io->has_src = true;
+    return 0;
+}
+
+int nodus_p2p_io_adopt(nodus_p2p_io_t *io, int slot, nodus_sock_t fd,
+                       uint64_t gen)
+{
+    if (io == NULL) {
+        return -1;
+    }
+    return io_register(io, slot, fd, gen, false);
+}
+
 void nodus_p2p_io_close(nodus_p2p_io_t *io, int slot, uint64_t gen)
 {
     nodus_p2p_sock_t *s;
@@ -441,7 +513,7 @@ void nodus_p2p_io_close(nodus_p2p_io_t *io, int slot, uint64_t gen)
         s->fd == NODUS_SOCK_INVALID || s->gen != gen) {
         return;
     }
-    (void)nodus_net_poll_del(&io->poll, s->fd);
+    (void)nodus_net_poll_del(io_pl(io), s->fd);
     (void)nodus_net_close(s->fd);
     s->fd = NODUS_SOCK_INVALID;
     s->connecting = false;
@@ -450,12 +522,11 @@ void nodus_p2p_io_close(nodus_p2p_io_t *io, int slot, uint64_t gen)
     s->ready = 0;
 }
 
-void nodus_p2p_io_wait(nodus_p2p_io_t *io, int timeout_ms)
+void nodus_p2p_io_rearm(nodus_p2p_io_t *io)
 {
-    nodus_net_event_t evs[64];
-    int n, i;
+    int i;
 
-    if (io == NULL || !nodus_net_poll_is_open(&io->poll)) {
+    if (io == NULL || !nodus_net_poll_is_open(io_pl(io))) {
         return;
     }
     /* Re-arm IN on every socket whose read_buf has room again: io_read
@@ -477,8 +548,21 @@ void nodus_p2p_io_wait(nodus_p2p_io_t *io, int timeout_ms)
             }
         }
     }
+}
+
+void nodus_p2p_io_wait(nodus_p2p_io_t *io, int timeout_ms)
+{
+    nodus_net_event_t evs[64];
+    int n, i;
+
+    if (io == NULL || !nodus_net_poll_is_open(&io->poll)) {
+        return;
+    }
+    nodus_p2p_io_rearm(io);
     /* The wake, when it fired, is drained inside the wait (the backend's
-     * read-until-it-stops loop) and not returned. */
+     * read-until-it-stops loop) and not returned. A tag of another io that
+     * shares this set (the reach pool's, tag_base above every slot) is
+     * ignored: its owner steps its sockets on every pass. */
     n = nodus_net_poll_wait(&io->poll, timeout_ms < 0 ? 0 : timeout_ms, evs, 64);
     for (i = 0; i < n; i++) {
         if (evs[i].tag != IO_TAG_LISTEN && evs[i].tag < (uint64_t)io->n_socks) {
@@ -761,7 +845,11 @@ static void io_accept(nodus_p2p_io_t *io)
         int slot = -1, rc;
         uint64_t gen = 0;
 
-        if (!cmt_p2p_transport_can_accept(io->t) ||
+        /* An open check window keeps the loop going while the ordinary
+         * limit is full (plan 5.8); what then does not match the window is
+         * refused below by transport_accept's LimitListener check. */
+        if ((!cmt_p2p_transport_can_accept(io->t) &&
+             !(io->reach_window != NULL && io->reach_window(io->reach_ctx))) ||
             calls >= NODUS_P2P_ACCEPT_BUDGET) {
             break;
         }
@@ -784,6 +872,12 @@ static void io_accept(nodus_p2p_io_t *io)
             (void)nodus_net_close(fd);
             continue;
         }
+        /* The reach pool is offered the socket first; false leaves it to the
+         * ordinary path below, untouched. */
+        if (io->reach_take != NULL &&
+            io->reach_take(io->reach_ctx, fd, &ip, port)) {
+            continue;
+        }
         rc = cmt_p2p_transport_accept(io->t, &ip, port, 0, &slot, &gen);
         if (rc != CMT_P2P_ERR_NONE) {
             char ipb[CMT_P2P_IP_STR_MAX];
@@ -803,7 +897,8 @@ static void io_accept(nodus_p2p_io_t *io)
      * leaves connections in the kernel's backlog, as LimitListener's
      * blocked Accept does). */
     {
-        bool want = cmt_p2p_transport_can_accept(io->t);
+        bool want = cmt_p2p_transport_can_accept(io->t) ||
+                    (io->reach_window != NULL && io->reach_window(io->reach_ctx));
 
         if (want != io->listen_armed &&
             nodus_net_poll_mod(&io->poll, io->listen_fd, IO_TAG_LISTEN,
@@ -890,6 +985,8 @@ typedef struct nodus_p2p_wjob {
     struct nodus_p2p_wjob *next;
     int                q;
     cmt_p2p_hs_job_t  *hs;                        /* WQ_OUTBOUND / INBOUND */
+    bool               reach;                     /* hs belongs to the reach
+                                                     pool's transport      */
     uint64_t           ticket;                    /* WQ_ADDR               */
     uint8_t            payload[CMT_P2P_ADDR_REC_PAYLOAD_SIZE];
     uint8_t            sig[CMT_P2P_ADDR_REC_SIG_SIZE];
@@ -981,6 +1078,22 @@ static int worker_push(nodus_p2p_host_t *p, wjob_t *j, int depth)
     return 0;
 }
 
+/* A handshake job back from its worker (or dropped at stop): to the
+ * transport it was submitted for. */
+static void hs_job_done(nodus_p2p_host_t *p, wjob_t *j)
+{
+    if (!j->reach) {
+        (void)cmt_p2p_transport_job_done(&p->t, j->hs);
+    } else if (p->reach != NULL) {
+        nodus_p2p_reach_job_done(p->reach, j->hs);
+    } else {
+        /* unreachable: the pool is freed only after the worker stopped; the
+         * job carries key material, so it is wiped before it is freed */
+        qgp_secure_memzero(j->hs, sizeof(*j->hs));
+        free(j->hs);
+    }
+}
+
 /* Results, applied on the loop thread by (slot, generation) / ticket. */
 static void worker_drain(nodus_p2p_host_t *p)
 {
@@ -997,7 +1110,7 @@ static void worker_drain(nodus_p2p_host_t *p)
         wjob_t *next = j->next;
 
         if (j->hs != NULL) {
-            (void)cmt_p2p_transport_job_done(&p->t, j->hs);
+            hs_job_done(p, j);
         } else if (p->book != NULL) {
             (void)cmt_p2p_addrbook_verify_done(p->book, j->ticket, j->rc);
         }
@@ -1033,7 +1146,7 @@ static void worker_stop(nodus_p2p_host_t *p)
 
             if (j->hs != NULL) {
                 j->hs->rc = -1;
-                (void)cmt_p2p_transport_job_done(&p->t, j->hs);
+                hs_job_done(p, j);
             }
             free(j);
             j = next;
@@ -1060,19 +1173,20 @@ static int inbound_depth(const nodus_p2p_host_t *p)
     int d = NODUS_P2P_JOBQ_DEPTH;
     int lim = p->t_init ? cmt_p2p_transport_max_incoming(&p->t) : 0;
 
+    /* The reach pool's handshakes (plan 5.8) queue here too: its places are
+     * added to the listener's. 0 when the pool does not exist. */
+    lim += p->reach_extra;
     if (lim > d) {
         d = lim;
     }
-    if (p->t_init && p->t.n_inbound > d) {
-        d = p->t.n_inbound;
+    if (p->t_init && p->t.n_inbound + p->reach_extra > d) {
+        d = p->t.n_inbound + p->reach_extra;
     }
     return d;
 }
 
-/* transport host `submit_job` (R-P2P-8; §2R4 P3). */
-static int h_submit(void *ctx, cmt_p2p_hs_job_t *job)
+static int submit_hs(nodus_p2p_host_t *p, cmt_p2p_hs_job_t *job, bool reach)
 {
-    nodus_p2p_host_t *p = (nodus_p2p_host_t *)ctx;
     wjob_t *j = (wjob_t *)calloc(1, sizeof(*j));
 
     if (j == NULL) {
@@ -1080,12 +1194,27 @@ static int h_submit(void *ctx, cmt_p2p_hs_job_t *job)
     }
     j->q = job->job_class == CMT_P2P_JOB_CLASS_OUTBOUND ? WQ_OUTBOUND : WQ_INBOUND;
     j->hs = job;
+    j->reach = reach;
     if (worker_push(p, j, j->q == WQ_INBOUND ? inbound_depth(p)
                                              : NODUS_P2P_JOBQ_DEPTH) != 0) {
         free(j);
         return -1;
     }
     return 0;
+}
+
+/* transport host `submit_job` (R-P2P-8; §2R4 P3). */
+static int h_submit(void *ctx, cmt_p2p_hs_job_t *job)
+{
+    return submit_hs((nodus_p2p_host_t *)ctx, job, false);
+}
+
+int nodus_p2p_host_submit_reach_job(nodus_p2p_host_t *h, cmt_p2p_hs_job_t *job)
+{
+    if (h == NULL || job == NULL) {
+        return -1;
+    }
+    return submit_hs(h, job, true);
 }
 
 /* address-book host `verify_addr_submit` (R-P2P-43). */
@@ -1177,6 +1306,22 @@ static uint64_t pol_queue_mark(void *ctx)
     const nodus_p2p_host_t *p = (const nodus_p2p_host_t *)ctx;
 
     return p->policy.queue_mark != NULL ? p->policy.queue_mark(p->policy.ctx) : 0;
+}
+
+static int pol_peer_class(void *ctx, const char *id)
+{
+    const nodus_p2p_host_t *p = (const nodus_p2p_host_t *)ctx;
+
+    return p->policy.peer_class != NULL
+               ? p->policy.peer_class(p->policy.ctx, id)
+               : CMT_P2P_PEER_CLASS_MEMBER;
+}
+
+static bool pol_is_member(void *ctx, const char *id)
+{
+    const nodus_p2p_host_t *p = (const nodus_p2p_host_t *)ctx;
+
+    return p->policy.is_member != NULL && p->policy.is_member(p->policy.ctx, id);
 }
 
 static int h_verify_addr(void *ctx, const uint8_t *payload, size_t len,
@@ -1594,6 +1739,39 @@ bool nodus_p2p_host_signed_addr(nodus_p2p_host_t *p,
     return cmt_p2p_netaddr_dial_string(&na, out, cap) > 0;
 }
 
+/* ── channel 0x74's own reactor (nodus_p2p_reach.h) ─────────────────── */
+
+static const cmt_p2p_ch_desc_t *reach_channels(void *ctx, int *n)
+{
+    *n = 1;
+    return ((nodus_p2p_host_t *)ctx)->reach_desc;
+}
+
+static void reach_add_peer(void *ctx, cmt_p2p_peer_t *peer)
+{
+    (void)ctx;
+    (void)peer;
+}
+
+static void reach_remove_peer(void *ctx, cmt_p2p_peer_t *peer, int reason)
+{
+    (void)reason;
+    nodus_p2p_reach_on_peer_gone((nodus_p2p_host_t *)ctx, cmt_p2p_peer_id(peer));
+}
+
+static void reach_receive(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
+                          const uint8_t *msg, size_t len)
+{
+    nodus_p2p_host_t *p = (nodus_p2p_host_t *)ctx;
+
+    (void)ch_id;
+    if (nodus_p2p_reach_on_message(p, src, msg, len) != 0) {
+        QGP_LOG_WARN(LOG_TAG, "0x74 message of %zu bytes from %s refused: peer stopped",
+                     len, cmt_p2p_peer_id(src));
+        cmt_p2p_switch_stop_peer_for_error(&p->sw, src, NODUS_P2P_REACH_STOP_PROTOCOL);
+    }
+}
+
 /* ── construction (node.go:283-421 / setup.go:349-491, the p2p half) ── */
 
 int nodus_p2p_host_init(nodus_p2p_host_t *h, const nodus_p2p_host_params_t *prm)
@@ -1626,7 +1804,10 @@ int nodus_p2p_host_init(nodus_p2p_host_t *h, const nodus_p2p_host_params_t *prm)
         return -1;
     }
     if ((prm->n_channels > 0 && prm->channels == NULL) ||
-        prm->n_channels > (size_t)CMT_P2P_MAX_NUM_CHANNELS - 1) {
+        prm->n_channels > (size_t)CMT_P2P_MAX_NUM_CHANNELS - 1 ||
+        prm->n_channels + (prm->reach_channel ? 1u : 0u) +
+            (prm->cfg != NULL && prm->cfg->pex ? 1u : 0u) >
+            (size_t)CMT_P2P_MAX_NUM_CHANNELS) {
         QGP_LOG_ERROR(LOG_TAG, "host init: %zu channel(s) (list %s) — at most "
                       "%d, and a non-empty count needs a list", prm->n_channels,
                       prm->channels != NULL ? "given" : "NULL",
@@ -1694,6 +1875,7 @@ int nodus_p2p_host_init(nodus_p2p_host_t *h, const nodus_p2p_host_params_t *prm)
     p->listen_port = prm->listen_port;
     p->n_workers = prm->n_workers;
     p->policy = prm->policy;
+    p->budget = prm->budget;
     if (cmt_p2p_pubkey_to_id(p->identity->pk.bytes, p->self_id) != CMT_OK ||
         nodus_p2p_io_init(&p->io, true) != 0) {
         return -1;
@@ -1761,6 +1943,15 @@ int nodus_p2p_host_init(nodus_p2p_host_t *h, const nodus_p2p_host_params_t *prm)
     for (i = 0; i < (int)prm->n_channels; i++) {
         chans[n_chans++] = prm->channels[i];
     }
+    p->reach_channel = prm->reach_channel;
+    if (p->reach_channel) {
+        chans[n_chans++] = NODUS_REACH_CHANNEL;
+        p->reach_desc[0].id = NODUS_REACH_CHANNEL;
+        p->reach_desc[0].priority = 1;
+        p->reach_desc[0].send_queue_capacity = 32;   /* 25 DATA chunks fit */
+        p->reach_desc[0].recv_buffer_capacity = 0;
+        p->reach_desc[0].recv_message_capacity = NODUS_REACH_MSG_MAX;
+    }
     if (p->cfg.pex) {
         chans[n_chans++] = CMT_P2P_PEX_CHANNEL;
     }
@@ -1826,6 +2017,13 @@ int nodus_p2p_host_init(nodus_p2p_host_t *h, const nodus_p2p_host_params_t *prm)
     tc.allow_duplicate_ip = p->cfg.allow_duplicate_ip;
     tc.handshake_timeout_ns = p->cfg.handshake_timeout_ms * CMT_P2P_MCONN_NS_PER_MS;
     tc.dial_timeout_ns = p->cfg.dial_timeout_ms * CMT_P2P_MCONN_NS_PER_MS;
+    /* The light node's budget (plan 5.7); all zero = a full node's rules. */
+    tc.max_incoming_cap = p->budget.listener_cap;
+    if (p->budget.recv_budget_bytes > 0) {
+        tc.mconn.recv_budget_channel = p->budget.recv_budget_channel;
+        tc.mconn.recv_budget_max = p->budget.recv_budget_bytes;
+        tc.mconn.recv_budget_used = &p->recv_used;
+    }
     if (cmt_p2p_transport_init(&p->t, &th, &tc) != CMT_OK) {
         QGP_LOG_ERROR(LOG_TAG, "transport init failed");
         goto fail;
@@ -1852,11 +2050,35 @@ int nodus_p2p_host_init(nodus_p2p_host_t *h, const nodus_p2p_host_params_t *prm)
         goto fail;
     }
     p->sw_init = true;
+    if (p->policy.peer_class != NULL) {          /* who may stay connected */
+        cmt_p2p_switch_set_eligibility(&p->sw, pol_peer_class, p);
+    }
+    if (p->budget.member_reserve > 0 && p->budget.listener_cap > 0) {
+        cmt_p2p_switch_set_member_places(&p->sw, p->budget.member_reserve,
+                                         p->budget.member_idle_ns);
+    }
     /* The caller's reactors, in its order (the witness: CONSENSUS first —
      * its InitPeer assigns the consensus index, nodus_witness_p2p.h). */
     for (i = 0; i < prm->n_reactors; i++) {
         if (cmt_p2p_switch_add_reactor(&p->sw, &prm->reactors[i]) != CMT_OK) {
             QGP_LOG_ERROR(LOG_TAG, "reactor registration failed");
+            goto fail;
+        }
+    }
+
+    /* Channel 0x74's own reactor (after the caller's, before PEX). */
+    if (p->reach_channel) {
+        cmt_p2p_reactor_t rr;
+
+        memset(&rr, 0, sizeof(rr));
+        rr.name = "REACH";
+        rr.ctx = p;
+        rr.get_channels = reach_channels;
+        rr.add_peer = reach_add_peer;
+        rr.remove_peer = reach_remove_peer;
+        rr.receive = reach_receive;
+        if (cmt_p2p_switch_add_reactor(&p->sw, &rr) != CMT_OK) {
+            QGP_LOG_ERROR(LOG_TAG, "reach reactor registration failed");
             goto fail;
         }
     }
@@ -1884,6 +2106,7 @@ int nodus_p2p_host_init(nodus_p2p_host_t *h, const nodus_p2p_host_params_t *prm)
         bh.verify_addr_submit = h_verify_submit;           /* R-P2P-43 */
         bh.save = h_book_save;
         bh.load = h_book_load;
+        bh.is_member = p->policy.is_member != NULL ? pol_is_member : NULL;
         p->book = cmt_p2p_addrbook_new(&bc, &bh);
         if (p->book == NULL) {
             goto fail;
@@ -2047,6 +2270,16 @@ void nodus_p2p_host_free(nodus_p2p_host_t *h)
         cmt_p2p_switch_stop(&p->sw);          /* peers, reactors (book saved) */
     }
     worker_stop(p);                            /* every job back to the transport */
+    if (p->reach != NULL) {
+        /* After the worker (its jobs name the pool's transport), before
+         * the host's own sockets. */
+        p->io.reach_ctx = NULL;
+        p->io.reach_window = NULL;
+        p->io.reach_take = NULL;
+        nodus_p2p_reach_free(p->reach);
+        p->reach = NULL;
+        p->reach_extra = 0;
+    }
     if (p->pex != NULL) {
         cmt_p2p_pex_free(p->pex);
         p->pex = NULL;
@@ -2085,6 +2318,8 @@ void nodus_p2p_host_free(nodus_p2p_host_t *h)
 
 /* ── one pass (the witness calls the steps with its own in between) ── */
 
+static void holders_tick(nodus_p2p_host_t *h);
+
 void nodus_p2p_host_poll_io(nodus_p2p_host_t *h, int timeout_ms)
 {
     nodus_p2p_host_t *p = h;
@@ -2093,10 +2328,16 @@ void nodus_p2p_host_poll_io(nodus_p2p_host_t *h, int timeout_ms)
         return;
     }
     worker_drain(p);
+    /* The reach pool's sockets are in this io's readiness set (shared), so
+     * this one wait serves them too; they are stepped below. */
     nodus_p2p_io_wait(&p->io, timeout_ms);
     worker_drain(p);
     nodus_p2p_io_pump(&p->io);
     cmt_p2p_switch_tick(&p->sw);
+    if (p->reach != NULL) {
+        nodus_p2p_reach_poll(p->reach);
+    }
+    holders_tick(p);
 }
 
 void nodus_p2p_host_pex_tick(nodus_p2p_host_t *h)
@@ -2117,7 +2358,201 @@ void nodus_p2p_host_flush(nodus_p2p_host_t *h)
 {
     if (h != NULL && h->init_ok) {
         nodus_p2p_io_flush(&h->io);
+        if (h->reach != NULL) {
+            nodus_p2p_reach_flush(h->reach);
+        }
     }
+}
+
+/* ══ the light node's budget, eligibility, dial list, holders, own address ══ */
+
+void nodus_p2p_budget_light(nodus_p2p_budget_t *b)
+{
+    if (b == NULL) {
+        return;
+    }
+    memset(b, 0, sizeof(*b));
+    b->listener_cap = NODUS_P2P_BUDGET_LISTENER_CAP;
+    b->member_reserve = NODUS_P2P_BUDGET_MEMBER_RESERVE;
+    b->member_idle_ns = NODUS_P2P_BUDGET_IDLE_NS;
+    b->holder_places = NODUS_P2P_BUDGET_HOLDER_PLACES;
+    b->holder_idle_ns = NODUS_P2P_BUDGET_IDLE_NS;
+    b->recv_budget_bytes = NODUS_P2P_BUDGET_RECV_BYTES;
+    b->recv_budget_channel = NODUS_P2P_BUDGET_RECV_CHANNEL;
+}
+
+int nodus_p2p_host_sets_changed(nodus_p2p_host_t *h,
+                                const char (*joined)[CMT_P2P_ID_CAP], int n)
+{
+    if (h == NULL || !h->init_ok) {
+        return 0;
+    }
+    if (h->book != NULL && joined != NULL && n > 0) {
+        (void)cmt_p2p_addrbook_purge_bonded_ids(h->book, joined, n);
+    }
+    return h->sw_init ? cmt_p2p_switch_recheck_eligibility(&h->sw) : 0;
+}
+
+int nodus_p2p_host_set_dial_list(nodus_p2p_host_t *h, const char *const *addrs, int n)
+{
+    int rc;
+
+    if (h == NULL || !h->init_ok || n < 0 || n > NODUS_P2P_DIAL_LIST_MAX ||
+        (addrs == NULL && n > 0)) {
+        return -1;
+    }
+    /* Parsed first; on a bad entry the old list stays. The switch's list is
+     * heap-sized by `n`, not by NODUS_P2P_MAX_PEER_LIST. */
+    rc = cmt_p2p_switch_add_persistent_peers(&h->sw, addrs, n);
+    if (rc != CMT_P2P_ERR_NONE) {
+        QGP_LOG_ERROR(LOG_TAG, "dial list refused: %s", cmt_p2p_err_str(rc));
+        return -1;
+    }
+    if (n > 0 && h->started) {
+        rc = cmt_p2p_switch_dial_peers_async(&h->sw, addrs, n);
+        if (rc != CMT_P2P_ERR_NONE) {
+            QGP_LOG_ERROR(LOG_TAG, "could not dial the dial list: %s",
+                          cmt_p2p_err_str(rc));
+        }
+    }
+    return 0;
+}
+
+static int holder_index(const nodus_p2p_host_t *h, const char *id)
+{
+    int i;
+
+    for (i = 0; i < h->n_holders; i++) {
+        if (strcmp(h->holders[i].addr.id, id) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int nodus_p2p_host_holder_dial(nodus_p2p_host_t *h, const char *addr)
+{
+    cmt_p2p_netaddr_t na;
+    int places, rc, i;
+
+    if (h == NULL || !h->init_ok || addr == NULL || !h->sw_init) {
+        return -1;
+    }
+    places = h->budget.holder_places > NODUS_P2P_HOLDER_MAX ? NODUS_P2P_HOLDER_MAX
+                                                            : h->budget.holder_places;
+    if (places <= 0 ||
+        cmt_p2p_netaddr_new_string(addr, strlen(addr), &na) != CMT_P2P_ERR_NONE) {
+        return -1;
+    }
+    if ((i = holder_index(h, na.id)) >= 0) {      /* dialed before, still held */
+        h->holders[i].last_ns = nodus_p2p_mono_ns(NULL);
+        return 0;
+    }
+    if (nodus_p2p_host_has_peer(h, na.id) || cmt_p2p_switch_is_dialing(&h->sw, na.id)) {
+        return 0;                           /* not opened for fetching */
+    }
+    if (h->n_holders >= places) {
+        return -1;                          /* the places are full */
+    }
+    rc = cmt_p2p_switch_dial_peer_with_address(&h->sw, &na);
+    if (rc != CMT_P2P_ERR_NONE) {
+        return -1;                          /* also: another peer has this IP */
+    }
+    i = h->n_holders++;
+    h->holders[i].addr = na;
+    h->holders[i].last_ns = nodus_p2p_mono_ns(NULL);
+    return 0;
+}
+
+void nodus_p2p_host_holder_touch(nodus_p2p_host_t *h, const char *peer_id)
+{
+    int i;
+
+    if (h != NULL && peer_id != NULL && (i = holder_index(h, peer_id)) >= 0) {
+        h->holders[i].last_ns = nodus_p2p_mono_ns(NULL);
+    }
+}
+
+/* A holder with no request for holder_idle_ns is closed (a pinned peer is
+ * only forgotten, and so is one whose connection is not the one dialed here).
+ * One that is neither connected nor being dialed any more is forgotten at
+ * once: a failed dial keeps no place. */
+static void holders_tick(nodus_p2p_host_t *h)
+{
+    int64_t now;
+    int i;
+
+    if (h->n_holders == 0) {
+        return;
+    }
+    now = nodus_p2p_mono_ns(NULL);
+    for (i = 0; i < h->n_holders;) {
+        const cmt_p2p_netaddr_t *na = &h->holders[i].addr;
+        cmt_p2p_peer_t *peer = cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&h->sw), na->id);
+
+        if ((peer != NULL || cmt_p2p_switch_is_dialing(&h->sw, na->id)) &&
+            now - h->holders[i].last_ns < h->budget.holder_idle_ns) {
+            i++;
+            continue;
+        }
+        if (peer != NULL && peer->outbound &&
+            cmt_p2p_switch_peer_class(&h->sw, na->id) != CMT_P2P_PEER_CLASS_PINNED) {
+            QGP_LOG_INFO(LOG_TAG, "holder %s: no request for a while, closed", na->id);
+            cmt_p2p_switch_stop_peer_gracefully(&h->sw, peer);
+        }
+        h->holders[i] = h->holders[h->n_holders - 1];
+        h->n_holders--;
+    }
+}
+
+int nodus_p2p_host_set_own_address(nodus_p2p_host_t *h, const char *ip, uint16_t port)
+{
+    cmt_p2p_ip_t nip, old_ip;
+    uint16_t old_port;
+    bool old_have;
+    uint64_t seen = 0, seq;
+
+    if (h == NULL || !h->init_ok || ip == NULL || port == 0 ||
+        !cmt_p2p_ip_parse(ip, strlen(ip), &nip) || cmt_p2p_ip_is_unspecified(&nip)) {
+        return -1;
+    }
+    if (h->book != NULL) {
+        (void)cmt_p2p_addrbook_own_seq_seen(h->book, &seen);
+    }
+    seq = h->own_seq > seen ? h->own_seq : seen;
+    if (seq == UINT64_MAX) {
+        return -1;                          /* no newer sequence exists */
+    }
+    old_ip = h->own_ip;
+    old_port = h->own_port;
+    old_have = h->have_own_addr;
+    h->own_ip = nip;
+    h->own_port = port;
+    h->have_own_addr = true;
+    /* own_sign persists seq + 1 BEFORE it signs the record naming it. */
+    if (own_sign(h, seq + 1) != 0) {
+        h->own_ip = old_ip;
+        h->own_port = old_port;
+        h->have_own_addr = old_have;
+        return -1;
+    }
+    if (h->pex != NULL) {
+        cmt_p2p_pex_own_record_changed(h->pex);     /* the push */
+    }
+    return 0;
+}
+
+int nodus_p2p_host_set_dial_source(nodus_p2p_host_t *h, const char *ip)
+{
+    if (h == NULL || !h->io_init ||
+        nodus_p2p_io_set_source(&h->io, ip) != 0) {
+        return -1;
+    }
+    snprintf(h->dial_src, sizeof(h->dial_src), "%s", ip != NULL ? ip : "");
+    if (h->reach != NULL) {
+        return nodus_p2p_reach_io_source(h->reach, h->dial_src);
+    }
+    return 0;
 }
 
 int nodus_p2p_host_poll(nodus_p2p_host_t *h, int timeout_ms)

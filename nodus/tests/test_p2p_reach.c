@@ -1,0 +1,1980 @@
+/**
+ * @file nodus/tests/test_p2p_reach.c
+ * @brief The check connection (net/nodus_p2p_reach.{h,c}, light storage node
+ *        plan 5.8 "The check connection", test T11 "first: the handshake
+ *        runs outside the connection set") — REAL loopback sockets, REAL
+ *        ML-DSA-87 / ML-KEM-1024 keys, the REAL worker threads, and the
+ *        PRODUCTION filters.
+ *
+ * ── WHAT IT PROVES ─────────────────────────────────────────────────────
+ *  Setup. Hosts A (127.0.0.2), B (127.0.0.3) and C (127.0.0.4), each bound
+ *  to its own loopback address, each dialing from it (a test-only dial
+ *  source, nodus_p2p_host_set_dial_source). allow_duplicate_ip is OFF
+ *  everywhere (the production setting); only addr_book_strict is off. B has
+ *  A as its persistent peer, so A and B are connected before every case,
+ *  and — asserted, not assumed — each one's connection set holds the other's
+ *  IP: an ordinary second connection from that IP is refused by
+ *  cmt_p2p_transport_accept with CMT_P2P_ERR_REJECTED_FILTERED.
+ *  (a) A asks, B checks. A opens its window for B's key, IP and a 32-byte
+ *      token; B dials A pinned to A's key. The handshake runs on a second
+ *      connection although B's IP is already in A's connection set; B sends
+ *      the 32 bytes, A answers one byte, both ends close. Both ends report
+ *      REACHED; every place, descriptor and socket of the pool is free
+ *      again; the FIRST connection is the same peer object throughout (its
+ *      transport counters, connection-set size and peer count are compared
+ *      on every pass) and carries a message each way afterwards.
+ *  (b) The same with the two identities in the other order (B asks, A
+ *      checks).
+ *  (c) The checker dials an address where ANOTHER identity (C) listens, with
+ *      C's window open for this very checker and token: the dial is pinned
+ *      to A's key and refused; C never sees the token. The window and the
+ *      token fit, so only the pin keeps this from succeeding.
+ *  (d) With NO window open on the asker, the checker's dial is refused as
+ *      today: the checker ends NO_CONNECTION, the asker's pool never sees
+ *      it (no event), and cmt_p2p_transport_accept itself answers
+ *      CMT_P2P_ERR_REJECTED_FILTERED for that IP.
+ *  (e) A window is open for B's IP, but for C's key: B's connection comes
+ *      from the right IP and authenticates with the wrong key, with the
+ *      right token. The asker closes it (OTHER_IDENTITY, naming B), the
+ *      checker is NOT reached, the window stays open until its end, and the
+ *      ordinary side is untouched.
+ *  (g) A wrong token is refused (asker FAULT, checker FAULT); the window
+ *      survives it, and a second dial with the right token then succeeds
+ *      and closes the window.
+ *  (h) A dial from another IP than the window's (C, while the window is for
+ *      B) is not taken by the pool: it falls to the ordinary accept path,
+ *      never reaches REACHED, and leaves the window open and unused.
+ *  (f) Places: after success, failure, time-out (the asker is not polled; the
+ *      checker's own time-out ends the connection while it is still in the
+ *      handshake), window end and shutdown (both hosts freed in the middle
+ *      of a check), the pool holds no entry, no transport slot, no inbound
+ *      count and no socket, and the process's descriptor count is the one
+ *      from before the case.
+ *
+ * ── THE SERVICE CASES (run_service; channel 0x74, twelve hosts) ───────
+ *  S1  A asks four checkers at once as a stranger (mode 0): four windows
+ *      are open together (seen), each dial comes from its own IP, four
+ *      ANSWERs carry the observed address and the port dialed, A's own
+ *      listener confirms each; the verdict is REACHABLE.
+ *  S3  The same checker again within 60 s: busy (code 3), no connection.
+ *  S2  As a member A is served again; with three eligible checkers the
+ *      verdict is unknown, with four it is reachable.
+ *  S5  Mode 1 without a record, and for a non-member: code 6.
+ *  S6  A checker with addr_book_strict ON refuses a port other than 4004
+ *      and then 4004 on a loopback address: code 4, no connection.
+ *  S7  Three strangers and one member ask one checker at once: two
+ *      strangers are served, one is answered busy, the member is served.
+ *  S8  The checker's check connection leaves from ANOTHER IP than the
+ *      window names: the asker's ordinary transport accepts it, claims it
+ *      by its key (the pool's own transport is never used), it is REACHED,
+ *      and A's connection set and inbound count are as before.
+ *  S9  The checker authenticates and says nothing: the asker's own time-out
+ *      AFTER authentication ends its side (FAULT, timed out) and the
+ *      checker answers 5.
+ *      S2, S7, S8 and S9 are four dials for A at one observed address in one
+ *      epoch: the limit of three is for a RECORDED address only (plan 5.8).
+ *  S18 A replaces its request while B's NOTICE for the old one is on its way,
+ *      and A answers a NOTICE only after B's 5 s (B sends a second one, so a
+ *      READY arrives late): the check is answered and neither side ends the
+ *      connection.
+ *  S10 Mode 1 as a non-member: 6; as a member with a record that names
+ *      another IP than the observed one: dial data (30 000 bytes, paid),
+ *      then the dial: reached at the record's port, observed IP in the
+ *      answer.
+ *  S11 The same for a node that does not pay: refused (code 4) after the
+ *      data wait, and no check connection is ever made.
+ *  S19 A record B cannot even start to dial (IPv6, B's test dial source is
+ *      IPv4): code 5 at once, and the request behind it is served.
+ *  S12 A record that does not answer: dial, answer 1, no repeat before
+ *      floor(E/4) = 6 blocks, three dials for one address, none more; three
+ *      more dials for three NEW records (6 for the member); the seventh is
+ *      refused; in a new epoch the counters are new; a request waiting for
+ *      its repeat is dropped when its epoch ends.
+ *  S14 A forged DATA_REQUEST of 100 001 bytes is not paid (the checker would
+ *      have stopped the peer for unasked data).
+ *  S15 A peer that does not list channel 0x74 gets nothing.
+ *  S16 RECORD_REQUEST / RECORD_ANSWER: the record asked for arrives and goes
+ *      through cmt_p2p_addrbook_add_signed into the asker's book.
+ *  S17 The full node's own question: once per epoch per checker, again in
+ *      the next epoch and after the address changed.
+ *  S13 A REQUEST of 35 bytes and a NOTICE nobody asked for each stop the peer
+ *      that sent them.
+ *  Repeat distance: epoch 24 blocks, so 6; heights are the test's own
+ *  (policy row) and only rise, epoch 4 = 96..119.
+ *
+ *  Single-line breaks for the service cases (one at a time, the named case
+ *  must FAIL):
+ *   S1  nodus_p2p_reach.c nodus_p2p_reach_expect: add `slot = 0;` after its
+ *       loop (every window overwrites the first).
+ *   S3  svc_on_request: change `pt->t != 0 &&` to `0 &&` (no 60 s rule).
+ *   S5/S10 svc_on_request mode 1: remove `member &&` from
+ *       `if (member && r->h->book != NULL)` (a non-member is answered from
+ *       the book).
+ *   S6  svc_on_request mode 0: change `strict &&` to `0 &&`.
+ *   S7  svc_on_request: change NODUS_P2P_REACH_PLACES_OTHER in the `others`
+ *       test to 3.
+ *   S8  r_claim: add `return false;` as its first statement.
+ *   S9  step_entry: change `if (now >= e->deadline_ns) {` to
+ *       `if (c == NULL && now >= e->deadline_ns) {`.
+ *   S18 ask_match: return -1 instead of `ask_was(a, id) ? 0 : -1` (the late
+ *       NOTICE), or svc_on_ready: `return 0` -> `return -1` (the late READY).
+ *   S19 svc_tick: change `if (rc > 0 && q->member)` to `if (rc != 0 && q->member)`
+ *       (R waits, no code 5).
+ *   S11 svc_on_ready: change `if (q->amplify) {` to `if (0 && q->amplify) {`
+ *       (the dial comes before the data).
+ *   S12 NODUS_P2P_REACH_DIALS_PER_ADDR to 4 (the 4th dial), or
+ *       NODUS_P2P_REACH_DIALS_PER_MEMBER to 7 (the 7th), or in svc_tick
+ *       `q->epoch == epoch` to `1` (nothing is dropped at the epoch end).
+ *   S14 svc_on_data_request: remove `m->nbytes > NODUS_P2P_REACH_DATA_ASKER_MAX ||`.
+ *   S16 svc_on_record_answer: replace the add_signed call with `add = 0;`.
+ *   S17 nodus_p2p_reach_epoch_tick: replace `a->asked_epoch != epoch` with
+ *       `true`.
+ *   S13 nodus_p2p_host.c reach_receive: delete the stop-peer call.
+ *
+ * ── PARAMETERS ─────────────────────────────────────────────────────────
+ * Release or ASan/UBSan build, no flag. allow_duplicate_ip off, PEX off
+ * (on at B and A in the service cases: their address books hold records),
+ * addr_book_strict off (on at S), default handshake times (3 s), the pool's
+ * own time-out 1.5 s, windows of 3 s in (e, g, h: the case waits for their
+ * end) and 8 s in the service cases (a few of them wait for it).
+ * Ports: none fixed — each host listens on port 0 of its own 127.0.0.x
+ * address (Linux routes all of 127.0.0.0/8 to loopback; R and R2 listen on
+ * 0.0.0.0, and 127.0.0.9 reaches them). Running time: the first part about
+ * 15 s, the service cases about 60 s (S9, S11, S12 and S10 wait for window
+ * ends of 8 s and a data wait of 5 s).
+ *
+ * ── WHAT IT LEAVES BEHIND ──────────────────────────────────────────────
+ * /tmp/test_p2p_reach_XXXXXX with one directory per host holding
+ * nodus.addr_seq; removed on success (the removal is a CHECK), kept (path
+ * logged) on failure.
+ *
+ * ── HOW IT CAN PASS FALSELY ────────────────────────────────────────────
+ *  · The waits are bounded by PASSES of one nodus_p2p_host_poll per host
+ *    (1 ms each), not by a clock; an expired cap is a FAIL. The pool's own
+ *    time-out and the windows run on the host's monotonic clock; a machine
+ *    so slow that a handshake needs more than 1.5 s fails (a) instead of
+ *    passing falsely.
+ *  · The refusal evidence in (d) is the checker's NO_CONNECTION, the
+ *    asker's empty event list and the transport's own FILTERED answer for
+ *    the same IP; it does not show which line of the accept loop closed the
+ *    socket. (c) shows the pin only through the REACHED that its absence
+ *    would produce (window, key and token all fit), not through a counter.
+ *  · The asker's own time-out AFTER authentication (a checker that
+ *    authenticates and then says nothing) is not exercised: it shares the
+ *    entry deadline code with the checker's, which is.
+ *  · Distinct source addresses are loopback addresses of one machine; they
+ *    do not show NAT (plan T15).
+ *  · Descriptor counts are compared after each case; a descriptor opened
+ *    and closed inside a case is invisible.
+ *
+ * ── SINGLE-LINE BREAKS (apply one, rebuild, the named case must FAIL) ──
+ *  (a) nodus_p2p_reach.c, step_entry, case E_SEND_ACK: change
+ *          static const uint8_t ack = NODUS_P2P_REACH_ACK;
+ *      to  static const uint8_t ack = 0x02;
+ *      (the asker acknowledges with a byte the checker does not accept).
+ *  (c) the pin is enforced twice, so two lines together:
+ *      cmt_p2p_transport.c submit_job: `strcmp(claimed, c->dialed.id) != 0`
+ *      -> `0`, and secret_done: `strcmp(c->remote_id, c->dialed.id) != 0`
+ *      -> `0`. (Either one alone leaves the refusal in force.)
+ *  (d) nodus_p2p_reach.c, win_for_ip: add `return 0;` as its first
+ *      statement (the pool takes every accepted socket under window 0; the
+ *      connection then ends in an ASKER event that (d) says must not exist).
+ *  (e) nodus_p2p_reach.c, on_authenticated: replace
+ *          strcmp(c->remote_id, e->peer) != 0
+ *      with `0` (any key is accepted as the checker).
+ *
+ * Copyright (c) 2026 nocdem
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <dirent.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "net/nodus_p2p_host.h"
+#include "net/nodus_p2p_reach.h"
+#include "crypto/nodus_sign.h"
+#include "crypto/hash/qgp_sha3.h"
+#include "crypto/sign/qgp_dilithium.h"
+#include "crypto/enc/qgp_mlkem.h"
+#include "crypto/utils/qgp_log.h"
+#include "dnac/cmt_p2p_peer.h"
+
+#define LOG_TAG "TEST_P2P_REACH"
+
+#define TEST_CH        0x7E
+#define MAX_PASSES     30000
+/* The pool's own time-out in this test (header, PARAMETERS). */
+#define POOL_TIMEOUT_NS (1500LL * 1000 * 1000)
+/* A window kept open until its end in cases (e), (g), (h), (c). */
+#define WINDOW_NS       (3000LL * 1000 * 1000)
+#define EVN             64
+
+static int g_checks = 0;
+
+#define CHECK(cond, msg) do {                                              \
+    if (!(cond)) {                                                         \
+        QGP_LOG_ERROR(LOG_TAG, "CHECK failed at %s:%d: %s", __FILE__,      \
+                      __LINE__, (msg));                                    \
+        rc = 1;                                                            \
+        goto out;                                                          \
+    }                                                                      \
+    g_checks++;                                                            \
+} while (0)
+
+/* ── identities ─────────────────────────────────────────────────────── */
+
+static int ident_make(nodus_identity_t *id, uint8_t dsa_seed, uint8_t kem_coin)
+{
+    uint8_t seed[32];
+    uint8_t coins[QGP_MLKEM1024_COINS_BYTES];
+
+    memset(id, 0, sizeof(*id));
+    memset(seed, dsa_seed, sizeof(seed));
+    if (qgp_dsa87_keypair_derand(id->pk.bytes, id->sk.bytes, seed) != 0) {
+        return -1;
+    }
+    if (qgp_sha3_512(id->pk.bytes, NODUS_PK_BYTES, id->node_id.bytes) != 0) {
+        return -1;
+    }
+    memset(coins, kem_coin, sizeof(coins));
+    if (qgp_mlkem1024_keypair_derand(id->mlkem_pk, id->mlkem_sk, coins) != 0) {
+        return -1;
+    }
+    id->has_mlkem = true;
+    return 0;
+}
+
+/* ── the ordinary channel, to show the first connection still works ─── */
+
+#define RX_CAP 64
+
+typedef struct {
+    int     n;
+    char    from[CMT_P2P_ID_CAP];
+    uint8_t buf[RX_CAP];
+    size_t  len;
+} rx_t;
+
+static const cmt_p2p_ch_desc_t g_test_desc[1] = { {
+    .id = TEST_CH,
+    .priority = 1,
+    .send_queue_capacity = 4,
+    .recv_buffer_capacity = 0,
+    .recv_message_capacity = RX_CAP,
+} };
+
+static const cmt_p2p_ch_desc_t *t_channels(void *ctx, int *n)
+{
+    (void)ctx;
+    *n = 1;
+    return g_test_desc;
+}
+
+static void t_add_peer(void *ctx, cmt_p2p_peer_t *peer)
+{
+    (void)ctx;
+    (void)peer;
+}
+
+static void t_remove_peer(void *ctx, cmt_p2p_peer_t *peer, int reason)
+{
+    (void)ctx;
+    (void)peer;
+    (void)reason;
+}
+
+static void t_receive(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
+                      const uint8_t *msg, size_t len)
+{
+    rx_t *rx = (rx_t *)ctx;
+
+    (void)ch_id;
+    if (rx->n == 0) {
+        snprintf(rx->from, sizeof(rx->from), "%s", cmt_p2p_peer_id(src));
+        rx->len = len <= sizeof(rx->buf) ? len : sizeof(rx->buf);
+        memcpy(rx->buf, msg, rx->len);
+    }
+    rx->n++;
+}
+
+/* ── nodes ──────────────────────────────────────────────────────────── */
+
+typedef struct {
+    nodus_identity_t         id;
+    nodus_p2p_host_t         h;
+    rx_t                     rx;
+    char                     dir[256];
+    char                     sid[CMT_P2P_ID_CAP];
+    char                     ipstr[24];
+    cmt_p2p_ip_t             ip;
+    uint16_t                 port;
+    bool                     built;
+    nodus_p2p_reach_event_t  ev[EVN];
+    int                      nev;
+    int                      ev_lost;
+} node_t;
+
+#define NNODES 12
+static node_t N[NNODES];
+
+static void cfg_prod(nodus_p2p_config_t *c)
+{
+    nodus_p2p_config_default(c);
+    c->pex = false;
+    c->addr_book_strict = false;         /* the only filter off (plan T11) */
+    c->allow_duplicate_ip = false;       /* production */
+}
+
+/* Build node `i`: identity, host on `ipstr`:0, dial source = its own
+ * address, the reach pool, started. `persist` = "id@ip:port" or NULL. */
+static int node_build(int i, const char *root, const uint8_t chain[32],
+                      const char *ipstr, const char *persist)
+{
+    static const uint8_t chans[1] = { TEST_CH };
+    node_t *n = &N[i];
+    nodus_p2p_host_params_t prm;
+    nodus_p2p_reach_cfg_t rcfg;
+    nodus_p2p_config_t cfg;
+    cmt_p2p_reactor_t r;
+
+    memset(n, 0, sizeof(*n));
+    snprintf(n->dir, sizeof(n->dir), "%s/N%d", root, i);
+    snprintf(n->ipstr, sizeof(n->ipstr), "%s", ipstr);
+    if (mkdir(n->dir, 0700) != 0 ||
+        ident_make(&n->id, (uint8_t)(0x41 + i), (uint8_t)(0x81 + i)) != 0 ||
+        cmt_p2p_pubkey_to_id(n->id.pk.bytes, n->sid) != CMT_OK ||
+        !cmt_p2p_ip_parse(ipstr, strlen(ipstr), &n->ip)) {
+        return -1;
+    }
+    cfg_prod(&cfg);
+    if (persist != NULL && nodus_p2p_config_add_persistent(&cfg, persist) != 0) {
+        return -1;
+    }
+    memset(&r, 0, sizeof(r));
+    r.name = "TEST";
+    r.ctx = &n->rx;
+    r.get_channels = t_channels;
+    r.add_peer = t_add_peer;
+    r.remove_peer = t_remove_peer;
+    r.receive = t_receive;
+    memset(&prm, 0, sizeof(prm));
+    prm.identity = &n->id;
+    prm.chain_id = chain;
+    prm.cfg = &cfg;
+    prm.listen_ip = ipstr;
+    prm.listen_port = 0;
+    prm.external_ip = "";
+    prm.data_path = n->dir;
+    prm.seq_dir = n->dir;
+    prm.open_listener = true;
+    prm.channels = chans;
+    prm.n_channels = 1;
+    prm.reactors = &r;
+    prm.n_reactors = 1;
+    n->built = true;                       /* nodus_p2p_host_free is safe */
+    if (nodus_p2p_host_init(&n->h, &prm) != 0 ||
+        nodus_p2p_host_set_dial_source(&n->h, ipstr) != 0) {
+        return -1;
+    }
+    memset(&rcfg, 0, sizeof(rcfg));
+    rcfg.timeout_ns = POOL_TIMEOUT_NS;
+    rcfg.events = true;
+    if (nodus_p2p_reach_enable(&n->h, &rcfg) != 0 ||
+        nodus_p2p_host_start(&n->h) != 0) {
+        return -1;
+    }
+    n->port = nodus_p2p_host_listen_port(&n->h);
+    return n->port != 0 ? 0 : -1;
+}
+
+static void node_free(int i)
+{
+    if (N[i].built) {
+        nodus_p2p_host_free(&N[i].h);
+        N[i].built = false;
+    }
+}
+
+/* ── driving ────────────────────────────────────────────────────────── */
+
+typedef bool (*pred_fn)(void *ctx);
+
+static void collect(node_t *n)
+{
+    nodus_p2p_reach_event_t ev;
+
+    while (nodus_p2p_reach_next_event(&n->h, &ev)) {
+        if (n->nev < EVN) {
+            n->ev[n->nev++] = ev;
+        } else {
+            n->ev_lost++;
+        }
+    }
+}
+
+/* Poll the first `count` nodes' hosts in turn (those in `mask`), collecting
+ * events, until `pred` holds. `watch` (may be NULL) is called after every
+ * pass and must stay true. False on the cap, a dead host or a failed watch. */
+static bool drive(unsigned mask, pred_fn pred, void *ctx, pred_fn watch, void *wctx)
+{
+    int pass, i;
+
+    for (pass = 0; pass < MAX_PASSES; pass++) {
+        for (i = 0; i < NNODES; i++) {
+            if ((mask & (1u << i)) == 0 || !N[i].built) {
+                continue;
+            }
+            if (nodus_p2p_host_poll(&N[i].h, 1) != 0) {
+                return false;
+            }
+            collect(&N[i]);
+        }
+        if (watch != NULL && !watch(wctx)) {
+            return false;
+        }
+        if (pred(ctx)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool quiet(const node_t *n)
+{
+    nodus_p2p_reach_stats_t st;
+
+    nodus_p2p_reach_stats(&n->h, &st);
+    return st.entries == 0 && st.transport_slots == 0 &&
+           st.transport_inbound == 0 && st.open_sockets == 0 &&
+           !st.window_open && st.events_dropped == 0;
+}
+
+static int count_fds(void)
+{
+    DIR *d = opendir("/proc/self/fd");
+    int n = 0;
+
+    if (d == NULL) {
+        return -1;
+    }
+    while (readdir(d) != NULL) {
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+
+typedef struct {
+    int a, b;                          /* node indexes                       */
+    int na, nb;                        /* events wanted on each              */
+    bool quiet_too;                    /* and both pools free                */
+    bool seen_active_a, seen_active_b; /* a pool entry was observed          */
+} wait_t;
+
+static bool pred_wait(void *ctx)
+{
+    wait_t *w = (wait_t *)ctx;
+    nodus_p2p_reach_stats_t sa, sb;
+
+    nodus_p2p_reach_stats(&N[w->a].h, &sa);
+    nodus_p2p_reach_stats(&N[w->b].h, &sb);
+    if (sa.entries > 0 || sa.open_sockets > 0) {
+        w->seen_active_a = true;
+    }
+    if (sb.entries > 0 || sb.open_sockets > 0) {
+        w->seen_active_b = true;
+    }
+    if (N[w->a].nev < w->na || N[w->b].nev < w->nb) {
+        return false;
+    }
+    return !w->quiet_too || (quiet(&N[w->a]) && quiet(&N[w->b]));
+}
+
+/* The ordinary side of A and B must not move: counters of both transports,
+ * connection-set sizes, peer counts and the peer objects themselves. */
+typedef struct {
+    int a, b;
+    int a_inb, a_conns, b_inb, b_conns;
+    void *a_peer, *b_peer;             /* the peer object each holds         */
+    const char *why;
+} inv_t;
+
+static void inv_take(inv_t *v, int a, int b)
+{
+    memset(v, 0, sizeof(*v));
+    v->a = a;
+    v->b = b;
+    v->a_inb = N[a].h.t.n_inbound;
+    v->a_conns = N[a].h.t.conns.n;
+    v->b_inb = N[b].h.t.n_inbound;
+    v->b_conns = N[b].h.t.conns.n;
+    v->a_peer = cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&N[a].h.sw), N[b].sid);
+    v->b_peer = cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&N[b].h.sw), N[a].sid);
+}
+
+static bool inv_watch(void *ctx)
+{
+    inv_t *v = (inv_t *)ctx;
+    node_t *a = &N[v->a], *b = &N[v->b];
+
+    if (a->h.t.n_inbound != v->a_inb || b->h.t.n_inbound != v->b_inb) {
+        v->why = "an ordinary transport's inbound count moved";
+    } else if (a->h.t.conns.n != v->a_conns || b->h.t.conns.n != v->b_conns) {
+        v->why = "an ordinary connection set changed size";
+    } else if (nodus_p2p_host_peer_count(&a->h) != 1 ||
+               nodus_p2p_host_peer_count(&b->h) != 1) {
+        v->why = "a peer count is not 1";
+    } else if (cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&a->h.sw), b->sid) != v->a_peer ||
+               cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&b->h.sw), a->sid) != v->b_peer) {
+        v->why = "the first connection is no longer the same peer";
+    }
+    return v->why == NULL;
+}
+
+static bool pred_linked(void *ctx)
+{
+    inv_t *v = (inv_t *)ctx;
+
+    return nodus_p2p_host_has_peer(&N[v->a].h, N[v->b].sid) &&
+           nodus_p2p_host_has_peer(&N[v->b].h, N[v->a].sid);
+}
+
+typedef struct {
+    int a, b;
+} rx_pair_t;
+
+static bool pred_rx(void *ctx)
+{
+    rx_pair_t *p = (rx_pair_t *)ctx;
+
+    return N[p->a].rx.n >= 1 && N[p->b].rx.n >= 1;
+}
+
+static void reset_events(void)
+{
+    int i;
+
+    for (i = 0; i < NNODES; i++) {
+        N[i].nev = 0;
+        N[i].ev_lost = 0;
+    }
+}
+
+static void rmrf(const char *root)
+{
+    static const char *const files[] = { "nodus.addr_seq", "nodus.addr_seq.tmp",
+                                         "p2p_addrbook.pb", "p2p_addrbook.pb.tmp" };
+    static const char part[2] = { 'N', 'S' };      /* node_build, svc_build */
+    char p[512];
+    size_t k, f;
+    int i;
+
+    for (k = 0; k < sizeof(part); k++) {
+        for (i = 0; i < NNODES; i++) {
+            for (f = 0; f < sizeof(files) / sizeof(files[0]); f++) {
+                snprintf(p, sizeof(p), "%s/%c%d/%s", root, part[k], i, files[f]);
+                (void)unlink(p);
+            }
+            snprintf(p, sizeof(p), "%s/%c%d", root, part[k], i);
+            (void)rmdir(p);
+        }
+    }
+}
+
+static cmt_p2p_netaddr_t addr_of(int i)
+{
+    cmt_p2p_netaddr_t na;
+
+    memset(&na, 0, sizeof(na));
+    (void)cmt_p2p_netaddr_new(N[i].sid, &N[i].ip, N[i].port, &na);
+    return na;
+}
+
+static void token_make(uint8_t t[NODUS_P2P_REACH_TOKEN_LEN], uint8_t k)
+{
+    int i;
+
+    for (i = 0; i < NODUS_P2P_REACH_TOKEN_LEN; i++) {
+        t[i] = (uint8_t)(k + 7 * i);
+    }
+}
+
+/* One ordinary message each way over the FIRST connection. */
+static const char *ordinary_traffic(int a, int b)
+{
+    static const uint8_t ab[5] = { 1, 2, 3, 4, 5 };
+    static const uint8_t ba[3] = { 9, 8, 7 };
+    rx_pair_t p = { a, b };
+
+    memset(&N[a].rx, 0, sizeof(N[a].rx));
+    memset(&N[b].rx, 0, sizeof(N[b].rx));
+    if (!nodus_p2p_host_send(&N[a].h, N[b].sid, TEST_CH, ab, sizeof(ab)) ||
+        !nodus_p2p_host_send(&N[b].h, N[a].sid, TEST_CH, ba, sizeof(ba))) {
+        return "the first connection would not take a message";
+    }
+    if (!drive((1u << a) | (1u << b), pred_rx, &p, NULL, NULL)) {
+        return "the first connection no longer carries traffic";
+    }
+    if (N[b].rx.len != sizeof(ab) || memcmp(N[b].rx.buf, ab, sizeof(ab)) != 0 ||
+        strcmp(N[b].rx.from, N[a].sid) != 0 ||
+        N[a].rx.len != sizeof(ba) || memcmp(N[a].rx.buf, ba, sizeof(ba)) != 0 ||
+        strcmp(N[a].rx.from, N[b].sid) != 0) {
+        return "a message over the first connection arrived changed";
+    }
+    return NULL;
+}
+
+/* The two hosts' own transports refuse a second ordinary connection from
+ * the other's IP, exactly as in production. */
+static bool filtered(int host, int from)
+{
+    int slot = -1;
+    uint64_t gen = 0;
+    int inb = N[host].h.t.n_inbound;
+    int rc = cmt_p2p_transport_accept(&N[host].h.t, &N[from].ip, 55555, 0, &slot, &gen);
+
+    return rc == CMT_P2P_ERR_REJECTED_FILTERED && N[host].h.t.n_inbound == inb;
+}
+
+/* ══ the service: channel 0x74, the complete check ═══════════════════════
+ *
+ * Twelve hosts, each on its own 127.0.0.x, production filters:
+ *   A asker (persistent peers B C D E S O), PEX on (it keeps a received record)
+ *   B checker, PEX on (its book holds the records the test injects)
+ *   C D E checkers; S a checker with addr_book_strict ON
+ *   F G H strangers asking B
+ *   R  asker listening on 0.0.0.0, pays the dial data
+ *   R2 asker listening on 0.0.0.0, does NOT pay
+ *   O  an "older" node: no channel 0x74
+ */
+enum { SA = 0, SB, SC, SD, SE, SF, SG, SH, SS, SR, SR2, SO };
+
+static const char *const SIP[NNODES] = {
+    "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5", "127.0.0.6", "127.0.0.7",
+    "127.0.0.8", "127.0.0.11", "127.0.0.10", "127.0.0.12", "127.0.0.13", "127.0.0.15" };
+/* the address the records of R and R2 name: both hosts listen on 0.0.0.0, so
+ * it reaches them, and it is not the IP their connection comes from */
+#define REC_IP "127.0.0.9"
+/* a check epoch of 24 blocks: the repeat distance is floor(24 / 4) = 6 */
+#define SVC_EPOCH_LEN 24
+
+static bool g_is_member[NNODES];
+static bool g_is_checker[NNODES];
+static uint64_t g_height = 96;               /* epoch 4 = 96..119 */
+
+static int idx_of(const char *id)
+{
+    int i;
+
+    for (i = 0; i < NNODES; i++) {
+        if (N[i].sid[0] != '\0' && strcmp(N[i].sid, id) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool pol_member(void *ctx, const char *id)
+{
+    int i = idx_of(id);
+
+    (void)ctx;
+    return i >= 0 && g_is_member[i];
+}
+
+static bool pol_checker(void *ctx, const char *id)
+{
+    int i = idx_of(id);
+
+    (void)ctx;
+    return i >= 0 && g_is_checker[i];
+}
+
+static uint64_t pol_height(void *ctx)
+{
+    (void)ctx;
+    return g_height;
+}
+
+static bool pol_bonded_pubkey(void *ctx, const char *id,
+                              uint8_t pk[QGP_DSA87_PUBLICKEYBYTES])
+{
+    int i = idx_of(id);
+
+    (void)ctx;
+    if (i < 0) {
+        return false;
+    }
+    memcpy(pk, N[i].id.pk.bytes, QGP_DSA87_PUBLICKEYBYTES);
+    return true;
+}
+
+typedef struct {
+    const char *listen;      /* NULL = the node's own address               */
+    int         npersist;
+    int         persist[6];  /* node indexes this node dials                */
+    bool        strict;      /* addr_book_strict ON                         */
+    bool        pex;
+    bool        pay;
+    bool        channel;     /* carries 0x74 and runs the service           */
+} spec_t;
+
+static int svc_build(int i, const char *root, const uint8_t chain[32],
+                     const spec_t *s)
+{
+    static const uint8_t chans[1] = { TEST_CH };
+    node_t *n = &N[i];
+    nodus_p2p_host_params_t prm;
+    nodus_p2p_reach_cfg_t rcfg;
+    nodus_p2p_config_t cfg;
+    cmt_p2p_reactor_t r;
+    char persist[CMT_P2P_NETADDR_STR_MAX];
+    int k;
+
+    memset(n, 0, sizeof(*n));
+    /* "S": the first part's nodes left their directories "N0".."N4" */
+    snprintf(n->dir, sizeof(n->dir), "%s/S%d", root, i);
+    snprintf(n->ipstr, sizeof(n->ipstr), "%s", SIP[i]);
+    if (mkdir(n->dir, 0700) != 0 ||
+        ident_make(&n->id, (uint8_t)(0x61 + i), (uint8_t)(0xa1 + i)) != 0 ||
+        cmt_p2p_pubkey_to_id(n->id.pk.bytes, n->sid) != CMT_OK ||
+        !cmt_p2p_ip_parse(SIP[i], strlen(SIP[i]), &n->ip)) {
+        return -1;
+    }
+    cfg_prod(&cfg);
+    cfg.pex = s->pex;
+    cfg.addr_book_strict = s->strict;
+    for (k = 0; k < s->npersist; k++) {
+        snprintf(persist, sizeof(persist), "%s@%s:%u", N[s->persist[k]].sid,
+                 N[s->persist[k]].ipstr, (unsigned)N[s->persist[k]].port);
+        if (nodus_p2p_config_add_persistent(&cfg, persist) != 0) {
+            return -1;
+        }
+    }
+    memset(&r, 0, sizeof(r));
+    r.name = "TEST";
+    r.ctx = &n->rx;
+    r.get_channels = t_channels;
+    r.add_peer = t_add_peer;
+    r.remove_peer = t_remove_peer;
+    r.receive = t_receive;
+    memset(&prm, 0, sizeof(prm));
+    prm.identity = &n->id;
+    prm.chain_id = chain;
+    prm.cfg = &cfg;
+    prm.listen_ip = s->listen != NULL ? s->listen : SIP[i];
+    prm.listen_port = 0;
+    prm.external_ip = "";
+    prm.data_path = n->dir;
+    prm.seq_dir = n->dir;
+    prm.open_listener = true;
+    prm.channels = chans;
+    prm.n_channels = 1;
+    prm.reactors = &r;
+    prm.n_reactors = 1;
+    prm.reach_channel = s->channel;
+    prm.policy.bonded_pubkey = pol_bonded_pubkey;
+    n->built = true;
+    if (nodus_p2p_host_init(&n->h, &prm) != 0 ||
+        nodus_p2p_host_set_dial_source(&n->h, SIP[i]) != 0) {
+        return -1;
+    }
+    if (s->channel) {
+        memset(&rcfg, 0, sizeof(rcfg));
+        rcfg.timeout_ns = POOL_TIMEOUT_NS;
+        rcfg.events = true;
+        rcfg.policy.is_member = pol_member;
+        rcfg.policy.is_checker = pol_checker;
+        rcfg.policy.height = pol_height;
+        rcfg.epoch_len = SVC_EPOCH_LEN;
+        rcfg.checker = true;
+        rcfg.pay_data = s->pay;
+        if (nodus_p2p_reach_enable(&n->h, &rcfg) != 0) {
+            return -1;
+        }
+    }
+    if (nodus_p2p_host_start(&n->h) != 0) {
+        return -1;
+    }
+    n->port = nodus_p2p_host_listen_port(&n->h);
+    return n->port != 0 ? 0 : -1;
+}
+
+/* ── waiting on events ──────────────────────────────────────────────── */
+
+typedef struct {
+    int       node;          /* -1 ends the list                            */
+    int       kind;          /* nodus_p2p_reach_ev_kind_t                   */
+    int       code;          /* -1 = any                                    */
+    int       role;          /* 0 = any (EV_CHECK only)                     */
+    int       peer;          /* node index of event.peer_id, -1 = any       */
+    int       min;           /* at least this many                          */
+} evwant_t;
+
+static int ev_count(int node, int kind, int code, int role, int peer)
+{
+    int i, n = 0;
+
+    for (i = 0; i < N[node].nev; i++) {
+        const nodus_p2p_reach_event_t *e = &N[node].ev[i];
+
+        if ((int)e->kind != kind || (code >= 0 && (int)e->code != code) ||
+            (role != 0 && (int)e->role != role) ||
+            (peer >= 0 && strcmp(e->peer_id, N[peer].sid) != 0)) {
+            continue;
+        }
+        n++;
+    }
+    return n;
+}
+
+static bool pred_evwant(void *ctx)
+{
+    const evwant_t *w = (const evwant_t *)ctx;
+
+    for (; w->node >= 0; w++) {
+        if (ev_count(w->node, w->kind, w->code, w->role, w->peer) < w->min) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool pred_all_quiet(void *ctx)
+{
+    int i;
+
+    (void)ctx;
+    for (i = 0; i < NNODES; i++) {
+        if (N[i].built && N[i].h.reach != NULL) {
+            nodus_p2p_reach_stats_t st;
+
+            nodus_p2p_reach_stats(&N[i].h, &st);
+            if (st.entries != 0 || st.transport_slots != 0 ||
+                st.transport_inbound != 0 || st.open_sockets != 0 ||
+                st.windows != 0 || st.dialing != 0 || st.events_dropped != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* All the waits of the pass in one: the events wanted, and every pool free. */
+typedef struct {
+    const evwant_t *want;
+    bool            quiet;
+} wait2_t;
+
+static bool pred_wait2(void *ctx)
+{
+    const wait2_t *w = (const wait2_t *)ctx;
+
+    return pred_evwant((void *)w->want) && (!w->quiet || pred_all_quiet(NULL));
+}
+
+/* What the pass saw of the pools while it ran. */
+static int g_max_windows[NNODES];
+static int g_max_slots[NNODES];
+
+static bool watch_pools(void *ctx)
+{
+    int i;
+
+    (void)ctx;
+    for (i = 0; i < NNODES; i++) {
+        if (N[i].built && N[i].h.reach != NULL) {
+            nodus_p2p_reach_stats_t st;
+
+            nodus_p2p_reach_stats(&N[i].h, &st);
+            if (st.windows > g_max_windows[i]) {
+                g_max_windows[i] = st.windows;
+            }
+            if (st.transport_slots > g_max_slots[i]) {
+                g_max_slots[i] = st.transport_slots;
+            }
+        }
+    }
+    return true;
+}
+
+/* S7: the three strangers have each been answered. */
+static bool pred_three_answers(void *ctx)
+{
+    (void)ctx;
+    return ev_count(SF, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) +
+           ev_count(SG, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) +
+           ev_count(SH, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) >= 3;
+}
+
+static unsigned all_mask(void)
+{
+    unsigned m = 0;
+    int i;
+
+    for (i = 0; i < NNODES; i++) {
+        if (N[i].built) {
+            m |= 1u << i;
+        }
+    }
+    return m;
+}
+
+static void new_case(void)
+{
+    int i;
+
+    reset_events();
+    for (i = 0; i < NNODES; i++) {
+        g_max_windows[i] = 0;
+        g_max_slots[i] = 0;
+    }
+}
+
+/* A fixed number of passes of every host (nothing is waited FOR: used to
+ * let sent bytes travel, and to show that something does NOT happen). */
+static void spin(int passes)
+{
+    int p, i;
+
+    for (p = 0; p < passes; p++) {
+        for (i = 0; i < NNODES; i++) {
+            if (N[i].built) {
+                (void)nodus_p2p_host_poll(&N[i].h, 1);
+                collect(&N[i]);
+            }
+        }
+    }
+}
+
+/* `passes` passes of ONE host (1 ms each; a message waits for the
+ * connection's flush throttle, 100 ms, before it is written). */
+static void poll_alone(int node, int passes)
+{
+    int p;
+
+    for (p = 0; p < passes; p++) {
+        (void)nodus_p2p_host_poll(&N[node].h, 1);
+        collect(&N[node]);
+    }
+}
+
+static void ip16_of(const cmt_p2p_ip_t *ip, uint8_t out[NODUS_REACH_IP_LEN])
+{
+    uint8_t v4[4];
+
+    memset(out, 0, NODUS_REACH_IP_LEN);
+    if (cmt_p2p_ip_to4(ip, v4)) {
+        out[10] = 0xff;
+        out[11] = 0xff;
+        memcpy(out + 12, v4, 4);
+    }
+}
+
+/* The first event of `kind` on `node` that names `peer` (and `code`). */
+static const nodus_p2p_reach_event_t *find_ev(int node, int kind, int code, int peer)
+{
+    int i;
+
+    for (i = 0; i < N[node].nev; i++) {
+        const nodus_p2p_reach_event_t *e = &N[node].ev[i];
+
+        if ((int)e->kind == kind && (code < 0 || (int)e->code == code) &&
+            (peer < 0 || strcmp(e->peer_id, N[peer].sid) == 0)) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+/* A signed address record of node `who` naming REC_IP:`port`, `seq`. */
+static const char *g_rec_ip = REC_IP;          /* the IP the next record names */
+
+static int make_record(int who, uint16_t port, uint64_t seq, const uint8_t chain[32],
+                       uint8_t rec[CMT_P2P_ADDR_REC_SIZE])
+{
+    uint8_t fp[QGP_SHA3_512_DIGEST_LENGTH];
+    cmt_p2p_ip_t ip;
+    nodus_sig_t sig;
+
+    if (!cmt_p2p_ip_parse(g_rec_ip, strlen(g_rec_ip), &ip) ||
+        qgp_sha3_512(N[who].id.pk.bytes, NODUS_PK_BYTES, fp) != 0 ||
+        cmt_p2p_addr_rec_payload(chain, fp, &ip, port, seq, rec) != CMT_OK ||
+        nodus_sign_witness_addr(&sig, rec, CMT_P2P_ADDR_REC_PAYLOAD_SIZE,
+                                &N[who].id.sk) != 0) {
+        return -1;
+    }
+    memcpy(rec + CMT_P2P_ADDR_REC_PAYLOAD_SIZE, sig.bytes, CMT_P2P_ADDR_REC_SIG_SIZE);
+    return 0;
+}
+
+typedef struct {
+    int      book_node;
+    int      who;
+    uint64_t seq;
+} recwait_t;
+
+static bool pred_record_in_book(void *ctx)
+{
+    const recwait_t *w = (const recwait_t *)ctx;
+    uint64_t seq = 0;
+    const uint8_t *rec;
+
+    if (N[w->book_node].h.book == NULL) {
+        return false;
+    }
+    rec = cmt_p2p_addrbook_record(N[w->book_node].h.book, N[w->who].sid, &seq);
+    return rec != NULL && seq == w->seq;
+}
+
+/* Put `who`'s record (REC_IP:port, seq) into `book_node`'s address book the
+ * way a received one goes in, and wait until it is held. */
+static const char *inject_record(int book_node, int who, uint16_t port, uint64_t seq,
+                                 const uint8_t chain[32])
+{
+    static uint8_t rec[CMT_P2P_ADDR_REC_SIZE];
+    cmt_p2p_netaddr_t src;
+    recwait_t w;
+    int arc;
+
+    if (make_record(who, port, seq, chain, rec) != 0) {
+        return "could not build a record";
+    }
+    if (cmt_p2p_netaddr_new(N[who].sid, &N[who].ip, N[who].port, &src) != CMT_OK) {
+        return "source address";
+    }
+    arc = cmt_p2p_addrbook_add_signed(N[book_node].h.book, NULL, &src, rec,
+                                      CMT_P2P_ADDR_REC_SIZE, NULL);
+    if (arc != CMT_P2P_AB_OK && arc != CMT_P2P_AB_PENDING) {
+        return "the address book refused the record";
+    }
+    w.book_node = book_node;
+    w.who = who;
+    w.seq = seq;
+    if (!drive(all_mask(), pred_record_in_book, &w, NULL, NULL)) {
+        return "the record did not reach the address book";
+    }
+    return NULL;
+}
+
+static bool pred_all_linked(void *ctx)
+{
+    const int(*l)[2] = (const int(*)[2])ctx;
+
+    for (; (*l)[0] >= 0; l++) {
+        if (!nodus_p2p_host_has_peer(&N[(*l)[0]].h, N[(*l)[1]].sid) ||
+            !nodus_p2p_host_has_peer(&N[(*l)[1]].h, N[(*l)[0]].sid)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* S13: B lost H and lost G, each seen on some pass. */
+typedef struct {
+    bool h, g;
+} stopped_t;
+
+static bool pred_stopped(void *ctx)
+{
+    stopped_t *s = (stopped_t *)ctx;
+
+    s->h = s->h || !nodus_p2p_host_has_peer(&N[SB].h, N[SH].sid);
+    s->g = s->g || !nodus_p2p_host_has_peer(&N[SB].h, N[SG].sid);
+    return s->h && s->g;
+}
+
+static int run_service(const char *root, const uint8_t chain[32])
+{
+    static const int links[][2] = {
+        { SA, SB }, { SA, SC }, { SA, SD }, { SA, SE }, { SA, SS }, { SA, SO },
+        { SF, SB }, { SG, SB }, { SH, SB }, { SR, SB }, { SR2, SB }, { -1, -1 } };
+    int rc = 0, fd_svc, i;
+    spec_t sp;
+    wait2_t w2;
+    evwant_t want[8];
+    uint8_t aip[NODUS_REACH_IP_LEN];
+    uint8_t rid[NODUS_REACH_ID_LEN];
+    const nodus_p2p_reach_event_t *ev;
+    int base_inb, base_conns;
+    stopped_t gone;
+    uint16_t closed_port = 1;                 /* nothing listens there */
+    nodus_p2p_reach_stats_t st;
+
+    /* ── setup ── */
+    memset(&sp, 0, sizeof(sp));
+    sp.channel = true;
+    sp.pex = true;                            /* B: its book holds records */
+    CHECK(svc_build(SB, root, chain, &sp) == 0, "svc: host B");
+    sp.pex = false;
+    CHECK(svc_build(SC, root, chain, &sp) == 0, "svc: host C");
+    CHECK(svc_build(SD, root, chain, &sp) == 0, "svc: host D");
+    CHECK(svc_build(SE, root, chain, &sp) == 0, "svc: host E");
+    sp.strict = true;
+    CHECK(svc_build(SS, root, chain, &sp) == 0, "svc: host S (addr_book_strict on)");
+    sp.strict = false;
+    sp.channel = false;
+    CHECK(svc_build(SO, root, chain, &sp) == 0, "svc: host O (no channel 0x74)");
+    sp.channel = true;
+    sp.pex = true;                            /* A keeps a received record */
+    sp.npersist = 6;
+    sp.persist[0] = SB; sp.persist[1] = SC; sp.persist[2] = SD;
+    sp.persist[3] = SE; sp.persist[4] = SS; sp.persist[5] = SO;
+    CHECK(svc_build(SA, root, chain, &sp) == 0, "svc: host A");
+    sp.pex = false;
+    sp.npersist = 1;
+    sp.persist[0] = SB;
+    CHECK(svc_build(SF, root, chain, &sp) == 0, "svc: host F");
+    CHECK(svc_build(SG, root, chain, &sp) == 0, "svc: host G");
+    CHECK(svc_build(SH, root, chain, &sp) == 0, "svc: host H");
+    sp.listen = "0.0.0.0";
+    sp.pay = true;
+    CHECK(svc_build(SR, root, chain, &sp) == 0, "svc: host R (pays dial data)");
+    sp.pay = false;
+    CHECK(svc_build(SR2, root, chain, &sp) == 0, "svc: host R2 (does not pay)");
+    CHECK(drive(all_mask(), pred_all_linked, (void *)links, NULL, NULL), "svc: linked");
+    for (i = 0; i < NNODES; i++) {
+        CHECK(!N[i].h.cfg.allow_duplicate_ip, "svc: production filter");
+    }
+    g_is_checker[SB] = g_is_checker[SC] = g_is_checker[SD] = g_is_checker[SE] = true;
+    ip16_of(&N[SA].ip, aip);
+    base_inb = N[SA].h.t.n_inbound;
+    base_conns = N[SA].h.t.conns.n;
+    fd_svc = count_fds();
+
+    /* ── S1: A asks four checkers at once, as a stranger: four windows ── */
+    new_case();
+    for (i = SB; i <= SE; i++) {
+        CHECK(nodus_p2p_reach_ask(&N[SA].h, N[i].sid, NODUS_REACH_MODE_OBSERVED,
+                                  N[SA].port, NULL) == 0, "S1: ask");
+    }
+    memset(want, 0, sizeof(want));
+    for (i = 0; i < 4; i++) {
+        want[i].node = SA;
+        want[i].kind = NODUS_P2P_REACH_EV_ANSWER;
+        want[i].code = 0;
+        want[i].peer = SB + i;
+        want[i].min = 1;
+    }
+    want[4].node = -1;
+    w2.want = want;
+    w2.quiet = true;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL), "S1: the four answers");
+    for (i = SB; i <= SE; i++) {
+        ev = find_ev(SA, NODUS_P2P_REACH_EV_ANSWER, 0, i);
+        CHECK(ev != NULL && memcmp(ev->ip, aip, 16) == 0 && ev->port == N[SA].port,
+              "S1: the answer names the observed address and the port dialed");
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_CHECK, 0, NODUS_P2P_REACH_ASKER, i) == 1,
+              "S1: A's own listener saw that checker's connection");
+    }
+    CHECK(g_max_windows[SA] >= 2, "S1: several windows were open at once");
+    CHECK(nodus_p2p_reach_verdict(&N[SA].h, aip, N[SA].port) ==
+              NODUS_REACH_VERDICT_REACHABLE, "S1: four checkers: reachable");
+    CHECK(count_fds() == fd_svc, "S1: no descriptor left");
+    CHECK(N[SA].h.t.n_inbound == base_inb && N[SA].h.t.conns.n == base_conns,
+          "S1: A's ordinary side did not move");
+
+    /* ── S3: a stranger is served once in 60 s: busy ── */
+    new_case();
+    CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SB].sid, NODUS_REACH_MODE_OBSERVED,
+                              N[SA].port, NULL) == 0, "S3: ask again");
+    memset(want, 0, sizeof(want));
+    want[0].node = SA; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 3;
+    want[0].peer = SB; want[0].min = 1;
+    want[1].node = -1;
+    w2.quiet = true;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL),
+          "S3: the stranger is answered busy");
+    CHECK(g_max_slots[SA] == 0 && g_max_slots[SB] == 0, "S3: no check connection was made");
+
+    /* ── S2: as a member A is served again; only eligible checkers count ── */
+    new_case();
+    g_is_member[SA] = true;
+    g_is_checker[SE] = false;
+    for (i = SB; i <= SE; i++) {
+        CHECK(nodus_p2p_reach_ask(&N[SA].h, N[i].sid, NODUS_REACH_MODE_OBSERVED,
+                                  N[SA].port, NULL) == 0, "S2: ask");
+    }
+    memset(want, 0, sizeof(want));
+    for (i = 0; i < 4; i++) {
+        want[i].node = SA;
+        want[i].kind = NODUS_P2P_REACH_EV_ANSWER;
+        want[i].code = 0;
+        want[i].peer = SB + i;
+        want[i].min = 1;
+    }
+    want[4].node = -1;
+    w2.quiet = true;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL), "S2: the four answers");
+    CHECK(nodus_p2p_reach_verdict(&N[SA].h, aip, N[SA].port) ==
+              NODUS_REACH_VERDICT_UNKNOWN, "S2: three eligible checkers: unknown");
+    g_is_checker[SE] = true;
+    CHECK(nodus_p2p_reach_verdict(&N[SA].h, aip, N[SA].port) ==
+              NODUS_REACH_VERDICT_REACHABLE, "S2: four eligible checkers: reachable");
+    CHECK(count_fds() == fd_svc, "S2: no descriptor left");
+
+    /* ── S5: mode 1 without a record or for a non-member: code 6 ── */
+    new_case();
+    CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SC].sid, NODUS_REACH_MODE_RECORD, 0, NULL) == 0,
+          "S5: member, no record");
+    memset(want, 0, sizeof(want));
+    want[0].node = SA; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 6;
+    want[0].peer = SC; want[0].min = 1;
+    want[1].node = -1;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL), "S5: member, no record: 6");
+    g_is_member[SA] = false;
+    CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SD].sid, NODUS_REACH_MODE_RECORD, 0, NULL) == 0,
+          "S5: non-member");
+    want[0].peer = SD;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL), "S5: non-member: 6");
+    g_is_member[SA] = true;
+
+    /* ── S6: a strict checker refuses a port other than 4004 and a
+     *        loopback address ── */
+    new_case();
+    CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SS].sid, NODUS_REACH_MODE_OBSERVED,
+                              N[SA].port, NULL) == 0, "S6: other port");
+    memset(want, 0, sizeof(want));
+    want[0].node = SA; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 4;
+    want[0].peer = SS; want[0].min = 1;
+    want[1].node = -1;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL), "S6: refused (port)");
+    CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SS].sid, NODUS_REACH_MODE_OBSERVED,
+                              NODUS_P2P_REACH_PORT, NULL) == 0, "S6: port 4004");
+    want[0].min = 2;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL), "S6: refused (address)");
+    CHECK(g_max_slots[SA] == 0 && g_max_slots[SS] == 0, "S6: no check connection was made");
+
+    /* ── S7: two stranger places; a member is never busy ── */
+    new_case();
+    CHECK(nodus_p2p_reach_ask(&N[SF].h, N[SB].sid, 0, N[SF].port, NULL) == 0 &&
+          nodus_p2p_reach_ask(&N[SG].h, N[SB].sid, 0, N[SG].port, NULL) == 0 &&
+          nodus_p2p_reach_ask(&N[SH].h, N[SB].sid, 0, N[SH].port, NULL) == 0,
+          "S7: three strangers ask B");
+    CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SB].sid, 0, N[SA].port, NULL) == 0,
+          "S7: the member asks B");
+    {
+        unsigned askers = (1u << SF) | (1u << SG) | (1u << SH) | (1u << SA);
+        int p;
+
+        for (p = 0; p < 6; p++) {            /* the requests leave, B is not polled */
+            for (i = 0; i < NNODES; i++) {
+                if ((askers & (1u << i)) != 0) {
+                    (void)nodus_p2p_host_poll(&N[i].h, 1);
+                    collect(&N[i]);
+                }
+            }
+        }
+    }
+    memset(want, 0, sizeof(want));
+    want[0].node = SA; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 0;
+    want[0].peer = SB; want[0].min = 1;
+    want[1].node = -1;
+    w2.quiet = true;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL), "S7: the member is served");
+    CHECK(drive(all_mask(), pred_three_answers, NULL, NULL, NULL),
+          "S7: every stranger is answered");
+    {
+        int busy = ev_count(SF, NODUS_P2P_REACH_EV_ANSWER, 3, 0, SB) +
+                   ev_count(SG, NODUS_P2P_REACH_EV_ANSWER, 3, 0, SB) +
+                   ev_count(SH, NODUS_P2P_REACH_EV_ANSWER, 3, 0, SB);
+        int ok = ev_count(SF, NODUS_P2P_REACH_EV_ANSWER, 0, 0, SB) +
+                 ev_count(SG, NODUS_P2P_REACH_EV_ANSWER, 0, 0, SB) +
+                 ev_count(SH, NODUS_P2P_REACH_EV_ANSWER, 0, 0, SB);
+
+        CHECK(busy == 1 && ok == 2,
+              "S7: of three strangers two are served and one is answered busy");
+    }
+    CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, 3, 0, SB) == 0,
+          "S7: a member is never answered busy");
+    CHECK(drive(all_mask(), pred_all_quiet, NULL, NULL, NULL), "S7: pools free");
+
+    /* ── S8: a checker whose check connection comes from ANOTHER IP ── */
+    new_case();
+    CHECK(nodus_p2p_reach_set_source(&N[SB].h, "127.0.0.20") == 0, "S8: B's dial source");
+    CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SB].sid, 0, N[SA].port, NULL) == 0, "S8: ask");
+    memset(want, 0, sizeof(want));
+    want[0].node = SA; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 0;
+    want[0].peer = SB; want[0].min = 1;
+    want[1].node = SA; want[1].kind = NODUS_P2P_REACH_EV_CHECK; want[1].code = 0;
+    want[1].role = NODUS_P2P_REACH_ASKER; want[1].peer = SB; want[1].min = 1;
+    want[2].node = -1;
+    w2.quiet = true;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL),
+          "S8: reached over a connection from another IP");
+    CHECK(g_max_slots[SA] == 0,
+          "S8: A's pool transport was not used: the ordinary one claimed it");
+    CHECK(N[SA].h.t.n_inbound == base_inb && N[SA].h.t.conns.n == base_conns,
+          "S8: the claimed connection left A's connection set and inbound count");
+    CHECK(count_fds() == fd_svc, "S8: no descriptor left");
+    CHECK(nodus_p2p_reach_set_source(&N[SB].h, SIP[SB]) == 0, "S8: B's source back");
+
+    /* ── S9: the checker authenticates and says nothing: the asker's own
+     *        time-out after authentication ── */
+    new_case();
+    nodus_p2p_reach_test_silent_checker(&N[SB].h, true);
+    CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SB].sid, 0, N[SA].port, NULL) == 0, "S9: ask");
+    memset(want, 0, sizeof(want));
+    want[0].node = SA; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 5;
+    want[0].peer = SB; want[0].min = 1;
+    want[1].node = SA; want[1].kind = NODUS_P2P_REACH_EV_CHECK; want[1].code = 5;
+    want[1].role = NODUS_P2P_REACH_ASKER; want[1].peer = SB; want[1].min = 1;
+    want[2].node = -1;
+    w2.quiet = true;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL), "S9: both ended");
+    ev = find_ev(SA, NODUS_P2P_REACH_EV_CHECK, 5, SB);
+    CHECK(ev != NULL && ev->timed_out && ev->role == NODUS_P2P_REACH_ASKER,
+          "S9: the asker's connection ended by ITS OWN time-out, after authentication");
+    nodus_p2p_reach_test_silent_checker(&N[SB].h, false);
+    CHECK(count_fds() == fd_svc, "S9: no descriptor left");
+
+    /* ── S18: a request replaced while its NOTICE is on the way, and a READY
+     *         that comes after its 5 s: both peers stay, the check goes on ── */
+    new_case();
+    g_height = 120;                          /* epoch 5: a fresh counter for A */
+    spin(20);
+    CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SB].sid, 0, N[SA].port, rid) == 0, "S18: ask");
+    poll_alone(SA, 300);                     /* the request leaves (B is not polled) */
+    poll_alone(SB, 300);                     /* B takes it and its NOTICE leaves     */
+    nodus_p2p_reach_stats(&N[SB].h, &st);
+    CHECK(st.requests == 1, "S18: B holds the first request");
+    CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SB].sid, 0, N[SA].port, rid) == 0,
+          "S18: a new request before the NOTICE was read");
+    memset(want, 0, sizeof(want));
+    want[0].node = SA; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 0;
+    want[0].peer = SB; want[0].min = 1;
+    want[1].node = -1;
+    w2.quiet = true;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL),
+          "S18: the new request is answered");
+    ev = find_ev(SA, NODUS_P2P_REACH_EV_ANSWER, 0, SB);
+    CHECK(ev != NULL && memcmp(ev->request_id, rid, sizeof(rid)) == 0 &&
+          ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 1,
+          "S18: one answer, to the new id");
+    CHECK(nodus_p2p_host_has_peer(&N[SA].h, N[SB].sid) &&
+          nodus_p2p_host_has_peer(&N[SB].h, N[SA].sid),
+          "S18: the late NOTICE of the old request cost nobody the connection");
+    new_case();
+    CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SB].sid, 0, N[SA].port, rid) == 0,
+          "S18: ask (late READY)");
+    poll_alone(SA, 300);
+    {
+        /* A is not polled until B's 5 s for READY are over: B sends a second
+         * NOTICE, so A answers twice and the second READY comes when the
+         * request is already past that stage. */
+        struct timespec t0, t1;
+
+        (void)clock_gettime(CLOCK_MONOTONIC, &t0);
+        do {
+            for (i = 0; i < NNODES; i++) {
+                if (i != SA && N[i].built) {
+                    (void)nodus_p2p_host_poll(&N[i].h, 1);
+                    collect(&N[i]);
+                }
+            }
+            (void)clock_gettime(CLOCK_MONOTONIC, &t1);
+        } while ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 <
+                 NODUS_P2P_REACH_READY_WAIT_NS / 1000000 + 300);
+    }
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL),
+          "S18: answered after the second NOTICE");
+    spin(200);
+    CHECK(nodus_p2p_host_has_peer(&N[SA].h, N[SB].sid) &&
+          nodus_p2p_host_has_peer(&N[SB].h, N[SA].sid),
+          "S18: the second READY cost nobody the connection");
+
+    /* ── S10: mode 1, a record naming another IP: dial data first, paid ── */
+    new_case();
+    g_is_member[SR] = true;
+    g_is_member[SR2] = true;
+    {
+        const char *why = inject_record(SB, SR, N[SR].port, 1, chain);
+
+        CHECK(why == NULL, why);
+    }
+    /* mode 1 is for a member only: B holds R's record, R is no member yet */
+    g_is_member[SR] = false;
+    CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0, NULL) == 0,
+          "S10: ask in mode 1 as a non-member");
+    memset(want, 0, sizeof(want));
+    want[0].node = SR; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 6;
+    want[0].peer = SB; want[0].min = 1;
+    want[1].node = -1;
+    w2.quiet = true;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL),
+          "S10: a non-member's mode-1 request is answered 6 (no record for it)");
+    g_is_member[SR] = true;
+    new_case();
+    CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0, NULL) == 0,
+          "S10: ask in mode 1");
+    memset(want, 0, sizeof(want));
+    want[0].node = SR; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 0;
+    want[0].peer = SB; want[0].min = 1;
+    want[1].node = SR; want[1].kind = NODUS_P2P_REACH_EV_CHECK; want[1].code = 0;
+    want[1].role = NODUS_P2P_REACH_ASKER; want[1].peer = SB; want[1].min = 1;
+    want[2].node = -1;
+    w2.quiet = true;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL),
+          "S10: reached at the record's address");
+    ev = find_ev(SR, NODUS_P2P_REACH_EV_ANSWER, 0, SB);
+    {
+        uint8_t rip[NODUS_REACH_IP_LEN];
+
+        ip16_of(&N[SR].ip, rip);
+        CHECK(ev != NULL && ev->port == N[SR].port && memcmp(ev->ip, rip, 16) == 0,
+              "S10: the answer carries the observed IP and the record's port");
+    }
+
+    /* ── S11: R2 does not pay the dial data: refused, no dial ── */
+    new_case();
+    {
+        const char *why = inject_record(SB, SR2, N[SR2].port, 1, chain);
+
+        CHECK(why == NULL, why);
+    }
+    CHECK(nodus_p2p_reach_ask(&N[SR2].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0, NULL) == 0,
+          "S11: ask in mode 1");
+    memset(want, 0, sizeof(want));
+    want[0].node = SR2; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 4;
+    want[0].peer = SB; want[0].min = 1;
+    want[1].node = -1;
+    w2.quiet = true;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL),
+          "S11: refused after the data wait");
+    CHECK(ev_count(SR2, NODUS_P2P_REACH_EV_CHECK, -1, NODUS_P2P_REACH_ASKER, -1) == 1 &&
+          ev_count(SR2, NODUS_P2P_REACH_EV_CHECK, 0, 0, -1) == 0 &&
+          g_max_slots[SR2] == 0, "S11: no check connection was ever made "
+          "(only the window's end)");
+
+    /* ── S19: a dial the checker cannot even start (an IPv6 record; B's dial
+     *         source is IPv4, so the bind fails at once): code 5, and the
+     *         request behind it is served ── */
+    new_case();
+    g_height = 144;                                      /* epoch 6 */
+    spin(20);
+    g_rec_ip = "::1";
+    {
+        const char *why = inject_record(SB, SR, N[SR].port, 2, chain);
+
+        CHECK(why == NULL, why);
+    }
+    g_rec_ip = REC_IP;
+    CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0, NULL) == 0 &&
+          nodus_p2p_reach_ask(&N[SA].h, N[SB].sid, 0, N[SA].port, NULL) == 0, "S19: ask");
+    memset(want, 0, sizeof(want));
+    want[0].node = SR; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 5;
+    want[0].peer = SB; want[0].min = 1;
+    want[1].node = SA; want[1].kind = NODUS_P2P_REACH_EV_ANSWER; want[1].code = 0;
+    want[1].peer = SB; want[1].min = 1;
+    want[2].node = -1;
+    w2.quiet = false;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL),
+          "S19: the one that cannot be dialed is told so, the other is reached");
+    CHECK(ev_count(SR, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 1, "S19: one answer");
+
+    /* ── S12: repeats and limits on a record that does not answer ── */
+    new_case();
+    g_height = 168;                                      /* epoch 7 */
+    spin(20);
+    w2.quiet = false;          /* a window of R stays until its end: not waited for */
+    {
+        const char *why = inject_record(SB, SR, closed_port, 3, chain);
+
+        CHECK(why == NULL, why);
+    }
+    CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0, NULL) == 0,
+          "S12: ask");
+    memset(want, 0, sizeof(want));
+    want[0].node = SR; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 1;
+    want[0].peer = SB; want[0].min = 1;
+    want[1].node = -1;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL), "S12: dial 1 failed");
+    spin(200);
+    CHECK(ev_count(SR, NODUS_P2P_REACH_EV_ANSWER, 1, 0, SB) == 1,
+          "S12: no repeat before floor(E/4) blocks");
+    g_height += SVC_EPOCH_LEN / 4;
+    want[0].min = 2;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL), "S12: dial 2 failed");
+    g_height += SVC_EPOCH_LEN / 4;
+    want[0].min = 3;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL), "S12: dial 3 failed");
+    g_height += SVC_EPOCH_LEN / 4;
+    spin(300);
+    CHECK(ev_count(SR, NODUS_P2P_REACH_EV_ANSWER, 1, 0, SB) == 3,
+          "S12: at most 3 dials for one recorded address in an epoch");
+    nodus_p2p_reach_stats(&N[SB].h, &st);
+    CHECK(st.requests == 0, "S12: the request is gone after the third");
+    /* three more dials, each for a NEW record (a new request): 6 in all */
+    for (i = 0; i < 3; i++) {
+        const char *why = inject_record(SB, SR, (uint16_t)(closed_port + 1 + i),
+                                        (uint64_t)(4 + i), chain);
+
+        CHECK(why == NULL, why);
+        CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0,
+                                  NULL) == 0, "S12: new request, new record");
+        want[0].min = 3 + (i + 1);
+        CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL),
+              "S12: a dial for the new record");
+    }
+    {
+        const char *why = inject_record(SB, SR, (uint16_t)(closed_port + 9), 7, chain);
+
+        CHECK(why == NULL, why);
+        CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0,
+                                  NULL) == 0, "S12: the seventh dial's request");
+        want[0].code = 4;
+        want[0].min = 1;
+        CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL),
+              "S12: the 7th dial in the epoch is refused");
+    }
+    /* a new epoch: the member's counters are fresh, and a request waiting
+     * for its repeat is dropped when ITS epoch ends */
+    g_height = 192;                                      /* epoch 8 */
+    {
+        const char *why = inject_record(SB, SR, closed_port + 20, 8, chain);
+
+        CHECK(why == NULL, why);
+    }
+    reset_events();
+    CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0, NULL) == 0,
+          "S12: ask in the new epoch");
+    want[0].code = 1;
+    want[0].min = 1;
+    CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL),
+          "S12: the counters are new in a new epoch (dial 1 again)");
+    nodus_p2p_reach_stats(&N[SB].h, &st);
+    CHECK(st.requests == 1, "S12: the request waits for its repeat");
+    g_height = 216;                                      /* epoch 9 */
+    spin(100);
+    nodus_p2p_reach_stats(&N[SB].h, &st);
+    CHECK(st.requests == 0, "S12: dropped when its epoch ended");
+    CHECK(ev_count(SR, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 1,
+          "S12: and never dialed again");
+    CHECK(drive(all_mask(), pred_all_quiet, NULL, NULL, NULL), "S12: pools free");
+
+    /* ── S14: an asker refuses more than 100 000 bytes of dial data ── */
+    new_case();
+    CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, 0, N[SR].port, rid) == 0, "S14: ask B");
+    {
+        uint8_t buf[NODUS_REACH_LEN_DATA_REQUEST], ip[NODUS_REACH_IP_LEN];
+
+        memset(ip, 0, sizeof(ip));
+        /* B is not polled until the forged request is queued behind R's */
+        (void)nodus_p2p_host_poll(&N[SR].h, 1);
+        (void)nodus_p2p_host_poll(&N[SR].h, 1);
+        CHECK(nodus_p2p_host_send(&N[SB].h, N[SR].sid, NODUS_REACH_CHANNEL, buf,
+                                  nodus_reach_enc_data_request(
+                                      buf, rid, NODUS_P2P_REACH_DATA_ASKER_MAX + 1, ip)),
+              "S14: the forged DATA_REQUEST is queued");
+    }
+    spin(400);
+    CHECK(nodus_p2p_host_has_peer(&N[SB].h, N[SR].sid) &&
+          nodus_p2p_host_has_peer(&N[SR].h, N[SB].sid),
+          "S14: R sent no data (B would have stopped it): both still connected");
+
+    /* ── S15: a node that does not list the channel gets nothing ── */
+    CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SO].sid, 0, N[SA].port, NULL) != 0 &&
+          nodus_p2p_reach_ask_record(&N[SA].h, N[SO].sid, N[SA].id.pk.bytes) != 0,
+          "S15: nothing is sent to a peer without channel 0x74");
+
+    /* ── S16: one signed record, asked for and received ── */
+    new_case();
+    {
+        uint8_t fp[QGP_SHA3_512_DIGEST_LENGTH];
+        recwait_t rw;
+        uint64_t seq = 0;
+
+        CHECK(qgp_sha3_512(N[SR].id.pk.bytes, NODUS_PK_BYTES, fp) == 0, "S16: fp");
+        CHECK(nodus_p2p_reach_ask_record(&N[SA].h, N[SB].sid, fp) == 0, "S16: ask");
+        CHECK(nodus_p2p_reach_ask_record(&N[SA].h, N[SB].sid, fp) != 0,
+              "S16: one open request per peer");
+        memset(want, 0, sizeof(want));
+        want[0].node = SA; want[0].kind = NODUS_P2P_REACH_EV_RECORD; want[0].code = -1;
+        want[0].peer = SB; want[0].min = 1;
+        want[1].node = -1;
+        w2.quiet = false;
+        CHECK(drive(all_mask(), pred_wait2, &w2, NULL, NULL), "S16: the answer arrived");
+        ev = find_ev(SA, NODUS_P2P_REACH_EV_RECORD, -1, SB);
+        CHECK(ev != NULL && ev->found && memcmp(ev->fp, fp, 64) == 0,
+              "S16: found, for the identity asked");
+        rw.book_node = SA;
+        rw.who = SR;
+        (void)cmt_p2p_addrbook_record(N[SB].h.book, N[SR].sid, &seq);
+        rw.seq = seq;
+        CHECK(drive(all_mask(), pred_record_in_book, &rw, NULL, NULL),
+              "S16: the record went through add_signed into A's book");
+    }
+
+    /* ── S17: the full storage node's own question, once per epoch ── */
+    new_case();
+    g_is_member[SA] = true;
+    nodus_p2p_reach_epoch_tick(&N[SA].h);
+    want[0].node = SA; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = -1;
+    want[0].peer = -1; want[0].min = 4;
+    want[1].node = -1;
+    w2.quiet = false;
+    CHECK(drive(all_mask(), pred_wait2, &w2, NULL, NULL), "S17: four checkers asked");
+    nodus_p2p_reach_epoch_tick(&N[SA].h);
+    spin(300);
+    CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, -1) == 4,
+          "S17: not asked again in the same epoch");
+    g_height += SVC_EPOCH_LEN;
+    nodus_p2p_reach_epoch_tick(&N[SA].h);
+    want[0].min = 8;
+    CHECK(drive(all_mask(), pred_wait2, &w2, NULL, NULL), "S17: asked again in the next epoch");
+    nodus_p2p_reach_address_changed(&N[SA].h);
+    nodus_p2p_reach_epoch_tick(&N[SA].h);
+    want[0].min = 12;
+    CHECK(drive(all_mask(), pred_wait2, &w2, NULL, NULL),
+          "S17: asked again after the address changed");
+
+    memset(&gone, 0, sizeof(gone));
+    /* ── S13: a message of any other length, or out of state, stops the peer ── */
+    {
+        uint8_t odd[35], notice[NODUS_REACH_LEN_NOTICE], fake[NODUS_REACH_ID_LEN];
+
+        memset(odd, 0x11, sizeof(odd));
+        odd[0] = NODUS_REACH_K_REQUEST;
+        CHECK(nodus_p2p_host_send(&N[SH].h, N[SB].sid, NODUS_REACH_CHANNEL, odd,
+                                  sizeof(odd)), "S13: a 35-byte REQUEST is queued");
+        memset(fake, 0x22, sizeof(fake));
+        CHECK(nodus_p2p_host_send(&N[SG].h, N[SB].sid, NODUS_REACH_CHANNEL, notice,
+                                  nodus_reach_enc_id_only(notice, NODUS_REACH_K_NOTICE,
+                                                          fake)),
+              "S13: a NOTICE nobody asked for is queued");
+    }
+    /* H and G have B as a persistent peer and dial again some seconds later,
+     * so the stop is looked for on every pass, not at the end. */
+    CHECK(drive(all_mask(), pred_stopped, &gone, NULL, NULL),
+          "S13: B stopped the peer that sent the wrong length and the one that "
+          "sent a message out of state");
+
+out:
+    return rc;
+}
+
+int main(void)
+{
+    int rc = 0;
+    static const uint8_t chain[32] = {
+        0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a,
+        0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a,
+        0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a,
+        0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a };
+    char root[] = "/tmp/test_p2p_reach_XXXXXX";
+    bool have_root = false;
+    char persist[CMT_P2P_NETADDR_STR_MAX];
+    uint8_t t1[NODUS_P2P_REACH_TOKEN_LEN], t2[NODUS_P2P_REACH_TOKEN_LEN];
+    int fd_start, fd_linked, i;
+    const int A = 0, B = 1, C = 2;
+    inv_t inv;
+    wait_t w;
+    cmt_p2p_netaddr_t to;
+    const char *why;
+
+    fd_start = count_fds();
+    CHECK(fd_start > 0, "count descriptors");
+    CHECK(mkdtemp(root) != NULL, "mkdtemp");
+    have_root = true;
+
+    /* Setup: A, C idle; B dials A. All three on their own address. */
+    CHECK(node_build(A, root, chain, "127.0.0.2", NULL) == 0, "host A");
+    snprintf(persist, sizeof(persist), "%s@127.0.0.2:%u", N[A].sid, (unsigned)N[A].port);
+    CHECK(node_build(B, root, chain, "127.0.0.3", persist) == 0, "host B");
+    CHECK(node_build(C, root, chain, "127.0.0.4", NULL) == 0, "host C");
+    CHECK(!N[A].h.cfg.allow_duplicate_ip && !N[B].h.cfg.allow_duplicate_ip &&
+          !N[C].h.cfg.allow_duplicate_ip, "production filter: allow_duplicate_ip off");
+    inv.a = A;
+    inv.b = B;
+    CHECK(drive((1u << A) | (1u << B) | (1u << C), pred_linked, &inv, NULL, NULL),
+          "A and B connected");
+    inv_take(&inv, A, B);
+    CHECK(inv.a_peer != NULL && inv.b_peer != NULL, "both hold the other as a peer");
+    CHECK(cmt_p2p_conn_set_has_ip(&N[A].h.t.conns, &N[B].ip) &&
+          cmt_p2p_conn_set_has_ip(&N[B].h.t.conns, &N[A].ip),
+          "each connection set holds the other's IP (the filter is live)");
+    CHECK(filtered(A, B) && filtered(B, A),
+          "an ordinary second connection from that IP is FILTERED");
+    CHECK(quiet(&N[A]) && quiet(&N[B]) && quiet(&N[C]), "pools idle");
+    fd_linked = count_fds();
+    token_make(t1, 0x10);
+
+    /* (a) A asks, B checks. */
+    CHECK(nodus_p2p_reach_expect(&N[A].h, N[B].sid, &N[B].ip, t1, 0) == 0, "(a) window");
+    to = addr_of(A);
+    CHECK(nodus_p2p_reach_dial(&N[B].h, &to, t1) == 0, "(a) dial");
+    memset(&w, 0, sizeof(w));
+    w.a = A; w.b = B; w.na = 1; w.nb = 1; w.quiet_too = true;
+    CHECK(drive((1u << A) | (1u << B) | (1u << C), pred_wait, &w, inv_watch, &inv),
+          inv.why != NULL ? inv.why : "(a) the check did not finish");
+    CHECK(w.seen_active_a && w.seen_active_b, "(a) both pools were seen in use");
+    CHECK(N[A].nev == 1 && N[B].nev == 1 && N[C].nev == 0, "(a) one event each");
+    CHECK(N[A].ev[0].role == NODUS_P2P_REACH_ASKER &&
+          N[A].ev[0].code == NODUS_P2P_REACH_REACHED && !N[A].ev[0].timed_out &&
+          strcmp(N[A].ev[0].peer_id, N[B].sid) == 0, "(a) asker: REACHED, B's key");
+    CHECK(N[B].ev[0].role == NODUS_P2P_REACH_CHECKER &&
+          N[B].ev[0].code == NODUS_P2P_REACH_REACHED && !N[B].ev[0].timed_out &&
+          strcmp(N[B].ev[0].peer_id, N[A].sid) == 0, "(a) checker: REACHED, A's key");
+    CHECK(count_fds() == fd_linked, "(a)(f) no descriptor left");
+    why = ordinary_traffic(A, B);
+    CHECK(why == NULL, why);
+    CHECK(filtered(A, B) && filtered(B, A), "(a) the filter still refuses afterwards");
+    reset_events();
+
+    /* (b) the other order: B asks, A checks. */
+    token_make(t2, 0x20);
+    CHECK(nodus_p2p_reach_expect(&N[B].h, N[A].sid, &N[A].ip, t2, 0) == 0, "(b) window");
+    to = addr_of(B);
+    CHECK(nodus_p2p_reach_dial(&N[A].h, &to, t2) == 0, "(b) dial");
+    memset(&w, 0, sizeof(w));
+    w.a = A; w.b = B; w.na = 1; w.nb = 1; w.quiet_too = true;
+    CHECK(drive((1u << A) | (1u << B) | (1u << C), pred_wait, &w, inv_watch, &inv),
+          inv.why != NULL ? inv.why : "(b) the check did not finish");
+    CHECK(w.seen_active_a && w.seen_active_b, "(b) both pools were seen in use");
+    CHECK(N[A].ev[0].role == NODUS_P2P_REACH_CHECKER &&
+          N[A].ev[0].code == NODUS_P2P_REACH_REACHED &&
+          N[B].ev[0].role == NODUS_P2P_REACH_ASKER &&
+          N[B].ev[0].code == NODUS_P2P_REACH_REACHED &&
+          strcmp(N[B].ev[0].peer_id, N[A].sid) == 0, "(b) reached, asker saw A's key");
+    CHECK(count_fds() == fd_linked, "(b)(f) no descriptor left");
+    why = ordinary_traffic(A, B);
+    CHECK(why == NULL, why);
+    reset_events();
+
+    /* (c) C's port answers where A was expected: the dial is pinned to A.
+     * C's window fits B's key, IP and this token, so only the pin refuses. */
+    CHECK(nodus_p2p_reach_expect(&N[C].h, N[B].sid, &N[B].ip, t1, WINDOW_NS) == 0,
+          "(c) C's window");
+    to = addr_of(C);
+    memcpy(to.id, N[A].sid, sizeof(to.id));          /* pinned to A, at C's address */
+    CHECK(nodus_p2p_reach_dial(&N[B].h, &to, t1) == 0, "(c) dial");
+    memset(&w, 0, sizeof(w));
+    w.a = B; w.b = C; w.na = 1; w.nb = 2; w.quiet_too = true;   /* C: failure, then window end */
+    CHECK(drive((1u << A) | (1u << B) | (1u << C), pred_wait, &w, inv_watch, &inv),
+          inv.why != NULL ? inv.why : "(c) did not settle");
+    CHECK(N[B].nev == 1 && N[B].ev[0].role == NODUS_P2P_REACH_CHECKER &&
+          N[B].ev[0].code == NODUS_P2P_REACH_OTHER_IDENTITY &&
+          N[B].ev[0].transport_err == CMT_P2P_ERR_REJECTED_OTHER_KEY,
+          "(c) the pinned dial was refused: authenticated as another key (code 2)");
+    CHECK(N[C].nev == 2 && N[C].ev[0].code != NODUS_P2P_REACH_REACHED &&
+          N[C].ev[1].code == NODUS_P2P_REACH_NO_CONNECTION && N[C].ev[1].timed_out,
+          "(c) C never reached; its window ended unused");
+    CHECK(count_fds() == fd_linked, "(c)(f) no descriptor left");
+    reset_events();
+
+    /* (d) no window on A: the dial is refused as today. */
+    CHECK(quiet(&N[A]), "(d) A has no window");
+    to = addr_of(A);
+    CHECK(nodus_p2p_reach_dial(&N[B].h, &to, t1) == 0, "(d) dial");
+    memset(&w, 0, sizeof(w));
+    w.a = A; w.b = B; w.na = 0; w.nb = 1; w.quiet_too = true;
+    CHECK(drive((1u << A) | (1u << B) | (1u << C), pred_wait, &w, inv_watch, &inv),
+          inv.why != NULL ? inv.why : "(d) did not settle");
+    CHECK(N[B].ev[0].role == NODUS_P2P_REACH_CHECKER &&
+          N[B].ev[0].code == NODUS_P2P_REACH_NO_CONNECTION,
+          "(d) the checker ended with no connection");
+    CHECK(N[A].nev == 0, "(d) A's pool never saw the connection");
+    CHECK(filtered(A, B), "(d) the transport's own answer for that IP is FILTERED");
+    CHECK(count_fds() == fd_linked, "(d)(f) no descriptor left");
+    reset_events();
+
+    /* (e) the window is for C's key from B's IP; B comes with its own key
+     * and the right token. */
+    CHECK(nodus_p2p_reach_expect(&N[A].h, N[C].sid, &N[B].ip, t1, WINDOW_NS) == 0,
+          "(e) window for C's key");
+    to = addr_of(A);
+    CHECK(nodus_p2p_reach_dial(&N[B].h, &to, t1) == 0, "(e) dial");
+    memset(&w, 0, sizeof(w));
+    w.a = A; w.b = B; w.na = 1; w.nb = 1;
+    CHECK(drive((1u << A) | (1u << B) | (1u << C), pred_wait, &w, inv_watch, &inv),
+          inv.why != NULL ? inv.why : "(e) did not settle");
+    CHECK(N[A].ev[0].role == NODUS_P2P_REACH_ASKER &&
+          N[A].ev[0].code == NODUS_P2P_REACH_OTHER_IDENTITY &&
+          strcmp(N[A].ev[0].peer_id, N[B].sid) == 0,
+          "(e) the asker closed the connection of the wrong key (B's)");
+    CHECK(N[B].ev[0].code == NODUS_P2P_REACH_FAULT,
+          "(e) the checker was not reached, though token and IP fit");
+    {
+        nodus_p2p_reach_stats_t st;
+
+        nodus_p2p_reach_stats(&N[A].h, &st);
+        CHECK(st.window_open, "(e) the window stays open until its end");
+    }
+    memset(&w, 0, sizeof(w));
+    w.a = A; w.b = B; w.na = 2; w.nb = 1; w.quiet_too = true;     /* + the window's end */
+    CHECK(drive((1u << A) | (1u << B) | (1u << C), pred_wait, &w, inv_watch, &inv),
+          inv.why != NULL ? inv.why : "(e) the window did not end");
+    CHECK(N[A].ev[1].code == NODUS_P2P_REACH_NO_CONNECTION && N[A].ev[1].timed_out,
+          "(e) the window ended at its time");
+    CHECK(count_fds() == fd_linked, "(e)(f) no descriptor left");
+    reset_events();
+
+    /* (g) a wrong token is refused, the window survives, the right one
+     * then succeeds and closes it. */
+    token_make(t2, 0x77);
+    CHECK(nodus_p2p_reach_expect(&N[A].h, N[B].sid, &N[B].ip, t1, WINDOW_NS) == 0,
+          "(g) window");
+    to = addr_of(A);
+    CHECK(nodus_p2p_reach_dial(&N[B].h, &to, t2) == 0, "(g) dial, wrong token");
+    memset(&w, 0, sizeof(w));
+    w.a = A; w.b = B; w.na = 1; w.nb = 1;
+    CHECK(drive((1u << A) | (1u << B) | (1u << C), pred_wait, &w, inv_watch, &inv),
+          inv.why != NULL ? inv.why : "(g) did not settle");
+    CHECK(N[A].ev[0].role == NODUS_P2P_REACH_ASKER &&
+          N[A].ev[0].code == NODUS_P2P_REACH_FAULT &&
+          N[B].ev[0].code == NODUS_P2P_REACH_FAULT, "(g) the wrong token is refused");
+    {
+        nodus_p2p_reach_stats_t st;
+
+        nodus_p2p_reach_stats(&N[A].h, &st);
+        CHECK(st.window_open && st.entries == 0,
+              "(g) the window survived the refused attempt, nothing in progress");
+    }
+    CHECK(nodus_p2p_reach_dial(&N[B].h, &to, t1) == 0, "(g) dial, right token");
+    memset(&w, 0, sizeof(w));
+    w.a = A; w.b = B; w.na = 2; w.nb = 2; w.quiet_too = true;
+    CHECK(drive((1u << A) | (1u << B) | (1u << C), pred_wait, &w, inv_watch, &inv),
+          inv.why != NULL ? inv.why : "(g) the second attempt did not finish");
+    CHECK(N[A].ev[1].code == NODUS_P2P_REACH_REACHED &&
+          N[B].ev[1].code == NODUS_P2P_REACH_REACHED,
+          "(g) the right token succeeds on the same window");
+    CHECK(count_fds() == fd_linked, "(g)(f) no descriptor left");
+    reset_events();
+
+    /* (h) a dial from another IP than the window's (C, window for B) is not
+     * taken by the pool: it falls to the ordinary accept path, is never
+     * REACHED, and leaves the window open and unused. The ordinary side
+     * legitimately moves here (C is an ordinary inbound connection until its
+     * NodeInfo fails), so no invariant watch; the counters must be back. */
+    CHECK(nodus_p2p_reach_expect(&N[A].h, N[B].sid, &N[B].ip, t1, WINDOW_NS) == 0,
+          "(h) window for B");
+    to = addr_of(A);
+    CHECK(nodus_p2p_reach_dial(&N[C].h, &to, t1) == 0, "(h) C dials");
+    memset(&w, 0, sizeof(w));
+    w.a = A; w.b = C; w.na = 0; w.nb = 1;
+    CHECK(drive((1u << A) | (1u << B) | (1u << C), pred_wait, &w, NULL, NULL),
+          "(h) C's attempt did not end");
+    CHECK(N[C].ev[0].role == NODUS_P2P_REACH_CHECKER &&
+          N[C].ev[0].code != NODUS_P2P_REACH_REACHED, "(h) C was not reached");
+    CHECK(N[A].nev == 0, "(h) the pool took nothing and ended nothing");
+    {
+        nodus_p2p_reach_stats_t st;
+
+        nodus_p2p_reach_stats(&N[A].h, &st);
+        CHECK(st.window_open && st.entries == 0 && st.transport_slots == 0,
+              "(h) the window is still open and unused");
+    }
+    memset(&w, 0, sizeof(w));
+    w.a = A; w.b = C; w.na = 1; w.nb = 1; w.quiet_too = true;     /* the window's end */
+    CHECK(drive((1u << A) | (1u << B) | (1u << C), pred_wait, &w, NULL, NULL),
+          "(h) the window did not end");
+    CHECK(inv_watch(&inv), "(h) A's ordinary side is back to the first connection only");
+    CHECK(count_fds() == fd_linked, "(h)(f) no descriptor left");
+    reset_events();
+
+    /* (f) time-out: A is not polled, so the checker's handshake gets no
+     * answer; its OWN time-out (1.5 s, before the transport's 3 s) ends it
+     * while it is still in the handshake. */
+    to = addr_of(A);
+    CHECK(nodus_p2p_reach_dial(&N[B].h, &to, t1) == 0, "(f) dial, A silent");
+    memset(&w, 0, sizeof(w));
+    w.a = B; w.b = B; w.na = 1; w.nb = 1;
+    CHECK(drive(1u << B, pred_wait, &w, NULL, NULL), "(f) the time-out did not come");
+    CHECK(N[B].ev[0].role == NODUS_P2P_REACH_CHECKER &&
+          N[B].ev[0].code == NODUS_P2P_REACH_NO_CONNECTION && N[B].ev[0].timed_out,
+          "(f) the checker ended by its own time-out, no connection");
+    {
+        int pass;
+
+        /* A wakes up and drains the dead connection from its backlog. */
+        for (pass = 0; pass < 50; pass++) {
+            (void)nodus_p2p_host_poll(&N[A].h, 1);
+            collect(&N[A]);
+        }
+    }
+    CHECK(quiet(&N[A]) && quiet(&N[B]), "(f) time-out: every place is free");
+    CHECK(N[A].nev == 0, "(f) A's pool saw nothing of it");
+    CHECK(count_fds() == fd_linked, "(f) time-out: no descriptor left");
+    reset_events();
+
+    /* (f) shutdown of all three hosts: descriptors are back to the start. */
+    node_free(A);
+    node_free(B);
+    node_free(C);
+    CHECK(count_fds() == fd_start, "(f) after freeing the hosts: no descriptor left");
+
+    /* (f) shutdown in the middle of a check: E asks, F checks; both hosts
+     * are freed while E has accepted and F is still in the handshake. */
+    {
+        const int E = 3, F = 4;
+
+        CHECK(node_build(E, root, chain, "127.0.0.5", NULL) == 0, "host E");
+        snprintf(persist, sizeof(persist), "%s@127.0.0.5:%u", N[E].sid,
+                 (unsigned)N[E].port);
+        CHECK(node_build(F, root, chain, "127.0.0.6", persist) == 0, "host F");
+        inv.a = E;
+        inv.b = F;
+        CHECK(drive((1u << E) | (1u << F), pred_linked, &inv, NULL, NULL),
+              "E and F connected");
+        CHECK(nodus_p2p_reach_expect(&N[E].h, N[F].sid, &N[F].ip, t1, 0) == 0,
+              "shutdown: window");
+        to = addr_of(E);
+        CHECK(nodus_p2p_reach_dial(&N[F].h, &to, t1) == 0, "shutdown: dial");
+        {
+            nodus_p2p_reach_stats_t se, sf;
+            int pass;
+            bool mid = false;
+
+            for (pass = 0; pass < MAX_PASSES && !mid; pass++) {
+                (void)nodus_p2p_host_poll(&N[E].h, 1);
+                (void)nodus_p2p_host_poll(&N[F].h, 1);
+                collect(&N[E]);
+                collect(&N[F]);
+                nodus_p2p_reach_stats(&N[E].h, &se);
+                nodus_p2p_reach_stats(&N[F].h, &sf);
+                mid = se.transport_slots > 0 && sf.entries > 0 &&
+                      N[E].nev == 0 && N[F].nev == 0;
+                if (N[E].nev > 0 || N[F].nev > 0) {
+                    break;
+                }
+            }
+            CHECK(mid, "shutdown: the check was caught in the middle");
+        }
+        node_free(E);
+        node_free(F);
+        CHECK(count_fds() == fd_start,
+              "(f) shutdown in the middle of a check: no descriptor left");
+    }
+
+    /* the complete check over channel 0x74 */
+    rc = run_service(root, chain);
+    for (i = 0; i < NNODES; i++) {
+        node_free(i);
+    }
+    CHECK(rc == 0, "the service cases passed");
+    CHECK(count_fds() == fd_start, "after the service cases: no descriptor left");
+
+    rmrf(root);
+    CHECK(rmdir(root) == 0, "the temporary directory is removed");
+    have_root = false;
+
+out:
+    for (i = 0; i < NNODES; i++) {
+        node_free(i);
+    }
+    if (rc == 0) {
+        QGP_LOG_INFO(LOG_TAG, "test_p2p_reach: all %d checks passed", g_checks);
+    } else {
+        QGP_LOG_ERROR(LOG_TAG, "test_p2p_reach: FAILED (%d checks passed "
+                      "before the failure; %s left behind)", g_checks,
+                      have_root ? root : "nothing");
+    }
+    return rc;
+}

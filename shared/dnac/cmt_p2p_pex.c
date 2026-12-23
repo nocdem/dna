@@ -1462,6 +1462,12 @@ static void ensure_peers(cmt_p2p_pex_t *r, bool period_elapsed)
         if (dup || cmt_p2p_switch_is_dialing_or_existing_address(r->sw, &try_addr)) {
             continue;
         }
+        /* Plan 5.7: with the switch's eligibility row set, only an
+         * identity that may stay connected is dialed; the exchange of
+         * records is unchanged. No row: every address, as before. */
+        if (cmt_p2p_switch_peer_class(r->sw, try_addr.id) == CMT_P2P_PEER_CLASS_NONE) {
+            continue;
+        }
         to_dial[n_to++] = try_addr;
     }
     for (i = 0; i < n_to; i++) {                           /* :487-499, R-P2P-42 */

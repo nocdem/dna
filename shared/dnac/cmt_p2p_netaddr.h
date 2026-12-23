@@ -128,7 +128,14 @@ typedef enum {
      *  263); here it is the answer to a host that accepted anyway. */
     CMT_P2P_ERR_LIMIT                       = 21,
     /** The host's handshake job queue refused a job (R-P2P-8, §2R4 P3). */
-    CMT_P2P_ERR_BUSY                        = 22
+    CMT_P2P_ERR_BUSY                        = 22,
+    /** A DIAL pinned to one key reached a peer that authenticated as
+     *  another key (the pin of R-P2P-14 / transport.go:432-445). Raised
+     *  ONLY by a transport in reach mode, so the check's answer can say
+     *  "other identity" (plan 6.3 code 2); the ordinary transport keeps
+     *  reporting CMT_P2P_ERR_REJECTED_AUTH_FAILURE for the same event. A
+     *  rejected-family code (`cmt_p2p_err_is_rejected`). */
+    CMT_P2P_ERR_REJECTED_OTHER_KEY          = 23
 } cmt_p2p_err_t;
 
 /** True for every `ErrRejected` flag (errors.go:17-28). */

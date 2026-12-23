@@ -2611,6 +2611,29 @@ add_executable(test_p2p_host tests/test_p2p_host.c)
 target_link_libraries(test_p2p_host nodus dsa kem nodus crypto pthread)
 add_test(NAME test_p2p_host COMMAND test_p2p_host)
 
+# Light storage node plan 5.8, package 4 first step — the check connection
+# (net/nodus_p2p_reach): a separate authenticated 4004 connection between two
+# hosts already connected, outside the host's connection set, under the
+# PRODUCTION filters (allow_duplicate_ip off, each host on its own loopback
+# address 127.0.0.x with a test-only dial source). Kernel-chosen ports; the
+# file header says how it can lie. nodus_p2p_reach.c is added to the library
+# here, outside the Linux-only lists (nodus_p2p_host.c, which calls it, is in
+# the common one), so every platform that builds the host builds the pool.
+target_sources(nodus PRIVATE src/net/nodus_p2p_reach.c src/net/nodus_p2p_reach_wire.c)
+add_executable(test_p2p_reach tests/test_p2p_reach.c)
+target_link_libraries(test_p2p_reach nodus dsa kem nodus crypto pthread)
+add_test(NAME test_p2p_reach COMMAND test_p2p_reach)
+# The bytes of channel 0x74 and the asker's verdict (pure; no sockets).
+add_executable(test_p2p_reach_wire tests/test_p2p_reach_wire.c)
+target_link_libraries(test_p2p_reach_wire nodus dsa kem nodus crypto)
+add_test(NAME test_p2p_reach_wire COMMAND test_p2p_reach_wire)
+# Light storage node plan 5.7 (package 4, third step): who may stay connected,
+# members without a key, the replaceable dial list, the socket and memory
+# budget, the own address at run time. Kernel-chosen ports on 127.0.0.x.
+add_executable(test_p2p_admission tests/test_p2p_admission.c)
+target_link_libraries(test_p2p_admission nodus dsa kem nodus crypto pthread)
+add_test(NAME test_p2p_admission COMMAND test_p2p_admission)
+
 # Ledger V2 O15A — obligation 1: an allocation failure in or beneath the
 # QC path is a NODE FAULT, never a consensus verdict. malloc/calloc are
 # interposed at LINK time (--wrap) so the code under test is the

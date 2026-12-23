@@ -295,6 +295,11 @@ struct cmt_p2p_peer {
     bool stopped;
 
     bool removal_failed;                        /* :129 */
+    /** The host's monotonic time of the last message a reactor received
+     *  from this peer (pings and pongs are the connection's own and do not
+     *  count), or of its admission. The switch writes it; the member-place
+     *  rule (cmt_p2p_switch_set_member_places) reads it. */
+    int64_t            last_msg_ns;
     cmt_p2p_peer_data_t data[CMT_P2P_PEER_DATA_MAX];
 
     /* the switch's bookkeeping */

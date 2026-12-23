@@ -258,6 +258,17 @@ typedef struct {
      *  the first kind is a peer's turn. May be NULL (= every delivered
      *  message counts). */
     uint64_t (*queue_mark)(void *ctx);
+    /** An INBOUND connection of this (ordinary) transport has authenticated
+     *  (`c->remote_id` is its key's ID). Does the host claim it as a check
+     *  connection (plan 5.8: the checker came from another IP than the
+     *  window names)? true = the host now owns `c` (it must record it
+     *  before returning): the transport takes it out of its connection set
+     *  and inbound count, starts no NodeInfo and queues no result for the
+     *  switch; the slot and socket stay here until the host calls
+     *  `cmt_p2p_transport_discard`. false / NULL = the ordinary path, no
+     *  byte different. Never asked of an outbound connection, nor by a
+     *  reach-mode transport. May be NULL. */
+    bool (*claim_inbound)(void *ctx, cmt_p2p_conn_t *c);
 } cmt_p2p_transport_host_t;
 
 /** The node's own keys and the transport's settings. */
@@ -278,6 +289,23 @@ typedef struct {
     bool allow_duplicate_ip;         /* setup.go:357-359                     */
     int64_t handshake_timeout_ns;    /* 0 = the 3 s default                  */
     int64_t dial_timeout_ns;         /* 0 = the 1 s default                  */
+    /* REACH MODE (light storage node plan 5.8, "the check connection"):
+     * this instance is the host's separate pool for check connections. The
+     * authenticated handshake is the ordinary one; only what follows it
+     * differs: no NodeInfo is exchanged, the authenticated connection is
+     * handed out through `cmt_p2p_transport_next_result` as UPGRADED, and
+     * the owner (nodus_p2p_reach.c) must `cmt_p2p_transport_discard` it
+     * before `cmt_p2p_transport_free`. Such an instance is never given to a
+     * switch, never wraps a peer (`wrap_peer` refuses a connection with no
+     * NodeInfo), and has its own connection set and inbound count, so the
+     * ordinary transport's set and limit never see a check connection.
+     * false (the zero value) = every behaviour above this line, unchanged. */
+    bool reach_mode;
+    /** SOCKET BUDGET (light storage node plan 5.7): the listener's ceiling
+     *  is the smaller of its present rule (max_num_inbound_peers + the
+     *  unconditional + bonded identities) and this. 0 (the default) = no
+     *  cap: the present rule alone, as for a full node. */
+    int  max_incoming_cap;
 } cmt_p2p_transport_config_t;
 
 /** One entry of the transport's output queue (the reference's `acceptc`
@@ -506,6 +534,20 @@ void cmt_p2p_transport_cleanup(cmt_p2p_transport_t *t, cmt_p2p_peer_t *p);
 /** Close and free an upgraded connection nobody will wrap (an error path
  *  of the switch). */
 void cmt_p2p_transport_discard(cmt_p2p_transport_t *t, cmt_p2p_conn_t *conn);
+
+/**
+ * Abandon the connection (slot, gen) while it is still dialing or in its
+ * secret-connection handshake: close its socket, free it, leave no result.
+ * A handshake job still at the host is discarded by (slot, generation)
+ * when it returns. Only for an owner that must end such a connection
+ * before its own result arrives (the reach pool's time-out); the ordinary
+ * paths never call it.
+ * @return true when a connection in one of those two states was abandoned;
+ *         false (nothing done) for a dead (slot, gen) and for any other
+ *         state — an UPGRADED connection already queued as a result is
+ *         freed through that result's owner, never here.
+ */
+bool cmt_p2p_transport_cancel(cmt_p2p_transport_t *t, int slot, uint64_t gen);
 
 /** The connection behind (slot, gen), or NULL. For the host / tests. */
 cmt_p2p_conn_t *cmt_p2p_transport_conn(const cmt_p2p_transport_t *t, int slot,
