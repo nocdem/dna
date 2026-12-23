@@ -1760,6 +1760,57 @@ static int gossip_cfg_load(const char *path, const char *json,
     return nodus_node_config_load_storage(3, argv, "Nodus Core", cfg);
 }
 
+/* The DHT's first contacts without the witness-side parts (nodus-storage,
+ * nodus-core): the config file's own "persistent_peers", then the seeds
+ * written with an id at udp port + 4; a seed without an id adds none. This is
+ * the form a node without a network file has.
+ * PROVES: the list the storage program passes to the DHT is read from the
+ * config file, as an array and as one comma-separated string, in that order.
+ * WHAT IT DOES NOT PROVE: that the DHT dials them (the harness does).
+ * HOW IT CAN LIE: a loader that filled the list from anywhere else would
+ * still have to produce these exact strings. Flags, environment: none.
+ * Leaves behind: nothing. */
+static int test_storage_first_contacts(void) {
+    char                  path[] = "/tmp/nodus_first_cfg_XXXXXX";
+    int                   fd = mkstemp(path);
+    nodus_server_config_t *cfg = calloc(1, sizeof(*cfg));
+
+    CHECK(fd >= 0 && cfg != NULL, "temp file and config");
+    if (fd >= 0) { close(fd); }
+    if (!cfg || fd < 0) { if (fd >= 0) { unlink(path); } free(cfg); return 1; }
+
+    CHECK(gossip_cfg_load(path,
+              "{\"storage_external\":true,\"witness_external\":true,"
+              "\"seed_nodes\":[\"10.0.0.9:4000\",\"cc@10.0.0.3:4000\"],"
+              "\"persistent_peers\":[\"aa@10.0.0.1:4004\",\"bb@10.0.0.2:4004\"]}",
+              cfg) == -1, "a config with persistent_peers starts");
+    CHECK(cfg->p2p.n_persistent_peers == 3 &&
+          strcmp(cfg->p2p.persistent_peers[0], "aa@10.0.0.1:4004") == 0 &&
+          strcmp(cfg->p2p.persistent_peers[1], "bb@10.0.0.2:4004") == 0 &&
+          strcmp(cfg->p2p.persistent_peers[2], "cc@10.0.0.3:4004") == 0,
+          "the config file's peers, then the seed with an id");
+    CHECK(cfg->seed_count == 2, "both seeds stay cluster seeds");
+
+    CHECK(gossip_cfg_load(path,
+              "{\"storage_external\":true,\"witness_external\":true,"
+              "\"allow_duplicate_ip\":true,"
+              "\"persistent_peers\":\"aa@10.0.0.1:4004, bb@10.0.0.2:4004\"}",
+              cfg) == -1, "the comma-separated form starts");
+    CHECK(cfg->p2p.n_persistent_peers == 2 &&
+          strcmp(cfg->p2p.persistent_peers[1], "bb@10.0.0.2:4004") == 0 &&
+          cfg->p2p.allow_duplicate_ip, "both peers and allow_duplicate_ip");
+
+    CHECK(gossip_cfg_load(path,
+              "{\"storage_external\":true,\"witness_external\":true}",
+              cfg) == -1 && cfg->p2p.n_persistent_peers == 0,
+          "no key: no first contact");
+    CHECK(unlink(path) == 0, "temp file removed");
+    free(cfg);
+    OK();
+    printf("  ok: the DHT's first contacts are read from the config file\n");
+    return 0;
+}
+
 static int test_gossip_config_keys(void) {
     char                  path[] = "/tmp/nodus_gossip_cfg_XXXXXX";
     int                   fd = mkstemp(path);
@@ -2323,6 +2374,7 @@ int main(void) {
     if (test_payout_fp_derivation()) goto fail;
     if (test_derive_idempotency_and_marker()) goto fail;
     if (test_bootstrap_start_on_a_v2_chain()) goto fail;
+    if (test_storage_first_contacts()) goto fail;
     if (test_gossip_config_keys()) goto fail;
     if (g_fail) goto fail;
     printf("=== PASS (%d checks) ===\n", g_checks);

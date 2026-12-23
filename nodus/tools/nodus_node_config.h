@@ -25,9 +25,10 @@
  * The witness-side parts of the parse (nodus_node_config_witness.c). Each
  * runs at the exact point of the parse where the single-TU loader ran it.
  * NULL (nodus-core, nodus-storage): of the p2p section only
- * persistent_peers is filled, with the "id@" seeds; the p2p JSON keys and the
- * network file are not read (its path is in `network_file`), and
- * --derive-v2-genesis is refused.
+ * persistent_peers is filled, from the "persistent_peers" key and the "id@"
+ * seeds, and allow_duplicate_ip; the other p2p JSON keys and the network file
+ * are not read (its path is in `network_file`), and --derive-v2-genesis is
+ * refused.
  */
 typedef struct {
     void (*p2p_default)(nodus_p2p_config_t *c);
@@ -67,8 +68,9 @@ int nodus_node_config_load(int argc, char **argv, const char *title,
 
 /**
  * nodus-core and nodus-storage (split S5b): the parse without the
- * witness-side parts (`w` NULL above) — no 4004 setting is read and the
- * derivation is not run. nodus-storage loads the network file itself, for the
+ * witness-side parts (`w` NULL above) — of the 4004 settings only
+ * persistent_peers and allow_duplicate_ip are read, and the derivation is not
+ * run. nodus-storage loads the network file itself, for the
  * DHT's first contacts (tools/nodus-storage.c). Same return contract.
  */
 int nodus_node_config_load_storage(int argc, char **argv, const char *title,

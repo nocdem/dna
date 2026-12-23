@@ -16,11 +16,13 @@
  *     (nodus_dht_ipc_open).
  *
  * Same command line and same config file as nodus-server
- * (nodus_node_config.c, item 18 — nodus_node_config_load_storage: the 4004
- * p2p keys are not read, --derive-v2-genesis is refused). Read here:
+ * (nodus_node_config.c, item 18 — nodus_node_config_load_storage: of the 4004
+ * p2p keys only persistent_peers and allow_duplicate_ip are read,
+ * --derive-v2-genesis is refused). Read here:
  * data_path, identity_path, peer_port (this node's own 4002 port, which its
- * requests to other nodes state), and the DHT's first contacts: the seeds
- * written with an id, and `persistent_peers` of the network file
+ * requests to other nodes state), and the DHT's first contacts:
+ * `persistent_peers` of the config file, the seeds written with an id, and
+ * `persistent_peers` of the network file
  * ("network_file" / --network-file), loaded with the reader the witness uses.
  * A network file that reader refuses refuses the start, as it does there; its
  * pin is not looked at. Everything else is read and not used.
@@ -107,8 +109,8 @@ static int take_data_lock(const char *data_path) {
     return fd;
 }
 
-/* The network file's persistent peers, added to the seeds with an id that the
- * parse put into p2p.persistent_peers. @return 0, or -1 refused (logged). */
+/* The network file's persistent peers, added to the config file's own and the
+ * seeds with an id, which the parse put into p2p.persistent_peers. @return 0, or -1 refused (logged). */
 static int add_network_file_peers(nodus_server_config_t *config) {
     if (!config->network_file[0])
         return 0;

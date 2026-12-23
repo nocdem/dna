@@ -390,11 +390,18 @@ static int load_config_json(const char *path, nodus_server_config_t *cfg,
 
     /* P2P-PORT F5: the witness-port list keys first, so an "id@" seed
      * below appends to a persistent_peers list that is already loaded.
-     * Split S5b: only with the witness-side parts (not nodus-storage). */
-    if (w)
+     * Split S5b: only with the witness-side parts (not nodus-storage).
+     * Without them two keys are read: persistent_peers, which nodus-storage
+     * takes the DHT's first contacts from as nodus-server's own DHT does,
+     * and allow_duplicate_ip. */
+    if (w) {
         load_p2p_json(root, &cfg->p2p, w);
-    else if (json_object_object_get_ex(root, "allow_duplicate_ip", &val))
-        cfg->p2p.allow_duplicate_ip = json_object_get_boolean(val);
+    } else {
+        if (json_object_object_get_ex(root, "persistent_peers", &val))
+            load_list(val, &cfg->p2p, add_persistent, "persistent_peers");
+        if (json_object_object_get_ex(root, "allow_duplicate_ip", &val))
+            cfg->p2p.allow_duplicate_ip = json_object_get_boolean(val);
+    }
 
     if (json_object_object_get_ex(root, "seed_nodes", &val) &&
         json_object_is_type(val, json_type_array)) {

@@ -250,7 +250,7 @@ The node answers each get in its own frame, in any order, tagged by `i` (its pos
 
 Source: `kad_host.c` (first contacts), `nodus/src/server/nodus_server.c`, `nodus/src/server/nodus_node_config.c`.
 
-- **First contacts** come from the `persistent_peers` list of the network file and from `seed_nodes` entries written `id@ip:udp_port` (read as `id@ip:udp_port+4`, the chain port). An entry is `id@ip:chain_port`, with id = the hex of the first 32 bytes of the node's fingerprint.
+- **First contacts** come from the `persistent_peers` list of the network file, from the `persistent_peers` list of the node's own config file, and from `seed_nodes` entries written `id@ip:udp_port` (read as `id@ip:udp_port+4`, the chain port). An entry is `id@ip:chain_port`, with id = the hex of the first 32 bytes of the node's fingerprint.
 - The node-to-node port to dial is the chain port minus 2 (`KAD_HOST_CHAIN_PORT_OFFSET`).
 - The expected id of an entry is the one role-list id that begins with those 32 bytes. None or more than one: the entry is skipped. An entry without an id is not used.
 - First contacts are tried again at every refresh round while the table holds fewer than 8 contacts. The node logs "role list of height N: X of Y first contacts are on it".
