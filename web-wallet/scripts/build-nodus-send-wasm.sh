@@ -208,9 +208,13 @@ sources=(
   # connect/tests/CMakeLists.txt NC_SOURCES, minus the platform file.
   connect/nc_wasm.c
   connect/nc_keys.c
+  # malloc, calloc and realloc over Emscripten's own, with a count of the
+  # failed ones (connect/nc_memory.h)
+  connect/nc_memory.c
   connect/nc_read.c
   connect/nc_servers.c
   connect/nc_profile.c
+  connect/nc_hpke.c
   connect/nc_requests.c
   connect/nc_salt.c
   connect/nc_outbox.c
@@ -227,14 +231,15 @@ sources=(
   # below, since the shipped module now calls it.
   connect/nc_state.c
   connect/nc_jsjson.c
-  # message codecs, verbatim (NC-1, NC-1b)
-  $root/messenger/codec/contact_request_codec.c
+  # message codecs, verbatim (NC-1, NC-1b). The contact request codec, the
+  # salt agreement codec and the KEM-wrap codec are NOT here since the
+  # contact request privacy change (docs/plans/approved/2026-12-23-contact-
+  # request-privacy.md 4.1): connect/nc_requests.c and nc_salt.c use the HPKE
+  # seal of connect/nc_hpke.c; the three codecs stay unchanged for the old app.
   $root/messenger/codec/contactlist_codec.c
   $root/messenger/codec/dm_outbox_codec.c
   $root/messenger/codec/offline_queue_codec.c
-  $root/messenger/codec/salt_agreement_codec.c
   $root/messenger/codec/seal_multi_codec.c
-  $root/messenger/codec/gek_wrap_codec.c
   # Seal decode / authorship, Anchor record codec (compiled as-is)
   $root/messenger/dna_api.c
   $root/messenger/dht/client/dna_profile.c
@@ -477,7 +482,7 @@ exports_common=(
   # fail_rc / fail_host); synchronous, like nc_error
   nc_error nc_error_busy nc_result nc_words_alloc nc_unlock
   nc_profile_get nc_profile_load nc_profile_update
-  nc_requests_get nc_request_new nc_request_approve nc_request_withdraw
+  nc_requests_get nc_request_new nc_request_approve nc_request_withdraw nc_request_own
   nc_salt_get nc_salt_pick nc_salt_reconcile
   # nc_own_set: what the page knows about the own account (named, own profile
   # number floor) before the writes of profile, contact list and groups.
@@ -539,7 +544,12 @@ exports_test=(nsw_test_random_buf nsw_test_random_load nsw_test_pins_tuple nsw_t
   # P1 rules' vector entry (connect/nc_wasm.c, compiled only with
   # NODUS_SEND_TEST_FIXED_RANDOM; test/connect-rules-vectors.test.js).
   # Synchronous, no network, no session.
-  nc_rule_in_alloc nc_rule_test)
+  nc_rule_in_alloc nc_rule_test
+  # makes one coming request for memory fail, and the count of the failed
+  # ones (connect/nc_memory.c, same condition;
+  # test/connect-memory-wasm.test.js); the answer of a request write that
+  # ended in a call that lost memory (connect/nc_wasm.c, same condition)
+  nc_test_fail_malloc nc_test_memory_failures nc_test_req_answer)
 
 join_exports() {
   local out="" name
@@ -625,5 +635,56 @@ else
     -sSTACK_SIZE=1048576 -sINITIAL_MEMORY=67108864 \
     -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=268435456 \
     -o "$out/test-kad-record.cjs"
+  # The seal test of contact requests and agreement records (connect/tests/
+  # test_nc_seal.c: T-1 the outside vector A.2, T-2 to T-5 the oracle's
+  # vectors), the same program as the native one, in the browser module's
+  # code: this checks that the wasm build has HMAC-SHA384 and AES-GCM and gives
+  # the same bytes. nc_hpke.c, nc_requests.c and nc_salt.c are compiled again
+  # WITH -DNC_HPKE_TEST (the test-only entries) and replace the shipped
+  # objects of those three files in this one link; the three old codecs are
+  # linked here only (T-4, T-5). Reads the two fixtures from the tree
+  # (NODERAWFS). test/connect-seal-wasm.test.js runs it.
+  seal_flags=(-c -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Werror -DNC_HPKE_TEST
+    -I$root/nodus/include -I$root/nodus/src -I$root/shared -I$root/dnac/include
+    -I"$work/inc" -I"$OPENSSL_WASM_PREFIX/include" -I$root/messenger -I$root/messenger/include
+    -Iconnect -I"$JSONC_WASM_PREFIX/include")
+  seal_objs=()
+  for src in connect/nc_hpke.c connect/nc_requests.c connect/nc_salt.c \
+             $root/messenger/codec/contact_request_codec.c \
+             $root/messenger/codec/salt_agreement_codec.c \
+             $root/messenger/codec/gek_wrap_codec.c; do
+    obj="$work/seal-$(basename "$src" .c).o"
+    "$EMCC_BIN" "${seal_flags[@]}" "$src" -o "$obj"
+    seal_objs+=("$obj")
+  done
+  "$EMCC_BIN" "${seal_flags[@]}" \
+    -DSEAL_KAT="\"$root/web-wallet/test/fixtures/connect_seal_kat.json\"" \
+    -DSEAL_A2="\"$root/web-wallet/test/fixtures/hpke_mlkem1024_a2.json\"" \
+    connect/tests/test_nc_seal.c -o "$work/test_nc_seal.o"
+  rest=()
+  for obj in "$work"/obj-NODUS_SEND_RELEASE-node/*.o; do
+    case "$(basename "$obj")" in
+      connect_nc_hpke_c.o|connect_nc_requests_c.o|connect_nc_salt_c.o) ;;
+      *) rest+=("$obj") ;;
+    esac
+  done
+  "$EMCC_BIN" -O2 -Werror "$work/test_nc_seal.o" "${seal_objs[@]}" "${rest[@]}" \
+    "$JSONC_WASM_PREFIX/lib/libjson-c.a" "$OPENSSL_WASM_PREFIX/lib/libcrypto.a" \
+    -sENVIRONMENT=node -sEXIT_RUNTIME=1 -sNODERAWFS=1 \
+    -sSTACK_SIZE=1048576 -sINITIAL_MEMORY=67108864 \
+    -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=268435456 \
+    -o "$out/test-nc-seal.cjs"
+  # The ML-KEM intermediate arrays are cleared in the module's code
+  # (connect/tests/test_kem_wipe_wasm.c): searches the whole linear memory. All
+  # objects are the shipped ones. test/connect-seal-wasm.test.js runs it.
+  "$EMCC_BIN" -c -O2 -std=gnu11 -Wall -Wextra -Werror -I$root/shared \
+    connect/tests/test_kem_wipe_wasm.c -o "$work/test_kem_wipe_wasm.o"
+  "$EMCC_BIN" -O2 -Werror "$work/test_kem_wipe_wasm.o" \
+    "$work"/obj-NODUS_SEND_RELEASE-node/*.o \
+    "$JSONC_WASM_PREFIX/lib/libjson-c.a" "$OPENSSL_WASM_PREFIX/lib/libcrypto.a" \
+    -sENVIRONMENT=node -sEXIT_RUNTIME=1 \
+    -sSTACK_SIZE=1048576 -sINITIAL_MEMORY=67108864 \
+    -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=268435456 \
+    -o "$out/test-kem-wipe.cjs"
   ls -l "$out"
 fi

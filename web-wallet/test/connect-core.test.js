@@ -7,7 +7,7 @@
 // session_ok).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createNodusConnectCore } from '../src/connect/core.js';
+import { createNodusConnectCore, REQUEST_STATUS_TEXT } from '../src/connect/core.js';
 
 const FP = 'ab'.repeat(64), OTHER = 'cd'.repeat(64);
 
@@ -303,4 +303,140 @@ test('core: a day answer carries each message\'s kind; unknown kinds map to chat
   await core.unlock({ words: new TextEncoder().encode('alpha beta gamma') });
   const r = await core.outboxFetchDay(OTHER, SALT, '20368');
   assert.deepEqual(r.messages.map(m => m.kind), ['reaction', 'delete', 'chat', 'chat']);
+});
+
+// ── contact request privacy (plan 2026-12-23-contact-request-privacy.md, T-9, D-3) ──
+// The three request writes (send, accept, withdraw) answer with a status; the core
+// turns every status but 'sent' into an Error with its own screen text, the status,
+// `nothingSent` and, for 'busy', the busy mark. Against a fake module that gives
+// the status the test names: this proves the JS mapping and its refusals, nothing
+// about what the real module answers (connect/tests, browser-connect-node.js).
+// How it could pass falsely: most checks compare with REQUEST_STATUS_TEXT's own
+// export, so a wrong sentence would pass them; the literal sentences of the plan
+// (4.2) are pinned once, in the first test below. `nothingSent` without a stage
+// is the uncertain reading for 'busy' by design (core.js nothingSent).
+const REQUEST_A = 'ab'.repeat(64), ANSWERED = '33'.repeat(32), OWN_SALT = '44'.repeat(32), ZERO_SALT = '00'.repeat(32);
+async function requestCore(answer) {
+  const { nodus, calls } = fakeDaysNodus({ nc_unlock: { fingerprint: FP, fresh: false },
+    nc_request_new: answer, nc_request_approve: answer, nc_request_withdraw: answer, nc_requests_get: answer, nc_request_own: answer });
+  const core = createNodusConnectCore({ nodus });
+  await core.unlock({ words: new TextEncoder().encode('alpha beta gamma') });
+  return { core, calls };
+}
+const SEND_STATUSES = ['no_key', 'unreadable', 'busy', 'clock', 'not_sent', 'not_confirmed'];
+// Nothing left the device for these, whatever the stage; 'busy' depends on the stage, and
+// 'not_confirmed' never does.
+const NOTHING_SENT = ['no_key', 'unreadable', 'clock', 'not_sent'];
+
+test('core: the status texts are the plan\'s sentences', () => {
+  assert.deepEqual({ ...REQUEST_STATUS_TEXT }, {
+    no_key: "Nodus Connect could not find this person's encryption key on the network, so nothing was sent. Ask them to open Messages once, then try again.",
+    unreadable: "This person's account could not be read right now. Nothing was sent. Try again in a minute.",
+    busy: 'The network is busy right now. Try again in a few seconds.',
+    clock: 'Check the clock of this device. It is set too far ahead, so the network refused this. Nothing was lost.',
+    not_sent: 'Nothing was sent. Try again in a minute.',
+    not_confirmed: 'The network did not confirm this. It may or may not have arrived. Try again in a minute; sending again replaces it.'
+  });
+});
+
+// core.js repeats the busy text rather than import the wallet client (it stays
+// free of it); this pins the two to each other.
+test('core: the busy text of a request status is the wallet client\'s NODUS_BUSY_TEXT', async () => {
+  const { NODUS_BUSY_TEXT } = await import('../src/nodus/client.js');
+  assert.equal(REQUEST_STATUS_TEXT.busy, NODUS_BUSY_TEXT);
+});
+
+test('core: requestSend returns the salt on "sent" and throws every other status with its own text', async () => {
+  const sent = await requestCore({ status: 'sent', salt: OWN_SALT });
+  const ok = await sent.core.requestSend(REQUEST_A, 'hello');
+  assert.equal(ok.status, 'sent'); assert.equal(ok.salt, OWN_SALT);
+  assert.deepEqual(sent.calls.find(c => c.name === 'nc_request_new').args, [REQUEST_A, 'hello']);
+  for (const status of SEND_STATUSES) {
+    const { core } = await requestCore({ status });
+    const error = await core.requestSend(REQUEST_A, 'x').then(() => null, e => e);
+    assert.ok(error, status);
+    assert.equal(error.message, REQUEST_STATUS_TEXT[status], status);
+    assert.equal(error.requestStatus, status);
+    assert.equal(error.busy === true, status === 'busy', 'only busy carries the busy mark');
+    assert.equal(error.nothingSent, NOTHING_SENT.includes(status), `${status}: nothing left this device`);
+  }
+});
+
+test('core: an unknown, missing or non-text status is an error, never a success', async () => {
+  for (const answer of [{ status: 'stored' }, { status: '' }, { status: 5 }, { status: null }, { salt: OWN_SALT }, {}]) {
+    const { core } = await requestCore(answer);
+    for (const call of [() => core.requestSend(REQUEST_A, 'x'), () => core.requestAccept(REQUEST_A, OWN_SALT, ANSWERED), () => core.requestCancel(REQUEST_A)]) {
+      const error = await call().then(() => null, e => e);
+      assert.ok(error, JSON.stringify(answer));
+      assert.match(error.message, /unknown answer/);
+      assert.equal(error.requestStatus, undefined, 'it is not one of the screen statuses');
+    }
+  }
+});
+
+test('core: requestSend refuses a note with a zero character or over 255 bytes before the module is called', async () => {
+  const { core, calls } = await requestCore({ status: 'sent', salt: OWN_SALT });
+  await assert.rejects(core.requestSend(REQUEST_A, 'a\u0000b'), /zero character/);
+  await assert.rejects(core.requestSend(REQUEST_A, 'é'.repeat(128)), /too long/);          // 256 bytes
+  assert.equal((await core.requestSend(REQUEST_A, 'é'.repeat(127) + 'a')).status, 'sent'); // 255 bytes
+  assert.equal(calls.filter(c => c.name === 'nc_request_new').length, 1, 'only the valid note reached the module');
+});
+
+test('core: requestAccept passes the salt and the answered salt, refuses a missing or zero one, and says whether anything was sent', async () => {
+  const { core, calls } = await requestCore({ status: 'sent' });
+  assert.equal((await core.requestAccept(REQUEST_A, OWN_SALT, ANSWERED)).status, 'sent');
+  const call = calls.find(c => c.name === 'nc_request_approve');
+  assert.deepEqual(call.args, [REQUEST_A, OWN_SALT, ANSWERED]);
+  assert.deepEqual(call.types, ['string', 'string', 'string']);
+  const before = calls.length;
+  for (const [salt, answers] of [[null, ANSWERED], ['', ANSWERED], [undefined, ANSWERED], [OWN_SALT, null], [OWN_SALT, undefined], [OWN_SALT, ''], [ZERO_SALT, ANSWERED], [OWN_SALT, ZERO_SALT], ['AB'.repeat(32), ANSWERED], [OWN_SALT, 'ab']]) {
+    await assert.rejects(core.requestAccept(REQUEST_A, salt, answers), /Invalid salt/, `${salt} / ${answers}`);
+  }
+  assert.equal(calls.length, before, 'a refused value never reached the module');
+  // The stage tells "busy" from the key lookup (nothing sent) from "busy" from the store (uncertain).
+  const key = await requestCore({ status: 'busy', stage: 'key' });
+  assert.equal((await key.core.requestAccept(REQUEST_A, OWN_SALT, ANSWERED).catch(e => e)).nothingSent, true);
+  const store = await requestCore({ status: 'busy', stage: 'store' });
+  const busy = await store.core.requestAccept(REQUEST_A, OWN_SALT, ANSWERED).catch(e => e);
+  assert.equal(busy.nothingSent, false); assert.equal(busy.busy, true);
+  const noStage = await requestCore({ status: 'busy' });
+  assert.equal((await noStage.core.requestAccept(REQUEST_A, OWN_SALT, ANSWERED).catch(e => e)).nothingSent, false, 'without a stage the attempt counts as uncertain');
+  for (const status of SEND_STATUSES) {
+    const { core: c } = await requestCore({ status, stage: status === 'no_key' || status === 'unreadable' ? 'key' : 'store' });
+    const error = await c.requestAccept(REQUEST_A, OWN_SALT, ANSWERED).catch(e => e);
+    assert.equal(error.requestStatus, status);
+    assert.equal(error.nothingSent, NOTHING_SENT.includes(status), `${status} (a store stage for busy: uncertain)`);
+  }
+});
+
+test('core: requestCancel knows only the statuses a withdrawal can end with', async () => {
+  const { core, calls } = await requestCore({ status: 'sent', nothing: true });
+  assert.equal((await core.requestCancel(REQUEST_A)).status, 'sent');
+  assert.deepEqual(calls.find(c => c.name === 'nc_request_withdraw').args, [REQUEST_A]);
+  for (const status of ['busy', 'clock', 'not_sent', 'not_confirmed']) {
+    const c = await requestCore({ status });
+    const error = await c.core.requestCancel(REQUEST_A).catch(e => e);
+    assert.equal(error.message, REQUEST_STATUS_TEXT[status], status);
+    assert.equal(error.requestStatus, status);
+  }
+  // A withdrawal looks no key up: these two are not its answers.
+  for (const status of ['no_key', 'unreadable']) {
+    const c = await requestCore({ status });
+    assert.match((await c.core.requestCancel(REQUEST_A).catch(e => e)).message, /unknown answer/, status);
+  }
+});
+
+test('core: requestsFetch keeps `answers` and lists the old-format writers; requestOwn gives the format', async () => {
+  const old = 'cd'.repeat(64);
+  const answer = { outcome: 'found', why: 'none', next: null, old_format: [old, 'not a fingerprint', 5, old.toUpperCase()],
+    requests: [{ sender: REQUEST_A, message: 'Contact request accepted', timestamp: '1', expiry: '2', salt: OWN_SALT, answers: ANSWERED, acceptance: true }] };
+  const { core } = await requestCore(answer);
+  const box = await core.requestsFetch();
+  assert.equal(box.requests[0].answers, ANSWERED);
+  assert.deepEqual(box.oldFormat, [old], 'only well-formed lowercase fingerprints');
+  const plain = await (await requestCore({ outcome: 'found', next: null, requests: [] })).core.requestsFetch();
+  assert.deepEqual(plain.oldFormat, [], 'a box without old-format entries lists none');
+  const own = await requestCore({ outcome: 'found', why: 'none', format: 'old', secret: 'x' });
+  assert.deepEqual(await own.core.requestOwn(REQUEST_A).then(({ generation, requestId, ...r }) => r), { outcome: 'found', why: 'none', format: 'old' });
+  assert.deepEqual(own.calls.find(c => c.name === 'nc_request_own').args, [REQUEST_A]);
 });

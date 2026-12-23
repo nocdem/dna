@@ -6,6 +6,7 @@
 #include "cbd.h"
 #include "symmetric.h"
 #include "verify.h"
+#include "crypto/utils/qgp_platform.h"  /* qgp_secure_memzero */
 
 /*************************************************
 * Name:        poly_compress
@@ -68,6 +69,8 @@ void poly_compress(uint8_t r[KYBER_POLYCOMPRESSEDBYTES], const poly *a)
 #else
 #error "KYBER_POLYCOMPRESSEDBYTES needs to be in {128, 160}"
 #endif
+
+  qgp_secure_memzero(t, sizeof(t));
 }
 
 /*************************************************
@@ -227,6 +230,7 @@ void poly_getnoise_eta1(poly *r, const uint8_t seed[KYBER_SYMBYTES], uint8_t non
   uint8_t buf[KYBER_ETA1*KYBER_N/4];
   prf(buf, sizeof(buf), seed, nonce);
   poly_cbd_eta1(r, buf);
+  qgp_secure_memzero(buf, sizeof(buf));
 }
 
 /*************************************************
@@ -246,6 +250,7 @@ void poly_getnoise_eta2(poly *r, const uint8_t seed[KYBER_SYMBYTES], uint8_t non
   uint8_t buf[KYBER_ETA2*KYBER_N/4];
   prf(buf, sizeof(buf), seed, nonce);
   poly_cbd_eta2(r, buf);
+  qgp_secure_memzero(buf, sizeof(buf));
 }
 
 

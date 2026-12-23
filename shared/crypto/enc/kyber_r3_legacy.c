@@ -1,6 +1,9 @@
 /* Kyber round-3 (pre-FIPS-203) — LEGACY. See kyber_r3_legacy.h for what this
  * is and why it exists. Every function body below is a verbatim transplant
- * of commit c86cad72's kem/kem.c + kyber_deterministic.c, re-hosted on the
+ * of commit c86cad72's kem/kem.c + kyber_deterministic.c, with one added
+ * difference: qgp_secure_memzero calls that clear the intermediate arrays
+ * before each function returns (same purpose and same change as in kem/;
+ * no result byte changes). It is re-hosted on the
  * new std@d5b791c K-PKE primitives (gen_matrix, poly_getnoise_eta1,
  * polyvec_ntt/basemul_acc_montgomery/add/reduce/tobytes, indcpa_enc,
  * indcpa_dec, verify, cmov) — no poly/ntt/indcpa code is duplicated here.
@@ -18,6 +21,7 @@
 #include "crypto/enc/kem/verify.h"      /* verify, cmov */
 #include "crypto/enc/kem/fips202.h"     /* namespaced shake256, for r3_kdf */
 #include "crypto/utils/qgp_random.h"    /* qgp_randombytes */
+#include "crypto/utils/qgp_platform.h"  /* qgp_secure_memzero */
 
 #include <string.h>
 
@@ -81,6 +85,11 @@ static void r3_indcpa_keypair_derand(uint8_t pk[KYBER_INDCPA_PUBLICKEYBYTES],
      * there — reproduced here since it is not exported) */
     polyvec_tobytes(pk, &pkpv);
     memcpy(pk + KYBER_POLYVECBYTES, publicseed, KYBER_SYMBYTES);
+
+    qgp_secure_memzero(buf, sizeof(buf));
+    qgp_secure_memzero(&e, sizeof(e));
+    qgp_secure_memzero(&pkpv, sizeof(pkpv));
+    qgp_secure_memzero(&skpv, sizeof(skpv));
 }
 
 int kyber_r3_keypair(uint8_t pk[KYBER_R3_PUBLICKEYBYTES],
@@ -93,9 +102,12 @@ int kyber_r3_keypair(uint8_t pk[KYBER_R3_PUBLICKEYBYTES],
 
     /* old kem.c crypto_kem_keypair -> indcpa_keypair drew its own random d
      * internally; here that draw is explicit, feeding the same derand core. */
-    if (qgp_randombytes(d, KYBER_SYMBYTES) != 0)
+    if (qgp_randombytes(d, KYBER_SYMBYTES) != 0) {
+        qgp_secure_memzero(d, sizeof(d));
         return -1;
+    }
     r3_indcpa_keypair_derand(pk, sk, d);
+    qgp_secure_memzero(d, sizeof(d));
 
     memcpy(sk + KYBER_INDCPA_SECRETKEYBYTES, pk, KYBER_INDCPA_PUBLICKEYBYTES);
     hash_h(sk + KYBER_SECRETKEYBYTES - 2 * KYBER_SYMBYTES, pk, KYBER_PUBLICKEYBYTES);
@@ -135,8 +147,10 @@ int kyber_r3_encapsulate(uint8_t ct[KYBER_R3_CIPHERTEXTBYTES],
     if (!ct || !ss || !pk)
         return -1;
 
-    if (qgp_randombytes(buf, KYBER_SYMBYTES) != 0)
+    if (qgp_randombytes(buf, KYBER_SYMBYTES) != 0) {
+        qgp_secure_memzero(buf, sizeof(buf));
         return -1;
+    }
     /* Don't release system RNG output — old kem.c:63 (F2: round-3 pre-hashes
      * the encaps randomness; FIPS 203 uses m directly, App. C.1 point 3). */
     hash_h(buf, buf, KYBER_SYMBYTES);
@@ -153,6 +167,9 @@ int kyber_r3_encapsulate(uint8_t ct[KYBER_R3_CIPHERTEXTBYTES],
     /* F3: round-3's final KDF — FIPS 203 has no equivalent step (App. C.1
      * point 2: the shared secret is G's first half, K, directly). */
     r3_kdf(ss, kr, 2 * KYBER_SYMBYTES);
+
+    qgp_secure_memzero(buf, sizeof(buf));
+    qgp_secure_memzero(kr, sizeof(kr));
     return 0;
 }
 
@@ -192,5 +209,9 @@ int kyber_r3_decapsulate(uint8_t ss[KYBER_R3_SHAREDSECRETBYTES],
      * path (kr already holds z||H(c) on failure thanks to cmov above) — NOT
      * FIPS 203's separate J(z||c) function (kem/symmetric.h rkprf). */
     r3_kdf(ss, kr, 2 * KYBER_SYMBYTES);
+
+    qgp_secure_memzero(buf, sizeof(buf));
+    qgp_secure_memzero(kr, sizeof(kr));
+    qgp_secure_memzero(cmp, sizeof(cmp));
     return 0;
 }

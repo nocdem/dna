@@ -8,15 +8,13 @@
  *       different identity. SELF-CONSISTENT ONLY: this is not design D1 —
  *       D1 needs an expected fingerprint produced by the NATIVE app binary
  *       and stored in a file, which this package does not have.
- *   Q1  A v2 request (with salt) built by nc_request_build passes the
- *       codec's dht_deserialize_contact_request plus mirrored fingerprint
- *       and ML-DSA-87 signature checks over
- *       dht_contact_request_signing_preimage, with sender, version, message
- *       and salt intact. Q1-Q3/Q5 do not call dht_verify_contact_request:
- *       its expiry check reads the wall clock (W-33).
- *   Q2  Without salt the request is v1 and passes the same checks.
- *   Q3  The ACCEPT (F3) carries exactly "Contact request accepted" and the
- *       echoed salt (dna_engine_contacts.c CONTACT_ACCEPTED_MSG / approve).
+ *   Q1  (replaced, plan 2026-12-23-contact-request-privacy T-6) A request
+ *       built by nc_request_build is sealed to B: B opens it with the
+ *       record's writer as the sender; note, salt and time are intact.
+ *   Q2  An empty note gives the same constant length; time 0 is refused.
+ *   Q3  The acceptance carries the fixed text "Contact request accepted", the
+ *       salt and the salt of the request it answers; Q3b (D-1): a request
+ *       whose note is that text stays a request (the kind byte decides).
  *   Q4  A message longer than 255 bytes or a malformed recipient is refused
  *       before any signing.
  *   O1  An outbox blob built by A for B (B's record has ML-KEM) uses alg 3
@@ -27,24 +25,16 @@
  *   O2  B's record without ML-KEM -> alg 2 (round-3), still decryptable.
  *   O3  The same Seal checked against another identity's key fails the
  *       authorship gate (nc_outbox_fetch_day would drop it).
- *   Q5  The request signature verifies over dht_contact_request_signing_
- *       preimage (NC-1b) of the decoded request — the app's own preimage —
- *       and not over a one-byte change of it.
- *   S5  nc_salt_build gives a v1 packet (PACKET_TOTAL_SIZE), signed by A,
- *       whose B entry B's round-3 key alone unwraps to the salt (the app's
- *       salt_agreement_fetch has no ML-KEM key).
- *   S6  A third identity neither verifies it nor finds an entry.
- *   S7  nc_salt_packet_check accepts the genuine (A,B) v1 packet for A
- *       reading with peer B, and returns the salt.
- *   S8  A packet A signed for (A,Y), read by A at the (A,B) key: its
- *       signature verifies and A's entry unwraps (shown with the codec —
- *       the native reader would accept it), but nc_salt_packet_check
- *       returns WRONG_PAIR and no salt (the F2 pair binding).
- *   S9  From B's side: (A,B) accepted, (A,Y) WRONG_PAIR.
- *   S10 v2 packets (the codec builder, ML-KEM entries — the other entry
- *       offset): salt_agreement_packet_entry_fps gives {A,B}; (A,B)
- *       accepted, (A,Y) WRONG_PAIR.
- *   S11 salt_agreement_packet_entry_fps refuses a short v2 packet.
+ *   Q5  The writer is part of what is sealed: the same body read under another
+ *       writer is refused; a changed bit is refused.
+ *   S5  (replaced) nc_salt_build gives a 3,248-byte record under the tag
+ *       NDS.CSAL.v3.
+ *   S7  Both parties open it: the writer by its own seal, the other party by
+ *       the second one.
+ *   S8  The record A wrote for (A,Y) read by B as the record of (A,B): refused.
+ *   S9-S11 A writer that is neither of the two, the reader named as the writer
+ *       of its contact's record, and one byte short: refused / BAD_SIZE.
+ *       (The byte-level cases are test_nc_seal.)
  *   L8  nc_contactlist_build, read the way dht_contactlist_fetch does with
  *       the codec + dna_api only: CLST v2 header, expiry = ts + 7 days,
  *       self-Seal opens with A's round-3 key, authorship A, entries and
@@ -58,22 +48,18 @@
  * What it requires: the native build of web-wallet/connect/tests; no
  * environment, no port.
  * What it leaves behind: nothing.
- * How it can lie: Q1-Q3/Q5 do not call dht_verify_contact_request, whose
- * expiry check reads the wall clock (W-33). decode_verify mirrors its
- * magic and version-range checks as well as its fingerprint and ML-DSA-87
- * signature steps over dht_contact_request_signing_preimage, so they can
- * falsely pass if the verifier gains or changes a check this test does not
- * mirror. Expiry is not checked here at all. The shared C
- * paths prove the web core and the codecs agree with each other, not that
- * the frozen app (an older binary) reads these bytes — that is NC-3's test
- * against real app records. S7-S11 check the pure per-packet function; the
- * DHT replay itself (P re-publishing the bytes under its own owner at
- * key(A,P)) is not modelled — nc_salt_read feeds every value that passed
- * the DHT owner check to the same function. Y's entry is wrapped to B's
- * KEM keys (C has none); only Y's fingerprint is read by the pair check.
+ * How it can lie: the request and agreement formats are this core's own
+ * (HPKE, section 5 of the plan); these cases prove the builder and the reader
+ * agree with each other and refuse what they should; the oracle's vectors are
+ * test_nc_seal. S7-S11 check the pure per-record function; the DHT replay
+ * itself (a record re-published under another owner) is not modelled —
+ * nc_salt_read feeds every value that passed the DHT owner check to the same
+ * function, with the record's writer. Y is B's key set with another
+ * fingerprint: only the fingerprint is read by the binding.
  */
 
 #include "nc_core.h"
+#include "nc_hpke.h"
 #include "dht/shared/dht_contact_request.h"
 #include "dht/shared/dht_offline_queue.h"
 #include "dht/client/dht_contactlist.h"
@@ -133,192 +119,114 @@ static void test_keys(void) {
     if (again) { nc_keys_wipe(again); free(again); }
 }
 
-static int decode_verify(const uint8_t *b, size_t n, dht_contact_request_t *out) {
-    memset(out, 0, sizeof(*out));
-    if (dht_deserialize_contact_request(b, n, out) != 0 ||
-        out->magic != DHT_CONTACT_REQUEST_MAGIC ||
-        out->version < DHT_CONTACT_REQUEST_VERSION ||
-        out->version > DHT_CONTACT_REQUEST_VERSION_SALT) {
-        return -1;
-    }
-    char fp[NC_FP_HEX_LEN + 1];
-    uint8_t *pre = NULL;
-    size_t pre_len = 0;
-    int ok = qgp_sha3_512_fingerprint(out->sender_dilithium_pubkey,
-                                     QGP_DSA87_PUBLICKEYBYTES, fp) == 0 &&
-             strcmp(fp, out->sender_fingerprint) == 0 &&
-             dht_contact_request_signing_preimage(out, &pre, &pre_len) == 0 &&
-             qgp_dsa87_verify(out->signature, out->signature_len, pre, pre_len,
-                              out->sender_dilithium_pubkey) == 0;
-    free(pre);
-    return ok ? 0 : -1;
-}
-
+/* Q1 to Q5 of the old format are replaced (plan 2026-12-23-contact-request-
+ * privacy, T-6): the body is an HPKE seal of a constant plaintext, built
+ * and read through nc_request_build / nc_request_open. The byte-level cases
+ * (every field, every rule, the old formats) are test_nc_seal; here the
+ * builder rules. */
 static void test_requests(void) {
-    dht_contact_request_t *r = calloc(1, sizeof(*r));
-    uint8_t salt[NC_SALT_LEN];
-    for (int i = 0; i < NC_SALT_LEN; i++) salt[i] = (uint8_t)(i * 7 + 1);
+    uint8_t salt[NC_SALT_LEN], ans[NC_SALT_LEN];
+    for (int i = 0; i < NC_SALT_LEN; i++) { salt[i] = (uint8_t)(i * 7 + 1); ans[i] = (uint8_t)(i * 5 + 3); }
     uint8_t *bytes = NULL;
     size_t len = 0;
-
-    /* The builder takes the caller's time (nc_ctx_t now, Kurultay #17
-     * item 5); 0 is refused. The codec verify reads the wall clock and
-     * is not called here (W-33). */
     const uint64_t NOW = 1791500000u;
-    int rc = nc_request_build(A, B->fp, "hi there", salt, NOW, &bytes, &len);
-    CHECK(rc == 0 && decode_verify(bytes, len, r) == 0 &&
-          r->timestamp == NOW && r->expiry == NOW + DHT_CONTACT_REQUEST_DEFAULT_TTL &&
-          strcmp(r->sender_fingerprint, A->fp) == 0 &&
-          r->version == DHT_CONTACT_REQUEST_VERSION_SALT && r->has_dht_salt &&
-          memcmp(r->dht_salt, salt, NC_SALT_LEN) == 0 &&
-          strcmp(r->message, "hi there") == 0 && r->sender_name[0] == '\0',
-          "Q1 v2 request passes the codec's deserialize + fingerprint + signature check");
+    nodus_key_t ka, kb;
+    nc_fp_parse(A->fp, &ka);
+    nc_fp_parse(B->fp, &kb);
+    nc_request_t q;
+
+    /* Q1: a request, with its note, salt and time; 1,929 bytes under the tag */
+    int rc = nc_request_build(A, B->fp, B->mlkem_pk, NC_REQ_KIND_REQUEST, "hi there", salt, NULL, NOW, &bytes, &len);
+    CHECK(rc == NC_OK && len == NC_REQ_BODY_LEN && memcmp(bytes, NC_HPKE_TAG_CREQ, NC_HPKE_TAG_BYTES) == 0 &&
+          nc_request_open(B, &ka, bytes, len, &q) == NC_REQ_OPEN_OK && !q.is_acceptance &&
+          q.timestamp == NOW && strcmp(q.sender_fp, A->fp) == 0 && q.has_salt &&
+          memcmp(q.salt, salt, NC_SALT_LEN) == 0 && strcmp(q.message, "hi there") == 0 &&
+          q.sender_name[0] == '\0' && !q.has_answers,
+          "Q1 request: sealed to B, B opens it; sender = the record's writer, note, salt and time intact");
     free(bytes); bytes = NULL;
 
-    rc = nc_request_build(A, B->fp, NULL, NULL, NOW, &bytes, &len);
-    CHECK(rc == 0 && decode_verify(bytes, len, r) == 0 &&
-          r->version == DHT_CONTACT_REQUEST_VERSION && !r->has_dht_salt &&
-          r->message[0] == '\0', "Q2 v1 request (no salt) verifies");
+    /* Q2: an empty note; the length of the body does not change with it */
+    rc = nc_request_build(A, B->fp, B->mlkem_pk, NC_REQ_KIND_REQUEST, NULL, salt, NULL, NOW, &bytes, &len);
+    CHECK(rc == NC_OK && len == NC_REQ_BODY_LEN && nc_request_open(B, &ka, bytes, len, &q) == NC_REQ_OPEN_OK &&
+          q.message[0] == '\0', "Q2 an empty note: the same constant length");
     free(bytes); bytes = NULL;
-    CHECK(nc_request_build(A, B->fp, NULL, NULL, 0, &bytes, &len) == NC_ERR_ARG && !bytes,
+    CHECK(nc_request_build(A, B->fp, B->mlkem_pk, NC_REQ_KIND_REQUEST, NULL, salt, NULL, 0, &bytes, &len) == NC_ERR_ARG && !bytes,
           "Q2b no time given (0) -> refused, never a 0 stamp");
 
-    rc = nc_request_build(B, A->fp, NC_CONTACT_ACCEPTED_MSG, salt, NOW, &bytes, &len);
-    CHECK(rc == 0 && decode_verify(bytes, len, r) == 0 &&
-          strcmp(r->message, "Contact request accepted") == 0 &&
-          memcmp(r->dht_salt, salt, NC_SALT_LEN) == 0 &&
-          strcmp(r->sender_fingerprint, B->fp) == 0,
-          "Q3 ACCEPT = the app's literal + the echoed salt (F3)");
+    /* Q3: the acceptance carries the fixed text and names the request it answers */
+    rc = nc_request_build(B, A->fp, A->mlkem_pk, NC_REQ_KIND_ACCEPT, NULL, salt, ans, NOW, &bytes, &len);
+    CHECK(rc == NC_OK && nc_request_open(A, &kb, bytes, len, &q) == NC_REQ_OPEN_OK && q.is_acceptance &&
+          strcmp(q.message, NC_CONTACT_ACCEPTED_MSG) == 0 && memcmp(q.salt, salt, NC_SALT_LEN) == 0 &&
+          q.has_answers && memcmp(q.answers, ans, NC_SALT_LEN) == 0 && strcmp(q.sender_fp, B->fp) == 0,
+          "Q3 acceptance: the fixed text, the salt, and the salt of the request it answers");
+    free(bytes); bytes = NULL;
+
+    /* D-1: a request whose note is exactly the acceptance text stays a request */
+    rc = nc_request_build(A, B->fp, B->mlkem_pk, NC_REQ_KIND_REQUEST, NC_CONTACT_ACCEPTED_MSG, salt, NULL, NOW, &bytes, &len);
+    CHECK(rc == NC_OK && nc_request_open(B, &ka, bytes, len, &q) == NC_REQ_OPEN_OK && !q.is_acceptance &&
+          !q.has_answers && strcmp(q.message, NC_CONTACT_ACCEPTED_MSG) == 0,
+          "Q3b D-1: a request with the note \"Contact request accepted\" is a request (the kind decides)");
     free(bytes); bytes = NULL;
 
     char longmsg[300];
     memset(longmsg, 'x', sizeof(longmsg) - 1);
     longmsg[sizeof(longmsg) - 1] = '\0';
-    CHECK(nc_request_build(A, B->fp, longmsg, NULL, NOW, &bytes, &len) == NC_ERR_ARG && !bytes &&
-          nc_request_build(A, "not-a-fingerprint", NULL, NULL, NOW, &bytes, &len) == NC_ERR_ARG,
-          "Q4 overlong message / bad recipient refused");
+    CHECK(nc_request_build(A, B->fp, B->mlkem_pk, NC_REQ_KIND_REQUEST, longmsg, salt, NULL, NOW, &bytes, &len) == NC_ERR_ARG && !bytes &&
+          nc_request_build(A, "not-a-fingerprint", B->mlkem_pk, NC_REQ_KIND_REQUEST, NULL, salt, NULL, NOW, &bytes, &len) == NC_ERR_ARG,
+          "Q4 overlong note / bad recipient refused");
 
-    /* Q5: the signature covers exactly dht_contact_request_signing_preimage
-     * of the decoded request — the bytes the app's send path signs. */
-    rc = nc_request_build(A, B->fp, "preimage", salt, NOW, &bytes, &len);
-    uint8_t *pre = NULL;
-    size_t pre_len = 0;
-    int ok = rc == 0 && decode_verify(bytes, len, r) == 0 &&
-             dht_contact_request_signing_preimage(r, &pre, &pre_len) == 0 &&
-             qgp_dsa87_verify(r->signature, r->signature_len, pre, pre_len,
-                              A->id.pk.bytes) == 0;
-    if (ok) {
-        pre[pre_len - 1] ^= 0x01;       /* last salt byte */
-        ok = qgp_dsa87_verify(r->signature, r->signature_len, pre, pre_len,
-                              A->id.pk.bytes) != 0;
-    }
-    CHECK(ok, "Q5 request signature = ML-DSA-87 over the codec's signing preimage");
-    free(pre);
+    /* Q5: the sender cannot be changed by the receiver of the bytes: the same
+     * body read under another writer does not open */
+    rc = nc_request_build(A, B->fp, B->mlkem_pk, NC_REQ_KIND_REQUEST, "preimage", salt, NULL, NOW, &bytes, &len);
+    CHECK(rc == NC_OK && nc_request_open(B, &ka, bytes, len, &q) == NC_REQ_OPEN_OK &&
+          nc_request_open(B, &kb, bytes, len, &q) == NC_REQ_OPEN_REFUSED,
+          "Q5 the writer is part of what is sealed: the same body under another writer is refused");
+    bytes[len - 1] ^= 0x01;
+    CHECK(nc_request_open(B, &ka, bytes, len, &q) == NC_REQ_OPEN_REFUSED,
+          "Q5b one changed bit of the tag is refused");
     free(bytes); bytes = NULL;
-    free(r);
 }
 
-static void test_salt_packet(void) {
-    nc_peer_t pb;
-    peer_from(B, true, &pb);            /* the peer's ML-KEM key is NOT used: v1 */
-    uint8_t salt[NC_SALT_LEN], got[NC_SALT_LEN], b_bin[FP_BIN_SIZE], c_bin[FP_BIN_SIZE];
-    for (int i = 0; i < NC_SALT_LEN; i++) salt[i] = (uint8_t)(0xA0 ^ i);
-    uint8_t *pkt = NULL;
-    size_t len = 0;
-    int rc = nc_salt_build(A, &pb, salt, &pkt, &len);
-    int ok = rc == 0 && len == PACKET_TOTAL_SIZE &&
-             pkt[0] == 0 && pkt[1] == SALT_AGREEMENT_VERSION &&
-             salt_agreement_packet_verify_signature(pkt, len, PACKET_DATA_SIZE,
-                                                    B->id.pk.bytes, A->id.pk.bytes) == 0 &&
-             salt_agreement_fp_hex_to_bin(B->fp, b_bin) == 0 &&
-             salt_agreement_packet_decrypt_salt(pkt, len, b_bin, B->kyber_sk, NULL, got) == 0 &&
-             memcmp(got, salt, NC_SALT_LEN) == 0;
-    CHECK(ok, "S5 salt packet: v1, signed by A, B unwraps it with its round-3 key alone");
-    if (rc == 0) {
-        char c_fp[NC_FP_HEX_LEN + 1];
-        qgp_sha3_512_fingerprint(C->pk.bytes, QGP_DSA87_PUBLICKEYBYTES, c_fp);
-        CHECK(salt_agreement_packet_verify_signature(pkt, len, PACKET_DATA_SIZE,
-                                                     C->pk.bytes, NULL) != 0 &&
-              salt_agreement_fp_hex_to_bin(c_fp, c_bin) == 0 &&
-              salt_agreement_packet_decrypt_salt(pkt, len, c_bin, B->kyber_sk, NULL, got) != 0,
-              "S6 a third identity: signature does not verify, no entry to unwrap");
-    }
-    free(pkt);
-}
-
-/* F2: a salt packet is bound to the pair it names. */
-static void test_salt_pair(void) {
-    nc_peer_t pb, y;
+/* The agreement record (plan 4.8, 5.6): built by A for the pair A, B; both
+ * parties open it; one built for another pair does not open under this one. */
+static void test_salt_record(void) {
+    nc_peer_t pa, pb, py;
+    peer_from(A, true, &pa);
     peer_from(B, true, &pb);
-    /* Y: a third identity. Only its fingerprint matters to the pair check;
-     * its entry is wrapped to B's KEM keys because C (a nodus identity) has
-     * none — nobody here needs to open Y's entry. */
-    memset(&y, 0, sizeof(y));
-    qgp_sha3_512_fingerprint(C->pk.bytes, QGP_DSA87_PUBLICKEYBYTES, y.fp);
-    memcpy(y.dsa_pk, C->pk.bytes, sizeof(y.dsa_pk));
-    memcpy(y.kyber_pk, B->kyber_pk, sizeof(y.kyber_pk));
-    memcpy(y.mlkem_pk, B->mlkem_pk, sizeof(y.mlkem_pk));
-    y.has_mlkem = true;
+    /* Y: a third party with an ML-KEM key (B's keys stand in for it; only its
+     * fingerprint differs, which is what the seals name) */
+    peer_from(B, true, &py);
+    qgp_sha3_512_fingerprint(C->pk.bytes, QGP_DSA87_PUBLICKEYBYTES, py.fp);
+    nodus_key_t ka, kb;
+    nc_fp_parse(A->fp, &ka);
+    nc_fp_parse(B->fp, &kb);
 
-    uint8_t s_ab[NC_SALT_LEN], s_ay[NC_SALT_LEN], got[NC_SALT_LEN], a_bin[FP_BIN_SIZE];
+    uint8_t s_ab[NC_SALT_LEN], s_ay[NC_SALT_LEN], got[NC_SALT_LEN];
     memset(s_ab, 0x1B, sizeof(s_ab));
     memset(s_ay, 0x7E, sizeof(s_ay));
-    int bins = salt_agreement_fp_hex_to_bin(A->fp, a_bin) == 0;
-    uint8_t *pkt_ab = NULL, *pkt_ay = NULL;
-    size_t len_ab = 0, len_ay = 0;
-    int rc = nc_salt_build(A, &pb, s_ab, &pkt_ab, &len_ab);
-    int rc2 = nc_salt_build(A, &y, s_ay, &pkt_ay, &len_ay);
-
-    CHECK(rc == 0 && nc_salt_packet_check(A, &pb, pkt_ab, len_ab, got) == NC_SALT_PKT_OK &&
-          memcmp(got, s_ab, NC_SALT_LEN) == 0,
-          "S7 genuine (A,B) v1 packet at key(A,B): accepted, salt unwrapped");
-
-    /* The packet A signed for (A,Y): A's signature verifies and A's own
-     * entry unwraps — the native reader would take it — but it names Y. */
-    int native_would = rc2 == 0 && bins &&
-        salt_agreement_packet_verify_signature(pkt_ay, len_ay, PACKET_DATA_SIZE,
-                                               A->id.pk.bytes, B->id.pk.bytes) == 0 &&
-        salt_agreement_packet_decrypt_salt(pkt_ay, len_ay, a_bin, A->kyber_sk, NULL, got) == 0;
-    CHECK(native_would &&
-          nc_salt_packet_check(A, &pb, pkt_ay, len_ay, got) == NC_SALT_PKT_WRONG_PAIR &&
+    uint8_t *rec_ab = NULL, *rec_ay = NULL;
+    size_t l_ab = 0, l_ay = 0;
+    int rc = nc_salt_build(A, &pb, s_ab, &rec_ab, &l_ab);
+    int rc2 = nc_salt_build(A, &py, s_ay, &rec_ay, &l_ay);
+    CHECK(rc == 0 && l_ab == NC_SALT_BODY_LEN && memcmp(rec_ab, NC_HPKE_TAG_CSAL, NC_HPKE_TAG_BYTES) == 0,
+          "S5 agreement record: 3,248 bytes under the tag NDS.CSAL.v3");
+    CHECK(nc_salt_packet_check(B, &pa, &ka, rec_ab, l_ab, got) == NC_SALT_PKT_OK && memcmp(got, s_ab, NC_SALT_LEN) == 0 &&
+          nc_salt_packet_check(A, &pb, &ka, rec_ab, l_ab, got) == NC_SALT_PKT_OK && memcmp(got, s_ab, NC_SALT_LEN) == 0,
+          "S7 both parties open the record: the writer by its own seal, the other party by the second");
+    /* a record A wrote for the pair A, Y, replayed at the key of A, B: the
+     * seals name Y; B's key does not even open the second one */
+    CHECK(rc2 == 0 && nc_salt_packet_check(B, &pa, &ka, rec_ay, l_ay, got) == NC_SALT_PKT_REFUSED &&
           memcmp(got, (uint8_t[NC_SALT_LEN]){0}, NC_SALT_LEN) == 0,
-          "S8 (A,Y) packet A signed, replayed at key(A,B): wrong_pair, no salt out");
-
-    /* The same from B's side: the genuine packet is accepted, the (A,Y)
-     * one (signed by B's peer A) is not. */
-    nc_peer_t pa;
-    peer_from(A, true, &pa);
-    CHECK(nc_salt_packet_check(B, &pa, pkt_ab, len_ab, got) == NC_SALT_PKT_OK &&
-          memcmp(got, s_ab, NC_SALT_LEN) == 0 &&
-          nc_salt_packet_check(B, &pa, pkt_ay, len_ay, got) == NC_SALT_PKT_WRONG_PAIR,
-          "S9 B reading from A: (A,B) accepted, (A,Y) wrong_pair");
-    free(pkt_ab);
-    free(pkt_ay);
-
-    /* v2 (ML-KEM entries, the other entry offset): the codec's builder. */
-    uint8_t *v2_ab = malloc(PACKET_TOTAL_SIZE_V2), *v2_ay = malloc(PACKET_TOTAL_SIZE_V2);
-    size_t l2_ab = 0, l2_ay = 0;
-    uint8_t e1[FP_BIN_SIZE], e2[FP_BIN_SIZE], b_bin[FP_BIN_SIZE];
-    int ok = v2_ab && v2_ay && bins &&
-        salt_agreement_build_packet(A->fp, B->fp, s_ab, A->kyber_pk, B->kyber_pk,
-                                    A->mlkem_pk, B->mlkem_pk, A->id.sk.bytes,
-                                    v2_ab, &l2_ab) == 0 &&
-        salt_agreement_build_packet(A->fp, y.fp, s_ay, A->kyber_pk, y.kyber_pk,
-                                    A->mlkem_pk, y.mlkem_pk, A->id.sk.bytes,
-                                    v2_ay, &l2_ay) == 0 &&
-        l2_ab == PACKET_TOTAL_SIZE_V2 &&
-        salt_agreement_packet_entry_fps(v2_ab, l2_ab, e1, e2) == 0 &&
-        salt_agreement_fp_hex_to_bin(B->fp, b_bin) == 0 &&
-        ((memcmp(e1, a_bin, FP_BIN_SIZE) == 0 && memcmp(e2, b_bin, FP_BIN_SIZE) == 0) ||
-         (memcmp(e1, b_bin, FP_BIN_SIZE) == 0 && memcmp(e2, a_bin, FP_BIN_SIZE) == 0)) &&
-        nc_salt_packet_check(A, &pb, v2_ab, l2_ab, got) == NC_SALT_PKT_OK &&
-        memcmp(got, s_ab, NC_SALT_LEN) == 0 &&
-        nc_salt_packet_check(A, &pb, v2_ay, l2_ay, got) == NC_SALT_PKT_WRONG_PAIR;
-    CHECK(ok, "S10 v2 packets: entry fps = {A,B}; (A,B) accepted, (A,Y) wrong_pair");
-    CHECK(salt_agreement_packet_entry_fps(v2_ab, PACKET_DATA_SIZE_V2 - 1, e1, e2) != 0,
-          "S11 entry fps refuse a packet shorter than its version's data part");
-    free(v2_ab);
-    free(v2_ay);
+          "S8 the record A wrote for (A,Y), read by B as the record of (A,B): refused, no salt out");
+    /* a writer that is neither of the two */
+    CHECK(nc_salt_packet_check(B, &pa, &(nodus_key_t){ 0 }, rec_ab, l_ab, got) == NC_SALT_PKT_REFUSED,
+          "S9 a writer that is neither the reader nor the contact: refused");
+    CHECK(nc_salt_packet_check(B, &pa, &kb, rec_ab, l_ab, got) == NC_SALT_PKT_REFUSED,
+          "S10 the reader named as the writer of a record its contact wrote: refused (the seal names the writer)");
+    CHECK(nc_salt_packet_check(B, &pa, &ka, rec_ab, l_ab - 1, got) == NC_SALT_PKT_BAD_SIZE,
+          "S11 one byte short: not the new format");
+    free(rec_ab);
+    free(rec_ay);
 }
 
 static void test_contactlist_blob(void) {
@@ -481,8 +389,7 @@ int main(void) {
     test_keys();
     test_requests();
     test_outbox();
-    test_salt_packet();
-    test_salt_pair();
+    test_salt_record();
     test_contactlist_blob();
     test_ack_value();
     nc_keys_wipe(A); nc_keys_wipe(B); nodus_identity_clear(C);

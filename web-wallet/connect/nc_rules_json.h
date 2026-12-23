@@ -40,6 +40,10 @@
  *   addDeclined {list, fp, nowSeconds}  undecline {list, fp}
  *   parseContactId {value}              requestRefusal {fp, opts}
  *   acceptanceMayAutoApprove {request, pendingOutgoing}   acceptedSalt {mine, request}
+ *   responseAnswers {mine, request}   true when mine.salt (64 lowercase hex,
+ *                    not all zero) equals request.answers: the acceptance
+ *                    answers the request saved with that pending entry
+ *                    (plan 4.4 rule 1); everything else false, never an error
  *   isDelivered {message}               messageStatus {message}
  *   publishedSeqs {messages, fp}        markPublished {messages, fp, set}
  *   markDelivered {messages, fp, ackTs, publishedBefore, nowSeconds}

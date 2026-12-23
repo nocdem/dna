@@ -4,6 +4,7 @@
 #include "params.h"
 #include "symmetric.h"
 #include "fips202.h"
+#include "crypto/utils/qgp_platform.h"  /* qgp_secure_memzero */
 
 /*************************************************
 * Name:        kyber_shake128_absorb
@@ -48,6 +49,7 @@ void kyber_shake256_prf(uint8_t *out, size_t outlen, const uint8_t key[KYBER_SYM
   extkey[KYBER_SYMBYTES] = nonce;
 
   shake256(out, outlen, extkey, sizeof(extkey));
+  qgp_secure_memzero(extkey, sizeof(extkey));
 }
 
 /*************************************************
@@ -70,4 +72,5 @@ void kyber_shake256_rkprf(uint8_t out[KYBER_SSBYTES], const uint8_t key[KYBER_SY
   shake256_absorb(&s, input, KYBER_CIPHERTEXTBYTES);
   shake256_finalize(&s);
   shake256_squeeze(out, KYBER_SSBYTES, &s);
+  qgp_secure_memzero(&s, sizeof(s));
 }

@@ -163,14 +163,22 @@ typedef struct { nc_elem_t elem; nc_val_t acceptance, message, sender; } nc_acce
 int nc_acceptance_may_auto_approve(const nc_accept_req_t *request, int pending_is_set,
                                    const nc_val_t *pending, size_t n_pending);
 
-/* acceptedSalt (text.js): `mine?.salt || request.salt || null` — the salt
- * a contact completed by an acceptance keeps. The web keeps OUR offered
- * salt; the frozen app stores the accepter's (dna_engine_contacts.c:
- * 570-574): deliberate, Kurultay #17 item 5. *out = the value (a truthy
- * scalar) or null. NC_P_OK or NC_P_TYPE_ERROR (request null / undefined
- * and mine has no truthy salt). */
+/* acceptedSalt (text.js): `request.salt || mine?.salt || null` — the salt
+ * a contact completed by an acceptance keeps: the acceptance's salt, else
+ * ours (plan docs/plans/approved/2026-12-23-contact-request-privacy.md, D-4;
+ * the page and the frozen app take the accepter's salt first; the old core
+ * rule "ours first" was never what the page did). *out = the value (a truthy
+ * scalar) or null. NC_P_OK or NC_P_TYPE_ERROR (request null / undefined). */
 typedef struct { nc_elem_t elem; nc_val_t salt; } nc_salt_of_t;
 int nc_accepted_salt(const nc_salt_of_t *mine, const nc_salt_of_t *request, nc_val_t *out);
+
+/* responseAnswers (plan 4.4, rule 1): a pending request is completed only by
+ * an acceptance whose `answers` equals the salt saved with that pending
+ * request (`mine`). Time is not used. True only if mine.salt is 64 lowercase
+ * hex, not all zero, and equals request.answers; everything else, including
+ * null or absent arguments, is false. */
+typedef struct { nc_elem_t elem; nc_val_t answers; } nc_answers_of_t;
+int nc_response_answers(const nc_salt_of_t *mine, const nc_answers_of_t *request);
 
 /* ── delivery (text.js:349-486) ─────────────────────────────────────── */
 

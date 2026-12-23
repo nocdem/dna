@@ -7,8 +7,9 @@
 # seed via SHAKE256, not an approved RBG (docs/plans/2026-09-23-mlkem-fips203-
 # migration-design.md §3).
 #
-# Two deviations from the upstream `ref/` tree, no others (2026-09-23 port,
-# docs/plans/decisions/2026-09-23-kem-mlkem-migration.md):
+# Two deviations from the upstream `ref/` tree (2026-09-23 port,
+# docs/plans/decisions/2026-09-23-kem-mlkem-migration.md), plus a third,
+# added later, that changes no result byte (below):
 #   1. params.h:5 `#define KYBER_K 3` -> `#define KYBER_K 4` — upstream's own
 #      "change this for different security strengths" knob; K=4 = ML-KEM-1024.
 #   2. randombytes.h: upstream's `void randombytes(uint8_t*, size_t);`
@@ -16,8 +17,19 @@
 #      shared/crypto/sign/dsa/randombytes.h uses:
 #      `#include "crypto/utils/qgp_random.h"` + `#define randombytes
 #      qgp_randombytes` — so upstream kem.c's unmodified `randombytes(...)`
-#      calls resolve to qgp_randombytes. kem.c itself is byte-identical to
-#      upstream.
+#      calls resolve to qgp_randombytes.
+#   3. Clearing calls: kem.c, indcpa.c, poly.c, polyvec.c, symmetric-shake.c
+#      and fips202.c call qgp_secure_memzero (crypto/utils/qgp_platform.h)
+#      on the arrays that hold intermediate values (message, re-encryption
+#      coins, noise seed, secret polynomials, hash state) before each
+#      function returns; FIPS 203 §3.3 asks that intermediate data is
+#      destroyed once no longer needed. No calculation, constant, name or
+#      signature changes; every output byte is the same. The claim is the
+#      named arrays only (docs/plans/approved/2026-12-23-contact-request-
+#      privacy.md §4.9): the matrix and the arrays that only hold public
+#      data are not cleared, and single values the compiler keeps in
+#      registers or copies to the stack are out of reach of C code. No
+#      FIPS 140-3 claim.
 #
 # The legacy round-3 wrapper (pre-FIPS-203 KDF/keygen-domain, kept for
 # backward-compatible decaps + Faz 1-2 encaps to old peers) lives OUTSIDE this
@@ -85,4 +97,6 @@ target_include_directories(${PROJECT_NAME} PUBLIC
 )
 
 # No external dependencies - uses qgp_randombytes via the randombytes.h shim
-# (deviation #2 above); upstream kem.c/indcpa.c are otherwise unmodified.
+# (deviation #2 above) and qgp_secure_memzero (deviation #3 above, linked
+# from the platform file or, in the browser module, its own definition);
+# upstream kem.c/indcpa.c carry no other change.

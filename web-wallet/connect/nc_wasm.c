@@ -88,6 +88,7 @@
 #include "nc_group.h"
 #include "nc_group_net.h"
 #include "nc_history.h"
+#include "nc_memory.h"
 
 #include "dht/shared/dht_dm_outbox.h"
 #include "crypto/nodus_identity.h"
@@ -150,6 +151,8 @@ const char *nc_error(void)  { return g_error; }
 int nc_error_busy(void)     { return g_error_busy; }
 const char *nc_result(void) { return g_result ? g_result : "{}"; }
 
+static nc_ctx_t g_ctx;                  /* what every library call gets     */
+
 static void result_drop(void) {
     if (g_result) { nc_wipe(g_result, g_result_len); free(g_result); }
     g_result = NULL;
@@ -177,7 +180,7 @@ static int fail_rc(int rc, const char *fmt, ...) {
         snprintf(g_error, sizeof(g_error), "%s",
                  "The network is busy right now. Try again in a few seconds.");
         g_error_busy = 1;
-        QGP_LOG_WARN(LOG_TAG, "%s (rc=%d)", g_error, rc);
+            QGP_LOG_WARN(LOG_TAG, "%s (rc=%d)", g_error, rc);
         return -1;
     }
     va_list ap;
@@ -213,17 +216,55 @@ static int fail_host(void) {
     return -1;
 }
 
-/* Takes ownership of `o`. */
-static int set_result(json_object *o) {
-    result_drop();
-    if (!o) return fail("Out of memory.");
-    const char *s = json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN);
-    g_result_len = s ? strlen(s) + 1 : 0;
-    g_result = s ? malloc(g_result_len) : NULL;
-    if (g_result) memcpy(g_result, s, g_result_len);
-    json_object_put(o);
-    return g_result ? 0 : fail("Out of memory.");
+/* What could not be put into the result counts as lost memory (nc_memory.h),
+ * and set_result then answers "Out of memory.": a list that is short or a
+ * field that is missing never reaches the page as the whole result.
+ *
+ * Appends `item` to `list`; takes ownership of `item`. */
+static void list_add(json_object *list, json_object *item) {
+    if (list && item && json_object_array_add(list, item) == 0) return;
+    if (item) json_object_put(item);
+    nc_memory_failed();
 }
+
+/* Puts `v` into `o`; takes ownership of `v`. NULL is lost memory here (every
+ * maker of a value answers NULL for nothing else); json-c would store it as
+ * JSON null, and it asserts on a NULL object. */
+static void obj_add(json_object *o, const char *key, json_object *v) {
+    if (o && v && json_object_object_add(o, key, v) == 0) return;
+    if (v) json_object_put(v);
+    nc_memory_failed();
+}
+
+/* The same for a field that may say "there is none": JSON null when `present`
+ * is false (`v` is NULL then). */
+static void obj_add_opt(json_object *o, const char *key, bool present, json_object *v) {
+    if (present) { obj_add(o, key, v); return; }
+    if (!o || json_object_object_add(o, key, NULL) != 0) nc_memory_failed();
+}
+
+/* Takes ownership of `o`. `since` = nc_memory_failures() at the start of the
+ * call: anything lost since then, the text of the result included, makes the
+ * call fail. */
+static int set_result_since(json_object *o, unsigned long since) {
+    result_drop();
+    const char *s = o ? json_object_to_json_string_ext(o, JSON_C_TO_STRING_PLAIN) : NULL;
+    size_t len = s ? strlen(s) + 1 : 0;
+    char *copy = s ? malloc(len) : NULL;
+    if (copy) memcpy(copy, s, len);
+    if (o) json_object_put(o);
+    if (!copy || nc_memory_failures() != since) {
+        if (copy) nc_wipe(copy, len);
+        free(copy);
+        return fail("Out of memory.");
+    }
+    g_result = copy;
+    g_result_len = len;
+    return 0;
+}
+
+/* The same for a call that began with nc_begin. */
+static int set_result(json_object *o) { return set_result_since(o, g_ctx.mem_failures); }
 
 static json_object *jstr_u64(uint64_t v) {
     char b[21];
@@ -244,9 +285,9 @@ static json_object *jhex(const uint8_t *p, size_t n) {
 }
 
 static void add_read(json_object *o, nc_outcome_t outcome, nc_why_t why) {
-    json_object_object_add(o, "outcome",
+    obj_add(o, "outcome",
                            json_object_new_string(nc_outcome_str(outcome)));
-    json_object_object_add(o, "why", json_object_new_string(nc_why_str(why)));
+    obj_add(o, "why", json_object_new_string(nc_why_str(why)));
 }
 
 /* The writer an OPEN read continues after, from the page: "" = from the
@@ -271,7 +312,7 @@ static void add_next(json_object *o, const nc_open_t *op) {
     json_object *v = NULL;
     if (op->more) v = op->has_next ? jhex(op->next.bytes, NODUS_KEY_BYTES)
                                    : json_object_new_string("");
-    json_object_object_add(o, "next", v);
+    obj_add_opt(o, "next", op->more, v);
 }
 
 /* The reason a node gave for a refusal or a store that no node took, in
@@ -308,15 +349,15 @@ static const char *dput_str(nodus_dput_outcome_t o) {
  * the library's return, kept as "put_rc" for the page. */
 static void add_put(json_object *o, const nc_put_t *p) {
     json_object *j = json_object_new_object();
-    json_object_object_add(j, "outcome", json_object_new_string(dput_str(p->outcome)));
-    json_object_object_add(j, "stored_by", json_object_new_int(p->stored_by));
-    json_object_object_add(j, "asked", json_object_new_int(p->asked));
-    json_object_object_add(j, "reason", json_object_new_string(reason_str(p->reason)));
-    json_object_object_add(j, "seq", jstr_u64(p->seq));
-    json_object_object_add(j, "end", jstr_u64(p->end));
-    json_object_object_add(j, "retried", json_object_new_boolean(p->retried));
-    json_object_object_add(o, "put", j);
-    json_object_object_add(o, "put_rc", json_object_new_int(p->rc));
+    obj_add(j, "outcome", json_object_new_string(dput_str(p->outcome)));
+    obj_add(j, "stored_by", json_object_new_int(p->stored_by));
+    obj_add(j, "asked", json_object_new_int(p->asked));
+    obj_add(j, "reason", json_object_new_string(reason_str(p->reason)));
+    obj_add(j, "seq", jstr_u64(p->seq));
+    obj_add(j, "end", jstr_u64(p->end));
+    obj_add(j, "retried", json_object_new_boolean(p->retried));
+    obj_add(o, "put", j);
+    obj_add(o, "put_rc", json_object_new_int(p->rc));
 }
 
 static int parse_salt(const char *hex, uint8_t out[NC_SALT_LEN]) {
@@ -388,7 +429,6 @@ static int parse_hex_fixed(const char *hex, uint8_t *out, size_t n) {
 /* ── Messages state (the session itself is the host's) ──────────────── */
 
 static nc_keys_t      g_keys;
-static nc_ctx_t       g_ctx;
 /* The highest sequence number this module signed per key, kept for the
  * session (nc_seqmem_t): two writes of one key in one second get different
  * numbers (plan 4.10). */
@@ -409,6 +449,7 @@ static int nc_begin(void) {
     g_error[0] = '\0';
     g_error_busy = 0;
     result_drop();
+    g_ctx.mem_failures = nc_memory_failures();
     // The library reads no clock (nc_ctx_t now): the browser entry gives it
     // the page's time once per export, as the library's own time(NULL) calls
     // read it before (Kurultay #17 item 5).
@@ -441,24 +482,10 @@ static int session_ok(void) {
 
 /* ── peer cache: verified profile keys, in memory until lock ────────── */
 
-#define NC_PEERS_MAX 64
-static nc_peer_t g_peers[NC_PEERS_MAX];
-static int g_n_peers, g_next_peer;
+static nc_peers_t g_peers;                   /* nc_core.h: 64 people      */
 
-static const nc_peer_t *peer_find(const char *fp) {
-    if (!fp) return NULL;
-    for (int i = 0; i < g_n_peers; i++)
-        if (strcmp(g_peers[i].fp, fp) == 0) return &g_peers[i];
-    return NULL;
-}
-
-static void peer_store(const nc_peer_t *p) {
-    for (int i = 0; i < g_n_peers; i++)
-        if (strcmp(g_peers[i].fp, p->fp) == 0) { g_peers[i] = *p; return; }
-    if (g_n_peers < NC_PEERS_MAX) { g_peers[g_n_peers++] = *p; return; }
-    g_peers[g_next_peer] = *p;               /* oldest slot, round robin   */
-    g_next_peer = (g_next_peer + 1) % NC_PEERS_MAX;
-}
+static const nc_peer_t *peer_find(const char *fp) { return nc_peers_find(&g_peers, fp); }
+static void peer_store(const nc_peer_t *p) { nc_peers_store(&g_peers, p); }
 
 static const nc_peer_t *peer_need(const char *fp) {
     const nc_peer_t *p = peer_find(fp);
@@ -518,8 +545,8 @@ int nc_unlock(int fresh) {
     g_unlocked = 1;
 
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "fingerprint", json_object_new_string(g_keys.fp));
-    json_object_object_add(o, "fresh", json_object_new_boolean(g_ctx.fresh));
+    obj_add(o, "fingerprint", json_object_new_string(g_keys.fp));
+    obj_add(o, "fresh", json_object_new_boolean(g_ctx.fresh));
     return nc_end(set_result(o));
 }
 
@@ -567,34 +594,34 @@ int nc_own_set(int named, const char *floor_dec, int renew_list) {
 
 static json_object *profile_json(const dna_unified_identity_t *id) {
     json_object *p = json_object_new_object();
-    json_object_object_add(p, "fingerprint", json_object_new_string(id->fingerprint));
+    obj_add(p, "fingerprint", json_object_new_string(id->fingerprint));
     /* registered_name is shown as a name only after the name->fingerprint
      * check (design §1.9 G9) — NC-4's job; here it is a claim. */
-    json_object_object_add(p, "claimed_name",
+    obj_add(p, "claimed_name",
                            json_object_new_string(id->has_registered_name ? id->registered_name : ""));
-    json_object_object_add(p, "bio", json_object_new_string(id->bio));
-    json_object_object_add(p, "location", json_object_new_string(id->location));
-    json_object_object_add(p, "website", json_object_new_string(id->website));
-    json_object_object_add(p, "avatar_base64", json_object_new_string(id->avatar_base64));
+    obj_add(p, "bio", json_object_new_string(id->bio));
+    obj_add(p, "location", json_object_new_string(id->location));
+    obj_add(p, "website", json_object_new_string(id->website));
+    obj_add(p, "avatar_base64", json_object_new_string(id->avatar_base64));
     json_object *w = json_object_new_object();
-    json_object_object_add(w, "backbone", json_object_new_string(id->wallets.backbone));
-    json_object_object_add(w, "eth", json_object_new_string(id->wallets.eth));
-    json_object_object_add(w, "sol", json_object_new_string(id->wallets.sol));
-    json_object_object_add(w, "trx", json_object_new_string(id->wallets.trx));
-    json_object_object_add(w, "bsc", json_object_new_string(id->wallets.bsc));
-    json_object_object_add(p, "wallets", w);
+    obj_add(w, "backbone", json_object_new_string(id->wallets.backbone));
+    obj_add(w, "eth", json_object_new_string(id->wallets.eth));
+    obj_add(w, "sol", json_object_new_string(id->wallets.sol));
+    obj_add(w, "trx", json_object_new_string(id->wallets.trx));
+    obj_add(w, "bsc", json_object_new_string(id->wallets.bsc));
+    obj_add(p, "wallets", w);
     json_object *s = json_object_new_object();
-    json_object_object_add(s, "telegram", json_object_new_string(id->socials.telegram));
-    json_object_object_add(s, "x", json_object_new_string(id->socials.x));
-    json_object_object_add(s, "github", json_object_new_string(id->socials.github));
-    json_object_object_add(s, "facebook", json_object_new_string(id->socials.facebook));
-    json_object_object_add(s, "instagram", json_object_new_string(id->socials.instagram));
-    json_object_object_add(s, "linkedin", json_object_new_string(id->socials.linkedin));
-    json_object_object_add(s, "google", json_object_new_string(id->socials.google));
-    json_object_object_add(p, "socials", s);
-    json_object_object_add(p, "has_mlkem", json_object_new_boolean(id->has_mlkem_pubkey));
-    json_object_object_add(p, "version", jstr_u64(id->version));
-    json_object_object_add(p, "timestamp", jstr_u64(id->timestamp));
+    obj_add(s, "telegram", json_object_new_string(id->socials.telegram));
+    obj_add(s, "x", json_object_new_string(id->socials.x));
+    obj_add(s, "github", json_object_new_string(id->socials.github));
+    obj_add(s, "facebook", json_object_new_string(id->socials.facebook));
+    obj_add(s, "instagram", json_object_new_string(id->socials.instagram));
+    obj_add(s, "linkedin", json_object_new_string(id->socials.linkedin));
+    obj_add(s, "google", json_object_new_string(id->socials.google));
+    obj_add(p, "socials", s);
+    obj_add(p, "has_mlkem", json_object_new_boolean(id->has_mlkem_pubkey));
+    obj_add(p, "version", jstr_u64(id->version));
+    obj_add(p, "timestamp", jstr_u64(id->timestamp));
     return p;
 }
 
@@ -615,15 +642,15 @@ int nc_profile_get(const char *fp) {
          * no label in table K2 (plan 7.3), so nothing here can prove one:
          * "" and the UI shows the ID with the claim beside it; a chain name
          * comes from the chain (ui/chain-names.js). */
-        json_object_object_add(p, "name", json_object_new_string(""));
-        json_object_object_add(p, "seq", jstr_u64(raw.value->seq));
+        obj_add(p, "name", json_object_new_string(""));
+        obj_add(p, "seq", jstr_u64(raw.value->seq));
         /* the end time of the record read (0 = no end): what the page keeps
          * to renew the own profile before it ends (plan 7.3, L10) */
-        json_object_object_add(p, "end", jstr_u64(raw.value->end));
-        json_object_object_add(o, "profile", p);
+        obj_add(p, "end", jstr_u64(raw.value->end));
+        obj_add(o, "profile", p);
         /* the signed row as read, for the page's profile cache
          * (nc_profile_load); it is checked again when loaded */
-        json_object_object_add(o, "record",
+        obj_add(o, "record",
                                json_object_new_string_len((const char *)raw.value->data,
                                                           (int)raw.value->data_len));
         if (strcmp(fp, g_keys.fp) != 0) peer_store(&peer);
@@ -649,14 +676,16 @@ int nc_profile_load(const char *fp, const char *record, const char *name) {
         return nc_end(fail("Invalid stored profile."));
     dna_unified_identity_t *id = NULL;
     nc_peer_t peer;
-    if (nc_profile_check(fp, (const uint8_t *)record, len, &id, &peer) != 0)
-        return nc_end(fail("The stored profile failed its checks."));
+    int chk_rc = nc_profile_check(fp, (const uint8_t *)record, len, &id, &peer);
+    /* out of memory here says nothing about the stored profile */
+    if (chk_rc == NC_ERR_INTERNAL) return nc_end(fail("Out of memory."));
+    if (chk_rc != 0) return nc_end(fail("The stored profile failed its checks."));
     json_object *p = profile_json(id);
     bool keep = name[0] && id->has_registered_name &&
                 strcmp(name, id->registered_name) == 0;
-    json_object_object_add(p, "name", json_object_new_string(keep ? name : ""));
+    obj_add(p, "name", json_object_new_string(keep ? name : ""));
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "profile", p);
+    obj_add(o, "profile", p);
     if (strcmp(fp, g_keys.fp) != 0) peer_store(&peer);
     dna_identity_free(id);
     return nc_end(set_result(o));
@@ -673,14 +702,14 @@ int nc_profile_update(const char *patch_json, int first_ok) {
     if (rc != NC_OK) return nc_end(fail("Profile update did not run (%d).", rc));
     static const char *const ST[] = { "published", "wait", "failed", "bad_patch" };
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "status", json_object_new_string(ST[r.status]));
+    obj_add(o, "status", json_object_new_string(ST[r.status]));
     json_object *rd = json_object_new_object();
     add_read(rd, r.read.outcome, r.read.why);
-    json_object_object_add(o, "read", rd);
-    json_object_object_add(o, "created", json_object_new_boolean(r.created));
+    obj_add(o, "read", rd);
+    obj_add(o, "created", json_object_new_boolean(r.created));
     add_put(o, &r.put);
-    json_object_object_add(o, "version", jstr_u64(r.version));
-    json_object_object_add(o, "read_seq", jstr_u64(r.read_seq));
+    obj_add(o, "version", jstr_u64(r.version));
+    obj_add(o, "read_seq", jstr_u64(r.read_seq));
     return nc_end(set_result(o));
 }
 
@@ -711,86 +740,188 @@ int nc_requests_get(const char *after_hex) {
      * read is "unreadable", and "requests" then holds those of the pages that
      * were read; "next" says where the next check goes on. The counts say how
      * the read went. */
-    json_object_object_add(o, "partial", json_object_new_boolean(false));
-    json_object_object_add(o, "truncated", json_object_new_boolean(false));
-    json_object_object_add(o, "pages", jstr_u64(r.read.pages));
-    json_object_object_add(o, "expired", jstr_u64(r.read.expired));
+    obj_add(o, "partial", json_object_new_boolean(false));
+    obj_add(o, "truncated", json_object_new_boolean(false));
+    obj_add(o, "pages", jstr_u64(r.read.pages));
+    obj_add(o, "expired", jstr_u64(r.read.expired));
     json_object *c = json_object_new_object();
-    json_object_object_add(c, "bad_request", jstr_u64(r.bad_request));
-    json_object_object_add(c, "cancelled", jstr_u64(r.cancelled));
-    json_object_object_add(o, "dropped", c);
+    obj_add(c, "bad_request", jstr_u64(r.bad_request));
+    obj_add(c, "cancelled", jstr_u64(r.cancelled));
+    /* entries in the old format: counted, never opened (plan 4.3) */
+    obj_add(c, "old_format", jstr_u64(r.old_format));
+    obj_add(o, "dropped", c);
     json_object *a = json_object_new_array();
     for (size_t i = 0; i < r.count; i++) {
         const nc_request_t *q = &r.items[i];
         json_object *e = json_object_new_object();
-        json_object_object_add(e, "sender", json_object_new_string(q->sender_fp));
-        json_object_object_add(e, "claimed_name", json_object_new_string(q->sender_name));
-        json_object_object_add(e, "message", json_object_new_string(q->message));
-        json_object_object_add(e, "timestamp", jstr_u64(q->timestamp));
-        json_object_object_add(e, "expiry", jstr_u64(q->expiry));
-        json_object_object_add(e, "salt", q->has_salt ? jhex(q->salt, NC_SALT_LEN) : NULL);
-        json_object_object_add(e, "acceptance", json_object_new_boolean(q->is_acceptance));
-        json_object_array_add(a, e);
+        obj_add(e, "sender", json_object_new_string(q->sender_fp));
+        obj_add(e, "claimed_name", json_object_new_string(q->sender_name));
+        obj_add(e, "message", json_object_new_string(q->message));
+        obj_add(e, "timestamp", jstr_u64(q->timestamp));
+        obj_add(e, "expiry", jstr_u64(q->expiry));
+        obj_add_opt(e, "salt", q->has_salt, q->has_salt ? jhex(q->salt, NC_SALT_LEN) : NULL);
+        obj_add(e, "acceptance", json_object_new_boolean(q->is_acceptance));
+        /* the salt of the request an acceptance answers; null for a request */
+        obj_add_opt(e, "answers", q->has_answers, q->has_answers ? jhex(q->answers, NC_SALT_LEN) : NULL);
+        list_add(a, e);
     }
-    json_object_object_add(o, "requests", a);
+    obj_add(o, "requests", a);
+    /* the writers of the old-format entries of this step, each once (128 hex) */
+    json_object *olds = json_object_new_array();
+    for (size_t i = 0; i < r.n_old_senders; i++)
+        list_add(olds, json_object_new_string(r.old_senders[i].fp));
+    obj_add(o, "old_format", olds);
     nc_requests_clear(&r);
     return nc_end(set_result(o));
 }
 
+/* The result of the three request calls (plan 4.2, 4.4, D-3): the export
+ * succeeds whenever the call decided, and "status" says what happened (one
+ * exception: a withdrawal whose box could not be read fails, see there), one of
+ * sent, no_key, busy, unreadable, clock, not_sent, not_confirmed. When the
+ * recipient's profile was read in this call, how that read ended is there too
+ * (add_read); after a tried write, how the store ended (add_put). */
+static void add_req_result(json_object *o, const nc_req_result_t *r) {
+    obj_add(o, "status", json_object_new_string(nc_req_status_str(r->status)));
+    if (r->status != NC_REQ_SENT)
+        /* "key": nothing was written (busy then means nothing was sent);
+         * "store": a write was tried (busy then means uncertain) */
+        obj_add(o, "stage", json_object_new_string(r->store_tried ? "store" : "key"));
+    /* how the key lookup ended, for the log (only when the profile was read) */
+    if (r->looked_up) add_read(o, r->key_outcome, r->key_why);
+    if (r->store_tried) add_put(o, &r->put);
+}
+
+/* The answer of a request or an acceptance. By now the write is decided:
+ * `r->status` is a plain value, and memory lost before this point is part of it
+ * (nc_put stores nothing then: not_sent). The page must hear that nothing left
+ * this device (it takes its "accepting" mark back, plan 4.4), so the count
+ * starts anew here: only what is lost while the answer is written makes the
+ * call fail, and the page then takes the attempt as uncertain. `salt` (may be
+ * NULL) goes into the answer when the request was sent. */
+static int req_answer(const nc_req_result_t *r, const uint8_t *salt) {
+    const unsigned long since = nc_memory_failures();
+    json_object *o = json_object_new_object();
+    if (salt && r->status == NC_REQ_SENT) obj_add(o, "salt", jhex(salt, NC_SALT_LEN));
+    add_req_result(o, r);
+    return set_result_since(o, since);
+}
+
+#ifdef NODUS_SEND_TEST_FIXED_RANDOM
+/* TEST ONLY (the parity build's test module, test/connect-memory-wasm.test.js):
+ * the answer of a write that ended `status` in a call that lost memory. */
+int nc_test_req_answer(int status);
+int nc_test_req_answer(int status) {
+    nc_req_result_t r;
+    memset(&r, 0, sizeof(r));
+    r.status = (nc_req_status_t)status;
+    r.store_tried = true;
+    nc_memory_failed();
+    return req_answer(&r, NULL);
+}
+#endif
+
+/* A held profile of `fp` for the key lookup, and keeping the one a lookup
+ * read (the module's memory of verified profiles holds 64 people). */
+static const nc_peer_t *peer_held(const char *fp) { return peer_find(fp); }
+
+static void req_keep_peer(const nc_req_result_t *r) {
+    if (r->peer_valid) peer_store(&r->peer);
+}
+
+/* NEW: `message` is a C string, valid UTF-8 and at most 255 bytes (the page
+ * refuses a zero byte before the call: a C string cannot carry one). The salt
+ * is drawn here, as the app does (dna_engine_contacts.c:349-356); the result
+ * carries it as "salt" when the status is "sent". */
 int nc_request_new(const char *fp, const char *message) {
     if (nc_begin() != 0) return -1;
     if (session_ok() != 0) return nc_end(-1);
-    /* A fresh per-contact salt, as the app does at send
-     * (dna_engine_contacts.c:349-356). */
     uint8_t salt[NC_SALT_LEN];
     if (qgp_platform_random(salt, sizeof(salt)) != 0)
         return nc_end(fail("No randomness available."));
-    nc_put_t put = { 0 };
-    int rc = nc_request_send(&g_ctx, fp, message && message[0] ? message : NULL, salt, &put);
-    if (rc != 0) {
+    nc_req_result_t *res = calloc(1, sizeof(*res));
+    if (!res) { nc_wipe(salt, sizeof(salt)); return nc_end(fail("Out of memory.")); }
+    int rc = nc_request_send(&g_ctx, fp, message && message[0] ? message : NULL, salt,
+                             peer_held(fp), res);
+    if (rc != NC_OK) {
         nc_wipe(salt, sizeof(salt));
-        return nc_end(fail_put(rc, &put));
+        free(res);
+        return nc_end(fail("This request was refused before anything was read."));
     }
-    json_object *o = json_object_new_object();
-    json_object_object_add(o, "salt", jhex(salt, sizeof(salt)));
-    add_put(o, &put);
+    req_keep_peer(res);
+    rc = req_answer(res, salt);
     nc_wipe(salt, sizeof(salt));
-    return nc_end(set_result(o));
+    free(res);
+    return nc_end(rc);
 }
 
-int nc_request_approve(const char *fp, const char *salt_hex) {
+/* APPROVE: `salt_hex` the salt the pair will use, `answers_hex` the salt the
+ * request offered (both mandatory, 64 lowercase hex characters, not all
+ * zero). */
+int nc_request_approve(const char *fp, const char *salt_hex, const char *answers_hex) {
     if (nc_begin() != 0) return -1;
     if (session_ok() != 0) return nc_end(-1);
-    uint8_t salt[NC_SALT_LEN];
-    const uint8_t *sp = NULL;
-    if (salt_hex && salt_hex[0]) {
-        if (parse_salt(salt_hex, salt) != 0) return nc_end(fail("Invalid salt."));
-        sp = salt;
+    uint8_t salt[NC_SALT_LEN], answers[NC_SALT_LEN];
+    if (parse_salt(salt_hex, salt) != 0 || parse_salt(answers_hex, answers) != 0) {
+        nc_wipe(salt, sizeof(salt));
+        nc_wipe(answers, sizeof(answers));
+        return nc_end(fail("Invalid salt."));
     }
-    nc_put_t put = { 0 };
-    int rc = nc_request_accept(&g_ctx, fp, sp, &put);
+    nc_req_result_t *res = calloc(1, sizeof(*res));
+    if (!res) {
+        nc_wipe(salt, sizeof(salt));
+        nc_wipe(answers, sizeof(answers));
+        return nc_end(fail("Out of memory."));
+    }
+    int rc = nc_request_accept(&g_ctx, fp, salt, answers, peer_held(fp), res);
     nc_wipe(salt, sizeof(salt));
-    if (rc != 0) return nc_end(fail_put(rc, &put));
-    json_object *o = json_object_new_object();
-    add_put(o, &put);
-    return nc_end(set_result(o));
+    nc_wipe(answers, sizeof(answers));
+    if (rc != NC_OK) { free(res); return nc_end(fail("Invalid salt.")); }
+    req_keep_peer(res);
+    rc = req_answer(res, NULL);
+    free(res);
+    return nc_end(rc);
 }
 
 /* The withdrawal is an empty body with the same end time as the entry it
- * withdraws (plan 4.7); the entry is read first. Nothing to withdraw is a
- * success ("nothing": true). A box that could not be read writes nothing and
- * is reported, never taken as "no request". */
+ * withdraws (plan 4.6); the entry is read first. Nothing to withdraw is a
+ * success (status "sent", no store result). A box that could not be read
+ * writes nothing: the call fails (rc != 0), never taken as "no request". */
 int nc_request_withdraw(const char *fp) {
     if (nc_begin() != 0) return -1;
     if (session_ok() != 0) return nc_end(-1);
-    nc_put_t put = { 0 };
-    int rc = nc_request_cancel(&g_ctx, fp, &put);
-    if (rc == NC_ERR_UNREADABLE)
+    nc_req_result_t *res = calloc(1, sizeof(*res));
+    if (!res) return nc_end(fail("Out of memory."));
+    int rc = nc_request_cancel(&g_ctx, fp, res);
+    if (rc != NC_OK) { free(res); return nc_end(fail("Invalid Nodus address.")); }
+    if (res->status == NC_REQ_UNREADABLE) {
+        free(res);
         return nc_end(fail("Could not check the request on the network right "
                            "now. Nothing was changed."));
-    if (rc != 0) return nc_end(fail_put(rc, &put));
+    }
+    /* the strict count (from the start of the call): "nothing to withdraw" is
+     * read from the box, and a read that lost memory must not say it */
     json_object *o = json_object_new_object();
-    add_put(o, &put);
+    add_req_result(o, res);
+    free(res);
+    return nc_end(set_result(o));
+}
+
+/* The own entry in `fp`'s request box (plan 4.7), one read, no write:
+ * { outcome, why, format }: outcome found | empty | unreadable; format "old"
+ * (written with an older version of Connect), "new", or "none" (absent, empty
+ * or withdrawn, and when the box could not be read: the page asks again). */
+int nc_request_own(const char *fp) {
+    if (nc_begin() != 0) return -1;
+    if (session_ok() != 0) return nc_end(-1);
+    nc_req_own_t own;
+    int rc = nc_request_own_read(&g_ctx, fp, &own);
+    if (rc != NC_OK) return nc_end(fail("Invalid Nodus address."));
+    json_object *o = json_object_new_object();
+    add_read(o, own.read.outcome, own.read.why);
+    const char *st = own.read.outcome != NC_UNREADABLE && own.present ? (own.old_format ? "old" : "new") : "none";
+    obj_add(o, "format", json_object_new_string(st));
+    nc_req_own_clear(&own);
     return nc_end(set_result(o));
 }
 
@@ -806,17 +937,19 @@ int nc_salt_get(const char *fp) {
     if (rc != NC_OK) return nc_end(fail("Salt could not be read (%d).", rc));
     json_object *o = json_object_new_object();
     add_read(o, r.read.outcome, r.read.why);
-    json_object_object_add(o, "partial", json_object_new_boolean(true));
-    json_object_object_add(o, "found", json_object_new_boolean(r.found));
-    json_object_object_add(o, "salt", r.found ? jhex(r.salt, NC_SALT_LEN) : NULL);
-    json_object_object_add(o, "authenticated", jstr_u64(r.authenticated));
-    json_object_object_add(o, "wrong_pair", jstr_u64(r.wrong_pair));
+    obj_add(o, "partial", json_object_new_boolean(true));
+    obj_add(o, "found", json_object_new_boolean(r.found));
+    obj_add_opt(o, "salt", r.found, r.found ? jhex(r.salt, NC_SALT_LEN) : NULL);
+    obj_add(o, "authenticated", jstr_u64(r.authenticated));
+    obj_add(o, "wrong_pair", jstr_u64(r.wrong_pair));
+    obj_add(o, "old_packets", jstr_u64(r.old_packets));
     nc_salt_read_clear(&r);
     return nc_end(set_result(o));
 }
 
 /* Synchronous and pure: the native reconcile rule. */
 int nc_salt_pick(const char *local_hex, const char *dht_hex) {
+    const unsigned long since = nc_memory_failures();
     uint8_t l[NC_SALT_LEN], d[NC_SALT_LEN], c[NC_SALT_LEN];
     const uint8_t *lp = NULL, *dp = NULL;
     if (local_hex && local_hex[0]) { if (parse_salt(local_hex, l) != 0) return fail("Invalid salt."); lp = l; }
@@ -825,11 +958,11 @@ int nc_salt_pick(const char *local_hex, const char *dht_hex) {
     nc_salt_choice_t ch = nc_salt_choose(lp, dp, c, &republish);
     static const char *const CH[] = { "keep_local", "take_dht", "none" };
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "choice", json_object_new_string(CH[ch]));
-    json_object_object_add(o, "salt", ch == NC_SALT_NONE ? NULL : jhex(c, NC_SALT_LEN));
-    json_object_object_add(o, "republish_wanted", json_object_new_boolean(republish));
+    obj_add(o, "choice", json_object_new_string(CH[ch]));
+    obj_add_opt(o, "salt", ch != NC_SALT_NONE, ch == NC_SALT_NONE ? NULL : jhex(c, NC_SALT_LEN));
+    obj_add(o, "republish_wanted", json_object_new_boolean(republish));
     nc_wipe(l, sizeof(l)); nc_wipe(d, sizeof(d)); nc_wipe(c, sizeof(c));
-    return set_result(o);
+    return set_result_since(o, since);
 }
 
 /* Read + reconcile + (gated) publish; local_hex "" = no local salt. The
@@ -858,11 +991,12 @@ int nc_salt_reconcile(const char *fp, const char *local_hex) {
     static const char *const ST[] = { "nothing_to_write", "published", "wait", "failed" };
     static const char *const CH[] = { "keep_local", "take_dht", "none" };
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "status", json_object_new_string(ST[s.status]));
+    obj_add(o, "status", json_object_new_string(ST[s.status]));
     add_read(o, s.read.read.outcome, s.read.read.why);
-    json_object_object_add(o, "wrong_pair", jstr_u64(s.read.wrong_pair));
-    json_object_object_add(o, "choice", json_object_new_string(CH[s.choice]));
-    json_object_object_add(o, "salt", (s.status == NC_SALT_SYNC_WAIT || s.choice == NC_SALT_NONE)
+    obj_add(o, "wrong_pair", jstr_u64(s.read.wrong_pair));
+    obj_add(o, "old_packets", jstr_u64(s.read.old_packets));
+    obj_add(o, "choice", json_object_new_string(CH[s.choice]));
+    obj_add(o, "salt", (s.status == NC_SALT_SYNC_WAIT || s.choice == NC_SALT_NONE)
                                           ? NULL : jhex(s.chosen, NC_SALT_LEN));
     add_put(o, &s.put);
     nc_salt_sync_clear(&s);
@@ -878,20 +1012,20 @@ int nc_contacts_get(void) {
     nc_contactlist_read(&g_ctx, &l);
     json_object *o = json_object_new_object();
     add_read(o, l.read.outcome, l.read.why);
-    json_object_object_add(o, "invalid", jstr_u64(l.invalid));
-    json_object_object_add(o, "timestamp", jstr_u64(l.timestamp));
+    obj_add(o, "invalid", jstr_u64(l.invalid));
+    obj_add(o, "timestamp", jstr_u64(l.timestamp));
     /* sequence number and end time of the record read (end 0 = no end): the
      * page keeps the end to renew the list before it ends (plan 7.3, L10) */
-    json_object_object_add(o, "seq", jstr_u64(l.seq));
-    json_object_object_add(o, "end", jstr_u64(l.end));
+    obj_add(o, "seq", jstr_u64(l.seq));
+    obj_add(o, "end", jstr_u64(l.end));
     json_object *a = json_object_new_array();
     for (size_t i = 0; i < l.count; i++) {
         json_object *e = json_object_new_object();
-        json_object_object_add(e, "fp", json_object_new_string(l.items[i].fp));
-        json_object_object_add(e, "salt", l.items[i].has_salt ? jhex(l.items[i].salt, NC_SALT_LEN) : NULL);
-        json_object_array_add(a, e);
+        obj_add(e, "fp", json_object_new_string(l.items[i].fp));
+        obj_add_opt(e, "salt", l.items[i].has_salt, l.items[i].has_salt ? jhex(l.items[i].salt, NC_SALT_LEN) : NULL);
+        list_add(a, e);
     }
-    json_object_object_add(o, "contacts", a);
+    obj_add(o, "contacts", a);
     nc_contactlist_clear(&l);
     return nc_end(set_result(o));
 }
@@ -942,13 +1076,13 @@ int nc_contacts_add(const char *add_json, int first_ok) {
     if (rc != NC_OK) return nc_end(fail("Contact list update did not run (%d).", rc));
     static const char *const ST[] = { "published", "unchanged", "wait", "failed", "refused" };
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "status", json_object_new_string(ST[r.status]));
+    obj_add(o, "status", json_object_new_string(ST[r.status]));
     add_read(o, r.read_outcome, r.read_why);
-    json_object_object_add(o, "created", json_object_new_boolean(r.created));
-    json_object_object_add(o, "count_before", jstr_u64(r.count_before));
-    json_object_object_add(o, "count_after", jstr_u64(r.count_after));
-    json_object_object_add(o, "salt_kept", jstr_u64(r.salt_kept));
-    json_object_object_add(o, "read_seq", jstr_u64(r.read_seq));
+    obj_add(o, "created", json_object_new_boolean(r.created));
+    obj_add(o, "count_before", jstr_u64(r.count_before));
+    obj_add(o, "count_after", jstr_u64(r.count_after));
+    obj_add(o, "salt_kept", jstr_u64(r.salt_kept));
+    obj_add(o, "read_seq", jstr_u64(r.read_seq));
     add_put(o, &r.put);
     return nc_end(set_result(o));
 }
@@ -1007,9 +1141,9 @@ int nc_outbox_send(const char *fp, const char *salt_hex, const char *msgs_json) 
     if (rc != 0) return nc_end(fail_put(rc, &put));
     json_object *o = json_object_new_object();
     add_put(o, &put);
-    json_object_object_add(o, "day", jstr_u64(day));
-    json_object_object_add(o, "alg", json_object_new_int(alg));
-    json_object_object_add(o, "count", jstr_u64(n));
+    obj_add(o, "day", jstr_u64(day));
+    obj_add(o, "alg", json_object_new_int(alg));
+    obj_add(o, "count", jstr_u64(n));
     return nc_end(set_result(o));
 }
 
@@ -1025,27 +1159,27 @@ static void inbox_wipe_clear(nc_inbox_t *in) {
 static json_object *inbox_json(uint64_t day, nc_inbox_t *in) {
     json_object *o = json_object_new_object();
     add_read(o, in->read.outcome, in->read.why);
-    json_object_object_add(o, "day", jstr_u64(day));
-    if (in->read.outcome == NC_FOUND) json_object_object_add(o, "blob", jhex(in->blob, sizeof(in->blob)));
-    json_object_object_add(o, "unchanged", json_object_new_boolean(in->unchanged));
-    json_object_object_add(o, "dropped", jstr_u64(in->dropped));
+    obj_add(o, "day", jstr_u64(day));
+    if (in->read.outcome == NC_FOUND) obj_add(o, "blob", jhex(in->blob, sizeof(in->blob)));
+    obj_add(o, "unchanged", json_object_new_boolean(in->unchanged));
+    obj_add(o, "dropped", jstr_u64(in->dropped));
     /* authentic non-chat payloads: counted, never returned as text */
-    json_object_object_add(o, "other", jstr_u64(in->other));
+    obj_add(o, "other", jstr_u64(in->other));
     json_object *a = json_object_new_array();
     for (size_t i = 0; i < in->count; i++) {
         json_object *e = json_object_new_object();
-        json_object_object_add(e, "seq", jstr_u64(in->items[i].seq));
-        json_object_object_add(e, "sender_ts", jstr_u64(in->items[i].sender_timestamp));
-        json_object_object_add(e, "text_hex", jhex(in->items[i].plaintext, in->items[i].plaintext_len));
+        obj_add(e, "seq", jstr_u64(in->items[i].seq));
+        obj_add(e, "sender_ts", jstr_u64(in->items[i].sender_timestamp));
+        obj_add(e, "text_hex", jhex(in->items[i].plaintext, in->items[i].plaintext_len));
         /* web 0.1.89: chat text, or a reaction / delete notice the page
          * applies to an earlier message (nc_plaintext_kind) */
-        json_object_object_add(e, "kind", json_object_new_string(
+        obj_add(e, "kind", json_object_new_string(
             in->items[i].kind == NC_MSG_REACTION ? "reaction" :
             in->items[i].kind == NC_MSG_DELETE ? "delete" :
             in->items[i].kind == NC_MSG_TRANSFER ? "transfer" : "chat"));
-        json_object_array_add(a, e);
+        list_add(a, e);
     }
-    json_object_object_add(o, "messages", a);
+    obj_add(o, "messages", a);
     inbox_wipe_clear(in);
     return o;
 }
@@ -1135,15 +1269,16 @@ int nc_outbox_get_days(const char *fp, const char *salt_hex, const char *days_js
     if (rc == NC_OK) {
         o = json_object_new_object();
         a = json_object_new_array();
+        if (!a) nc_memory_failed();
     }
     for (size_t i = 0; i < n; i++) {
-        if (a) json_object_array_add(a, inbox_json(req[i].day, &in[i]));
+        if (a) list_add(a, inbox_json(req[i].day, &in[i]));
         else inbox_wipe_clear(&in[i]);
     }
     free(in);
     free(rcs);
     if (!o) return nc_end(fail("Messages could not be read (%d).", rc));
-    json_object_object_add(o, "days", a);
+    obj_add(o, "days", a);
     return nc_end(set_result(o));
 }
 
@@ -1178,7 +1313,7 @@ int nc_ack_get(const char *fp, const char *salt_hex) {
     nc_wipe(salt, sizeof(salt));
     json_object *o = json_object_new_object();
     add_read(o, raw.outcome, raw.why);
-    json_object_object_add(o, "ack_ts", raw.outcome == NC_FOUND ? jstr_u64(ts) : NULL);
+    obj_add_opt(o, "ack_ts", raw.outcome == NC_FOUND, raw.outcome == NC_FOUND ? jstr_u64(ts) : NULL);
     nc_read_clear(&raw);
     return nc_end(set_result(o));
 }
@@ -1282,13 +1417,14 @@ int nc_contact_reads(const char *reads_json) {
     if (rc == NC_OK) {
         o = json_object_new_object();
         a = json_object_new_array();
+        if (!a) nc_memory_failed();
     }
     size_t j = 0;
     for (size_t i = 0; i < n; i++) {
         json_object *e = a ? json_object_new_object() : NULL;
         if (missing[i]) {
-            if (e) json_object_object_add(e, "error", json_object_new_string(missing[i]));
-            if (a) json_object_array_add(a, e);
+            if (e) obj_add(e, "error", json_object_new_string(missing[i]));
+            if (a) list_add(a, e);
             continue;
         }
         nc_contact_reads_t *x = &r[j++];
@@ -1300,27 +1436,27 @@ int nc_contact_reads(const char *reads_json) {
              * inbox consumed — wiped and cleared — by inbox_json) */
             json_object *ack = json_object_new_object();
             add_read(ack, x->ack.outcome, x->ack.why);
-            json_object_object_add(ack, "ack_ts", x->ack.outcome == NC_FOUND ? jstr_u64(x->ack_ts) : NULL);
+            obj_add_opt(ack, "ack_ts", x->ack.outcome == NC_FOUND, x->ack.outcome == NC_FOUND ? jstr_u64(x->ack_ts) : NULL);
             json_object *days = json_object_new_array();
             for (size_t d = 0; d < x->n_days; d++)
-                json_object_array_add(days, inbox_json(x->days[d].day, &x->outs[d]));
-            json_object_object_add(e, "ack", ack);
-            json_object_object_add(e, "days", days);
+                list_add(days, inbox_json(x->days[d].day, &x->outs[d]));
+            obj_add(e, "ack", ack);
+            obj_add(e, "days", days);
         } else {
             if (e) {
                 char msg[64];
                 snprintf(msg, sizeof(msg), "Messages could not be read (%d).", day_rc);
-                json_object_object_add(e, "error", json_object_new_string(msg));
+                obj_add(e, "error", json_object_new_string(msg));
             }
             for (size_t d = 0; x->outs && d < x->n_days; d++) inbox_wipe_clear(&x->outs[d]);
         }
         nc_read_clear(&x->ack);
         free(x->outs);
         free(x->rcs);
-        if (a) json_object_array_add(a, e);
+        if (a) list_add(a, e);
     }
     if (!o) return nc_end(fail("Messages could not be read (%d).", rc));
-    json_object_object_add(o, "contacts", a);
+    obj_add(o, "contacts", a);
     return nc_end(set_result(o));
 }
 
@@ -1385,10 +1521,10 @@ int nc_hist_encrypt(const char *store, const char *id, const char *counter_dec) 
                       : fail("History record could not be sealed."));
     }
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "nonce", jhex(nonce, sizeof(nonce)));
-    json_object_object_add(o, "ct", jhex(ct, pt_len));
-    json_object_object_add(o, "tag", jhex(tag, sizeof(tag)));
-    json_object_object_add(o, "counter", jstr_u64(counter));
+    obj_add(o, "nonce", jhex(nonce, sizeof(nonce)));
+    obj_add(o, "ct", jhex(ct, pt_len));
+    obj_add(o, "tag", jhex(tag, sizeof(tag)));
+    obj_add(o, "counter", jstr_u64(counter));
     free(ct);
     return nc_end(set_result(o));
 }
@@ -1421,7 +1557,7 @@ int nc_hist_decrypt(const char *store, const char *id, const char *nonce_hex,
         return nc_end(fail("History record did not open."));
     }
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "pt", jhex(pt, ct_len));
+    obj_add(o, "pt", jhex(pt, ct_len));
     nc_wipe(pt, ct_len);
     free(pt);
     return nc_end(set_result(o));
@@ -1595,6 +1731,7 @@ static int parse_members(const char *members_json, group_member_t m[NC_GROUP_MAX
  * more (nc_key_str), not done here. */
 int nc_group_addr_str(int purpose, const char *group_id_hex, const char *secret_hex,
                       const char *x_dec) {
+    const unsigned long since = nc_memory_failures();
     uint8_t gid[NC_GROUP_ID_LEN], sec[NC_GROUP_SECRET_LEN], k[NC_GROUP_DIGEST_LEN];
     char s[NC_GROUP_ADDR_STR_LEN + 1];
     uint64_t x;
@@ -1611,12 +1748,13 @@ int nc_group_addr_str(int purpose, const char *group_id_hex, const char *secret_
                     ? "Group address input refused (version or day out of range)."
                     : "Group address could not be derived.");
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "key", json_object_new_string(s));
-    return set_result(o);
+    obj_add(o, "key", json_object_new_string(s));
+    return set_result_since(o, since);
 }
 
 /* Result { salt: 64 hex } = salt_v of (group_id, group_key_v, v). */
 int nc_group_salt(const char *group_id_hex, const char *group_key_hex, const char *v_dec) {
+    const unsigned long since = nc_memory_failures();
     uint8_t gid[NC_GROUP_ID_LEN], gk[NC_GROUP_KEY_LEN], salt[NC_GROUP_SECRET_LEN];
     uint32_t v;
     if (parse_hex_fixed(group_id_hex, gid, sizeof(gid)) != 0 ||
@@ -1632,9 +1770,9 @@ int nc_group_salt(const char *group_id_hex, const char *group_key_hex, const cha
                                            : "Group salt could not be derived.");
     }
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "salt", jhex(salt, sizeof(salt)));
+    obj_add(o, "salt", jhex(salt, sizeof(salt)));
     nc_wipe(salt, sizeof(salt));
-    return set_result(o);
+    return set_result_since(o, since);
 }
 
 /* The owner's key packet for version v: owner = the session; members_json
@@ -1700,9 +1838,9 @@ int nc_group_kp_new(const char *group_id_hex, const char *v_dec, const char *pre
                              "you, and every member's ML-KEM-1024 key must pass its check.")
                       : fail("Key packet could not be built."));
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "packet", jhex(pkt, pl));
-    json_object_object_add(o, "digest", jhex(dig, sizeof(dig)));
-    json_object_object_add(o, "count", jstr_u64(n));
+    obj_add(o, "packet", jhex(pkt, pl));
+    obj_add(o, "digest", jhex(dig, sizeof(dig)));
+    obj_add(o, "count", jstr_u64(n));
     free(pkt);                                 /* ciphertexts and wraps only */
     return nc_end(set_result(o));
 }
@@ -1755,18 +1893,18 @@ int nc_group_kp_read(const char *packet_hex, const char *owner_fp, const char *g
         return nc_end(fail("Key packet could not be read (fault)."));
     }
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "status", json_object_new_string(ST[st]));
+    obj_add(o, "status", json_object_new_string(ST[st]));
     if (st != NC_GROUP_KP_BAD_STRUCTURE && st != NC_GROUP_KP_BAD_SIG) {
-        json_object_object_add(o, "v", jstr_u64(r.hdr.v));
-        json_object_object_add(o, "count", jstr_u64(r.count));
-        json_object_object_add(o, "digest", jhex(r.digest, sizeof(r.digest)));
-        json_object_object_add(o, "prev_digest", jhex(r.hdr.prev_digest, sizeof(r.hdr.prev_digest)));
-        json_object_object_add(o, "record_digest",
+        obj_add(o, "v", jstr_u64(r.hdr.v));
+        obj_add(o, "count", jstr_u64(r.count));
+        obj_add(o, "digest", jhex(r.digest, sizeof(r.digest)));
+        obj_add(o, "prev_digest", jhex(r.hdr.prev_digest, sizeof(r.hdr.prev_digest)));
+        obj_add(o, "record_digest",
                                jhex(r.hdr.record_digest, sizeof(r.hdr.record_digest)));
-        json_object_object_add(o, "issued_at_ms", jstr_u64(r.hdr.issued_at_ms));
+        obj_add(o, "issued_at_ms", jstr_u64(r.hdr.issued_at_ms));
     }
     if (st == NC_GROUP_KP_OK)
-        json_object_object_add(o, "group_key", jhex(r.group_key, sizeof(r.group_key)));
+        obj_add(o, "group_key", jhex(r.group_key, sizeof(r.group_key)));
     nc_wipe(&r, sizeof(r));
     return nc_end(set_result(o));
 }
@@ -1811,8 +1949,8 @@ int nc_group_record_new(const char *group_id_hex, const char *v_dec, const char 
                              "and including you.")
                       : fail("Group record could not be sealed."));
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "record", jhex(rec, rl));
-    json_object_object_add(o, "digest", jhex(dig, sizeof(dig)));
+    obj_add(o, "record", jhex(rec, rl));
+    obj_add(o, "digest", jhex(dig, sizeof(dig)));
     free(rec);                                 /* ciphertext only */
     return nc_end(set_result(o));
 }
@@ -1827,6 +1965,7 @@ int nc_group_record_new(const char *group_id_hex, const char *v_dec, const char 
 int nc_group_record_read(const char *record_hex, const char *group_key_hex,
                          const char *group_id_hex, const char *v_dec, const char *digest_hex,
                          const char *count_dec, const char *owner_fp) {
+    const unsigned long since = nc_memory_failures();
     uint8_t gk[NC_GROUP_KEY_LEN], gid[NC_GROUP_ID_LEN], dig[NC_GROUP_DIGEST_LEN];
     uint32_t v;
     uint64_t count;
@@ -1855,16 +1994,16 @@ int nc_group_record_read(const char *record_hex, const char *group_key_hex,
         return fail("Group record could not be read (fault).");
     }
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "status", json_object_new_string(ST[st]));
+    obj_add(o, "status", json_object_new_string(ST[st]));
     if (st == NC_GROUP_REC_OK) {
-        json_object_object_add(o, "name_hex", jhex(r.name, r.name_len));
+        obj_add(o, "name_hex", jhex(r.name, r.name_len));
         json_object *a = json_object_new_array();
-        for (size_t i = 0; i < r.count; i++) json_object_array_add(a, jhex(r.members[i], NC_GROUP_FP_LEN));
-        json_object_object_add(o, "members", a);
-        json_object_object_add(o, "created_at_ms", jstr_u64(r.created_at_ms));
+        for (size_t i = 0; i < r.count; i++) list_add(a, jhex(r.members[i], NC_GROUP_FP_LEN));
+        obj_add(o, "members", a);
+        obj_add(o, "created_at_ms", jstr_u64(r.created_at_ms));
     }
     nc_wipe(&r, sizeof(r));
-    return set_result(o);
+    return set_result_since(o, since);
 }
 
 /* The owner's HEAD: owner = the session. Result { head (hex, 4,817 B) }. */
@@ -1889,7 +2028,7 @@ int nc_group_head_new(const char *group_id_hex, const char *v_dec, const char *k
                                              : fail("Group head could not be signed."));
     }
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "head", jhex(out, NC_GROUP_HEAD_LEN));
+    obj_add(o, "head", jhex(out, NC_GROUP_HEAD_LEN));
     free(out);
     return nc_end(set_result(o));
 }
@@ -1918,11 +2057,11 @@ int nc_group_head_read(const char *head_hex, const char *owner_fp, const char *g
     if ((unsigned)st >= sizeof(ST) / sizeof(ST[0]))
         return nc_end(fail("Group head could not be read (fault)."));
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "status", json_object_new_string(ST[st]));
+    obj_add(o, "status", json_object_new_string(ST[st]));
     if (st == NC_GROUP_HEAD_OK) {
-        json_object_object_add(o, "v", jstr_u64(h.v));
-        json_object_object_add(o, "kp_digest", jhex(h.kp_digest, sizeof(h.kp_digest)));
-        json_object_object_add(o, "issued_at_ms", jstr_u64(h.issued_at_ms));
+        obj_add(o, "v", jstr_u64(h.v));
+        obj_add(o, "kp_digest", jhex(h.kp_digest, sizeof(h.kp_digest)));
+        obj_add(o, "issued_at_ms", jstr_u64(h.issued_at_ms));
     }
     return nc_end(set_result(o));
 }
@@ -1956,9 +2095,9 @@ int nc_group_msg_new(const char *group_key_hex, const char *group_id_hex, const 
                                                     "at least 1).")
                                              : fail("Group message could not be sealed."));
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "item", jhex(item, il));
-    json_object_object_add(o, "message_id", jhex(mid, sizeof(mid)));
-    json_object_object_add(o, "day", jstr_u64(day));
+    obj_add(o, "item", jhex(item, il));
+    obj_add(o, "message_id", jhex(mid, sizeof(mid)));
+    obj_add(o, "day", jstr_u64(day));
     free(item);                                /* ciphertext only */
     return nc_end(set_result(o));
 }
@@ -1992,7 +2131,7 @@ static int bucket_entry(json_object *o, const uint8_t *b, size_t bl,
     if (rc == NC_GROUP_OK && n > 0) {
         char sender[NC_FP_HEX_LEN + 1];
         fp_hex(items[0].sender_fp, sender);
-        json_object_object_add(o, "sender", json_object_new_string(sender));
+        obj_add(o, "sender", json_object_new_string(sender));
         const uint8_t *spk = NULL;
         if (owner && memcmp(owner, items[0].sender_fp, NC_GROUP_FP_LEN) != 0) {
             status = "wrong_owner";
@@ -2010,20 +2149,20 @@ static int bucket_entry(json_object *o, const uint8_t *b, size_t bl,
                 size_t tl = 0;
                 nc_group_msg_status_t st = nc_group_msg_open(&items[i], gk, spk, text, &tl);
                 json_object *e = json_object_new_object();
-                json_object_object_add(e, "message_id",
+                obj_add(e, "message_id",
                                        jhex(items[i].message_id, NC_GROUP_MSG_ID_LEN));
-                json_object_object_add(e, "timestamp_ms", jstr_u64(items[i].timestamp_ms));
-                json_object_object_add(e, "status", json_object_new_string(
+                obj_add(e, "timestamp_ms", jstr_u64(items[i].timestamp_ms));
+                obj_add(e, "status", json_object_new_string(
                     (unsigned)st < sizeof(ST) / sizeof(ST[0]) ? ST[st] : "fault"));
                 if (st == NC_GROUP_MSG_OK)
-                    json_object_object_add(e, "text_hex", jhex(text, tl));
-                json_object_array_add(a, e);
+                    obj_add(e, "text_hex", jhex(text, tl));
+                list_add(a, e);
                 nc_wipe(text, sizeof(text));
             }
         }
     }
-    json_object_object_add(o, "status", json_object_new_string(status));
-    json_object_object_add(o, "messages", a);
+    obj_add(o, "status", json_object_new_string(status));
+    obj_add(o, "messages", a);
     free(items);                               /* pointers into b */
     return 0;
 }
@@ -2102,14 +2241,15 @@ int nc_group_invite(const char *group_id_hex, const char *name) {
                                                     "valid UTF-8).")
                                              : fail("Group invite could not be written."));
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "json", json_object_new_string_len(js, (int)jl));
-    json_object_object_add(o, "invite_id", jhex(iid, sizeof(iid)));
+    obj_add(o, "json", json_object_new_string_len(js, (int)jl));
+    obj_add(o, "invite_id", jhex(iid, sizeof(iid)));
     free(js);
     return nc_end(set_result(o));
 }
 
 /* A member's answer to an invite. No session key. Result { json }. */
 int nc_group_accept(const char *group_id_hex, const char *invite_id_hex) {
+    const unsigned long since = nc_memory_failures();
     uint8_t gid[NC_GROUP_ID_LEN], iid[NC_GROUP_INVITE_ID_LEN];
     if (parse_hex_fixed(group_id_hex, gid, sizeof(gid)) != 0 ||
         parse_hex_fixed(invite_id_hex, iid, sizeof(iid)) != 0)
@@ -2119,9 +2259,9 @@ int nc_group_accept(const char *group_id_hex, const char *invite_id_hex) {
     if (nc_group_accept_encode(gid, iid, &js, &jl) != NC_GROUP_OK)
         return fail("Group accept could not be written.");
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "json", json_object_new_string_len(js, (int)jl));
+    obj_add(o, "json", json_object_new_string_len(js, (int)jl));
     free(js);
-    return set_result(o);
+    return set_result_since(o, since);
 }
 
 /* The owner's welcome (carries addr_secret: SECRET): owner = the session.
@@ -2148,7 +2288,7 @@ int nc_group_welcome(const char *group_id_hex, const char *addr_secret_hex,
     nc_wipe(sec, sizeof(sec));
     if (rc != NC_GROUP_OK) return nc_end(fail("Group welcome could not be written."));
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "json", json_object_new_string_len(js, (int)jl));
+    obj_add(o, "json", json_object_new_string_len(js, (int)jl));
     nc_wipe(js, jl);
     free(js);
     return nc_end(set_result(o));
@@ -2163,6 +2303,7 @@ int nc_group_welcome(const char *group_id_hex, const char *addr_secret_hex,
  * for a pending invite_id of that contact, consumed once; leave only from a
  * current member, decision 13) is the page's. */
 int nc_group_json_read(const char *json) {
+    const unsigned long since = nc_memory_failures();
     if (!json) return fail("Invalid group message.");
     size_t len = strnlen(json, NC_GROUP_JSON_MAX + 1);   /* over the cap: refused */
     nc_group_json_t j;
@@ -2172,25 +2313,25 @@ int nc_group_json_read(const char *json) {
         return fail("Group message could not be read (fault).");
     }
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "status", json_object_new_string(rc == NC_GROUP_OK ? "ok" : "refused"));
+    obj_add(o, "status", json_object_new_string(rc == NC_GROUP_OK ? "ok" : "refused"));
     if (rc == NC_GROUP_OK) {
         static const char *const TY[] = { "", "invite", "accept", "welcome", "leave" };
-        json_object_object_add(o, "type", json_object_new_string(TY[j.type]));
-        json_object_object_add(o, "group_id", jhex(j.group_id, sizeof(j.group_id)));
+        obj_add(o, "type", json_object_new_string(TY[j.type]));
+        obj_add(o, "group_id", jhex(j.group_id, sizeof(j.group_id)));
         if (j.type != NC_GROUP_JSON_LEAVE)
-            json_object_object_add(o, "invite_id", jhex(j.invite_id, sizeof(j.invite_id)));
+            obj_add(o, "invite_id", jhex(j.invite_id, sizeof(j.invite_id)));
         if (j.type == NC_GROUP_JSON_INVITE || j.type == NC_GROUP_JSON_WELCOME)
-            json_object_object_add(o, "owner", jhex(j.owner_fp, sizeof(j.owner_fp)));
+            obj_add(o, "owner", jhex(j.owner_fp, sizeof(j.owner_fp)));
         if (j.type == NC_GROUP_JSON_INVITE)
-            json_object_object_add(o, "name", json_object_new_string_len(j.name, (int)j.name_len));
+            obj_add(o, "name", json_object_new_string_len(j.name, (int)j.name_len));
         if (j.type == NC_GROUP_JSON_WELCOME) {
-            json_object_object_add(o, "addr_secret", jhex(j.addr_secret, sizeof(j.addr_secret)));
-            json_object_object_add(o, "key_version", jstr_u64(j.key_version));
-            json_object_object_add(o, "kp_digest", jhex(j.kp_digest, sizeof(j.kp_digest)));
+            obj_add(o, "addr_secret", jhex(j.addr_secret, sizeof(j.addr_secret)));
+            obj_add(o, "key_version", jstr_u64(j.key_version));
+            obj_add(o, "kp_digest", jhex(j.kp_digest, sizeof(j.kp_digest)));
         }
     }
     nc_wipe(&j, sizeof(j));
-    return set_result(o);
+    return set_result_since(o, since);
 }
 
 /* ── groups (package G3): secrets, the leave, and the network ───────────
@@ -2258,20 +2399,22 @@ static bool group_end_ok(uint64_t *end) {
  * group_key, addr_secret } (32 bytes each, hex): a new group takes all
  * three (bytes "Secrets per group"); a rotation takes group_key only. */
 int nc_group_random(void) {
+    const unsigned long since = nc_memory_failures();
     uint8_t b[NC_GROUP_ID_LEN + NC_GROUP_KEY_LEN + NC_GROUP_SECRET_LEN];
     if (qgp_platform_random(b, sizeof(b)) != 0) return fail("No randomness available.");
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "group_id", jhex(b, NC_GROUP_ID_LEN));
-    json_object_object_add(o, "group_key", jhex(b + NC_GROUP_ID_LEN, NC_GROUP_KEY_LEN));
-    json_object_object_add(o, "addr_secret",
+    obj_add(o, "group_id", jhex(b, NC_GROUP_ID_LEN));
+    obj_add(o, "group_key", jhex(b + NC_GROUP_ID_LEN, NC_GROUP_KEY_LEN));
+    obj_add(o, "addr_secret",
                            jhex(b + NC_GROUP_ID_LEN + NC_GROUP_KEY_LEN, NC_GROUP_SECRET_LEN));
     nc_wipe(b, sizeof(b));
-    return set_result(o);
+    return set_result_since(o, since);
 }
 
 /* A member's leave (decision 13), sent to the owner over 1:1. No session
  * key. Result { json }. */
 int nc_group_leave(const char *group_id_hex) {
+    const unsigned long since = nc_memory_failures();
     uint8_t gid[NC_GROUP_ID_LEN];
     if (parse_hex_fixed(group_id_hex, gid, sizeof(gid)) != 0) return fail("Invalid group id.");
     char *js = NULL;
@@ -2279,9 +2422,9 @@ int nc_group_leave(const char *group_id_hex) {
     if (nc_group_leave_encode(gid, &js, &jl) != NC_GROUP_OK)
         return fail("Group leave could not be written.");
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "json", json_object_new_string_len(js, (int)jl));
+    obj_add(o, "json", json_object_new_string_len(js, (int)jl));
     free(js);
-    return set_result(o);
+    return set_result_since(o, since);
 }
 
 /* ONE value at a HEAD (1), KEY PACKET (2) or RECORD (3) address: the OWNED
@@ -2315,7 +2458,7 @@ int nc_group_get(int purpose, const char *group_id_hex, const char *secret_hex,
     } else {
         add_read(o, raw.outcome, raw.why);
         if (raw.outcome == NC_FOUND && raw.value)
-            json_object_object_add(o, "data", jhex(raw.value->data, raw.value->data_len));
+            obj_add(o, "data", jhex(raw.value->data, raw.value->data_len));
     }
     nc_read_clear(&raw);
     return nc_end(set_result(o));
@@ -2446,7 +2589,7 @@ int nc_group_put(int purpose, const char *group_id_hex, const char *secret_hex,
     }
     in_free(val, vl);
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "status", json_object_new_string(status));
+    obj_add(o, "status", json_object_new_string(status));
     add_read(o, raw.outcome, raw.why);
     add_put(o, &pr);
     nc_read_clear(&raw);
@@ -2505,14 +2648,14 @@ int nc_group_bucket_send(const char *group_id_hex, const char *salt_hex, const c
     }
     static const char *const ST[] = { "published", "unchanged", "wait", "refused", "full", "failed" };
     json_object *o = json_object_new_object();
-    json_object_object_add(o, "status", json_object_new_string(ST[r->status]));
+    obj_add(o, "status", json_object_new_string(ST[r->status]));
     add_read(o, r->outcome, r->why);
     add_put(o, &r->put);
-    json_object_object_add(o, "count", jstr_u64(r->count));
+    obj_add(o, "count", jstr_u64(r->count));
     json_object *ids = json_object_new_array();
     for (size_t i = 0; i < r->count; i++)
-        json_object_array_add(ids, jhex(r->ids[i], NC_GROUP_MSG_ID_LEN));
-    json_object_object_add(o, "ids", ids);
+        list_add(ids, jhex(r->ids[i], NC_GROUP_MSG_ID_LEN));
+    obj_add(o, "ids", ids);
     free(r);
     return nc_end(set_result(o));
 }
@@ -2537,11 +2680,11 @@ static int bucket_page(void *user, const nc_row_t *rows, size_t n) {
         json_object *e = json_object_new_object();
         char owner[NC_FP_HEX_LEN + 1];
         fp_hex(rows[i].owner_fp.bytes, owner);
-        json_object_object_add(e, "owner", json_object_new_string(owner));
+        obj_add(e, "owner", json_object_new_string(owner));
         if (bucket_entry(e, rows[i].data, rows[i].data_len, w->gid, w->v, w->day,
                          w->gk, rows[i].owner_fp.bytes) != 0)
             w->fault = 1;
-        json_object_array_add(w->a, e);
+        list_add(w->a, e);
         if (w->fault) return 1;
     }
     return 0;
@@ -2600,10 +2743,10 @@ int nc_group_bucket_fetch(const char *group_id_hex, const char *salt_hex, const 
     json_object *o = json_object_new_object();
     add_read(o, open.outcome, open.why);
     add_next(o, &open);
-    json_object_object_add(o, "truncated", json_object_new_boolean(false));
-    json_object_object_add(o, "pages", jstr_u64(open.pages));
-    json_object_object_add(o, "expired", jstr_u64(open.expired));
-    json_object_object_add(o, "buckets", w.a);
+    obj_add(o, "truncated", json_object_new_boolean(false));
+    obj_add(o, "pages", jstr_u64(open.pages));
+    obj_add(o, "expired", jstr_u64(open.expired));
+    obj_add(o, "buckets", w.a);
     nc_wipe(gk, sizeof(gk));
     if (w.fault || !w.a) {
         json_object_put(o);
@@ -2789,9 +2932,7 @@ void nc_session_wipe(void) {
     state_result_drop();
     nc_wipe(g_hist_key, sizeof(g_hist_key));
     g_hist_ok = 0;
-    nc_wipe(g_peers, sizeof(g_peers));
-    g_n_peers = 0;
-    g_next_peer = 0;
+    nc_wipe(&g_peers, sizeof(g_peers));
     memset(&g_ctx, 0, sizeof(g_ctx));
     g_unlocked = 0;
 }

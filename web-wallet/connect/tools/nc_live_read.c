@@ -380,10 +380,10 @@ int main(int argc, char **argv) {
     } else {
         print_read("contact requests", rq.read.outcome, rq.read.why,
                    rq.read.node_rc);
-        printf("  requests: %zu (bad: %zu, withdrawn: %zu, pages: %zu, "
-               "rows: %zu, expired: %zu; read to the end of the key)\n",
-               rq.count, rq.bad_request, rq.cancelled, rq.read.pages,
-               rq.read.rows, rq.read.expired);
+        printf("  requests: %zu (bad: %zu, withdrawn: %zu, old format: %zu, "
+               "pages: %zu, rows: %zu, expired: %zu; read to the end of the key)\n",
+               rq.count, rq.bad_request, rq.cancelled, rq.old_format,
+               rq.read.pages, rq.read.rows, rq.read.expired);
         for (size_t i = 0; i < rq.count; i++)
             printf("    from %.16s...%s%s\n", rq.items[i].sender_fp,
                    rq.items[i].is_acceptance ? " acceptance" : "",
@@ -415,10 +415,10 @@ int main(int argc, char **argv) {
             } else {
                 print_read("salt agreement", sr.read.outcome, sr.read.why,
                            sr.read.node_rc);
-                printf("  salt present: %s (packets authenticated: %zu, "
-                       "wrong pair: %zu)\n",
+                printf("  salt present: %s (entries opened: %zu, "
+                       "not opened for this pair: %zu, old packets: %zu)\n",
                        sr.found ? "yes" : "no", sr.authenticated,
-                       sr.wrong_pair);
+                       sr.wrong_pair, sr.old_packets);
                 if (sr.found) {
                     memcpy(agreed_salt, sr.salt, NC_SALT_LEN);
                     agreed_found = true;

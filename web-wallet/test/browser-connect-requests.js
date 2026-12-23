@@ -18,6 +18,14 @@
 // sent" (not a contact); a message written there is published to our
 // outbox under the salt offered in the request; after acceptance the same
 // conversation goes on unmarked. Fails on 0.1.98 at the "Request sent" row.
+// Contact request privacy (plan 2026-12-23-contact-request-privacy.md, T-15):
+// the fake module gives every request its own salt and an acceptance names the
+// salt of the request it answers; the pending request of D is completed by the
+// acceptance that names its salt and not by one that names another. A fake
+// module cannot show that the real one writes `answers` (browser-connect-node.js).
+// A box that cannot be read after an empty one was: the list stops saying "No
+// new requests." and says it could not be read; the next good read puts it
+// back. Without the catch in messages.js syncRequests it fails there.
 // Requires: nothing beyond `npm ci` and a Chromium. Leaves nothing behind.
 // How it can lie: every answer is the in-memory fake's — nothing proves a
 // real node stores or returns these records. The page loads src/style.css
@@ -28,6 +36,7 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { startPreview } from './preview-server.js';
+import { REQUEST_STATUS_TEXT } from '../src/connect/core.js';
 
 const port = 4199;
 const server = await startPreview(['node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', String(port), '--strictPort'], port);
@@ -54,9 +63,19 @@ try {
     const ui = await import('/src/connect/ui/messages.js');
     const { CONTACT_ACCEPTED_MSG } = await import('/src/connect/core.js');
     const ids = { a: '11'.repeat(64), b: '22'.repeat(64), c: '33'.repeat(64), d: '44'.repeat(64) };
-    const salt = '55'.repeat(32);
-    const network = { inbox: {}, contacts: {}, writes: [] };
-    const request = (sender, acceptance = false, message = '') => ({ sender, acceptance, message: acceptance ? CONTACT_ACCEPTED_MSG : message, salt, timestamp: String(Math.floor(Date.now() / 1000)) });
+    // Every request the fake module writes has its OWN salt (never zero, never
+    // equal to another), and an acceptance names the salt of the request it
+    // answers (`answers`): with one salt for all, an acceptance of one request
+    // could not be told from an acceptance of another.
+    const salt = '55'.repeat(32);   // the salt of the contact list / agreement answers below
+    let saltCounter = 0;
+    const freshSalt = () => { saltCounter += 1; return saltCounter.toString(16).padStart(2, '0').repeat(32); };
+    // `statuses`: the status the NEXT nc_request_new answers with instead of
+    // 'sent' (nothing written); `boxReads`: how often each owner's request box was read.
+    const network = { inbox: {}, contacts: {}, writes: [], offered: {}, statuses: {}, boxReads: {} };
+    const request = (sender, acceptance = false, message = '', own = freshSalt(), answers = null) => ({
+      sender, acceptance, message: acceptance ? CONTACT_ACCEPTED_MSG : message, salt: own, answers: acceptance ? answers : null,
+      timestamp: String(Math.floor(Date.now() / 1000)) });
     const putRequest = (to, value) => {
       network.inbox[to] = [...(network.inbox[to] || []).filter(r => r.sender !== value.sender), value];
     };
@@ -77,18 +96,31 @@ try {
               case 'nc_unlock': result = { fingerprint: owner, fresh: false }; break;
               case 'nc_profile_get': result = { outcome: 'found', profile: { fingerprint: args[0], has_mlkem: true, seq: '1791500000', end: '0' } }; break;
               case 'nc_contacts_get': result = { outcome: 'found', contacts: structuredClone(network.contacts[owner] || []), seq: '1791500000', end: '0' }; break;
-              case 'nc_requests_get': result = { outcome: 'found', requests: structuredClone(network.inbox[owner] || []) }; break;
-              case 'nc_request_new':
+              case 'nc_requests_get':
+                network.boxReads[owner] = (network.boxReads[owner] || 0) + 1;
+                if (network.failBox) throw new Error('Contact requests could not be read (-3).');
+                result = { outcome: 'found', requests: structuredClone(network.inbox[owner] || []) };
+                break;
+              case 'nc_request_new': {
+                if (network.statuses.nc_request_new) { result = { status: network.statuses.nc_request_new, stage: 'key' }; delete network.statuses.nc_request_new; break; }
+                network.writes.push({ owner, name, args });
+                const offeredSalt = freshSalt();
+                network.offered[`${owner}>${args[0]}`] = offeredSalt;
+                putRequest(args[0], request(owner, false, args[1], offeredSalt));
+                result = { status: 'sent', salt: offeredSalt };
+                break;
+              }
               case 'nc_request_approve':
                 network.writes.push({ owner, name, args });
-                putRequest(args[0], request(owner, name === 'nc_request_approve', args[1]));
-                result = { salt };
+                putRequest(args[0], request(owner, true, '', args[1], args[2]));
+                result = { status: 'sent' };
                 break;
               case 'nc_request_withdraw':
                 network.writes.push({ owner, name, args });
                 network.inbox[args[0]] = (network.inbox[args[0]] || []).filter(r => r.sender !== owner);
-                result = {};
+                result = { status: 'sent' };
                 break;
+              case 'nc_request_own': result = { outcome: 'found', why: 'none', format: 'new' }; break;
               case 'nc_contacts_add': {
                 network.writes.push({ owner, name, args });
                 const contacts = network.contacts[owner] ||= [];
@@ -128,6 +160,21 @@ try {
   await open('a');
   await page.evaluate(() => window.requestsTest.ui.messagesNavigate('add'));
   await page.locator('#nc-add-id').fill('22'.repeat(64));
+  // A send that ends with a status (here "no key found") shows that status's own
+  // text and keeps what was typed: the ID and the note stay in the form, nothing
+  // is pending, nothing was written (plan 4.2, D-3). Without the status text the
+  // page would show its general sentence, and without keeping the form the user
+  // would have to type both again.
+  await page.locator('#nc-add-note').fill('a typed note');
+  await page.evaluate(() => { window.requestsTest.network.statuses.nc_request_new = 'no_key'; });
+  await page.evaluate(() => document.querySelector('#nc-add-form').requestSubmit());
+  await page.waitForFunction(() => document.querySelector('#nc-add-form .add-status[data-state="error"]'));
+  assert.equal(await page.locator('#nc-add-form .add-status').innerText(), REQUEST_STATUS_TEXT.no_key);
+  assert.equal(await page.locator('#nc-add-id').inputValue(), '22'.repeat(64), 'the typed ID stays');
+  assert.equal(await page.locator('#nc-add-note').inputValue(), 'a typed note', 'the typed note stays');
+  assert.equal(await page.evaluate(() => window.requestsTest.network.writes.length), 0, 'nothing was written');
+  assert.equal(await page.evaluate(() => window.requestsTest.ui.vaultHost.contacts().length), 0);
+  assert.equal(await page.locator('#nc-add-form button[type="submit"]').innerText(), 'Send request', 'the button is back');
   // 0.1.98 (operator: two presses sent two): the second press while the
   // first runs does nothing — one write, one pending entry, a clear result.
   await page.evaluate(() => { const f = document.querySelector('#nc-add-form'); f.requestSubmit(); f.requestSubmit(); });
@@ -174,6 +221,16 @@ try {
   assert.equal(await requestRows.count(), 0);
   assert.deepEqual(await contacts(), []);
   assert.deepEqual(await page.evaluate(() => window.requestsTest.network.writes), []);
+  const requestsText = text => page.waitForFunction(t => document.querySelector('.messenger-contacts .request-list').textContent.includes(t), text);
+  await requestsText('No new requests.');
+  await page.evaluate(() => { window.requestsTest.network.failBox = true; });
+  await page.clock.fastForward(30000);
+  await requestsText('Contact requests could not be read from the network right now.');
+  assert.doesNotMatch(await page.locator('.messenger-contacts .request-list').first().innerText(), /No new requests/);
+  await page.evaluate(() => { window.requestsTest.network.failBox = false; });
+  await page.clock.fastForward(30000);
+  await requestsText('No new requests.');
+  await settled();
 
   // Retaining the outgoing request still permits the normal automatic
   // completion, including withdrawing the original request from B's inbox.
@@ -199,12 +256,28 @@ try {
   assert.equal(sent.length, 1);
   assert.equal(sent[0].owner, '44'.repeat(64));
   assert.equal(sent[0].args[0], '22'.repeat(64));
-  assert.equal(sent[0].args[1], '55'.repeat(32), 'published under the salt offered in the request');
+  const offeredToB = await page.evaluate(() => window.requestsTest.network.offered[`${window.requestsTest.ids.d}>${window.requestsTest.ids.b}`]);
+  assert.match(offeredToB, /^[0-9a-f]{64}$/);
+  assert.equal(sent[0].args[1], offeredToB, 'published under the salt offered in the request');
   assert.deepEqual(JSON.parse(sent[0].args[2]).map(m => m.text), ['hello before acceptance']);
+  // An acceptance that answers another request completes nothing, whatever its
+  // time (plan 4.4); only the one that names this request's salt does.
   await page.evaluate(() => {
     const t = window.requestsTest;
-    t.putRequest(t.ids.d, t.request(t.ids.b, true));
+    t.putRequest(t.ids.d, t.request(t.ids.b, true, '', undefined, '99'.repeat(32)));
   });
+  // Wait until D's request box was read AFTER the acceptance was put there: the
+  // assertion below would otherwise pass before the round had looked at it.
+  const readsBefore = await page.evaluate(() => window.requestsTest.network.boxReads[window.requestsTest.ids.d] || 0);
+  await page.clock.fastForward(30000);
+  await page.waitForFunction(n => (window.requestsTest.network.boxReads[window.requestsTest.ids.d] || 0) > n, readsBefore);
+  await settled();
+  assert.deepEqual(await contacts(), [], 'an acceptance that answers another request is not an acceptance of this one');
+  assert.equal(await pendingRow.locator('.request-label').innerText(), 'Request sent', 'still pending');
+  await page.evaluate(offered => {
+    const t = window.requestsTest;
+    t.putRequest(t.ids.d, t.request(t.ids.b, true, '', undefined, offered));
+  }, offeredToB);
   await page.clock.fastForward(30000);
   await page.waitForFunction(() => window.requestsTest.network.contacts[window.requestsTest.ids.d]?.length === 1);
   await settled();

@@ -4,8 +4,8 @@
 //
 // What it proves: the SHIPPED module (src/nodus/send.js + send.wasm, the nc_*
 // exports of connect/nc_wasm.c) driven through src/connect/core.js in a
-// Chromium page, with TWO generated identities (A and B; a random 24-word
-// phrase each, per run; no phrase of anyone), stores and reads Connect's
+// Chromium page, with generated identities (A and B, and a third one, C, for
+// step 3b; a random 24-word phrase each, per run; no phrase of anyone), stores and reads Connect's
 // records on the new DHT of the node over the wss setup
 // browser-nodus-caddy.js already uses. Every record is asserted from the
 // OTHER identity's side, or by a second read:
@@ -15,12 +15,21 @@
 //      verified profile);
 //   2. a profile change: A edits two fields (version goes up), B reads the
 //      new text;
-//   3. request, request box, acceptance: A sends a request to B (the salt it
-//      returns), B's box (requestsFetch) holds it with that salt, B accepts
-//      with the same salt, A's box holds the acceptance of B;
+//   3. request, request box, acceptance: A sends a request to B (status
+//      "sent", the salt it returns), B's box (requestsFetch) holds it with that
+//      salt, B accepts with the same salt and names the request it answers, A's
+//      box holds the acceptance of B with the fixed text and `answers` equal
+//      to the salt A offered; the stored bytes of A's request and of B's
+//      acceptance (read with nodus-cli) are 1,929 bytes, start with the tag
+//      "NDS.CREQ.v3" and hold neither the note nor the salt;
+//   3b. a third identity C, whose profile A never read and who never read A's:
+//      the request and the acceptance find the keys inside the call;
+//   3c. a request to a random fingerprint (no profile) is refused with the
+//      "no key" text, and nothing is stored for it;
 //   4. salt agreement: A reconciles its salt for B (an empty read publishes
 //      it), B reads it (saltGet: found, the same salt), B reconciles and has
-//      nothing to write;
+//      nothing to write; the stored record of A is 3,248 bytes and starts with
+//      the tag "NDS.CSAL.v3";
 //   5. contact list: A stores it with B in it, reads it back (own list, a
 //      second read), extends it by one more fingerprint, reads it again: both
 //      are in it and B's salt is kept;
@@ -75,16 +84,25 @@
 //   NODUS_TEST_NODE_FP_FILE   the file holding it
 //   NODUS_TEST_CHAIN_ID  the chain id (64 hex), or NODUS_TEST_CHAIN_ID_FILE
 // Optional: CADDY_TEST_PORT (default 4443), TEST_PAGE_PORT (default 4192),
-// CHROMIUM_PATH. Exit 0 = passed, 1 = failed, 2 = NOT RUN (a missing
-// prerequisite is missing coverage, never a pass).
-// Leaves behind: records of the two generated identities on the cluster
+// CHROMIUM_PATH. For the raw-byte checks of steps 3, 3c and 4: NODUS_TEST_CLI
+// (the nodus-cli binary), NODUS_TEST_CLI_SERVER (the node's client address),
+// NODUS_TEST_CLI_PORT (optional) and NODUS_TEST_CLI_IDENTITY (an identity
+// directory); without them those checks are counted and the run ends NOT RUN.
+// Exit 0 = passed, 1 = failed, 2 = NOT RUN (a missing prerequisite is missing
+// coverage, never a pass).
+// Leaves behind: records of the generated identities on the cluster
 // (profiles, request-box entries, contact list, salt packet, a day of
 // messages, an acknowledgement and a group day; each ends within 7 to 30 days
 // of the cluster's life, the withdrawn request is an empty entry); the
 // identities exist only in this process. Caddy and the page server are
 // killed; temp dirs removed. Fixed local ports 4443 / 4192 (a busy port
 // fails, never reused).
-// How it can lie: one node answers the page, so a read that the node
+// Not covered (this page has no bundler, so the Messages page cannot be
+// loaded here): the pair completed through the real Messages page. The
+// acceptance's effect on the page is test/browser-contact-recovery.js.
+// How it can lie: the byte checks look for the note and the salt only in
+// their plain forms (text, raw bytes, hex text), not in any other encoding;
+// a sealed body that leaked the salt in another form would pass. One node answers the page, so a read that the node
 // satisfies from its own file proves the node's answer, not the replication
 // (test_kad_store_fetch.sh); "published" is the module's word for a store the
 // node reported STORED and every read is a second, separate call; the group
@@ -93,7 +111,7 @@
 // 24-word phrase generated per run is not a funded or named identity, so
 // nothing here touches the wallet's money or a chain name.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -102,6 +120,7 @@ import { join, extname, normalize, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 import { Mnemonic } from 'ethers';
+import { CONTACT_ACCEPTED_MSG, REQUEST_STATUS_TEXT } from '../src/connect/core.js';
 
 const need = name => process.env[name] || null;
 const fromFile = (v, f) => v || (need(f) && readFileSync(need(f), 'utf8').trim());
@@ -111,6 +130,55 @@ const chainId = fromFile(need('NODUS_TEST_CHAIN_ID'), 'NODUS_TEST_CHAIN_ID_FILE'
 if (!wsPort || !/^[0-9a-f]{128}$/.test(nodeFp || '') || !/^[0-9a-f]{64}$/.test(chainId || '')) {
   console.log('NOT RUN: set NODUS_TEST_WS_PORT, NODUS_TEST_NODE_FP[_FILE] (128 hex) and NODUS_TEST_CHAIN_ID[_FILE] (64 hex) for a running localhost node on a version-3 chain.');
   process.exit(2);
+}
+// The stored bytes of a record are read with nodus-cli (the module returns
+// only what it could open): `nodus-cli -s <ip> [-p <port>] -i <identity dir>
+// get --open --writer <fp> "<key text>"` (nodus/tools/nodus-cli.c cmd_get).
+// Without these three settings the raw-byte checks cannot run: every one of
+// them is then counted and the run ends NOT RUN (exit 2) after the steps that
+// need no CLI, never as a pass.
+const cliPath = need('NODUS_TEST_CLI'), cliServer = need('NODUS_TEST_CLI_SERVER'), cliPort = need('NODUS_TEST_CLI_PORT'), cliIdentity = need('NODUS_TEST_CLI_IDENTITY');
+const cliReady = !!(cliPath && cliServer && cliIdentity);
+let rawSkipped = 0;
+// The tags of the two sealed formats (plan 5.1): ASCII and five zero bytes.
+const REQUEST_TAG = Buffer.from('NDS.CREQ.v3\0\0\0\0\0', 'latin1'), SALT_TAG = Buffer.from('NDS.CSAL.v3\0\0\0\0\0', 'latin1');
+// nodus-cli prints a body as printable ASCII as it is, except the backslash,
+// and every other byte as \xNN (cli_print_body): the backslash is itself
+// printed as \x5c, so the decoding is unambiguous.
+function decodeBody(text) {
+  const out = [];
+  for (let i = 0; i < text.length;) {
+    if (text[i] === '\\') {
+      assert.match(text.slice(i, i + 4), /^\\x[0-9a-f]{2}$/, `a body escape at ${i}`);
+      out.push(parseInt(text.slice(i + 2, i + 4), 16)); i += 4;
+    } else { out.push(text.charCodeAt(i)); i += 1; }
+  }
+  return Buffer.from(out);
+}
+// The body of `writer`'s entry under the OPEN key `text`, as stored, or null
+// (no CLI configured; or, with allowEmpty, nothing stored: exit 2 "EMPTY").
+function rawEntry(text, writer, { allowEmpty = false } = {}) {
+  if (!cliReady) { rawSkipped += 1; return null; }
+  const run = spawnSync(cliPath, ['-s', cliServer, ...(cliPort ? ['-p', cliPort] : []), '-i', cliIdentity, 'get', '--open', '--writer', writer, text], { encoding: 'latin1' });
+  if (allowEmpty && run.status === 2) return null;
+  assert.equal(run.status, 0, `nodus-cli get ${text}: exit ${run.status}\n${run.stdout}${run.stderr}`);
+  const line = run.stdout.split('\n').find(l => l.startsWith('  writer='));
+  assert.ok(line, `nodus-cli get ${text}: no record line in\n${run.stdout}`);
+  const m = / body\((\d+)\)=(.*)$/.exec(line);
+  assert.ok(m, `nodus-cli get ${text}: no body in ${line}`);
+  const bytes = decodeBody(m[2]);
+  assert.equal(bytes.length, Number(m[1]), 'the decoded body has the length the tool printed');
+  return bytes;
+}
+// A sealed body: the exact length, its tag at offset 0 (so not the old
+// "DNAR" format), and nothing of the plaintext in the open: not the note, not
+// the salt as bytes and not as hex text.
+function assertSealed(bytes, tag, length, texts, saltHex, what) {
+  assert.equal(bytes.length, length, `${what}: length`);
+  assert.ok(bytes.subarray(0, 16).equals(tag), `${what}: tag`);
+  for (const text of texts) assert.equal(bytes.includes(Buffer.from(text, 'utf8')), false, `${what}: the note is in the open`);
+  assert.equal(bytes.includes(Buffer.from(saltHex, 'hex')), false, `${what}: the salt is in the open as bytes`);
+  assert.equal(bytes.includes(Buffer.from(saltHex, 'latin1')), false, `${what}: the salt is in the open as text`);
 }
 const caddyPort = Number(process.env.CADDY_TEST_PORT || 4443);
 const pagePort = Number(process.env.TEST_PAGE_PORT || 4192);
@@ -160,7 +228,7 @@ const staticServer = createServer((req, res) => {
 });
 
 const work = mkdtempSync(join(tmpdir(), 'nodus-connect-node-'));
-let caddy = null, browser = null, failed = false;
+let caddy = null, browser = null, failed = false, notRun = false;
 const step = text => console.log(`[ok] ${text}`);
 try {
   await new Promise((ok, no) => { staticServer.once('error', no); staticServer.listen(pagePort, '127.0.0.1', ok); });
@@ -184,22 +252,27 @@ try {
     await tab.waitForFunction(() => window.ready === true);
     return tab;
   };
-  const tabA = await open(), tabB = await open();
+  const tabA = await open(), tabB = await open(), tabC = await open();
   const network = { chainId, scheme: 'wss', endpoints: [{ host: '127.0.0.1', port: caddyPort }], pins: [nodeFp] };
 
-  // Two generated identities, a fresh random phrase each.
+  // The generated identities, a fresh random phrase each.
   const { nodusSigningSeed } = await import('../src/nodus/derive.js');
   const { normalizePhrase } = await import('../src/recovery.js');
   const phraseA = normalizePhrase(Mnemonic.entropyToPhrase(randomBytes(32)));
   const phraseB = normalizePhrase(Mnemonic.entropyToPhrase(randomBytes(32)));
-  assert.notEqual(phraseA, phraseB);
+  const phraseC = normalizePhrase(Mnemonic.entropyToPhrase(randomBytes(32)));
+  assert.notEqual(phraseA, phraseB); assert.notEqual(phraseA, phraseC);
   const seedHex = phrase => Buffer.from(nodusSigningSeed(phrase)).toString('hex');
   const A = (method, ...args) => tabA.evaluate(([m, a]) => window.run(m, a), [method, args]);
   const B = (method, ...args) => tabB.evaluate(([m, a]) => window.run(m, a), [method, args]);
+  const C = (method, ...args) => tabC.evaluate(([m, a]) => window.run(m, a), [method, args]);
   const fpA = await tabA.evaluate(([n, s, w]) => window.up(n, s, w), [network, seedHex(phraseA), phraseA]);
   const fpB = await tabB.evaluate(([n, s, w]) => window.up(n, s, w), [network, seedHex(phraseB), phraseB]);
-  assert.match(fpA, /^[0-9a-f]{128}$/); assert.match(fpB, /^[0-9a-f]{128}$/); assert.notEqual(fpA, fpB);
-  step(`two identities unlocked through Caddy: ${fpA.slice(0, 12)}… and ${fpB.slice(0, 12)}…`);
+  // C is the third identity of step 3b: it never reads A's profile, and A never reads C's.
+  const fpC = await tabC.evaluate(([n, s, w]) => window.up(n, s, w), [network, seedHex(phraseC), phraseC]);
+  assert.match(fpA, /^[0-9a-f]{128}$/); assert.match(fpB, /^[0-9a-f]{128}$/); assert.match(fpC, /^[0-9a-f]{128}$/);
+  assert.notEqual(fpA, fpB); assert.notEqual(fpA, fpC);
+  step(`three identities unlocked through Caddy: ${fpA.slice(0, 12)}…, ${fpB.slice(0, 12)}… and ${fpC.slice(0, 12)}…`);
 
   // 1. first profile, created and read from the other side
   const created = await A('profileUpdate', { bio: 'first bio of A' }, { firstOk: true });
@@ -229,6 +302,7 @@ try {
 
   // 3. request, request box, acceptance
   const sent = await A('requestSend', fpB, 'hello from A');
+  assert.equal(sent.status, 'sent', `A's request: ${JSON.stringify(sent)}`);
   assert.match(sent.salt, /^[0-9a-f]{64}$/);
   const boxB = await B('requestsFetch');
   assert.equal(boxB.outcome, 'found', `B's box: ${JSON.stringify(boxB)}`);
@@ -237,15 +311,51 @@ try {
   assert.equal(req.message, 'hello from A');
   assert.equal(req.salt, sent.salt);
   assert.equal(req.acceptance, false);
-  await B('requestAccept', fpA, sent.salt);
+  assert.equal(req.answers, null, 'a request answers nothing');
+  assert.deepEqual(boxB.oldFormat, [], 'no entry of the box is in the old format');
+  // The stored bytes of A's entry (before the withdrawal of step 9): the
+  // sealed body only, nothing of the note or the salt in the open.
+  const rawRequest = rawEntry(`${fpB}:requests`, fpA);
+  if (rawRequest) assertSealed(rawRequest, REQUEST_TAG, 1929, ['hello from A'], sent.salt, 'A\'s request in B\'s box');
+  // B answers with the salt of the request it answers, and names it. B read
+  // A's profile in step 1; the module held the key and looks it up again
+  // itself when it does not (step 3b).
+  const accepted = await B('requestAccept', fpA, sent.salt, req.salt);
+  assert.equal(accepted.status, 'sent', `B's acceptance: ${JSON.stringify(accepted)}`);
   const boxA = await A('requestsFetch');
   assert.equal(boxA.outcome, 'found', `A's box: ${JSON.stringify(boxA)}`);
   const acc = boxA.requests.find(r => r.sender === fpB);
   assert.ok(acc, 'A finds the answer of B in its box');
   assert.equal(acc.acceptance, true);
+  assert.equal(acc.message, CONTACT_ACCEPTED_MSG, 'the acceptance carries the fixed text');
   assert.equal(acc.salt, sent.salt);
+  assert.equal(acc.answers, sent.salt, 'the acceptance names the salt of the request it answers');
+  const rawAcceptance = rawEntry(`${fpA}:requests`, fpB);
+  if (rawAcceptance) assertSealed(rawAcceptance, REQUEST_TAG, 1929, [], sent.salt, 'B\'s acceptance in A\'s box');
   const S = sent.salt;
-  step('3 request: sent by A, in B\'s box with its salt, accepted by B, the acceptance in A\'s box');
+  step(`3 request: sent by A, in B's box with its salt, accepted by B (the acceptance names the request), in A's box${rawRequest && rawAcceptance ? '; both stored bodies are sealed' : ' (stored bodies NOT read: no nodus-cli)'}`);
+
+  // 3b. the key is looked up inside the call. C never read A's profile and A
+  // never read C's: the request and the acceptance find the keys themselves.
+  const createdC = await C('profileUpdate', { bio: 'first bio of C' }, { firstOk: true });
+  assert.equal(createdC.status, 'published', `C's first profile: ${JSON.stringify(createdC)}`);
+  const sentC = await A('requestSend', fpC, 'hello C, from A');
+  assert.equal(sentC.status, 'sent', `A's request to C, with no profile read before: ${JSON.stringify(sentC)}`);
+  const boxC = await C('requestsFetch');
+  const reqC = boxC.requests.find(r => r.sender === fpA);
+  assert.ok(reqC, 'C finds the request of A');
+  assert.equal(reqC.salt, sentC.salt);
+  assert.equal((await C('requestAccept', fpA, sentC.salt, reqC.salt)).status, 'sent', 'C accepts with no profile of A read before');
+  const accC = (await A('requestsFetch')).requests.find(r => r.sender === fpC);
+  assert.ok(accC, 'A finds the acceptance of C');
+  assert.equal(accC.answers, sentC.salt);
+  step('3b request and acceptance with no profile read before: the module finds the keys in the call');
+
+  // 3c. nothing is sent to a fingerprint nobody wrote a profile for
+  const noKey = randomBytes(64).toString('hex');
+  await assert.rejects(A('requestSend', noKey, 'hello nobody'), error => error.message.includes(REQUEST_STATUS_TEXT.no_key), 'no key found: the status text, nothing sent');
+  assert.equal(rawEntry(`${noKey}:requests`, fpA, { allowEmpty: true }), null, 'nothing was stored for a person without a key');
+  step(`3c a request to a fingerprint without a key is refused with its own text${cliReady ? ' and stores nothing' : ' (whether something was stored NOT read: no nodus-cli)'}`);
 
   // 4. salt agreement
   const rec = await A('saltReconcile', fpB, S);
@@ -257,7 +367,11 @@ try {
   const recB = await B('saltReconcile', fpA, S);
   assert.equal(recB.status, 'nothing_to_write', `B reconciles: ${JSON.stringify(recB)}`);
   assert.equal(recB.salt, S);
-  step('4 salt agreement: published by A, read by B, B has nothing to write');
+  // The stored record of A for the pair: the sealed body, no salt in the open.
+  const [lo, hi] = fpA <= fpB ? [fpA, fpB] : [fpB, fpA];
+  const rawAgreement = rawEntry(`${lo}:${hi}:salt_agreement`, fpA);
+  if (rawAgreement) assertSealed(rawAgreement, SALT_TAG, 3248, [], S, 'the salt agreement record of A and B');
+  step(`4 salt agreement: published by A, read by B, B has nothing to write${rawAgreement ? '; the stored record is sealed' : ' (stored record NOT read: no nodus-cli)'}`);
 
   // 5. contact list: stored, read, extended
   const listed = await A('contactsAdd', [{ fp: fpB, salt: S }], { firstOk: true });
@@ -332,7 +446,7 @@ try {
   step(`8 group day ${mA.day}: one entry from each of two writers, both read by both`);
 
   // 9. a withdrawal
-  await A('requestCancel', fpB);
+  assert.equal((await A('requestCancel', fpB)).status, 'sent', 'the withdrawal is stored');
   const boxAfter = await B('requestsFetch');
   assert.equal(boxAfter.outcome, 'found', `B's box after the withdrawal: ${JSON.stringify(boxAfter)}`);
   assert.equal(boxAfter.requests.find(r => r.sender === fpA), undefined, 'the withdrawn request is gone');
@@ -355,7 +469,10 @@ try {
   assert.equal(nothing.outcome, 'empty', `the profile of a fingerprint nobody wrote: ${JSON.stringify(nothing)}`);
   step('11 an address nobody wrote reads "empty" (a whole cluster answered)');
 
-  console.log('PASS browser-connect-node (page context only; one node; no chain name, so no group head, key packet or record)');
+  if (rawSkipped) {
+    console.log(`NOT RUN: ${rawSkipped} raw-byte check(s) of steps 3, 3c and 4 need NODUS_TEST_CLI, NODUS_TEST_CLI_SERVER (and optionally NODUS_TEST_CLI_PORT) and NODUS_TEST_CLI_IDENTITY (nodus-cli, the node's client address, an identity directory). Every other step passed.`);
+    notRun = true;
+  } else console.log('PASS browser-connect-node (page context only; one node; no chain name, so no group head, key packet or record)');
 } catch (error) {
   failed = true;
   console.error('FAIL browser-connect-node:', error && error.stack || error);
@@ -365,4 +482,4 @@ try {
   staticServer.close();
   rmSync(work, { recursive: true, force: true });
 }
-process.exit(failed ? 1 : 0);
+process.exit(failed ? 1 : notRun ? 2 : 0);

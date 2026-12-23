@@ -63,14 +63,28 @@
 //     { outcome: 'stored' | 'stale' | 'not_stored' | 'refused' | 'could_not',
 //       stored_by, asked, reason, seq, end, retried }. readSeq: the sequence
 //     number of the record the change was applied to.
-//   core.requestsFetch() -> { outcome, why, pages, expired, dropped, requests }
+//   core.requestsFetch() -> { outcome, why, pages, expired, dropped, requests,
+//       oldFormat, next }
 //     requests[i]: { sender, claimed_name (never show as a name), message,
-//     timestamp, expiry, salt (hex | null), acceptance }. The request box is
+//     timestamp, expiry, salt (hex), answers (hex | null: the salt offered in
+//     the request an acceptance answers; null for a request), acceptance }.
+//     oldFormat: the writers whose entry is in the format of an older version
+//     (never opened; plan 4.3 step 2, 4.7). The request box is
 //     an OPEN key read from the returned cursor until "more" is false (plan
 //     9.3a); a read cut short is 'unreadable', never a shorter list.
-//   core.requestSend(fp, message) -> { salt }   store salt as pending-outgoing
-//   core.requestAccept(fp, saltHex | null)      the app's ACCEPT (F3)
-//   core.requestCancel(fp)                      withdraw own request
+//   core.requestSend(fp, message) -> { status: 'sent', salt, ... }
+//     store salt as pending-outgoing
+//   core.requestAccept(fp, saltHex, answersHex) -> { status: 'sent' }
+//     saltHex: the salt the pair will use; answersHex: the salt offered in
+//     the request that is answered (both mandatory, neither all zero).
+//   core.requestCancel(fp) -> { status: 'sent' }   withdraw own request
+//   core.requestOwn(fp) -> { outcome, why, format }   the format of the own
+//     entry in that person's request box: 'new' | 'old' | 'none'
+//   The three request writes (plan 4.2, D-3): the module answers with a
+//   status; anything but 'sent' is thrown as an Error that carries the
+//   status (error.requestStatus), its screen text (REQUEST_STATUS_TEXT) and
+//   error.nothingSent (true when nothing left this device), and the busy mark
+//   for 'busy'.
 //   core.saltGet(fp) -> { outcome, why, partial, found, salt, authenticated }
 //     needs profileGet(fp) first (keys come from the verified profile)
 //   core.saltPick(localHex | null, dhtHex | null) -> { choice, salt,
@@ -221,6 +235,48 @@ const HISTORY_MAX_BYTES = 1048576;         // connect/nc_wasm.c NC_HIST_PT_MAX (
 const HISTORY_NAME_MAX = 65535;            // connect/nc_history.h NC_HISTORY_NAME_MAX
 const lockedError = () => new Error('Wallet is locked.');
 
+// What the three request writes (send, accept, withdraw) tell the user when
+// they did not end 'sent' (plan 4.2). The busy text is NODUS_BUSY_TEXT
+// (src/nodus/client.js) and the clock text the module's own
+// (connect/nc_wasm.c fail_put); core.js imports neither so that it stays
+// free of the wallet client.
+const BUSY_TEXT = 'The network is busy right now. Try again in a few seconds.';
+export const REQUEST_STATUS_TEXT = Object.freeze({
+  no_key: "Nodus Connect could not find this person's encryption key on the network, so nothing was sent. Ask them to open Messages once, then try again.",
+  unreadable: "This person's account could not be read right now. Nothing was sent. Try again in a minute.",
+  busy: BUSY_TEXT,
+  clock: 'Check the clock of this device. It is set too far ahead, so the network refused this. Nothing was lost.',
+  not_sent: 'Nothing was sent. Try again in a minute.',
+  not_confirmed: 'The network did not confirm this. It may or may not have arrived. Try again in a minute; sending again replaces it.'
+});
+// The statuses each write can end with. A withdrawal never looks a key up,
+// and its unreadable box is a failure of the call itself (the module's rc).
+const SEND_STATUSES = ['sent', 'no_key', 'unreadable', 'busy', 'clock', 'not_sent', 'not_confirmed'];
+const WITHDRAW_STATUSES = ['sent', 'busy', 'clock', 'not_sent', 'not_confirmed'];
+// True when nothing of the write left this device: the key lookup stopped it
+// (`stage` 'key'), or the store says so. `busy` from the store (stage
+// 'store') and `not_confirmed` are uncertain: something may have arrived.
+function nothingSent(status, stage) {
+  return status === 'no_key' || status === 'unreadable' || status === 'clock' || status === 'not_sent' || (status === 'busy' && stage === 'key');
+}
+// The module's answer of one of the three writes: the result on 'sent',
+// else the typed error. An answer without a known status is an error too.
+function requestResult(result, allowed) {
+  const status = result?.status;
+  if (typeof status !== 'string' || !allowed.includes(status)) throw new Error('The Messages module returned an unknown answer.');
+  if (status === 'sent') return result;
+  const error = new Error(REQUEST_STATUS_TEXT[status]);
+  error.requestStatus = status;
+  error.nothingSent = nothingSent(status, result.stage);
+  // How the key lookup ended (the module's `outcome` and `why`), for the log:
+  // an empty profile, a profile without a usable key and an unreadable one are
+  // three different things behind one or two screen texts (plan 4.2).
+  const lookup = [result.outcome, result.why].filter(word => typeof word === 'string' && /^[a-z_]{1,32}$/.test(word)).join(' ');
+  if (lookup) error.lookup = lookup;
+  if (status === 'busy') error.busy = true;
+  throw error;
+}
+
 // The frozen app's auto-approve rule (dna_engine_contacts.c:555-562, HIGH-7):
 // an acceptance is honoured only when this identity has a pending outgoing
 // request to that sender. `pendingOutgoing`: a Set of fingerprints.
@@ -237,6 +293,12 @@ function fp(value) {
 function salt(value, { optional = false } = {}) {
   if (optional && (value === null || value === undefined || value === '')) return '';
   if (typeof value !== 'string' || !HEX64.test(value)) throw new Error('Invalid salt.');
+  return value;
+}
+// A salt the module will take for a request: 64 lowercase hex characters and
+// not all zero (an all-zero salt means "unset" to the salt agreement code).
+function nonZeroSalt(value) {
+  if (typeof value !== 'string' || !HEX64.test(value) || value === '0'.repeat(64)) throw new Error('Invalid salt.');
   return value;
 }
 function hexToBytes(hex) {
@@ -482,15 +544,31 @@ export function createNodusConnectCore({ nodus } = {}) {
     requestsFetch: op(async (b, { after } = {}) => {
       b.check(await b.call('nc_requests_get', ['string'], [afterOf(after)]));
       const r = b.result();
-      return { ...r, next: nextOf(r.next) };
+      return { ...r, oldFormat: Array.isArray(r.old_format) ? r.old_format.filter(w => typeof w === 'string' && HEX128.test(w)) : [], next: nextOf(r.next) };
     }),
+    // A note is a C string in the module and is measured in UTF-8 bytes: a
+    // zero byte would cut it silently, so it is refused here (plan 4.2 step 1).
     requestSend: op(async (b, who, message = '') => {
       if (typeof message !== 'string' || new TextEncoder().encode(message).length > 255) throw new Error('Message is too long.');
+      if (message.includes('\u0000')) throw new Error('A note cannot contain a zero character.');
       b.check(await b.call('nc_request_new', ['string', 'string'], [fp(who), message]));
-      return b.result();
+      return requestResult(b.result(), SEND_STATUSES);
     }),
-    requestAccept: op(async (b, who, saltHex = null) => { b.check(await b.call('nc_request_approve', ['string', 'string'], [fp(who), salt(saltHex, { optional: true })])); return {}; }),
-    requestCancel: op(async (b, who) => { b.check(await b.call('nc_request_withdraw', ['string'], [fp(who)])); return {}; }),
+    // Both salts are mandatory here; the page's "no salt" stop comes earlier
+    // (messages.js accept) and the module refuses an all-zero one as well.
+    requestAccept: op(async (b, who, saltHex, answersHex) => {
+      const own = nonZeroSalt(saltHex), answers = nonZeroSalt(answersHex);
+      b.check(await b.call('nc_request_approve', ['string', 'string', 'string'], [fp(who), own, answers]));
+      return requestResult(b.result(), SEND_STATUSES);
+    }),
+    requestCancel: op(async (b, who) => { b.check(await b.call('nc_request_withdraw', ['string'], [fp(who)])); return requestResult(b.result(), WITHDRAW_STATUSES); }),
+    // The format of the own entry in that person's request box (plan 4.7): one
+    // read, no write. outcome 'unreadable' says nothing about the format.
+    requestOwn: op(async (b, who) => {
+      b.check(await b.call('nc_request_own', ['string'], [fp(who)]));
+      const r = b.result();
+      return { outcome: r.outcome, why: r.why, format: r.format };
+    }),
     saltGet: op(async (b, who) => { b.check(await b.call('nc_salt_get', ['string'], [fp(who)])); return b.result(); }),
     saltReconcile: op(async (b, who, localHex = null) => {
       b.check(await b.call('nc_salt_reconcile', ['string', 'string'], [fp(who), salt(localHex, { optional: true })]));

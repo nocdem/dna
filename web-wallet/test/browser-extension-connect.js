@@ -171,6 +171,19 @@ try {
   assert.equal(state.phase, 'open', state.text); assert.equal(state.persistent, true); assert.equal(state.online, false);
   assert.match(state.ownFp, /^[0-9a-f]{128}$/); const fp = state.ownFp;
   assert.equal(JSON.stringify(state).includes(fixture.phrase), false);
+  // Contact request privacy (plan 2026-12-23-contact-request-privacy.md, T-16, part): the
+  // packaged worker's snapshot carries the yes/no field for old-format requests (a boolean,
+  // false with no request box read) and a flag per own pending request, and no key named
+  // salt or answers anywhere (a salt of a request or of a contact, the answered salt of an
+  // acceptance). The real worker has no network here, so this proves the SHAPE of the real
+  // projection only; sending, accepting and the refusal of a replaced request in this
+  // packaged window are not run by this file (they need a network the proxy blocks) and
+  // are run, against the same page code in remote mode, by browser-contact-recovery.js with
+  // CONTACT_RECOVERY_REMOTE=1.
+  assert.equal(state.oldFormatRequests, false, 'a boolean, false before any box was read');
+  assert.ok(Array.isArray(state.outgoing) && state.outgoing.every(o => typeof o.oldFormat === 'boolean'));
+  const keysOf = value => (value && typeof value === 'object' ? Object.entries(value).flatMap(([key, inner]) => [key, ...keysOf(inner)]) : []);
+  assert.deepEqual(keysOf(state).filter(key => key === 'salt' || key === 'answers'), [], 'no salt and no answered salt in the snapshot');
   assert.equal(await page.locator('#wallet-open').isVisible(), false);
   await screenshot(page, 'extension-connect.png');
   await page.getByRole('button', { name: 'Your ID & profile', exact: true }).click();

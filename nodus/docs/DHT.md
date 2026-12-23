@@ -340,6 +340,13 @@ Connect (the browser messaging part of the wallet) uses OWNED and OPEN records t
 
 End times: profile and contact list use "no end" when the owner has a chain name, else the life limit minus one hour (`NC_LIFE_LIMIT_SEC`); request box and outbox 7 days (`NC_LIFE_WEEK_SEC`); group day bucket 7 days (`NC_GROUP_BUCKET_TTL`, `nc_group_net.h`; a replacement never ends before the version it replaces); acknowledgement and salt the life limit minus one hour. Group head, packet and record are signed with "no end" (`nc_wasm.c`, `group_end_ok` sets end 0), so a group owner without a chain name gets the status `no_name` and nothing is written. A withdrawal is an empty body with the same end.
 
+Bodies that only the named people can open (byte tables in `nc_core.h`; code `nc_hpke.c`, `nc_requests.c`, `nc_salt.c`):
+
+- **Request box.** One entry is 1,929 bytes: the tag `NDS.CREQ.v3` (16 bytes) and one HPKE seal (RFC 9180, Base mode, one message per key; ML-KEM-1024, HKDF-SHA384, AES-256-GCM) of a constant 329-byte plaintext, for a request and for an acceptance alike. The bound `info` names the tag, the writer and the recipient. The body has no sender field and no signature of its own: the sender is the record's checked writer. An empty body is a withdrawal.
+- **Salt agreement.** One entry is 3,248 bytes: the tag `NDS.CSAL.v3` and two seals of the 32-byte salt, one for the writer and one for the other party. Each `info` names the tag, the writer, the other party and the party the seal is for, so a seal copied into the record of another pair does not open.
+- **Still visible to a node and to anyone who reads the record:** the writer, the recipient's box (the label is computed from a public fingerprint), the time of the write by its sequence number and end, and whether an entry is present, withdrawn or in an older format. A request and an acceptance cannot be told apart by their bytes or length.
+- Entries of Connect 0.1.184 and earlier (request bodies of 7,691 and 7,723 bytes; agreement packets of version 1 and 2) are recognised and never opened.
+
 Library limits: `NC_READ_MAX_PAGES` 64, `NC_READ_MANY_MAX` 8, `NC_SEQMEM_SLOTS` 64. The wasm export `nc_own_set` tells the core whether the account has a chain name and the sequence floor of its profile. The browser state carries the key `own` (`gen`, `profileSeq`, `profileEnd`, `listEnd`) and the state is reset once when `NETWORK_GENERATION` ('1', `ui/text.js`) changes.
 
 ## 16. What is adopted from which reference, and what differs

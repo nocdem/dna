@@ -19,6 +19,7 @@
  */
 
 #include "nc_core.h"
+#include "nc_memory.h"
 
 #include "crypto/nodus_sign.h"
 #include "crypto/utils/qgp_log.h"
@@ -44,6 +45,7 @@ const char *nc_why_str(nc_why_t why) {
     case NC_WHY_LOOKUP_CUT:    return "lookup_cut";
     case NC_WHY_EXPIRED_HERE:  return "expired_here";
     case NC_WHY_STALE_COPY:    return "stale_copy";
+    case NC_WHY_LOCAL:         return "local";
     }
     return "unknown";
 }
@@ -555,6 +557,8 @@ int nc_put(const nc_ctx_t *ctx, const nc_addr_t *a, const uint8_t *body,
         return res->rc;
     if (ctx->cancel && *ctx->cancel) { res->rc = NC_ERR_CANCELLED; return res->rc; }
     if (!nodus_client_is_ready(ctx->client)) { res->rc = -1; return res->rc; }
+    /* memory was lost in this call: `body` may be short, nothing is stored */
+    if (nc_memory_failures() != ctx->mem_failures) { res->rc = NC_ERR_INTERNAL; return res->rc; }
 
     kad_record_t *rec = calloc(1, sizeof(*rec));
     if (!rec) { res->rc = NC_ERR_INTERNAL; return res->rc; }

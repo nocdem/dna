@@ -1193,6 +1193,19 @@ static int r_accepted_salt(const nc_jv_t *a, nc_sb_t *o) {
     return RJ_OK;
 }
 
+static int r_response_answers(const nc_jv_t *a, nc_sb_t *o) {
+    int present;
+    const nc_jv_t *x = arg(a, "request", &present);
+    nc_answers_of_t req;
+    memset(&req, 0, sizeof(req));
+    if (elem_of(x, present, &req.elem) != RJ_OK) return RJ_BAD;
+    if (req.elem == NC_ELEM_OBJECT) req.answers = fld(x, "answers");
+    nc_salt_of_t mine;
+    if (salt_of(a, "mine", &mine) != RJ_OK) return RJ_BAD;
+    w_bool(o, nc_response_answers(&mine, &req));
+    return RJ_OK;
+}
+
 static int r_is_delivered(const nc_jv_t *a, nc_sb_t *o) {
     int present;
     const nc_jv_t *x = arg(a, "message", &present);
@@ -1727,6 +1740,7 @@ static const struct { const char *name; rule_fn fn; } RULES[] = {
     { "requestRefusal",           r_request_refusal },
     { "acceptanceMayAutoApprove", r_acceptance_may_auto_approve },
     { "acceptedSalt",             r_accepted_salt },
+    { "responseAnswers",          r_response_answers },
     { "isDelivered",              r_is_delivered },
     { "messageStatus",            r_message_status },
     { "publishedSeqs",            r_published_seqs },
