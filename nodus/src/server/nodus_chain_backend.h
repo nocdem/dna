@@ -173,10 +173,16 @@ int nodus_chain_backend_inproc_open(const nodus_witness_host_t *host,
  * (NODUS_WITNESS_IPC_Q_MEMBER, the way it asks about names) and keeps the
  * answer for NODUS_CHAIN_IPC_MEMBER_TTL_MS. The question is asynchronous: the
  * request that raised it is answered NODUS_CHAIN_NO_WITNESS_MSG, and the
- * member's next request finds the answer. Without this a stranger that opens
+ * member's next request finds the answer. The question and the answer are kept
+ * per client connection, so other connections cannot push them out. Without this a stranger that opens
  * 960 sessions takes every place a light node needs.
  */
 #define NODUS_CHAIN_IPC_MEMBER_PLACES      64
+/** One key gets one of the last 64 places only while it holds fewer than this
+ *  many sessions (all its open ones are counted): the storage role needs one
+ *  per node, and a second lets it come back while a dead one is still open.
+ *  Without it a single member could hold all 64. */
+#define NODUS_CHAIN_IPC_MEMBER_KEY_PLACES  2
 #define NODUS_CHAIN_IPC_MEMBER_TTL_MS      30000
 /**
  * An open member question is asked again after this long without an answer.

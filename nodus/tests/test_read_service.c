@@ -69,6 +69,15 @@
  *                     running, queued) on three connections, each with its
  *                     own txn. A connection that is gone or closing receives
  *                     nothing; no use-after-free.
+ *  I. members_first   one reader held, a table of 8: requests that are not a
+ *                     storage member's fill 7 slots (8 / NODUS_READ_SVC_
+ *                     MEMBER_PART = 1 is kept) and the next is FULL; a
+ *                     member's request is still admitted, and the next
+ *                     member's is FULL. After the release the member's job is
+ *                     the next one read and the others follow in the order
+ *                     they came. Breaks: `0u` for both sides of the slot test
+ *                     in nodus_read_svc_submit (8 are admitted); `at = 0`
+ *                     in reader_main (the member's job is read last).
  *  G. off_loop        the reads ran on a thread other than the creating one
  *                     (counter loop_runs == 0 and the stage hook saw another
  *                     pthread_self()).
@@ -994,6 +1003,74 @@ static void t_queue_full(void)
     fx_close(&f);
 }
 
+/* ══ I. a member's request is not behind the ordinary reads ════════════ */
+
+static uint32_t g_order[16];
+static int      g_order_n;
+
+static void order_hook(void *ctx, uint32_t txn)
+{
+    pthread_mutex_lock(&g_gate.mu);
+    if (g_order_n < 16) g_order[g_order_n++] = txn;
+    pthread_mutex_unlock(&g_gate.mu);
+    stage_hook(ctx, txn);
+}
+
+static int submit_as(nodus_read_svc_t *svc, fx_t *f, const req_t *r, int tag,
+                     bool member)
+{
+    nodus_read_env_t env;
+    nodus_read_peer_t peer = r->peer;
+    nodus_read_env_capture(f->w, &env);
+    peer.member = member;
+    return nodus_read_svc_submit(svc, r->id, &env, &peer, g_payload[r->id],
+                                 r->len, (uint32_t)(100 + tag), &tag,
+                                 sizeof(tag));
+}
+
+static void t_members_first(void)
+{
+    fx_t f;
+    desc_t d;
+    req_t reqs[NODUS_READ_M_COUNT];
+    nodus_read_svc_limits_t lim = { 1, 8 };
+    static const uint32_t want[8] = { 100, 107, 101, 102, 103, 104, 105, 106 };
+    fx_open(&f, "member");
+    desc_make(&d);
+    fx_plant(&f);
+    make_requests(reqs, &d);
+    const req_t *tl = &reqs[NODUS_READ_M_TOKEN_LIST - 1];
+    nodus_read_svc_t *svc = nodus_read_svc_new(f.path, &lim);
+    CHECK(svc != NULL, "the service starts");
+    g_order_n = 0;
+    nodus_read_svc_set_stage_hook(order_hook, NULL);
+
+    gate_arm();
+    CHECK(submit_as(svc, &f, tl, 0, false) == NODUS_READ_SUBMIT_OK, "admitted 0");
+    gate_wait_entered(1);
+    for (int t = 1; t < 7; t++)
+        CHECK(submit_as(svc, &f, tl, t, false) == NODUS_READ_SUBMIT_OK,
+              "ordinary requests take seven slots");
+    CHECK(submit_as(svc, &f, tl, 9, false) == NODUS_READ_SUBMIT_FULL,
+          "the eighth ordinary request is refused: the last slot is kept");
+    CHECK(submit_as(svc, &f, tl, 7, true) == NODUS_READ_SUBMIT_OK,
+          "a member's request gets it");
+    CHECK(submit_as(svc, &f, tl, 9, true) == NODUS_READ_SUBMIT_FULL,
+          "with every slot taken a member is refused too");
+    gate_release();
+    CHECK(wait_published(svc, 8), "all eight are read");
+    pthread_mutex_lock(&g_gate.mu);
+    const int n = g_order_n;
+    const int same = memcmp(g_order, want, sizeof(want)) == 0;
+    pthread_mutex_unlock(&g_gate.mu);
+    CHECK(n == 8 && same,
+          "the member's job is read next, the others in the order they came");
+
+    nodus_read_svc_set_stage_hook(NULL, NULL);
+    nodus_read_svc_free(svc, NULL, NULL);
+    fx_close(&f);
+}
+
 /* ══ D. the connection that asked is gone ══════════════════════════════ */
 
 static void t_disconnect(void)
@@ -1351,6 +1428,7 @@ int main(void)
     t_same_bytes();
     t_one_snapshot();
     t_queue_full();
+    t_members_first();
     t_disconnect();
     t_shutdown();
     t_routing();

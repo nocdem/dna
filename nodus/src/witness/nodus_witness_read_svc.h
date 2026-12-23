@@ -43,7 +43,12 @@
  * ADMISSION. The table holds `queue_cap` jobs (queued + running + waiting
  * for delivery). When it is full the request is answered
  * NODUS_ERR_RATE_LIMITED at once - never a queue without a bound and never
- * an empty answer. A request above NODUS_READ_SVC_MAX_PAYLOAD (no valid
+ * an empty answer. Requests marked `peer.member` (dnac_storage_rows from a
+ * member of the storage set, light storage plan §5.11) are read before the
+ * waiting ones of everyone else, and the last queue_cap /
+ * NODUS_READ_SVC_MEMBER_PART slots take only them: ordinary reads can neither
+ * fill the table nor keep a member waiting longer than the reads already
+ * running. A request above NODUS_READ_SVC_MAX_PAYLOAD (no valid
  * request of these methods is that large) is answered PROTOCOL_ERROR.
  * Each answer is bounded by rows / bytes, never by a clock: the handlers'
  * own caps (1000 coins, 256 validators, 256 delegations, 100 history rows,
@@ -91,6 +96,10 @@ struct nodus_tcp_conn;
 /* PROPOSAL (not an existing default): see LIMITS above. */
 #define NODUS_READ_SVC_DEFAULT_READERS  4u
 #define NODUS_READ_SVC_DEFAULT_QUEUE    64u
+/** One slot in this many is kept for members of the storage set (8 of 64; a
+ *  table smaller than this keeps none). PROPOSAL, as the limits of
+ *  nodus_witness_handlers.h "fair admission". */
+#define NODUS_READ_SVC_MEMBER_PART      8u
 
 /** The largest request copied into a job (the largest valid request is the
  *  multisig query: descriptor 18162 B + at most 15 nullifiers of 66 B). */

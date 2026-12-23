@@ -8403,6 +8403,20 @@ _Static_assert(NODUS_STATE_PROOF_PRODUCTION_BURST >=
                "strangers' bursts together");
 #endif
 
+/* one member cannot take the members' bucket (header) */
+#define ADM_KEY_BELOW(KEY_MILLI, KEY_BURST, MILLI, BURST) \
+    _Static_assert((KEY_MILLI) > 0 && (KEY_MILLI) < (MILLI) && \
+                   (KEY_BURST) >= 1 && (KEY_BURST) < (BURST), \
+                   "a member's own limit is below the members' bucket")
+ADM_KEY_BELOW(NODUS_ADM_KEY_LB_MILLI, NODUS_ADM_KEY_LB_BURST,
+              NODUS_ADM_LB_MEMBER_MILLI, NODUS_ADM_LB_MEMBER_BURST);
+ADM_KEY_BELOW(NODUS_ADM_KEY_PROOF_MILLI, NODUS_ADM_KEY_PROOF_BURST,
+              NODUS_ADM_PROOF_MEMBER_MILLI, NODUS_ADM_PROOF_MEMBER_BURST);
+ADM_KEY_BELOW(NODUS_ADM_KEY_ROWS_MILLI, NODUS_ADM_KEY_ROWS_BURST,
+              NODUS_ADM_ROWS_MEMBER_MILLI, NODUS_ADM_ROWS_MEMBER_BURST);
+ADM_KEY_BELOW(NODUS_ADM_KEY_HASHLIST_MILLI, NODUS_ADM_KEY_HASHLIST_BURST,
+              NODUS_ADM_HASHLIST_MILLI, NODUS_ADM_HASHLIST_BURST);
+
 /* ── the buckets ─────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -8451,18 +8465,19 @@ void nodus_adm_limits_default(nodus_adm_limits_t *lim)
     adm_kind_set(&lim->kind[NODUS_ADM_LIGHT_BLOCK],
                  NODUS_ADM_LB_MEMBER_MILLI, NODUS_ADM_LB_MEMBER_BURST,
                  NODUS_ADM_LB_STRANGER_MILLI, NODUS_ADM_LB_STRANGER_BURST,
-                 NODUS_ADM_KEY_LB_MILLI, 2);
+                 NODUS_ADM_KEY_LB_MILLI, NODUS_ADM_KEY_LB_BURST);
     adm_kind_set(&lim->kind[NODUS_ADM_PROOF],
                  NODUS_ADM_PROOF_MEMBER_MILLI, NODUS_ADM_PROOF_MEMBER_BURST,
                  NODUS_ADM_PROOF_STRANGER_MILLI, NODUS_ADM_PROOF_STRANGER_BURST,
-                 NODUS_ADM_KEY_PROOF_MILLI, 2);
+                 NODUS_ADM_KEY_PROOF_MILLI, NODUS_ADM_KEY_PROOF_BURST);
     adm_kind_set(&lim->kind[NODUS_ADM_ROWS],
-                 NODUS_ADM_ROWS_MEMBER_MILLI, 8, NODUS_ADM_ROWS_STRANGER_MILLI,
-                 2, NODUS_ADM_KEY_ROWS_MILLI, 8);
+                 NODUS_ADM_ROWS_MEMBER_MILLI, NODUS_ADM_ROWS_MEMBER_BURST,
+                 NODUS_ADM_ROWS_STRANGER_MILLI, NODUS_ADM_ROWS_STRANGER_BURST,
+                 NODUS_ADM_KEY_ROWS_MILLI, NODUS_ADM_KEY_ROWS_BURST);
     /* hash lists: members only (no stranger bucket) */
     adm_kind_set(&lim->kind[NODUS_ADM_HASHLIST],
-                 NODUS_ADM_HASHLIST_MILLI, 2, 0, 0,
-                 NODUS_ADM_KEY_HASHLIST_MILLI, 2);
+                 NODUS_ADM_HASHLIST_MILLI, NODUS_ADM_HASHLIST_BURST, 0, 0,
+                 NODUS_ADM_KEY_HASHLIST_MILLI, NODUS_ADM_KEY_HASHLIST_BURST);
     lim->stranger_reader_reserve = NODUS_ADM_STRANGER_READER_RESERVE;
 }
 

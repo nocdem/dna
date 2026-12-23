@@ -74,26 +74,21 @@ typedef struct {
     nodus_tcp_conn_t *client;      /* the client connection (server pool) */
     nodus_tcp_conn_t *ipc;         /* its socket to the witness, or NULL  */
     uint8_t           token[NODUS_SESSION_TOKEN_LEN];
+    uint8_t           fp[NODUS_KEY_BYTES];   /* the key's fingerprint     */
 } ipc_session_t;
 
-/* Open member questions and remembered answers: the last 64 session places
- * are few, so are the keys that ask for one at a time. */
-#define IPC_MEMBER_QUESTIONS_MAX  64
-#define IPC_MEMBER_CACHE_MAX      64
-
+/* What this backend knows about the key of ONE client connection: its open
+ * question and the last answer. Each connection has its own entry (indexed
+ * by the client's slot), so no number of strangers can push out a member's
+ * answer or take the room its question needs. */
 typedef struct {
-    uint64_t number;          /* "t" of the question */
-    uint8_t  fp[NODUS_KEY_BYTES];
-    uint64_t at_ms;           /* when it was asked (nodus_time_mono_ms) */
-    bool     used;
-} ipc_member_q_t;
-
-typedef struct {
-    uint8_t  fp[NODUS_KEY_BYTES];
+    uint8_t  fp[NODUS_KEY_BYTES];   /* the key both belong to             */
+    uint64_t number;                /* "t" of the open question, 0 = none */
+    uint64_t asked_ms;              /* when it was asked                  */
+    bool     known;                 /* an answer is kept                  */
     bool     member;
-    uint64_t at_ms;
-    bool     used;
-} ipc_member_a_t;
+    uint64_t at_ms;                 /* when it came                       */
+} ipc_member_t;
 
 /* Open chain-name questions at one time: what the DHT lets wait
  * (KAD_NAME_WAITS). */
@@ -136,8 +131,7 @@ typedef struct {
 
     /* Member questions sent on `ctl` and not answered yet, and the answers
      * kept for NODUS_CHAIN_IPC_MEMBER_TTL_MS (the last session places). */
-    ipc_member_q_t              mq[IPC_MEMBER_QUESTIONS_MAX];
-    ipc_member_a_t              ma[IPC_MEMBER_CACHE_MAX];
+    ipc_member_t                mem[NODUS_TCP_MAX_CONNS];  /* by client slot */
     uint64_t                    last_member;
     bool                        member_logged;
     /* The session cap and the places kept for members: the compile-time
@@ -391,74 +385,47 @@ static bool ipc_on_member(ipc_backend_t *ib, const uint8_t *p, size_t len) {
     if (dec.error || dec.pos != len || seen != (K_Q | K_T | K_N) ||
         verdict > NODUS_WITNESS_IPC_MEMBER_UNREADABLE)
         return false;
-    for (int i = 0; i < IPC_MEMBER_QUESTIONS_MAX; i++) {
-        ipc_member_q_t *q = &ib->mq[i];
-        if (!q->used || q->number != number) continue;
+    if (number == 0) return true;             /* 0 marks "no question" */
+    for (int i = 0; i < NODUS_TCP_MAX_CONNS; i++) {
+        ipc_member_t *e = &ib->mem[i];
+        if (e->number != number) continue;
+        e->number = 0;
         /* a verdict is kept; "cannot be read now" is not (the next request
          * asks again) */
         if (verdict != NODUS_WITNESS_IPC_MEMBER_UNREADABLE) {
-            ipc_member_a_t *slot = NULL;
-            const uint64_t now = nodus_time_mono_ms();
-            for (int j = 0; j < IPC_MEMBER_CACHE_MAX; j++) {
-                ipc_member_a_t *a = &ib->ma[j];
-                if (a->used && memcmp(a->fp, q->fp, NODUS_KEY_BYTES) == 0) {
-                    slot = a;
-                    break;
-                }
-                if (!slot && (!a->used ||
-                              now - a->at_ms > NODUS_CHAIN_IPC_MEMBER_TTL_MS))
-                    slot = a;
-            }
-            if (!slot) {              /* all fresh: the oldest goes */
-                slot = &ib->ma[0];
-                for (int j = 1; j < IPC_MEMBER_CACHE_MAX; j++)
-                    if (ib->ma[j].at_ms < slot->at_ms) slot = &ib->ma[j];
-            }
-            memcpy(slot->fp, q->fp, NODUS_KEY_BYTES);
-            slot->member = verdict == NODUS_WITNESS_IPC_MEMBER_YES;
-            slot->at_ms = now;
-            slot->used = true;
+            e->known = true;
+            e->member = verdict == NODUS_WITNESS_IPC_MEMBER_YES;
+            e->at_ms = nodus_time_mono_ms();
         }
-        q->used = false;
         break;
     }
     return true;
 }
 
-/* Is the key of this session a member? 1 yes, 0 no (both from an answer
+/* Is the key of this connection a member? 1 yes, 0 no (both from an answer
  * younger than NODUS_CHAIN_IPC_MEMBER_TTL_MS), -1 not known: the question is
  * on its way (or cannot be asked) and the caller refuses this request. */
-static int ipc_member_verdict(ipc_backend_t *ib,
-                              const uint8_t pk[NODUS_PK_BYTES]) {
-    nodus_pubkey_t key;
-    nodus_key_t fp;
+static int ipc_member_verdict(ipc_backend_t *ib, int client_slot,
+                              const uint8_t fp[NODUS_KEY_BYTES]) {
+    ipc_member_t *e = &ib->mem[client_slot];
     const uint64_t now = nodus_time_mono_ms();
 
-    memcpy(key.bytes, pk, NODUS_PK_BYTES);
-    if (nodus_fingerprint(&key, &fp) != 0) return -1;
-    for (int i = 0; i < IPC_MEMBER_CACHE_MAX; i++) {
-        const ipc_member_a_t *a = &ib->ma[i];
-        if (a->used && now - a->at_ms <= NODUS_CHAIN_IPC_MEMBER_TTL_MS &&
-            memcmp(a->fp, fp.bytes, NODUS_KEY_BYTES) == 0)
-            return a->member ? 1 : 0;
+    if (memcmp(e->fp, fp, NODUS_KEY_BYTES) != 0) {
+        /* another key's connection had this slot: its question and answer
+         * are forgotten (a late answer then finds no open question) */
+        memset(e, 0, sizeof(*e));
+        memcpy(e->fp, fp, NODUS_KEY_BYTES);
     }
+    if (e->known && now - e->at_ms <= NODUS_CHAIN_IPC_MEMBER_TTL_MS)
+        return e->member ? 1 : 0;
     if (!ib->ctl) return -1;
-    ipc_member_q_t *free_q = NULL;
-    for (int i = 0; i < IPC_MEMBER_QUESTIONS_MAX; i++) {
-        /* An open question has an age limit: an answer that never comes (a
-         * witness that stopped answering, a frame lost) must not keep the key
-         * from being asked again for ever. An old one is forgotten here and
-         * asked anew; a late answer to the forgotten number finds no open
-         * question and is dropped (ipc_on_member). */
-        if (ib->mq[i].used &&
-            now - ib->mq[i].at_ms > ib->ask_age_ms)
-            ib->mq[i].used = false;
-        if (ib->mq[i].used &&
-            memcmp(ib->mq[i].fp, fp.bytes, NODUS_KEY_BYTES) == 0)
-            return -1;                         /* already asked */
-        if (!ib->mq[i].used && !free_q) free_q = &ib->mq[i];
-    }
-    if (!free_q) return -1;
+    /* An open question has an age limit: an answer that never comes (a
+     * witness that stopped answering, a frame lost) must not keep the key
+     * from being asked again for ever. An old one is forgotten here and
+     * asked anew; a late answer to the forgotten number finds no open
+     * question and is dropped (ipc_on_member). */
+    if (e->number != 0 && now - e->asked_ms <= ib->ask_age_ms)
+        return -1;                             /* already asked */
     uint8_t buf[NODUS_WITNESS_IPC_CTL_FRAME_MAX];
     const uint64_t number = ib->last_member + 1;
     cbor_encoder_t enc;
@@ -467,14 +434,22 @@ static int ipc_member_verdict(ipc_backend_t *ib,
     cbor_encode_cstr(&enc, "q"); cbor_encode_cstr(&enc, NODUS_WITNESS_IPC_Q_MEMBER);
     cbor_encode_cstr(&enc, "t"); cbor_encode_uint(&enc, number);
     cbor_encode_cstr(&enc, "fp");
-    cbor_encode_bstr(&enc, fp.bytes, NODUS_KEY_BYTES);
+    cbor_encode_bstr(&enc, fp, NODUS_KEY_BYTES);
     if (nodus_tcp_send(ib->ctl, buf, cbor_encoder_len(&enc)) != 0) return -1;
     ib->last_member = number;
-    free_q->number = number;
-    memcpy(free_q->fp, fp.bytes, NODUS_KEY_BYTES);
-    free_q->at_ms = now;
-    free_q->used = true;
+    e->number = number;
+    e->asked_ms = now;
     return -1;
+}
+
+/* The open sessions of one key. */
+static int ipc_key_sessions(const ipc_backend_t *ib,
+                            const uint8_t fp[NODUS_KEY_BYTES]) {
+    int n = 0;
+    for (int i = 0; i < NODUS_TCP_MAX_CONNS; i++)
+        if (ib->sess[i].ipc && memcmp(ib->sess[i].fp, fp, NODUS_KEY_BYTES) == 0)
+            n++;
+    return n;
 }
 
 /* ── Session sockets ─────────────────────────────────────────────── */
@@ -510,12 +485,20 @@ static nodus_tcp_conn_t *ipc_session_conn(ipc_backend_t *ib,
      * driver; once it is back, sessions dial again. */
     if (!ib->ctl) return NULL;
 
+    nodus_pubkey_t key;
+    nodus_key_t fp;
+    memcpy(key.bytes, pk, NODUS_PK_BYTES);
+    if (nodus_fingerprint(&key, &fp) != 0) return NULL;
+
     /* The last NODUS_CHAIN_IPC_MEMBER_PLACES places go only to members of
-     * the storage set (plan §5.11). Below that, nobody is asked anything. */
+     * the storage set (plan §5.11), and to one key only while it holds fewer
+     * than NODUS_CHAIN_IPC_MEMBER_KEY_PLACES sessions: one member cannot take
+     * them all. Below that, nobody is asked anything. */
     if (ib->member_places > 0 &&
         ib->n_sess >= ib->max_sess - ib->member_places &&
         ib->n_sess < ib->max_sess &&
-        ipc_member_verdict(ib, pk) != 1) {
+        (ipc_key_sessions(ib, fp.bytes) >= NODUS_CHAIN_IPC_MEMBER_KEY_PLACES ||
+         ipc_member_verdict(ib, client->slot, fp.bytes) != 1)) {
         if (!ib->member_logged) {
             QGP_LOG_WARN(LOG_TAG, "%d client sessions already hold a witness "
                          "socket - the last %d places are for members of the "
@@ -571,6 +554,7 @@ static nodus_tcp_conn_t *ipc_session_conn(ipc_backend_t *ib,
     s->client = client;
     s->ipc = c;
     memcpy(s->token, token, NODUS_SESSION_TOKEN_LEN);
+    memcpy(s->fp, fp.bytes, NODUS_KEY_BYTES);
     ib->by_ipc_slot[c->slot] = client->slot;
     ib->n_sess++;
     return c;
@@ -680,7 +664,7 @@ static void ipc_on_disconnect(nodus_tcp_conn_t *conn, void *ctx) {
         while (ib->n_names > 0)
             ipc_name_settle(ib, 0, KAD_NAME_UNREADABLE);
         /* a member question dies with the connection it was asked on */
-        memset(ib->mq, 0, sizeof(ib->mq));
+        for (int i = 0; i < NODUS_TCP_MAX_CONNS; i++) ib->mem[i].number = 0;
         return;
     }
     if (cs >= 0 && ib->sess[cs].ipc == conn) {

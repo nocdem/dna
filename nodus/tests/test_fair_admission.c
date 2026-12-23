@@ -18,7 +18,9 @@
  *     bucket still holds two answers, so two members that arrive suddenly are
  *     both admitted and a third is not; hash lists: a stranger is
  *     NOT_MEMBER, one list at a time (BUSY until hashlist_done), a member's
- *     own limit; set_members keeps the counters of a member that stays and a
+ *     own limit (one per 10 s); for each of the four kinds one member that asks
+ *     without end is stopped by its own limit and another member is served at
+ *     the same instant; set_members keeps the counters of a member that stays and a
  *     removed member becomes a stranger; a members' burst below 2 is refused
  *     by nodus_fair_adm_new.
  *  B. The class from the chain: sets 24E {A, B}, 23E {Prev, A}, 22E {Old} in a
@@ -51,7 +53,14 @@
  *     request raises the question and is answered "no witness", its second
  *     (the answer is no) also; a member's first request is refused and raises
  *     the question, the second is forwarded (the answer is yes); once all 3
- *     places are taken even a member is refused (the cap).
+ *     places are taken even a member is refused (the cap). Between the
+ *     member's question and its second request 200 other keys ask on another
+ *     connection and are answered no: the member's answer is still there
+ *     (break: one table of answers shared by all connections). Then with 4
+ *     places, 3 of them for members: one member gets two sessions
+ *     (NODUS_CHAIN_IPC_MEMBER_KEY_PLACES), its third is refused while a place
+ *     is free, and another member gets that place (break: delete the
+ *     ipc_key_sessions test in ipc_session_conn).
  *
  * ── PARAMETERS ──────────────────────────────────────────────────────────
  *  Default limits except where a case relaxes them (C relaxes the rates, not
@@ -296,11 +305,30 @@ static int test_pure(void) {
     CHECK(nodus_fair_adm_admit(a, NODUS_ADM_HASHLIST, m2->fp, T) == NODUS_ADM_OK,
           "after the first ended the next member is served");
     nodus_fair_adm_hashlist_done(a);
-    CHECK(nodus_fair_adm_admit(a, NODUS_ADM_HASHLIST, m1->fp, T) == NODUS_ADM_REFUSED_RATE,
-          "the node's rate of 1 a second (2 used)");
-    CHECK(nodus_fair_adm_admit(a, NODUS_ADM_HASHLIST, m1->fp, T + NS) == NODUS_ADM_OK,
-          "a second later it is served");
+    CHECK(nodus_fair_adm_admit(a, NODUS_ADM_HASHLIST, m1->fp, T + 9 * NS) == NODUS_ADM_REFUSED_KEY,
+          "one member gets one list per 10 s");
+    CHECK(nodus_fair_adm_admit(a, NODUS_ADM_HASHLIST, m1->fp, T + 10 * NS) == NODUS_ADM_OK,
+          "after 10 s it is served again");
     nodus_fair_adm_hashlist_done(a);
+
+    /* One member asks without end, then another arrives, for every kind: the
+     * first is stopped by its OWN limit and the second is served at the same
+     * instant. Break: a key burst equal to the members' burst in
+     * nodus_adm_limits_default (the compile-time check there refuses it too):
+     * the first is then stopped by the empty bucket, and so is the second. */
+    for (int k = 0; k < NODUS_ADM_KINDS; k++) {
+        nodus_fair_adm_free(a);
+        a = nodus_fair_adm_new(&lim);
+        CHECK(a && nodus_fair_adm_set_members(a, (const uint8_t (*)[64])mem, 2) == 0, "again");
+        nodus_adm_result_t r = NODUS_ADM_OK;
+        for (int i = 0; i < 100 && r == NODUS_ADM_OK; i++) {
+            r = nodus_fair_adm_admit(a, (nodus_adm_kind_t)k, m1->fp, T);
+            if (r == NODUS_ADM_OK && k == NODUS_ADM_HASHLIST) nodus_fair_adm_hashlist_done(a);
+        }
+        CHECK(r == NODUS_ADM_REFUSED_KEY, "one member is stopped by its own limit");
+        CHECK(nodus_fair_adm_admit(a, (nodus_adm_kind_t)k, m2->fp, T) == NODUS_ADM_OK,
+              "and another member is served at the same instant");
+    }
 
     /* set_members: a member that stays keeps its counters; a removed one is a stranger */
     nodus_fair_adm_free(a);
@@ -308,9 +336,8 @@ static int test_pure(void) {
     memcpy(mem[0], m1->fp, 64);
     memcpy(mem[1], m2->fp, 64);
     CHECK(a && nodus_fair_adm_set_members(a, (const uint8_t (*)[64])mem, 2) == 0 &&
-          nodus_fair_adm_admit(a, NODUS_ADM_PROOF, m1->fp, T) == NODUS_ADM_OK &&
           nodus_fair_adm_admit(a, NODUS_ADM_PROOF, m1->fp, T) == NODUS_ADM_OK,
-          "m1 uses its key's burst of 2 for proofs");
+          "m1 uses its key's burst of 1 for proofs");
     memcpy(mem[1], m3->fp, 64);                           /* m2 leaves, m3 joins */
     CHECK(nodus_fair_adm_set_members(a, (const uint8_t (*)[64])mem, 2) == 0 &&
           nodus_fair_adm_admit(a, NODUS_ADM_PROOF, m1->fp, T) == NODUS_ADM_REFUSED_KEY,
@@ -932,6 +959,30 @@ static int test_places(void) {
     /* session 3: the member: the first request raises the question */
     e_request(b, ipc, 3, 30, &cb, &fb);
     CHECK(g_calls[3] == 0 && is_no_witness(), "a member's first request raises the question");
+    /* 200 other keys ask through another connection meanwhile */
+    {
+        static uint8_t pk[NODUS_PK_BYTES];
+        const int asks = g_member_asks;
+        uint8_t fr[256];
+        cbor_encoder_t e;
+        for (int k = 0; k < 200; k++) {
+            memcpy(pk, g_ids[2]->pk, sizeof(pk));
+            pk[0] = (uint8_t)k;
+            pk[1] = 0xEE;
+            cbor_encoder_init(&e, fr, sizeof(fr));
+            cbor_encode_map(&e, 4);
+            cbor_encode_cstr(&e, "t");   cbor_encode_uint(&e, (uint64_t)(1000 + k));
+            cbor_encode_cstr(&e, "y");   cbor_encode_cstr(&e, "q");
+            cbor_encode_cstr(&e, "q");   cbor_encode_cstr(&e, "dnac_test");
+            cbor_encode_cstr(&e, "tok"); cbor_encode_bstr(&e, g_ids[2]->tk, NODUS_SESSION_TOKEN_LEN);
+            b->ops->dispatch_dnac(b, g_fc[2], pk, g_ids[2]->tk, fr,
+                                  cbor_encoder_len(&e), "dnac_test", (uint32_t)(1000 + k));
+            for (int r = 0; r < POLL_ROUNDS && g_member_asks < asks + k + 1; r++)
+                poll_e(b, ipc);
+            CHECK(g_member_asks == asks + k + 1, "each of the other keys is asked about");
+        }
+        for (int r = 0; r < 30; r++) poll_e(b, ipc);
+    }
     e_request(b, ipc, 3, 31, &cb, &fb);
     CHECK(g_calls[3] == 1, "the second finds the answer yes and is forwarded");
     /* session 4: a member would not matter now: all places are taken */
@@ -939,6 +990,40 @@ static int test_places(void) {
     e_request(b, ipc, 4, 40, &cb, &fb);
     e_request(b, ipc, 4, 41, &cb, &fb);
     CHECK(g_calls[4] == 0 && is_no_witness(), "with every place taken even a member is refused");
+
+    b->ops->close(b);
+
+    /* one member cannot take every place kept for members */
+    b = NULL;
+    CHECK(nodus_chain_backend_ipc_open(g_dir2, &b) == 0 && b, "backend 2");
+    nodus_chain_backend_ipc_test_set_places(b, 4, 3);
+    for (int r = 0; r < POLL_ROUNDS && !b->ops->chain_open(b); r++) poll_e(b, ipc);
+    CHECK(b->ops->chain_open(b), "control connection 2 up");
+    {
+        ident_t *keep1 = g_ids[1], *keep2 = g_ids[2];
+        e_request(b, ipc, 0, 50, &cb, &fb);
+        CHECK(g_calls[0] == cb + 1, "a stranger takes the one common place");
+        memcpy(g_member_fp, g_ids[3]->fp, 64);
+        g_ids[1] = g_ids[2] = NULL;          /* connections 1, 2, 3: one key */
+        g_calls[3] = 0;
+        for (int i = 1; i <= 3; i++) {
+            nodus_tcp_conn_t *own = g_fc[3];
+            g_fc[3] = g_fc[i];
+            e_request(b, ipc, 3, (uint32_t)(60 + 2 * i), &cb, &fb);
+            e_request(b, ipc, 3, (uint32_t)(61 + 2 * i), &cb, &fb);
+            g_fc[3] = own;
+            CHECK(g_calls[3] == (i < 3 ? i : 2),
+                  "one member gets two sessions, its third is refused");
+        }
+        CHECK(is_no_witness(), "with the usual answer");
+        g_ids[1] = keep1;
+        g_ids[2] = keep2;
+        memcpy(g_member_fp, g_ids[4]->fp, 64);
+        g_calls[4] = 0;
+        e_request(b, ipc, 4, 70, &cb, &fb);
+        e_request(b, ipc, 4, 71, &cb, &fb);
+        CHECK(g_calls[4] == 1, "the last place is there for another member");
+    }
 
     b->ops->close(b);
     nodus_witness_ipc_free(ipc);

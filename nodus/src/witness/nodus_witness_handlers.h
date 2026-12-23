@@ -428,8 +428,10 @@ typedef struct {
 #ifndef NODUS_ADM_KEY_ROWS_MILLI
 #define NODUS_ADM_KEY_ROWS_MILLI      4000
 #endif
+/* one hash list per 10 s: it belongs to one segment file of 17280 blocks, and
+ * a build needs two (its own and the next segment's for the last hash) */
 #ifndef NODUS_ADM_KEY_HASHLIST_MILLI
-#define NODUS_ADM_KEY_HASHLIST_MILLI  1000
+#define NODUS_ADM_KEY_HASHLIST_MILLI  100
 #endif
 #ifndef NODUS_ADM_STRANGER_READER_RESERVE
 #define NODUS_ADM_STRANGER_READER_RESERVE 1u     /* "never the last free reader" */
@@ -449,6 +451,17 @@ typedef struct {
 #define NODUS_ADM_LB_STRANGER_BURST    1
 #define NODUS_ADM_PROOF_MEMBER_BURST   2
 #define NODUS_ADM_PROOF_STRANGER_BURST 1
+#define NODUS_ADM_ROWS_MEMBER_BURST    8
+#define NODUS_ADM_ROWS_STRANGER_BURST  2
+#define NODUS_ADM_HASHLIST_BURST       2
+/* One member's own bursts and rates (NODUS_ADM_KEY_*) are below the members'
+ * bucket of their kind, so one member can neither take it all at one instant
+ * nor hold it empty (plan §5.11: "one member cannot take it all");
+ * nodus_witness_handlers.c asserts it at compile time. */
+#define NODUS_ADM_KEY_LB_BURST         2
+#define NODUS_ADM_KEY_PROOF_BURST      1
+#define NODUS_ADM_KEY_ROWS_BURST       4
+#define NODUS_ADM_KEY_HASHLIST_BURST   1
 
 /** The members' capacity: set(H) and set(H-E), 1024 each (DNA_V2_STORAGE_SET_CAP). */
 #define NODUS_ADM_MEMBERS_MAX  2048u

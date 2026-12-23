@@ -328,7 +328,18 @@ static void *reader_main(void *arg)
             pthread_mutex_unlock(&svc->mu);
             return NULL;
         }
-        unsigned idx = svc->fifo[svc->fifo_head];
+        /* the oldest member's job, else the oldest of all; the order of the
+         * others does not change */
+        unsigned at = 0;
+        for (unsigned i = 0; i < svc->fifo_count; i++)
+            if (svc->jobs[svc->fifo[(svc->fifo_head + i) % svc->cap]].peer.member) {
+                at = i;
+                break;
+            }
+        unsigned idx = svc->fifo[(svc->fifo_head + at) % svc->cap];
+        for (unsigned i = at; i > 0; i--)
+            svc->fifo[(svc->fifo_head + i) % svc->cap] =
+                svc->fifo[(svc->fifo_head + i - 1) % svc->cap];
         svc->fifo_head = (svc->fifo_head + 1) % svc->cap;
         svc->fifo_count--;
         job_t *j = &svc->jobs[idx];
@@ -423,7 +434,9 @@ int nodus_read_svc_submit(nodus_read_svc_t *svc, nodus_read_method_t m,
     }
 
     pthread_mutex_lock(&svc->mu);
-    if (svc->free_count == 0) {
+    /* the last slots are for members: other readers cannot fill the table */
+    if (svc->free_count <=
+        (peer->member ? 0u : svc->cap / NODUS_READ_SVC_MEMBER_PART)) {
         pthread_mutex_unlock(&svc->mu);
         atomic_fetch_add(&svc->refused_full, 1);
         return NODUS_READ_SUBMIT_FULL;
