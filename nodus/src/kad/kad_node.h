@@ -96,7 +96,12 @@ extern "C" {
 #define KAD_CONN_GETS          8        /* L23: gets worked on per connection   */
 #define KAD_GETS_PER_MIN       120      /* L23: per connection and per identity */
 #define KAD_CLIENT_LOOKUPS     24       /* L24: of the 32 of L19                */
-#define KAD_READ_ROOM          134217728ull     /* L25: 128 MiB                 */
+/* L25: 128 MiB for answers held for client reads on a node, in two halves. This
+ * one is the reads being worked on (the reservations below); the other half is
+ * the answers clients have not taken yet, KAD_HOST_UNTAKEN_ROOM (kad_host.h).
+ * The node counts only this half: what a client does not take never keeps
+ * another client's read from starting. */
+#define KAD_READ_ROOM          67108864ull      /* L25: 64 MiB                  */
 #define KAD_READ_RESERVE       (8ull * KAD_STORE_PAGE_BYTES)    /* L25          */
 #define KAD_CONTINUE_MAX       2        /* L26                                  */
 #define KAD_PUT_MS             20000u   /* L28: a store                         */
@@ -291,13 +296,6 @@ void kad_node_get(kad_node_t *n, uint64_t conn, const nodus_key_t *identity,
 
 /** The connection is gone: its reads end, its stores go on, nobody is told. */
 void kad_node_client_gone(kad_node_t *n, uint64_t conn, const kad_now_t *now);
-
-/** Answers to reads that the owner still holds because their clients have not
- *  taken them: `held` returns their bytes, and they count against KAD_READ_ROOM
- *  as the reservations do (L25). It is called from inside the functions above and
- *  must not call back. When they become fewer the owner calls kad_node_tick: a
- *  read may be waiting for the room. Without this call nothing is counted. */
-void kad_node_count_held(kad_node_t *n, uint64_t (*held)(void *ctx), void *ctx);
 
 /* ── Reading ─────────────────────────────────────────────────────── */
 

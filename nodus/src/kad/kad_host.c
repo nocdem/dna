@@ -6,7 +6,9 @@
  * leave(). What happens to a session of the pool or comes as a chain-name
  * answer meanwhile is only noted; settle() tells the node when nothing of it is
  * running any more, because the node may not be called from its own calls out
- * (kad_node.h).
+ * (kad_node.h). It also ends the client sessions that hold too many answers they
+ * have not taken (curb), for the same reason: close_origin can report the end
+ * at once.
  */
 
 #include "kad/kad_host.h"
@@ -68,6 +70,8 @@ typedef struct {
     uint64_t    under_way;      /* bytes of answers to reads, handed over   */
     uint64_t    waiting;        /* and still here                           */
     answer_t   *head, *tail;
+    bool        ending;         /* ended for its answers (client_end); the
+                                 * host's report of the end has not come    */
 } client_t;
 
 typedef struct {
@@ -353,6 +357,65 @@ static void client_reset(kad_host_t *h, client_t *c, uint64_t gen) {
     c->gen = gen;
 }
 
+/* End the session of a client for the answers it holds (L25, second half). It
+ * is forgotten first, as in_drop does for a peer's: its bytes are released and
+ * the node is told it is gone before close_origin, which may report the end at
+ * once (both hosts of this module do). Until the report has come `ending` makes
+ * this module drop what the session still sends; the report (client_reset)
+ * clears it, as does a new session in the slot. */
+static void client_end(kad_host_t *h, client_t *c) {
+    nodus_dht_origin_t o = client_origin(h, c);
+    uint64_t conn = c->conn;
+    uint64_t bytes = c->under_way + c->waiting;
+
+    QGP_LOG_WARN(LOG_TAG, "client slot %d is ended: it holds %llu bytes of "
+                 "answers it has not taken", o.slot, (unsigned long long)bytes);
+    while (c->head) {
+        answer_t *a = c->head;
+        c->head = a->next;
+        free(a);
+    }
+    c->tail = NULL;
+    h->held -= bytes;
+    c->under_way = c->waiting = 0;
+    c->conn = 0;
+    c->ending = true;
+    if (conn != 0) {
+        kad_now_t t = now(h);
+        kad_node_client_gone(h->node, conn, &t);
+    }
+    h->host.close_origin(h->host.ctx, o);
+}
+
+/* The answers clients have not taken, all together, within their half of L25:
+ * while they are not, the session that holds the most of them is ended, the
+ * lowest slot among equal amounts. Chosen again from the state as it is after
+ * every end. true: a session was ended. */
+static bool curb(kad_host_t *h) {
+    bool ended = false;
+
+    if (h->held <= KAD_HOST_UNTAKEN_ROOM)
+        return false;
+    for (int i = 0; i < NODUS_MAX_SESSIONS; i++)
+        client_look(h, &h->client[i]);      /* what was taken is not counted */
+    while (h->held > KAD_HOST_UNTAKEN_ROOM) {
+        client_t *most = NULL;
+        uint64_t most_bytes = 0;
+        for (int i = 0; i < NODUS_MAX_SESSIONS; i++) {
+            uint64_t bytes = h->client[i].under_way + h->client[i].waiting;
+            if (bytes > most_bytes) {
+                most = &h->client[i];
+                most_bytes = bytes;
+            }
+        }
+        if (!most)
+            break;              /* cannot be: held is the sum of these      */
+        client_end(h, most);
+        ended = true;
+    }
+    return ended;
+}
+
 static void client_put_answer(kad_host_t *h, const client_t *c, uint32_t txn,
                               const kad_put_result_t *res) {
     kad_cw_put_ans_t ans;
@@ -474,6 +537,11 @@ static void settle(kad_host_t *h) {
             again = true;       /* the list may have grown behind i         */
         }
         h->named_count = 0;
+        /* Here and not where the answer was made: that is inside a call of
+         * the node, and close_origin may come back into kad_host_session_closed
+         * at once. Ending a session notes more (the node's own answers). */
+        if (curb(h))
+            again = true;
     }
 }
 
@@ -601,10 +669,6 @@ static int pool_open(kad_host_t *h) {
     return h->session ? 0 : -1;
 }
 
-static uint64_t held_now(void *ctx) {
-    return ((const kad_host_t *)ctx)->held;
-}
-
 int kad_host_open(kad_host_t *h, const nodus_dht_open_t *open) {
     char path[1024];
     kad_owner_t owner = { h, own_role, own_dial, own_close, own_send,
@@ -638,7 +702,6 @@ int kad_host_open(kad_host_t *h, const nodus_dht_open_t *open) {
                       (unsigned)open->peer_port);
         return -1;
     }
-    kad_node_count_held(h->node, held_now, h);
     for (int i = 0; i < open->first_count; i++)
         first_add(h, open->first[i]);
     return 0;
@@ -682,8 +745,7 @@ void kad_host_tick(kad_host_t *h) {
         if (h->client[i].under_way + h->client[i].waiting > 0)
             client_flow(h, &h->client[i]);
     kad_now_t t = now(h);
-    /* Room that came free may be what a read waits for (L25). */
-    if (h->held < held || kad_node_next_due(h->node) <= t.ms)
+    if (kad_node_next_due(h->node) <= t.ms)
         kad_node_tick(h->node, &t);
     leave(h);
 }
@@ -814,8 +876,8 @@ void kad_host_client_frame(kad_host_t *h, int slot, const nodus_key_t *client,
         !frame)
         return;
     client_t *c = &h->client[slot];
-    if (c->gen == 0)
-        return;                 /* its session has ended                    */
+    if (c->gen == 0 || c->ending)
+        return;                 /* its session has ended, or is being ended */
     if (kad_cw_peek(frame, len, &pk) != KAD_OK || pk.type != 'q' ||
         (!pk.is_put && !pk.is_get)) {
         QGP_LOG_WARN(LOG_TAG, "a client frame that is no dput or dget "

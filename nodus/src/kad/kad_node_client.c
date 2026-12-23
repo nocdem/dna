@@ -15,10 +15,11 @@
 
 /* ── Room for answers (L25) ──────────────────────────────────────── */
 
-/** With what clients have not taken yet. */
+/** Answers the owner holds for clients that have not taken them are not counted
+ *  here: they have their own half of L25 (kad_host.h) and never keep a read from
+ *  starting. */
 static bool room_has(const kad_node_t *n, uint64_t bytes) {
-    uint64_t held = n->held ? n->held(n->held_ctx) : 0;
-    return n->count.read_room + held + bytes <= KAD_READ_ROOM;
+    return n->count.read_room + bytes <= KAD_READ_ROOM;
 }
 
 static bool room_take(kad_node_t *n, op_t *op, uint64_t bytes) {
@@ -953,11 +954,6 @@ void kad_node_get(kad_node_t *n, uint64_t conn, const nodus_key_t *identity,
     node_enter(n, now);
     get_new(n, conn, identity, req, want);
     node_leave(n);
-}
-
-void kad_node_count_held(kad_node_t *n, uint64_t (*held)(void *ctx), void *ctx) {
-    n->held = held;
-    n->held_ctx = ctx;
 }
 
 void kad_node_client_gone(kad_node_t *n, uint64_t conn, const kad_now_t *now) {

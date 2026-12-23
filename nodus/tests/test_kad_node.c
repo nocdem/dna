@@ -500,8 +500,14 @@ static void test_stale(void) {
     settle();
 }
 
+/** Reads that hold room at once so that two stores' records leave room for one
+ *  newer version only: all but one reserve of the room (L25). */
+#define STALE_READS ((int)(KAD_READ_ROOM / KAD_READ_RESERVE) - 1)
+
 /** Two newer versions of the largest size and room for one of them: the better
- *  one is named and kept, whichever arrives first. */
+ *  one is named and kept, whichever arrives first. How it could pass falsely:
+ *  the remainder is checked before the stores answer (the two CHECKs on the
+ *  room), so a changed room size fails there and not in the outcome. */
 static void test_stale_room(void) {
     int c[KAD_K];
     uint32_t label = label_for(3, KAD_KIND_OWNED, false, c);
@@ -512,10 +518,12 @@ static void test_stale_room(void) {
     const uint64_t large = KAD_RECORD_FIXED_BYTES + KAD_BODY_MAX;
 
     for (int first = 0; first < 2; first++) {
-        kad_call_t *gets[7], *puts[2];
+        kad_call_t *gets[STALE_READS], *puts[2];
         kad_counters_t k;
 
-        /* Seven reads and two stores hold all but less than two such records. */
+        /* Three reads (64 MiB of L25's room hold 4 reserves of 16 MiB; it was
+         * seven of 128 MiB) and two stores hold all but less than two such
+         * records: 16 MiB less 2 records is the same remainder as before. */
         scripts_clear();
         for (int i = 0; i < KAD_K; i++) {
             script[c[i]].get = SILENT;
@@ -523,14 +531,14 @@ static void test_stale_room(void) {
         }
         script[c[0]].store = NEWER;
         script[c[0]].newer = newest;
-        for (int i = 0; i < 7; i++)
+        for (int i = 0; i < STALE_READS; i++)
             gets[i] = kad_net_get_begin(net, 0, 600 + (uint64_t)i,
                                         kad_net_identity(60 + i), &want);
         for (int i = 0; i < 2; i++)
             puts[i] = kad_net_put_begin(net, 0, 610 + (uint64_t)i, mine);
         kad_net_run(net, 3000);
         kad_net_counters(net, 0, &k);
-        CHECK(k.read_room == 7 * KAD_READ_RESERVE + 2 * large);
+        CHECK(k.read_room == STALE_READS * KAD_READ_RESERVE + 2 * large);
         CHECK(KAD_READ_ROOM - k.read_room >= large &&
               KAD_READ_ROOM - k.read_room < 2 * large);
 
@@ -543,7 +551,7 @@ static void test_stale_room(void) {
         kad_put_result_t res = kad_net_put(net, 0, mine);
         CHECK(res.code == KAD_PUT_STALE && res.seq == 12 && res.asked == 8);
         kad_net_run(net, 25000);
-        for (int i = 0; i < 7; i++)
+        for (int i = 0; i < STALE_READS; i++)
             kad_call_free(gets[i]);
         for (int i = 0; i < 2; i++) {
             CHECK(puts[i]->answers == 1 && puts[i]->put.code == KAD_PUT_STALE &&
@@ -1414,7 +1422,9 @@ static void test_read_limits(void) {
     CHECK(call[0]->get.code == KAD_GET_EMPTY);
     kad_call_free(call[0]);
 
-    /* L25: 8 reads have room at a time, more connections wait their turn. */
+    /* L25: 4 reads have room at a time (64 MiB, 16 MiB reserved for each),
+     * more connections wait their turn. */
+    const int at_once = (int)(KAD_READ_ROOM / KAD_READ_RESERVE);
     scripts_clear();
     for (int h = 0; h < KAD_K; h++)
         script[c[h]].get = SILENT;
@@ -1428,9 +1438,10 @@ static void test_read_limits(void) {
     int asked = 0;
     for (int h = 0; h < KAD_K; h++)
         asked += script[c[h]].gets;
-    CHECK(asked == 8 * 8);
-    /* L28: eight are through after 10 s, eight after 20 s; the last four would be
-     * after more than 30 s and are told at 30 s. */
+    CHECK(asked == at_once * KAD_K);
+    /* L28: four are through after 10 s, four after 20 s; the next four would be
+     * after more than 30 s, and the last eight never get room: those 12 (20 less
+     * two rounds) are told at 30 s. */
     kad_net_run(net, 40000);
     int late = 0;
     for (int i = 0; i < 20; i++) {
@@ -1443,7 +1454,7 @@ static void test_read_limits(void) {
         }
         kad_call_free(call[i]);
     }
-    CHECK(late == 4);
+    CHECK(late == 20 - 2 * at_once);
 
     /* A client that is gone: its reads end, nobody is told. */
     for (int i = 0; i < 3; i++)
@@ -1467,8 +1478,9 @@ static void test_large_reads(void) {
     kad_counters_t after;
     kad_call_t *call[6];
 
-    /* Eight different largest records for one key: each read needs 8 times 4 MiB,
-     * so three fit; the others get by with fewer holders or later. */
+    /* Eight different largest records for one key: each read needs 8 times 4 MiB
+     * (33.6 MiB), so one fits in the 64 MiB of L25 on top of the reserves of the
+     * others; the others get by with fewer holders or later. */
     uint32_t label = label_for(14, KAD_KIND_OWNED, false, c);
     krec_t *r[KAD_K];
     for (int i = 0; i < KAD_K; i++) {
@@ -1479,6 +1491,39 @@ static void test_large_reads(void) {
     scripts_clear();
     no_corrections();
     kad_want_t want = kad_want(KAD_KIND_OWNED, &r[0]->rec.key, NULL, NULL);
+
+    /* Room that grows beyond the reserves, proven by this test's own samples:
+     * read_room_max counts from the start of the whole run and the tests before
+     * this one have filled the room already. With 3 reads (3 reserves, one left
+     * of the four that fit) and one silent holder, which keeps each read open for
+     * 10 s with the 7 records it has, the room held must pass the 3 reserves.
+     * It could fail falsely if the 100 ms samples missed the whole time the
+     * records are held, which the 10 s of the silent holder excludes; it could
+     * pass falsely only by room taken for something other than these reads, and
+     * nothing else runs (the checks after it need all three FOUND). */
+    const uint64_t spare_reserves = KAD_READ_ROOM / KAD_READ_RESERVE - 1;
+    script[c[KAD_K - 1]].get = SILENT;
+    for (uint64_t i = 0; i < spare_reserves; i++)
+        call[i] = kad_net_get_begin(net, 0, 290 + i,
+                                    kad_net_identity(50 + (int)i), &want);
+    uint64_t peak = 0;
+    for (int ms = 0; ms < 40000; ms += 100) {
+        kad_net_run(net, 100);
+        kad_net_counters(net, 0, &after);
+        if (after.read_room > peak)
+            peak = after.read_room;
+    }
+    CHECK(peak > spare_reserves * KAD_READ_RESERVE && peak <= KAD_READ_ROOM);
+    for (uint64_t i = 0; i < spare_reserves; i++) {
+        CHECK(call[i]->answers == 1 && call[i]->get.code == KAD_GET_FOUND &&
+              call[i]->get.count == 1);
+        kad_call_free(call[i]);
+    }
+    printf("    %llu reads, one holder silent: at most %llu MiB reserved and held\n",
+           (unsigned long long)spare_reserves, (unsigned long long)(peak >> 20));
+    scripts_clear();
+    no_corrections();
+
     for (uint64_t i = 0; i < 6; i++)
         call[i] = kad_net_get_begin(net, 0, 300 + i,
                                     kad_net_identity(40 + (int)i), &want);
@@ -1490,7 +1535,8 @@ static void test_large_reads(void) {
     }
     kad_net_counters(net, 0, &after);
     CHECK(after.read_room_max <= KAD_READ_ROOM);
-    CHECK(after.read_room_max > 6 * KAD_READ_RESERVE);
+    /* Of the whole run so far (see above), not of this test alone. */
+    CHECK(after.read_room_max > spare_reserves * KAD_READ_RESERVE);
     printf("    6 reads of 8 different 4 MiB records: at most %llu MiB held\n",
            (unsigned long long)(after.read_room_max >> 20));
 

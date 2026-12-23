@@ -37,10 +37,20 @@
  * are there, and again with every new list.
  *
  * ── Answers to clients (L25) ───────────────────────────────────────────
- * The node reserves room before it reads. What the client has not taken yet
- * goes on counting after that: at most KAD_HOST_WINDOW bytes of answers to
- * reads are under way to one client; further ones wait here. Both count
- * against KAD_READ_ROOM (kad_node_count_held).
+ * The 128 MiB of L25 are two halves. The node reserves room for a read before
+ * it starts it: KAD_READ_ROOM (kad_node.h), 64 MiB for reads being worked on.
+ * Once a read is answered the answer is this module's: at most KAD_HOST_WINDOW
+ * bytes of answers are under way to one client; further ones wait here. What
+ * clients have not taken yet, under way and waiting, counts against
+ * KAD_HOST_UNTAKEN_ROOM, the other 64 MiB, and not against the node's half, so
+ * it never keeps a read from starting.
+ * When the answers of all clients together pass that half, the session that
+ * holds the most of them (equal amounts: the lowest slot) is ended through
+ * close_origin, and so on until the sum is within the half. Nothing about its
+ * progress, identity or age is asked: the bytes are the bound. One WARN line
+ * names each session ended. The end is done where the outermost call of this
+ * module leaves, never from inside a call of the node (settle), because
+ * close_origin may report the end at once (kad_host_session_closed).
  *
  * ── Choices of this module where the plan names none (C level) ─────────
  *  - A store beyond the 60 a minute of L18 is answered NOT STORED with reason
@@ -76,6 +86,11 @@ extern "C" {
  *  transport closes a connection for (NODUS_CLIENT_OUT_CEILING_BYTES, 12 MiB)
  *  by more than one largest frame, so that other answers still fit. */
 #define KAD_HOST_WINDOW         6291456u
+
+/** L25, second half: answers to reads that clients have not taken yet, of all
+ *  clients together (64 MiB, with KAD_READ_ROOM the 128 MiB of L25). Provisional
+ *  like the rest of L25: the operator confirms it before the node release. */
+#define KAD_HOST_UNTAKEN_ROOM   67108864ull
 
 /** From a node's chain port to its node-to-node port. */
 #define KAD_HOST_CHAIN_PORT_OFFSET  2u
@@ -136,7 +151,8 @@ void kad_host_on_name(kad_host_t *h, uint64_t ask, kad_name_t name);
  *  many. */
 int kad_host_routing(const kad_host_t *h, nodus_dht_peer_addr_t *out, int max);
 
-/** Bytes of answers to reads that clients have not taken yet. */
+/** Bytes of answers to reads that clients have not taken yet; within
+ *  KAD_HOST_UNTAKEN_ROOM whenever a call of this module has returned. */
 uint64_t kad_host_held(const kad_host_t *h);
 
 /** For tests: the node, and the sessions of the pool that are open. */

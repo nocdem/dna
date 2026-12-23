@@ -31,10 +31,20 @@
  *              answer reaches neither it nor the next client in its slot, and
  *              the record is stored;
  *   slow       a client that takes nothing gets at most KAD_HOST_WINDOW bytes;
- *              the rest waits, is counted, and comes in order when it reads; all
- *              that such clients hold and what is reserved stays within
- *              KAD_READ_ROOM; reads without room end "busy"; when the slow
- *              clients are gone the next read is served (T13);
+ *              the rest waits, is counted, and comes in order when it reads. The
+ *              answers that clients have not taken never keep a read from
+ *              starting: a client that reads is served all the time while slow
+ *              ones hold more than KAD_HOST_UNTAKEN_ROOM together. The session
+ *              that holds the most of them is ended (the lowest slot among equal
+ *              amounts), one at a time, and the sum is within the half after
+ *              every pass; its slot takes a new session that works. With four
+ *              sessions of one identity and with sessions of several identities
+ *              (T13). The same body runs through the storage program's IPC
+ *              (close_origin closes the session's connection to core, and core
+ *              ends the client's session when it sees that) and through a
+ *              kad_host of the test's own without any connection
+ *              (`slow, in process`). In both close_origin reports the end to
+ *              kad_host at once; a host that reports it later is not covered;
  *   nodes      requests of another node on a session it opened are answered on
  *              that session; frames of the removed methods and of unknown ones
  *              are dropped and the session stays; one of the new methods that
@@ -66,7 +76,14 @@
  * Something that must NOT happen is looked at after 30 passes, and each such
  * check has a positive one on the same path beside it. The clock of the DHT is
  * the real one plus a skew the test adds, so the minutes of `limits` and `slow`
- * are not waited for.
+ * are not waited for. In `slow` the amounts a session holds are staged in whole
+ * frames of 8 answers whose size is measured from the host's own count, and the
+ * premise that 5 frames are within the half and 6 are not is checked; a session
+ * that was wrongly ended, or one that was not, or the wrong one of two equal
+ * ones, changes which slot is reported ended and the sum left, both of which are
+ * compared exactly. What `slow, in process` does not cover: the real wiring of
+ * server/nodus_dht_backend_inproc.c and core's own close_origin (a test of the
+ * combined server with a client that takes nothing is not in this file).
  */
 
 #define _DEFAULT_SOURCE 1   /* mkdtemp under -std=c11 */
@@ -102,6 +119,9 @@ static nodus_identity_t g_peer;     /* another node's                       */
 
 static nodus_dht_ipc_t     *S;      /* the storage program                  */
 static nodus_dht_backend_t *B;      /* core's door to it                    */
+static kad_host_t          *g_inproc;   /* not NULL: the clients below talk to
+                                         * this host of the test's own, whose
+                                         * close_origin reports an end at once */
 static uint64_t g_skew;
 
 static uint64_t clock_ms(void *ctx) {
@@ -279,17 +299,32 @@ static void core_start(void) {
     CHECK(nodus_dht_backend_ipc_open(g_dir, &core, &B) == 0);
 }
 
+/** L25 after every pass: the reads being worked on within their half, the
+ *  answers clients have not taken within theirs, so the 128 MiB in all. */
+static void check_room(kad_host_t *dht) {
+    kad_counters_t c;
+    kad_node_counters(kad_host_node(dht), &c);
+    CHECK(c.read_room <= KAD_READ_ROOM);
+    CHECK(kad_host_held(dht) <= KAD_HOST_UNTAKEN_ROOM);
+    CHECK(c.read_room + kad_host_held(dht) <=
+          KAD_READ_ROOM + KAD_HOST_UNTAKEN_ROOM);
+}
+
 static void pump_storage(void) {
     if (!S)
         return;
     nodus_dht_ipc_poll(S, 1);
     nodus_dht_ipc_tick(S);
-    kad_counters_t c;
-    kad_node_counters(kad_host_node(nodus_dht_ipc_kad(S)), &c);
-    CHECK(c.read_room + kad_host_held(nodus_dht_ipc_kad(S)) <= KAD_READ_ROOM);
+    check_room(nodus_dht_ipc_kad(S));
 }
 
 static void pump(void) {
+    if (g_inproc) {
+        kad_host_poll(g_inproc, 1);
+        kad_host_tick(g_inproc);
+        check_room(g_inproc);
+        return;
+    }
     B->ops->tick(B);
     pump_storage();
     B->ops->tick(B);
@@ -317,27 +352,41 @@ static void client_open(int slot) {
     g_slot_gen[slot] = o.gen;
     g_slow[slot] = false;
     g_given[slot] = 0;
-    B->ops->session_opened(B, o);
+    if (g_inproc)
+        kad_host_session_opened(g_inproc, o);
+    else
+        B->ops->session_opened(B, o);
 }
 
 static void client_close(int slot) {
     nodus_dht_origin_t o = { NODUS_DHT_ORIGIN_CLIENT, slot, g_slot_gen[slot] };
-    B->ops->session_closed(B, o);
+    if (g_inproc)
+        kad_host_session_closed(g_inproc, o);
+    else
+        B->ops->session_closed(B, o);
     g_slow[slot] = false;
 }
 
-/** Every slot is another identity. */
+/** The identity number of a slot's client, when it is not the slot's own: the
+ *  sessions of one client. 0: its own. */
+static int g_alias[NODUS_MAX_SESSIONS];
+
+/** Every slot is another identity, unless g_alias says otherwise. */
 static nodus_key_t client_id(int slot) {
+    int who = slot < NODUS_MAX_SESSIONS && g_alias[slot] ? g_alias[slot] : slot;
     nodus_key_t k;
     memset(&k, 0x30, sizeof(k));
-    k.bytes[0] = (uint8_t)slot;
-    k.bytes[1] = (uint8_t)(slot >> 8);
+    k.bytes[0] = (uint8_t)who;
+    k.bytes[1] = (uint8_t)(who >> 8);
     return k;
 }
 
 static void client_say(int slot, uint32_t txn, const uint8_t *frame, size_t len) {
     nodus_key_t id = client_id(slot);
-    B->ops->client_frame(B, slot, &id, frame, len, txn);
+    if (g_inproc)
+        kad_host_client_frame(g_inproc, slot, &id, frame, len);
+    else
+        B->ops->client_frame(B, slot, &id, frame, len, txn);
 }
 
 /** A signed record of the writer; the label is the number. */
@@ -377,11 +426,12 @@ static uint32_t client_put(int slot, const kad_record_t *r) {
     return txn;
 }
 
-static uint32_t client_get(int slot, const nodus_key_t *keys, int n) {
+/** With the request number the caller names. */
+static uint32_t client_get_as(int slot, uint32_t txn, const nodus_key_t *keys,
+                              int n) {
     kad_cw_get_t gets[KAD_CW_MAX_GETS];
     uint8_t buf[4096];
     size_t len = 0;
-    uint32_t txn = ++g_txn;
     memset(gets, 0, sizeof(gets));
     for (int i = 0; i < n; i++) {
         gets[i].kind = KAD_KIND_OWNED;
@@ -391,6 +441,10 @@ static uint32_t client_get(int slot, const nodus_key_t *keys, int n) {
                                 &len) == 0);
     client_say(slot, txn, buf, len);
     return txn;
+}
+
+static uint32_t client_get(int slot, const nodus_key_t *keys, int n) {
+    return client_get_as(slot, ++g_txn, keys, n);
 }
 
 /** The answer number `nth` to a request, addressed to the slot's present
@@ -664,10 +718,94 @@ static void case_gone(void) {
 /* ── slow (T13) ──────────────────────────────────────────────────── */
 
 #define BIG_BODY  1572864u
-#define SLOW_MAX  12
+#define READER    6             /* the client that reads all the time          */
+#define ONE_ID    4000          /* an identity number that no slot has         */
 
-static void case_slow(void) {
-    kad_host_t *dht = nodus_dht_ipc_kad(S);
+static uint64_t g_frame;        /* bytes the host holds for one frame of 8
+                                 * answers, measured from its own count        */
+static uint32_t g_feed_txn = 1000;  /* request numbers of the slow clients, all
+                                     * of one CBOR width: every frame is the
+                                     * same size                               */
+static int g_ends;              /* sessions of clients the host has ended, as
+                                 * far as this body has looked                 */
+
+static kad_host_t *dht_of(void) {
+    return g_inproc ? g_inproc : nodus_dht_ipc_kad(S);
+}
+
+static int client_ends(void) {
+    int n = 0;
+    for (int i = 0; i < g_ended_n; i++)
+        n += g_ended[i].kind == NODUS_DHT_ORIGIN_CLIENT;
+    return n;
+}
+
+/** The `k`th session of a client the host ended, from 0. */
+static nodus_dht_origin_t client_end_nth(int k) {
+    for (int i = 0; i < g_ended_n; i++)
+        if (g_ended[i].kind == NODUS_DHT_ORIGIN_CLIENT && k-- == 0)
+            return g_ended[i];
+    CHECK(!"no such end");
+    return g_ended[0];
+}
+
+/** The 8 gets of the frame and the reader's one are through: the node started 9
+ *  more reads, and has none open. */
+static bool reads_through(uint64_t started_before) {
+    kad_counters_t c;
+    kad_node_counters(kad_host_node(dht_of()), &c);
+    return c.lookups[KAD_FOR_GET] >= started_before + KAD_CW_MAX_GETS + 1 &&
+           c.client_requests == 0;
+}
+
+/** The client on `slot`, which takes nothing, asks 8 gets; the reader asks one
+ *  at the same time and must get its FOUND answer whatever the others hold.
+ *  Returns when every answer is made and what the reader took is not counted. */
+static void slow_feed(int slot, const nodus_key_t *keys) {
+    kad_counters_t c;
+    kad_node_counters(kad_host_node(dht_of()), &c);
+    uint64_t started = c.lookups[KAD_FOR_GET];
+    uint32_t reader = client_get(READER, keys, 1);
+    client_get_as(slot, ++g_feed_txn, keys, KAD_CW_MAX_GETS);
+    UNTIL(reads_through(started));
+    UNTIL(answer(READER, reader, 0));
+    CHECK(answer(READER, reader, 0)->kind == GOT_GET &&
+          answer(READER, reader, 0)->code == KAD_GET_FOUND);
+    pumps(10);
+}
+
+/** A feed after which the host holds exactly `frames` frames of answers, and has
+ *  ended no session. The first call measures the frame. */
+static void slow_hold(int slot, const nodus_key_t *keys, int frames) {
+    kad_host_t *dht = dht_of();
+    slow_feed(slot, keys);
+    if (g_frame == 0) {
+        CHECK(frames == 1 && kad_host_held(dht) > KAD_CW_MAX_GETS *
+                                                      (uint64_t)BIG_BODY);
+        g_frame = kad_host_held(dht);
+        /* The staging below: 5 frames and a reader's answer are within the
+         * half, 6 frames are not. */
+        CHECK(5 * g_frame + BIG_BODY + 65536 <= KAD_HOST_UNTAKEN_ROOM &&
+              6 * g_frame > KAD_HOST_UNTAKEN_ROOM);
+    }
+    CHECK(kad_host_held(dht) == (uint64_t)frames * g_frame);
+    CHECK(client_ends() == g_ends);
+}
+
+/** The feed before this put the sum past the half: exactly the session on `slot`
+ *  is ended, and the host then holds `frames` frames. */
+static void slow_ends(int slot, int frames) {
+    UNTIL(ended(NODUS_DHT_ORIGIN_CLIENT, slot, g_slot_gen[slot]) == 1);
+    pumps(60);
+    CHECK(client_ends() == g_ends + 1);
+    nodus_dht_origin_t o = client_end_nth(g_ends);
+    CHECK(o.slot == slot && o.gen == g_slot_gen[slot]);
+    CHECK(kad_host_held(dht_of()) == (uint64_t)frames * g_frame);
+    g_ends++;
+}
+
+static void slow_body(void) {
+    kad_host_t *dht = dht_of();
     nodus_key_t keys[KAD_CW_MAX_GETS];
 
     client_open(5);
@@ -703,37 +841,120 @@ static void case_slow(void) {
     UNTIL(kad_host_held(dht) == 0);
     client_close(5);
 
-    /* Many that take nothing (pump_storage checks the bound in every pass). */
-    for (int s = 0; s < SLOW_MAX; s++) {
-        client_open(20 + s);
-        g_slow[20 + s] = true;
-        client_get(20 + s, keys, KAD_CW_MAX_GETS);
-        pumps(5);
+    /* Slow clients that pass the half. The reader on READER asks with every
+     * frame and is answered FOUND each time: untaken answers do not keep a read
+     * from starting. check_room (every pass) holds the sum within the half. */
+    client_open(READER);
+    g_ends = client_ends();
+
+    /* Four sessions of one identity. Frames of 8 answers, F bytes each; the
+     * half is more than 5 F and less than 6 F. */
+    for (int s = 20; s < 24; s++) {
+        g_alias[s] = ONE_ID;
+        client_open(s);
+        g_slow[s] = true;
     }
-    pumps(30);
-    CHECK(kad_host_held(dht) > KAD_READ_ROOM - KAD_READ_RESERVE);
-    /* No room for anybody's read; a store needs none. */
-    client_open(6);
-    txn = client_get(6, keys, 1);
-    pumps(30);
-    CHECK(!answer(6, txn, 0));
-    kad_record_t *r = record(5, KAD_KIND_OWNED, in_a_day(), 10);
-    CHECK(put_wait(6, r).code == KAD_PUT_STORED);
-    g_skew += KAD_GET_MS;
-    UNTIL(answer(6, txn, 0));
-    CHECK(answer(6, txn, 0)->code == KAD_GET_UNAVAILABLE &&
-          answer(6, txn, 0)->reason == KAD_REASON_BUSY);
-    /* One waits for room, and gets it when the slow ones are gone. */
-    txn = client_get(6, keys, 1);
-    pumps(30);
-    CHECK(!answer(6, txn, 0));
-    for (int s = 0; s < SLOW_MAX; s++)
-        client_close(20 + s);
-    UNTIL(answer(6, txn, 0));
-    CHECK(answer(6, txn, 0)->code == KAD_GET_FOUND);
+    slow_hold(20, keys, 1);
+    slow_hold(20, keys, 2);
+    slow_hold(21, keys, 3);
+    slow_hold(21, keys, 4);
+    slow_hold(22, keys, 5);             /* 20: 2 F, 21: 2 F, 22: 1 F         */
+    slow_feed(23, keys);                /* past the half                     */
+    slow_ends(20, 4);                   /* equal amounts: the lowest slot    */
+    /* Its slot takes a new session of the same client, and that works. */
+    client_open(20);
+    CHECK(get_wait(20, &keys[0]).code == KAD_GET_FOUND);
+    g_slow[20] = true;
+    slow_hold(21, keys, 5);             /* 21: 3 F, 22: 1 F, 23: 1 F         */
+    slow_feed(20, keys);                /* past the half again               */
+    slow_ends(21, 3);                   /* the largest holder, not the lowest */
+    client_close(20);
+    client_close(22);
+    client_close(23);
     UNTIL(kad_host_held(dht) == 0);
-    client_close(6);
-    record_free(r);
+    for (int s = 20; s < 24; s++)
+        g_alias[s] = 0;
+
+    /* Sessions of seven identities. */
+    for (int s = 30; s < 37; s++) {
+        client_open(s);
+        g_slow[s] = true;
+    }
+    for (int s = 30; s < 35; s++)
+        slow_hold(s, keys, s - 29);     /* 5 F: one frame each               */
+    slow_feed(33, keys);                /* 33 holds 2 F, the others 1 F      */
+    slow_ends(33, 4);                   /* the largest, though not the lowest */
+    slow_hold(35, keys, 5);
+    slow_feed(36, keys);                /* six sessions of 1 F each          */
+    slow_ends(30, 5);                   /* equal amounts: the lowest slot    */
+    client_open(33);
+    CHECK(get_wait(33, &keys[0]).code == KAD_GET_FOUND);
+    for (int s = 31; s < 37; s++)       /* 30 was ended; 33 is the new one   */
+        client_close(s);
+    UNTIL(kad_host_held(dht) == 0);
+    CHECK(g_ends == 4);
+    client_close(READER);
+}
+
+static void case_slow(void) {
+    slow_body();
+}
+
+/* ── slow, in process ────────────────────────────────────────────── */
+
+static nodus_inter_role_list_t g_roles;
+
+static bool inproc_status(void *ctx, uint8_t ci[32], uint64_t *height) {
+    (void)ctx;
+    memset(ci, 0x42, 32);
+    *height = 1;
+    return true;
+}
+
+static const nodus_inter_role_list_t *inproc_roles(void *ctx) {
+    (void)ctx;
+    return &g_roles;
+}
+
+static int inproc_ask_name(void *ctx, const nodus_key_t *fp, uint64_t ask) {
+    (void)ctx; (void)fp; (void)ask;
+    return -1;                          /* the records here end within a day */
+}
+
+/** As core's own does in the combined server: the session ends, and the end is
+ *  reported to the DHT before this returns. */
+static void inproc_close_origin(void *ctx, nodus_dht_origin_t o) {
+    (void)ctx;
+    CHECK(g_ended_n < 256);
+    g_ended[g_ended_n++] = o;
+    kad_host_session_closed(g_inproc, o);
+}
+
+/** The same body on a kad_host of the test's own: nothing between it and the
+ *  clients, and close_origin comes back into kad_host_session_closed at once. */
+static void case_slow_inproc(void) {
+    nodus_dht_host_t host;
+    nodus_dht_open_t open_with = { .data_path = "", .peer_port = 4003 };
+
+    memset(&host, 0, sizeof(host));
+    host.identity = &g_node;
+    host.send_to_origin = core_send;
+    host.close_origin = inproc_close_origin;
+    host.unsent = core_unsent;
+    host.status = inproc_status;
+    host.roles = inproc_roles;
+    host.ask_name = inproc_ask_name;
+    memset(&g_roles, 0, sizeof(g_roles));
+    g_roles.height = 1;
+    g_roles.validators[g_roles.validator_count++] = g_node.node_id;
+    g_roles.storage[g_roles.storage_count++] = g_peer.node_id;
+
+    g_inproc = kad_host_new(&host, clock_ms, NULL);
+    CHECK(g_inproc && kad_host_open(g_inproc, &open_with) == 0);
+    pumps(60);                          /* it has the role list                */
+    slow_body();
+    kad_host_free(g_inproc);
+    g_inproc = NULL;
 }
 
 /* ── nodes: frames of a 4002 session, through core's dispatcher ──── */
@@ -1371,6 +1592,7 @@ int main(void) {
     run("limits", case_limits);
     run("gone", case_gone);
     run("slow", case_slow);
+    run("slow, in process", case_slow_inproc);
     run("nodes", case_nodes);
     run("storage", case_storage);
     run("storage: name", case_storage_name);

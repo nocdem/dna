@@ -234,8 +234,6 @@ struct kad_node {
     uint16_t       port;
     kad_store_t   *store;
     kad_owner_t    owner;
-    uint64_t     (*held)(void *ctx);    /* kad_node_count_held, or NULL     */
-    void          *held_ctx;
     kad_routing_t *rt;
     kad_lookups_t *lookups;
     kad_now_t      now;
