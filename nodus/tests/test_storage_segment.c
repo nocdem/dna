@@ -47,6 +47,20 @@
  *                   opened (marker, index size, index, data size) answers
  *                   -1, never 0 "not held"; without the failure it is held
  *                   before and after. Linker wraps, no file is changed.
+ *  build_open_fault the header read of an existing partial seg-1.dat.tmp
+ *                   (header + 200 bytes) fails once (g_io_pread): the build
+ *                   open answers -1 and the file keeps its size; without
+ *                   the failure it opens. Then the resume scan meets the
+ *                   200 bytes and the cut fails once (g_io_trunc): the step
+ *                   answers -1, the next one cuts to the data header (break:
+ *                   return 1 where scan_cut returns -1). Break of the open:
+ *                   in nodus_seg_build_open_src
+ *                   turn the `!= 0` of the header read back into an
+ *                   `== 0 &&` condition on `fresh = 0` (the failed read then
+ *                   makes the file "fresh" and it is cut to zero) → the size
+ *                   check fails. Leaves a directory under the test root
+ *                   (removed with it). Falsely: if the wrap is not hit first
+ *                   (the case checks g_io_pread reached 0).
  *  win_fixture      NOT a check: the producer of the Windows reader test's
  *                   fixture (nodus/tests/test_seg_file_win.c, package
  *                   P-B4). Only with NODUS_SEG_WIN_FIXTURE=<dir>: copies
@@ -213,6 +227,7 @@
 #include "witness/nodus_witness_storage_probe.h"
 #include "witness/nodus_witness_v2_storage.h"
 #include "storage/nodus_light_hashlist.h"
+#include "storage/nodus_fs.h"
 
 #include "dnac/dnac.h"
 #include "dnac/cmt_block.h"
@@ -1300,12 +1315,18 @@ static int t_completeness(void) {
 
 /* reader_io_fault: linker wraps of the file layer (nodus/CMakeLists.txt);
  * the g_io_*-th call from now fails, 0 = none. */
-static int g_io_size, g_io_pread, g_io_once;
+static int g_io_size, g_io_pread, g_io_once, g_io_trunc;
 int __real_nodus_fs_size(int fd, uint64_t *size_out);
 int __wrap_nodus_fs_size(int fd, uint64_t *size_out);
 int __wrap_nodus_fs_size(int fd, uint64_t *size_out) {
     if (g_io_size > 0 && --g_io_size == 0) { errno = EIO; return -1; }
     return __real_nodus_fs_size(fd, size_out);
+}
+int __real_nodus_fs_truncate(int fd, uint64_t len);
+int __wrap_nodus_fs_truncate(int fd, uint64_t len);
+int __wrap_nodus_fs_truncate(int fd, uint64_t len) {
+    if (g_io_trunc > 0 && --g_io_trunc == 0) { errno = EIO; return -1; }
+    return __real_nodus_fs_truncate(fd, len);
 }
 int __real_nodus_fs_pread_all(int fd, uint8_t *p, size_t n, uint64_t off);
 int __wrap_nodus_fs_pread_all(int fd, uint8_t *p, size_t n, uint64_t off);
@@ -1336,6 +1357,57 @@ static int t_reader_io_fault(void) {
         CHECK(used && rc == -1, f[i].name);
     }
     CHECK(nodus_seg_held(G.export_dir, 1) == 1, "held again");
+    return 0;
+}
+
+/* build_open_fault: the header of an existing partial .dat.tmp cannot be
+ * read. The build refuses to open (-1) and the file is NOT cut to zero. */
+static int t_build_open_fault(void) {
+    char dir[512], path[600];
+    nodus_seg_build_t *b = NULL;
+    uint64_t before = 0, after = 0;
+    int fd;
+
+    CHECK(mk_sub("build_fault", dir, sizeof(dir)) == 0, "dir");
+    CHECK(nodus_seg_build_open(dir, 1, G.db, &b) == 0 && b, "a fresh build");
+    nodus_seg_build_free(b);                  /* the .dat.tmp stays */
+    CHECK(nodus_seg_path(dir, 1, NODUS_SEG_F_DAT_TMP, path, sizeof(path)) == 0,
+          "path");
+    {   /* a partial file: the data header and 200 more bytes */
+        uint8_t junk[200];
+        memset(junk, 0x5c, sizeof(junk));
+        fd = nodus_fs_open_rw_create(path);
+        CHECK(fd >= 0 && nodus_fs_size(fd, &before) == 0 &&
+              nodus_fs_pwrite_all(fd, junk, sizeof(junk), before) == 0 &&
+              nodus_fs_size(fd, &before) == 0, "append bytes after the header");
+        nodus_fs_close(fd);
+    }
+    CHECK(before > NODUS_SEG_DATA_HDR_LEN, "a partial file");
+
+    g_io_pread = 1;                           /* the header read fails */
+    b = NULL;
+    CHECK(nodus_seg_build_open(dir, 1, G.db, &b) == -1 && !b && g_io_pread == 0,
+          "an unreadable header is an error, not a new file");
+    g_io_pread = 0;
+    fd = nodus_fs_open_read(path);
+    CHECK(fd >= 0 && nodus_fs_size(fd, &after) == 0, "stat");
+    nodus_fs_close(fd);
+    CHECK(after == before, "the file stays as it was (not cut to zero)");
+
+    /* without the fault the same file is resumed; its 200 bytes are no height
+     * record. When they cannot be cut off, that is a fault and not an ended
+     * scan: a build that went on would write in front of unverified bytes. */
+    CHECK(nodus_seg_build_open(dir, 1, G.db, &b) == 0 && b, "opens again");
+    g_io_trunc = 1;
+    CHECK(nodus_seg_build_resume_step(b, 8) == -1 && g_io_trunc == 0,
+          "a cut that fails is a fault");
+    g_io_trunc = 0;
+    CHECK(nodus_seg_build_resume_step(b, 8) == 1, "the next step cuts");
+    nodus_seg_build_free(b);
+    fd = nodus_fs_open_read(path);
+    CHECK(fd >= 0 && nodus_fs_size(fd, &after) == 0, "stat");
+    nodus_fs_close(fd);
+    CHECK(after == NODUS_SEG_DATA_HDR_LEN, "only the data header is left");
     return 0;
 }
 
@@ -2871,7 +2943,8 @@ int main(void) {
         { "light_hashlist",  t_light_hashlist },
         { "completeness",    t_completeness },
         { "reader_io_fault", t_reader_io_fault },
-        { "fetch_wire",      t_fetch_wire },
+        { "build_open_fault", t_build_open_fault },
+        { "fetch_wire",     t_fetch_wire },
         { "fetch_e2e",       t_fetch_e2e },
         { "resume",          t_resume },
         { "serve_refusals",  t_serve_refusals },

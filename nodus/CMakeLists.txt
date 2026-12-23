@@ -475,6 +475,13 @@ set(NODUS_SOURCES
     # segment build's hash source on a node without a ledger. No socket,
     # no clock, no file; no caller yet (serving waits for HF-7).
     src/storage/nodus_light_hashlist.c
+    # Light storage node, package 6 (plan docs/plans/approved/2026-12-23-
+    # light-storage-node.md §5.6, §6.4): the downloader of fresh blocks —
+    # the span state machine, its spool file, the period writer over the
+    # segment build, retention — and storage.db. No socket, thread or clock;
+    # files through nodus_fs.c; so both build on Windows.
+    src/storage/nodus_span_fill.c
+    src/storage/nodus_storage_db.c
     src/witness/nodus_witness_v2_preflight.c
     # R3 W4 — nodus_witness_v2_qc.c and nodus_witness_v2_finalize.c are
     # DELETED with the closed consensus lane: QC assembly and the legacy
@@ -3957,10 +3964,36 @@ endif()
 # mkdtemp directory in $TMPDIR (removed at the end); in-memory databases;
 # no environment.
 register_witness_test(test_storage_segment)
-# Its case reader_io_fault makes the file layer's size and read calls fail.
+# Its cases reader_io_fault and build_open_fault make the file layer's size,
+# read and truncate calls fail.
 target_link_options(test_storage_segment PRIVATE
     -Wl,--wrap=nodus_fs_size -Wl,--wrap=nodus_fs_pread_all
-    -Wl,--wrap=nodus_fs_read_once)
+    -Wl,--wrap=nodus_fs_read_once -Wl,--wrap=nodus_fs_truncate)
+
+# Light storage node, package 6 (plan docs/plans/approved/2026-12-23-light-
+# storage-node.md §10 T9): the downloader of fresh blocks
+# (src/storage/nodus_span_fill.c) over a REAL chain of blocks — decoded,
+# part sets, signed terminal commits — with fake 0x40 peers: the top block,
+# spans of 1, MAX - 1 and MAX blocks, reversed / missing / doubled / late
+# answers, a wrong block at the top, middle and end, a restart in the
+# middle and at a period's end, the validator set of the period's last
+# height, the 64 MB wait, retention, and a segment file byte-identical to a
+# full node's export. test_storage_db: storage.db (src/storage/
+# nodus_storage_db.c) — every table written and read back, a restart, a
+# damaged file, another chain id, a transaction cut in the middle (fork).
+# Both write under a mkdtemp directory in $TMPDIR (removed at the end); no
+# environment. The wraps are the fault seams of the cases "fault" and
+# "msgfault" (a disk read, a digest and a message decode that fail on THIS
+# machine) and "listing" (readdir failing in the middle of a listing).
+# Run: ctest -R 'test_span_fill|test_storage_db'.
+register_witness_test(test_span_fill)
+target_link_options(test_span_fill PRIVATE -Wl,--wrap=nodus_fs_pread_all
+                    -Wl,--wrap=cmt_new_part_set_from_data
+                    -Wl,--wrap=cmt_bsync_msg_sig_count
+                    -Wl,--wrap=cmt_bsync_msg_unmarshal
+                    -Wl,--wrap=cmt_bsync_validate_msg
+                    -Wl,--wrap=readdir)
+register_witness_test(test_storage_db)
 
 # Role-based block retention (src/witness/nodus_witness_role_prune.c;
 # decision 2026-10-14-role-based-pruning.md) — the PURE decision only:

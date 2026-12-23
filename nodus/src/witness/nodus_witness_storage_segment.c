@@ -374,10 +374,16 @@ int nodus_seg_build_open_src(const char *dir, uint64_t k,
     uint8_t want[NODUS_SEG_DATA_HDR_LEN], have[NODUS_SEG_DATA_HDR_LEN];
     data_hdr(k, want);
     int fresh = 1;
-    if (fsize >= NODUS_SEG_DATA_HDR_LEN &&
-        nodus_fs_pread_all(b->fd, have, sizeof(have), 0) == 0 &&
-        memcmp(have, want, sizeof(want)) == 0)
-        fresh = 0;
+    if (fsize >= NODUS_SEG_DATA_HDR_LEN) {
+        /* a failing read says nothing about the file: it is an error and the
+         * file stays (only a header that was READ and differs is "not ours") */
+        if (nodus_fs_pread_all(b->fd, have, sizeof(have), 0) != 0) {
+            QGP_LOG_ERROR(LOG_TAG, "segment %" PRIu64 ": the header of %s "
+                          "cannot be read: %s", k, tmp, strerror(errno));
+            goto fail;
+        }
+        if (memcmp(have, want, sizeof(want)) == 0) fresh = 0;
+    }
     if (fresh) {
         if (nodus_fs_truncate(b->fd, 0) != 0 ||
             nodus_fs_pwrite_all(b->fd, want, sizeof(want), 0) != 0)
@@ -611,17 +617,24 @@ static void height_done(nodus_seg_build_t *b) {
 
 /* ── the resume scan ─────────────────────────────────────────────────── */
 
-static void scan_cut(nodus_seg_build_t *b, uint64_t at, const char *why) {
+/* Cut the partial file at `at` and end the scan there. @return 1 cut /
+ * -1 fault: the file could not be cut, so bytes nobody verified still stand
+ * after `at`; the scan stays open and the next step tries again. */
+static int scan_cut(nodus_seg_build_t *b, uint64_t at, const char *why) {
     QGP_LOG_WARN(LOG_TAG, "segment %" PRIu64 ": partial file cut at byte "
                  "%" PRIu64 " (height %" PRIu64 ": %s)", b->k, at, b->h, why);
-    if (nodus_fs_truncate(b->fd, at) != 0)
+    if (nodus_fs_truncate(b->fd, at) != 0) {
         QGP_LOG_ERROR(LOG_TAG, "segment %" PRIu64 ": ftruncate: %s", b->k,
                       strerror(errno));
+        b->have_hdr = false;
+        return -1;
+    }
     b->size = at;
     b->have_hdr = false;
     b->next_part = 0;
     b->vs_held = false;
     b->scanning = false;
+    return 1;
 }
 
 /* After the last height: the commit record and the set record, verified
@@ -641,34 +654,31 @@ static int resume_tail(nodus_seg_build_t *b) {
     if (r < 0) return -1;
     const uint32_t clen = r == 0 ? get32(pre) : 0;
     if (r > 0 || clen == 0 || clen > NODUS_SEG_COMMIT_MAX) {
-        scan_cut(b, at, "commit length");
-        return 1;
+        return scan_cut(b, at, "commit length");
     }
     off += 4;
     r = nodus_fs_pread_all(b->fd, b->io, clen, off);
     if (r < 0) return -1;
-    if (r > 0) { scan_cut(b, at, "short commit"); return 1; }
+    if (r > 0) { return scan_cut(b, at, "short commit"); }
     off += clen;
     r = nodus_fs_pread_all(b->fd, pre, 4, off);
     if (r < 0) return -1;
     const uint32_t vlen = r == 0 ? get32(pre) : 0;
     if (r > 0 || vlen == 0 || vlen > NODUS_SEG_VALSET_MAX) {
-        scan_cut(b, at, "validator-set length");
-        return 1;
+        return scan_cut(b, at, "validator-set length");
     }
     off += 4;
     uint8_t *vb = malloc(vlen);
     if (!vb) return -1;
     r = nodus_fs_pread_all(b->fd, vb, vlen, off);
     if (r < 0) { free(vb); return -1; }
-    if (r > 0) { free(vb); scan_cut(b, at, "short validator set"); return 1; }
+    if (r > 0) { free(vb); return scan_cut(b, at, "short validator set"); }
     nodus_seg_v_t v = check_valset(b, vb, vlen);
     free(vb);
     if (v == NODUS_SEG_V_OK) v = check_commit(b, b->io, clen);
     if (v == NODUS_SEG_V_FAULT) return -1;
     if (v != NODUS_SEG_V_OK) {
-        scan_cut(b, at, nodus_seg_v_str(v));
-        return 1;
+        return scan_cut(b, at, nodus_seg_v_str(v));
     }
     b->commit_off = at + 4u;
     b->commit_len = clen;
@@ -696,17 +706,16 @@ int nodus_seg_build_resume_step(nodus_seg_build_t *b, uint32_t max_heights) {
         uint8_t pre[12];
         int r = nodus_fs_pread_all(b->fd, pre, sizeof(pre), off);
         if (r < 0) return -1;
-        if (r > 0) { scan_cut(b, at, "end of the partial file"); return 1; }
-        if (get64(pre) != b->h) { scan_cut(b, at, "height"); return 1; }
+        if (r > 0) { return scan_cut(b, at, "end of the partial file"); }
+        if (get64(pre) != b->h) { return scan_cut(b, at, "height"); }
         uint32_t hl = get32(pre + 8);
         off += 12;
         if (hl == 0 || hl > NODUS_SEG_HEADER_MAX) {
-            scan_cut(b, at, "header length");
-            return 1;
+            return scan_cut(b, at, "header length");
         }
         r = nodus_fs_pread_all(b->fd, b->io, hl, off);
         if (r < 0) return -1;
-        if (r > 0) { scan_cut(b, at, "short header"); return 1; }
+        if (r > 0) { return scan_cut(b, at, "short header"); }
         off += hl;
         uint8_t hdr_copy[NODUS_SEG_HEADER_MAX];
         memcpy(hdr_copy, b->io, hl);
@@ -716,15 +725,13 @@ int nodus_seg_build_resume_step(nodus_seg_build_t *b, uint32_t max_heights) {
             return -1;                  /* the node, not the file */
         }
         if (v != NODUS_SEG_V_OK) {
-            scan_cut(b, at, nodus_seg_v_str(v));
-            return 1;
+            return scan_cut(b, at, nodus_seg_v_str(v));
         }
         uint8_t np[4];
         r = nodus_fs_pread_all(b->fd, np, 4, off);
         if (r < 0) return -1;
         if (r > 0 || get32(np) != b->total) {
-            scan_cut(b, at, "part count");
-            return 1;
+            return scan_cut(b, at, "part count");
         }
         off += 4;
         for (uint32_t i = 0; i < b->total; i++) {
@@ -733,19 +740,17 @@ int nodus_seg_build_resume_step(nodus_seg_build_t *b, uint32_t max_heights) {
             if (r < 0) return -1;
             uint32_t plen = r == 0 ? get32(pl) : 0;
             if (r > 0 || plen == 0 || plen > NODUS_SEG_PART_PROTO_MAX) {
-                scan_cut(b, at, "part length");
-                return 1;
+                return scan_cut(b, at, "part length");
             }
             off += 4;
             r = nodus_fs_pread_all(b->fd, b->io, plen, off);
             if (r < 0) return -1;
-            if (r > 0) { scan_cut(b, at, "short part"); return 1; }
+            if (r > 0) { return scan_cut(b, at, "short part"); }
             off += plen;
             v = check_part_proto(b, i, b->io, plen);
             if (v == NODUS_SEG_V_FAULT) return -1;
             if (v != NODUS_SEG_V_OK) {
-                scan_cut(b, at, nodus_seg_v_str(v));
-                return 1;
+                return scan_cut(b, at, nodus_seg_v_str(v));
             }
         }
         b->rec_off = at;
