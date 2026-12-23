@@ -251,8 +251,14 @@ extern "C" {
  * tokenomics-v3 P3-7: it is NO LONGER the default target either — that is
  * DNAC_TARGET_ACTIVE_DEFAULT below. It stays the MINIMUM (the lower bound
  * of the governed TARGET_ACTIVE_COUNT range, DNAC_CFG_MIN_TARGET_ACTIVE)
- * and the exact genesis validator count (Rule P.1). */
+ * and the exact genesis validator count (Rule P.1).
+ *
+ * The #ifndef is a test-harness compile-time override, as for
+ * DNAC_EPOCH_LENGTH above (stagef_net.sh builds a 20-seat localhost network
+ * with it); production builds never define it. */
+#ifndef DNAC_COMMITTEE_SIZE
 #define DNAC_COMMITTEE_SIZE          7
+#endif
 
 /** The DEFAULT target size of the active validator set — the value the
  *  committee selector and the validator-set snapshot builder use when no

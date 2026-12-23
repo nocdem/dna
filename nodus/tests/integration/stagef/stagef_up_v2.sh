@@ -129,7 +129,7 @@
 #   SPLIT S5b — `splits` (every node) / `mixeds` (nodes 1-3; 4-7
 #   combined) start a storage-split node as TWO processes from the SAME
 #   build: nodus-server --storage-external (core + the witness in-process;
-#   no nodus.db / channels.db opened by it) FIRST, then — once its identity
+#   no dht.db opened by it — the DHT's file is nodus-storage's) FIRST, then — once its identity
 #   files exist, attempt-bounded — STAGEF_NODUSSTORAGE_BIN with the
 #   identical arguments, `--storage-external` included (nodus-storage
 #   refuses to start without storage_external), writing node<N>/storage.log
@@ -359,9 +359,9 @@ echo "[ok] dir layout created"
 # the mode's `--*-external` flags (nodus-core refuses without both), so no
 # combined server ever opens a split node's data directory. Consequence for
 # the split modes: an external half's databases are NOT created here
-# (splits / split: no nodus.db / channels.db; splitw / split: no witness
-# work) — the first start of nodus-storage creates them, and the
-# partial-wipe gate allows any subset before the marker exists.
+# (splits / split: no dht.db; splitw / split: no witness
+# work) — the first start of nodus-storage creates dht.db, and the
+# partial-wipe gate allows any state before the marker exists.
 for n in $(seq 1 "$C"); do
     node_dir=$(stagef_node_dir "$n")
     stagef_core_cmd "$n"
@@ -547,16 +547,17 @@ if [ "$PUMP_IDS" -gt 1 ]; then
     echo "[ok] $(( PUMP_IDS - 1 )) extra pump identities generated (\$BASE_DIR/v2pump2..v2pump$PUMP_IDS)"
 fi
 
-# The identity-generation spawn opened a data directory, so each node
-# whose DHT runs in its core (combined, splitw / mixedw, the combined
-# nodes of every mixed mode) now holds nodus.db / channels.db; a node
-# whose storage is external (splits, split, mixeds / mixed 1-3) holds
-# neither until its nodus-storage first starts. The derivation refuses to
-# run beside a FOREIGN chain database but does not care about these, and
-# the partial-wipe gate is armed only once all three exist (the marker
-# follows the first open chain plus both DHT databases) — which is
-# exactly the state a real host is in after its first start. Left alone
-# on purpose.
+# The identity-generation spawn opened a data directory, so a node whose
+# DHT runs in its core (combined, splitw / mixedw, the combined nodes of
+# every mixed mode) may already hold dht.db; a node whose storage is
+# external (splits, split, mixeds / mixed 1-3) holds none until its
+# nodus-storage first starts. The derivation refuses to run beside a
+# FOREIGN chain database but does not care about dht.db, and the
+# partial-wipe gate is armed only by the marker, which both writers write
+# once their CHAIN database is open (nodus_partial_wipe.h; plan 9.2: the DHT's
+# file is not checked, the old nodus.db / channels.db are not looked at) —
+# which is exactly the state a real host is in after its first start. Left
+# alone on purpose.
 
 # ── 1e. P2P-PORT F6 — nodus.json + the network file ─────────────────
 # nodus.json (require_peer_auth, "network_file", the two harness-only p2p
@@ -773,7 +774,7 @@ if [ "${#MSIG_ADDR}" = 128 ]; then
     echo "[ok] genesis output: $MSIG_GENOUT raw to the 2-of-3 address (nodes 2/3/4) ${MSIG_ADDR:0:16}..."
 else
     MSIG_ADDR=""; MSIG_GENOUT=0
-    rm -f "$BASE_DIR/msig_genesis.addr"
+    rm -f "${BASE_DIR:?}/msig_genesis.addr"
     echo "[warn] no genesis multisig output: nodus-cli ($STAGEF_CLI) missing or without 'msig address' — test_cmt_multisig.sh's genesis-funded path will not run"
 fi
 TOTAL=$(( SELF_STAKE * C + ALLOC * (C + 1) + PUMP_ALLOC * PUMP_LEAVES \

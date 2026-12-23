@@ -230,6 +230,18 @@ echo "════ V2 Genesis Protocol — mode: $(if [ "$SCENARIOS_ONLY" = 1 ];
 #     and BEFORE test_cmt_rule_n_retire.sh (once node 7 is retired,
 #     stopping node 4 could leave the set without a quorum). Uses the
 #     CLI-SPEND pump (node 3's leaf) when ready — no other leaf.
+#   test_kad_store_fetch.sh (new DHT, plan T11) — stores and fetches
+#     through nodus-cli, reads who holds a record from the nodes' own
+#     dht.db files, stops nodes 6 and 7 and then 2 and 3 (the chain halts
+#     with 3 left and resumes when they are back), wipes node 7's dht.db and
+#     waits for the transfer to refill it. Spends no leaf; leaves all seven
+#     nodes running. Runs in every mode. PLACED BEFORE
+#     test_cmt_rule_n_retire.sh, not beside the storage scenario at the end:
+#     it counts seven nodes taking a record, and that scenario permanently
+#     retires node 7 (the scenario exits 99 when a node is not running). It
+#     stops four nodes, so it comes AFTER test_cmt_blocksync.sh, whose
+#     one-node-down margin it must not share, and after every scenario that
+#     spends a leaf or counts epochs.
 #   test_cmt_rule_n_retire.sh (round 2, tokenomics-v3 P1 §A/D-3/D-11) —
 #     SKIPS (99) at the shipped epoch length (needs THREE boundaries'
 #     worth of idle-only wall time, its own header explains why three,
@@ -268,12 +280,19 @@ test_cmt_multisig.sh
 test_v2_epoch_boundary.sh
 test_v2_rewards.sh
 test_cmt_blocksync.sh
+test_kad_store_fetch.sh
 test_cmt_rule_n_retire.sh
 test_split_storage_restart.sh
 test_p2p_seam_faults.sh
 "
 
 if [ "$SCENARIOS_ONLY" = 0 ]; then
+    # A network of stagef_net.sh is somebody's running experiment, not a
+    # leftover: only its owner takes it down.
+    if [ -n "${BASE_DIR:-}" ] && [ -f "$BASE_DIR/net_size" ]; then
+        echo "[FAIL] a network of stagef_net.sh is up in $BASE_DIR — nothing was run (its owner: bash stagef_net.sh down)" >&2
+        exit 1
+    fi
     echo "════ Phase 1 — teardown any previous run ════"
     bash "$HERE/stagef_down.sh" >/dev/null 2>&1 || true
 
@@ -334,7 +353,7 @@ for t in $V2_TESTS; do
         echo "        --- begin full output ---"
         cat "$out"
         echo "        --- end full output ---"
-        rm -f "$out"
+        rm -f "${out:?}"
         continue
     fi
     case "$rc" in
@@ -347,7 +366,7 @@ for t in $V2_TESTS; do
           # else of a green run is echoed. A run that asserts on none of
           # these numbers still has to SHOW them, or the measurement never
           # happened as far as the reader can tell.
-          grep -E '^\[info\]|^ {8,}(height [0-9]+ observed_at|[0-9]+:[0-9]+$)|wall-clock' "$out" \
+          grep -E '^\[info\]|^\[NOT RUN\]|^ {8,}(height [0-9]+ observed_at|[0-9]+:[0-9]+$)|wall-clock' "$out" \
               | sed 's/^/        /' ;;
       99) echo "  SKIP  $t   (coverage did NOT happen)"
           skip=$(( skip + 1 )); skipped_names="$skipped_names $t"
@@ -359,7 +378,7 @@ for t in $V2_TESTS; do
           cat "$out"
           echo "        --- end full output ---" ;;
     esac
-    rm -f "$out"
+    rm -f "${out:?}"
 done
 
 # DELTA 1 item 2 — a failed run's evidence must survive Phase 4.

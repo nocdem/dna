@@ -26,8 +26,13 @@ extern "C" {
 
 #define NODUS_TCP_MAX_CONNS   1024
 /* CRIT-5: plain-listener connections per peer IP (handle_accept; WebSocket
- * and Unix-socket connections are not counted). Same on Linux and Windows. */
+ * and Unix-socket connections are not counted). Same on Linux and Windows.
+ * The #ifndef is the test harness's override: stagef_net.sh runs 20 nodes on
+ * one address, where every node meets all others from the same IP; production
+ * builds never define it. */
+#ifndef NODUS_MAX_CONNS_PER_IP
 #define NODUS_MAX_CONNS_PER_IP  20
+#endif
 #define NODUS_TCP_BUF_INIT    (64 * 1024)    /* Initial read/write buffer */
 #define NODUS_TCP_PENDING_MAX  (5 * 1024 * 1024)   /* 5MB auth pending queue cap */
 

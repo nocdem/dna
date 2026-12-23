@@ -64,8 +64,12 @@
 
 /* DNA's initial seat count / minimum-seats policy. NOT the size of the
  * committee that governs a given height — that comes from chain state via
- * nodus_committee_get_for_block. */
+ * nodus_committee_get_for_block. The #ifndef is the test harness's override
+ * (stagef_net.sh defines it together with DNAC_COMMITTEE_SIZE; the static
+ * assert below refuses a build in which the two differ). */
+#ifndef CC_COMMITTEE_SIZE
 #define CC_COMMITTEE_SIZE           7
+#endif
 /* This release's active-validator ceiling (shared/dnac/ledger_ids.h). */
 #define CC_MAX_ACTIVE               DNA_MAX_ACTIVE_VALIDATORS
 

@@ -64,7 +64,7 @@ export STAGEF_NODUSSTORAGE_BIN STAGEF_NODUSCORE_BIN
 #             previous release.
 #   splits    (split S5b) every node is nodus-server --storage-external
 #             (core + the witness in-process) PLUS a nodus-storage process
-#             (the DHT: nodus.db, channels.db, routing, replication).
+#             (the DHT: dht.db, routing table, replication).
 #             The storage-only split, by the same naming as splitw.
 #   mixeds    nodes 1..STAGEF_MIXEDS_SPLIT_NODES (3) as in splits, the rest
 #             combined — same build (item 23).
@@ -115,11 +115,12 @@ stagef_peer_port()     { echo "$(( 14000 + ( $1 - 1 ) * 10 + 2 ))"; }
 stagef_chan_port()     { echo "$(( 14000 + ( $1 - 1 ) * 10 + 3 ))"; }
 stagef_witness_port()  { echo "$(( 14000 + ( $1 - 1 ) * 10 + 4 ))"; }
 
-# Committee size. DNAC_COMMITTEE_SIZE is hardcoded to 7 in
-# dnac/src/ledger/genesis_prepare.c; genesis-prepare rejects any
-# other value. Keeping parity with production makes the harness
-# catch bugs that only show up at 7-node quorum geometry (5-of-7).
-STAGEF_COMMITTEE_SIZE=7
+# Committee size. The genesis derivation accepts exactly DNAC_COMMITTEE_SIZE
+# validators (7 in production). Keeping parity with production makes the
+# harness catch bugs that only show up at 7-node quorum geometry (5-of-7).
+# Another value works only with binaries built with that same size:
+# stagef_net.sh builds them and sets this (README "A larger network").
+STAGEF_COMMITTEE_SIZE="${STAGEF_COMMITTEE_SIZE:-7}"
 export STAGEF_COMMITTEE_SIZE
 
 # Timing constants — mirror dnac.h so tests can compute expected
@@ -231,7 +232,7 @@ stagef_node_log() {
 stagef_node_witness_pid() {
     local want pid
     want="$(readlink -f "$STAGEF_NODUSWITNESS_BIN" 2>/dev/null || echo "$STAGEF_NODUSWITNESS_BIN")"
-    for pid in $(pgrep -f -- "node$1/data( |\$)" || true); do
+    for pid in $(pgrep -f -- "$BASE_DIR/node$1/data( |\$)" || true); do
         if [ "$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)" = "$want" ]; then
             echo "$pid"
             return 0
@@ -267,7 +268,7 @@ stagef_node_storage_log() { echo "$BASE_DIR/node$1/storage.log"; }
 stagef_node_storage_pid() {
     local want pid
     want="$(readlink -f "$STAGEF_NODUSSTORAGE_BIN" 2>/dev/null || echo "$STAGEF_NODUSSTORAGE_BIN")"
-    for pid in $(pgrep -f -- "node$1/data( |\$)" || true); do
+    for pid in $(pgrep -f -- "$BASE_DIR/node$1/data( |\$)" || true); do
         if [ "$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)" = "$want" ]; then
             echo "$pid"
             return 0
@@ -301,7 +302,7 @@ stagef_node_core_pid() {
     local want pid found="" bin
     bin="$(stagef_node_core_bin "$1")"
     want="$(readlink -f "$bin" 2>/dev/null || echo "$bin")"
-    for pid in $(pgrep -f -- "node$1/data( |\$)" || true); do
+    for pid in $(pgrep -f -- "$BASE_DIR/node$1/data( |\$)" || true); do
         if [ "$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)" = "$want" ]; then
             [ -z "$found" ] || return 1
             found="$pid"
@@ -693,7 +694,7 @@ stagef_dna() {
     local udna
     udna="$(stagef_user_home)/.dna"
     if [ -d "$udna" ]; then
-        rm -f "$udna/known_nodes" "$udna/preferred_node"
+        rm -f "${udna:?}/known_nodes" "${udna:?}/preferred_node"
     fi
     HOME="$(stagef_user_home)" DNA_NO_FALLBACK=1 "$STAGEF_DNACLI_BIN" "$@"
 }
@@ -974,7 +975,7 @@ stagef_mk_funded_user() {
 stagef_dna_as() {
     local test_home="$1"
     shift
-    rm -f "$test_home/.dna/known_nodes" "$test_home/.dna/preferred_node"
+    rm -f "${test_home:?}/.dna/known_nodes" "${test_home:?}/.dna/preferred_node"
     HOME="$test_home" DNA_NO_FALLBACK=1 "$STAGEF_DNACLI_BIN" "$@"
 }
 
