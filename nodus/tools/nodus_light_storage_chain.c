@@ -31,7 +31,11 @@ struct nlsc {
     nlsc_cfg_t cfg;
     uint64_t   run;                       /* refresh counter                */
     size_t     cursor;                    /* first node of the next refresh */
-    size_t     lb_cursor;                 /* first node of the next light block */
+    size_t     lb_cursor;                 /* first node of the next new light block */
+    struct { uint64_t height; size_t next; } lb_last[NLS_LB_MAX];
+                                          /* the node after the one that answered
+                                           * for this height last; 0 = empty   */
+    size_t     lb_slot;
     /* the lists of the last verified refresh (raw rows) */
     uint8_t   *rows[L_N];
     size_t     rows_len[L_N];
@@ -433,6 +437,7 @@ static int fetch_list(const nlsc_io_t *io, size_t node, int l, wl_t *w,
             if (io->now_ns(io->user) > deadline_ns) return A_SOFT;
         }
         if (++restarts > NLSC_PAGE_RESTARTS) return A_AGAIN;
+        if (io->now_ns(io->user) > deadline_ns) return A_SOFT;
     }
 }
 
@@ -607,7 +612,7 @@ static void status_set(const nlsc_t *st, nls_t *hub, nls_state_t state,
 /* one try against one node; every callback runs with no lock held */
 static int attempt(nlsc_t *st, const nlsc_io_t *io, nls_t *hub, size_t node,
                    const uint8_t (*extra)[64], size_t n_extra,
-                   nlsc_result_t *res) {
+                   int64_t node_from_ns, nlsc_result_t *res) {
     work_t w;
     nlsc_header_t latest, hdr;
     nlsc_proof_t pf;
@@ -668,10 +673,12 @@ static int attempt(nlsc_t *st, const nlsc_io_t *io, nls_t *hub, size_t node,
          * this alone; nothing of it is used */
         if (header_step == NLSC_HEADER_STEP_NS && pf.h > latest.height) {
             nlsc_header_t hh;
-            if (io->header_at(io->user, pf.h, &hh) != NLSC_H_OK) {
+            if (io->header_at(io->user, pf.h, &hh) != NLSC_H_OK ||
+                hh.height != pf.h) {
                 rc = A_SOFT;
                 goto out;
             }
+            nls_note_trusted(hub, hh.height);  /* verified: files pause       */
         }
         wr = do_wait(io, res, header_step, NLSC_WAIT_HEADER);
         if (header_step < NLSC_HEADER_STEP_MAX_NS) header_step *= 2;
@@ -693,7 +700,7 @@ static int attempt(nlsc_t *st, const nlsc_io_t *io, nls_t *hub, size_t node,
     }
 
     /* 4. only the lists whose proven root changed */
-    deadline = io->now_ns(io->user) + NLSC_NODE_TIME_NS;
+    deadline = node_from_ns + res->waited_ns + NLSC_NODE_TIME_NS;
     {
         const uint8_t *proven[L_N] = { roots.stmem, roots.sets, roots.segments,
                                        roots.chaincfg };
@@ -991,12 +998,18 @@ int nlsc_refresh(nlsc_t *st, const nlsc_io_t *io, nls_t *hub,
             const size_t node = (start + k) % n;
             unsigned again = 0;
             int a;
+            /* the node's time runs over all its tries; waits (counted in res)
+             * are not its fault */
+            const int64_t from = io->now_ns(io->user) - res->waited_ns;
             if (wrong[node]) continue;
             for (;;) {
                 a = attempt(st, io, hub, node,
-                            (const uint8_t (*)[64])extra, n_extra, res);
+                            (const uint8_t (*)[64])extra, n_extra, from, res);
                 if (a == A_AGAIN) {
-                    if (++again <= NLSC_AGAIN_MAX) continue;
+                    if (++again <= NLSC_AGAIN_MAX &&
+                        io->now_ns(io->user) <=
+                            from + res->waited_ns + NLSC_NODE_TIME_NS)
+                        continue;
                     a = A_SOFT;
                 }
                 break;
@@ -1072,13 +1085,25 @@ size_t nlsc_serve_requests(nlsc_t *st, const nlsc_io_t *io, nls_t *hub) {
     while (nls_lb_take(hub, &height)) {
         uint8_t *bytes = NULL;
         size_t len = 0, n = io->node_count(io->user);
-        /* the host thread checks the block; when it refuses one it asks again,
-         * and that goes to another node first */
-        const size_t start = st->lb_cursor++;
+        /* the host thread checks the block; when it refuses one it asks for
+         * the same height again, and that goes to the next node first */
+        size_t start = 0, slot = NLS_LB_MAX;
+        for (size_t i = 0; i < NLS_LB_MAX; i++)
+            if (st->lb_last[i].next && st->lb_last[i].height == height) slot = i;
+        if (slot < NLS_LB_MAX) {
+            start = st->lb_last[slot].next;
+        } else {
+            start = st->lb_cursor++;
+            slot = st->lb_slot++ % NLS_LB_MAX;
+            st->lb_last[slot].height = height;
+        }
+        st->lb_last[slot].next = start + 1;
         for (size_t i = 0; i < n; i++) {
             if (io->light_block(io->user, (start + i) % n, height, &bytes, &len) ==
-                    NLSC_R_OK && bytes)
+                    NLSC_R_OK && bytes) {
+                st->lb_last[slot].next = start + i + 1;
                 break;
+            }
             free(bytes);
             bytes = NULL;
         }

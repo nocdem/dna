@@ -120,6 +120,9 @@
  *  M30 light_storage.c nls_publish(): epoch_wanted cleared only when
  *      covered ......................................................... F
  *  M31 chain.c nlsc_sched(): the probe always at now_ns ................ K
+ *  M32 chain.c nlsc_refresh(): `from` taken anew for every try ......... D
+ *  M33 chain.c nlsc_serve_requests(): lb_last never found .............. M
+ *  M34 chain.c attempt(): header h not noted ........................... E
  *  M23 chain.c seats_for(): `if (wr == 1)` -> always A_SOFT (no wait) .. H
  */
 
@@ -584,6 +587,7 @@ typedef struct {
     int64_t  rows_h_delta;       /* added to every page height               */
     uint64_t rows_h_force;       /* if non-zero: every page height           */
     uint64_t lie_h;              /* if non-zero: the height the proof names  */
+    int64_t  reg_ns;             /* the registry answer takes this long      */
     int      skip_reg_idx;       /* a registry row left out, -1 = none       */
     unsigned n_proof, n_rows[8];
 } snode_t;
@@ -603,6 +607,7 @@ typedef struct {
     uint64_t appear_max;         /* more appear when now >= appear_at        */
     int64_t  appear_at;
     uint64_t vchange;            /* from this height validators_hash = V2    */
+    uint64_t latest_lag;         /* `latest` is this much below what exists  */
     int64_t  h2_at;              /* header h + 2 exists from this time on (the
                                   * latest one stays h + 1 until it is asked) */
     uint64_t hdr_log[64];
@@ -684,7 +689,7 @@ static void fill_header(const env_t *e, uint64_t x, nlsc_header_t *h) {
 static int io_latest(void *u, nlsc_header_t *out) {
     env_t *e = u;
     env_idle(e);
-    fill_header(e, env_latest(e), out);
+    fill_header(e, env_latest(e) - e->latest_lag, out);
     return 0;
 }
 
@@ -912,6 +917,7 @@ static nlsc_reply_t io_rows(void *u, size_t node, unsigned t,
             }
         }
     } else if (t == 5) {
+        e->now += sn->reg_ns;
         buf = malloc(nf * NODUS_SA_REGISTRY_ROW_LEN + 1);
         if (!buf) { free(ro); return NLSC_R_SILENT; }
         len = world_reg_rows(w, fps, nf, sn->skip_reg_idx, buf);
@@ -1306,6 +1312,17 @@ static int group_d(void) {
           "left after its time, not blamed");
     rig_close(&r);
 
+    snprintf(g_ctx, sizeof(g_ctx), "D the time of a node runs over all its tries");
+    CHECK(rig_open(&r, ws, 3, 3, NULL) == 0, "rig");
+    r.env.node[0].tk_table = 3;           /* rows of another height: "again"  */
+    r.env.node[0].tk_kind = TK_STALE;
+    r.env.node[0].tk_arg = 1;
+    r.env.node[0].reg_ns = NLSC_NODE_TIME_NS / 2 + 1;     /* each try is slow */
+    CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "the next node");
+    CHECK(r.env.node[0].n_proof == 2 && res.nodes_wrong == 0,
+          "two slow tries and not 1 + NLSC_AGAIN_MAX");
+    rig_close(&r);
+
     snprintf(g_ctx, sizeof(g_ctx), "D a proof that does not verify / is malformed");
     CHECK(rig_open(&r, ws, 3, 3, NULL) == 0, "rig");
     r.env.node[0].mode = PM_FLIP_LR;
@@ -1446,6 +1463,14 @@ static int group_e(void) {
     r.env.appear_at = r.env.now + 64LL * 1000000000LL;     /* and its commit   */
     CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "published");
     CHECK(res.req_proof == 1 && r.env.n_hdr_log <= 8, "one proof, few questions");
+    rig_close(&r);
+
+    snprintf(g_ctx, sizeof(g_ctx), "E header h itself is new: the files pause at once");
+    CHECK(rig_open(&r, ws, 3, 3, NULL) == 0, "rig");
+    r.env.visible_max = W0.h;
+    r.env.latest_lag = 1;                /* the light client knows h - 1     */
+    CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_NO_PROOF, "h + 1 never comes");
+    CHECK(nls_latest_trusted(r.hub) == W0.h, "the verified header h is the latest");
     rig_close(&r);
 
     snprintf(g_ctx, sizeof(g_ctx), "E header h + 1 never there");
@@ -2485,11 +2510,29 @@ static int group_m(void) {
         CHECK(nls_lb_request(r.hub, 17280) == 0, "again");
         CHECK(nlsc_serve_requests(r.st, &r.io, r.hub) == 1, "served");
         CHECK(nls_lb_result(r.hub, 17280, &b, &len) == NLS_LB_DONE && b &&
-              b[8] == (1 + i) % 3, "from the next node each time");
+              b[8] == (2 + i) % 3, "from the next node each time (node 1 was the last)");
         free(b);
         b = NULL;
     }
 
+    /* two heights in turn: each goes on at the node after its own last one,
+     * not after the other's (with a shared place in the row each of them would
+     * meet the same node again) */
+    {
+        unsigned from[2][3];
+        for (int i = 0; i < 6; i++) {
+            const uint64_t ht = i % 2 ? 34560 : 51840;
+            CHECK(nls_lb_request(r.hub, ht) == 0, "in turn");
+            CHECK(nlsc_serve_requests(r.st, &r.io, r.hub) == 1, "served");
+            CHECK(nls_lb_result(r.hub, ht, &b, &len) == NLS_LB_DONE && b, "done");
+            from[i % 2][i / 2] = b[8];
+            free(b);
+            b = NULL;
+        }
+        for (int j = 0; j < 2; j++)
+            CHECK(from[j][1] == (from[j][0] + 1) % 3 && from[j][2] == (from[j][0] + 2) % 3,
+                  "every node once");
+    }
     r.env.lb_nodes_silent = 3;
     CHECK(nls_lb_request(r.hub, 5) == 0, "request");
     CHECK(nlsc_serve_requests(r.st, &r.io, r.hub) == 1, "served");
