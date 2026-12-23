@@ -2233,6 +2233,48 @@ if(NODUS_EVM_ENABLED)
     register_witness_test(test_storage_assign_verify)
 endif()
 
+# Light storage node, package 7, step 1 (plan docs/plans/approved/2026-12-23-
+# light-storage-node.md 5.1, 5.2, 5.10, 5.11, section 10 T3, T10, T13): the
+# chain side of `nodus-light storage`. tools/nodus_light_storage.c (what the
+# two threads share) and tools/nodus_light_storage_chain.c (the refresh, when
+# it runs, the sessions) are compiled INTO the test, as test_nodus_light does
+# with nodus-light.c: they are not part of libnodus. The test drives the
+# refresh with scripted nodes over a generation-8 state built in the file,
+# the hub with threads, the schedule as a table, and the deletion decision one
+# condition at a time. Needs the EVM runtime (the trie), like test_storage_
+# assign. Run: ctest -R 'test_light_storage_chain|test_storage_consent'.
+# NODUS_LS_TSAN=ON builds ONLY this test with -fsanitize=thread (it cannot
+# share a build with -fsanitize=address); the thread cases are written for it.
+# Writes a mkdtemp directory under $TMPDIR (removed); no environment.
+# test_storage_consent: the consent signer that left nodus-cli.c
+# (tools/nodus_storage_consent.c), text equal to the old text but for the
+# randomized signature line; no file, no network.
+if(NODUS_EVM_ENABLED)
+    add_executable(test_light_storage_chain tests/test_light_storage_chain.c
+                   tools/nodus_light_storage.c
+                   tools/nodus_light_storage_chain.c)
+    target_include_directories(test_light_storage_chain PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_light_storage_chain nodus dsa nodus crypto pthread)
+    target_compile_definitions(test_light_storage_chain PRIVATE
+                               NODUS_WITNESS_INTERNAL_API)
+    target_compile_options(test_light_storage_chain PRIVATE -Wall -Wextra)
+    option(NODUS_LS_TSAN "test_light_storage_chain with -fsanitize=thread" OFF)
+    if(NODUS_LS_TSAN)
+        target_compile_options(test_light_storage_chain PRIVATE
+                               -fsanitize=thread -g -O1)
+        target_link_options(test_light_storage_chain PRIVATE -fsanitize=thread)
+    endif()
+    add_test(NAME test_light_storage_chain COMMAND test_light_storage_chain)
+endif()
+add_executable(test_storage_consent tests/test_storage_consent.c
+               tools/nodus_storage_consent.c)
+target_include_directories(test_storage_consent PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+target_link_libraries(test_storage_consent nodus dsa nodus crypto)
+target_compile_options(test_storage_consent PRIVATE -Wall -Wextra)
+add_test(NAME test_storage_consent COMMAND test_storage_consent)
+
 # Ledger V2 S2 — BlockHeader V2 codec: oracle-pinned KATs, mutation sweep,
 # strict negatives, deterministic fuzz.
 add_executable(test_block_v2 tests/test_block_v2.c)
@@ -4393,6 +4435,8 @@ add_executable(nodus-cli
     # genesis config, which is where a PURE V2 chain's leaves come from.
     # Same parser the derivation itself uses, so the two cannot drift.
     tools/nodus_v2_gen_config.c
+    # the consent signer, shared with nodus-light (light storage package 7)
+    tools/nodus_storage_consent.c
     ${DNAC_TX_WIRE_SOURCES})
 if(NODUS_EVM_ENABLED)
     target_sources(nodus-cli PRIVATE tools/evm/evm_code_query.c)
