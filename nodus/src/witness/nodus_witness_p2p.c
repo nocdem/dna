@@ -16,6 +16,7 @@
  */
 
 #include "witness/nodus_witness_p2p.h"
+#include "net/nodus_p2p_reach.h"          /* the reachability check (0x74) */
 
 #include "witness/nodus_witness.h"
 #include "witness/nodus_witness_db.h"
@@ -623,6 +624,27 @@ int nodus_witness_p2p_build_by_pk(nodus_witness_p2p_t *p,
 static bool h_is_bonded(void *ctx, const char *id)
 {
     return nodus_witness_p2p_is_bonded((nodus_witness_p2p_t *)ctx, id);
+}
+
+/* The reachability check's rows (nodus_p2p_reach.h): a storage member is a
+ * bonded identity that is no validator (the frozen set(H) / set(H - E),
+ * refresh_bonded above); a checker is a validator; the height is the tip of
+ * the last bonded-set refresh (it follows the committed tip every poll). */
+static bool rr_is_member(void *ctx, const char *id)
+{
+    const p2p_bonded_t *b = bonded_find((const nodus_witness_p2p_t *)ctx, id);
+
+    return b != NULL && !b->validator;
+}
+
+static bool rr_is_checker(void *ctx, const char *id)
+{
+    return nodus_witness_p2p_is_validator_bonded((nodus_witness_p2p_t *)ctx, id);
+}
+
+static uint64_t rr_height(void *ctx)
+{
+    return ((const nodus_witness_p2p_t *)ctx)->bonded_tip;
 }
 
 static int h_bonded_count(void *ctx)
@@ -2912,6 +2934,7 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
                      ss_add_peer, ss_remove_peer, ss_receive);
     }
     hp.n_reactors = n_reactors;
+    hp.reach_channel = true;             /* 0x74, plan 5.11 item 5 */
     hp.policy.ctx = p;
     hp.policy.is_bonded = h_is_bonded;
     hp.policy.bonded_count = h_bonded_count;
@@ -2923,6 +2946,24 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
      * above, address book + PEX, the configured peer lists. */
     if (nodus_p2p_host_init(&p->host, &hp) != 0) {
         goto fail;
+    }
+    {
+        /* A full node answers checks and asks its own (plan 5.8, 5.11 item
+         * 5). pay_data: it pays a DATA_REQUEST (its address may differ
+         * from the one it listens on). */
+        nodus_p2p_reach_cfg_t rc;
+
+        memset(&rc, 0, sizeof(rc));
+        rc.policy.ctx = p;
+        rc.policy.is_member = rr_is_member;
+        rc.policy.is_checker = rr_is_checker;
+        rc.policy.height = rr_height;
+        rc.epoch_len = (uint64_t)DNAC_EPOCH_LENGTH;
+        rc.checker = true;
+        rc.pay_data = true;
+        if (nodus_p2p_reach_enable(&p->host, &rc) != 0) {
+            goto fail;
+        }
     }
 
     /* The bonded set before the first connection is admitted. */
@@ -3032,6 +3073,11 @@ void nodus_witness_p2p_poll(nodus_witness_p2p_t *p, int timeout_ms)
     process_pending_stops(p);
     bonded_maybe_refresh(p);
     nodus_p2p_host_own_record_check(&p->host);
+    /* A storage member asks every connected validator once per epoch
+     * (mode 1, plan 5.8); it does not use the answers here (package 9). */
+    if (rr_is_member(p, p->host.self_id)) {
+        nodus_p2p_reach_epoch_tick(&p->host);
+    }
     no_peer_check(p, false);
     evr_tick(p);                    /* 0x38 broadcast pass (gated) */
     /* The node-side approval collection's deadline (tooling, not

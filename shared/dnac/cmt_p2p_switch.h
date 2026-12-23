@@ -258,6 +258,19 @@ typedef struct cmt_p2p_switch {
      *  reactor's dialPeer — cmt_p2p_switch_set_dial_observer). */
     void (*dial_observer)(void *ctx, const cmt_p2p_netaddr_t *addr, int err);
     void  *dial_observer_ctx;
+
+    /** Who may stay connected (cmt_p2p_switch_set_eligibility); NULL = all. */
+    int  (*peer_class)(void *ctx, const char *id);
+    void  *peer_class_ctx;
+    /** Inbound member places (cmt_p2p_switch_set_member_places); 0 = off. */
+    int     member_reserve;
+    int64_t member_idle_ns;
+    /** Counters (tests, logs): peers refused as not eligible; inbound
+     *  members refused because the member places were full; member peers
+     *  closed to make room. */
+    uint64_t n_refused_class;
+    uint64_t n_refused_places;
+    uint64_t n_closed_for_room;
 } cmt_p2p_switch_t;
 
 /* ══ setup (switch.go:111-229) ════════════════════════════════════════ */
@@ -310,7 +323,8 @@ void cmt_p2p_switch_tick(cmt_p2p_switch_t *sw);
 int cmt_p2p_switch_broadcast(cmt_p2p_switch_t *sw, uint8_t ch_id,
                              const uint8_t *msg, size_t len);
 
-/** switch.go:301-316 `NumPeers` (unconditional peers not counted). */
+/** switch.go:301-316 `NumPeers` (unconditional peers not counted; with the
+ *  eligibility row only the PINNED ones are left out). */
 void cmt_p2p_switch_num_peers(cmt_p2p_switch_t *sw, int *outbound,
                               int *inbound, int *dialing);
 
@@ -362,6 +376,9 @@ int cmt_p2p_switch_dial_peer_with_address(cmt_p2p_switch_t *sw,
 /** switch.go:573-577 `IsDialingOrExistingAddress`. */
 bool cmt_p2p_switch_is_dialing_or_existing_address(const cmt_p2p_switch_t *sw,
                                                    const cmt_p2p_netaddr_t *addr);
+/** Is a dial to `id` under way (from the request to the added peer or the
+ *  failure)? Without the reference's same-IP clause of the function above. */
+bool cmt_p2p_switch_is_dialing(const cmt_p2p_switch_t *sw, const char *id);
 
 /** switch.go:582-598 `AddPersistentPeers`. @return as DialPeersAsync. */
 int cmt_p2p_switch_add_persistent_peers(cmt_p2p_switch_t *sw,
@@ -389,6 +406,51 @@ bool cmt_p2p_switch_is_peer_persistent(const cmt_p2p_switch_t *sw,
 /** True while `reconnectToPeer` runs for `id` (tests, F4). */
 bool cmt_p2p_switch_is_reconnecting(const cmt_p2p_switch_t *sw,
                                     const char *id);
+
+/* ══ who may stay connected (light storage node plan 5.7) ═════════════ */
+
+/** The classes `peer_class` answers. */
+#define CMT_P2P_PEER_CLASS_NONE   0   /* not eligible: refused / dropped        */
+#define CMT_P2P_PEER_CLASS_MEMBER 1   /* a member of set(H) or set(H - E)       */
+#define CMT_P2P_PEER_CLASS_PINNED 2   /* a verified validator or a pin: never
+                                         closed to make room                    */
+
+/**
+ * Install the eligibility row. `fn(ctx, id)` answers the class of the
+ * authenticated peer `id`. It is asked in addPeer — after authentication
+ * and before the peer is started or shown to any reactor, for BOTH
+ * directions and whatever the reason of the dial — and a peer of class NONE
+ * is refused with CMT_P2P_ERR_REJECTED_FILTERED (reference: `filterPeer`
+ * inside `addPeer`, switch.go:784-817, which runs for inbound and outbound
+ * alike). The PEX reactor dials only identities that are not NONE. NULL
+ * (the default) = every peer is eligible and nothing changes. With the row
+ * cmt_p2p_switch_num_peers counts every peer that is not PINNED, so the PEX
+ * reactor's outbound limit (max_num_outbound_peers) bounds the members it
+ * dials, and the inbound limit for unknown peers does not apply (there are
+ * none; members: cmt_p2p_switch_set_member_places).
+ */
+void cmt_p2p_switch_set_eligibility(cmt_p2p_switch_t *sw,
+                                    int (*fn)(void *ctx, const char *id), void *ctx);
+
+/** The class of `id` (MEMBER when no row is set: every identity is eligible). */
+int cmt_p2p_switch_peer_class(const cmt_p2p_switch_t *sw, const char *id);
+
+/** The sets changed: every connected peer is asked again and those that
+ *  are no longer eligible are stopped gracefully (no reconnect).
+ *  @return how many were stopped. */
+int cmt_p2p_switch_recheck_eligibility(cmt_p2p_switch_t *sw);
+
+/**
+ * Inbound member places. `reserve` > 0 turns the rule on: the listener's
+ * ceiling (cmt_p2p_transport_max_incoming) minus `reserve` is the number of
+ * inbound MEMBER peers; when they are full a newly authenticated inbound
+ * member closes the member peer that has received nothing for the longest
+ * time, if that is at least `idle_ns`; if none has been idle that long the
+ * newcomer is refused. Pinned peers neither count nor are ever closed for
+ * this. 0 (the default) = off, as the reference.
+ */
+void cmt_p2p_switch_set_member_places(cmt_p2p_switch_t *sw, int reserve,
+                                      int64_t idle_ns);
 
 /**
  * Phase F4 — the error `DialPeerWithAddress` (switch.go:554-563) returns

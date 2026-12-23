@@ -35,6 +35,7 @@ bool cmt_p2p_err_is_rejected(int err)
     case CMT_P2P_ERR_REJECTED_NODE_INFO_INVALID:
     case CMT_P2P_ERR_REJECTED_SELF:
     case CMT_P2P_ERR_REJECTED_TIMEOUT:
+    case CMT_P2P_ERR_REJECTED_OTHER_KEY:
         return true;
     default:
         return false;
@@ -68,6 +69,7 @@ const char *cmt_p2p_err_str(int err)
     case CMT_P2P_ERR_NOT_RUNNING:                return "not running";
     case CMT_P2P_ERR_LIMIT:                      return "inbound connection limit reached";
     case CMT_P2P_ERR_BUSY:                       return "handshake job queue full";
+    case CMT_P2P_ERR_REJECTED_OTHER_KEY:         return "dial pin: authenticated as another key";
     case CMT_FAULT:                              return "local fault";
     default:                                     return "unknown error";
     }

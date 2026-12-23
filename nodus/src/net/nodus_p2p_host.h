@@ -248,6 +248,12 @@ typedef struct {
 typedef struct {
     cmt_p2p_transport_t *t;         /* set after cmt_p2p_transport_init  */
     nodus_net_poll_t     poll;      /* the set, + the wake when asked    */
+    /** The set this io registers in: NULL = its own `poll`; otherwise the
+     *  host's (nodus_p2p_io_init_shared). A shared io tags its sockets
+     *  `tag_base + slot`, above every slot of the host's own io. */
+    nodus_net_poll_t    *pl;
+    uint64_t             tag_base;
+    bool                 shared;
     nodus_sock_t         listen_fd; /* NODUS_SOCK_INVALID = none         */
     bool                 listen_armed;
     nodus_p2p_sock_t    *socks;
@@ -256,10 +262,45 @@ typedef struct {
      *  the next pump starts just past it (atlas-dec-efa4d29c's
      *  round-robin form). -1 = none yet. */
     int                  last_served;
+    /** TEST ONLY: the local address every dial of this set binds to before
+     *  connect(2) (production dials leave from whatever address the kernel
+     *  picks; the plan's reach test gives each host its own loopback
+     *  address). false = no bind. */
+    bool                 has_src;
+    cmt_p2p_ip_t         src;
+    /** The reach pool's hooks (nodus_p2p_reach.h); NULL = none, and the
+     *  accept step is exactly what it was. `reach_window` answers whether a
+     *  check window is open (the accept loop then keeps going while the
+     *  ordinary limit is full, and the listener stays armed). `reach_take`
+     *  is offered every accepted, non-blocking socket first; true = it took
+     *  the socket (adopted or closed it), false = the ordinary path goes on
+     *  with it unchanged. */
+    void                *reach_ctx;
+    bool               (*reach_window)(void *ctx);
+    bool               (*reach_take)(void *ctx, nodus_sock_t fd,
+                                     const cmt_p2p_ip_t *ip, uint16_t port);
 } nodus_p2p_io_t;
 
 int  nodus_p2p_io_init(nodus_p2p_io_t *io, bool with_wake);
+/** An io with no readiness set of its own: its sockets are registered in
+ *  `shared` (another io's `poll`, which must outlive it) under tags from
+ *  `tag_base` (non-zero, above any slot count). It is never waited on: the
+ *  set's owner waits, and the shared io is stepped with
+ *  nodus_p2p_io_rearm / _pump / _flush on every pass. */
+int  nodus_p2p_io_init_shared(nodus_p2p_io_t *io, nodus_net_poll_t *shared,
+                              uint64_t tag_base);
+/** The first half of nodus_p2p_io_wait: re-arm NODUS_NET_IN on every
+ *  socket whose read_buf has room again. */
+void nodus_p2p_io_rearm(nodus_p2p_io_t *io);
 void nodus_p2p_io_free(nodus_p2p_io_t *io);
+/** TEST ONLY: bind every later dial of `io` to the IP literal `ip`
+ *  (nodus_p2p_io_t.src). NULL / "" clears it. @return 0, or -1 when `ip`
+ *  is not an IP literal. */
+int  nodus_p2p_io_set_source(nodus_p2p_io_t *io, const char *ip);
+/** Put an accepted, non-blocking socket into `io`'s set under the
+ *  transport's (slot, gen) it was given (the reach pool's accept). */
+int  nodus_p2p_io_adopt(nodus_p2p_io_t *io, int slot, nodus_sock_t fd,
+                        uint64_t gen);
 /** Bind + listen on an IP literal (Linux SO_REUSEADDR, Windows
  *  SO_EXCLUSIVEADDRUSE). @return 0 or -1 (the failure's code kept: Linux
  *  errno; Windows nodus_net_errno()). */
@@ -336,7 +377,67 @@ typedef struct {
      *  — every delivered message counts as a peer's turn
      *  (cmt_p2p_transport.h `queue_mark`, cmt_p2p_peer.c gate_entered). */
     uint64_t (*queue_mark)(void *ctx);
+    /** WHO MAY STAY CONNECTED (light storage node plan 5.7). The class of
+     *  the authenticated peer `id`: CMT_P2P_PEER_CLASS_NONE (refused or
+     *  dropped), _MEMBER (member of set(H) or set(H - E)) or _PINNED (a
+     *  verified validator or a pin: never closed to make room). Asked in
+     *  addPeer for both directions and every reason of the dial, and again
+     *  for every peer by nodus_p2p_host_sets_changed. PEX dials only
+     *  identities that are not NONE. A check connection is no peer and is
+     *  never asked about. NULL (the default of a full node) = every peer is
+     *  eligible, nothing changes. */
+    int      (*peer_class)(void *ctx, const char *id);
+    /** The address book's second row (cmt_p2p_ab_host_t.is_member): is `id`
+     *  a member of the verified sets, whether or not its key is known yet.
+     *  NULL = no "awaiting key" state, as before. */
+    bool     (*is_member)(void *ctx, const char *id);
 } nodus_p2p_host_policy_t;
+
+/**
+ * THE SOCKET AND MEMORY BUDGET of the light storage node (plan 5.7). Every
+ * field is optional and 0 means "off, the rule a full node has today".
+ * `nodus_p2p_budget_light` fills the plan's numbers. The same code serves the
+ * Windows and the Linux build.
+ */
+typedef struct {
+    /** Cap on the listener's ceiling (the smaller of today's rule — 40 + the
+     *  bonded count — and this; plan: 846). 0 = no cap. */
+    int      listener_cap;
+    /** Inbound MEMBER peers number ceiling − member_reserve (plan: 40 places
+     *  stay for connections whose peer is not known yet); when they are full
+     *  the member idle longest and at least `member_idle_ns` is closed for
+     *  the newcomer, else the newcomer is refused. 0 = no member rule. */
+    int      member_reserve;
+    int64_t  member_idle_ns;      /* plan: 60 s                              */
+    /** Dials to holders for fetching: at most this many at once, each closed
+     *  after `holder_idle_ns` without a request (plan: 8, 60 s). The caller
+     *  tells the host with nodus_p2p_host_holder_dial / _holder_touch. 0 =
+     *  no holder dials through the host. */
+    int      holder_places;
+    int64_t  holder_idle_ns;
+    /** The 0x40 receive buffers: all bytes above their start sizes together
+     *  at most this much; each goes back to its start size after the
+     *  message; a peer whose message would go beyond is closed (plan:
+     *  256 MiB, channel 0x40). 0 = the reference's buffers. */
+    size_t   recv_budget_bytes;
+    uint8_t  recv_budget_channel;
+} nodus_p2p_budget_t;
+
+/** The plan's numbers (5.7): cap 846, reserve 40, idle 60 s, 8 holder
+ *  places closed after 60 s, 256 MiB on channel 0x40. */
+#define NODUS_P2P_BUDGET_LISTENER_CAP   846
+#define NODUS_P2P_BUDGET_MEMBER_RESERVE 40
+#define NODUS_P2P_BUDGET_IDLE_NS        (60LL * 1000 * 1000 * 1000)
+#define NODUS_P2P_BUDGET_HOLDER_PLACES  8
+#define NODUS_P2P_BUDGET_RECV_BYTES     ((size_t)256 * 1024 * 1024)
+#define NODUS_P2P_BUDGET_RECV_CHANNEL   0x40
+/** The most holder dials the host tracks (array size). */
+#define NODUS_P2P_HOLDER_MAX            8
+/** The most entries of the replaceable dial list: 128 validators + 16 pins
+ *  (plan 5.7, "socket budget": 144 places). */
+#define NODUS_P2P_DIAL_LIST_MAX         144
+
+void nodus_p2p_budget_light(nodus_p2p_budget_t *b);
 
 /** What the host is built from. Every pointer is borrowed and must outlive
  *  the call (`identity` the host). */
@@ -351,6 +452,12 @@ typedef struct {
     const char *seq_dir;                     /* the own-record seq file   */
     bool        open_listener;               /* false: no accept (tests)  */
     int         n_workers;                   /* 0 = the default (2)       */
+    /** Carry channel 0x74 (the reachability check, nodus_p2p_reach.h): the
+     *  host lists it in the NodeInfo after the caller's channels and
+     *  registers its own reactor for it, before PEX. The check service
+     *  itself starts with nodus_p2p_reach_enable. false: the channel is not
+     *  listed and nothing is sent to this node on it. */
+    bool        reach_channel;
     /** NodeInfo channels in NodeInfo order; PEX (0x00) is appended by the
      *  host when `cfg->pex`. At most CMT_P2P_MAX_NUM_CHANNELS − 1. */
     const uint8_t           *channels;
@@ -360,6 +467,8 @@ typedef struct {
     const cmt_p2p_reactor_t *reactors;
     int                      n_reactors;
     nodus_p2p_host_policy_t  policy;
+    /** The light node's socket and memory budget; all zero = a full node. */
+    nodus_p2p_budget_t       budget;
 } nodus_p2p_host_params_t;
 
 struct nodus_p2p_wjob;                       /* a worker job (private) */
@@ -418,10 +527,95 @@ typedef struct {
      *  witness's bonded-set refresh); false for a witness-free host. */
     bool                        self_bonded;
 
+    /* the reach pool (nodus_p2p_reach.h); NULL until
+     * nodus_p2p_reach_enable. `reach_extra` = its handshake places, added
+     * to the inbound job queue's depth (inbound_depth). `dial_src` is the
+     * TEST-ONLY dial source address (nodus_p2p_host_set_dial_source). */
+    bool                        reach_channel;  /* 0x74 listed (params)       */
+    cmt_p2p_ch_desc_t           reach_desc[1];  /* its descriptor            */
+    struct nodus_p2p_reach     *reach;
+    int                         reach_extra;
+    char                        dial_src[64];
+
+    /* the budget (params.budget) and what it counts */
+    nodus_p2p_budget_t          budget;
+    size_t                      recv_used;      /* bytes above start sizes   */
+    struct {
+        cmt_p2p_netaddr_t addr;                 /* what was dialed           */
+        int64_t           last_ns;              /* the last request          */
+    } holders[NODUS_P2P_HOLDER_MAX];
+    int                         n_holders;
+
     /* lifecycle (file header, STATE) */
     bool                        init_ok;       /* _init succeeded        */
     bool                        started;       /* _start was entered     */
 } nodus_p2p_host_t;
+
+/** TEST ONLY: every later dial of this host — the switch's and the reach
+ *  pool's — binds to the IP literal `ip` first, so a test can give each host
+ *  its own loopback address under the production IP filter. NULL / "" clears
+ *  it. Call before the host dials. @return 0, or -1 (not an IP literal). */
+int  nodus_p2p_host_set_dial_source(nodus_p2p_host_t *h, const char *ip);
+
+/** For nodus_p2p_reach.c only: queue a handshake job of the reach pool's
+ *  transport on the worker (its result returns to that transport, not to
+ *  the host's). Same queues and depths as the host's own jobs.
+ *  @return 0 queued; -1 queue full (the transport then closes the
+ *  connection, as for the host's own). */
+int  nodus_p2p_host_submit_reach_job(nodus_p2p_host_t *h, cmt_p2p_hs_job_t *job);
+
+/* ══ who may stay connected, the dial list, holders, own address (5.7) ═══ */
+
+/**
+ * The verified sets changed (the embedder calls this). The ids that JOINED
+ * (`joined`, `n` of them, may be NULL / 0) lose their old unsigned address
+ * entry and ban (cmt_p2p_addrbook_purge_bonded_ids); then every connected
+ * peer is asked again (policy.peer_class) and those no longer eligible are
+ * stopped gracefully, without a reconnect.
+ * @return the number of peers dropped; 0 without the row.
+ */
+int  nodus_p2p_host_sets_changed(nodus_p2p_host_t *h,
+                                 const char (*joined)[CMT_P2P_ID_CAP], int n);
+
+/**
+ * Replace the list of validators and pins to dial and keep, while running:
+ * "id@ip:port" IP literals, at most NODUS_P2P_DIAL_LIST_MAX, sized by the
+ * data (the fixed list read at start, nodus_p2p_config_t.persistent_peers,
+ * stays for full nodes; the first call REPLACES it). New entries are dialed
+ * at once; a lost connection to a listed entry is redialed by the switch's
+ * persistent-peer logic; an entry that left the list is no longer redialed
+ * and an unfinished redial of it ends. Whether a connected entry stays is
+ * the eligibility row's decision. @return 0, or -1 (not running, too many,
+ * a bad entry — the old list then stays).
+ */
+int  nodus_p2p_host_set_dial_list(nodus_p2p_host_t *h, const char *const *addrs,
+                                  int n);
+
+/**
+ * A holder dial (plan 5.4): dial "id@ip:port" for fetching. At most
+ * budget.holder_places at once. The caller tells the host that it asked
+ * something over it with nodus_p2p_host_holder_touch; after
+ * budget.holder_idle_ns without that the host closes the connection (a
+ * pinned peer is only forgotten, never closed). A dial that failed gives its
+ * place back at once. A peer that is connected already, or that something
+ * else is dialing, was not opened for fetching: 0 is returned, it takes no
+ * place and is not closed for being idle. @return 0; -1 when the budget has
+ * no holder places, they are full, the entry is bad or the dial was refused
+ * (another peer connected from the same address counts as refused).
+ */
+int  nodus_p2p_host_holder_dial(nodus_p2p_host_t *h, const char *addr);
+void nodus_p2p_host_holder_touch(nodus_p2p_host_t *h, const char *peer_id);
+
+/**
+ * Set the own address while running: the next sequence number
+ * (max(own, the highest the book has seen) + 1) is saved BEFORE the record
+ * is signed, then the record is signed and pushed to the peers (PEX, when
+ * this node is in the sets). The decision that the new address is reachable
+ * is the caller's. @return 0; -1 (nothing changed) for a bad literal, a
+ * port 0, an exhausted sequence or a failed save / signature.
+ */
+int  nodus_p2p_host_set_own_address(nodus_p2p_host_t *h, const char *ip,
+                                    uint16_t port);
 
 /**
  * Build the host into `h` (zeroed here first): _init in the file

@@ -309,7 +309,12 @@ void cmt_p2p_switch_num_peers(cmt_p2p_switch_t *sw, int *outbound,
         for (i = 0; i < sw->peers.n; i++) {
             cmt_p2p_peer_t *p = sw->peers.list[i];
 
-            if (cmt_p2p_switch_is_peer_unconditional(sw, p->id)) {
+            /* With the eligibility row (plan 5.7) every peer is a known
+             * identity; the pinned ones have places of their own and the
+             * members are the ones the limits are for. */
+            if (sw->peer_class != NULL
+                    ? sw->peer_class(sw->peer_class_ctx, p->id) == CMT_P2P_PEER_CLASS_PINNED
+                    : cmt_p2p_switch_is_peer_unconditional(sw, p->id)) {
                 continue;
             }
             if (p->outbound) {
@@ -514,6 +519,21 @@ static void reconnect_timers(cmt_p2p_switch_t *sw)
         if (r->awaiting || now < r->next_at) {
             i++;
             continue;
+        }
+        /* An entry that left the persistent list (a replaced dial list,
+         * plan 5.7) is no longer redialled. The reference never removes a
+         * persistent peer, so for it this branch never runs. */
+        {
+            bool listed = false;
+            int k;
+
+            for (k = 0; k < sw->n_persistent && !listed; k++) {
+                listed = strcmp(sw->persistent[k].id, r->addr.id) == 0;
+            }
+            if (!listed) {
+                reconnect_delete(sw, i);
+                continue;
+            }
         }
         /* :411-413 — the fixed-interval loop checks before each dial; the
          * transition below is backoff attempt 1's check (:431-433), made
@@ -989,6 +1009,63 @@ bool cmt_p2p_switch_is_reconnecting(const cmt_p2p_switch_t *sw,
     return sw != NULL && id != NULL && reconnect_index(sw, id) >= 0;
 }
 
+bool cmt_p2p_switch_is_dialing(const cmt_p2p_switch_t *sw, const char *id)
+{
+    return sw != NULL && id != NULL && dialing_index(sw, id) >= 0;
+}
+
+/* ══ who may stay connected (plan 5.7) ════════════════════════════════ */
+
+void cmt_p2p_switch_set_eligibility(cmt_p2p_switch_t *sw,
+                                    int (*fn)(void *ctx, const char *id), void *ctx)
+{
+    if (sw != NULL) {
+        sw->peer_class = fn;
+        sw->peer_class_ctx = ctx;
+    }
+}
+
+int cmt_p2p_switch_peer_class(const cmt_p2p_switch_t *sw, const char *id)
+{
+    if (sw == NULL || id == NULL) {
+        return CMT_P2P_PEER_CLASS_NONE;
+    }
+    return sw->peer_class != NULL ? sw->peer_class(sw->peer_class_ctx, id)
+                                  : CMT_P2P_PEER_CLASS_MEMBER;
+}
+
+int cmt_p2p_switch_recheck_eligibility(cmt_p2p_switch_t *sw)
+{
+    int i, n = 0;
+
+    if (sw == NULL || sw->peer_class == NULL) {
+        return 0;
+    }
+    /* From the end: a removal moves the last peer into the free place
+     * (cmt_p2p_peer_set_remove), and that one has been asked already. */
+    for (i = sw->peers.n - 1; i >= 0; i--) {
+        cmt_p2p_peer_t *p = i < sw->peers.n ? sw->peers.list[i] : NULL;
+
+        if (p == NULL ||
+            sw->peer_class(sw->peer_class_ctx, p->id) != CMT_P2P_PEER_CLASS_NONE) {
+            continue;
+        }
+        QGP_LOG_INFO(LOG_TAG, "Peer %s left the sets: dropped", p->id);
+        cmt_p2p_switch_stop_peer_gracefully(sw, p);
+        n++;
+    }
+    return n;
+}
+
+void cmt_p2p_switch_set_member_places(cmt_p2p_switch_t *sw, int reserve,
+                                      int64_t idle_ns)
+{
+    if (sw != NULL) {
+        sw->member_reserve = reserve > 0 ? reserve : 0;
+        sw->member_idle_ns = idle_ns;
+    }
+}
+
 /* ══ the peer callbacks ═══════════════════════════════════════════════ */
 
 static void sw_on_peer_error(void *ctx, cmt_p2p_peer_t *p, int reason)
@@ -1003,6 +1080,9 @@ static void sw_on_receive(void *ctx, cmt_p2p_peer_t *p, uint8_t ch_id,
     cmt_p2p_switch_t *sw = (cmt_p2p_switch_t *)ctx;
     int idx = sw->reactor_by_ch[ch_id];
 
+    if (sw->member_reserve > 0) {                 /* member idle time (5.7) */
+        p->last_msg_ns = sw_now(sw);
+    }
     if (idx < 0) {
         cmt_p2p_switch_stop_peer_for_error(sw, p, CMT_P2P_PEER_ERR_UNKNOWN_CHANNEL);
         return;
@@ -1016,6 +1096,55 @@ static bool sw_is_persistent(void *ctx, const cmt_p2p_netaddr_t *na)
 }
 
 /* ══ acceptRoutine / addPeer (switch.go:636-866) ══════════════════════ */
+
+/* The inbound member places (cmt_p2p_switch_set_member_places): is there a
+ * place for the newly authenticated inbound peer `p`? A member beyond the
+ * places takes the one of the member that has received nothing for the
+ * longest time when that is at least member_idle_ns; otherwise it is
+ * refused. Pinned peers and every non-member are no concern of this rule,
+ * and neither is a second connection of a peer that is connected already:
+ * add_peer refuses it, so nobody is closed for it (a member could else
+ * empty the places of the others by dialling again and again). */
+static bool member_place(cmt_p2p_switch_t *sw, cmt_p2p_peer_t *p)
+{
+    int places = cmt_p2p_transport_max_incoming(sw->transport) - sw->member_reserve;
+    cmt_p2p_peer_t *idle = NULL;
+    int i, members = 0;
+    int64_t now;
+
+    if (sw->peer_class == NULL ||
+        cmt_p2p_peer_set_get(&sw->peers, p->id) != NULL ||
+        sw->peer_class(sw->peer_class_ctx, p->id) != CMT_P2P_PEER_CLASS_MEMBER) {
+        return true;
+    }
+    for (i = 0; i < sw->peers.n; i++) {
+        cmt_p2p_peer_t *q = sw->peers.list[i];
+
+        if (q->outbound ||
+            sw->peer_class(sw->peer_class_ctx, q->id) != CMT_P2P_PEER_CLASS_MEMBER) {
+            continue;
+        }
+        members++;
+        if (idle == NULL || q->last_msg_ns < idle->last_msg_ns) {
+            idle = q;
+        }
+    }
+    if (members < places) {
+        return true;
+    }
+    now = sw_now(sw);
+    if (idle != NULL && now - idle->last_msg_ns >= sw->member_idle_ns) {
+        QGP_LOG_INFO(LOG_TAG, "member places full: closing the idle member %s for %s",
+                     idle->id, p->id);
+        cmt_p2p_switch_stop_peer_gracefully(sw, idle);
+        sw->n_closed_for_room++;
+        return true;
+    }
+    QGP_LOG_INFO(LOG_TAG, "member places full (%d): inbound member %s refused",
+                 places, p->id);
+    sw->n_refused_places++;
+    return false;
+}
 
 /* switch.go:636-724 — one accepted connection (or accept error). */
 static void accept_one(cmt_p2p_switch_t *sw, const cmt_p2p_transport_result_t *r)
@@ -1042,7 +1171,15 @@ static void accept_one(cmt_p2p_switch_t *sw, const cmt_p2p_transport_result_t *r
     if (p == NULL) {
         return;
     }
-    if (!cmt_p2p_switch_is_peer_unconditional(sw, p->id)) {   /* :694-710 */
+    if (sw->member_reserve > 0 && !member_place(sw, p)) {  /* plan 5.7 */
+        cmt_p2p_transport_cleanup(sw->transport, p);
+        bury(sw, p);
+        return;
+    }
+    /* The limit for peers nobody knows. With the eligibility row there are
+     * none: add_peer refuses them, and members have member_place above. */
+    if (sw->peer_class == NULL &&
+        !cmt_p2p_switch_is_peer_unconditional(sw, p->id)) {   /* :694-710 */
         int in = 0;
 
         cmt_p2p_switch_num_peers(sw, NULL, &in, NULL);
@@ -1073,6 +1210,15 @@ static int filter_peer(cmt_p2p_switch_t *sw, cmt_p2p_peer_t *p)
     cmt_p2p_peer_t *q = cmt_p2p_peer_set_get(&sw->peers, p->id);
     const char *our = cmt_p2p_transport_id(sw->transport);
 
+    /* Who may stay connected (plan 5.7): asked here for both directions and
+     * every reason of the dial, before the peer is started or shown to a
+     * reactor. No row = no check. */
+    if (sw->peer_class != NULL &&
+        sw->peer_class(sw->peer_class_ctx, p->id) == CMT_P2P_PEER_CLASS_NONE) {
+        QGP_LOG_INFO(LOG_TAG, "Peer %s is not eligible: refused", p->id);
+        sw->n_refused_class++;
+        return CMT_P2P_ERR_REJECTED_FILTERED;
+    }
     if (q == NULL) {
         return CMT_P2P_ERR_NONE;
     }
@@ -1102,6 +1248,9 @@ static int add_peer(cmt_p2p_switch_t *sw, cmt_p2p_peer_t *p)
     if (!cmt_p2p_switch_is_running(sw)) {                  /* :823-827, R-P2P-29 */
         QGP_LOG_ERROR(LOG_TAG, "Won't start a peer - switch is not running");
         return CMT_P2P_ERR_NOT_RUNNING;
+    }
+    if (sw->member_reserve > 0) {
+        p->last_msg_ns = sw_now(sw);                       /* idle time starts */
     }
     for (i = 0; i < sw->n_reactors; i++) {                 /* :830-832 */
         if (sw->reactors[i].init_peer != NULL) {

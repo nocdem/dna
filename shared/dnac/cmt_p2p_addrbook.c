@@ -630,6 +630,9 @@ static bool is_bonded(const cmt_p2p_addrbook_t *a, const char *id)
 {
     uint8_t pk[QGP_DSA87_PUBLICKEYBYTES];
 
+    if (a->host.is_member != NULL && a->host.is_member(a->host.ctx, id)) {
+        return true;                       /* a member awaiting its key (5.7) */
+    }
     return a->host.bonded_pubkey != NULL &&
            a->host.bonded_pubkey(a->host.ctx, id, pk);
 }

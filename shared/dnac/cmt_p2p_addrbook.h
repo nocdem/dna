@@ -325,6 +325,17 @@ typedef struct {
     /** file.go loadFromFile: 1 = no file; 0 = `*bytes` (malloc'd, the
      *  book frees it) / `*len` set; < 0 = read error. NULL = no file. */
     int (*load)(void *ctx, uint8_t **bytes, size_t *len);
+    /** MEMBERS WITHOUT A KEY (light storage node plan 5.7): is `id` a member
+     *  of the verified sets? A member whose key `bonded_pubkey` does not
+     *  know yet is "awaiting key": the book treats it as bonded, so an
+     *  UNSIGNED address for it is refused (CMT_P2P_AB_ERR_UNSIGNED_BONDED),
+     *  it is never banned, and a signed record for it is refused until the
+     *  key is known (CMT_P2P_AB_ERR_NOT_BONDED) — the next exchange brings
+     *  it again. The embedder purges the old unsigned entry and ban of an id
+     *  that entered the sets with cmt_p2p_addrbook_purge_bonded_ids.
+     *  NULL (the default) = no such state: only `bonded_pubkey` decides, as
+     *  before. */
+    bool (*is_member)(void *ctx, const char *id);
 } cmt_p2p_ab_host_t;
 
 typedef struct {

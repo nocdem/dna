@@ -248,6 +248,19 @@ typedef struct {
     int64_t flush_throttle_ns;           /* :132                       */
     int64_t ping_interval_ns;            /* :135                       */
     int64_t pong_timeout_ns;             /* :138                       */
+    /** RECEIVE-BUFFER BUDGET (light storage node plan 5.7, "Memory"): one
+     *  channel's receive buffers, over all connections that share
+     *  `recv_budget_used`. OFF when `recv_budget_used` is NULL (every other
+     *  field here is then ignored, the reference's behaviour: a buffer
+     *  doubles when a message needs more and is kept). ON: a buffer that
+     *  grew above its start size goes back to the start size after the
+     *  message was delivered; the bytes of all buffers above their start
+     *  size together never exceed `recv_budget_max`; a message that would
+     *  take them past it ends the connection (RECV_CAPACITY, as a message
+     *  above the channel's capacity does). No reference counterpart. */
+    uint8_t  recv_budget_channel;        /* the channel id the budget covers */
+    size_t   recv_budget_max;            /* bytes above the start sizes      */
+    size_t  *recv_budget_used;           /* shared counter, owned by the host */
 } cmt_p2p_mconn_config_t;
 
 /** connection.go:146-155 `DefaultMConnConfig()` — 512000 B/s. */
@@ -340,6 +353,12 @@ typedef struct {
     uint8_t *recving;
     size_t   recving_len;
     size_t   recving_cap;
+    /* receive-buffer budget (cmt_p2p_mconn_config_t): the start size, and
+     * the bytes above it this buffer holds in the shared counter */
+    size_t   recving_start;
+    size_t   recving_over;
+    size_t  *budget_used;                /* NULL = not budgeted               */
+    size_t   budget_max;
 
     /* :784 sending — the message being split, and how much is left */
     uint8_t *sending;

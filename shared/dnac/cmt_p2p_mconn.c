@@ -303,6 +303,9 @@ void cmt_p2p_mconn_default_config(cmt_p2p_mconn_config_t *cfg)
     cfg->flush_throttle_ns = CMT_P2P_MCONN_DEFAULT_FLUSH_THROTTLE_NS;
     cfg->ping_interval_ns = CMT_P2P_MCONN_DEFAULT_PING_INTERVAL_NS;
     cfg->pong_timeout_ns = CMT_P2P_MCONN_DEFAULT_PONG_TIMEOUT_NS;
+    cfg->recv_budget_channel = 0;                  /* budget off */
+    cfg->recv_budget_max = 0;
+    cfg->recv_budget_used = NULL;
 }
 
 /* p2p/switch.go:37-46 MConnConfig(DefaultP2PConfig()) — config.go:633-636. */
@@ -389,7 +392,30 @@ static void channel_free(cmt_p2p_mconn_channel_t *ch)
     }
     free(ch->sending);
     free(ch->recving);
+    if (ch->budget_used != NULL) {            /* the budget gets its bytes back */
+        *ch->budget_used -= ch->recving_over;
+    }
     memset(ch, 0, sizeof(*ch));
+}
+
+/* The receive-buffer budget (cmt_p2p_mconn_config_t): after a delivered
+ * message a buffer that grew goes back to its start size. A failed realloc
+ * keeps the big buffer (and its bytes in the budget). */
+static void channel_shrink(cmt_p2p_mconn_channel_t *ch)
+{
+    uint8_t *nb;
+
+    if (ch->budget_used == NULL || ch->recving_cap <= ch->recving_start) {
+        return;
+    }
+    nb = (uint8_t *)realloc(ch->recving, ch->recving_start > 0 ? ch->recving_start : 1);
+    if (nb == NULL) {
+        return;
+    }
+    ch->recving = nb;
+    ch->recving_cap = ch->recving_start;
+    *ch->budget_used -= ch->recving_over;
+    ch->recving_over = 0;
 }
 
 /* connection.go:157-216 NewMConnection / NewMConnectionWithConfig. */
@@ -468,6 +494,12 @@ int cmt_p2p_mconn_init(cmt_p2p_mconn_t *mc, const cmt_p2p_mconn_host_t *host,
                          config.max_packet_msg_payload_size) != CMT_OK) {
             cmt_p2p_mconn_free(mc);
             return CMT_FAULT;
+        }
+        if (config.recv_budget_used != NULL &&
+            mc->channels[i].desc.id == config.recv_budget_channel) {
+            mc->channels[i].recving_start = mc->channels[i].recving_cap;
+            mc->channels[i].budget_used = config.recv_budget_used;
+            mc->channels[i].budget_max = config.recv_budget_max;
         }
     }
     return CMT_OK;
@@ -704,8 +736,18 @@ static int channel_recv_packet_msg(cmt_p2p_mconn_channel_t *ch,
         size_t ncap = ch->recving_cap > 0 ? ch->recving_cap : 1;
         uint8_t *nb;
 
+        size_t over_new, delta;
+
         while (ncap < recv_received) {
             ncap = (ncap > SIZE_MAX / 2) ? recv_received : ncap * 2;
+        }
+        over_new = ncap > ch->recving_start ? ncap - ch->recving_start : 0;
+        delta = over_new - ch->recving_over;
+        if (ch->budget_used != NULL &&
+            (delta > ch->budget_max || *ch->budget_used > ch->budget_max - delta)) {
+            QGP_LOG_DEBUG(LOG_TAG, "receive budget: %zu + %zu > %zu", *ch->budget_used,
+                          delta, ch->budget_max);
+            return CMT_REJECT;                  /* the connection ends */
         }
         nb = (uint8_t *)realloc(ch->recving, ncap);
         if (nb == NULL) {
@@ -713,6 +755,10 @@ static int channel_recv_packet_msg(cmt_p2p_mconn_channel_t *ch,
         }
         ch->recving = nb;
         ch->recving_cap = ncap;
+        if (ch->budget_used != NULL) {
+            *ch->budget_used += delta;
+            ch->recving_over = over_new;
+        }
     }
     if (p->data_len > 0) {
         memcpy(ch->recving + ch->recving_len, p->data, p->data_len);
@@ -1324,6 +1370,7 @@ int cmt_p2p_mconn_recv_n(cmt_p2p_mconn_t *mc, const uint8_t *in, size_t len,
             mc->rbuf_len = 0;
             if (complete) {                                     /* :675-679 */
                 mc->host.on_receive(mc->host.ctx, ch->desc.id, ch->recving, mlen);
+                channel_shrink(ch);                  /* the budget, if on */
                 n_msgs++;
                 if (delivered != NULL) {
                     *delivered = n_msgs;
