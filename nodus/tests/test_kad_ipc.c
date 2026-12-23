@@ -35,9 +35,13 @@
  *              answers that clients have not taken never keep a read from
  *              starting: a client that reads is served all the time while slow
  *              ones hold more than KAD_HOST_UNTAKEN_ROOM together. The session
- *              that holds the most of them is ended (the lowest slot among equal
- *              amounts), one at a time, and the sum is within the half after
- *              every pass; its slot takes a new session that works. With four
+ *              that has held untaken answers without a break for the longest
+ *              time is ended, whatever it holds now, one at a time, and the sum
+ *              is within the half after every pass; a client that took only a
+ *              part keeps its place in that order, one that took everything and
+ *              asks again is the youngest, and a client that began last and
+ *              holds the most (and then reads) is not ended; the slot of an
+ *              ended session takes a new session that works. With four
  *              sessions of one identity and with sessions of several identities
  *              (T13). The same body runs through the storage program's IPC
  *              (close_origin closes the session's connection to core, and core
@@ -79,9 +83,10 @@
  * are not waited for. In `slow` the amounts a session holds are staged in whole
  * frames of 8 answers whose size is measured from the host's own count, and the
  * premise that 5 frames are within the half and 6 are not is checked; a session
- * that was wrongly ended, or one that was not, or the wrong one of two equal
- * ones, changes which slot is reported ended and the sum left, both of which are
- * compared exactly. What `slow, in process` does not cover: the real wiring of
+ * that was wrongly ended, or one that was not, or the wrong one of the holders,
+ * changes which slot is reported ended and the sum left, both of which are
+ * compared exactly. The order of holders is the host's counter, so two holders
+ * are never equal and no test of an equal case exists. What `slow, in process` does not cover: the real wiring of
  * server/nodus_dht_backend_inproc.c and core's own close_origin (a test of the
  * combined server with a client that takes nothing is not in this file).
  */
@@ -761,24 +766,25 @@ static bool reads_through(uint64_t started_before) {
 /** The client on `slot`, which takes nothing, asks 8 gets; the reader asks one
  *  at the same time and must get its FOUND answer whatever the others hold.
  *  Returns when every answer is made and what the reader took is not counted. */
-static void slow_feed(int slot, const nodus_key_t *keys) {
+static uint32_t slow_feed(int slot, const nodus_key_t *keys) {
     kad_counters_t c;
     kad_node_counters(kad_host_node(dht_of()), &c);
     uint64_t started = c.lookups[KAD_FOR_GET];
     uint32_t reader = client_get(READER, keys, 1);
-    client_get_as(slot, ++g_feed_txn, keys, KAD_CW_MAX_GETS);
+    uint32_t frame = client_get_as(slot, ++g_feed_txn, keys, KAD_CW_MAX_GETS);
     UNTIL(reads_through(started));
     UNTIL(answer(READER, reader, 0));
     CHECK(answer(READER, reader, 0)->kind == GOT_GET &&
           answer(READER, reader, 0)->code == KAD_GET_FOUND);
     pumps(10);
+    return frame;
 }
 
 /** A feed after which the host holds exactly `frames` frames of answers, and has
  *  ended no session. The first call measures the frame. */
-static void slow_hold(int slot, const nodus_key_t *keys, int frames) {
+static uint32_t slow_hold(int slot, const nodus_key_t *keys, int frames) {
     kad_host_t *dht = dht_of();
-    slow_feed(slot, keys);
+    uint32_t frame = slow_feed(slot, keys);
     if (g_frame == 0) {
         CHECK(frames == 1 && kad_host_held(dht) > KAD_CW_MAX_GETS *
                                                       (uint64_t)BIG_BODY);
@@ -790,6 +796,7 @@ static void slow_hold(int slot, const nodus_key_t *keys, int frames) {
     }
     CHECK(kad_host_held(dht) == (uint64_t)frames * g_frame);
     CHECK(client_ends() == g_ends);
+    return frame;
 }
 
 /** The feed before this put the sum past the half: exactly the session on `slot`
@@ -860,14 +867,14 @@ static void slow_body(void) {
     slow_hold(21, keys, 4);
     slow_hold(22, keys, 5);             /* 20: 2 F, 21: 2 F, 22: 1 F         */
     slow_feed(23, keys);                /* past the half                     */
-    slow_ends(20, 4);                   /* equal amounts: the lowest slot    */
+    slow_ends(20, 4);                   /* began first (20 and 21 hold 2 F)  */
     /* Its slot takes a new session of the same client, and that works. */
     client_open(20);
     CHECK(get_wait(20, &keys[0]).code == KAD_GET_FOUND);
     g_slow[20] = true;
     slow_hold(21, keys, 5);             /* 21: 3 F, 22: 1 F, 23: 1 F         */
     slow_feed(20, keys);                /* past the half again               */
-    slow_ends(21, 3);                   /* the largest holder, not the lowest */
+    slow_ends(21, 3);                   /* began before 22, 23 and the new 20 */
     client_close(20);
     client_close(22);
     client_close(23);
@@ -883,16 +890,59 @@ static void slow_body(void) {
     for (int s = 30; s < 35; s++)
         slow_hold(s, keys, s - 29);     /* 5 F: one frame each               */
     slow_feed(33, keys);                /* 33 holds 2 F, the others 1 F      */
-    slow_ends(33, 4);                   /* the largest, though not the lowest */
-    slow_hold(35, keys, 5);
-    slow_feed(36, keys);                /* six sessions of 1 F each          */
-    slow_ends(30, 5);                   /* equal amounts: the lowest slot    */
-    client_open(33);
-    CHECK(get_wait(33, &keys[0]).code == KAD_GET_FOUND);
-    for (int s = 31; s < 37; s++)       /* 30 was ended; 33 is the new one   */
+    slow_ends(30, 5);                   /* began first, though 33 holds more */
+    slow_feed(35, keys);
+    slow_ends(31, 5);
+    slow_feed(36, keys);
+    slow_ends(32, 5);                   /* 33 (2 F) and 34, 35, 36 are left  */
+    client_open(30);                    /* an ended slot takes a new session */
+    CHECK(get_wait(30, &keys[0]).code == KAD_GET_FOUND);
+    for (int s = 33; s < 37; s++)       /* 30 is the new one; 31, 32 ended   */
         client_close(s);
+    client_close(30);
     UNTIL(kad_host_held(dht) == 0);
-    CHECK(g_ends == 4);
+
+    /* The order of holders. 50, 51, 52 begin in that order with 1 F each. 50
+     * takes one answer (a part): it stays the oldest. 51 takes everything and
+     * asks again: it is the youngest of the three. Then 53, which begins last,
+     * comes to hold the most (3 F against about 1 F each) when the half is
+     * passed: the one ended is 50, not 53. The next time it is 52: not 51, which
+     * began again, and not 53, which holds more. 53 is never ended, and reads. */
+    for (int s = 50; s < 54; s++) {
+        client_open(s);
+        g_slow[s] = true;
+    }
+    uint32_t t50 = slow_hold(50, keys, 1);
+    slow_hold(51, keys, 2);
+    slow_hold(52, keys, 3);
+    uint64_t part = answer(50, t50, 0)->len;
+    g_given[50] -= part;
+    pumps(30);
+    CHECK(kad_host_held(dht) == 3 * g_frame - part);
+    g_slow[51] = false;
+    pumps(60);
+    CHECK(kad_host_held(dht) == 2 * g_frame - part);
+    g_slow[51] = true;
+    g_given[51] = 0;
+    slow_feed(51, keys);
+    CHECK(kad_host_held(dht) == 3 * g_frame - part);
+    slow_feed(53, keys);
+    CHECK(kad_host_held(dht) == 4 * g_frame - part);
+    slow_feed(53, keys);
+    CHECK(kad_host_held(dht) == 5 * g_frame - part);
+    CHECK(client_ends() == g_ends);
+    slow_feed(53, keys);                /* past the half: 53 holds 3 F       */
+    slow_ends(50, 5);                   /* the oldest, which gave back a part */
+    slow_feed(53, keys);                /* past it again                     */
+    slow_ends(52, 5);                   /* 51 (1 F, began again) is left      */
+    g_slow[53] = false;                 /* 53 reads: all its answers come    */
+    CHECK(get_wait(53, &keys[0]).code == KAD_GET_FOUND);
+    pumps(60);
+    CHECK(kad_host_held(dht) == g_frame);
+    client_close(51);
+    client_close(53);
+    UNTIL(kad_host_held(dht) == 0);
+    CHECK(g_ends == 7);
     client_close(READER);
 }
 

@@ -72,6 +72,11 @@ typedef struct {
     answer_t   *head, *tail;
     bool        ending;         /* ended for its answers (client_end); the
                                  * host's report of the end has not come    */
+    uint64_t    hold;           /* its place in the order in which clients
+                                 * began to hold untaken answers; 0: it holds
+                                 * none (hold_note)                         */
+    uint64_t    hold_ms;        /* the module's clock when it began; for the
+                                 * log only                                 */
 } client_t;
 
 typedef struct {
@@ -101,6 +106,8 @@ struct kad_host {
     client_t         client[NODUS_MAX_SESSIONS];
     uint64_t         last_number;       /* of sids of `in` and of conns     */
     uint64_t         held;
+    uint64_t         holds;             /* last place given to a client that
+                                         * began to hold (client_t.hold)     */
 
     named_t          named[KAD_NAME_WAITS];
     int              named_count;
@@ -315,6 +322,21 @@ static void client_send(kad_host_t *h, const client_t *c, const uint8_t *frame,
                       "handed over", (int)(c - h->client));
 }
 
+/* Keep the client's place in the order of holders right after its bytes
+ * changed. It gets the next place when it begins to hold (0 to more than 0) and
+ * loses it when it holds nothing; taking a part changes nothing. The place is a
+ * counter, not a time: the clock may stand still or go back between two
+ * answers, and a place is never equal to another. The time is only noted for the
+ * log. */
+static void hold_note(kad_host_t *h, client_t *c) {
+    if (c->under_way + c->waiting == 0) {
+        c->hold = 0;
+    } else if (c->hold == 0) {
+        c->hold = ++h->holds;
+        c->hold_ms = now(h).ms;
+    }
+}
+
 /* What the client has taken since. */
 static void client_look(kad_host_t *h, client_t *c) {
     if (c->under_way == 0)
@@ -323,6 +345,7 @@ static void client_look(kad_host_t *h, client_t *c) {
     if (left < c->under_way) {
         h->held -= c->under_way - left;
         c->under_way = left;
+        hold_note(h, c);
     }
 }
 
@@ -344,6 +367,7 @@ static void client_flow(kad_host_t *h, client_t *c) {
             h->held -= a->len;      /* the host ends that session           */
         free(a);
     }
+    hold_note(h, c);
 }
 
 static void client_reset(kad_host_t *h, client_t *c, uint64_t gen) {
@@ -368,8 +392,10 @@ static void client_end(kad_host_t *h, client_t *c) {
     uint64_t conn = c->conn;
     uint64_t bytes = c->under_way + c->waiting;
 
-    QGP_LOG_WARN(LOG_TAG, "client slot %d is ended: it holds %llu bytes of "
-                 "answers it has not taken", o.slot, (unsigned long long)bytes);
+    QGP_LOG_WARN(LOG_TAG, "client slot %d is ended: it has held answers it has "
+                 "not taken for %llu ms, now %llu bytes", o.slot,
+                 (unsigned long long)(now(h).ms - c->hold_ms),
+                 (unsigned long long)bytes);
     while (c->head) {
         answer_t *a = c->head;
         c->head = a->next;
@@ -378,6 +404,7 @@ static void client_end(kad_host_t *h, client_t *c) {
     c->tail = NULL;
     h->held -= bytes;
     c->under_way = c->waiting = 0;
+    hold_note(h, c);
     c->conn = 0;
     c->ending = true;
     if (conn != 0) {
@@ -388,9 +415,14 @@ static void client_end(kad_host_t *h, client_t *c) {
 }
 
 /* The answers clients have not taken, all together, within their half of L25:
- * while they are not, the session that holds the most of them is ended, the
- * lowest slot among equal amounts. Chosen again from the state as it is after
- * every end. true: a session was ended. */
+ * while they are not, the session that has held untaken answers without a
+ * break for the longest time is ended: the lowest place in the order of
+ * hold_note. The amount does not choose, so a client that is reading a large
+ * page is not ended before the small holders that began earlier. It can still be
+ * ended when those are gone, it has not taken everything yet and clients that
+ * began after it fill the room. Places are never equal, so no tie rule is
+ * needed. Chosen again from the state as it is after every end. true: a session
+ * was ended. */
 static bool curb(kad_host_t *h) {
     bool ended = false;
 
@@ -399,18 +431,15 @@ static bool curb(kad_host_t *h) {
     for (int i = 0; i < NODUS_MAX_SESSIONS; i++)
         client_look(h, &h->client[i]);      /* what was taken is not counted */
     while (h->held > KAD_HOST_UNTAKEN_ROOM) {
-        client_t *most = NULL;
-        uint64_t most_bytes = 0;
+        client_t *oldest = NULL;
         for (int i = 0; i < NODUS_MAX_SESSIONS; i++) {
-            uint64_t bytes = h->client[i].under_way + h->client[i].waiting;
-            if (bytes > most_bytes) {
-                most = &h->client[i];
-                most_bytes = bytes;
-            }
+            client_t *c = &h->client[i];
+            if (c->hold != 0 && (!oldest || c->hold < oldest->hold))
+                oldest = c;
         }
-        if (!most)
+        if (!oldest)
             break;              /* cannot be: held is the sum of these      */
-        client_end(h, most);
+        client_end(h, oldest);
         ended = true;
     }
     return ended;
@@ -489,6 +518,7 @@ static void own_get_done(void *ctx, uint64_t conn, uint64_t req,
 
     if (!c)
         return;
+    client_look(h, c);      /* a client that took everything begins again   */
     answer_t *a = get_frame(txn, index, res);
     if (!a) {
         kad_get_result_t none;          /* every get is answered            */
@@ -505,6 +535,7 @@ static void own_get_done(void *ctx, uint64_t conn, uint64_t req,
     c->tail = a;
     c->waiting += a->len;
     h->held += a->len;
+    hold_note(h, c);
     client_flow(h, c);
 }
 

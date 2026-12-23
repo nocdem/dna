@@ -45,10 +45,17 @@
  * KAD_HOST_UNTAKEN_ROOM, the other 64 MiB, and not against the node's half, so
  * it never keeps a read from starting.
  * When the answers of all clients together pass that half, the session that
- * holds the most of them (equal amounts: the lowest slot) is ended through
- * close_origin, and so on until the sum is within the half. Nothing about its
- * progress, identity or age is asked: the bytes are the bound. One WARN line
- * names each session ended. The end is done where the outermost call of this
+ * has held untaken answers without a break for the longest time is ended
+ * through close_origin, and so on until the sum is within the half. A client
+ * begins to hold when its untaken bytes go from 0 to more than 0 and stops when
+ * they are 0 again; taking a part does not make it younger, taking everything
+ * and asking again does. The order is a counter of who began first (not the
+ * clock, which may stand still), so there are no equal places. The amount does
+ * not choose: a client reading a large page is not ended before the holders
+ * that began earlier, however little each holds. Progress is not asked: one that
+ * has not taken everything yet can be ended when it is the oldest that is left.
+ * One WARN line (slot, how long it held, bytes) names each session
+ * ended. The end is done where the outermost call of this
  * module leaves, never from inside a call of the node (settle), because
  * close_origin may report the end at once (kad_host_session_closed).
  *
