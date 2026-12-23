@@ -111,7 +111,9 @@
  *      `< INT64_MAX) {` (nobody is closed); `cmt_p2p_switch_is_dialing(&h->sw,
  *      na->id)` to `true` (a failed dial keeps its place); in holder_dial
  *      `h->n_holders >= places` to `0`; `nodus_p2p_host_has_peer(h, na.id)`
- *      there to `0` (the connection that was there: the dial is refused).
+ *      there to `0` (the connection that was there: the dial is refused);
+ *      in holders_tick delete `!cmt_p2p_peer_is_persistent(peer) &&` (the
+ *      persistent peer is closed and not dialed again).
  *  K10 cmt_p2p_switch.c num_peers: `sw->peer_class != NULL` -> `0`; the
  *      inbound side of the same rule is in K3: `sw->peer_class == NULL &&`
  *      in accept_one -> `1 &&` (the members do not all get in).
@@ -1240,6 +1242,18 @@ static int run_k8(const char *root, const uint8_t chain[32])
     CHECK(nodus_p2p_host_holder_dial(&N[K8_M].h, s2) == 0 && N[K8_M].h.n_holders == 1,
           "K8: a dial to an address nobody listens on");
     CHECK(drive(pred_k8_no_holder, NULL, NULL, NULL), "K8: its place is free at once");
+    /* a persistent peer that a holder dial connected gives its place back and
+     * stays connected: a graceful stop would not be followed by a new dial */
+    N[K8_M].h.budget.holder_idle_ns = 300LL * 1000 * 1000;
+    str_of(K8_H2, s2);
+    one = s2;
+    CHECK(cmt_p2p_switch_add_persistent_peers(&N[K8_M].h.sw, &one, 1) == CMT_P2P_ERR_NONE &&
+          nodus_p2p_host_holder_dial(&N[K8_M].h, s2) == 0 && N[K8_M].h.n_holders == 1,
+          "K8: a holder dial to a persistent peer");
+    CHECK(drive(pred_peer, &p2, NULL, NULL) && drive(pred_k8_no_holder, NULL, NULL, NULL),
+          "K8: connected, and its place is free after the idle time");
+    CHECK(spin_ms(700, NULL, NULL) && nodus_p2p_host_has_peer(&N[K8_M].h, N[K8_H2].sid),
+          "K8: and the persistent peer is still connected");
 out:
     return rc;
 }

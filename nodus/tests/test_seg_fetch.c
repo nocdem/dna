@@ -78,6 +78,16 @@
  *               (12 here). And the dials outlive a segment: after an unbind and
  *               a bind the same number is counted. Break: in
  *               nodus_seg_fetch_bind clear the dial table → 0.
+ *  stale        segments that end while their dials are under way: a dead dial
+ *               gives its place back after NODUS_SEG_FETCH_DIAL_WAIT_MS, one
+ *               that ended in a connection keeps it; with 96 holders in 12
+ *               segments every one is still dialled although the table has 64
+ *               slots. Breaks: in dials_open count D_DIALLING without its time
+ *               → no holder of the second segment is dialled; in ours_refresh
+ *               drop the `dialling` branch → 8 dials beside the connection; in
+ *               dial_get drop `stale` → the last segments are passed over.
+ *               Falsely: a host that ends the dials itself (this one never
+ *               does).
  *  full         (package 5 step 2, "the two counts of 8") the dial row answers
  *               NODUS_SEG_FETCH_DIAL_FULL — the host's places are taken: the
  *               holder stays idle and is looked at again each time the cursor
@@ -270,7 +280,7 @@ static int arr_hash_at(void *ctx, uint64_t h, uint8_t out[64]) {
 
 typedef enum { B_GOOD = 0, B_REFUSE, B_SHAPE, B_BADPIECE, B_SILENT } behave_t;
 
-#define NP 24
+#define NP 100
 typedef struct {
     char     id[NODUS_SEG_FETCH_PEER_ID_CAP];
     uint8_t  fp[64];
@@ -1022,6 +1032,61 @@ static int t_eight(void) {
     return 0;
 }
 
+/* ══ stale ═══════════════════════════════════════════════════════════════ */
+
+/* The next segment: the same client and build, `n` other holders from `first`. */
+static void next_segment(cl_t *c, int first, int n) {
+    nodus_seg_fetch_unbind(c->f);
+    for (int j = 0; j < 16; j++) W.hold[0][j] = j < n ? first + j : -1;
+    nodus_seg_fetch_bind(c->f, c->b);
+}
+
+static unsigned dials_of(int first, int n) {
+    unsigned d = 0;
+    for (int i = first; i < first + n; i++) d += W.p[i].dials;
+    return d;
+}
+
+/* A segment ends while dials are under way: nobody looks at them again. They
+ * must not hold a place for ever, nor a slot of the table. */
+static int t_stale(void) {
+    cl_t c;
+    world_reset();
+    W.have_dial = W.have_used = 1;
+    for (int i = 0; i < 96; i++) {
+        const int h = add_peer(0, B_GOOD);
+        CHECK(h == i, "a holder");
+        W.p[h].never_connects = 1;
+    }
+    for (int i = 0; i < 8; i++) hold(0, i);
+    world_start();
+    CHECK(cl_open(&c, "stale") == 0, "client");
+    tick(&c, 0, 0);
+    CHECK(dials_of(0, 8) == 8 && nodus_seg_fetch_dials_open(c.f) == 8, "8 dials for the first segment");
+    next_segment(&c, 8, 8);
+    tick(&c, 1000, 0);
+    CHECK(dials_of(8, 8) == 0, "their places are taken while their wait runs");
+    /* one of them comes up although its segment is done: that one counts on */
+    W.p[0].never_connects = 0;
+    W.p[0].dialled_at = W.now - 1000;
+    host_advance();
+    CHECK(W.p[0].connected, "a dial of the first segment ended in a connection");
+    for (int i = 0; i < 20 && dials_of(8, 8) == 0; i++) tick(&c, 1000, 0);
+    CHECK(dials_of(8, 8) == 7 && nodus_seg_fetch_dials_open(c.f) == 8,
+          "the 7 dead dials gave their places back, the connection keeps its own");
+    CHECK(dials_of(0, 8) == 8, "and nobody of the first segment is dialled again");
+    /* segment after segment, every dial dead: more holders than the table has
+     * slots (64), each must still be dialled */
+    W.p[0].connected = W.p[0].opened_for_fetch = 0;
+    for (int s = 2; s < 12; s++) {
+        next_segment(&c, 8 * s, 8);
+        for (int i = 0; i < 20 && dials_of(8 * s, 8) < 8; i++) tick(&c, 1000, 0);
+        CHECK(dials_of(8 * s, 8) == 8, "all 8 holders of the next segment are dialled");
+    }
+    cl_close(&c);
+    return 0;
+}
+
 /* ══ full ════════════════════════════════════════════════════════════════ */
 
 /* The host answers FULL: no place for another fetch connection. */
@@ -1324,7 +1389,8 @@ int main(void) {
             { "timeout", t_timeout },   { "dial", t_dial },
             { "alone", t_alone },
             { "record", t_record },     { "neverends", t_neverends },
-            { "eight", t_eight },       { "full", t_full },
+            { "eight", t_eight },       { "stale", t_stale },
+            { "full", t_full },
             { "slowround", t_slowround },
             { "ours", t_ours },         { "idle", t_idle },
             { "unbound", t_unbound },   { "hashlist", t_hashlist },
