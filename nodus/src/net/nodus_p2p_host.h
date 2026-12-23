@@ -599,10 +599,18 @@ int  nodus_p2p_host_set_dial_list(nodus_p2p_host_t *h, const char *const *addrs,
  * pinned peer is only forgotten, never closed). A dial that failed gives its
  * place back at once. A peer that is connected already, or that something
  * else is dialing, was not opened for fetching: 0 is returned, it takes no
- * place and is not closed for being idle. @return 0; -1 when the budget has
- * no holder places, they are full, the entry is bad or the dial was refused
- * (another peer connected from the same address counts as refused).
+ * place and is not closed for being idle.
+ * @return 0 (a dial started, or the address is held or connected already);
+ * NODUS_P2P_HOLDER_FULL when the places are full; -1 when the budget has no
+ * holder places, the entry is bad or the dial was refused (another peer
+ * connected from the same address counts as refused).
+ * THE PLACES ARE FULL has its own answer: the address is no worse for it, so
+ * the caller must not take it for a wrong one (no record request, no long
+ * wait); a place is free again once a holder has had no request for
+ * holder_idle_ns. (Package 5, step 2: nodus/src/storage/nodus_seg_fetch_p2p.c
+ * is the caller and maps it to NODUS_SEG_FETCH_DIAL_FULL.)
  */
+#define NODUS_P2P_HOLDER_FULL (-2)
 int  nodus_p2p_host_holder_dial(nodus_p2p_host_t *h, const char *addr);
 void nodus_p2p_host_holder_touch(nodus_p2p_host_t *h, const char *peer_id);
 

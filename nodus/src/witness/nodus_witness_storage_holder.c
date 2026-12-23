@@ -58,6 +58,9 @@ struct nodus_sthold_rt {
     /* the fetch client (storage/nodus_seg_fetch.h): created at the first
      * job that fetches, bound to the open build while the job fetches */
     nodus_seg_fetch_t *fetch;
+    /* the 4004 host's dial / record / used rows for it (set by
+     * nodus_witness_p2p_poll; NULL = only connected peers are asked) */
+    nodus_seg_fetch_p2p_t *fetchp;
 };
 
 static int64_t mono_ms(void) {
@@ -388,9 +391,10 @@ static void assign(nodus_witness_t *w, struct nodus_sthold_rt *rt,
 /* The fetch client is nodus/src/storage/nodus_seg_fetch.c (header "THE
  * FETCH CLIENT"). These are its rows: what only a full node knows — the
  * holders from the committed assignment rows, the 4004 host's connected
- * peers, the send on 0x73. The dial / record / used rows stay UNSET here:
- * the full node fetches from the peers it is connected to, as before (a
- * second step connects the host's dial rows). */
+ * peers, the send on 0x73. The dial / record / used rows come from the
+ * host's adapter (nodus_seg_fetch_p2p.h) when the runtime has it
+ * (nodus_witness_sthold_set_fetch_p2p); without it they stay UNSET and the
+ * full node fetches from the peers it is connected to, as before. */
 
 /* H of the tip now (the epoch the assignment is read at). @return 0 / -1 */
 static int epoch_now(nodus_witness_t *w, uint64_t *H) {
@@ -481,9 +485,10 @@ static bool enter_fetch(nodus_witness_t *w, struct nodus_sthold_rt *rt,
         host.peer_count = row_peer_count;
         host.peer_id = row_peer_id;
         host.connected = row_connected;
-        host.send = row_send;               /* dial, ask_record, used: unset */
+        host.send = row_send;               /* dial, ask_record, used: below */
         rt->fetch = nodus_seg_fetch_new(&host, me);
         if (!rt->fetch) return false;
+        if (rt->fetchp) nodus_seg_fetch_p2p_attach(rt->fetchp, rt->fetch);
     }
     nodus_seg_fetch_bind(rt->fetch, rt->job);
     rt->mode = JOB_FETCH;
@@ -661,6 +666,19 @@ void nodus_witness_sthold_tick(nodus_witness_t *w) {
 
     if (rt->mode == JOB_FETCH)
         fetch_event(rt, nodus_seg_fetch_tick(rt->fetch, now));
+}
+
+void nodus_witness_sthold_set_fetch_p2p(nodus_witness_t *w,
+                                        nodus_seg_fetch_p2p_t *a) {
+    struct nodus_sthold_rt *rt;
+    if (!w || !w->sthold) return;            /* never creates the runtime */
+    rt = w->sthold;
+    if (rt->fetchp == a) return;
+    rt->fetchp = a;
+    if (rt->fetch) {
+        if (a) nodus_seg_fetch_p2p_attach(a, rt->fetch);
+        else nodus_seg_fetch_p2p_detach(rt->fetch);
+    }
 }
 
 void nodus_witness_sthold_free(nodus_witness_t *w) {

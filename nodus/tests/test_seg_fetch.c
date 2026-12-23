@@ -75,7 +75,26 @@
  *               when two of the dialled connections close, two more dials
  *               are started, no more. Break: `>=` to `>` in dial_service's
  *               count test → 9 dials. Falsely: fewer holders than the cap
- *               (12 here).
+ *               (12 here). And the dials outlive a segment: after an unbind and
+ *               a bind the same number is counted. Break: in
+ *               nodus_seg_fetch_bind clear the dial table → 0.
+ *  full         (package 5 step 2, "the two counts of 8") the dial row answers
+ *               NODUS_SEG_FETCH_DIAL_FULL — the host's places are taken: the
+ *               holder stays idle and is looked at again each time the cursor
+ *               passes, NO record request is made for it, nobody else waits;
+ *               the only holder is looked at again after 7 s, not after the
+ *               30 s of a round without anyone; when the answer becomes
+ *               UNDERWAY it is dialled and served. Break: in dial_start drop
+ *               the `DIAL_FULL` branch → the answer is taken like CANNOT and a
+ *               record is asked for. Falsely: a record row that always fails
+ *               (this one counts its calls).
+ *  ours         a connection the host did not open for fetching (so it is never
+ *               closed for idleness) is counted among the 8 only while a request
+ *               went to it within NODUS_SEG_FETCH_IDLE_MS: counted at 58 s,
+ *               not at 62 s although still connected. Break: in ours_refresh drop
+ *               the `now - d->since >= NODUS_SEG_FETCH_IDLE_MS` test → still
+ *               counted at 62 s. Falsely: a host that closes it anyway (this one
+ *               has opened_for_fetch = 0).
  *  idle         the `used` row is called after every request that leaves, with
  *               the time, and only then; the host closes a connection that was
  *               opened for fetching after NODUS_SEG_FETCH_IDLE_MS without it
@@ -84,6 +103,12 @@
  *               of `used` after a send → the host closes a busy connection
  *               (the case checks the connection stays open while requests go
  *               to it).
+ *  slowround    a peer that says nothing makes a round last 10 s, longer than a
+ *               record request and a dial: the holder is dialled at the end of
+ *               that round and asked at the end of the next, not 30 s after
+ *               each (about 20 s in all, not 80); and with no place for a
+ *               dial the round's end waits as before (no busy loop). Break:
+ *               `return false;` as the first statement of dial_due.
  *  unbound      a module that is not bound drops every answer (0, no event),
  *               a message that does not decode answers -1 (also unbound), a
  *               request-kind message answers -1. Break: delete the `!f->b`
@@ -431,17 +456,19 @@ static unsigned open_now(void) {
         if (W.p[i].opened_for_fetch && W.p[i].connected) n++;
     return n;
 }
-static int h_dial(void *c, const uint8_t fp[64]) {
+static int h_dial(void *c, const uint8_t fp[64], int64_t now) {
     int i = fp_index_of(fp);
     (void)c;
+    if (now != W.now) return NODUS_SEG_FETCH_DIAL_CANNOT;     /* the row gets the time */
     if (i < 0) return NODUS_SEG_FETCH_DIAL_CANNOT;
     W.p[i].dials++;
     if (W.p[i].dial_result == NODUS_SEG_FETCH_DIAL_UNDERWAY) W.p[i].dialled_at = W.now;
     return W.p[i].dial_result;
 }
-static int h_record(void *c, const uint8_t fp[64]) {
+static int h_record(void *c, const uint8_t fp[64], int64_t now) {
     int i = fp_index_of(fp);
     (void)c;
+    if (now != W.now) return 0;
     if (i < 0 || !W.have_record) return 0;
     W.p[i].records++;
     if (W.record_gives_address) W.p[i].dial_result = NODUS_SEG_FETCH_DIAL_UNDERWAY;
@@ -801,6 +828,48 @@ static int t_alone(void) {
     return 0;
 }
 
+/* ══ slowround ═══════════════════════════════════════════════════════════ */
+
+static int t_slowround(void) {
+    cl_t c;
+    int a, s;
+    int64_t t0;
+    unsigned r0;
+    world_reset();
+    W.have_dial = W.have_record = W.have_used = 1;
+    a = add_peer(0, B_GOOD);
+    s = add_peer(1, B_SILENT);
+    W.p[a].dial_result = NODUS_SEG_FETCH_DIAL_NO_ADDRESS;    /* its record brings it */
+    W.record_gives_address = 1;
+    hold(0, a);
+    world_start();
+    CHECK(cl_open(&c, "slowround") == 0, "client");
+    t0 = W.now;
+    for (int i = 0; i < 900 && W.p[a].requests == 0; i++) tick(&c, 100, 3);
+    CHECK(W.p[a].requests > 0, "the holder is asked (bounded wait)");
+    CHECK(W.now - t0 <= 2 * NODUS_STFETCH_TIMEOUT_MS + 1000,
+          "after the two rounds the silent peer takes, with no 30 s between");
+    CHECK(W.p[s].requests == 2, "the silent peer was asked once in each");
+    cl_close(&c);
+
+    /* the holder's next step is due, but every place is taken: no new round
+     * before the wait (a busy loop would ask the refusing peer again and again) */
+    world_reset();
+    W.have_dial = W.have_record = W.have_used = 1;
+    a = add_peer(0, B_GOOD);
+    s = add_peer(1, B_REFUSE);
+    W.p[a].dial_result = NODUS_SEG_FETCH_DIAL_FULL;
+    hold(0, a);
+    world_start();
+    CHECK(cl_open(&c, "slowround2") == 0, "client");
+    for (int i = 0; i < 20; i++) tick(&c, 100, 3);
+    r0 = W.p[s].requests;
+    for (int i = 0; i < 40; i++) tick(&c, 100, 3);
+    CHECK(r0 == 1 && W.p[s].requests == 1, "no place: the round's end waits, the peer is asked once");
+    cl_close(&c);
+    return 0;
+}
+
 /* ══ record ══════════════════════════════════════════════════════════════ */
 
 static int t_record(void) {
@@ -942,6 +1011,107 @@ static int t_eight(void) {
         CHECK(after - before == 2, "the two freed places were used for exactly two new dials");
     }
     CHECK(W.max_open_seen <= 8, "the host never saw more than 8 open");
+    {   /* the next segment (the same client): the open dials count there too */
+        const size_t open = nodus_seg_fetch_dials_open(c.f);
+        nodus_seg_fetch_unbind(c.f);
+        nodus_seg_fetch_bind(c.f, c.b);
+        CHECK(open > 0 && nodus_seg_fetch_dials_open(c.f) == open,
+              "the dials of the segment before are still counted");
+    }
+    cl_close(&c);
+    return 0;
+}
+
+/* ══ full ════════════════════════════════════════════════════════════════ */
+
+/* The host answers FULL: no place for another fetch connection. */
+static int t_full(void) {
+    cl_t c;
+    int h, x;
+    int64_t t0;
+    unsigned d0;
+    world_reset();
+    W.have_dial = W.have_record = W.have_used = 1;
+    h = add_peer(0, B_GOOD);
+    x = add_peer(1, B_GOOD);
+    W.p[h].dial_result = NODUS_SEG_FETCH_DIAL_FULL;
+    W.p[x].pat = 'a';                        /* the cursor passes the holder at every round */
+    hold(0, h);
+    world_start();
+    CHECK(cl_open(&c, "full") == 0, "client");
+    for (int i = 0; i < 30; i++) tick(&c, 1000, 3);
+    CHECK(W.p[h].dials >= 2, "the holder is looked at again and again while the places are full");
+    CHECK(W.p[h].records == 0, "a full place count is no wrong address: NO record request");
+    CHECK(W.p[x].requests > 20, "and nobody else waited for it");
+    /* a place is free: the very next look dials it and it is served */
+    W.p[h].dial_result = NODUS_SEG_FETCH_DIAL_UNDERWAY;
+    W.p[h].dial_delay_ms = 500;
+    for (int i = 0; i < 60 && W.p[h].requests == 0; i++) tick(&c, 1000, 3);
+    CHECK(W.p[h].requests > 0 && W.p[h].records == 0,
+          "as soon as a place is free the holder is dialled and served (bounded wait)");
+    cl_close(&c);
+
+    /* the only holder, places full: looked at again after the dial bound (7 s),
+     * not after the 30 s of a round without anyone */
+    world_reset();
+    W.have_dial = W.have_record = W.have_used = 1;
+    h = add_peer(0, B_GOOD);
+    W.p[h].dial_result = NODUS_SEG_FETCH_DIAL_FULL;
+    hold(0, h);
+    world_start();
+    CHECK(cl_open(&c, "full2") == 0, "client");
+    t0 = W.now;
+    tick(&c, 0, 0);
+    d0 = W.p[h].dials;
+    CHECK(d0 == 1, "looked at once");
+    while (W.now - t0 < NODUS_SEG_FETCH_DIAL_WAIT_MS - 100) tick(&c, 100, 3);
+    CHECK(W.p[h].dials == d0, "not again before the bound");
+    while (W.now - t0 < NODUS_SEG_FETCH_DIAL_WAIT_MS + 200) tick(&c, 100, 3);
+    CHECK(W.p[h].dials == d0 + 1 && W.p[h].records == 0,
+          "again after 7 s, still no record request");
+    cl_close(&c);
+    return 0;
+}
+
+/* ══ ours ════════════════════════════════════════════════════════════════ */
+
+/* A connection of the module's list that the host did not open for fetching
+ * (a pinned validator that is a holder too, one the switch redialled) is
+ * never closed by the host for being idle; the module counts it only while a
+ * request went to it within NODUS_SEG_FETCH_IDLE_MS, so it cannot hold one of
+ * the 8 places for ever. */
+static int t_ours(void) {
+    cl_t c;
+    int a, x;
+    int64_t t_last;
+    world_reset();
+    W.have_dial = W.have_used = 1;
+    a = add_peer(0, B_GOOD);
+    x = add_peer(1, B_GOOD);
+    W.p[a].dial_delay_ms = 500;
+    W.p[x].pat = 'a';                       /* the cursor comes round to A            */
+    hold(0, a);
+    world_start();
+    CHECK(cl_open(&c, "ours") == 0, "client");
+    for (int i = 0; i < 100 && W.p[a].requests < 2; i++) tick(&c, 100, 3);
+    CHECK(W.p[a].requests >= 2 && W.p[a].connected, "A dialled and served");
+    CHECK(nodus_seg_fetch_dials_open(c.f) == 1, "counted: one of the 8");
+    W.p[a].opened_for_fetch = 0;            /* the host does not close it             */
+    W.p[a].mode = B_REFUSE;                 /* A refuses once, the cursor moves on …  */
+    W.p[x].pat = 0;                         /* … to x, which then serves for good     */
+    {
+        const unsigned before = W.p[x].requests;
+        for (int i = 0; i < 100 && W.p[x].requests < before + 5; i++) tick(&c, 100, 3);
+        CHECK(W.p[x].requests >= before + 5, "requests go to x now (bounded wait)");
+    }
+    t_last = W.p[a].last_used;
+    CHECK(t_last > 0, "A's last use is known");
+    while (W.now - t_last < NODUS_SEG_FETCH_IDLE_MS - 2000) tick(&c, 1000, 3);
+    CHECK(nodus_seg_fetch_dials_open(c.f) == 1, "still counted before the idle time");
+    while (W.now - t_last < NODUS_SEG_FETCH_IDLE_MS + 2000) tick(&c, 1000, 3);
+    CHECK(W.p[a].connected, "the connection is still there (the host never closes it)");
+    CHECK(nodus_seg_fetch_dials_open(c.f) == 0,
+          "and no longer counted among the 8 after 60 s without a request");
     cl_close(&c);
     return 0;
 }
@@ -1154,7 +1324,9 @@ int main(void) {
             { "timeout", t_timeout },   { "dial", t_dial },
             { "alone", t_alone },
             { "record", t_record },     { "neverends", t_neverends },
-            { "eight", t_eight },       { "idle", t_idle },
+            { "eight", t_eight },       { "full", t_full },
+            { "slowround", t_slowround },
+            { "ours", t_ours },         { "idle", t_idle },
             { "unbound", t_unbound },   { "hashlist", t_hashlist },
             { "filedecision", t_filedecision },
         };

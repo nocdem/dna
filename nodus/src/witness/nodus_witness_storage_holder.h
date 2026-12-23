@@ -56,12 +56,24 @@
  *   Implemented by the portable module nodus/src/storage/nodus_seg_fetch.*
  *   (the light node uses it too); this file supplies its rows (holders from
  *   the committed assignment, the 4004 host's peers, the send on 0x73) and
- *   keeps the job, the tick and the publish. Unchanged behaviour, proven by
- *   test_holder_trace. The text below is its contract as before.
+ *   keeps the job, the tick and the publish. Proven by test_holder_trace:
+ *   without the optional rows the behaviour is the one before the module.
+ *   THE OPTIONAL ROWS (package 5, step 2; plan 9 D-7 said that the full node
+ *   fetches only from peers it happens to be connected to — that is the case
+ *   WITHOUT them): when the 4004 host's adapter
+ *   (storage/nodus_seg_fetch_p2p.h) has been given to this runtime
+ *   (nodus_witness_sthold_set_fetch_p2p, by nodus_witness_p2p_poll), the
+ *   client also DIALS a holder that is not connected, from the signed
+ *   address record the host's address book holds, asks the validators for
+ *   that record by name when it is missing, and tells the host when a
+ *   connection was used so that the host closes an idle one after 60 s
+ *   (8 places at most). Without the adapter (no host, a test) the rows are
+ *   unset and only connected peers are asked.
  *   ONE request outstanding (one block in flight, from one peer). The
  *   peer order: the other holders of k (holders(k, H), then holders(k,
  *   H−E); their p2p ID is the hex of the REGISTERED node_fp[0..31]) that
- *   are connected, then every other connected peer — a full archive node
+ *   are connected — or, with the optional rows, dialled —, then every other
+ *   connected peer — a full archive node
  *   (EU-6, US-1) or any node whose store still has the blocks. An answer
  *   is taken only from that peer for that rq; a refusal, a chunk that
  *   fails verification or NODUS_STFETCH_TIMEOUT_MS of silence moves to
@@ -104,6 +116,7 @@
 #include "witness/nodus_witness.h"
 #include "witness/nodus_witness_storage_fetch.h"
 #include "storage/nodus_seg_fetch.h"     /* NODUS_STFETCH_TIMEOUT_MS, _RETRY_MS */
+#include "storage/nodus_seg_fetch_p2p.h" /* the dial / record rows over the host */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -173,6 +186,15 @@ void nodus_witness_sthold_tick(nodus_witness_t *w);
 int nodus_witness_sthold_on_msg(nodus_witness_t *w, const char *peer_id,
                                 const uint8_t sender_fp[64],
                                 const uint8_t *msg, size_t len);
+
+/** Give the runtime the 4004 host's fetch adapter (or take it away with
+ *  NULL): its fetch client then has the dial, record and used rows (header,
+ *  "THE OPTIONAL ROWS"). Called every pass by nodus_witness_p2p_poll with the
+ *  same pointer (that is a store and nothing more); never creates the runtime
+ *  (nothing is done before the first tick created it). Same thread as the
+ *  tick. */
+void nodus_witness_sthold_set_fetch_p2p(nodus_witness_t *w,
+                                        nodus_seg_fetch_p2p_t *a);
 
 /** Free the runtime (the witness close, before the p2p host goes); an
  *  open build is closed and its partial file kept. NULL-safe. */

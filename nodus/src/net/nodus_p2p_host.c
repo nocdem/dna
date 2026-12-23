@@ -2452,7 +2452,7 @@ int nodus_p2p_host_holder_dial(nodus_p2p_host_t *h, const char *addr)
         return 0;                           /* not opened for fetching */
     }
     if (h->n_holders >= places) {
-        return -1;                          /* the places are full */
+        return NODUS_P2P_HOLDER_FULL;       /* the places are full: not a bad address */
     }
     rc = cmt_p2p_switch_dial_peer_with_address(&h->sw, &na);
     if (rc != CMT_P2P_ERR_NONE) {
