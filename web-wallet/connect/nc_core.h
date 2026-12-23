@@ -334,11 +334,18 @@ void nc_read_one(const nc_ctx_t *ctx, const nc_addr_t *a, nc_read_t *out);
 int nc_read_owner_many(const nc_ctx_t *ctx, const nc_addr_t *addrs, size_t n,
                        nc_read_t *outs);
 
-/* Pages one nc_read_open reads at most. A group's day bucket can hold one
- * entry of up to 1 MiB for each of 64 members (nc_group.h): 64 MiB, 32 pages
- * of 2 MiB; the bound is 64 pages (128 MiB) so a full bucket is read to its
- * end (9.3a). Pages beyond it end the read UNREADABLE(TOO_LARGE), never
- * "absent". Memory is one page at a time. */
+/* Pages ONE nc_read_open call reads at most: the size of one step, not the
+ * size of a key. A group's day bucket can hold one entry of up to 1 MiB for
+ * each of 64 members (nc_group.h): 64 MiB, 32 pages of 2 MiB; the bound is 64
+ * pages (128 MiB) so such a bucket is read to its end in one call. A key can
+ * hold more than that, because anybody who knows the label of an OPEN key
+ * can write an entry under it (the contact request box of any identity, the
+ * day bucket for a holder of the group's secret). A key is therefore read in
+ * steps: after the bound the call ends UNREADABLE(TOO_LARGE), never "absent",
+ * and names the writer to continue after (nc_open_t.next); the caller's next
+ * check starts there, so no entry stays behind a page it never reaches (9.3a,
+ * "continues such a read from the returned cursor"). Memory is one page at a
+ * time. */
 #define NC_READ_MAX_PAGES 64
 
 /** One page of an OPEN read: `n` rows in writer order, strictly increasing,
@@ -359,6 +366,20 @@ typedef struct {
     size_t       rows;      /* rows handed to the callback                  */
     size_t       expired;   /* rows left out: expired by this clock         */
     bool         stopped;   /* the callback asked to stop                   */
+    bool         more;      /* the END OF THE KEY WAS NOT REACHED: after the
+                             * page bound, a page that could not be read, a
+                             * cancel or a stop. false = the end was reached
+                             * (FOUND, EMPTY, or an end with every row
+                             * expired here)                                */
+    bool         has_next;  /* `next` is set (more only)                    */
+    nodus_key_t  next;      /* the writer the next call continues AFTER: the
+                             * last writer of the last page this call handed
+                             * to the callback whole (a page the callback
+                             * stopped on is not one), or the writer the call
+                             * was given when it completed no page.
+                             * has_next false with more set: no page was
+                             * read and none was given — continue from the
+                             * beginning                                    */
 } nc_open_t;
 
 /**
@@ -369,9 +390,17 @@ typedef struct {
  * read ends the read UNREADABLE; a read that was cut short is never EMPTY.
  * `a->who` limits the read to one writer (then one page at most). The cancel
  * flag is checked before every page.
+ *
+ * `after`: the writer to continue after (NULL = from the beginning). A call
+ * that continues reads the entries of writers sorting after `after`; an EMPTY
+ * FIRST ANSWER of such a call therefore means "nothing after `after`", the
+ * end of the key, NOT an empty key (out->outcome is EMPTY, out->more false).
+ * out->more / has_next / next tell whether the end was reached and, when it
+ * was not, where the next call goes on (nc_open_t); a page that was handed
+ * to the callback is never read again by that continuation.
  */
 void nc_read_open(const nc_ctx_t *ctx, const nc_addr_t *a, nc_page_fn fn,
-                  void *user, nc_open_t *out);
+                  void *user, const nodus_key_t *after, nc_open_t *out);
 
 /** The result of one store (M5). The zero value is COULD NOT. */
 typedef struct {
@@ -590,11 +619,19 @@ typedef struct {
 } nc_requests_t;
 
 void nc_requests_clear(nc_requests_t *r);
-/** The own request box read to its end (9.3a: paged from the cursor until
- *  "more" is false). A read that was cut short is UNREADABLE (never "no
- *  requests"); `items` then holds the requests of the pages that were read:
- *  each passed its checks, there may be more. */
+/** The own request box read from the beginning, one nc_read_open step (at
+ *  most NC_READ_MAX_PAGES pages). A read that was cut short is UNREADABLE
+ *  (never "no requests"); `items` then holds the requests of the pages that
+ *  were read: each passed its checks, there may be more. out->read.more /
+ *  next say where to go on (nc_requests_fetch_from). */
 int  nc_requests_fetch(const nc_ctx_t *ctx, nc_requests_t *out);
+/** The same step continued after the writer `after` (NULL = from the
+ *  beginning): the box read in steps (9.3a) by a caller that keeps
+ *  out->read.next between its checks and passes it back, until out->read.more
+ *  is false. An EMPTY answer of a continuing step is the end of the box, not
+ *  an empty box. `items` holds the requests of THIS step only. */
+int  nc_requests_fetch_from(const nc_ctx_t *ctx, const nodus_key_t *after,
+                            nc_requests_t *out);
 
 /* ── R3: per-contact salt agreement (read, reconcile, gated publish) ── */
 

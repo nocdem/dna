@@ -102,6 +102,7 @@ import {
   bucketVersions, messageKey, orderIncoming, textProblem, nameProblem, bucketItems, pendingBuckets,
   splitPieces, checkGroup, checkKey, checkPiece, newGroup, storedGroup, GroupError
 } from './model.js';
+import { createOpenScans } from '../open-scan.js';
 
 const HEX128 = /^[0-9a-f]{128}$/;
 const BUCKET_ITEMS_MAX = 100;              // bytes item 5: <= 100 items per sender per day
@@ -134,7 +135,14 @@ export function createGroupsEngine(deps) {
   const seen = new Set();                  // messageKey of every stored message
   const notes = new Map();                 // gid -> the last check's plain-words note (memory only)
   const lastRead = new Map();              // gid -> highest local seq shown (this session)
-  let sending = false;                     // a group send is being kept on this device
+  // Where each day bucket's read goes on at the next check: 'gid|v|day' -> the
+  // writer to continue after (src/connect/open-scan.js). Memory only; this
+  // engine lives as long as one open Messages session (vault / identity).
+  // A bucket's messages are deduplicated by `seen`, so nothing is collected.
+  const scans = createOpenScans();
+  const scanGid = key => key.slice(0, key.indexOf('|'));
+  const dropScans = (gid, keep = new Set()) => { for (const k of scans.keys()) if (scanGid(k) === gid && !keep.has(k)) scans.drop(k); };
+  let sending = false;                    // a group send is being kept on this device
 
   const newId = prefix => prefix + takeSeq().padStart(20, '0');
   const seconds = () => String(Math.floor(now() / 1000));
@@ -603,21 +611,39 @@ export function createGroupsEngine(deps) {
   // before it. Each received message: the module checked the row's owner ==
   // the sender, the signature and the decryption; here the membership rule
   // (decision 6) and deduplication; new ones are stored in a deterministic
-  // order (design §9) and shown in local order.
+  // order (design §9) and shown in local order. A bucket the module could not
+  // read to its end in one call (more than NC_READ_MAX_PAGES pages) is read in
+  // steps: the next check continues after the last writer this one reached,
+  // and starts again from the beginning once the end was reached.
   async function readBuckets(gid) {
     const g = groups.get(gid);
     const arrived = [];
     let dropped = 0, unreadable = 0;
-    for (const v of bucketVersions(g)) {
+    const steps = [];                      // each bucket's step, applied after the save
+    const versions = bucketVersions(g), days = syncDays(now());
+    // Places of versions and days no longer read go first, so that a check that
+    // fails below does not keep them.
+    dropScans(gid, new Set(versions.flatMap(v => days.map(day => `${gid}|${v}|${day}`))));
+    for (const v of versions) {
       const K = keyOf(g, v), next = keyOf(g, v + 1)?.members;
       for (const fp of K.members) if (fp !== ownFp) { try { await ensureProfile(fp); } catch { /* read again next check */ } }
       const salt = saltOf(gid, K.key, v);
-      for (const day of syncDays(now())) {
-        const fetch = () => core.groupBucketFetch({ gid, salt, v: String(v), day, key: K.key });
+      for (const day of days) {
+        // One STEP of this bucket's key, continuing where the last check
+        // stopped. `after` is taken once: the read repeated after a profile
+        // reload is the same step and starts at the same place.
+        const scanKey = `${gid}|${v}|${day}`, after = scans.after(scanKey);
+        const fetch = () => core.groupBucketFetch({ gid, salt, v: String(v), day, key: K.key, after });
         let r = await fetch();
         const unknown = r.buckets.filter(b => b.status === 'sender_unknown' && K.members.includes(b.sender));
         if (unknown.length) { for (const b of unknown) await reloadProfile(b.sender); r = await fetch(); }
-        if (r.outcome === 'unreadable') unreadable++;
+        // The place is moved on by this step's final answer, but only once the
+        // messages it brought are kept (below): a save that fails leaves the
+        // place where it was, so the next check reads this step again.
+        const place = { scanKey, next: typeof r.next === 'string' ? r.next : null, readable: r.outcome !== 'unreadable' };
+        steps.push(place);
+        // A bucket whose end was not reached counts as unreadable for the note.
+        if (!place.readable || place.next !== null) unreadable++;
         for (const b of r.buckets) {
           if (b.status !== 'ok' || !b.sender || b.sender === ownFp) { if (b.status !== 'ok') dropped++; continue; }
           if (!acceptRule(b.sender, K.members, next)) { dropped += b.messages.length; continue; }
@@ -636,6 +662,7 @@ export function createGroupsEngine(deps) {
       await saveAll({ records: [], messages: ordered });
       for (const m of ordered) { messages.push(m); seen.add(messageKey(gid, m.fp, m.mid)); }
     }
+    for (const { scanKey, next, readable } of steps) scans.step(scanKey, { next, readable });
     const parts = [];
     if (dropped) parts.push('Some messages in this group could not be checked and are not shown.');
     if (unreadable) parts.push('Part of this group could not be read right now; it is checked again automatically.');
@@ -677,6 +704,8 @@ export function createGroupsEngine(deps) {
         note(gid, 'This group could not be checked right now. Trying again automatically.');
       }
     }
+    // a group that is gone, left or removed is no longer read: its places go
+    for (const k of scans.keys()) if (groups.get(scanGid(k))?.status !== 'active') scans.drop(k);
     return failed;
   }
 
@@ -770,6 +799,7 @@ export function createGroupsEngine(deps) {
     const next = clone(g);
     next.status = 'left';
     await commit(gid, next, { direct });
+    dropScans(gid);                        // a group left is no longer read
   }
   // Owner: remove a member (or withdraw an invitation). Applied at the next
   // rotation, HEAD last; until then the member is still listed.

@@ -396,10 +396,18 @@ int nc_read_owner_many(const nc_ctx_t *ctx, const nc_addr_t *addrs, size_t n,
 }
 
 void nc_read_open(const nc_ctx_t *ctx, const nc_addr_t *a, nc_page_fn fn,
-                  void *user, nc_open_t *out) {
+                  void *user, const nodus_key_t *after, nc_open_t *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     out->outcome = NC_UNREADABLE;
+    /* Until the end of the key is reached the read is "cut short", and the
+     * place to go on is the one given (none = the beginning); each page that
+     * is read whole moves it on. */
+    out->more = true;
+    if (after) {
+        out->has_next = true;
+        out->next = *after;
+    }
     if (!ctx || !ctx->client || !a || !fn || a->kind != KAD_KIND_OPEN) {
         out->why = ctx && ctx->client ? NC_WHY_BAD_RECORD : NC_WHY_NOT_CONNECTED;
         out->node_rc = ctx && ctx->client ? NC_ERR_ARG : -1;
@@ -413,6 +421,10 @@ void nc_read_open(const nc_ctx_t *ctx, const nc_addr_t *a, nc_page_fn fn,
     }
     nodus_key_t cursor;
     bool have_cursor = false, first_empty = false, last_page = false;
+    if (after) {
+        cursor = *after;
+        have_cursor = true;
+    }
     for (size_t page = 0; page < NC_READ_MAX_PAGES; page++) {
         if (ctx->cancel && *ctx->cancel) {
             out->why = NC_WHY_CANCELLED;
@@ -469,17 +481,25 @@ void nc_read_open(const nc_ctx_t *ctx, const nc_addr_t *a, nc_page_fn fn,
             }
         }
         if (more) {
+            /* this page was read whole: the next call goes on after it */
             cursor = res.next;
             have_cursor = true;
+            out->next = cursor;
+            out->has_next = true;
         }
         nodus_dget_results_free(&res, 1);
         if (!more) { last_page = true; break; }
     }
     if (!last_page) {
-        /* pages remain after the bound: cut short, never "absent" (9.3a) */
+        /* pages remain after the bound: cut short, never "absent" (9.3a);
+         * out->next names where the next call goes on */
         out->why = NC_WHY_TOO_LARGE;
         return;
     }
+    /* the end of the key was reached: nothing to continue */
+    out->more = false;
+    out->has_next = false;
+    memset(&out->next, 0, sizeof(out->next));
     if (out->rows > 0) {
         out->outcome = NC_FOUND;
     } else if (first_empty) {

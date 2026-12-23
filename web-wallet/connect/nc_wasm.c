@@ -249,6 +249,31 @@ static void add_read(json_object *o, nc_outcome_t outcome, nc_why_t why) {
     json_object_object_add(o, "why", json_object_new_string(nc_why_str(why)));
 }
 
+/* The writer an OPEN read continues after, from the page: "" = from the
+ * beginning (*out stays NULL), else exactly 128 lowercase hex characters
+ * (nc_fp_parse). Anything else, a missing string included, is refused: a
+ * continuation that is not a writer must never read from the beginning in its
+ * place. */
+static int parse_after(const char *hex, nodus_key_t *key, const nodus_key_t **out) {
+    *out = NULL;
+    if (!hex) return -1;
+    if (hex[0] == '\0') return 0;
+    if (nc_fp_parse(hex, key) != 0) return -1;
+    *out = key;
+    return 0;
+}
+
+/* "next" of an OPEN read (nc_open_t): null when the end of the key was
+ * reached, else the writer the next call continues after as 128 lowercase hex
+ * characters, or "" when the read stopped before any page and was given none
+ * (the next call starts from the beginning, as this one did). */
+static void add_next(json_object *o, const nc_open_t *op) {
+    json_object *v = NULL;
+    if (op->more) v = op->has_next ? jhex(op->next.bytes, NODUS_KEY_BYTES)
+                                   : json_object_new_string("");
+    json_object_object_add(o, "next", v);
+}
+
 /* The reason a node gave for a refusal or a store that no node took, in
  * words of the page's own (the screen text is the page's, plan 7.5). */
 static const char *reason_str(uint8_t r) {
@@ -661,17 +686,31 @@ int nc_profile_update(const char *patch_json, int first_ok) {
 
 /* ── R2 ─────────────────────────────────────────────────────────────── */
 
-int nc_requests_get(void) {
+/* One step of the own request box (nc_requests_fetch_from): `after_hex` is
+ * the writer the step continues after, "" from the beginning, else 128
+ * lowercase hex characters (anything else is refused, nothing is read).
+ * "next" in the result: null when the end of the box was reached, else the
+ * writer to continue after in the next check ("" when no page was read and
+ * none was given). A continuing step whose first answer is EMPTY says
+ * "empty" with "next" null: the end of the box, not an empty box; the page
+ * keeps what the earlier steps found (src/connect/open-scan.js). */
+int nc_requests_get(const char *after_hex) {
     if (nc_begin() != 0) return -1;
     if (session_ok() != 0) return nc_end(-1);
+    nodus_key_t after_key;
+    const nodus_key_t *after;
+    if (parse_after(after_hex, &after_key, &after) != 0)
+        return nc_end(fail("Invalid request box continuation."));
     nc_requests_t r;
-    int rc = nc_requests_fetch(&g_ctx, &r);
+    int rc = nc_requests_fetch_from(&g_ctx, after, &r);
     if (rc != NC_OK) return nc_end(fail("Contact requests could not be read (%d).", rc));
     json_object *o = json_object_new_object();
     add_read(o, r.read.outcome, r.read.why);
-    /* The box is read from the returned cursor until "more" is false (9.3a):
-     * a cut-short read is "unreadable", and "requests" then holds those of
-     * the pages that were read; the counts say how the read went. */
+    add_next(o, &r.read);
+    /* One step of the box, at most NC_READ_MAX_PAGES pages (9.3a): a cut-short
+     * read is "unreadable", and "requests" then holds those of the pages that
+     * were read; "next" says where the next check goes on. The counts say how
+     * the read went. */
     json_object_object_add(o, "partial", json_object_new_boolean(false));
     json_object_object_add(o, "truncated", json_object_new_boolean(false));
     json_object_object_add(o, "pages", jstr_u64(r.read.pages));
@@ -2508,9 +2547,17 @@ static int bucket_page(void *user, const nc_row_t *rows, size_t n) {
     return 0;
 }
 
-/* Every sender's day bucket of (group, v, day): one owner-less paged read
- * (nc_read_all, R2-5), then per row: the row's owner, its bucket decoded
- * against this group / v / day, its one sender == the row's owner (design
+/* One step of the day bucket of (group, v, day): an owner-less paged read of
+ * at most NC_READ_MAX_PAGES pages, from `after_hex` ("" = the beginning, else
+ * 128 lowercase hex characters of the writer to continue after; anything
+ * else is refused and nothing is read). "next" in the result: null when the
+ * end of the key was reached, else the writer the next check continues after
+ * ("" when no page was read and none was given). A continuing step whose
+ * first answer is EMPTY says "empty" with "next" null: the end of the key. A
+ * bucket's entries are idempotent for the page (deduplicated by message id),
+ * so a step that is repeated adds nothing twice. Per row: the row's owner,
+ * its bucket decoded against this group / v / day, its one sender == the
+ * row's owner (design
  * §6; else "wrong_owner", nothing opened), each item verified with the
  * sender's key (own or verified peer cache) and opened with group_key_v.
  * NOT applied here, the page's: the membership rule (sender in record(v)
@@ -2518,34 +2565,41 @@ static int bucket_page(void *user, const nc_row_t *rows, size_t n) {
  * Result { outcome, why, truncated, dropped: { undecodable, bad_signature,
  * wrong_key }, buckets: [{ owner, status: ok | bad_structure | wrong_owner
  * | sender_unknown, sender?, messages: [{ message_id, timestamp_ms, status,
- * text_hex? }] }] }. "sender_unknown": load that profile, then read again. */
+ * text_hex? }] }], next }. "sender_unknown": load that profile, then read
+ * again (the same step: pass the same `after_hex`). */
 int nc_group_bucket_fetch(const char *group_id_hex, const char *salt_hex, const char *v_dec,
-                          const char *day_dec, const char *group_key_hex) {
+                          const char *day_dec, const char *group_key_hex,
+                          const char *after_hex) {
     if (nc_begin() != 0) return -1;
     if (session_ok() != 0) return nc_end(-1);
     uint8_t gid[NC_GROUP_ID_LEN], gk[NC_GROUP_KEY_LEN];
     uint32_t v, day;
     nc_addr_t addr;
+    nodus_key_t after_key;
+    const nodus_key_t *after;
     if (u32_args(v_dec, day_dec, &v, &day) != 0)
         return nc_end(fail("Invalid group bucket input."));
+    if (parse_after(after_hex, &after_key, &after) != 0)
+        return nc_end(fail("Invalid group bucket continuation."));
     if (group_addr_of(NC_GROUP_PURPOSE_OUTBOX, group_id_hex, salt_hex, day, gid,
                       NULL, &addr) != 0)
         return nc_end(-1);
     if (parse_hex_fixed(group_key_hex, gk, sizeof(gk)) != 0)
         return nc_end(fail("Invalid group key."));
-    /* The whole OPEN key, from the returned cursor until "more" is false
-     * (plan 9.3a): each page's entries are opened as they arrive and only
-     * the opened result is kept, so the memory held is the result and one
-     * page, never every page. A read cut short is "unreadable", never "no
-     * more messages". */
+    /* One step of the OPEN key, from `after` and at most NC_READ_MAX_PAGES
+     * pages (plan 9.3a): each page's entries are opened as they arrive and
+     * only the opened result is kept, so the memory held is the result and
+     * one page, never every page. A read cut short is "unreadable", never
+     * "no more messages"; "next" says where the next check goes on. */
     bucket_walk_t w;
     memset(&w, 0, sizeof(w));
     w.a = json_object_new_array();
     w.gid = gid; w.v = v; w.day = day; w.gk = gk;
     nc_open_t open;
-    nc_read_open(&g_ctx, &addr, bucket_page, &w, &open);
+    nc_read_open(&g_ctx, &addr, bucket_page, &w, after, &open);
     json_object *o = json_object_new_object();
     add_read(o, open.outcome, open.why);
+    add_next(o, &open);
     json_object_object_add(o, "truncated", json_object_new_boolean(false));
     json_object_object_add(o, "pages", jstr_u64(open.pages));
     json_object_object_add(o, "expired", jstr_u64(open.expired));

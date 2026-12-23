@@ -2477,6 +2477,39 @@ reports `truncated` (`nc_requests_get`); a node that predates paging and
 answers empty is "unreadable" (`node_error`), never "empty"; a node that
 could not look (error 21) is `node_error`.
 
+An OPEN key read in steps (new DHT; fixes the contact request box and a
+group's day bucket that stopped after `NC_READ_MAX_PAGES` = 64 pages and
+started from the beginning the next time, so entries behind page 64 were
+never read; red-team records `final-red-records.md` and `final-red-records-2.md`,
+Finding 1 each; plan 9.3a and 4.7). The bound is now the size of ONE step,
+not of a key: `nc_read_open` takes the writer to continue after (none = the
+beginning) and `nc_open_t` returns `more` and `next` — the writer the next
+call continues after, set after the page bound and also when a later page
+could not be read or the read was cancelled (with nothing read in the call it
+is the writer the call was given). An EMPTY first answer of a continuing call
+is the end of the key, not an empty key. `nc_requests_get(after)` and
+`nc_group_bucket_fetch(…, after)` take `after` (`""` = from the beginning, else
+128 lowercase hex characters, anything else is refused) and answer `next`
+(hex, `""` when no page was read and none was given, `null` when the end was
+reached); `core.requestsFetch({ after })` and `core.groupBucketFetch({ …,
+after })` pass it and return `next`; without `after` they read from the
+beginning as before. The page keeps the place between checks in
+`src/connect/open-scan.js` (memory only; dropped when Messages closes, the
+vault or identity changes, a group is left or a day is no longer read):
+`ui/messages.js` `syncRequests` shows the known requests plus those read so
+far while a scan is not complete, and exactly what the WHOLE scan found when it
+completes; `groups/engine.js` `readBuckets` continues each (group, version,
+day) bucket where the last check stopped, repeats the same step after a
+profile reload, and counts an unfinished bucket as unreadable for the note.
+Tests (written; run by the orchestrator): `connect/tests/test_nc_fault_matrix.c`
+R2c2/R2c3, R2g-R2p (70 junk writers and one real request behind page 64: step
+one names the 64th writer, step two reads the rest and finds the request,
+every entry once; a page that fails in the middle, a cancel, a continuing
+call whose first answer is EMPTY); `test/connect-open-scan.test.js` (the
+bookkeeping of places and collected items); `test/connect-groups.test.js` (a
+member's entry behind the first step arrives in the next check, the reload
+case, a day no longer read).
+
 Not in NC-2/NC-1b: removing a contact from the list (add is merge-only);
 at-rest storage (Q4, NC-4). The json-c version of the frozen app build is not
 established (host 0.16, wasm 0.17); the profile signature is over json-c's
@@ -2562,7 +2595,7 @@ the leave of decision 13 (`{"type":"nodus_group_leave","v":1,"group_id":…}`,
 | `nc_group_get(purpose, gid, secret, x, owner)` | one read | HEAD / packet / record read with the pinned owner (owner-filtered paged read) |
 | `nc_group_put(purpose, gid, secret, x)` | read + ≤ 1 write | the owner's HEAD (EXCLUSIVE) / packet / record (PERMANENT); the own row is read first in the same call: `wait` (unreadable), `unchanged`, `stale` (a newer HEAD), `conflict` (other bytes for that version), `taken`, `published`, `failed` |
 | `nc_group_bucket_send(gid, salt, v, day)` | read + ≤ 1 write | the sender's day bucket: own row read in the same call, merged with EVERY own item the page keeps for it (heap buffer), EPHEMERAL 7 days; `wait` / `refused` (own row not a bucket) / `full` (> 100 items or 1 MiB) |
-| `nc_group_bucket_fetch(gid, salt, v, day, key)` | one read | every sender's row (owner-less read), the row's owner must be its sender, every item verified and opened |
+| `nc_group_bucket_fetch(gid, salt, v, day, key, after)` | one read (one step) | the rows of one step of the key (owner-less read, at most 64 pages), the row's owner must be its sender, every item verified and opened; `after` = the writer to continue after (`""` = the beginning), `next` in the answer = where the next step goes on (`null` = the end of the key) |
 
 `nc_group_kp_read` gains `pinned_digest_hex`; `nc_group_bucket_read` reads a
 bucket from the heap buffer when its hex argument is empty (full 1 MiB). A

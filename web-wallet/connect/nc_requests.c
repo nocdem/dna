@@ -237,6 +237,11 @@ static int fold_page(void *user, const nc_row_t *rows, size_t n) {
 }
 
 int nc_requests_fetch(const nc_ctx_t *ctx, nc_requests_t *out) {
+    return nc_requests_fetch_from(ctx, NULL, out);
+}
+
+int nc_requests_fetch_from(const nc_ctx_t *ctx, const nodus_key_t *after,
+                           nc_requests_t *out) {
     if (!out) return NC_ERR_ARG;
     memset(out, 0, sizeof(*out));
     if (!ctx || !ctx->keys) return NC_ERR_ARG;
@@ -246,9 +251,10 @@ int nc_requests_fetch(const nc_ctx_t *ctx, nc_requests_t *out) {
     fold_t f = { .out = out, .cap = 0, .r = calloc(1, sizeof(dht_contact_request_t)),
                  .failed = false };
     if (!f.r) return NC_ERR_INTERNAL;
-    /* 9.3a: from the returned cursor until "more" is false, a page at a time;
-     * the memory held is the folded list, never the pages. */
-    nc_read_open(ctx, &addr, fold_page, &f, &out->read);
+    /* 9.3a: one step of the box, a page at a time, from `after`; the caller
+     * keeps out->read.next and continues the box with it until out->read.more
+     * is false. The memory held is the folded list, never the pages. */
+    nc_read_open(ctx, &addr, fold_page, &f, after, &out->read);
     free(f.r);
     if (f.failed) {
         nc_requests_clear(out);

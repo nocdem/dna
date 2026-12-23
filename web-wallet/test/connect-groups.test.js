@@ -87,7 +87,11 @@ function world() {
     headWait: false,            // HEAD writes answer "wait" (nothing written)
     log: [],                    // 'put:<purpose>:<x>:<owner>' and 'send:<type>:<from>-><to>'
     clock: { t: T0 },
-    counter: 0
+    counter: 0,
+    bucketRows: 0,              // > 0: a bucket read returns at most this many writers' rows per step ("next" = the last one)
+    fetches: [],                // { day, after } of every bucket read that found a key with rows
+    unknown: null,              // a Set of owners whose row answers "sender_unknown" until reloadProfile(owner)
+    reloads: []                 // owners whose profile was reloaded
   };
 }
 const addr = (purpose, secret, x) => `${purpose}|${secret}|${x}`;
@@ -186,13 +190,27 @@ function fakeCore(net, me) {
       return { status: 'published', ids: [...ids] };
     },
     // nc_group_bucket_fetch: owner-less; the row's owner must be the sender; the key opens.
-    async groupBucketFetch({ salt, day, key }) {
-      if (net.unreadable) return { outcome: 'unreadable', why: 'timeout', buckets: [] };
+    // `after`: the writer to continue after ('' = the beginning). With net.bucketRows
+    // set the rows come in writer order, that many per step, and "next" is the
+    // last writer of the step (null at the end of the key): the module's own
+    // step (nc_wasm.c nc_group_bucket_fetch); an EMPTY answer of a continuing
+    // step is the end of the key, as in the module.
+    async groupBucketFetch({ salt, day, key, after = '' }) {
+      if (net.unreadable) return { outcome: 'unreadable', why: 'timeout', buckets: [], next: after };
       const r = net.rows.get(addr('bucket', salt, day));
-      if (!r) return { outcome: 'empty', why: 'none', buckets: [] };
+      if (!r) return { outcome: 'empty', why: 'none', buckets: [], next: null };
+      net.fetches.push({ day, after });
+      let rows = [...r.entries()];
+      let next = null;
+      if (net.bucketRows) {
+        rows = rows.filter(([owner]) => owner > after).sort(([a], [b]) => (a < b ? -1 : 1));
+        if (rows.length > net.bucketRows) { rows = rows.slice(0, net.bucketRows); next = rows[rows.length - 1][0]; }
+        if (!rows.length) return { outcome: 'empty', why: 'none', buckets: [], next: null };
+      }
       return {
-        outcome: 'found', why: 'none',
-        buckets: [...r.entries()].map(([owner, items]) => {
+        outcome: 'found', why: 'none', next,
+        buckets: rows.map(([owner, items]) => {
+          if (net.unknown?.has(owner)) return { owner, status: 'sender_unknown', sender: owner, messages: [] };
           const parsed = items.map(jsonOf);
           if (parsed.some(m => m.sender !== owner)) return { owner, status: 'wrong_owner', sender: parsed[0]?.sender, messages: [] };
           return { owner, status: 'ok', sender: owner, messages: parsed.map(m => (m.key === key ? { messageId: m.mid, timestampMs: m.ts, status: 'ok', text: m.text } : { messageId: m.mid, timestampMs: m.ts, status: 'bad_auth' })) };
@@ -246,7 +264,7 @@ function party(net, fp, { contacts = [], kem = () => true } = {}) {
     },
     isContact: x => p.contacts.includes(x),
     ensureProfile: async () => true,
-    reloadProfile: async () => true,
+    reloadProfile: async fp => { net.unknown?.delete(fp); net.reloads.push(fp); return true; },
     hasKemKey: x => kem(x),
     // every identity has a chain name here (decision 17 is pinned in
     // test/connect-groups-names.test.js)
@@ -973,4 +991,96 @@ test('store: the groups index defaults for an older state and is checked; the me
   assert.deepEqual(mem.groupMessages, []);
   assert.match('k00000000000000000001', GROUP_RECORD_ID);
   assert.doesNotMatch('p00000000000000000001', GROUP_RECORD_ID);
+});
+
+// ── a bucket read in steps (nc_core.h NC_READ_MAX_PAGES; open-scan.js) ──────
+// What these prove: a day bucket the module cannot read to its end in one
+// call is continued by the NEXT check from the writer the last step reached,
+// so an entry behind the first step arrives; the end of the key starts a new
+// scan; an unfinished bucket is counted as unreadable for the note; a read
+// repeated after a profile reload is the SAME step (the place is not lost
+// and not advanced twice); a day that is no longer read loses its place.
+// How they can lie: the mock core pages by `net.bucketRows` writers and
+// names the last writer of a step as "next", as nc_wasm.c does; it proves the
+// PAGE's sequencing, not that the module names the right writer (that is
+// connect/tests/test_nc_fault_matrix.c R2g-R2p). The scan lives in memory
+// of one engine, so a test that built a new engine would start again.
+test('a member\'s entry behind the first step arrives in the next check; the end of the key starts a new scan', async () => {
+  const net = world();
+  const B = party(net, FB, { contacts: [FA] }), C = party(net, FC, { contacts: [FA] });
+  const { A, gid } = await groupOf(net, [B, C]);
+  assert.equal(await B.engine.send(gid, 'from b'), 'sent');
+  assert.equal(await C.engine.send(gid, 'from c'), 'sent');
+  net.bucketRows = 1;                    // one writer per step: B, then C
+  net.fetches.length = 0;
+  await A.engine.syncAll();
+  assert.deepEqual(texts(A, gid), ['from b'], 'the first step reads the first writer only');
+  assert.match(A.engine.view(gid).note || '', /could not be read right now/, 'a bucket not read to its end is counted as unreadable for the note');
+  await A.engine.syncAll();
+  assert.deepEqual(texts(A, gid), ['from b', 'from c'], 'the entry behind the first step arrives in the next check');
+  assert.equal(A.engine.view(gid).note, null, 'the end of the key was reached: nothing left to say');
+  await A.engine.syncAll();
+  assert.deepEqual(texts(A, gid), ['from b', 'from c'], 'a new scan reads the same rows again: nothing twice');
+  assert.deepEqual(net.fetches.map(f => f.after), ['', FB, ''], 'step one from the beginning, step two after the last writer of step one, then a new scan');
+});
+
+test('the read repeated after a profile reload is the same step: the place is neither lost nor advanced twice', async () => {
+  const net = world();
+  const B = party(net, FB, { contacts: [FA] }), C = party(net, FC, { contacts: [FA] });
+  const { A, gid } = await groupOf(net, [B, C]);
+  await B.engine.send(gid, 'from b');
+  await C.engine.send(gid, 'from c');
+  net.bucketRows = 1;
+  net.unknown = new Set([FB]);           // B's row answers "sender_unknown" until its profile is reloaded
+  net.fetches.length = 0;
+  // The set-up reloaded profiles too (joins and rotation in engine.js
+  // ownerSync). The check below has no join, removal or rotation due, so the
+  // only reload it can make is the bucket read's own (engine.js readBuckets).
+  net.reloads.length = 0;
+  await A.engine.syncAll();
+  assert.deepEqual(net.reloads, [FB]);
+  assert.deepEqual(net.fetches.map(f => f.after), ['', ''], 'the second read after the reload starts where the first one did');
+  assert.deepEqual(texts(A, gid), ['from b']);
+  await A.engine.syncAll();
+  assert.deepEqual(net.fetches.map(f => f.after), ['', '', FB], 'the next check continues after B, not after C and not from the beginning');
+  assert.deepEqual(texts(A, gid), ['from b', 'from c']);
+});
+
+test('a day that is no longer read loses its place: the scan starts again from the beginning', async () => {
+  const net = world();
+  const B = party(net, FB, { contacts: [FA] }), C = party(net, FC, { contacts: [FA] });
+  const { A, gid } = await groupOf(net, [B, C]);
+  await B.engine.send(gid, 'from b');
+  await C.engine.send(gid, 'from c');
+  net.bucketRows = 1;
+  await A.engine.syncAll();              // unfinished: the place is B
+  net.fetches.length = 0;
+  net.clock.t += 3 * DAY_MS;             // the bucket's day is no longer today or yesterday
+  await A.engine.syncAll();
+  assert.deepEqual(net.fetches, [], 'that day is not read any more');
+  net.clock.t -= 3 * DAY_MS;             // the same day is read again
+  await A.engine.syncAll();
+  assert.deepEqual(net.fetches.map(f => f.after), [''], 'its old place was dropped');
+});
+
+test('a check that fails drops the place of a day no longer read all the same', async () => {
+  const net = world();
+  const B = party(net, FB, { contacts: [FA] }), C = party(net, FC, { contacts: [FA] });
+  const { A, gid } = await groupOf(net, [B, C]);
+  await B.engine.send(gid, 'from b');
+  await C.engine.send(gid, 'from c');
+  net.bucketRows = 1;
+  await A.engine.syncAll();              // unfinished: the place is B
+  net.clock.t += 3 * DAY_MS;
+  await C.engine.send(gid, 'three days later');
+  net.fetches.length = 0;
+  A.failSave = true;                     // what this check reads cannot be kept
+  await A.engine.syncAll();
+  A.failSave = false;
+  assert.equal(net.fetches.length, 1, 'the check failed after it read the new day');
+  assert.ok(!texts(A, gid).includes('three days later'));
+  net.fetches.length = 0;
+  net.clock.t -= 3 * DAY_MS;             // the first day is read again
+  await A.engine.syncAll();
+  assert.equal(net.fetches[0].after, '', 'its old place was dropped by the check that failed');
 });

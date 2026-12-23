@@ -80,6 +80,7 @@ const logCheck = (text, failed = false) => sessionLog.log('messages', text, { er
 import { createGroupsEngine, needsProfile } from '../groups/engine.js';
 import { createGroupsView } from '../groups/ui.js';
 import { controlType } from '../groups/model.js';
+import { createOpenScans } from '../open-scan.js';
 
 // One session owns its core, history and groups. The browser page uses the
 // default instance below; the extension worker owns a separate headless instance.
@@ -141,6 +142,11 @@ let requests = [], selectedFp, eraseArmed = false;
 // 'unread' (it could not be read, or not to its end). "No new requests." is
 // said only after 'read'.
 let requestsRead = '';
+// The request box is read in steps (nc_core.h NC_READ_MAX_PAGES): where the
+// next check goes on and what the scan found so far (open-scan.js). Memory
+// only; dropped by wipe().
+const REQUEST_SCAN = 'requests';
+const requestScans = createOpenScans(request => request?.sender);
 let contactListReadNote = '', contactListNeedsSave = false, contactListReadable = false;
 const accepting = new Map();             // fp -> generation-specific action token
 const acceptanceSent = new Map();        // successful send, awaiting durable completion
@@ -241,6 +247,7 @@ function wipe() {
   try { store?.close(); } catch { /* same */ }
   store = undefined; state = undefined; requestRecovery = undefined; messages = []; ownFp = undefined; ownProfile = undefined;
   fresh = false; vaultId = null; requests = []; requestsRead = ''; selectedFp = undefined; nodusClient = undefined;
+  requestScans.clear();
   contactListReadNote = ''; contactListNeedsSave = false; contactListReadable = false;
   accepting.clear(); acceptanceSent.clear();
   eraseArmed = false; mlkemRepublishTried = false; renewalTried = false; ownNameConfirmed = false; removeArmed = undefined; addResolved = undefined;
@@ -1157,8 +1164,14 @@ async function sync() {
 // render() comes only after every contact's message check, up to a minute
 // later, and until then an accepted request stayed under "Sent by you".
 async function syncRequests(gen) {
-  const result = await core.requestsFetch();
+  // One STEP of the box, from where the last check stopped (open-scan.js).
+  const result = await core.requestsFetch({ after: requestScans.after(REQUEST_SCAN) });
   if (gen !== generation) return;
+  const scan = requestScans.step(REQUEST_SCAN, {
+    next: typeof result.next === 'string' ? result.next : null,
+    items: result.requests || [],
+    readable: result.outcome !== 'unreadable'
+  });
   // Declines older than 7 days are forgotten (saved with the next change).
   state.declined = declinedNow(state.declined, nowSeconds());
   const pending = new Set(state.outgoing.map(o => o.fp));
@@ -1167,9 +1180,17 @@ async function syncRequests(gen) {
   let completed = false;
   // A box that could not be read, or not to its end, is not an empty one: the
   // requests known here stay (until they expire), with those of the pages read.
-  const unread = result.outcome === 'unreadable', nowSec = BigInt(nowSeconds());
+  // Once a scan reaches the end of the box, the list is what the WHOLE scan
+  // found (every step's requests). A request withdrawn before its step was read
+  // is gone then; one withdrawn after it goes with the next scan.
+  const unread = !scan.complete, nowSec = BigInt(nowSeconds());
   const known = unread ? requests.filter(r => !requestTimeValid(r.expiry) || u64(r.expiry) > nowSec) : [];
-  for (const request of [...known, ...(result.requests || [])]) {
+  // The items of earlier steps may have expired meanwhile: they get the filter
+  // `known` gets; the last step's own items are unchanged.
+  const last = new Set(result.requests || []);
+  const found = unread ? (result.requests || [])
+    : scan.items.filter(r => last.has(r) || !requestTimeValid(r?.expiry) || u64(r.expiry) > nowSec);
+  for (const request of [...known, ...found]) {
     if (!request || !HEX128.test(request.sender) || request.sender === ownFp) continue;
     if (!requestIsNewer(request.timestamp, undefined)) continue;
     const response = request.acceptance === true && request.message === CONTACT_ACCEPTED_MSG;

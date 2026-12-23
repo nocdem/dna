@@ -306,6 +306,16 @@ function hexN(value, n, what) {
   if (typeof value !== 'string' || value.length !== n || !HEX.test(value)) throw new Error(`Invalid ${what}.`);
   return value;
 }
+// The writer an OPEN read continues after: '' (absent too) = from the
+// beginning, else 128 lowercase hex characters; the module refuses the same.
+function afterOf(value) {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string' || !HEX128.test(value)) throw new Error('Invalid continuation.');
+  return value;
+}
+// "next" of a step as the module answered it: a string (a writer, or '' for
+// "no place yet") or null (the end of the key).
+function nextOf(value) { return typeof value === 'string' ? value : null; }
 function hexAny(value, what) {
   if (typeof value !== 'string' || value.length === 0 || value.length % 2 !== 0 || !HEX.test(value)) throw new Error(`Invalid ${what}.`);
   return value;
@@ -464,7 +474,16 @@ export function createNodusConnectCore({ nodus } = {}) {
       const r = b.result();
       return { status: r.status, read: r.read, created: r.created, putRc: r.put_rc, put: r.put, readSeq: r.read_seq, version: r.version };
     }),
-    requestsFetch: op(async b => { b.check(await b.call('nc_requests_get')); return b.result(); }),
+    // One step of the own request box (nc_wasm.c nc_requests_get): `after` is the
+    // writer to continue after ('' or absent = from the beginning). `next` of
+    // the result: null when the end of the box was reached, else where the next
+    // step goes on ('' = no page was read and none was given). src/connect/
+    // open-scan.js keeps it between checks.
+    requestsFetch: op(async (b, { after } = {}) => {
+      b.check(await b.call('nc_requests_get', ['string'], [afterOf(after)]));
+      const r = b.result();
+      return { ...r, next: nextOf(r.next) };
+    }),
     requestSend: op(async (b, who, message = '') => {
       if (typeof message !== 'string' || new TextEncoder().encode(message).length > 255) throw new Error('Message is too long.');
       b.check(await b.call('nc_request_new', ['string', 'string'], [fp(who), message]));
@@ -690,15 +709,17 @@ export function createNodusConnectCore({ nodus } = {}) {
       const r = b.result();
       return { status: r.status, outcome: r.outcome, why: r.why, count: r.count, putRc: r.put_rc, put: r.put, ids: Array.isArray(r.ids) ? r.ids : [] };
     }),
-    groupBucketFetch: op(async (b, { gid, salt: saltV, v, day, key } = {}) => {
-      b.check(await b.call('nc_group_bucket_fetch', ['string', 'string', 'string', 'string', 'string'],
-        [hexN(gid, 64, 'group id'), hexN(saltV, 64, 'group salt'), dec32(v, 'key version', 1), dec32(day, 'day'), hexN(key, 64, 'group key')]));
+    // `after`: the writer to continue after ('' or absent = from the beginning);
+    // `next` of the result as for requestsFetch.
+    groupBucketFetch: op(async (b, { gid, salt: saltV, v, day, key, after } = {}) => {
+      b.check(await b.call('nc_group_bucket_fetch', ['string', 'string', 'string', 'string', 'string', 'string'],
+        [hexN(gid, 64, 'group id'), hexN(saltV, 64, 'group salt'), dec32(v, 'key version', 1), dec32(day, 'day'), hexN(key, 64, 'group key'), afterOf(after)]));
       const r = b.result();
       const buckets = (r.buckets || []).map(e => ({
         owner: e.owner, status: e.status, sender: e.sender,
         messages: (e.messages || []).map(m => ({ messageId: m.message_id, timestampMs: m.timestamp_ms, status: m.status, text: m.status === 'ok' && typeof m.text_hex === 'string' ? hexToText(m.text_hex) : undefined }))
       }));
-      return { outcome: r.outcome, why: r.why, pages: r.pages, expired: r.expired, dropped: r.dropped, buckets };
+      return { outcome: r.outcome, why: r.why, pages: r.pages, expired: r.expired, dropped: r.dropped, buckets, next: nextOf(r.next) };
     }),
     lock
   };

@@ -677,7 +677,7 @@ static void test_reads(nc_ctx_t *ctx) {
     nc_open_t op;
     nc_addr_t ra;
     nc_addr_requests(g_keys->fp, NULL, &ra);
-    nc_read_open(&fast, &ra, count_fn, &cnt, &op);
+    nc_read_open(&fast, &ra, count_fn, &cnt, NULL, &op);
     CHECK(op.outcome == NC_FOUND && cnt.new_seen == 1 && cnt.old_seen == 0 && op.expired == 1,
           "F4b OPEN key, clock 1 h fast: the expired entry is left out alone, the other is returned");
 }
@@ -1096,6 +1096,125 @@ static void test_contact_list(nc_ctx_t *ctx) {
 
 /* ── requests (R) ────────────────────────────────────────────────────── */
 
+static int key_cmp(const void *a, const void *b) {
+    return memcmp(((const nodus_key_t *)a)->bytes, ((const nodus_key_t *)b)->bytes, NODUS_KEY_BYTES);
+}
+
+/* A request box of 71 writers, one entry per page, read in steps (9.3a,
+ * "continues such a read from the returned cursor until more is false").
+ *
+ * What it proves: the first step (NC_READ_MAX_PAGES = 64 pages) ends as it
+ * always did (UNREADABLE, too_large) AND names the writer of its last page;
+ * the second step, started after that writer, reads the 7 entries behind it
+ * and reaches the end; the two steps together hold every entry exactly once
+ * (64 + 7 = 71 rows, 64 + 7 pages asked) and the one real request sorts
+ * LAST of the 71 writers, so it lies behind page 64 and only the second
+ * step can find it. It also pins the edges of a step: a continuing step that
+ * reads no page names the writer it was given, a cancel does too, a
+ * continuing step whose first answer is EMPTY is the end of the key (not an
+ * error, not "more"), and a read from the beginning of an empty box is EMPTY.
+ *
+ * How it could pass falsely: the real request is chosen as the writer that
+ * sorts last among freshly generated keys (so its place is not left to
+ * chance), but the placement rests on the fake node ordering a key's entries
+ * by writer bytes, as the real store does (kad_store.c); a fake that
+ * ignored `after` would make the second step re-read page one and the row
+ * counts would catch it, a node that ignored the cancel flag would not be
+ * caught here (the flag is the client's). The invalid-writer argument of
+ * the browser export is not reachable from this native test (nc_wasm.c is
+ * the module's own build), so the refusal of anything but "" or 128 lowercase
+ * hex characters is checked only where that module runs. */
+static void test_requests_in_steps(nc_ctx_t *ctx) {
+    enum { ALL = 71 };
+    char own_box[NC_FP_HEX_LEN + 16];
+    snprintf(own_box, sizeof(own_box), "%s:requests", g_keys->fp);
+    begin(G_TABLE);
+    g_fake.page_recs = 1;
+    nodus_identity_t *ids = calloc(ALL, sizeof(*ids));
+    nodus_key_t keys[ALL], sorted[ALL];
+    if (!ids) { printf("FATAL: ids\n"); exit(1); }
+    int hi = 0;
+    for (int i = 0; i < ALL; i++) {
+        if (nodus_identity_generate(&ids[i]) != 0 || nc_fp_parse(ids[i].fingerprint, &keys[i]) != 0) {
+            printf("FATAL: generated identity\n");
+            exit(1);
+        }
+        if (memcmp(keys[i].bytes, keys[hi].bytes, NODUS_KEY_BYTES) > 0) hi = i;
+    }
+    memcpy(sorted, keys, sizeof(sorted));
+    qsort(sorted, ALL, sizeof(sorted[0]), key_cmp);
+    /* the real sender: the writer that sorts last */
+    nc_keys_t *real = calloc(1, sizeof(*real));
+    if (!real) { printf("FATAL: keys\n"); exit(1); }
+    real->id = ids[hi];
+    memcpy(real->fp, ids[hi].fingerprint, NC_FP_HEX_LEN);
+    uint8_t *bytes = NULL;
+    size_t blen = 0;
+    CHECK(nc_request_build(real, g_keys->fp, "behind64", NULL, (uint64_t)time(NULL), &bytes, &blen) == NC_OK,
+          "R2g the request behind page 64 is built");
+    for (int i = 0; i < ALL; i++) {
+        if (i == hi) table_add(&ids[i], KAD_KIND_OPEN, own_box, bytes, blen, 1, NOW + 7 * DAY);
+        else table_add(&ids[i], KAD_KIND_OPEN, own_box, (const uint8_t *)"junk", 4, 1, NOW + 7 * DAY);
+    }
+    free(bytes);
+
+    nc_requests_t rq;
+    CHECK(nc_requests_fetch_from(ctx, NULL, &rq) == NC_OK && rq.read.outcome == NC_UNREADABLE &&
+          rq.read.why == NC_WHY_TOO_LARGE && rq.read.pages == NC_READ_MAX_PAGES &&
+          rq.read.rows == NC_READ_MAX_PAGES && rq.count == 0 && rq.bad_request == NC_READ_MAX_PAGES,
+          "R2h step one ends as before: UNREADABLE(too_large), 64 pages, 64 entries, the real request not among them");
+    CHECK(rq.read.more && rq.read.has_next &&
+          memcmp(rq.read.next.bytes, sorted[NC_READ_MAX_PAGES - 1].bytes, NODUS_KEY_BYTES) == 0,
+          "R2i step one names the writer of its 64th page (the 64th writer in order)");
+    nodus_key_t cont = rq.read.next;
+    size_t rows_one = rq.read.rows;
+    nc_requests_clear(&rq);
+
+    fake_reset_counts();
+    CHECK(nc_requests_fetch_from(ctx, &cont, &rq) == NC_OK && rq.read.outcome == NC_FOUND &&
+          !rq.read.more && !rq.read.has_next && rq.read.pages == ALL - NC_READ_MAX_PAGES &&
+          rq.read.rows == ALL - NC_READ_MAX_PAGES && rq.count == 1 && rq.bad_request == ALL - NC_READ_MAX_PAGES - 1 &&
+          strcmp(rq.items[0].message, "behind64") == 0 && strcmp(rq.items[0].sender_fp, real->fp) == 0,
+          "R2j step two, from there, reads the 7 entries behind page 64, reaches the end, and finds the request");
+    CHECK(rows_one + rq.read.rows == ALL, "R2k the two steps hold every entry exactly once (64 + 7 = 71)");
+    nc_requests_clear(&rq);
+    pthread_mutex_lock(&g_fake.mu);
+    CHECK(g_fake.gets == ALL - NC_READ_MAX_PAGES && g_fake.pages_asked == ALL - NC_READ_MAX_PAGES,
+          "R2l step two asked 7 pages, every one with the cursor (page one was not read again)");
+    pthread_mutex_unlock(&g_fake.mu);
+
+    /* a cancel before the first page: nothing read, the given place is named */
+    volatile int stop = 1;
+    nc_ctx_t cancelled = *ctx;
+    cancelled.cancel = &stop;
+    CHECK(nc_requests_fetch_from(&cancelled, &cont, &rq) == NC_OK && rq.read.outcome == NC_UNREADABLE &&
+          rq.read.why == NC_WHY_CANCELLED && rq.read.pages == 0 && rq.read.rows == 0 && rq.read.more &&
+          rq.read.has_next && memcmp(rq.read.next.bytes, cont.bytes, NODUS_KEY_BYTES) == 0,
+          "R2m a cancel before the first page: UNREADABLE(cancelled), the writer it was given is named");
+    nc_requests_clear(&rq);
+    CHECK(nc_requests_fetch_from(&cancelled, NULL, &rq) == NC_OK && rq.read.more && !rq.read.has_next &&
+          rq.read.why == NC_WHY_CANCELLED,
+          "R2n a cancel of a step from the beginning: more is set and no place is named (the next step starts at the beginning)");
+    nc_requests_clear(&rq);
+
+    /* a continuing step whose first answer is EMPTY: after the last writer */
+    CHECK(nc_requests_fetch_from(ctx, &sorted[ALL - 1], &rq) == NC_OK && rq.read.outcome == NC_EMPTY &&
+          !rq.read.more && !rq.read.has_next && rq.read.rows == 0 && rq.count == 0,
+          "R2o a continuing step with an EMPTY first answer is the end of the key: EMPTY, more not set");
+    nc_requests_clear(&rq);
+
+    /* a box with nothing in it, read from the beginning */
+    begin(G_TABLE);
+    CHECK(nc_requests_fetch_from(ctx, NULL, &rq) == NC_OK && rq.read.outcome == NC_EMPTY && !rq.read.more,
+          "R2p an empty box read from the beginning: EMPTY, the end was reached");
+    nc_requests_clear(&rq);
+
+    for (int i = 0; i < ALL; i++) nodus_identity_clear(&ids[i]);
+    nc_keys_wipe(real);
+    free(real);
+    free(ids);
+}
+
 static void test_requests(nc_ctx_t *ctx) {
     nodus_key_t peer_fp;
     nc_fp_parse(g_peer_keys->fp, &peer_fp);
@@ -1154,6 +1273,24 @@ static void test_requests(nc_ctx_t *ctx) {
     CHECK(nc_requests_fetch(ctx, &rq) == NC_OK && rq.read.outcome == NC_UNREADABLE && rq.read.rows == 2 &&
           rq.count + rq.bad_request == 2,
           "R2c a page that cannot be read in the middle -> UNREADABLE (never a shorter box), with the entries of the page read");
+    {
+        /* the table is this box only, in writer order; page one held its first
+         * two entries, so the place to go on is the second one's writer */
+        pthread_mutex_lock(&g_fake.mu);
+        nodus_key_t second = g_fake.table[1].r.writer;
+        pthread_mutex_unlock(&g_fake.mu);
+        CHECK(rq.read.more && rq.read.has_next && memcmp(rq.read.next.bytes, second.bytes, NODUS_KEY_BYTES) == 0,
+              "R2c2 the page that failed in the middle: more is set and next is the last writer of the page that WAS read");
+        /* a continuing step whose very first page cannot be read read nothing:
+         * the place it was given is the place it names again */
+        nodus_key_t given = second;
+        nc_requests_t again;
+        CHECK(nc_requests_fetch_from(ctx, &given, &again) == NC_OK && again.read.outcome == NC_UNREADABLE &&
+              again.read.rows == 0 && again.read.more && again.read.has_next &&
+              memcmp(again.read.next.bytes, given.bytes, NODUS_KEY_BYTES) == 0,
+              "R2c3 a continuing step that reads no page names the writer it was given");
+        nc_requests_clear(&again);
+    }
     nc_requests_clear(&rq);
 
     /* twenty pages, the request on the page its writer's place gives it */
@@ -1207,6 +1344,8 @@ static void test_requests(nc_ctx_t *ctx) {
     pthread_mutex_lock(&g_fake.mu);
     CHECK(g_fake.gets == NC_READ_MAX_PAGES, "R2e exactly NC_READ_MAX_PAGES page requests were made");
     pthread_mutex_unlock(&g_fake.mu);
+
+    test_requests_in_steps(ctx);
 
     /* R3 withdrawal */
     begin(G_TABLE);
