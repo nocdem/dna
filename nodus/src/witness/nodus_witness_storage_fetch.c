@@ -19,6 +19,7 @@
 #include "witness/nodus_witness_storage_probe.h"   /* epoch_for_tip      */
 #include "witness/nodus_witness_v2_storage.h"
 #include "witness/nodus_witness_v2_produce.h"      /* tip height          */
+#include "witness/nodus_witness_storage_holder.h"  /* sthold_held         */
 
 #include "dnac/cmt_pb.h"
 
@@ -271,8 +272,19 @@ nodus_stfetch_code_t nodus_witness_stfetch_serve(
     }
 #endif
 
-    /* 3. the piece */
-    c = nodus_stfetch_answer_build(store, seg_dir, req, out, cap, len_out);
+    /* 3. the piece: from the block store when it has it; only when it does
+     *    not, from the held segment file, and only a file that is of this
+     *    chain (a data path that served another chain keeps its files, and a
+     *    file agrees with itself whatever chain it is of). 0 is "not held",
+     *    -1 the fault of that question. */
+    c = nodus_stfetch_answer_build(store, NULL, req, out, cap, len_out);
+    if (c == NODUS_STFETCH_REF_NOT_HELD && seg_dir && seg_dir[0]) {
+        const int held = nodus_witness_sthold_held(w, seg_dir, req->k);
+        if (held < 0) c = NODUS_STFETCH_REF_FAULT;
+        else if (held == 1)
+            c = nodus_stfetch_piece_from_file(seg_dir, req, out, cap, len_out);
+        if (c != NODUS_STFETCH_OK) *len_out = 0;
+    }
 done:
     free(set);
     return c;

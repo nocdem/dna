@@ -87,11 +87,15 @@
  *   connection authenticated the requester's ML-DSA-87 key and the
  *   registry's node_fp must equal SHA3-512 of it in full; segment k is
  *   published (a v2_storage_segments row); then the piece is read from this node's block store when it still has the
- *   block, else from its held segment file, else NOT_HELD. The SET piece
+ *   block, else from its held segment file, else NOT_HELD. The file is
+ *   asked only when the store does not have the piece, and counts only
+ *   when nodus_witness_sthold_held says 1 (a complete file of this chain's
+ *   ledger): a file of another chain is answered NOT_HELD, a fault of that
+ *   question is a FAULT. The SET piece
  *   is read from this node's STATE table (LoadValidators(k·17280), which
  *   is pruned on its own schedule, not with the block store's base) —
  *   with header(k·17280+1) from the block store when cont == 0 — else
- *   from the held segment file.
+ *   from the held segment file (under the same condition).
  *   ONE BLOCK IN FLIGHT PER PEER: the server answers each request at
  *   once (nothing is queued per requester), and the client keeps at most
  *   one request outstanding (nodus_witness_storage_holder.h).
@@ -256,8 +260,10 @@ bool nodus_stfetch_ans_shape_ok(const nodus_stfetch_req_t *req,
  * The serving side's whole decision for one decoded request from the
  * peer whose authenticated node key hashes to `sender_fp` (header "THE
  * SERVING SIDE"): admission, then the piece from `store` (may be NULL)
- * or the held file in `seg_dir` (may be NULL). `E` the epoch length. `out` / `cap` receive the OK answer;
- * a refusal writes nothing.
+ * or, when the store does not have it, the held file in `seg_dir` (may be
+ * NULL) if that file is of this chain (nodus_witness_sthold_held == 1; 0 is
+ * NOT_HELD, -1 FAULT). `E` the epoch length. `out` / `cap` receive the OK
+ * answer; a refusal writes nothing.
  * @return NODUS_STFETCH_OK (*len_out) or the refusal code.
  */
 nodus_stfetch_code_t nodus_witness_stfetch_serve(
@@ -269,7 +275,9 @@ nodus_stfetch_code_t nodus_witness_stfetch_serve(
  *  (and, for a part, header(h+1); for the commit, C:k·17280 and
  *  header(k·17280+1)), for the set when its state table still has
  *  validators(k·17280) (and header(k·17280+1) when cont == 0), else from
- *  the held segment file in `seg_dir`.
+ *  the held segment file in `seg_dir`, whatever chain that file is of (no
+ *  ledger here: nodus_witness_stfetch_serve asks the chain question and calls
+ *  this function with a NULL `seg_dir`; the light node serves from its files).
  *  Exported for the unit tests. @return OK / NOT_HELD / FAULT. */
 nodus_stfetch_code_t nodus_stfetch_answer_build(
         nodus_cmt_store_t *store, const char *seg_dir,

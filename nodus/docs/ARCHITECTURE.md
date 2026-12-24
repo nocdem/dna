@@ -7020,7 +7020,9 @@ trip. Measured at E = 15 (360 blocks, 100 ms round trip): 308 ms a block before,
 
 **Probe from a file.** `nodus_witness_stprobe_serve` (0x72) reads each sample from the block store and,
 when the store answers NOT_HELD (pruned), from the held segment file (`nodus_seg_probe_sample`) — the same
-bytes, so the reporter's chain is unchanged.
+bytes, so the reporter's chain is unchanged. The file is read only when `nodus_witness_sthold_held` answers 1 (a
+complete file of this chain's ledger); 0 stays NOT_HELD, a fault of that question is a FAULT. The serving of
+pieces (0x73) asks the same question before it reads a held file.
 
 **When a storage node may prune:** `DEPLOY_RUNBOOK.md` §2.6.
 
@@ -11311,7 +11313,7 @@ the chain's existing rules. Scenario: `test_light_storage.sh` steps 16 and 17.
   asked again after 5 s); the request that raised the question is answered `NODUS_CHAIN_NO_WITNESS_MSG` and the member's next request finds the answer.
 - **The proof service** is compiled off; see "The proof service" above and `DEPLOY_RUNBOOK.md` §2.6.
 - **A held segment file belongs to this chain.** `nodus_witness_sthold_held` counts a complete file as held only when the block its last height names (the hash in the file's header after that height) is the one the ledger has there; a data directory used for another
-  chain before no longer keeps its old files as held.
+  chain before no longer keeps its old files as held. The node also serves pieces (0x73) and probe samples (0x72) from a file only when that answer is 1.
 
 **Channel 0x74 — the reachability check** (`nodus/src/net/nodus_p2p_reach.{h,c}`, bytes in `nodus_p2p_reach_wire.{h,c}`; `messenger/docs/PROTOCOL.md` "Storage node reachability check"). Carried by the 4004 host when built with
 `reach_channel` (`nodus_p2p_host_params_t`); the descriptor is priority 1, send queue 32, receive capacity `NODUS_REACH_MSG_MAX` 4834; `nodus_p2p_reach_enable` after `nodus_p2p_host_init`. Full nodes are checkers and askers

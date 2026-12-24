@@ -492,6 +492,30 @@ static int case_whole(void) {
     rc = nodus_sdb_get_file(nlsh_db_handle(G.db), 2, got);
     nlsh_db_unlock(G.db);
     CHECK(rc == NODUS_SDB_OK && !memcmp(got, root, 64), "recorded with Root(2)");
+    {   /* the claim is over and the module of the assigned files has the entry
+         * of segment 2 from the time the file was absent: for several of the
+         * deferral periods (by the clock, many passes) it must take it for
+         * finished, not fetch a list of 1.1 MB, open a build or a check and end
+         * in a disk error */
+        const int64_t e = now_ms() + 4 * (NLSF_DEFER_NS / 1000000);
+        nlsh_stats_t hs;
+        while (now_ms() < e) {
+            const nlsf_stats_t f = files();
+            CHECK(f.lists_requested == 0 && f.builds_opened == 0 &&
+                  f.checks_opened == 0 && f.requests_sent == 0 &&
+                  f.write_errors == 0,
+                  "the finished file is not taken up again");
+            pump_once();
+        }
+        nlsh_stats(G.L, &hs);
+        CHECK(hs.disk_error == 0 && !nlsf_write_error(nlsh_files(G.L)),
+              "no disk error is reported");
+        CHECK(nodus_seg_held(G.seg, 2) == 1, "the file is still held");
+        nlsh_db_lock(G.db);
+        rc = nodus_sdb_get_file(nlsh_db_handle(G.db), 2, got);
+        nlsh_db_unlock(G.db);
+        CHECK(rc == NODUS_SDB_OK && !memcmp(got, root, 64), "and still recorded");
+    }
     WAIT((nls_status_get(G.hub, &st), st.periods_on_disk == 1), 10000, "`status` counts it");
     CHECK(files().files_done == 0 && files().lists_requested == 0, "and it was not fetched");
     CHECK(fresh().closes == 0 && fresh().errors == 0, "nobody closed, no error");

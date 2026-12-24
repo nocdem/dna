@@ -193,7 +193,15 @@
  *  serve_refusals   nodus_witness_stfetch_serve: no epoch yet, no frozen
  *                   set, requester not in the set, in the set but no
  *                   registry row, EXITING, segment not published, nothing
- *                   held; then OK from the held file.
+ *                   held; then the file is asked about only when the ledger
+ *                   has a row at its last height: none is a FAULT, this
+ *                   chain's block gives OK from the held file, another
+ *                   chain's block NOT_HELD; a piece the block store has is
+ *                   served with the other chain's row and with no row at
+ *                   that height (the file is not asked about). Break: in
+ *                   nodus_witness_stfetch_serve call answer_build with
+ *                   `seg_dir` instead of NULL (the other chain's file is
+ *                   served).
  *  overlap_delete   must-hold over a displaced holder: held at H (holder),
  *                   still held at H+E (the overlap epoch, still probed),
  *                   deleted at H+2E; the deletion removes only published
@@ -2683,8 +2691,36 @@ static int t_serve_refusals(void) {
                  root, 64, 2 * E_LEN) == 0, "publish segment 1");
     CHECK(SERVE(NULL) == NODUS_STFETCH_REF_NOT_HELD, "nothing held");
     CHECK(len == 0, "a refusal writes no length");
+    /* the file is of this chain only when the ledger has the block it names
+     * at its last height: no row there, the question is a fault (-1) */
+    CHECK(SERVE(G.export_dir) == NODUS_STFETCH_REF_FAULT && len == 0,
+          "no ledger row at the last height: the file's chain is not known");
+    CHECK(w_exec(w, "INSERT INTO v2_blocks VALUES (?1, ?2)", P_LEN, G.v2[P_LEN],
+                 64, 0) == 0, "the ledger's row of the last height");
     CHECK(SERVE(G.export_dir) == NODUS_STFETCH_OK && len > 0,
           "served from the held file");
+    /* another block at that height: the file is complete in itself and of
+     * another chain, so it is not held here */
+    CHECK(sqlite3_exec(w->db, "UPDATE v2_blocks SET block_id = zeroblob(64)",
+                       NULL, NULL, NULL) == SQLITE_OK, "another chain's block");
+    CHECK(SERVE(G.export_dir) == NODUS_STFETCH_REF_NOT_HELD && len == 0,
+          "a file of another chain is answered not held");
+    /* the piece the block store has is served without asking about the file:
+     * with the other chain's row and with no row at the last height (there a
+     * question would be a fault, above); the tip's row stays, the epoch of the
+     * admission is read from it */
+    CHECK(nodus_witness_stfetch_serve(w, &G.store, G.export_dir, me, &r, E_LEN,
+                                      out, NODUS_STFETCH_MSG_MAX, &len) ==
+          NODUS_STFETCH_OK && len > 0, "from the store, the other chain's row");
+    CHECK(w_exec(w, "DELETE FROM v2_blocks WHERE global_height = ?1", P_LEN,
+                 NULL, 0, 0) == 0 && sqlite3_changes(w->db) == 1,
+          "no ledger row at the last height");
+    CHECK(SERVE(G.export_dir) == NODUS_STFETCH_REF_FAULT,
+          "the question alone is a fault again");
+    len = 0;
+    CHECK(nodus_witness_stfetch_serve(w, &G.store, G.export_dir, me, &r, E_LEN,
+                                      out, NODUS_STFETCH_MSG_MAX, &len) ==
+          NODUS_STFETCH_OK && len > 0, "from the store, no ledger row: no question");
     {
         uint8_t *x = malloc(NODUS_STFETCH_MSG_MAX);
         size_t l2 = 0;

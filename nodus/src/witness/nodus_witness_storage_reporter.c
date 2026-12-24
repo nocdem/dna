@@ -479,9 +479,17 @@ nodus_stprobe_code_t nodus_witness_stprobe_serve(
             c = store ? nodus_stprobe_sample_from_store(store, x[i], B, h[i],
                                                         out, cap, &off)
                       : NODUS_STPROBE_REF_NOT_HELD;
-            if (c == NODUS_STPROBE_REF_NOT_HELD && have_dir)
-                c = nodus_seg_probe_sample(dir, x[i], B, h[i], out, cap,
-                                           &off);
+            if (c == NODUS_STPROBE_REF_NOT_HELD && have_dir) {
+                /* only a file that is of this chain's ledger counts as held
+                 * (nodus_witness_sthold_held): 0 stays "not held", -1 is the
+                 * fault of that question */
+                const int held = nodus_witness_sthold_held(
+                        w, dir, nodus_seg_of_height(h[i]));
+                if (held < 0) c = NODUS_STPROBE_REF_FAULT;
+                else if (held == 1)
+                    c = nodus_seg_probe_sample(dir, x[i], B, h[i], out, cap,
+                                               &off);
+            }
             if (c != NODUS_STPROBE_OK) goto done;
         }
         *len_out = off;

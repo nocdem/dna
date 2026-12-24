@@ -96,7 +96,9 @@
  * with B > 0, and the requester seated in snapshot(H) — then the three
  * samples, each from its own block store (header(h+1) meta, the part and
  * its proof) while the store still has that block, else from its held
- * segment file (package B2b-2, nodus_seg_probe_sample — the same bytes).
+ * segment file (package B2b-2, nodus_seg_probe_sample — the same bytes) when
+ * nodus_witness_sthold_held says 1 for its segment (a file of another chain is
+ * "not held", a fault of that question is a FAULT).
  * Any refusal is answered with its code.
  *
  * ── DETERMINISM ───────────────────────────────────────────────────────
@@ -138,7 +140,8 @@ extern "C" {
  * the header's order (the rate limit is the caller's), then the answer
  * read from `store` (may be NULL); a sample the store does not hold is
  * read from the held segment file under the witness data path
- * (nodus_witness_sthold_dir; package B2b-2). `out` / `cap` receive the OK
+ * (nodus_witness_sthold_dir; package B2b-2) when that file is of this chain
+ * (nodus_witness_sthold_held == 1). `out` / `cap` receive the OK
  * answer (cap >= NODUS_STPROBE_MSG_MAX); a refusal sets no length. `E`
  * the epoch length.
  * Exported for the unit tests; the runtime calls it with the live store.

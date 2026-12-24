@@ -121,6 +121,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -390,6 +391,13 @@ int nlcmd_registered_of(nls_state_t s);
 
 /** What `init` leaves for a key folder: 0 empty, 1 whole, 2 half. */
 int nlcmd_key_folder_state(const char *identity_dir);
+
+/** TEST ONLY: the once-a-minute look at <data_dir>/storage.log that `run`
+ *  makes, with `msg` as the user's copy of the original stderr (the look does
+ *  nothing without one that is not stderr). The copy that was set before is
+ *  put back afterwards. The process's stderr is pointed at the log file or at
+ *  the null device by it; the caller gives it back. */
+void nlcmd_test_log_look(const char *data_dir, FILE *msg);
 
 #ifdef __cplusplus
 }

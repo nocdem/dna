@@ -2748,13 +2748,17 @@ static FILE *g_msg;
 #define NLCMD_LOG_NOWHERE   "/dev/null"
 #endif
 
-/* `p` moved aside to `p`.old when it is too large. @return 1 moved. */
-static int tx_log_aside(const char *p, int (*let_go)(void))
+/* `p` moved aside to `p`.old when it is too large. `let_go` (may be NULL) is
+ * called before the rename; when it was called, *called is set to 1 whether the
+ * rename worked or not, so that the caller can point stderr back at `p`.
+ * @return 1 moved. */
+static int tx_log_aside(const char *p, int (*let_go)(void), int *called)
 {
     uint64_t sz = 0;
     char    *old;
     int      fd = nodus_fs_open_read(p), moved = 0;
 
+    if (called != NULL) *called = 0;
     if (fd < 0) return 0;
     if (nodus_fs_size(fd, &sz) != 0) sz = 0;
     nodus_fs_close(fd);
@@ -2763,6 +2767,7 @@ static int tx_log_aside(const char *p, int (*let_go)(void))
     if (old == NULL) return 0;
     memcpy(old, p, strlen(p));
     memcpy(old + strlen(p), ".old", 5);
+    if (let_go != NULL && called != NULL) *called = 1;
     if (let_go == NULL || let_go() == 0)
         moved = nodus_fs_rename(p, old) == 0;
     free(old);
@@ -2780,11 +2785,25 @@ static int tx_log_let_go(void)
 static void tx_log_look(const char *data_dir)
 {
     char *p = path_of(data_dir, NLCMD_LOG_FILE);
+    int   let_go = 0;
 
     if (p == NULL || g_msg == NULL || g_msg == stderr) { free(p); return; }
-    if (tx_log_aside(p, tx_log_let_go) && freopen(p, "a", stderr) == NULL)
+    (void)tx_log_aside(p, tx_log_let_go, &let_go);
+    /* once stderr was let go it is pointed back at the log file, whether the
+     * file was moved or the rename failed (then the lines go on at its end);
+     * when even that fails it stays on the null device */
+    if (let_go && freopen(p, "a", stderr) == NULL)
         (void)freopen(NLCMD_LOG_NOWHERE, "a", stderr);
     free(p);
+}
+
+void nlcmd_test_log_look(const char *data_dir, FILE *msg)
+{
+    FILE *before = g_msg;
+
+    g_msg = msg;
+    tx_log_look(data_dir);
+    g_msg = before;
 }
 
 static void tx_log_redirect(const char *data_dir)
@@ -2797,7 +2816,7 @@ static void tx_log_redirect(const char *data_dir)
     if (nodus_fs_is_dir(data_dir) != 1) return;
     p = path_of(data_dir, NLCMD_LOG_FILE);
     if (p == NULL) return;
-    (void)tx_log_aside(p, NULL);
+    (void)tx_log_aside(p, NULL, NULL);
     fflush(stderr);
     copy = dup(fileno(stderr));
     f = copy >= 0 ? fdopen(copy, "w") : NULL;

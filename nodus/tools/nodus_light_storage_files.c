@@ -304,6 +304,15 @@ static int recorded_root(nlsf_t *f, uint64_t k, uint8_t root[64]) {
     return rc == NODUS_SDB_OK;
 }
 
+/* What the disk and storage.db say about k right now, against the root the
+ * chain proved for it. The one question plan_step and start_next both ask. */
+static nodus_seg_filestate_t file_state(nlsf_t *f, uint64_t k,
+                                        const uint8_t root[64]) {
+    uint8_t rec[64];
+    const int recorded = recorded_root(f, k, rec);
+    return nodus_seg_file_use(nodus_seg_held(f->dir, k), recorded, rec, root);
+}
+
 /* One slice of the planning: up to NLSF_PLAN_STEP files of the hold list. The
  * CHECK ones are put in front of the absent ones when the list is complete. */
 static void plan_step(nlsf_t *f) {
@@ -318,13 +327,11 @@ static void plan_step(nlsf_t *f) {
     while (f->plan_pos < c->sa->n_hold && done < NLSF_PLAN_STEP) {
         const uint64_t k = c->sa->hold[f->plan_pos++];
         const nodus_sa_segment_t *g = seg_of(c, k);
-        uint8_t rec[64];
         nodus_seg_filestate_t fs;
         done++;
         if (!g || k == f->k) continue;
         if (rejected(f, k, g->root)) continue;
-        fs = nodus_seg_file_use(nodus_seg_held(f->dir, k),
-                                recorded_root(f, k, rec), rec, g->root);
+        fs = file_state(f, k, g->root);
         if (fs == NODUS_SEG_FILE_USE) continue;
         /* a claimed k stays in the list: start_next skips it while the claim
          * lasts and takes it up when the claim ends */
@@ -381,6 +388,26 @@ static void start_next(nlsf_t *f, int64_t now) {
         }
         if (f->cfg.claimed && f->cfg.claimed(f->cfg.claimed_ctx, f->todo[i].k))
             continue;
+        /* the list was made some passes ago: the disk is asked again. A file
+         * that is held and recorded with the proven root needs nothing. One
+         * that was planned as absent and is held now was built by the
+         * fresh-block module, which records it in the host's next pass: the
+         * entry becomes a check and waits once for that record (NLSF_DEFER_NS);
+         * if the file is still not recorded then, the check goes on. */
+        switch (file_state(f, f->todo[i].k, g->root)) {
+        case NODUS_SEG_FILE_USE:
+            finish_todo(f, f->todo[i].k);
+            return;
+        case NODUS_SEG_FILE_CHECK:
+            if (!f->todo[i].check) {
+                f->todo[i].check = 1;
+                f->todo[i].not_before_ns = now + NLSF_DEFER_NS;
+                continue;
+            }
+            break;
+        default:
+            break;
+        }
         f->k = f->todo[i].k;
         f->check = f->todo[i].check;
         memcpy(f->root, g->root, 64);

@@ -56,6 +56,12 @@
  *            run start/stop, and check against nodes that do not answer
  *            (stopped after 3 s) write NOTHING to stdout or stderr (the two are
  *            redirected to files and found empty); the events arrive.
+ *  log       the once-a-minute look at storage.log (nlcmd_test_log_look): a log
+ *            above the limit is moved to storage.log.old and the next line is
+ *            the first of the new storage.log; when the rename fails
+ *            (storage.log.old is a folder that is not empty) the next line is
+ *            still written to storage.log. The case saves the process's stderr
+ *            and gives it back before it checks anything.
  *
  * ── PARAMETERS ──────────────────────────────────────────────────────────
  *  Chain id 32 x 0xC1 (another 32 x 0xD2). The epoch length of the build
@@ -109,6 +115,9 @@
  *           says "no network"); start_real's clearing of the stop flag moved
  *           into rs_open (a stop that comes at once is lost).
  *  nooutput nlcmd_check's quiet: light_set_quiet(1) in light_core_open removed.
+ *  log      tx_log_look: `if (let_go && freopen(` to `if (moved && freopen(`
+ *           (with moved the return of tx_log_aside): the second half fails, the
+ *           stderr stays on the null device after a failed rename.
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
@@ -1514,6 +1523,89 @@ static int t_nooutput(void)
     return 0;
 }
 
+/* NLCMD_LOG_MAX_BYTES of the program (a private constant there) */
+#define T_LOG_MAX (5u * 1024u * 1024u)
+
+/* One look at the log of `run` with a log above the limit. The process's own
+ * stderr is saved and given back before any check (a failed check prints to it).
+ * `old_is_dir` makes <dir>/storage.log.old a folder that is not empty, so the
+ * rename of the log onto it fails. *line_last is 1 when the line written after
+ * the look is the last one of storage.log. */
+static int log_look_case(const char *dir, int old_is_dir, int *line_last,
+                         size_t *log_size, size_t *old_size)
+{
+    static const char line[] = "the line after the look\n";
+    char    lp[320], op[330], in[360];
+    FILE   *f, *msg;
+    int     saved, ok = 0;
+    size_t  i, n = 0;
+    uint8_t *b;
+    char    chunk[1024];
+
+    snprintf(lp, sizeof(lp), "%s/storage.log", dir);
+    snprintf(op, sizeof(op), "%s/storage.log.old", dir);
+    memset(chunk, 'x', sizeof(chunk));
+    chunk[sizeof(chunk) - 1] = '\n';
+    f = fopen(lp, "w");
+    if (f == NULL) return -1;
+    for (i = 0; i < T_LOG_MAX / sizeof(chunk) + 2; i++)
+        if (fwrite(chunk, sizeof(chunk), 1, f) != 1) { fclose(f); return -1; }
+    fclose(f);
+    if (old_is_dir) {
+        snprintf(in, sizeof(in), "%s/inside", op);
+        if (qgp_platform_mkdir(op) != 0) return -1;
+        f = fopen(in, "w");
+        if (f == NULL) return -1;
+        fclose(f);
+    }
+    fflush(stderr);
+    saved = dup(2);
+    msg = saved >= 0 ? fdopen(dup(2), "w") : NULL;
+    if (saved < 0 || msg == NULL) return -1;
+    nlcmd_test_log_look(dir, msg);
+    fprintf(stderr, "%s", line);
+    fflush(stderr);
+    dup2(saved, 2);                       /* the process's own stderr again */
+    close(saved);
+    clearerr(stderr);
+    fclose(msg);
+    b = slurp(lp, &n);
+    if (b != NULL) {
+        *log_size = n;
+        *line_last = n >= sizeof(line) - 1 &&
+                     memcmp(b + n - (sizeof(line) - 1), line, sizeof(line) - 1) == 0;
+        ok = 1;
+    }
+    free(b);
+    *old_size = 0;
+    if (!old_is_dir) {
+        b = slurp(op, &n);
+        if (b != NULL) *old_size = n;
+        free(b);
+    }
+    return ok ? 0 : -1;
+}
+
+static int t_log(void)
+{
+    char   d1[300], d2[300];
+    int    last = 0;
+    size_t ls = 0, os = 0;
+
+    snprintf(g_ctx, sizeof(g_ctx), "log");
+    new_dir(d1, sizeof(d1), "log_moved");
+    CHECK(log_look_case(d1, 0, &last, &ls, &os) == 0, "the case ran (moved)");
+    CHECK(os > T_LOG_MAX, "the old lines are in storage.log.old");
+    CHECK(last && ls == sizeof("the line after the look\n") - 1,
+          "the next line is the only one of the new storage.log");
+
+    new_dir(d2, sizeof(d2), "log_kept");
+    CHECK(log_look_case(d2, 1, &last, &ls, &os) == 0, "the case ran (rename fails)");
+    CHECK(ls > T_LOG_MAX, "a failed rename leaves the log where it is");
+    CHECK(last, "and the next line is still written to storage.log");
+    return 0;
+}
+
 /* The program's functions this test does not call, referenced so the
  * included source builds without unused-function warnings. */
 static void keep_program_functions(void)
@@ -1550,6 +1642,7 @@ int main(void)
     if (t_run() != 0) goto out;
     if (t_nonet() != 0) goto out;
     if (t_nooutput() != 0) goto out;
+    if (t_log() != 0) goto out;
 
     printf("test_light_storage_cmd: %d checks OK\n", g_checks);
     rc = 0;
