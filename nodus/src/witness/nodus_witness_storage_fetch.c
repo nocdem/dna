@@ -254,6 +254,23 @@ nodus_stfetch_code_t nodus_witness_stfetch_serve(
     if (rc < 0) goto done;
     if (rc == 0) { c = NODUS_STFETCH_REF_NOT_PUBLISHED; goto done; }
 
+#ifdef QGP_FAULT_INJECT
+    /* TEST ONLY (-DQGP_FAULT_INJECT=ON, Debug builds): while the file named
+     * by NODUS_FAULT_STFETCH_NOT_HELD exists this node answers a fetch as a
+     * node that has pruned the blocks and holds no file does (stagef
+     * test_light_storage.sh step 6: a short test chain is never pruned, so
+     * every full node would serve). Never compiled into a production build. */
+    {
+        const char *nf = getenv("NODUS_FAULT_STFETCH_NOT_HELD");
+        FILE *ff = nf != NULL ? fopen(nf, "r") : NULL;
+        if (ff != NULL) {
+            fclose(ff);
+            c = NODUS_STFETCH_REF_NOT_HELD;
+            goto done;
+        }
+    }
+#endif
+
     /* 3. the piece */
     c = nodus_stfetch_answer_build(store, seg_dir, req, out, cap, len_out);
 done:
