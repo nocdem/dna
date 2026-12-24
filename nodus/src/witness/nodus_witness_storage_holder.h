@@ -148,7 +148,9 @@ extern "C" {
  *  after its last height must name the block the ledger has there.
  *  @return 1 / 0 (not complete, or of another chain: the tick builds it
  *  again) / -1 fault, also when the ledger has no row at that height (k is not
- *  published yet). Used for k that must be held. */
+ *  published yet; a published k always has the row, Root(k) is computed over
+ *  it). Asked for a k that must be held (the tick, the prune rule) and for a
+ *  published k before its file is read for a peer (0x73, 0x72). */
 int nodus_witness_sthold_held(nodus_witness_t *w, const char *dir, uint64_t k);
 
 /** This node's segment directory: <data_path>/<segment_dir or

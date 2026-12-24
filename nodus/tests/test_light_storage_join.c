@@ -32,8 +32,14 @@
  *           file is recorded the module of the assigned files does nothing
  *           (no list, no build, no request), because the period is claimed;
  *           then the file is held, recorded with Root(2) and counted in
- *           `status`. Breaks: host_claimed returning false (the other module
+ *           `status`. For four deferral periods (4 s) after the record that
+ *           module, whose list still has the entry of the absent file, asks
+ *           for no list, opens no build and no check, sends no request and
+ *           reports no disk error; the file stays held and recorded.
+ *           Breaks: host_claimed returning false (the other module
  *           asks for the list of segment 2 and opens the same .dat.tmp);
+ *           nodus_light_storage_files.c start_next without its file_state
+ *           question (the finished file is taken up: a list is asked for);
  *           nlsb_pass after nlsf_poll in nlsh_poll is NOT caught here (both
  *           modules also guard it).
  *  refused  (the same condition) the chain published another root for segment

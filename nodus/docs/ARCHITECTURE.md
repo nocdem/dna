@@ -7008,7 +7008,8 @@ trip. Measured at E = 15 (360 blocks, 100 ms round trip): 308 ms a block before,
   cites `nodus_inter_dial.c:150` for this pin; that file is core's 4002 dialer — on 4004 the pin is the
   secret connection's key, as 0x72) → segment k published → the piece from the block store, else from the
   held file, else NOT_HELD; the SET piece from the STATE table (LoadValidators(k·17280) — not gated on the
-  block store's base; header(k·17280+1) from the block store when cont = 0), else from the held file. One
+  block store's base; header(k·17280+1) from the block store when cont = 0), else from the held file (the held
+  file under the condition of "Probe from a file" below). One
   block in flight per peer: answers are immediate, and the client keeps one request outstanding.
 - Client: holders of k (set(H), then set(H−E); p2p ID = hex(registered node_fp[0..31])) that are
   connected, then every other connected peer (a full archive node, or any node whose store still has the

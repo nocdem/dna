@@ -31,6 +31,10 @@
  *  last. A k that has no next hash yet is put back (1 s), the others go on.
  *  A k that the fresh-block module claims (`claimed`) is not fetched; a build
  *  of ours that becomes claimed is closed at once (the spool file is theirs).
+ *  The same question is asked once more when a k is taken up, because the list
+ *  is older than the disk: USE by then is finished with no work; a file planned
+ *  as ABSENT that is there and not recorded becomes a CHECK and waits once
+ *  (1 s), because the fresh-block module records its own file in the next pass.
  *
  * ── THE HASH OF HEIGHT k*P + 1 (NODUS_HL_NEXT_*) ─────────────────────────
  *  The build needs it; the list of k does not carry it.
@@ -115,8 +119,9 @@ extern "C" {
 /** CHOSEN: files of the hold list looked at (one marker and index read each) in
  *  one pass while the list of work is made. */
 #define NLSF_PLAN_STEP      8u
-/** CHOSEN: a k that cannot start yet (no next hash) is looked at again after
- *  this long; the others go on meanwhile. */
+/** CHOSEN: a k that cannot start yet (no next hash, or a file that is there and
+ *  not recorded yet) is looked at again after this long; the others go on
+ *  meanwhile. */
 #define NLSF_DEFER_NS       (1000000000LL)
 /** CHOSEN: a hash list that failed (every node wrong or silent) is asked for
  *  again after this long, starting at the next node. */
