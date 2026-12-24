@@ -2738,8 +2738,12 @@ out:
 static FILE *g_msg;
 #define NLCMD_LOG_FILE      "storage.log"
 /** CHOSEN: the log file is moved aside (replacing the one before) when it is
- *  larger than this, at the start and once a minute while `run` runs: the two
- *  files together never grow without bound. */
+ *  larger than this, at the start and once a minute while `run` runs. What
+ *  bounds the two files: this size plus what is written in one minute, for
+ *  storage.log, and the same for storage.log.old, which is the storage.log of
+ *  the move before. While the move keeps failing (for example storage.log.old
+ *  is a folder that is not empty) nothing bounds storage.log: it goes on
+ *  growing at its end until the move works. */
 #define NLCMD_LOG_MAX_BYTES (5u * 1024u * 1024u)
 #define NLCMD_LOG_LOOK_NS   (60LL * 1000000000LL)
 #ifdef _WIN32
@@ -2749,16 +2753,17 @@ static FILE *g_msg;
 #endif
 
 /* `p` moved aside to `p`.old when it is too large. `let_go` (may be NULL) is
- * called before the rename; when it was called, *called is set to 1 whether the
- * rename worked or not, so that the caller can point stderr back at `p`.
+ * called just before the rename, so that the caller's stream is not open on
+ * `p` (Windows renames no file that is open). It does not point the stream
+ * back: the caller opens `p` by its name afterwards (tx_log_look), whether the
+ * file was moved or not.
  * @return 1 moved. */
-static int tx_log_aside(const char *p, int (*let_go)(void), int *called)
+static int tx_log_aside(const char *p, int (*let_go)(void))
 {
     uint64_t sz = 0;
     char    *old;
     int      fd = nodus_fs_open_read(p), moved = 0;
 
-    if (called != NULL) *called = 0;
     if (fd < 0) return 0;
     if (nodus_fs_size(fd, &sz) != 0) sz = 0;
     nodus_fs_close(fd);
@@ -2767,7 +2772,6 @@ static int tx_log_aside(const char *p, int (*let_go)(void), int *called)
     if (old == NULL) return 0;
     memcpy(old, p, strlen(p));
     memcpy(old + strlen(p), ".old", 5);
-    if (let_go != NULL && called != NULL) *called = 1;
     if (let_go == NULL || let_go() == 0)
         moved = nodus_fs_rename(p, old) == 0;
     free(old);
@@ -2780,19 +2784,22 @@ static int tx_log_let_go(void)
     return freopen(NLCMD_LOG_NOWHERE, "a", stderr) != NULL ? 0 : -1;
 }
 
-/* While `run` runs: the lines the other threads write between the two reopens
- * (each one locks the stream) are lost, nothing else. */
+/* While `run` runs, once a minute: the log file that is too large is moved
+ * aside, then stderr is opened on the file that has the name storage.log AT
+ * THIS MOMENT, always. So `run` comes back to the file by its name whatever
+ * happened before: moved by this process, moved by another one (a `status`
+ * started meanwhile), the rename failed (the lines go on at its end), the file
+ * is missing (it is created) or an earlier reopen failed. Only when this
+ * reopen itself fails does stderr stay on the null device, until the next look
+ * tries again. The lines the other threads write between the two reopens (each
+ * one locks the stream) are lost, nothing else. */
 static void tx_log_look(const char *data_dir)
 {
     char *p = path_of(data_dir, NLCMD_LOG_FILE);
-    int   let_go = 0;
 
     if (p == NULL || g_msg == NULL || g_msg == stderr) { free(p); return; }
-    (void)tx_log_aside(p, tx_log_let_go, &let_go);
-    /* once stderr was let go it is pointed back at the log file, whether the
-     * file was moved or the rename failed (then the lines go on at its end);
-     * when even that fails it stays on the null device */
-    if (let_go && freopen(p, "a", stderr) == NULL)
+    (void)tx_log_aside(p, tx_log_let_go);
+    if (freopen(p, "a", stderr) == NULL)
         (void)freopen(NLCMD_LOG_NOWHERE, "a", stderr);
     free(p);
 }
@@ -2816,7 +2823,7 @@ static void tx_log_redirect(const char *data_dir)
     if (nodus_fs_is_dir(data_dir) != 1) return;
     p = path_of(data_dir, NLCMD_LOG_FILE);
     if (p == NULL) return;
-    (void)tx_log_aside(p, NULL, NULL);
+    (void)tx_log_aside(p, NULL);
     fflush(stderr);
     copy = dup(fileno(stderr));
     f = copy >= 0 ? fdopen(copy, "w") : NULL;

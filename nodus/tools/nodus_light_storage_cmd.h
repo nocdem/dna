@@ -395,8 +395,9 @@ int nlcmd_key_folder_state(const char *identity_dir);
 /** TEST ONLY: the once-a-minute look at <data_dir>/storage.log that `run`
  *  makes, with `msg` as the user's copy of the original stderr (the look does
  *  nothing without one that is not stderr). The copy that was set before is
- *  put back afterwards. The process's stderr is pointed at the log file or at
- *  the null device by it; the caller gives it back. */
+ *  put back afterwards. The look moves a too large log aside, then points the
+ *  process's stderr at the file that has the name storage.log at that moment
+ *  (the null device only when that fails); the caller gives stderr back. */
 void nlcmd_test_log_look(const char *data_dir, FILE *msg);
 
 #ifdef __cplusplus

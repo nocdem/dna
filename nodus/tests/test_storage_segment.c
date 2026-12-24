@@ -207,6 +207,25 @@
  *                   deleted at H+2E; the deletion removes only published
  *                   segments (a file of an unpublished k stays); nothing
  *                   is deleted while storage_set(H) is absent.
+ *  probe_serve_file nodus_witness_stprobe_serve (step 5) with NO block store,
+ *                   this node a member of storage_set(H) that segment 1 is
+ *                   assigned to at H, the requester seated in snapshot(H)
+ *                   (written through nodus_witness_vset_insert), the segment
+ *                   directory found through w->data_path and
+ *                   w->config.segment_dir (nodus_witness_sthold_dir): the
+ *                   ledger's row of segment 1's last height is this chain's
+ *                   block → OK, and the samples pass the check the reporter
+ *                   makes (the case near "the reporter's chain accepts it" of
+ *                   probe_from_file); that row names another block (another
+ *                   chain) → NOT_HELD; no row → FAULT; a refusal writes no
+ *                   length. Epoch length 720 only (the fixture's).
+ *                   Break: in nodus_witness_stprobe_serve (reporter.c) read the
+ *                   file without asking nodus_witness_sthold_held (take
+ *                   `held` as 1): the other chain's file answers OK and the
+ *                   missing row answers OK. Falsely: the segment is assigned
+ *                   through the legacy walk (no chain_config table, so
+ *                   generation 6 is off); the generation-6 rows are not read
+ *                   here.
  *  probe_from_file  LAST (it prunes the fixture): the 0x72 answer built
  *                   from the block store; the sampled blocks deleted from
  *                   the store (pruned) → the store says NOT_HELD and the
@@ -246,7 +265,12 @@
 #include "witness/nodus_witness_storage_fetch.h"
 #include "witness/nodus_witness_storage_holder.h"
 #include "witness/nodus_witness_storage_probe.h"
+#include "witness/nodus_witness_storage_reporter.h"
 #include "witness/nodus_witness_v2_storage.h"
+#include "witness/nodus_witness_host.h"
+#include "witness/nodus_witness_vset.h"
+#include "crypto/nodus_identity.h"
+#include "dnac/vset_wire.h"
 #include "storage/nodus_seg_fetch.h"
 #include "storage/nodus_fs.h"
 
@@ -2878,6 +2902,160 @@ static int t_overlap_delete(void) {
     return 0;
 }
 
+/* ══ probe_serve_file ══════════════════════════════════════════════════ */
+
+/* snapshot(H) of two seats written through nodus_witness_vset_insert (the
+ * table is made here: the witness database of w_open has no such table). Seat
+ * 0's key is `pk0`, seat 1's another one. */
+static int w_snapshot(nodus_witness_t *w, uint64_t H, const uint8_t *pk0) {
+    if (sqlite3_exec(w->db, "CREATE TABLE IF NOT EXISTS validator_set_snapshots "
+                     "(epoch_start INTEGER PRIMARY KEY, active_count INTEGER "
+                     "NOT NULL, snapshot_hash BLOB NOT NULL, snapshot_blob BLOB "
+                     "NOT NULL, created_at_height INTEGER NOT NULL)", NULL,
+                     NULL, NULL) != SQLITE_OK)
+        return -1;
+    dna_vset_snapshot_t *snap = dna_vset_alloc(2);
+    if (!snap) return -1;
+    snap->epoch = H;
+    snap->selection_ruleset = DNA_VSET_RULESET_TOPN_V1;
+    memset(snap->sortition_seed, 0, DNA_VSET_SEED_LEN);
+    for (int i = 0; i < 2; i++) {
+        dna_vset_entry_t *e = &snap->entries[i];
+        memset(e->voter_id, 0, sizeof(e->voter_id));
+        e->voter_id[0] = (uint8_t)(0x70 + i);
+        if (i == 0) memcpy(e->pubkey, pk0, sizeof(e->pubkey));
+        else fill(e->pubkey, sizeof(e->pubkey), 0x6D);
+        e->total_stake = 0;
+        e->self_bond = 0;
+        e->commission_bps = 0;
+    }
+    uint8_t hash[DNA_VSET_HASH_LEN];
+    size_t need = dna_vset_encoded_len(snap), written = 0;
+    uint8_t *blob = need ? malloc(need) : NULL;
+    int rc = -1;
+    if (blob && dna_vset_encode(snap, blob, need, &written) == 0 &&
+        dna_vset_hash_bytes(blob, written, hash) == 0)
+        rc = nodus_witness_vset_insert(w, H, blob, written, hash, H);
+    free(blob);
+    dna_vset_free(&snap);
+    return rc;
+}
+
+static int t_probe_serve_file(void) {
+    nodus_witness_t *w = NULL;
+    CHECK(w_open(&w) == 0, "witness database");
+    const uint64_t H = 3 * E_LEN;
+    nodus_identity_t *id = calloc(1, sizeof(*id));
+    nodus_witness_host_t *host = calloc(1, sizeof(*host));
+    nodus_storage_set_t *set = calloc(1, sizeof(*set));
+    uint8_t *out = malloc(NODUS_STPROBE_MSG_MAX);
+    CHECK(id && host && set && out, "alloc");
+    uint8_t me[64], other[64], req_pk[DNAC_PUBKEY_SIZE], req_fp[64], root[64];
+    fill(id->pk.bytes, sizeof(id->pk.bytes), 0x31);
+    CHECK(qgp_sha3_512(id->pk.bytes, sizeof(id->pk.bytes), me) == 0, "own fp");
+    fill(other, 64, 0x99);
+    fill(root, 64, 0x5E);
+    fill(req_pk, sizeof(req_pk), 0x52);
+    CHECK(qgp_sha3_512(req_pk, DNAC_PUBKEY_SIZE, req_fp) == 0, "requester fp");
+    host->identity = id;
+    w->host = host;
+    memcpy(w->v2_chain32, CHAIN, 32);
+    w->v2_chain32_valid = true;
+
+    /* the directory the serving side looks in: <data_path>/<segment_dir> */
+    {
+        const char *slash = strrchr(G.export_dir, '/');
+        CHECK(slash != NULL && (size_t)(slash - G.export_dir) <
+                  sizeof(w->data_path) &&
+              strlen(slash + 1) < sizeof(w->config.segment_dir),
+              "the export directory fits the witness's path fields");
+        memcpy(w->data_path, G.export_dir, (size_t)(slash - G.export_dir));
+        w->data_path[slash - G.export_dir] = '\0';
+        snprintf(w->config.segment_dir, sizeof(w->config.segment_dir), "%s",
+                 slash + 1);
+        char d[NODUS_SEG_PATH_MAX];
+        CHECK(nodus_witness_sthold_dir(w, d, sizeof(d)) == 0 &&
+              strcmp(d, G.export_dir) == 0, "found through the witness paths");
+    }
+    /* storage_set(H) = {this node, another}, segment 1 published (then both
+     * are its holders), the requester seated in snapshot(H) */
+    {
+        uint8_t m[2][64];
+        uint32_t s[2] = { 0, 0 };
+        memcpy(m[0], other, 64);
+        memcpy(m[1], me, 64);
+        CHECK(w_set(w, H, m, s, 2) == 0, "set(H) with this node");
+    }
+    CHECK(nodus_witness_storage_set_get(w, H, set) == 0 && set->count == 2,
+          "set(H) read back");
+    CHECK(w_exec(w, "INSERT INTO v2_storage_segments VALUES (?1, ?2, ?3)", 1,
+                 root, 64, 1) == 0, "segment 1 published");
+    CHECK(w_snapshot(w, H, req_pk) == 0, "snapshot(H)");
+
+    uint64_t *ks = NULL;
+    size_t nks = 0;
+    CHECK(nodus_witness_stprobe_eligible_alloc(w, H, me, &ks, &nks) == 0 &&
+          nks == 1 && ks && ks[0] == 1, "segment 1 is assigned to this node at H");
+
+    nodus_stprobe_req_t r;
+    memset(&r, 0, sizeof(r));
+    memcpy(r.chain_id, CHAIN, 32);
+    r.epoch_start = H;
+    memcpy(r.set_hash, set->set_hash, 64);
+    memcpy(r.target_fp, me, 64);
+    memcpy(r.reporter_fp, req_fp, 64);
+    fill(r.nonce, sizeof(r.nonce), 0x40);
+    r.deadline_ms = 1000;
+#define SERVE() nodus_witness_stprobe_serve(w, NULL, req_fp, &r, E_LEN, 1000, \
+                                            out, NODUS_STPROBE_MSG_MAX, &len)
+    size_t len = 0;
+
+    /* 1. the ledger's row of the file's last height is this chain's block */
+    CHECK(w_exec(w, "INSERT INTO v2_blocks VALUES (?1, ?2)", P_LEN,
+                 G.v2[P_LEN], 64, 0) == 0, "the ledger's row of the last height");
+    CHECK(SERVE() == NODUS_STPROBE_OK && len > 0,
+          "no store, a file of this chain: answered from the file");
+    {
+        uint8_t x[3][64], hh[3][64], hh1[3][64], rq[64];
+        uint64_t h[3];
+        CHECK(nodus_stprobe_samples(r.nonce, me, ks, 1, x, h) == 0 &&
+              nodus_stprobe_req_id(&r, rq) == 0, "samples and request id");
+        for (int i = 0; i < 3; i++) {
+            memcpy(hh[i], G.v2[h[i]], 64);
+            memcpy(hh1[i], G.v2[h[i] + 1], 64);
+        }
+        nodus_stprobe_ans_view_t av;
+        CHECK(nodus_stprobe_ans_decode(out, len, &av) == 0, "decodes");
+        CHECK(nodus_stprobe_answer_ok(&av, rq, (const uint8_t (*)[64])x, P_LEN,
+                                      h, (const uint8_t (*)[64])hh,
+                                      (const uint8_t (*)[64])hh1, 0, 10),
+              "the reporter's chain accepts the answer from the file against "
+              "v2_blocks");
+    }
+    /* 2. the row names another block: the file is of another chain */
+    CHECK(sqlite3_exec(w->db, "UPDATE v2_blocks SET block_id = zeroblob(64)",
+                       NULL, NULL, NULL) == SQLITE_OK, "another chain's block");
+    len = 77;
+    CHECK(SERVE() == NODUS_STPROBE_REF_NOT_HELD && len == 0,
+          "a file of another chain is not held, no length");
+    /* 3. no row at the last height: the file's chain is not known */
+    CHECK(w_exec(w, "DELETE FROM v2_blocks WHERE global_height = ?1", P_LEN,
+                 NULL, 0, 0) == 0 && sqlite3_changes(w->db) == 1,
+          "no ledger row at the last height");
+    len = 77;
+    CHECK(SERVE() == NODUS_STPROBE_REF_FAULT && len == 0,
+          "no ledger row: a fault, no length");
+#undef SERVE
+    free(ks);
+    free(out);
+    free(set);
+    w->host = NULL;
+    free(host);
+    free(id);
+    w_close(w);
+    return 0;
+}
+
 /* ══ probe_from_file (LAST: prunes the fixture) ════════════════════════ */
 
 static int t_probe_from_file(void) {
@@ -2971,6 +3149,7 @@ int main(void) {
         { "resume",          t_resume },
         { "serve_refusals",  t_serve_refusals },
         { "overlap_delete",  t_overlap_delete },
+        { "probe_serve_file", t_probe_serve_file },
         { "probe_from_file", t_probe_from_file },
     };
     const char *tmp = getenv("TMPDIR");

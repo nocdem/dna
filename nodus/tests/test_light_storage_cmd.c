@@ -60,8 +60,12 @@
  *            above the limit is moved to storage.log.old and the next line is
  *            the first of the new storage.log; when the rename fails
  *            (storage.log.old is a folder that is not empty) the next line is
- *            still written to storage.log. The case saves the process's stderr
- *            and gives it back before it checks anything.
+ *            still written to storage.log; after a first look another process
+ *            moves storage.log to storage.log.old and makes a new small
+ *            storage.log: the next line after a second look is in the new file,
+ *            not in storage.log.old; storage.log missing at a look: it exists
+ *            afterwards and has the next line. The case saves the process's
+ *            stderr and gives it back before it checks anything.
  *
  * ── PARAMETERS ──────────────────────────────────────────────────────────
  *  Chain id 32 x 0xC1 (another 32 x 0xD2). The epoch length of the build
@@ -115,9 +119,12 @@
  *           says "no network"); start_real's clearing of the stop flag moved
  *           into rs_open (a stop that comes at once is lost).
  *  nooutput nlcmd_check's quiet: light_set_quiet(1) in light_core_open removed.
- *  log      tx_log_look: `if (let_go && freopen(` to `if (moved && freopen(`
- *           (with moved the return of tx_log_aside): the second half fails, the
- *           stderr stays on the null device after a failed rename.
+ *  log      tx_log_look: the reopen `freopen(p, "a", stderr)` made only when
+ *           tx_log_aside returned 1 (the look without the unconditional
+ *           reopen): the second half fails (stderr stays on the null device
+ *           after a failed rename), and so do the two looks that follow a move
+ *           by another process and a missing file (the line goes to the moved
+ *           or removed file).
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
@@ -1586,10 +1593,77 @@ static int log_look_case(const char *dir, int old_is_dir, int *line_last,
     return ok ? 0 : -1;
 }
 
+/* Two looks with the log changed from outside between them. `how` 1: another
+ * process moved storage.log to storage.log.old and made a new small storage.log;
+ * `how` 2: storage.log is gone. The line written after the second look must be
+ * in the storage.log of that moment (which must exist), never in storage.log.old.
+ * *in_log is 1 when it is the last line of storage.log, *in_old 1 when it is in
+ * storage.log.old. The process's stderr is saved and given back as above. */
+static int log_two_looks_case(const char *dir, int how, int *in_log, int *in_old)
+{
+    static const char first[] = "the line after the first look\n";
+    static const char line[]  = "the line after the second look\n";
+    char     lp[320], op[330];
+    FILE    *f, *msg;
+    int      saved;
+    size_t   n = 0;
+    uint8_t *b;
+
+    snprintf(lp, sizeof(lp), "%s/storage.log", dir);
+    snprintf(op, sizeof(op), "%s/storage.log.old", dir);
+    *in_log = 0;
+    *in_old = 0;
+    f = fopen(lp, "w");                   /* a small log: the looks move nothing */
+    if (f == NULL) return -1;
+    fclose(f);
+    fflush(stderr);
+    saved = dup(2);
+    msg = saved >= 0 ? fdopen(dup(2), "w") : NULL;
+    if (saved < 0 || msg == NULL) return -1;
+    nlcmd_test_log_look(dir, msg);
+    fprintf(stderr, "%s", first);
+    fflush(stderr);
+    if (how == 1) {
+        if (rename(lp, op) != 0) goto fail;
+        f = fopen(lp, "w");
+        if (f == NULL) goto fail;
+        fputs("a new log of another process\n", f);
+        fclose(f);
+    } else if (remove(lp) != 0) {
+        goto fail;
+    }
+    nlcmd_test_log_look(dir, msg);
+    fprintf(stderr, "%s", line);
+    fflush(stderr);
+    dup2(saved, 2);
+    close(saved);
+    clearerr(stderr);
+    fclose(msg);
+    b = slurp(lp, &n);
+    if (b == NULL) return -1;             /* it must exist: reopened by name */
+    *in_log = n >= sizeof(line) - 1 &&
+              memcmp(b + n - (sizeof(line) - 1), line, sizeof(line) - 1) == 0;
+    free(b);
+    if (how == 1) {
+        b = slurp(op, &n);
+        if (b == NULL) return -1;
+        *in_old = n >= sizeof(line) - 1 &&
+                  memcmp(b + n - (sizeof(line) - 1), line, sizeof(line) - 1) == 0;
+        free(b);
+    }
+    return 0;
+fail:
+    dup2(saved, 2);
+    close(saved);
+    clearerr(stderr);
+    fclose(msg);
+    return -1;
+}
+
 static int t_log(void)
 {
-    char   d1[300], d2[300];
-    int    last = 0;
+    char   d1[300], d2[300], d3[300], d4[300];
+    int    last = 0, in_log = 0, in_old = 0;
     size_t ls = 0, os = 0;
 
     snprintf(g_ctx, sizeof(g_ctx), "log");
@@ -1603,6 +1677,17 @@ static int t_log(void)
     CHECK(log_look_case(d2, 1, &last, &ls, &os) == 0, "the case ran (rename fails)");
     CHECK(ls > T_LOG_MAX, "a failed rename leaves the log where it is");
     CHECK(last, "and the next line is still written to storage.log");
+
+    new_dir(d3, sizeof(d3), "log_moved_by_other");
+    CHECK(log_two_looks_case(d3, 1, &in_log, &in_old) == 0,
+          "the case ran (moved by another process)");
+    CHECK(in_log, "the next line is in the new storage.log");
+    CHECK(!in_old, "and not in storage.log.old");
+
+    new_dir(d4, sizeof(d4), "log_missing");
+    CHECK(log_two_looks_case(d4, 2, &in_log, &in_old) == 0,
+          "the case ran (storage.log missing): it exists afterwards");
+    CHECK(in_log, "and it has the next line");
     return 0;
 }
 
