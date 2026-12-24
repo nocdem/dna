@@ -61,8 +61,9 @@
  *     NODUS_SEG_FETCH_DIAL_WAIT_MS more, the dial is tried ONE more time;
  *   - if that fails as well the holder is left alone for
  *     NODUS_STFETCH_RETRY_MS (one round's wait) and tried again after it.
- * The wait for a dial is bounded: NODUS_SEG_FETCH_DIAL_WAIT_MS = 7 000 ms =
- * the transport's dial timeout 1 s (transport.go:20, nodus/shared/dnac/
+ * The wait for a dial is bounded: NODUS_SEG_FETCH_DIAL_WAIT_MS = 10 000 ms =
+ * the host's random wait before the dial leaves, below 3 s (nodus_p2p_host.h
+ * budget.holder_jitter_ns) + the transport's dial timeout 1 s (transport.go:20, nodus/shared/dnac/
  * cmt_p2p_transport.h CMT_P2P_DEFAULT_DIAL_TIMEOUT_NS) + its handshake 3 s
  * for the secret connection + 3 s for the NodeInfo exchange
  * (CMT_P2P_DEFAULT_HANDSHAKE_TIMEOUT_NS, "once ... and once more", same
@@ -74,7 +75,7 @@
  * it and the request goes to the NEXT candidate at once (a connected peer);
  * the dial is looked at again each time the cursor reaches the holder, and
  * when a round starts over (with or without progress) it is connected and
- * served in its own rank. Reason: a dial takes up to 7 s and the file's
+ * served in its own rank. Reason: a dial takes up to 10 s and the file's
  * grace is counted in epochs; one idle request slot per unconnected holder
  * would cost more than the dial wins (plan 5.4: "Two passes of 17280
  * requests allow a round trip of at most 98 ms"), and an unreachable holder
@@ -182,9 +183,10 @@ extern "C" {
  *  unchanged.) */
 #define NODUS_STFETCH_RETRY_MS       30000
 
-/** The bound of a dial: 1 s dial + 3 s secret-connection handshake + 3 s
- *  NodeInfo handshake (cmt_p2p_transport.h:168-172). */
-#define NODUS_SEG_FETCH_DIAL_WAIT_MS 7000
+/** The bound of a dial: below 3 s before it leaves + 1 s dial + 3 s
+ *  secret-connection handshake + 3 s NodeInfo handshake
+ *  (cmt_p2p_transport.h:168-172). */
+#define NODUS_SEG_FETCH_DIAL_WAIT_MS 10000
 /** Connections opened for fetching at once (plan 5.4). */
 #define NODUS_SEG_FETCH_MAX_DIALS    8u
 /** A fetch connection is closed by the host after this long without a

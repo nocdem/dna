@@ -285,6 +285,25 @@ int  cmt_p2p_pex_attempts_to_dial(const cmt_p2p_pex_t *r,
 /** R-P2P-41: the host's own record changed — push it to every peer. */
 void cmt_p2p_pex_own_record_changed(cmt_p2p_pex_t *r);
 
+/** Nodus addition (reachability, light storage plan 5.8): the sequence number
+ *  of the host's CURRENT own record (host.own_record). false = the host has
+ *  none (not bonded, no address). */
+bool cmt_p2p_pex_own_record_seq(const cmt_p2p_pex_t *r, uint64_t *seq);
+
+/** Nodus addition: has the host's CURRENT own record left completely on the
+ *  connection to `p`: it was handed to the connection by try_push (the push
+ *  of exactly that sequence number), no push is pending, and nothing of the
+ *  peer exchange channel waits in the connection any more
+ *  (cmt_p2p_peer_channel_drained). A message sent on another channel from
+ *  now on follows the record in the byte stream. What is sent, and when, is
+ *  not changed by this call. */
+bool cmt_p2p_pex_own_record_left(cmt_p2p_pex_t *r, const cmt_p2p_peer_t *p);
+
+/** Nodus addition: push the own record to the peer `id` once more (a checker
+ *  answered "no record": it had not accepted the first one yet). Only marks
+ *  the push pending; try_push keeps its spacing (ensurePeersPeriod). */
+void cmt_p2p_pex_push_again(cmt_p2p_pex_t *r, const char *id);
+
 /** True while a PexRequest to `id` is unanswered (requestsSent). */
 bool cmt_p2p_pex_request_outstanding(const cmt_p2p_pex_t *r, const char *id);
 

@@ -23,7 +23,8 @@ static void stop_and_remove_peer(cmt_p2p_switch_t *sw, cmt_p2p_peer_t *p,
                                  int reason);
 static int  add_peer(cmt_p2p_switch_t *sw, cmt_p2p_peer_t *p);
 static void reconnect_to_peer(cmt_p2p_switch_t *sw,
-                              const cmt_p2p_netaddr_t *addr);
+                              const cmt_p2p_netaddr_t *addr, int64_t rest);
+static int64_t redial_rest(cmt_p2p_switch_t *sw, const char *id, int64_t lived);
 
 /* ══ small helpers ════════════════════════════════════════════════════ */
 
@@ -134,6 +135,7 @@ void cmt_p2p_switch_free(cmt_p2p_switch_t *sw)
     cmt_p2p_peer_set_free(&sw->peers);
     free(sw->dialing);
     free(sw->reconnecting);
+    free(sw->rests);
     free(sw->async_dials);
     free(sw->persistent);
     free(sw->unconditional);
@@ -382,7 +384,8 @@ void cmt_p2p_switch_stop_peer_for_error(cmt_p2p_switch_t *sw,
                           "self-reported address is wrong", p->id);
             return;
         }
-        reconnect_to_peer(sw, &addr);
+        reconnect_to_peer(sw, &addr,
+                          redial_rest(sw, addr.id, sw_now(sw) - p->admitted_ns));
     }
 }
 
@@ -437,7 +440,7 @@ static void reconnect_delete(cmt_p2p_switch_t *sw, int i)
 
 /* :400-408 — `go reconnectToPeer(addr)`; the first dial is immediate. */
 static void reconnect_to_peer(cmt_p2p_switch_t *sw,
-                              const cmt_p2p_netaddr_t *addr)
+                              const cmt_p2p_netaddr_t *addr, int64_t rest)
 {
     cmt_p2p_sw_reconnect_t *r;
     void *na;
@@ -457,8 +460,67 @@ static void reconnect_to_peer(cmt_p2p_switch_t *sw,
     r->phase = 0;
     r->i = 0;
     r->start = sw_now(sw);                                 /* :407 */
-    r->next_at = r->start;
+    r->next_at = r->start + rest;                          /* rest 0: :415 */
     QGP_LOG_INFO(LOG_TAG, "Reconnecting to peer %s", addr->id);
+}
+
+void cmt_p2p_switch_set_redial_rest(cmt_p2p_switch_t *sw, int64_t short_ns,
+                                    int64_t first_ns, int64_t max_ns)
+{
+    if (sw == NULL) {
+        return;
+    }
+    sw->rest_short_ns = short_ns;
+    sw->rest_first_ns = first_ns > 0 ? first_ns : 0;
+    sw->rest_max_ns = max_ns > first_ns ? max_ns : first_ns;
+}
+
+/* The pause before the redial of persistent peer `id` whose connection lived
+ * `lived` (header of cmt_p2p_switch_set_redial_rest). The list holds only
+ * peers of the persistent list whose last connection was short. */
+static int64_t redial_rest(cmt_p2p_switch_t *sw, const char *id, int64_t lived)
+{
+    cmt_p2p_sw_rest_t *e = NULL;
+    void *na;
+    int i, k;
+
+    if (sw->rest_first_ns <= 0) {
+        return 0;
+    }
+    for (i = 0; i < sw->n_rests;) {
+        bool listed = false;
+
+        for (k = 0; k < sw->n_persistent && !listed; k++) {
+            listed = strcmp(sw->persistent[k].id, sw->rests[i].id) == 0;
+        }
+        if (!listed || (lived >= sw->rest_short_ns &&
+                        strcmp(sw->rests[i].id, id) == 0)) {
+            sw->rests[i] = sw->rests[--sw->n_rests];
+            continue;
+        }
+        i++;
+    }
+    if (lived >= sw->rest_short_ns) {
+        return 0;
+    }
+    for (i = 0; i < sw->n_rests && e == NULL; i++) {
+        if (strcmp(sw->rests[i].id, id) == 0) {
+            e = &sw->rests[i];
+        }
+    }
+    if (e != NULL) {
+        e->rest_ns = e->rest_ns > sw->rest_max_ns / 2 ? sw->rest_max_ns
+                                                      : e->rest_ns * 2;
+        return e->rest_ns;
+    }
+    na = grow(sw->rests, &sw->cap_rests, sw->n_rests, sizeof(*sw->rests));
+    if (na != NULL) {
+        sw->rests = (cmt_p2p_sw_rest_t *)na;
+        e = &sw->rests[sw->n_rests++];
+        snprintf(e->id, sizeof(e->id), "%s", id);
+        e->rest_ns = sw->rest_first_ns;
+    }
+    return sw->rest_first_ns;             /* without memory: no doubling */
 }
 
 /* The outcome of one reconnect dial (:415-425, :439-445). */
@@ -853,7 +915,7 @@ static int dial_outcome(cmt_p2p_switch_t *sw, const cmt_p2p_netaddr_t *addr,
             return err;                                    /* :760 */
         }
         if (cmt_p2p_switch_is_peer_persistent(sw, addr)) { /* :766-768 */
-            reconnect_to_peer(sw, addr);
+            reconnect_to_peer(sw, addr, 0);
         }
         return err;
     }
@@ -1249,8 +1311,9 @@ static int add_peer(cmt_p2p_switch_t *sw, cmt_p2p_peer_t *p)
         QGP_LOG_ERROR(LOG_TAG, "Won't start a peer - switch is not running");
         return CMT_P2P_ERR_NOT_RUNNING;
     }
+    p->admitted_ns = sw_now(sw);
     if (sw->member_reserve > 0) {
-        p->last_msg_ns = sw_now(sw);                       /* idle time starts */
+        p->last_msg_ns = p->admitted_ns;                   /* idle time starts */
     }
     for (i = 0; i < sw->n_reactors; i++) {                 /* :830-832 */
         if (sw->reactors[i].init_peer != NULL) {

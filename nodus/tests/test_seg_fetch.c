@@ -52,7 +52,7 @@
  *               same. Break: in build_list drop `&& !f->host.dial`'s
  *               condition (always skip) → no dial is made.
  *  alone        the only holder is not connected and nobody else is: it is
- *               asked at the end of the dial's bound (7 s), not after the 30 s
+ *               asked at the end of the dial's bound (10 s), not after the 30 s
  *               of a round without anyone; with no dial under way the 30 s
  *               stay. Break: in fetch_send `dial_pending(f, now) ?` → `0 ?`.
  *  record       `dial` answers NO_ADDRESS → its record is asked for by name
@@ -63,12 +63,12 @@
  *               branch calls dial_start instead of dial_ask_record → no
  *               record request.
  *  neverends    a dial that never ends (UNDERWAY, no connection): not dialled
- *               again before NODUS_SEG_FETCH_DIAL_WAIT_MS (7 000 ms), then
- *               its record is asked for, then after 7 000 ms more one more
+ *               again before NODUS_SEG_FETCH_DIAL_WAIT_MS (10 000 ms), then
+ *               its record is asked for, then after 10 000 ms more one more
  *               dial, then it is left alone for NODUS_STFETCH_RETRY_MS, then
  *               dialled again; nothing else waits for it (every request
  *               went to the connected peer on time). Break: change
- *               NODUS_SEG_FETCH_DIAL_WAIT_MS to 700 → the 7 s checks fail.
+ *               NODUS_SEG_FETCH_DIAL_WAIT_MS to 700 → the 10 s checks fail.
  *  eight        12 unconnected holders, every dial UNDERWAY and never ending:
  *               exactly NODUS_SEG_FETCH_MAX_DIALS (8) dials are started; the
  *               others are passed over and the connected peer is served;
@@ -92,7 +92,7 @@
  *               NODUS_SEG_FETCH_DIAL_FULL — the host's places are taken: the
  *               holder stays idle and is looked at again each time the cursor
  *               passes, NO record request is made for it, nobody else waits;
- *               the only holder is looked at again after 7 s, not after the
+ *               the only holder is looked at again after 10 s, not after the
  *               30 s of a round without anyone; when the answer becomes
  *               UNDERWAY it is dialled and served. Break: in dial_start drop
  *               the `DIAL_FULL` branch → the answer is taken like CANNOT and a
@@ -957,10 +957,10 @@ static int t_neverends(void) {
     CHECK(n_dial >= 3 && n_rec >= 1, "dial, record, dial, ... happened");
     CHECK(t_rec[0] - t_dial[0] >= NODUS_SEG_FETCH_DIAL_WAIT_MS &&
           t_rec[0] - t_dial[0] < NODUS_SEG_FETCH_DIAL_WAIT_MS + 2500,
-          "the record is asked for after the dial wait (7 s), not before");
+          "the record is asked for after the dial wait (10 s), not before");
     CHECK(t_dial[1] - t_rec[0] >= NODUS_SEG_FETCH_DIAL_WAIT_MS &&
           t_dial[1] - t_rec[0] < NODUS_SEG_FETCH_DIAL_WAIT_MS + 2500,
-          "the second dial comes 7 s after the record request");
+          "the second dial comes 10 s after the record request");
     CHECK(W.p[a].requests == 0, "a holder that never connects is never asked");
     CHECK(W.p[b].requests > 20, "and nothing else waited for it");
     /* after the second dial fails: left alone for one retry wait, then again */
@@ -1116,7 +1116,7 @@ static int t_full(void) {
           "as soon as a place is free the holder is dialled and served (bounded wait)");
     cl_close(&c);
 
-    /* the only holder, places full: looked at again after the dial bound (7 s),
+    /* the only holder, places full: looked at again after the dial bound (10 s),
      * not after the 30 s of a round without anyone */
     world_reset();
     W.have_dial = W.have_record = W.have_used = 1;
@@ -1133,7 +1133,7 @@ static int t_full(void) {
     CHECK(W.p[h].dials == d0, "not again before the bound");
     while (W.now - t0 < NODUS_SEG_FETCH_DIAL_WAIT_MS + 200) tick(&c, 100, 3);
     CHECK(W.p[h].dials == d0 + 1 && W.p[h].records == 0,
-          "again after 7 s, still no record request");
+          "again after 10 s, still no record request");
     cl_close(&c);
     return 0;
 }

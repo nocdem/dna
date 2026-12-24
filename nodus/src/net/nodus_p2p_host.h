@@ -415,12 +415,28 @@ typedef struct {
      *  no holder dials through the host. */
     int      holder_places;
     int64_t  holder_idle_ns;
+    /** A holder dial leaves after a random time below this (the reference's
+     *  randomSleep before a dial, switch.go:535, :566-569: 3 s). Two storage
+     *  nodes that need a file from each other begin at the same block and
+     *  dial each other at the same moment; with one connection per IP both
+     *  refuse the other's, and both come back after the same fixed wait, so
+     *  without this they never meet. 0 = the dial leaves at once. */
+    int64_t  holder_jitter_ns;
     /** The 0x40 receive buffers: all bytes above their start sizes together
      *  at most this much; each goes back to its start size after the
      *  message; a peer whose message would go beyond is closed (plan:
      *  256 MiB, channel 0x40). 0 = the reference's buffers. */
     size_t   recv_budget_bytes;
     uint8_t  recv_budget_channel;
+    /** The pause before a persistent peer (validator, pin) is redialled after
+     *  a connection shorter than `redial_short_ns`: `redial_first_ns`, twice
+     *  as long after each further short one, at most `redial_max_ns`
+     *  (cmt_p2p_switch_set_redial_rest: a full validator refuses a node that
+     *  is no member yet only after the handshake). first 0 = no pause, the
+     *  reference. */
+    int64_t  redial_short_ns;
+    int64_t  redial_first_ns;
+    int64_t  redial_max_ns;
 } nodus_p2p_budget_t;
 
 /** The plan's numbers (5.7): cap 846, reserve 40, idle 60 s, 8 holder
@@ -429,8 +445,16 @@ typedef struct {
 #define NODUS_P2P_BUDGET_MEMBER_RESERVE 40
 #define NODUS_P2P_BUDGET_IDLE_NS        (60LL * 1000 * 1000 * 1000)
 #define NODUS_P2P_BUDGET_HOLDER_PLACES  8
+#define NODUS_P2P_BUDGET_HOLDER_JITTER_NS \
+    ((int64_t)CMT_P2P_DIAL_RANDOMIZER_INTERVAL_MS * 1000 * 1000)
 #define NODUS_P2P_BUDGET_RECV_BYTES     ((size_t)256 * 1024 * 1024)
 #define NODUS_P2P_BUDGET_RECV_CHANNEL   0x40
+/** CHOSEN: the first pause is the reference's own redial interval (5 s,
+ *  switch.go:22); at 60 s a refused node costs 8 validators together one
+ *  handshake every 7.5 s and still gets a free place within a minute. */
+#define NODUS_P2P_BUDGET_REDIAL_SHORT_NS (60LL * 1000 * 1000 * 1000)
+#define NODUS_P2P_BUDGET_REDIAL_FIRST_NS (5LL * 1000 * 1000 * 1000)
+#define NODUS_P2P_BUDGET_REDIAL_MAX_NS   (60LL * 1000 * 1000 * 1000)
 /** The most holder dials the host tracks (array size). */
 #define NODUS_P2P_HOLDER_MAX            8
 /** The most entries of the replaceable dial list: 128 validators + 16 pins
@@ -543,6 +567,8 @@ typedef struct {
     struct {
         cmt_p2p_netaddr_t addr;                 /* what was dialed           */
         int64_t           last_ns;              /* the last request          */
+        int64_t           dial_at_ns;           /* the dial leaves then; 0 =
+                                                 * it has left              */
     } holders[NODUS_P2P_HOLDER_MAX];
     int                         n_holders;
 
@@ -592,15 +618,18 @@ int  nodus_p2p_host_set_dial_list(nodus_p2p_host_t *h, const char *const *addrs,
                                   int n);
 
 /**
- * A holder dial (plan 5.4): dial "id@ip:port" for fetching. At most
- * budget.holder_places at once. The caller tells the host that it asked
+ * A holder dial (plan 5.4): dial "id@ip:port" for fetching, after a random
+ * wait below budget.holder_jitter_ns (it has its place from now on; when the
+ * peer is connected by then, the place is given back and nothing is dialled).
+ * At most budget.holder_places at once. The caller tells the host that it asked
  * something over it with nodus_p2p_host_holder_touch; after
  * budget.holder_idle_ns without that the host closes the connection (a
  * pinned or a persistent peer is only forgotten, never closed). A dial that failed gives its
  * place back at once. A peer that is connected already, or that something
  * else is dialing, was not opened for fetching: 0 is returned, it takes no
  * place and is not closed for being idle.
- * @return 0 (a dial started, or the address is held or connected already);
+ * @return 0 (a dial started or will start, or the address is held or
+ * connected already);
  * NODUS_P2P_HOLDER_FULL when the places are full; -1 when the budget has no
  * holder places, the entry is bad or the dial was refused (another peer
  * connected from the same address counts as refused).
@@ -650,6 +679,33 @@ void nodus_p2p_host_poll_io(nodus_p2p_host_t *h, int timeout_ms);
 void nodus_p2p_host_pex_tick(nodus_p2p_host_t *h);
 void nodus_p2p_host_own_record_check(nodus_p2p_host_t *h);
 void nodus_p2p_host_flush(nodus_p2p_host_t *h);
+/** Where this node's own signed record stands towards the connected peer
+ *  `peer_id` (the reachability asker asks a checker only once the record has
+ *  left on that connection, light storage plan 5.8). */
+typedef enum {
+    NODUS_P2P_OWNREC_NONE = 0,   /* this node has no signed record of its own
+                                    (not bonded, or no routable address): the
+                                    checker has nothing to dial to           */
+    NODUS_P2P_OWNREC_WAITING,    /* it has one; the CURRENT one has not left
+                                    completely on that connection yet        */
+    NODUS_P2P_OWNREC_LEFT,       /* the current one has left (peer exchange
+                                    handed it over and nothing of that channel
+                                    waits): a message sent now follows it    */
+    NODUS_P2P_OWNREC_NO_EXCHANGE /* this host runs no peer exchange, or that
+                                    peer does not list it: nothing is pushed,
+                                    records come by other means (tests, a
+                                    seeded book); no waiting, no pushing     */
+} nodus_p2p_ownrec_t;
+
+/** The state above; `*seq` (may be NULL) gets the sequence number of the
+ *  current own record in the states WAITING and LEFT, else 0. */
+nodus_p2p_ownrec_t nodus_p2p_host_own_record_state(nodus_p2p_host_t *h,
+                                                   const char *peer_id,
+                                                   uint64_t *seq);
+/** Have the peer exchange push the own record to `peer_id` once more (its
+ *  spacing stays in force). No-op without peer exchange. */
+void nodus_p2p_host_push_own_record(nodus_p2p_host_t *h, const char *peer_id);
+
 /** Stop the switch (the book is saved), finish or drop every worker job,
  *  close every socket, release everything _init / _start built. NULL-safe;
  *  `h` itself is the caller's. */

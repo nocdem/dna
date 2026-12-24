@@ -1713,6 +1713,45 @@ static bool h_own_record(void *ctx, uint8_t rec[CMT_P2P_ADDR_REC_SIZE])
     return true;
 }
 
+nodus_p2p_ownrec_t nodus_p2p_host_own_record_state(nodus_p2p_host_t *h,
+                                                   const char *peer_id,
+                                                   uint64_t *seq)
+{
+    const cmt_p2p_peer_t *peer;
+
+    if (seq != NULL) {
+        *seq = 0;
+    }
+    if (h == NULL || !h->init_ok || peer_id == NULL) {
+        return NODUS_P2P_OWNREC_NONE;
+    }
+    if (h->pex == NULL) {
+        return NODUS_P2P_OWNREC_NO_EXCHANGE;
+    }
+    if (!h->have_own_rec || !h->self_bonded) {      /* h_own_record's rule */
+        return NODUS_P2P_OWNREC_NONE;
+    }
+    if (seq != NULL) {
+        *seq = h->own_seq;
+    }
+    peer = cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&h->sw), peer_id);
+    if (peer != NULL &&
+        !cmt_p2p_node_info_has_channel(cmt_p2p_peer_node_info(peer),
+                                       CMT_P2P_PEX_CHANNEL)) {
+        return NODUS_P2P_OWNREC_NO_EXCHANGE;   /* it does not list peer exchange:
+                                                  nothing can be pushed to it */
+    }
+    return peer != NULL && cmt_p2p_pex_own_record_left(h->pex, peer)
+               ? NODUS_P2P_OWNREC_LEFT : NODUS_P2P_OWNREC_WAITING;
+}
+
+void nodus_p2p_host_push_own_record(nodus_p2p_host_t *h, const char *peer_id)
+{
+    if (h != NULL && h->init_ok && h->pex != NULL) {
+        cmt_p2p_pex_push_again(h->pex, peer_id);
+    }
+}
+
 bool nodus_p2p_host_signed_addr(nodus_p2p_host_t *p,
                                 const uint8_t pk[NODUS_PK_BYTES],
                                 char *out, size_t cap)
@@ -2057,6 +2096,11 @@ int nodus_p2p_host_init(nodus_p2p_host_t *h, const nodus_p2p_host_params_t *prm)
         cmt_p2p_switch_set_member_places(&p->sw, p->budget.member_reserve,
                                          p->budget.member_idle_ns);
     }
+    if (p->budget.redial_first_ns > 0) {
+        cmt_p2p_switch_set_redial_rest(&p->sw, p->budget.redial_short_ns,
+                                       p->budget.redial_first_ns,
+                                       p->budget.redial_max_ns);
+    }
     /* The caller's reactors, in its order (the witness: CONSENSUS first —
      * its InitPeer assigns the consensus index, nodus_witness_p2p.h). */
     for (i = 0; i < prm->n_reactors; i++) {
@@ -2377,8 +2421,12 @@ void nodus_p2p_budget_light(nodus_p2p_budget_t *b)
     b->member_idle_ns = NODUS_P2P_BUDGET_IDLE_NS;
     b->holder_places = NODUS_P2P_BUDGET_HOLDER_PLACES;
     b->holder_idle_ns = NODUS_P2P_BUDGET_IDLE_NS;
+    b->holder_jitter_ns = NODUS_P2P_BUDGET_HOLDER_JITTER_NS;
     b->recv_budget_bytes = NODUS_P2P_BUDGET_RECV_BYTES;
     b->recv_budget_channel = NODUS_P2P_BUDGET_RECV_CHANNEL;
+    b->redial_short_ns = NODUS_P2P_BUDGET_REDIAL_SHORT_NS;
+    b->redial_first_ns = NODUS_P2P_BUDGET_REDIAL_FIRST_NS;
+    b->redial_max_ns = NODUS_P2P_BUDGET_REDIAL_MAX_NS;
 }
 
 int nodus_p2p_host_sets_changed(nodus_p2p_host_t *h,
@@ -2433,6 +2481,7 @@ static int holder_index(const nodus_p2p_host_t *h, const char *id)
 int nodus_p2p_host_holder_dial(nodus_p2p_host_t *h, const char *addr)
 {
     cmt_p2p_netaddr_t na;
+    int64_t at = 0;
     int places, rc, i;
 
     if (h == NULL || !h->init_ok || addr == NULL || !h->sw_init) {
@@ -2454,13 +2503,22 @@ int nodus_p2p_host_holder_dial(nodus_p2p_host_t *h, const char *addr)
     if (h->n_holders >= places) {
         return NODUS_P2P_HOLDER_FULL;       /* the places are full: not a bad address */
     }
-    rc = cmt_p2p_switch_dial_peer_with_address(&h->sw, &na);
-    if (rc != CMT_P2P_ERR_NONE) {
-        return -1;                          /* also: another peer has this IP */
+    if (h->budget.holder_jitter_ns > 0) {
+        if (cmt_p2p_switch_is_dialing_or_existing_address(&h->sw, &na)) {
+            return -1;                      /* another peer has this IP */
+        }
+        at = nodus_p2p_mono_ns(NULL) + 1 +
+             nodus_p2p_rand_int63n(NULL, h->budget.holder_jitter_ns);
+    } else {
+        rc = cmt_p2p_switch_dial_peer_with_address(&h->sw, &na);
+        if (rc != CMT_P2P_ERR_NONE) {
+            return -1;                      /* also: another peer has this IP */
+        }
     }
     i = h->n_holders++;
     h->holders[i].addr = na;
     h->holders[i].last_ns = nodus_p2p_mono_ns(NULL);
+    h->holders[i].dial_at_ns = at;
     return 0;
 }
 
@@ -2492,6 +2550,24 @@ static void holders_tick(nodus_p2p_host_t *h)
         const cmt_p2p_netaddr_t *na = &h->holders[i].addr;
         cmt_p2p_peer_t *peer = cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&h->sw), na->id);
 
+        if (h->holders[i].dial_at_ns != 0) {          /* it has not left yet */
+            if (now < h->holders[i].dial_at_ns && peer == NULL) {
+                i++;
+                continue;
+            }
+            h->holders[i].dial_at_ns = 0;
+            h->holders[i].last_ns = now;
+            if (peer == NULL && !cmt_p2p_switch_is_dialing(&h->sw, na->id) &&
+                cmt_p2p_switch_dial_peer_with_address(&h->sw, na) == CMT_P2P_ERR_NONE) {
+                i++;
+                continue;
+            }
+            /* connected or dialled by somebody else meanwhile (not opened for
+             * fetching: it is not closed), or refused: the place goes back */
+            h->holders[i] = h->holders[h->n_holders - 1];
+            h->n_holders--;
+            continue;
+        }
         if ((peer != NULL || cmt_p2p_switch_is_dialing(&h->sw, na->id)) &&
             now - h->holders[i].last_ns < h->budget.holder_idle_ns) {
             i++;

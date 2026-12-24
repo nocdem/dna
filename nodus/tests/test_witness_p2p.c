@@ -27,7 +27,11 @@
  *       channel 0x20 lands in Q's cmt_conr_t — Q's PeerState for P reads
  *       height 5, round 0. Q's lane went live AFTER the connection existed
  *       (the R-P2P-47 admission path, nodus_witness_p2p_lane_live); P's
- *       lane was live before (the switch's InitPeer/AddPeer path).
+ *       lane was live before (the switch's InitPeer/AddPeer path). The same
+ *       state gives the reachability asker's row: P announced height 5, so
+ *       nodus_witness_p2p_peer_committed_height(Q, P) = 4; an unknown peer
+ *       has none. (Single-line break: `*h = (uint64_t)(ht - 1);` ->
+ *       `*h = (uint64_t)ht;`.)
  *  (1d) CONSENSUS ON 0x21 / 0x22 / 0x23: bytes P sends on each channel are
  *       decoded by Q's cmt_conr_receive — an undecodable body makes the
  *       reactor ask for StopPeerForError (reactor.go:237-240), which the
@@ -911,6 +915,16 @@ static int part1(void) {
         CHECK(drive(d, 2, pred_nrs, lQ, WAIT_MS),
               "(1c) NewRoundStep on 0x20 reached Q's consensus reactor");
         CHECK(has_peer(Q, idp), "(1c) a valid 0x20 message keeps the peer");
+        /* the reachability asker's row (light storage plan 5.8): P announced
+         * height 5, so it has committed 4; an unknown peer has no height */
+        {
+            uint64_t hc = 0;
+
+            CHECK(nodus_witness_p2p_peer_committed_height(Q, idp, &hc) && hc == 4,
+                  "(1c) a peer that announced height 5 has committed 4");
+            CHECK(!nodus_witness_p2p_peer_committed_height(Q, "no-such-peer", &hc),
+                  "(1c) an unknown peer has no committed height");
+        }
     }
 
     /* (1d) 0x21 / 0x22 / 0x23 — undecodable body, the reactor stops P */

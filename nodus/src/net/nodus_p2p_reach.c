@@ -86,8 +86,17 @@ typedef struct {
     uint8_t       ip[NODUS_REACH_IP_LEN];
     uint16_t      port;
     bool          confirmed;      /* this node's own listener saw it         */
-    uint64_t      asked_epoch;
-    bool          cleared;        /* ask again at the next epoch tick        */
+    /* The epoch question (mode 1 from nodus_p2p_reach_epoch_tick), kept per
+     * checker apart from the open request (a mode-0 request keeps it as it
+     * was): */
+    bool          epq;            /* it has been asked at least once         */
+    bool          due;            /* asked again: an unanswered mode-1 request
+                                     was replaced by a mode-0 one           */
+    uint64_t      asked_epoch;    /* mode 1: the CHECKER's epoch at the ask  */
+    uint64_t      rec_seq;        /* mode 1: this node's record seq at the ask:
+                                     a newer one is asked again            */
+    bool          redo;           /* answered 6: pushed again, ask when it has
+                                     left                                  */
     uint32_t      paid;           /* dial data sent for this request         */
     bool          data_refused;
     bool          closed;         /* no request is open; the ids are kept    */
@@ -128,6 +137,7 @@ typedef struct {
     bool          amplify;        /* dip != obs: dial data first             */
     uint32_t      got;
     uint64_t      repeat_at;
+    uint64_t      rec_seq;        /* mode 1: seq of the record read at its turn */
 } req_t;
 
 typedef struct {
@@ -188,6 +198,8 @@ struct nodus_p2p_reach {
     peer_time_t           rec_last[TIMES_CAP];    /* RECORD_REQUEST times     */
     quota_t              *quota;           /* a checker's: QUOTA_CAP entries */
     rec_open_t            recs[REC_OPEN_CAP];
+    uint64_t              none_logged_epoch;   /* asker: "no own record" line */
+    bool                  none_logged;
 };
 
 static int64_t now_ns(void)
@@ -1202,24 +1214,16 @@ static int svc_on_request(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
             return 0;
         }
     } else {
-        const uint8_t *rec = NULL;
-        cmt_p2p_addr_rec_t rr;
-
-        if (member && r->h->book != NULL) {
-            rec = cmt_p2p_addrbook_record(r->h->book, peer, NULL);
-        }
-        if (rec == NULL ||
-            cmt_p2p_addr_rec_parse(rec, CMT_P2P_ADDR_REC_SIZE, &rr) != CMT_OK) {
+        /* Mode 1 is for a member only. Its record is NOT read here: a record
+         * the member pushed just before may still be in verification or on its
+         * way, and the request would dial an older one. It is read when the
+         * request's turn comes (resolve_record). */
+        if (!member) {
             send_plain_answer(r, peer, m->id, NODUS_REACH_CODE_NO_RECORD);
             return 0;
         }
-        dip = rr.ip;
-        dport = rr.port;
-        na = cmt_p2p_netaddr_new_ip_port(&dip, dport);
-        if (strict && !cmt_p2p_netaddr_routable(&na)) {
-            send_plain_answer(r, peer, m->id, NODUS_REACH_CODE_REFUSED);
-            return 0;
-        }
+        memset(&dip, 0, sizeof(dip));
+        dport = 0;
     }
     if (!member) {
         for (i = 0; i < r->nreq; i++) {
@@ -1263,7 +1267,8 @@ static int svc_on_request(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
     q->obs = obs;
     q->dip = dip;
     q->dport = dport;
-    q->amplify = !cmt_p2p_ip_equal(&dip, &obs);
+    q->amplify = m->mode == NODUS_REACH_MODE_OBSERVED &&
+                 !cmt_p2p_ip_equal(&dip, &obs);     /* mode 1: at its turn */
     if (pt != NULL) {
         pt->t = now;
     }
@@ -1442,6 +1447,18 @@ static int svc_on_answer(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
     /* a failed dial may be repeated (codes 1, 2); anything else is the end */
     a->final = m->code != NODUS_REACH_CODE_NO_CONN &&
                m->code != NODUS_REACH_CODE_OTHER_ID;
+    /* Answer 6 to a mode-1 request: the checker holds no record of this node
+     * (it has not accepted the pushed one yet, or refused it because it had
+     * not yet seen this node in the set). Push the record to that checker once
+     * more (the spacing of pushes stays) and ask again when it has left; no
+     * other code is asked again (the checker repeats failed dials itself). */
+    a->redo = false;
+    if (a->mode == NODUS_REACH_MODE_RECORD && m->code == NODUS_REACH_CODE_NO_RECORD &&
+        nodus_p2p_host_own_record_state(r->h, peer, NULL) !=
+            NODUS_P2P_OWNREC_NO_EXCHANGE) {
+        a->redo = true;
+        nodus_p2p_host_push_own_record(r->h, peer);
+    }
     ev = event_slot(r);
     if (ev != NULL) {
         ev->kind = NODUS_P2P_REACH_EV_ANSWER;
@@ -1610,9 +1627,13 @@ void nodus_p2p_reach_on_peer_gone(nodus_p2p_host_t *h, const char *peer_id)
 
 /* ── the asker's calls ──────────────────────────────────────────────── */
 
-int nodus_p2p_reach_ask(nodus_p2p_host_t *h, const char *checker_id,
-                        uint8_t mode, uint16_t port,
-                        uint8_t id_out[NODUS_REACH_ID_LEN])
+/* The one place a REQUEST leaves. `epoch` is the epoch the ask is recorded in
+ * (the asker's own for a call from outside, the CHECKER's for the epoch tick),
+ * `rec_seq` the sequence number of this node's own record the request relies
+ * on (0 = none, mode 0). */
+static int ask_send(nodus_p2p_host_t *h, const char *checker_id, uint8_t mode,
+                    uint16_t port, uint8_t id_out[NODUS_REACH_ID_LEN],
+                    uint64_t epoch, uint64_t rec_seq)
 {
     nodus_p2p_reach_t *r = h != NULL ? h->reach : NULL;
     uint8_t b[NODUS_REACH_LEN_REQUEST], id[NODUS_REACH_ID_LEN];
@@ -1644,18 +1665,54 @@ int nodus_p2p_reach_ask(nodus_p2p_host_t *h, const char *checker_id,
     snprintf(a->checker, sizeof(a->checker), "%s", checker_id);
     memcpy(a->id, id, sizeof(a->id));
     a->mode = mode;
-    a->asked_epoch = cur_epoch(r);
+    /* What the epoch question has asked of this checker (its epoch, the
+     * record's number, redo, due) is kept apart from the open request: a mode-0
+     * request neither sets nor loses it. */
+    a->epq = prev.epq;
+    a->asked_epoch = prev.asked_epoch;
+    a->rec_seq = prev.rec_seq;
+    a->redo = prev.redo;
+    a->due = prev.due;
+    if (mode == NODUS_REACH_MODE_RECORD) {
+        if (prev.epq && prev.redo && epoch == prev.asked_epoch &&
+            rec_seq == prev.rec_seq) {
+            a->paid = prev.paid;    /* asked again after "no record": the same
+                                       question, the same allowance of data */
+        }
+        a->epq = true;
+        a->asked_epoch = epoch;
+        a->rec_seq = rec_seq;
+        a->redo = false;
+        a->due = false;
+    } else if (prev.used && prev.mode == NODUS_REACH_MODE_RECORD && !prev.closed &&
+               !prev.have_answer) {
+        a->due = true;      /* the checker drops the unanswered older request:
+                               no dial would come; the question is due again */
+    }
     if (!nodus_p2p_host_send(h, checker_id, NODUS_REACH_CHANNEL, b,
                              nodus_reach_enc_request(b, a->id, mode,
                                                      mode == NODUS_REACH_MODE_OBSERVED
                                                          ? port : 0))) {
         a->closed = true;                  /* this id was never sent */
+        if (mode == NODUS_REACH_MODE_RECORD) {
+            a->epq = false;                /* the question went nowhere: ask again */
+        }
         return -1;
     }
     if (id_out != NULL) {
         memcpy(id_out, a->id, NODUS_REACH_ID_LEN);
     }
     return 0;
+}
+
+int nodus_p2p_reach_ask(nodus_p2p_host_t *h, const char *checker_id,
+                        uint8_t mode, uint16_t port,
+                        uint8_t id_out[NODUS_REACH_ID_LEN])
+{
+    nodus_p2p_reach_t *r = h != NULL ? h->reach : NULL;
+
+    return ask_send(h, checker_id, mode, port, id_out,
+                    r != NULL ? cur_epoch(r) : 0, 0);
 }
 
 void nodus_p2p_reach_ask_close(nodus_p2p_host_t *h, const char *checker_id)
@@ -1706,37 +1763,83 @@ nodus_reach_verdict_t nodus_p2p_reach_verdict(const nodus_p2p_host_t *h,
     return nodus_reach_verdict(a, n, ip, port);
 }
 
-void nodus_p2p_reach_address_changed(nodus_p2p_host_t *h)
+/* The epoch the CHECKER is in, from the height it announced itself (policy
+ * `checker_height`); without the row it is this node's own. false = not known
+ * yet, or more than one epoch away from this node's own on either side: it is
+ * not asked. The height is the checker's own word, and every question may cost
+ * this node the dial data: a checker that announces ever higher heights, from
+ * wherever it starts, gets at most one question per epoch this node itself goes
+ * through, and the three around it at first; not one per message. (A node more
+ * than an epoch behind the chain could answer no probe, and a checker that far
+ * behind writes no block that could carry its word: it is asked once it has
+ * caught up.) */
+static bool checker_epoch(const nodus_p2p_reach_t *r, const char *id,
+                          uint64_t *epoch)
 {
-    nodus_p2p_reach_t *r = h != NULL ? h->reach : NULL;
-    int i;
+    const uint64_t mine = cur_epoch(r);
+    uint64_t ch = 0;
 
-    for (i = 0; r != NULL && i < ASK_CAP; i++) {
-        r->asks[i].cleared = true;
+    if (r->cfg.policy.checker_height == NULL) {
+        *epoch = mine;
+        return true;
     }
+    if (!r->cfg.policy.checker_height(r->cfg.policy.ctx, id, &ch)) {
+        return false;
+    }
+    *epoch = r->cfg.epoch_len != 0 ? ch / r->cfg.epoch_len : 0;
+    return *epoch <= mine + 1u && *epoch + 1u >= mine;
 }
 
 void nodus_p2p_reach_epoch_tick(nodus_p2p_host_t *h)
 {
     nodus_p2p_reach_t *r = h != NULL ? h->reach : NULL;
     const cmt_p2p_peer_set_t *ps;
-    uint64_t epoch;
     int i;
 
     if (r == NULL || !r->svc || r->cfg.policy.is_checker == NULL) {
         return;
     }
-    epoch = cur_epoch(r);
     ps = cmt_p2p_switch_peers(&h->sw);
     for (i = 0; i < ps->n; i++) {
         const char *id = cmt_p2p_peer_id(ps->list[i]);
         ask_t *a = ask_of(r, id);
+        uint64_t cep = 0, own_seq = 0;
+        nodus_p2p_ownrec_t st;
+        bool need;
 
-        if (!is_checker_id(r, id)) {
+        if (!is_checker_id(r, id) || !checker_epoch(r, id, &cep)) {
+            continue;                      /* not a checker, or its height unknown */
+        }
+        /* The request goes to a checker only after this node's current record
+         * has left on THAT connection, so that the byte stream carries the
+         * record first (the checker reads it when the request's turn comes). */
+        st = nodus_p2p_host_own_record_state(h, id, &own_seq);
+        if (st == NODUS_P2P_OWNREC_NONE) {
+            uint64_t mine = cur_epoch(r);
+
+            if (!r->none_logged || r->none_logged_epoch != mine) {
+                r->none_logged = true;
+                r->none_logged_epoch = mine;
+                QGP_LOG_WARN(LOG_TAG, "epoch %llu: this node has no signed "
+                             "record of its own (not bonded, or no address): "
+                             "there is nothing for a checker to dial, nobody "
+                             "is asked", (unsigned long long)mine);
+            }
             continue;
         }
-        if (a == NULL || a->closed || a->cleared || a->asked_epoch != epoch) {
-            (void)nodus_p2p_reach_ask(h, id, NODUS_REACH_MODE_RECORD, 0, NULL);
+        if (st == NODUS_P2P_OWNREC_WAITING) {
+            continue;                      /* the record has not left yet */
+        }
+        if (a != NULL && !a->closed && a->mode == NODUS_REACH_MODE_OBSERVED) {
+            continue;       /* a mode-0 request is open (answered or not): the
+                               embedder closes it when it has its verdict */
+        }
+        /* `cep > asked`: a height only rises; one that goes back and forth is
+         * no new epoch */
+        need = a == NULL || !a->epq || cep > a->asked_epoch || a->redo || a->due ||
+               (st == NODUS_P2P_OWNREC_LEFT && own_seq > a->rec_seq);
+        if (need) {
+            (void)ask_send(h, id, NODUS_REACH_MODE_RECORD, 0, NULL, cep, own_seq);
         }
     }
 }
@@ -1906,6 +2009,45 @@ static req_t *oldest_in(nodus_p2p_reach_t *r, rstage_t st, const int n[2])
     return best;
 }
 
+/* A mode-1 request's turn has come: read the member's signed record NOW, the
+ * address to dial, its sequence number, and apply the rules of the address
+ * (strict: routable) and of the dial data (another IP than the observed one).
+ * A repeat reads it again at its turn.
+ * @return 0 resolved (the NOTICE may go); 1 a record of the member is still in
+ * verification: the request waits for a later pass and keeps its place; -1 it
+ * was answered (6 no record, 4 refused) and is over. */
+static int resolve_record(nodus_p2p_reach_t *r, req_t *q)
+{
+    const uint8_t *rec = NULL;
+    cmt_p2p_addr_rec_t rr;
+    cmt_p2p_netaddr_t na;
+    uint64_t seq = 0;
+
+    if (r->h->book != NULL) {
+        if (cmt_p2p_addrbook_verifying(r->h->book, q->peer)) {
+            return 1;
+        }
+        rec = cmt_p2p_addrbook_record(r->h->book, q->peer, &seq);
+    }
+    if (rec == NULL ||
+        cmt_p2p_addr_rec_parse(rec, CMT_P2P_ADDR_REC_SIZE, &rr) != CMT_OK) {
+        send_answer(r, q, NODUS_REACH_CODE_NO_RECORD, 0);
+        q->st = R_DONE;
+        return -1;
+    }
+    na = cmt_p2p_netaddr_new_ip_port(&rr.ip, rr.port);
+    if (r->h->cfg.addr_book_strict && !cmt_p2p_netaddr_routable(&na)) {
+        send_answer(r, q, NODUS_REACH_CODE_REFUSED, 0);
+        q->st = R_DONE;
+        return -1;
+    }
+    q->dip = rr.ip;
+    q->dport = rr.port;
+    q->rec_seq = seq;
+    q->amplify = !cmt_p2p_ip_equal(&q->dip, &q->obs);
+    return 0;
+}
+
 static void svc_tick(nodus_p2p_reach_t *r, int64_t now)
 {
     uint64_t epoch = cur_epoch(r), height = cur_height(r);
@@ -2018,6 +2160,18 @@ static void svc_tick(nodus_p2p_reach_t *r, int64_t now)
     while ((q = oldest_in(r, R_QUEUED, placed)) != NULL) {
         uint8_t b[NODUS_REACH_LEN_NOTICE];
 
+        if (q->mode == NODUS_REACH_MODE_RECORD) {
+            int rc = resolve_record(r, q);
+
+            if (rc > 0) {
+                q->skip = true;    /* its record is in verification: a later
+                                      pass; the others go on, its place stays */
+                continue;
+            }
+            if (rc < 0) {
+                continue;          /* answered, over */
+            }
+        }
         (void)svc_send(r, q->peer, b,
                        nodus_reach_enc_id_only(b, NODUS_REACH_K_NOTICE, q->id));
         q->st = R_NOTICED;

@@ -506,6 +506,15 @@ bool cmt_p2p_mconn_try_send(cmt_p2p_mconn_t *mc, uint8_t ch_id,
 /** connection.go:413-426 `CanSend` (→ :843-845, the constant-1 quirk). */
 bool cmt_p2p_mconn_can_send(const cmt_p2p_mconn_t *mc, uint8_t ch_id);
 
+/** Nodus addition (no reference counterpart): is every message ever queued on
+ *  channel `ch_id` already in the byte stream — nothing waits in its send
+ *  queue and no message of it is half split into packets? `send_queue_size`
+ *  counts a message until its last packet is taken (:869), so 0 means the
+ *  channel holds nothing back; anything queued on another channel afterwards
+ *  follows it in the stream. false for an unknown channel or a connection
+ *  that is not running. Read-only. */
+bool cmt_p2p_mconn_channel_drained(const cmt_p2p_mconn_t *mc, uint8_t ch_id);
+
 /**
  * connection.go:429-507 `sendRoutine`, one event-loop pass at the host's
  * `now_ns` (file header). No-op when not started, or once the routine has

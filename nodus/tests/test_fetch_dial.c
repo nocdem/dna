@@ -52,10 +52,10 @@
  *             eligible peer (the lookup counter starts at 0), the second to the
  *             second, at once. Break: nodus_seg_fetch_p2p.c on_event: replace
  *             `if (!e->waiting || strcmp(ev->peer_id, e->cur) != 0) return;` by
- *             `return;` → the second is asked only after 1 750 ms (the case then
+ *             `return;` → the second is asked only after 2 500 ms (the case then
  *             fails its 1 000 ms check).
  *  silent     The validator asked first says nothing (its host is not polled):
- *             the second is asked NODUS_SEG_FETCH_P2P_ASK_MS (1 750 ms) later,
+ *             the second is asked NODUS_SEG_FETCH_P2P_ASK_MS (2 500 ms) later,
  *             not before (within 600 ms after), and delivers. Break: set
  *             NODUS_SEG_FETCH_P2P_ASK_MS to 700 (the case has the number
  *             itself). Falsely: the silent host answers when polled again (it
@@ -63,7 +63,7 @@
  *  none       None of the four has the record: four questions to four DIFFERENT
  *             peers, nobody dialled, the fetch goes on with the other peers
  *             (they answer good / refuse alternately; requests keep leaving), and
- *             after the client's wait (7 s + 30 s) a SECOND lookup asks again,
+ *             after the client's wait (10 s + 30 s) a SECOND lookup asks again,
  *             starting at another peer than the first (the start moves by one).
  *             Break: nodus_seg_fetch_p2p.c ask_record: `e->start = 0;`.
  *  dead       The record in the book names a dead address (port 1); a NEWER record
@@ -87,7 +87,8 @@
  *             is the has_address check: the unsigned entry IS in the book while
  *             no dial leaves.
  *  idle       An idle fetch connection is closed by the host (the budget's idle time
- *             is 3 s here) and is dialled again when the holder is needed: two
+ *             is 12 s here, above the client's 10 s wait for a dial, as the plan's
+ *             60 s are) and is dialled again when the holder is needed: two
  *             connections to the holder in all, served again after the second.
  *             Break: nodus_p2p_host.c holders_tick: `now - h->holders[i].last_ns <
  *             h->budget.holder_idle_ns` → `1 ||` (never closed): the case fails at
@@ -114,9 +115,10 @@
  * ── PARAMETERS ─────────────────────────────────────────────────────────────
  * Release or ASan/UBSan build; no compile flag; no environment. Short-epoch builds
  * are not different (no epoch here). allow_duplicate_ip off, addr_book_strict off,
- * PEX on with an hour's period, holder places 8, idle 60 s (3 s in `idle`),
+ * PEX on with an hour's period, holder places 8, idle 60 s (12 s in `idle`), the
+ * random wait before a holder dial as in production (below 3 s),
  * outbound peers 30 (M holds 4 validators + 8 holders). Ports: kernel-chosen on
- * 127.0.0.x. Run time: the waits are the fetch client's own (7 s dial bound, 30 s
+ * 127.0.0.x. Run time: the waits are the fetch client's own (10 s dial bound, 30 s
  * retry); the longest cases (notfound, none, nokey) take about a minute each.
  *
  * With case names as arguments only those run (for a diagnosis; ctest runs
@@ -543,6 +545,7 @@ static int node_build(int i, const char *root, const uint8_t chain[32], const sp
         prm.budget.holder_places = NODUS_P2P_BUDGET_HOLDER_PLACES;
         prm.budget.holder_idle_ns = s->holder_idle_ns != 0 ? s->holder_idle_ns
                                                            : NODUS_P2P_BUDGET_IDLE_NS;
+        prm.budget.holder_jitter_ns = NODUS_P2P_BUDGET_HOLDER_JITTER_NS;
     }
     n->built = true;
     if (nodus_p2p_host_init(&n->h, &prm) != 0 ||
@@ -1143,10 +1146,10 @@ static int run_silent(const char *root, const uint8_t chain[32])
     CHECK(drive(pred_events, &(int){ 1 }, 30000), "silent: the second answered (bounded wait)");
     CHECK(g_q_seen >= 2, "silent: two questions left");
     /* the first question is counted one pass (about 20 ms) after it left */
-    /* (the number itself, not the constant: four questions fit into the 7 s of
+    /* (the number itself, not the constant: four questions fit into the 10 s of
      * the fetch client's wait) */
-    CHECK(g_qt[1] - g_qt[0] >= 1750 - 150 && g_qt[1] - g_qt[0] < 1750 + 600,
-          "silent: the second was asked 1 750 ms after the first, not before");
+    CHECK(g_qt[1] - g_qt[0] >= 2500 - 150 && g_qt[1] - g_qt[0] < 2500 + 600,
+          "silent: the second was asked 2 500 ms after the first, not before");
     CHECK(strcmp(g_ev[0].peer, N[el[1]].sid) == 0 && g_ev[0].found, "silent: and it delivered the record");
     CHECK(drive(pred_served, &want, 60000), "silent: the holder is dialled and delivers");
 out:
@@ -1180,7 +1183,7 @@ static int run_none(const char *root, const uint8_t chain[32])
     CHECK(nodus_seg_fetch_p2p_questions(g_ad) == 4, "none: exactly four questions in the first lookup");
     CHECK(!nodus_p2p_host_has_peer(&N[IDX_M].h, N[H(1)].sid) && g_conn[H(1)] == 0,
           "none: the holder is not dialled");
-    /* the client's wait: 7 s, then one more dial, then 30 s; a second lookup */
+    /* the client's wait: 10 s, then one more dial, then 30 s; a second lookup */
     CHECK(drive(pred_events, &(int){ 8 }, 90000), "none: a second lookup asks again (bounded wait)");
     CHECK(strcmp(g_ev[4].peer, g_ev[0].peer) != 0,
           "none: the second lookup starts at ANOTHER peer than the first");
@@ -1309,7 +1312,7 @@ static int run_idle(const char *root, const uint8_t chain[32])
     cnt_t want1 = { H(1), 3 };
     cnt_t want2;
 
-    CHECK(world_build(root, chain, 1, 3LL * 1000 * 1000 * 1000) == 0, "idle: the hosts (idle time 3 s)");
+    CHECK(world_build(root, chain, 1, 12LL * 1000 * 1000 * 1000) == 0, "idle: the hosts (idle time 12 s)");
     CHECK(validators_connect(), "idle: validators");
     hold_add(0, H(1));
     CHECK(put_record(chain, IDX_M, H(1), H(1), N[H(1)].port, 1) != -1, "idle: the record");

@@ -366,6 +366,14 @@ bool nodus_witness_p2p_peer_id_at(const nodus_witness_p2p_t *p, int i,
                                   char out[CMT_P2P_ID_CAP]);
 /** Whether `peer_id` is in the switch's peer set now (a connected peer). */
 bool nodus_witness_p2p_has_peer(const nodus_witness_p2p_t *p, const char *peer_id);
+/** The height the connected peer `id` has COMMITTED, from the consensus
+ *  reactor's state of it: the height its last NewRoundStep announced minus
+ *  one (a peer works on h + 1 only after block h was applied). false when the
+ *  peer is unknown to the reactor or has announced nothing above 1. The
+ *  reachability asker uses it to ask a validator in that validator's own
+ *  epoch (light storage plan 5.8). */
+bool nodus_witness_p2p_peer_committed_height(const nodus_witness_p2p_t *p,
+                                             const char *id, uint64_t *h);
 /** Whether the connected peer `peer_id` advertises channel `ch` in its
  *  NodeInfo (cmt_p2p_peer.c peer_has_channel: a send on a channel the peer
  *  does not list is refused). False for an unknown peer. */

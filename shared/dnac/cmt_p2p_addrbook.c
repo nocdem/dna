@@ -1603,6 +1603,18 @@ int cmt_p2p_addrbook_pending_verifications(const cmt_p2p_addrbook_t *a)
     return a != NULL ? a->n_pend : 0;
 }
 
+bool cmt_p2p_addrbook_verifying(const cmt_p2p_addrbook_t *a, const char *id)
+{
+    int i;
+
+    for (i = 0; a != NULL && id != NULL && i < a->n_pend; i++) {
+        if (strcmp(a->pend[i].id, id) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void cmt_p2p_addrbook_remove_address(cmt_p2p_addrbook_t *a,
                                      const cmt_p2p_netaddr_t *addr)
 {
