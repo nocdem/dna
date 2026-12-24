@@ -2990,13 +2990,14 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
     hp.n_reactors = n_reactors;
     hp.reach_channel = true;             /* 0x74, plan 5.11 item 5 */
     /* The fetch client dials the holders of a segment through the host
-     * (plan 5.4, 5.7): 8 places, closed after 60 s without a request. These
-     * two fields of the budget are the ONLY ones set; every other field stays
-     * 0, so a full node keeps its present rules. The only code that reads the
-     * two is nodus_p2p_host_holder_dial / holders_tick (net/nodus_p2p_host.c),
+     * (plan 5.4, 5.7): 8 places, closed after 60 s without a request, each
+     * dial after a random wait below 3 s. These three fields of the budget are
+     * the ONLY ones set; every other field stays 0, so a full node keeps its
+     * present rules. The only code that reads the three is nodus_p2p_host_holder_dial / holders_tick (net/nodus_p2p_host.c),
      * which runs only when nodus_seg_fetch_p2p_dial calls it. */
     hp.budget.holder_places = NODUS_P2P_BUDGET_HOLDER_PLACES;
     hp.budget.holder_idle_ns = NODUS_P2P_BUDGET_IDLE_NS;
+    hp.budget.holder_jitter_ns = NODUS_P2P_BUDGET_HOLDER_JITTER_NS;
     hp.policy.ctx = p;
     hp.policy.is_bonded = h_is_bonded;
     hp.policy.bonded_count = h_bonded_count;

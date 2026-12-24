@@ -2421,6 +2421,7 @@ void nodus_p2p_budget_light(nodus_p2p_budget_t *b)
     b->member_idle_ns = NODUS_P2P_BUDGET_IDLE_NS;
     b->holder_places = NODUS_P2P_BUDGET_HOLDER_PLACES;
     b->holder_idle_ns = NODUS_P2P_BUDGET_IDLE_NS;
+    b->holder_jitter_ns = NODUS_P2P_BUDGET_HOLDER_JITTER_NS;
     b->recv_budget_bytes = NODUS_P2P_BUDGET_RECV_BYTES;
     b->recv_budget_channel = NODUS_P2P_BUDGET_RECV_CHANNEL;
     b->redial_short_ns = NODUS_P2P_BUDGET_REDIAL_SHORT_NS;
@@ -2480,6 +2481,7 @@ static int holder_index(const nodus_p2p_host_t *h, const char *id)
 int nodus_p2p_host_holder_dial(nodus_p2p_host_t *h, const char *addr)
 {
     cmt_p2p_netaddr_t na;
+    int64_t at = 0;
     int places, rc, i;
 
     if (h == NULL || !h->init_ok || addr == NULL || !h->sw_init) {
@@ -2501,13 +2503,22 @@ int nodus_p2p_host_holder_dial(nodus_p2p_host_t *h, const char *addr)
     if (h->n_holders >= places) {
         return NODUS_P2P_HOLDER_FULL;       /* the places are full: not a bad address */
     }
-    rc = cmt_p2p_switch_dial_peer_with_address(&h->sw, &na);
-    if (rc != CMT_P2P_ERR_NONE) {
-        return -1;                          /* also: another peer has this IP */
+    if (h->budget.holder_jitter_ns > 0) {
+        if (cmt_p2p_switch_is_dialing_or_existing_address(&h->sw, &na)) {
+            return -1;                      /* another peer has this IP */
+        }
+        at = nodus_p2p_mono_ns(NULL) + 1 +
+             nodus_p2p_rand_int63n(NULL, h->budget.holder_jitter_ns);
+    } else {
+        rc = cmt_p2p_switch_dial_peer_with_address(&h->sw, &na);
+        if (rc != CMT_P2P_ERR_NONE) {
+            return -1;                      /* also: another peer has this IP */
+        }
     }
     i = h->n_holders++;
     h->holders[i].addr = na;
     h->holders[i].last_ns = nodus_p2p_mono_ns(NULL);
+    h->holders[i].dial_at_ns = at;
     return 0;
 }
 
@@ -2539,6 +2550,24 @@ static void holders_tick(nodus_p2p_host_t *h)
         const cmt_p2p_netaddr_t *na = &h->holders[i].addr;
         cmt_p2p_peer_t *peer = cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&h->sw), na->id);
 
+        if (h->holders[i].dial_at_ns != 0) {          /* it has not left yet */
+            if (now < h->holders[i].dial_at_ns && peer == NULL) {
+                i++;
+                continue;
+            }
+            h->holders[i].dial_at_ns = 0;
+            h->holders[i].last_ns = now;
+            if (peer == NULL && !cmt_p2p_switch_is_dialing(&h->sw, na->id) &&
+                cmt_p2p_switch_dial_peer_with_address(&h->sw, na) == CMT_P2P_ERR_NONE) {
+                i++;
+                continue;
+            }
+            /* connected or dialled by somebody else meanwhile (not opened for
+             * fetching: it is not closed), or refused: the place goes back */
+            h->holders[i] = h->holders[h->n_holders - 1];
+            h->n_holders--;
+            continue;
+        }
         if ((peer != NULL || cmt_p2p_switch_is_dialing(&h->sw, na->id)) &&
             now - h->holders[i].last_ns < h->budget.holder_idle_ns) {
             i++;
