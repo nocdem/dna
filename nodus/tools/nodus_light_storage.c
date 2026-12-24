@@ -27,6 +27,15 @@ typedef struct {
     size_t   len;
 } lb_t;
 
+typedef struct {
+    uint64_t k;
+    int      state;           /* nls_lb_state_t                           */
+    int      taken;
+    int      cancelled;       /* dropped by the host thread while taken   */
+    uint8_t *bytes;
+    size_t   len;
+} hl_t;
+
 struct nls {
     pthread_mutex_t mu;
     nls_ctx_t      *cur;
@@ -36,6 +45,7 @@ struct nls {
     asker_t        *askers;
     size_t          n_askers, cap_askers;
     lb_t            lb[NLS_LB_MAX];
+    hl_t            hl[NLS_HL_MAX];
     nls_status_t    st;
 };
 
@@ -76,6 +86,7 @@ void nls_free(nls_t *hub) {
         ctx_drop(hub, c);
     }
     for (size_t i = 0; i < NLS_LB_MAX; i++) free(hub->lb[i].bytes);
+    for (size_t i = 0; i < NLS_HL_MAX; i++) free(hub->hl[i].bytes);
     free(hub->askers);
     pthread_mutex_destroy(&hub->mu);
     free(hub);
@@ -382,6 +393,102 @@ void nls_lb_done(nls_t *hub, uint64_t height, uint8_t *bytes, size_t len) {
             e->len = len;
             e->state = bytes ? NLS_LB_DONE : NLS_LB_FAILED;
             used = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&hub->mu);
+    if (!used) free(bytes);
+}
+
+/* ── the hash lists (plan 5.4): the same shape as the light blocks ───── */
+
+int nls_hl_request(nls_t *hub, uint64_t k) {
+    int rc = -1;
+    pthread_mutex_lock(&hub->mu);
+    for (size_t i = 0; i < NLS_HL_MAX; i++)
+        if (hub->hl[i].state != NLS_LB_NONE && hub->hl[i].k == k) {
+            hub->hl[i].cancelled = 0;
+            rc = 0;
+            goto out;
+        }
+    for (size_t i = 0; i < NLS_HL_MAX; i++)
+        if (hub->hl[i].state == NLS_LB_NONE) {
+            memset(&hub->hl[i], 0, sizeof(hub->hl[i]));
+            hub->hl[i].k = k;
+            hub->hl[i].state = NLS_LB_PENDING;
+            rc = 0;
+            goto out;
+        }
+out:
+    pthread_mutex_unlock(&hub->mu);
+    return rc;
+}
+
+nls_lb_state_t nls_hl_result(nls_t *hub, uint64_t k, uint8_t **bytes,
+                             size_t *len) {
+    nls_lb_state_t s = NLS_LB_NONE;
+    pthread_mutex_lock(&hub->mu);
+    for (size_t i = 0; i < NLS_HL_MAX; i++) {
+        hl_t *e = &hub->hl[i];
+        if (e->state == NLS_LB_NONE || e->k != k) continue;
+        s = (nls_lb_state_t)e->state;
+        if (s == NLS_LB_DONE) {
+            if (bytes) *bytes = e->bytes; else free(e->bytes);
+            if (len) *len = e->len;
+            memset(e, 0, sizeof(*e));
+        } else if (s == NLS_LB_FAILED) {
+            memset(e, 0, sizeof(*e));
+        }
+        break;
+    }
+    pthread_mutex_unlock(&hub->mu);
+    return s;
+}
+
+void nls_hl_cancel(nls_t *hub, uint64_t k) {
+    pthread_mutex_lock(&hub->mu);
+    for (size_t i = 0; i < NLS_HL_MAX; i++) {
+        hl_t *e = &hub->hl[i];
+        if (e->state == NLS_LB_NONE || e->k != k) continue;
+        if (e->state == NLS_LB_PENDING && e->taken) {
+            e->cancelled = 1;                 /* nls_hl_done drops it        */
+        } else {
+            free(e->bytes);
+            memset(e, 0, sizeof(*e));
+        }
+        break;
+    }
+    pthread_mutex_unlock(&hub->mu);
+}
+
+int nls_hl_take(nls_t *hub, uint64_t *k) {
+    int got = 0;
+    pthread_mutex_lock(&hub->mu);
+    for (size_t i = 0; i < NLS_HL_MAX; i++)
+        if (hub->hl[i].state == NLS_LB_PENDING && !hub->hl[i].taken) {
+            hub->hl[i].taken = 1;
+            *k = hub->hl[i].k;
+            got = 1;
+            break;
+        }
+    pthread_mutex_unlock(&hub->mu);
+    return got;
+}
+
+void nls_hl_done(nls_t *hub, uint64_t k, uint8_t *bytes, size_t len) {
+    int used = 0;
+    pthread_mutex_lock(&hub->mu);
+    for (size_t i = 0; i < NLS_HL_MAX; i++) {
+        hl_t *e = &hub->hl[i];
+        if (e->state == NLS_LB_PENDING && e->taken && e->k == k) {
+            if (e->cancelled) {
+                memset(e, 0, sizeof(*e));     /* nobody wants it any more    */
+            } else {
+                e->bytes = bytes;
+                e->len = len;
+                e->state = bytes ? NLS_LB_DONE : NLS_LB_FAILED;
+                used = 1;
+            }
             break;
         }
     }

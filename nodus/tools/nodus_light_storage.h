@@ -104,6 +104,10 @@ extern "C" {
 #define NLS_ASKERS_MAX     4096u
 /** Light-block requests open at once. */
 #define NLS_LB_MAX         8u
+/** Hash-list requests open at once: the list of the segment being built and the
+ *  list of the next one, whose first hash the build needs (plan 5.4). Each
+ *  answer is 64 x P bytes (1 105 920 in production). */
+#define NLS_HL_MAX         2u
 /** Askers in one proof beside the node's own key (plan 5.2 step 1). */
 #define NLS_ASKERS_PER_PROOF 127u
 
@@ -238,6 +242,28 @@ int nls_lb_take(nls_t *hub, uint64_t *height);
 /** Chain thread: complete a taken request (`bytes` malloc'd, ownership
  *  passes; NULL = failed). */
 void nls_lb_done(nls_t *hub, uint64_t height, uint8_t *bytes, size_t len);
+
+/** Host thread: ask for the hash list (table 6, 64 x P bytes) of segment `k`
+ *  (idempotent; plan 5.4). The chain thread serves it only while k is published
+ *  and k, or k - 1, is in the CURRENT hold list (the one list the downloader of
+ *  assigned files needs); it checks the list against the proven Root(k) so that
+ *  a wrong node is known there. Refuses (-1) when NLS_HL_MAX requests are open. */
+int nls_hl_request(nls_t *hub, uint64_t k);
+/** Host thread: the state; DONE hands out the bytes (malloc'd, once: the
+ *  request is then closed). A FAILED request is closed by this call too: ask
+ *  again and the chain thread starts at the node after the one that answered
+ *  last for this k. */
+nls_lb_state_t nls_hl_result(nls_t *hub, uint64_t k, uint8_t **bytes,
+                             size_t *len);
+/** Host thread: drop the request of `k` (a build that was closed, a k that left
+ *  the hold list): bytes already there are freed, a request in flight is
+ *  dropped when the chain thread completes it. */
+void nls_hl_cancel(nls_t *hub, uint64_t k);
+/** Chain thread: the oldest pending request not yet taken. @return 1 / 0. */
+int nls_hl_take(nls_t *hub, uint64_t *k);
+/** Chain thread: complete a taken request (`bytes` malloc'd, ownership passes;
+ *  NULL = failed). */
+void nls_hl_done(nls_t *hub, uint64_t k, uint8_t *bytes, size_t len);
 
 /* ── status ──────────────────────────────────────────────────────────── */
 

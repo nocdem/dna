@@ -2290,6 +2290,7 @@ if(NODUS_EVM_ENABLED)
     add_executable(test_light_storage_host tests/test_light_storage_host.c
                    tools/nodus_light_storage.c
                    tools/nodus_light_storage_chain.c
+                   tools/nodus_light_storage_files.c
                    tools/nodus_light_storage_host.c)
     target_include_directories(test_light_storage_host PRIVATE
                                ${CMAKE_CURRENT_SOURCE_DIR}/tools)
@@ -2303,6 +2304,34 @@ if(NODUS_EVM_ENABLED)
         target_link_options(test_light_storage_host PRIVATE -fsanitize=thread)
     endif()
     add_test(NAME test_light_storage_host COMMAND test_light_storage_host)
+endif()
+# Light storage node, package 7, step 2, part 2a (plan 5.4, 5.10 "Deletion",
+# T7, T8, T13): the fetch of the ASSIGNED FILES, tools/nodus_light_storage_files.c,
+# compiled INTO the test with the hub, the chain side and the host object, on real
+# 4004 hosts over loopback and REAL segment files (a generated chain of whole
+# segments, exported by the full node's own export). The hash-list service of the
+# chain side is covered in test_light_storage_chain. Run: ctest -R
+# test_light_storage_files (minutes: every piece costs the 100 ms flush
+# throttle). NODUS_LS_TSAN=ON builds it with -fsanitize=thread. mkdtemp under
+# $TMPDIR (removed); no environment.
+if(NODUS_EVM_ENABLED)
+    add_executable(test_light_storage_files tests/test_light_storage_files.c
+                   tools/nodus_light_storage.c
+                   tools/nodus_light_storage_chain.c
+                   tools/nodus_light_storage_files.c
+                   tools/nodus_light_storage_host.c)
+    target_include_directories(test_light_storage_files PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_light_storage_files nodus dsa kem nodus crypto pthread)
+    target_compile_definitions(test_light_storage_files PRIVATE
+                               NODUS_WITNESS_INTERNAL_API)
+    target_compile_options(test_light_storage_files PRIVATE -Wall -Wextra)
+    if(NODUS_LS_TSAN)
+        target_compile_options(test_light_storage_files PRIVATE
+                               -fsanitize=thread -g -O1)
+        target_link_options(test_light_storage_files PRIVATE -fsanitize=thread)
+    endif()
+    add_test(NAME test_light_storage_files COMMAND test_light_storage_files)
 endif()
 add_executable(test_storage_consent tests/test_storage_consent.c
                tools/nodus_storage_consent.c)

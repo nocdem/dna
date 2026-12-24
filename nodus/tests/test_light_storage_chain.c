@@ -124,6 +124,10 @@
  *  M33 chain.c nlsc_serve_requests(): lb_last never found .............. M
  *  M34 chain.c attempt(): header h not noted ........................... E
  *  M23 chain.c seats_for(): `if (wr == 1)` -> always A_SOFT (no wait) .. H
+ *  M35 chain.c serve_hash_lists(): the `memcmp(calc, root, 64) == 0` test
+ *      removed (a list that is not the proven one is handed over) ...... N
+ *  M36 chain.c hl_wanted(): `|| c->sa->hold[i] + 1 == k` -> `|| 1` (a list
+ *      is asked of the nodes for any published k) ...................... N
  */
 
 #include "nodus_light_storage_chain.h"
@@ -624,6 +628,9 @@ typedef struct {
     size_t   page_rows;          /* 0 = a list in one page                   */
     size_t   lb_nodes_silent;    /* light block: the first n nodes are silent */
     unsigned lb_calls;
+    unsigned hl_calls;           /* hash list: calls of the row               */
+    int      hl_mode;            /* 0 silent, 1 a list of 64 x P bytes that is
+                                  * not the proven one, 2 a short list        */
 } env_t;
 
 static void env_init(env_t *e, nls_t *hub, const world_t **ws, size_t nw,
@@ -958,6 +965,23 @@ static nlsc_reply_t io_light_block(void *u, size_t node, uint64_t height,
     return NLSC_R_OK;
 }
 
+/* The hash list service of table 6: this fixture's roots are not the roots of
+ * any list, so every list a node can send here is a wrong one; the right list
+ * is accepted in test_light_storage_files (real segments, real Root(k)). */
+static nlsc_reply_t io_hash_list(void *u, size_t node, uint64_t k,
+                                 uint8_t **bytes, size_t *len) {
+    env_t *e = u;
+    const size_t L = (size_t)DNA_V2_SEGMENT_BLOCKS * 64u;
+    (void)node;
+    (void)k;
+    env_idle(e);
+    e->hl_calls++;
+    if (e->hl_mode == 0) return NLSC_R_SILENT;
+    *len = e->hl_mode == 2 ? L - 64u : L;
+    *bytes = calloc(1, *len);
+    return *bytes ? NLSC_R_OK : NLSC_R_SILENT;
+}
+
 static void io_fill(nlsc_io_t *io, env_t *e) {
     memset(io, 0, sizeof(*io));
     io->user = e;
@@ -970,6 +994,7 @@ static void io_fill(nlsc_io_t *io, env_t *e) {
     io->state_proof = io_proof;
     io->rows = io_rows;
     io->light_block = io_light_block;
+    io->hash_list = io_hash_list;
     io->release = io_release;
 }
 
@@ -2544,6 +2569,63 @@ static int group_m(void) {
     return 0;
 }
 
+/* ═══ N: the hash lists of the assigned files (plan 5.4) ═══════════════ */
+
+static int group_n(void) {
+    spec_t s;
+    world_t w;
+    rig_t r;
+    nls_ctx_t *c = NULL;
+    uint64_t k_hold = 0, k_other = 0;
+    uint8_t *b = NULL;
+    size_t len = 0;
+
+    snprintf(g_ctx, sizeof(g_ctx), "N a hash list is asked only for the hold list");
+    spec_base(&s);
+    CHECK(ctx_of(&s, &w, &r, &c) == 0, "context");
+    k_hold = c->sa->hold[0];
+    for (uint64_t k = 1; k <= c->sa->n_seg && !k_other; k++)
+        if (!in_list(c->sa->hold, c->sa->n_hold, k) &&
+            !in_list(c->sa->hold, c->sa->n_hold, k - 1))
+            k_other = k;
+    CHECK(k_hold && k_other, "a fixture with a k that is neither held nor after a held one");
+    nls_ctx_release(c);
+
+    CHECK(nls_hl_request(r.hub, k_other) == 0 && nls_hl_request(r.hub, k_other) == 0,
+          "idempotent");
+    CHECK(nlsc_serve_requests(r.st, &r.io, r.hub) == 1, "served");
+    CHECK(r.env.hl_calls == 0, "no node was asked for a list that is not needed");
+    CHECK(nls_hl_result(r.hub, k_other, &b, &len) == NLS_LB_FAILED, "failed at once");
+
+    snprintf(g_ctx, sizeof(g_ctx), "N a list that is not the proven one counts the node wrong");
+    r.env.hl_mode = 1;
+    CHECK(nls_hl_request(r.hub, k_hold) == 0, "request");
+    CHECK(nls_hl_result(r.hub, k_hold, &b, &len) == NLS_LB_PENDING, "pending");
+    CHECK(nlsc_serve_requests(r.st, &r.io, r.hub) == 1, "served");
+    CHECK(r.env.hl_calls == (unsigned)r.env.nnodes, "every node was asked once");
+    CHECK(nls_hl_result(r.hub, k_hold, &b, &len) == NLS_LB_FAILED && !b,
+          "no list arrives: nothing unchecked is handed over");
+    r.env.hl_calls = 0;
+    r.env.hl_mode = 2;                       /* a list that is too short        */
+    CHECK(nls_hl_request(r.hub, k_hold) == 0, "request");
+    CHECK(nlsc_serve_requests(r.st, &r.io, r.hub) == 1, "served");
+    CHECK(nls_hl_result(r.hub, k_hold, &b, &len) == NLS_LB_FAILED, "a short list fails");
+    r.env.hl_mode = 0;                       /* silent                          */
+    CHECK(nls_hl_request(r.hub, k_hold) == 0, "request");
+    CHECK(nlsc_serve_requests(r.st, &r.io, r.hub) == 1, "served");
+    CHECK(nls_hl_result(r.hub, k_hold, &b, &len) == NLS_LB_FAILED, "a silent node fails");
+
+    snprintf(g_ctx, sizeof(g_ctx), "N the queue is bounded and a request can be cancelled");
+    CHECK(nls_hl_request(r.hub, 1) == 0 && nls_hl_request(r.hub, 2) == 0 &&
+          nls_hl_request(r.hub, 3) == -1, "NLS_HL_MAX requests at once");
+    nls_hl_cancel(r.hub, 1);
+    CHECK(nls_hl_result(r.hub, 1, &b, &len) == NLS_LB_NONE, "cancelled");
+    CHECK(nls_hl_request(r.hub, 3) == 0, "its place is free again");
+    rig_close(&r);
+    world_free(&w);
+    return 0;
+}
+
 /* ═══ main ═════════════════════════════════════════════════════════════ */
 
 int main(void) {
@@ -2559,7 +2641,7 @@ int main(void) {
     }
     if (group_abc() || group_d() || group_e() || group_f() || group_g() ||
         group_h() || group_i() || group_j() || group_k() || group_l() ||
-        group_m()) {
+        group_m() || group_n()) {
         rc = 1;
         goto done;
     }

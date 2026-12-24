@@ -276,6 +276,13 @@ typedef struct {
      *  the caller frees). */
     nlsc_reply_t (*light_block)(void *u, size_t node, uint64_t height,
                                 uint8_t **bytes, size_t *len);
+    /** The hash list of segment k (table 6: the P block hashes in height
+     *  order, exactly 64 x P bytes) from node `node` (bytes malloc'd, the caller
+     *  frees). The module checks the length and the proven Root(k) itself
+     *  (nlsc_serve_requests): a wrong list counts that node wrong for this
+     *  request and the next node is asked. NULL = no list service. */
+    nlsc_reply_t (*hash_list)(void *u, size_t node, uint64_t k,
+                              uint8_t **bytes, size_t *len);
     void (*release)(void *u, void *owner);
 } nlsc_io_t;
 
@@ -335,8 +342,16 @@ typedef struct {
 int nlsc_refresh(nlsc_t *st, const nlsc_io_t *io, nls_t *hub,
                  nlsc_result_t *res);
 
-/** Serve the downloader's pending light-block requests (hub nls_lb_*),
- *  one node after the other until one answers. @return the number served. */
+/** Serve the downloader's pending light-block requests (hub nls_lb_*) and the
+ *  hash-list requests of the assigned files (hub nls_hl_*, plan 5.4), one node
+ *  after the other until one answers. A hash list is served only while its k
+ *  is published in the CURRENT context and k or k - 1 is in its hold list (the
+ *  list of k - 1 is asked for the first hash of k's list, which a build of k - 1
+ *  needs); it counts only when its length is 64 x P and dna_v2_segment_root
+ *  equals the proven Root(k): a node that sends another list is wrong for this
+ *  request (logged), the next node is asked. A repeated request for the same k
+ *  starts at the node after the one that answered last for that k.
+ *  @return the number served. */
 size_t nlsc_serve_requests(nlsc_t *st, const nlsc_io_t *io, nls_t *hub);
 
 /** The verified state the module holds (for the scheduler and `status`). */

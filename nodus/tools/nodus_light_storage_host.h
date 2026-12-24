@@ -43,6 +43,7 @@
 
 #include "nodus_light_storage.h"
 #include "nodus_light_storage_chain.h"
+#include "nodus_light_storage_files.h"
 
 #include "net/nodus_p2p_host.h"
 #include "net/nodus_p2p_reach.h"
@@ -75,10 +76,20 @@ extern "C" {
 #define NLSH_PEERS_MAX     1100u
 
 /** CHOSEN: the per-requester gap of a probe, the full node's (reporter.c,
- *  NODUS_STPROBE_SERVE_GAP_MS = 2000): applied here too, stamped when a probe
- *  is actually served, so a probe that was held and then served counts once.
- *  An honest reporter sends one request per target per epoch. */
+ *  NODUS_STPROBE_SERVE_GAP_MS = 2000): applied here too and stamped as the
+ *  full node stamps it (serve_allow, called first in serve_request): when a
+ *  FRESH probe is taken in, before any check, whatever comes of it, so a peer
+ *  whose probes are refused is limited as well. A held probe that is looked at
+ *  again neither tests nor stamps it, so it counts once. An honest reporter
+ *  sends one request per target per epoch. */
 #define NLSH_PROBE_GAP_NS  ((int64_t)NODUS_STPROBE_SERVE_GAP_MS * 1000000LL)
+
+/** CHOSEN: when the hold of a validator's probe ended although a context
+ *  published AFTER the probe came in still did not reach its epoch, that
+ *  validator named an epoch the chain has not reached (an honest reporter
+ *  probes from H + 2 on): its probes cause no refresh for this long. They are
+ *  still held, and answered when the context comes. */
+#define NLSH_WISH_BLOCK_NS (600LL * 1000000000LL)
 
 /** CHOSEN: how often a connected validator or pin is asked for its status
  *  (0x40) while it is not known to be at this node's current epoch, and the
@@ -273,6 +284,11 @@ typedef struct {
     nlsh_db_t              *db;           /* storage.db under its mutex, or
                                            * NULL (nothing is trusted from it) */
     nlsh_embed_t            embed;
+    /** The fresh-block module builds, or can build, segment k from its spool:
+     *  the fetch of assigned files leaves it alone (NULL = never). Called on
+     *  the host thread. */
+    bool                  (*claimed)(void *ctx, uint64_t k);
+    void                   *claimed_ctx;
     /** TEST ONLY: addr_book_strict off, a dial source address, no PEX
      *  rounds (the harness and the tests on loopback). */
     bool                    test_lax;
@@ -310,11 +326,17 @@ typedef struct {
     uint64_t checks_mode0;       /* mode-0 questions asked (mode 1 is the reach
                                   * module's: nodus_p2p_reach_epoch_tick)    */
     uint64_t deleted;            /* segment files the deletion loop removed  */
+    uint64_t files_pending_served, files_pending_dropped; /* a request that
+                                  * found the queue busy: answered later / not */
     uint64_t addr_set;           /* own addresses handed to the host         */
     int      held_now;           /* probes held at this moment               */
     nlsh_caps_t caps;
 } nlsh_stats_t;
 void nlsh_stats(const nlsh_t *h, nlsh_stats_t *out);
+
+/** The fetch of the assigned files (counters for tests and `status`); NULL
+ *  after the host closed or without a database. */
+nlsf_t *nlsh_files(nlsh_t *h);
 
 /** The status height a peer announced on 0x40 (its block store height), or
  *  false while unknown. One place keeps the heights. */
@@ -333,7 +355,9 @@ size_t nlsh_disk_files(const char *dir, const nls_ctx_t *c, uint64_t **ks);
  *  nls_next_delete are read again, so the latest trusted height of that
  *  moment decides; each file named is deleted (nodus_seg_delete) until none
  *  is left. `busy` are the files an open build or a read holds; the caller
- *  closes an open build first. *deleted counts the files. @return 0 / -1
+ *  closes an open build first. After the complete files the half-written ones
+ *  (the rest of a fetch that was closed when its k left the hold list), outside
+ *  the newest 7 periods. *deleted counts the files. @return 0 / -1
  *  (a delete failed). */
 int nlsh_delete_step(nls_t *hub, const nls_ctx_t *c, const nlsh_caps_t *caps,
                      int verified_run, const char *dir, const uint8_t me[64],

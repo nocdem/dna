@@ -8,6 +8,11 @@
 
 #include "nodus_light_storage_chain.h"
 
+#include "crypto/utils/qgp_log.h"
+#include "dnac/ledger_roots_v2.h"
+
+#define LOG_TAG "LS_CHAIN"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +41,9 @@ struct nlsc {
                                           /* the node after the one that answered
                                            * for this height last; 0 = empty   */
     size_t     lb_slot;
+    size_t     hl_cursor;                 /* first node of the next new hash list */
+    struct { uint64_t k; size_t next; } hl_last[NLS_HL_MAX];
+    size_t     hl_slot;
     /* the lists of the last verified refresh (raw rows) */
     uint8_t   *rows[L_N];
     size_t     rows_len[L_N];
@@ -1101,11 +1109,85 @@ int nlsc_refresh(nlsc_t *st, const nlsc_io_t *io, nls_t *hub,
     return 0;
 }
 
+/* The proven Root(k) and whether k may be served now: published in the CURRENT
+ * context and k, or k - 1, in its hold list. @return 1 / 0. */
+static int hl_wanted(const nls_ctx_t *c, uint64_t k, uint8_t root[64]) {
+    int pub = 0, held = 0;
+    if (!c || !c->sa || !c->sa->assigned) return 0;
+    for (size_t i = 0; i < c->sa->n_seg; i++)
+        if (c->sa->seg[i].k == k) {
+            memcpy(root, c->sa->seg[i].root, 64);
+            pub = 1;
+            break;
+        }
+    for (size_t i = 0; i < c->sa->n_hold && pub; i++)
+        if (c->sa->hold[i] == k || c->sa->hold[i] + 1 == k) held = 1;
+    return pub && held;
+}
+
+static size_t serve_hash_lists(nlsc_t *st, const nlsc_io_t *io, nls_t *hub) {
+    uint64_t k;
+    size_t served = 0;
+    if (!io->hash_list) {
+        /* no list service: every request fails at once, the host thread asks
+         * again later */
+        while (nls_hl_take(hub, &k)) { nls_hl_done(hub, k, NULL, 0); served++; }
+        return served;
+    }
+    while (nls_hl_take(hub, &k)) {
+        uint8_t *bytes = NULL, root[64];
+        size_t len = 0, n = io->node_count(io->user);
+        size_t start = 0, slot = NLS_HL_MAX;
+        nls_ctx_t *c = nls_acquire(hub);
+        const int wanted = hl_wanted(c, k, root);
+        if (c) nls_ctx_release(c);
+        if (!wanted || n == 0) {          /* not (or no longer) the list it needs */
+            nls_hl_done(hub, k, NULL, 0);
+            served++;
+            continue;
+        }
+        for (size_t i = 0; i < NLS_HL_MAX; i++)
+            if (st->hl_last[i].next && st->hl_last[i].k == k) slot = i;
+        if (slot < NLS_HL_MAX) {
+            start = st->hl_last[slot].next;
+        } else {
+            start = st->hl_cursor++;
+            slot = st->hl_slot++ % NLS_HL_MAX;
+            st->hl_last[slot].k = k;
+        }
+        st->hl_last[slot].next = start + 1;
+        for (size_t i = 0; i < n; i++) {
+            uint8_t calc[64];
+            const size_t node = (start + i) % n;
+            if (io->hash_list(io->user, node, k, &bytes, &len) == NLSC_R_OK &&
+                bytes) {
+                /* the check that makes the node known: the length, then the
+                 * proven Root(k) over the list */
+                if (len == (size_t)DNA_V2_SEGMENT_BLOCKS * 64u &&
+                    dna_v2_segment_root(k, (const uint8_t (*)[64])bytes, calc) == 0 &&
+                    memcmp(calc, root, 64) == 0) {
+                    st->hl_last[slot].next = start + i + 1;
+                    break;
+                }
+                QGP_LOG_WARN(LOG_TAG, "node %zu sent a hash list of segment "
+                             "%llu that is not the proven one: wrong", node,
+                             (unsigned long long)k);
+            }
+            free(bytes);
+            bytes = NULL;
+            len = 0;
+        }
+        nls_hl_done(hub, k, bytes, len);
+        served++;
+    }
+    return served;
+}
+
 size_t nlsc_serve_requests(nlsc_t *st, const nlsc_io_t *io, nls_t *hub) {
     uint64_t height;
     size_t served = 0;
-    if (!st || !io || !io->light_block || !io->node_count) return 0;
-    while (nls_lb_take(hub, &height)) {
+    if (!st || !io || !io->node_count) return 0;
+    while (io->light_block && nls_lb_take(hub, &height)) {
         uint8_t *bytes = NULL;
         size_t len = 0, n = io->node_count(io->user);
         /* the host thread checks the block; when it refuses one it asks for
@@ -1133,5 +1215,6 @@ size_t nlsc_serve_requests(nlsc_t *st, const nlsc_io_t *io, nls_t *hub) {
         nls_lb_done(hub, height, bytes, len);
         served++;
     }
+    served += serve_hash_lists(st, io, hub);
     return served;
 }

@@ -38,6 +38,12 @@
  *           connects and one that leaves is dropped (7); seats not known are
  *           held and probes are not paused by a newer header (8); locked
  *           client closes the host (9).
+ *  wire 10-11 (P1, P2) the gap of a probe is stamped at intake: a refused
+ *           probe limits the next (RATE, nothing read), after the gap it is
+ *           looked at again, a held probe is not refused by its own stamp; only
+ *           a validator or pin's held probe asks the chain side for a refresh,
+ *           and one whose hold ended behind a newer context that does not
+ *           reach its epoch is blocked for NLSH_WISH_BLOCK_NS.
  *  reach 1-3 four checkers dial back: reachable, the address taken once; the
  *           listener shut: PORT CLOSED, no address; two checkers: unknown. In 2
  *           and 3 the node is not registered: only mode 0 can answer.
@@ -79,6 +85,9 @@
  *          nls_files_allowed.
  *  wire 7  refresh_view: skip nodus_p2p_host_sets_changed.
  *  wire 8  nlsh_probe_check: seats unknown refuses instead of holding.
+ *  wire 10 run_probe: stamp `p->last_probe_ns` only in answer_probe again.
+ *  wire 11 probe_wish: drop the `!e->pin` test (a member causes a refresh);
+ *          or drop the `p->wish_block_until_ns` test / the block in poll_held.
  *  wire 9  nlsh_poll: drop the `!h->caps.listener` branch.
  *  reach 1 reach_verdict_read: `h->have_addr = 1;` removed. (The REACHABLE test
  *          of reach_take_address breaks nothing alone: have_addr is set for a
@@ -880,6 +889,7 @@ typedef struct {
 } raw_t;
 
 static raw_t R[RAW_MAX];
+#define PROBE_GAP_MS ((int)(NLSH_PROBE_GAP_NS / 1000000LL) + 150)
 static int64_t g_chk_height;             /* what a checker's status announces
                                          * when its status_height is -1       */
 static char g_member_sid[CMT_P2P_ID_CAP]; /* the id the checkers know as a member */
@@ -1174,7 +1184,7 @@ static int raw_dial(raw_t *r, const char *id, const char *ip, uint16_t port) {
     return nodus_p2p_host_set_dial_list(&r->h, addrs, 1);
 }
 
-enum { IV = 0, IM = 1, IS = 2, IL = 3 };   /* the indexes in R: validator, member,
+enum { IV = 0, IM = 1, IS = 2, IL = 3, IV2 = 4 };   /* the indexes in R: validator, member,
                                             * stranger; the light node's own key
                                             * is R[IL] with no host              */
 
@@ -1313,21 +1323,23 @@ static int group_wire(void) {
         nodus_stprobe_req_t rq;
         uint8_t msg[NODUS_STPROBE_REQ_MSG_LEN];
         nodus_stprobe_ans_view_t a;
+        /* from the VALIDATOR: only a verified validator or a pin may cause a
+         * refresh (P2 a); wire 11 shows what a plain member cannot */
         preq(&rq, H + E_LEN, idx_of(R[IM].fp), s.me);
         memcpy(rq.target_fp, R[IL].fp, 64);
-        memcpy(rq.reporter_fp, R[IM].fp, 64);
+        memcpy(rq.reporter_fp, R[IV].fp, 64);
         CHECK(nodus_stprobe_req_encode(&rq, msg) == 0, "encode");
-        CHECK(nodus_p2p_host_send(&R[IM].h, lid, NLSH_CH_STPROBE, msg,
+        CHECK(nodus_p2p_host_send(&R[IV].h, lid, NLSH_CH_STPROBE, msg,
                                   sizeof(msg)), "send probe");
         WAIT((nlsh_stats(g_L, &st), st.held_now == 1), 10000, "held");
         CHECK(nls_epoch_wanted(g_hub) == H + E_LEN,
               "the chain side is asked for the epoch");
         pump(600);
-        CHECK(!raw_take(&R[IM], NLSH_CH_STPROBE, &q), "no answer yet");
+        CHECK(!raw_take(&R[IV], NLSH_CH_STPROBE, &q), "no answer yet");
         s.boundary = H + E_LEN;
         s.seat_idx[0] = s.me;
         CHECK(publish(&s, H + E_LEN + 5) == 0, "context of the next epoch");
-        WAIT(raw_take(&R[IM], NLSH_CH_STPROBE, &q), 10000, "the answer");
+        WAIT(raw_take(&R[IV], NLSH_CH_STPROBE, &q), 10000, "the answer");
         CHECK(nodus_stprobe_ans_decode(q.buf, q.len, &a) == 0 &&
               a.code == NODUS_STPROBE_REF_NO_BLOCKS,
               "answered when the context came (this node holds nothing)");
@@ -1503,6 +1515,8 @@ static int group_wire(void) {
         memcpy(rq.target_fp, R[IL].fp, 64);
         memcpy(rq.reporter_fp, R[IM].fp, 64);
         CHECK(nodus_stprobe_req_encode(&rq, msg) == 0, "encode");
+        pump(PROBE_GAP_MS);                /* the member's last probe is older
+                                            * than the gap (P1)              */
         CHECK(nodus_p2p_host_send(&R[IM].h, lid, NLSH_CH_STPROBE, msg,
                                   sizeof(msg)), "send probe");
         WAIT((nlsh_stats(g_L, &st), st.held_now == 1), 10000,
@@ -1527,6 +1541,7 @@ static int group_wire(void) {
                   NODUS_SDB_OK, "put_file of the first sample's segment");
             nlsh_db_unlock(g_db);
         }
+        pump(PROBE_GAP_MS);
         CHECK(nodus_p2p_host_send(&R[IM].h, lid, NLSH_CH_STPROBE, msg,
                                   sizeof(msg)), "send probe again");
         WAIT(raw_take(&R[IM], NLSH_CH_STPROBE, &q), 10000, "the answer 2");
@@ -1536,6 +1551,141 @@ static int group_wire(void) {
         nlsh_stats(g_L, &st);
         CHECK(st.disk_reads == reads0 + 1,
               "now the disk was read once, after the last check");
+    }
+
+    snprintf(g_ctx, sizeof(g_ctx), "wire 10 (P1): the gap between two probes "
+             "of one peer is stamped when a probe is taken in");
+    {
+        nodus_stprobe_req_t rq;
+        uint8_t msg[NODUS_STPROBE_REQ_MSG_LEN];
+        nodus_stprobe_ans_view_t a;
+        uint64_t reads0;
+        /* the context: epoch H + E, seats known, this node holds 2 segments,
+         * the member is seated: a GOOD probe would be read from the disk */
+        s.boundary = H + E_LEN;
+        s.seats_known = 1;
+        CHECK(publish(&s, H + 10 * E_LEN + 1) == 0, "context");   /* heights above
+                                            * every earlier one, for any E     */
+        pump(PROBE_GAP_MS);
+        /* probe 1: a wrong set hash, refused; probe 2, at once, a good one:
+         * RATE, and nothing was computed or read for it */
+        preq(&rq, H + E_LEN, idx_of(R[IM].fp), s.me);
+        memcpy(rq.target_fp, R[IL].fp, 64);
+        memcpy(rq.reporter_fp, R[IM].fp, 64);
+        rq.set_hash[0] ^= 1;
+        CHECK(nodus_stprobe_req_encode(&rq, msg) == 0, "encode");
+        nlsh_stats(g_L, &st);
+        reads0 = st.disk_reads;
+        CHECK(nodus_p2p_host_send(&R[IM].h, lid, NLSH_CH_STPROBE, msg,
+                                  sizeof(msg)), "send the refused probe");
+        WAIT(raw_take(&R[IM], NLSH_CH_STPROBE, &q), 10000, "refusal");
+        CHECK(nodus_stprobe_ans_decode(q.buf, q.len, &a) == 0 &&
+              a.code == NODUS_STPROBE_REF_SET_MISMATCH, "set mismatch");
+        preq(&rq, H + E_LEN, idx_of(R[IM].fp), s.me);
+        memcpy(rq.target_fp, R[IL].fp, 64);
+        memcpy(rq.reporter_fp, R[IM].fp, 64);
+        CHECK(nodus_stprobe_req_encode(&rq, msg) == 0, "encode");
+        CHECK(nodus_p2p_host_send(&R[IM].h, lid, NLSH_CH_STPROBE, msg,
+                                  sizeof(msg)), "send the good probe at once");
+        WAIT(raw_take(&R[IM], NLSH_CH_STPROBE, &q), 10000, "second answer");
+        CHECK(nodus_stprobe_ans_decode(q.buf, q.len, &a) == 0 &&
+              a.code == NODUS_STPROBE_REF_RATE,
+              "the second probe inside the gap: RATE, though the first was "
+              "refused and never answered");
+        nlsh_stats(g_L, &st);
+        CHECK(st.disk_reads == reads0, "nothing was read for it");
+        /* after the gap the next one is looked at again */
+        pump(PROBE_GAP_MS);
+        CHECK(nodus_p2p_host_send(&R[IM].h, lid, NLSH_CH_STPROBE, msg,
+                                  sizeof(msg)), "send after the gap");
+        WAIT(raw_take(&R[IM], NLSH_CH_STPROBE, &q), 10000, "third answer");
+        CHECK(nodus_stprobe_ans_decode(q.buf, q.len, &a) == 0 &&
+              a.code != NODUS_STPROBE_REF_RATE, "looked at again after the gap");
+        /* a probe that is held and then answered is not refused by its own
+         * stamp */
+        pump(PROBE_GAP_MS);
+        preq(&rq, H + 2 * E_LEN, idx_of(R[IM].fp), s.me);
+        memcpy(rq.target_fp, R[IL].fp, 64);
+        memcpy(rq.reporter_fp, R[IM].fp, 64);
+        CHECK(nodus_stprobe_req_encode(&rq, msg) == 0, "encode");
+        CHECK(nodus_p2p_host_send(&R[IM].h, lid, NLSH_CH_STPROBE, msg,
+                                  sizeof(msg)), "send the probe of the next epoch");
+        WAIT((nlsh_stats(g_L, &st), st.held_now == 1), 10000, "held");
+        pump(300);
+        s.boundary = H + 2 * E_LEN;
+        CHECK(publish(&s, H + 10 * E_LEN + 2) == 0, "context of that epoch");
+        WAIT(raw_take(&R[IM], NLSH_CH_STPROBE, &q), 10000, "held, then answered");
+        CHECK(nodus_stprobe_ans_decode(q.buf, q.len, &a) == 0 &&
+              a.code != NODUS_STPROBE_REF_RATE,
+              "the held probe is not refused by its own stamp");
+    }
+
+    snprintf(g_ctx, sizeof(g_ctx), "wire 11 (P2): only a validator may cause a "
+             "refresh; one that names an epoch the chain has not reached is "
+             "blocked for a while");
+    {
+        nodus_stprobe_req_t rq;
+        uint8_t msg[NODUS_STPROBE_REQ_MSG_LEN];
+        const uint64_t X = H + 9 * E_LEN;      /* far above every context    */
+        uint64_t late0;
+        CHECK(raw_build(IV2, "127.0.0.6", 0, 100) == 0, "second validator");
+        pin_add(&R[IV2]);
+        WAIT(has(&R[IV2]), 20000, "the second validator is dialled");
+        /* a) a member that is no validator: held, nothing is asked for */
+        pump(PROBE_GAP_MS);
+        preq(&rq, X, idx_of(R[IM].fp), s.me);
+        memcpy(rq.target_fp, R[IL].fp, 64);
+        memcpy(rq.reporter_fp, R[IM].fp, 64);
+        rq.deadline_ms = g_wall + 800;
+        CHECK(nodus_stprobe_req_encode(&rq, msg) == 0, "encode");
+        CHECK(nodus_p2p_host_send(&R[IM].h, lid, NLSH_CH_STPROBE, msg,
+                                  sizeof(msg)), "member probe");
+        WAIT((nlsh_stats(g_L, &st), st.held_now == 1), 10000, "held");
+        pump(400);
+        CHECK(nls_epoch_wanted(g_hub) == 0,
+              "a member that is no validator causes no refresh");
+        WAIT((nlsh_stats(g_L, &st), st.held_now == 0), 10000, "its hold ends");
+        /* b) a validator: the wish is there; a newer context that still does
+         * not reach the epoch, then the end of the hold, blocks it */
+        nlsh_stats(g_L, &st);
+        late0 = st.probes_held_late;
+        preq(&rq, X, idx_of(R[IM].fp), s.me);
+        memcpy(rq.target_fp, R[IL].fp, 64);
+        memcpy(rq.reporter_fp, R[IV].fp, 64);
+        rq.deadline_ms = g_wall + 2500;
+        CHECK(nodus_stprobe_req_encode(&rq, msg) == 0, "encode");
+        CHECK(nodus_p2p_host_send(&R[IV].h, lid, NLSH_CH_STPROBE, msg,
+                                  sizeof(msg)), "validator probe");
+        WAIT(nls_epoch_wanted(g_hub) == X, 10000,
+             "a validator's held probe asks for the epoch");
+        s.boundary = H + 2 * E_LEN;
+        CHECK(publish(&s, H + 10 * E_LEN + 3) == 0,
+              "a newer context that does not reach X");
+        WAIT((nlsh_stats(g_L, &st), st.probes_held_late == late0 + 1), 15000,
+             "the hold ends");
+        /* the held probe asked again in every pass until its hold ended, and
+         * the hub keeps the wish until the next publication: this one clears it
+         * (and is a context too, so the block is not set by it) */
+        CHECK(publish(&s, H + 10 * E_LEN + 4) == 0, "a context after the hold");
+        CHECK(nls_epoch_wanted(g_hub) == 0, "no wish is left");
+        pump(PROBE_GAP_MS);
+        CHECK(nodus_p2p_host_send(&R[IV].h, lid, NLSH_CH_STPROBE, msg,
+                                  sizeof(msg)), "the same validator again");
+        WAIT((nlsh_stats(g_L, &st), st.held_now == 1), 10000, "held again");
+        pump(400);
+        CHECK(nls_epoch_wanted(g_hub) == 0,
+              "its next probe asks for nothing (blocked)");
+        /* a second validator's probe for the same epoch still does */
+        preq(&rq, X, idx_of(R[IM].fp), s.me);
+        memcpy(rq.target_fp, R[IL].fp, 64);
+        memcpy(rq.reporter_fp, R[IV2].fp, 64);
+        rq.deadline_ms = g_wall + 2500;
+        CHECK(nodus_stprobe_req_encode(&rq, msg) == 0, "encode");
+        CHECK(nodus_p2p_host_send(&R[IV2].h, lid, NLSH_CH_STPROBE, msg,
+                                  sizeof(msg)), "second validator's probe");
+        WAIT(nls_epoch_wanted(g_hub) == X, 10000,
+             "another validator is not blocked");
+        WAIT((nlsh_stats(g_L, &st), st.held_now == 0), 15000, "holds end");
     }
 
     snprintf(g_ctx, sizeof(g_ctx), "wire 9: the light client is locked: the "

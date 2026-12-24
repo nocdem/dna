@@ -9,6 +9,7 @@
 #include "nodus_light_storage_host.h"
 
 #include "storage/nodus_storage_pure.h"
+#include "storage/nodus_fs.h"
 #include "witness/nodus_witness_storage_segment.h"
 #include "crypto/hash/qgp_sha3.h"
 #include "crypto/utils/qgp_log.h"
@@ -384,6 +385,48 @@ size_t nlsh_disk_files(const char *dir, const nls_ctx_t *c, uint64_t **ks) {
     return n;
 }
 
+static int k_listed(const uint64_t *v, size_t n, uint64_t k) {
+    for (size_t i = 0; i < n; i++)
+        if (v[i] == k) return 1;
+    return 0;
+}
+
+/* The half-written files. A fetch that was closed because its k left the hold
+ * list leaves a seg-k.dat.tmp of up to a whole segment, and nobody finishes
+ * it (the full node drops such a build at once and its nodus_witness_sthold_gc
+ * reads every seg- name for the rest). They are not among the complete files
+ * that nodus_retain_next_delete counts its newest seven in, so they are looked
+ * at here, once it has said that nothing complete is left to delete: every
+ * gate of it was open then, and the height is read again before each file.
+ * Kept: what is held, busy, in the hold list, or one of the newest seven
+ * periods (the fresh blocks build those). */
+static int delete_partials(nls_t *hub, const nls_ctx_t *c, const char *dir,
+                           const uint64_t *busy, size_t n_busy,
+                           unsigned *deleted) {
+    static const nodus_seg_file_t which[] = { NODUS_SEG_F_DAT, NODUS_SEG_F_DAT_TMP };
+    const nodus_sa_ctx_t *sa = c->sa;
+    const uint64_t newest = sa && sa->n_seg ? sa->seg[sa->n_seg - 1].k : 0;
+    for (size_t i = 0; newest && i < sa->n_seg; i++) {
+        const uint64_t k = sa->seg[i].k;
+        char path[NODUS_SEG_PATH_MAX];
+        int there = 0;
+        if (k + NODUS_SPAN_RETAIN_PERIODS > newest) break;
+        if (k_listed(sa->hold, sa->n_hold, k) || k_listed(busy, n_busy, k)) continue;
+        for (size_t j = 0; j < sizeof(which) / sizeof(which[0]) && !there; j++)
+            there = nodus_seg_path(dir, k, which[j], path, sizeof(path)) == 0 &&
+                    nodus_fs_exists(path) == 1;
+        if (!there || nodus_seg_held(dir, k) != 0) continue;
+        if (!nls_files_allowed(hub, c)) return 0;
+        if (nodus_seg_delete(dir, k) != 0) {
+            QGP_LOG_WARN(LOG_TAG, "deleting the rest of segment %llu failed",
+                         (unsigned long long)k);
+            return -1;
+        }
+        if (deleted) (*deleted)++;
+    }
+    return 0;
+}
+
 int nlsh_delete_step(nls_t *hub, const nls_ctx_t *c, const nlsh_caps_t *caps,
                      int verified_run, const char *dir, const uint8_t me[64],
                      const uint64_t *busy, size_t n_busy, unsigned *deleted) {
@@ -398,6 +441,8 @@ int nlsh_delete_step(nls_t *hub, const nls_ctx_t *c, const nlsh_caps_t *caps,
         nodus_retain_why_t why = nlsh_delete_next(hub, c, caps, verified_run,
                                                   on, n, busy, n_busy, me, &k);
         free(on);
+        if (why == NODUS_RETAIN_NOTHING && caps->del)
+            rc = delete_partials(hub, c, dir, busy, n_busy, deleted);
         if (why != NODUS_RETAIN_DELETE) break;
         if (nodus_seg_delete(dir, k) != 0) {
             QGP_LOG_WARN(LOG_TAG, "deleting segment %llu failed",
@@ -441,9 +486,23 @@ typedef struct {
     nodus_stprobe_req_t req;
     int64_t  hold_until_ns;
     uint64_t hold_want;
-    int64_t  last_probe_ns;          /* 0 = never served                       */
+    int64_t  last_probe_ns;          /* 0 = never; stamped at intake (P1)      */
+    uint64_t hold_hh;                /* header height of the context at intake */
+    int64_t  wish_block_until_ns;    /* 0 = may ask for a refresh (P2 b)       */
     uint64_t round_asked;            /* the mode-0 round this checker was asked in */
+    /* a 0x73 request that found the queue busy (an answer or this node's own
+     * request not yet out): kept ONE per peer, answered when there is room,
+     * dropped after NLSH_FILE_PEND_NS (the asker's own limit is 10 s) */
+    int      pend73;
+    nodus_stfetch_req_t pend_req;
+    int64_t  pend_ns;
 } peer_t;
+
+/** CHOSEN: how long a request of a holder waits for room in the send queue. The
+ *  asker gives up after NODUS_STFETCH_TIMEOUT_MS = 10 s and goes to the next
+ *  peer; a queue is free again within a flush (100 ms) plus the time an answer
+ *  of 610 KB needs. */
+#define NLSH_FILE_PEND_NS  (5LL * 1000000000LL)
 
 struct nlsh {
     nlsh_params_t     p;
@@ -476,7 +535,10 @@ struct nlsh {
     const nls_ctx_t  *disk_ctx;       /* the context the disk work ran for    */
     int               disk_error;     /* a write or delete failed             */
     int               closed;         /* the host was closed (close_host)     */
-    int               owed;           /* a snapshot rebuild is owed (K8)      */    char              set_ip[48];     /* the last address handed to the host  */
+    nlsf_t           *files;          /* the assigned files (point 5)         */
+    uint64_t          files_seen;     /* files_done the disk count has seen   */
+    int               owed;           /* a snapshot rebuild is owed (K8)      */
+    char              set_ip[48];     /* the last address handed to the host  */
     uint16_t          set_port;
     int               have_addr;
     char              ip[48];
@@ -835,7 +897,7 @@ static int file_trusted(nlsh_t *h, uint64_t k);
 /* The answer: three samples from the held segment files, the same bytes as
  * nodus_witness_stprobe_serve step 5. */
 static void answer_probe(nlsh_t *h, peer_t *p, const nodus_stprobe_req_t *req,
-                         const uint64_t *ks, size_t n, int64_t now) {
+                         const uint64_t *ks, size_t n) {
     uint8_t x[DNA_V2_STORAGE_SAMPLES][64], rq[64];
     uint64_t hh[DNA_V2_STORAGE_SAMPLES];
     uint8_t *out = malloc(NODUS_STPROBE_MSG_MAX);
@@ -866,12 +928,26 @@ static void answer_probe(nlsh_t *h, peer_t *p, const nodus_stprobe_req_t *req,
     if (c == NODUS_STPROBE_OK) {
         if (nodus_p2p_host_send(&h->host, p->id, NLSH_CH_STPROBE, out, off)) {
             h->st.probes_answered++;
-            p->last_probe_ns = now ? now : 1;
         }
     } else {
         send_probe_refusal(h, p->id, req, c);
     }
     free(out);
+}
+
+/* A held probe of an epoch above the context's may ask the chain side for a
+ * refresh only when its sender is a verified validator or a pin (reporters are
+ * validators), and not while the sender is blocked: a validator whose hold
+ * ended although a context published after the probe came in still did not
+ * reach its epoch named an epoch the chain has not reached (poll_held). */
+static void probe_wish(nlsh_t *h, const peer_t *p, uint64_t epoch,
+                       int64_t now) {
+    const ent_t *e;
+    if (!epoch) return;
+    e = snap_find_id(h, p->id);
+    if (!e || !e->pin) return;
+    if (p->wish_block_until_ns != 0 && now < p->wish_block_until_ns) return;
+    nls_request_epoch(h->p.hub, epoch);
 }
 
 /* Decide one probe against the context of this pass. Returns 1 when it is
@@ -881,17 +957,22 @@ static int run_probe(nlsh_t *h, peer_t *p, const nodus_stprobe_req_t *req,
     uint64_t *ks = NULL;
     size_t n = 0;
     nlsh_probe_res_t r;
-    if (fresh && p->last_probe_ns != 0 &&
-        now - p->last_probe_ns < NLSH_PROBE_GAP_NS) {
-        send_probe_refusal(h, p->id, req, NODUS_STPROBE_REF_RATE);
-        return 1;
+    if (fresh) {
+        /* the gap, as the full node's serve_allow: tested and stamped when a
+         * probe is taken in, before any check, whatever comes of it */
+        if (p->last_probe_ns != 0 &&
+            now - p->last_probe_ns < NLSH_PROBE_GAP_NS) {
+            send_probe_refusal(h, p->id, req, NODUS_STPROBE_REF_RATE);
+            return 1;
+        }
+        p->last_probe_ns = now ? now : 1;
     }
     r = nlsh_probe_check(&h->caps, h->cur, req, h->me, h->p.chain_id,
                          p->fp, h->p.epoch_length,
                          h->p.embed.wall_ms(h->p.embed.user), &ks, &n);
     switch (r.act) {
     case NLSH_PROBE_ANSWER:
-        answer_probe(h, p, req, ks, n, now);
+        answer_probe(h, p, req, ks, n);
         free(ks);
         return 1;
     case NLSH_PROBE_REFUSE:
@@ -910,7 +991,7 @@ static int run_probe(nlsh_t *h, peer_t *p, const nodus_stprobe_req_t *req,
      * counted once. */
     if (!fresh) {
         p->hold_want = r.want_epoch;
-        if (r.want_epoch) nls_request_epoch(h->p.hub, r.want_epoch);
+        probe_wish(h, p, r.want_epoch, now);
         return 0;
     }
     {
@@ -922,9 +1003,10 @@ static int run_probe(nlsh_t *h, peer_t *p, const nodus_stprobe_req_t *req,
         p->req = *req;
         p->hold_until_ns = now + keep;
         p->hold_want = r.want_epoch;
+        p->hold_hh = h->cur ? h->cur->header_height : 0;
         h->st.probes_held++;
     }
-    if (r.want_epoch) nls_request_epoch(h->p.hub, r.want_epoch);
+    probe_wish(h, p, r.want_epoch, now);
     return 0;
 }
 
@@ -961,15 +1043,21 @@ static void poll_held(nlsh_t *h, int64_t now) {
         peer_t *p = &h->peers[i];
         if (!p->used || !p->held) continue;
         if (now >= p->hold_until_ns) {
+            /* a hold that ends although a context published AFTER the probe
+             * came in still does not reach its epoch: this validator named an
+             * epoch the chain has not reached (an honest one probes from
+             * H + 2 on) and causes no refresh for NLSH_WISH_BLOCK_NS. A hold
+             * that ends with no newer context proves nothing against it. */
+            if (p->hold_want && h->cur && h->cur->header_height > p->hold_hh &&
+                h->cur->boundary < p->hold_want)
+                p->wish_block_until_ns = now + NLSH_WISH_BLOCK_NS;
             p->held = 0;
             h->st.probes_held_late++;
             continue;
         }
-        if (run_probe(h, p, &p->req, now, 0)) {
-            p->held = 0;
-        } else if (p->hold_want) {
-            nls_request_epoch(h->p.hub, p->hold_want);
-        }
+        /* the refresh the epoch needs is asked for again inside (once per
+         * pass: the hub drops the wish at every publication) */
+        if (run_probe(h, p, &p->req, now, 0)) p->held = 0;
     }
 }
 
@@ -1005,23 +1093,72 @@ static int file_trusted(nlsh_t *h, uint64_t k) {
     return 0;
 }
 
+static cmt_p2p_peer_t *peer_ptr(nlsh_t *h, const char *id) {
+    if (!h->host_init) return NULL;
+    return cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&h->host.sw), id);
+}
+
+/* Serve one admitted-or-not request of a holder, queue room already seen.
+ * `now` is the monotonic time. */
+static void serve_file(nlsh_t *h, peer_t *p, const nodus_stfetch_req_t *req,
+                       int64_t now) {
+    nlsh_file_res_t r;
+    uint8_t *ans;
+    size_t al = 0;
+    nodus_stfetch_code_t c;
+    r = nlsh_file_check(&h->caps, h->p.hub, h->cur, req, p->fp, now);
+    if (r.act == NLSH_FILE_DROP) return;
+    if (r.act == NLSH_FILE_REFUSE) {
+        send_fetch_refusal(h, p->id, req, r.code);
+        return;
+    }
+    /* the last look before the read: a newer verified header pauses files */
+    if (!nls_files_allowed(h->p.hub, h->cur)) {
+        send_fetch_refusal(h, p->id, req, NODUS_STFETCH_REF_UNKNOWN_SET);
+        return;
+    }
+    if (!file_trusted(h, req->k)) {
+        send_fetch_refusal(h, p->id, req, NODUS_STFETCH_REF_NOT_HELD);
+        return;
+    }
+    ans = malloc(NODUS_STFETCH_MSG_MAX);
+    if (!ans) {
+        send_fetch_refusal(h, p->id, req, NODUS_STFETCH_REF_FAULT);
+        return;
+    }
+    h->st.disk_reads++;
+    c = nlsh_file_piece(h->seg_dir, req, ans, NODUS_STFETCH_MSG_MAX, &al);
+    if (c == NODUS_STFETCH_OK) {
+        if (nodus_p2p_host_send(&h->host, p->id, NLSH_CH_STFETCH, ans, al))
+            h->st.files_answered++;
+        else
+            h->st.files_dropped_no_room++;
+    } else {
+        send_fetch_refusal(h, p->id, req, c);
+    }
+    free(ans);
+}
+
 static void r_recv_73(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
                       const uint8_t *msg, size_t len) {
     nlsh_t *h = ctx;
     peer_t *p = peer_find(h, cmt_p2p_peer_id(src));
     nodus_stfetch_req_t req;
-    nlsh_file_res_t r;
-    uint8_t *ans;
-    size_t al = 0;
-    nodus_stfetch_code_t c;
     int64_t now;
     (void)ch_id;
     if (!p) return;
     if (!msg || len == 0) { stop_peer(h, src, NLSH_STOP_0X73); return; }
-    if (msg[0] == NODUS_STFETCH_KIND_ANS) {   /* answers: the fetch client's */
-        nodus_stfetch_ans_view_t a;
-        if (nodus_stfetch_ans_decode(msg, len, &a) != 0)
-            stop_peer(h, src, NLSH_STOP_0X73);
+    now = h->p.embed.mono_ns(h->p.embed.user);
+    if (msg[0] == NODUS_STFETCH_KIND_ANS) {   /* the answers of this node's own
+                                               * fetch (nodus_light_storage_files) */
+        if (h->files) {
+            if (nlsf_on_message(h->files, p->id, msg, len, now) != 0)
+                stop_peer(h, src, NLSH_STOP_0X73);
+        } else {
+            nodus_stfetch_ans_view_t a;
+            if (nodus_stfetch_ans_decode(msg, len, &a) != 0)
+                stop_peer(h, src, NLSH_STOP_0X73);
+        }
         return;
     }
     if (msg[0] != NODUS_STFETCH_KIND_REQ ||
@@ -1030,43 +1167,40 @@ static void r_recv_73(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
         return;
     }
     /* one answer in flight per peer, and only while the send queue has room:
-     * the channel's queue holds ONE message */
+     * the channel's queue holds ONE message that may wait. A request that finds
+     * it busy (an answer, or this node's own request to that peer, not yet
+     * out) is kept, one per peer, and answered within NLSH_FILE_PEND_NS: the
+     * asker would otherwise wait its whole 10 s and go to the next peer. */
     if (!cmt_p2p_peer_can_send(src, NLSH_CH_STFETCH)) {
-        h->st.files_dropped_no_room++;
+        if (p->pend73) h->st.files_dropped_no_room++;   /* a newer one replaces */
+        p->pend73 = 1;
+        p->pend_req = req;
+        p->pend_ns = now;
         return;
     }
-    now = h->p.embed.mono_ns(h->p.embed.user);
-    r = nlsh_file_check(&h->caps, h->p.hub, h->cur, &req, p->fp, now);
-    if (r.act == NLSH_FILE_DROP) return;
-    if (r.act == NLSH_FILE_REFUSE) {
-        send_fetch_refusal(h, p->id, &req, r.code);
-        return;
+    p->pend73 = 0;
+    serve_file(h, p, &req, now);
+}
+
+/* Requests that found the queue busy: answered when it has room, dropped when
+ * they have waited too long. */
+static void poll_pending(nlsh_t *h, int64_t now) {
+    for (size_t i = 0; i < NLSH_PEERS_MAX; i++) {
+        peer_t *p = &h->peers[i];
+        cmt_p2p_peer_t *src;
+        if (!p->used || !p->pend73) continue;
+        if (now - p->pend_ns >= NLSH_FILE_PEND_NS) {
+            p->pend73 = 0;
+            h->st.files_pending_dropped++;
+            continue;
+        }
+        src = peer_ptr(h, p->id);
+        if (!src) { p->pend73 = 0; continue; }
+        if (!cmt_p2p_peer_can_send(src, NLSH_CH_STFETCH)) continue;
+        p->pend73 = 0;
+        h->st.files_pending_served++;
+        serve_file(h, p, &p->pend_req, now);
     }
-    /* the last look before the read: a newer verified header pauses files */
-    if (!nls_files_allowed(h->p.hub, h->cur)) {
-        send_fetch_refusal(h, p->id, &req, NODUS_STFETCH_REF_UNKNOWN_SET);
-        return;
-    }
-    if (!file_trusted(h, req.k)) {
-        send_fetch_refusal(h, p->id, &req, NODUS_STFETCH_REF_NOT_HELD);
-        return;
-    }
-    ans = malloc(NODUS_STFETCH_MSG_MAX);
-    if (!ans) {
-        send_fetch_refusal(h, p->id, &req, NODUS_STFETCH_REF_FAULT);
-        return;
-    }
-    h->st.disk_reads++;
-    c = nlsh_file_piece(h->seg_dir, &req, ans, NODUS_STFETCH_MSG_MAX, &al);
-    if (c == NODUS_STFETCH_OK) {
-        if (nodus_p2p_host_send(&h->host, p->id, NLSH_CH_STFETCH, ans, al))
-            h->st.files_answered++;
-        else
-            h->st.files_dropped_no_room++;
-    } else {
-        send_fetch_refusal(h, p->id, &req, c);
-    }
-    free(ans);
 }
 
 /* ── 2. reachability ─────────────────────────────────────────────────── */
@@ -1231,8 +1365,11 @@ static void reach_tick(nlsh_t *h, int64_t now) {
 static void reach_drain_events(nlsh_t *h) {
     nodus_p2p_reach_event_t ev;
     while (nodus_p2p_reach_next_event(&h->host, &ev)) {
-        /* the answers are read from the held answers (nodus_p2p_reach_answers);
-         * the events are drained so that the queue never fills */
+        /* the answers of the checkers are read from the held answers
+         * (nodus_p2p_reach_answers); a record event moves a lookup of the
+         * fetch of assigned files on */
+        if (h->files)
+            nlsf_on_event(h->files, &ev, h->p.embed.mono_ns(h->p.embed.user));
     }
 }
 
@@ -1317,7 +1454,13 @@ static void refresh_view(nlsh_t *h) {
             snap_t old = h->snap;
             nls_ctx_t *oldc = h->cur;
             h->snap = ns;
-            if (ctx_changed) h->cur = c;
+            if (ctx_changed) {
+                h->cur = c;
+                /* before the old context is released: the fetch of assigned
+                 * files holds a borrowed pointer and closes a build whose k
+                 * left the hold list */
+                if (h->files) nlsf_set_context(h->files, c);
+            }
             if (h->host_init && changed) {
                 h->st.sets_changed++;
                 (void)nodus_p2p_host_sets_changed(&h->host,
@@ -1376,30 +1519,39 @@ static void status_asks(nlsh_t *h, int64_t now) {
     }
 }
 
-/* Once per context, which the chain thread publishes only after a refresh that
- * verified completely: the deletion loop of 5.10, then "3 of 7" for `status`.
- * No build is open here (the downloader of point 6 closes its own first), so
- * nothing is busy. A failed delete is a disk error: building stops, what is
- * complete stays and is served. */
-static void maintain_disk(nlsh_t *h) {
+/* "3 of 7" for `status`: the files on disk against the retention window. */
+static void count_disk(nlsh_t *h) {
     uint64_t *on = NULL;
     size_t n, of = 0, have;
-    unsigned deleted = 0;
-    if (!h->cur || h->cur == h->disk_ctx) return;
-    h->disk_ctx = h->cur;
-    /* a new context is another try: a failed WRITE stopped building (5.10) and
-     * is tried again now, so a disk with room again is used without a restart;
-     * a failed DELETE (a scanner holding the file on Windows) is logged by the
-     * loop and stops nothing, the next context tries it again */
-    h->disk_error = 0;
-    (void)nlsh_delete_step(h->p.hub, h->cur, &h->caps, 1, h->seg_dir, h->me,
-                           NULL, 0, &deleted);
+    if (!h->cur) return;
     n = nlsh_disk_files(h->seg_dir, h->cur, &on);
     have = nodus_retain_count(on, n, h->cur->sa && h->cur->sa->n_seg
                                          ? h->cur->sa->seg[h->cur->sa->n_seg - 1].k
                                          : 0, &of);
     free(on);
     nls_status_set_disk(h->p.hub, (uint32_t)have, (uint32_t)of);
+}
+
+/* Once per context, which the chain thread publishes only after a refresh that
+ * verified completely: the deletion loop of 5.10, then "3 of 7" for `status`.
+ * The build of a k that is no longer assigned was closed when the context was
+ * taken (nlsf_set_context), so nothing named for deletion is open, and the
+ * partial file it left goes with the complete ones; the open one, if any, is
+ * passed as busy all the same. A failed delete is logged and
+ * stops nothing; a failed WRITE (the files module) stops building until the
+ * next context, which is the next try. */
+static void maintain_disk(nlsh_t *h) {
+    unsigned deleted = 0;
+    uint64_t busy[1];
+    size_t n_busy = 0;
+    if (!h->cur || h->cur == h->disk_ctx) return;
+    h->disk_ctx = h->cur;
+    h->disk_error = 0;
+    if (h->files) nlsf_clear_error(h->files);
+    if (h->files && nlsf_open_k(h->files)) busy[n_busy++] = nlsf_open_k(h->files);
+    (void)nlsh_delete_step(h->p.hub, h->cur, &h->caps, 1, h->seg_dir, h->me,
+                           busy, n_busy, &deleted);
+    count_disk(h);
     h->st.deleted += deleted;
 }
 
@@ -1411,6 +1563,9 @@ static void maintain_disk(nlsh_t *h) {
 static void close_host(nlsh_t *h) {
     if (h->closed) return;
     h->closed = 1;
+    /* the adapter of the fetch borrows the host: it goes first */
+    nlsf_free(h->files);
+    h->files = NULL;
     /* the whole 4004 host goes: the listener, every connection (the peers see
      * it end), the worker threads, the pool. Every accessor answers the
      * neutral value afterwards (nlsh_host NULL, nlsh_port the port that was). */
@@ -1447,7 +1602,18 @@ void nlsh_poll(nlsh_t *h, int timeout_ms) {
     reach_drain_events(h);
     reach_tick(h, now);
     poll_held(h, now);
+    poll_pending(h, now);
     status_asks(h, now);
+    if (h->files) {
+        nlsf_stats_t fs;
+        nlsf_poll(h->files, h->caps.build, now);
+        if (nlsf_write_error(h->files)) h->disk_error = 1;  /* 5.10: stops building */
+        nlsf_stats(h->files, &fs);
+        if (fs.files_done != h->files_seen) {      /* a file was completed: */
+            h->files_seen = fs.files_done;         /* "3 of 7" is counted again */
+            count_disk(h);
+        }
+    }
 }
 
 /* ── new / start / free ──────────────────────────────────────────────── */
@@ -1460,10 +1626,14 @@ static const cmt_p2p_ch_desc_t k_d72 = {
     .id = NLSH_CH_STPROBE, .priority = 1, .send_queue_capacity = 4,
     .recv_buffer_capacity = 0,
     .recv_message_capacity = (int)NODUS_STPROBE_MSG_MAX };
-/* 0x73: ONE message in the send queue = one answer in flight per peer, and the
- * serving side answers only while there is room (r_recv_73). */
+/* 0x73: a peer has ONE answer in flight: the serving side answers only while
+ * the queue has nothing waiting (cmt_p2p_peer_can_send counts against 1, r_recv_73).
+ * The second place is for this node's own request to that peer (the fetch of
+ * assigned files), which only the `send` row of nodus_light_storage_files uses:
+ * an answer just queued does not cost the request a rotation and, with a single
+ * holder, 30 s. */
 static const cmt_p2p_ch_desc_t k_d73 = {
-    .id = NLSH_CH_STFETCH, .priority = 1, .send_queue_capacity = 1,
+    .id = NLSH_CH_STFETCH, .priority = 1, .send_queue_capacity = 2,
     .recv_buffer_capacity = 0,
     .recv_message_capacity = (int)NODUS_STFETCH_MSG_MAX };
 
@@ -1553,6 +1723,24 @@ nlsh_t *nlsh_new(const nlsh_params_t *p) {
      * nodus_p2p_reach_epoch_tick). The function below is written to that
      * signature and tested directly. */
     if (nodus_p2p_reach_enable(&h->host, &rc) != 0) goto fail;
+    if (p->db) {                 /* the assigned files need the database      */
+        nlsf_cfg_t fc;
+        memset(&fc, 0, sizeof(fc));
+        fc.host = &h->host;
+        fc.hub = p->hub;
+        fc.seg_dir = h->seg_dir;
+        memcpy(fc.me, h->me, 64);
+        fc.db = nlsh_db_handle(p->db);
+        fc.db_lock = nlsh_db_lock;
+        fc.db_unlock = nlsh_db_unlock;
+        fc.db_ctx = p->db;
+        fc.is_asked = reach_is_checker;      /* a verified validator or a pin */
+        fc.is_asked_ctx = h;
+        fc.claimed = p->claimed;
+        fc.claimed_ctx = p->claimed_ctx;
+        h->files = nlsf_new(&fc);
+        if (!h->files) goto fail;
+    }
     h->want_mode0 = 1;           /* the check in mode 0 at start (5.8)      */
     return h;
 fail:
@@ -1580,6 +1768,8 @@ int nlsh_start(nlsh_t *h) {
 
 void nlsh_free(nlsh_t *h) {
     if (!h) return;
+    nlsf_free(h->files);          /* its adapter borrows the host: first       */
+    h->files = NULL;
     if (h->host_init) nodus_p2p_host_free(&h->host);
     if (h->cur) nls_ctx_release(h->cur);
     free(h->snap.e);
@@ -1587,6 +1777,8 @@ void nlsh_free(nlsh_t *h) {
     free(h->peers);
     free(h);
 }
+
+nlsf_t *nlsh_files(nlsh_t *h) { return h ? h->files : NULL; }
 
 const uint8_t *nlsh_me(const nlsh_t *h) { return h ? h->me : NULL; }
 uint16_t nlsh_port(const nlsh_t *h) {
