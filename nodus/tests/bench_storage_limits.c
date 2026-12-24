@@ -57,7 +57,8 @@
  *   # the T5 cases beyond the plain load (each an option of `load`):
  *   #   strangers getting the members' unused part (no member asks at all):
  *   ./bench_storage_limits load --mode split --members 5 --strangers-only --strangers 16 --seconds 30
- *   #   all session places taken (960 idle sessions held open at the witness, split only):
+ *   #   all session places taken (960 idle sessions held open at the witness, split only;
+ *   #   both ends are in this process, so first: ulimit -n 8192):
  *   ./bench_storage_limits load --mode split --members 5 --active 5 --strangers 16 --idle-sessions 960 --seconds 60
  *   #   one node down (the node serves nothing for 15 s from a third of the run):
  *   ./bench_storage_limits load --mode split --members 5 --active 5 --strangers 16 --outage 15 --seconds 60
@@ -121,6 +122,7 @@
 #include "witness/nodus_witness_roots_v2.h"      /* the proof legs (reanchor) */
 #include "witness/nodus_witness_v2_produce.h"   /* nodus_witness_v2_tip_height */
 #include "witness/nodus_witness_v2_schema.h"
+#include "witness/nodus_witness_cmt_node.h"      /* the node's wait clock, see bench_node */
 #include "nodus/nodus.h"
 #include "protocol/nodus_cbor.h"
 #include "protocol/nodus_tier2.h"
@@ -147,6 +149,12 @@ static int64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static int bench_mono(void *ctx, int64_t *out) {
+    (void)ctx;
+    *out = now_ns();
+    return CMT_OK;
 }
 
 static int cmp_i64(const void *a, const void *b) {
@@ -1064,6 +1072,16 @@ static int run_load(const opts_t *o) {
             fprintf(stderr, "fixture failed\n");
             return 2;
         }
+    }
+    {   /* the proof handler reads the node's MONOTONIC wait clock from its
+         * consensus node (nodus_witness_handlers.c, handle_dnac_state_proof);
+         * without one every proof request is refused with an internal error and
+         * nothing is measured. This node has the clock and nothing else: its
+         * store is not ready, so a light block is still answered NOT_FOUND. */
+        nodus_cmt_node_t *node = calloc(1, sizeof(*node));
+        if (!node) return 2;
+        node->mono = bench_mono;
+        g_w->cmt_node = node;
     }
     {   /* the loop's witness: the host and the services */
         memset(&g_host, 0, sizeof(g_host));
