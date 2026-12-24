@@ -1674,6 +1674,11 @@ static int ask_send(nodus_p2p_host_t *h, const char *checker_id, uint8_t mode,
     a->redo = prev.redo;
     a->due = prev.due;
     if (mode == NODUS_REACH_MODE_RECORD) {
+        if (prev.epq && prev.redo && epoch == prev.asked_epoch &&
+            rec_seq == prev.rec_seq) {
+            a->paid = prev.paid;    /* asked again after "no record": the same
+                                       question, the same allowance of data */
+        }
         a->epq = true;
         a->asked_epoch = epoch;
         a->rec_seq = rec_seq;
@@ -1760,7 +1765,12 @@ nodus_reach_verdict_t nodus_p2p_reach_verdict(const nodus_p2p_host_t *h,
 
 /* The epoch the CHECKER is in, from the height it announced itself (policy
  * `checker_height`); without the row it is this node's own. false = not known
- * yet: it is not asked. */
+ * yet, or more than one epoch ahead of this node: it is not asked. The height
+ * is the checker's own word, and every question may cost this node the dial
+ * data: a checker that announces ever higher heights gets one question for a
+ * real epoch and one ahead of it, not one per message. (A node more than an
+ * epoch behind the chain could answer no probe; it is asked for once it has
+ * caught up.) */
 static bool checker_epoch(const nodus_p2p_reach_t *r, const char *id,
                           uint64_t *epoch)
 {
@@ -1774,7 +1784,7 @@ static bool checker_epoch(const nodus_p2p_reach_t *r, const char *id,
         return false;
     }
     *epoch = r->cfg.epoch_len != 0 ? ch / r->cfg.epoch_len : 0;
-    return true;
+    return *epoch <= cur_epoch(r) + 1u;
 }
 
 void nodus_p2p_reach_epoch_tick(nodus_p2p_host_t *h)
@@ -1821,7 +1831,9 @@ void nodus_p2p_reach_epoch_tick(nodus_p2p_host_t *h)
             continue;       /* a mode-0 request is open (answered or not): the
                                embedder closes it when it has its verdict */
         }
-        need = a == NULL || !a->epq || a->asked_epoch != cep || a->redo || a->due ||
+        /* `cep > asked`: a height only rises; one that goes back and forth is
+         * no new epoch */
+        need = a == NULL || !a->epq || cep > a->asked_epoch || a->redo || a->due ||
                (st == NODUS_P2P_OWNREC_LEFT && own_seq > a->rec_seq);
         if (need) {
             (void)ask_send(h, id, NODUS_REACH_MODE_RECORD, 0, NULL, cep, own_seq);

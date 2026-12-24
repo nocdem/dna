@@ -58,7 +58,10 @@
  * every epoch.) The ASKER'S epoch is not the checker's: a checker further away
  * commits the same block some 10 to 100 ms later and would put the request in
  * the old epoch. So `nodus_p2p_reach_epoch_tick` asks a checker once per epoch
- * OF THAT CHECKER (policy `checker_height`), never while that is unknown. The
+ * OF THAT CHECKER (policy `checker_height`), never while that is unknown or
+ * more than one epoch ahead of this node's own height (the height is the
+ * checker's word: without the bound it could have itself asked, and paid dial
+ * data, as often as it likes). The
  * request follows this node's own signed record on the same connection: it is
  * sent only when the CURRENT record has left completely (peer exchange handed
  * it over, nothing of that channel waits: `nodus_p2p_host_own_record_state`

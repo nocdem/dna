@@ -105,6 +105,9 @@
  *      when B has committed the first block of its epoch; not again for more
  *      blocks of it, nor while A itself is an epoch further; asked again in
  *      B's next epoch; and a B an epoch AHEAD of A is asked once, for its own.
+ *      A B that announces heights of its choice gets no further question: not
+ *      for a height that goes back and up again, not for one more than an
+ *      epoch ahead of A; once A is there it is asked.
  *  S25 A's old record names a port nobody listens on and B holds it; A signs a
  *      newer one naming its listener: nothing is asked before the newer record
  *      has left, then the answer is 0 at the NEW port, and B never dialed the
@@ -181,14 +184,17 @@
  *   S22 nodus_p2p_reach_ask_record: change `now - o->at_ns <` to `0 <` (never
  *       asked again), or svc_on_record_answer: `i < o->n_old` to `i < 0` (the
  *       late answer stops the peer).
- *   S17 nodus_p2p_reach_epoch_tick: replace `a->asked_epoch != cep` with `1`
+ *   S17 nodus_p2p_reach_epoch_tick: replace `cep > a->asked_epoch` with `1`
  *       (asked on every pass), or `own_seq > a->rec_seq` with `0` (a newer
  *       record is not asked again).
  *   S24 nodus_p2p_reach.c checker_epoch: replace `*epoch = r->cfg.epoch_len != 0
  *       ? ch / r->cfg.epoch_len : 0;` with `*epoch = cur_epoch(r);` (the asker's
  *       own epoch: the "epoch ahead" and "next epoch of B" steps fail), or
  *       `if (!r->cfg.policy.checker_height(r->cfg.policy.ctx, id, &ch)) {` with
- *       `if (0) {` (a checker of unknown height is asked: the first step fails).
+ *       `if (0) {` (a checker of unknown height is asked: the first step
+ *       fails); `return *epoch <= cur_epoch(r) + 1u;` with `return true;` (a
+ *       checker 5 epochs ahead is asked); in epoch_tick `cep > a->asked_epoch`
+ *       with `cep != a->asked_epoch` (asked again when the height goes back).
  *   S25 nodus_p2p_reach.c epoch_tick: replace `if (st == NODUS_P2P_OWNREC_WAITING) {`
  *       with `if (0) {` (the request leaves before the record, B reads the
  *       older record and answers 1; the "nothing is asked before the newer
@@ -2109,6 +2115,21 @@ static int run_service(const char *root, const uint8_t chain[32])
         tick_for(SA, ASK_QUIET_MS);
         CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 3,
               "S24: and not again in that epoch");
+        /* B announces what it likes: back an epoch and up again, three times */
+        for (i = 0; i < 3; i++) {
+            g_ch_height[SB] = e0 + SVC_EPOCH_LEN;
+            tick_for(SA, ASK_QUIET_MS / 2);
+            g_ch_height[SB] = e0 + 2 * SVC_EPOCH_LEN + 1;
+            tick_for(SA, ASK_QUIET_MS / 2);
+        }
+        g_ch_height[SB] = e0 + 6 * SVC_EPOCH_LEN;  /* and five epochs ahead of A */
+        tick_for(SA, ASK_QUIET_MS);
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 3,
+              "S24: heights that go back and up, or far ahead, cause no question");
+        g_height = e0 + 6 * SVC_EPOCH_LEN;         /* A is there now */
+        got.min = 4;
+        CHECK(drive_ms(all_mask(), pred_ans, &got, ASK_WAIT_MS),
+              "S24: once this node is there, it is asked");
     }
 
     /* ── S25: the asker's old record names an address where nobody listens and
