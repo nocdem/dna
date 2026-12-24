@@ -2270,6 +2270,35 @@ if(NODUS_EVM_ENABLED)
         target_link_options(test_light_storage_chain PRIVATE -fsanitize=thread)
     endif()
     add_test(NAME test_light_storage_chain COMMAND test_light_storage_chain)
+
+    # Light storage node, package 7, second step, point 6 (plan 5.6, 6.4,
+    # section 10 T9): the host thread's driver of the downloader,
+    # tools/nodus_light_storage_fresh.c, compiled INTO the test like the chain
+    # side above (it is not part of libnodus), over the chain fixture of
+    # tests/test_span_fixture.h and fake 0x40 peers; no socket, thread or
+    # clock. The wrap is its one fault seam: the next writes of a span file or
+    # a segment build fail (nodus_fs_pwrite_all). Run: ctest -R
+    # test_light_storage_fresh. NODUS_LS_TSAN builds it with ThreadSanitizer
+    # too (the object is one thread's, so it finds nothing of its own; the hub
+    # it uses is the one the chain test runs with threads). Writes a mkdtemp
+    # directory under $TMPDIR (removed); no environment.
+    add_executable(test_light_storage_fresh tests/test_light_storage_fresh.c
+                   tools/nodus_light_storage.c
+                   tools/nodus_light_storage_fresh.c)
+    target_include_directories(test_light_storage_fresh PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_light_storage_fresh nodus dsa nodus crypto pthread)
+    target_compile_definitions(test_light_storage_fresh PRIVATE
+                               NODUS_WITNESS_INTERNAL_API)
+    target_compile_options(test_light_storage_fresh PRIVATE -Wall -Wextra)
+    target_link_options(test_light_storage_fresh PRIVATE
+                        -Wl,--wrap=nodus_fs_pwrite_all)
+    if(NODUS_LS_TSAN)
+        target_compile_options(test_light_storage_fresh PRIVATE
+                               -fsanitize=thread -g -O1)
+        target_link_options(test_light_storage_fresh PRIVATE -fsanitize=thread)
+    endif()
+    add_test(NAME test_light_storage_fresh COMMAND test_light_storage_fresh)
 endif()
 add_executable(test_storage_consent tests/test_storage_consent.c
                tools/nodus_storage_consent.c)

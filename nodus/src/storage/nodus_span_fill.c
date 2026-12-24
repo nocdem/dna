@@ -621,6 +621,13 @@ struct nodus_span {
     size_t             q_head, q_n, q_cap;
     size_t             q_answers;        /* undrained answers in the queue  */
 
+    /* the re-check of an existing file, in slices (nodus_span_open_begin) */
+    uint64_t          *rp_off;           /* the framing index of the file   */
+    uint32_t          *rp_len;
+    uint64_t           rp_n, rp_i;       /* records, the next one to check  */
+    uint64_t           rp_size;          /* the file's size when indexed    */
+    uint64_t           rp_good_end;      /* end of the records that held    */
+
     uint64_t           accepted;
     uint64_t           wait_bytes, wait_peak, dropped;
     int                mem_full;         /* an early block was dropped: no
@@ -810,7 +817,7 @@ static void peer_close(nodus_span_t *s, uint32_t id, nodus_span_close_t why,
 
 int nodus_span_peer_add(nodus_span_t *s, uint32_t peer, int64_t now_ns) {
     span_peer_t *p;
-    if (!s) return -1;
+    if (!s || s->state == NODUS_SPAN_REPLAYING) return -1;
     if (peer_find(s, peer)) return 0;
     if (s->n_peers >= NODUS_SPAN_MAX_PEERS) return -1;
     if (s->n_peers == s->cap_peers) {
@@ -1100,7 +1107,9 @@ void nodus_span_on_message(nodus_span_t *s, uint32_t peer, const uint8_t *msg,
     size_t cs = 0, es = 0;
     int rc;
     (void)now_ns;
-    if (!s || s->state == NODUS_SPAN_STOPPED) return;
+    if (!s || s->state == NODUS_SPAN_STOPPED ||
+        s->state == NODUS_SPAN_REPLAYING)
+        return;
     p = peer_find(s, peer);
     if (!p) return;
     if (!msg || len == 0) {
@@ -1277,32 +1286,46 @@ void nodus_span_free(nodus_span_t *s) {
     if (!s) return;
     for (size_t j = 0; j < NODUS_SPAN_AHEAD; j++) slot_clear(s, &s->slot[j]);
     if (s->fd >= 0) nodus_fs_close(s->fd);
+    free(s->rp_off);
+    free(s->rp_len);
     free(s->peers);
     free(s->q);
     free(s->hashes);
     free(s);
 }
 
-/* Re-check an existing file from its top block. Every record is verified as
- * when it arrived; the file is cut at the first one that is torn, out of
- * order or refused, and after the last block the span needs. */
-static int replay(nodus_span_t *s, const span_file_t *idx) {
-    uint64_t good_end = 0;
-    for (uint64_t i = 0; i < idx->n && s->cursor > s->low; i++) {
-        uint8_t *buf = malloc(idx->len[i]);
+/* Re-check the records of an existing file from its top block, `max_blocks`
+ * of them or `max_bytes` bytes at most per call (the slice of
+ * nodus_span_open_step). Every record is verified as when it arrived; the
+ * file is cut at the first one that is torn, out of order or refused, and
+ * after the last block the span needs. *done is set when the re-check has
+ * ended (the cut is made). @return 0 / -1 (the span is freed by the caller;
+ * the file is as it was). */
+static int replay_slice(nodus_span_t *s, uint32_t max_blocks, uint64_t max_bytes,
+                        int *done) {
+    uint32_t blocks = 0;
+    uint64_t bytes = 0;
+    *done = 0;
+    while (s->rp_i < s->rp_n && s->cursor > s->low) {
+        const uint64_t i = s->rp_i;
+        const uint32_t blen = s->rp_len[i];
+        uint8_t *buf;
         span_acc_t a;
         nodus_span_v_t v;
+        if (blocks > 0 && (blocks >= max_blocks || bytes >= max_bytes))
+            return 0;                /* the slice is used up; more to do */
+        buf = malloc(blen);
         if (!buf) return -1;
-        if (nodus_fs_pread_all(s->fd, buf, idx->len[i],
-                               idx->off[i] + SPAN_RECORD_HDR) != 0) {
+        if (nodus_fs_pread_all(s->fd, buf, blen,
+                               s->rp_off[i] + SPAN_RECORD_HDR) != 0) {
             free(buf);
             return -1;               /* a read fault says nothing about the
                                       * record: the file is not cut         */
         }
-        v = verify_block(s, buf, idx->len[i], &a);
+        v = verify_block(s, buf, blen, &a);
         if (v == NODUS_SPAN_V_FAULT) { free(buf); return -1; }  /* ours: the file stays */
         if (v == NODUS_SPAN_V_OK &&
-            (a.canon_len != idx->len[i] || memcmp(a.canon, buf, a.canon_len) != 0)) {
+            (a.canon_len != blen || memcmp(a.canon, buf, a.canon_len) != 0)) {
             /* The bytes on disk are not the bytes the check compared (the
              * decoder skipped something, an unknown field): what was
              * verified is not what the writer would read. Changed. */
@@ -1323,19 +1346,79 @@ static int replay(nodus_span_t *s, const span_file_t *idx) {
         }
         free(a.canon);
         take_accepted(s, &a);
-        good_end = idx->off[i] + SPAN_RECORD_HDR + idx->len[i];
+        s->rp_good_end = s->rp_off[i] + SPAN_RECORD_HDR + blen;
+        s->rp_i++;
+        blocks++;
+        bytes += blen;
     }
-    s->file_end = good_end;
-    if (good_end != idx->size) {
-        if (nodus_fs_truncate(s->fd, good_end) != 0) return -1;
+    s->file_end = s->rp_good_end;
+    if (s->rp_good_end != s->rp_size) {
+        if (nodus_fs_truncate(s->fd, s->rp_good_end) != 0) return -1;
         if (nodus_fs_fsync(s->fd) != 0) return -1;
     }
+    free(s->rp_off);
+    free(s->rp_len);
+    s->rp_off = NULL;
+    s->rp_len = NULL;
+    s->rp_n = s->rp_i = 0;
+    *done = 1;
     return 0;
+}
+
+/* The end of the re-check (or of an open with nothing to re-check): the
+ * span is complete when the cursor reached `low`. */
+static nodus_span_rc_t open_finish(nodus_span_t *s) {
+    s->state = NODUS_SPAN_ACTIVE;
+    if (s->cursor == s->low) span_complete(s);
+    return s->state == NODUS_SPAN_STOPPED ? NODUS_SPAN_ERR_IO : NODUS_SPAN_OK;
+}
+
+nodus_span_rc_t nodus_span_open_step(nodus_span_t *s, uint32_t max_blocks,
+                                     uint64_t max_bytes, int *done) {
+    int d = 0;
+    if (done) *done = 0;
+    if (!s) return NODUS_SPAN_ERR_ARGUMENT;
+    if (s->state != NODUS_SPAN_REPLAYING) {
+        if (done) *done = 1;
+        return NODUS_SPAN_OK;
+    }
+    if (replay_slice(s, max_blocks ? max_blocks : 1u, max_bytes ? max_bytes : 1u,
+                     &d) != 0)
+        return NODUS_SPAN_ERR_IO;
+    if (!d) return NODUS_SPAN_OK;
+    if (done) *done = 1;
+    return open_finish(s);
 }
 
 nodus_span_rc_t nodus_span_open(const nodus_span_cfg_t *cfg, const char *dir,
                                 const nodus_span_top_t *top, uint64_t low,
                                 const uint8_t low_hash[64], nodus_span_t **out) {
+    nodus_span_t *s = NULL;
+    nodus_span_rc_t rc;
+    if (!out) return NODUS_SPAN_ERR_ARGUMENT;
+    rc = nodus_span_open_begin(cfg, dir, top, low, low_hash, &s);
+    if (rc != NODUS_SPAN_OK) {
+        *out = NULL;
+        return rc;
+    }
+    while (s->state == NODUS_SPAN_REPLAYING) {
+        int done = 0;
+        rc = nodus_span_open_step(s, UINT32_MAX, UINT64_MAX, &done);
+        if (rc != NODUS_SPAN_OK) {
+            nodus_span_free(s);
+            *out = NULL;
+            return rc;
+        }
+    }
+    *out = s;
+    return NODUS_SPAN_OK;
+}
+
+nodus_span_rc_t nodus_span_open_begin(const nodus_span_cfg_t *cfg,
+                                      const char *dir,
+                                      const nodus_span_top_t *top, uint64_t low,
+                                      const uint8_t low_hash[64],
+                                      nodus_span_t **out) {
     char path[NODUS_SEG_PATH_MAX];
     span_name_t *names = NULL;
     size_t nn = 0;
@@ -1389,18 +1472,28 @@ nodus_span_rc_t nodus_span_open(const nodus_span_cfg_t *cfg, const char *dir,
             nodus_span_free(s);
             return NODUS_SPAN_ERR_IO;
         }
-        if (idx.size > 0 && replay(s, &idx) != 0) {
+        if (idx.size > 0) {
+            /* records to re-check: the slices of nodus_span_open_step; the
+             * index moves into the span */
+            s->rp_off = idx.off;
+            s->rp_len = idx.len;
+            s->rp_n = idx.n;
+            s->rp_i = 0;
+            s->rp_size = idx.size;
+            s->rp_good_end = 0;
+            s->state = NODUS_SPAN_REPLAYING;
+        } else {
             free(idx.off);
             free(idx.len);
+            s->file_end = 0;
+        }
+    }
+    if (s->state != NODUS_SPAN_REPLAYING) {
+        if (open_finish(s) != NODUS_SPAN_OK) {
             nodus_span_free(s);
             return NODUS_SPAN_ERR_IO;
         }
-        s->file_end = idx.size > 0 ? s->file_end : 0;
-        free(idx.off);
-        free(idx.len);
     }
-    if (s->cursor == s->low) span_complete(s);
-    if (s->state == NODUS_SPAN_STOPPED) { nodus_span_free(s); return NODUS_SPAN_ERR_IO; }
     *out = s;
     return NODUS_SPAN_OK;
 }
