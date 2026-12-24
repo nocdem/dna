@@ -1,0 +1,395 @@
+/**
+ * @file nodus_light_storage_cmd.h
+ * @brief `nodus-light storage init | check | consent | run | status`: the
+ *        actions of the Windows light storage node as FUNCTIONS with typed
+ *        results and progress events, and the text front end that turns them
+ *        into plain English lines and exit codes (light storage node,
+ *        package 7, third step; plan docs/plans/approved/2026-12-23-light-
+ *        storage-node.md 5.1, 5.7, 5.8, 5.10, 5.11, 6.4).
+ *
+ * ── LAYERS ───────────────────────────────────────────────────────────────
+ *  1. The actions (nlcmd_init, nlcmd_check, nlcmd_consent_prepare /
+ *     nlcmd_consent_sign, nlcmd_run_start / _stop / _state, nlcmd_status_read):
+ *     they print nothing, ask nothing, read no stdin. What happened comes back
+ *     as an nlcmd_rc_t and, while they work, as events through a callback. A
+ *     graphical window can use them as they are.
+ *  2. nlcmd_text(): ONE table of the user texts by result code — what
+ *     happened, what it means for the user, what to do next — and
+ *     nlcmd_state_sentence() for the state of a running node. The window uses
+ *     the same words.
+ *  3. nlcmd_text_main(): the text front end of `nodus-light storage ...`. The
+ *     ONLY place with printf and stdin: it turns results and events into
+ *     lines, asks the yes/no question of `consent`, and returns the exit code.
+ *
+ * ── THE COMMANDS ─────────────────────────────────────────────────────────
+ *  nodus-light storage init    --data DIR [--chain-id HEX]
+ *  nodus-light storage check   --data DIR [--node H:P:FP]... [--chain-id HEX]
+ *  nodus-light storage consent --data DIR <code> [--yes] [--out FILE]
+ *                              [--node ...] [--chain-id HEX]
+ *  nodus-light storage run     --data DIR [--node ...] [--chain-id HEX]
+ *  nodus-light storage status  --data DIR [--chain-id HEX]
+ *  For a local test cluster only (each switches something OFF, and without
+ *  any of them only port 4004 and routable addresses are used):
+ *    --local-test        the 4004 host takes loopback and private addresses
+ *                        and ports other than 4004 (addr_book_strict off),
+ *                        and does no address exchange rounds;
+ *    --listen PORT       the 4004 port to listen on (needs --local-test;
+ *                        with --local-test and no --listen the system picks);
+ *    --bind IP           the address to listen on (needs --local-test);
+ *    --dial-source IP    the source address of outgoing dials (needs
+ *                        --local-test);
+ *    --update-every S    ask the light client for a new header every S
+ *                        seconds, instead of the schedule of plan 5.2 (60 s
+ *                        at least; needs --local-test).
+ *  Exit codes of the text front end: 0 done / reachable / running / stopped;
+ *  1 failed; 2 wrong arguments; 3 not reachable; 4 not enough answers;
+ *  5 refused (consent: nothing was signed); 6 not running (status).
+ *
+ * ── THREADS, BLOCKING AND OWNERSHIP, per function ────────────────────────
+ *  nlcmd_init            any one thread; takes the directory lock; local
+ *                        files only (a key is generated: about a second);
+ *                        never blocks on the network.
+ *  nlcmd_check           any one thread; holds the directory lock; blocks up
+ *                        to NLCMD_CHECK_MAX_S (150 s) plus, when the stop flag
+ *                        is set, at most NLCMD_STOP_MAX_S; events from the
+ *                        calling thread.
+ *  nlcmd_consent_prepare same as nlcmd_check, and up to NLCMD_CONSENT_
+ *                        MAX_S (200 s). Signs nothing. The plan it returns is
+ *                        plain data the caller owns (nothing to free).
+ *  nlcmd_consent_sign    any one thread; local files only (no network); the
+ *                        text it returns is malloc'd, the caller frees it. It
+ *                        CHECKS AGAIN: chain, expiry against the newest
+ *                        verified block, age of the plan (NLCMD_PLAN_MAX_S).
+ *  An action that uses the network sets the process-wide stop flag of the
+ *  light client when it ends: a program that runs several actions one after the
+ *  other gives them its OWN flag (cfg.stop), not light_stop_flag().
+ *  nlcmd_run_start       any thread; returns at once after it started the two
+ *                        threads of the role (or says why not). The directory
+ *                        lock is held until nlcmd_run_free. Events come from
+ *                        the CHAIN thread.
+ *  nlcmd_run_stop        any thread, any number of times, never blocks.
+ *  nlcmd_run_state       any thread, never blocks; copies the state.
+ *  nlcmd_run_wait        one thread; blocks until both threads ended: at most
+ *                        NLCMD_STOP_MAX_S after the stop flag (see below).
+ *  nlcmd_run_free        one thread, after nlcmd_run_wait; frees the object,
+ *                        closes storage.db, releases the lock.
+ *  nlcmd_status_read     any thread; reads ONE small file; never opens
+ *                        storage.db or light.db. It tries the folder's lock for
+ *                        an instant to see whether a program runs: when a
+ *                        program does, that costs about one second (the lock
+ *                        is tried for a second), else it returns at once.
+ *
+ * ── THE TWO THREADS OF `run` (plan 5.1) ──────────────────────────────────
+ *  chain thread  created by nlcmd_run_start. The only owner of the light
+ *                client, the 4001 sessions, the proofs, the row lists, the
+ *                status file and the events. Its calls block on the network.
+ *  host thread   created after the hub, the chain object, the storage.db
+ *                wrapper and the 4004 host exist. Polls the host continuously
+ *                (nlsh_poll), never makes a 4001 call, reads no light store.
+ *                It fills the snapshot `status` shows. It also, when the stop
+ *                flag is set, cuts the 4001 sessions (nodus_client_suspend:
+ *                a request that waits ends at once; no request is sent), so
+ *                the chain thread is not held up by a silent node.
+ *  The thread that called nlcmd_run_start is a third thread only in the
+ *  sense that it exists: it holds no object of the role.
+ *  Stop order: stop flag -> chain thread leaves its loop -> host thread told
+ *  to stop and JOINED -> the host object is freed -> the hub, the chain
+ *  object, storage.db, the light client. The longest this takes: a request
+ *  in flight ends within 100 ms of the flag (the host thread cuts it); a
+ *  CONNECT in flight (up to two phases of the client's connect time-out, 5 s
+ *  each) is not cut, so the longest is NLCMD_STOP_MAX_S = 12 s. This holds
+ *  while the light client starts, too (the network can be missing for hours:
+ *  `run` keeps trying). Windows
+ *  allows about 5 s for a closed window or a log-off; what an interrupted
+ *  stop leaves behind is crash-safe (an open build is resumed, files are
+ *  replaced atomically).
+ *
+ * Copyright (c) 2026 nocdem
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#ifndef NODUS_LIGHT_STORAGE_CMD_H
+#define NODUS_LIGHT_STORAGE_CMD_H
+
+#include "nodus_light_core.h"
+#include "nodus_light_storage.h"
+#include "nodus_light_storage_chain.h"
+#include "nodus_light_storage_host.h"
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NLCMD_CHECK_MAX_S    150u
+#define NLCMD_CONSENT_MAX_S  200u
+#define NLCMD_STOP_MAX_S     12u
+/** A consent plan older than this is not signed (the port may have closed). */
+#define NLCMD_PLAN_MAX_S     600u
+/** `status` says "not running" when the file is older than this. */
+#define NLCMD_STATUS_STALE_S 90u
+/** The file is written at a change and at least this often. */
+#define NLCMD_STATUS_EVERY_S 30u
+
+/* ── result codes ────────────────────────────────────────────────────── */
+
+typedef enum {
+    NLCMD_OK = 0,
+    NLCMD_ALREADY_SET_UP,       /* init: nothing to do                       */
+    NLCMD_REACHABLE,            /* check                                     */
+    NLCMD_NOT_REACHABLE,
+    NLCMD_NOT_ENOUGH_ANSWERS,
+    NLCMD_STOPPED,              /* the stop flag ended the action            */
+    NLCMD_E_ARGS,               /* wrong arguments                           */
+    NLCMD_E_DIR,                /* the folder cannot be made or used         */
+    NLCMD_E_IN_USE,             /* another nodus-light holds the folder      */
+    NLCMD_E_NOT_SET_UP,         /* no key yet: run init first                */
+    NLCMD_E_KEY_INCOMPLETE,     /* a key folder that is not whole: untouched */
+    NLCMD_E_KEY_WRITE,          /* the new key could not be written          */
+    NLCMD_E_OTHER_CHAIN,        /* the folder belongs to another chain       */
+    NLCMD_E_NEWER_FOLDER,       /* written by a newer program                */
+    NLCMD_E_DISK,               /* disk full / not writable                  */
+    NLCMD_E_NETWORK,            /* no node answered                          */
+    NLCMD_E_LIGHT,              /* the light client could not start: the nodes
+                                 * disagree, or the folder cannot be read    */
+    NLCMD_E_ATTACK_LOCK,        /* the light client is locked                */
+    NLCMD_E_UPDATE,             /* the chain runs newer rules than this      */
+    NLCMD_E_CODE,               /* consent: the code is not a request code   */
+    NLCMD_E_CODE_WITNESS,       /* the code is for a validator               */
+    NLCMD_E_CODE_CHAIN,         /* the code names another chain              */
+    NLCMD_E_EXPIRED,            /* the code's valid-until block has passed   */
+    NLCMD_E_TOO_FAR,            /* valid-until is too far ahead              */
+    NLCMD_E_ALREADY_REGISTERED,
+    NLCMD_E_REG_UNKNOWN,        /* could not prove it is not registered      */
+    NLCMD_E_PLAN_OLD,           /* consent_sign: prepare again               */
+    NLCMD_E_SIGN,               /* signing failed                            */
+    NLCMD_E_WRITE_OUT,          /* the output file could not be written      */
+    NLCMD_E_START,              /* run: the role could not be started        */
+    NLCMD_E_NOT_RUNNING,        /* status: the program is not running        */
+    NLCMD_E_NO_STATUS,          /* status: never started                     */
+    NLCMD_RC_COUNT
+} nlcmd_rc_t;
+
+typedef struct {
+    const char *happened;       /* what happened                             */
+    const char *meaning;        /* what it means for the user                */
+    const char *next;           /* what to do next                           */
+} nlcmd_text_t;
+
+/** The user texts by result code. Never NULL; the strings are static. */
+const nlcmd_text_t *nlcmd_text(nlcmd_rc_t rc);
+/** The exit code of the text front end for a result (see above). */
+int nlcmd_exit_code(nlcmd_rc_t rc);
+
+/* ── events ──────────────────────────────────────────────────────────── */
+
+typedef enum {
+    NLCMD_P_STARTING = 1,       /* connecting to the Nodus network           */
+    NLCMD_P_WAITING,            /* waiting for answers (a = seconds so far)  */
+    NLCMD_P_WAIT_MINUTE,        /* the helpers answer a stranger once a min  */
+    NLCMD_P_CHECKING_REG,       /* consent: looking whether registered       */
+    NLCMD_P_ADDRESS,            /* the address the others saw (text)         */
+    NLCMD_P_PORT,               /* a = 1 open, 2 closed, 0 not known         */
+    NLCMD_P_STATE,              /* run: the state sentence changed (text)    */
+    NLCMD_P_FILE,               /* run: a = files held, b = assigned         */
+    NLCMD_P_PERIODS,            /* run: a = periods held, b = of             */
+    NLCMD_P_NETWORK_LOST,       /* run: no network (said once)               */
+    NLCMD_P_NETWORK_BACK,
+    NLCMD_P_TRUST_RENEWED       /* run: a new starting block was taken       */
+} nlcmd_prog_t;
+
+typedef struct {
+    nlcmd_prog_t what;
+    uint64_t     a, b;
+    char         text[256];     /* a plain English line for P_STATE / ADDRESS */
+} nlcmd_event_t;
+
+/** Called from the thread that works (see the table above). During
+ *  nlcmd_check / nlcmd_consent_prepare it can be called from the chain thread
+ *  AND from the calling thread, so it must be safe to call from two threads.
+ *  It must not call back into the same action. NULL = no events. */
+typedef void (*nlcmd_event_fn)(void *user, const nlcmd_event_t *ev);
+
+/* ── configuration ───────────────────────────────────────────────────── */
+
+typedef struct {
+    const char     *data_dir;
+    uint8_t         chain_id[32];
+    light_args_t   *args;            /* node list; borrowed; check/consent/run */
+    /* local test cluster only (see the head comment) */
+    int             local_test;
+    uint16_t        listen_port;     /* 0 = 4004                              */
+    const char     *bind_ip;         /* NULL = all addresses                  */
+    const char     *dial_source;
+    unsigned        update_every_s;  /* 0 = the schedule of plan 5.2          */
+    /** The stop flag (borrowed, may be NULL). Read by every thread. */
+    _Atomic int    *stop;
+    nlcmd_event_fn  on_event;
+    void           *event_user;
+} nlcmd_cfg_t;
+
+/* ── what a running node reports (and what `status` reads) ───────────── */
+
+typedef struct {
+    int       valid;
+    int       running;          /* status_read: written lately AND the folder
+                                 * is locked by a running program            */
+    int64_t   written_unix;
+    int64_t   age_s;            /* status_read                               */
+    uint32_t  pid;
+    int       state;            /* nls_state_t                               */
+    int       port;             /* 0 not known, 1 open, 2 closed             */
+    int64_t   port_since_unix;
+    char      address[64];      /* "ip:port" the others saw, "" = none       */
+    uint32_t  files_held, files_assigned;
+    uint64_t  downloading;      /* segment number, 0 = none                  */
+    uint32_t  periods_held, periods_of;      /* "3 of 7"                     */
+    uint64_t  last_block;       /* last verified block                       */
+    int64_t   last_block_unix;  /* the time in its header                    */
+    int       disk_trouble;
+    int       update_required;
+    int       skipped;
+    int       locked;           /* the light client is locked (attack)       */
+    int       trust_expired;
+    int       no_network;
+} nlcmd_state_t;
+
+/** One sentence: what to do now (or what is going on), for a state. */
+void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap);
+
+/* ── 1. the actions ──────────────────────────────────────────────────── */
+
+typedef struct {
+    char fingerprint[129];      /* of the node key, 128 hex                  */
+    int  key_created;           /* 0 = it was there already                  */
+    int  db_created, dir_created;
+    char identity_dir[512];
+} nlcmd_init_t;
+
+nlcmd_rc_t nlcmd_init(const nlcmd_cfg_t *cfg, nlcmd_init_t *out);
+
+typedef struct {
+    nlcmd_rc_t verdict;         /* REACHABLE / NOT_REACHABLE / NOT_ENOUGH     */
+    char       address[64];     /* the address the others saw, "" = none     */
+    unsigned   answers;         /* checkers that answered                    */
+    unsigned   n_reached, n_no_conn, n_other_id, n_busy, n_refused, n_fault,
+               n_no_record;     /* by their answer                           */
+    int        too_soon;        /* checkers answered "busy": asked too soon  */
+} nlcmd_check_t;
+
+nlcmd_rc_t nlcmd_check(const nlcmd_cfg_t *cfg, nlcmd_check_t *out);
+
+typedef struct {
+    uint8_t   owner_fp[64];
+    char      owner_hex[129];
+    uint8_t   chain32[32];
+    uint64_t  expiry;           /* the block the consent is valid until      */
+    uint64_t  tip;              /* the newest verified block when prepared   */
+    int64_t   valid_hours;      /* about, from the expiry and the tip        */
+    char      node_fp_hex[129];
+    char      address[64];
+    int64_t   prepared_unix;
+} nlcmd_consent_plan_t;
+
+/** Parse the code, run the check, learn whether the node is registered, judge
+ *  the expiry. Signs nothing. NLCMD_OK = the plan may be shown and signed. */
+nlcmd_rc_t nlcmd_consent_prepare(const nlcmd_cfg_t *cfg, const char *code,
+                                 nlcmd_consent_plan_t *plan);
+/** Sign the plan (after the user said yes). Checks again; see above. */
+nlcmd_rc_t nlcmd_consent_sign(const nlcmd_cfg_t *cfg,
+                              const nlcmd_consent_plan_t *plan, char **text,
+                              size_t *len);
+
+typedef struct nlcmd_run nlcmd_run_t;
+
+/** Start the role. NULL and *rc set when it could not start. */
+nlcmd_run_t *nlcmd_run_start(const nlcmd_cfg_t *cfg, nlcmd_rc_t *rc);
+void nlcmd_run_stop(nlcmd_run_t *r);
+void nlcmd_run_state(nlcmd_run_t *r, nlcmd_state_t *out);
+/** 1 when both threads have ended on their own or after a stop. */
+int nlcmd_run_ended(nlcmd_run_t *r);
+nlcmd_rc_t nlcmd_run_wait(nlcmd_run_t *r);
+void nlcmd_run_free(nlcmd_run_t *r);
+
+nlcmd_rc_t nlcmd_status_read(const nlcmd_cfg_t *cfg, nlcmd_state_t *out);
+
+/* ── 3. the text front end ───────────────────────────────────────────── */
+
+/** argv[1] == "storage". @return the exit code. */
+int nlcmd_text_main(int argc, char **argv, _Atomic int *stop);
+
+/* ── TESTS ONLY ──────────────────────────────────────────────────────── */
+
+/** What the chain thread needs from the light client, as a table, so a test
+ *  can script it. The real one is made from light_core_t (nlcmd_run_start). */
+typedef struct {
+    int      advanced;          /* a new header was verified                 */
+    int      expired;           /* the trusted header is older than 48 h     */
+    int      locked;            /* the client is locked after an attack      */
+    int      fatal;             /* the program must stop (`run`: only a local
+                                 * fault; a lost client is started again)    */
+    int      no_network;        /* no node session is ready                  */
+} nlcmd_upd_t;
+
+typedef struct {
+    void *user;
+    nlsc_io_t io;                          /* io.user is set by the source   */
+    /** Chain thread, first: start the light client. `hub` is for
+     *  nls_note_trusted; `pump(pump_user)` is to be called in the waits of the
+     *  source (the runtime writes the status file and the events there).
+     *  LIGHT_CORE_OK / _STOPPED / _FAIL. */
+    int      (*open)(void *u, nls_t *hub, void (*pump)(void *), void *pump_user);
+    int      (*update)(void *u, nlcmd_upd_t *out);       /* chain thread     */
+    int      (*reroot)(void *u);           /* chain thread; LIGHT_CORE_*     */
+    void     (*sessions)(void *u, int open);             /* chain thread     */
+    void     (*interrupt)(void *u);        /* host thread: cut blocked calls */
+    /** Chain thread. serve = 0: does a light block wait to be looked up (so
+     *  the sessions must be open)? serve = 1: look some up. @return 1 when
+     *  something still waits, else 0. */
+    int      (*serve_wishes)(void *u, int serve);
+    int      (*validator_count)(void *u);  /* seats                          */
+    int64_t  (*mono_ns)(void *u);
+    uint64_t (*wall_ms)(void *u);
+    nlsh_embed_t embed;                    /* pinned_*, light_block (host)   */
+    void     (*close)(void *u);
+} nlcmd_src_t;
+
+nlcmd_run_t *nlcmd_run_start_with(const nlcmd_cfg_t *cfg,
+                                  const nlcmd_src_t *src,
+                                  const nodus_identity_t *id, nlcmd_rc_t *rc);
+/** The hub of a running object, and how often the host thread has polled
+ *  (tests read them). */
+nls_t *nlcmd_run_hub(nlcmd_run_t *r);
+uint64_t nlcmd_run_polls(nlcmd_run_t *r);
+
+/** The status file: the text of a state, and read / write by path. */
+int nlcmd_status_write(const char *dir, const nlcmd_state_t *s);
+int nlcmd_status_parse(const char *text, nlcmd_state_t *s);
+
+/** The decision of `consent`, as a pure function. */
+typedef struct {
+    int       code_ok;
+    int       code_witness;
+    int       chain_equal;
+    uint64_t  tip;              /* 0 = not known                              */
+    uint64_t  expiry;
+    nlcmd_rc_t verdict;         /* REACHABLE / NOT_REACHABLE / NOT_ENOUGH      */
+    int       registered;       /* 0 not registered (proven), 1 registered,
+                                 * 2 not known                                */
+} nlcmd_consent_in_t;
+nlcmd_rc_t nlcmd_consent_judge(const nlcmd_consent_in_t *in);
+/** nlcmd_consent_in_t.registered for a state of the hub. */
+int nlcmd_registered_of(nls_state_t s);
+
+/** What `init` leaves for a key folder: 0 empty, 1 whole, 2 half. */
+int nlcmd_key_folder_state(const char *identity_dir);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NODUS_LIGHT_STORAGE_CMD_H */

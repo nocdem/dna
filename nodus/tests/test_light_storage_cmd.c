@@ -1,0 +1,1379 @@
+/**
+ * @file nodus/tests/test_light_storage_cmd.c
+ * @brief Light storage node, package 7, third step: the actions and the two
+ *        threads of `nodus-light storage` (tools/nodus_light_storage_cmd.c and
+ *        the shared light-client functions of tools/nodus-light.c), plan
+ *        docs/plans/approved/2026-12-23-light-storage-node.md 5.1, 5.8, 5.10,
+ *        5.11, section 10 (T10, T12, T13, T14 run A: what the harness needs).
+ *        nodus-light.c is INCLUDED (NODUS_LIGHT_NO_MAIN), as in test_nodus_light.
+ *
+ * ── THE CASES ───────────────────────────────────────────────────────────
+ *  say       the console-or-log lines of nodus-light.c: in the normal setting
+ *            a line reaches stdout byte for byte as printf wrote it; with
+ *            light_set_quiet(1) nothing reaches stdout (the lines go to the log).
+ *  init      a first init makes the key folder, storage.db, the segment folder
+ *            and its marker; a second init changes nothing and says so (every
+ *            byte of every key file is compared); half a key folder is refused
+ *            and not one byte of it changes, and nothing else is created; a
+ *            folder of another chain is refused with the key files unchanged;
+ *            a marker of another chain is refused and no key is made.
+ *  consent   nlcmd_consent_judge, one case per refusal (closed port, not
+ *            enough answers, wrong chain, expired, too far, already
+ *            registered, registration not known, a witness code, a bad code)
+ *            and the window edges (tip + 1 and tip + 1 + 720 pass, one beyond
+ *            does not); nlcmd_consent_sign: the signature verifies under the
+ *            message of the text, the text equals the text of the old inline
+ *            path in every line but `sig`, an old plan and a changed chain are
+ *            refused, an expiry the newest verified block has passed is refused.
+ *  texts     every result code has the three texts; no user text holds an
+ *            internal word; the three results of `check` have three exit codes.
+ *  status    the file round trip; never started; a file that is fresh while the
+ *            folder is not locked (a crash) is "not running"; a locked folder
+ *            with a fresh file is "running"; an old file is "not running"; the
+ *            replacement of the file while a reader reads it in a loop never
+ *            shows a half file; status never opens storage.db (it works with
+ *            storage.db made a directory) and a thread that works on a real
+ *            storage.db meanwhile sees no error.
+ *  run       the real object with a SCRIPTED light client (no network):
+ *            start and stop 20 times with the longest stop measured; a stop
+ *            while a refresh blocks inside a request to a silent node (the host
+ *            thread cuts it); the trusted header expires while it runs: the
+ *            state says so, the table of 5.10 serves and deletes nothing in it,
+ *            ONE new start is taken without a restart, and the state leaves it;
+ *            the status file is written while it runs and is "not running"
+ *            after it.
+ *  nooutput  every action through the function interface with a callback:
+ *            init, status, consent (judge, prepare with a wrong chain, sign),
+ *            run start/stop, and check against nodes that do not answer
+ *            (stopped after 3 s) write NOTHING to stdout or stderr (the two are
+ *            redirected to files and found empty); the events arrive.
+ *
+ * ── PARAMETERS ──────────────────────────────────────────────────────────
+ *  Chain id 32 x 0xC1 (another 32 x 0xD2). The epoch length of the build
+ *  (DNAC_EPOCH_LENGTH). Hosts on 127.0.0.1, ports chosen by the kernel
+ *  (--local-test: addr_book_strict off), PEX period default, production
+ *  filters otherwise. Waits are by condition and by the clock (10 s limits),
+ *  never by a count of passes. No environment variable.
+ *
+ * ── WHAT IT LEAVES BEHIND ───────────────────────────────────────────────
+ *  mkdtemp directories under $TMPDIR (removed at the end), two temporary files
+ *  for the redirected output (removed). A crash can leave them.
+ *
+ * ── HOW A CASE CAN PASS FALSELY ─────────────────────────────────────────
+ *  - The light client is SCRIPTED in `run`: the real source (the sessions, the
+ *    proofs and rows over 4001, the light-block cache, the verified-validator
+ *    list) is NOT driven here; only `nonet` and `nooutput`/check reach it,
+ *    against nodes that never answer. The harness (package 8) drives the real
+ *    one. `nonet` starts from an EMPTY folder: the start from a stored header
+ *    while no node answers (LIGHT_CORE_NO_NETWORK) is the harness's too.
+ *  - `init`'s "no byte changes" compares the files read before and after; a
+ *    program that rewrote identical bytes would pass. The key is random, so a
+ *    new key can not equal the old one.
+ *  - The expiry case proves the sequence (state, table, one reroot, state back)
+ *    with a scripted reroot; K25-12's own selection of the root is
+ *    test_nodus_light's.
+ *  - "status never opens storage.db" is shown by the folder trick (a directory
+ *    named storage.db makes any open fail); a loop of empty transactions does
+ *    not reproduce the busy time-out of 0 reliably.
+ *  - Loopback hides NAT; the host's own cases are test_light_storage_host's.
+ *
+ * ── THE SINGLE LINE THAT BREAKS EACH CASE ───────────────────────────────
+ *  say      light_vfprintf: drop the `atomic_load(&g_light_quiet)` test.
+ *  init     nlcmd_init: `if (ks == 0)` to `if (ks != 1)` (a half key is made new).
+ *  consent  nlcmd_consent_judge: drop the `in->registered == 1` line; or
+ *           nlcmd_consent_sign: drop the `age > NLCMD_PLAN_MAX_S` test.
+ *  status   nlcmd_status_read: drop the `age_s <= NLCMD_STATUS_STALE_S` test;
+ *           write_replace: write straight into the final name.
+ *  run      chain_main: free the host before joining it (crash under ASan or
+ *           TSan); host_main: drop the `interrupted` block (the blocked refresh
+ *           takes its 30 s); chain_loop: drop the `NLS_ST_TRUST_EXPIRED` call.
+ *           chain_loop: drop `!r->trust_expired` at the refresh (the loop spins).
+ *  nonet    core_take_auto_root: drop the on_wait call (the status file never
+ *           says "no network"); start_real's clearing of the stop flag moved
+ *           into rs_open (a stop that comes at once is lost).
+ *  nooutput nlcmd_check's quiet: light_set_quiet(1) in light_core_open removed.
+ *
+ * Copyright (c) 2026 nocdem
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#define NODUS_LIGHT_NO_MAIN
+#include "nodus-light.c"
+
+#include "nodus_light_storage_cmd.h"
+#include "nodus_storage_consent.h"
+
+#include "crypto/utils/qgp_platform.h"
+#include "dnac/dnac.h"
+#include "dnac/valbind_wire.h"
+#include "storage/nodus_fs.h"
+
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int g_checks = 0;
+static char g_ctx[96] = "(setup)";
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "CHECK failed at %s:%d: %s [%s]\n", __FILE__, \
+                __LINE__, (msg), g_ctx); \
+        return 1; \
+    } \
+    g_checks++; \
+} while (0)
+
+static uint8_t g_chain_a[32], g_chain_b[32];
+static char    g_root[256];
+
+static int64_t now_ns(void) { return nodus_p2p_mono_ns(NULL); }
+
+static int64_t wall_unix(void)
+{
+    struct timespec ts;
+
+    return timespec_get(&ts, TIME_UTC) == TIME_UTC ? (int64_t)ts.tv_sec : 0;
+}
+
+static uint64_t wall_ms_now(void)
+{
+    struct timespec ts;
+
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+/* A fresh directory under the test root. */
+static void new_dir(char *out, size_t cap, const char *name)
+{
+    snprintf(out, cap, "%s/%s", g_root, name);
+    (void)qgp_platform_mkdir(out);
+}
+
+static void cfg_for(nlcmd_cfg_t *cfg, const char *dir, const uint8_t chain[32])
+{
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->data_dir = dir;
+    memcpy(cfg->chain_id, chain, 32);
+}
+
+/* Every byte of a file; NULL when it does not exist. */
+static uint8_t *slurp(const char *path, size_t *n)
+{
+    int      fd = nodus_fs_open_read(path);
+    uint8_t *b;
+    uint64_t sz = 0;
+
+    if (fd < 0) return NULL;
+    if (nodus_fs_size(fd, &sz) != 0) { nodus_fs_close(fd); return NULL; }
+    b = malloc(sz ? (size_t)sz : 1);
+    if (b != NULL && sz > 0 && nodus_fs_pread_all(fd, b, (size_t)sz, 0) != 0) {
+        free(b);
+        b = NULL;
+    }
+    nodus_fs_close(fd);
+    *n = (size_t)sz;
+    return b;
+}
+
+static const char *const k_keys[] = {
+    "nodus.pk", "nodus.sk", "nodus.fp", "nodus.kyber_pk", "nodus.kyber_sk",
+    "nodus.mlkem_pk", "nodus.mlkem_sk"
+};
+#define NKEYS_F (sizeof(k_keys) / sizeof(k_keys[0]))
+
+typedef struct {
+    uint8_t *b[NKEYS_F];
+    size_t   n[NKEYS_F];
+} keysnap_t;
+
+static void keysnap_take(keysnap_t *s, const char *dir)
+{
+    char p[600];
+
+    for (size_t i = 0; i < NKEYS_F; i++) {
+        snprintf(p, sizeof(p), "%s/identity/%s", dir, k_keys[i]);
+        s->b[i] = slurp(p, &s->n[i]);
+    }
+}
+
+static int keysnap_same(const keysnap_t *a, const keysnap_t *b)
+{
+    for (size_t i = 0; i < NKEYS_F; i++) {
+        if ((a->b[i] == NULL) != (b->b[i] == NULL)) return 0;
+        if (a->b[i] != NULL &&
+            (a->n[i] != b->n[i] || memcmp(a->b[i], b->b[i], a->n[i]) != 0))
+            return 0;
+    }
+    return 1;
+}
+
+static void keysnap_free(keysnap_t *s)
+{
+    for (size_t i = 0; i < NKEYS_F; i++) free(s->b[i]);
+}
+
+/* ── the console or log ──────────────────────────────────────────────── */
+
+static int capture_start(const char *path, int fd_target, int *saved)
+{
+    int fd;
+
+    fflush(NULL);
+    *saved = dup(fd_target);
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (*saved < 0 || fd < 0) return -1;
+    dup2(fd, fd_target);
+    close(fd);
+    return 0;
+}
+
+static void capture_stop(int fd_target, int saved)
+{
+    fflush(NULL);
+    dup2(saved, fd_target);
+    close(saved);
+}
+
+static int t_say(void)
+{
+    char    path[300];
+    int     saved;
+    size_t  n = 0;
+    uint8_t *b;
+
+    snprintf(g_ctx, sizeof(g_ctx), "say");
+    snprintf(path, sizeof(path), "%s/say.out", g_root);
+    light_set_quiet(0);
+    CHECK(capture_start(path, 1, &saved) == 0, "capture");
+    (void)light_printf("hello %d\n", 5);
+    capture_stop(1, saved);
+    b = slurp(path, &n);
+    CHECK(b != NULL && n == 8 && memcmp(b, "hello 5\n", 8) == 0,
+          "a line reaches stdout as printf wrote it");
+    free(b);
+
+    light_set_quiet(1);
+    CHECK(capture_start(path, 1, &saved) == 0, "capture 2");
+    (void)light_printf("hidden %d\n", 6);
+    capture_stop(1, saved);
+    light_set_quiet(0);
+    b = slurp(path, &n);
+    CHECK(b != NULL && n == 0, "quiet: nothing reaches stdout");
+    free(b);
+    return 0;
+}
+
+/* ── init ────────────────────────────────────────────────────────────── */
+
+static int t_init(void)
+{
+    char          dir[300], p[600];
+    nlcmd_cfg_t   cfg;
+    nlcmd_init_t  in, in2;
+    keysnap_t     s1, s2;
+    nlcmd_rc_t    rc;
+    size_t        n = 0;
+    uint8_t      *b;
+
+    snprintf(g_ctx, sizeof(g_ctx), "init");
+    new_dir(dir, sizeof(dir), "init1");
+    cfg_for(&cfg, dir, g_chain_a);
+    rc = nlcmd_init(&cfg, &in);
+    CHECK(rc == NLCMD_OK && in.key_created && in.db_created, "first init");
+    CHECK(strlen(in.fingerprint) == 128, "fingerprint printed");
+    snprintf(p, sizeof(p), "%s/segments/chain", dir);
+    b = slurp(p, &n);
+    CHECK(b != NULL && n == 32 && memcmp(b, g_chain_a, 32) == 0,
+          "the marker holds the chain id");
+    free(b);
+    snprintf(p, sizeof(p), "%s/storage.db", dir);
+    CHECK(nodus_fs_exists(p), "storage.db exists");
+    snprintf(p, sizeof(p), "%s/identity", dir);
+    CHECK(nlcmd_key_folder_state(p) == 1, "the key folder is whole");
+
+    memset(&s1, 0, sizeof(s1));
+    memset(&s2, 0, sizeof(s2));
+    keysnap_take(&s1, dir);
+    rc = nlcmd_init(&cfg, &in2);
+    keysnap_take(&s2, dir);
+    CHECK(rc == NLCMD_ALREADY_SET_UP, "a second init says so");
+    CHECK(keysnap_same(&s1, &s2), "a second init changes no byte of a key");
+    CHECK(strcmp(in.fingerprint, in2.fingerprint) == 0,
+          "the same fingerprint");
+    keysnap_free(&s2);
+
+    /* another chain over the same folder */
+    {
+        nlcmd_cfg_t other;
+
+        cfg_for(&other, dir, g_chain_b);
+        rc = nlcmd_init(&other, &in2);
+        CHECK(rc == NLCMD_E_OTHER_CHAIN, "a folder of another chain is refused");
+        memset(&s2, 0, sizeof(s2));
+        keysnap_take(&s2, dir);
+        CHECK(keysnap_same(&s1, &s2), "and its keys are untouched");
+        keysnap_free(&s2);
+    }
+    keysnap_free(&s1);
+
+    /* half a key folder */
+    new_dir(dir, sizeof(dir), "init2");
+    snprintf(p, sizeof(p), "%s/identity", dir);
+    CHECK(qgp_platform_mkdir(p) == 0, "mkdir identity");
+    snprintf(p, sizeof(p), "%s/identity/nodus.pk", dir);
+    {
+        int fd = nodus_fs_open_write_trunc(p);
+        uint8_t junk[64];
+
+        CHECK(fd >= 0, "make a half key");
+        memset(junk, 0x77, sizeof(junk));
+        CHECK(nodus_fs_pwrite_all(fd, junk, sizeof(junk), 0) == 0, "write");
+        nodus_fs_close(fd);
+    }
+    memset(&s1, 0, sizeof(s1));
+    memset(&s2, 0, sizeof(s2));
+    keysnap_take(&s1, dir);
+    cfg_for(&cfg, dir, g_chain_a);
+    rc = nlcmd_init(&cfg, &in);
+    keysnap_take(&s2, dir);
+    CHECK(rc == NLCMD_E_KEY_INCOMPLETE, "half a key is refused");
+    CHECK(keysnap_same(&s1, &s2), "and not one byte of it changes");
+    snprintf(p, sizeof(p), "%s/storage.db", dir);
+    CHECK(!nodus_fs_exists(p), "nothing else was created");
+    snprintf(p, sizeof(p), "%s/segments", dir);
+    CHECK(!nodus_fs_exists(p), "no segment folder either");
+    keysnap_free(&s1);
+    keysnap_free(&s2);
+
+    /* a marker of another chain: no key is made */
+    new_dir(dir, sizeof(dir), "init3");
+    snprintf(p, sizeof(p), "%s/segments", dir);
+    CHECK(qgp_platform_mkdir(p) == 0, "mkdir segments");
+    snprintf(p, sizeof(p), "%s/segments/chain", dir);
+    {
+        int fd = nodus_fs_open_write_trunc(p);
+
+        CHECK(fd >= 0, "marker");
+        CHECK(nodus_fs_pwrite_all(fd, g_chain_b, 32, 0) == 0, "marker write");
+        nodus_fs_close(fd);
+    }
+    cfg_for(&cfg, dir, g_chain_a);
+    rc = nlcmd_init(&cfg, &in);
+    CHECK(rc == NLCMD_E_OTHER_CHAIN, "a marker of another chain is refused");
+    snprintf(p, sizeof(p), "%s/identity", dir);
+    CHECK(!nodus_fs_exists(p), "no key was made");
+    return 0;
+}
+
+/* ── consent ─────────────────────────────────────────────────────────── */
+
+static nlcmd_consent_in_t good_in(void)
+{
+    nlcmd_consent_in_t in;
+
+    memset(&in, 0, sizeof(in));
+    in.code_ok = 1;
+    in.chain_equal = 1;
+    in.tip = 1000;
+    in.expiry = 1500;
+    in.verdict = NLCMD_REACHABLE;
+    in.registered = 0;
+    return in;
+}
+
+static int t_consent(void)
+{
+    nlcmd_consent_in_t in;
+    char               dir[300];
+    nlcmd_cfg_t        cfg;
+    nlcmd_init_t       init;
+    nlcmd_consent_plan_t plan;
+    nodus_identity_t   id;
+    char              *text = NULL, *want = NULL, *p1, *p2;
+    size_t             tl = 0, wl = 0;
+    nodus_v2_consent_t c, c2, parsed;
+    uint8_t            msg[DNA_VALBIND_MSG_LEN];
+    size_t             sl = 0;
+
+    snprintf(g_ctx, sizeof(g_ctx), "consent judge");
+    in = good_in();
+    CHECK(nlcmd_consent_judge(&in) == NLCMD_OK, "all good signs");
+    in = good_in(); in.verdict = NLCMD_NOT_REACHABLE;
+    CHECK(nlcmd_consent_judge(&in) == NLCMD_NOT_REACHABLE, "closed port");
+    in = good_in(); in.verdict = NLCMD_NOT_ENOUGH_ANSWERS;
+    CHECK(nlcmd_consent_judge(&in) == NLCMD_NOT_ENOUGH_ANSWERS, "unknown");
+    in = good_in(); in.chain_equal = 0;
+    CHECK(nlcmd_consent_judge(&in) == NLCMD_E_CODE_CHAIN, "wrong chain");
+    in = good_in(); in.expiry = 1000;
+    CHECK(nlcmd_consent_judge(&in) == NLCMD_E_EXPIRED, "expired");
+    in = good_in(); in.expiry = in.tip + 1;
+    CHECK(nlcmd_consent_judge(&in) == NLCMD_OK, "the lower edge passes");
+    in = good_in(); in.expiry = in.tip + 1 + 720;
+    CHECK(nlcmd_consent_judge(&in) == NLCMD_OK, "the upper edge passes");
+    in = good_in(); in.expiry = in.tip + 1 + 721;
+    CHECK(nlcmd_consent_judge(&in) == NLCMD_E_TOO_FAR, "too far");
+    CHECK(nlcmd_registered_of(NLS_ST_NOT_REGISTERED) == 0 &&
+          nlcmd_registered_of(NLS_ST_RELEASED_OUT) == 0,
+          "never registered, or left for good: may register");
+    CHECK(nlcmd_registered_of(NLS_ST_WAITING) == 1 &&
+          nlcmd_registered_of(NLS_ST_ACTIVE) == 1 &&
+          nlcmd_registered_of(NLS_ST_EXITING) == 1 &&
+          nlcmd_registered_of(NLS_ST_RELEASED_PREV) == 1 &&
+          nlcmd_registered_of(NLS_ST_SKIPPED) == 1, "registered");
+    CHECK(nlcmd_registered_of(NLS_ST_STARTING) == 2 &&
+          nlcmd_registered_of(NLS_ST_NO_PROOF) == 2 &&
+          nlcmd_registered_of(NLS_ST_STATUS_UNKNOWN) == 2 &&
+          nlcmd_registered_of(NLS_ST_LOCKED) == 2, "not known");
+    in = good_in(); in.registered = 1;
+    CHECK(nlcmd_consent_judge(&in) == NLCMD_E_ALREADY_REGISTERED, "registered");
+    in = good_in(); in.registered = 2;
+    CHECK(nlcmd_consent_judge(&in) == NLCMD_E_REG_UNKNOWN, "not known");
+    in = good_in(); in.code_witness = 1;
+    CHECK(nlcmd_consent_judge(&in) == NLCMD_E_CODE_WITNESS, "a witness code");
+    in = good_in(); in.code_ok = 0;
+    CHECK(nlcmd_consent_judge(&in) == NLCMD_E_CODE, "a bad code");
+    in = good_in(); in.tip = 0;
+    CHECK(nlcmd_consent_judge(&in) == NLCMD_E_NETWORK, "no verified block");
+
+    snprintf(g_ctx, sizeof(g_ctx), "consent sign");
+    new_dir(dir, sizeof(dir), "consent1");
+    cfg_for(&cfg, dir, g_chain_a);
+    CHECK(nlcmd_init(&cfg, &init) == NLCMD_OK, "init");
+    memset(&plan, 0, sizeof(plan));
+    memcpy(plan.chain32, g_chain_a, 32);
+    memset(plan.owner_fp, 0x42, 64);
+    plan.expiry = 1500;
+    plan.tip = 1000;
+    plan.prepared_unix = wall_unix();
+    CHECK(nlcmd_consent_sign(&cfg, &plan, &text, &tl) == NLCMD_OK, "signed");
+    CHECK(text != NULL && tl > 0, "a text");
+
+    memset(&id, 0, sizeof(id));
+    {
+        char idir[400];
+
+        snprintf(idir, sizeof(idir), "%s/identity", dir);
+        CHECK(nodus_identity_load_readonly(idir, &id) == 0, "load the key");
+    }
+    CHECK(nodus_v2_consent_text_parse(text, tl, &parsed) == NODUS_V2_SPEND_OK,
+          "the text parses");
+    CHECK(parsed.op == DNA_VALBIND_OP_STORAGE_REGISTER, "op 3");
+    CHECK(memcmp(parsed.chain32, g_chain_a, 32) == 0, "chain");
+    CHECK(memcmp(parsed.owner_fp, plan.owner_fp, 64) == 0, "owner");
+    CHECK(memcmp(parsed.consensus_pk, id.pk.bytes, DNA_VALBIND_PUBKEY_LEN) == 0,
+          "the node key signs");
+    CHECK(parsed.expiry == 1500, "expiry");
+    CHECK(dna_valbind_consent_msg(msg, parsed.chain32, parsed.op,
+                                  parsed.subject, parsed.owner_fp,
+                                  parsed.consensus_pk, parsed.expiry) == 0,
+          "message");
+    CHECK(dna_valbind_consent_verify(parsed.sig, DNA_VALBIND_SIG_LEN, msg) == 0,
+          "the signature verifies");
+
+    /* the old inline path of nodus-cli, with its own (random) signature */
+    memset(&c, 0, sizeof(c));
+    c.op = DNA_VALBIND_OP_STORAGE_REGISTER;
+    memcpy(c.chain32, g_chain_a, 32);
+    memcpy(c.owner_fp, plan.owner_fp, 64);
+    memcpy(c.consensus_pk, id.pk.bytes, DNA_VALBIND_PUBKEY_LEN);
+    c.expiry = 1500;
+    c2 = c;
+    CHECK(dna_valbind_consent_msg(msg, c.chain32, c.op, c.subject, c.owner_fp,
+                                  c.consensus_pk, c.expiry) == 0, "msg 2");
+    CHECK(dna_valbind_consent_sign(c2.sig, &sl, msg, id.sk.bytes) == 0 &&
+          sl == DNA_VALBIND_SIG_LEN, "old path signs");
+    CHECK(nodus_v2_consent_text_encode(&c2, &want, &wl) == NODUS_V2_SPEND_OK,
+          "old text");
+    p1 = strstr(text, "\nsig ");
+    p2 = strstr(want, "\nsig ");
+    CHECK(p1 != NULL && p2 != NULL && (p1 - text) == (p2 - want) &&
+          memcmp(text, want, (size_t)(p1 - text)) == 0 && tl == wl,
+          "the text equals nodus-cli's in every line but sig");
+    free(want);
+    free(text);
+    text = NULL;
+
+    /* the second look */
+    plan.prepared_unix = wall_unix() - (int64_t)NLCMD_PLAN_MAX_S - 5;
+    CHECK(nlcmd_consent_sign(&cfg, &plan, &text, &tl) == NLCMD_E_PLAN_OLD &&
+          text == NULL, "an old plan is not signed");
+    plan.prepared_unix = wall_unix();
+    memcpy(plan.chain32, g_chain_b, 32);
+    CHECK(nlcmd_consent_sign(&cfg, &plan, &text, &tl) == NLCMD_E_CODE_CHAIN,
+          "another chain is not signed");
+    memcpy(plan.chain32, g_chain_a, 32);
+    plan.tip = 1600;                      /* the newest block passed the expiry */
+    CHECK(nlcmd_consent_sign(&cfg, &plan, &text, &tl) == NLCMD_E_EXPIRED,
+          "an expiry the chain has passed is not signed");
+    plan.tip = 1000;
+    plan.expiry = 1000 + 1 + 721;
+    CHECK(nlcmd_consent_sign(&cfg, &plan, &text, &tl) == NLCMD_E_TOO_FAR,
+          "an expiry too far is not signed");
+    nodus_identity_clear(&id);
+
+    /* a witness code and a wrong-chain code stop before any network */
+    {
+        char code[400];
+        char hex[129], ch[65];
+
+        memset(hex, 'a', 128); hex[128] = '\0';
+        memset(ch, 'd', 64); ch[64] = '\0';       /* 0xdd... : not chain A */
+        snprintf(code, sizeof(code), "nodus-consent-v1:witness:%s:100:%s", hex,
+                 ch);
+        CHECK(nlcmd_consent_prepare(&cfg, code, &plan) == NLCMD_E_CODE_WITNESS,
+              "a code for a validator");
+        snprintf(code, sizeof(code), "nodus-consent-v1:storage:%s:100:%s", hex,
+                 ch);
+        CHECK(nlcmd_consent_prepare(&cfg, code, &plan) == NLCMD_E_CODE_CHAIN,
+              "a code of another chain");
+        CHECK(nlcmd_consent_prepare(&cfg, "garbage", &plan) == NLCMD_E_CODE,
+              "no code");
+    }
+    return 0;
+}
+
+/* ── the texts ───────────────────────────────────────────────────────── */
+
+static int t_texts(void)
+{
+    static const char *const bad[] = {
+        "epoch", "seat", "context", "mode 0", "hub", ".c:", "errno", "rc=",
+        "nls_", "nlsc", "NLCMD", "segment 0", "sdb"
+    };
+    char s[256];
+
+    snprintf(g_ctx, sizeof(g_ctx), "texts");
+    for (int rc = 0; rc < NLCMD_RC_COUNT; rc++) {
+        const nlcmd_text_t *t = nlcmd_text((nlcmd_rc_t)rc);
+
+        CHECK(t->happened[0] && t->meaning[0] && t->next[0],
+              "all three texts exist");
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            CHECK(strstr(t->happened, bad[i]) == NULL &&
+                  strstr(t->meaning, bad[i]) == NULL &&
+                  strstr(t->next, bad[i]) == NULL, "no internal word");
+        }
+    }
+    for (int st = 0; st <= NLS_ST_TRUST_EXPIRED; st++) {
+        nlcmd_state_t x;
+
+        memset(&x, 0, sizeof(x));
+        x.valid = 1;
+        x.state = st;
+        nlcmd_state_sentence(&x, s, sizeof(s));
+        CHECK(s[0], "a sentence for every state");
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+            CHECK(strstr(s, bad[i]) == NULL, "no internal word in a sentence");
+    }
+    CHECK(nlcmd_exit_code(NLCMD_REACHABLE) == 0 &&
+          nlcmd_exit_code(NLCMD_NOT_REACHABLE) == 3 &&
+          nlcmd_exit_code(NLCMD_NOT_ENOUGH_ANSWERS) == 4,
+          "three results, three exit codes");
+    CHECK(nlcmd_exit_code(NLCMD_E_ARGS) == 2 && nlcmd_exit_code(NLCMD_E_DIR) == 1,
+          "usage 2, failure 1");
+    return 0;
+}
+
+/* ── status ──────────────────────────────────────────────────────────── */
+
+static nlcmd_state_t sample_state(uint32_t held)
+{
+    nlcmd_state_t s;
+
+    memset(&s, 0, sizeof(s));
+    s.valid = 1;
+    s.written_unix = wall_unix();
+    s.pid = 1234;
+    s.state = NLS_ST_ACTIVE;
+    s.port = 1;
+    s.port_since_unix = s.written_unix;
+    snprintf(s.address, sizeof(s.address), "203.0.113.7:4004");
+    s.files_held = held;
+    s.files_assigned = 7;
+    s.downloading = 3;
+    s.periods_held = 3;
+    s.periods_of = 7;
+    s.last_block = 99;
+    s.last_block_unix = s.written_unix;
+    return s;
+}
+
+typedef struct {
+    const char    *dir;
+    _Atomic int    stop;
+    int            writes;
+} wr_t;
+
+static void *writer_main(void *a)
+{
+    wr_t *w = a;
+
+    for (uint32_t i = 1; !atomic_load(&w->stop); i++) {
+        nlcmd_state_t s = sample_state(i % 1000);
+
+        if (nlcmd_status_write(w->dir, &s) == 0) w->writes++;
+    }
+    return NULL;
+}
+
+typedef struct {
+    nodus_sdb_t *db;
+    _Atomic int  stop;
+    _Atomic int          ok, bad;
+} dbw_t;
+
+static void *db_main(void *a)
+{
+    dbw_t *w = a;
+
+    while (!atomic_load(&w->stop)) {
+        if (nodus_sdb_begin(w->db) == NODUS_SDB_OK &&
+            nodus_sdb_commit(w->db) == NODUS_SDB_OK) w->ok++;
+        else w->bad++;
+        qgp_platform_sleep_ms(1);
+    }
+    return NULL;
+}
+
+static int t_status(void)
+{
+    char          dir[300], p[600];
+    nlcmd_cfg_t   cfg;
+    nlcmd_state_t s, r;
+    char          text[2048];
+    intptr_t      lk;
+    nlcmd_init_t  init;
+
+    snprintf(g_ctx, sizeof(g_ctx), "status");
+    new_dir(dir, sizeof(dir), "status1");
+    cfg_for(&cfg, dir, g_chain_a);
+    CHECK(nlcmd_init(&cfg, &init) == NLCMD_OK, "init");
+
+    CHECK(nlcmd_status_read(&cfg, &r) == NLCMD_E_NO_STATUS,
+          "never started: there is no file");
+
+    s = sample_state(2);
+    CHECK(nlcmd_status_write(dir, &s) == 0, "write");
+    snprintf(p, sizeof(p), "%s/storage.status", dir);
+    {
+        size_t n = 0;
+        uint8_t *b = slurp(p, &n);
+
+        CHECK(b != NULL && n < sizeof(text), "the file is small");
+        memcpy(text, b, n);
+        text[n] = '\0';
+        free(b);
+    }
+    CHECK(nlcmd_status_parse(text, &r) == 0 && r.files_held == 2 &&
+          r.files_assigned == 7 && r.periods_of == 7 && r.last_block == 99 &&
+          strcmp(r.address, "203.0.113.7:4004") == 0 && r.state == NLS_ST_ACTIVE,
+          "the file round trip");
+
+    CHECK(nlcmd_status_read(&cfg, &r) == NLCMD_E_NOT_RUNNING && !r.running,
+          "a fresh file and a free folder: the program crashed, not running");
+
+    lk = qgp_platform_acquire_identity_lock(dir);
+    CHECK(lk >= 0, "take the folder's lock as `run` does");
+    CHECK(nlcmd_status_read(&cfg, &r) == NLCMD_OK && r.running &&
+          r.age_s >= 0 && r.age_s < 30, "a fresh file and a locked folder");
+    s = sample_state(2);
+    s.written_unix = wall_unix() - (int64_t)NLCMD_STATUS_STALE_S - 30;
+    CHECK(nlcmd_status_write(dir, &s) == 0, "write an old one");
+    CHECK(nlcmd_status_read(&cfg, &r) == NLCMD_E_NOT_RUNNING && !r.running,
+          "an old file is not running even with the lock held");
+    qgp_platform_release_identity_lock(lk);
+
+    /* the replacement under a reader: never a half file */
+    {
+        wr_t       w;
+        pthread_t  th;
+        int        bad = 0, reads = 0;
+        int64_t    until = now_ns() + 1500000000LL;
+
+        memset(&w, 0, sizeof(w));
+        w.dir = dir;
+        CHECK(pthread_create(&th, NULL, writer_main, &w) == 0, "writer");
+        while (now_ns() < until) {
+            size_t n = 0;
+            uint8_t *b = slurp(p, &n);
+
+            if (b != NULL) {
+                if (n >= sizeof(text)) bad++;
+                else {
+                    memcpy(text, b, n);
+                    text[n] = '\0';
+                    if (nlcmd_status_parse(text, &r) != 0 ||
+                        r.files_assigned != 7 || r.periods_of != 7) bad++;
+                }
+                free(b);
+                reads++;
+            }
+        }
+        atomic_store(&w.stop, 1);
+        pthread_join(th, NULL);
+        CHECK(reads > 50 && w.writes > 50, "both ran");
+        CHECK(bad == 0, "a reader never sees a half file");
+    }
+
+    /* status never opens storage.db */
+    {
+        char dbp[600];
+
+        snprintf(dbp, sizeof(dbp), "%s/storage.db", dir);
+        CHECK(nodus_fs_unlink_if_exists(dbp) == 0, "remove the database");
+        CHECK(qgp_platform_mkdir(dbp) == 0, "a folder named storage.db");
+        s = sample_state(1);
+        CHECK(nlcmd_status_write(dir, &s) == 0, "write");
+        for (int i = 0; i < 20; i++)
+            CHECK(nlcmd_status_read(&cfg, &r) == NLCMD_E_NOT_RUNNING &&
+                  r.files_assigned == 7, "status works without storage.db");
+        CHECK(nodus_fs_is_dir(dbp) == 1, "it left the folder as it was");
+        qgp_platform_rmdir_recursive(dbp);
+    }
+
+    /* a real storage.db in use while status is called in a loop */
+    {
+        char         dbp[600];
+        nodus_sdb_t *db = NULL;
+        dbw_t        w;
+        pthread_t    th;
+
+        snprintf(dbp, sizeof(dbp), "%s/storage.db", dir);
+        CHECK(nlsc_db_open(dbp, g_chain_a, &db) == NLSC_DB_CREATED || db != NULL,
+              "open storage.db as `run` does");
+        CHECK(db != NULL, "a handle");
+        memset(&w, 0, sizeof(w));
+        w.db = db;
+        CHECK(pthread_create(&th, NULL, db_main, &w) == 0, "db thread");
+        {   /* until the running program has used its database often enough
+             * while `status` was called: a condition, not a count of calls */
+            const int64_t until = now_ns() + 30LL * 1000000000LL;
+
+            for (int i = 0; (i < 20 || atomic_load(&w.ok) <= 5) &&
+                            now_ns() < until; i++) {
+                s = sample_state((uint32_t)i);
+                (void)nlcmd_status_write(dir, &s);
+                (void)nlcmd_status_read(&cfg, &r);
+            }
+        }
+        atomic_store(&w.stop, 1);
+        pthread_join(th, NULL);
+        CHECK(w.ok > 5 && w.bad == 0, "the running program saw no disk error");
+        nodus_sdb_close(db);
+    }
+    return 0;
+}
+
+/* ── a scripted light client for `run` ───────────────────────────────── */
+
+typedef struct {
+    _Atomic int opens, closes, updates, reroots, interrupts, sessions_calls;
+    _Atomic int in_proof, release_proof, state_proofs;
+    _Atomic int expire_next;      /* update reports "expired" while this is 1 */
+    _Atomic int allow_reroot;
+    _Atomic int fail_reroot;      /* the next reroots fail at once            */
+    _Atomic int passes;           /* passes of the chain loop                 */
+    _Atomic int block_proof;
+    _Atomic int stopping;         /* set by interrupt(): the waits end        */
+    int         have_latest;
+    size_t      nodes;
+} script_t;
+
+static int sc_open(void *u, nls_t *hub, void (*pump)(void *), void *pu)
+{
+    script_t *s = u;
+
+    (void)hub; (void)pump; (void)pu;
+    atomic_fetch_add(&s->opens, 1);
+    return LIGHT_CORE_OK;
+}
+
+static int sc_update(void *u, nlcmd_upd_t *o)
+{
+    script_t *s = u;
+
+    memset(o, 0, sizeof(*o));
+    atomic_fetch_add(&s->updates, 1);
+    if (atomic_load(&s->expire_next)) o->expired = 1;
+    return 0;
+}
+
+static int sc_reroot(void *u)
+{
+    script_t *s = u;
+    int64_t   until = now_ns() + 10LL * 1000000000LL;
+
+    atomic_fetch_add(&s->reroots, 1);
+    if (atomic_load(&s->fail_reroot)) return LIGHT_CORE_FAIL;
+    while (!atomic_load(&s->allow_reroot) && now_ns() < until)
+        qgp_platform_sleep_ms(10);
+    atomic_store(&s->expire_next, 0);
+    return LIGHT_CORE_OK;
+}
+
+static void sc_sessions(void *u, int open) { (void)open;
+    atomic_fetch_add(&((script_t *)u)->sessions_calls, 1); }
+
+static void sc_interrupt(void *u)
+{
+    script_t *s = u;
+
+    atomic_fetch_add(&s->interrupts, 1);
+    atomic_store(&s->release_proof, 1);
+    atomic_store(&s->stopping, 1);
+}
+
+static void sc_close(void *u) { atomic_fetch_add(&((script_t *)u)->closes, 1); }
+/* every pass of the loop calls this once here (serve = 1 when work is due,
+ * else 0, which answers "nothing waits"): a count of the passes */
+static int  sc_wishes(void *u, int serve)
+{ (void)serve; atomic_fetch_add(&((script_t *)u)->passes, 1); return 0; }
+static int  sc_valcount(void *u) { (void)u; return 0; }
+static int64_t sc_mono(void *u) { (void)u; return now_ns(); }
+static uint64_t sc_wall(void *u) { (void)u; return wall_ms_now(); }
+static uint64_t sc_pgen(void *u) { (void)u; return 1; }
+static int sc_pget(void *u, nlsh_pinned_t **o, size_t *n)
+{ (void)u; *o = NULL; *n = 0; return 0; }
+static int sc_lb(void *u, uint64_t h, uint8_t **b, size_t *l)
+{ (void)u; (void)h; (void)b; (void)l; return NLSB_LB_NONE; }
+
+static int sc_wait(void *u, int64_t ns, nlsc_wait_t why)
+{
+    script_t *s = u;
+    int64_t until = now_ns() + ns;
+
+    (void)why;
+    while (now_ns() < until) {
+        if (atomic_load(&s->stopping)) return 1;
+        qgp_platform_sleep_ms(10);
+    }
+    return 0;
+}
+
+static int sc_latest(void *u, nlsc_header_t *o)
+{
+    script_t *s = u;
+
+    if (!s->have_latest) return -1;
+    memset(o, 0, sizeof(*o));
+    o->height = 100;
+    return 0;
+}
+
+static nlsc_h_t sc_header_at(void *u, uint64_t h, nlsc_header_t *o)
+{ (void)u; (void)h; (void)o; return NLSC_H_FAIL; }
+static int sc_valsets(void *u, uint64_t h, nlsc_valset_t *o)
+{ (void)u; (void)h; memset(o, 0, sizeof(*o)); return -1; }
+
+static nlsc_reply_t sc_state_proof(void *u, size_t node,
+                                   const uint8_t (*k)[64], size_t nk,
+                                   nlsc_proof_t *o)
+{
+    script_t *s = u;
+    int64_t   until = now_ns() + 30LL * 1000000000LL;
+
+    (void)node; (void)k; (void)nk;
+    memset(o, 0, sizeof(*o));
+    atomic_fetch_add(&s->state_proofs, 1);
+    if (atomic_load(&s->block_proof)) {
+        atomic_store(&s->in_proof, 1);
+        while (!atomic_load(&s->release_proof) && now_ns() < until)
+            qgp_platform_sleep_ms(5);
+        atomic_store(&s->in_proof, 0);
+    }
+    return NLSC_R_SILENT;
+}
+
+static nlsc_reply_t sc_rows(void *u, size_t n, unsigned t, const uint8_t *a,
+                            size_t al, const uint8_t (*f)[64], size_t nf,
+                            nlsc_rows_t *o)
+{ (void)u; (void)n; (void)t; (void)a; (void)al; (void)f; (void)nf;
+  memset(o, 0, sizeof(*o)); return NLSC_R_SILENT; }
+static nlsc_reply_t sc_lbk(void *u, size_t n, uint64_t h, uint8_t **b, size_t *l)
+{ (void)u; (void)n; (void)h; *b = NULL; *l = 0; return NLSC_R_SILENT; }
+static void sc_release(void *u, void *o) { (void)u; (void)o; }
+static size_t sc_nodes(void *u) { return ((script_t *)u)->nodes; }
+
+static void src_make(nlcmd_src_t *src, script_t *s, int blocking)
+{
+    memset(src, 0, sizeof(*src));
+    src->user = s;
+    src->io.user = s;
+    src->io.now_ns = sc_mono;
+    src->io.wait_ns = sc_wait;
+    src->io.node_count = sc_nodes;
+    src->io.latest = sc_latest;
+    src->io.header_at = sc_header_at;
+    src->io.validators_at = sc_valsets;
+    src->io.state_proof = sc_state_proof;
+    src->io.rows = sc_rows;
+    src->io.light_block = sc_lbk;
+    src->io.release = sc_release;
+    src->open = sc_open;
+    src->update = sc_update;
+    src->reroot = sc_reroot;
+    src->sessions = sc_sessions;
+    src->interrupt = sc_interrupt;
+    src->serve_wishes = sc_wishes;
+    src->validator_count = sc_valcount;
+    src->mono_ns = sc_mono;
+    src->wall_ms = sc_wall;
+    src->close = sc_close;
+    src->embed.user = s;
+    src->embed.mono_ns = sc_mono;
+    src->embed.wall_ms = sc_wall;
+    src->embed.pinned_gen = sc_pgen;
+    src->embed.pinned_get = sc_pget;
+    src->embed.light_block = sc_lb;
+    s->have_latest = blocking;     /* a header lets a refresh reach the proof */
+    s->nodes = blocking ? 1 : 0;   /* no node: a refresh ends at once         */
+    atomic_store(&s->block_proof, blocking);
+}
+
+static int wait_for(_Atomic int *flag, int want, int64_t limit_ns)
+{
+    int64_t until = now_ns() + limit_ns;
+
+    while (atomic_load(flag) != want) {
+        if (now_ns() > until) return 0;
+        qgp_platform_sleep_ms(5);
+    }
+    return 1;
+}
+
+static void cfg_local(nlcmd_cfg_t *cfg, const char *dir)
+{
+    cfg_for(cfg, dir, g_chain_a);
+    cfg->local_test = 1;           /* a port the system picks, loopback ok */
+    cfg->bind_ip = "127.0.0.1";
+}
+
+static int t_run(void)
+{
+    char         dir[300];
+    nlcmd_cfg_t  cfg;
+    nlcmd_init_t init;
+    script_t     sc;
+    nlcmd_src_t  src;
+    nlcmd_rc_t   rc;
+    nlcmd_run_t *r;
+    int64_t      longest = 0;
+
+    snprintf(g_ctx, sizeof(g_ctx), "run");
+    new_dir(dir, sizeof(dir), "run1");
+    cfg_local(&cfg, dir);
+    CHECK(nlcmd_init(&cfg, &init) == NLCMD_OK, "init");
+
+    /* start and stop 20 times */
+    for (int i = 0; i < 20; i++) {
+        int64_t t0, el;
+
+        snprintf(g_ctx, sizeof(g_ctx), "run start/stop %d", i);
+        memset(&sc, 0, sizeof(sc));
+        src_make(&src, &sc, 0);
+        r = nlcmd_run_start_with(&cfg, &src, NULL, &rc);
+        CHECK(r != NULL && rc == NLCMD_OK, "started");
+        {
+            int64_t until = now_ns() + 10LL * 1000000000LL;
+
+            while ((nlcmd_run_polls(r) < 3 || atomic_load(&sc.updates) < 1) &&
+                   now_ns() < until) qgp_platform_sleep_ms(5);
+            CHECK(nlcmd_run_polls(r) >= 3 && atomic_load(&sc.updates) >= 1,
+                  "both threads worked");
+        }
+        t0 = now_ns();
+        nlcmd_run_stop(r);
+        rc = nlcmd_run_wait(r);
+        el = now_ns() - t0;
+        CHECK(rc == NLCMD_STOPPED, "stopped");
+        CHECK(el < (int64_t)NLCMD_STOP_MAX_S * 1000000000LL, "stop is quick");
+        if (el > longest) longest = el;
+        nlcmd_run_free(r);
+        CHECK(atomic_load(&sc.opens) == 1 && atomic_load(&sc.closes) == 1,
+              "the source opened and closed once");
+    }
+    fprintf(stderr, "run: 20 starts and stops, the longest stop %lld ms\n",
+            (long long)(longest / 1000000));
+
+    /* a stop while a refresh blocks in a request to a silent node */
+    snprintf(g_ctx, sizeof(g_ctx), "run stop while blocked");
+    memset(&sc, 0, sizeof(sc));
+    src_make(&src, &sc, 1);
+    r = nlcmd_run_start_with(&cfg, &src, NULL, &rc);
+    CHECK(r != NULL, "started");
+    CHECK(wait_for(&sc.in_proof, 1, 10LL * 1000000000LL),
+          "the refresh is inside the request");
+    {
+        int64_t t0 = now_ns(), el;
+
+        nlcmd_run_stop(r);
+        rc = nlcmd_run_wait(r);
+        el = now_ns() - t0;
+        CHECK(rc == NLCMD_STOPPED, "stopped");
+        CHECK(atomic_load(&sc.interrupts) == 1, "the host thread cut the call");
+        CHECK(el < 5LL * 1000000000LL, "well before the 30 s of the silent node");
+    }
+    nlcmd_run_free(r);
+
+    /* the trusted header expires while it runs */
+    snprintf(g_ctx, sizeof(g_ctx), "run expiry");
+    memset(&sc, 0, sizeof(sc));
+    src_make(&src, &sc, 0);
+    atomic_store(&sc.expire_next, 1);
+    r = nlcmd_run_start_with(&cfg, &src, NULL, &rc);
+    CHECK(r != NULL, "started");
+    {
+        int64_t until = now_ns() + 10LL * 1000000000LL;
+        nls_status_t st;
+        nlsh_decide_in_t din;
+        nlsh_caps_t caps;
+        int seen = 0;
+
+        while (now_ns() < until) {
+            nls_status_get(nlcmd_run_hub(r), &st);
+            if (st.state == NLS_ST_TRUST_EXPIRED && atomic_load(&sc.reroots) >= 1) {
+                seen = 1;
+                break;
+            }
+            qgp_platform_sleep_ms(5);
+        }
+        CHECK(seen, "the state says the trusted header expired");
+        memset(&din, 0, sizeof(din));
+        din.state = st.state;
+        din.have_ctx = 1;
+        caps = nlsh_decide(&din);
+        CHECK(caps.files == 0 && caps.del == 0 && caps.probes == 0 &&
+              caps.build == 0 && caps.fresh == 0,
+              "nothing is served, built or deleted meanwhile");
+        CHECK(atomic_load(&sc.reroots) == 1, "one new start so far");
+        atomic_store(&sc.allow_reroot, 1);
+        seen = 0;
+        until = now_ns() + 10LL * 1000000000LL;
+        while (now_ns() < until) {
+            nls_status_get(nlcmd_run_hub(r), &st);
+            if (st.state != NLS_ST_TRUST_EXPIRED) { seen = 1; break; }
+            qgp_platform_sleep_ms(5);
+        }
+        CHECK(seen, "the state leaves 'expired' after the new start");
+        CHECK(atomic_load(&sc.opens) == 1 && atomic_load(&sc.reroots) == 1,
+              "no restart, one new start");
+    }
+    nlcmd_run_stop(r);
+    CHECK(nlcmd_run_wait(r) == NLCMD_STOPPED, "stopped");
+    nlcmd_run_free(r);
+
+    /* the new start fails (the nodes disagree, say): the state stays, nothing
+     * is refreshed, and the loop does not spin while it waits to try again */
+    snprintf(g_ctx, sizeof(g_ctx), "run expiry, the new start fails");
+    memset(&sc, 0, sizeof(sc));
+    src_make(&src, &sc, 0);
+    atomic_store(&sc.expire_next, 1);
+    atomic_store(&sc.fail_reroot, 1);
+    r = nlcmd_run_start_with(&cfg, &src, NULL, &rc);
+    CHECK(r != NULL, "started");
+    CHECK(wait_for(&sc.reroots, 1, 10LL * 1000000000LL), "one try");
+    {
+        /* the refresh before the expiry failed (no node): look when its own
+         * pause is over and it is due again, else the case proves nothing */
+        int n0;
+        nls_status_t st;
+
+        qgp_platform_sleep_ms((unsigned)(NLSC_RETRY_NS / 1000000LL) + 1000u);
+        n0 = atomic_load(&sc.passes);
+        qgp_platform_sleep_ms(2000);
+        CHECK(atomic_load(&sc.passes) - n0 <= 25,
+              "about ten passes a second, not a busy loop");
+        nls_status_get(nlcmd_run_hub(r), &st);
+        CHECK(st.state == NLS_ST_TRUST_EXPIRED && atomic_load(&sc.reroots) == 1,
+              "still expired; the next try comes later");
+    }
+    nlcmd_run_stop(r);
+    CHECK(nlcmd_run_wait(r) == NLCMD_STOPPED, "stopped");
+    nlcmd_run_free(r);
+
+    /* the status file while it runs and after it */
+    snprintf(g_ctx, sizeof(g_ctx), "run status");
+    {
+        nlcmd_state_t st;
+        int64_t until = now_ns() + 10LL * 1000000000LL;
+        char p[400];
+
+        snprintf(p, sizeof(p), "%s/storage.status", dir);
+        (void)nodus_fs_unlink_if_exists(p);
+        memset(&sc, 0, sizeof(sc));
+        src_make(&src, &sc, 0);
+        r = nlcmd_run_start_with(&cfg, &src, NULL, &rc);
+        CHECK(r != NULL, "started");
+        while (!nodus_fs_exists(p) && now_ns() < until)
+            qgp_platform_sleep_ms(10);
+        CHECK(nodus_fs_exists(p), "the file is written while it runs");
+        CHECK(nlcmd_status_read(&cfg, &st) == NLCMD_OK && st.running,
+              "status says it runs, and the run did not fail for it");
+        nlcmd_run_stop(r);
+        (void)nlcmd_run_wait(r);
+        nlcmd_run_free(r);
+        CHECK(nlcmd_status_read(&cfg, &st) == NLCMD_E_NOT_RUNNING,
+              "after the stop: not running");
+    }
+    return 0;
+}
+
+/* ── the real light client with no network ───────────────────────────── */
+
+/* Two nodes that never answer (a closed port of this computer). */
+static void dead_nodes(light_args_t *args, const char *dir)
+{
+    memset(args, 0, sizeof(*args));
+    args->data_dir = dir;
+    args->interval_s = 1;
+    args->n_nodes = 2;
+    for (size_t i = 0; i < 2; i++) {
+        snprintf(args->nodes[i].label, sizeof(args->nodes[i].label), "node%zu",
+                 i + 1);
+        snprintf(args->nodes[i].host, sizeof(args->nodes[i].host), "127.0.0.1");
+        args->nodes[i].port = 1;
+        memset(args->nodes[i].pin.bytes, (int)(0x10 + i),
+               sizeof(args->nodes[i].pin.bytes));
+    }
+    args->chain_id_hex = NODUS_LIGHT_CHAIN_ID_HEX;
+}
+
+/* The first event of `run` comes on the chain thread BEFORE the light client
+ * starts: it is held there until the stop has reached the light client's flag,
+ * so the order "stop, then start" is certain. */
+static void hold_start(void *u, const nlcmd_event_t *ev)
+{
+    const int64_t until = now_ns() + 10LL * 1000000000LL;
+
+    (void)u;
+    if (ev->what != NLCMD_P_STARTING) return;
+    while (atomic_load(light_stop_flag()) == 0 && now_ns() < until)
+        qgp_platform_sleep_ms(2);
+}
+
+static int t_nonet(void)
+{
+    char          dir[300];
+    nlcmd_cfg_t   cfg;
+    nlcmd_init_t  init;
+    light_args_t  args;
+    nlcmd_run_t  *r;
+    nlcmd_rc_t    rc;
+    nlcmd_state_t st;
+    int64_t       t0;
+
+    snprintf(g_ctx, sizeof(g_ctx), "nonet");
+    new_dir(dir, sizeof(dir), "nonet1");
+    cfg_local(&cfg, dir);
+    CHECK(nlcmd_init(&cfg, &init) == NLCMD_OK, "init");
+    dead_nodes(&args, dir);
+    cfg.args = &args;
+
+    /* `run` keeps trying, and says so in the status file */
+    r = nlcmd_run_start(&cfg, &rc);
+    CHECK(r != NULL && rc == NLCMD_OK, "started");
+    {
+        const int64_t until = now_ns() + 20LL * 1000000000LL;
+        int           seen = 0;
+
+        while (!seen && now_ns() < until) {
+            seen = nlcmd_status_read(&cfg, &st) == NLCMD_OK && st.no_network;
+            if (!seen) qgp_platform_sleep_ms(50);
+        }
+        CHECK(seen, "the status file says: no network");
+    }
+    qgp_platform_sleep_ms(2500);
+    CHECK(!nlcmd_run_ended(r), "it goes on trying");
+    t0 = now_ns();
+    nlcmd_run_stop(r);
+    CHECK(nlcmd_run_wait(r) == NLCMD_STOPPED, "stopped");
+    CHECK(now_ns() - t0 < (int64_t)NLCMD_STOP_MAX_S * 1000000000LL,
+          "in the time the header promises");
+    nlcmd_run_free(r);
+
+    /* a stop that comes before the light client has started is not lost */
+    snprintf(g_ctx, sizeof(g_ctx), "nonet stop before the start");
+    cfg.on_event = hold_start;
+    r = nlcmd_run_start(&cfg, &rc);
+    CHECK(r != NULL, "started");
+    t0 = now_ns();
+    nlcmd_run_stop(r);
+    while (!nlcmd_run_ended(r) &&
+           now_ns() - t0 < (int64_t)NLCMD_STOP_MAX_S * 1000000000LL)
+        qgp_platform_sleep_ms(10);
+    {
+        const int ended = nlcmd_run_ended(r);
+
+        atomic_store(light_stop_flag(), 1);       /* else the test hangs here */
+        rc = nlcmd_run_wait(r);
+        nlcmd_run_free(r);
+        CHECK(ended && rc == NLCMD_STOPPED, "stopped in the time promised");
+    }
+    return 0;
+}
+
+/* ── nothing is printed by an action ─────────────────────────────────── */
+
+typedef struct { _Atomic int n; } evcount_t;
+
+static void count_event(void *u, const nlcmd_event_t *ev)
+{
+    (void)ev;
+    atomic_fetch_add(&((evcount_t *)u)->n, 1);
+}
+
+typedef struct {
+    _Atomic int *flag;
+    unsigned     after_ms;
+} later_t;
+
+static void *later_main(void *a)
+{
+    later_t *l = a;
+
+    qgp_platform_sleep_ms(l->after_ms);
+    atomic_store(l->flag, 1);
+    return NULL;
+}
+
+static int t_nooutput(void)
+{
+    char          dir[300], o1[300], o2[300];
+    int           s1, s2;
+    nlcmd_cfg_t   cfg;
+    nlcmd_init_t  init;
+    nlcmd_state_t st;
+    nlcmd_consent_plan_t plan;
+    nlcmd_check_t chk;
+    evcount_t     ev;
+    script_t      sc;
+    nlcmd_src_t   src;
+    nlcmd_run_t  *r;
+    nlcmd_rc_t    rc;
+    size_t        n1 = 1, n2 = 1;
+    uint8_t      *b1, *b2;
+    _Atomic int   stop;
+    light_args_t  args;
+    pthread_t     th;
+    later_t       later;
+    char          hex[129], ch[65], code[400];
+
+    snprintf(g_ctx, sizeof(g_ctx), "nooutput");
+    new_dir(dir, sizeof(dir), "quiet1");
+    snprintf(o1, sizeof(o1), "%s/out.txt", g_root);
+    snprintf(o2, sizeof(o2), "%s/err.txt", g_root);
+    memset(&ev, 0, sizeof(ev));
+    cfg_local(&cfg, dir);
+    cfg.on_event = count_event;
+    cfg.event_user = &ev;
+    atomic_store(&stop, 0);
+    cfg.stop = &stop;
+
+    CHECK(capture_start(o1, 1, &s1) == 0 && capture_start(o2, 2, &s2) == 0,
+          "redirect");
+
+    (void)nlcmd_init(&cfg, &init);
+    (void)nlcmd_init(&cfg, &init);
+    (void)nlcmd_status_read(&cfg, &st);
+    {
+        nlcmd_consent_in_t in = good_in();
+        (void)nlcmd_consent_judge(&in);
+    }
+    memset(hex, 'a', 128); hex[128] = '\0';
+    memset(ch, 'd', 64); ch[64] = '\0';
+    snprintf(code, sizeof(code), "nodus-consent-v1:storage:%s:100:%s", hex, ch);
+    (void)nlcmd_consent_prepare(&cfg, code, &plan);
+    memset(&sc, 0, sizeof(sc));
+    src_make(&src, &sc, 0);
+    r = nlcmd_run_start_with(&cfg, &src, NULL, &rc);
+    if (r != NULL) {
+        int64_t until = now_ns() + 5LL * 1000000000LL;
+
+        while (nlcmd_run_polls(r) < 3 && now_ns() < until)
+            qgp_platform_sleep_ms(5);
+        nlcmd_run_stop(r);
+        (void)nlcmd_run_wait(r);
+        nlcmd_run_free(r);
+    }
+    /* check, against two nodes that never answer, stopped after 3 s */
+    dead_nodes(&args, dir);
+    cfg.args = &args;
+    atomic_store(&stop, 0);
+    later.flag = &stop;
+    later.after_ms = 3000;
+    (void)pthread_create(&th, NULL, later_main, &later);
+    rc = nlcmd_check(&cfg, &chk);
+    pthread_join(th, NULL);
+
+    capture_stop(2, s2);
+    capture_stop(1, s1);
+    b1 = slurp(o1, &n1);
+    b2 = slurp(o2, &n2);
+    CHECK(b1 != NULL && n1 == 0, "nothing on stdout");
+    /* in the nodus build the LOG is stderr (nodus_log_shim.c: "[INF/TAG] text"),
+     * so the log lines are set aside: anything else on stderr is a print */
+    CHECK(b2 != NULL, "stderr file");
+    {
+        size_t pos = 0;
+
+        while (pos < n2) {
+            size_t e = pos;
+
+            while (e < n2 && b2[e] != '\n') e++;
+            CHECK(b2[pos] == '[' || e == pos,
+                  "every line on stderr is a log line");
+            pos = e + 1;
+        }
+    }
+    free(b1);
+    free(b2);
+    CHECK(rc == NLCMD_STOPPED, "check stopped by the flag");
+    CHECK(atomic_load(&ev.n) >= 2, "the events arrived");
+    return 0;
+}
+
+/* The program's functions this test does not call, referenced so the
+ * included source builds without unused-function warnings. */
+static void keep_program_functions(void)
+{
+    (void)cmd_run;
+    (void)cmd_status;
+    (void)cmd_clear_attack;
+    (void)light_fprintf;
+}
+
+int main(void)
+{
+    char tmpl[200];
+    const char *tmp = getenv("TMPDIR");
+    int rc = 1;
+
+    keep_program_functions();
+    memset(g_chain_a, 0xC1, sizeof(g_chain_a));
+    memset(g_chain_b, 0xD2, sizeof(g_chain_b));
+    snprintf(tmpl, sizeof(tmpl), "%s/test_light_storage_cmd.XXXXXX",
+             tmp != NULL && tmp[0] ? tmp : "/tmp");
+    if (mkdtemp(tmpl) == NULL) {
+        fprintf(stderr, "mkdtemp failed\n");
+        return 1;
+    }
+    snprintf(g_root, sizeof(g_root), "%s", tmpl);
+
+    if (t_say() != 0) goto out;
+    if (t_init() != 0) goto out;
+    if (t_consent() != 0) goto out;
+    if (t_texts() != 0) goto out;
+    if (t_status() != 0) goto out;
+    if (t_run() != 0) goto out;
+    if (t_nonet() != 0) goto out;
+    if (t_nooutput() != 0) goto out;
+
+    printf("test_light_storage_cmd: %d checks OK\n", g_checks);
+    rc = 0;
+out:
+    qgp_platform_rmdir_recursive(g_root);
+    return rc;
+}

@@ -33,6 +33,10 @@ int nodus_storage_eligible_height(const uint64_t *ks, size_t n,
     return 0;
 }
 
+int nodus_storage_in_grace(uint64_t H, uint64_t grace_until) {
+    return H < grace_until ? 1 : 0;
+}
+
 nodus_stprobe_code_t nodus_seg_probe_sample(const char *dir,
                                             const uint8_t x[64], uint64_t B,
                                             uint64_t h, uint8_t *out,

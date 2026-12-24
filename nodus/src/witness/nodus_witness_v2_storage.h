@@ -183,7 +183,8 @@
 #define NODUS_WITNESS_V2_STORAGE_H
 
 #include "witness/nodus_witness.h"
-#include "storage/nodus_storage_pure.h"   /* nodus_storage_eligible_height */
+#include "storage/nodus_storage_pure.h"   /* nodus_storage_eligible_height,
+                                           * nodus_storage_in_grace */
 #include "dnac/ledger_ids.h"
 #include "dnac/ledger_roots_v2.h"
 #include "dnac/vset_wire.h"
@@ -448,10 +449,8 @@ int nodus_storage_grace_counts(uint64_t H, uint64_t E,
                                uint64_t published_height, int prev_exists,
                                int in_cur, int in_prev);
 
-/** 1 iff epoch (H, H+E] is in grace for a member whose grace_until (the
- *  value frozen with storage_set(H), i.e. AFTER the update at H) is
- *  `grace_until`: H < grace_until. Pure. */
-int nodus_storage_in_grace(uint64_t H, uint64_t grace_until);
+/* nodus_storage_in_grace(H, grace_until) — the epoch (H, H+E] is in grace
+ * for a member — is declared in storage/nodus_storage_pure.h. */
 
 /** THE eligibility rule (pure; header "ELIGIBILITY"): segment k is
  *  eligible for member m of storage_set(H) in epoch (H, H+E] iff m is not

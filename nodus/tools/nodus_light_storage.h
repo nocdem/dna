@@ -264,6 +264,9 @@ int nls_hl_take(nls_t *hub, uint64_t *k);
 /** Chain thread: complete a taken request (`bytes` malloc'd, ownership passes;
  *  NULL = failed). */
 void nls_hl_done(nls_t *hub, uint64_t k, uint8_t *bytes, size_t len);
+/** Chain thread: 1 when a light block or a hash list is asked for and not yet
+ *  taken (the sessions must be open to answer it), else 0. */
+int nls_work_pending(nls_t *hub);
 
 /* ── status ──────────────────────────────────────────────────────────── */
 

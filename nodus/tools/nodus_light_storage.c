@@ -475,6 +475,17 @@ int nls_hl_take(nls_t *hub, uint64_t *k) {
     return got;
 }
 
+int nls_work_pending(nls_t *hub) {
+    int any = 0;
+    pthread_mutex_lock(&hub->mu);
+    for (size_t i = 0; i < NLS_LB_MAX && !any; i++)
+        any = hub->lb[i].state == NLS_LB_PENDING && !hub->lb[i].taken;
+    for (size_t i = 0; i < NLS_HL_MAX && !any; i++)
+        any = hub->hl[i].state == NLS_LB_PENDING && !hub->hl[i].taken;
+    pthread_mutex_unlock(&hub->mu);
+    return any;
+}
+
 void nls_hl_done(nls_t *hub, uint64_t k, uint8_t *bytes, size_t len) {
     int used = 0;
     pthread_mutex_lock(&hub->mu);

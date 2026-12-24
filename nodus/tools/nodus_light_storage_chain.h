@@ -194,6 +194,8 @@ typedef struct {
     uint8_t  app_hash[64];
     uint8_t  validators_hash[64];
     uint8_t  next_validators_hash[64];
+    int64_t  time_unix;     /* the header's own time, seconds; 0 = not told.
+                             * Only shown to the user, decides nothing.       */
 } nlsc_header_t;
 
 /** A validator set as the light client verified it. `fp` is malloc'd by the

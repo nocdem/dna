@@ -1454,8 +1454,22 @@ endif()
 # only the common source list (client SDK, light client, light store,
 # pinned provider). Governing: docs/plans/decisions/2026-10-16-kurultay-25-
 # summary.md (K25-1, K25-2, K25-10, items 8 and 9).
-add_executable(nodus-light tools/nodus-light.c)
-target_link_libraries(nodus-light nodus dsa nodus)
+#
+# `nodus-light storage` (light storage node, package 7, docs/plans/approved/
+# 2026-12-23-light-storage-node.md 5.1, 11 "Packages"): the commands
+# (nodus_light_storage_cmd.c, the internal header nodus_light_core.h between it
+# and nodus-light.c) and the objects of the two threads (the hub, the chain
+# side, the 4004 host object, the assigned files, the fresh blocks). They are
+# part of the program, not of libnodus. Windows: the same list (winpthreads).
+add_executable(nodus-light tools/nodus-light.c
+               tools/nodus_light_storage.c
+               tools/nodus_light_storage_chain.c
+               tools/nodus_light_storage_files.c
+               tools/nodus_light_storage_fresh.c
+               tools/nodus_light_storage_host.c
+               tools/nodus_light_storage_cmd.c
+               tools/nodus_storage_consent.c)
+target_link_libraries(nodus-light nodus dsa kem nodus)
 target_compile_options(nodus-light PRIVATE -Wall -Wextra)
 if(WIN32)
     # One self-contained .exe: winpthreads and the toolchain runtime are
@@ -2546,6 +2560,36 @@ target_include_directories(test_nodus_light PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(test_nodus_light nodus dsa nodus crypto)
 target_compile_options(test_nodus_light PRIVATE -Wall -Wextra)
 add_test(NAME test_nodus_light COMMAND test_nodus_light)
+
+# `nodus-light storage` (light storage node, package 7, third step; plan
+# docs/plans/approved/2026-12-23-light-storage-node.md 5.1, 5.8, 5.10, 5.11,
+# section 10): the actions and the two threads, tools/nodus_light_storage_cmd.c
+# compiled INTO the test together with the objects of the two threads, and
+# nodus-light.c included (NODUS_LIGHT_NO_MAIN) as test_nodus_light does. The
+# light client of `run` is scripted; nothing needs the network. NODUS_LS_TSAN
+# builds this test with ThreadSanitizer. mkdtemp under $TMPDIR (removed);
+# about 90 s (20 starts and stops, the silent-node stop, a check stopped
+# after 3 s, the 1 s lock probes of `status`). Run: ctest -R test_light_storage_cmd.
+if(NODUS_EVM_ENABLED)
+    add_executable(test_light_storage_cmd tests/test_light_storage_cmd.c
+                   tools/nodus_light_storage.c
+                   tools/nodus_light_storage_chain.c
+                   tools/nodus_light_storage_files.c
+                   tools/nodus_light_storage_fresh.c
+                   tools/nodus_light_storage_host.c
+                   tools/nodus_light_storage_cmd.c
+                   tools/nodus_storage_consent.c)
+    target_include_directories(test_light_storage_cmd PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_light_storage_cmd nodus dsa kem nodus crypto pthread)
+    target_compile_options(test_light_storage_cmd PRIVATE -Wall -Wextra)
+    if(NODUS_LS_TSAN)
+        target_compile_options(test_light_storage_cmd PRIVATE
+                               -fsanitize=thread -g -O1)
+        target_link_options(test_light_storage_cmd PRIVATE -fsanitize=thread)
+    endif()
+    add_test(NAME test_light_storage_cmd COMMAND test_light_storage_cmd)
+endif()
 
 add_executable(test_cmt_evidence tests/test_cmt_evidence.c)
 target_link_libraries(test_cmt_evidence nodus dsa nodus crypto)
