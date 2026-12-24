@@ -636,12 +636,15 @@ static int construct_auto(tcase_t *tc, int64_t target,
 
 /* root_pick_at as cmd_run calls root_pick: no operator root, the store's
  * last height read first. */
+static bool g_no_auto;      /* light_args_t.no_auto_root of the next pick */
+
 static int pick(tcase_t *tc, int *mode)
 {
     light_args_t a;
     int64_t      last = -2;
 
     memset(&a, 0, sizeof(a));
+    a.no_auto_root = g_no_auto;
     *mode = -1;
     if (cmt_light_store_db_last_light_block_height(tc->st.db,
                                                    &last) != CMT_OK) {
@@ -879,6 +882,17 @@ static int t_expired(void)
     T(pick(tc, &mode) == 0 && mode == LIGHT_ROOT_STORE,
       "fresh: one hour old resumes from the store");
     T(tc->mocks[0].calls == 0, "fresh: root_pick asks no node");
+    /* the root was the operator's (K25-12): the store while it is fresh, and
+     * past the 48 hours no root at all. Break: root_pick_at without the
+     * `no_auto_root` branch. */
+    g_no_auto = true;
+    T(pick(tc, &mode) == 0 && mode == LIGHT_ROOT_STORE,
+      "own root: a fresh stored block resumes");
+    g_now = cmt_time_add_ns(t_at(MINUTE), NODUS_LIGHT_TRUSTING_PERIOD_NS);
+    T(pick(tc, &mode) == -1, "own root: an expired one is not replaced by the network's");
+    g_no_auto = false;
+    T(pick(tc, &mode) == 0 && mode == LIGHT_ROOT_AUTO,
+      "own root: without it the same store takes the automatic root");
     case_close(tc);
 
     if (expired_case("expired: unconfirmed stored block", &F->alt1,

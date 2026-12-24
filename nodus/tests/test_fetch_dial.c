@@ -1298,8 +1298,11 @@ static bool pred_questions(void *ctx)
     return g_ad != NULL && nodus_seg_fetch_p2p_questions(g_ad) >= *(uint64_t *)ctx;
 }
 
-static int run_badsig(const char *root, const uint8_t chain[32])
+/* `old`: M already holds an older record of the holder, with a port nobody
+ * listens on; the forged one must not pass for the answer because of it. */
+static int badsig(const char *root, const uint8_t chain[32], int old)
 {
+    const uint64_t good = old ? 2 : 1;
     int rc = 0, el[N_VAL], n, arc;
     cnt_t want = { H(1), 3 };
     nodus_p2p_reach_event_t ev;
@@ -1310,12 +1313,16 @@ static int run_badsig(const char *root, const uint8_t chain[32])
     n = eligible(el);
     CHECK(n == N_VAL, "badsig: four validators");
     hold_add(0, H(1));
-    CHECK(put_record(chain, el[1], H(1), H(1), N[H(1)].port, 1) != -1, "badsig: the record in V2");
-    CHECK(drive(pred_book_seq, &(bookseq_t){ el[1], H(1), 1 }, 10000), "badsig: held");
+    CHECK(put_record(chain, el[1], H(1), H(1), N[H(1)].port, good) != -1, "badsig: the record in V2");
+    CHECK(drive(pred_book_seq, &(bookseq_t){ el[1], H(1), good }, 10000), "badsig: held");
+    if (old) {
+        CHECK(put_record(chain, IDX_M, H(1), H(1), 1, 1) != -1, "badsig: an old record in M");
+        CHECK(drive(pred_book_seq, &(bookseq_t){ IDX_M, H(1), 1 }, 10000), "badsig: held by M");
+    }
     g_frozen[el[0]] = true;                  /* the first one: the test speaks for it */
     CHECK(client_open(root, "badsig") == 0, "badsig: the client");
     CHECK(drive(pred_questions, &one, 30000), "badsig: the first question left");
-    arc = put_record(chain, IDX_M, H(1), IDX_Z, N[H(1)].port, 1);
+    arc = put_record(chain, IDX_M, H(1), IDX_Z, N[H(1)].port, good + 1);
     CHECK(arc == CMT_P2P_AB_PENDING, "badsig: the forged record's signature is being checked");
     memset(&ev, 0, sizeof(ev));
     ev.kind = NODUS_P2P_REACH_EV_RECORD;
@@ -1330,10 +1337,21 @@ static int run_badsig(const char *root, const uint8_t chain[32])
     CHECK(drive(pred_questions, &two, 30000), "badsig: a second question left");
     CHECK(g_qt[1] - g_qt[0] < 1500, "badsig: when the signature was found wrong, not after a time-out");
     CHECK(drive(pred_served, &want, 60000), "badsig: the good record arrived, the holder delivers");
-    CHECK(book_seq(IDX_M, H(1)) == 1, "badsig: and is in M's book");
+    CHECK(book_seq(IDX_M, H(1)) == good, "badsig: and is in M's book");
 out:
     client_close();
     return rc;
+}
+
+static int run_badsig(const char *root, const uint8_t chain[32])
+{
+    return badsig(root, chain, 0);
+}
+
+/* Break: in nodus_seg_fetch_p2p_poll drop `&& seq > e->seq0`. */
+static int run_badsigold(const char *root, const uint8_t chain[32])
+{
+    return badsig(root, chain, 1);
 }
 
 static int run_unsigned(const char *root, const uint8_t chain[32])
@@ -1522,7 +1540,7 @@ int main(int argc, char **argv)
         { "notfound", run_notfound }, { "silent", run_silent },
         { "none", run_none },         { "dead", run_dead },
         { "nokey", run_nokey },       { "wrongkey", run_wrongkey },
-        { "badsig", run_badsig },
+        { "badsig", run_badsig },     { "badsigold", run_badsigold },
         { "unsigned", run_unsigned }, { "idle", run_idle },
         { "eight", run_eight },       { "places", run_places },
         { "nextseg", run_nextseg },

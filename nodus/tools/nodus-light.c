@@ -1798,6 +1798,11 @@ static int root_pick_at(const light_args_t *a, light_store_t *st,
         *mode = LIGHT_ROOT_STORE;
         return 0;
     }
+    if (a->no_auto_root) {
+        fprintf(stderr, "the trusted block is older than 48 hours; it was "
+                "given with --trust-height: start again with a new one\n");
+        return -1;
+    }
     if (stored_last > 0) {
         printf("The last trusted block is older than 48 hours: taking a new "
                "starting point from the network.\n");

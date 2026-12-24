@@ -61,6 +61,8 @@ typedef struct {
     bool         have_trust_height;
     uint64_t     trust_height;
     const char  *trust_hash_hex;
+    bool         no_auto_root;     /* the root was the operator's: never take
+                                      one from the network instead (K25-12)  */
     const char  *chain_id_hex;     /* --chain-id, else the compiled testnet id */
     light_node_t nodes[NODUS_LIGHT_MAX_NODES];
     size_t       n_nodes;

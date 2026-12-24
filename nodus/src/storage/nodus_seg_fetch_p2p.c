@@ -30,6 +30,8 @@ typedef struct {
                                                still being checked              */
     int64_t  cur_at;
     int64_t  started_at;
+    uint64_t seq0;                          /* the record held at the start, 0
+                                               none: only a newer one answers  */
     unsigned start;                         /* the first place asked            */
 } lookup_t;
 
@@ -201,6 +203,12 @@ int nodus_seg_fetch_p2p_ask_record(void *self, const uint8_t fp[64], int64_t now
     memcpy(e->fp, fp, 64);
     e->started_at = now_ms;
     e->start = a->rr++;
+    if (a->host->book) {
+        char id[CMT_P2P_ID_CAP];
+        uint64_t seq = 0;
+        fp_to_id(fp, id);
+        if (cmt_p2p_addrbook_record(a->host->book, id, &seq)) e->seq0 = seq;
+    }
     r = ask_next(a, e, now_ms);
     if (r == 0) { e->used = 0; return 0; }
     return 1;
@@ -236,10 +244,14 @@ void nodus_seg_fetch_p2p_poll(nodus_seg_fetch_p2p_t *a, int64_t now_ms) {
         if (now_ms - e->started_at >= NODUS_SEG_FETCH_DIAL_WAIT_MS) { e->used = 0; continue; }
         if (e->verifying) {
             char id[CMT_P2P_ID_CAP];
+            uint64_t seq = 0;
             fp_to_id(e->fp, id);
             if (!a->host->book || cmt_p2p_addrbook_verifying(a->host->book, id)) continue;
             e->verifying = false;
-            if (cmt_p2p_addrbook_record(a->host->book, id, NULL)) { e->used = 0; continue; }
+            if (cmt_p2p_addrbook_record(a->host->book, id, &seq) && seq > e->seq0) {
+                e->used = 0;
+                continue;
+            }
             e->waiting = false;             /* the signature is wrong: that peer
                                                has given its answer, the next one */
         }

@@ -2351,6 +2351,8 @@ static rsrc_t *rsrc_make(const nlcmd_cfg_t *cfg, nlcmd_src_t *src)
     s->cfg = *cfg;
     if (cfg->args != NULL) s->args = *cfg->args;
     s->own_root = s->args.have_trust_height;
+    s->args.no_auto_root = s->own_root;    /* also when the client is started
+                                            * again later in this run         */
     pthread_mutex_init(&s->mu, NULL);
     pthread_mutex_init(&s->cut, NULL);
     memset(src, 0, sizeof(*src));
