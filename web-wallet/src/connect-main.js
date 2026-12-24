@@ -19,8 +19,15 @@
 import { Buffer } from 'buffer';
 import { randomBytes, pbkdf2 } from 'ethers';
 import './connect/ui/messenger.css';
+import { takeAnswerFromAddress, showAnswerTab } from './storage-link.js';
 globalThis.Buffer = Buffer;
 randomBytes.lock(); pbkdf2.lock();
+// An answer of the Nodus Storage program ("Connect to this computer", contract
+// section 4) arrives in the address of a NEW tab of this site: it is taken out
+// of the address here, before src/app.js reads the address, and handed to the
+// tab that holds the open request (src/nodus-roles.js). This tab's wallet stays locked.
+const storageAnswer = takeAnswerFromAddress(location, history);
+if (storageAnswer) showAnswerTab(storageAnswer, { document });
 // The release shown on the page (package.json version, vite.connect.config.js define).
 for (const node of document.querySelectorAll('.app-version')) node.textContent = `Version ${__APP_VERSION__}`;
 
