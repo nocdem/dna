@@ -9278,6 +9278,24 @@ int nodus_storage_rows_build(nodus_witness_t *w,
         }
     }
 
+#ifdef QGP_FAULT_INJECT
+    /* TEST ONLY (-DQGP_FAULT_INJECT=ON, Debug builds): NODUS_FAULT_STORAGE_
+     * ROWS_FLIP=<t> flips one bit of the last byte of every answer for table
+     * t (1..7) - "a node that sends false rows" (stagef test_light_storage.sh
+     * step 10, ONE node's restart). The answer is otherwise honest; the
+     * client must refuse it by its own roots. Never compiled into a
+     * production build. */
+    {
+        const char *fl = getenv("NODUS_FAULT_STORAGE_ROWS_FLIP");
+        if (fl != NULL && rows_len > 0 &&
+            strtoul(fl, NULL, 10) == (unsigned long)req->t) {
+            rows[rows_len - 1] ^= 0x01u;
+            QGP_LOG_WARN(LOG_TAG, "QGP_FAULT_INJECT: serving altered "
+                         "dnac_storage_rows (t=%u)", (unsigned)req->t);
+        }
+    }
+#endif
+
     {
         cbor_encoder_t enc;
         const size_t ocap = rows_len + 192;
