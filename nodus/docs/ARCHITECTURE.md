@@ -11276,8 +11276,15 @@ document) became chain-config row 202; K29 item 6 (the header pass per segment) 
 (`2026-12-23-kurultay-61-light-storage-node-summary.md`), `2026-10-05-storage-reward-is-for-archive.md` (K6a, K9, K9a: the grace), `2026-10-22-storage-bond-100k.md`,
 `2026-09-26-witness-port-session.md` (K2: one ordinary connection per source IP), `2026-10-16-dnac-light-block-rpc.md` (B4). Consensus: nothing changes — no root, transaction, parameter, block rule or
 vote; everything below is node-local. User guide: `STORAGE_NODE.md` "Windows light storage node"; rollout: `DEPLOY_RUNBOOK.md` §2.6 "The light storage node and the proof service".
-**Not built in this tree:** the payment condition "port 4004 is reachable" (plan package 9, release B): a validator logs the mode-1 result of each member per epoch
-(`W_P2P_REACH` "mode-1 check of member … epoch …: code …") and does not use it; the probe bit is unchanged except that probes leave from H+2.
+**The payment condition "port 4004 is reachable"** (plan 5.8 "When it stops holding", package 9; operator W17 "a) Port kapalıyken ödeme almaz", W20: only a validator that really connected gives a positive bit;
+it goes to the nodes in a LATER release than the rest of this section, plan 11.2). The bit a validator signs for a member in its STORAGE_REPORT of epoch H is 1 only if the probe was answered correctly **and** a mode-1
+check dialled by this validator to the member's current signed record began and was acknowledged while its own committed height was in H … H + E − 1. Only failed dials, no dial (the member did not ask, the queue did not
+reach it, refused, no record) or a dial that ended in the next epoch: 0. A connection the member already holds with the validator is no evidence. Path: `nodus_p2p_reach.c` tells the end of each member dial through the
+policy row `member_check` → `nodus_witness_p2p.c` `rr_member_check` → `nodus_witness_stprobe_on_member_check` → the evidence table `nodus_stpay_*` (`nodus_witness_storage_reporter.{h,c}`, header "THE BIT"; in memory,
+per member, epoch and record number; a newer record cancels the running epoch's evidence) → `pay_close` when the epoch closes → `nodus_stpay_bit`. One log line per member whose probe was good and whose bit is 0 names the
+reason (`W_STPROBE` "storage member … probe OK but bit 0 in epoch H=…: …"). No root, transaction, report byte or settlement rule changes: the chain judges the bits as before (`nodus_storage_member_verdict`: 3Y > 2I), so
+one third of the reporting power that cannot dial stops the pay of every member for that epoch. What follows from three failed epochs (files moved at H + 4E, placed again at H + 16E, one epoch of grace per old file) are
+the chain's existing rules. Scenario: `test_light_storage.sh` steps 16 and 17.
 
 **On the full node (witness side).**
 - **Probes from H+2.** `NODUS_STPROBE_FIRST_PROBE_OFFSET` 2; `nodus_stprobe_probe_due(H, slot, tip)` = `slot <= tip && tip >= H + 2` (`nodus_witness_storage_probe.h`), used by the reporter. The seat set of

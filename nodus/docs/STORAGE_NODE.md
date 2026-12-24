@@ -439,18 +439,22 @@ measured.
 
 ### What a closed port costs
 
-The program tells you ("Port closed") and keeps trying. In this version that is all the program
-and the chain do about it: the chain does **not** test the port, and a validator's question is
-answered over the connection the node itself opens, so the node can still answer questions with
-the port closed. The loss is real nonetheless: other storage nodes cannot connect to your
-computer to fetch files from it, `consent` will not sign while the port is closed, and a node
-that the chain does not reach or that fails the checks for 3 epochs in a row (computer off, no
-network) is skipped: its files move to other nodes, it comes back by itself after 12 epochs, and
-the files it is then given carry grace again, without pay. (The program's own lines for a closed
-port, "could not earn anything" in `check` and "Skipped … no pay" in `status`, state the
-operator's decision of 2026-12-23 that a storage node gets no pay while its port is closed; the
-chain rule that would enforce it (a validator counts a node only after it has dialled it back in
-the same epoch) is not part of this version.) Keep the port open.
+**No pay for that time.** In every epoch (about 56 minutes) each validator connects to your port
+itself; it counts your node only if that worked and your node answered its question. The program
+tells you ("Port closed"), keeps your files and keeps trying. `consent` will not sign while the
+port is closed.
+
+| How long the port is closed | What happens |
+|---|---|
+| Part of an epoch | Usually nothing: a validator that got no connection tries again about 14 minutes later, at most three times in an epoch |
+| 1 or 2 epochs | No pay for those epochs. The next good epoch counts as before; pay that was missed is not paid later |
+| 3 epochs in a row | No pay, and the network gives your files to other nodes, about 4 to 5 hours after the port closed. Your node is skipped for 12 epochs (about 11 hours) and comes back by itself; every older file it is then given has one epoch of grace without pay. With 54 files about 66 hours pass from the first failed epoch until pay starts again |
+
+The hours are computed from 4.7 seconds per block, not measured. Your files stay on your disk the
+whole time and are not downloaded again. The same happens when the computer is off or has no
+network. (The validators do this from the node release that carries the payment condition,
+[runbook §2.6 item 7](DEPLOY_RUNBOOK.md) "The payment release"; before it a node with a closed
+port could still be counted.) Keep the port open.
 
 ### Stopping, leaving and the files
 

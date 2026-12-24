@@ -3,7 +3,8 @@
 # test_light_storage.sh — the light storage node (`nodus-light storage`) on a
 # 7-node chain born at generation 8: reach check, consent, registration, hold
 # list = the witness's, old and fresh segments, settlement, serving, restarts,
-# false rows, closed port, skip, exit (T14 run A; standalone — NOT in the sweep)
+# false rows, closed port, skip, exit (T14 run A); no pay while the port is
+# closed (T14 run B: steps 16, 17); standalone — NOT in the sweep
 # ════════════════════════════════════════════════════════════════════
 #
 # Plan docs/plans/approved/2026-12-23-light-storage-node.md: 5.8 to 5.11,
@@ -70,19 +71,14 @@
 #      (numbers: records before the stop and after the start; the file must
 #      not be thrown away), (d) SIGKILL, (e) all seven nodes stopped and
 #      started while it runs, (f) started while NO node runs, from a folder
-#      with a stored header. (a) interrupting a download of an assigned file
-#      and (c) a segment build are NOT written: those files exist for seconds
-#      at E = 15; printed as [MISSING COVERAGE].
-#   9  NOT WRITTEN in this version (prints [MISSING COVERAGE], exit 99). What it
-#      needs, read from the source: a file is deleted only when it left the hold
-#      list AND is not among the 7 newest complete files on disk
-#      (nodus_light_storage_host.c:413, NODUS_SPAN_RETAIN_PERIODS = 7,
-#      nodus_span_fill.h:182), so at least 8 segments (390 + 7*360 = 2910
-#      blocks) must be published, and a joiner (7, 1, 2 registered one by one)
-#      must take one of the OLD files away from the light node: the placement
-#      depends on the fresh keys of every run, so the step is a loop that
-#      reads v2_storage_assign after each join and is inconclusive (named, not a
-#      pass) when no old file moved.
+#      with a stored header. (a) interrupting a download of an assigned file is
+#      step 15, (c) a segment build is step 18.
+#   9  (only with --steps 9) a file taken away by the placement: node 7 joins and
+#      the light node loses a file. It stays on the disk while it is among the 7
+#      newest complete files (NODUS_SPAN_RETAIN_PERIODS, nodus_span_fill.h) and is
+#      deleted once it is not; every file that is assigned or among the 7 newest
+#      stays. Needs the segment 7 periods after the lost one (from a chain with
+#      segment 2 lost: height 3240).
 #  10  node 2 serves altered `dnac_storage_rows` of table 5 (fault build):
 #      nothing is deleted, the light node goes on.
 #  11  every node's connection to the listener is refused while it runs
@@ -99,13 +95,41 @@
 #      partial file is kept; epoch boundaries pass during a slow download
 #      (LS_RTT_LONG): it goes on and never shrinks. Not shown: the grace of a
 #      newly assigned file (the node held this one before).
+#  16  (only with --steps 16, a build with the payment condition of plan 5.8)
+#      node 7 joins as a fifth storage member, so that a file has somewhere to go.
+#      Every validator is refused at the light node's port while the light node's
+#      own connections stay up. In each of three epochs: its bit is 0 in every
+#      report, the validators' logs say "probe OK but bit 0 ... its dials failed"
+#      (the probe was good, the port alone decides), pool 1 falls by exactly the
+#      other members' shares, fail_streak goes 1, 2, 3. At H + 4E its files are
+#      taken away and one goes to a member that did not have it (that one gets
+#      the grace of plan 5.8 and builds the file). The port opens again after
+#      epoch H + 4E: skipped until the counter passes from 14 to 0 (H + 16E),
+#      placed again, grace_until = H + 16E + one epoch per old file, nothing paid
+#      in grace, then paid its exact share. Every file stays on its disk.
+#  17  (only with --steps 17, the same build) validators 1, 2, 3 cannot dial any
+#      storage member in epoch H: no member is OK (pool 1 does not move,
+#      fail_streak 1 for all, 7/7); the epoch before and the epoch after pay
+#      every member its exact share and the counters are 0 again.
+#  18  (only with --steps 18) SIGKILL while a segment is being built from fresh
+#      blocks (its seg-k.dat.tmp is growing): the partial file is kept and never
+#      shrinks after the restart, the segment is ready before its publication,
+#      byte-equal to a full node's, and the node is OK in its first epoch.
+#  19  (only with --steps 19) the last epoch after the exit: node 7 joins, the one
+#      full member that does not hold a file of the light node is wiped and
+#      state-synced (it has no old blocks); every other full node then answers
+#      "not held"; the owner takes the light node out; at the next boundary that
+#      member is given the file and gets every piece from the light node, which is
+#      no member any more; an epoch later it says that it does nothing (state 10)
+#      and its files stay. That it refuses every request in state 10 is
+#      test_light_storage_host's (the table of what each state serves).
 #  END full state_root and block id identical on 7/7 at one height; the pass
 #      line names E, P, BPY, birth generation, copies R, the number of members.
 #
 # PARAMETERS. E = 15, P = 24 E = 360, BPY 20, birth generation 8, R = 4 (the
 # no-row default, nodus_witness_chain_config.c:556-558; no vote is needed: a
 # chain born at generation 8 has every switch row at height 0). Members: the
-# light node, 4, 5, 6 at first, then 7, 1, 2 in step 9 (7 at most). Ports: the
+# light node, 4, 5, 6 at first, then 7, 1, 2 in step 9 (7 at most), 7 in step 16. Ports: the
 # seven nodes use 14000-14064; the light node listens on 14500 (own address
 # 127.0.0.2); nothing else is opened. Everything lives under
 # $BASE_DIR (the light node in $BASE_DIR/light1, its run.out / storage.log).
@@ -120,6 +144,9 @@
 #     the rows method rides on: nodus_witness_read_svc.h:97, nodus_node_config.c:748)
 #   -DQGP_FAULT_INJECT=ON (Debug) for step 10 only (NODUS_FAULT_STORAGE_ROWS_FLIP,
 #     nodus_witness_handlers.c); without it step 10 prints [MISSING COVERAGE].
+#   Steps 16 and 17 need a nodus-server that carries the payment condition
+#     (nodus_witness_storage_reporter.c nodus_stpay_*; no flag); with another
+#     binary they print [MISSING COVERAGE].
 #   nodus-light is built from the same tree with the same DNAC_* flags
 #   (the light program compiles E: `p.epoch_length = DNAC_EPOCH_LENGTH`).
 # ENVIRONMENT, exported BEFORE stagef_up_v2.sh:
@@ -152,8 +179,18 @@
 #  - Step 6 makes the light node the only reachable holder by refusing the
 #    connections between node 6 and nodes 4, 5; the choice among several holders
 #    is test_seg_fetch's.
-#  - 8a/8c/8b interrupt a file that exists for seconds at E = 15: when the
+#  - Steps 16 and 17 close the port by refusing the connect inside the DIALING
+#    node (tools/stagef_src_ip.c); no router and no firewall is in the path. At
+#    E = 15 an epoch lasts about 70 s: the block counts are the chain's, the
+#    hours of the plan are not shown. Voting power is equal on all seven nodes:
+#    "three cannot dial" is about these powers, not the live ones.
+#  - Step 16 needs the light node to hold a file while there are five members;
+#    the placement depends on the keys of the run. Without one it prints
+#    [MISSING COVERAGE].
+#  - 8b and 18 interrupt a file that exists for seconds at E = 15: when the
 #    window is missed the step is [MISSING COVERAGE] (exit 99), never a pass.
+#  - Step 19 makes the light node the only source by `fetch_not_held` (fault build)
+#    on every other full node; the log of the receiving node names the giver.
 #  - Distinct addresses are loopback addresses of one machine: no NAT, no
 #    router. addr_book_strict is off (loopback is not routable); every other
 #    filter of port 4004 is the production one (STAGEF_DISTINCT_IPS=1).
@@ -162,6 +199,9 @@
 # segment 2 published (750) ~ 0.5 h; steps 5-7, 10-12 to ~1250 ~ 1.2 h; step 9
 # needs LS_STEP9_SEGMENTS=10 published: 390 + 9*360 = 3630 + 2E ~ 4.3 h; step
 # 13 ~ 0.2 h; in all ~ 5-6 h. --production: 18 720 blocks for step 3 alone.
+# From a chain with segments 1 and 2: step 16 ~ 26 epochs, step 17 ~ 6 epochs; they
+# do not depend on each other and may run on two copies, each in a network
+# namespace of its own (tools/light_storage_netns.sh).
 # ════════════════════════════════════════════════════════════════════
 set -euo pipefail
 
@@ -264,6 +304,7 @@ q1() { sq 1 "$1"; }
 node_up() { [ -n "$(stagef_node_pids "$1")" ]; }
 
 CONSENT_AHEAD=150
+STORAGE_BOND_RAW=100000000000000      # 100 000 coins, what a registration locks
 CS_EXP=0
 claim_leaf() {
     local keys="$1" node="$2" port db fp log h wrc
@@ -271,8 +312,9 @@ claim_leaf() {
     log="$LOGD/claim_$(basename "$keys")_$(basename "$(dirname "$keys")").log"
     "$CLI" -s 127.0.0.1 -p "$port" v2-claim --config "$CONF" --db "$db" --keys "$keys" \
         --submit "127.0.0.1:$port" > "$log" 2>&1 || { cat "$log" >&2; die "v2-claim for $keys was refused"; }
+    # the leaf itself, not any coin: a validator already owns small reward coins
     h=$(stagef_cmt_wait_row "$db" "SELECT COUNT(*) FROM utxo_set WHERE owner = '$fp'
-           AND token_id = zeroblob(64) AND amount > $STAGEF_PUMP_FEE_RAW;") && wrc=0 || wrc=$?
+           AND token_id = zeroblob(64) AND amount > $STORAGE_BOND_RAW;") && wrc=0 || wrc=$?
     [ "$wrc" = 0 ] || die "the claimed coin of $keys never appeared (rc=$wrc, tip $h)"
     ok "claimed the genesis leaf of $keys (tip $h)"
 }
@@ -537,9 +579,9 @@ step3() {
     ok "3: segment 1 (published at $(q1 'SELECT published_height FROM v2_storage_segments WHERE k = 1;'), registered at $REG_H): seg-1.dat/.idx/.ok byte-equal to node$SEG_EQ_NODE's export"
 }
 
-bits_ok() {   # H -> sets REP_Y REP_I for the light node's bit in the reports of epoch H
-    local i rows seat bm
-    i=$(sq 1 "SELECT COUNT(*) FROM v2_storage_set_members WHERE epoch_start = $1 AND node_fp < X'$LFP';")
+member_bits() {   # H FPHEX -> sets REP_Y REP_I for that member's bit in the reports of epoch H
+    local i rows bm
+    i=$(sq 1 "SELECT COUNT(*) FROM v2_storage_set_members WHERE epoch_start = $1 AND node_fp < X'$2';")
     rows=$(sq 1 "SELECT lower(hex(bitmap)) FROM v2_storage_reports WHERE epoch_start = $1;")
     REP_Y=0; REP_I=0
     for bm in $rows; do
@@ -549,64 +591,74 @@ bits_ok() {   # H -> sets REP_Y REP_I for the light node's bit in the reports of
     done
     [ "$REP_I" -gt 0 ]
 }
+bits_ok() { member_bits "$1" "$LFP"; }   # the light node's
 step4() {
     STEPS_RUN="$STEPS_RUN 4"
     LIGHT_NEEDED=1
-    local k="$FRESH_K" t
+    local k="$FRESH_K"
     local k_end=$(( k * P )) pub=$(( k * P + DELAY ))
     info "4: segment $k covers up to height $k_end and is published at $pub"
     [ "$(tip_of 1)" -lt "$k_end" ] || die "4: the tip is already at $(tip_of 1): segment $k cannot be watched being built (LS_FRESH_SEGMENT)"
     wait_tip $(( k_end + 2 ))
+    fresh_segment 4 "$k"
+}
+# fresh_segment STEP K - segment K is built from fresh blocks before its publication, then
+# equal to a full node's, and the light node is OK in its first epoch
+fresh_segment() {
+    local T="$1" k="$2" t pub=$(( $2 * P + DELAY )) ph
     # the light node must have built segment k from fresh blocks BEFORE it is published
     wait_cond "seg-$k.ok built from fresh blocks before the publication" $(( DELAY - 3 )) test -s "$LDIR/segments/seg-$k.ok"
     t=$(tip_of 1)
     [ "$t" -lt "$pub" ] && [ "$(max_published)" -lt "$k" ] \
-        || die "4: seg-$k.ok appeared only at tip $t (published segments: $(max_published); publication at $pub) — not fresh"
-    ok "4: seg-$k.ok exists at tip $t, below the publication height $pub (nothing was published yet): built from fresh blocks"
+        || die "$T: seg-$k.ok appeared only at tip $t (published segments: $(max_published); publication at $pub) — not fresh"
+    ok "$T: seg-$k.ok exists at tip $t, below the publication height $pub (nothing was published yet): built from fresh blocks"
     wait_cond "segment $k published" $(( DELAY + 5 )) 'test "$(max_published)" -ge "$k"'
-    local ph; ph=$(q1 "SELECT published_height FROM v2_storage_segments WHERE k = $k;")
+    ph=$(q1 "SELECT published_height FROM v2_storage_segments WHERE k = $k;")
     wait_cond "segment $k byte-equal to a full node's" $(( 2 * E )) seg_equal "$k"
-    ok "4: segment $k published at $ph; seg-$k.dat/.idx/.ok byte-equal to node$SEG_EQ_NODE's"
+    ok "$T: segment $k published at $ph; seg-$k.dat/.idx/.ok byte-equal to node$SEG_EQ_NODE's"
     # the reports of epoch ph (committed in (ph+E, ph+E+E/2]); read before ph+2E prunes them
     wait_tip $(( ph + E + E / 2 + 1 ))
-    [ "$(tip_of 1)" -lt $(( ph + 2 * E )) ] || die "4: the report window of $ph closed before it could be read (tip $(tip_of 1))"
-    bits_ok "$ph" || die "4: no committed report for epoch $ph"
+    [ "$(tip_of 1)" -lt $(( ph + 2 * E )) ] || die "$T: the report window of $ph closed before it could be read (tip $(tip_of 1))"
+    bits_ok "$ph" || die "$T: no committed report for epoch $ph"
     [ $(( 3 * REP_Y )) -gt $(( 2 * REP_I )) ] \
-        || die "4: the light node's bit in epoch $ph is set by $REP_Y of $REP_I seats (needs 3Y > 2I)"
-    ok "4: epoch $ph (its first epoch with segment $k): the light node's bit set by $REP_Y of $REP_I reporting seats"
+        || die "$T: the light node's bit in epoch $ph is set by $REP_Y of $REP_I seats (needs 3Y > 2I)"
+    ok "$T: epoch $ph (its first epoch with segment $k): the light node's bit set by $REP_Y of $REP_I reporting seats"
 }
 
 snap_settle() {   # NODE -> tip|pool1|accrual of the light node's owner, ONE statement (one read state)
     sq "$1" "SELECT (SELECT MAX(global_height) FROM v2_blocks)||'|'||(SELECT balance FROM v2_treasury WHERE pool_id = 1)||'|'||COALESCE((SELECT amount FROM v2_reward_accrual WHERE owner_fp = X'$OWNER_FP'),0);"
 }
+next_boundary() { echo $(( ($(tip_of 1) / E + 1) * E )); }
 step5() {
     STEPS_RUN="$STEPS_RUN 5"
     LIGHT_NEEDED=1
+    paid_exact 5 "$(next_boundary)"
+}
+paid_exact() {    # STEP FROM_H — the light node's owner is paid exactly its share
     OWNER_FP=$(tr 'A-F' 'a-f' < "$OWNER_KEYS/nodus.fp")
-    local H B pre post gu hu W budget exp d tp pp ap tq pq aq n members
-    # the first epoch H >= the next boundary in which the light node holds files, is not in grace,
+    local T="$1" H="$2" B pre post gu hu W exp d tp pp ap tq pq aq n
+    # the first epoch H >= FROM_H in which the light node holds files, is not in grace,
     # and whose settlement B = H + 2E is not a payday
-    H=$(( ($(tip_of 1) / E + 1) * E ))
     while :; do
         wait_tip $(( H + 1 ))
         gu=$(sq 1 "SELECT grace_until FROM v2_storage_set_members WHERE epoch_start = $H AND node_fp = X'$LFP';")
         hu=$(sq 1 "SELECT held_union FROM v2_storage_member_epoch WHERE epoch_start = $H AND node_fp = X'$LFP';")
         B=$(( H + 2 * E ))
         if [ -n "$gu" ] && [ "$gu" != ERR ] && [ "$H" -ge "$gu" ] && [ -n "$hu" ] && [ "$hu" -gt 0 ] && [ $(( (B / E) % INTERVAL )) != 0 ]; then break; fi
-        [ "$H" -lt $(( $(max_published) * P + 40 * E )) ] || die "5: no epoch with the light node paid-eligible and a non-payday settlement was found"
+        [ "$H" -lt $(( $(max_published) * P + 40 * E )) ] || die "$T: no epoch with the light node paid-eligible and a non-payday settlement was found"
         H=$(( H + E ))
     done
-    info "5: epoch H=$H (grace_until $gu, held_union $hu): settlement at B=$B"
+    info "$T: epoch H=$H (grace_until $gu, held_union $hu): settlement at B=$B"
     wait_tip $(( B - 2 ))                         # after the previous settlement at B-E, before B
     pre=$(snap_settle 1); tp="${pre%%|*}"; pp=$(echo "$pre" | cut -d'|' -f2); ap="${pre##*|}"
-    [ "$tp" -lt "$B" ] && [ "$tp" -gt $(( B - E )) ] || die "5: the pre-read was at tip $tp, outside ($(( B - E )), $B)"
+    [ "$tp" -lt "$B" ] && [ "$tp" -gt $(( B - E )) ] || die "$T: the pre-read was at tip $tp, outside ($(( B - E )), $B)"
     wait_tip $(( B + 1 ))
     for n in $(seq 1 "$N"); do
         post=$(snap_settle "$n"); tq="${post%%|*}"
-        [ "$tq" -ge "$B" ] && [ "$tq" -lt $(( B + E )) ] || die "5: node$n's post-read was at tip $tq, outside [$B, $(( B + E )))"
+        [ "$tq" -ge "$B" ] && [ "$tq" -lt $(( B + E )) ] || die "$T: node$n's post-read was at tip $tq, outside [$B, $(( B + E )))"
         pq=$(echo "$post" | cut -d'|' -f2); aq="${post##*|}"
         [ "$n" != 1 ] || { P1_POST="$pq"; A1_POST="$aq"; }
-        [ "$pq|$aq" = "$P1_POST|$A1_POST" ] || die "5: node$n reads pool1|accrual $pq|$aq, node1 $P1_POST|$A1_POST"
+        [ "$pq|$aq" = "$P1_POST|$A1_POST" ] || die "$T: node$n reads pool1|accrual $pq|$aq, node1 $P1_POST|$A1_POST"
     done
     # expected, from committed rows only
     W=$(sq 1 "SELECT COALESCE(SUM(me.held_union),0) FROM v2_storage_member_epoch me JOIN v2_storage_set_members sm ON sm.epoch_start = me.epoch_start AND sm.node_fp = me.node_fp WHERE me.epoch_start = $H AND $H >= sm.grace_until;")
@@ -614,13 +666,44 @@ step5() {
 b=($pp)>>16; w=$hu*$P; W=$W*$P
 print(b*w//W if W>0 else 0)")
     d=$(( A1_POST - ap ))
-    [ "$exp" -gt 0 ] || die "5: the expected share is 0 (budget ${pp}>>16, weight $hu*$P, W $W*$P) — nothing to prove"
-    [ "$d" = "$exp" ] || die "5: the owner's accrual rose by $d, expected exactly $exp (= floor(($pp>>16) * $hu*$P / ($W*$P))); pool 1 $pp -> $P1_POST. 0 means: not judged OK, or in grace."
-    ok "5: settlement at $B (pre tip $tp, post tip $tq): owner accrual +$d = floor(($pp>>16) * $((hu*P)) / $((W*P))) exactly; pool 1 $pp -> $P1_POST; 7/7 equal"
+    [ "$exp" -gt 0 ] || die "$T: the expected share is 0 (budget ${pp}>>16, weight $hu*$P, W $W*$P) — nothing to prove"
+    [ "$d" = "$exp" ] || die "$T: the owner's accrual rose by $d, expected exactly $exp (= floor(($pp>>16) * $hu*$P / ($W*$P))); pool 1 $pp -> $P1_POST. 0 means: not judged OK, or in grace."
+    ok "$T: settlement at $B (pre tip $tp, post tip $tq): owner accrual +$d = floor(($pp>>16) * $((hu*P)) / $((W*P))) exactly; pool 1 $pp -> $P1_POST; 7/7 equal"
 }
 
 p2p_addr() { echo "$(stagef_node_ip "$1"):$(stagef_witness_port "$1")"; }
 unblock_all() { rm -f "${BASE_DIR:?}"/node[1-7]/blocked_addr "${BASE_DIR:?}"/node[1-7]/fetch_not_held; }
+wipe_node() {       # NODE - stopped and emptied (segments included; its keys and signing state stay)
+    local nd; nd="$(stagef_node_dir "$1")"
+    stagef_stop_node "$1" KILL || die "stopping node$1 failed"
+    sleep 3
+    rm -f "${nd:?}/data/"*.db "${nd:?}/data/"*.db-wal "${nd:?}/data/"*.db-shm "${nd:?}/data/.witness_db_seen" \
+          "${nd:?}/data/.bootstrap_in_progress" "${nd:?}/data/.recovery_in_progress" \
+          "${nd:?}/data/state_sync_attack.lock" "${nd:?}/data/state_sync_unresolved.record"
+    rm -rf "${nd:?}/data/archive" "${nd:?}/data/snapshots" "${nd:?}/data/.v2join.restore" \
+           "${nd:?}/data/.v2join.tmp" "${nd:?}/data/segments"
+    : > "$(node_log "$1")"
+}
+sync_node() {       # STEP NODE [idle] - a wiped node comes back by state sync; idle: the chain is not
+                    # pumped meanwhile (it makes a block a minute), so the node misses few epochs
+    local nlog; nlog="$(node_log "$2")"
+    stagef_write_node_ss_join_config "$2" || die "could not write node$2's state sync join config"
+    stagef_spawn_node "$2" --v2-genesis-pin "$PIN" || die "node$2 did not come up"
+    # (one string: wait_cond evaluates its words again). The restore walks and
+    # verifies every height below the snapshot (backfill [1, S]), so it grows
+    # with the chain: MEASURED 33 blocks at tip 1135 (Debug build, 2026-12-24).
+    if [ "${3:-}" = idle ]; then
+        local deadline; deadline=$(( $(date +%s) + 900 ))
+        until grep -q 'the restored database is adopted' "$nlog"; do
+            [ "$(date +%s)" -lt "$deadline" ] || die "$1: node$2 was not restored by state sync in 900 s (tip $(tip_of 1))"
+            sleep 2
+        done
+    else
+        wait_cond "node$2 restored by state sync" $(( 6 * E )) "grep -q 'the restored database is adopted' '$nlog'"
+    fi
+    grep -q 'falling back to block sync from genesis' "$nlog" && die "$1: node$2 fell back to block sync from genesis (it then has the blocks and never fetches)"
+    ok "$1: node$2 wiped (segments included) and restored by state sync (its block store starts above S)"
+}
 step6() {
     STEPS_RUN="$STEPS_RUN 6"
     LIGHT_NEEDED=1
@@ -629,14 +712,7 @@ step6() {
     # (without the fault build the switch does nothing and the file comes from
     # another node: the check of the source below then fails)
     lpid=$(light_pid)
-    stagef_stop_node 6 KILL || die "stopping node6 failed"
-    sleep 3
-    rm -f "${nd:?}/data/"*.db "${nd:?}/data/"*.db-wal "${nd:?}/data/"*.db-shm "${nd:?}/data/.witness_db_seen" \
-          "${nd:?}/data/.bootstrap_in_progress" "${nd:?}/data/.recovery_in_progress" \
-          "${nd:?}/data/state_sync_attack.lock" "${nd:?}/data/state_sync_unresolved.record"
-    rm -rf "${nd:?}/data/archive" "${nd:?}/data/snapshots" "${nd:?}/data/.v2join.restore" \
-           "${nd:?}/data/.v2join.tmp" "${nd:?}/data/segments"
-    : > "$nlog"
+    wipe_node 6
     # the other two holders (4, 5) and node 6 cannot connect to each other: the
     # light node is the ONLY holder node 6 can fetch from
     { p2p_addr 4; p2p_addr 5; } > "$nd/blocked_addr"
@@ -646,14 +722,7 @@ step6() {
     # would serve them; on the real chain they have pruned them. They answer
     # "not held" while this file exists (fault build, nodus_witness_storage_fetch.c)
     for n in 1 2 3 7; do : > "$(stagef_node_dir "$n")/fetch_not_held"; done
-    stagef_write_node_ss_join_config 6 || die "could not write node6's state sync join config"
-    stagef_spawn_node 6 --v2-genesis-pin "$PIN" || die "node6 did not come up"
-    # (one string: wait_cond evaluates its words again). The restore walks and
-    # verifies every height below the snapshot (backfill [1, S]), so it grows
-    # with the chain: MEASURED 33 blocks at tip 1135 (Debug build, 2026-12-24).
-    wait_cond "node6 restored by state sync" $(( 6 * E )) "grep -q 'the restored database is adopted' '$nlog'"
-    grep -q 'falling back to block sync from genesis' "$nlog" && die "6: node6 fell back to block sync from genesis (it then has the blocks and never fetches)"
-    ok "6: node6 wiped (segments included) and restored by state sync (its block store starts above S)"
+    sync_node 6 6
     ks=$(sq 1 "SELECT DISTINCT k FROM v2_storage_assign WHERE node_fp = X'$(fp_lc "$(node_keys 6)")' AND to_h IS NULL ORDER BY k;")
     [ -n "$ks" ] || die "6: node6 holds no segment in the witness's current rows"
     # node 6 misses probes while it has no file: three epochs in a row and it is
@@ -743,8 +812,7 @@ step8() {
     start_all_nodes
     wait_cond "8e/8f: the light node works again with the nodes back" $(( 4 * E )) light_back
     ok "8e/8f: the nodes are back: the light node verifies blocks again (last block $(skv last_block)), no_network=$(skv no_network)"
-    # (a)/(c): interrupting a download / a build needs the window; reported by the unit-level tests when missed
-    missing "8a/8c: the interruption of a download of an assigned file and of a segment build is made only when that file is seen open (seg-k.dat.tmp); at E = 15 it exists for seconds — see run notes; not asserted by this run"
+    info "8a (a download interrupted) is step 15, 8c (a segment build interrupted) is step 18; both run by name only"
 }
 light_back() { light_ready && [ "$(skv no_network)" = 0 ] && [ "$(skv last_block)" -ge "$(tip_of 1)" ] 2>/dev/null; }
 
@@ -828,12 +896,12 @@ step13() {
     lt_rc consent3 lt consent "$code" --yes --out "$LOGD/consent_light3.txt" "${NODE_ARGS[@]}" "${LOCAL[@]}"
     [ "$LRC" = 0 ] && [ -s "$LOGD/consent_light3.txt" ] || die "13: a new consent after the release exited $LRC (expected 0, signed)"
     ok "13: after the release a new consent is signed again (exit 0)"
-    missing "13: that the old hold list is SERVED for one epoch and nothing after is read from the status state only (RELEASED_PREV then RELEASED_OUT); no 0x73 request is made to the node"
+    info "13: the states only; that the old files are really served in that epoch is step 19 (by name)"
 }
 
 step14() {
     STEPS_RUN="$STEPS_RUN 14"
-    LIGHT_NEEDED=0          # step 13 released the storage node: it has ended by itself
+    LIGHT_NEEDED=0          # step 13 released the storage node and stopped it
     local d="$BASE_DIR/light_plain" pid h0 h1 t
     mkdir -p "$d"
     ( cd "$d" || exit 1
@@ -920,6 +988,345 @@ step15() {
     set_rtt 0
 }
 
+# ═══════════ no pay while the port is closed (T14 run B) ═════════════
+PAY_LINE='probe OK but bit 0 in epoch H='
+has_payment_condition() { grep -qa 'no acknowledged dial by this validator' "$SRV"; }
+close_port_on() {    # ADDR NODE... — these nodes are refused at ADDR ("ip:port")
+    local a="$1" n; shift
+    for n in "$@"; do printf '%s\n' "$a" >> "$(stagef_node_dir "$n")/blocked_addr"; done
+}
+all_nodes_at() {     # HEIGHT — pumped to it, and every node has committed it
+    local n
+    wait_tip "$1"
+    for n in $(seq 1 "$N"); do wait_cond "node$n at height $1" 5 "test \"\$(tip_of $n)\" -ge $1"; done
+}
+cur_ks() { q1 "SELECT k FROM v2_storage_assign WHERE node_fp = X'$LFP' AND to_h IS NULL ORDER BY k;"; }
+# the validators whose log says: the probe of FP was good, its dials failed, bit 0 in epoch H
+said_port() {        # H FPHEX NODE... -> how many of NODE...
+    local h="$1" fp="$2" n c=0; shift 2
+    for n in "$@"; do
+        grep -aF "storage member ${fp:0:16}.. $PAY_LINE$h: its dials failed: no connection" "$(node_log "$n")" >/dev/null && c=$(( c + 1 ))
+    done
+    echo "$c"
+}
+# settle_epoch STEP H UNPAID — the settlement of epoch H at B = H + 2E: pool 1 falls by
+# exactly the sum of the shares of the members not named in UNPAID (node_fp's; computed here
+# from the committed rows of H), equal on 7/7. Sets S_SUM (that sum) and S_ACC (what the light
+# node's owner accrued; "payday" when B pays the accruals out).
+settle_epoch() {
+    local T="$1" H="$2" unpaid="$3" B=$(( $2 + 2 * E )) pre tp pp ap rows post pq aq
+    OWNER_FP=$(tr 'A-F' 'a-f' < "$OWNER_KEYS/nodus.fp")
+    wait_tip $(( B - 2 ))
+    pre=$(snap_settle 1); tp="${pre%%|*}"; pp=$(echo "$pre" | cut -d'|' -f2); ap="${pre##*|}"
+    [ "$tp" -lt "$B" ] && [ "$tp" -ge $(( B - E )) ] || die "$T: the read before the settlement of $H was at tip $tp, outside [$(( B - E )), $B)"
+    rows=$(sq 1 "SELECT lower(hex(sm.node_fp))||'|'||me.held_union||'|'||($H >= sm.grace_until) FROM v2_storage_set_members sm JOIN v2_storage_member_epoch me ON me.epoch_start = sm.epoch_start AND me.node_fp = sm.node_fp WHERE sm.epoch_start = $H;")
+    [ -n "$rows" ] && [ "$rows" != ERR ] || die "$T: no member rows of epoch $H"
+    S_SUM=$(python3 -I -c '
+import sys
+pool, P, unpaid = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3].split()
+m = [r.split("|") for r in sys.argv[4].split()]
+w = {fp: int(hu) * P if g == "1" else 0 for fp, hu, g in m}
+W = sum(w.values())
+print(sum((pool >> 16) * w[fp] // W for fp in w if fp not in unpaid) if W else 0)' "$pp" "$P" "$unpaid" "$rows")
+    all_nodes_at "$B"
+    post=$(all_nodes_equal "$T: settlement of $H" "SELECT (SELECT balance FROM v2_treasury WHERE pool_id = 1)||'|'||COALESCE((SELECT amount FROM v2_reward_accrual WHERE owner_fp = X'$OWNER_FP'),0);")
+    [ "$(tip_of 1)" -lt $(( B + E )) ] || die "$T: the read after the settlement of $H came too late (tip $(tip_of 1))"
+    pq="${post%%|*}"; aq="${post##*|}"
+    [ $(( pp - pq )) = "$S_SUM" ] || die "$T: epoch $H: pool 1 fell by $(( pp - pq )), expected $S_SUM (members not paid: $(for f in $unpaid; do printf '%s ' "${f:0:8}"; done))"
+    if [ $(( (B / E) % INTERVAL )) = 0 ]; then S_ACC=payday; else S_ACC=$(( aq - ap )); fi
+}
+streaks() { all_nodes_equal "fail_streak" "SELECT group_concat(fail_streak) FROM (SELECT fail_streak FROM v2_storage_nodes WHERE status = 1 ORDER BY node_fp);"; }
+
+step16() {
+    STEPS_RUN="$STEPS_RUN 16"
+    LIGHT_NEEDED=1
+    if ! has_payment_condition; then missing "16: this nodus-server has no payment condition (an older build)"; return 0; fi
+    local H0 H i n files held0 B k new moved="" nn gu
+    join_node7
+    # the control: the same chain, the same program, the port open
+    paid_exact 16 "$(next_boundary)"
+    files=$(cur_ks)
+    [ -n "$files" ] || { missing "16: with five members the light node was given no file (the keys of this run)"; return 0; }
+
+    H0=$(next_boundary); [ $(( H0 - $(tip_of 1) )) -ge 5 ] || H0=$(( H0 + E ))
+    wait_tip $(( H0 - 4 ))
+    close_port_on "$LIP:$LPORT" $(seq 1 "$N")
+    info "16: port closed at tip $(tip_of 1); H = $H0; the light node holds [$(echo $files)]"
+    for i in 0 1 2; do
+        H=$(( H0 + i * E ))
+        wait_tip $(( H + E + E / 2 + 1 ))
+        [ "$(tip_of 1)" -lt $(( H + 2 * E )) ] || die "16: the report window of $H closed before it could be read (tip $(tip_of 1))"
+        bits_ok "$H" || die "16: no committed report for epoch $H"
+        [ "$REP_Y" = 0 ] && [ $(( 2 * REP_I )) -gt "$N" ] || die "16: epoch $H: the light node's bit is set by $REP_Y of $REP_I seats, expected 0 of more than half"
+        n=$(said_port "$H" "$LFP" $(seq 1 "$N"))
+        [ $(( 3 * n )) -gt $(( 2 * N )) ] || die "16: epoch $H: only $n of $N validators say 'probe OK' and 'its dials failed' (something else than the port decided)"
+        settle_epoch 16 "$H" "$LFP"
+        [ "$S_ACC" = 0 ] || [ "$S_ACC" = payday ] || die "16: epoch $H: the owner accrued $S_ACC with the port closed"
+        [ "$(all_nodes_equal "16: the light node's row" "SELECT fail_streak FROM v2_storage_nodes WHERE node_fp = X'$LFP';")" = $(( i + 1 )) ] \
+            || die "16: after the settlement of $H the row is $(registry_row 1 "$LFP"), expected fail_streak $(( i + 1 ))"
+        ok "16: epoch $H, port closed: bit 0 in $REP_I of $REP_I reports, $n of $N validators name the dial (probe OK); not paid (accrual $S_ACC), the others paid exactly $S_SUM; fail_streak $(( i + 1 )) on 7/7"
+    done
+    held0=$(held_ks | tr '\n' ' ')
+    [ "$(skv port)" = 2 ] || die "16: the light node's status does not say that the port is closed (port=$(skv port))"
+    printf '%s\n%s\n%s\n' "$H0" "$(echo $files)" "$held0" > "$LOGD/step16.state"
+
+    B=$(( H0 + 4 * E ))
+    [ -z "$(cur_ks)" ] || die "16: at $B the light node still has files [$(echo $(cur_ks))]"
+    [ "$(all_nodes_equal "16: closed rows" "SELECT group_concat(k) FROM (SELECT k FROM v2_storage_assign WHERE node_fp = X'$LFP' AND to_h = $B ORDER BY k);")" = "$(echo $files | tr ' ' ',')" ] \
+        || die "16: the files [$(echo $files)] were not all taken away at $B"
+    for k in $files; do
+        new=$(all_nodes_equal "16: new holder of $k" "SELECT COALESCE((SELECT lower(hex(node_fp)) FROM v2_storage_assign WHERE k = $k AND from_h = $B AND to_h IS NULL),'');")
+        [ -n "$new" ] || continue
+        for n in $(seq 1 "$N"); do [ "$(fp_lc "$(node_keys "$n")")" != "$new" ] || break; done
+        nn=$(q1 "SELECT n_new FROM v2_storage_member_epoch WHERE epoch_start = $B AND node_fp = X'$new';")
+        gu=$(registry_row 1 "$new" | cut -d'|' -f4)
+        [ "$nn" -gt 0 ] && [ "$gu" = $(( B + nn * E )) ] || die "16: node$n took over $nn file(s) at $B: grace_until is $gu, expected $(( B + nn * E ))"
+        wait_cond "node$n's seg-$k.ok" $(( 2 * E )) test -s "$(stagef_node_dir "$n")/data/segments/seg-$k.ok"
+        moved="$moved segment $k -> node$n (grace until $gu);"
+    done
+    [ -n "$moved" ] || die "16: five members, four copies, and no file of the light node got a new holder at $B"
+    ok "16: at $B (= H + 4E) every file was taken away, 7/7:$moved the new holder has the file"
+
+    # closed through epoch H + 4E, the last one in which it still had to answer for files
+    wait_tip $(( H0 + 5 * E + 1 ))
+    unblock_all
+    info "16: port open again at tip $(tip_of 1)"
+    wait_cond "port open in the status" $(( 4 * E )) 'test "$(skv port)" = 1'
+    wait_cond "the light node says skipped" $(( 4 * E )) 'test "$(skv skipped)" = 1'
+    H=$(( ($(tip_of 1) / E + 1) * E ))
+    settle_epoch 16 "$H" "$LFP"
+    [ "$S_ACC" = 0 ] || [ "$S_ACC" = payday ] || die "16: skipped, port open: the owner accrued $S_ACC in epoch $H"
+    n=$(( (H - H0) / E + 1 ))
+    [ "$(registry_row 1 "$LFP" | cut -d'|' -f3)" = "$n" ] || die "16: skipped: after the settlement of $H the row is $(registry_row 1 "$LFP"), expected fail_streak $n"
+    ok "16: port open, but skipped: epoch $H not paid, fail_streak $n"
+    step16b
+}
+# the return: also --steps 16b, on a chain on which the first half has run
+step16b() {
+    LIGHT_NEEDED=1
+    local H0 H B k new nn gu held0
+    [ -s "$LOGD/step16.state" ] || die "16b: the first half of step 16 has not run on this chain"
+    H0=$(sed -n 1p "$LOGD/step16.state"); held0=$(sed -n 3p "$LOGD/step16.state")
+    [ "$(tip_of 1)" -lt $(( H0 + 15 * E )) ] || die "16b: the tip $(tip_of 1) is past $(( H0 + 15 * E ))"
+    all_nodes_at $(( H0 + 15 * E ))
+    [ "$(streaks_light)" = 14 ] && [ -z "$(cur_ks)" ] || die "16: at $(( H0 + 15 * E )): fail_streak $(streaks_light) (expected 14), files [$(echo $(cur_ks))] (expected none)"
+
+    B=$(( H0 + 16 * E ))
+    all_nodes_at "$B"
+    [ "$(streaks_light)" = 0 ] || die "16: at $B fail_streak is $(streaks_light), expected 0"
+    new=$(all_nodes_equal "16: placed again" "SELECT COALESCE(group_concat(k),'') FROM (SELECT k FROM v2_storage_assign WHERE node_fp = X'$LFP' AND from_h = $B AND to_h IS NULL ORDER BY k);")
+    nn=$(q1 "SELECT n_new FROM v2_storage_member_epoch WHERE epoch_start = $B AND node_fp = X'$LFP';")
+    gu=$(registry_row 1 "$LFP" | cut -d'|' -f4)
+    [ -n "$new" ] && [ "$nn" -gt 0 ] && [ "$gu" = $(( B + nn * E )) ] \
+        || die "16: at $B: files [$new], $nn of them old, grace_until $gu (expected $(( B + nn * E )))"
+    for k in $held0; do [ -s "$LDIR/segments/seg-$k.ok" ] || die "16: seg-$k.ok is gone from the light node's disk"; done
+    ok "16: at $B (= H + 16E) fail_streak 0 and placed again: files [$new], grace until $gu ($nn old file(s)); every earlier file [$held0] stayed on its disk"
+    settle_epoch 16 "$B" "$LFP"
+    [ "$S_ACC" = 0 ] || [ "$S_ACC" = payday ] || die "16: in grace the owner accrued $S_ACC in epoch $B"
+    [ "$(streaks_light)" = 0 ] || die "16: in grace fail_streak moved to $(streaks_light)"
+    ok "16: epoch $B, in grace: not paid (accrual $S_ACC), fail_streak 0"
+    H=$(next_boundary); [ "$H" -ge "$gu" ] || H="$gu"
+    paid_exact 16 "$H"
+    ok "16: paid again after the grace"
+}
+streaks_light() { all_nodes_equal "the light node's fail_streak" "SELECT fail_streak FROM v2_storage_nodes WHERE node_fp = X'$LFP';"; }
+
+step17() {
+    STEPS_RUN="$STEPS_RUN 17"
+    LIGHT_NEEDED=1
+    if ! has_payment_condition; then missing "17: this nodus-server has no payment condition (an older build)"; return 0; fi
+    local fps cnt Hc H n m own I zeros ones
+    fps=$(q1 "SELECT lower(hex(node_fp)) FROM v2_storage_nodes WHERE status = 1 ORDER BY node_fp;")
+    cnt=$(printf '%s\n' "$fps" | grep -c .)
+    zeros=$(printf '0,%.0s' $(seq 1 "$cnt")); zeros="${zeros%,}"; ones="${zeros//0/1}"
+    for n in 1 2 3; do
+        ! printf '%s\n' "$fps" | grep -qx "$(fp_lc "$(node_keys "$n")")" || die "17: node$n is a storage member (the three that cannot dial must not be)"
+    done
+    # Hc: every member has files to answer for, none is in grace
+    Hc=$(next_boundary); n=0
+    while :; do
+        wait_tip $(( Hc + 1 ))
+        [ "$(q1 "SELECT COUNT(*) FROM v2_storage_set_members sm JOIN v2_storage_member_epoch me ON me.epoch_start = sm.epoch_start AND me.node_fp = sm.node_fp WHERE sm.epoch_start = $Hc AND $Hc >= sm.grace_until AND me.held_union > 0;")" != "$cnt" ] || break
+        n=$(( n + 1 )); [ "$n" -lt 10 ] || die "17: no epoch in which all $cnt members have files and none is in grace"
+        Hc=$(( Hc + E ))
+    done
+    H=$(( Hc + E ))
+    wait_tip $(( H - 4 ))
+    close_port_on "$LIP:$LPORT" 1 2 3
+    for n in $(seq 4 "$N"); do
+        ! printf '%s\n' "$fps" | grep -qx "$(fp_lc "$(node_keys "$n")")" || close_port_on "$(p2p_addr "$n")" 1 2 3
+    done
+    info "17: nodes 1, 2, 3 cannot dial a storage member from tip $(tip_of 1); H = $H"
+    settle_epoch 17 "$Hc" ""
+    unblock_all                    # epoch H is over
+    [ "$(tip_of 1)" -ge $(( H + E )) ] || die "17: the ports were opened inside epoch $H (tip $(tip_of 1))"
+    [ "$(streaks)" = "$zeros" ] || die "17: after epoch $Hc the counters are $(streaks), expected $zeros"
+    ok "17: epoch $Hc, all can dial: every one of the $cnt members paid its exact share ($S_SUM), fail_streak $zeros"
+    wait_tip $(( H + E + E / 2 + 1 ))
+    [ "$(tip_of 1)" -lt $(( H + 2 * E )) ] || die "17: the report window of $H closed before it could be read (tip $(tip_of 1))"
+    for m in $fps; do
+        member_bits "$H" "$m" || die "17: no committed report for epoch $H"
+        own=1; [ "$m" != "$LFP" ] || own=0        # a full member is a validator: its own seat does not count
+        I=$(( REP_I - own ))
+        [ "$REP_I" = "$N" ] || die "17: only $REP_I of $N seats reported epoch $H"
+        [ "$REP_Y" = $(( I - 3 )) ] && [ $(( 3 * REP_Y )) -le $(( 2 * I )) ] \
+            || die "17: epoch $H: member ${m:0:8}: bit set by $REP_Y of $I independent seats, expected $(( I - 3 ))"
+        n=$(said_port "$H" "$m" 1 2 3)
+        [ "$n" = 3 ] || die "17: epoch $H: $n of the three validators say about ${m:0:8} 'probe OK' and 'its dials failed'"
+        info "17: epoch $H: member ${m:0:8}: $REP_Y of $I independent seats; the three name the dial (probe OK)"
+    done
+    settle_epoch 17 "$H" "$fps"
+    [ "$S_SUM" = 0 ] && [ "$(streaks)" = "$ones" ] || die "17: after epoch $H the counters are $(streaks), expected $ones"
+    ok "17: epoch $H, three of $N validators could not dial: nobody paid (pool 1 unchanged), fail_streak $ones on 7/7"
+    settle_epoch 17 $(( H + E )) ""
+    [ "$(streaks)" = "$zeros" ] || die "17: after epoch $(( H + E )) the counters are $(streaks), expected $zeros"
+    ok "17: epoch $(( H + E )), all can dial again: every member paid its exact share ($S_SUM), fail_streak $zeros"
+}
+
+join_node7() {       # node 7 becomes the fifth storage member (once)
+    local fp7; fp7=$(fp_lc "$(node_keys 7)")
+    if [ -z "$(registry_row 1 "$fp7")" ]; then claim_leaf "$(node_keys 7)" 7; register_node 7; fi
+    wait_cond "node7 a member of a frozen set" $(( 3 * E )) "in_set 1 \"\$(( \$(tip_of 1) / E * E ))\" $fp7"
+}
+
+step18() {
+    STEPS_RUN="$STEPS_RUN 18"
+    LIGHT_NEEDED=1
+    local k tmp k_end pumper s0=0 low sz deadline
+    k=$(( $(tip_of 1) / P + 1 )); k_end=$(( k * P )); tmp="$LDIR/segments/seg-$k.dat.tmp"
+    [ ! -e "$LDIR/segments/seg-$k.ok" ] || die "18: segment $k is built already"
+    wait_tip $(( k_end - 1 ))
+    ( pump_to $(( k_end + 2 )) ) & pumper=$!
+    deadline=$(( $(date +%s) + 300 ))
+    while :; do
+        s0=$(stat -c %s "$tmp" 2>/dev/null || echo 0)
+        [ "$s0" -lt 1000000 ] || break
+        [ ! -e "$LDIR/segments/seg-$k.ok" ] || break
+        [ "$(date +%s)" -lt "$deadline" ] || die "18: no build of segment $k was seen in 300 s"
+        sleep 0.01
+    done
+    stop_light KILL
+    wait "$pumper" || die "18: the pump failed"
+    if [ -e "$LDIR/segments/seg-$k.ok" ]; then
+        start_light
+        missing "18: segment $k was complete before the build could be interrupted"
+        return 0
+    fi
+    s0=$(stat -c %s "$tmp"); low="$s0"
+    ok "18: SIGKILL while segment $k was being built: $s0 bytes written, not complete (tip $(tip_of 1))"
+    # started here and not by start_light, which sleeps two seconds: the size is
+    # watched from the first moment
+    ( cd "$LDIR" || exit 1
+      nohup "$LIGHT" storage run --data "$LDIR" --chain-id "$CHAIN_HEX" \
+        "${NODE_ARGS[@]}" "${LOCAL[@]}" >> "$LDIR/run.out" 2>&1 & echo $! > "$LDIR/run.pid" )
+    while [ ! -e "$LDIR/segments/seg-$k.ok" ]; do
+        [ "$(date +%s)" -lt "$deadline" ] || die "18: segment $k was not finished after the restart"
+        sz=$(stat -c %s "$tmp" 2>/dev/null || echo "$low")      # renamed at the end
+        [ "$sz" -ge "$low" ] || low="$sz"
+        sleep 0.01
+    done
+    light_alive || die "18: the light node ended after the restart"
+    [ "$low" -ge $(( s0 - 131072 )) ] || die "18: after the restart the partial file fell from $s0 to $low bytes"
+    ok "18: restarted: the partial file never fell below $low of $s0 bytes; the build went on"
+    fresh_segment 18 "$k"
+}
+
+step9() {
+    STEPS_RUN="$STEPS_RUN 9"
+    LIGHT_NEEDED=1
+    local k j K2 newest t
+    join_node7
+    # the oldest file that was taken away and is still on the disk
+    k=""
+    for j in $(held_ks); do
+        [ -n "$(q1 "SELECT 1 FROM v2_storage_assign WHERE node_fp = X'$LFP' AND k = $j LIMIT 1;")" ] || continue
+        [ -z "$(q1 "SELECT 1 FROM v2_storage_assign WHERE node_fp = X'$LFP' AND k = $j AND to_h IS NULL;")" ] || continue
+        k="$j"; break
+    done
+    [ -n "$k" ] || { missing "9: no file of the light node was taken away (the keys of this run)"; return 0; }
+    K2=$(( k + 7 ))
+    info "9: segment $k was taken away and is on the disk; it leaves the 7 newest files with segment $K2 (height $(( K2 * P )))"
+    [ "$(tip_of 1)" -lt $(( K2 * P - E )) ] || die "9: the tip $(tip_of 1) is too far to see segment $k go"
+    while [ "$(tip_of 1)" -lt $(( K2 * P - 3 )) ]; do
+        t=$(( $(tip_of 1) + 4 * E )); [ "$t" -le $(( K2 * P - 3 )) ] || t=$(( K2 * P - 3 ))
+        pump_to "$t"
+        light_alive || die "9: the light node ended at tip $(tip_of 1)"
+        [ -s "$LDIR/segments/seg-$k.ok" ] || die "9: segment $k was deleted at tip $(tip_of 1), before segment $K2 existed"
+    done
+    ok "9: segment $k stayed on the disk up to tip $(tip_of 1) (files [$(echo $(held_ks))])"
+    wait_cond "segment $k deleted" $(( DELAY + 2 * E )) "test ! -e '$LDIR/segments/seg-$k.ok' && test ! -e '$LDIR/segments/seg-$k.dat'"
+    newest=$(held_ks | tail -1)
+    [ "$newest" -ge "$K2" ] || die "9: segment $k was deleted while the newest file was $newest"
+    for j in $(hold_expected $(( $(tip_of 1) / E * E ))) $(seq $(( newest - 6 )) "$newest"); do
+        [ -s "$LDIR/segments/seg-$j.ok" ] || die "9: segment $j is gone too (assigned, or among the 7 newest)"
+    done
+    wait_cond "status counts and files = the witness's hold list" $(( 4 * E )) expected_matches
+    ok "9: segment $k deleted at tip $(tip_of 1), after segment $K2 was complete; kept: [$(echo $(held_ks))], assigned [$(echo $CMP_EXP)]"
+}
+
+step19() {
+    STEPS_RUN="$STEPS_RUN 19"
+    LIGHT_NEEDED=1
+    local k="" X="" n j H B port nd nlog deadline got
+    if ! grep -qa NODUS_FAULT_STFETCH_NOT_HELD "$SRV" 2>/dev/null; then missing "19: nodus-server is not a -DQGP_FAULT_INJECT=ON build"; return 0; fi
+    join_node7
+    # a file of the light node and the one full member that does not hold it
+    for j in $(cur_ks); do
+        [ "$(q1 "SELECT published_height FROM v2_storage_segments WHERE k = $j;")" -le $(( $(tip_of 1) - E )) ] || continue
+        for n in 4 5 6 7; do
+            [ -n "$(q1 "SELECT 1 FROM v2_storage_assign WHERE k = $j AND to_h IS NULL AND node_fp = X'$(fp_lc "$(node_keys "$n")")';")" ] || { k="$j"; X="$n"; }
+        done
+        [ -z "$k" ] || break
+    done
+    [ -n "$k" ] || { missing "19: the light node holds no file that another member lacks (the keys of this run)"; return 0; }
+    nd="$(stagef_node_dir "$X")"; nlog="$(node_log "$X")"
+    info "19: segment $k is held by the light node and not by node$X"
+    wipe_node "$X"
+    sync_node 19 "$X" idle
+    for j in $(sq 1 "SELECT k FROM v2_storage_assign WHERE to_h IS NULL AND node_fp = X'$(fp_lc "$(node_keys "$X")")' ORDER BY k;"); do
+        wait_cond "node$X's seg-$j.ok" $(( 3 * E )) test -s "$nd/data/segments/seg-$j.ok"
+    done
+    [ ! -e "$nd/data/segments/seg-$k.ok" ] || die "19: node$X has segment $k already"
+    # it missed probes while it was away; three epochs in a row would make it skipped,
+    # and a skipped node is given nothing: one whole epoch with it back must be settled
+    H=$(next_boundary); all_nodes_at $(( H + 2 * E ))
+    n=$(registry_row 1 "$(fp_lc "$(node_keys "$X")")" | cut -d'|' -f3)
+    [ "$n" = 0 ] || die "19: node$X's fail_streak is $n after its whole epoch $H was settled (expected 0)"
+    # from here every other full node answers "not held" (fault build), holders too. Not
+    # by closing connections as in step 6: a validator that cannot reach node X does not
+    # count it, and a skipped node is given nothing
+    for n in $(seq 1 "$N"); do [ "$n" = "$X" ] || : > "$(stagef_node_dir "$n")/fetch_not_held"; done
+    # the owner takes the light node out, early in an epoch
+    H=$(next_boundary); wait_tip $(( H + 1 ))
+    port=$(stagef_tcp_port 1)
+    "$CLI" -s 127.0.0.1 -p "$port" storage exit --keys "$OWNER_KEYS" --node-fp "$LFP" \
+        --submit "127.0.0.1:$port" > "$LOGD/exit_light19.log" 2>&1 || { cat "$LOGD/exit_light19.log" >&2; die "19: storage exit was refused"; }
+    B=$(( H + E )); all_nodes_at "$B"
+    ! in_set 1 "$B" "$LFP" || die "19: the light node is still in the set of $B (row $(registry_row 1 "$LFP"))"
+    [ -n "$(q1 "SELECT 1 FROM v2_storage_assign WHERE k = $k AND from_h = $B AND to_h IS NULL AND node_fp = X'$(fp_lc "$(node_keys "$X")")';")" ] \
+        || die "19: at $B segment $k was not given to node$X"
+    ok "19: the light node is no member from $B on; node$X was given segment $k at $B; every other node answers 'not held'"
+    # by the clock and not by blocks: an idle chain stays inside the epoch
+    deadline=$(( $(date +%s) + 600 ))
+    until [ -s "$nd/data/segments/seg-$k.ok" ]; do
+        [ "$(tip_of 1)" -lt $(( B + E )) ] && [ "$(date +%s)" -lt "$deadline" ] \
+            || die "19: node$X did not get segment $k in the epoch of $B (tip $(tip_of 1)): $(grep -a "segment $k" "$nlog" | tail -3)"
+        sleep 1
+    done
+    [ "$(tip_of 1)" -lt $(( B + E )) ] && [ "$(skv state)" = 9 ] || die "19: at the end of the download the tip is $(tip_of 1), the light node's state $(skv state) (9 = released, serving the last epoch)"
+    got=$(sed -n "s/.*segment $k: complete, \([0-9]*\) pieces from ${LFP:0:64}.*/\1/p" "$nlog" | tail -1)
+    [ -n "$got" ] || die "19: node$X's log does not say that segment $k came from the light node: $(grep -a "segment $k: complete" "$nlog" || echo none)"
+    cmp -s "$nd/data/segments/seg-$k.dat" "$LDIR/segments/seg-$k.dat" || die "19: node$X's seg-$k.dat differs from the light node's"
+    ok "19: node$X got segment $k ($got pieces) from the released light node at tip $(tip_of 1), byte-equal"
+    unblock_all
+    wait_tip $(( B + E + 1 ))
+    wait_cond "the light node says that it is out" $(( 2 * E )) 'test "$(skv state)" = 10'
+    lt status > "$LOGD/status_out19.out" 2>&1 || true
+    grep -q 'The node does nothing now' "$LOGD/status_out19.out" || die "19: \`status\` does not say that the node does nothing now: $(cat "$LOGD/status_out19.out")"
+    [ -s "$LDIR/segments/seg-$k.ok" ] || die "19: seg-$k.ok is gone from the light node's disk (the user removes the files, not the program)"
+    ok "19: an epoch later: state 10, \"The node does nothing now\"; it still runs and its files stay: [$(echo $(held_ks))]"
+}
+
 # ═════════════════════════ the production flag ═══════════════════════
 run_production() {
     for s in 1 2 3 4; do want "$s" && "step$s"; done
@@ -958,10 +1365,16 @@ else
     # the downloader starts with `run`, before the node is in a frozen set (plan 5.6)
     if [ -d "$LDIR/identity" ] && ! light_alive 2>/dev/null; then start_light; fi
     for s in 2 3 4 5 6 7 8 10 11 12; do want "$s" && "step$s"; done
-    want 9 && missing "9: loss of a file by placement is not written in this version (needs $(( 390 + 7 * 360 )) blocks and a joiner loop; see the header)"
+    [ -n "$STEPS" ] || missing "9, 15 to 19 run by name only (--steps): hours of blocks, a delayed link, or a chain of their own"
     want 13 && step13
     want 14 && step14
     if [[ ",$STEPS," == *",15,"* ]]; then step15; fi      # only by name: it needs a delayed link
+    if [[ ",$STEPS," == *",16,"* ]]; then step16; fi      # only by name: a build with the payment
+    if [[ ",$STEPS," == *",16b,"* ]]; then STEPS_RUN="$STEPS_RUN 16b"; step16b; fi
+    if [[ ",$STEPS," == *",17,"* ]]; then step17; fi      #   condition, before the exit of step 13
+    if [[ ",$STEPS," == *",18,"* ]]; then step18; fi
+    if [[ ",$STEPS," == *",9,"* ]]; then step9; fi        # hours: nine segments must exist
+    if [[ ",$STEPS," == *",19,"* ]]; then step19; fi      # the light node leaves: the last one
 fi
 # the end: 7/7 at one height
 h=$(stagef_cmt_diff_at_floor "final" 2>&1) || { echo "$h" >&2; die "the final 7/7 comparison failed"; }

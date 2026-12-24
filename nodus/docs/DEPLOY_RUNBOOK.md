@@ -2408,7 +2408,7 @@ block rule or vote (the chain-config leaf hash moved into the shared `dna_v2_cha
   member, asks each connected validator once per epoch of that validator; the request for one signed address record; the `dnac_storage_rows` method on 4001 (an older node answers PROTOCOL_ERROR "unknown DNAC method");
   fair admission and, on a split node, 64 of the 960 client session places kept for storage members; probes from H + 2; hold and probe lists without the 4096 cap; the fetch client dials a holder that is not connected
   (item 2 above). Nothing here changes what a validator signs: from this release a validator only LOGS the result of the check, per member and epoch — it does not use it (the payment condition "port 4004
-  is reachable" is not part of this release).
+  is reachable" is not part of this release; see "The payment release" below).
 - **What an operator checks after the release** (one node, then the next): (a) the node starts and logs no `W_P2P_REACH` ERROR "reach enable refused"; (b) `W_P2P_REACH` INFO lines
   `mode-1 check of member <id> epoch <E>: code <c>` appear on a validator, one per FINISHED dial (a failed dial, codes 1 and 2, is repeated after ⌊E/4⌋ blocks, at most 3 dials for one recorded address and 6 for one member
   in an epoch, so a member can have several lines in one epoch); code 0 means the validator dialled the member's recorded address back and was acknowledged, 1 / 2 no connection or
@@ -2417,6 +2417,12 @@ block rule or vote (the chain-config leaf hash moved into the shared `dna_v2_cha
   `SEG_FETCH` (they were `W_STHOLD` before; "fetch from …", "no peer served a …", "piece from … refused") and `W_STHOLD` still has the holder's own lines; a `holder <id>: no request for a while, closed` INFO line is
   an idle fetch connection closed after 60 s; (e) `dnac_state_proof` still answers RATE_LIMITED; (f) the segment files are still held: a complete file counts as held only if it belongs to the node's own chain, so a data
   directory that served another chain before refetches its segments (`nodus_witness_sthold_held`); (g) the probe pace: no probe leaves before H + 2.
+- **The payment release** (a separate, LATER node release with its own authorisation; `ARCHITECTURE.md` "The payment condition"; not versioned, not released). From it on a validator signs a good bit only for a member it
+  dialled back itself in that epoch. No schema change and no hard fork: old and new validators may run side by side, and the condition takes effect as the validators change over. **Before it:** the measurement of (b)
+  above, from every validator to every live storage node; a validator that cannot dial out to port 4004, or a storage node whose port is closed or whose signed record names another address, is reported to the operator
+  first. **Why this order matters:** the verdict needs 3Y > 2I, so validators with one third of the reporting power that cannot dial stop the pay of EVERY storage node in that epoch, and three such epochs in a row skip
+  them all. **After each node:** `W_STPROBE` "storage member <id>.. probe OK but bit 0 in epoch H=…" must not appear for a member whose port is open; the line names the reason, the address dialled and the record number.
+  A validator's restart loses the evidence of the running epoch; the members reconnect, ask again and are dialled again.
 
 ## 2.7 Changing a validator's consensus key = UNSTAKE + a new STAKE (HF-6: NO key rotation) — LIVE since block 176100
 
