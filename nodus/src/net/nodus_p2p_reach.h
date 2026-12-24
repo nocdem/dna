@@ -53,10 +53,39 @@
  * cmt_p2p_addrbook_add_signed. A message of any other length or kind, or in
  * a wrong state, stops the peer.
  *
+ * ── WHEN A MEMBER ASKS, AND WHEN THE CHECKER READS ITS RECORD ──────────
+ * (light storage plan 5.8; an honest node with an open port must be dialed in
+ * every epoch.) The ASKER'S epoch is not the checker's: a checker further away
+ * commits the same block some 10 to 100 ms later and would put the request in
+ * the old epoch. So `nodus_p2p_reach_epoch_tick` asks a checker once per epoch
+ * OF THAT CHECKER (policy `checker_height`), never while that is unknown. The
+ * request follows this node's own signed record on the same connection: it is
+ * sent only when the CURRENT record has left completely (peer exchange handed
+ * it over, nothing of that channel waits: `nodus_p2p_host_own_record_state`
+ * LEFT), so the byte stream carries the record first; without a record of its
+ * own a node asks nobody (one log line per epoch). It asks again in the same
+ * epoch when its record is newer than at the last request (sequence number;
+ * no call from outside is needed), and after an answer 6 it has the record
+ * pushed to that checker once more and asks when it has left.
+ * The CHECKER reads a member's record only when the request's TURN comes
+ * (before the NOTICE; `resolve_record`), not when the request arrives, and
+ * not while a record of that member is still in verification
+ * (`cmt_p2p_addrbook_verifying`): such a request waits for a later pass and
+ * keeps its place. No record then: answer 6. The address rules (strict,
+ * routable), the dial data and the record's sequence number follow the record
+ * read; a repeat reads it again. A non-member's mode-1 request is answered 6
+ * at once.
+ *
  * ── CALLER'S OBLIGATIONS ───────────────────────────────────────────────
  * Same thread as every other host call. `nodus_p2p_reach_enable` after
  * `nodus_p2p_host_init`; the host's own poll drives the pool and the
  * service (`nodus_p2p_host_poll_io`), and `nodus_p2p_host_free` frees them.
+ * An embedder that asks (`nodus_p2p_reach_epoch_tick`) gives policy
+ * `checker_height` (a checker's height is otherwise taken to be its own) and
+ * calls the tick every pass AFTER the host's poll, so that the request is
+ * sent behind the record. It closes its mode-0 requests
+ * (`nodus_p2p_reach_ask_close`) when it has its verdict or gives up: the
+ * epoch question to that checker waits for it.
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
@@ -175,6 +204,11 @@ typedef struct {
     /** The node's committed height; with `epoch_len` it gives the epoch and
      *  the repeat distance. NULL: epoch 0 forever, no repeats. */
     uint64_t (*height)(void *ctx);
+    /** ASKER: the height the checker `peer_id` is known to have COMMITTED,
+     *  from what it announced itself on its connection to this node. Written
+     *  to `*h`; false = not known (yet). NULL: every checker is taken to be
+     *  at this node's own height. */
+    bool (*checker_height)(void *ctx, const char *peer_id, uint64_t *h);
 } nodus_p2p_reach_policy_t;
 
 typedef struct {
@@ -259,15 +293,31 @@ nodus_reach_verdict_t nodus_p2p_reach_verdict(const nodus_p2p_host_t *h,
                                               const uint8_t ip[NODUS_REACH_IP_LEN],
                                               uint16_t port);
 
-/** ASKER (a full storage node): once per epoch, ask every connected
- *  checker (policy is_checker) in mode 1 that has not been asked in this
- *  epoch since it connected or since `nodus_p2p_reach_address_changed`.
+/** ASKER (a full storage node): ask every connected checker (policy
+ *  is_checker) in mode 1, once per epoch OF THAT CHECKER (its height from
+ *  policy `checker_height`, / epoch_len): not while its height is unknown, not
+ *  twice in one epoch of the checker, and the request of a checker is sent only
+ *  after this node's CURRENT signed record has left on the connection to it
+ *  (nodus_p2p_host_own_record_state: LEFT). While this node has no record of
+ *  its own nobody is asked (one log line per epoch). Asked again in the same
+ *  epoch: when this node's record is a newer one (sequence number) than at the
+ *  last request to that checker, and after an answer 6 (the record is then
+ *  pushed to that checker once more, nodus_p2p_host_push_own_record, and the
+ *  request follows once it has left). A host without peer exchange
+ *  (NODUS_P2P_OWNREC_NO_EXCHANGE) waits for nothing and repeats nothing. With
+ *  the row NULL every checker is taken to be at this node's own height.
+ *  What this question has asked of a checker (its epoch, the record's number,
+ *  "ask again after 6") is kept per checker APART from the open request: a
+ *  mode-0 request (`nodus_p2p_reach_ask`) neither sets nor loses it, and does
+ *  not count as the question of the epoch. A checker whose open entry is a
+ *  mode-0 request, answered or not, is left alone by the tick until the
+ *  EMBEDDER CLOSES that request (`nodus_p2p_reach_ask_close`, when it has its
+ *  verdict or gives up; the epoch question waits for it) or the peer goes;
+ *  then the question is asked if it is still due. A mode-0 request that
+ *  replaces a mode-1 request WITHOUT an answer makes that epoch's question due
+ *  again (the checker drops the older request: no dial would come).
  *  Call it from the host's loop. */
 void nodus_p2p_reach_epoch_tick(nodus_p2p_host_t *h);
-
-/** This node's address (record) changed: every checker is asked again at
- *  the next `nodus_p2p_reach_epoch_tick`. */
-void nodus_p2p_reach_address_changed(nodus_p2p_host_t *h);
 
 /** Ask the connected peer `peer_id` for the signed address record of the
  *  identity whose SHA3-512 key fingerprint is `fp` (one open per peer). The

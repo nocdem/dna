@@ -364,6 +364,9 @@ bool cmt_p2p_peer_try_send(cmt_p2p_peer_t *p, uint8_t ch_id,
                            const uint8_t *msg, size_t len);
 /** peer.go:355-360 `CanSend`. */
 bool cmt_p2p_peer_can_send(const cmt_p2p_peer_t *p, uint8_t ch_id);
+/** Nodus addition: everything queued on channel `ch_id` is already in the
+ *  connection's byte stream (cmt_p2p_mconn_channel_drained). */
+bool cmt_p2p_peer_channel_drained(const cmt_p2p_peer_t *p, uint8_t ch_id);
 
 /** peer.go:298-305 `Get` / `Set`. Set returns false when full. */
 void *cmt_p2p_peer_get(const cmt_p2p_peer_t *p, const char *key);

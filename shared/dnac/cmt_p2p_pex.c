@@ -45,6 +45,8 @@ typedef struct {
     bool     push_pending;          /* R-P2P-41 sender                       */
     bool     pushed;
     int64_t  last_push_out;
+    uint64_t pushed_seq;            /* seq of the record last handed to the
+                                       connection by try_push               */
 } pex_peer_t;
 
 /* :125-128 _attemptsToDial, keyed by DialString (:528) — an array SORTED
@@ -783,9 +785,13 @@ static void try_push(cmt_p2p_pex_t *r, cmt_p2p_peer_t *p, pex_peer_t *s)
         return;
     }
     if (cmt_p2p_peer_try_send(p, CMT_P2P_PEX_CHANNEL, buf, n)) {
+        cmt_p2p_addr_rec_t rr;
+
         s->pushed = true;
         s->last_push_out = now;
         s->push_pending = false;
+        s->pushed_seq = cmt_p2p_addr_rec_parse(rec, sizeof(rec), &rr) == CMT_OK
+                            ? rr.seq : 0;
     }
 }
 
@@ -1531,6 +1537,42 @@ void cmt_p2p_pex_own_record_changed(cmt_p2p_pex_t *r)
         if (s != NULL) {
             s->push_pending = true;
         }
+    }
+}
+
+bool cmt_p2p_pex_own_record_seq(const cmt_p2p_pex_t *r, uint64_t *seq)
+{
+    uint8_t rec[CMT_P2P_ADDR_REC_SIZE];
+    cmt_p2p_addr_rec_t rr;
+
+    if (r == NULL || seq == NULL || r->host.own_record == NULL ||
+        !r->host.own_record(r->host.ctx, rec) ||
+        cmt_p2p_addr_rec_parse(rec, sizeof(rec), &rr) != CMT_OK) {
+        return false;
+    }
+    *seq = rr.seq;
+    return true;
+}
+
+bool cmt_p2p_pex_own_record_left(cmt_p2p_pex_t *r, const cmt_p2p_peer_t *p)
+{
+    uint64_t seq;
+    pex_peer_t *s;
+
+    if (r == NULL || p == NULL || !cmt_p2p_pex_own_record_seq(r, &seq)) {
+        return false;
+    }
+    s = peer_state(r, cmt_p2p_peer_id(p), false);
+    return s != NULL && s->pushed && !s->push_pending && s->pushed_seq == seq &&
+           cmt_p2p_peer_channel_drained(p, CMT_P2P_PEX_CHANNEL);
+}
+
+void cmt_p2p_pex_push_again(cmt_p2p_pex_t *r, const char *id)
+{
+    pex_peer_t *s = r != NULL && id != NULL ? peer_state(r, id, false) : NULL;
+
+    if (s != NULL) {
+        s->push_pending = true;          /* try_push keeps its spacing */
     }
 }
 

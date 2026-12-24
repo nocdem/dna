@@ -1713,6 +1713,45 @@ static bool h_own_record(void *ctx, uint8_t rec[CMT_P2P_ADDR_REC_SIZE])
     return true;
 }
 
+nodus_p2p_ownrec_t nodus_p2p_host_own_record_state(nodus_p2p_host_t *h,
+                                                   const char *peer_id,
+                                                   uint64_t *seq)
+{
+    const cmt_p2p_peer_t *peer;
+
+    if (seq != NULL) {
+        *seq = 0;
+    }
+    if (h == NULL || !h->init_ok || peer_id == NULL) {
+        return NODUS_P2P_OWNREC_NONE;
+    }
+    if (h->pex == NULL) {
+        return NODUS_P2P_OWNREC_NO_EXCHANGE;
+    }
+    if (!h->have_own_rec || !h->self_bonded) {      /* h_own_record's rule */
+        return NODUS_P2P_OWNREC_NONE;
+    }
+    if (seq != NULL) {
+        *seq = h->own_seq;
+    }
+    peer = cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&h->sw), peer_id);
+    if (peer != NULL &&
+        !cmt_p2p_node_info_has_channel(cmt_p2p_peer_node_info(peer),
+                                       CMT_P2P_PEX_CHANNEL)) {
+        return NODUS_P2P_OWNREC_NO_EXCHANGE;   /* it does not list peer exchange:
+                                                  nothing can be pushed to it */
+    }
+    return peer != NULL && cmt_p2p_pex_own_record_left(h->pex, peer)
+               ? NODUS_P2P_OWNREC_LEFT : NODUS_P2P_OWNREC_WAITING;
+}
+
+void nodus_p2p_host_push_own_record(nodus_p2p_host_t *h, const char *peer_id)
+{
+    if (h != NULL && h->init_ok && h->pex != NULL) {
+        cmt_p2p_pex_push_again(h->pex, peer_id);
+    }
+}
+
 bool nodus_p2p_host_signed_addr(nodus_p2p_host_t *p,
                                 const uint8_t pk[NODUS_PK_BYTES],
                                 char *out, size_t cap)

@@ -838,6 +838,18 @@ bool cmt_p2p_mconn_can_send(const cmt_p2p_mconn_t *mc, uint8_t ch_id)
     return channel_can_send(ch);                                /* :425 */
 }
 
+bool cmt_p2p_mconn_channel_drained(const cmt_p2p_mconn_t *mc, uint8_t ch_id)
+{
+    const cmt_p2p_mconn_channel_t *ch;
+
+    if (!cmt_p2p_mconn_is_running(mc)) {
+        return false;
+    }
+    ch = mc_channel(mc, ch_id);
+    return ch != NULL && ch->send_queue_size == 0 && ch->sq_len == 0 &&
+           ch->sending_off >= ch->sending_len;
+}
+
 /* ══ the write path: protoio writer + bufConnWriter (R-P2P-17) ════════ */
 
 /* connection.go:330-336 flush — bufio.Writer.Flush: every staged byte

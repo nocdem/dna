@@ -650,6 +650,33 @@ void nodus_p2p_host_poll_io(nodus_p2p_host_t *h, int timeout_ms);
 void nodus_p2p_host_pex_tick(nodus_p2p_host_t *h);
 void nodus_p2p_host_own_record_check(nodus_p2p_host_t *h);
 void nodus_p2p_host_flush(nodus_p2p_host_t *h);
+/** Where this node's own signed record stands towards the connected peer
+ *  `peer_id` (the reachability asker asks a checker only once the record has
+ *  left on that connection, light storage plan 5.8). */
+typedef enum {
+    NODUS_P2P_OWNREC_NONE = 0,   /* this node has no signed record of its own
+                                    (not bonded, or no routable address): the
+                                    checker has nothing to dial to           */
+    NODUS_P2P_OWNREC_WAITING,    /* it has one; the CURRENT one has not left
+                                    completely on that connection yet        */
+    NODUS_P2P_OWNREC_LEFT,       /* the current one has left (peer exchange
+                                    handed it over and nothing of that channel
+                                    waits): a message sent now follows it    */
+    NODUS_P2P_OWNREC_NO_EXCHANGE /* this host runs no peer exchange, or that
+                                    peer does not list it: nothing is pushed,
+                                    records come by other means (tests, a
+                                    seeded book); no waiting, no pushing     */
+} nodus_p2p_ownrec_t;
+
+/** The state above; `*seq` (may be NULL) gets the sequence number of the
+ *  current own record in the states WAITING and LEFT, else 0. */
+nodus_p2p_ownrec_t nodus_p2p_host_own_record_state(nodus_p2p_host_t *h,
+                                                   const char *peer_id,
+                                                   uint64_t *seq);
+/** Have the peer exchange push the own record to `peer_id` once more (its
+ *  spacing stays in force). No-op without peer exchange. */
+void nodus_p2p_host_push_own_record(nodus_p2p_host_t *h, const char *peer_id);
+
 /** Stop the switch (the book is saved), finish or drop every worker job,
  *  close every socket, release everything _init / _start built. NULL-safe;
  *  `h` itself is the caller's. */

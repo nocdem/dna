@@ -429,6 +429,12 @@ int  cmt_p2p_addrbook_verify_done(cmt_p2p_addrbook_t *a, uint64_t ticket,
 /** Received records whose signature check is in flight (tests). */
 int  cmt_p2p_addrbook_pending_verifications(const cmt_p2p_addrbook_t *a);
 
+/** Is a record of the identity `id` still being verified (queued with the
+ *  host, `add_signed` returned CMT_P2P_AB_PENDING, no verdict yet)? The
+ *  reachability checker reads a member's record only when none is: until
+ *  then the book still holds the older one (light storage plan 5.8). */
+bool cmt_p2p_addrbook_verifying(const cmt_p2p_addrbook_t *a, const char *id);
+
 void cmt_p2p_addrbook_remove_address(cmt_p2p_addrbook_t *a,
                                      const cmt_p2p_netaddr_t *addr);    /* :224-229 */
 bool cmt_p2p_addrbook_is_good(const cmt_p2p_addrbook_t *a,
