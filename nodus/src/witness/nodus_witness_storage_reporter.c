@@ -7,7 +7,16 @@
  *
  * Single-threaded: everything runs on the witness thread — the tick from
  * nodus_witness_tick, a message from the 4004 host's receive callback
- * (inside nodus_witness_p2p_poll on the same thread).
+ * (inside nodus_witness_p2p_poll on the same thread). The end of a dial of
+ * the reachability service (nodus_p2p_reach.h, policy `member_check`) arrives
+ * on that same thread, so the evidence table below needs no lock.
+ *
+ * Package 9 (light storage plan 5.8): the bit of a member in the signed
+ * report is 1 only after a probe answered correctly AND a mode-1 check
+ * dialed by this validator and acknowledged in the same epoch
+ * (nodus_stpay_*, the header "THE BIT"). The evidence is frozen against the
+ * member's record when the epoch is closed (pay_close); the report itself,
+ * its bytes, slots, window and signature are unchanged.
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
@@ -65,6 +74,10 @@ typedef struct {
     uint64_t  h[DNA_V2_STORAGE_SAMPLES];
     uint8_t   hash_h[DNA_V2_STORAGE_SAMPLES][64];
     uint8_t   hash_h1[DNA_V2_STORAGE_SAMPLES][64];
+    /* the dial evidence, frozen when the epoch is closed (pay_close);
+     * zero = NODUS_STPAY_NONE = no dial = bit 0 */
+    uint8_t   pay;                       /* nodus_stpay_state_t           */
+    nodus_stpay_info_t pay_info;         /* code, record, address dialed  */
 } stp_target_t;
 
 typedef struct {
@@ -75,6 +88,7 @@ typedef struct {
     stp_target_t        *t;             /* heap, set->count entries      */
     /* reporting */
     bool                 done;          /* committed, or given up         */
+    bool                 pay_logged;    /* the bit-0 reasons were logged  */
     bool                 submitted;
     bool                 last_ok;       /* the last CheckTx accepted it   */
     uint64_t             last_expiry;
@@ -92,6 +106,7 @@ struct nodus_stprobe_rt {
     uint64_t     last_opened_H;
     stp_epoch_t  cur;                    /* probing                       */
     stp_epoch_t  fin;                    /* reporting                     */
+    nodus_stpay_t *pay;                  /* the dial evidence (in memory) */
     stp_serve_t  serve[NODUS_STPROBE_SERVE_SLOTS];
 };
 
@@ -113,6 +128,153 @@ static void fp_to_peer_id(const uint8_t fp[64], char out[CMT_P2P_ID_CAP]) {
         out[2 * i + 1] = hexd[fp[i] & 0x0F];
     }
     out[64] = '\0';
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+ * The dial evidence (package 9) — pure: no database, clock or p2p
+ * ════════════════════════════════════════════════════════════════════ */
+
+/* At most this many (member, epoch) pairs: the sets S(H) and S(H - E) of 1024
+ * members each, one epoch at a time (the table is pruned every tick). A
+ * result with no room is dropped and logged: bit 0, never a false 1. */
+#define STPAY_MAX 4096u
+
+typedef struct {
+    char     peer_id[CMT_P2P_ID_CAP];
+    uint64_t H;                 /* the epoch the dial and its end are in    */
+    uint64_t seq;               /* the record the dials were made to        */
+    uint8_t  ip[16];            /* the address of that record (last dial)   */
+    uint16_t port;
+    bool     ok;                /* a dial succeeded                         */
+    uint8_t  fail_code;         /* else the last failed dial's code         */
+} stpay_ent_t;
+
+struct nodus_stpay {
+    stpay_ent_t *e;
+    size_t       n, cap;
+};
+
+nodus_stpay_t *nodus_stpay_new(void) {
+    return calloc(1, sizeof(struct nodus_stpay));
+}
+
+void nodus_stpay_free(nodus_stpay_t *t) {
+    if (!t) return;
+    free(t->e);
+    free(t);
+}
+
+static stpay_ent_t *stpay_find(const nodus_stpay_t *t, const char *peer_id,
+                               uint64_t H) {
+    for (size_t i = 0; i < t->n; i++)
+        if (t->e[i].H == H && strcmp(t->e[i].peer_id, peer_id) == 0)
+            return &t->e[i];
+    return NULL;
+}
+
+bool nodus_stpay_note(nodus_stpay_t *t, const char *peer_id, uint8_t code,
+                      bool heights_known, uint64_t dial_h, uint64_t end_h,
+                      uint64_t record_seq, const uint8_t ip[16], uint16_t port,
+                      uint64_t E) {
+    uint64_t Hd = 0, He = 0;
+    if (!t || !peer_id || !peer_id[0] || strlen(peer_id) >= CMT_P2P_ID_CAP ||
+        !ip || !heights_known || E == 0)
+        return false;
+    /* the plan's rule word for word: dial and acknowledgement both while this
+     * validator's committed height was in the SAME epoch H .. H + E - 1 (the
+     * epoch function the reporter uses); a dial that finishes later counts
+     * for no epoch */
+    if (end_h < dial_h || nodus_stprobe_epoch_for_tip(dial_h, E, &Hd) != 0 ||
+        nodus_stprobe_epoch_for_tip(end_h, E, &He) != 0 || Hd != He)
+        return false;
+    stpay_ent_t *en = stpay_find(t, peer_id, Hd);
+    if (!en) {
+        if (t->n >= STPAY_MAX) {
+            QGP_LOG_WARN(LOG_TAG, "dial evidence table full: result of "
+                         "%.16s.. dropped (bit 0)", peer_id);
+            return false;
+        }
+        if (t->n == t->cap) {
+            size_t nc = t->cap ? t->cap * 2 : 64;
+            stpay_ent_t *ne = realloc(t->e, nc * sizeof(*ne));
+            if (!ne) return false;
+            t->e = ne;
+            t->cap = nc;
+        }
+        en = &t->e[t->n++];
+        memset(en, 0, sizeof(*en));
+        memcpy(en->peer_id, peer_id, strlen(peer_id) + 1);
+        en->H = Hd;
+        en->seq = record_seq;
+    } else if (record_seq < en->seq) {
+        return false;                  /* a dial to an older record: stale  */
+    } else if (record_seq > en->seq) { /* a new record cancels the evidence */
+        en->seq = record_seq;
+        en->ok = false;
+        en->fail_code = 0;
+    }
+    memcpy(en->ip, ip, sizeof(en->ip));
+    en->port = port;
+    if (code == 0) en->ok = true;      /* a success stays                   */
+    else if (!en->ok) en->fail_code = code;
+    return true;
+}
+
+nodus_stpay_state_t nodus_stpay_close(const nodus_stpay_t *t,
+                                      const char *peer_id, uint64_t H,
+                                      bool have_seq, uint64_t cur_seq,
+                                      nodus_stpay_info_t *info) {
+    if (info) memset(info, 0, sizeof(*info));
+    if (!t || !peer_id) return NODUS_STPAY_NONE;
+    const stpay_ent_t *en = stpay_find(t, peer_id, H);
+    if (!en) return NODUS_STPAY_NONE;
+    if (info) {
+        info->code = en->ok ? 0 : en->fail_code;
+        info->record_seq = en->seq;
+        memcpy(info->ip, en->ip, sizeof(info->ip));
+        info->port = en->port;
+    }
+    /* the member published a newer record after the dials: they were to an
+     * address it no longer has */
+    if (have_seq && cur_seq > en->seq) return NODUS_STPAY_RECORD_CHANGED;
+    return en->ok ? NODUS_STPAY_DIALED : NODUS_STPAY_FAILED;
+}
+
+void nodus_stpay_drop_below(nodus_stpay_t *t, uint64_t H) {
+    if (!t) return;
+    size_t k = 0;
+    for (size_t i = 0; i < t->n; i++)
+        if (t->e[i].H >= H) t->e[k++] = t->e[i];
+    t->n = k;
+}
+
+/* The table of plan 5.8 "The bit". Everything but a good probe with a
+ * successful dial is 0, and nothing else decides: not a connection the member
+ * already holds, not a probe alone. */
+bool nodus_stpay_bit(bool probe_ok, nodus_stpay_state_t s) {
+    return probe_ok && s == NODUS_STPAY_DIALED;
+}
+
+const char *nodus_stpay_reason(nodus_stpay_state_t s, uint8_t last_code) {
+    switch (s) {
+    case NODUS_STPAY_DIALED:
+        return "dialed back";
+    case NODUS_STPAY_FAILED:
+        return last_code == 2 ? "its dials failed: another identity answered "
+                                "at its recorded address"
+             : last_code == 5 ? "its dials failed: connected with the right "
+                                "key but no acknowledgement"
+                              : "its dials failed: no connection to its "
+                                "recorded address";
+    case NODUS_STPAY_RECORD_CHANGED:
+        return "its address record changed after the dial: the dial was to "
+               "the old address";
+    case NODUS_STPAY_NONE:
+    default:
+        return "no acknowledged dial by this validator in the epoch (it did "
+               "not ask, its request was not reached, refused or has no "
+               "address record)";
+    }
 }
 
 static void epoch_free(stp_epoch_t *e) {
@@ -361,6 +523,159 @@ static bool serve_allow(struct nodus_stprobe_rt *rt, const char *peer_id,
 static struct nodus_stprobe_rt *rt_get(nodus_witness_t *w) {
     if (!w->stprobe) w->stprobe = calloc(1, sizeof(struct nodus_stprobe_rt));
     return w->stprobe;
+}
+
+/* A dial of this validator for a member's mode-1 request ended (the reach
+ * service's `member_check` row). Kept as evidence for the epoch of the dial
+ * if the dial and its end were in the same epoch (nodus_stpay_note). */
+void nodus_witness_stprobe_on_member_check(nodus_witness_t *w,
+                                           const char *peer_id, uint8_t code,
+                                           bool heights_known, uint64_t dial_h,
+                                           uint64_t end_h, uint64_t record_seq,
+                                           const uint8_t ip[16], uint16_t port) {
+    if (!w || !peer_id || !ip) return;
+    struct nodus_stprobe_rt *rt = rt_get(w);
+    if (!rt) return;
+    if (!rt->pay) rt->pay = nodus_stpay_new();
+    if (!rt->pay) return;
+    const bool kept = nodus_stpay_note(rt->pay, peer_id, code, heights_known,
+                                       dial_h, end_h, record_seq, ip, port,
+                                       (uint64_t)DNAC_EPOCH_LENGTH);
+    QGP_LOG_DEBUG(LOG_TAG, "dial of %.16s.. ended (code %u, heights %llu..%llu"
+                  "%s, record %llu): %s", peer_id, (unsigned)code,
+                  (unsigned long long)dial_h, (unsigned long long)end_h,
+                  heights_known ? "" : " unknown",
+                  (unsigned long long)record_seq,
+                  kept ? "kept as evidence" : "counts for no epoch");
+}
+
+/* Close the evidence of epoch `e` together with its probe results: per
+ * member the state against the record it holds NOW (a newer record cancels,
+ * nodus_stpay_close). Called once, when the epoch moves to "reporting". */
+typedef bool (*stp_seq_fn)(void *ctx, const char *peer_id, uint64_t *seq);
+
+/* The record this node's address book holds for the member now (the runtime's
+ * lookup; the test seam passes its own). */
+static bool book_seq(void *ctx, const char *peer_id, uint64_t *seq) {
+    nodus_witness_t *w = (nodus_witness_t *)ctx;
+    return w && w->p2p &&
+           nodus_witness_p2p_member_record_seq(w->p2p, peer_id, seq);
+}
+
+static void pay_close(const nodus_stpay_t *pay, stp_epoch_t *e,
+                      stp_seq_fn seq_of, void *ctx) {
+    if (!e->active) return;
+    for (uint32_t i = 0; i < e->set->count; i++) {
+        stp_target_t *t = &e->t[i];
+        uint64_t seq = 0;
+        const bool have = seq_of(ctx, t->peer_id, &seq);
+        t->pay = (uint8_t)nodus_stpay_close(pay, t->peer_id, e->H, have, seq,
+                                            &t->pay_info);
+    }
+}
+
+/* The bit of every member of `e`: a good probe AND the closed evidence (plan
+ * 5.8 "The bit"). The one place the report's bits are made. */
+static void report_bits(const stp_epoch_t *e, bool *ok) {
+    for (uint32_t i = 0; i < e->set->count; i++)
+        ok[i] = nodus_stpay_bit(e->t[i].status == STP_OK, (nodus_stpay_state_t)e->t[i].pay);
+}
+
+static void fmt_addr(const uint8_t ip[16], uint16_t port, char out[48]) {
+    static const uint8_t v4[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+    if (memcmp(ip, v4, sizeof(v4)) == 0)
+        snprintf(out, 48, "%u.%u.%u.%u:%u", (unsigned)ip[12], (unsigned)ip[13],
+                 (unsigned)ip[14], (unsigned)ip[15], (unsigned)port);
+    else
+        snprintf(out, 48, "[IPv6]:%u", (unsigned)port);
+}
+
+/* One line per member whose probe was OK and whose bit is 0 for the reason of
+ * the dial, so that a node's owner can be told why: the reason, and (when this
+ * validator dialed) the address, the record's number and the last failed code.
+ * Once per epoch, when no probe is outstanding any more. */
+static void pay_log(stp_epoch_t *e) {
+    if (!e->active || e->pay_logged) return;
+    e->pay_logged = true;
+    for (uint32_t i = 0; i < e->set->count; i++) {
+        const stp_target_t *t = &e->t[i];
+        char addr[48];
+        if (t->status != STP_OK ||
+            nodus_stpay_bit(true, (nodus_stpay_state_t)t->pay))
+            continue;
+        fmt_addr(t->pay_info.ip, t->pay_info.port, addr);
+        if (t->pay == NODUS_STPAY_NONE)
+            QGP_LOG_INFO(LOG_TAG, "storage member %.16s.. probe OK but bit 0 "
+                         "in epoch H=%llu: %s", t->peer_id,
+                         (unsigned long long)e->H,
+                         nodus_stpay_reason(NODUS_STPAY_NONE, 0));
+        else
+            QGP_LOG_INFO(LOG_TAG, "storage member %.16s.. probe OK but bit 0 "
+                         "in epoch H=%llu: %s (address %s, record %llu, last "
+                         "code %u)", t->peer_id, (unsigned long long)e->H,
+                         nodus_stpay_reason((nodus_stpay_state_t)t->pay,
+                                            t->pay_info.code),
+                         addr, (unsigned long long)t->pay_info.record_seq,
+                         (unsigned)t->pay_info.code);
+    }
+}
+
+/* the test seam's record lookup: the caller's numbers (0 = no record held) */
+typedef struct {
+    const char *const *ids;
+    const uint64_t    *seq;
+    size_t             n;
+} seam_look_t;
+
+static bool seam_seq(void *ctx, const char *peer_id, uint64_t *seq) {
+    const seam_look_t *l = (const seam_look_t *)ctx;
+    for (size_t i = 0; i < l->n; i++)
+        if (strcmp(l->ids[i], peer_id) == 0) {
+            if (l->seq[i] == 0) return false;
+            *seq = l->seq[i];
+            return true;
+        }
+    return false;
+}
+
+size_t nodus_witness_stprobe_test_bits(nodus_witness_t *w, uint64_t H, size_t n,
+                                       const char *const *peer_ids,
+                                       const bool *probe_ok,
+                                       const uint64_t *cur_seq, bool *bits_out) {
+    seam_look_t look;
+    stp_epoch_t e;
+    size_t ret = 0;
+    if (!w || !peer_ids || !probe_ok || !cur_seq || !bits_out || n == 0 ||
+        n > UINT32_MAX)
+        return 0;
+    struct nodus_stprobe_rt *rt = rt_get(w);
+    if (!rt) return 0;
+    memset(&e, 0, sizeof(e));
+    e.set = calloc(1, sizeof(*e.set));
+    e.t = calloc(n, sizeof(*e.t));
+    if (!e.set || !e.t) { free(e.set); free(e.t); return 0; }
+    e.set->count = (uint32_t)n;
+    e.H = H;
+    e.active = true;
+    for (size_t i = 0; i < n; i++) {
+        snprintf(e.t[i].peer_id, sizeof(e.t[i].peer_id), "%s", peer_ids[i]);
+        e.t[i].status = probe_ok[i] ? STP_OK : STP_FAIL;
+    }
+    look.ids = peer_ids;
+    look.seq = cur_seq;
+    look.n = n;
+    pay_close(rt->pay, &e, seam_seq, &look);   /* the very close the tick runs */
+    bool *ok = calloc(n, sizeof(*ok));
+    if (ok) {
+        report_bits(&e, ok);
+        memcpy(bits_out, ok, n * sizeof(*ok));
+        pay_log(&e);
+        free(ok);
+        ret = n;
+    }
+    free(e.set);
+    free(e.t);
+    return ret;
 }
 
 static void serve_request(nodus_witness_t *w, struct nodus_stprobe_rt *rt,
@@ -684,7 +999,9 @@ static void report_submit(nodus_witness_t *w, stp_epoch_t *e, uint64_t tip,
     e->last_try_tip = tip;
     e->last_ok = false;
     if (!ok || !node || !node->mem_ready) goto done;
-    for (uint32_t i = 0; i < n; i++) ok[i] = e->t[i].status == STP_OK;
+    /* plan 5.8 "The bit": a good probe AND an acknowledged dial of this
+     * validator in the same epoch (the evidence closed with the epoch) */
+    report_bits(e, ok);
     if (nodus_witness_storage_limits_at(w, e->H, &set_lim, &bm_lim) != 0 ||
         nodus_stprobe_report_call(e->H, e->seat, e->set->set_hash, ok, n,
                                   set_lim, call, &call_len) != 0 ||
@@ -790,7 +1107,11 @@ void nodus_witness_stprobe_tick(nodus_witness_t *w) {
         epoch_free(&rt->fin);
         rt->fin = rt->cur;
         memset(&rt->cur, 0, sizeof(rt->cur));
+        pay_close(rt->pay, &rt->fin, book_seq, w);   /* the evidence closes with the epoch */
     }
+    /* what is below the tip's epoch is closed or was never ours to report */
+    if (rt->pay && nodus_stprobe_epoch_for_tip(tip, E, &H) == 0)
+        nodus_stpay_drop_below(rt->pay, H);
     if (nodus_stprobe_epoch_for_tip(tip, E, &H) == 0 && !rt->cur.active &&
         (!rt->opened_any || H != rt->last_opened_H) &&
         (!rt->fin.active || H > rt->fin.H)) {
@@ -802,7 +1123,10 @@ void nodus_witness_stprobe_tick(nodus_witness_t *w) {
 
     /* the report waits until no probe of its epoch is still out */
     if (rt->fin.active) {
-        if (expire(&rt->fin, now, true) == 0) report_step(w, &rt->fin, tip);
+        if (expire(&rt->fin, now, true) == 0) {
+            pay_log(&rt->fin);
+            report_step(w, &rt->fin, tip);
+        }
         if (rt->fin.done) epoch_free(&rt->fin);
     }
 }
@@ -812,6 +1136,7 @@ void nodus_witness_stprobe_free(nodus_witness_t *w) {
     struct nodus_stprobe_rt *rt = w->stprobe;
     epoch_free(&rt->cur);
     epoch_free(&rt->fin);
+    nodus_stpay_free(rt->pay);
     free(rt);
     w->stprobe = NULL;
 }

@@ -1442,6 +1442,11 @@ static int plant_tip_block(sqlite3 *db, uint64_t height) {
  *     `nb2` validator entries, and key 1 — a genesis `validators` row,
  *     member of S(3E) with an ACTIVE registry row — stays validator-
  *     bonded (the flag is ORed);
+ *   - the reachability view (nodus_witness_p2p_is_storage_member, package 9):
+ *     K_C / K_D / K_S AND key 1 (a validator in S(3E)) are members; key 0 (a
+ *     validator outside the sets), K_R, K_P and K_Q are not. Single-line break:
+ *     `return b != NULL && b->storage;` -> `return b != NULL && b->storage &&
+ *     !b->validator;` in nodus_witness_p2p_is_storage_member (key 1 fails).
  *   - K_D's row RELEASED → K_D still bonded, set still `nb2 + 3`;
  *   - rolled back → the chain's set again (`nb`), key 1 validator-bonded.
  * The joins bump bonded_joined_total, which the rollback does not undo;
@@ -1538,6 +1543,32 @@ static int part2_storage(gfx_t *g, nodus_witness_p2p_t *B, int nb) {
           nodus_witness_p2p_is_validator_bonded(B, id1),
           "(2a''') storage-only members are NOT validator-bonded; key 1 "
           "(a validator and an S(H) member) stays validator-bonded");
+    {
+        /* the reachability service's view (light storage plan 5.8, package
+         * 9): a member of S(H) or S(H - E) is a member WHETHER OR NOT it is a
+         * validator too (key 1 must still be dialed back to be paid); a
+         * validator outside the sets (key 0) is not a member, and neither is
+         * an outside key. Order: the validators query adds key 1 first (as a
+         * validator), the storage set then ORs the member flag. */
+        char id0[CMT_P2P_ID_CAP];
+
+        CHECK(key_id(0, id0) == 0 && nodus_witness_p2p_is_validator_bonded(B, id0),
+              "(2a''') key 0 is a validator outside the sets");
+        CHECK(nodus_witness_p2p_is_storage_member(B, idc) &&
+              nodus_witness_p2p_is_storage_member(B, idd) &&
+              nodus_witness_p2p_is_storage_member(B, ids),
+              "(2a''') storage-only members are members for the reachability service");
+        CHECK(nodus_witness_p2p_is_storage_member(B, id1) &&
+              nodus_witness_p2p_is_validator_bonded(B, id1),
+              "(2a''') a validator that is in the frozen set is a member AND "
+              "validator-bonded");
+        CHECK(!nodus_witness_p2p_is_storage_member(B, id0) &&
+              !nodus_witness_p2p_is_storage_member(B, idr) &&
+              !nodus_witness_p2p_is_storage_member(B, idp) &&
+              !nodus_witness_p2p_is_storage_member(B, idq),
+              "(2a''') a validator outside the set, a key in no set, a set older "
+              "than H - E and a key with no registry row are not members");
+    }
     {
         /* the roster's view: the full set filtered by the validator flag */
         int n_val = 0, n_all = nodus_witness_p2p_bonded_count(B);

@@ -3941,6 +3941,17 @@ endif()
 # databases only; no environment.
 register_witness_test(test_storage_probe)
 
+# Light storage node, package 9 (plan docs/plans/approved/2026-12-23-light-
+# storage-node.md 5.8, §10 T16): a positive bit only after an acknowledged
+# dial of the validator in the same epoch — the evidence (nodus_stpay_*) and
+# the bit table, the codes, the epoch borders, a restart, a new record, the
+# queue by the module's own numbers, and the settlement with 8 equal
+# validators (2 that cannot dial: OK, 3: not OK). Pure: no database, no
+# socket, no file, no wait. Run with `ctest -R test_storage_payday_port`; the
+# real hosts' side is test_p2p_reach (S10, S12, S23).
+register_witness_test(test_storage_payday_port)
+target_compile_options(test_storage_payday_port PRIVATE -Wall -Wextra)
+
 # Storage package 1 — the moved pure storage functions, the trie proof
 # verification and full rebuild, the segment reader (test_storage_pure.c;
 # target defined before the Windows return above). No environment, no

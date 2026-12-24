@@ -53,6 +53,14 @@
  * cmt_p2p_addrbook_add_signed. A message of any other length or kind, or in
  * a wrong state, stops the peer.
  *
+ * The end of a dial for a member's mode-1 request is told to the embedder
+ * (policy `member_check`, `nodus_p2p_reach_check_t`: code, the committed
+ * height at the start and at the end of the dial, the record's sequence
+ * number). A witness keeps it as the evidence of the payment condition
+ * (plan 5.8 "When it stops holding", package 9; witness/
+ * nodus_witness_storage_reporter.h). The module itself decides nothing
+ * from it.
+ *
  * ── CALLER'S OBLIGATIONS ───────────────────────────────────────────────
  * Same thread as every other host call. `nodus_p2p_reach_enable` after
  * `nodus_p2p_host_init`; the host's own poll drives the pool and the
@@ -162,6 +170,27 @@ typedef struct {
     uint8_t  fp[NODUS_REACH_FP_LEN];           /* EV_RECORD                   */
 } nodus_p2p_reach_event_t;
 
+/** One dial of THIS node (a checker) for a member's mode-1 request, as the
+ *  embedder is told about it when the dial ends (policy `member_check`). It
+ *  is the only way the result of a member's check leaves the module; the
+ *  light storage plan's payment condition (5.8, package 9) reads it. Only
+ *  dials count: the connection the member already has with this node is
+ *  never reported here. */
+typedef struct {
+    char     peer_id[CMT_P2P_ID_CAP];   /* the member's ID (the one dialed)      */
+    nodus_p2p_reach_code_t code;        /* how the dial ended: 0, 1, 2 or 5      */
+    /** false: a committed height could not be read; the heights are 0 and the
+     *  result is no evidence for any epoch. */
+    bool     heights_known;
+    uint64_t dial_height;               /* committed height when the dial began  */
+    uint64_t end_height;                /* ... and when it ended                 */
+    /** Sequence number of the member's signed record the dial was made to
+     *  (the record held when the request arrived). */
+    uint64_t record_seq;
+    uint8_t  ip[NODUS_REACH_IP_LEN];    /* the address dialed (::ffff:a.b.c.d)   */
+    uint16_t port;
+} nodus_p2p_reach_check_t;
+
 /** What the embedder knows (NULL row = the neutral answer). */
 typedef struct {
     void *ctx;
@@ -175,6 +204,15 @@ typedef struct {
     /** The node's committed height; with `epoch_len` it gives the epoch and
      *  the repeat distance. NULL: epoch 0 forever, no repeats. */
     uint64_t (*height)(void *ctx);
+    /** The committed height by which a member's dial is stamped (its start and
+     *  its end, `nodus_p2p_reach_check_t`). Written to `*h`; false = it could
+     *  not be read. NULL: the `height` row. A witness gives the height the
+     *  storage reporter chooses its epoch by. */
+    bool (*check_height)(void *ctx, uint64_t *h);
+    /** A dial for a member's mode-1 request ended (also one whose request was
+     *  replaced or whose epoch ended meanwhile: the dial happened). NULL:
+     *  nothing is told. Called on the host's thread, inside a poll. */
+    void (*member_check)(void *ctx, const nodus_p2p_reach_check_t *c);
 } nodus_p2p_reach_policy_t;
 
 typedef struct {

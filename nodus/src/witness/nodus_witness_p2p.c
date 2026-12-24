@@ -11,6 +11,13 @@
  * (node/node.go and node/setup.go: how a node builds and starts its p2p
  * half; p2p/transport.go / switch.go: what a host must do for them).
  *
+ * Light storage plan 5.8 (package 9): the reachability service's two rows
+ * rr_check_height / rr_member_check hand the end of this validator's dial for
+ * a storage member's mode-1 request to the storage reporter
+ * (nodus_witness_stprobe_on_member_check), stamped with the committed height
+ * the reporter chooses its epoch by. That evidence is what gives a member a
+ * positive bit; the member's own connection to this node counts for nothing.
+ *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -67,6 +74,12 @@ typedef struct {
      * false: ONLY a member of the frozen storage set S(H) or S(H − E)
      * (cap-exempt, nothing else — nodus_witness_p2p_is_validator_bonded). */
     bool    validator;
+    /* true: the key is a member of the frozen storage set S(H) or S(H − E),
+     * whether or not it is also a validator (a key in both is a validator
+     * for admission and a member for the reachability service: a validator
+     * that is a storage member must still be dialed back to be paid, light
+     * storage plan 5.8, package 9). */
+    bool    storage;
 } p2p_bonded_t;
 
 /** The largest StatusResponse `bs_receive` keeps before the lane is live:
@@ -268,7 +281,8 @@ static const p2p_bonded_t *bonded_find(const nodus_witness_p2p_t *p,
  * both a storage-set member and a validator / committee member is a validator
  * whatever the add order. */
 static void bonded_add(p2p_bonded_t **set, int *n, int *cap,
-                       const uint8_t pk[NODUS_PK_BYTES], bool validator)
+                       const uint8_t pk[NODUS_PK_BYTES], bool validator,
+                       bool storage)
 {
     char id[CMT_P2P_ID_CAP];
     int i;
@@ -279,6 +293,7 @@ static void bonded_add(p2p_bonded_t **set, int *n, int *cap,
     for (i = 0; i < *n; i++) {
         if (strcmp((*set)[i].id, id) == 0) {
             (*set)[i].validator = (*set)[i].validator || validator;
+            (*set)[i].storage = (*set)[i].storage || storage;
             return;
         }
     }
@@ -295,6 +310,7 @@ static void bonded_add(p2p_bonded_t **set, int *n, int *cap,
     memcpy((*set)[*n].id, id, sizeof(id));
     memcpy((*set)[*n].pk, pk, NODUS_PK_BYTES);
     (*set)[*n].validator = validator;
+    (*set)[*n].storage = storage;
     (*n)++;
 }
 
@@ -308,7 +324,7 @@ static void bonded_add_committee(nodus_witness_p2p_t *p, p2p_bonded_t **set,
 
     if (nodus_committee_get_for_block_alloc(p->w, height, &cm, &k) == 0) {
         for (i = 0; i < k; i++) {
-            bonded_add(set, n, cap, cm[i].pubkey, true);
+            bonded_add(set, n, cap, cm[i].pubkey, true, false);
         }
     }
     free(cm);
@@ -360,7 +376,8 @@ static void bonded_add_storage_set(nodus_witness_p2p_t *p, p2p_bonded_t **set,
         if (rc == SQLITE_ROW) {
             if (sqlite3_column_bytes(st, 0) == NODUS_PK_BYTES) {
                 bonded_add(set, n, cap,
-                           (const uint8_t *)sqlite3_column_blob(st, 0), false);
+                           (const uint8_t *)sqlite3_column_blob(st, 0), false,
+                           true);
             }
         } else if (rc == SQLITE_DONE) {
             if (!p->storage_orphan_warned) {
@@ -463,7 +480,8 @@ void nodus_witness_p2p_refresh_bonded(nodus_witness_p2p_t *p)
         while (sqlite3_step(st) == SQLITE_ROW) {
             if (sqlite3_column_bytes(st, 0) == NODUS_PK_BYTES) {
                 bonded_add(&nb, &n_new, &cap_new,
-                           (const uint8_t *)sqlite3_column_blob(st, 0), true);
+                           (const uint8_t *)sqlite3_column_blob(st, 0), true,
+                           false);
             }
         }
         sqlite3_finalize(st);
@@ -541,6 +559,13 @@ static void bonded_maybe_refresh(nodus_witness_p2p_t *p)
 bool nodus_witness_p2p_is_bonded(nodus_witness_p2p_t *p, const char *id)
 {
     return p != NULL && bonded_find(p, id) != NULL;
+}
+
+bool nodus_witness_p2p_is_storage_member(nodus_witness_p2p_t *p, const char *id)
+{
+    const p2p_bonded_t *b = p != NULL ? bonded_find(p, id) : NULL;
+
+    return b != NULL && b->storage;
 }
 
 bool nodus_witness_p2p_is_validator_bonded(nodus_witness_p2p_t *p, const char *id)
@@ -633,14 +658,14 @@ static bool h_is_bonded(void *ctx, const char *id)
 }
 
 /* The reachability check's rows (nodus_p2p_reach.h): a storage member is a
- * bonded identity that is no validator (the frozen set(H) / set(H - E),
- * refresh_bonded above); a checker is a validator; the height is the tip of
- * the last bonded-set refresh (it follows the committed tip every poll). */
+ * bonded identity in the frozen set(H) / set(H - E) (refresh_bonded above),
+ * also when it is a validator as well: such a node is probed like any member
+ * and must be dialed back like any member, so it asks and is answered as one.
+ * A checker is a validator; the height is the tip of the last bonded-set
+ * refresh (it follows the committed tip every poll). */
 static bool rr_is_member(void *ctx, const char *id)
 {
-    const p2p_bonded_t *b = bonded_find((const nodus_witness_p2p_t *)ctx, id);
-
-    return b != NULL && !b->validator;
+    return nodus_witness_p2p_is_storage_member((nodus_witness_p2p_t *)ctx, id);
 }
 
 static bool rr_is_checker(void *ctx, const char *id)
@@ -651,6 +676,31 @@ static bool rr_is_checker(void *ctx, const char *id)
 static uint64_t rr_height(void *ctx)
 {
     return ((const nodus_witness_p2p_t *)ctx)->bonded_tip;
+}
+
+/* The payment condition (light storage plan 5.8, package 9): the end of a
+ * dial for a member's mode-1 request goes to the storage reporter as
+ * evidence. The dial's start and end are stamped with this validator's own
+ * committed height read the way the reporter reads it for its epoch
+ * (nodus_witness_v2_tip_height), not with the bonded-set height above, which
+ * is the tip of the last refresh and can lag by a poll. */
+static bool rr_check_height(void *ctx, uint64_t *h)
+{
+    nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
+
+    return p->w != NULL && nodus_witness_v2_tip_height(p->w, h) == 0;
+}
+
+static void rr_member_check(void *ctx, const nodus_p2p_reach_check_t *c)
+{
+    nodus_witness_p2p_t *p = (nodus_witness_p2p_t *)ctx;
+
+    if (p->w != NULL) {
+        nodus_witness_stprobe_on_member_check(p->w, c->peer_id, (uint8_t)c->code,
+                                              c->heights_known, c->dial_height,
+                                              c->end_height, c->record_seq, c->ip,
+                                              c->port);
+    }
 }
 
 static int h_bonded_count(void *ctx)
@@ -2972,6 +3022,8 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
         rc.policy.is_member = rr_is_member;
         rc.policy.is_checker = rr_is_checker;
         rc.policy.height = rr_height;
+        rc.policy.check_height = rr_check_height;
+        rc.policy.member_check = rr_member_check;
         rc.epoch_len = (uint64_t)DNAC_EPOCH_LENGTH;
         rc.checker = true;
         rc.pay_data = true;
@@ -3138,7 +3190,8 @@ void nodus_witness_p2p_poll(nodus_witness_p2p_t *p, int timeout_ms)
     bonded_maybe_refresh(p);
     nodus_p2p_host_own_record_check(&p->host);
     /* A storage member asks every connected validator once per epoch
-     * (mode 1, plan 5.8); it does not use the answers here (package 9). */
+     * (mode 1, plan 5.8); a validator takes the end of its dial as the
+     * evidence of the member's bit (rr_member_check, package 9). */
     if (rr_is_member(p, p->host.self_id)) {
         nodus_p2p_reach_epoch_tick(&p->host);
     }
@@ -3184,6 +3237,13 @@ bool nodus_witness_p2p_peer_id_at(const nodus_witness_p2p_t *p, int i,
 bool nodus_witness_p2p_has_peer(const nodus_witness_p2p_t *p, const char *peer_id)
 {
     return p != NULL && nodus_p2p_host_has_peer(&p->host, peer_id);
+}
+
+bool nodus_witness_p2p_member_record_seq(const nodus_witness_p2p_t *p,
+                                         const char *peer_id, uint64_t *seq)
+{
+    return p != NULL && peer_id != NULL && seq != NULL && p->host.book != NULL &&
+           cmt_p2p_addrbook_record(p->host.book, peer_id, seq) != NULL;
 }
 
 bool nodus_witness_p2p_peer_has_channel(const nodus_witness_p2p_t *p,

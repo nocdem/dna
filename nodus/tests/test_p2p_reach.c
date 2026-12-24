@@ -108,6 +108,16 @@
  *      connection.
  *  S13 A REQUEST of 35 bytes and a NOTICE nobody asked for each stop the peer
  *      that sent them.
+ *  S23 (package 9) Five members, each with a record naming its own address,
+ *      ask one checker in mode 1 at once: all five are dialed and answered
+ *      0, and the end of each dial is handed to the embedder (policy
+ *      `member_check`) once, with code 0, the record's number 30, the address
+ *      dialed and both heights read through the `check_height` row. S1 shows a
+ *      mode-0 check hands nothing over; S10 one reached dial (code 0, record
+ *      1); S12 the failed dials (code 1, record 3, three of them), six dials
+ *      in all for the member, and the refused seventh (code 4, no dial) is not
+ *      handed over. The rows are the test's own (`pol_check_height` gives
+ *      g_height + 1000, so a stamp read from the `height` row would fail).
  *  Repeat distance: epoch 24 blocks, so 6; heights are the test's own
  *  (policy row) and only rise, epoch 4 = 96..119.
  *
@@ -145,6 +155,17 @@
  *   S17 nodus_p2p_reach_epoch_tick: replace `a->asked_epoch != epoch` with
  *       `true`.
  *   S13 nodus_p2p_host.c reach_receive: delete the stop-peer call.
+ *   S10/S12/S23 nodus_p2p_reach.c svc_checker_done: change
+ *       `if (q->mode == NODUS_REACH_MODE_RECORD && q->member) {` to
+ *       `if (0) {` (nothing is handed over); or in report_member_check change
+ *       `c.record_seq = q->rec_seq;` to `c.record_seq = 0;` (S10, S23: the
+ *       record's number); or in svc_tick change
+ *       `q->dial_h_ok = stamp_height(r, &q->dial_h);` to `q->dial_h_ok = true;`
+ *       (S10, S23: the start height is 0).
+ *   S1  svc_checker_done: change `q->mode == NODUS_REACH_MODE_RECORD && q->member`
+ *       to `q->mode == NODUS_REACH_MODE_RECORD` (a stranger's mode-1 dial would
+ *       be handed over; S1 itself is mode 0, so for S1 delete the mode test
+ *       too: `if (1) {`).
  *
  * ── PARAMETERS ─────────────────────────────────────────────────────────
  * Release or ASan/UBSan build, no flag. allow_duplicate_ip off, PEX off
@@ -687,6 +708,33 @@ static bool g_is_member[NNODES];
 static bool g_is_checker[NNODES];
 static uint64_t g_height = 96;               /* epoch 4 = 96..119 */
 
+/* The rows of package 9 (light storage plan 5.8): the end of a dial for a
+ * member's mode-1 request. pol_check_height stamps with g_height + CHECK_BASE,
+ * a different number than the `height` row gives, so that the cases show which
+ * row the stamps come from. Every call is recorded (any host); new_case clears
+ * the list. */
+#define CHECK_BASE 1000
+#define MC_CAP     64
+static nodus_p2p_reach_check_t g_mc[MC_CAP];
+static int g_mc_n;
+static int g_check_height_calls;
+
+static bool pol_check_height(void *ctx, uint64_t *h)
+{
+    (void)ctx;
+    g_check_height_calls++;
+    *h = g_height + CHECK_BASE;
+    return true;
+}
+
+static void pol_member_check(void *ctx, const nodus_p2p_reach_check_t *c)
+{
+    (void)ctx;
+    if (g_mc_n < MC_CAP) {
+        g_mc[g_mc_n++] = *c;
+    }
+}
+
 static int idx_of(const char *id)
 {
     int i;
@@ -811,6 +859,8 @@ static int svc_build(int i, const char *root, const uint8_t chain[32],
         rcfg.policy.is_member = pol_member;
         rcfg.policy.is_checker = pol_checker;
         rcfg.policy.height = pol_height;
+        rcfg.policy.check_height = pol_check_height;
+        rcfg.policy.member_check = pol_member_check;
         rcfg.epoch_len = SVC_EPOCH_LEN;
         rcfg.checker = true;
         rcfg.pay_data = s->pay;
@@ -950,10 +1000,40 @@ static void new_case(void)
     int i;
 
     reset_events();
+    g_mc_n = 0;
     for (i = 0; i < NNODES; i++) {
         g_max_windows[i] = 0;
         g_max_slots[i] = 0;
     }
+}
+
+/* How many member-check rows name `who` with this code (-1: any) and record
+ * number (0: any). */
+static int mc_count(int who, int code, uint64_t seq)
+{
+    int i, n = 0;
+
+    for (i = 0; i < g_mc_n; i++) {
+        if (strcmp(g_mc[i].peer_id, N[who].sid) == 0 &&
+            (code < 0 || (int)g_mc[i].code == code) &&
+            (seq == 0 || g_mc[i].record_seq == seq)) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* The row of `who` that is the nth (0-based) of its dials. */
+static const nodus_p2p_reach_check_t *mc_nth(int who, int n)
+{
+    int i;
+
+    for (i = 0; i < g_mc_n; i++) {
+        if (strcmp(g_mc[i].peer_id, N[who].sid) == 0 && n-- == 0) {
+            return &g_mc[i];
+        }
+    }
+    return NULL;
 }
 
 /* A fixed number of passes of every host (nothing is waited FOR: used to
@@ -1234,6 +1314,8 @@ static int run_service(const char *root, const uint8_t chain[32])
     CHECK(count_fds() == fd_svc, "S1: no descriptor left");
     CHECK(N[SA].h.t.n_inbound == base_inb && N[SA].h.t.conns.n == base_conns,
           "S1: A's ordinary side did not move");
+    CHECK(g_mc_n == 0 && g_check_height_calls == 0,
+          "S1: a mode-0 check hands nothing over (the payment evidence is mode 1 only)");
 
     /* ── S3: a stranger is served once in 60 s: busy ── */
     new_case();
@@ -1490,6 +1572,18 @@ static int run_service(const char *root, const uint8_t chain[32])
         CHECK(ev != NULL && ev->port == N[SR].port && memcmp(ev->ip, rip, 16) == 0,
               "S10: the answer carries the observed IP and the record's port");
     }
+    {   /* package 9: the end of the dial reaches the embedder, once, stamped */
+        const nodus_p2p_reach_check_t *mc = mc_nth(SR, 0);
+
+        CHECK(g_mc_n == 1 && mc != NULL && mc_count(SR, -1, 0) == 1,
+              "S10: exactly one member-check row, for R");
+        CHECK(mc->code == NODUS_P2P_REACH_REACHED && mc->heights_known &&
+              mc->record_seq == 1 && mc->port == N[SR].port,
+              "S10: code 0, heights known, the record's number and port");
+        CHECK(mc->dial_height == g_height + CHECK_BASE &&
+              mc->end_height == g_height + CHECK_BASE && g_check_height_calls >= 2,
+              "S10: stamped by the check_height row at the start and at the end");
+    }
 
     /* ── S11: R2 does not pay the dial data: refused, no dial ── */
     new_case();
@@ -1568,6 +1662,9 @@ static int run_service(const char *root, const uint8_t chain[32])
     spin(300);
     CHECK(ev_count(SR, NODUS_P2P_REACH_EV_ANSWER, 1, 0, SB) == 3,
           "S12: at most 3 dials for one recorded address in an epoch");
+    CHECK(mc_count(SR, 1, 3) == 3 && g_mc_n == 3 &&
+          mc_nth(SR, 0)->heights_known && mc_nth(SR, 2)->heights_known,
+          "S12: each of the three failed dials is handed over (code 1, record 3)");
     nodus_p2p_reach_stats(&N[SB].h, &st);
     CHECK(st.requests == 0, "S12: the request is gone after the third");
     /* three more dials, each for a NEW record (a new request): 6 in all */
@@ -1592,6 +1689,9 @@ static int run_service(const char *root, const uint8_t chain[32])
         want[0].min = 1;
         CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL),
               "S12: the 7th dial in the epoch is refused");
+        spin(100);
+        CHECK(g_mc_n == 6 && mc_count(SR, -1, 0) == 6 && mc_count(SR, 4, 0) == 0,
+              "S12: six dials handed over; the refused request (code 4, no dial) is not evidence");
     }
     /* a new epoch: the member's counters are fresh, and a request waiting
      * for its repeat is dropped when ITS epoch ends */
@@ -1617,6 +1717,61 @@ static int run_service(const char *root, const uint8_t chain[32])
     CHECK(ev_count(SR, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 1,
           "S12: and never dialed again");
     CHECK(drive(all_mask(), pred_all_quiet, NULL, NULL, NULL), "S12: pools free");
+
+    /* ── S23: package 9, a small number of members ask one checker at once:
+     *         every one is dialed in the epoch and every end is handed over
+     *         with the record's number and heights (plan T16 "all members ask
+     *         at once"; the 1024 are a calculation, test_storage_payday_port).
+     *         Each record names the member's OWN address, so no dial data. ── */
+    new_case();
+    {
+        static const int who[5] = { SF, SG, SH, SR, SR2 };
+        const char *saved_ip = g_rec_ip;
+        const uint64_t h0 = g_height;
+        int k;
+
+        g_is_member[SF] = g_is_member[SG] = g_is_member[SH] = true;
+        for (k = 0; k < 5; k++) {
+            const char *why;
+
+            g_rec_ip = N[who[k]].ipstr;
+            why = inject_record(SB, who[k], N[who[k]].port, 30, chain);
+            CHECK(why == NULL, why);
+        }
+        g_rec_ip = saved_ip;
+        for (k = 0; k < 5; k++) {
+            CHECK(nodus_p2p_reach_ask(&N[who[k]].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0,
+                                      NULL) == 0, "S23: a member asks in mode 1");
+        }
+        memset(want, 0, sizeof(want));
+        for (k = 0; k < 5; k++) {
+            want[k].node = who[k];
+            want[k].kind = NODUS_P2P_REACH_EV_ANSWER;
+            want[k].code = 0;
+            want[k].peer = SB;
+            want[k].min = 1;
+        }
+        want[5].node = -1;
+        w2.quiet = false;
+        CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL),
+              "S23: all five are dialed and answered code 0");
+        spin(100);
+        CHECK(g_mc_n == 5, "S23: five dials handed over, no more");
+        for (k = 0; k < 5; k++) {
+            const nodus_p2p_reach_check_t *mc = mc_nth(who[k], 0);
+            uint8_t ip16[NODUS_REACH_IP_LEN];
+
+            CHECK(mc != NULL && mc_count(who[k], 0, 30) == 1,
+                  "S23: one code-0 row for each, with the record's number");
+            ip16_of(&N[who[k]].ip, ip16);
+            CHECK(mc->heights_known && mc->dial_height == h0 + CHECK_BASE &&
+                  mc->end_height == h0 + CHECK_BASE && mc->port == N[who[k]].port &&
+                  memcmp(mc->ip, ip16, NODUS_REACH_IP_LEN) == 0,
+                  "S23: stamped, the address dialed is the member's record");
+        }
+        g_is_member[SF] = g_is_member[SG] = g_is_member[SH] = false;
+        CHECK(drive(all_mask(), pred_all_quiet, NULL, NULL, NULL), "S23: pools free");
+    }
 
     /* ── S14: an asker refuses more than 100 000 bytes of dial data ── */
     new_case();

@@ -128,6 +128,9 @@ typedef struct {
     bool          amplify;        /* dip != obs: dial data first             */
     uint32_t      got;
     uint64_t      repeat_at;
+    uint64_t      rec_seq;        /* mode 1: seq of the record it dials to   */
+    uint64_t      dial_h;         /* committed height when the dial began    */
+    bool          dial_h_ok;      /* ... and it could be read                */
 } req_t;
 
 typedef struct {
@@ -1040,6 +1043,18 @@ static uint64_t cur_epoch(const nodus_p2p_reach_t *r)
     return r->cfg.epoch_len != 0 ? cur_height(r) / r->cfg.epoch_len : 0;
 }
 
+/* The committed height a member's dial is stamped with (policy
+ * `check_height`, else `height`). false = it could not be read. */
+static bool stamp_height(const nodus_p2p_reach_t *r, uint64_t *h)
+{
+    if (r->cfg.policy.check_height != NULL) {
+        *h = 0;
+        return r->cfg.policy.check_height(r->cfg.policy.ctx, h);
+    }
+    *h = cur_height(r);
+    return true;
+}
+
 /* floor(E / 4) blocks (plan 5.8: 180 at E = 720, 3 at E = 15); 0 = none. */
 static uint64_t repeat_distance(const nodus_p2p_reach_t *r)
 {
@@ -1183,6 +1198,7 @@ static int svc_on_request(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
     bool member, strict = r->h->cfg.addr_book_strict;
     cmt_p2p_ip_t obs, dip;
     uint16_t dport;
+    uint64_t rec_seq = 0;
     cmt_p2p_netaddr_t na;
     req_t *q, *old;
     int i, others = 0;
@@ -1206,7 +1222,7 @@ static int svc_on_request(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
         cmt_p2p_addr_rec_t rr;
 
         if (member && r->h->book != NULL) {
-            rec = cmt_p2p_addrbook_record(r->h->book, peer, NULL);
+            rec = cmt_p2p_addrbook_record(r->h->book, peer, &rec_seq);
         }
         if (rec == NULL ||
             cmt_p2p_addr_rec_parse(rec, CMT_P2P_ADDR_REC_SIZE, &rr) != CMT_OK) {
@@ -1263,6 +1279,7 @@ static int svc_on_request(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
     q->obs = obs;
     q->dip = dip;
     q->dport = dport;
+    q->rec_seq = rec_seq;
     q->amplify = !cmt_p2p_ip_equal(&dip, &obs);
     if (pt != NULL) {
         pt->t = now;
@@ -1806,6 +1823,32 @@ static void svc_asker_done(nodus_p2p_reach_t *r, const char *checker,
     }
 }
 
+/* The end of a dial for a member's mode-1 request goes to the embedder
+ * (header, policy `member_check`): the code, the committed height at its
+ * start and now, the record's sequence number. */
+static void report_member_check(nodus_p2p_reach_t *r, const req_t *q,
+                                nodus_p2p_reach_code_t code)
+{
+    nodus_p2p_reach_check_t c;
+
+    if (r->cfg.policy.member_check == NULL) {
+        return;
+    }
+    memset(&c, 0, sizeof(c));
+    snprintf(c.peer_id, sizeof(c.peer_id), "%s", q->peer);
+    c.code = code;
+    c.heights_known = q->dial_h_ok && stamp_height(r, &c.end_height);
+    if (c.heights_known) {
+        c.dial_height = q->dial_h;
+    } else {
+        c.end_height = 0;
+    }
+    c.record_seq = q->rec_seq;
+    ip_to16(&q->dip, c.ip);
+    c.port = q->dport;
+    r->cfg.policy.member_check(r->cfg.policy.ctx, &c);
+}
+
 /* A dial of this node ended: the answer goes to the asker; a failed dial
  * may be repeated. */
 static void svc_checker_done(nodus_p2p_reach_t *r, const cmt_p2p_netaddr_t *addr,
@@ -1821,6 +1864,9 @@ static void svc_checker_done(nodus_p2p_reach_t *r, const cmt_p2p_netaddr_t *addr
             !cmt_p2p_ip_equal(&q->dip, &addr->ip) || q->dport != addr->port) {
             continue;
         }
+        if (q->mode == NODUS_REACH_MODE_RECORD && q->member) {
+            report_member_check(r, q, code);   /* also if superseded: it was dialed */
+        }
         if (q->superseded) {
             if (q->gone || req_of_peer(r, q->peer) != NULL) {
                 q->used = false;
@@ -1832,7 +1878,8 @@ static void svc_checker_done(nodus_p2p_reach_t *r, const cmt_p2p_netaddr_t *addr
         }
         send_answer(r, q, (uint8_t)code, q->dport);
         if (q->mode == NODUS_REACH_MODE_RECORD && q->member) {
-            /* 5.11 item 5: logged, not used */
+            /* the line stays; the result itself went to the embedder above
+             * (package 9: the payment evidence) */
             QGP_LOG_INFO(LOG_TAG, "mode-1 check of member %s epoch %llu: code %d",
                          q->peer, (unsigned long long)q->epoch, (int)code);
         }
@@ -2010,6 +2057,9 @@ static void svc_tick(nodus_p2p_reach_t *r, int64_t now)
             continue;
         }
         quota_count(qt, q);
+        if (q->mode == NODUS_REACH_MODE_RECORD && q->member) {
+            q->dial_h_ok = stamp_height(r, &q->dial_h);   /* only these are reported */
+        }
         q->st = R_DIALING;
         dialing[cls]++;
     }

@@ -16,6 +16,13 @@
  * outbound handshakes never share a queue), P4 (persistent peers dialed on
  * every start; persisted address book; own record pushed), P5.
  *
+ * Light storage plan 5.8 (package 9): a validator's dial for a storage
+ * member's mode-1 check is evidence for that member's bit in the storage
+ * report (nodus_witness_storage_reporter.h "THE BIT"). This module gives the
+ * reach service the rows that deliver it, and the record sequence number
+ * (`nodus_witness_p2p_member_record_seq`) against which the reporter closes
+ * the evidence of an epoch.
+ *
  * ── WHAT THE HOST IS ───────────────────────────────────────────────────
  * The shared/dnac p2p layer is socket-free, clock-free and thread-free:
  * it is DRIVEN. This module is what drives it on a live node. Since the
@@ -366,6 +373,13 @@ bool nodus_witness_p2p_peer_id_at(const nodus_witness_p2p_t *p, int i,
                                   char out[CMT_P2P_ID_CAP]);
 /** Whether `peer_id` is in the switch's peer set now (a connected peer). */
 bool nodus_witness_p2p_has_peer(const nodus_witness_p2p_t *p, const char *peer_id);
+/** The sequence number of the signed address record the address book holds
+ *  for `peer_id` now (the record a mode-1 check dials to). The storage
+ *  reporter closes the dial evidence of an epoch against it (light storage
+ *  plan 5.8, package 9: a newer record cancels the evidence). @return false
+ *  when no record is held. */
+bool nodus_witness_p2p_member_record_seq(const nodus_witness_p2p_t *p,
+                                         const char *peer_id, uint64_t *seq);
 /** Whether the connected peer `peer_id` advertises channel `ch` in its
  *  NodeInfo (cmt_p2p_peer.c peer_has_channel: a send on a channel the peer
  *  does not list is refused). False for an unknown peer. */
@@ -429,6 +443,11 @@ bool nodus_witness_p2p_is_bonded(nodus_witness_p2p_t *p, const char *id);
  *  The 4001
  *  `dnac_roster` list and the 0x71 approval gate use this. */
 bool nodus_witness_p2p_is_validator_bonded(nodus_witness_p2p_t *p, const char *id);
+/** `id` is bonded AND a member of the frozen storage set S(H) or S(H − E), a
+ *  validator as well or not. The reachability service answers such an
+ *  identity as a member (never busy, mode 1) and the identity asks every
+ *  validator once per epoch (light storage plan 5.8, package 9). */
+bool nodus_witness_p2p_is_storage_member(nodus_witness_p2p_t *p, const char *id);
 int  nodus_witness_p2p_bonded_count(nodus_witness_p2p_t *p);
 /** The FULL bonded set, sorted by ID: the i-th entry's ID and chain
  *  pubkey. A caller that wants only the validator subset (the
