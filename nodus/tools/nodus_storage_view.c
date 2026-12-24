@@ -1,0 +1,1112 @@
+/**
+ * @file nodus_storage_view.c
+ * @brief See nodus_storage_view.h.
+ *
+ * Copyright (c) 2026 nocdem
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "nodus_storage_view.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#define GLYPH_OK    "\xe2\x9c\x93"      /* check mark   */
+#define GLYPH_DOWN  "\xe2\x86\x93"      /* down arrow   */
+#define GLYPH_DOTS  "\xe2\x80\xa6"      /* ellipsis     */
+#define GLYPH_BANG  "!"
+
+/* ── small writers ───────────────────────────────────────────────────── */
+
+#define SETF(dst, ...) snprintf((dst), sizeof(dst), __VA_ARGS__)
+
+static void para(nsv_view_t *v, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+
+static void para(nsv_view_t *v, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (v->n_paras >= NSV_PARAS) return;
+    va_start(ap, fmt);
+    vsnprintf(v->paras[v->n_paras], sizeof(v->paras[0]), fmt, ap);
+    va_end(ap);
+    v->n_paras++;
+}
+
+static void button(nsv_view_t *v, nsv_act_t act, const char *label, int enabled,
+                   int primary)
+{
+    nsv_button_t *b;
+
+    if (v->n_buttons >= NSV_BUTTONS) return;
+    b = &v->buttons[v->n_buttons++];
+    b->act = act;
+    SETF(b->label, "%s", label);
+    b->enabled = enabled;
+    b->primary = primary;
+}
+
+static void add_row(nsv_view_t *v, const char *label, const char *value, int tone)
+{
+    nsv_row_t *r;
+
+    if (v->n_rows >= NSV_ROWS) return;
+    r = &v->rows[v->n_rows++];
+    SETF(r->label, "%s", label);
+    SETF(r->value, "%s", value);
+    r->tone = tone;
+}
+
+static void add_need(nsv_view_t *v, const char *label, const char *value, int tone)
+{
+    nsv_row_t *r;
+
+    if (v->n_need >= 4) return;
+    r = &v->need[v->n_need++];
+    SETF(r->label, "%s", label);
+    SETF(r->value, "%s", value);
+    r->tone = tone;
+}
+
+static void lamp(nsv_view_t *v, nsv_lamp_t l, const char *glyph)
+{
+    v->lamp = l;
+    SETF(v->lamp_glyph, "%s", glyph);
+}
+
+static void tray(nsv_view_t *v, nsv_tray_t colour, const char *head)
+{
+    v->tray = colour;
+    SETF(v->tray_head, "%s", head);
+    SETF(v->tray_tip, "Nodus Storage: %s", head);
+}
+
+/* ── numbers and times ───────────────────────────────────────────────── */
+
+void nsv_group_number(uint64_t n, char *out, size_t cap)
+{
+    char   digits[24], tmp[40];
+    size_t nd = 0, o = 0;
+
+    do { digits[nd++] = (char)('0' + n % 10); n /= 10; } while (n != 0);
+    for (size_t i = 0; i < nd && o + 2 < sizeof(tmp); i++) {
+        if (i != 0 && (nd - i) % 3 == 0) tmp[o++] = ' ';
+        tmp[o++] = digits[nd - 1 - i];
+    }
+    tmp[o] = '\0';
+    snprintf(out, cap, "%s", tmp);
+}
+
+void nsv_short_fp(const char *hex, char *out, size_t cap)
+{
+    size_t n = hex != NULL ? strlen(hex) : 0;
+
+    if (n < 9) snprintf(out, cap, "%s", hex != NULL ? hex : "");
+    else snprintf(out, cap, "%.4s\xe2\x80\xa6%s", hex, hex + n - 4);
+}
+
+static const char *unit(long long n, const char *one, const char *many)
+{
+    return n == 1 ? one : many;
+}
+
+void nsv_duration_text(int64_t s, int approx, char *out, size_t cap)
+{
+    long long v;
+
+    if (s < 0) s = 0;
+    if (approx) {
+        if (s < 60) { snprintf(out, cap, "less than a minute"); return; }
+        if (s < 90 * 60) {
+            v = (long long)((s + 150) / 300) * 5;           /* nearest 5 min */
+            if (v < 5) v = 5;
+            snprintf(out, cap, "about %lld minutes", v);
+        } else if (s < 48 * 3600) {
+            v = (long long)((s + 1800) / 3600);
+            snprintf(out, cap, "about %lld hours", v);
+        } else {
+            v = (long long)((s + 43200) / 86400);
+            snprintf(out, cap, "about %lld days", v);
+        }
+        return;
+    }
+    if (s < 60) {
+        snprintf(out, cap, "%lld %s", (long long)s, unit((long long)s, "second", "seconds"));
+    } else if (s < 3600) {
+        v = (long long)(s / 60);
+        snprintf(out, cap, "%lld %s", v, unit(v, "minute", "minutes"));
+    } else if (s < 6 * 3600) {
+        long long h = (long long)(s / 3600), m = (long long)((s % 3600) / 60);
+
+        if (m == 0) snprintf(out, cap, "%lld %s", h, unit(h, "hour", "hours"));
+        else snprintf(out, cap, "%lld %s %lld %s", h, unit(h, "hour", "hours"), m,
+                      unit(m, "minute", "minutes"));
+    } else if (s < 48 * 3600) {
+        v = (long long)(s / 3600);
+        snprintf(out, cap, "%lld hours", v);
+    } else {
+        v = (long long)(s / 86400);
+        snprintf(out, cap, "%lld days", v);
+    }
+}
+
+void nsv_closed_cost(int64_t closed_since, int64_t now, uint32_t files_assigned,
+                     nsv_closed_cost_t *out)
+{
+    int64_t move = (int64_t)NSV_FILES_MOVE_EPOCHS * NSV_EPOCH_S;
+
+    memset(out, 0, sizeof(*out));
+    out->closed_for_s = now > closed_since ? now - closed_since : 0;
+    out->keep_left_s = out->closed_for_s < move ? move - out->closed_for_s : 0;
+    out->back_to_pay_s = ((int64_t)NSV_FILES_MOVE_EPOCHS + NSV_SKIP_EPOCHS +
+                          (int64_t)files_assigned) * NSV_EPOCH_S;
+}
+
+int nsv_recheck_wait_s(const nsv_facts_t *f)
+{
+    int64_t w;
+
+    if (!f->check_have || !f->check_too_soon) return 0;
+    w = f->check_done_unix + NSV_RECHECK_S - f->now;
+    if (w < 0) return 0;
+    return w > NSV_RECHECK_S ? NSV_RECHECK_S : (int)w;
+}
+
+int nsv_node_should_start(const nsv_start_gate_t *g)
+{
+    return g->set_up && (g->registered || g->signed_) && !g->quitting &&
+           !g->start_failed && !g->job_running && !g->pending && !g->run_exists;
+}
+
+void nsv_facts_init(nsv_facts_t *f)
+{
+    memset(f, 0, sizeof(*f));
+    snprintf(f->drive, sizeof(f->drive), "C");
+}
+
+/* ── the words of the result codes ───────────────────────────────────── */
+
+static const nsv_words_t k_rc[NLCMD_RC_COUNT] = {
+    [NLCMD_OK] = { "Done.", "Nothing is wrong.", "Nothing more to do." },
+    [NLCMD_ALREADY_SET_UP] = {
+        "This computer was set up before.",
+        "Your key and your files are as they were.", "You can go on." },
+    [NLCMD_REACHABLE] = {
+        "Your port is open.",
+        "Other computers can fetch files from yours.",
+        "You can connect your wallet now." },
+    [NLCMD_NOT_REACHABLE] = {
+        "Nobody can reach this computer yet.",
+        "Other computers cannot fetch files from yours, so it could not earn "
+        "anything.",
+        "Open your router's page and forward the port as shown, then check "
+        "again." },
+    [NLCMD_NOT_ENOUGH_ANSWERS] = {
+        "The check could not tell.",
+        "Too few Nodus nodes answered. This says nothing about your port.",
+        "Wait a minute and check again. If it keeps happening, check your "
+        "internet connection." },
+    [NLCMD_STOPPED] = {
+        "Stopped.", "Nothing was changed by stopping.",
+        "Start it again when you like." },
+    [NLCMD_E_ARGS] = {
+        "Something inside the program went wrong.", "Nothing was done.",
+        "Close the program and start it again." },
+    [NLCMD_E_DIR] = {
+        "The folder “Nodus Storage” could not be made or "
+        "used.",
+        "The node needs a folder to keep its key and its files.",
+        "Check that you may write in your user folder, then try again." },
+    [NLCMD_E_IN_USE] = {
+        "Another copy of Nodus Storage is using this folder.",
+        "Only one program can use the folder at a time.",
+        "Close the other copy, then try again." },
+    [NLCMD_E_NOT_SET_UP] = {
+        "This computer has no node key yet.",
+        "The node needs its own key before it can be checked or started.",
+        "Press “Set up this computer”." },
+    [NLCMD_E_KEY_INCOMPLETE] = {
+        "The folder “identity” does not hold one whole key.",
+        "The program did not touch it: replacing a key would lose the node it "
+        "belongs to.",
+        "If you have a copy of the folder “identity” on a "
+        "USB stick, put it back. If this computer was never registered, move "
+        "the folder away yourself and set up again." },
+    [NLCMD_E_KEY_WRITE] = {
+        "The new key could not be written.",
+        "No key was made; nothing was changed.",
+        "Check the free space on the drive, then try again." },
+    [NLCMD_E_OTHER_CHAIN] = {
+        "This folder belongs to another Nodus network.",
+        "Using it here could mix up the data of two networks. Nothing was "
+        "changed.",
+        "Use another folder, or the program of the other network." },
+    [NLCMD_E_NEWER_FOLDER] = {
+        "This folder was written by a newer Nodus Storage.",
+        "This version cannot read it safely. Nothing was changed.",
+        "Install the newest Nodus Storage." },
+    [NLCMD_E_DISK] = {
+        "The disk is full or cannot be written.",
+        "The node cannot keep its files.",
+        "Free some space on the drive, then try again." },
+    [NLCMD_E_NETWORK] = {
+        "Could not connect to the Nodus network.",
+        "Without it the program cannot know what is true on the network.",
+        "Check your internet connection and try again." },
+    [NLCMD_E_LIGHT] = {
+        "The program could not get a safe starting point.",
+        "The Nodus nodes did not agree, or the data in the folder cannot be "
+        "read. Nothing is running.",
+        "Try again in a few minutes. If it keeps happening, ask for help and "
+        "send the text from Details (Copy for support)." },
+    [NLCMD_E_UPDATE] = {
+        "The Nodus network has changed.",
+        "This version of the program cannot be used with it any more. Nothing "
+        "was signed.",
+        "Install the newest Nodus Storage." },
+    [NLCMD_E_ATTACK_LOCK] = {
+        "The program found a conflict between Nodus nodes and locked itself.",
+        "It serves and deletes nothing until someone has looked at it.",
+        "Close the program and ask for help; send the text from Details (Copy "
+        "for support)." },
+    [NLCMD_E_CODE] = {
+        "That is not a request from Nodus Connect.", "Nothing was signed.",
+        "In Nodus Connect press “Connect to this computer” "
+        "again, or copy the whole line of the request." },
+    [NLCMD_E_CODE_WITNESS] = {
+        "That request is for a validator, not for a storage node.",
+        "A storage computer cannot answer it. Nothing was signed.",
+        "In Nodus Connect choose “Become a storage node” "
+        "and use that request." },
+    [NLCMD_E_CODE_CHAIN] = {
+        "That request belongs to another Nodus network.",
+        "Signing it would register this computer on the wrong network. "
+        "Nothing was signed.",
+        "Make sure Nodus Connect and this program use the same network." },
+    [NLCMD_E_EXPIRED] = {
+        "That request has run out.",
+        "The chain would no longer accept it. Nothing was signed.",
+        "In Nodus Connect press “Connect to this computer” "
+        "again." },
+    [NLCMD_E_TOO_FAR] = {
+        "That request is valid for too long.",
+        "The chain accepts only requests that end soon. Nothing was signed.",
+        "Ask Nodus Connect for a new request." },
+    [NLCMD_E_ALREADY_REGISTERED] = {
+        "This computer is already registered as a storage node.",
+        "Nothing was signed; a second registration is not needed.",
+        "Nothing to do: the node starts by itself." },
+    [NLCMD_E_REG_UNKNOWN] = {
+        "It could not be found out whether this computer is already "
+        "registered.",
+        "Nothing was signed, so that nobody is registered twice.",
+        "Try again in a few minutes." },
+    [NLCMD_E_PLAN_OLD] = {
+        "The check is too old to sign on.",
+        "The port may have closed since. Nothing was signed.",
+        "Press “Connect to this computer” in Nodus Connect "
+        "again." },
+    [NLCMD_E_KEY_CHANGED] = {
+        "The key of this node is not the one that was checked.",
+        "Somebody changed the key while the answer was being made. Nothing was "
+        "signed.",
+        "Ask Nodus Connect again and look at the wallet shown." },
+    [NLCMD_E_SIGN] = {
+        "Signing failed.", "Nothing was signed.",
+        "Try again. If it keeps failing, restore the folder "
+        "“identity” from your copy." },
+    [NLCMD_E_WRITE_OUT] = {
+        "The answer could not be saved.",
+        "The signature was made but not kept.", "Try again." },
+    [NLCMD_E_START] = {
+        "The storage node could not be started.",
+        "Nothing is running. Most often another program already uses port 4004 "
+        "on this computer.",
+        "Close the other program (or a second copy of this one) and try "
+        "again." },
+    [NLCMD_E_NOT_RUNNING] = {
+        "The storage node is not running.",
+        "What is shown is the last thing it wrote.",
+        "Start the program again." },
+    [NLCMD_E_NO_STATUS] = {
+        "The storage node has not been started on this computer.",
+        "There is nothing to show yet.",
+        "Finish the steps in this window." },
+};
+
+const nsv_words_t *nsv_rc_words(nlcmd_rc_t rc)
+{
+    static const nsv_words_t none = { "Something went wrong.",
+                                      "Nothing was done.", "Try again." };
+
+    if ((unsigned)rc >= NLCMD_RC_COUNT || k_rc[rc].happened == NULL) return &none;
+    return &k_rc[rc];
+}
+
+/* ── the words of the states of a running node ───────────────────────── */
+
+void nsv_state_words(const nlcmd_state_t *s, nsv_state_words_t *w)
+{
+    memset(w, 0, sizeof(*w));
+    w->screen = NSV_SCREEN_EVERYDAY;
+    w->next = "";
+    if (s == NULL || !s->valid) {
+        w->severity = 1;
+        w->title = "Starting";
+        w->sub = "The program is starting. Nothing to do.";
+        return;
+    }
+    if (s->locked || s->state == NLS_ST_LOCKED) {
+        w->severity = 2; w->screen = NSV_SCREEN_TROUBLE;
+        w->title = "Your node has locked itself";
+        w->sub = "It found a conflict between Nodus nodes and serves nothing "
+                 "until someone has looked at it. Nothing is paid meanwhile.";
+        w->next = "Close the program and ask for help. Send the text from "
+                  "Details (Copy for support).";
+    } else if (s->update_required || s->state == NLS_ST_UPDATE_REQUIRED) {
+        w->severity = 2; w->screen = NSV_SCREEN_TROUBLE;
+        w->title = "This version of Nodus Storage is too old";
+        w->sub = "The Nodus network has changed. Your node does nothing and "
+                 "earns nothing until you install the newest version.";
+        w->next = "Install the newest Nodus Storage.";
+    } else if (s->trust_expired || s->state == NLS_ST_TRUST_EXPIRED) {
+        w->severity = 1;
+        w->title = "Getting a new starting point";
+        w->sub = "The computer was off for a long time. It is getting a new "
+                 "starting point from the network and serves nothing until it "
+                 "has one. Nothing to do.";
+    } else if (s->disk_trouble || s->state == NLS_ST_DISK) {
+        w->severity = 2; w->screen = NSV_SCREEN_TROUBLE;
+        w->title = "The disk is full";
+        w->sub = "Your node cannot keep its files and is not being paid. "
+                 "Files that are complete stay.";
+        w->next = "Free some space on the drive.";
+    } else if (s->state == NLS_ST_OTHER_CHAIN) {
+        w->severity = 2; w->screen = NSV_SCREEN_TROUBLE;
+        w->title = "This folder belongs to another Nodus network";
+        w->sub = "Nothing runs. The folder holds a node key.";
+        w->next = "Do not delete the folder. Ask for help.";
+    } else if (s->state == NLS_ST_NEWER_DIRECTORY) {
+        w->severity = 2; w->screen = NSV_SCREEN_TROUBLE;
+        w->title = "This folder was written by a newer version";
+        w->sub = "This version cannot read it safely, so nothing runs.";
+        w->next = "Install the newest Nodus Storage.";
+    } else if (s->state == NLS_ST_EPOCH_DIFFERS ||
+               s->state == NLS_ST_ROLE_REFUSED) {
+        w->severity = 2; w->screen = NSV_SCREEN_TROUBLE;
+        w->title = "The network works differently now";
+        w->sub = "The program stopped so that it cannot do harm. Your node "
+                 "earns nothing until it is updated.";
+        w->next = "Install the newest Nodus Storage.";
+    } else if (s->no_network) {
+        w->severity = 1; w->screen = NSV_SCREEN_TROUBLE;
+        w->title = "No connection to the Nodus network";
+        w->sub = "Your node cannot be checked or paid while the internet is "
+                 "missing.";
+        w->next = "Check your internet connection. The program keeps trying "
+                  "and goes on by itself.";
+    } else if (s->port == 2) {
+        w->severity = 2; w->screen = NSV_SCREEN_TROUBLE; w->port_closed = 1;
+        w->title = "You are not being paid: your port is closed";
+        w->sub = "Other computers cannot reach yours.";
+        w->next = "Open the port on your router again.";
+    } else if (s->skipped || s->state == NLS_ST_SKIPPED) {
+        w->severity = 2; w->screen = NSV_SCREEN_TROUBLE;
+        w->title = "Your node is skipped for now";
+        w->sub = "It failed the network's checks several times in a row, so "
+                 "it gets no files and no pay for now. The usual reason is a "
+                 "closed port or a computer that was off. Your files stay.";
+        w->next = "Keep the port open and the computer on, and wait.";
+    } else {
+        switch ((nls_state_t)s->state) {
+        case NLS_ST_STARTING:
+            w->severity = 1; w->title = "Starting";
+            w->sub = "The program is starting. Nothing to do."; break;
+        case NLS_ST_NO_PROOF:
+        case NLS_ST_STATUS_UNKNOWN:
+            w->severity = 1; w->title = "Waiting for the Nodus network";
+            w->sub = "It waits for a verified answer from the network. "
+                     "Nothing to do; it tries again by itself."; break;
+        case NLS_ST_NOT_REGISTERED:
+            w->severity = 1; w->screen = NSV_SCREEN_WALLET;
+            w->title = "This computer is not registered yet";
+            w->sub = "Connect your wallet in Nodus Connect to register it.";
+            break;
+        case NLS_ST_WAITING:
+            w->severity = 1; w->title = "Waiting for your files";
+            w->sub = "Your node is registered. It is given its files at the "
+                     "next period, in about an hour. Nothing to do."; break;
+        case NLS_ST_EXITING:
+            w->severity = 1; w->screen = NSV_SCREEN_TROUBLE;
+            w->title = "Your node is leaving the network";
+            w->sub = "It serves what it holds until it is released. Nothing "
+                     "to do."; break;
+        case NLS_ST_RELEASED_PREV:
+            w->severity = 1; w->screen = NSV_SCREEN_TROUBLE;
+            w->title = "Your node has left the network";
+            w->sub = "It serves its old files for one more period, then "
+                     "stops. You may remove the folder afterwards."; break;
+        case NLS_ST_RELEASED_OUT:
+            w->severity = 1; w->screen = NSV_SCREEN_TROUBLE;
+            w->title = "Your node has left the network";
+            w->sub = "The node does nothing now. You may remove the folder.";
+            break;
+        case NLS_ST_ACTIVE:
+        default:
+            w->severity = 0; w->title = "Working";
+            w->sub = "There is nothing you need to do."; break;
+        }
+    }
+}
+
+/* ── notes about a link ──────────────────────────────────────────────── */
+
+static void link_note(const nsv_facts_t *f, nsv_view_t *v, int link_live)
+{
+    int age_note = f->link_have && !link_live;
+    int reg_note = f->registered && link_live;       /* nothing to sign here */
+
+    if ((f->link_note != 0 && f->now - f->link_note_unix <= NSV_NOTE_SHOW_S) ||
+        age_note || reg_note) {
+        int n = reg_note ? NSV_NOTE_REGISTERED : age_note ? NSV_NOTE_OLD : f->link_note;
+
+        if (n == NSV_NOTE_REGISTERED)
+            SETF(v->note, "This computer is already registered as a storage "
+                 "node. Nothing was signed.");
+        else if (n == NSV_NOTE_OLD)
+            SETF(v->note, "The request from your wallet was too old and was "
+                 "dropped. Press “Connect to this computer” "
+                 "in Nodus Connect again.");
+        else if (n == NSL_E_VERSION)
+            SETF(v->note, "A request from your wallet needs a newer Nodus "
+                 "Storage. Install the newest version.");
+        else
+            SETF(v->note, "A link that was opened was not a valid request from "
+                 "Nodus Connect. Nothing was done. In Nodus Connect press "
+                 "“Connect to this computer” again.");
+        v->note_bad = n != NSV_NOTE_REGISTERED;
+    } else if (link_live && v->screen != NSV_SCREEN_WALLET) {
+        SETF(v->note, "Your wallet is waiting. It goes on after these steps.");
+    }
+}
+
+/* ── the trail of three steps ────────────────────────────────────────── */
+
+static void trail(nsv_view_t *v, int now_step)
+{
+    static const char *const k_now[3]  = { "Save your key", "Open the port", "Register" };
+    static const char *const k_done[3] = { "Key saved", "Port open", "Registered" };
+
+    v->n_trail = 3;
+    for (int i = 0; i < 3; i++) {
+        SETF(v->trail[i].label, "%s", i < now_step ? k_done[i] : k_now[i]);
+        v->trail[i].state = i < now_step ? NSV_STEP_DONE
+                          : i == now_step ? NSV_STEP_NOW : NSV_STEP_TODO;
+    }
+}
+
+/* ── screen 1 ────────────────────────────────────────────────────────── */
+
+static void welcome_view(const nsv_facts_t *f, nsv_view_t *v)
+{
+    char val[56];
+    unsigned gb = (unsigned)(f->free_bytes >> 30);
+    int enough = f->free_known && gb >= NSV_NEED_FREE_GB;
+
+    v->screen = NSV_SCREEN_WELCOME;
+    SETF(v->title, "Keep a part of the Nodus chain on this computer and get "
+         "paid for it");
+    SETF(v->sub, "Before you start, check that you have these four things.");
+    add_need(v, NSV_BOND_TEXT, "The bond. You get it back when you stop.", 0);
+    SETF(val, "%u GB free", NSV_NEED_FREE_GB);
+    if (!f->free_known) {
+        char t[160];
+
+        SETF(t, "The free space on drive %s could not be read.", f->drive);
+        add_need(v, val, t, 2);
+    } else if (enough) {
+        char t[160];
+
+        SETF(t, "You have %u GB on drive %s.", gb, f->drive);
+        add_need(v, val, t, 0);
+    } else {
+        char t[200];
+
+        SETF(t, "You have only %u GB on drive %s. The files will not fit.", gb,
+             f->drive);
+        add_need(v, val, t, 2);
+    }
+    add_need(v, "Your router", "You must be able to change its settings once.", 0);
+    add_need(v, "Computer on", "You are paid only while it runs.", 0);
+    if (f->init_failed) {
+        const nsv_words_t *w = nsv_rc_words(f->init_rc);
+
+        SETF(v->note, "%s %s %s", w->happened, w->meaning, w->next);
+        v->note_bad = 1;
+    }
+    if (f->init_busy) {
+        v->busy = 1;
+        button(v, NSV_ACT_SET_UP, "Setting up\xe2\x80\xa6", 0, 1);
+    } else {
+        button(v, NSV_ACT_SET_UP, "Set up this computer", 1, 1);
+    }
+    tray(v, NSV_TRAY_YELLOW, "Not set up yet");
+}
+
+/* ── screen 2 ────────────────────────────────────────────────────────── */
+
+static void key_view(const nsv_facts_t *f, nsv_view_t *v)
+{
+    v->screen = NSV_SCREEN_KEY;
+    trail(v, 0);
+    SETF(v->title, "Copy this folder to a USB stick");
+    para(v, "It holds the key of your node. If this computer breaks and you "
+            "have no copy, this node cannot be started again.");
+    SETF(v->path, "%s", f->identity_dir);
+    SETF(v->tick, "I have a copy in another place");
+    v->tick_on = f->key_confirmed;
+    button(v, NSV_ACT_OPEN_KEY_FOLDER, "Open the folder", 1, 0);
+    button(v, NSV_ACT_CONTINUE_KEY, "Continue", f->key_confirmed, 1);
+    tray(v, NSV_TRAY_YELLOW, "Set-up is not finished: save your key");
+}
+
+/* ── screen 3 ────────────────────────────────────────────────────────── */
+
+static void port_table(const nsv_facts_t *f, nsv_view_t *v)
+{
+    v->rows_as_table = 1;
+    v->rows_after_paras = v->n_paras;       /* the explanation of what to do
+                                             * comes first, then the values   */
+    add_row(v, "Protocol", "TCP", 0);
+    add_row(v, "Outside port", "4004", 0);
+    add_row(v, "Inside port", "4004", 0);
+    add_row(v, "Address of this computer",
+            f->own_ip[0] ? f->own_ip : "not found: see your computer's network settings", 0);
+}
+
+static void port_view(const nsv_facts_t *f, nsv_view_t *v)
+{
+    int wait = nsv_recheck_wait_s(f);
+    int have_gw = f->gateway[0] != '\0';
+    const char *check_label = f->check_have ? "Check again" : "Check the port";
+
+    v->screen = NSV_SCREEN_PORT;
+    if (!f->registered) trail(v, 1);
+    if (!f->registered) {
+        tray(v, NSV_TRAY_YELLOW, "Set-up is not finished: open the port");
+    } else if (f->run_valid && !f->check_busy && !f->check_stopping) {
+        /* the node's own colour and words; the screen is only the help */
+        nsv_state_words_t sw;
+
+        nsv_state_words(&f->run, &sw);
+        tray(v, sw.port_closed ? NSV_TRAY_RED : sw.severity == 0 ? NSV_TRAY_GREEN
+                   : sw.severity == 1 ? NSV_TRAY_YELLOW : NSV_TRAY_RED,
+             sw.port_closed ? "Port closed: not being paid" : sw.title);
+    } else if (!f->check_busy && !f->check_stopping && f->check_have &&
+               f->check_rc == NLCMD_NOT_REACHABLE) {
+        tray(v, NSV_TRAY_RED, "Port closed: not being paid");
+    } else {
+        tray(v, NSV_TRAY_YELLOW, "Checking the port");
+    }
+
+    if (f->check_stopping) {
+        v->busy = 1;
+        lamp(v, NSV_LAMP_WAIT, GLYPH_DOTS);
+        SETF(v->title, "Stopping your node for a moment");
+        SETF(v->sub, "The check needs the program to be idle. Your files stay.");
+        button(v, NSV_ACT_CHECK, "Checking\xe2\x80\xa6", 0, 1);
+        return;
+    }
+    if (f->check_busy) {
+        v->busy = 1;
+        lamp(v, NSV_LAMP_WAIT, GLYPH_DOTS);
+        SETF(v->title, "Checking your port");
+        SETF(v->sub, "Nodus nodes are trying to connect to this computer. This "
+             "takes up to about 2 minutes.");
+        button(v, NSV_ACT_CHECK, "Checking\xe2\x80\xa6", 0, 1);
+        return;
+    }
+    if (f->registered)           /* a way back without a check */
+        button(v, NSV_ACT_PORT_BACK, "Back", 1, 0);
+    if (!f->check_have) {
+        SETF(v->title, "Open the port on your router");
+        SETF(v->sub, "Other computers must be able to connect to this one.");
+        para(v, "Open your router's page, find “Port forwarding” "
+                "and enter exactly this:");
+        port_table(f, v);
+        if (!have_gw)
+            para(v, "Your router's address could not be found. It is often "
+                    "printed on the router.");
+        button(v, NSV_ACT_OPEN_ROUTER, "Open my router's page", have_gw, 0);
+        button(v, NSV_ACT_CHECK, check_label, 1, 1);
+        return;
+    }
+    switch (f->check_rc) {
+    case NLCMD_REACHABLE:
+        lamp(v, NSV_LAMP_OK, GLYPH_OK);
+        SETF(v->title, "Your port is open");
+        SETF(v->sub, "Other computers can reach this one.");
+        break;
+    case NLCMD_NOT_REACHABLE:
+        lamp(v, NSV_LAMP_BAD, GLYPH_BANG);
+        SETF(v->title, "Nobody can reach this computer yet");
+        if (f->check_n_no_conn > 0)
+            SETF(v->sub, "%u Nodus nodes tried and could not connect.",
+                 f->check_n_no_conn);
+        else
+            SETF(v->sub, "The Nodus nodes tried and could not connect.");
+        if (f->check_n_other_id > 0)
+            para(v, "Something else answers at your address: your router sends "
+                    "port 4004 to another computer. Make the forward point to "
+                    "this computer.");
+        para(v, "Open your router's page, find “Port forwarding” "
+                "and enter exactly this:");
+        port_table(f, v);
+        if (f->check_closed_n >= 2) {
+            char seen[96] = "";
+
+            if (f->check_address[0])
+                SETF(seen, " (%s)", f->check_address);
+            para(v, "Still closed after you entered these values? This program "
+                    "cannot tell two causes apart. The Windows firewall may be "
+                    "blocking it: allow “Nodus Storage” for "
+                    "incoming connections. Or your internet provider may share "
+                    "one address among many customers, and then the port cannot "
+                    "be forwarded. To see which: in your router's page look at "
+                    "the address of the internet connection. If it differs from "
+                    "the address the Nodus nodes saw%s, the provider shares "
+                    "it.", seen);
+        }
+        button(v, NSV_ACT_OPEN_ROUTER, "Open my router's page", have_gw, 0);
+        break;
+    case NLCMD_NOT_ENOUGH_ANSWERS:
+        lamp(v, NSV_LAMP_WAIT, "?");
+        SETF(v->title, "The check could not tell");
+        if (f->check_too_soon)
+            SETF(v->sub, "The Nodus nodes answer a new visitor only once a "
+                 "minute. This says nothing about your port.");
+        else
+            SETF(v->sub, "Too few Nodus nodes answered. This says nothing about "
+                 "your port.");
+        if (wait > 0)
+            para(v, "Press “Check again” in %d %s.", wait,
+                 unit(wait, "second", "seconds"));
+        else
+            para(v, "Check again. If it keeps happening, check your internet "
+                    "connection.");
+        break;
+    default: {
+        const nsv_words_t *w = nsv_rc_words(f->check_rc);
+
+        lamp(v, NSV_LAMP_BAD, GLYPH_BANG);
+        SETF(v->title, "%s", w->happened);
+        SETF(v->sub, "%s", w->meaning);
+        para(v, "%s", w->next);
+        break;
+    }
+    }
+    if (f->check_rc != NLCMD_NOT_REACHABLE && f->check_rc != NLCMD_REACHABLE)
+        button(v, NSV_ACT_OPEN_ROUTER, "Open my router's page", have_gw, 0);
+    if (wait > 0) {
+        char lab[56];
+
+        SETF(lab, "Check again (%d)", wait);
+        button(v, NSV_ACT_CHECK, lab, 0, 1);
+    } else {
+        button(v, NSV_ACT_CHECK, "Check again", 1, 1);
+    }
+}
+
+/* ── screen 4 ────────────────────────────────────────────────────────── */
+
+static int retryable(nlcmd_rc_t rc)
+{
+    switch (rc) {
+    case NLCMD_E_NETWORK: case NLCMD_E_REG_UNKNOWN: case NLCMD_NOT_ENOUGH_ANSWERS:
+    case NLCMD_E_PLAN_OLD: case NLCMD_E_SIGN: case NLCMD_E_KEY_CHANGED:
+    case NLCMD_E_LIGHT: case NLCMD_STOPPED: case NLCMD_E_WRITE_OUT:
+    case NLCMD_E_IN_USE:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void wallet_view(const nsv_facts_t *f, nsv_view_t *v, int link_live)
+{
+    char fp[40];
+
+    v->screen = NSV_SCREEN_WALLET;
+    trail(v, 2);
+    tray(v, NSV_TRAY_YELLOW, "Set-up is not finished: connect your wallet");
+    if (f->consent_busy) {
+        v->busy = 1;
+        lamp(v, NSV_LAMP_WAIT, GLYPH_DOTS);
+        SETF(v->title, "Checking and signing");
+        SETF(v->sub, "The program makes sure that your port is open and that "
+             "nobody is registered twice. This can take up to 5 minutes. Do "
+             "not close this window.");
+        return;
+    }
+    if (f->consent_failed) {
+        const nsv_words_t *w = nsv_rc_words(f->consent_rc);
+
+        lamp(v, NSV_LAMP_BAD, GLYPH_BANG);
+        SETF(v->title, "%s", w->happened);
+        SETF(v->sub, "%s", w->meaning);
+        para(v, "%s", w->next);
+        if (retryable(f->consent_rc) && link_live) {
+            button(v, NSV_ACT_DISMISS, "Cancel", 1, 0);
+            button(v, NSV_ACT_WALLET_YES, "Try again", 1, 1);
+        } else {
+            button(v, NSV_ACT_DISMISS, "OK", 1, 1);
+        }
+        return;
+    }
+    if (f->consent_signed) {
+        lamp(v, NSV_LAMP_WAIT, GLYPH_DOTS);
+        SETF(v->title, "Go back to Nodus Connect");
+        if (f->consent_page)
+            SETF(v->sub, "The answer was sent to your wallet. Finish there: "
+                 "review it and confirm the bond of %s. This window waits and "
+                 "starts your node when it is registered.", NSV_BOND_TEXT);
+        else
+            SETF(v->sub, "Press “Copy the text”, paste it in "
+                 "Nodus Connect and finish there: review it and confirm the "
+                 "bond of %s. This window waits and starts your node when it is "
+                 "registered.", NSV_BOND_TEXT);
+        SETF(v->consent_hint, "If Nodus Connect did not continue by itself, "
+             "copy the text and paste it there.");
+        if (f->run_failed) {
+            const nsv_words_t *w = nsv_rc_words(f->run_rc);
+
+            para(v, "%s %s %s", w->happened, w->meaning, w->next);
+            v->note_bad = 1;
+            button(v, NSV_ACT_RETRY_START, "Try again", 1, 1);
+        }
+        button(v, NSV_ACT_COPY_CONSENT, "Copy the text", 1, f->run_failed ? 0 : 1);
+        return;
+    }
+    if (f->paste_open) {
+        SETF(v->title, "Paste the code from Nodus Connect");
+        para(v, "In Nodus Connect, “My node is on another "
+                "computer” shows a line that starts with "
+                "nodus-consent-v1. Copy it and paste it here.");
+        v->edit = 1;
+        button(v, NSV_ACT_PASTE_BACK, "Back", 1, 0);
+        button(v, NSV_ACT_PASTE_SUBMIT, "Continue", 1, 1);
+        return;
+    }
+    if (link_live) {
+        nsv_short_fp(f->link_owner_hex, fp, sizeof(fp));
+        SETF(v->title, "Is this your wallet?");
+        v->sub_below_rows = 1;
+        add_row(v, "Wallet", fp, 0);
+        add_row(v, "It pays the bond", NSV_BOND_TEXT, 0);
+        add_row(v, "It receives", "all rewards of this node", 0);
+        SETF(v->sub, "Compare it with the address shown in Nodus Connect.");
+        button(v, NSV_ACT_WALLET_NO, "No, this is not mine", 1, 0);
+        button(v, NSV_ACT_WALLET_YES, "Yes, this is my wallet", 1, 1);
+        v->want_attention = 1;
+        return;
+    }
+    if (f->signed_before) {      /* signed in an earlier run, not registered yet */
+        lamp(v, NSV_LAMP_WAIT, GLYPH_DOTS);
+        SETF(v->title, "Finish in Nodus Connect");
+        SETF(v->sub, "This computer waits until your wallet has registered it. "
+             "If you did not confirm there yet, press “Connect to this "
+             "computer” in Nodus Connect again.");
+        if (f->run_failed) {
+            const nsv_words_t *w = nsv_rc_words(f->run_rc);
+
+            para(v, "%s %s %s", w->happened, w->meaning, w->next);
+            button(v, NSV_ACT_RETRY_START, "Try again", 1, 1);
+        }
+        button(v, NSV_ACT_PASTE_OPEN, "Paste the code from Nodus Connect", 1,
+               f->run_failed ? 0 : 1);
+        return;
+    }
+    SETF(v->title, "Now connect your wallet");
+    para(v, "In Nodus Connect open “Become a storage node” and "
+            "press “Connect to this computer”. This window "
+            "goes on by itself.");
+    para(v, "Is your wallet on a phone or on another computer? Press the button "
+            "below.");
+    button(v, NSV_ACT_PASTE_OPEN, "Paste the code from Nodus Connect", 1, 0);
+}
+
+/* ── screens 5 and 6 ─────────────────────────────────────────────────── */
+
+static void clock_text(int64_t unix_s, int32_t tz, char *out, size_t cap)
+{
+    int64_t local = unix_s + tz;
+    int64_t sod = local % 86400;
+
+    if (sod < 0) sod += 86400;
+    snprintf(out, cap, "%02d:%02d", (int)(sod / 3600), (int)((sod % 3600) / 60));
+}
+
+static void node_view(const nsv_facts_t *f, nsv_view_t *v)
+{
+    nsv_state_words_t w;
+    const nlcmd_state_t *s = &f->run;
+    char head[120];
+
+    if (f->run_failed) {
+        const nsv_words_t *rw = nsv_rc_words(f->run_rc);
+
+        v->screen = NSV_SCREEN_TROUBLE;
+        lamp(v, NSV_LAMP_BAD, GLYPH_BANG);
+        SETF(v->title, "%s", rw->happened);
+        SETF(v->sub, "%s", rw->meaning);
+        para(v, "%s", rw->next);
+        button(v, NSV_ACT_DETAILS, "Details", 1, 0);
+        button(v, NSV_ACT_RETRY_START, "Try again", 1, 1);
+        tray(v, NSV_TRAY_RED, "The node is not running");
+        return;
+    }
+    nsv_state_words(f->run_valid ? s : NULL, &w);
+    v->screen = w.screen == NSV_SCREEN_WALLET ? NSV_SCREEN_EVERYDAY : w.screen;
+    SETF(head, "%s", w.title);
+
+    if (f->run_valid && w.port_closed) {
+        nsv_closed_cost_t c;
+        char since[16], ago[64], wait_t[64], keep[64], tail[300];
+
+        nsv_closed_cost(s->port_since_unix, f->now, s->files_assigned, &c);
+        clock_text(s->port_since_unix, f->tz_offset_s, since, sizeof(since));
+        nsv_duration_text(c.closed_for_s, 0, ago, sizeof(ago));
+        nsv_duration_text(c.back_to_pay_s, 1, wait_t, sizeof(wait_t));
+        lamp(v, NSV_LAMP_BAD, GLYPH_BANG);
+        SETF(v->title, "%s", w.title);
+        SETF(v->sub, "Closed since %s, %s ago.", since, ago);
+        if (c.keep_left_s > 0) {
+            nsv_duration_text(c.keep_left_s, 1, keep, sizeof(keep));
+            SETF(tail, "Open the port again within %s, or your files go to "
+                 "other nodes and you wait %s for the next pay.", keep, wait_t);
+        } else {
+            SETF(tail, "Your files are being given to other nodes. Open the "
+                 "port as soon as you can: then you wait %s for the next pay.",
+                 wait_t);
+        }
+        para(v, "This happens most often when the router was restarted or "
+                "changed. %s", tail);
+        button(v, NSV_ACT_CHECK, "Check again", 1, 0);
+        button(v, NSV_ACT_PORT_HELP, "Show me how to open it", 1, 1);
+        tray(v, NSV_TRAY_RED, "Port closed: not being paid");
+        return;
+    }
+
+    if (!f->run_valid || f->run_busy) {
+        lamp(v, NSV_LAMP_WAIT, GLYPH_DOTS);
+        SETF(v->title, "%s", w.title);
+        SETF(v->sub, "%s", w.sub);
+        button(v, NSV_ACT_DETAILS, "Details", 1, 0);
+        tray(v, NSV_TRAY_YELLOW, "Starting");
+        return;
+    }
+
+    if (s->state == NLS_ST_ACTIVE && w.severity == 0 && s->files_assigned > 0 &&
+        s->files_held < s->files_assigned) {
+        char first[64], t[200];
+
+        lamp(v, NSV_LAMP_WAIT, GLYPH_DOWN);
+        SETF(v->title, "Getting your files");
+        SETF(v->sub, "%u of %u files are here. Leave the computer on.",
+             (unsigned)s->files_held, (unsigned)s->files_assigned);
+        v->meter = (int)((uint64_t)s->files_held * 100u / s->files_assigned);
+        nsv_duration_text((int64_t)s->files_assigned * NSV_EPOCH_S, 1, first,
+                          sizeof(first));
+        SETF(t, "The first pay comes %s after your node was given its files.",
+             first);
+        para(v, "%s", t);
+        button(v, NSV_ACT_DETAILS, "Details", 1, 0);
+        SETF(head, "Getting files, %u of %u", (unsigned)s->files_held,
+             (unsigned)s->files_assigned);
+        tray(v, NSV_TRAY_YELLOW, head);
+        return;
+    }
+
+    lamp(v, w.severity == 0 ? NSV_LAMP_OK : w.severity == 1 ? NSV_LAMP_WAIT
+                                                          : NSV_LAMP_BAD,
+         w.severity == 0 ? GLYPH_OK : w.severity == 1 ? GLYPH_DOTS : GLYPH_BANG);
+    SETF(v->title, "%s", w.title);
+    SETF(v->sub, "%s", w.sub);
+    if (w.next[0]) para(v, "%s", w.next);
+    if (w.severity == 0) {
+        char val[160], num[32], age[64];
+
+        if (s->files_assigned > 0) {
+            SETF(val, "%u of %u", (unsigned)s->files_held, (unsigned)s->files_assigned);
+            add_row(v, "Files", val, 0);
+        }
+        if (s->port == 1) {
+            nsv_duration_text(f->now - s->port_since_unix, 0, age, sizeof(age));
+            SETF(val, "open, for %s", age);
+            add_row(v, "Port 4004", val, 1);
+        } else {
+            add_row(v, "Port 4004", "not checked yet", 0);
+        }
+        if (s->last_block != 0) {
+            nsv_group_number(s->last_block, num, sizeof(num));
+            nsv_duration_text(f->now - s->last_block_unix, 0, age, sizeof(age));
+            SETF(val, "%s, %s ago", num, age);
+            add_row(v, "Last block", val, 0);
+        }
+        if (f->free_known) {
+            unsigned freegb = (unsigned)(f->free_bytes >> 30);
+
+            if (f->used_known && (f->used_bytes >> 30) > 0)
+                SETF(val, "%u GB used, %u GB free",
+                     (unsigned)(f->used_bytes >> 30), freegb);
+            else if (f->used_known)
+                SETF(val, "less than 1 GB used, %u GB free", freegb);
+            else
+                SETF(val, "%u GB free", freegb);
+            add_row(v, "Disk", val, 0);
+        }
+    }
+    button(v, NSV_ACT_DETAILS, "Details", 1, 0);
+    if (s->files_assigned > 0 && w.severity == 0)
+        SETF(head, "%s, %u of %u files", w.title, (unsigned)s->files_held,
+             (unsigned)s->files_assigned);
+    tray(v, w.severity == 0 ? NSV_TRAY_GREEN
+          : w.severity == 1 ? NSV_TRAY_YELLOW : NSV_TRAY_RED, head);
+}
+
+/* ── details ─────────────────────────────────────────────────────────── */
+
+int nsv_details(const nsv_facts_t *f, nsv_row_t rows[NSV_ROWS])
+{
+    nsv_state_words_t w;
+    char val[200], num[32], age[64];
+    int  n = 0;
+    const nlcmd_state_t *s = &f->run;
+
+    memset(rows, 0, sizeof(nsv_row_t) * NSV_ROWS);
+#define DROW(l, ...) do { SETF(rows[n].label, "%s", l); \
+                          SETF(rows[n].value, __VA_ARGS__); n++; } while (0)
+    nsv_state_words(f->run_valid ? s : NULL, &w);
+    DROW("State", "%s", f->run_valid ? w.title : "not running");
+    DROW("Address", "%s", f->run_valid && s->address[0] ? s->address
+                                                        : "not known yet");
+    if (f->run_valid && s->last_block != 0) {
+        nsv_group_number(s->last_block, num, sizeof(num));
+        nsv_duration_text(f->now - s->last_block_unix, 0, age, sizeof(age));
+        SETF(val, "%s, %s ago", num, age);
+    } else {
+        SETF(val, "not known yet");
+    }
+    DROW("Last block", "%s", val);
+    if (f->run_valid && s->files_assigned > 0)
+        DROW("Files", "%u of %u", (unsigned)s->files_held, (unsigned)s->files_assigned);
+    else
+        DROW("Files", "none assigned yet");
+    DROW("Folder", "%s", f->data_dir);
+    DROW("Version", "%s", f->version);
+#undef DROW
+    return n;
+}
+
+size_t nsv_support_text(const nsv_facts_t *f, char *out, size_t cap)
+{
+    nsv_row_t rows[NSV_ROWS];
+    int       n = nsv_details(f, rows);
+    size_t    o = 0;
+    int       r;
+
+    if (cap == 0) return 0;
+    out[0] = '\0';
+    r = snprintf(out, cap, "Nodus Storage support text\n");
+    if (r > 0) o = (size_t)r < cap ? (size_t)r : cap - 1;
+    for (int i = 0; i < n; i++) {
+        if (strcmp(rows[i].label, "Folder") == 0) continue;   /* a user name  */
+        r = snprintf(out + o, cap - o, "%s: %s\n", rows[i].label, rows[i].value);
+        if (r > 0) o += (size_t)r < cap - o ? (size_t)r : cap - o - 1;
+    }
+    if (f->run_valid) {
+        r = snprintf(out + o, cap - o, "Port 4004: %s\nSkipped: %s\nDisk trouble: %s\n"
+                     "No network: %s\n",
+                     f->run.port == 1 ? "open" : f->run.port == 2 ? "closed" : "not known",
+                     f->run.skipped ? "yes" : "no", f->run.disk_trouble ? "yes" : "no",
+                     f->run.no_network ? "yes" : "no");
+        if (r > 0) o += (size_t)r < cap - o ? (size_t)r : cap - o - 1;
+    }
+    return o;
+}
+
+static void details_view(const nsv_facts_t *f, nsv_view_t *v)
+{
+    nsv_tray_t t = v->tray;
+    char       head[120], tip[160];
+
+    SETF(head, "%s", v->tray_head);
+    SETF(tip, "%s", v->tray_tip);
+    memset(v, 0, sizeof(*v));
+    v->meter = -1;
+    v->rows_after_paras = -1;
+    v->screen = NSV_SCREEN_DETAILS;
+    SETF(v->title, "Details");
+    v->n_rows = nsv_details(f, v->rows);
+    button(v, NSV_ACT_COPY_SUPPORT, "Copy for support", 1, 0);
+    button(v, NSV_ACT_DETAILS_CLOSE, "Close", 1, 1);
+    v->tray = t;
+    SETF(v->tray_head, "%s", head);
+    SETF(v->tray_tip, "%s", tip);
+}
+
+/* ── the choice ──────────────────────────────────────────────────────── */
+
+void nsv_compute(const nsv_facts_t *f, nsv_view_t *v)
+{
+    int link_live;
+
+    memset(v, 0, sizeof(*v));
+    v->meter = -1;
+    v->rows_after_paras = -1;
+    link_live = f->link_have && f->now - f->link_unix <= NSV_LINK_MAX_AGE_S;
+
+    if (!f->set_up) {
+        welcome_view(f, v);
+    } else if (f->port_help &&
+               (!f->run_failed || f->check_busy || f->check_stopping)) {
+        port_view(f, v);                  /* a failed start wins, a check stays */
+    } else if (f->registered) {
+        node_view(f, v);
+    } else if (f->signed_before && (f->port_ok || !f->check_have)) {
+        wallet_view(f, v, link_live);     /* step 3; the port step only when a
+                                           * check since then found it closed */
+    } else if (!f->key_passed && !f->signed_before) {   /* signed: the key step is behind */
+        key_view(f, v);
+    } else if (!f->port_ok) {
+        port_view(f, v);
+    } else {
+        wallet_view(f, v, link_live);
+    }
+    link_note(f, v, link_live);
+    if (f->details_open && f->set_up) details_view(f, v);
+}
+
+/* ── the dialogs and the tray menu ───────────────────────────────────── */
+
+const nsv_dialog_words_t *nsv_dialog_words(void)
+{
+    static const nsv_dialog_words_t w = {
+        "Stop Nodus Storage?",
+        "Nothing is paid while the program is off. Your files stay on this "
+        "computer, but your node fails the network's checks until you start "
+        "the program again. Stopping is not leaving: to leave the network for "
+        "good, use Nodus Connect first.",
+        "Stop and exit", "Keep running",
+        "Nodus Storage is still running",
+        "It keeps working in the background. Click the icon next to the clock "
+        "to open it or to stop it.",
+        "Open Nodus Storage", "Start with Windows", "Stop and exit\xe2\x80\xa6",
+        "Stopping your node. This takes a few seconds.",
+        "Nodus Storage is already running. Its window was brought to the front."
+    };
+
+    return &w;
+}

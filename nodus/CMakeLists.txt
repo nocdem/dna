@@ -1525,6 +1525,69 @@ if(NODUS_STANDALONE AND (WIN32 OR NODUS_EVM_ENABLED))
     endif()
 endif()
 
+# The window of the Windows light storage node ("Nodus Storage"): the
+# words and the choice of screen (tools/nodus_storage_view.c, pure), the link
+# to and from Nodus Connect (tools/nodus_storage_link.c, pure), and the Win32
+# program that draws and acts (tools/nodus-storage-window.c). Contract:
+# tasks/ls/gui/connect-contract.md; plan docs/plans/approved/2026-12-23-light-
+# storage-node.md, operator clarifications of 2026-12-24 and 2026-12-25.
+# The two tests are declared here, before the Windows return below, so that
+# they are built on Windows too (a static .exe, run natively or under Wine, no
+# ctest entry there); the Linux ctest entries are added after enable_testing().
+# The program is Windows-only. nodus-light.exe is not changed: the window
+# includes nodus-light.c (NODUS_LIGHT_NO_MAIN) as test_light_storage_cmd does
+# and carries its own copy of the light storage sources.
+add_executable(test_storage_link tests/test_storage_link.c
+               tools/nodus_storage_link.c)
+add_executable(test_storage_view tests/test_storage_view.c
+               tools/nodus_storage_view.c)
+foreach(_t test_storage_link test_storage_view)
+    target_include_directories(${_t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_compile_options(${_t} PRIVATE -Wall -Wextra)
+    if(WIN32)
+        target_link_libraries(${_t} nodus dsa kem nodus ws2_32)
+        target_link_options(${_t} PRIVATE -static)
+    else()
+        target_link_libraries(${_t} nodus dsa kem nodus crypto pthread)
+    endif()
+endforeach()
+
+if(WIN32)
+    enable_language(RC)
+    file(STRINGS include/nodus/nodus_types.h _nsw_ver
+         REGEX "^#define NODUS_VERSION_(MAJOR|MINOR|PATCH)[ ]+[0-9]+")
+    foreach(_l ${_nsw_ver})
+        if(_l MATCHES "NODUS_VERSION_MAJOR[ ]+([0-9]+)")
+            set(_nsw_v1 ${CMAKE_MATCH_1})
+        elseif(_l MATCHES "NODUS_VERSION_MINOR[ ]+([0-9]+)")
+            set(_nsw_v2 ${CMAKE_MATCH_1})
+        elseif(_l MATCHES "NODUS_VERSION_PATCH[ ]+([0-9]+)")
+            set(_nsw_v3 ${CMAKE_MATCH_1})
+        endif()
+    endforeach()
+    set_source_files_properties(tools/nodus-storage.rc PROPERTIES
+        COMPILE_DEFINITIONS "NSW_V1=${_nsw_v1};NSW_V2=${_nsw_v2};NSW_V3=${_nsw_v3}"
+        OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/nodus-storage.manifest;${CMAKE_CURRENT_SOURCE_DIR}/tools/nodus-storage.ico")
+    add_executable(nodus-storage WIN32 tools/nodus-storage-window.c
+                   tools/nodus_storage_view.c
+                   tools/nodus_storage_link.c
+                   tools/nodus_light_storage.c
+                   tools/nodus_light_storage_chain.c
+                   tools/nodus_light_storage_files.c
+                   tools/nodus_light_storage_fresh.c
+                   tools/nodus_light_storage_host.c
+                   tools/nodus_light_storage_cmd.c
+                   tools/nodus_storage_consent.c
+                   tools/nodus-storage.rc)
+    target_include_directories(nodus-storage PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(nodus-storage nodus dsa kem nodus
+                          user32 gdi32 shell32 comctl32 advapi32 ole32 uxtheme
+                          iphlpapi ws2_32 shlwapi)
+    target_compile_options(nodus-storage PRIVATE -Wall -Wextra)
+    target_link_options(nodus-storage PRIVATE -static)
+endif()
+
 # Everything below — the ctest suite, benches, the Genesis Protocol
 # harness tools, the server / witness / storage / core binaries, nodus-cli
 # and the fuzz targets — is Linux-only: it links the Linux-only source
@@ -4160,6 +4223,12 @@ target_compile_options(test_storage_payday_port PRIVATE -Wall -Wextra)
 if(NODUS_EVM_ENABLED)
     add_test(NAME test_storage_pure COMMAND test_storage_pure)
 endif()
+
+# The window of the Windows light storage node: its words and screens, and its
+# link with Nodus Connect (targets defined before the Windows return above).
+# Pure functions: no file, no socket, no clock; nothing left behind.
+add_test(NAME test_storage_link COMMAND test_storage_link)
+add_test(NAME test_storage_view COMMAND test_storage_view)
 
 # Light storage node, package 3 (plan docs/plans/approved/2026-12-23-light-
 # storage-node.md §10 T4, T5, T6): the rows method and its client decoder

@@ -299,8 +299,9 @@ its data or the node's key.
 > node and the proof service"). Without the proof service `run` shows "Starting. Nothing to do." and then stays at "Waiting for a
 > verified answer from the Nodus network" (the source's state for an answer the nodes refuse; read
 > from the code, not run) and `consent` ends with "It could not be found out
-> whether this computer is already registered" (exit code 5). The program has no window; it is
-> used from a command line. This page describes what the source does today; no run of this
+> whether this computer is already registered" (exit code 5). `nodus-light` has no window; it is
+> used from a command line. The window is a separate program, `nodus-storage.exe` ("The window"
+> below). This page describes what the source does today; no run of this
 > program on Windows is recorded (the records of the earlier `nodus-light.exe` say it was not
 > run on Windows either, `README.md`).
 
@@ -423,6 +424,64 @@ connection to the Nodus network … the program keeps trying." / "Disk trouble: 
 cannot be written. Free some space; files that are complete stay." / "Locked: the program found a
 conflict between Nodus computers and serves nothing …" (stop the program and look at
 `nodus-light status --data <folder>`; `nodus-light clear-attack` is the operator's clear).
+
+### The window (`nodus-storage.exe`)
+
+`nodus-storage.exe` is the same node with a window, for a user who does not use a command line
+(source built, not published, no run on Windows recorded). The folder is
+`%USERPROFILE%\Nodus Storage`. The window walks through the steps in order: the four things you
+need (the bond of 100 000 NODUS, 50 GB free on the drive, your router, a computer that stays on);
+copy the folder `identity` to a USB stick and tick the box (the program does not go on before);
+open the port (it shows the four values for the router, this computer's address and the router's
+page, and asks four Nodus nodes to connect back; the helpers answer a new visitor once a minute,
+so "Check again" waits and says how long; after a second closed result it names the two causes it
+cannot tell apart: the Windows firewall and a provider that shares one address); connect the
+wallet; then the everyday screen. Closing the window keeps the program in the tray (green, yellow,
+red); "Stop and exit" says that nothing is paid while the program is off. The words are all in
+`tools/nodus_storage_view.c`.
+
+- **Connecting the wallet.** In Nodus Connect, "Become a storage node", "Connect to this
+  computer" opens a link `nodus-storage:connect?...`; the program registers that scheme for the
+  Windows account (HKCU) at every start. The window shows the wallet's fingerprint (four
+  characters, an ellipsis, four) and asks "Is this your wallet?"; on "Yes" it does what `consent`
+  does (port check, expiry, chain, registration) and signs. The signed text goes back to Nodus
+  Connect through a page the program serves on `127.0.0.1` (a port the system picks, one random
+  path, one use, 120 s) that sends the browser to the Connect site; the same text is shown with a
+  Copy button if nothing takes it. A link that comes before the key copy or the port step is kept
+  and used when those are done, and dropped after 15 minutes. For a wallet on another device:
+  "Paste the code from Nodus Connect" takes the line `nodus-consent-v1:storage:...` and shows the
+  signed text with Copy. Only `from=connect` links are accepted.
+- **A closed port, in hours.** The window computes the time from when the port closed (computed
+  from 4.7 s a block, not measured): the files go to other nodes about 4 epochs (3384 s each) after
+  the port closed; the way back to pay is 4 + 12 epochs plus one epoch for every file assigned
+  (70 epochs, about 66 hours, for 54 files). "Check again" on a running node stops the node for the
+  check (the check and the running node hold the same lock) and starts it again; the running node
+  finds an open port by itself.
+- **When the node runs.** One rule (`nsv_node_should_start` in `tools/nodus_storage_view.c`,
+  tested on Linux), asked after every finished job and once a second: the computer is set up, it is
+  registered or a consent was signed (remembered until the wallet has registered it, so a program
+  or computer that is closed in between starts the node again and shows "Finish in Nodus Connect"
+  instead of the port step), the program is not quitting, no failed start waits for the user's "Try
+  again", no job runs, no check or consent waits for the node to stop, and no node object exists. A
+  cancelled Windows shutdown, a finished check and "This computer is already registered" (window
+  state lost: the node is then taken as registered) are covered by it. Signing while the own node
+  runs stops the node first, as the check does (both need the folder's lock). A link that comes to a
+  registered computer is dropped with a note; nothing is signed.
+- **What is written.** `window.state` in the folder (the tick, "Continue", registered, signed, the
+  "Start with Windows" choice, the first balloon), replaced as a whole; the same `storage.log` as above;
+  the registry keys `HKCU\Software\Classes\nodus-storage` and, with "Start with Windows", the value
+  "Nodus Storage" in `HKCU\...\Run`. Nothing else outside the folder.
+- **Test and screens.** `nodus-storage.exe --self-test-screens <folder>` paints every state with
+  sample facts into BMP files and ends (a test only: no registry, tray or network). The icon
+  `tools/nodus-storage.ico` is made from `web-wallet/public/assets/nodus-mark.svg` with
+  `rsvg-convert` (16 to 256 pixels) and ImageMagick `convert`.
+- **Small screens.** A screen that does not fit the monitor's work area is drawn at a smaller scale
+  (never below 0.75 of 96 dpi); the next screen starts again at the monitor's own scale. The
+  address shown as "Address of this computer" is that of the adapter the system uses to reach a
+  Nodus node (the first adapter with a router only when that cannot be asked).
+- **Limits.** A screen reader reads the buttons, the box and the edit field, not the painted
+  paragraphs; the window caption carries the title of the screen. A user name with letters outside
+  the system code page needs Windows 10 1903 or later (the manifest asks for the UTF-8 code page).
 
 ### The waiting time before the first pay
 

@@ -321,6 +321,17 @@ void nlcmd_run_free(nlcmd_run_t *r);
 
 nlcmd_rc_t nlcmd_status_read(const nlcmd_cfg_t *cfg, nlcmd_state_t *out);
 
+/* ── the log of a program without a console (the window) ─────────────── */
+
+/** Point stderr at <data_dir>/storage.log (a log above 5 MB is moved aside
+ *  first), as the text front end does, for a program that has no usable stderr.
+ *  Call once, before the first action. */
+void nlcmd_log_open(const char *data_dir);
+/** The look at the log that the text front end makes once a minute while `run`
+ *  runs: a log that has grown too large is moved aside and stderr is opened on
+ *  the file again. Only after nlcmd_log_open. One thread. */
+void nlcmd_log_look(const char *data_dir);
+
 /* ── 3. the text front end ───────────────────────────────────────────── */
 
 /** argv[1] == "storage". @return the exit code. */

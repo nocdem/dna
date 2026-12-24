@@ -1,0 +1,43 @@
+/* Nodus Storage: icon, manifest and version of nodus-storage.exe.
+ * The icon is made from web-wallet/public/assets/nodus-mark.svg (the sizes 16,
+ * 24, 32, 48, 64, 128 and 256 pixels; see nodus-storage.ico's note in
+ * nodus/docs/STORAGE_NODE.md). The version numbers come from CMake
+ * (NODUS_VERSION_* of include/nodus/nodus_types.h). */
+
+#include <winresrc.h>
+
+#ifndef NSW_V1
+#define NSW_V1 0
+#define NSW_V2 0
+#define NSW_V3 0
+#endif
+
+1 ICON "nodus-storage.ico"
+1 RT_MANIFEST "nodus-storage.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION NSW_V1, NSW_V2, NSW_V3, 0
+ PRODUCTVERSION NSW_V1, NSW_V2, NSW_V3, 0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Nodus"
+            VALUE "FileDescription", "Nodus Storage"
+            VALUE "InternalName", "nodus-storage"
+            VALUE "OriginalFilename", "nodus-storage.exe"
+            VALUE "ProductName", "Nodus Storage"
+            VALUE "LegalCopyright", "Copyright (c) 2026 nocdem. Apache-2.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

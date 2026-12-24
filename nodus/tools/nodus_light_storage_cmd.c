@@ -2836,6 +2836,33 @@ static void tx_log_redirect(const char *data_dir)
     free(p);
 }
 
+/* The window (a program without a console): its stderr is no usable stream, so
+ * tx_log_redirect, which copies it first, would do nothing. Here the log file is
+ * opened on stderr by its name (a too large one is moved aside first), and the
+ * "user's copy" of stderr that tx_log_look needs is the null device: the window
+ * has no text to print. The same file, the same move-aside rule and the same
+ * look as the text front end use. */
+void nlcmd_log_open(const char *data_dir)
+{
+    char *p;
+    FILE *nowhere;
+
+    if (data_dir == NULL || nodus_fs_is_dir(data_dir) != 1) return;
+    p = path_of(data_dir, NLCMD_LOG_FILE);
+    if (p == NULL) return;
+    (void)tx_log_aside(p, NULL);
+    if (freopen(p, "a", stderr) == NULL)
+        (void)freopen(NLCMD_LOG_NOWHERE, "a", stderr);
+    nowhere = fopen(NLCMD_LOG_NOWHERE, "w");
+    if (nowhere != NULL) g_msg = nowhere;
+    free(p);
+}
+
+void nlcmd_log_look(const char *data_dir)
+{
+    tx_log_look(data_dir);
+}
+
 static void tx_msg_init(void)
 {
     if (g_msg == NULL) g_msg = stderr;
