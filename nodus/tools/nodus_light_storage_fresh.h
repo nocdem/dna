@@ -230,7 +230,7 @@ typedef struct {
     void (*close_peer)(void *u, const char *peer_id, int code, int detail,
                        uint64_t height);
     /** The connected peers that may hold blocks (plan 5.7: the verified
-     *  validators and pins; members announce height 0), at most `cap`; the
+     *  validators and pins; members answer no status), at most `cap`; the
      *  count is returned. Ids only: this object numbers them. */
     size_t (*peers)(void *u, char (*ids)[NLSB_PEER_ID_MAX], size_t cap);
     /** The light block (a tendermint LightBlock proto: header, commit and

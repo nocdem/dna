@@ -11310,7 +11310,7 @@ the chain's existing rules. Scenario: `test_light_storage.sh` steps 16 and 17.
   `NODUS_CHAIN_IPC_MEMBER_KEY_PLACES` 2 of them. The core server asks the witness over the control connection (`NODUS_WITNESS_IPC_Q_MEMBER`, answers kept `NODUS_CHAIN_IPC_MEMBER_TTL_MS` 30 s, an open question
   asked again after 5 s); the request that raised the question is answered `NODUS_CHAIN_NO_WITNESS_MSG` and the member's next request finds the answer.
 - **The proof service** is compiled off; see "The proof service" above and `DEPLOY_RUNBOOK.md` §2.6.
-- **A held segment file belongs to this chain.** `nodus_witness_sthold_held` counts a complete file as held only when the block hash after its last height is the one the ledger has; a data directory used for another
+- **A held segment file belongs to this chain.** `nodus_witness_sthold_held` counts a complete file as held only when the block its last height names (the hash in the file's header after that height) is the one the ledger has there; a data directory used for another
   chain before no longer keeps its old files as held.
 
 **Channel 0x74 — the reachability check** (`nodus/src/net/nodus_p2p_reach.{h,c}`, bytes in `nodus_p2p_reach_wire.{h,c}`; `messenger/docs/PROTOCOL.md` "Storage node reachability check"). Carried by the 4004 host when built with
@@ -11388,8 +11388,9 @@ user texts by result code, and the text front end, the only place with `printf` 
 - **Deletion** has one place (`nls_next_delete`, `nlsh_delete_step`): after a refresh that verified completely in this run, while the latest trusted height is still the one of that refresh (compared again before each file),
   a file k is deleted only if k is published, is not in the hold list, is outside the 7 newest periods, is not being read or built, and this node's own row in the verified set(H) is not skipped (fail_streak below 3).
   A skipped node, a released node and a node in a failure state keep their files. The state ACTIVE alone may delete (`nlsh_decide`). When no complete file may go, the half-written file of a segment that is no
-  longer assigned is deleted too (`delete_partials` in `nlsh_delete_step`), except in the 7 newest periods. A period built from fresh blocks is compared with the chain's published root when it is assigned and only
-  then recorded in `storage.db` and served (`nlsb_record`); one that is not assigned is a spare copy and is not served. `nlsb_record` runs in the pass that takes a new context BEFORE any probe is answered from that
+  longer assigned is deleted too (`delete_partials` in `nlsh_delete_step`), except in the 7 newest periods. A period built from fresh blocks is compared with the chain's root as soon as the verified context
+  shows it published, and recorded in `storage.db` when the roots are equal (`nlsb_record`), assigned or not; it is served only while it is assigned, otherwise it is a spare copy. One with another root is not
+  recorded; when it is assigned it is checked block by block and mended. `nlsb_record` runs in the pass that takes a new context BEFORE any probe is answered from that
   context: a probe that waited for it would otherwise be answered "not held" for a file that is complete.
 - **Files on disk** (`<data>`): `identity/` (the node key, never overwritten), `light.db`, `storage.db` (schema 1: `meta`, `block_hash`, `segments`, `chain_config`, `set_headers`, `set_members`, `registry`,
   `member_keys`, `files`, `proven`; NODUS_SDB_ERR_DAMAGED → deleted and made again with every file checked before use; OTHER_CHAIN or SCHEMA → the role is refused; IO is never read as damage), `segments/` (the segment files, a

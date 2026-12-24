@@ -1768,8 +1768,8 @@ static void fb_close_peer(void *u, const char *id, int code, int detail,
     if (src) stop_peer(h, src, NLSH_STOP_0X40);
 }
 
-/* the verified validators and pins that are connected; a member announces
- * height 0 (plan 5.7) and is not listed */
+/* the verified validators and pins that are connected; a member answers no
+ * status request (plan 5.6, errata) and is not listed */
 static size_t fb_peers(void *u, char (*ids)[NLSB_PEER_ID_MAX], size_t cap) {
     nlsh_t *h = u;
     size_t n = 0;

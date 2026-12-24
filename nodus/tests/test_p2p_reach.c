@@ -176,7 +176,7 @@
  *  S13 A REQUEST of 35 bytes and a NOTICE nobody asked for each stop the peer
  *      that sent them.
  *  S23 (package 9) Four members, each with a record naming its own address,
- *      ask one checker in mode 1 at once: all five are dialed and answered
+ *      ask one checker in mode 1 at once: all four are dialed and answered
  *      0, and the end of each dial is handed to the embedder (policy
  *      `member_check`) once, with code 0, the record's number 30, the address
  *      dialed and both heights read through the `check_height` row. S1 shows a
@@ -261,7 +261,7 @@
  *       skip (the tick replaces the open mode-0 request: the answer is lost).
  *   S31 ask_send: delete `a->due = true;` (the replaced unanswered question is
  *       not asked again: the second answer never comes).
- *   S32 nodus_p2p_reach.c checker_epoch: `*epoch = mine;` instead of the
+ *   S37 nodus_p2p_reach.c checker_epoch: `*epoch = mine;` instead of the
  *       checker's (A asks at once: B's dial counts for the epoch before, or for
  *       none).
  *   S13 nodus_p2p_host.c reach_receive: delete the stop-peer call.
@@ -822,7 +822,7 @@ static bool g_is_member[NNODES];
 static bool g_is_checker[NNODES];
 static uint64_t g_height = 96;               /* epoch 4 = 96..119 */
 /* A height of host i's own, where a case needs two nodes at different heights
- * (S32); 0 = g_height, and the dial's stamps are then g_height + CHECK_BASE. */
+ * (S37); 0 = g_height, and the dial's stamps are then g_height + CHECK_BASE. */
 static uint64_t g_own_height[NNODES];
 
 static uint64_t own_height_of(const void *ctx)
