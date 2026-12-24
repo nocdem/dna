@@ -17,7 +17,9 @@
  *      a secret connection both switches admit — each peer set holds the
  *      other's ID, and that ID is the one derived from the other's ML-DSA
  *      key (cmt_p2p_pubkey_to_id), which only an authenticated handshake
- *      could produce.
+ *      could produce. TCP_NODELAY is on for the dialled AND the accepted
+ *      socket (Go's newTCPConn sets it on both): without it the accepting
+ *      side holds the tail of an answer back for one more round trip.
  *  (3) A CALLER'S REACTOR CARRIES MESSAGES BOTH WAYS, EXACTLY ONCE: each
  *      host registers one test reactor on channel TEST_CH and lists
  *      TEST_CH in its NodeInfo (the caller's channel list); A sends a
@@ -94,6 +96,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -304,6 +309,28 @@ static bool pred_linked(void *ctx)
            nodus_p2p_host_has_peer(x->b, nodus_p2p_host_id(x->a));
 }
 
+/* How many open sockets the host has if TCP_NODELAY is on for every one of
+ * them; -1 when one lacks it. */
+static int sockets_nodelay(const nodus_p2p_host_t *h)
+{
+    int i, n = 0;
+
+    for (i = 0; i < h->io.n_socks; i++) {
+        int on = 0;
+        socklen_t l = sizeof(on);
+
+        if (h->io.socks[i].fd == NODUS_SOCK_INVALID) {
+            continue;
+        }
+        if (getsockopt(h->io.socks[i].fd, IPPROTO_TCP, TCP_NODELAY, &on, &l) != 0 ||
+            on == 0) {
+            return -1;
+        }
+        n++;
+    }
+    return n;
+}
+
 static bool pred_b_alone(void *ctx)
 {
     pair_t *x = (pair_t *)ctx;
@@ -472,6 +499,8 @@ int main(void)
         CHECK(nodus_p2p_host_peer_id_at(&B, 0, got) && strcmp(got, wantA) == 0,
               "(2) B's peer is A's key's ID");
     }
+    CHECK(sockets_nodelay(&B) == 1, "(2) the dialled socket has TCP_NODELAY");
+    CHECK(sockets_nodelay(&A) == 1, "(2) the ACCEPTED socket has TCP_NODELAY");
     CHECK(rxA.n == 0 && rxB.n == 0, "(3) nothing received before sending");
 
     /* (3) payload + sentinel each way on TEST_CH, exactly once. */

@@ -6986,6 +6986,9 @@ bounds below, as built; the approved list is 0x70 / 0x71, K6 adds 0x72, K6b adds
 whole). An undecodable message stops the peer (stop reason 423). Messages of this channel do not wait for the
 connection's flush throttle (`nodus_p2p_host_send_now`): with one request in flight the 100 ms would be paid
 twice for each piece.
+`TCP_NODELAY` is on for the dialled AND the accepted 4004 socket (`nodus_p2p_host.c` `io_accept`; Go's
+`newTCPConn` sets it on both): without it the serving side held the tail of each piece back for one more round
+trip. Measured at E = 15 (360 blocks, 100 ms round trip): 308 ms a block before, 137 ms after.
 - kind `0x01` REQUEST (37-byte body): `"NDS.STFETCH.v1"` padded to 16 ‖ k u64 ‖ h u64 ‖ part u32 ‖ cont u8.
   h ∈ segment k; part = the part index, or 0xFFFFFFFF = the terminal commit, or 0xFFFFFFFE = the validator
   set validators(k·17280) (K8a; this selector is part of the wire K6b approved), both with h = k·17280; cont 0 = first request of block h

@@ -868,6 +868,15 @@ static void io_accept(nodus_p2p_io_t *io)
             (void)nodus_net_close(fd);
             continue;
         }
+        /* As on the dialled socket: Go's newTCPConn sets it on both. Without
+         * it the tail of an answer waits for the acknowledgement of its head,
+         * one more round trip for every piece of a dialogue. */
+        {
+            int one = 1;
+
+            (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const void *)&one,
+                             sizeof(one));
+        }
         if (sockaddr_to_ip(&ss, &ip, &port) != 0) {
             (void)nodus_net_close(fd);
             continue;
