@@ -93,6 +93,12 @@
 #  13  exit by the owner: the old hold list is served for one epoch and nothing
 #      after; after the release a new consent is signed (exit 0).
 #  14  `nodus-light run` (no storage role) on the same cluster verifies blocks.
+#  15  (only with --steps 15, inside tools/light_storage_netns.sh) the light node
+#      loses segment 1 and downloads it again over a link with a round trip of
+#      0, 50, 100, 200 ms (LS_RTTS): time per block; SIGKILL in the middle: the
+#      partial file is kept; epoch boundaries pass during a slow download
+#      (LS_RTT_LONG): it goes on and never shrinks. Not shown: the grace of a
+#      newly assigned file (the node held this one before).
 #  END full state_root and block id identical on 7/7 at one height; the pass
 #      line names E, P, BPY, birth generation, copies R, the number of members.
 #
@@ -843,6 +849,77 @@ step14() {
     ok "14: \`nodus-light run\` without the role: trusted height $h0 -> $h1 on this cluster"
 }
 
+# set_rtt MS - the round trip between the light node (127.0.0.2) and everybody
+# else; needs the private network namespace of tools/light_storage_netns.sh
+set_rtt() {
+    "$LS_TC" qdisc change dev lo parent 1:4 handle 40: netem delay "$(( $1 / 2 ))ms" limit 100000 \
+        || die "15: tc could not set the delay"
+}
+tmp_size() { stat -c %s "$LDIR/segments/seg-1.dat.tmp" 2>/dev/null || echo 0; }
+now_ms() { date +%s%3N; }
+drop_seg1() {      # the light node loses segment 1 (kept in lstest) and must download it again
+    stop_light TERM
+    mkdir -p "$LOGD/seg1"
+    mv -f "$LDIR"/segments/seg-1.* "$LOGD/seg1/" || die "15: no segment 1 to take away"
+}
+same_seg1() { cmp -s "$LDIR/segments/seg-1.dat" "$(stagef_node_dir 4)/data/segments/seg-1.dat"; }
+
+step15() {
+    STEPS_RUN="$STEPS_RUN 15"
+    LIGHT_NEEDED=1
+    if [ -z "${LS_TC:-}" ]; then missing "15: LS_TC is unset (run inside tools/light_storage_netns.sh)"; return; fi
+    local rtt t0 t1 deadline full
+    full=$(stat -c %s "$(stagef_node_dir 4)/data/segments/seg-1.dat")
+    # (a) the speed at several round trips, on an idle chain
+    for rtt in ${LS_RTTS:-0 50 100 200}; do
+        drop_seg1; set_rtt "$rtt"; start_light
+        deadline=$(( $(date +%s) + 600 ))
+        until [ "$(tmp_size)" -gt 0 ] || [ -s "$LDIR/segments/seg-1.ok" ]; do
+            [ "$(date +%s)" -lt "$deadline" ] || die "15: round trip $rtt ms: the download did not start in 600 s"
+            sleep 0.1
+        done
+        t0=$(now_ms)
+        until [ -s "$LDIR/segments/seg-1.ok" ]; do
+            [ "$(date +%s)" -lt "$deadline" ] || die "15: round trip $rtt ms: not complete in 600 s ($(tmp_size) of $full bytes)"
+            sleep 0.1
+        done
+        t1=$(now_ms)
+        same_seg1 || die "15: round trip $rtt ms: seg-1.dat differs from node4's"
+        ok "15a: round trip $rtt ms: segment 1 ($P blocks, $full bytes) in $(( t1 - t0 )) ms = $(( (t1 - t0) / P )) ms a block; byte-equal"
+    done
+    # (b) killed in the middle, then (c) epoch boundaries passing during the download
+    drop_seg1; set_rtt "${LS_RTT_LONG:-600}"; start_light
+    deadline=$(( $(date +%s) + 600 ))
+    until [ "$(tmp_size)" -gt $(( full / 4 )) ]; do
+        [ "$(date +%s)" -lt "$deadline" ] || die "15b: a quarter of the file did not come in 600 s"
+        [ ! -s "$LDIR/segments/seg-1.ok" ] || die "15b: the file was complete before it could be interrupted"
+        sleep 0.2
+    done
+    stop_light KILL
+    local s0 s1 low h0 h1 last sz
+    s0=$(tmp_size); start_light; sleep 5; s1=$(tmp_size)
+    [ "$s1" -ge $(( s0 - 131072 )) ] || die "15b: after SIGKILL the partial file fell from $s0 to $s1 bytes"
+    ok "15b: SIGKILL in the middle: $s0 of $full bytes before, $s1 after the restart"
+    h0=$(tip_of 1); last="$s1"; low="$s1"; deadline=$(( $(date +%s) + 900 ))
+    while [ ! -s "$LDIR/segments/seg-1.ok" ]; do
+        light_alive || die "15c: the light node ended"
+        [ "$(date +%s)" -lt "$deadline" ] || die "15c: not complete in 900 s ($(tmp_size) of $full bytes, tip $(tip_of 1))"
+        # two boundaries, not more: after three failed epochs the chain takes the
+        # file away (step 12) and the download ends for that reason
+        if [ $(( $(tip_of 1) / E - h0 / E )) -lt 2 ]; then pump_to $(( $(tip_of 1) + 1 )); else sleep 1; fi
+        sz=$(tmp_size)
+        if [ "$sz" -gt 0 ]; then
+            [ "$sz" -ge "$last" ] || die "15c: the partial file shrank from $last to $sz bytes at tip $(tip_of 1)"
+            last="$sz"
+        fi
+    done
+    h1=$(tip_of 1)
+    same_seg1 || die "15c: seg-1.dat differs from node4's"
+    [ $(( h1 / E - h0 / E )) -ge 2 ] || missing "15c: fewer than two epoch boundaries passed during the download ($h0 -> $h1)"
+    ok "15c: $(( h1 / E - h0 / E )) epoch boundaries passed during the download (tip $h0 -> $h1), the partial file never shrank from $low bytes, byte-equal; registry row $(registry_row 1 "$LFP")"
+    set_rtt 0
+}
+
 # ═════════════════════════ the production flag ═══════════════════════
 run_production() {
     for s in 1 2 3 4; do want "$s" && "step$s"; done
@@ -884,6 +961,7 @@ else
     want 9 && missing "9: loss of a file by placement is not written in this version (needs $(( 390 + 7 * 360 )) blocks and a joiner loop; see the header)"
     want 13 && step13
     want 14 && step14
+    if [[ ",$STEPS," == *",15,"* ]]; then step15; fi      # only by name: it needs a delayed link
 fi
 # the end: 7/7 at one height
 h=$(stagef_cmt_diff_at_floor "final" 2>&1) || { echo "$h" >&2; die "the final 7/7 comparison failed"; }
