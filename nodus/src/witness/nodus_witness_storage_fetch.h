@@ -228,6 +228,16 @@ int nodus_stfetch_ans_encode(const uint8_t rq[64],
                              const uint8_t *proof, size_t proof_len,
                              uint8_t *out, size_t cap, size_t *len_out);
 
+/** The OK ANSWER message of request `req` read from the held segment file
+ *  `req->k` in `dir` (file header "THE PIECE"): no store, no database, no
+ *  witness. Defined in the wire source (common list, both platforms), used by
+ *  the full node (nodus_stfetch_answer_build) and the light node alike.
+ *  @return OK (*len_out set), NOT_HELD (no such file / part) or FAULT. */
+nodus_stfetch_code_t nodus_stfetch_piece_from_file(const char *dir,
+                                                   const nodus_stfetch_req_t *r,
+                                                   uint8_t *out, size_t cap,
+                                                   size_t *len_out);
+
 /** Decode an ANSWER (the generic bounds; no trailing byte; a refusal is
  *  exactly NODUS_STFETCH_REFUSAL_LEN). @return 0 / -1. */
 int nodus_stfetch_ans_decode(const uint8_t *msg, size_t len,

@@ -134,7 +134,15 @@ nls_state_t nlsc_db_state(nlsc_db_action_t a) {
     }
 }
 
-int nlsc_load(nlsc_t *st, nodus_sdb_rc_t *db_rc) {
+/* The one mutex of storage.db (nlsc_cfg_t.db_lock). */
+static void db_lock(nlsc_t *st) {
+    if (st->cfg.db_lock) st->cfg.db_lock(st->cfg.db_ctx);
+}
+static void db_unlock(nlsc_t *st) {
+    if (st->cfg.db_unlock) st->cfg.db_unlock(st->cfg.db_ctx);
+}
+
+static int load_locked(nlsc_t *st, nodus_sdb_rc_t *db_rc) {
     nodus_sdb_proven_t pv;
     nodus_sdb_rc_t rc;
     nodus_sa_segment_t *seg = NULL;
@@ -201,6 +209,18 @@ fail:
     free(seg);
     free(cc);
     return -1;
+}
+
+int nlsc_load(nlsc_t *st, nodus_sdb_rc_t *db_rc) {
+    int r;
+    if (!st || !st->cfg.db) {
+        if (db_rc) *db_rc = NODUS_SDB_OK;
+        return 0;
+    }
+    db_lock(st);
+    r = load_locked(st, db_rc);
+    db_unlock(st);
+    return r;
 }
 
 /* ── when a refresh runs ─────────────────────────────────────────────── */
@@ -887,10 +907,13 @@ static int attempt(nlsc_t *st, const nlsc_io_t *io, nls_t *hub, size_t node,
      * invalidate what was verified: the context is used, the state says so */
     res->db_rc = NODUS_SDB_OK;
     if (st->cfg.db) {
-        nodus_sdb_rc_t dr = nodus_sdb_begin(st->cfg.db);
+        nodus_sdb_rc_t dr;
+        db_lock(st);                 /* the whole transaction, no network */
+        dr = nodus_sdb_begin(st->cfg.db);
         if (dr == NODUS_SDB_OK) dr = nodus_sdb_store_context(st->cfg.db, sa);
         if (dr == NODUS_SDB_OK) dr = nodus_sdb_commit(st->cfg.db);
         else nodus_sdb_rollback(st->cfg.db);
+        db_unlock(st);
         res->db_rc = dr;
         st->db_failed = dr != NODUS_SDB_OK;
     }

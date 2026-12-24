@@ -1,0 +1,360 @@
+/**
+ * @file nodus_light_storage_host.h
+ * @brief Light storage node, package 7, second step: the HOST THREAD's object
+ *        of `nodus-light storage` — the 4004 host with the storage role's
+ *        policy, the reachability asker, the probes (0x72), the files (0x73),
+ *        the status heights of the validators (0x40) and the one table that
+ *        says what is served in which state (plan docs/plans/approved/
+ *        2026-12-23-light-storage-node.md 5.1, 5.7, 5.8, 5.9, 5.10, 6.3).
+ *
+ * ── THE THREAD ───────────────────────────────────────────────────────────
+ *  One object, owned by the host thread, polled continuously (nlsh_poll).
+ *  It makes NO 4001 call and never waits for the chain thread: what it needs
+ *  from the chain side comes through the hub (nodus_light_storage.h:
+ *  nls_acquire, nls_request_*, nls_lb_*) and through the embedder's rows
+ *  below, which must answer from memory (the embedder copies under a lock of
+ *  its own). The time comes from the embedder, never from a clock here.
+ *
+ * ── WHAT IS HERE ─────────────────────────────────────────────────────────
+ *  1. the host: listener on, PEX on, channels 0x00 0x40 0x72 0x73 0x74; who
+ *     may stay connected (verified validators and pins, members of set(H) and
+ *     set(H - E), both directions, asked again when a new context comes);
+ *     the budget of 5.7; the dial list (replaced when the verified validators
+ *     change); the own signed record only while this node is in a frozen set.
+ *  2. reachability (5.8, asker only): mode 0 at start, after every connection
+ *     broke together, and when the embedder asks; mode 1 once per epoch
+ *     through nodus_p2p_reach_epoch_tick; the verdict; a new address only
+ *     when mode 0 says reachable for it; "PORT CLOSED" as a fact.
+ *  3. probes, 4. files: nlsh_probe_check / nlsh_file_check are the decisions
+ *     (pure over one acquired context); the host reads no file before the
+ *     last of them says yes.
+ *  9. nlsh_decide is the table of 5.10: ONE function from the hub's state,
+ *     whether a context exists, the verdict and the disk to what is served.
+ *  7. deletion: nlsh_delete_step, the loop of 5.10 "Deletion".
+ *  8. storage.db: ONE handle under ONE mutex of its own (nlsh_db_*), the same
+ *     mutex the chain thread takes through nlsc_cfg_t.db_lock.
+ *
+ * Copyright (c) 2026 nocdem
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#ifndef NODUS_LIGHT_STORAGE_HOST_H
+#define NODUS_LIGHT_STORAGE_HOST_H
+
+#include "nodus_light_storage.h"
+#include "nodus_light_storage_chain.h"
+
+#include "net/nodus_p2p_host.h"
+#include "net/nodus_p2p_reach.h"
+#include "witness/nodus_witness_storage_probe.h"
+#include "witness/nodus_witness_storage_fetch.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ── the numbers (every one with its reason) ─────────────────────────── */
+
+/** The channels of the light host. */
+#define NLSH_CH_BLOCKSYNC  0x40
+#define NLSH_CH_STPROBE    0x72
+#define NLSH_CH_STFETCH    0x73
+
+/** plan 8: the receive limit of 0x40 is the chain's own maximum block size
+ *  plus 5 (22 020 096 + 5). */
+#define NLSH_BLOCKSYNC_MSG_MAX  (NODUS_SPAN_MAX_BLOCK_BYTES + 5u)
+
+/** CHOSEN: peers the object keeps a row for. The socket budget (5.7) allows
+ *  846 + 144 + 10 + 8 connections; a few more rows than that cost nothing
+ *  (about 700 bytes each) and a peer beyond them is not kept (its messages
+ *  are dropped, its connection is the host's business). */
+#define NLSH_PEERS_MAX     1100u
+
+/** CHOSEN: the per-requester gap of a probe, the full node's (reporter.c,
+ *  NODUS_STPROBE_SERVE_GAP_MS = 2000): applied here too, stamped when a probe
+ *  is actually served, so a probe that was held and then served counts once.
+ *  An honest reporter sends one request per target per epoch. */
+#define NLSH_PROBE_GAP_NS  ((int64_t)NODUS_STPROBE_SERVE_GAP_MS * 1000000LL)
+
+/** CHOSEN: how often a connected validator or pin is asked for its status
+ *  (0x40) while it is not known to be at this node's current epoch, and the
+ *  longest a known height is believed. The reference sends a status request
+ *  every 10 s to everybody (cmt_bsync_reactor.h CMT_BSYNC_STATUS_UPDATE_
+ *  INTERVAL_NS); a checker that is behind the epoch is asked at that pace, one
+ *  that is in it is left alone until the epoch ends. */
+#define NLSH_STATUS_ASK_NS (10LL * 1000000000LL)
+
+/** The time a probe may be held: the reporter's own budget (10 s). */
+#define NLSH_HOLD_MAX_NS   ((int64_t)NODUS_STPROBE_BUDGET_MS * 1000000LL)
+
+typedef struct nlsh_db nlsh_db_t;
+
+/* ── 9. the table of 5.10 ────────────────────────────────────────────── */
+
+typedef enum {
+    NLSH_V_UNKNOWN = 0,       /* the check has not decided                   */
+    NLSH_V_REACHABLE,
+    NLSH_V_CLOSED             /* "PORT CLOSED"                               */
+} nlsh_verdict_t;
+
+typedef struct {
+    nls_state_t    state;        /* the hub's (written by the chain thread)  */
+    int            have_ctx;     /* a verified context exists                */
+    nlsh_verdict_t verdict;
+    int            disk_error;   /* a write error / the disk is full         */
+} nlsh_decide_in_t;
+
+/** What the node does in one state. Every field is 0 / 1. The row "storage.db
+ *  lost or damaged: serves after the check" is not a field: a file serves only
+ *  when storage.db records that THIS program completed it with the proven
+ *  Root(k) (plan 5.4), always; a lost database has no such row, so no file
+ *  serves until it is checked again. */
+typedef struct {
+    int listener;        /* the 4004 host is open                            */
+    int probes;          /* answers probes of the verified epoch             */
+    int files;           /* answers 0x73 (further: nls_files_allowed)        */
+    int files_paused;    /* 0x73 is paused, not silent: a member of the
+                          * current set gets "unknown set", a stranger "not a
+                          * member"; 0 with files 0 = "serves no", silent    */
+    int probes_hold;     /* probes = 0, but a probe of an epoch the context
+                          * does not cover is HELD (the state is written after
+                          * a refresh and may lag the node's real role)      */
+    int build;           /* builds assigned files / the span writer          */
+    int fresh;           /* downloads fresh blocks                           */
+    int del;             /* may delete (further: nls_next_delete)            */
+    int role_refused;    /* the role does not run at all                     */
+    int port_closed;     /* `status` says "PORT CLOSED"                      */
+} nlsh_caps_t;
+
+/** The ONE place the table of 5.10 exists; used by the probe path, the file
+ *  path, the builder and the deletion. */
+nlsh_caps_t nlsh_decide(const nlsh_decide_in_t *in);
+
+/* ── 3. a probe (0x72) ───────────────────────────────────────────────── */
+
+typedef enum {
+    NLSH_PROBE_ANSWER = 0,   /* every check passed: read the samples          */
+    NLSH_PROBE_REFUSE,       /* answer `code`                                 */
+    NLSH_PROBE_HOLD,         /* epoch not verified yet / seats not known:
+                              * held, never refused for that                  */
+    NLSH_PROBE_DROP          /* the role serves no probe in this state        */
+} nlsh_probe_act_t;
+
+typedef struct {
+    nlsh_probe_act_t     act;
+    nodus_stprobe_code_t code;      /* REFUSE                                  */
+    uint64_t             want_epoch;/* HOLD: the epoch to ask the chain side for
+                                     * (0 when the hold is for the seats)     */
+} nlsh_probe_res_t;
+
+/** The checks of nodus_witness_stprobe_serve in its order, every input from
+ *  the one context `c` (NULL = none yet): 1. what the request alone decides;
+ *  2. set(H) held, its hash, this node a member; 3. the probe list (empty
+ *  = NO_BLOCKS); 4. the asker's seat in the validator set of H + 2. A probe
+ *  of an epoch ABOVE the context's, or of the context's own epoch while its
+ *  seats are not known, is HELD. An epoch BELOW it is UNKNOWN_SET (the
+ *  context holds no set for it; nothing was ever verified for it here).
+ *  `*ks` / `*n` receive the probe list (malloc'd) on ANSWER. */
+nlsh_probe_res_t nlsh_probe_check(const nlsh_caps_t *caps, const nls_ctx_t *c,
+                                  const nodus_stprobe_req_t *req,
+                                  const uint8_t me[64],
+                                  const uint8_t chain[32],
+                                  const uint8_t sender_fp[64], uint64_t E,
+                                  uint64_t now_wall_ms,
+                                  uint64_t **ks, size_t *n);
+
+/* ── 4. a file piece (0x73) ──────────────────────────────────────────── */
+
+typedef enum {
+    NLSH_FILE_ANSWER = 0,    /* admitted: read the piece                      */
+    NLSH_FILE_REFUSE,        /* answer `code`                                 */
+    NLSH_FILE_DROP           /* the role serves no file in this state         */
+} nlsh_file_act_t;
+
+typedef struct {
+    nlsh_file_act_t      act;
+    nodus_stfetch_code_t code;
+    int                  hand_to_hub;   /* the asker is a member whose status
+                                         * is not in the proof: nls_request_
+                                         * asker was (or is to be) called      */
+} nlsh_file_res_t;
+
+/** The order of plan 5.9 "Files": 1. the asker is a member of the CURRENT
+ *  frozen set (so no stranger reaches the hub's table); 2. the files are not
+ *  paused (the latest trusted height is not above the context's); 3. its
+ *  registry row is ACTIVE by the proof of this context ("unknown set" and the
+ *  hub's list when the proof does not carry it); 4. k is published; 5. k is in
+ *  this node's hold list. Nothing is read from disk here. */
+nlsh_file_res_t nlsh_file_check(const nlsh_caps_t *caps, nls_t *hub,
+                                const nls_ctx_t *c,
+                                const nodus_stfetch_req_t *req,
+                                const uint8_t sender_fp[64], int64_t now_ns);
+
+/** The piece of a request from the held file `k` in `dir`: the one function
+ *  of the full node's reader, nodus_stfetch_piece_from_file (common source).
+ *  *out receives the OK ANSWER message.
+ *  @return OK, NOT_HELD or FAULT. */
+nodus_stfetch_code_t nlsh_file_piece(const char *dir,
+                                     const nodus_stfetch_req_t *req,
+                                     uint8_t *out, size_t cap, size_t *len);
+
+/* ── 2. reachability ─────────────────────────────────────────────────── */
+
+typedef struct {
+    nlsh_verdict_t verdict;
+    int            have_addr;       /* the address the checkers saw           */
+    char           ip[48];          /* "a.b.c.d"                              */
+    uint16_t       port;
+    int            checkers;        /* answers held                           */
+} nlsh_reach_t;
+
+/* ── 7. deletion ─────────────────────────────────────────────────────── */
+
+/** One file the deletion loop may delete now, or why not. Reads the latest
+ *  trusted height AT THIS MOMENT (nls_next_delete). `open_k`, the file the
+ *  downloader has open (0 = none), is passed as busy: the caller closes an
+ *  open build first. */
+nodus_retain_why_t nlsh_delete_next(nls_t *hub, const nls_ctx_t *c,
+                                    const nlsh_caps_t *caps, int verified_run,
+                                    const uint64_t *on_disk, size_t n_disk,
+                                    const uint64_t *busy, size_t n_busy,
+                                    const uint8_t me[64], uint64_t *k);
+
+/* ── the object ──────────────────────────────────────────────────────── */
+
+/** One validator or pin the light client verified, with its address. */
+typedef struct {
+    uint8_t fp[64];
+    uint8_t pk[NODUS_PK_BYTES];
+    char    addr[CMT_P2P_NETADDR_STR_MAX];   /* "id@ip:port", "" = none known */
+} nlsh_pinned_t;
+
+typedef struct {
+    void *user;
+    /** The embedder's clocks: monotonic nanoseconds, wall milliseconds. */
+    int64_t  (*mono_ns)(void *u);
+    uint64_t (*wall_ms)(void *u);
+    /** The verified validators and pins. `gen` changes when the set does; get
+     *  hands a malloc'd copy (the object frees it). Both answer from memory. */
+    uint64_t (*pinned_gen)(void *u);
+    int      (*pinned_get)(void *u, nlsh_pinned_t **out, size_t *n);
+} nlsh_embed_t;
+
+/* LIFETIMES. nlsh_new copies the struct and the strings behind `seg_dir`; every
+ * other pointer is BORROWED and must live until nlsh_free returns:
+ *   identity      the host keeps the pointer (its signing key and key-exchange
+ *                 key are used by the worker threads);
+ *   chain_id      read in nlsh_new and by every probe (32 bytes);
+ *   listen_ip, external_ip, data_path, seq_dir  read by nlsh_new only (the host
+ *                 copies them into its own buffers);
+ *   hub           used by every call; it outlives the object, and every
+ *                 context acquired from it is released by nlsh_free;
+ *   db            used by every file and probe check and by the deletion loop;
+ *                 the wrapper is closed by whoever created it, after nlsh_free;
+ *   embed.user    passed to the embed rows on every call.
+ * `listen_ip` should be the unspecified address in production: the host takes
+ * the address it advertises from it until nlsh sets the own address from a
+ * reachable verdict. */
+typedef struct {
+    const nodus_identity_t *identity;     /* the node key, has_mlkem          */
+    const uint8_t          *chain_id;     /* 32 bytes                         */
+    const char             *listen_ip;
+    uint16_t                listen_port;
+    const char             *external_ip;  /* "" = none                        */
+    const char             *data_path;    /* address book directory           */
+    const char             *seq_dir;
+    const char             *seg_dir;      /* <data>/segments                  */
+    uint64_t                epoch_length; /* E                                */
+    nls_t                  *hub;          /* borrowed                         */
+    nlsh_db_t              *db;           /* storage.db under its mutex, or
+                                           * NULL (nothing is trusted from it) */
+    nlsh_embed_t            embed;
+    /** TEST ONLY: addr_book_strict off, a dial source address, no PEX
+     *  rounds (the harness and the tests on loopback). */
+    bool                    test_lax;
+    const char             *test_dial_src;
+} nlsh_params_t;
+
+typedef struct nlsh nlsh_t;
+
+/** Build the host (not started). NULL, logged, on failure. */
+nlsh_t *nlsh_new(const nlsh_params_t *p);
+/** Start it: listener, workers, dial list. @return 0 / -1. */
+int nlsh_start(nlsh_t *h);
+/** One pass: the host's poll (waits up to `timeout_ms` for sockets), the new
+ *  context, the verified peers, reachability, held probes, status asks. */
+void nlsh_poll(nlsh_t *h, int timeout_ms);
+void nlsh_free(nlsh_t *h);
+
+/** The own fingerprint, the port listened on, the underlying host (tests). */
+const uint8_t *nlsh_me(const nlsh_t *h);
+uint16_t nlsh_port(const nlsh_t *h);
+nodus_p2p_host_t *nlsh_host(nlsh_t *h);
+
+/** What `check`, `consent` and `status` read. */
+void nlsh_reach_get(nlsh_t *h, nlsh_reach_t *out);
+/** The embedder asks for the check in mode 0 now (`check`, `consent`). */
+void nlsh_reach_request(nlsh_t *h);
+
+typedef struct {
+    uint64_t probes_answered, probes_refused, probes_held, probes_held_late,
+             probes_dropped;
+    uint64_t files_answered, files_refused, files_dropped_no_room;
+    uint64_t disk_reads;         /* pieces read from a segment file          */
+    uint64_t status_asked;       /* 0x40 StatusRequests this object sent     */
+    uint64_t sets_changed;       /* eligibility snapshots that differed      */
+    uint64_t checks_mode0;       /* mode-0 questions asked (mode 1 is the reach
+                                  * module's: nodus_p2p_reach_epoch_tick)    */
+    uint64_t deleted;            /* segment files the deletion loop removed  */
+    uint64_t addr_set;           /* own addresses handed to the host         */
+    int      held_now;           /* probes held at this moment               */
+    nlsh_caps_t caps;
+} nlsh_stats_t;
+void nlsh_stats(const nlsh_t *h, nlsh_stats_t *out);
+
+/** The status height a peer announced on 0x40 (its block store height), or
+ *  false while unknown. One place keeps the heights. */
+bool nlsh_peer_height(const nlsh_t *h, const char *peer_id, uint64_t *height);
+/** The height the checker `peer_id` is known to have COMMITTED, in the form
+ *  of nodus_p2p_reach_policy_t.checker_height (pkg9 part A): its announced
+ *  status height minus one (the reference saves a block before it applies it,
+ *  state.go:1730-1745). `h` is the nlsh_t. */
+bool nlsh_checker_height(void *h, const char *peer_id, uint64_t *height);
+
+/** The COMPLETE segment files of the published segments of `c` on disk,
+ *  ascending (malloc'd in *ks; the count is returned). */
+size_t nlsh_disk_files(const char *dir, const nls_ctx_t *c, uint64_t **ks);
+
+/** The deletion loop of 5.10: before EACH file the files on disk and
+ *  nls_next_delete are read again, so the latest trusted height of that
+ *  moment decides; each file named is deleted (nodus_seg_delete) until none
+ *  is left. `busy` are the files an open build or a read holds; the caller
+ *  closes an open build first. *deleted counts the files. @return 0 / -1
+ *  (a delete failed). */
+int nlsh_delete_step(nls_t *hub, const nls_ctx_t *c, const nlsh_caps_t *caps,
+                     int verified_run, const char *dir, const uint8_t me[64],
+                     const uint64_t *busy, size_t n_busy, unsigned *deleted);
+
+/* ── 8. storage.db under one mutex of its own ────────────────────────── */
+
+/** Wrap an open handle. NULL on memory. The handle is closed by nlsh_db_free
+ *  only when `own` is non-zero. */
+nlsh_db_t *nlsh_db_new(nodus_sdb_t *db, int own);
+void nlsh_db_free(nlsh_db_t *d);
+nodus_sdb_t *nlsh_db_handle(nlsh_db_t *d);
+/** The rows nlsc_cfg_t takes (db_lock, db_unlock, db_ctx = the wrapper). */
+void nlsh_db_lock(void *d);
+void nlsh_db_unlock(void *d);
+/** The hash source of the segment build and the period writer: every read of
+ *  storage.db goes through the mutex. The wrapper must outlive the build. */
+nodus_seg_hash_src_t nlsh_db_hash_src(nlsh_db_t *d);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NODUS_LIGHT_STORAGE_HOST_H */

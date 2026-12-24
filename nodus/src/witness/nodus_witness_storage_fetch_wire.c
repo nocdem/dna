@@ -23,8 +23,10 @@
 
 #include "witness/nodus_witness_storage_fetch.h"
 
+#include "witness/nodus_witness_storage_probe.h"   /* NODUS_STPROBE_PROOF_MAX */
 #include "crypto/hash/qgp_sha3.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #define SF_P  ((uint64_t)DNA_V2_SEGMENT_BLOCKS)
@@ -216,4 +218,72 @@ bool nodus_stfetch_ans_shape_ok(const nodus_stfetch_req_t *req,
         return a->body_len > 0 && a->body_len <= NODUS_SEG_VALSET_MAX &&
                a->proof_len == 0;
     return a->body_len <= CMT_BLOCK_PART_SIZE_BYTES && a->proof_len > 0;
+}
+
+/* THE PIECE: from the held segment file. Moved here, unchanged, from the
+ * Linux-only nodus_witness_storage_fetch.c (piece_from_file) so that the light
+ * node serves exactly the bytes the full node does. */
+nodus_stfetch_code_t nodus_stfetch_piece_from_file(const char *dir,
+                                                   const nodus_stfetch_req_t *r,
+                                                   uint8_t *out, size_t cap,
+                                                   size_t *len_out) {
+    nodus_seg_reader_t *rd = NULL;
+    int rc;
+    nodus_stfetch_code_t ret = NODUS_STFETCH_REF_FAULT;
+    uint8_t *hbuf, *body, *proto, *prf;
+    uint8_t rq[64];
+    size_t hl = 0, bl = 0, pl = 0, protol = 0;
+    uint32_t n = 0;
+    bool want_hdr;
+    if (!dir || !r || !out || !len_out || !nodus_stfetch_req_valid(r))
+        return NODUS_STFETCH_REF_FAULT;
+    *len_out = 0;
+    rc = nodus_seg_reader_open(dir, r->k, &rd);
+    if (rc == 1) return NODUS_STFETCH_REF_NOT_HELD;
+    if (rc != 0) return NODUS_STFETCH_REF_FAULT;
+
+    hbuf = malloc(NODUS_SEG_HEADER_MAX);
+    body = malloc(NODUS_STFETCH_BODY_MAX);
+    proto = malloc(NODUS_SEG_PART_PROTO_MAX);
+    prf = malloc(NODUS_STPROBE_PROOF_MAX);
+    if (!hbuf || !body || !proto || !prf || nodus_stfetch_req_id(r, rq) != 0)
+        goto done;
+    want_hdr = r->cont == NODUS_STFETCH_CONT_FIRST;
+
+    if (r->part == NODUS_SEG_PART_COMMIT || r->part == NODUS_SEG_PART_VALSET) {
+        if (nodus_seg_reader_get(rd, r->h, want_hdr ? hbuf : NULL, &hl, &n, 0,
+                                 NULL, NULL) != 0)
+            goto done;
+        if ((r->part == NODUS_SEG_PART_COMMIT
+                 ? nodus_seg_reader_commit(rd, body, NODUS_STFETCH_BODY_MAX,
+                                           &bl)
+                 : nodus_seg_reader_valset(rd, body, NODUS_STFETCH_BODY_MAX,
+                                           &bl)) != 0)
+            goto done;
+        if (nodus_stfetch_ans_encode(rq, want_hdr ? hbuf : NULL,
+                                     want_hdr ? hl : 0, body, bl, NULL, 0,
+                                     out, cap, len_out) != 0)
+            goto done;
+        ret = NODUS_STFETCH_OK;
+        goto done;
+    }
+    rc = nodus_seg_reader_get(rd, r->h, want_hdr ? hbuf : NULL, &hl, &n,
+                              r->part, proto, &protol);
+    if (rc == 1) { ret = NODUS_STFETCH_REF_NOT_HELD; goto done; }
+    if (rc != 0) goto done;
+    if (nodus_seg_part_split(proto, protol, body, &bl, prf, &pl, NULL) != 0)
+        goto done;
+    if (nodus_stfetch_ans_encode(rq, want_hdr ? hbuf : NULL,
+                                 want_hdr ? hl : 0, body, bl, prf, pl, out,
+                                 cap, len_out) != 0)
+        goto done;
+    ret = NODUS_STFETCH_OK;
+done:
+    free(prf);
+    free(proto);
+    free(body);
+    free(hbuf);
+    nodus_seg_reader_close(rd);
+    if (ret != NODUS_STFETCH_OK) *len_out = 0;
+    return ret;
 }

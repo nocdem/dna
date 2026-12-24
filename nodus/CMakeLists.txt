@@ -177,6 +177,13 @@ set(NODUS_SOURCES
     # moved out of nodus_witness_p2p.c (Linux-only list below), which
     # embeds it. In the common list so it compiles on Windows (K25-5).
     src/net/nodus_p2p_host.c
+    # The reachability check (plan 5.8), which nodus_p2p_host.c calls: in the
+    # common list so that a program that links the host links the pool on every
+    # platform. It was added further down, below the point where a Windows
+    # configure stops ("A Windows configure stops here"), so the Windows
+    # library held the host without the pool.
+    src/net/nodus_p2p_reach.c
+    src/net/nodus_p2p_reach_wire.c
 
     # Portable file layer (windows-light-storage design 2026-10-19 §3 B4):
     # positional 64-bit I/O, fsync, atomic rename-replace, unlink, mkdir,
@@ -2271,6 +2278,32 @@ if(NODUS_EVM_ENABLED)
     endif()
     add_test(NAME test_light_storage_chain COMMAND test_light_storage_chain)
 endif()
+# Light storage node, package 7, step 2 (plan 5.1, 5.7 to 5.10, T9, T11 to
+# T13): the HOST THREAD's object, tools/nodus_light_storage_host.c, compiled
+# INTO the test with the hub and the chain side (none is in libnodus). Real 4004
+# hosts on loopback, each on its own 127.0.0.x with the production filters
+# (allow_duplicate_ip off), a hand-built context, the test as the chain thread.
+# Kernel-chosen ports; a mkdtemp directory under $TMPDIR (removed); no
+# environment. Run: ctest -R test_light_storage_host. NODUS_LS_TSAN=ON builds
+# this test with -fsanitize=thread too (the two threads on storage.db).
+if(NODUS_EVM_ENABLED)
+    add_executable(test_light_storage_host tests/test_light_storage_host.c
+                   tools/nodus_light_storage.c
+                   tools/nodus_light_storage_chain.c
+                   tools/nodus_light_storage_host.c)
+    target_include_directories(test_light_storage_host PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_light_storage_host nodus dsa kem nodus crypto pthread)
+    target_compile_definitions(test_light_storage_host PRIVATE
+                               NODUS_WITNESS_INTERNAL_API)
+    target_compile_options(test_light_storage_host PRIVATE -Wall -Wextra)
+    if(NODUS_LS_TSAN)
+        target_compile_options(test_light_storage_host PRIVATE
+                               -fsanitize=thread -g -O1)
+        target_link_options(test_light_storage_host PRIVATE -fsanitize=thread)
+    endif()
+    add_test(NAME test_light_storage_host COMMAND test_light_storage_host)
+endif()
 add_executable(test_storage_consent tests/test_storage_consent.c
                tools/nodus_storage_consent.c)
 target_include_directories(test_storage_consent PRIVATE
@@ -2730,10 +2763,8 @@ add_test(NAME test_p2p_host COMMAND test_p2p_host)
 # hosts already connected, outside the host's connection set, under the
 # PRODUCTION filters (allow_duplicate_ip off, each host on its own loopback
 # address 127.0.0.x with a test-only dial source). Kernel-chosen ports; the
-# file header says how it can lie. nodus_p2p_reach.c is added to the library
-# here, outside the Linux-only lists (nodus_p2p_host.c, which calls it, is in
-# the common one), so every platform that builds the host builds the pool.
-target_sources(nodus PRIVATE src/net/nodus_p2p_reach.c src/net/nodus_p2p_reach_wire.c)
+# file header says how it can lie. nodus_p2p_reach.c is in the common source
+# list beside nodus_p2p_host.c, which calls it.
 add_executable(test_p2p_reach tests/test_p2p_reach.c)
 target_link_libraries(test_p2p_reach nodus dsa kem nodus crypto pthread)
 add_test(NAME test_p2p_reach COMMAND test_p2p_reach)

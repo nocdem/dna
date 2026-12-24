@@ -288,6 +288,14 @@ typedef struct {
     nodus_sdb_t    *db;           /* storage.db, or NULL (nothing persisted) */
     uint32_t        seats;        /* reporter seats (validators), for nlsc_sched
                                    * start-at-once group; informational here */
+    /** storage.db has ONE owner at a time (its busy time-out is 0 on purpose,
+     *  nodus_storage_db.c): both threads use this one handle under ONE mutex
+     *  of its own, not the hub's. These two rows take and give it back; the
+     *  module holds it for one whole read or one whole transaction and never
+     *  across a network call. NULL, NULL = one thread uses the handle. */
+    void          (*db_lock)(void *ctx);
+    void          (*db_unlock)(void *ctx);
+    void           *db_ctx;
 } nlsc_cfg_t;
 
 nlsc_t *nlsc_new(const nlsc_cfg_t *cfg);
