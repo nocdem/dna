@@ -550,6 +550,8 @@ struct nlsh {
     int               disk_error;     /* a write failed                       */
     int               closed;         /* the host was closed (close_host)     */
     nlsf_t           *files;          /* the assigned files (point 5)         */
+    nlsb_t           *fresh;          /* the fresh blocks (point 6)           */
+    uint64_t          fresh_seen;     /* its built files the disk count saw   */
     uint64_t          files_seen;     /* files_done the disk count has seen   */
     int               owed;           /* a snapshot rebuild is owed (K8)      */
     char              set_ip[48];     /* the last address handed to the host  */
@@ -558,6 +560,7 @@ struct nlsh {
     char              ip[48];
     uint16_t          port;
     int               checkers;
+    unsigned          code_n[7];       /* nlsh_reach_t.code_n               */
 
     nlsh_stats_t      st;
 };
@@ -854,6 +857,15 @@ static void stop_peer(nlsh_t *h, cmt_p2p_peer_t *src, int reason) {
 #define NLSH_STOP_0X72 0x72
 #define NLSH_STOP_0X73 0x73
 
+/* The module may close the peer for the message: the peer's row is cleared
+ * then, so the ID is handed over as a copy. */
+static void fresh_message(nlsh_t *h, const peer_t *p, const uint8_t *msg,
+                          size_t len) {
+    char id[CMT_P2P_ID_CAP];
+    snprintf(id, sizeof(id), "%s", p->id);
+    nlsb_on_message(h->fresh, id, msg, len, h->p.embed.mono_ns(h->p.embed.user));
+}
+
 static void r_recv_40(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
                       const uint8_t *msg, size_t len) {
     nlsh_t *h = ctx;
@@ -863,10 +875,14 @@ static void r_recv_40(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
     (void)ch_id;
     if (!p) return;
     if (!msg || len == 0) { stop_peer(h, src, NLSH_STOP_0X40); return; }
-    /* No block is asked for here (the node never asks without a span), so the
-     * only messages that matter are the small ones; a block response is
-     * dropped unread. */
-    if (len > 64) return;
+    /* A message above 64 bytes can only be a block: the fresh-block module
+     * reads it while a span is open (and may close the peer for it), else it
+     * is dropped unread. The small ones are answered here; the module gets a
+     * StatusResponse after it has been decoded once. */
+    if (len > 64) {
+        if (h->fresh) fresh_message(h, p, msg, len);
+        return;
+    }
     cmt_bsync_msg_init(&m);
     rc = cmt_bsync_msg_unmarshal(msg, len, &m);
     if (rc != CMT_OK) {
@@ -885,6 +901,18 @@ static void r_recv_40(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
         if (m.height >= 0) {
             p->height = (uint64_t)m.height;
             p->have_status = 1;
+        }
+        if (h->fresh) {
+            cmt_bsync_msg_release(&m);
+            fresh_message(h, p, msg, len);
+            return;
+        }
+        break;
+    case CMT_BSYNC_MSG_NO_BLOCK_RESPONSE:
+        if (h->fresh) {
+            cmt_bsync_msg_release(&m);
+            fresh_message(h, p, msg, len);
+            return;
         }
         break;
     default:
@@ -1289,6 +1317,15 @@ static nlsh_verdict_t reach_verdict_read(nlsh_t *h) {
     int n = nodus_p2p_reach_answers(&h->host, a, NODUS_P2P_DIAL_LIST_MAX);
     nlsh_verdict_t v = NLSH_V_UNKNOWN;
     h->checkers = n;
+    if (n > 0) {         /* the counts of the last look that held answers */
+        memset(h->code_n, 0, sizeof(h->code_n));
+        for (int i = 0; i < n; i++) {
+            unsigned c = a[i].code;
+            if (c == NODUS_REACH_CODE_REACHED && !a[i].confirmed)
+                c = NODUS_REACH_CODE_FAULT;
+            if (c <= NODUS_REACH_CODE_MAX) h->code_n[c]++;
+        }
+    }
     for (int i = 0; i < n && v != NLSH_V_REACHABLE; i++) {
         nodus_reach_verdict_t r = nodus_reach_verdict(a, n, a[i].ip, a[i].port);
         if (r == NODUS_REACH_VERDICT_REACHABLE) {
@@ -1431,6 +1468,7 @@ void nlsh_reach_get(nlsh_t *h, nlsh_reach_t *out) {
     snprintf(out->ip, sizeof(out->ip), "%s", h->ip);
     out->port = h->port;
     out->checkers = h->checkers;
+    memcpy(out->code_n, h->code_n, sizeof(out->code_n));
 }
 
 void nlsh_reach_request(nlsh_t *h) {
@@ -1611,6 +1649,8 @@ static void maintain_disk(nlsh_t *h) {
 static void close_host(nlsh_t *h) {
     if (h->closed) return;
     h->closed = 1;
+    nlsb_free(h->fresh);              /* calls no row; its files resume       */
+    h->fresh = NULL;
     /* the adapter of the fetch borrows the host: it goes first */
     nlsf_free(h->files);
     h->files = NULL;
@@ -1659,6 +1699,17 @@ void nlsh_poll(nlsh_t *h, int timeout_ms) {
     poll_held(h, now);
     poll_pending(h, now);
     status_asks(h, now);
+    /* the fresh blocks BEFORE the assigned files: both write seg-k.dat.tmp, and
+     * the files module lets go of a k in the pass in which it is claimed */
+    if (h->fresh) {
+        nlsb_stats_t bs;
+        nlsb_pass(h->fresh, h->cur, h->caps.build, h->caps.fresh, now);
+        nlsb_stats(h->fresh, &bs);
+        if (bs.builds_finished + bs.recorded != h->fresh_seen) {
+            h->fresh_seen = bs.builds_finished + bs.recorded;
+            count_disk(h);
+        }
+    }
     if (h->files) {
         nlsf_stats_t fs;
         nlsf_poll(h->files, h->caps.build, now);
@@ -1669,6 +1720,79 @@ void nlsh_poll(nlsh_t *h, int timeout_ms) {
             count_disk(h);
         }
     }
+}
+
+/* ── the rows of the fresh-block module ──────────────────────────────── */
+
+static int fb_send(void *u, const char *id, const uint8_t *msg, size_t len) {
+    nlsh_t *h = u;
+    peer_t *p = peer_find(h, id);
+    cmt_bsync_msg_t m;
+    if (!p || !nodus_p2p_host_send(&h->host, id, NLSH_CH_BLOCKSYNC, msg, len))
+        return -1;
+    /* its StatusRequest is one that status_asks need not send again */
+    cmt_bsync_msg_init(&m);
+    if (cmt_bsync_msg_unmarshal(msg, len, &m) == CMT_OK &&
+        m.kind == CMT_BSYNC_MSG_STATUS_REQUEST) {
+        p->status_asked_ns = h->p.embed.mono_ns(h->p.embed.user);
+        h->st.status_asked++;
+    }
+    cmt_bsync_msg_release(&m);
+    return 0;
+}
+
+static void fb_close_peer(void *u, const char *id, int code, int detail,
+                          uint64_t height) {
+    nlsh_t *h = u;
+    cmt_p2p_peer_t *src = peer_ptr(h, id);
+    (void)code; (void)detail; (void)height;            /* logged by the module */
+    if (src) stop_peer(h, src, NLSH_STOP_0X40);
+}
+
+/* the verified validators and pins that are connected; a member announces
+ * height 0 (plan 5.7) and is not listed */
+static size_t fb_peers(void *u, char (*ids)[NLSB_PEER_ID_MAX], size_t cap) {
+    nlsh_t *h = u;
+    size_t n = 0;
+    for (size_t i = 0; i < NLSH_PEERS_MAX && n < cap; i++) {
+        const ent_t *e;
+        if (!h->peers[i].used) continue;
+        e = snap_find_id(h, h->peers[i].id);
+        if (e && e->pin)
+            snprintf(ids[n++], NLSB_PEER_ID_MAX, "%s", h->peers[i].id);
+    }
+    return n;
+}
+
+static int fb_light_block(void *u, uint64_t height, uint8_t **bytes, size_t *len) {
+    nlsh_t *h = u;
+    return h->p.embed.light_block(h->p.embed.user, height, bytes, len);
+}
+
+/* a write that failed stops building until the next context (5.10); what the
+ * database refused stops the module itself */
+static void fb_report(void *u, nlsb_rep_t what, uint64_t height) {
+    nlsh_t *h = u;
+    (void)height;
+    if (what == NLSB_REP_SPAN_WRITE || what == NLSB_REP_BUILD_IO)
+        h->disk_error = 1;
+}
+
+/* never recorded, so never served; deleted, or the fetch of the assigned file
+ * would find it held */
+static void fb_refuse_file(void *u, uint64_t k, const uint8_t built[64],
+                           const uint8_t published[64]) {
+    nlsh_t *h = u;
+    (void)built; (void)published;
+    if (nodus_seg_delete(h->seg_dir, k) != 0)
+        QGP_LOG_WARN(LOG_TAG, "deleting the refused segment %llu failed",
+                     (unsigned long long)k);
+}
+
+static bool host_claimed(void *ctx, uint64_t k) {
+    nlsh_t *h = ctx;
+    if (h->p.claimed && h->p.claimed(h->p.claimed_ctx, k)) return true;
+    return h->fresh && nlsb_claims(h->fresh, k);
 }
 
 /* ── new / start / free ──────────────────────────────────────────────── */
@@ -1770,13 +1894,9 @@ nlsh_t *nlsh_new(const nlsh_params_t *p) {
     rc.policy.is_member = reach_is_member;
     rc.policy.is_checker = reach_is_checker;
     rc.policy.height = reach_height;
-    /* PKG 9 PART A (main merges nodus_p2p_reach.{h,c} into this worktree):
-     * the row `checker_height` of nodus_p2p_reach_policy_t is set to
-     * nlsh_checker_height here, with `rc.policy.checker_height =
-     * nlsh_checker_height;` and the object as its ctx. Until then the asker
-     * ties each checker to its own epoch by the asker's height (today's
-     * nodus_p2p_reach_epoch_tick). The function below is written to that
-     * signature and tested directly. */
+    /* each checker is asked in ITS epoch, read from the height it announced on
+     * 0x40 (status_asks keeps asking until it is in this node's epoch) */
+    rc.policy.checker_height = nlsh_checker_height;
     if (nodus_p2p_reach_enable(&h->host, &rc) != 0) goto fail;
     if (p->db) {                 /* the assigned files need the database      */
         nlsf_cfg_t fc;
@@ -1791,10 +1911,30 @@ nlsh_t *nlsh_new(const nlsh_params_t *p) {
         fc.db_ctx = p->db;
         fc.is_asked = reach_is_checker;      /* a verified validator or a pin */
         fc.is_asked_ctx = h;
-        fc.claimed = p->claimed;
-        fc.claimed_ctx = p->claimed_ctx;
+        fc.claimed = host_claimed;
+        fc.claimed_ctx = h;
         h->files = nlsf_new(&fc);
         if (!h->files) goto fail;
+        if (p->embed.light_block) {
+            nlsb_cfg_t bc;
+            memset(&bc, 0, sizeof(bc));
+            bc.seg_dir = h->seg_dir;
+            bc.hub = p->hub;
+            bc.db = nlsh_db_handle(p->db);
+            bc.hash_src = nlsh_db_hash_src(p->db);
+            bc.db_lock = nlsh_db_lock;
+            bc.db_unlock = nlsh_db_unlock;
+            bc.db_ctx = p->db;
+            bc.rows.user = h;
+            bc.rows.send = fb_send;
+            bc.rows.close_peer = fb_close_peer;
+            bc.rows.peers = fb_peers;
+            bc.rows.light_block = fb_light_block;
+            bc.rows.report = fb_report;
+            bc.rows.refuse_file = fb_refuse_file;
+            h->fresh = nlsb_new(&bc);
+            if (!h->fresh) goto fail;
+        }
     }
     h->want_mode0 = 1;           /* the check in mode 0 at start (5.8)      */
     return h;
@@ -1823,6 +1963,8 @@ int nlsh_start(nlsh_t *h) {
 
 void nlsh_free(nlsh_t *h) {
     if (!h) return;
+    nlsb_free(h->fresh);
+    h->fresh = NULL;
     nlsf_free(h->files);          /* its adapter borrows the host: first       */
     h->files = NULL;
     if (h->host_init) nodus_p2p_host_free(&h->host);
@@ -1834,6 +1976,7 @@ void nlsh_free(nlsh_t *h) {
 }
 
 nlsf_t *nlsh_files(nlsh_t *h) { return h ? h->files : NULL; }
+nlsb_t *nlsh_fresh(nlsh_t *h) { return h ? h->fresh : NULL; }
 
 const uint8_t *nlsh_me(const nlsh_t *h) { return h ? h->me : NULL; }
 uint16_t nlsh_port(const nlsh_t *h) {

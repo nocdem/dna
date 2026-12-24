@@ -35,6 +35,7 @@
 #include "dnac/cmt_merkle.h"
 #include "dnac/cmt_part_set.h"
 #include "dnac/cmt_pb.h"
+#include "dnac/cmt_light_block.h"
 #include "dnac/cmt_pb_store.h"
 #include "dnac/cmt_validator_set.h"
 #include "dnac/cmt_vote.h"
@@ -630,6 +631,57 @@ static inline void store_free(fxstore_t *fs) {
         sqlite3_close(fs->db);
     }
     memset(fs, 0, sizeof(*fs));
+}
+
+/* ── a LightBlock of the fixture, as the light store and the hub give it ─ */
+
+static inline int fx_light_block(uint64_t h, int with_vs, int bad_vs, uint8_t **out, size_t *len) {
+    cmt_pb_light_block_t *lb = calloc(1, sizeof(*lb));
+    cmt_pb_validator_t *pv = calloc(CMT_VALSET_MAX, sizeof(*pv));
+    cmt_commit_sig_t *sig = calloc(1, sizeof(*sig));
+    const size_t cap = cmt_pb_light_block_upper_bound(CMT_VALSET_MAX, 1);
+    uint8_t *buf = cap ? malloc(cap) : NULL;
+    const fx_id_t *id = &FX.id[h - FX.base];
+    size_t n = 0;
+    int ret = -1;
+    if (!lb || !pv || !sig || !buf) goto done;
+    lb->validator_set.validators = pv;
+    lb->validator_set.validators_cap = CMT_VALSET_MAX;
+    lb->signed_header.commit.signatures = sig;
+    lb->signed_header.commit.signatures_cap = 1;
+    cmt_pb_light_block_init(lb);
+    lb->has_signed_header = true;
+    lb->signed_header.has_header = true;
+    if (cmt_pb_header_unmarshal(FX.hdr[h - FX.base], FX.hdr_len[h - FX.base],
+                                &lb->signed_header.header) != CMT_OK)
+        goto done;
+    lb->signed_header.has_commit = true;
+    cmt_pb_commit_sig_init(&sig[0]);
+    sig[0].block_id_flag = CMT_BLOCK_ID_FLAG_ABSENT;
+    lb->signed_header.commit.height = (int64_t)h;
+    lb->signed_header.commit.round = 0;
+    memcpy(lb->signed_header.commit.block_id.hash, id->hash, 64);
+    lb->signed_header.commit.block_id.hash_len = 64;
+    lb->signed_header.commit.block_id.part_set_header.total = id->total;
+    memcpy(lb->signed_header.commit.block_id.part_set_header.hash, id->phash, 64);
+    lb->signed_header.commit.block_id.part_set_header.hash_len = 64;
+    lb->signed_header.commit.signatures_len = 1;
+    if (with_vs) {
+        lb->has_validator_set = true;
+        if (cmt_validator_set_to_proto(&g_vs, &lb->validator_set) != CMT_OK) goto done;
+        if (bad_vs) lb->validator_set.validators[0].voting_power += 1;
+    }
+    if (cmt_pb_light_block_marshal(lb, buf, cap, &n) != CMT_OK) goto done;
+    *out = buf;
+    *len = n;
+    buf = NULL;
+    ret = 0;
+done:
+    free(buf);
+    free(sig);
+    free(pv);
+    free(lb);
+    return ret;
 }
 
 #endif /* TEST_SPAN_FIXTURE_H */

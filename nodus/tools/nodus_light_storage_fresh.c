@@ -157,18 +157,21 @@ static void report(nlsb_t *f, nlsb_rep_t what, uint64_t height) {
 
 /* ── the light block: the top header and the validator set ───────────── */
 
-/* The light block of a verified height from the host's rows, decoded; NULL
- * when the light store does not have it (or it does not decode: logged). */
-static cmt_light_block_buf_t *row_lb(nlsb_t *f, uint64_t height) {
+/* The light block of a verified height from the host's rows, decoded, or NULL
+ * with *why: NLSB_LB_NONE = the light client does not have it (or it does not
+ * decode: logged), NLSB_LB_LATER = not known yet (or no memory). */
+static cmt_light_block_buf_t *row_lb(nlsb_t *f, uint64_t height, int *why) {
     uint8_t *bytes = NULL;
     size_t len = 0;
     cmt_light_block_buf_t *b;
+    int rc;
+    *why = NLSB_LB_NONE;
     if (!f->c.rows.light_block) return NULL;
-    if (f->c.rows.light_block(f->c.rows.user, height, &bytes, &len) != 0 ||
-        !bytes)
-        return NULL;
+    rc = f->c.rows.light_block(f->c.rows.user, height, &bytes, &len);
+    if (rc == NLSB_LB_LATER) *why = NLSB_LB_LATER;
+    if (rc != NLSB_LB_FOUND || !bytes) return NULL;
     b = cmt_light_block_buf_new();
-    if (!b) { free(bytes); return NULL; }
+    if (!b) { free(bytes); *why = NLSB_LB_LATER; return NULL; }
     if (cmt_light_block_decode(bytes, len, CMT_BLOCK_PROTOCOL, b) != CMT_OK) {
         QGP_LOG_WARN(LOG_TAG, "the light block of %" PRIu64 " does not decode",
                      height);
@@ -237,14 +240,15 @@ done:
     return ret;
 }
 
-/* The top of a span of `high` from the host's light store. 0 found / 1 not. */
+/* The top of a span of `high` from the host's light store: NLSB_LB_*. */
 static int top_at(nlsb_t *f, uint64_t high, nodus_span_top_t *top) {
-    cmt_light_block_buf_t *b = row_lb(f, high);
+    int why;
+    cmt_light_block_buf_t *b = row_lb(f, high, &why);
     int rc;
-    if (!b) return 1;
+    if (!b) return why;
     rc = lb_top(b, high, top);
     cmt_light_block_buf_free(b);
-    return rc == 0 ? 0 : 1;
+    return rc == 0 ? NLSB_LB_FOUND : NLSB_LB_NONE;
 }
 
 /* ── storage.db ──────────────────────────────────────────────────────── */
@@ -638,7 +642,9 @@ static void resume_next(nlsb_t *f) {
         const range_t r = f->q[f->qi];
         nodus_span_top_t top;
         nodus_span_rc_t rc;
-        if (top_at(f, r.high, &top) != 0) {       /* nothing binds its blocks */
+        const int have = top_at(f, r.high, &top);
+        if (have == NLSB_LB_LATER) break;         /* the host looks it up    */
+        if (have != NLSB_LB_FOUND) {              /* nothing binds its blocks */
             QGP_LOG_WARN(LOG_TAG, "span file %" PRIu64 "-%" PRIu64 ": the light "
                          "store has no header at %" PRIu64 ": removed", r.low,
                          r.high, r.high);
@@ -711,9 +717,13 @@ static void plan_span(nlsb_t *f) {
             f->st.spans_discarded++;
         }
     free(info);
-    if (top_at(f, T, &top) != 0) {         /* the light store has none yet */
-        f->plan_next_ns = f->now + NLSB_PLAN_GAP_NS;
-        return;
+    {
+        const int have = top_at(f, T, &top);
+        if (have != NLSB_LB_FOUND) {       /* the light store has none yet */
+            f->plan_next_ns = f->now + (have == NLSB_LB_LATER
+                                            ? NLSB_LATER_NS : NLSB_PLAN_GAP_NS);
+            return;
+        }
     }
     rc = span_open(f, &top, c);
     if (rc == NODUS_SPAN_OK) return;
@@ -827,7 +837,12 @@ static void valset_step(nlsb_t *f, uint64_t h) {
     nodus_seg_v_t v;
     if (f->now < f->lb_next_ns) return;
     if (f->store_bad_h != h && f->now >= f->store_next_ns) {
-        cmt_light_block_buf_t *b = row_lb(f, h);
+        int why;
+        cmt_light_block_buf_t *b = row_lb(f, h, &why);
+        if (!b && why == NLSB_LB_LATER) {
+            f->lb_next_ns = f->now + NLSB_LATER_NS;
+            return;
+        }
         if (b) {
             if (lb_valset(b, h, &vs, &vl) != 0) vs = NULL;
             cmt_light_block_buf_free(b);

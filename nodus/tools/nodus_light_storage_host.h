@@ -44,6 +44,7 @@
 #include "nodus_light_storage.h"
 #include "nodus_light_storage_chain.h"
 #include "nodus_light_storage_files.h"
+#include "nodus_light_storage_fresh.h"
 
 #include "net/nodus_p2p_host.h"
 #include "net/nodus_p2p_reach.h"
@@ -222,6 +223,12 @@ typedef struct {
     char           ip[48];          /* "a.b.c.d"                              */
     uint16_t       port;
     int            checkers;        /* answers held                           */
+    /** The answers of the last round by their code (nodus_p2p_reach_wire.h
+     *  NODUS_REACH_CODE_*: 0 reached .. 6 no record). The held answers are
+     *  gone when a round closes, so `check` could not tell "no connection"
+     *  from "something else answers there" without these. A "reached" that
+     *  this node's own listener did not see counts as 5 (fault). */
+    unsigned       code_n[7];
 } nlsh_reach_t;
 
 /* ── 7. deletion ─────────────────────────────────────────────────────── */
@@ -254,6 +261,15 @@ typedef struct {
      *  hands a malloc'd copy (the object frees it). Both answer from memory. */
     uint64_t (*pinned_gen)(void *u);
     int      (*pinned_get)(void *u, nlsh_pinned_t **out, size_t *n);
+    /** The light block (a tendermint LightBlock proto: header, commit,
+     *  validator set) of a height the light client has VERIFIED, malloc'd.
+     *  @return NLSB_LB_FOUND, NLSB_LB_NONE (looked for and not there: a span
+     *  file that needs it is thrown away) or NLSB_LB_LATER (not known yet, ask
+     *  again). Called on the host thread and answered from memory (the light
+     *  store is the chain thread's). NULL = no fresh blocks are fetched and no
+     *  segment is built from them. */
+    int      (*light_block)(void *u, uint64_t height, uint8_t **bytes,
+                            size_t *len);
 } nlsh_embed_t;
 
 /* LIFETIMES. nlsh_new copies the struct and the strings behind `seg_dir`; every
@@ -285,9 +301,9 @@ typedef struct {
     nlsh_db_t              *db;           /* storage.db under its mutex, or
                                            * NULL (nothing is trusted from it) */
     nlsh_embed_t            embed;
-    /** The fresh-block module builds, or can build, segment k from its spool:
-     *  the fetch of assigned files leaves it alone (NULL = never). Called on
-     *  the host thread. */
+    /** TEST ONLY: one more reason, beside the fresh-block module's own claim
+     *  (nlsb_claims), for the fetch of assigned files to leave segment k
+     *  alone (NULL = none). Called on the host thread. */
     bool                  (*claimed)(void *ctx, uint64_t k);
     void                   *claimed_ctx;
     /** TEST ONLY: addr_book_strict off, a dial source address, no PEX
@@ -338,6 +354,9 @@ void nlsh_stats(const nlsh_t *h, nlsh_stats_t *out);
 /** The fetch of the assigned files (counters for tests and `status`); NULL
  *  after the host closed or without a database. */
 nlsf_t *nlsh_files(nlsh_t *h);
+/** The fresh blocks (counters for tests and `status`); NULL after the host
+ *  closed, without a database or without embed.light_block. */
+nlsb_t *nlsh_fresh(nlsh_t *h);
 
 /** The status height a peer announced on 0x40 (its block store height), or
  *  false while unknown. One place keeps the heights. */

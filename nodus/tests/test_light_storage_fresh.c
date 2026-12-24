@@ -64,8 +64,13 @@
  *           (c) a restart in the middle of a segment build resumes the
  *           temporary files and the published file is byte-equal; (d) the
  *           top header is no longer in the light store: the file is removed,
- *           and a later span downloads the blocks again. Break: the
- *           `top_at` test of resume_next → (d) keeps a file it cannot bind.
+ *           and a later span downloads the blocks again; (e) the light
+ *           client does not know yet whether it has that header (the first
+ *           seconds of a program, its cache in memory is empty): the file
+ *           stays and is resumed when it knows; in (c) the validator set is
+ *           waited for in the same way and no node is asked. Break: the
+ *           `top_at` test of resume_next → (d) keeps a file it cannot bind;
+ *           its NLSB_LB_LATER line → (e) loses the file.
  *  valset   the validator set of kP not in the store: ONE request through the
  *           hub, a WRONG set refused and asked again, a FAILED request asked
  *           again, the right one accepted. Break: delete `nls_lb_request` in
@@ -199,57 +204,6 @@ static int write_span(const char *dir, uint64_t low, uint64_t high,
     return rc;
 }
 
-/* ── a LightBlock of the fixture, as the light store and the hub give it ─ */
-
-static int make_lb(uint64_t h, int with_vs, int bad_vs, uint8_t **out, size_t *len) {
-    cmt_pb_light_block_t *lb = calloc(1, sizeof(*lb));
-    cmt_pb_validator_t *pv = calloc(CMT_VALSET_MAX, sizeof(*pv));
-    cmt_commit_sig_t *sig = calloc(1, sizeof(*sig));
-    const size_t cap = cmt_pb_light_block_upper_bound(CMT_VALSET_MAX, 1);
-    uint8_t *buf = cap ? malloc(cap) : NULL;
-    const fx_id_t *id = &FX.id[h - FX.base];
-    size_t n = 0;
-    int ret = -1;
-    if (!lb || !pv || !sig || !buf) goto done;
-    lb->validator_set.validators = pv;
-    lb->validator_set.validators_cap = CMT_VALSET_MAX;
-    lb->signed_header.commit.signatures = sig;
-    lb->signed_header.commit.signatures_cap = 1;
-    cmt_pb_light_block_init(lb);
-    lb->has_signed_header = true;
-    lb->signed_header.has_header = true;
-    if (cmt_pb_header_unmarshal(FX.hdr[h - FX.base], FX.hdr_len[h - FX.base],
-                                &lb->signed_header.header) != CMT_OK)
-        goto done;
-    lb->signed_header.has_commit = true;
-    cmt_pb_commit_sig_init(&sig[0]);
-    sig[0].block_id_flag = CMT_BLOCK_ID_FLAG_ABSENT;
-    lb->signed_header.commit.height = (int64_t)h;
-    lb->signed_header.commit.round = 0;
-    memcpy(lb->signed_header.commit.block_id.hash, id->hash, 64);
-    lb->signed_header.commit.block_id.hash_len = 64;
-    lb->signed_header.commit.block_id.part_set_header.total = id->total;
-    memcpy(lb->signed_header.commit.block_id.part_set_header.hash, id->phash, 64);
-    lb->signed_header.commit.block_id.part_set_header.hash_len = 64;
-    lb->signed_header.commit.signatures_len = 1;
-    if (with_vs) {
-        lb->has_validator_set = true;
-        if (cmt_validator_set_to_proto(&g_vs, &lb->validator_set) != CMT_OK) goto done;
-        if (bad_vs) lb->validator_set.validators[0].voting_power += 1;
-    }
-    if (cmt_pb_light_block_marshal(lb, buf, cap, &n) != CMT_OK) goto done;
-    *out = buf;
-    *len = n;
-    buf = NULL;
-    ret = 0;
-done:
-    free(buf);
-    free(sig);
-    free(pv);
-    free(lb);
-    return ret;
-}
-
 /* ── the host: rows over fake peers ──────────────────────────────────── */
 
 typedef enum { TP_HONEST = 0, TP_SILENT, TP_LATE, TP_SLOW, TP_BAD_AT } tmode_t;
@@ -282,6 +236,8 @@ typedef struct {
     tpeer_t       p[MAXP];
     size_t        np;
     uint64_t      hide_h;           /* the light store has no block of this height */
+    uint64_t      later_h;          /* "not looked up yet" for this height ...     */
+    unsigned      later_left;       /* ... this many more times                    */
     uint64_t      store_vs_h;       /* the store's block of this height has the set */
     int           hub_bad_left;     /* answers with a wrong set */
     int           hub_fail_left;    /* requests that fail */
@@ -422,8 +378,13 @@ static size_t row_peers(void *u, char (*ids)[NLSB_PEER_ID_MAX], size_t cap) {
 
 static int row_light_block(void *u, uint64_t h, uint8_t **b, size_t *n) {
     th_t *t = u;
-    if (h == t->hide_h || h <= FX.base || h > fx_hi()) return 1;
-    return make_lb(h, t->store_vs_h && h == t->store_vs_h, 0, b, n) == 0 ? 0 : 1;
+    if (h == t->later_h && t->later_left > 0) {
+        t->later_left--;
+        return NLSB_LB_LATER;
+    }
+    if (h == t->hide_h || h <= FX.base || h > fx_hi()) return NLSB_LB_NONE;
+    return fx_light_block(h, t->store_vs_h && h == t->store_vs_h, 0, b, n) == 0
+               ? NLSB_LB_FOUND : NLSB_LB_NONE;
 }
 
 static void row_report(void *u, nlsb_rep_t what, uint64_t h) {
@@ -594,7 +555,7 @@ static void th_chain(th_t *t) {
             continue;
         }
         if (h <= FX.base || h > fx_hi() ||
-            make_lb(h, 1, t->hub_bad_left > 0, &b, &n) != 0) {
+            fx_light_block(h, 1, t->hub_bad_left > 0, &b, &n) != 0) {
             nls_lb_done(t->hub, h, NULL, 0);
             continue;
         }
@@ -952,9 +913,13 @@ static int t_restart(void) {
     CHECK(run_until(&t, W_STEPS, 12, 20000) == 0, "the build is under way");
     CHECK(stat_of(&t, W_BUILDS_FIN) == 0, "not finished");
     th_drop_fresh(&t);
+    t.later_h = 2 * P_LEN;                         /* the set's height */
+    t.later_left = 3;
     CHECK(th_new_fresh(&t) == 0, "restart");
     CHECK(run_until(&t, W_BUILDS_FIN, 1, 30000) == 0, "the build resumed and ended");
     CHECK(export_equal(t.dir, 2) == 0, "byte-equal to a full node's export");
+    CHECK(t.later_left == 0 && t.hub_requests == 0,
+          "it waited for the light store and asked no node");
     th_free(&t);
 
     /* (d) the top header is no longer in the light store */
@@ -969,6 +934,24 @@ static int t_restart(void) {
     CHECK(file_size(path) < 0, "it is gone from the disk");
     t.hide_h = 0;
     CHECK(run_until(&t, W_SPANS_DONE, 1, 12000) == 0, "the blocks are downloaded again");
+    CHECK(hashes_equal(&t, P_LEN, P_LEN + 3 * E) == 0, "hashes");
+    th_free(&t);
+
+    /* (e) the light client does not know yet whether it has the top header (a
+     * program that has just started): the file stays until it knows */
+    CHECK(th_init(&t, "restart_e", 4, 1, P_LEN + 3 * E, 0) == 0, "setup");
+    CHECK(run_accepted(&t, E, 8000) == 0, "a third of the span is in");
+    th_drop_fresh(&t);
+    t.later_h = P_LEN + 3 * E;
+    t.later_left = 60;
+    CHECK(th_new_fresh(&t) == 0, "restart");
+    run_rounds(&t, 20);
+    CHECK(t.later_left > 0 && t.later_left < 60, "asked, and not known yet");
+    CHECK(stat_of(&t, W_DISCARDED) == 0, "nothing is thrown away");
+    span_file(t.dir, P_LEN, P_LEN + 3 * E, path, sizeof(path));
+    CHECK(file_size(path) > 0, "the file is still there");
+    CHECK(run_until(&t, W_SPANS_DONE, 1, 12000) == 0, "then it is resumed and completed");
+    CHECK(stat_of(&t, W_DISCARDED) == 0, "never thrown away");
     CHECK(hashes_equal(&t, P_LEN, P_LEN + 3 * E) == 0, "hashes");
     th_free(&t);
     return 0;

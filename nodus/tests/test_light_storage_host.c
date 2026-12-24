@@ -91,6 +91,8 @@
  *          `w->hh` taken anew with every probe (c); r_remove_peer clearing
  *          h->wishes (d); the `now - w->since_ns` test (e).
  *  wire 9  nlsh_poll: drop the `!h->caps.listener` branch.
+ *  reach K3 nlsh_new: `rc.policy.checker_height` left NULL (every checker is
+ *          taken to be in this node's epoch and asked at once).
  *  reach 1 reach_verdict_read: `h->have_addr = 1;` removed. (The REACHABLE test
  *          of reach_take_address breaks nothing alone: have_addr is set for a
  *          reachable address only.)
@@ -1862,6 +1864,9 @@ static int group_reach(void) {
     CHECK(rr.verdict == NLSH_V_REACHABLE && rr.have_addr &&
           strcmp(rr.ip, "127.0.0.2") == 0 && rr.port == nlsh_port(g_L),
           "reachable at the address the checkers saw");
+    CHECK(rr.code_n[NODUS_REACH_CODE_REACHED] >= NODUS_REACH_VERDICT_MIN &&
+          rr.code_n[NODUS_REACH_CODE_NO_CONN] == 0,
+          "the answers are counted by their code");
     {
         nlsh_stats_t st;
         nlsh_stats(g_L, &st);
@@ -1888,6 +1893,21 @@ static int group_reach(void) {
              cmt_p2p_addrbook_record(R[2].h.book, lid2, NULL) &&
              cmt_p2p_addrbook_record(R[3].h.book, lid2, NULL), 30000,
              "the four checkers hold the record of the light node");
+        {   /* no checker has announced a height yet: the question of the epoch
+             * is tied to THEIR epoch, so none is out, although this node's own
+             * is known and its CURRENT record has left. (The verdict made it
+             * sign a second record; peer exchange sends that one 30 s after the
+             * first, and nobody is asked before.) */
+            nodus_p2p_reach_stats_t rs;
+            WAIT(nodus_p2p_host_own_record_state(hh, R[0].sid, NULL) == NODUS_P2P_OWNREC_LEFT &&
+                 nodus_p2p_host_own_record_state(hh, R[1].sid, NULL) == NODUS_P2P_OWNREC_LEFT &&
+                 nodus_p2p_host_own_record_state(hh, R[2].sid, NULL) == NODUS_P2P_OWNREC_LEFT &&
+                 nodus_p2p_host_own_record_state(hh, R[3].sid, NULL) == NODUS_P2P_OWNREC_LEFT,
+                 60000, "the current record has left to all four");
+            pump(600);
+            nodus_p2p_reach_stats(hh, &rs);
+            CHECK(rs.asks == 0, "a checker of unknown height is not asked");
+        }
         g_chk_height = 5 * (int64_t)E_LEN + 1;   /* the checkers are at epoch 5 */
         (void)nls_note_trusted(g_hub, 5 * E_LEN);
         (void)nodus_net_close(hh->io.listen_fd);
@@ -1911,6 +1931,9 @@ static int group_reach(void) {
              "no address is taken");
     CHECK(reach_world(1, 4, 0, &rr) == 0, "world");
     CHECK(rr.verdict == NLSH_V_CLOSED, "closed");
+    CHECK(rr.code_n[NODUS_REACH_CODE_NO_CONN] >= NODUS_REACH_VERDICT_MIN &&
+          rr.code_n[NODUS_REACH_CODE_REACHED] == 0,
+          "\"no connection\" is told apart from the other answers");
     {
         nlsh_stats_t st;
         nlsh_stats(g_L, &st);

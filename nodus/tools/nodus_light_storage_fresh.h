@@ -158,6 +158,13 @@ extern "C" {
  *  least). 64 blocks at 42 KB = 2.7 MB; a 22 MB block is a slice of one. */
 #define NLSB_REPLAY_BLOCKS    64u
 #define NLSB_REPLAY_BYTES     (4ull * 1024ull * 1024ull)
+/** What rows.light_block answers (below). */
+#define NLSB_LB_FOUND  0
+#define NLSB_LB_NONE   1
+#define NLSB_LB_LATER  2
+/** CHOSEN: after NLSB_LB_LATER the row is asked again after this long. */
+#define NLSB_LATER_NS  (500LL * 1000000LL)
+
 /** CHOSEN: a validator set that did not come (the hub's request failed, or
  *  its answer was refused) is asked for again after this long, and the hub's
  *  chain thread takes the next node first (nodus_light_storage_chain.c). */
@@ -215,8 +222,11 @@ typedef struct {
     size_t (*peers)(void *u, char (*ids)[NLSB_PEER_ID_MAX], size_t cap);
     /** The light block (a tendermint LightBlock proto: header, commit and
      *  validator set, as nodus_light_storage_chain.h's light_block hands them
-     *  to nls_lb_done) of a verified `height`, malloc'd; 0 found, 1 "not
-     *  there" (the light store does not hold it). Answered from memory. */
+     *  to nls_lb_done) of a verified `height`, malloc'd. Answered from memory:
+     *  NLSB_LB_FOUND; NLSB_LB_NONE = the light client has looked and does not
+     *  have it; NLSB_LB_LATER = not looked up yet, ask again. Only NONE makes
+     *  this object throw a span file away (nothing binds its blocks), so a
+     *  host that does not know yet must never answer NONE. */
     int (*light_block)(void *u, uint64_t height, uint8_t **bytes, size_t *len);
     /** Something failed that stops the work until the next context (a write
      *  error, a database refusal): nothing more is asked for. NULL = ignore. */

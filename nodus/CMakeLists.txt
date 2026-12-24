@@ -2320,6 +2320,7 @@ if(NODUS_EVM_ENABLED)
                    tools/nodus_light_storage.c
                    tools/nodus_light_storage_chain.c
                    tools/nodus_light_storage_files.c
+                   tools/nodus_light_storage_fresh.c
                    tools/nodus_light_storage_host.c)
     target_include_directories(test_light_storage_host PRIVATE
                                ${CMAKE_CURRENT_SOURCE_DIR}/tools)
@@ -2348,6 +2349,7 @@ if(NODUS_EVM_ENABLED)
                    tools/nodus_light_storage.c
                    tools/nodus_light_storage_chain.c
                    tools/nodus_light_storage_files.c
+                   tools/nodus_light_storage_fresh.c
                    tools/nodus_light_storage_host.c)
     target_include_directories(test_light_storage_files PRIVATE
                                ${CMAKE_CURRENT_SOURCE_DIR}/tools)
@@ -2361,6 +2363,30 @@ if(NODUS_EVM_ENABLED)
         target_link_options(test_light_storage_files PRIVATE -fsanitize=thread)
     endif()
     add_test(NAME test_light_storage_files COMMAND test_light_storage_files)
+endif()
+# The fresh blocks and the assigned files JOINED in the host object, on real
+# 4004 hosts over loopback: test_light_storage_join. At the production epoch
+# length only the first of its three cases runs (a whole period has 17280
+# blocks). NODUS_LS_TSAN as above. mkdtemp under $TMPDIR (removed); no
+# environment.
+if(NODUS_EVM_ENABLED)
+    add_executable(test_light_storage_join tests/test_light_storage_join.c
+                   tools/nodus_light_storage.c
+                   tools/nodus_light_storage_files.c
+                   tools/nodus_light_storage_fresh.c
+                   tools/nodus_light_storage_host.c)
+    target_include_directories(test_light_storage_join PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_light_storage_join nodus dsa kem nodus crypto pthread)
+    target_compile_definitions(test_light_storage_join PRIVATE
+                               NODUS_WITNESS_INTERNAL_API)
+    target_compile_options(test_light_storage_join PRIVATE -Wall -Wextra)
+    if(NODUS_LS_TSAN)
+        target_compile_options(test_light_storage_join PRIVATE
+                               -fsanitize=thread -g -O1)
+        target_link_options(test_light_storage_join PRIVATE -fsanitize=thread)
+    endif()
+    add_test(NAME test_light_storage_join COMMAND test_light_storage_join)
 endif()
 add_executable(test_storage_consent tests/test_storage_consent.c
                tools/nodus_storage_consent.c)
