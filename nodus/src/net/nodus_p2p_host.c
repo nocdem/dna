@@ -2096,6 +2096,11 @@ int nodus_p2p_host_init(nodus_p2p_host_t *h, const nodus_p2p_host_params_t *prm)
         cmt_p2p_switch_set_member_places(&p->sw, p->budget.member_reserve,
                                          p->budget.member_idle_ns);
     }
+    if (p->budget.redial_first_ns > 0) {
+        cmt_p2p_switch_set_redial_rest(&p->sw, p->budget.redial_short_ns,
+                                       p->budget.redial_first_ns,
+                                       p->budget.redial_max_ns);
+    }
     /* The caller's reactors, in its order (the witness: CONSENSUS first —
      * its InitPeer assigns the consensus index, nodus_witness_p2p.h). */
     for (i = 0; i < prm->n_reactors; i++) {
@@ -2418,6 +2423,9 @@ void nodus_p2p_budget_light(nodus_p2p_budget_t *b)
     b->holder_idle_ns = NODUS_P2P_BUDGET_IDLE_NS;
     b->recv_budget_bytes = NODUS_P2P_BUDGET_RECV_BYTES;
     b->recv_budget_channel = NODUS_P2P_BUDGET_RECV_CHANNEL;
+    b->redial_short_ns = NODUS_P2P_BUDGET_REDIAL_SHORT_NS;
+    b->redial_first_ns = NODUS_P2P_BUDGET_REDIAL_FIRST_NS;
+    b->redial_max_ns = NODUS_P2P_BUDGET_REDIAL_MAX_NS;
 }
 
 int nodus_p2p_host_sets_changed(nodus_p2p_host_t *h,

@@ -421,6 +421,15 @@ typedef struct {
      *  256 MiB, channel 0x40). 0 = the reference's buffers. */
     size_t   recv_budget_bytes;
     uint8_t  recv_budget_channel;
+    /** The pause before a persistent peer (validator, pin) is redialled after
+     *  a connection shorter than `redial_short_ns`: `redial_first_ns`, twice
+     *  as long after each further short one, at most `redial_max_ns`
+     *  (cmt_p2p_switch_set_redial_rest: a full validator refuses a node that
+     *  is no member yet only after the handshake). first 0 = no pause, the
+     *  reference. */
+    int64_t  redial_short_ns;
+    int64_t  redial_first_ns;
+    int64_t  redial_max_ns;
 } nodus_p2p_budget_t;
 
 /** The plan's numbers (5.7): cap 846, reserve 40, idle 60 s, 8 holder
@@ -431,6 +440,12 @@ typedef struct {
 #define NODUS_P2P_BUDGET_HOLDER_PLACES  8
 #define NODUS_P2P_BUDGET_RECV_BYTES     ((size_t)256 * 1024 * 1024)
 #define NODUS_P2P_BUDGET_RECV_CHANNEL   0x40
+/** CHOSEN: the first pause is the reference's own redial interval (5 s,
+ *  switch.go:22); at 60 s a refused node costs 8 validators together one
+ *  handshake every 7.5 s and still gets a free place within a minute. */
+#define NODUS_P2P_BUDGET_REDIAL_SHORT_NS (60LL * 1000 * 1000 * 1000)
+#define NODUS_P2P_BUDGET_REDIAL_FIRST_NS (5LL * 1000 * 1000 * 1000)
+#define NODUS_P2P_BUDGET_REDIAL_MAX_NS   (60LL * 1000 * 1000 * 1000)
 /** The most holder dials the host tracks (array size). */
 #define NODUS_P2P_HOLDER_MAX            8
 /** The most entries of the replaceable dial list: 128 validators + 16 pins

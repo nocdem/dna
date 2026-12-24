@@ -220,6 +220,13 @@ typedef struct {
     char id[CMT_P2P_ID_CAP];
 } cmt_p2p_sw_id_t;
 
+/** A persistent peer whose last connection was a short one, and the pause
+ *  that followed it (cmt_p2p_switch_set_redial_rest). */
+typedef struct {
+    char    id[CMT_P2P_ID_CAP];
+    int64_t rest_ns;
+} cmt_p2p_sw_rest_t;
+
 /** switch.go:73-100 `Switch`. */
 typedef struct cmt_p2p_switch {
     cmt_p2p_switch_config_t cfg;
@@ -265,6 +272,11 @@ typedef struct cmt_p2p_switch {
     /** Inbound member places (cmt_p2p_switch_set_member_places); 0 = off. */
     int     member_reserve;
     int64_t member_idle_ns;
+    /** The pause before a redial after a short connection
+     *  (cmt_p2p_switch_set_redial_rest); rest 0 = none, the reference. */
+    int64_t rest_short_ns, rest_first_ns, rest_max_ns;
+    cmt_p2p_sw_rest_t *rests;
+    int n_rests, cap_rests;
     /** Counters (tests, logs): peers refused as not eligible; inbound
      *  members refused because the member places were full; member peers
      *  closed to make room. */
@@ -451,6 +463,28 @@ int cmt_p2p_switch_recheck_eligibility(cmt_p2p_switch_t *sw);
  */
 void cmt_p2p_switch_set_member_places(cmt_p2p_switch_t *sw, int reserve,
                                       int64_t idle_ns);
+
+/**
+ * OPTIONAL, not in the reference: a pause before a persistent peer is redialled
+ * when its last connection was a short one.
+ *
+ * switch.go:336-357, :400-426: a persistent peer that is stopped is redialled
+ * at once; the pause of 5 s belongs to a dial that FAILED. A peer that refuses
+ * this node only after the handshake (its places for unknown peers are full,
+ * switch.go:694-706) makes every dial succeed and every connection end, so the
+ * two shake hands without a pause for as long as the places are full. For a
+ * full node that is the reference's behaviour and stays. A light storage node
+ * that is not a member yet meets exactly that on every full validator, on a
+ * home line.
+ *
+ * With `first_ns` > 0: a connection that ended before it was `short_ns` old is
+ * followed by a pause of `first_ns`, twice as long after each further short
+ * one, at most `max_ns`. A connection that lived longer clears it: the next
+ * redial is at once, as in the reference. Dials that fail keep the reference's
+ * own schedule. `first_ns` 0 switches it off (the state after init).
+ */
+void cmt_p2p_switch_set_redial_rest(cmt_p2p_switch_t *sw, int64_t short_ns,
+                                    int64_t first_ns, int64_t max_ns);
 
 /**
  * Phase F4 — the error `DialPeerWithAddress` (switch.go:554-563) returns
