@@ -9,7 +9,7 @@
 // consent with non-ASCII text; the fragment reader accepts one well-formed
 // answer and returns "damaged" / "too-long" for everything else (no dot, short
 // or upper-case token, bad base64url, invalid UTF-8, empty, over 64 KB of data
-// or 32 KB of text); the open request lives 15 minutes, is used once, a wrong
+// or 32 KB of text); the open request lives 30 minutes, is used once, a wrong
 // token neither takes nor uses it up, and a new request replaces the old one;
 // the page offers the program on Windows desktops only; the wallet is shown as
 // 4…4; the listener answers only well-formed answer messages and tells the
@@ -18,7 +18,7 @@
 // in with textContent.
 // Run: node --test test/storage-link.test.js. Nothing is written anywhere.
 // What would make it fail: a changed parameter name or order in the link, a
-// lenient base64url decoder, a request that survives its first use or its 15
+// lenient base64url decoder, a request that survives its first use or its 30
 // minutes, a listener that answers a message of another shape, or markup built
 // from the answer.
 import test from 'node:test';
@@ -100,7 +100,11 @@ test('fragment: one well-formed answer is read; no answer at all is null; every 
   assert.equal(atLimit.ok, true, 'exactly 32 KB of text is taken');
 });
 
-test('open request: one at a time, 15 minutes, used once; a wrong token does not use it up', () => {
+test('open request: longer than the program may take to answer (15 minutes for the link, 200 s and 90 s for its check)', () => {
+  assert.ok(REQUEST_TTL_MS > (15 * 60 + 200 + 90) * 1000);
+});
+
+test('open request: one at a time, 30 minutes, used once; a wrong token does not use it up', () => {
   let clock = 1000, n = 0;
   const request = createOpenRequest({ now: () => clock, random: () => `t${++n}` });
   assert.deepEqual(request.take('t1'), { ok: false, reason: 'none' });
@@ -116,7 +120,7 @@ test('open request: one at a time, 15 minutes, used once; a wrong token does not
   const second = request.open(), third = request.open();
   assert.deepEqual(request.take(second), { ok: false, reason: 'wrong' }, 'a new request replaced the old one');
   clock += REQUEST_TTL_MS;
-  assert.deepEqual(request.take(third), { ok: true }, 'exactly 15 minutes is still inside');
+  assert.deepEqual(request.take(third), { ok: true }, 'exactly 30 minutes is still inside');
   request.open();
   clock += REQUEST_TTL_MS + 1;
   assert.equal(request.isOpen(), false);

@@ -60,7 +60,7 @@
 //   contract tasks/ls/gui/connect-contract.md): the same consent, taken from
 //   the Nodus Storage program instead of copied. The program's answer goes
 //   into the same field and through the same checks; the open request (one at
-//   a time, 15 minutes, used once, src/storage-link.js) lives in memory and
+//   a time, 30 minutes, used once, src/storage-link.js) lives in memory and
 //   is dropped by leaving the screen, locking or cancelling. Nothing from
 //   outside is put into the page as markup.
 import { formatUnits } from './core.js';

@@ -16,7 +16,10 @@ export const LINK_VERSION = '1';
 // "Become a storage node" is a screen of the Connect site only (src/connect-main.js).
 export const LINK_SOURCES = Object.freeze(['connect']);
 export const MAX_LINK_LENGTH = 1024;
-export const REQUEST_TTL_MS = 15 * 60 * 1000;
+// The program takes a link for 15 minutes and may then check and sign for 5 more
+// (nodus/tools/nodus_storage_view.h NSV_LINK_MAX_AGE_S, nodus_light_storage_cmd.h
+// NLCMD_CONSENT_MAX_S and the registration's 90 s): its answer must still be taken.
+export const REQUEST_TTL_MS = 30 * 60 * 1000;
 export const MISSING_PROGRAM_MS = 3000;
 export const ANSWER_WAIT_MS = 3000;
 export const MAX_ANSWER_DATA = 64 * 1024;
@@ -103,7 +106,7 @@ export function parseAnswerFragment(hash) {
   return { ok: true, t, consent };
 }
 
-// ── the open request: one at a time, 15 minutes, used once (section 4) ──
+// ── the open request: one at a time, 30 minutes, used once (section 4) ──
 // Kept in memory only (decision 2026-10-02-device-cache-only-when-saved).
 // A wrong token does not use the open request up; an old one is dropped.
 export function createOpenRequest({ now = () => Date.now(), random = () => makeToken() } = {}) {
