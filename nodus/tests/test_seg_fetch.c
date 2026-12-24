@@ -52,7 +52,7 @@
  *               same. Break: in build_list drop `&& !f->host.dial`'s
  *               condition (always skip) → no dial is made.
  *  alone        the only holder is not connected and nobody else is: it is
- *               asked at the end of the dial's bound (7 s), not after the 30 s
+ *               asked at the end of the dial's bound (10 s), not after the 30 s
  *               of a round without anyone; with no dial under way the 30 s
  *               stay. Break: in fetch_send `dial_pending(f, now) ?` → `0 ?`.
  *  record       `dial` answers NO_ADDRESS → its record is asked for by name
@@ -63,12 +63,12 @@
  *               branch calls dial_start instead of dial_ask_record → no
  *               record request.
  *  neverends    a dial that never ends (UNDERWAY, no connection): not dialled
- *               again before NODUS_SEG_FETCH_DIAL_WAIT_MS (7 000 ms), then
- *               its record is asked for, then after 7 000 ms more one more
+ *               again before NODUS_SEG_FETCH_DIAL_WAIT_MS (10 000 ms), then
+ *               its record is asked for, then after 10 000 ms more one more
  *               dial, then it is left alone for NODUS_STFETCH_RETRY_MS, then
  *               dialled again; nothing else waits for it (every request
  *               went to the connected peer on time). Break: change
- *               NODUS_SEG_FETCH_DIAL_WAIT_MS to 700 → the 7 s checks fail.
+ *               NODUS_SEG_FETCH_DIAL_WAIT_MS to 700 → the 10 s checks fail.
  *  eight        12 unconnected holders, every dial UNDERWAY and never ending:
  *               exactly NODUS_SEG_FETCH_MAX_DIALS (8) dials are started; the
  *               others are passed over and the connected peer is served;
@@ -78,11 +78,21 @@
  *               (12 here). And the dials outlive a segment: after an unbind and
  *               a bind the same number is counted. Break: in
  *               nodus_seg_fetch_bind clear the dial table → 0.
+ *  stale        segments that end while their dials are under way: a dead dial
+ *               gives its place back after NODUS_SEG_FETCH_DIAL_WAIT_MS, one
+ *               that ended in a connection keeps it; with 96 holders in 12
+ *               segments every one is still dialled although the table has 64
+ *               slots. Breaks: in dials_open count D_DIALLING without its time
+ *               → no holder of the second segment is dialled; in ours_refresh
+ *               drop the `dialling` branch → 8 dials beside the connection; in
+ *               dial_get drop `stale` → the last segments are passed over.
+ *               Falsely: a host that ends the dials itself (this one never
+ *               does).
  *  full         (package 5 step 2, "the two counts of 8") the dial row answers
  *               NODUS_SEG_FETCH_DIAL_FULL — the host's places are taken: the
  *               holder stays idle and is looked at again each time the cursor
  *               passes, NO record request is made for it, nobody else waits;
- *               the only holder is looked at again after 7 s, not after the
+ *               the only holder is looked at again after 10 s, not after the
  *               30 s of a round without anyone; when the answer becomes
  *               UNDERWAY it is dialled and served. Break: in dial_start drop
  *               the `DIAL_FULL` branch → the answer is taken like CANNOT and a
@@ -270,7 +280,7 @@ static int arr_hash_at(void *ctx, uint64_t h, uint8_t out[64]) {
 
 typedef enum { B_GOOD = 0, B_REFUSE, B_SHAPE, B_BADPIECE, B_SILENT } behave_t;
 
-#define NP 24
+#define NP 100
 typedef struct {
     char     id[NODUS_SEG_FETCH_PEER_ID_CAP];
     uint8_t  fp[64];
@@ -947,10 +957,10 @@ static int t_neverends(void) {
     CHECK(n_dial >= 3 && n_rec >= 1, "dial, record, dial, ... happened");
     CHECK(t_rec[0] - t_dial[0] >= NODUS_SEG_FETCH_DIAL_WAIT_MS &&
           t_rec[0] - t_dial[0] < NODUS_SEG_FETCH_DIAL_WAIT_MS + 2500,
-          "the record is asked for after the dial wait (7 s), not before");
+          "the record is asked for after the dial wait (10 s), not before");
     CHECK(t_dial[1] - t_rec[0] >= NODUS_SEG_FETCH_DIAL_WAIT_MS &&
           t_dial[1] - t_rec[0] < NODUS_SEG_FETCH_DIAL_WAIT_MS + 2500,
-          "the second dial comes 7 s after the record request");
+          "the second dial comes 10 s after the record request");
     CHECK(W.p[a].requests == 0, "a holder that never connects is never asked");
     CHECK(W.p[b].requests > 20, "and nothing else waited for it");
     /* after the second dial fails: left alone for one retry wait, then again */
@@ -1022,6 +1032,61 @@ static int t_eight(void) {
     return 0;
 }
 
+/* ══ stale ═══════════════════════════════════════════════════════════════ */
+
+/* The next segment: the same client and build, `n` other holders from `first`. */
+static void next_segment(cl_t *c, int first, int n) {
+    nodus_seg_fetch_unbind(c->f);
+    for (int j = 0; j < 16; j++) W.hold[0][j] = j < n ? first + j : -1;
+    nodus_seg_fetch_bind(c->f, c->b);
+}
+
+static unsigned dials_of(int first, int n) {
+    unsigned d = 0;
+    for (int i = first; i < first + n; i++) d += W.p[i].dials;
+    return d;
+}
+
+/* A segment ends while dials are under way: nobody looks at them again. They
+ * must not hold a place for ever, nor a slot of the table. */
+static int t_stale(void) {
+    cl_t c;
+    world_reset();
+    W.have_dial = W.have_used = 1;
+    for (int i = 0; i < 96; i++) {
+        const int h = add_peer(0, B_GOOD);
+        CHECK(h == i, "a holder");
+        W.p[h].never_connects = 1;
+    }
+    for (int i = 0; i < 8; i++) hold(0, i);
+    world_start();
+    CHECK(cl_open(&c, "stale") == 0, "client");
+    tick(&c, 0, 0);
+    CHECK(dials_of(0, 8) == 8 && nodus_seg_fetch_dials_open(c.f) == 8, "8 dials for the first segment");
+    next_segment(&c, 8, 8);
+    tick(&c, 1000, 0);
+    CHECK(dials_of(8, 8) == 0, "their places are taken while their wait runs");
+    /* one of them comes up although its segment is done: that one counts on */
+    W.p[0].never_connects = 0;
+    W.p[0].dialled_at = W.now - 1000;
+    host_advance();
+    CHECK(W.p[0].connected, "a dial of the first segment ended in a connection");
+    for (int i = 0; i < 20 && dials_of(8, 8) == 0; i++) tick(&c, 1000, 0);
+    CHECK(dials_of(8, 8) == 7 && nodus_seg_fetch_dials_open(c.f) == 8,
+          "the 7 dead dials gave their places back, the connection keeps its own");
+    CHECK(dials_of(0, 8) == 8, "and nobody of the first segment is dialled again");
+    /* segment after segment, every dial dead: more holders than the table has
+     * slots (64), each must still be dialled */
+    W.p[0].connected = W.p[0].opened_for_fetch = 0;
+    for (int s = 2; s < 12; s++) {
+        next_segment(&c, 8 * s, 8);
+        for (int i = 0; i < 20 && dials_of(8 * s, 8) < 8; i++) tick(&c, 1000, 0);
+        CHECK(dials_of(8 * s, 8) == 8, "all 8 holders of the next segment are dialled");
+    }
+    cl_close(&c);
+    return 0;
+}
+
 /* ══ full ════════════════════════════════════════════════════════════════ */
 
 /* The host answers FULL: no place for another fetch connection. */
@@ -1051,7 +1116,7 @@ static int t_full(void) {
           "as soon as a place is free the holder is dialled and served (bounded wait)");
     cl_close(&c);
 
-    /* the only holder, places full: looked at again after the dial bound (7 s),
+    /* the only holder, places full: looked at again after the dial bound (10 s),
      * not after the 30 s of a round without anyone */
     world_reset();
     W.have_dial = W.have_record = W.have_used = 1;
@@ -1068,7 +1133,7 @@ static int t_full(void) {
     CHECK(W.p[h].dials == d0, "not again before the bound");
     while (W.now - t0 < NODUS_SEG_FETCH_DIAL_WAIT_MS + 200) tick(&c, 100, 3);
     CHECK(W.p[h].dials == d0 + 1 && W.p[h].records == 0,
-          "again after 7 s, still no record request");
+          "again after 10 s, still no record request");
     cl_close(&c);
     return 0;
 }
@@ -1324,7 +1389,8 @@ int main(void) {
             { "timeout", t_timeout },   { "dial", t_dial },
             { "alone", t_alone },
             { "record", t_record },     { "neverends", t_neverends },
-            { "eight", t_eight },       { "full", t_full },
+            { "eight", t_eight },       { "stale", t_stale },
+            { "full", t_full },
             { "slowround", t_slowround },
             { "ours", t_ours },         { "idle", t_idle },
             { "unbound", t_unbound },   { "hashlist", t_hashlist },

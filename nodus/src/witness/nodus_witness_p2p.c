@@ -18,6 +18,12 @@
  * the reporter chooses its epoch by. That evidence is what gives a member a
  * positive bit; the member's own connection to this node counts for nothing.
  *
+ * Light storage plan 5.8: a storage member asks each connected validator once
+ * per epoch OF THAT VALIDATOR (`rr_checker_height`: the height its consensus
+ * reactor state says it has committed), after its own signed record has left
+ * on that connection (nodus_witness_p2p_poll calls the reach epoch tick after
+ * the host's poll and the peer exchange tick, and before the final flush).
+ *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -701,6 +707,48 @@ static void rr_member_check(void *ctx, const nodus_p2p_reach_check_t *c)
                                               c->end_height, c->record_seq, c->ip,
                                               c->port);
     }
+}
+
+/* The asker's view of a checker (light storage plan 5.8): the height the
+ * checker has COMMITTED, from the consensus reactor's state of that peer
+ * (cmt_ps_get_height = the height its last NewRoundStep announced, i.e. the
+ * height it works on). A peer works on h + 1 only after block h was applied
+ * (cmt_cs_finalize_commit: apply_verified_block, then cmt_cs_update_to_state,
+ * which announces the new height), so it has committed h. 0 or 1 = nothing
+ * announced yet / no block committed: unknown. The announcement leaves the
+ * checker in its next poll, BEFORE that poll's bonded_maybe_refresh moved its
+ * own bonded set and `rr_height`, but a request sent in answer to it can be
+ * read only by the poll after that (one pass reads once): its epoch is
+ * already the new one. */
+bool nodus_witness_p2p_peer_committed_height(const nodus_witness_p2p_t *p,
+                                             const char *id, uint64_t *h)
+{
+    int i;
+
+    if (p == NULL || id == NULL || h == NULL || p->conr == NULL ||
+        p->conr->peers == NULL) {
+        return false;
+    }
+    for (i = 0; i < (int)CMT_CONR_MAX_PEERS; i++) {
+        if (p->slots[i].peer != NULL && p->slots[i].conr_init &&
+            strcmp(cmt_p2p_peer_id(p->slots[i].peer), id) == 0) {
+            int64_t ht = p->conr->peers[i].in_set
+                             ? cmt_ps_get_height(&p->conr->peers[i].ps) : 0;
+
+            if (ht <= 1) {
+                return false;
+            }
+            *h = (uint64_t)(ht - 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool rr_checker_height(void *ctx, const char *id, uint64_t *h)
+{
+    return nodus_witness_p2p_peer_committed_height(
+        (const nodus_witness_p2p_t *)ctx, id, h);
 }
 
 static int h_bonded_count(void *ctx)
@@ -2992,13 +3040,14 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
     hp.n_reactors = n_reactors;
     hp.reach_channel = true;             /* 0x74, plan 5.11 item 5 */
     /* The fetch client dials the holders of a segment through the host
-     * (plan 5.4, 5.7): 8 places, closed after 60 s without a request. These
-     * two fields of the budget are the ONLY ones set; every other field stays
-     * 0, so a full node keeps its present rules. The only code that reads the
-     * two is nodus_p2p_host_holder_dial / holders_tick (net/nodus_p2p_host.c),
+     * (plan 5.4, 5.7): 8 places, closed after 60 s without a request, each
+     * dial after a random wait below 3 s. These three fields of the budget are
+     * the ONLY ones set; every other field stays 0, so a full node keeps its
+     * present rules. The only code that reads the three is nodus_p2p_host_holder_dial / holders_tick (net/nodus_p2p_host.c),
      * which runs only when nodus_seg_fetch_p2p_dial calls it. */
     hp.budget.holder_places = NODUS_P2P_BUDGET_HOLDER_PLACES;
     hp.budget.holder_idle_ns = NODUS_P2P_BUDGET_IDLE_NS;
+    hp.budget.holder_jitter_ns = NODUS_P2P_BUDGET_HOLDER_JITTER_NS;
     hp.policy.ctx = p;
     hp.policy.is_bonded = h_is_bonded;
     hp.policy.bonded_count = h_bonded_count;
@@ -3024,6 +3073,7 @@ nodus_witness_p2p_t *nodus_witness_p2p_new(struct nodus_witness *w,
         rc.policy.height = rr_height;
         rc.policy.check_height = rr_check_height;
         rc.policy.member_check = rr_member_check;
+        rc.policy.checker_height = rr_checker_height;
         rc.epoch_len = (uint64_t)DNAC_EPOCH_LENGTH;
         rc.checker = true;
         rc.pay_data = true;

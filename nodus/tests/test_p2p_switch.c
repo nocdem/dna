@@ -65,6 +65,16 @@
  *   · a persistent peer is redialed at once, then every 5 s + jitter
  *     (fixed rand 500 ms → 5.5 s) for 20 attempts, then with the
  *     backoff 3^i s + jitter, and reconnects when the peer is back.
+ *   · the OPTIONAL pause after a short connection
+ *     (cmt_p2p_switch_set_redial_rest, light storage node): against a peer
+ *     whose places are full, which refuses after the handshake, the dials
+ *     come 5, 10, 20, 40, 60, 60 s after the end of the refused connection;
+ *     without the row (every full node) they come without a pause, as in
+ *     the reference (the control: more than 50 dials in 10 s); a connection
+ *     that lived 60 s clears it: the next redial is at once, and after
+ *     another refusal the pause starts again at 5 s. Breaks:
+ *     cmt_p2p_switch.c redial_rest `e->rest_ns * 2` -> `e->rest_ns`;
+ *     `lived >= sw->rest_short_ns &&` -> `0 &&` (the pause goes on at 60 s).
  *   · a cross-dial ends with ONE connection on both ends — the one dialed
  *     by the lower ID (R-P2P-23).
  *   · the nodus 4004 SOCKET HOST (nodus_p2p_io, net/nodus_p2p_host.c) reads
@@ -3120,6 +3130,95 @@ static void test_eof_buffered(void)
 
 /* ══ main ════════════════════════════════════════════════════════════ */
 
+/* A's persistent peer B has no place for an unknown inbound peer: it refuses
+ * after the handshake (switch.go:694-706). */
+static void test_redial_rest(void)
+{
+    static const int64_t want[] = { 5000, 10000, 20000, 40000, 60000, 60000 };
+    node_params_t pa, pb;
+    node_t *A, *B;
+    char paddr[200];
+    const char *list[1];
+    cmt_p2p_peer_t *pb_a;
+    int ok = 1, round, i, d0;
+    int64_t t0;
+
+    TEST("refused after the handshake: pause 5 s .. 60 s, only with the row");
+    for (round = 0; round < 2; round++) {
+        params_default(&pa, "10.0.0.1", 4004);
+        params_default(&pb, "10.0.0.2", 4004);
+        pb.max_in_switch = 0;
+        A = node_new("A", &pa);
+        B = node_new("B", &pb);
+        if (A == NULL || B == NULL) {
+            FAIL("setup");
+            world_reset();
+            return;
+        }
+        snprintf(paddr, sizeof(paddr), "%s@10.0.0.2:4004", B->idhex);
+        list[0] = paddr;
+        CHECK(cmt_p2p_switch_add_persistent_peers(&A->sw, list, 1) == CMT_P2P_ERR_NONE);
+        g_rand_val = 0;
+        if (round == 1) {
+            cmt_p2p_switch_set_redial_rest(&A->sw, 60000 * MS, 5000 * MS, 60000 * MS);
+        }
+        CHECK(cmt_p2p_switch_dial_peers_async(&A->sw, list, 1) == CMT_P2P_ERR_NONE);
+        t0 = g_now;
+        if (round == 0) {
+            while (g_now < t0 + 10000 * MS) {
+                run(1, 10 * MS);
+            }
+            CHECK(A->n_dials > 50);          /* the reference: no pause */
+            world_reset();
+            continue;
+        }
+        while (A->n_dials < 7 && g_now < t0 + 400000 * MS) {
+            run(1, 10 * MS);
+        }
+        CHECK(A->n_dials == 7);
+        for (i = 1; i < 7 && A->n_dials == 7; i++) {
+            /* the handshake itself takes some passes of 10 ms */
+            int64_t gap = (A->dial_times[i] - A->dial_times[i - 1]) / MS;
+
+            CHECK(gap >= want[i - 1] && gap < want[i - 1] + 1000);
+        }
+        /* a place is free: the connection stays; it lives more than 60 s */
+        B->sw.cfg.max_num_inbound_peers = 40;
+        while (n_peers(B) == 0 && g_now < t0 + 600000 * MS) {
+            run(1, 10 * MS);
+        }
+        CHECK(n_peers(A) == 1 && n_peers(B) == 1);
+        for (i = 0; i < 610; i++) {
+            run(1, 100 * MS);
+        }
+        pb_a = peer_of(B, A);
+        CHECK(pb_a != NULL && n_peers(A) == 1);
+        if (pb_a != NULL) {
+            d0 = A->n_dials;
+            t0 = g_now;
+            B->sw.cfg.max_num_inbound_peers = 0;     /* and full again */
+            cmt_p2p_switch_stop_peer_gracefully(&B->sw, pb_a);
+            while (A->n_dials == d0 && g_now < t0 + 20000 * MS) {
+                run(1, 10 * MS);
+            }
+            CHECK(A->n_dials == d0 + 1 && g_now - t0 < 1000 * MS);
+            /* refused: the pause starts again at 5 s, not where it ended */
+            while (A->n_dials == d0 + 1 && g_now < t0 + 100000 * MS) {
+                run(1, 10 * MS);
+            }
+            CHECK(A->n_dials == d0 + 2);
+            CHECK((A->dial_times[d0 + 1] - A->dial_times[d0]) / MS >= 5000 &&
+                  (A->dial_times[d0 + 1] - A->dial_times[d0]) / MS < 6000);
+        }
+        world_reset();
+    }
+    if (ok) {
+        PASS();
+    } else {
+        FAIL("redial rest");
+    }
+}
+
 int main(void)
 {
     printf("test_p2p_switch — netaddress / node_info / peer / transport / switch "
@@ -3146,6 +3245,7 @@ int main(void)
     test_stale_job();
     test_stop_peer_for_error();
     test_persistent_redial();
+    test_redial_rest();
     test_cross_dial();
     test_receive_fairness();
     test_receive_equal_share();

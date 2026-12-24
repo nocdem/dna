@@ -300,6 +300,9 @@ struct cmt_p2p_peer {
      *  count), or of its admission. The switch writes it; the member-place
      *  rule (cmt_p2p_switch_set_member_places) reads it. */
     int64_t            last_msg_ns;
+    /** The host's monotonic time of the admission (add_peer). The switch
+     *  writes it; the redial pause (cmt_p2p_switch_set_redial_rest) reads it. */
+    int64_t            admitted_ns;
     cmt_p2p_peer_data_t data[CMT_P2P_PEER_DATA_MAX];
 
     /* the switch's bookkeeping */
@@ -364,6 +367,9 @@ bool cmt_p2p_peer_try_send(cmt_p2p_peer_t *p, uint8_t ch_id,
                            const uint8_t *msg, size_t len);
 /** peer.go:355-360 `CanSend`. */
 bool cmt_p2p_peer_can_send(const cmt_p2p_peer_t *p, uint8_t ch_id);
+/** Nodus addition: everything queued on channel `ch_id` is already in the
+ *  connection's byte stream (cmt_p2p_mconn_channel_drained). */
+bool cmt_p2p_peer_channel_drained(const cmt_p2p_peer_t *p, uint8_t ch_id);
 
 /** peer.go:298-305 `Get` / `Set`. Set returns false when full. */
 void *cmt_p2p_peer_get(const cmt_p2p_peer_t *p, const char *key);

@@ -33,13 +33,14 @@
  *   · the answer says "not found", or its record was refused or is not newer
  *     than the one the book holds (the event's found / record_result), or
  *   · NODUS_SEG_FETCH_P2P_ASK_MS passes without an answer.
- * THE BOUND. The fetch client waits NODUS_SEG_FETCH_DIAL_WAIT_MS = 7 000 ms
- * after it asked for a record (1 s dial + 3 s + 3 s handshakes,
- * cmt_p2p_transport.h:168-172) before it dials again. Four peers one after the
- * other must fit in that wait, so each gets 7 000 / 4 = 1 750 ms
+ * THE BOUND. The fetch client waits NODUS_SEG_FETCH_DIAL_WAIT_MS = 10 000 ms
+ * after it asked for a record (the same bound as a dial's: below 3 s before it
+ * leaves + 1 s dial + 3 s + 3 s handshakes, cmt_p2p_transport.h:168-172)
+ * before it dials again. Four peers one after the
+ * other must fit in that wait, so each gets 10 000 / 4 = 2 500 ms
  * (NODUS_SEG_FETCH_P2P_ASK_MS): a record travels over an EXISTING connection,
  * one round trip plus one signature check. The whole lookup ends at the same
- * 7 000 ms (a later answer is still taken into the book by the host itself).
+ * 10 000 ms (a later answer is still taken into the book by the host itself).
  * WHICH ONE IS ASKED FIRST. The connected eligible peers are in the host's
  * peer-set order; each new lookup starts one place further than the one
  * before (a counter that rises by one per lookup, modulo the number of
@@ -88,7 +89,7 @@ extern "C" {
 /** Peers asked for one record, one after the other (plan 5.7: "up to 4"). */
 #define NODUS_SEG_FETCH_P2P_ASK_PEERS   4
 /** The time one peer has to answer: the fetch client's record wait divided
- *  by the number of peers (header, THE BOUND): 7 000 / 4 = 1 750 ms. */
+ *  by the number of peers (header, THE BOUND): 10 000 / 4 = 2 500 ms. */
 #define NODUS_SEG_FETCH_P2P_ASK_MS \
     (NODUS_SEG_FETCH_DIAL_WAIT_MS / NODUS_SEG_FETCH_P2P_ASK_PEERS)
 /** The least time between two questions to the same peer: the answering

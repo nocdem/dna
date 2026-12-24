@@ -96,7 +96,54 @@
  *  S16 RECORD_REQUEST / RECORD_ANSWER: the record asked for arrives and goes
  *      through cmt_p2p_addrbook_add_signed into the asker's book.
  *  S17 The full node's own question: once per epoch per checker, again in
- *      the next epoch and after the address changed.
+ *      the next epoch of the checker and, to a checker the record is pushed
+ *      to, after A signed a newer record (no call from outside: the sequence
+ *      number tells). The request goes only after A's record has left on the
+ *      connection (B); C, D and E list no peer exchange: asked at once.
+ *  S24 (step 2 of package 9: WHEN a member asks) A asks B once per epoch OF
+ *      B (policy `checker_height`): not while B's height is unknown; asked once
+ *      when B has committed the first block of its epoch; not again for more
+ *      blocks of it, nor while A itself is an epoch further; asked again in
+ *      B's next epoch; and a B an epoch AHEAD of A is asked once, for its own.
+ *      A B that announces heights of its choice gets no further question: not
+ *      for a height that goes back and up again, not for one more than an
+ *      epoch ahead of A, not for each step of a climb from far behind; within
+ *      one epoch of A it is asked.
+ *  S25 A's old record names a port nobody listens on and B holds it; A signs a
+ *      newer one naming its listener: nothing is asked before the newer record
+ *      has left, then the answer is 0 at the NEW port, and B never dialed the
+ *      old address for that request (no answer 1).
+ *  S26 A holds no record of B (refused: B not bonded for A's book): answer 6; B
+ *      has the record pushed once more (pushes are spaced, 300 ms here), asks
+ *      again when it has left, and is dialed (answer 0).
+ *  S27 A checker without a record of a member answers 6; when the record is
+ *      in the book the next request dials it (answer 0).
+ *  S28 The book names a record of a member that is still being verified
+ *      (cmt_p2p_addrbook_verifying) until the verdict is applied.
+ *  S29 The wait for it, on the real hosts: B holds an older record of A naming
+ *      a port nobody listens on and is not polled while A alone signs a newer
+ *      one, pushes it and, once it has left, sends the request; B's first pass
+ *      reads both, queues the record for verification (the verdict comes at
+ *      the start of the next pass) and `svc_tick` of the same pass meets the
+ *      request: it waits. Answer 0 at the new port, no dial to the old one. The
+ *      case asserts after that pass that a verification is pending, the
+ *      request is held and B still has the old record, so it fails (and does
+ *      not pass falsely) if B needed two reads.
+ *  S30 The epoch question and a mode-0 check: with the record left and a mode-0
+ *      request open (answered) the tick leaves the checker alone, the answer
+ *      stays readable (nodus_p2p_reach_answers); after nodus_p2p_reach_ask_close
+ *      the mode-1 question goes out. A's epoch equals B's, so a mode-0 request
+ *      that counted as the question of the epoch would keep it from being asked.
+ *  S31 A mode-0 request replaces an unanswered mode-1 request: after the close
+ *      the question of that epoch is asked again.
+ *  S32 The two halves of the payment condition together: A has the first block
+ *      of an epoch, B is one block behind. B was asked in the old epoch; A asks
+ *      nothing more until B has announced that block too; then ONE dial begins and ends in the new epoch, and the
+ *      evidence functions of the storage reporter (nodus_stpay_note, _close,
+ *      _bit) make it a good bit for that epoch and for no other.
+ *      The waits of S17 and S24 to S32 are by the clock, with a condition,
+ *      never by a count of passes; the only fixed times are the 600 ms in
+ *      which a case watches that something does NOT happen.
  *  S20 Two strangers ask and never answer the NOTICE: after 5 s each is
  *      answered busy and its place is free, a third stranger is served; the
  *      late READY of the two costs nobody the connection. (A member in the
@@ -108,7 +155,7 @@
  *      connection.
  *  S13 A REQUEST of 35 bytes and a NOTICE nobody asked for each stop the peer
  *      that sent them.
- *  S23 (package 9) Five members, each with a record naming its own address,
+ *  S23 (package 9) Four members, each with a record naming its own address,
  *      ask one checker in mode 1 at once: all five are dialed and answered
  *      0, and the end of each dial is handed to the embedder (policy
  *      `member_check`) once, with code 0, the record's number 30, the address
@@ -152,8 +199,41 @@
  *   S22 nodus_p2p_reach_ask_record: change `now - o->at_ns <` to `0 <` (never
  *       asked again), or svc_on_record_answer: `i < o->n_old` to `i < 0` (the
  *       late answer stops the peer).
- *   S17 nodus_p2p_reach_epoch_tick: replace `a->asked_epoch != epoch` with
- *       `true`.
+ *   S17 nodus_p2p_reach_epoch_tick: replace `cep > a->asked_epoch` with `1`
+ *       (asked on every pass), or `own_seq > a->rec_seq` with `0` (a newer
+ *       record is not asked again).
+ *   S24 nodus_p2p_reach.c checker_epoch: replace `*epoch = r->cfg.epoch_len != 0
+ *       ? ch / r->cfg.epoch_len : 0;` with `*epoch = cur_epoch(r);` (the asker's
+ *       own epoch: the "epoch ahead" and "next epoch of B" steps fail), or
+ *       `if (!r->cfg.policy.checker_height(r->cfg.policy.ctx, id, &ch)) {` with
+ *       `if (0) {` (a checker of unknown height is asked: the first step
+ *       fails); `return *epoch <= mine + 1u && *epoch + 1u >= mine;`
+ *       with either half alone (a checker 5 epochs ahead is asked; or one that
+ *       climbs from far behind, on every step); in epoch_tick `cep > a->asked_epoch`
+ *       with `cep != a->asked_epoch` (asked again when the height goes back).
+ *   S25 nodus_p2p_reach.c epoch_tick: replace `if (st == NODUS_P2P_OWNREC_WAITING) {`
+ *       with `if (0) {` (the request leaves before the record, B reads the
+ *       older record and answers 1; the "nothing is asked before the newer
+ *       record has left" step fails at once).
+ *   S26 svc_on_answer: replace `a->redo = true;` with `a->redo = false;` (never
+ *       asked again after 6).
+ *   S27 resolve_record: replace `send_answer(r, q, NODUS_REACH_CODE_NO_RECORD, 0);`
+ *       with `send_answer(r, q, NODUS_REACH_CODE_REFUSED, 0);` (code 4, not 6).
+ *   S28 cmt_p2p_addrbook_verifying: `return true;` -> `return false;`.
+ *   S29 resolve_record: delete the `if (cmt_p2p_addrbook_verifying(...)) {
+ *       return 1; }` block (the request reads B's OLD record in the pass in which
+ *       the new one is only queued for verification, dials the port nobody
+ *       listens on: answer 1, the case fails).
+ *   S30 nodus_p2p_reach.c ask_send: delete the `a->asked_epoch = prev.asked_epoch;`
+ *       line and set `a->asked_epoch = epoch;` for every mode (a mode-0 request
+ *       counts as the question of the epoch), or in epoch_tick delete the
+ *       `if (a != NULL && !a->closed && a->mode == NODUS_REACH_MODE_OBSERVED) {`
+ *       skip (the tick replaces the open mode-0 request: the answer is lost).
+ *   S31 ask_send: delete `a->due = true;` (the replaced unanswered question is
+ *       not asked again: the second answer never comes).
+ *   S32 nodus_p2p_reach.c checker_epoch: `*epoch = mine;` instead of the
+ *       checker's (A asks at once: B's dial counts for the epoch before, or for
+ *       none).
  *   S13 nodus_p2p_host.c reach_receive: delete the stop-peer call.
  *   S10/S12/S23 nodus_p2p_reach.c svc_checker_done: change
  *       `if (q->mode == NODUS_REACH_MODE_RECORD && q->member) {` to
@@ -241,6 +321,7 @@
 #include "crypto/enc/qgp_mlkem.h"
 #include "crypto/utils/qgp_log.h"
 #include "dnac/cmt_p2p_peer.h"
+#include "witness/nodus_witness_storage_reporter.h"
 
 #define LOG_TAG "TEST_P2P_REACH"
 
@@ -707,6 +788,21 @@ static const char *const SIP[NNODES] = {
 static bool g_is_member[NNODES];
 static bool g_is_checker[NNODES];
 static uint64_t g_height = 96;               /* epoch 4 = 96..119 */
+/* A height of host i's own, where a case needs two nodes at different heights
+ * (S32); 0 = g_height, and the dial's stamps are then g_height + CHECK_BASE. */
+static uint64_t g_own_height[NNODES];
+
+static uint64_t own_height_of(const void *ctx)
+{
+    int i;
+
+    for (i = 0; i < NNODES; i++) {
+        if (ctx == (const void *)&N[i]) {
+            return g_own_height[i];
+        }
+    }
+    return 0;
+}
 
 /* The rows of package 9 (light storage plan 5.8): the end of a dial for a
  * member's mode-1 request. pol_check_height stamps with g_height + CHECK_BASE,
@@ -721,9 +817,10 @@ static int g_check_height_calls;
 
 static bool pol_check_height(void *ctx, uint64_t *h)
 {
-    (void)ctx;
+    const uint64_t own = own_height_of(ctx);
+
     g_check_height_calls++;
-    *h = g_height + CHECK_BASE;
+    *h = own != 0 ? own : g_height + CHECK_BASE;
     return true;
 }
 
@@ -765,9 +862,30 @@ static bool pol_checker(void *ctx, const char *id)
 
 static uint64_t pol_height(void *ctx)
 {
-    (void)ctx;
-    return g_height;
+    const uint64_t own = own_height_of(ctx);
+
+    return own != 0 ? own : g_height;
 }
+
+/* The height each node is known to have COMMITTED, as the asker's policy row
+ * `checker_height` reads it (0 = not known). A test sets it per checker. */
+static uint64_t g_ch_height[NNODES];
+
+static bool pol_checker_height(void *ctx, const char *id, uint64_t *h)
+{
+    int i = idx_of(id);
+
+    (void)ctx;
+    if (i < 0 || g_ch_height[i] == 0) {
+        return false;
+    }
+    *h = g_ch_height[i];
+    return true;
+}
+
+/* A node the chain does not bond (for the address books): its pushed record
+ * is refused (CMT_P2P_AB_ERR_NOT_BONDED). */
+static bool g_unbonded[NNODES];
 
 static bool pol_bonded_pubkey(void *ctx, const char *id,
                               uint8_t pk[QGP_DSA87_PUBLICKEYBYTES])
@@ -775,7 +893,7 @@ static bool pol_bonded_pubkey(void *ctx, const char *id,
     int i = idx_of(id);
 
     (void)ctx;
-    if (i < 0) {
+    if (i < 0 || g_unbonded[i]) {
         return false;
     }
     memcpy(pk, N[i].id.pk.bytes, QGP_DSA87_PUBLICKEYBYTES);
@@ -856,11 +974,13 @@ static int svc_build(int i, const char *root, const uint8_t chain[32],
         memset(&rcfg, 0, sizeof(rcfg));
         rcfg.timeout_ns = POOL_TIMEOUT_NS;
         rcfg.events = true;
+        rcfg.policy.ctx = n;
         rcfg.policy.is_member = pol_member;
         rcfg.policy.is_checker = pol_checker;
         rcfg.policy.height = pol_height;
         rcfg.policy.check_height = pol_check_height;
         rcfg.policy.member_check = pol_member_check;
+        rcfg.policy.checker_height = pol_checker_height;
         rcfg.epoch_len = SVC_EPOCH_LEN;
         rcfg.checker = true;
         rcfg.pay_data = s->pay;
@@ -1195,6 +1315,126 @@ static const char *inject_record(int book_node, int who, uint16_t port, uint64_t
         return "the record did not reach the address book";
     }
     return NULL;
+}
+
+/* ── the asker's cases (S17, S24 to S27): waits by the clock ───────────── */
+
+/* The longest any of these cases waits for a condition. A wait ends when its
+ * condition holds; this is only the bound whose expiry fails the case (the
+ * machine is shared and slow). */
+#define ASK_WAIT_MS   60000
+/* How long a case watches that something does NOT happen. */
+#define ASK_QUIET_MS  600
+/* The peer exchange period of A and B in these cases: a record is pushed again
+ * after it (default 30 s), and a receiver tolerates one push in a third of it. */
+#define ASK_PEX_PERIOD_NS (300LL * 1000 * 1000)
+
+static long ms_since(const struct timespec *t0)
+{
+    struct timespec t1;
+
+    (void)clock_gettime(CLOCK_MONOTONIC, &t1);
+    return (long)((t1.tv_sec - t0->tv_sec) * 1000 + (t1.tv_nsec - t0->tv_nsec) / 1000000);
+}
+
+/* Poll the hosts in `mask`, collecting events, until `pred` holds or `ms` ms
+ * have passed. False = the condition never came. */
+static bool drive_ms(unsigned mask, pred_fn pred, void *ctx, long ms)
+{
+    struct timespec t0;
+    int i;
+
+    (void)clock_gettime(CLOCK_MONOTONIC, &t0);
+    do {
+        for (i = 0; i < NNODES; i++) {
+            if ((mask & (1u << i)) != 0 && N[i].built) {
+                if (nodus_p2p_host_poll(&N[i].h, 1) != 0) {
+                    return false;
+                }
+                collect(&N[i]);
+            }
+        }
+        if (pred(ctx)) {
+            return true;
+        }
+    } while (ms_since(&t0) < ms);
+    return false;
+}
+
+/* Asker `from`: its CURRENT own record has left on the connection to `to`. */
+typedef struct {
+    int from, to;
+} own_t;
+
+static bool pred_own_left(void *ctx)
+{
+    const own_t *o = (const own_t *)ctx;
+
+    return nodus_p2p_host_own_record_state(&N[o->from].h, N[o->to].sid, NULL) ==
+           NODUS_P2P_OWNREC_LEFT;
+}
+
+/* `asker` has `min` answers (code `code`, -1 = any) from `checker`; with
+ * `tick` the asker's epoch tick runs on every pass (it asks only when its
+ * rules say so). */
+typedef struct {
+    int  asker, checker, code, min;
+    bool tick;
+} ans_t;
+
+static bool pred_ans(void *ctx)
+{
+    const ans_t *a = (const ans_t *)ctx;
+
+    if (a->tick) {
+        nodus_p2p_reach_epoch_tick(&N[a->asker].h);
+    }
+    return ev_count(a->asker, NODUS_P2P_REACH_EV_ANSWER, a->code, 0, a->checker) >= a->min;
+}
+
+/* Run `asker`'s epoch tick on every pass and poll everybody for `ms` ms. */
+static void tick_for(int asker, long ms)
+{
+    struct timespec t0;
+    int i;
+
+    (void)clock_gettime(CLOCK_MONOTONIC, &t0);
+    do {
+        nodus_p2p_reach_epoch_tick(&N[asker].h);
+        for (i = 0; i < NNODES; i++) {
+            if (N[i].built) {
+                (void)nodus_p2p_host_poll(&N[i].h, 1);
+                collect(&N[i]);
+            }
+        }
+    } while (ms_since(&t0) < ms);
+}
+
+/* The book of `book` holds the record of `who` that `who` signed last. */
+typedef struct {
+    int book, who;
+} heldrec_t;
+
+static bool pred_held_current(void *ctx)
+{
+    const heldrec_t *w = (const heldrec_t *)ctx;
+    uint64_t seq = 0;
+
+    return N[w->book].h.book != NULL && N[w->who].h.own_seq != 0 &&
+           cmt_p2p_addrbook_record(N[w->book].h.book, N[w->who].sid, &seq) != NULL &&
+           seq == N[w->who].h.own_seq;
+}
+
+static bool pred_not_verifying(void *ctx)
+{
+    const heldrec_t *w = (const heldrec_t *)ctx;
+
+    return !cmt_p2p_addrbook_verifying(N[w->book].h.book, N[w->who].sid);
+}
+
+static void set_ch_all(uint64_t h)
+{
+    g_ch_height[SB] = g_ch_height[SC] = g_ch_height[SD] = g_ch_height[SE] = h;
 }
 
 static bool pred_all_linked(void *ctx)
@@ -1725,13 +1965,14 @@ static int run_service(const char *root, const uint8_t chain[32])
      *         Each record names the member's OWN address, so no dial data. ── */
     new_case();
     {
-        static const int who[5] = { SF, SG, SH, SR, SR2 };
+        static const int who[4] = { SG, SH, SR, SR2 };   /* not F: S27 needs a
+                                                              member without a record */
         const char *saved_ip = g_rec_ip;
         const uint64_t h0 = g_height;
         int k;
 
-        g_is_member[SF] = g_is_member[SG] = g_is_member[SH] = true;
-        for (k = 0; k < 5; k++) {
+        g_is_member[SG] = g_is_member[SH] = true;
+        for (k = 0; k < 4; k++) {
             const char *why;
 
             g_rec_ip = N[who[k]].ipstr;
@@ -1739,25 +1980,25 @@ static int run_service(const char *root, const uint8_t chain[32])
             CHECK(why == NULL, why);
         }
         g_rec_ip = saved_ip;
-        for (k = 0; k < 5; k++) {
+        for (k = 0; k < 4; k++) {
             CHECK(nodus_p2p_reach_ask(&N[who[k]].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0,
                                       NULL) == 0, "S23: a member asks in mode 1");
         }
         memset(want, 0, sizeof(want));
-        for (k = 0; k < 5; k++) {
+        for (k = 0; k < 4; k++) {
             want[k].node = who[k];
             want[k].kind = NODUS_P2P_REACH_EV_ANSWER;
             want[k].code = 0;
             want[k].peer = SB;
             want[k].min = 1;
         }
-        want[5].node = -1;
+        want[4].node = -1;
         w2.quiet = false;
         CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL),
-              "S23: all five are dialed and answered code 0");
+              "S23: all four are dialed and answered code 0");
         spin(100);
-        CHECK(g_mc_n == 5, "S23: five dials handed over, no more");
-        for (k = 0; k < 5; k++) {
+        CHECK(g_mc_n == 4, "S23: four dials handed over, no more");
+        for (k = 0; k < 4; k++) {
             const nodus_p2p_reach_check_t *mc = mc_nth(who[k], 0);
             uint8_t ip16[NODUS_REACH_IP_LEN];
 
@@ -1769,7 +2010,7 @@ static int run_service(const char *root, const uint8_t chain[32])
                   memcmp(mc->ip, ip16, NODUS_REACH_IP_LEN) == 0,
                   "S23: stamped, the address dialed is the member's record");
         }
-        g_is_member[SF] = g_is_member[SG] = g_is_member[SH] = false;
+        g_is_member[SG] = g_is_member[SH] = false;
         CHECK(drive(all_mask(), pred_all_quiet, NULL, NULL, NULL), "S23: pools free");
     }
 
@@ -1870,25 +2111,54 @@ static int run_service(const char *root, const uint8_t chain[32])
     /* ── S17: the full storage node's own question, once per epoch ── */
     new_case();
     g_is_member[SA] = true;
+    /* A has a signed record of its own (it is bonded) and pushes it, as the
+     * witness does when it becomes bonded; the request follows only once it has
+     * left on the connection (B lists peer exchange; C, D and E do not, nothing
+     * can be pushed to them: they are asked at once). */
+    cmt_p2p_pex_set_ensure_peers_period(N[SA].h.pex, ASK_PEX_PERIOD_NS);
+    cmt_p2p_pex_set_ensure_peers_period(N[SB].h.pex, ASK_PEX_PERIOD_NS);
+    /* A's mode-0 requests of the cases above are still open: the embedder
+     * closes them when it has its verdict, and the epoch question waits for it */
+    for (i = SB; i <= SE; i++) {
+        nodus_p2p_reach_ask_close(&N[SA].h, N[i].sid);
+    }
+    N[SA].h.self_bonded = true;
+    cmt_p2p_pex_own_record_changed(N[SA].h.pex);
+    set_ch_all(g_height);                    /* the checkers have committed g_height */
+    {
+        own_t o = { SA, SB };
+
+        CHECK(drive_ms(all_mask(), pred_own_left, &o, ASK_WAIT_MS),
+              "S17: A's record has left on the connection to B");
+    }
     nodus_p2p_reach_epoch_tick(&N[SA].h);
     want[0].node = SA; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = -1;
     want[0].peer = -1; want[0].min = 4;
     want[1].node = -1;
     w2.quiet = false;
     CHECK(drive(all_mask(), pred_wait2, &w2, NULL, NULL), "S17: four checkers asked");
-    nodus_p2p_reach_epoch_tick(&N[SA].h);
-    spin(300);
+    tick_for(SA, ASK_QUIET_MS);
     CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, -1) == 4,
           "S17: not asked again in the same epoch");
     g_height += SVC_EPOCH_LEN;
+    set_ch_all(g_height);                    /* the checkers commit the next epoch's first block */
     nodus_p2p_reach_epoch_tick(&N[SA].h);
     want[0].min = 8;
     CHECK(drive(all_mask(), pred_wait2, &w2, NULL, NULL), "S17: asked again in the next epoch");
-    nodus_p2p_reach_address_changed(&N[SA].h);
-    nodus_p2p_reach_epoch_tick(&N[SA].h);
-    want[0].min = 12;
-    CHECK(drive(all_mask(), pred_wait2, &w2, NULL, NULL),
-          "S17: asked again after the address changed");
+    /* A signs a newer record (a new address): B, to which it is pushed, is
+     * asked again in the same epoch once it has left; C, D and E get no
+     * record and are not asked again. */
+    {
+        ans_t again = { SA, SB, -1, 3, true };
+
+        CHECK(nodus_p2p_host_set_own_address(&N[SA].h, N[SA].ipstr, N[SA].port) == 0,
+              "S17: A signs a newer record");
+        CHECK(drive_ms(all_mask(), pred_ans, &again, ASK_WAIT_MS),
+              "S17: asked again after the record changed");
+    }
+    tick_for(SA, ASK_QUIET_MS);
+    CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SC) == 2,
+          "S17: C, which holds no record of A, is not asked again for it");
 
     /* ── S20: two strangers ask and then say nothing: their places are free
      *         again after the 5 s for READY, a third stranger is served ── */
@@ -1982,6 +2252,377 @@ static int run_service(const char *root, const uint8_t chain[32])
         nodus_p2p_reach_stats(&N[SR].h, &st);
         CHECK(st.data_paid - before == 3u * NODUS_P2P_REACH_DATA_BYTES,
               "S21: three times 30 000 bytes are paid, the fourth is refused");
+    }
+
+    /* ── S24: an honest member asks a checker once per epoch OF THE CHECKER
+     *         (A is the asker, B the only checker; A's record has left) ── */
+    new_case();
+    {
+        const uint64_t e0 = (uint64_t)SVC_EPOCH_LEN * 50;     /* first block of epoch 50 */
+        ans_t got = { SA, SB, -1, 1, true };
+        own_t o = { SA, SB };
+        int n_before;
+
+        g_is_member[SA] = true;
+        g_is_checker[SC] = g_is_checker[SD] = g_is_checker[SE] = false;
+        g_is_checker[SB] = true;
+        g_ch_height[SC] = g_ch_height[SD] = g_ch_height[SE] = 0;
+        cmt_p2p_pex_set_ensure_peers_period(N[SA].h.pex, ASK_PEX_PERIOD_NS);
+        cmt_p2p_pex_set_ensure_peers_period(N[SB].h.pex, ASK_PEX_PERIOD_NS);
+        CHECK(drive_ms(all_mask(), pred_own_left, &o, ASK_WAIT_MS),
+              "S24: A's record has left on the connection to B");
+        g_height = e0 + 30;                  /* A's own height: epoch 51 */
+        g_ch_height[SB] = 0;                 /* B's height is unknown */
+        tick_for(SA, ASK_QUIET_MS);
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 0,
+              "S24: a checker whose height is unknown is not asked");
+        g_ch_height[SB] = e0;                /* B announces the first block of epoch 50 */
+        got.min = 1;
+        CHECK(drive_ms(all_mask(), pred_ans, &got, ASK_WAIT_MS),
+              "S24: asked once when B has committed the first block of its epoch");
+        g_ch_height[SB] = e0 + 5;            /* more blocks of the same epoch */
+        tick_for(SA, ASK_QUIET_MS);
+        n_before = ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB);
+        CHECK(n_before == 1, "S24: not asked again in the same epoch of the checker");
+        /* A is in epoch 51 already; B is still in epoch 50 and was asked in it */
+        tick_for(SA, ASK_QUIET_MS);
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 1,
+              "S24: a checker behind the asker is not asked again for the epoch it was asked in");
+        g_ch_height[SB] = e0 + SVC_EPOCH_LEN;      /* B's next epoch */
+        got.min = 2;
+        CHECK(drive_ms(all_mask(), pred_ans, &got, ASK_WAIT_MS),
+              "S24: the next epoch of the checker: asked again");
+        g_ch_height[SB] = e0 + 2 * SVC_EPOCH_LEN + 1;   /* an epoch AHEAD of A's (51) */
+        got.min = 3;
+        CHECK(drive_ms(all_mask(), pred_ans, &got, ASK_WAIT_MS),
+              "S24: a checker an epoch ahead of the asker is asked once, for its epoch");
+        tick_for(SA, ASK_QUIET_MS);
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 3,
+              "S24: and not again in that epoch");
+        /* B announces what it likes: back an epoch and up again, three times */
+        for (i = 0; i < 3; i++) {
+            g_ch_height[SB] = e0 + SVC_EPOCH_LEN;
+            tick_for(SA, ASK_QUIET_MS / 2);
+            g_ch_height[SB] = e0 + 2 * SVC_EPOCH_LEN + 1;
+            tick_for(SA, ASK_QUIET_MS / 2);
+        }
+        g_ch_height[SB] = e0 + 6 * SVC_EPOCH_LEN;  /* and five epochs ahead of A */
+        tick_for(SA, ASK_QUIET_MS);
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 3,
+              "S24: heights that go back and up, or far ahead, cause no question");
+        g_height = e0 + 6 * SVC_EPOCH_LEN;         /* A is there now */
+        got.min = 4;
+        CHECK(drive_ms(all_mask(), pred_ans, &got, ASK_WAIT_MS),
+              "S24: once this node is there, it is asked");
+        /* A is far ahead of what B announces: B starts low and climbs one epoch
+         * at a time, each a new one and none above A's */
+        g_height = e0 + 20 * SVC_EPOCH_LEN;
+        for (i = 7; i <= 18; i++) {
+            g_ch_height[SB] = e0 + (uint64_t)i * SVC_EPOCH_LEN;
+            tick_for(SA, ASK_QUIET_MS / 2);
+        }
+        tick_for(SA, ASK_QUIET_MS);
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 4,
+              "S24: a checker that climbs from far behind causes no question");
+        g_ch_height[SB] = e0 + 19 * SVC_EPOCH_LEN;
+        got.min = 5;
+        CHECK(drive_ms(all_mask(), pred_ans, &got, ASK_WAIT_MS),
+              "S24: within one epoch of this node it is asked");
+    }
+
+    /* ── S25: the asker's old record names an address where nobody listens and
+     *         the checker holds it; the asker signs a newer record naming its
+     *         listener: the next request ends in answer 0 with the new port
+     *         and the checker never dials the old address for it (A, B) ── */
+    new_case();
+    {
+        const uint64_t e0 = (uint64_t)SVC_EPOCH_LEN * 50;
+        heldrec_t held = { SB, SA };
+        ans_t got = { SA, SB, -1, 1, true };
+        const nodus_p2p_reach_event_t *ev1;
+
+        g_height = e0 + 3 * SVC_EPOCH_LEN + 2;       /* epoch 53: fresh dial counters */
+        CHECK(nodus_p2p_host_set_own_address(&N[SA].h, N[SA].ipstr, 1) == 0,
+              "S25: A signs a record naming a port nobody listens on");
+        CHECK(drive_ms(all_mask(), pred_held_current, &held, ASK_WAIT_MS),
+              "S25: B holds the old record");
+        CHECK(nodus_p2p_host_set_own_address(&N[SA].h, N[SA].ipstr, N[SA].port) == 0,
+              "S25: A signs a newer record naming its listener");
+        g_ch_height[SB] = e0 + 4 * SVC_EPOCH_LEN;   /* a new epoch of B: A asks at once... */
+        nodus_p2p_reach_epoch_tick(&N[SA].h);        /* ...but its record has not left yet */
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 0,
+              "S25: nothing is asked before the newer record has left");
+        CHECK(drive_ms(all_mask(), pred_ans, &got, ASK_WAIT_MS),
+              "S25: asked after the record has left");
+        tick_for(SA, ASK_QUIET_MS);
+        ev1 = find_ev(SA, NODUS_P2P_REACH_EV_ANSWER, -1, SB);
+        CHECK(ev1 != NULL && ev1->code == 0 && ev1->port == N[SA].port,
+              "S25: the first answer is 0 at the NEW port");
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 1 &&
+              ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, 1, 0, SB) == 0,
+              "S25: the old address was never dialed for this request");
+    }
+
+    /* ── S26: A holds no record of B (B is not bonded for A's book, so the push
+     *         is refused): answer 6; B has the record pushed once more, asks
+     *         again when it has left, and is dialed. B is the asker, A the
+     *         checker (A never held a record of B: B was not bonded before) ── */
+    new_case();
+    {
+        const uint64_t e0 = (uint64_t)SVC_EPOCH_LEN * 50;
+        ans_t six = { SB, SA, 6, 1, true };
+        ans_t zero = { SB, SA, 0, 1, true };
+        own_t o = { SB, SA };
+
+        g_height = e0 + 5 * SVC_EPOCH_LEN + 2;       /* epoch 55: fresh dial counters */
+        g_is_member[SB] = true;
+        g_is_checker[SA] = true;
+        g_unbonded[SB] = true;
+        N[SB].h.self_bonded = true;
+        cmt_p2p_pex_own_record_changed(N[SB].h.pex);
+        CHECK(drive_ms(all_mask(), pred_own_left, &o, ASK_WAIT_MS),
+              "S26: B's record has left (and A refused it)");
+        g_ch_height[SA] = e0 + 5 * SVC_EPOCH_LEN;
+        CHECK(drive_ms(all_mask(), pred_ans, &six, ASK_WAIT_MS),
+              "S26: A answers 6: no record of B");
+        g_unbonded[SB] = false;              /* A accepts the record the next time */
+        CHECK(drive_ms(all_mask(), pred_ans, &zero, ASK_WAIT_MS),
+              "S26: B pushed it again, asked again and was dialed (answer 0)");
+        g_is_member[SB] = false;
+    }
+
+    /* ── S27: a member that the checker holds no record of: answer 6; the
+     *         record arrives (a node with no peer exchange: nothing is
+     *         pushed, nothing waits) and the next request dials it ── */
+    new_case();
+    {
+        const char *why;
+
+        g_is_member[SF] = true;
+        CHECK(nodus_p2p_reach_ask(&N[SF].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0, NULL) == 0,
+              "S27: F asks in mode 1");
+        memset(want, 0, sizeof(want));
+        want[0].node = SF; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 6;
+        want[0].peer = SB; want[0].min = 1;
+        want[1].node = -1;
+        w2.quiet = false;
+        CHECK(drive_ms(all_mask(), pred_wait2, &w2, ASK_WAIT_MS),
+              "S27: no record: answer 6");
+        g_rec_ip = N[SF].ipstr;
+        why = inject_record(SB, SF, N[SF].port, 40, chain);
+        g_rec_ip = REC_IP;
+        CHECK(why == NULL, why);
+        CHECK(nodus_p2p_reach_ask(&N[SF].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0, NULL) == 0,
+              "S27: F asks again");
+        want[0].code = 0;
+        CHECK(drive_ms(all_mask(), pred_wait2, &w2, ASK_WAIT_MS),
+              "S27: the record is there: dialed (answer 0)");
+        g_is_member[SF] = false;
+    }
+
+    /* ── S28: a record of the member that is still in verification is not
+     *         read: the book says so until the verdict is applied (B's own
+     *         book, a record of A signed one step later) ── */
+    new_case();
+    {
+        heldrec_t held = { SB, SA };
+        uint8_t rec[CMT_P2P_ADDR_REC_SIZE];
+        cmt_p2p_netaddr_t src;
+        uint64_t seq = 0;
+        int arc;
+
+        CHECK(nodus_p2p_host_set_own_address(&N[SA].h, N[SA].ipstr, N[SA].port) == 0,
+              "S28: A signs a newer record");
+        memcpy(rec, N[SA].h.own_rec, sizeof(rec));
+        CHECK(cmt_p2p_netaddr_new(N[SA].sid, &N[SA].ip, N[SA].port, &src) == CMT_OK,
+              "S28: source address");
+        /* handed to B's book from the test, B not polled: the verification runs
+         * on B's worker and its verdict is applied only when B polls */
+        arc = cmt_p2p_addrbook_add_signed(N[SB].h.book, NULL, &src, rec,
+                                          CMT_P2P_ADDR_REC_SIZE, NULL);
+        CHECK(arc == CMT_P2P_AB_PENDING || arc == CMT_P2P_AB_OK,
+              "S28: the record is queued for verification");
+        if (arc == CMT_P2P_AB_PENDING) {
+            CHECK(cmt_p2p_addrbook_verifying(N[SB].h.book, N[SA].sid),
+                  "S28: the book says a record of A is in verification");
+        }
+        CHECK(drive_ms(all_mask(), pred_not_verifying, &held, ASK_WAIT_MS),
+              "S28: the verdict is applied");
+        CHECK(cmt_p2p_addrbook_record(N[SB].h.book, N[SA].sid, &seq) != NULL &&
+              seq == N[SA].h.own_seq, "S28: B holds the newer record now");
+    }
+
+    /* ── S29: the wait for a record in verification, on the real hosts. B holds
+     *         an older record of A naming a port nobody listens on. B is NOT
+     *         polled while A alone signs a newer record, pushes it and, once it
+     *         has left, sends the request: B then finds the record and the
+     *         request together in its socket. The record is queued for
+     *         verification in that pass and its verdict is applied at the
+     *         start of the next one, so `svc_tick` of the SAME pass meets a
+     *         request whose member's record is still in verification: it waits.
+     *         The answer is 0 at the NEW port, no dial went to the old one. ── */
+    new_case();
+    {
+        const uint64_t e0 = (uint64_t)SVC_EPOCH_LEN * 50;
+        heldrec_t held = { SB, SA };
+        own_t o = { SA, SB };
+        ans_t got = { SA, SB, -1, 1, true };
+        const nodus_p2p_reach_event_t *ev1;
+        nodus_p2p_reach_stats_t bst;
+        struct timespec t0;
+        uint64_t seq = 0;
+
+        g_height = e0 + 7 * SVC_EPOCH_LEN + 2;          /* epoch 57: fresh counters */
+        CHECK(nodus_p2p_host_set_own_address(&N[SA].h, N[SA].ipstr, 1) == 0,
+              "S29: A signs a record naming a port nobody listens on");
+        CHECK(drive_ms(all_mask(), pred_held_current, &held, ASK_WAIT_MS),
+              "S29: B holds the old record");
+        g_ch_height[SB] = e0 + 7 * SVC_EPOCH_LEN;       /* a new epoch of B */
+        CHECK(nodus_p2p_host_set_own_address(&N[SA].h, N[SA].ipstr, N[SA].port) == 0,
+              "S29: A signs the newer record naming its listener");
+        (void)clock_gettime(CLOCK_MONOTONIC, &t0);
+        while (!pred_own_left(&o)) {                    /* ONLY A is polled */
+            CHECK(ms_since(&t0) < ASK_WAIT_MS,
+                  "S29: the newer record never left A (bound by the clock)");
+            poll_alone(SA, 20);
+        }
+        nodus_p2p_reach_epoch_tick(&N[SA].h);           /* asks: the record is behind it */
+        poll_alone(SA, SENT_MS);                        /* the request is written */
+        /* ONE pass of B: it reads the record and the request together */
+        (void)nodus_p2p_host_poll(&N[SB].h, 1);
+        collect(&N[SB]);
+        nodus_p2p_reach_stats(&N[SB].h, &bst);
+        CHECK(cmt_p2p_addrbook_pending_verifications(N[SB].h.book) >= 1 &&
+              bst.requests >= 1,
+              "S29: in B's first pass the record is in verification AND the request "
+              "is held (both arrived in one read; if this fails the case did not "
+              "force the wait)");
+        CHECK(cmt_p2p_addrbook_record(N[SB].h.book, N[SA].sid, &seq) != NULL &&
+              seq < N[SA].h.own_seq,
+              "S29: B still holds the OLD record at that moment");
+        CHECK(drive_ms(all_mask(), pred_ans, &got, ASK_WAIT_MS),
+              "S29: the request is answered");
+        tick_for(SA, ASK_QUIET_MS);
+        ev1 = find_ev(SA, NODUS_P2P_REACH_EV_ANSWER, -1, SB);
+        CHECK(ev1 != NULL && ev1->code == 0 && ev1->port == N[SA].port,
+              "S29: the first answer is 0 at the NEW port");
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, 1, 0, SB) == 0,
+              "S29: nothing was dialed at the old port");
+    }
+
+    /* ── S30: the epoch question does not take the place of a mode-0 check.
+     *         A's record has left, a mode-0 request is open and answered: the
+     *         tick leaves the checker alone, the answer stays readable; after
+     *         the embedder closes it the question in mode 1 goes out. A's own
+     *         epoch equals B's here, so a mode-0 request that counted as the
+     *         question of the epoch would keep it from ever being asked. ── */
+    new_case();
+    {
+        const uint64_t e0 = (uint64_t)SVC_EPOCH_LEN * 50;
+        own_t o = { SA, SB };
+        ans_t one = { SA, SB, -1, 1, false };
+        ans_t two = { SA, SB, -1, 2, true };
+        nodus_reach_answer_t held_ans[8];
+        bool readable = false;
+        int n, k;
+
+        g_height = e0 + 8 * SVC_EPOCH_LEN + 2;          /* epoch 58, B's as well */
+        g_ch_height[SB] = e0 + 8 * SVC_EPOCH_LEN;
+        CHECK(drive_ms(all_mask(), pred_own_left, &o, ASK_WAIT_MS),
+              "S30: A's record has left");
+        CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SB].sid, NODUS_REACH_MODE_OBSERVED,
+                                  N[SA].port, NULL) == 0, "S30: a mode-0 request");
+        CHECK(drive_ms(all_mask(), pred_ans, &one, ASK_WAIT_MS),
+              "S30: the mode-0 request is answered");
+        tick_for(SA, ASK_QUIET_MS);
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 1,
+              "S30: the tick leaves a checker with an open mode-0 request alone");
+        n = nodus_p2p_reach_answers(&N[SA].h, held_ans, 8);
+        for (k = 0; k < n; k++) {
+            if (strcmp(held_ans[k].checker, N[SB].sid) == 0 && held_ans[k].code == 0) {
+                readable = true;
+            }
+        }
+        CHECK(readable, "S30: the mode-0 answer is still there for the verdict");
+        nodus_p2p_reach_ask_close(&N[SA].h, N[SB].sid);
+        CHECK(drive_ms(all_mask(), pred_ans, &two, ASK_WAIT_MS),
+              "S30: after the close the question of the epoch goes out in mode 1");
+    }
+
+    /* ── S31: a mode-0 request replaces a mode-1 request that is not answered
+     *         (B is not polled, so it holds both): the checker drops the older
+     *         one and no dial comes, so after the close the question of THAT
+     *         epoch is asked again ── */
+    new_case();
+    {
+        const uint64_t e0 = (uint64_t)SVC_EPOCH_LEN * 50;
+        ans_t one = { SA, SB, -1, 1, false };
+        ans_t two = { SA, SB, -1, 2, true };
+
+        g_height = e0 + 9 * SVC_EPOCH_LEN + 2;          /* epoch 59, B's as well */
+        g_ch_height[SB] = e0 + 9 * SVC_EPOCH_LEN;
+        nodus_p2p_reach_epoch_tick(&N[SA].h);           /* the question: unanswered */
+        poll_alone(SA, SENT_MS);
+        CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SB].sid, NODUS_REACH_MODE_OBSERVED,
+                                  N[SA].port, NULL) == 0,
+              "S31: a mode-0 request replaces it");
+        poll_alone(SA, SENT_MS);
+        CHECK(drive_ms(all_mask(), pred_ans, &one, ASK_WAIT_MS),
+              "S31: the mode-0 request is answered");
+        tick_for(SA, ASK_QUIET_MS);
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 1,
+              "S31: the tick leaves the open mode-0 request alone; the older "
+              "request got no answer");
+        nodus_p2p_reach_ask_close(&N[SA].h, N[SB].sid);
+        CHECK(drive_ms(all_mask(), pred_ans, &two, ASK_WAIT_MS),
+              "S31: after the close the question of that epoch is asked again");
+    }
+
+    /* ── S32: the two halves together. A member that is AHEAD of a validator at
+     *         an epoch's first block: its question comes after the validator
+     *         has committed that block too, so the validator's dial begins and
+     *         ends in the new epoch and is the evidence for a good bit ── */
+    new_case();
+    {
+        const uint64_t e1 = (uint64_t)SVC_EPOCH_LEN * 80;       /* above every epoch
+                                                                   asked so far */
+        ans_t one = { SA, SB, 0, 1, true };
+        ans_t two = { SA, SB, 0, 2, true };
+        nodus_stpay_t *pay = nodus_stpay_new();
+        const nodus_p2p_reach_check_t *c;
+        uint64_t seq = 0;
+        bool kept, good, before;
+
+        CHECK(pay != NULL, "S32: an evidence table");
+        g_own_height[SB] = e1 - 1;              /* B: the last block before it   */
+        g_ch_height[SB] = e1 - 1;               /* and that is what it announced */
+        g_own_height[SA] = e1 - 1;              /* A as well: the question of the
+                                                 * old epoch is asked and answered */
+        kept = drive_ms(all_mask(), pred_ans, &one, ASK_WAIT_MS);
+        g_own_height[SA] = e1;                  /* A has the new epoch's first block */
+        tick_for(SA, ASK_QUIET_MS);
+        kept = kept && ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 1 && g_mc_n == 1;
+        if (!kept) {
+            nodus_stpay_free(pay);
+        }
+        CHECK(kept, "S32: nothing more is asked while B is in the epoch before");
+        g_own_height[SB] = e1;                  /* B commits it 1 block later    */
+        g_ch_height[SB] = e1;
+        kept = drive_ms(all_mask(), pred_ans, &two, ASK_WAIT_MS) && mc_count(SA, 0, 0) == 2;
+        c = kept ? mc_nth(SA, 1) : NULL;
+        kept = c != NULL && c->dial_height == e1 && c->end_height == e1 &&
+               nodus_stpay_note(pay, c->peer_id, (uint8_t)c->code, c->heights_known,
+                                c->dial_height, c->end_height, c->record_seq, c->ip,
+                                c->port, SVC_EPOCH_LEN);
+        good = kept && cmt_p2p_addrbook_record(N[SB].h.book, N[SA].sid, &seq) != NULL &&
+               nodus_stpay_bit(true, nodus_stpay_close(pay, N[SA].sid, e1, true, seq, NULL));
+        before = nodus_stpay_bit(true, nodus_stpay_close(pay, N[SA].sid, e1 - SVC_EPOCH_LEN,
+                                                         true, seq, NULL));
+        nodus_stpay_free(pay);
+        g_own_height[SA] = g_own_height[SB] = 0;
+        CHECK(kept, "S32: then one dial, begun and ended in the new epoch");
+        CHECK(good, "S32: it is the evidence for a good bit in that epoch");
+        CHECK(!before, "S32: and for no other");
     }
 
 out:
