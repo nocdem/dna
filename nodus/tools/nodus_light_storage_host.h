@@ -84,11 +84,12 @@ extern "C" {
  *  sends one request per target per epoch. */
 #define NLSH_PROBE_GAP_NS  ((int64_t)NODUS_STPROBE_SERVE_GAP_MS * 1000000LL)
 
-/** CHOSEN: when the hold of a validator's probe ended although a context
- *  published AFTER the probe came in still did not reach its epoch, that
- *  validator named an epoch the chain has not reached (an honest reporter
- *  probes from H + 2 on): its probes cause no refresh for this long. They are
- *  still held, and answered when the context comes. */
+/** CHOSEN: when a context published AFTER a validator named an epoch first
+ *  still does not reach it at the end of a hold, or NLSH_HOLD_MAX_NS after it
+ *  was named, that validator named an epoch the chain has not reached (an
+ *  honest reporter probes from H + 2 on): its probes cause no refresh for this
+ *  long, over new connections too. They are still held, and answered when the
+ *  context comes. */
 #define NLSH_WISH_BLOCK_NS (600LL * 1000000000LL)
 
 /** CHOSEN: how often a connected validator or pin is asked for its status

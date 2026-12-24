@@ -98,8 +98,11 @@
  *  writeerr a segment directory that cannot be written (a directory where the
  *           temporary file must be): building stops, the hub's disk error is
  *           visible in the caps, the complete segment is still served, the next
- *           context tries again (the build opens). Break: nodus_light_storage_
- *           host.c maintain_disk: drop `nlsf_clear_error`.
+ *           context tries again (the build opens). When the error comes back
+ *           with every context (a full disk), a half file that is not assigned
+ *           any more is deleted all the same. Break: nodus_light_storage_
+ *           host.c nlsh_poll: drop `nlsf_clear_error`; or `h->disk_error = 0`
+ *           after nlsh_decide instead of before it (nothing is ever deleted).
  *
  * ── PARAMETERS ──────────────────────────────────────────────────────────
  *  E = DNAC_EPOCH_LENGTH of the build (P = 24 E). Hosts on 127.0.0.2 .. .4,
@@ -1399,6 +1402,33 @@ static int case_writeerr(void) {
     WAIT((nlsf_stats(nlsh_files(N[IA].L), &fs), fs.builds_opened == 1), 60000,
          "the build opens");
     CHECK(!nlsf_write_error(nlsh_files(N[IA].L)), "the error is cleared");
+    world_free();
+
+    /* a full disk: the error comes back with every context, and what is not
+     * assigned any more has to go all the same, or there is never room again */
+    snprintf(g_ctx, sizeof(g_ctx), "writeerr: room is made although the error comes back");
+    CHECK(world_make() == 0, "world");
+    sa = spec_basic();
+    sa.n_seg = 10;                            /* 1 .. 3 are outside the window  */
+    sa.holders[1] = sa.holders[2] = 1u << IA;
+    sa.hold[0] = 1; sa.hold[1] = 2; sa.n_hold = 2;
+    N[IA].chain_on = 1;
+    CHECK(lsfx_export(&FX, N[IA].seg, 2, P_LEN - MISSING) == 0, "segment 2 half written");
+    CHECK(db_next_hash(&N[IA], 1) == 0, "hash of P + 1");
+    CHECK(nodus_seg_path(N[IA].seg, 1, NODUS_SEG_F_DAT_TMP, p, sizeof(p)) == 0 &&
+          mkdir(p, 0700) == 0, "a directory where the file of segment 1 must go");
+    CHECK(nodus_seg_path(N[IA].seg, 2, NODUS_SEG_F_DAT_TMP, p, sizeof(p)) == 0, "path");
+    CHECK(publish(&N[IA], &sa) == 0, "context");
+    CHECK(node_start(&N[IA]) == 0, "A");
+    WAIT((nlsf_stats(nlsh_files(N[IA].L), &fs), fs.write_errors == 1), 60000,
+         "the write error");
+    CHECK(access(p, F_OK) == 0, "the half file of segment 2 is assigned: it stays");
+    sa.holders[2] = 0;
+    sa.n_hold = 1;
+    CHECK(publish(&N[IA], &sa) == 0, "a context without segment 2");
+    WAIT((nlsf_stats(nlsh_files(N[IA].L), &fs), fs.write_errors == 2), 60000,
+         "the error is back");
+    CHECK(access(p, F_OK) != 0, "and the half file of segment 2 is gone");
     world_free();
     return 0;
 }

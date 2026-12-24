@@ -87,7 +87,9 @@
  *  wire 8  nlsh_probe_check: seats unknown refuses instead of holding.
  *  wire 10 run_probe: stamp `p->last_probe_ns` only in answer_probe again.
  *  wire 11 probe_wish: drop the `!e->pin` test (a member causes a refresh);
- *          or drop the `p->wish_block_until_ns` test / the block in poll_held.
+ *          or drop the `w->block_until_ns` test / wish_judge in poll_held (b);
+ *          `w->hh` taken anew with every probe (c); r_remove_peer clearing
+ *          h->wishes (d); the `now - w->since_ns` test (e).
  *  wire 9  nlsh_poll: drop the `!h->caps.listener` branch.
  *  reach 1 reach_verdict_read: `h->have_addr = 1;` removed. (The REACHABLE test
  *          of reach_take_address breaks nothing alone: have_addr is set for a
@@ -1184,7 +1186,7 @@ static int raw_dial(raw_t *r, const char *id, const char *ip, uint16_t port) {
     return nodus_p2p_host_set_dial_list(&r->h, addrs, 1);
 }
 
-enum { IV = 0, IM = 1, IS = 2, IL = 3, IV2 = 4 };   /* the indexes in R: validator, member,
+enum { IV = 0, IM = 1, IS = 2, IL = 3, IV2 = 4, IV3 = 5 };   /* the indexes in R: validator, member,
                                             * stranger; the light node's own key
                                             * is R[IL] with no host              */
 
@@ -1357,6 +1359,10 @@ static int group_wire(void) {
                                   sizeof(msg)), "send probe");
         WAIT((nlsh_stats(g_L, &st), st.probes_held_late == 1), 15000,
              "the deadline passed");
+        /* (the last publication cleared the hub's wish; what a wish of this
+         * member would have left is still there) */
+        CHECK(nls_epoch_wanted(g_hub) == 0,
+              "a member that is no validator caused no refresh");
         pump(300);
         CHECK(!raw_take(&R[IM], NLSH_CH_STPROBE, &q), "nothing was sent");
         nlsh_stats(g_L, &st);
@@ -1686,6 +1692,63 @@ static int group_wire(void) {
         WAIT(nls_epoch_wanted(g_hub) == X, 10000,
              "another validator is not blocked");
         WAIT((nlsh_stats(g_L, &st), st.held_now == 0), 15000, "holds end");
+        /* c) that validator keeps its holds so short that no context comes
+         * within one: the newer context counts from the FIRST time it named X */
+        CHECK(publish(&s, H + 10 * E_LEN + 5) == 0, "a newer context between two holds");
+        pump(PROBE_GAP_MS);
+        CHECK(nodus_p2p_host_send(&R[IV2].h, lid, NLSH_CH_STPROBE, msg,
+                                  sizeof(msg)), "again");
+        WAIT(nls_epoch_wanted(g_hub) == X, 10000, "it is not blocked yet");
+        WAIT((nlsh_stats(g_L, &st), st.held_now == 0), 15000, "the second hold ends");
+        CHECK(publish(&s, H + 10 * E_LEN + 6) == 0, "the wish is cleared");
+        pump(PROBE_GAP_MS);
+        CHECK(nodus_p2p_host_send(&R[IV2].h, lid, NLSH_CH_STPROBE, msg,
+                                  sizeof(msg)), "a third time");
+        WAIT((nlsh_stats(g_L, &st), st.held_now == 1), 10000, "held");
+        pump(400);
+        CHECK(nls_epoch_wanted(g_hub) == 0, "now it is blocked");
+        /* d) a new connection does not end the block */
+        nodus_p2p_host_free(&R[IV2].h);
+        R[IV2].built = 0;
+        WAIT((nlsh_stats(g_L, &st), st.held_now == 0), 15000, "its probe went with it");
+        CHECK(raw_build(IV2, "127.0.0.6", 0, 100) == 0, "the same validator is back");
+        snprintf(g_pins[g_npins - 1].addr, sizeof(g_pins[0].addr), "%s@%s:%u",
+                 R[IV2].sid, R[IV2].ip, (unsigned)R[IV2].port);
+        g_pin_gen++;
+        WAIT(has(&R[IV2]) && nodus_p2p_host_has_peer(&R[IV2].h, lid), 40000,
+             "and connected");
+        pump(PROBE_GAP_MS);
+        CHECK(nodus_p2p_host_send(&R[IV2].h, lid, NLSH_CH_STPROBE, msg,
+                                  sizeof(msg)), "its probe");
+        WAIT((nlsh_stats(g_L, &st), st.held_now == 1), 10000, "held");
+        pump(400);
+        CHECK(nls_epoch_wanted(g_hub) == 0, "still blocked");
+        /* e) a validator that replaces its held probe before the end, so that
+         * no hold of it ever ends */
+        CHECK(raw_build(IV3, "127.0.0.7", 0, 100) == 0, "third validator");
+        pin_add(&R[IV3]);
+        WAIT(has(&R[IV3]), 20000, "the third validator is dialled");
+        WAIT((nlsh_stats(g_L, &st), st.held_now == 0), 15000, "nothing is held");
+        late0 = st.probes_held_late;
+        memcpy(rq.reporter_fp, R[IV3].fp, 64);
+        rq.deadline_ms = g_wall + 10000;
+        CHECK(nodus_stprobe_req_encode(&rq, msg) == 0, "encode");
+        for (int64_t t0 = now_ms(), first = 1;
+             first || now_ms() - t0 < NLSH_HOLD_MAX_NS / 1000000LL + 500; first = 0) {
+            CHECK(nodus_p2p_host_send(&R[IV3].h, lid, NLSH_CH_STPROBE, msg,
+                                      sizeof(msg)), "a probe in place of the last");
+            if (first) {
+                WAIT(nls_epoch_wanted(g_hub) == X, 10000, "the first one asks");
+                CHECK(publish(&s, H + 10 * E_LEN + 7) == 0, "a newer context");
+            }
+            pump(PROBE_GAP_MS);
+        }
+        CHECK(publish(&s, H + 10 * E_LEN + 8) == 0, "the wish is cleared");
+        pump(400);
+        nlsh_stats(g_L, &st);
+        CHECK(st.held_now == 1 && st.probes_held_late == late0,
+              "no hold of it has ended, one is there");
+        CHECK(nls_epoch_wanted(g_hub) == 0, "and it asks for nothing any more");
     }
 
     snprintf(g_ctx, sizeof(g_ctx), "wire 9: the light client is locked: the "

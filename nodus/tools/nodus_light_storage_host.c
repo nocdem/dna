@@ -485,10 +485,7 @@ typedef struct {
     int      held;
     nodus_stprobe_req_t req;
     int64_t  hold_until_ns;
-    uint64_t hold_want;
     int64_t  last_probe_ns;          /* 0 = never; stamped at intake (P1)      */
-    uint64_t hold_hh;                /* header height of the context at intake */
-    int64_t  wish_block_until_ns;    /* 0 = may ask for a refresh (P2 b)       */
     uint64_t round_asked;            /* the mode-0 round this checker was asked in */
     /* a 0x73 request that found the queue busy (an answer or this node's own
      * request not yet out): kept ONE per peer, answered when there is room,
@@ -503,6 +500,22 @@ typedef struct {
  *  peer; a queue is free again within a flush (100 ms) plus the time an answer
  *  of 610 KB needs. */
 #define NLSH_FILE_PEND_NS  (5LL * 1000000000LL)
+
+/* What one verified validator or pin has asked this node to refresh for (P2).
+ * Kept by fingerprint and not in peer_t, so that neither a probe that replaces
+ * the held one nor a new connection forgets it. */
+typedef struct {
+    int      used;
+    uint8_t  fp[64];
+    uint64_t epoch;                  /* the epoch it named that no context has
+                                      * reached; 0 = none                      */
+    uint64_t hh;                     /* header height of the context when it
+                                      * named that epoch first                 */
+    int64_t  since_ns;               /* and when                               */
+    int64_t  block_until_ns;         /* it causes no refresh before this       */
+} wish_t;
+/* the validators (up to 128), the pins (up to 16) and spare for a changed set */
+#define NLSH_WISH_CAP 160
 
 struct nlsh {
     nlsh_params_t     p;
@@ -523,6 +536,7 @@ struct nlsh {
     int               pin_loaded;
     snap_t            snap;
     peer_t           *peers;
+    wish_t            wishes[NLSH_WISH_CAP];
     int               had_checkers;
 
     /* reachability */
@@ -533,7 +547,7 @@ struct nlsh {
     uint64_t          round;          /* mode-0 rounds started                */
     uint16_t          listen_port;    /* read once at start                   */
     const nls_ctx_t  *disk_ctx;       /* the context the disk work ran for    */
-    int               disk_error;     /* a write or delete failed             */
+    int               disk_error;     /* a write failed                       */
     int               closed;         /* the host was closed (close_host)     */
     nlsf_t           *files;          /* the assigned files (point 5)         */
     uint64_t          files_seen;     /* files_done the disk count has seen   */
@@ -935,18 +949,63 @@ static void answer_probe(nlsh_t *h, peer_t *p, const nodus_stprobe_req_t *req,
     free(out);
 }
 
+/* The entry of `fp`; with `make` a free one, or one with nothing left to say,
+ * is taken for it. NULL: none (then no refresh is caused). */
+static wish_t *wish_of(nlsh_t *h, const uint8_t fp[64], int make, int64_t now) {
+    wish_t *w = NULL;
+    for (size_t i = 0; i < NLSH_WISH_CAP; i++) {
+        wish_t *x = &h->wishes[i];
+        if (x->used && memcmp(x->fp, fp, 64) == 0) return x;
+        if (!w && (!x->used || (now >= x->block_until_ns &&
+                                (x->epoch == 0 ||
+                                 now - x->since_ns >= NLSH_WISH_BLOCK_NS))))
+            w = x;
+    }
+    if (!make || !w) return NULL;
+    memset(w, 0, sizeof(*w));
+    w->used = 1;
+    memcpy(w->fp, fp, 64);
+    return w;
+}
+
+/* A context published AFTER this validator named its epoch first still does
+ * not reach that epoch: it named one the chain has not reached (an honest
+ * reporter probes from H + 2 on) and causes no refresh for NLSH_WISH_BLOCK_NS.
+ * Without a newer context nothing is proven against it. */
+static void wish_judge(const nlsh_t *h, wish_t *w, int64_t now) {
+    if (!w->epoch || !h->cur) return;
+    if (h->cur->boundary >= w->epoch) {
+        w->epoch = 0;
+    } else if (h->cur->header_height > w->hh) {
+        w->epoch = 0;
+        w->block_until_ns = now + NLSH_WISH_BLOCK_NS;
+    }
+}
+
 /* A held probe of an epoch above the context's may ask the chain side for a
  * refresh only when its sender is a verified validator or a pin (reporters are
- * validators), and not while the sender is blocked: a validator whose hold
- * ended although a context published after the probe came in still did not
- * reach its epoch named an epoch the chain has not reached (poll_held). */
+ * validators), and not while the sender is blocked. It is judged when a hold
+ * ends (poll_held), and here as soon as the epoch it named first has been out
+ * of reach for as long as a hold may last: a sender that replaces its held
+ * probe before the end is judged like any other. */
 static void probe_wish(nlsh_t *h, const peer_t *p, uint64_t epoch,
                        int64_t now) {
     const ent_t *e;
+    wish_t *w;
     if (!epoch) return;
     e = snap_find_id(h, p->id);
     if (!e || !e->pin) return;
-    if (p->wish_block_until_ns != 0 && now < p->wish_block_until_ns) return;
+    w = wish_of(h, p->fp, 1, now);
+    if (!w) return;
+    if (w->epoch && ((h->cur && h->cur->boundary >= w->epoch) ||
+                     now - w->since_ns >= NLSH_HOLD_MAX_NS))
+        wish_judge(h, w, now);
+    if (now < w->block_until_ns) return;
+    if (!w->epoch) {
+        w->epoch = epoch;
+        w->hh = h->cur ? h->cur->header_height : 0;
+        w->since_ns = now;
+    }
     nls_request_epoch(h->p.hub, epoch);
 }
 
@@ -990,7 +1049,6 @@ static int run_probe(nlsh_t *h, peer_t *p, const nodus_stprobe_req_t *req,
      * NLSH_HOLD_MAX_NS); a held probe that is looked at again keeps it and is
      * counted once. */
     if (!fresh) {
-        p->hold_want = r.want_epoch;
         probe_wish(h, p, r.want_epoch, now);
         return 0;
     }
@@ -1002,8 +1060,6 @@ static int run_probe(nlsh_t *h, peer_t *p, const nodus_stprobe_req_t *req,
         p->held = 1;
         p->req = *req;
         p->hold_until_ns = now + keep;
-        p->hold_want = r.want_epoch;
-        p->hold_hh = h->cur ? h->cur->header_height : 0;
         h->st.probes_held++;
     }
     probe_wish(h, p, r.want_epoch, now);
@@ -1043,14 +1099,8 @@ static void poll_held(nlsh_t *h, int64_t now) {
         peer_t *p = &h->peers[i];
         if (!p->used || !p->held) continue;
         if (now >= p->hold_until_ns) {
-            /* a hold that ends although a context published AFTER the probe
-             * came in still does not reach its epoch: this validator named an
-             * epoch the chain has not reached (an honest one probes from
-             * H + 2 on) and causes no refresh for NLSH_WISH_BLOCK_NS. A hold
-             * that ends with no newer context proves nothing against it. */
-            if (p->hold_want && h->cur && h->cur->header_height > p->hold_hh &&
-                h->cur->boundary < p->hold_want)
-                p->wish_block_until_ns = now + NLSH_WISH_BLOCK_NS;
+            wish_t *w = wish_of(h, p->fp, 0, now);
+            if (w) wish_judge(h, w, now);
             p->held = 0;
             h->st.probes_held_late++;
             continue;
@@ -1546,8 +1596,6 @@ static void maintain_disk(nlsh_t *h) {
     size_t n_busy = 0;
     if (!h->cur || h->cur == h->disk_ctx) return;
     h->disk_ctx = h->cur;
-    h->disk_error = 0;
-    if (h->files) nlsf_clear_error(h->files);
     if (h->files && nlsf_open_k(h->files)) busy[n_busy++] = nlsf_open_k(h->files);
     (void)nlsh_delete_step(h->p.hub, h->cur, &h->caps, 1, h->seg_dir, h->me,
                            busy, n_busy, &deleted);
@@ -1584,6 +1632,13 @@ void nlsh_poll(nlsh_t *h, int timeout_ms) {
     int64_t now;
     if (!h || !h->host_started || h->closed) return;
     refresh_view(h);
+    /* "the next context tries again": the write error goes BEFORE the caps of
+     * this pass are decided. With it they allow no deletion, and on a full
+     * disk the deletion of what is not assigned any more is what makes room. */
+    if (h->cur && h->cur != h->disk_ctx) {
+        h->disk_error = 0;
+        if (h->files) nlsf_clear_error(h->files);
+    }
     nls_status_get(h->p.hub, &st);
     memset(&in, 0, sizeof(in));
     in.state = st.state;
