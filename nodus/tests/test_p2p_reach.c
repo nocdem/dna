@@ -107,7 +107,8 @@
  *      B's next epoch; and a B an epoch AHEAD of A is asked once, for its own.
  *      A B that announces heights of its choice gets no further question: not
  *      for a height that goes back and up again, not for one more than an
- *      epoch ahead of A; once A is there it is asked.
+ *      epoch ahead of A, not for each step of a climb from far behind; within
+ *      one epoch of A it is asked.
  *  S25 A's old record names a port nobody listens on and B holds it; A signs a
  *      newer one naming its listener: nothing is asked before the newer record
  *      has left, then the answer is 0 at the NEW port, and B never dialed the
@@ -192,8 +193,9 @@
  *       own epoch: the "epoch ahead" and "next epoch of B" steps fail), or
  *       `if (!r->cfg.policy.checker_height(r->cfg.policy.ctx, id, &ch)) {` with
  *       `if (0) {` (a checker of unknown height is asked: the first step
- *       fails); `return *epoch <= cur_epoch(r) + 1u;` with `return true;` (a
- *       checker 5 epochs ahead is asked); in epoch_tick `cep > a->asked_epoch`
+ *       fails); `return *epoch <= mine + 1u && *epoch + 1u >= mine;`
+ *       with either half alone (a checker 5 epochs ahead is asked; or one that
+ *       climbs from far behind, on every step); in epoch_tick `cep > a->asked_epoch`
  *       with `cep != a->asked_epoch` (asked again when the height goes back).
  *   S25 nodus_p2p_reach.c epoch_tick: replace `if (st == NODUS_P2P_OWNREC_WAITING) {`
  *       with `if (0) {` (the request leaves before the record, B reads the
@@ -2130,6 +2132,20 @@ static int run_service(const char *root, const uint8_t chain[32])
         got.min = 4;
         CHECK(drive_ms(all_mask(), pred_ans, &got, ASK_WAIT_MS),
               "S24: once this node is there, it is asked");
+        /* A is far ahead of what B announces: B starts low and climbs one epoch
+         * at a time, each a new one and none above A's */
+        g_height = e0 + 20 * SVC_EPOCH_LEN;
+        for (i = 7; i <= 18; i++) {
+            g_ch_height[SB] = e0 + (uint64_t)i * SVC_EPOCH_LEN;
+            tick_for(SA, ASK_QUIET_MS / 2);
+        }
+        tick_for(SA, ASK_QUIET_MS);
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 4,
+              "S24: a checker that climbs from far behind causes no question");
+        g_ch_height[SB] = e0 + 19 * SVC_EPOCH_LEN;
+        got.min = 5;
+        CHECK(drive_ms(all_mask(), pred_ans, &got, ASK_WAIT_MS),
+              "S24: within one epoch of this node it is asked");
     }
 
     /* ── S25: the asker's old record names an address where nobody listens and

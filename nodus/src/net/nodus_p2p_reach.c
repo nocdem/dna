@@ -1765,26 +1765,29 @@ nodus_reach_verdict_t nodus_p2p_reach_verdict(const nodus_p2p_host_t *h,
 
 /* The epoch the CHECKER is in, from the height it announced itself (policy
  * `checker_height`); without the row it is this node's own. false = not known
- * yet, or more than one epoch ahead of this node: it is not asked. The height
- * is the checker's own word, and every question may cost this node the dial
- * data: a checker that announces ever higher heights gets one question for a
- * real epoch and one ahead of it, not one per message. (A node more than an
- * epoch behind the chain could answer no probe; it is asked for once it has
+ * yet, or more than one epoch away from this node's own on either side: it is
+ * not asked. The height is the checker's own word, and every question may cost
+ * this node the dial data: a checker that announces ever higher heights, from
+ * wherever it starts, gets at most one question per epoch this node itself goes
+ * through, and the three around it at first; not one per message. (A node more
+ * than an epoch behind the chain could answer no probe, and a checker that far
+ * behind writes no block that could carry its word: it is asked once it has
  * caught up.) */
 static bool checker_epoch(const nodus_p2p_reach_t *r, const char *id,
                           uint64_t *epoch)
 {
+    const uint64_t mine = cur_epoch(r);
     uint64_t ch = 0;
 
     if (r->cfg.policy.checker_height == NULL) {
-        *epoch = cur_epoch(r);
+        *epoch = mine;
         return true;
     }
     if (!r->cfg.policy.checker_height(r->cfg.policy.ctx, id, &ch)) {
         return false;
     }
     *epoch = r->cfg.epoch_len != 0 ? ch / r->cfg.epoch_len : 0;
-    return *epoch <= cur_epoch(r) + 1u;
+    return *epoch <= mine + 1u && *epoch + 1u >= mine;
 }
 
 void nodus_p2p_reach_epoch_tick(nodus_p2p_host_t *h)
