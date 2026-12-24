@@ -38,6 +38,10 @@
  *      right token. The asker closes it (OTHER_IDENTITY, naming B), the
  *      checker is NOT reached, the window stays open until its end, and the
  *      ordinary side is untouched.
+ *  (i) Two nodes that check each other at the same time both reach the other
+ *      (one connection per direction; the pool's transport has no
+ *      one-connection-per-IP filter, a second dial to the same IP is held
+ *      back by the pool).
  *  (g) A wrong token is refused (asker FAULT, checker FAULT); the window
  *      survives it, and a second dial with the right token then succeeds
  *      and closes the window.
@@ -140,6 +144,22 @@
  *      The waits of S17 and S24 to S31 are by the clock, with a condition,
  *      never by a count of passes; the only fixed times are the 600 ms in
  *      which a case watches that something does NOT happen.
+ *  S32 A replaces its request while the check of the OLD one is under way (the
+ *      checker is silent, then sends its token): that check ends well and
+ *      confirms nothing about the new request (a forged answer to it is shown
+ *      unconfirmed); the new request's own check confirms it. B holds the new
+ *      request back until the old dial is over.
+ *  S33 The same with an address that accepts a connection and never answers: a
+ *      member that renames its address and asks again gets no second dial
+ *      while the first is under way, and gets it when that one ended.
+ *  S34 Three dials for one recorded address, one for another, and the first
+ *      address again: refused (code 4), its three are used up.
+ *  S35 A RECORD_REQUEST of a peer that is neither a member nor a checker is
+ *      answered "not found" for a record B holds; as a member it gets it.
+ *  S36 As S33, and the member says READY for the request that has to wait: it
+ *      got no NOTICE, so B ends the connection and makes no second dial. (An
+ *      honest member shows nothing here: it opens one window per address, and
+ *      the first one is still open.)
  *  S20 Two strangers ask and never answer the NOTICE: after 5 s each is
  *      answered busy and its place is free, a third stranger is served; the
  *      late READY of the two costs nobody the connection. (A member in the
@@ -159,9 +179,9 @@
  *   S1  nodus_p2p_reach.c nodus_p2p_reach_expect: add `slot = 0;` after its
  *       loop (every window overwrites the first).
  *   S3  svc_on_request: change `pt->t != 0 &&` to `0 &&` (no 60 s rule).
- *   S5/S10 svc_on_request mode 1: remove `member &&` from
- *       `if (member && r->h->book != NULL)` (a non-member is answered from
- *       the book).
+ *   S5/S10 svc_on_request mode 1: change `if (!member) {` (the one that
+ *       answers NO_RECORD) to `if (0) {` (a non-member is answered from the
+ *       book).
  *   S6  svc_on_request mode 0: change `strict &&` to `0 &&`.
  *   S7  svc_on_request: change NODUS_P2P_REACH_PLACES_OTHER in the `others`
  *       test to 3.
@@ -176,7 +196,17 @@
  *       (the dial comes before the data).
  *   S12 NODUS_P2P_REACH_DIALS_PER_ADDR to 4 (the 4th dial), or
  *       NODUS_P2P_REACH_DIALS_PER_MEMBER to 7 (the 7th), or in svc_tick
- *       `q->epoch == epoch` to `1` (nothing is dropped at the epoch end).
+ *       `if (q->epoch != epoch) {` to `if (0) {` (nothing is dropped at the
+ *       epoch end).
+ *   S32 svc_asker_done: change `if (memcmp(own, token, sizeof(own)) == 0) {` to
+ *       `if (1) {` (the old check confirms the new request).
+ *   S36 svc_tick: change `if (dial_of_peer(r, q->peer)) {` to `if (0) {` (two
+ *       dials for one member at once; S33 alone does not notice it).
+ *   S34 quota_count: change `a = quota_addr(qt, q);` to
+ *       `a = NULL; qt->n_addr = 0;` (only the last address is counted).
+ *   S35 svc_on_record_request: change `(is_member(r, peer) || ...)` to `1`.
+ *   No case covers that a replaced dial keeps its place among the 8 (svc_tick,
+ *   `if (q->superseded) {`): that needs nine members with dials under way.
  *   S14/S21 svc_on_data_request: change `- a->paid` to `- 0` (S21: the fourth
  *       is paid), or the whole comparison to `0` (S14).
  *   S20 svc_tick R_NOTICED: change `if (q->member) {` to `if (1) {` (the
@@ -275,12 +305,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <arpa/inet.h>
 #include <dirent.h>
+#include <netinet/in.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -1308,6 +1341,67 @@ static void tick_for(int asker, long ms)
 typedef struct {
     int book, who;
 } heldrec_t;
+
+/* `node` has `entries` check connections, holds `requests` requests and has
+ * `dialing` dials under way (-1 = any). */
+typedef struct {
+    int node, entries, requests, dialing;
+} pool_t;
+
+static bool pred_gone(void *ctx)
+{
+    const inv_t *v = (const inv_t *)ctx;
+
+    return !nodus_p2p_host_has_peer(&N[v->a].h, N[v->b].sid);
+}
+
+static bool pred_pool(void *ctx)
+{
+    const pool_t *w = (const pool_t *)ctx;
+    nodus_p2p_reach_stats_t s;
+
+    nodus_p2p_reach_stats(&N[w->node].h, &s);
+    return (w->entries < 0 || s.entries == w->entries) &&
+           (w->requests < 0 || s.requests == w->requests) &&
+           (w->dialing < 0 || s.dialing == w->dialing);
+}
+
+/* The answer `asker` holds of `checker`; false when it holds none. */
+static bool answer_of(int asker, int checker, nodus_reach_answer_t *out)
+{
+    nodus_reach_answer_t a[32];
+    int i, n = nodus_p2p_reach_answers(&N[asker].h, a, 32);
+
+    for (i = 0; i < n; i++) {
+        if (strcmp(a[i].checker, N[checker].sid) == 0) {
+            *out = a[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A plain TCP listener that accepts (the kernel does) and never says a word.
+ * @return its socket, -1; its port in *port. */
+static int mute_listener(const char *ip, uint16_t *port)
+{
+    struct sockaddr_in sa;
+    socklen_t sl = sizeof(sa);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    if (fd < 0 || inet_pton(AF_INET, ip, &sa.sin_addr) != 1 ||
+        bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(fd, 8) != 0 ||
+        getsockname(fd, (struct sockaddr *)&sa, &sl) != 0) {
+        if (fd >= 0) {
+            (void)close(fd);
+        }
+        return -1;
+    }
+    *port = ntohs(sa.sin_port);
+    return fd;
+}
 
 static bool pred_held_current(void *ctx)
 {
@@ -2394,6 +2488,219 @@ static int run_service(const char *root, const uint8_t chain[32])
         nodus_p2p_reach_ask_close(&N[SA].h, N[SB].sid);
         CHECK(drive_ms(all_mask(), pred_ans, &two, ASK_WAIT_MS),
               "S31: after the close the question of that epoch is asked again");
+        nodus_p2p_reach_ask_close(&N[SA].h, N[SB].sid);
+    }
+
+    /* ── S32: the check of a request that was replaced meanwhile ends well: it
+     *         confirms nothing about the new request ── */
+    new_case();
+    {
+        const uint64_t e0 = (uint64_t)SVC_EPOCH_LEN * 50;
+        uint8_t rid2[NODUS_REACH_ID_LEN], b[NODUS_REACH_LEN_ANSWER];
+        nodus_reach_answer_t of_b;
+        pool_t under_way = { SA, 1, -1, -1 }, both = { SB, 1, 2, 1 };
+
+        g_height = e0 + 10 * SVC_EPOCH_LEN + 2;         /* epoch 60 */
+        spin(20);
+        nodus_p2p_reach_test_silent_checker(&N[SB].h, true);
+        CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SB].sid, 0, N[SA].port, rid) == 0,
+              "S32: the first request");
+        CHECK(drive_ms(all_mask(), pred_pool, &under_way, ASK_WAIT_MS),
+              "S32: its check is under way at A");
+        CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SB].sid, 0, N[SA].port, rid2) == 0,
+              "S32: the second request replaces it");
+        CHECK(drive_ms(all_mask(), pred_pool, &both, ASK_WAIT_MS),
+              "S32: B holds both, one dial under way");
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_CHECK, -1, 0, SB) == 0,
+              "S32: the first check has not ended yet");
+        nodus_p2p_reach_test_silent_checker(&N[SB].h, false);
+        memset(want, 0, sizeof(want));
+        want[0].node = SA; want[0].kind = NODUS_P2P_REACH_EV_CHECK; want[0].code = 0;
+        want[0].role = NODUS_P2P_REACH_ASKER; want[0].peer = SB; want[0].min = 1;
+        want[1].node = -1;
+        w2.quiet = false;
+        CHECK(drive_ms(all_mask(), pred_wait2, &w2, ASK_WAIT_MS),
+              "S32: the first check ends well");
+        /* an answer to the NEW request, before its own check: A is told of an
+         * address, and has not seen the checker there */
+        ip16_of(&N[SA].ip, aip);
+        CHECK(nodus_p2p_host_send(&N[SB].h, N[SA].sid, NODUS_REACH_CHANNEL, b,
+                                  nodus_reach_enc_answer(b, rid2, 1, aip, N[SA].port)),
+              "S32: a forged answer 1 to the new request");
+        poll_alone(SB, SENT_MS);
+        poll_alone(SA, SENT_MS);
+        CHECK(answer_of(SA, SB, &of_b) && of_b.code == 1 && !of_b.confirmed,
+              "S32: the late check of the old request confirmed nothing");
+        want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].role = 0;
+        CHECK(drive_ms(all_mask(), pred_wait2, &w2, ASK_WAIT_MS),
+              "S32: the new request is answered 0");
+        CHECK(answer_of(SA, SB, &of_b) && of_b.code == 0 && of_b.confirmed,
+              "S32: and its own check confirmed it");
+        ev = find_ev(SA, NODUS_P2P_REACH_EV_ANSWER, 0, SB);
+        CHECK(ev != NULL && memcmp(ev->request_id, rid2, sizeof(rid2)) == 0 &&
+              nodus_p2p_host_has_peer(&N[SA].h, N[SB].sid),
+              "S32: one connection, the new id");
+        nodus_p2p_reach_ask_close(&N[SA].h, N[SB].sid);
+    }
+
+    /* ── S33: one dial at a time for one member, whatever it renames ── */
+    new_case();
+    {
+        const uint64_t e0 = (uint64_t)SVC_EPOCH_LEN * 50;
+        pool_t under_way = { SB, 1, 1, 1 }, both = { SB, 1, 2, 1 };
+        uint16_t mute_port = 0;
+        const char *why;
+        int mute;
+
+        g_height = e0 + 11 * SVC_EPOCH_LEN + 2;         /* epoch 61 */
+        g_is_member[SR] = true;
+        spin(20);
+        mute = mute_listener("127.0.0.77", &mute_port);
+        CHECK(mute >= 0, "S33: a listener that never answers");
+        g_rec_ip = "127.0.0.77";
+        why = inject_record(SB, SR, mute_port, 100, chain);
+        g_rec_ip = REC_IP;
+        CHECK(why == NULL, why);
+        CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0,
+                                  NULL) == 0, "S33: ask");
+        CHECK(drive_ms(all_mask(), pred_pool, &under_way, ASK_WAIT_MS),
+              "S33: the first dial is under way");
+        why = inject_record(SB, SR, closed_port, 101, chain);
+        CHECK(why == NULL, why);
+        CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0,
+                                  rid) == 0, "S33: another address, asked again");
+        CHECK(drive_ms(all_mask(), pred_pool, &both, ASK_WAIT_MS),
+              "S33: B holds both requests, one dial");
+        poll_but(-1, 400);
+        CHECK(pred_pool(&both) &&
+              ev_count(SR, NODUS_P2P_REACH_EV_ANSWER, -1, 0, SB) == 0,
+              "S33: no second dial while the first is under way");
+        memset(want, 0, sizeof(want));
+        want[0].node = SR; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 1;
+        want[0].peer = SB; want[0].min = 1;
+        want[1].node = -1;
+        w2.quiet = false;
+        CHECK(drive_ms(all_mask(), pred_wait2, &w2, ASK_WAIT_MS),
+              "S33: the first dial ended, the second was made (answer 1)");
+        ev = find_ev(SR, NODUS_P2P_REACH_EV_ANSWER, 1, SB);
+        CHECK(ev != NULL && memcmp(ev->request_id, rid, sizeof(rid)) == 0 &&
+              ev->port == closed_port, "S33: it is the new request's, at the new address");
+        (void)close(mute);
+    }
+
+    /* ── S34: three dials for one recorded address, also when another one came
+     *         between them ── */
+    new_case();
+    {
+        const uint64_t e0 = (uint64_t)SVC_EPOCH_LEN * 50;
+        const char *why;
+
+        g_height = e0 + 12 * SVC_EPOCH_LEN + 2;         /* epoch 62 */
+        spin(20);
+        why = inject_record(SB, SR, (uint16_t)(closed_port + 30), 110, chain);
+        CHECK(why == NULL, why);
+        CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0,
+                                  NULL) == 0, "S34: ask");
+        memset(want, 0, sizeof(want));
+        want[0].node = SR; want[0].kind = NODUS_P2P_REACH_EV_ANSWER; want[0].code = 1;
+        want[0].peer = SB;
+        want[1].node = -1;
+        for (i = 1; i <= 3; i++) {
+            want[0].min = i;
+            CHECK(drive_ms(all_mask(), pred_wait2, &w2, ASK_WAIT_MS),
+                  "S34: three dials for the first address");
+            if (i < 3) {
+                g_height += SVC_EPOCH_LEN / 4;
+            }
+        }
+        why = inject_record(SB, SR, (uint16_t)(closed_port + 31), 111, chain);
+        CHECK(why == NULL, why);
+        CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0,
+                                  NULL) == 0, "S34: another address");
+        want[0].min = 4;
+        CHECK(drive_ms(all_mask(), pred_wait2, &w2, ASK_WAIT_MS),
+              "S34: it is dialed");
+        why = inject_record(SB, SR, (uint16_t)(closed_port + 30), 112, chain);
+        CHECK(why == NULL, why);
+        CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0,
+                                  NULL) == 0, "S34: the first address again");
+        want[0].code = 4;
+        want[0].min = 1;
+        CHECK(drive_ms(all_mask(), pred_wait2, &w2, ASK_WAIT_MS),
+              "S34: refused, its three dials are used up");
+        CHECK(ev_count(SR, NODUS_P2P_REACH_EV_ANSWER, 1, 0, SB) == 4,
+              "S34: four dials in all");
+    }
+
+    /* ── S35: signed records are for members and checkers ── */
+    new_case();
+    {
+        uint8_t fp[64];
+
+        CHECK(qgp_sha3_512(N[SR].id.pk.bytes, NODUS_PK_BYTES, fp) == 0 &&
+              cmt_p2p_addrbook_record(N[SB].h.book, N[SR].sid, NULL) != NULL,
+              "S35: B holds the record");
+        g_is_member[SR] = false;
+        CHECK(nodus_p2p_reach_ask_record(&N[SR].h, N[SB].sid, fp) == 0, "S35: ask");
+        memset(want, 0, sizeof(want));
+        want[0].node = SR; want[0].kind = NODUS_P2P_REACH_EV_RECORD; want[0].code = -1;
+        want[0].peer = SB; want[0].min = 1;
+        want[1].node = -1;
+        CHECK(drive_ms(all_mask(), pred_wait2, &w2, ASK_WAIT_MS), "S35: answered");
+        ev = find_ev(SR, NODUS_P2P_REACH_EV_RECORD, -1, SB);
+        CHECK(ev != NULL && !ev->found, "S35: a stranger is told: not found");
+        g_is_member[SR] = true;
+        poll_but(-1, 1100);                             /* B answers one a second */
+        new_case();
+        CHECK(nodus_p2p_reach_ask_record(&N[SR].h, N[SB].sid, fp) == 0,
+              "S35: ask as a member");
+        CHECK(drive_ms(all_mask(), pred_wait2, &w2, ASK_WAIT_MS), "S35: answered again");
+        ev = find_ev(SR, NODUS_P2P_REACH_EV_RECORD, -1, SB);
+        CHECK(ev != NULL && ev->found, "S35: a member gets it");
+    }
+
+    /* ── S36: a request that has to wait got no NOTICE (last: B ends the
+     *         connection) ── */
+    new_case();
+    {
+        const uint64_t e0 = (uint64_t)SVC_EPOCH_LEN * 50;
+        pool_t under_way = { SB, 1, 1, 1 }, both = { SB, 1, 2, 1 };
+        uint8_t b[NODUS_REACH_LEN_READY];
+        uint16_t mute_port = 0;
+        inv_t gone;
+        const char *why;
+        int mute;
+
+        g_height = e0 + 13 * SVC_EPOCH_LEN + 2;         /* epoch 63 */
+        spin(20);
+        mute = mute_listener("127.0.0.77", &mute_port);
+        CHECK(mute >= 0, "S36: a listener that never answers");
+        g_rec_ip = "127.0.0.77";
+        why = inject_record(SB, SR, mute_port, 200, chain);
+        g_rec_ip = REC_IP;
+        CHECK(why == NULL, why);
+        CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0,
+                                  NULL) == 0, "S36: ask");
+        CHECK(drive_ms(all_mask(), pred_pool, &under_way, ASK_WAIT_MS),
+              "S36: the first dial is under way");
+        why = inject_record(SB, SR, closed_port, 201, chain);
+        CHECK(why == NULL, why);
+        CHECK(nodus_p2p_reach_ask(&N[SR].h, N[SB].sid, NODUS_REACH_MODE_RECORD, 0,
+                                  rid) == 0, "S36: another address, asked again");
+        CHECK(drive_ms(all_mask(), pred_pool, &both, ASK_WAIT_MS),
+              "S36: B holds both requests, one dial");
+        poll_but(-1, 400);
+        gone.a = SB;
+        gone.b = SR;
+        CHECK(!pred_gone(&gone), "S36: still connected");
+        CHECK(nodus_p2p_host_send(&N[SR].h, N[SB].sid, NODUS_REACH_CHANNEL, b,
+                                  nodus_reach_enc_id_only(b, NODUS_REACH_K_READY, rid)),
+              "S36: SR says READY all the same");
+        CHECK(drive_ms(all_mask(), pred_gone, &gone, ASK_WAIT_MS),
+              "S36: a READY without a NOTICE ends the connection");
+        CHECK(ev_count(SR, NODUS_P2P_REACH_EV_ANSWER, 1, 0, SB) == 0,
+              "S36: and got no second dial");
+        (void)close(mute);
     }
 
 out:
@@ -2586,6 +2893,31 @@ int main(void)
           N[B].ev[1].code == NODUS_P2P_REACH_REACHED,
           "(g) the right token succeeds on the same window");
     CHECK(count_fds() == fd_linked, "(g)(f) no descriptor left");
+    reset_events();
+
+    /* (i) both check each other at the same time: two connections of one IP in
+     * each pool, one per direction; both succeed. */
+    token_make(t2, 0x78);
+    CHECK(nodus_p2p_reach_expect(&N[A].h, N[B].sid, &N[B].ip, t1, WINDOW_NS) == 0,
+          "(i) A's window for B");
+    CHECK(nodus_p2p_reach_expect(&N[B].h, N[A].sid, &N[A].ip, t2, WINDOW_NS) == 0,
+          "(i) B's window for A");
+    to = addr_of(A);
+    CHECK(nodus_p2p_reach_dial(&N[B].h, &to, t1) == 0, "(i) B dials A");
+    CHECK(nodus_p2p_reach_dial(&N[B].h, &to, t1) == 1,
+          "(i) a second dial to that IP has no place");
+    to = addr_of(B);
+    CHECK(nodus_p2p_reach_dial(&N[A].h, &to, t2) == 0, "(i) A dials B");
+    memset(&w, 0, sizeof(w));
+    w.a = A; w.b = B; w.na = 2; w.nb = 2; w.quiet_too = true;
+    CHECK(drive((1u << A) | (1u << B) | (1u << C), pred_wait, &w, inv_watch, &inv),
+          inv.why != NULL ? inv.why : "(i) the two checks did not finish");
+    CHECK(N[A].ev[0].code == NODUS_P2P_REACH_REACHED &&
+          N[A].ev[1].code == NODUS_P2P_REACH_REACHED &&
+          N[B].ev[0].code == NODUS_P2P_REACH_REACHED &&
+          N[B].ev[1].code == NODUS_P2P_REACH_REACHED,
+          "(i) both ports are reached");
+    CHECK(count_fds() == fd_linked, "(i)(f) no descriptor left");
     reset_events();
 
     /* (h) a dial from another IP than the window's (C, window for B) is not

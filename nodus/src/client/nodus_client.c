@@ -1067,6 +1067,18 @@ uint64_t nodus_client_conn_generation(const nodus_client_t *client) {
     return client ? atomic_load(&client->conn_generation) : 0;
 }
 
+int nodus_client_server_pubkey(nodus_client_t *client, nodus_pubkey_t *out) {
+    int rc = -1;
+    if (!client || !out) return -1;
+    pthread_mutex_lock(&client->pending_mutex);
+    if (client->has_server_dil_pk) {
+        *out = client->server_dil_pk;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&client->pending_mutex);
+    return rc;
+}
+
 int nodus_client_connect(nodus_client_t *client) {
     if (!client || !client->tcp) return -1;
 
@@ -1202,8 +1214,10 @@ static void client_on_authenticated(nodus_tcp_conn_t *conn, const nodus_pubkey_t
                                     void *ctx) {
     nodus_client_t *client = (nodus_client_t *)ctx;
     if (nodus_inter_session_open(conn) != 0) return;   /* the module closed it */
+    pthread_mutex_lock(&client->pending_mutex);   /* nodus_client_server_pubkey */
     client->server_dil_pk = *pk;
     client->has_server_dil_pk = true;
+    pthread_mutex_unlock(&client->pending_mutex);
     atomic_store(&client->conn_generation, conn->generation);
     client->session_open = true;
 }

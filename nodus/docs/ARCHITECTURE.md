@@ -110,21 +110,36 @@ nodus/
 │   │   ├── nodus_net_poll.c/h # Socket readiness (epoll / Windows select) + socket shims for
 │   │   │                      #   ports 4000-4004 — net-layer package N1 (0.26.14); user today:
 │   │   │                      #   the 4004 host's io seam only (§15 "Network readiness layer")
-│   │   └── nodus_p2p_host.c/h # The witness-free 4004 p2p host — net-layer package N3 (0.26.15):
-│   │                          #   sockets (nodus_p2p_io_*), handshake / ADDR-verify worker, clocks,
-│   │                          #   identity, own ADDR record, address-book file, NodeInfo, transport,
-│   │                          #   switch, PEX; moved out of nodus_witness_p2p.c, which embeds it.
-│   │                          #   Common source list (compiles for Windows); no program but the
-│   │                          #   witness calls it yet (§15 "The witness-free 4004 host")
+│   │   ├── nodus_p2p_host.c/h # The witness-free 4004 p2p host — net-layer package N3 (0.26.15):
+│   │   │                      #   sockets (nodus_p2p_io_*), handshake / ADDR-verify worker, clocks,
+│   │   │                      #   identity, own ADDR record, address-book file, NodeInfo, transport,
+│   │   │                      #   switch, PEX; moved out of nodus_witness_p2p.c, which embeds it.
+│   │   │                      #   Common source list (compiles for Windows). Callers: the witness
+│   │   │                      #   and, since the light storage node, `nodus-light storage run`
+│   │   │                      #   (§15 "The witness-free 4004 host", "Light storage node")
+│   │   ├── nodus_p2p_reach.c/h      # Channel 0x74 and the check connection — the reachability check
+│   │   │                      #   (asker and checker) and the request for one signed address
+│   │   │                      #   record ("Light storage node"). Common source list
+│   │   └── nodus_p2p_reach_wire.c/h # The bytes of channel 0x74 and the asker's verdict. Pure
 │   ├── storage/
 │   │   ├── nodus_fs.c/h       # Portable FILE layer of the segment files — storage P-B4 (0.26.16):
 │   │   │                      #   POSIX = the segment code's former calls; Windows CreateFileW /
 │   │   │                      #   ReadFile / WriteFile / MoveFileExW over UTF-8→UTF-16 paths.
 │   │   │                      #   Common source list (§15 "package B2b-2", "Portable segment files")
-│   │   └── nodus_light_hashlist.c/h # The light hash list of one historical segment — storage P-B2:
-│   │                          #   backward header chaining over 0x73 from one light-verified header,
-│   │                          #   the segment build's hash source without a ledger. Common source
-│   │                          #   list; no caller yet (§15 "The light hash list")
+│   │   ├── nodus_storage_pure.c/h   # The pure storage functions a program without a witness
+│   │   │                      #   database needs (position → height, the grace test, the 0x72
+│   │   │                      #   sample read from a segment file)
+│   │   ├── nodus_storage_assign.c/h # The verification of a state proof and its rows into the hold
+│   │   │                      #   and probe lists. Pure ("Light storage node")
+│   │   ├── nodus_storage_db.c/h     # `<data>/storage.db` of the light storage node (SQLite)
+│   │   ├── nodus_seg_fetch.c/h      # The fetch client of the published segment files as a portable
+│   │   │                      #   module (full node and light node), and the hash list from ONE
+│   │   │                      #   answer (table 6 of `dnac_storage_rows`)
+│   │   ├── nodus_seg_fetch_p2p.c/h  # The client's dial / record / used rows over one 4004 host
+│   │   └── nodus_span_fill.c/h      # The downloader of fresh blocks: the span state machine, its
+│   │                          #   spool file, the period writer, retention
+│   │                          #   (the former `nodus_light_hashlist.c/h` — backward header
+│   │                          #   chaining over 0x73 — was REMOVED; "The light hash list" below)
 │   ├── crypto/
 │   │   ├── nodus_sign.c       # Dilithium5 sign/verify/hash wrappers
 │   │   └── nodus_identity.c   # Identity generation, save/load, seed derivation
@@ -6968,7 +6983,9 @@ former `retain_blocks` WARN at every assignment is removed (the guard makes its 
 bounds below, as built; the approved list is 0x70 / 0x71, K6 adds 0x72, K6b adds 0x73).** Descriptor: priority
 1, send queue 4, receive capacity `NODUS_STFETCH_MSG_MAX` (≈ 610 KB: a terminal commit at 128 validators,
 `NODUS_SEG_COMMIT_MAX` = 159 + 128 × 4685 = 599 839 B, travels whole because its hash binding is over the
-whole). An undecodable message stops the peer (stop reason 423).
+whole). An undecodable message stops the peer (stop reason 423). Messages of this channel do not wait for the
+connection's flush throttle (`nodus_p2p_host_send_now`): with one request in flight the 100 ms would be paid
+twice for each piece.
 - kind `0x01` REQUEST (37-byte body): `"NDS.STFETCH.v1"` padded to 16 ‖ k u64 ‖ h u64 ‖ part u32 ‖ cont u8.
   h ∈ segment k; part = the part index, or 0xFFFFFFFF = the terminal commit, or 0xFFFFFFFE = the validator
   set validators(k·17280) (K8a; this selector is part of the wire K6b approved), both with h = k·17280; cont 0 = first request of block h
@@ -7035,9 +7052,10 @@ for HF-7: its assignment comes from proofs only). Intent: design `docs/plans/202
 **Why.** In the design, the Windows light storage node holds HISTORICAL segments: it builds a segment
 file from pieces fetched over 0x73, checked against block hashes it verified itself, without a witness
 database (design §3). Two things stood in the way: the builder took its trusted block hashes only from the
-witness's `v2_blocks` table, and every file call was POSIX. The light storage node does not exist
-yet (its hash list, design §3 B2, is package P-B2 below, with no caller); nothing on Windows calls the
-builder today.
+witness's `v2_blocks` table, and every file call was POSIX. (Update, light storage node: the light
+program `nodus-light storage run` now calls the builder, with its hash source over one table-6 answer
+and over `storage.db`, "Light storage node" below; the hash list of package P-B2 was removed, "The light
+hash list" below. The rest of this section is the 0.26.16 record.)
 
 **P-B1 — the hash source.** The build no longer reads `v2_blocks` itself: `nodus_seg_build_open_src(dir,
 k, src, out)` takes a `nodus_seg_hash_src_t { ctx; hash_at(ctx, h, out[64]) }` answering the canonical
@@ -7069,6 +7087,9 @@ to `nodus_witness_storage_segment_export.c`, in the Linux-only list (`nodus/CMak
 `nodus_seg_valset_from_store` (validators(k·17280) from the state store) and `nodus_seg_probe_sample`
 (the 0x72 sample from a held file, through the witness's probe module). The declarations stay in one
 header; a Windows build links none of the four, so calling one there is a link error, never a stub.
+(Update, light storage node package 1: `nodus_seg_probe_sample` moved unchanged to
+`nodus/src/storage/nodus_storage_pure.c`, in the common source list, with `nodus_storage_eligible_height`
+and `nodus_storage_in_grace`; three of the four are Linux-only now.)
 `nodus_seg_export_step` was rewritten to drive the build only through its public calls
 (`nodus_seg_build_next`, `nodus_seg_build_put_header` / `_put_part_proto` / `_put_valset` /
 `_put_commit`), with its own scratch allocated at entry, and it reports "complete" only when
@@ -7108,12 +7129,13 @@ only under Wine 8.0, and Wine is not Windows):
   Windows before Windows is claimed; `test_seg_file_win` cases 9 and 12 are that test's logic, run so far
   only under Wine.
 
-**Who is meant to use it.** The light storage node, by design: it builds HISTORICAL segments from 0x73
-pieces against a hash list it verified (package P-B2, "The light hash list" below). Not part of these packages and not built: the fresh
-downloader of new blocks (K25-6, package B5, not designed yet), the light node's own assignment (K25-7)
-and its serving of 0x72 / 0x73 — both wait for HF-7, because the chain context they need (the frozen
-storage set, membership, publication) must come from proofs. Until then a file existing on a light node
-is never admission.
+**Who uses it.** The light storage node (`nodus-light storage run`, "Light storage node" below): it builds
+the segments the chain assigns to it from 0x73 pieces against the hashes of one table-6 answer, and the
+fresh periods from the downloader's spool. At the time of this record (0.26.16) none of that was built; the
+fresh downloader (K25-6), the light node's own assignment from proofs (K25-7) and its serving of 0x72 / 0x73
+have since been written in the light storage node work. A file on a light node is used without a new check
+only when its `storage.db` records that this program completed it with the proven root; any other file is
+checked in full first or not used.
 
 **Tests.** `test_storage_segment` (Linux, ctest): case `hash_src` (a non-ledger source and the explicit
 ledger source give byte-identical files; wrong / absent / faulting hashes give the same verdicts as a
@@ -7124,53 +7146,27 @@ over the Linux fixture, the reader, an interrupted build + republish, and a torn
 to the fixture. Its requirements, exit codes (2 = something did not run, NOT a pass) and how it can lie:
 `nodus/README.md` row 0.26.16 and the file header.
 
-#### The light hash list — storage package P-B2 (branch `stor-b2`, not versioned)
+#### The light hash list — storage package P-B2 (branch `stor-b2`, not versioned) — REMOVED by the light storage node (package 5)
 
-Governing: the same records as above (`2026-10-19-kurultay-26b-summary.md` item 9 — the historical-segment
-builder only, serving later; `2026-10-16-kurultay-25-summary.md` K25-9 one light client, K25-12 its trust
-root = the pinned nodes). Intent: design `docs/plans/2026-10-19-windows-light-storage-design.md` §3 B2 and
-its "Rev 1 corrections" (the B2 verification contract and cost), §5, §6 G1 / G4. Node-local; no wire,
-consensus or state-root change — it speaks the existing 0x73 wire as a client. Functions:
-`messenger/docs/functions/ledger.md` §24.12.
+**Removed.** `nodus/src/storage/nodus_light_hashlist.{h,c}` and its test case `light_hashlist` no longer
+exist. They built the trusted block hashes of one historical segment by walking down from one light-verified
+header over channel 0x73 — one request per height, P − 1 = 17 279 requests per segment, each answer carrying
+a part that was dropped. Nothing ever called them: the light node had no 4004 host. The light storage node
+(plan `docs/plans/approved/2026-12-23-light-storage-node.md` §5.4; "Light storage node" below) replaces the
+walk: the P hashes of segment k come as ONE answer, table 6 of `dnac_storage_rows`, 64 × P bytes, and are
+accepted only if `dna_v2_segment_root(k, hashes)` equals the root the verified state proof gives for k
+(`nodus_seg_hashlist_new`, `nodus/src/storage/nodus_seg_fetch.h`). Governing for the replacement:
+`docs/plans/decisions/2026-10-21-kurultay-29-summary.md` (no list with a cap, the newest proof) and the
+operator's answer of 2026-12-23 recorded in the plan (the backward check runs on the blocks the downloader
+fetches anyway, no extra walk over light blocks). Functions: `messenger/docs/functions/ledger.md` §24.12
+(now the record of the removal) and §35.
 
-**What it builds.** The segment build of k asks the trusted hash at every height of [first, last + 1]
-(first = (k−1)·P + 1, last = k·P). `nodus/src/storage/nodus_light_hashlist.{h,c}` builds exactly those
-P + 1 hashes from ONE header the light client verified — header(k·P + 1), the anchor (the caller passes it,
-or `nodus_light_hashlist_new_from_client` asks the light client for it: `cmt_light_client_verify_light_block_at_height`)
-— by hash chaining backwards: the anchor's own hash is hash(last + 1), its `last_block_id.hash` is hash(last);
-then for h = last − 1 down to first one 0x73 request `(k, h, part 0, cont 0)` brings header(h + 1) (and part
-0 of block h, dropped — design §3 B3), and header(h + 1)'s `last_block_id.hash` becomes hash(h) once the
-header passed, in order: the answer decodes, answers this request (rq), is OK and has the cont-0 shape; the
-header decodes; its height is exactly h + 1 (the light verifier does not check heights); the reference's
-VerifyBackwards (`cmt_light_verify_backwards`: ValidateBasic, the same chain id, a strictly earlier time,
-its hash = the trusted header's `last_block_id.hash`); its hash equals the list's hash at h + 1 (this file's
-own check); its `last_block_id.hash` is 64 bytes. No block is executed and no signature is checked per
-height: one light-verified header authenticates every header below it by hashes. P − 1 requests per
-segment (17 279 at P = 17 280), each answer up to ≈ 64 KB of part the pass drops (design "B2 cost corrected").
-The list is then `nodus_light_hashlist_src(hl)`, a `nodus_seg_hash_src_t`, for the unchanged
-`nodus_seg_build_open_src`; it answers "absent" until the pass is over, so a build never sees a half list.
-
-**Peers.** The holder's rule: one request outstanding to one peer; silence, a refusal, a malformed answer or
-a failed check moves to the next peer; an accepted header keeps the peer; a full round of peers without a
-header returns `NODUS_LHL_STEP_ROUND` and the caller waits before it steps again. A lying peer can delay the
-list, never put a hash in it (design G1). The transport is a callback (`nodus_light_fetch_t`): the file
-opens no socket, reads no clock, writes no file. Memory: (P + 1) × 64 bytes (1.1 MB), two decoded headers,
-one answer buffer — heap only; a restart starts the pass again.
-
-**Portable.** The light node runs on Windows, so the list and the 0x73 wire it speaks are in the COMMON
-source list (`nodus/CMakeLists.txt:462`, `:456`): the wire's encode / decode (`nodus_stfetch_req_*`,
-`nodus_stfetch_ans_*`, the shape rule and the field rule `nodus_stfetch_req_valid`, formerly a file-static)
-moved unchanged out of `nodus_witness_storage_fetch.c` into `nodus_witness_storage_fetch_wire.c`; the serving
-side (the piece from a block / state store or a held file, the admission) stays Linux-only (`:879`).
-
-**Not here.** No caller yet: the light node's 0x73 transport (the 4004 host on Windows), its assignment and
-its serving of 0x72 / 0x73 wait for HF-7 (K25-7); no `nodus-light` command (it speaks 4001 only and has no
-4004 host); the fresh downloader is package B5 (K25-6). Test: `test_storage_segment` case `light_hashlist`
-(fake 0x73 peers answering with the serving side's own bytes; the finished list equals `v2_blocks`; a
-segment built over it is byte-identical to the full node's export; every kind of bad answer refused for its
-own reason; a lone lying peer makes no progress). How it can lie: the anchor there is taken from the fixture,
-not light-verified; the file's own hash / block-id checks are never reached (VerifyBackwards refuses every
-changed header first); no real 4004 transport.
+**What stayed from P-B2.** The 0x73 wire's encode / decode (`nodus_stfetch_req_*`, `nodus_stfetch_ans_*`, the
+shape rule and the field rule `nodus_stfetch_req_valid`, formerly file-static) moved unchanged out of
+`nodus_witness_storage_fetch.c` into `nodus_witness_storage_fetch_wire.c`, in the COMMON source list; the
+serving side (the piece from a block / state store, the admission) stays Linux-only. The light node also
+reads a piece from a held segment file with `nodus_stfetch_piece_from_file`
+(`nodus_witness_storage_fetch.h`), defined in the same portable wire source.
 
 ### HF-7 P1a — root functions (inert, no caller) (2026-10-20, branch `hf7-p1a` only — not versioned, not voted)
 
@@ -10229,7 +10225,9 @@ numbered register row (R-P2P-n) in the local design doc
 - **0x71** responses carry `rq` = SHA3-512 of the request envelope (wire change
   on nodus's own channel; 0.20.0 and 0.20.1 do not mix); the collector takes a
   response only for its own request; unsolicited responses log at DEBUG.
-- **0x70** a joiner downloads the whole bundle from ONE peer; a peer that
+- **0x70** a joiner downloads the whole bundle from ONE peer, and asks only a
+  peer that lists channel 0x70 (`join_pick_source`: a light storage node lists
+  no such channel and can never answer); a peer that
   changes the total, refuses a chunk, does not answer within 4 s or whose bundle
   fails the pin is excluded for that join (64-entry ring, cleared if every peer
   is excluded); a request the joiner itself could not send is retried, not
@@ -11051,6 +11049,14 @@ deployment and root-selection records below, not freshly rechecked here.
 only under its options block, not on the `status` / `clear-attack` lines; the parser
 accepts it for all three commands, `parse_args` `:395-398`.)
 
+**The `storage` command group (light storage node).** `nodus-light storage init|check|consent <code>|run|status`
+is a fourth family of commands in the same program (it takes `--data`, `--chain-id` and `--node` like the others,
+and the folder lock of `run`); it makes the program a storage node, which also needs a 4004 host and port
+forwarding. It is described in "Light storage node" below; the functions the commands share with the light
+client (`light_core_*`, `nodus_light_core.h`) print through `light_printf`, which is `printf` unless the storage
+role has switched the console off. The line numbers of this section are those of the 0.26.11 file; the file has
+since been split and changed.
+
 **Options** (`parse_args`, `:383-455`; constants `:103-161`):
 - `--data DIR` — required; `run` creates DIR if missing (`:947-951`). The store is
   `DIR/light.db` (`NODUS_LIGHT_STORE_FILE`), one SQLite file whose store prefix is the
@@ -11257,6 +11263,133 @@ K25-1); the `.exe` has not been run on Windows; no node-side caller; the proof l
 (item 6), the 4004 Windows host (K25-5), the execution-free downloader (K25-6), light
 storage (K25-7) and the evidence + penalty lane (K25-4) as listed in package 1's "Not
 done yet".
+
+### Light storage node — `nodus-light storage` and the node parts it needs (plan `docs/plans/approved/2026-12-23-light-storage-node.md`; branch work, not versioned, not released; no run on Windows is recorded)
+
+A storage node for a Windows home computer that executes no block. Governing records: Kurultay #25 (`2026-10-16-kurultay-25-summary.md`: K25-5 the 4004 host on Windows, K25-6 the execution-free downloader, K25-7 assignment from proofs only), Kurultay #29
+(`2026-10-21-kurultay-29-summary.md`: Q1 probes from H+2, Q2 the newest proof, Q4 no capped list, items 2, 3, 6, 10), **as changed by plan §13.1**: K29 item 9 (a dial-only host, PEX off) became a host that listens
+on 4004 with PEX on, after the operator's rule that a forwarded port 4004 is a condition (W16); K29 item 7 (one owning thread) became two threads with one owner each; K29 item 1 (the epoch length from the genesis
+document) became chain-config row 202; K29 item 6 (the header pass per segment) became the hash list checked against the proven root; K29 Q3 was replaced by the operator's answer of 2026-12-23 (K61 khan's decision 2); Kurultay #61
+(`2026-12-23-kurultay-61-light-storage-node-summary.md`), `2026-10-05-storage-reward-is-for-archive.md` (K6a, K9, K9a: the grace), `2026-10-22-storage-bond-100k.md`,
+`2026-09-26-witness-port-session.md` (K2: one ordinary connection per source IP), `2026-10-16-dnac-light-block-rpc.md` (B4). Consensus: nothing changes — no root, transaction, parameter, block rule or
+vote; everything below is node-local. User guide: `STORAGE_NODE.md` "Windows light storage node"; rollout: `DEPLOY_RUNBOOK.md` §2.6 "The light storage node and the proof service".
+**Not built in this tree:** the payment condition "port 4004 is reachable" (plan package 9, release B): a validator logs the mode-1 result of each member per epoch
+(`W_P2P_REACH` "mode-1 check of member … epoch …: code …") and does not use it; the probe bit is unchanged except that probes leave from H+2.
+
+**On the full node (witness side).**
+- **Probes from H+2.** `NODUS_STPROBE_FIRST_PROBE_OFFSET` 2; `nodus_stprobe_probe_due(H, slot, tip)` = `slot <= tip && tip >= H + 2` (`nodus_witness_storage_probe.h`), used by the reporter. The seat set of
+  snapshot(H) is the validator set in force from H+2, which a light node can verify only from there (K29 Q1).
+- **No cap on the hold and probe lists.** `NODUS_STPROBE_MAX_SEGS` (4096) and `NODUS_STHOLD_MAX_SEGS` were removed; `nodus_witness_stprobe_eligible_alloc` and
+  `nodus_witness_sthold_must_hold_alloc` size the list by the data (K29 Q4).
+- **The rows method `dnac_storage_rows`** (tier 2, read-only, one committed snapshot per answer; `nodus_witness_handlers.c` `nodus_storage_rows_request_decode` / `_build`; client:
+  `nodus.h` `nodus_client_dnac_storage_rows`, `nodus_dnac_storage_rows_decode`). Request `"a"`: `"t"` 1..7; `"after"` (tables 1..4 only, 1..72 bytes, exactly the table's key length 72 / 8 / 8 / 9, first number at most
+  INT64_MAX); `"fps"` (tables 5 and 7, 1..128 byte strings of 64 bytes, strictly ascending); `"k"` (table 6, at least 1). Response `"r"`: `"h"` (committed height of the snapshot), `"t"`, `"rows"`, `"more"`.
+  Tables: 1 set members (84-byte rows), 2 set headers (72), 3 segments (80), 4 chain config (33), 5 registry rows without the key (165), 6 the P block hashes of segment k (64 × P bytes, 1 105 920 at P = 17 280),
+  7 member keys (2656). Tables 1..4 are paged (`more`), at most `NODUS_STORAGE_ROWS_MAX_BYTES` 1 105 920 bytes an answer; 5 and 7 answer only the fingerprints asked, a row left out means "unknown", never
+  "absent". Errors: PROTOCOL_ERROR, NOT_FOUND (table 6: segment not published, or a block hash of it missing), RATE_LIMITED (also table 6 to a non-member), INTERNAL_ERROR. The answer is built on the read service's reader
+  threads (`nodus_witness_read_svc_route_rows`; `NODUS_READ_M_STORAGE_ROWS` is not in the moved-methods table, so the router's by-name route cannot reach it). An older node answers PROTOCOL_ERROR "unknown DNAC method".
+  The client decoder checks every shape rule before it fills a result and allocates nothing (`rows` points into the raw reply). Bytes: `messenger/docs/PROTOCOL.md` "Storage rows request".
+- **Fair admission on 4001** (`nodus_witness_handlers.h`, `nodus_fair_adm_*`, in front of `dnac_light_block`, `dnac_state_proof` and `dnac_storage_rows`; one thread, the witness loop). Inside each node-wide total a part is kept for
+  MEMBERS (the authenticated key is in set(H) or set(H−E), reloaded when the committed epoch changes) and a smaller part for everyone else; a member also has its own limit counted by its KEY; a stranger may take from the
+  members' bucket while it is full (the members' burst is at least 2); a stranger never takes the last idle reader (`stranger_reader_reserve` 1); table 6 is for members only and one is read at a time per node.
+  Compiled starting values — PROPOSALS of the package, replaceable with `-D`, not set by the operator (the measured ones go to the operator before the rollout): light blocks members 3 / strangers 1 a second (the node-wide
+  4 a second of B4 stays), proofs 1.5 / 0.5, hash lists 1, rows 24 / 8; per key: light blocks 1, proofs 0.5, rows 4, hash lists 0.1 a second; bursts 3 / 1, 2 / 1, 2, 8 / 2 and per key 2, 1, 4, 1.
+  The read service keeps `queue_cap / NODUS_READ_SVC_MEMBER_PART` (8 of 64) queue slots for members' rows requests. On the split node the witness answers the core server's question whether a key is a member
+  (`nodus_witness_key_is_member`, `NODUS_WITNESS_IPC_Q_MEMBER` in `nodus_witness_ipc.c`).
+- **Places for storage members on a split node** (`nodus_chain_backend.h`). Of the `NODUS_CHAIN_IPC_MAX_SESSION_CONNS` 960 client sessions the last `NODUS_CHAIN_IPC_MEMBER_PLACES` 64 go only to members; one key holds at most
+  `NODUS_CHAIN_IPC_MEMBER_KEY_PLACES` 2 of them. The core server asks the witness over the control connection (`NODUS_WITNESS_IPC_Q_MEMBER`, answers kept `NODUS_CHAIN_IPC_MEMBER_TTL_MS` 30 s, an open question
+  asked again after 5 s); the request that raised the question is answered `NODUS_CHAIN_NO_WITNESS_MSG` and the member's next request finds the answer.
+- **The proof service** is compiled off; see "The proof service" above and `DEPLOY_RUNBOOK.md` §2.6.
+- **A held segment file belongs to this chain.** `nodus_witness_sthold_held` counts a complete file as held only when the block hash after its last height is the one the ledger has; a data directory used for another
+  chain before no longer keeps its old files as held.
+
+**Channel 0x74 — the reachability check** (`nodus/src/net/nodus_p2p_reach.{h,c}`, bytes in `nodus_p2p_reach_wire.{h,c}`; `messenger/docs/PROTOCOL.md` "Storage node reachability check"). Carried by the 4004 host when built with
+`reach_channel` (`nodus_p2p_host_params_t`); the descriptor is priority 1, send queue 32, receive capacity `NODUS_REACH_MSG_MAX` 4834; `nodus_p2p_reach_enable` after `nodus_p2p_host_init`. Full nodes are checkers and askers
+(`nodus_witness_p2p.c`: `checker = true`, `pay_data = true`); the light program is an asker only. An older node does not list the channel and nothing is sent to it.
+- **What it answers.** "Does a connection to my address reach me?" The asker sends REQUEST (a random 16-byte id, mode 0 = the address the checker sees for the asker's connection, port 4004 only unless
+  `addr_book_strict` is off; mode 1 = the asker's own signed address record, members only). The checker queues it and, when its turn comes, sends NOTICE, receives READY, dials the address, authenticates with the
+  normal 4004 handshake (pinned to the asker's key, purpose 0x0A, ML-KEM-1024 and ML-DSA-87), delivers DIALBACK (the tag and the id) over that new connection, waits for ONE byte 0x01, closes, and answers ANSWER with a code
+  (0 reached, 1 no connection, 2 other identity, 3 busy, 4 refused, 5 fault, 6 no address record) and always the address it observed. If the address to dial has another IP than the one the checker sees for the asker, the
+  checker first sends DATA_REQUEST for `NODUS_P2P_REACH_DATA_BYTES` 30 000 bytes and waits for DATA chunks (reference: libp2p AutoNAT v2, `/autonat/autonat-v2.md`); an asker with `pay_data` pays, never more than
+  `NODUS_P2P_REACH_DATA_ASKER_MAX` 100 000 bytes (a light node does not pay: its address has changed).
+- **The check connection** is a SEPARATE connection from the ordinary ones: the reach pool is a second `cmt_p2p_transport_t` (reach mode) whose sockets share the host's readiness set. It is never in the host's
+  connection set, never counted as an inbound or outbound peer and never reaches the switch, the peer set, the address book or a channel. At most `NODUS_P2P_REACH_POOL_MAX` 16; its own time-out 5 s
+  (`NODUS_P2P_REACH_TIMEOUT_NS`), the asker's window 8 s after READY (`NODUS_P2P_REACH_WINDOW_NS`). The asker's side is the narrow hole in "one connection per IP" (K2 layer 2): one incoming connection from the IP of the
+  checker being asked is taken out of the accept loop before the ordinary filters; a connection from another IP passes the ordinary filters and is claimed after authentication if it has the key of a checker with an open
+  window (`claim_inbound`). `allow_duplicate_ip` stays off on every production node for the ordinary connections. The pool's own transport has the filter off, because it carries the checks of BOTH directions: two nodes
+  that check each other at the same moment have two connections of one IP there, and the filter ended one of them, so that an open port was reported closed. The pool itself keeps one per IP and direction
+  (`nodus_p2p_reach_dial`: one dial in progress per IP; one window per IP, used by one connection at a time).
+- **Queue and quotas.** 2048 requests at most (`NODUS_P2P_REACH_QUEUE_MAX`); `NODUS_P2P_REACH_PLACES_MEMBER` 8 dial places for members and separately `_OTHER` 2 for everyone else; a member is never answered "busy" (its request
+  waits and is dropped when its epoch ends); a non-member is served once in 60 s; READY must follow NOTICE within 5 s. A failed dial (codes 1, 2) in mode 1 is repeated after ⌊E/4⌋ blocks, at most 3 dials for one
+  recorded address (`NODUS_P2P_REACH_DIALS_PER_ADDR`) and 6 for one member (`_PER_MEMBER`) in an epoch, one dial at a time for one member.
+- **The asker's verdict** (`nodus_reach_verdict`): reachable = at least `NODUS_REACH_VERDICT_MIN` 4 different verified validators or pins reached the same address and port (code 0 AND the asker's own listener saw the
+  authenticated connection from that checker with that id); not reachable = at least 4 report codes 1 or 2 for that address; both or neither = unknown.
+- **When a storage member asks** (`nodus_p2p_reach_epoch_tick`, called after the host's poll): each connected checker once per epoch OF THAT CHECKER (its committed height from its consensus announcement, never when unknown or
+  more than one epoch from this node's own height), only after this node's current signed record has left on that connection, and again when the record's sequence number rose or after an answer 6.
+- **The request for one signed address record** (RECORD_REQUEST / RECORD_ANSWER): PEX gives no promise of the record of one certain holder, so a node that needs a holder's record asks up to 4 connected validators or pins
+  one after the other. At most one open request per peer, one a second (`NODUS_P2P_REACH_RECORD_INTERVAL_NS`); the answer goes through `cmt_p2p_addrbook_add_signed` with all its checks (key, chain, signature,
+  higher sequence number), so the node that passes a record on is not trusted.
+
+**Who may stay connected, the dial list, holders and the own address** (`nodus_p2p_host.h`; all optional rows, NULL/0 = the rule a full node has today). `policy.peer_class` answers NONE / MEMBER / PINNED for an authenticated
+peer, asked in `addPeer` for both directions and every reason of the dial and again for every peer by `nodus_p2p_host_sets_changed`; PEX dials only identities that are not NONE; `policy.is_member` is the address
+book's second row (an id that is a member but whose key is not known yet is "awaiting key": an unsigned address for it is refused). `nodus_p2p_host_set_dial_list` replaces the validators-and-pins list at run time
+(at most `NODUS_P2P_DIAL_LIST_MAX` 144). `nodus_p2p_host_holder_dial` / `_holder_touch`: dials for fetching, at most `NODUS_P2P_HOLDER_MAX` 8, each after a random wait below 3 s
+(`CMT_P2P_DIAL_RANDOMIZER_INTERVAL_MS`, as the reference's `randomSleep`; two storage nodes that need a file from each other dial at the same moment and would otherwise refuse each other for ever), closed after 60 s
+without a request. `nodus_p2p_host_set_own_address` signs and pushes a new own record (the next sequence number is saved first). `nodus_p2p_budget_light` fills the light node's socket and memory budget
+(`nodus_p2p_budget_t`): listener ceiling at most 846, 40 places kept for connections whose peer is not known yet, an idle member (at least 60 s) is closed to make room, the 0x40 receive buffers go back to their start size
+after the message and all bytes above the start sizes together are at most 256 MiB, a first redial pause of 5 s that doubles up to 60 s for a persistent peer that refused. The full node sets only the three holder fields.
+
+**The fetch client** (`nodus/src/storage/nodus_seg_fetch.{h,c}`, `nodus_seg_fetch_p2p.{h,c}`; in the common list). What the full node's holder did from "THE FETCH CLIENT" is now a module without a socket, thread, clock or
+witness type, used by the holder and the light program: one request in flight (10 s time-out `NODUS_STFETCH_TIMEOUT_MS`, 30 s wait after a round without progress `NODUS_STFETCH_RETRY_MS`), candidates in the order
+holders at H, holders at H−E, then every connected peer, the split between the peer's fault and this node's fault, resume. New: the optional rows `dial`, `ask_record` and `used`. A holder that is not connected is no longer
+skipped: it is dialled from the signed record the host's address book holds (an unsigned entry is never used); when no record is known or the dial fails, its record is asked for by name
+(`nodus_seg_fetch_p2p`: up to 4 peers, 2 500 ms each, 10 000 ms in all = `NODUS_SEG_FETCH_DIAL_WAIT_MS`), then dialled once more; at most `NODUS_SEG_FETCH_MAX_DIALS` 8 connections are opened for fetching and one idle for
+`NODUS_SEG_FETCH_IDLE_MS` 60 s is closed by the host; a dial in progress never stops the request, which goes to the next candidate. The full node's holder uses the rows when the host's adapter is given
+(`nodus_witness_sthold_set_fetch_p2p`, by `nodus_witness_p2p_poll`); without them only connected peers are asked (the behaviour before). **The hash list from one answer:** `nodus_seg_hashlist_new` takes the P hashes of
+segment k from one table-6 answer and accepts them only if `dna_v2_segment_root(k, …)` equals the proven Root(k); the hash of height k·P + 1 comes from the downloader or from the verified list of k + 1.
+**A file already on disk** (`nodus_seg_file_use`): used without a new check only if `storage.db` has a `files` row with the proven root; otherwise `nodus_seg_open_checked` takes it out of the published state
+(`nodus_seg_unpublish`: the marker goes first) and the resume scan verifies every record.
+
+**The program `nodus-light storage`** (`nodus/tools/nodus-light.c`, `nodus_light_storage_cmd.c`, `nodus_light_storage.c`, `_chain.c`, `_host.c`, `_files.c`, `_fresh.c`, `nodus_storage_consent.c`, `nodus_light_core.h`).
+Commands `init`, `check`, `consent`, `run`, `status` (`STORAGE_NODE.md`). Three layers in the command file: the actions as functions with typed results and progress events (a graphical window can use them as they are), one table of
+user texts by result code, and the text front end, the only place with `printf` and stdin. The program's log goes to `<data>/storage.log`. Exit codes of the text front end: 0 done / reachable / running / stopped;
+1 failed; 2 wrong arguments; 3 not reachable; 4 not enough answers; 5 refused (consent: nothing was signed); 6 not running (status).
+- **Two threads.** The CHAIN thread owns the light client, the 4001 sessions (opened with the node's key, so that the proof service and the fair admission count members by key), the proofs and the row lists; its calls block
+  on the network. The HOST thread owns the 4004 host, the segment files, the downloader and serving; it polls continuously and never makes a 4001 call. They exchange complete, read-only *contexts* (one chain, one proof
+  height h, one header h+1 with its app_hash, one rule-set generation), counted by their users, replaced as a whole under one mutex; a result for an older height never replaces a newer context
+  (`nodus_light_storage.h`). The latest trusted height is kept beside the context; serving a file and deleting a file both compare the two at that moment, and files (0x73) are paused from a newer verified header until
+  its proof is published (probes are not).
+- **One refresh** (`nodus_light_storage_chain.h`): one proof (leg 5, this node's key plus at most 127 askers), header h+1 of the light client (header h is never used), the roots bound to it (`nodus_sa_roots_from_composition`),
+  only the lists whose root changed (set members, set headers and chain config whole; segments incrementally), `nodus_sa_build` (every list recomputed from its rows and compared with its proven root; a registry row used only if
+  its leaf hash equals the proven digest; a row left out is "unknown"; a member key kept only if SHA3-512(key) is the proven fingerprint), `storage.db` written in one transaction, the context published. The epoch length is read
+  from the verified chain-config row 202 and must equal the compiled `DNAC_EPOCH_LENGTH`. A refusal has a class: BAD_NODE (ask another node), ASK_AGAIN (rows of another height than the proof), ROLE (stop; a newer rule-set
+  generation becomes "update required" only when no node gives a proof this program can verify and at least two say so), CALLER. A header is looked for every c = max(60 s, members ÷ 2 s); refreshes also at every new verified header,
+  at H+1 of a new epoch (member i starts i ÷ 2 s later, the last members and a node without a place at once), at once for a probe naming an epoch not yet verified; the 4001 sessions are opened only for a refresh while c is above 60 s.
+- **Serving.** Probes (0x72) and files (0x73) are decided by pure functions over one acquired context (`nlsh_probe_check`, `nlsh_file_check`) in one table of states (`nlsh_decide`); a probe that arrives before its epoch is
+  verified is held, never refused (a refusal counts as a failure for the epoch); the asker of a file must be a member of the current frozen set with an ACTIVE registry row proven by the latest header; one answer in flight per
+  peer. A port found closed is shown ("Port closed") and changes nothing else in the table.
+- **Fresh blocks** (`nodus_span_fill.{h,c}`, `nodus_light_storage_fresh.c`): the span algorithm. The top block is accepted when its header hashes to the light-verified header T and the part set rebuilt from its bytes equals the
+  part-set header of the block id T's commit signs; every lower block when `cmt_light_verify_backwards` passes against the block above (same chain id, strictly earlier time, hash = `last_block_id.hash`), its height is one lower
+  and its part set equals the part-set header the block above names; every block passes its own basic validation. At most `NODUS_SPAN_AHEAD` 16 heights ahead, `NODUS_SPAN_PER_PEER` 4 requests per peer, 15 s per request
+  (`NODUS_SPAN_TIMEOUT_NS`), at most `NODUS_SPAN_WAIT_BYTES` 64 MB of blocks that arrived early; the blocks written are the re-marshalled ones whose part set was compared. A span is spooled in
+  `<data>/segments/span-<low>-<high>.tmp` (records height u64 ‖ length u32 ‖ bytes, descending); after a restart it is re-checked from its top header or discarded. The node does not answer a status request (an answer of
+  height 0 would put it into the asker's block pool, where a node that is behind would take itself for caught up) and answers a block request with "no block". The 7 newest periods stay on disk (`NODUS_SPAN_RETAIN_PERIODS`); the validator set of the last height of a period is taken from the light store or asked for with one light block request and
+  accepted only if its hash equals `validators_hash` in header(k·P).
+- **Deletion** has one place (`nls_next_delete`, `nlsh_delete_step`): after a refresh that verified completely in this run, while the latest trusted height is still the one of that refresh (compared again before each file),
+  a file k is deleted only if k is published, is not in the hold list, is outside the 7 newest periods, is not being read or built, and this node's own row in the verified set(H) is not skipped (fail_streak below 3).
+  A skipped node, a released node and a node in a failure state keep their files. The state ACTIVE alone may delete (`nlsh_decide`). When no complete file may go, the half-written file of a segment that is no
+  longer assigned is deleted too (`delete_partials` in `nlsh_delete_step`), except in the 7 newest periods. A period built from fresh blocks is compared with the chain's published root when it is assigned and only
+  then recorded in `storage.db` and served (`nlsb_record`); one that is not assigned is a spare copy and is not served. `nlsb_record` runs in the pass that takes a new context BEFORE any probe is answered from that
+  context: a probe that waited for it would otherwise be answered "not held" for a file that is complete.
+- **Files on disk** (`<data>`): `identity/` (the node key, never overwritten), `light.db`, `storage.db` (schema 1: `meta`, `block_hash`, `segments`, `chain_config`, `set_headers`, `set_members`, `registry`,
+  `member_keys`, `files`, `proven`; NODUS_SDB_ERR_DAMAGED → deleted and made again with every file checked before use; OTHER_CHAIN or SCHEMA → the role is refused; IO is never read as damage), `segments/` (the segment files, a
+  marker `chain` with the 32-byte chain id, the spool files), `storage.status` (written at a change and at least every 30 s; `status` calls it "not running" after 90 s), `storage.log`.
+- **What is proven and what is not.** Proven: every list, row and key the node uses is bound to the app_hash of a header the light client verified (the assumption is the light client's: more than 2/3 of the trusted power is
+  honest, one provider is honest, the root is right; a detected attack locks the client until the operator clears it); every block it writes is bound to a signed header; every piece of a segment passes the existing build's checks.
+  Not proven: that the chain accepts the registration of a node whose port is closed (the chain cannot test a port; `consent` checks it for honest users only); that a node stays reachable the whole epoch; that a changed
+  program serves files; any Windows behaviour (firewall, router, sleep, real socket limits, antivirus): the build list is the same for Windows (`nodus/CMakeLists.txt`), and no run on Windows is recorded (the earlier records say the 0.26.11 `nodus-light.exe` was not run there). The plan (§11.2 item 3) says the program is not signed in its first release; nothing in the source here signs it.
+- **Registration.** `consent` takes the chain id and the height from its own light client, not from the answering server; it signs with `nodus_storage_consent_sign` (moved out of `nodus-cli.c`, the same consent text
+  `nodus-valbind-consent v1`); the owner's wallet registers (SYSTEM op 7 STORAGE_REGISTER) and pays the bond; the node key moves nothing.
 
 ### Block retention (pruning) and the SeenCommit cleanup (2026-10-03)
 
@@ -11935,18 +12068,24 @@ refuses to run unless the number of nodes given is exactly N and at least two, a
 reports status running (exit 0 identical; 1 a difference, a missing row, a node not running or silent; 2 usage). It is NOT `stagef_diff.sh` (8 bytes). The node
 list is an argument; nothing in the script knows the roster.
 
-**The proof service (WP6; present in source, NOT ENABLED by any production code).** Tier-2 query `dnac_state_proof`: for a leg 1..8 and 1..128 canonical keys
-(`NODUS_STATE_PROOF_MAX_KEYS` 128; key length 64 for legs 1 / 2 / 3 / 5, 3..36 for leg 4, 8 for legs 6 / 7 / 8; a repeated key or any other length is
+**The proof service (WP6; present in source, COMPILED OFF in production).** Tier-2 query `dnac_state_proof`: for a leg 1..15 (since the light storage node; legs 1..8 were the HF-9 legs, 9..13 HF-10, 14..15 HF-11) and 1..128 canonical keys
+(`NODUS_STATE_PROOF_MAX_KEYS` 128; key length 64 for legs 1 / 2 / 3 / 5 and 9 / 11 / 12, 3..36 for leg 4, 8 for legs 6 / 7 / 8, 128 for leg 10, 9 for leg 13, 12 / 76 for legs 14 / 15 — `nodus_state_proof_request_decode`, `nodus_witness_state_proof.h`; a repeated key or any other length is
 `NODUS_ERR_PROTOCOL_ERROR`) it returns the batch proof (`nodes` = the union of the per-key trie nodes, deduplicated, ascending by SHA3-512 of the node bytes;
 one result per key in request order) and the composition proof from the leg root up to the AppHash of header h + 1 (steps COMPOSE / HEAD / MERKLE per leg:
 `dna_v2_state_proof_cp_build` / `dna_v2_state_proof_cp_verify`, `ledger_roots_v2.h`). The per-node check is `evm_trie_node_check`; a node is at most
 `EVM_TRIE_NODE_MAX_BYTES` 1060 bytes; the bundle is bounded by `EVM_TRIE_PROOF_MAX_KEYS` 128 × `EVM_TRIE_PROOF_NODES_PER_KEY` 131 (`shared/evm/trie/evm_trie_proof.h:53-58`).
 The answer is built on a READER THREAD with a private read-only SQLite connection, in one read transaction (one committed snapshot); the witness loop only decodes,
 admits (one node-wide limiter) and hands off; the finished answer is sent from `nodus_witness_state_proof_poll`. Errors: `NODUS_ERR_PROTOCOL_ERROR`,
-`NODUS_ERR_NOT_FOUND` (only after the committed generation was established as below 6), `NODUS_ERR_INTERNAL_ERROR`, `NODUS_ERR_RATE_LIMITED`. **The numeric limits (readers,
-node-wide rate) are not set anywhere and no production code calls `nodus_witness_state_proof_enable`: every `dnac_state_proof` request is answered
-`NODUS_ERR_RATE_LIMITED` before any read** (`nodus_witness_state_proof.h:35-43`, `:216-220`; `nodus_witness_handlers.c:5846-5860`; plan §17 holds the limits for the
-operator). Client wire: `nodus_client_dnac_state_proof` / `nodus_dnac_state_proof_decode` (`nodus.h`, `nodus_client.c:5795-6085`). No consensus path reads this service.
+`NODUS_ERR_NOT_FOUND` (only after the committed generation was established as below 6), `NODUS_ERR_INTERNAL_ERROR`, `NODUS_ERR_RATE_LIMITED`. **The numeric limits are not set by the operator yet.**
+The production start is `nodus_witness_state_proof_ensure` (called by the witness loop, `nodus_witness.c`): behind ONE compile-time constant,
+`NODUS_STATE_PROOF_PRODUCTION_ENABLED`, which is **0** (`nodus_witness_state_proof.h`; there is no configuration key and nothing in `CMakeLists.txt` sets it; the define is `#ifndef`-guarded, so a build could set it with `-D`). With 0 nothing starts and
+every `dnac_state_proof` request is answered `NODUS_ERR_RATE_LIMITED` before any read (the admission rule with a limit of zero). The values it would start with
+are compiled too — `NODUS_STATE_PROOF_PRODUCTION_READERS` 2, `_RATE` 2 a second, `_BURST` 3 — and are the plan's starting values for the measurement
+(light storage plan §5.11 "The limits"), not an operator decision; the operator replaces them with the measured ones before the constant is set (plan §17
+of the HF-9 plan, the light storage plan §5.11). The proof service is what a light storage node needs for its assignment ("Light storage node" below).
+In front of the node-wide limiter sits the fair admission (below). Client wire: `nodus_client_dnac_state_proof` / `nodus_dnac_state_proof_decode`
+(`nodus.h`, `nodus_client.c`; the decoder accepts up to `NODUS_DNAC_STATE_PROOF_MAX_LEGS` 16 roots in a composition step, legs 1..15, keys up to `NODUS_DNAC_STATE_PROOF_KEY_MAX` 128 bytes).
+No consensus path reads this service.
 
 **The TEMPORARY boundary leg-root log line** (decision `docs/plans/decisions/2026-11-06-hf9-boundary-leg-root-log.md`). At each epoch boundary
 (`height % DNAC_EPOCH_LENGTH == 0`) under generation 6, `nodus_cmt_app_commit` writes one INFO line (tag `CMT-APP`, `nodus_witness_cmt_app.c:57`) after the COMMIT:

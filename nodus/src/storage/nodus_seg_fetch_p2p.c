@@ -26,6 +26,8 @@ typedef struct {
     char     tried[NODUS_SEG_FETCH_P2P_ASK_PEERS][CMT_P2P_ID_CAP];
     char     cur[CMT_P2P_ID_CAP];          /* the peer a question is open to   */
     bool     waiting;                       /* a question to `cur` is open      */
+    bool     verifying;                     /* a record came, its signature is
+                                               still being checked              */
     int64_t  cur_at;
     int64_t  started_at;
     unsigned start;                         /* the first place asked            */
@@ -211,9 +213,12 @@ void nodus_seg_fetch_p2p_on_event(nodus_seg_fetch_p2p_t *a,
         lookup_t *e = &a->look[i];
         int r;
         if (!e->used || memcmp(e->fp, ev->fp, 64) != 0) continue;
-        if (ev->found && (ev->record_result == CMT_P2P_AB_OK ||
-                          ev->record_result == CMT_P2P_AB_PENDING)) {
-            e->used = 0;                    /* the book has it (or will, at once) */
+        if (ev->found && ev->record_result == CMT_P2P_AB_OK) {
+            e->used = 0;                    /* the book has it */
+            return;
+        }
+        if (ev->found && ev->record_result == CMT_P2P_AB_PENDING) {
+            e->verifying = true;            /* the poll looks what became of it */
             return;
         }
         if (!e->waiting || strcmp(ev->peer_id, e->cur) != 0) return;   /* a late one */
@@ -229,6 +234,15 @@ void nodus_seg_fetch_p2p_poll(nodus_seg_fetch_p2p_t *a, int64_t now_ms) {
         lookup_t *e = &a->look[i];
         if (!e->used) continue;
         if (now_ms - e->started_at >= NODUS_SEG_FETCH_DIAL_WAIT_MS) { e->used = 0; continue; }
+        if (e->verifying) {
+            char id[CMT_P2P_ID_CAP];
+            fp_to_id(e->fp, id);
+            if (!a->host->book || cmt_p2p_addrbook_verifying(a->host->book, id)) continue;
+            e->verifying = false;
+            if (cmt_p2p_addrbook_record(a->host->book, id, NULL)) { e->used = 0; continue; }
+            e->waiting = false;             /* the signature is wrong: that peer
+                                               has given its answer, the next one */
+        }
         if (e->waiting && now_ms - e->cur_at < NODUS_SEG_FETCH_P2P_ASK_MS) continue;
         if (ask_next(a, e, now_ms) == 0) e->used = 0;
     }

@@ -162,6 +162,10 @@ int nodus_fs_is_dir(const char *path);
  *  -1 with errno EEXIST, as mkdir. @return 0 / -1. */
 int nodus_fs_mkdir(const char *path);
 
+/** Remove an EMPTY directory. POSIX rmdir; Windows _wrmdir. A directory with
+ *  anything in it, or a file, is refused and stays. @return 0 / -1. */
+int nodus_fs_rmdir(const char *path);
+
 /** NEW with this layer (the segment code had no equivalent).
  *  Create `path` and every missing parent (nodus_fs_mkdir per level, an
  *  existing level accepted); the last level must end up a directory.

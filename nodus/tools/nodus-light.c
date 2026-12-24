@@ -224,15 +224,39 @@
  * that role prints only what its own front end chooses to. */
 static _Atomic int g_light_quiet = 0;
 
+/* One line is often printed in pieces (a hash is one call per byte), and a log
+ * entry is a whole line: the pieces are collected, per thread, until the one
+ * that ends the line. A longer line is cut off. */
+static _Thread_local struct {
+    char   text[512];
+    size_t len;
+} g_light_line;
+
 static int light_vfprintf(FILE *f, const char *fmt, va_list ap)
 {
     if (atomic_load(&g_light_quiet) && (f == stdout || f == stderr)) {
-        char buf[512];
-        int  n = vsnprintf(buf, sizeof(buf), fmt, ap);
-        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) {
-            buf[--n] = '\0';
+        char  *t   = g_light_line.text;
+        size_t len = g_light_line.len;
+        const size_t cap = sizeof(g_light_line.text);
+        int    n   = vsnprintf(t + len, cap - len, fmt, ap);
+        bool   end;
+
+        if (n < 0) {
+            t[len] = '\0';
+            return n;
         }
-        if (n > 0) QGP_LOG_INFO(LOG_TAG, "%s", buf);
+        end = (size_t)n >= cap - len;                          /* cut off */
+        len = end ? cap - 1 : len + (size_t)n;
+        end = end || (len > 0 && t[len - 1] == '\n');
+        if (!end) {
+            g_light_line.len = len;
+            return n;
+        }
+        while (len > 0 && (t[len - 1] == '\n' || t[len - 1] == '\r')) {
+            t[--len] = '\0';
+        }
+        g_light_line.len = 0;
+        if (len > 0) QGP_LOG_INFO(LOG_TAG, "%s", t);
         return n;
     }
     return vfprintf(f, fmt, ap);

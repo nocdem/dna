@@ -60,7 +60,7 @@ struct nlsc {
     held_set_t held[HELD_MAX];
     size_t     n_held, held_next;
     uint64_t   refreshes, failures;
-    int        db_failed;                 /* the last write failed          */
+    int        db_failed;                 /* the last write failed (status)  */
 };
 
 /* ── small helpers ───────────────────────────────────────────────────── */
@@ -631,6 +631,7 @@ static void status_set(const nlsc_t *st, nls_t *hub, nls_state_t state,
     s.refreshes = st->refreshes;
     s.refresh_failures = st->failures;
     s.last_refresh_ns = now_ns;
+    s.db_failed = st->db_failed;
     if (res && res->why != NODUS_SA_OK)
         snprintf(s.last_refusal, sizeof(s.last_refusal), "%s",
                  refusal_text(res->why));
@@ -937,7 +938,7 @@ static int attempt(nlsc_t *st, const nlsc_io_t *io, nls_t *hub, size_t node,
         nodus_sa_key_t *nk = NULL;
         if (c->n_keys) {
             nk = malloc(c->n_keys * sizeof(*nk));
-            if (!nk) { nls_ctx_release(ctx); rc = A_INTERNAL; goto out; }
+            if (!nk) { rc = A_INTERNAL; goto out; }   /* `out` drops ctx */
             memcpy(nk, c->keys, c->n_keys * sizeof(*nk));
         }
         for (int l = 0; l < L_N; l++) {
@@ -973,13 +974,23 @@ static int attempt(nlsc_t *st, const nlsc_io_t *io, nls_t *hub, size_t node,
         uint32_t fs = 0;
         nls_state_t state = own_state(ctx->sa, st->cfg.me, &fs);
         nls_pub_t pr;
+        uint8_t in[NLS_ASKERS_PER_PROOF][64], left[NLS_ASKERS_PER_PROOF][64];
+        size_t n_in = 0, n_left = 0;
+        /* an asker whose row this node left out has not been served by it */
+        for (size_t i = 0; i < n_extra; i++) {
+            const nodus_sa_reg_t *g = nodus_sa_reg_of(ctx->sa, extra[i]);
+            if (!g || g->state == NODUS_SA_REG_UNKNOWN)
+                memcpy(left[n_left++], extra[i], 64);
+            else
+                memcpy(in[n_in++], extra[i], 64);
+        }
         st->refreshes++;
-        if (st->db_failed) state = NLS_ST_DISK;
         pr = nls_publish(hub, ctx);              /* ctx is the hub's now    */
         ctx = NULL;
         if (pr == NLS_PUB_STALE) { res->out = NLSC_OUT_STALE; rc = A_STALE; goto out; }
         if (pr == NLS_PUB_CONFLICT) { res->published_conflict = 1; rc = A_SOFT; goto out; }
-        nls_askers_included(hub, extra, n_extra, st->run);
+        nls_askers_included(hub, (const uint8_t (*)[64])in, n_in, st->run);
+        nls_askers_left_out(hub, (const uint8_t (*)[64])left, n_left, st->run);
         {
             nls_ctx_t *cur = nls_acquire(hub);
             status_set(st, hub, state, cur, res, now);

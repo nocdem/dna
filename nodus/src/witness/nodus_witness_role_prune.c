@@ -182,7 +182,7 @@ static int cache_advance(nodus_witness_t *w, nodus_role_prune_rt_t *rt) {
     char dir[NODUS_SEG_PATH_MAX];
     if (nodus_witness_sthold_dir(w, dir, sizeof(dir)) != 0) return -1;
     while (rt->first_open < rt->n_ks) {
-        const int h = nodus_seg_held(dir, rt->ks[rt->first_open]);
+        const int h = nodus_witness_sthold_held(w, dir, rt->ks[rt->first_open]);
         if (h < 0) return -1;
         if (h == 0) break;
         rt->first_open++;

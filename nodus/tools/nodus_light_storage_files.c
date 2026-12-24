@@ -108,7 +108,7 @@ static int row_connected(void *u, const char *id) {
  * not turn a request away. */
 static int row_send(void *u, const char *id, const uint8_t *msg, size_t len) {
     nlsf_t *f = u;
-    if (nodus_p2p_host_send(f->cfg.host, id, NLSF_CH_STFETCH, msg, len)) {
+    if (nodus_p2p_host_send_now(f->cfg.host, id, NLSF_CH_STFETCH, msg, len)) {
         f->stats.requests_sent++;
         return 1;
     }

@@ -106,6 +106,10 @@
  *  M17 chain.c attempt(): `if (pf.generation < ...) SOFT` removed ...... J
  *  M18 chain.c fetch_list(): the NLSC_LIST_MAX_BYTES test removed (the case
  *      ends only when memory does: run it with ulimit -v) .............. D
+ *  M20 chain.c attempt(): every asker goes to nls_askers_included (`if (!g ||
+ *      g->state == NODUS_SA_REG_UNKNOWN)` to `if (0)`) ................. G
+ *  M21 nodus_light_storage.c nls_askers_left_out(): `++a->left_out >=` to
+ *      `0 >=` (asked for without an end) .............................. G
  *  M19 chain.c nlsc_refresh(): nls_askers_included called right after
  *      nls_askers_pick ................................................. G
  *  M20 chain.c attempt(): header_step never doubled .................... E
@@ -1704,8 +1708,31 @@ static int group_g(void) {
               "a row left out is unknown, never absent");
     }
     nls_ctx_release(c);
-    CHECK(nls_askers_unserved(r.hub, r.env.now, age, g_fp[ME]) == 0,
-          "all four were in the proof");
+    CHECK(nls_askers_unserved(r.hub, r.env.now, age, g_fp[ME]) == 1,
+          "three are served, the one left out still waits");
+    r.env.visible_max = W0.h + 1;
+    CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED,
+          "the next refresh asks the next node");
+    c = nls_acquire(r.hub);
+    {
+        const nodus_sa_reg_t *l = nodus_sa_reg_of(c->sa, g_fp[7]);
+        CHECK(l && l->state == NODUS_SA_REG_PROVEN, "which has the row");
+    }
+    nls_ctx_release(c);
+    CHECK(nls_askers_unserved(r.hub, r.env.now, age, g_fp[ME]) == 0, "all served");
+    rig_close(&r);
+
+    snprintf(g_ctx, sizeof(g_ctx), "G an asker every node leaves out");
+    CHECK(rig_open(&r, ws, 1, 2, NULL) == 0, "rig");
+    r.env.node[0].skip_reg_idx = 7;
+    r.env.node[1].skip_reg_idx = 7;
+    nls_request_asker(r.hub, g_fp[7], r.env.now);
+    for (unsigned i = 1; i <= NLS_ASKER_TRIES; i++) {
+        CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "published");
+        CHECK(nls_askers_unserved(r.hub, r.env.now, age, g_fp[ME]) ==
+                  (i < NLS_ASKER_TRIES ? 1u : 0u),
+              "it waits NLS_ASKER_TRIES refreshes and drives no more after them");
+    }
     rig_close(&r);
 
     snprintf(g_ctx, sizeof(g_ctx), "G askers of a refresh that fails, and of one that changes node");
@@ -2021,14 +2048,15 @@ static int group_i(void) {
               "the verified context is published all the same");
         CHECK(res.db_rc == NODUS_SDB_ERR_IO, "the write said I/O");
         nls_status_get(r.hub, &sts);
-        CHECK(sts.state == NLS_ST_DISK, "and the state says so");
+        CHECK(sts.state == NLS_ST_ACTIVE && sts.db_failed,
+              "the state is the proven one, and the failed write is told beside it");
         sqlite3_exec(raw, "ROLLBACK", NULL, NULL, NULL);
         sqlite3_close(raw);
         r.env.visible_max = W0.h + 1;
         CHECK(rig_refresh(&r, &res) == 0 && res.db_rc == NODUS_SDB_OK,
               "the lock is gone: the next refresh stores");
         nls_status_get(r.hub, &sts);
-        CHECK(sts.state == NLS_ST_ACTIVE, "state back to active");
+        CHECK(sts.state == NLS_ST_ACTIVE && !sts.db_failed, "told no more");
         rig_close(&r);
         nodus_sdb_close(wdb);
         wdb = NULL;

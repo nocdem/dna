@@ -40,6 +40,15 @@
  *                                  A message above 64 bytes can only be a
  *                                  BlockResponse; it is read only while a span
  *                                  is open, otherwise it is dropped unread.
+ *  every host pass, BEFORE nodus_p2p_host_poll and before a held probe is
+ *  looked at, in nlsh_poll:
+ *      nlsb_record(f, h->cur, caps.build)
+ *                                  the context that names segment k published is
+ *                                  the one by which a probe of the new epoch is
+ *                                  answered: the file of k, built before, must
+ *                                  be recorded by then, or the answer is "not
+ *                                  held" and the epoch is not paid (seen in the
+ *                                  harness, 2026-12-24).
  *  every host pass, after nodus_p2p_host_poll, in nlsh_poll:
  *      nlsb_pass(f, h->cur, caps.build, caps.fresh, now_ns)
  *                                  h->cur is the context of that pass (NULL
@@ -116,9 +125,13 @@
  *    the end of a build                         P hash reads from storage.db,
  *                                               the publish (fsync, rename)
  *    the opening of a build                     P + 1 spool lookups
- *    the comparison of a built root and its row one storage.db write
+ *    after a comparison (below)                 nodus_span_gc and the prune
+ *                                               of the hashes nobody needs
  *    the discovery of a new span or a build     one spool index (one read of
  *                                               the framing of every span file)
+ *  nlsb_record, before all that: one comparison and one storage.db write for
+ *  each period built and now published (one per P blocks; more only when a
+ *  context comes after a long pause, at most NLSB_BUILT_MAX).
  *  The messages the machine accepts in nlsb_on_message cost one block each
  *  (decode, part set, one write), as the machine's own contract says.
  *
@@ -231,12 +244,6 @@ typedef struct {
     /** Something failed that stops the work until the next context (a write
      *  error, a database refusal): nothing more is asked for. NULL = ignore. */
     void (*report)(void *u, nlsb_rep_t what, uint64_t height);
-    /** The segment file k this object built has another root than the chain's
-     *  published one. It is never recorded and so never served; deleting it is
-     *  the host's (a file that stays held keeps the fetch of the assigned file
-     *  away). NULL = only logged. */
-    void (*refuse_file)(void *u, uint64_t k, const uint8_t built[64],
-                        const uint8_t published[64]);
 } nlsb_rows_t;
 
 typedef struct {
@@ -268,6 +275,14 @@ void nlsb_free(nlsb_t *f);
 /** One whole 0x40 message of `peer_id`. */
 void nlsb_on_message(nlsb_t *f, const char *peer_id, const uint8_t *msg,
                      size_t len, int64_t now_ns);
+
+/** Compare the root of every period built earlier with the published one of
+ *  `ctx` and record what is equal. Nothing without a context, with `build` 0 or
+ *  after a failure (until the next context). nlsb_pass does it too. */
+void nlsb_record(nlsb_t *f, const nls_ctx_t *ctx, int build);
+
+/** TEST ONLY: as if this object had built period k with this root. */
+void nlsb_test_built(nlsb_t *f, uint64_t k, const uint8_t root[64]);
 
 /** One host pass. `ctx` NULL = no context yet (nothing is started). `build`
  *  and `fresh` are the caps of nlsh_decide; a cap that is 0 stops that part in

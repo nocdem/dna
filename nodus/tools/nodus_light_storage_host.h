@@ -119,6 +119,8 @@ typedef struct {
     int            have_ctx;     /* a verified context exists                */
     nlsh_verdict_t verdict;
     int            disk_error;   /* a write error / the disk is full         */
+    int            db_failed;    /* storage.db could not take the last
+                                  * verified refresh (nls_status_t)          */
 } nlsh_decide_in_t;
 
 /** What the node does in one state. Every field is 0 / 1. The row "storage.db
@@ -245,7 +247,8 @@ nodus_retain_why_t nlsh_delete_next(nls_t *hub, const nls_ctx_t *c,
 
 /* ── the object ──────────────────────────────────────────────────────── */
 
-/** One validator or pin the light client verified, with its address. */
+/** One validator the light client verified, or one node of the program's own
+ *  list whose key its pin proved, with its address. */
 typedef struct {
     uint8_t fp[64];
     uint8_t pk[NODUS_PK_BYTES];
@@ -347,6 +350,8 @@ typedef struct {
                                   * found the queue busy: answered later / not */
     uint64_t addr_set;           /* own addresses handed to the host         */
     int      held_now;           /* probes held at this moment               */
+    int      disk_error;         /* a file could not be written: building
+                                  * waits for the next context               */
     nlsh_caps_t caps;
 } nlsh_stats_t;
 void nlsh_stats(const nlsh_t *h, nlsh_stats_t *out);

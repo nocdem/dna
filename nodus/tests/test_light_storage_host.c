@@ -31,7 +31,7 @@
  *
  *  wire 1-9 REAL hosts: the validator is dialled, a member connects, a
  *           stranger is dropped (1); status heights, asked once (2); 0x40
- *           status 0/0 and no block (3); a probe held until its context comes
+ *           no status and no block (3); a probe held until its context comes
  *           (4) and one whose deadline passes (5); a file: unknown set before
  *           any read, no database row = no read, one read after admission,
  *           paused by a newer header (6); a peer that enters the sets
@@ -90,6 +90,8 @@
  *          or drop the `w->block_until_ns` test / wish_judge in poll_held (b);
  *          `w->hh` taken anew with every probe (c); r_remove_peer clearing
  *          h->wishes (d); the `now - w->since_ns` test (e).
+ *  wire 12 nlsh_poll: drop the nlsb_record line before nodus_p2p_host_poll (the
+ *          probe that waited is answered "not held", nothing is read).
  *  wire 9  nlsh_poll: drop the `!h->caps.listener` branch.
  *  reach K3 nlsh_new: `rc.policy.checker_height` left NULL (every checker is
  *          taken to be in this node's epoch and asked at once).
@@ -342,6 +344,22 @@ static int group_table(void) {
         snprintf(g_ctx, sizeof(g_ctx), "table: disk error");
         CHECK(!c.build && !c.fresh && !c.del && c.probes && c.files,
               "disk error row");
+    }
+    /* a database that takes nothing (a full disk): no building, and the
+     * deletion the proven state allows goes on, in that state only */
+    for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++) {
+        nlsh_decide_in_t in;
+        nlsh_caps_t c;
+        memset(&in, 0, sizeof(in));
+        in.state = T[i].st;
+        in.have_ctx = 1;
+        in.db_failed = 1;
+        c = nlsh_decide(&in);
+        snprintf(g_ctx, sizeof(g_ctx), "table: database error, %s",
+                 nls_state_text(T[i].st));
+        CHECK(!c.build && !c.fresh && c.del == T[i].del &&
+              c.probes == T[i].probes && c.files == T[i].files &&
+              c.listener == T[i].listener, "database error row");
     }
     /* storage.db lost: "serves after the check" is no field of the table: the
      * file path serves only a file the database says this program completed
@@ -1099,6 +1117,15 @@ static int emb_pin_get(void *u, nlsh_pinned_t **out, size_t *n) {
     return 0;
 }
 
+/* with it the host has the fresh-block module (wire 12); no height is ever
+ * known, and the published periods of ctx_make lie above every context, so the
+ * module opens no span and builds nothing */
+static int g_with_fresh;
+static int emb_light_block(void *u, uint64_t height, uint8_t **bytes, size_t *len) {
+    (void)u; (void)height; (void)bytes; (void)len;
+    return NLSB_LB_LATER;
+}
+
 static void pin_add(const raw_t *r) {
     nlsh_pinned_t *p = &g_pins[g_npins++];
     memset(p, 0, sizeof(*p));
@@ -1131,6 +1158,7 @@ static int light_build(const char *ip, nodus_identity_t *id, int start) {
     p.embed.wall_ms = emb_wall;
     p.embed.pinned_gen = emb_pin_gen;
     p.embed.pinned_get = emb_pin_get;
+    if (g_with_fresh) p.embed.light_block = emb_light_block;
     p.test_lax = true;
     p.test_dial_src = ip;
     g_L = nlsh_new(&p);
@@ -1240,6 +1268,7 @@ static int group_wire(void) {
         g_db = nlsh_db_new(db, 1);
         CHECK(g_db, "db wrapper");
     }
+    g_with_fresh = 1;
     CHECK(light_build("127.0.0.2", &R[IL].id, 1) == 0, "light node");
     strcpy(lid, nodus_p2p_host_id(nlsh_host(g_L)));
 
@@ -1291,7 +1320,7 @@ static int group_wire(void) {
               1 + (now_ms() - t_connected) / (NLSH_STATUS_ASK_NS / 1000000LL),
           "the validator is asked once per interval, nobody else");
 
-    snprintf(g_ctx, sizeof(g_ctx), "wire 3: 0x40 status 0/0 and no block");
+    snprintf(g_ctx, sizeof(g_ctx), "wire 3: 0x40 no status, no block");
     {
         cmt_bsync_msg_t m;
         uint8_t buf[32];
@@ -1301,18 +1330,14 @@ static int group_wire(void) {
         CHECK(cmt_bsync_msg_marshal(&m, buf, sizeof(buf), &n) == CMT_OK, "enc");
         CHECK(nodus_p2p_host_send(&R[IM].h, lid, NLSH_CH_BLOCKSYNC, buf, n),
               "send status request");
-        WAIT(raw_take(&R[IM], NLSH_CH_BLOCKSYNC, &q), 10000, "status response");
-        cmt_bsync_msg_init(&m);
-        CHECK(cmt_bsync_msg_unmarshal(q.buf, q.len, &m) == CMT_OK &&
-              m.kind == CMT_BSYNC_MSG_STATUS_RESPONSE && m.height == 0 &&
-              m.base == 0, "height 0, base 0");
-        cmt_bsync_msg_release(&m);
         cmt_bsync_msg_init(&m);
         m.kind = CMT_BSYNC_MSG_BLOCK_REQUEST;
         m.height = 7;
         CHECK(cmt_bsync_msg_marshal(&m, buf, sizeof(buf), &n) == CMT_OK, "enc");
         CHECK(nodus_p2p_host_send(&R[IM].h, lid, NLSH_CH_BLOCKSYNC, buf, n),
               "send block request");
+        /* the first message that comes back is the answer to the SECOND
+         * request (one channel, in order): the first got none */
         WAIT(raw_take(&R[IM], NLSH_CH_BLOCKSYNC, &q), 10000, "no block");
         cmt_bsync_msg_init(&m);
         CHECK(cmt_bsync_msg_unmarshal(q.buf, q.len, &m) == CMT_OK &&
@@ -1751,6 +1776,45 @@ static int group_wire(void) {
         CHECK(st.held_now == 1 && st.probes_held_late == late0,
               "no hold of it has ended, one is there");
         CHECK(nls_epoch_wanted(g_hub) == 0, "and it asks for nothing any more");
+    }
+
+    snprintf(g_ctx, sizeof(g_ctx), "wire 12: a segment built from fresh blocks "
+             "is held in the pass in which its context comes");
+    {
+        nodus_stprobe_req_t rq;
+        uint8_t msg[NODUS_STPROBE_REQ_MSG_LEN], zero[64];
+        nodus_stprobe_ans_view_t a;
+        uint64_t reads0, held0;
+        memset(zero, 0, sizeof(zero));        /* the published root of ctx_make */
+        nlsh_db_lock(g_db);
+        CHECK(nodus_sdb_del_file(nlsh_db_handle(g_db), 1) == NODUS_SDB_OK &&
+              nodus_sdb_del_file(nlsh_db_handle(g_db), 2) == NODUS_SDB_OK,
+              "no database row for either segment");
+        nlsh_db_unlock(g_db);
+        pump(PROBE_GAP_MS);
+        preq(&rq, H + 3 * E_LEN, idx_of(R[IM].fp), s.me);
+        memcpy(rq.target_fp, R[IL].fp, 64);
+        memcpy(rq.reporter_fp, R[IM].fp, 64);
+        CHECK(nodus_stprobe_req_encode(&rq, msg) == 0, "encode");
+        nlsh_stats(g_L, &st);
+        held0 = st.probes_held;            /* (one of wire 11 is still held)   */
+        CHECK(nodus_p2p_host_send(&R[IM].h, lid, NLSH_CH_STPROBE, msg,
+                                  sizeof(msg)), "send the probe of the next epoch");
+        WAIT((nlsh_stats(g_L, &st), st.probes_held == held0 + 1), 10000, "held");
+        reads0 = st.disk_reads;
+        CHECK(nlsh_fresh(g_L) != NULL, "the host has the fresh-block module");
+        /* no pass of the host between these three */
+        nlsb_test_built(nlsh_fresh(g_L), 1, zero);
+        nlsb_test_built(nlsh_fresh(g_L), 2, zero);
+        s.boundary = H + 3 * E_LEN;
+        CHECK(publish(&s, H + 10 * E_LEN + 9) == 0, "context of that epoch");
+        WAIT(raw_take(&R[IM], NLSH_CH_STPROBE, &q), 10000, "answered");
+        CHECK(nodus_stprobe_ans_decode(q.buf, q.len, &a) == 0 &&
+              a.code == NODUS_STPROBE_REF_NOT_HELD,
+              "(there is no such file on this disk)");
+        nlsh_stats(g_L, &st);
+        CHECK(st.disk_reads == reads0 + 1,
+              "the segment was recorded before the probe was answered");
     }
 
     snprintf(g_ctx, sizeof(g_ctx), "wire 9: the light client is locked: the "

@@ -16,7 +16,9 @@
  *     carries no field 1 and is still received.
  *   · send / receive over a loopback pair (TestMConnectionSend/Receive),
  *     and a PacketMsg reaches `out` only when the flush throttle fires
- *     (100 ms, not 99) — ping / pong are flushed at once.
+ *     (100 ms, not 99) — ping / pong are flushed at once, and so is a
+ *     message followed by cmt_p2p_mconn_flush_soon (Nodus addition; break:
+ *     drop the `deadline = now` line in mc_send_batch_packet_msgs).
  *   · a message larger than the payload is split into ceil(len / 1024)
  *     packets, EOF on the last only, and reassembled byte-identical — also
  *     when the stream arrives ONE BYTE per recv call.
@@ -575,6 +577,61 @@ out:
     conn_free(b);
     pipe_free(&ab);
     pipe_free(&ba);
+}
+
+/* Nodus addition: cmt_p2p_mconn_flush_soon. The message it follows leaves
+ * whole in one tick at the same instant, also when it is more packets than one
+ * batch (10); the next ordinary message waits the 100 ms again. */
+static void test_flush_soon(void)
+{
+    cmt_p2p_mconn_config_t cfg;
+    conn_t *a, *b;
+    pipe_t ab;
+    size_t n = 0;
+    static uint8_t big[25 * 1024];
+    int ok = 1;
+
+    TEST("flush_soon: the whole message leaves at once, the next one waits");
+    for (size_t i = 0; i < sizeof(big); i++) {
+        big[i] = (uint8_t)(i * 7u + 1u);
+    }
+    cmt_p2p_mconn_p2p_default_config(&cfg);
+    a = conn_new(DESC1, 1, &cfg);
+    b = conn_new(DESC1, 1, &cfg);
+    pipe_init(&ab);
+    if (a == NULL || b == NULL) {
+        FAIL("init");
+        goto out;
+    }
+    ok &= cmt_p2p_mconn_send(&a->mc, 0x01, big, sizeof(big));
+    cmt_p2p_mconn_flush_soon(&a->mc);
+    cmt_p2p_mconn_tick(&a->mc);
+    (void)cmt_p2p_mconn_out(&a->mc, &n);
+    ok &= n > sizeof(big) && n == a->mc.w_len;     /* nothing left staged    */
+    drain_out(a, &ab);
+    ok &= feed(b, &ab, 0) == CMT_OK;
+    ok &= b->n_msgs == 1 && b->msgs[0].len == sizeof(big) &&
+          memcmp(b->msgs[0].b, big, sizeof(big)) == 0;
+    /* asked for once: the throttle is back */
+    ok &= cmt_p2p_mconn_send(&a->mc, 0x01, (const uint8_t *)"Cyclops", 7);
+    cmt_p2p_mconn_tick(&a->mc);
+    (void)cmt_p2p_mconn_out(&a->mc, &n);
+    ok &= n == 0 && a->mc.w_len > 0;
+    /* asked after the message was cut into packets: still at once */
+    cmt_p2p_mconn_flush_soon(&a->mc);
+    cmt_p2p_mconn_tick(&a->mc);
+    (void)cmt_p2p_mconn_out(&a->mc, &n);
+    ok &= n > 0 && n == a->mc.w_len;
+    ok &= a->n_errors == 0 && b->n_errors == 0;
+    if (ok) {
+        PASS();
+    } else {
+        FAIL("flush soon");
+    }
+out:
+    conn_free(a);
+    conn_free(b);
+    pipe_free(&ab);
 }
 
 /* ══ connection_test.go:540-565 — TestMConnectionTrySend ═════════════ */
@@ -1657,6 +1714,7 @@ int main(void)
     test_protoio();
     test_flowrate_unit();
     test_send_receive();
+    test_flush_soon();
     test_try_send();
     test_split("split 5000 bytes -> 5 packets, reassembled", 0);
     test_split("split, stream fed ONE byte per recv call", 1);

@@ -10,12 +10,16 @@
  * ── THE CASES ───────────────────────────────────────────────────────────
  *  say       the console-or-log lines of nodus-light.c: in the normal setting
  *            a line reaches stdout byte for byte as printf wrote it; with
- *            light_set_quiet(1) nothing reaches stdout (the lines go to the log).
+ *            light_set_quiet(1) nothing reaches stdout (the lines go to the log),
+ *            a line longer than the log line's buffer included.
  *  init      a first init makes the key folder, storage.db, the segment folder
  *            and its marker; a second init changes nothing and says so (every
  *            byte of every key file is compared); half a key folder is refused
  *            and not one byte of it changes, and nothing else is created; a
  *            folder of another chain is refused with the key files unchanged;
+ *            a folder `identity` without a key but with anything else in it (a
+ *            copy of a key under another name, a folder) is refused and stays,
+ *            an empty one is used;
  *            a marker of another chain is refused and no key is made.
  *  consent   nlcmd_consent_judge, one case per refusal (closed port, not
  *            enough answers, wrong chain, expired, too far, already
@@ -24,7 +28,10 @@
  *            does not); nlcmd_consent_sign: the signature verifies under the
  *            message of the text, the text equals the text of the old inline
  *            path in every line but `sig`, an old plan and a changed chain are
- *            refused, an expiry the newest verified block has passed is refused.
+ *            refused, an expiry the newest verified block has passed is refused,
+ *            a key folder replaced after the check is refused.
+ *  args      --trust-height / --trust-hash are taken by check, consent and run
+ *            (only together, 128 hex), and by init and status not.
  *  texts     every result code has the three texts; no user text holds an
  *            internal word; the three results of `check` have three exit codes.
  *  status    the file round trip; never started; a file that is fresh while the
@@ -41,7 +48,9 @@
  *            state says so, the table of 5.10 serves and deletes nothing in it,
  *            ONE new start is taken without a restart, and the state leaves it;
  *            the status file is written while it runs and is "not running"
- *            after it.
+ *            after it, also while another program holds the folder's lock; a
+ *            start that fails after storage.db was opened (the port is taken)
+ *            is a failure, not a success.
  *  nooutput  every action through the function interface with a callback:
  *            init, status, consent (judge, prepare with a wrong chain, sign),
  *            run start/stop, and check against nodes that do not answer
@@ -78,16 +87,24 @@
  *  - Loopback hides NAT; the host's own cases are test_light_storage_host's.
  *
  * ── THE SINGLE LINE THAT BREAKS EACH CASE ───────────────────────────────
- *  say      light_vfprintf: drop the `atomic_load(&g_light_quiet)` test.
- *  init     nlcmd_init: `if (ks == 0)` to `if (ks != 1)` (a half key is made new).
+ *  say      light_vfprintf: drop the `atomic_load(&g_light_quiet)` test; or
+ *           `(size_t)n >= cap - len` to `0` (the length runs past the buffer);
+ *           or `if (!end)` to `if (0)` (every piece is its own log entry).
+ *  init     nlcmd_init: `if (ks == 0)` to `if (ks != 1)` (a half key is made new);
+ *           or drop the nodus_fs_rmdir line (a stray copy is not refused).
  *  consent  nlcmd_consent_judge: drop the `in->registered == 1` line; or
- *           nlcmd_consent_sign: drop the `age > NLCMD_PLAN_MAX_S` test.
+ *           nlcmd_consent_sign: drop the `age > NLCMD_PLAN_MAX_S` test, or
+ *           the comparison with plan->node_fp_hex.
+ *  args     tx_cfg_make: `need_nodes != 0` to `false` for allow_trust.
  *  status   nlcmd_status_read: drop the `age_s <= NLCMD_STATUS_STALE_S` test;
  *           write_replace: write straight into the final name.
  *  run      chain_main: free the host before joining it (crash under ASan or
  *           TSan); host_main: drop the `interrupted` block (the blocked refresh
  *           takes its 30 s); chain_loop: drop the `NLS_ST_TRUST_EXPIRED` call.
  *           chain_loop: drop `!r->trust_expired` at the refresh (the loop spins).
+ *           chain_main: drop the last nlcmd_status_write (another program's lock
+ *           reads as "running"); run_create: drop `rc = NLCMD_E_START;` after
+ *           the database (a start that failed is reported as done).
  *  nonet    core_take_auto_root: drop the on_wait call (the status file never
  *           says "no network"); start_real's clearing of the stop flag moved
  *           into rs_open (a stop that comes at once is lost).
@@ -263,6 +280,27 @@ static int t_say(void)
     b = slurp(path, &n);
     CHECK(b != NULL && n == 0, "quiet: nothing reaches stdout");
     free(b);
+    {   /* longer than the buffer of a log line: cut, not read past its end */
+        char big[2001];
+
+        memset(big, 'x', sizeof(big) - 1);
+        big[sizeof(big) - 1] = '\0';
+        light_set_quiet(1);
+        CHECK(light_printf("%s\n", big) > 0, "a long line goes to the log");
+        CHECK(g_light_line.len == 0, "nothing of it stays for the next line");
+        /* a line printed in pieces (print_hex) is ONE log entry */
+        (void)light_printf("hash ");
+        (void)light_printf("%02x", 0x7c);
+        (void)light_printf("%02x", 0x8b);
+        CHECK(g_light_line.len == 9 &&
+              strcmp(g_light_line.text, "hash 7c8b") == 0,
+              "the pieces of a line are collected");
+        (void)light_printf("\n");
+        CHECK(g_light_line.len == 0 &&
+              strcmp(g_light_line.text, "hash 7c8b") == 0,
+              "the end of the line sends it as one entry");
+        light_set_quiet(0);
+    }
     return 0;
 }
 
@@ -318,6 +356,34 @@ static int t_init(void)
         keysnap_free(&s2);
     }
     keysnap_free(&s1);
+
+    /* no key, and something else: refused, and it stays. Empty: used. */
+    for (int what = 0; what < 3; what++) {
+        char name[32], stray[700];
+        int  fd;
+
+        snprintf(name, sizeof(name), "init-stray%d", what);
+        new_dir(dir, sizeof(dir), name);
+        snprintf(p, sizeof(p), "%s/identity", dir);
+        CHECK(qgp_platform_mkdir(p) == 0, "mkdir identity");
+        snprintf(stray, sizeof(stray), what == 1 ? "%s/backup" : "%s/nodus.sk.bak", p);
+        if (what == 1) CHECK(qgp_platform_mkdir(stray) == 0, "a folder in it");
+        if (what == 2) {
+            fd = nodus_fs_open_write_trunc(stray);
+            CHECK(fd >= 0, "a copy under another name");
+            nodus_fs_close(fd);
+        }
+        cfg_for(&cfg, dir, g_chain_a);
+        rc = nlcmd_init(&cfg, &in);
+        if (what == 0) {
+            CHECK(rc == NLCMD_OK && in.key_created, "an empty folder is used");
+        } else {
+            CHECK(rc == NLCMD_E_KEY_INCOMPLETE && nodus_fs_exists(stray),
+                  "refused, and what lay there still lies there");
+            snprintf(p, sizeof(p), "%s/storage.db", dir);
+            CHECK(!nodus_fs_exists(p), "nothing was created");
+        }
+    }
 
     /* half a key folder */
     new_dir(dir, sizeof(dir), "init2");
@@ -448,6 +514,10 @@ static int t_consent(void)
     plan.expiry = 1500;
     plan.tip = 1000;
     plan.prepared_unix = wall_unix();
+    memset(plan.node_fp_hex, 'a', 128);
+    CHECK(nlcmd_consent_sign(&cfg, &plan, &text, &tl) == NLCMD_E_KEY_CHANGED &&
+          text == NULL, "another key than the one that was checked: not signed");
+    snprintf(plan.node_fp_hex, sizeof(plan.node_fp_hex), "%s", init.fingerprint);
     CHECK(nlcmd_consent_sign(&cfg, &plan, &text, &tl) == NLCMD_OK, "signed");
     CHECK(text != NULL && tl > 0, "a text");
 
@@ -532,6 +602,63 @@ static int t_consent(void)
         CHECK(nlcmd_consent_prepare(&cfg, "garbage", &plan) == NLCMD_E_CODE,
               "no code");
     }
+    return 0;
+}
+
+/* ── the arguments ───────────────────────────────────────────────────── */
+
+/* `storage <sub> --data <dir> ...`: the exit code, and what it said. */
+static int args_run(const char *sub, const char *dir, const char *o1,
+                    const char *v1, const char *o2, const char *v2, char *said,
+                    size_t cap)
+{
+    char  *av[10];
+    char   path[300];
+    int    ac = 0, saved, rc;
+    size_t n = 0;
+    uint8_t *b;
+
+    av[ac++] = (char *)"nodus-light";
+    av[ac++] = (char *)"storage";
+    av[ac++] = (char *)sub;
+    av[ac++] = (char *)"--data";
+    av[ac++] = (char *)dir;
+    if (o1) { av[ac++] = (char *)o1; av[ac++] = (char *)v1; }
+    if (o2) { av[ac++] = (char *)o2; av[ac++] = (char *)v2; }
+    av[ac] = NULL;
+    snprintf(path, sizeof(path), "%s/args.err", g_root);
+    if (capture_start(path, 2, &saved) != 0) return -1;
+    rc = nlcmd_text_main(ac, av, NULL);
+    fflush(stderr);
+    capture_stop(2, saved);
+    b = slurp(path, &n);
+    if (n >= cap) n = cap - 1;
+    if (b != NULL) memcpy(said, b, n);
+    said[b != NULL ? n : 0] = '\0';
+    free(b);
+    return rc;
+}
+
+static int t_args(void)
+{
+    static const char *const with[3] = { "check", "consent", "run" };
+    char dir[300], said[4096];
+
+    snprintf(g_ctx, sizeof(g_ctx), "args");
+    /* a folder that does not exist: no log file of its own, nothing started */
+    snprintf(dir, sizeof(dir), "%s/args-none", g_root);
+    for (size_t i = 0; i < 3; i++) {
+        CHECK(args_run(with[i], dir, "--trust-height", "5", NULL, NULL, said,
+                       sizeof(said)) == 2 &&
+              strstr(said, "go together") != NULL, "one without the other");
+        CHECK(args_run(with[i], dir, "--trust-height", "5", "--trust-hash", "zz",
+                       said, sizeof(said)) == 2 &&
+              strstr(said, "128 hex") != NULL, "a hash that is none");
+    }
+    CHECK(args_run("status", dir, "--trust-height", "5", NULL, NULL, said,
+                   sizeof(said)) == 2 &&
+          strstr(said, "unknown or incomplete option") != NULL,
+          "status takes no starting block");
     return 0;
 }
 
@@ -1117,6 +1244,42 @@ static int t_run(void)
         nlcmd_run_free(r);
         CHECK(nlcmd_status_read(&cfg, &st) == NLCMD_E_NOT_RUNNING,
               "after the stop: not running");
+        {   /* another program (`nodus-light run`) on the same folder */
+            intptr_t lk = qgp_platform_acquire_identity_lock(dir);
+
+            CHECK(lk >= 0, "the folder is free");
+            CHECK(nlcmd_status_read(&cfg, &st) == NLCMD_E_NOT_RUNNING,
+                  "its lock is not this role running");
+            qgp_platform_release_identity_lock(lk);
+        }
+    }
+
+    /* the port is taken: a failure, and it says so */
+    snprintf(g_ctx, sizeof(g_ctx), "run port taken");
+    {
+        char        dir2[300];
+        nlcmd_cfg_t c1 = cfg, c2;
+        script_t    sc2;
+        nlcmd_src_t src2;
+        nlcmd_run_t *r2;
+
+        c1.listen_port = 24004;
+        new_dir(dir2, sizeof(dir2), "run2");
+        cfg_local(&c2, dir2);
+        c2.listen_port = c1.listen_port;
+        CHECK(nlcmd_init(&c2, &init) == NLCMD_OK, "init");
+        memset(&sc, 0, sizeof(sc));
+        src_make(&src, &sc, 0);
+        r = nlcmd_run_start_with(&c1, &src, NULL, &rc);
+        CHECK(r != NULL && rc == NLCMD_OK, "the first one has the port");
+        memset(&sc2, 0, sizeof(sc2));
+        src_make(&src2, &sc2, 0);
+        r2 = nlcmd_run_start_with(&c2, &src2, NULL, &rc);
+        CHECK(r2 == NULL && rc == NLCMD_E_START && nlcmd_exit_code(rc) != 0,
+              "the second one could not be started");
+        nlcmd_run_stop(r);
+        (void)nlcmd_run_wait(r);
+        nlcmd_run_free(r);
     }
     return 0;
 }
@@ -1260,6 +1423,7 @@ static int t_nooutput(void)
     pthread_t     th;
     later_t       later;
     char          hex[129], ch[65], code[400];
+    nlcmd_rc_t    signed_rc;
 
     snprintf(g_ctx, sizeof(g_ctx), "nooutput");
     new_dir(dir, sizeof(dir), "quiet1");
@@ -1286,6 +1450,20 @@ static int t_nooutput(void)
     memset(ch, 'd', 64); ch[64] = '\0';
     snprintf(code, sizeof(code), "nodus-consent-v1:storage:%s:100:%s", hex, ch);
     (void)nlcmd_consent_prepare(&cfg, code, &plan);
+    {
+        char  *text = NULL;
+        size_t tl = 0;
+
+        memset(&plan, 0, sizeof(plan));
+        memcpy(plan.chain32, cfg.chain_id, 32);
+        plan.expiry = 1500;
+        plan.tip = 1000;
+        plan.prepared_unix = wall_unix();
+        snprintf(plan.node_fp_hex, sizeof(plan.node_fp_hex), "%s",
+                 init.fingerprint);
+        signed_rc = nlcmd_consent_sign(&cfg, &plan, &text, &tl);
+        free(text);
+    }
     memset(&sc, 0, sizeof(sc));
     src_make(&src, &sc, 0);
     r = nlcmd_run_start_with(&cfg, &src, NULL, &rc);
@@ -1331,6 +1509,7 @@ static int t_nooutput(void)
     free(b1);
     free(b2);
     CHECK(rc == NLCMD_STOPPED, "check stopped by the flag");
+    CHECK(signed_rc == NLCMD_OK, "and a consent was signed");
     CHECK(atomic_load(&ev.n) >= 2, "the events arrived");
     return 0;
 }
@@ -1365,6 +1544,7 @@ int main(void)
     if (t_say() != 0) goto out;
     if (t_init() != 0) goto out;
     if (t_consent() != 0) goto out;
+    if (t_args() != 0) goto out;
     if (t_texts() != 0) goto out;
     if (t_status() != 0) goto out;
     if (t_run() != 0) goto out;

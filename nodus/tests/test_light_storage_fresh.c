@@ -11,7 +11,7 @@
  * MAX = NODUS_SPAN_MAX_BLOCKS = P + 2E; 17 280 / 18 720 in production, 360 /
  * 390 at epoch length 15), block 2P + 1 carrying the REAL signed commit of
  * 2P. The "host" is this file: the rows of nlsb_cfg_t (send, close, peers,
- * light block, report, refuse_file, the lock) are plain functions over fake
+ * light block, report, the lock) are plain functions over fake
  * 0x40 peers that answer from the chain in the real message encoding; the
  * chain thread's part of the hub (nls_lb_take / nls_lb_done) is a function
  * called once per round; the time is a counter (100 ms a round, advanced by
@@ -44,8 +44,8 @@
  *           in build_step → the dead-lock flag. Falsely: a hash source that
  *           takes no lock (this one does, and flags a re-entry).
  *  mismatch the same built file, a context that publishes another root:
- *           never recorded, the host's refuse_file row is called with both
- *           roots, no second build, claims 0. Break: `== 0` to `!= 0` on the
+ *           never recorded, the file stays where it is (deletion is the host's
+ *           alone), no second build, claims 0. Break: `== 0` to `!= 0` on the
  *           memcmp in record_one.
  *  spans    spans of exactly E, three in a row (E each), and a complete file
  *           of ONE block resumed at the start: hashes of every height are in
@@ -243,9 +243,6 @@ typedef struct {
     int           hub_fail_left;    /* requests that fail */
     unsigned      hub_requests;
     unsigned      reports[8];
-    unsigned      refused_calls;
-    uint64_t      refused_k;
-    uint8_t       ref_built[64], ref_pub[64];
     unsigned      sends;
     int           locked, dead;
     uint32_t      replay_blocks;    /* 0 = the plan's number */
@@ -393,15 +390,6 @@ static void row_report(void *u, nlsb_rep_t what, uint64_t h) {
     if ((unsigned)what < 8) t->reports[what]++;
 }
 
-static void row_refuse(void *u, uint64_t k, const uint8_t built[64],
-                       const uint8_t pub[64]) {
-    th_t *t = u;
-    t->refused_calls++;
-    t->refused_k = k;
-    memcpy(t->ref_built, built, 64);
-    memcpy(t->ref_pub, pub, 64);
-}
-
 static void row_lock(void *u) {
     th_t *t = u;
     if (++t->locked > 1) t->dead = 1;
@@ -495,7 +483,6 @@ static int th_new_fresh(th_t *t) {
     cfg.rows.peers = row_peers;
     cfg.rows.light_block = row_light_block;
     cfg.rows.report = row_report;
-    cfg.rows.refuse_file = row_refuse;
     cfg.replay_blocks = t->replay_blocks;
     t->f = nlsb_new(&cfg);
     return t->f ? 0 : -1;
@@ -760,7 +747,7 @@ static int t_first(void) {
     CHECK(nodus_sdb_get_file(t.db, 2, got) == NODUS_SDB_OK && !memcmp(got, root, 64),
           "recorded with the published root");
     nlsb_stats(t.f, &st);
-    CHECK(st.files_refused == 0 && t.refused_calls == 0, "nothing refused");
+    CHECK(st.files_refused == 0, "nothing refused");
     CHECK(!t.dead, "no dead-lock flag");
     /* the span file is kept for the cases that need a complete file */
     span_file(t.dir, BIG_LOW, BIG_HIGH, src, sizeof(src));
@@ -788,9 +775,8 @@ static int t_mismatch(void) {
     nlsb_stats(t.f, &st);
     CHECK(st.recorded == 0 && nodus_sdb_get_file(t.db, 2, got) == NODUS_SDB_NONE,
           "a different published root: not recorded");
-    CHECK(st.files_refused == 1 && t.refused_calls == 1 && t.refused_k == 2 &&
-          !memcmp(t.ref_built, root, 64) && !memcmp(t.ref_pub, wrong, 64),
-          "the host is told, with both roots");
+    CHECK(st.files_refused == 1 && nodus_seg_held(t.dir, 2) == 1,
+          "counted; the file is not deleted");
     CHECK(nlsb_claims(t.f, 2) == 0, "no claim on a refused period");
     run_rounds(&t, 300);
     nlsb_stats(t.f, &st);

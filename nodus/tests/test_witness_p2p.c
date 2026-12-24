@@ -122,7 +122,10 @@
  *       from offset 0; a request left unanswered for an interval
  *       excludes its source, and with every connected peer excluded the
  *       ring is cleared and a source chosen again; a whole bundle that
- *       fails at adopt excludes its source.
+ *       fails at adopt excludes its source. Before all that: a connected
+ *       peer that does not list 0x70 is never the source, also when the
+ *       cursor names it first (break: drop the peer_has_channel test in
+ *       join_pick_source).
  *  (2f) 0x70 OUTSTANDING REQUEST / PER-REQUESTER GATE (red-team H2),
  *       run before (2e): a response is taken only from the peer asked,
  *       for the offset asked, once; a newer request replaces the older;
@@ -795,6 +798,21 @@ typedef struct {
     nodus_witness_p2p_t *p;
     const char *id1, *id2;
 } pair2_t;
+
+/* The byte of `ch` in p's copy of the NodeInfo of the connected peer `id`
+ * (writable: the test edits what the peer advertised), or NULL. */
+static uint8_t *listed_channel(const nodus_witness_p2p_t *p, const char *id,
+                               uint8_t ch) {
+    cmt_p2p_peer_t *peer = cmt_p2p_peer_set_get(
+        cmt_p2p_switch_peers(nodus_witness_p2p_switch((nodus_witness_p2p_t *)p)), id);
+    size_t n = 0;
+    const uint8_t *c;
+    if (peer == NULL) return NULL;
+    c = cmt_p2p_node_info_get(cmt_p2p_peer_node_info(peer), CMT_P2P_NI_CHANNELS, &n);
+    for (size_t i = 0; i < n; i++)
+        if (c[i] == ch) return (uint8_t *)&c[i];
+    return NULL;
+}
 
 static bool pred_has_both(void *ctx) {
     pair2_t *x = (pair2_t *)ctx;
@@ -1552,6 +1570,26 @@ static int part2_storage(gfx_t *g, nodus_witness_p2p_t *B, int nb) {
           nodus_witness_p2p_is_validator_bonded(B, id1),
           "(2a''') storage-only members are NOT validator-bonded; key 1 "
           "(a validator and an S(H) member) stays validator-bonded");
+    CHECK(nodus_witness_p2p_is_storage_member(B, idc) &&
+          nodus_witness_p2p_is_storage_member(B, idd) &&
+          nodus_witness_p2p_is_storage_member(B, ids) &&
+          nodus_witness_p2p_is_storage_member(B, id1),
+          "(2a''') every member of S(H) and S(H - E) is a storage member, key "
+          "1, a validator too, among them (it asks for its own check)");
+    {
+        int n_sto = 0;
+
+        for (int i = 0; i < nodus_witness_p2p_bonded_count(B); i++) {
+            char bid[CMT_P2P_ID_CAP];
+
+            CHECK(nodus_witness_p2p_bonded_at(B, i, bid, NULL),
+                  "(2a''') bonded_at inside the set");
+            n_sto += nodus_witness_p2p_is_storage_member(B, bid) ? 1 : 0;
+        }
+        CHECK(n_sto == 4 && !nodus_witness_p2p_is_storage_member(B, idr) &&
+              !nodus_witness_p2p_is_storage_member(B, idq),
+              "(2a''') and nobody else: no other validator, no key in neither set");
+    }
     {
         /* the roster's view: the full set filtered by the validator flag */
         int n_val = 0, n_all = nodus_witness_p2p_bonded_count(B);
@@ -1877,6 +1915,35 @@ static int part2(void) {
             r.offset = 0;
             r.chunk = junk;
             r.chunk_len = (uint32_t)sizeof(junk);
+
+            /* a connected peer that does not list 0x70 (a light storage
+             * node) is never the source; the one the cursor names first is
+             * made one here, in J's copy of its NodeInfo */
+            {
+                char at0[CMT_P2P_ID_CAP], at1[CMT_P2P_ID_CAP];
+                uint8_t *c0, *c1;
+
+                CHECK(nodus_witness_p2p_peer_id_at(wJ->p2p, 0, at0) &&
+                      nodus_witness_p2p_peer_id_at(wJ->p2p, 1, at1) &&
+                      wJ->v2_join.peer_rr == 0, "(2g) the two peers, in order");
+                c0 = listed_channel(wJ->p2p, at0, NODUS_P2P_CH_GBUNDLE);
+                c1 = listed_channel(wJ->p2p, at1, NODUS_P2P_CH_GBUNDLE);
+                CHECK(c0 != NULL && c1 != NULL, "(2g) both list 0x70");
+                *c0 = *c1 = 0x7F;
+                wJ->v2_join.last_req_ms = 0;
+                nodus_witness_v2_join_tick(wJ);
+                CHECK(wJ->v2_join.src[0] == '\0' && !wJ->v2_join.awaiting,
+                      "(2g) nobody serves the bundle: nobody is asked");
+                *c1 = NODUS_P2P_CH_GBUNDLE;
+                wJ->v2_join.last_req_ms = 0;
+                nodus_witness_v2_join_tick(wJ);
+                CHECK(strcmp(wJ->v2_join.src, at1) == 0 && wJ->v2_join.awaiting,
+                      "(2g) the peer that serves it is asked");
+                *c0 = NODUS_P2P_CH_GBUNDLE;
+            }
+            wJ->v2_join.src[0] = '\0';
+            wJ->v2_join.awaiting = false;
+            wJ->v2_join.peer_rr = 0;
 
             wJ->v2_join.last_req_ms = 0;
             nodus_witness_v2_join_tick(wJ);

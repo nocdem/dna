@@ -17,6 +17,7 @@ typedef struct {
     int64_t first_ns, last_ns;
     uint64_t round;           /* 0 = never included in a proof            */
     int      picked;          /* inside nls_askers_pick only               */
+    unsigned left_out;        /* proofs in a row that left its row out     */
 } asker_t;
 
 typedef struct {
@@ -268,6 +269,7 @@ void nls_request_asker(nls_t *hub, const uint8_t fp[64], int64_t now_ns) {
         a->first_ns = a->last_ns = now_ns;
         a->round = 0;
         a->picked = 0;
+        a->left_out = 0;
     }
     pthread_mutex_unlock(&hub->mu);
 }
@@ -322,7 +324,23 @@ void nls_askers_included(nls_t *hub, const uint8_t (*fps)[64], size_t n,
     pthread_mutex_lock(&hub->mu);
     for (size_t i = 0; i < n; i++) {
         asker_t *a = asker_find(hub, fps[i]);
-        if (a) a->round = round;
+        if (a) {
+            a->round = round;
+            a->left_out = 0;
+        }
+    }
+    pthread_mutex_unlock(&hub->mu);
+}
+
+void nls_askers_left_out(nls_t *hub, const uint8_t (*fps)[64], size_t n,
+                         uint64_t round) {
+    pthread_mutex_lock(&hub->mu);
+    for (size_t i = 0; i < n; i++) {
+        asker_t *a = asker_find(hub, fps[i]);
+        if (a && ++a->left_out >= NLS_ASKER_TRIES) {
+            a->round = round;
+            a->left_out = 0;
+        }
     }
     pthread_mutex_unlock(&hub->mu);
 }
@@ -531,7 +549,7 @@ const char *nls_state_text(nls_state_t s) {
     case NLS_ST_SKIPPED:         return "skipped, waiting for placement";
     case NLS_ST_STATUS_UNKNOWN:  return "status unknown: a node left the "
                                         "registry row out";
-    case NLS_ST_DISK:            return "disk full or a write error";
+    case NLS_ST_DISK:            return "storage.db cannot be opened";
     case NLS_ST_OTHER_CHAIN:     return "this directory belongs to another "
                                         "chain";
     case NLS_ST_NEWER_DIRECTORY: return "this directory was written by a "
@@ -555,6 +573,7 @@ void nls_status_update(nls_t *hub, const nls_status_t *s) {
     hub->st.refreshes = s->refreshes;
     hub->st.refresh_failures = s->refresh_failures;
     hub->st.last_refresh_ns = s->last_refresh_ns;
+    hub->st.db_failed = s->db_failed;
     memcpy(hub->st.last_refusal, s->last_refusal, sizeof(hub->st.last_refusal));
     hub->st.last_refusal[sizeof(hub->st.last_refusal) - 1] = '\0';
     pthread_mutex_unlock(&hub->mu);

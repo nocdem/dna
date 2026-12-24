@@ -525,6 +525,13 @@ bool cmt_p2p_peer_send(cmt_p2p_peer_t *p, uint8_t ch_id,
     return cmt_p2p_mconn_send(&p->mconn, ch_id, msg, len);
 }
 
+void cmt_p2p_peer_flush_soon(cmt_p2p_peer_t *p)
+{
+    if (cmt_p2p_peer_is_running(p)) {
+        cmt_p2p_mconn_flush_soon(&p->mconn);
+    }
+}
+
 /* peer.go:355-360 CanSend */
 bool cmt_p2p_peer_can_send(const cmt_p2p_peer_t *p, uint8_t ch_id)
 {

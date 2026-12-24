@@ -145,13 +145,21 @@ typedef struct {
     int64_t t;
 } peer_time_t;
 
+/* The dials of one member in one epoch: all of them, and those to each
+ * recorded address. An address that comes back after another one keeps its
+ * count; there are never more addresses than dials. */
+typedef struct {
+    cmt_p2p_ip_t  ip;
+    uint16_t      port;
+    int           cnt;
+} quota_addr_t;
+
 typedef struct {
     char          peer[CMT_P2P_ID_CAP];
     uint64_t      epoch;
     int           total;
-    cmt_p2p_ip_t  ip;
-    uint16_t      port;
-    int           addr_cnt;
+    quota_addr_t  addr[NODUS_P2P_REACH_DIALS_PER_MEMBER];
+    int           n_addr;
     int64_t       used;           /* recency, for replacement                */
 } quota_t;
 
@@ -331,6 +339,7 @@ static void push_event(nodus_p2p_reach_t *r, nodus_p2p_reach_role_t role,
 static void svc_checker_done(nodus_p2p_reach_t *r, const cmt_p2p_netaddr_t *addr,
                              nodus_p2p_reach_code_t code);
 static void svc_asker_done(nodus_p2p_reach_t *r, const char *checker,
+                           const uint8_t token[NODUS_P2P_REACH_TOKEN_LEN],
                            nodus_p2p_reach_code_t code);
 
 /* End an entry: its event, its connection, its place. The asker's window
@@ -362,9 +371,9 @@ static void finish(nodus_p2p_reach_t *r, entry_t *e, nodus_p2p_reach_code_t code
             if (code == NODUS_P2P_REACH_REACHED) {
                 w->open = false;
             }
-        }
-        if (r->svc) {
-            svc_asker_done(r, e->peer, code);
+            if (r->svc) {      /* the window's token names the request */
+                svc_asker_done(r, e->peer, w->token, code);
+            }
         }
     } else if (r->svc) {
         svc_checker_done(r, &e->addr, code);
@@ -596,7 +605,13 @@ int nodus_p2p_reach_enable(nodus_p2p_host_t *h, const nodus_p2p_reach_cfg_t *cfg
     tc.node_info = h->ni;
     cmt_p2p_mconn_p2p_default_config(&tc.mconn);
     tc.max_num_inbound_peers = pool;
-    tc.allow_duplicate_ip = false;
+    /* This transport carries the checks of BOTH directions. Two nodes that
+     * check each other at the same time have two connections of one IP here;
+     * the reference's filter would end one of them and an open port would be
+     * reported closed. One per IP and direction is kept by the pool itself:
+     * nodus_p2p_reach_dial (one dial in progress per IP) and the windows (one
+     * per IP, used by one connection at a time). */
+    tc.allow_duplicate_ip = true;
     tc.handshake_timeout_ns = h->cfg.handshake_timeout_ms * CMT_P2P_MCONN_NS_PER_MS;
     tc.dial_timeout_ns = h->cfg.dial_timeout_ms * CMT_P2P_MCONN_NS_PER_MS;
     tc.reach_mode = true;
@@ -1487,7 +1502,9 @@ static int svc_on_record_request(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
     }
     pt->t = now;
     id_hex(m->fp, id);
-    if (r->h->book != NULL) {
+    /* plan 6.3: an eligible peer asks. Anyone else is told "not found", so
+     * that it does not wait for an answer. */
+    if (r->h->book != NULL && (is_member(r, peer) || is_checker_id(r, peer))) {
         rec = cmt_p2p_addrbook_record(r->h->book, id, NULL);
     }
     (void)svc_send(r, peer, b, nodus_reach_enc_record_answer(b, m->fp, rec));
@@ -1898,14 +1915,79 @@ int nodus_p2p_reach_ask_record(nodus_p2p_host_t *h, const char *peer_id,
 
 /* ── what the pool reports to the service ───────────────────────────── */
 
-/* The asker's own listener saw this checker's connection end. */
+/* The asker's own listener saw this checker's connection end. It confirms the
+ * request whose id the check carried and no other: the check of a request that
+ * was replaced meanwhile says nothing about the new one, which may name
+ * another address. */
 static void svc_asker_done(nodus_p2p_reach_t *r, const char *checker,
+                           const uint8_t token[NODUS_P2P_REACH_TOKEN_LEN],
                            nodus_p2p_reach_code_t code)
 {
     ask_t *a = ask_of(r, checker);
+    uint8_t own[NODUS_REACH_DIALBACK_LEN];
 
-    if (a != NULL && !a->closed && code == NODUS_P2P_REACH_REACHED) {
+    if (a == NULL || a->closed || code != NODUS_P2P_REACH_REACHED) {
+        return;
+    }
+    nodus_reach_dialback(own, a->id);
+    if (memcmp(own, token, sizeof(own)) == 0) {
         a->confirmed = true;
+    }
+}
+
+/* The count of the request's address, NULL when it was not dialed yet. */
+static quota_addr_t *quota_addr(quota_t *qt, const req_t *q)
+{
+    int i;
+
+    for (i = 0; i < qt->n_addr; i++) {
+        if (qt->addr[i].port == q->dport && cmt_p2p_ip_equal(&qt->addr[i].ip, &q->dip)) {
+            return &qt->addr[i];
+        }
+    }
+    return NULL;
+}
+
+/* May this member's request be dialed (again) in its epoch? Six dials for one
+ * member, three for one RECORDED address (plan 5.8). A stranger has no such
+ * count: it is served once in 60 s. */
+static bool quota_left(quota_t *qt, const req_t *q)
+{
+    const quota_addr_t *a;
+
+    if (qt == NULL) {
+        return true;
+    }
+    if (qt->total >= NODUS_P2P_REACH_DIALS_PER_MEMBER) {
+        return false;
+    }
+    if (q->mode != NODUS_REACH_MODE_RECORD) {
+        return true;
+    }
+    a = quota_addr(qt, q);
+    return a == NULL || a->cnt < NODUS_P2P_REACH_DIALS_PER_ADDR;
+}
+
+static void quota_count(quota_t *qt, const req_t *q)
+{
+    quota_addr_t *a;
+
+    if (qt == NULL) {
+        return;
+    }
+    qt->total++;
+    if (q->mode != NODUS_REACH_MODE_RECORD) {
+        return;
+    }
+    a = quota_addr(qt, q);
+    if (a == NULL && qt->n_addr < NODUS_P2P_REACH_DIALS_PER_MEMBER) {
+        a = &qt->addr[qt->n_addr++];
+        a->ip = q->dip;
+        a->port = q->dport;
+        a->cnt = 0;
+    }
+    if (a != NULL) {
+        a->cnt++;
     }
 }
 
@@ -1942,49 +2024,14 @@ static void svc_checker_done(nodus_p2p_reach_t *r, const cmt_p2p_netaddr_t *addr
         qt = q->member ? quota_get(r, q->peer, q->epoch) : NULL;
         if (qt != NULL && (code == NODUS_P2P_REACH_NO_CONNECTION ||
              code == NODUS_P2P_REACH_OTHER_IDENTITY) &&
-            repeat_distance(r) != 0 && qt->total < NODUS_P2P_REACH_DIALS_PER_MEMBER &&
-            qt->addr_cnt < NODUS_P2P_REACH_DIALS_PER_ADDR && q->mode == NODUS_REACH_MODE_RECORD) {
+            repeat_distance(r) != 0 && quota_left(qt, q) &&
+            q->mode == NODUS_REACH_MODE_RECORD) {
             q->st = R_REPEAT;
             q->repeat_at = cur_height(r) + repeat_distance(r);
         } else {
             q->st = R_DONE;
         }
         return;
-    }
-}
-
-/* May this member's request be dialed again in its epoch? Six dials for one
- * member, three for one RECORDED address (plan 5.8). A stranger has no such
- * count: it is served once in 60 s. */
-static bool quota_left(const quota_t *qt, const req_t *q)
-{
-    if (qt == NULL) {
-        return true;
-    }
-    if (qt->total >= NODUS_P2P_REACH_DIALS_PER_MEMBER) {
-        return false;
-    }
-    return q->mode != NODUS_REACH_MODE_RECORD || qt->addr_cnt == 0 ||
-           !cmt_p2p_ip_equal(&qt->ip, &q->dip) || qt->port != q->dport ||
-           qt->addr_cnt < NODUS_P2P_REACH_DIALS_PER_ADDR;
-}
-
-static void quota_count(quota_t *qt, const req_t *q)
-{
-    if (qt == NULL) {
-        return;
-    }
-    qt->total++;
-    if (q->mode != NODUS_REACH_MODE_RECORD) {
-        return;
-    }
-    if (qt->addr_cnt > 0 && cmt_p2p_ip_equal(&qt->ip, &q->dip) &&
-        qt->port == q->dport) {
-        qt->addr_cnt++;
-    } else {
-        qt->ip = q->dip;
-        qt->port = q->dport;
-        qt->addr_cnt = 1;
     }
 }
 
@@ -2048,6 +2095,20 @@ static int resolve_record(nodus_p2p_reach_t *r, req_t *q)
     return 0;
 }
 
+/* Is a dial for a request of this peer under way (a replaced one counts)? */
+static bool dial_of_peer(const nodus_p2p_reach_t *r, const char *peer)
+{
+    int i;
+
+    for (i = 0; i < r->nreq; i++) {
+        if (r->reqs[i].used && r->reqs[i].st == R_DIALING &&
+            strcmp(r->reqs[i].peer, peer) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void svc_tick(nodus_p2p_reach_t *r, int64_t now)
 {
     uint64_t epoch = cur_epoch(r), height = cur_height(r);
@@ -2059,7 +2120,12 @@ static void svc_tick(nodus_p2p_reach_t *r, int64_t now)
     for (i = 0; i < r->nreq; i++) {
         q = &r->reqs[i];
         q->skip = false;
-        if (!q->used || q->superseded || q->st == R_DONE) {
+        if (!q->used || q->st == R_DONE) {
+            continue;
+        }
+        if (q->superseded) {               /* nobody waits for it, but the dial */
+            dialing[q->member ? 1 : 0]++;  /* is on its way: it has its place   */
+            placed[q->member ? 1 : 0]++;
             continue;
         }
         /* the epoch ended: a request that had no turn is dropped (the node
@@ -2067,6 +2133,8 @@ static void svc_tick(nodus_p2p_reach_t *r, int64_t now)
         if (q->epoch != epoch) {
             if (q->st == R_DIALING) {
                 q->superseded = true;
+                dialing[q->member ? 1 : 0]++;
+                placed[q->member ? 1 : 0]++;
             } else {
                 q->st = R_DONE;
             }
@@ -2160,6 +2228,13 @@ static void svc_tick(nodus_p2p_reach_t *r, int64_t now)
     while ((q = oldest_in(r, R_QUEUED, placed)) != NULL) {
         uint8_t b[NODUS_REACH_LEN_NOTICE];
 
+        if (dial_of_peer(r, q->peer)) {
+            q->skip = true;        /* the dial of its older request is not over:
+                                      one at a time for one peer, or a node that
+                                      renames its address and asks again would
+                                      have several under way */
+            continue;
+        }
         if (q->mode == NODUS_REACH_MODE_RECORD) {
             int rc = resolve_record(r, q);
 

@@ -105,7 +105,7 @@ static const nlcmd_text_t k_texts[NLCMD_RC_COUNT] = {
         "The node needs its own key before it can be checked or run.",
         "Run `nodus-light storage init --data <folder>` first." },
     [NLCMD_E_KEY_INCOMPLETE] = {
-        "The folder `identity` holds a key that is not whole.",
+        "The folder `identity` holds something that is not one whole key.",
         "I did not touch it: replacing a key would lose the node it "
         "belongs to.",
         "If you have a backup of the folder `identity`, put it back. If this "
@@ -187,6 +187,11 @@ static const nlcmd_text_t k_texts[NLCMD_RC_COUNT] = {
         "The check is too old to sign on.",
         "The port may have closed since. Nothing was signed.",
         "Ask for the consent again." },
+    [NLCMD_E_KEY_CHANGED] = {
+        "The key in the folder `identity` is not the one that was checked.",
+        "Somebody replaced the key while the consent was being asked for. "
+        "Nothing was signed.",
+        "Ask for the consent again and look at the key it shows." },
     [NLCMD_E_SIGN] = {
         "Signing failed.",
         "Nothing was signed.", "Try again. If it keeps failing, check that "
@@ -238,7 +243,8 @@ int nlcmd_exit_code(nlcmd_rc_t rc)
     case NLCMD_E_TOO_FAR:
     case NLCMD_E_ALREADY_REGISTERED:
     case NLCMD_E_REG_UNKNOWN:
-    case NLCMD_E_PLAN_OLD:               return 5;
+    case NLCMD_E_PLAN_OLD:
+    case NLCMD_E_KEY_CHANGED:            return 5;
     case NLCMD_E_NOT_RUNNING:
     case NLCMD_E_NO_STATUS:              return 6;
     default:                             return 1;
@@ -444,6 +450,9 @@ nlcmd_rc_t nlcmd_init(const nlcmd_cfg_t *cfg, nlcmd_init_t *out)
         goto out;
     }
     ks = nodus_fs_exists(idir) ? nlcmd_key_folder_state(idir) : 0;
+    /* no key file: only an EMPTY folder gives way (the call refuses any other,
+     * and a file): what else lies there may be somebody's copy of a key */
+    if (ks == 0 && nodus_fs_exists(idir) && nodus_fs_rmdir(idir) != 0) ks = 2;
     if (ks == 2) { rc = NLCMD_E_KEY_INCOMPLETE; goto out; }
     if (nodus_fs_exists(dbp)) {
         act = nlsc_db_open(dbp, cfg->chain_id, &db);
@@ -473,10 +482,6 @@ nlcmd_rc_t nlcmd_init(const nlcmd_cfg_t *cfg, nlcmd_init_t *out)
             nlcmd_key_folder_state(tmpdir) != 1) {
             qgp_platform_rmdir_recursive(tmpdir);
             goto out;
-        }
-        if (nodus_fs_exists(idir)) {
-            /* an EMPTY folder `identity` (state 0): it holds nothing to lose */
-            qgp_platform_rmdir_recursive(idir);
         }
         if (nodus_fs_rename(tmpdir, idir) != 0) {
             qgp_platform_rmdir_recursive(tmpdir);
@@ -549,9 +554,8 @@ void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap)
         t = "Update required: the Nodus network has changed. Install the "
             "newest nodus-light.";
     } else if (s->trust_expired || s->state == NLS_ST_TRUST_EXPIRED) {
-        t = "The computer was off for a long time. The program is taking a "
-            "new starting point from the network; nothing is served until "
-            "then.";
+        t = "The computer was off for a long time and needs a new starting "
+            "point from the network; nothing is served until it has one.";
     } else if (s->disk_trouble || s->state == NLS_ST_DISK) {
         t = "Disk trouble: the disk is full or cannot be written. Free some "
             "space; files that are complete stay.";
@@ -573,9 +577,10 @@ void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap)
             "forward TCP port 4004 to this computer and allow the program in "
             "the Windows firewall.";
     } else if (s->skipped || s->state == NLS_ST_SKIPPED) {
-        t = "Skipped: the network passed over this node because its port was "
-            "closed too often. Keep the port open and wait; your files "
-            "stay.";
+        t = "Skipped: this node failed the network's checks several times in "
+            "a row, so it gets no files and no pay for now. The usual reason "
+            "is a closed port or a computer that was off. Keep the port open "
+            "and wait; your files stay.";
     } else {
         switch ((nls_state_t)s->state) {
         case NLS_ST_STARTING:
@@ -713,10 +718,11 @@ nlcmd_rc_t nlcmd_status_read(const nlcmd_cfg_t *cfg, nlcmd_state_t *out)
     }
     out->age_s = wall_unix() - out->written_unix;
     if (out->age_s < 0) out->age_s = 0;
-    /* running = written lately AND the folder is locked by a program: the
-     * lock is taken for an instant to see; the run's own retry covers it */
+    /* running = not signed off (`run` writes process number 0 when it ends),
+     * written lately AND the folder is locked by a program: the lock is taken
+     * for an instant to see; the run's own retry covers it */
     out->running = 0;
-    if (out->age_s <= (int64_t)NLCMD_STATUS_STALE_S) {
+    if (out->pid != 0 && out->age_s <= (int64_t)NLCMD_STATUS_STALE_S) {
         lk = qgp_platform_acquire_identity_lock(cfg->data_dir);
         if (lk >= 0) {
             qgp_platform_release_identity_lock(lk);   /* free: not running */
@@ -934,7 +940,8 @@ static void assemble_state(nlcmd_run_t *r, nlcmd_state_t *s)
     s->periods_of = st.periods_of;
     s->last_block = r->last_block;
     s->last_block_unix = r->last_block_unix;
-    s->disk_trouble = st.state == NLS_ST_DISK;
+    s->disk_trouble = st.state == NLS_ST_DISK || st.db_failed ||
+                      h.st.disk_error;
     s->update_required = st.state == NLS_ST_UPDATE_REQUIRED;
     s->skipped = st.state == NLS_ST_SKIPPED;
     s->locked = r->locked || st.state == NLS_ST_LOCKED;
@@ -1006,6 +1013,7 @@ static void run_pump(void *arg)
               s.last_block != r->last_written.last_block ||
               s.locked != r->last_written.locked ||
               s.no_network != r->last_written.no_network ||
+              s.disk_trouble != r->last_written.disk_trouble ||
               s.trust_expired != r->last_written.trust_expired;
     if (now < r->next_write_ns) return;
     if (changed || now - r->last_write_ns >= (int64_t)NLCMD_STATUS_EVERY_S *
@@ -1245,6 +1253,13 @@ static void *chain_main(void *arg)
     nlsc_free(r->chain);
     r->chain = NULL;
     if (r->src.close != NULL) r->src.close(r->src.user);
+    if (r->mode == R_RUN && r->last_written.valid) {      /* signed off */
+        nlcmd_state_t s = r->last_written;
+
+        s.written_unix = wall_unix();
+        s.pid = 0;
+        (void)nlcmd_status_write(r->cfg.data_dir, &s);
+    }
     atomic_store(&r->chain_done, 1);
     return NULL;
 }
@@ -1322,6 +1337,7 @@ static nlcmd_run_t *run_create(const nlcmd_cfg_t *cfg, const nlcmd_src_t *src,
         r->db_action = nlsc_db_open(r->db_path, cfg->chain_id, &db);
         rc = db_action_rc(r->db_action);
         if (rc != NLCMD_OK) goto fail;
+        rc = NLCMD_E_START;               /* what follows failed, if it did */
         r->dbw = nlsh_db_new(db, 1);
         if (r->dbw == NULL) { nodus_sdb_close(db); goto fail; }
         set_hub_state(r->hub, nlsc_db_state(r->db_action));
@@ -1507,6 +1523,8 @@ typedef struct {
     uint32_t          live;
     nodus_identity_t  id;
     nlcmd_cfg_t       cfg;
+    light_args_t      args;           /* the core's: a copy of cfg.args       */
+    int               own_root;       /* the operator gave the starting block */
     nls_t            *hub;
     void            (*pump)(void *);
     void             *pump_user;
@@ -1669,9 +1687,27 @@ static int rs_pinned_get(void *u, nlsh_pinned_t **out, size_t *n)
     return 0;
 }
 
+/* "<id>@<ip>:<4004 port>" of a node of the table whose key is `pk` (4004 = the
+ * 4001 port plus the default offset); left as it is when there is none. */
+static void pin_addr(nlsh_pinned_t *p, const light_node_t *nd,
+                     const uint8_t pk[NODUS_PK_BYTES])
+{
+    char id[CMT_P2P_ID_CAP];
+    char line[CMT_P2P_ID_CAP + NODUS_LIGHT_HOST_MAX + 16];
+
+    if (!ipv4_ok(nd->host) || cmt_p2p_pubkey_to_id(pk, id) != CMT_OK) return;
+    snprintf(line, sizeof(line), "%s@%s:%u", id, nd->host,
+             (unsigned)(nd->port + (NODUS_DEFAULT_WITNESS_PORT -
+                                    NODUS_DEFAULT_TCP_PORT)));
+    if (strlen(line) < sizeof(p->addr)) memcpy(p->addr, line, strlen(line) + 1);
+}
+
 /* Chain thread: the verified validators of the newest trusted block, each with
- * the address of the node of the table that has its pin (4004 = the 4001 port
- * plus the default offset). */
+ * the address of the node of the table that has its pin, and the nodes the
+ * user's list names (the compiled one or --node) that are no validators now: a
+ * full node outside the validator set has the blocks and checks a port as
+ * well. The key of such a node is the one its 4001 session proved, and only
+ * when it is the key the pin names; before its first session it is left out. */
 static void rs_pinned_refresh(rsrc_t *s)
 {
     cmt_light_client_error_t err;
@@ -1683,12 +1719,11 @@ static void rs_pinned_refresh(rsrc_t *s)
     if (cmt_light_client_trusted_light_block(s->core.c, 0, s->tmp, &err) !=
             CMT_OK || s->tmp->lb.validator_set == NULL) return;
     vs = s->tmp->lb.validator_set;
-    np = calloc(vs->validators_len ? vs->validators_len : 1, sizeof(*np));
+    np = calloc(vs->validators_len + s->core.n_pinned + 1u, sizeof(*np));
     if (np == NULL) return;
     for (size_t j = 0; j < vs->validators_len; j++) {
         const cmt_pb_public_key_t *k = &vs->validators[j].pub_key;
         uint8_t fp[64];
-        char    id[CMT_P2P_ID_CAP];
 
         if (!k->present || qgp_sha3_512(k->key, NODUS_PK_BYTES, fp) != 0)
             continue;
@@ -1699,17 +1734,26 @@ static void rs_pinned_refresh(rsrc_t *s)
 
             if (memcmp(nd->pin.bytes, fp, 64) != 0 || !ipv4_ok(nd->host))
                 continue;
-            if (cmt_p2p_pubkey_to_id(k->key, id) == CMT_OK) {
-                char line[CMT_P2P_ID_CAP + NODUS_LIGHT_HOST_MAX + 16];
-
-                snprintf(line, sizeof(line), "%s@%s:%u", id, nd->host,
-                         (unsigned)(nd->port + (NODUS_DEFAULT_WITNESS_PORT -
-                                                NODUS_DEFAULT_TCP_PORT)));
-                if (strlen(line) < sizeof(np[m].addr))
-                    memcpy(np[m].addr, line, strlen(line) + 1);
-            }
+            pin_addr(&np[m], nd, k->key);
             break;
         }
+        m++;
+    }
+    for (size_t i = 0; i < s->core.n_pinned && i < s->core.net.n; i++) {
+        const light_node_t *nd = &s->core.net.nodes[i];
+        nodus_pubkey_t      pk;
+        uint8_t             fp[64];
+        size_t              j = 0;
+
+        while (j < m && memcmp(np[j].fp, nd->pin.bytes, 64) != 0) j++;
+        if (j < m || !s->core.net.inited[i] ||
+            nodus_client_server_pubkey(&s->core.net.clients[i], &pk) != 0 ||
+            qgp_sha3_512(pk.bytes, NODUS_PK_BYTES, fp) != 0 ||
+            memcmp(fp, nd->pin.bytes, 64) != 0)
+            continue;                /* a validator, or not known (yet)       */
+        memcpy(np[m].fp, fp, 64);
+        memcpy(np[m].pk, pk.bytes, NODUS_PK_BYTES);
+        pin_addr(&np[m], nd, pk.bytes);
         m++;
     }
     pthread_mutex_lock(&s->mu);
@@ -2065,7 +2109,7 @@ static int rs_start(rsrc_t *s)
     int rc;
 
     memset(&s->core, 0, sizeof(s->core));
-    s->core.a = s->cfg.args;
+    s->core.a = &s->args;
     memcpy(s->core.chain_id, s->cfg.chain_id, 32);
     s->core.print_start = 0;
     s->core.refresh_first_ms = 0;
@@ -2081,6 +2125,10 @@ static int rs_start(rsrc_t *s)
     rc = light_core_open(&s->core, &s->id, 1);
     if (rc != LIGHT_CORE_OK) return rc;
     s->core_up = 1;
+    /* the store goes on from the operator's block: a later start of the same
+     * run must not go back to it (it may be past its 48 hours by then) */
+    s->args.have_trust_height = false;
+    s->args.trust_hash_hex = NULL;
     atomic_store(&s->net_n, s->core.net.n);
     rs_on_sessions(s);
     rs_pinned_refresh(s);
@@ -2172,8 +2220,16 @@ static int rs_update(void *u, nlcmd_upd_t *out)
 static int rs_reroot(void *u)
 {
     rsrc_t *s = u;
-    int rc = light_core_reroot(&s->core);
+    int rc;
 
+    if (s->own_root) {         /* K25-12: an own root is never replaced by the
+                                * nodes' word; the operator gives a new one   */
+        QGP_LOG_WARN(LOG_TAG, "the trusted block is older than 48 hours; it "
+                     "was given with --trust-height: start again with a new "
+                     "one");
+        return LIGHT_CORE_FAIL;
+    }
+    rc = light_core_reroot(&s->core);
     if (rc == LIGHT_CORE_OK) rs_pinned_refresh(s);
     return rc;
 }
@@ -2293,6 +2349,8 @@ static rsrc_t *rsrc_make(const nlcmd_cfg_t *cfg, nlcmd_src_t *src)
 
     if (s == NULL) return NULL;
     s->cfg = *cfg;
+    if (cfg->args != NULL) s->args = *cfg->args;
+    s->own_root = s->args.have_trust_height;
     pthread_mutex_init(&s->mu, NULL);
     pthread_mutex_init(&s->cut, NULL);
     memset(src, 0, sizeof(*src));
@@ -2580,8 +2638,11 @@ nlcmd_rc_t nlcmd_consent_prepare(const nlcmd_cfg_t *cfg, const char *code,
                                       NLCMD_BLOCK_SECONDS / 3600.0);
         if (plan->valid_hours < 1) plan->valid_hours = 1;
         snprintf(plan->address, sizeof(plan->address), "%s", chk.address);
-        if (load_node_key(cfg, &id) == NLCMD_OK)
-            hex_of(id.node_id.bytes, 64, plan->node_fp_hex);
+        /* the key that was checked is the one the runtime holds */
+        rc = load_node_key(cfg, &id);
+        if (rc == NLCMD_OK && memcmp(id.node_id.bytes, r->id.node_id.bytes,
+                                     64) != 0) rc = NLCMD_E_KEY_CHANGED;
+        if (rc == NLCMD_OK) hex_of(id.node_id.bytes, 64, plan->node_fp_hex);
         nodus_identity_clear(&id);
         plan->prepared_unix = wall_unix();
     }
@@ -2622,6 +2683,16 @@ nlcmd_rc_t nlcmd_consent_sign(const nlcmd_cfg_t *cfg,
     }
     rc = load_node_key(cfg, &id);
     if (rc != NLCMD_OK) goto out;
+    {   /* the folder was not locked while the user was asked: the key must be
+         * the one that was checked and shown */
+        char fp[129];
+
+        hex_of(id.node_id.bytes, 64, fp);
+        if (strcmp(fp, plan->node_fp_hex) != 0) {
+            rc = NLCMD_E_KEY_CHANGED;
+            goto out;
+        }
+    }
     last = (int64_t)plan->tip;
     lp = path_of(cfg->data_dir, "light.db");
     if (lp != NULL && nodus_fs_exists(lp) &&
@@ -2664,31 +2735,67 @@ out:
  * section are the user's, never the log's). */
 static FILE *g_msg;
 #define NLCMD_LOG_FILE      "storage.log"
-/** CHOSEN: the log file is moved aside (replacing the one before) at start
- *  when it is larger than this: it never grows without bound. */
+/** CHOSEN: the log file is moved aside (replacing the one before) when it is
+ *  larger than this, at the start and once a minute while `run` runs: the two
+ *  files together never grow without bound. */
 #define NLCMD_LOG_MAX_BYTES (5u * 1024u * 1024u)
+#define NLCMD_LOG_LOOK_NS   (60LL * 1000000000LL)
+#ifdef _WIN32
+#define NLCMD_LOG_NOWHERE   "NUL"
+#else
+#define NLCMD_LOG_NOWHERE   "/dev/null"
+#endif
+
+/* `p` moved aside to `p`.old when it is too large. @return 1 moved. */
+static int tx_log_aside(const char *p, int (*let_go)(void))
+{
+    uint64_t sz = 0;
+    char    *old;
+    int      fd = nodus_fs_open_read(p), moved = 0;
+
+    if (fd < 0) return 0;
+    if (nodus_fs_size(fd, &sz) != 0) sz = 0;
+    nodus_fs_close(fd);
+    if (sz <= NLCMD_LOG_MAX_BYTES) return 0;
+    old = malloc(strlen(p) + 5);
+    if (old == NULL) return 0;
+    memcpy(old, p, strlen(p));
+    memcpy(old + strlen(p), ".old", 5);
+    if (let_go == NULL || let_go() == 0)
+        moved = nodus_fs_rename(p, old) == 0;
+    free(old);
+    return moved;
+}
+
+/* stderr away from the log file: Windows renames no file that is open */
+static int tx_log_let_go(void)
+{
+    return freopen(NLCMD_LOG_NOWHERE, "a", stderr) != NULL ? 0 : -1;
+}
+
+/* While `run` runs: the lines the other threads write between the two reopens
+ * (each one locks the stream) are lost, nothing else. */
+static void tx_log_look(const char *data_dir)
+{
+    char *p = path_of(data_dir, NLCMD_LOG_FILE);
+
+    if (p == NULL || g_msg == NULL || g_msg == stderr) { free(p); return; }
+    if (tx_log_aside(p, tx_log_let_go) && freopen(p, "a", stderr) == NULL)
+        (void)freopen(NLCMD_LOG_NOWHERE, "a", stderr);
+    free(p);
+}
 
 static void tx_log_redirect(const char *data_dir)
 {
-    char    *p, *old;
-    int      fd, copy;
-    uint64_t sz = 0;
+    char    *p;
+    int      copy;
     FILE    *f;
 
     g_msg = stderr;
     if (nodus_fs_is_dir(data_dir) != 1) return;
     p = path_of(data_dir, NLCMD_LOG_FILE);
     if (p == NULL) return;
-    old = malloc(strlen(p) + 5);
-    if (old == NULL) { free(p); return; }
-    memcpy(old, p, strlen(p));
-    memcpy(old + strlen(p), ".old", 5);
-    fd = nodus_fs_open_read(p);
-    if (fd >= 0) {
-        if (nodus_fs_size(fd, &sz) == 0 && sz > NLCMD_LOG_MAX_BYTES)
-            (void)nodus_fs_rename(p, old);
-        nodus_fs_close(fd);
-    }
+    (void)tx_log_aside(p, NULL);
     fflush(stderr);
     copy = dup(fileno(stderr));
     f = copy >= 0 ? fdopen(copy, "w") : NULL;
@@ -2698,7 +2805,6 @@ static void tx_log_redirect(const char *data_dir)
     } else if (f != NULL) {
         fclose(f);
     }
-    free(old);
     free(p);
 }
 
@@ -2785,6 +2891,9 @@ static void tx_usage(void)
         "  status   show how the running node is doing\n"
         "Every command also takes --chain-id <64 hex> and, except init and "
         "status, --node host:port:pinfp (repeat).\n"
+        "For an operator who wants a starting block of their own instead of "
+        "the one the nodes agree on: --trust-height <n> --trust-hash <128 "
+        "hex> (check, consent, run).\n"
         "For a local test cluster only: --local-test, --listen <port>, "
         "--bind <ip>, --dial-source <ip>, --update-every <seconds>.\n");
 }
@@ -2849,7 +2958,8 @@ static int tx_cfg_make(int argc, char **argv, nlcmd_cfg_t *cfg,
         else {
             av[n++] = (char *)o;
             if ((!strcmp(o, "--data") || !strcmp(o, "--chain-id") ||
-                 !strcmp(o, "--node")) && v) av[n++] = (char *)v, i++;
+                 !strcmp(o, "--node") || !strcmp(o, "--trust-height") ||
+                 !strcmp(o, "--trust-hash")) && v) av[n++] = (char *)v, i++;
         }
     }
     if (!cfg->local_test && (cfg->listen_port || cfg->bind_ip ||
@@ -2859,7 +2969,8 @@ static int tx_cfg_make(int argc, char **argv, nlcmd_cfg_t *cfg,
         free(av); free(a);
         return -1;
     }
-    if (light_parse_args(n, av, 0, false, need_nodes != 0, false, a) != 0) {
+    if (light_parse_args(n, av, 0, need_nodes != 0, need_nodes != 0, false,
+                         a) != 0) {
         free(av); free(a);
         return -1;
     }
@@ -2870,6 +2981,17 @@ static int tx_cfg_make(int argc, char **argv, nlcmd_cfg_t *cfg,
         fprintf(stderr, "--chain-id: 64 hex characters (32 bytes) required\n");
         free(a);
         return -1;
+    }
+    {
+        uint8_t th[64];
+
+        if (a->trust_hash_hex != NULL &&
+            light_hex_decode_exact(a->trust_hash_hex, th, sizeof(th)) != 0) {
+            fprintf(stderr, "--trust-hash: 128 hex characters (64 bytes) "
+                    "required\n");
+            free(a);
+            return -1;
+        }
     }
     *args_out = a;
     return 0;
@@ -2942,17 +3064,19 @@ int nlcmd_text_main(int argc, char **argv, _Atomic int *stop)
         if (code == NULL) { tx_usage(); free(args); return 2; }
         rc = nlcmd_consent_prepare(&cfg, code, &plan);
         if (rc == NLCMD_OK) {
+            char net_hex[65];
+
+            hex_of(plan.chain32, 32, net_hex);
             fprintf(stderr,
                 "Registration of this computer as a storage node\n"
                 "  owner:               %s\n"
-                "  network:             %02x%02x%02x%02x...\n"
+                "  network:             %s\n"
                 "  this computer's key: %s\n"
                 "  valid until:         block %llu (about %lld hours from "
                 "now)\n"
                 "Sign only if you asked Nodus Connect for this code yourself: "
                 "the owner above will own this storage node.\n",
-                plan.owner_hex, plan.chain32[0], plan.chain32[1],
-                plan.chain32[2], plan.chain32[3], plan.node_fp_hex,
+                plan.owner_hex, net_hex, plan.node_fp_hex,
                 (unsigned long long)plan.expiry, (long long)plan.valid_hours);
             if (!yes && !tx_ask_yes()) {
                 fprintf(stderr, "Nothing was signed.\n");
@@ -2988,8 +3112,14 @@ int nlcmd_text_main(int argc, char **argv, _Atomic int *stop)
         if (run == NULL) {
             tx_result(stderr, rc);
         } else {
-            while (!(stop != NULL && atomic_load(stop)) && !nlcmd_run_ended(run))
+            int64_t look = mono_now() + NLCMD_LOG_LOOK_NS;
+
+            while (!(stop != NULL && atomic_load(stop)) && !nlcmd_run_ended(run)) {
                 qgp_platform_sleep_ms(100);
+                if (mono_now() < look) continue;
+                look = mono_now() + NLCMD_LOG_LOOK_NS;
+                tx_log_look(cfg.data_dir);
+            }
             nlcmd_run_stop(run);
             rc = nlcmd_run_wait(run);
             nlcmd_run_free(run);

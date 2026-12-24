@@ -365,6 +365,9 @@ bool cmt_p2p_peer_send(cmt_p2p_peer_t *p, uint8_t ch_id,
  *  MConnection refuses. */
 bool cmt_p2p_peer_try_send(cmt_p2p_peer_t *p, uint8_t ch_id,
                            const uint8_t *msg, size_t len);
+/** Nodus addition: what was sent to this peer so far leaves without the flush
+ *  throttle's wait (cmt_p2p_mconn_flush_soon). */
+void cmt_p2p_peer_flush_soon(cmt_p2p_peer_t *p);
 /** peer.go:355-360 `CanSend`. */
 bool cmt_p2p_peer_can_send(const cmt_p2p_peer_t *p, uint8_t ch_id);
 /** Nodus addition: everything queued on channel `ch_id` is already in the

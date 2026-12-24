@@ -97,6 +97,7 @@ struct nlsb {
     int64_t      w_progress_ns;       /* the last progress of the build      */
     built_t      built[NLSB_BUILT_MAX];
     size_t       n_built;
+    int          gc_due;              /* a period was recorded or refused      */
     uint64_t     refused[NLSB_REFUSED_MAX];
     size_t       n_refused;
     tries_t      tries[NLSB_REFUSED_MAX];
@@ -1011,7 +1012,8 @@ static const uint8_t *published_root(const nls_ctx_t *c, uint64_t k) {
 }
 
 /* A period built earlier whose segment the context shows published: the root
- * decides. @return 1 when it did work (one database write at most). */
+ * decides. @return 1 when it did work (one database write at most); what the
+ * spool no longer needs goes in a later pass (gc_due). */
 static int record_one(nlsb_t *f, const nls_ctx_t *ctx) {
     for (size_t i = 0; i < f->n_built; i++) {
         const uint8_t *pub = published_root(ctx, f->built[i].k);
@@ -1029,20 +1031,21 @@ static int record_one(nlsb_t *f, const nls_ctx_t *ctx) {
             f->st.recorded++;
             if (f->n_rec < REC_MAX) f->rec[f->n_rec++] = b.k;
         } else {
-            /* the root this program made of the blocks it verified is not the
-             * chain's: the file is never recorded, so never served; the host
-             * deletes it (a held file would keep the fetch of the assigned
-             * file away); the period is not built again */
+            /* the root this program made of the hashes it kept is not the
+             * chain's: the file is not recorded, so not served, and the period
+             * is not built again here. It is not deleted either (deletion has
+             * one place, after a verified refresh): when the period is assigned
+             * to this node, a file without a record is checked block by block
+             * against the proven hashes and mended (nodus_seg_open_checked) */
             QGP_LOG_ERROR(LOG_TAG, "segment %" PRIu64 " was built with another "
-                          "root than the chain published: never recorded, "
-                          "never served", b.k);
+                          "root than the chain published: not recorded, not "
+                          "served before it is checked", b.k);
             f->st.files_refused++;
             refuse_period(f, b.k);
-            if (f->c.rows.refuse_file)
-                f->c.rows.refuse_file(f->c.rows.user, b.k, b.root, pub);
         }
         f->built[i] = f->built[--f->n_built];
-        gc_and_prune(f);
+        f->gc_due = 1;
+        f->c_valid = 0;
         return 1;
     }
     return 0;
@@ -1091,16 +1094,28 @@ static void note_ctx(nlsb_t *f, const nls_ctx_t *c) {
     }
 }
 
+void nlsb_record(nlsb_t *f, const nls_ctx_t *ctx, int build) {
+    if (!f || !ctx) return;
+    note_ctx(f, ctx);
+    while (build && !f->failed && record_one(f, ctx)) { }
+}
+
+void nlsb_test_built(nlsb_t *f, uint64_t k, const uint8_t root[64]) {
+    if (!f || f->n_built >= NLSB_BUILT_MAX) return;
+    f->built[f->n_built].k = k;
+    memcpy(f->built[f->n_built].root, root, 64);
+    f->n_built++;
+}
+
 void nlsb_pass(nlsb_t *f, const nls_ctx_t *ctx, int build, int fresh,
                int64_t now_ns) {
-    int heavy = 0;
     if (!f) return;
     f->now = now_ns;
     if (build && !f->cap_build) f->scan_due = 1;       /* the build may start again */
     f->cap_build = build != 0;
     f->cap_fresh = fresh != 0;
     orphans_drain(f);
-    if (ctx) note_ctx(f, ctx);
+    nlsb_record(f, ctx, build);
     peers_sync(f);
 
     /* stopping in order: nothing more is asked for, what is on disk stays and
@@ -1164,9 +1179,10 @@ void nlsb_pass(nlsb_t *f, const nls_ctx_t *ctx, int build, int fresh,
     if (f->w) {
         build_step(f);
         if (f->failed) return;
-    } else if (build && f->n_built) {
-        heavy = record_one(f, ctx);
-        if (heavy || f->failed) return;
+    } else if (build && f->gc_due) {
+        f->gc_due = 0;
+        gc_and_prune(f);
+        return;
     }
 
     if (fresh && !f->span && now_ns >= f->late_until_ns) {
@@ -1176,7 +1192,6 @@ void nlsb_pass(nlsb_t *f, const nls_ctx_t *ctx, int build, int fresh,
     if (build && !f->w && f->scan_due &&
         !(f->span && nodus_span_state(f->span) == NODUS_SPAN_REPLAYING))
         build_start(f);
-    (void)heavy;
 }
 
 /* ── claims, stats, new, free ────────────────────────────────────────── */

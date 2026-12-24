@@ -52,14 +52,16 @@
  *  nlcmd_check           any one thread; holds the directory lock; blocks up
  *                        to NLCMD_CHECK_MAX_S (150 s) plus, when the stop flag
  *                        is set, at most NLCMD_STOP_MAX_S; events from the
- *                        calling thread.
+ *                        runtime's own thread while the call blocks (those of
+ *                        the wait itself from the calling thread).
  *  nlcmd_consent_prepare same as nlcmd_check, and up to NLCMD_CONSENT_
  *                        MAX_S (200 s). Signs nothing. The plan it returns is
  *                        plain data the caller owns (nothing to free).
  *  nlcmd_consent_sign    any one thread; local files only (no network); the
  *                        text it returns is malloc'd, the caller frees it. It
  *                        CHECKS AGAIN: chain, expiry against the newest
- *                        verified block, age of the plan (NLCMD_PLAN_MAX_S).
+ *                        verified block, age of the plan (NLCMD_PLAN_MAX_S),
+ *                        and that the key is the one that was checked.
  *  An action that uses the network sets the process-wide stop flag of the
  *  light client when it ends: a program that runs several actions one after the
  *  other gives them its OWN flag (cfg.stop), not light_stop_flag().
@@ -166,6 +168,7 @@ typedef enum {
     NLCMD_E_ALREADY_REGISTERED,
     NLCMD_E_REG_UNKNOWN,        /* could not prove it is not registered      */
     NLCMD_E_PLAN_OLD,           /* consent_sign: prepare again               */
+    NLCMD_E_KEY_CHANGED,        /* consent: not the key that was checked     */
     NLCMD_E_SIGN,               /* signing failed                            */
     NLCMD_E_WRITE_OUT,          /* the output file could not be written      */
     NLCMD_E_START,              /* run: the role could not be started        */

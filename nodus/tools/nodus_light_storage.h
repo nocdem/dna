@@ -218,6 +218,16 @@ size_t nls_askers_unserved(nls_t *hub, int64_t now_ns, int64_t max_age_ns,
  *  nobody. @return the count. */
 size_t nls_askers_pick(nls_t *hub, int64_t now_ns, int64_t max_age_ns,
                        const uint8_t me[64], uint8_t (*out)[64], size_t cap);
+/** CHOSEN: refreshes in a row that may leave one asker's row out before it
+ *  counts as included all the same: more nodes than one are asked (every
+ *  refresh starts at the next one), and none can keep the refreshes going. */
+#define NLS_ASKER_TRIES    4u
+/** The proof with these fingerprints was verified and published, and the node
+ *  that gave it left THEIR rows out: they stay "never included", so that the
+ *  next refresh, from another node, asks for them again; after NLS_ASKER_TRIES
+ *  they count as included in round `round`. */
+void nls_askers_left_out(nls_t *hub, const uint8_t (*fps)[64], size_t n,
+                         uint64_t round);
 /** The proof with these fingerprints was verified and published: they count as
  *  included in round `round` (> 0, rising). */
 void nls_askers_included(nls_t *hub, const uint8_t (*fps)[64], size_t n,
@@ -284,7 +294,7 @@ typedef enum {
     NLS_ST_RELEASED_OUT,     /* RELEASED and in neither set                 */
     NLS_ST_SKIPPED,          /* own row in set(H) with fail_streak >= 3     */
     NLS_ST_STATUS_UNKNOWN,   /* the server left our registry row out        */
-    NLS_ST_DISK,             /* disk full or a write error                  */
+    NLS_ST_DISK,             /* storage.db cannot be opened: no role        */
     NLS_ST_OTHER_CHAIN,      /* the directory belongs to another chain      */
     NLS_ST_NEWER_DIRECTORY,  /* a newer program wrote the directory         */
     NLS_ST_LOCKED,           /* the light client is locked after an attack  */
@@ -298,6 +308,10 @@ typedef struct {
     uint64_t    h, header_height, boundary;
     uint64_t    latest_trusted;      /* filled by nls_status_get             */
     int         files_paused;        /* filled by nls_status_get             */
+    int         db_failed;           /* the last refresh was verified and could
+                                      * not be written to storage.db (a full
+                                      * disk): beside the state, which stays
+                                      * what the proof says                   */
     size_t      n_hold, n_probe;
     uint64_t    refreshes, refresh_failures;
     int64_t     last_refresh_ns;

@@ -81,6 +81,16 @@
  *             fails at "four answers").
  *  wrongkey   A record for the holder signed with ANOTHER key is refused by the book
  *             (it never appears) and the holder is never dialled.
+ *  badsig     A record signed with ANOTHER key arrives from the peer asked first
+ *             (the test hands it to M's real book and the adapter the event the
+ *             host reports, the signature check queued): while it is being checked
+ *             nobody else is asked; the check fails, the second validator is
+ *             asked then (not after 2 500 ms), has the good record, and the holder
+ *             is reached. Break: nodus_seg_fetch_p2p.c on_event: `e->verifying =
+ *             true;` → `e->used = 0;` (the lookup ends with the bad record: the
+ *             second question comes with the next lookup, 40 s later). Falsely:
+ *             the event is made by the test; the host's own path to it is
+ *             test_p2p_reach's S16.
  *  unsigned   An unsigned address of the holder in the book (not a member: accepted
  *             by the book; a member: refused as UNSIGNED_BONDED) is never dialled.
  *             No one-line break expresses "use the unsigned entry"; the control
@@ -356,6 +366,14 @@ static bool pol_is_member(void *ctx, const char *id)
     return i >= 0 && g_member[i];
 }
 
+/* The reachability service's "member": M is one, so it is given the signed
+ * records it asks for (a stranger is told "not found", test_p2p_reach S35). */
+static bool reach_member(void *ctx, const char *id)
+{
+    (void)ctx;
+    return idx_of(id) == IDX_M;
+}
+
 static int pol_bonded_count(void *ctx)
 {
     int i, n = 0;
@@ -557,6 +575,7 @@ static int node_build(int i, const char *root, const uint8_t chain[32], const sp
     }
     memset(&rcfg, 0, sizeof(rcfg));
     rcfg.events = (i == IDX_M);
+    rcfg.policy.is_member = reach_member;
     if (nodus_p2p_reach_enable(&n->h, &rcfg) != 0 || nodus_p2p_host_start(&n->h) != 0) {
         return -1;
     }
@@ -1274,6 +1293,49 @@ out:
     return rc;
 }
 
+static bool pred_questions(void *ctx)
+{
+    return g_ad != NULL && nodus_seg_fetch_p2p_questions(g_ad) >= *(uint64_t *)ctx;
+}
+
+static int run_badsig(const char *root, const uint8_t chain[32])
+{
+    int rc = 0, el[N_VAL], n, arc;
+    cnt_t want = { H(1), 3 };
+    nodus_p2p_reach_event_t ev;
+    uint64_t one = 1, two = 2;
+
+    CHECK(world_build(root, chain, 1, 0) == 0, "badsig: the hosts");
+    CHECK(validators_connect(), "badsig: validators");
+    n = eligible(el);
+    CHECK(n == N_VAL, "badsig: four validators");
+    hold_add(0, H(1));
+    CHECK(put_record(chain, el[1], H(1), H(1), N[H(1)].port, 1) != -1, "badsig: the record in V2");
+    CHECK(drive(pred_book_seq, &(bookseq_t){ el[1], H(1), 1 }, 10000), "badsig: held");
+    g_frozen[el[0]] = true;                  /* the first one: the test speaks for it */
+    CHECK(client_open(root, "badsig") == 0, "badsig: the client");
+    CHECK(drive(pred_questions, &one, 30000), "badsig: the first question left");
+    arc = put_record(chain, IDX_M, H(1), IDX_Z, N[H(1)].port, 1);
+    CHECK(arc == CMT_P2P_AB_PENDING, "badsig: the forged record's signature is being checked");
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = NODUS_P2P_REACH_EV_RECORD;
+    snprintf(ev.peer_id, sizeof(ev.peer_id), "%s", N[el[0]].sid);
+    ev.found = true;
+    ev.record_result = arc;
+    memcpy(ev.fp, N[H(1)].fp, 64);
+    nodus_seg_fetch_p2p_on_event(g_ad, &ev, now_ms());
+    nodus_seg_fetch_p2p_poll(g_ad, now_ms());
+    CHECK(nodus_seg_fetch_p2p_lookups(g_ad) == 1 && nodus_seg_fetch_p2p_questions(g_ad) == 1,
+          "badsig: while it is checked the lookup stays open and nobody else is asked");
+    CHECK(drive(pred_questions, &two, 30000), "badsig: a second question left");
+    CHECK(g_qt[1] - g_qt[0] < 1500, "badsig: when the signature was found wrong, not after a time-out");
+    CHECK(drive(pred_served, &want, 60000), "badsig: the good record arrived, the holder delivers");
+    CHECK(book_seq(IDX_M, H(1)) == 1, "badsig: and is in M's book");
+out:
+    client_close();
+    return rc;
+}
+
 static int run_unsigned(const char *root, const uint8_t chain[32])
 {
     int rc = 0;
@@ -1460,6 +1522,7 @@ int main(int argc, char **argv)
         { "notfound", run_notfound }, { "silent", run_silent },
         { "none", run_none },         { "dead", run_dead },
         { "nokey", run_nokey },       { "wrongkey", run_wrongkey },
+        { "badsig", run_badsig },
         { "unsigned", run_unsigned }, { "idle", run_idle },
         { "eight", run_eight },       { "places", run_places },
         { "nextseg", run_nextseg },

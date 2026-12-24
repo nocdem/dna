@@ -391,7 +391,8 @@ int  nodus_witness_p2p_lane_index(const nodus_witness_p2p_t *p, const char *peer
 void nodus_witness_p2p_bsync_stop_peer(nodus_witness_p2p_t *p,
                                        const char *peer_id, int reason);
 /** Send `msg` to the connected peer `peer_id` on channel `ch` (Send ≡
- *  TrySend, R-P2P-19). @return true when the channel's queue took it. */
+ *  TrySend, R-P2P-19); on 0x73 without the flush throttle's wait
+ *  (nodus_p2p_host_send_now). @return true when the channel's queue took it. */
 bool nodus_witness_p2p_send(nodus_witness_p2p_t *p, const char *peer_id,
                             uint8_t ch, const uint8_t *msg, size_t len);
 
@@ -437,6 +438,10 @@ bool nodus_witness_p2p_is_bonded(nodus_witness_p2p_t *p, const char *id);
  *  The 4001
  *  `dnac_roster` list and the 0x71 approval gate use this. */
 bool nodus_witness_p2p_is_validator_bonded(nodus_witness_p2p_t *p, const char *id);
+/** `id` is a member of the frozen storage set S(H) or S(H − E), whether or
+ *  not the same key is a validator: the reachability check's "member"
+ *  (nodus_p2p_reach.h), asked for and answered as one. */
+bool nodus_witness_p2p_is_storage_member(const nodus_witness_p2p_t *p, const char *id);
 int  nodus_witness_p2p_bonded_count(nodus_witness_p2p_t *p);
 /** The FULL bonded set, sorted by ID: the i-th entry's ID and chain
  *  pubkey. A caller that wants only the validator subset (the

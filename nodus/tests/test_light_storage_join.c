@@ -21,8 +21,10 @@
  *  spans    (every epoch length) a header E above the published segment: the
  *           span arrives over the wire, its hashes are in storage.db; a
  *           validator that asks L for its status and for a block while the span
- *           is open gets exactly ONE answer to each (the host's; the module
- *           makes one too, which is dropped); nobody was closed. Break:
+ *           is open gets NO answer to the first (a height 0 would make a node
+ *           that is behind take itself for caught up) and exactly ONE to the
+ *           second (the host's; the module makes one too, which is dropped);
+ *           nobody was closed. Break:
  *           r_recv_40 without the `len > 64` hand-over (no block arrives).
  *  whole    (only when a period has at most 1 000 blocks: epoch length 15)
  *           segment 2 is published and ASSIGNED to L while the span that
@@ -35,10 +37,11 @@
  *           nlsb_pass after nlsf_poll in nlsh_poll is NOT caught here (both
  *           modules also guard it).
  *  refused  (the same condition) the chain published another root for segment
- *           2: the built file is deleted and never recorded, and the period is
- *           then left to the fetch of the assigned files (its list is asked
- *           for). Break: fb_refuse_file without nodus_seg_delete (the held file
- *           keeps the fetch away: "check" instead, or nothing).
+ *           2: the built file is not recorded (so not served) and NOT deleted,
+ *           and the period is left to the module of the assigned files, which
+ *           asks for the proven hashes to check it against. Break:
+ *           nodus_light_storage_fresh.c record_one: `memcmp(pub, b.root, 64)
+ *           == 0` to `1` (recorded with a root that is not the chain's).
  *
  * PARAMETERS. No flag of its own; the epoch length of the build decides which
  * cases run (said in the last line). Kernel-chosen ports. A message costs the
@@ -92,7 +95,6 @@ typedef struct {
     cmt_p2p_reactor_t re;
     unsigned          status_reqs, block_reqs;      /* L asked              */
     unsigned          status_answers, no_blocks;    /* L answered           */
-    int64_t           l_height;
 } raw_t;
 static raw_t V[NV];
 static nodus_identity_t g_lid;
@@ -139,7 +141,6 @@ static void v_recv(void *ctx, cmt_p2p_peer_t *src, uint8_t ch, const uint8_t *ms
     }
     case CMT_BSYNC_MSG_STATUS_RESPONSE:
         v->status_answers++;
-        v->l_height = m.height;
         break;
     case CMT_BSYNC_MSG_NO_BLOCK_RESPONSE:
         v->no_blocks++;
@@ -412,7 +413,6 @@ static int case_spans(void) {
     WAIT(fresh().span_accepted >= 3, 60000, "blocks arrive over 0x40");
     /* V0 asks L for its status and for a block, with the span open */
     V[0].status_answers = V[0].no_blocks = 0;
-    V[0].l_height = -1;
     cmt_bsync_msg_init(&q);
     q.kind = CMT_BSYNC_MSG_STATUS_REQUEST;
     v_send(&V[0], g_lsid, &q);
@@ -421,12 +421,13 @@ static int case_spans(void) {
     q.height = (int64_t)P_LEN + 1;
     v_send(&V[0], g_lsid, &q);
     WAIT(fresh().spans_completed == 1, 300000, "the span is complete");
-    WAIT(V[0].status_answers >= 1 && V[0].no_blocks >= 1, 20000, "both answered");
-    {   /* a second answer would come within the flush throttle */
+    WAIT(V[0].no_blocks >= 1, 20000, "the block request is answered");
+    {   /* a second answer, or a late one to the status request that was sent
+         * first on the same channel, would come within the flush throttle */
         const int64_t e = now_ms() + 1500;
         while (now_ms() < e) pump_once();
     }
-    CHECK(V[0].status_answers == 1 && V[0].l_height == 0, "one status answer, height 0");
+    CHECK(V[0].status_answers == 0, "the status request is not answered");
     CHECK(V[0].no_blocks == 1, "one answer to the block request: no block");
     CHECK(fresh().closes == 0, "nobody was closed");
     CHECK(all_connected(), "every validator is still connected");
@@ -509,13 +510,14 @@ static int case_refused(void) {
     CHECK(nodus_seg_held(G.seg, 2) == 1, "and held");
     CHECK(publish(2, fx_hi() + 1, root, 1) == 0, "the chain published another root");
     WAIT(fresh().files_refused == 1, 30000, "the root differs");
-    CHECK(nodus_seg_held(G.seg, 2) == 0, "the file is gone");
+    CHECK(nodus_seg_held(G.seg, 2) == 1, "the file stays: deletion has one place");
     nlsh_db_lock(G.db);
     rc = nodus_sdb_get_file(nlsh_db_handle(G.db), 2, got);
     nlsh_db_unlock(G.db);
     CHECK(rc == NODUS_SDB_NONE, "and was never recorded");
     WAIT(files().lists_requested >= 1, 30000, "the fetch of the assigned files takes over");
-    CHECK(files().checks_opened == 0, "from nothing, not from the refused file");
+    CHECK(files().checks_opened == 0,
+          "and opens nothing before it has the hashes under the published root");
     world_free();
     return 0;
 }

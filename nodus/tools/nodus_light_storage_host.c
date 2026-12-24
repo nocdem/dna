@@ -90,7 +90,8 @@ nlsh_caps_t nlsh_decide(const nlsh_decide_in_t *in) {
         c.probes = c.files = 1;
         c.build = c.fresh = 1;
         break;
-    case NLS_ST_DISK:              /* stops building, keeps what is complete */
+    case NLS_ST_DISK:              /* storage.db cannot be opened: `run` does
+                                    * not start in it                        */
         c.probes = c.files = 1;
         break;
     case NLS_ST_ACTIVE:
@@ -103,6 +104,13 @@ nlsh_caps_t nlsh_decide(const nlsh_decide_in_t *in) {
     if (in->disk_error) {          /* "stops building, keeps what is complete" */
         c.build = c.fresh = c.del = 0;
     }
+    if (in->db_failed)             /* the same for a database that takes
+                                    * nothing, except that the deletion the
+                                    * proven state allows goes on: on a full
+                                    * disk it is what makes room (the decision
+                                    * comes from the context, not from the
+                                    * database)                              */
+        c.build = c.fresh = 0;
     c.port_closed = in->verdict == NLSH_V_CLOSED;
     return c;
 }
@@ -892,7 +900,11 @@ static void r_recv_40(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
     }
     switch (m.kind) {
     case CMT_BSYNC_MSG_STATUS_REQUEST:
-        send_bsync(h, p->id, CMT_BSYNC_MSG_STATUS_RESPONSE, 0);   /* 0 / 0   */
+        /* No answer. This node offers no blocks, and an answer of height 0
+         * would make it a peer of the asker's block pool: a full node that is
+         * behind and hears from this node first takes itself for caught up
+         * (IsCaughtUp, pool.go:202-223: maxPeerHeight == 0) and leaves block
+         * sync. A peer that never answered is not in the pool. */
         break;
     case CMT_BSYNC_MSG_BLOCK_REQUEST:
         send_bsync(h, p->id, CMT_BSYNC_MSG_NO_BLOCK_RESPONSE, m.height);
@@ -1147,7 +1159,7 @@ static void send_fetch_refusal(nlsh_t *h, const char *id,
     uint8_t rq[64], ref[NODUS_STFETCH_REFUSAL_LEN];
     if (nodus_stfetch_req_id(req, rq) == 0 &&
         nodus_stfetch_ans_refusal(rq, (uint8_t)code, ref) == 0)
-        (void)nodus_p2p_host_send(&h->host, id, NLSH_CH_STFETCH, ref,
+        (void)nodus_p2p_host_send_now(&h->host, id, NLSH_CH_STFETCH, ref,
                                   sizeof(ref));
     h->st.files_refused++;
 }
@@ -1207,7 +1219,7 @@ static void serve_file(nlsh_t *h, peer_t *p, const nodus_stfetch_req_t *req,
     h->st.disk_reads++;
     c = nlsh_file_piece(h->seg_dir, req, ans, NODUS_STFETCH_MSG_MAX, &al);
     if (c == NODUS_STFETCH_OK) {
-        if (nodus_p2p_host_send(&h->host, p->id, NLSH_CH_STFETCH, ans, al))
+        if (nodus_p2p_host_send_now(&h->host, p->id, NLSH_CH_STFETCH, ans, al))
             h->st.files_answered++;
         else
             h->st.files_dropped_no_room++;
@@ -1685,13 +1697,20 @@ void nlsh_poll(nlsh_t *h, int timeout_ms) {
     in.have_ctx = h->cur != NULL;
     in.verdict = h->verdict;
     in.disk_error = h->disk_error;
+    in.db_failed = st.db_failed;
     h->caps = nlsh_decide(&in);
     h->st.caps = h->caps;
+    h->st.disk_error = h->disk_error;
     if (!h->caps.listener) {      /* locked, or the role is refused: closed */
         close_host(h);
         return;
     }
     maintain_disk(h);
+    /* before anything is answered from this context: a segment it shows
+     * published for the first time was built from fresh blocks before, and is
+     * held from now on (without this the probes that waited for the context
+     * were all answered "not held") */
+    if (h->fresh) nlsb_record(h->fresh, h->cur, h->caps.build);
     (void)nodus_p2p_host_poll(&h->host, timeout_ms);
     now = h->p.embed.mono_ns(h->p.embed.user);
     reach_drain_events(h);
@@ -1776,17 +1795,6 @@ static void fb_report(void *u, nlsb_rep_t what, uint64_t height) {
     (void)height;
     if (what == NLSB_REP_SPAN_WRITE || what == NLSB_REP_BUILD_IO)
         h->disk_error = 1;
-}
-
-/* never recorded, so never served; deleted, or the fetch of the assigned file
- * would find it held */
-static void fb_refuse_file(void *u, uint64_t k, const uint8_t built[64],
-                           const uint8_t published[64]) {
-    nlsh_t *h = u;
-    (void)built; (void)published;
-    if (nodus_seg_delete(h->seg_dir, k) != 0)
-        QGP_LOG_WARN(LOG_TAG, "deleting the refused segment %llu failed",
-                     (unsigned long long)k);
 }
 
 static bool host_claimed(void *ctx, uint64_t k) {
@@ -1931,7 +1939,6 @@ nlsh_t *nlsh_new(const nlsh_params_t *p) {
             bc.rows.peers = fb_peers;
             bc.rows.light_block = fb_light_block;
             bc.rows.report = fb_report;
-            bc.rows.refuse_file = fb_refuse_file;
             h->fresh = nlsb_new(&bc);
             if (!h->fresh) goto fail;
         }
