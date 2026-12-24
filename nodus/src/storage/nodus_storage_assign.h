@@ -72,9 +72,7 @@
  *  dna_v2_chain_config_leaf_hash, dna_v2_storage_node_leaf_hash,
  *  dna_v2_segment_assign_key, dna_v2_segment_holders_hrw;
  *  shared/evm/trie: evm_trie_full_root, evm_trie_proof_verify_batch;
- *  nodus_storage_in_grace (nodus_witness_v2_storage.h, a pure function; the
- *  package that moves the pure storage functions into
- *  nodus_storage_pure.* changes only the include in the .c file).
+ *  nodus_storage_in_grace (nodus_storage_pure.h).
  *  The chain-config reads the witness does through its database
  *  (nodus_witness_storage_gen6_at, nodus_witness_storage_copies_at) are done
  *  here over the verified chain-config rows, with the same rule: the latest

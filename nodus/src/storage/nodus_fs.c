@@ -251,6 +251,10 @@ int nodus_fs_mkdir(const char *path) {
     return mkdir(path, 0700);
 }
 
+int nodus_fs_rmdir(const char *path) {
+    return rmdir(path);
+}
+
 #define FS_IS_SEP(c) ((c) == '/')
 
 #else /* _WIN32 */
@@ -610,6 +614,12 @@ int nodus_fs_mkdir(const char *path) {
     wchar_t w[FS_WPATH_MAX];
     if (widen(path, w) != 0) return -1;
     return _wmkdir(w);
+}
+
+int nodus_fs_rmdir(const char *path) {
+    wchar_t w[FS_WPATH_MAX];
+    if (widen(path, w) != 0) return -1;
+    return _wrmdir(w);
 }
 
 #define FS_IS_SEP(c) ((c) == '/' || (c) == '\\')

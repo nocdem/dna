@@ -242,9 +242,38 @@ void nodus_span_free(nodus_span_t *s);
 typedef enum {
     NODUS_SPAN_ACTIVE = 0,
     NODUS_SPAN_COMPLETE,      /* every block low + 1 … top is in the spool */
-    NODUS_SPAN_STOPPED        /* a write error: nothing more is asked for  */
+    NODUS_SPAN_STOPPED,       /* a write error: nothing more is asked for  */
+    NODUS_SPAN_REPLAYING      /* nodus_span_open_begin: the file is being
+                               * re-checked, nodus_span_open_step to go on;
+                               * peers, messages and poll do nothing yet   */
 } nodus_span_state_t;
 nodus_span_state_t nodus_span_state(const nodus_span_t *s);
+
+/**
+ * The same as nodus_span_open, in pieces. nodus_span_open re-checks an
+ * EXISTING file in one synchronous call: every record is read, decoded and
+ * hashed (a first-start span is up to NODUS_SPAN_MAX_BLOCKS blocks, about
+ * 0.8 GB at today's block sizes), which a thread that also answers probes
+ * with a 10 s limit cannot afford while it is running (a restart after a
+ * write error, a span that was closed and opens again). _begin does what is
+ * cheap (the checks, the overlap test, opening the file, its framing index)
+ * and answers state REPLAYING when the file has records to re-check, ACTIVE
+ * (nothing to re-check) or COMPLETE. _step re-checks records in the order
+ * of the file until it has done `max_blocks` of them or at least `max_bytes`
+ * bytes of them (whichever comes first, after at least one record), then
+ * returns; *done is 1 when the re-check has ended and the state is ACTIVE or
+ * COMPLETE. A step is exactly the loop of nodus_span_open cut into slices:
+ * the file ends up cut at the same record, the cursor and the hashes are the
+ * same. @return NODUS_SPAN_OK, or NODUS_SPAN_ERR_IO (a read, the cut or
+ * the final fsync failed: the caller frees the span; the file keeps what it
+ * had, as with nodus_span_open). */
+nodus_span_rc_t nodus_span_open_begin(const nodus_span_cfg_t *cfg,
+                                      const char *dir,
+                                      const nodus_span_top_t *top, uint64_t low,
+                                      const uint8_t low_hash[64],
+                                      nodus_span_t **out);
+nodus_span_rc_t nodus_span_open_step(nodus_span_t *s, uint32_t max_blocks,
+                                     uint64_t max_bytes, int *done);
 
 /** A peer the caller is connected to. The machine asks it for its status
  *  first; it is asked for blocks only when its status covers the height. */

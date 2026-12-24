@@ -181,30 +181,39 @@ static void join_fail_source(nodus_witness_t *w, const char *why) {
 }
 
 /* Choose the source of a new download: the first connected peer, from
- * the round-robin cursor on, that is not excluded. Every connected peer
- * excluded → the ring is cleared (above) and the cursor's peer is taken.
- * @return true and `v2_join.src` set; false when the peer set changed
- * under the cursor. */
+ * the round-robin cursor on, that serves the bundle (its NodeInfo lists
+ * channel 0x70: a light storage node does not, and a request to it can
+ * never be queued — one was asked for ever, harness 2026-12-24) and is not
+ * excluded. Every such peer excluded → the ring is cleared (above) and the
+ * first of them is taken.
+ * @return true and `v2_join.src` set; false when no connected peer serves
+ * the bundle, or the peer set changed under the cursor. */
 static bool join_pick_source(nodus_witness_t *w, int n_peers) {
     char id[CMT_P2P_ID_CAP];
     int start = (int)(w->v2_join.peer_rr % (uint32_t)n_peers);
+    int first = -1;
 
     for (int k = 0; k < n_peers; k++) {
         int i = (start + k) % n_peers;
         if (!nodus_witness_p2p_peer_id_at(w->p2p, i, id)) return false;
+        if (!nodus_witness_p2p_peer_has_channel(w->p2p, id,
+                                                NODUS_P2P_CH_GBUNDLE))
+            continue;
+        if (first < 0) first = i;
         if (nodus_witness_v2_join_is_excluded(w, id)) continue;
         snprintf(w->v2_join.src, sizeof(w->v2_join.src), "%s", id);
         w->v2_join.peer_rr = (uint32_t)((i + 1) % n_peers);
         return true;
     }
-    QGP_LOG_WARN(LOG_TAG, "every connected peer (%d) failed this joiner's "
-                 "genesis bundle download — the exclusions are cleared and "
-                 "the round starts over", n_peers);
+    if (first < 0) return false;
+    QGP_LOG_WARN(LOG_TAG, "every connected peer that serves the genesis "
+                 "bundle failed this joiner's download (%d peers) — the "
+                 "exclusions are cleared and the round starts over", n_peers);
     w->v2_join.n_excl = 0;
     w->v2_join.excl_next = 0;
-    if (!nodus_witness_p2p_peer_id_at(w->p2p, start, id)) return false;
+    if (!nodus_witness_p2p_peer_id_at(w->p2p, first, id)) return false;
     snprintf(w->v2_join.src, sizeof(w->v2_join.src), "%s", id);
-    w->v2_join.peer_rr = (uint32_t)((start + 1) % n_peers);
+    w->v2_join.peer_rr = (uint32_t)((first + 1) % n_peers);
     return true;
 }
 
@@ -705,7 +714,8 @@ void nodus_witness_v2_join_tick(nodus_witness_t *w) {
     }
     if (w->v2_join.src[0] == '\0') {
         if (!join_pick_source(w, n_peers)) {
-            join_diag(w, now, "the p2p peer set changed under the cursor");
+            join_diag(w, now, "no connected peer serves the genesis bundle "
+                              "(channel 0x70)");
             return;
         }
         join_reset_acc(w);                    /* a new source: offset 0 */

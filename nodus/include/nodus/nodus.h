@@ -332,6 +332,14 @@ bool nodus_client_is_ready(const nodus_client_t *client);
  */
 uint64_t nodus_client_conn_generation(const nodus_client_t *client);
 
+/**
+ * The signing key of the server that authenticated last (server_dil_pk), copied
+ * under a lock: a reconnect on the read thread may write it meanwhile. With a
+ * server-key pin set it is the key the pin names.
+ * @return 0, or -1 when no server has authenticated yet.
+ */
+int nodus_client_server_pubkey(nodus_client_t *client, nodus_pubkey_t *out);
+
 /** O15C-D — the request/result correlation rule: the pending entry that
  * is in_use AND holds exactly `txn`, or NULL. A response therefore can
  * never reach a different request, and a reply arriving after the caller

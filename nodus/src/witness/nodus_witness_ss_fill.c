@@ -388,8 +388,17 @@ void nodus_witness_ss_fill_tick(nodus_witness_t *w)
             f->phase = PH_DONE;
         return;
     }
-    if (nodus_witness_p2p_peer_count(w->p2p) < 1 || w->ss_bf_client != NULL)
-        return;                        /* no peer to ask / the client is busy */
+    {
+        /* a peer that can be asked: one that lists channel 0x62 (a light
+         * storage node does not; with only such peers the walk would fail and
+         * use up an attempt) */
+        nss_bf_io_t io;
+        char one[1][NSS_BFC_PEER_CAP];
+
+        nodus_witness_ss_bfclient_io(w, &io);
+        if (io.peers(io.ctx, one, 1) < 1 || w->ss_bf_client != NULL)
+            return;                    /* no peer to ask / the client is busy */
+    }
     /* the target is the base of this moment; a gap the tick finds from now
      * on (a newer base) is recorded for the last batch (nss_fill_drain) */
     if (nss_r1store_gap_clear(w->db) != 0) return;

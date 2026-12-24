@@ -40,6 +40,9 @@ typedef struct {
     bool     fresh;             /* our dial brought it, and it was not asked yet */
 } dial_t;
 
+/* Peers counted one by one in a build's closing log line. */
+#define FROM_CAP 16
+
 struct nodus_seg_fetch {
     nodus_seg_fetch_host_t host;
     uint8_t                me[64];
@@ -58,6 +61,14 @@ struct nodus_seg_fetch {
     int64_t                full_at_ms;   /* a holder passed over because no
                                           * place for fetching was free; 0 = no */
     dial_t                 dial[DIALS_CAP];
+
+    /* who gave the pieces of this build, for one log line at its end */
+    struct {
+        char               id[NODUS_SEG_FETCH_PEER_ID_CAP];
+        uint64_t           pieces;
+    }                      from[FROM_CAP];
+    int                    n_from;
+    uint64_t               from_others;  /* of peers beyond the table        */
 };
 
 typedef struct {
@@ -111,6 +122,39 @@ void nodus_seg_fetch_bind(nodus_seg_fetch_t *f, nodus_seg_build_t *b) {
     f->cand = 0;
     f->progressed = false;
     f->retry_at_ms = 0;
+    f->n_from = 0;
+    f->from_others = 0;
+}
+
+/* A verified piece of `f->peer` was written. */
+static void from_count(nodus_seg_fetch_t *f) {
+    int i = 0;
+    while (i < f->n_from && strcmp(f->from[i].id, f->peer) != 0) i++;
+    if (i == FROM_CAP) {
+        f->from_others++;
+        return;
+    }
+    if (i == f->n_from) {
+        memcpy(f->from[i].id, f->peer, sizeof(f->from[i].id));
+        f->from[i].pieces = 0;
+        f->n_from++;
+    }
+    f->from[i].pieces++;
+}
+
+/* The build has every piece: how many came from whom since it was opened (what
+ * a file on disk already had is in none of them). */
+static nodus_seg_fetch_ev_t complete(const nodus_seg_fetch_t *f) {
+    const uint64_t k = nodus_seg_build_k(f->b);
+    if (f->n_from == 0)
+        QGP_LOG_INFO(LOG_TAG, "segment %" PRIu64 ": complete, no piece fetched", k);
+    for (int i = 0; i < f->n_from; i++)
+        QGP_LOG_INFO(LOG_TAG, "segment %" PRIu64 ": complete, %" PRIu64
+                     " pieces from %s", k, f->from[i].pieces, f->from[i].id);
+    if (f->from_others)
+        QGP_LOG_INFO(LOG_TAG, "segment %" PRIu64 ": complete, %" PRIu64
+                     " pieces from other peers", k, f->from_others);
+    return NODUS_SEG_FETCH_EV_COMPLETE;
 }
 
 void nodus_seg_fetch_unbind(nodus_seg_fetch_t *f) {
@@ -489,12 +533,13 @@ static void take_answer(nodus_seg_fetch_t *f, const nodus_stfetch_ans_view_t *a,
     }
     f->out = false;
     f->progressed = true;
+    from_count(f);
     {
         uint64_t h = 0;
         uint32_t p = 0;
         bool nh = false;
         if (nodus_seg_build_next(f->b, &h, &p, &nh) == 1) {
-            *ev = NODUS_SEG_FETCH_EV_COMPLETE;
+            *ev = complete(f);
             return;
         }
     }
@@ -515,7 +560,7 @@ nodus_seg_fetch_ev_t nodus_seg_fetch_tick(nodus_seg_fetch_t *f, int64_t now_ms) 
         f->retry_at_ms = 0;
     }
     if (nodus_seg_build_next(f->b, &h, &p, &nh) == 1)
-        return NODUS_SEG_FETCH_EV_COMPLETE;
+        return complete(f);
     (void)fetch_send(f, now_ms);
     return NODUS_SEG_FETCH_EV_NONE;
 }

@@ -1,0 +1,976 @@
+#!/usr/bin/env bash
+# ════════════════════════════════════════════════════════════════════
+# test_light_storage.sh — the light storage node (`nodus-light storage`) on a
+# 7-node chain born at generation 8: reach check, consent, registration, hold
+# list = the witness's, old and fresh segments, settlement, serving, restarts,
+# false rows, closed port, skip, exit (T14 run A; standalone — NOT in the sweep)
+# ════════════════════════════════════════════════════════════════════
+#
+# Plan docs/plans/approved/2026-12-23-light-storage-node.md: 5.8 to 5.11,
+# section 10 (T14 run A), section 11 package 8, Errata. Here the real light
+# client, the proofs, the row lists, the sessions and a real chain work
+# together, so a failure prints what happened:
+# the light node's `status`, its status file, the tail of storage.log and the
+# rows that were compared ("--- light node ---" block of die()).
+#
+# THE LANE
+#   --prepare          bring the chain to the point where the light node can
+#                      register and STOP: claim the leaves, register the three
+#                      full storage nodes 4, 5, 6, pump until segment 1 is
+#                      published, then stop all 7 nodes and print the path to
+#                      copy. Nothing of the light node is made.
+#   --resume DIR       run from DIR (a copy of the prepared $BASE_DIR, or that
+#                      directory itself): the 7 nodes are started again and
+#                      the steps run. The preparation is not repeated.
+#   --steps 1,2,5      run only these steps (after --resume of a directory in
+#                      which the earlier steps already left their state: the
+#                      light node's folder is $BASE_DIR/light1).
+#   --production       the chain has E = 720 (P = 17 280): ONLY steps 1 to 4
+#                      are in reach, and step 3 and 4 need segment 1 and 2 of
+#                      17 280 blocks each (publication at 18 720 and 36 000);
+#                      steps 5 to 14 are NOT RUN and are printed as
+#                      [MISSING COVERAGE] (exit 99, never a pass).
+#   no flag            prepare + resume in one go on the active bring-up.
+#   The copy for --resume must be taken with the nodes stopped (--prepare stops
+#   them). nodus.json embeds $BASE_DIR (network_file): a copy at another path
+#   gets that one line rewritten by stagef_write_nodus_json, which needs the
+#   same STAGEF_STATE_SYNC / STAGEF_SNAPSHOT_* / STAGEF_ADDR_HISTORY_INDEX
+#   exported as at bring-up.
+#
+# WHAT EACH STEP PROVES  (how it can pass falsely: see HOW IT CAN LIE)
+#   1  `check` says reachable (exit 0); with the listener on another address than
+#      the one the checkers dial it says not reachable (exit 3); `consent` signs
+#      only when reachable (consent file: the eight lines of the container);
+#      after the registration `consent` says "already registered" (exit 5) and
+#      writes nothing.
+#   2  the light node is a member of the frozen set (7/7); `status` counts and
+#      the files in <dir>/segments equal the WITNESS's hold list for its key
+#      (v2_storage_assign, the rule of nodus_witness_storage_member_ks:
+#      union of the rows current at H and at H - E), at two boundaries.
+#   3  segment 1, published BEFORE the registration, is downloaded; its
+#      seg-1.dat / .idx / .ok are byte-equal to a full node's.
+#   4  segment 2 is built from FRESH blocks: its seg-2.ok exists while the chain
+#      tip is still below the publication height (no other source can supply a
+#      file whose root is not published); byte-equal to a full node's; its bit in
+#      the reports of its first epoch is set by a >2/3 majority of the seats.
+#      LS_FRESH_SEGMENT=3 watches the next segment instead (a run that goes on
+#      from a later height, before 3*P).
+#   5  settlement: the owner's accrual rose by EXACTLY floor(budget * w / W)
+#      (budget = pool 1 >> 16, w = P * held_union of the light node, W the sum
+#      over the set members not in grace, all read from committed rows and
+#      computed here), the same on 7 of 7 nodes.
+#   6  node 6, wiped and state-synced (empty block store below S), fetches its
+#      assigned old segments over 0x73 while it cannot connect to the other two
+#      holders: every piece comes from the light node (node 6's log names the
+#      giver, the light node's sockets sent the bytes), byte-equal files.
+#   7  node 7 (a validator, not yet a storage member) stops and leaves the
+#      validator set (Rule N, three epochs); the light node keeps its context
+#      and its next verdict stays OK.
+#   8  restarts: (b) stopped while a span of fresh blocks is being written
+#      (numbers: records before the stop and after the start; the file must
+#      not be thrown away), (d) SIGKILL, (e) all seven nodes stopped and
+#      started while it runs, (f) started while NO node runs, from a folder
+#      with a stored header. (a) interrupting a download of an assigned file
+#      and (c) a segment build are NOT written: those files exist for seconds
+#      at E = 15; printed as [MISSING COVERAGE].
+#   9  NOT WRITTEN in this version (prints [MISSING COVERAGE], exit 99). What it
+#      needs, read from the source: a file is deleted only when it left the hold
+#      list AND is not among the 7 newest complete files on disk
+#      (nodus_light_storage_host.c:413, NODUS_SPAN_RETAIN_PERIODS = 7,
+#      nodus_span_fill.h:182), so at least 8 segments (390 + 7*360 = 2910
+#      blocks) must be published, and a joiner (7, 1, 2 registered one by one)
+#      must take one of the OLD files away from the light node: the placement
+#      depends on the fresh keys of every run, so the step is a loop that
+#      reads v2_storage_assign after each join and is inconclusive (named, not a
+#      pass) when no old file moved.
+#  10  node 2 serves altered `dnac_storage_rows` of table 5 (fault build):
+#      nothing is deleted, the light node goes on.
+#  11  every node's connection to the listener is refused while it runs
+#      (node<N>/blocked_addr, tools/stagef_src_ip.c): `port closed` and since when in the
+#      status file, and open again.
+#  12  stopped for three epochs it is skipped (fail_streak 3); started again it
+#      says "skipped" and keeps every file.
+#  13  exit by the owner: the old hold list is served for one epoch and nothing
+#      after; after the release a new consent is signed (exit 0).
+#  14  `nodus-light run` (no storage role) on the same cluster verifies blocks.
+#  15  (only with --steps 15, inside tools/light_storage_netns.sh) the light node
+#      loses segment 1 and downloads it again over a link with a round trip of
+#      0, 50, 100, 200 ms (LS_RTTS): time per block; SIGKILL in the middle: the
+#      partial file is kept; epoch boundaries pass during a slow download
+#      (LS_RTT_LONG): it goes on and never shrinks. Not shown: the grace of a
+#      newly assigned file (the node held this one before).
+#  END full state_root and block id identical on 7/7 at one height; the pass
+#      line names E, P, BPY, birth generation, copies R, the number of members.
+#
+# PARAMETERS. E = 15, P = 24 E = 360, BPY 20, birth generation 8, R = 4 (the
+# no-row default, nodus_witness_chain_config.c:556-558; no vote is needed: a
+# chain born at generation 8 has every switch row at height 0). Members: the
+# light node, 4, 5, 6 at first, then 7, 1, 2 in step 9 (7 at most). Ports: the
+# seven nodes use 14000-14064; the light node listens on 14500 (own address
+# 127.0.0.2); nothing else is opened. Everything lives under
+# $BASE_DIR (the light node in $BASE_DIR/light1, its run.out / storage.log).
+#
+# BUILD FLAGS (nodus-server AND nodus-cli AND nodus-light from ONE tree)
+#   short epoch: -DDNAC_EPOCH_LENGTH=15 -DDNAC_BLOCKS_PER_YEAR=20
+#     -DDNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS=15
+#     -DDNAC_CHAIN_CONFIG_GRACE_ERGONOMIC_BLOCKS=15 -DDNAC_GOV_WINDOW_BLOCKS=45
+#   -DNODUS_STATE_PROOF_PRODUCTION_ENABLED=1   (the proof service is OFF in the
+#     default build: nodus_witness_state_proof.h:270-271; `nodus.json` has no key
+#     for it. `read_service_readers` is a different service, default 4, which
+#     the rows method rides on: nodus_witness_read_svc.h:97, nodus_node_config.c:748)
+#   -DQGP_FAULT_INJECT=ON (Debug) for step 10 only (NODUS_FAULT_STORAGE_ROWS_FLIP,
+#     nodus_witness_handlers.c); without it step 10 prints [MISSING COVERAGE].
+#   nodus-light is built from the same tree with the same DNAC_* flags
+#   (the light program compiles E: `p.epoch_length = DNAC_EPOCH_LENGTH`).
+# ENVIRONMENT, exported BEFORE stagef_up_v2.sh:
+#   STAGEF_BIRTH_GENERATION=8  STAGEF_EPOCH_LENGTH=15  STAGEF_BLOCKS_PER_YEAR=20
+#   STAGEF_CC_GRACE_SAFETY=15 STAGEF_CC_GRACE_ERGONOMIC=15
+#   STAGEF_TREASURY_POOL1_RAW=1000000000000000   (pool 1 funded: no pay without)
+#   STAGEF_STATE_SYNC=1                          (step 6: the nodes serve snapshots)
+#   STAGEF_DISTINCT_IPS=1                        (each node on 127.0.0.(10+N); may be
+#     set only for --resume, the preparation runs without it too)
+#   STAGEF_NODUS_BIN STAGEF_NODUSCLI_BIN         (the build above);
+#   STAGEF_NODUSLIGHT_BIN (default nodus/build/nodus-light)
+# Tools: sqlite3 xxd openssl(SHA3-512) ss python3 cmp cc (tools/stagef_src_ip.c).
+#
+# WHAT IT LEAVES BEHIND: the chain (nodes 4, 5, 6 + 7, 1, 2 registered storage
+# nodes, the light node registered then exited, segments 1..S published, pool 1
+# debited), $BASE_DIR/light1 and light_plain, $BASE_DIR/lstest/ (logs of every
+# CLI call, the consent files), node 6 wiped and state-synced, node 7 retired.
+# Single use: tear down with stagef_down.sh.
+#
+# HOW IT CAN LIE
+#  - E = 15 proves the logic, not 17 280. A segment is 360 blocks.
+#  - Step 2 compares the SET of finished files and the COUNT of `files_assigned`
+#    (storage.status has counts only, nodus_light_storage_cmd.c:612-631); the
+#    list of k the program computed is not printed anywhere, so a wrong k with
+#    a right count is caught only through the files that must exist and must not.
+#  - Step 4's "fresh" is read from seg-2.ok existing below the publication tip;
+#    a program that copied seg-2 from a peer without root would also pass it.
+#  - Step 5 trusts the verdict by its effect (accrual rose by exactly the share);
+#    a node that is not paid is a FAIL naming "not judged OK or weight 0".
+#  - Step 6 makes the light node the only reachable holder by refusing the
+#    connections between node 6 and nodes 4, 5; the choice among several holders
+#    is test_seg_fetch's.
+#  - 8a/8c/8b interrupt a file that exists for seconds at E = 15: when the
+#    window is missed the step is [MISSING COVERAGE] (exit 99), never a pass.
+#  - Distinct addresses are loopback addresses of one machine: no NAT, no
+#    router. addr_book_strict is off (loopback is not routable); every other
+#    filter of port 4004 is the production one (STAGEF_DISTINCT_IPS=1).
+# ESTIMATE (block counts, NOT measured; pumped chain ~4.7 s a block, JUDGMENT
+# from README "timeout_commit 4 s"): prepare ~395 blocks ~ 0.5 h; steps 1-8 up to
+# segment 2 published (750) ~ 0.5 h; steps 5-7, 10-12 to ~1250 ~ 1.2 h; step 9
+# needs LS_STEP9_SEGMENTS=10 published: 390 + 9*360 = 3630 + 2E ~ 4.3 h; step
+# 13 ~ 0.2 h; in all ~ 5-6 h. --production: 18 720 blocks for step 3 alone.
+# ════════════════════════════════════════════════════════════════════
+set -euo pipefail
+
+MODE=all; RESUME=""; STEPS=""; PRODUCTION=0
+usage() {
+    echo "usage: $0 [--prepare | --resume DIR] [--steps N,M,...] [--production]" >&2
+    exit "${1:-2}"
+}
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --prepare)    MODE=prepare ;;
+        --resume)     [ $# -ge 2 ] || usage; RESUME="$2"; MODE=resume; shift ;;
+        --steps)      [ $# -ge 2 ] || usage; STEPS="$2"; shift ;;
+        --production) PRODUCTION=1 ;;
+        -h|--help)    usage 0 ;;
+        *)            usage ;;
+    esac
+    shift
+done
+if [ -n "$RESUME" ]; then
+    [ -d "$RESUME" ] || { echo "[FAIL] --resume: $RESUME is not a directory" >&2; exit 1; }
+    BASE_DIR="$(cd "$RESUME" && pwd)"; export BASE_DIR
+fi
+. "$(dirname "$0")/../stagef_env.sh"
+S_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+stagef_split_skip_if --reason "storage RPCs and the light node were not checked through a split core" \
+    $(seq 1 "$STAGEF_COMMITTEE_SIZE")
+
+LIGHT_DUMPS=0
+ok()   { echo "[ok] $*"; }
+info() { echo "[info] $*"; }
+MISSING=""
+missing() { MISSING="$MISSING"$'\n'"[MISSING COVERAGE] $*"; echo "[MISSING COVERAGE] $*"; }
+dump_light() {
+    [ -n "${LDIR:-}" ] && [ -d "$LDIR" ] || return 0
+    [ "$LIGHT_DUMPS" = 0 ] || return 0
+    LIGHT_DUMPS=1
+    echo "--- light node ($LDIR) ---" >&2
+    "$LIGHT" storage status --data "$LDIR" --chain-id "$CHAIN_HEX" >&2 2>&1 || true
+    cat "$LDIR/storage.status" >&2 2>/dev/null || true
+    ls -l "$LDIR/segments" >&2 2>/dev/null || true
+    tail -40 "$LDIR/storage.log" >&2 2>/dev/null || true
+    tail -5 "$LDIR/run.out" >&2 2>/dev/null || true
+    echo "--- end light node ---" >&2
+}
+die() { dump_light || true; echo "[FAIL] $*" >&2; exit 1; }
+skip99() { echo "[SKIP] $*"; exit 99; }
+
+SRV="$STAGEF_NODUS_BIN"; CLI="$STAGEF_NODUSCLI_BIN"
+LIGHT="${STAGEF_NODUSLIGHT_BIN:-$STAGEF_REPO_ROOT/nodus/build/nodus-light}"
+TOOL="$S_DIR/tools/light_storage_tool.py"
+CONF="$BASE_DIR/v2_genesis.conf"
+N="$STAGEF_COMMITTEE_SIZE"
+LOGD="$BASE_DIR/lstest"; mkdir -p "$LOGD"
+LDIR="$BASE_DIR/light1"
+LIP=127.0.0.2; LPORT=14500
+STEP9_SEGMENTS="${LS_STEP9_SEGMENTS:-10}"
+SPAN_LOSS_MAX="${LS_SPAN_LOSS_MAX:-0}"
+FRESH_K="${LS_FRESH_SEGMENT:-2}"        # step 4 watches this segment being built
+
+# ── gates (rc 99 = a missing prerequisite, named; a skip is never a pass) ──
+for pair in "STAGEF_NODUS_BIN=$SRV" "STAGEF_NODUSCLI_BIN=$CLI" "STAGEF_NODUSLIGHT_BIN=$LIGHT"; do
+    [ -x "${pair#*=}" ] || skip99 "${pair%%=*} is unset or not executable ('${pair#*=}')"
+done
+for t in sqlite3 xxd openssl ss python3 cmp; do
+    command -v "$t" >/dev/null 2>&1 || skip99 "'$t' is not installed"
+done
+[ "$(printf 'abc' | openssl dgst -sha3-512 2>/dev/null | awk '{print $NF}')" = \
+  "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0" ] \
+    || skip99 "this openssl has no working SHA3-512"
+[ -n "${BASE_DIR:-}" ] && [ -d "$BASE_DIR" ] || die "no active Stage F run (bring one up with stagef_up_v2.sh)"
+[ -f "$CONF" ] || skip99 "no $CONF — this scenario needs a stagef_up_v2.sh bring-up"
+[ "$(stagef_birth_generation)" = 8 ] || skip99 "the genesis document names birth_generation $(stagef_birth_generation), not 8 (STAGEF_BIRTH_GENERATION=8 before bring-up)"
+E=$(sed -n 's/^epoch_length *= *\([0-9][0-9]*\) *$/\1/p' "$CONF")
+case "$E" in 15|720) ;; *) skip99 "the genesis epoch_length is '${E:-?}' (15 or 720 expected)" ;; esac
+if [ "$E" = 720 ] && [ "$PRODUCTION" != 1 ]; then skip99 "E = 720: run with --production (steps 1 to 4 only)"; fi
+if [ "$E" = 15 ] && [ "$PRODUCTION" = 1 ]; then skip99 "--production needs a chain with E = 720"; fi
+P=$(( 24 * E )); DELAY=$(( 2 * E ))
+BPY=$(sed -n 's/^blocks_per_year *= *\([0-9][0-9]*\) *$/\1/p' "$CONF" | head -1); BPY="${BPY:-${STAGEF_BLOCKS_PER_YEAR:-6307200}}"
+INTERVAL=$(sed -n 's/^payout_interval_epochs *= *\([0-9][0-9]*\) *$/\1/p' "$CONF")
+case "$INTERVAL" in ''|*[!0-9]*) die "no payout_interval_epochs in $CONF" ;; esac
+stagef_distinct_ips || [ "$MODE" = prepare ] || skip99 "STAGEF_DISTINCT_IPS=1 is needed: the reachability check opens one window per address, seven checkers on 127.0.0.1 cannot answer"
+[ "$INTERVAL" -gt 1 ] || skip99 "payout_interval_epochs = $INTERVAL: every boundary is a payday"
+CHAIN_HEX=$(tr -d '\n' < "$BASE_DIR/v2_chain_id" | tr 'A-F' 'a-f')
+[[ "$CHAIN_HEX" =~ ^[0-9a-f]{64}$ ]] || die "$BASE_DIR/v2_chain_id is not 64 hex characters"
+PIN=$(cat "$BASE_DIR/v2_genesis_pin" 2>/dev/null || true)
+printf '%s' "$BASE_DIR" > "$STAGEF_POINTER"          # stagef_down.sh finds a resumed copy
+"$LIGHT" storage -h 2>&1 | grep -q -- '--local-test' || skip99 "$LIGHT has no \`storage ... --local-test\` (an older nodus-light)"
+POOL_UNSET=0
+
+# ── script-local helpers (test_storage_archive.sh's, unless noted) ──
+db_of()  { stagef_node_chain_db "$1"; }
+tip_of() { stagef_cmt_tip "$(db_of "$1")"; }
+node_keys() { echo "$(stagef_node_dir "$1")/identity"; }
+fp_lc() { tr 'A-F' 'a-f' < "$1/nodus.fp"; }
+node_log() { stagef_node_log "$1"; }
+dial_for() { if [ "$2" = "$(node_keys "$1")" ]; then echo $(( $1 % N + 1 )); else echo "$1"; fi; }
+sq() { sqlite3 "$(db_of "$1")" "$2" 2>/dev/null || echo ERR; }
+q1() { sq 1 "$1"; }
+node_up() { [ -n "$(stagef_node_pids "$1")" ]; }
+
+CONSENT_AHEAD=150
+CS_EXP=0
+claim_leaf() {
+    local keys="$1" node="$2" port db fp log h wrc
+    port=$(stagef_tcp_port "$(dial_for "$node" "$keys")"); db=$(db_of "$node"); fp=$(cat "$keys/nodus.fp")
+    log="$LOGD/claim_$(basename "$keys")_$(basename "$(dirname "$keys")").log"
+    "$CLI" -s 127.0.0.1 -p "$port" v2-claim --config "$CONF" --db "$db" --keys "$keys" \
+        --submit "127.0.0.1:$port" > "$log" 2>&1 || { cat "$log" >&2; die "v2-claim for $keys was refused"; }
+    h=$(stagef_cmt_wait_row "$db" "SELECT COUNT(*) FROM utxo_set WHERE owner = '$fp'
+           AND token_id = zeroblob(64) AND amount > $STAGEF_PUMP_FEE_RAW;") && wrc=0 || wrc=$?
+    [ "$wrc" = 0 ] || die "the claimed coin of $keys never appeared (rc=$wrc, tip $h)"
+    ok "claimed the genesis leaf of $keys (tip $h)"
+}
+# pump to a height (a pumped chain makes a block in seconds; an idle one in ~60 s)
+pump_to() {
+    local h rc=0
+    h=$(stagef_cmt_pump_to "$(db_of 1)" "$1" 3) || rc=$?
+    [ "$rc" = 0 ] || die "the pump stopped at tip $h before $1 (rc $rc: 1 stall, 2 dropped, 3 fault)"
+}
+# wait_cond DESC MAX_BLOCKS CMD... — pump one block at a time and test CMD. The
+# bound is BLOCK DISTANCE since the call (MAX_BLOCKS); the light process must
+# still run when CMD needs it (LIGHT_NEEDED=1), else the wait is a FAIL at once.
+LIGHT_NEEDED=0
+wait_cond() {
+    local desc="$1" maxb="$2" t0 t; shift 2
+    t0=$(tip_of 1)
+    while ! eval "$*"; do
+        if [ "$LIGHT_NEEDED" = 1 ] && ! light_alive; then die "$desc: the light node is not running"; fi
+        t=$(tip_of 1)
+        [ $(( t - t0 )) -lt "$maxb" ] || die "$desc: not met within $maxb blocks (tip $t0 -> $t)"
+        pump_to $(( t + 1 ))
+        sleep 1
+    done
+}
+wait_tip() { [ "$(tip_of 1)" -ge "$1" ] || pump_to "$1"; }
+
+# ── the light node ───────────────────────────────────────────────────
+NODE_ARGS=()
+for _n in $(seq 1 "$N"); do
+    NODE_ARGS+=(--node "$(stagef_node_ip "$_n"):$(stagef_tcp_port "$_n"):$(fp_lc "$(node_keys "$_n")")")
+done
+LOCAL=(--local-test --bind "$LIP" --listen "$LPORT" --dial-source "$LIP" --update-every 60)
+lt()  { local sub="$1"; shift; "$LIGHT" storage "$sub" --data "$LDIR" --chain-id "$CHAIN_HEX" "$@"; }
+LRC=0; LOUT=""
+lt_rc() {      # lt_rc LOGNAME SUB ARGS... — output to $LOGD/LOGNAME, rc in LRC
+    local name="$1"; shift
+    LRC=0; "$@" > "$LOGD/$name.out" 2>&1 || LRC=$?
+    LOUT=$(cat "$LOGD/$name.out"); printf '%s\n' "$LOUT"
+}
+light_pid() { cat "$LDIR/run.pid" 2>/dev/null || true; }
+light_alive() { local p; p=$(light_pid); [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+start_light() {
+    [ -z "$(light_pid)" ] || ! light_alive || die "the light node already runs (pid $(light_pid))"
+    # `cd` on its own line: `cd X && prog &` runs prog in a subshell whose pid
+    # would be the one written down, and a stop would miss the program
+    ( cd "$LDIR" || exit 1
+      nohup "$LIGHT" storage run --data "$LDIR" --chain-id "$CHAIN_HEX" \
+        "${NODE_ARGS[@]}" "${LOCAL[@]}" >> "$LDIR/run.out" 2>&1 & echo $! > "$LDIR/run.pid" )
+    sleep 2
+    light_alive || die "the light node ended at start (see run.out)"
+}
+# stop_light [SIG] — a clean stop is within NLCMD_STOP_MAX_S = 12 s; 20 s here
+stop_light() {
+    local sig="${1:-TERM}" p i
+    p=$(light_pid); [ -n "$p" ] || return 0
+    kill -s "$sig" "$p" 2>/dev/null || true
+    for i in $(seq 1 40); do kill -0 "$p" 2>/dev/null || return 0; sleep 0.5; done
+    die "the light node (pid $p) did not exit within 20 s of SIG$sig (the program's own bound is 12 s)"
+}
+skv() { sed -n "s/^$1=//p" "$LDIR/storage.status" 2>/dev/null | head -1; }
+LFP=""
+held_ks() { ls "$LDIR/segments" 2>/dev/null | sed -n 's/^seg-\([0-9][0-9]*\)\.ok$/\1/p' | sort -n; }
+max_published() { q1 "SELECT COALESCE(MAX(k),0) FROM v2_storage_segments;"; }
+
+# the witness's hold list of the light node at boundary H (nodus_witness_storage_member_ks,
+# nodus_witness_v2_storage.c:1131-1177, rows from st_ks_rows_at :1061-1088)
+hold_expected() {
+    local H="$1" X=$(( $1 - E )) q
+    q="SELECT k FROM v2_storage_assign WHERE node_fp = X'$LFP' AND from_h <= $H AND (to_h IS NULL OR to_h > $H)"
+    [ "$H" -gt "$E" ] && q="$q UNION SELECT k FROM v2_storage_assign WHERE node_fp = X'$LFP' AND from_h <= $X AND (to_h IS NULL OR to_h > $X)"
+    sq 1 "$q ORDER BY k;"
+}
+registry_row() {   # NODE FPHEX -> status|exit|fail_streak|grace_until|bond
+    sq "$1" "SELECT status||'|'||exit_height||'|'||fail_streak||'|'||grace_until||'|'||bond FROM v2_storage_nodes WHERE node_fp = X'$2';"
+}
+in_set() { [ "$(sq "$1" "SELECT COUNT(*) FROM v2_storage_set_members WHERE epoch_start = $2 AND node_fp = X'$3';")" = 1 ]; }
+
+# consent + register for a full node (its own key owns it) — test_storage_archive.sh consent_make/st_register
+register_node() {
+    local n="$1" keys fp port exp f log
+    keys=$(node_keys "$n"); fp=$(fp_lc "$keys"); port=$(stagef_tcp_port "$(dial_for "$n" "$keys")")
+    exp=$(( $(tip_of 1) + CONSENT_AHEAD )); f="$LOGD/consent_node$n.txt"; log="$LOGD/register_node$n.log"
+    "$CLI" -s 127.0.0.1 -p "$(stagef_tcp_port "$(dial_for "$n" "$keys")")" -i "$keys" \
+        storage consent --owner "$fp" --expiry "$exp" --out "$f" > "$LOGD/consent_node$n.log" 2>&1 \
+        || { cat "$LOGD/consent_node$n.log" >&2; die "node$n's storage consent was refused"; }
+    "$CLI" -s 127.0.0.1 -p "$port" storage register --keys "$keys" --consent "$f" \
+        --submit "127.0.0.1:$port" > "$log" 2>&1 || { cat "$log" >&2; die "storage register of node$n was refused"; }
+    wait_cond "node$n's registry row" 20 'test "$(registry_row 1 "$fp" | cut -d"|" -f1)" = 1'
+    ok "node$n registered as a storage node (owner = its own key), row $(registry_row 1 "$fp")"
+}
+all_nodes_equal() {   # LABEL SQL — identical text on every node
+    local a="" n r first=""
+    for n in $(seq 1 "$N"); do
+        r=$(sq "$n" "$2")
+        [ "$r" != ERR ] || die "$1: node$n could not read it"
+        if [ -z "$first" ]; then first="$r"; elif [ "$r" != "$first" ]; then die "$1: node$n differs: '$r' vs '$first'"; fi
+    done
+    printf '%s' "$first"
+}
+
+# ═════════════════════════════ PREPARE ═══════════════════════════════
+prepare() {
+    local n tipx b
+    for n in $(seq 1 "$N"); do node_up "$n" || die "node$n is not running — bring up with stagef_up_v2.sh"; done
+    [ "$(q1 'SELECT COUNT(*) FROM v2_storage_nodes;')" = 0 ] || die "the storage registry is not empty — needs a fresh bring-up"
+    [ "$(q1 'SELECT COUNT(*) FROM v2_storage_segments;')" = 0 ] || die "a segment is already published — needs a fresh bring-up"
+    local p1; p1=$(q1 "SELECT balance FROM v2_treasury WHERE pool_id = 1;")
+    case "$p1" in ''|*[!0-9]*) die "treasury pool 1 unreadable ('$p1')" ;; esac
+    [ "$p1" -ge 131072 ] || skip99 "pool 1 holds $p1 raw: export STAGEF_TREASURY_POOL1_RAW=1000000000000000 before bring-up"
+    [ -d "$BASE_DIR/v2user/identity" ] || die "no $BASE_DIR/v2user (the owner of the light node)"
+    stagef_cmt_pump_ready "$(db_of 1)" || die "the pump is not available"
+    ok "gates: birth generation 8, E=$E, P=$P, pool 1 = $p1 raw, no storage registry, pump ready"
+    claim_leaf "$BASE_DIR/v2user/identity" 1
+    for n in 4 5 6; do claim_leaf "$(node_keys $n)" "$n"; done
+    for n in 4 5 6; do register_node "$n"; done
+    tipx=$(( P + DELAY + 5 * E ))
+    info "pumping to $tipx (segment 1 is published at the first boundary >= $(( P + DELAY )))"
+    pump_to "$tipx"
+    wait_cond "segment 1 published" 5 'test "$(max_published)" -ge 1'
+    b=$(q1 "SELECT published_height FROM v2_storage_segments WHERE k = 1;")
+    [ "$(( b % E ))" = 0 ] && [ "$b" -ge $(( P + DELAY )) ] || die "segment 1 published at $b (expected a boundary >= $(( P + DELAY )))"
+    all_nodes_equal "segment 1 row" "SELECT k||'|'||lower(hex(root))||'|'||published_height FROM v2_storage_segments;" >/dev/null
+    ok "segment 1 published at $b, identical on 7/7; members: $(q1 'SELECT COUNT(*) FROM v2_storage_nodes WHERE status = 1;')"
+    for n in $(seq 1 "$N"); do
+        [ -s "$(stagef_node_dir "$n")/data/segments/seg-1.ok" ] || [ "$n" -lt 4 ] || [ "$n" -gt 6 ] || \
+            wait_cond "node$n's seg-1.ok" 10 test -s "$(stagef_node_dir "$n")/data/segments/seg-1.ok"
+    done
+    echo "$tipx|$E|$P" > "$BASE_DIR/ls_prepared"
+}
+stop_all_nodes() {
+    local n rc
+    for n in $(seq 1 "$N"); do
+        rc=0; stagef_stop_node "$n" TERM || rc=$?
+        [ "$rc" = 0 ] || [ "$rc" = 1 ] || die "stopping node$n failed (rc $rc)"
+    done
+}
+start_all_nodes() {
+    local n
+    for n in $(seq 1 "$N"); do
+        node_up "$n" || stagef_spawn_node "$n" || die "node$n did not come up"
+    done
+}
+
+# ═════════════════════════════ STEPS ═════════════════════════════════
+OWNER_KEYS="$BASE_DIR/v2user/identity"
+want() { [ -z "$STEPS" ] || [[ ",$STEPS," == *",$1,"* ]]; }
+STEPS_RUN=""
+
+step1() {
+    STEPS_RUN="$STEPS_RUN 1"
+    mkdir -p "$LDIR"
+    lt_rc init lt init >/dev/null; [ "$LRC" = 0 ] || die "init exited $LRC"
+    LFP=$(printf '%s' "$LOUT" | sed -n 's/^Its key fingerprint: \([0-9a-f]\{128\}\)$/\1/p' | head -1)
+    [ "${#LFP}" = 128 ] || die "init printed no key fingerprint"
+    echo "$LFP" > "$LDIR/fp.txt"
+    ok "1: init: node key ${LFP:0:16}.."
+    # blocked listener: the checkers dial the address they SAW (the dial source .2) but the
+    # listener is on .3 — nobody answers there (no root needed)
+    lt_rc check_blocked lt check "${NODE_ARGS[@]}" --local-test --bind 127.0.0.3 --listen "$LPORT" \
+        --dial-source "$LIP" --update-every 60
+    [ "$LRC" = 3 ] || die "1: check with the listener on the wrong address exited $LRC, expected 3 (not reachable)"
+    ok "1: check with a blocked listener: exit 3, \"cannot be reached\""
+    sleep 62                                   # a checker answers a stranger once in 60 s
+    lt_rc check lt check "${NODE_ARGS[@]}" "${LOCAL[@]}"
+    [ "$LRC" = 0 ] || die "1: check exited $LRC, expected 0 (reachable)"
+    ok "1: check: exit 0, reachable"
+    # consent: needs the check again (a minute apart)
+    local exp code f="$LOGD/consent_light.txt" ofp
+    ofp=$(cat "$OWNER_KEYS/nodus.fp" | tr 'A-F' 'a-f')
+    exp=$(( $(tip_of 1) + CONSENT_AHEAD ))
+    code="nodus-consent-v1:storage:$ofp:$exp:$CHAIN_HEX"
+    sleep 62
+    lt_rc consent lt consent "$code" --yes --out "$f" "${NODE_ARGS[@]}" "${LOCAL[@]}"
+    [ "$LRC" = 0 ] && [ -s "$f" ] || die "1: consent exited $LRC / no file (see $LOGD/consent.out)"
+    local pkhex; pkhex=$(xxd -p "$LDIR/identity/nodus.pk" | tr -d '\n'); local zero; zero=$(printf '%0128d' 0)
+    local -a L=(); mapfile -t L < "$f"
+    [ "${#L[@]}" = 8 ] && [ "${L[0]}" = "nodus-valbind-consent v1" ] && [ "${L[1]}" = "op 3" ] \
+        && [ "${L[2]}" = "chain_id $CHAIN_HEX" ] && [ "${L[3]}" = "subject $zero" ] \
+        && [ "${L[4]}" = "owner $ofp" ] && [ "${L[5]}" = "consensus_pk $pkhex" ] \
+        && [ "${L[6]}" = "expiry $exp" ] && [[ "${L[7]}" =~ ^sig\ [0-9a-f]{9254}$ ]] \
+        || die "1: the consent file is not the eight-line container for op 3 / this chain / this owner / this key / this expiry"
+    ok "1: consent signed after a reachable check; file = the container (op 3, owner ${ofp:0:16}.., expiry $exp)"
+    local port; port=$(stagef_tcp_port 1)
+    "$CLI" -s 127.0.0.1 -p "$port" storage register --keys "$OWNER_KEYS" --consent "$f" \
+        --submit "127.0.0.1:$port" > "$LOGD/register_light.log" 2>&1 \
+        || { cat "$LOGD/register_light.log" >&2; die "1: storage register of the light node was refused"; }
+    wait_cond "the light node's registry row" 20 'test "$(registry_row 1 "$LFP" | cut -d"|" -f1)" = 1'
+    REG_H=$(q1 "SELECT registered_height FROM v2_storage_nodes WHERE node_fp = X'$LFP';")
+    ok "1: registered at height $REG_H: row $(registry_row 1 "$LFP")"
+    sleep 62
+    lt_rc consent2 lt consent "$code" --yes --out "$LOGD/consent_light2.txt" "${NODE_ARGS[@]}" "${LOCAL[@]}"
+    [ "$LRC" = 5 ] || die "1: consent after the registration exited $LRC, expected 5 (already registered)"
+    grep -q 'already registered' "$LOGD/consent2.out" || die "1: the answer does not say 'already registered'"
+    [ ! -e "$LOGD/consent_light2.txt" ] || die "1: consent signed a second time (file written)"
+    ok "1: consent after the registration: exit 5, \"already registered\", nothing signed"
+    [ "$(max_published)" -ge 1 ] && [ "$(q1 "SELECT published_height FROM v2_storage_segments WHERE k = 1;")" -lt "$REG_H" ] \
+        || die "1: segment 1 was not published before the registration (step 3's premise)"
+}
+
+FIRST_H=""
+light_ready() {   # the status file is fresh, no network trouble, a verified block exists
+    [ -s "$LDIR/storage.status" ] && [ "$(skv last_block)" -gt 0 ] 2>/dev/null
+}
+expected_matches() {      # status counts and files = witness hold list at the light node's own H
+    local lb H exp held n_exp extra k newest
+    lb=$(skv last_block); [ -n "$lb" ] && [ "$lb" -gt 0 ] || return 1
+    H=$(( lb / E * E )); [ "$H" -gt 0 ] || return 1
+    [ "$(( $(tip_of 1) / E * E ))" = "$H" ] || return 1       # the light node is in the chain's epoch
+    in_set 1 "$H" "$LFP" || return 1
+    exp=$(hold_expected "$H"); n_exp=$(printf '%s\n' "$exp" | grep -c . || true)
+    [ "$(skv files_assigned)" = "$n_exp" ] || return 1
+    held=$(held_ks)
+    for k in $exp; do printf '%s\n' "$held" | grep -qx "$k" || return 1; done
+    newest=$(max_published)
+    for k in $held; do
+        printf '%s\n' "$exp" | grep -qx "$k" || [ "$k" -gt $(( newest - 7 )) ] || return 1
+    done
+    CMP_H="$H"; CMP_EXP="$exp"
+    return 0
+}
+step2() {
+    STEPS_RUN="$STEPS_RUN 2"
+    LIGHT_NEEDED=1
+    local nb h1 h2 s1
+    nb=$(( ($(tip_of 1) / E + 1) * E )); wait_tip $(( nb + 2 ))
+    wait_cond "the light node a member of a frozen set" $(( 3 * E )) 'in_set 1 "$(( $(tip_of 1) / E * E ))" "$LFP"'
+    h1=$(( $(tip_of 1) / E * E ))
+    all_nodes_equal "set(H)" "SELECT group_concat(lower(hex(node_fp))) FROM (SELECT node_fp FROM v2_storage_set_members WHERE epoch_start = $h1 ORDER BY node_fp);" >/dev/null
+    ok "2: the light node is in the frozen set of $h1 (7/7 identical members: $(q1 "SELECT COUNT(*) FROM v2_storage_set_members WHERE epoch_start = $h1;"))"
+    wait_cond "status counts and files = the witness's hold list" $(( 4 * E )) expected_matches
+    s1="$CMP_H"
+    ok "2: boundary $s1: files_assigned = $(skv files_assigned) = the witness's list [$(echo $CMP_EXP)]; finished files [$(echo $(held_ks))]"
+    # a second, later boundary
+    wait_tip $(( s1 + 2 * E + 2 ))
+    wait_cond "the same at a later boundary" $(( 4 * E )) expected_matches
+    h2="$CMP_H"
+    [ "$h2" -gt "$s1" ] || die "2: the second comparison is at the same boundary $h2"
+    ok "2: boundary $h2: the same equality (the two boundaries $s1 and $h2; lists $( [ "$(hold_expected "$s1")" = "$(hold_expected "$h2")" ] && echo equal || echo different))"
+}
+
+cmp_file() {   # LIGHT_FILE OTHER_FILE
+    [ -s "$1" ] && [ -s "$2" ] && cmp -s "$1" "$2"
+}
+full_node_with() {   # k -> a node of 4 5 6 holding seg-k.ok
+    local n
+    for n in 4 5 6 7 1 2; do [ -s "$(stagef_node_dir $n)/data/segments/seg-$1.ok" ] && { echo "$n"; return 0; }; done
+    return 1
+}
+seg_equal() {   # k
+    local k="$1" n ext
+    n=$(full_node_with "$k") || return 1
+    for ext in dat idx ok; do
+        cmp_file "$LDIR/segments/seg-$k.$ext" "$(stagef_node_dir "$n")/data/segments/seg-$k.$ext" || return 1
+    done
+    SEG_EQ_NODE="$n"
+}
+step3() {
+    STEPS_RUN="$STEPS_RUN 3"
+    LIGHT_NEEDED=1
+    wait_cond "segment 1 complete on the light node" $(( 6 * E )) test -s "$LDIR/segments/seg-1.ok"
+    wait_cond "segment 1 byte-equal to a full node's" 10 seg_equal 1
+    ok "3: segment 1 (published at $(q1 'SELECT published_height FROM v2_storage_segments WHERE k = 1;'), registered at $REG_H): seg-1.dat/.idx/.ok byte-equal to node$SEG_EQ_NODE's export"
+}
+
+bits_ok() {   # H -> sets REP_Y REP_I for the light node's bit in the reports of epoch H
+    local i rows seat bm
+    i=$(sq 1 "SELECT COUNT(*) FROM v2_storage_set_members WHERE epoch_start = $1 AND node_fp < X'$LFP';")
+    rows=$(sq 1 "SELECT lower(hex(bitmap)) FROM v2_storage_reports WHERE epoch_start = $1;")
+    REP_Y=0; REP_I=0
+    for bm in $rows; do
+        REP_I=$(( REP_I + 1 ))
+        local byte=$(( 16#${bm:$(( (i / 8) * 2 )):2} ))
+        [ $(( (byte >> (i % 8)) & 1 )) = 1 ] && REP_Y=$(( REP_Y + 1 ))
+    done
+    [ "$REP_I" -gt 0 ]
+}
+step4() {
+    STEPS_RUN="$STEPS_RUN 4"
+    LIGHT_NEEDED=1
+    local k="$FRESH_K" t
+    local k_end=$(( k * P )) pub=$(( k * P + DELAY ))
+    info "4: segment $k covers up to height $k_end and is published at $pub"
+    [ "$(tip_of 1)" -lt "$k_end" ] || die "4: the tip is already at $(tip_of 1): segment $k cannot be watched being built (LS_FRESH_SEGMENT)"
+    wait_tip $(( k_end + 2 ))
+    # the light node must have built segment k from fresh blocks BEFORE it is published
+    wait_cond "seg-$k.ok built from fresh blocks before the publication" $(( DELAY - 3 )) test -s "$LDIR/segments/seg-$k.ok"
+    t=$(tip_of 1)
+    [ "$t" -lt "$pub" ] && [ "$(max_published)" -lt "$k" ] \
+        || die "4: seg-$k.ok appeared only at tip $t (published segments: $(max_published); publication at $pub) — not fresh"
+    ok "4: seg-$k.ok exists at tip $t, below the publication height $pub (nothing was published yet): built from fresh blocks"
+    wait_cond "segment $k published" $(( DELAY + 5 )) 'test "$(max_published)" -ge "$k"'
+    local ph; ph=$(q1 "SELECT published_height FROM v2_storage_segments WHERE k = $k;")
+    wait_cond "segment $k byte-equal to a full node's" $(( 2 * E )) seg_equal "$k"
+    ok "4: segment $k published at $ph; seg-$k.dat/.idx/.ok byte-equal to node$SEG_EQ_NODE's"
+    # the reports of epoch ph (committed in (ph+E, ph+E+E/2]); read before ph+2E prunes them
+    wait_tip $(( ph + E + E / 2 + 1 ))
+    [ "$(tip_of 1)" -lt $(( ph + 2 * E )) ] || die "4: the report window of $ph closed before it could be read (tip $(tip_of 1))"
+    bits_ok "$ph" || die "4: no committed report for epoch $ph"
+    [ $(( 3 * REP_Y )) -gt $(( 2 * REP_I )) ] \
+        || die "4: the light node's bit in epoch $ph is set by $REP_Y of $REP_I seats (needs 3Y > 2I)"
+    ok "4: epoch $ph (its first epoch with segment $k): the light node's bit set by $REP_Y of $REP_I reporting seats"
+}
+
+snap_settle() {   # NODE -> tip|pool1|accrual of the light node's owner, ONE statement (one read state)
+    sq "$1" "SELECT (SELECT MAX(global_height) FROM v2_blocks)||'|'||(SELECT balance FROM v2_treasury WHERE pool_id = 1)||'|'||COALESCE((SELECT amount FROM v2_reward_accrual WHERE owner_fp = X'$OWNER_FP'),0);"
+}
+step5() {
+    STEPS_RUN="$STEPS_RUN 5"
+    LIGHT_NEEDED=1
+    OWNER_FP=$(tr 'A-F' 'a-f' < "$OWNER_KEYS/nodus.fp")
+    local H B pre post gu hu W budget exp d tp pp ap tq pq aq n members
+    # the first epoch H >= the next boundary in which the light node holds files, is not in grace,
+    # and whose settlement B = H + 2E is not a payday
+    H=$(( ($(tip_of 1) / E + 1) * E ))
+    while :; do
+        wait_tip $(( H + 1 ))
+        gu=$(sq 1 "SELECT grace_until FROM v2_storage_set_members WHERE epoch_start = $H AND node_fp = X'$LFP';")
+        hu=$(sq 1 "SELECT held_union FROM v2_storage_member_epoch WHERE epoch_start = $H AND node_fp = X'$LFP';")
+        B=$(( H + 2 * E ))
+        if [ -n "$gu" ] && [ "$gu" != ERR ] && [ "$H" -ge "$gu" ] && [ -n "$hu" ] && [ "$hu" -gt 0 ] && [ $(( (B / E) % INTERVAL )) != 0 ]; then break; fi
+        [ "$H" -lt $(( $(max_published) * P + 40 * E )) ] || die "5: no epoch with the light node paid-eligible and a non-payday settlement was found"
+        H=$(( H + E ))
+    done
+    info "5: epoch H=$H (grace_until $gu, held_union $hu): settlement at B=$B"
+    wait_tip $(( B - 2 ))                         # after the previous settlement at B-E, before B
+    pre=$(snap_settle 1); tp="${pre%%|*}"; pp=$(echo "$pre" | cut -d'|' -f2); ap="${pre##*|}"
+    [ "$tp" -lt "$B" ] && [ "$tp" -gt $(( B - E )) ] || die "5: the pre-read was at tip $tp, outside ($(( B - E )), $B)"
+    wait_tip $(( B + 1 ))
+    for n in $(seq 1 "$N"); do
+        post=$(snap_settle "$n"); tq="${post%%|*}"
+        [ "$tq" -ge "$B" ] && [ "$tq" -lt $(( B + E )) ] || die "5: node$n's post-read was at tip $tq, outside [$B, $(( B + E )))"
+        pq=$(echo "$post" | cut -d'|' -f2); aq="${post##*|}"
+        [ "$n" != 1 ] || { P1_POST="$pq"; A1_POST="$aq"; }
+        [ "$pq|$aq" = "$P1_POST|$A1_POST" ] || die "5: node$n reads pool1|accrual $pq|$aq, node1 $P1_POST|$A1_POST"
+    done
+    # expected, from committed rows only
+    W=$(sq 1 "SELECT COALESCE(SUM(me.held_union),0) FROM v2_storage_member_epoch me JOIN v2_storage_set_members sm ON sm.epoch_start = me.epoch_start AND sm.node_fp = me.node_fp WHERE me.epoch_start = $H AND $H >= sm.grace_until;")
+    exp=$(python3 -I -c "
+b=($pp)>>16; w=$hu*$P; W=$W*$P
+print(b*w//W if W>0 else 0)")
+    d=$(( A1_POST - ap ))
+    [ "$exp" -gt 0 ] || die "5: the expected share is 0 (budget ${pp}>>16, weight $hu*$P, W $W*$P) — nothing to prove"
+    [ "$d" = "$exp" ] || die "5: the owner's accrual rose by $d, expected exactly $exp (= floor(($pp>>16) * $hu*$P / ($W*$P))); pool 1 $pp -> $P1_POST. 0 means: not judged OK, or in grace."
+    ok "5: settlement at $B (pre tip $tp, post tip $tq): owner accrual +$d = floor(($pp>>16) * $((hu*P)) / $((W*P))) exactly; pool 1 $pp -> $P1_POST; 7/7 equal"
+}
+
+p2p_addr() { echo "$(stagef_node_ip "$1"):$(stagef_witness_port "$1")"; }
+unblock_all() { rm -f "${BASE_DIR:?}"/node[1-7]/blocked_addr "${BASE_DIR:?}"/node[1-7]/fetch_not_held; }
+step6() {
+    STEPS_RUN="$STEPS_RUN 6"
+    LIGHT_NEEDED=1
+    local nd="$(stagef_node_dir 6)" nlog; nlog="$(node_log 6)"
+    local lpid n k b1 ks got t0 t1
+    # (without the fault build the switch does nothing and the file comes from
+    # another node: the check of the source below then fails)
+    lpid=$(light_pid)
+    stagef_stop_node 6 KILL || die "stopping node6 failed"
+    sleep 3
+    rm -f "${nd:?}/data/"*.db "${nd:?}/data/"*.db-wal "${nd:?}/data/"*.db-shm "${nd:?}/data/.witness_db_seen" \
+          "${nd:?}/data/.bootstrap_in_progress" "${nd:?}/data/.recovery_in_progress" \
+          "${nd:?}/data/state_sync_attack.lock" "${nd:?}/data/state_sync_unresolved.record"
+    rm -rf "${nd:?}/data/archive" "${nd:?}/data/snapshots" "${nd:?}/data/.v2join.restore" \
+           "${nd:?}/data/.v2join.tmp" "${nd:?}/data/segments"
+    : > "$nlog"
+    # the other two holders (4, 5) and node 6 cannot connect to each other: the
+    # light node is the ONLY holder node 6 can fetch from
+    { p2p_addr 4; p2p_addr 5; } > "$nd/blocked_addr"
+    p2p_addr 6 > "$(stagef_node_dir 4)/blocked_addr"
+    p2p_addr 6 > "$(stagef_node_dir 5)/blocked_addr"
+    # the nodes that hold no file still have every block of this short chain and
+    # would serve them; on the real chain they have pruned them. They answer
+    # "not held" while this file exists (fault build, nodus_witness_storage_fetch.c)
+    for n in 1 2 3 7; do : > "$(stagef_node_dir "$n")/fetch_not_held"; done
+    stagef_write_node_ss_join_config 6 || die "could not write node6's state sync join config"
+    stagef_spawn_node 6 --v2-genesis-pin "$PIN" || die "node6 did not come up"
+    # (one string: wait_cond evaluates its words again). The restore walks and
+    # verifies every height below the snapshot (backfill [1, S]), so it grows
+    # with the chain: MEASURED 33 blocks at tip 1135 (Debug build, 2026-12-24).
+    wait_cond "node6 restored by state sync" $(( 6 * E )) "grep -q 'the restored database is adopted' '$nlog'"
+    grep -q 'falling back to block sync from genesis' "$nlog" && die "6: node6 fell back to block sync from genesis (it then has the blocks and never fetches)"
+    ok "6: node6 wiped (segments included) and restored by state sync (its block store starts above S)"
+    ks=$(sq 1 "SELECT DISTINCT k FROM v2_storage_assign WHERE node_fp = X'$(fp_lc "$(node_keys 6)")' AND to_h IS NULL ORDER BY k;")
+    [ -n "$ks" ] || die "6: node6 holds no segment in the witness's current rows"
+    # node 6 misses probes while it has no file: three epochs in a row and it is
+    # skipped and lets go of its files (rule K5a). So each file is compared as
+    # soon as it is there, and each must come within three epochs.
+    got=""
+    for k in $ks; do
+        wait_cond "node6's seg-$k.ok" $(( 3 * E )) test -s "$nd/data/segments/seg-$k.ok"
+        # from the creation of the partial file to the marker
+        t0=$(stat -c %W "$nd/data/segments/seg-$k.dat"); t1=$(stat -c %Y "$nd/data/segments/seg-$k.ok")
+        cmp -s "$nd/data/segments/seg-$k.dat" "$LDIR/segments/seg-$k.dat" || die "6: node6's seg-$k.dat differs from the light node's"
+        n=$(sed -n "s/.*segment $k: complete, \([0-9]*\) pieces from ${LFP:0:64}.*/\1/p" "$nlog" | tail -1)
+        [ -n "$n" ] || die "6: node6's log does not say that segment $k came from the light node: $(grep "segment $k: complete" "$nlog" || echo none)"
+        info "6: segment $k: $n pieces from the light node in $(( t1 > t0 ? t1 - t0 : 1 )) s"
+        got="$got $k"
+    done
+    b1=$(python3 -I "$TOOL" ss-bytes "$lpid" "$(stagef_node_pids 6 | awk '{print $1}')" 2>/dev/null | cut -d' ' -f1 || echo 0)
+    [ "${b1:-0}" -gt 100000 ] || die "6: the light node's sockets to node6 carry only ${b1:-0} bytes sent"
+    ok "6: node6 fetched segment(s)$got over 0x73 from the light node only (byte-equal; $b1 bytes sent on its sockets)"
+    unblock_all
+}
+
+val_status() { sq 1 "SELECT status FROM validators WHERE lower(hex(pubkey)) = '$1';"; }
+step7() {
+    STEPS_RUN="$STEPS_RUN 7"
+    LIGHT_NEEDED=1
+    local n=7 a b v pk
+    [ -z "$(registry_row 1 "$(fp_lc "$(node_keys 7)")")" ] || die "7: node7 is already a storage member"
+    pk=$(xxd -p -c 999999 "$(node_keys 7)/nodus.pk")
+    a=$(sq 1 "SELECT COUNT(*) FROM validators WHERE status = 0;")
+    wait_tip $(( ($(tip_of 1) / E + 1) * E + 1 ))
+    stagef_stop_node 7 TERM || die "stopping node7 failed"
+    b=$(( ($(tip_of 1) / E + 3) * E + E ))
+    info "7: node7 stopped at tip $(tip_of 1); Rule N retires it at the second missed boundary, cometbft drops it one epoch later (~$b)"
+    wait_cond "node7 AUTO_RETIRED" $(( 4 * E )) 'test "$(val_status "$pk")" = 3'
+    wait_tip $(( $(tip_of 1) / E * E + E + 2 ))
+    v=$(sq 1 "SELECT COUNT(*) FROM validators WHERE status = 0;")
+    [ "$v" -lt "$a" ] || die "7: the active validator count did not fall ($a -> $v)"
+    local lb0 lb1; lb0=$(skv last_block)
+    wait_cond "the light node advanced past the change" $(( 2 * E )) 'test "$(skv last_block)" -gt "$lb0"'
+    [ "$(skv no_network)" = 0 ] && [ "$(skv locked)" = 0 ] || die "7: the light node shows no_network/locked after the change"
+    ok "7: node7 retired (active validators $a -> $v); the light node advanced $lb0 -> $(skv last_block), not locked"
+    stagef_spawn_node 7 || die "node7 did not come up again"
+}
+
+step8() {
+    STEPS_RUN="$STEPS_RUN 8"
+    LIGHT_NEEDED=1
+    local t n0 n1 f sz0 sz1 span
+    # (d) SIGKILL once
+    local held0; held0=$(held_ks | tr '\n' ' ')
+    stop_light KILL; sleep 1
+    start_light
+    wait_cond "8d: after SIGKILL the light node verified blocks again" $(( 2 * E )) light_ready
+    [ "$(held_ks | tr '\n' ' ')" = "$held0" ] || die "8d: the finished files changed across SIGKILL ([$held0] -> [$(held_ks | tr '\n' ' ')])"
+    ok "8d: SIGKILL: restarted, no lock error, files unchanged [$held0]"
+    # (b) in the middle of a span of fresh blocks (the open span file grows while it runs)
+    span=$(ls "$LDIR/segments"/span-*.tmp 2>/dev/null | tail -1 || true)
+    if [ -n "$span" ]; then
+        n0=$(python3 -I "$TOOL" span-count "$span" | cut -d' ' -f1)
+        stop_light TERM
+        n1=$(python3 -I "$TOOL" span-count "$span" | cut -d' ' -f1)
+        start_light
+        sleep 8
+        local n2; n2=$(python3 -I "$TOOL" span-count "$span" 2>/dev/null | cut -d' ' -f1 || echo 0)
+        [ -e "$span" ] || n2=0
+        info "8b: span $(basename "$span"): records at the stop $n1, first read after the restart $n2 (blocks taken again: $(( n1 > n2 ? n1 - n2 : 0 )))"
+        [ $(( n1 - n2 )) -le "$SPAN_LOSS_MAX" ] || die "8b: the restart threw $(( n1 - n2 )) downloaded blocks away (allowed $SPAN_LOSS_MAX, LS_SPAN_LOSS_MAX)"
+        ok "8b: stopped in the middle of a span: $n1 records kept, $n2 after the restart (re-taken: $(( n1 > n2 ? n1 - n2 : 0 )) blocks)"
+    else
+        missing "8b: no span-*.tmp file was open when the step looked (the span is complete between periods) — run --steps 8 at a height inside a period"
+    fi
+    # (e) all seven nodes stopped and started while it runs
+    stop_all_nodes
+    sleep 20
+    light_alive || die "8e: the light node ended when the nodes stopped (it must keep trying)"
+    ok "8e: all seven nodes stopped; the light node is still running ($(skv no_network) = no_network flag)"
+    # (f) started while NO node runs, from a folder with a stored header
+    stop_light TERM
+    start_light
+    sleep 40
+    light_alive || die "8f: the light node ended with no node running"
+    lt status > "$LOGD/status_nonet.out" 2>&1 || true
+    grep -qiE 'No connection to the Nodus network|keeps trying|Waiting for a verified answer' "$LOGD/status_nonet.out" \
+        || die "8f: status does not say that it is waiting for the network: $(cat "$LOGD/status_nonet.out")"
+    ok "8f: started with no node running: it does not end and \`status\` says so"
+    start_all_nodes
+    wait_cond "8e/8f: the light node works again with the nodes back" $(( 4 * E )) light_back
+    ok "8e/8f: the nodes are back: the light node verifies blocks again (last block $(skv last_block)), no_network=$(skv no_network)"
+    # (a)/(c): interrupting a download / a build needs the window; reported by the unit-level tests when missed
+    missing "8a/8c: the interruption of a download of an assigned file and of a segment build is made only when that file is seen open (seg-k.dat.tmp); at E = 15 it exists for seconds — see run notes; not asserted by this run"
+}
+light_back() { light_ready && [ "$(skv no_network)" = 0 ] && [ "$(skv last_block)" -ge "$(tip_of 1)" ] 2>/dev/null; }
+
+step10() {
+    STEPS_RUN="$STEPS_RUN 10"
+    LIGHT_NEEDED=1
+    if ! grep -qa NODUS_FAULT_STORAGE_ROWS_FLIP "$SRV" 2>/dev/null; then
+        missing "10: nodus-server is not a -DQGP_FAULT_INJECT=ON build (no NODUS_FAULT_STORAGE_ROWS_FLIP in the binary)"; return 0
+    fi
+    local held0 nlog nstart bad
+    held0=$(held_ks | tr '\n' ' ')
+    bad=2; nlog="$(node_log $bad)"
+    stagef_stop_node "$bad" TERM || die "stopping node$bad failed"
+    NODUS_FAULT_STORAGE_ROWS_FLIP=5 stagef_spawn_node "$bad" || die "node$bad did not come up with the fault"
+    nstart=$(grep -c 'QGP_FAULT_INJECT: serving altered dnac_storage_rows' "$nlog" || true)
+    wait_cond "node$bad served altered rows to the light node" $(( 3 * E )) \
+        'test "$(grep -c "QGP_FAULT_INJECT: serving altered" "$nlog" || true)" -gt "$nstart"'
+    wait_tip $(( $(tip_of 1) + E + 2 ))
+    [ "$(held_ks | tr '\n' ' ')" = "$held0" ] || die "10: the finished files changed while a node sent false rows ([$held0] -> [$(held_ks | tr '\n' ' ')])"
+    [ "$(skv locked)" = 0 ] && light_alive || die "10: the light node is locked or ended"
+    [ "$(skv state)" = 7 ] || die "10: the light node's state is $(skv state), expected 7 (working)"
+    ok "10: node$bad served altered rows (table 5) $(( $(grep -c 'QGP_FAULT_INJECT: serving altered dnac_storage_rows' "$nlog") - nstart )) times; no file deleted, not locked, still working"
+    stagef_stop_node "$bad" TERM || die "stopping node$bad failed"
+    stagef_spawn_node "$bad" || die "node$bad did not come up clean"
+}
+
+step11() {
+    STEPS_RUN="$STEPS_RUN 11"
+    LIGHT_NEEDED=1
+    local bn; for bn in $(seq 1 "$N"); do printf '%s:%s\n' "$LIP" "$LPORT" > "$(stagef_node_dir "$bn")/blocked_addr"; done
+    wait_cond "port closed in the status" $(( 8 * E )) 'test "$(skv port)" = 2'
+    local since; since=$(skv port_since)
+    [ -n "$since" ] && [ "$since" -gt 0 ] || die "11: status says closed but not since when (port_since=$since)"
+    lt status > "$LOGD/status_closed.out" 2>&1 || true
+    grep -q 'Port 4004: closed' "$LOGD/status_closed.out" || die "11: \`status\` text does not say closed: $(cat "$LOGD/status_closed.out")"
+    ok "11: connections refused: port closed since $since (unix), light node still running"
+    unblock_all
+    wait_cond "port open again" $(( 8 * E )) 'test "$(skv port)" = 1'
+    ok "11: connections accepted again: status port=open"
+}
+
+step12() {
+    STEPS_RUN="$STEPS_RUN 12"
+    local held0 H fs row
+    held0=$(held_ks | tr '\n' ' ')
+    stop_light TERM
+    info "12: light node stopped at tip $(tip_of 1); three epochs without probe answers"
+    wait_tip $(( ($(tip_of 1) / E + 5) * E + 2 ))
+    wait_cond "fail_streak 3 at settlement" $(( 6 * E )) 'test "$(registry_row 1 "$LFP" | cut -d"|" -f3)" -ge 3'
+    start_light
+    LIGHT_NEEDED=1
+    wait_cond "the light node says skipped" $(( 6 * E )) 'test "$(skv skipped)" = 1'
+    [ "$(held_ks | tr '\n' ' ')" = "$held0" ] || die "12: files changed while skipped ([$held0] -> [$(held_ks | tr '\n' ' ')])"
+    ok "12: fail_streak $(registry_row 1 "$LFP" | cut -d'|' -f3): status 'skipped', every file kept [$held0]"
+}
+
+step13() {
+    STEPS_RUN="$STEPS_RUN 13"
+    LIGHT_NEEDED=1
+    local port code exp ofp H
+    port=$(stagef_tcp_port 1)
+    "$CLI" -s 127.0.0.1 -p "$port" storage exit --keys "$OWNER_KEYS" --node-fp "$LFP" \
+        --submit "127.0.0.1:$port" > "$LOGD/exit_light.log" 2>&1 || { cat "$LOGD/exit_light.log" >&2; die "13: storage exit was refused"; }
+    wait_cond "the light node RELEASED" $(( 3 * E )) 'test "$(registry_row 1 "$LFP" | cut -d"|" -f1)" = 3'
+    local xh; xh=$(registry_row 1 "$LFP" | cut -d'|' -f2)
+    ok "13: exited by the owner at height $xh, row RELEASED"
+    H=$(( ($(tip_of 1) / E) * E ))
+    wait_tip $(( H + E + 2 ))
+    local lbl; lbl=$(skv state)
+    info "13: state after the release epoch: $lbl (9 = released but still in set(H-E), 10 = released and out)"
+    [ "$lbl" = 9 ] || [ "$lbl" = 10 ] || die "13: unexpected state $lbl after the exit"
+    wait_tip $(( ($(tip_of 1) / E + 2) * E + 2 ))
+    wait_cond "state released-out" $(( 3 * E )) 'test "$(skv state)" = 10'
+    ok "13: after one more epoch the node does nothing (state 10)"
+    ofp=$(tr 'A-F' 'a-f' < "$OWNER_KEYS/nodus.fp")
+    stop_light TERM
+    wait_tip $(( xh + 2 * E + 2 ))
+    exp=$(( $(tip_of 1) + CONSENT_AHEAD ))
+    code="nodus-consent-v1:storage:$ofp:$exp:$CHAIN_HEX"
+    sleep 62
+    lt_rc consent3 lt consent "$code" --yes --out "$LOGD/consent_light3.txt" "${NODE_ARGS[@]}" "${LOCAL[@]}"
+    [ "$LRC" = 0 ] && [ -s "$LOGD/consent_light3.txt" ] || die "13: a new consent after the release exited $LRC (expected 0, signed)"
+    ok "13: after the release a new consent is signed again (exit 0)"
+    missing "13: that the old hold list is SERVED for one epoch and nothing after is read from the status state only (RELEASED_PREV then RELEASED_OUT); no 0x73 request is made to the node"
+}
+
+step14() {
+    STEPS_RUN="$STEPS_RUN 14"
+    LIGHT_NEEDED=0          # step 13 released the storage node: it has ended by itself
+    local d="$BASE_DIR/light_plain" pid h0 h1 t
+    mkdir -p "$d"
+    ( cd "$d" || exit 1
+      nohup "$LIGHT" run --data "$d" --chain-id "$CHAIN_HEX" "${NODE_ARGS[@]}" --interval 10 \
+        > "$d/run.out" 2>&1 & echo $! > "$d/run.pid" )
+    pid=$(cat "$d/run.pid")
+    plain_h() { "$LIGHT" status --data "$d" --chain-id "$CHAIN_HEX" 2>/dev/null | sed -n 's/^trusted height: \([0-9]*\)$/\1/p' | head -1; }
+    t=$(tip_of 1); wait_cond "nodus-light run (no role) verified a block" $(( 3 * E )) 'test -n "$(plain_h)"'
+    h0=$(plain_h); wait_tip $(( t + E ))
+    wait_cond "nodus-light run (no role) follows the chain" $(( 3 * E )) 'test "$(plain_h)" -gt "$h0"'
+    h1=$(plain_h)
+    kill -TERM "$pid" 2>/dev/null || true
+    ok "14: \`nodus-light run\` without the role: trusted height $h0 -> $h1 on this cluster"
+}
+
+# set_rtt MS - the round trip between the light node (127.0.0.2) and everybody
+# else; needs the private network namespace of tools/light_storage_netns.sh
+set_rtt() {
+    "$LS_TC" qdisc change dev lo parent 1:4 handle 40: netem delay "$(( $1 / 2 ))ms" limit 100000 \
+        || die "15: tc could not set the delay"
+}
+tmp_size() { stat -c %s "$LDIR/segments/seg-1.dat.tmp" 2>/dev/null || echo 0; }
+now_ms() { date +%s%3N; }
+drop_seg1() {      # the light node loses segment 1 (kept in lstest) and must download it again
+    stop_light TERM
+    mkdir -p "$LOGD/seg1"
+    mv -f "$LDIR"/segments/seg-1.* "$LOGD/seg1/" || die "15: no segment 1 to take away"
+}
+same_seg1() { cmp -s "$LDIR/segments/seg-1.dat" "$(stagef_node_dir 4)/data/segments/seg-1.dat"; }
+
+step15() {
+    STEPS_RUN="$STEPS_RUN 15"
+    LIGHT_NEEDED=1
+    if [ -z "${LS_TC:-}" ]; then missing "15: LS_TC is unset (run inside tools/light_storage_netns.sh)"; return; fi
+    local rtt t0 t1 deadline full
+    full=$(stat -c %s "$(stagef_node_dir 4)/data/segments/seg-1.dat")
+    # (a) the speed at several round trips, on an idle chain
+    for rtt in ${LS_RTTS:-0 50 100 200}; do
+        drop_seg1; set_rtt "$rtt"; start_light
+        deadline=$(( $(date +%s) + 600 ))
+        until [ "$(tmp_size)" -gt 0 ] || [ -s "$LDIR/segments/seg-1.ok" ]; do
+            [ "$(date +%s)" -lt "$deadline" ] || die "15: round trip $rtt ms: the download did not start in 600 s"
+            sleep 0.1
+        done
+        t0=$(now_ms)
+        until [ -s "$LDIR/segments/seg-1.ok" ]; do
+            [ "$(date +%s)" -lt "$deadline" ] || die "15: round trip $rtt ms: not complete in 600 s ($(tmp_size) of $full bytes)"
+            sleep 0.1
+        done
+        t1=$(now_ms)
+        same_seg1 || die "15: round trip $rtt ms: seg-1.dat differs from node4's"
+        ok "15a: round trip $rtt ms: segment 1 ($P blocks, $full bytes) in $(( t1 - t0 )) ms = $(( (t1 - t0) / P )) ms a block; byte-equal"
+    done
+    # (b) killed in the middle, then (c) epoch boundaries passing during the download
+    drop_seg1; set_rtt "${LS_RTT_LONG:-600}"; start_light
+    deadline=$(( $(date +%s) + 600 ))
+    until [ "$(tmp_size)" -gt $(( full / 4 )) ]; do
+        [ "$(date +%s)" -lt "$deadline" ] || die "15b: a quarter of the file did not come in 600 s"
+        [ ! -s "$LDIR/segments/seg-1.ok" ] || die "15b: the file was complete before it could be interrupted"
+        sleep 0.2
+    done
+    stop_light KILL
+    local s0 s1 low h0 h1 last sz
+    s0=$(tmp_size); start_light; sleep 5; s1=$(tmp_size)
+    [ "$s1" -ge $(( s0 - 131072 )) ] || die "15b: after SIGKILL the partial file fell from $s0 to $s1 bytes"
+    ok "15b: SIGKILL in the middle: $s0 of $full bytes before, $s1 after the restart"
+    h0=$(tip_of 1); last="$s1"; low="$s1"; deadline=$(( $(date +%s) + 900 ))
+    while [ ! -s "$LDIR/segments/seg-1.ok" ]; do
+        light_alive || die "15c: the light node ended"
+        [ "$(date +%s)" -lt "$deadline" ] || die "15c: not complete in 900 s ($(tmp_size) of $full bytes, tip $(tip_of 1))"
+        # two boundaries, not more: after three failed epochs the chain takes the
+        # file away (step 12) and the download ends for that reason
+        if [ $(( $(tip_of 1) / E - h0 / E )) -lt 2 ]; then pump_to $(( $(tip_of 1) + 1 )); else sleep 1; fi
+        sz=$(tmp_size)
+        if [ "$sz" -gt 0 ]; then
+            [ "$sz" -ge "$last" ] || die "15c: the partial file shrank from $last to $sz bytes at tip $(tip_of 1)"
+            last="$sz"
+        fi
+    done
+    h1=$(tip_of 1)
+    same_seg1 || die "15c: seg-1.dat differs from node4's"
+    [ $(( h1 / E - h0 / E )) -ge 2 ] || missing "15c: fewer than two epoch boundaries passed during the download ($h0 -> $h1)"
+    ok "15c: $(( h1 / E - h0 / E )) epoch boundaries passed during the download (tip $h0 -> $h1), the partial file never shrank from $low bytes, byte-equal; registry row $(registry_row 1 "$LFP")"
+    set_rtt 0
+}
+
+# ═════════════════════════ the production flag ═══════════════════════
+run_production() {
+    for s in 1 2 3 4; do want "$s" && "step$s"; done
+    for s in 5 6 7 8 9 10 11 12 13 14; do missing "step $s is not run on the production constants (a segment is 17 280 blocks)"; done
+}
+
+# ═════════════════════════════ MAIN ══════════════════════════════════
+if [ "$MODE" = resume ]; then
+    # the copy has another path: nodus.json names the network file by absolute path
+    # (and the preparation may have run with one address for all nodes)
+    stagef_write_nodus_json
+    stagef_write_network_file "$PIN" || die "could not write the network file"
+    unblock_all                    # left by a run that ended inside step 6 or 11
+    start_all_nodes
+    stagef_cmt_pump_ready "$(db_of 1)" || die "the pump is not available on the resumed chain"
+    wait_tip "$(( $(tip_of 1) + 1 ))"
+    ok "resumed from $BASE_DIR at tip $(tip_of 1)"
+fi
+if [ "$MODE" = prepare ] || [ "$MODE" = all ]; then
+    prepare
+    if [ "$MODE" = prepare ]; then
+        stop_all_nodes
+        echo "[ok] PREPARED at $BASE_DIR (E=$E P=$P): the nodes are stopped. Copy the directory, then:"
+        echo "     bash $0 --resume <copy>"
+        exit 0
+    fi
+fi
+if [ "$MODE" = resume ] && [ -f "$LDIR/fp.txt" ]; then LFP=$(cat "$LDIR/fp.txt"); REG_H=$(q1 "SELECT registered_height FROM v2_storage_nodes WHERE node_fp = X'$LFP';"); fi
+OWNER_FP=$(tr 'A-F' 'a-f' < "$OWNER_KEYS/nodus.fp" 2>/dev/null || true)
+[ -f "$BASE_DIR/ls_prepared" ] || [ "$MODE" = all ] || die "$BASE_DIR holds no ls_prepared file: run --prepare first"
+
+if [ "$PRODUCTION" = 1 ]; then
+    run_production
+else
+    want 1 && step1
+    # the downloader starts with `run`, before the node is in a frozen set (plan 5.6)
+    if [ -d "$LDIR/identity" ] && ! light_alive 2>/dev/null; then start_light; fi
+    for s in 2 3 4 5 6 7 8 10 11 12; do want "$s" && "step$s"; done
+    want 9 && missing "9: loss of a file by placement is not written in this version (needs $(( 390 + 7 * 360 )) blocks and a joiner loop; see the header)"
+    want 13 && step13
+    want 14 && step14
+    if [[ ",$STEPS," == *",15,"* ]]; then step15; fi      # only by name: it needs a delayed link
+fi
+# the end: 7/7 at one height
+h=$(stagef_cmt_diff_at_floor "final" 2>&1) || { echo "$h" >&2; die "the final 7/7 comparison failed"; }
+ok "state_root and block id identical on 7/7 at the common floor ($(echo "$h" | tail -1))"
+members=$(q1 "SELECT COUNT(*) FROM v2_storage_nodes WHERE status = 1;")
+R=$(q1 "SELECT COALESCE((SELECT new_value FROM chain_config_history WHERE param_id = 25 ORDER BY effective_block DESC LIMIT 1), 4);")
+if [ -n "$MISSING" ]; then
+    echo "$MISSING"
+    echo "[NOT A PASS] steps run:$STEPS_RUN; E=$E P=$P BPY=$BPY birth_generation=8 copies R=$R members=$members — coverage above did not happen"
+    exit 99
+fi
+echo "[PASS] test_light_storage: steps$STEPS_RUN; E=$E P=$P BPY=$BPY birth_generation=8 copies R=$R members=$members"

@@ -1,11 +1,18 @@
 # Running a storage node
 
 A **storage node** keeps a copy of the Nodus chain's block archive and is paid for it from
-the Storage pool. Anyone can run one. You need a Linux server that stays online, and a
-wallet holding the chain-governed storage bond (**1 000 000 NODUS** by default) plus a fee.
-The exact bond is parameter 21 `STORAGE_BOND` at registration height; governance can set
-it from 100 000 to 1 000 000 NODUS. The bond is not spent:
-you get it back when you leave.
+the Storage pool. Anyone can run one. You need a Linux server that stays online (or, with the
+program described in [Windows light storage node](#windows-light-storage-node-nodus-light)
+below, a Windows computer behind a router that forwards port 4004), and a wallet holding the
+chain-governed storage bond plus a fee. The exact bond is parameter 21 `STORAGE_BOND` at
+registration height; governance can set it from 100 000 to 1 000 000 NODUS. The compiled
+default, used where the chain holds no row, is 1 000 000 NODUS
+(`dnac/include/dnac/dnac.h` `DNAC_HF6_STORAGE_BOND_DEFAULT`). On the testnet chain the vote
+of 2026-10-23 set 100 000 NODUS, effective from block 308573
+(`docs/plans/decisions/2026-10-22-storage-bond-100k.md`); the bond is one number for every
+storage node, home or server, and a node registered before the vote keeps the bond it paid.
+Nodus Connect and `nodus-cli` read the bond in force from the node, so you never type it.
+The bond is not spent: you get it back when you leave.
 
 The role has been live on the testnet chain since block **176100** (2026-10-13). This page
 takes you from an empty machine to a registered node. The full mechanism — probes, segments,
@@ -40,13 +47,17 @@ it wherever a detail matters.
 2. You — the **owner** — register the node with your wallet. The wallet pays the bond and
    later receives the rewards. The node itself only signs a *consent*: "I agree to be
    registered under this wallet".
-3. The archive is cut into **segments** of 17 280 blocks (one payday period). Every segment
-   is held by 3 storage nodes, chosen by the chain (the nearest three by XOR distance — the rule of rule-set generations 1-5).
-   HF-9's rule-set generation 6 changes this once the chain has voted it: from the first epoch boundary at or after its effective
-   height each segment is held by R nodes (chain-config param 25 `STORAGE_COPIES`, default 4, range 4-16; changing it takes one epoch),
-   chosen by rendezvous hashing (the highest SHA3-512 score of the segment and the node), and the storage set may hold up to 1024
-   nodes instead of 256. Existing assignments are kept and updated only when a node joins, leaves or crosses the failure limit, or
-   R changes (`ARCHITECTURE.md` "HF-9"). This is source behaviour; this page records no chain as having voted it.
+3. The archive is cut into **segments** of 17 280 blocks (one payday period at the production
+   epoch length of 720 blocks). Every segment is held by R storage nodes (chain-config param 25
+   `STORAGE_COPIES`, default 4, range 4-16; a change takes one epoch), chosen by the chain by
+   rendezvous hashing (the highest SHA3-512 score of the segment and the node); the storage set
+   may hold up to 1024 nodes. This is the rule of rule-set generation 6 (HF-9, chain-config
+   param 24). On the testnet chain it has been in force since block **639200**: the vote
+   committed in block 621821 and took effect at 639200 (`docs/plans/decisions/2026-11-04-hf9-scope.md`,
+   the entry of 2026-11-09). Before that block, and on a chain that has not voted it, the rule
+   of generations 1-5 applies: 3 holders, the nearest by XOR distance. Existing assignments are
+   kept and updated only when a node joins, leaves or crosses the failure limit, or R changes
+   (`ARCHITECTURE.md` "HF-9").
 4. Every epoch (720 blocks) the witnesses ask each storage node for a few random pieces of
    its segments. A node that answers is OK for that epoch.
 5. You are paid in proportion to the blocks you hold, from the Storage pool. Rewards accrue to
@@ -60,7 +71,7 @@ it wherever a detail matters.
 | Disk | The whole chain plus the segment files you are given. The chain database was about **15 GB** in mid-October 2026 (measured: 15.2 GiB at height 201 809) and grows with every block until the node takes a role and prunes to 7 paydays. Required: at least **150 GB** free — 50 GB for the node and 100 GB for segment files; **200 GB recommended** (operator requirement 2026-10-15). One segment file was ≈ 0.7 GB in mid-October 2026 (17 280 blocks; EU-6: 11 files, 7.8 GB). |
 | Network | A public IP that stays the same. **TCP 4004** must be reachable from the internet: the witnesses talk to your node on that port. |
 | Clock | NTP must be on (`timedatectl` shows `System clock synchronized: yes`). A witness's question carries a deadline 10 s ahead; a node whose clock is off by a few seconds starts missing answers. `install-node.sh` turns NTP on itself and stops before the build when the clock does not become synchronized. Each of `nodus-core` (or the combined `nodus-server`), `nodus-witness` and `nodus-storage` logs a warning at start when the kernel reports the clock as not synchronized (`adjtimex(2)` read-only; the node keeps running). |
-| Wallet | A Nodus wallet with **the current `STORAGE_BOND` + the fee** (the compiled bond default is 1 000 000 NODUS). [Nodus Connect](https://connect.nodusnetwork.io) does the registration for you. |
+| Wallet | A Nodus wallet with **the current `STORAGE_BOND` + the fee** (100 000 NODUS on the testnet chain since block 308573; the compiled default, used where the chain holds no row, is 1 000 000 NODUS). [Nodus Connect](https://connect.nodusnetwork.io) does the registration for you. |
 
 ## 2. Build the programs
 
@@ -205,7 +216,7 @@ the two are close (a few blocks apart).
    contains no secret.
 3. Paste the consent into the page. The page checks it and shows the node's fingerprint;
    it must be the fingerprint the command printed on the node. If it is not, cancel.
-4. Review and confirm. The wallet locks exactly the current `STORAGE_BOND` (1 000 000 NODUS by default) and pays the fee.
+4. Review and confirm. The wallet locks exactly the current `STORAGE_BOND` (the number the page shows) and pays the fee.
 
 If the node answers that `consent` is an unknown command, its `nodus-cli` is older than this
 guide: rebuild from the current source (step 2).
@@ -275,3 +286,199 @@ its data or the node's key.
   downloads both travel on 4004. The other ports (4000-4002) serve the DHT and clients; the
   storage role does not need them reachable from the internet (`nodus-cli` on the node itself
   uses 4001 on `127.0.0.1`).
+
+## Windows light storage node (`nodus-light`)
+
+> **Status of this part.** The program is written in the source tree and is **not published**:
+> there is no download and no version number for it yet. It cannot be used on the live network
+> until two things exist there. First, the node release that carries the new messages it speaks
+> (the rows request on port 4001 and the reachability check on 4004 channel 0x74;
+> [`ARCHITECTURE.md`](ARCHITECTURE.md) "Light storage node"). Second, the nodes' proof service,
+> which is compiled **off** (`NODUS_STATE_PROOF_PRODUCTION_ENABLED` is 0) because the operator
+> has not set its limits yet ([`DEPLOY_RUNBOOK.md` §2.6](DEPLOY_RUNBOOK.md) "The light storage
+> node and the proof service"). Without the proof service `run` shows "Starting. Nothing to do." and then stays at "Waiting for a
+> verified answer from the Nodus network" (the source's state for an answer the nodes refuse; read
+> from the code, not run) and `consent` ends with "It could not be found out
+> whether this computer is already registered" (exit code 5). The program has no window; it is
+> used from a command line. This page describes what the source does today; no run of this
+> program on Windows is recorded (the records of the earlier `nodus-light.exe` say it was not
+> run on Windows either, `README.md`).
+
+### What it is
+
+A storage node for a home computer. A normal storage node (above) is a whole chain node on a
+Linux server. `nodus-light storage` is a small Windows program instead: it does **not** run the
+chain. It follows the chain's signed block headers, learns from cryptographic proofs which
+archive files (segments) the chain has given it, downloads them from other storage nodes and
+checks every piece before it keeps it, answers the questions the validators ask every epoch, and
+hands files to other storage nodes that need them. It also downloads the newest blocks, so that a
+fresh segment is already on its disk when the chain publishes it. It is paid like any storage
+node: the owner's wallet receives the reward.
+
+### What you need
+
+| | |
+|---|---|
+| A public IPv4 address | The program speaks IPv4 only. Your internet provider must give your home its own public address, not one shared with other customers. |
+| Port forwarding | In your router, forward **TCP port 4004** to this computer. The program cannot do it for you (no automatic router setup). Without it nobody can reach the computer and `check` fails. |
+| Windows firewall | Allow `nodus-light` through it, for incoming connections on port 4004. |
+| A computer that stays on | It must be on, awake and connected to the internet whenever the network asks. Switch sleep and hibernation off. A question that finds the computer asleep counts as not answered. |
+| Free disk space | One folder holds everything. It keeps the 7 newest periods (one segment file each, about 0.7 GB per file in October 2026, growing with the block size) and every older segment the chain assigns to this node. A segment is assigned to R of the storage nodes (default 4), so the number of assigned older files is about (published segments × R) ÷ (storage nodes). Arithmetic example, not live figures: 80 segments, R = 4, 6 storage nodes give about 53 files. The share falls as more storage nodes join. `status` shows "Files held: x of y assigned" and "Recent periods held: x of 7". |
+| Internet traffic | The first download of the assigned files, then the new blocks and signed headers every day. How long the start takes depends on your line and on the nodes that serve you. |
+| The clock | Windows time synchronisation on. A validator's question carries a deadline 10 seconds ahead. |
+| A wallet | The **owner** wallet in [Nodus Connect](https://connect.nodusnetwork.io) holds the bond (the number the page shows) plus a fee. The bond is not spent; you get it back when you leave. The bond and the rewards belong to the owner wallet, never to the program. |
+
+### Who cannot run one
+
+- A home behind a **shared public address** of the provider (usual on mobile internet, also on
+  some fixed lines). The port cannot be forwarded. `check` says nobody could connect. Some
+  providers give an own public address on request.
+- Anyone who **cannot change the router** (dormitory, office, rented line).
+- A home with **IPv6 only**.
+- A **second** storage node behind the **same** public address. A validator accepts one ordinary
+  connection from one address, so a second node there cannot be checked.
+- A computer that sleeps or is switched off at night misses questions (see above).
+
+### What becomes public
+
+Other computers see your home's public address together with the node's key: `check` shows the
+address, and the node publishes a signed address record (address, port 4004, key) once it is a
+member of a storage set, so that other storage nodes can fetch files from it. The registration
+ties that key to the owner's wallet. Decide this before you register.
+
+### The commands, in order
+
+Every command takes `--data <folder>`, the folder that holds the node (it is made by `init`).
+Every command also takes `--chain-id <64 hex>`; without it the compiled testnet chain is used.
+`check`, `consent` and `run` take `--node host:port:pinfp` (repeatable) for the Nodus nodes to
+ask; without it the compiled list is used. One folder is used by one program at a time. The
+program's log goes to `storage.log` in the folder, so the screen shows only what changes
+(the file is set aside as `storage.log.old` above 5 MB).
+
+**1. `nodus-light storage init --data <folder>`**
+Makes the folder, the node's key and its small database. Never overwrites an existing key.
+It prints "This computer is set up as a storage node." (or "This folder was set up before.
+Nothing was changed."), then "Its key fingerprint: <128 hex characters>", then a line that begins
+"IMPORTANT: back up the folder `identity`". Exit code 0. A key folder that is not one whole key
+is left untouched and `init` stops (exit 1) with the instruction to restore your backup.
+
+**2. `nodus-light storage check --data <folder>`**
+Asks several Nodus computers to connect back to your port 4004. It prints
+"Connecting to the Nodus network...", possibly "Still waiting for answers (N seconds so far)...",
+"Your public address, as the others see it: <ip:port>", then either
+"Port 4004 is open: others can reach you." and "Your computer can be reached from the internet on
+port 4004." (exit 0), or "Port 4004 is closed: others cannot reach you." with what to do (exit
+3). If something else answers on that port it says the router sends port 4004 to another
+computer. If too few helpers answered it says "Too few Nodus computers answered to tell." (exit
+4); the helpers answer a new visitor only once a minute, so wait a minute and run it again. It
+waits at most 150 seconds. The verdict needs at least 4 different Nodus nodes to agree.
+
+**3. `nodus-light storage consent --data <folder> <code> [--yes] [--out <file>]`**
+`<code>` is the request code from Nodus Connect, "Become a storage node": the single line that
+begins `nodus-consent-v1:storage:`. The page shows a whole command for a Linux server
+(`sudo nodus-cli consent nodus-consent-v1:storage:…`); on Windows copy **only** the part that
+begins `nodus-consent-v1:` (a command text for `nodus-light` on that page is not built yet) and
+use it as `<code>`. The command repeats the check, looks whether this computer is
+already registered, and refuses to sign while the port is closed. It then shows the owner, the
+network, **this computer's key**, and the block the consent is valid until, and asks
+`Sign this consent? [y/N]`. Answer `y` only if you asked Nodus Connect for this code yourself,
+and compare the key with the one the page shows. The signed consent text (it begins
+`nodus-valbind-consent v1`; it holds no secret) goes to the screen, or into `--out <file>`;
+paste it into Nodus Connect. Exit codes: 0 signed; 5 nothing signed because you answered no, or
+the code is wrong, expired or valid for too long, or the computer is already registered, or it
+could not be found out; 3 the port is closed; 4 too few helpers answered; 1 another failure
+(no network, signing or writing failed). It waits up to 200 seconds for the check and then up to 90 seconds more to find out whether the computer is registered. A wrong code for a
+validator or another network is refused with its own message and nothing is signed. The consent
+is valid only until the block it names, so do the steps in one go.
+
+**4. Register in Nodus Connect.** Paste the consent text. The page shows the node's key; it
+must be the key `init` printed. The wallet locks the bond and pays the fee. Registration is done
+by the **owner's wallet**; the program only signed "I agree to be registered under this owner".
+
+**5. `nodus-light storage run --data <folder>`**
+Starts the node and keeps it running; Ctrl-C stops it (a stop takes up to 12 seconds; Windows
+allows about 5 seconds when a window is closed or the user logs off, and what an interrupted
+stop leaves behind is safe: an open file build is resumed, files are replaced whole). It prints a
+line when something changes, for example "Files held: 3 of 53.", "Recent periods held: 2 of 7.",
+and the state sentences below. Exit code 0 when stopped; 1 when it could not start (most often
+another program already uses port 4004). It does not end when no node answers; it keeps trying.
+
+**6. `nodus-light storage status --data <folder>`**
+Reads what the running node writes (the file `storage.status`, written at a change and at least
+every 30 seconds) without touching its database. It prints one sentence on what is going on or
+what to do, then "Port 4004: open | closed | not known yet", "Public address: …", "Files held:
+x of y assigned", "Downloading: file k", "Recent periods held: x of 7", "Last verified block: n,
+s seconds ago" and "Written s seconds ago". Exit code 0; 6 when no program is running (the file
+is older than 90 seconds) or the node was never started in this folder.
+
+The sentences you may see: "Starting. Nothing to do." / "Waiting for a verified answer from the
+Nodus network. Nothing to do; it tries again by itself." / "This computer is not registered as a
+storage node. Get a code in Nodus Connect and run `nodus-light storage consent`." / "Registered.
+Waiting to be given files at the next period (about an hour). Nothing to do." / "Working. Keep
+the computer on and the port open." / "Port closed: other computers cannot reach yours. In your
+router, forward TCP port 4004 …" / "Skipped: this node failed the network's checks several times
+in a row, so it gets no files and no pay for now … Keep the port open and wait; your files stay."
+/ "Update required: the Nodus network has changed. Install the newest nodus-light." / "No
+connection to the Nodus network … the program keeps trying." / "Disk trouble: the disk is full or
+cannot be written. Free some space; files that are complete stay." / "Locked: the program found a
+conflict between Nodus computers and serves nothing …" (stop the program and look at
+`nodus-light status --data <folder>`; `nodus-light clear-attack` is the operator's clear).
+
+### The waiting time before the first pay
+
+The chain's grace rule is the one of the Linux node (`DEPLOY_RUNBOOK.md` §2.6 "1b"): at the epoch
+boundary where an older segment is first assigned to the node, the chain gives it one epoch
+(720 blocks) for each such segment to get the file, counted from that boundary and **not** from
+the moment the file arrives; it earns nothing until the grace is over. The program's own
+sentences use 4.7 seconds per block, so one epoch is about 56 minutes; the arithmetic example
+above (53 older files) is therefore about 50 hours. Segments published after the node joined are
+not counted: the program already holds them as it downloads the newest blocks, and the chain
+gives no grace for them. Rewards then accrue to the owner wallet and are paid on paydays (every
+17 280 blocks). The time depends on the number of storage nodes and is computed here, not
+measured.
+
+### What a closed port costs
+
+The program tells you ("Port closed") and keeps trying. In this version that is all the program
+and the chain do about it: the chain does **not** test the port, and a validator's question is
+answered over the connection the node itself opens, so the node can still answer questions with
+the port closed. The loss is real nonetheless: other storage nodes cannot connect to your
+computer to fetch files from it, `consent` will not sign while the port is closed, and a node
+that the chain does not reach or that fails the checks for 3 epochs in a row (computer off, no
+network) is skipped: its files move to other nodes, it comes back by itself after 12 epochs, and
+the files it is then given carry grace again, without pay. (The program's own lines for a closed
+port, "could not earn anything" in `check` and "Skipped … no pay" in `status`, state the
+operator's decision of 2026-12-23 that a storage node gets no pay while its port is closed; the
+chain rule that would enforce it (a validator counts a node only after it has dialled it back in
+the same epoch) is not part of this version.) Keep the port open.
+
+### Stopping, leaving and the files
+
+- **Stopping the program is not leaving.** The bond stays locked and the node fails its checks
+  until it is skipped. Leave first: Nodus Connect **More → Nodus**, or `nodus-cli storage exit`
+  ([runbook §2.6](DEPLOY_RUNBOOK.md)). The owner signs and pays only the fee.
+- After the exit the program says "This node is leaving the network; it serves what it holds
+  until it is released." and then "Released. It serves its old files for one more period, then
+  stops. You may remove the folder afterwards." and finally "Released. The node does nothing now.
+  You may remove the folder." The program deletes nothing in these states; removing the folder
+  is yours to do. A node that left may sign a new consent and register again from two epochs
+  after its exit on.
+- While the node works it deletes a segment file only when the chain has published it, it is no
+  longer assigned to this node, it is not among the 7 newest period files, and the node's own
+  row is in the verified storage set and is not skipped. A skipped node keeps all its files.
+
+### The key folder and its backup
+
+The folder `<folder>\identity` is the node's key. **Back it up now**, to a place that is not this
+computer. A lost key cannot be replaced: a new key is a new node that registers again. `init`
+never overwrites a key and never makes a second one. The key can sign consents and pose as the
+node; it cannot move the bond or the rewards, which belong to the owner's wallet. Whoever has the
+folder has the node's key, so protect it as you protect the Windows account.
+
+### What is in the folder
+
+`identity\` (the key), `light.db` (the light client's store of verified headers), `storage.db`
+(what the node verified and which files it completed itself), `segments\` (the segment files,
+`seg-<k>.dat`, `.idx`, `.ok`, a marker file `chain`, and `span-<low>-<high>.tmp` for blocks
+being downloaded), `storage.status`, `storage.log`. A segment file copied in by hand is checked
+completely before the node uses it.

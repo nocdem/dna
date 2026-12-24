@@ -15,10 +15,7 @@
 #include "evm/trie/evm_trie_proof.h"
 #include "crypto/hash/qgp_sha3.h"
 #include "nodus/nodus_chain_config.h"   /* NODUS_CC_ECON_EPOCH_LENGTH */
-/* nodus_storage_in_grace: a pure function (H < grace_until). Its
- * declaration is the existing one; the package that moves the pure storage
- * functions into nodus_storage_pure.* changes this include only. */
-#include "witness/nodus_witness_v2_storage.h"
+#include "storage/nodus_storage_pure.h"      /* nodus_storage_in_grace */
 
 #include <stdlib.h>
 #include <string.h>

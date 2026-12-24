@@ -868,6 +868,15 @@ static void io_accept(nodus_p2p_io_t *io)
             (void)nodus_net_close(fd);
             continue;
         }
+        /* As on the dialled socket: Go's newTCPConn sets it on both. Without
+         * it the tail of an answer waits for the acknowledgement of its head,
+         * one more round trip for every piece of a dialogue. */
+        {
+            int one = 1;
+
+            (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const void *)&one,
+                             sizeof(one));
+        }
         if (sockaddr_to_ip(&ss, &ip, &port) != 0) {
             (void)nodus_net_close(fd);
             continue;
@@ -2691,8 +2700,8 @@ bool nodus_p2p_host_has_peer(const nodus_p2p_host_t *p, const char *peer_id)
            cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&p->sw), peer_id) != NULL;
 }
 
-bool nodus_p2p_host_send(nodus_p2p_host_t *p, const char *peer_id,
-                         uint8_t ch, const uint8_t *msg, size_t len)
+static bool host_send(nodus_p2p_host_t *p, const char *peer_id, uint8_t ch,
+                      const uint8_t *msg, size_t len, bool now)
 {
     cmt_p2p_peer_t *peer;
 
@@ -2700,5 +2709,23 @@ bool nodus_p2p_host_send(nodus_p2p_host_t *p, const char *peer_id,
         return false;
     }
     peer = cmt_p2p_peer_set_get(cmt_p2p_switch_peers(&p->sw), peer_id);
-    return peer != NULL && cmt_p2p_peer_send(peer, ch, msg, len);
+    if (peer == NULL || !cmt_p2p_peer_send(peer, ch, msg, len)) {
+        return false;
+    }
+    if (now) {
+        cmt_p2p_peer_flush_soon(peer);
+    }
+    return true;
+}
+
+bool nodus_p2p_host_send(nodus_p2p_host_t *p, const char *peer_id,
+                         uint8_t ch, const uint8_t *msg, size_t len)
+{
+    return host_send(p, peer_id, ch, msg, len, false);
+}
+
+bool nodus_p2p_host_send_now(nodus_p2p_host_t *p, const char *peer_id,
+                             uint8_t ch, const uint8_t *msg, size_t len)
+{
+    return host_send(p, peer_id, ch, msg, len, true);
 }

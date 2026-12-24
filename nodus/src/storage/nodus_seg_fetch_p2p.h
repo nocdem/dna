@@ -61,9 +61,11 @@
  * nodus_seg_fetch_p2p_poll once per pass. The adapter has no clock of its own:
  * the time comes with every call.
  *
- * A RECORD THAT IS FOUND. When the answer is accepted (found, and the book took
- * the record or queued its signature check) the lookup ends: the fetch client
- * dials again after its own wait. A record that arrives before the member's key
+ * A RECORD THAT IS FOUND. When the book took the record the lookup ends: the
+ * fetch client dials again after its own wait. While the book is still checking
+ * its signature the lookup stays open and nobody else is asked; when the
+ * signature turns out wrong (the book then holds no record) the next peer is
+ * asked at once, so that one lying peer costs no whole lookup. A record that arrives before the member's key
  * is known is refused by the book (CMT_P2P_AB_ERR_NOT_BONDED), is not used,
  * and the next lookup, after the key is there, brings it again.
  *

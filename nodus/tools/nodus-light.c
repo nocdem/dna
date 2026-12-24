@@ -11,10 +11,33 @@
  *                   [--node host:port:pinfp]... [--interval S] [--chain-id HEX]
  *   nodus-light status --data <dir> [--chain-id HEX]
  *   nodus-light clear-attack --data <dir> [--node host:port:pinfp]... [--chain-id HEX]
+ *   nodus-light storage init|check|consent <code>|run|status --data <dir>
+ *                       [--node host:port:pinfp]... [--chain-id HEX]
  *   (--chain-id: 64 hex; default the compiled testnet chain — another chain,
  *    e.g. a local harness or a new genesis, passes its id with its --node list)
  *   --trust-height / --trust-hash are an operator's own root (K25-1); an
  *   ordinary user never types them (K25-12, THE TRUST ROOT below).
+ *
+ * ── THE STORAGE ROLE (`nodus-light storage ...`) ───────────────────────
+ * The same program can also be a LIGHT STORAGE NODE: it keeps and serves
+ * assigned segment files of the chain and fetches the fresh blocks of the last
+ * days, behind a forwarded TCP port 4004 (plan docs/plans/approved/2026-12-23-
+ * light-storage-node.md; commands in tools/nodus_light_storage_cmd.h):
+ *   init     the folder, the node key (<dir>/identity, NEVER overwritten),
+ *            storage.db, <dir>/segments and its marker of the chain
+ *   check    can other computers reach this one on port 4004? (reachable /
+ *            not reachable / not enough answers: exit 0 / 3 / 4)
+ *   consent  sign the registration text for the code Nodus Connect shows, only
+ *            when the check says reachable; the text goes to stdout or --out
+ *   run      the two threads: the CHAIN thread (this light client, the 4001
+ *            sessions with the NODE key, the proofs) and the HOST thread (the
+ *            4004 host, the files, the downloader); Ctrl-C ends both in order
+ *   status   what the running node writes to <dir>/storage.status, read
+ *            without touching storage.db
+ * `run`, `status` and `clear-attack` above behave as they always did; the
+ * functions they share with the storage role (light_core_*, nodus_light_core.h)
+ * print through light_printf, which is printf unless the storage role has
+ * switched the console off (its lines then go to the log).
  *
  * ── WHAT IT IS BUILT ON ────────────────────────────────────────────────
  *   · the light client (cmt_light_client.{h,c}) with its detector, the
@@ -179,8 +202,11 @@
 #include "crypto/utils/qgp_platform.h"
 #include "crypto/utils/qgp_safe_string.h"   /* unsafe-string poison guard  */
 #include "nodus_light_checkpoint.h"
+#include "nodus_light_core.h"   /* the types and calls shared with the storage role */
 
 #include <signal.h>
+#include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -189,6 +215,82 @@
 #include <time.h>
 
 #define LOG_TAG "NODUS_LIGHT"
+
+/* ── console or log ──────────────────────────────────────────────────────
+ * Every line the functions below print goes through light_printf /
+ * light_fprintf (the two macros, undone before main). Normally they are
+ * printf and fprintf, byte for byte. With light_set_quiet(1), the storage
+ * role's setting, a line meant for stdout or stderr goes to the log instead:
+ * that role prints only what its own front end chooses to. */
+static _Atomic int g_light_quiet = 0;
+
+/* One line is often printed in pieces (a hash is one call per byte), and a log
+ * entry is a whole line: the pieces are collected, per thread, until the one
+ * that ends the line. A longer line is cut off. */
+static _Thread_local struct {
+    char   text[512];
+    size_t len;
+} g_light_line;
+
+static int light_vfprintf(FILE *f, const char *fmt, va_list ap)
+{
+    if (atomic_load(&g_light_quiet) && (f == stdout || f == stderr)) {
+        char  *t   = g_light_line.text;
+        size_t len = g_light_line.len;
+        const size_t cap = sizeof(g_light_line.text);
+        int    n   = vsnprintf(t + len, cap - len, fmt, ap);
+        bool   end;
+
+        if (n < 0) {
+            t[len] = '\0';
+            return n;
+        }
+        end = (size_t)n >= cap - len;                          /* cut off */
+        len = end ? cap - 1 : len + (size_t)n;
+        end = end || (len > 0 && t[len - 1] == '\n');
+        if (!end) {
+            g_light_line.len = len;
+            return n;
+        }
+        while (len > 0 && (t[len - 1] == '\n' || t[len - 1] == '\r')) {
+            t[--len] = '\0';
+        }
+        g_light_line.len = 0;
+        if (len > 0) QGP_LOG_INFO(LOG_TAG, "%s", t);
+        return n;
+    }
+    return vfprintf(f, fmt, ap);
+}
+
+static int light_fprintf(FILE *f, const char *fmt, ...)
+{
+    va_list ap;
+    int     n;
+
+    va_start(ap, fmt);
+    n = light_vfprintf(f, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+static int light_printf(const char *fmt, ...)
+{
+    va_list ap;
+    int     n;
+
+    va_start(ap, fmt);
+    n = light_vfprintf(stdout, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+void light_set_quiet(int quiet)
+{
+    atomic_store(&g_light_quiet, quiet != 0);
+}
+
+#define printf(...)  light_printf(__VA_ARGS__)
+#define fprintf(...) light_fprintf(__VA_ARGS__)
 
 /* ── constants ───────────────────────────────────────────────────────── */
 
@@ -245,9 +347,7 @@
 /** At least two nodes: a primary and one witness (the library refuses
  *  zero witnesses, client.go:242-244; item 9 needs two agreeing ids). */
 #define NODUS_LIGHT_MIN_NODES           2u
-#define NODUS_LIGHT_MAX_NODES           16u
-#define NODUS_LIGHT_HOST_MAX            64u   /* nodus_server_endpoint_t.ip */
-#define NODUS_LIGHT_CHAIN_ID_LEN        32u
+/* NODUS_LIGHT_MAX_NODES, _HOST_MAX and _CHAIN_ID_LEN: nodus_light_core.h */
 #define NODUS_LIGHT_STORE_FILE          "light.db"
 /** Header-hash bytes shown in a status line (hex 16 characters). */
 #define NODUS_LIGHT_HASH_PREFIX_BYTES   8u
@@ -312,7 +412,12 @@ _Static_assert(NODUS_PK_BYTES == CMT_PB_PUBKEY_LEN,
 
 /* ── stop flag ───────────────────────────────────────────────────────── */
 
-static volatile sig_atomic_t g_stop = 0;
+static _Atomic int g_stop = 0;   /* an atomic: both threads of the storage role read it */
+
+_Atomic int *light_stop_flag(void)
+{
+    return &g_stop;
+}
 
 #ifdef _WIN32
 /* Set when main has freed everything; the console handler waits for it on
@@ -340,7 +445,7 @@ static void light_on_signal(int sig)
 }
 #endif
 
-static void light_install_stop_handlers(void)
+void light_install_stop_handlers(void)
 {
 #ifdef _WIN32
     SetConsoleCtrlHandler(light_console_handler, TRUE);
@@ -354,7 +459,7 @@ static void light_install_stop_handlers(void)
 #endif
 }
 
-static void light_mark_done(void)
+void light_mark_done(void)
 {
 #ifdef _WIN32
     InterlockedExchange(&g_done, 1);
@@ -424,13 +529,7 @@ static void format_utc(int64_t seconds, char *buf, size_t cap)
 
 /* ── the node list ───────────────────────────────────────────────────── */
 
-typedef struct {
-    char        label[16];
-    char        host[NODUS_LIGHT_HOST_MAX];
-    uint16_t    port;
-    nodus_key_t pin;     /* pinned_server_fps points here: must outlive
-                            the client (nodus.h, not copied)            */
-} light_node_t;
+/* light_node_t: nodus_light_core.h */
 
 /* `host:port:pinfp`, parsed from the right so a host may hold colons. */
 static int parse_node_arg(const char *arg, light_node_t *out)
@@ -492,16 +591,7 @@ static int load_default_nodes(light_node_t *nodes, size_t cap, size_t *n)
 
 /* ── command line ────────────────────────────────────────────────────── */
 
-typedef struct {
-    const char  *data_dir;
-    bool         have_trust_height;
-    uint64_t     trust_height;
-    const char  *trust_hash_hex;
-    const char  *chain_id_hex;     /* --chain-id, else the compiled testnet id */
-    light_node_t nodes[NODUS_LIGHT_MAX_NODES];
-    size_t       n_nodes;
-    uint64_t     interval_s;
-} light_args_t;
+/* light_args_t: nodus_light_core.h */
 
 static void usage(void)
 {
@@ -722,13 +812,7 @@ static void print_block_line(const char *what, const cmt_light_block_buf_t *b,
  * decides nothing — nodus-light builds no transaction, and the light
  * client's verification does not read it. The last judged state, so the
  * same line is logged once, not on every refresh. */
-typedef struct {
-    bool     seen;              /* a state has been judged               */
-    int      outcome;           /* nodus_ruleset_compat: 0 / 1 / 2       */
-    uint32_t generation;
-    uint32_t next_generation;
-    uint64_t next_height;
-} light_compat_state_t;
+/* (light_compat_state_t: nodus_light_core.h) */
 
 /* Judge one dnac_ruleset_info answer against the newest generation `max`
  * this program knows and record it in `st`. The outcome is
@@ -788,34 +872,8 @@ static bool light_compat_judge(light_compat_state_t *st,
 
 /* ── the network side: one pinned client + provider per node ─────────── */
 
-/* Every array is allocated at NODUS_LIGHT_MAX_NODES slots once and never
- * moved: a started client's read thread points into `clients`, and each
- * provider table the light client copied points at `providers[i]` as its
- * ctx, so a node added by the refresh takes the next free slot instead of
- * a reallocation. `nodes` is the args' fixed table of the same size, so
- * the pin each client config points at never moves either. */
-typedef struct {
-    size_t                   n;         /* slots in use                  */
-    light_node_t            *nodes;     /* borrowed: the args' table     */
-    nodus_client_t          *clients;
-    bool                    *inited;
-    bool                    *started;   /* a read thread is running      */
-    nodus_light_provider_t  *providers;
-    cmt_light_provider_t    *tables;
-    cmt_light_client_peer_t *witnesses; /* every node but the primary   */
-    cmt_light_client_peer_t  primary;
-    size_t                   primary_idx;
-    size_t                   n_witnesses; /* used entries of `witnesses` */
-    uint64_t                 last_retry_ms;
-    nodus_identity_t        *id;        /* the session key, memory only */
-    uint8_t                  chain_id[NODUS_LIGHT_CHAIN_ID_LEN];
-    /* K25-11: slots added by a refresh that are not yet in the light
-     * client object (its rebuild was postponed or failed). */
-    bool                    *pending;
-    size_t                   roster_next; /* rotation over the slots    */
-    /* The update-required warning's last judged state. */
-    light_compat_state_t     compat;
-} light_net_t;
+/* light_net_t: nodus_light_core.h (the arrays are allocated once at
+ * NODUS_LIGHT_MAX_NODES slots and never moved). */
 
 static void net_free(light_net_t *net)
 {
@@ -876,9 +934,12 @@ static int net_init_slot(light_net_t *net, size_t i)
     return 0;
 }
 
-/* Initialise every client and provider; nothing connects here. */
-static int net_init(light_net_t *net, light_node_t *nodes, size_t n,
-                    const uint8_t chain_id[NODUS_LIGHT_CHAIN_ID_LEN])
+/* Initialise every client and provider; nothing connects here. `given_id`:
+ * the session key to use (a copy is kept in memory and cleared at the end);
+ * NULL = a fresh throw-away key, as `run` has always used. */
+static int net_init_with_id(light_net_t *net, light_node_t *nodes, size_t n,
+                            const uint8_t chain_id[NODUS_LIGHT_CHAIN_ID_LEN],
+                            const nodus_identity_t *given_id)
 {
     const size_t cap = NODUS_LIGHT_MAX_NODES;
     int          rc  = -1;
@@ -906,7 +967,10 @@ static int net_init(light_net_t *net, light_node_t *nodes, size_t n,
         goto out;
     }
     /* The session key: in memory only (see the file header). */
-    if (nodus_identity_generate(net->id) != 0) {
+    if (given_id != NULL) {
+        memcpy(net->id, given_id, sizeof(*net->id));
+        net->id_is_given = true;
+    } else if (nodus_identity_generate(net->id) != 0) {
         fprintf(stderr, "could not generate the session key\n");
         goto out;
     }
@@ -917,6 +981,12 @@ static int net_init(light_net_t *net, light_node_t *nodes, size_t n,
 out:
     if (rc != 0) net_free(net);
     return rc;
+}
+
+static int net_init(light_net_t *net, light_node_t *nodes, size_t n,
+                    const uint8_t chain_id[NODUS_LIGHT_CHAIN_ID_LEN])
+{
+    return net_init_with_id(net, nodes, n, chain_id, NULL);
 }
 
 /* Fill `primary` / `witnesses` with node `p` as the primary and every
@@ -1012,7 +1082,7 @@ static size_t net_slot_of_id(const light_net_t *net, const uint8_t *id,
     return net->n;
 }
 
-static bool net_slot_ready(const light_net_t *net, size_t i)
+bool net_slot_ready(const light_net_t *net, size_t i)
 {
     return i < net->n && net->started[i] &&
            nodus_client_is_ready(&net->clients[i]);
@@ -1275,11 +1345,7 @@ static bool net_any_pending(const light_net_t *net)
 
 /* ── store + directory lock ──────────────────────────────────────────── */
 
-typedef struct {
-    char                 *path;
-    cmt_light_store_db_t *db;
-    cmt_light_store_t     store;
-} light_store_t;
+/* light_store_t: nodus_light_core.h */
 
 static int store_open(light_store_t *s, const char *dir,
                       const uint8_t chain_id[NODUS_LIGHT_CHAIN_ID_LEN])
@@ -1732,6 +1798,11 @@ static int root_pick_at(const light_args_t *a, light_store_t *st,
         *mode = LIGHT_ROOT_STORE;
         return 0;
     }
+    if (a->no_auto_root) {
+        fprintf(stderr, "the trusted block is older than 48 hours; it was "
+                "given with --trust-height: start again with a new one\n");
+        return -1;
+    }
     if (stored_last > 0) {
         printf("The last trusted block is older than 48 hours: taking a new "
                "starting point from the network.\n");
@@ -1884,32 +1955,462 @@ static bool auto_construct_retryable(int rc, const cmt_light_client_error_t *e)
               e->provider.code == CMT_LIGHT_PROVIDER_ERR_HEIGHT_TOO_HIGH)));
 }
 
+/* ── one running light client (light_core_t, nodus_light_core.h) ──────── */
+
+static void core_sessions(light_core_t *core)
+{
+    if (core->on_sessions != NULL) core->on_sessions(core->hook_ctx);
+}
+
+/* K25-12 — take the starting block from the pinned nodes and build the client
+ * over it, trying until a root is taken or the nodes disagree. Used by the
+ * first start and by a new start after the trusted header has expired. The
+ * client is built into core->c. */
+static int core_take_auto_root(light_core_t *core)
+{
+    const light_args_t *a = core->a;
+    bool                told_short = false;
+
+    for (;;) {
+        int64_t target = 0;
+        size_t  answers = 0;
+        int     rc;
+        int     arc = root_auto(&core->net, core->n_pinned, core->out,
+                                &target, core->trust_hash, &answers);
+
+        if (g_stop) return LIGHT_CORE_STOPPED;
+        if (arc == LIGHT_AUTO_DISAGREE) return LIGHT_CORE_FAIL;
+        if (arc == LIGHT_AUTO_FAULT) {
+            fprintf(stderr, "starting failed (a local fault); see the "
+                    "log\n");
+            return LIGHT_CORE_FAIL;
+        }
+        if (arc == LIGHT_AUTO_OK) {
+            core->trust.height = target;
+            memset(&core->err, 0, sizeof(core->err));
+            rc = cmt_light_client_new(core->chain_id, sizeof(core->chain_id),
+                                      &core->trust, &core->net.primary,
+                                      core->net.witnesses,
+                                      core->net.n_witnesses, &core->st.store,
+                                      &core->opts, &core->c, &core->err);
+            if (rc == CMT_OK) {
+                printf("starting point: block %lld taken from %u nodes "
+                       "that all agree\n", (long long)target,
+                       (unsigned)answers);
+                fflush(stdout);
+                return LIGHT_CORE_OK;
+            }
+            if (!auto_construct_retryable(rc, &core->err)) {
+                if (rc == CMT_REJECT) {
+                    print_construct_error("starting the light client",
+                                          &core->err, &core->net,
+                                          a->data_dir, true);
+                } else {
+                    fprintf(stderr, "starting the light client failed (a "
+                            "local fault: store, allocation or "
+                            "provider)\n");
+                }
+                return LIGHT_CORE_FAIL;
+            }
+            QGP_LOG_INFO(LOG_TAG, "automatic root at %lld refused by the "
+                         "light client (code %d: %s); trying again",
+                         (long long)target, core->err.code,
+                         client_err_name(core->err.code));
+        }
+        if (!told_short) {
+            printf("could not reach enough nodes to start; check the "
+                   "internet connection (trying again every %llu s)\n",
+                   (unsigned long long)a->interval_s);
+            fflush(stdout);
+            told_short = true;
+            if (core->on_no_network != NULL)
+                core->on_no_network(core->on_no_network_ctx);
+        }
+        for (uint64_t slept = 0;
+             !g_stop && slept < a->interval_s * 1000u;
+             slept += NODUS_LIGHT_SLEEP_SLICE_MS) {
+            if (core->on_wait != NULL) core->on_wait(core->hook_ctx);
+            qgp_platform_sleep_ms(NODUS_LIGHT_SLEEP_SLICE_MS);
+        }
+        if (g_stop) return LIGHT_CORE_STOPPED;
+        net_retry_unstarted(&core->net);
+        core_sessions(core);
+        if (g_stop) return LIGHT_CORE_STOPPED;
+    }
+}
+
+void light_core_close(light_core_t *core)
+{
+    if (core->on_close != NULL) core->on_close(core->hook_ctx);
+    cmt_light_client_free(core->c);
+    core->c = NULL;
+    if (core->net_up) net_free(&core->net);
+    core->net_up = false;
+    cmt_light_block_buf_free(core->out);
+    cmt_light_block_buf_free(core->vbuf);
+    core->out = core->vbuf = NULL;
+    if (core->st_open) store_close(&core->st);
+    core->st_open = false;
+    if (!core->lk_given) qgp_platform_release_identity_lock(core->lk);
+    core->lk = -1;
+}
+
+int light_core_open(light_core_t *core, const nodus_identity_t *session_id,
+                    int quiet)
+{
+    const light_args_t *a = core->a;
+    int                 root_mode = LIGHT_ROOT_STORE;
+    const char         *root_source = NULL;
+    int                 rc;
+
+    light_set_quiet(quiet);
+    core->c = NULL;
+    core->out = core->vbuf = NULL;
+    core->st_open = false;
+    core->net_up = false;
+    core->stored_last = -1;
+    core->n_pinned = a->n_nodes;
+    core->last_rc = CMT_OK;
+    core->last_code = CMT_LIGHT_CLIENT_ERR_NONE;
+    core->told_postponed = false;
+    core->rebuild_due = false;
+    memset(&core->trust, 0, sizeof(core->trust));
+    memset(&core->st, 0, sizeof(core->st));
+    memset(&core->net, 0, sizeof(core->net));
+    if (!core->lk_given) core->lk = -1;
+
+    if (a->trust_hash_hex != NULL &&
+        hex_decode_exact(a->trust_hash_hex, core->trust_hash,
+                         sizeof(core->trust_hash)) != 0) {
+        return LIGHT_CORE_FAIL;     /* the callers check this before */
+    }
+    if (!core->lk_given) {
+        core->lk = dir_lock(a->data_dir);
+        if (core->lk < 0) return LIGHT_CORE_FAIL;
+    }
+    if (store_open(&core->st, a->data_dir, core->chain_id) != 0) goto fail;
+    core->st_open = true;
+    if (cmt_light_store_db_last_light_block_height(core->st.db,
+                                                   &core->stored_last) != CMT_OK) {
+        fprintf(stderr, "the light store cannot be read\n");
+        goto fail;
+    }
+    core->out  = cmt_light_block_buf_new();
+    core->vbuf = cmt_light_block_buf_new();
+    if (core->out == NULL || core->vbuf == NULL) {
+        fprintf(stderr, "out of memory\n");
+        goto fail;
+    }
+
+    /* The trust root (file header, THE TRUST ROOT): where it comes from
+     * is decided before any network call; the automatic root itself needs
+     * the nodes, so it is fetched after they connect. */
+    if (root_pick(a, &core->st, core->stored_last, core->out,
+                  &root_mode) != 0) goto fail;
+    core->is_auto = (root_mode == LIGHT_ROOT_AUTO);
+    if (root_mode == LIGHT_ROOT_OPERATOR) {
+        root_source        = "operator input";
+        core->trust.height = (int64_t)a->trust_height;
+    } else if (root_mode == LIGHT_ROOT_STORE) {
+        root_source        = "the light store";
+    } else {
+        root_source        = "the network nodes";
+    }
+    core->trust.hash     = core->trust_hash;
+    core->trust.period   = NODUS_LIGHT_TRUSTING_PERIOD_NS;   /* K25-2 */
+    core->trust.hash_len = sizeof(core->trust_hash);
+
+    cmt_light_client_options_default(&core->opts);
+    core->opts.max_trace_len       = NODUS_LIGHT_MAX_TRACE_LEN;
+    core->opts.max_verify_steps    = NODUS_LIGHT_MAX_VERIFY_STEPS;
+    core->opts.max_skipping_cache  = NODUS_LIGHT_MAX_SKIPPING_CACHE;
+    core->opts.max_backwards_steps = NODUS_LIGHT_MAX_BACKWARDS_STEPS;
+    core->opts.confirm             = confirm_reroot;
+    core->opts.confirm_ctx         = &core->is_auto;
+
+    if (net_init_with_id(&core->net, (light_node_t *)a->nodes, a->n_nodes,
+                         core->chain_id, session_id) != 0) goto fail;
+    core->net_up = true;
+    /* The automatic root retries until nodes answer (below), so no node
+     * reachable yet does not end the program on that path. */
+    rc = net_connect(&core->net);
+    core_sessions(core);
+    if (g_stop) { light_core_close(core); return LIGHT_CORE_STOPPED; }
+    if (rc != 0 && !core->is_auto) {
+        light_core_close(core);
+        return LIGHT_CORE_NO_NETWORK;
+    }
+    /* The update-required warning at start (design 2026-10-20 §1 B), on
+     * the primary; with no node connected yet it waits for the refresh. */
+    light_compat_check(&core->net, core->net.primary_idx);
+
+    if (core->is_auto) {
+        rc = core_take_auto_root(core);
+        if (rc == LIGHT_CORE_STOPPED) { light_core_close(core); return rc; }
+        if (rc != LIGHT_CORE_OK) goto fail;
+    } else {
+        memset(&core->err, 0, sizeof(core->err));
+        if (root_mode == LIGHT_ROOT_OPERATOR) {
+            rc = cmt_light_client_new(core->chain_id, sizeof(core->chain_id),
+                                      &core->trust, &core->net.primary,
+                                      core->net.witnesses,
+                                      core->net.n_witnesses, &core->st.store,
+                                      &core->opts, &core->c, &core->err);
+        } else {
+            rc = cmt_light_client_new_from_trusted_store(
+                    core->chain_id, sizeof(core->chain_id),
+                    NODUS_LIGHT_TRUSTING_PERIOD_NS, &core->net.primary,
+                    core->net.witnesses, core->net.n_witnesses,
+                    &core->st.store, &core->opts, &core->c, &core->err);
+        }
+        if (rc != CMT_OK) {
+            if (rc == CMT_REJECT) {
+                print_construct_error("starting the light client", &core->err,
+                                      &core->net, a->data_dir, false);
+            } else {
+                fprintf(stderr, "starting the light client failed (a local "
+                        "fault: store, allocation or provider)\n");
+            }
+            if (g_stop || auto_construct_retryable(rc, &core->err)) {
+                light_core_close(core);
+                return g_stop ? LIGHT_CORE_STOPPED : LIGHT_CORE_NO_NETWORK;
+            }
+            goto fail;
+        }
+    }
+    QGP_LOG_INFO(LOG_TAG, "light client started: root from %s, %u nodes",
+                 root_source, (unsigned)core->net.n);
+    if (core->print_start) {
+        printf("nodus-light: chain ");
+        print_hex(core->chain_id, NODUS_LIGHT_HASH_PREFIX_BYTES);
+        printf("..., root from %s, primary %s, %u witness(es), trusting "
+               "period 48 h, update every %llu s\n", root_source,
+               core->net.nodes[core->net.primary_idx].label,
+               (unsigned)cmt_light_client_witness_count(core->c),
+               (unsigned long long)a->interval_s);
+        if (cmt_light_client_trusted_light_block(core->c, 0, core->out,
+                                                 &core->err) == CMT_OK) {
+            print_block_line("trusted", core->out,
+                             cmt_light_client_witness_count(core->c));
+        }
+    }
+    if (cmt_light_client_attack_locked(core->c)) {
+        print_attack_counts(&core->st);
+        print_clear_hint(a->data_dir);
+    }
+    core->locked = cmt_light_client_attack_locked(core->c);
+    core->last_wc = cmt_light_client_witness_count(core->c);
+    core->last_primary = core->net.nodes[core->net.primary_idx].label;
+    core->next_refresh_ms = nodus_time_mono_ms() + core->refresh_first_ms;
+    return LIGHT_CORE_OK;
+
+fail:
+    light_core_close(core);
+    return LIGHT_CORE_FAIL;
+}
+
+int light_core_reroot(light_core_t *core)
+{
+    int rc;
+
+    if (core->c != NULL && cmt_light_client_attack_locked(core->c)) {
+        return LIGHT_CORE_FAIL;     /* no new root is taken over a lock */
+    }
+    /* D20: one client object per store: the old one goes first */
+    cmt_light_client_free(core->c);
+    core->c = NULL;
+    for (size_t i = 0; i < core->net.n; i++) core->net.pending[i] = false;
+    core->is_auto = true;
+    printf("The last trusted block is older than 48 hours: taking a new "
+           "starting point from the network.\n");
+    fflush(stdout);
+    net_assign(&core->net, core->net.primary_idx < core->net.n
+                               ? core->net.primary_idx : 0);
+    rc = core_take_auto_root(core);
+    if (rc == LIGHT_CORE_OK) {
+        core->expired = false;
+        core->last_rc = CMT_OK;
+        core->last_code = CMT_LIGHT_CLIENT_ERR_NONE;
+        core->last_wc = cmt_light_client_witness_count(core->c);
+        core->last_primary = core->net.nodes[core->net.primary_idx].label;
+    }
+    return rc;
+}
+
+int light_core_update(light_core_t *core)
+{
+    cmt_time_t      now;
+    size_t          wc;
+    const uint8_t  *pid = NULL;
+    size_t          pid_len = 0;
+    cmt_light_client_t *c = core->c;
+    const light_args_t *a = core->a;
+
+    core->advanced = false;
+    core->expired  = false;
+    net_retry_unstarted(&core->net);
+    core_sessions(core);
+    if (g_stop) return 0;
+    if (c == NULL) {          /* a re-root failed: only a new one helps */
+        core->expired = true;
+        return 0;
+    }
+    if (wall_now(&now) != 0) {
+        fprintf(stderr, "the wall clock cannot be read; stopping\n");
+        return -1;
+    }
+    memset(&core->err, 0, sizeof(core->err));
+    core->rc = cmt_light_client_update(c, now, core->out, &core->advanced,
+                                       &core->err);
+    wc = cmt_light_client_witness_count(c);
+
+    if (cmt_light_client_primary_id(c, &pid, &pid_len) == CMT_OK) {
+        const char *lbl = net_label_of_id(&core->net, pid, pid_len);
+        if (strcmp(lbl, core->last_primary) != 0) {
+            printf("primary replaced: now %s\n", lbl);
+            core->last_primary = lbl;
+        }
+    }
+    if (core->rc == CMT_OK) {
+        if (core->advanced || wc != core->last_wc) {
+            if (core->advanced) {
+                print_block_line("trusted", core->out, wc);
+            } else {
+                printf("witnesses %u\n", (unsigned)wc);
+            }
+        }
+        if (core->last_rc != CMT_OK) {
+            printf("updates resume\n");
+        }
+    } else if (core->rc == CMT_REJECT &&
+               (core->rc != core->last_rc ||
+                core->err.code != core->last_code)) {
+        switch (core->err.code) {
+        case CMT_LIGHT_CLIENT_ERR_WITNESS_BEHIND:
+            printf("a witness is behind: waiting (the same target "
+                   "block is judged once 2 x clock drift + block lag "
+                   "= 30 s have passed)\n");
+            break;
+        case CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK:
+            QGP_LOG_WARN(LOG_TAG, "light client attack detected; "
+                         "the client is locked until the operator "
+                         "clears it (K25-10)");
+            print_attack(c, &core->net);
+            print_attack_counts(&core->st);
+            print_clear_hint(a->data_dir);
+            break;
+        case CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED:
+            print_clear_hint(a->data_dir);
+            break;
+        case CMT_LIGHT_CLIENT_ERR_NO_WITNESSES:
+            fprintf(stderr, "every witness was removed for bad "
+                    "answers; no cross-check is possible. Stopping "
+                    "(a restart rebuilds the node list).\n");
+            core->fatal = true;
+            return -1;
+        default:
+            if (err_is_expired(&core->err)) {
+                printf("the last trusted block is older than 48 "
+                       "hours. Restart nodus-light: it then takes a "
+                       "new starting point from the network by "
+                       "itself.\n");
+            } else {
+                printf("update refused: %s (code %d",
+                       client_err_name(core->err.code), core->err.code);
+                if (core->err.code == CMT_LIGHT_CLIENT_ERR_PROVIDER ||
+                    core->err.reason == CMT_LIGHT_CLIENT_REASON_PROVIDER) {
+                    printf(", provider: %s",
+                           provider_err_name(core->err.provider.code));
+                }
+                printf("); retrying every %llu s\n",
+                       (unsigned long long)a->interval_s);
+            }
+            break;
+        }
+    } else if (core->rc != CMT_OK && core->rc != CMT_REJECT) {
+        QGP_LOG_ERROR(LOG_TAG, "update: local fault rc=%d", core->rc);
+        fprintf(stderr, "update failed: a local fault (store or "
+                "allocation); see the log\n");
+    }
+    fflush(stdout);
+    if (core->rc == CMT_REJECT) core->expired = err_is_expired(&core->err);
+    core->locked = cmt_light_client_attack_locked(c);
+    core->last_rc   = core->rc;
+    core->last_code = (core->rc == CMT_REJECT) ? core->err.code
+                                               : CMT_LIGHT_CLIENT_ERR_NONE;
+    core->last_wc   = wc;
+    return 0;
+}
+
+int light_core_maintain(light_core_t *core)
+{
+    if (core->c == NULL) return 0;
+    /* K25-11 — the node-list refresh (file header). */
+    if (!g_stop && nodus_time_mono_ms() >= core->next_refresh_ms) {
+        core->next_refresh_ms = nodus_time_mono_ms() + core->refresh_every_ms;
+        (void)light_refresh(core->c, &core->net, core->vbuf);
+        /* Also a rebuild that failed or was postponed earlier. */
+        core->rebuild_due = net_any_pending(&core->net);
+    }
+    /* The rebuild waits while this Update returned WITNESS_BEHIND:
+     * the object then holds a recorded wait (cmt_light_client.h
+     * D21) that lives in memory only, and a new object would drop
+     * it and start the wait again on a newly fetched target — safe
+     * (nothing is trusted on it) but slower. The wait is 2 x drift
+     * + lag = 30 s, the refresh period 600 s, so the deferral is
+     * short; once an Update returns anything else, the judged
+     * record is cleared (D21) and the rebuild runs. */
+    if (core->rebuild_due && !g_stop) {
+        if (core->rc == CMT_REJECT &&
+            core->err.code == CMT_LIGHT_CLIENT_ERR_WITNESS_BEHIND) {
+            if (!core->told_postponed) {
+                QGP_LOG_INFO(LOG_TAG, "rebuild postponed: a "
+                             "witness-behind wait is recorded");
+                core->told_postponed = true;
+            }
+        } else {
+            int out_rc = light_rebuild(&core->c, &core->net, &core->st,
+                                       &core->opts);
+            core->told_postponed = false;
+            core->rebuild_due    = false;   /* retried at the next refresh */
+            if (out_rc == LIGHT_REBUILD_NO_CLIENT) {
+                core->fatal = true;
+                return -1;
+            }
+            if (out_rc == LIGHT_REBUILD_DONE ||
+                out_rc == LIGHT_REBUILD_KEPT_OLD) {
+                core->last_wc      = cmt_light_client_witness_count(core->c);
+                core->last_primary = core->net.nodes[core->net.primary_idx].label;
+            }
+        }
+    }
+    return 0;
+}
+
+int light_parse_args(int argc, char **argv, int first, bool allow_trust,
+                     bool allow_nodes, bool allow_interval, light_args_t *a)
+{
+    return parse_args(argc, argv, first, allow_trust, allow_nodes,
+                      allow_interval, a);
+}
+
+int light_hex_decode_exact(const char *hex, uint8_t *out, size_t want)
+{
+    return hex_decode_exact(hex, out, want);
+}
+
 static int cmd_run(int argc, char **argv)
 {
     light_args_t               *a;
+    light_core_t                core;
     uint8_t                     chain_id[NODUS_LIGHT_CHAIN_ID_LEN];
     uint8_t                     trust_hash[CMT_TMHASH_SIZE];
-    cmt_light_trust_options_t   trust;
-    int                         root_mode = LIGHT_ROOT_STORE;
-    bool                        is_auto = false;  /* confirm_reroot's ctx */
-    const char                 *root_source = NULL;
-    intptr_t                    lk = -1;
-    light_store_t               st;
-    bool                        st_open = false;
-    light_net_t                 net;
-    bool                        net_up = false;
-    cmt_light_client_options_t  opts;
-    cmt_light_client_t         *c = NULL;
-    cmt_light_client_error_t    err;
-    cmt_light_block_buf_t      *out = NULL;
-    cmt_light_block_buf_t      *vbuf = NULL;   /* the refresh's verified set */
-    int64_t                     stored_last = -1;
     int                         ret = 1;
     int                         rc;
+    bool                        opened = false;
 
-    memset(&net, 0, sizeof(net));
-    memset(&st, 0, sizeof(st));
-    memset(&trust, 0, sizeof(trust));
+    memset(&core, 0, sizeof(core));
+    core.lk = -1;
     a = calloc(1, sizeof(*a));
     if (a == NULL) {
         fprintf(stderr, "out of memory\n");
@@ -1939,299 +2440,23 @@ static int cmd_run(int argc, char **argv)
         fprintf(stderr, "cannot create %s\n", a->data_dir);
         goto done;
     }
-    lk = dir_lock(a->data_dir);
-    if (lk < 0) goto done;
-    if (store_open(&st, a->data_dir, chain_id) != 0) goto done;
-    st_open = true;
-    if (cmt_light_store_db_last_light_block_height(st.db, &stored_last) != CMT_OK) {
-        fprintf(stderr, "the light store cannot be read\n");
-        goto done;
-    }
-
-    out  = cmt_light_block_buf_new();
-    vbuf = cmt_light_block_buf_new();
-    if (out == NULL || vbuf == NULL) {
-        fprintf(stderr, "out of memory\n");
-        goto done;
-    }
-
-    /* The trust root (file header, THE TRUST ROOT): where it comes from
-     * is decided before any network call; the automatic root itself needs
-     * the nodes, so it is fetched after they connect. */
-    if (root_pick(a, &st, stored_last, out, &root_mode) != 0) goto done;
-    is_auto = (root_mode == LIGHT_ROOT_AUTO);
-    if (root_mode == LIGHT_ROOT_OPERATOR) {
-        root_source  = "operator input";
-        trust.height = (int64_t)a->trust_height;
-    } else if (root_mode == LIGHT_ROOT_STORE) {
-        root_source  = "the light store";
-    } else {
-        root_source  = "the network nodes";
-    }
-    trust.hash     = trust_hash;
-    trust.period   = NODUS_LIGHT_TRUSTING_PERIOD_NS;   /* K25-2 */
-    trust.hash_len = sizeof(trust_hash);
-
-    cmt_light_client_options_default(&opts);
-    opts.max_trace_len       = NODUS_LIGHT_MAX_TRACE_LEN;
-    opts.max_verify_steps    = NODUS_LIGHT_MAX_VERIFY_STEPS;
-    opts.max_skipping_cache  = NODUS_LIGHT_MAX_SKIPPING_CACHE;
-    opts.max_backwards_steps = NODUS_LIGHT_MAX_BACKWARDS_STEPS;
-    opts.confirm             = confirm_reroot;
-    opts.confirm_ctx         = &is_auto;
-
+    core.a                = a;
+    memcpy(core.chain_id, chain_id, sizeof(chain_id));
+    core.print_start      = 1;
+    core.refresh_first_ms = (uint64_t)NODUS_LIGHT_REFRESH_FIRST_S * 1000u;
+    core.refresh_every_ms = (uint64_t)NODUS_LIGHT_REFRESH_EVERY_S * 1000u;
     light_install_stop_handlers();
-    if (net_init(&net, a->nodes, a->n_nodes, chain_id) != 0) goto done;
-    net_up = true;
-    /* The automatic root retries until nodes answer (below), so no node
-     * reachable yet does not end the program on that path. */
-    if (net_connect(&net) != 0 && !is_auto) goto done;
-    if (g_stop) { ret = 0; goto done; }
-    /* The update-required warning at start (design 2026-10-20 §1 B), on
-     * the primary; with no node connected yet it waits for the refresh. */
-    light_compat_check(&net, net.primary_idx);
-
-    if (is_auto) {
-        /* K25-12: try until a root is taken or the nodes disagree. */
-        bool told_short = false;
-
-        for (;;) {
-            int64_t target = 0;
-            size_t  answers = 0;
-            int     arc = root_auto(&net, a->n_nodes, out, &target,
-                                    trust_hash, &answers);
-
-            if (g_stop) { ret = 0; goto done; }
-            if (arc == LIGHT_AUTO_DISAGREE) goto done;
-            if (arc == LIGHT_AUTO_FAULT) {
-                fprintf(stderr, "starting failed (a local fault); see the "
-                        "log\n");
-                goto done;
-            }
-            if (arc == LIGHT_AUTO_OK) {
-                trust.height = target;
-                memset(&err, 0, sizeof(err));
-                rc = cmt_light_client_new(chain_id, sizeof(chain_id), &trust,
-                                          &net.primary, net.witnesses,
-                                          net.n_witnesses, &st.store, &opts,
-                                          &c, &err);
-                if (rc == CMT_OK) {
-                    printf("starting point: block %lld taken from %u nodes "
-                           "that all agree\n", (long long)target,
-                           (unsigned)answers);
-                    fflush(stdout);
-                    break;
-                }
-                if (!auto_construct_retryable(rc, &err)) {
-                    if (rc == CMT_REJECT) {
-                        print_construct_error("starting the light client",
-                                              &err, &net, a->data_dir, true);
-                    } else {
-                        fprintf(stderr, "starting the light client failed (a "
-                                "local fault: store, allocation or "
-                                "provider)\n");
-                    }
-                    goto done;
-                }
-                QGP_LOG_INFO(LOG_TAG, "automatic root at %lld refused by the "
-                             "light client (code %d: %s); trying again",
-                             (long long)target, err.code,
-                             client_err_name(err.code));
-            }
-            if (!told_short) {
-                printf("could not reach enough nodes to start; check the "
-                       "internet connection (trying again every %llu s)\n",
-                       (unsigned long long)a->interval_s);
-                fflush(stdout);
-                told_short = true;
-            }
-            for (uint64_t slept = 0;
-                 !g_stop && slept < a->interval_s * 1000u;
-                 slept += NODUS_LIGHT_SLEEP_SLICE_MS) {
-                qgp_platform_sleep_ms(NODUS_LIGHT_SLEEP_SLICE_MS);
-            }
-            if (g_stop) { ret = 0; goto done; }
-            net_retry_unstarted(&net);
-        }
-    } else {
-        memset(&err, 0, sizeof(err));
-        if (root_mode == LIGHT_ROOT_OPERATOR) {
-            rc = cmt_light_client_new(chain_id, sizeof(chain_id), &trust,
-                                      &net.primary, net.witnesses,
-                                      net.n_witnesses, &st.store, &opts, &c,
-                                      &err);
-        } else {
-            rc = cmt_light_client_new_from_trusted_store(
-                    chain_id, sizeof(chain_id),
-                    NODUS_LIGHT_TRUSTING_PERIOD_NS, &net.primary,
-                    net.witnesses, net.n_witnesses, &st.store, &opts, &c,
-                    &err);
-        }
-        if (rc != CMT_OK) {
-            if (rc == CMT_REJECT) {
-                print_construct_error("starting the light client", &err,
-                                      &net, a->data_dir, false);
-            } else {
-                fprintf(stderr, "starting the light client failed (a local "
-                        "fault: store, allocation or provider)\n");
-            }
-            goto done;
-        }
-    }
-    QGP_LOG_INFO(LOG_TAG, "light client started: root from %s, %u nodes",
-                 root_source, (unsigned)net.n);
-    printf("nodus-light: chain ");
-    print_hex(chain_id, NODUS_LIGHT_HASH_PREFIX_BYTES);
-    printf("..., root from %s, primary %s, %u witness(es), trusting period "
-           "48 h, update every %llu s\n", root_source,
-           net.nodes[net.primary_idx].label,
-           (unsigned)cmt_light_client_witness_count(c),
-           (unsigned long long)a->interval_s);
-    if (cmt_light_client_trusted_light_block(c, 0, out, &err) == CMT_OK) {
-        print_block_line("trusted", out, cmt_light_client_witness_count(c));
-    }
-    if (cmt_light_client_attack_locked(c)) {
-        print_attack_counts(&st);
-        print_clear_hint(a->data_dir);
-    }
+    rc = light_core_open(&core, NULL, 0);
+    if (rc == LIGHT_CORE_STOPPED) { ret = 0; goto done; }
+    if (rc != LIGHT_CORE_OK) goto done;
+    opened = true;
 
     /* ── the loop ── */
     {
-        int     last_rc   = CMT_OK;
-        int     last_code = CMT_LIGHT_CLIENT_ERR_NONE;
-        size_t  last_wc   = cmt_light_client_witness_count(c);
-        const uint8_t *pid = NULL;
-        size_t  pid_len   = 0;
-        const char *last_primary = net.nodes[net.primary_idx].label;
-        /* K25-11 — the refresh timer (monotonic, decides nothing about
-         * trust) and whether added nodes wait for a rebuild. */
-        uint64_t next_refresh_ms = nodus_time_mono_ms() +
-                                   (uint64_t)NODUS_LIGHT_REFRESH_FIRST_S * 1000u;
-        bool     rebuild_due     = false;
-        bool     told_postponed  = false;
-
         while (!g_stop) {
-            cmt_time_t now;
-            bool       advanced = false;
-            size_t     wc;
-
-            net_retry_unstarted(&net);
+            if (light_core_update(&core) != 0) goto done;
             if (g_stop) break;
-            if (wall_now(&now) != 0) {
-                fprintf(stderr, "the wall clock cannot be read; stopping\n");
-                goto done;
-            }
-            memset(&err, 0, sizeof(err));
-            rc = cmt_light_client_update(c, now, out, &advanced, &err);
-            wc = cmt_light_client_witness_count(c);
-
-            if (cmt_light_client_primary_id(c, &pid, &pid_len) == CMT_OK) {
-                const char *lbl = net_label_of_id(&net, pid, pid_len);
-                if (strcmp(lbl, last_primary) != 0) {
-                    printf("primary replaced: now %s\n", lbl);
-                    last_primary = lbl;
-                }
-            }
-            if (rc == CMT_OK) {
-                if (advanced || wc != last_wc) {
-                    if (advanced) {
-                        print_block_line("trusted", out, wc);
-                    } else {
-                        printf("witnesses %u\n", (unsigned)wc);
-                    }
-                }
-                if (last_rc != CMT_OK) {
-                    printf("updates resume\n");
-                }
-            } else if (rc == CMT_REJECT &&
-                       (rc != last_rc || err.code != last_code)) {
-                switch (err.code) {
-                case CMT_LIGHT_CLIENT_ERR_WITNESS_BEHIND:
-                    printf("a witness is behind: waiting (the same target "
-                           "block is judged once 2 x clock drift + block lag "
-                           "= 30 s have passed)\n");
-                    break;
-                case CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK:
-                    QGP_LOG_WARN(LOG_TAG, "light client attack detected; "
-                                 "the client is locked until the operator "
-                                 "clears it (K25-10)");
-                    print_attack(c, &net);
-                    print_attack_counts(&st);
-                    print_clear_hint(a->data_dir);
-                    break;
-                case CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED:
-                    print_clear_hint(a->data_dir);
-                    break;
-                case CMT_LIGHT_CLIENT_ERR_NO_WITNESSES:
-                    fprintf(stderr, "every witness was removed for bad "
-                            "answers; no cross-check is possible. Stopping "
-                            "(a restart rebuilds the node list).\n");
-                    goto done;
-                default:
-                    if (err_is_expired(&err)) {
-                        printf("the last trusted block is older than 48 "
-                               "hours. Restart nodus-light: it then takes a "
-                               "new starting point from the network by "
-                               "itself.\n");
-                    } else {
-                        printf("update refused: %s (code %d",
-                               client_err_name(err.code), err.code);
-                        if (err.code == CMT_LIGHT_CLIENT_ERR_PROVIDER ||
-                            err.reason == CMT_LIGHT_CLIENT_REASON_PROVIDER) {
-                            printf(", provider: %s",
-                                   provider_err_name(err.provider.code));
-                        }
-                        printf("); retrying every %llu s\n",
-                               (unsigned long long)a->interval_s);
-                    }
-                    break;
-                }
-            } else if (rc != CMT_OK && rc != CMT_REJECT) {
-                QGP_LOG_ERROR(LOG_TAG, "update: local fault rc=%d", rc);
-                fprintf(stderr, "update failed: a local fault (store or "
-                        "allocation); see the log\n");
-            }
-            fflush(stdout);
-            last_rc   = rc;
-            last_code = (rc == CMT_REJECT) ? err.code : CMT_LIGHT_CLIENT_ERR_NONE;
-            last_wc   = wc;
-
-            /* K25-11 — the node-list refresh (file header). */
-            if (!g_stop && nodus_time_mono_ms() >= next_refresh_ms) {
-                next_refresh_ms = nodus_time_mono_ms() +
-                                  (uint64_t)NODUS_LIGHT_REFRESH_EVERY_S * 1000u;
-                (void)light_refresh(c, &net, vbuf);
-                /* Also a rebuild that failed or was postponed earlier. */
-                rebuild_due = net_any_pending(&net);
-            }
-            /* The rebuild waits while this Update returned WITNESS_BEHIND:
-             * the object then holds a recorded wait (cmt_light_client.h
-             * D21) that lives in memory only, and a new object would drop
-             * it and start the wait again on a newly fetched target — safe
-             * (nothing is trusted on it) but slower. The wait is 2 x drift
-             * + lag = 30 s, the refresh period 600 s, so the deferral is
-             * short; once an Update returns anything else, the judged
-             * record is cleared (D21) and the rebuild runs. */
-            if (rebuild_due && !g_stop) {
-                if (rc == CMT_REJECT &&
-                    err.code == CMT_LIGHT_CLIENT_ERR_WITNESS_BEHIND) {
-                    if (!told_postponed) {
-                        QGP_LOG_INFO(LOG_TAG, "rebuild postponed: a "
-                                     "witness-behind wait is recorded");
-                        told_postponed = true;
-                    }
-                } else {
-                    int out_rc = light_rebuild(&c, &net, &st, &opts);
-                    told_postponed = false;
-                    rebuild_due    = false;   /* retried at the next refresh */
-                    if (out_rc == LIGHT_REBUILD_NO_CLIENT) goto done;
-                    if (out_rc == LIGHT_REBUILD_DONE ||
-                        out_rc == LIGHT_REBUILD_KEPT_OLD) {
-                        last_wc      = cmt_light_client_witness_count(c);
-                        last_primary = net.nodes[net.primary_idx].label;
-                    }
-                }
-            }
+            if (light_core_maintain(&core) != 0) goto done;
 
             for (uint64_t slept = 0;
                  !g_stop && slept < a->interval_s * 1000u;
@@ -2244,12 +2469,7 @@ static int cmd_run(int argc, char **argv)
     ret = 0;
 
 done:
-    cmt_light_client_free(c);
-    if (net_up) net_free(&net);
-    cmt_light_block_buf_free(out);
-    cmt_light_block_buf_free(vbuf);
-    if (st_open) store_close(&st);
-    qgp_platform_release_identity_lock(lk);
+    if (opened) light_core_close(&core);
     free(a);
     light_mark_done();
     return ret;
@@ -2466,12 +2686,25 @@ done:
 /* tests/test_nodus_light.c includes this file with NODUS_LIGHT_NO_MAIN
  * defined, to call the static functions above; the program itself is
  * built without it. */
+#undef printf     /* the two macros of "console or log" end here */
+#undef fprintf
+
 #ifndef NODUS_LIGHT_NO_MAIN
+#include "nodus_light_storage_cmd.h"
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
         usage();
         return 2;
+    }
+    if (strcmp(argv[1], "storage") == 0) {
+        int rc;
+
+        light_install_stop_handlers();
+        rc = nlcmd_text_main(argc, argv, light_stop_flag());
+        light_mark_done();
+        return rc;
     }
     if (strcmp(argv[1], "run") == 0) return cmd_run(argc, argv);
     if (strcmp(argv[1], "status") == 0) return cmd_status(argc, argv);

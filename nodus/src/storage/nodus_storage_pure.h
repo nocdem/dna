@@ -37,6 +37,11 @@ extern "C" {
 int nodus_storage_eligible_height(const uint64_t *ks, size_t n,
                                   uint64_t position, uint64_t *height_out);
 
+/** 1 iff epoch (H, H+E] is in grace for a member whose grace_until (the
+ *  value frozen with storage_set(H), i.e. AFTER the update at H) is
+ *  `grace_until`: H < grace_until. Pure. */
+int nodus_storage_in_grace(uint64_t H, uint64_t grace_until);
+
 /**
  * One 0x72 SAMPLE for height h from the held segment of h in `dir`:
  * header(h+1) and part index (x mod B, mod the part count — bytes doc §6)

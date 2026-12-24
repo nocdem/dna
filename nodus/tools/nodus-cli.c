@@ -86,6 +86,7 @@
 #include "client/nodus_v2_name.h"              /* the shared name builder    */
 #include "client/nodus_v2_msig.h"              /* the shared msig library    */
 #include "client/nodus_consent_req.h"          /* `consent <code>`           */
+#include "nodus_storage_consent.h"             /* the consent signer         */
 #include "client/nodus_node_package.h"         /* `package list|add|remove`  */
 #include "client/nodus_node_status.h"          /* `status`                   */
 #include "witness/nodus_witness_network_file.h" /* `status`: network file    */
@@ -8590,23 +8591,20 @@ static int cmd_validator_consent(const char *server_ip, uint16_t server_port,
         return 1;
     }
 
-    /* the §6.1 message and its ctx signature — the codec only */
-    uint8_t msg[DNA_VALBIND_MSG_LEN];
-    size_t sl = 0;
-    if (dna_valbind_consent_msg(msg, c.chain32, c.op, c.subject, c.owner_fp,
-                                c.consensus_pk, c.expiry) != 0) {
-        fprintf(stderr, "the consent message was refused by the codec\n");
-        return 1;
-    }
-    if (dna_valbind_consent_sign(c.sig, &sl, msg, identity.sk.bytes) != 0 ||
-        sl != DNA_VALBIND_SIG_LEN ||
-        dna_valbind_consent_verify(c.sig, sl, msg) != 0) {
-        fprintf(stderr, "consent signature failed\n");
-        return 1;
-    }
+    /* the §6.1 message, its ctx signature and the container text — the
+     * shared signer (tools/nodus_storage_consent.c, also nodus-light's) */
     char *text = NULL;
     size_t tl = 0;
-    if (nodus_v2_consent_text_encode(&c, &text, &tl) != NODUS_V2_SPEND_OK) {
+    switch (nodus_storage_consent_sign(&c, identity.sk.bytes, &text, &tl)) {
+    case NODUS_SC_OK:
+        break;
+    case NODUS_SC_ERR_MESSAGE:
+        fprintf(stderr, "the consent message was refused by the codec\n");
+        return 1;
+    case NODUS_SC_ERR_SIGN:
+        fprintf(stderr, "consent signature failed\n");
+        return 1;
+    default:
         fprintf(stderr, "consent encoding failed\n");
         return 1;
     }

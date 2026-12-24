@@ -1554,8 +1554,8 @@ state what the source does and what the plan requires before the vote.
    param 24 …`; it refuses the item, commits the block anyway and diverges there — the lagging-node case below (wipe + genesis-pin rejoin on the new binary). By the
    §4.1 step 2 reasoning (inference, not a recorded HF-9 decision), a restore of the pre-S20 copy to the previous binary is usable only while that binary can
    replay every block committed since; the vote's block carries a row it refuses, so after the vote commits recovery is forward (a fixed new binary), never a rewind.
-8. **Not in this procedure:** the proof service `dnac_state_proof` is in the source but no production code enables it (every request is answered
-   `NODUS_ERR_RATE_LIMITED`); its limits are the operator's decision after the plan's measurement (§17), so no node-side step enables it.
+8. **Not in this procedure:** the proof service `dnac_state_proof` is in the source but compiled off (`NODUS_STATE_PROOF_PRODUCTION_ENABLED` is 0, every request is answered
+   `NODUS_ERR_RATE_LIMITED`); its limits are the operator's decision after the plan's measurement (§17), so no node-side step enables it (§2.6 "The light storage node and the proof service").
 
 **HF-10 — the same procedure for chain-config param 26 `RULESET_GEN_SLASH`** (rule-set generation 7: the evidence pool, the
 penalty for a verified double vote or light-client attack, the validator / delegation / slash-record / committed-evidence /
@@ -1635,8 +1635,8 @@ above. The row for the table "Live hard forks" is added only after the vote, fro
    the previous binary is usable only while that binary can replay every block committed since; the vote's block carries a row
    it refuses, so after the vote commits recovery is forward (a fixed new binary), never a rewind.
 9. **Not in this procedure:** the evidence-submission limiter values (`NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC`,
-   `NODUS_EVIDENCE_CONN_RATE_PER_SEC`) are placeholders in the source until measured; the proof service stays disabled (no
-   production code enables it); a generation ≥ 7 genesis (a chain born at generation 8) is the mainnet genesis work, §1.6, and not part of this vote; Z-33 is not changed.
+   `NODUS_EVIDENCE_CONN_RATE_PER_SEC`) are placeholders in the source until measured; the proof service stays disabled (compiled
+   off, `NODUS_STATE_PROOF_PRODUCTION_ENABLED` 0); a generation ≥ 7 genesis (a chain born at generation 8) is the mainnet genesis work, §1.6, and not part of this vote; Z-33 is not changed.
 
 **A node that missed the vote (still on the old binary when R committed):**
 - **How it shows in the log.** When the vote names a param id beyond the old build's id space
@@ -2069,9 +2069,11 @@ nodus-witness) whose node key is registered in the storage registry (SYSTEM op 7
 wallet — any address whose key signs (kind 1), or a multisig address (kind 3; nodus-cli builds it with
 `--msig`, co-signed through the v2 export — "Multisig owner" below). The owner signs the
 registration, pays a bond of **exactly**
-1 000 000 NODUS = 10^14 raw (the STORAGE_BOND in force: chain_config param 21 `STORAGE_BOND` at the
-registration's height, no row = 1 000 000 NODUS; votable from generation 4, range 100 000 – 1 000 000
-NODUS — HF-6 slice 8a) plus the fee, and receives the storage
+the STORAGE_BOND in force (chain_config param 21 `STORAGE_BOND` at the registration's height; no row =
+the compiled default 1 000 000 NODUS = 10^14 raw; votable from generation 4, range 100 000 – 1 000 000
+NODUS — HF-6 slice 8a; on the testnet chain the vote of 2026-10-23 set 100 000 NODUS, effective from block
+308573, decision `docs/plans/decisions/2026-10-22-storage-bond-100k.md`; a row registered before it keeps the bond it
+paid) plus the fee, and receives the storage
 reward and, after an exit, the bond. The NODE key never moves coins: it only signs a **consent** — "I
 agree to be registered under this owner, on this chain, until height X" (consent op 3). The node's
 identity (its key) is still the registry key, what the validators probe on 4004 and what fetches
@@ -2146,14 +2148,16 @@ What does NOT start a grace (K9a):
   pruned (step 1a) — or it is NOT OK for the blocks it lacks from the first epoch on.
 - **A new segment.** A segment is published every 17 280 blocks (24 epochs — the segment length is
   defined as 24 × the epoch length, `DNA_V2_SEGMENT_BLOCKS`, 17 280 at the shipped 720 and fixed by a
-  compile-time check; only the Genesis Protocol short-epoch build runs 360); its three holders have
-  its blocks in their own block store, so they get no grace for it and keep earning on everything.
+  compile-time check; only the Genesis Protocol short-epoch build runs 360); its holders (R of them; 3 under
+  generations 1-5) have its blocks in their own block store, so they get no grace for it and keep earning on everything.
 The node must still fetch and keep its new segments while in grace — the grace is the time to do it.
 `storage status` (step 4) shows `grace_until` and says when the node is in grace and how many grace
 epochs are left. Note: a node in grace whose fail_streak is already 3 or more keeps that value through
 the grace, so a long grace also delays its automatic return.
-**Disk:** one segment is ≈ 17280 × ≈ 100 KB ≈ 1.7 GB at today's block size (design rev 4 §0); a node
-holds about 3 / (number of storage members) of all published segments (R = 3), plus up to one overlap
+**Disk:** one segment is 17280 blocks; the design estimated ≈ 1.7 GB (≈ 100 KB a block), and `STORAGE_NODE.md` records
+≈ 0.7 GB measured in mid-October 2026 (it grows with the block size); a node
+holds about R / (number of storage members) of all published segments (R = param 25 `STORAGE_COPIES`, default 4 since
+generation 6; 3 under generations 1-5), plus up to one overlap
 epoch of a segment it is handing off. Files of segments this node no longer holds are deleted one epoch
 after the handoff (`W_STHOLD segment k deleted …`).
 **Terminal commit signatures:** since decision K8a every segment file carries the validator set that
@@ -2166,9 +2170,13 @@ validators in the storage node's `persistent_peers` (and/or the network file), s
 live connection to it. A storage node that is not connected to a validator when that validator's
 probe slot comes (and through the rest of the epoch) is NOT OK in that validator's report. Both ends
 must run a build that lists channel 0x72 (an older peer is never sent to on it). The segment fetch
-(channel 0x73, package B2b-2 — approved 2026-10-07, decision K6b) also uses EXISTING 4004
-connections only: a storage node fetches from the other holders of a segment it is connected to, then
-from any connected peer (keep EU-6 / US-1 in `persistent_peers`). Serving nodes answer only a requester
+(channel 0x73, package B2b-2 — approved 2026-10-07, decision K6b) travels on 4004. A storage node
+fetches from the holders of a segment (at H, then at H − E), then from any connected peer (keep EU-6 / US-1
+in `persistent_peers`). **Since the light storage node work (a node release that carries it) a holder that is not
+connected is dialled** from its signed address record when the node has one, and when it has none (or the dial fails)
+the record is asked for by name from up to 4 connected validators (channel 0x74, RECORD_REQUEST); at most 8 such
+connections at once, each closed after 60 s without a request, each dial after a random wait below 3 s. Before that
+change only connected holders were candidates. A holder behind a closed port cannot be dialled. Serving nodes answer only a requester
 that is an ACTIVE member of the current frozen storage set. There is no byte limit per requester
 (decision K6a): a requester has one request in flight at a time, and the 4004 connection's send / receive
 rate limit bounds what it can draw.
@@ -2372,7 +2380,8 @@ registry row's owner, whoever signs. UNSTAKE (`validator_id ‖ owner_fp`, 128 B
   segments with a grace (1b), so expect at least one epoch without storage pay.
 
 **5. Validators need nothing.** A node seated in snapshot(H) probes every other storage member once per
-epoch and submits its STORAGE_REPORT in the report window (H+E, H+E+⌊E/2⌋] by itself — there is no
+epoch (since the light storage node work no probe leaves before H + 2: a validator-set change announced at H takes
+effect at H + 2, and a light node can verify the seat set only from there; `nodus_stprobe_probe_due`) and submits its STORAGE_REPORT in the report window (H+E, H+E+⌊E/2⌋] by itself — there is no
 config switch (the reporter runs when seated; the serving side answers when the node is a member of
 storage_set(H)). Log lines to look for (tag `W_STPROBE`): `probing epoch H=… seat …`,
 `probe of … OK` / `NOT OK`, `report for H=… submitted` / `committed`, and the warnings
@@ -2382,6 +2391,32 @@ storage_set(H)). Log lines to look for (tag `W_STPROBE`): `probing epoch H=… s
 orders by fee per unit (decision `2026-09-25-mempool-policy.md` item 2), so in a run of full blocks it
 waits; the reporter resubmits after its expiry and the window is 360 blocks at E = 720. No priority
 lane exists for it (only CHAIN_CONFIG has one); adding one is an operator decision.
+
+**7. The light storage node and the proof service** (a node release that carries the light storage node work — plan `docs/plans/approved/2026-12-23-light-storage-node.md`;
+mechanism `ARCHITECTURE.md` "Light storage node"; user guide `STORAGE_NODE.md` "Windows light storage node"; not versioned, not released, nothing in this item is deployed). Every node release,
+site upload and push needs its own authorisation; on the Foundation's own nodes the roll-out is one node at a time like every deploy. **No schema change and no hard fork:** the diff changes no root, transaction, parameter,
+block rule or vote (the chain-config leaf hash moved into the shared `dna_v2_chain_config_leaf_hash`, byte for byte as before). The full-node side:
+- **The proof service is compiled OFF and the operator has not set its limits.** `NODUS_STATE_PROOF_PRODUCTION_ENABLED` is 0 (`nodus_witness_state_proof.h`; no configuration key, nothing in `CMakeLists.txt` sets it, and the define is `#ifndef`-guarded, so a build could set it with `-D`), so
+  `nodus_witness_state_proof_ensure` starts nothing and every `dnac_state_proof` request is still answered RATE_LIMITED before any read. The values the production start would use are compiled as
+  starting values only (`NODUS_STATE_PROOF_PRODUCTION_READERS` 2, `_RATE` 2 a second, `_BURST` 3, the plan's §5.11 numbers); the measured limits go to the operator, and until the operator sets them the constant stays 0.
+  The same holds for the fair admission's numbers on 4001 (light blocks 3 of 4 a second for members, proofs 1.5 of 2, hash lists 1, rows 24 / 8, per key 1, 0.5, 4, 0.1 — compiled proposals, replaceable with `-D`,
+  `nodus_witness_handlers.h`) and for the numbers of the reachability check (8 dial places for members and 2 for others, 30 000 bytes of dial data, the repeat distance ⌊E/4⌋, 4 checkers; `nodus_p2p_reach.h`),
+  and for the socket budget of the light node. **Consequence:** while the service is off, `nodus-light storage run` cannot finish a refresh against these nodes (its state stays "Waiting for a verified answer from the
+  Nodus network") and `nodus-light storage consent` ends with exit code 5 "It could not be found out whether this computer is already registered". `check` needs only channel 0x74 and at least 4 upgraded validators or pins
+  that can dial the home address back (`NODUS_REACH_VERDICT_MIN` 4). A light storage node is therefore not usable on the live network until the proof service is switched on in a later build.
+- **New on every full node of this release:** channel 0x74 is listed in NodeInfo (an older node does not list it and nothing is sent to it): the node answers reachability checks for other nodes and, as a storage
+  member, asks each connected validator once per epoch of that validator; the request for one signed address record; the `dnac_storage_rows` method on 4001 (an older node answers PROTOCOL_ERROR "unknown DNAC method");
+  fair admission and, on a split node, 64 of the 960 client session places kept for storage members; probes from H + 2; hold and probe lists without the 4096 cap; the fetch client dials a holder that is not connected
+  (item 2 above). Nothing here changes what a validator signs: from this release a validator only LOGS the result of the check, per member and epoch — it does not use it (the payment condition "port 4004
+  is reachable" is not part of this release).
+- **What an operator checks after the release** (one node, then the next): (a) the node starts and logs no `W_P2P_REACH` ERROR "reach enable refused"; (b) `W_P2P_REACH` INFO lines
+  `mode-1 check of member <id> epoch <E>: code <c>` appear on a validator, one per FINISHED dial (a failed dial, codes 1 and 2, is repeated after ⌊E/4⌋ blocks, at most 3 dials for one recorded address and 6 for one member
+  in an epoch, so a member can have several lines in one epoch); code 0 means the validator dialled the member's recorded address back and was acknowledged, 1 / 2 no connection or
+  another identity, 5 a fault (connected with the right key, no acknowledgement). A member that has no address record is answered code 6 without a dial and without this line (`nodus_p2p_reach.c`). The plan reads these lines as the evidence for a later payment release (a successful dial from every validator to every live storage node that is another identity, for at least one
+  whole epoch; a node that fails is reported to the operator); that later release is not part of this one; (c) `W_P2P_REACH` WARN `epoch <E>: this node has no signed record of its own` on a storage member means nothing is there for a checker to dial; (d) the fetch lines of a node that fetches segments now carry the tag
+  `SEG_FETCH` (they were `W_STHOLD` before; "fetch from …", "no peer served a …", "piece from … refused") and `W_STHOLD` still has the holder's own lines; a `holder <id>: no request for a while, closed` INFO line is
+  an idle fetch connection closed after 60 s; (e) `dnac_state_proof` still answers RATE_LIMITED; (f) the segment files are still held: a complete file counts as held only if it belongs to the node's own chain, so a data
+  directory that served another chain before refetches its segments (`nodus_witness_sthold_held`); (g) the probe pace: no probe leaves before H + 2.
 
 ## 2.7 Changing a validator's consensus key = UNSTAKE + a new STAKE (HF-6: NO key rotation) — LIVE since block 176100
 

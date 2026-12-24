@@ -80,11 +80,9 @@ typedef struct {
      * false: ONLY a member of the frozen storage set S(H) or S(H − E)
      * (cap-exempt, nothing else — nodus_witness_p2p_is_validator_bonded). */
     bool    validator;
-    /* true: the key is a member of the frozen storage set S(H) or S(H − E),
-     * whether or not it is also a validator (a key in both is a validator
-     * for admission and a member for the reachability service: a validator
-     * that is a storage member must still be dialed back to be paid, light
-     * storage plan 5.8, package 9). */
+    /* true: a member of one of those two storage sets, whatever else it is.
+     * One key may be both (nodus/docs/DEPLOY_RUNBOOK.md: "One machine may be
+     * a validator and a storage node at the same time"). */
     bool    storage;
 } p2p_bonded_t;
 
@@ -283,9 +281,9 @@ static const p2p_bonded_t *bonded_find(const nodus_witness_p2p_t *p,
 }
 
 /* One pubkey into the scratch set being built (unsorted while filling;
- * duplicates skipped). `validator` is ORed into a duplicate: a key that is
- * both a storage-set member and a validator / committee member is a validator
- * whatever the add order. */
+ * duplicates skipped). `validator` false = added as a storage-set member.
+ * Both marks are ORed into a duplicate: a key that is a storage-set member and
+ * a validator / committee member carries both, whatever the add order. */
 static void bonded_add(p2p_bonded_t **set, int *n, int *cap,
                        const uint8_t pk[NODUS_PK_BYTES], bool validator,
                        bool storage)
@@ -567,18 +565,18 @@ bool nodus_witness_p2p_is_bonded(nodus_witness_p2p_t *p, const char *id)
     return p != NULL && bonded_find(p, id) != NULL;
 }
 
-bool nodus_witness_p2p_is_storage_member(nodus_witness_p2p_t *p, const char *id)
-{
-    const p2p_bonded_t *b = p != NULL ? bonded_find(p, id) : NULL;
-
-    return b != NULL && b->storage;
-}
-
 bool nodus_witness_p2p_is_validator_bonded(nodus_witness_p2p_t *p, const char *id)
 {
     const p2p_bonded_t *b = p != NULL ? bonded_find(p, id) : NULL;
 
     return b != NULL && b->validator;
+}
+
+bool nodus_witness_p2p_is_storage_member(const nodus_witness_p2p_t *p, const char *id)
+{
+    const p2p_bonded_t *b = p != NULL && id != NULL ? bonded_find(p, id) : NULL;
+
+    return b != NULL && b->storage;
 }
 
 int nodus_witness_p2p_bonded_count(nodus_witness_p2p_t *p)
@@ -663,15 +661,13 @@ static bool h_is_bonded(void *ctx, const char *id)
     return nodus_witness_p2p_is_bonded((nodus_witness_p2p_t *)ctx, id);
 }
 
-/* The reachability check's rows (nodus_p2p_reach.h): a storage member is a
- * bonded identity in the frozen set(H) / set(H - E) (refresh_bonded above),
- * also when it is a validator as well: such a node is probed like any member
- * and must be dialed back like any member, so it asks and is answered as one.
- * A checker is a validator; the height is the tip of the last bonded-set
- * refresh (it follows the committed tip every poll). */
+/* The reachability check's rows (nodus_p2p_reach.h): a member is in the frozen
+ * storage set(H) or set(H - E) (refresh_bonded above), also when the same key
+ * is a validator; a checker is a validator; the height is the tip of the last
+ * bonded-set refresh (it follows the committed tip every poll). */
 static bool rr_is_member(void *ctx, const char *id)
 {
-    return nodus_witness_p2p_is_storage_member((nodus_witness_p2p_t *)ctx, id);
+    return nodus_witness_p2p_is_storage_member((const nodus_witness_p2p_t *)ctx, id);
 }
 
 static bool rr_is_checker(void *ctx, const char *id)
@@ -3331,5 +3327,10 @@ void nodus_witness_p2p_bsync_stop_peer(nodus_witness_p2p_t *p,
 bool nodus_witness_p2p_send(nodus_witness_p2p_t *p, const char *peer_id,
                             uint8_t ch, const uint8_t *msg, size_t len)
 {
-    return p != NULL && nodus_p2p_host_send(&p->host, peer_id, ch, msg, len);
+    if (p == NULL) {
+        return false;
+    }
+    return ch == NODUS_P2P_CH_STFETCH
+               ? nodus_p2p_host_send_now(&p->host, peer_id, ch, msg, len)
+               : nodus_p2p_host_send(&p->host, peer_id, ch, msg, len);
 }

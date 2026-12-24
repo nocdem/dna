@@ -115,6 +115,38 @@ stagef_peer_port()     { echo "$(( 14000 + ( $1 - 1 ) * 10 + 2 ))"; }
 stagef_chan_port()     { echo "$(( 14000 + ( $1 - 1 ) * 10 + 3 ))"; }
 stagef_witness_port()  { echo "$(( 14000 + ( $1 - 1 ) * 10 + 4 ))"; }
 
+# STAGEF_DISTINCT_IPS=1 — every node has an address of its own,
+# 127.0.0.(10+N), instead of 127.0.0.1 for all, and "allow_duplicate_ip" is
+# false: the address rules of port 4004 run as in production (only
+# addr_book_strict stays off, loopback is not routable). Needed by
+# test_light_storage.sh: the reachability check opens one window per address,
+# so seven checkers on one address cannot answer. How: the node listens on
+# 0.0.0.0 (127.0.0.1:<port> still reaches it, every script goes on unchanged),
+# announces its address ("external_ip", written into a per-node copy of the
+# config by stagef_node_config), and its outgoing TCP connections leave from it
+# (tools/stagef_src_ip.c, preloaded). A line "<ip>:<port>" in
+# $BASE_DIR/node<N>/blocked_addr makes that port a closed one for node N (no
+# root, no firewall rule; read at every connect). Combined mode only. Read at every start;
+# a cluster can be restarted from one to the other (rewrite nodus.json and
+# network.json with every node down).
+stagef_distinct_ips() { [ "${STAGEF_DISTINCT_IPS:-0}" = 1 ]; }
+stagef_node_ip() {
+    if stagef_distinct_ips; then echo "127.0.0.$(( 10 + $1 ))"; else echo 127.0.0.1; fi
+}
+# the address of the node that has this 4004 port
+stagef_ip_of_witness_port() { stagef_node_ip "$(( ( $1 - 14004 ) / 10 + 1 ))"; }
+# the preload library, built once per BASE_DIR and again when its source is
+# newer (a BASE_DIR copied from a saved chain brings the library of that day)
+stagef_src_ip_lib() {
+    local so="$BASE_DIR/stagef_src_ip.so" src
+    src="$STAGEF_REPO_ROOT/nodus/tests/integration/stagef/tools/stagef_src_ip.c"
+    if [ ! -s "$so" ] || [ "$src" -nt "$so" ]; then
+        cc -shared -fPIC -O1 -o "$so.tmp.$$" "$src" -ldl && mv -f "$so.tmp.$$" "$so" \
+            || { echo "[FAIL] stagef_src_ip_lib: cannot build $src" >&2; return 1; }
+    fi
+    echo "$so"
+}
+
 # Committee size. The genesis derivation accepts exactly DNAC_COMMITTEE_SIZE
 # validators (7 in production). Keeping parity with production makes the
 # harness catch bugs that only show up at 7-node quorum geometry (5-of-7).
@@ -372,7 +404,7 @@ stagef_node_core_flags() {
 stagef_core_cmd() {
     local n="$1" cfg="${2:-}" nd fl
     nd="$(stagef_node_dir "$n")"
-    [ "$cfg" = "$BASE_DIR/nodus.json" ] && cfg="$(stagef_node_config "$n")"
+    [ "$cfg" = "$BASE_DIR/nodus.json" ] && { cfg="$(stagef_node_config "$n")" || return 1; }
     STAGEF_CMD=("$(stagef_node_core_bin "$n")")
     [ -n "$cfg" ] && STAGEF_CMD+=(-c "$cfg")
     fl="$(stagef_node_core_flags "$n")"
@@ -383,6 +415,16 @@ stagef_core_cmd() {
         -p "$(stagef_peer_port "$n")" -C "$(stagef_chan_port "$n")"
         -W "$(stagef_witness_port "$n")"
         -i "$nd/identity" -d "$nd/data")
+    if stagef_distinct_ips; then
+        local i so
+        so="$(stagef_src_ip_lib)" || return 1
+        for i in "${!STAGEF_CMD[@]}"; do
+            [ "${STAGEF_CMD[$i]}" = -b ] && STAGEF_CMD[$(( i + 1 ))]=0.0.0.0
+        done
+        STAGEF_CMD=(env "LD_PRELOAD=$so" "STAGEF_SRC_IP=$(stagef_node_ip "$n")"
+            "STAGEF_BLOCK_FILE=$nd/blocked_addr"
+            "NODUS_FAULT_STFETCH_NOT_HELD=$nd/fetch_not_held" "${STAGEF_CMD[@]}")
+    fi
 }
 
 # stagef_seed_args — the -s list of all STAGEF_COMMITTEE_SIZE nodes' UDP
@@ -1614,7 +1656,7 @@ stagef_p2p_id() {
 # stagef_write_network_file PIN [DIR_1 PORT_1 DIR_2 PORT_2 ...]
 #   Writes $(stagef_network_file) with "v2_genesis_pin" = PIN ("" = the
 #   ceremony has not run yet) and one persistent peer
-#   "<p2p id>@127.0.0.1:<witness port>" per (identity dir, witness port)
+#   "<p2p id>@<node ip>:<witness port>" per (identity dir, witness port)
 #   pair; with no pairs, nodes 1..STAGEF_COMMITTEE_SIZE. Written to a temp
 #   file and renamed, so a starting node never reads half a file.
 stagef_write_network_file() {
@@ -1631,7 +1673,7 @@ stagef_write_network_file() {
     while [ $# -ge 2 ]; do
         id=$(stagef_p2p_id "$1") || return 1
         peers="$peers$sep
-    \"$id@127.0.0.1:$2\""
+    \"$id@$(stagef_ip_of_witness_port "$2"):$2\""
         sep=","
         shift 2
     done
@@ -1647,7 +1689,8 @@ stagef_write_nodus_json() {
     # STAGEF_ADDR_HISTORY_INDEX=1 turns the node-local address history
     # index on for every node (decision 2026-10-01-node-address-history-
     # index.md; default off, as in production). Read at bring-up only.
-    local addr_index=""
+    local addr_index="" dup=true
+    stagef_distinct_ips && dup=false
     if [ "${STAGEF_ADDR_HISTORY_INDEX:-0}" = "1" ]; then
         addr_index=$',\n  "addr_history_index": true'
     fi
@@ -1669,7 +1712,7 @@ stagef_write_nodus_json() {
 {
   "require_peer_auth": true,
   "network_file": "$(stagef_network_file)",
-  "allow_duplicate_ip": true,
+  "allow_duplicate_ip": $dup,
   "addr_book_strict": false${addr_index}${state_sync}
 }
 NJ
@@ -1701,14 +1744,25 @@ NJ
 
 # stagef_node_config N — the config file node N's processes are started
 # with: $BASE_DIR/node<N>/nodus.json when it exists, else the shared
-# $BASE_DIR/nodus.json.
+# $BASE_DIR/nodus.json. With STAGEF_DISTINCT_IPS=1 it is a copy of that file
+# with the node's own "external_ip" added, $BASE_DIR/node<N>/nodus.ip.json,
+# written anew at every call (= at every start).
 stagef_node_config() {
-    local own="$BASE_DIR/node$1/nodus.json"
-    if [ -f "$own" ]; then
-        echo "$own"
-    else
-        echo "$BASE_DIR/nodus.json"
-    fi
+    local own="$BASE_DIR/node$1/nodus.json" out body
+    [ -f "$own" ] || own="$BASE_DIR/nodus.json"
+    if ! stagef_distinct_ips || [ ! -f "$own" ]; then echo "$own"; return 0; fi
+    out="$BASE_DIR/node$1/nodus.ip.json"
+    body="$(cat "$own")"
+    case "$body" in
+        *'"external_ip"'*) echo "[FAIL] stagef_node_config: $own already names external_ip" >&2; return 1 ;;
+        *'}') ;;
+        *) echo "[FAIL] stagef_node_config: $own does not end in '}'" >&2; return 1 ;;
+    esac
+    body="${body%\}}"
+    while [ "${body%$'\n'}" != "$body" ]; do body="${body%$'\n'}"; done
+    printf '%s,\n  "external_ip": "%s"\n}\n' "$body" "$(stagef_node_ip "$1")" > "$out.tmp.$$" \
+        && mv -f "$out.tmp.$$" "$out" || return 1
+    echo "$out"
 }
 
 # stagef_write_node_config N RETAIN — writes $BASE_DIR/node<N>/nodus.json

@@ -49,6 +49,14 @@
  *   localfault  the file write fails once (this node's fault, not a peer's):
  *               the job is closed, NODUS_STFETCH_RETRY_MS later it is opened
  *               again, the partial file is resumed and the fetch goes on
+ * One more, AFTER the trace is closed (it is about new behaviour and is not
+ * part of the trace):
+ *   otherchain  the segment directory holds a complete, published file of
+ *               segment 1 of ANOTHER chain (a data path used again): it is
+ *               not counted as held, is taken out of the published state,
+ *               found bad at its first record and built again from the peers;
+ *               the same file is held when the ledger names its last block,
+ *               and the answer is a fault while the ledger has no row there
  * The test also checks the outcomes that do not depend on the old and the
  * new code being equal (the first request goes to the first candidate, a
  * refusal moves to another peer, the time-out is not before 10 s, a local
@@ -66,6 +74,10 @@
  *   localfault  in take_answer's IO branch call rotate() instead of
  *               job_fault(): the request after the fault goes to another
  *               peer at once (check "a local fault does not rotate").
+ *   otherchain  nodus_witness_storage_holder.c held_state: `: SH_OTHER_CHAIN;`
+ *               → `: 1;` (the foreign file is held for ever, nothing is asked
+ *               for), or in the tick `nodus_seg_unpublish(dir, rt->want[i])`
+ *               → `0` (the build cannot be opened: nothing is asked for).
  * LEAVES BEHIND: a mkdtemp directory in $TMPDIR (segment directory of the
  * scenarios), removed at the end. FALSE PASS: the trace hash compares the
  * code with ITSELF at one time; it proves old == new only when the same
@@ -809,6 +821,125 @@ static int s_localfault(world_t *x) {
     return 0;
 }
 
+/* ── a complete file of another chain ─────────────────────────────────────── */
+
+static void be32(uint8_t *p, uint32_t v) {
+    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (24 - 8 * i));
+}
+
+static void be64(uint8_t *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (56 - 8 * i));
+}
+
+static int put_file(const char *dir, const char *name, const uint8_t *b, size_t n) {
+    char path[600];
+    FILE *f;
+    int ok;
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    f = fopen(path, "wb");
+    ok = f && fwrite(b, 1, n, f) == n;
+    if (f && fclose(f) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+/* Segment 1 as nodus_seg_held accepts it: the three files agree with each
+ * other. Every index entry names the one record there is, that of the LAST
+ * height, whose header names g_v2[1] as that height's block. */
+static int foreign_segment(const char *dir) {
+    const uint64_t last = NODUS_SEG_COUNT;
+    const size_t tail = 28u + (size_t)NODUS_SEG_COUNT * NODUS_SEG_INDEX_ENTRY_LEN;
+    uint8_t dat[NODUS_SEG_DATA_HDR_LEN + 12 + NODUS_SEG_HEADER_MAX + 64];
+    uint8_t ok[NODUS_SEG_DONE_LEN];
+    uint8_t *idx = calloc(1, NODUS_SEG_INDEX_LEN);
+    size_t n = 0, commit_off, valset_off;
+    int ret = -1;
+    if (!idx) return -1;
+    memset(dat, 0, sizeof(dat));
+    memcpy(dat, NODUS_SEG_FILE_TAG, strlen(NODUS_SEG_FILE_TAG));
+    be64(dat + 16, 1);
+    be32(dat + 24, NODUS_SEG_COUNT);
+    n = NODUS_SEG_DATA_HDR_LEN;
+    be64(dat + n, last);
+    be32(dat + n + 8, (uint32_t)g_hdr_len[2]);
+    memcpy(dat + n + 12, g_hdr[2], g_hdr_len[2]);
+    n += 12 + g_hdr_len[2];
+    be32(dat + n, 1);                                    /* one part, 8 bytes */
+    be32(dat + n + 4, 8);
+    n += 16;
+    be32(dat + n, 8);                                    /* the commit, 8     */
+    commit_off = n + 4;
+    be32(dat + commit_off + 8, 8);                       /* the set, 8        */
+    valset_off = commit_off + 12;
+    n = valset_off + 8;
+
+    memcpy(idx, NODUS_SEG_INDEX_TAG, strlen(NODUS_SEG_INDEX_TAG));
+    be64(idx + 16, 1);
+    be32(idx + 24, NODUS_SEG_COUNT);
+    for (size_t i = 0; i < NODUS_SEG_COUNT; i++) {
+        be64(idx + 28 + i * NODUS_SEG_INDEX_ENTRY_LEN, NODUS_SEG_DATA_HDR_LEN);
+        be32(idx + 28 + i * NODUS_SEG_INDEX_ENTRY_LEN + 8, 1);
+    }
+    be64(idx + tail, commit_off);
+    be32(idx + tail + 8, 8);
+    be64(idx + tail + 12, valset_off);
+    be32(idx + tail + 20, 8);
+    be64(idx + tail + 24, n);
+
+    memset(ok, 0, sizeof(ok));
+    memcpy(ok, NODUS_SEG_DONE_TAG, strlen(NODUS_SEG_DONE_TAG));
+    be64(ok + 16, 1);
+    be64(ok + 24, n);
+    be64(ok + 32, NODUS_SEG_INDEX_LEN);
+    ok[40] = NODUS_SEG_FLAG_SIGS;
+    if (qgp_sha3_512(idx, NODUS_SEG_INDEX_LEN, ok + 41) == 0 &&
+        put_file(dir, "seg-1.dat", dat, n) == 0 &&
+        put_file(dir, "seg-1.idx", idx, NODUS_SEG_INDEX_LEN) == 0 &&
+        put_file(dir, "seg-1.ok", ok, sizeof(ok)) == 0)
+        ret = 0;
+    free(idx);
+    return ret;
+}
+
+static int s_otherchain(world_t *x) {
+    const uint64_t last = NODUS_SEG_COUNT;
+    send_rec_t r[64];
+    size_t n;
+
+    /* the ledger names the file's last block: it is this chain's, held */
+    peers_reset();
+    CHECK(world_open(x, "s10") == 0, "world");
+    CHECK(mkdir(x->dir, 0700) == 0 && foreign_segment(x->dir) == 0, "the file");
+    CHECK(nodus_seg_held(x->dir, 1) == 1, "the three files agree with each other");
+    CHECK(nodus_witness_sthold_held(x->w, x->dir, 1) == -1,
+          "no row at the last height: no answer");
+    CHECK(w_exec(x->w, "INSERT INTO v2_blocks VALUES (?1, ?2)", last, g_v2[1], 64,
+                 0) == 0, "the ledger's row");
+    CHECK(nodus_witness_sthold_held(x->w, x->dir, 1) == 1, "this chain's: held");
+    scn_begin(10, "samechain", x);
+    for (int i = 0; i < 12; i++) step(x, 4);
+    CHECK(sends_of(g_trace, 10, r, 64) == 0 && nodus_seg_held(x->dir, 1) == 1,
+          "nothing is fetched, the file stays");
+    world_free(x);
+
+    /* another block at that height: another chain's file */
+    peers_reset();
+    CHECK(world_open(x, "s11") == 0, "world");
+    CHECK(mkdir(x->dir, 0700) == 0 && foreign_segment(x->dir) == 0, "the file");
+    CHECK(w_exec(x->w, "INSERT INTO v2_blocks VALUES (?1, ?2)", last, g_v2[2], 64,
+                 0) == 0, "the ledger's row");
+    CHECK(nodus_seg_held(x->dir, 1) == 1 &&
+          nodus_witness_sthold_held(x->w, x->dir, 1) == 0,
+          "complete in itself, and not held for this chain");
+    scn_begin(11, "otherchain", x);
+    for (int i = 0; i < 12; i++) step(x, 4);
+    n = sends_of(g_trace, 11, r, 64);
+    CHECK(n >= 6 && r[0].h == 1, "the segment is fetched from its first height");
+    CHECK(nodus_seg_held(x->dir, 1) == 0, "the foreign file is no longer published");
+    CHECK(file_bytes(x) > (long)NODUS_SEG_DATA_HDR_LEN, "pieces were written");
+    world_free(x);
+    return 0;
+}
+
 /* ══ main ═════════════════════════════════════════════════════════════════ */
 
 int main(void) {
@@ -891,6 +1022,11 @@ int main(void) {
         }
     } else {
         rc = 1;
+    }
+    if (rc == 0) {
+        rc = s_otherchain(&x);
+        printf("%-12s %s\n", "otherchain", rc ? "FAIL" : "ok");
+        world_free(&x);
     }
     free(g_trace);
     rm_flat(g_root);

@@ -923,10 +923,6 @@ int nodus_storage_grace_counts(uint64_t H, uint64_t E,
     return (in_cur && !in_prev) ? 1 : 0;      /* taken over             */
 }
 
-int nodus_storage_in_grace(uint64_t H, uint64_t grace_until) {
-    return H < grace_until ? 1 : 0;
-}
-
 int nodus_storage_member_eligible(uint64_t H, uint64_t grace_until,
                                   int in_cur, int in_prev) {
     if (nodus_storage_in_grace(H, grace_until)) return 0;

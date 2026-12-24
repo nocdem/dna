@@ -976,6 +976,12 @@ static bool mc_send_batch_packet_msgs(cmt_p2p_mconn_t *mc, int batch_size,
 
         if (idx < 0) {                                          /* :533-535 */
             eof = true;
+            if (mc->flush_asked) {      /* cmt_p2p_mconn_flush_soon (header) */
+                mc->flush_asked = false;
+                if (mc->flush_timer.is_set) {
+                    mc->flush_timer.deadline = now;
+                }
+            }
             break;
         }
         n = channel_write_packet_msg_to(mc, &mc->channels[idx]); /* :575 */
@@ -1096,6 +1102,15 @@ static void mc_flush_stop_step(cmt_p2p_mconn_t *mc, int64_t now)
             mc->flush_stop_done = true;
             mc_close(mc, true);                                 /* :302 */
         }
+    }
+}
+
+void cmt_p2p_mconn_flush_soon(cmt_p2p_mconn_t *mc)
+{
+    if (mc != NULL) {
+        mc->flush_asked = true;
+        mc->send_token = true;      /* also when the last message has already
+                                     * been cut into packets */
     }
 }
 

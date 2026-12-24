@@ -139,6 +139,18 @@ extern "C" {
 /* There is no cap on the must-hold list: it is sized by the data (light
  * storage plan D-4; operator 2026-10-21, K29 Q4 "Olmaz bu"). */
 
+/** Is segment k complete in `dir` (nodus_seg_held) AND a segment of the
+ *  chain in w->db? A segment file agrees with itself whatever chain it is of,
+ *  and the directory's name does not carry the chain: a data path that served
+ *  another chain before (the old witness_*.db is archived, the segments stay)
+ *  would otherwise keep those files for ever and never fetch its own — unpaid,
+ *  and the block store pruned as if they were complete. The file's header
+ *  after its last height must name the block the ledger has there.
+ *  @return 1 / 0 (not complete, or of another chain: the tick builds it
+ *  again) / -1 fault, also when the ledger has no row at that height (k is not
+ *  published yet). Used for k that must be held. */
+int nodus_witness_sthold_held(nodus_witness_t *w, const char *dir, uint64_t k);
+
 /** This node's segment directory: <data_path>/<segment_dir or
  *  NODUS_SEG_DIR_DEFAULT>. @return 0 / -1 (no data path, a segment_dir
  *  that is not one plain path component, does not fit). */

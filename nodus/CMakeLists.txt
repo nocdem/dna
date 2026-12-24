@@ -177,6 +177,13 @@ set(NODUS_SOURCES
     # moved out of nodus_witness_p2p.c (Linux-only list below), which
     # embeds it. In the common list so it compiles on Windows (K25-5).
     src/net/nodus_p2p_host.c
+    # The reachability check (plan 5.8), which nodus_p2p_host.c calls: in the
+    # common list so that a program that links the host links the pool on every
+    # platform. It was added further down, below the point where a Windows
+    # configure stops ("A Windows configure stops here"), so the Windows
+    # library held the host without the pool.
+    src/net/nodus_p2p_reach.c
+    src/net/nodus_p2p_reach_wire.c
 
     # Portable file layer (windows-light-storage design 2026-10-19 §3 B4):
     # positional 64-bit I/O, fsync, atomic rename-replace, unlink, mkdir,
@@ -1447,8 +1454,22 @@ endif()
 # only the common source list (client SDK, light client, light store,
 # pinned provider). Governing: docs/plans/decisions/2026-10-16-kurultay-25-
 # summary.md (K25-1, K25-2, K25-10, items 8 and 9).
-add_executable(nodus-light tools/nodus-light.c)
-target_link_libraries(nodus-light nodus dsa nodus)
+#
+# `nodus-light storage` (light storage node, package 7, docs/plans/approved/
+# 2026-12-23-light-storage-node.md 5.1, 11 "Packages"): the commands
+# (nodus_light_storage_cmd.c, the internal header nodus_light_core.h between it
+# and nodus-light.c) and the objects of the two threads (the hub, the chain
+# side, the 4004 host object, the assigned files, the fresh blocks). They are
+# part of the program, not of libnodus. Windows: the same list (winpthreads).
+add_executable(nodus-light tools/nodus-light.c
+               tools/nodus_light_storage.c
+               tools/nodus_light_storage_chain.c
+               tools/nodus_light_storage_files.c
+               tools/nodus_light_storage_fresh.c
+               tools/nodus_light_storage_host.c
+               tools/nodus_light_storage_cmd.c
+               tools/nodus_storage_consent.c)
+target_link_libraries(nodus-light nodus dsa kem nodus)
 target_compile_options(nodus-light PRIVATE -Wall -Wextra)
 if(WIN32)
     # One self-contained .exe: winpthreads and the toolchain runtime are
@@ -2237,6 +2258,158 @@ if(NODUS_EVM_ENABLED)
     register_witness_test(test_storage_assign_verify)
 endif()
 
+# Light storage node, package 7, step 1 (plan docs/plans/approved/2026-12-23-
+# light-storage-node.md 5.1, 5.2, 5.10, 5.11, section 10 T3, T10, T13): the
+# chain side of `nodus-light storage`. tools/nodus_light_storage.c (what the
+# two threads share) and tools/nodus_light_storage_chain.c (the refresh, when
+# it runs, the sessions) are compiled INTO the test, as test_nodus_light does
+# with nodus-light.c: they are not part of libnodus. The test drives the
+# refresh with scripted nodes over a generation-8 state built in the file,
+# the hub with threads, the schedule as a table, and the deletion decision one
+# condition at a time. Needs the EVM runtime (the trie), like test_storage_
+# assign. Run: ctest -R 'test_light_storage_chain|test_storage_consent'.
+# NODUS_LS_TSAN=ON builds ONLY this test with -fsanitize=thread (it cannot
+# share a build with -fsanitize=address); the thread cases are written for it.
+# Writes a mkdtemp directory under $TMPDIR (removed); no environment.
+# test_storage_consent: the consent signer that left nodus-cli.c
+# (tools/nodus_storage_consent.c), text equal to the old text but for the
+# randomized signature line; no file, no network.
+if(NODUS_EVM_ENABLED)
+    add_executable(test_light_storage_chain tests/test_light_storage_chain.c
+                   tools/nodus_light_storage.c
+                   tools/nodus_light_storage_chain.c)
+    target_include_directories(test_light_storage_chain PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_light_storage_chain nodus dsa nodus crypto pthread)
+    target_compile_definitions(test_light_storage_chain PRIVATE
+                               NODUS_WITNESS_INTERNAL_API)
+    target_compile_options(test_light_storage_chain PRIVATE -Wall -Wextra)
+    option(NODUS_LS_TSAN "test_light_storage_chain with -fsanitize=thread" OFF)
+    if(NODUS_LS_TSAN)
+        target_compile_options(test_light_storage_chain PRIVATE
+                               -fsanitize=thread -g -O1)
+        target_link_options(test_light_storage_chain PRIVATE -fsanitize=thread)
+    endif()
+    add_test(NAME test_light_storage_chain COMMAND test_light_storage_chain)
+
+    # Light storage node, package 7, second step, point 6 (plan 5.6, 6.4,
+    # section 10 T9): the host thread's driver of the downloader,
+    # tools/nodus_light_storage_fresh.c, compiled INTO the test like the chain
+    # side above (it is not part of libnodus), over the chain fixture of
+    # tests/test_span_fixture.h and fake 0x40 peers; no socket, thread or
+    # clock. The wrap is its one fault seam: the next writes of a span file or
+    # a segment build fail (nodus_fs_pwrite_all). Run: ctest -R
+    # test_light_storage_fresh. NODUS_LS_TSAN builds it with ThreadSanitizer
+    # too (the object is one thread's, so it finds nothing of its own; the hub
+    # it uses is the one the chain test runs with threads). Writes a mkdtemp
+    # directory under $TMPDIR (removed); no environment.
+    add_executable(test_light_storage_fresh tests/test_light_storage_fresh.c
+                   tools/nodus_light_storage.c
+                   tools/nodus_light_storage_fresh.c)
+    target_include_directories(test_light_storage_fresh PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_light_storage_fresh nodus dsa nodus crypto pthread)
+    target_compile_definitions(test_light_storage_fresh PRIVATE
+                               NODUS_WITNESS_INTERNAL_API)
+    target_compile_options(test_light_storage_fresh PRIVATE -Wall -Wextra)
+    target_link_options(test_light_storage_fresh PRIVATE
+                        -Wl,--wrap=nodus_fs_pwrite_all)
+    if(NODUS_LS_TSAN)
+        target_compile_options(test_light_storage_fresh PRIVATE
+                               -fsanitize=thread -g -O1)
+        target_link_options(test_light_storage_fresh PRIVATE -fsanitize=thread)
+    endif()
+    add_test(NAME test_light_storage_fresh COMMAND test_light_storage_fresh)
+endif()
+# Light storage node, package 7, step 2 (plan 5.1, 5.7 to 5.10, T9, T11 to
+# T13): the HOST THREAD's object, tools/nodus_light_storage_host.c, compiled
+# INTO the test with the hub and the chain side (none is in libnodus). Real 4004
+# hosts on loopback, each on its own 127.0.0.x with the production filters
+# (allow_duplicate_ip off), a hand-built context, the test as the chain thread.
+# Kernel-chosen ports; a mkdtemp directory under $TMPDIR (removed); no
+# environment. Run: ctest -R test_light_storage_host. NODUS_LS_TSAN=ON builds
+# this test with -fsanitize=thread too (the two threads on storage.db).
+if(NODUS_EVM_ENABLED)
+    add_executable(test_light_storage_host tests/test_light_storage_host.c
+                   tools/nodus_light_storage.c
+                   tools/nodus_light_storage_chain.c
+                   tools/nodus_light_storage_files.c
+                   tools/nodus_light_storage_fresh.c
+                   tools/nodus_light_storage_host.c)
+    target_include_directories(test_light_storage_host PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_light_storage_host nodus dsa kem nodus crypto pthread)
+    target_compile_definitions(test_light_storage_host PRIVATE
+                               NODUS_WITNESS_INTERNAL_API)
+    target_compile_options(test_light_storage_host PRIVATE -Wall -Wextra)
+    if(NODUS_LS_TSAN)
+        target_compile_options(test_light_storage_host PRIVATE
+                               -fsanitize=thread -g -O1)
+        target_link_options(test_light_storage_host PRIVATE -fsanitize=thread)
+    endif()
+    add_test(NAME test_light_storage_host COMMAND test_light_storage_host)
+endif()
+# Light storage node, package 7, step 2, part 2a (plan 5.4, 5.10 "Deletion",
+# T7, T8, T13): the fetch of the ASSIGNED FILES, tools/nodus_light_storage_files.c,
+# compiled INTO the test with the hub, the chain side and the host object, on real
+# 4004 hosts over loopback and REAL segment files (a generated chain of whole
+# segments, exported by the full node's own export). The hash-list service of the
+# chain side is covered in test_light_storage_chain. Run: ctest -R
+# test_light_storage_files (minutes: every piece costs the 100 ms flush
+# throttle). NODUS_LS_TSAN=ON builds it with -fsanitize=thread. mkdtemp under
+# $TMPDIR (removed); no environment.
+if(NODUS_EVM_ENABLED)
+    add_executable(test_light_storage_files tests/test_light_storage_files.c
+                   tools/nodus_light_storage.c
+                   tools/nodus_light_storage_chain.c
+                   tools/nodus_light_storage_files.c
+                   tools/nodus_light_storage_fresh.c
+                   tools/nodus_light_storage_host.c)
+    target_include_directories(test_light_storage_files PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_light_storage_files nodus dsa kem nodus crypto pthread)
+    target_compile_definitions(test_light_storage_files PRIVATE
+                               NODUS_WITNESS_INTERNAL_API)
+    target_compile_options(test_light_storage_files PRIVATE -Wall -Wextra)
+    if(NODUS_LS_TSAN)
+        target_compile_options(test_light_storage_files PRIVATE
+                               -fsanitize=thread -g -O1)
+        target_link_options(test_light_storage_files PRIVATE -fsanitize=thread)
+    endif()
+    add_test(NAME test_light_storage_files COMMAND test_light_storage_files)
+endif()
+# The fresh blocks and the assigned files JOINED in the host object, on real
+# 4004 hosts over loopback: test_light_storage_join. At the production epoch
+# length only the first of its three cases runs (a whole period has 17280
+# blocks). NODUS_LS_TSAN as above. mkdtemp under $TMPDIR (removed); no
+# environment.
+if(NODUS_EVM_ENABLED)
+    add_executable(test_light_storage_join tests/test_light_storage_join.c
+                   tools/nodus_light_storage.c
+                   tools/nodus_light_storage_files.c
+                   tools/nodus_light_storage_fresh.c
+                   tools/nodus_light_storage_host.c)
+    target_include_directories(test_light_storage_join PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_light_storage_join nodus dsa kem nodus crypto pthread)
+    target_compile_definitions(test_light_storage_join PRIVATE
+                               NODUS_WITNESS_INTERNAL_API)
+    target_compile_options(test_light_storage_join PRIVATE -Wall -Wextra)
+    if(NODUS_LS_TSAN)
+        target_compile_options(test_light_storage_join PRIVATE
+                               -fsanitize=thread -g -O1)
+        target_link_options(test_light_storage_join PRIVATE -fsanitize=thread)
+    endif()
+    add_test(NAME test_light_storage_join COMMAND test_light_storage_join)
+endif()
+add_executable(test_storage_consent tests/test_storage_consent.c
+               tools/nodus_storage_consent.c)
+target_include_directories(test_storage_consent PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+target_link_libraries(test_storage_consent nodus dsa nodus crypto)
+target_compile_options(test_storage_consent PRIVATE -Wall -Wextra)
+add_test(NAME test_storage_consent COMMAND test_storage_consent)
+
 # Ledger V2 S2 — BlockHeader V2 codec: oracle-pinned KATs, mutation sweep,
 # strict negatives, deterministic fuzz.
 add_executable(test_block_v2 tests/test_block_v2.c)
@@ -2387,6 +2560,36 @@ target_include_directories(test_nodus_light PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(test_nodus_light nodus dsa nodus crypto)
 target_compile_options(test_nodus_light PRIVATE -Wall -Wextra)
 add_test(NAME test_nodus_light COMMAND test_nodus_light)
+
+# `nodus-light storage` (light storage node, package 7, third step; plan
+# docs/plans/approved/2026-12-23-light-storage-node.md 5.1, 5.8, 5.10, 5.11,
+# section 10): the actions and the two threads, tools/nodus_light_storage_cmd.c
+# compiled INTO the test together with the objects of the two threads, and
+# nodus-light.c included (NODUS_LIGHT_NO_MAIN) as test_nodus_light does. The
+# light client of `run` is scripted; nothing needs the network. NODUS_LS_TSAN
+# builds this test with ThreadSanitizer. mkdtemp under $TMPDIR (removed);
+# about 90 s (20 starts and stops, the silent-node stop, a check stopped
+# after 3 s, the 1 s lock probes of `status`). Run: ctest -R test_light_storage_cmd.
+if(NODUS_EVM_ENABLED)
+    add_executable(test_light_storage_cmd tests/test_light_storage_cmd.c
+                   tools/nodus_light_storage.c
+                   tools/nodus_light_storage_chain.c
+                   tools/nodus_light_storage_files.c
+                   tools/nodus_light_storage_fresh.c
+                   tools/nodus_light_storage_host.c
+                   tools/nodus_light_storage_cmd.c
+                   tools/nodus_storage_consent.c)
+    target_include_directories(test_light_storage_cmd PRIVATE
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_light_storage_cmd nodus dsa kem nodus crypto pthread)
+    target_compile_options(test_light_storage_cmd PRIVATE -Wall -Wextra)
+    if(NODUS_LS_TSAN)
+        target_compile_options(test_light_storage_cmd PRIVATE
+                               -fsanitize=thread -g -O1)
+        target_link_options(test_light_storage_cmd PRIVATE -fsanitize=thread)
+    endif()
+    add_test(NAME test_light_storage_cmd COMMAND test_light_storage_cmd)
+endif()
 
 add_executable(test_cmt_evidence tests/test_cmt_evidence.c)
 target_link_libraries(test_cmt_evidence nodus dsa nodus crypto)
@@ -2688,10 +2891,8 @@ add_test(NAME test_p2p_host COMMAND test_p2p_host)
 # hosts already connected, outside the host's connection set, under the
 # PRODUCTION filters (allow_duplicate_ip off, each host on its own loopback
 # address 127.0.0.x with a test-only dial source). Kernel-chosen ports; the
-# file header says how it can lie. nodus_p2p_reach.c is added to the library
-# here, outside the Linux-only lists (nodus_p2p_host.c, which calls it, is in
-# the common one), so every platform that builds the host builds the pool.
-target_sources(nodus PRIVATE src/net/nodus_p2p_reach.c src/net/nodus_p2p_reach_wire.c)
+# file header says how it can lie. nodus_p2p_reach.c is in the common source
+# list beside nodus_p2p_host.c, which calls it.
 add_executable(test_p2p_reach tests/test_p2p_reach.c)
 target_link_libraries(test_p2p_reach nodus dsa kem nodus crypto pthread)
 add_test(NAME test_p2p_reach COMMAND test_p2p_reach)
@@ -4421,6 +4622,8 @@ add_executable(nodus-cli
     # genesis config, which is where a PURE V2 chain's leaves come from.
     # Same parser the derivation itself uses, so the two cannot drift.
     tools/nodus_v2_gen_config.c
+    # the consent signer, shared with nodus-light (light storage package 7)
+    tools/nodus_storage_consent.c
     ${DNAC_TX_WIRE_SOURCES})
 if(NODUS_EVM_ENABLED)
     target_sources(nodus-cli PRIVATE tools/evm/evm_code_query.c)

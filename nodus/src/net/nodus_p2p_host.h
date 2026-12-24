@@ -728,6 +728,12 @@ bool nodus_p2p_host_has_peer(const nodus_p2p_host_t *h, const char *peer_id);
  *  TrySend, R-P2P-19). @return true when the channel's queue took it. */
 bool nodus_p2p_host_send(nodus_p2p_host_t *h, const char *peer_id,
                          uint8_t ch, const uint8_t *msg, size_t len);
+/** The same, and the bytes leave in this pass instead of waiting for the
+ *  connection's flush throttle (cmt_p2p_mconn_flush_soon): for a dialogue with
+ *  one request in flight, where the throttle would be most of the time of each
+ *  request. Channel 0x73 (request, answer, refusal) uses it. */
+bool nodus_p2p_host_send_now(nodus_p2p_host_t *h, const char *peer_id,
+                             uint8_t ch, const uint8_t *msg, size_t len);
 /**
  * The address the signed ADDR record of the identity with chain key `pk`
  * names, as "ip:port" (R-P2P-4: only a verified record is believed). Our

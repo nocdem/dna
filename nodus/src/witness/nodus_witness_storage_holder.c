@@ -90,6 +90,47 @@ int nodus_witness_sthold_dir(nodus_witness_t *w, char *out, size_t cap) {
 }
 
 /* ══════════════════════════════════════════════════════════════════════
+ * Held, and of THIS chain
+ * ════════════════════════════════════════════════════════════════════ */
+
+/* A complete file of another chain (header). */
+#define SH_OTHER_CHAIN 2
+
+/* nodus_seg_held, plus the one question the file itself cannot answer:
+ * header(last + 1) of the file names the block at the segment's last height;
+ * the ledger's row there is this chain's. */
+static int held_state(nodus_witness_t *w, const char *dir, uint64_t k) {
+    nodus_seg_reader_t *r = NULL;
+    const nodus_seg_hash_src_t src = nodus_seg_hash_src_ledger(w->db);
+    const uint64_t last = k * (uint64_t)NODUS_SEG_COUNT;
+    uint8_t own[64], *hb = NULL;
+    cmt_pb_header_t *hd = NULL;
+    size_t hl = 0;
+    uint32_t np = 0;
+    int ret = -1;
+    int rc = nodus_seg_reader_open(dir, k, &r);
+    if (rc != 0) return rc == 1 ? 0 : -1;
+    hb = malloc(NODUS_SEG_HEADER_MAX);
+    hd = calloc(1, sizeof(*hd));
+    if (hb && hd && src.hash_at(src.ctx, last, own) == 0 &&
+        nodus_seg_reader_get(r, last, hb, &hl, &np, 0, NULL, NULL) == 0 &&
+        cmt_pb_header_unmarshal(hb, hl, hd) == CMT_OK)
+        ret = hd->last_block_id.hash_len == 64 &&
+              memcmp(hd->last_block_id.hash, own, 64) == 0 ? 1 : SH_OTHER_CHAIN;
+    free(hd);
+    free(hb);
+    nodus_seg_reader_close(r);
+    return ret;
+}
+
+int nodus_witness_sthold_held(nodus_witness_t *w, const char *dir, uint64_t k) {
+    int st;
+    if (!w || !w->db || !dir || k == 0) return -1;
+    st = held_state(w, dir, k);
+    return st == SH_OTHER_CHAIN ? 0 : st;
+}
+
+/* ══════════════════════════════════════════════════════════════════════
  * Must hold
  * ════════════════════════════════════════════════════════════════════ */
 
@@ -360,7 +401,7 @@ static void assign(nodus_witness_t *w, struct nodus_sthold_rt *rt,
     if (n && !held) { free(ks); return; }
     size_t n_missing = 0;
     for (size_t i = 0; i < n; i++) {
-        held[i] = nodus_seg_held(dir, ks[i]) == 1 ? 1 : 0;
+        held[i] = nodus_witness_sthold_held(w, dir, ks[i]) == 1 ? 1 : 0;
         if (!held[i]) n_missing++;
     }
     free(rt->want);
@@ -604,9 +645,20 @@ void nodus_witness_sthold_tick(nodus_witness_t *w) {
         rt->open_after_ms = 0;
         for (size_t i = 0; i < rt->n_want; i++) {
             if (rt->held[i]) continue;
-            if (nodus_seg_held(dir, rt->want[i]) == 1) {
+            const int st = held_state(w, dir, rt->want[i]);
+            if (st == 1) {
                 rt->held[i] = 1;
                 continue;
+            }
+            if (st == SH_OTHER_CHAIN) {
+                /* no longer published; the build below re-verifies it record
+                 * by record against this chain and starts it over */
+                QGP_LOG_WARN(LOG_TAG, "segment %" PRIu64 ": the file in %s is "
+                             "of another chain — built again", rt->want[i], dir);
+                if (nodus_seg_unpublish(dir, rt->want[i]) != 0) {
+                    rt->open_after_ms = now + NODUS_STFETCH_RETRY_MS;
+                    return;
+                }
             }
             if (nodus_seg_build_open(dir, rt->want[i], w->db, &rt->job) != 0) {
                 QGP_LOG_ERROR(LOG_TAG, "segment %" PRIu64 ": cannot open its "

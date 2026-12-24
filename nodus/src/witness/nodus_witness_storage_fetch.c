@@ -152,64 +152,9 @@ done:
     return ret;
 }
 
-/* From the held segment file. @return OK / NOT_HELD / FAULT. */
-static nodus_stfetch_code_t piece_from_file(const char *dir,
-                                            const nodus_stfetch_req_t *r,
-                                            uint8_t *out, size_t cap,
-                                            size_t *len_out) {
-    nodus_seg_reader_t *rd = NULL;
-    int rc = nodus_seg_reader_open(dir, r->k, &rd);
-    if (rc == 1) return NODUS_STFETCH_REF_NOT_HELD;
-    if (rc != 0) return NODUS_STFETCH_REF_FAULT;
-
-    nodus_stfetch_code_t ret = NODUS_STFETCH_REF_FAULT;
-    uint8_t *hbuf = malloc(NODUS_SEG_HEADER_MAX);
-    uint8_t *body = malloc(NODUS_STFETCH_BODY_MAX);
-    uint8_t *proto = malloc(NODUS_SEG_PART_PROTO_MAX);
-    uint8_t *prf = malloc(NODUS_STPROBE_PROOF_MAX);
-    uint8_t rq[64];
-    size_t hl = 0, bl = 0, pl = 0, protol = 0;
-    uint32_t n = 0;
-    if (!hbuf || !body || !proto || !prf || nodus_stfetch_req_id(r, rq) != 0)
-        goto done;
-    const bool want_hdr = r->cont == NODUS_STFETCH_CONT_FIRST;
-
-    if (r->part == NODUS_SEG_PART_COMMIT || r->part == NODUS_SEG_PART_VALSET) {
-        if (nodus_seg_reader_get(rd, r->h, want_hdr ? hbuf : NULL, &hl, &n, 0,
-                                 NULL, NULL) != 0)
-            goto done;
-        if ((r->part == NODUS_SEG_PART_COMMIT
-                 ? nodus_seg_reader_commit(rd, body, NODUS_STFETCH_BODY_MAX,
-                                           &bl)
-                 : nodus_seg_reader_valset(rd, body, NODUS_STFETCH_BODY_MAX,
-                                           &bl)) != 0)
-            goto done;
-        if (nodus_stfetch_ans_encode(rq, want_hdr ? hbuf : NULL,
-                                     want_hdr ? hl : 0, body, bl, NULL, 0,
-                                     out, cap, len_out) != 0)
-            goto done;
-        ret = NODUS_STFETCH_OK;
-        goto done;
-    }
-    rc = nodus_seg_reader_get(rd, r->h, want_hdr ? hbuf : NULL, &hl, &n,
-                              r->part, proto, &protol);
-    if (rc == 1) { ret = NODUS_STFETCH_REF_NOT_HELD; goto done; }
-    if (rc != 0) goto done;
-    if (nodus_seg_part_split(proto, protol, body, &bl, prf, &pl, NULL) != 0)
-        goto done;
-    if (nodus_stfetch_ans_encode(rq, want_hdr ? hbuf : NULL,
-                                 want_hdr ? hl : 0, body, bl, prf, pl, out,
-                                 cap, len_out) != 0)
-        goto done;
-    ret = NODUS_STFETCH_OK;
-done:
-    free(prf);
-    free(proto);
-    free(body);
-    free(hbuf);
-    nodus_seg_reader_close(rd);
-    return ret;
-}
+/* The piece from the held segment file is nodus_stfetch_piece_from_file
+ * (nodus_witness_storage_fetch_wire.c, the common source list: the light
+ * node serves from the same function). */
 
 nodus_stfetch_code_t nodus_stfetch_answer_build(
         nodus_cmt_store_t *store, const char *seg_dir,
@@ -224,7 +169,7 @@ nodus_stfetch_code_t nodus_stfetch_answer_build(
                 ? valset_from_store(store, req, out, cap, len_out)
                 : piece_from_store(store, req, out, cap, len_out);
     if (c == NODUS_STFETCH_REF_NOT_HELD && seg_dir && seg_dir[0])
-        c = piece_from_file(seg_dir, req, out, cap, len_out);
+        c = nodus_stfetch_piece_from_file(seg_dir, req, out, cap, len_out);
     if (c != NODUS_STFETCH_OK) *len_out = 0;
     return c;
 }
@@ -308,6 +253,23 @@ nodus_stfetch_code_t nodus_witness_stfetch_serve(
     rc = segment_published(w, req->k);
     if (rc < 0) goto done;
     if (rc == 0) { c = NODUS_STFETCH_REF_NOT_PUBLISHED; goto done; }
+
+#ifdef QGP_FAULT_INJECT
+    /* TEST ONLY (-DQGP_FAULT_INJECT=ON, Debug builds): while the file named
+     * by NODUS_FAULT_STFETCH_NOT_HELD exists this node answers a fetch as a
+     * node that has pruned the blocks and holds no file does (stagef
+     * test_light_storage.sh step 6: a short test chain is never pruned, so
+     * every full node would serve). Never compiled into a production build. */
+    {
+        const char *nf = getenv("NODUS_FAULT_STFETCH_NOT_HELD");
+        FILE *ff = nf != NULL ? fopen(nf, "r") : NULL;
+        if (ff != NULL) {
+            fclose(ff);
+            c = NODUS_STFETCH_REF_NOT_HELD;
+            goto done;
+        }
+    }
+#endif
 
     /* 3. the piece */
     c = nodus_stfetch_answer_build(store, seg_dir, req, out, cap, len_out);

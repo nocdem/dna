@@ -38,6 +38,8 @@ and governing replacement-group decision.
 | **Circuit Relay** | v1 | NAT traversal via relay nodes |
 | **Media Storage** | v1 | Encrypted media attachments in DHT |
 | **Call Signaling** | v1 | PQ VoIP call control over Seal (Faz A) |
+| **Storage rows request** | `dnac_storage_rows` (Nodus 4001) | The committed rows a light storage node verifies its assignment from (Appendix A) |
+| **Storage node reachability check** | channel 0x74 (Nodus 4004), tag `NDS.REACH.v1` | "Can another computer connect back to my port 4004?" and the request for one signed address record (Appendix A) |
 
 ---
 
@@ -794,6 +796,58 @@ Media attachments (voice messages, video clips, images) are stored in DHT using 
 **Source:** `dht/shared/nodus_ops.c` (`nodus_ops_media_put/get/exists`), server side `nodus/src/core/nodus_media_storage.c`
 
 **2026-12-22:** the server side (`nodus_media_storage.c`, the `m_put` / `m_meta` / `m_chunk` messages) was removed with the old DHT; media chunks are not stored by the new DHT (a record body is at most 4 MiB, `nodus/docs/DHT.md`).
+
+### Storage rows request (`dnac_storage_rows`, Nodus 4001)
+
+Added by the light storage node work (plan `docs/plans/approved/2026-12-23-light-storage-node.md` section 6.1; branch work, not versioned, not released). A read-only tier-2 `dnac_*` query: a light storage node asks one Nodus node for the committed rows from which it recomputes the storage assignment, and trusts nothing it receives until every list matches a root bound to a header its light client verified (`ARCHITECTURE.md` "Light storage node"). Answered on the node's reader threads from ONE committed snapshot. All integers inside rows are big-endian. The proof of the rows is the separate `dnac_state_proof` method (legs 1..15 since this work; `NODUS_DNAC_STATE_PROOF_MAX_LEGS` 16 roots in a composition step, keys 1..128 bytes).
+
+**Request** (the map of the other `dnac_*` queries with the session token; arguments map `"a"`): every key exactly once, an unknown key is skipped.
+
+| Key | Type | Meaning and bound |
+|---|---|---|
+| `"t"` | uint | table, 1..7 (required) |
+| `"after"` | byte string | tables 1..4 only, optional: the key of the last row received, exactly the table's key length (72 / 8 / 8 / 9 bytes; the first u64 in it — at offset 0, for table 4 at offset 1 after the param id byte — at most 2^63 − 1) |
+| `"fps"` | array of byte strings | tables 5 and 7 only (required there): 1..128 strings of 64 bytes, strictly ascending |
+| `"k"` | uint | table 6 only (required): segment number, at least 1 |
+
+A key that does not belong to the table, or a missing one, is `NODUS_ERR_PROTOCOL_ERROR`.
+
+**Response** `"r"`: `"h"` uint, the committed height of the snapshot; `"t"` uint; `"rows"` byte string, at most `NODUS_DNAC_STORAGE_ROWS_MAX_BYTES` = 1 105 920 bytes; `"more"` bool (true only for tables 1..4 when a further row exists; always false for 5, 6, 7).
+
+| t | Rows | Row bytes | Length | Key for `"after"` |
+|---|---|---|---|---|
+| 1 | set members | epoch_start u64 ‖ node_fp 64 ‖ fail_streak u32 ‖ grace_until u64 | 84 | first 72 bytes of the row |
+| 2 | set headers | epoch_start u64 ‖ set_hash 64 | 72 | first 8 bytes |
+| 3 | segments | k u64 ‖ root 64 ‖ published_height u64 | 80 | first 8 bytes |
+| 4 | chain config | param_id u8 ‖ new_value u64 ‖ effective_block u64 ‖ commit_block u64 ‖ proposal_nonce u64 | 33 | param_id ‖ effective_block, 9 bytes |
+| 5 | registry | node_fp 64 ‖ payee_fp 64 ‖ bond u64 ‖ status u8 ‖ registered u64 ‖ exit u64 ‖ fail_streak u32 ‖ grace_until u64 (no key) | 165 | none; ascending by node_fp; a row that is not present is left out |
+| 6 | block hashes | the P block hashes of segment k, in height order (P = 24 × epoch length = 17 280 at the shipped 720) | 64 × P in all, 1 105 920 in production | none |
+| 7 | member keys | node_fp 64 ‖ node_pk 2592 | 2656 | none; as table 5 |
+
+The bytes of tables 1..5 are the leaf preimages of the chain's roots without their tag or prefix byte; the client hashes what it received. Table 6 is answered only to a member of the storage set (set(H) or set(H−E)); any other asker gets `NODUS_ERR_RATE_LIMITED`. Errors: `NODUS_ERR_PROTOCOL_ERROR` (also, from an older node, the fixed text `NODUS_DNAC_UNKNOWN_METHOD_MSG` "unknown DNAC method"), `NODUS_ERR_NOT_FOUND` (table 6: the segment is not published, or a block hash of it is not held — never a part of the list), `NODUS_ERR_RATE_LIMITED`, `NODUS_ERR_INTERNAL_ERROR`.
+
+**What the client checks before it uses a byte** (`nodus_dnac_storage_rows_decode`): `"h"`, `"t"`, `"rows"`, `"more"` each exactly once; `"t"` equals the request's; a whole number of rows; keys strictly ascending and above `"after"`; in tables 5 and 7 every row's fingerprint is one of those asked and the rows ascend (a row left out means "unknown", never "absent": only the trie proof shows absence); numbers inside the ranges of the leaf functions; table 6 exactly 64 × P bytes. Client calls: `nodus_dnac_storage_rows_request_encode`, `nodus_dnac_storage_rows_decode`, `nodus_client_dnac_storage_rows` (`nodus/include/nodus/nodus.h`). Admission: the node keeps a part of its read capacity for members and gives every member its own limit by key (`ARCHITECTURE.md` "Light storage node", fair admission).
+
+### Storage node reachability check (Nodus 4004 channel 0x74)
+
+Added by the same work (plan section 6.3). Reference for the logic: libp2p AutoNAT v2 (commit 78e75c6f, `autonat/autonat-v2.md`); the bytes are ours. Channel `NODUS_REACH_CHANNEL` = 0x74 on the existing authenticated, encrypted 4004 connection; carried only by hosts built with `reach_channel`, so a node that does not list the channel is never sent a message on it. Integers big-endian; IPv4 travels as `::ffff:a.b.c.d` in 16 bytes (the address record's form). `tag16` = ASCII `NDS.REACH.v1` padded with zeros to 16 bytes; `id16` = the request id, 16 random bytes.
+
+| Message | Direction | Bytes | Length |
+|---|---|---|---|
+| REQUEST | asker → checker | kind 0x01 ‖ tag16 ‖ id16 ‖ mode u8 ‖ port u16 | 36 |
+| ANSWER | checker → asker | kind 0x02 ‖ id16 ‖ code u8 ‖ observed IP 16 ‖ port u16 (the port dialled, else zero) | 36 |
+| NOTICE | checker → asker | kind 0x03 ‖ id16 ("I dial now") | 17 |
+| READY | asker → checker | kind 0x04 ‖ id16 | 17 |
+| DATA_REQUEST | checker → asker | kind 0x05 ‖ id16 ‖ number of bytes u32 ‖ observed IP 16 | 37 |
+| DATA | asker → checker | kind 0x06 ‖ id16 ‖ 1 to 4096 bytes | 18 to 4113 |
+| RECORD_REQUEST | any eligible peer → any node with 0x74 | kind 0x07 ‖ fingerprint 64 | 65 |
+| RECORD_ANSWER | back | kind 0x08 ‖ fingerprint 64 ‖ found u8 ‖ signed address record 4768 (only when found = 1) | 66 or 4834 |
+
+Modes: 0 = dial the address the checker sees for the asker's connection (the request's port must be non-zero; the checker accepts only port 4004 unless `addr_book_strict` is off); 1 = dial the address and port of the asker's own signed address record (the request's port must be 0; members of set(H) or set(H−E) only). Answer codes: 0 reached (the id was delivered and acknowledged), 1 no connection, 2 other identity, 3 busy (never to a member), 4 refused (address or port not allowed, the asker did not pay the dial data, or this node is no checker), 5 fault (also: connected with the right key but no acknowledgement), 6 no address record (mode 1: none held, or the asker is not a member). The decoder refuses, and the receiving node stops the peer (reason 0x74), for: any other length or kind, a wrong tag, a mode above 1, a mode-1 port other than 0, a mode-0 port of 0, a code above 6, a `found` byte above 1 or one that does not fit the length. The signed address record is the approved one, 4768 bytes = 141 + 4627 (`CMT_P2P_ADDR_REC_SIZE`).
+
+**The check connection.** After NOTICE and READY the checker opens a NEW connection to the asker, runs the normal 4004 handshake pinned to the asker's key (it is outside the host's connection set; it never becomes a peer), and in place of NodeInfo sends DIALBACK = tag16 ‖ id16 (32 bytes). The asker compares the id with its open request to exactly this checker and answers ACK = the single byte 0x01 (1 byte); then both close. The checker answers on the old connection. When the address to dial has another IP than the one the checker observed, the checker first sends DATA_REQUEST (always 30 000 bytes) and waits for DATA chunks of at most 4096 bytes; an asker that pays (`pay_data`; a full node does, a light node does not) never sends more than 100 000 bytes for its request.
+
+**Limits** (compiled; the operator has not set them): one open request per peer (a new one replaces the old); a non-member is served once in 60 s; 8 dial places for members and 2 for everyone else; the queue holds 2048 requests; at most 16 check connections at once; 5 s for one check connection, READY within 5 s of NOTICE, the asker's window 8 s after READY; a failed dial (codes 1, 2) in mode 1 is repeated after ⌊E/4⌋ blocks, at most 3 dials for one recorded address and 6 for one member in an epoch; one RECORD_REQUEST per peer per second; the receive capacity of the channel is 4834 bytes (`NODUS_REACH_MSG_MAX`). The asker's verdict needs at least 4 different verified validators or pins that reached the same address and port (or reported codes 1 or 2 for it); everything else is unknown. A record received is accepted only through `cmt_p2p_addrbook_add_signed` (key, chain, signature, higher sequence number), so the node that passes it on is not trusted. Source: `nodus/src/net/nodus_p2p_reach_wire.h`, `nodus_p2p_reach.h`; behaviour: `nodus/docs/ARCHITECTURE.md` "Light storage node".
 
 ### Salt Agreement Protocol (per-contact DHT outbox privacy)
 

@@ -413,6 +413,7 @@ typedef struct {
 
     /* :109-116 timers */
     cmt_p2p_mconn_throttle_t flush_timer;
+    bool    flush_asked;        /* cmt_p2p_mconn_flush_soon (Nodus addition) */
     int64_t ping_next;          /* pingTimer: next tick instant        */
     bool    ping_ready;         /*            its one-slot channel     */
     int64_t stats_next;         /* chStatsTimer                        */
@@ -502,6 +503,17 @@ bool cmt_p2p_mconn_send(cmt_p2p_mconn_t *mc, uint8_t ch_id,
 /** connection.go:385-411 `TrySend`. Same as `send` (R-P2P-19). */
 bool cmt_p2p_mconn_try_send(cmt_p2p_mconn_t *mc, uint8_t ch_id,
                             const uint8_t *msg, size_t len);
+
+/** Nodus addition (no reference counterpart): do not wait for the flush
+ *  throttle this time. The bytes staged by the sends so far leave as soon as
+ *  every queued message has been cut into packets, not up to
+ *  `flush_throttle_ns` (100 ms) later. The reference's throttle gathers small
+ *  writes, and its timer may fire at any time within the 100 ms; it reaches its
+ *  throughput with many requests under way at once (block sync: 20 for each
+ *  peer). A dialogue with ONE request in flight pays the throttle twice for
+ *  each piece: 0.36 s a piece on loopback (harness, 2026-12-24), 1.7 h for a
+ *  segment of 17 280. Used for channel 0x73 only. */
+void cmt_p2p_mconn_flush_soon(cmt_p2p_mconn_t *mc);
 
 /** connection.go:413-426 `CanSend` (→ :843-845, the constant-1 quirk). */
 bool cmt_p2p_mconn_can_send(const cmt_p2p_mconn_t *mc, uint8_t ch_id);
