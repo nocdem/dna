@@ -155,11 +155,10 @@ void nsv_duration_text(int64_t s, int approx, char *out, size_t cap)
 void nsv_closed_cost(int64_t closed_since, int64_t now, uint32_t files_assigned,
                      nsv_closed_cost_t *out)
 {
-    int64_t move = (int64_t)NSV_FILES_MOVE_EPOCHS * NSV_EPOCH_S;
-
     memset(out, 0, sizeof(*out));
     out->closed_for_s = now > closed_since ? now - closed_since : 0;
-    out->keep_left_s = out->closed_for_s < move ? move - out->closed_for_s : 0;
+    out->keep_left_s = out->closed_for_s < NSV_SURE_KEEP_S
+                           ? NSV_SURE_KEEP_S - out->closed_for_s : 0;
     out->back_to_pay_s = ((int64_t)NSV_FILES_MOVE_EPOCHS + NSV_SKIP_EPOCHS +
                           (int64_t)files_assigned) * NSV_EPOCH_S;
 }
@@ -177,7 +176,31 @@ int nsv_recheck_wait_s(const nsv_facts_t *f)
 int nsv_node_should_start(const nsv_start_gate_t *g)
 {
     return g->set_up && (g->registered || g->signed_) && !g->quitting &&
-           !g->start_failed && !g->job_running && !g->pending && !g->run_exists;
+           !g->session_ending && !g->start_failed && !g->job_running &&
+           !g->pending && !g->run_exists;
+}
+
+int nsv_ended_is_failure(int quitting, int session_stopped)
+{
+    return !quitting && !session_stopped;
+}
+
+nsv_link_during_t nsv_link_during_consent(const char *old_owner_hex,
+                                          const char *old_chain_hex,
+                                          const char *new_owner_hex,
+                                          const char *new_chain_hex)
+{
+    if (old_owner_hex == NULL || old_chain_hex == NULL || new_owner_hex == NULL ||
+        new_chain_hex == NULL || old_owner_hex[0] == '\0')
+        return NSV_LINK_BUSY;
+    return strcmp(old_owner_hex, new_owner_hex) == 0 &&
+           strcmp(old_chain_hex, new_chain_hex) == 0 ? NSV_LINK_NEW_TOKEN
+                                                     : NSV_LINK_BUSY;
+}
+
+void nsv_memory_after_init(int key_created, nsv_memory_t *m)
+{
+    if (key_created) memset(m, 0, sizeof(*m));
 }
 
 void nsv_facts_init(nsv_facts_t *f)
@@ -242,7 +265,8 @@ static const nsv_words_t k_rc[NLCMD_RC_COUNT] = {
         "This folder belongs to another Nodus network.",
         "Using it here could mix up the data of two networks. Nothing was "
         "changed.",
-        "Use another folder, or the program of the other network." },
+        "Do not delete the folder: it may hold a node key. Use the program of "
+        "the other network, or ask for help." },
     [NLCMD_E_NEWER_FOLDER] = {
         "This folder was written by a newer Nodus Storage.",
         "This version cannot read it safely. Nothing was changed.",
@@ -259,8 +283,7 @@ static const nsv_words_t k_rc[NLCMD_RC_COUNT] = {
         "The program could not get a safe starting point.",
         "The Nodus nodes did not agree, or the data in the folder cannot be "
         "read. Nothing is running.",
-        "Try again in a few minutes. If it keeps happening, ask for help and "
-        "send the text from Details (Copy for support)." },
+        "Try again in a few minutes. If it keeps happening, ask for help." },
     [NLCMD_E_UPDATE] = {
         "The Nodus network has changed.",
         "This version of the program cannot be used with it any more. Nothing "
@@ -269,8 +292,7 @@ static const nsv_words_t k_rc[NLCMD_RC_COUNT] = {
     [NLCMD_E_ATTACK_LOCK] = {
         "The program found a conflict between Nodus nodes and locked itself.",
         "It serves and deletes nothing until someone has looked at it.",
-        "Close the program and ask for help; send the text from Details (Copy "
-        "for support)." },
+        "Close the program and ask for help." },
     [NLCMD_E_CODE] = {
         "That is not a request from Nodus Connect.", "Nothing was signed.",
         "In Nodus Connect press “Connect to this computer” "
@@ -378,10 +400,11 @@ void nsv_state_words(const nlcmd_state_t *s, nsv_state_words_t *w)
                  "starting point from the network and serves nothing until it "
                  "has one. Nothing to do.";
     } else if (s->disk_trouble || s->state == NLS_ST_DISK) {
-        w->severity = 2; w->screen = NSV_SCREEN_TROUBLE;
+        w->severity = 2; w->screen = NSV_SCREEN_TROUBLE; w->disk = 1;
         w->title = "The disk is full";
-        w->sub = "Your node cannot keep its files and is not being paid. "
-                 "Files that are complete stay.";
+        w->sub = "Files that are complete go on working. New files cannot be "
+                 "stored, and a node is not paid for a file it was given and "
+                 "does not hold.";
         w->next = "Free some space on the drive.";
     } else if (s->state == NLS_ST_OTHER_CHAIN) {
         w->severity = 2; w->screen = NSV_SCREEN_TROUBLE;
@@ -407,6 +430,19 @@ void nsv_state_words(const nlcmd_state_t *s, nsv_state_words_t *w)
                  "missing.";
         w->next = "Check your internet connection. The program keeps trying "
                   "and goes on by itself.";
+    } else if (s->state == NLS_ST_RELEASED_PREV) {
+        /* the two released states come BEFORE the test of the port: a node that
+         * has left is not paid anyway, and a closed port costs it nothing */
+        w->severity = 1; w->screen = NSV_SCREEN_TROUBLE;
+        w->title = "Your node has left the network";
+        w->sub = "It serves its old files for one more period, then stops. "
+                 "You may remove the folder afterwards.";
+    } else if (s->state == NLS_ST_RELEASED_OUT) {
+        w->severity = 1; w->screen = NSV_SCREEN_TROUBLE;
+        w->title = "Your node has left the network";
+        w->sub = "The node does nothing now. You may remove the folder.";
+        w->next = "To register this computer again, press “Connect your "
+                  "wallet again”.";
     } else if (s->port == 2) {
         w->severity = 2; w->screen = NSV_SCREEN_TROUBLE; w->port_closed = 1;
         w->title = "You are not being paid: your port is closed";
@@ -443,16 +479,6 @@ void nsv_state_words(const nlcmd_state_t *s, nsv_state_words_t *w)
             w->title = "Your node is leaving the network";
             w->sub = "It serves what it holds until it is released. Nothing "
                      "to do."; break;
-        case NLS_ST_RELEASED_PREV:
-            w->severity = 1; w->screen = NSV_SCREEN_TROUBLE;
-            w->title = "Your node has left the network";
-            w->sub = "It serves its old files for one more period, then "
-                     "stops. You may remove the folder afterwards."; break;
-        case NLS_ST_RELEASED_OUT:
-            w->severity = 1; w->screen = NSV_SCREEN_TROUBLE;
-            w->title = "Your node has left the network";
-            w->sub = "The node does nothing now. You may remove the folder.";
-            break;
         case NLS_ST_ACTIVE:
         default:
             w->severity = 0; w->title = "Working";
@@ -475,6 +501,11 @@ static void link_note(const nsv_facts_t *f, nsv_view_t *v, int link_live)
         if (n == NSV_NOTE_REGISTERED)
             SETF(v->note, "This computer is already registered as a storage "
                  "node. Nothing was signed.");
+        else if (n == NSV_NOTE_BUSY)
+            SETF(v->note, "A request from another wallet came while the first "
+                 "one is still being answered. It was not used. When this "
+                 "is done, press “Connect to this computer” in Nodus "
+                 "Connect again.");
         else if (n == NSV_NOTE_OLD)
             SETF(v->note, "The request from your wallet was too old and was "
                  "dropped. Press “Connect to this computer” "
@@ -486,7 +517,7 @@ static void link_note(const nsv_facts_t *f, nsv_view_t *v, int link_live)
             SETF(v->note, "A link that was opened was not a valid request from "
                  "Nodus Connect. Nothing was done. In Nodus Connect press "
                  "“Connect to this computer” again.");
-        v->note_bad = n != NSV_NOTE_REGISTERED;
+        v->note_bad = n != NSV_NOTE_REGISTERED && n != NSV_NOTE_BUSY;
     } else if (link_live && v->screen != NSV_SCREEN_WALLET) {
         SETF(v->note, "Your wallet is waiting. It goes on after these steps.");
     }
@@ -624,7 +655,7 @@ static void port_view(const nsv_facts_t *f, nsv_view_t *v)
         lamp(v, NSV_LAMP_WAIT, GLYPH_DOTS);
         SETF(v->title, "Checking your port");
         SETF(v->sub, "Nodus nodes are trying to connect to this computer. This "
-             "takes up to about 2 minutes.");
+             "takes up to 3 minutes.");
         button(v, NSV_ACT_CHECK, "Checking\xe2\x80\xa6", 0, 1);
         return;
     }
@@ -768,15 +799,16 @@ static void wallet_view(const nsv_facts_t *f, nsv_view_t *v, int link_live)
     if (f->consent_signed) {
         lamp(v, NSV_LAMP_WAIT, GLYPH_DOTS);
         SETF(v->title, "Go back to Nodus Connect");
-        if (f->consent_page)
+        if (f->consent_page && f->page_served)
             SETF(v->sub, "The answer was sent to your wallet. Finish there: "
-                 "review it and confirm the bond of %s. This window waits and "
-                 "starts your node when it is registered.", NSV_BOND_TEXT);
+                 "review it and confirm the bond of %s. This window waits; the "
+                 "node goes on by itself when your wallet has registered it.",
+                 NSV_BOND_TEXT);
         else
             SETF(v->sub, "Press “Copy the text”, paste it in "
                  "Nodus Connect and finish there: review it and confirm the "
-                 "bond of %s. This window waits and starts your node when it is "
-                 "registered.", NSV_BOND_TEXT);
+                 "bond of %s. This window waits; the node goes on by itself "
+                 "when your wallet has registered it.", NSV_BOND_TEXT);
         SETF(v->consent_hint, "If Nodus Connect did not continue by itself, "
              "copy the text and paste it there.");
         if (f->run_failed) {
@@ -848,6 +880,21 @@ static void clock_text(int64_t unix_s, int32_t tz, char *out, size_t cap)
     snprintf(out, cap, "%02d:%02d", (int)(sod / 3600), (int)((sod % 3600) / 60));
 }
 
+/* "about 2 days": how long until pay starts, ONLY while the chain itself says
+ * that the node is in grace: its own verified row carries grace_until (a block
+ * height) and the last verified block has not reached it. 0 = say nothing about
+ * pay (no grace, grace over, or not known). */
+static int grace_wait_text(const nlcmd_state_t *s, char *out, size_t cap)
+{
+    int64_t secs;
+
+    if (s->grace_until == 0 || s->last_block == 0 || s->grace_until <= s->last_block)
+        return 0;
+    secs = (int64_t)((s->grace_until - s->last_block) * NSV_BLOCK_TENTHS_S / 10u);
+    nsv_duration_text(secs, 1, out, cap);
+    return 1;
+}
+
 static void node_view(const nsv_facts_t *f, nsv_view_t *v)
 {
     nsv_state_words_t w;
@@ -862,6 +909,11 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
         SETF(v->title, "%s", rw->happened);
         SETF(v->sub, "%s", rw->meaning);
         para(v, "%s", rw->next);
+        /* this screen has the Details button, so only here the way to the text
+         * for support is named */
+        if (f->run_rc == NLCMD_E_LIGHT || f->run_rc == NLCMD_E_ATTACK_LOCK)
+            para(v, "To ask for help, press “Details”, then “Copy for support”, "
+                    "and send that text.");
         button(v, NSV_ACT_DETAILS, "Details", 1, 0);
         button(v, NSV_ACT_RETRY_START, "Try again", 1, 1);
         tray(v, NSV_TRAY_RED, "The node is not running");
@@ -874,9 +926,12 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
     if (f->run_valid && w.port_closed) {
         nsv_closed_cost_t c;
         char since[16], ago[64], wait_t[64], keep[64], tail[300];
+        /* the node's own time (it survives a new run and a restart); 0 cannot
+         * come from a node that reports a closed port: "now" then */
+        int64_t cs = s->closed_since_unix > 0 ? s->closed_since_unix : f->now;
 
-        nsv_closed_cost(s->port_since_unix, f->now, s->files_assigned, &c);
-        clock_text(s->port_since_unix, f->tz_offset_s, since, sizeof(since));
+        nsv_closed_cost(cs, f->now, s->files_assigned, &c);
+        clock_text(cs, f->tz_offset_s, since, sizeof(since));
         nsv_duration_text(c.closed_for_s, 0, ago, sizeof(ago));
         nsv_duration_text(c.back_to_pay_s, 1, wait_t, sizeof(wait_t));
         lamp(v, NSV_LAMP_BAD, GLYPH_BANG);
@@ -887,9 +942,9 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
             SETF(tail, "Open the port again within %s, or your files go to "
                  "other nodes and you wait %s for the next pay.", keep, wait_t);
         } else {
-            SETF(tail, "Your files are being given to other nodes. Open the "
-                 "port as soon as you can: then you wait %s for the next pay.",
-                 wait_t);
+            SETF(tail, "Your files are probably being given to other nodes. "
+                 "Open the port as soon as you can: then you wait %s for the "
+                 "next pay.", wait_t);
         }
         para(v, "This happens most often when the router was restarted or "
                 "changed. %s", tail);
@@ -910,18 +965,15 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
 
     if (s->state == NLS_ST_ACTIVE && w.severity == 0 && s->files_assigned > 0 &&
         s->files_held < s->files_assigned) {
-        char first[64], t[200];
+        char first[64];
 
         lamp(v, NSV_LAMP_WAIT, GLYPH_DOWN);
         SETF(v->title, "Getting your files");
         SETF(v->sub, "%u of %u files are here. Leave the computer on.",
              (unsigned)s->files_held, (unsigned)s->files_assigned);
         v->meter = (int)((uint64_t)s->files_held * 100u / s->files_assigned);
-        nsv_duration_text((int64_t)s->files_assigned * NSV_EPOCH_S, 1, first,
-                          sizeof(first));
-        SETF(t, "The first pay comes %s after your node was given its files.",
-             first);
-        para(v, "%s", t);
+        if (grace_wait_text(s, first, sizeof(first)))
+            para(v, "Pay starts in %s.", first);
         button(v, NSV_ACT_DETAILS, "Details", 1, 0);
         SETF(head, "Getting files, %u of %u", (unsigned)s->files_held,
              (unsigned)s->files_assigned);
@@ -935,12 +987,22 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
     SETF(v->title, "%s", w.title);
     SETF(v->sub, "%s", w.sub);
     if (w.next[0]) para(v, "%s", w.next);
+    if (w.disk && f->free_known) {
+        char val[160];
+
+        SETF(val, "%u GB free on drive %s", (unsigned)(f->free_bytes >> 30), f->drive);
+        add_row(v, "Free space", val, 2);
+    }
     if (w.severity == 0) {
         char val[160], num[32], age[64];
 
         if (s->files_assigned > 0) {
             SETF(val, "%u of %u", (unsigned)s->files_held, (unsigned)s->files_assigned);
             add_row(v, "Files", val, 0);
+        }
+        if (grace_wait_text(s, age, sizeof(age))) {
+            SETF(val, "starts in %s", age);
+            add_row(v, "Pay", val, 0);
         }
         if (s->port == 1) {
             nsv_duration_text(f->now - s->port_since_unix, 0, age, sizeof(age));
@@ -969,6 +1031,8 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
         }
     }
     button(v, NSV_ACT_DETAILS, "Details", 1, 0);
+    if (s->state == NLS_ST_RELEASED_OUT)       /* the way back: register again */
+        button(v, NSV_ACT_RECONNECT, "Connect your wallet again", 1, 1);
     if (s->files_assigned > 0 && w.severity == 0)
         SETF(head, "%s, %u of %u files", w.title, (unsigned)s->files_held,
              (unsigned)s->files_assigned);
@@ -1059,6 +1123,29 @@ static void details_view(const nsv_facts_t *f, nsv_view_t *v)
 
 /* ── the choice ──────────────────────────────────────────────────────── */
 
+/* "Stop and exit" was chosen: the node is being stopped (up to 12 s). There is
+ * no fact about the node that is true now except this one; no button. */
+static void quitting_view(nsv_view_t *v)
+{
+    v->screen = NSV_SCREEN_TROUBLE;
+    v->busy = 1;
+    lamp(v, NSV_LAMP_WAIT, GLYPH_DOTS);
+    SETF(v->title, "Stopping your node");
+    SETF(v->sub, "This takes a few seconds.");
+    tray(v, NSV_TRAY_YELLOW, "Stopping your node");
+}
+
+/* A node that has left the network (RELEASED_OUT) is not registered any more
+ * (nlcmd_registered_of): the screen "has left" with its way back stays until the
+ * user starts registering again or a wallet's request comes. */
+static int released_screen(const nsv_facts_t *f, int link_live)
+{
+    return !f->registered && f->run_valid && f->run.state == NLS_ST_RELEASED_OUT &&
+           !f->wallet_again && !link_live && !f->link_have && !f->paste_open &&
+           !f->consent_busy && !f->consent_signed && !f->consent_failed &&
+           !f->signed_before;
+}
+
 void nsv_compute(const nsv_facts_t *f, nsv_view_t *v)
 {
     int link_live;
@@ -1068,13 +1155,28 @@ void nsv_compute(const nsv_facts_t *f, nsv_view_t *v)
     v->rows_after_paras = -1;
     link_live = f->link_have && f->now - f->link_unix <= NSV_LINK_MAX_AGE_S;
 
+    if (f->quitting) { quitting_view(v); return; }
     if (!f->set_up) {
         welcome_view(f, v);
+    } else if (released_screen(f, link_live)) {
+        node_view(f, v);
     } else if (f->port_help &&
                (!f->run_failed || f->check_busy || f->check_stopping)) {
         port_view(f, v);                  /* a failed start wins, a check stays */
     } else if (f->registered) {
         node_view(f, v);
+    } else if (f->signed_before && f->run_failed && !f->check_busy &&
+               !f->check_stopping && !f->consent_busy) {
+        /* a computer that is not registered yet and whose node did not start:
+         * "Try again" must be on the screen it lands on, whatever the port step
+         * or a question says. The plain waiting screen and the signed text have
+         * their own "Try again" (wallet_view); the port step, a question of the
+         * wallet, the box for the code and a refusal give way to the failure
+         * screen, and come back (their facts stay) after "Try again". */
+        if (f->consent_signed || (!link_live && !f->paste_open && !f->consent_failed))
+            wallet_view(f, v, link_live);
+        else
+            node_view(f, v);
     } else if (f->signed_before && (f->port_ok || !f->check_have)) {
         wallet_view(f, v, link_live);     /* step 3; the port step only when a
                                            * check since then found it closed */

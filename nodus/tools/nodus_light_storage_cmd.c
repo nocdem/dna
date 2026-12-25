@@ -572,7 +572,9 @@ void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap)
     } else if (s->no_network) {
         t = "No connection to the Nodus network. Check your internet; the "
             "program keeps trying.";
-    } else if (s->port == 2) {
+    } else if (s->port == 2 && s->state != NLS_ST_RELEASED_PREV &&
+               s->state != NLS_ST_RELEASED_OUT) {
+        /* a node that has left is not paid anyway: its own words below */
         t = "Port closed: other computers cannot reach yours. In your router, "
             "forward TCP port 4004 to this computer and allow the program in "
             "the Windows firewall.";
@@ -614,6 +616,13 @@ void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap)
     snprintf(buf, cap, "%s", t);
 }
 
+int64_t nlcmd_closed_since_next(int64_t prev, int port, int64_t now)
+{
+    if (port == 2) return prev > 0 ? prev : now;
+    if (port == 1) return 0;
+    return prev > 0 ? prev : 0;     /* not known: neither starts nor ends it */
+}
+
 int nlcmd_status_write(const char *dir, const nlcmd_state_t *s)
 {
     char  text[1024];
@@ -627,14 +636,16 @@ int nlcmd_status_write(const char *dir, const nlcmd_state_t *s)
         "address=%s\nfiles_held=%u\nfiles_assigned=%u\ndownloading=%llu\n"
         "periods_held=%u\nperiods_of=%u\nlast_block=%llu\n"
         "last_block_time=%lld\ndisk=%d\nupdate_required=%d\nskipped=%d\n"
-        "locked=%d\ntrust_expired=%d\nno_network=%d\n",
+        "locked=%d\ntrust_expired=%d\nno_network=%d\n"
+        "closed_since=%lld\ngrace_until=%llu\n",
         (long long)s->written_unix, (unsigned)s->pid, s->state, s->port,
         (long long)s->port_since_unix, s->address, (unsigned)s->files_held,
         (unsigned)s->files_assigned, (unsigned long long)s->downloading,
         (unsigned)s->periods_held, (unsigned)s->periods_of,
         (unsigned long long)s->last_block, (long long)s->last_block_unix,
         s->disk_trouble, s->update_required, s->skipped, s->locked,
-        s->trust_expired, s->no_network);
+        s->trust_expired, s->no_network, (long long)s->closed_since_unix,
+        (unsigned long long)s->grace_until);
     if (n <= 0 || (size_t)n >= sizeof(text)) { free(p); return -1; }
     rc = write_replace(p, text, (size_t)n);
     free(p);
@@ -693,6 +704,8 @@ int nlcmd_status_parse(const char *text, nlcmd_state_t *s)
     GETI("locked", locked, int);
     GETI("trust_expired", trust_expired, int);
     GETI("no_network", no_network, int);
+    GETI("closed_since", closed_since_unix, int64_t);
+    GETI("grace_until", grace_until, uint64_t);
 #undef GETI
     (void)kv_get(text, "address", NULL, s->address, sizeof(s->address));
     s->valid = 1;
@@ -767,6 +780,7 @@ typedef struct {
     nlsh_stats_t st;
     uint64_t     open_k;
     uint32_t     held, assigned;
+    uint64_t     grace_until;   /* own row of set(H); 0 none / not known      */
     uint64_t     polls;
     int          valid;
 } hsnap_t;
@@ -802,6 +816,7 @@ struct nlcmd_run {
     int               told_port;
     char              told_addr[64];
     int64_t           port_since;
+    int64_t           closed_since;  /* nlcmd_state_t.closed_since_unix        */
     /* a consent / check waits on these (read under mu) */
     int               refresh_seen;
 };
@@ -838,6 +853,7 @@ static void host_snapshot(nlcmd_run_t *r, int64_t now, int64_t *files_at)
     hsnap_t       h;
     nlsf_t       *files;
     uint32_t      held = 0, assigned = 0;
+    uint64_t      grace = 0;
     nls_ctx_t    *c = NULL;
 
     memset(&h, 0, sizeof(h));
@@ -848,6 +864,7 @@ static void host_snapshot(nlcmd_run_t *r, int64_t now, int64_t *files_at)
     pthread_mutex_lock(&r->mu);
     held = r->hs.held;
     assigned = r->hs.assigned;
+    grace = r->hs.grace_until;
     h.polls = r->hs.polls;
     pthread_mutex_unlock(&r->mu);
     if (now - *files_at >= NLCMD_FILES_EVERY_NS && r->dbw != NULL) {
@@ -862,12 +879,24 @@ static void host_snapshot(nlcmd_run_t *r, int64_t now, int64_t *files_at)
                 for (k = 0; c->sa != NULL && k < c->sa->n_hold; k++)
                     if (c->sa->hold[k] == ks[i]) { held++; break; }
             assigned = c->sa != NULL ? (uint32_t)c->sa->n_hold : 0;
+            /* the node's own frozen row of set(H) carries the chain's grace
+             * (K9: nodus_storage_assign.h nodus_sa_set_t.grace_until); a node
+             * that is not in set(H) has none */
+            grace = 0;
+            if (c->sa != NULL && c->sa->have_set_h &&
+                c->sa->set_h.grace_until != NULL)
+                for (size_t i = 0; i < c->sa->set_h.n; i++)
+                    if (memcmp(c->sa->set_h.fp[i], r->id.node_id.bytes, 64) == 0) {
+                        grace = c->sa->set_h.grace_until[i];
+                        break;
+                    }
             free(ks);
             nls_ctx_release(c);
         }
     }
     h.held = held;
     h.assigned = assigned;
+    h.grace_until = grace;
     h.valid = 1;
     pthread_mutex_lock(&r->mu);
     h.polls = r->hs.polls;
@@ -930,6 +959,8 @@ static void assemble_state(nlcmd_run_t *r, nlcmd_state_t *s)
     s->port = h.reach.verdict == NLSH_V_REACHABLE ? 1
             : h.reach.verdict == NLSH_V_CLOSED ? 2 : 0;
     s->port_since_unix = r->port_since;
+    s->closed_since_unix = r->closed_since;
+    s->grace_until = h.grace_until;
     if (h.reach.have_addr)
         snprintf(s->address, sizeof(s->address), "%s:%u", h.reach.ip,
                  (unsigned)h.reach.port);
@@ -965,6 +996,9 @@ static void run_pump(void *arg)
     int           changed;
 
     assemble_state(r, &s);
+    r->closed_since = nlcmd_closed_since_next(r->closed_since, s.port,
+                                              s.written_unix);
+    s.closed_since_unix = r->closed_since;
     if (s.port != r->told_port) {
         r->port_since = s.written_unix;      /* the port changed just now */
         s.port_since_unix = r->port_since;
@@ -1005,6 +1039,8 @@ static void run_pump(void *arg)
     changed = r->last_written.valid == 0 ||
               s.state != r->last_written.state ||
               s.port != r->last_written.port ||
+              s.closed_since_unix != r->last_written.closed_since_unix ||
+              s.grace_until != r->last_written.grace_until ||
               strcmp(s.address, r->last_written.address) != 0 ||
               s.files_held != r->last_written.files_held ||
               s.files_assigned != r->last_written.files_assigned ||
@@ -1312,6 +1348,18 @@ static nlcmd_run_t *run_create(const nlcmd_cfg_t *cfg, const nlcmd_src_t *src,
     if (marker_check(cfg->data_dir, cfg->chain_id) < 0) {
         rc = NLCMD_E_OTHER_CHAIN;
         goto fail;
+    }
+    {   /* the time the port has been closed is the node's, not this run's: it
+         * starts from the last status file (a restart of the program, or a
+         * computer that was off, does not start the count again) */
+        char          text[2048];
+        char         *sp = path_of(cfg->data_dir, NLCMD_STATUS_FILE);
+        nlcmd_state_t before;
+
+        if (sp != NULL && read_small(sp, text, sizeof(text)) >= 0 &&
+            nlcmd_status_parse(text, &before) == 0 && before.closed_since_unix > 0)
+            r->closed_since = before.closed_since_unix;
+        free(sp);
     }
     idir = path_of(cfg->data_dir, NLCMD_IDENTITY_DIR);
     if (idir == NULL) goto fail;

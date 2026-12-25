@@ -16,9 +16,13 @@
  *      scheme in capitals; percent escapes in lower and upper case; an unknown
  *      parameter is ignored, also when it is given twice. Each refusal of
  *      section 1 gives its own result: another scheme or path, more than 1024
- *      characters, v not 1 (judged FIRST: it wins over every other fault), a
- *      bad escape, a part without '=', a missing parameter (each of the
- *      four), a named parameter given twice even with equal values (each of
+ *      characters, v not 1 (judged FIRST: it wins over every other fault, with
+ *      ONE exception: a named parameter given twice gives DUPLICATE even when
+ *      v is not 1, because the link is then ambiguous), a bad escape (it has
+ *      no result of its own: it spoils the value it is in, so the result is
+ *      that of its parameter: VERSION, FROM, TOKEN or CODE, never SYNTAX), a
+ *      part without '=' or an empty part (SYNTAX), a missing parameter (each of
+ *      the four), a named parameter given twice even with equal values (each of
  *      the four), from=ext, from=web, an empty from and any other from, a token
  *      of the wrong length or with capitals, a code that is not a storage
  *      request code (a witness code, a bad owner), %00 in a value. A failed
@@ -191,10 +195,27 @@ static void t_link(void)
     CHECK(parse_is(BASE "v=&from=connect&t=" TOKEN "&code=" CODE, NSL_E_VERSION),
           "v empty");
 
+    /* v first, and its one exception: a named parameter given twice */
+    CHECK(parse_is(BASE "v=2&v=2&from=connect&t=" TOKEN "&code=" CODE, NSL_E_DUPLICATE),
+          "v=2 twice: DUPLICATE, not VERSION (the link is ambiguous)");
+    CHECK(parse_is(BASE "v=2&from=a&from=b&t=" TOKEN "&code=" CODE, NSL_E_DUPLICATE),
+          "v=2 and from twice: DUPLICATE, not VERSION");
+    CHECK(parse_is(BASE "v=2&t=x&t=y", NSL_E_DUPLICATE), "v=2 and t twice");
+    CHECK(parse_is(BASE "v=2&x=1&x=2&from=connect&t=" TOKEN "&code=" CODE,
+                   NSL_E_VERSION), "an UNKNOWN parameter twice does not hide v=2");
+
+    /* a bad escape: the result of the parameter it is in, never SYNTAX */
+    CHECK(parse_is(BASE "v=%zz&from=connect&t=" TOKEN "&code=" CODE, NSL_E_VERSION),
+          "a bad escape in v");
+    CHECK(parse_is(BASE "v=1&from=%zz&t=" TOKEN "&code=" CODE, NSL_E_FROM),
+          "a bad escape in from");
+    CHECK(parse_is(BASE "v=1&from=connect&t=%zz&code=" CODE, NSL_E_TOKEN),
+          "a bad escape in t");
+    CHECK(parse_is(HEAD "&code=%zz", NSL_E_CODE), "a bad escape in code");
+    CHECK(parse_is(HEAD "&code=%4", NSL_E_CODE),
+          "a truncated escape in code: CODE, the one result the code gives");
+
     /* syntax */
-    CHECK(parse_is(HEAD "&code=%4", NSL_E_SYNTAX) ||
-          parse_is(HEAD "&code=%4", NSL_E_CODE),
-          "a truncated escape is refused");
     CHECK(parse_is(HEAD "&code=" CODE "&", NSL_E_SYNTAX), "an empty part at the end");
     CHECK(parse_is(HEAD "&&code=" CODE, NSL_E_SYNTAX), "an empty part inside");
     CHECK(parse_is(HEAD "&code=" CODE "%00", NSL_E_CODE), "%00 in the code");

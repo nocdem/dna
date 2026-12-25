@@ -18,11 +18,17 @@
  *      "show me how to open it" -> port again. "Continue" on the key screen is
  *      disabled until the box is ticked and enabled after.
  *   C  the hours of the closed-port screen at several closing times (0 s, 35
- *      minutes, 3 hours, exactly 4 epochs, 5 hours) and several numbers of
- *      assigned files: nsv_closed_cost values equal 4 epochs of 3384 s and
- *      (4 + 12 + files) epochs, and the screen says "about 3 hours" /
- *      "about 3 days" for 35 minutes and 54 files (as the drawing), and that
- *      the files are already moving after 4 epochs.
+ *      minutes, 2 hours, exactly 2.5 epochs, 5 hours) and several numbers of
+ *      assigned files: nsv_closed_cost values equal what is SURE, 2.5 epochs of
+ *      3384 s (NSV_SURE_KEEP_S) minus the time closed, and (4 + 12 + files)
+ *      epochs back to pay; the screen says "within about 2 hours" / "about 3
+ *      days" for 35 minutes and 54 files, "probably being given to other nodes"
+ *      after 2.5 epochs, and takes the time from closed_since_unix (the node's
+ *      own time), not from port_since_unix.
+ *      The first pay: "Pay starts in about X" only while the node's grace_until
+ *      is above the last block (from (grace_until - last block) x 4.7 s), on
+ *      the getting-files screen and as a row of the working screen; nothing
+ *      about pay when grace_until is 0, equal to the last block or below it.
  *   D  no text of any screen, of any result code, of any state, of the dialogs
  *      and the tray contains a back quote, "--", "nodus-light", "nodus-cli",
  *      "clear-attack" or a log file name.
@@ -34,6 +40,30 @@
  *      a question), a refused link (a note), the text for support (no key, no
  *      folder, no user name), the free-space words (enough / not enough /
  *      unknown).
+ *   F  the rule "the node should be started now" (nsv_node_should_start: every
+ *      condition once, the session that is ending included) and the screens
+ *      that hang on it: signed before and not yet registered (A1), "Checking
+ *      and signing" (B), a registered node on the port screen (9) and a link
+ *      that comes to a registered node (10).
+ *   G  the corrections of the second check (each is one fact in, one screen or
+ *      one value out): a start that failed for a computer that is signed but
+ *      not registered has "Try again" on every screen it can land on (a sweep
+ *      over every result of the check, a live or old link, the box, a refusal,
+ *      the signed text); a node that left (RELEASED_OUT) is not registered, its
+ *      screen offers "Connect your wallet again", a pressed button or a link
+ *      goes on to the wallet step as for a new computer, and neither released
+ *      state shows the closed-port screen (EXITING does); "Stop and exit" shows
+ *      "Stopping your node" / "This takes a few seconds." and not "Starting";
+ *      the disk sentence (complete files go on, new ones cannot be stored, free
+ *      space shown); no sentence that names "Copy for support" is on a screen
+ *      without the Details button (checked on every screen of A, B, C, E, F and
+ *      G by scan_view); no "another folder" advice; "sent to your wallet" only
+ *      when the page was fetched; the node "goes on by itself" when the wallet
+ *      has registered it; the check "takes up to 3 minutes"; the decisions of
+ *      nsv_ended_is_failure (quitting, a cancelled shutdown), nsv_link_during_
+ *      consent (same wallet and chain: new token; else the note) and
+ *      nsv_memory_after_init (a new key forgets the four remembered steps; the
+ *      old key keeps them).
  *
  * COMPILE FLAGS / ENVIRONMENT: none. No file, no clock (the time is a number
  *   in the facts), no thread, no socket, nothing left behind.
@@ -94,8 +124,34 @@ static void scan(const char *s)
     }
 }
 
+static int g_details_hits = 0;
+
+/* A sentence that names "Copy for support" (the button of Details) must be on
+ * a screen that has the Details button, enabled. */
+static void scan_details_way(const nsv_view_t *v)
+{
+    int says = strstr(v->title, "Copy for support") != NULL ||
+               strstr(v->sub, "Copy for support") != NULL ||
+               strstr(v->note, "Copy for support") != NULL ||
+               strstr(v->consent_hint, "Copy for support") != NULL;
+    int has = 0;
+
+    for (int i = 0; i < v->n_paras; i++)
+        if (strstr(v->paras[i], "Copy for support") != NULL) says = 1;
+    for (int i = 0; i < v->n_rows; i++)
+        if (strstr(v->rows[i].value, "Copy for support") != NULL) says = 1;
+    for (int i = 0; i < v->n_buttons; i++)
+        if (v->buttons[i].act == NSV_ACT_DETAILS && v->buttons[i].enabled) has = 1;
+    if (says && !has) {
+        g_details_hits++;
+        fprintf(stderr, "a sentence names \"Copy for support\" on a screen without "
+                "the Details button: %s [%s]\n", v->title, g_ctx);
+    }
+}
+
 static void scan_view(const nsv_view_t *v)
 {
+    scan_details_way(v);
     scan(v->title); scan(v->sub); scan(v->tick); scan(v->note);
     scan(v->consent_hint); scan(v->tray_tip); scan(v->tray_head);
     for (int i = 0; i < v->n_paras; i++) scan(v->paras[i]);
@@ -347,57 +403,124 @@ static void t_hours(void)
     nsv_view_t        v;
     char              txt[4096];
     const int64_t     E = NSV_EPOCH_S;
+    const int64_t     K = NSV_SURE_KEEP_S;       /* 2.5 epochs: 8460 s */
 
     snprintf(g_ctx, sizeof(g_ctx), "hours");
     CHECK(NSV_EPOCH_S == 3384 && NSV_FILES_MOVE_EPOCHS == 4 && NSV_SKIP_EPOCHS == 12,
           "the constants of STORAGE_NODE.md");
+    CHECK(K == 8460 && 2 * K == 5 * E, "what is sure after a port closed: 2.5 epochs");
     nsv_closed_cost(NOW, NOW, 54, &c);
-    CHECK(c.closed_for_s == 0 && c.keep_left_s == 4 * E &&
-          c.back_to_pay_s == 70 * E, "closed just now, 54 files: 4 and 70 epochs");
+    CHECK(c.closed_for_s == 0 && c.keep_left_s == K &&
+          c.back_to_pay_s == 70 * E, "closed just now, 54 files: 2.5 epochs and 70 epochs");
     CHECK(c.back_to_pay_s / 3600 == 65, "70 epochs are about 66 hours (65.8)");
     nsv_closed_cost(NOW - 2100, NOW, 54, &c);
-    CHECK(c.closed_for_s == 2100 && c.keep_left_s == 4 * E - 2100, "35 minutes");
+    CHECK(c.closed_for_s == 2100 && c.keep_left_s == K - 2100, "35 minutes");
     nsv_closed_cost(NOW - 3 * 3600, NOW, 0, &c);
-    CHECK(c.keep_left_s == 4 * E - 3 * 3600 && c.back_to_pay_s == 16 * E,
-          "3 hours, no files assigned: 16 epochs");
+    CHECK(c.keep_left_s == 0 && c.back_to_pay_s == 16 * E,
+          "3 hours (more than 2.5 epochs), no files assigned: 16 epochs, nothing left");
+    nsv_closed_cost(NOW - (K - 1), NOW, 10, &c);
+    CHECK(c.keep_left_s == 1, "one second before 2.5 epochs: one second left");
+    nsv_closed_cost(NOW - K, NOW, 10, &c);
+    CHECK(c.keep_left_s == 0 && c.back_to_pay_s == 26 * E, "exactly 2.5 epochs: nothing left");
     nsv_closed_cost(NOW - 4 * E, NOW, 10, &c);
-    CHECK(c.keep_left_s == 0 && c.back_to_pay_s == 26 * E, "exactly 4 epochs: nothing left");
+    CHECK(c.keep_left_s == 0, "4 epochs: nothing left");
     nsv_closed_cost(NOW - 5 * 3600, NOW, 10, &c);
     CHECK(c.keep_left_s == 0, "5 hours: nothing left");
     nsv_closed_cost(NOW + 100, NOW, 1, &c);
-    CHECK(c.closed_for_s == 0 && c.keep_left_s == 4 * E, "a time in the future is no time");
+    CHECK(c.closed_for_s == 0 && c.keep_left_s == K, "a time in the future is no time");
 
     node_facts(&f);
     f.run.port = 2;
-    f.run.port_since_unix = NOW - 2100;
+    f.run.port_since_unix = NOW;                 /* a run's own: not the time */
+    f.run.closed_since_unix = NOW - 2100;        /* the node's own time       */
     nsv_compute(&f, &v);
     all_text(&v, txt, sizeof(txt));
     CHECK(v.screen == NSV_SCREEN_TROUBLE && v.lamp == NSV_LAMP_BAD &&
           strstr(v.title, "You are not being paid: your port is closed") != NULL,
           "screen 6 of the drawing");
     CHECK(strstr(v.sub, "Closed since ") != NULL && strstr(v.sub, "35 minutes ago") != NULL,
-          "closed since, and how long");
-    CHECK(strstr(txt, "within about 3 hours") != NULL && strstr(txt, "about 3 days") != NULL,
-          "about 3 hours to keep the files, about 3 days to the next pay");
+          "closed since (the node's own time), and how long");
+    CHECK(strstr(txt, "within about 2 hours") != NULL && strstr(txt, "about 3 days") != NULL,
+          "about 2 hours that are sure, about 3 days to the next pay");
     CHECK(has_button(&v, NSV_ACT_CHECK, 1) && has_button(&v, NSV_ACT_PORT_HELP, 1),
           "Check again and Show me how to open it");
     CHECK(v.tray == NSV_TRAY_RED, "red icon");
-    f.run.port_since_unix = NOW - 40 * 60;
+    scan_view(&v);
+    f.run.closed_since_unix = NOW - 40 * 60;
     nsv_compute(&f, &v);
     all_text(&v, txt, sizeof(txt));
     CHECK(strstr(txt, "40 minutes ago") != NULL, "40 minutes ago");
-    f.run.port_since_unix = NOW - 5 * 3600;
+    f.run.closed_since_unix = NOW - 2 * 3600;
     nsv_compute(&f, &v);
     all_text(&v, txt, sizeof(txt));
-    CHECK(strstr(txt, "given to other nodes") != NULL && strstr(txt, "within about") == NULL,
-          "after 4 epochs the files are already moving");
+    CHECK(strstr(txt, "within about 20 minutes") != NULL,
+          "2 hours closed: 2.5 epochs less 2 hours = 21 minutes, about 20");
+    f.run.closed_since_unix = NOW - 5 * 3600;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "probably being given to other nodes") != NULL &&
+          strstr(txt, "within about") == NULL,
+          "after 2.5 epochs the files are probably moving");
     CHECK(strstr(v.sub, "5 hours ago") != NULL, "5 hours ago");
     f.run.files_assigned = 1;
     f.run.files_held = 1;
-    f.run.port_since_unix = NOW;
+    f.run.closed_since_unix = NOW;
     nsv_compute(&f, &v);
     all_text(&v, txt, sizeof(txt));
     CHECK(strstr(txt, "about 16 hours") != NULL, "one file: 17 epochs of 3384 s = 16 hours");
+}
+
+/* ── C2. the first pay, from the node's own grace ────────────────────── */
+
+static void t_grace(void)
+{
+    nsv_facts_t f;
+    nsv_view_t  v;
+    char        txt[4096];
+
+    snprintf(g_ctx, sizeof(g_ctx), "grace");
+    node_facts(&f);
+    f.run.files_held = 31;                       /* getting files */
+    f.run.files_assigned = 54;
+    f.run.grace_until = f.run.last_block + 3000; /* 3000 x 4.7 s = 14 100 s */
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strcmp(v.title, "Getting your files") == 0 &&
+          strstr(txt, "Pay starts in about 4 hours.") != NULL,
+          "in grace: Pay starts in about 4 hours");
+    CHECK(strstr(txt, "first pay comes") == NULL && strstr(txt, "days") == NULL,
+          "no sentence with days that the chain did not give");
+    f.run.grace_until = f.run.last_block + 40000; /* 188 000 s = 2.2 days */
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "Pay starts in about 2 days.") != NULL, "days only from the grace");
+    f.run.grace_until = f.run.last_block;        /* over */
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "Pay starts") == NULL && strstr(txt, "pay") == NULL,
+          "grace over: nothing about pay");
+    f.run.grace_until = f.run.last_block - 5;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "Pay starts") == NULL, "grace below the last block: nothing");
+    f.run.grace_until = 0;                       /* none or not known */
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "Pay starts") == NULL && strstr(txt, "days") == NULL,
+          "no grace known: nothing about pay");
+
+    /* the working screen: a row, only while in grace */
+    node_facts(&f);
+    f.run.grace_until = f.run.last_block + 3000;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strcmp(v.title, "Working") == 0 && strstr(txt, "starts in about 4 hours") != NULL,
+          "working, in grace: the row Pay");
+    f.run.grace_until = f.run.last_block - 1;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "starts in") == NULL, "working, grace over: no row");
+    scan_view(&v);
 }
 
 /* ── D, E. words and helpers ─────────────────────────────────────────── */
@@ -599,11 +722,12 @@ static void t_helpers(void)
           strstr(txt, "44 GB used, 368 GB free") != NULL, "Working, as drawn");
     f.run.files_held = 31;
     f.run.files_assigned = 54;
+    f.run.grace_until = f.run.last_block + 40000;       /* the chain's own grace */
     nsv_compute(&f, &v);
     all_text(&v, txt, sizeof(txt));
     CHECK(strcmp(v.title, "Getting your files") == 0 && v.lamp == NSV_LAMP_WAIT &&
           v.meter == 57 && strstr(v.sub, "31 of 54 files are here. Leave the computer on.") != NULL &&
-          strstr(txt, "about 2 days") != NULL && v.tray == NSV_TRAY_YELLOW,
+          strstr(txt, "Pay starts in about 2 days.") != NULL && v.tray == NSV_TRAY_YELLOW,
           "Getting your files, as drawn");
 
     /* the dialogs */
@@ -637,6 +761,17 @@ static int gate(int set_up, int registered, int sgn, int quitting, int failed,
     return nsv_node_should_start(&g);
 }
 
+/* the gate of a registered node with nothing in the way, and only the session
+ * fact varied */
+static int gate_session(int set_up, int ending)
+{
+    nsv_start_gate_t g;
+
+    memset(&g, 0, sizeof(g));
+    g.set_up = set_up; g.registered = 1; g.session_ending = ending;
+    return nsv_node_should_start(&g);
+}
+
 static void t_start_rule_and_screens(void)
 {
     nsv_facts_t f;
@@ -655,11 +790,26 @@ static void t_start_rule_and_screens(void)
     CHECK(gate(1, 1, 1, 0, 0, 1, 0, 0) == 0, "a job runs: no start");
     CHECK(gate(1, 1, 1, 0, 0, 0, 1, 0) == 0, "a check or consent waits: no start");
     CHECK(gate(1, 1, 1, 0, 0, 0, 0, 1) == 0, "a node object exists: no start");
-    /* A2: after a cancelled shutdown the node object is gone and nothing is
-     * pending: the same facts as a first start give "start" */
-    CHECK(gate(1, 1, 0, 0, 0, 0, 0, 0) == 1, "A2: cancelled shutdown, node freed: start again");
-    /* A3: ALREADY_REGISTERED sets registered: the rule then says start */
-    CHECK(gate(1, 1, 0, 0, 0, 0, 0, 0) == 1, "A3: registered set by the consent job: start");
+    /* the session: the rule starts nothing while Windows is shutting down (also
+     * while a start job ran: the node object is not there yet), starts the node
+     * again after WM_ENDSESSION(FALSE) cleared it, and never again after TRUE
+     * (the window leaves session_ending set) */
+    CHECK(gate_session(1, 1) == 0, "the session is ending: no start");
+    CHECK(gate_session(1, 0) == 1, "WM_ENDSESSION(FALSE) cleared it, node freed: start again");
+    CHECK(gate_session(0, 1) == 0, "not set up and ending: no start");
+    {
+        nsv_start_gate_t g;
+
+        memset(&g, 0, sizeof(g));
+        g.set_up = 1; g.signed_ = 1; g.session_ending = 1;
+        CHECK(nsv_node_should_start(&g) == 0, "signed, not registered, ending: no start");
+    }
+    /* what ends a node object is a failure unless the program quits or the
+     * shutdown that stopped it was cancelled */
+    CHECK(nsv_ended_is_failure(0, 0) == 1, "a node that ended by itself is a failure");
+    CHECK(nsv_ended_is_failure(1, 0) == 0, "quitting: no failure");
+    CHECK(nsv_ended_is_failure(0, 1) == 0, "stopped for the shutdown: no failure");
+    CHECK(nsv_ended_is_failure(1, 1) == 0, "both: no failure");
 
     /* A1: signed, program closed before the wallet confirmed, next start */
     snprintf(g_ctx, sizeof(g_ctx), "A1 screen");
@@ -786,6 +936,272 @@ static void t_start_rule_and_screens(void)
     scan_view(&v);
 }
 
+/* ── G. the corrections of the second check ─────────────────────────── */
+
+/* a computer that is signed, not registered, whose node did not start */
+static void signed_failed_facts(nsv_facts_t *f)
+{
+    nsv_facts_init(f);
+    f->now = NOW;
+    f->set_up = f->key_confirmed = f->key_passed = 1;
+    f->signed_before = 1;
+    f->run_failed = 1;
+    f->run_rc = NLCMD_E_START;
+    snprintf(f->link_owner_hex, sizeof(f->link_owner_hex), "%s", OWNER);
+}
+
+static void t_second_check(void)
+{
+    nsv_facts_t f;
+    nsv_view_t  v;
+    char        txt[4096];
+
+    /* 2: "Try again" on every screen a signed, unregistered computer can land
+     * on. Every combination of the facts that choose the screen. */
+    snprintf(g_ctx, sizeof(g_ctx), "2 sweep");
+    for (int rc = 0; rc < NLCMD_RC_COUNT; rc++)
+        for (int mask = 0; mask < 64; mask++) {
+            signed_failed_facts(&f);
+            f.check_have = mask & 1 ? 1 : 0;
+            f.check_rc = (nlcmd_rc_t)rc;
+            f.port_ok = mask & 2 ? 1 : 0;
+            f.link_have = mask & 4 ? 1 : 0;
+            f.link_unix = mask & 8 ? NOW - 20 : NOW - 20 * 60;   /* live or old */
+            f.paste_open = mask & 16 ? 1 : 0;
+            f.consent_failed = mask & 32 ? 1 : 0;
+            f.consent_rc = (nlcmd_rc_t)rc;
+            nsv_compute(&f, &v);
+            CHECK(has_button(&v, NSV_ACT_RETRY_START, 1),
+                  "signed, not registered, the start failed: Try again is there");
+            scan_view(&v);
+        }
+    signed_failed_facts(&f);
+    f.consent_signed = 1;
+    f.consent_page = 1;
+    nsv_compute(&f, &v);
+    CHECK(has_button(&v, NSV_ACT_RETRY_START, 1) && has_button(&v, NSV_ACT_COPY_CONSENT, 1),
+          "the signed text and the failure: Try again and Copy the text");
+    signed_failed_facts(&f);
+    f.check_have = 1;
+    f.check_rc = NLCMD_NOT_REACHABLE;
+    f.check_busy = 1;
+    nsv_compute(&f, &v);
+    CHECK(v.screen == NSV_SCREEN_PORT && v.busy, "a check that runs keeps its own screen");
+    f.check_busy = 0;
+    f.port_ok = 1;                    /* a consent is made only after an open port */
+    f.consent_busy = 1;
+    nsv_compute(&f, &v);
+    CHECK(strcmp(v.title, "Checking and signing") == 0, "a consent that runs keeps its screen");
+
+    /* 4: a node that has left (RELEASED_OUT) is not registered */
+    snprintf(g_ctx, sizeof(g_ctx), "4 released");
+    node_facts(&f);
+    f.registered = 0;                 /* the window cleared it: not registered */
+    f.run.state = NLS_ST_RELEASED_OUT;
+    f.run.port = 2;                   /* and the port is closed: no matter */
+    f.run.closed_since_unix = NOW - 3600;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(v.screen == NSV_SCREEN_TROUBLE &&
+          strcmp(v.title, "Your node has left the network") == 0 &&
+          strstr(txt, "port is closed") == NULL && strstr(txt, "Closed since") == NULL,
+          "RELEASED_OUT with a closed port: the 'has left' screen, not the closed-port one");
+    CHECK(has_button(&v, NSV_ACT_RECONNECT, 1) && has_button(&v, NSV_ACT_DETAILS, 1) &&
+          strstr(txt, "Connect your wallet again") != NULL,
+          "the way back: Connect your wallet again");
+    scan_view(&v);
+    f.wallet_again = 1;
+    f.port_ok = 0;
+    nsv_compute(&f, &v);
+    CHECK(v.screen == NSV_SCREEN_PORT && v.n_trail == 3,
+          "after the button: the steps of a new computer (the port is not known open)");
+    f.port_ok = 1;
+    nsv_compute(&f, &v);
+    CHECK(v.screen == NSV_SCREEN_WALLET && strcmp(v.title, "Now connect your wallet") == 0,
+          "the port is open: the wallet step");
+    f.wallet_again = 0;
+    f.link_have = 1;
+    f.link_unix = NOW - 10;
+    snprintf(f.link_owner_hex, sizeof(f.link_owner_hex), "%s", OWNER);
+    nsv_compute(&f, &v);
+    CHECK(strcmp(v.title, "Is this your wallet?") == 0 && strstr(v.note, "already registered") == NULL,
+          "a link to a node that has left works as for a new computer");
+    f.link_have = 0;
+    f.signed_before = 1;
+    f.port_ok = 1;
+    nsv_compute(&f, &v);
+    CHECK(v.screen == NSV_SCREEN_WALLET && strcmp(v.title, "Finish in Nodus Connect") == 0,
+          "signed again: waiting for the wallet, not the 'has left' screen");
+    node_facts(&f);                   /* still remembered as registered: the same screen */
+    f.run.state = NLS_ST_RELEASED_OUT;
+    nsv_compute(&f, &v);
+    CHECK(strcmp(v.title, "Your node has left the network") == 0 &&
+          has_button(&v, NSV_ACT_RECONNECT, 1), "the same screen in the first second");
+    node_facts(&f);
+    f.run.state = NLS_ST_RELEASED_PREV;
+    f.run.port = 2;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strcmp(v.title, "Your node has left the network") == 0 &&
+          strstr(txt, "port is closed") == NULL && !has_button(&v, NSV_ACT_RECONNECT, 1),
+          "RELEASED_PREV with a closed port: 'has left', and no way back yet");
+    node_facts(&f);
+    f.run.state = NLS_ST_EXITING;
+    f.run.port = 2;
+    f.run.closed_since_unix = NOW - 600;
+    nsv_compute(&f, &v);
+    CHECK(strstr(v.title, "port is closed") != NULL, "EXITING keeps the closed-port screen");
+
+    /* 8: stopping for good */
+    snprintf(g_ctx, sizeof(g_ctx), "8 stopping");
+    for (int valid = 0; valid < 2; valid++) {
+        node_facts(&f);
+        f.run_valid = valid;
+        f.quitting = 1;
+        nsv_compute(&f, &v);
+        all_text(&v, txt, sizeof(txt));
+        CHECK(strcmp(v.title, "Stopping your node") == 0 &&
+              strcmp(v.sub, "This takes a few seconds.") == 0 &&
+              strstr(txt, "Starting") == NULL && strstr(txt, "Nothing to do") == NULL &&
+              v.n_buttons == 0 && v.busy, "stopping: its own words, no 'Starting'");
+        scan_view(&v);
+    }
+    node_facts(&f);
+    f.run_valid = 0;
+    nsv_compute(&f, &v);
+    CHECK(strcmp(v.title, "Starting") == 0, "without quitting a node that has not reported is 'Starting'");
+
+    /* 7: disk */
+    snprintf(g_ctx, sizeof(g_ctx), "7 disk");
+    node_facts(&f);
+    f.run.disk_trouble = 1;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strcmp(v.title, "The disk is full") == 0 &&
+          strstr(v.sub, "Files that are complete go on working.") != NULL &&
+          strstr(v.sub, "New files cannot be stored") != NULL &&
+          strstr(v.sub, "not paid for a file it was given and does not hold") != NULL &&
+          strstr(txt, "is not being paid") == NULL,
+          "disk: what is true");
+    CHECK(strstr(txt, "368 GB free on drive C") != NULL && strstr(txt, "Free some space") != NULL,
+          "disk: the free space of the drive and what to do");
+    scan_view(&v);
+
+    /* 9: where "Copy for support" is named */
+    snprintf(g_ctx, sizeof(g_ctx), "9 details");
+    for (int rc = 0; rc < NLCMD_RC_COUNT; rc++) {
+        const nsv_words_t *w = nsv_rc_words((nlcmd_rc_t)rc);
+
+        CHECK(strstr(w->happened, "Details") == NULL && strstr(w->meaning, "Details") == NULL &&
+              strstr(w->next, "Details") == NULL,
+              "the words of a result code do not name the Details button");
+    }
+    CHECK(strstr(nsv_rc_words(NLCMD_E_OTHER_CHAIN)->next, "another folder") == NULL &&
+          strstr(nsv_rc_words(NLCMD_E_OTHER_CHAIN)->next, "Do not delete the folder") != NULL,
+          "no advice to use another folder (the window has one)");
+    node_facts(&f);
+    f.run_failed = 1;
+    f.run_rc = NLCMD_E_ATTACK_LOCK;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "Copy for support") != NULL && has_button(&v, NSV_ACT_DETAILS, 1),
+          "a start that failed with a lock: the way to the text is named, Details is there");
+    scan_view(&v);
+    f.run_rc = NLCMD_E_LIGHT;
+    nsv_compute(&f, &v);
+    CHECK(has_button(&v, NSV_ACT_DETAILS, 1), "E_LIGHT likewise");
+    scan_view(&v);
+    f.run_rc = NLCMD_E_START;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "Copy for support") == NULL, "another failure does not name it");
+
+    /* 10: smaller sentences */
+    snprintf(g_ctx, sizeof(g_ctx), "10 words");
+    node_facts(&f);
+    f.registered = 0;
+    f.port_ok = 1;
+    f.signed_before = 1;
+    f.consent_signed = 1;
+    f.consent_page = 1;
+    f.page_served = 1;
+    nsv_compute(&f, &v);
+    CHECK(strstr(v.sub, "The answer was sent to your wallet.") != NULL &&
+          strstr(v.sub, "the node goes on by itself when your wallet has registered it") != NULL &&
+          strstr(v.sub, "starts your node") == NULL, "the page was fetched: 'sent'");
+    f.page_served = 0;
+    nsv_compute(&f, &v);
+    CHECK(strstr(v.sub, "was sent") == NULL && strstr(v.sub, "Copy the text") != NULL,
+          "the page was not fetched: no 'sent', the way is 'Copy the text'");
+    f.consent_page = 0;
+    f.page_served = 1;
+    nsv_compute(&f, &v);
+    CHECK(strstr(v.sub, "was sent") == NULL, "no page made: no 'sent'");
+    node_facts(&f);
+    f.registered = 0;
+    f.key_passed = 1;
+    f.check_busy = 1;
+    nsv_compute(&f, &v);
+    CHECK(strstr(v.sub, "takes up to 3 minutes") != NULL, "the check: up to 3 minutes (limit 150 s)");
+
+    /* 16: a request that comes while one is being answered */
+    snprintf(g_ctx, sizeof(g_ctx), "16 link");
+    {
+        static const char c1[] = "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12";
+        static const char c2[] = "cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34cd34";
+
+        CHECK(nsv_link_during_consent(OWNER, c1, OWNER, c1) == NSV_LINK_NEW_TOKEN,
+              "the same wallet and chain: the new token replaces the old");
+        CHECK(nsv_link_during_consent(OWNER, c1, OWNER, c2) == NSV_LINK_BUSY,
+              "another chain: the note");
+        CHECK(nsv_link_during_consent(OWNER, c1, c1 /* any other text */, c1) == NSV_LINK_BUSY,
+              "another wallet: the note");
+        CHECK(nsv_link_during_consent("", c1, OWNER, c1) == NSV_LINK_BUSY,
+              "no wallet known for the first one: the note, never a replacement");
+        CHECK(nsv_link_during_consent(NULL, c1, OWNER, c1) == NSV_LINK_BUSY &&
+              nsv_link_during_consent(OWNER, NULL, OWNER, c1) == NSV_LINK_BUSY &&
+              nsv_link_during_consent(OWNER, c1, NULL, c1) == NSV_LINK_BUSY &&
+              nsv_link_during_consent(OWNER, c1, OWNER, NULL) == NSV_LINK_BUSY,
+              "a missing text is a note");
+    }
+    node_facts(&f);
+    f.registered = 0;
+    f.port_ok = 1;
+    f.consent_busy = 1;
+    f.link_have = 1;
+    f.link_unix = NOW - 20;
+    f.link_note = NSV_NOTE_BUSY;
+    f.link_note_unix = NOW - 3;
+    nsv_compute(&f, &v);
+    CHECK(strcmp(v.title, "Checking and signing") == 0 &&
+          strstr(v.note, "another wallet") != NULL && !v.note_bad,
+          "the note about the other request, on the screen of the first");
+    scan_view(&v);
+
+    /* 14: a new key forgets the four remembered steps */
+    snprintf(g_ctx, sizeof(g_ctx), "14 memory");
+    {
+        nsv_memory_t m = { 1, 1, 1, 1 };
+
+        nsv_memory_after_init(0, &m);
+        CHECK(m.key_ticked && m.key_passed && m.registered && m.signed_,
+              "an init that found the old key keeps what was remembered");
+        nsv_memory_after_init(1, &m);
+        CHECK(!m.key_ticked && !m.key_passed && !m.registered && !m.signed_,
+              "a new key: the tick, Continue, registered and signed start from nothing");
+        nsv_facts_init(&f);
+        f.now = NOW;
+        f.set_up = 1;
+        f.key_confirmed = m.key_ticked;
+        f.key_passed = m.key_passed;
+        f.registered = m.registered;
+        f.signed_before = m.signed_;
+        nsv_compute(&f, &v);
+        CHECK(v.screen == NSV_SCREEN_KEY && has_button(&v, NSV_ACT_CONTINUE_KEY, 0),
+              "so the copy step is shown, with Continue off");
+    }
+}
+
 int main(void)
 {
     t_start_rule_and_screens();
@@ -793,7 +1209,11 @@ int main(void)
     t_all_states();
     t_order();
     t_hours();
+    t_grace();
     t_helpers();
+    t_second_check();
+    snprintf(g_ctx, sizeof(g_ctx), "details way");
+    CHECK(g_details_hits == 0, "every sentence that names Copy for support is on a screen with Details");
     snprintf(g_ctx, sizeof(g_ctx), "banned words");
     CHECK(g_banned_hits == 0, "no text names a command, an option or a log file");
     printf("test_storage_view: %d checks, %d failed\n", g_checks, g_failed);

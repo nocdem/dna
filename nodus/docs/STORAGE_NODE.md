@@ -433,7 +433,8 @@ conflict between Nodus computers and serves nothing …" (stop the program and l
 need (the bond of 100 000 NODUS, 50 GB free on the drive, your router, a computer that stays on);
 copy the folder `identity` to a USB stick and tick the box (the program does not go on before);
 open the port (it shows the four values for the router, this computer's address and the router's
-page, and asks four Nodus nodes to connect back; the helpers answer a new visitor once a minute,
+page, and asks every Nodus node it is connected to to connect back, four of which must agree on
+the verdict; the helpers answer a new visitor once a minute,
 so "Check again" waits and says how long; after a second closed result it names the two causes it
 cannot tell apart: the Windows firewall and a provider that shares one address); connect the
 wallet; then the everyday screen. Closing the window keeps the program in the tray (green, yellow,
@@ -452,25 +453,58 @@ red); "Stop and exit" says that nothing is paid while the program is off. The wo
   "Paste the code from Nodus Connect" takes the line `nodus-consent-v1:storage:...` and shows the
   signed text with Copy. Only `from=connect` links are accepted.
 - **A closed port, in hours.** The window computes the time from when the port closed (computed
-  from 4.7 s a block, not measured): the files go to other nodes about 4 epochs (3384 s each) after
-  the port closed; the way back to pay is 4 + 12 epochs plus one epoch for every file assigned
-  (70 epochs, about 66 hours, for 54 files). "Check again" on a running node stops the node for the
+  from 4.7 s a block, not measured). That time belongs to the node, not to one run of it: it
+  starts at the first "closed" seen after "open" (or the first ever), ends only when the port is
+  seen open, and is kept in the status file (`closed_since`), so a "Check again", a restart of
+  the program or a computer that was off does not start the count again; a computer that was off
+  is as bad as a closed port and the old time stands until the port is seen open. What is SURE
+  after the port closed is 2.5 epochs (3384 s each, 8460 s, 2 hours 21 minutes): three failed
+  epochs in a row decide, and the last dial of an epoch starts 360 blocks (half an epoch) after
+  its start (plan 5.8 "Queue and capacity"). So the window says "Open the port again within about
+  X, or your files go to other nodes", X being 2.5 epochs minus the time closed, and after that
+  "Your files are probably being given to other nodes". The way back to pay is 4 + 12 epochs plus
+  one epoch for every file assigned (70 epochs, about 66 hours, for 54 files). A node that has
+  left the network (released) never shows the closed-port screen: the test of the port comes after
+  the released states. "Check again" on a running node stops the node for the
   check (the check and the running node hold the same lock) and starts it again; the running node
   finds an open port by itself.
 - **When the node runs.** One rule (`nsv_node_should_start` in `tools/nodus_storage_view.c`,
   tested on Linux), asked after every finished job and once a second: the computer is set up, it is
   registered or a consent was signed (remembered until the wallet has registered it, so a program
   or computer that is closed in between starts the node again and shows "Finish in Nodus Connect"
-  instead of the port step), the program is not quitting, no failed start waits for the user's "Try
-  again", no job runs, no check or consent waits for the node to stop, and no node object exists. A
-  cancelled Windows shutdown, a finished check and "This computer is already registered" (window
-  state lost: the node is then taken as registered) are covered by it. Signing while the own node
-  runs stops the node first, as the check does (both need the folder's lock). A link that comes to a
-  registered computer is dropped with a note; nothing is signed.
+  instead of the port step), the program is not quitting, Windows is not shutting down, no failed
+  start waits for the user's "Try again", no job runs, no check or consent waits for the node to
+  stop, and no node object exists. "Windows is shutting down" is set at every
+  `WM_QUERYENDSESSION` (also while a start runs), cleared by `WM_ENDSESSION` with FALSE (the
+  shutdown was cancelled: the node that was stopped for it ends without a failure on the screen
+  and the rule starts it again) and never cleared after TRUE. A cancelled Windows shutdown, a
+  finished check and "This computer is already registered" (window state lost: the node is then
+  taken as registered) are covered by it. Signing while the own node runs stops the node first, as
+  the check does (both need the folder's lock). "Stop and exit" while a check or a consent waits for
+  the node to stop drops the wait: neither one starts, and a consent that ends then goes to no
+  browser; the window says "Stopping your node. This takes a few seconds." A failed start of a
+  computer that is signed but not registered shows "Try again" on every screen it can land on. A
+  link that comes to a registered computer is dropped with a note; nothing is signed. A link that
+  comes while a consent is being made from the same wallet on the same chain replaces the token of
+  the older one (the answer fits the newest request in the browser); from another wallet it gets a
+  note that the first request is still being answered.
+- **A node that has left.** The chain says "not registered" (`nlcmd_registered_of`) for a node in
+  the state RELEASED_OUT as for a new one, so the window forgets its remembered registration, keeps
+  the files and shows "Your node has left the network" with "Connect your wallet again": that goes
+  to the wallet step as for a new computer, and a link from the wallet works as for a new
+  computer. The same screen never shows the closed-port hours (a node that has left is not paid
+  anyway).
 - **What is written.** `window.state` in the folder (the tick, "Continue", registered, signed, the
-  "Start with Windows" choice, the first balloon), replaced as a whole; the same `storage.log` as above;
-  the registry keys `HKCU\Software\Classes\nodus-storage` and, with "Start with Windows", the value
-  "Nodus Storage" in `HKCU\...\Run`. Nothing else outside the folder.
+  "Start with Windows" choice, the first balloon), replaced as a whole; a key that is made new
+  starts its steps from nothing (the copy step is never skipped for a new key; the "Start with
+  Windows" choice stays); the same `storage.log` as above; the registry keys `HKCU\Software\Classes\nodus-storage` (its command is
+  `"<program>" --link "%1"`: with `--link` first the program reads exactly the one argument after it
+  as the link and looks at no option; a link without `--link` is taken only when it is the only
+  argument) and, with "Start with Windows", the value "Nodus Storage" in `HKCU\...\Run`, which is
+  switched on (unless the user switched it off) when the consent is signed and whose path is
+  brought up to date at every start. Nothing else outside the folder. System libraries are loaded
+  from the system folder only (the program's `DependentLoadFlags` is 0x800, and `dwmapi.dll` is
+  loaded with `LOAD_LIBRARY_SEARCH_SYSTEM32`).
 - **Test and screens.** `nodus-storage.exe --self-test-screens <folder>` paints every state with
   sample facts into BMP files and ends (a test only: no registry, tray or network). The icon
   `tools/nodus-storage.ico` is made from `web-wallet/public/assets/nodus-mark.svg` with
@@ -494,7 +528,15 @@ above (53 older files) is therefore about 50 hours. Segments published after the
 not counted: the program already holds them as it downloads the newest blocks, and the chain
 gives no grace for them. Rewards then accrue to the owner wallet and are paid on paydays (every
 17 280 blocks). The time depends on the number of storage nodes and is computed here, not
-measured.
+measured. The window does not guess it from the number of files: while the chain itself says the
+node is in grace (its own verified row of the storage set carries `grace_until`, a block height,
+`src/storage/nodus_storage_assign.h`), it says "Pay starts in about X" with X = (`grace_until` -
+the last verified block) x 4.7 s, and it says nothing about pay when the grace is over or is not
+known.
+
+When the disk is full the window says what the node does: the files that are complete go on
+working, new ones cannot be stored, and a node is not paid for a file it was given and does not
+hold; it shows the free space of the drive.
 
 ### What a closed port costs
 

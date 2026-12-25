@@ -68,7 +68,10 @@
  *  nlcmd_run_start       any thread; returns at once after it started the two
  *                        threads of the role (or says why not). The directory
  *                        lock is held until nlcmd_run_free. Events come from
- *                        the CHAIN thread.
+ *                        the CHAIN thread. Before the threads exist it reads
+ *                        the last status file once (one small file, under the
+ *                        lock it holds) for the time the port has been closed;
+ *                        no other file, no network.
  *  nlcmd_run_stop        any thread, any number of times, never blocks.
  *  nlcmd_run_state       any thread, never blocks; copies the state.
  *  nlcmd_run_wait        one thread; blocks until both threads ended: at most
@@ -247,7 +250,20 @@ typedef struct {
     uint32_t  pid;
     int       state;            /* nls_state_t                               */
     int       port;             /* 0 not known, 1 open, 2 closed             */
-    int64_t   port_since_unix;
+    int64_t   port_since_unix;  /* when `port` last changed (a run's own)    */
+    int64_t   closed_since_unix;/* 0 = the port is not closed. THE time a port
+                                 * has been closed: it belongs to the node, not
+                                 * to one run. It starts at the first "closed"
+                                 * seen while it was 0 and ends only with "open"
+                                 * (nlcmd_closed_since_next); "not known" in
+                                 * between keeps it. A new run starts from the
+                                 * last status file's value, so a restart of the
+                                 * program, or a computer that was off, does not
+                                 * start the count again                      */
+    uint64_t  grace_until;      /* the block height the chain gives as the end
+                                 * of this node's grace (its own verified row
+                                 * of set(H), K9), 0 = none or not known: pay
+                                 * starts when the chain passes it            */
     char      address[64];      /* "ip:port" the others saw, "" = none       */
     uint32_t  files_held, files_assigned;
     uint64_t  downloading;      /* segment number, 0 = none                  */
@@ -264,6 +280,11 @@ typedef struct {
 
 /** One sentence: what to do now (or what is going on), for a state. */
 void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap);
+
+/** The rule of nlcmd_state_t.closed_since_unix: the value after a verdict.
+ *  port 2 (closed): `prev` when it is set, else `now`; port 1 (open): 0 (the
+ *  only thing that ends it); port 0 (not known): `prev`. */
+int64_t nlcmd_closed_since_next(int64_t prev, int port, int64_t now);
 
 /* ── 1. the actions ──────────────────────────────────────────────────── */
 

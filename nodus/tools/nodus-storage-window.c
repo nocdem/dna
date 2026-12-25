@@ -10,13 +10,18 @@
  * ── SHAPE ────────────────────────────────────────────────────────────────
  *  - One window, one tray icon. Closing the window hides it; the program goes
  *    on (first time: one balloon that says so). "Stop and exit" asks once.
- *  - The window thread never blocks. Every nlcmd_* call that can block runs in
- *    a worker thread (a "job"); the answer comes back by PostMessage with a
+ *  - The window thread does not block, with TWO places where it waits on
+ *    purpose because the process ends there: WM_ENDSESSION(TRUE) (Windows has
+ *    ended the session) and WM_DESTROY (the end of the program), each stops a
+ *    node that is still there and waits for it (nlcmd_run_wait, at most
+ *    NLCMD_STOP_MAX_S). Everywhere else every nlcmd_* call that can block runs
+ *    in a worker thread (a "job"); the answer comes back by PostMessage with a
  *    heap object that the window thread frees. Only one network job at a time
  *    (init / check / consent / run start / run stop); the view disables the
  *    buttons while one runs. nlcmd_run_state is read once a second on the
  *    window thread (it never blocks); the run object is never touched by the
- *    window thread once a stop job has it.
+ *    window thread once a stop job has it. After DestroyWindow nothing uses
+ *    the window any more (A.destroyed): a job that ends then is only freed.
  *  - Each network action gets its OWN stop flag (the header of the cmd layer
  *    asks for it); the running node has one more (A.run_stop), set at once by
  *    WM_QUERYENDSESSION.
@@ -26,9 +31,15 @@
  *    both are untrusted.
  *  - The link scheme nodus-storage: is registered under HKCU\Software\Classes
  *    at every start (the path of the program may have changed); only that one
- *    key of this program is written. "Start with Windows" is the value
- *    "Nodus Storage" of HKCU\...\Run: on when the node is registered unless the
- *    user switched it off (then the choice is remembered).
+ *    key of this program is written. Its command is `"<exe>" --link "%1"`:
+ *    with --link as the FIRST argument the program reads exactly the one
+ *    argument that follows as the link and looks at no option at all, so a
+ *    caller that hands over raw quotes cannot add one; a link without --link
+ *    is taken only when it is the only argument. "Start with Windows" is the
+ *    value "Nodus Storage" of HKCU\...\Run: on when the consent is signed (or
+ *    the node is registered) unless the user switched it off (then the choice
+ *    is remembered); when it is on its path is brought up to date at every
+ *    start, as the link's is.
  *  - The answer to Nodus Connect (contract 3): a listener on 127.0.0.1 only, a
  *    port the system picks, ONE random path, GET and Host judged by
  *    nsl_request_judge; anything else is 404 and does not use the page up; it
@@ -159,6 +170,8 @@ typedef enum {
 
 typedef struct job {
     job_kind_t       kind;
+    HWND             notify;            /* the window that gets the answer; a copy,
+                                         * so a worker never reads A.hwnd       */
     nlcmd_cfg_t      cfg;
     _Atomic int      stop;
     nlcmd_rc_t       rc;
@@ -189,6 +202,7 @@ static struct {
     HFONT         font[F_COUNT];
     int           dpi;
     int           start_hidden, quitting, tray_on;
+    int           destroyed;        /* DestroyWindow ran: nothing uses the window */
     int           last_tray_colour;
     char          last_tray_tip[160];
 
@@ -221,6 +235,8 @@ static struct {
     int           link_note;
     int64_t       link_note_unix;
     int           consent_failed, consent_signed, consent_page;
+    int           page_served;      /* the browser really fetched the page      */
+    int           wallet_again;     /* "Connect your wallet again" was pressed  */
     nlcmd_rc_t    consent_rc;
     char         *consent_text;
     size_t        consent_len;
@@ -232,7 +248,11 @@ static struct {
     int           details_open, pending_check, pending_consent;
     char          pending_code[NSL_CODE_MAX];
     int           ended_self;       /* the stop job frees a node that ended itself */
-    int           session_stopped;  /* WM_QUERYENDSESSION stopped the node         */
+    int           session_ending;   /* Windows is shutting down (WM_QUERYENDSESSION
+                                     * until WM_ENDSESSION(FALSE); after TRUE for
+                                     * good): the rule starts nothing meanwhile   */
+    int           session_stopped;  /* the node (or the start of it) was stopped
+                                     * for the shutdown: its end is no failure    */
     int           dpi_native;       /* the monitor's own dpi; A.dpi may be lower   */
     job_t        *cur, *page;
     uint64_t      free_bytes, used_bytes;
@@ -755,7 +775,9 @@ static void scheme_register(void)
     wchar_t exe[MAX_PATH], cmd[MAX_PATH + 16], icon[MAX_PATH + 16];
 
     if (GetModuleFileNameW(NULL, exe, MAX_PATH) == 0) return;
-    _snwprintf(cmd, sizeof(cmd) / sizeof(cmd[0]), L"\"%ls\" \"%%1\"", exe);
+    /* --link first: the program reads the ONE argument after it as the link and
+     * no option at all (see WinMain) */
+    _snwprintf(cmd, sizeof(cmd) / sizeof(cmd[0]), L"\"%ls\" --link \"%%1\"", exe);
     _snwprintf(icon, sizeof(icon) / sizeof(icon[0]), L"\"%ls\",0", exe);
     reg_set_sz(SCHEME_KEY, NULL, L"URL:Nodus Storage");
     reg_set_sz(SCHEME_KEY, L"URL Protocol", L"");
@@ -787,6 +809,24 @@ static void autostart_apply(int on)
             RegCloseKey(k);
         }
     }
+}
+
+/* "Start with Windows" is on: its path is brought up to date, as the link's is
+ * (the program may have been unpacked in another place). */
+static void autostart_refresh(void)
+{
+    if (autostart_is_on()) autostart_apply(1);
+}
+
+/* The default of "Start with Windows": on, unless the user switched it off
+ * (then s_autostart is 0). Called when a consent is signed and when the node is
+ * registered, so a restart of the computer between the two does not leave the
+ * node off. */
+static void autostart_default_on(void)
+{
+    if (A.s_autostart >= 0) return;
+    A.s_autostart = 1;
+    autostart_apply(1);
 }
 
 static void state_path(wchar_t *out, size_t cap, const char *suffix)
@@ -824,12 +864,13 @@ static void settings_load(void)
     fclose(f);
 }
 
-static void settings_save(void)
+/* window.state as a whole, whether or not the computer is set up (a folder that
+ * does not exist yet gets no file: nothing to forget there) */
+static void settings_write(void)
 {
     wchar_t p[1300], t[1310];
     FILE   *f;
 
-    if (!A.set_up) return;
     state_path(p, sizeof(p) / sizeof(p[0]), "");
     state_path(t, sizeof(t) / sizeof(t[0]), ".tmp");
     if (p[0] == L'\0') return;
@@ -840,6 +881,27 @@ static void settings_save(void)
             A.s_key_ticked, A.s_key_passed, A.s_registered, A.s_autostart,
             A.s_balloon, A.s_signed);
     if (fclose(f) == 0) MoveFileExW(t, p, MOVEFILE_REPLACE_EXISTING);
+}
+
+static void settings_save(void)
+{
+    if (A.set_up) settings_write();
+}
+
+/* what window.state remembers about the steps, as a value, and back */
+static nsv_memory_t memory_get(void)
+{
+    nsv_memory_t m;
+
+    m.key_ticked = A.s_key_ticked; m.key_passed = A.s_key_passed;
+    m.registered = A.s_registered; m.signed_ = A.s_signed;
+    return m;
+}
+
+static void memory_set(const nsv_memory_t *m)
+{
+    A.s_key_ticked = m->key_ticked; A.s_key_passed = m->key_passed;
+    A.s_registered = m->registered; A.s_signed = m->signed_;
 }
 
 static uint64_t dir_size(const wchar_t *dir, int depth)
@@ -1027,6 +1089,9 @@ static void build_facts(void)
     f->consent_rc = A.consent_rc;
     f->consent_signed = A.consent_signed;
     f->consent_page = A.consent_page;
+    f->page_served = A.page_served;
+    f->wallet_again = A.wallet_again;
+    f->quitting = A.quitting;
 
     f->registered = A.s_registered;
     f->run_busy = A.cur != NULL && (A.cur->kind == J_RUN_START || A.cur->kind == J_RUN_STOP);
@@ -1166,6 +1231,7 @@ static void refresh(void)
     HDC      dc;
     int      changed, new_screen;
 
+    if (A.destroyed) return;            /* nothing uses a window that is gone */
     build_facts();
     nsv_compute(&A.f, &A.v);
     changed = !A.v_have || memcmp(&A.v, &A.v_drawn, sizeof(A.v)) != 0;
@@ -1182,7 +1248,9 @@ static void refresh(void)
         window_fit(lo.height);
         controls_place(&lo, new_screen);
         snprintf(c8, sizeof(c8), "Nodus Storage - %s", A.v.title);
-        wt = wide_of(c8);
+        /* while the program stops for good the caption that request_exit set
+         * ("Stopping your node. This takes a few seconds.") stays */
+        wt = A.quitting ? NULL : wide_of(c8);
         if (wt != NULL) {
             _snwprintf(cap, sizeof(cap) / sizeof(cap[0]), L"%ls", wt);
             free(wt);
@@ -1202,7 +1270,7 @@ static void tray_update(void)
     NOTIFYICONDATAW nid;
     wchar_t        *tip;
 
-    if (A.hwnd == NULL) return;
+    if (A.hwnd == NULL || A.destroyed) return;
     if (A.tray_on && A.last_tray_colour == (int)A.v.tray &&
         strcmp(A.last_tray_tip, A.v.tray_tip) == 0) return;
     memset(&nid, 0, sizeof(nid));
@@ -1252,7 +1320,7 @@ static void tray_balloon(void)
 
 static void show_front(void)
 {
-    if (A.hwnd == NULL) return;
+    if (A.hwnd == NULL || A.destroyed) return;
     if (IsIconic(A.hwnd)) ShowWindow(A.hwnd, SW_RESTORE);
     else ShowWindow(A.hwnd, SW_SHOW);
     SetForegroundWindow(A.hwnd);
@@ -1371,7 +1439,7 @@ static DWORD WINAPI job_main(LPVOID p)
         serve_loop(j);
         break;
     }
-    PostMessageW(A.hwnd, WM_APP_JOB, 0, (LPARAM)j);
+    PostMessageW(j->notify, WM_APP_JOB, 0, (LPARAM)j);
     return 0;
 }
 
@@ -1381,6 +1449,7 @@ static job_t *job_new(job_kind_t kind)
 
     if (j == NULL) return NULL;
     j->kind = kind;
+    j->notify = A.hwnd;
     j->cfg = A.cfg;
     j->cfg.on_event = NULL;
     j->cfg.event_user = NULL;
@@ -1434,6 +1503,7 @@ static void maybe_start(void)
     g.registered = A.s_registered;
     g.signed_ = A.s_signed;
     g.quitting = A.quitting;
+    g.session_ending = A.session_ending;
     g.start_failed = A.run_failed;
     g.job_running = A.cur != NULL;
     g.pending = A.pending_check || A.pending_consent;
@@ -1558,12 +1628,10 @@ static void registered_set(int on)
 {
     if (A.s_registered == on) return;
     A.s_registered = on;
-    if (on && A.s_autostart < 0) {
-        A.s_autostart = 1;
-        autostart_apply(1);
-    }
+    if (on) autostart_default_on();
     if (on) {
         A.consent_signed = 0; A.link_have = 0; A.consent_page = 0;
+        A.page_served = 0; A.wallet_again = 0;
         A.s_signed = 0;                 /* the wallet has done its part */
     }
     settings_save();
@@ -1579,6 +1647,14 @@ static void job_done(job_t *j)
             A.init_failed = 0;
             nlcmd_log_open(A.data_dir);
             settings_load();
+            {   /* a key that was made just now belongs to no earlier answer: the
+                 * copy step, Continue, registered and signed start from
+                 * nothing. An init that found the old key keeps them. */
+                nsv_memory_t m = memory_get();
+
+                nsv_memory_after_init(j->init.key_created, &m);
+                memory_set(&m);
+            }
             settings_save();
             net_info();
             disk_job();
@@ -1612,11 +1688,17 @@ static void job_done(job_t *j)
             A.consent_signed = 1;
             A.consent_failed = 0;
             A.consent_page = 0;
-            if (!A.paste_mode && A.link.token[0] &&
+            A.page_served = 0;
+            /* the program is stopping for good: nothing more goes to the
+             * browser (the text stays in the window for "Copy") */
+            if (!A.quitting && !A.paste_mode && A.link.token[0] &&
                 page_start(A.link.token, A.consent_text, A.consent_len) == 0)
                 A.consent_page = 1;
             A.link_have = 0;
             A.s_signed = 1;             /* remembered until the wallet registered */
+            /* the node must come back after a restart of the computer between
+             * the consent and the wallet's confirmation */
+            autostart_default_on();
             settings_save();
         } else if (j->rc == NLCMD_E_ALREADY_REGISTERED) {
             registered_set(1);          /* a lost window.state: the chain knows */
@@ -1640,6 +1722,8 @@ static void job_done(job_t *j)
         if (j->run != NULL) {
             A.run = j->run;
             A.run_failed = 0;
+        } else if (A.session_stopped && j->rc == NLCMD_STOPPED) {
+            A.session_stopped = 0;      /* the start that the shutdown stopped */
         } else {
             A.run_failed = 1;
             A.run_rc = j->rc;
@@ -1660,7 +1744,10 @@ static void job_done(job_t *j)
             A.run_rc = j->rc;
         }
         A.session_stopped = 0;          /* a cancelled shutdown: the rule restarts it */
-        if (A.pending_check) {
+        if (A.quitting) {               /* the program ends: neither one starts */
+            A.pending_check = 0;
+            A.pending_consent = 0;
+        } else if (A.pending_check) {
             A.pending_check = 0;
             check_start();
         } else if (A.pending_consent) {
@@ -1677,12 +1764,14 @@ static void job_done(job_t *j)
         break;
     case J_PAGE:
         A.page = NULL;
+        A.page_served = j->served;      /* the sentence says "sent" only if it was */
         free(j->response);
         break;
     }
     free(j->text);
     free(j);
     if (A.quitting) quit_step();
+    if (A.destroyed) return;            /* quit_step destroyed the window */
     maybe_start();
     refresh();
 }
@@ -1712,7 +1801,21 @@ static void handle_link_text(const char *u8)
         return;
     }
     if ((A.cur != NULL && A.cur->kind == J_CONSENT) || A.pending_consent) {
+        /* a request is being answered. The same wallet on the same chain has
+         * pressed "Connect to this computer" again: its newest token is the one
+         * the browser waits for, so the answer must carry that one (the page is
+         * made when the signing ends, from A.link.token). Another wallet: the
+         * first request goes on and the user is told. */
+        if (nsv_link_during_consent(A.link.owner_hex, A.link.chain_hex,
+                                    l.owner_hex, l.chain_hex) == NSV_LINK_NEW_TOKEN) {
+            memcpy(A.link.token, l.token, sizeof(A.link.token));
+            A.paste_mode = 0;           /* a browser request exists now */
+        } else {
+            A.link_note = NSV_NOTE_BUSY;
+            A.link_note_unix = now_s();
+        }
         show_front();
+        refresh();
         return;
     }
     A.link = l;
@@ -1723,6 +1826,7 @@ static void handle_link_text(const char *u8)
     A.consent_failed = 0;
     A.consent_signed = 0;
     A.link_note = 0;
+    A.page_served = 0;
     show_front();
     refresh();
 }
@@ -1763,6 +1867,10 @@ static void request_exit(void)
     if (A.quitting) return;
     if (!confirm_exit()) return;
     A.quitting = 1;
+    /* a check or a consent that waits for the node to stop is dropped: the
+     * program ends, neither one is started (job_done does not start them) */
+    A.pending_check = 0;
+    A.pending_consent = 0;
     atomic_store(&A.run_stop, 1);        /* a node that is being started hears this */
     if (A.page != NULL) atomic_store(&A.page->stop, 1);
     if (A.cur != NULL) atomic_store(&A.cur->stop, 1);
@@ -1772,6 +1880,7 @@ static void request_exit(void)
         if (w != NULL) { SetWindowTextW(A.hwnd, w); free(w); }
     }
     show_front();
+    refresh();                           /* "Stopping your node", at once */
     quit_step();
 }
 
@@ -1821,7 +1930,25 @@ static void do_action(nsv_act_t act)
     case NSV_ACT_SET_UP:
         if (A.cur != NULL) break;
         A.init_failed = 0;
+        if (nlcmd_key_folder_state(A.identity_dir) == 0) {
+            /* no key at all, so init will make a new one: what window.state
+             * remembers belongs to an older key and is forgotten BEFORE the key
+             * is written (a program that is killed between the two would
+             * otherwise meet the old answers at its next start and skip the copy
+             * step of the new key). The choices that belong to the computer
+             * ("Start with Windows", the balloon) are read first and stay. */
+            nsv_memory_t m;
+
+            settings_load();
+            m = memory_get();
+            nsv_memory_after_init(1, &m);
+            memory_set(&m);
+            settings_write();
+        }
         if (net_job(J_INIT, NULL) != 0) { A.init_failed = 1; A.init_rc = NLCMD_E_ARGS; }
+        break;
+    case NSV_ACT_RECONNECT:
+        A.wallet_again = 1;
         break;
     case NSV_ACT_OPEN_KEY_FOLDER:
         shell_open(A.identity_dir);
@@ -1943,7 +2070,7 @@ static void on_second(void)
             /* frees it; says why it ended. A node that ended because the
              * shutdown that was then cancelled stopped it is no failure: the
              * rule below starts it again. */
-            A.ended_self = !A.session_stopped;
+            A.ended_self = nsv_ended_is_failure(A.quitting, A.session_stopped);
             if (run_stop_job() != 0) A.ended_self = 0;
         } else {
             nlcmd_state_t st;
@@ -1952,8 +2079,13 @@ static void on_second(void)
             A.run_state = st;
             A.run_valid = st.valid;
             if (st.valid) {
-                if (nlcmd_registered_of((nls_state_t)st.state) == 1) registered_set(1);
-                else if (st.state == NLS_ST_NOT_REGISTERED && A.s_registered) {
+                int reg = nlcmd_registered_of((nls_state_t)st.state);
+
+                if (reg == 1) registered_set(1);
+                else if (reg == 0 && A.s_registered) {
+                    /* NOT_REGISTERED, and a node that has left (RELEASED_OUT):
+                     * the chain says it is not registered, the files stay, and
+                     * the screen offers the way to register again */
                     registered_set(0);
                     A.port_ok = st.port == 1;
                 }
@@ -2045,7 +2177,9 @@ out:
 static void dark_title(HWND hwnd)
 {
     typedef HRESULT (WINAPI *set_attr_fn)(HWND, DWORD, LPCVOID, DWORD);
-    HMODULE     dm = LoadLibraryW(L"dwmapi.dll");
+    /* a system library only from the system folder, never from the folder of
+     * the program or the current folder */
+    HMODULE     dm = LoadLibraryExW(L"dwmapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     set_attr_fn fn = dm ? (set_attr_fn)(void *)GetProcAddress(dm, "DwmSetWindowAttribute") : NULL;
     BOOL        on = TRUE;
 
@@ -2053,6 +2187,7 @@ static void dark_title(HWND hwnd)
         fn(hwnd, 20, &on, sizeof(on));        /* DWMWA_USE_IMMERSIVE_DARK_MODE */
         fn(hwnd, 19, &on, sizeof(on));        /* the same, before Windows 10 20H1 */
     }
+    if (dm != NULL) FreeLibrary(dm);
 }
 
 static void controls_create(HWND hwnd)
@@ -2160,14 +2295,29 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         refresh();
         return 0;
     case WM_QUERYENDSESSION:
+        /* in EVERY case the session is marked as ending (also while a start
+         * job runs): the rule starts nothing until WM_ENDSESSION says whether
+         * it really ends. A node that exists, or is being started (it hears
+         * the stop flag), is stopped for the shutdown and its end is no
+         * failure. */
+        A.session_ending = 1;
         atomic_store(&A.run_stop, 1);
-        if (A.run != NULL) { A.session_stopped = 1; nlcmd_run_stop(A.run); }
+        if (A.run != NULL || (A.cur != NULL && A.cur->kind == J_RUN_START))
+            A.session_stopped = 1;
+        if (A.run != NULL) nlcmd_run_stop(A.run);
         return TRUE;
     case WM_ENDSESSION:
-        /* wp FALSE: the shutdown was cancelled. The node that was stopped for
-         * it ends and is freed by on_second (no failure: session_stopped), and
-         * the rule starts it again. */
-        if (wp && A.run != NULL) {
+        /* wp FALSE: the shutdown was cancelled. The state "session ending" ends;
+         * the node that was stopped for it ends and is freed by on_second (no
+         * failure: session_stopped), and the rule starts it again. wp TRUE: the
+         * session is over: session_ending stays for good, so nothing is
+         * started any more. */
+        if (!wp) {
+            A.session_ending = 0;
+            return 0;
+        }
+        A.session_ending = 1;
+        if (A.run != NULL) {
             nlcmd_run_stop(A.run);
             (void)nlcmd_run_wait(A.run);
             nlcmd_run_free(A.run);
@@ -2192,6 +2342,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             nlcmd_run_free(A.run);
             A.run = NULL;
         }
+        A.destroyed = 1;                           /* nothing uses the window now */
         PostQuitMessage(0);
         return 0;
     default:
@@ -2267,7 +2418,7 @@ static const char *sample_facts(int i, nsv_facts_t *f)
     case 11: f->set_up = f->key_confirmed = f->key_passed = f->port_ok = 1; f->consent_busy = 1;
              return "wallet-signing";
     case 12: f->set_up = f->key_confirmed = f->key_passed = f->port_ok = 1; f->consent_signed = 1;
-             f->consent_page = 1; return "wallet-go-back";
+             f->consent_page = 1; f->page_served = 1; return "wallet-go-back";
     case 13: f->set_up = f->key_confirmed = f->key_passed = f->port_ok = 1; f->paste_open = 1;
              return "wallet-paste";
     case 14: f->set_up = f->key_confirmed = f->key_passed = f->port_ok = 1; f->consent_failed = 1;
@@ -2275,8 +2426,10 @@ static const char *sample_facts(int i, nsv_facts_t *f)
     case 15: sample_node(f); f->run.files_held = 31; return "getting-files";
     case 16: sample_node(f); return "working";
     case 17: sample_node(f); f->details_open = 1; return "details";
-    case 18: sample_node(f); f->run.port = 2; f->run.port_since_unix = f->now - 2100; return "port-closed-35min";
-    case 19: sample_node(f); f->run.port = 2; f->run.port_since_unix = f->now - 5 * 3600; return "port-closed-5h";
+    case 18: sample_node(f); f->run.port = 2; f->run.port_since_unix = f->now - 2100;
+             f->run.closed_since_unix = f->now - 2100; return "port-closed-35min";
+    case 19: sample_node(f); f->run.port = 2; f->run.port_since_unix = f->now - 5 * 3600;
+             f->run.closed_since_unix = f->now - 5 * 3600; return "port-closed-5h";
     case 20: sample_node(f); f->run.disk_trouble = 1; return "disk-full";
     case 21: sample_node(f); f->run.no_network = 1; return "no-network";
     case 22: sample_node(f); f->run.update_required = 1; return "update-required";
@@ -2289,9 +2442,24 @@ static const char *sample_facts(int i, nsv_facts_t *f)
     case 29: f->set_up = f->key_confirmed = f->key_passed = 1; f->signed_before = 1;
              return "wallet-finish-after-restart";
     case 30: sample_node(f); f->port_help = 1; f->run.port = 2; f->run.port_since_unix = f->now - 2100;
+             f->run.closed_since_unix = f->now - 2100;
              f->check_have = 1; f->check_rc = NLCMD_NOT_REACHABLE; f->check_n_no_conn = 4;
              f->check_closed_n = 2; snprintf(f->check_address, sizeof(f->check_address), "84.51.2.9:4004");
              return "port-help-registered";
+    case 31: sample_node(f); f->quitting = 1; return "stopping";
+    case 32: sample_node(f); f->registered = 0; f->run.state = NLS_ST_RELEASED_OUT;
+             f->run.port = 2; f->run.closed_since_unix = f->now - 3600;
+             return "released-out-connect-again";
+    case 33: f->set_up = f->key_confirmed = f->key_passed = 1; f->signed_before = 1;
+             f->check_have = 1; f->check_rc = NLCMD_NOT_REACHABLE; f->check_closed_n = 1;
+             f->run_failed = 1; f->run_rc = NLCMD_E_START; return "start-failed-signed-port-closed";
+    case 34: sample_node(f); f->run.files_held = 31; f->run.grace_until = f->run.last_block + 3000;
+             return "getting-files-in-grace";
+    case 35: f->set_up = f->key_confirmed = f->key_passed = f->port_ok = 1; f->consent_busy = 1;
+             f->link_have = 1; f->link_unix = f->now - 20; f->link_note = NSV_NOTE_BUSY;
+             f->link_note_unix = f->now - 5; return "wallet-signing-second-request";
+    case 36: f->set_up = f->key_confirmed = f->key_passed = f->port_ok = 1; f->consent_signed = 1;
+             f->consent_page = 1; f->page_served = 0; return "wallet-go-back-page-not-fetched";
     default: return NULL;
     }
 }
@@ -2536,14 +2704,21 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 
     (void)prev; (void)cmd; (void)show;
     A.inst = inst;
-    for (int i = 1; i < argc; i++) {
-        if (wcscmp(argv[i], L"--self-test-screens") == 0 && i + 1 < argc)
-            return self_test_screens(argv[i + 1]);
-    }
-    for (int i = 1; i < argc; i++) {
-        if (wcscmp(argv[i], L"--tray") == 0) A.start_hidden = 1;
-        else if (argv[i][0] != L'-' && link8[0] == '\0')
-            link_arg(argv[i], link8, sizeof(link8));
+    if (argv != NULL && argc >= 2 && wcscmp(argv[1], L"--link") == 0) {
+        /* what the browser's link command hands over: exactly the one argument
+         * after --link is the link (a refused one gets its note), and no option
+         * is looked at, not even --self-test-screens: a caller that passes raw
+         * quotes inside the link cannot add one */
+        if (argc >= 3) link_arg(argv[2], link8, sizeof(link8));
+    } else {
+        for (int i = 1; i < argc; i++) {
+            if (wcscmp(argv[i], L"--self-test-screens") == 0 && i + 1 < argc)
+                return self_test_screens(argv[i + 1]);
+        }
+        for (int i = 1; i < argc; i++)
+            if (wcscmp(argv[i], L"--tray") == 0) A.start_hidden = 1;
+        /* a link without --link is taken only when it is the only argument */
+        if (argc == 2 && argv[1][0] != L'-') link_arg(argv[1], link8, sizeof(link8));
     }
 
     /* ACCESS_DENIED: the first copy runs with other rights (as administrator)
@@ -2573,6 +2748,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         settings_load();
     }
     scheme_register();
+    autostart_refresh();              /* "Start with Windows": its path too */
     net_info();
     free_space_read();
 

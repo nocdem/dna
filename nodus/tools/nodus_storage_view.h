@@ -28,12 +28,15 @@
  *    drawing;
  *  - one epoch is 720 blocks of about 4.7 s = 3384 s (STORAGE_NODE.md "What a
  *    closed port costs"; the plan's own "4.7 s a block");
- *  - after a port closed: the third failed epoch ends after 3 epochs; the files
- *    go to other nodes; the way back to pay is 4 + 12 epochs + one epoch of
- *    grace for every older file (plan 5.8 "What a closed port costs", item 3:
- *    4 + 12 + 54 = 70 epochs, about 66 hours);
- *  - the first pay: one epoch of grace for every older file the chain gave
- *    (STORAGE_NODE.md "The waiting time before the first pay");
+ *  - after a port closed: THE ONE PLACE OF THE RULE IS NSV_SURE_KEEP_S below.
+ *    The way back to pay is 4 + 12 epochs + one epoch of grace for every older
+ *    file (plan 5.8 "What a closed port costs", item 3: 4 + 12 + 54 = 70
+ *    epochs, about 66 hours);
+ *  - the first pay: the chain's own grace of the node (its row of set(H),
+ *    grace_until, K9): "Pay starts in about X" while the chain says the node is
+ *    in grace, from (grace_until - the last verified block) x 4.7 s; nothing
+ *    about pay when it is over or not known (STORAGE_NODE.md "The waiting time
+ *    before the first pay");
  *  - 60 s: the helpers answer a stranger once a minute (plan 5.8 "Before
  *    registration").
  *
@@ -57,12 +60,25 @@ extern "C" {
 #define NSV_NEED_FREE_GB        50u
 #define NSV_BOND_TEXT           "100 000 NODUS"
 #define NSV_EPOCH_S             3384    /* 720 blocks of 4.7 s                */
+#define NSV_BLOCK_TENTHS_S      47      /* one block: 4.7 s, in tenths        */
 #define NSV_FILES_MOVE_EPOCHS   4       /* a closed port: files move after    */
 #define NSV_SKIP_EPOCHS         12      /* epochs a skipped node waits        */
+/* HOW LONG A CLOSED PORT MAY STAY CLOSED, the one place of the rule.
+ * Reason (plan 5.8 "What a closed port costs" and "Queue and capacity"): the
+ * network decides per epoch, and THREE failed epochs in a row take the files
+ * away. A validator that got no connection dials again 180 blocks later, at
+ * most three times an epoch, so the last dial of an epoch starts 360 blocks
+ * (half an epoch) after the epoch began. The port can have closed at the very
+ * start of the first failed epoch, so what is SURE is the two full epochs and
+ * half of the third: 2.5 epochs after the port closed. A port that is open
+ * again before that cannot have failed three epochs; after it the files are
+ * probably being given to other nodes (they move at H + 4 epochs, settlement
+ * being two epochs after an epoch), and opening it in the fourth epoch does not
+ * bring them back. */
+#define NSV_SURE_KEEP_S         (NSV_EPOCH_S * 5 / 2)
 #define NSV_RECHECK_S           60      /* helpers answer a stranger once/min */
 #define NSV_LINK_MAX_AGE_S      (15 * 60) /* a link older than this is dropped */
 #define NSV_NOTE_SHOW_S         90      /* how long a refused-link note shows */
-
 /* ── the screens ─────────────────────────────────────────────────────── */
 
 typedef enum {
@@ -102,7 +118,8 @@ typedef enum {
     NSV_ACT_DETAILS_CLOSE,
     NSV_ACT_COPY_SUPPORT,       /* details: the text for support              */
     NSV_ACT_RETRY_START,        /* the node could not be started: try again   */
-    NSV_ACT_PORT_BACK           /* 3  a registered node: back, without a check */
+    NSV_ACT_PORT_BACK,          /* 3  a registered node: back, without a check */
+    NSV_ACT_RECONNECT           /* 6  a node that has left: connect the wallet again */
 } nsv_act_t;
 
 typedef struct {
@@ -217,9 +234,13 @@ typedef struct {
     int      consent_failed;
     nlcmd_rc_t consent_rc;
     int      consent_signed;     /* the signed text is there                   */
-    int      consent_page;       /* it was handed to the browser               */
+    int      consent_page;       /* a page was made for the browser            */
+    int      page_served;        /* the browser really fetched that page       */
     int      signed_before;      /* remembered: a consent was signed and the
                                   * wallet has not registered the node yet     */
+    int      wallet_again;       /* a node that has left: "Connect your wallet
+                                  * again" was pressed                         */
+    int      quitting;           /* "Stop and exit" was chosen                 */
 
     /* the node */
     int      registered;         /* remembered: this node was registered       */
@@ -234,6 +255,8 @@ typedef struct {
 
 #define NSV_NOTE_OLD 100         /* link_note: the link was older than 15 min   */
 #define NSV_NOTE_REGISTERED 101  /* link_note: a link came to a registered node */
+#define NSV_NOTE_BUSY 102        /* link_note: a request of another wallet came
+                                  * while the first one is being answered     */
 
 /** Facts for a first start: nothing set up, nothing known. */
 void nsv_facts_init(nsv_facts_t *f);
@@ -256,6 +279,8 @@ typedef struct {
     int         severity;        /* 0 fine, 1 wait, 2 trouble                  */
     int         port_closed;     /* the closed-port screen with its hours      */
     nsv_screen_t screen;         /* EVERYDAY, TROUBLE or WALLET                */
+    int         disk;            /* the disk is full: the screen adds the free
+                                  * space of the drive                         */
     const char *title;
     const char *sub;
     const char *next;            /* what to do, "" = nothing                   */
@@ -268,7 +293,9 @@ void nsv_state_words(const nlcmd_state_t *s, nsv_state_words_t *w);
 /** What a closed port costs, from the time it closed (STORAGE_NODE.md). */
 typedef struct {
     int64_t closed_for_s;        /* now - closed since                         */
-    int64_t keep_left_s;         /* time left to open it before the files move;
+    int64_t keep_left_s;         /* NSV_SURE_KEEP_S - closed_for_s: the time that
+                                  * is SURE to be left to open the port before
+                                  * the files probably go to other nodes;
                                   * 0 = no more                               */
     int64_t back_to_pay_s;       /* from the first failed epoch until pay      */
 } nsv_closed_cost_t;
@@ -295,12 +322,37 @@ typedef struct {
     int signed_;          /* a consent was signed, the wallet has not registered
                            * the node yet (remembered across starts)           */
     int quitting;
+    int session_ending;   /* Windows is shutting down or logging off: set at
+                           * every WM_QUERYENDSESSION, cleared by
+                           * WM_ENDSESSION(FALSE), never cleared after TRUE    */
     int start_failed;     /* a failed start waits for the user ("Try again")    */
     int job_running;      /* a network job runs                                 */
     int pending;          /* a check or a consent waits for the node to stop    */
     int run_exists;       /* a node object exists (running or being started)    */
 } nsv_start_gate_t;
 int nsv_node_should_start(const nsv_start_gate_t *g);
+
+/** A node object that ended by itself (or by the stop job that frees it) is a
+ *  failure the user must see, unless the program is quitting or the shutdown
+ *  that stopped it was cancelled afterwards (then the rule starts it again). */
+int nsv_ended_is_failure(int quitting, int session_stopped);
+
+/** A link from the wallet that comes while a consent is being made: the same
+ *  wallet and the same chain (hex of the request codes) = its token replaces
+ *  the older one, so the answer fits the newest request in the browser; another
+ *  wallet or chain = a note that the first request is still being answered. */
+typedef enum { NSV_LINK_NEW_TOKEN = 0, NSV_LINK_BUSY } nsv_link_during_t;
+nsv_link_during_t nsv_link_during_consent(const char *old_owner_hex,
+                                          const char *old_chain_hex,
+                                          const char *new_owner_hex,
+                                          const char *new_chain_hex);
+
+/** What window.state remembers about the steps. A key that was made just now
+ *  belongs to no earlier answer: the copy step, "Continue", "registered" and
+ *  "signed" of an older key must not carry over; an init that found the old key
+ *  keeps all of it. */
+typedef struct { int key_ticked, key_passed, registered, signed_; } nsv_memory_t;
+void nsv_memory_after_init(int key_created, nsv_memory_t *m);
 
 /** The rows behind "Details" and the text for support (no key, no path of the
  *  key, no folder). Returns the number of rows / the length written. */

@@ -17,8 +17,14 @@
  *  - a parameter that the contract names (v, from, t, code), given twice,
  *    is refused even when both copies are equal; an UNKNOWN parameter is
  *    ignored however often it is given;
- *  - `v` is judged first: another value than 1 is "needs an update", whatever
- *    else the link holds;
+ *  - `v` is judged first: another value than 1 (a value that does not decode
+ *    included) is "needs an update", whatever else the link holds, with ONE
+ *    exception: when a NAMED parameter (v, from, t, code) is given twice, the
+ *    link is ambiguous (which v?) and the answer is DUPLICATE (or SYNTAX when a
+ *    part without '=' is also there: SYNTAX is judged before DUPLICATE);
+ *  - a bad percent escape has no result of its own: it makes the value of the
+ *    parameter it is in unusable, so the result is that of the parameter
+ *    (VERSION, FROM, TOKEN or CODE), never SYNTAX;
  *  - the scheme name is compared without regard to case (a browser may hand
  *    it over in capitals); the part `connect` and every parameter name are
  *    compared exactly;
@@ -58,7 +64,9 @@ typedef enum {
     NSL_E_NOT_OURS,             /* not the scheme nodus-storage:connect?      */
     NSL_E_TOO_LONG,             /* more than NSL_LINK_MAX characters          */
     NSL_E_VERSION,              /* v is not 1: the program needs an update    */
-    NSL_E_SYNTAX,               /* a bad percent escape, a part without =     */
+    NSL_E_SYNTAX,               /* a part without '=' or an empty part (an empty
+                                 * part is "&&" or a '&' at the end); NOT a bad
+                                 * percent escape (see the readings above)    */
     NSL_E_MISSING,              /* v, from, t or code is absent               */
     NSL_E_DUPLICATE,            /* a named parameter given twice              */
     NSL_E_FROM,                 /* from is not `connect` (ext and web are not built) */

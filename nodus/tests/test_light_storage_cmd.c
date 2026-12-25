@@ -66,6 +66,19 @@
  *            not in storage.log.old; storage.log missing at a look: it exists
  *            afterwards and has the next line. The case saves the process's
  *            stderr and gives it back before it checks anything.
+ *  logwin    the two functions of the window, nlcmd_log_open and nlcmd_log_look
+ *            (Linux): after the open the process's stderr goes to a new
+ *            storage.log (a big one of an earlier run is storage.log.old); a
+ *            log that has grown too large meanwhile is moved aside by the look
+ *            and stderr is opened on the new storage.log by its name. Runs LAST:
+ *            nlcmd_log_open leaves the module's message stream on the null
+ *            device for good, so a case after it would print nothing.
+ *  closed    the status file carries closed_since and grace_until (round trip;
+ *            a file of an older program reads 0 for both); the rule of
+ *            closed_since (nlcmd_closed_since_next: the first closed starts it,
+ *            only open ends it, not known keeps it); a new run starts from the
+ *            time in the last status file (no verdict yet: it stays), and the
+ *            sign-off file carries it.
  *
  * ── PARAMETERS ──────────────────────────────────────────────────────────
  *  Chain id 32 x 0xC1 (another 32 x 0xD2). The epoch length of the build
@@ -76,7 +89,10 @@
  *
  * ── WHAT IT LEAVES BEHIND ───────────────────────────────────────────────
  *  mkdtemp directories under $TMPDIR (removed at the end), two temporary files
- *  for the redirected output (removed). A crash can leave them.
+ *  for the redirected output (removed). A crash can leave them. The case
+ *  `logwin` leaves the message stream of tools/nodus_light_storage_cmd.c on the
+ *  null device (nlcmd_log_open has no counterpart); it is the last case and the
+ *  process ends after it.
  *
  * ── HOW A CASE CAN PASS FALSELY ─────────────────────────────────────────
  *  - The light client is SCRIPTED in `run`: the real source (the sessions, the
@@ -121,10 +137,19 @@
  *  nooutput nlcmd_check's quiet: light_set_quiet(1) in light_core_open removed.
  *  log      tx_log_look: the reopen `freopen(p, "a", stderr)` made only when
  *           tx_log_aside returned 1 (the look without the unconditional
- *           reopen): the second half fails (stderr stays on the null device
- *           after a failed rename), and so do the two looks that follow a move
- *           by another process and a missing file (the line goes to the moved
- *           or removed file).
+ *           reopen). The look does not reopen the SMALL log then, so stderr
+ *           stays the test's own stream: the second half fails (after a failed
+ *           rename the line is not written to storage.log), and so do the two
+ *           looks that follow a move by another process and a missing file (the
+ *           line never reaches the storage.log of that moment; the file is
+ *           missing or empty).
+ *  logwin   nlcmd_log_open: drop the `freopen(p, "a", stderr)` (the line of the
+ *           first part is not in storage.log); nlcmd_log_look: drop the
+ *           tx_log_aside call (the second part: storage.log is not moved aside
+ *           and the line is not its only one).
+ *  closed   run_create: drop the read of the last status file (the new run's
+ *           file has closed_since 0); nlcmd_closed_since_next: `return prev` of
+ *           the not-known case changed to `return 0` (the rule's check fails).
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
@@ -710,6 +735,16 @@ static int t_texts(void)
         CHECK(s[0], "a sentence for every state");
         for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
             CHECK(strstr(s, bad[i]) == NULL, "no internal word in a sentence");
+        /* a closed port: named for a node that is (or can be) paid, not for one
+         * that has left the network */
+        x.port = 2;
+        nlcmd_state_sentence(&x, s, sizeof(s));
+        if (st == NLS_ST_RELEASED_PREV || st == NLS_ST_RELEASED_OUT)
+            CHECK(strncmp(s, "Released.", 9) == 0,
+                  "a node that has left: no word about its closed port");
+        else if (st == NLS_ST_ACTIVE || st == NLS_ST_EXITING || st == NLS_ST_WAITING)
+            CHECK(strncmp(s, "Port closed", 11) == 0,
+                  "a closed port is named while the node is registered");
     }
     CHECK(nlcmd_exit_code(NLCMD_REACHABLE) == 0 &&
           nlcmd_exit_code(NLCMD_NOT_REACHABLE) == 3 &&
@@ -741,6 +776,8 @@ static nlcmd_state_t sample_state(uint32_t held)
     s.periods_of = 7;
     s.last_block = 99;
     s.last_block_unix = s.written_unix;
+    s.closed_since_unix = s.written_unix - 500;
+    s.grace_until = 1500;
     return s;
 }
 
@@ -812,8 +849,23 @@ static int t_status(void)
     }
     CHECK(nlcmd_status_parse(text, &r) == 0 && r.files_held == 2 &&
           r.files_assigned == 7 && r.periods_of == 7 && r.last_block == 99 &&
-          strcmp(r.address, "203.0.113.7:4004") == 0 && r.state == NLS_ST_ACTIVE,
-          "the file round trip");
+          strcmp(r.address, "203.0.113.7:4004") == 0 && r.state == NLS_ST_ACTIVE &&
+          r.closed_since_unix == s.closed_since_unix && r.grace_until == 1500,
+          "the file round trip (closed_since and grace_until included)");
+    CHECK(nlcmd_status_parse("storage-status 1\nwritten=5\nstate=0\n", &r) == 0 &&
+          r.closed_since_unix == 0 && r.grace_until == 0,
+          "a file of an older program has neither field: both are 0");
+
+    /* the rule of closed_since: starts at the first "closed", ends only with
+     * "open", "not known" in between keeps it */
+    CHECK(nlcmd_closed_since_next(0, 0, 100) == 0, "never closed, not known: 0");
+    CHECK(nlcmd_closed_since_next(0, 1, 100) == 0, "open: 0");
+    CHECK(nlcmd_closed_since_next(0, 2, 100) == 100, "the first closed: now");
+    CHECK(nlcmd_closed_since_next(100, 2, 200) == 100, "closed again: the old time");
+    CHECK(nlcmd_closed_since_next(100, 0, 200) == 100, "not known in between: kept");
+    CHECK(nlcmd_closed_since_next(100, 1, 200) == 0, "open ends it");
+    CHECK(nlcmd_closed_since_next(nlcmd_closed_since_next(100, 1, 200), 2, 300) == 300,
+          "closed again after open: a new time");
 
     CHECK(nlcmd_status_read(&cfg, &r) == NLCMD_E_NOT_RUNNING && !r.running,
           "a fresh file and a free folder: the program crashed, not running");
@@ -1270,6 +1322,59 @@ static int t_run(void)
         }
     }
 
+    /* the time the port has been closed belongs to the node, not to one run:
+     * a new run starts from the last status file, "not known" does not end it,
+     * and the sign-off file carries it too */
+    snprintf(g_ctx, sizeof(g_ctx), "run closed since");
+    {
+        nlcmd_state_t seed, st;
+        char          p[400], text[2048];
+        int64_t       until = now_ns() + 10LL * 1000000000LL;
+        int           seen = 0;
+
+        memset(&st, 0, sizeof(st));
+        snprintf(p, sizeof(p), "%s/storage.status", dir);
+        seed = sample_state(3);
+        seed.pid = 0;                        /* signed off, as a stopped run leaves it */
+        seed.port = 2;
+        seed.closed_since_unix = wall_unix() - 7200;
+        CHECK(nlcmd_status_write(dir, &seed) == 0, "the file of the earlier run");
+        memset(&sc, 0, sizeof(sc));
+        src_make(&src, &sc, 0);
+        r = nlcmd_run_start_with(&cfg, &src, NULL, &rc);
+        CHECK(r != NULL && rc == NLCMD_OK, "started");
+        while (!seen && now_ns() < until) {
+            size_t   n = 0;
+            uint8_t *b = slurp(p, &n);
+
+            if (b != NULL && n < sizeof(text)) {
+                memcpy(text, b, n);
+                text[n] = '\0';
+                seen = nlcmd_status_parse(text, &st) == 0 && st.pid != 0;
+            }
+            free(b);
+            if (!seen) qgp_platform_sleep_ms(10);
+        }
+        CHECK(seen, "the new run wrote its own file");
+        CHECK(st.closed_since_unix == seed.closed_since_unix,
+              "the new run keeps the time the port has been closed (no verdict yet)");
+        nlcmd_run_stop(r);
+        (void)nlcmd_run_wait(r);
+        nlcmd_run_free(r);
+        {
+            size_t   n = 0;
+            uint8_t *b = slurp(p, &n);
+
+            CHECK(b != NULL && n < sizeof(text), "the sign-off file is there");
+            memcpy(text, b, n);
+            text[n] = '\0';
+            free(b);
+            CHECK(nlcmd_status_parse(text, &st) == 0 && st.pid == 0 &&
+                  st.closed_since_unix == seed.closed_since_unix,
+                  "the sign-off file carries it too");
+        }
+    }
+
     /* the port is taken: a failure, and it says so */
     snprintf(g_ctx, sizeof(g_ctx), "run port taken");
     {
@@ -1660,6 +1765,91 @@ fail:
     return -1;
 }
 
+/* The size of a file; (size_t)-1 when it does not exist. */
+static size_t file_len(const char *path)
+{
+    size_t   n = 0;
+    uint8_t *b = slurp(path, &n);
+
+    if (b == NULL) return (size_t)-1;
+    free(b);
+    return n;
+}
+
+/* Does the file hold exactly `text`? */
+static int file_is(const char *path, const char *text)
+{
+    size_t   n = 0;
+    uint8_t *b = slurp(path, &n);
+    int      same = b != NULL && n == strlen(text) && memcmp(b, text, n) == 0;
+
+    free(b);
+    return same;
+}
+
+/* The two functions of the window (nlcmd_log_open at its start, nlcmd_log_look
+ * once a minute), which the text front end's own path (nlcmd_test_log_look)
+ * does not call: stderr goes to <dir>/storage.log, a big log of an earlier run
+ * is moved aside at the open, and when the log has grown too large while the
+ * program runs, the look moves it aside and opens stderr on the new file by its
+ * name. The process's stderr is saved and given back BEFORE any check (a failed
+ * check prints to it). nlcmd_log_open leaves the module's message stream on the
+ * null device for good, so this case runs last. */
+static int t_log_window(void)
+{
+    static const char l1[] = "the line after the open\n";
+    static const char l2[] = "the line after the look\n";
+    char   d[300], lp[320], op[330], chunk[1024];
+    FILE  *f;
+    int    saved, a_is_l1, b_is_l2;
+    size_t old_a, old_b, i;
+
+    snprintf(g_ctx, sizeof(g_ctx), "log window");
+    new_dir(d, sizeof(d), "log_window");
+    snprintf(lp, sizeof(lp), "%s/storage.log", d);
+    snprintf(op, sizeof(op), "%s/storage.log.old", d);
+    memset(chunk, 'x', sizeof(chunk));
+    chunk[sizeof(chunk) - 1] = '\n';
+    f = fopen(lp, "w");                     /* a big log of an earlier run */
+    CHECK(f != NULL, "the log of an earlier run");
+    for (i = 0; i < T_LOG_MAX / sizeof(chunk) + 2; i++)
+        if (fwrite(chunk, sizeof(chunk), 1, f) != 1) break;
+    fclose(f);
+    CHECK(file_len(lp) > T_LOG_MAX, "the earlier log is above the limit");
+
+    fflush(stderr);
+    saved = dup(2);
+    CHECK(saved >= 0, "save stderr");
+    nlcmd_log_open(d);
+    fprintf(stderr, "%s", l1);
+    fflush(stderr);
+    a_is_l1 = file_is(lp, l1);
+    old_a = file_len(op);
+
+    f = fopen(lp, "a");                     /* the log grows too large meanwhile */
+    if (f != NULL) {
+        for (i = 0; i < T_LOG_MAX / sizeof(chunk) + 2; i++)
+            if (fwrite(chunk, sizeof(chunk), 1, f) != 1) break;
+        fclose(f);
+    }
+    nlcmd_log_look(d);
+    fprintf(stderr, "%s", l2);
+    fflush(stderr);
+    b_is_l2 = file_is(lp, l2);
+    old_b = file_len(op);
+    dup2(saved, 2);                         /* the process's own stderr again */
+    close(saved);
+    clearerr(stderr);
+
+    CHECK(a_is_l1, "after the open, stderr goes to a new storage.log (the line is its only one)");
+    CHECK(old_a != (size_t)-1 && old_a > T_LOG_MAX,
+          "the big log of the earlier run was moved to storage.log.old");
+    CHECK(b_is_l2, "after the look, stderr goes to the new storage.log by its name");
+    CHECK(old_b != (size_t)-1 && old_b > T_LOG_MAX,
+          "the log that had grown too large was moved aside");
+    return 0;
+}
+
 static int t_log(void)
 {
     char   d1[300], d2[300], d3[300], d4[300];
@@ -1728,6 +1918,8 @@ int main(void)
     if (t_nonet() != 0) goto out;
     if (t_nooutput() != 0) goto out;
     if (t_log() != 0) goto out;
+    if (t_log_window() != 0) goto out;      /* last: it leaves the module's message
+                                             * stream on the null device */
 
     printf("test_light_storage_cmd: %d checks OK\n", g_checks);
     rc = 0;

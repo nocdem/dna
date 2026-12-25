@@ -1473,8 +1473,12 @@ target_link_libraries(nodus-light nodus dsa kem nodus)
 target_compile_options(nodus-light PRIVATE -Wall -Wextra)
 if(WIN32)
     # One self-contained .exe: winpthreads and the toolchain runtime are
-    # linked in, so only Windows system DLLs are imported.
-    target_link_options(nodus-light PRIVATE -static)
+    # linked in, so only Windows system DLLs are imported. They are loaded from
+    # the system folder only: DependentLoadFlags = 0x800
+    # (LOAD_LIBRARY_SEARCH_SYSTEM32) in the load configuration of the program, so
+    # a DLL of the same name in the program's folder or the current folder is
+    # never taken for a load-time import.
+    target_link_options(nodus-light PRIVATE -static -Wl,--dependent-load-flag=0x800)
 endif()
 
 # Net-layer package N1 — the nodus_net_poll readiness backend on WINDOWS
@@ -1585,7 +1589,8 @@ if(WIN32)
                           user32 gdi32 shell32 comctl32 advapi32 ole32 uxtheme
                           iphlpapi ws2_32 shlwapi)
     target_compile_options(nodus-storage PRIVATE -Wall -Wextra)
-    target_link_options(nodus-storage PRIVATE -static)
+    # system DLLs from the system folder only (as nodus-light above)
+    target_link_options(nodus-storage PRIVATE -static -Wl,--dependent-load-flag=0x800)
 endif()
 
 # Everything below — the ctest suite, benches, the Genesis Protocol
