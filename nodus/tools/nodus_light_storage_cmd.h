@@ -28,11 +28,13 @@
  *                              [--node ...] [--chain-id HEX]
  *  nodus-light storage run     --data DIR [--node ...] [--chain-id HEX]
  *  nodus-light storage status  --data DIR [--chain-id HEX]
- *  For a local test cluster only (each switches something OFF, and without
+ *  For a local test cluster only (--local-test switches rules OFF; without
  *  any of them only port 4004 and routable addresses are used):
  *    --local-test        the 4004 host takes loopback and private addresses
- *                        and ports other than 4004 (addr_book_strict off),
- *                        and does no address exchange rounds;
+ *                        and ports other than 4004 (addr_book_strict off);
+ *    --strict-addresses  keep the address rules of the live network all the
+ *                        same: routable addresses and port 4004 only (needs
+ *                        --local-test);
  *    --listen PORT       the 4004 port to listen on (needs --local-test;
  *                        with --local-test and no --listen the system picks);
  *    --bind IP           the address to listen on (needs --local-test);
@@ -231,6 +233,7 @@ typedef struct {
     light_args_t   *args;            /* node list; borrowed; check/consent/run */
     /* local test cluster only (see the head comment) */
     int             local_test;
+    int             local_strict;    /* the address rules stay on             */
     uint16_t        listen_port;     /* 0 = 4004                              */
     const char     *bind_ip;         /* NULL = all addresses                  */
     const char     *dial_source;

@@ -205,7 +205,7 @@ Source identifiers keep their older `dna` / `dnac` names (`libdna`,
 
 | Component | Version | Version file |
 |-----------|---------|--------------|
-| Nodus | v0.27.2 | `nodus/include/nodus/nodus_types.h` |
+| Nodus | v0.27.3 | `nodus/include/nodus/nodus_types.h` |
 | Nodus Chain client (DNAC) | v0.22.5 | `dnac/include/dnac/version.h` |
 | C library (libdna) | v0.11.36 | `messenger/include/dna/version.h` |
 | Nodus Web Wallet | v0.1.182 | `web-wallet/package.json` |

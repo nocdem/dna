@@ -645,11 +645,13 @@ void nodus_p2p_host_holder_touch(nodus_p2p_host_t *h, const char *peer_id);
 
 /**
  * Set the own address while running: the next sequence number
- * (max(own, the highest the book has seen) + 1) is saved BEFORE the record
+ * (max(own, the highest the book has seen, the one saved by an earlier run)
+ * + 1) is saved BEFORE the record
  * is signed, then the record is signed and pushed to the peers (PEX, when
  * this node is in the sets). The decision that the new address is reachable
  * is the caller's. @return 0; -1 (nothing changed) for a bad literal, a
- * port 0, an exhausted sequence or a failed save / signature.
+ * port 0, an exhausted sequence, an unreadable sequence file or a failed
+ * save / signature.
  */
 int  nodus_p2p_host_set_own_address(nodus_p2p_host_t *h, const char *ip,
                                     uint16_t port);

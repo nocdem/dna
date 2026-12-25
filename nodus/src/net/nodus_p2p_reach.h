@@ -397,6 +397,15 @@ int  nodus_p2p_reach_set_source(nodus_p2p_host_t *h, const char *ip);
 /** TEST ONLY: a checker that authenticates and then sends nothing. */
 void nodus_p2p_reach_test_silent_checker(nodus_p2p_host_t *h, bool silent);
 
+/** The address rule of a checker with addr_book_strict on: may `ip` be dialled
+ *  for the asker `peer_id`? True for an address of the open internet, whatever
+ *  the port (that mode 0 is for port 4004 only is the caller's rule)
+ *  (cmt_p2p_netaddr_routable, the reference's Routable()). That function
+ *  judges the WHOLE address: one without a valid ID is not routable whatever
+ *  its IP is, so the asker's ID belongs to the question. Pure. */
+bool nodus_p2p_reach_routable(const char *peer_id, const cmt_p2p_ip_t *ip,
+                              uint16_t port);
+
 /* ── called by the host (nodus_p2p_host.c) ────────────────────────────── */
 
 /** One pass: sockets, handshake steps, results, time-outs, the queue. */

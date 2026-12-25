@@ -8,9 +8,11 @@
  * announces its address ("external_ip"); what is left is the address its own
  * OUTGOING connections come from: Linux gives every loopback connection the
  * source 127.0.0.1. This library, preloaded into the node process
- * (LD_PRELOAD), binds a TCP socket that connects to 127.0.0.0/8 and has no
- * address yet to STAGEF_SRC_IP first. UDP, other destinations and sockets
- * that are bound already are left alone.
+ * (LD_PRELOAD), binds a TCP socket that connects to 127.0.0.0/8 or to
+ * 203.0.113.0/24 (STAGEF_PUBLIC_IPS=1; a documentation network, present only
+ * on the loopback of the run's own network namespace) and has no address yet
+ * to STAGEF_SRC_IP first. UDP, other destinations and sockets that are bound
+ * already are left alone.
  *
  * A closed port, without touching the machine's firewall: while the file
  * STAGEF_BLOCK_FILE exists and holds a line "<ip>:<port>", a connection of this
@@ -31,10 +33,18 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+
+static int cluster_address(const struct sockaddr_in *in)
+{
+    const uint32_t a = ntohl(in->sin_addr.s_addr);
+
+    return (a >> 24) == 127 || (a >> 8) == 0xcb0071;      /* 203.0.113.0/24 */
+}
 
 static int blocked(const struct sockaddr_in *in)
 {
@@ -66,7 +76,7 @@ int connect(int fd, const struct sockaddr *to, socklen_t len)
     if (real == NULL)
         *(void **)&real = dlsym(RTLD_NEXT, "connect");
     if (src != NULL && to != NULL && len >= sizeof(*in) &&
-        in->sin_family == AF_INET && (ntohl(in->sin_addr.s_addr) >> 24) == 127) {
+        in->sin_family == AF_INET && cluster_address(in)) {
         struct sockaddr_in me;
         socklen_t ml = sizeof(me);
         int type = 0, one = 1;

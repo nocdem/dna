@@ -129,9 +129,19 @@ stagef_witness_port()  { echo "$(( 14000 + ( $1 - 1 ) * 10 + 4 ))"; }
 # root, no firewall rule; read at every connect). Combined mode only. Read at every start;
 # a cluster can be restarted from one to the other (rewrite nodus.json and
 # network.json with every node down).
-stagef_distinct_ips() { [ "${STAGEF_DISTINCT_IPS:-0}" = 1 ]; }
+#
+# STAGEF_PUBLIC_IPS=1 — the same with addresses that count as public,
+# 203.0.113.(10+N) (a documentation network, RFC 5737), and "addr_book_strict"
+# TRUE: no address rule of port 4004 is off any more. The addresses exist only
+# on the loopback of a network namespace of the run's own
+# (tools/light_storage_netns.sh adds them); without it nothing starts. What
+# STAGEF_DISTINCT_IPS cannot show: with addr_book_strict off the reachability
+# check of nodus 0.27.2 worked here and was refused by every live node.
+stagef_public_ips() { [ "${STAGEF_PUBLIC_IPS:-0}" = 1 ]; }
+stagef_distinct_ips() { [ "${STAGEF_DISTINCT_IPS:-0}" = 1 ] || stagef_public_ips; }
+stagef_ip_prefix() { if stagef_public_ips; then echo 203.0.113.; else echo 127.0.0.; fi; }
 stagef_node_ip() {
-    if stagef_distinct_ips; then echo "127.0.0.$(( 10 + $1 ))"; else echo 127.0.0.1; fi
+    if stagef_distinct_ips; then echo "$(stagef_ip_prefix)$(( 10 + $1 ))"; else echo 127.0.0.1; fi
 }
 # the address of the node that has this 4004 port
 stagef_ip_of_witness_port() { stagef_node_ip "$(( ( $1 - 14004 ) / 10 + 1 ))"; }
@@ -456,11 +466,20 @@ stagef_spawn_core() {
 # witness.log, and print its pid. The identity must already exist:
 # nodus-witness only reads it (decision item 10). Config: stagef_node_config
 # (node N's own nodus.json when it has one, else the shared file).
+# With an address per node (stagef_distinct_ips) it gets the same surroundings
+# as the core (stagef_core_cmd): port 4004 is this program's.
 stagef_spawn_witness() {
-    local n="$1" nd; shift
+    local n="$1" nd so bind=127.0.0.1; local -a pre=(); shift
     nd="$(stagef_node_dir "$n")"
+    if stagef_distinct_ips; then
+        so="$(stagef_src_ip_lib)" || return 1
+        bind=0.0.0.0
+        pre=(env "LD_PRELOAD=$so" "STAGEF_SRC_IP=$(stagef_node_ip "$n")"
+            "STAGEF_BLOCK_FILE=$nd/blocked_addr"
+            "NODUS_FAULT_STFETCH_NOT_HELD=$nd/fetch_not_held")
+    fi
     # shellcheck disable=SC2046
-    "$STAGEF_NODUSWITNESS_BIN" -c "$(stagef_node_config "$n")" --witness-external -b 127.0.0.1 \
+    "${pre[@]}" "$STAGEF_NODUSWITNESS_BIN" -c "$(stagef_node_config "$n")" --witness-external -b "$bind" \
         -u "$(stagef_udp_port "$n")" -t "$(stagef_tcp_port "$n")" \
         -p "$(stagef_peer_port "$n")" -C "$(stagef_chan_port "$n")" \
         -W "$(stagef_witness_port "$n")" \
@@ -1689,8 +1708,16 @@ stagef_write_nodus_json() {
     # STAGEF_ADDR_HISTORY_INDEX=1 turns the node-local address history
     # index on for every node (decision 2026-10-01-node-address-history-
     # index.md; default off, as in production). Read at bring-up only.
-    local addr_index="" dup=true
+    local addr_index="" dup=true strict=false
     stagef_distinct_ips && dup=false
+    if stagef_public_ips; then
+        strict=true
+        # (read whole, then compared: under `pipefail` a `grep -q` that leaves
+        # early makes the pipe fail at random, see stagef_server_has_network_file)
+        local lo; lo=$("${LS_IP:-ip}" -o addr show dev lo 2>/dev/null) || lo=""
+        [[ "$lo" == *" $(stagef_node_ip 1)/"* ]] \
+            || { echo "[FAIL] STAGEF_PUBLIC_IPS=1 needs the run's own network namespace (tools/light_storage_netns.sh)" >&2; return 1; }
+    fi
     if [ "${STAGEF_ADDR_HISTORY_INDEX:-0}" = "1" ]; then
         addr_index=$',\n  "addr_history_index": true'
     fi
@@ -1713,7 +1740,7 @@ stagef_write_nodus_json() {
   "require_peer_auth": true,
   "network_file": "$(stagef_network_file)",
   "allow_duplicate_ip": $dup,
-  "addr_book_strict": false${addr_index}${state_sync}
+  "addr_book_strict": $strict${addr_index}${state_sync}
 }
 NJ
 }

@@ -2597,7 +2597,7 @@ int nodus_p2p_host_set_own_address(nodus_p2p_host_t *h, const char *ip, uint16_t
     cmt_p2p_ip_t nip, old_ip;
     uint16_t old_port;
     bool old_have;
-    uint64_t seen = 0, seq;
+    uint64_t seen = 0, stored = 0, seq;
 
     if (h == NULL || !h->init_ok || ip == NULL || port == 0 ||
         !cmt_p2p_ip_parse(ip, strlen(ip), &nip) || cmt_p2p_ip_is_unspecified(&nip)) {
@@ -2606,7 +2606,17 @@ int nodus_p2p_host_set_own_address(nodus_p2p_host_t *h, const char *ip, uint16_t
     if (h->book != NULL) {
         (void)cmt_p2p_addrbook_own_seq_seen(h->book, &seen);
     }
+    /* A host that learns its address only while it runs (no external_ip) has
+     * signed nothing at start: the number of its last run is only in the file
+     * (own_record_start's rule, N7). A record that starts again at 1 is
+     * refused by every book that holds the last one. */
+    if (!h->have_own_rec && seq_read(h, &stored) != 0) {
+        QGP_LOG_ERROR(LOG_TAG, "own ADDR seq file unreadable in %s — not "
+                      "signing a record", h->seq_dir);
+        return -1;
+    }
     seq = h->own_seq > seen ? h->own_seq : seen;
+    seq = stored > seq ? stored : seq;
     if (seq == UINT64_MAX) {
         return -1;                          /* no newer sequence exists */
     }

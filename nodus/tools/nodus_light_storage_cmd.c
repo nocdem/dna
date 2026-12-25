@@ -1718,7 +1718,7 @@ static nlcmd_run_t *run_create(const nlcmd_cfg_t *cfg, const nlcmd_src_t *src,
     p.embed.mono_ns = src->mono_ns;
     p.embed.wall_ms = src->wall_ms;
     if (mode == R_CHECK) p.embed.light_block = NULL;
-    p.test_lax = cfg->local_test != 0;
+    p.test_lax = cfg->local_test && !cfg->local_strict;
     p.test_dial_src = cfg->dial_source;
     r->host = nlsh_new(&p);
     if (r->host == NULL) goto fail;
@@ -3381,7 +3381,8 @@ static void tx_usage(void)
         "the one the nodes agree on: --trust-height <n> --trust-hash <128 "
         "hex> (check, consent, run).\n"
         "For a local test cluster only: --local-test, --listen <port>, "
-        "--bind <ip>, --dial-source <ip>, --update-every <seconds>.\n");
+        "--bind <ip>, --dial-source <ip>, --update-every <seconds>, "
+        "--strict-addresses.\n");
 }
 
 static int tx_ask_yes(void)
@@ -3433,6 +3434,7 @@ static int tx_cfg_make(int argc, char **argv, nlcmd_cfg_t *cfg,
 
         if (!strcmp(o, "--yes")) *yes = 1;
         else if (!strcmp(o, "--local-test")) cfg->local_test = 1;
+        else if (!strcmp(o, "--strict-addresses")) cfg->local_strict = 1;
         else if (!strcmp(o, "--out") && v) { *out_file = v; i++; }
         else if (!strcmp(o, "--listen") && v) {
             cfg->listen_port = (uint16_t)strtoul(v, NULL, 10); i++;
@@ -3449,9 +3451,11 @@ static int tx_cfg_make(int argc, char **argv, nlcmd_cfg_t *cfg,
         }
     }
     if (!cfg->local_test && (cfg->listen_port || cfg->bind_ip ||
-                             cfg->dial_source || cfg->update_every_s)) {
-        fprintf(stderr, "--listen, --bind, --dial-source and --update-every "
-                "are for a local test cluster and need --local-test.\n");
+                             cfg->dial_source || cfg->update_every_s ||
+                             cfg->local_strict)) {
+        fprintf(stderr, "--listen, --bind, --dial-source, --update-every and "
+                "--strict-addresses are for a local test cluster and need "
+                "--local-test.\n");
         free(av); free(a);
         return -1;
     }

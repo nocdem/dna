@@ -1,6 +1,6 @@
 # Nodus — Architecture Documentation
 
-**Version:** 0.27.2 | **Language:** C (pure) | **License:** Proprietary | **Last Updated:** 2026-08-27 (header/deployment pass; foundational body from 2026-04-24)
+**Version:** 0.27.3 | **Language:** C (pure) | **License:** Proprietary | **Last Updated:** 2026-08-27 (header/deployment pass; foundational body from 2026-04-24)
 
 > **Note (2026-04-24):** This document captures Nodus's foundational architecture (motivation, two-tier protocol, wire format, storage). Features landed since v0.10.11 — F17 committee enforcement, stake-delegation v1, hard-fork mechanism (`DNAC_TX_CHAIN_CONFIG`), Genesis Protocol harness, inflation — are documented in the later sections of this document (`dnac/docs/plans/` no longer exists, and `nodus/CLAUDE.md` is a local, git-ignored file that is not part of the repository). The architecture below still applies; those features extend it rather than replace it.
 
@@ -11323,7 +11323,7 @@ the chain's existing rules. Scenario: `test_light_storage.sh` steps 16 and 17.
 - **What it answers.** "Does a connection to my address reach me?" The asker sends REQUEST (a random 16-byte id, mode 0 = the address the checker sees for the asker's connection, port 4004 only unless
   `addr_book_strict` is off; mode 1 = the asker's own signed address record, members only). The checker queues it and, when its turn comes, sends NOTICE, receives READY, dials the address, authenticates with the
   normal 4004 handshake (pinned to the asker's key, purpose 0x0A, ML-KEM-1024 and ML-DSA-87), delivers DIALBACK (the tag and the id) over that new connection, waits for ONE byte 0x01, closes, and answers ANSWER with a code
-  (0 reached, 1 no connection, 2 other identity, 3 busy, 4 refused, 5 fault, 6 no address record) and always the address it observed. If the address to dial has another IP than the one the checker sees for the asker, the
+  (0 reached, 1 no connection, 2 other identity, 3 busy, 4 refused, 5 fault, 6 no address record) and always the address it observed. With `addr_book_strict` on (production) only an address of the open internet is dialled (`nodus_p2p_reach_routable`: the reference's Routable() on the address together with the asker's ID). If the address to dial has another IP than the one the checker sees for the asker, the
   checker first sends DATA_REQUEST for `NODUS_P2P_REACH_DATA_BYTES` 30 000 bytes and waits for DATA chunks (reference: libp2p AutoNAT v2, `/autonat/autonat-v2.md`); an asker with `pay_data` pays, never more than
   `NODUS_P2P_REACH_DATA_ASKER_MAX` 100 000 bytes (a light node does not pay: its address has changed; when `NODUS_REACH_VERDICT_MIN` checkers see the same other address, `nodus_p2p_reach_other_address`, it checks in mode 0 and signs a new record when that address is reachable; fewer start nothing, since one checker could say it falsely and use up the node's dials at all others). A checker repeats a dial that ended with
   code 1 or 2 after a quarter of an epoch; the light node starts no check in mode 0 by a timer while such a dial is still to come (`nodus_p2p_reach_record_pending`: at most 3 dials for one address, and bounded by half an epoch of the node's own height),

@@ -169,6 +169,7 @@ typedef struct {
     quota_addr_t  addr[NODUS_P2P_REACH_DIALS_PER_MEMBER];
     int           n_addr;
     int64_t       used;           /* recency, for replacement                */
+    uint8_t       told;           /* bits: UD_* reasons already logged       */
 } quota_t;
 
 /* The record requests to one peer: the open one, and those it left without an
@@ -1222,6 +1223,20 @@ static void send_plain_answer(nodus_p2p_reach_t *r, const char *peer,
     (void)svc_send(r, peer, b, nodus_reach_enc_answer(b, id, code, ip, 0));
 }
 
+bool nodus_p2p_reach_routable(const char *peer_id, const cmt_p2p_ip_t *ip,
+                              uint16_t port)
+{
+    cmt_p2p_netaddr_t na;
+
+    if (peer_id == NULL || ip == NULL ||
+        strlen(peer_id) >= sizeof(na.id)) {
+        return false;
+    }
+    na = cmt_p2p_netaddr_new_ip_port(ip, port);
+    memcpy(na.id, peer_id, strlen(peer_id) + 1u);
+    return cmt_p2p_netaddr_routable(&na);
+}
+
 static int svc_on_request(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
                           const nodus_reach_msg_t *m)
 {
@@ -1230,7 +1245,6 @@ static int svc_on_request(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
     bool member, strict = r->h->cfg.addr_book_strict;
     cmt_p2p_ip_t obs, dip;
     uint16_t dport;
-    cmt_p2p_netaddr_t na;
     req_t *q, *old;
     int i, others = 0;
     peer_time_t *pt = NULL;
@@ -1243,8 +1257,8 @@ static int svc_on_request(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
     if (m->mode == NODUS_REACH_MODE_OBSERVED) {
         dip = obs;
         dport = m->port;
-        na = cmt_p2p_netaddr_new_ip_port(&dip, dport);
-        if (strict && (dport != NODUS_P2P_REACH_PORT || !cmt_p2p_netaddr_routable(&na))) {
+        if (strict && (dport != NODUS_P2P_REACH_PORT ||
+                       !nodus_p2p_reach_routable(peer, &dip, dport))) {
             send_plain_answer(r, peer, m->id, NODUS_REACH_CODE_REFUSED);
             return 0;
         }
@@ -2179,6 +2193,37 @@ static req_t *oldest_in(nodus_p2p_reach_t *r, rstage_t st, const int n[2])
     return best;
 }
 
+/* Why a member's mode-1 request was answered without a dial */
+enum { UD_NO_RECORD = 0, UD_ADDRESS, UD_NO_DATA, UD_QUOTA, UD_NOT_STARTED };
+
+/* A request is over without a dial: answer it, and for a member's mode-1
+ * request say why, each reason once for a member and epoch however often it
+ * asks (a finished dial has its own line, svc_checker_done). */
+static void answer_undialed(nodus_p2p_reach_t *r, req_t *q, uint8_t code, int why)
+{
+    static const char *const text[] = {
+        "no address record, or none with an address of the open internet",
+        "its address is not one of the open internet",
+        "it did not send the data asked for before dialling another address "
+        "than the one it is seen at",
+        "its dials of this epoch are used up",
+        "the dial could not be started here",
+    };
+
+    send_answer(r, q, code, 0);
+    q->st = R_DONE;
+    if (q->member && q->mode == NODUS_REACH_MODE_RECORD) {
+        quota_t *qt = quota_get(r, q->peer, q->epoch);
+
+        if ((qt->told & (1u << why)) == 0) {
+            qt->told |= (uint8_t)(1u << why);
+            QGP_LOG_INFO(LOG_TAG, "mode-1 check of member %s epoch %llu: code %d, "
+                         "not dialled (%s)", q->peer, (unsigned long long)q->epoch,
+                         (int)code, text[why]);
+        }
+    }
+}
+
 /* A mode-1 request's turn has come: read the member's signed record NOW, the
  * address to dial, its sequence number, and apply the rules of the address
  * (strict: routable) and of the dial data (another IP than the observed one).
@@ -2190,7 +2235,6 @@ static int resolve_record(nodus_p2p_reach_t *r, req_t *q)
 {
     const uint8_t *rec = NULL;
     cmt_p2p_addr_rec_t rr;
-    cmt_p2p_netaddr_t na;
     uint64_t seq = 0;
 
     if (r->h->book != NULL) {
@@ -2201,14 +2245,12 @@ static int resolve_record(nodus_p2p_reach_t *r, req_t *q)
     }
     if (rec == NULL ||
         cmt_p2p_addr_rec_parse(rec, CMT_P2P_ADDR_REC_SIZE, &rr) != CMT_OK) {
-        send_answer(r, q, NODUS_REACH_CODE_NO_RECORD, 0);
-        q->st = R_DONE;
+        answer_undialed(r, q, NODUS_REACH_CODE_NO_RECORD, UD_NO_RECORD);
         return -1;
     }
-    na = cmt_p2p_netaddr_new_ip_port(&rr.ip, rr.port);
-    if (r->h->cfg.addr_book_strict && !cmt_p2p_netaddr_routable(&na)) {
-        send_answer(r, q, NODUS_REACH_CODE_REFUSED, 0);
-        q->st = R_DONE;
+    if (r->h->cfg.addr_book_strict &&
+        !nodus_p2p_reach_routable(q->peer, &rr.ip, rr.port)) {
+        answer_undialed(r, q, NODUS_REACH_CODE_REFUSED, UD_ADDRESS);
         return -1;
     }
     q->dip = rr.ip;
@@ -2279,8 +2321,7 @@ static void svc_tick(nodus_p2p_reach_t *r, int64_t now)
             break;
         case R_DATA:
             if (now >= q->t_ns) {              /* the asker did not pay: refused */
-                send_answer(r, q, NODUS_REACH_CODE_REFUSED, 0);
-                q->st = R_DONE;
+                answer_undialed(r, q, NODUS_REACH_CODE_REFUSED, UD_NO_DATA);
             }
             break;
         case R_REPEAT:
@@ -2320,8 +2361,7 @@ static void svc_tick(nodus_p2p_reach_t *r, int64_t now)
         uint8_t tok[NODUS_REACH_DIALBACK_LEN];
 
         if (!quota_left(qt, q)) {
-            send_answer(r, q, NODUS_REACH_CODE_REFUSED, 0);
-            q->st = R_DONE;
+            answer_undialed(r, q, NODUS_REACH_CODE_REFUSED, UD_QUOTA);
             placed[cls]--;
             continue;
         }
@@ -2337,8 +2377,8 @@ static void svc_tick(nodus_p2p_reach_t *r, int64_t now)
         if (rc != 0) {
             /* a stranger is told there is no place; a dial this machine could
              * not even start (no route, no IPv6) is its own fault, code 5 */
-            send_answer(r, q, rc > 0 ? NODUS_REACH_CODE_BUSY : NODUS_REACH_CODE_FAULT, 0);
-            q->st = R_DONE;
+            answer_undialed(r, q, rc > 0 ? NODUS_REACH_CODE_BUSY : NODUS_REACH_CODE_FAULT,
+                            UD_NOT_STARTED);
             placed[cls]--;
             continue;
         }

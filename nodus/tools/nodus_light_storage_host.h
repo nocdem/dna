@@ -337,8 +337,8 @@ typedef struct {
      *  alone (NULL = none). Called on the host thread. */
     bool                  (*claimed)(void *ctx, uint64_t k);
     void                   *claimed_ctx;
-    /** TEST ONLY: addr_book_strict off, a dial source address, no PEX
-     *  rounds (the harness and the tests on loopback). */
+    /** TEST ONLY: addr_book_strict off; a dial source address (the harness
+     *  and the tests on loopback). */
     bool                    test_lax;
     const char             *test_dial_src;
 } nlsh_params_t;

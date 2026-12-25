@@ -291,7 +291,7 @@ its data or the node's key.
 
 > **Status of this part.** The program is written in the source tree and is **not published**:
 > there is no download and no version number for it yet. The nodes it talks to must run nodus
-> 0.27.2 or later: that release carries the new messages it speaks (the rows request on port
+> 0.27.3 or later: 0.27.2 brought the new messages it speaks (the rows request on port
 > 4001 and the reachability check on 4004 channel 0x74; [`ARCHITECTURE.md`](ARCHITECTURE.md)
 > "Light storage node") and switches the nodes' proof service on
 > ([`DEPLOY_RUNBOOK.md` §2.6](DEPLOY_RUNBOOK.md) "The light storage

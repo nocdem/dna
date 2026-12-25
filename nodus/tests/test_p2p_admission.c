@@ -36,7 +36,10 @@
  *      message that would take the buffers above the budget closes the peer.
  *  K7  A new own address: sequence number higher, the record names the new
  *      address, the file holds the new number; when the number cannot be
- *      saved nothing changes (it is saved before the record is signed).
+ *      saved nothing changes (it is saved before the record is signed). A
+ *      new run that learns its address only while it runs (0.0.0.0, no
+ *      external address: the light node) goes on with the saved number, and
+ *      signs nothing when the file cannot be read.
  *  K8  Holder dials: the places are bounded, a holder with no request for
  *      the idle time is closed, one that is touched stays; a connection
  *      that was there already takes no place and is not closed; a dial that
@@ -110,7 +113,9 @@
  *      on_receive; for the limit change `> ch->budget_max - delta` ->
  *      `> ch->budget_max * 1000`.
  *  K7  nodus_p2p_host.c own_sign: change `if (seq_write(p, seq) != 0) {` to
- *      `if (0) {` (signs without saving).
+ *      `if (0) {` (signs without saving); in nodus_p2p_host_set_own_address
+ *      `!h->have_own_rec &&` to `0 &&` (a new run begins again at 1), and delete the `return -1;`
+ *      after the failed seq_read there (an emptied file: signs 1).
  *  K8  nodus_p2p_host.c holders_tick: `< h->budget.holder_idle_ns) {` to
  *      `< INT64_MAX) {` (nobody is closed); `cmt_p2p_switch_is_dialing(&h->sw,
  *      na->id)` to `true` (a failed dial keeps its place); in holder_dial
@@ -329,6 +334,8 @@ typedef struct {
     int         uncond[2];
     int         twin_of;                    /* > 0: the identity of node
                                              * twin_of - 1 (default: own)    */
+    const char *dir;                        /* the folder of an earlier build
+                                             * (default: a new one)          */
     nodus_p2p_budget_t bud;
 } spec_t;
 
@@ -344,9 +351,13 @@ static int node_build(int i, const char *root, const uint8_t chain[32],
     int k;
 
     memset(n, 0, sizeof(*n));
-    snprintf(n->dir, sizeof(n->dir), "%s/N%d", root, g_dirs++);
+    if (s->dir != NULL) {
+        snprintf(n->dir, sizeof(n->dir), "%s", s->dir);
+    } else {
+        snprintf(n->dir, sizeof(n->dir), "%s/N%d", root, g_dirs++);
+    }
     snprintf(n->ipstr, sizeof(n->ipstr), "%s", s->ip);
-    if (mkdir(n->dir, 0700) != 0 ||
+    if ((s->dir == NULL && mkdir(n->dir, 0700) != 0) ||
         ident_make(&n->id, (uint8_t)(0x31 + (s->twin_of > 0 ? s->twin_of - 1 : i)),
                    (uint8_t)(0x91 + (s->twin_of > 0 ? s->twin_of - 1 : i))) != 0 ||
         cmt_p2p_pubkey_to_id(n->id.pk.bytes, n->sid) != CMT_OK ||
@@ -1131,7 +1142,7 @@ static int run_k7(const char *root, const uint8_t chain[32])
     uint64_t before, filev;
     cmt_p2p_addr_rec_t rr;
     cmt_p2p_ip_t want;
-    char path[300];
+    char path[300], dir[sizeof(N[0].dir)];
 
     free_all();
     memset(&sp, 0, sizeof(sp));
@@ -1166,6 +1177,32 @@ static int run_k7(const char *root, const uint8_t chain[32])
     CHECK(rmdir(path) == 0, "K7: the file is restored");
     CHECK(nodus_p2p_host_set_own_address(&N[0].h, "127.0.0.102", 4004) == 0 &&
           N[0].h.own_seq == before + 1, "K7: and the next address works");
+    /* the light node's way: it listens on every address, has no external
+     * address and learns its own only while it runs. A new run goes on with
+     * the saved number */
+    before = N[0].h.own_seq;
+    CHECK(before >= 3 && read_seq_file(0, &filev) && filev == before,
+          "K7: the first run ends with its number in the file");
+    snprintf(dir, sizeof(dir), "%s", N[0].dir);
+    free_all();
+    memset(&sp, 0, sizeof(sp));
+    sp.ip = "0.0.0.0";
+    sp.pex = true;
+    sp.dir = dir;
+    CHECK(node_build(0, root, chain, &sp) == 0 && !N[0].h.have_own_addr &&
+          !N[0].h.have_own_rec, "K7: a new run knows no address and has signed nothing");
+    CHECK(nodus_p2p_host_set_own_address(&N[0].h, "127.0.0.103", 4004) == 0 &&
+          N[0].h.own_seq == before + 1 && read_seq_file(0, &filev) && filev == before + 1,
+          "K7: its first record is one higher than the last of the run before");
+    CHECK(cmt_p2p_addr_rec_parse(N[0].h.own_rec, CMT_P2P_ADDR_REC_SIZE, &rr) == CMT_OK &&
+          rr.seq == before + 1, "K7: and names that number");
+    /* a file without a number: nothing is signed, though it could be saved */
+    free_all();
+    CHECK(truncate(path, 0) == 0, "K7: the file is emptied");
+    CHECK(node_build(0, root, chain, &sp) == 0 &&
+          nodus_p2p_host_set_own_address(&N[0].h, "127.0.0.103", 4004) != 0 &&
+          !N[0].h.have_own_rec && !N[0].h.have_own_addr,
+          "K7: refused when the saved number cannot be read");
 out:
     return rc;
 }

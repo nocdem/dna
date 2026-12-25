@@ -65,7 +65,12 @@
  *      verdict is unknown, with four it is reachable.
  *  S5  Mode 1 without a record, and for a non-member: code 6.
  *  S6  A checker with addr_book_strict ON refuses a port other than 4004
- *      and then 4004 on a loopback address: code 4, no connection.
+ *      and then 4004 on a loopback address: code 4, no connection. What it
+ *      does dial is asked of nodus_p2p_reach_routable: public IPv4 and IPv6
+ *      addresses yes, loopback, private and link-local ones no, and nothing
+ *      without the asker's ID (nodus 0.27.2 asked without it, so every live
+ *      node refused every address). The whole way with addr_book_strict ON needs
+ *      public addresses: test_light_storage.sh with STAGEF_PUBLIC_IPS=1.
  *  S7  Three strangers and one member ask one checker at once: two
  *      strangers are served, one is answered busy, the member is served.
  *  S8  The checker's check connection leaves from ANOTHER IP than the
@@ -196,7 +201,8 @@
  *   S5/S10 svc_on_request mode 1: change `if (!member) {` (the one that
  *       answers NO_RECORD) to `if (0) {` (a non-member is answered from the
  *       book).
- *   S6  svc_on_request mode 0: change `strict &&` to `0 &&`.
+ *   S6  svc_on_request mode 0: change `strict &&` to `0 &&`;
+ *       nodus_p2p_reach_routable: delete the memcpy of the ID.
  *   S7  svc_on_request: change NODUS_P2P_REACH_PLACES_OTHER in the `others`
  *       test to 3.
  *   S8  r_claim: add `return false;` as its first statement.
@@ -247,8 +253,8 @@
  *       record has left" step fails at once).
  *   S26 svc_on_answer: replace `a->redo = true;` with `a->redo = false;` (never
  *       asked again after 6).
- *   S27 resolve_record: replace `send_answer(r, q, NODUS_REACH_CODE_NO_RECORD, 0);`
- *       with `send_answer(r, q, NODUS_REACH_CODE_REFUSED, 0);` (code 4, not 6).
+ *   S27 resolve_record: in its first `answer_undialed(` replace
+ *       NODUS_REACH_CODE_NO_RECORD with NODUS_REACH_CODE_REFUSED (code 4, not 6).
  *   S28 cmt_p2p_addrbook_verifying: `return true;` -> `return false;`.
  *   S29 resolve_record: delete the `if (cmt_p2p_addrbook_verifying(...)) {
  *       return 1; }` block (the request reads B's OLD record in the pass in which
@@ -1726,6 +1732,29 @@ static int run_service(const char *root, const uint8_t chain[32])
     want[0].min = 2;
     CHECK(drive(all_mask(), pred_wait2, &w2, watch_pools, NULL), "S6: refused (address)");
     CHECK(g_max_slots[SA] == 0 && g_max_slots[SS] == 0, "S6: no check connection was made");
+    {   /* the other half of the rule: what a strict checker does dial. Both
+         * callers (mode 0, the signed record of mode 1) ask this function */
+        static const struct { const char *ip; bool ok; } A[] = {
+            { "203.0.113.7", true },  { "8.8.8.8", true },
+            { "2001:4860:4860::8888", true },
+            { "127.0.0.1", false },   { "10.1.2.3", false },
+            { "172.16.0.9", false },  { "192.168.0.88", false },
+            { "169.254.1.1", false }, { "0.0.0.0", false },
+            { "::1", false },         { "fe80::1", false }, { "fd00::1", false },
+        };
+        cmt_p2p_ip_t ip;
+        size_t k;
+
+        for (k = 0; k < sizeof(A) / sizeof(A[0]); k++) {
+            CHECK(cmt_p2p_ip_parse(A[k].ip, strlen(A[k].ip), &ip) &&
+                  nodus_p2p_reach_routable(N[SA].sid, &ip, NODUS_P2P_REACH_PORT) ==
+                      A[k].ok, "S6: public addresses are dialled, others are not");
+        }
+        CHECK(cmt_p2p_ip_parse("8.8.8.8", 7, &ip) &&
+              !nodus_p2p_reach_routable("", &ip, NODUS_P2P_REACH_PORT) &&
+              !nodus_p2p_reach_routable(NULL, &ip, NODUS_P2P_REACH_PORT),
+              "S6: no ID, no answer 'routable'");
+    }
 
     /* ── S7: two stranger places; a member is never busy ── */
     new_case();

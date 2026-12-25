@@ -71,7 +71,7 @@
 #      and the light node goes on after the change of the set.
 #   8  restarts: (b) stopped while a span of fresh blocks is being written
 #      (numbers: records before the stop and after the start; the file must
-#      not be thrown away), (d) SIGKILL, (e) all seven nodes stopped and
+#      not be thrown away), (d) SIGKILL (the number of its address record goes on), (e) all seven nodes stopped and
 #      started while it runs, (f) started while NO node runs, from a folder
 #      with a stored header. (a) interrupting a download of an assigned file is
 #      step 15, (c) a segment build is step 18.
@@ -151,7 +151,9 @@
 # chain born at generation 8 has every switch row at height 0). Members: the
 # light node, 4, 5, 6 at first, then 7, 1, 2 in step 9 (7 at most), 7 in step 16. Ports: the
 # seven nodes use 14000-14064; the light node listens on 14500 (own address
-# 127.0.0.2); nothing else is opened. Everything lives under
+# 127.0.0.2), with STAGEF_PUBLIC_IPS=1 on 4004 of every address, as in
+# production (own address 203.0.113.2, which it learns from the checkers);
+# nothing else is opened. Everything lives under
 # $BASE_DIR (the light node in $BASE_DIR/light1, its run.out / storage.log).
 #
 # BUILD FLAGS (nodus-server AND nodus-cli AND nodus-light from ONE tree)
@@ -176,6 +178,8 @@
 #   STAGEF_CC_GRACE_SAFETY=15 STAGEF_CC_GRACE_ERGONOMIC=15
 #   STAGEF_TREASURY_POOL1_RAW=1000000000000000   (pool 1 funded: no pay without)
 #   STAGEF_STATE_SYNC=1                          (step 6: the nodes serve snapshots)
+#   STAGEF_PUBLIC_IPS=1                          (instead of STAGEF_DISTINCT_IPS: each node
+#     on 203.0.113.(10+N) and addr_book_strict on; --resume only, see below)
 #   STAGEF_DISTINCT_IPS=1                        (each node on 127.0.0.(10+N); may be
 #     set only for --resume, the preparation runs without it too)
 #   STAGEF_NODUS_BIN STAGEF_NODUSCLI_BIN         (the build above);
@@ -213,9 +217,16 @@
 #    window is missed the step is [MISSING COVERAGE] (exit 99), never a pass.
 #  - Step 19 makes the light node the only source by `fetch_not_held` (fault build)
 #    on every other full node; the log of the receiving node names the giver.
-#  - Distinct addresses are loopback addresses of one machine: no NAT, no
-#    router. addr_book_strict is off (loopback is not routable); every other
-#    filter of port 4004 is the production one (STAGEF_DISTINCT_IPS=1).
+#  - A false [FAIL] "the pump stopped ... 3 fault", "Auth FAILED": a node of this
+#    cluster is ONE program, logins wait while it waits for the disk, and a login
+#    is given up after 3 s. A 4 GB copy with a forced write (`sync -f`) on the same
+#    disk held all seven nodes for up to 4.95 s (measured 2026-12-25): copy
+#    chains before the run, not beside it.
+#  - Distinct addresses are addresses of one machine: no NAT, no router. With
+#    STAGEF_DISTINCT_IPS=1 addr_book_strict is off (loopback is not routable);
+#    every other filter of port 4004 is the production one. With
+#    STAGEF_PUBLIC_IPS=1 (in tools/light_storage_netns.sh) it is on too: only
+#    that run shows that the port check works on the live network.
 # ESTIMATE (block counts, NOT measured; pumped chain ~4.7 s a block, JUDGMENT
 # from README "timeout_commit 4 s"): prepare ~395 blocks ~ 0.5 h; steps 1-8 up to
 # segment 2 published (750) ~ 0.5 h; steps 5-7, 10-12 to ~1250 ~ 1.2 h; step 9
@@ -279,7 +290,9 @@ CONF="$BASE_DIR/v2_genesis.conf"
 N="$STAGEF_COMMITTEE_SIZE"
 LOGD="$BASE_DIR/lstest"; mkdir -p "$LOGD"
 LDIR="$BASE_DIR/light1"
-LIP=127.0.0.2; LPORT=14500
+LIP=127.0.0.2; LPORT=14500; LIP_WRONG=127.0.0.3; STRICT=()
+# every address rule on: a strict checker dials port 4004 only
+if stagef_public_ips; then LIP=203.0.113.2; LPORT=4004; LIP_WRONG=203.0.113.3; STRICT=(--strict-addresses); fi
 STEP9_SEGMENTS="${LS_STEP9_SEGMENTS:-10}"
 SPAN_LOSS_MAX="${LS_SPAN_LOSS_MAX:-0}"
 FRESH_K="${LS_FRESH_SEGMENT:-2}"        # step 4 watches this segment being built
@@ -371,7 +384,11 @@ done
 # No --update-every: since the decision 2026-12-25 (one proof per epoch) the light
 # node looks for a header and takes a proof by its own rule (a new epoch announced
 # by the validators), and that is what runs here.
-LOCAL=(--local-test --bind "$LIP" --listen "$LPORT" --dial-source "$LIP")
+LOCAL=(--local-test "${STRICT[@]}" --bind "$LIP" --listen "$LPORT" --dial-source "$LIP")
+# the production form: it listens on 0.0.0.0 and knows its own address only from
+# the port check (with --bind the address is known at start: another way through
+# the code, which hid that the number of its address record began again at 1)
+if stagef_public_ips; then LOCAL=(--local-test "${STRICT[@]}" --listen "$LPORT" --dial-source "$LIP"); fi
 lt()  { local sub="$1"; shift; "$LIGHT" storage "$sub" --data "$LDIR" --chain-id "$CHAIN_HEX" "$@"; }
 LRC=0; LOUT=""
 lt_rc() {      # lt_rc LOGNAME SUB ARGS... — output to $LOGD/LOGNAME, rc in LRC
@@ -498,7 +515,7 @@ step1() {
     ok "1: init: node key ${LFP:0:16}.."
     # blocked listener: the checkers dial the address they SAW (the dial source .2) but the
     # listener is on .3 — nobody answers there (no root needed)
-    lt_rc check_blocked lt check "${NODE_ARGS[@]}" --local-test --bind 127.0.0.3 --listen "$LPORT" \
+    lt_rc check_blocked lt check "${NODE_ARGS[@]}" --local-test "${STRICT[@]}" --bind "$LIP_WRONG" --listen "$LPORT" \
         --dial-source "$LIP"
     [ "$LRC" = 3 ] || die "1: check with the listener on the wrong address exited $LRC, expected 3 (not reachable)"
     ok "1: check with a blocked listener: exit 3, \"cannot be reached\""
@@ -809,12 +826,17 @@ step8() {
     LIGHT_NEEDED=1
     local t n0 n1 f sz0 sz1 span
     # (d) SIGKILL once
-    local held0; held0=$(held_ks | tr '\n' ' ')
+    local held0 s0; held0=$(held_ks | tr '\n' ' ')
+    s0=$(cat "$LDIR/nodus.addr_seq" 2>/dev/null || echo 0)
+    [ "$s0" -ge 1 ] || die "8d: the light node has signed no address record (nodus.addr_seq: $s0)"
     stop_light KILL; sleep 1
     start_light
     wait_cond "8d: after SIGKILL the light node verified blocks again" $(( 2 * E )) light_ready
     [ "$(held_ks | tr '\n' ' ')" = "$held0" ] || die "8d: the finished files changed across SIGKILL ([$held0] -> [$(held_ks | tr '\n' ' ')])"
-    ok "8d: SIGKILL: restarted, no lock error, files unchanged [$held0]"
+    # the nodes refuse an address record that is not newer than the one they hold
+    wait_cond "8d: the address record signed after the restart has a higher number than $s0" $(( 2 * E )) \
+        'test "$(cat "$LDIR/nodus.addr_seq" 2>/dev/null || echo 0)" -gt "$s0"'
+    ok "8d: SIGKILL: restarted, no lock error, files unchanged [$held0]; its address record went on from number $s0 to $(cat "$LDIR/nodus.addr_seq")"
     # (b) in the middle of a span of fresh blocks (the open span file grows while it runs)
     span=$(ls "$LDIR/segments"/span-*.tmp 2>/dev/null | tail -1 || true)
     if [ -n "$span" ]; then
@@ -870,10 +892,16 @@ step10() {
     stagef_stop_node "$bad" TERM || die "stopping node$bad failed"
     NODUS_FAULT_STORAGE_ROWS_FLIP=5 stagef_spawn_node "$bad" || die "node$bad did not come up with the fault"
     nstart=$(grep -c 'QGP_FAULT_INJECT: serving altered dnac_storage_rows' "$nlog" || true)
-    wait_cond "node$bad served altered rows to the light node" $(( 3 * E )) \
+    # one proof an epoch, each asked first of the node after the one before
+    # (nlsc_refresh): the turn of node $bad comes within N epochs
+    wait_cond "node$bad served altered rows to the light node" $(( (N + 1) * E )) \
         'test "$(grep -c "QGP_FAULT_INJECT: serving altered" "$nlog" || true)" -gt "$nstart"'
     wait_tip $(( $(tip_of 1) + E + 2 ))
-    [ "$(held_ks | tr '\n' ' ')" = "$held0" ] || die "10: the finished files changed while a node sent false rows ([$held0] -> [$(held_ks | tr '\n' ' ')])"
+    # nothing deleted: every file of before is still there (a new one may have
+    # been finished meanwhile, the step can last a third of a period)
+    local k; for k in $held0; do
+        held_ks | grep -x "$k" > /dev/null || die "10: seg-$k is gone while a node sent false rows ([$held0] -> [$(held_ks | tr '\n' ' ')])"
+    done
     [ "$(skv locked)" = 0 ] && light_alive || die "10: the light node is locked or ended"
     [ "$(skv state)" = 7 ] || die "10: the light node's state is $(skv state), expected 7 (working)"
     ok "10: node$bad served altered rows (table 5) $(( $(grep -c 'QGP_FAULT_INJECT: serving altered dnac_storage_rows' "$nlog") - nstart )) times; no file deleted, not locked, still working"
