@@ -973,6 +973,12 @@ textarea.roles-paste { font-family: var(--mono); font-size: 11px; line-height: 1
 .roles-kv dt { color: var(--muted); }
 .roles-kv dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .roles-node .stake-actions button { margin: 0; }
+/* The new tab an answer of the Nodus Storage program arrives in (src/storage-link.js showAnswerTab):
+   it covers the page, whose wallet is locked in this tab. */
+.storage-answer-tab { position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column; align-items: stretch; justify-content: center; gap: 12px; padding: 24px max(18px, calc((100vw - 560px) / 2)); background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.55; overflow: auto; }
+.storage-answer-tab p { margin: 0; }
+.storage-answer-tab textarea { font-family: var(--mono); font-size: 11px; line-height: 1.5; word-break: break-all; }
+.storage-answer-tab button { align-self: flex-start; margin: 0; }
 @media (max-width: 760px) {
   .roles-actions button { min-height: 44px; }
   .roles-actions button.roles-primary { flex: 1 1 100%; }

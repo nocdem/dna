@@ -569,6 +569,16 @@ The Connect core (`connect/nc_*.c`, linked into `send.wasm`) reads and writes th
 - **Browser state.** The key `own` holds `gen`, `profileSeq`, `profileEnd` and `listEnd` (`store.js`). `NETWORK_GENERATION` (`'1'`, `ui/text.js`) makes a device forget once, per saved state, what it had seen of the old network (own-record memory, each contact's "listed" flag, cached profiles); contacts, history and keys stay.
 - **One version.** The wallet site, the extension and Connect carry the same release number.
 
+## Connect to this computer: the Nodus Storage program answers without copying (unreleased)
+
+On a Windows desktop "Become a storage node" of the Connect site opens with a choice: "Connect to this computer" and "My node is on another computer". The second one is the screen as before (the node's command and the pasted consent); every other system gets that screen at once. The screen exists on the Connect site only (`src/connect-main.js`), so the wallet site and the extension do not change.
+
+- **The button** opens the link `nodus-storage:connect?v=1&from=connect&t=<32 hex>&code=<request code>` in the click. The request code is the one of `docs/plans/decisions/2026-10-14-consent-request-code.md`; `t` is a random number for this one request. The page then says "Waiting for Nodus Storage…" with the wallet in the form `2f0d…a91c`, as the program shows it. After 3 seconds without the page losing focus it adds that the program is not on this computer.
+- **The answer** comes back in a new tab, in the part of the address after `#` (`#storage-answer=<t>.<base64url of the consent>`), which a browser does not send to a server. That tab takes it out of the address at once and hands it over a `BroadcastChannel` of the site to the tab that asked. Its own wallet stays locked. If no tab takes it within 3 seconds, it shows the text with Copy.
+- **What is accepted.** Only an answer with the number of the open request, once, within 30 minutes (the program takes a link for 15 and may check for 5 more), at most 64 KB encoded and 32 KB of text. Leaving the screen, Cancel or locking ends the request. The consent goes into the same field as a pasted one and through the same checks; Review and Confirm stay the user's steps. Nothing is stored on the device.
+- **Files.** `src/storage-link.js` (link, answer, open request, the new tab), `src/nodus-roles.js` (choice, waiting, taking the answer), `src/connect-main.js`.
+- **Tests.** `node --test test/storage-link.test.js`; `CHROMIUM_PATH=… node test/browser-nodus-roles.js` plays the program's page with a small local server written from the contract. Not covered there: the browser's own question before it opens a program, and whether every browser takes the focus away from the page for it; that needs a Windows computer.
+
 ## Contact requests only the recipient can read (0.1.185, 2026-12-23)
 
 Decisions: `docs/plans/decisions/2026-12-23-kurultay-60-contact-request-privacy-summary.md`; formats and byte tables: `connect/nc_core.h`; the records on the network: `nodus/docs/DHT.md`, section 15. Until 0.1.184 a contact request lay on the network in the open: the note and the salt of the pair could be read by anyone.

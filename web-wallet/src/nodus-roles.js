@@ -56,8 +56,18 @@
 // - Every text through textContent; no innerHTML. Nothing is stored on the
 //   device (decision 2026-10-02-device-cache-only-when-saved: the page keeps
 //   its state in memory and clears it on lock).
+// - "Connect to this computer" (Windows desktops, operator 2026-12-24 / 25;
+//   contract tasks/ls/gui/connect-contract.md): the same consent, taken from
+//   the Nodus Storage program instead of copied. The program's answer goes
+//   into the same field and through the same checks; the open request (one at
+//   a time, 30 minutes, used once, src/storage-link.js) lives in memory and
+//   is dropped by leaving the screen, locking or cancelling. Nothing from
+//   outside is put into the page as markup.
 import { formatUnits } from './core.js';
 import { NODUS_ASSET } from './nodus/network.js';
+import {
+  ANSWER_CHANNEL, MISSING_PROGRAM_MS, MISSING_PROGRAM_TEXT, buildStorageLink, createOpenRequest, isWindowsDesktop, listenForAnswers, shortWallet
+} from './storage-link.js';
 import {
   HF6_NOT_YET_TEXT, parseHf6Rules, parseRulesetInfo, parseBalance, parseValidators, parseStakingRules,
   checkConsent, storageNodes, prepareHf6, shortKey, UNSTAKE_STATUSES, hf6Bonds, expiryHeightFor,
@@ -242,14 +252,27 @@ let screen = 'home';
 let facts = null, witnesses = null, storage = null, readSeq = 0;
 let form = freshForm();
 let fieldCount = 0;
+// "Connect to this computer": the one open request and what watches for the
+// program to open (the 3 s timer, the page losing focus). Cleared by stopLink.
+const linkRequest = createOpenRequest();
+let linkTimer = null, linkUnwatch = null, answerStop = null;
+function stopLink() {
+  linkRequest.cancel();
+  if (linkTimer !== null) { clearTimeout(linkTimer); linkTimer = null; }
+  if (linkUnwatch) { linkUnwatch(); linkUnwatch = null; }
+}
 
 function freshForm() {
+  // way: the "Become a storage node" start, null (the choice, Windows
+  // desktops; elsewhere the same as 'other'), 'other' (the node's command and
+  // the pasted consent: the screen as before) or 'link' (waiting for the
+  // Nodus Storage program on this computer); link: { missing } while waiting;
   // kind: the consent kind of the screen ('stake' | 'storageRegister');
   // reviewKind: the kind of the prepared transaction (the "My registered
   // nodes" screen prepares 'unstake' or 'storageExit');
   // exitNode / stopWitness: the storage node / witness the prepared leave
   // names; error / errorFor: the last failure and the kind it belongs to.
-  return { kind: null, reviewKind: null, consent: '', check: null, checkError: '', bond: '', commission: '', exitNode: '', stopWitness: '', expiry: null, prepared: null, busy: false, status: '', error: '', errorFor: null };
+  return { way: null, link: null, kind: null, reviewKind: null, consent: '', check: null, checkError: '', bond: '', commission: '', exitNode: '', stopWitness: '', expiry: null, prepared: null, busy: false, status: '', error: '', errorFor: null };
 }
 
 function el(tag, { className, text } = {}, ...children) {
@@ -352,6 +375,7 @@ function runCheck() {
 }
 
 function goto(next, patch = {}) {
+  stopLink();
   screen = next;
   form = { ...freshForm(), ...patch };
   witnesses = null; storage = null;
@@ -382,7 +406,7 @@ function view() {
   const out = [btn('← Nodus', () => goto('home'), 'secondary small roles-back')];
   out.push(...gateNotes());
   if (screen === 'witness') out.push(...consentFlow('stake'));
-  else if (screen === 'storage') out.push(...consentFlow('storageRegister'));
+  else if (screen === 'storage') out.push(...storageStart());
   else if (screen === 'nodes') out.push(...witnessesView(), ...storageList());
   if (form.status) out.push(el('p', { className: 'roles-status', text: form.status }));
   return out;
@@ -420,6 +444,98 @@ function homeView() {
       row('Become a storage node', `Keep a copy of the chain’s archive. ${b ? `Bond ${nodus(b.storageBond)}.` : bondsMissingText()}`, () => goto('storage', { kind: 'storageRegister' }), 'storage'),
       row('My registered nodes', 'See the witness and storage nodes this wallet owns; stop a witness or leave storage and get the bond back. Fee only.', () => goto('nodes'), 'nodes'))
   ];
+}
+
+// ── "Become a storage node": the choice and "Connect to this computer" ───
+// Shown on Windows desktops only (the Nodus Storage program exists only
+// there); every other system gets the screen of "My node is on another
+// computer" at once, exactly as before.
+const windowsDesktop = () => isWindowsDesktop({ userAgentData: globalThis.navigator?.userAgentData, userAgent: globalThis.navigator?.userAgent });
+function storageStart() {
+  if (form.prepared || form.way === 'other') return consentFlow('storageRegister');
+  if (form.way === 'link') return linkWaiting();
+  return windowsDesktop() ? storageChoice() : consentFlow('storageRegister');
+}
+// The request code can be made once the block height and the chain are read
+// (as the command of the other way).
+const linkReady = () => form.expiry !== null && typeof client?.chainId === 'string' && HEX64.test(client.chainId);
+function storageChoice() {
+  const connect = btn('Connect to this computer', () => startLink(), 'roles-primary');
+  connect.dataset.action = 'connect-computer';
+  connect.disabled = !linkReady();
+  const other = btn('My node is on another computer', () => { form.way = 'other'; render(); }, 'secondary small');
+  other.dataset.action = 'other-computer';
+  return [card(null,
+    el('p', { className: 'roles-big', text: 'Become a storage node' }),
+    el('p', { className: 'hint', text: 'Your wallet pays the bond and receives the rewards. The Nodus Storage program on this computer keeps the files.' }),
+    linkReady() ? null : el('p', { className: 'hint', text: 'Connecting to this computer is offered once the network’s current block height and chain are read.' }),
+    el('div', { className: 'roles-actions' }, other, connect),
+    form.error && form.errorFor === 'storageRegister' ? el('p', { className: 'roles-error', text: form.error }) : null)];
+}
+// The click that opens the link: the token is made and the link is opened in
+// this same call (the browser asks "open this program?" only for a click's
+// own navigation). The page then waits for the answer, or for three seconds
+// to pass without the page losing focus (the program did not open).
+function startLink() {
+  if (!client || form.prepared || !linkReady()) return;
+  let url;
+  try {
+    const code = consentRequestCode({ kind: 'storageRegister', owner: client.fingerprint, expiry: form.expiry, chainId: client.chainId });
+    stopLink();
+    url = buildStorageLink({ from: 'connect', token: linkRequest.open(), code });
+  } catch (error) {
+    stopLink();
+    form.error = error.message; form.errorFor = 'storageRegister'; render();
+    return;
+  }
+  form.error = ''; form.errorFor = null; form.status = '';
+  form.way = 'link'; form.link = { missing: false };
+  const seen = () => { if (linkTimer !== null) { clearTimeout(linkTimer); linkTimer = null; } };
+  const onHidden = () => { if (document.visibilityState === 'hidden') seen(); };
+  window.addEventListener('blur', seen);
+  document.addEventListener('visibilitychange', onHidden);
+  linkUnwatch = () => { window.removeEventListener('blur', seen); document.removeEventListener('visibilitychange', onHidden); };
+  linkTimer = setTimeout(() => { linkTimer = null; if (form.way === 'link' && form.link) { form.link.missing = true; render(); } }, MISSING_PROGRAM_MS);
+  const opener = document.createElement('a');
+  opener.href = url; opener.rel = 'noopener';
+  document.body.append(opener); opener.click(); opener.remove();
+  render();
+}
+function linkWaiting() {
+  const cancel = btn('Cancel', () => { stopLink(); form.way = null; form.link = null; render(); }, 'secondary small');
+  cancel.dataset.action = 'cancel-link';
+  const wallet = el('code', { className: 'roles-fp-inline', text: shortWallet(client.fingerprint) });
+  wallet.dataset.field = 'link-wallet';
+  const nodes = [
+    el('p', { className: 'roles-big', text: 'Waiting for Nodus Storage…' }),
+    el('p', { className: 'hint', text: 'In the Nodus Storage program on this computer, check that this is your wallet and answer there:' }),
+    wallet
+  ];
+  if (form.link?.missing) {
+    const note = el('p', { className: 'roles-amber', text: MISSING_PROGRAM_TEXT });
+    note.dataset.note = 'program-missing';
+    const other = btn('My node is on another computer', () => { stopLink(); form.way = 'other'; form.link = null; render(); }, 'secondary small');
+    other.dataset.action = 'other-computer';
+    nodes.push(note, el('div', { className: 'roles-actions' }, other, cancel));
+  } else nodes.push(el('div', { className: 'roles-actions' }, cancel));
+  const box = card(null, ...nodes);
+  box.setAttribute('role', 'status');
+  return [box];
+}
+// The answer of the program (src/storage-link.js listenForAnswers). It is
+// taken only while this page waits for one, only with the open request's own
+// token, and once; the consent then goes into the same field as a pasted one
+// and through the same checks (runCheck). true: taken.
+export function acceptStorageAnswer(t, consent) {
+  if (!client || screen !== 'storage' || form.way !== 'link' || form.prepared || typeof consent !== 'string') return false;
+  if (!linkRequest.take(t).ok) return false;
+  stopLink();
+  form.way = 'other'; form.link = null;
+  form.consent = consent; form.error = ''; form.errorFor = null;
+  form.status = 'Nodus Storage answered. Its consent is in the field below, with the checks; press Review when every check passed.';
+  runCheck();
+  render();
+  return true;
 }
 
 function card(step, ...children) {
@@ -645,7 +761,8 @@ async function confirmPrepared() {
     // "pending": the live state is the notice at the bottom (src/tx-notice.js,
     // opened by record.settled) and the Activity list.
     const done = `${ACTIVITY_TITLES[kind]} submitted. Transaction ID ${hash}. Its status is tracked in Activity and shown live at the bottom of the screen.`;
-    goto(screen, { kind: screen === 'witness' ? 'stake' : screen === 'storage' ? 'storageRegister' : null, status: done, bond: screen === 'witness' && bondsNow() ? formatUnits(bondsNow().stakeMin, NODUS_ASSET.decimals) : '' });
+    // (storage: back on the screen of the pasted consent, where the line above shows; not on the choice)
+    goto(screen, { way: screen === 'storage' ? 'other' : null, kind: screen === 'witness' ? 'stake' : screen === 'storage' ? 'storageRegister' : null, status: done, bond: screen === 'witness' && bondsNow() ? formatUnits(bondsNow().stakeMin, NODUS_ASSET.decimals) : '' });
   } catch (error) {
     record.settled(false);
     if (c !== client) return;
@@ -724,9 +841,15 @@ export function mountNodusRoles({ panelNode, rootNode }) {
   // The page is available whenever the wallet is open (its own text says
   // what is missing while the network connects).
   if (panel) panel.hidden = false;
+  // Answers of the Nodus Storage program arrive in a new tab of this site,
+  // which hands them to the tab with the open request over this channel.
+  if (!answerStop && typeof globalThis.BroadcastChannel === 'function') {
+    answerStop = listenForAnswers({ channel: new globalThis.BroadcastChannel(ANSWER_CHANNEL), accept: acceptStorageAnswer });
+  }
   render();
 }
 function start(detail) {
+  stopLink();
   client = detail?.client || null;
   lockedInputs = typeof detail?.lockedInputs === 'function' ? detail.lockedInputs : () => new Set();
   roleRecorder = typeof detail?.roleRecorder === 'function' ? detail.roleRecorder : null;
@@ -734,6 +857,7 @@ function start(detail) {
   void readFacts();
 }
 function reset() {
+  stopLink();
   readSeq++;
   form.prepared?.cancel?.();
   client = null; lockedInputs = () => new Set(); roleRecorder = null;
