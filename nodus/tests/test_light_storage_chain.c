@@ -36,6 +36,8 @@
  *     dropped from the askers; every proof's keys strictly ascending 1..128
  *     including this node's.
  *  H  members: one that left at the boundary (released, still in set(H-E)),
+ *     one that left before its first set (out only from two epochs after the
+ *     epoch of its exit; break: own_state without the exit height),
  *     one exchanged with the set size unchanged, a proof refused during that
  *     change (stale rows of an older height: no fault; labelled with the
  *     proof's height: a bad node).
@@ -226,6 +228,7 @@ typedef struct {
     uint64_t  seg_pub[40];
     size_t    nseg;
     uint8_t   reg_status[16];
+    uint64_t  me_exit;          /* exit height of this node's row; 0 = the usual */
 } spec_t;
 
 static void spec_cc(spec_t *s, uint8_t p, uint64_t v, uint64_t eff,
@@ -376,13 +379,14 @@ static void world_free(world_t *w) {
     memset(w, 0, sizeof(*w));
 }
 
-static void reg_row_bytes(unsigned i, uint8_t status, uint8_t *p) {
+static void reg_row_bytes(unsigned i, uint8_t status, uint64_t me_exit, uint8_t *p) {
     memcpy(p, g_fp[i], 64);
     memset(p + 64, (int)(0x50 + (i & 0x0f)), 64);
     put_be64(1000u + i, p + 128);
     p[136] = status;
     put_be64(1u + i, p + 137);
-    put_be64(status == DNA_V2_STORAGE_ACTIVE ? 0u : 9u + i, p + 145);
+    put_be64(status == DNA_V2_STORAGE_ACTIVE ? 0u :
+             i == ME && me_exit != 0 ? me_exit : 9u + i, p + 145);
     put_be32(i % 3u, p + 153);
     put_be64(i % 4u, p + 157);
 }
@@ -509,7 +513,7 @@ static int world_make(world_t *w, const spec_t *sp) {
         for (unsigned i = 0; i < sp->nm; i++) {
             uint8_t row[NODUS_SA_REGISTRY_ROW_LEN];
             dna_v2_storage_node_row_t d;
-            reg_row_bytes(i, sp->reg_status[i], row);
+            reg_row_bytes(i, sp->reg_status[i], sp->me_exit, row);
             reg_row_decode(row, &d);
             memcpy(rk + i * 64, g_fp[i], 64);
             if (dna_v2_storage_node_leaf_hash(&d, rv[i]) != 0) return -1;
@@ -567,7 +571,7 @@ static size_t world_reg_rows(const world_t *w, const uint8_t (*fps)[64],
     for (size_t i = 0; i < n; i++) {
         int x = idx_of_fp(fps[i]);
         if (x < 0 || (unsigned)x >= w->sp.nm || x == skip_idx) continue;
-        reg_row_bytes((unsigned)x, w->sp.reg_status[x], out + len);
+        reg_row_bytes((unsigned)x, w->sp.reg_status[x], w->sp.me_exit, out + len);
         len += NODUS_SA_REGISTRY_ROW_LEN;
     }
     return len;
@@ -1793,7 +1797,10 @@ static int group_g(void) {
 
 /* ═══ H: members that leave, change, and a proof refused meanwhile ═════ */
 
-static world_t WA, WB, WC, WX;
+/* H = 9E. (8E, 9E] is the epoch before: refused in the whole epoch that starts at
+ * 9E; (7E, 8E] and before: taken. */
+static const uint64_t g_exit[4] = { 9 * E_LEN, 8 * E_LEN + 1, 8 * E_LEN, 7 * E_LEN + 1 };
+static world_t WA, WB, WC, WX, WR[4];
 
 static int build_boundary_worlds(void) {
     spec_t s;
@@ -1833,6 +1840,14 @@ static int build_boundary_worlds(void) {
     spec_set(&s, 9 * E_LEN, m_leave, 10);
     s.reg_status[ME] = DNA_V2_STORAGE_EXITING;
     if (world_make(&WX, &s) != 0) return -1;
+
+    /* WR: the same, RELEASED, by exit height (g_exit): the chain takes a new
+     * registration from two epochs after the epoch of the exit on */
+    s.reg_status[ME] = DNA_V2_STORAGE_RELEASED;
+    for (size_t i = 0; i < 4; i++) {
+        s.me_exit = g_exit[i];
+        if (world_make(&WR[i], &s) != 0) return -1;
+    }
     return 0;
 }
 
@@ -1880,6 +1895,20 @@ static int group_h(void) {
         nls_status_get(r.hub, &sts);
         CHECK(sts.state == NLS_ST_EXITING && sts.n_hold == 0,
               "exiting, not yet released, and nothing to hold");
+        rig_close(&r);
+    }
+
+    for (size_t i = 0; i < 4; i++) {
+        const world_t *wr[1] = { &WR[i] };
+
+        snprintf(g_ctx, sizeof(g_ctx), "H released, in no set, exit height %llu",
+                 (unsigned long long)g_exit[i]);
+        CHECK(rig_open(&r, wr, 1, 1, NULL) == 0, "rig");
+        CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "epoch 9E");
+        nls_status_get(r.hub, &sts);
+        CHECK(sts.n_hold == 0 &&
+              sts.state == (i < 2 ? NLS_ST_RELEASED_PREV : NLS_ST_RELEASED_OUT),
+              "out only when the chain takes a new registration in the next block");
         rig_close(&r);
     }
 
@@ -2677,6 +2706,7 @@ int main(void) {
 done:
     worlds_free();
     world_free(&WA); world_free(&WB); world_free(&WC); world_free(&WX);
+    for (size_t i = 0; i < 4; i++) world_free(&WR[i]);
     {
         const char *names[] = { "a.db", "i.db", "w.db", "r.db" };
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) rm_db(names[i]);

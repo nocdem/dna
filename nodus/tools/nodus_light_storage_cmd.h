@@ -251,15 +251,22 @@ typedef struct {
     int       state;            /* nls_state_t                               */
     int       port;             /* 0 not known, 1 open, 2 closed             */
     int64_t   port_since_unix;  /* when `port` last changed (a run's own)    */
-    int64_t   closed_since_unix;/* 0 = the port is not closed. THE time a port
-                                 * has been closed: it belongs to the node, not
-                                 * to one run. It starts at the first "closed"
-                                 * seen while it was 0 and ends only with "open"
+    int64_t   closed_since_unix;/* 0 = the port is not closed. THE time since
+                                 * when nobody could reach this registered node:
+                                 * it belongs to the node, not to one run. It
+                                 * starts at the first "closed" seen while it was
+                                 * 0 - or, when the program was not running
+                                 * before that, at the last time it was (a
+                                 * computer that is off cannot be reached
+                                 * either) - and ends only with "open" or when
+                                 * the node is not registered
                                  * (nlcmd_closed_since_next); "not known" in
                                  * between keeps it. A new run starts from the
-                                 * last status file's value, so a restart of the
-                                 * program, or a computer that was off, does not
-                                 * start the count again                      */
+                                 * last status file                           */
+    uint32_t  files_last;       /* the last number of files the chain gave this
+                                 * node (files_assigned while it was not 0),
+                                 * kept over runs; files_assigned falls to 0
+                                 * when a node failed three epochs in a row    */
     uint64_t  grace_until;      /* the block height the chain gives as the end
                                  * of this node's grace (its own verified row
                                  * of set(H), K9), 0 = none or not known: pay
@@ -282,9 +289,12 @@ typedef struct {
 void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap);
 
 /** The rule of nlcmd_state_t.closed_since_unix: the value after a verdict.
- *  port 2 (closed): `prev` when it is set, else `now`; port 1 (open): 0 (the
- *  only thing that ends it); port 0 (not known): `prev`. */
-int64_t nlcmd_closed_since_next(int64_t prev, int port, int64_t now);
+ *  registered 0 (nlcmd_registered_of): 0, a closed port costs nothing. Else
+ *  port 2 (closed): `prev` when it is set, else `off_since` when it is set (the
+ *  last time the program ran before this run, no verdict "open" since), else
+ *  `now`; port 1 (open): 0; port 0 (not known): `prev`. */
+int64_t nlcmd_closed_since_next(int64_t prev, int port, int registered,
+                                int64_t off_since, int64_t now);
 
 /* ── 1. the actions ──────────────────────────────────────────────────── */
 

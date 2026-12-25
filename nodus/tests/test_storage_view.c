@@ -64,6 +64,14 @@
  *      consent (same wallet and chain: new token; else the note) and
  *      nsv_memory_after_init (a new key forgets the four remembered steps; the
  *      old key keeps them).
+ *   H  the third check (in C, B and G): what a closed port means for a node that
+ *      lost its files, has none yet or is leaving (no time to save them); the
+ *      way back to pay from the last number of files, none when it is not known;
+ *      a time to act within rounded down; a node that left while the port step
+ *      was open; the link of a request that is being answered is never "too old".
+ *      Breaks: view.c node_view: `files = s->files_assigned` alone; drop the
+ *      SKIPPED branch; NSV_ROUND_DOWN -> 1; nsv_compute: drop the released test
+ *      of the port_help branch; link_note: drop `!f->consent_busy`.
  *
  * COMPILE FLAGS / ENVIRONMENT: none. No file, no clock (the time is a number
  *   in the facts), no thread, no socket, nothing left behind.
@@ -416,8 +424,8 @@ static void t_hours(void)
     nsv_closed_cost(NOW - 2100, NOW, 54, &c);
     CHECK(c.closed_for_s == 2100 && c.keep_left_s == K - 2100, "35 minutes");
     nsv_closed_cost(NOW - 3 * 3600, NOW, 0, &c);
-    CHECK(c.keep_left_s == 0 && c.back_to_pay_s == 16 * E,
-          "3 hours (more than 2.5 epochs), no files assigned: 16 epochs, nothing left");
+    CHECK(c.keep_left_s == 0 && c.back_to_pay_s == 0,
+          "3 hours (more than 2.5 epochs): nothing left; no number of files: no time to pay");
     nsv_closed_cost(NOW - (K - 1), NOW, 10, &c);
     CHECK(c.keep_left_s == 1, "one second before 2.5 epochs: one second left");
     nsv_closed_cost(NOW - K, NOW, 10, &c);
@@ -440,8 +448,8 @@ static void t_hours(void)
           "screen 6 of the drawing");
     CHECK(strstr(v.sub, "Closed since ") != NULL && strstr(v.sub, "35 minutes ago") != NULL,
           "closed since (the node's own time), and how long");
-    CHECK(strstr(txt, "within about 2 hours") != NULL && strstr(txt, "about 3 days") != NULL,
-          "about 2 hours that are sure, about 3 days to the next pay");
+    CHECK(strstr(txt, "within about 1 hour 45 minutes") != NULL && strstr(txt, "about 3 days") != NULL,
+          "106 minutes that are sure, rounded down; about 3 days to the next pay");
     CHECK(has_button(&v, NSV_ACT_CHECK, 1) && has_button(&v, NSV_ACT_PORT_HELP, 1),
           "Check again and Show me how to open it");
     CHECK(v.tray == NSV_TRAY_RED, "red icon");
@@ -468,6 +476,70 @@ static void t_hours(void)
     nsv_compute(&f, &v);
     all_text(&v, txt, sizeof(txt));
     CHECK(strstr(txt, "about 16 hours") != NULL, "one file: 17 epochs of 3384 s = 16 hours");
+
+    /* a time to act within is never rounded up */
+    f.run.closed_since_unix = NOW - (K - 119 * 60);
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "within about 1 hour 55 minutes") != NULL, "119 minutes are left: 115");
+    f.run.closed_since_unix = NOW - (K - 125 * 60);
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "within about 2 hours 5 minutes") != NULL, "125 minutes are left");
+    f.run.closed_since_unix = NOW - (K - 64 * 60);
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "within about 1 hour,") != NULL, "64 minutes are left: 1 hour");
+    f.run.closed_since_unix = NOW - (K - 200);
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "within less than 5 minutes") != NULL, "200 seconds are left");
+
+    /* the files have moved: the assignment is 0, the last number still counts */
+    f.run.files_assigned = 0;
+    f.run.files_held = 0;
+    f.run.files_last = 54;
+    f.run.closed_since_unix = NOW - 10 * 3600;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "about 3 days") != NULL && strstr(txt, "about 15 hours") == NULL,
+          "10 hours, nothing assigned any more, 54 files before: 70 epochs, not 16");
+    f.run.files_last = 0;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "as soon as you can") != NULL && strstr(txt, "for the next pay") == NULL,
+          "no number of files known: no time is named");
+    scan_view(&v);
+
+    /* the state decides what a closed port means; closed only 10 minutes ago */
+    {
+        static const struct { int state, skipped; uint32_t last; const char *must; } st[] = {
+            { NLS_ST_SKIPPED, 1, 54, "Your files went to other nodes" },
+            { NLS_ST_SKIPPED, 1, 0,  "Your files went to other nodes" },
+            { NLS_ST_WAITING, 0, 0,  "Your node has no files yet" },
+            { NLS_ST_EXITING, 0, 54, "Your node is leaving the network" },
+        };
+
+        for (size_t i = 0; i < sizeof(st) / sizeof(st[0]); i++) {
+            node_facts(&f);
+            f.run.state = st[i].state;
+            f.run.skipped = st[i].skipped;
+            f.run.port = 2;
+            f.run.files_assigned = f.run.files_held = 0;
+            f.run.files_last = st[i].last;
+            f.run.closed_since_unix = NOW - 600;
+            nsv_compute(&f, &v);
+            all_text(&v, txt, sizeof(txt));
+            CHECK(strstr(v.title, "your port is closed") != NULL && strstr(txt, st[i].must) != NULL,
+                  "a closed port: what it means in this state");
+            CHECK(strstr(txt, "Open the port again within") == NULL,
+                  "no time to save files that are not there");
+            CHECK((strstr(txt, "up to about 3 days") != NULL) ==
+                      (st[i].state == NLS_ST_SKIPPED && st[i].last != 0),
+                  "the way back to pay only for a node that lost its files, when it is known");
+            scan_view(&v);
+        }
+    }
 }
 
 /* ── C2. the first pay, from the node's own grace ────────────────────── */
@@ -866,6 +938,10 @@ static void t_start_rule_and_screens(void)
     nsv_compute(&f, &v);
     CHECK(strcmp(v.title, "Checking and signing") == 0 && v.busy && v.n_buttons == 0,
           "checking and signing, no button");
+    f.link_unix = NOW - 20 * 60;
+    nsv_compute(&f, &v);
+    CHECK(strcmp(v.title, "Checking and signing") == 0 && v.note[0] == '\0',
+          "its link is old by now: it is being answered, not dropped");
 
     /* 9: a registered node on the port screen */
     snprintf(g_ctx, sizeof(g_ctx), "9");
@@ -1045,6 +1121,10 @@ static void t_second_check(void)
     CHECK(strcmp(v.title, "Your node has left the network") == 0 &&
           strstr(txt, "port is closed") == NULL && !has_button(&v, NSV_ACT_RECONNECT, 1),
           "RELEASED_PREV with a closed port: 'has left', and no way back yet");
+    f.port_help = 1;                  /* "Show me how to open it" was left open */
+    nsv_compute(&f, &v);
+    CHECK(strcmp(v.title, "Your node has left the network") == 0,
+          "also when the port step was open while the node left");
     node_facts(&f);
     f.run.state = NLS_ST_EXITING;
     f.run.port = 2;
@@ -1174,7 +1254,7 @@ static void t_second_check(void)
     f.link_note_unix = NOW - 3;
     nsv_compute(&f, &v);
     CHECK(strcmp(v.title, "Checking and signing") == 0 &&
-          strstr(v.note, "another wallet") != NULL && !v.note_bad,
+          strstr(v.note, "different request") != NULL && !v.note_bad,
           "the note about the other request, on the screen of the first");
     scan_view(&v);
 

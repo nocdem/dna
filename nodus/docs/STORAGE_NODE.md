@@ -453,17 +453,22 @@ red); "Stop and exit" says that nothing is paid while the program is off. The wo
   "Paste the code from Nodus Connect" takes the line `nodus-consent-v1:storage:...` and shows the
   signed text with Copy. Only `from=connect` links are accepted.
 - **A closed port, in hours.** The window computes the time from when the port closed (computed
-  from 4.7 s a block, not measured). That time belongs to the node, not to one run of it: it
-  starts at the first "closed" seen after "open" (or the first ever), ends only when the port is
-  seen open, and is kept in the status file (`closed_since`), so a "Check again", a restart of
-  the program or a computer that was off does not start the count again; a computer that was off
-  is as bad as a closed port and the old time stands until the port is seen open. What is SURE
+  from 4.7 s a block, not measured). That time belongs to the registered node, not to one run of it:
+  it starts at the first "closed" seen after "open", ends only when the port is seen open (or the
+  node is not registered any more), and is kept in the status file (`closed_since`), so a "Check
+  again" or a restart of the program does not start the count again. A computer that was off is as
+  bad as a closed port: when the first verdict after a start is "closed", the count starts at the
+  last time the program ran. What is SURE
   after the port closed is 2.5 epochs (3384 s each, 8460 s, 2 hours 21 minutes): three failed
   epochs in a row decide, and the last dial of an epoch starts 360 blocks (half an epoch) after
   its start (plan 5.8 "Queue and capacity"). So the window says "Open the port again within about
   X, or your files go to other nodes", X being 2.5 epochs minus the time closed, and after that
   "Your files are probably being given to other nodes". The way back to pay is 4 + 12 epochs plus
-  one epoch for every file assigned (70 epochs, about 66 hours, for 54 files). A node that has
+  one epoch for every file assigned (70 epochs, about 66 hours, for 54 files); the number of files is
+  the last one the chain gave (`files_last` in the status file), because the assignment falls to
+  nothing when the files have moved. A time to act within is rounded down. A node whose files have
+  already gone (skipped), one that has none yet and one that is leaving are told that instead of the
+  time that is left. A node that has
   left the network (released) never shows the closed-port screen: the test of the port comes after
   the released states. "Check again" on a running node stops the node for the
   check (the check and the running node hold the same lock) and starts it again; the running node
@@ -477,7 +482,9 @@ red); "Stop and exit" says that nothing is paid while the program is off. The wo
   stop, and no node object exists. "Windows is shutting down" is set at every
   `WM_QUERYENDSESSION` (also while a start runs), cleared by `WM_ENDSESSION` with FALSE (the
   shutdown was cancelled: the node that was stopped for it ends without a failure on the screen
-  and the rule starts it again) and never cleared after TRUE. A cancelled Windows shutdown, a
+  and the rule starts it again) and never cleared after TRUE. While it is set the buttons start
+  nothing, no page goes to the browser, and a check or a consent that waited for the node to stop
+  waits on: it goes on after a cancelled shutdown. A cancelled Windows shutdown, a
   finished check and "This computer is already registered" (window state lost: the node is then
   taken as registered) are covered by it. Signing while the own node runs stops the node first, as
   the check does (both need the folder's lock). "Stop and exit" while a check or a consent waits for
@@ -486,14 +493,16 @@ red); "Stop and exit" says that nothing is paid while the program is off. The wo
   computer that is signed but not registered shows "Try again" on every screen it can land on. A
   link that comes to a registered computer is dropped with a note; nothing is signed. A link that
   comes while a consent is being made from the same wallet on the same chain replaces the token of
-  the older one (the answer fits the newest request in the browser); from another wallet it gets a
-  note that the first request is still being answered.
+  the older one (the answer fits the newest request in the browser); any other request gets a note
+  that it was not used.
 - **A node that has left.** The chain says "not registered" (`nlcmd_registered_of`) for a node in
   the state RELEASED_OUT as for a new one, so the window forgets its remembered registration, keeps
   the files and shows "Your node has left the network" with "Connect your wallet again": that goes
   to the wallet step as for a new computer, and a link from the wallet works as for a new
   computer. The same screen never shows the closed-port hours (a node that has left is not paid
-  anyway).
+  anyway). A node that left before it was ever in a frozen set waits for the same moment: the chain
+  takes a new registration from two epochs after the exit on, and only then the state is
+  RELEASED_OUT.
 - **What is written.** `window.state` in the folder (the tick, "Continue", registered, signed, the
   "Start with Windows" choice, the first balloon), replaced as a whole; a key that is made new
   starts its steps from nothing (the copy step is never skipped for a new key; the "Start with
@@ -503,8 +512,9 @@ red); "Stop and exit" says that nothing is paid while the program is off. The wo
   argument) and, with "Start with Windows", the value "Nodus Storage" in `HKCU\...\Run`, which is
   switched on (unless the user switched it off) when the consent is signed and whose path is
   brought up to date at every start. Nothing else outside the folder. System libraries are loaded
-  from the system folder only (the program's `DependentLoadFlags` is 0x800, and `dwmapi.dll` is
-  loaded with `LOAD_LIBRARY_SEARCH_SYSTEM32`).
+  from the system folder only (the program's `DependentLoadFlags` is 0x800, and
+  `SetDefaultDllDirectories` at the start covers what is loaded by name while it runs; both hold for
+  `nodus-light.exe` too).
 - **Test and screens.** `nodus-storage.exe --self-test-screens <folder>` paints every state with
   sample facts into BMP files and ends (a test only: no registry, tray or network). The icon
   `tools/nodus-storage.ico` is made from `web-wallet/public/assets/nodus-mark.svg` with

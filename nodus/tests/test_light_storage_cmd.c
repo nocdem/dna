@@ -76,9 +76,11 @@
  *  closed    the status file carries closed_since and grace_until (round trip;
  *            a file of an older program reads 0 for both); the rule of
  *            closed_since (nlcmd_closed_since_next: the first closed starts it,
- *            only open ends it, not known keeps it); a new run starts from the
- *            time in the last status file (no verdict yet: it stays), and the
- *            sign-off file carries it.
+ *            only open ends it, not known keeps it, a computer that was off
+ *            counts from when it was off, a node that is not registered has none);
+ *            a new run starts from the time and the last number of files in the
+ *            last status file (no verdict yet: they stay), and the sign-off file
+ *            carries the time. In "init": a new key drops the status file.
  *
  * ── PARAMETERS ──────────────────────────────────────────────────────────
  *  Chain id 32 x 0xC1 (another 32 x 0xD2). The epoch length of the build
@@ -347,6 +349,8 @@ static int t_say(void)
 
 /* ── init ────────────────────────────────────────────────────────────── */
 
+static nlcmd_state_t sample_state(uint32_t held);
+
 static int t_init(void)
 {
     char          dir[300], p[600];
@@ -415,10 +419,25 @@ static int t_init(void)
             nodus_fs_close(fd);
         }
         cfg_for(&cfg, dir, g_chain_a);
+        {
+            nlcmd_state_t old = sample_state(3);
+
+            CHECK(nlcmd_status_write(dir, &old) == 0, "the status file of an earlier node");
+        }
         rc = nlcmd_init(&cfg, &in);
+        snprintf(p, sizeof(p), "%s/storage.status", dir);
         if (what == 0) {
             CHECK(rc == NLCMD_OK && in.key_created, "an empty folder is used");
+            CHECK(!nodus_fs_exists(p), "a new key does not inherit the old node's status");
+            {
+                nlcmd_state_t mine = sample_state(3);
+
+                CHECK(nlcmd_status_write(dir, &mine) == 0 &&
+                      nlcmd_init(&cfg, &in2) == NLCMD_ALREADY_SET_UP && nodus_fs_exists(p),
+                      "the same key keeps it");
+            }
         } else {
+            CHECK(nodus_fs_exists(p), "refused: the status file stays too");
             CHECK(rc == NLCMD_E_KEY_INCOMPLETE && nodus_fs_exists(stray),
                   "refused, and what lay there still lies there");
             snprintf(p, sizeof(p), "%s/storage.db", dir);
@@ -778,6 +797,7 @@ static nlcmd_state_t sample_state(uint32_t held)
     s.last_block_unix = s.written_unix;
     s.closed_since_unix = s.written_unix - 500;
     s.grace_until = 1500;
+    s.files_last = 54;
     return s;
 }
 
@@ -850,21 +870,28 @@ static int t_status(void)
     CHECK(nlcmd_status_parse(text, &r) == 0 && r.files_held == 2 &&
           r.files_assigned == 7 && r.periods_of == 7 && r.last_block == 99 &&
           strcmp(r.address, "203.0.113.7:4004") == 0 && r.state == NLS_ST_ACTIVE &&
-          r.closed_since_unix == s.closed_since_unix && r.grace_until == 1500,
+          r.closed_since_unix == s.closed_since_unix && r.grace_until == 1500 &&
+          r.files_last == 54,
           "the file round trip (closed_since and grace_until included)");
     CHECK(nlcmd_status_parse("storage-status 1\nwritten=5\nstate=0\n", &r) == 0 &&
-          r.closed_since_unix == 0 && r.grace_until == 0,
+          r.closed_since_unix == 0 && r.grace_until == 0 && r.files_last == 0,
           "a file of an older program has neither field: both are 0");
 
     /* the rule of closed_since: starts at the first "closed", ends only with
      * "open", "not known" in between keeps it */
-    CHECK(nlcmd_closed_since_next(0, 0, 100) == 0, "never closed, not known: 0");
-    CHECK(nlcmd_closed_since_next(0, 1, 100) == 0, "open: 0");
-    CHECK(nlcmd_closed_since_next(0, 2, 100) == 100, "the first closed: now");
-    CHECK(nlcmd_closed_since_next(100, 2, 200) == 100, "closed again: the old time");
-    CHECK(nlcmd_closed_since_next(100, 0, 200) == 100, "not known in between: kept");
-    CHECK(nlcmd_closed_since_next(100, 1, 200) == 0, "open ends it");
-    CHECK(nlcmd_closed_since_next(nlcmd_closed_since_next(100, 1, 200), 2, 300) == 300,
+    CHECK(nlcmd_closed_since_next(0, 0, 1, 0, 100) == 0, "never closed, not known: 0");
+    CHECK(nlcmd_closed_since_next(0, 1, 1, 0, 100) == 0, "open: 0");
+    CHECK(nlcmd_closed_since_next(0, 2, 1, 0, 100) == 100, "the first closed: now");
+    CHECK(nlcmd_closed_since_next(0, 2, 1, 40, 100) == 40,
+          "the first verdict after the computer was off is closed: since it was off");
+    CHECK(nlcmd_closed_since_next(0, 0, 1, 40, 100) == 0, "off, then not known: nothing yet");
+    CHECK(nlcmd_closed_since_next(20, 2, 1, 40, 100) == 20, "closed before it was off: the old time");
+    CHECK(nlcmd_closed_since_next(100, 2, 1, 0, 200) == 100, "closed again: the old time");
+    CHECK(nlcmd_closed_since_next(100, 0, 1, 0, 200) == 100, "not known in between: kept");
+    CHECK(nlcmd_closed_since_next(100, 0, 2, 0, 200) == 100, "the registration not known: kept");
+    CHECK(nlcmd_closed_since_next(100, 2, 0, 40, 200) == 0, "not registered: nothing is lost");
+    CHECK(nlcmd_closed_since_next(100, 1, 1, 0, 200) == 0, "open ends it");
+    CHECK(nlcmd_closed_since_next(nlcmd_closed_since_next(100, 1, 1, 0, 200), 2, 1, 0, 300) == 300,
           "closed again after open: a new time");
 
     CHECK(nlcmd_status_read(&cfg, &r) == NLCMD_E_NOT_RUNNING && !r.running,
@@ -1338,6 +1365,7 @@ static int t_run(void)
         seed.pid = 0;                        /* signed off, as a stopped run leaves it */
         seed.port = 2;
         seed.closed_since_unix = wall_unix() - 7200;
+        seed.files_last = 54;
         CHECK(nlcmd_status_write(dir, &seed) == 0, "the file of the earlier run");
         memset(&sc, 0, sizeof(sc));
         src_make(&src, &sc, 0);
@@ -1356,6 +1384,7 @@ static int t_run(void)
             if (!seen) qgp_platform_sleep_ms(10);
         }
         CHECK(seen, "the new run wrote its own file");
+        CHECK(st.files_last == 54, "the new run keeps the last number of files");
         CHECK(st.closed_since_unix == seed.closed_since_unix,
               "the new run keeps the time the port has been closed (no verdict yet)");
         nlcmd_run_stop(r);

@@ -20,8 +20,10 @@
  *    (init / check / consent / run start / run stop); the view disables the
  *    buttons while one runs. nlcmd_run_state is read once a second on the
  *    window thread (it never blocks); the run object is never touched by the
- *    window thread once a stop job has it. After DestroyWindow nothing uses
- *    the window any more (A.destroyed): a job that ends then is only freed.
+ *    window thread once a stop job has it. After DestroyWindow the window thread
+ *    uses the window no more (A.destroyed). The program ends only when no
+ *    network job is left; the page or the folder's size may still be in work
+ *    then: its answer is posted to nobody and ends with the process.
  *  - Each network action gets its OWN stop flag (the header of the cmd layer
  *    asks for it); the running node has one more (A.run_stop), set at once by
  *    WM_QUERYENDSESSION.
@@ -174,6 +176,7 @@ typedef struct job {
                                          * so a worker never reads A.hwnd       */
     nlcmd_cfg_t      cfg;
     _Atomic int      stop;
+    _Atomic int      finished;          /* the worker is done with this object  */
     nlcmd_rc_t       rc;
     nlcmd_check_t    chk;
     nlcmd_init_t     init;
@@ -864,6 +867,17 @@ static void settings_load(void)
     fclose(f);
 }
 
+/* The file again at the set-up. "Start with Windows" can be chosen in the tray
+ * menu before there is a folder to write it to: that choice is newer than the
+ * file and stays. */
+static void settings_reload(void)
+{
+    int on = A.s_autostart;
+
+    settings_load();
+    if (on >= 0) A.s_autostart = on;
+}
+
 /* window.state as a whole, whether or not the computer is set up (a folder that
  * does not exist yet gets no file: nothing to forget there) */
 static void settings_write(void)
@@ -1439,7 +1453,12 @@ static DWORD WINAPI job_main(LPVOID p)
         serve_loop(j);
         break;
     }
-    PostMessageW(j->notify, WM_APP_JOB, 0, (LPARAM)j);
+    {
+        HWND to = j->notify;            /* after `finished` j is the window's   */
+
+        atomic_store(&j->finished, 1);
+        PostMessageW(to, WM_APP_JOB, 0, (LPARAM)j);
+    }
     return 0;
 }
 
@@ -1492,8 +1511,8 @@ static void run_start(void)
 
 /* THE one rule for "the node should run now" lives in nodus_storage_view.c
  * (nsv_node_should_start, tested on Linux); it is asked after every finished
- * job and once a second. Nothing else starts the node, except the user's
- * "Try again", which first clears the failure that the rule waits on. */
+ * job, once a second and after "Try again", which clears the failure that the
+ * rule waits on. Nothing else starts the node. */
 static void maybe_start(void)
 {
     nsv_start_gate_t g;
@@ -1509,6 +1528,31 @@ static void maybe_start(void)
     g.pending = A.pending_check || A.pending_consent;
     g.run_exists = A.run != NULL;
     if (nsv_node_should_start(&g)) run_start();
+}
+
+static void check_start(void);
+
+/* What waited for the node to stop (a check, a consent) starts now: asked when
+ * the stop has ended and when a shutdown of Windows was cancelled. The program
+ * is ending: it is dropped. Windows is shutting down: it waits, WM_ENDSESSION
+ * says whether it goes on. */
+static void pending_go(void)
+{
+    if (A.quitting) {
+        A.pending_check = 0;
+        A.pending_consent = 0;
+    } else if (A.session_ending || A.cur != NULL) {
+        return;
+    } else if (A.pending_check) {
+        A.pending_check = 0;
+        check_start();
+    } else if (A.pending_consent) {
+        A.pending_consent = 0;
+        if (net_job(J_CONSENT, A.pending_code) != 0) {
+            A.consent_failed = 1;
+            A.consent_rc = NLCMD_E_ARGS;
+        }
+    }
 }
 
 /* Stop the node in a worker. -1 when it cannot be done: then the node object
@@ -1646,7 +1690,7 @@ static void job_done(job_t *j)
             A.set_up = 1;
             A.init_failed = 0;
             nlcmd_log_open(A.data_dir);
-            settings_load();
+            settings_reload();
             {   /* a key that was made just now belongs to no earlier answer: the
                  * copy step, Continue, registered and signed start from
                  * nothing. An init that found the old key keeps them. */
@@ -1689,9 +1733,9 @@ static void job_done(job_t *j)
             A.consent_failed = 0;
             A.consent_page = 0;
             A.page_served = 0;
-            /* the program is stopping for good: nothing more goes to the
+            /* the program or Windows is ending: nothing more goes to the
              * browser (the text stays in the window for "Copy") */
-            if (!A.quitting && !A.paste_mode && A.link.token[0] &&
+            if (!A.quitting && !A.session_ending && !A.paste_mode && A.link.token[0] &&
                 page_start(A.link.token, A.consent_text, A.consent_len) == 0)
                 A.consent_page = 1;
             A.link_have = 0;
@@ -1722,11 +1766,14 @@ static void job_done(job_t *j)
         if (j->run != NULL) {
             A.run = j->run;
             A.run_failed = 0;
-        } else if (A.session_stopped && j->rc == NLCMD_STOPPED) {
-            A.session_stopped = 0;      /* the start that the shutdown stopped */
         } else {
-            A.run_failed = 1;
-            A.run_rc = j->rc;
+            /* no node came of it. Stopped by the shutdown: no failure. Another
+             * reason is one, also during a shutdown that is then cancelled */
+            if (!(A.session_stopped && j->rc == NLCMD_STOPPED)) {
+                A.run_failed = 1;
+                A.run_rc = j->rc;
+            }
+            A.session_stopped = 0;      /* there is no node it could be about */
         }
         break;
     case J_RUN_STOP:
@@ -1744,19 +1791,7 @@ static void job_done(job_t *j)
             A.run_rc = j->rc;
         }
         A.session_stopped = 0;          /* a cancelled shutdown: the rule restarts it */
-        if (A.quitting) {               /* the program ends: neither one starts */
-            A.pending_check = 0;
-            A.pending_consent = 0;
-        } else if (A.pending_check) {
-            A.pending_check = 0;
-            check_start();
-        } else if (A.pending_consent) {
-            A.pending_consent = 0;
-            if (net_job(J_CONSENT, A.pending_code) != 0) {
-                A.consent_failed = 1;
-                A.consent_rc = NLCMD_E_ARGS;
-            }
-        }
+        pending_go();
         break;
     case J_DISK:
         A.used_bytes = j->used;
@@ -1809,6 +1844,7 @@ static void handle_link_text(const char *u8)
         if (nsv_link_during_consent(A.link.owner_hex, A.link.chain_hex,
                                     l.owner_hex, l.chain_hex) == NSV_LINK_NEW_TOKEN) {
             memcpy(A.link.token, l.token, sizeof(A.link.token));
+            A.link_unix = now_s();
             A.paste_mode = 0;           /* a browser request exists now */
         } else {
             A.link_note = NSV_NOTE_BUSY;
@@ -1818,6 +1854,9 @@ static void handle_link_text(const char *u8)
         refresh();
         return;
     }
+    /* a page that still waits for the browser answers an older request; it also
+     * holds the one place for a page */
+    if (A.page != NULL) atomic_store(&A.page->stop, 1);
     A.link = l;
     A.link_have = 1;
     A.link_unix = now_s();
@@ -1926,6 +1965,7 @@ static void do_action(nsv_act_t act)
 {
     char url[160];
 
+    if (A.quitting || A.session_ending) return;   /* nothing is started any more */
     switch (act) {
     case NSV_ACT_SET_UP:
         if (A.cur != NULL) break;
@@ -1939,7 +1979,7 @@ static void do_action(nsv_act_t act)
              * ("Start with Windows", the balloon) are read first and stay. */
             nsv_memory_t m;
 
-            settings_load();
+            settings_reload();
             m = memory_get();
             nsv_memory_after_init(1, &m);
             memory_set(&m);
@@ -2032,8 +2072,8 @@ static void do_action(nsv_act_t act)
         break;
     }
     case NSV_ACT_RETRY_START:
-        A.run_failed = 0;
-        run_start();
+        A.run_failed = 0;               /* the rule starts it */
+        maybe_start();
         break;
     case NSV_ACT_NONE:
     default:
@@ -2205,6 +2245,24 @@ static void controls_create(HWND hwnd)
     SendMessageW(A.edit, EM_SETLIMITTEXT, MAX_PASTE, 0);
 }
 
+/* The session is over and a worker still has the node (it stops it, or starts
+ * it): wait for it, at most as long as a stop may take, so the node signs off. */
+static void session_wait_job(void)
+{
+    job_t *j = A.cur;
+
+    if (j == NULL || (j->kind != J_RUN_STOP && j->kind != J_RUN_START)) return;
+    for (unsigned i = 0; i < (NLCMD_STOP_MAX_S + 1u) * 20u && !atomic_load(&j->finished); i++)
+        Sleep(50);
+    if (atomic_load(&j->finished) && j->kind == J_RUN_START && j->run != NULL) {
+        nlcmd_run_stop(j->run);
+        (void)nlcmd_run_wait(j->run);
+        nlcmd_run_free(j->run);
+        j->run = NULL;
+        j->rc = NLCMD_STOPPED;          /* session_stopped is set: no failure */
+    }
+}
+
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -2309,14 +2367,18 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_ENDSESSION:
         /* wp FALSE: the shutdown was cancelled. The state "session ending" ends;
          * the node that was stopped for it ends and is freed by on_second (no
-         * failure: session_stopped), and the rule starts it again. wp TRUE: the
-         * session is over: session_ending stays for good, so nothing is
-         * started any more. */
+         * failure: session_stopped), and the rule starts it again; a check or a
+         * consent that waited goes on. wp TRUE: the session is over:
+         * session_ending stays for good, so the rule, pending_go and the buttons
+         * start nothing any more. */
         if (!wp) {
             A.session_ending = 0;
+            pending_go();
+            refresh();
             return 0;
         }
         A.session_ending = 1;
+        session_wait_job();
         if (A.run != NULL) {
             nlcmd_run_stop(A.run);
             (void)nlcmd_run_wait(A.run);
@@ -2703,6 +2765,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     int      icon_px;
 
     (void)prev; (void)cmd; (void)show;
+    /* a library that Windows or a system library loads by its name only is looked
+     * for in the system folder, never in the folder this program was started from
+     * (often the downloads) or the current folder. The load-time imports are
+     * covered by DependentLoadFlags (CMakeLists.txt). */
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS);
     A.inst = inst;
     if (argv != NULL && argc >= 2 && wcscmp(argv[1], L"--link") == 0) {
         /* what the browser's link command hands over: exactly the one argument

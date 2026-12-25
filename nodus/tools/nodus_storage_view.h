@@ -290,22 +290,28 @@ typedef struct {
  *  closed port: nsv_compute adds those). */
 void nsv_state_words(const nlcmd_state_t *s, nsv_state_words_t *w);
 
-/** What a closed port costs, from the time it closed (STORAGE_NODE.md). */
+/** What a closed port costs, from the time it closed (STORAGE_NODE.md).
+ *  `files`: the files the chain gave the node, the last number when it has taken
+ *  them away since (nlcmd_state_t.files_last); 0 = not known. */
 typedef struct {
     int64_t closed_for_s;        /* now - closed since                         */
     int64_t keep_left_s;         /* NSV_SURE_KEEP_S - closed_for_s: the time that
                                   * is SURE to be left to open the port before
                                   * the files probably go to other nodes;
                                   * 0 = no more                               */
-    int64_t back_to_pay_s;       /* from the first failed epoch until pay      */
+    int64_t back_to_pay_s;       /* from the first failed epoch until pay; 0 =
+                                  * not known (no number of files)            */
 } nsv_closed_cost_t;
-void nsv_closed_cost(int64_t closed_since, int64_t now, uint32_t files_assigned,
+void nsv_closed_cost(int64_t closed_since, int64_t now, uint32_t files,
                      nsv_closed_cost_t *out);
 
 /** approx 0: "35 minutes", "2 hours 10 minutes", "3 days". approx 1: rounded
  *  and written with "about": "about 40 minutes", "about 3 hours", "about 2
  *  days"; exact below a minute: "40 seconds", approximate: "less than a
- *  minute". Never empty. */
+ *  minute". NSV_ROUND_DOWN: as approx 1 but never more than the time itself (a
+ *  time to act within), by 5 minutes: "about 1 hour 45 minutes", "less than
+ *  5 minutes". Never empty. */
+#define NSV_ROUND_DOWN 2
 void nsv_duration_text(int64_t seconds, int approx, char *out, size_t cap);
 /** 1436118 -> "1 436 118". */
 void nsv_group_number(uint64_t n, char *out, size_t cap);

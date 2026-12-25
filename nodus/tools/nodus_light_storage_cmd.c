@@ -489,6 +489,12 @@ nlcmd_rc_t nlcmd_init(const nlcmd_cfg_t *cfg, nlcmd_init_t *out)
         }
         created_key = 1;
         nodus_identity_clear(&id);
+        {   /* what the last status file says belongs to the node of another key */
+            char *sp = path_of(cfg->data_dir, NLCMD_STATUS_FILE);
+
+            if (sp != NULL) (void)nodus_fs_unlink_if_exists(sp);
+            free(sp);
+        }
     }
     memset(&id, 0, sizeof(id));
     if (nodus_identity_load_readonly(idir, &id) != 0) {
@@ -616,9 +622,11 @@ void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap)
     snprintf(buf, cap, "%s", t);
 }
 
-int64_t nlcmd_closed_since_next(int64_t prev, int port, int64_t now)
+int64_t nlcmd_closed_since_next(int64_t prev, int port, int registered,
+                                int64_t off_since, int64_t now)
 {
-    if (port == 2) return prev > 0 ? prev : now;
+    if (registered == 0) return 0;
+    if (port == 2) return prev > 0 ? prev : off_since > 0 ? off_since : now;
     if (port == 1) return 0;
     return prev > 0 ? prev : 0;     /* not known: neither starts nor ends it */
 }
@@ -637,7 +645,7 @@ int nlcmd_status_write(const char *dir, const nlcmd_state_t *s)
         "periods_held=%u\nperiods_of=%u\nlast_block=%llu\n"
         "last_block_time=%lld\ndisk=%d\nupdate_required=%d\nskipped=%d\n"
         "locked=%d\ntrust_expired=%d\nno_network=%d\n"
-        "closed_since=%lld\ngrace_until=%llu\n",
+        "closed_since=%lld\ngrace_until=%llu\nfiles_last=%u\n",
         (long long)s->written_unix, (unsigned)s->pid, s->state, s->port,
         (long long)s->port_since_unix, s->address, (unsigned)s->files_held,
         (unsigned)s->files_assigned, (unsigned long long)s->downloading,
@@ -645,7 +653,7 @@ int nlcmd_status_write(const char *dir, const nlcmd_state_t *s)
         (unsigned long long)s->last_block, (long long)s->last_block_unix,
         s->disk_trouble, s->update_required, s->skipped, s->locked,
         s->trust_expired, s->no_network, (long long)s->closed_since_unix,
-        (unsigned long long)s->grace_until);
+        (unsigned long long)s->grace_until, (unsigned)s->files_last);
     if (n <= 0 || (size_t)n >= sizeof(text)) { free(p); return -1; }
     rc = write_replace(p, text, (size_t)n);
     free(p);
@@ -706,6 +714,7 @@ int nlcmd_status_parse(const char *text, nlcmd_state_t *s)
     GETI("no_network", no_network, int);
     GETI("closed_since", closed_since_unix, int64_t);
     GETI("grace_until", grace_until, uint64_t);
+    GETI("files_last", files_last, uint32_t);
 #undef GETI
     (void)kv_get(text, "address", NULL, s->address, sizeof(s->address));
     s->valid = 1;
@@ -817,6 +826,9 @@ struct nlcmd_run {
     char              told_addr[64];
     int64_t           port_since;
     int64_t           closed_since;  /* nlcmd_state_t.closed_since_unix        */
+    int64_t           off_since;     /* the last time the program ran before this
+                                      * run; 0 after the first "open"          */
+    uint32_t          files_last;    /* nlcmd_state_t.files_last               */
     /* a consent / check waits on these (read under mu) */
     int               refresh_seen;
 };
@@ -966,6 +978,7 @@ static void assemble_state(nlcmd_run_t *r, nlcmd_state_t *s)
                  (unsigned)h.reach.port);
     s->files_held = h.held;
     s->files_assigned = h.assigned;
+    s->files_last = h.assigned != 0 ? h.assigned : r->files_last;
     s->downloading = h.open_k;
     s->periods_held = st.periods_on_disk;
     s->periods_of = st.periods_of;
@@ -996,8 +1009,11 @@ static void run_pump(void *arg)
     int           changed;
 
     assemble_state(r, &s);
-    r->closed_since = nlcmd_closed_since_next(r->closed_since, s.port,
-                                              s.written_unix);
+    r->files_last = s.files_last;
+    if (s.port == 1) r->off_since = 0;
+    r->closed_since = nlcmd_closed_since_next(
+        r->closed_since, s.port, nlcmd_registered_of((nls_state_t)s.state),
+        r->off_since, s.written_unix);
     s.closed_since_unix = r->closed_since;
     if (s.port != r->told_port) {
         r->port_since = s.written_unix;      /* the port changed just now */
@@ -1349,16 +1365,24 @@ static nlcmd_run_t *run_create(const nlcmd_cfg_t *cfg, const nlcmd_src_t *src,
         rc = NLCMD_E_OTHER_CHAIN;
         goto fail;
     }
-    {   /* the time the port has been closed is the node's, not this run's: it
-         * starts from the last status file (a restart of the program, or a
-         * computer that was off, does not start the count again) */
+    {   /* the time the port has been closed and the last number of files are the
+         * node's, not this run's: they start from the last status file (a
+         * restart of the program, or a computer that was off, does not start
+         * the count again) */
         char          text[2048];
         char         *sp = path_of(cfg->data_dir, NLCMD_STATUS_FILE);
         nlcmd_state_t before;
 
         if (sp != NULL && read_small(sp, text, sizeof(text)) >= 0 &&
-            nlcmd_status_parse(text, &before) == 0 && before.closed_since_unix > 0)
-            r->closed_since = before.closed_since_unix;
+            nlcmd_status_parse(text, &before) == 0) {
+            if (before.closed_since_unix > 0)
+                r->closed_since = before.closed_since_unix;
+            /* while the program did not run nobody could reach the node: if the
+             * first verdict of this run is "closed", it counts from then */
+            if (nlcmd_registered_of((nls_state_t)before.state) == 1)
+                r->off_since = before.written_unix;
+            r->files_last = before.files_last;
+        }
         free(sp);
     }
     idir = path_of(cfg->data_dir, NLCMD_IDENTITY_DIR);

@@ -2694,6 +2694,12 @@ done:
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    /* a library loaded by its name only comes from the system folder, never from
+     * the folder of this program or the current one (CMakeLists.txt covers the
+     * load-time imports) */
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS);
+#endif
     if (argc < 2) {
         usage();
         return 2;

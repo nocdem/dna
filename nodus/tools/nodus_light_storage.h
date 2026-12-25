@@ -290,8 +290,10 @@ typedef enum {
     NLS_ST_WAITING,          /* registered, not in a frozen set yet         */
     NLS_ST_ACTIVE,           /* in the verified set(H)                      */
     NLS_ST_EXITING,          /* EXITING (still in set(H), or never frozen)  */
-    NLS_ST_RELEASED_PREV,    /* RELEASED, still in set(H - E)               */
-    NLS_ST_RELEASED_OUT,     /* RELEASED and in neither set                 */
+    NLS_ST_RELEASED_PREV,    /* RELEASED, still in set(H - E), or the chain
+                              * does not take a new registration yet        */
+    NLS_ST_RELEASED_OUT,     /* RELEASED, in neither set, and the chain takes
+                              * a new registration                          */
     NLS_ST_SKIPPED,          /* own row in set(H) with fail_streak >= 3     */
     NLS_ST_STATUS_UNKNOWN,   /* the server left our registry row out        */
     NLS_ST_DISK,             /* storage.db cannot be opened: no role        */

@@ -604,7 +604,17 @@ static nls_state_t own_state(const nodus_sa_ctx_t *c, const uint8_t me[64],
     /* outside set(H) too: a node that leaves before its first frozen set is
      * released at the next boundary, not yet */
     if (r->row.status == DNA_V2_STORAGE_EXITING) return NLS_ST_EXITING;
-    return in_prev ? NLS_ST_RELEASED_PREV : NLS_ST_RELEASED_OUT;
+    /* "out" is also the state from which the node may register again, so it
+     * begins only where the chain takes it (nodus_witness_rt_native.c, the
+     * re-registration rule: (height - 1) / E - (exit height - 1) / E >= 2; the
+     * next block is boundary + 1 or later). For a node that was in a frozen set
+     * that is when it leaves set(H - E); one that left before its first set is
+     * in neither set at once and waits the same time here. */
+    if (in_prev || r->row.exit_height == 0 || c->epoch_length == 0 ||
+        c->boundary / c->epoch_length <
+            (r->row.exit_height - 1u) / c->epoch_length + 2u)
+        return NLS_ST_RELEASED_PREV;
+    return NLS_ST_RELEASED_OUT;
 }
 
 static void status_set(const nlsc_t *st, nls_t *hub, nls_state_t state,

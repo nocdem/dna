@@ -119,6 +119,16 @@ void nsv_duration_text(int64_t s, int approx, char *out, size_t cap)
     if (s < 0) s = 0;
     if (approx) {
         if (s < 60) { snprintf(out, cap, "less than a minute"); return; }
+        if (approx == NSV_ROUND_DOWN) {          /* a time that is SURE to be left */
+            if (s < 300) { snprintf(out, cap, "less than 5 minutes"); return; }
+            v = (long long)(s / 300 * 5);                   /* minutes, by 5 */
+            if (v < 60) snprintf(out, cap, "about %lld minutes", v);
+            else if (v % 60 == 0) snprintf(out, cap, "about %lld %s", v / 60,
+                                           unit(v / 60, "hour", "hours"));
+            else snprintf(out, cap, "about %lld %s %lld minutes", v / 60,
+                          unit(v / 60, "hour", "hours"), v % 60);
+            return;
+        }
         if (s < 90 * 60) {
             v = (long long)((s + 150) / 300) * 5;           /* nearest 5 min */
             if (v < 5) v = 5;
@@ -152,15 +162,16 @@ void nsv_duration_text(int64_t s, int approx, char *out, size_t cap)
     }
 }
 
-void nsv_closed_cost(int64_t closed_since, int64_t now, uint32_t files_assigned,
+void nsv_closed_cost(int64_t closed_since, int64_t now, uint32_t files,
                      nsv_closed_cost_t *out)
 {
     memset(out, 0, sizeof(*out));
     out->closed_for_s = now > closed_since ? now - closed_since : 0;
     out->keep_left_s = out->closed_for_s < NSV_SURE_KEEP_S
                            ? NSV_SURE_KEEP_S - out->closed_for_s : 0;
-    out->back_to_pay_s = ((int64_t)NSV_FILES_MOVE_EPOCHS + NSV_SKIP_EPOCHS +
-                          (int64_t)files_assigned) * NSV_EPOCH_S;
+    out->back_to_pay_s = files == 0 ? 0 :
+        ((int64_t)NSV_FILES_MOVE_EPOCHS + NSV_SKIP_EPOCHS + (int64_t)files) *
+        NSV_EPOCH_S;
 }
 
 int nsv_recheck_wait_s(const nsv_facts_t *f)
@@ -491,7 +502,8 @@ void nsv_state_words(const nlcmd_state_t *s, nsv_state_words_t *w)
 
 static void link_note(const nsv_facts_t *f, nsv_view_t *v, int link_live)
 {
-    int age_note = f->link_have && !link_live;
+    /* a request that is being answered is not dropped, however old its link is */
+    int age_note = f->link_have && !link_live && !f->consent_busy;
     int reg_note = f->registered && link_live;       /* nothing to sign here */
 
     if ((f->link_note != 0 && f->now - f->link_note_unix <= NSV_NOTE_SHOW_S) ||
@@ -502,9 +514,9 @@ static void link_note(const nsv_facts_t *f, nsv_view_t *v, int link_live)
             SETF(v->note, "This computer is already registered as a storage "
                  "node. Nothing was signed.");
         else if (n == NSV_NOTE_BUSY)
-            SETF(v->note, "A request from another wallet came while the first "
-                 "one is still being answered. It was not used. When this "
-                 "is done, press “Connect to this computer” in Nodus "
+            SETF(v->note, "A different request came while the first one was "
+                 "being answered. It was not used. Finish the first one; to use "
+                 "the other, press “Connect to this computer” in its Nodus "
                  "Connect again.");
         else if (n == NSV_NOTE_OLD)
             SETF(v->note, "The request from your wallet was too old and was "
@@ -926,19 +938,39 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
     if (f->run_valid && w.port_closed) {
         nsv_closed_cost_t c;
         char since[16], ago[64], wait_t[64], keep[64], tail[300];
+        /* falls to 0 when the files have moved: then the last number counts */
+        uint32_t files = s->files_assigned != 0 ? s->files_assigned : s->files_last;
         /* the node's own time (it survives a new run and a restart); 0 cannot
          * come from a node that reports a closed port: "now" then */
         int64_t cs = s->closed_since_unix > 0 ? s->closed_since_unix : f->now;
 
-        nsv_closed_cost(cs, f->now, s->files_assigned, &c);
+        nsv_closed_cost(cs, f->now, files, &c);
         clock_text(cs, f->tz_offset_s, since, sizeof(since));
         nsv_duration_text(c.closed_for_s, 0, ago, sizeof(ago));
         nsv_duration_text(c.back_to_pay_s, 1, wait_t, sizeof(wait_t));
         lamp(v, NSV_LAMP_BAD, GLYPH_BANG);
         SETF(v->title, "%s", w.title);
         SETF(v->sub, "Closed since %s, %s ago.", since, ago);
-        if (c.keep_left_s > 0) {
-            nsv_duration_text(c.keep_left_s, 1, keep, sizeof(keep));
+        if (s->state == NLS_ST_EXITING) {
+            SETF(tail, "Your node is leaving the network. Nothing is paid while "
+                 "the port is closed.");
+        } else if (s->state == NLS_ST_WAITING) {
+            SETF(tail, "Your node has no files yet; it is given them at the next "
+                 "period (about an hour). Open the port before that: nothing is "
+                 "paid while it is closed.");
+        } else if (s->skipped || s->state == NLS_ST_SKIPPED) {
+            if (files != 0)
+                SETF(tail, "Your files went to other nodes. Open the port as soon "
+                     "as you can: then you wait up to %s for the next pay.",
+                     wait_t);
+            else
+                SETF(tail, "Your files went to other nodes. Open the port as soon "
+                     "as you can: pay starts again only after a waiting time.");
+        } else if (files == 0) {
+            SETF(tail, "Open the port as soon as you can: nothing is paid while "
+                 "it is closed.");
+        } else if (c.keep_left_s > 0) {
+            nsv_duration_text(c.keep_left_s, NSV_ROUND_DOWN, keep, sizeof(keep));
             SETF(tail, "Open the port again within %s, or your files go to "
                  "other nodes and you wait %s for the next pay.", keep, wait_t);
         } else {
@@ -1160,7 +1192,9 @@ void nsv_compute(const nsv_facts_t *f, nsv_view_t *v)
         welcome_view(f, v);
     } else if (released_screen(f, link_live)) {
         node_view(f, v);
-    } else if (f->port_help &&
+    } else if (f->port_help && !(f->run_valid && f->registered &&
+                                 (f->run.state == NLS_ST_RELEASED_PREV ||
+                                  f->run.state == NLS_ST_RELEASED_OUT)) &&
                (!f->run_failed || f->check_busy || f->check_stopping)) {
         port_view(f, v);                  /* a failed start wins, a check stays */
     } else if (f->registered) {
