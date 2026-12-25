@@ -31,9 +31,13 @@
  *            refused, an expiry the newest verified block has passed is refused,
  *            a key folder replaced after the check is refused.
  *  args      --trust-height / --trust-hash are taken by check, consent and run
- *            (only together, 128 hex), and by init and status not.
+ *            (only together, 128 hex), and by init and status not; a check and
+ *            a consent that were stopped end with 1, not with the 0 of "open"
+ *            and "signed".
  *  texts     every result code has the three texts; no user text holds an
  *            internal word; the three results of `check` have three exit codes.
+ *            The two closed-port texts name the firewall of the system the
+ *            program was built for: Windows only in the Windows build.
  *  status    the file round trip; never started; a file that is fresh while the
  *            folder is not locked (a crash) is "not running"; a locked folder
  *            with a fresh file is "running"; an old file is "not running"; the
@@ -54,7 +58,8 @@
  *            thread cuts it); the trusted header expires while it runs: the
  *            state says so, the table of 5.10 serves and deletes nothing in it,
  *            ONE new start is taken without a restart, and the state leaves it;
- *            the status file is written while it runs and is "not running"
+ *            the status file is written while it runs (also before the network
+ *            is open: the file of the run before says "ended") and is "not running"
  *            after it, also while another program holds the folder's lock; a
  *            start that fails after storage.db was opened (the port is taken)
  *            is a failure, not a success.
@@ -135,7 +140,10 @@
  *  consent  nlcmd_consent_judge: drop the `in->registered == 1` line; or
  *           nlcmd_consent_sign: drop the `age > NLCMD_PLAN_MAX_S` test, or
  *           the comparison with plan->node_fp_hex.
- *  args     tx_cfg_make: `need_nodes != 0` to `false` for allow_trust.
+ *  args     tx_cfg_make: `need_nodes != 0` to `false` for allow_trust;
+ *           nlcmd_command_exit_code: drop its first `return 1`.
+ *           (Not covered: that nlcmd_text_main calls it. A stopped `check`
+ *           needs the network; it was run by hand, STORAGE_NODE.md.)
  *  status   nlcmd_status_read: drop the `age_s <= NLCMD_STATUS_STALE_S` test;
  *           write_replace: write straight into the final name.
  *  run      chain_main: free the host before joining it (crash under ASan or
@@ -143,7 +151,9 @@
  *           takes its 30 s); chain_loop: drop the `NLS_ST_TRUST_EXPIRED` call.
  *           chain_loop: drop `!r->trust_expired` at the refresh (the loop spins).
  *           chain_main: drop the last nlcmd_status_write (another program's lock
- *           reads as "running"); run_create: drop `rc = NLCMD_E_START;` after
+ *           reads as "running"); chain_main: drop the run_pump before the
+ *           open (a program that waits for the network reads as "not running");
+ *           run_create: drop `rc = NLCMD_E_START;` after
  *           the database (a start that failed is reported as done).
  *  nonet    core_take_auto_root: drop the on_wait call (the status file never
  *           says "no network"); start_real's clearing of the stop flag moved
@@ -735,6 +745,18 @@ static int t_args(void)
                    sizeof(said)) == 2 &&
           strstr(said, "unknown or incomplete option") != NULL,
           "status takes no starting block");
+
+    /* stopped before there was an answer: not the exit code of "open" and of
+     * "signed" */
+    CHECK(nlcmd_command_exit_code("check", NLCMD_STOPPED) == 1 &&
+          nlcmd_command_exit_code("consent", NLCMD_STOPPED) == 1 &&
+          nlcmd_command_exit_code("run", NLCMD_STOPPED) == 0,
+          "a stopped check and a stopped consent end with 1, a stopped run with 0");
+    CHECK(nlcmd_command_exit_code("check", NLCMD_REACHABLE) == 0 &&
+          nlcmd_command_exit_code("check", NLCMD_NOT_REACHABLE) == 3 &&
+          nlcmd_command_exit_code("consent", NLCMD_OK) == 0 &&
+          nlcmd_command_exit_code("consent", NLCMD_E_EXPIRED) == 5,
+          "every other result as before");
     return 0;
 }
 
@@ -780,6 +802,23 @@ static int t_texts(void)
         else if (st == NLS_ST_ACTIVE || st == NLS_ST_EXITING || st == NLS_ST_WAITING)
             CHECK(strncmp(s, "Port closed", 11) == 0,
                   "a closed port is named while the node is registered");
+    }
+    {
+#ifdef _WIN32
+        static const char fw[] = "the Windows firewall";
+#else
+        static const char fw[] = "this computer's firewall";
+#endif
+        nlcmd_state_t x;
+
+        memset(&x, 0, sizeof(x));
+        x.valid = 1;
+        x.state = NLS_ST_ACTIVE;
+        x.port = 2;
+        nlcmd_state_sentence(&x, s, sizeof(s));
+        CHECK(strstr(s, fw) != NULL &&
+              strstr(nlcmd_text(NLCMD_NOT_REACHABLE)->next, fw) != NULL,
+              "a closed port: the firewall of this system is named");
     }
     CHECK(nlcmd_exit_code(NLCMD_REACHABLE) == 0 &&
           nlcmd_exit_code(NLCMD_NOT_REACHABLE) == 3 &&
@@ -1301,6 +1340,7 @@ typedef struct {
     _Atomic int maintain_locked;  /* maintain reports a locked light client   */
     _Atomic int give_ctx;         /* the next pass of the loop makes the chain
                                    * object believe it has a context          */
+    _Atomic int hold_open;        /* open waits while this is 1 (10 s at most) */
     nlsc_t     *chain;            /* read only after give_ctx was set         */
     int         have_latest;
     size_t      nodes;
@@ -1309,9 +1349,12 @@ typedef struct {
 static int sc_open(void *u, nls_t *hub, void (*pump)(void *), void *pu)
 {
     script_t *s = u;
+    int64_t   until = now_ns() + 10LL * 1000000000LL;
 
     (void)hub; (void)pump; (void)pu;
     atomic_fetch_add(&s->opens, 1);
+    while (atomic_load(&s->hold_open) && now_ns() < until)
+        qgp_platform_sleep_ms(5);
     return LIGHT_CORE_OK;
 }
 
@@ -1863,6 +1906,35 @@ static int t_run(void)
                   "its lock is not this role running");
             qgp_platform_release_identity_lock(lk);
         }
+    }
+
+    /* the status while the network is still being opened: the file of the run
+     * before says "ended", the running program says it runs all the same */
+    snprintf(g_ctx, sizeof(g_ctx), "run status while opening");
+    {
+        nlcmd_state_t st;
+        int64_t       until;
+        int           seen = 0;
+
+        CHECK(nlcmd_status_read(&cfg, &st) == NLCMD_E_NOT_RUNNING,
+              "the run before has ended");
+        memset(&sc, 0, sizeof(sc));
+        atomic_store(&sc.hold_open, 1);
+        src_make(&src, &sc, 0);
+        r = nlcmd_run_start_with(&cfg, &src, NULL, &rc);
+        CHECK(r != NULL, "started");
+        until = now_ns() + 5LL * 1000000000LL;
+        while (!seen && now_ns() < until) {
+            seen = nlcmd_status_read(&cfg, &st) == NLCMD_OK && st.running;
+            if (!seen) qgp_platform_sleep_ms(10);
+        }
+        CHECK(seen && atomic_load(&sc.updates) == 0,
+              "status says it runs before the network is open");
+        CHECK(st.state == NLS_ST_STARTING, "and that it is starting");
+        atomic_store(&sc.hold_open, 0);
+        nlcmd_run_stop(r);
+        CHECK(nlcmd_run_wait(r) == NLCMD_STOPPED, "stopped");
+        nlcmd_run_free(r);
     }
 
     /* the time the port has been closed belongs to the node, not to one run:

@@ -3,7 +3,8 @@
 A **storage node** keeps a copy of the Nodus chain's block archive and is paid for it from
 the Storage pool. Anyone can run one. You need a Linux server that stays online (or, with the
 program described in [Windows light storage node](#windows-light-storage-node-nodus-light)
-below, a Windows computer behind a router that forwards port 4004), and a wallet holding the
+below, a Windows computer behind a router that forwards port 4004; or, with the same program
+on Debian or Ubuntu, [a Linux computer](#light-storage-node-on-linux)), and a wallet holding the
 chain-governed storage bond plus a fee. The exact bond is parameter 21 `STORAGE_BOND` at
 registration height; governance can set it from 100 000 to 1 000 000 NODUS. The compiled
 default, used where the chain holds no row, is 1 000 000 NODUS
@@ -302,12 +303,15 @@ its data or the node's key.
 > used from a command line. The window is a separate program, `nodus-storage.exe` ("The window"
 > below). This page describes what the source does today; no run of this
 > program on Windows is recorded (the records of the earlier `nodus-light.exe` say it was not
-> run on Windows either, `README.md`).
+> run on Windows either, `README.md`). The commands below are the same on Linux; the Linux
+> package, its one-command installer and its helper are in
+> [Light storage node on Linux](#light-storage-node-on-linux).
 
 ### What it is
 
 A storage node for a home computer. A normal storage node (above) is a whole chain node on a
-Linux server. `nodus-light storage` is a small Windows program instead: it does **not** run the
+Linux server. `nodus-light storage` is a small program instead (it is built for Windows and for
+Linux; [Light storage node on Linux](#light-storage-node-on-linux) below): it does **not** run the
 chain. It follows the chain's signed block headers, learns from cryptographic proofs which
 archive files (segments) the chain has given it, downloads them from other storage nodes and
 checks every piece before it keeps it, answers the questions the validators ask every epoch, and
@@ -370,8 +374,8 @@ Asks several Nodus computers to connect back to your port 4004. It prints
 port 4004." (exit 0), or "Port 4004 is closed: others cannot reach you." with what to do (exit
 3). If something else answers on that port it says the router sends port 4004 to another
 computer. If too few helpers answered it says "Too few Nodus computers answered to tell." (exit
-4); the helpers answer a new visitor only once a minute, so wait a minute and run it again. It
-waits at most 150 seconds. The verdict needs at least 4 different Nodus nodes to agree.
+4); the helpers answer a new visitor only once a minute, so wait a minute and run it again. A
+check that is stopped before it has an answer ends with exit 1. It waits at most 150 seconds. The verdict needs at least 4 different Nodus nodes to agree.
 
 **3. `nodus-light storage consent --data <folder> <code> [--yes] [--out <file>]`**
 `<code>` is the request code from Nodus Connect, "Become a storage node": the single line that
@@ -387,7 +391,7 @@ and compare the key with the one the page shows. The signed consent text (it beg
 paste it into Nodus Connect. Exit codes: 0 signed; 5 nothing signed because you answered no, or
 the code is wrong, expired or valid for too long, or the computer is already registered, or it
 could not be found out; 3 the port is closed; 4 too few helpers answered; 1 another failure
-(no network, signing or writing failed). It waits up to 200 seconds for the check and then up to 90 seconds more to find out whether the computer is registered. A wrong code for a
+(no network, signing or writing failed) or stopped before the end. It waits up to 200 seconds for the check and then up to 90 seconds more to find out whether the computer is registered. A wrong code for a
 validator or another network is refused with its own message and nothing is signed. The consent
 is valid only until the block it names, so do the steps in one go.
 
@@ -404,8 +408,8 @@ and the state sentences below. Exit code 0 when stopped; 1 when it could not sta
 another program already uses port 4004). It does not end when no node answers; it keeps trying.
 
 **6. `nodus-light storage status --data <folder>`**
-Reads what the running node writes (the file `storage.status`, written at a change and at least
-every 30 seconds) without touching its database. It prints one sentence on what is going on or
+Reads what the running node writes (the file `storage.status`, written at the start, at a change
+and at least every 30 seconds) without touching its database. It prints one sentence on what is going on or
 what to do, then "Port 4004: open | closed | not known yet", "Public address: …", "Files held:
 x of y assigned", "Downloading: file k", "Recent periods held: x of 7", "Last verified block: n,
 s seconds ago" and "Written s seconds ago". Exit code 0; 6 when no program is running (the file
@@ -611,3 +615,115 @@ folder has the node's key, so protect it as you protect the Windows account.
 `seg-<k>.dat`, `.idx`, `.ok`, a marker file `chain`, and `span-<low>-<high>.tmp` for blocks
 being downloaded), `storage.status`, `storage.log`. A segment file copied in by hand is checked
 completely before the node uses it.
+
+## Light storage node on Linux
+
+> **Status of this part.** The files are in the source tree (`nodus/deploy/install-light.sh`,
+> `nodus/deploy/make-light-dist.sh`, `nodus/deploy/nodus-light-storage`,
+> `nodus/deploy/nodus-light-storage.service`, `website/install-light.sh`). Tests:
+> `test_install_light` (fake system commands) and `test_make_dist` (the package builders). Run for
+> real on 2026-12-25 on one Debian 12 computer (x86-64) behind a router without the port forward:
+> install, `check` (answer of the live network: closed; also stopped by a signal), `status`, `key`,
+> `start`, `stop`, updates while the service ran (the key files unchanged), an install with a kept key
+> and with a restored one, and the removal by hand. Not run for real: a signed consent (it needs an
+> open port 4004), a registered node, a reboot, Ubuntu. The one command works once the
+> site carries `install-light.sh` (`website/public-files.mjs`). The nodes it talks to must run nodus
+> 0.27.3 or later (see the status of the Windows part above).
+
+The program is the same `nodus-light storage` as above, with the same commands, sentences and exit
+codes. On Linux it runs as a systemd service, and a short helper command does the owner's steps.
+It is for Debian and Ubuntu on x86-64 (another machine type is refused with "not tested yet").
+The needs (public IPv4 address, TCP port 4004 forwarded in the router, a computer that stays on,
+a synchronised clock, a wallet in Nodus Connect) are those of the table "What you need" above;
+the free disk space it warns about is 50 GB (`NSV_NEED_FREE_GB`, the same number the Windows
+window shows). The CPU check of the full node's installer (AVX, BMI2, ADX) does not apply: it
+belongs to the node's self-test of its EVM at start (`nodus_witness.c`,
+`evm_precompile_selftest_report`), and `nodus-light` does not run it. Read from a Release build of
+`nodus-light` (nm and objdump, not run; 2026-12-25): it links none of the mcl or blst code and
+holds no AVX, BMI2 or ADX instruction.
+
+### One command
+
+    curl -fsSL https://nodusnetwork.io/install-light.sh | sudo bash
+
+The same file is the updater. As for the full node's `install-node.sh`
+(`docs/plans/decisions/2026-10-14-node-install-script.md`): always the newest `main`, built on the
+machine; Debian and Ubuntu only; the clock is set up by the script, which stops when it does not
+synchronise; the firewall (ufw) is opened for TCP 4004 only after the question `[y/N]`. It builds
+only the program `nodus-light` (Release), packages it with `nodus/deploy/make-light-dist.sh`
+(`nodus-light-<version>-linux-<arch>.tar.gz` with `SHA256SUMS`) and installs it with the package's
+`install-light.sh`. `--build-only` stops after the package; `--help` lists the options.
+
+`install-light.sh` refuses, changing nothing, when: a full Nodus node is on the machine
+(`/etc/nodus.conf`, or one of the units nodus, nodus-core, nodus-storage, nodus-witness installed,
+enabled or running: both need port 4004); TCP port 4004 is used by another program, or `ss` cannot
+tell; the package fails its `SHA256SUMS`; another install holds `/run/lock/nodus-admin.lock`. It
+never changes a key that is there and never deletes anything. A run that is cut off after it
+stopped the service starts it again. `--dry-run` prints the plan and changes nothing.
+
+At the end of a new install it runs `check`, then prints the next steps: back up the folder
+`identity`, forward port 4004 in the router, get the code in Nodus Connect ("Become a storage
+node"), and `sudo nodus-light-storage consent <code>`. Every later run prints the steps again until
+the node is switched on, so an install that was cut off is completed by running the command again
+(after a power cut it may first name a git lock file that you have to delete).
+
+### The helper `nodus-light-storage`
+
+| Command | What it does |
+|---|---|
+| `status` | The service's state, then the program's `storage status` sentences (exit code of the program; 6 when no program runs) |
+| `check` | `storage check` (exit codes 0, 3, 4 as above) |
+| `consent <code>` | `storage consent`; `<code>` is only the part that begins `nodus-consent-v1:storage:`. After a signed consent (exit 0) the service is enabled and started |
+| `start` | Switches the node on: the service starts now and at every boot. A signed consent does the same; `start` is for a node that is registered already (its key was kept or restored) and for one that was stopped |
+| `stop` | Stops the service until `start` or the next boot. Stopping is not leaving (see "Stopping, leaving and the files") |
+| `log [-f]` | The last 50 lines of the service's log (`journalctl -u nodus-light-storage`) |
+| `key` | The node's key fingerprint and where the key folder is; never the contents of a key file |
+| `help` | The list |
+
+One folder is used by one program at a time: `check`, `consent` and `key` stop the service first
+and start it again afterwards if it ran before (also when the program fails and when the helper is
+interrupted). The program is always run as the system user `nodus-light`, never as root; its exit
+code is passed on.
+
+### What is where
+
+| | |
+|---|---|
+| `/usr/local/bin/nodus-light`, `/usr/local/bin/nodus-light-storage` | The program and the helper |
+| `/etc/systemd/system/nodus-light-storage.service` | The service: `nodus-light storage run --data /var/lib/nodus-light` as the user `nodus-light`; restarts on failure; allows 30 seconds to stop (the program needs up to 12); only `/var/lib/nodus-light` is writable. It has no `Conflicts=` with any full-node unit |
+| `/var/lib/nodus-light` | The node's folder (mode 0700, owner `nodus-light`), as "What is in the folder" above; the key is `/var/lib/nodus-light/identity` |
+| `/usr/local/share/nodus-light/install-commit` | The commit the last install or update built |
+| `/opt/nodus-light-src` | The source and the build of the last run (another place with `--src-dir`). An update uses it again; it may be deleted at any time |
+
+### The key: backup and another computer
+
+Back up `/var/lib/nodus-light/identity` as root (`sudo cp -a /var/lib/nodus-light/identity <place>`).
+To bring the node back on this or another computer: run the installer if the program is not there,
+stop the node (`sudo nodus-light-storage stop`), put the folder back as
+`/var/lib/nodus-light/identity` (a key the installer made there in the meantime was never
+registered; move it away first), give it to the node's user, and switch the node on:
+
+    sudo chown -R nodus-light:nodus-light /var/lib/nodus-light/identity
+    sudo nodus-light-storage start
+
+No new consent is needed; for a registered key `consent` refuses.
+
+### Update
+
+Run the same command again. The node keeps its key, its data and its settings; the service is
+stopped for the swap of the files and started again only if it ran. It says "Already up to date"
+when `main` has not moved (`--force` rebuilds anyway).
+
+### Leaving and removing by hand
+
+Leave first (Nodus Connect -> More -> Nodus, or `nodus-cli storage exit`): see "Stopping,
+leaving and the files". After the exit the program says that the folder may be removed. By hand:
+
+    sudo systemctl disable --now nodus-light-storage
+    sudo rm /etc/systemd/system/nodus-light-storage.service
+    sudo rm /usr/local/bin/nodus-light /usr/local/bin/nodus-light-storage
+    sudo rm -r /opt/nodus-light-src /usr/local/share/nodus-light
+    sudo systemctl daemon-reload
+
+The folder `/var/lib/nodus-light` (it holds the key) and the user `nodus-light` stay until you
+remove them yourself; remove the folder only when you no longer need the key.

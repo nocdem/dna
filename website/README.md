@@ -1026,3 +1026,24 @@ commits had not updated it). Checks: `bash -n`; `node --test test/install-node-c
 `npm run check`; the real function on three synchronized Debian machines returned "Clock: synchronized
 (NTP)." without changing anything. Not published: the site deploy needs the operator's word.
 
+**2026-12-25 — `install-node.sh`: a cut-off download, and ufw in another language.** Found while the light
+storage node's script was checked; both scripts now do the same. (1) A run cut off while git wrote the source
+files left files that every later run refused ("would be overwritten", or "edited by hand"): a mark in the source
+folder's `.git` now tells such files from edits by hand, and the next run replaces them. (2) A git lock file (left
+by a power cut, or of a run that is working) is named with the command that deletes it, instead of git's own
+message; the script does not delete it. (3) `ufw status` is read in English (`LANGUAGE= LC_ALL=C`). Its SHA-256 in
+`wiki/content.mjs` is updated (`aacbeb75ed3daab242cb7286a74c29a7bacd9139c61ae7652bcb956e88e332d3`).
+Tests: (1) and (2) in `test_install_light`, run on the light script, whose lines for them are the same; (3) has no
+test (no ufw on the test machine). Not published: the site deploy needs the operator's word.
+Separately, the package builder it calls (`nodus/deploy/make-dist.sh`) refused every build since the push of
+2026-12-25 07:19 UTC (a CMake help text); that fix works without a site deploy, as soon as it is on GitHub.
+
+**2026-12-25 — one-command installer of the light storage node on Linux.** Operator: "Evet hazırla. 3. iş
+dediğin şey tabii." (answer to the question whether to prepare the light storage node's Linux package and its
+one-command install). `install-light.sh` is added to `public-files.mjs` (`/install-light.sh`, `text/plain`), as
+`install-node.sh` is: `https://nodusnetwork.io/install-light.sh`. It builds only `nodus-light`, packages it with
+`nodus/deploy/make-light-dist.sh` and installs it with the package's `nodus/deploy/install-light.sh`; the
+decision `docs/plans/decisions/2026-10-14-node-install-script.md` applies as for the full node. No Wiki text or
+hash refers to it yet. Not published: the site deploy needs the operator's word. Tests:
+`ctest -R 'test_install_light|test_make_dist'` (nodus build); a real run on one Debian 12 computer is recorded
+in `nodus/docs/STORAGE_NODE.md`, "Light storage node on Linux".

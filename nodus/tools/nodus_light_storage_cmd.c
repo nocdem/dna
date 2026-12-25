@@ -59,6 +59,13 @@
 
 /* ── the user texts ──────────────────────────────────────────────────── */
 
+/* The firewall of the system this program runs on, as its owner knows it. */
+#ifdef _WIN32
+#define NLCMD_FIREWALL "the Windows firewall"
+#else
+#define NLCMD_FIREWALL "this computer's firewall"
+#endif
+
 static const nlcmd_text_t k_texts[NLCMD_RC_COUNT] = {
     [NLCMD_OK] = {
         "Done.", "Nothing is wrong.", "Nothing more to do." },
@@ -75,7 +82,7 @@ static const nlcmd_text_t k_texts[NLCMD_RC_COUNT] = {
         "Other computers cannot fetch files from yours, so it could not "
         "earn anything.",
         "In your router, forward TCP port 4004 to this computer, and allow "
-        "this program in the Windows firewall. Then run `check` again." },
+        "this program in " NLCMD_FIREWALL ". Then run `check` again." },
     [NLCMD_NOT_ENOUGH_ANSWERS] = {
         "Too few Nodus computers answered to tell.",
         "This is not an answer about your port; the helpers did not "
@@ -213,6 +220,13 @@ static const nlcmd_text_t k_texts[NLCMD_RC_COUNT] = {
         "There is nothing to show yet.",
         "Start it with `nodus-light storage run --data <folder>`." },
 };
+
+int nlcmd_command_exit_code(const char *sub, nlcmd_rc_t rc)
+{
+    if (rc == NLCMD_STOPPED &&
+        (!strcmp(sub, "check") || !strcmp(sub, "consent"))) return 1;
+    return nlcmd_exit_code(rc);
+}
 
 const nlcmd_text_t *nlcmd_text(nlcmd_rc_t rc)
 {
@@ -598,7 +612,7 @@ void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap)
         /* a node that has left is not paid anyway: its own words below */
         t = "Port closed: other computers cannot reach yours. In your router, "
             "forward TCP port 4004 to this computer and allow the program in "
-            "the Windows firewall.";
+            NLCMD_FIREWALL ".";
     } else if (s->skipped || s->state == NLS_ST_SKIPPED) {
         t = "Skipped: this node failed the network's checks several times in "
             "a row, so it gets no files and no pay for now. The usual reason "
@@ -1561,6 +1575,10 @@ static void *chain_main(void *arg)
     int          oc;
 
     notify(r, NLCMD_P_STARTING, 0, 0, NULL);
+    /* The status file, before the network is opened (that takes seconds, and
+     * without a network until there is one): the last run's file says "ended",
+     * and `status` would tell the owner to start a program that is running. */
+    if (r->mode == R_RUN) run_pump(r);
     oc = r->src.open != NULL
          ? r->src.open(r->src.user, r->hub, run_pump, r) : LIGHT_CORE_OK;
     if (oc == LIGHT_CORE_OK) {
@@ -3407,7 +3425,7 @@ static int tx_show_check(const nlcmd_check_t *c)
         else
             printf("Nobody could connect to port 4004. In your router, "
                    "forward TCP port 4004 to this computer, and allow this "
-                   "program in the Windows firewall.\n");
+                   "program in " NLCMD_FIREWALL ".\n");
         printf("If your internet provider shares one public address among "
                "many customers (common on mobile internet), the port cannot "
                "be forwarded: ask the provider for an own public address.\n");
@@ -3657,7 +3675,7 @@ int nlcmd_text_main(int argc, char **argv, _Atomic int *stop)
             printf("Written %lld seconds ago\n", (long long)s.age_s);
         }
     }
-    rc_exit = nlcmd_exit_code(rc);
+    rc_exit = nlcmd_command_exit_code(sub, rc);
     free(args);
     return rc_exit;
 }

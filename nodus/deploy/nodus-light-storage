@@ -1,0 +1,217 @@
+#!/bin/sh
+# nodus-light-storage — the owner's helper for the light storage node on
+# Linux. Installed by nodus/deploy/install-light.sh as
+# /usr/local/bin/nodus-light-storage; the node itself is the systemd unit
+# nodus-light-storage.service running `nodus-light storage run` as the system
+# user nodus-light (nodus/docs/STORAGE_NODE.md "Light storage node on Linux").
+#
+# Usage: sudo nodus-light-storage <command>        (--help shows them)
+#
+# The program's folder (/var/lib/nodus-light) is used by one program at a
+# time. `check`, `consent` and `key` therefore stop the service first and
+# start it again afterwards when it was running before — also when the
+# program fails, and when this command is interrupted (Ctrl-C, kill, a
+# dropped SSH connection). After a signed consent the service is enabled and
+# started (it then also starts at every boot).
+#
+# The program is always run as the user nodus-light (runuser), never as root.
+# Its exit code is passed on. Nothing here prints the contents of a key file.
+#
+# NODUS_LIGHT_BIN and NODUS_LIGHT_DATA replace the program and the folder; they
+# exist for the test (nodus/tests/scripts/test_install_light.sh). sudo removes
+# them from the environment.
+
+set -u
+
+PROG="nodus-light-storage"
+UNIT="nodus-light-storage.service"
+SVC_USER="nodus-light"
+BIN=${NODUS_LIGHT_BIN:-/usr/local/bin/nodus-light}
+DATA=${NODUS_LIGHT_DATA:-/var/lib/nodus-light}
+CMD=""
+RESTART=0          # 1 while this command owes the service a start
+
+say()  { printf '%s: %s\n' "$PROG" "$*" >&2; }
+die()  { printf '%s: %s\n' "$PROG" "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF'
+Usage: sudo nodus-light-storage <command>
+
+  status          what the node is doing now (the service and the program's own report)
+  check           ask the Nodus network to connect back to your port 4004
+  consent <code>  sign the consent for the code from Nodus Connect, "Become a storage node"
+                  (the part of the command that begins nodus-consent-v1:storage:)
+  start           switch the node on: it starts now and at every boot
+  stop            stop the node (this is not leaving the network)
+  log [-f]        the last 50 lines of the node's log (-f: keep following)
+  key             this node's key fingerprint and where its key folder is
+  help            this text
+
+`check`, `consent` and `key` stop the node for a moment and start it again afterwards if it was
+running.
+After a signed consent the node is switched on and started at every boot.
+Folder: /var/lib/nodus-light   (back up the folder `identity` inside it)
+EOF
+}
+
+# finish — runs on every exit (also after a signal): gives the service its
+# start back when this command stopped it.
+finish() {
+    rc=$?
+    # A second signal, or a terminal that is gone, must not end this before the
+    # node runs again.
+    trap '' INT TERM HUP PIPE
+    if [ "$RESTART" -eq 1 ]; then
+        RESTART=0
+        say "Starting the node again..."
+        if ! systemctl start "$UNIT"; then
+            say "WARNING: the node could not be started again. See: sudo $PROG log"
+            [ "$rc" -ne 0 ] || rc=1
+        fi
+    fi
+    exit "$rc"
+}
+trap finish EXIT
+trap 'trap "" INT TERM HUP PIPE; exit 130' INT TERM HUP PIPE
+
+need_root() {
+    [ "$(id -u)" = 0 ] || die "this command needs root. Run it as: sudo $PROG $CMD"
+    command -v runuser >/dev/null 2>&1 ||
+        die "runuser not found (util-linux) — it runs the program as the user $SVC_USER."
+    command -v systemctl >/dev/null 2>&1 || die "systemctl not found — the node runs as a systemd service."
+}
+
+service_busy() {
+    case "$(systemctl is-active "$UNIT" 2>/dev/null || true)" in
+        active|activating|reloading|deactivating) return 0 ;;
+    esac
+    return 1
+}
+
+# program ARGS... — `nodus-light storage ARGS` as the user nodus-light.
+program() {
+    runuser -u "$SVC_USER" -- "$BIN" storage "$@"
+}
+
+need_set_up() {
+    [ -d "$DATA/identity" ] ||
+        die "this machine has no node key yet ($DATA/identity is missing). Run the installer again: curl -fsSL https://nodusnetwork.io/install-light.sh | sudo bash"
+}
+
+# stop_if_running — stops the service when it runs; `finish` starts it again.
+stop_if_running() {
+    if service_busy; then
+        say "Stopping the node for a moment (the program's folder is used by one program at a time)..."
+        RESTART=1
+        systemctl stop "$UNIT" || die "could not stop $UNIT — nothing was run."
+    fi
+}
+
+# run_stopped ARGS... — the program with the service stopped; the exit code
+# of the program is left in PROG_RC.
+run_stopped() {
+    stop_if_running
+    PROG_RC=0
+    program "$@" || PROG_RC=$?
+}
+
+cmd_status() {
+    need_set_up
+    active=$(systemctl is-active "$UNIT" 2>/dev/null || true)
+    enabled=$(systemctl is-enabled "$UNIT" 2>/dev/null || true)
+    say "Service: ${active:-unknown} (at boot: ${enabled:-unknown})"
+    PROG_RC=0
+    program status --data "$DATA" || PROG_RC=$?
+    # The program names its own long commands; these are the ones for this computer.
+    say "Commands on this computer: sudo $PROG consent <code> | check | start | stop | log"
+    exit "$PROG_RC"
+}
+
+cmd_check() {
+    need_set_up
+    run_stopped check --data "$DATA"
+    exit "$PROG_RC"
+}
+
+cmd_consent() {
+    [ $# -eq 1 ] ||
+        die "consent needs exactly one argument: the part of the command from Nodus Connect that begins nodus-consent-v1:storage:"
+    code=$1
+    case "$code" in
+        nodus-consent-v1:storage:*) ;;
+        *) die "the code must begin with nodus-consent-v1:storage: — copy only that part of the command that Nodus Connect shows. Nothing was run." ;;
+    esac
+    need_set_up
+    run_stopped consent --data "$DATA" "$code"
+    if [ "$PROG_RC" -eq 0 ]; then
+        if systemctl enable "$UNIT" && systemctl start "$UNIT"; then
+            RESTART=0
+            say "The node is switched on and started; it also starts at every boot."
+        else
+            say "The consent is signed, but the node could not be switched on. See: sudo $PROG log"
+            PROG_RC=1
+        fi
+    fi
+    exit "$PROG_RC"
+}
+
+cmd_start() {
+    need_set_up
+    # enable too: a node whose key was kept or restored signs no new consent, so
+    # this is the only command that switches it on at boot.
+    if ! systemctl enable "$UNIT" || ! systemctl start "$UNIT"; then
+        die "could not start $UNIT. See: sudo $PROG log"
+    fi
+    say "Started; it also starts at every boot. What it is doing: sudo $PROG status"
+}
+
+cmd_stop() {
+    systemctl stop "$UNIT" || die "could not stop $UNIT."
+    say "Stopped. It starts again at the next boot if it is switched on (sudo systemctl disable $UNIT keeps it off)."
+    say "Stopping is not leaving the network: the bond stays locked and the node fails its checks. To leave: Nodus Connect -> More -> Nodus."
+}
+
+cmd_log() {
+    case "${1:-}" in
+        "") journalctl -u "$UNIT" -n 50 --no-pager ;;
+        -f) journalctl -u "$UNIT" -n 50 -f ;;
+        *) die "log takes no argument, or -f" ;;
+    esac
+}
+
+# key — the fingerprint only. `storage init` never overwrites a key and
+# prints the fingerprint of the existing one; only its fingerprint line is
+# passed on.
+cmd_key() {
+    need_set_up
+    stop_if_running
+    PROG_RC=0
+    out=$(program init --data "$DATA" 2>&1) || PROG_RC=$?
+    fp=$(printf '%s\n' "$out" | sed -n 's/^Its key fingerprint: //p' | head -n 1)
+    if [ "$PROG_RC" -ne 0 ] || [ -z "$fp" ]; then
+        printf '%s\n' "$out" >&2
+        die "could not read the key fingerprint (exit $PROG_RC)."
+    fi
+    printf 'Key fingerprint: %s\n' "$fp"
+    printf 'Key folder:      %s/identity\n' "$DATA"
+    printf 'Back up that folder to a place that is not this computer. A lost key cannot be replaced.\n'
+    exit 0
+}
+
+CMD=${1:-help}
+[ $# -eq 0 ] || shift
+case "$CMD" in
+    help|-h|--help) usage; exit 0 ;;
+    status|check|consent|start|stop|log|key) need_root ;;
+    *) printf '%s: unknown command %s\n\n' "$PROG" "$CMD" >&2; usage >&2; exit 2 ;;
+esac
+case "$CMD" in
+    status)  [ $# -eq 0 ] || die "status takes no argument"; cmd_status ;;
+    check)   [ $# -eq 0 ] || die "check takes no argument"; cmd_check ;;
+    consent) cmd_consent "$@" ;;
+    start)   [ $# -eq 0 ] || die "start takes no argument"; cmd_start ;;
+    stop)    [ $# -eq 0 ] || die "stop takes no argument"; cmd_stop ;;
+    log)     cmd_log "$@" ;;
+    key)     [ $# -eq 0 ] || die "key takes no argument"; cmd_key ;;
+esac

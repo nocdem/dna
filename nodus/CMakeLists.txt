@@ -1716,6 +1716,19 @@ add_test(NAME test_install_layout
                  ${CMAKE_CURRENT_SOURCE_DIR}/deploy/install.sh)
 set_tests_properties(test_install_layout PROPERTIES SKIP_RETURN_CODE 77)
 
+# The Linux install of the light storage node: deploy/install-light.sh (real
+# runs under a temporary root), the helper deploy/nodus-light-storage, the
+# service unit and website/install-light.sh, all against fake system commands
+# (no root, no network, no systemd, no build). Reads NSV_NEED_FREE_GB from the
+# Windows window's header and compares it with the website script's NEED_FREE_GB.
+add_test(NAME test_install_light
+         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/test_install_light.sh
+                 ${CMAKE_CURRENT_SOURCE_DIR}/deploy/install-light.sh
+                 ${CMAKE_CURRENT_SOURCE_DIR}/deploy/nodus-light-storage
+                 ${CMAKE_CURRENT_SOURCE_DIR}/deploy/nodus-light-storage.service
+                 ${CMAKE_CURRENT_SOURCE_DIR}/../website/install-light.sh
+                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/nodus_storage_view.h)
+
 # Phase-C C1 — shielded ZK verify stack linkage gate (pulls the whole
 # consensus verify chain out of libnodus.a; a missing zk source in
 # NODUS_SOURCES is a LINK error here, not a C2/C3 surprise).

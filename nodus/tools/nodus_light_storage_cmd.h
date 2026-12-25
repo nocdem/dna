@@ -44,7 +44,7 @@
  *                        seconds as well (needs --local-test). It only looks
  *                        for a header: since the decision of 2026-12-25 a
  *                        header of the same epoch starts no refresh.
- *  Exit codes of the text front end: 0 done / reachable / running / stopped;
+ *  Exit codes of the text front end: 0 done / reachable / running / `run` stopped;
  *  1 failed; 2 wrong arguments; 3 not reachable; 4 not enough answers;
  *  5 refused (consent: nothing was signed); 6 not running (status).
  *
@@ -195,6 +195,11 @@ typedef struct {
 const nlcmd_text_t *nlcmd_text(nlcmd_rc_t rc);
 /** The exit code of the text front end for a result (see above). */
 int nlcmd_exit_code(nlcmd_rc_t rc);
+/** The exit code of `nodus-light storage <sub>` that ended with @p rc. As
+ *  nlcmd_exit_code, but a `check` or a `consent` that was stopped had no answer
+ *  yet and ends with 1: 0 would say "open" and "signed". (`run` ends well when
+ *  it is stopped.) */
+int nlcmd_command_exit_code(const char *sub, nlcmd_rc_t rc);
 
 /* ── events ──────────────────────────────────────────────────────────── */
 

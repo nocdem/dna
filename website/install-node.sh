@@ -578,7 +578,7 @@ main() {
 
     # --- 3. source -----------------------------------------------------------
     say "Getting the Nodus source ($NODUS_BRANCH of $NODUS_REPO) into $src_dir..."
-    local reuse=0 url top
+    local reuse=0 url top lock co_mark="$src_dir/.git/nodus-install-checkout"
     if [ -e "$src_dir" ] && [ ! -d "$src_dir" ]; then
         die "$src_dir exists and is not a directory. Choose another place with --src-dir."
     fi
@@ -591,8 +591,16 @@ main() {
         url=$(git -C "$src_dir" remote get-url origin 2>/dev/null) || url=""
         [ "$top" = "$src_dir" ] && [ "$url" = "$NODUS_REPO" ] ||
             die "$src_dir holds something this installer did not make (another git checkout). Choose another place with --src-dir. Nothing was deleted."
-        [ -z "$(git -C "$src_dir" status --porcelain --untracked-files=no)" ] ||
+        # co_mark is there only while this script writes the source files: a run
+        # that was cut off in that moment leaves files that differ, and they are
+        # no edits by hand.
+        [ -e "$co_mark" ] || [ -z "$(git -C "$src_dir" status --porcelain --untracked-files=no)" ] ||
             die "files in $src_dir were edited by hand. This installer does not discard edits: choose another --src-dir, or undo them. Nothing was deleted."
+        # git refuses to work while one of its lock files is there. Only the owner
+        # can know whether another run is using the folder now.
+        lock=$(find "$src_dir/.git" -type f -name '*.lock' | head -n 1)
+        [ -z "$lock" ] ||
+            die "a git lock file is in the source folder: another run is working there now, or an earlier one was cut off by a power cut. If no other run is working, delete it and run this again: rm '$lock'"
         reuse=1
     elif [ -d "$src_dir" ]; then
         [ -z "$(ls -A "$src_dir")" ] ||
@@ -620,9 +628,12 @@ main() {
         fi
     fi
 
-    git -C "$src_dir" checkout -q --detach FETCH_HEAD </dev/null
+    # -f: files left by a run that was cut off while writing them are replaced.
+    : >"$co_mark"
+    git -C "$src_dir" checkout -q -f --detach FETCH_HEAD </dev/null
     # The one clean allowed: inside this script's own source directory.
     git -C "$src_dir" clean -q -fdx </dev/null
+    rm -f "${co_mark:?}"
     local head
     head=$(git -C "$src_dir" rev-parse HEAD)
     [ "$head" = "$new_commit" ] ||
@@ -765,7 +776,7 @@ EOF
     # --- 9. firewall (new installs only) ---------------------------------------
     if [ "$mode" = "install" ]; then
         local ufw_active=0
-        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        if command -v ufw >/dev/null 2>&1 && LANGUAGE= LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'; then
             ufw_active=1
         fi
         if [ "$ufw_active" -eq 1 ]; then

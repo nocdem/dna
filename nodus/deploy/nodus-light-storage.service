@@ -1,0 +1,49 @@
+# The light storage node on Linux: `nodus-light storage run` as the system user
+# nodus-light (nodus/docs/STORAGE_NODE.md "Light storage node on Linux").
+# Installed by nodus/deploy/install-light.sh as nodus-light-storage.service;
+# the owner steps (check, consent, start, stop, log) are done with the helper
+# command `nodus-light-storage`, which also stops this unit while the program's
+# folder is needed by another program of the same kind.
+#
+# TimeoutStopSec=30: a stop of the program takes up to 12 seconds
+# (STORAGE_NODE.md, "run"); 30 s leaves room for a slow disk. SIGTERM (the
+# default stop signal) is handled by the program like Ctrl-C.
+# Restart=on-failure: `run` exits 1 when it cannot start (most often TCP port
+# 4004 is used by another program); the start limit stops that from looping
+# for ever. A stop by the owner (exit 0) is not restarted.
+# No Conflicts= and no After=/Wants= on any full-node unit: this unit must
+# never stop a running full node. install-light.sh refuses a machine that has
+# one.
+[Unit]
+Description=Nodus light storage node (nodus-light storage)
+Documentation=https://github.com/nocdem/dna
+After=network-online.target
+Wants=network-online.target
+StartLimitBurst=10
+StartLimitIntervalSec=300
+
+[Service]
+Type=simple
+User=nodus-light
+Group=nodus-light
+ExecStart=/usr/local/bin/nodus-light storage run --data /var/lib/nodus-light
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/nodus-light
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nodus-light-storage
+LimitNOFILE=65535
+LimitNPROC=4096
+
+[Install]
+WantedBy=multi-user.target
