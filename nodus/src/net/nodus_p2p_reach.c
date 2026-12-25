@@ -2204,8 +2204,8 @@ static void answer_undialed(nodus_p2p_reach_t *r, req_t *q, uint8_t code, int wh
     static const char *const text[] = {
         "no address record, or none with an address of the open internet",
         "its address is not one of the open internet",
-        "it did not send the data asked for before dialling another address "
-        "than the one it is seen at",
+        ("it did not send the data asked for before dialling another address "
+         "than the one it is seen at"),
         "its dials of this epoch are used up",
         "the dial could not be started here",
     };
