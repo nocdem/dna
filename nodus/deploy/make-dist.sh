@@ -87,7 +87,9 @@ TARBALL="$OUT_DIR/$NAME.tar.gz"
 # --- the build: no sanitizer builds in an installer ---------------------
 CACHE="$BUILD_DIR/CMakeCache.txt"
 [ -f "$CACHE" ] || die "$CACHE not found — $BUILD_DIR is not a configured CMake build directory"
-if grep -q -- '-fsanitize' "$CACHE"; then
+# Only the settings (KEY:TYPE=VALUE) count: the // and # lines are help texts,
+# and an option's help text may name -fsanitize in a clean build.
+if grep -v -e '^//' -e '^#' "$CACHE" | grep -q -- '-fsanitize'; then
     die "$CACHE carries -fsanitize — a sanitizer (debug) build is not packaged"
 fi
 BUILD_TYPE=$(sed -n 's/^CMAKE_BUILD_TYPE:[A-Z]*=//p' "$CACHE")

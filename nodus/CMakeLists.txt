@@ -1716,6 +1716,15 @@ add_test(NAME test_install_layout
                  ${CMAKE_CURRENT_SOURCE_DIR}/deploy/install.sh)
 set_tests_properties(test_install_layout PROPERTIES SKIP_RETURN_CODE 77)
 
+# The two package builders, deploy/make-dist.sh and deploy/make-light-dist.sh,
+# on a temporary git repository with fake programs. The help texts of THIS
+# build's CMakeCache.txt go into the test's cache: an option text that names
+# -fsanitize must not make a clean build unpackageable.
+add_test(NAME test_make_dist
+         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/scripts/test_make_dist.sh
+                 ${CMAKE_CURRENT_SOURCE_DIR}/deploy
+                 ${CMAKE_BINARY_DIR}/CMakeCache.txt)
+
 # The Linux install of the light storage node: deploy/install-light.sh (real
 # runs under a temporary root), the helper deploy/nodus-light-storage, the
 # service unit and website/install-light.sh, all against fake system commands
