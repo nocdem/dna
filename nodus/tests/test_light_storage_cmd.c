@@ -1298,6 +1298,7 @@ typedef struct {
     _Atomic int maintain_fatal;   /* maintain reports a fault of the program  */
     _Atomic int maintain_no_net;  /* maintain reports that no session is ready */
     _Atomic int maintain_look;    /* maintain asks for a look for a header    */
+    _Atomic int maintain_locked;  /* maintain reports a locked light client   */
     _Atomic int give_ctx;         /* the next pass of the loop makes the chain
                                    * object believe it has a context          */
     nlsc_t     *chain;            /* read only after give_ctx was set         */
@@ -1372,6 +1373,7 @@ static int sc_maintain(void *u, nlcmd_upd_t *o)
     if (atomic_load(&s->maintain_fatal)) o->fatal = 1;
     if (atomic_load(&s->maintain_no_net)) o->no_network = 1;
     if (atomic_load(&s->maintain_look)) o->look_wanted = 1;
+    if (atomic_load(&s->maintain_locked)) o->locked = 1;
     return 0;
 }
 static int  sc_valcount(void *u) { (void)u; return 0; }
@@ -1592,7 +1594,7 @@ static int t_header_result(void)
  * not at every pass, without a look for a header (the scripted update is not
  * called by it); what it reports is obeyed: no_network is shown (and told), a
  * fault of the program ends the run, look_wanted makes the loop look for a header
- * once. The context the look needs is given to the
+ * once, a locked light client sets the hub's state that closes the host. The context the look needs is given to the
  * chain object by the scripted source's own callback on the chain thread
  * (nlsc_test_set_context), because a context is published only by a refresh that
  * verified real proofs, which this scripted client cannot give. NOT covered here:
@@ -1602,10 +1604,11 @@ static int t_header_result(void)
  * passes if another call of the loop ran maintain: the count is exact (1). */
 static int t_maintain(void)
 {
-    static const char *names[4] = { "maintain_once", "maintain_nonet",
-                                    "maintain_fatal", "maintain_look" };
+    static const char *names[5] = { "maintain_once", "maintain_nonet",
+                                    "maintain_fatal", "maintain_look",
+                                    "maintain_locked" };
 
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 5; k++) {
         int           updates;
         char          dir[300];
         nlcmd_cfg_t   cfg;
@@ -1627,6 +1630,7 @@ static int t_maintain(void)
         if (k == 1) atomic_store(&sc.maintain_no_net, 1);
         if (k == 2) atomic_store(&sc.maintain_fatal, 1);
         if (k == 3) atomic_store(&sc.maintain_look, 1);
+        if (k == 4) atomic_store(&sc.maintain_locked, 1);
         r = nlcmd_run_start_with(&cfg, &src, NULL, &rc);
         CHECK(r != NULL && rc == NLCMD_OK, "started");
         memset(&s, 0, sizeof(s));
@@ -1661,6 +1665,17 @@ static int t_maintain(void)
                 qgp_platform_sleep_ms(5);
             } while (now_ns() < until);
             CHECK(s.no_network, "no_network from maintain is shown");
+        }
+        if (k == 4) {
+            nls_status_t hs;
+            do {
+                nlcmd_run_state(r, &s);
+                if (s.locked) break;
+                qgp_platform_sleep_ms(5);
+            } while (now_ns() < until);
+            nls_status_get(nlcmd_run_hub(r), &hs);
+            CHECK(s.locked && hs.state == NLS_ST_LOCKED,
+                  "a locked light client: the hub's state closes the host at once");
         }
         qgp_platform_sleep_ms(1500);
         CHECK(atomic_load(&sc.maintains) == 1,

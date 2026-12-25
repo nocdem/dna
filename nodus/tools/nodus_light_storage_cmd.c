@@ -1303,7 +1303,8 @@ static void note_latest(nlcmd_run_t *r, uint64_t *latest_hh)
 
 /* What a look for a header (update) or the upkeep of the nodes (maintain) told
  * the loop: a fault of the program itself stops it, the network lost and back
- * are told once each, and a newer verified header is taken in (the epoch of
+ * are told once each, a light client that locked itself after an attack closes
+ * the host, and a newer verified header is taken in (the epoch of
  * the newest verified header and when it became known). Chain thread.
  * @return 1 when the loop must end (r->result is set). */
 static int upd_apply(nlcmd_run_t *r, const nlcmd_upd_t *u, uint64_t *latest_hh,
@@ -1319,6 +1320,10 @@ static int upd_apply(nlcmd_run_t *r, const nlcmd_upd_t *u, uint64_t *latest_hh,
         r->no_network = u->no_network;
         notify(r, u->no_network ? NLCMD_P_NETWORK_LOST : NLCMD_P_NETWORK_BACK,
                0, 0, NULL);
+    }
+    if (u->locked && !r->locked) {
+        r->locked = 1;
+        set_hub_state(r->hub, NLS_ST_LOCKED);           /* closes the host */
     }
     if (u->advanced) {
         note_latest(r, latest_hh);
@@ -1476,10 +1481,6 @@ static void chain_loop(nlcmd_run_t *r)
                              : u.advanced ? "a newer one is verified"
                                           : "none is newer");
             if (upd_apply(r, &u, &latest_hh, &seen_b, &boundary_ns)) break;
-            if (u.locked && !r->locked) {
-                r->locked = 1;
-                set_hub_state(r->hub, NLS_ST_LOCKED);   /* closes the host */
-            }
             if (u.expired && !u.locked &&
                 (reroot_not_before < 0 ||
                  sin.last_check_ns >= reroot_not_before)) {
@@ -2605,7 +2606,9 @@ static int rs_update(void *u, nlcmd_upd_t *out)
  * connected (tried again once a minute) and the node list (every 10 minutes),
  * both in light_core_maintain; the count and sessions of the nodes, the pins of
  * the validators of the newest verified block, no_network from the ready
- * sessions. When it needs a look for a header it says so (look_wanted).
+ * sessions, and whether the client has locked itself (an attack can also be
+ * found by the fetch of a single block, which no loop pass looks at). When it
+ * needs a look for a header it says so (look_wanted).
  * The loop calls it once per interval at least, so that a new validator is a pin
  * and a lost session is noticed within the interval and not only at a header
  * look, which an epoch with the validators' hint may leave for hours. */
@@ -2617,6 +2620,7 @@ static int rs_maintain(void *u, nlcmd_upd_t *out)
     if (!s->core_up) return 0;
     if (light_core_maintain(&s->core) != 0) return rs_lost(s, out);
     rs_nodes_changed(s, out);
+    out->locked = s->core.c != NULL && cmt_light_client_attack_locked(s->core.c);
     return 0;
 }
 

@@ -480,10 +480,10 @@ typedef struct {
      *  (the source keeps its own 10 minutes), the pins of the verified
      *  validators, the sessions. The loop calls it right after each look at the
      *  own row and after each PUBLISHED refresh (the sessions are open then) and
-     *  treats `out` as that of update: fatal, no_network, advanced (the loop does
-     *  not call nlsc_note_check for it; `expired` and `locked` are not
-     *  looked at: `look_wanted` makes the loop call update in its next pass,
-     *  which tells them). */
+     *  treats `out` as that of update: fatal, no_network, locked, advanced (the
+     *  loop does not call nlsc_note_check for it; `expired` is not looked at:
+     *  `look_wanted` makes the loop call update in its next pass, which tells
+     *  it). */
     int      (*maintain)(void *u, nlcmd_upd_t *out);
     int      (*reroot)(void *u);           /* chain thread; LIGHT_CORE_*     */
     void     (*sessions)(void *u, int open);             /* chain thread     */
