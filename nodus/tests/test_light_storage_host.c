@@ -52,7 +52,8 @@
  *           within the epoch (the checkers' own repeat finds it, no check in mode
  *           0 comes in between; the light host's clock is moved 301 s ahead); its
  *           address changes while there is always a checker connected (noticed
- *           because a checker asks for dial data; taken after a check in mode 0;
+ *           because four checkers see another address, not because one or three
+ *           do; taken after a check in mode 0;
  *           the checkers then dial the new record's address in mode 1).
  *  reach K6 (runs before K5) it stays closed for all three dials of an epoch:
  *           after the third, not before, the light node's own timer runs again.
@@ -108,7 +109,8 @@
  *          (a check in mode 0 after 300 s takes the place of the checkers' repeat).
  *  reach K6 nodus_p2p_reach_record_pending: drop `a->fails >= ...` (the timers wait
  *          for a fourth dial that never comes).
- *  reach K5 reach_tick: the nodus_p2p_reach_take_data_asked line removed (one
+ *  reach K5 reach_tick: the nodus_p2p_reach_other_address test removed, or
+ *          `>= 1` in place of NODUS_REACH_VERDICT_MIN (one
  *          checker is always connected, so nothing else notices the change).
  *  reach 1 reach_verdict_read: `h->have_addr = 1;` removed. (The REACHABLE test
  *          of reach_take_address breaks nothing alone: have_addr is set for a
@@ -2103,15 +2105,23 @@ static int group_reach(void) {
                          R[i].sid, R[i].ip, (unsigned)R[i].port);
                 g_pin_gen++;
                 WAIT(has(&R[i]), 60000, "and connected");
+                if (i < 3) {        /* fewer than a verdict needs: one checker, or
+                                     * three, can say it falsely               */
+                    nlsh_stats_t s0;
+                    uint64_t m0;
+                    WAIT(nodus_p2p_reach_other_address(hh) == i + 1, 60000,
+                         "asked at once, it sees another address");
+                    nlsh_stats(g_L, &s0);
+                    m0 = s0.checks_mode0;
+                    g_skew += 66LL * 1000000000LL;  /* NLSH_REACH_RETRY_NS + 1 s */
+                    pump(2000);
+                    nlsh_stats(g_L, &s0);
+                    CHECK(s0.checks_mode0 == m0, "that alone starts no check");
+                }
             }
-            /* A checker that is back is asked at once, or with the next epoch's
-             * question, and compares the record's address with the one it sees; a
-             * check that began before all four had seen the new one gives no
-             * verdict. The verdict stays REACHABLE on a refused question, so no
-             * timer runs: only the asked-for data starts the check. */
-            g_skew += 66LL * 1000000000LL;    /* NLSH_REACH_RETRY_NS and a second */
-            g_chk_height = 9 * (int64_t)E_LEN + 1;
-            (void)nls_note_trusted(g_hub, 9 * E_LEN);
+            /* The fourth says it too: that starts the check. The verdict stays
+             * REACHABLE on a refused question, so no timer runs here. */
+            g_skew += 66LL * 1000000000LL;
             WAIT((nlsh_reach_get(g_L, &r2), strcmp(r2.ip, "127.0.0.3") == 0 &&
                   r2.verdict == NLSH_V_REACHABLE), 90000, "reachable at the new address");
             nlsh_stats(g_L, &st);

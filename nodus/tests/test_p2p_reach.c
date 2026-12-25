@@ -2911,10 +2911,10 @@ static int run_service(const char *root, const uint8_t chain[32])
               "S38: the question of the epoch, the port is closed");
         /* the embedder can see that a dial is still to come, and for how long */
         CHECK(nodus_p2p_reach_record_pending(&N[SA].h), "S38: a repeat is to come");
-        g_ch_height[SB] = e2 + 2u * (SVC_EPOCH_LEN / 4u) + 1u;
+        g_own_height[SA] = g_height + 2u * (SVC_EPOCH_LEN / 4u) + 1u;
         CHECK(!nodus_p2p_reach_record_pending(&N[SA].h),
-              "S38: not for ever: B is past the height at which it is done");
-        g_ch_height[SB] = e2;
+              "S38: not for ever, by A's own height: B still says the old one");
+        g_own_height[SA] = 0;
         CHECK(nodus_p2p_reach_record_pending(&N[SA].h), "S38: (put back)");
         CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SB].sid, NODUS_REACH_MODE_OBSERVED,
                                   N[SA].port, NULL) == 0, "S38: a mode-0 request");

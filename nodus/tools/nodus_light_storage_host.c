@@ -551,8 +551,6 @@ struct nlsh {
     nlsh_verdict_t    verdict;
     int               want_mode0;
     int64_t           mode0_at_ns;    /* last round started; 0 = never        */
-    int               addr_changed;   /* a checker asked for dial data: a round
-                                       * in mode 0 is due                      */
     int               round_open;
     uint64_t          round;          /* mode-0 rounds started                */
     uint16_t          listen_port;    /* read once at start                   */
@@ -1398,11 +1396,6 @@ static void reach_tick(nlsh_t *h, int64_t now) {
     /* "after all connections broke together": every checker gone at once */
     if (n == 0 && h->had_checkers) h->want_mode0 = 1;
     h->had_checkers = n > 0;
-    /* "if a light node is asked for the bytes, its address has changed": a
-     * checker sees another address than the record's (plan 5.8). After a change
-     * the connections end one after the other, so this is the usual way to
-     * notice it. The wait of a stranger between two rounds is kept. */
-    if (nodus_p2p_reach_take_data_asked(&h->host)) h->addr_changed = 1;
     /* A port that closes while the program runs: the answers of the epoch
      * question in mode 1 are about the RECORDED address, which is this node's
      * own. Outside a round the verdict is read over them for exactly that
@@ -1441,12 +1434,16 @@ static void reach_tick(nlsh_t *h, int64_t now) {
                 now - h->mode0_at_ns >= NLSH_REACH_RETRY_NS)
                 h->want_mode0 = 1;
         }
-        if (h->addr_changed && (h->mode0_at_ns == 0 ||
-                                now - h->mode0_at_ns >= NLSH_REACH_RETRY_NS))
+        /* "if a light node is asked for the bytes, its address has changed": the
+         * checkers see another address than the record's (plan 5.8). After a change
+         * the connections end one after the other, so this is the usual way to
+         * notice it. As many as a verdict needs must see the same one: a single
+         * checker could otherwise make this node use up its dials at all others. */
+        if (nodus_p2p_reach_other_address(&h->host) >= NODUS_REACH_VERDICT_MIN &&
+            (h->mode0_at_ns == 0 || now - h->mode0_at_ns >= NLSH_REACH_RETRY_NS))
             h->want_mode0 = 1;
         if (h->want_mode0) {                    /* a new round                */
             h->want_mode0 = 0;
-            h->addr_changed = 0;                /* this round looks at it     */
             h->round++;
             h->round_open = 1;
             h->mode0_at_ns = now;

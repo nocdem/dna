@@ -364,18 +364,20 @@ void nodus_p2p_reach_epoch_tick(nodus_p2p_host_t *h);
 /** ASKER: a checker is still going to dial the address in this node's signed
  *  record: a question in mode 1 is open that has no answer yet, or whose dial
  *  failed (codes 1 and 2) fewer than NODUS_P2P_REACH_DIALS_PER_ADDR times. Not
- *  for longer than twice the distance of a repeat (2 x E/4 blocks of the
- *  checker's height) after the question or the last answer. While it is true a
+ *  for longer than twice the distance of a repeat (2 x E/4 blocks of this node's
+ *  own height) after the question or the last answer. While it is true a
  *  request in mode 0 would take the place of that dial: an embedder that only
  *  wants to look again waits. */
 bool nodus_p2p_reach_record_pending(const nodus_p2p_host_t *h);
 
-/** ASKER without `pay_data` (a light node): true once after a checker asked for
- *  dial data before a mode-1 dial. It does so when the address in this node's
- *  record is another than the one it sees for the connection: this node's address
- *  has changed (plan 5.8). The embedder then checks in mode 0 and, when that says
- *  reachable, sets the new address. */
-bool nodus_p2p_reach_take_data_asked(nodus_p2p_host_t *h);
+/** ASKER without `pay_data` (a light node): how many different checkers, asked about
+ *  this node's record (mode 1), want dial data because they see one and the same
+ *  other address for it. One of them can say so falsely; at least
+ *  NODUS_REACH_VERDICT_MIN mean that this node's address has changed (plan 5.8),
+ *  and a check in mode 0 cannot give a verdict with fewer. The embedder then checks
+ *  in mode 0 and, when that says reachable, sets the new address. The count falls to
+ *  0 with the requests of that check. */
+int nodus_p2p_reach_other_address(const nodus_p2p_host_t *h);
 
 /** Ask the connected peer `peer_id` for the signed address record of the
  *  identity whose SHA3-512 key fingerprint is `fp` (one open per peer). The
