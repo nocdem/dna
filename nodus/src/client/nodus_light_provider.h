@@ -135,6 +135,14 @@ typedef struct {
                                                       requests sent      */
     uint64_t        evidence_acked;                /* ... answered with a
                                                       well-formed reply  */
+    int64_t         too_high;                      /* the height of the last
+                                                      request this node
+                                                      answered "too high";
+                                                      0 = none. Written here,
+                                                      cleared and read by the
+                                                      owner: a search over many
+                                                      nodes ends with the error
+                                                      of the last one alone */
 } nodus_light_provider_t;
 
 /** Parse the reply "r" value of `dnac_light_evidence` (one CBOR map): strict

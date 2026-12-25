@@ -243,7 +243,7 @@ sudo nodus-cli -i /var/lib/nodus/identity -s 127.0.0.1 storage status
 ```
 
 - **The first epoch boundary.** The node joins the storage set at the next epoch boundary
-  (every 720 blocks, about an hour).
+  (every 720 blocks: about an hour while a block comes every 4.7 s, many hours on a quiet chain).
 - **The grace period — no pay for a while.** A new node is given older segments it must fetch
   from other nodes. It gets one epoch per such segment to do that, and earns nothing until the
   grace is over (`storage status` says `IN GRACE` and how many epochs are left). Six segments
@@ -325,7 +325,7 @@ node: the owner's wallet receives the reward.
 | Windows firewall | Allow `nodus-light` through it, for incoming connections on port 4004. |
 | A computer that stays on | It must be on, awake and connected to the internet whenever the network asks. Switch sleep and hibernation off. A question that finds the computer asleep counts as not answered. |
 | Free disk space | One folder holds everything. It keeps the 7 newest periods (one segment file each, about 0.7 GB per file in October 2026, growing with the block size) and every older segment the chain assigns to this node. A segment is assigned to R of the storage nodes (default 4), so the number of assigned older files is about (published segments × R) ÷ (storage nodes). Arithmetic example, not live figures: 80 segments, R = 4, 6 storage nodes give about 53 files. The share falls as more storage nodes join. `status` shows "Files held: x of y assigned" and "Recent periods held: x of 7". |
-| Internet traffic | The first download of the assigned files, then the new blocks and signed headers every day. How long the start takes depends on your line and on the nodes that serve you. |
+| Internet traffic | The first download of the assigned files, then the new blocks every day. Since the decision of 2026-12-25 the program takes ONE state proof per epoch (not one per new header): it learns that a new epoch has begun from the block height the validators announce (a short question to each validator: once a minute while the next epoch is far away, every 10 seconds within 15 blocks of it, every 2 seconds within 3 blocks of it), then asks for one proof at once and verifies it with the signed header of the next block. Once in a while it also asks one node whether the registration of this computer has changed. How long the start takes depends on your line and on the nodes that serve you. |
 | The clock | Windows time synchronisation on. A validator's question carries a deadline 10 seconds ahead. |
 | A wallet | The **owner** wallet in [Nodus Connect](https://connect.nodusnetwork.io) holds the bond (the number the page shows) plus a fee. The bond is not spent; you get it back when you leave. The bond and the rewards belong to the owner wallet, never to the program. |
 
@@ -415,7 +415,8 @@ is older than 90 seconds) or the node was never started in this folder.
 The sentences you may see: "Starting. Nothing to do." / "Waiting for a verified answer from the
 Nodus network. Nothing to do; it tries again by itself." / "This computer is not registered as a
 storage node. Get a code in Nodus Connect and run `nodus-light storage consent`." / "Registered.
-Waiting to be given files at the next period (about an hour). Nothing to do." / "Working. Keep
+Waiting to be given files at the next period (about 56 minutes at 4.7 s a block; the time is computed from the
+chain's measured pace, and left out while that is not known). Nothing to do." / "Working. Keep
 the computer on and the port open." / "Port closed: other computers cannot reach yours. In your
 router, forward TCP port 4004 …" / "Skipped: this node failed the network's checks several times
 in a row, so it gets no files and no pay for now … Keep the port open and wait; your files stay."
@@ -452,8 +453,13 @@ red); "Stop and exit" says that nothing is paid while the program is off. The wo
   and used when those are done, and dropped after 15 minutes. For a wallet on another device:
   "Paste the code from Nodus Connect" takes the line `nodus-consent-v1:storage:...` and shows the
   signed text with Copy. Only `from=connect` links are accepted.
-- **A closed port, in hours.** The window computes the time from when the port closed (computed
-  from 4.7 s a block, not measured). That time belongs to the registered node, not to one run of it:
+- **A closed port, in hours.** The window computes the time from when the port closed. A block
+  takes what the chain's own pace says (`block_ms` in the status file, measured from the heights the
+  validators announce over a window of 30 to 60 minutes; the decision of 2026-12-25 replaced the
+  fixed 4.7 s a block: an epoch of 720 blocks is about 56 minutes at 4.7 s and about 13 hours at
+  64.6 s, a quiet chain); the numbers below are the 4.7 s case. While the pace is not known (the
+  first five minutes of a run) every sentence is said without its time and still says what to
+  do. The time itself belongs to the registered node, not to one run of it:
   it starts at the first "closed" seen after "open", ends only when the port is seen open (or the
   node is not registered any more), and is kept in the status file (`closed_since`), so a "Check
   again" or a restart of the program does not start the count again. A computer that was off is as
@@ -538,16 +544,17 @@ The chain's grace rule is the one of the Linux node (`DEPLOY_RUNBOOK.md` §2.6 "
 boundary where an older segment is first assigned to the node, the chain gives it one epoch
 (720 blocks) for each such segment to get the file, counted from that boundary and **not** from
 the moment the file arrives; it earns nothing until the grace is over. The program's own
-sentences use 4.7 seconds per block, so one epoch is about 56 minutes; the arithmetic example
-above (53 older files) is therefore about 50 hours. Segments published after the node joined are
+sentences use the chain's measured pace (`block_ms`; 4.7 seconds per block would make one epoch about
+56 minutes, and the arithmetic example above, 53 older files, about 50 hours; at 64.6 seconds per
+block an epoch is about 13 hours and the same example about 28 days). Segments published after the node joined are
 not counted: the program already holds them as it downloads the newest blocks, and the chain
 gives no grace for them. Rewards then accrue to the owner wallet and are paid on paydays (every
 17 280 blocks). The time depends on the number of storage nodes and is computed here, not
 measured. The window does not guess it from the number of files: while the chain itself says the
 node is in grace (its own verified row of the storage set carries `grace_until`, a block height,
 `src/storage/nodus_storage_assign.h`), it says "Pay starts in about X" with X = (`grace_until` -
-the last verified block) x 4.7 s, and it says nothing about pay when the grace is over or is not
-known.
+the last verified block) x the measured block time, and it says nothing about pay when the grace is over,
+is not known, or the pace is not known yet.
 
 When the disk is full the window says what the node does: the files that are complete go on
 working, new ones cannot be stored, and a node is not paid for a file it was given and does not
@@ -555,7 +562,8 @@ hold; it shows the free space of the drive.
 
 ### What a closed port costs
 
-**No pay for that time.** In every epoch (about 56 minutes) each validator connects to your port
+**No pay for that time.** In every epoch (about 56 minutes when the chain is busy, up to about 13
+hours when it is quiet) each validator connects to your port
 itself; it counts your node only if that worked and your node answered its question. The program
 tells you ("Port closed"), keeps your files and keeps trying. `consent` will not sign while the
 port is closed.
@@ -566,7 +574,9 @@ port is closed.
 | 1 or 2 epochs | No pay for those epochs. The next good epoch counts as before; pay that was missed is not paid later |
 | 3 epochs in a row | No pay, and the network gives your files to other nodes, about 4 to 5 hours after the port closed. Your node is skipped for 12 epochs (about 11 hours) and comes back by itself; every older file it is then given has one epoch of grace without pay. With 54 files about 66 hours pass from the first failed epoch until pay starts again |
 
-The hours are computed from 4.7 seconds per block, not measured. Your files stay on your disk the
+The hours in the table are those of 4.7 seconds per block; the window computes them from the chain's
+measured pace (a quiet chain, one block in about a minute, makes every epoch many hours long) and names
+none while the pace is not known. Your files stay on your disk the
 whole time and are not downloaded again. The same happens when the computer is off or has no
 network. (The validators do this from the node release that carries the payment condition,
 [runbook §2.6 item 7](DEPLOY_RUNBOOK.md) "The payment release"; before it a node with a closed

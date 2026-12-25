@@ -39,8 +39,9 @@
  *    --dial-source IP    the source address of outgoing dials (needs
  *                        --local-test);
  *    --update-every S    ask the light client for a new header every S
- *                        seconds, instead of the schedule of plan 5.2 (60 s
- *                        at least; needs --local-test).
+ *                        seconds as well (needs --local-test). It only looks
+ *                        for a header: since the decision of 2026-12-25 a
+ *                        header of the same epoch starts no refresh.
  *  Exit codes of the text front end: 0 done / reachable / running / stopped;
  *  1 failed; 2 wrong arguments; 3 not reachable; 4 not enough answers;
  *  5 refused (consent: nothing was signed); 6 not running (status).
@@ -233,7 +234,11 @@ typedef struct {
     uint16_t        listen_port;     /* 0 = 4004                              */
     const char     *bind_ip;         /* NULL = all addresses                  */
     const char     *dial_source;
-    unsigned        update_every_s;  /* 0 = the schedule of plan 5.2          */
+    unsigned        update_every_s;  /* 0 = the schedule of plan 5.2; else the
+                                      * light client is also asked for a new
+                                      * header every S seconds (it only looks:
+                                      * a header of the same epoch starts no
+                                      * refresh)                              */
     /** The stop flag (borrowed, may be NULL). Read by every thread. */
     _Atomic int    *stop;
     nlcmd_event_fn  on_event;
@@ -282,6 +287,14 @@ typedef struct {
     uint32_t  periods_held, periods_of;      /* "3 of 7"                     */
     uint64_t  last_block;       /* last verified block                       */
     int64_t   last_block_unix;  /* the time in its header                    */
+    /* the chain's real pace (decision 2026-12-25): measured from the heights the
+     * validators announce, never a fixed "4.7 s a block" */
+    uint32_t  block_ms;         /* milliseconds a block takes, 0 = not known (a
+                                 * window of 30 to 60 minutes with samples at
+                                 * least 300 s apart; nlcmd_pace_t)           */
+    uint64_t  newest_block;     /* the announced height, at most two epochs
+                                 * above the verified one (a hint)            */
+    int64_t   newest_block_unix;/* when it last rose (this computer's clock)  */
     int       disk_trouble;
     int       update_required;
     int       skipped;
@@ -313,6 +326,55 @@ void nlcmd_port_times(nlcmd_state_t *s, const nlcmd_state_t *last);
 uint32_t nlcmd_grace_fails(uint64_t H, uint64_t E, uint32_t fail_streak,
                            uint64_t grace_until);
 
+/* ── the chain's pace (decision 2026-12-25) ──────────────────────────── */
+
+/** CHOSEN: the samples are rotated every 30 minutes, so the window the pace
+ *  is measured over is 30 to 60 minutes; it is known only when the oldest and
+ *  the newest sample are at least 300 s apart and at least one block apart. */
+#define NLCMD_PACE_ROTATE_NS   (30LL * 60LL * 1000000000LL)
+#define NLCMD_PACE_MIN_NS      (300LL * 1000000000LL)
+/** CHOSEN: a sample that lies at most this many blocks below the one before is
+ *  left out. The answers the middle is taken from are at most 180 s old, which
+ *  is at most 45 blocks (a block takes 4 s or more). */
+#define NLCMD_PACE_FALL_BLOCKS 60u
+/** A validator commits the next block 4 s after the last at the earliest
+ *  (timeout_commit, nodus_witness_cmt_node.c), so more blocks than one per 4 s
+ *  between two samples (and NLCMD_PACE_FALL_BLOCKS for the age of the answers)
+ *  are no pace: the measurement starts again. */
+#define NLCMD_PACE_BLOCK_MIN_NS (4LL * 1000000000LL)
+
+/** Samples of (announced height, monotonic time): a base, a middle and the
+ *  newest. Pure data; the chain thread owns it. */
+typedef struct {
+    int      have_base, have_mid, have_last;
+    uint64_t base_h, mid_h, last_h;
+    int64_t  base_ns, mid_ns, last_ns;
+} nlcmd_pace_t;
+
+void nlcmd_pace_init(nlcmd_pace_t *p);
+/** A sample. A height of 0, or a time that does not rise, is ignored; a height
+ *  that is up to NLCMD_PACE_FALL_BLOCKS lower than the one before is left out,
+ *  one that is lower than that, or higher than the chain can have come since,
+ *  starts the measurement again. Every
+ *  NLCMD_PACE_ROTATE_NS the middle sample becomes the base and this one the
+ *  middle. */
+void nlcmd_pace_note(nlcmd_pace_t *p, uint64_t height, int64_t now_ns);
+/** Milliseconds per block, integer (rounded to nearest), 0 = not known. */
+uint32_t nlcmd_pace_block_ms(const nlcmd_pace_t *p);
+/** The height the chain thread shows as the newest block, and whether it may be
+ *  given to nlcmd_pace_note as a sample: *shown = nlsh_reach_height_of(
+ *  latest_trusted, announced, epoch_length) (never more than two epochs above the
+ *  verified height); the return value is 1 only when `announced` is not above
+ *  that cap. A height that was cut is no observation of the chain: after a long
+ *  sleep it would stand for blocks that were counted in one jump, and the pace
+ *  would come out far too fast for half an hour. */
+int nlcmd_pace_height(uint64_t latest_trusted, uint64_t announced,
+                      uint64_t epoch_length, uint64_t *shown);
+
+/** The consent's "valid for about N hours" from the blocks to the expiry and the
+ *  pace: -1 when the pace is not known, else whole hours (0 = under an hour). */
+int64_t nlcmd_valid_hours(uint64_t blocks, uint32_t block_ms);
+
 /* ── 1. the actions ──────────────────────────────────────────────────── */
 
 typedef struct {
@@ -340,8 +402,12 @@ typedef struct {
     char      owner_hex[129];
     uint8_t   chain32[32];
     uint64_t  expiry;           /* the block the consent is valid until      */
-    uint64_t  tip;              /* the newest verified block when prepared   */
-    int64_t   valid_hours;      /* about, from the expiry and the tip        */
+    uint64_t  tip;              /* the newest verified or announced block when
+                                 * prepared (the larger)                      */
+    int64_t   valid_hours;      /* about, from the expiry, the tip and the
+                                 * measured pace; -1 = the pace is not known
+                                 * (a prepare run lasts less than the 300 s the
+                                 * pace needs: then it is the usual case)     */
     char      node_fp_hex[129];
     char      address[64];
     int64_t   prepared_unix;
@@ -396,6 +462,8 @@ typedef struct {
     int      fatal;             /* the program must stop (`run`: only a local
                                  * fault; a lost client is started again)    */
     int      no_network;        /* no node session is ready                  */
+    int      look_wanted;       /* maintain only: the upkeep needs a look for
+                                 * a header (the loop's next pass makes it)   */
 } nlcmd_upd_t;
 
 typedef struct {
@@ -407,6 +475,16 @@ typedef struct {
      *  LIGHT_CORE_OK / _STOPPED / _FAIL. */
     int      (*open)(void *u, nls_t *hub, void (*pump)(void *), void *pump_user);
     int      (*update)(void *u, nlcmd_upd_t *out);       /* chain thread     */
+    /** Chain thread, optional (NULL = nothing): the upkeep of the nodes and
+     *  pins that update does after a header look as well: the node list
+     *  (the source keeps its own 10 minutes), the pins of the verified
+     *  validators, the sessions. The loop calls it right after each look at the
+     *  own row and after each PUBLISHED refresh (the sessions are open then) and
+     *  treats `out` as that of update: fatal, no_network, advanced (the loop does
+     *  not call nlsc_note_check for it; `expired` and `locked` are not
+     *  looked at: `look_wanted` makes the loop call update in its next pass,
+     *  which tells them). */
+    int      (*maintain)(void *u, nlcmd_upd_t *out);
     int      (*reroot)(void *u);           /* chain thread; LIGHT_CORE_*     */
     void     (*sessions)(void *u, int open);             /* chain thread     */
     void     (*interrupt)(void *u);        /* host thread: cut blocked calls */
@@ -427,7 +505,21 @@ nlcmd_run_t *nlcmd_run_start_with(const nlcmd_cfg_t *cfg,
 /** The hub of a running object, and how often the host thread has polled
  *  (tests read them). */
 nls_t *nlcmd_run_hub(nlcmd_run_t *r);
+/** TEST ONLY: the chain object of a running object (NULL for a check). A test
+ *  may only hand it to code that runs ON the chain thread (a callback of the
+ *  scripted source). */
+nlsc_t *nlcmd_run_chain(nlcmd_run_t *r);
 uint64_t nlcmd_run_polls(nlcmd_run_t *r);
+
+/** What a failed fetch of one light block means for the proof that waits for the
+ *  header. `client_code` / `provider_code`: the codes of the light client's error;
+ *  `too_high`: at least one node answered "the chain has no such height yet" to
+ *  this request. The light client asks one node after the other and reports the
+ *  error of the LAST one: with one node of the list switched off that is often its
+ *  silence, although the others said "not yet". No node delivered the block, so
+ *  one "not yet" is enough to wait (the caller's wait is bounded); taken for a
+ *  failure, no proof was ever waited for while one node was down. */
+nlsc_h_t nlcmd_header_result(int client_code, int provider_code, int too_high);
 
 /** The status file: the text of a state, and read / write by path. */
 int nlcmd_status_write(const char *dir, const nlcmd_state_t *s);

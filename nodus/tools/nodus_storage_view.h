@@ -26,15 +26,20 @@
  *  - 50 GB free: the plan's disk row (about 39 GB of assigned files, 5 GB of
  *    the newest blocks, section 3 of the plan) rounded up as in the approved
  *    drawing;
- *  - one epoch is 720 blocks of about 4.7 s = 3384 s (STORAGE_NODE.md "What a
- *    closed port costs"; the plan's own "4.7 s a block");
- *  - after a port closed: THE ONE PLACE OF THE RULE IS NSV_SURE_KEEP_S below.
+ *  - one epoch is DNAC_EPOCH_LENGTH blocks, and a block takes what the chain's
+ *    own pace says (nlcmd_state_t.block_ms, measured from the heights the
+ *    validators announce; the decision of 2026-12-25 replaced the fixed "4.7 s a
+ *    block": 720 blocks are about 56 minutes at 4.7 s and about 13 hours at
+ *    64.6 s). While the pace is not known (block_ms 0) every sentence is said
+ *    WITHOUT its time;
+ *  - after a port closed: THE ONE PLACE OF THE RULE IS nsv_sure_keep_s below.
  *    The way back to pay is 4 + 12 epochs + one epoch of grace for every older
  *    file (plan 5.8 "What a closed port costs", item 3: 4 + 12 + 54 = 70
  *    epochs, about 66 hours);
  *  - the first pay: the chain's own grace of the node (its row of set(H),
  *    grace_until, K9): "Pay starts in about X" while the chain says the node is
- *    in grace, from (grace_until - the last verified block) x 4.7 s; nothing
+ *    in grace, from (grace_until - the last verified block) x the block time;
+ *    nothing
  *    about pay when it is over or not known (STORAGE_NODE.md "The waiting time
  *    before the first pay");
  *  - 60 s: the helpers answer a stranger once a minute (plan 5.8 "Before
@@ -59,8 +64,6 @@ extern "C" {
 
 #define NSV_NEED_FREE_GB        50u
 #define NSV_BOND_TEXT           "100 000 NODUS"
-#define NSV_EPOCH_S             3384    /* 720 blocks of 4.7 s                */
-#define NSV_BLOCK_TENTHS_S      47      /* one block: 4.7 s, in tenths        */
 #define NSV_FILES_MOVE_EPOCHS   4       /* a closed port: files move after    */
 #define NSV_SKIP_EPOCHS         12      /* epochs a skipped node waits        */
 /* HOW LONG A CLOSED PORT MAY STAY CLOSED, the one place of the rule.
@@ -75,8 +78,8 @@ extern "C" {
  * probably being given to other nodes (they move at H + 4 epochs, settlement
  * being two epochs after an epoch), and opening it in the fourth epoch does not
  * bring them back. */
-#define NSV_SURE_KEEP_S         (NSV_EPOCH_S * 5 / 2)
-#define NSV_RECHECK_S           60      /* helpers answer a stranger once/min */
+#define NSV_SURE_KEEP_EPOCHS_X2 5       /* 2.5 epochs, in half epochs         */
+#define NSV_RECHECK_S          60      /* helpers answer a stranger once/min */
 #define NSV_LINK_MAX_AGE_S      (15 * 60) /* a link older than this is dropped */
 #define NSV_NOTE_SHOW_S         90      /* how long a refused-link note shows */
 /* ── the screens ─────────────────────────────────────────────────────── */
@@ -283,9 +286,20 @@ typedef struct {
     int         disk;            /* the disk is full: the screen adds the free
                                   * space of the drive                         */
     const char *title;
-    const char *sub;
+    const char *sub;             /* a string literal, or `sub_buf` of THIS struct
+                                  * (the state words that name a time; do not
+                                  * copy the struct and keep the pointer)      */
     const char *next;            /* what to do, "" = nothing                   */
+    char        sub_buf[200];
 } nsv_state_words_t;
+
+/** The length of one epoch in seconds at `block_ms` milliseconds a block
+ *  (DNAC_EPOCH_LENGTH blocks), 0 when the pace is not known (block_ms 0). */
+int64_t nsv_epoch_s(uint32_t block_ms);
+/** HOW LONG A CLOSED PORT MAY STAY CLOSED, the one place of the rule (see
+ *  NSV_SURE_KEEP_EPOCHS_X2): 2.5 epochs in seconds; 0 when the pace is not
+ *  known. */
+int64_t nsv_sure_keep_s(uint32_t block_ms);
 
 /** The window's words for the state of a running node (without the hours of a
  *  closed port: nsv_compute adds those). */
@@ -295,8 +309,11 @@ void nsv_state_words(const nlcmd_state_t *s, nsv_state_words_t *w);
  *  `files`: the files the chain gave the node, the last number when it has taken
  *  them away since (nlcmd_state_t.files_last); 0 = not known. */
 typedef struct {
+    int      known;              /* the pace is known: the two times below mean
+                                  * something (else both are 0 and the screen
+                                  * says its sentence without a time)          */
     int64_t closed_for_s;        /* now - closed since                         */
-    int64_t keep_left_s;         /* NSV_SURE_KEEP_S - closed_for_s: the time that
+    int64_t keep_left_s;         /* nsv_sure_keep_s - closed_for_s: the time that
                                   * is SURE to be left to open the port before
                                   * the files probably go to other nodes;
                                   * 0 = no more                               */
@@ -304,7 +321,7 @@ typedef struct {
                                   * not known (no number of files)            */
 } nsv_closed_cost_t;
 void nsv_closed_cost(int64_t closed_since, int64_t now, uint32_t files,
-                     nsv_closed_cost_t *out);
+                     uint32_t block_ms, nsv_closed_cost_t *out);
 
 /** approx 0: "35 minutes", "2 hours 10 minutes", "3 days". approx 1: rounded
  *  and written with "about": "about 40 minutes", "about 3 hours", "about 2

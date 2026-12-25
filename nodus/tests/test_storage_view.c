@@ -78,6 +78,21 @@
  *      SKIPPED branch; NSV_ROUND_DOWN -> 1; nsv_compute: drop the released test
  *      of the port_help branch; link_note: drop `!f->consent_busy`.
  *
+ *   I  the decision 2026-12-25 (the times follow the chain's own pace, no fixed
+ *      "4.7 s a block"): nsv_closed_cost, nsv_epoch_s, nsv_sure_keep_s take the
+ *      measured block time; at 4700 ms and 64600 ms the screens say the times
+ *      the pace gives, and with no pace known (block_ms 0) every one of those
+ *      sentences is said without its time and still says what to do; the "Last
+ *      block" row shows the newest block heard of when it is newer than the last
+ *      verified one. CHANGED checks: C (NSV_EPOCH_S / NSV_SURE_KEEP_S are
+ *      functions of the pace now; the fixtures run at 3384 s an epoch whatever
+ *      DNAC_EPOCH_LENGTH is, so they read the same in both builds) and the grace
+ *      cases of the closed port (t_hours): they run in BOTH builds, with an
+ *      epoch of 3384 s in both (block_ms = 4700 * 720 / E) and block counts that
+ *      are whole in both (a grace of 4E blocks, "ended" E / 5 blocks ago); the
+ *      expected times are worked out in the test from those seconds and named
+ *      by nsv_duration_text, which t_helpers pins word by word.
+ *
  * COMPILE FLAGS / ENVIRONMENT: none. No file, no clock (the time is a number
  *   in the facts), no thread, no socket, nothing left behind.
  *
@@ -118,6 +133,12 @@ static int g_checks = 0, g_failed = 0;
 static char g_ctx[96] = "";
 
 #define NOW 1767000000LL
+/* The chain's pace the fixtures run at (decision 2026-12-25: the window computes
+ * its times from nlcmd_state_t.block_ms, not from a fixed "4.7 s a block"):
+ * 3384 s for one epoch whatever DNAC_EPOCH_LENGTH of the build is (4700 ms at
+ * E = 720, 225600 ms at E = 15), so every text that hangs on the epoch reads the
+ * same in the short-epoch build. */
+#define BLOCK_MS ((uint32_t)(3384000u / (uint32_t)DNAC_EPOCH_LENGTH))
 #define OWNER "2f0d00000000000000000000000000000000000000000000000000000000a91c" \
               "2f0d00000000000000000000000000000000000000000000000000000000a91c"
 
@@ -228,6 +249,7 @@ static void node_facts(nsv_facts_t *f)
     f->run.files_held = f->run.files_assigned = 54;
     f->run.last_block = 1436118;
     f->run.last_block_unix = NOW - 40;
+    f->run.block_ms = BLOCK_MS;
 }
 
 /* ── A. every code, every state ──────────────────────────────────────── */
@@ -415,32 +437,50 @@ static void t_hours(void)
     nsv_facts_t       f;
     nsv_view_t        v;
     char              txt[4096];
-    const int64_t     E = NSV_EPOCH_S;
-    const int64_t     K = NSV_SURE_KEEP_S;       /* 2.5 epochs: 8460 s */
+    const int64_t     E = nsv_epoch_s(BLOCK_MS);
+    const int64_t     K = nsv_sure_keep_s(BLOCK_MS);   /* 2.5 epochs: 8460 s */
 
     snprintf(g_ctx, sizeof(g_ctx), "hours");
-    CHECK(NSV_EPOCH_S == 3384 && NSV_FILES_MOVE_EPOCHS == 4 && NSV_SKIP_EPOCHS == 12,
+    /* CHANGED (decision 2026-12-25): NSV_EPOCH_S / NSV_SURE_KEEP_S were fixed
+     * numbers of 4.7 s a block; they are functions of the measured pace now, and
+     * nsv_closed_cost takes it */
+    CHECK(E == 3384 && NSV_FILES_MOVE_EPOCHS == 4 && NSV_SKIP_EPOCHS == 12,
           "the constants of STORAGE_NODE.md");
     CHECK(K == 8460 && 2 * K == 5 * E, "what is sure after a port closed: 2.5 epochs");
-    nsv_closed_cost(NOW, NOW, 54, &c);
-    CHECK(c.closed_for_s == 0 && c.keep_left_s == K &&
+    nsv_closed_cost(NOW, NOW, 54, BLOCK_MS, &c);
+    CHECK(c.known && c.closed_for_s == 0 && c.keep_left_s == K &&
           c.back_to_pay_s == 70 * E, "closed just now, 54 files: 2.5 epochs and 70 epochs");
     CHECK(c.back_to_pay_s / 3600 == 65, "70 epochs are about 66 hours (65.8)");
-    nsv_closed_cost(NOW - 2100, NOW, 54, &c);
+    nsv_closed_cost(NOW - 2100, NOW, 54, BLOCK_MS, &c);
     CHECK(c.closed_for_s == 2100 && c.keep_left_s == K - 2100, "35 minutes");
-    nsv_closed_cost(NOW - 3 * 3600, NOW, 0, &c);
+    nsv_closed_cost(NOW - 3 * 3600, NOW, 0, BLOCK_MS, &c);
     CHECK(c.keep_left_s == 0 && c.back_to_pay_s == 0,
           "3 hours (more than 2.5 epochs): nothing left; no number of files: no time to pay");
-    nsv_closed_cost(NOW - (K - 1), NOW, 10, &c);
+    nsv_closed_cost(NOW - (K - 1), NOW, 10, BLOCK_MS, &c);
     CHECK(c.keep_left_s == 1, "one second before 2.5 epochs: one second left");
-    nsv_closed_cost(NOW - K, NOW, 10, &c);
+    nsv_closed_cost(NOW - K, NOW, 10, BLOCK_MS, &c);
     CHECK(c.keep_left_s == 0 && c.back_to_pay_s == 26 * E, "exactly 2.5 epochs: nothing left");
-    nsv_closed_cost(NOW - 4 * E, NOW, 10, &c);
+    nsv_closed_cost(NOW - 4 * E, NOW, 10, BLOCK_MS, &c);
     CHECK(c.keep_left_s == 0, "4 epochs: nothing left");
-    nsv_closed_cost(NOW - 5 * 3600, NOW, 10, &c);
+    nsv_closed_cost(NOW - 5 * 3600, NOW, 10, BLOCK_MS, &c);
     CHECK(c.keep_left_s == 0, "5 hours: nothing left");
-    nsv_closed_cost(NOW + 100, NOW, 1, &c);
+    nsv_closed_cost(NOW + 100, NOW, 1, BLOCK_MS, &c);
     CHECK(c.closed_for_s == 0 && c.keep_left_s == K, "a time in the future is no time");
+
+    /* the pace decides the times: 4.7 s and 64.6 s a block, and not known */
+    snprintf(g_ctx, sizeof(g_ctx), "hours at other paces");
+    CHECK(nsv_epoch_s(4700) == (int64_t)DNAC_EPOCH_LENGTH * 4700 / 1000 &&
+          nsv_epoch_s(64600) == (int64_t)DNAC_EPOCH_LENGTH * 64600 / 1000 &&
+          nsv_epoch_s(0) == 0 && nsv_sure_keep_s(0) == 0,
+          "an epoch is E blocks of the measured time; unknown: 0");
+    nsv_closed_cost(NOW - 100, NOW, 54, 64600, &c);
+    CHECK(c.known && c.keep_left_s == nsv_sure_keep_s(64600) - 100 &&
+              c.back_to_pay_s == 70 * nsv_epoch_s(64600),
+          "at 64.6 s a block everything is that much longer");
+    nsv_closed_cost(NOW - 100, NOW, 54, 0, &c);
+    CHECK(!c.known && c.closed_for_s == 100 && c.keep_left_s == 0 &&
+              c.back_to_pay_s == 0,
+          "pace not known: no time, but the time it has been closed is a fact");
 
     node_facts(&f);
     f.run.port = 2;
@@ -516,51 +556,80 @@ static void t_hours(void)
           "no number of files known: no time is named");
     scan_view(&v);
 
-    /* in grace no check counts against the node: the time runs from its end */
-    node_facts(&f);
-    f.run.port = 2;
-    f.run.files_last = 54;
-    f.run.grace_until = f.run.last_block + 3000;          /* 14100 s after that block */
-    f.run.closed_since_unix = NOW - 5 * 3600;
-    nsv_compute(&f, &v);
-    all_text(&v, txt, sizeof(txt));
-    CHECK(strstr(txt, "ends in about 3 hours 50 minutes. Open the port before that") != NULL &&
-          strstr(txt, "is lost") == NULL && strstr(txt, "probably") == NULL &&
-          strstr(txt, "Open the port again within") == NULL,
-          "closed for 5 hours in the grace: when that ends, rounded down (14060 s)");
-    f.run.last_block_unix = NOW - 1800;
-    nsv_compute(&f, &v);
-    all_text(&v, txt, sizeof(txt));
-    CHECK(strstr(txt, "ends in about 3 hours 25 minutes") != NULL,
-          "the last verified block is half an hour old: 12300 s are left");
-    f.run.last_block_unix = NOW - 40;
-    CHECK(strstr(v.sub, "5 hours ago") != NULL, "how long it has been closed all the same");
-    scan_view(&v);
-    f.run.grace_until = f.run.last_block - 100;           /* ended 470 s ago */
-    nsv_compute(&f, &v);
-    all_text(&v, txt, sizeof(txt));
-    CHECK(strstr(txt, "within about 2 hours 10 minutes") != NULL && strstr(v.sub, "5 hours ago") != NULL,
-          "the grace ended 510 s ago: 2.5 epochs less that, 7950 s");
-    f.run.grace_fails = 1;
-    nsv_compute(&f, &v);
-    all_text(&v, txt, sizeof(txt));
-    CHECK(strstr(txt, "within about 1 hour 15 minutes") != NULL,
-          "one epoch had failed before the grace: 1.5 epochs less 510 s, 4566 s");
-    f.run.grace_fails = 2;
-    nsv_compute(&f, &v);
-    all_text(&v, txt, sizeof(txt));
-    CHECK(strstr(txt, "within about 15 minutes") != NULL,
-          "two had failed: half an epoch less 510 s, 1182 s");
-    f.run.grace_fails = 3;
-    nsv_compute(&f, &v);
-    all_text(&v, txt, sizeof(txt));
-    CHECK(strstr(txt, "probably being given") != NULL, "three: no time is sure");
-    f.run.grace_fails = 2;                                /* belongs to an earlier closure */
-    f.run.closed_since_unix = NOW - 100;
-    nsv_compute(&f, &v);
-    all_text(&v, txt, sizeof(txt));
-    CHECK(strstr(txt, "within about 2 hours 15 minutes") != NULL,
-          "closed after the end of the grace: from then on");
+    /* in grace no check counts against the node: the time runs from its end.
+     * Runs in BOTH builds: an epoch lasts 3384 s in both (BLOCK_MS), and the block
+     * counts are whole in both: the grace is 4 epochs (4E blocks, 13 536 s) and
+     * "ended" is E / 5 blocks ago (676 s; 3 blocks at E = 15, 144 at E = 720, and
+     * the integer division gives 676 s for both). The times are named by
+     * nsv_duration_text from the seconds this test works out itself, which
+     * t_helpers checks word by word; the literal 4.7 s case of the old test is
+     * the production build's instance of the same arithmetic. */
+    {
+        const int64_t grace_s = 4 * nsv_epoch_s(BLOCK_MS);     /* 13 536 s        */
+        const int64_t ended_s = 676;                           /* E / 5 blocks     */
+        const int64_t age_s   = 40;                            /* last block's age */
+        const int64_t keep_s  = nsv_sure_keep_s(BLOCK_MS);     /* 8 460 s          */
+        const int64_t epoch_s = nsv_epoch_s(BLOCK_MS);
+        char          per[64], want[200];
+
+        node_facts(&f);
+        f.run.port = 2;
+        f.run.files_last = 54;
+        f.run.grace_until = f.run.last_block + 4 * (uint64_t)DNAC_EPOCH_LENGTH;
+        f.run.closed_since_unix = NOW - 5 * 3600;
+        nsv_compute(&f, &v);
+        all_text(&v, txt, sizeof(txt));
+        nsv_duration_text(grace_s - age_s, NSV_ROUND_DOWN, per, sizeof(per));
+        snprintf(want, sizeof(want), "ends in %s. Open the port before that", per);
+        CHECK(strstr(txt, want) != NULL &&
+              strstr(txt, "is lost") == NULL && strstr(txt, "probably") == NULL &&
+              strstr(txt, "Open the port again within") == NULL,
+              "closed for 5 hours in the grace: when that ends, rounded down");
+        f.run.last_block_unix = NOW - 1800;
+        nsv_compute(&f, &v);
+        all_text(&v, txt, sizeof(txt));
+        nsv_duration_text(grace_s - 1800, NSV_ROUND_DOWN, per, sizeof(per));
+        snprintf(want, sizeof(want), "ends in %s", per);
+        CHECK(strstr(txt, want) != NULL,
+              "the last verified block is half an hour old: that much less is left");
+        f.run.last_block_unix = NOW - age_s;
+        CHECK(strstr(v.sub, "5 hours ago") != NULL, "how long it has been closed all the same");
+        scan_view(&v);
+        f.run.grace_until = f.run.last_block - (uint64_t)DNAC_EPOCH_LENGTH / 5u;
+        nsv_compute(&f, &v);
+        all_text(&v, txt, sizeof(txt));
+        nsv_duration_text(keep_s - (ended_s + age_s), NSV_ROUND_DOWN, per, sizeof(per));
+        snprintf(want, sizeof(want), "within %s", per);
+        CHECK(strstr(txt, want) != NULL && strstr(v.sub, "5 hours ago") != NULL,
+              "the grace ended 716 s ago: 2.5 epochs less that");
+        f.run.grace_fails = 1;
+        nsv_compute(&f, &v);
+        all_text(&v, txt, sizeof(txt));
+        nsv_duration_text(keep_s - (ended_s + age_s) - epoch_s, NSV_ROUND_DOWN, per,
+                          sizeof(per));
+        snprintf(want, sizeof(want), "within %s", per);
+        CHECK(strstr(txt, want) != NULL,
+              "one epoch had failed before the grace: one epoch less");
+        f.run.grace_fails = 2;
+        nsv_compute(&f, &v);
+        all_text(&v, txt, sizeof(txt));
+        nsv_duration_text(keep_s - (ended_s + age_s) - 2 * epoch_s, NSV_ROUND_DOWN,
+                          per, sizeof(per));
+        snprintf(want, sizeof(want), "within %s", per);
+        CHECK(strstr(txt, want) != NULL, "two had failed: two epochs less");
+        f.run.grace_fails = 3;
+        nsv_compute(&f, &v);
+        all_text(&v, txt, sizeof(txt));
+        CHECK(strstr(txt, "probably being given") != NULL, "three: no time is sure");
+        f.run.grace_fails = 2;                            /* belongs to an earlier closure */
+        f.run.closed_since_unix = NOW - 100;
+        nsv_compute(&f, &v);
+        all_text(&v, txt, sizeof(txt));
+        nsv_duration_text(keep_s - 100, NSV_ROUND_DOWN, per, sizeof(per));
+        snprintf(want, sizeof(want), "within %s", per);
+        CHECK(strstr(txt, want) != NULL && strstr(txt, "within about 2 hours 15 minutes") != NULL,
+              "closed after the end of the grace: from then on");
+    }
 
     /* the state decides what a closed port means; closed only 10 minutes ago */
     {
@@ -603,6 +672,7 @@ static void t_grace(void)
 
     snprintf(g_ctx, sizeof(g_ctx), "grace");
     node_facts(&f);
+    f.run.block_ms = 4700;                       /* blocks to time: 4.7 s each */
     f.run.files_held = 31;                       /* getting files */
     f.run.files_assigned = 54;
     f.run.grace_until = f.run.last_block + 3000; /* 3000 x 4.7 s = 14 100 s */
@@ -634,6 +704,7 @@ static void t_grace(void)
 
     /* the working screen: a row, only while in grace */
     node_facts(&f);
+    f.run.block_ms = 4700;
     f.run.grace_until = f.run.last_block + 3000;
     nsv_compute(&f, &v);
     all_text(&v, txt, sizeof(txt));
@@ -845,6 +916,7 @@ static void t_helpers(void)
           strstr(txt, "44 GB used, 368 GB free") != NULL, "Working, as drawn");
     f.run.files_held = 31;
     f.run.files_assigned = 54;
+    f.run.block_ms = 4700;                              /* blocks to time        */
     f.run.grace_until = f.run.last_block + 40000;       /* the chain's own grace */
     nsv_compute(&f, &v);
     all_text(&v, txt, sizeof(txt));
@@ -1333,6 +1405,118 @@ static void t_second_check(void)
     }
 }
 
+/* ── C3. the times follow the chain's own pace (decision 2026-12-25) ─── */
+
+/* Proves: the same facts at 4700 ms, at 64600 ms and with no pace known say the
+ * times the pace gives (computed here by the same public functions, so the test
+ * holds for any DNAC_EPOCH_LENGTH), and with no pace every sentence is said
+ * without a time and still names what to do; the "Last block" row shows the
+ * newest block heard of when it is newer than the last verified one. Falsely
+ * passes only if nsv_duration_text were wrong the same way in both places. */
+static void t_pace(void)
+{
+    nsv_facts_t f;
+    nsv_view_t  v;
+    char        txt[4096], per[64], want[200];
+    static const uint32_t paces[2] = { 4700, 64600 };
+
+    snprintf(g_ctx, sizeof(g_ctx), "pace: waiting for files");
+    for (int i = 0; i < 2; i++) {
+        node_facts(&f);
+        f.run.block_ms = paces[i];
+        f.run.state = NLS_ST_WAITING;
+        f.run.files_assigned = f.run.files_held = 0;
+        nsv_duration_text(nsv_epoch_s(paces[i]), 1, per, sizeof(per));
+        snprintf(want, sizeof(want), "next period, in %s.", per);
+        nsv_compute(&f, &v);
+        all_text(&v, txt, sizeof(txt));
+        CHECK(strstr(txt, want) != NULL, "the length of a period, from the pace");
+        scan_view(&v);
+    }
+    node_facts(&f);
+    f.run.block_ms = 0;
+    f.run.state = NLS_ST_WAITING;
+    f.run.files_assigned = f.run.files_held = 0;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "given its files at the next period. Nothing to do.") != NULL &&
+              strstr(txt, " in about ") == NULL,
+          "no pace known: the sentence without the time");
+    scan_view(&v);
+
+    snprintf(g_ctx, sizeof(g_ctx), "pace: a closed port");
+    for (int i = 0; i < 2; i++) {
+        nsv_closed_cost_t c;
+        node_facts(&f);
+        f.run.block_ms = paces[i];
+        f.run.port = 2;
+        f.run.closed_since_unix = NOW - 60;
+        nsv_compute(&f, &v);
+        all_text(&v, txt, sizeof(txt));
+        nsv_closed_cost(NOW - 60, NOW, 54, paces[i], &c);
+        nsv_duration_text(c.keep_left_s, NSV_ROUND_DOWN, per, sizeof(per));
+        snprintf(want, sizeof(want), "within %s", per);
+        CHECK(strstr(txt, want) != NULL, "the time that is sure, from the pace");
+        nsv_duration_text(c.back_to_pay_s, 1, per, sizeof(per));
+        snprintf(want, sizeof(want), "you wait %s for the next pay", per);
+        CHECK(strstr(txt, want) != NULL, "the way back to pay, from the pace");
+        scan_view(&v);
+    }
+    node_facts(&f);
+    f.run.block_ms = 0;
+    f.run.port = 2;
+    f.run.closed_since_unix = NOW - 600;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "Open the port again as soon as you can") != NULL &&
+              strstr(txt, "within") == NULL && strstr(txt, "you wait") == NULL,
+          "no pace known: what to do, with no time");
+    CHECK(strstr(v.sub, "10 minutes ago") != NULL,
+          "how long it has been closed is a fact and is still said");
+    scan_view(&v);
+    f.run.state = NLS_ST_WAITING;
+    f.run.files_assigned = f.run.files_held = 0;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "at the next period. Open the port before that") != NULL &&
+              strstr(txt, "period (") == NULL, "a node without files: no time");
+    scan_view(&v);
+    node_facts(&f);                                /* in grace, no pace: no time */
+    f.run.block_ms = 0;
+    f.run.port = 2;
+    f.run.closed_since_unix = NOW - 600;
+    f.run.grace_until = f.run.last_block + 3000;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "is not over yet. Open the port before it ends") != NULL &&
+              strstr(txt, "ends in") == NULL, "in grace, no pace: no time");
+    scan_view(&v);
+
+    snprintf(g_ctx, sizeof(g_ctx), "pace: the Last block row");
+    node_facts(&f);
+    f.run.newest_block = f.run.last_block + 50;
+    f.run.newest_block_unix = NOW - 7;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "1 436 168, 7 seconds ago") != NULL &&
+              strstr(txt, "1 436 118") == NULL,
+          "the newest block heard of is shown when it is newer than the verified one");
+    f.run.newest_block = f.run.last_block - 1;      /* not newer: the verified one */
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "1 436 118, 40 seconds ago") != NULL, "else the verified block");
+    {
+        nsv_row_t rows[NSV_ROWS];
+        int n;
+
+        f.run.newest_block = f.run.last_block + 50;
+        n = nsv_details(&f, rows);
+        CHECK(n >= 3 && strcmp(rows[2].label, "Last block") == 0 &&
+                  strstr(rows[2].value, "1 436 168, 7 seconds ago") != NULL,
+              "Details: the same row");
+    }
+}
+
 int main(void)
 {
     t_start_rule_and_screens();
@@ -1341,6 +1525,7 @@ int main(void)
     t_order();
     t_hours();
     t_grace();
+    t_pace();
     t_helpers();
     t_second_check();
     snprintf(g_ctx, sizeof(g_ctx), "details way");

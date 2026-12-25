@@ -209,10 +209,10 @@ void nlsf_stats(const nlsf_t *f, nlsf_stats_t *out) {
 }
 
 /* This node's fault: the build is closed (its file stays), building stops until
- * the host clears it with a new context. */
+ * the host clears it: with a new context, or a minute after it was set. */
 static void fault(nlsf_t *f, const char *what) {
-    QGP_LOG_ERROR(LOG_TAG, "segment %" PRIu64 ": %s - building stops until the "
-                  "next context", f->k, what);
+    QGP_LOG_ERROR(LOG_TAG, "segment %" PRIu64 ": %s - building stops for a "
+                  "minute, or until the next context", f->k, what);
     f->err = 1;
     f->stats.write_errors++;
     nlsf_close_build(f);

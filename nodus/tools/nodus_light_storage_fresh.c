@@ -109,6 +109,10 @@ struct nlsb {
 
     int          failed;
     uint64_t     failed_hdr;
+    int64_t      failed_ns;           /* f->now when it failed; -1 = before the
+                                       * first call that told the time, stamped
+                                       * by the next nlsb_pass                 */
+    int          have_now;            /* f->now is a time that was given       */
 
     nlsb_stats_t st;
 };
@@ -452,11 +456,13 @@ static void writer_stop(nlsb_t *f, int discard_temp) {
     f->announced = 0;
 }
 
-/* Something failed that stops the work until the next context: what is on
+/* Something failed that stops the work until the next context, or until
+ * NLSB_FAILED_RETRY_NS after it (a context comes once per epoch): what is on
  * disk stays resumable, nothing more is asked for. */
 static void fail(nlsb_t *f, nlsb_rep_t what, uint64_t height) {
     f->failed = 1;
     f->failed_hdr = f->cur_hdr;
+    f->failed_ns = f->have_now ? f->now : -1;
     f->st.failed = 1;
     span_stop(f, 1);
     writer_stop(f, 0);
@@ -529,6 +535,7 @@ void nlsb_on_message(nlsb_t *f, const char *peer_id, const uint8_t *msg,
     const peer_ent_t *p;
     if (!f || !peer_id) return;
     f->now = now_ns;
+    f->have_now = 1;
     p = peer_by_id(f, peer_id);
     if (!p) return;
     /* a block with no span to read it (before the first one, after a
@@ -671,8 +678,25 @@ static void resume_next(nlsb_t *f) {
     if (f->qi >= f->nq) { f->nq = f->qi = 0; f->c_valid = 0; f->scan_due = 1; }
 }
 
-/* A new span (c, T] when the newest context's header is at least E above the
- * highest complete height. */
+/* The first block of the epoch that block x belongs to (0 for 0). */
+static uint64_t boundary_of(uint64_t x) {
+    return x ? ((x - 1u) / EPOCH) * EPOCH : 0;
+}
+
+/* Is a span (c, T] due? The epoch of the context's header starts at or above the
+ * highest complete height c: boundary_of(T) >= c, and T above c. A context's
+ * header lies a few blocks after its boundary, and the one before it may have
+ * lain a few blocks later, so T - c can be just under E and "E above" would wait
+ * a whole epoch; and when c is itself a multiple of E (the span before ended at
+ * the last block of its epoch) boundary_of(T) = c is the first context of the
+ * next epoch, which opens one. Never two in one epoch: the span that opened ends
+ * at T, so for the next T of the same epoch boundary_of(T') < c' = T. (T >= c + E
+ * is contained: then boundary_of(T) >= T - E >= c.) */
+static int span_due(uint64_t T, uint64_t c) {
+    return T > c && boundary_of(T) >= c;
+}
+
+/* A new span (c, T] when span_due (one span per epoch). */
 static void plan_span(nlsb_t *f) {
     const uint64_t base = f->cur_k0 * PER, T = f->cur_hdr;
     nodus_spool_t *sp = NULL;
@@ -683,7 +707,7 @@ static void plan_span(nlsb_t *f) {
     size_t n;
     if (f->now < f->plan_next_ns || f->now < f->late_until_ns) return;
     c = f->c_cache > base ? f->c_cache : base;
-    if (f->c_valid && T < c + EPOCH) return;
+    if (f->c_valid && !span_due(T, c)) return;
 
     if (nodus_spool_open(f->seg_dir, &sp) != 0) {
         f->plan_next_ns = f->now + NLSB_PLAN_GAP_NS;
@@ -698,7 +722,7 @@ static void plan_span(nlsb_t *f) {
     nodus_spool_close(sp);
     f->c_cache = c;
     f->c_valid = 1;
-    if (T < c + EPOCH) { free(info); return; }
+    if (!span_due(T, c)) { free(info); return; }
     if (T - c > NODUS_SPAN_MAX_BLOCKS) {
         QGP_LOG_WARN(LOG_TAG, "the gap %" PRIu64 " … %" PRIu64 " is longer than "
                      "a span can be", c, T);
@@ -1053,6 +1077,17 @@ static int record_one(nlsb_t *f, const nls_ctx_t *ctx) {
 
 /* ── the pass ────────────────────────────────────────────────────────── */
 
+/* A failed attempt is tried again: the spool is looked at again and the next
+ * span is planned at once. (The recorded periods are read again with every new
+ * context, note_ctx; this node's own record_one keeps them up to date between.) */
+static void failed_clear(nlsb_t *f) {
+    f->failed = 0;
+    f->st.failed = 0;
+    f->scan_due = 1;
+    f->c_valid = 0;
+    f->plan_next_ns = 0;
+}
+
 static void note_ctx(nlsb_t *f, const nls_ctx_t *c) {
     uint64_t k0 = 0;
     const int first = !f->have_ctx;
@@ -1069,13 +1104,7 @@ static void note_ctx(nlsb_t *f, const nls_ctx_t *c) {
         if (f->n_ready && !f->w) f->scan_due = 1;
         /* the next context: a failed attempt is tried again (write errors,
          * the database), and the recorded periods are read once more */
-        if (f->failed && c->header_height > f->failed_hdr) {
-            f->failed = 0;
-            f->st.failed = 0;
-            f->scan_due = 1;
-            f->c_valid = 0;
-            f->plan_next_ns = 0;
-        }
+        if (f->failed && c->header_height > f->failed_hdr) failed_clear(f);
         f->cur_hdr = c->header_height;
         refresh_recorded(f);
         /* an incomplete span whose heights are all inside published periods
@@ -1111,6 +1140,13 @@ void nlsb_pass(nlsb_t *f, const nls_ctx_t *ctx, int build, int fresh,
                int64_t now_ns) {
     if (!f) return;
     f->now = now_ns;
+    f->have_now = 1;
+    /* a failure is tried again after NLSB_FAILED_RETRY_NS without a new context
+     * (one comes once per epoch); the log line was written once, when it failed */
+    if (f->failed) {
+        if (f->failed_ns < 0) f->failed_ns = now_ns;
+        else if (now_ns - f->failed_ns >= NLSB_FAILED_RETRY_NS) failed_clear(f);
+    }
     if (build && !f->cap_build) f->scan_due = 1;       /* the build may start again */
     f->cap_build = build != 0;
     f->cap_fresh = fresh != 0;

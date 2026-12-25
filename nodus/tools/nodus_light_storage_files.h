@@ -88,7 +88,8 @@
  *  Any fault of THIS node (a write, a rename, a database row, a hash source
  *  read) closes the build, sets nlsf_write_error() and stops all building; the
  *  host reads it into its disk_error. A complete file keeps being served. The
- *  host clears it with nlsf_clear_error when a new context comes (the next try).
+ *  host clears it with nlsf_clear_error when a new context comes or
+ *  NLSH_DISK_RETRY_NS after it was set, whichever is first (the next try).
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0

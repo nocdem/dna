@@ -18,6 +18,14 @@ typedef struct {
     uint64_t round;           /* 0 = never included in a proof            */
     int      picked;          /* inside nls_askers_pick only               */
     unsigned left_out;        /* proofs in a row that left its row out     */
+    uint64_t boundary;        /* the epoch of the current context at its last
+                               * request                                   */
+    int      unserved;        /* the host found no status of it in the context
+                               * that was current; cleared by a proof that
+                               * carries its row                           */
+    int      quiet;           /* its tries are used up: no refresh because of it
+                               * before the next epoch                     */
+    uint64_t quiet_boundary;  /* the epoch that was current then           */
 } asker_t;
 
 typedef struct {
@@ -43,6 +51,9 @@ struct nls {
     uint64_t        latest_trusted;
     uint64_t        conflicts;
     uint64_t        epoch_wanted;
+    uint64_t        announced_h;      /* the hint of the host thread           */
+    int64_t         announced_ns;     /* monotonic time of its newest answer   */
+    int             have_announced;
     asker_t        *askers;
     size_t          n_askers, cap_askers;
     lb_t            lb[NLS_LB_MAX];
@@ -192,13 +203,46 @@ uint64_t nls_latest_trusted(nls_t *hub) {
     return v;
 }
 
+uint64_t nls_boundary_of(uint64_t x, uint64_t epoch_length) {
+    if (x == 0 || epoch_length == 0) return 0;
+    return ((x - 1) / epoch_length) * epoch_length;
+}
+
+/* The epoch length a context was verified for; the build's own when a context
+ * does not say. */
+static uint64_t epoch_of(const nls_ctx_t *c) {
+    return c && c->epoch_length ? c->epoch_length : (uint64_t)DNAC_EPOCH_LENGTH;
+}
+
 int nls_files_allowed(nls_t *hub, const nls_ctx_t *c) {
     int ok;
     if (!c) return 0;
     pthread_mutex_lock(&hub->mu);
-    ok = hub->latest_trusted <= c->header_height;
+    ok = nls_boundary_of(hub->latest_trusted, epoch_of(c)) <= c->boundary;
     pthread_mutex_unlock(&hub->mu);
     return ok;
+}
+
+void nls_note_announced(nls_t *hub, uint64_t height, int64_t newest_ns) {
+    pthread_mutex_lock(&hub->mu);
+    if (height > 0) hub->announced_h = height;
+    if (newest_ns >= 0 && (!hub->have_announced || newest_ns > hub->announced_ns)) {
+        hub->announced_ns = newest_ns;
+        hub->have_announced = 1;
+    }
+    pthread_mutex_unlock(&hub->mu);
+}
+
+int nls_announced(nls_t *hub, uint64_t *height, int64_t *newest_ns) {
+    int have;
+    pthread_mutex_lock(&hub->mu);
+    have = hub->have_announced;
+    if (have) {
+        if (height) *height = hub->announced_h;
+        if (newest_ns) *newest_ns = hub->announced_ns;
+    }
+    pthread_mutex_unlock(&hub->mu);
+    return have;
 }
 
 int nls_idle(nls_t *hub) {
@@ -241,12 +285,24 @@ static asker_t *asker_find(nls_t *hub, const uint8_t fp[64]) {
     return NULL;
 }
 
-void nls_request_asker(nls_t *hub, const uint8_t fp[64], int64_t now_ns) {
+/* The epoch of the current context: what an asker's age is counted in. */
+static uint64_t cur_boundary(const nls_t *hub) {
+    return hub->cur ? hub->cur->boundary : 0;
+}
+
+void nls_request_asker(nls_t *hub, const uint8_t fp[64], int64_t now_ns,
+                       const nls_ctx_t *no_status_in) {
     asker_t *a;
+    int unserved;
     pthread_mutex_lock(&hub->mu);
+    unserved = no_status_in != NULL && no_status_in == hub->cur;
     a = asker_find(hub, fp);
     if (a) {
         a->last_ns = now_ns;
+        a->boundary = cur_boundary(hub);
+        /* tries used up: quiet until the epoch has changed */
+        if (a->quiet && a->quiet_boundary != a->boundary) a->quiet = 0;
+        if (unserved && !a->quiet) a->unserved = 1;
     } else {
         if (hub->n_askers == NLS_ASKERS_MAX) {      /* drop the oldest      */
             size_t o = 0;
@@ -270,45 +326,58 @@ void nls_request_asker(nls_t *hub, const uint8_t fp[64], int64_t now_ns) {
         a->round = 0;
         a->picked = 0;
         a->left_out = 0;
+        a->boundary = cur_boundary(hub);
+        a->unserved = unserved != 0;
+        a->quiet = 0;
+        a->quiet_boundary = 0;
     }
     pthread_mutex_unlock(&hub->mu);
 }
 
-static void askers_expire(nls_t *hub, int64_t now_ns, int64_t max_age_ns) {
+/* An asker is remembered for the epoch of its last request and the one after
+ * it: it is dropped when it asked neither in the current epoch nor in the one
+ * before (counted in epochs, because the chain's pace is not constant). */
+static void askers_expire(nls_t *hub) {
+    const uint64_t cb = cur_boundary(hub), e = epoch_of(hub->cur);
     size_t w = 0;
+    if (!hub->cur) return;
     for (size_t i = 0; i < hub->n_askers; i++)
-        if (now_ns - hub->askers[i].last_ns <= max_age_ns)
+        if (hub->askers[i].boundary + e >= cb)
             hub->askers[w++] = hub->askers[i];
     hub->n_askers = w;
 }
 
-size_t nls_askers_unserved(nls_t *hub, int64_t now_ns, int64_t max_age_ns,
-                           const uint8_t me[64]) {
+size_t nls_askers_unserved(nls_t *hub, const uint8_t me[64]) {
     size_t n = 0;
     pthread_mutex_lock(&hub->mu);
-    askers_expire(hub, now_ns, max_age_ns);
+    askers_expire(hub);
     for (size_t i = 0; i < hub->n_askers; i++)
-        if (hub->askers[i].round == 0 &&
+        if (hub->askers[i].unserved &&
             !(me && memcmp(hub->askers[i].fp, me, 64) == 0))
             n++;
     pthread_mutex_unlock(&hub->mu);
     return n;
 }
 
-size_t nls_askers_pick(nls_t *hub, int64_t now_ns, int64_t max_age_ns,
-                       const uint8_t me[64], uint8_t (*out)[64], size_t cap) {
+/* a before b: unserved first, then never included, then left out longest */
+static int asker_before(const asker_t *a, const asker_t *b) {
+    if (a->unserved != b->unserved) return a->unserved > b->unserved;
+    if (a->round != b->round) return a->round < b->round;
+    return a->first_ns < b->first_ns;
+}
+
+size_t nls_askers_pick(nls_t *hub, const uint8_t me[64], uint8_t (*out)[64],
+                       size_t cap) {
     size_t n = 0;
     pthread_mutex_lock(&hub->mu);
-    askers_expire(hub, now_ns, max_age_ns);
-    while (n < cap) {                    /* the one left out longest first */
+    askers_expire(hub);
+    while (n < cap) {
         asker_t *best = NULL;
         for (size_t i = 0; i < hub->n_askers; i++) {
             asker_t *a = &hub->askers[i];
             if (a->picked) continue;
             if (me && memcmp(a->fp, me, 64) == 0) continue;
-            if (!best || a->round < best->round ||
-                (a->round == best->round && a->first_ns < best->first_ns))
-                best = a;
+            if (!best || asker_before(a, best)) best = a;
         }
         if (!best) break;
         memcpy(out[n++], best->fp, 64);
@@ -327,6 +396,8 @@ void nls_askers_included(nls_t *hub, const uint8_t (*fps)[64], size_t n,
         if (a) {
             a->round = round;
             a->left_out = 0;
+            a->unserved = 0;
+            a->quiet = 0;
         }
     }
     pthread_mutex_unlock(&hub->mu);
@@ -340,6 +411,9 @@ void nls_askers_left_out(nls_t *hub, const uint8_t (*fps)[64], size_t n,
         if (a && ++a->left_out >= NLS_ASKER_TRIES) {
             a->round = round;
             a->left_out = 0;
+            a->unserved = 0;               /* no refresh again in this epoch  */
+            a->quiet = 1;
+            a->quiet_boundary = cur_boundary(hub);
         }
     }
     pthread_mutex_unlock(&hub->mu);
@@ -590,7 +664,9 @@ void nls_status_get(nls_t *hub, nls_status_t *out) {
     pthread_mutex_lock(&hub->mu);
     *out = hub->st;
     out->latest_trusted = hub->latest_trusted;
-    out->files_paused = hub->cur && hub->latest_trusted > hub->cur->header_height;
+    out->files_paused = hub->cur &&
+        nls_boundary_of(hub->latest_trusted, epoch_of(hub->cur)) >
+            hub->cur->boundary;
     pthread_mutex_unlock(&hub->mu);
 }
 

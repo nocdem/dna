@@ -162,16 +162,28 @@ void nsv_duration_text(int64_t s, int approx, char *out, size_t cap)
     }
 }
 
+int64_t nsv_epoch_s(uint32_t block_ms)
+{
+    return (int64_t)DNAC_EPOCH_LENGTH * (int64_t)block_ms / 1000;
+}
+
+int64_t nsv_sure_keep_s(uint32_t block_ms)
+{
+    return nsv_epoch_s(block_ms) * NSV_SURE_KEEP_EPOCHS_X2 / 2;
+}
+
 void nsv_closed_cost(int64_t closed_since, int64_t now, uint32_t files,
-                     nsv_closed_cost_t *out)
+                     uint32_t block_ms, nsv_closed_cost_t *out)
 {
     memset(out, 0, sizeof(*out));
     out->closed_for_s = now > closed_since ? now - closed_since : 0;
-    out->keep_left_s = out->closed_for_s < NSV_SURE_KEEP_S
-                           ? NSV_SURE_KEEP_S - out->closed_for_s : 0;
+    out->known = block_ms != 0;
+    if (!out->known) return;              /* no time without the chain's pace */
+    out->keep_left_s = out->closed_for_s < nsv_sure_keep_s(block_ms)
+                           ? nsv_sure_keep_s(block_ms) - out->closed_for_s : 0;
     out->back_to_pay_s = files == 0 ? 0 :
         ((int64_t)NSV_FILES_MOVE_EPOCHS + NSV_SKIP_EPOCHS + (int64_t)files) *
-        NSV_EPOCH_S;
+        nsv_epoch_s(block_ms);
 }
 
 int nsv_recheck_wait_s(const nsv_facts_t *f)
@@ -483,8 +495,19 @@ void nsv_state_words(const nlcmd_state_t *s, nsv_state_words_t *w)
             break;
         case NLS_ST_WAITING:
             w->severity = 1; w->title = "Waiting for your files";
-            w->sub = "Your node is registered. It is given its files at the "
-                     "next period, in about an hour. Nothing to do."; break;
+            if (s->block_ms != 0) {      /* the length of a period, measured */
+                char per[64];
+
+                nsv_duration_text(nsv_epoch_s(s->block_ms), 1, per, sizeof(per));
+                snprintf(w->sub_buf, sizeof(w->sub_buf), "Your node is "
+                         "registered. It is given its files at the next period, "
+                         "in %s. Nothing to do.", per);
+                w->sub = w->sub_buf;
+            } else {
+                w->sub = "Your node is registered. It is given its files at "
+                         "the next period. Nothing to do.";
+            }
+            break;
         case NLS_ST_EXITING:
             w->severity = 1; w->screen = NSV_SCREEN_TROUBLE;
             w->title = "Your node is leaving the network";
@@ -901,18 +924,40 @@ static int64_t grace_end_unix(const nlcmd_state_t *s, int64_t now)
                      ? s->last_block_unix : now;
     int64_t blocks = (int64_t)(s->grace_until - s->last_block);  /* < 0: over */
 
-    return at + blocks * NSV_BLOCK_TENTHS_S / 10;
+    return at + blocks * (int64_t)s->block_ms / 1000;
+}
+
+/* The "Last block" row: with one proof per epoch the last VERIFIED block can be
+ * an epoch old, so the newest block the node has heard of is shown when it is
+ * newer. 0 = nothing to show. */
+static int last_block_of(const nlcmd_state_t *s, uint64_t *n, int64_t *unix_s)
+{
+    if (s->newest_block > s->last_block) {
+        *n = s->newest_block;
+        *unix_s = s->newest_block_unix;
+        return 1;
+    }
+    *n = s->last_block;
+    *unix_s = s->last_block_unix;
+    return s->last_block != 0;
+}
+
+/* The chain says the node is in grace: its own verified row carries grace_until
+ * (a block height) and the last verified block has not reached it. A fact about
+ * blocks only: it needs no time. */
+static int in_grace_now(const nlcmd_state_t *s)
+{
+    return s->grace_until != 0 && s->last_block != 0 &&
+           s->grace_until > s->last_block;
 }
 
 /* "about 2 days": how long until pay starts, ONLY while the chain itself says
- * that the node is in grace: its own verified row carries grace_until (a block
- * height) and the last verified block has not reached it. 0 = say nothing about
+ * that the node is in grace and the chain's pace is known. 0 = say nothing about
  * pay (no grace, grace over, or not known). */
 static int grace_wait_text(const nlcmd_state_t *s, int64_t now, int approx,
                            char *out, size_t cap)
 {
-    if (s->grace_until == 0 || s->last_block == 0 || s->grace_until <= s->last_block)
-        return 0;
+    if (!in_grace_now(s) || s->block_ms == 0) return 0;
     nsv_duration_text(grace_end_unix(s, now) - now, approx, out, cap);
     return 1;
 }
@@ -959,18 +1004,23 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
          * starts there when the port closed earlier - less the epochs that had
          * failed in a row before the grace: the chain goes on counting there */
         int64_t from = cs;
-        int     in_grace = grace_wait_text(s, f->now, NSV_ROUND_DOWN, grace,
-                                           sizeof(grace));
+        /* in grace is a fact about blocks; its time needs the chain's pace */
+        int     in_grace = in_grace_now(s);
+        int     grace_t = grace_wait_text(s, f->now, NSV_ROUND_DOWN, grace,
+                                          sizeof(grace));
+        char    period[64];
 
-        if (!in_grace && s->grace_until != 0 && s->last_block >= s->grace_until) {
+        if (!in_grace && s->grace_until != 0 && s->last_block >= s->grace_until &&
+            s->block_ms != 0) {
             int64_t end = grace_end_unix(s, f->now);
             if (end > from)
-                from = end - (int64_t)s->grace_fails * NSV_EPOCH_S;
+                from = end - (int64_t)s->grace_fails * nsv_epoch_s(s->block_ms);
         }
-        nsv_closed_cost(from, f->now, files, &c);
+        nsv_closed_cost(from, f->now, files, s->block_ms, &c);
         clock_text(cs, f->tz_offset_s, since, sizeof(since));
         nsv_duration_text(f->now - cs, 0, ago, sizeof(ago));
         nsv_duration_text(c.back_to_pay_s, 1, wait_t, sizeof(wait_t));
+        nsv_duration_text(nsv_epoch_s(s->block_ms), 1, period, sizeof(period));
         lamp(v, NSV_LAMP_BAD, GLYPH_BANG);
         SETF(v->title, "%s", w.title);
         SETF(v->sub, "Closed since %s, %s ago.", since, ago);
@@ -978,11 +1028,16 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
             SETF(tail, "Your node is leaving the network. Nothing is paid while "
                  "the port is closed.");
         } else if (s->state == NLS_ST_WAITING) {
-            SETF(tail, "Your node has no files yet; it is given them at the next "
-                 "period (about an hour). Open the port before that: nothing is "
-                 "paid while it is closed.");
+            if (c.known)
+                SETF(tail, "Your node has no files yet; it is given them at the "
+                     "next period (%s). Open the port before that: nothing is "
+                     "paid while it is closed.", period);
+            else
+                SETF(tail, "Your node has no files yet; it is given them at the "
+                     "next period. Open the port before that: nothing is "
+                     "paid while it is closed.");
         } else if (s->skipped || s->state == NLS_ST_SKIPPED) {
-            if (files != 0)
+            if (files != 0 && c.known)
                 SETF(tail, "Your files went to other nodes. Open the port as soon "
                      "as you can: then you wait up to %s for the next pay.",
                      wait_t);
@@ -992,10 +1047,17 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
         } else if (files == 0) {
             SETF(tail, "Open the port as soon as you can: nothing is paid while "
                  "it is closed.");
-        } else if (in_grace) {
+        } else if (in_grace && grace_t) {
             SETF(tail, "The waiting time before the first pay for your files ends "
                  "in %s. Open the port before that, or you are not paid and your "
                  "files go to other nodes later.", grace);
+        } else if (in_grace) {
+            SETF(tail, "The waiting time before the first pay for your files is "
+                 "not over yet. Open the port before it ends, or you are not paid "
+                 "and your files go to other nodes later.");
+        } else if (!c.known) {
+            SETF(tail, "Open the port again as soon as you can, or your files go "
+                 "to other nodes and pay starts again only after a waiting time.");
         } else if (c.keep_left_s > 0) {
             nsv_duration_text(c.keep_left_s, NSV_ROUND_DOWN, keep, sizeof(keep));
             SETF(tail, "Open the port again within %s, or your files go to "
@@ -1054,6 +1116,8 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
     }
     if (w.severity == 0) {
         char val[160], num[32], age[64];
+        uint64_t lb = 0;
+        int64_t  lb_unix = 0;
 
         if (s->files_assigned > 0) {
             SETF(val, "%u of %u", (unsigned)s->files_held, (unsigned)s->files_assigned);
@@ -1070,9 +1134,9 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
         } else {
             add_row(v, "Port 4004", "not checked yet", 0);
         }
-        if (s->last_block != 0) {
-            nsv_group_number(s->last_block, num, sizeof(num));
-            nsv_duration_text(f->now - s->last_block_unix, 0, age, sizeof(age));
+        if (last_block_of(s, &lb, &lb_unix)) {
+            nsv_group_number(lb, num, sizeof(num));
+            nsv_duration_text(f->now - lb_unix, 0, age, sizeof(age));
             SETF(val, "%s, %s ago", num, age);
             add_row(v, "Last block", val, 0);
         }
@@ -1107,6 +1171,8 @@ int nsv_details(const nsv_facts_t *f, nsv_row_t rows[NSV_ROWS])
     char val[200], num[32], age[64];
     int  n = 0;
     const nlcmd_state_t *s = &f->run;
+    uint64_t lb = 0;
+    int64_t  lb_unix = 0;
 
     memset(rows, 0, sizeof(nsv_row_t) * NSV_ROWS);
 #define DROW(l, ...) do { SETF(rows[n].label, "%s", l); \
@@ -1115,9 +1181,9 @@ int nsv_details(const nsv_facts_t *f, nsv_row_t rows[NSV_ROWS])
     DROW("State", "%s", f->run_valid ? w.title : "not running");
     DROW("Address", "%s", f->run_valid && s->address[0] ? s->address
                                                         : "not known yet");
-    if (f->run_valid && s->last_block != 0) {
-        nsv_group_number(s->last_block, num, sizeof(num));
-        nsv_duration_text(f->now - s->last_block_unix, 0, age, sizeof(age));
+    if (f->run_valid && last_block_of(s, &lb, &lb_unix)) {
+        nsv_group_number(lb, num, sizeof(num));
+        nsv_duration_text(f->now - lb_unix, 0, age, sizeof(age));
         SETF(val, "%s, %s ago", num, age);
     } else {
         SETF(val, "not known yet");

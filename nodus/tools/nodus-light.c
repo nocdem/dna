@@ -2345,6 +2345,11 @@ int light_core_update(light_core_t *core)
 int light_core_maintain(light_core_t *core)
 {
     if (core->c == NULL) return 0;
+    /* A node that has never connected has no read thread that would bring it
+     * back. Here as well as in light_core_update (at most once a minute for
+     * both), because the storage role looks for a header only for a reason and
+     * may run an epoch without an Update. */
+    net_retry_unstarted(&core->net);
     /* K25-11 — the node-list refresh (file header). */
     if (!g_stop && nodus_time_mono_ms() >= core->next_refresh_ms) {
         core->next_refresh_ms = nodus_time_mono_ms() + core->refresh_every_ms;

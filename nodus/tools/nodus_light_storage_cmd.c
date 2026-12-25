@@ -56,9 +56,6 @@
 #define NLCMD_IDENTITY_DIR  "identity"
 #define NLCMD_SEG_DIR       "segments"
 #define NLCMD_MARKER_FILE   "chain"
-/** CHOSEN: one block takes about this long (plan section 1, "4.7 s a block"):
- *  only for "valid until about ..." in a sentence. */
-#define NLCMD_BLOCK_SECONDS 4.7
 
 /* ── the user texts ──────────────────────────────────────────────────── */
 
@@ -544,9 +541,27 @@ out:
 
 /* ── the state sentence and the status file ──────────────────────────── */
 
+/* "about 56 minutes", "about 13 hours": how long one period (one epoch of
+ * blocks) takes at the measured pace. */
+static void period_about(uint32_t block_ms, char *out, size_t cap)
+{
+    const int64_t s = (int64_t)DNAC_EPOCH_LENGTH * (int64_t)block_ms / 1000;
+
+    if (s < 90 * 60) {
+        int64_t m = ((s + 150) / 300) * 5;               /* nearest 5 minutes */
+
+        snprintf(out, cap, "about %lld minutes", (long long)(m < 5 ? 5 : m));
+    } else if (s < 48 * 3600) {
+        snprintf(out, cap, "about %lld hours", (long long)((s + 1800) / 3600));
+    } else {
+        snprintf(out, cap, "about %lld days", (long long)((s + 43200) / 86400));
+    }
+}
+
 void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap)
 {
     const char *t;
+    char        wbuf[160];
 
     if (s == NULL || !s->valid) {
         snprintf(buf, cap, "Nothing is known yet.");
@@ -602,8 +617,20 @@ void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap)
                 "code in Nodus Connect and run `nodus-light storage "
                 "consent`."; break;
         case NLS_ST_WAITING:
-            t = "Registered. Waiting to be given files at the next period "
-                "(about an hour). Nothing to do."; break;
+            /* the length of a period from the chain's measured pace; without
+             * it the sentence names no time */
+            if (s->block_ms != 0) {
+                char about[48];
+
+                period_about(s->block_ms, about, sizeof(about));
+                snprintf(wbuf, sizeof(wbuf), "Registered. Waiting to be given "
+                         "files at the next period (%s). Nothing to do.", about);
+                t = wbuf;
+            } else {
+                t = "Registered. Waiting to be given files at the next "
+                    "period. Nothing to do.";
+            }
+            break;
         case NLS_ST_ACTIVE:
             t = "Working. Keep the computer on and the port open."; break;
         case NLS_ST_EXITING:
@@ -640,6 +667,83 @@ void nlcmd_port_times(nlcmd_state_t *s, const nlcmd_state_t *last)
     }
 }
 
+/* ── the chain's pace ────────────────────────────────────────────────── */
+
+void nlcmd_pace_init(nlcmd_pace_t *p)
+{
+    memset(p, 0, sizeof(*p));
+}
+
+void nlcmd_pace_note(nlcmd_pace_t *p, uint64_t height, int64_t now_ns)
+{
+    if (height == 0) return;
+    if (p->have_last && now_ns <= p->last_ns) return;
+    if (p->have_last && height < p->last_h) {
+        /* the chain itself never goes back. A small fall comes from the middle
+         * of the validators' answers when one of them connects or leaves: that
+         * sample is left out. A large one means the samples so far were wrong
+         * (the only validator connected then named a height too high): start
+         * over. */
+        if (p->last_h - height <= NLCMD_PACE_FALL_BLOCKS) return;
+        nlcmd_pace_init(p);
+    }
+    /* more blocks than the chain can have made in this time: this clock stood
+     * still while the chain ran on (a computer that slept, where the monotonic
+     * clock does not count the sleep), or the validators the middle is taken from
+     * are others: start over */
+    if (p->have_last &&
+        height - p->last_h > (uint64_t)((now_ns - p->last_ns) /
+                                        NLCMD_PACE_BLOCK_MIN_NS) +
+                             NLCMD_PACE_FALL_BLOCKS)
+        nlcmd_pace_init(p);
+    p->have_last = 1;
+    p->last_h = height;
+    p->last_ns = now_ns;
+    if (!p->have_base) {
+        p->have_base = 1;
+        p->base_h = height;
+        p->base_ns = now_ns;
+    } else if (!p->have_mid) {
+        if (now_ns - p->base_ns >= NLCMD_PACE_ROTATE_NS) {
+            p->have_mid = 1;
+            p->mid_h = height;
+            p->mid_ns = now_ns;
+        }
+    } else if (now_ns - p->mid_ns >= NLCMD_PACE_ROTATE_NS) {
+        p->base_h = p->mid_h;                        /* the window moves on */
+        p->base_ns = p->mid_ns;
+        p->mid_h = height;
+        p->mid_ns = now_ns;
+    }
+}
+
+uint32_t nlcmd_pace_block_ms(const nlcmd_pace_t *p)
+{
+    int64_t  dt, ms;
+    uint64_t dh;
+
+    if (!p->have_base || !p->have_last || p->last_h <= p->base_h) return 0;
+    dt = p->last_ns - p->base_ns;
+    dh = p->last_h - p->base_h;
+    if (dt < NLCMD_PACE_MIN_NS) return 0;
+    ms = (int64_t)(((uint64_t)(dt / 1000000LL) + dh / 2u) / dh);
+    if (ms < 1) ms = 1;
+    return ms > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
+}
+
+int nlcmd_pace_height(uint64_t latest_trusted, uint64_t announced,
+                      uint64_t epoch_length, uint64_t *shown)
+{
+    *shown = nlsh_reach_height_of(latest_trusted, announced, epoch_length);
+    return announced <= *shown;
+}
+
+int64_t nlcmd_valid_hours(uint64_t blocks, uint32_t block_ms)
+{
+    if (block_ms == 0) return -1;
+    return (int64_t)(blocks * (uint64_t)block_ms / 3600000ull);
+}
+
 uint32_t nlcmd_grace_fails(uint64_t H, uint64_t E, uint32_t fail_streak,
                            uint64_t grace_until)
 {
@@ -653,7 +757,7 @@ uint32_t nlcmd_grace_fails(uint64_t H, uint64_t E, uint32_t fail_streak,
 
 int nlcmd_status_write(const char *dir, const nlcmd_state_t *s)
 {
-    char  text[1024];
+    char  text[1280];
     char *p = path_of(dir, NLCMD_STATUS_FILE);
     int   n, rc;
 
@@ -665,7 +769,8 @@ int nlcmd_status_write(const char *dir, const nlcmd_state_t *s)
         "periods_held=%u\nperiods_of=%u\nlast_block=%llu\n"
         "last_block_time=%lld\ndisk=%d\nupdate_required=%d\nskipped=%d\n"
         "locked=%d\ntrust_expired=%d\nno_network=%d\n"
-        "closed_since=%lld\ngrace_until=%llu\ngrace_fails=%u\nfiles_last=%u\nopen_last=%lld\n",
+        "closed_since=%lld\ngrace_until=%llu\ngrace_fails=%u\nfiles_last=%u\nopen_last=%lld\n"
+        "block_ms=%u\nnewest_block=%llu\nnewest_block_time=%lld\n",
         (long long)s->written_unix, (unsigned)s->pid, s->state, s->port,
         (long long)s->port_since_unix, s->address, (unsigned)s->files_held,
         (unsigned)s->files_assigned, (unsigned long long)s->downloading,
@@ -675,7 +780,8 @@ int nlcmd_status_write(const char *dir, const nlcmd_state_t *s)
         s->trust_expired, s->no_network, (long long)s->closed_since_unix,
         (unsigned long long)s->grace_until, (unsigned)s->grace_fails,
         (unsigned)s->files_last,
-        (long long)s->open_unix);
+        (long long)s->open_unix, (unsigned)s->block_ms,
+        (unsigned long long)s->newest_block, (long long)s->newest_block_unix);
     if (n <= 0 || (size_t)n >= sizeof(text)) { free(p); return -1; }
     rc = write_replace(p, text, (size_t)n);
     free(p);
@@ -739,6 +845,9 @@ int nlcmd_status_parse(const char *text, nlcmd_state_t *s)
     GETI("grace_fails", grace_fails, uint32_t);
     GETI("files_last", files_last, uint32_t);
     GETI("open_last", open_unix, int64_t);
+    GETI("block_ms", block_ms, uint32_t);        /* absent in an older file: 0 */
+    GETI("newest_block", newest_block, uint64_t);
+    GETI("newest_block_time", newest_block_unix, int64_t);
 #undef GETI
     (void)kv_get(text, "address", NULL, s->address, sizeof(s->address));
     s->valid = 1;
@@ -797,6 +906,11 @@ typedef enum { R_RUN = 0, R_CHECK, R_CONSENT } rmode_t;
 /** CHOSEN: a new start of an expired root that failed is tried again after
  *  this long. */
 #define NLCMD_REROOT_RETRY_NS (60LL * 1000000000LL)
+/** CHOSEN: when nothing is offered (nlsc_sched says NONE) the next work is
+ *  taken to be this far away for the sessions of a large set (they close when it
+ *  is far); the chain thread still looks again every slice, so a request of the
+ *  host thread or a new announcement is served at once. */
+#define NLCMD_IDLE_DUE_NS     (3600LL * 1000000000LL)
 /** CHOSEN: the chain thread sleeps this long between two looks (the host
  *  thread's requests are looked at once per slice). */
 #define NLCMD_CHAIN_SLICE_MS  100u
@@ -845,6 +959,11 @@ struct nlcmd_run {
     int               no_network, trust_expired, locked;
     uint64_t          last_block;
     int64_t           last_block_unix;
+    nlcmd_pace_t      pace;           /* samples of the announced height       */
+    uint64_t          pace_h;         /* the last sample taken (height, stamp) */
+    int64_t           pace_ns;
+    uint64_t          newest_block;   /* the announced height; when it last rose */
+    int64_t           newest_block_unix;
     int               told_files;
     uint32_t          told_held, told_assigned, told_ph, told_po;
     int               told_port;
@@ -1016,6 +1135,9 @@ static void assemble_state(nlcmd_run_t *r, nlcmd_state_t *s)
     s->periods_of = st.periods_of;
     s->last_block = r->last_block;
     s->last_block_unix = r->last_block_unix;
+    s->block_ms = nlcmd_pace_block_ms(&r->pace);
+    s->newest_block = r->newest_block;
+    s->newest_block_unix = r->newest_block_unix;
     s->disk_trouble = st.state == NLS_ST_DISK || st.db_failed ||
                       h.st.disk_error;
     s->update_required = st.state == NLS_ST_UPDATE_REQUIRED;
@@ -1031,6 +1153,32 @@ static void notify(nlcmd_run_t *r, nlcmd_prog_t what, uint64_t a, uint64_t b,
     emit(&r->cfg, what, a, b, text);
 }
 
+/* The announced height of the validators as a sample of the chain's pace (at
+ * the stamp of the answer it came from, not the time this thread looks), and
+ * the newest block the node has heard of. Chain thread. */
+static void pace_sample(nlcmd_run_t *r)
+{
+    uint64_t h = 0, shown = 0;
+    int64_t  ns = 0;
+
+    if (!nls_announced(r->hub, &h, &ns) || h == 0) return;
+    if (h == r->pace_h && ns == r->pace_ns) return;     /* no new answer */
+    r->pace_h = h;
+    r->pace_ns = ns;
+    /* never more than two epochs above what is verified: at the start the first
+     * validator to answer speaks alone. A height that was cut is shown, but it is
+     * no sample of the pace: after a long sleep it stands for blocks that were
+     * counted in one jump (nlcmd_pace_height) */
+    if (nlcmd_pace_height(nls_latest_trusted(r->hub), h,
+                          (uint64_t)DNAC_EPOCH_LENGTH, &shown))
+        nlcmd_pace_note(&r->pace, shown, ns);
+    h = shown;
+    /* it follows the validators down as well, so that a wrong first answer does
+     * not stay; the time is the one at which it last rose */
+    if (h > r->newest_block) r->newest_block_unix = wall_unix();
+    r->newest_block = h;
+}
+
 /* Called on the chain thread, in its loop and in the waits of the source. */
 static void run_pump(void *arg)
 {
@@ -1040,6 +1188,7 @@ static void run_pump(void *arg)
     int64_t       now = r->src.mono_ns(r->src.user);
     int           changed;
 
+    pace_sample(r);
     assemble_state(r, &s);
     nlcmd_port_times(&s, &r->before);
     r->before = s;
@@ -1152,18 +1301,81 @@ static void note_latest(nlcmd_run_t *r, uint64_t *latest_hh)
     }
 }
 
+/* What a look for a header (update) or the upkeep of the nodes (maintain) told
+ * the loop: a fault of the program itself stops it, the network lost and back
+ * are told once each, and a newer verified header is taken in (the epoch of
+ * the newest verified header and when it became known). Chain thread.
+ * @return 1 when the loop must end (r->result is set). */
+static int upd_apply(nlcmd_run_t *r, const nlcmd_upd_t *u, uint64_t *latest_hh,
+                     uint64_t *seen_b, int64_t *boundary_ns)
+{
+    const uint64_t E = (uint64_t)DNAC_EPOCH_LENGTH;
+
+    if (u->fatal) {
+        r->result = NLCMD_E_LIGHT;
+        return 1;
+    }
+    if (u->no_network != r->no_network) {
+        r->no_network = u->no_network;
+        notify(r, u->no_network ? NLCMD_P_NETWORK_LOST : NLCMD_P_NETWORK_BACK,
+               0, 0, NULL);
+    }
+    if (u->advanced) {
+        note_latest(r, latest_hh);
+        if (*latest_hh && ((*latest_hh - 1) / E) * E > *seen_b) {
+            *seen_b = ((*latest_hh - 1) / E) * E;
+            *boundary_ns = r->src.mono_ns(r->src.user);
+        }
+    }
+    return 0;
+}
+
+/* The upkeep of the nodes and pins of the source (nlcmd_src_t.maintain): right
+ * after each look at the own row and after each published refresh, so that it
+ * runs once per interval at least and not only with a look for a header.
+ * *look_wanted is set when it asks for such a look (the next pass makes it).
+ * @return 1 when the loop must end. */
+static int run_maintain(nlcmd_run_t *r, uint64_t *latest_hh, uint64_t *seen_b,
+                        int64_t *boundary_ns, int *look_wanted)
+{
+    nlcmd_upd_t u;
+
+    if (r->src.maintain == NULL) return 0;
+    memset(&u, 0, sizeof(u));
+    (void)r->src.maintain(r->src.user, &u);
+    if (u.look_wanted) *look_wanted = 1;
+    return upd_apply(r, &u, latest_hh, seen_b, boundary_ns);
+}
+
+/* one line of the log for every proof: what asked for it */
+static const char *why_text(nlsc_why_t why)
+{
+    switch (why) {
+    case NLSC_WHY_FIRST:    return "the first of this run";
+    case NLSC_WHY_PROBE:    return "a validator asks about a new epoch";
+    case NLSC_WHY_BOUNDARY: return "a new epoch";
+    case NLSC_WHY_ASKER:    return "a node without a status asks for a file";
+    case NLSC_WHY_OWN:      return "this node's own registration";
+    case NLSC_WHY_INCOMPLETE:
+        return "the last proof lacked the seats or member keys";
+    default:                return "?";
+    }
+}
+
 static void chain_loop(nlcmd_run_t *r)
 {
     const nlcmd_src_t *src = &r->src;
     const uint64_t     E = (uint64_t)DNAC_EPOCH_LENGTH;
     int64_t  now = src->mono_ns(src->user);
-    int64_t  last_check = -1, retry_until = -1, last_unknown = -1,
-             last_probe = -1, boundary_ns = -1, last_forced = now,
-             reroot_not_before = -1;
+    int64_t  boundary_ns = -1, last_forced = now, reroot_not_before = -1;
     uint64_t seen_b = 0, latest_hh = 0;
-    int      sessions_open = 1;
+    int      sessions_open = 1, look_wanted = 0;
     uint8_t  me[64];
+    /* what the schedule knows between two passes: the times of the last look,
+     * the last refreshes and the retry floor (nlsc_sched_in_t) */
+    nlsc_sched_in_t sin;
 
+    nlsc_sched_init(&sin, now);
     memcpy(me, r->id.node_id.bytes, 64);
     note_latest(r, &latest_hh);
     if (latest_hh) {
@@ -1171,34 +1383,45 @@ static void chain_loop(nlcmd_run_t *r)
         boundary_ns = now;
     }
     while (!stop_req(r)) {
-        nlsc_sched_in_t  in;
         nlsc_sched_out_t out;
-        int              do_update = 0, do_refresh = 0;
+        int              do_update = 0, do_refresh = 0, do_look = 0;
         nlsc_why_t       why = NLSC_WHY_NONE;
 
         now = src->mono_ns(src->user);
         run_pump(r);
+        memset(&out, 0, sizeof(out));
 
         if (r->mode == R_CHECK) {
-            if (last_check < 0 || now - last_check >= NLCMD_CHECK_UPDATE_NS)
+            if (sin.last_check_ns < 0 ||
+                now - sin.last_check_ns >= NLCMD_CHECK_UPDATE_NS)
                 do_update = 1;
         } else {
-            memset(&in, 0, sizeof(in));
-            nlsc_sched_fill(r->chain, &in);
-            in.latest_header_height = latest_hh;
-            in.boundary_header_ns = boundary_ns;
-            in.last_check_ns = last_check;
-            in.retry_not_before_ns = retry_until;
-            in.probe_epoch = nls_epoch_wanted(r->hub);
-            in.unknown_asker = nls_askers_unserved(r->hub, now,
-                                   (int64_t)E * NLSC_BLOCK_NS, me) > 0;
-            in.last_unknown_refresh_ns = last_unknown;
-            in.last_probe_refresh_ns = last_probe;
-            in.seats = src->validator_count != NULL
-                       ? (uint32_t)src->validator_count(src->user) : 0;
-            nlsc_sched(&in, now, &out);
-            if (out.act == NLSC_ACT_CHECK_HEADER && out.at_ns <= now)
+            uint64_t   ah = 0;
+            int64_t    ans = 0;
+            nls_status_t hs;
+
+            nlsc_sched_fill(r->chain, &sin);
+            sin.latest_header_height = latest_hh;
+            sin.boundary_header_ns = boundary_ns;
+            sin.probe_epoch = nls_epoch_wanted(r->hub);
+            sin.unknown_asker = nls_askers_unserved(r->hub, me) > 0;
+            sin.seats = src->validator_count != NULL
+                        ? (uint32_t)src->validator_count(src->user) : 0;
+            /* the validators' hint (decision 2026-12-25): when a header is
+             * looked for hangs on it; a hint that stands still and a lost
+             * network bring back the look by interval */
+            if (nls_announced(r->hub, &ah, &ans))
+                nlsc_note_announced(&sin, ah, ans);
+            sin.no_network = r->no_network;
+            nls_status_get(r->hub, &hs);
+            sin.own_unknown = hs.state == NLS_ST_STATUS_UNKNOWN || hs.db_failed;
+            nlsc_sched(&sin, now, &out);
+            if ((out.act == NLSC_ACT_CHECK_HEADER && out.at_ns <= now) ||
+                look_wanted)
                 do_update = 1;
+            if (out.act == NLSC_ACT_LOOK_OWN && out.at_ns <= now &&
+                !r->trust_expired)
+                do_look = 1;
             /* without a trusted header there is nothing to refresh from: only
              * the header check runs (it takes the new start). Else the refresh
              * stays due and the loop would never sleep. */
@@ -1208,7 +1431,8 @@ static void chain_loop(nlcmd_run_t *r)
                 why = out.why;
             }
             if (r->trust_expired &&
-                (last_check < 0 || now - last_check >= NLCMD_REROOT_RETRY_NS))
+                (sin.last_check_ns < 0 ||
+                 now - sin.last_check_ns >= NLCMD_REROOT_RETRY_NS))
                 do_update = 1;
             /* local test only: a header check at the pace the harness asks */
             if (r->cfg.update_every_s != 0 &&
@@ -1221,12 +1445,16 @@ static void chain_loop(nlcmd_run_t *r)
 
         if (r->mode != R_CHECK) {
             /* the host thread's requests need the sessions as well */
-            const int work = do_update || do_refresh ||
+            const int work = do_update || do_refresh || do_look ||
                              nls_work_pending(r->hub) ||
                              (src->serve_wishes != NULL &&
                               src->serve_wishes(src->user, 0));
+            /* nothing offered (inside an epoch with a fresh announcement): the
+             * next work is far away, so the sessions of a large set may close */
+            const int64_t due = work ? now
+                : out.act == NLSC_ACT_NONE ? now + NLCMD_IDLE_DUE_NS : out.at_ns;
 
-            if (sess_ctl(r, &sessions_open, work, work ? now : out.at_ns) &&
+            if (sess_ctl(r, &sessions_open, work, due) &&
                 work && src->io.wait_ns(src->io.user, NLSC_SESSION_LEAD_NS,
                                         NLSC_WAIT_ROUND) != 0) break;
             if (work && !stop_req(r)) {
@@ -1239,27 +1467,22 @@ static void chain_loop(nlcmd_run_t *r)
             nlcmd_upd_t u;
 
             memset(&u, 0, sizeof(u));
+            look_wanted = 0;
             (void)src->update(src->user, &u);
-            last_check = src->mono_ns(src->user);
-            if (u.fatal) { r->result = NLCMD_E_LIGHT; break; }
-            if (u.no_network != r->no_network) {
-                r->no_network = u.no_network;
-                notify(r, u.no_network ? NLCMD_P_NETWORK_LOST
-                                     : NLCMD_P_NETWORK_BACK, 0, 0, NULL);
-            }
-            if (u.advanced) {
-                note_latest(r, &latest_hh);
-                if (latest_hh && ((latest_hh - 1) / E) * E > seen_b) {
-                    seen_b = ((latest_hh - 1) / E) * E;
-                    boundary_ns = src->mono_ns(src->user);
-                }
-            }
+            nlsc_note_check(&sin, src->mono_ns(src->user));
+            if (r->mode == R_RUN)
+                QGP_LOG_INFO(LOG_TAG, "looked for a header: %s",
+                             u.no_network ? "no node answers"
+                             : u.advanced ? "a newer one is verified"
+                                          : "none is newer");
+            if (upd_apply(r, &u, &latest_hh, &seen_b, &boundary_ns)) break;
             if (u.locked && !r->locked) {
                 r->locked = 1;
                 set_hub_state(r->hub, NLS_ST_LOCKED);   /* closes the host */
             }
             if (u.expired && !u.locked &&
-                (reroot_not_before < 0 || last_check >= reroot_not_before)) {
+                (reroot_not_before < 0 ||
+                 sin.last_check_ns >= reroot_not_before)) {
                 nls_status_t cur;
                 int          rr;
 
@@ -1279,9 +1502,17 @@ static void chain_loop(nlcmd_run_t *r)
                 } else if (rr == LIGHT_CORE_STOPPED) {
                     break;
                 } else {
-                    reroot_not_before = last_check + NLCMD_REROOT_RETRY_NS;
+                    reroot_not_before = sin.last_check_ns +
+                                        NLCMD_REROOT_RETRY_NS;
                 }
             }
+        }
+        if (do_look && !stop_req(r) && !r->trust_expired) {
+            /* one node, this node's own row: only a mark comes of it */
+            (void)nlsc_look_own(r->chain, &src->io);
+            sin.last_look_ns = src->mono_ns(src->user);
+            if (run_maintain(r, &latest_hh, &seen_b, &boundary_ns, &look_wanted))
+                break;
         }
         if (do_refresh && !stop_req(r) && !r->trust_expired) {
             nlsc_result_t res;
@@ -1289,21 +1520,37 @@ static void chain_loop(nlcmd_run_t *r)
             memset(&res, 0, sizeof(res));
             (void)nlsc_refresh(r->chain, &src->io, r->hub, &res);
             now = src->mono_ns(src->user);
-            if (why == NLSC_WHY_PROBE) last_probe = now;
-            if (why == NLSC_WHY_ASKER) last_unknown = now;
+            nlsc_note_refresh(&sin, why, res.out == NLSC_OUT_PUBLISHED, now);
+            if (res.out == NLSC_OUT_PUBLISHED) {
+                nls_status_t hs;
+
+                nls_status_get(r->hub, &hs);
+                QGP_LOG_INFO(LOG_TAG, "state proof verified: epoch %llu, block "
+                             "%llu, because of %s",
+                             (unsigned long long)hs.boundary,
+                             (unsigned long long)hs.header_height,
+                             why_text(why));
+            }
             if (res.out == NLSC_OUT_PUBLISHED || res.out == NLSC_OUT_STALE) {
-                retry_until = -1;
+                sin.retry_not_before_ns = -1;
             } else if (res.out == NLSC_OUT_STOPPED) {
                 break;
             } else {
-                retry_until = now + NLSC_RETRY_NS;
+                sin.retry_not_before_ns = now + NLSC_RETRY_NS;
             }
             note_latest(r, &latest_hh);
+            /* the newest verified block has mostly moved past H + 2, or H + 2
+             * itself was verified for the seats: the validators that hold now
+             * are pins at once. When it is H + 1 and the validators change with
+             * the block after it, the upkeep asks for a look for a header */
+            if (res.out == NLSC_OUT_PUBLISHED &&
+                run_maintain(r, &latest_hh, &seen_b, &boundary_ns, &look_wanted))
+                break;
             pthread_mutex_lock(&r->mu);
             r->refresh_seen++;
             pthread_mutex_unlock(&r->mu);
         }
-        if (!do_update && !do_refresh) sleep_slice(r);
+        if (!do_update && !do_refresh && !do_look) sleep_slice(r);
     }
 }
 
@@ -1556,6 +1803,11 @@ nls_t *nlcmd_run_hub(nlcmd_run_t *r)
     return r != NULL ? r->hub : NULL;
 }
 
+nlsc_t *nlcmd_run_chain(nlcmd_run_t *r)
+{
+    return r != NULL ? r->chain : NULL;
+}
+
 uint64_t nlcmd_run_polls(nlcmd_run_t *r)
 {
     uint64_t n;
@@ -1796,25 +2048,50 @@ static void pin_addr(nlsh_pinned_t *p, const light_node_t *nd,
     if (strlen(line) < sizeof(p->addr)) memcpy(p->addr, line, strlen(line) + 1);
 }
 
+static int hdr_fill(const cmt_light_block_buf_t *b, nlsc_header_t *out)
+{
+    const cmt_header_t *h;
+
+    if (b == NULL || b->lb.signed_header == NULL ||
+        b->lb.signed_header->header == NULL) return -1;
+    h = b->lb.signed_header->header;
+    if (h->app_hash_len != 64 || h->validators_hash_len != 64 ||
+        h->next_validators_hash_len != 64 || h->height <= 0) return -1;
+    memset(out, 0, sizeof(*out));
+    out->height = (uint64_t)h->height;
+    memcpy(out->app_hash, h->app_hash, 64);
+    memcpy(out->validators_hash, h->validators_hash, 64);
+    memcpy(out->next_validators_hash, h->next_validators_hash, 64);
+    out->time_unix = h->time.seconds;
+    return 0;
+}
+
 /* Chain thread: the verified validators of the newest trusted block, each with
  * the address of the node of the table that has its pin, and the nodes the
  * user's list names (the compiled one or --node) that are no validators now: a
  * full node outside the validator set has the blocks and checks a port as
  * well. The key of such a node is the one its 4001 session proved, and only
  * when it is the key the pin names; before its first session it is left out. */
-static void rs_pinned_refresh(rsrc_t *s)
+/* @return 1 when the newest verified block says that the validators change with
+ * the block after it: its own set, taken here, is then already the old one (a
+ * proof at a boundary H verifies H + 1, and the new set holds from H + 2). */
+static int rs_pinned_refresh(rsrc_t *s)
 {
     cmt_light_client_error_t err;
     const cmt_validator_set_t *vs;
     nlsh_pinned_t *np;
+    nlsc_header_t  hd;
     size_t         m = 0;
+    int            changes = 0;
 
     memset(&err, 0, sizeof(err));
     if (cmt_light_client_trusted_light_block(s->core.c, 0, s->tmp, &err) !=
-            CMT_OK || s->tmp->lb.validator_set == NULL) return;
+            CMT_OK || s->tmp->lb.validator_set == NULL) return 0;
+    if (hdr_fill(s->tmp, &hd) == 0)
+        changes = memcmp(hd.validators_hash, hd.next_validators_hash, 64) != 0;
     vs = s->tmp->lb.validator_set;
     np = calloc(vs->validators_len + s->core.n_pinned + 1u, sizeof(*np));
-    if (np == NULL) return;
+    if (np == NULL) return changes;
     for (size_t j = 0; j < vs->validators_len; j++) {
         const cmt_pb_public_key_t *k = &vs->validators[j].pub_key;
         uint8_t fp[64];
@@ -1862,24 +2139,7 @@ static void rs_pinned_refresh(rsrc_t *s)
     }
     pthread_mutex_unlock(&s->mu);
     free(np);
-}
-
-static int hdr_fill(const cmt_light_block_buf_t *b, nlsc_header_t *out)
-{
-    const cmt_header_t *h;
-
-    if (b == NULL || b->lb.signed_header == NULL ||
-        b->lb.signed_header->header == NULL) return -1;
-    h = b->lb.signed_header->header;
-    if (h->app_hash_len != 64 || h->validators_hash_len != 64 ||
-        h->next_validators_hash_len != 64 || h->height <= 0) return -1;
-    memset(out, 0, sizeof(*out));
-    out->height = (uint64_t)h->height;
-    memcpy(out->app_hash, h->app_hash, 64);
-    memcpy(out->validators_hash, h->validators_hash, 64);
-    memcpy(out->next_validators_hash, h->next_validators_hash, 64);
-    out->time_unix = h->time.seconds;
-    return 0;
+    return changes;
 }
 
 static int64_t rs_mono(void *u)   { (void)u; return nodus_p2p_mono_ns(NULL); }
@@ -1917,6 +2177,18 @@ static int rio_latest(void *u, nlsc_header_t *out)
     return hdr_fill(s->tmp, out);
 }
 
+nlsc_h_t nlcmd_header_result(int client_code, int provider_code, int too_high)
+{
+    if (client_code == CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED ||
+        client_code == CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK)
+        return NLSC_H_LOCKED;
+    if (client_code == CMT_LIGHT_CLIENT_ERR_PROVIDER &&
+        (provider_code == CMT_LIGHT_PROVIDER_ERR_HEIGHT_TOO_HIGH ||
+         (provider_code == CMT_LIGHT_PROVIDER_ERR_NO_RESPONSE && too_high)))
+        return NLSC_H_NOT_YET;
+    return NLSC_H_FAIL;
+}
+
 static nlsc_h_t rio_header_at(void *u, uint64_t height, nlsc_header_t *out)
 {
     rsrc_t *s = u;
@@ -1928,6 +2200,8 @@ static nlsc_h_t rio_header_at(void *u, uint64_t height, nlsc_header_t *out)
     memset(&err, 0, sizeof(err));
     if (!s->core_up) return NLSC_H_FAIL;
     if (cmt_now(&now) != 0) return NLSC_H_FAIL;
+    for (size_t i = 0; i < s->core.net.n; i++)
+        s->core.net.providers[i].too_high = 0;
     rc = cmt_light_client_verify_light_block_at_height(s->core.c,
                                                        (int64_t)height, now,
                                                        s->tmp, &err);
@@ -1940,12 +2214,11 @@ static nlsc_h_t rio_header_at(void *u, uint64_t height, nlsc_header_t *out)
         return NLSC_H_OK;
     }
     if (rc == CMT_REJECT) {
-        if (err.code == CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED ||
-            err.code == CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK)
-            return NLSC_H_LOCKED;
-        if (err.code == CMT_LIGHT_CLIENT_ERR_PROVIDER &&
-            err.provider.code == CMT_LIGHT_PROVIDER_ERR_HEIGHT_TOO_HIGH)
-            return NLSC_H_NOT_YET;
+        int too_high = 0;
+
+        for (size_t i = 0; i < s->core.net.n; i++)
+            if (s->core.net.providers[i].too_high == (int64_t)height) too_high = 1;
+        return nlcmd_header_result((int)err.code, (int)err.provider.code, too_high);
     }
     return NLSC_H_FAIL;
 }
@@ -2225,7 +2498,7 @@ static int rs_start(rsrc_t *s)
     s->args.trust_hash_hex = NULL;
     atomic_store(&s->net_n, s->core.net.n);
     rs_on_sessions(s);
-    rs_pinned_refresh(s);
+    (void)rs_pinned_refresh(s);
     if (cmt_light_client_trusted_light_block(s->core.c, 0, s->tmp,
                                              &s->core.err) == CMT_OK) {
         nlsc_header_t h;
@@ -2267,47 +2540,83 @@ static int rs_open(void *u, nls_t *hub, void (*pump)(void *), void *pump_user)
     return rs_start_wait(s);
 }
 
+/* The light client stopped for a reason a restart of the program would mend:
+ * `run` starts it again here (nobody sits at the computer); the others end.
+ * Used by rs_update and rs_maintain, one path. */
+static int rs_lost(rsrc_t *s, nlcmd_upd_t *out)
+{
+    int rc;
+
+    if (!s->core.fatal || !s->keep_trying) {
+        out->fatal = 1;
+        return -1;
+    }
+    /* no other node is left, or no client could be built: what a restart
+     * of the program would mend, done here (nobody sits at the computer) */
+    QGP_LOG_WARN(LOG_TAG, "the light client is lost; it is started again "
+                 "in %d s", (int)(NLCMD_REOPEN_NS / 1000000000LL));
+    light_core_close(&s->core);
+    s->core_up = 0;
+    atomic_store(&s->net_n, 0);
+    if (rio_wait(s, NLCMD_REOPEN_NS, NLSC_WAIT_ROUND) != 0) return 0;
+    rc = rs_start_wait(s);
+    if (rc == LIGHT_CORE_STOPPED) return 0;
+    if (rc != LIGHT_CORE_OK) { out->fatal = 1; return -1; }
+    out->advanced = 1;
+    out->locked = s->core.locked;
+    return 0;
+}
+
+/* The nodes of the table and what hangs on them after the core's own work: the
+ * count, the sessions, the pins of the newest verified block, and whether any
+ * session is ready. */
+static void rs_nodes_changed(rsrc_t *s, nlcmd_upd_t *out)
+{
+    int any = 0;
+
+    atomic_store(&s->net_n, s->core.net.n);
+    rs_on_sessions(s);               /* the refresh may have added nodes */
+    for (size_t i = 0; i < s->core.net.n; i++)
+        if (net_slot_ready(&s->core.net, i)) { any = 1; break; }
+    out->no_network = !any;
+    /* a look for a header is what brings the pins of the set that has just
+     * begun, and what lets a rebuild go on that waits for the end of a
+     * "witness behind" (light_core_maintain: only an Update ends it) */
+    out->look_wanted = rs_pinned_refresh(s) || s->core.rebuild_due;
+}
+
 static int rs_update(void *u, nlcmd_upd_t *out)
 {
     rsrc_t *s = u;
 
     memset(out, 0, sizeof(*out));
-    if (light_core_update(&s->core) != 0 || light_core_maintain(&s->core) != 0) {
-        int rc;
-
-        if (!s->core.fatal || !s->keep_trying) {
-            out->fatal = 1;
-            return -1;
-        }
-        /* no other node is left, or no client could be built: what a restart
-         * of the program would mend, done here (nobody sits at the computer) */
-        QGP_LOG_WARN(LOG_TAG, "the light client is lost; it is started again "
-                     "in %d s", (int)(NLCMD_REOPEN_NS / 1000000000LL));
-        light_core_close(&s->core);
-        s->core_up = 0;
-        atomic_store(&s->net_n, 0);
-        if (rio_wait(s, NLCMD_REOPEN_NS, NLSC_WAIT_ROUND) != 0) return 0;
-        rc = rs_start_wait(s);
-        if (rc == LIGHT_CORE_STOPPED) return 0;
-        if (rc != LIGHT_CORE_OK) { out->fatal = 1; return -1; }
-        out->advanced = 1;
-        out->locked = s->core.locked;
-        return 0;
-    }
-    atomic_store(&s->net_n, s->core.net.n);
-    rs_on_sessions(s);               /* the refresh may have added nodes */
+    if (light_core_update(&s->core) != 0 || light_core_maintain(&s->core) != 0)
+        return rs_lost(s, out);
     out->advanced = s->core.advanced;
     out->expired = s->core.expired;
     out->locked = s->core.locked;
-    {
-        int any = 0;
-        for (size_t i = 0; i < s->core.net.n; i++)
-            if (net_slot_ready(&s->core.net, i)) { any = 1; break; }
-        out->no_network = !any;
-    }
     if (s->core.advanced) lbc_put(s, (uint64_t)s->core.out->lb.signed_header->
                                   header->height, s->core.out);
-    rs_pinned_refresh(s);
+    rs_nodes_changed(s, out);
+    return 0;
+}
+
+/* The upkeep of update without the look for a header: the nodes that never
+ * connected (tried again once a minute) and the node list (every 10 minutes),
+ * both in light_core_maintain; the count and sessions of the nodes, the pins of
+ * the validators of the newest verified block, no_network from the ready
+ * sessions. When it needs a look for a header it says so (look_wanted).
+ * The loop calls it once per interval at least, so that a new validator is a pin
+ * and a lost session is noticed within the interval and not only at a header
+ * look, which an epoch with the validators' hint may leave for hours. */
+static int rs_maintain(void *u, nlcmd_upd_t *out)
+{
+    rsrc_t *s = u;
+
+    memset(out, 0, sizeof(*out));
+    if (!s->core_up) return 0;
+    if (light_core_maintain(&s->core) != 0) return rs_lost(s, out);
+    rs_nodes_changed(s, out);
     return 0;
 }
 
@@ -2324,7 +2633,7 @@ static int rs_reroot(void *u)
         return LIGHT_CORE_FAIL;
     }
     rc = light_core_reroot(&s->core);
-    if (rc == LIGHT_CORE_OK) rs_pinned_refresh(s);
+    if (rc == LIGHT_CORE_OK) (void)rs_pinned_refresh(s);
     return rc;
 }
 
@@ -2393,7 +2702,11 @@ static int rs_serve_wishes(void *u, int serve)
             /* an expired root is renewed by the loop, a locked client serves
              * nothing: neither says anything about this height */
             if (ready && got != NLSC_H_LOCKED && !s->core.expired) e->tries++;
-            e->none = got == NLSC_H_NOT_YET || e->tries >= LOOK_TRIES;
+            /* a height at or below the verified one exists: a node that says
+             * "not yet" to it is behind, which is one more try */
+            e->none = (got == NLSC_H_NOT_YET &&
+                       height > nls_latest_trusted(s->hub)) ||
+                      e->tries >= LOOK_TRIES;
             e->next_ns = now + (e->none ? LOOK_NONE_NS : LOOK_RETRY_NS);
         }
         pthread_mutex_unlock(&s->mu);
@@ -2465,6 +2778,7 @@ static rsrc_t *rsrc_make(const nlcmd_cfg_t *cfg, nlcmd_src_t *src)
     src->io.release = rio_release;
     src->open = rs_open;
     src->update = rs_update;
+    src->maintain = rs_maintain;
     src->reroot = rs_reroot;
     src->sessions = rs_sessions;
     src->interrupt = rs_interrupt;
@@ -2681,6 +2995,7 @@ nlcmd_rc_t nlcmd_consent_prepare(const nlcmd_cfg_t *cfg, const char *code,
     char                err[256];
     uint8_t             want_chain[32];
     int64_t             t0;
+    uint32_t            block_ms = 0;       /* 0: the pace is not known yet   */
 
     if (plan == NULL || cfg == NULL || code == NULL) return NLCMD_E_ARGS;
     memset(plan, 0, sizeof(*plan));
@@ -2718,7 +3033,16 @@ nlcmd_rc_t nlcmd_consent_prepare(const nlcmd_cfg_t *cfg, const char *code,
     {
         nlcmd_state_t cs;
         nlcmd_run_state(r, &cs);
-        in.tip = cs.last_block;
+        /* with one proof per epoch the last verified block can be an epoch
+         * old; the newest block the validators announced (never more than two
+         * epochs above the verified one) is what the chain is at. It is a
+         * hint, and it decides the expiry verdict here; the signing checks
+         * against the larger of this tip and the newest block the light store
+         * has verified (below), so the verified store can only make the
+         * verdict stricter, never looser */
+        in.tip = cs.newest_block > cs.last_block ? cs.newest_block
+                                                 : cs.last_block;
+        block_ms = cs.block_ms;
     }
     rc = nlcmd_consent_judge(&in);
     if (rc == NLCMD_OK) {
@@ -2730,9 +3054,7 @@ nlcmd_rc_t nlcmd_consent_prepare(const nlcmd_cfg_t *cfg, const char *code,
         snprintf(plan->owner_hex, sizeof(plan->owner_hex), "%s", req.owner_hex);
         plan->expiry = req.expiry;
         plan->tip = in.tip;
-        plan->valid_hours = (int64_t)((double)(req.expiry - in.tip) *
-                                      NLCMD_BLOCK_SECONDS / 3600.0);
-        if (plan->valid_hours < 1) plan->valid_hours = 1;
+        plan->valid_hours = nlcmd_valid_hours(req.expiry - in.tip, block_ms);
         snprintf(plan->address, sizeof(plan->address), "%s", chk.address);
         /* the key that was checked is the one the runtime holds */
         rc = load_node_key(cfg, &id);
@@ -2872,6 +3194,17 @@ static int tx_log_aside(const char *p, int (*let_go)(void))
     return moved;
 }
 
+/* stderr pointed at the log file `p`, every line written at once. freopen gives
+ * the stream a buffer of its own when it is a file, and the lines would wait in
+ * it until it is full or the next look: a program that ends hard would lose its
+ * last lines, which are the ones that tell why. */
+static int tx_log_to(const char *p)
+{
+    if (freopen(p, "a", stderr) == NULL) return -1;
+    (void)setvbuf(stderr, NULL, _IONBF, 0);
+    return 0;
+}
+
 /* stderr away from the log file: Windows renames no file that is open */
 static int tx_log_let_go(void)
 {
@@ -2893,7 +3226,7 @@ static void tx_log_look(const char *data_dir)
 
     if (p == NULL || g_msg == NULL || g_msg == stderr) { free(p); return; }
     (void)tx_log_aside(p, tx_log_let_go);
-    if (freopen(p, "a", stderr) == NULL)
+    if (tx_log_to(p) != 0)
         (void)freopen(NLCMD_LOG_NOWHERE, "a", stderr);
     free(p);
 }
@@ -2921,7 +3254,7 @@ static void tx_log_redirect(const char *data_dir)
     fflush(stderr);
     copy = dup(fileno(stderr));
     f = copy >= 0 ? fdopen(copy, "w") : NULL;
-    if (f != NULL && freopen(p, "a", stderr) != NULL) {
+    if (f != NULL && tx_log_to(p) == 0) {
         setvbuf(f, NULL, _IONBF, 0);
         g_msg = f;                    /* the user's stderr, as it was */
     } else if (f != NULL) {
@@ -2945,7 +3278,7 @@ void nlcmd_log_open(const char *data_dir)
     p = path_of(data_dir, NLCMD_LOG_FILE);
     if (p == NULL) return;
     (void)tx_log_aside(p, NULL);
-    if (freopen(p, "a", stderr) == NULL)
+    if (tx_log_to(p) != 0)
         (void)freopen(NLCMD_LOG_NOWHERE, "a", stderr);
     nowhere = fopen(NLCMD_LOG_NOWHERE, "w");
     if (nowhere != NULL) g_msg = nowhere;
@@ -3213,20 +3546,27 @@ int nlcmd_text_main(int argc, char **argv, _Atomic int *stop)
         if (code == NULL) { tx_usage(); free(args); return 2; }
         rc = nlcmd_consent_prepare(&cfg, code, &plan);
         if (rc == NLCMD_OK) {
-            char net_hex[65];
+            char net_hex[65], hours[64];
 
             hex_of(plan.chain32, 32, net_hex);
+            /* the time comes from the chain's measured pace; without it the
+             * block is named alone */
+            if (plan.valid_hours < 0) hours[0] = '\0';
+            else if (plan.valid_hours == 0)
+                snprintf(hours, sizeof(hours), " (less than an hour from now)");
+            else
+                snprintf(hours, sizeof(hours), " (about %lld hours from now)",
+                         (long long)plan.valid_hours);
             fprintf(stderr,
                 "Registration of this computer as a storage node\n"
                 "  owner:               %s\n"
                 "  network:             %s\n"
                 "  this computer's key: %s\n"
-                "  valid until:         block %llu (about %lld hours from "
-                "now)\n"
+                "  valid until:         block %llu%s\n"
                 "Sign only if you asked Nodus Connect for this code yourself: "
                 "the owner above will own this storage node.\n",
                 plan.owner_hex, net_hex, plan.node_fp_hex,
-                (unsigned long long)plan.expiry, (long long)plan.valid_hours);
+                (unsigned long long)plan.expiry, hours);
             if (!yes && !tx_ask_yes()) {
                 fprintf(stderr, "Nothing was signed.\n");
                 free(args);
@@ -3298,7 +3638,11 @@ int nlcmd_text_main(int argc, char **argv, _Atomic int *stop)
             if (s.periods_of)
                 printf("Recent periods held: %u of %u\n",
                        (unsigned)s.periods_held, (unsigned)s.periods_of);
-            if (s.last_block)
+            if (s.newest_block > s.last_block)
+                printf("Last block: %llu, %lld seconds ago\n",
+                       (unsigned long long)s.newest_block,
+                       (long long)(wall_unix() - s.newest_block_unix));
+            else if (s.last_block)
                 printf("Last verified block: %llu, %lld seconds ago\n",
                        (unsigned long long)s.last_block,
                        (long long)(wall_unix() - s.last_block_unix));

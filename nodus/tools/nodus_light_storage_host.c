@@ -225,8 +225,17 @@ nlsh_file_res_t nlsh_file_check(const nlsh_caps_t *caps, nls_t *hub,
             int member = 0;
             for (size_t i = 0; i < c->sa->set_h.n && !member; i++)
                 member = memcmp(c->sa->set_h.fp[i], sender_fp, 64) == 0;
-            if (member) nls_request_asker(hub, sender_fp, now_ns);
-            else r.code = NODUS_STFETCH_REF_NOT_MEMBER;
+            if (member) {
+                /* the same rule as below: only an asker without a status in
+                 * this context asks for a refresh; the others are remembered
+                 * for the next proof */
+                const nodus_sa_reg_t *g = nodus_sa_reg_of(c->sa, sender_fp);
+                const int none = !g || g->state == NODUS_SA_REG_UNKNOWN;
+                nls_request_asker(hub, sender_fp, now_ns, none ? c : NULL);
+                r.hand_to_hub = none;
+            } else {
+                r.code = NODUS_STFETCH_REF_NOT_MEMBER;
+            }
         }
         return r;
     }
@@ -249,8 +258,9 @@ nlsh_file_res_t nlsh_file_check(const nlsh_caps_t *caps, nls_t *hub,
             return r;
         }
     }
-    nls_request_asker(hub, sender_fp, now_ns);
-    /* 2. from a newer verified header until its proof, files are paused */
+    nls_request_asker(hub, sender_fp, now_ns, NULL);
+    /* 2. from a verified header of a newer epoch until its proof, files are
+     *    paused (one of the same epoch pauses nothing) */
     if (!nls_files_allowed(hub, c)) {
         r.code = NODUS_STFETCH_REF_UNKNOWN_SET;
         return r;
@@ -262,7 +272,10 @@ nlsh_file_res_t nlsh_file_check(const nlsh_caps_t *caps, nls_t *hub,
             r.code = NODUS_STFETCH_REF_UNKNOWN_SET;   /* "an asker whose
                                                        * status is not in the
                                                        * proof starts a
-                                                       * refresh"            */
+                                                       * refresh" (only while
+                                                       * `c` is still the
+                                                       * current context)    */
+            nls_request_asker(hub, sender_fp, now_ns, c);
             r.hand_to_hub = 1;
             return r;
         }
@@ -488,6 +501,7 @@ typedef struct {
     /* the status the peer announced on 0x40 */
     int      have_status;
     uint64_t height;
+    int64_t  status_ns;              /* when that answer arrived (monotonic) */
     int64_t  status_asked_ns;
     /* a probe held until its context comes */
     int      held;
@@ -556,6 +570,7 @@ struct nlsh {
     uint16_t          listen_port;    /* read once at start                   */
     const nls_ctx_t  *disk_ctx;       /* the context the disk work ran for    */
     int               disk_error;     /* a write failed                       */
+    int64_t           disk_error_ns;  /* when disk_error went from 0 to 1     */
     int               closed;         /* the host was closed (close_host)     */
     nlsf_t           *files;          /* the assigned files (point 5)         */
     nlsb_t           *fresh;          /* the fresh blocks (point 6)           */
@@ -743,10 +758,64 @@ static bool reach_is_checker(void *ctx, const char *id) {
     return e && e->pin;
 }
 
-/* The asker's own height: the latest verified header. */
+uint64_t nlsh_reach_height_of(uint64_t latest_trusted, uint64_t announced,
+                              uint64_t epoch_length) {
+    const uint64_t cap = latest_trusted + 2u * epoch_length;
+    uint64_t v = announced < cap ? announced : cap;
+    return v > latest_trusted ? v : latest_trusted;
+}
+
+/* The asker's own height: the latest verified header, or what the validators
+ * announce when that is higher (at most two epochs above it): the bound of a
+ * pending record of the reach module then moves on inside an epoch without a
+ * header check. A hint only (decision 2026-12-25). */
+static uint64_t own_height(const nlsh_t *h) {
+    uint64_t a = 0;
+    const uint64_t latest = nls_latest_trusted(h->p.hub);
+    if (!nls_announced(h->p.hub, &a, NULL)) return latest;
+    return nlsh_reach_height_of(latest, a, h->p.epoch_length);
+}
+
 static uint64_t reach_height(void *ctx) {
-    const nlsh_t *h = ctx;
-    return nls_latest_trusted(h->p.hub);
+    return own_height((const nlsh_t *)ctx);
+}
+
+static int cmp_u64(const void *a, const void *b) {
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+uint64_t nlsh_announced_height(const nlsh_ann_peer_t *peers, size_t n,
+                               int64_t now_ns, int64_t *newest_ns) {
+    uint64_t hs[NLSH_PEERS_MAX];
+    size_t m = 0;
+    if (newest_ns) *newest_ns = -1;
+    for (size_t i = 0; peers && i < n; i++) {
+        if (!peers[i].have) continue;
+        if (newest_ns && peers[i].answered_ns > *newest_ns)
+            *newest_ns = peers[i].answered_ns;
+        if (now_ns - peers[i].answered_ns <= NLSH_STATUS_FRESH_NS &&
+            m < NLSH_PEERS_MAX)
+            hs[m++] = peers[i].height;
+    }
+    if (m == 0) return 0;
+    qsort(hs, m, sizeof(hs[0]), cmp_u64);
+    return hs[(m - 1) / 2];                    /* the lower median            */
+}
+
+int64_t nlsh_status_ask_gap_ns(int have_status, uint64_t peer_height,
+                               uint64_t own_height_v, uint64_t epoch_length) {
+    const uint64_t committed = have_status && peer_height > 0 ? peer_height - 1 : 0;
+    uint64_t to;
+    if (!have_status || !epoch_length) return NLSH_STATUS_ASK_NS;
+    /* the next multiple of E above the announced height: the blocks that are
+     * still to come before the epoch the chain thread acts on begins */
+    to = (peer_height / epoch_length + 1) * epoch_length - peer_height;
+    if (to <= NLSH_STATUS_NEAR_BLOCKS) return NLSH_STATUS_ASK_NEAR_NS;
+    if (committed / epoch_length < own_height_v / epoch_length)
+        return NLSH_STATUS_ASK_NS;                  /* behind: as before        */
+    return to <= NLSH_STATUS_SOON_BLOCKS ? NLSH_STATUS_ASK_SOON_NS
+                                         : NLSH_STATUS_ASK_IN_EPOCH_NS;
 }
 
 /* ── the peer table ──────────────────────────────────────────────────── */
@@ -913,6 +982,7 @@ static void r_recv_40(void *ctx, cmt_p2p_peer_t *src, uint8_t ch_id,
         if (m.height >= 0) {
             p->height = (uint64_t)m.height;
             p->have_status = 1;
+            p->status_ns = h->p.embed.mono_ns(h->p.embed.user);
         }
         if (h->fresh) {
             cmt_bsync_msg_release(&m);
@@ -1197,12 +1267,14 @@ static void serve_file(nlsh_t *h, peer_t *p, const nodus_stfetch_req_t *req,
     size_t al = 0;
     nodus_stfetch_code_t c;
     r = nlsh_file_check(&h->caps, h->p.hub, h->cur, req, p->fp, now);
+    if (r.hand_to_hub) h->st.askers_handed++;   /* the hub has it (above)     */
     if (r.act == NLSH_FILE_DROP) return;
     if (r.act == NLSH_FILE_REFUSE) {
         send_fetch_refusal(h, p->id, req, r.code);
         return;
     }
-    /* the last look before the read: a newer verified header pauses files */
+    /* the last look before the read: a verified header of a newer epoch pauses
+     * files */
     if (!nls_files_allowed(h->p.hub, h->cur)) {
         send_fetch_refusal(h, p->id, req, NODUS_STFETCH_REF_UNKNOWN_SET);
         return;
@@ -1618,22 +1690,46 @@ static void refresh_view(nlsh_t *h) {
     }
 }
 
+/* The validators and pins are asked for their height; the answers are the hint of
+ * the chain's height. How often: nlsh_status_ask_gap_ns (once a minute inside an
+ * epoch, every 10 s and then every 2 s before the next one begins). */
 static void status_asks(nlsh_t *h, int64_t now) {
     const uint64_t E = h->p.epoch_length;
-    const uint64_t mine = E ? nls_latest_trusted(h->p.hub) / E : 0;
+    const uint64_t mine = own_height(h);
     for (size_t i = 0; i < NLSH_PEERS_MAX; i++) {
         peer_t *p = &h->peers[i];
         const ent_t *e;
-        uint64_t committed;
         if (!p->used) continue;
         e = snap_find_id(h, p->id);
         if (!e || !e->pin) continue;
-        committed = p->have_status && p->height > 0 ? p->height - 1 : 0;
-        /* known to be in this node's epoch: left alone until it ends */
-        if (p->have_status && E && committed / E >= mine) continue;
-        if (now - p->status_asked_ns < NLSH_STATUS_ASK_NS) continue;
+        if (now - p->status_asked_ns <
+            nlsh_status_ask_gap_ns(p->have_status, p->height, mine, E))
+            continue;
         ask_status(h, p, now);
     }
+}
+
+/* The height the connected validators and pins announce, handed to the hub for
+ * the chain thread. Nothing is handed over while no answer is fresh: the hub
+ * keeps its value and its stamp, so that the silence of the validators shows. */
+static void announce_note(nlsh_t *h, int64_t now) {
+    nlsh_ann_peer_t v[NLSH_PEERS_MAX];
+    size_t n = 0;
+    int64_t newest = -1;
+    uint64_t med;
+    for (size_t i = 0; i < NLSH_PEERS_MAX; i++) {
+        const peer_t *p = &h->peers[i];
+        const ent_t *e;
+        if (!p->used || !p->have_status) continue;
+        e = snap_find_id(h, p->id);
+        if (!e || !e->pin) continue;
+        v[n].have = 1;
+        v[n].height = p->height;
+        v[n].answered_ns = p->status_ns;
+        n++;
+    }
+    med = nlsh_announced_height(v, n, now, &newest);
+    if (med) nls_note_announced(h->p.hub, med, newest);
 }
 
 /* "3 of 7" for `status`: the files on disk against the retention window. */
@@ -1656,7 +1752,7 @@ static void count_disk(nlsh_t *h) {
  * partial file it left goes with the complete ones; the open one, if any, is
  * passed as busy all the same. A failed delete is logged and
  * stops nothing; a failed WRITE (the files module) stops building until the
- * next context, which is the next try. */
+ * next context or for NLSH_DISK_RETRY_NS (nlsh_poll), whichever comes first. */
 static void maintain_disk(nlsh_t *h) {
     unsigned deleted = 0;
     uint64_t busy[1];
@@ -1695,19 +1791,36 @@ static void close_host(nlsh_t *h) {
     for (size_t i = 0; i < NLSH_PEERS_MAX; i++) memset(&h->peers[i], 0, sizeof(h->peers[i]));
 }
 
+/* A write error stops building (5.10). The time is stamped when the flag goes
+ * from 0 to 1 only: the files module reports the same error on every pass until
+ * it is cleared, and a stamp that moved with it would never run out. */
+static void disk_error_set(nlsh_t *h, int64_t now) {
+    if (h->disk_error) return;
+    h->disk_error = 1;
+    h->disk_error_ns = now;
+}
+
+/* The next context, or NLSH_DISK_RETRY_NS after the error: the files module's
+ * own flag goes with the host's. */
+static void disk_error_clear(nlsh_t *h) {
+    h->disk_error = 0;
+    if (h->files) nlsf_clear_error(h->files);
+}
+
 void nlsh_poll(nlsh_t *h, int timeout_ms) {
     nls_status_t st;
     nlsh_decide_in_t in;
     int64_t now;
     if (!h || !h->host_started || h->closed) return;
     refresh_view(h);
-    /* "the next context tries again": the write error goes BEFORE the caps of
-     * this pass are decided. With it they allow no deletion, and on a full
-     * disk the deletion of what is not assigned any more is what makes room. */
-    if (h->cur && h->cur != h->disk_ctx) {
-        h->disk_error = 0;
-        if (h->files) nlsf_clear_error(h->files);
-    }
+    /* "the next context tries again", or a minute after the error (a context
+     * comes once per epoch): the write error goes BEFORE the caps of this pass
+     * are decided. With it they allow no deletion, and on a full disk the
+     * deletion of what is not assigned any more is what makes room. */
+    if (h->disk_error &&
+        h->p.embed.mono_ns(h->p.embed.user) - h->disk_error_ns >= NLSH_DISK_RETRY_NS)
+        disk_error_clear(h);
+    if (h->cur && h->cur != h->disk_ctx) disk_error_clear(h);
     nls_status_get(h->p.hub, &st);
     memset(&in, 0, sizeof(in));
     in.state = st.state;
@@ -1735,6 +1848,7 @@ void nlsh_poll(nlsh_t *h, int timeout_ms) {
     poll_held(h, now);
     poll_pending(h, now);
     status_asks(h, now);
+    announce_note(h, now);
     /* the fresh blocks BEFORE the assigned files: both write seg-k.dat.tmp, and
      * the files module lets go of a k in the pass in which it is claimed */
     if (h->fresh) {
@@ -1749,7 +1863,8 @@ void nlsh_poll(nlsh_t *h, int timeout_ms) {
     if (h->files) {
         nlsf_stats_t fs;
         nlsf_poll(h->files, h->caps.build, now);
-        if (nlsf_write_error(h->files)) h->disk_error = 1;  /* 5.10: stops building */
+        if (nlsf_write_error(h->files))                     /* 5.10: stops building */
+            disk_error_set(h, h->p.embed.mono_ns(h->p.embed.user));
         nlsf_stats(h->files, &fs);
         if (fs.files_done != h->files_seen) {      /* a file was completed: */
             h->files_seen = fs.files_done;         /* "3 of 7" is counted again */
@@ -1805,13 +1920,17 @@ static int fb_light_block(void *u, uint64_t height, uint8_t **bytes, size_t *len
     return h->p.embed.light_block(h->p.embed.user, height, bytes, len);
 }
 
-/* a write that failed stops building until the next context (5.10); what the
- * database refused stops the module itself */
+/* a write that failed stops building until the next context or a minute later
+ * (5.10); what the database refused stops the module itself */
 static void fb_report(void *u, nlsb_rep_t what, uint64_t height) {
     nlsh_t *h = u;
     (void)height;
     if (what == NLSB_REP_SPAN_WRITE || what == NLSB_REP_BUILD_IO)
-        h->disk_error = 1;
+        disk_error_set(h, h->p.embed.mono_ns(h->p.embed.user));
+}
+
+void nlsh_test_disk_error(nlsh_t *h) {
+    if (h) disk_error_set(h, h->p.embed.mono_ns(h->p.embed.user));
 }
 
 static bool host_claimed(void *ctx, uint64_t k) {

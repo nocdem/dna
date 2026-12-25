@@ -64,9 +64,11 @@
 #      assigned old segments over 0x73 while it cannot connect to the other two
 #      holders: every piece comes from the light node (node 6's log names the
 #      giver, the light node's sockets sent the bytes), byte-equal files.
-#   7  node 7 (a validator, not yet a storage member) stops and leaves the
-#      validator set (Rule N, three epochs); the light node keeps its context
-#      and its next verdict stays OK.
+#   7  node 7 (a validator, not yet a storage member, and one of the nodes the
+#      light node asks) stops and leaves the validator set (Rule N, three epochs);
+#      the state proof of the first epoch with node 7 switched off still comes in
+#      time (storage.log, and the light node is OK in all reports of that epoch),
+#      and the light node goes on after the change of the set.
 #   8  restarts: (b) stopped while a span of fresh blocks is being written
 #      (numbers: records before the stop and after the start; the file must
 #      not be thrown away), (d) SIGKILL, (e) all seven nodes stopped and
@@ -117,6 +119,18 @@
 #      dial is only measured) ... its dials failed", every report still carries 1,
 #      every member is paid its exact share and fail_streak stays 0; the light node's
 #      own status says closed, and open once the port is open again.
+#  21  (only with --steps 21, on a chain in which the light node is a member) one
+#      state proof per epoch: over three epochs with a block every few seconds and
+#      over one boundary without any transaction (a block a minute, so about 15
+#      minutes) storage.log says exactly one proof because of the new epoch, at most
+#      one more for another reason, and at most three looks for a header per epoch;
+#      the light node is OK in ALL the reports of the epoch that began on the idle
+#      chain (the validators whose slot comes first probe at tip H + 2 and wait ten
+#      seconds, so the proof must be taken within seconds of block H, not a minute
+#      later);
+#      block_ms in the status file is measured. It does not measure the seconds
+#      between block H + 2 and the proof: it shows that no probe of the epoch
+#      was lost for want of a context.
 #  18  (only with --steps 18) SIGKILL while a segment is being built from fresh
 #      blocks (its seg-k.dat.tmp is growing): the partial file is kept and never
 #      shrinks after the restart, the segment is ready before its publication,
@@ -353,7 +367,10 @@ NODE_ARGS=()
 for _n in $(seq 1 "$N"); do
     NODE_ARGS+=(--node "$(stagef_node_ip "$_n"):$(stagef_tcp_port "$_n"):$(fp_lc "$(node_keys "$_n")")")
 done
-LOCAL=(--local-test --bind "$LIP" --listen "$LPORT" --dial-source "$LIP" --update-every 60)
+# No --update-every: since the decision 2026-12-25 (one proof per epoch) the light
+# node looks for a header and takes a proof by its own rule (a new epoch announced
+# by the validators), and that is what runs here.
+LOCAL=(--local-test --bind "$LIP" --listen "$LPORT" --dial-source "$LIP")
 lt()  { local sub="$1"; shift; "$LIGHT" storage "$sub" --data "$LDIR" --chain-id "$CHAIN_HEX" "$@"; }
 LRC=0; LOUT=""
 lt_rc() {      # lt_rc LOGNAME SUB ARGS... — output to $LOGD/LOGNAME, rc in LRC
@@ -481,7 +498,7 @@ step1() {
     # blocked listener: the checkers dial the address they SAW (the dial source .2) but the
     # listener is on .3 — nobody answers there (no root needed)
     lt_rc check_blocked lt check "${NODE_ARGS[@]}" --local-test --bind 127.0.0.3 --listen "$LPORT" \
-        --dial-source "$LIP" --update-every 60
+        --dial-source "$LIP"
     [ "$LRC" = 3 ] || die "1: check with the listener on the wrong address exited $LRC, expected 3 (not reachable)"
     ok "1: check with a blocked listener: exit 3, \"cannot be reached\""
     sleep 62                                   # a checker answers a stranger once in 60 s
@@ -756,14 +773,25 @@ val_status() { sq 1 "SELECT status FROM validators WHERE lower(hex(pubkey)) = '$
 step7() {
     STEPS_RUN="$STEPS_RUN 7"
     LIGHT_NEEDED=1
-    local n=7 a b v pk
+    local n=7 a b v pk hd
     [ -z "$(registry_row 1 "$(fp_lc "$(node_keys 7)")")" ] || die "7: node7 is already a storage member"
     pk=$(xxd -p -c 999999 "$(node_keys 7)/nodus.pk")
     a=$(sq 1 "SELECT COUNT(*) FROM validators WHERE status = 0;")
     wait_tip $(( ($(tip_of 1) / E + 1) * E + 1 ))
     stagef_stop_node 7 TERM || die "stopping node7 failed"
+    hd=$(( ($(tip_of 1) / E + 1) * E ))
     b=$(( ($(tip_of 1) / E + 3) * E + E ))
     info "7: node7 stopped at tip $(tip_of 1); Rule N retires it at the second missed boundary, cometbft drops it one epoch later (~$b)"
+    # node7 is one of the nodes the light node asks: with it switched off the proof
+    # of the next epoch must still be waited for and come in time
+    # (its reports are committed in the epoch after it and dropped at the end of that)
+    wait_tip $(( hd + E + E / 2 + 1 ))
+    [ "$(tip_of 1)" -lt $(( hd + 2 * E )) ] || die "7: the report window of $hd closed before it could be read (tip $(tip_of 1))"
+    proofs_of "$hd"
+    [ "$PR_NEW" -ge 1 ] || die "7: no state proof for epoch $hd, the first one with node7 switched off"
+    bits_ok "$hd" || die "7: no committed report for epoch $hd"
+    [ "$REP_Y" = "$REP_I" ] || die "7: epoch $hd, node7 switched off: the light node's bit is set by $REP_Y of $REP_I seats, expected all of them"
+    ok "7: epoch $hd, the first one with node7 switched off: $PR_NEW proof because the epoch is new, the light node is OK in $REP_Y of $REP_I reports"
     wait_cond "node7 AUTO_RETIRED" $(( 4 * E )) 'test "$(val_status "$pk")" = 3'
     wait_tip $(( $(tip_of 1) / E * E + E + 2 ))
     v=$(sq 1 "SELECT COUNT(*) FROM validators WHERE status = 0;")
@@ -803,6 +831,7 @@ step8() {
         missing "8b: no span-*.tmp file was open when the step looked (the span is complete between periods) — run --steps 8 at a height inside a period"
     fi
     # (e) all seven nodes stopped and started while it runs
+    LB_NB0=$(skv newest_block); LB_NB0=${LB_NB0:-0}
     stop_all_nodes
     sleep 20
     light_alive || die "8e: the light node ended when the nodes stopped (it must keep trying)"
@@ -818,10 +847,15 @@ step8() {
     ok "8f: started with no node running: it does not end and \`status\` says so"
     start_all_nodes
     wait_cond "8e/8f: the light node works again with the nodes back" $(( 4 * E )) light_back
-    ok "8e/8f: the nodes are back: the light node verifies blocks again (last block $(skv last_block)), no_network=$(skv no_network)"
+    ok "8e/8f: the nodes are back: the light node hears of new blocks again (newest block $(skv newest_block), last verified $(skv last_block)), no_network=$(skv no_network)"
     info "8a (a download interrupted) is step 15, 8c (a segment build interrupted) is step 18; both run by name only"
 }
-light_back() { light_ready && [ "$(skv no_network)" = 0 ] && [ "$(skv last_block)" -ge "$(tip_of 1)" ] 2>/dev/null; }
+# The nodes are back: no network trouble, and the newest block the validators
+# announce is above the one it knew when they stopped. (Before the decision of
+# 2026-12-25 the VERIFIED block followed the tip at every header; it is verified
+# once per epoch now, so it lags the tip by up to an epoch.)
+LB_NB0=0
+light_back() { light_ready && [ "$(skv no_network)" = 0 ] && [ "$(skv newest_block)" -gt "$LB_NB0" ] 2>/dev/null; }
 
 step10() {
     STEPS_RUN="$STEPS_RUN 10"
@@ -1223,6 +1257,53 @@ step20() {
     ok "20: the light node itself says closed, and open again after the port opened"
 }
 
+# step 21: the proofs of epoch H in storage.log: PR_NEW because the epoch is new
+# (its header, or a validator that asks about it first), PR_ALL for any reason
+proofs_of() {
+    local l="state proof verified: epoch $1, block [0-9]*, because of"
+    PR_ALL=$(grep -c "$l" "$LDIR/storage.log" || true)
+    PR_NEW=$(grep -cE "$l (a new epoch|a validator asks about a new epoch)" "$LDIR/storage.log" || true)
+}
+looks_now() { grep -c "looked for a header:" "$LDIR/storage.log" || true; }
+
+step21() {
+    STEPS_RUN="$STEPS_RUN 21"
+    LIGHT_NEEDED=1
+    local H0 H i l0 l1 t last since
+    wait_cond "the light node has a verified context" $(( 2 * E )) light_ready
+    H0=$(next_boundary); [ $(( H0 - $(tip_of 1) )) -ge 5 ] || H0=$(( H0 + E ))
+    wait_tip $(( H0 - 3 ))
+    l0=$(looks_now)
+    for i in 0 1 2; do
+        H=$(( H0 + i * E ))
+        wait_tip $(( H + E - 3 ))
+        proofs_of "$H"
+        [ "$PR_NEW" = 1 ] && [ "$PR_ALL" -le 2 ] || die "21: epoch $H: $PR_NEW proofs because the epoch is new, $PR_ALL in all; expected 1 and at most 2"
+    done
+    l1=$(looks_now)
+    [ $(( l1 - l0 )) -le 9 ] || die "21: $(( l1 - l0 )) looks for a header in three epochs, expected at most 9"
+    ok "21: three epochs ($H0 to $H) with a block every few seconds: one proof each for the new epoch, $(( l1 - l0 )) looks for a header"
+    # nobody sends a transaction: the chain makes a block a minute by itself
+    H=$(( H + E )); l0=$(looks_now); last=$(tip_of 1); since=$(date +%s)
+    info "21: idle from tip $last to $(( H + 5 ))"
+    while [ "$(tip_of 1)" -lt $(( H + 5 )) ]; do
+        light_alive || die "21: the light node is not running"
+        t=$(tip_of 1)
+        if [ "$t" != "$last" ]; then last=$t; since=$(date +%s); fi
+        [ $(( $(date +%s) - since )) -lt 200 ] || die "21: the idle chain stands at $last"
+        sleep 5
+    done
+    proofs_of "$H"; l1=$(looks_now)
+    [ "$PR_NEW" = 1 ] && [ "$PR_ALL" -le 2 ] || die "21: idle chain, epoch $H: $PR_NEW proofs because the epoch is new, $PR_ALL in all; expected 1 and at most 2"
+    [ $(( l1 - l0 )) -le 3 ] || die "21: idle chain: $(( l1 - l0 )) looks for a header, expected at most 3"
+    [ "$(skv block_ms)" -gt 0 ] || die "21: the pace of the chain is not measured (block_ms=$(skv block_ms))"
+    ok "21: idle chain, epoch $H: one proof for the new epoch, $PR_ALL in all, $(( l1 - l0 )) looks for a header, block_ms=$(skv block_ms)"
+    wait_tip $(( H + E + E / 2 + 1 ))
+    bits_ok "$H" || die "21: no committed report for epoch $H"
+    [ "$REP_Y" = "$REP_I" ] || die "21: epoch $H, begun on the idle chain: the light node's bit is set by $REP_Y of $REP_I seats, expected all of them"
+    ok "21: epoch $H, begun on the idle chain: the light node is OK in $REP_Y of $REP_I reports (all)"
+}
+
 join_node7() {       # node 7 becomes the fifth storage member (once)
     local fp7; fp7=$(fp_lc "$(node_keys 7)")
     if [ -z "$(registry_row 1 "$fp7")" ]; then claim_leaf "$(node_keys 7)" 7; register_node 7; fi
@@ -1405,7 +1486,7 @@ else
     # the downloader starts with `run`, before the node is in a frozen set (plan 5.6)
     if [ -d "$LDIR/identity" ] && ! light_alive 2>/dev/null; then start_light; fi
     for s in 2 3 4 5 6 7 8 10 11 12; do want "$s" && "step$s"; done
-    [ -n "$STEPS" ] || missing "9, 15 to 20 run by name only (--steps): hours of blocks, a delayed link, or a chain of their own"
+    [ -n "$STEPS" ] || missing "9, 15 to 21 run by name only (--steps): hours of blocks, a delayed link, or a chain of their own"
     want 13 && step13
     want 14 && step14
     if [[ ",$STEPS," == *",15,"* ]]; then step15; fi      # only by name: it needs a delayed link
@@ -1413,6 +1494,7 @@ else
     if [[ ",$STEPS," == *",16b,"* ]]; then STEPS_RUN="$STEPS_RUN 16b"; step16b; fi
     if [[ ",$STEPS," == *",17,"* ]]; then step17; fi      #   condition, before the exit of step 13
     if [[ ",$STEPS," == *",20,"* ]]; then step20; fi      # only by name: the build without it
+    if [[ ",$STEPS," == *",21,"* ]]; then step21; fi      # only by name: a quarter of an hour idle
     if [[ ",$STEPS," == *",18,"* ]]; then step18; fi
     if [[ ",$STEPS," == *",9,"* ]]; then step9; fi        # hours: nine segments must exist
     if [[ ",$STEPS," == *",19,"* ]]; then step19; fi      # the light node leaves: the last one

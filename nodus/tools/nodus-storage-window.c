@@ -2460,6 +2460,7 @@ static void sample_node(nsv_facts_t *f)
     f->run.files_held = f->run.files_assigned = 54;
     f->run.last_block = 1436118;
     f->run.last_block_unix = f->now - 40;
+    f->run.block_ms = 4700;        /* the sample pace: the times on the screens */
 }
 
 static const char *sample_facts(int i, nsv_facts_t *f)

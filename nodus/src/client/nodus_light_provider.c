@@ -120,6 +120,7 @@ static int lp_light_block(void *ctx, int64_t height,
     if (rc != 0) {
         QGP_LOG_DEBUG(LOG_TAG, "light_block h=%lld: rc=%d node=%d",
                       (long long)height, rc, server_err);
+        if (server_err == NODUS_ERR_HEIGHT_TOO_HIGH) p->too_high = height;
         return nodus_light_provider_map_error(rc, server_err, err);
     }
 

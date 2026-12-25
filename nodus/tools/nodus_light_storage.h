@@ -43,11 +43,16 @@
  *     one height: the current one stays and the counter `conflicts` rises).
  *   - nls_note_trusted() only RAISES the latest trusted height. A header
  *     the light client verified for a height below it changes nothing.
- *   - nls_files_allowed(hub, ctx) is true only while the latest trusted
- *     height is not above the context's header height: from a newer
- *     verified header until its proof, files (channel 0x73) are paused and
- *     probes (0x72) are not. The deletion decision (nls_next_delete) reads
- *     the same number at the moment of each call.
+ *   - nls_files_allowed(hub, ctx) is true while the epoch of the latest
+ *     trusted height is not above the context's epoch (boundary_of(latest
+ *     trusted) <= the context's boundary, boundary_of(x) = ((x - 1) / E) * E):
+ *     a newer verified header of the SAME epoch does not pause anything,
+ *     because everything the answers and the deletion decide from (set(H), the
+ *     hold list, the published list, the probe lists) changes at a boundary
+ *     only. From a verified header of a NEWER epoch until its context, files
+ *     (channel 0x73) are paused and probes (0x72) are not. The deletion
+ *     decision (nls_next_delete) reads the same rule at the moment of each
+ *     call.
  *  A context is counted by its users and freed by the last one: the chain
  *  thread's creating reference is handed to nls_publish; the host thread
  *  takes one with nls_acquire and gives it back with nls_ctx_release; the
@@ -57,12 +62,21 @@
  * ── REQUESTS FROM THE HOST THREAD TO THE CHAIN THREAD ────────────────────
  *   epoch   a probe names an epoch (its boundary H) that no context covers
  *           yet: nls_request_epoch / nls_epoch_wanted.
- *   asker   a peer asked for a file and its status is not in the present
- *           proof: nls_request_asker. The chain thread asks for at most 127
- *           of them per proof (nls_askers_pick), the others in later
+ *   asker   a peer asked for a file and the host found no status of it in the
+ *           present context: nls_request_asker. The chain thread asks for at
+ *           most 127 of them per proof (nls_askers_pick), the others in later
  *           refreshes; the table holds at most NLS_ASKERS_MAX entries
- *           (the oldest is dropped when it is full) and forgets an asker
- *           that has not asked within the age the caller names.
+ *           (the oldest is dropped when it is full). An entry is counted in
+ *           epochs, not in minutes: it remembers the epoch of the current
+ *           context at its last request and is forgotten when it asked
+ *           neither in the current epoch nor in the one before.
+ *   announced   the host thread's hint of the height of the chain (the lower
+ *           median of what the connected validators announce on 0x40):
+ *           nls_note_announced. It decides WHEN the chain thread asks for the
+ *           proof of a new epoch or looks for a header, what the reach module
+ *           takes as this node's height (at most two epochs above the verified
+ *           one), what is shown, and whether a consent is called expired;
+ *           nothing is trusted from it.
  *   light block   the downloader needs one light block (the validator set of
  *           the last height of a period, plan 5.6 step 5) that the light
  *           store does not hold: nls_lb_request; the chain thread fetches
@@ -185,6 +199,19 @@ uint64_t nls_latest_trusted(nls_t *hub);
 /** 1 while files may be served from `c` at this moment (see above). */
 int nls_files_allowed(nls_t *hub, const nls_ctx_t *c);
 
+/** The first block of the epoch that block `x` belongs to, ((x - 1) / E) * E
+ *  for x >= 1, 0 for 0. The epoch of a header height and the boundary of the
+ *  context that was proven for it are the same number. */
+uint64_t nls_boundary_of(uint64_t x, uint64_t epoch_length);
+
+/** The host thread's hint of the chain's height (see above). `height` 0 and
+ *  `newest_ns` < 0 leave the stored value alone: the stamp (the monotonic time of
+ *  the newest status answer the height was computed from) only rises. */
+void nls_note_announced(nls_t *hub, uint64_t height, int64_t newest_ns);
+/** @return 1 and the height and the stamp when a status answer was ever
+ *  noted, else 0 (the outputs are not written). */
+int nls_announced(nls_t *hub, uint64_t *height, int64_t *newest_ns);
+
 /** 1 when nobody holds the hub's mutex right now (a try-lock). */
 int nls_idle(nls_t *hub);
 
@@ -202,25 +229,34 @@ void nls_request_epoch(nls_t *hub, uint64_t epoch);
  *  A context covers it when its boundary is >= it. */
 uint64_t nls_epoch_wanted(nls_t *hub);
 
-/** Remember that `fp` asked for a file at `now_ns`. The host thread hands over
- *  only members of the current frozen set (plan 5.9: membership is checked
- *  before the status), so the table holds at most a set's 1024 keys and no
- *  stranger can push a member out. */
-void nls_request_asker(nls_t *hub, const uint8_t fp[64], int64_t now_ns);
-/** Entries that asked within `max_age_ns` of `now_ns` and were never put in
- *  a proof (the "unknown asker" of plan 5.2). `me` (this node's own key,
+/** Remember that `fp` asked for a file at `now_ns`, in the epoch of the
+ *  current context (0 before the first one). The host thread hands over only
+ *  members of the current frozen set (plan 5.9: membership is checked before
+ *  the status), so the table holds at most a set's 1024 keys and no stranger
+ *  can push a member out. `no_status_in` is the context in which the host found
+ *  NO status of this asker (nlsh_file_res_t.hand_to_hub), or NULL: only then,
+ *  and only while that context is still the hub's current one (a mark against
+ *  an older one would cause a refresh for nothing), does the entry cause a
+ *  refresh, until a published proof carries its row. It is ignored for an asker
+ *  whose tries are used up (nls_askers_left_out) until the next epoch. NULL only
+ *  remembers the asker, so that the next proof carries it. */
+void nls_request_asker(nls_t *hub, const uint8_t fp[64], int64_t now_ns,
+                       const nls_ctx_t *no_status_in);
+/** Entries that are unserved (the "unknown asker" of plan 5.2) and were
+ *  asked in the current epoch or the one before. `me` (this node's own key,
  *  never an asker) is not counted; NULL counts everything. */
-size_t nls_askers_unserved(nls_t *hub, int64_t now_ns, int64_t max_age_ns,
-                           const uint8_t me[64]);
-/** Up to `cap` fingerprints for the next proof, those never included first,
- *  then the one left out longest. Entries older than `max_age_ns` are dropped
- *  first. Not returned: `me`. Nothing is marked: a proof that fails has served
- *  nobody. @return the count. */
-size_t nls_askers_pick(nls_t *hub, int64_t now_ns, int64_t max_age_ns,
-                       const uint8_t me[64], uint8_t (*out)[64], size_t cap);
+size_t nls_askers_unserved(nls_t *hub, const uint8_t me[64]);
+/** Up to `cap` fingerprints for the next proof: the unserved first (those never
+ *  included first, then the one left out longest), then the others the same
+ *  way. Entries that asked neither in the current epoch nor in the one before are
+ *  dropped first. Not returned: `me`. Nothing is marked: a proof that fails has
+ *  served nobody. @return the count. */
+size_t nls_askers_pick(nls_t *hub, const uint8_t me[64], uint8_t (*out)[64],
+                       size_t cap);
 /** CHOSEN: refreshes in a row that may leave one asker's row out before it
  *  counts as included all the same: more nodes than one are asked (every
- *  refresh starts at the next one), and none can keep the refreshes going. */
+ *  refresh starts at the next one), and none can keep the refreshes going.
+ *  After them the asker causes no refresh again before the next epoch. */
 #define NLS_ASKER_TRIES    4u
 /** The proof with these fingerprints was verified and published, and the node
  *  that gave it left THEIR rows out: they stay "never included", so that the

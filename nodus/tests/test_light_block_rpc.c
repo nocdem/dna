@@ -1292,6 +1292,7 @@ static int t_client_net(void)
 
     /* through the provider: decodes, header height as asked */
     memset(&perr, 0x7F, sizeof(perr));
+    CHECK(p.too_high == 0, "no node has answered \"too high\" yet");
     CHECK(t.light_block(t.ctx, 2, buf, &perr) == CMT_OK &&
           perr.code == CMT_LIGHT_PROVIDER_ERR_NONE &&
           buf->lb.signed_header != NULL &&
@@ -1306,6 +1307,7 @@ static int t_client_net(void)
     CHECK(t.light_block(t.ctx, 5, buf, &perr) == CMT_REJECT &&
           perr.code == CMT_LIGHT_PROVIDER_ERR_HEIGHT_TOO_HIGH,
           "provider h=5: HEIGHT_TOO_HIGH");
+    CHECK(p.too_high == 5, "and the provider keeps that height");
 
     /* a reply for another height than asked: refused (http.go:70-74) */
     atomic_store(&node.skew_h, 3);

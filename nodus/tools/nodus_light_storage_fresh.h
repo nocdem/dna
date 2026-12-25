@@ -87,9 +87,17 @@
  *         store has no header at `high` (the row says "not there") the file
  *         is discarded: nothing binds its blocks.
  *     An index is closed before anything is opened, deleted or accepted.
- *  3. one span per E blocks: when the newest context's header T is at least
- *     E above the highest complete height c (nodus_spool_complete_to over the
- *     spool of kP, k the newest published segment), a span (c, T] is opened;
+ *  3. one span per epoch: when T, the header of the newest context, is above
+ *     the highest complete height c and the epoch of T starts at or above c
+ *     (T > c and boundary_of(T) >= c, boundary_of(x) = ((x - 1) / E) * E; c is
+ *     nodus_spool_complete_to over the spool of kP, k the newest published
+ *     segment), a span (c, T] is opened. With one context per epoch T lies a few
+ *     blocks after the boundary, sometimes fewer than the T before it, so T - c
+ *     can be a little under E and "E above" would wait a whole epoch; and when c
+ *     is a multiple of E (the span before ended at the last block of its epoch)
+ *     the first context of the next epoch has boundary_of(T) = c and opens one.
+ *     A second context of the same epoch opens nothing: its boundary_of(T') is
+ *     below the c the span before left (T' >= c + E is contained in the rule);
  *     T is the header h + 1 of the context, so T - kP <= P + 2E =
  *     NODUS_SPAN_MAX_BLOCKS always. A first start starts at kP.
  *  4. peers: the rows list the connected peers that may hold blocks; this
@@ -192,6 +200,12 @@ extern "C" {
  *  given up for the same reason. Ten minutes is about 128 blocks of the chain (4.7 s a
  *  block, plan section 1) and many times the 15 s a request may take. */
 #define NLSB_LOST_NS          (600LL * 1000000000LL)
+/** CHOSEN: a write error stops the work until the next context, or until this
+ *  long after the error, whichever comes first. A context comes once per epoch
+ *  (about 56 minutes on a busy chain, up to about 13 hours on a quiet one), too
+ *  late for a file another program held for a moment. The host's own write
+ *  errors use the same time (NLSH_DISK_RETRY_NS). */
+#define NLSB_FAILED_RETRY_NS  (60LL * 1000000000LL)
 /** CHOSEN: a peer the machine closed is not taken again for this long, so a
  *  host that could not close it does not see it asked again every pass. */
 #define NLSB_BAN_NS           (60LL * 1000000000LL)
@@ -241,8 +255,9 @@ typedef struct {
      *  this object throw a span file away (nothing binds its blocks), so a
      *  host that does not know yet must never answer NONE. */
     int (*light_block)(void *u, uint64_t height, uint8_t **bytes, size_t *len);
-    /** Something failed that stops the work until the next context (a write
-     *  error, a database refusal): nothing more is asked for. NULL = ignore. */
+    /** Something failed that stops the work until the next context or
+     *  NLSB_FAILED_RETRY_NS after the failure (a write error, a database
+     *  refusal): nothing more is asked for. NULL = ignore. */
     void (*report)(void *u, nlsb_rep_t what, uint64_t height);
 } nlsb_rows_t;
 
@@ -278,7 +293,8 @@ void nlsb_on_message(nlsb_t *f, const char *peer_id, const uint8_t *msg,
 
 /** Compare the root of every period built earlier with the published one of
  *  `ctx` and record what is equal. Nothing without a context, with `build` 0 or
- *  after a failure (until the next context). nlsb_pass does it too. */
+ *  after a failure (until the next context or NLSB_FAILED_RETRY_NS later).
+ *  nlsb_pass does it too. */
 void nlsb_record(nlsb_t *f, const nls_ctx_t *ctx, int build);
 
 /** TEST ONLY: as if this object had built period k with this root. */
@@ -296,7 +312,8 @@ void nlsb_pass(nlsb_t *f, const nls_ctx_t *ctx, int build, int fresh,
  *  reach block kP + 1 (a span is live while one made progress in the last
  *  NLSB_LOST_NS). 0 = built, recorded, refused, held, outside the window of 7
  *  periods, a hole that no span covers, or this object cannot build now (cap
- *  0, a failure until the next context). At the start, until the spool has
+ *  0, a failure until the next context or NLSB_FAILED_RETRY_NS later). At the
+ *  start, until the spool has
  *  been read, the answer is 1 for the whole window.
  *
  *  The build and the fetch write the SAME seg-k.dat.tmp. That is why the

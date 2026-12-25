@@ -41,6 +41,13 @@
  *            shows a half file; status never opens storage.db (it works with
  *            storage.db made a directory) and a thread that works on a real
  *            storage.db meanwhile sees no error.
+ *  pace      (decision 2026-12-25) the chain's pace from samples; after a long
+ *            sleep a height cut at the cap of two epochs is no sample
+ *            (nlcmd_pace_height), so the pace is measured from real heights.
+ *  maintain  the upkeep of the nodes and pins is called by the loop after the
+ *            look at the own row, once per interval, and its fault and
+ *            no_network are obeyed (the call after a published refresh is not
+ *            covered: no scripted client can publish a context).
  *  run       the real object with a SCRIPTED light client (no network):
  *            start and stop 20 times with the longest stop measured; a stop
  *            while a refresh blocks inside a request to a silent node (the host
@@ -64,7 +71,9 @@
  *            moves storage.log to storage.log.old and makes a new small
  *            storage.log: the next line after a second look is in the new file,
  *            not in storage.log.old; storage.log missing at a look: it exists
- *            afterwards and has the next line. The case saves the process's
+ *            afterwards and has the next line. Every line is read back before
+ *            anything flushes the stream: it is in the file at once, so a
+ *            program that ends hard keeps its last lines. The case saves the process's
  *            stderr and gives it back before it checks anything.
  *  logwin    the two functions of the window, nlcmd_log_open and nlcmd_log_look
  *            (Linux): after the open the process's stderr goes to a new
@@ -148,6 +157,8 @@
  *           looks that follow a move by another process and a missing file (the
  *           line never reaches the storage.log of that moment; the file is
  *           missing or empty).
+ *  log      tx_log_to: the setvbuf removed (the line waits in the stream's
+ *           buffer: the last line of storage.log is not the one written).
  *  logwin   nlcmd_log_open: drop the `freopen(p, "a", stderr)` (the line of the
  *           first part is not in storage.log); nlcmd_log_look: drop the
  *           tx_log_aside call (the second part: storage.log is not moved aside
@@ -779,6 +790,206 @@ static int t_texts(void)
     return 0;
 }
 
+/* ── the chain's pace (decision 2026-12-25) ─────────────────────────── */
+
+#define PSEC(x) ((int64_t)(x) * 1000000000LL)
+
+/* Proves: the pace is measured from (announced height, monotonic time) samples
+ * and is known only when the oldest and the newest are 300 s and one block apart;
+ * 4.7 s and 64.6 s a block come out as 4700 and 64600 ms; a height that goes down
+ * by NLCMD_PACE_FALL_BLOCKS or less is left out, one that goes down by more
+ * starts the measurement again; the base and the middle sample rotate every 30
+ * minutes so the window stays between 30 and 60 minutes; the consent's hours and
+ * the WAITING sentence follow the pace and say nothing of time without it; after
+ * a long sleep (8 hours at 4.7 s, the verified height standing still) the
+ * announced height is above the cap of nlsh_reach_height_of, so no sample is
+ * given (nlcmd_pace_height) and the pace is measured from real heights only,
+ * about 4700 ms (the negative control feeds the capped height and gets a pace far
+ * above it); more blocks than one per 4 s since the last sample (a clock that
+ * stood still during a sleep) start the measurement again. Pure functions; no flags; leaves nothing behind.
+ * Falsely passes only if the arithmetic of the test and of the function are
+ * wrong the same way. */
+static int t_pace(void)
+{
+    nlcmd_pace_t   p;
+    nlcmd_state_t  x;
+    char           s[256];
+
+    snprintf(g_ctx, sizeof(g_ctx), "pace");
+    nlcmd_pace_init(&p);
+    CHECK(nlcmd_pace_block_ms(&p) == 0, "no sample: not known");
+    nlcmd_pace_note(&p, 0, PSEC(1));
+    CHECK(nlcmd_pace_block_ms(&p) == 0 && !p.have_base, "a height of 0 is no sample");
+    nlcmd_pace_note(&p, 1000, PSEC(10));
+    CHECK(nlcmd_pace_block_ms(&p) == 0, "one sample: not known");
+    nlcmd_pace_note(&p, 1100, PSEC(10 + 299));
+    CHECK(nlcmd_pace_block_ms(&p) == 0, "299 s apart: not known");
+    nlcmd_pace_note(&p, 1100, PSEC(10 + 301));
+    CHECK(nlcmd_pace_block_ms(&p) == 3010, "301 s and 100 blocks: known, 3010 ms");
+    nlcmd_pace_init(&p);
+    nlcmd_pace_note(&p, 1000, PSEC(1));
+    nlcmd_pace_note(&p, 1000, PSEC(400));
+    CHECK(nlcmd_pace_block_ms(&p) == 0, "399 s but no block: not known");
+    nlcmd_pace_note(&p, 1001, PSEC(401));
+    CHECK(nlcmd_pace_block_ms(&p) == 400000, "one block in 400 s: 400 000 ms");
+
+    nlcmd_pace_init(&p);
+    nlcmd_pace_note(&p, 1000, PSEC(100));
+    nlcmd_pace_note(&p, 2000, PSEC(100) + PSEC(4700));
+    CHECK(nlcmd_pace_block_ms(&p) == 4700, "1000 blocks in 4700 s: 4.7 s a block");
+    nlcmd_pace_init(&p);
+    nlcmd_pace_note(&p, 1000, PSEC(100));
+    nlcmd_pace_note(&p, 1100, PSEC(100) + PSEC(6460));
+    CHECK(nlcmd_pace_block_ms(&p) == 64600, "100 blocks in 6460 s: 64.6 s a block");
+
+    nlcmd_pace_init(&p);
+    nlcmd_pace_note(&p, 5000, PSEC(100));
+    nlcmd_pace_note(&p, 6000, PSEC(100) + PSEC(4700));
+    CHECK(nlcmd_pace_block_ms(&p) == 4700, "known");
+    nlcmd_pace_note(&p, 6000 - NLCMD_PACE_FALL_BLOCKS, PSEC(5000));
+    CHECK(nlcmd_pace_block_ms(&p) == 4700 && p.last_h == 6000,
+          "a small fall (a validator came or went): the sample is left out");
+    nlcmd_pace_note(&p, 6000 - NLCMD_PACE_FALL_BLOCKS - 1, PSEC(5100));
+    CHECK(nlcmd_pace_block_ms(&p) == 0 &&
+              p.base_h == 6000 - NLCMD_PACE_FALL_BLOCKS - 1,
+          "one block more: the samples so far were wrong, it starts again");
+    nlcmd_pace_note(&p, 100, PSEC(6000));
+    CHECK(nlcmd_pace_block_ms(&p) == 0 && p.base_h == 100,
+          "a height far below starts it again from that sample");
+    nlcmd_pace_note(&p, 200, PSEC(6400));
+    CHECK(nlcmd_pace_block_ms(&p) == 4000, "100 blocks in 400 s");
+    nlcmd_pace_note(&p, 200, PSEC(6300));
+    CHECK(nlcmd_pace_block_ms(&p) == 4000, "a time that does not rise is ignored");
+
+    /* the window: a sample a minute for three hours at 4.7 s a block */
+    nlcmd_pace_init(&p);
+    {
+        int ok = 1, known = 0;
+        for (int t = 0; t <= 3 * 3600; t += 60) {
+            nlcmd_pace_note(&p, 1000 + (uint64_t)((int64_t)t * 1000 / 4700),
+                            PSEC(1000) + PSEC(t));
+            if (t >= 3600) {
+                const int64_t w = p.last_ns - p.base_ns;
+                if (w < PSEC(1800) || w > PSEC(3600) + PSEC(60)) ok = 0;
+            }
+            if (t >= 3600) {
+                const uint32_t ms = nlcmd_pace_block_ms(&p);
+                known++;
+                if (ms < 4690 || ms > 4710) ok = 0;
+            }
+        }
+        CHECK(ok && known > 100, "rotated every 30 minutes: a window of 30 to 60 "
+              "minutes, and the pace stays 4.7 s");
+    }
+
+    snprintf(g_ctx, sizeof(g_ctx), "pace: after a long sleep, no capped sample");
+    {
+        const uint64_t E = (uint64_t)DNAC_EPOCH_LENGTH, X = 1000000;
+        const uint64_t after = X + 6128;        /* 8 hours at 4.7 s above X      */
+        nlcmd_pace_t   old;
+        uint64_t       shown = 0, latest = X;
+        int            fed = 0;
+        int64_t        t = PSEC(100000);
+
+        nlcmd_pace_init(&p);
+        nlcmd_pace_init(&old);
+        CHECK(!nlcmd_pace_height(X, after, E, &shown) &&
+                  shown == X + 2 * E,
+              "above the cap: no sample, and the shown height is the capped one");
+        CHECK(nlcmd_pace_height(X, X + 2 * E, E, &shown) && shown == X + 2 * E &&
+                  nlcmd_pace_height(X, X + 5, E, &shown) && shown == X + 5 &&
+                  nlcmd_pace_height(X, X - 3, E, &shown) && shown == X,
+              "on the cap, inside it and below the verified height: a sample");
+        /* an hour with the verified header standing still: the validators already
+         * announce what the chain has reached */
+        for (int s = 0; s <= 3600; s += 60) {
+            const uint64_t ann = after + (uint64_t)((int64_t)s * 1000 / 4700);
+            if (nlcmd_pace_height(latest, ann, E, &shown)) {
+                nlcmd_pace_note(&p, shown, t + PSEC(s));
+                fed++;
+            }
+        }
+        CHECK(fed == 0 && nlcmd_pace_block_ms(&p) == 0 && !p.have_base,
+              "no sample while capped: the pace is not known, not measured wrongly");
+        /* a header look reaches the announced height (and goes on doing so):
+         * from now on real samples */
+        t += PSEC(3600);
+        for (int s = 0; s <= 1800; s += 60) {
+            const uint64_t ann = after + (uint64_t)((int64_t)(3600 + s) * 1000 / 4700);
+            latest = ann;
+            if (nlcmd_pace_height(latest, ann, E, &shown)) {
+                nlcmd_pace_note(&p, shown, t + PSEC(s));
+                fed++;
+            }
+        }
+        CHECK(fed == 31 && nlcmd_pace_block_ms(&p) >= 4680 &&
+                  nlcmd_pace_block_ms(&p) <= 4720,
+              "real heights only: about 4700 ms");
+        /* the clock counted the 8 hours: the cut height as a sample */
+        nlcmd_pace_note(&old, X, t - PSEC(8 * 3600));
+        (void)nlcmd_pace_height(X, after, E, &shown);
+        nlcmd_pace_note(&old, shown, t);
+        CHECK(nlcmd_pace_block_ms(&old) > 9000,
+              "negative control: the capped height fed as a sample gives a pace "
+              "that is far too slow");
+    }
+
+    /* a computer that slept while its monotonic clock stood still: the samples
+     * from before the sleep must not be one end of the window */
+    snprintf(g_ctx, sizeof(g_ctx), "pace: the clock stood still while the chain ran on");
+    {
+        uint64_t h = 1000000;
+        int64_t  t = PSEC(100000);
+
+        nlcmd_pace_init(&p);
+        for (int i = 0; i <= 20; i++, h += 13, t += PSEC(61))
+            nlcmd_pace_note(&p, h, t);
+        CHECK(nlcmd_pace_block_ms(&p) >= 4650 && nlcmd_pace_block_ms(&p) <= 4750,
+              "before the sleep: 13 blocks in 61 s");
+        h += 766;                                /* an hour of blocks             */
+        nlcmd_pace_note(&p, h, t);
+        CHECK(nlcmd_pace_block_ms(&p) == 0 && p.base_h == h,
+              "766 blocks in a minute of this clock: the measurement starts again");
+        for (int i = 0; i <= 6; i++) {
+            h += 13;
+            t += PSEC(61);
+            nlcmd_pace_note(&p, h, t);
+        }
+        CHECK(nlcmd_pace_block_ms(&p) >= 4650 && nlcmd_pace_block_ms(&p) <= 4750,
+              "and is right again after five minutes");
+        h += 70;                                 /* 15 blocks a minute + 60      */
+        nlcmd_pace_note(&p, h, t + PSEC(61));
+        CHECK(nlcmd_pace_block_ms(&p) != 0,
+              "a rise the age of the answers explains is a sample");
+    }
+
+    snprintf(g_ctx, sizeof(g_ctx), "pace: hours and sentences");
+    CHECK(nlcmd_valid_hours(1000, 4700) == 1 && nlcmd_valid_hours(500, 4700) == 0 &&
+              nlcmd_valid_hours(10000, 64600) == 179 &&
+              nlcmd_valid_hours(1000, 0) == -1,
+          "valid for about N hours: whole hours from the pace, 0 = under an hour, "
+          "-1 = not known (no clamp to 1 hour any more)");
+    memset(&x, 0, sizeof(x));
+    x.valid = 1;
+    x.state = NLS_ST_WAITING;
+    nlcmd_state_sentence(&x, s, sizeof(s));
+    CHECK(strstr(s, "next period. Nothing to do.") != NULL &&
+              strstr(s, "hour") == NULL && strstr(s, "(") == NULL,
+          "no pace: the period is named without a time");
+    x.block_ms = 4700;
+    nlcmd_state_sentence(&x, s, sizeof(s));
+    CHECK(strstr(s, "next period (about ") != NULL && strstr(s, "an hour") == NULL,
+          "the pace known: the length of a period, computed");
+    x.block_ms = 64600;
+    {
+        char s2[256];
+        nlcmd_state_sentence(&x, s2, sizeof(s2));
+        CHECK(strstr(s2, "next period (about ") != NULL && strcmp(s, s2) != 0,
+              "another pace: another time");
+    }
+    return 0;
+}
+
 /* ── status ──────────────────────────────────────────────────────────── */
 
 static nlcmd_state_t sample_state(uint32_t held)
@@ -800,6 +1011,9 @@ static nlcmd_state_t sample_state(uint32_t held)
     s.periods_of = 7;
     s.last_block = 99;
     s.last_block_unix = s.written_unix;
+    s.block_ms = 64600;                         /* the measured pace (decision 2026-12-25) */
+    s.newest_block = 120;                       /* the announced height, newer than 99 */
+    s.newest_block_unix = s.written_unix - 3;
     s.closed_since_unix = s.written_unix - 500;
     s.grace_until = 1500;
     s.grace_fails = 2;
@@ -882,11 +1096,16 @@ static int t_status(void)
           r.files_last == 54 &&
           r.open_unix == s.open_unix && s.open_unix != 0,
           "the file round trip (closed_since, open_last and grace_until included)");
+    CHECK(r.block_ms == 64600 && r.newest_block == 120 &&
+          r.newest_block_unix == s.newest_block_unix,
+          "the pace and the newest block heard of go through the file");
     CHECK(nlcmd_status_parse("storage-status 1\nwritten=5\nstate=0\n", &r) == 0 &&
           r.closed_since_unix == 0 && r.grace_until == 0 && r.files_last == 0 &&
           r.grace_fails == 0 &&
-          r.open_unix == 0,
-          "a file of an older program has none of these fields: they are 0");
+          r.open_unix == 0 && r.block_ms == 0 && r.newest_block == 0 &&
+          r.newest_block_unix == 0,
+          "a file of an older program has none of these fields: they are 0 "
+          "(the pace: not known)");
 
     /* the failed epochs from before the grace, from the row of set(H): it counts
      * the epochs up to H - 2E. Grace [7200, 7920), E = 720; two epochs had failed
@@ -1075,6 +1294,13 @@ typedef struct {
     _Atomic int passes;           /* passes of the chain loop                 */
     _Atomic int block_proof;
     _Atomic int stopping;         /* set by interrupt(): the waits end        */
+    _Atomic int maintains;        /* calls of maintain                        */
+    _Atomic int maintain_fatal;   /* maintain reports a fault of the program  */
+    _Atomic int maintain_no_net;  /* maintain reports that no session is ready */
+    _Atomic int maintain_look;    /* maintain asks for a look for a header    */
+    _Atomic int give_ctx;         /* the next pass of the loop makes the chain
+                                   * object believe it has a context          */
+    nlsc_t     *chain;            /* read only after give_ctx was set         */
     int         have_latest;
     size_t      nodes;
 } script_t;
@@ -1127,7 +1353,27 @@ static void sc_close(void *u) { atomic_fetch_add(&((script_t *)u)->closes, 1); }
 /* every pass of the loop calls this once here (serve = 1 when work is due,
  * else 0, which answers "nothing waits"): a count of the passes */
 static int  sc_wishes(void *u, int serve)
-{ (void)serve; atomic_fetch_add(&((script_t *)u)->passes, 1); return 0; }
+{
+    script_t *s = u;
+
+    (void)serve;
+    atomic_fetch_add(&s->passes, 1);
+    /* runs on the chain thread: the only one that may touch the chain object */
+    if (atomic_exchange(&s->give_ctx, 0)) nlsc_test_set_context(s->chain, 5);
+    return 0;
+}
+
+static int sc_maintain(void *u, nlcmd_upd_t *o)
+{
+    script_t *s = u;
+
+    memset(o, 0, sizeof(*o));
+    atomic_fetch_add(&s->maintains, 1);
+    if (atomic_load(&s->maintain_fatal)) o->fatal = 1;
+    if (atomic_load(&s->maintain_no_net)) o->no_network = 1;
+    if (atomic_load(&s->maintain_look)) o->look_wanted = 1;
+    return 0;
+}
 static int  sc_valcount(void *u) { (void)u; return 0; }
 static int64_t sc_mono(void *u) { (void)u; return now_ns(); }
 static uint64_t sc_wall(void *u) { (void)u; return wall_ms_now(); }
@@ -1211,6 +1457,7 @@ static void src_make(nlcmd_src_t *src, script_t *s, int blocking)
     src->io.release = sc_release;
     src->open = sc_open;
     src->update = sc_update;
+    src->maintain = sc_maintain;
     src->reroot = sc_reroot;
     src->sessions = sc_sessions;
     src->interrupt = sc_interrupt;
@@ -1246,6 +1493,185 @@ static void cfg_local(nlcmd_cfg_t *cfg, const char *dir)
     cfg_for(cfg, dir, g_chain_a);
     cfg->local_test = 1;           /* a port the system picks, loopback ok */
     cfg->bind_ip = "127.0.0.1";
+}
+
+/* Proves: the newest block of the state follows what the validators announce,
+ * up and down, and is never more than two epochs above the verified block (100
+ * here), so that a first validator that names a height far too high neither
+ * stays on the screen nor makes a consent look expired. */
+static int t_newest(void)
+{
+    const uint64_t E = (uint64_t)DNAC_EPOCH_LENGTH;
+    const uint64_t say[4] = { (uint64_t)1 << 60, 110, 120, 119 };
+    const uint64_t show[4] = { 100 + 2 * E, 110, 120, 119 };
+    char          dir[300];
+    nlcmd_cfg_t   cfg;
+    nlcmd_init_t  init;
+    script_t      sc;
+    nlcmd_src_t   src;
+    nlcmd_rc_t    rc;
+    nlcmd_run_t  *r;
+    nlcmd_state_t s;
+
+    snprintf(g_ctx, sizeof(g_ctx), "the newest block");
+    new_dir(dir, sizeof(dir), "newest");
+    cfg_local(&cfg, dir);
+    CHECK(nlcmd_init(&cfg, &init) == NLCMD_OK, "init");
+    memset(&sc, 0, sizeof(sc));
+    src_make(&src, &sc, 0);
+    sc.have_latest = 1;
+    r = nlcmd_run_start_with(&cfg, &src, NULL, &rc);
+    CHECK(r != NULL && rc == NLCMD_OK, "started");
+    for (int i = 0; i < 4; i++) {
+        const int64_t until = now_ns() + 10LL * 1000000000LL;
+
+        /* the verified block first: the bound is counted from it */
+        do {
+            nlcmd_run_state(r, &s);
+            if (s.last_block == 100) break;
+            qgp_platform_sleep_ms(5);
+        } while (now_ns() < until);
+        CHECK(s.last_block == 100, "the verified block");
+        nls_note_announced(nlcmd_run_hub(r), say[i], now_ns());
+        do {
+            nlcmd_run_state(r, &s);
+            if (s.newest_block == show[i]) break;
+            qgp_platform_sleep_ms(5);
+        } while (now_ns() < until);
+        CHECK(s.newest_block == show[i] && s.newest_block_unix > 0,
+              "what the validators say, bounded");
+    }
+    nlcmd_run_stop(r);
+    CHECK(nlcmd_run_wait(r) == NLCMD_STOPPED, "stopped");
+    nlcmd_run_free(r);
+    return 0;
+}
+
+/* Proves: what a failed fetch of a header means for the proof that waits for it
+ * (nlcmd_header_result): "not yet" when the last node said so, and also when the
+ * last node was silent but another said so (one node of the list switched off);
+ * silence of all of them, a bad block and every other error are a failure; a
+ * locked client is that, whatever the nodes said. Pure; no flags; leaves nothing.
+ * The other half (which nodes said "too high" to this very height) is
+ * test_light_block_rpc for one node and stagef test_light_storage.sh step 7 (one of
+ * seven nodes switched off) for the whole path. */
+static int t_header_result(void)
+{
+    static const struct {
+        int client, provider, too_high;
+        nlsc_h_t want;
+    } v[] = {
+        { CMT_LIGHT_CLIENT_ERR_PROVIDER, CMT_LIGHT_PROVIDER_ERR_HEIGHT_TOO_HIGH, 1,
+          NLSC_H_NOT_YET },
+        { CMT_LIGHT_CLIENT_ERR_PROVIDER, CMT_LIGHT_PROVIDER_ERR_HEIGHT_TOO_HIGH, 0,
+          NLSC_H_NOT_YET },
+        { CMT_LIGHT_CLIENT_ERR_PROVIDER, CMT_LIGHT_PROVIDER_ERR_NO_RESPONSE, 1,
+          NLSC_H_NOT_YET },
+        { CMT_LIGHT_CLIENT_ERR_PROVIDER, CMT_LIGHT_PROVIDER_ERR_NO_RESPONSE, 0,
+          NLSC_H_FAIL },
+        { CMT_LIGHT_CLIENT_ERR_PROVIDER, CMT_LIGHT_PROVIDER_ERR_BAD_LIGHT_BLOCK, 1,
+          NLSC_H_FAIL },
+        { CMT_LIGHT_CLIENT_ERR_NO_WITNESSES, CMT_LIGHT_PROVIDER_ERR_NONE, 1,
+          NLSC_H_FAIL },
+        { CMT_LIGHT_CLIENT_ERR_ATTACK_LOCKED, CMT_LIGHT_PROVIDER_ERR_NO_RESPONSE, 1,
+          NLSC_H_LOCKED },
+        { CMT_LIGHT_CLIENT_ERR_LIGHT_CLIENT_ATTACK, CMT_LIGHT_PROVIDER_ERR_NONE, 0,
+          NLSC_H_LOCKED },
+    };
+
+    for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+        snprintf(g_ctx, sizeof(g_ctx), "header result, row %zu", i);
+        CHECK(nlcmd_header_result(v[i].client, v[i].provider, v[i].too_high) ==
+                  v[i].want, "the class of the failure");
+    }
+    return 0;
+}
+
+/* Proves: the upkeep of the nodes and pins (nlcmd_src_t.maintain) is called by
+ * the loop right after the look at this node's own row, once per interval and
+ * not at every pass, without a look for a header (the scripted update is not
+ * called by it); what it reports is obeyed: no_network is shown (and told), a
+ * fault of the program ends the run, look_wanted makes the loop look for a header
+ * once. The context the look needs is given to the
+ * chain object by the scripted source's own callback on the chain thread
+ * (nlsc_test_set_context), because a context is published only by a refresh that
+ * verified real proofs, which this scripted client cannot give. NOT covered here:
+ * the second call, after a PUBLISHED refresh, for the same reason; it is the same
+ * helper (run_maintain), one line after the refresh. Flags: none; leaves a
+ * mkdtemp directory per case under g_root (removed with it). About 4 s. Falsely
+ * passes if another call of the loop ran maintain: the count is exact (1). */
+static int t_maintain(void)
+{
+    static const char *names[4] = { "maintain_once", "maintain_nonet",
+                                    "maintain_fatal", "maintain_look" };
+
+    for (int k = 0; k < 4; k++) {
+        int           updates;
+        char          dir[300];
+        nlcmd_cfg_t   cfg;
+        nlcmd_init_t  init;
+        script_t      sc;
+        nlcmd_src_t   src;
+        nlcmd_rc_t    rc;
+        nlcmd_run_t  *r;
+        nlcmd_state_t s;
+        int64_t       until;
+
+        snprintf(g_ctx, sizeof(g_ctx), "maintain: %s", names[k]);
+        new_dir(dir, sizeof(dir), names[k]);
+        cfg_local(&cfg, dir);
+        CHECK(nlcmd_init(&cfg, &init) == NLCMD_OK, "init");
+        memset(&sc, 0, sizeof(sc));
+        src_make(&src, &sc, 0);
+        sc.have_latest = 1;
+        if (k == 1) atomic_store(&sc.maintain_no_net, 1);
+        if (k == 2) atomic_store(&sc.maintain_fatal, 1);
+        if (k == 3) atomic_store(&sc.maintain_look, 1);
+        r = nlcmd_run_start_with(&cfg, &src, NULL, &rc);
+        CHECK(r != NULL && rc == NLCMD_OK, "started");
+        memset(&s, 0, sizeof(s));
+        until = now_ns() + 10LL * 1000000000LL;
+        while (atomic_load(&sc.passes) < 5 && now_ns() < until)
+            qgp_platform_sleep_ms(5);
+        CHECK(atomic_load(&sc.passes) >= 5, "the loop runs");
+        CHECK(atomic_load(&sc.maintains) == 0,
+              "no context, no look at the own row: no upkeep");
+        sc.chain = nlcmd_run_chain(r);
+        CHECK(sc.chain != NULL, "the chain object");
+        updates = atomic_load(&sc.updates);
+        atomic_store(&sc.give_ctx, 1);
+        until = now_ns() + 10LL * 1000000000LL;
+        while (atomic_load(&sc.maintains) < 1 && !nlcmd_run_ended(r) &&
+               now_ns() < until)
+            qgp_platform_sleep_ms(5);
+        if (k == 2) {
+            while (!nlcmd_run_ended(r) && now_ns() < until)
+                qgp_platform_sleep_ms(5);
+            CHECK(atomic_load(&sc.maintains) == 1 && nlcmd_run_ended(r),
+                  "maintain called once after the look, and its fault ended the run");
+            CHECK(nlcmd_run_wait(r) == NLCMD_E_LIGHT, "the result of a fault");
+            nlcmd_run_free(r);
+            continue;
+        }
+        CHECK(atomic_load(&sc.maintains) == 1, "called right after the look");
+        if (k == 1) {
+            do {
+                nlcmd_run_state(r, &s);
+                if (s.no_network) break;
+                qgp_platform_sleep_ms(5);
+            } while (now_ns() < until);
+            CHECK(s.no_network, "no_network from maintain is shown");
+        }
+        qgp_platform_sleep_ms(1500);
+        CHECK(atomic_load(&sc.maintains) == 1,
+              "once per interval: not at every pass of the loop");
+        CHECK(atomic_load(&sc.updates) == updates + (k == 3),
+              "a look for a header only when the upkeep asks for one, and one");
+        nlcmd_run_stop(r);
+        CHECK(nlcmd_run_wait(r) == NLCMD_STOPPED, "stopped");
+        nlcmd_run_free(r);
+    }
+    return 0;
 }
 
 static int t_run(void)
@@ -1780,12 +2206,13 @@ static int log_look_case(const char *dir, int old_is_dir, int *line_last,
     if (saved < 0 || msg == NULL) return -1;
     nlcmd_test_log_look(dir, msg);
     fprintf(stderr, "%s", line);
+    /* read before anything flushes the stream: the line must be there at once */
+    b = slurp(lp, &n);
     fflush(stderr);
     dup2(saved, 2);                       /* the process's own stderr again */
     close(saved);
     clearerr(stderr);
     fclose(msg);
-    b = slurp(lp, &n);
     if (b != NULL) {
         *log_size = n;
         *line_last = n >= sizeof(line) - 1 &&
@@ -1843,12 +2270,12 @@ static int log_two_looks_case(const char *dir, int how, int *in_log, int *in_old
     }
     nlcmd_test_log_look(dir, msg);
     fprintf(stderr, "%s", line);
+    b = slurp(lp, &n);                    /* at once, as above               */
     fflush(stderr);
     dup2(saved, 2);
     close(saved);
     clearerr(stderr);
     fclose(msg);
-    b = slurp(lp, &n);
     if (b == NULL) return -1;             /* it must exist: reopened by name */
     *in_log = n >= sizeof(line) - 1 &&
               memcmp(b + n - (sizeof(line) - 1), line, sizeof(line) - 1) == 0;
@@ -2017,7 +2444,11 @@ int main(void)
     if (t_consent() != 0) goto out;
     if (t_args() != 0) goto out;
     if (t_texts() != 0) goto out;
+    if (t_pace() != 0) goto out;
     if (t_status() != 0) goto out;
+    if (t_newest() != 0) goto out;
+    if (t_header_result() != 0) goto out;
+    if (t_maintain() != 0) goto out;
     if (t_run() != 0) goto out;
     if (t_nonet() != 0) goto out;
     if (t_nooutput() != 0) goto out;

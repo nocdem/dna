@@ -20,8 +20,9 @@
  *           order, one refusal each; an epoch not verified yet and seats not
  *           known are HELD, never refused; an older epoch is UNKNOWN_SET.
  *  file     nlsh_file_check, the order of 5.9 "Files", one refusal each; a
- *           stranger never reaches the hub's table; paused from a newer
- *           verified header; an asker whose status is not in the proof is
+ *           stranger never reaches the hub's table; paused from a verified
+ *           header of a NEWER EPOCH (a newer header of the same epoch pauses
+ *           nothing); an asker whose status is not in the proof is
  *           handed to the hub; the hold list decides the last.
  *  delete   nlsh_delete_next: the table's "no", every condition of the
  *           retention, the height that moved.
@@ -34,9 +35,10 @@
  *           no status and no block (3); a probe held until its context comes
  *           (4) and one whose deadline passes (5); a file: unknown set before
  *           any read, no database row = no read, one read after admission,
- *           paused by a newer header (6); a peer that enters the sets
+ *           paused by a header of a newer epoch (6); a peer that enters the sets
  *           connects and one that leaves is dropped (7); seats not known are
- *           held and probes are not paused by a newer header (8); locked
+ *           held and probes are not paused by a newer header (8; probes were
+ *           never paused by a header, files are paused by a newer epoch); locked
  *           client closes the host (9).
  *  wire 10-11 (P1, P2) the gap of a probe is stamped at intake: a refused
  *           probe limits the next (RATE, nothing read), after the gap it is
@@ -61,7 +63,7 @@
  * ── PARAMETERS ──────────────────────────────────────────────────────────
  *  E = DNAC_EPOCH_LENGTH of the build. Hosts on 127.0.0.2 to 127.0.0.13, ports
  *  chosen by the kernel, production filters (allow_duplicate_ip off), only
- *  addr_book_strict off; PEX period one hour. Waits are bounded by a condition
+ *  addr_book_strict off; PEX with its production period. Waits are bounded by a condition
  *  and a time in ms, never by a count of passes (a message costs the 100 ms
  *  flush throttle). reach 3 waits the 20 s round of the module by the clock.
  *
@@ -128,7 +130,6 @@
 #include "crypto/sign/qgp_dilithium.h"
 #include "crypto/enc/qgp_mlkem.h"
 #include "dnac/cmt_bsync_msgs.h"
-#include "dnac/cmt_p2p_pex.h"
 
 #include <dirent.h>
 #include <pthread.h>
@@ -636,36 +637,41 @@ static int group_file(void) {
     snprintf(g_ctx, sizeof(g_ctx), "file: admitted");
     r = nlsh_file_check(&caps, hub, c, &rq, g_fp[1], 7);
     CHECK(r.act == NLSH_FILE_ANSWER && !r.hand_to_hub, "answer");
-    CHECK(nls_askers_unserved(hub, 8, 1000000000LL, g_fp[ME_I]) == 1,
-          "the member asker is now in the hub's table");
+    /* CHANGED by the decision 2026-12-25: an asker whose status IS in the proof
+     * is remembered (the next proof carries it) but is no "unknown asker": only
+     * hand_to_hub makes one */
+    {
+        uint8_t pk[4][64];
+        CHECK(nls_askers_unserved(hub, g_fp[ME_I]) == 0,
+              "a member whose status is in the proof causes no refresh");
+        CHECK(nls_askers_pick(hub, g_fp[ME_I], pk, 4) == 1 &&
+                  memcmp(pk[0], g_fp[1], 64) == 0,
+              "but the member asker is in the hub's table");
+    }
 
     snprintf(g_ctx, sizeof(g_ctx), "file 1: a stranger is never in the hub");
     r = nlsh_file_check(&caps, hub, c, &rq, g_fp[NM + 1], 8);
     CHECK(r.act == NLSH_FILE_REFUSE && r.code == NODUS_STFETCH_REF_NOT_MEMBER,
           "stranger: not a member");
-    CHECK(nls_askers_unserved(hub, 9, 1000000000LL, g_fp[ME_I]) == 1,
-          "the stranger did not reach the table");
+    {
+        uint8_t pk[4][64];
+        CHECK(nls_askers_pick(hub, g_fp[ME_I], pk, 4) == 1,
+              "the stranger did not reach the table");
+    }
 
-    snprintf(g_ctx, sizeof(g_ctx), "file 2: paused from a newer header");
+    /* CHANGED: a newer verified header of the SAME epoch no longer pauses the
+     * files (before: any newer header did, and the context was remade at it) */
+    snprintf(g_ctx, sizeof(g_ctx), "file 2: a newer header of the same epoch");
     (void)nls_note_trusted(hub, H + 7);
     r = nlsh_file_check(&caps, hub, c, &rq, g_fp[1], 9);
-    CHECK(r.act == NLSH_FILE_REFUSE && r.code == NODUS_STFETCH_REF_UNKNOWN_SET,
-          "unknown set while the proof lags");
-    {   /* a member asking while paused is remembered: its status will be in
-         * the next proof */
-        CHECK(nls_askers_unserved(hub, 10, 1000000000LL, g_fp[ME_I]) >= 1,
-              "remembered");
-    }
-    nls_ctx_release(c);
-    /* the proof catches up: a new context at the newer header */
-    c = ctx_make(hub, &s, H + 7);
-    (void)nls_publish(hub, c);
-    c = nls_acquire(hub);
+    CHECK(r.act == NLSH_FILE_ANSWER, "files go on");
 
     snprintf(g_ctx, sizeof(g_ctx), "file 3: status not in the proof");
     r = nlsh_file_check(&caps, hub, c, &rq, g_fp[2], 11);
     CHECK(r.code == NODUS_STFETCH_REF_UNKNOWN_SET && r.hand_to_hub,
           "unknown: handed to the hub");
+    CHECK(nls_askers_unserved(hub, g_fp[ME_I]) == 1,
+          "and it is an unknown asker, against this context");
     snprintf(g_ctx, sizeof(g_ctx), "file 3: proven absent");
     r = nlsh_file_check(&caps, hub, c, &rq, g_fp[5], 12);
     CHECK(r.code == NODUS_STFETCH_REF_NOT_MEMBER, "absent: refused");
@@ -723,6 +729,22 @@ static int group_file(void) {
         r = nlsh_file_check(&pc, hub, c, &rq, g_fp[1], 21);
         CHECK(r.act == NLSH_FILE_DROP, "'serves no' stays silent");
     }
+
+    /* the pause now comes from a verified header of the NEXT epoch only; a member
+     * asking meanwhile whose status is not in this context is handed to the hub,
+     * one whose status is in it is only remembered (the same rule as above) */
+    snprintf(g_ctx, sizeof(g_ctx), "file 2: paused from a header of the next epoch");
+    (void)nls_note_trusted(hub, H + E_LEN);          /* its own last block */
+    r = nlsh_file_check(&caps, hub, c, &rq, g_fp[1], 22);
+    CHECK(r.act == NLSH_FILE_ANSWER, "the last block of the epoch: files go on");
+    (void)nls_note_trusted(hub, H + E_LEN + 1);
+    r = nlsh_file_check(&caps, hub, c, &rq, g_fp[1], 23);
+    CHECK(r.act == NLSH_FILE_REFUSE && r.code == NODUS_STFETCH_REF_UNKNOWN_SET &&
+              !r.hand_to_hub,
+          "unknown set while the proof lags; its status is in this context");
+    r = nlsh_file_check(&caps, hub, c, &rq, g_fp[0], 24);
+    CHECK(r.act == NLSH_FILE_REFUSE && r.code == NODUS_STFETCH_REF_UNKNOWN_SET,
+          "paused: a member with no status in the proof is told the same");
     nls_ctx_release(c);
     nls_free(hub);
     return 0;
@@ -787,10 +809,17 @@ static int group_delete(void) {
                                  g_fp[ME_I], &k);
             CHECK(w == NODUS_RETAIN_DELETE && k == 5, "busy 4: 5 is next");
         }
-        /* the height advances between two files: the decision is read again */
+        /* CHANGED (decision 2026-12-25): a newer header of the same epoch moves
+         * nothing the decision reads (set(H), the hold list, the published
+         * list change at a boundary only) */
         (void)nls_note_trusted(hub, H + 7);
         w = nlsh_delete_next(hub, c, &caps, 1, d2, 10, NULL, 0, g_fp[ME_I], &k);
-        CHECK(w == NODUS_RETAIN_HEIGHT_MOVED, "the height moved: no deletion");
+        CHECK(w == NODUS_RETAIN_DELETE && k == 4, "same epoch: the decision stands");
+        /* a header of the next epoch between two files: the decision is read
+         * again and says no */
+        (void)nls_note_trusted(hub, H + E_LEN + 1);
+        w = nlsh_delete_next(hub, c, &caps, 1, d2, 10, NULL, 0, g_fp[ME_I], &k);
+        CHECK(w == NODUS_RETAIN_HEIGHT_MOVED, "the epoch moved: no deletion");
     }
     nls_ctx_release(c);
     nls_free(hub);
@@ -894,9 +923,15 @@ static int group_db(void) {
  *
  * The light node L (nlsh) and raw hosts that play the validators, the members
  * and a stranger. Every host has its own 127.0.0.x and the production filters
- * (allow_duplicate_ip off); only addr_book_strict is off. PEX is on and its
- * period is an hour, so nobody dials or is dialled by PEX: a connection
- * exists only because the dial list made it. A message waits for the 100 ms
+ * (allow_duplicate_ip off); only addr_book_strict is off. PEX is on with its
+ * production period (30 s), and a raw host may have no outbound peer of its own
+ * (max_num_outbound_peers 0, read by PEX alone), so it neither dials nor asks
+ * for addresses, and it knows no address but L's: a connection exists only
+ * because the dial list made it. The period is not made longer: a raw host drops
+ * a peer that asks for addresses again, or sends its record again, within a third
+ * of it, L picks the peer it asks at random every 30 s, and these cases move the
+ * clock by minutes. With an hour (20 minutes) a second question to the same host
+ * cost the connection at a random place of a case. A message waits for the 100 ms
  * flush throttle: every wait below is a loop with a bound in milliseconds and a
  * condition; the expiry of a bound FAILS the case.
  * ════════════════════════════════════════════════════════════════════ */
@@ -1063,7 +1098,7 @@ static int raw_build(int i, const char *ip, int checker, int64_t status_height) 
     cfg.pex = true;
     cfg.addr_book_strict = false;
     cfg.allow_duplicate_ip = false;
-    cfg.max_num_outbound_peers = 30;
+    cfg.max_num_outbound_peers = 0;         /* PEX dials nobody and asks nobody */
     memset(&re, 0, sizeof(re));
     re.name = "RAW";
     re.ctx = r;
@@ -1091,8 +1126,6 @@ static int raw_build(int i, const char *ip, int checker, int64_t status_height) 
     if (nodus_p2p_host_init(&r->h, &prm) != 0 ||
         nodus_p2p_host_set_dial_source(&r->h, ip) != 0)
         return -1;
-    if (r->h.pex)
-        cmt_p2p_pex_set_ensure_peers_period(r->h.pex, 3600LL * 1000 * 1000 * 1000);
     memset(&rc, 0, sizeof(rc));
     rc.checker = checker != 0;
     rc.policy.is_member = raw_member;       /* the light node is a member      */
@@ -1456,8 +1489,8 @@ static int group_wire(void) {
         }
         nlsh_stats(g_L, &st);
         CHECK(st.disk_reads == reads0, "no file was read");
-        CHECK(nls_askers_unserved(g_hub, nodus_p2p_mono_ns(NULL), 3600LL * 1000000000LL,
-                                  R[IL].fp) == 1, "the member is in the hub's table");
+        CHECK(nls_askers_unserved(g_hub, R[IL].fp) == 1,
+              "the member is in the hub's table, as an unknown asker of this context");
         s.asker_state[idx_of(R[IM].fp)] = 1;     /* now proven ACTIVE          */
         CHECK(publish(&s, H + E_LEN + 7) == 0, "context, asker proven");
         /* admitted by the context, but storage.db has no row that this
@@ -1494,9 +1527,11 @@ static int group_wire(void) {
         }
         nlsh_stats(g_L, &st);
         CHECK(st.disk_reads == reads0 + 1, "exactly one read, after admission");
-        /* a newer verified header between publication and the read pauses
-         * the files and nothing is read */
+        /* a verified header of the NEXT epoch between publication and the read
+         * pauses the files and nothing is read (CHANGED, decision 2026-12-25:
+         * a newer header of the same epoch, H + E + 9 here, paused them before) */
         (void)nls_note_trusted(g_hub, H + E_LEN + 9);
+        (void)nls_note_trusted(g_hub, H + 2 * E_LEN + 1);
         CHECK(nodus_p2p_host_send(&R[IM].h, lid, NLSH_CH_STFETCH, msg,
                                   sizeof(msg)), "send");
         WAIT(raw_take(&R[IM], NLSH_CH_STFETCH, &q), 10000, "refusal 3");
@@ -1567,7 +1602,7 @@ static int group_wire(void) {
         s.seat_idx[0] = s.me;
         s.seat_idx[1] = idx_of(R[IM].fp);
         CHECK(publish(&s, H + E_LEN + 40) == 0, "context without seats");
-        (void)nls_note_trusted(g_hub, H + E_LEN + 90);   /* a newer header   */
+        (void)nls_note_trusted(g_hub, H + 3 * E_LEN + 1);   /* a newer epoch */
         {
             nls_ctx_t *cc = nls_acquire(g_hub);
             CHECK(cc && !nls_files_allowed(g_hub, cc), "files are paused");
@@ -1844,6 +1879,37 @@ static int group_wire(void) {
         nlsh_stats(g_L, &st);
         CHECK(st.disk_reads == reads0 + 1,
               "the segment was recorded before the probe was answered");
+    }
+
+    /* wire 13: a write error is tried again NLSH_DISK_RETRY_NS after it was set,
+     * with no new context. What it proves: the flag is set (nlsh_test_disk_error
+     * does what a files or fresh-block report does), it is NOT cleared before the
+     * time, a second report of the same error does not move the time (the files
+     * module reports it on every pass), and it is cleared after the time with the
+     * same context. Flags: none; leaves nothing; the clock is g_skew. Falsely
+     * passes if the hook sets another flag than the module reports: the hook calls
+     * the same function as fb_report. */
+    snprintf(g_ctx, sizeof(g_ctx), "wire 13: a write error is tried again after "
+             "a minute, without a new context");
+    {
+        nlsh_stats_t st2;
+        nlsh_stats(g_L, &st2);
+        CHECK(!st2.disk_error, "no write error before");
+        nlsh_test_disk_error(g_L);
+        pump(100);
+        nlsh_stats(g_L, &st2);
+        CHECK(st2.disk_error, "the error stops building");
+        g_skew += NLSH_DISK_RETRY_NS - 5LL * 1000000000LL;
+        nlsh_test_disk_error(g_L);                 /* the same error again       */
+        pump(100);
+        nlsh_stats(g_L, &st2);
+        CHECK(st2.disk_error, "not yet: the minute is not over");
+        g_skew += 6LL * 1000000000LL;
+        pump(100);
+        nlsh_stats(g_L, &st2);
+        CHECK(!st2.disk_error,
+              "a minute after the FIRST report it is cleared (the second did not "
+              "move the time), and no context came");
     }
 
     snprintf(g_ctx, sizeof(g_ctx), "wire 9: the light client is locked: the "
@@ -2131,9 +2197,6 @@ static int group_reach(void) {
                  60000, "the new record goes out");
             WAIT(g_check_code == 0 && memcmp(g_check_ip, hh->own_ip.b, 16) == 0, 60000,
                  "and is what they dial in mode 1");
-            /* these checkers' peer exchange period is an hour, so a second record
-             * within 20 minutes costs the connection here ("too soon"); with the
-             * production period the sender waits 30 s and the receiver asks for 10 */
         }
     }
     nlsh_free(g_L);
@@ -2205,6 +2268,128 @@ static void rm_tree(const char *path) {
     (void)rmdir(path);
 }
 
+/* ── group: the announced height (decision 2026-12-25) ────────────────── */
+
+#define SEC_NS(x) ((int64_t)(x) * 1000000000LL)
+
+/* ann: the lower median of the heights of the peers that answered within 180 s;
+ * the height the reach module is given; how often a peer is asked.
+ * Proves: the values with 1, 2, 3 and 8 peers, one liar high and one liar low
+ * (3 or more: the median stays), stale answers left out (and the newest stamp
+ * still counted), nobody answered; the cap of two epochs above the trusted
+ * height; the gaps of 2 s (within 3 blocks of the next multiple of E), 10 s
+ * (within 15) and 60 s (else), for a peer in this node's epoch, behind it and
+ * ahead of it, in both builds (E = 15 has no 60 s band). Flags: none. Leaves
+ * nothing. Falsely passes only if the function and these numbers were wrong the
+ * same way. */
+static int group_announce(void) {
+    nlsh_ann_peer_t v[8];
+    int64_t newest = 0;
+    const int64_t now = SEC_NS(1000);
+    const uint64_t E = E_LEN;
+
+    snprintf(g_ctx, sizeof(g_ctx), "announce: the lower median");
+    memset(v, 0, sizeof(v));
+    CHECK(nlsh_announced_height(v, 0, now, &newest) == 0 && newest == -1,
+          "no peer: nothing, no stamp");
+    for (int i = 0; i < 8; i++) { v[i].have = 1; v[i].height = 5000 + (uint64_t)i;
+                                  v[i].answered_ns = now - SEC_NS(10); }
+    CHECK(nlsh_announced_height(v, 1, now, &newest) == 5000 && newest == now - SEC_NS(10),
+          "1 peer: its height");
+    CHECK(nlsh_announced_height(v, 2, now, &newest) == 5000, "2 peers: the lower");
+    CHECK(nlsh_announced_height(v, 3, now, &newest) == 5001, "3 peers: the middle");
+    CHECK(nlsh_announced_height(v, 8, now, &newest) == 5003,
+          "8 peers: the lower of the two in the middle");
+    /* one liar moves the median by one place among the honest heights, never
+     * out of their range (honest: 5000..5007 here) */
+    v[2].height = 1u << 30;                       /* one liar, high             */
+    CHECK(nlsh_announced_height(v, 8, now, &newest) == 5004,
+          "8 peers, one liar high: the next honest height");
+    v[0].height = 1;                              /* and one low                */
+    CHECK(nlsh_announced_height(v, 8, now, &newest) == 5004,
+          "8 peers, a liar high and one low: still an honest height");
+    for (int i = 0; i < 3; i++) { v[i].have = 1; v[i].height = 5000 + (uint64_t)i; }
+    v[1].height = 1u << 30;                       /* 3 peers: one liar high     */
+    CHECK(nlsh_announced_height(v, 3, now, &newest) == 5002,
+          "3 peers, one high liar: the highest honest one, never beyond it");
+    v[1].height = 1;                              /* 3 peers: one liar low      */
+    CHECK(nlsh_announced_height(v, 3, now, &newest) == 5000,
+          "3 peers, one low liar: the lowest honest one, never below it");
+
+    snprintf(g_ctx, sizeof(g_ctx), "announce: stale answers");
+    for (int i = 0; i < 3; i++) { v[i].height = 5000 + (uint64_t)i;
+                                  v[i].answered_ns = now - SEC_NS(10); }
+    v[0].answered_ns = now - SEC_NS(181);
+    v[1].answered_ns = now - SEC_NS(180);
+    CHECK(nlsh_announced_height(v, 3, now, &newest) == 5001 &&
+              newest == now - SEC_NS(10),
+          "181 s old: left out; 180 s old: counted; the stamp is the newest of all");
+    for (int i = 0; i < 3; i++) v[i].answered_ns = now - SEC_NS(200 + i);
+    CHECK(nlsh_announced_height(v, 3, now, &newest) == 0 &&
+              newest == now - SEC_NS(200),
+          "every answer stale: no height, but the newest stamp is told");
+    v[1].have = 0;
+    CHECK(nlsh_announced_height(v, 3, now, NULL) == 0, "NULL stamp out is allowed");
+
+    snprintf(g_ctx, sizeof(g_ctx), "announce: the height the reach module gets");
+    CHECK(nlsh_reach_height_of(1000, 0, E) == 1000, "nothing announced");
+    CHECK(nlsh_reach_height_of(1000, 900, E) == 1000, "below: the trusted one");
+    CHECK(nlsh_reach_height_of(1000, 1000 + E, E) == 1000 + E, "inside the cap");
+    CHECK(nlsh_reach_height_of(1000, 1000 + 2 * E, E) == 1000 + 2 * E, "on the cap");
+    CHECK(nlsh_reach_height_of(1000, 1000 + 2 * E + 1, E) == 1000 + 2 * E,
+          "above it: two epochs above the trusted height, no more");
+    CHECK(nlsh_reach_height_of(1000, UINT64_MAX, E) == 1000 + 2 * E, "a wild height");
+
+    /* the gaps by the blocks `to` before the next multiple of E (the numbers are
+     * written out here, not read from the constants, so that a change of a
+     * constant shows; the constants are checked against them as well). The same
+     * test runs in both builds: at E = 15 `to` never passes 15, so the 60 s band
+     * is not reached and the assertions below choose the band by `to`. */
+    snprintf(g_ctx, sizeof(g_ctx), "announce: how often a peer is asked");
+    CHECK(NLSH_STATUS_ASK_NS == SEC_NS(10) && NLSH_STATUS_ASK_IN_EPOCH_NS == SEC_NS(60) &&
+              NLSH_STATUS_ASK_NEAR_NS == SEC_NS(2) &&
+              NLSH_STATUS_ASK_SOON_NS == SEC_NS(10) &&
+              NLSH_STATUS_NEAR_BLOCKS == 3 && NLSH_STATUS_SOON_BLOCKS == 15,
+          "the named numbers: 2 s within 3 blocks, 10 s within 15, else 60 s");
+    CHECK(nlsh_status_ask_gap_ns(0, 0, 5 * E, E) == SEC_NS(10),
+          "no answer yet: every 10 s");
+    {
+        static const uint64_t tos[] = { 1, 2, 3, 4, 5, 14, 15, 16, 17, 100, 700 };
+        for (size_t i = 0; i < sizeof(tos) / sizeof(tos[0]); i++) {
+            const uint64_t to = tos[i];
+            const int64_t want = to <= 3 ? SEC_NS(2) : to <= 15 ? SEC_NS(10) : SEC_NS(60);
+            if (to >= E - 1) continue;           /* the peer must stay in the epoch */
+            snprintf(g_ctx, sizeof(g_ctx), "announce: in this node's epoch, %llu "
+                     "blocks before the next multiple", (unsigned long long)to);
+            CHECK(nlsh_status_ask_gap_ns(1, 6 * E - to, 5 * E + 3, E) == want,
+                  "2 s within 3 blocks, 10 s within 15, else every 60 s");
+        }
+    }
+    snprintf(g_ctx, sizeof(g_ctx), "announce: how often a peer is asked, the other cases");
+    CHECK(nlsh_status_ask_gap_ns(1, 3 * E + 5, 5 * E + 3, E) == SEC_NS(10),
+          "behind this node's epoch: every 10 s");
+    CHECK(nlsh_status_ask_gap_ns(1, 4 * E - 2, 5 * E + 3, E) == SEC_NS(2),
+          "behind this node's epoch, 2 blocks before its next epoch: every 2 s");
+    CHECK(nlsh_status_ask_gap_ns(1, 6 * E - 3, 5 * E + 3, E) == SEC_NS(2),
+          "3 blocks before the next epoch: 2 s (the first block that names it)");
+    CHECK(nlsh_status_ask_gap_ns(1, 6 * E - 4, 5 * E + 3, E) == SEC_NS(10),
+          "4 blocks before: 10 s");
+    CHECK(nlsh_status_ask_gap_ns(1, 6 * E + 5, 5 * E + 3, E) ==
+              nlsh_status_ask_gap_ns(1, 5 * E + 5, 5 * E + 3, E),
+          "ahead of this node's epoch: asked by the same rule as one inside it");
+    CHECK(nlsh_status_ask_gap_ns(1, 5 * E + 5, 5 * E + 3, 0) == SEC_NS(10),
+          "no epoch length known: 10 s");
+    if (E <= NLSH_STATUS_SOON_BLOCKS) {
+        for (uint64_t to = 1; to + 1 < E; to++)
+            CHECK(nlsh_status_ask_gap_ns(1, 6 * E - to, 5 * E + 3, E) <= SEC_NS(10),
+                  "short-epoch build: never the 60 s band, 10 s at the slowest");
+    } else {
+        CHECK(nlsh_status_ask_gap_ns(1, 5 * E + 5, 5 * E + 3, E) == SEC_NS(60),
+              "production epoch: the middle of an epoch is asked once a minute");
+    }
+    return 0;
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR");
     int rc = 0;
@@ -2213,8 +2398,8 @@ int main(void) {
     if (fps_init() != 0) { fprintf(stderr, "fps_init\n"); return 1; }
     snprintf(g_dir, sizeof(g_dir), "%s/lshost-XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(g_dir)) { fprintf(stderr, "mkdtemp\n"); return 1; }
-    if (group_table() || group_probe() || group_file() || group_delete() ||
-        group_db() || group_wire() || group_reach())
+    if (group_table() || group_announce() || group_probe() || group_file() ||
+        group_delete() || group_db() || group_wire() || group_reach())
         rc = 1;
     else
         printf("test_light_storage_host: %d checks passed\n", g_checks);

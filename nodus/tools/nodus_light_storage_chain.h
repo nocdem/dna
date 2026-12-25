@@ -74,15 +74,51 @@
  *
  * ── WHEN A REFRESH RUNS (nlsc_sched) ─────────────────────────────────────
  *  A pure function of the state and the time (plan 5.2 "When a refresh
- *  runs", "How often a header is verified", "The epoch boundary with many
- *  members"): c = max(60 s, members / 2 s); mandatory at every new verified
- *  header and at H + 1 of a new epoch; at once for a probe naming an epoch
- *  not verified yet; for an unknown asker at most one per 10 s; at an epoch
- *  boundary member i starts i / 2 seconds after header H + 1 exists, except
- *  the last `seats` members, a node without a place and a node whose last
- *  verified set is not set(H - E), who start at once; the boundary refresh
- *  takes the place of the ordinary one. A failed refresh holds every trigger
- *  back for NLSC_RETRY_NS.
+ *  runs", "The epoch boundary with many members"; decision 2026-12-25 "one
+ *  state proof per epoch", docs/plans/decisions/2026-12-25-light-storage-
+ *  proof-per-epoch.md): c = max(60 s, members / 2 s); ONE proof per epoch: a
+ *  refresh as soon as the validators announce the height H of a new epoch
+ *  (ann_b = (announced / E) * E: the state after block H is the state of epoch
+ *  H, so H is enough), WITHOUT a look for a header before it, because the
+ *  refresh verifies header h + 1 itself; at once for a probe naming an epoch not
+ *  verified yet, for this node's own row (see below) and for an unknown
+ *  asker, each at most one per interval (10 s for the asker and the probe); at
+ *  an epoch boundary member i starts i / 2 seconds after the validators
+ *  announced the epoch, except the last `seats` members, a node without a
+ *  place and a node whose last verified set is not set(H - E), who start at
+ *  once; the boundary refresh takes the place of the ordinary one. A refresh
+ *  that was published but is still in the old epoch (the node asked was a block
+ *  behind) is asked again after NLSC_AGAIN_NS, at most NLSC_AGAIN_TRIES times
+ *  for one ann_b, after that once per c; the first refresh of another ann_b comes
+ *  at the earliest NLSC_PROBE_GAP_NS after the last one of this kind. A newer
+ *  header of the same epoch starts
+ *  nothing: everything a context decides from changes at a boundary only. A
+ *  failed refresh holds every trigger back for NLSC_RETRY_NS. A published
+ *  context that lacks something (the seats of H + 2, member keys) is completed
+ *  by NLSC_WHY_INCOMPLETE: after NLSC_RETRY_NS for the seats, after c for the
+ *  keys.
+ *
+ *  A HEADER is looked for (CHECK_HEADER), at most once per c, ONLY while one of
+ *  these holds: there is no context yet; at least one whole epoch was missed
+ *  (ann_b above the context's boundary + E: the computer slept, the trust may
+ *  have expired; the first look at once, NLSC_PROBE_GAP_NS after the look
+ *  before at the earliest, and BEFORE the refresh, later ones per c); the validators announce a newer epoch and the last refresh failed; the
+ *  height they announce has not risen for NLSC_STATUS_SILENT_NS, because none
+ *  answers or those that do stand still (then the program works as it did
+ *  before: a look per c); the last look said there is no network. The loop
+ *  looks at an expired trust every NLCMD_REROOT_RETRY_NS (nodus_light_storage_
+ *  cmd.c), when the upkeep of the nodes asks for one (nlcmd_upd_t.look_wanted),
+ *  and, in a local test only, by `--update-every`. Otherwise nothing is
+ *  offered (NLSC_ACT_NONE).
+ *
+ *  THIS NODE'S OWN REGISTRY ROW (nlsc_look_own, NLSC_ACT_LOOK_OWN): once per c
+ *  except in the last NLSC_QUIET_BLOCKS before an epoch,
+ *  with a context present, ONE node (the next each time) is asked for this
+ *  node's own row (table 5) and it is compared with the row, or the absence,
+ *  of the last verified context. A difference ("changed") causes an own refresh
+ *  until the next refresh that ends published. The answer is used for nothing
+ *  else: only a proof changes the state, so a node that lies costs one refresh
+ *  per c at most.
  *
  * ── THE SESSIONS (nlsc_sessions; plan 5.11 "Session places") ────────────
  *  The storage role opens its 4001 sessions WITH THE NODE KEY (not the
@@ -98,7 +134,12 @@
  *  Chain thread (one thread; the only caller of nlsc_*):
  *    loop: ask nlsc_sched(); when it says CHECK_HEADER call the light
  *    client's update (the only place a new header is learned) and
- *    nls_note_trusted(latest height); when REFRESH call nlsc_refresh();
+ *    nls_note_trusted(latest height), then nlsc_note_check(); when REFRESH call
+ *    nlsc_refresh() and nlsc_note_refresh(); when LOOK_OWN call nlsc_look_own();
+ *    when it says NONE (or a time ahead) sleep, the sessions of a large set may
+ *    close meanwhile; before each pass fill the fields of nlsc_sched_in_t that
+ *    come from the host thread (nls_announced through nlsc_note_announced,
+ *    nls_epoch_wanted, nls_askers_unserved) and nlsc_sched_fill;
  *    call nlsc_serve_requests() once per loop for the downloader's
  *    light-block requests; sleep until the next due time or until the host
  *    thread raised a request. io->* may block on the network; they are
@@ -182,10 +223,29 @@ extern "C" {
 /** CHOSEN: the sessions of a role with c above 60 s are opened this long
  *  before work is due (connecting to up to 16 nodes takes a few seconds). */
 #define NLSC_SESSION_LEAD_NS        (5LL * 1000000000LL)
-/** The chain's pace, plan section 1 ("4.7 s a block"): an asker is
- *  remembered for one epoch of it (plan 5.2 step 1: "within the last
- *  epoch"). */
-#define NLSC_BLOCK_NS               4700000000LL
+/** CHOSEN (decision 2026-12-25): the announced height has not risen for this
+ *  long = the hint cannot be relied on (no validator answers, or only one that
+ *  stands still), and the header is looked for by interval as before. A chain
+ *  without transactions makes a block about every 65 s and the validators are
+ *  asked once a minute, so on a chain that runs a rise is seen within about 125 s.
+ *  The same time is how long one validator's answer counts for the announced
+ *  height. */
+#define NLSC_STATUS_SILENT_NS       (180LL * 1000000000LL)
+/** CHOSEN: a refresh of the announced epoch that was published but is still in
+ *  the old epoch (the node asked was a block behind its validators) is asked
+ *  again after this long: a block takes 4.4 s on a chain that is not idle, so
+ *  the node has usually caught up by then, and a node that stays behind costs
+ *  the others one question each 2 s, three times. */
+#define NLSC_AGAIN_NS               (2LL * 1000000000LL)
+/** CHOSEN: how many such repeats one announced epoch gets before the refresh
+ *  goes back to once per c. */
+#define NLSC_AGAIN_TRIES            3u
+/** CHOSEN: in the last blocks before an epoch (as the validators announce them)
+ *  no look at the own row and no upkeep of the nodes is begun: they may wait
+ *  seconds for a node that does not answer, and on a quiet chain the refresh has
+ *  about 9 s after block H (nodus_light_storage_host.h, NLSH_STATUS_NEAR_BLOCKS,
+ *  the same 3 blocks). */
+#define NLSC_QUIET_BLOCKS           3u
 
 /* ── what the embedder gives ─────────────────────────────────────────── */
 
@@ -356,6 +416,27 @@ int nlsc_refresh(nlsc_t *st, const nlsc_io_t *io, nls_t *hub,
  *  @return the number served. */
 size_t nlsc_serve_requests(nlsc_t *st, const nlsc_io_t *io, nls_t *hub);
 
+typedef enum {
+    NLSC_LOOK_NOTHING = 0,   /* no answer, rate limited, malformed, older than
+                              * the context, or no row to compare with        */
+    NLSC_LOOK_SAME,          /* the row (or its absence) is the context's     */
+    NLSC_LOOK_CHANGED        /* it differs: remembered until a refresh ends
+                              * published                                     */
+} nlsc_look_t;
+
+/** The look at this node's own registry row (decision 2026-12-25, point 4):
+ *  ONE node, the next one each call, is asked for the row of this node's key
+ *  (table 5, one key) and the answer is compared with the row, or the absence,
+ *  of the last verified context. Nothing but the "changed" mark comes of it
+ *  (it feeds nlsc_sched_fill's own_changed); the state is changed by a proof
+ *  only. Chain thread only; no lock held across the callback. */
+nlsc_look_t nlsc_look_own(nlsc_t *st, const nlsc_io_t *io);
+
+/** TEST ONLY: make the module believe a verified context of `members` members
+ *  exists (the look at the own row and the schedule need one), as the chain
+ *  thread's own call from a scripted source. Nothing is published to the hub. */
+void nlsc_test_set_context(nlsc_t *st, uint64_t members);
+
 /** The verified state the module holds (for the scheduler and `status`). */
 uint64_t nlsc_last_h(const nlsc_t *st);          /* 0 before the first        */
 uint64_t nlsc_members(const nlsc_t *st);         /* size of set(H), 0 none    */
@@ -388,9 +469,10 @@ nls_state_t nlsc_db_state(nlsc_db_action_t a);
 /* ── when a refresh runs ─────────────────────────────────────────────── */
 
 typedef enum {
-    NLSC_ACT_NONE = 0,
+    NLSC_ACT_NONE = 0,        /* nothing is due: the caller sleeps           */
     NLSC_ACT_CHECK_HEADER,    /* ask the light client for a new header       */
-    NLSC_ACT_REFRESH
+    NLSC_ACT_REFRESH,
+    NLSC_ACT_LOOK_OWN         /* ask one node for this node's own row        */
 } nlsc_act_t;
 
 typedef enum {
@@ -398,9 +480,13 @@ typedef enum {
     NLSC_WHY_FIRST,           /* no context yet                              */
     NLSC_WHY_PROBE,           /* a probe names an epoch not verified yet     */
     NLSC_WHY_ASKER,           /* an asker whose status is not in the proof   */
-    NLSC_WHY_BOUNDARY,        /* header H + 1 of a new epoch                 */
-    NLSC_WHY_HEADER,          /* a new verified header                       */
-    NLSC_WHY_INTERVAL         /* c has passed: look for a new header         */
+    NLSC_WHY_BOUNDARY,        /* a new epoch: announced by the validators, or
+                               * header H + 1 verified                       */
+    NLSC_WHY_OWN,             /* this node's own row: unknown, not written, or
+                               * the look said it changed (also the look)    */
+    NLSC_WHY_INTERVAL,        /* a header is looked for (see above)          */
+    NLSC_WHY_INCOMPLETE       /* the last context lacks the seats of H + 2 or
+                               * member keys                                  */
 } nlsc_why_t;
 
 typedef struct {
@@ -423,6 +509,41 @@ typedef struct {
     uint64_t place;                  /* i, 0-based, ascending fingerprint    */
     uint64_t last_set_epoch;         /* epoch_start of that last verified set */
     uint32_t seats;                  /* reporter seats                       */
+    /* decision 2026-12-25 (one proof per epoch) */
+    uint64_t announced_height;       /* the validators' hint (nls_announced),
+                                      * 0 = none; decides WHEN to look only   */
+    int64_t  announced_rose_ns;      /* when the announced height last rose
+                                      * (nlsc_note_announced); < 0 = never    */
+    uint64_t announced_top;          /* the highest one of them               */
+    int64_t  start_ns;               /* the loop's start: the silence of 180 s is
+                                      * counted from it when there never was
+                                      * an answer                             */
+    int      no_network;             /* the last look for a header said so   */
+    uint64_t checked_boundary;       /* the announced epoch a look "at once" was
+                                      * made for (nlsc_note_check); 0 = none  */
+    int      own_unknown;            /* the hub's state is STATUS_UNKNOWN, or
+                                      * the last write failed                 */
+    int      own_changed;            /* the look at the own row said "changed"
+                                      * (nlsc_sched_fill)                     */
+    int64_t  last_own_refresh_ns;    /* < 0 = none                           */
+    int64_t  last_look_ns;           /* the last own-row look or the last
+                                      * published refresh; < 0 = none        */
+    /* the epoch the validators announce */
+    uint64_t announced_b;            /* ann_b = (announced_top / E) * E, the
+                                      * highest seen (nlsc_note_announced)    */
+    int64_t  announced_b_ns;         /* the stamp of the answer at which ann_b
+                                      * last rose; < 0 = never                */
+    uint64_t again_b;                /* the ann_b the next two fields count    */
+    unsigned again_n;                /* published refreshes for it (they may
+                                      * have left the context in the old epoch) */
+    int64_t  again_last_ns;          /* when the last of them ended           */
+    int64_t  last_refresh_ns;        /* the end of the last refresh of any kind,
+                                      * published or not; < 0 = none          */
+    int      seats_missing;          /* the last context lacks the seats of
+                                      * H + 2 (nlsc_sched_fill)               */
+    int      keys_missing;           /* the key request of the last refresh
+                                      * ended without an answer, was malformed
+                                      * or had rejected keys (nlsc_sched_fill) */
 } nlsc_sched_in_t;
 
 typedef struct {
@@ -433,14 +554,38 @@ typedef struct {
 
 /** Fill the fields of `in` that the module knows from its last verified
  *  refresh: epoch_length, members, have_ctx, ctx_header_height, ctx_boundary,
- *  has_place, place, last_set_epoch. The rest is the embedder's. */
+ *  has_place, place, last_set_epoch, own_changed, seats_missing, keys_missing.
+ *  The rest is the embedder's. */
 void nlsc_sched_fill(const nlsc_t *st, nlsc_sched_in_t *in);
+
+/** The first state of the embedder's fields: every time "never" (-1), nothing
+ *  announced, `start_ns` the loop's start. */
+void nlsc_sched_init(nlsc_sched_in_t *in, int64_t start_ns);
+/** The validators' hint as the hub has it: the height, and the time of the
+ *  newest answer it came from. Only a height above every one before counts as a
+ *  rise, so that a middle that goes up and down by a block (a validator comes or
+ *  leaves) does not look like a chain that runs; one more than an epoch below
+ *  the highest means that one was wrong, and it is forgotten. The epoch
+ *  ann_b = (height / E) * E of the highest height seen, and the stamp at which
+ *  it last rose, are kept as well (E = in->epoch_length, set first). */
+void nlsc_note_announced(nlsc_sched_in_t *in, uint64_t height, int64_t stamp_ns);
+/** A look for a header was made at `now_ns`: the interval starts, and a look
+ *  made while the announced epoch was newer than the context's is the one "at
+ *  once" of that epoch. */
+void nlsc_note_check(nlsc_sched_in_t *in, int64_t now_ns);
+/** A refresh that `why` started has ended at `now_ns`; `published` = the hub
+ *  has a new context from it. Keeps the gaps of the probe, the asker and the
+ *  own row, the start of the next own-row look, the end of the last refresh and
+ *  the count of the published refreshes of one announced epoch. */
+void nlsc_note_refresh(nlsc_sched_in_t *in, nlsc_why_t why, int published,
+                       int64_t now_ns);
 
 /** c of plan 5.2 for `members` members. */
 int64_t nlsc_interval_ns(uint64_t members);
-/** When member `place` of `n` starts its boundary refresh after header H + 1
- *  exists: 0 for the groups that start at once, else place / 2 seconds. */
-int64_t nlsc_boundary_delay_ns(const nlsc_sched_in_t *in);
+/** When this node starts its refresh of the epoch whose boundary is `boundary`,
+ *  counted from the moment the epoch is known: 0 for the groups that start at
+ *  once, else place / 2 seconds. */
+int64_t nlsc_boundary_delay_ns(const nlsc_sched_in_t *in, uint64_t boundary);
 /** The next action and when it is due. Pure. */
 void nlsc_sched(const nlsc_sched_in_t *in, int64_t now_ns,
                 nlsc_sched_out_t *out);

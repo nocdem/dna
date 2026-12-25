@@ -458,6 +458,20 @@ static void pump(int ms) {
     g_checks++; \
 } while (0)
 
+/* The same for a state that passes by ("the build is under way"): the condition
+ * is looked at after EVERY pass of the two nodes. A pass sends at most one
+ * request of a build, so the state between the third request and the end cannot
+ * be missed; pump(10) makes many passes, and a build of a few pieces can begin
+ * and end inside one of them. */
+#define WAIT_EVERY_PASS(cond, ms, msg) do { \
+    int64_t e_ = now_ms() + (ms); \
+    while (!(cond)) { \
+        if (now_ms() > e_) { CHECK(0, "timeout: " msg); } \
+        pump(0); \
+    } \
+    g_checks++; \
+} while (0)
+
 /* ── the context ─────────────────────────────────────────────────────── */
 
 typedef struct {
@@ -589,7 +603,11 @@ static int publish(node_t *n, const cspec_t *s) {
     if (!c) return -1;
     (void)nls_publish(n->hub, c);
     (void)nls_note_trusted(n->hub, n->h + 1);
-    n->h++;
+    /* the next context is one block higher, but never out of this epoch: since
+     * the decision 2026-12-25 files are served from a context only while the
+     * latest verified header is in ITS epoch (a short-epoch build has only E
+     * blocks of it) */
+    if (n->h + 2 <= s->boundary + E_LEN) n->h++;
     return 0;
 }
 
@@ -1155,7 +1173,7 @@ static int case_restart(void) {
     CHECK(publish(&N[IA], &sa) == 0 && publish(&N[IB], &sb) == 0, "contexts");
     CHECK(node_start(&N[IA]) == 0 && node_start(&N[IB]) == 0, "nodes");
     PUT_RECORD(&N[IA], &N[IB]);
-    WAIT((nlsf_stats(nlsh_files(N[IA].L), &f1), f1.requests_sent >= 3 && f1.files_done == 0),
+    WAIT_EVERY_PASS((nlsf_stats(nlsh_files(N[IA].L), &f1), f1.requests_sent >= 3 && f1.files_done == 0),
          240000, "the build is under way");
     node_stop(&N[IA]);                        /* freed in the middle of a build */
     CHECK(nodus_seg_held(N[IA].seg, 2) == 0, "nothing was published");
@@ -1189,7 +1207,7 @@ static int case_claimed(void) {
     CHECK(publish(&N[IA], &sa) == 0 && publish(&N[IB], &sb) == 0, "contexts");
     CHECK(node_start(&N[IA]) == 0 && node_start(&N[IB]) == 0, "nodes");
     PUT_RECORD(&N[IA], &N[IB]);
-    WAIT((nlsf_stats(nlsh_files(N[IA].L), &fs), fs.requests_sent >= 3 &&
+    WAIT_EVERY_PASS((nlsf_stats(nlsh_files(N[IA].L), &fs), fs.requests_sent >= 3 &&
           fs.open_k == 2 && fs.files_done == 0), 240000, "the build is under way");
     CHECK(nodus_seg_path(N[IA].seg, 2, NODUS_SEG_F_DAT_TMP, p, sizeof(p)) == 0, "path");
     g_claim_k = 2;                            /* the fresh-block module claims it */
@@ -1265,7 +1283,9 @@ static int case_leave(void) {
     sa.holders[1] = sa.holders[2] = 0;
     sa.n_hold = 0;
     CHECK(publish(&N[IA], &sa) == 0, "a context that holds nothing");
-    (void)nls_note_trusted(N[IA].hub, N[IA].h + 20);      /* the height moved   */
+    /* CHANGED (decision 2026-12-25): the height moved INTO THE NEXT EPOCH; a newer
+     * header of the same epoch (h + 20 was one) no longer pauses the deletion */
+    (void)nls_note_trusted(N[IA].hub, 41 * E_LEN + 1);
     pump(800);
     CHECK((nlsf_stats(nlsh_files(N[IA].L), &fs), fs.open_k == 0),
           "the build of 2 was closed when k left the hold list");
@@ -1274,8 +1294,9 @@ static int case_leave(void) {
           access(p, F_OK) == 0, "nor the partial file");
 
     snprintf(g_ctx, sizeof(g_ctx), "leave: then the loop deletes");
-    N[IA].h += 20;
-    CHECK(publish(&N[IA], &sa) == 0, "the context of the new height");
+    N[IA].h = 41 * E_LEN + 5;                 /* the next epoch's context          */
+    sa.boundary = 41 * E_LEN;
+    CHECK(publish(&N[IA], &sa) == 0, "the context of the new epoch");
     WAIT(access(p, F_OK) != 0, 20000, "the partial file of segment 2 is deleted");
     CHECK(access(p10, F_OK) == 0, "the one of the newest period is not");
     CHECK(nodus_seg_held(N[IA].seg, 1) == !many,

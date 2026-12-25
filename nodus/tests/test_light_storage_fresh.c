@@ -47,11 +47,19 @@
  *           never recorded, the file stays where it is (deletion is the host's
  *           alone), no second build, claims 0. Break: `== 0` to `!= 0` on the
  *           memcmp in record_one.
- *  spans    spans of exactly E, three in a row (E each), and a complete file
- *           of ONE block resumed at the start: hashes of every height are in
- *           storage.db and equal the chain's, one span per E blocks (not per
- *           header: a header less than E above does not open a span). Break:
- *           `T < c + EPOCH` to `T <= c`.
+ *  spans    a span of exactly E, then the next epochs one by one, and a complete
+ *           file of ONE block resumed at the start: hashes of every height are
+ *           in storage.db and equal the chain's; one span per EPOCH, not per
+ *           header: with c a multiple of E the first context of the next epoch
+ *           opens one although its T is only E - 1 above c (the old rule waited a
+ *           whole epoch), a second context of that epoch none, and the
+ *           next epoch's span starts where the last ended; (decision
+ *           2026-12-25) a T that is a little LESS than E above c but in the next
+ *           epoch opens one (E - 12 in production), a second context of that
+ *           epoch none. Break: span_due() `T > c && boundary_of(T) >= c` to
+ *           `boundary_of(T) > c` (the cases with c a multiple of E fail) or to
+ *           `T >= c + EPOCH` (the E - 12 case fails) or to `T > c` (the
+ *           same-epoch cases fail).
  *  periodend the last block of a period waits for block kP + 1 of the next
  *           span: after the span (P, 2P] there is no build; after the span
  *           (2P, 2P + E] the writer runs and finishes (the set from the
@@ -792,26 +800,65 @@ static int t_spans(void) {
     nlsb_stats_t st;
     const uint64_t E = DNAC_EPOCH_LENGTH;
 
-    /* exactly E, then a header less than E above does not open a span */
+    /* c is a multiple of E after a span of exactly E: the FIRST context of the
+     * next epoch opens a span although its header is only E - 1 above c (CHANGED:
+     * the old rule waited for a header E above, a whole epoch); a second header of
+     * that epoch opens none; the next epoch opens the third, from where the second
+     * ended. */
     CHECK(th_init(&t, "spans", 4, 1, P_LEN + E, 0) == 0, "setup");
     CHECK(run_until(&t, W_SPANS_DONE, 1, 6000) == 0, "a span of E blocks");
     nlsb_stats(t.f, &st);
     CHECK(st.span_low == P_LEN && st.span_high == P_LEN + E, "(P, P + E]");
     CHECK(hashes_equal(&t, P_LEN, P_LEN + E) == 0, "its hashes");
-    CHECK(th_set_ctx(&t, 1, P_LEN + 2 * E - 1, NULL) == 0, "a header E - 1 above");
+    CHECK(th_set_ctx(&t, 1, P_LEN + 2 * E - 1, NULL) == 0,
+          "the first header of the next epoch, E - 1 above c");
+    CHECK(run_until(&t, W_SPANS_DONE, 2, 6000) == 0,
+          "c is a multiple of E: this epoch opens a span");
+    nlsb_stats(t.f, &st);
+    CHECK(st.span_low == P_LEN + E && st.span_high == P_LEN + 2 * E - 1,
+          "(P + E, P + 2E - 1]");
+    CHECK(th_set_ctx(&t, 1, P_LEN + 2 * E, NULL) == 0, "T = P + 2E, the same epoch");
     run_rounds(&t, 300);
-    CHECK(stat_of(&t, W_OPENED) == 1, "one span per E blocks, not per header");
-    /* three in a row */
-    CHECK(th_set_ctx(&t, 1, P_LEN + 2 * E, NULL) == 0, "T = P + 2E");
-    CHECK(run_until(&t, W_SPANS_DONE, 2, 6000) == 0, "the second span");
-    CHECK(th_set_ctx(&t, 1, P_LEN + 3 * E, NULL) == 0, "T = P + 3E");
+    CHECK(stat_of(&t, W_OPENED) == 2, "never two spans in one epoch, not per header");
+    CHECK(th_set_ctx(&t, 1, P_LEN + 2 * E + 1, NULL) == 0, "T = P + 2E + 1, the next epoch");
     CHECK(run_until(&t, W_SPANS_DONE, 3, 6000) == 0, "the third span");
     nlsb_stats(t.f, &st);
-    CHECK(st.span_low == P_LEN + 2 * E && st.span_high == P_LEN + 3 * E,
+    CHECK(st.span_low == P_LEN + 2 * E - 1 && st.span_high == P_LEN + 2 * E + 1,
           "each span starts where the last one ended");
-    CHECK(hashes_equal(&t, P_LEN, P_LEN + 3 * E) == 0, "all hashes, no gap");
-    CHECK(spool_equal(&t, P_LEN, P_LEN + 3 * E) == 0, "the spool equals the chain");
+    CHECK(hashes_equal(&t, P_LEN, P_LEN + 2 * E + 1) == 0, "all hashes, no gap");
+    CHECK(spool_equal(&t, P_LEN, P_LEN + 2 * E + 1) == 0, "the spool equals the chain");
     th_free(&t);
+
+    /* The decision 2026-12-25 (one proof per epoch): a context's header lies a few
+     * blocks after its boundary, and the one before it a few blocks later, so
+     * T' - c can be just under E (E - 12 in production). The new rule: a span
+     * opens when the epoch of T' is above c; a second context of that epoch
+     * opens none. (The cases above keep T = c + kE, where the old `T >= c + E`
+     * also holds.) */
+    {
+        const uint64_t d = E >= 36 ? 12 : E / 3;      /* the shortfall            */
+        const uint64_t a = d + 5;                     /* T of the first span      */
+        const uint64_t T1 = P_LEN + E + a;            /* epoch (P + E, P + 2E]    */
+        const uint64_t T2 = T1 + E - d;               /* epoch (P + 2E, P + 3E]   */
+        CHECK(th_init(&t, "spans_epoch", 4, 1, T1, 0) == 0, "setup");
+        CHECK(run_until(&t, W_SPANS_DONE, 1, 6000) == 0, "the first span, (P, T1]");
+        nlsb_stats(t.f, &st);
+        CHECK(st.span_low == P_LEN && st.span_high == T1, "(P, T1]");
+        CHECK(th_set_ctx(&t, 1, T1 + 3, NULL) == 0, "a second context of the same epoch");
+        run_rounds(&t, 300);
+        CHECK(stat_of(&t, W_OPENED) == 1, "the same epoch opens no second span");
+        CHECK(th_set_ctx(&t, 1, T2, NULL) == 0, "T' = c + E - 12, in the next epoch");
+        CHECK(T2 - T1 == E - d && T2 < T1 + E, "less than E above c");
+        CHECK(run_until(&t, W_SPANS_DONE, 2, 6000) == 0,
+              "a span opens although T' is less than E above c");
+        nlsb_stats(t.f, &st);
+        CHECK(st.span_low == T1 && st.span_high == T2, "(T1, T']");
+        CHECK(th_set_ctx(&t, 1, T2 + 2, NULL) == 0, "a second context of that epoch");
+        run_rounds(&t, 300);
+        CHECK(stat_of(&t, W_OPENED) == 2, "never two spans in one epoch");
+        CHECK(hashes_equal(&t, P_LEN, T2) == 0, "all hashes, no gap");
+        th_free(&t);
+    }
 
     /* a complete file of ONE block, resumed at the start */
     CHECK(th_init(&t, "span1", 0, 1, P_LEN + 5, 0) == 0, "setup");
@@ -1136,6 +1183,34 @@ static int t_caps(void) {
     CHECK(t.sends == s0 && t.reports[NLSB_REP_SPAN_WRITE] == 1, "and nothing more is said");
     CHECK(th_set_ctx(&t, 1, P_LEN + 3 * E + 1, NULL) == 0, "the next context");
     CHECK(run_until(&t, W_SPANS_DONE, 1, 8000) == 0, "it tries again and completes");
+    CHECK(hashes_equal(&t, P_LEN, P_LEN + 3 * E) == 0, "hashes");
+    CHECK(spool_equal(&t, P_LEN, P_LEN + 3 * E) == 0, "bytes");
+    th_free(&t);
+
+    /* a write error in a span file is tried again NLSB_FAILED_RETRY_NS after it,
+     * with no new context (a context comes once per epoch). What it proves: it
+     * stays failed before the time, is cleared after it, the log line (the
+     * report row) is not repeated, and the span goes on to completion with
+     * the same hashes and bytes. Flags: none; leaves the spool of the case
+     * (removed by th_free). Falsely passes if the context moved on its own:
+     * none is published in this case. */
+    CHECK(th_init(&t, "caps_e", 4, 1, P_LEN + 3 * E, 0) == 0, "setup");
+    CHECK(run_accepted(&t, 5, 400) == 0, "the span is under way");
+    g_wr_fail = 1;
+    run_rounds(&t, 5);
+    CHECK(t.reports[NLSB_REP_SPAN_WRITE] == 1, "reported once");
+    nlsb_stats(t.f, &st);
+    CHECK(st.failed && !st.span_open, "failed, nothing asked for");
+    t.now += NLSB_FAILED_RETRY_NS - NS(5);
+    run_rounds(&t, 5);
+    nlsb_stats(t.f, &st);
+    CHECK(st.failed, "still failed before the minute is over");
+    t.now += NS(6);
+    run_rounds(&t, 2);
+    nlsb_stats(t.f, &st);
+    CHECK(!st.failed, "tried again after the minute, no context came");
+    CHECK(t.reports[NLSB_REP_SPAN_WRITE] == 1, "and the report was not repeated");
+    CHECK(run_until(&t, W_SPANS_DONE, 1, 8000) == 0, "the span completes");
     CHECK(hashes_equal(&t, P_LEN, P_LEN + 3 * E) == 0, "hashes");
     CHECK(spool_equal(&t, P_LEN, P_LEN + 3 * E) == 0, "bytes");
     th_free(&t);

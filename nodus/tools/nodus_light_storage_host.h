@@ -94,12 +94,36 @@ extern "C" {
 #define NLSH_WISH_BLOCK_NS (600LL * 1000000000LL)
 
 /** CHOSEN: how often a connected validator or pin is asked for its status
- *  (0x40) while it is not known to be at this node's current epoch, and the
- *  longest a known height is believed. The reference sends a status request
- *  every 10 s to everybody (cmt_bsync_reactor.h CMT_BSYNC_STATUS_UPDATE_
- *  INTERVAL_NS); a checker that is behind the epoch is asked at that pace, one
- *  that is in it is left alone until the epoch ends. */
+ *  (0x40) while it is not known to be at this node's current epoch. The
+ *  reference sends a status request every 10 s to everybody (cmt_bsync_
+ *  reactor.h CMT_BSYNC_STATUS_UPDATE_INTERVAL_NS); a checker that is behind the
+ *  epoch is asked at that pace. */
 #define NLSH_STATUS_ASK_NS (10LL * 1000000000LL)
+/** CHOSEN (decision 2026-12-25): how often one that is already in this node's
+ *  epoch is asked while the next multiple of E is far away. The answers are the
+ *  hint of the chain's height (which tells the chain thread when a new epoch has
+ *  begun), so they are not left alone for the epoch; once a minute is three
+ *  answers in the window below. */
+#define NLSH_STATUS_ASK_IN_EPOCH_NS (60LL * 1000000000LL)
+/** CHOSEN: the blocks before the next multiple of E (counted from the height the
+ *  peer announced) within which a peer is asked every NLSH_STATUS_ASK_NEAR_NS:
+ *  a validator probes at tip H + 2 and waits 10 s, so the proof of epoch H has
+ *  to be taken within seconds of block H, and the chain thread acts on the first
+ *  answer that names H. At a block time of 4.7 s three blocks are 14 s. */
+#define NLSH_STATUS_NEAR_BLOCKS 3u
+#define NLSH_STATUS_ASK_NEAR_NS (2LL * 1000000000LL)
+/** CHOSEN: the blocks within which a peer is asked every NLSH_STATUS_ASK_SOON_NS
+ *  (the reference's own pace, 10 s): 15 blocks are about 70 s at 4.7 s a block,
+ *  so one of these asks falls into the near window above. */
+#define NLSH_STATUS_SOON_BLOCKS 15u
+#define NLSH_STATUS_ASK_SOON_NS NLSH_STATUS_ASK_NS
+/** The longest one validator's answer counts for the announced height. */
+#define NLSH_STATUS_FRESH_NS NLSC_STATUS_SILENT_NS
+
+/** CHOSEN (decision 2026-12-25): a write error stops building until the next
+ *  context or this long after the error, whichever comes first (a context now
+ *  comes once per epoch). */
+#define NLSH_DISK_RETRY_NS NLSB_FAILED_RETRY_NS
 
 /** The time a probe may be held: the reporter's own budget (10 s). */
 #define NLSH_HOLD_MAX_NS   ((int64_t)NODUS_STPROBE_BUDGET_MS * 1000000LL)
@@ -194,13 +218,17 @@ typedef struct {
     nlsh_file_act_t      act;
     nodus_stfetch_code_t code;
     int                  hand_to_hub;   /* the asker is a member whose status
-                                         * is not in the proof: nls_request_
-                                         * asker was (or is to be) called      */
+                                         * is not in the proof of this context:
+                                         * nls_request_asker(.., unserved 1) was
+                                         * called by nlsh_file_check, and the
+                                         * host thread only reads this to count
+                                         * it                                  */
 } nlsh_file_res_t;
 
 /** The order of plan 5.9 "Files": 1. the asker is a member of the CURRENT
  *  frozen set (so no stranger reaches the hub's table); 2. the files are not
- *  paused (the latest trusted height is not above the context's); 3. its
+ *  paused (no verified header of a newer epoch than the context's: a newer
+ *  header of the same epoch pauses nothing, nls_files_allowed); 3. its
  *  registry row is ACTIVE by the proof of this context ("unknown set" and the
  *  hub's list when the proof does not carry it); 4. k is published; 5. k is in
  *  this node's hold list. Nothing is read from disk here. */
@@ -349,12 +377,18 @@ typedef struct {
     uint64_t files_pending_served, files_pending_dropped; /* a request that
                                   * found the queue busy: answered later / not */
     uint64_t addr_set;           /* own addresses handed to the host         */
+    uint64_t askers_handed;      /* requests of a member whose status the
+                                  * context did not carry (hand_to_hub)       */
     int      held_now;           /* probes held at this moment               */
     int      disk_error;         /* a file could not be written: building
-                                  * waits for the next context               */
+                                  * waits for the next context or
+                                  * NLSH_DISK_RETRY_NS                       */
     nlsh_caps_t caps;
 } nlsh_stats_t;
 void nlsh_stats(const nlsh_t *h, nlsh_stats_t *out);
+/** TEST ONLY: report a write error as the files and fresh-block modules do (the
+ *  host's thread only; a test that polls by hand is that thread). */
+void nlsh_test_disk_error(nlsh_t *h);
 
 /** The fetch of the assigned files (counters for tests and `status`); NULL
  *  after the host closed or without a database. */
@@ -362,6 +396,42 @@ nlsf_t *nlsh_files(nlsh_t *h);
 /** The fresh blocks (counters for tests and `status`); NULL after the host
  *  closed, without a database or without embed.light_block. */
 nlsb_t *nlsh_fresh(nlsh_t *h);
+
+/** One connected validator or pin as the announced height sees it. */
+typedef struct {
+    int      have;           /* it has answered a status request            */
+    uint64_t height;         /* the block store height it announced          */
+    int64_t  answered_ns;    /* the monotonic time of that answer            */
+} nlsh_ann_peer_t;
+
+/** The height the validators announce (decision 2026-12-25): the LOWER MEDIAN of
+ *  the heights of the peers whose last answer is not older than
+ *  NLSH_STATUS_FRESH_NS at `now_ns`, so that one liar cannot move it when three
+ *  or more are connected. `*newest_ns` is the time of the newest answer of ANY
+ *  peer that has answered (fresh or not), -1 when none has. @return the height,
+ *  0 when no fresh answer exists. A hint only (what it decides:
+ *  nodus_light_storage.h, "announced"); nothing is trusted from it. */
+uint64_t nlsh_announced_height(const nlsh_ann_peer_t *peers, size_t n,
+                               int64_t now_ns, int64_t *newest_ns);
+
+/** The height the reach module uses as this node's own (decision 2026-12-25):
+ *  the latest trusted height, or the announced one when that is higher, but never
+ *  more than two epochs above the trusted one: so the bound of a pending record
+ *  goes on inside an epoch without a header check. */
+uint64_t nlsh_reach_height_of(uint64_t latest_trusted, uint64_t announced,
+                              uint64_t epoch_length);
+
+/** How often a peer is asked for its status. `to` = the blocks from its
+ *  announced height to the next multiple of E (1 .. E). A peer whose announced
+ *  height (minus one: the committed one) is already in the epoch of
+ *  `own_height`: `to` <= NLSH_STATUS_NEAR_BLOCKS: NLSH_STATUS_ASK_NEAR_NS;
+ *  `to` <= NLSH_STATUS_SOON_BLOCKS: NLSH_STATUS_ASK_SOON_NS; else
+ *  NLSH_STATUS_ASK_IN_EPOCH_NS. A peer behind that epoch: NLSH_STATUS_ASK_NS,
+ *  or NLSH_STATUS_ASK_NEAR_NS when its `to` is within the near blocks. A peer
+ *  that has not answered is asked at NLSH_STATUS_ASK_NS. With E = 15 (short-epoch
+ *  build) `to` never exceeds 15: there is no 60 s band. */
+int64_t nlsh_status_ask_gap_ns(int have_status, uint64_t peer_height,
+                               uint64_t own_height, uint64_t epoch_length);
 
 /** The status height a peer announced on 0x40 (its block store height), or
  *  false while unknown. One place keeps the heights. */

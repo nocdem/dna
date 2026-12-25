@@ -29,8 +29,9 @@
  *     nodes that recover after a wait; header h + 1 not there yet (only
  *     h + 1 is ever asked for) and never there.
  *  F  publication rules: an older result never replaces a newer one; the
- *     latest trusted height only rises; files are paused from a newer
- *     header; a context in use while it is replaced is freed by its last
+ *     latest trusted height only rises; files are paused from a header of a
+ *     newer EPOCH (a newer header of the same epoch pauses nothing, group P);
+ *     a context in use while it is replaced is freed by its last
  *     user (threads; build with -DNODUS_LS_TSAN=ON for ThreadSanitizer).
  *  G  askers: unknown, active, exiting, left out; more than 127; own key
  *     dropped from the askers; every proof's keys strictly ascending 1..128
@@ -55,6 +56,44 @@
  *     advancing between the decision and the file.
  *  M  the downloader's light-block requests through the hub; the mutex is
  *     free during every callback (nls_idle inside each scripted node).
+ *  P  one state proof per epoch (decision 2026-12-25, docs/plans/decisions/
+ *     2026-12-25-light-storage-proof-per-epoch.md): boundary_of and the
+ *     announced height of the hub; files pause only for a newer EPOCH; askers
+ *     counted in epochs (kept for the epoch of the last request and the one
+ *     after, tries used up = quiet until the next epoch, a mark against a
+ *     context that is no longer current causes nothing); the look at the own
+ *     registry row (same, changed, left out, silent, rate limited, malformed,
+ *     older than the proof, a lying node); a context that lacks the seats of
+ *     H + 2 or member keys is completed soon (a key request that got no
+ *     answer, was malformed or had a rejected key is reported, "none of them
+ *     kept" and a short answer are not); a whole BOUNDARY against the
+ *     scheduler with the block times measured on a quiet chain (H + 1 4.4 s,
+ *     H + 2 4.6 s after it, then 64.6 s), at 4.7 s and at 64.6 s a block, with the
+ *     validators asked every 2 s near the boundary, also when the first node
+ *     asked is a block behind and when the validators change at H: the
+ *     context of H is published before the first validator's probe (tip H + 2,
+ *     10 s) runs out, one proof (two when the first node was behind), no look
+ *     for a header; a negative control with the old ask gap of 60 s fails that
+ *     bound. K: the announced epoch starts the refresh at once (start delay of
+ *     the place, the epoch and its stamp follow the highest height, a published
+ *     refresh still in the old epoch is asked again after 2 s three times and
+ *     then per interval, a failed one counts nothing and waits the retry
+ *     floor, a header is looked for first only when a whole epoch was missed
+ *     and later only per interval after a failed refresh, no context: the look
+ *     is offered when the refresh must wait). Changed existing checks, with the
+ *     reason: F (a newer header of the same epoch no longer pauses files), G
+ *     (askers need a context to be found missing in, the max-age parameters are
+ *     gone), K (a header is looked for only for a reason, a newer header of the
+ *     same epoch starts no refresh, NLSC_WHY_HEADER is gone; the look "at once"
+ *     for an announced newer epoch is gone, the refresh comes at once instead;
+ *     nlsc_boundary_delay_ns takes the boundary). Nothing else was weakened. The
+ *     scheduler cases of P use the pure functions only (the loop of the program
+ *     is driven by the same state, nlsc_sched_in_t). Compile flags: none (E =
+ *     DNAC_EPOCH_LENGTH, 15 in the short build; no literal 720). Leaves nothing
+ *     behind. Can pass falsely: the boundary case is a model of the loop and of
+ *     the refresh's waits (the loop's bookkeeping is the helpers it calls,
+ *     nlsc_note_check and nlsc_note_refresh), not the thread itself; the ask
+ *     gaps are a copy of the host's rule, pinned in test_light_storage_host.
  *
  * ── PARAMETERS ──────────────────────────────────────────────────────────
  *  E = DNAC_EPOCH_LENGTH of the build (720 shipped, 15 in the short-epoch
@@ -103,7 +142,8 @@
  *  M12 light_storage.c nls_ctx_release(): drop the `--c->refs` ......... F
  *  M13 light_storage.c nls_next_delete(): height_unchanged = 1 ......... L
  *  M14 chain.c nlsc_boundary_delay_ns(): drop the `place + seats` test . K
- *  M15 chain.c nlsc_sched(): the boundary branch replaced by HEADER .... K
+ *  M15 chain.c nlsc_sched(): the boundary test dropped (every newer header
+ *      of the same epoch starts a refresh again) ....................... K, P
  *  M16 chain.c nlsc_db_open(): IO also deletes the file ................ I
  *  M17 chain.c attempt(): `if (pf.generation < ...) SOFT` removed ...... J
  *  M18 chain.c fetch_list(): the NLSC_LIST_MAX_BYTES test removed (the case
@@ -601,8 +641,14 @@ typedef struct {
     uint64_t lie_h;              /* if non-zero: the height the proof names  */
     int64_t  reg_ns;             /* the registry answer takes this long      */
     int      skip_reg_idx;       /* a registry row left out, -1 = none       */
+    int      reg_flip;           /* the status byte of every registry row answered
+                                  * is turned over (a node that lies about a row;
+                                  * the look at the own row)                  */
+    int      reg_bad_len;        /* the registry answer is 7 bytes too long (malformed) */
+    int      key_mode;           /* KM_*: how this node answers the key table (7) */
     unsigned n_proof, n_rows[8];
 } snode_t;
+enum { KM_OK = 0, KM_SILENT, KM_BAD_LEN, KM_REJECT, KM_NONE, KM_SHORT };
 
 typedef struct {
     nls_t   *hub;
@@ -933,12 +979,17 @@ static nlsc_reply_t io_rows(void *u, size_t node, unsigned t,
         }
     } else if (t == 5) {
         e->now += sn->reg_ns;
-        buf = malloc(nf * NODUS_SA_REGISTRY_ROW_LEN + 1);
+        buf = malloc(nf * NODUS_SA_REGISTRY_ROW_LEN + 16);
         if (!buf) { free(ro); return NLSC_R_SILENT; }
         len = world_reg_rows(w, fps, nf, sn->skip_reg_idx, buf);
+        if (sn->reg_flip)
+            for (size_t o = 0; o < len; o += NODUS_SA_REGISTRY_ROW_LEN)
+                buf[o + 136] ^= 1;                      /* the status byte    */
+        if (sn->reg_bad_len && len) len += 7;           /* malloc'd nf rows + 1 */
         height = w->h + (uint64_t)sn->rows_h_delta;
     } else {
-        buf = malloc(nf * NODUS_SA_KEY_ROW_LEN + 1);
+        if (sn->key_mode == KM_SILENT) { free(ro); return NLSC_R_SILENT; }
+        buf = malloc(nf * NODUS_SA_KEY_ROW_LEN + 16);
         if (!buf) { free(ro); return NLSC_R_SILENT; }
         for (size_t i = 0; i < nf; i++) {
             int x = idx_of_fp(fps[i]);
@@ -947,6 +998,12 @@ static nlsc_reply_t io_rows(void *u, size_t node, unsigned t,
             memcpy(buf + len + 64, g_pk[x], DNAC_PUBKEY_SIZE);
             len += NODUS_SA_KEY_ROW_LEN;
         }
+        /* the answers of a node that does not give the keys it was asked for */
+        if (sn->key_mode == KM_BAD_LEN && len) len += 7;            /* malformed */
+        if (sn->key_mode == KM_REJECT && len) buf[64] ^= 1;         /* a key whose hash is not its fingerprint */
+        if (sn->key_mode == KM_NONE) len = 0;                       /* none kept */
+        if (sn->key_mode == KM_SHORT && len >= NODUS_SA_KEY_ROW_LEN)
+            len -= NODUS_SA_KEY_ROW_LEN;                            /* a short, honest answer */
         height = w->h;
     }
     ro->buf = buf;
@@ -1564,7 +1621,7 @@ typedef struct {
     nls_t *hub;
     int stop;                       /* __atomic: set by the publisher        */
     unsigned seen_bad;
-    unsigned long acquired;
+    unsigned long acquired;         /* __atomic: the publisher waits for the 1st */
 } reader_t;
 
 static void *reader_main(void *p) {
@@ -1578,7 +1635,7 @@ static void *reader_main(void *p) {
             if (f->magic != FAKE_MAGIC || f->dead) r->seen_bad++;
             sched_yield();
         }
-        r->acquired++;
+        __atomic_fetch_add(&r->acquired, 1, __ATOMIC_RELEASE);
         nls_ctx_release(c);
     }
     if (spins >= SPIN_BOUND) r->seen_bad += 1000000;   /* the bound expired */
@@ -1605,7 +1662,8 @@ static int group_f(void) {
     CHECK(nls_publish(hub, fake_ctx(hub, 105, 9, 8, 0)) == NLS_PUB_CONFLICT,
           "the same header with another app_hash");
     CHECK(nls_conflicts(hub) == 1, "counted");
-    CHECK(nls_publish(hub, fake_ctx(hub, 105, 2, 8, 0)) == NLS_PUB_REPLACED,
+    CHECK(nls_publish(hub, fake_ctx(hub, 105, 2, 8, nls_boundary_of(106, E_LEN))) ==
+              NLS_PUB_REPLACED,
           "the same header, the same app_hash: replaced as a whole");
     CHECK(c->sa != NULL && ((fake_sa_t *)c->sa)->magic == FAKE_MAGIC,
           "a context in use survives its replacement");
@@ -1621,8 +1679,24 @@ static int group_f(void) {
           "a header from the past never becomes the latest");
     c = nls_acquire(hub);
     CHECK(c->header_height == 106 && nls_files_allowed(hub, c), "equal: files");
-    CHECK(nls_note_trusted(hub, 107) == 1 && !nls_files_allowed(hub, c),
-          "a newer verified header pauses the files");
+    /* CHANGED by the decision 2026-12-25 (one proof per epoch): a newer verified
+     * header of the SAME epoch no longer pauses the files; only one of a newer
+     * epoch does (before: any newer header did) */
+    CHECK(nls_note_trusted(hub, 107) == 1 && nls_files_allowed(hub, c),
+          "a newer verified header of the same epoch pauses nothing");
+    {
+        nls_status_t sx;
+        const uint64_t cb = c->boundary;
+        CHECK(nls_note_trusted(hub, cb + E_LEN) == 1 && nls_files_allowed(hub, c),
+              "the last block of the context's epoch is still its epoch");
+        nls_status_get(hub, &sx);
+        CHECK(!sx.files_paused, "status: not paused");
+        CHECK(nls_note_trusted(hub, cb + E_LEN + 1) == 1 &&
+                  !nls_files_allowed(hub, c),
+              "the first header of the next epoch pauses the files");
+        nls_status_get(hub, &sx);
+        CHECK(sx.files_paused, "status: paused by the same rule");
+    }
     nls_ctx_release(c);
 
     snprintf(g_ctx, sizeof(g_ctx), "F epoch wanted by a probe");
@@ -1643,8 +1717,7 @@ static int group_f(void) {
     {
         reader_t rd[THREADS];
         pthread_t th[THREADS];
-        unsigned long total = 0;
-        unsigned bad = 0;
+        unsigned bad = 0, idle = 0;
         nls_free(hub);
         hub = nls_new();
         g_destroyed = 0;
@@ -1653,6 +1726,17 @@ static int group_f(void) {
             rd[i].hub = hub;
             CHECK(pthread_create(&th[i], NULL, reader_main, &rd[i]) == 0, "thread");
         }
+        /* the readers start when the machine lets them: the first context waits
+         * for each of them to have used it once, so that the others are
+         * published while all of them read (on a busy machine every publication
+         * could be over before one reader ran). A reader that never gets there
+         * ends at SPIN_BOUND and is counted as bad */
+        CHECK(nls_publish(hub, fake_ctx(hub, 999, 7, 8, 0)) == NLS_PUB_REPLACED,
+              "the first one");
+        for (int i = 0; i < THREADS; i++)
+            for (unsigned long s = 0; s < SPIN_BOUND &&
+                     __atomic_load_n(&rd[i].acquired, __ATOMIC_ACQUIRE) == 0; s++)
+                sched_yield();
         for (unsigned i = 0; i < PUBLISHES; i++) {
             nls_ctx_t *n = fake_ctx(hub, 1000 + i, 7, 8, 0);
             CHECK(n && nls_publish(hub, n) == NLS_PUB_REPLACED, "publish");
@@ -1664,36 +1748,52 @@ static int group_f(void) {
         for (int i = 0; i < THREADS; i++) {
             pthread_join(th[i], NULL);
             bad += rd[i].seen_bad;
-            total += rd[i].acquired;
+            idle += rd[i].acquired == 0;
         }
         CHECK(bad == 0, "no reader ever saw a freed context, no bound expired");
-        CHECK(total > 0, "the readers did run");
+        CHECK(idle == 0, "every reader did run");
         nls_free(hub);
         hub = NULL;
-        CHECK(g_destroyed == PUBLISHES, "every context destroyed exactly once");
+        CHECK(g_destroyed == PUBLISHES + 1, "every context destroyed exactly once");
     }
     return 0;
 }
 
 /* ═══ G: askers ═════════════════════════════════════════════════════════ */
 
+/* The decision 2026-12-25: an asker counts as unserved only against the context
+ * that is current (the host found no status of it there). So these cases first
+ * publish a context (one refresh with no asker) and hand the askers over with it
+ * as the context they were found missing in. `*c0` is released by the caller. */
+static int g_prime(rig_t *r, nls_ctx_t **c0) {
+    nlsc_result_t res;
+    CHECK(rig_refresh(r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "primed");
+    *c0 = nls_acquire(r->hub);
+    CHECK(*c0 != NULL, "a context to ask against");
+    return 0;
+}
+
 static int group_g(void) {
     rig_t r;
     nlsc_result_t res;
-    nls_ctx_t *c;
+    nls_ctx_t *c, *c0;
     const world_t *ws[1] = { &W0 };
-    const int64_t age = (int64_t)E_LEN * NLSC_BLOCK_NS;
 
+    /* CHANGED by the decision 2026-12-25: nls_request_asker takes the context the
+     * host found the status missing in (NULL = only remember), and the age limit
+     * (max_age_ns / NLSC_BLOCK_NS) is gone: askers are counted in epochs */
     snprintf(g_ctx, sizeof(g_ctx), "G askers: unknown, active, exiting, left out");
     CHECK(rig_open(&r, ws, 1, 2, NULL) == 0, "rig");
-    nls_request_asker(r.hub, g_fp[4], r.env.now);          /* active          */
-    nls_request_asker(r.hub, g_fp[ASKER], r.env.now);      /* exiting         */
-    nls_request_asker(r.hub, g_stranger, r.env.now);       /* not registered  */
-    nls_request_asker(r.hub, g_fp[7], r.env.now);          /* left out        */
-    nls_request_asker(r.hub, g_fp[ME], r.env.now);         /* this node       */
-    CHECK(nls_askers_unserved(r.hub, r.env.now, age, g_fp[ME]) == 4,
+    if (g_prime(&r, &c0)) return 1;
+    nls_request_asker(r.hub, g_fp[4], r.env.now, c0);          /* active          */
+    nls_request_asker(r.hub, g_fp[ASKER], r.env.now, c0);      /* exiting         */
+    nls_request_asker(r.hub, g_stranger, r.env.now, c0);       /* not registered  */
+    nls_request_asker(r.hub, g_fp[7], r.env.now, c0);          /* left out        */
+    nls_request_asker(r.hub, g_fp[ME], r.env.now, c0);         /* this node       */
+    nls_ctx_release(c0);
+    CHECK(nls_askers_unserved(r.hub, g_fp[ME]) == 4,
           "four askers wait (this node's own key is not an asker)");
-    r.env.node[0].skip_reg_idx = 7;
+    r.env.node[1].skip_reg_idx = 7;              /* the refresh starts at node 1 */
     CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "published");
     CHECK(r.env.last_asked_n == 5 && r.env.bad_keys == 0,
           "own key + four askers, ascending, the own key once");
@@ -1712,7 +1812,7 @@ static int group_g(void) {
               "a row left out is unknown, never absent");
     }
     nls_ctx_release(c);
-    CHECK(nls_askers_unserved(r.hub, r.env.now, age, g_fp[ME]) == 1,
+    CHECK(nls_askers_unserved(r.hub, g_fp[ME]) == 1,
           "three are served, the one left out still waits");
     r.env.visible_max = W0.h + 1;
     CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED,
@@ -1723,62 +1823,71 @@ static int group_g(void) {
         CHECK(l && l->state == NODUS_SA_REG_PROVEN, "which has the row");
     }
     nls_ctx_release(c);
-    CHECK(nls_askers_unserved(r.hub, r.env.now, age, g_fp[ME]) == 0, "all served");
+    CHECK(nls_askers_unserved(r.hub, g_fp[ME]) == 0, "all served");
     rig_close(&r);
 
     snprintf(g_ctx, sizeof(g_ctx), "G an asker every node leaves out");
     CHECK(rig_open(&r, ws, 1, 2, NULL) == 0, "rig");
+    if (g_prime(&r, &c0)) return 1;
     r.env.node[0].skip_reg_idx = 7;
     r.env.node[1].skip_reg_idx = 7;
-    nls_request_asker(r.hub, g_fp[7], r.env.now);
+    nls_request_asker(r.hub, g_fp[7], r.env.now, c0);
+    nls_ctx_release(c0);
     for (unsigned i = 1; i <= NLS_ASKER_TRIES; i++) {
         CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "published");
-        CHECK(nls_askers_unserved(r.hub, r.env.now, age, g_fp[ME]) ==
+        CHECK(nls_askers_unserved(r.hub, g_fp[ME]) ==
                   (i < NLS_ASKER_TRIES ? 1u : 0u),
               "it waits NLS_ASKER_TRIES refreshes and drives no more after them");
     }
+    /* and when it asks again in the same epoch: remembered, but no refresh */
+    c0 = nls_acquire(r.hub);
+    nls_request_asker(r.hub, g_fp[7], r.env.now, c0);
+    nls_ctx_release(c0);
+    CHECK(nls_askers_unserved(r.hub, g_fp[ME]) == 0,
+          "tries used up: no refresh because of it before the next epoch");
     rig_close(&r);
 
     snprintf(g_ctx, sizeof(g_ctx), "G askers of a refresh that fails, and of one that changes node");
     CHECK(rig_open(&r, ws, 1, 2, NULL) == 0, "rig");
-    nls_request_asker(r.hub, g_fp[4], r.env.now);
-    nls_request_asker(r.hub, g_fp[ASKER], r.env.now);
+    if (g_prime(&r, &c0)) return 1;
+    nls_request_asker(r.hub, g_fp[4], r.env.now, c0);
+    nls_request_asker(r.hub, g_fp[ASKER], r.env.now, c0);
+    nls_ctx_release(c0);
     r.env.node[0].mode = r.env.node[1].mode = PM_SILENT;
     CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_NO_PROOF, "no proof");
-    CHECK(nls_askers_unserved(r.hub, r.env.now, age, g_fp[ME]) == 2,
+    CHECK(nls_askers_unserved(r.hub, g_fp[ME]) == 2,
           "nobody was served by it");
-    r.env.node[0].mode = PM_OK;                 /* asked second this time    */
+    r.env.node[1].mode = PM_OK;                 /* asked second this time    */
     CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "the second node");
-    CHECK(r.env.node[1].n_proof > NLSC_ROUNDS && r.env.last_asked_n == 3,
+    CHECK(r.env.node[0].n_proof > NLSC_ROUNDS && r.env.last_asked_n == 3,
           "the second node is asked for the same askers");
     c = nls_acquire(r.hub);
     CHECK(c && nodus_sa_reg_of(c->sa, g_fp[4])->state == NODUS_SA_REG_PROVEN &&
           nodus_sa_reg_of(c->sa, g_fp[ASKER])->state == NODUS_SA_REG_PROVEN,
           "both are in the context");
     nls_ctx_release(c);
-    CHECK(nls_askers_unserved(r.hub, r.env.now, age, g_fp[ME]) == 0, "and served");
+    CHECK(nls_askers_unserved(r.hub, g_fp[ME]) == 0, "and served");
     rig_close(&r);
 
     snprintf(g_ctx, sizeof(g_ctx), "G more than 127 askers, in turns");
     CHECK(rig_open(&r, ws, 1, 1, NULL) == 0, "rig");
+    if (g_prime(&r, &c0)) return 1;
     for (unsigned i = 0; i < 130; i++) {
         uint8_t fp[64];
         memset(fp, 0, sizeof(fp));
         fp[0] = (uint8_t)(i + 1);
         fp[1] = 0xEE;
-        nls_request_asker(r.hub, fp, r.env.now);
+        nls_request_asker(r.hub, fp, r.env.now, c0);
     }
+    nls_ctx_release(c0);
     CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "first");
     CHECK(r.env.last_asked_n == 128 && r.env.bad_keys == 0,
           "own key + 127 askers = 128 keys");
-    CHECK(nls_askers_unserved(r.hub, r.env.now, age, g_fp[ME]) == 3,
-          "three take their turn later");
+    CHECK(nls_askers_unserved(r.hub, g_fp[ME]) == 3,
+          "three take their turn later (not left out for a whole epoch)");
     CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "second");
-    CHECK(r.env.last_asked_n == 128 && nls_askers_unserved(r.hub, r.env.now, age,
-          g_fp[ME]) == 0, "the three first (those left out longest), then fill");
-    r.env.now += age + 1;
-    CHECK(nls_askers_unserved(r.hub, r.env.now, age, g_fp[ME]) == 0,
-          "an asker older than an epoch is forgotten");
+    CHECK(r.env.last_asked_n == 128 && nls_askers_unserved(r.hub, g_fp[ME]) == 0,
+          "the three first (those never included), then fill");
     rig_close(&r);
 
     snprintf(g_ctx, sizeof(g_ctx), "G this node's own row left out: another node");
@@ -2243,19 +2352,24 @@ static int group_j(void) {
 
 #define SEC(x) ((int64_t)(x) * 1000000000LL)
 
+/* A node inside an epoch with a context: the validators answered a second ago
+ * and announce a height of the same epoch, the look at the own row is far away
+ * (SEC(100000)): the decision 2026-12-25 offers a header check, a refresh or a
+ * look at the own row only for a reason, so what this state offers is the look
+ * at the own row, far away, which is how "nothing is due" reads below.
+ * CHANGED: the base state used to have a header check due (last_check long ago);
+ * that is now due only while one of the four reasons holds. */
 static void sched_base(nlsc_sched_in_t *in, uint64_t members) {
-    memset(in, 0, sizeof(*in));
+    nlsc_sched_init(in, SEC(100));
     in->epoch_length = E_LEN;
     in->members = members;
     in->have_ctx = 1;
     in->ctx_header_height = 8 * E_LEN + 4;
     in->ctx_boundary = 8 * E_LEN;
     in->latest_header_height = in->ctx_header_height;
-    in->boundary_header_ns = -1;
+    nlsc_note_announced(in, in->ctx_header_height, SEC(4999));   /* epoch 8E */
     in->last_check_ns = SEC(1000);
-    in->retry_not_before_ns = -1;
-    in->last_unknown_refresh_ns = -1;
-    in->last_probe_refresh_ns = -1;
+    in->last_look_ns = SEC(100000);
     in->has_place = 1;
     in->last_set_epoch = 8 * E_LEN;
     in->seats = 8;
@@ -2274,36 +2388,322 @@ static int group_k(void) {
     CHECK(nlsc_interval_ns(0) == SEC(60), "no set: 60 s");
 
     snprintf(g_ctx, sizeof(g_ctx), "K first refresh, then the look for a header");
-    memset(&in, 0, sizeof(in));
+    nlsc_sched_init(&in, t0);
     in.epoch_length = E_LEN;
-    in.retry_not_before_ns = -1;
-    in.last_check_ns = -1;
-    in.last_unknown_refresh_ns = -1;
     nlsc_sched(&in, t0, &out);
     CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_FIRST && out.at_ns == t0,
           "no context: refresh now");
+    nlsc_sched_init(&in, t0 - SEC(10));          /* a header check too: no context */
+    in.epoch_length = E_LEN;
+    in.last_check_ns = t0 - SEC(10);
+    in.announced_rose_ns = t0 - SEC(1);
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_REFRESH, "the refresh first");
     sched_base(&in, 5);
     nlsc_sched(&in, t0, &out);
-    CHECK(out.act == NLSC_ACT_NONE || out.act == NLSC_ACT_CHECK_HEADER, "idle");
+    CHECK(out.act == NLSC_ACT_LOOK_OWN && out.at_ns > t0 + SEC(3600),
+          "inside an epoch, validators answering, same epoch announced: no header "
+          "check and no refresh is offered (only the far look at the own row)");
+    /* the four reasons for a look at a header (decision 2026-12-25 point 2) */
+    snprintf(g_ctx, sizeof(g_ctx), "K a header is looked for only for a reason");
+    sched_base(&in, 5);
+    in.announced_rose_ns = t0 - SEC(181);                          /* c. silent    */
+    nlsc_sched(&in, t0, &out);
     CHECK(out.act == NLSC_ACT_CHECK_HEADER && out.why == NLSC_WHY_INTERVAL &&
-          out.at_ns == t0, "the last check is long ago: check now");
+          out.at_ns == t0, "c. silent for 180 s, the last check long ago: now");
     in.last_check_ns = t0 - SEC(10);
     nlsc_sched(&in, t0, &out);
     CHECK(out.act == NLSC_ACT_CHECK_HEADER && out.at_ns == t0 + SEC(50),
           "5 members: 60 s after the last check");
+    in.announced_rose_ns = t0 - SEC(179);
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act != NLSC_ACT_CHECK_HEADER, "silent for 179 s only: not yet");
+    sched_base(&in, 5);                          /* never an answer: from the start */
+    in.announced_rose_ns = -1;
+    in.start_ns = t0 - SEC(100);
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act != NLSC_ACT_CHECK_HEADER, "no answer yet, 100 s since the start");
+    in.start_ns = t0 - SEC(180);
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_CHECK_HEADER, "no answer ever, 180 s since the start: "
+          "the program works as it did before");
+    /* what counts as a rise: a validator that stands still, or a middle that goes
+     * down and up again, is no chain that runs; a wrong height far above is
+     * forgotten */
+    sched_base(&in, 5);
+    in.announced_height = in.announced_top = 0;
+    nlsc_note_announced(&in, 100 * E_LEN + 5, t0 - SEC(300));
+    nlsc_note_announced(&in, 100 * E_LEN + 5, t0 - SEC(1));
+    CHECK(in.announced_rose_ns == t0 - SEC(300), "answers with the same height: no rise");
+    nlsc_note_announced(&in, 100 * E_LEN + 4, t0 - SEC(1));
+    nlsc_note_announced(&in, 100 * E_LEN + 5, t0);
+    CHECK(in.announced_rose_ns == t0 - SEC(300) &&
+              in.announced_height == 100 * E_LEN + 5,
+          "a block down and up again: the height follows, no rise");
+    in.ctx_boundary = 100 * E_LEN;                  /* the announced epoch is known */
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_CHECK_HEADER,
+          "validators that answer and stand still: the look by interval");
+    nlsc_note_announced(&in, 100 * E_LEN + 6, t0);
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act != NLSC_ACT_CHECK_HEADER, "it rises: no look");
+    nlsc_note_announced(&in, (uint64_t)1 << 60, t0);
+    nlsc_note_announced(&in, 100 * E_LEN + 7, t0 + SEC(1));
+    CHECK(in.announced_top == 100 * E_LEN + 7 && in.announced_rose_ns == t0 + SEC(1),
+          "a height far too high is forgotten with the next answer");
+    nlsc_note_announced(&in, 0, t0 + SEC(2));
+    CHECK(in.announced_height == 100 * E_LEN + 7, "height 0: nothing");
     sched_base(&in, 1024);
+    in.announced_rose_ns = t0 - SEC(500);
     in.last_check_ns = t0 - SEC(10);
     nlsc_sched(&in, t0, &out);
     CHECK(out.act == NLSC_ACT_CHECK_HEADER && out.at_ns == t0 + SEC(502),
           "1024 members: 512 s after the last check");
+    sched_base(&in, 5);                                         /* d. no network */
+    in.no_network = 1;
+    in.last_check_ns = t0 - SEC(10);
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_CHECK_HEADER && out.at_ns == t0 + SEC(50),
+          "d. the last look said no network: by interval");
+    /* CHANGED: a newer announced epoch used to start a look for a header at once
+     * and the refresh after the header; now the refresh starts at once, from the
+     * announced height H, and verifies header H + 1 itself. A look comes first
+     * only when a whole epoch was missed, and again only when the refresh
+     * failed. */
+    snprintf(g_ctx, sizeof(g_ctx), "K the announced epoch starts the refresh at once");
+    sched_base(&in, 5);
+    in.last_check_ns = t0 - SEC(10);
+    nlsc_note_announced(&in, 9 * E_LEN - 1, t0 - SEC(5));
+    nlsc_sched(&in, t0, &out);
+    CHECK(in.announced_b == 8 * E_LEN && out.act == NLSC_ACT_NONE,
+          "H - 1 announced: still the epoch before; nothing is due, and no look at "
+          "the own row is begun in the last blocks before an epoch");
+    {
+        nlsc_sched_in_t q;
+        for (uint64_t to = 1; to <= NLSC_QUIET_BLOCKS + 1; to++) {
+            sched_base(&q, 5);
+            nlsc_note_announced(&q, 9 * E_LEN - to, t0 - SEC(5));
+            nlsc_sched(&q, t0, &out);
+            CHECK(out.act == (to <= NLSC_QUIET_BLOCKS ? NLSC_ACT_NONE
+                                                      : NLSC_ACT_LOOK_OWN),
+                  "the look at the own row: not within 3 blocks of the next epoch");
+        }
+        sched_base(&q, 5);
+        q.start_ns = t0 - NLSC_STATUS_SILENT_NS;
+        nlsc_note_announced(&q, 9 * E_LEN - 1, t0 - NLSC_STATUS_SILENT_NS);
+        q.last_check_ns = -1;
+        nlsc_sched(&q, t0, &out);
+        CHECK(out.act == NLSC_ACT_CHECK_HEADER && out.at_ns == t0,
+              "a chain that stands there: the look for a header by interval goes on "
+              "(it does the upkeep as well)");
+    }
+    nlsc_note_announced(&in, 9 * E_LEN, t0 - SEC(3));
+    CHECK(in.announced_b == 9 * E_LEN && in.announced_b_ns == t0 - SEC(3),
+          "H announced: epoch H, at the stamp of that answer");
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_BOUNDARY &&
+              out.at_ns == t0,
+          "a refresh, no look for a header before it (5 members, 8 seats: at once)");
+    nlsc_note_announced(&in, 9 * E_LEN - 1, t0 - SEC(1));   /* the middle flaps */
+    CHECK(in.announced_b == 9 * E_LEN && in.announced_b_ns == t0 - SEC(3),
+          "the epoch and its stamp follow the highest height: a middle that goes "
+          "down a block does not start the delay again");
+    nlsc_note_announced(&in, 9 * E_LEN + E_LEN / 2, t0);
+    CHECK(in.announced_b_ns == t0 - SEC(3), "a rise inside the epoch is no new epoch");
 
-    snprintf(g_ctx, sizeof(g_ctx), "K a new verified header: mandatory, at once");
+    snprintf(g_ctx, sizeof(g_ctx), "K the announced epoch: the start delay of the place");
+    sched_base(&in, 1024);
+    in.place = 600;
+    in.last_check_ns = t0 - SEC(10);
+    nlsc_note_announced(&in, 9 * E_LEN, t0);
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_BOUNDARY &&
+              out.at_ns == t0 + SEC(300),
+          "place 600 of 1024: 300 s after the announcement (and no earlier look "
+          "for a header is offered)");
+    in.place = 1020;                                  /* among the last 8 seats */
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.at_ns == t0, "the last seats: at once");
+    in.place = 600;
+    in.last_set_epoch = 7 * E_LEN;
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.at_ns == t0, "a last verified set that is not set(H - E): at once");
+
+    snprintf(g_ctx, sizeof(g_ctx), "K a refresh in the old epoch is asked again");
+    sched_base(&in, 5);
+    in.last_check_ns = t0;
+    nlsc_note_announced(&in, 9 * E_LEN, t0);
+    for (unsigned i = 1; i <= NLSC_AGAIN_TRIES + 1; i++) {
+        const int64_t t = t0 + (int64_t)i * SEC(3);
+        nlsc_note_refresh(&in, NLSC_WHY_BOUNDARY, 1, t);   /* published, still old */
+        in.last_look_ns = SEC(100000);
+        nlsc_sched(&in, t + 1, &out);
+        if (i <= NLSC_AGAIN_TRIES)
+            CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_BOUNDARY &&
+                      out.at_ns == t + NLSC_AGAIN_NS && in.again_n == i,
+                  "again after 2 s, three times");
+        else
+            CHECK(out.act == NLSC_ACT_REFRESH && out.at_ns == t + SEC(60) &&
+                      in.again_n == i,
+                  "after the third repeat: once per interval");
+    }
+    nlsc_note_announced(&in, 10 * E_LEN, t0 + SEC(100));      /* the next epoch */
+    in.ctx_boundary = 9 * E_LEN;
+    nlsc_note_refresh(&in, NLSC_WHY_BOUNDARY, 1, t0 + SEC(101));
+    CHECK(in.again_b == 10 * E_LEN && in.again_n == 1,
+          "the count belongs to one announced epoch and starts again with the next");
+    /* one that names a higher epoch with every answer: the first refresh of an
+     * epoch comes at the earliest 10 s after the last one of this kind */
+    sched_base(&in, 5);
+    in.last_check_ns = t0;
+    nlsc_note_announced(&in, 9 * E_LEN, t0);
+    nlsc_note_refresh(&in, NLSC_WHY_BOUNDARY, 1, t0 + SEC(1));
+    nlsc_note_announced(&in, 10 * E_LEN, t0 + SEC(2));
+    in.ctx_boundary = 9 * E_LEN;
+    in.last_set_epoch = 9 * E_LEN;
+    in.last_look_ns = SEC(100000);
+    nlsc_sched(&in, t0 + SEC(2), &out);
+    CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_BOUNDARY &&
+              out.at_ns == t0 + SEC(1) + NLSC_PROBE_GAP_NS,
+          "another epoch announced a second later: not before 10 s are over");
+    nlsc_sched(&in, t0 + SEC(3600), &out);
+    CHECK(out.act == NLSC_ACT_REFRESH && out.at_ns == t0 + SEC(3600),
+          "a real epoch later: at once");
+    sched_base(&in, 5);
+    in.last_check_ns = t0;
+    nlsc_note_announced(&in, 9 * E_LEN, t0);
+    nlsc_note_refresh(&in, NLSC_WHY_BOUNDARY, 0, t0 + SEC(2));  /* failed          */
+    CHECK(in.again_n == 0, "a failed refresh is not counted (the retry floor is)");
+    nlsc_note_refresh(&in, NLSC_WHY_ASKER, 1, t0 + SEC(3));
+    CHECK(in.again_n == 0, "nor a published one of another kind");
+    in.retry_not_before_ns = t0 + SEC(10);
+    nlsc_sched(&in, t0 + SEC(3), &out);
+    CHECK(out.act == NLSC_ACT_REFRESH && out.at_ns == t0 + SEC(10),
+          "a failed refresh: NLSC_RETRY_NS as for every trigger");
+
+    snprintf(g_ctx, sizeof(g_ctx), "K a header is looked for: a failed refresh, a missed epoch");
+    sched_base(&in, 5);
+    in.last_check_ns = t0 - SEC(10);
+    nlsc_note_announced(&in, 9 * E_LEN, t0);
+    in.retry_not_before_ns = t0 + SEC(1000);          /* the last refresh failed  */
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_CHECK_HEADER && out.at_ns == t0 + SEC(50),
+          "b. a newer epoch is announced and the last refresh failed: per interval");
+    sched_base(&in, 5);
+    in.last_check_ns = t0 - SEC(10);
+    nlsc_note_announced(&in, 10 * E_LEN + 3, t0);     /* a whole epoch missed     */
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_CHECK_HEADER && out.at_ns == t0,
+          "a. a whole epoch missed: the first look at once, before the refresh");
+    nlsc_note_check(&in, t0);
+    CHECK(in.checked_boundary == 10 * E_LEN && in.last_check_ns == t0,
+          "the look is noted for that epoch");
+    nlsc_sched(&in, t0 + SEC(5), &out);
+    CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_BOUNDARY &&
+              out.at_ns == t0 + SEC(5),
+          "after the look the announced refresh is offered");
+    in.retry_not_before_ns = t0 + SEC(1000);          /* ... and it failed        */
+    nlsc_sched(&in, t0 + SEC(5), &out);
+    CHECK(out.act == NLSC_ACT_CHECK_HEADER && out.at_ns == t0 + SEC(60),
+          "a. the later looks: per interval");
+    nlsc_note_announced(&in, 11 * E_LEN + 1, t0 + SEC(6));
+    nlsc_sched(&in, t0 + SEC(7), &out);
+    CHECK(out.act == NLSC_ACT_CHECK_HEADER && out.at_ns == t0 + NLSC_PROBE_GAP_NS,
+          "another newer epoch missed: again, 10 s after the look before");
+    sched_base(&in, 5);                          /* the epoch after: no look at all */
+    in.last_check_ns = t0 - SEC(10);
+    nlsc_note_announced(&in, 10 * E_LEN, t0);
+    in.ctx_boundary = 9 * E_LEN;
+    in.last_set_epoch = 9 * E_LEN;
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_REFRESH && out.at_ns == t0,
+          "exactly one epoch above the context: refresh, no look");
+
+    snprintf(g_ctx, sizeof(g_ctx), "K a context that lacks something is completed soon");
+    sched_base(&in, 5);
+    in.seats_missing = 1;
+    in.last_refresh_ns = t0 - SEC(3);
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_INCOMPLETE &&
+              out.at_ns == t0 + SEC(7),
+          "seats not known: a refresh NLSC_RETRY_NS after the last one");
+    in.seats_missing = 0;
+    in.keys_missing = 1;
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_INCOMPLETE &&
+              out.at_ns == t0 - SEC(3) + SEC(60),
+          "keys missing: after c");
+    in.last_refresh_ns = -1;
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.why == NLSC_WHY_INCOMPLETE && out.at_ns == t0, "no refresh yet: now");
+    in.retry_not_before_ns = t0 + SEC(10);
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.why == NLSC_WHY_INCOMPLETE && out.at_ns == t0 + SEC(10),
+          "after a failed one the retry floor holds");
+    in.keys_missing = 0;
+    in.retry_not_before_ns = -1;
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_LOOK_OWN, "nothing missing: nothing is due");
+    nlsc_note_refresh(&in, NLSC_WHY_INCOMPLETE, 1, t0 + SEC(1));
+    CHECK(in.last_refresh_ns == t0 + SEC(1), "the end of any refresh is noted");
+
+    sched_base(&in, 5);                          /* a. no context yet: see FIRST  */
+    in.have_ctx = 0;
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_FIRST,
+          "a. no context: the refresh comes first");
+    in.retry_not_before_ns = t0 + SEC(1000);     /* ... and while it must wait */
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_CHECK_HEADER && out.why == NLSC_WHY_INTERVAL &&
+              out.at_ns == t0,
+          "a. no context: the look for a header is offered (the last one was long ago)");
+
+    snprintf(g_ctx, sizeof(g_ctx), "K a newer header of the same epoch starts no refresh");
     sched_base(&in, 5);
     in.last_check_ns = t0;
     in.latest_header_height = in.ctx_header_height + 1;
     nlsc_sched(&in, t0, &out);
-    CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_HEADER && out.at_ns == t0,
-          "refresh now");
+    CHECK(out.act == NLSC_ACT_LOOK_OWN, "CHANGED: before, a refresh was due at once "
+          "(NLSC_WHY_HEADER, now removed)");
+    in.latest_header_height = in.ctx_header_height + E_LEN - 5;     /* last block */
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_LOOK_OWN, "still the same epoch");
+
+    snprintf(g_ctx, sizeof(g_ctx), "K the own row: its refresh and its look");
+    sched_base(&in, 5);
+    in.own_unknown = 1;                           /* the state is STATUS_UNKNOWN  */
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_OWN && out.at_ns == t0,
+          "OWN: the hub state is STATUS_UNKNOWN (or the write failed)");
+    in.last_own_refresh_ns = t0 - SEC(10);
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.why == NLSC_WHY_OWN && out.at_ns == t0 + SEC(50),
+          "at most once per interval");
+    in.own_unknown = 0;
+    in.own_changed = 1;                           /* the look said "changed"      */
+    in.last_own_refresh_ns = -1;
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_OWN && out.at_ns == t0,
+          "OWN: the look said changed");
+    in.own_changed = 0;
+    sched_base(&in, 5);
+    in.last_look_ns = -1;
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_LOOK_OWN && out.at_ns == t0, "the look, never made: now");
+    in.last_look_ns = t0 - SEC(10);
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act == NLSC_ACT_LOOK_OWN && out.at_ns == t0 + SEC(50),
+          "the look once per interval");
+    nlsc_note_refresh(&in, NLSC_WHY_OWN, 1, t0);
+    CHECK(in.last_own_refresh_ns == t0 && in.last_look_ns == t0,
+          "a published refresh starts the next look's interval");
+    nlsc_note_refresh(&in, NLSC_WHY_ASKER, 0, t0 + 1);
+    CHECK(in.last_unknown_refresh_ns == t0 + 1 && in.last_look_ns == t0,
+          "a refresh that published nothing leaves the look alone");
+    in.have_ctx = 0;
+    in.last_look_ns = -1;
+    nlsc_sched(&in, t0, &out);
+    CHECK(out.act != NLSC_ACT_LOOK_OWN, "no look without a context");
 
     snprintf(g_ctx, sizeof(g_ctx), "K the boundary: the order by place");
     {
@@ -2509,7 +2909,12 @@ static int group_l(void) {
     snprintf(g_ctx, sizeof(g_ctx), "L the height advances between decision and file");
     why = nls_next_delete(r.hub, c, 1, disk, nd, NULL, 0, g_fp[ME], &k);
     CHECK(why == NODUS_RETAIN_DELETE, "the decision");
+    /* CHANGED (decision 2026-12-25): a newer header of the same epoch moves
+     * nothing the decision reads; one of the next epoch does */
     CHECK(nls_note_trusted(r.hub, c->header_height + 1) == 1, "a newer header");
+    why = nls_next_delete(r.hub, c, 1, disk, nd, NULL, 0, g_fp[ME], &k);
+    CHECK(why == NODUS_RETAIN_DELETE, "the same epoch: the decision stands");
+    CHECK(nls_note_trusted(r.hub, c->boundary + E_LEN + 1) == 1, "a header of the next epoch");
     why = nls_next_delete(r.hub, c, 1, disk, nd, NULL, 0, g_fp[ME], &k);
     CHECK(why == NODUS_RETAIN_HEIGHT_MOVED, "compared again before the file: nothing is deleted");
     nls_ctx_release(c);
@@ -2685,6 +3090,489 @@ static int group_n(void) {
 
 /* ═══ main ═════════════════════════════════════════════════════════════ */
 
+/* ═══ P: one proof per epoch (decision 2026-12-25) ═════════════════════
+ *  P1 the hub: boundary_of, the announced height, files and the epoch, the
+ *     askers counted in epochs;
+ *  P2 the look at this node's own registry row: same, changed, absent,
+ *     no answer, rate limited, malformed, older than the proof, a node that
+ *     lies (one refresh, then quiet);
+ *  P3 a whole epoch against the scheduler, with one block per 64.6 s and one
+ *     per 4.7 s: one proof, a few header checks. */
+
+static int group_p_hub(void) {
+    nls_t *hub = nls_new();
+    nls_ctx_t *c;
+    uint64_t ah = 0;
+    int64_t as = 0;
+    const uint64_t B = 4 * E_LEN;
+
+    snprintf(g_ctx, sizeof(g_ctx), "P boundary_of");
+    CHECK(nls_boundary_of(0, E_LEN) == 0 && nls_boundary_of(1, E_LEN) == 0 &&
+          nls_boundary_of(E_LEN, E_LEN) == 0 &&
+          nls_boundary_of(E_LEN + 1, E_LEN) == E_LEN &&
+          nls_boundary_of(2 * E_LEN, E_LEN) == E_LEN &&
+          nls_boundary_of(2 * E_LEN + 1, E_LEN) == 2 * E_LEN,
+          "x = H belongs to the epoch before H; H + 1 opens the epoch of H");
+
+    snprintf(g_ctx, sizeof(g_ctx), "P the announced height");
+    CHECK(nls_announced(hub, &ah, &as) == 0, "nothing noted: nothing there");
+    nls_note_announced(hub, 0, -1);
+    CHECK(nls_announced(hub, &ah, &as) == 0, "height 0 and no stamp: ignored");
+    nls_note_announced(hub, 1000, 50);
+    CHECK(nls_announced(hub, &ah, &as) == 1 && ah == 1000 && as == 50, "noted");
+    nls_note_announced(hub, 1002, 40);
+    CHECK(nls_announced(hub, &ah, &as) == 1 && ah == 1002 && as == 50,
+          "the height is the latest given; the stamp only rises");
+    nls_note_announced(hub, 0, 90);
+    CHECK(nls_announced(hub, &ah, &as) == 1 && ah == 1002 && as == 90,
+          "a stamp alone moves the stamp");
+
+    snprintf(g_ctx, sizeof(g_ctx), "P files follow the epoch of the context");
+    g_destroyed = 0;
+    CHECK(nls_publish(hub, fake_ctx(hub, B + 3, 1, 8, B)) == NLS_PUB_REPLACED,
+          "a context of epoch B");
+    c = nls_acquire(hub);
+    CHECK(nls_note_trusted(hub, B + 4) == 1 && nls_files_allowed(hub, c), "its header");
+    CHECK(nls_note_trusted(hub, B + E_LEN - 1) == 1 && nls_files_allowed(hub, c),
+          "a newer header of the same epoch: files go on");
+    CHECK(nls_note_trusted(hub, B + E_LEN) == 1 && nls_files_allowed(hub, c),
+          "the last block of the epoch: files go on");
+    CHECK(nls_note_trusted(hub, B + E_LEN + 1) == 1 && !nls_files_allowed(hub, c),
+          "the first block of the next epoch: files pause (until its context)");
+    nls_ctx_release(c);
+    CHECK(nls_publish(hub, fake_ctx(hub, B + E_LEN + 3, 2, 8, B + E_LEN)) ==
+              NLS_PUB_REPLACED, "the context of the next epoch");
+    c = nls_acquire(hub);
+    CHECK(nls_files_allowed(hub, c), "serves files again");
+    nls_ctx_release(c);
+
+    snprintf(g_ctx, sizeof(g_ctx), "P askers are counted in epochs");
+    {
+        nls_t *h2 = nls_new();
+        uint8_t me[64], a1[64], a2[64], pick[4][64];
+        nls_ctx_t *c0;
+        memset(me, 1, 64); memset(a1, 2, 64); memset(a2, 3, 64);
+        CHECK(nls_publish(h2, fake_ctx(h2, B + 3, 1, 8, B)) == NLS_PUB_REPLACED, "ctx B");
+        c0 = nls_acquire(h2);
+        nls_request_asker(h2, a1, 10, c0);              /* no status in c0      */
+        nls_request_asker(h2, a2, 11, NULL);            /* only remembered      */
+        nls_request_asker(h2, me, 12, c0);              /* this node: never one */
+        nls_ctx_release(c0);
+        CHECK(nls_askers_unserved(h2, me) == 1, "one unserved, one only remembered");
+        CHECK(nls_askers_pick(h2, me, pick, 4) == 2 &&
+                  memcmp(pick[0], a1, 64) == 0 && memcmp(pick[1], a2, 64) == 0,
+              "the unserved first, then the remembered one; never this node");
+        nls_askers_included(h2, (const uint8_t (*)[64])pick, 1, 1);
+        CHECK(nls_askers_unserved(h2, me) == 0, "a proof that carries it serves it");
+        /* an asker against a context that is not the current one causes nothing */
+        CHECK(nls_publish(h2, fake_ctx(h2, B + 5, 1, 8, B)) == NLS_PUB_REPLACED, "ctx B again");
+        nls_request_asker(h2, a2, 20, c0 = nls_acquire(h2));
+        nls_ctx_release(c0);
+        CHECK(nls_askers_unserved(h2, me) == 1, "unserved in the current context");
+        {
+            nls_ctx_t *old = nls_acquire(h2);               /* the one found missing in */
+            CHECK(nls_publish(h2, fake_ctx(h2, B + 7, 1, 8, B)) == NLS_PUB_REPLACED, "newer");
+            nls_request_asker(h2, a1, 21, old);
+            nls_ctx_release(old);
+            CHECK(nls_askers_unserved(h2, me) == 1,
+                  "a mark against an older context causes no refresh");
+        }
+        /* the epoch changes: asked in the epoch before = kept */
+        CHECK(nls_publish(h2, fake_ctx(h2, B + E_LEN + 3, 2, 8, B + E_LEN)) ==
+                  NLS_PUB_REPLACED, "ctx B + E");
+        CHECK(nls_askers_unserved(h2, me) == 1 &&
+                  nls_askers_pick(h2, me, pick, 4) == 2,
+              "asked in the epoch before: still there (and still carried)");
+        CHECK(nls_publish(h2, fake_ctx(h2, B + 2 * E_LEN + 3, 3, 8, B + 2 * E_LEN)) ==
+                  NLS_PUB_REPLACED, "ctx B + 2E");
+        CHECK(nls_askers_unserved(h2, me) == 0 &&
+                  nls_askers_pick(h2, me, pick, 4) == 0,
+              "asked neither in this epoch nor in the one before: forgotten");
+        /* tries used up: quiet until the next epoch */
+        c0 = nls_acquire(h2);
+        nls_request_asker(h2, a1, 30, c0);
+        CHECK(nls_askers_unserved(h2, me) == 1, "back in the table");
+        for (unsigned i = 0; i < NLS_ASKER_TRIES; i++)
+            nls_askers_left_out(h2, (const uint8_t (*)[64])&a1, 1, 5);
+        CHECK(nls_askers_unserved(h2, me) == 0, "tries used up");
+        nls_request_asker(h2, a1, 31, c0);
+        CHECK(nls_askers_unserved(h2, me) == 0, "asks again in the same epoch: quiet");
+        nls_ctx_release(c0);
+        CHECK(nls_publish(h2, fake_ctx(h2, B + 3 * E_LEN + 3, 4, 8, B + 3 * E_LEN)) ==
+                  NLS_PUB_REPLACED, "the next epoch");
+        c0 = nls_acquire(h2);
+        nls_request_asker(h2, a1, 32, c0);
+        CHECK(nls_askers_unserved(h2, me) == 1, "the next epoch: it counts again");
+        nls_ctx_release(c0);
+        nls_free(h2);
+    }
+    nls_free(hub);
+    return 0;
+}
+
+/* The row of this node, ME, as W0 holds it. A node `n` answers it; the look goes
+ * to node 0 first, then 1, ... */
+static int group_p_look(void) {
+    rig_t r;
+    nlsc_result_t res;
+    nlsc_sched_in_t in;
+    const world_t *ws[1] = { &W0 };
+
+    snprintf(g_ctx, sizeof(g_ctx), "P look: before a context there is nothing to compare");
+    CHECK(rig_open(&r, ws, 1, 3, NULL) == 0, "rig");
+    CHECK(nlsc_look_own(r.st, &r.io) == NLSC_LOOK_NOTHING &&
+              r.env.rows_req[5] == 1, "asked, nothing known to compare with");
+    CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "published");
+
+    snprintf(g_ctx, sizeof(g_ctx), "P look: the same row");
+    r.env.rows_req[5] = 0;
+    CHECK(nlsc_look_own(r.st, &r.io) == NLSC_LOOK_SAME, "same");
+    CHECK(r.env.rows_req[5] == 1, "ONE request to ONE node");
+    memset(&in, 0, sizeof(in));
+    nlsc_sched_fill(r.st, &in);
+    CHECK(!in.own_changed, "nothing marked");
+
+    snprintf(g_ctx, sizeof(g_ctx), "P look: no answer, rate limited, malformed, older");
+    for (int k = 0; k < 4; k++) {
+        r.env.node[0].mode = r.env.node[1].mode = r.env.node[2].mode =
+            k == 0 ? PM_SILENT : k == 1 ? PM_RATE : PM_OK;
+        for (int i = 0; i < 3; i++) {
+            r.env.node[i].reg_bad_len = k == 2;
+            r.env.node[i].rows_h_delta = k == 3 ? -1 : 0;
+        }
+        CHECK(nlsc_look_own(r.st, &r.io) == NLSC_LOOK_NOTHING,
+              "nothing happens");
+    }
+    for (int i = 0; i < 3; i++) {
+        r.env.node[i].mode = PM_OK;
+        r.env.node[i].reg_bad_len = 0;
+        r.env.node[i].rows_h_delta = 0;
+    }
+    memset(&in, 0, sizeof(in));
+    nlsc_sched_fill(r.st, &in);
+    CHECK(!in.own_changed, "and nothing is marked");
+
+    snprintf(g_ctx, sizeof(g_ctx), "P look: the row is left out of the answer, or changed");
+    r.env.node[0].skip_reg_idx = ME;
+    r.env.node[1].reg_flip = 1;
+    r.env.rows_req[5] = 0;
+    {
+        unsigned seen_changed = 0;
+        for (int i = 0; i < 3; i++) {
+            nlsc_look_t l = nlsc_look_own(r.st, &r.io);
+            seen_changed += l == NLSC_LOOK_CHANGED;
+        }
+        CHECK(seen_changed >= 2, "the node that leaves it out and the one that "
+              "turns it over are both 'changed' (the third node: same)");
+    }
+    memset(&in, 0, sizeof(in));
+    nlsc_sched_fill(r.st, &in);
+    CHECK(in.own_changed, "marked");
+
+    snprintf(g_ctx, sizeof(g_ctx), "P look: a lying node costs one refresh, then quiet");
+    nlsc_sched_init(&in, 0);
+    nlsc_sched_fill(r.st, &in);             /* the module's own fields + the mark */
+    in.latest_header_height = in.ctx_header_height;
+    nlsc_note_announced(&in, in.ctx_header_height, SEC(4999));   /* the same epoch */
+    in.last_look_ns = SEC(100000);
+    CHECK(in.own_changed, "the mark comes with the fill");
+    {
+        nlsc_sched_out_t out;
+        nlsc_sched(&in, SEC(5000), &out);
+        CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_OWN,
+              "an own refresh is due");
+    }
+    /* the refresh ends published (the node asked first is honest): the mark is
+     * settled by the proof */
+    r.env.node[0].skip_reg_idx = -1;
+    r.env.node[1].reg_flip = 0;
+    CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "published");
+    nlsc_sched_fill(r.st, &in);
+    CHECK(!in.own_changed, "cleared by the refresh that ended published");
+    {
+        nlsc_sched_out_t out;
+        nlsc_note_refresh(&in, NLSC_WHY_OWN, 1, SEC(5000));
+        nlsc_sched(&in, SEC(5001), &out);
+        CHECK(out.act == NLSC_ACT_LOOK_OWN && out.at_ns == SEC(5060),
+              "quiet: the next look is one interval away");
+    }
+    rig_close(&r);
+    return 0;
+}
+
+/* A context that lacks something is completed soon (NLSC_WHY_INCOMPLETE).
+ * What it proves: after a refresh that published without the seats of H + 2, or
+ * whose key request got no answer, was malformed or had a rejected key, the
+ * module reports it (nlsc_sched_fill) and the scheduler offers a refresh after
+ * NLSC_RETRY_NS (seats) or c (keys); a short honest answer and "none of them
+ * kept" are answers and report nothing; the next refresh that has what was
+ * missing clears the report. Flags: none. Leaves nothing behind. Can pass falsely:
+ * the scripted node's key table answers the way KM_* says, not like a real node. */
+static void incomplete_sched(const nlsc_t *st, nlsc_sched_in_t *in,
+                             int64_t last_refresh, int64_t now,
+                             nlsc_sched_out_t *out) {
+    nlsc_sched_init(in, 0);
+    nlsc_sched_fill(st, in);
+    in->latest_header_height = in->ctx_header_height;
+    nlsc_note_announced(in, in->ctx_header_height, SEC(4999));
+    in->last_look_ns = SEC(100000);
+    in->last_refresh_ns = last_refresh;
+    nlsc_sched(in, now, out);
+}
+
+static int group_p_incomplete(void) {
+    rig_t r;
+    nlsc_result_t res;
+    nlsc_sched_in_t in;
+    nlsc_sched_out_t out;
+    nls_ctx_t *c;
+    const world_t *ws[1] = { &W0 };
+    const world_t *wx[1] = { &WX };
+    static const int bad[3] = { KM_SILENT, KM_BAD_LEN, KM_REJECT };
+    static const int fine[2] = { KM_NONE, KM_SHORT };
+
+    for (int k = 0; k < 3; k++) {
+        snprintf(g_ctx, sizeof(g_ctx), "P incomplete: key request mode %d", bad[k]);
+        CHECK(rig_open(&r, ws, 1, 1, NULL) == 0, "rig");
+        r.env.node[0].key_mode = bad[k];
+        CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED &&
+                  res.req_keys >= 1, "published; the keys were asked for");
+        c = nls_acquire(r.hub);
+        CHECK(c && c->sa->n_missing > 0, "the context is without the keys");
+        nls_ctx_release(c);
+        incomplete_sched(r.st, &in, SEC(5000), SEC(5001), &out);
+        CHECK(in.keys_missing == 1 && in.seats_missing == 0, "reported");
+        CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_INCOMPLETE &&
+                  out.at_ns == SEC(5000) + nlsc_interval_ns(in.members),
+              "a refresh after c");
+        r.env.node[0].key_mode = KM_OK;
+        CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "again");
+        c = nls_acquire(r.hub);
+        CHECK(c && c->sa->n_missing == 0, "the keys came");
+        nls_ctx_release(c);
+        incomplete_sched(r.st, &in, SEC(5000), SEC(5001), &out);
+        CHECK(in.keys_missing == 0 && out.act == NLSC_ACT_LOOK_OWN,
+              "cleared by the context that has them");
+        rig_close(&r);
+    }
+    for (int k = 0; k < 2; k++) {
+        snprintf(g_ctx, sizeof(g_ctx), "P incomplete: an answer is an answer, mode %d",
+                 fine[k]);
+        CHECK(rig_open(&r, ws, 1, 1, NULL) == 0, "rig");
+        r.env.node[0].key_mode = fine[k];
+        CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "published");
+        incomplete_sched(r.st, &in, SEC(5000), SEC(5001), &out);
+        CHECK(in.keys_missing == 0 && out.act == NLSC_ACT_LOOK_OWN,
+              "'none of them kept' and a short answer remember nothing");
+        rig_close(&r);
+    }
+
+    snprintf(g_ctx, sizeof(g_ctx), "P incomplete: the seats of H + 2, and both");
+    CHECK(rig_open(&r, wx, 1, 1, NULL) == 0, "rig");
+    r.env.vchange = WX.h + 2;
+    r.env.node[0].key_mode = KM_SILENT;
+    CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "published");
+    c = nls_acquire(r.hub);
+    CHECK(c && !c->seats.known, "without the seats");
+    nls_ctx_release(c);
+    incomplete_sched(r.st, &in, SEC(5000), SEC(5001), &out);
+    CHECK(in.seats_missing == 1 && in.keys_missing == 1, "both reported");
+    CHECK(out.act == NLSC_ACT_REFRESH && out.why == NLSC_WHY_INCOMPLETE &&
+              out.at_ns == SEC(5000) + NLSC_RETRY_NS,
+          "the seats first: NLSC_RETRY_NS after the last refresh");
+    r.env.node[0].key_mode = KM_OK;
+    r.env.h2_at = r.env.now + 5LL * 1000000000LL;
+    CHECK(rig_refresh(&r, &res) == 0 && res.out == NLSC_OUT_PUBLISHED, "again");
+    c = nls_acquire(r.hub);
+    CHECK(c && c->seats.known && c->sa->n_missing == 0, "seats and keys are there");
+    nls_ctx_release(c);
+    incomplete_sched(r.st, &in, SEC(5000), SEC(5001), &out);
+    CHECK(in.seats_missing == 0 && in.keys_missing == 0 &&
+              out.act == NLSC_ACT_LOOK_OWN, "both cleared");
+    rig_close(&r);
+    return 0;
+}
+
+/* One epoch boundary against the scheduler, with the block times of a chain
+ * (measured on a quiet chain, live heights 1190160.. and the harness: block H, a
+ * boundary, commits; H + 1 4.4 s later; H + 2 4.6 s after that; H + 3 64.6 s
+ * after that) and the way the host asks the validators (nlsh_status_ask_gap_ns,
+ * pinned by test_light_storage_host: 2 s within 3 blocks of a multiple of E,
+ * 10 s within 15, else 60 s; copied below). The refresh is a MODEL of
+ * nlsc_refresh: the node asked answers with its tip h, the header h + 1 is
+ * looked for with its growing steps (2 s to 16 s), the seats of H + 2 need header
+ * H + 2 when the proof is the one of H and the validators change there; the waits
+ * of one refresh share NLSC_WAIT_BUDGET_NS: spent on the header it is a failed
+ * refresh, spent on the seats a context without seats, which is completed by the
+ * next refresh (such a context answers no probe, so it does not count as there).
+ * What it proves: with the announced epoch acted on at once, the context of H is
+ * published before the first validator's probe (it probes at tip H + 2 and waits
+ * 10 s, the reporter's budget) runs out, also when the node asked is a block
+ * behind and when the validators change at H; one proof for the epoch (one more
+ * when the first node was behind, and one more when the seats did not come within
+ * the budget: only with 64.6 s between H + 1 and H + 2, which a chain whose
+ * validators report at every boundary does not have); no look for a header; the
+ * own row looked at once per interval. Flags: none; E = DNAC_EPOCH_LENGTH of the build. Can pass falsely:
+ * every model above (the real host and refresh are covered by their own tests;
+ * the pieces here are the scheduler's pure functions). */
+typedef struct {
+    int64_t pace;                       /* ns a block                              */
+    int     fast;                       /* H + 1 and H + 2 as measured             */
+} simc_t;
+
+#define SIM_TH SEC(100000)              /* the commit time of block H              */
+
+static int64_t sim_t(uint64_t n, const simc_t *c) {
+    const uint64_t H = 9 * E_LEN;
+    int64_t t1, t2;
+    if (n <= H) return SIM_TH - (int64_t)(H - n) * c->pace;
+    t1 = SIM_TH + (c->fast ? 4400000000LL : c->pace);
+    if (n == H + 1) return t1;
+    t2 = t1 + (c->fast ? 4600000000LL : c->pace);
+    return t2 + (int64_t)(n - H - 2) * c->pace;
+}
+
+static int64_t sim_ask_gap(uint64_t announced) {
+    const uint64_t to = (announced / E_LEN + 1) * E_LEN - announced;
+    return to <= 3 ? SEC(2) : to <= 15 ? SEC(10) : SEC(60);
+}
+
+typedef struct {
+    int64_t  pub_ns;                    /* the context of H published; 0 = never   */
+    unsigned refreshes, checks, looks, minutes;
+} simr_t;
+
+/* The waits of one refresh for something that is there from `ready` on: 2, 4, 8,
+ * 16, 16 ... s as in the module, out of the refresh's one budget.
+ * @return 1 = there (*now moved on to the look that finds it), 0 = budget spent. */
+static int sim_wait(int64_t *now, int64_t ready, int64_t *budget) {
+    int64_t step = NLSC_HEADER_STEP_NS;
+    while (*now < ready) {
+        const int64_t w = step < *budget ? step : *budget;
+        if (w <= 0) return 0;
+        *now += w;
+        *budget -= w;
+        if (step < NLSC_HEADER_STEP_MAX_NS) step *= 2;
+    }
+    return 1;
+}
+
+/* lag: the blocks the node asked first is behind. vchange: the validators change
+ * at H. ask_fixed: when > 0 every ask gap is this (the old 60 s, a negative
+ * control); its first ask is a second before block H. */
+static void sim_run(const simc_t *c, uint64_t lag, int vchange, int64_t ask_fixed,
+                    simr_t *o) {
+    nlsc_sched_in_t in;
+    nlsc_sched_out_t out;
+    const uint64_t B = 8 * E_LEN, H = 9 * E_LEN;
+    uint64_t tip = B + 4;
+    int64_t now = sim_t(B + 4, c), next_ask, t_end;
+    const int64_t t_start = now;
+    unsigned boundary_tries = 0;
+    memset(o, 0, sizeof(*o));
+    nlsc_sched_init(&in, now - SEC(100));
+    in.epoch_length = E_LEN;
+    in.members = 5;
+    in.have_ctx = 1;
+    in.ctx_header_height = B + 4;
+    in.latest_header_height = B + 4;
+    in.ctx_boundary = B;
+    in.has_place = 1;
+    in.last_set_epoch = B;
+    in.seats = 8;
+    in.last_check_ns = now;
+    in.last_look_ns = now;
+    nlsc_note_announced(&in, tip, now);
+    next_ask = ask_fixed > 0 ? sim_t(H, c) - SEC(1) : now;
+    /* half an epoch past the boundary, so that exactly one boundary is crossed */
+    t_end = sim_t(H + E_LEN / 2, c);
+    o->minutes = (unsigned)((t_end - t_start) / SEC(60));
+    for (; now < t_end; now += 100000000LL) {
+        while (sim_t(tip + 1, c) <= now) tip++;
+        if (now >= next_ask) {
+            nlsc_note_announced(&in, tip, now);
+            next_ask = now + (ask_fixed > 0 ? ask_fixed : sim_ask_gap(tip));
+        }
+        nlsc_sched(&in, now, &out);
+        if (out.at_ns > now) continue;
+        if (out.act == NLSC_ACT_CHECK_HEADER) {
+            o->checks++;
+            nlsc_note_check(&in, now);
+        } else if (out.act == NLSC_ACT_LOOK_OWN) {
+            o->looks++;
+            in.last_look_ns = now;
+        } else if (out.act == NLSC_ACT_REFRESH) {
+            /* the node asked: its tip, or a block behind for the first try of
+             * the boundary; header h + 1 is waited for, header H + 2 too when
+             * the proof is the one of H and the validators change there */
+            const uint64_t h = tip - (out.why == NLSC_WHY_BOUNDARY &&
+                                      boundary_tries++ == 0 ? lag : 0);
+            int64_t budget = NLSC_WAIT_BUDGET_NS;
+            int seated;
+            o->refreshes++;
+            if (!sim_wait(&now, sim_t(h + 1, c), &budget)) {  /* a failed refresh */
+                in.retry_not_before_ns = now + NLSC_RETRY_NS;
+                nlsc_note_refresh(&in, out.why, 0, now);
+                continue;
+            }
+            seated = !(vchange && h == H) ||
+                     sim_wait(&now, sim_t(H + 2, c), &budget);
+            now += 200000000LL;                         /* the lists             */
+            in.ctx_header_height = in.latest_header_height = h + 1;
+            in.ctx_boundary = nls_boundary_of(h + 1, E_LEN);
+            in.last_set_epoch = in.ctx_boundary;
+            in.retry_not_before_ns = -1;
+            in.seats_missing = !seated;
+            nlsc_note_refresh(&in, out.why, 1, now);
+            if (in.ctx_boundary == H && seated && o->pub_ns == 0) o->pub_ns = now;
+        }
+    }
+}
+
+static int group_p_epoch(void) {
+    static const simc_t chains[3] = {
+        { 4700000000LL, 0 },            /* a chain with traffic                    */
+        { 64600000000LL, 0 },           /* quiet, every block 64.6 s               */
+        { 64600000000LL, 1 }            /* quiet, the boundary's two blocks fast   */
+    };
+    static const char *names[3] = { "4.7 s a block", "64.6 s a block",
+                                    "64.6 s, H + 1 and H + 2 as measured" };
+    simr_t o;
+
+    for (int ci = 0; ci < 3; ci++)
+        for (unsigned lag = 0; lag < 2; lag++)
+            for (int vc = 0; vc < 2; vc++) {
+                const int64_t p2 = sim_t(9 * E_LEN + 2, &chains[ci]);
+                snprintf(g_ctx, sizeof(g_ctx), "P a whole boundary, %s, node %u "
+                         "block(s) behind, validators %s", names[ci], lag,
+                         vc ? "change at H" : "unchanged");
+                sim_run(&chains[ci], lag, vc, 0, &o);
+                CHECK(o.pub_ns >= sim_t(9 * E_LEN + 1, &chains[ci]),
+                      "the context of H is published, not before header H + 1");
+                CHECK(o.pub_ns <= p2 + SEC(10),
+                      "before the first validator's probe (tip H + 2, 10 s) runs out");
+                CHECK(o.refreshes == 1 + lag + (ci == 1 && vc),
+                      "one proof for the epoch, one more when the first node was a "
+                      "block behind, one more when the seats took too long");
+                CHECK(o.checks == 0, "no look for a header");
+                /* 5 members: the interval is a minute; each proof starts it
+                 * again (one look lost at most for each), and none is begun in
+                 * the last 3 blocks before the epoch */
+                CHECK(o.looks <= o.minutes &&
+                          o.looks + 4 + (unsigned)(3 * chains[ci].pace / SEC(60)) >=
+                              o.minutes,
+                      "the own row is looked at once per interval, the proof apart");
+            }
+
+    snprintf(g_ctx, sizeof(g_ctx), "P the old ask gap of 60 s would be too slow "
+             "(negative control)");
+    sim_run(&chains[2], 0, 1, SEC(60), &o);
+    CHECK(o.pub_ns > sim_t(9 * E_LEN + 2, &chains[2]) + SEC(10),
+          "with the validators asked once a minute the context comes after the "
+          "probe's budget: the model sees a slow answer");
+    return 0;
+}
+
 int main(void) {
     const char *tmp = getenv("TMPDIR");
     int rc = 0;
@@ -2698,7 +3586,8 @@ int main(void) {
     }
     if (group_abc() || group_d() || group_e() || group_f() || group_g() ||
         group_h() || group_i() || group_j() || group_k() || group_l() ||
-        group_m() || group_n()) {
+        group_m() || group_n() || group_p_hub() || group_p_look() ||
+        group_p_incomplete() || group_p_epoch()) {
         rc = 1;
         goto done;
     }
