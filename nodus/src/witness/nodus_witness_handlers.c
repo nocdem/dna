@@ -6453,12 +6453,11 @@ static void handle_dnac_light_evidence(nodus_witness_t *w,
  * 1b, docs/plans/decisions/2026-10-14-kurultay-20-summary.md:92-108), never
  * on this loop; the loop only decodes, admits (one node-wide limiter) and
  * hands over, and the finished answer is sent from nodus_witness_tick
- * (nodus_witness_state_proof.h). The numeric limits are the operator's
- * decision after the measurement (light storage plan §5.11): the production
- * build carries a start with compiled limits that is OFF until the operator
- * sets them (NODUS_STATE_PROOF_PRODUCTION_ENABLED), so on a live node every
- * request here is answered NODUS_ERR_RATE_LIMITED at once, before any read.
- * Once started, a request is admitted by class first (members' part, the
+ * (nodus_witness_state_proof.h). The production build starts the service with
+ * compiled limits (light storage plan §5.11,
+ * NODUS_STATE_PROOF_PRODUCTION_ENABLED); while it does not run, every request
+ * here is answered NODUS_ERR_RATE_LIMITED at once, before any read.
+ * While it runs, a request is admitted by class first (members' part, the
  * member's own limit, the reader a stranger may not take). Without the EVM
  * build there are no tries: NODUS_ERR_NOT_FOUND.
  * ════════════════════════════════════════════════════════════════════ */

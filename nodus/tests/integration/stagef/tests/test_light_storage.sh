@@ -158,10 +158,11 @@
 #   short epoch: -DDNAC_EPOCH_LENGTH=15 -DDNAC_BLOCKS_PER_YEAR=20
 #     -DDNAC_CHAIN_CONFIG_GRACE_SAFETY_BLOCKS=15
 #     -DDNAC_CHAIN_CONFIG_GRACE_ERGONOMIC_BLOCKS=15 -DDNAC_GOV_WINDOW_BLOCKS=45
-#   -DNODUS_STATE_PROOF_PRODUCTION_ENABLED=1   (the proof service is OFF in the
-#     default build: nodus_witness_state_proof.h:270-271; `nodus.json` has no key
-#     for it. `read_service_readers` is a different service, default 4, which
-#     the rows method rides on: nodus_witness_read_svc.h:97, nodus_node_config.c:748)
+#   the proof service needs no flag: it is ON in the default build since 0.27.2
+#     (NODUS_STATE_PROOF_PRODUCTION_ENABLED, nodus_witness_state_proof.h;
+#     `nodus.json` has no key for it). `read_service_readers` is a different
+#     service, default 4, which the rows method rides on
+#     (nodus_witness_read_svc.h, nodus_node_config.c)
 #   -DQGP_FAULT_INJECT=ON (Debug) for step 10 only (NODUS_FAULT_STORAGE_ROWS_FLIP,
 #     nodus_witness_handlers.c); without it step 10 prints [MISSING COVERAGE].
 #   Steps 16 and 17 need a nodus-server that carries the payment condition

@@ -45,8 +45,11 @@
  *     spent, a member's (0) takes the last, and the next is refused; the
  *     request from a connection with no identity of its own is routed by the
  *     session handle, found again by the host's find_session_conn at delivery
- *     (counted); the production switch is off: nodus_witness_state_proof_ensure
- *     starts nothing.
+ *     (counted). The production start (nodus_witness_state_proof_ensure, what
+ *     the witness loop calls): nothing on a database that is not a version-3
+ *     chain, the service with the compiled readers on one that is, the same
+ *     service on the next call; in a build with
+ *     NODUS_STATE_PROOF_PRODUCTION_ENABLED 0 nothing at all.
  *  E. The last session places of the split node (the real chain backend, the
  *     real listener, the control question ipc_member): with 3 places and 1 kept
  *     for members, two strangers take the first two; a third stranger's first
@@ -650,11 +653,30 @@ static nodus_tcp_conn_t *find_none(void *ctx, const uint8_t pk[NODUS_PK_BYTES],
 
 static int test_proof(ident_t *A) {
     snprintf(g_ctx, sizeof(g_ctx), "D proof service");
-#if !NODUS_STATE_PROOF_PRODUCTION_ENABLED
-    nodus_witness_state_proof_ensure(g_w);
-    CHECK(!nodus_witness_state_proof_enabled(g_w),
-          "the production switch is off: nothing starts");
+    {
+        const bool succ = g_w->v2_successor;
+        g_w->v2_successor = false;
+        nodus_witness_state_proof_ensure(g_w);
+        CHECK(!nodus_witness_state_proof_enabled(g_w) &&
+              g_w->state_proof_db_seen == NULL,
+              "not a version-3 chain: nothing starts, no attempt is recorded");
+        g_w->v2_successor = true;
+        nodus_witness_state_proof_ensure(g_w);
+#if NODUS_STATE_PROOF_PRODUCTION_ENABLED
+        const struct nodus_state_proof_service *first = g_w->state_proof;
+        CHECK(first != NULL &&
+              nodus_state_proof_service_idle(g_w->state_proof) ==
+                  NODUS_STATE_PROOF_PRODUCTION_READERS,
+              "the production start runs the compiled number of readers");
+        nodus_witness_state_proof_ensure(g_w);
+        CHECK(g_w->state_proof == first, "the next pass keeps the service");
+        nodus_witness_state_proof_disable(g_w);
+#else
+        CHECK(!nodus_witness_state_proof_enabled(g_w),
+              "the production switch is off: nothing starts");
 #endif
+        g_w->v2_successor = succ;
+    }
     const nodus_state_proof_limits_t lim = { 2, 1000, 0 };
     CHECK(nodus_witness_state_proof_ensure_with(g_w, &lim) == 1 &&
           nodus_witness_state_proof_enabled(g_w) &&

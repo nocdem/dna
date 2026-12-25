@@ -998,7 +998,13 @@ static void deliver(void *user, void *tag, uint8_t *frame, size_t flen,
     conn_tag_t t;
     nodus_witness_t *w = user;
     (void)st;
-    if (tag && !dropped) {
+    if (dropped) {
+        /* the service was stopped under this request: the one answer it will
+         * ever get, the read service's rule (nodus_witness_read_svc.c) */
+        ec = NODUS_ERR_RATE_LIMITED;
+        em = "the proof service restarted, retry later";
+    }
+    if (tag) {
         memcpy(&t, tag, sizeof(t));
         /* the connection that asked, if it is still the one in its slot (or
          * still the session that asked) */

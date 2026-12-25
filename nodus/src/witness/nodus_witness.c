@@ -3277,10 +3277,8 @@ void nodus_witness_tick(nodus_witness_t *witness) {
      * witness without the service does nothing here. */
     nodus_witness_state_proof_poll(witness);
     /* The production start of the service with its compiled limits, and its
-     * restart on a replaced database handle: nothing while the switch
-     * NODUS_STATE_PROOF_PRODUCTION_ENABLED is 0 (light storage plan §5.11
-     * item 2: off on live nodes until the operator sets the measured
-     * limits). */
+     * restart on a replaced database handle (light storage plan §5.11 item 2;
+     * nothing in a build with NODUS_STATE_PROOF_PRODUCTION_ENABLED 0). */
     nodus_witness_state_proof_ensure(witness);
 #endif
     /* HF-11 P4 (Z-34): the read readers' finished answers come back to THIS

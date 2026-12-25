@@ -42,14 +42,16 @@
  * No operator sentence sets them ... the measured values and the proposed
  * limits then go to the operator. Until then the service is not enabled on a
  * live node." The light storage plan §5.11 gives the starting values (2
- * readers, 2 a second) and keeps the service OFF on live nodes until the
- * operator sets the measured ones. So the production build carries a start
- * with those COMPILED limits and NO configuration key, behind one constant:
- * NODUS_STATE_PROOF_PRODUCTION_ENABLED, 0 until the operator sets the
- * measured limits (nodus_witness_state_proof_ensure). While it is 0 a witness
- * without a service answers every `dnac_state_proof` request
- * NODUS_ERR_RATE_LIMITED before any read - the admission rule above with a
- * limit of zero. A limit of zero readers or zero rate is the same answer.
+ * readers, 2 a second); they were measured (2026-12-24) and the operator had
+ * the service switched on with them (decision
+ * docs/plans/decisions/2026-12-25-node-release-proof-service.md). The
+ * production build starts it with those COMPILED limits and NO configuration
+ * key, behind one constant: NODUS_STATE_PROOF_PRODUCTION_ENABLED
+ * (nodus_witness_state_proof_ensure). A witness without a running service (a
+ * build with the constant at 0, no database yet, a start that failed) answers
+ * every `dnac_state_proof` request NODUS_ERR_RATE_LIMITED before any read -
+ * the admission rule above with a limit of zero. A limit of zero readers or
+ * zero rate is the same answer.
  *
  * DETERMINISM. Node-local read service: no consensus path calls it. The
  * limiter reads the node's MONOTONIC wait clock through the caller (the
@@ -258,21 +260,20 @@ struct nodus_tcp_conn;
 
 /** Enable the service of witness `w` with explicit limits on `w`'s own
  *  database file (a private read-only connection per reader). The production
- *  start is nodus_witness_state_proof_ensure below; plan §17 of the HF-9 plan
- *  holds the limits for the operator. @return 0, -1 (already enabled, an
+ *  start is nodus_witness_state_proof_ensure below. @return 0, -1 (already enabled, an
  *  in-memory database, or a start failure). */
 int nodus_witness_state_proof_enable(nodus_witness_t *w,
                                      const nodus_state_proof_limits_t *limits);
 
-/** The production switch (light storage plan §5.11 item 2). 0 until the
- *  operator sets the measured limits: with 0 nothing starts and every request
- *  stays RATE_LIMITED. Not a configuration key. */
+/** The production switch (light storage plan §5.11 item 2). 1 since nodus
+ *  0.27.2: the service runs on every node of a version-3 chain. A build with
+ *  0 starts nothing and every request stays RATE_LIMITED. Not a configuration
+ *  key. */
 #ifndef NODUS_STATE_PROOF_PRODUCTION_ENABLED
-#define NODUS_STATE_PROOF_PRODUCTION_ENABLED  0
+#define NODUS_STATE_PROOF_PRODUCTION_ENABLED  1
 #endif
-/** The compiled starting limits of the production start (plan §5.11, "The
- *  limits": proofs 2 readers, 2 a second); the operator replaces them with the
- *  measured ones before the switch above is set. */
+/** The compiled limits of the production start (plan §5.11, "The limits":
+ *  proofs 2 readers, 2 a second), kept after the measurement of 2026-12-24. */
 #ifndef NODUS_STATE_PROOF_PRODUCTION_READERS
 #define NODUS_STATE_PROOF_PRODUCTION_READERS  2u
 #endif

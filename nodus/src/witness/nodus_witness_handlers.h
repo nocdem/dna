@@ -343,12 +343,13 @@ void nodus_witness_gauge_lookup_set(nodus_gauge_lookup_fn fn);
  * THE NUMBERS. The plan fixes only: light blocks 3 of 4 a second for
  * members, proofs 2 readers / 2 a second with 1.5 of them for members, hash
  * lists 1 a second, a bucket of at least 2 for members. Every other value
- * below (the strangers' buckets, the per-key limits, the rows' rates) is a
- * PROPOSAL of this package, a starting point for the T5 measurement
- * (nodus/tests/bench_storage_limits.c); each can be replaced by -D at
- * build time or, in a test, through nodus_witness_fair_adm_configure. The
- * measured values go to the operator before release A (plan §5.11, "The
- * limits").
+ * below (the strangers' buckets, the per-key limits, the rows' rates) was
+ * chosen with this code. The values stayed after the measurement of
+ * 2026-12-24 (nodus/tests/bench_storage_limits.c: rows and proofs; light
+ * blocks and hash lists were not measured) and went out with nodus 0.27.2
+ * (decision docs/plans/decisions/2026-12-25-node-release-proof-service.md);
+ * each can be replaced by -D at build time or, in a test, through
+ * nodus_witness_fair_adm_configure.
  * ══════════════════════════════════════════════════════════════════════ */
 
 typedef enum {
@@ -411,8 +412,7 @@ typedef struct {
 #ifndef NODUS_ADM_HASHLIST_MILLI
 #define NODUS_ADM_HASHLIST_MILLI      1000
 #endif
-/* PROPOSALS of this package (no plan number): the rows method, and every
- * member's own limit. T5 measures them. */
+/* No plan number: the rows method, and every member's own limit. */
 #ifndef NODUS_ADM_ROWS_MEMBER_MILLI
 #define NODUS_ADM_ROWS_MEMBER_MILLI   24000
 #endif

@@ -93,7 +93,10 @@
  *     same slot (asserted) with another accept serial (generation is 0 on
  *     this transport) and asks; after both answers are built one production
  *     poll delivers: client 2 receives exactly its own answer (txn 22), never
- *     the first. Kills: removing the accept stamp (no identity -> client 2 is
+ *     the first. Then the service is stopped with client 2's next answer (txn
+ *     33) built and undelivered: client 2 is answered RATE_LIMITED, once
+ *     (break: skip the dropped tags in deliver, and it waits for its own
+ *     time-out). Kills: removing the accept stamp (no identity -> client 2 is
  *     refused), comparing only the generation in nodus_state_proof_conn_alive
  *     (client 2 gets both answers). NOT covered: the exhaustion branch of the
  *     serial (the counter is private to the listener). The handler table also
@@ -1634,7 +1637,7 @@ static void ipc_dispatch(void *ctx, struct nodus_tcp_conn *conn,
     nodus_witness_state_proof_handle(c->w, conn, payload, len, txn, c->now);
 }
 
-typedef struct { int frames; uint32_t txn; int is_reply; } ipc_cli_t;
+typedef struct { int frames; uint32_t txn; int is_reply; int err; } ipc_cli_t;
 
 static void ipc_cli_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
                           size_t len, void *ctx) {
@@ -1646,6 +1649,7 @@ static void ipc_cli_frame(nodus_tcp_conn_t *conn, const uint8_t *payload,
     if (nodus_t2_decode(payload, len, &m) == 0) {
         c->txn = m.txn_id;
         c->is_reply = m.type == 'r';
+        c->err = m.type == 'e' ? m.error_code : 0;
     }
     nodus_t2_msg_free(&m);
 }
@@ -1673,8 +1677,8 @@ static int wait_published(nodus_witness_t *w, size_t want) {
 
 static int test_ipc_delivery(fixture_t *fx, const rows_t *rows) {
     char sock[200];
-    uint8_t first[64], f11[8192], f22[8192];
-    size_t n_first = 0, l11 = 0, l22 = 0, np = 0;
+    uint8_t first[64], f11[8192], f22[8192], f33[8192];
+    size_t n_first = 0, l11 = 0, l22 = 0, l33 = 0, np = 0;
     nodus_state_proof_req_t *req = malloc(sizeof(*req));
     uint8_t token[NODUS_SESSION_TOKEN_LEN];
     nodus_state_proof_limits_t lim = { 2, 1000 };
@@ -1696,8 +1700,10 @@ static int test_ipc_delivery(fixture_t *fx, const rows_t *rows) {
         CHECK(nodus_dnac_state_proof_request_encode(11, token, req->leg, kp,
                   req->key_len, req->n_keys, f11, sizeof(f11), &l11) == 0 &&
               nodus_dnac_state_proof_request_encode(22, token, req->leg, kp,
-                  req->key_len, req->n_keys, f22, sizeof(f22), &l22) == 0,
-              "the two request frames");
+                  req->key_len, req->n_keys, f22, sizeof(f22), &l22) == 0 &&
+              nodus_dnac_state_proof_request_encode(33, token, req->leg, kp,
+                  req->key_len, req->n_keys, f33, sizeof(f33), &l33) == 0,
+              "the three request frames");
     }
     {   /* {"q": "ipc_tool"} */
         cbor_encoder_t e;
@@ -1768,9 +1774,23 @@ static int test_ipc_delivery(fixture_t *fx, const rows_t *rows) {
     ipc_pump(ipc, &cli2, 20);
     CHECK(s2.frames == 1, "nothing more arrives");
 
+    /* the service is stopped under a request whose answer was built but not
+     * delivered: the connection that asked is told, once */
+    nodus_tcp_send(c2, f33, l33);
+    ipc_pump(ipc, &cli2, 30);
+    CHECK(ic.calls == 3 && wait_published(fx->w, 1),
+          "the third request is built and not delivered");
+    nodus_witness_state_proof_disable(fx->w);
+    for (int i = 0; i < 4000 && s2.frames < 2; i++)  /* bounded, then asserts */
+        ipc_pump(ipc, &cli2, 1);
+    CHECK(s2.frames == 2 && !s2.is_reply && s2.txn == 33 &&
+          s2.err == NODUS_ERR_RATE_LIMITED,
+          "the request the stopped service held is answered RATE_LIMITED");
+    ipc_pump(ipc, &cli2, 20);
+    CHECK(s2.frames == 2, "and only once");
+
     nodus_tcp_close(&cli2);
     nodus_witness_ipc_free(ipc);
-    nodus_witness_state_proof_disable(fx->w);
     free(req);
     return 0;
 }

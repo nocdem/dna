@@ -129,8 +129,7 @@ extern "C" {
 #define NODUS_P2P_REACH_TIMEOUT_NS (5LL * 1000 * 1000 * 1000)
 #define NODUS_P2P_REACH_WINDOW_NS  (8LL * 1000 * 1000 * 1000)
 
-/* ── the numbers of the plan (5.8, 6.3; PROPOSALS to the operator before
- *    release A, 5.11) ───────────────────────────────────────────────── */
+/* ── the numbers of the plan (5.8, 6.3) ──────────────────────────────── */
 /** The port a mode-0 request may name unless addr_book_strict is off. */
 #define NODUS_P2P_REACH_PORT        4004
 /** DATA_REQUEST always asks this many bytes; an asker sends at most the

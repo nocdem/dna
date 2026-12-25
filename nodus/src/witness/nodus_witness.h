@@ -703,10 +703,12 @@ typedef struct nodus_witness {
      *  that feeds it; node-local, never read by a consensus path. */
     struct nodus_ss_worker *ss_worker;
     /** HF-9 WP6 (nodus_witness_state_proof.h): the `dnac_state_proof`
-     *  service - NULL = not enabled (every request is answered
-     *  NODUS_ERR_RATE_LIMITED before any read; plan §17: no numeric limit is
-     *  set yet). Created only by nodus_witness_state_proof_enable, freed by
-     *  nodus_witness_close; node-local, never read by a consensus path. */
+     *  service - NULL = not running (every request is answered
+     *  NODUS_ERR_RATE_LIMITED before any read). Created only by
+     *  nodus_witness_state_proof_enable (the loop's
+     *  nodus_witness_state_proof_ensure calls it), freed when the witness
+     *  closes and before a chain database is opened or replaced; node-local,
+     *  never read by a consensus path. */
     struct nodus_state_proof_service *state_proof;
 
     /** HF-11 P4 (Z-34, nodus_witness_read_svc.h): the client READ service -

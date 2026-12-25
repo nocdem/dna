@@ -4,9 +4,8 @@
  *        4001 limits - not a test, it asserts nothing and prints numbers.
  *
  * Plan docs/plans/approved/2026-12-23-light-storage-node.md §5.11 ("The
- * limits", "What a proof costs"), §10 row T5. The measured values and the
- * members' part go to the operator before release A; the starting values the
- * program runs with are the ones of nodus_witness_handlers.h (-D overridable).
+ * limits", "What a proof costs"), §10 row T5. The values the program runs with
+ * are the ones of nodus_witness_handlers.h (-D overridable).
  *
  * ── TWO MODES ───────────────────────────────────────────────────────────
  *  legs   For each leg 1..15 the time of nodus_state_proof_build with 128

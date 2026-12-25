@@ -1554,8 +1554,8 @@ state what the source does and what the plan requires before the vote.
    param 24 …`; it refuses the item, commits the block anyway and diverges there — the lagging-node case below (wipe + genesis-pin rejoin on the new binary). By the
    §4.1 step 2 reasoning (inference, not a recorded HF-9 decision), a restore of the pre-S20 copy to the previous binary is usable only while that binary can
    replay every block committed since; the vote's block carries a row it refuses, so after the vote commits recovery is forward (a fixed new binary), never a rewind.
-8. **Not in this procedure:** the proof service `dnac_state_proof` is in the source but compiled off (`NODUS_STATE_PROOF_PRODUCTION_ENABLED` is 0, every request is answered
-   `NODUS_ERR_RATE_LIMITED`); its limits are the operator's decision after the plan's measurement (§17), so no node-side step enables it (§2.6 "The light storage node and the proof service").
+8. **Not in this procedure:** the proof service `dnac_state_proof`. It was compiled off in the HF-9 releases and is switched on since nodus 0.27.2
+   (§2.6 "The light storage node and the proof service"); no vote and no configuration key belongs to it.
 
 **HF-10 — the same procedure for chain-config param 26 `RULESET_GEN_SLASH`** (rule-set generation 7: the evidence pool, the
 penalty for a verified double vote or light-client attack, the validator / delegation / slash-record / committed-evidence /
@@ -1635,8 +1635,8 @@ above. The row for the table "Live hard forks" is added only after the vote, fro
    the previous binary is usable only while that binary can replay every block committed since; the vote's block carries a row
    it refuses, so after the vote commits recovery is forward (a fixed new binary), never a rewind.
 9. **Not in this procedure:** the evidence-submission limiter values (`NODUS_EVIDENCE_SUBMIT_RATE_PER_SEC`,
-   `NODUS_EVIDENCE_CONN_RATE_PER_SEC`) are placeholders in the source until measured; the proof service stays disabled (compiled
-   off, `NODUS_STATE_PROOF_PRODUCTION_ENABLED` 0); a generation ≥ 7 genesis (a chain born at generation 8) is the mainnet genesis work, §1.6, and not part of this vote; Z-33 is not changed.
+   `NODUS_EVIDENCE_CONN_RATE_PER_SEC`) are placeholders in the source until measured; the proof service (compiled
+   off until nodus 0.27.2, §2.6); a generation ≥ 7 genesis (a chain born at generation 8) is the mainnet genesis work, §1.6, and not part of this vote; Z-33 is not changed.
 
 **A node that missed the vote (still on the old binary when R committed):**
 - **How it shows in the log.** When the vote names a param id beyond the old build's id space
@@ -2392,18 +2392,16 @@ orders by fee per unit (decision `2026-09-25-mempool-policy.md` item 2), so in a
 waits; the reporter resubmits after its expiry and the window is 360 blocks at E = 720. No priority
 lane exists for it (only CHAIN_CONFIG has one); adding one is an operator decision.
 
-**7. The light storage node and the proof service** (a node release that carries the light storage node work — plan `docs/plans/approved/2026-12-23-light-storage-node.md`;
-mechanism `ARCHITECTURE.md` "Light storage node"; user guide `STORAGE_NODE.md` "Windows light storage node"; not versioned, not released, nothing in this item is deployed). Every node release,
+**7. The light storage node and the proof service** (nodus 0.27.2, the node release that carries the light storage node work — plan `docs/plans/approved/2026-12-23-light-storage-node.md`;
+mechanism `ARCHITECTURE.md` "Light storage node"; user guide `STORAGE_NODE.md` "Windows light storage node"; the program for the home computer itself is not published). Every node release,
 site upload and push needs its own authorisation; on the Foundation's own nodes the roll-out is one node at a time like every deploy. **No schema change and no hard fork:** the diff changes no root, transaction, parameter,
 block rule or vote (the chain-config leaf hash moved into the shared `dna_v2_chain_config_leaf_hash`, byte for byte as before). The full-node side:
-- **The proof service is compiled OFF and the operator has not set its limits.** `NODUS_STATE_PROOF_PRODUCTION_ENABLED` is 0 (`nodus_witness_state_proof.h`; no configuration key, nothing in `CMakeLists.txt` sets it, and the define is `#ifndef`-guarded, so a build could set it with `-D`), so
-  `nodus_witness_state_proof_ensure` starts nothing and every `dnac_state_proof` request is still answered RATE_LIMITED before any read. The values the production start would use are compiled as
-  starting values only (`NODUS_STATE_PROOF_PRODUCTION_READERS` 2, `_RATE` 2 a second, `_BURST` 3, the plan's §5.11 numbers); the measured limits go to the operator, and until the operator sets them the constant stays 0.
-  The same holds for the fair admission's numbers on 4001 (light blocks 3 of 4 a second for members, proofs 1.5 of 2, hash lists 1, rows 24 / 8, per key 1, 0.5, 4, 0.1 — compiled proposals, replaceable with `-D`,
-  `nodus_witness_handlers.h`) and for the numbers of the reachability check (8 dial places for members and 2 for others, 30 000 bytes of dial data, the repeat distance ⌊E/4⌋, 4 checkers; `nodus_p2p_reach.h`),
-  and for the socket budget of the light node. **Consequence:** while the service is off, `nodus-light storage run` cannot finish a refresh against these nodes (its state stays "Waiting for a verified answer from the
-  Nodus network") and `nodus-light storage consent` ends with exit code 5 "It could not be found out whether this computer is already registered". `check` needs only channel 0x74 and at least 4 upgraded validators or pins
-  that can dial the home address back (`NODUS_REACH_VERDICT_MIN` 4). A light storage node is therefore not usable on the live network until the proof service is switched on in a later build.
+- **The proof service is ON since 0.27.2** (decision `docs/plans/decisions/2026-12-25-node-release-proof-service.md`). `NODUS_STATE_PROOF_PRODUCTION_ENABLED` is 1 (`nodus_witness_state_proof.h`; no configuration key), so `nodus_witness_state_proof_ensure` starts it with the
+  compiled limits as soon as the chain database is open: `NODUS_STATE_PROOF_PRODUCTION_READERS` 2 reader threads, `_RATE` 2 a second, `_BURST` 3. Above them every request is answered RATE_LIMITED before any read.
+  In front of it stands the fair admission on 4001 (light blocks 3 of 4 a second for members, proofs 1.5 of 2, hash lists 1, rows 24 / 8; per key 1, 0.5, 4, 0.1 — `nodus_witness_handlers.h`); the reachability check has 8 dial
+  places for members and 2 for others, 30 000 bytes of dial data, the repeat distance ⌊E/4⌋ and 4 checkers (`nodus_p2p_reach.h`). Measured on one build machine, not on a live node (2026-12-24): one proof of 128 keys
+  1 to 3 ms with 59 rows in `v2_replay`, 25 ms with 10 000, 0.33 s with 100 000, 3.7 s with 1 000 000 (the table holds the transactions whose expiry has not passed, at most 720 blocks; the live nodes had 76 rows at height 1439928).
+  `nodus-light storage run` needs these answers for its assignment, and `check` needs channel 0x74 and at least 4 upgraded validators or pins that can dial the home address back (`NODUS_REACH_VERDICT_MIN` 4).
 - **New on every full node of this release:** channel 0x74 is listed in NodeInfo (an older node does not list it and nothing is sent to it): the node answers reachability checks for other nodes and, as a storage
   member, asks each connected validator once per epoch of that validator; the request for one signed address record; the `dnac_storage_rows` method on 4001 (an older node answers PROTOCOL_ERROR "unknown DNAC method");
   fair admission and, on a split node, 64 of the 960 client session places kept for storage members; probes from H + 2; hold and probe lists without the 4096 cap; the fetch client dials a holder that is not connected
@@ -2416,7 +2414,7 @@ block rule or vote (the chain-config leaf hash moved into the shared `dna_v2_cha
   measured) in epoch H=…: <reason>": a member that would get no pay after the payment release. A member that has no address record is answered code 6 without a dial and without a `mode-1 check` line (`nodus_p2p_reach.c`); its `W_STPROBE` line says that it was not dialled. The plan reads these lines as the evidence for a later payment release (a successful dial from every validator to every live storage node that is another identity, for at least one
   whole epoch; a node that fails is reported to the operator); that later release is not part of this one; (c) `W_P2P_REACH` WARN `epoch <E>: this node has no signed record of its own` on a storage member means nothing is there for a checker to dial; (d) the fetch lines of a node that fetches segments now carry the tag
   `SEG_FETCH` (they were `W_STHOLD` before; "fetch from …", "no peer served a …", "piece from … refused") and `W_STHOLD` still has the holder's own lines; a `holder <id>: no request for a while, closed` INFO line is
-  an idle fetch connection closed after 60 s; (e) `dnac_state_proof` still answers RATE_LIMITED; (f) the segment files are still held: a complete file counts as held only if it belongs to the node's own chain, so a data
+  an idle fetch connection closed after 60 s; (e) no ERROR `STATE-PROOF` "the proof service could not start", and a `dnac_state_proof` request is answered with a proof (before 0.27.2: RATE_LIMITED); (f) the segment files are still held: a complete file counts as held only if it belongs to the node's own chain, so a data
   directory that served another chain before refetches its segments (`nodus_witness_sthold_held`); (g) the probe pace: no probe leaves before H + 2.
 - **The payment release** (a separate, LATER node release with its own authorisation; `ARCHITECTURE.md` "The payment condition"; not versioned, not released). It is this code with `NODUS_STPAY_REQUIRED` set from 0 to 1 in
   `nodus_witness_storage_reporter.h`; with 0 the same evidence is collected and logged and the report carries the probe's result alone. A validator logs once which of the two it is, with its first storage work after block sync (`W_STPROBE` "storage reports: …").

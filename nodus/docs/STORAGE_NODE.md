@@ -290,13 +290,12 @@ its data or the node's key.
 ## Windows light storage node (`nodus-light`)
 
 > **Status of this part.** The program is written in the source tree and is **not published**:
-> there is no download and no version number for it yet. It cannot be used on the live network
-> until two things exist there. First, the node release that carries the new messages it speaks
-> (the rows request on port 4001 and the reachability check on 4004 channel 0x74;
-> [`ARCHITECTURE.md`](ARCHITECTURE.md) "Light storage node"). Second, the nodes' proof service,
-> which is compiled **off** (`NODUS_STATE_PROOF_PRODUCTION_ENABLED` is 0) because the operator
-> has not set its limits yet ([`DEPLOY_RUNBOOK.md` §2.6](DEPLOY_RUNBOOK.md) "The light storage
-> node and the proof service"). Without the proof service `run` shows "Starting. Nothing to do." and then stays at "Waiting for a
+> there is no download and no version number for it yet. The nodes it talks to must run nodus
+> 0.27.2 or later: that release carries the new messages it speaks (the rows request on port
+> 4001 and the reachability check on 4004 channel 0x74; [`ARCHITECTURE.md`](ARCHITECTURE.md)
+> "Light storage node") and switches the nodes' proof service on
+> ([`DEPLOY_RUNBOOK.md` §2.6](DEPLOY_RUNBOOK.md) "The light storage
+> node and the proof service"). Against older nodes `run` shows "Starting. Nothing to do." and then stays at "Waiting for a
 > verified answer from the Nodus network" (the source's state for an answer the nodes refuse; read
 > from the code, not run) and `consent` ends with "It could not be found out
 > whether this computer is already registered" (exit code 5). `nodus-light` has no window; it is

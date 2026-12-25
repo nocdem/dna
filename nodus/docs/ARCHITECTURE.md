@@ -1,6 +1,6 @@
 # Nodus — Architecture Documentation
 
-**Version:** 0.27.1 | **Language:** C (pure) | **License:** Proprietary | **Last Updated:** 2026-08-27 (header/deployment pass; foundational body from 2026-04-24)
+**Version:** 0.27.2 | **Language:** C (pure) | **License:** Proprietary | **Last Updated:** 2026-08-27 (header/deployment pass; foundational body from 2026-04-24)
 
 > **Note (2026-04-24):** This document captures Nodus's foundational architecture (motivation, two-tier protocol, wire format, storage). Features landed since v0.10.11 — F17 committee enforcement, stake-delegation v1, hard-fork mechanism (`DNAC_TX_CHAIN_CONFIG`), Genesis Protocol harness, inflation — are documented in the later sections of this document (`dnac/docs/plans/` no longer exists, and `nodus/CLAUDE.md` is a local, git-ignored file that is not part of the repository). The architecture below still applies; those features extend it rather than replace it.
 
@@ -11270,7 +11270,7 @@ K25-1); the `.exe` has not been run on Windows; no node-side caller; the proof l
 storage (K25-7) and the evidence + penalty lane (K25-4) as listed in package 1's "Not
 done yet".
 
-### Light storage node — `nodus-light storage` and the node parts it needs (plan `docs/plans/approved/2026-12-23-light-storage-node.md`; branch work, not versioned, not released; no run on Windows is recorded)
+### Light storage node — `nodus-light storage` and the node parts it needs (plan `docs/plans/approved/2026-12-23-light-storage-node.md`; the node parts since nodus 0.27.2, the program itself is not published; no run on Windows is recorded)
 
 A storage node for a Windows home computer that executes no block. Governing records: Kurultay #25 (`2026-10-16-kurultay-25-summary.md`: K25-5 the 4004 host on Windows, K25-6 the execution-free downloader, K25-7 assignment from proofs only), Kurultay #29
 (`2026-10-21-kurultay-29-summary.md`: Q1 probes from H+2, Q2 the newest proof, Q4 no capped list, items 2, 3, 6, 10), **as changed by plan §13.1**: K29 item 9 (a dial-only host, PEX off) became a host that listens
@@ -11306,14 +11306,14 @@ the chain's existing rules. Scenario: `test_light_storage.sh` steps 16 and 17.
 - **Fair admission on 4001** (`nodus_witness_handlers.h`, `nodus_fair_adm_*`, in front of `dnac_light_block`, `dnac_state_proof` and `dnac_storage_rows`; one thread, the witness loop). Inside each node-wide total a part is kept for
   MEMBERS (the authenticated key is in set(H) or set(H−E), reloaded when the committed epoch changes) and a smaller part for everyone else; a member also has its own limit counted by its KEY; a stranger may take from the
   members' bucket while it is full (the members' burst is at least 2); a stranger never takes the last idle reader (`stranger_reader_reserve` 1); table 6 is for members only and one is read at a time per node.
-  Compiled starting values — PROPOSALS of the package, replaceable with `-D`, not set by the operator (the measured ones go to the operator before the rollout): light blocks members 3 / strangers 1 a second (the node-wide
+  Compiled values, replaceable with `-D`, kept after the measurement of 2026-12-24, which covered rows and proofs, not light blocks and hash lists (decision `docs/plans/decisions/2026-12-25-node-release-proof-service.md`): light blocks members 3 / strangers 1 a second (the node-wide
   4 a second of B4 stays), proofs 1.5 / 0.5, hash lists 1, rows 24 / 8; per key: light blocks 1, proofs 0.5, rows 4, hash lists 0.1 a second; bursts 3 / 1, 2 / 1, 2, 8 / 2 and per key 2, 1, 4, 1.
   The read service keeps `queue_cap / NODUS_READ_SVC_MEMBER_PART` (8 of 64) queue slots for members' rows requests. On the split node the witness answers the core server's question whether a key is a member
   (`nodus_witness_key_is_member`, `NODUS_WITNESS_IPC_Q_MEMBER` in `nodus_witness_ipc.c`).
 - **Places for storage members on a split node** (`nodus_chain_backend.h`). Of the `NODUS_CHAIN_IPC_MAX_SESSION_CONNS` 960 client sessions the last `NODUS_CHAIN_IPC_MEMBER_PLACES` 64 go only to members; one key holds at most
   `NODUS_CHAIN_IPC_MEMBER_KEY_PLACES` 2 of them. The core server asks the witness over the control connection (`NODUS_WITNESS_IPC_Q_MEMBER`, answers kept `NODUS_CHAIN_IPC_MEMBER_TTL_MS` 30 s, an open question
   asked again after 5 s); the request that raised the question is answered `NODUS_CHAIN_NO_WITNESS_MSG` and the member's next request finds the answer.
-- **The proof service** is compiled off; see "The proof service" above and `DEPLOY_RUNBOOK.md` §2.6.
+- **The proof service** is on since nodus 0.27.2; see "The proof service" above and `DEPLOY_RUNBOOK.md` §2.6.
 - **A held segment file belongs to this chain.** `nodus_witness_sthold_held` counts a complete file as held only when the block its last height names (the hash in the file's header after that height) is the one the ledger has there; a data directory used for another
   chain before no longer keeps its old files as held. The node also serves pieces (0x73) and probe samples (0x72) from a file only when that answer is 1.
 
@@ -12092,7 +12092,7 @@ refuses to run unless the number of nodes given is exactly N and at least two, a
 reports status running (exit 0 identical; 1 a difference, a missing row, a node not running or silent; 2 usage). It is NOT `stagef_diff.sh` (8 bytes). The node
 list is an argument; nothing in the script knows the roster.
 
-**The proof service (WP6; present in source, COMPILED OFF in production).** Tier-2 query `dnac_state_proof`: for a leg 1..15 (since the light storage node; legs 1..8 were the HF-9 legs, 9..13 HF-10, 14..15 HF-11) and 1..128 canonical keys
+**The proof service (WP6; compiled off until nodus 0.27.2, ON since then).** Tier-2 query `dnac_state_proof`: for a leg 1..15 (since the light storage node; legs 1..8 were the HF-9 legs, 9..13 HF-10, 14..15 HF-11) and 1..128 canonical keys
 (`NODUS_STATE_PROOF_MAX_KEYS` 128; key length 64 for legs 1 / 2 / 3 / 5 and 9 / 11 / 12, 3..36 for leg 4, 8 for legs 6 / 7 / 8, 128 for leg 10, 9 for leg 13, 12 / 76 for legs 14 / 15 — `nodus_state_proof_request_decode`, `nodus_witness_state_proof.h`; a repeated key or any other length is
 `NODUS_ERR_PROTOCOL_ERROR`) it returns the batch proof (`nodes` = the union of the per-key trie nodes, deduplicated, ascending by SHA3-512 of the node bytes;
 one result per key in request order) and the composition proof from the leg root up to the AppHash of header h + 1 (steps COMPOSE / HEAD / MERKLE per leg:
@@ -12100,13 +12100,12 @@ one result per key in request order) and the composition proof from the leg root
 `EVM_TRIE_NODE_MAX_BYTES` 1060 bytes; the bundle is bounded by `EVM_TRIE_PROOF_MAX_KEYS` 128 × `EVM_TRIE_PROOF_NODES_PER_KEY` 131 (`shared/evm/trie/evm_trie_proof.h:53-58`).
 The answer is built on a READER THREAD with a private read-only SQLite connection, in one read transaction (one committed snapshot); the witness loop only decodes,
 admits (one node-wide limiter) and hands off; the finished answer is sent from `nodus_witness_state_proof_poll`. Errors: `NODUS_ERR_PROTOCOL_ERROR`,
-`NODUS_ERR_NOT_FOUND` (only after the committed generation was established as below 6), `NODUS_ERR_INTERNAL_ERROR`, `NODUS_ERR_RATE_LIMITED`. **The numeric limits are not set by the operator yet.**
+`NODUS_ERR_NOT_FOUND` (only after the committed generation was established as below 6), `NODUS_ERR_INTERNAL_ERROR`, `NODUS_ERR_RATE_LIMITED`.
 The production start is `nodus_witness_state_proof_ensure` (called by the witness loop, `nodus_witness.c`): behind ONE compile-time constant,
-`NODUS_STATE_PROOF_PRODUCTION_ENABLED`, which is **0** (`nodus_witness_state_proof.h`; there is no configuration key and nothing in `CMakeLists.txt` sets it; the define is `#ifndef`-guarded, so a build could set it with `-D`). With 0 nothing starts and
-every `dnac_state_proof` request is answered `NODUS_ERR_RATE_LIMITED` before any read (the admission rule with a limit of zero). The values it would start with
-are compiled too — `NODUS_STATE_PROOF_PRODUCTION_READERS` 2, `_RATE` 2 a second, `_BURST` 3 — and are the plan's starting values for the measurement
-(light storage plan §5.11 "The limits"), not an operator decision; the operator replaces them with the measured ones before the constant is set (plan §17
-of the HF-9 plan, the light storage plan §5.11). The proof service is what a light storage node needs for its assignment ("Light storage node" below).
+`NODUS_STATE_PROOF_PRODUCTION_ENABLED`, which is **1** since nodus 0.27.2 (decision `docs/plans/decisions/2026-12-25-node-release-proof-service.md`; `nodus_witness_state_proof.h`; there is no configuration key).
+It starts the service on a version-3 chain whose database is file-backed, once per database handle, with the compiled limits `NODUS_STATE_PROOF_PRODUCTION_READERS` 2, `_RATE` 2 a second, `_BURST` 3
+(the light storage plan's §5.11 values, kept after the measurement of 2026-12-24). Without a running service (a build with 0, no database, a failed start) every `dnac_state_proof` request is answered
+`NODUS_ERR_RATE_LIMITED` before any read (the admission rule with a limit of zero). The proof service is what a light storage node needs for its assignment ("Light storage node" below).
 In front of the node-wide limiter sits the fair admission (below). Client wire: `nodus_client_dnac_state_proof` / `nodus_dnac_state_proof_decode`
 (`nodus.h`, `nodus_client.c`; the decoder accepts up to `NODUS_DNAC_STATE_PROOF_MAX_LEGS` 16 roots in a composition step, legs 1..15, keys up to `NODUS_DNAC_STATE_PROOF_KEY_MAX` 128 bytes).
 No consensus path reads this service.
@@ -12446,7 +12445,7 @@ README row of `test_cmt_hf10.sh` says why).
 **What is not in this section:** an activation height and the vote itself (the operator's), the vesting schedule values, a
 generation ≥ 7 genesis (delivered later by the mainnet genesis work, section 21), Z-33 (not changed by this hard fork, operator: "biri bunu yaparsa 128 tane validatore ihtiyac
 duyar. burda bir mantik yok"), the evidence-submission limiter values (placeholders above) and the proof service's limits
-(unset).
+("The proof service" above).
 
 ### HF-11 part 2 — governance clients: `dnac_gov_proposals`, `dnac_upgrade_gauge`, `nodus-cli governance` (plan `docs/plans/approved/2026-12-09-hf11.md` §2.5 steps 9, 10; not voted — no activation height or deployment is recorded here)
 

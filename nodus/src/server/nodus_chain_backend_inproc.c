@@ -133,9 +133,12 @@ static void inproc_session_closed(nodus_chain_backend_t *b,
 static void inproc_close(nodus_chain_backend_t *b) {
     inproc_backend_t *ib = (inproc_backend_t *)b;
 
+    /* The witness first: its close answers the requests its reader threads
+     * still hold, some of them on the tool socket's connections (the order of
+     * the separate nodus-witness program). */
+    nodus_witness_close(ib->w);
     nodus_witness_ipc_free(ib->tools);
     ib->tools = NULL;
-    nodus_witness_close(ib->w);
     free(ib->w);
     free(ib);
 }

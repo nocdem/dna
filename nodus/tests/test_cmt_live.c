@@ -56,6 +56,14 @@
  *     SAME version-3 chain id, the binding rebuilt, and the 4004 host
  *     listening again on the configured port.
  *
+ *  4. t_combined_stop_with_a_read_in_flight — the COMBINED node's chain
+ *     backend (nodus_chain_backend_inproc_open) over the same data
+ *     directory, a tool connected to its witness.sock, and a read request
+ *     that a reader thread holds when the backend is closed: the request is
+ *     answered RATE_LIMITED and nothing is read after it was freed. The
+ *     second half is what AddressSanitizer sees; without it the wrong order
+ *     (the tool socket freed before the witness is closed) may pass.
+ *
  * ── WHAT IT REQUIRES ───────────────────────────────────────────────────
  * Compile flags: none beyond a default build. Environment: none. SQLite
  * >= 3.35.0. Loopback TCP: the witness listens on a port this file finds
@@ -97,6 +105,7 @@
 
 #define NODUS_WITNESS_INTERNAL_API 1
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -123,6 +132,13 @@
 #include "witness/nodus_witness_emission.h"
 #include "witness/nodus_witness_cmt_node.h"
 #include "server/nodus_server.h"
+#include "server/nodus_chain_backend.h"
+#include "witness/nodus_witness_ipc.h"
+#include "witness/nodus_witness_read_svc.h"
+#include "protocol/nodus_cbor.h"
+#include "protocol/nodus_tier2.h"
+#include "transport/nodus_tcp.h"
+#include "nodus/nodus.h"
 #include "nodus/nodus_types.h"
 
 #include "dnac/dnac.h"
@@ -698,11 +714,101 @@ static int t_restart_reopens_same_role(void) {
     return 0;
 }
 
+/* ══ 4. the combined node stops while a reader holds a tool's request ═════ */
+
+static atomic_int g_rd_hold, g_rd_in;
+static void rd_hold_hook(void *ctx, uint32_t txn) {
+    (void)ctx; (void)txn;
+    atomic_fetch_add(&g_rd_in, 1);
+    while (atomic_load(&g_rd_hold)) usleep(1000);
+}
+
+typedef struct { int frames; uint32_t txn; int err; } tool_t;
+static void tool_on_frame(nodus_tcp_conn_t *conn, const uint8_t *p, size_t len,
+                          void *ctx) {
+    tool_t *t = ctx;
+    nodus_tier2_msg_t m;
+    (void)conn;
+    memset(&m, 0, sizeof(m));
+    t->frames++;
+    if (nodus_t2_decode(p, len, &m) == 0) {
+        t->txn = m.txn_id;
+        t->err = m.type == 'e' ? m.error_code : 0;
+    }
+    nodus_t2_msg_free(&m);
+}
+
+static int t_combined_stop_with_a_read_in_flight(void) {
+    static live_t L;   /* static: g_live_open outlives this frame */
+    nodus_witness_config_t wcfg;
+    nodus_chain_backend_t *b = NULL;
+    nodus_tcp_t cli;
+    nodus_tcp_conn_t *c;
+    tool_t t;
+    char sock[NODUS_TCP_UNIX_PATH_MAX];
+    uint8_t first[64], req[512], token[NODUS_SESSION_TOKEN_LEN];
+    size_t n_first, n_req = 0;
+    cbor_encoder_t e;
+
+    CHECK(live_open(&L, "combined", now_ms() - 5000) == 0, "a chain on disk");
+    nodus_witness_close(L.w);          /* the backend opens it by itself */
+    L.w_inited = false;
+
+    memset(&wcfg, 0, sizeof(wcfg));
+    wcfg.read_service_readers = 4;
+    wcfg.read_service_queue = 8;
+    CHECK(nodus_chain_backend_inproc_open(&L.host, &wcfg, &b) == 0 && b,
+          "the combined node's chain backend");
+    CHECK(nodus_witness_ipc_sock_path(L.dir, sock, sizeof(sock)) == 0, "path");
+
+    memset(&t, 0, sizeof(t));
+    memset(token, 0, sizeof(token));
+    cbor_encoder_init(&e, first, sizeof(first));       /* {"q": "ipc_tool"} */
+    cbor_encode_map(&e, 1);
+    cbor_encode_cstr(&e, "q"); cbor_encode_cstr(&e, NODUS_WITNESS_IPC_Q_TOOL);
+    n_first = cbor_encoder_len(&e);
+    CHECK(n_first > 0 &&
+          nodus_dnac_storage_rows_request_encode(77, token, 4, NULL, 0, NULL, 0,
+              0, req, sizeof(req), &n_req) == 0, "the frames");
+
+    atomic_store(&g_rd_in, 0);
+    atomic_store(&g_rd_hold, 1);
+    nodus_read_svc_set_stage_hook(rd_hold_hook, NULL);
+    CHECK(nodus_tcp_init(&cli, -1) == 0, "client transport");
+    cli.on_frame = tool_on_frame;
+    cli.cb_ctx = &t;
+    c = nodus_tcp_unix_connect(&cli, sock, NODUS_TCP_UNIX_UID_SELF);
+    CHECK(c != NULL, "the tool connects");
+    nodus_tcp_send(c, first, n_first);
+    nodus_tcp_send(c, req, n_req);
+    for (int i = 0; i < WAIT_TICKS_MAX && atomic_load(&g_rd_in) == 0; i++) {
+        b->ops->tick(b);
+        nodus_tcp_poll(&cli, 1);
+        usleep(TICK_SLEEP_US);
+    }
+    CHECK(atomic_load(&g_rd_in) == 1 && t.frames == 0,
+          "a reader holds the request, nothing is answered yet");
+
+    atomic_store(&g_rd_hold, 0);
+    b->ops->close(b);                  /* no tick in between: undelivered */
+    nodus_read_svc_set_stage_hook(NULL, NULL);
+    for (int i = 0; i < WAIT_TICKS_MAX && t.frames == 0; i++)
+        nodus_tcp_poll(&cli, 1);
+    CHECK(t.frames == 1 && t.txn == 77 && t.err == NODUS_ERR_RATE_LIMITED,
+          "the tool is told that its request was dropped");
+
+    nodus_tcp_close(&cli);
+    live_close(&L);
+    return 0;
+}
+
 int main(void) {
     struct { const char *name; int (*fn)(void); } cases[] = {
         { "genesis_wait_and_peer_admission", t_genesis_wait_and_peer_admission },
         { "checktx_funded_and_forged",       t_checktx_funded_and_forged },
         { "restart_reopens_same_role",       t_restart_reopens_same_role },
+        { "combined_stop_with_a_read_in_flight",
+          t_combined_stop_with_a_read_in_flight },
     };
     size_t failed = 0, ncases = sizeof(cases) / sizeof(cases[0]);
 
