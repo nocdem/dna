@@ -79,7 +79,8 @@
  *            through the status file: the first closed starts it, counted from
  *            the last time the port was seen open, only open ends it, not known
  *            keeps it, a short run without a proof loses nothing, a node that is
- *            not registered has none);
+ *            not registered has none); the failed epochs from before the grace
+ *            (nlcmd_grace_fails, a table over H);
  *            a new run starts from the time and the last number of files in the
  *            last status file (no verdict yet: they stay), and the sign-off file
  *            carries the time. In "init": a new key drops the status file.
@@ -154,7 +155,8 @@
  *  closed   run_create: drop the read of the last status file (the new run's
  *           file has closed_since 0); nlcmd_port_times: closed_since from
  *           written_unix instead of open_unix, or open_unix set while the
- *           registration is not known (two rows of the table fail).
+ *           registration is not known (two rows of the table fail);
+ *           nlcmd_grace_fails: return fail_streak alone (three rows fail).
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
@@ -800,6 +802,7 @@ static nlcmd_state_t sample_state(uint32_t held)
     s.last_block_unix = s.written_unix;
     s.closed_since_unix = s.written_unix - 500;
     s.grace_until = 1500;
+    s.grace_fails = 2;
     s.files_last = 54;
     s.open_unix = s.written_unix - 520;
     return s;
@@ -875,13 +878,38 @@ static int t_status(void)
           r.files_assigned == 7 && r.periods_of == 7 && r.last_block == 99 &&
           strcmp(r.address, "203.0.113.7:4004") == 0 && r.state == NLS_ST_ACTIVE &&
           r.closed_since_unix == s.closed_since_unix && r.grace_until == 1500 &&
+          r.grace_fails == 2 &&
           r.files_last == 54 &&
           r.open_unix == s.open_unix && s.open_unix != 0,
           "the file round trip (closed_since, open_last and grace_until included)");
     CHECK(nlcmd_status_parse("storage-status 1\nwritten=5\nstate=0\n", &r) == 0 &&
           r.closed_since_unix == 0 && r.grace_until == 0 && r.files_last == 0 &&
+          r.grace_fails == 0 &&
           r.open_unix == 0,
           "a file of an older program has none of these fields: they are 0");
+
+    /* the failed epochs from before the grace, from the row of set(H): it counts
+     * the epochs up to H - 2E. Grace [7200, 7920), E = 720; two epochs had failed
+     * before it and the port stays closed */
+    {
+        static const struct { uint64_t H, E; uint32_t fs; uint64_t g; uint32_t want; } gf[] = {
+            { 7200, 720, 1, 7920, 2 },   /* 6480 is not settled yet: counted as failed */
+            { 7920, 720, 2, 7920, 2 },   /* all before the grace, 7200 is in it        */
+            { 8640, 720, 2, 7920, 2 },   /* 7200 settled: the chain left the counter   */
+            { 9360, 720, 3, 7920, 2 },   /* 7920 settled, failed: taken off again      */
+            { 10080, 720, 4, 7920, 2 },
+            { 9360, 720, 0, 7920, 0 },   /* 7920 was good: the counter is 0            */
+            { 9360, 720, 3, 0, 0 },      /* no grace                                   */
+            { 9360, 0, 3, 7920, 0 },
+        };
+
+        for (size_t i = 0; i < sizeof(gf) / sizeof(gf[0]); i++) {
+            snprintf(g_ctx, sizeof(g_ctx), "grace_fails %zu", i);
+            CHECK(nlcmd_grace_fails(gf[i].H, gf[i].E, gf[i].fs, gf[i].g) == gf[i].want,
+                  "failed epochs from before the grace");
+        }
+        snprintf(g_ctx, sizeof(g_ctx), "status");
+    }
 
     /* what a node remembers over its runs (nlcmd_port_times), one state after the
      * other; `file` 1: a new run, the state before goes through the status file */

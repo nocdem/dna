@@ -90,14 +90,17 @@ typedef struct {
      * checker apart from the open request (a mode-0 request keeps it as it
      * was): */
     bool          epq;            /* it has been asked at least once         */
-    bool          due;            /* asked again: an unanswered mode-1 request
-                                     was replaced by a mode-0 one           */
+    bool          due;            /* asked again: a mode-1 request with a dial
+                                     still to come was replaced by a mode-0 one */
     uint64_t      asked_epoch;    /* mode 1: the CHECKER's epoch at the ask  */
     uint64_t      rec_seq;        /* mode 1: this node's record seq at the ask:
                                      a newer one is asked again            */
     bool          redo;           /* answered 6: pushed again, ask when it has
                                      left                                  */
     uint32_t      paid;           /* dial data sent for this request         */
+    uint8_t       fails;          /* mode 1: answers 1 and 2 to this request */
+    uint64_t      h_at;           /* mode 1: the CHECKER's height at the ask or
+                                     at its last answer                    */
     bool          data_refused;
     bool          closed;         /* no request is open; the ids are kept    */
     uint8_t       old[ASK_OLD_IDS][NODUS_REACH_ID_LEN];  /* earlier ids      */
@@ -180,6 +183,8 @@ typedef struct {
 
 struct nodus_p2p_reach {
     uint64_t              data_paid;      /* asker: dial data sent, all requests */
+    bool                  data_asked;     /* asker: a checker saw another address
+                                             than the record's (take_data_asked)  */
     nodus_p2p_host_t     *h;
     cmt_p2p_transport_t   rt;
     bool                  rt_init;
@@ -1087,6 +1092,23 @@ static uint64_t repeat_distance(const nodus_p2p_reach_t *r)
     return r->cfg.epoch_len / 4;
 }
 
+/* The last height this node heard from checker `id` (policy `checker_height`;
+ * without the row its own). false = not known, *h stays. */
+static bool checker_height(const nodus_p2p_reach_t *r, const char *id, uint64_t *h)
+{
+    uint64_t v = 0;
+
+    if (r->cfg.policy.checker_height == NULL) {
+        *h = cur_height(r);
+        return true;
+    }
+    if (!r->cfg.policy.checker_height(r->cfg.policy.ctx, id, &v)) {
+        return false;
+    }
+    *h = v;
+    return true;
+}
+
 static bool is_member(const nodus_p2p_reach_t *r, const char *id)
 {
     return r->cfg.policy.is_member != NULL &&
@@ -1440,6 +1462,9 @@ static int svc_on_data_request(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
     if (!r->cfg.pay_data || a->data_refused ||
         m->nbytes > NODUS_P2P_REACH_DATA_ASKER_MAX - a->paid) {
         a->data_refused = true;            /* refused: the checker will end it */
+        if (!r->cfg.pay_data && a->mode == NODUS_REACH_MODE_RECORD) {
+            r->data_asked = true;          /* nodus_p2p_reach_take_data_asked */
+        }
         return 0;
     }
     a->paid += m->nbytes;
@@ -1476,6 +1501,12 @@ static int svc_on_answer(nodus_p2p_reach_t *r, cmt_p2p_peer_t *src,
     /* a failed dial may be repeated (codes 1, 2); anything else is the end */
     a->final = m->code != NODUS_REACH_CODE_NO_CONN &&
                m->code != NODUS_REACH_CODE_OTHER_ID;
+    if (a->mode == NODUS_REACH_MODE_RECORD) {
+        if (!a->final && a->fails < UINT8_MAX) {
+            a->fails++;
+        }
+        (void)checker_height(r, peer, &a->h_at);
+    }
     /* Answer 6 to a mode-1 request: the checker holds no record of this node
      * (it has not accepted the pushed one yet, or refused it because it had
      * not yet seen this node in the set). Push the record to that checker once
@@ -1715,10 +1746,12 @@ static int ask_send(nodus_p2p_host_t *h, const char *checker_id, uint8_t mode,
         a->rec_seq = rec_seq;
         a->redo = false;
         a->due = false;
+        (void)checker_height(r, checker_id, &a->h_at);
     } else if (prev.used && prev.mode == NODUS_REACH_MODE_RECORD && !prev.closed &&
-               !prev.have_answer) {
-        a->due = true;      /* the checker drops the unanswered older request:
-                               no dial would come; the question is due again */
+               !prev.final) {
+        a->due = true;      /* the checker drops the older request, also one
+                               whose failed dial it would have repeated: no dial
+                               would come; the question is due again */
     }
     if (!nodus_p2p_host_send(h, checker_id, NODUS_REACH_CHANNEL, b,
                              nodus_reach_enc_request(b, a->id, mode,
@@ -1814,7 +1847,7 @@ static bool checker_epoch(const nodus_p2p_reach_t *r, const char *id,
         *epoch = mine;
         return true;
     }
-    if (!r->cfg.policy.checker_height(r->cfg.policy.ctx, id, &ch)) {
+    if (!checker_height(r, id, &ch)) {
         return false;
     }
     *epoch = r->cfg.epoch_len != 0 ? ch / r->cfg.epoch_len : 0;
@@ -1873,6 +1906,45 @@ void nodus_p2p_reach_epoch_tick(nodus_p2p_host_t *h)
             (void)ask_send(h, id, NODUS_REACH_MODE_RECORD, 0, NULL, cep, own_seq);
         }
     }
+}
+
+bool nodus_p2p_reach_record_pending(const nodus_p2p_host_t *h)
+{
+    const nodus_p2p_reach_t *r = h != NULL ? h->reach : NULL;
+    uint64_t dist, ch;
+    int i;
+
+    if (r == NULL || !r->svc) {
+        return false;
+    }
+    dist = repeat_distance(r);
+    for (i = 0; i < ASK_CAP; i++) {
+        const ask_t *a = &r->asks[i];
+
+        if (!a->used || a->closed || a->mode != NODUS_REACH_MODE_RECORD ||
+            a->final || a->fails >= NODUS_P2P_REACH_DIALS_PER_ADDR ||
+            (a->have_answer && dist == 0)) {
+            continue;
+        }
+        /* a repeat is due `dist` blocks after a failed dial, and a full queue is
+         * done within as many again (plan 5.8 "Queue and capacity"); a checker
+         * that has not dialled by then does not hold this node's timers */
+        if (checker_height(r, a->checker, &ch) && ch <= a->h_at + 2u * dist) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool nodus_p2p_reach_take_data_asked(nodus_p2p_host_t *h)
+{
+    nodus_p2p_reach_t *r = h != NULL ? h->reach : NULL;
+    bool was = r != NULL && r->data_asked;
+
+    if (was) {
+        r->data_asked = false;
+    }
+    return was;
 }
 
 int nodus_p2p_reach_ask_record(nodus_p2p_host_t *h, const char *peer_id,

@@ -44,7 +44,8 @@
  *     budget. No answer by then = NOT OK.
  *   closing: at tip >= H + E the epoch moves to "reporting"; once no
  *     probe is outstanding, inside the window (H+E, H+E+⌊E/2⌋] the
- *     report (bit i = member i OK AND dialed back, see "THE BIT") is built,
+ *     report (bit i = member i OK, from the payment release on AND dialed
+ *     back, see "THE BIT") is built,
  *     signed by this node's
  *     identity — the seat key — and handed to this node's own mempool
  *     (cmt_mem_check_tx, the dnac_spend path), expiry = min(tip + 100,
@@ -58,7 +59,10 @@
  * ── THE BIT: A POSITIVE BIT ONLY AFTER AN ACKNOWLEDGED DIAL (package 9) ──
  * Light storage plan docs/plans/approved/2026-12-23-light-storage-node.md
  * 5.8 "When it stops holding" (operator W17 "a) Port kapaliyken odeme almaz",
- * W20 "only a validator that really connected gives a positive bit"). The bit
+ * W20 "only a validator that really connected gives a positive bit").
+ * NODUS_STPAY_REQUIRED (below) says which release this is. 0, the tree until the
+ * payment release: everything here is collected, closed and logged, and the bit is
+ * the probe's result alone. 1, the payment release: the bit
  * of member i in the report is 1 only if BOTH hold:
  *   · the probe was answered correctly (as before), and
  *   · a check in mode 1 dialed by THIS validator succeeded for the member in
@@ -80,7 +84,8 @@
  * probe results when the epoch is closed (tip >= H + E), against the record
  * held at that moment, and a record that arrives after that cannot cancel it.
  * When the epoch is closed, one log line per member whose probe was OK and
- * whose bit is 0 gives the reason of the dial.
+ * whom this validator did not dial back gives the reason (and says whether its
+ * bit is 0 for it, or 1 because the dial is only measured).
  * Nothing else of the report changes: the bytes (nodus_stprobe_report_call),
  * the signature, the window, the probe slots and the case of a validator
  * that was down. The chain takes the bits as it takes them today
@@ -240,10 +245,22 @@ nodus_stpay_state_t nodus_stpay_close(const nodus_stpay_t *t,
  *  a report any more). */
 void nodus_stpay_drop_below(nodus_stpay_t *t, uint64_t H);
 
+/** The payment condition is a node release of its own, LATER than the rest of the
+ *  light storage work (plan §11.2 items 1 and 4: release A measures, release B
+ *  pays by it, after every validator has been seen to dial back every live
+ *  storage node). 0 = release A: the evidence is collected, closed and logged,
+ *  the report carries the probe's result alone. 1 = release B. The operator's
+ *  word switches it; not a configuration key. Tests and the harness of release B
+ *  build with -DNODUS_STPAY_REQUIRED=1. */
+#ifndef NODUS_STPAY_REQUIRED
+#define NODUS_STPAY_REQUIRED 0
+#endif
+
 /** The table of plan 5.8, one line each: the bit of a member whose probe was
- *  `probe_ok` and whose evidence is `s`. Only a good probe and a successful
- *  dial give 1. */
-bool nodus_stpay_bit(bool probe_ok, nodus_stpay_state_t s);
+ *  `probe_ok` and whose evidence is `s`. `required` (NODUS_STPAY_REQUIRED in the
+ *  report): only a good probe and a successful dial give 1; not required: the
+ *  probe alone decides, as before this work. */
+bool nodus_stpay_bit(bool probe_ok, nodus_stpay_state_t s, bool required);
 
 /** The reason for a bit 0 whose probe was OK (a fixed string, never NULL),
  *  for the log line of the closed epoch. */
@@ -263,12 +280,14 @@ void nodus_witness_stprobe_on_member_check(nodus_witness_t *w,
  *  the evidence is closed against `cur_seq[i]` (the record the member holds
  *  now; 0 = none held) by the function the tick runs (pay_close), and
  *  `bits_out[i]` is made from `probe_ok[i]` by the function report_submit
- *  signs from (report_bits). `peer_ids[i]` the member's hex ID. The reasons of
+ *  signs from (report_bits), with `required` in place of the build's
+ *  NODUS_STPAY_REQUIRED. `peer_ids[i]` the member's hex ID. The reasons of
  *  the log lines are logged as at a real close. @return n, 0 on a fault. */
 size_t nodus_witness_stprobe_test_bits(nodus_witness_t *w, uint64_t H, size_t n,
                                        const char *const *peer_ids,
                                        const bool *probe_ok,
-                                       const uint64_t *cur_seq, bool *bits_out);
+                                       const uint64_t *cur_seq, bool required,
+                                       bool *bits_out);
 
 /** One pass of the reporter (header "THE REPORTER"); a no-op until the
  *  node runs a live, caught-up version-3 lane. Called by the witness tick. */

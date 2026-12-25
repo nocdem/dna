@@ -551,6 +551,8 @@ struct nlsh {
     nlsh_verdict_t    verdict;
     int               want_mode0;
     int64_t           mode0_at_ns;    /* last round started; 0 = never        */
+    int               addr_changed;   /* a checker asked for dial data: a round
+                                       * in mode 0 is due                      */
     int               round_open;
     uint64_t          round;          /* mode-0 rounds started                */
     uint16_t          listen_port;    /* read once at start                   */
@@ -1303,7 +1305,7 @@ static void poll_pending(nlsh_t *h, int64_t now) {
  *  the queue for a stranger is 60 s: a decided verdict needs 4 answers). */
 #define NLSH_REACH_ROUND_NS   (20LL * 1000000000LL)
 /** CHOSEN: a closed port is looked at again this often (it may have been
- *  opened). */
+ *  opened), while no checker is going to dial by itself (reach_tick). */
 #define NLSH_REACH_RECHECK_NS (300LL * 1000000000LL)
 
 static size_t connected_checkers(nlsh_t *h, char (*ids)[CMT_P2P_ID_CAP],
@@ -1396,15 +1398,55 @@ static void reach_tick(nlsh_t *h, int64_t now) {
     /* "after all connections broke together": every checker gone at once */
     if (n == 0 && h->had_checkers) h->want_mode0 = 1;
     h->had_checkers = n > 0;
+    /* "if a light node is asked for the bytes, its address has changed": a
+     * checker sees another address than the record's (plan 5.8). After a change
+     * the connections end one after the other, so this is the usual way to
+     * notice it. The wait of a stranger between two rounds is kept. */
+    if (nodus_p2p_reach_take_data_asked(&h->host)) h->addr_changed = 1;
+    /* A port that closes while the program runs: the answers of the epoch
+     * question in mode 1 are about the RECORDED address, which is this node's
+     * own. Outside a round the verdict is read over them for exactly that
+     * address (4 and 4; everything else leaves the verdict as it is). CLOSED
+     * from here starts the schedule of rechecks of mode 0. Read before the timers
+     * below: the last answer that says "reached" also ends the dials to come. */
+    if (!h->round_open && h->host.have_own_addr) {
+        nodus_reach_answer_t a[NODUS_P2P_DIAL_LIST_MAX];
+        int na = nodus_p2p_reach_answers(&h->host, a, NODUS_P2P_DIAL_LIST_MAX);
+        if (na > 0) {
+            nodus_reach_verdict_t r = nodus_reach_verdict(
+                a, na, h->host.own_ip.b, h->host.own_port);
+            if (r == NODUS_REACH_VERDICT_UNREACHABLE &&
+                h->verdict != NLSH_V_CLOSED) {
+                h->verdict = NLSH_V_CLOSED;
+                h->mode0_at_ns = now;
+                QGP_LOG_WARN(LOG_TAG, "PORT CLOSED: the checkers cannot reach "
+                             "the recorded address");
+            } else if (r == NODUS_REACH_VERDICT_REACHABLE) {
+                h->verdict = NLSH_V_REACHABLE;
+            }
+        }
+    }
     if (!h->round_open) {
-        if (h->verdict == NLSH_V_CLOSED && h->mode0_at_ns &&
-            now - h->mode0_at_ns >= NLSH_REACH_RECHECK_NS)
-            h->want_mode0 = 1;
-        if (h->verdict == NLSH_V_UNKNOWN && h->mode0_at_ns &&
-            now - h->mode0_at_ns >= NLSH_REACH_RETRY_NS)
+        /* The checkers repeat a failed dial of the record's address themselves
+         * (a quarter of an epoch later, 3 dials for one address and 6 for one
+         * member in an epoch, plan 5.8), and the pay of the epoch hangs on
+         * exactly that repeat: a check in mode 0 would take its place in the
+         * checker's queue and use up its dials. So the timers wait until no such
+         * dial is to come. */
+        if (!nodus_p2p_reach_record_pending(&h->host)) {
+            if (h->verdict == NLSH_V_CLOSED && h->mode0_at_ns &&
+                now - h->mode0_at_ns >= NLSH_REACH_RECHECK_NS)
+                h->want_mode0 = 1;
+            if (h->verdict == NLSH_V_UNKNOWN && h->mode0_at_ns &&
+                now - h->mode0_at_ns >= NLSH_REACH_RETRY_NS)
+                h->want_mode0 = 1;
+        }
+        if (h->addr_changed && (h->mode0_at_ns == 0 ||
+                                now - h->mode0_at_ns >= NLSH_REACH_RETRY_NS))
             h->want_mode0 = 1;
         if (h->want_mode0) {                    /* a new round                */
             h->want_mode0 = 0;
+            h->addr_changed = 0;                /* this round looks at it     */
             h->round++;
             h->round_open = 1;
             h->mode0_at_ns = now;
@@ -1431,28 +1473,6 @@ static void reach_tick(nlsh_t *h, int64_t now) {
         } else if (now - h->mode0_at_ns >= NLSH_REACH_ROUND_NS) {
             h->verdict = NLSH_V_UNKNOWN;        /* the round gave no verdict  */
             reach_close_round(h, ids, n);
-        }
-    }
-    /* A port that closes while the program runs: the answers of the epoch
-     * question in mode 1 are about the RECORDED address, which is this node's
-     * own. Outside a round the verdict is read over them for exactly that
-     * address (4 and 4; everything else leaves the verdict as it is). CLOSED
-     * from here starts the schedule of rechecks of mode 0. */
-    if (!h->round_open && h->host.have_own_addr) {
-        nodus_reach_answer_t a[NODUS_P2P_DIAL_LIST_MAX];
-        int na = nodus_p2p_reach_answers(&h->host, a, NODUS_P2P_DIAL_LIST_MAX);
-        if (na > 0) {
-            nodus_reach_verdict_t r = nodus_reach_verdict(
-                a, na, h->host.own_ip.b, h->host.own_port);
-            if (r == NODUS_REACH_VERDICT_UNREACHABLE &&
-                h->verdict != NLSH_V_CLOSED) {
-                h->verdict = NLSH_V_CLOSED;
-                h->mode0_at_ns = now;
-                QGP_LOG_WARN(LOG_TAG, "PORT CLOSED: the checkers cannot reach "
-                             "the recorded address");
-            } else if (r == NODUS_REACH_VERDICT_REACHABLE) {
-                h->verdict = NLSH_V_REACHABLE;
-            }
         }
     }
     /* mode 1, once per epoch of each checker: the tick leaves a checker whose

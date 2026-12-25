@@ -111,6 +111,12 @@
 #      storage member in epoch H: no member is OK (pool 1 does not move,
 #      fail_streak 1 for all, 7/7); the epoch before and the epoch after pay
 #      every member its exact share and the counters are 0 again.
+#  20  (only with --steps 20, the tree's own build, NODUS_STPAY_REQUIRED 0: the node
+#      release that comes before the payment release) every validator is refused at
+#      the light node's port for two epochs: the validators log "probe OK, bit 1 (the
+#      dial is only measured) ... its dials failed", every report still carries 1,
+#      every member is paid its exact share and fail_streak stays 0; the light node's
+#      own status says closed, and open once the port is open again.
 #  18  (only with --steps 18) SIGKILL while a segment is being built from fresh
 #      blocks (its seg-k.dat.tmp is growing): the partial file is kept and never
 #      shrinks after the restart, the segment is ready before its publication,
@@ -145,8 +151,9 @@
 #   -DQGP_FAULT_INJECT=ON (Debug) for step 10 only (NODUS_FAULT_STORAGE_ROWS_FLIP,
 #     nodus_witness_handlers.c); without it step 10 prints [MISSING COVERAGE].
 #   Steps 16 and 17 need a nodus-server that carries the payment condition
-#     (nodus_witness_storage_reporter.c nodus_stpay_*; no flag); with another
-#     binary they print [MISSING COVERAGE].
+#     (nodus_witness_storage_reporter.h: -DNODUS_STPAY_REQUIRED=1 beside the
+#     DNAC_* flags; 0 in the tree until the payment release); with another binary
+#     they print [MISSING COVERAGE].
 #   nodus-light is built from the same tree with the same DNAC_* flags
 #   (the light program compiles E: `p.epoch_length = DNAC_EPOCH_LENGTH`).
 # ENVIRONMENT, exported BEFORE stagef_up_v2.sh:
@@ -990,7 +997,9 @@ step15() {
 
 # ═══════════ no pay while the port is closed (T14 run B) ═════════════
 PAY_LINE='probe OK but bit 0 in epoch H='
-has_payment_condition() { grep -qa 'no acknowledged dial by this validator' "$SRV"; }
+# release B only (nodus_witness_storage_reporter.h NODUS_STPAY_REQUIRED; build with
+# -DCMAKE_C_FLAGS=-DNODUS_STPAY_REQUIRED=1): the sentence that build logs at its start
+has_payment_condition() { grep -qa "a good bit needs this validator's own dial" "$SRV"; }
 close_port_on() {    # ADDR NODE... — these nodes are refused at ADDR ("ip:port")
     local a="$1" n; shift
     for n in "$@"; do printf '%s\n' "$a" >> "$(stagef_node_dir "$n")/blocked_addr"; done
@@ -1001,7 +1010,8 @@ all_nodes_at() {     # HEIGHT — pumped to it, and every node has committed it
     for n in $(seq 1 "$N"); do wait_cond "node$n at height $1" 5 "test \"\$(tip_of $n)\" -ge $1"; done
 }
 cur_ks() { q1 "SELECT k FROM v2_storage_assign WHERE node_fp = X'$LFP' AND to_h IS NULL ORDER BY k;"; }
-# the validators whose log says: the probe of FP was good, its dials failed, bit 0 in epoch H
+# the validators whose log says: the probe of FP was good, its dials failed, and what the
+# bit of epoch H is for it (PAY_LINE: bit 0; step 20 sets the line of the measuring build)
 said_port() {        # H FPHEX NODE... -> how many of NODE...
     local h="$1" fp="$2" n c=0; shift 2
     for n in "$@"; do
@@ -1040,7 +1050,7 @@ streaks() { all_nodes_equal "fail_streak" "SELECT group_concat(fail_streak) FROM
 step16() {
     STEPS_RUN="$STEPS_RUN 16"
     LIGHT_NEEDED=1
-    if ! has_payment_condition; then missing "16: this nodus-server has no payment condition (an older build)"; return 0; fi
+    if ! has_payment_condition; then missing "16: this nodus-server has no payment condition (it needs -DNODUS_STPAY_REQUIRED=1)"; return 0; fi
     local H0 H i n files held0 B k new moved="" nn gu
     join_node7
     # the control: the same chain, the same program, the port open
@@ -1134,7 +1144,7 @@ streaks_light() { all_nodes_equal "the light node's fail_streak" "SELECT fail_st
 step17() {
     STEPS_RUN="$STEPS_RUN 17"
     LIGHT_NEEDED=1
-    if ! has_payment_condition; then missing "17: this nodus-server has no payment condition (an older build)"; return 0; fi
+    if ! has_payment_condition; then missing "17: this nodus-server has no payment condition (it needs -DNODUS_STPAY_REQUIRED=1)"; return 0; fi
     local fps cnt Hc H n m own I zeros ones
     fps=$(q1 "SELECT lower(hex(node_fp)) FROM v2_storage_nodes WHERE status = 1 ORDER BY node_fp;")
     cnt=$(printf '%s\n' "$fps" | grep -c .)
@@ -1181,6 +1191,36 @@ step17() {
     settle_epoch 17 $(( H + E )) ""
     [ "$(streaks)" = "$zeros" ] || die "17: after epoch $(( H + E )) the counters are $(streaks), expected $zeros"
     ok "17: epoch $(( H + E )), all can dial again: every member paid its exact share ($S_SUM), fail_streak $zeros"
+}
+
+# the node release that comes first (NODUS_STPAY_REQUIRED 0): the dial is measured and logged,
+# the pay goes on by the probe alone
+step20() {
+    STEPS_RUN="$STEPS_RUN 20"
+    LIGHT_NEEDED=1
+    if has_payment_condition; then missing "20: this nodus-server pays by the dial (NODUS_STPAY_REQUIRED=1); the step is for the tree's own build"; return 0; fi
+    local H0 H i n PAY_LINE='probe OK, bit 1 (the dial is only measured) in epoch H='
+    H0=$(next_boundary); [ $(( H0 - $(tip_of 1) )) -ge 5 ] || H0=$(( H0 + E ))
+    wait_tip $(( H0 - 4 ))
+    close_port_on "$LIP:$LPORT" $(seq 1 "$N")
+    info "20: port closed at tip $(tip_of 1); H = $H0"
+    for i in 0 1; do
+        H=$(( H0 + i * E ))
+        wait_tip $(( H + E + E / 2 + 1 ))
+        [ "$(tip_of 1)" -lt $(( H + 2 * E )) ] || die "20: the report window of $H closed before it could be read (tip $(tip_of 1))"
+        bits_ok "$H" || die "20: no committed report for epoch $H"
+        [ "$REP_Y" = "$REP_I" ] && [ $(( 2 * REP_I )) -gt "$N" ] || die "20: epoch $H: the light node's bit is set by $REP_Y of $REP_I seats, expected all of more than half"
+        n=$(said_port "$H" "$LFP" $(seq 1 "$N"))
+        [ $(( 3 * n )) -gt $(( 2 * N )) ] || die "20: epoch $H: only $n of $N validators log that their dials failed"
+        settle_epoch 20 "$H" ""
+        [ "$S_ACC" = payday ] || [ "$S_ACC" -gt 0 ] || die "20: epoch $H: the owner accrued $S_ACC"
+        [ "$(registry_row 1 "$LFP" | cut -d'|' -f3)" = 0 ] || die "20: after the settlement of $H the row is $(registry_row 1 "$LFP"), expected fail_streak 0"
+        ok "20: epoch $H, port closed: $n of $N validators log the failed dial, bit 1 in $REP_Y of $REP_I reports, every member paid its exact share ($S_SUM; the owner accrued $S_ACC), fail_streak 0"
+    done
+    [ "$(skv port)" = 2 ] || die "20: the light node's status does not say that the port is closed (port=$(skv port))"
+    unblock_all
+    wait_cond "port open in the status" $(( 4 * E )) 'test "$(skv port)" = 1'
+    ok "20: the light node itself says closed, and open again after the port opened"
 }
 
 join_node7() {       # node 7 becomes the fifth storage member (once)
@@ -1365,13 +1405,14 @@ else
     # the downloader starts with `run`, before the node is in a frozen set (plan 5.6)
     if [ -d "$LDIR/identity" ] && ! light_alive 2>/dev/null; then start_light; fi
     for s in 2 3 4 5 6 7 8 10 11 12; do want "$s" && "step$s"; done
-    [ -n "$STEPS" ] || missing "9, 15 to 19 run by name only (--steps): hours of blocks, a delayed link, or a chain of their own"
+    [ -n "$STEPS" ] || missing "9, 15 to 20 run by name only (--steps): hours of blocks, a delayed link, or a chain of their own"
     want 13 && step13
     want 14 && step14
     if [[ ",$STEPS," == *",15,"* ]]; then step15; fi      # only by name: it needs a delayed link
     if [[ ",$STEPS," == *",16,"* ]]; then step16; fi      # only by name: a build with the payment
     if [[ ",$STEPS," == *",16b,"* ]]; then STEPS_RUN="$STEPS_RUN 16b"; step16b; fi
     if [[ ",$STEPS," == *",17,"* ]]; then step17; fi      #   condition, before the exit of step 13
+    if [[ ",$STEPS," == *",20,"* ]]; then step20; fi      # only by name: the build without it
     if [[ ",$STEPS," == *",18,"* ]]; then step18; fi
     if [[ ",$STEPS," == *",9,"* ]]; then step9; fi        # hours: nine segments must exist
     if [[ ",$STEPS," == *",19,"* ]]; then step19; fi      # the light node leaves: the last one

@@ -355,10 +355,27 @@ nodus_reach_verdict_t nodus_p2p_reach_verdict(const nodus_p2p_host_t *h,
  *  EMBEDDER CLOSES that request (`nodus_p2p_reach_ask_close`, when it has its
  *  verdict or gives up; the epoch question waits for it) or the peer goes;
  *  then the question is asked if it is still due. A mode-0 request that
- *  replaces a mode-1 request WITHOUT an answer makes that epoch's question due
- *  again (the checker drops the older request: no dial would come).
+ *  replaces a mode-1 request which has no answer yet, or whose failed dial the
+ *  checker was still going to repeat (codes 1 and 2), makes that epoch's question
+ *  due again (the checker drops the older request: no dial would come).
  *  Call it from the host's loop. */
 void nodus_p2p_reach_epoch_tick(nodus_p2p_host_t *h);
+
+/** ASKER: a checker is still going to dial the address in this node's signed
+ *  record: a question in mode 1 is open that has no answer yet, or whose dial
+ *  failed (codes 1 and 2) fewer than NODUS_P2P_REACH_DIALS_PER_ADDR times. Not
+ *  for longer than twice the distance of a repeat (2 x E/4 blocks of the
+ *  checker's height) after the question or the last answer. While it is true a
+ *  request in mode 0 would take the place of that dial: an embedder that only
+ *  wants to look again waits. */
+bool nodus_p2p_reach_record_pending(const nodus_p2p_host_t *h);
+
+/** ASKER without `pay_data` (a light node): true once after a checker asked for
+ *  dial data before a mode-1 dial. It does so when the address in this node's
+ *  record is another than the one it sees for the connection: this node's address
+ *  has changed (plan 5.8). The embedder then checks in mode 0 and, when that says
+ *  reachable, sets the new address. */
+bool nodus_p2p_reach_take_data_asked(nodus_p2p_host_t *h);
 
 /** Ask the connected peer `peer_id` for the signed address record of the
  *  identity whose SHA3-512 key fingerprint is `fp` (one open per peer). The

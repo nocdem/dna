@@ -248,11 +248,11 @@ void nodus_stpay_drop_below(nodus_stpay_t *t, uint64_t H) {
     t->n = k;
 }
 
-/* The table of plan 5.8 "The bit". Everything but a good probe with a
- * successful dial is 0, and nothing else decides: not a connection the member
- * already holds, not a probe alone. */
-bool nodus_stpay_bit(bool probe_ok, nodus_stpay_state_t s) {
-    return probe_ok && s == NODUS_STPAY_DIALED;
+/* The table of plan 5.8 "The bit". Where the dial is required everything but a
+ * good probe with a successful dial is 0, and nothing else decides: not a
+ * connection the member already holds, not a probe alone. */
+bool nodus_stpay_bit(bool probe_ok, nodus_stpay_state_t s, bool required) {
+    return probe_ok && (!required || s == NODUS_STPAY_DIALED);
 }
 
 const char *nodus_stpay_reason(nodus_stpay_state_t s, uint8_t last_code) {
@@ -529,7 +529,20 @@ static bool serve_allow(struct nodus_stprobe_rt *rt, const char *peer_id,
 }
 
 static struct nodus_stprobe_rt *rt_get(nodus_witness_t *w) {
-    if (!w->stprobe) w->stprobe = calloc(1, sizeof(struct nodus_stprobe_rt));
+    if (!w->stprobe) {
+        w->stprobe = calloc(1, sizeof(struct nodus_stprobe_rt));
+        /* which of the two builds this is (nodus_witness_storage_reporter.h);
+         * the harness looks for "own dial" in the program */
+        if (w->stprobe) {
+#if NODUS_STPAY_REQUIRED
+            QGP_LOG_INFO(LOG_TAG, "storage reports: a good bit needs this "
+                         "validator's own dial");
+#else
+            QGP_LOG_INFO(LOG_TAG, "storage reports: the probe decides, dials "
+                         "are only measured");
+#endif
+        }
+    }
     return w->stprobe;
 }
 
@@ -582,11 +595,13 @@ static void pay_close(const nodus_stpay_t *pay, stp_epoch_t *e,
     }
 }
 
-/* The bit of every member of `e`: a good probe AND the closed evidence (plan
- * 5.8 "The bit"). The one place the report's bits are made. */
-static void report_bits(const stp_epoch_t *e, bool *ok) {
+/* The bit of every member of `e`: a good probe and, where it is required, the
+ * closed evidence (plan 5.8 "The bit"). The one place the report's bits are
+ * made. */
+static void report_bits(const stp_epoch_t *e, bool required, bool *ok) {
     for (uint32_t i = 0; i < e->set->count; i++)
-        ok[i] = nodus_stpay_bit(e->t[i].status == STP_OK, (nodus_stpay_state_t)e->t[i].pay);
+        ok[i] = nodus_stpay_bit(e->t[i].status == STP_OK,
+                                (nodus_stpay_state_t)e->t[i].pay, required);
 }
 
 static void fmt_addr(const uint8_t ip[16], uint16_t port, char out[48]) {
@@ -598,29 +613,32 @@ static void fmt_addr(const uint8_t ip[16], uint16_t port, char out[48]) {
         snprintf(out, 48, "[IPv6]:%u", (unsigned)port);
 }
 
-/* One line per member whose probe was OK and whose bit is 0 for the reason of
- * the dial, so that a node's owner can be told why: the reason, and (when this
- * validator dialed) the address, the record's number and the last failed code.
- * Once per epoch, when no probe is outstanding any more. */
-static void pay_log(stp_epoch_t *e) {
+/* One line per member whose probe was OK and whom this validator did not dial
+ * back: the reason, and (when it dialed) the address, the record's number and
+ * the last failed code, so that a node's owner can be told why its bit is 0 - or,
+ * while the dial is not required, why it would be. Once per epoch, when no probe
+ * is outstanding any more. */
+static void pay_log(stp_epoch_t *e, bool required) {
+    const char *what = required ? "probe OK but bit 0"
+                                : "probe OK, bit 1 (the dial is only measured)";
     if (!e->active || e->pay_logged) return;
     e->pay_logged = true;
     for (uint32_t i = 0; i < e->set->count; i++) {
         const stp_target_t *t = &e->t[i];
         char addr[48];
         if (t->status != STP_OK ||
-            nodus_stpay_bit(true, (nodus_stpay_state_t)t->pay))
+            nodus_stpay_bit(true, (nodus_stpay_state_t)t->pay, true))
             continue;
         fmt_addr(t->pay_info.ip, t->pay_info.port, addr);
         if (t->pay == NODUS_STPAY_NONE)
-            QGP_LOG_INFO(LOG_TAG, "storage member %.16s.. probe OK but bit 0 "
-                         "in epoch H=%llu: %s", t->peer_id,
+            QGP_LOG_INFO(LOG_TAG, "storage member %.16s.. %s "
+                         "in epoch H=%llu: %s", t->peer_id, what,
                          (unsigned long long)e->H,
                          nodus_stpay_reason(NODUS_STPAY_NONE, 0));
         else
-            QGP_LOG_INFO(LOG_TAG, "storage member %.16s.. probe OK but bit 0 "
+            QGP_LOG_INFO(LOG_TAG, "storage member %.16s.. %s "
                          "in epoch H=%llu: %s (address %s, record %llu, last "
-                         "code %u)", t->peer_id, (unsigned long long)e->H,
+                         "code %u)", t->peer_id, what, (unsigned long long)e->H,
                          nodus_stpay_reason((nodus_stpay_state_t)t->pay,
                                             t->pay_info.code),
                          addr, (unsigned long long)t->pay_info.record_seq,
@@ -649,7 +667,8 @@ static bool seam_seq(void *ctx, const char *peer_id, uint64_t *seq) {
 size_t nodus_witness_stprobe_test_bits(nodus_witness_t *w, uint64_t H, size_t n,
                                        const char *const *peer_ids,
                                        const bool *probe_ok,
-                                       const uint64_t *cur_seq, bool *bits_out) {
+                                       const uint64_t *cur_seq, bool required,
+                                       bool *bits_out) {
     seam_look_t look;
     stp_epoch_t e;
     size_t ret = 0;
@@ -675,9 +694,9 @@ size_t nodus_witness_stprobe_test_bits(nodus_witness_t *w, uint64_t H, size_t n,
     pay_close(rt->pay, &e, seam_seq, &look);   /* the very close the tick runs */
     bool *ok = calloc(n, sizeof(*ok));
     if (ok) {
-        report_bits(&e, ok);
+        report_bits(&e, required, ok);
         memcpy(bits_out, ok, n * sizeof(*ok));
-        pay_log(&e);
+        pay_log(&e, required);
         free(ok);
         ret = n;
     }
@@ -1007,9 +1026,10 @@ static void report_submit(nodus_witness_t *w, stp_epoch_t *e, uint64_t tip,
     e->last_try_tip = tip;
     e->last_ok = false;
     if (!ok || !node || !node->mem_ready) goto done;
-    /* plan 5.8 "The bit": a good probe AND an acknowledged dial of this
-     * validator in the same epoch (the evidence closed with the epoch) */
-    report_bits(e, ok);
+    /* plan 5.8 "The bit": a good probe and, from the payment release on
+     * (NODUS_STPAY_REQUIRED), an acknowledged dial of this validator in the same
+     * epoch (the evidence closed with the epoch) */
+    report_bits(e, NODUS_STPAY_REQUIRED != 0, ok);
     if (nodus_witness_storage_limits_at(w, e->H, &set_lim, &bm_lim) != 0 ||
         nodus_stprobe_report_call(e->H, e->seat, e->set->set_hash, ok, n,
                                   set_lim, call, &call_len) != 0 ||
@@ -1132,7 +1152,7 @@ void nodus_witness_stprobe_tick(nodus_witness_t *w) {
     /* the report waits until no probe of its epoch is still out */
     if (rt->fin.active) {
         if (expire(&rt->fin, now, true) == 0) {
-            pay_log(&rt->fin);
+            pay_log(&rt->fin, NODUS_STPAY_REQUIRED != 0);
             report_step(w, &rt->fin, tip);
         }
         if (rt->fin.done) epoch_free(&rt->fin);

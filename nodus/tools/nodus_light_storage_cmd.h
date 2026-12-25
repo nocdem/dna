@@ -272,6 +272,10 @@ typedef struct {
                                  * of this node's grace (its own verified row
                                  * of set(H), K9), 0 = none or not known: pay
                                  * starts when the chain passes it            */
+    uint32_t  grace_fails;      /* failed epochs in a row from before that grace
+                                 * (nlcmd_grace_fails): the chain leaves its
+                                 * counter alone in grace, so the first failed
+                                 * epoch after it is number grace_fails + 1    */
     char      address[64];      /* "ip:port" the others saw, "" = none       */
     uint32_t  files_held, files_assigned;
     uint64_t  downloading;      /* segment number, 0 = none                  */
@@ -299,6 +303,15 @@ void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap);
  *  registration is known. Port not known: both stay. files_last: files_assigned
  *  when it is not 0, else as before. */
 void nlcmd_port_times(nlcmd_state_t *s, const nlcmd_state_t *last);
+
+/** The failed epochs in a row a node carries over from before its grace, from its
+ *  row of set(`H`): `fail_streak`, `grace_until`; `E` the epoch length. The row of
+ *  set(H) counts the epochs up to H - 2E (settled at their start + 2E), so epochs
+ *  from the end of the grace on are taken off again; while H is below the end the
+ *  epoch before the grace may still be missing and is counted as failed. 0
+ *  without a grace. */
+uint32_t nlcmd_grace_fails(uint64_t H, uint64_t E, uint32_t fail_streak,
+                           uint64_t grace_until);
 
 /* ── 1. the actions ──────────────────────────────────────────────────── */
 

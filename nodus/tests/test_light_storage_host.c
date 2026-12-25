@@ -47,6 +47,15 @@
  *  reach 1-3 four checkers dial back: reachable, the address taken once; the
  *           listener shut: PORT CLOSED, no address; two checkers: unknown. In 2
  *           and 3 the node is not registered: only mode 0 can answer.
+ *  reach K3-K5 the same registered node while it runs: its port closes and opens
+ *           again (the checkers' question of the epoch says so); it opens again
+ *           within the epoch (the checkers' own repeat finds it, no check in mode
+ *           0 comes in between; the light host's clock is moved 301 s ahead); its
+ *           address changes while there is always a checker connected (noticed
+ *           because a checker asks for dial data; taken after a check in mode 0;
+ *           the checkers then dial the new record's address in mode 1).
+ *  reach K6 (runs before K5) it stays closed for all three dials of an epoch:
+ *           after the third, not before, the light node's own timer runs again.
  *
  * ── PARAMETERS ──────────────────────────────────────────────────────────
  *  E = DNAC_EPOCH_LENGTH of the build. Hosts on 127.0.0.2 to 127.0.0.13, ports
@@ -95,6 +104,12 @@
  *  wire 9  nlsh_poll: drop the `!h->caps.listener` branch.
  *  reach K3 nlsh_new: `rc.policy.checker_height` left NULL (every checker is
  *          taken to be in this node's epoch and asked at once).
+ *  reach K4 reach_tick: the timers without the nodus_p2p_reach_record_pending test
+ *          (a check in mode 0 after 300 s takes the place of the checkers' repeat).
+ *  reach K6 nodus_p2p_reach_record_pending: drop `a->fails >= ...` (the timers wait
+ *          for a fourth dial that never comes).
+ *  reach K5 reach_tick: the nodus_p2p_reach_take_data_asked line removed (one
+ *          checker is always connected, so nothing else notices the change).
  *  reach 1 reach_verdict_read: `h->have_addr = 1;` removed. (The REACHABLE test
  *          of reach_take_address breaks nothing alone: have_addr is set for a
  *          reachable address only.)
@@ -925,6 +940,16 @@ static bool raw_member(void *ctx, const char *id) {
     (void)ctx;
     return g_member_sid[0] && strcmp(id, g_member_sid) == 0;
 }
+static int g_dials;                      /* dials for the light node's record ... */
+static uint8_t g_check_ip[16];           /* ... that ended, and the last one's    */
+static int g_check_code = -1;            /* address and result                    */
+
+static void raw_check(void *ctx, const nodus_p2p_reach_check_t *c) {
+    (void)ctx;
+    g_dials++;
+    memcpy(g_check_ip, c->ip, sizeof(g_check_ip));
+    g_check_code = (int)c->code;
+}
 static nlsh_t *g_L;
 static nls_t *g_hub;
 static uint64_t g_wall = 500;
@@ -1070,6 +1095,7 @@ static int raw_build(int i, const char *ip, int checker, int64_t status_height) 
     rc.checker = checker != 0;
     rc.policy.is_member = raw_member;       /* the light node is a member      */
     rc.policy.height = raw_height;          /* the checker's own epoch         */
+    rc.policy.member_check = raw_check;
     rc.epoch_len = E_LEN;
     if (nodus_p2p_reach_enable(&r->h, &rc) != 0 ||
         nodus_p2p_host_start(&r->h) != 0)
@@ -1104,7 +1130,8 @@ static void pump(int ms) {
     g_checks++; \
 } while (0)
 
-static int64_t emb_mono(void *u) { (void)u; return nodus_p2p_mono_ns(NULL); }
+static int64_t g_skew;      /* the light host's clock runs ahead by this (ns) */
+static int64_t emb_mono(void *u) { (void)u; return nodus_p2p_mono_ns(NULL) + g_skew; }
 static uint64_t emb_wall(void *u) { (void)u; return g_wall; }
 static uint64_t emb_pin_gen(void *u) { (void)u; return g_pin_gen; }
 static int emb_pin_get(void *u, nlsh_pinned_t **out, size_t *n) {
@@ -1983,6 +2010,121 @@ static int group_reach(void) {
         (void)nls_note_trusted(g_hub, 6 * E_LEN);
         WAIT((nlsh_reach_get(g_L, &r2), r2.verdict == NLSH_V_REACHABLE), 90000,
              "mode 1 says it is open again");
+
+        /* K4: closed at the dial of the epoch, open again before the checkers'
+         * own repeat a quarter of an epoch later. The epoch's pay hangs on that
+         * repeat, so no check in mode 0 may take its place meanwhile, however
+         * long the light node's own timer has been over. */
+        snprintf(g_ctx, sizeof(g_ctx), "reach K4: the checkers' repeat is left alone");
+        {
+            nlsh_stats_t st;
+            uint64_t before;
+            nlsh_stats(g_L, &st);
+            before = st.checks_mode0;
+            (void)nodus_net_close(hh->io.listen_fd);
+            hh->io.listen_fd = NODUS_SOCK_INVALID;
+            g_chk_height = 7 * (int64_t)E_LEN + 1;
+            (void)nls_note_trusted(g_hub, 7 * E_LEN);
+            WAIT((nlsh_reach_get(g_L, &r2), r2.verdict == NLSH_V_CLOSED), 90000,
+                 "closed at the dial of epoch 7");
+            g_skew += 301LL * 1000000000LL;
+            pump(4000);
+            nlsh_stats(g_L, &st);
+            CHECK(st.checks_mode0 == before, "no check in mode 0 while they repeat");
+            CHECK(nodus_p2p_io_listen(&hh->io, "127.0.0.2", port) == 0, "relisten");
+            g_chk_height += (int64_t)E_LEN / 4 + 1;           /* still epoch 7 */
+            WAIT((nlsh_reach_get(g_L, &r2), r2.verdict == NLSH_V_REACHABLE), 60000,
+                 "their repeat finds it open, in the same epoch");
+            nlsh_stats(g_L, &st);
+            CHECK(st.checks_mode0 == before, "and nothing else was asked");
+        }
+
+        /* K6: closed for a whole epoch. After the third failed dial the checkers
+         * are done with it until the next epoch, so from then on this node looks
+         * itself again: an owner who opens the port must not wait for the next
+         * epoch to see it. */
+        snprintf(g_ctx, sizeof(g_ctx), "reach K6: after their last dial it looks itself");
+        {
+            nlsh_stats_t st;
+            uint64_t before;
+            nlsh_stats(g_L, &st);
+            before = st.checks_mode0;
+            (void)nodus_net_close(hh->io.listen_fd);
+            hh->io.listen_fd = NODUS_SOCK_INVALID;
+            g_dials = 0;
+            g_chk_height = 8 * (int64_t)E_LEN + 1;
+            (void)nls_note_trusted(g_hub, 8 * E_LEN);
+            WAIT((nlsh_reach_get(g_L, &r2), r2.verdict == NLSH_V_CLOSED && g_dials >= 4),
+                 90000, "closed at the first dial of epoch 8");
+            g_chk_height += (int64_t)E_LEN / 4 + 1;
+            WAIT(g_dials >= 8, 60000, "the second dial of all four");
+            g_skew += 301LL * 1000000000LL;
+            pump(2000);
+            nlsh_stats(g_L, &st);
+            CHECK(st.checks_mode0 == before, "a third dial is to come: no check in mode 0");
+            g_chk_height += (int64_t)E_LEN / 4 + 1;           /* still epoch 8 */
+            WAIT(g_dials >= 12, 60000, "the third dial of all four");
+            WAIT((nlsh_stats(g_L, &st), st.checks_mode0 >= before + 4), 20000,
+                 "then the light node looks itself");
+            pump(3000);
+            nlsh_reach_get(g_L, &r2);
+            CHECK(r2.verdict == NLSH_V_CLOSED, "still closed");
+            CHECK(nodus_p2p_io_listen(&hh->io, "127.0.0.2", port) == 0, "relisten");
+            g_skew += 301LL * 1000000000LL;
+            WAIT((nlsh_reach_get(g_L, &r2), r2.verdict == NLSH_V_REACHABLE), 30000,
+                 "open again in the same epoch, seen by its own check");
+        }
+
+        /* K5: this node's address changes. The connections end one after the
+         * other, so there is always a checker connected; each one that is
+         * connected again sees another address than the record's and asks for dial
+         * data. That is how the change is noticed: a check in mode 0, a new
+         * record, and the question in mode 1 again. */
+        snprintf(g_ctx, sizeof(g_ctx), "reach K5: a changed address is noticed");
+        {
+            nlsh_stats_t st;
+            uint64_t before;
+            nlsh_stats(g_L, &st);
+            before = st.addr_set;
+            CHECK(nodus_p2p_host_set_dial_source(hh, "127.0.0.3") == 0, "another address");
+            (void)nodus_net_close(hh->io.listen_fd);
+            hh->io.listen_fd = NODUS_SOCK_INVALID;
+            CHECK(nodus_p2p_io_listen(&hh->io, "127.0.0.3", port) == 0, "listen there");
+            for (int i = 0; i < 4; i++) {
+                char ip[16];
+                snprintf(ip, sizeof(ip), "127.0.0.%u", (unsigned)(10 + i) & 0xffu);
+                nodus_p2p_host_free(&R[i].h);
+                R[i].built = 0;
+                WAIT(!has(&R[i]), 30000, "one connection ends");
+                CHECK(has(&R[(i + 1) % 4]) && has(&R[(i + 2) % 4]) &&
+                      has(&R[(i + 3) % 4]), "the other three stayed");
+                CHECK(raw_build(i, ip, 1, -1) == 0, "the checker is back");
+                snprintf(g_pins[i].addr, sizeof(g_pins[0].addr), "%s@%s:%u",
+                         R[i].sid, R[i].ip, (unsigned)R[i].port);
+                g_pin_gen++;
+                WAIT(has(&R[i]), 60000, "and connected");
+            }
+            /* A checker that is back is asked at once, or with the next epoch's
+             * question, and compares the record's address with the one it sees; a
+             * check that began before all four had seen the new one gives no
+             * verdict. The verdict stays REACHABLE on a refused question, so no
+             * timer runs: only the asked-for data starts the check. */
+            g_skew += 66LL * 1000000000LL;    /* NLSH_REACH_RETRY_NS and a second */
+            g_chk_height = 9 * (int64_t)E_LEN + 1;
+            (void)nls_note_trusted(g_hub, 9 * E_LEN);
+            WAIT((nlsh_reach_get(g_L, &r2), strcmp(r2.ip, "127.0.0.3") == 0 &&
+                  r2.verdict == NLSH_V_REACHABLE), 90000, "reachable at the new address");
+            nlsh_stats(g_L, &st);
+            CHECK(st.addr_set == before + 1, "it is this node's address now");
+            WAIT(cmt_p2p_addrbook_record(R[0].h.book, lid2, NULL) != NULL &&
+                 nodus_p2p_host_own_record_state(hh, R[0].sid, NULL) == NODUS_P2P_OWNREC_LEFT,
+                 60000, "the new record goes out");
+            WAIT(g_check_code == 0 && memcmp(g_check_ip, hh->own_ip.b, 16) == 0, 60000,
+                 "and is what they dial in mode 1");
+            /* these checkers' peer exchange period is an hour, so a second record
+             * within 20 minutes costs the connection here ("too soon"); with the
+             * production period the sender waits 30 s and the receiver asks for 10 */
+        }
     }
     nlsh_free(g_L);
     g_L = NULL;

@@ -11280,12 +11280,13 @@ document) became chain-config row 202; K29 item 6 (the header pass per segment) 
 `2026-09-26-witness-port-session.md` (K2: one ordinary connection per source IP), `2026-10-16-dnac-light-block-rpc.md` (B4). Consensus: nothing changes — no root, transaction, parameter, block rule or
 vote; everything below is node-local. User guide: `STORAGE_NODE.md` "Windows light storage node"; rollout: `DEPLOY_RUNBOOK.md` §2.6 "The light storage node and the proof service".
 **The payment condition "port 4004 is reachable"** (plan 5.8 "When it stops holding", package 9; operator W17 "a) Port kapalıyken ödeme almaz", W20: only a validator that really connected gives a positive bit;
-it goes to the nodes in a LATER release than the rest of this section, plan 11.2). The bit a validator signs for a member in its STORAGE_REPORT of epoch H is 1 only if the probe was answered correctly **and** a mode-1
+it goes to the nodes in a LATER release than the rest of this section, plan 11.2: `NODUS_STPAY_REQUIRED` in `nodus_witness_storage_reporter.h` is 0 until then, and with 0 everything below is collected, closed and logged while the
+report carries the probe's result alone). With it, the bit a validator signs for a member in its STORAGE_REPORT of epoch H is 1 only if the probe was answered correctly **and** a mode-1
 check dialled by this validator to the member's current signed record began and was acknowledged while its own committed height was in H … H + E − 1. Only failed dials, no dial (the member did not ask, the queue did not
 reach it, refused, no record) or a dial that ended in the next epoch: 0. A connection the member already holds with the validator is no evidence. Path: `nodus_p2p_reach.c` tells the end of each member dial through the
 policy row `member_check` → `nodus_witness_p2p.c` `rr_member_check` → `nodus_witness_stprobe_on_member_check` → the evidence table `nodus_stpay_*` (`nodus_witness_storage_reporter.{h,c}`, header "THE BIT"; in memory,
 per member, epoch and record number; a newer record cancels the running epoch's evidence) → `pay_close` when the epoch closes → `nodus_stpay_bit`. One log line per member whose probe was good and whose bit is 0 names the
-reason (`W_STPROBE` "storage member … probe OK but bit 0 in epoch H=…: …"). No root, transaction, report byte or settlement rule changes: the chain judges the bits as before (`nodus_storage_member_verdict`: 3Y > 2I), so
+reason (`W_STPROBE` "storage member … probe OK but bit 0 in epoch H=…: …"; while it is only measured "probe OK, bit 1 (the dial is only measured) in epoch H=…: …"). No root, transaction, report byte or settlement rule changes: the chain judges the bits as before (`nodus_storage_member_verdict`: 3Y > 2I), so
 one third of the reporting power that cannot dial stops the pay of every member for that epoch. What follows from three failed epochs (files moved at H + 4E, placed again at H + 16E, one epoch of grace per old file) are
 the chain's existing rules. Scenario: `test_light_storage.sh` steps 16 and 17.
 
@@ -11324,7 +11325,9 @@ the chain's existing rules. Scenario: `test_light_storage.sh` steps 16 and 17.
   normal 4004 handshake (pinned to the asker's key, purpose 0x0A, ML-KEM-1024 and ML-DSA-87), delivers DIALBACK (the tag and the id) over that new connection, waits for ONE byte 0x01, closes, and answers ANSWER with a code
   (0 reached, 1 no connection, 2 other identity, 3 busy, 4 refused, 5 fault, 6 no address record) and always the address it observed. If the address to dial has another IP than the one the checker sees for the asker, the
   checker first sends DATA_REQUEST for `NODUS_P2P_REACH_DATA_BYTES` 30 000 bytes and waits for DATA chunks (reference: libp2p AutoNAT v2, `/autonat/autonat-v2.md`); an asker with `pay_data` pays, never more than
-  `NODUS_P2P_REACH_DATA_ASKER_MAX` 100 000 bytes (a light node does not pay: its address has changed).
+  `NODUS_P2P_REACH_DATA_ASKER_MAX` 100 000 bytes (a light node does not pay: its address has changed; it checks in mode 0, `nodus_p2p_reach_take_data_asked`, and signs a new record when the new address is reachable). A checker repeats a dial that ended with
+  code 1 or 2 after a quarter of an epoch; the light node starts no check in mode 0 by a timer while such a dial is still to come (`nodus_p2p_reach_record_pending`: at most 3 dials for one address, and bounded by half an epoch of the checker's height),
+  because one request per peer is held and that repeat would be lost; after the last one its timers run again.
 - **The check connection** is a SEPARATE connection from the ordinary ones: the reach pool is a second `cmt_p2p_transport_t` (reach mode) whose sockets share the host's readiness set. It is never in the host's
   connection set, never counted as an inbound or outbound peer and never reaches the switch, the peer set, the address book or a channel. At most `NODUS_P2P_REACH_POOL_MAX` 16; its own time-out 5 s
   (`NODUS_P2P_REACH_TIMEOUT_NS`), the asker's window 8 s after READY (`NODUS_P2P_REACH_WINDOW_NS`). The asker's side is the narrow hole in "one connection per IP" (K2 layer 2): one incoming connection from the IP of the

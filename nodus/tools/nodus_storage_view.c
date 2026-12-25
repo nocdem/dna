@@ -892,18 +892,28 @@ static void clock_text(int64_t unix_s, int32_t tz, char *out, size_t cap)
     snprintf(out, cap, "%02d:%02d", (int)(sod / 3600), (int)((sod % 3600) / 60));
 }
 
+/* When the chain passes the end of the grace, counted from the time in the last
+ * verified block (which may be minutes old), or from now when that is not known
+ * or this computer's clock is behind it. */
+static int64_t grace_end_unix(const nlcmd_state_t *s, int64_t now)
+{
+    int64_t at = s->last_block_unix > 0 && s->last_block_unix < now
+                     ? s->last_block_unix : now;
+    int64_t blocks = (int64_t)(s->grace_until - s->last_block);  /* < 0: over */
+
+    return at + blocks * NSV_BLOCK_TENTHS_S / 10;
+}
+
 /* "about 2 days": how long until pay starts, ONLY while the chain itself says
  * that the node is in grace: its own verified row carries grace_until (a block
  * height) and the last verified block has not reached it. 0 = say nothing about
  * pay (no grace, grace over, or not known). */
-static int grace_wait_text(const nlcmd_state_t *s, char *out, size_t cap)
+static int grace_wait_text(const nlcmd_state_t *s, int64_t now, int approx,
+                           char *out, size_t cap)
 {
-    int64_t secs;
-
     if (s->grace_until == 0 || s->last_block == 0 || s->grace_until <= s->last_block)
         return 0;
-    secs = (int64_t)((s->grace_until - s->last_block) * NSV_BLOCK_TENTHS_S / 10u);
-    nsv_duration_text(secs, 1, out, cap);
+    nsv_duration_text(grace_end_unix(s, now) - now, approx, out, cap);
     return 1;
 }
 
@@ -946,14 +956,16 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
 
         /* a failed check counts only from the end of the grace on (plan 5.8;
          * the chain leaves fail_streak alone before), so the time that is sure
-         * starts there when the port closed earlier */
+         * starts there when the port closed earlier - less the epochs that had
+         * failed in a row before the grace: the chain goes on counting there */
         int64_t from = cs;
-        int     in_grace = grace_wait_text(s, grace, sizeof(grace));
+        int     in_grace = grace_wait_text(s, f->now, NSV_ROUND_DOWN, grace,
+                                           sizeof(grace));
 
         if (!in_grace && s->grace_until != 0 && s->last_block >= s->grace_until) {
-            int64_t end = f->now - (int64_t)((s->last_block - s->grace_until) *
-                                             NSV_BLOCK_TENTHS_S / 10u);
-            if (end > from) from = end;
+            int64_t end = grace_end_unix(s, f->now);
+            if (end > from)
+                from = end - (int64_t)s->grace_fails * NSV_EPOCH_S;
         }
         nsv_closed_cost(from, f->now, files, &c);
         clock_text(cs, f->tz_offset_s, since, sizeof(since));
@@ -981,9 +993,9 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
             SETF(tail, "Open the port as soon as you can: nothing is paid while "
                  "it is closed.");
         } else if (in_grace) {
-            SETF(tail, "Nothing is lost yet: the waiting time before the first pay "
-                 "for your files ends in %s. Open the port before that, or you "
-                 "are not paid and your files go to other nodes later.", grace);
+            SETF(tail, "The waiting time before the first pay for your files ends "
+                 "in %s. Open the port before that, or you are not paid and your "
+                 "files go to other nodes later.", grace);
         } else if (c.keep_left_s > 0) {
             nsv_duration_text(c.keep_left_s, NSV_ROUND_DOWN, keep, sizeof(keep));
             SETF(tail, "Open the port again within %s, or your files go to "
@@ -1019,7 +1031,7 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
         SETF(v->sub, "%u of %u files are here. Leave the computer on.",
              (unsigned)s->files_held, (unsigned)s->files_assigned);
         v->meter = (int)((uint64_t)s->files_held * 100u / s->files_assigned);
-        if (grace_wait_text(s, first, sizeof(first)))
+        if (grace_wait_text(s, f->now, 1, first, sizeof(first)))
             para(v, "Pay starts in %s.", first);
         button(v, NSV_ACT_DETAILS, "Details", 1, 0);
         SETF(head, "Getting files, %u of %u", (unsigned)s->files_held,
@@ -1047,7 +1059,7 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
             SETF(val, "%u of %u", (unsigned)s->files_held, (unsigned)s->files_assigned);
             add_row(v, "Files", val, 0);
         }
-        if (grace_wait_text(s, age, sizeof(age))) {
+        if (grace_wait_text(s, f->now, 1, age, sizeof(age))) {
             SETF(val, "starts in %s", age);
             add_row(v, "Pay", val, 0);
         }

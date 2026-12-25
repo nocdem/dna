@@ -467,8 +467,10 @@ red); "Stop and exit" says that nothing is paid while the program is off. The wo
   one epoch for every file assigned (70 epochs, about 66 hours, for 54 files); the number of files is
   the last one the chain gave (`files_last` in the status file), because the assignment falls to
   nothing when the files have moved. While the node is in the chain's grace (`grace_until`) no check
-  counts against it: the window says that nothing is lost yet and when the grace ends, and the 2.5
-  epochs start at its end when the port closed before. A time to act within is rounded down. A node whose files have
+  counts against it: the window says when the grace ends (counted from the time in the last verified
+  block), and the 2.5 epochs start at its end when the port closed before, less one epoch for every
+  epoch in a row that had failed before the grace (`grace_fails` in the status file: the chain leaves
+  its counter alone in grace and goes on counting after it). A time to act within is rounded down. A node whose files have
   already gone (skipped), one that has none yet and one that is leaving are told that instead of the
   time that is left. A node that has
   left the network (released) never shows the closed-port screen: the test of the port comes after

@@ -79,8 +79,11 @@
  *     epoch shows nobody as dialed; a restart (the runtime freed) loses the
  *     evidence and the member that is dialed again after it has bit 1; a record
  *     number held now below the evidence's cancels nothing, above it does.
- *     This is the case that fails when the signed bit goes back to "probe OK"
- *     alone.
+ *     This is the case that fails when report_bits stops looking at the
+ *     evidence. The same close with the dial not required gives the probe's
+ *     results. Which of the two a program signs (NODUS_STPAY_REQUIRED, passed by
+ *     report_submit) is not seen here but by test_light_storage.sh: steps 16 and
+ *     17 with 1, step 20 with 0.
  *
  * ── PARAMETERS ──────────────────────────────────────────────────────────
  *  A to H and K at E = 720 and E = 15 (the functions take E as an argument,
@@ -116,11 +119,15 @@
  * ── SINGLE-LINE BREAKS (one at a time; each must still compile with -Werror
  *    and the named case must FAIL) ──────────────────────────────────────
  *  A, B, D    nodus_witness_storage_reporter.c nodus_stpay_bit: replace
- *              `return probe_ok && s == NODUS_STPAY_DIALED;` with
- *              `return probe_ok;` (the probe alone gives the bit: what a
+ *              `return probe_ok && (!required || s == NODUS_STPAY_DIALED);`
+ *              with `return probe_ok;` (the probe alone gives the bit: what a
  *              connection the member already holds would give) - or with
- *              `return probe_ok && s != NODUS_STPAY_FAILED;` (no dial counts as
- *              a dial). A, B, D, J and L fail.
+ *              `return probe_ok && (!required || s != NODUS_STPAY_FAILED);` (no
+ *              dial counts as a dial). A, B, D, J and L fail. With `!required ||`
+ *              deleted the release that only measures would already pay by the
+ *              dial: "not required" in A and L fails.
+ *              NODUS_STPAY_REQUIRED set to 1 in the header: A fails (the payment
+ *              condition is a node release of its own).
  *  C           nodus_stpay_note: replace the line
  *              `else if (!en->ok) en->fail_code = code;` with
  *              `else { en->ok = false; en->fail_code = code; }` (a later
@@ -214,14 +221,23 @@ static int evidence_cases(uint64_t E) {
 
     snprintf(g_ctx, sizeof(g_ctx), "E=%llu A bit table", (unsigned long long)E);
     /* the table of 5.8, one line each */
-    CHECK(!nodus_stpay_bit(false, NODUS_STPAY_NONE), "A: probe not OK, no dial: 0");
-    CHECK(!nodus_stpay_bit(false, NODUS_STPAY_DIALED), "A: probe not OK, dial succeeded: 0");
-    CHECK(!nodus_stpay_bit(false, NODUS_STPAY_FAILED), "A: probe not OK, dial failed: 0");
-    CHECK(!nodus_stpay_bit(false, NODUS_STPAY_RECORD_CHANGED), "A: probe not OK, record changed: 0");
-    CHECK(nodus_stpay_bit(true, NODUS_STPAY_DIALED), "A: probe OK, one dial succeeded: 1");
-    CHECK(!nodus_stpay_bit(true, NODUS_STPAY_FAILED), "A: probe OK, only failed dials: 0");
-    CHECK(!nodus_stpay_bit(true, NODUS_STPAY_NONE), "A: probe OK, never dialed: 0");
-    CHECK(!nodus_stpay_bit(true, NODUS_STPAY_RECORD_CHANGED), "A: probe OK, record changed: 0");
+    CHECK(!nodus_stpay_bit(false, NODUS_STPAY_NONE, true), "A: probe not OK, no dial: 0");
+    CHECK(!nodus_stpay_bit(false, NODUS_STPAY_DIALED, true), "A: probe not OK, dial succeeded: 0");
+    CHECK(!nodus_stpay_bit(false, NODUS_STPAY_FAILED, true), "A: probe not OK, dial failed: 0");
+    CHECK(!nodus_stpay_bit(false, NODUS_STPAY_RECORD_CHANGED, true), "A: probe not OK, record changed: 0");
+    CHECK(nodus_stpay_bit(true, NODUS_STPAY_DIALED, true), "A: probe OK, one dial succeeded: 1");
+    CHECK(!nodus_stpay_bit(true, NODUS_STPAY_FAILED, true), "A: probe OK, only failed dials: 0");
+    CHECK(!nodus_stpay_bit(true, NODUS_STPAY_NONE, true), "A: probe OK, never dialed: 0");
+    CHECK(!nodus_stpay_bit(true, NODUS_STPAY_RECORD_CHANGED, true), "A: probe OK, record changed: 0");
+    /* the release that only measures: the probe alone, whatever the dial says */
+    for (int st = NODUS_STPAY_NONE; st <= NODUS_STPAY_RECORD_CHANGED; st++)
+        CHECK(nodus_stpay_bit(true, (nodus_stpay_state_t)st, false) &&
+              !nodus_stpay_bit(false, (nodus_stpay_state_t)st, false),
+              "A: not required: the probe decides");
+#if NODUS_STPAY_REQUIRED
+    CHECK(0, "A: this tree must be built without the payment condition: it comes with a "
+             "node release of its own, on the operator's word");
+#endif
     CHECK(NODUS_STPAY_NONE == 0, "A: an unset evidence field is no dial");
 
     t = nodus_stpay_new();
@@ -233,7 +249,7 @@ static int evidence_cases(uint64_t E) {
     CHECK(NOTE(t, PEER_A, C_REACHED, true, H + 1, H + 2, 1, E),
           "B: code 0 in the epoch is kept");
     CHECK(state_of(t, PEER_A, H, 1, &code) == NODUS_STPAY_DIALED, "B: code 0 -> dialed");
-    CHECK(nodus_stpay_bit(true, state_of(t, PEER_A, H, 1, NULL)), "B: code 0 -> bit 1");
+    CHECK(nodus_stpay_bit(true, state_of(t, PEER_A, H, 1, NULL), true), "B: code 0 -> bit 1");
     {
         nodus_stpay_info_t info;
 
@@ -253,14 +269,14 @@ static int evidence_cases(uint64_t E) {
                   "B: a failed dial is kept");
             CHECK(state_of(f, PEER_B, H, 1, &code) == NODUS_STPAY_FAILED &&
                   code == failing[i], "B: only failed dials -> failed, code kept");
-            CHECK(!nodus_stpay_bit(true, NODUS_STPAY_FAILED), "B: failed -> bit 0");
+            CHECK(!nodus_stpay_bit(true, NODUS_STPAY_FAILED, true), "B: failed -> bit 0");
             nodus_stpay_free(f);
         }
     }
     /* codes 3, 4, 6 never reach the evidence from the reach service: nothing
      * noted is NONE, bit 0 */
     CHECK(state_of(t, PEER_B, H, 1, &code) == NODUS_STPAY_NONE &&
-          !nodus_stpay_bit(true, NODUS_STPAY_NONE),
+          !nodus_stpay_bit(true, NODUS_STPAY_NONE, true),
           "B: busy / refused / no record leave no evidence: bit 0");
 
     snprintf(g_ctx, sizeof(g_ctx), "E=%llu C failure and success", (unsigned long long)E);
@@ -284,7 +300,7 @@ static int evidence_cases(uint64_t E) {
     CHECK(state_of(t, PEER_A, H - E, 1, NULL) == NODUS_STPAY_DIALED,
           "D: it is the earlier epoch's evidence");
     CHECK(state_of(t, PEER_A, H, 1, NULL) == NODUS_STPAY_NONE &&
-          !nodus_stpay_bit(true, state_of(t, PEER_A, H, 1, NULL)),
+          !nodus_stpay_bit(true, state_of(t, PEER_A, H, 1, NULL), true),
           "D: the closed epoch H has none: bit 0");
     CHECK(NOTE(t, PEER_A, C_NO_CONN, true, H + 1, H + 1, 1, E),
           "D: the closed port: dials fail in H");
@@ -332,7 +348,7 @@ static int evidence_cases(uint64_t E) {
     t = nodus_stpay_new();                 /* the validator is up again        */
     CHECK(t != NULL, "new");
     CHECK(state_of(t, PEER_A, H, 1, NULL) == NODUS_STPAY_NONE &&
-          !nodus_stpay_bit(true, NODUS_STPAY_NONE),
+          !nodus_stpay_bit(true, NODUS_STPAY_NONE, true),
           "F: after the restart the member is not dialed: bit 0");
     CHECK(NOTE(t, PEER_A, C_REACHED, true, H + 2, H + 3, 1, E),
           "F: it asks again, is dialed again, and that counts");
@@ -347,7 +363,7 @@ static int evidence_cases(uint64_t E) {
     CHECK(state_of(t, PEER_A, H, 5, NULL) == NODUS_STPAY_DIALED,
           "G: record unchanged: dialed");
     CHECK(state_of(t, PEER_A, H, 6, &code) == NODUS_STPAY_RECORD_CHANGED &&
-          !nodus_stpay_bit(true, NODUS_STPAY_RECORD_CHANGED),
+          !nodus_stpay_bit(true, NODUS_STPAY_RECORD_CHANGED, true),
           "G: a new record 6 cancels the running epoch's evidence: bit 0");
     CHECK(NOTE(t, PEER_A, C_NO_CONN, true, H + 2, H + 2, 6, E),
           "G: a dial to the new record fails");
@@ -383,7 +399,7 @@ static int evidence_cases(uint64_t E) {
               "G: record 6 is held now: the dial to 5 shows nothing");
         CHECK(NOTE(r, PEER_A, C_REACHED, true, H + 2, H + 3, 6, E), "G: dial to record 6");
         CHECK(state_of(r, PEER_A, H, 6, NULL) == NODUS_STPAY_DIALED &&
-              nodus_stpay_bit(true, state_of(r, PEER_A, H, 6, NULL)),
+              nodus_stpay_bit(true, state_of(r, PEER_A, H, 6, NULL), true),
               "G: record 5 failed, record 6 dialed in the same epoch: bit 1");
         nodus_stpay_free(r);
     }
@@ -504,7 +520,7 @@ static nodus_storage_verdict_t verdict_of(uint32_t n, const uint64_t *power,
         if ((int)s == member_owner_seat) memcpy(owner[s], member_owner, 64);
         reported[s] = 1;
         bit[s] = nodus_stpay_bit(true, cannot[s] ? NODUS_STPAY_NONE
-                                                 : NODUS_STPAY_DIALED) ? 1 : 0;
+                                                 : NODUS_STPAY_DIALED, true) ? 1 : 0;
         total += power[s];
     }
     if (nodus_storage_member_verdict(n, power, (const uint8_t (*)[64])owner,
@@ -608,34 +624,38 @@ static int seam_cases(void) {
     nodus_witness_stprobe_on_member_check(w, ids[5], C_REACHED, true, H + 1, H + 1, 10, g_ip, G_PORT);
     nodus_witness_stprobe_on_member_check(w, ids[6], C_REACHED, true, H + E - 1, H + E, 10, g_ip, G_PORT);
     nodus_witness_stprobe_on_member_check(w, ids[7], C_REACHED, true, H + 1, H + 1, 10, g_ip, G_PORT);
-    CHECK(nodus_witness_stprobe_test_bits(w, H, 8, ids, probe, cur, bits) == 8,
+    CHECK(nodus_witness_stprobe_test_bits(w, H, 8, ids, probe, cur, true, bits) == 8,
           "L: the close ran");
     CHECK(bits[0] && !bits[1] && !bits[2] && !bits[3] && !bits[4] && bits[5] &&
           !bits[6] && bits[7],
           "L: the bits of the report: a good probe and a dial of this epoch, "
           "nothing else");
+    CHECK(nodus_witness_stprobe_test_bits(w, H, 8, ids, probe, cur, false, bits) == 8,
+          "L: the close of the release that only measures ran");
+    for (int i = 0; i < 8; i++)
+        CHECK(bits[i] == probe[i], "L: not required: the report carries the probe's result");
     /* the same members at the next epoch: nothing was dialed in it */
-    CHECK(nodus_witness_stprobe_test_bits(w, H + E, 8, ids, probe, cur, bits) == 8,
+    CHECK(nodus_witness_stprobe_test_bits(w, H + E, 8, ids, probe, cur, true, bits) == 8,
           "L: the close of the next epoch ran");
     for (int i = 0; i < 8; i++)
         CHECK(!bits[i], "L: the dials of the earlier epoch give no bit in the next");
     /* a restart of the validator within the epoch loses the evidence */
     nodus_witness_stprobe_free(w);
-    CHECK(nodus_witness_stprobe_test_bits(w, H, 8, ids, probe, cur, bits) == 8,
+    CHECK(nodus_witness_stprobe_test_bits(w, H, 8, ids, probe, cur, true, bits) == 8,
           "L: the close after the restart ran");
     for (int i = 0; i < 8; i++)
         CHECK(!bits[i], "L: after the restart nobody is shown as dialed");
     nodus_witness_stprobe_on_member_check(w, ids[1], C_REACHED, true, H + 3, H + 3, 10, g_ip, G_PORT);
-    CHECK(nodus_witness_stprobe_test_bits(w, H, 8, ids, probe, cur, bits) == 8 &&
+    CHECK(nodus_witness_stprobe_test_bits(w, H, 8, ids, probe, cur, true, bits) == 8 &&
           bits[1] && !bits[0] && !bits[2],
           "L: asked and dialed again after the restart: that member's bit is 1");
     /* a record number that moves back (a restart of the member's address book is
      * not a new record) cancels nothing; a higher one does */
     cur[1] = 9;
-    CHECK(nodus_witness_stprobe_test_bits(w, H, 8, ids, probe, cur, bits) == 8 &&
+    CHECK(nodus_witness_stprobe_test_bits(w, H, 8, ids, probe, cur, true, bits) == 8 &&
           bits[1], "L: a lower number held now cancels nothing");
     cur[1] = 11;
-    CHECK(nodus_witness_stprobe_test_bits(w, H, 8, ids, probe, cur, bits) == 8 &&
+    CHECK(nodus_witness_stprobe_test_bits(w, H, 8, ids, probe, cur, true, bits) == 8 &&
           !bits[1], "L: a higher one cancels");
     nodus_witness_stprobe_free(w);
     CHECK(w->stprobe == NULL, "L: freed");

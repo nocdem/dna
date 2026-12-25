@@ -261,6 +261,11 @@
  *       skip (the tick replaces the open mode-0 request: the answer is lost).
  *   S31 ask_send: delete `a->due = true;` (the replaced unanswered question is
  *       not asked again: the second answer never comes).
+ *   S38 ask_send: `!prev.have_answer` in place of `!prev.final` (a question whose
+ *       failed dial was still to be repeated is lost with its repeat: the port
+ *       that is open again is not dialled in that epoch). Or
+ *       nodus_p2p_reach_record_pending: drop `a->final ||`, or the comparison
+ *       with a->h_at.
  *   S37 nodus_p2p_reach.c checker_epoch: `*epoch = mine;` instead of the
  *       checker's (A asks at once: B's dial counts for the epoch before, or for
  *       none).
@@ -2878,14 +2883,55 @@ static int run_service(const char *root, const uint8_t chain[32])
                                 c->dial_height, c->end_height, c->record_seq, c->ip,
                                 c->port, SVC_EPOCH_LEN);
         good = kept && cmt_p2p_addrbook_record(N[SB].h.book, N[SA].sid, &seq) != NULL &&
-               nodus_stpay_bit(true, nodus_stpay_close(pay, N[SA].sid, e1, true, seq, NULL));
+               nodus_stpay_bit(true, nodus_stpay_close(pay, N[SA].sid, e1, true, seq, NULL), true);
         before = nodus_stpay_bit(true, nodus_stpay_close(pay, N[SA].sid, e1 - SVC_EPOCH_LEN,
-                                                         true, seq, NULL));
+                                                         true, seq, NULL), true);
         nodus_stpay_free(pay);
         g_own_height[SA] = g_own_height[SB] = 0;
         CHECK(kept, "S37: then one dial, begun and ended in the new epoch");
         CHECK(good, "S37: it is the evidence for a good bit in that epoch");
         CHECK(!before, "S37: and for no other");
+    }
+
+    /* ── S38: a mode-0 request replaces a mode-1 request whose dial failed and
+     *         was still to be repeated (B holds it for the height of the repeat):
+     *         the repeat is gone, so the question of that epoch is asked again and
+     *         finds the port that is open by then ── */
+    new_case();
+    {
+        const uint64_t e2 = (uint64_t)SVC_EPOCH_LEN * 82;       /* above S37's   */
+        ans_t failed = { SA, SB, 1, 1, true }, failed0 = { SA, SB, 1, 2, false };
+        ans_t good = { SA, SB, 0, 1, true };
+
+        g_height = e2 + 2;
+        g_ch_height[SB] = e2;
+        (void)nodus_net_close(N[SA].h.io.listen_fd);
+        N[SA].h.io.listen_fd = NODUS_SOCK_INVALID;
+        CHECK(drive_ms(all_mask(), pred_ans, &failed, ASK_WAIT_MS),
+              "S38: the question of the epoch, the port is closed");
+        /* the embedder can see that a dial is still to come, and for how long */
+        CHECK(nodus_p2p_reach_record_pending(&N[SA].h), "S38: a repeat is to come");
+        g_ch_height[SB] = e2 + 2u * (SVC_EPOCH_LEN / 4u) + 1u;
+        CHECK(!nodus_p2p_reach_record_pending(&N[SA].h),
+              "S38: not for ever: B is past the height at which it is done");
+        g_ch_height[SB] = e2;
+        CHECK(nodus_p2p_reach_record_pending(&N[SA].h), "S38: (put back)");
+        CHECK(nodus_p2p_reach_ask(&N[SA].h, N[SB].sid, NODUS_REACH_MODE_OBSERVED,
+                                  N[SA].port, NULL) == 0, "S38: a mode-0 request");
+        CHECK(!nodus_p2p_reach_record_pending(&N[SA].h), "S38: it took that place");
+        CHECK(drive_ms(all_mask(), pred_ans, &failed0, ASK_WAIT_MS),
+              "S38: it is answered, closed as well");
+        CHECK(nodus_p2p_io_listen(&N[SA].h.io, N[SA].ipstr, N[SA].port) == 0,
+              "S38: the port is open again");
+        tick_for(SA, ASK_QUIET_MS);
+        CHECK(ev_count(SA, NODUS_P2P_REACH_EV_ANSWER, 0, 0, SB) == 0,
+              "S38: nobody has dialled it yet");
+        nodus_p2p_reach_ask_close(&N[SA].h, N[SB].sid);
+        CHECK(drive_ms(all_mask(), pred_ans, &good, ASK_WAIT_MS),
+              "S38: asked again in the same epoch, and dialled");
+        CHECK(mc_count(SA, 0, 0) >= 1, "S38: the evidence of that epoch is a good dial");
+        CHECK(!nodus_p2p_reach_record_pending(&N[SA].h), "S38: answered 0: no dial is to come");
+        nodus_p2p_reach_ask_close(&N[SA].h, N[SB].sid);
     }
 
     /* ── S36: a request that has to wait got no NOTICE (last: B ends the

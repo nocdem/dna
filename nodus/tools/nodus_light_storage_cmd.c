@@ -640,6 +640,17 @@ void nlcmd_port_times(nlcmd_state_t *s, const nlcmd_state_t *last)
     }
 }
 
+uint32_t nlcmd_grace_fails(uint64_t H, uint64_t E, uint32_t fail_streak,
+                           uint64_t grace_until)
+{
+    uint64_t after;
+
+    if (grace_until == 0 || E == 0) return 0;
+    if (H < grace_until) return fail_streak + 1u;
+    after = H >= grace_until + 2u * E ? (H - 2u * E - grace_until) / E + 1u : 0;
+    return fail_streak > after ? (uint32_t)(fail_streak - after) : 0;
+}
+
 int nlcmd_status_write(const char *dir, const nlcmd_state_t *s)
 {
     char  text[1024];
@@ -654,7 +665,7 @@ int nlcmd_status_write(const char *dir, const nlcmd_state_t *s)
         "periods_held=%u\nperiods_of=%u\nlast_block=%llu\n"
         "last_block_time=%lld\ndisk=%d\nupdate_required=%d\nskipped=%d\n"
         "locked=%d\ntrust_expired=%d\nno_network=%d\n"
-        "closed_since=%lld\ngrace_until=%llu\nfiles_last=%u\nopen_last=%lld\n",
+        "closed_since=%lld\ngrace_until=%llu\ngrace_fails=%u\nfiles_last=%u\nopen_last=%lld\n",
         (long long)s->written_unix, (unsigned)s->pid, s->state, s->port,
         (long long)s->port_since_unix, s->address, (unsigned)s->files_held,
         (unsigned)s->files_assigned, (unsigned long long)s->downloading,
@@ -662,7 +673,8 @@ int nlcmd_status_write(const char *dir, const nlcmd_state_t *s)
         (unsigned long long)s->last_block, (long long)s->last_block_unix,
         s->disk_trouble, s->update_required, s->skipped, s->locked,
         s->trust_expired, s->no_network, (long long)s->closed_since_unix,
-        (unsigned long long)s->grace_until, (unsigned)s->files_last,
+        (unsigned long long)s->grace_until, (unsigned)s->grace_fails,
+        (unsigned)s->files_last,
         (long long)s->open_unix);
     if (n <= 0 || (size_t)n >= sizeof(text)) { free(p); return -1; }
     rc = write_replace(p, text, (size_t)n);
@@ -724,6 +736,7 @@ int nlcmd_status_parse(const char *text, nlcmd_state_t *s)
     GETI("no_network", no_network, int);
     GETI("closed_since", closed_since_unix, int64_t);
     GETI("grace_until", grace_until, uint64_t);
+    GETI("grace_fails", grace_fails, uint32_t);
     GETI("files_last", files_last, uint32_t);
     GETI("open_last", open_unix, int64_t);
 #undef GETI
@@ -801,6 +814,7 @@ typedef struct {
     uint64_t     open_k;
     uint32_t     held, assigned;
     uint64_t     grace_until;   /* own row of set(H); 0 none / not known      */
+    uint32_t     grace_fails;   /* nlcmd_grace_fails of the same row          */
     uint64_t     polls;
     int          valid;
 } hsnap_t;
@@ -875,6 +889,7 @@ static void host_snapshot(nlcmd_run_t *r, int64_t now, int64_t *files_at)
     hsnap_t       h;
     nlsf_t       *files;
     uint32_t      held = 0, assigned = 0;
+    uint32_t      grace_fails = 0;
     uint64_t      grace = 0;
     nls_ctx_t    *c = NULL;
 
@@ -887,6 +902,7 @@ static void host_snapshot(nlcmd_run_t *r, int64_t now, int64_t *files_at)
     held = r->hs.held;
     assigned = r->hs.assigned;
     grace = r->hs.grace_until;
+    grace_fails = r->hs.grace_fails;
     h.polls = r->hs.polls;
     pthread_mutex_unlock(&r->mu);
     if (now - *files_at >= NLCMD_FILES_EVERY_NS && r->dbw != NULL) {
@@ -905,11 +921,17 @@ static void host_snapshot(nlcmd_run_t *r, int64_t now, int64_t *files_at)
              * (K9: nodus_storage_assign.h nodus_sa_set_t.grace_until); a node
              * that is not in set(H) has none */
             grace = 0;
+            grace_fails = 0;
             if (c->sa != NULL && c->sa->have_set_h &&
                 c->sa->set_h.grace_until != NULL)
                 for (size_t i = 0; i < c->sa->set_h.n; i++)
                     if (memcmp(c->sa->set_h.fp[i], r->id.node_id.bytes, 64) == 0) {
                         grace = c->sa->set_h.grace_until[i];
+                        if (c->sa->set_h.fail_streak != NULL)
+                            grace_fails = nlcmd_grace_fails(
+                                c->sa->set_h.epoch_start,
+                                (uint64_t)DNAC_EPOCH_LENGTH,
+                                c->sa->set_h.fail_streak[i], grace);
                         break;
                     }
             free(ks);
@@ -919,6 +941,7 @@ static void host_snapshot(nlcmd_run_t *r, int64_t now, int64_t *files_at)
     h.held = held;
     h.assigned = assigned;
     h.grace_until = grace;
+    h.grace_fails = grace_fails;
     h.valid = 1;
     pthread_mutex_lock(&r->mu);
     h.polls = r->hs.polls;
@@ -982,6 +1005,7 @@ static void assemble_state(nlcmd_run_t *r, nlcmd_state_t *s)
             : h.reach.verdict == NLSH_V_CLOSED ? 2 : 0;
     s->port_since_unix = r->port_since;
     s->grace_until = h.grace_until;
+    s->grace_fails = h.grace_fails;
     if (h.reach.have_addr)
         snprintf(s->address, sizeof(s->address), "%s:%u", h.reach.ip,
                  (unsigned)h.reach.port);
@@ -1061,6 +1085,7 @@ static void run_pump(void *arg)
               s.port != r->last_written.port ||
               s.closed_since_unix != r->last_written.closed_since_unix ||
               s.grace_until != r->last_written.grace_until ||
+              s.grace_fails != r->last_written.grace_fails ||
               strcmp(s.address, r->last_written.address) != 0 ||
               s.files_held != r->last_written.files_held ||
               s.files_assigned != r->last_written.files_assigned ||
