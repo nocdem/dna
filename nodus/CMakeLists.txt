@@ -4352,7 +4352,12 @@ target_link_options(test_seg_fetch PRIVATE -Wl,--wrap=nodus_fs_pwrite_all)
 add_executable(test_fetch_dial tests/test_fetch_dial.c)
 target_link_libraries(test_fetch_dial nodus dsa kem nodus crypto pthread)
 target_compile_definitions(test_fetch_dial PRIVATE NODUS_WITNESS_INTERNAL_API)
-add_test(NAME test_fetch_dial COMMAND test_fetch_dial)
+# one test per case (the table in the test's main): most of a case is waiting,
+# so side by side they take as long as the longest one
+foreach(_case dial prev notfound silent none dead nokey wrongkey badsig badsigold
+              unsigned idle eight places nextseg)
+    add_test(NAME test_fetch_dial_${_case} COMMAND test_fetch_dial ${_case})
+endforeach()
 
 # Role-based block retention (src/witness/nodus_witness_role_prune.c;
 # decision 2026-10-14-role-based-pruning.md) — the PURE decision only:

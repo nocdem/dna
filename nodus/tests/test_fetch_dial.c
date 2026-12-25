@@ -131,8 +131,11 @@
  * 127.0.0.x. Run time: the waits are the fetch client's own (10 s dial bound, 30 s
  * retry); the longest cases (notfound, none, nokey) take about a minute each.
  *
- * With case names as arguments only those run (for a diagnosis; ctest runs
- * all of them).
+ * With case names as arguments only those run; without one all run in one
+ * process, one after the other (about 7 minutes; each case has its own build
+ * directory name, so they can). ctest has one test per case, test_fetch_dial_<case>
+ * (CMakeLists.txt; the list there is the table in main), which may run side by
+ * side: the ports are the kernel's.
  *
  * ── WHAT IT LEAVES BEHIND ──────────────────────────────────────────────────
  * /tmp/test_fetch_dial_XXXXXX with one directory per host and one per build; removed
@@ -1320,7 +1323,7 @@ static int badsig(const char *root, const uint8_t chain[32], int old)
         CHECK(drive(pred_book_seq, &(bookseq_t){ IDX_M, H(1), 1 }, 10000), "badsig: held by M");
     }
     g_frozen[el[0]] = true;                  /* the first one: the test speaks for it */
-    CHECK(client_open(root, "badsig") == 0, "badsig: the client");
+    CHECK(client_open(root, old ? "badsigold" : "badsig") == 0, "badsig: the client");
     CHECK(drive(pred_questions, &one, 30000), "badsig: the first question left");
     arc = put_record(chain, IDX_M, H(1), IDX_Z, N[H(1)].port, good + 1);
     CHECK(arc == CMT_P2P_AB_PENDING, "badsig: the forged record's signature is being checked");
