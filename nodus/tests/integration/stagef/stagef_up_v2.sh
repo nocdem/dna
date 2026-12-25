@@ -327,9 +327,16 @@ esac
 # a bring-up creates its own, the same way the now-deleted stagef_up.sh
 # did. Done AFTER sourcing so a stale pointer from a torn-down run cannot
 # be inherited.
-BASE_DIR="/tmp/stagef-$(date -u +%Y%m%dT%H%M%SZ)"
+# Never a directory that is there already: two clusters started in the same second
+# (each in a network namespace of its own) would write into each other's files.
+for _try in 1 2 3 4 5; do
+    BASE_DIR="/tmp/stagef-$(date -u +%Y%m%dT%H%M%SZ)"
+    mkdir "$BASE_DIR" 2>/dev/null && break
+    BASE_DIR=""
+    sleep 1
+done
+[ -n "$BASE_DIR" ] || { echo "[FAIL] no new directory /tmp/stagef-<time> could be made"; exit 1; }
 export BASE_DIR
-mkdir -p "$BASE_DIR"
 echo "$BASE_DIR" > "$STAGEF_POINTER"
 echo "[ok] BASE_DIR=$BASE_DIR"
 # Recorded BEFORE any helper that asks stagef_mode runs (and the stale
