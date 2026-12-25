@@ -255,8 +255,9 @@ typedef struct {
 
 #define NSV_NOTE_OLD 100         /* link_note: the link was older than 15 min   */
 #define NSV_NOTE_REGISTERED 101  /* link_note: a link came to a registered node */
-#define NSV_NOTE_BUSY 102        /* link_note: a request of another wallet came
-                                  * while the first one is being answered     */
+#define NSV_NOTE_BUSY 102        /* link_note: a different request (another wallet
+                                  * or another chain) came while the first one was
+                                  * being answered                            */
 
 /** Facts for a first start: nothing set up, nothing known. */
 void nsv_facts_init(nsv_facts_t *f);

@@ -21,8 +21,8 @@
  *      minutes, 2 hours, exactly 2.5 epochs, 5 hours) and several numbers of
  *      assigned files: nsv_closed_cost values equal what is SURE, 2.5 epochs of
  *      3384 s (NSV_SURE_KEEP_S) minus the time closed, and (4 + 12 + files)
- *      epochs back to pay; the screen says "within about 2 hours" / "about 3
- *      days" for 35 minutes and 54 files, "probably being given to other nodes"
+ *      epochs back to pay; the screen says "within about 1 hour 45 minutes" /
+ *      "about 3 days" for 35 minutes and 54 files, "probably being given to other nodes"
  *      after 2.5 epochs, and takes the time from closed_since_unix (the node's
  *      own time), not from port_since_unix.
  *      The first pay: "Pay starts in about X" only while the node's grace_until
@@ -69,7 +69,9 @@
  *      way back to pay from the last number of files, none when it is not known;
  *      a time to act within rounded down; a node that left while the port step
  *      was open; the link of a request that is being answered is never "too old".
+ *      In grace nothing is lost yet, and the time that is sure starts at its end.
  *      Breaks: view.c node_view: `files = s->files_assigned` alone; drop the
+ *      in_grace branch, or the `from = end`; drop the
  *      SKIPPED branch; NSV_ROUND_DOWN -> 1; nsv_compute: drop the released test
  *      of the port_help branch; link_note: drop `!f->consent_busy`.
  *
@@ -510,6 +512,30 @@ static void t_hours(void)
     CHECK(strstr(txt, "as soon as you can") != NULL && strstr(txt, "for the next pay") == NULL,
           "no number of files known: no time is named");
     scan_view(&v);
+
+    /* in grace no check counts against the node: nothing is lost before its end */
+    node_facts(&f);
+    f.run.port = 2;
+    f.run.files_last = 54;
+    f.run.grace_until = f.run.last_block + 3000;          /* 14100 s: about 4 hours */
+    f.run.closed_since_unix = NOW - 5 * 3600;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "Nothing is lost yet") != NULL && strstr(txt, "ends in about 4 hours") != NULL &&
+          strstr(txt, "probably") == NULL && strstr(txt, "Open the port again within") == NULL,
+          "closed for 5 hours in the grace: nothing is lost yet, and when that ends");
+    CHECK(strstr(v.sub, "5 hours ago") != NULL, "how long it has been closed all the same");
+    scan_view(&v);
+    f.run.grace_until = f.run.last_block - 100;           /* ended 470 s ago */
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "within about 2 hours 10 minutes") != NULL && strstr(v.sub, "5 hours ago") != NULL,
+          "the grace ended 470 s ago: 2.5 epochs less that, 7990 s");
+    f.run.closed_since_unix = NOW - 100;
+    nsv_compute(&f, &v);
+    all_text(&v, txt, sizeof(txt));
+    CHECK(strstr(txt, "within about 2 hours 15 minutes") != NULL,
+          "closed after the end of the grace: from then on");
 
     /* the state decides what a closed port means; closed only 10 minutes ago */
     {

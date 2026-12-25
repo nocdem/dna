@@ -457,8 +457,8 @@ red); "Stop and exit" says that nothing is paid while the program is off. The wo
   it starts at the first "closed" seen after "open", ends only when the port is seen open (or the
   node is not registered any more), and is kept in the status file (`closed_since`), so a "Check
   again" or a restart of the program does not start the count again. A computer that was off is as
-  bad as a closed port: when the first verdict after a start is "closed", the count starts at the
-  last time the program ran. What is SURE
+  bad as a closed port: the count starts at the last time the port was seen open (`open_last` in the
+  status file, kept over runs), so a short run without a verified answer in between loses nothing. What is SURE
   after the port closed is 2.5 epochs (3384 s each, 8460 s, 2 hours 21 minutes): three failed
   epochs in a row decide, and the last dial of an epoch starts 360 blocks (half an epoch) after
   its start (plan 5.8 "Queue and capacity"). So the window says "Open the port again within about
@@ -466,7 +466,9 @@ red); "Stop and exit" says that nothing is paid while the program is off. The wo
   "Your files are probably being given to other nodes". The way back to pay is 4 + 12 epochs plus
   one epoch for every file assigned (70 epochs, about 66 hours, for 54 files); the number of files is
   the last one the chain gave (`files_last` in the status file), because the assignment falls to
-  nothing when the files have moved. A time to act within is rounded down. A node whose files have
+  nothing when the files have moved. While the node is in the chain's grace (`grace_until`) no check
+  counts against it: the window says that nothing is lost yet and when the grace ends, and the 2.5
+  epochs start at its end when the port closed before. A time to act within is rounded down. A node whose files have
   already gone (skipped), one that has none yet and one that is leaving are told that instead of the
   time that is left. A node that has
   left the network (released) never shows the closed-port screen: the test of the port comes after
@@ -494,7 +496,8 @@ red); "Stop and exit" says that nothing is paid while the program is off. The wo
   link that comes to a registered computer is dropped with a note; nothing is signed. A link that
   comes while a consent is being made from the same wallet on the same chain replaces the token of
   the older one (the answer fits the newest request in the browser); any other request gets a note
-  that it was not used.
+  that it was not used. A link that comes after the signing ends the page of the older answer, which
+  may still wait for the browser.
 - **A node that has left.** The chain says "not registered" (`nlcmd_registered_of`) for a node in
   the state RELEASED_OUT as for a new one, so the window forgets its remembered registration, keeps
   the files and shows "Your node has left the network" with "Connect your wallet again": that goes
@@ -573,8 +576,8 @@ port could still be counted.) Keep the port open.
   until it is skipped. Leave first: Nodus Connect **More → Nodus**, or `nodus-cli storage exit`
   ([runbook §2.6](DEPLOY_RUNBOOK.md)). The owner signs and pays only the fee.
 - After the exit the program says "This node is leaving the network; it serves what it holds
-  until it is released." and then "Released. It serves its old files for one more period, then
-  stops. You may remove the folder afterwards." and finally "Released. The node does nothing now.
+  until it is released." and then "Released. It serves the files it still has for one more
+  period, then stops. You may remove the folder afterwards." and finally "Released. The node does nothing now.
   You may remove the folder." The program deletes nothing in these states; removing the folder
   is yours to do. A node that left may sign a new consent and register again from two epochs
   after its exit on.

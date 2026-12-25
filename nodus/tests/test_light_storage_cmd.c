@@ -75,9 +75,11 @@
  *            device for good, so a case after it would print nothing.
  *  closed    the status file carries closed_since and grace_until (round trip;
  *            a file of an older program reads 0 for both); the rule of
- *            closed_since (nlcmd_closed_since_next: the first closed starts it,
- *            only open ends it, not known keeps it, a computer that was off
- *            counts from when it was off, a node that is not registered has none);
+ *            closed_since (nlcmd_port_times, one state after the other, new runs
+ *            through the status file: the first closed starts it, counted from
+ *            the last time the port was seen open, only open ends it, not known
+ *            keeps it, a short run without a proof loses nothing, a node that is
+ *            not registered has none);
  *            a new run starts from the time and the last number of files in the
  *            last status file (no verdict yet: they stay), and the sign-off file
  *            carries the time. In "init": a new key drops the status file.
@@ -150,8 +152,9 @@
  *           tx_log_aside call (the second part: storage.log is not moved aside
  *           and the line is not its only one).
  *  closed   run_create: drop the read of the last status file (the new run's
- *           file has closed_since 0); nlcmd_closed_since_next: `return prev` of
- *           the not-known case changed to `return 0` (the rule's check fails).
+ *           file has closed_since 0); nlcmd_port_times: closed_since from
+ *           written_unix instead of open_unix, or open_unix set while the
+ *           registration is not known (two rows of the table fail).
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
@@ -798,6 +801,7 @@ static nlcmd_state_t sample_state(uint32_t held)
     s.closed_since_unix = s.written_unix - 500;
     s.grace_until = 1500;
     s.files_last = 54;
+    s.open_unix = s.written_unix - 520;
     return s;
 }
 
@@ -871,28 +875,71 @@ static int t_status(void)
           r.files_assigned == 7 && r.periods_of == 7 && r.last_block == 99 &&
           strcmp(r.address, "203.0.113.7:4004") == 0 && r.state == NLS_ST_ACTIVE &&
           r.closed_since_unix == s.closed_since_unix && r.grace_until == 1500 &&
-          r.files_last == 54,
-          "the file round trip (closed_since and grace_until included)");
+          r.files_last == 54 &&
+          r.open_unix == s.open_unix && s.open_unix != 0,
+          "the file round trip (closed_since, open_last and grace_until included)");
     CHECK(nlcmd_status_parse("storage-status 1\nwritten=5\nstate=0\n", &r) == 0 &&
-          r.closed_since_unix == 0 && r.grace_until == 0 && r.files_last == 0,
-          "a file of an older program has neither field: both are 0");
+          r.closed_since_unix == 0 && r.grace_until == 0 && r.files_last == 0 &&
+          r.open_unix == 0,
+          "a file of an older program has none of these fields: they are 0");
 
-    /* the rule of closed_since: starts at the first "closed", ends only with
-     * "open", "not known" in between keeps it */
-    CHECK(nlcmd_closed_since_next(0, 0, 1, 0, 100) == 0, "never closed, not known: 0");
-    CHECK(nlcmd_closed_since_next(0, 1, 1, 0, 100) == 0, "open: 0");
-    CHECK(nlcmd_closed_since_next(0, 2, 1, 0, 100) == 100, "the first closed: now");
-    CHECK(nlcmd_closed_since_next(0, 2, 1, 40, 100) == 40,
-          "the first verdict after the computer was off is closed: since it was off");
-    CHECK(nlcmd_closed_since_next(0, 0, 1, 40, 100) == 0, "off, then not known: nothing yet");
-    CHECK(nlcmd_closed_since_next(20, 2, 1, 40, 100) == 20, "closed before it was off: the old time");
-    CHECK(nlcmd_closed_since_next(100, 2, 1, 0, 200) == 100, "closed again: the old time");
-    CHECK(nlcmd_closed_since_next(100, 0, 1, 0, 200) == 100, "not known in between: kept");
-    CHECK(nlcmd_closed_since_next(100, 0, 2, 0, 200) == 100, "the registration not known: kept");
-    CHECK(nlcmd_closed_since_next(100, 2, 0, 40, 200) == 0, "not registered: nothing is lost");
-    CHECK(nlcmd_closed_since_next(100, 1, 1, 0, 200) == 0, "open ends it");
-    CHECK(nlcmd_closed_since_next(nlcmd_closed_since_next(100, 1, 1, 0, 200), 2, 1, 0, 300) == 300,
-          "closed again after open: a new time");
+    /* what a node remembers over its runs (nlcmd_port_times), one state after the
+     * other; `file` 1: a new run, the state before goes through the status file */
+    {
+        static const struct {
+            int      file, state, port; uint32_t given; int64_t t;
+            int64_t  closed, open; uint32_t last; const char *what;
+        } q[] = {
+            { 0, NLS_ST_STARTING, 0, 0, 100, 0, 0, 0, "nothing known yet" },
+            { 0, NLS_ST_ACTIVE, 2, 7, 110, 110, 0, 7, "never seen open, closed: now" },
+            { 0, NLS_ST_ACTIVE, 0, 7, 120, 110, 0, 7, "not known in between: kept" },
+            { 0, NLS_ST_ACTIVE, 1, 7, 130, 0, 130, 7, "open ends it" },
+            { 0, NLS_ST_ACTIVE, 1, 54, 140, 0, 140, 54, "still open, more files" },
+            { 0, NLS_ST_ACTIVE, 2, 54, 141, 140, 140, 54, "closed: since it was last seen open" },
+            { 0, NLS_ST_ACTIVE, 2, 54, 150, 140, 140, 54, "closed again: the old time" },
+            { 1, NLS_ST_STARTING, 0, 0, 200, 140, 140, 54, "a new run: kept, before any proof" },
+            { 0, NLS_ST_SKIPPED, 2, 0, 210, 140, 140, 54, "the files are gone: the last number stays" },
+            { 0, NLS_ST_SKIPPED, 1, 0, 220, 0, 220, 54, "open again" },
+            { 1, NLS_ST_STARTING, 0, 0, 900, 0, 220, 54, "off for long, a short run without a proof" },
+            { 1, NLS_ST_STARTING, 0, 0, 990, 0, 220, 54, "off again" },
+            { 0, NLS_ST_STATUS_UNKNOWN, 1, 0, 991, 0, 220, 54, "open, the registration not known" },
+            { 0, NLS_ST_ACTIVE, 2, 0, 995, 220, 220, 54, "closed: since the last time it was seen open" },
+            { 0, NLS_ST_NOT_REGISTERED, 2, 0, 999, 0, 0, 54, "not registered: nothing is lost" },
+            { 0, NLS_ST_ACTIVE, 2, 5, 1010, 1010, 0, 5, "registered again, closed: now" },
+        };
+        nlcmd_state_t last, st;
+        char          sp[600], text[2048];
+
+        memset(&last, 0, sizeof(last));
+        snprintf(sp, sizeof(sp), "%s/storage.status", dir);
+        for (size_t i = 0; i < sizeof(q) / sizeof(q[0]); i++) {
+            if (q[i].file) {
+                size_t   n = 0;
+                uint8_t *b;
+
+                CHECK(nlcmd_status_write(dir, &last) == 0, "the file of the run before");
+                b = slurp(sp, &n);
+                CHECK(b != NULL && n < sizeof(text), "read back");
+                memcpy(text, b, n);
+                text[n] = '\0';
+                free(b);
+                memset(&last, 0xee, sizeof(last));
+                CHECK(nlcmd_status_parse(text, &last) == 0, "parsed");
+            }
+            st = sample_state(3);
+            st.state = q[i].state;
+            st.port = q[i].port;
+            st.files_assigned = q[i].given;
+            st.written_unix = q[i].t;
+            st.closed_since_unix = st.open_unix = 77;       /* what it sets, it sets */
+            st.files_last = 77;
+            nlcmd_port_times(&st, &last);
+            CHECK(st.closed_since_unix == q[i].closed && st.open_unix == q[i].open &&
+                  st.files_last == q[i].last, q[i].what);
+            last = st;
+        }
+        CHECK(nlcmd_status_write(dir, &s) == 0, "the file of this case again");
+    }
 
     CHECK(nlcmd_status_read(&cfg, &r) == NLCMD_E_NOT_RUNNING && !r.running,
           "a fresh file and a free folder: the program crashed, not running");

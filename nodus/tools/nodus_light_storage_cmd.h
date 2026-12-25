@@ -70,7 +70,8 @@
  *                        lock is held until nlcmd_run_free. Events come from
  *                        the CHAIN thread. Before the threads exist it reads
  *                        the last status file once (one small file, under the
- *                        lock it holds) for the time the port has been closed;
+ *                        lock it holds) for what the node remembers over its
+ *                        runs (nlcmd_port_times);
  *                        no other file, no network.
  *  nlcmd_run_stop        any thread, any number of times, never blocks.
  *  nlcmd_run_state       any thread, never blocks; copies the state.
@@ -255,14 +256,14 @@ typedef struct {
                                  * when nobody could reach this registered node:
                                  * it belongs to the node, not to one run. It
                                  * starts at the first "closed" seen while it was
-                                 * 0 - or, when the program was not running
-                                 * before that, at the last time it was (a
-                                 * computer that is off cannot be reached
-                                 * either) - and ends only with "open" or when
-                                 * the node is not registered
-                                 * (nlcmd_closed_since_next); "not known" in
-                                 * between keeps it. A new run starts from the
-                                 * last status file                           */
+                                 * 0, counted from open_unix (a computer that is
+                                 * off cannot be reached either), and ends only
+                                 * with "open" or when the node is not registered
+                                 * (nlcmd_port_times); "not known" in between
+                                 * keeps it. A new run starts from the last
+                                 * status file                                */
+    int64_t   open_unix;        /* the last time this registered node's port was
+                                 * seen open, over runs; 0 = never            */
     uint32_t  files_last;       /* the last number of files the chain gave this
                                  * node (files_assigned while it was not 0),
                                  * kept over runs; files_assigned falls to 0
@@ -288,13 +289,16 @@ typedef struct {
 /** One sentence: what to do now (or what is going on), for a state. */
 void nlcmd_state_sentence(const nlcmd_state_t *s, char *buf, size_t cap);
 
-/** The rule of nlcmd_state_t.closed_since_unix: the value after a verdict.
- *  registered 0 (nlcmd_registered_of): 0, a closed port costs nothing. Else
- *  port 2 (closed): `prev` when it is set, else `off_since` when it is set (the
- *  last time the program ran before this run, no verdict "open" since), else
- *  `now`; port 1 (open): 0; port 0 (not known): `prev`. */
-int64_t nlcmd_closed_since_next(int64_t prev, int port, int registered,
-                                int64_t off_since, int64_t now);
+/** What a node remembers over its runs, from one state to the next: sets
+ *  s->closed_since_unix, s->open_unix and s->files_last from `last` (the state
+ *  before this one, of this run or from the last status file; all 0 = none) and
+ *  from s->state, s->port, s->files_assigned, s->written_unix.
+ *  Not registered (nlcmd_registered_of 0): both times 0, a closed port costs
+ *  nothing. Port closed: closed_since stays when it was set, else it is
+ *  open_unix, else now. Port open: closed_since 0; open_unix now, when the
+ *  registration is known. Port not known: both stay. files_last: files_assigned
+ *  when it is not 0, else as before. */
+void nlcmd_port_times(nlcmd_state_t *s, const nlcmd_state_t *last);
 
 /* ── 1. the actions ──────────────────────────────────────────────────── */
 

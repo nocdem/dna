@@ -446,7 +446,7 @@ void nsv_state_words(const nlcmd_state_t *s, nsv_state_words_t *w)
          * has left is not paid anyway, and a closed port costs it nothing */
         w->severity = 1; w->screen = NSV_SCREEN_TROUBLE;
         w->title = "Your node has left the network";
-        w->sub = "It serves its old files for one more period, then stops. "
+        w->sub = "It serves the files it still has for one more period, then stops. "
                  "You may remove the folder afterwards.";
     } else if (s->state == NLS_ST_RELEASED_OUT) {
         w->severity = 1; w->screen = NSV_SCREEN_TROUBLE;
@@ -937,16 +937,27 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
 
     if (f->run_valid && w.port_closed) {
         nsv_closed_cost_t c;
-        char since[16], ago[64], wait_t[64], keep[64], tail[300];
+        char since[16], ago[64], wait_t[64], keep[64], grace[64], tail[300];
         /* falls to 0 when the files have moved: then the last number counts */
         uint32_t files = s->files_assigned != 0 ? s->files_assigned : s->files_last;
         /* the node's own time (it survives a new run and a restart); 0 cannot
          * come from a node that reports a closed port: "now" then */
         int64_t cs = s->closed_since_unix > 0 ? s->closed_since_unix : f->now;
 
-        nsv_closed_cost(cs, f->now, files, &c);
+        /* a failed check counts only from the end of the grace on (plan 5.8;
+         * the chain leaves fail_streak alone before), so the time that is sure
+         * starts there when the port closed earlier */
+        int64_t from = cs;
+        int     in_grace = grace_wait_text(s, grace, sizeof(grace));
+
+        if (!in_grace && s->grace_until != 0 && s->last_block >= s->grace_until) {
+            int64_t end = f->now - (int64_t)((s->last_block - s->grace_until) *
+                                             NSV_BLOCK_TENTHS_S / 10u);
+            if (end > from) from = end;
+        }
+        nsv_closed_cost(from, f->now, files, &c);
         clock_text(cs, f->tz_offset_s, since, sizeof(since));
-        nsv_duration_text(c.closed_for_s, 0, ago, sizeof(ago));
+        nsv_duration_text(f->now - cs, 0, ago, sizeof(ago));
         nsv_duration_text(c.back_to_pay_s, 1, wait_t, sizeof(wait_t));
         lamp(v, NSV_LAMP_BAD, GLYPH_BANG);
         SETF(v->title, "%s", w.title);
@@ -969,6 +980,10 @@ static void node_view(const nsv_facts_t *f, nsv_view_t *v)
         } else if (files == 0) {
             SETF(tail, "Open the port as soon as you can: nothing is paid while "
                  "it is closed.");
+        } else if (in_grace) {
+            SETF(tail, "Nothing is lost yet: the waiting time before the first pay "
+                 "for your files ends in %s. Open the port before that, or you "
+                 "are not paid and your files go to other nodes later.", grace);
         } else if (c.keep_left_s > 0) {
             nsv_duration_text(c.keep_left_s, NSV_ROUND_DOWN, keep, sizeof(keep));
             SETF(tail, "Open the port again within %s, or your files go to "

@@ -14,7 +14,10 @@
  *    purpose because the process ends there: WM_ENDSESSION(TRUE) (Windows has
  *    ended the session) and WM_DESTROY (the end of the program), each stops a
  *    node that is still there and waits for it (nlcmd_run_wait, at most
- *    NLCMD_STOP_MAX_S). Everywhere else every nlcmd_* call that can block runs
+ *    NLCMD_STOP_MAX_S). At the end of the session a worker may still have the
+ *    node: it is waited for first (session_wait_job, a second longer than that),
+ *    so the longest is a node that was just being started, both waits, 25 s;
+ *    Windows may end the program before. Everywhere else every nlcmd_* call that can block runs
  *    in a worker thread (a "job"); the answer comes back by PostMessage with a
  *    heap object that the window thread frees. Only one network job at a time
  *    (init / check / consent / run start / run stop); the view disables the
@@ -1839,8 +1842,8 @@ static void handle_link_text(const char *u8)
         /* a request is being answered. The same wallet on the same chain has
          * pressed "Connect to this computer" again: its newest token is the one
          * the browser waits for, so the answer must carry that one (the page is
-         * made when the signing ends, from A.link.token). Another wallet: the
-         * first request goes on and the user is told. */
+         * made when the signing ends, from A.link.token). Any other request: the
+         * first one goes on and the user is told. */
         if (nsv_link_during_consent(A.link.owner_hex, A.link.chain_hex,
                                     l.owner_hex, l.chain_hex) == NSV_LINK_NEW_TOKEN) {
             memcpy(A.link.token, l.token, sizeof(A.link.token));
@@ -1975,8 +1978,8 @@ static void do_action(nsv_act_t act)
              * remembers belongs to an older key and is forgotten BEFORE the key
              * is written (a program that is killed between the two would
              * otherwise meet the old answers at its next start and skip the copy
-             * step of the new key). The choices that belong to the computer
-             * ("Start with Windows", the balloon) are read first and stay. */
+             * step of the new key). "Start with Windows" belongs to the
+             * computer: it is read first and stays. */
             nsv_memory_t m;
 
             settings_reload();
@@ -1989,6 +1992,7 @@ static void do_action(nsv_act_t act)
         break;
     case NSV_ACT_RECONNECT:
         A.wallet_again = 1;
+        A.port_help = 0;
         break;
     case NSV_ACT_OPEN_KEY_FOLDER:
         shell_open(A.identity_dir);
@@ -2129,7 +2133,10 @@ static void on_second(void)
                     registered_set(0);
                     A.port_ok = st.port == 1;
                 }
-                if (A.port_help && A.s_registered && st.port == 1) A.port_help = 0;
+                if (st.port == 1) {     /* the running node itself sees it open */
+                    A.port_help = 0;
+                    A.port_ok = 1;
+                }
             }
         }
     }
@@ -2246,7 +2253,8 @@ static void controls_create(HWND hwnd)
 }
 
 /* The session is over and a worker still has the node (it stops it, or starts
- * it): wait for it, at most as long as a stop may take, so the node signs off. */
+ * it): wait for the worker, NLCMD_STOP_MAX_S and a second, so the node signs off;
+ * a node that was started meanwhile is stopped and waited for here. */
 static void session_wait_job(void)
 {
     job_t *j = A.cur;
