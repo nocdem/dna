@@ -39,14 +39,44 @@ export function addDeclined(list, fp, nowSeconds) {
 }
 export function undecline(list, fp) { return (Array.isArray(list) ? list : []).filter(d => declinedFp(d) !== fp); }
 
-// The salt a contact keeps when they accepted OUR request (messages.js
-// completeOutgoing): the salt WE offered with the request (`mine`, our
-// state.outgoing entry), else the one in their acceptance, else none.
-// Deliberately not the app's choice: the frozen app stores the accepter's
-// salt (messenger/src/api/engine/dna_engine_contacts.c:570-574); Kurultay
-// #17 item 5 keeps the web's rule and pins it with shared vectors.
+// The salt a contact keeps when they accepted OUR request, and the salt an
+// accepted reconnect or response is given (messages.js completeOutgoing and
+// accept): the salt in the acceptance, else the one WE offered with the
+// request (`mine`, our state.outgoing entry), else none. The acceptor's salt
+// comes first because a known contact answers with the salt it already
+// holds (messages.js accept: "a known contact keeps its salt"); with our own
+// offer first, a reconnect would end with two different salts. The live page
+// has taken the acceptance's salt first since commit 15ff0fc91; this function
+// now says so, the page calls it, and the core's twin (connect/nc_rules.c
+// nc_accepted_salt) and the vectors follow (plan
+// 2026-12-23-contact-request-privacy.md, D-4).
 export function acceptedSalt(mine, request) {
-  return mine?.salt || request.salt || null;
+  return request.salt || mine?.salt || null;
+}
+
+// Does this acceptance answer the request we have pending? Only the salt the
+// acceptance names (`answers`, the salt offered in the request it answers) can
+// say so; time is not used. `mine`: our state.outgoing entry { fp, salt, at };
+// `request`: the acceptance as the module read it. False when either side has
+// no salt, when they differ, and for an all-zero salt (the module refuses it
+// in both directions, so a zero value is never a real offer).
+const HEX64 = /^[0-9a-f]{64}$/;
+export function responseAnswers(mine, request) {
+  const offered = mine?.salt;
+  return typeof offered === 'string' && HEX64.test(offered) && offered !== '0'.repeat(64) && offered === request?.answers;
+}
+
+// The sentence under the request list for requests written with an older
+// version of Nodus Connect (plan 4.7, decision 1): they cannot be opened.
+export const OLD_FORMAT_REQUESTS_TEXT = 'A request from an older version of Nodus Connect came and cannot be opened; ask the person you expect to update Nodus Connect and send it again.';
+// The row of our own waiting request that was sent with an older version.
+export const OLD_FORMAT_OWN_TEXT = 'Sent with an older version of Nodus Connect. They can no longer open it.';
+// Shown once, however many entries there are, and only for writers this
+// device does not know: `known(fp)` is true for a contact, a person with a
+// pending request of ours and a declined sender (an acceptance written by an
+// older version for a complete pair must not raise it).
+export function oldFormatShown(writers, known) {
+  return Array.isArray(writers) && writers.some(fp => typeof fp === 'string' && HEX128.test(fp) && !known(fp));
 }
 
 export function parseContactId(value) {

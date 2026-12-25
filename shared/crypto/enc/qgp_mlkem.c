@@ -2,7 +2,9 @@
  * `standard` @ d5b791c reference (shared/crypto/enc/kem/), plus the two
  * input checks FIPS 203 requires that no reference implementation
  * performs (§7.2, §7.3 — see qgp_mlkem.h and the design doc §4.5). No
- * K-PKE / FO-wrapper logic is written here — that is 100% upstream kem.c.
+ * K-PKE / FO-wrapper logic is written here — that is upstream kem.c, which
+ * differs from the reference only by qgp_secure_memzero calls that clear
+ * intermediate arrays (kem/CMakeLists.txt, deviation 3); no result changes.
  */
 
 #include "crypto/enc/qgp_mlkem.h"
@@ -45,8 +47,10 @@ int qgp_mlkem1024_keypair(uint8_t *ek, uint8_t *dk)
 
     if (!ek || !dk)
         return -1;
-    if (qgp_randombytes(coins, sizeof(coins)) != 0)
+    if (qgp_randombytes(coins, sizeof(coins)) != 0) {
+        qgp_secure_memzero(coins, sizeof(coins));
         return -1;
+    }
     rc = crypto_kem_keypair_derand(ek, dk, coins);
     qgp_secure_memzero(coins, sizeof(coins));
     return rc;
@@ -103,8 +107,10 @@ int qgp_mlkem1024_encapsulate(uint8_t *ct, uint8_t *ss, const uint8_t *ek)
         return -1;
     if (qgp_mlkem1024_ek_check(ek) != 0)
         return -1;
-    if (qgp_randombytes(m, sizeof(m)) != 0)
+    if (qgp_randombytes(m, sizeof(m)) != 0) {
+        qgp_secure_memzero(m, sizeof(m));
         return -1;
+    }
     rc = crypto_kem_enc_derand(ct, ss, ek, m);
     qgp_secure_memzero(m, sizeof(m));
     return rc;

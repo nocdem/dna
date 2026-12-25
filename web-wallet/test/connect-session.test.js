@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { createMessagesSession } from '../src/connect/ui/messages.js';
 import { buildReaction, messageHash } from '../src/connect/ui/actions.js';
 import { requestsNote } from '../src/connect/ui/text.js';
+import { REQUEST_STATUS_TEXT } from '../src/connect/core.js';
 
 const OWN = '1a'.repeat(64), PEER = '2b'.repeat(64), REQUEST = '3c'.repeat(64);
 const SALT = 'd1'.repeat(32), GROUP_KEY = 'e2'.repeat(32), GROUP_ADDR = 'f3'.repeat(32), GROUP_ID = 'a4'.repeat(32);
@@ -24,7 +25,7 @@ function fakeClient({ over = {}, nameOf } = {}) {
     fingerprint: fp, name: '', claimed_name: '', avatar_base64: '', bio: 'Public fixture profile',
     location: '', website: '', has_mlkem: true, secret: SECRET_FIELD, seq: '1793000000', end: '0',
   } });
-  let last, args = [], serial = Promise.resolve();
+  let last, args = [], serial = Promise.resolve(), requestSalts = 10;
   const day = d => ({ outcome: d === today ? 'found' : 'empty', why: 'none', day: d,
     blob: d === today ? 'a1'.repeat(32) : undefined, unchanged: false, dropped: '0', other: '0',
     messages: d === today ? [
@@ -42,7 +43,12 @@ function fakeClient({ over = {}, nameOf } = {}) {
     nc_salt_reconcile: () => ({ status: 'nothing_to_write', outcome: 'found', choice: 'keep_local', salt: SALT }),
     nc_contact_reads: a => ({ contacts: JSON.parse(a[0]).map(c => ({ ack: { outcome: 'empty' }, days: c.days.map(d => day(d.day)) })) }),
     nc_outbox_send: a => ({ day: today, alg: 1, count: String(JSON.parse(a[2]).length) }),
-    nc_request_approve: () => ({}), nc_request_withdraw: () => ({}), nc_ack_send: () => ({}),
+    // The three request writes answer with a status (core.js requestResult); an
+    // answer without one is an error. Each request gets its own salt.
+    nc_request_new: () => ({ status: 'sent', salt: String(++requestSalts).padStart(2, '0').repeat(32) }),
+    nc_request_approve: () => ({ status: 'sent' }), nc_request_withdraw: () => ({ status: 'sent' }),
+    nc_request_own: () => ({ outcome: 'found', why: 'none', format: 'new' }),
+    nc_ack_send: () => ({}),
     nc_group_random: () => ({ group_id: GROUP_ID, group_key: GROUP_KEY, addr_secret: GROUP_ADDR }),
     nc_group_json_read: () => ({ status: 'refused' }),
     nc_group_record_new: () => ({ record: '11', digest: DIGEST }),
@@ -149,7 +155,7 @@ test('headless actions reuse message/reaction/profile and contact operations wit
     'Existing reaction codec is used');
   await session.action('profileSave', { bio: 'Updated in background', location: 'Istanbul', website: 'https://example.test' });
   assert.equal(session.snapshot().ownProfile.bio, 'Updated in background');
-  await session.action('contactAccept', { fp: REQUEST });
+  await session.action('contactAccept', { fp: REQUEST, timestamp: '1793400001' });
   assert.ok(calls.includes('nc_request_approve'));
   assert.ok(session.snapshot().contacts.some(c => c.fp === REQUEST));
   assert.equal(session.snapshot().requests.some(c => c.sender === REQUEST), false);
@@ -311,4 +317,169 @@ test('requests: a box that could not be read to its end keeps the known requests
   assert.deepEqual([session.snapshot().requestsRead, session.snapshot().requests], ['read', []]);
   assert.equal(requestsNote('read', 0), 'No new requests.');
   for (const [read, shown] of [['', 0], ['unread', 0], ['unread', 1]]) assert.doesNotMatch(requestsNote(read, shown), /No new requests|\d/);
+});
+
+// ── contact request privacy (plan 2026-12-23-contact-request-privacy.md, T-9, T-16) ──
+// Real page logic (messages.js, core.js) over a fake module that answers each
+// request write with the status the test names. This proves what the page does with
+// each status and with the new fields; NOT what the real module answers
+// (connect/tests, browser-connect-node.js), nor the packaged window.
+const NEWBIE = '6f'.repeat(64), OFFERED = '9a'.repeat(32);
+const requestFrom = (sender, extra = {}) => ({ sender, salt: SALT, timestamp: '1793400001', expiry: String(Math.floor(Date.now() / 1000) + 86400), message: 'Hello', answers: null, acceptance: false, ...extra });
+
+test('requests: a send that did not end "sent" shows its own text and keeps nothing pending (D-3)', async t => {
+  let status = 'sent';
+  const { session } = await opened(t, { over: { nc_request_new: () => status === 'sent' ? { status, salt: '12'.repeat(32) } : { status } } });
+  for (const bad of ['no_key', 'unreadable', 'busy', 'clock', 'not_sent', 'not_confirmed']) {
+    status = bad;
+    await assert.rejects(session.action('contactAdd', { input: NEWBIE, note: 'typed' }), error => error.message === REQUEST_STATUS_TEXT[bad], bad);
+    assert.equal(session.snapshot().feedback.addStatus, REQUEST_STATUS_TEXT[bad], `${bad}: the screen says it`);
+    assert.deepEqual(session.snapshot().outgoing, [], `${bad}: nothing is pending`);
+  }
+  status = 'sent';
+  assert.deepEqual(await session.action('contactAdd', { input: NEWBIE, note: 'typed' }), { sent: true });
+  assert.deepEqual(session.snapshot().outgoing.map(o => [o.fp, o.ready, o.oldFormat]), [[NEWBIE, true, false]]);
+});
+
+test('requests: an acceptance names the request it answers, and each status takes the "accepting" mark back or leaves it (4.4)', async t => {
+  let answer = { status: 'sent' };
+  const { session, log } = await opened(t, { over: { nc_request_approve: () => answer } });
+  const row = () => session.snapshot().requests.find(r => r.sender === REQUEST);
+  // [answer, the mark stays (the row offers Retry)]; one request, pressed again after each answer
+  // (so the cases are a sequence: a mark made by "busy from the store" is still there for the next)
+  for (const [bad, retry] of [[{ status: 'no_key', stage: 'key' }, false], [{ status: 'unreadable', stage: 'key' }, false], [{ status: 'busy', stage: 'key' }, false],
+    [{ status: 'clock', stage: 'store' }, false], [{ status: 'not_sent', stage: 'store' }, false],
+    [{ status: 'busy', stage: 'store' }, true], [{ status: 'not_confirmed', stage: 'store' }, true],
+    // The mark of the earlier, uncertain attempt is not this attempt's to take back
+    [{ status: 'no_key', stage: 'key' }, true]]) {
+    answer = bad;
+    await assert.rejects(session.action('contactAccept', { fp: REQUEST, timestamp: '1793400001' }), error => error.message === REQUEST_STATUS_TEXT[bad.status], `${bad.status}/${bad.stage}`);
+    assert.ok(row(), `${bad.status}/${bad.stage}: the request stays in the list`);
+    assert.equal(row().retry, retry, `${bad.status}/${bad.stage}: the mark is ${retry ? 'kept' : 'taken back'}`);
+    assert.equal(session.snapshot().contacts.some(c => c.fp === REQUEST), false);
+  }
+  answer = { status: 'sent' };
+  await session.action('contactAccept', { fp: REQUEST, timestamp: '1793400001' });
+  assert.equal(row(), undefined, 'answered');
+  assert.ok(session.snapshot().contacts.some(c => c.fp === REQUEST));
+  for (const call of log.filter(c => c.name === 'nc_request_approve')) assert.deepEqual(call.args, [REQUEST, SALT, SALT], 'the salt of the pair, then the salt of the request it answers');
+});
+
+test('requests: a reconnect carries the contact\'s own salt and names the offered salt (D-4)', async t => {
+  const { session, log } = await opened(t, { over: { nc_requests_get: () => ({ outcome: 'found', requests: [requestFrom(PEER, { salt: OFFERED, message: 'Hi again' })] }) } });
+  await session.action('contactAccept', { fp: PEER, timestamp: '1793400001' });
+  assert.deepEqual(log.find(c => c.name === 'nc_request_approve').args, [PEER, SALT, OFFERED], 'the stored salt of the contact, the salt this request offered');
+});
+
+test('requests: the window sends the time of the request it shows; another one held now is refused and nothing is sent (4.4 rule 5)', async t => {
+  const { session, calls } = await opened(t);
+  await assert.rejects(session.action('contactAccept', { fp: REQUEST, timestamp: '1793400000' }), /no longer waiting/);
+  await assert.rejects(session.action('contactAccept', { fp: REQUEST, timestamp: 1793400002 }), /no longer waiting/);
+  // A missing time is refused the same way (4.4 rule 5): no field, null, empty, a non-scalar.
+  for (const fields of [{ fp: REQUEST }, { fp: REQUEST, timestamp: null }, { fp: REQUEST, timestamp: undefined }, { fp: REQUEST, timestamp: {} }, { fp: REQUEST, timestamp: [] }]) {
+    await assert.rejects(session.action('contactAccept', fields), /no longer waiting/, JSON.stringify(fields));
+  }
+  await assert.rejects(session.action('contactAccept', { fp: REQUEST, timestamp: '' }), /no longer waiting/);
+  assert.equal(calls.includes('nc_request_approve'), false, 'refused before anything is sent');
+  await session.action('contactAccept', { fp: REQUEST, timestamp: '1793400001' });
+  assert.ok(calls.includes('nc_request_approve'), 'the request that is held is answered');
+});
+
+test('requests: the public snapshot carries no salt and no answered salt, only a yes or no for old-format entries', async t => {
+  const answered = 'c4'.repeat(32);
+  const { session } = await opened(t, { over: { nc_requests_get: () => ({ outcome: 'found', requests: [requestFrom(REQUEST, { salt: OFFERED }),
+    requestFrom('4e'.repeat(64), { acceptance: true, message: 'Contact request accepted', salt: answered, answers: answered })], old_format: ['7a'.repeat(64)] }) } });
+  const snap = session.snapshot();
+  assert.equal(snap.requests.length, 2);
+  for (const request of snap.requests) for (const key of ['salt', 'answers']) assert.equal(key in request, false, `no ${key} in a request`);
+  const text = JSON.stringify(snap);
+  for (const secret of [OFFERED, answered, '7a'.repeat(64)]) assert.equal(text.includes(secret), false, 'neither a salt nor an old-format writer crosses');
+  assert.equal(snap.oldFormatRequests, true);
+  assert.equal(typeof snap.oldFormatRequests, 'boolean');
+  noSecrets(snap);
+});
+
+test('requests: the sentence about older-version requests: once, only for unknown writers, kept while the box is read in steps (4.7)', async t => {
+  const W = '7a'.repeat(64), W2 = '7b'.repeat(64), CURSOR = '8b'.repeat(64);
+  let answer = { outcome: 'found', requests: [], old_format: [], next: null };
+  const { session } = await opened(t, { over: { nc_requests_get: () => answer } });
+  const shown = () => session.snapshot().oldFormatRequests;
+  assert.equal(shown(), false, 'nothing in the box');
+  answer = { outcome: 'found', requests: [], old_format: [W, W2], next: null };
+  await session.action('sync'); assert.equal(shown(), true, 'two unknown writers: yes (one sentence)');
+  answer = { outcome: 'found', requests: [], old_format: [PEER], next: null };
+  await session.action('sync'); assert.equal(shown(), false, 'a contact\'s entry (an acceptance of a finished pair) raises nothing');
+  // A box cut short: the sentence is not withdrawn before the end of the box is read.
+  answer = { outcome: 'unreadable', why: 'timeout', requests: [], old_format: [W], next: CURSOR };
+  await session.action('sync'); assert.equal(shown(), true, 'a step that found one');
+  answer = { outcome: 'unreadable', why: 'timeout', requests: [], old_format: [], next: CURSOR };
+  await session.action('sync'); assert.equal(shown(), true, 'a later step that found none keeps it while the scan is open');
+  answer = { outcome: 'found', requests: [], old_format: [], next: null };
+  await session.action('sync'); assert.equal(shown(), true, 'the end of the box: the entry was in the scan, so it is still there');
+  await session.action('sync'); assert.equal(shown(), false, 'a whole new scan without it: gone');
+  // A writer that becomes a person with a pending request of ours is known.
+  answer = { outcome: 'found', requests: [], old_format: [NEWBIE], next: null };
+  await session.action('sync'); assert.equal(shown(), true);
+  await session.action('contactAdd', { input: NEWBIE });
+  assert.equal(shown(), false, 'a pending request of ours to that person: known');
+  // A declined sender is known too: it is not "an unknown writer" any more.
+  answer = { outcome: 'found', requests: [requestFrom(REQUEST)], old_format: [], next: null };
+  await session.action('sync');
+  await session.action('contactDecline', { fp: REQUEST });
+  answer = { outcome: 'found', requests: [], old_format: [REQUEST], next: null };
+  await session.action('sync'); assert.equal(shown(), false, 'a declined person\'s old-format entry raises nothing');
+  answer = { outcome: 'found', requests: [], old_format: [REQUEST, W], next: null };
+  await session.action('sync'); assert.equal(shown(), true, 'while an unknown writer is still enough');
+});
+
+test('requests: an old-format entry is never listed as a request', async t => {
+  const { session } = await opened(t, { over: { nc_requests_get: () => ({ outcome: 'found', requests: [], old_format: ['7a'.repeat(64)], next: null }) } });
+  assert.deepEqual(session.snapshot().requests, [], 'an old-format entry is not shown as a request');
+  assert.equal(session.snapshot().oldFormatRequests, true);
+});
+
+// Proves what the page does with the two answers of the salt step that carry no salt (plan 4.8), from the real session
+// with a fake module: "wait" (the record could not be read) keeps the salt this device holds, the contact's messages
+// are read with it in the same round, and the step is asked again in the next one; "none" (no salt on either side) is
+// not asked again and is no failure; and a request accepted from a contact without a salt says so in its own words
+// while the step waits, with nothing sent. Breaks: messages.js startContactCheck: `return false` when the status is
+// "wait"; leave out `saltChecked.add(fp)`; in accept leave out `result.status === 'wait' || !result.salt`;
+// after the step throw an Error when `result.choice` is "none" (both of the first two). Falsely: a
+// module that fails instead of answering "wait" (that is test/connect-memory-wasm.test.js, third test).
+const WAIT = { status: 'wait', outcome: 'unreadable', why: 'busy', wrong_pair: '0', old_packets: '0', choice: 'none', salt: null };
+const count = (calls, name) => calls.filter(x => x === name).length;
+
+test('salt step: "wait" keeps the held salt, the contact is read with it and asked again in the next round', async t => {
+  const { session, calls, log } = await opened(t, { over: { nc_salt_reconcile: () => WAIT } });
+  assert.ok(session.snapshot().messages.some(m => m.text === 'Hello from the fixture peer'), 'the messages are read');
+  const read = log.filter(x => x.name === 'nc_contact_reads').flatMap(x => JSON.parse(x.args[0]));
+  assert.ok(read.length > 0 && read.every(c => c.fp === PEER && c.salt === SALT), 'with the salt this device holds');
+  const before = count(calls, 'nc_salt_reconcile');
+  await session.action('sync');
+  assert.equal(count(calls, 'nc_salt_reconcile'), before + 1, 'asked again');
+  assert.doesNotMatch(session.snapshot().feedback.sync, /could not be checked/, 'waiting is no failure of the contact');
+});
+
+test('salt step: "none" is an answer: not asked again, no read without a salt', async t => {
+  const { session, calls } = await opened(t, { over: {
+    nc_contacts_get: () => ({ outcome: 'found', contacts: [{ fp: PEER, salt: null }], timestamp: '1', seq: '1793000000', end: '0' }),
+    nc_salt_reconcile: () => ({ ...WAIT, status: 'nothing_to_write', outcome: 'empty', why: 'none' }),
+  } });
+  assert.equal(count(calls, 'nc_salt_reconcile'), 1);
+  assert.match(session.snapshot().feedback.sync, /^Last checked /, 'the round in which it was asked has ended');
+  assert.doesNotMatch(session.snapshot().feedback.sync, /could not be checked/, 'and "none" is no failure of the contact');
+  await session.action('sync');
+  assert.equal(count(calls, 'nc_salt_reconcile'), 1, 'not asked again in this session');
+  assert.equal(count(calls, 'nc_contact_reads'), 0, 'nothing is read without a salt');
+});
+
+test('salt step: accepting a request of a contact without a salt says that the salt could not be read, and sends nothing', async t => {
+  const { session, calls } = await opened(t, { over: {
+    nc_contacts_get: () => ({ outcome: 'found', contacts: [{ fp: PEER, salt: null }], timestamp: '1', seq: '1793000000', end: '0' }),
+    nc_requests_get: () => ({ requests: [{ sender: PEER, salt: SALT, timestamp: '1793400001', message: 'Hello again' }] }),
+    nc_salt_reconcile: () => WAIT,
+  } });
+  await session.action('contactAccept', { fp: PEER, timestamp: '1793400001' });
+  assert.match(session.snapshot().feedback.requestsStatus, /established messaging salt could not be read/);
+  assert.equal(count(calls, 'nc_request_approve'), 0);
 });

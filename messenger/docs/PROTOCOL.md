@@ -64,7 +64,7 @@ All protocols use NIST Category 5 post-quantum cryptography.
 | Algorithm | Standard | Purpose | Sizes |
 |-----------|----------|---------|-------|
 | **Kyber1024 round-3** | pre-FIPS-203 — LEGACY (read always; send during Faz 1-2) ⚠ | Key Encapsulation | Pub: 1568, Priv: 3168, CT: 1568, SS: 32 |
-| **ML-KEM-1024** | FIPS 203 input-output conformant (pq-crystals `standard`@d5b791c, NIST ACVP-Server @975de31 + CCTV KAT) — *not* FIPS 140-3 validated | Key Encapsulation | Pub: 1568, Priv: 3168, CT: 1568, SS: 32 |
+| **ML-KEM-1024** | FIPS 203 input-output conformant (pq-crystals `standard`@d5b791c plus clearing calls, see below; NIST ACVP-Server @975de31 + CCTV KAT) — *not* FIPS 140-3 validated | Key Encapsulation | Pub: 1568, Priv: 3168, CT: 1568, SS: 32 |
 | **ML-DSA-87** | FIPS 204 (Dilithium5) | Digital Signatures | Pub: 2592, Priv: 4896, Sig: ~4627 |
 | **AES-256-GCM** | FIPS 197 + SP 800-38D | Symmetric Encryption | Key: 32, Nonce: 12, Tag: 16 |
 | **SHA3-512** | FIPS 202 | Fingerprints/Hashing | Output: 64 bytes |
@@ -74,8 +74,13 @@ All protocols use NIST Category 5 post-quantum cryptography.
 
 > ⚠ **Migration status (Faz 1 dual-key rollout, 2026-09-23).** `shared/crypto/enc/kem/`
 > is the pq-crystals/kyber `standard`@d5b791c reference (ML-KEM-1024, FIPS 203
-> input-output conformant); the pre-existing round-3 implementation moved to
-> `shared/crypto/enc/kyber_r3_legacy.c` (`shared/crypto/enc/qgp_kyber.h`) and is kept
+> input-output conformant) with one added difference besides the two recorded in
+> `shared/crypto/enc/kem/CMakeLists.txt`: calls of `qgp_secure_memzero` that clear
+> named intermediate arrays before a function returns (meant for FIPS 203 §3.3;
+> only those arrays are claimed, see `functions/crypto.md` §6); no result byte
+> changes. The pre-existing round-3 implementation moved to
+> `shared/crypto/enc/kyber_r3_legacy.c` (`shared/crypto/enc/qgp_kyber.h`), gets the
+> same clearing calls, and is kept
 > for backward compatibility (decrypt always; ENCRYPT only while a peer has not
 > published an ML-KEM key). Every identity now holds TWO KEM keypairs
 > (`keys/identity.kem` type 2 round-3, `keys/identity.mlkem` type 3 ML-KEM-1024,

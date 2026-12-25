@@ -465,13 +465,28 @@ int nc_acceptance_may_auto_approve(const nc_accept_req_t *r, int pending_is_set,
 }
 
 int nc_accepted_salt(const nc_salt_of_t *mine, const nc_salt_of_t *request, nc_val_t *out) {
-    /* mine?.salt || request.salt || null */
-    if (mine->elem == NC_ELEM_OBJECT && nc_val_truthy(&mine->salt)) { *out = mine->salt; return NC_P_OK; }
+    /* request.salt || mine?.salt || null (plan 7, D-4) */
     if (request->elem == NC_ELEM_NULL) return NC_P_TYPE_ERROR;
     if (request->elem == NC_ELEM_OBJECT && nc_val_truthy(&request->salt)) { *out = request->salt; return NC_P_OK; }
+    if (mine->elem == NC_ELEM_OBJECT && nc_val_truthy(&mine->salt)) { *out = mine->salt; return NC_P_OK; }
     *out = nc_val_undef();
     out->kind = NC_V_NULL;
     return NC_P_OK;
+}
+
+int nc_response_answers(const nc_salt_of_t *mine, const nc_answers_of_t *request) {
+    /* mine.salt is 64 lowercase hex, not all zero, and === request.answers;
+     * anything else (null, absent, another type) is false, never an error */
+    if (mine->elem != NC_ELEM_OBJECT || mine->salt.kind != NC_V_STR || mine->salt.n != 64) return 0;
+    int nonzero = 0;
+    for (size_t i = 0; i < 64; i++) {
+        char c = mine->salt.s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+        if (c != '0') nonzero = 1;
+    }
+    if (!nonzero) return 0;
+    if (request->elem != NC_ELEM_OBJECT || request->answers.kind != NC_V_STR) return 0;
+    return nc_val_strict_eq(&mine->salt, &request->answers);
 }
 
 /* ── delivery (text.js:349-486) ─────────────────────────────────────── */

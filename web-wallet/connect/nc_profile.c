@@ -14,6 +14,7 @@
  */
 
 #include "nc_core.h"
+#include "nc_memory.h"
 
 #include "crypto/hash/qgp_sha3.h"
 #include "crypto/utils/qgp_log.h"
@@ -57,9 +58,27 @@ void nc_profile_read(const nc_ctx_t *ctx, const char *fp, nc_read_t *raw,
                      "device has seen — not used");
         return;
     }
-    if (nc_profile_check(fp, raw->value->data, raw->value->data_len,
-                         identity_out, peer_out) != 0)
-        mark_bad_record(raw);
+    int rc = nc_profile_check(fp, raw->value->data, raw->value->data_len,
+                              identity_out, peer_out);
+    if (rc != 0) mark_bad_record(raw);
+    /* out of memory here is not a statement about the record: the caller keeps
+     * a copy it checked earlier (messages.js ensureProfile) */
+    if (rc == NC_ERR_INTERNAL) raw->why = NC_WHY_LOCAL;
+}
+
+const nc_peer_t *nc_peers_find(const nc_peers_t *m, const char *fp) {
+    if (!fp) return NULL;
+    for (int i = 0; i < m->n; i++)
+        if (strcmp(m->p[i].fp, fp) == 0) return &m->p[i];
+    return NULL;
+}
+
+void nc_peers_store(nc_peers_t *m, const nc_peer_t *p) {
+    for (int i = 0; i < m->n; i++)
+        if (strcmp(m->p[i].fp, p->fp) == 0) { m->p[i] = *p; return; }
+    if (m->n < NC_PEERS_MAX) { m->p[m->n++] = *p; return; }
+    m->p[m->next] = *p;                      /* oldest place, round robin  */
+    m->next = (m->next + 1) % NC_PEERS_MAX;
 }
 
 int nc_profile_check(const char *fp, const uint8_t *data, size_t len,
@@ -69,9 +88,12 @@ int nc_profile_check(const char *fp, const uint8_t *data, size_t len,
     nodus_key_t owner;
     if (!fp || nc_fp_parse(fp, &owner) != 0 || !data || len == 0) return -1;
 
-    /* The frozen app's record checks, keyserver_lookup.c:95-150. */
+    /* The frozen app's record checks, keyserver_lookup.c:95-150. A "no" of the
+     * decoder or of a check is one about the record only if no memory was lost
+     * meanwhile (nc_memory.h). */
+    const unsigned long since = nc_memory_failures();
     char *json = malloc(len + 1);
-    if (!json) return -1;
+    if (!json) return NC_ERR_INTERNAL;
     memcpy(json, data, len);
     json[len] = '\0';
 
@@ -80,8 +102,11 @@ int nc_profile_check(const char *fp, const uint8_t *data, size_t len,
     free(json);
     if (ok) {
         char *unsigned_json = dna_identity_to_json_unsigned(id);
-        ok = unsigned_json &&
-             qgp_dsa87_verify(id->signature, sizeof(id->signature),
+        if (!unsigned_json) {              /* out of memory */
+            dna_identity_free(id);
+            return NC_ERR_INTERNAL;
+        }
+        ok = qgp_dsa87_verify(id->signature, sizeof(id->signature),
                               (const uint8_t *)unsigned_json,
                               strlen(unsigned_json),
                               id->dilithium_pubkey) == 0;
@@ -95,8 +120,9 @@ int nc_profile_check(const char *fp, const uint8_t *data, size_t len,
              strcmp(computed, fp) == 0;
     }
     if (!ok) {
-        QGP_LOG_WARN(LOG_TAG, "profile %.16s... failed the record checks", fp);
         dna_identity_free(id);
+        if (nc_memory_failures() != since) return NC_ERR_INTERNAL;
+        QGP_LOG_WARN(LOG_TAG, "profile %.16s... failed the record checks", fp);
         return -1;
     }
     if (peer_out) {

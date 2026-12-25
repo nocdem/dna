@@ -183,6 +183,7 @@ const RULES = {
   requestRefusal: a => { const f = scalar(a, 'fp'), o = elemArg(a, 'opts'); return T.requestRefusal(f, o); },
   acceptanceMayAutoApprove: a => { const r = elemArg(a, 'request'), p = setArg(a, 'pendingOutgoing'); return acceptanceMayAutoApprove(r, p); },
   acceptedSalt: a => { const m = elemArg(a, 'mine'), r = elemArg(a, 'request'); return T.acceptedSalt(m, r); },
+  responseAnswers: a => { const m = elemArg(a, 'mine'), r = elemArg(a, 'request'); return T.responseAnswers(m, r); },
   isDelivered: a => T.isDelivered(elemArg(a, 'message')),
   messageStatus: a => T.messageStatus(elemArg(a, 'message')),
   publishedSeqs: a => { const m = listArg(a, 'messages'), f = scalar(a, 'fp'); return T.publishedSeqs(m, f); },
@@ -774,23 +775,70 @@ export function rulesCases() {
     am(undefined, [OTHER]);
   }
 
-  // ── acceptedSalt (text.js; messages.js completeOutgoing; Kurultay #17 item 5)
+  // ── acceptedSalt (text.js; messages.js completeOutgoing and accept; plan
+  // 2026-12-23-contact-request-privacy.md D-4: the acceptance's salt, else ours)
   {
-    const S1 = '11'.repeat(32), S2 = '22'.repeat(32);
+    const S1 = '11'.repeat(32), S2 = '22'.repeat(32), ZERO = '00'.repeat(32);
     const as = (mine, request) => add('acceptedSalt', { mine, request });
-    as({ fp: OTHER, salt: S1 }, { sender: OTHER, salt: S2 });                             // OUR offered salt wins
+    as({ fp: OTHER, salt: S1 }, { sender: OTHER, salt: S2 });                             // THEIR salt (the acceptance's) wins
+    as({ fp: OTHER, salt: S1 }, { sender: OTHER, salt: S1 });                             // equal: that salt
     as({ fp: OTHER }, { sender: OTHER, salt: S2 });                                       // ours had none: theirs
     as(undefined, { sender: OTHER, salt: S2 });                                           // no outgoing entry
     as(null, { sender: OTHER, salt: S2 });
     as({ fp: OTHER, salt: '' }, { sender: OTHER, salt: S2 });
+    as({ fp: OTHER, salt: S1 }, { sender: OTHER });                                       // theirs missing: ours
+    as({ fp: OTHER, salt: S1 }, { sender: OTHER, salt: null });
+    as({ fp: OTHER, salt: S1 }, { sender: OTHER, salt: '' });
     as({ fp: OTHER, salt: null }, { sender: OTHER });                                     // none: null
     as(undefined, { sender: OTHER });
-    as({ fp: OTHER, salt: S1 }, null);                                                    // request not read
+    as({ fp: OTHER, salt: S1 }, null);                                                    // request not read: TypeError (even with ours)
     as({ fp: OTHER }, null);                                                              // TypeError
     as({ fp: OTHER, salt: true }, { salt: 5 });
     as('x', { salt: S2 });
+    // all zero: the module never delivers one (it refuses it in both directions),
+    // and this rule does not filter: a zero string is a salt like any other here
+    as({ fp: OTHER, salt: ZERO }, { sender: OTHER, salt: S2 });                           // theirs
+    as({ fp: OTHER, salt: S1 }, { sender: OTHER, salt: ZERO });                           // theirs, zero as it is
+    as({ fp: OTHER, salt: ZERO }, { sender: OTHER });                                     // ours, zero as it is
+    as({ fp: OTHER, salt: ZERO }, { sender: OTHER, salt: ZERO });
     add('acceptedSalt', { mine: { salt: S1 } });
     add('acceptedSalt', {});
+  }
+
+  // ── responseAnswers (text.js; messages.js syncRequests, completeOutgoing and
+  // accept): an acceptance completes a pending request only when `answers`
+  // equals the salt offered with that request. Missing on either side, a
+  // difference and an all-zero value are all false.
+  {
+    const S1 = '11'.repeat(32), S2 = '22'.repeat(32), ZERO = '00'.repeat(32);
+    const ra = (mine, request) => add('responseAnswers', { mine, request });
+    ra({ fp: OTHER, salt: S1, at: '5' }, { sender: OTHER, answers: S1 });                 // equal: true
+    ra({ fp: OTHER, salt: S1, at: '5' }, { sender: OTHER, answers: S1, salt: S2 });       // our salt in `answers`, theirs apart: true
+    ra({ fp: OTHER, salt: S1 }, { sender: OTHER, answers: S2 });                          // answers another request: false
+    ra({ fp: OTHER, salt: S1 }, { sender: OTHER, salt: S1 });                             // `answers` is not `salt`: false
+    ra({ fp: OTHER, salt: S1 }, { sender: OTHER });                                       // acceptance without `answers`: false
+    ra({ fp: OTHER, salt: S1 }, { sender: OTHER, answers: null });
+    ra({ fp: OTHER, salt: S1 }, { sender: OTHER, answers: '' });
+    ra({ fp: OTHER }, { sender: OTHER, answers: S1 });                                    // pending entry without a salt (an old save): false
+    ra({ fp: OTHER, salt: null }, { sender: OTHER, answers: null });                      // both missing: false, never null === null
+    ra({ fp: OTHER, salt: '' }, { sender: OTHER, answers: '' });
+    ra({ fp: OTHER, salt: ZERO }, { sender: OTHER, answers: ZERO });                      // all zero on both sides: false
+    ra({ fp: OTHER, salt: S1 }, { sender: OTHER, answers: ZERO });
+    ra({ fp: OTHER, salt: ZERO }, { sender: OTHER, answers: S1 });
+    const HEXL = 'ab'.repeat(32);                                                         // has letters: upper case really differs
+    ra({ fp: OTHER, salt: HEXL }, { sender: OTHER, answers: HEXL });                      // lowercase hex with letters: true
+    ra({ fp: OTHER, salt: HEXL.toUpperCase() }, { sender: OTHER, answers: HEXL.toUpperCase() }); // not lowercase hex: false
+    ra({ fp: OTHER, salt: HEXL }, { sender: OTHER, answers: HEXL.toUpperCase() });        // differs only in case: false
+    ra({ fp: OTHER, salt: '11'.repeat(31) }, { sender: OTHER, answers: '11'.repeat(31) }); // not 64 characters: false
+    ra({ fp: OTHER, salt: true }, { sender: OTHER, answers: true });                      // not text: false
+    ra({ fp: OTHER, salt: 5 }, { sender: OTHER, answers: 5 });
+    ra(undefined, { sender: OTHER, answers: S1 });                                        // no pending entry: false
+    ra(null, { sender: OTHER, answers: S1 });
+    ra({ fp: OTHER, salt: S1 }, null);                                                    // request not read: false, no throw
+    ra({ fp: OTHER, salt: S1 }, undefined);
+    ra('x', { sender: OTHER, answers: S1 });
+    add('responseAnswers', { mine: { salt: S1 } });
+    add('responseAnswers', {});
   }
 
   // ── isDelivered / messageStatus (text.js:349, :352)

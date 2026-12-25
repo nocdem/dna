@@ -35,6 +35,10 @@
 #                        salt. (Replaces the tier-2 fake node of R0; the
 #                        "address taken" cases have no equivalent: a key
 #                        now holds the writer's own fingerprint, plan 4.2.)
+#   test_nc_memory       every request for memory fails once, one after the
+#                        other: the profile encoder answers the whole text or
+#                        nothing, the profile check never calls a good record
+#                        refused, nc_put sends nothing
 #   test_nc_history      NC-4a at-rest history crypto: NIST HMAC-SHA3-256
 #                        KAT, root = app SQLCipher derivation, HKDF key,
 #                        AES-GCM records, AAD framing, invocation budget
@@ -115,9 +119,11 @@ endif()
 
 set(NC_SOURCES
   ${CONNECT_DIR}/nc_keys.c
+  ${CONNECT_DIR}/nc_memory.c
   ${CONNECT_DIR}/nc_read.c
   ${CONNECT_DIR}/nc_servers.c
   ${CONNECT_DIR}/nc_profile.c
+  ${CONNECT_DIR}/nc_hpke.c
   ${CONNECT_DIR}/nc_requests.c
   ${CONNECT_DIR}/nc_salt.c
   ${CONNECT_DIR}/nc_outbox.c
@@ -133,13 +139,15 @@ set(NC_SOURCES
   # P7 stage 1: the state schema v2 codec (design
   # 2026-10-13-connect-core-p7-state-design.md rev 2)
   ${CONNECT_DIR}/nc_state.c
-  ${ROOT}/messenger/codec/contact_request_codec.c
+  # contact_request_codec.c, salt_agreement_codec.c and gek_wrap_codec.c are
+  # NOT here (plan 2026-12-23-contact-request-privacy 4.1): nc_requests.c and
+  # nc_salt.c use the HPKE seal of nc_hpke.c; the three codecs stay unchanged
+  # for the old app and are linked only into the tests that need them
+  # (NC_OLD_CODEC_SOURCES).
   ${ROOT}/messenger/codec/contactlist_codec.c
   ${ROOT}/messenger/codec/dm_outbox_codec.c
   ${ROOT}/messenger/codec/offline_queue_codec.c
-  ${ROOT}/messenger/codec/salt_agreement_codec.c
   ${ROOT}/messenger/codec/seal_multi_codec.c
-  ${ROOT}/messenger/codec/gek_wrap_codec.c
   ${ROOT}/messenger/dna_api.c
   ${ROOT}/messenger/dht/client/dna_profile.c
   ${ROOT}/nodus/src/client/nodus_client.c
@@ -218,7 +226,7 @@ target_link_libraries(nc_core PUBLIC OpenSSL::Crypto ${NC_JSONC_LIBS}
 target_link_directories(nc_core PUBLIC ${NC_JSONC_LIBDIRS})
 
 enable_testing()
-foreach(t test_nc_classify test_nc_wire test_nc_fault_matrix)
+foreach(t test_nc_classify test_nc_wire test_nc_fault_matrix test_nc_memory)
   add_executable(${t} ${t}.c)
   target_link_libraries(${t} nc_core)
   target_compile_options(${t} PRIVATE -Wall -Wextra -Wno-unused-parameter -Werror)
@@ -227,6 +235,9 @@ endforeach()
 # The fake node of test_nc_fault_matrix attaches the secret-connection
 # responder through the shared test helper of the node tests.
 target_include_directories(test_nc_fault_matrix PRIVATE ${ROOT}/nodus/tests)
+# It makes the random source and a record signature fail on request (T-7).
+target_link_options(test_nc_fault_matrix PRIVATE
+  -Wl,--wrap=qgp_randombytes -Wl,--wrap=kad_record_sign)
 
 # NC-4a: the app's SQLCipher key derivation is compiled in to compare the
 # history root against it; no SQLCipher library is linked — the unit's
@@ -281,8 +292,66 @@ target_compile_definitions(test_nc_state PRIVATE
   VECTORS_DIR="${ROOT}/web-wallet/test/vectors/connect-state")
 add_test(NAME test_nc_state COMMAND test_nc_state)
 
+# The seal of contact requests and of the salt agreement record (plan
+# 2026-12-23-contact-request-privacy, 8.2 T-1 to T-5 and T-11). The three
+# sources are compiled INTO the test with -DNC_HPKE_TEST (the test-only entries:
+# fixed KEM randomness, the intermediate values, the failing step) and with
+# AddressSanitizer + UBSan; their uninstrumented, test-entry-free copies in
+# nc_core are not pulled in (every symbol is already defined by the test's own
+# objects). The three old codecs are linked into these tests ONLY (T-4, T-5):
+# the Connect build does not contain them.
+set(NC_SEAL_SOURCES
+  ${CONNECT_DIR}/nc_hpke.c
+  ${CONNECT_DIR}/nc_requests.c
+  ${CONNECT_DIR}/nc_salt.c)
+set(NC_OLD_CODEC_SOURCES
+  ${ROOT}/messenger/codec/contact_request_codec.c
+  ${ROOT}/messenger/codec/salt_agreement_codec.c
+  ${ROOT}/messenger/codec/gek_wrap_codec.c)
+set(NC_SEAL_FIXTURES
+  SEAL_KAT="${ROOT}/web-wallet/test/fixtures/connect_seal_kat.json"
+  SEAL_A2="${ROOT}/web-wallet/test/fixtures/hpke_mlkem1024_a2.json")
+add_executable(test_nc_seal test_nc_seal.c ${NC_SEAL_SOURCES} ${NC_OLD_CODEC_SOURCES})
+target_link_libraries(test_nc_seal nc_core)
+target_compile_options(test_nc_seal PRIVATE -Wall -Wextra -Wno-unused-parameter -Werror
+  -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+target_link_options(test_nc_seal PRIVATE -fsanitize=address,undefined)
+target_compile_definitions(test_nc_seal PRIVATE NC_HPKE_TEST ${NC_SEAL_FIXTURES})
+add_test(NAME test_nc_seal COMMAND test_nc_seal)
+# T-1 alone: the gate inside the package
+add_test(NAME test_nc_seal_t1 COMMAND test_nc_seal t1)
+
+# T-11: the same program with info = the tag only. It passes only if the
+# copied bodies now OPEN, which shows the tests of T-3 and T-12 really check
+# the binding. A build target of its own; never linked into a shipped object.
+add_executable(test_nc_seal_nobind test_nc_seal.c ${NC_SEAL_SOURCES} ${NC_OLD_CODEC_SOURCES})
+target_link_libraries(test_nc_seal_nobind nc_core)
+target_compile_options(test_nc_seal_nobind PRIVATE -Wall -Wextra -Wno-unused-parameter -Werror)
+target_compile_definitions(test_nc_seal_nobind PRIVATE NC_HPKE_TEST NC_HPKE_TEST_NO_BIND ${NC_SEAL_FIXTURES})
+add_test(NAME test_nc_seal_nobind COMMAND test_nc_seal_nobind)
+
+# T-12 negative control: the copy attack of test_nc_fault_matrix with the same
+# set-up and no binding: the expectation of the attack that works holds again.
+add_executable(test_nc_fault_matrix_nobind test_nc_fault_matrix.c ${NC_SEAL_SOURCES})
+target_link_libraries(test_nc_fault_matrix_nobind nc_core)
+target_compile_options(test_nc_fault_matrix_nobind PRIVATE -Wall -Wextra -Wno-unused-parameter -Werror)
+target_compile_definitions(test_nc_fault_matrix_nobind PRIVATE NC_HPKE_TEST NC_HPKE_TEST_NO_BIND)
+target_include_directories(test_nc_fault_matrix_nobind PRIVATE ${ROOT}/nodus/tests)
+target_link_options(test_nc_fault_matrix_nobind PRIVATE
+  -Wl,--wrap=qgp_randombytes -Wl,--wrap=kad_record_sign)
+add_test(NAME test_nc_fault_matrix_nobind COMMAND test_nc_fault_matrix_nobind)
+
 # NC-3a: live READ-ONLY probe against a real node (not a ctest: it needs a
 # words file and a live server; see its file header).
 add_executable(nc_live_read ${CONNECT_DIR}/tools/nc_live_read.c)
 target_link_libraries(nc_live_read nc_core)
 target_compile_options(nc_live_read PRIVATE -Wall -Wextra -Wno-unused-parameter -Werror)
+
+# The clearing of the ML-KEM intermediate values (package 2b; its source
+# test_kem_wipe.c comes from that package, not from this one).
+set(KEM_WIPE_KEM ${ROOT}/shared/crypto/enc/kem)
+add_executable(test_kem_wipe ${CMAKE_CURRENT_SOURCE_DIR}/test_kem_wipe.c ${ROOT}/shared/crypto/enc/qgp_mlkem.c ${ROOT}/shared/crypto/enc/kyber_r3_legacy.c ${KEM_WIPE_KEM}/cbd.c ${KEM_WIPE_KEM}/fips202.c ${KEM_WIPE_KEM}/indcpa.c ${KEM_WIPE_KEM}/kem.c ${KEM_WIPE_KEM}/ntt.c ${KEM_WIPE_KEM}/poly.c ${KEM_WIPE_KEM}/polyvec.c ${KEM_WIPE_KEM}/reduce.c ${KEM_WIPE_KEM}/symmetric-shake.c ${KEM_WIPE_KEM}/verify.c)
+target_include_directories(test_kem_wipe PRIVATE ${ROOT}/shared ${KEM_WIPE_KEM})
+target_compile_options(test_kem_wipe PRIVATE -O2 -Wall -Wextra -Werror)
+target_link_libraries(test_kem_wipe PRIVATE Threads::Threads)
+add_test(NAME test_kem_wipe COMMAND test_kem_wipe clean)

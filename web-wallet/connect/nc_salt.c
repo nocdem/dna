@@ -1,80 +1,98 @@
 /* Nodus Connect thin core — R3, the per-contact salt agreement: read, the
  * reconcile choice, and the gated publish (design rev 5 §1.4 R3, §4 D5,
- * §6.4 F5; thin-core decision S3/S5 and Q1).
+ * §6.4 F5; thin-core decision S3/S5 and Q1; the format: docs/plans/approved/
+ * 2026-12-23-contact-request-privacy.md sections 4.8 and 5.6).
  *
- * Every packet byte is the codec's (messenger/codec/salt_agreement_codec.c,
- * compiled verbatim): parse = data size per version, signature over either
- * party's key, the two entry fingerprints = {me, peer} (web addition, see
- * nc_salt_packet_check), KEM-unwrap of this party's entry; build =
- * salt_agreement_build_packet, the function the app's
- * salt_agreement_publish_internal calls since NC-1b. The web builds packet
- * v1 (round-3 Kyber for both parties): the frozen app publishes v1
- * (salt_agreement_publish passes NULL ML-KEM keys) and reads with
- * salt_agreement_fetch, which cannot unwrap an ML-KEM entry (design R3).
+ * The body of a record is 3,248 bytes: the tag "NDS.CSAL.v3" and two HPKE
+ * seals (nc_hpke.h) of the 32-byte salt, one for the writer and one for the
+ * other party (the table is in nc_core.h). Each seal's `info` names the tag,
+ * the writer, the other party and the party the seal is for, so a seal copied
+ * out of the record of one pair into the record of another does not open
+ * (the copy attack of plan 4.8). The writer is the record's checked writer;
+ * the pair is the reader's own account and the contact. The record's own
+ * signature covers label, writer and body, so the body carries no signature
+ * and no fingerprint.
+ *
+ * The old packet (messenger/codec/salt_agreement_codec.c, versions 1 and 2:
+ * its wrap has no associated data and does not name the pair) is not in this
+ * unit's build; it stays unchanged for the old app. Here it is only
+ * recognised, by its first two bytes and its data size, and never opened:
+ * opening it would keep the copy attack alive for every old wrap.
  *
  * Copyright (c) 2026 nocdem
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "nc_core.h"
+#include "nc_hpke.h"
 
-#include "codec/salt_agreement_codec.h"
 #include "crypto/hash/qgp_sha3.h"
 #include "crypto/utils/qgp_log.h"
-#include "crypto/nodus_identity.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 #define LOG_TAG "NC_SALT"
 
-/* dht_salt_agreement.c salt_agreement_fetch_internal: "Max 16 valid values" */
+extern void qgp_secure_memzero(void *ptr, size_t len);
+
+/* the native collection loop's bound ("Max 16 valid values") */
 #define NC_SALT_MAX_VALID 16
 
 /* The key of the pair is the OPEN key nc_addr_salt (plan 7.3, Errata: the
  * label is SHA3-512 of "<min fp>:<max fp>:salt_agreement", taken once from
- * the string, not from the hex string salt_agreement_make_key returns). */
+ * the string). */
 
 void nc_salt_read_clear(nc_salt_read_t *r) {
     if (!r) return;
     nc_read_clear(&r->read);
-    memset(r->salt, 0, sizeof(r->salt));
+    qgp_secure_memzero(r->salt, sizeof(r->salt));
+}
+
+static bool all_zero(const uint8_t *s) {
+    for (size_t i = 0; i < NC_SALT_LEN; i++) if (s[i]) return false;
+    return true;
+}
+
+/* Errata E6: the first two bytes name version 1 or 2 and the body is at least
+ * that version's data size (3,386 / 3,388). */
+static bool is_old_packet(const uint8_t *d, size_t n) {
+    if (n < 2 || d[0] != 0x00) return false;
+    if (d[1] == 0x01) return n >= NC_SALT_OLD_DATA_V1;
+    if (d[1] == 0x02) return n >= NC_SALT_OLD_DATA_V2;
+    return false;
 }
 
 nc_salt_pkt_t nc_salt_packet_check(const nc_keys_t *keys, const nc_peer_t *peer,
+                                   const nodus_key_t *writer,
                                    const uint8_t *data, size_t data_len,
                                    uint8_t salt_out[NC_SALT_LEN]) {
     memset(salt_out, 0, NC_SALT_LEN);
-    if (!keys || !peer || !data || data_len < PACKET_VERSION_SIZE)
+    if (!keys || !peer || !writer || !data) return NC_SALT_PKT_BAD_SIZE;
+    if (is_old_packet(data, data_len)) return NC_SALT_PKT_OLD;
+    if (data_len != NC_SALT_BODY_LEN ||
+        memcmp(data, NC_HPKE_TAG_CSAL, NC_HPKE_TAG_BYTES) != 0)
         return NC_SALT_PKT_BAD_SIZE;
-    /* 2-byte big-endian version peek (dht_salt_agreement.c, before
-     * salt_agreement_packet_data_size_for_version). */
-    uint16_t version = (uint16_t)((uint16_t)data[0] << 8 | data[1]);
-    size_t data_size = salt_agreement_packet_data_size_for_version(version);
-    if (data_size == 0 || data_len < data_size) return NC_SALT_PKT_BAD_SIZE;
-    if (salt_agreement_packet_verify_signature(data, data_len, data_size,
-                                               keys->id.pk.bytes,
-                                               peer->dsa_pk) != 0)
-        return NC_SALT_PKT_BAD_SIG;
 
-    /* The signed data names the pair; it must be exactly {me, peer}. */
-    uint8_t my_bin[FP_BIN_SIZE], peer_bin[FP_BIN_SIZE];
-    uint8_t e1[FP_BIN_SIZE], e2[FP_BIN_SIZE];
-    if (salt_agreement_fp_hex_to_bin(keys->fp, my_bin) != 0 ||
-        salt_agreement_fp_hex_to_bin(peer->fp, peer_bin) != 0 ||
-        salt_agreement_packet_entry_fps(data, data_len, e1, e2) != 0)
-        return NC_SALT_PKT_BAD_SIZE;
-    bool pair = (memcmp(e1, my_bin, FP_BIN_SIZE) == 0 &&
-                 memcmp(e2, peer_bin, FP_BIN_SIZE) == 0) ||
-                (memcmp(e1, peer_bin, FP_BIN_SIZE) == 0 &&
-                 memcmp(e2, my_bin, FP_BIN_SIZE) == 0);
-    if (!pair) return NC_SALT_PKT_WRONG_PAIR;
+    nodus_key_t own, other_key;
+    if (nc_fp_parse(keys->fp, &own) != 0 || nc_fp_parse(peer->fp, &other_key) != 0)
+        return NC_SALT_PKT_LOCAL;
+    bool by_own = memcmp(writer->bytes, own.bytes, NC_HPKE_FP_LEN) == 0;
+    bool by_peer = memcmp(writer->bytes, other_key.bytes, NC_HPKE_FP_LEN) == 0;
+    /* a writer that is neither of the two: not openable, before any
+     * decapsulation */
+    if (!by_own && !by_peer) return NC_SALT_PKT_REFUSED;
 
-    if (salt_agreement_packet_decrypt_salt(data, data_len, my_bin,
-                                           keys->kyber_sk, keys->mlkem_sk,
-                                           salt_out) != 0) {
-        memset(salt_out, 0, NC_SALT_LEN);
-        return NC_SALT_PKT_NO_ENTRY;
+    const uint8_t *other = by_own ? other_key.bytes : own.bytes;
+    uint8_t info[NC_HPKE_INFO_MAX];
+    size_t info_len = nc_hpke_make_info(NC_HPKE_TAG_CSAL, writer->bytes, other, own.bytes, info);
+    const uint8_t *seal = data + NC_HPKE_TAG_BYTES + (by_own ? 0 : NC_SALT_SEAL_LEN);
+    nc_hpke_result_t r = nc_hpke_open(keys->mlkem_sk, seal, NC_SALT_SEAL_LEN, info, info_len,
+                                      salt_out, NC_SALT_LEN);
+    if (r == NC_HPKE_LOCAL) { qgp_secure_memzero(salt_out, NC_SALT_LEN); return NC_SALT_PKT_LOCAL; }
+    if (r != NC_HPKE_OPENED || all_zero(salt_out)) {
+        qgp_secure_memzero(salt_out, NC_SALT_LEN);
+        return NC_SALT_PKT_REFUSED;
     }
     return NC_SALT_PKT_OK;
 }
@@ -112,29 +130,37 @@ int nc_salt_read(const nc_ctx_t *ctx, const nc_peer_t *peer,
     out->read.outcome = NC_FOUND;
 
     /* The native collection loop, salt_agreement_fetch_internal, with the
-     * pair binding of nc_salt_packet_check. An empty body is a withdrawn
-     * entry and counts as nothing. */
+     * pair-bound seals. An empty body is a withdrawn entry and counts as
+     * nothing. */
     uint8_t valid[NC_SALT_MAX_VALID][NC_SALT_LEN];
     size_t n_valid = 0;
     for (size_t i = 0; i < 2 && n_valid < NC_SALT_MAX_VALID; i++) {
         const nc_row_t *v = got[i].outcome == NC_FOUND ? got[i].value : NULL;
         if (!v || v->data_len == 0) continue;
         uint8_t salt[NC_SALT_LEN];
-        nc_salt_pkt_t pk = nc_salt_packet_check(keys, peer, v->data,
+        /* the writer is the record's checked one, never read from the body */
+        nc_salt_pkt_t pk = nc_salt_packet_check(keys, peer, &v->owner_fp, v->data,
                                                 v->data_len, salt);
-        if (pk == NC_SALT_PKT_WRONG_PAIR) out->wrong_pair++;
-        if (pk == NC_SALT_PKT_OK || pk == NC_SALT_PKT_NO_ENTRY)
+        switch (pk) {
+        case NC_SALT_PKT_OK:
             out->authenticated++;
-        if (pk == NC_SALT_PKT_OK) memcpy(valid[n_valid++], salt, NC_SALT_LEN);
-        memset(salt, 0, sizeof(salt));
+            memcpy(valid[n_valid++], salt, NC_SALT_LEN);
+            break;
+        case NC_SALT_PKT_OLD:   out->old_packets++; break;
+        case NC_SALT_PKT_LOCAL: out->local_failure = true; break;
+        default:                out->wrong_pair++; break;
+        }
+        qgp_secure_memzero(salt, sizeof(salt));
     }
     if (out->wrong_pair > 0)
-        QGP_LOG_WARN(LOG_TAG, "%zu salt packet(s) signed for another pair "
+        QGP_LOG_WARN(LOG_TAG, "%zu salt entr(y/ies) did not open for this pair, "
                      "dropped", out->wrong_pair);
     nc_read_clear(&got[0]);
     nc_read_clear(&got[1]);
+    out->old_only = out->old_packets > 0 && n_valid == 0 && out->wrong_pair == 0 &&
+                    !out->local_failure;
 
-    if (n_valid == 0) { memset(valid, 0, sizeof(valid)); return NC_OK; }
+    if (n_valid == 0) return NC_OK;      /* `valid` was never written */
 
     /* Identical salts collapse; distinct salts: lowest SHA3-512 wins
      * (dht_salt_agreement.c :299-342, design §4 D5). */
@@ -151,13 +177,8 @@ int nc_salt_read(const nc_ctx_t *ctx, const nc_peer_t *peer,
     }
     memcpy(out->salt, valid[winner], NC_SALT_LEN);
     out->found = true;
-    memset(valid, 0, sizeof(valid));
+    qgp_secure_memzero(valid, sizeof(valid));
     return NC_OK;
-}
-
-static bool all_zero(const uint8_t *s) {
-    for (size_t i = 0; i < NC_SALT_LEN; i++) if (s[i]) return false;
-    return true;
 }
 
 nc_salt_choice_t nc_salt_choose(const uint8_t *local_or_null,
@@ -206,52 +227,50 @@ int nc_salt_build(const nc_keys_t *keys, const nc_peer_t *peer,
     if (!keys || !peer || !salt || !out || !out_len) return NC_ERR_ARG;
     *out = NULL;
     *out_len = 0;
-    nodus_key_t chk;
-    if (nc_fp_parse(peer->fp, &chk) != 0) return NC_ERR_ARG;
+    nodus_key_t own, other;
+    if (nc_fp_parse(keys->fp, &own) != 0 || nc_fp_parse(peer->fp, &other) != 0) return NC_ERR_ARG;
+    /* without the contact's ML-KEM key nothing can be written for it */
+    if (!peer->has_mlkem || all_zero(salt)) return NC_ERR_ARG;
 
-    uint8_t *packet = malloc(PACKET_TOTAL_SIZE_V2);
-    if (!packet) return NC_ERR_INTERNAL;
-    size_t total = 0;
-    /* v1: NULL ML-KEM keys, as salt_agreement_publish passes (file header). */
-    if (salt_agreement_build_packet(keys->fp, peer->fp, salt,
-                                    keys->kyber_pk, peer->kyber_pk,
-                                    NULL, NULL, keys->id.sk.bytes,
-                                    packet, &total) != 0) {
-        free(packet);
-        return NC_ERR_INTERNAL;
+    uint8_t *body = malloc(NC_SALT_BODY_LEN);
+    if (!body) return NC_ERR_INTERNAL;
+    memcpy(body, NC_HPKE_TAG_CSAL, NC_HPKE_TAG_BYTES);
+    uint8_t info[NC_HPKE_INFO_MAX];
+    /* the seal for the writer, then the seal for the other party */
+    size_t il = nc_hpke_make_info(NC_HPKE_TAG_CSAL, own.bytes, other.bytes, own.bytes, info);
+    int ok = nc_hpke_seal(keys->mlkem_pk, info, il, salt, NC_SALT_LEN, body + NC_HPKE_TAG_BYTES) == 0;
+    il = nc_hpke_make_info(NC_HPKE_TAG_CSAL, own.bytes, other.bytes, other.bytes, info);
+    ok = ok && nc_hpke_seal(peer->mlkem_pk, info, il, salt, NC_SALT_LEN,
+                            body + NC_HPKE_TAG_BYTES + NC_SALT_SEAL_LEN) == 0;
+
+    /* the reader's own steps on the bytes that would be published: the own
+     * seal opens to the same salt */
+    nc_peer_t *self = NULL;
+    uint8_t back[NC_SALT_LEN];
+    if (ok) {
+        self = calloc(1, sizeof(*self));
+        if (self) {
+            memcpy(self->fp, peer->fp, sizeof(self->fp));
+            ok = nc_salt_packet_check(keys, self, &own, body, NC_SALT_BODY_LEN, back) == NC_SALT_PKT_OK &&
+                 memcmp(back, salt, NC_SALT_LEN) == 0;
+        } else ok = 0;
     }
-
-    /* The reader's checks on the bytes that would be published: the data
-     * size the version announces, the signature under this identity, and
-     * this party's entry unwrapping to the same salt. */
-    uint8_t my_fp_bin[FP_BIN_SIZE], back[NC_SALT_LEN];
-    uint16_t version = (uint16_t)((uint16_t)packet[0] << 8 | packet[1]);
-    size_t data_size = salt_agreement_packet_data_size_for_version(version);
-    int ok = data_size == PACKET_DATA_SIZE &&
-             total == data_size + QGP_DSA87_SIGNATURE_BYTES &&
-             salt_agreement_packet_verify_signature(packet, total, data_size,
-                                                    keys->id.pk.bytes, NULL) == 0 &&
-             salt_agreement_fp_hex_to_bin(keys->fp, my_fp_bin) == 0 &&
-             salt_agreement_packet_decrypt_salt(packet, total, my_fp_bin,
-                                                keys->kyber_sk, keys->mlkem_sk,
-                                                back) == 0 &&
-             memcmp(back, salt, NC_SALT_LEN) == 0;
-    memset(back, 0, sizeof(back));
+    qgp_secure_memzero(back, sizeof(back));
+    free(self);
     if (!ok) {
-        QGP_LOG_ERROR(LOG_TAG, "built salt packet does not read back with "
-                      "the codec — not published");
-        free(packet);
+        QGP_LOG_ERROR(LOG_TAG, "built salt record does not read back — not published");
+        free(body);
         return NC_ERR_INTERNAL;
     }
-    *out = packet;
-    *out_len = total;
+    *out = body;
+    *out_len = NC_SALT_BODY_LEN;
     return NC_OK;
 }
 
 void nc_salt_sync_clear(nc_salt_sync_t *s) {
     if (!s) return;
     nc_salt_read_clear(&s->read);
-    memset(s->chosen, 0, sizeof(s->chosen));
+    qgp_secure_memzero(s->chosen, sizeof(s->chosen));
 }
 
 int nc_salt_sync(const nc_ctx_t *ctx, const nc_peer_t *peer,
@@ -264,15 +283,27 @@ int nc_salt_sync(const nc_ctx_t *ctx, const nc_peer_t *peer,
     /* The base of any write is a read made in this same call. */
     int rc = nc_salt_read(ctx, peer, &res->read);
     if (rc != NC_OK) return rc;
-    if (res->read.read.outcome == NC_UNREADABLE ||
-        (res->read.read.outcome == NC_FOUND && !res->read.found)) {
-        /* Could not read, or values exist but none is usable: no write
-         * (S3, S5). The caller keeps its local salt and retries later. */
+    bool no_record = false;      /* treated like "nothing there" (plan 4.8) */
+    if (res->read.read.outcome == NC_UNREADABLE || res->read.local_failure) {
+        /* Could not read, or a local failure: no write (S3, S5). The caller
+         * keeps its local salt and retries later. */
         res->status = NC_SALT_SYNC_WAIT;
         return NC_OK;
     }
+    if (res->read.read.outcome == NC_FOUND && !res->read.found) {
+        /* Entries exist but none opened. Only when every entry with a body is
+         * an old packet and this device has a salt, the record counts as
+         * absent and the own salt is written in the new format; any other
+         * entry that does not open keeps the wait (plan 4.8, Errata E6). */
+        bool local_set = local_or_null && !all_zero(local_or_null);
+        if (!(res->read.old_only && local_set)) {
+            res->status = NC_SALT_SYNC_WAIT;
+            return NC_OK;
+        }
+        no_record = true;
+    }
 
-    const uint8_t *dht = res->read.found ? res->read.salt : NULL;
+    const uint8_t *dht = (!no_record && res->read.found) ? res->read.salt : NULL;
     bool republish = false;
     res->choice = nc_salt_choose(local_or_null, dht, res->chosen, &republish);
     if (!republish) {
@@ -282,6 +313,11 @@ int nc_salt_sync(const nc_ctx_t *ctx, const nc_peer_t *peer,
     if (!dht && !ctx->fresh) {
         /* EMPTY (not proof of absence, design §2.1) for a restored
          * identity: Q1 forbids creating the record. */
+        res->status = NC_SALT_SYNC_WAIT;
+        return NC_OK;
+    }
+    if (!peer->has_mlkem) {
+        /* nothing can be written for a contact without an ML-KEM key */
         res->status = NC_SALT_SYNC_WAIT;
         return NC_OK;
     }

@@ -8,6 +8,7 @@
 #include "ntt.h"
 #include "symmetric.h"
 #include "randombytes.h"
+#include "crypto/utils/qgp_platform.h"  /* qgp_secure_memzero */
 
 /*************************************************
 * Name:        pack_pk
@@ -238,6 +239,11 @@ void indcpa_keypair_derand(uint8_t pk[KYBER_INDCPA_PUBLICKEYBYTES],
 
   pack_sk(sk, &skpv);
   pack_pk(pk, &pkpv, publicseed);
+
+  qgp_secure_memzero(buf, sizeof(buf));
+  qgp_secure_memzero(&e, sizeof(e));
+  qgp_secure_memzero(&pkpv, sizeof(pkpv));
+  qgp_secure_memzero(&skpv, sizeof(skpv));
 }
 
 
@@ -296,6 +302,15 @@ void indcpa_enc(uint8_t c[KYBER_INDCPA_BYTES],
   poly_reduce(&v);
 
   pack_ciphertext(c, &b, &v);
+
+  qgp_secure_memzero(seed, sizeof(seed));
+  qgp_secure_memzero(&sp, sizeof(sp));
+  qgp_secure_memzero(&pkpv, sizeof(pkpv));
+  qgp_secure_memzero(&ep, sizeof(ep));
+  qgp_secure_memzero(&b, sizeof(b));
+  qgp_secure_memzero(&v, sizeof(v));
+  qgp_secure_memzero(&k, sizeof(k));
+  qgp_secure_memzero(&epp, sizeof(epp));
 }
 
 /*************************************************
@@ -329,4 +344,9 @@ void indcpa_dec(uint8_t m[KYBER_INDCPA_MSGBYTES],
   poly_reduce(&mp);
 
   poly_tomsg(m, &mp);
+
+  qgp_secure_memzero(&b, sizeof(b));
+  qgp_secure_memzero(&skpv, sizeof(skpv));
+  qgp_secure_memzero(&v, sizeof(v));
+  qgp_secure_memzero(&mp, sizeof(mp));
 }

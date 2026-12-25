@@ -10,13 +10,43 @@ import { openHistoryStore, databaseNameForVault, STORE_MESSAGES } from '../src/c
 export async function recoveryFixture(root, remoteMode = false) {
   const vectors = (await (await fetch('/test/fixtures/pq-receive.json')).json()).vectors;
   const OLD = '5a'.repeat(32), OFFER = '6b'.repeat(32), OTHER = '7c'.repeat(64), REMOVED = '8d'.repeat(64);
-  const net = { inbox: {}, lists: {}, reads: [], writes: [], outcomes: {}, failAck: false, failSeal: 0, failAfterAck: false, heldAck: null };
+  // `statuses[export]`: { status, stage, arrived } makes the next call of that
+  // request write end with that status instead of 'sent' (once; cleared when
+  // used). `arrived` puts the record into the box anyway (the "not confirmed"
+  // case: it may or may not have arrived). `ownFormat[fp]`: what nc_request_own
+  // answers for a pending request to fp ('new' | 'old' | 'none').
+  // `oldFormat[owner]`: the writers nc_requests_get lists as old-format entries
+  // of that owner's box. `offered[from + '>' + to]`: the salt the last request
+  // from `from` to `to` was written with. `actions`: what the extension window
+  // (remote mode only) sent to the worker session, as { name, fields }.
+  const net = { inbox: {}, lists: {}, reads: [], writes: [], outcomes: {}, failAck: false, failSeal: 0, failAfterAck: false, heldAck: null,
+    statuses: {}, ownFormat: {}, oldFormat: {}, nextOf: {}, offered: {}, ownReads: [], actions: [] };
   const actors = {};
   const time = () => String(Math.floor(Date.now() / 1000));
-  const record = (sender, acceptance = false, salt = OFFER, timestamp = time()) => ({
+  // Every request the fake module writes gets its OWN salt, never zero and
+  // never equal to another: a fixture that handed every request the same salt
+  // could not tell an acceptance of one request from an acceptance of another.
+  let saltCounter = 0;
+  const freshSalt = () => { saltCounter += 1; return saltCounter.toString(16).padStart(2, '0').repeat(32); };
+  // An acceptance names the salt of the request it answers (`answers`); a
+  // request names nothing (null).
+  const record = (sender, acceptance = false, salt = OFFER, timestamp = time(), answers = null) => ({
     sender, acceptance, salt, timestamp, expiry: String(BigInt(timestamp) + 604800n),
     message: acceptance ? CONTACT_ACCEPTED_MSG : 'Synthetic reconnect request',
+    answers: acceptance ? answers : null,
   });
+  // The forced answer of a request write (`net.statuses`), taken once. It is
+  // the module's own shape: { status, stage } ('key' = stopped in the key
+  // lookup, 'store' = the store ended so); `arrived` is the fixture's own flag
+  // and is not part of the answer.
+  const takeForced = name => {
+    const f = net.statuses[name]; delete net.statuses[name];
+    return f ? { status: f.status, stage: f.stage || 'store', arrived: f.arrived === true } : undefined;
+  };
+  const answerOf = f => ({ status: f.status, stage: f.stage });
+  // A write that never left: the key lookup stopped it, or the clock / the
+  // send did. The others (busy from the store, not confirmed) were tried.
+  const stoppedEarly = f => !!f && !f.arrived && (f.stage === 'key' || f.status === 'clock' || f.status === 'not_sent');
   const put = (to, r) => { net.inbox[to] = [...(net.inbox[to] || []).filter(x => x.sender !== r.sender), structuredClone(r)]; };
   for (const [i, label] of ['a', 'b'].entries()) {
     const phrase = vectors[i].phrase;
@@ -49,19 +79,34 @@ export async function recoveryFixture(root, remoteMode = false) {
               fake = { outcome, why: outcome === 'unreadable' ? 'timeout' : 'none', contacts: outcome === 'found' ? structuredClone(net.lists[fp] || []) : [] };
               break;
             }
-            case 'nc_requests_get': fake = { outcome: 'found', requests: structuredClone(net.inbox[fp] || []) }; break;
-            case 'nc_request_new':
-              net.writes.push({ owner: fp, name, args }); put(args[0], record(fp)); fake = { salt: OFFER }; break;
-            case 'nc_request_approve':
+            // `nextOf[fp]`: the box is read only up to that writer (a step of a longer box).
+            case 'nc_requests_get': fake = { outcome: 'found', requests: structuredClone(net.inbox[fp] || []), old_format: [...(net.oldFormat[fp] || [])], next: net.nextOf[fp] ?? null }; break;
+            case 'nc_request_new': {
+              const forced = takeForced(name);
+              if (stoppedEarly(forced)) { fake = answerOf(forced); break; }
+              net.writes.push({ owner: fp, name, args });
+              const salt = freshSalt();
+              if (!forced || forced.arrived) { net.offered[`${fp}>${args[0]}`] = salt; put(args[0], record(fp, false, salt)); }
+              fake = forced ? answerOf(forced) : { status: 'sent', salt };
+              break;
+            }
+            case 'nc_request_approve': {
+              const forced = takeForced(name);
+              if (stoppedEarly(forced)) { fake = answerOf(forced); break; }
               net.writes.push({ owner: fp, name, args });
               if (net.heldAck) await net.heldAck;
               if (net.failAck) throw new Error('Synthetic acknowledgement unavailable');
-              put(args[0], record(fp, true, args[1])); fake = {};
-              if (net.failAfterAck) { net.failAfterAck = false; net.failSeal = 1; }
+              if (!forced || forced.arrived) put(args[0], record(fp, true, args[1], time(), args[2]));
+              fake = forced ? answerOf(forced) : { status: 'sent' };
+              if (net.failAfterAck && !forced) { net.failAfterAck = false; net.failSeal = 1; }
               break;
+            }
             case 'nc_request_withdraw':
               net.writes.push({ owner: fp, name, args });
-              net.inbox[args[0]] = (net.inbox[args[0]] || []).filter(x => x.sender !== fp); fake = {}; break;
+              net.inbox[args[0]] = (net.inbox[args[0]] || []).filter(x => x.sender !== fp); fake = { status: 'sent' }; break;
+            case 'nc_request_own':
+              net.ownReads.push({ owner: fp, to: args[0] });
+              fake = { outcome: 'found', why: 'none', format: net.ownFormat[args[0]] || 'new' }; break;
             case 'nc_contacts_add': {
               net.writes.push({ owner: fp, name, args });
               const contacts = net.lists[fp] ||= [];
@@ -124,6 +169,8 @@ export async function recoveryFixture(root, remoteMode = false) {
     x.session = session;
     if (label === 'b') {
       view = remoteMode ? createMessagesSession({ remote: async (name, fields) => {
+        // What the extension window sends to the worker, as it sends it.
+        net.actions.push({ name, fields: structuredClone(fields) });
         try { return await session.action(name, fields); } finally { view.applySnapshot(session.snapshot()); }
       } }) : session;
       view.mountMessages(root);
@@ -138,9 +185,16 @@ export async function recoveryFixture(root, remoteMode = false) {
       return values.map(r => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, ArrayBuffer.isView(v) ? [...v] : v instanceof ArrayBuffer ? [...new Uint8Array(v)] : v])));
     } finally { db.close(); }
   }
-  return { actors, net, OLD, OFFER, OTHER, REMOVED, record, put, open, messageBytes,
+  return { actors, net, OLD, OFFER, OTHER, REMOVED, record, put, freshSalt, open, messageBytes,
     state: label => actors[label].session.snapshot(),
     action: (label, name, input) => actors[label].session.action(name, input),
+    // Pressing Accept / Reconnect: the action carries the time of the request the
+    // screen shows (plan 4.4 rule 5; a missing time is refused), here the time of
+    // the request the session holds for that person.
+    press(label, fp) {
+      const shown = actors[label].session.snapshot().requests.find(x => x.sender === fp);
+      return actors[label].session.action('contactAccept', { fp, timestamp: shown?.timestamp });
+    },
     requests: () => view.messagesNavigate('requests'),
     async stored(label) { actors[label].session.close(); return withStore(label, s => structuredClone(s.state)); },
     close() { view?.close(); for (const x of Object.values(actors)) { x.session?.close(); x.mod.lock(); } },

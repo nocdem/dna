@@ -163,6 +163,10 @@ typedef struct {
      * page's clock at the start of every export (nc_wasm.c nc_begin). 0 is
      * refused (NC_ERR_ARG) wherever a time is written: never a 0 stamp. */
     uint64_t            now;
+    /* nc_memory_failures() at the start of this call (nc_memory.h). nc_put
+     * stores nothing when it has grown since: what was built meanwhile may be
+     * short. 0 where no failure is reported. */
+    unsigned long       mem_failures;
 } nc_ctx_t;
 
 /* Library return codes (negative) — distinct from the node's NODUS_ERR_*. */
@@ -200,8 +204,10 @@ typedef enum {
     NC_WHY_LOOKUP_CUT,    /* UNAVAILABLE with the reason lookup cut            */
     NC_WHY_EXPIRED_HERE,  /* every record of the answer had expired by THIS
                            * device's clock: neither EMPTY nor "absent"        */
-    NC_WHY_STALE_COPY     /* the own profile came back with a sequence number
+    NC_WHY_STALE_COPY,    /* the own profile came back with a sequence number
                            * lower than the one this device has seen (4.10)   */
+    NC_WHY_LOCAL          /* this device ran out of memory while checking the
+                           * content: says nothing about the record            */
 } nc_why_t;
 
 const char *nc_why_str(nc_why_t why);
@@ -425,7 +431,9 @@ typedef struct {
  * number of the checked record this change was made on), and the highest
  * number this library signed for the key + 1 (ctx->seqmem). `end` is signed
  * as given. No STALE handling: that is nc_put_blind's, or the caller's when
- * it must apply its change to the newer version. Returns res->rc.
+ * it must apply its change to the newer version. Returns res->rc;
+ * NC_ERR_INTERNAL, with nothing sent, when memory was lost since the call
+ * began (ctx->mem_failures): `body` may then be short.
  */
 int nc_put(const nc_ctx_t *ctx, const nc_addr_t *a, const uint8_t *body,
            size_t body_len, uint64_t end, uint64_t base_seq, nc_put_t *res);
@@ -468,6 +476,23 @@ typedef struct {
     bool    has_mlkem;
 } nc_peer_t;
 
+/* The verified profiles a session holds in memory: 64 people. One more pushes
+ * out the oldest place (round robin); a person pushed out is not found, and a
+ * call that needs the keys reads the profile again (nc_request_send,
+ * nc_request_accept). All zero is an empty memory. */
+#define NC_PEERS_MAX 64
+typedef struct {
+    nc_peer_t p[NC_PEERS_MAX];
+    int       n;                       /* places in use                       */
+    int       next;                    /* the place the next new person takes
+                                        * once all are in use                 */
+} nc_peers_t;
+
+/** The held person `fp`, or NULL. Valid until the next store. */
+const nc_peer_t *nc_peers_find(const nc_peers_t *m, const char *fp);
+/** Keeps `p`; a person already held is replaced in place. */
+void nc_peers_store(nc_peers_t *m, const nc_peer_t *p);
+
 /* ── R1: profile (Anchor record "<fp>:profile") ────────────────────── */
 
 /**
@@ -493,7 +518,8 @@ void nc_profile_read(const nc_ctx_t *ctx, const char *fp, nc_read_t *raw,
  * FOUND read — the app's profile cache, profile_cache.h:40): decode,
  * ML-DSA-87 signature, SHA3-512(dilithium_pubkey) == fp. 0 = passed
  * (*identity_out set when non-NULL, `peer_out` filled when non-NULL),
- * -1 = refused (nothing set). No network.
+ * -1 = refused, NC_ERR_INTERNAL = out of memory on this device, which says
+ * nothing about the record. Nothing is set on either. No network.
  */
 int nc_profile_check(const char *fp, const uint8_t *data, size_t len,
                      dna_unified_identity_t **identity_out,
@@ -548,74 +574,177 @@ int nc_profile_publish(const nc_ctx_t *ctx, const char *patch_json,
 
 /* ── R2: contact requests ("<fp>:requests") ────────────────────────── */
 
+/* The body of an entry in a request box (plan 5.2, 5.3): HPKE (nc_hpke.h) of
+ * a constant 329-byte plaintext, 1,929 bytes in all.
+ *   0    16    tag "NDS.CREQ.v3"
+ *   16   1568  enc: the ML-KEM-1024 ciphertext
+ *   1584 329   encrypted plaintext
+ *   1913 16    GCM tag
+ * info = tag || sender_fp || recipient_fp (the 64 raw bytes of each), 144
+ * bytes; sender_fp is the checked writer of the record, never read from the
+ * body. The plaintext:
+ *   0    1     kind: 0x01 request, 0x02 acceptance, nothing else
+ *   1    8     time, Unix seconds, big-endian, not 0
+ *   9    32    salt, not all zero (request: the offered salt; acceptance:
+ *              the salt the pair will use)
+ *   41   32    answered salt: kind 1 all zero; kind 2 the salt offered in
+ *              the request that is answered, not all zero
+ *   73   1     note length n, 0..255; kind 2: 0
+ *   74   255   note: bytes 0..n-1 valid UTF-8 without a zero byte, every
+ *              byte from n on is 0 */
+#define NC_REQ_KIND_REQUEST   0x01
+#define NC_REQ_KIND_ACCEPT    0x02
+#define NC_REQ_BODY_LEN       1929
+#define NC_REQ_PLAIN_LEN      329
+#define NC_NOTE_MAX           255
+/* The old format's lengths (version 1 without salt, version 2 with salt),
+ * first bytes "DNAR" (plan 5.5). */
+#define NC_REQ_OLD_LEN_V1     7691
+#define NC_REQ_OLD_LEN_V2     7723
+
 /**
- * Build one signed contact request for `recipient_fp` exactly as
- * dht_send_contact_request (dht_contact_request.c:43-229) does: magic DNAR,
- * v2 when `salt` != NULL (v1 otherwise), timestamp = `now` (unix seconds,
- * the caller's; 0 -> NC_ERR_ARG), expiry = now +
- * DHT_CONTACT_REQUEST_DEFAULT_TTL, sender_name empty (the web registers no
- * name), message (<= 255 bytes, NULL = empty), ML-DSA-87 over the signing
- * preimage. Before return, the final bytes are checked with the codec's
- * dht_deserialize_contact_request and the codec verify's steps except the
- * expiry comparison, which reads the wall clock: the builder set expiry =
- * now + TTL itself. The inbox read still runs dht_verify_contact_request.
+ * Build one request body (kind NC_REQ_KIND_REQUEST: `answers` NULL) or
+ * acceptance body (NC_REQ_KIND_ACCEPT: `note` NULL, `answers` = the salt
+ * of the request answered) from the own keys to `recipient_fp`, sealed to
+ * `recipient_mlkem_pk`. `note` is a C string: valid UTF-8, at most 255 bytes
+ * (NULL = empty). `now` is the caller's clock, 0 -> NC_ERR_ARG. The salt (and
+ * the answered salt) must not be all zero. *out is malloc'd, 1,929 bytes.
+ * NC_OK, NC_ERR_ARG or NC_ERR_INTERNAL.
  */
 int nc_request_build(const nc_keys_t *keys, const char *recipient_fp,
-                     const char *message, const uint8_t *salt, uint64_t now,
+                     const uint8_t recipient_mlkem_pk[QGP_MLKEM1024_PUBLICKEYBYTES],
+                     uint8_t kind, const char *note, const uint8_t salt[NC_SALT_LEN],
+                     const uint8_t *answers, uint64_t now,
                      uint8_t **out, size_t *out_len);
+
+#ifdef NC_HPKE_TEST
+/* Test builds only: seal a plaintext of the caller's (it may break a rule of
+ * 5.3) with the real framing, tag and info. 0 / -1. */
+int nc_request_test_seal_plain(const nc_keys_t *keys, const char *recipient_fp,
+                               const uint8_t recipient_mlkem_pk[QGP_MLKEM1024_PUBLICKEYBYTES],
+                               const uint8_t plain[NC_REQ_PLAIN_LEN], uint8_t **out);
+#endif
 
 /* The return of every write below (request, accept, cancel, outbox,
  * acknowledgement, salt, group): NC_OK when the store ended STORED (for a
  * withdrawal also when there was nothing to withdraw); NC_ERR_NOT_STORED when
  * the node answered but not STORED (NOT STORED, REFUSED, STALE after its one
  * retry); else the client's return (a node error code, NODUS_ERR_TIMEOUT, -1
- * nothing sent) or NC_ERR_*. `put` (nullable) always says what happened. */
+ * nothing sent) or NC_ERR_*. `put` (nullable) always says what happened.
+ * The three request calls below return NC_OK for every decided status and
+ * say what happened in nc_req_result_t. */
 #define NC_ERR_NOT_STORED  -5
 
-/** Build + store into the OPEN request box of `recipient_fp` (plan 7.3): the
- *  entry ends 7 days from now, as today. */
-int nc_request_send(const nc_ctx_t *ctx, const char *recipient_fp,
-                    const char *message, const uint8_t *salt, nc_put_t *put);
+/* What a request call did (plan 4.2, 4.4). */
+typedef enum {
+    NC_REQ_SENT = 0,       /* the store ended STORED (a withdrawal: done or nothing to do) */
+    NC_REQ_NO_KEY,         /* no usable ML-KEM key for the person; nothing written          */
+    NC_REQ_BUSY,           /* the network is busy (key read or store); nothing is known to be stored */
+    NC_REQ_UNREADABLE,     /* the key (or the box) could not be read; nothing written       */
+    NC_REQ_CLOCK,          /* refused: the end time is too far ahead (clock of this device)  */
+    NC_REQ_NOT_SENT,       /* nothing left this device                                       */
+    NC_REQ_NOT_CONFIRMED   /* the network did not confirm; it may or may not have arrived   */
+} nc_req_status_t;
 
-/** ACCEPT (design §6.4 F3): the reciprocal request the frozen app sends on
- *  approve — message NC_CONTACT_ACCEPTED_MSG, the requester's salt echoed
- *  (NULL when the request carried none -> v1), dna_engine_contacts.c
- *  :690-751. */
-int nc_request_accept(const nc_ctx_t *ctx, const char *requester_fp,
-                      const uint8_t *salt_or_null, nc_put_t *put);
-
-/** WITHDRAW the own request in `recipient_fp`'s box: an empty body with the
- *  same end time as the entry it withdraws (plan 4.7); the entry is read
- *  first. Nothing there (EMPTY) is success; an unreadable box writes nothing
- *  (NC_ERR_UNREADABLE). The app calls it after an auto-approve
- *  (dna_engine_contacts.c:580). */
-int nc_request_cancel(const nc_ctx_t *ctx, const char *recipient_fp,
-                      nc_put_t *put);
+const char *nc_req_status_str(nc_req_status_t s);   /* "sent", "no_key", ... */
 
 typedef struct {
-    char     sender_fp[NC_FP_HEX_LEN + 1];
-    char     sender_name[64];   /* SELF-ASSERTED: never shown as a name (G9) */
-    char     message[256];
+    nc_req_status_t status;
+    bool            looked_up;   /* the profile was read in this call (the key was not held) */
+    nc_outcome_t    key_outcome; /* that read: FOUND / EMPTY / UNREADABLE (looked_up only)  */
+    nc_why_t        key_why;     /* ... and why, when UNREADABLE                            */
+    bool            peer_valid;  /* `peer` holds a verified profile read in this call       */
+    nc_peer_t       peer;        /* the caller may keep it for the next call                */
+    bool            nothing;     /* a withdrawal found nothing to withdraw                  */
+    bool            store_tried; /* a write was attempted: busy then means "uncertain", not "nothing sent" */
+    nc_put_t        put;         /* the store, if one was made                              */
+} nc_req_result_t;
+
+/**
+ * The recipient's ML-KEM key: a held peer with a key is enough (it is derived
+ * from the person's words and verified when it was read); otherwise the
+ * profile is read once, in this call (plan 4.2 step 2, table). Fills
+ * res->status NC_REQ_NO_KEY / NC_REQ_BUSY / NC_REQ_UNREADABLE and the read
+ * fields when no key results; returns true when `*pk_out` points at a key.
+ */
+bool nc_request_key(const nc_ctx_t *ctx, const char *fp, const nc_peer_t *held_or_null,
+                    nc_req_result_t *res, const uint8_t **pk_out);
+
+/** SEND (plan 4.2): validate, find the recipient's key, build, store into the
+ *  OPEN request box of `recipient_fp` (the entry ends 7 days from now).
+ *  NC_ERR_ARG for bad input (fingerprint, note, salt): nothing read, nothing
+ *  written. */
+int nc_request_send(const nc_ctx_t *ctx, const char *recipient_fp, const char *note,
+                    const uint8_t salt[NC_SALT_LEN], const nc_peer_t *held_or_null,
+                    nc_req_result_t *res);
+
+/** ACCEPT (plan 4.4): the acceptance for the request of `requester_fp`:
+ *  `salt` is the salt the pair will use, `answers` the salt the request
+ *  offered. Both mandatory and not all zero. */
+int nc_request_accept(const nc_ctx_t *ctx, const char *requester_fp,
+                      const uint8_t salt[NC_SALT_LEN], const uint8_t answers[NC_SALT_LEN],
+                      const nc_peer_t *held_or_null, nc_req_result_t *res);
+
+/** WITHDRAW the own request in `recipient_fp`'s box: an empty body with the
+ *  same end time as the entry it withdraws (plan 4.6); the entry is read
+ *  first. Nothing there (EMPTY) is success with res->nothing; an unreadable
+ *  box writes nothing (status NC_REQ_UNREADABLE). */
+int nc_request_cancel(const nc_ctx_t *ctx, const char *recipient_fp, nc_req_result_t *res);
+
+typedef struct {
+    nc_read_t read;          /* the read of the own entry in that box            */
+    bool      present;       /* an entry with a body is there                    */
+    bool      old_format;    /* ... and it has the old format (plan 4.7)         */
+} nc_req_own_t;
+
+/** The own entry in `recipient_fp`'s box, one read (the read a withdrawal
+ *  makes): whether it has the old format. Clear with nc_req_own_clear. */
+int nc_request_own_read(const nc_ctx_t *ctx, const char *recipient_fp, nc_req_own_t *out);
+void nc_req_own_clear(nc_req_own_t *o);
+
+typedef struct {
+    char     sender_fp[NC_FP_HEX_LEN + 1];   /* the record's checked writer      */
+    char     sender_name[64];   /* always empty: the web sends no name (G9)       */
+    char     message[256];      /* the note; NC_CONTACT_ACCEPTED_MSG for kind 2   */
     uint64_t timestamp;
-    uint64_t expiry;
-    bool     has_salt;
+    uint64_t expiry;            /* the record's end time                          */
+    bool     has_salt;          /* always true for an opened body                 */
     uint8_t  salt[NC_SALT_LEN];
-    bool     is_acceptance;     /* message == NC_CONTACT_ACCEPTED_MSG. An
-                                 * acceptance may be auto-approved ONLY when
-                                 * this identity has a pending outgoing
-                                 * request to sender_fp (HIGH-7 rule,
-                                 * dna_engine_contacts.c:555-562) — the
-                                 * caller holds that state.                   */
+    bool     has_answers;       /* kind 2                                         */
+    uint8_t  answers[NC_SALT_LEN];
+    bool     is_acceptance;     /* kind 2. An acceptance completes a pending
+                                 * request only when `answers` equals the salt
+                                 * saved with it (plan 4.4, rule 1)              */
 } nc_request_t;
+
+/* How one box entry reads (plan 4.3, 5.4). */
+typedef enum {
+    NC_REQ_OPEN_OK = 0,
+    NC_REQ_OPEN_WITHDRAWN,   /* empty body                                       */
+    NC_REQ_OPEN_OLD,         /* old format: counted, never opened                */
+    NC_REQ_OPEN_REFUSED,     /* wrong length or tag, or the integrity check failed */
+    NC_REQ_OPEN_BAD_RULE,    /* it opened; a rule of 5.3 is broken               */
+    NC_REQ_OPEN_LOCAL        /* local failure: never "a bad request"             */
+} nc_req_open_t;
+
+/** One entry of the own box, `writer` = the record's checked writer. */
+nc_req_open_t nc_request_open(const nc_keys_t *keys, const nodus_key_t *writer,
+                              const uint8_t *body, size_t len, nc_request_t *out);
+
+typedef struct { char fp[NC_FP_HEX_LEN + 1]; } nc_old_sender_t;
 
 typedef struct {
     nc_open_t      read;         /* how the paged read of the box ended      */
     nc_request_t  *items;
     size_t         count;
-    size_t         bad_request;  /* dropped: codec decode / verify / expiry,
-                                  * or the writer of the entry is not the
-                                  * sender named in it                       */
+    size_t         bad_request;  /* dropped: wrong length or tag, integrity
+                                  * check failed, or a rule of 5.3 broken
+                                  * (the reader does not say which)          */
     size_t         cancelled;    /* withdrawn entries (empty body) skipped   */
+    size_t         old_format;   /* entries in the old format, not opened    */
+    nc_old_sender_t *old_senders;/* their writers, each once; every one of the
+                                  * step (at most NC_READ_MAX_PAGES pages)  */
+    size_t         n_old_senders;
 } nc_requests_t;
 
 void nc_requests_clear(nc_requests_t *r);
@@ -635,39 +764,65 @@ int  nc_requests_fetch_from(const nc_ctx_t *ctx, const nodus_key_t *after,
 
 /* ── R3: per-contact salt agreement (read, reconcile, gated publish) ── */
 
+/* The body of the salt agreement record (plan 4.8, 5.6): always 3,248 bytes,
+ * two independent HPKE seals (nc_hpke.h) of the 32-byte salt, one for the
+ * writer, one for the other party.
+ *   0     16    tag "NDS.CSAL.v3"
+ *   16    1568  enc of the seal for the writer
+ *   1584  32    encrypted salt, for the writer
+ *   1616  16    GCM tag
+ *   1632  1568  enc of the seal for the other party
+ *   3200  32    encrypted salt, for the other party
+ *   3232  16    GCM tag
+ * info = tag || writer_fp || other_fp || for_fp, 208 bytes (the 64 raw bytes
+ * of each; for_fp is the party the seal is for). The writer is the record's
+ * checked writer; the pair is the reader's own account and the contact; the
+ * body names nobody. The record's own signature covers label, writer and body.
+ * The old packet (version 1 or 2, first bytes 00 01 / 00 02, data sizes 3,386
+ * and 3,388 plus a signature) is recognised, never opened. */
+#define NC_SALT_BODY_LEN     3248
+#define NC_SALT_SEAL_LEN     1616    /* enc + 32 + tag */
+#define NC_SALT_OLD_DATA_V1  3386
+#define NC_SALT_OLD_DATA_V2  3388
+
 typedef struct {
     nc_read_t     read;          /* the outcome of both parties' entries     */
-    bool          found;         /* >= 1 authenticated, decryptable salt    */
+    bool          found;         /* >= 1 entry opened                        */
     uint8_t       salt[NC_SALT_LEN];
-    size_t        authenticated; /* packets whose signature verified AND whose
-                                  * two entries are exactly {me, peer}      */
-    size_t        wrong_pair;    /* dropped: signature verified, but the
-                                  * packet names another pair (a packet
-                                  * signed for (me, Y) replayed at the
-                                  * (me, peer) key)                         */
+    size_t        authenticated; /* entries that opened (not all zero)       */
+    size_t        wrong_pair;    /* entries that were there but did not open
+                                  * for this pair (the seal was refused, or
+                                  * the length or tag is wrong): dropped. A
+                                  * wrap copied from another pair's record
+                                  * lands here                               */
+    size_t        old_packets;   /* entries in the old format, not opened    */
+    bool          old_only;      /* nothing opened and every entry with a body
+                                  * is an old packet                         */
+    bool          local_failure; /* memory, crypto library or the own key's
+                                  * check: the read decides nothing           */
 } nc_salt_read_t;
 
 typedef enum {
-    NC_SALT_PKT_OK         = 0,  /* salt_out holds this party's salt        */
-    NC_SALT_PKT_BAD_SIZE   = 1,  /* unknown version / shorter than it says  */
-    NC_SALT_PKT_BAD_SIG    = 2,  /* signed by neither party                 */
-    NC_SALT_PKT_WRONG_PAIR = 3,  /* entries are not exactly {me, peer}      */
-    NC_SALT_PKT_NO_ENTRY   = 4   /* this party's entry did not unwrap       */
+    NC_SALT_PKT_OK       = 0,  /* salt_out holds this party's salt          */
+    NC_SALT_PKT_BAD_SIZE = 1,  /* neither the new format nor an old packet  */
+    NC_SALT_PKT_REFUSED  = 2,  /* did not open for this pair: the integrity
+                                * check failed, the salt is all zero, or the
+                                * writer is neither of the two              */
+    NC_SALT_PKT_OLD      = 3,  /* an old packet: recognised, never opened   */
+    NC_SALT_PKT_LOCAL    = 4   /* local failure                             */
 } nc_salt_pkt_t;
 
 /**
- * One salt packet, checked in this order (PURE, no I/O): version peek ->
- * salt_agreement_packet_data_size_for_version; signature under either
- * party's ML-DSA-87 key (salt_agreement_packet_verify_signature); the two
- * entry fingerprints (salt_agreement_packet_entry_fps) equal {me, peer} as
- * a set — any order, the native reader never required one; then this
- * party's entry unwraps (salt_agreement_packet_decrypt_salt). The pair
- * check is the web's addition: the native reader accepts any packet signed
- * by either party whose own entry decrypts, so a peer could republish a
- * packet this identity signed for someone else and pin the salt of that
- * other conversation onto this one.
+ * One agreement body written by `writer` (the record's checked writer: this
+ * identity or the contact, anyone else is REFUSED before any decapsulation),
+ * read by `keys` about the contact `peer`. PURE, no I/O. Order: old packet
+ * (E6: the version bytes and at least that version's data size) -> the new
+ * format (length and tag) -> the own seal (the first if the writer is the
+ * reader, else the second) opened with info (tag, writer, other, own) -> a
+ * salt that is not all zero.
  */
 nc_salt_pkt_t nc_salt_packet_check(const nc_keys_t *keys, const nc_peer_t *peer,
+                                   const nodus_key_t *writer,
                                    const uint8_t *data, size_t data_len,
                                    uint8_t salt_out[NC_SALT_LEN]);
 
@@ -679,8 +834,9 @@ nc_salt_pkt_t nc_salt_packet_check(const nc_keys_t *keys, const nc_peer_t *peer,
  * (dht_salt_agreement.c salt_agreement_fetch_internal :217-349): identical
  * salts collapse, else the lowest SHA3-512 wins. read.outcome: UNREADABLE
  * when either read could not be made; EMPTY when both said "nothing"; FOUND
- * otherwise. `found` false is NOT "no agreement exists" (F5) — no publish
- * follows.
+ * otherwise. `found` false is NOT "no agreement exists" (F5): no publish
+ * follows, except when `old_only` is set and this device has a salt of its
+ * own (nc_salt_sync; plan 4.8, Errata E6).
  */
 int nc_salt_read(const nc_ctx_t *ctx, const nc_peer_t *peer,
                  nc_salt_read_t *out);
@@ -703,12 +859,11 @@ nc_salt_choice_t nc_salt_choose(const uint8_t *local_or_null,
                                 bool *republish_wanted);
 
 /**
- * The packet the app publishes for (this identity, peer, salt):
- * salt_agreement_build_packet, v1 (round-3 Kyber for both parties, NULL
- * ML-KEM keys as salt_agreement_publish passes), signed with this
- * identity's ML-DSA-87 key. Before it is returned the bytes are read back
- * with the codec's own parse: announced data size, signature under this
- * identity, this party's entry unwraps to `salt`. *out malloc'd.
+ * The agreement body of this identity for (peer, salt), 3,248 bytes (see the
+ * table above): two seals, the first for this identity, the second for the
+ * peer's ML-KEM-1024 key (peer->has_mlkem required, else NC_ERR_ARG). Before
+ * it is returned the first seal is opened with the reader's own steps and
+ * must give `salt`. *out malloc'd.
  */
 int nc_salt_build(const nc_keys_t *keys, const nc_peer_t *peer,
                   const uint8_t salt[NC_SALT_LEN],
@@ -717,16 +872,23 @@ int nc_salt_build(const nc_keys_t *keys, const nc_peer_t *peer,
 typedef enum {
     NC_SALT_SYNC_NOTHING_TO_WRITE = 0, /* read decided, no publish wanted     */
     NC_SALT_SYNC_PUBLISHED        = 1, /* the winner was published           */
-    NC_SALT_SYNC_WAIT             = 2, /* UNREADABLE; FOUND without a usable
-                                        * salt; or EMPTY for a restored
-                                        * identity (Q1): nothing written      */
+    NC_SALT_SYNC_WAIT             = 2, /* UNREADABLE or a local failure; FOUND
+                                        * without a usable salt, unless only
+                                        * old packets are there and the own salt
+                                        * is set; nothing there for a restored
+                                        * identity (Q1); or a write is wanted
+                                        * and the contact has no ML-KEM key:
+                                        * nothing written                     */
     NC_SALT_SYNC_FAILED           = 3  /* the store did not end STORED (put)  */
 } nc_salt_sync_status_t;
 
 typedef struct {
     nc_salt_sync_status_t status;
     nc_salt_read_t        read;        /* the read that decided               */
-    nc_salt_choice_t      choice;      /* NONE when status is WAIT            */
+    nc_salt_choice_t      choice;      /* what nc_salt_choose said; NONE when
+                                        * the read ended the call before it.
+                                        * WAIT with a choice: the winner is
+                                        * known and could not be written      */
     uint8_t               chosen[NC_SALT_LEN]; /* the salt to keep locally    */
     nc_put_t              put;         /* the store, if one was made          */
 } nc_salt_sync_t;
@@ -735,11 +897,17 @@ void nc_salt_sync_clear(nc_salt_sync_t *s);
 
 /**
  * R3 with its write: nc_salt_read in the same call, then
- *   UNREADABLE, or FOUND without a usable salt        -> WAIT, no write;
+ *   UNREADABLE, or a local failure while opening       -> WAIT, no write;
+ *   (any other local failure, memory lost while the read or the new entry is
+ *    built included: the call answers its error, nothing is written)
+ *   FOUND, every entry with a body an old packet, and
+ *     `local` set                                      -> as EMPTY below;
+ *   FOUND without a usable salt otherwise              -> WAIT, no write;
  *   nc_salt_choose(local, dht) wants no publish        -> NOTHING_TO_WRITE;
  *   publish wanted with a DHT salt (mismatch)          -> publish the winner;
  *   publish wanted, EMPTY (local only): ctx->fresh     -> publish local,
- *                                       restored       -> WAIT (Q1).
+ *                                       restored       -> WAIT (Q1);
+ *   publish wanted, the contact has no ML-KEM key      -> WAIT, no write.
  * Publish = nc_salt_build + one store of the own OPEN entry (nc_put_blind),
  * ending 30 days minus 1 hour from now (L9). `local_or_null` all-zero
  * counts as unset (salt_agreement_verify). The caller stores `chosen`

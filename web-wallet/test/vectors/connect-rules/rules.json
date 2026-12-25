@@ -487,6 +487,11 @@
  {
   "rule": "acceptedSalt",
   "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"2222222222222222222222222222222222222222222222222222222222222222\"}}",
+  "expect": "\"2222222222222222222222222222222222222222222222222222222222222222\""
+ },
+ {
+  "rule": "acceptedSalt",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}",
   "expect": "\"1111111111111111111111111111111111111111111111111111111111111111\""
  },
  {
@@ -511,6 +516,21 @@
  },
  {
   "rule": "acceptedSalt",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}}",
+  "expect": "\"1111111111111111111111111111111111111111111111111111111111111111\""
+ },
+ {
+  "rule": "acceptedSalt",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":null}}",
+  "expect": "\"1111111111111111111111111111111111111111111111111111111111111111\""
+ },
+ {
+  "rule": "acceptedSalt",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"\"}}",
+  "expect": "\"1111111111111111111111111111111111111111111111111111111111111111\""
+ },
+ {
+  "rule": "acceptedSalt",
   "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":null},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}}",
   "expect": "null"
  },
@@ -522,7 +542,7 @@
  {
   "rule": "acceptedSalt",
   "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"request\":null}",
-  "expect": "\"1111111111111111111111111111111111111111111111111111111111111111\""
+  "expect": "{\"error\":\"TypeError\"}"
  },
  {
   "rule": "acceptedSalt",
@@ -532,7 +552,7 @@
  {
   "rule": "acceptedSalt",
   "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":true},\"request\":{\"salt\":5}}",
-  "expect": "true"
+  "expect": "5"
  },
  {
   "rule": "acceptedSalt",
@@ -541,13 +561,163 @@
  },
  {
   "rule": "acceptedSalt",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"2222222222222222222222222222222222222222222222222222222222222222\"}}",
+  "expect": "\"2222222222222222222222222222222222222222222222222222222222222222\""
+ },
+ {
+  "rule": "acceptedSalt",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}",
+  "expect": "\"0000000000000000000000000000000000000000000000000000000000000000\""
+ },
+ {
+  "rule": "acceptedSalt",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}}",
+  "expect": "\"0000000000000000000000000000000000000000000000000000000000000000\""
+ },
+ {
+  "rule": "acceptedSalt",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}",
+  "expect": "\"0000000000000000000000000000000000000000000000000000000000000000\""
+ },
+ {
+  "rule": "acceptedSalt",
   "args": "{\"mine\":{\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}",
-  "expect": "\"1111111111111111111111111111111111111111111111111111111111111111\""
+  "expect": "{\"error\":\"TypeError\"}"
  },
  {
   "rule": "acceptedSalt",
   "args": "{}",
   "expect": "{\"error\":\"TypeError\"}"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"at\":\"5\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}",
+  "expect": "true"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"at\":\"5\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"salt\":\"2222222222222222222222222222222222222222222222222222222222222222\"}}",
+  "expect": "true"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"2222222222222222222222222222222222222222222222222222222222222222\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":null}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":null},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":null}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"abababababababababababababababababababababababababababababababab\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"abababababababababababababababababababababababababababababababab\"}}",
+  "expect": "true"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"abababababababababababababababababababababababababababababababab\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"11111111111111111111111111111111111111111111111111111111111111\"},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"11111111111111111111111111111111111111111111111111111111111111\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":true},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":true}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":5},\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":5}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":null,\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"},\"request\":null}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":\"x\",\"request\":{\"sender\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"answers\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{\"mine\":{\"salt\":\"1111111111111111111111111111111111111111111111111111111111111111\"}}",
+  "expect": "false"
+ },
+ {
+  "rule": "responseAnswers",
+  "args": "{}",
+  "expect": "false"
  },
  {
   "rule": "isDelivered",
@@ -2106,38 +2276,38 @@
  },
  {
   "rule": "mergeListedContacts",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}},\"entries\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\"},{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\"},{\"fp\":\"11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111\"},{\"fp\":\"bad\"},null],\"ownFp\":\"11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111\"}",
-  "expect": "{\"result\":true,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\",\"listed\":true},{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}}}"
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}},\"entries\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\"},{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\"},{\"fp\":\"11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111\"},{\"fp\":\"bad\"},null],\"ownFp\":\"11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111\"}",
+  "expect": "{\"result\":true,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\",\"listed\":true},{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}}}"
  },
  {
   "rule": "mergeListedContacts",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\",\"listed\":true},{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}},\"entries\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\"},{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\"}],\"ownFp\":\"11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111\"}",
-  "expect": "{\"result\":false,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\",\"listed\":true},{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}}}"
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\",\"listed\":true},{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}},\"entries\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\"},{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\"}],\"ownFp\":\"11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111\"}",
+  "expect": "{\"result\":false,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\",\"listed\":true},{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}}}"
  },
  {
   "rule": "removeContact",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\",\"listed\":true},{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":{\"id\":\"p00000000000000000001\",\"at\":\"1\",\"name\":\"\"}},\"dmSync\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"100\"},\"chainNames\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":{\"name\":\"alice\",\"at\":\"1\"}},\"chainNoName\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"1790000000\"},\"vaults\":{},\"groups\":{},\"seenOwn\":{}},\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"}",
-  "expect": "{\"result\":true,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}}}"
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\",\"listed\":true},{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":{\"id\":\"p00000000000000000001\",\"at\":\"1\",\"name\":\"\"}},\"dmSync\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"100\"},\"chainNames\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":{\"name\":\"alice\",\"at\":\"1\"}},\"chainNoName\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"1790000000\"},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}},\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"}",
+  "expect": "{\"result\":true,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}}}"
  },
  {
   "rule": "removeContact",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}},\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"}",
-  "expect": "{\"result\":false,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}}}"
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}},\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"}",
+  "expect": "{\"result\":false,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}}}"
  },
  {
   "rule": "mergeListedContacts",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}},\"entries\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\"},{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\"},{\"fp\":\"44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444\"}],\"ownFp\":\"11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111\"}",
-  "expect": "{\"result\":true,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true},{\"fp\":\"44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}}}"
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}},\"entries\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\"},{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\"},{\"fp\":\"44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444\"}],\"ownFp\":\"11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111\"}",
+  "expect": "{\"result\":true,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true},{\"fp\":\"44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}}}"
  },
  {
   "rule": "unremoveContact",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true},{\"fp\":\"44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}},\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"}",
-  "expect": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true},{\"fp\":\"44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}}}"
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true},{\"fp\":\"44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}},\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\"}",
+  "expect": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true},{\"fp\":\"44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}}}"
  },
  {
   "rule": "mergeListedContacts",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true},{\"fp\":\"44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}},\"entries\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\"}],\"ownFp\":\"11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111\"}",
-  "expect": "{\"result\":true,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true},{\"fp\":\"44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444\",\"salt\":null,\"listed\":true},{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\",\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}}}"
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true},{\"fp\":\"44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}},\"entries\":[{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\"}],\"ownFp\":\"11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111\"}",
+  "expect": "{\"result\":true,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333\",\"salt\":null,\"listed\":true},{\"fp\":\"44444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444\",\"salt\":null,\"listed\":true},{\"fp\":\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\",\"salt\":\"aa\",\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"ackSent\":{\"22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222\":\"5\"},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}}}"
  },
  {
   "rule": "mergeListedContacts",
@@ -2296,57 +2466,57 @@
  },
  {
   "rule": "firstRecordAllowed",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"profile\"}",
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"profile\"}",
   "expect": "true"
  },
  {
   "rule": "firstRecordAllowed",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"list\"}",
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"list\"}",
   "expect": "true"
  },
  {
   "rule": "markOwnRecordSeen",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{}},\"kind\":\"profile\",\"nowSec\":\"1791500000\"}",
-  "expect": "{\"result\":true,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"}}}"
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{},\"own\":{}},\"kind\":\"profile\",\"nowSec\":\"1791500000\"}",
+  "expect": "{\"result\":true,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"},\"own\":{}}}"
  },
  {
   "rule": "markOwnRecordSeen",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"}},\"kind\":\"profile\",\"nowSec\":\"1791600000\"}",
-  "expect": "{\"result\":false,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"}}}"
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"},\"own\":{}},\"kind\":\"profile\",\"nowSec\":\"1791600000\"}",
+  "expect": "{\"result\":false,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"},\"own\":{}}}"
  },
  {
   "rule": "firstRecordAllowed",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"profile\"}",
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"},\"own\":{}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"profile\"}",
   "expect": "false"
  },
  {
   "rule": "firstRecordAllowed",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"list\"}",
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"},\"own\":{}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"list\"}",
   "expect": "true"
  },
  {
   "rule": "ownRecordSeen",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\":{\"id\":\"p00000000000000000001\",\"at\":\"1\",\"name\":\"\"}},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"profile\"}",
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\":{\"id\":\"p00000000000000000001\",\"at\":\"1\",\"name\":\"\"}},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"own\":{}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"profile\"}",
   "expect": "true"
  },
  {
   "rule": "ownRecordSeen",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\":{\"id\":\"p00000000000000000001\",\"at\":\"1\",\"name\":\"\"}},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{}},\"ownFp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"kind\":\"profile\"}",
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\":{\"id\":\"p00000000000000000001\",\"at\":\"1\",\"name\":\"\"}},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"own\":{}},\"ownFp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"kind\":\"profile\"}",
   "expect": "false"
  },
  {
   "rule": "ownRecordSeen",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":null,\"listed\":false}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\":{\"id\":\"p00000000000000000001\",\"at\":\"1\",\"name\":\"\"}},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"list\"}",
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":null,\"listed\":false}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\":{\"id\":\"p00000000000000000001\",\"at\":\"1\",\"name\":\"\"}},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"own\":{}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"list\"}",
   "expect": "false"
  },
  {
   "rule": "ownRecordSeen",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\":{\"id\":\"p00000000000000000001\",\"at\":\"1\",\"name\":\"\"}},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"list\"}",
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[{\"fp\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\",\"salt\":null,\"listed\":true}],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\":{\"id\":\"p00000000000000000001\",\"at\":\"1\",\"name\":\"\"}},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"own\":{}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"list\"}",
   "expect": "true"
  },
  {
   "rule": "firstRecordAllowed",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"salt\"}",
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"},\"own\":{}},\"ownFp\":\"abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab\",\"kind\":\"salt\"}",
   "expect": "false"
  },
  {
@@ -2356,8 +2526,8 @@
  },
  {
   "rule": "markOwnRecordSeen",
-  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"}},\"kind\":\"salt\",\"nowSec\":\"1\"}",
-  "expect": "{\"result\":false,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"}}}"
+  "args": "{\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"},\"own\":{}},\"kind\":\"salt\",\"nowSec\":\"1\"}",
+  "expect": "{\"result\":false,\"state\":{\"version\":1,\"nextSeq\":\"1\",\"contacts\":[],\"outgoing\":[],\"declined\":[],\"removed\":[],\"acks\":{},\"ackSent\":{},\"profileCache\":{},\"dmSync\":{},\"chainNames\":{},\"chainNoName\":{},\"vaults\":{},\"groups\":{},\"seenOwn\":{\"profile\":\"1791500000\"},\"own\":{}}}"
  },
  {
   "rule": "ownRecordSeen",

@@ -2,6 +2,7 @@
 #include "params.h"
 #include "poly.h"
 #include "polyvec.h"
+#include "crypto/utils/qgp_platform.h"  /* qgp_secure_memzero */
 
 /*************************************************
 * Name:        polyvec_compress
@@ -48,6 +49,7 @@ void polyvec_compress(uint8_t r[KYBER_POLYVECCOMPRESSEDBYTES], const polyvec *a)
       r += 11;
     }
   }
+  qgp_secure_memzero(t, sizeof(t));
 #elif (KYBER_POLYVECCOMPRESSEDBYTES == (KYBER_K * 320))
   uint16_t t[4];
   for(i=0;i<KYBER_K;i++) {
@@ -72,6 +74,7 @@ void polyvec_compress(uint8_t r[KYBER_POLYVECCOMPRESSEDBYTES], const polyvec *a)
       r += 5;
     }
   }
+  qgp_secure_memzero(t, sizeof(t));
 #else
 #error "KYBER_POLYVECCOMPRESSEDBYTES needs to be in {320*KYBER_K, 352*KYBER_K}"
 #endif
@@ -212,6 +215,7 @@ void polyvec_basemul_acc_montgomery(poly *r, const polyvec *a, const polyvec *b)
   }
 
   poly_reduce(r);
+  qgp_secure_memzero(&t, sizeof(t));
 }
 
 /*************************************************

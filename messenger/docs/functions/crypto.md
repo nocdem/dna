@@ -38,7 +38,9 @@ Round-3 (pre-FIPS-203); kept for backward compatibility only. Routes to
 ### 5.3b ML-KEM-1024 KEM — FIPS 203 (`crypto/enc/qgp_mlkem.h`)
 
 Wraps the pq-crystals/kyber `standard` @ d5b791c reference
-(`crypto/enc/kem/`, §6). FIPS 203 input-output conformant (Appendix C);
+(`crypto/enc/kem/`, §6; besides the deviations recorded in
+`kem/CMakeLists.txt` it carries `qgp_secure_memzero` calls on intermediate
+arrays, see §6). FIPS 203 input-output conformant (Appendix C);
 NOT a FIPS 140-3 validated module. See
 `docs/plans/2026-09-23-mlkem-fips203-migration-design.md` and
 `docs/plans/decisions/2026-09-23-kem-mlkem-migration.md` for the
@@ -257,7 +259,15 @@ for type 3 — `shared/crypto/key/qgp_key.c`'s per-type size table gained a row
 pq-crystals/kyber `standard` branch @ `d5b791c0c601b543233daccbae2845c6197a9e77`
 (`KYBER_K=4` = ML-KEM-1024), ported 2026-09-23
 (`docs/plans/decisions/2026-09-23-kem-mlkem-migration.md`) replacing the
-round-3 vendored snapshot that lived here before. File names below are
+round-3 vendored snapshot that lived here before. Besides the two deviations
+recorded in `kem/CMakeLists.txt` (`params.h`, `randombytes.h`), the only added difference is a set of
+`qgp_secure_memzero` calls that clear named intermediate arrays before the
+function returns (`kem.c`, `indcpa.c`, `poly.c`, `polyvec.c`,
+`symmetric-shake.c`, `fips202.c`; the same in `kyber_r3_legacy.c`). It is
+meant for FIPS 203 §3.3 (intermediate data destroyed once no longer needed).
+Only those arrays are claimed: the matrix and arrays that hold public data are
+not cleared, values the compiler keeps in registers or copies elsewhere are not
+reached, and no result byte changes. File names below are
 upstream's own (`poly.h`, `ntt.h`, `reduce.h` — NOT the old `poly_kyber.h` /
 `ntt_kyber.h` / `reduce_kyber.h`; `sha2.h` is gone, it was never used by
 this KEM). All symbols are namespaced `pqcrystals_kyber1024_ref_*` /

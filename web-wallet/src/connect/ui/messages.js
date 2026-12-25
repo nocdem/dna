@@ -53,7 +53,8 @@ import {
   applyNetworkGeneration, ownProfileFloor, rememberOwnProfileSeq, rememberOwnEnd, ownRecordRenewalDue, ownRecordEnded, profileAgainPatch,
   shortId, inspectUntrusted,
   updatingStageText, checkingContactsText, roundStartLine, stageLine, stageStartLine, contactStartLine, contactStepLine,
-  contactLine, roundDoneLine
+  contactLine, roundDoneLine,
+  acceptedSalt, responseAnswers, oldFormatShown, OLD_FORMAT_REQUESTS_TEXT, OLD_FORMAT_OWN_TEXT
 } from './text.js';
 import { el, untrusted, untrustedLinked, button, website, fillAvatar } from './dom.js';
 import {
@@ -147,6 +148,17 @@ let requestsRead = '';
 // only; dropped by wipe().
 const REQUEST_SCAN = 'requests';
 const requestScans = createOpenScans(request => request?.sender);
+// The writers whose entry in the request box is in the format of an older
+// version (plan 4.7): read in steps like the requests, with their own scan
+// (the same `next`), so the sentence about them neither flickers nor goes
+// before the box was read to its end. Memory only.
+const oldFormatScans = createOpenScans(writer => writer);
+let oldFormatWriters = [];
+// The person's pending request of ours whose own entry was found in the old
+// format (requestOwn): "Send again" is offered and the refusal "You already
+// sent this person a request." does not apply. `ownFormatAsked`: the ones
+// asked in this session, so each pending request is asked once. Memory only.
+const ownOldFormat = new Set(), ownFormatAsked = new Set();
 let contactListReadNote = '', contactListNeedsSave = false, contactListReadable = false;
 const accepting = new Map();             // fp -> generation-specific action token
 const acceptanceSent = new Map();        // successful send, awaiting durable completion
@@ -247,7 +259,7 @@ function wipe() {
   try { store?.close(); } catch { /* same */ }
   store = undefined; state = undefined; requestRecovery = undefined; messages = []; ownFp = undefined; ownProfile = undefined;
   fresh = false; vaultId = null; requests = []; requestsRead = ''; selectedFp = undefined; nodusClient = undefined;
-  requestScans.clear();
+  requestScans.clear(); oldFormatScans.clear(); oldFormatWriters = []; ownOldFormat.clear(); ownFormatAsked.clear(); remoteOldFormat = false;
   contactListReadNote = ''; contactListNeedsSave = false; contactListReadable = false;
   accepting.clear(); acceptanceSent.clear();
   eraseArmed = false; mlkemRepublishTried = false; renewalTried = false; ownNameConfirmed = false; removeArmed = undefined; addResolved = undefined;
@@ -333,12 +345,14 @@ async function openMessages({ client, phrase, vaultId: id = null, fresh: isFresh
   } finally { words?.fill(0); }
 }
 
-// Our own plain-words errors (Closed, a storage failure) and the module's
-// "network is busy" text (isNodusBusy, web 0.1.119) are shown as they are;
-// anything else gets the caller's plain-words fallback.
+// Our own plain-words errors (Closed, a storage failure), the module's
+// "network is busy" text (isNodusBusy, web 0.1.119) and the text of a request
+// write's status (core.js requestResult: error.requestStatus) are shown as
+// they are; anything else gets the caller's plain-words fallback.
 function explain(error, fallback) {
-  const shown = error instanceof Closed || error instanceof StorageError || isNodusBusy(error) ? error.message : fallback;
-  logFailure(shown, error);
+  const shown = error instanceof Closed || error instanceof StorageError || isNodusBusy(error) || typeof error?.requestStatus === 'string' ? error.message : fallback;
+  // A request write's status and how its key lookup ended go to the log (4.2).
+  logFailure(typeof error?.requestStatus === 'string' ? `${shown} [${error.requestStatus}${error.lookup ? `: ${error.lookup}` : ''}]` : shown, error);
   return shown;
 }
 
@@ -616,11 +630,12 @@ const nowSeconds = () => String(Math.floor(Date.now() / 1000));
 // A u64 from a core result (decimal string or small number); anything else is 0.
 const u64 = value => /^(0|[1-9]\d{0,19})$/.test(String(value)) ? BigInt(String(value)) : 0n;
 // Request timestamps come from the verified wire. Ordinary replay receipts
-// require strictly newer requests; pending responses may share the request's
-// second because the existing wire has no per-request nonce.
+// require strictly newer requests: a request already handled is not shown
+// again, and that needs an order, which a random number does not have. Which
+// request an acceptance answers is not decided by time: the acceptance names
+// the salt of the request it answers (text.js responseAnswers).
 const requestTimeValid = value => (typeof value === 'string' || typeof value === 'number') && /^(0|[1-9]\d{0,19})$/.test(String(value));
 const requestIsNewer = (at, prior) => requestTimeValid(at) && (prior === undefined || (requestTimeValid(prior) && u64(at) > u64(prior)));
-const responseIsCurrent = (at, pendingAt) => requestTimeValid(at) && requestTimeValid(pendingAt) && u64(at) >= u64(pendingAt);
 const contactOf = fp => state.contacts.find(c => c.fp === fp);
 // Someone this device sent a contact request to who has not answered yet
 // (0.1.99, operator 2026-10-12: "kontak listemize eklese, pending olarak
@@ -634,6 +649,14 @@ const contactOf = fp => state.contacts.find(c => c.fp === fp);
 // see only state.contacts.
 const pendingOf = fp => { const o = state.outgoing.find(x => x.fp === fp); return o && !contactOf(fp) ? { fp: o.fp, salt: o.salt || null, pending: true } : undefined; };
 const chatPeerOf = fp => contactOf(fp) || pendingOf(fp);
+// "You already sent this person a request." (text.js requestRefusal) does not
+// apply to a pending request whose own entry was written with an older
+// version: that one cannot be opened, so sending again is the way on (4.7).
+const requestedNow = fp => state.outgoing.some(o => o.fp === fp) && !ownOldFormat.has(fp);
+// The sentence about old-format requests (4.7): the extension window takes the
+// worker's yes/no, which knows the declined list the window does not hold.
+const oldFormatNow = () => remote ? remoteOldFormat : !!state && oldFormatShown(oldFormatWriters,
+  fp => !!contactOf(fp) || state.outgoing.some(o => o.fp === fp) || isDeclined(state.declined, fp));
 function takeSeq() { const seq = state.nextSeq; state.nextSeq = String(BigInt(seq) + 1n); return seq; }
 // `undo` (optional): the caller's rollback of its own change, run by the
 // store when this save fails, before the error reaches the caller
@@ -947,6 +970,8 @@ async function sync() {
     const requestsAt = stageBegin('requests');
     await syncRequests(gen);
     if (gen !== generation) return;
+    await checkOwnFormats(gen);
+    if (gen !== generation) return;
     stageEnd('requests', requestsAt);
     const publishAt = stageBegin('publish');
     await publishContacts(gen);
@@ -1165,18 +1190,36 @@ async function sync() {
 // later, and until then an accepted request stayed under "Sent by you".
 async function syncRequests(gen) {
   // One STEP of the box, from where the last check stopped (open-scan.js).
-  const result = await core.requestsFetch({ after: requestScans.after(REQUEST_SCAN) });
+  let result;
+  try { result = await core.requestsFetch({ after: requestScans.after(REQUEST_SCAN) }); }
+  catch (error) {
+    // The box was not read: what an earlier check found ("No new requests.")
+    // does not stand for this one.
+    if (gen === generation && requestsRead !== 'unread') { requestsRead = 'unread'; render(); }
+    throw error;
+  }
   if (gen !== generation) return;
   const scan = requestScans.step(REQUEST_SCAN, {
     next: typeof result.next === 'string' ? result.next : null,
     items: result.requests || [],
     readable: result.outcome !== 'unreadable'
   });
+  // The writers of old-format entries go through a scan of their own, stepped
+  // with the same cursor, so they are held across the steps of a box read in
+  // several (open-scan.js).
+  const oldScan = oldFormatScans.step(REQUEST_SCAN, {
+    next: typeof result.next === 'string' ? result.next : null,
+    items: result.oldFormat || [],
+    readable: result.outcome !== 'unreadable'
+  });
+  oldFormatWriters = oldScan.complete ? oldScan.items : [...new Set([...oldFormatWriters, ...(result.oldFormat || [])])];
   // Declines older than 7 days are forgotten (saved with the next change).
   state.declined = declinedNow(state.declined, nowSeconds());
   const pending = new Set(state.outgoing.map(o => o.fp));
   const latest = new Map();
-  const shownBefore = requestsRead + requests.map(r => `${r.sender}|${r.timestamp}`).join();
+  // The salt is part of what is on screen: a request replaced in the same
+  // second is another request, and its button must answer it (accept).
+  const shownBefore = requestsRead + requests.map(r => `${r.sender}|${r.timestamp}|${r.salt}`).join();
   let completed = false;
   // A box that could not be read, or not to its end, is not an empty one: the
   // requests known here stay (until they expire), with those of the pages read.
@@ -1197,8 +1240,11 @@ async function syncRequests(gen) {
     if (acceptanceMayAutoApprove(request, pending)) {
       const mine = state.outgoing.find(o => o.fp === request.sender);
       // A response to an earlier outgoing request must not complete a new
-      // pending request. Missing legacy pending times cannot prove freshness.
-      if (mine && responseIsCurrent(request.timestamp, mine.at)) completed = await completeOutgoing(request, gen) || completed;
+      // pending request: only the acceptance that names the salt of the
+      // pending request does (text.js responseAnswers). One that answers
+      // another request, or has no salt to compare, completes nothing and is
+      // not shown while a request of ours is pending.
+      if (mine && responseAnswers(mine, request)) completed = await completeOutgoing(request, gen) || completed;
       if (gen !== generation) return;
       continue;
     }
@@ -1206,10 +1252,12 @@ async function syncRequests(gen) {
     // ends), show the acceptance for explicit consent, as the app does.
     // HIGH-7 forbids auto-approval here, not the normal Accept / Decline flow.
     if ((response && contactOf(request.sender)) || isDeclined(state.declined, request.sender)) continue;
-    const sent = String(acceptanceSent.get(request.sender)?.timestamp) === String(request.timestamp);
+    const sent = !!sentOf(request);
     if (!response && !requestIsNewer(request.timestamp, requestRecovery.handledRequests[request.sender]) && !(accepting.has(request.sender) && sent)) continue;
+    // A person has one entry in the box, and what was read last stands later in
+    // this list: of two in the same second the later one has replaced the other.
     const seen = latest.get(request.sender);
-    if (!seen || u64(request.timestamp) > u64(seen.timestamp)) latest.set(request.sender, {
+    if (!seen || u64(request.timestamp) >= u64(seen.timestamp)) latest.set(request.sender, {
       ...request,
       retry: !response && (String(requestRecovery.acceptingRequests[request.sender]) === String(request.timestamp) || sent),
       saveOnly: !response && sent
@@ -1217,7 +1265,15 @@ async function syncRequests(gen) {
   }
   requests = [...latest.values()];
   requestsRead = unread ? 'unread' : 'read';
-  if (gen === generation && (completed || requestsRead + requests.map(r => `${r.sender}|${r.timestamp}`).join() !== shownBefore)) render();
+  if (gen === generation && (completed || requestsRead + requests.map(r => `${r.sender}|${r.timestamp}|${r.salt}`).join() !== shownBefore)) render();
+}
+
+// The acceptance we have sent for this request, still waiting to be saved
+// (acceptanceSent): the same request means the same time and the same offered
+// salt, so a second request of that second is not taken for it.
+function sentOf(request) {
+  const sent = acceptanceSent.get(request.sender);
+  return sent && String(sent.timestamp) === String(request.timestamp) && sent.answers === (request.salt ?? null) ? sent : undefined;
 }
 
 // They accepted our request: use their established salt before our pending
@@ -1228,8 +1284,8 @@ async function completeOutgoing(request, gen) {
   accepting.set(request.sender, token);
   try {
     const mine = state.outgoing.find(o => o.fp === request.sender);
-    if (!mine || !responseIsCurrent(request.timestamp, mine.at)) return false;
-    const undo = prepareContactApproval(request.sender, request.salt || mine.salt || null);
+    if (!mine || !responseAnswers(mine, request)) return false;
+    const undo = prepareContactApproval(request.sender, acceptedSalt(mine, request));
     invalidateContactSalt(request.sender);
     await persist([], undo);
     if (gen !== generation) return false;
@@ -1238,6 +1294,31 @@ async function completeOutgoing(request, gen) {
     }
     return gen === generation;
   } finally { if (accepting.get(request.sender) === token) accepting.delete(request.sender); }
+}
+
+// Which of our pending requests were written with an older version of Nodus
+// Connect (plan 4.7)? The saved pending entry has no mark for its format, so
+// the module reads the own entry in the other person's box once per session
+// for each pending request (the same read a withdrawal makes). A read that
+// does not end with an answer shows nothing and is asked again next round.
+async function checkOwnFormats(gen) {
+  let changed = false;
+  for (const asked of [...state.outgoing]) {
+    if (gen !== generation) return;
+    if (ownFormatAsked.has(asked.fp)) continue;
+    let own;
+    try { own = await core.requestOwn(asked.fp); }
+    catch (error) { if (gen === generation && !isNodusBusy(error)) logFailure(`The format of a pending request (${shortId(asked.fp)}) could not be read`, error); continue; }
+    if (gen !== generation) return;
+    if (own.outcome === 'unreadable' || !['new', 'old', 'none'].includes(own.format)) continue;
+    // The pending request may have been replaced (sent again) or removed
+    // while the read ran: the answer is about the entry that was asked.
+    const now = state.outgoing.find(o => o.fp === asked.fp);
+    if (!now || now.salt !== asked.salt) continue;
+    ownFormatAsked.add(asked.fp);
+    if (own.format === 'old') { ownOldFormat.add(asked.fp); changed = true; }
+  }
+  if (changed && gen === generation) render();
 }
 
 function invalidateContactSalt(fp) {
@@ -2262,16 +2343,25 @@ function renderRequests() {
         ? 'The reply was sent, but saving the result failed. Retry saves it without sending another reply.'
         : 'An earlier acceptance attempt may not have completed. Retry only if you want to send the acceptance again.' }) : null,
       el('div', { className: 'request-actions' }, button(request.retry ? 'Retry' : contactOf(request.sender) ? 'Reconnect' : 'Accept', () => void accept(request), 'small'), button('Decline', () => void decline(request), 'secondary small')))
-  )) : []), ...(requests.length && requestsRead !== 'unread' ? [] : [el('li', { className: 'contact-empty', text: requestsNote(requestsRead, requests.length) })]));
+  )) : []), ...(requests.length && requestsRead !== 'unread' ? [] : [el('li', { className: 'contact-empty', text: requestsNote(requestsRead, requests.length) })]),
+    // One sentence, however many old-format entries there are, and no name.
+    ...(oldFormatNow() ? [el('li', { className: 'contact-empty request-old-format', text: OLD_FORMAT_REQUESTS_TEXT })] : []));
 
-  ui.outgoingList.replaceChildren(...(state.outgoing.length ? state.outgoing.map(o => el('li', { className: 'request-row' },
-    avatar(o.fp),
-    el('div', { className: 'request-main' },
-      el('span', { className: 'contact-name' }, nameTitle(o.fp)),
-      nameHint(o.fp),
-      el('span', { className: 'contact-claim', text: 'waiting for them to accept' }),
-      el('div', { className: 'request-actions' }, button('Withdraw', () => void withdraw(o.fp), 'secondary small')))
-  )) : [el('li', { className: 'contact-empty', text: 'None.' })]));
+  ui.outgoingList.replaceChildren(...(state.outgoing.length ? state.outgoing.map(o => {
+    // Written with an older version: the other person's Connect cannot open
+    // it. "Send again" puts their ID into the Add contact form (4.7).
+    const old = remote ? o.oldFormat === true : ownOldFormat.has(o.fp);
+    return el('li', { className: 'request-row' },
+      avatar(o.fp),
+      el('div', { className: 'request-main' },
+        el('span', { className: 'contact-name' }, nameTitle(o.fp)),
+        nameHint(o.fp),
+        el('span', { className: 'contact-claim', text: old ? OLD_FORMAT_OWN_TEXT : 'waiting for them to accept' }),
+        el('div', { className: 'request-actions' },
+          ...(old ? [button('Send again', () => { fields.addId = o.fp; fields.addNote = ''; openAdd(); }, 'small')] : []),
+          button('Withdraw', () => void withdraw(o.fp), 'secondary small')))
+    );
+  }) : [el('li', { className: 'contact-empty', text: 'None.' })]));
 }
 
 function renderConversation(scroll) {
@@ -2746,23 +2836,27 @@ function fillNameLine() {
 
 // ── actions ────────────────────────────────────────────────────────────
 async function accept(request) {
-  if (remote) return requestView('contactAccept', { fp: request.sender });
+  // The time of the request that is shown goes with the action: the worker
+  // holds the request itself (and its salts, which never cross), and refuses
+  // when it holds another one by then (action 'contactAccept').
+  if (remote) return requestView('contactAccept', { fp: request.sender, timestamp: request.timestamp });
   const gen = generation, fp = request.sender;
   if (!online) { feedback.requestsStatus = 'Requests can be answered once Messages is connected to the network.'; return; }
   if (accepting.has(fp)) return;
   const response = request.acceptance === true && request.message === CONTACT_ACCEPTED_MSG;
   const token = { removed: false }, originalContact = contactOf(fp);
   const current = () => gen === generation && isOpen() && !token.removed &&
-    requests.some(r => r.sender === fp && String(r.timestamp) === String(request.timestamp) &&
+    requests.some(r => r.sender === fp && String(r.timestamp) === String(request.timestamp) && r.salt === request.salt &&
       r.acceptance === request.acceptance && r.message === request.message) &&
     (!originalContact || contactOf(fp) === originalContact) &&
-    (!response || !state.outgoing.some(o => o.fp === fp) || responseIsCurrent(request.timestamp, state.outgoing.find(o => o.fp === fp).at));
+    (!response || !state.outgoing.some(o => o.fp === fp) || responseAnswers(state.outgoing.find(o => o.fp === fp), request));
   if (!current()) return;
   accepting.set(fp, token);
   feedback.requestsStatus = originalContact ? 'Reconnecting…' : 'Accepting…';
+  let marked = false;                  // this attempt made (and saved) the "accepting" mark
   try {
-    const sent = acceptanceSent.get(fp);
-    let salt = sent && String(sent.timestamp) === String(request.timestamp) ? sent.salt : undefined;
+    const sent = sentOf(request);
+    let salt = sent ? sent.salt : undefined;
     if (salt !== undefined && sent.removed) token.removed = true;
     if (salt === undefined) {
       if (!await ensureProfile(fp)) { if (gen === generation) feedback.requestsStatus = "This person's account could not be read right now. Try again in a minute."; return; }
@@ -2771,7 +2865,7 @@ async function accept(request) {
       // established salt is missing, only the existing authenticated salt
       // reconciliation path may recover it; an unreadable read waits.
       const contact = contactOf(fp);
-      salt = contact ? contact.salt : response ? request.salt || state.outgoing.find(o => o.fp === fp)?.salt || null : request.salt;
+      salt = contact ? contact.salt : response ? acceptedSalt(state.outgoing.find(o => o.fp === fp), request) : request.salt;
       if (!salt) {
         const result = await core.saltReconcile(fp, null);
         if (!current()) return;
@@ -2786,15 +2880,22 @@ async function accept(request) {
       // never acknowledge it with a reciprocal acceptance.
       if (!response) {
         if (!requestIsNewer(request.timestamp, requestRecovery.handledRequests[fp])) return;
+        // The acceptance names the request it answers: a request the module
+        // read always carries its offered salt (nc_requests_get).
+        if (!request.salt) { feedback.requestsStatus = 'Accepting failed. Try again in a minute.'; return; }
+        // A mark an earlier, uncertain attempt left for this request stays
+        // whatever this attempt ends with: only a mark made here is taken back.
+        const markedBefore = String(requestRecovery.acceptingRequests[fp]) === String(request.timestamp);
         const undo = setRequestClock('acceptingRequests', fp, request.timestamp);
         await persist([], undo);       // no network acceptance before storage
+        marked = !markedBefore;
         if (!current()) return;
         // Re-read the established salt after storage/profile awaits: the
         // normal sync may have reconciled it while the approval was waiting.
         if (contactOf(fp)?.salt) salt = contactOf(fp).salt;
-        await core.requestAccept(fp, salt);
+        await core.requestAccept(fp, salt, request.salt);
         if (gen !== generation) return;
-        acceptanceSent.set(fp, { timestamp: request.timestamp, salt, removed: token.removed });
+        acceptanceSent.set(fp, { timestamp: request.timestamp, salt, answers: request.salt, removed: token.removed });
       }
     }
     if (gen !== generation) return;
@@ -2826,8 +2927,19 @@ async function accept(request) {
     render();
     await publishContacts(gen);
   } catch (error) {
+    // Nothing left this device (no key found, the person's account unread,
+    // the clock, nothing sent): the "accepting" mark is taken back, so the
+    // request is answered later as a fresh one and not offered as a retry.
+    // After "not confirmed", or "busy" from the store, the mark stays: the
+    // acceptance may have arrived (plan 4.4).
+    if (gen === generation && marked && error?.nothingSent === true && !sentOf(request)) {
+      // A failed save puts the mark back in memory (the store runs the undo),
+      // so the screen and the saved state stay the same.
+      const back = setRequestClock('acceptingRequests', fp, undefined);
+      try { await persist([], back); } catch (saveError) { logFailure('The acceptance mark could not be taken back', saveError); }
+    }
     if (gen === generation) {
-      const sent = String(acceptanceSent.get(fp)?.timestamp) === String(request.timestamp);
+      const sent = !!sentOf(request);
       if (sent && !requests.some(r => r.sender === fp && u64(r.timestamp) >= u64(request.timestamp))) requests.push({ ...request });
       for (const r of requests) if (r.sender === fp && String(r.timestamp) === String(request.timestamp)) {
         r.retry = sent || String(requestRecovery.acceptingRequests[fp]) === String(request.timestamp);
@@ -2935,10 +3047,13 @@ async function addContact(event) {
   if (remote) {
     event.preventDefault();
     if (adding) return;
-    adding = true; ui.addSubmit.disabled = true;
+    adding = true; ui.addSubmit.disabled = true; ui.addStatus.dataset.state = '';
     const gen = generation, typed = fields.addId;
     try {
       const sent = await requestView('contactAdd', { input: typed, note: fields.addNote, confirmed: addResolved?.owner });
+      // The text of the result comes with the worker's state; its mark (done,
+      // refused, or none for "check the name") is this window's.
+      if (gen === generation && ui) ui.addStatus.dataset.state = sent?.sent ? 'done' : sent ? '' : 'error';
       if (gen === generation && sent?.sent && fields.addId === typed) { fields.addId = ''; fields.addNote = ''; }
     } finally { if (gen === generation) { adding = false; if (ui) { showAddResolved(); ui.addSubmit.disabled = !online; } } }
     return;
@@ -2960,7 +3075,7 @@ async function addContact(event) {
         if (gen !== generation) return;
         // The box changed while the lookup ran: this answer is not for it.
         if (fields.addId !== asked) { feedback.addStatus = ''; return; }
-        const refusal = requestRefusal(found.owner, { ownFp, isContact: !!contactOf(found.owner), isRequested: state.outgoing.some(o => o.fp === found.owner) });
+        const refusal = requestRefusal(found.owner, { ownFp, isContact: !!contactOf(found.owner), isRequested: requestedNow(found.owner) });
         if (refusal) throw new Error(refusal);
         addResolved = { name: found.name, owner: found.owner };
         showAddResolved();
@@ -2969,18 +3084,27 @@ async function addContact(event) {
       }
       fp = addResolved.owner;
     }
-    const refusal = requestRefusal(fp, { ownFp, isContact: !!contactOf(fp), isRequested: state.outgoing.some(o => o.fp === fp) });
+    const refusal = requestRefusal(fp, { ownFp, isContact: !!contactOf(fp), isRequested: requestedNow(fp) });
     if (refusal) throw new Error(refusal);
     if (!online) throw new Error('Requests can be sent once Messages is connected to the network.');
     const note = fields.addNote;
     feedback.addStatus = 'Sending request…';
     if (ui) ui.addSubmit.textContent = 'Sending…';
     let result;
+    // A status of the module (no key found, busy, clock, not sent, not
+    // confirmed) and the busy mark are shown with their own text; the typed
+    // note and ID stay in the form (they are cleared only after a success).
     try { result = await core.requestSend(fp, note); }
-    catch { throw new Error(new TextEncoder().encode(note).length > 255 ? 'The note is too long.' : 'The request could not be sent. Try again in a minute.'); }
+    catch (error) {
+      if (typeof error?.requestStatus === 'string') logFailure(`A contact request ended "${error.requestStatus}"${error.lookup ? ` (key lookup: ${error.lookup})` : ''}`);
+      throw new Error(typeof error?.requestStatus === 'string' || isNodusBusy(error) ? error.message
+        : new TextEncoder().encode(note).length > 255 ? 'The note is too long.' : 'The request could not be sent. Try again in a minute.');
+    }
     if (gen !== generation) return;
     // The offered salt is kept until they accept (core.js requestSend); one
-    // pending entry per ID (0.1.98: a second send replaces, never adds).
+    // pending entry per ID (0.1.98: a second send replaces, never adds). The
+    // entry just written is in the new format, whatever the old one was.
+    ownOldFormat.delete(fp); ownFormatAsked.add(fp);
     state.outgoing = [...state.outgoing.filter(o => o.fp !== fp), { fp, salt: result.salt, at: nowSeconds() }];
     await persist();
     if (gen !== generation) return;
@@ -3384,8 +3508,11 @@ function snapshot() {
     persistent: open && !!store?.persistent, ownProfile: open ? profilePublic(ownProfile) : null,
     ownNameConfirmed: open && ownNameConfirmed,
     contacts: open ? state.contacts.map(c => ({ fp: c.fp, ready: !!c.salt })) : [],
-    outgoing: open ? state.outgoing.map(c => ({ fp: c.fp, ready: !!c.salt, at: c.at })) : [],
+    outgoing: open ? state.outgoing.map(c => ({ fp: c.fp, ready: !!c.salt, at: c.at, oldFormat: ownOldFormat.has(c.fp) })) : [],
+    // No salt and no answered salt (`answers`) cross: only these fields do.
     requests: open ? requests.map(r => pick(r, ['sender', 'timestamp', 'note', 'message', 'claimed_name', 'acceptance', 'retry', 'saveOnly'])) : [],
+    // Yes or no: is the sentence about older-version requests shown (4.7)?
+    oldFormatRequests: open ? oldFormatNow() : false,
     messages: open ? messages.filter(m => m.control !== true && !controlType(m.text) && (m.kind === undefined || ['chat', 'transfer', 'reaction', 'delete', 'hide'].includes(m.kind))).map(messagePublic) : [],
     profiles: people.map(fp => ({ fp, profile: profilePublic(profiles.get(fp)), chain: chainNameOf(fp), answered: chainAsked.has(fp), nameStatus: groupNameStatus(fp) })),
     groups: listed.map(g => ({ ...groupPublic(g), messages: groups.conversation(g.gid).map(m => pick(m, ['group', 'fp', 'seq', 'dir', 'text', 'at', 'published', 'failed'])) })),
@@ -3399,7 +3526,7 @@ function snapshot() {
     vaults: open ? vaultHost.vaults() : []
   };
 }
-let remotePersistent = false, remoteGroups = [], remoteInvitations = [], remoteNameStatus = new Map(), remoteGroupSending = false;
+let remotePersistent = false, remoteGroups = [], remoteInvitations = [], remoteNameStatus = new Map(), remoteGroupSending = false, remoteOldFormat = false;
 const remoteDiagnostics = new Map();
 function applySnapshot(value) {
   if (!remote || !value) return;
@@ -3419,8 +3546,9 @@ function applySnapshot(value) {
   ownProfile = value.ownProfile;
   state = phase === 'open' ? {
     contacts: value.contacts.map(c => ({ fp: c.fp, salt: c.ready ? true : null })),
-    outgoing: value.outgoing.map(c => ({ fp: c.fp, salt: c.ready ? true : null, at: c.at }))
+    outgoing: value.outgoing.map(c => ({ fp: c.fp, salt: c.ready ? true : null, at: c.at, oldFormat: c.oldFormat === true }))
   } : undefined;
+  remoteOldFormat = value.oldFormatRequests === true;
   messages = value.messages || []; requests = value.requests || []; requestsRead = value.requestsRead || '';
   profiles.clear(); chainNames.clear(); chainAsked.clear(); remoteNameStatus.clear();
   for (const person of value.profiles || []) {
@@ -3495,7 +3623,15 @@ async function action(name, input = {}) {
       fields.addId = input.input; fields.addNote = input.note || '';
       if (addResolved?.owner !== input.confirmed) addResolved = undefined;
       await addContact(event); return { sent: fields.addId === '' };
-    case 'contactAccept': await accept(request()); break;
+    case 'contactAccept': {
+      // The window sends the time of the request it shows (accept): another
+      // request from the same person, written since, is not the one pressed.
+      // A missing time is refused the same way (plan 4.4 rule 5).
+      const shown = request();
+      if (typeof input.timestamp !== 'string' && typeof input.timestamp !== 'number') throw new Error('This request is no longer waiting.');
+      if (String(input.timestamp) !== String(shown.timestamp)) throw new Error('This request is no longer waiting.');
+      await accept(shown); break;
+    }
     case 'contactDecline': await decline(request()); break;
     case 'contactWithdraw': await withdraw(fp); break;
     case 'contactRemove': if (input.confirmed !== true) throw new Error('Confirm removal of this contact first.'); await removeContactAction(fp, { confirmed: true }); break;

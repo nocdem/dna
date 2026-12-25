@@ -7,6 +7,7 @@
 #include "verify.h"
 #include "symmetric.h"
 #include "randombytes.h"
+#include "crypto/utils/qgp_platform.h"  /* qgp_secure_memzero */
 /*************************************************
 * Name:        crypto_kem_keypair_derand
 *
@@ -53,6 +54,7 @@ int crypto_kem_keypair(uint8_t *pk,
   uint8_t coins[2*KYBER_SYMBYTES];
   randombytes(coins, 2*KYBER_SYMBYTES);
   crypto_kem_keypair_derand(pk, sk, coins);
+  qgp_secure_memzero(coins, sizeof(coins));
   return 0;
 }
 
@@ -92,6 +94,9 @@ int crypto_kem_enc_derand(uint8_t *ct,
   indcpa_enc(ct, buf, pk, kr+KYBER_SYMBYTES);
 
   memcpy(ss,kr,KYBER_SYMBYTES);
+
+  qgp_secure_memzero(buf, sizeof(buf));
+  qgp_secure_memzero(kr, sizeof(kr));
   return 0;
 }
 
@@ -117,6 +122,7 @@ int crypto_kem_enc(uint8_t *ct,
   uint8_t coins[KYBER_SYMBYTES];
   randombytes(coins, KYBER_SYMBYTES);
   crypto_kem_enc_derand(ct, ss, pk, coins);
+  qgp_secure_memzero(coins, sizeof(coins));
   return 0;
 }
 
@@ -165,5 +171,8 @@ int crypto_kem_dec(uint8_t *ss,
   /* Copy true key to return buffer if fail is false */
   cmov(ss,kr,KYBER_SYMBYTES,!fail);
 
+  qgp_secure_memzero(buf, sizeof(buf));
+  qgp_secure_memzero(kr, sizeof(kr));
+  qgp_secure_memzero(cmp, sizeof(cmp));
   return 0;
 }

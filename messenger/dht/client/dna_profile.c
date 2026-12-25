@@ -40,26 +40,39 @@ void dna_identity_free(dna_unified_identity_t *identity) {
 
 // ===== JSON Serialization Helpers =====
 
+// Puts `val` into `obj`; takes ownership of `val`. @return false when memory
+// ran out (json-c would store a lost value as JSON null, and it asserts on a
+// NULL object): an identity with a missing field must never be signed, sent
+// or compared as the whole one, so the encoder answers NULL then.
+static bool put_field(json_object *obj, const char *key, json_object *val) {
+    if (obj && val && json_object_object_add(obj, key, val) == 0) return true;
+    if (val) json_object_put(val);
+    return false;
+}
+
 static json_object* wallets_to_json(const dna_wallets_t *wallets) {
     json_object *obj = json_object_new_object();
+    bool ok = obj != NULL;
 
     // Cellframe networks
-    if (wallets->backbone[0]) json_object_object_add(obj, "backbone",
+    if (wallets->backbone[0]) ok &= put_field(obj, "backbone",
         json_object_new_string(wallets->backbone));
-    if (wallets->alvin[0]) json_object_object_add(obj, "alvin",
+    if (wallets->alvin[0]) ok &= put_field(obj, "alvin",
         json_object_new_string(wallets->alvin));
 
     // External blockchains
-    if (wallets->eth[0]) json_object_object_add(obj, "eth",
+    if (wallets->eth[0]) ok &= put_field(obj, "eth",
         json_object_new_string(wallets->eth));
-    if (wallets->sol[0]) json_object_object_add(obj, "sol",
+    if (wallets->sol[0]) ok &= put_field(obj, "sol",
         json_object_new_string(wallets->sol));
-    if (wallets->trx[0]) json_object_object_add(obj, "trx",
+    if (wallets->trx[0]) ok &= put_field(obj, "trx",
         json_object_new_string(wallets->trx));
-    if (wallets->bsc[0]) json_object_object_add(obj, "bsc",
+    if (wallets->bsc[0]) ok &= put_field(obj, "bsc",
         json_object_new_string(wallets->bsc));
 
-    return obj;
+    if (ok) return obj;
+    if (obj) json_object_put(obj);
+    return NULL;
 }
 
 static int wallets_from_json(json_object *obj, dna_wallets_t *wallets) {
@@ -85,23 +98,26 @@ static int wallets_from_json(json_object *obj, dna_wallets_t *wallets) {
 
 static json_object* socials_to_json(const dna_socials_t *socials) {
     json_object *obj = json_object_new_object();
+    bool ok = obj != NULL;
 
-    if (socials->telegram[0]) json_object_object_add(obj, "telegram",
+    if (socials->telegram[0]) ok &= put_field(obj, "telegram",
         json_object_new_string(socials->telegram));
-    if (socials->x[0]) json_object_object_add(obj, "x",
+    if (socials->x[0]) ok &= put_field(obj, "x",
         json_object_new_string(socials->x));
-    if (socials->github[0]) json_object_object_add(obj, "github",
+    if (socials->github[0]) ok &= put_field(obj, "github",
         json_object_new_string(socials->github));
-    if (socials->facebook[0]) json_object_object_add(obj, "facebook",
+    if (socials->facebook[0]) ok &= put_field(obj, "facebook",
         json_object_new_string(socials->facebook));
-    if (socials->instagram[0]) json_object_object_add(obj, "instagram",
+    if (socials->instagram[0]) ok &= put_field(obj, "instagram",
         json_object_new_string(socials->instagram));
-    if (socials->linkedin[0]) json_object_object_add(obj, "linkedin",
+    if (socials->linkedin[0]) ok &= put_field(obj, "linkedin",
         json_object_new_string(socials->linkedin));
-    if (socials->google[0]) json_object_object_add(obj, "google",
+    if (socials->google[0]) ok &= put_field(obj, "google",
         json_object_new_string(socials->google));
 
-    return obj;
+    if (ok) return obj;
+    if (obj) json_object_put(obj);
+    return NULL;
 }
 
 static int socials_from_json(json_object *obj, dna_socials_t *socials) {
@@ -152,70 +168,71 @@ static char* identity_to_json_internal(const dna_unified_identity_t *identity, b
     if (!identity) return NULL;
 
     json_object *root = json_object_new_object();
+    bool ok = root != NULL;   // false = memory ran out: the answer is NULL
 
     // Fingerprint and public keys (hex encoded)
-    json_object_object_add(root, "fingerprint",
+    ok &= put_field(root, "fingerprint",
         json_object_new_string(identity->fingerprint));
 
     // Allocate hex buffer on heap (too large for stack)
     // Max size: Dilithium5 signature (4627 bytes) → 9254 hex chars + 1 null = 9255 bytes
     char *hex = malloc(9255);
     if (!hex) {
-        json_object_put(root);
+        if (root) json_object_put(root);
         return NULL;
     }
 
     bytes_to_hex(identity->dilithium_pubkey, sizeof(identity->dilithium_pubkey), hex);
-    json_object_object_add(root, "dilithium_pubkey", json_object_new_string(hex));
+    ok &= put_field(root, "dilithium_pubkey", json_object_new_string(hex));
 
     bytes_to_hex(identity->kyber_pubkey, sizeof(identity->kyber_pubkey), hex);
-    json_object_object_add(root, "kyber_pubkey", json_object_new_string(hex));
+    ok &= put_field(root, "kyber_pubkey", json_object_new_string(hex));
 
     // DNA name registration
-    json_object_object_add(root, "has_registered_name",
+    ok &= put_field(root, "has_registered_name",
         json_object_new_boolean(identity->has_registered_name));
     if (identity->has_registered_name) {
-        json_object_object_add(root, "registered_name",
+        ok &= put_field(root, "registered_name",
             json_object_new_string(identity->registered_name));
-        json_object_object_add(root, "name_registered_at",
+        ok &= put_field(root, "name_registered_at",
             json_object_new_int64(identity->name_registered_at));
-        json_object_object_add(root, "name_expires_at",
+        ok &= put_field(root, "name_expires_at",
             json_object_new_int64(identity->name_expires_at));
-        json_object_object_add(root, "name_version",
+        ok &= put_field(root, "name_version",
             json_object_new_int(identity->name_version));
     }
 
     // Wallets
     json_object *wallets_obj = wallets_to_json(&identity->wallets);
-    json_object_object_add(root, "wallets", wallets_obj);
+    ok &= put_field(root, "wallets", wallets_obj);
 
     // Socials
     json_object *socials_obj = socials_to_json(&identity->socials);
-    json_object_object_add(root, "socials", socials_obj);
+    ok &= put_field(root, "socials", socials_obj);
 
     // Profile data (Phase 5: Extended fields)
     // NOTE: display_name is legacy but kept for signature verification backward compatibility
-    if (identity->display_name[0]) json_object_object_add(root, "display_name",
+    if (identity->display_name[0]) ok &= put_field(root, "display_name",
         json_object_new_string(identity->display_name));
-    if (identity->bio[0]) json_object_object_add(root, "bio",
+    if (identity->bio[0]) ok &= put_field(root, "bio",
         json_object_new_string(identity->bio));
-    if (identity->avatar_hash[0]) json_object_object_add(root, "avatar_hash",
+    if (identity->avatar_hash[0]) ok &= put_field(root, "avatar_hash",
         json_object_new_string(identity->avatar_hash));
-    if (identity->avatar_base64[0]) json_object_object_add(root,
+    if (identity->avatar_base64[0]) ok &= put_field(root,
         "avatar_base64", json_object_new_string(identity->avatar_base64));
-    if (identity->location[0]) json_object_object_add(root, "location",
+    if (identity->location[0]) ok &= put_field(root, "location",
         json_object_new_string(identity->location));
-    if (identity->website[0]) json_object_object_add(root, "website",
+    if (identity->website[0]) ok &= put_field(root, "website",
         json_object_new_string(identity->website));
 
     // Metadata (Phase 5: Extended timestamps)
-    if (identity->created_at) json_object_object_add(root, "created_at",
+    if (identity->created_at) ok &= put_field(root, "created_at",
         json_object_new_int64(identity->created_at));
-    if (identity->updated_at) json_object_object_add(root, "updated_at",
+    if (identity->updated_at) ok &= put_field(root, "updated_at",
         json_object_new_int64(identity->updated_at));
-    json_object_object_add(root, "timestamp",
+    ok &= put_field(root, "timestamp",
         json_object_new_int64(identity->timestamp));
-    json_object_object_add(root, "version",
+    ok &= put_field(root, "version",
         json_object_new_int(identity->version));
 
     // KEM Faz 1 (R5): mlkem_pubkey is deliberately OUTSIDE the signature
@@ -225,20 +242,20 @@ static char* identity_to_json_internal(const dna_unified_identity_t *identity, b
     // and still verify the unchanged main signature (design §1.4/§5.2).
     if (include_signature && identity->has_mlkem_pubkey) {
         bytes_to_hex(identity->mlkem_pubkey, sizeof(identity->mlkem_pubkey), hex);
-        json_object_object_add(root, "mlkem_pubkey", json_object_new_string(hex));
+        ok &= put_field(root, "mlkem_pubkey", json_object_new_string(hex));
     }
 
     // Signature (only if requested)
     if (include_signature) {
         bytes_to_hex(identity->signature, sizeof(identity->signature), hex);
-        json_object_object_add(root, "signature", json_object_new_string(hex));
+        ok &= put_field(root, "signature", json_object_new_string(hex));
     }
 
     free(hex);  // Done with hex buffer
 
-    const char *json_str = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN);
-    char *result = strdup(json_str);
-    json_object_put(root);
+    const char *json_str = ok ? json_object_to_json_string_ext(root, JSON_C_TO_STRING_PLAIN) : NULL;
+    char *result = json_str ? strdup(json_str) : NULL;
+    if (root) json_object_put(root);
 
     return result;
 }
