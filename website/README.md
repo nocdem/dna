@@ -1047,3 +1047,16 @@ decision `docs/plans/decisions/2026-10-14-node-install-script.md` applies as for
 hash refers to it yet. Not published: the site deploy needs the operator's word. Tests:
 `ctest -R 'test_install_light|test_make_dist'` (nodus build); a real run on one Debian 12 computer is recorded
 in `nodus/docs/STORAGE_NODE.md`, "Light storage node on Linux".
+
+**2026-12-28 — the Turkish of the site, the Wiki and Scan rewritten.** Operator, 2026-12-25: "Türkçesi çok
+kötü o sitenin" and "literal conversation dönüyor"; 2026-12-28: "Ben sana bu siteyi yap dedim. Türkçe'ye çevir
+dedim." About 680 of the main site's 893 Turkish texts, 122 Wiki texts and 164 Scan and portal strings are written
+again from their meaning; the English is unchanged. Words kept in English: node, witness, client, script
+(`VOCABULARY.md`). One word per thing on every page: "akıllı sözleşme", "kurtarma kelimeleri", "delege etmek /
+delege edenler", "teminat" (a bond), "depolama node’u", "ödül yedeği" (reward reserve), "mutabakat" (consensus),
+"Token ekonomisi". Labels and table numbers that had no Turkish entry have one now (`label.*`, `tok.v*`).
+Found on the way and corrected in both languages: Scan's hard fork page called HF-9 planned and did not name HF-10
+and HF-11; all three are in force (parameters 24, 26 and 27 in `/api/governance`). Checks: keys, tags, links, code
+samples and numbers compared by script; every page opened in both languages at 1440 and 390 pixels. Publishing it
+also publishes the `install-node.sh` of 2026-12-25, because the Wiki prints that file's SHA-256. Not published:
+the site deploy needs the operator's word.
