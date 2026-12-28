@@ -1797,7 +1797,7 @@ before this setting existed (the old rule: limit 3, return after 12 epochs, a no
    release (§0, §4.1) and record the version line and the commit on every node; **this change adds no
    startup vote line for 28** (there is no vote literal and no digest: the value of the row is the number
    itself; searched: the node sources changed against `bb45d4ef1`), so the version line and commit are
-   the comparison. The release number is not set in this document.
+   the comparison. The first release that carries it is 0.27.4.
 2. **No light storage program, Windows or Linux, without the sentences of this change.** Publish the
    program only together with the release that carries the rule's window sentences, the 150 GB and the
    "update required" stop for an unknown setting (`NODUS_SA_UNKNOWN_SETTING`). An older program does
