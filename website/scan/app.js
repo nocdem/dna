@@ -60,7 +60,7 @@
         await navigator.clipboard.writeText(value);
         copy.textContent = t('Copied', 'Kopyalandı');
       } catch {
-        copy.textContent = t('Select text to copy', 'Kopyalamak için metni seç');
+        copy.textContent = t('Select text to copy', 'Metni seçip kopyala');
         const selection = window.getSelection(), range = document.createRange();
         range.selectNodeContents(full); selection.removeAllRanges(); selection.addRange(range);
       }
@@ -97,14 +97,14 @@
     try {
       const response = await fetch('api' + path, { headers: { Accept: 'application/json' }, signal: controller.signal, cache: 'no-store' });
       if (!response.ok) {
-        const error = new Error(response.status === 404 ? t('Record not found.', 'Kayıt bulunamadı.') : response.status === 400 ? t('Check the identifier and try again.', 'Girdiğin kimliği kontrol edip tekrar dene.') : t('The chain index is unavailable. Try refreshing shortly.', 'Scan verilerine erişilemiyor. Biraz sonra sayfayı yenile.'));
+        const error = new Error(response.status === 404 ? t('Record not found.', 'Kayıt bulunamadı.') : response.status === 400 ? t('Check the identifier and try again.', 'Yazdığın kimliğe bir daha bak ve yeniden dene.') : t('The chain index is unavailable. Try refreshing shortly.', 'Zincir verilerine şu anda ulaşılamıyor. Biraz sonra sayfayı yenile.'));
         error.status = response.status; throw error;
       }
       const body = await response.json();
-      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error(t('Unexpected index response.', 'Beklenmeyen indeks yanıtı.'));
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error(t('Unexpected index response.', 'Sunucudan beklenmeyen bir cevap geldi.'));
       return body;
     } catch (error) {
-      if (error instanceof TypeError || error.name === 'AbortError' || error instanceof SyntaxError) throw new Error(t('The chain index is unavailable. Try refreshing shortly.', 'Scan verilerine erişilemiyor. Biraz sonra sayfayı yenile.'));
+      if (error instanceof TypeError || error.name === 'AbortError' || error instanceof SyntaxError) throw new Error(t('The chain index is unavailable. Try refreshing shortly.', 'Zincir verilerine şu anda ulaşılamıyor. Biraz sonra sayfayı yenile.'));
       throw error;
     } finally { clearTimeout(timer); }
   }
@@ -147,29 +147,29 @@
   const payoutRecipient = item => payoutItem(item) && typeof item.address === 'string' && /^[a-fA-F0-9]{128}$/.test(item.address);
   function coverageText(data, pending = false) {
     return pending
-      ? t(`Payout records from block ${data.from_height}; pending rewards at block ${data.at_height}.`, `Ödeme geçmişi ${data.from_height}. bloktan başlıyor. Biriken ödüller ${data.at_height}. bloktaki durumu gösteriyor.`)
-      : t(`Payout records from block ${data.from_height}; source at block ${data.at_height}.`, `Ödeme geçmişi ${data.from_height}. bloktan başlıyor. Veriler ${data.at_height}. bloktaki duruma ait.`);
+      ? t(`Payout records from block ${data.from_height}; pending rewards at block ${data.at_height}.`, `Ödeme kayıtları ${data.from_height}. bloktan başlıyor. Bekleyen ödüller ${data.at_height}. bloğa göre.`)
+      : t(`Payout records from block ${data.from_height}; source at block ${data.at_height}.`, `Ödeme kayıtları ${data.from_height}. bloktan başlıyor. Veriler ${data.at_height}. bloğa göre.`);
   }
   function releaseCoverageText(data) {
-    return t(`Stake release records from block ${data.from_height}; source at block ${data.at_height}.`, `Stake iadesi kayıtları ${data.from_height}. bloktan başlıyor. Veriler ${data.at_height}. bloktaki duruma ait.`);
+    return t(`Stake release records from block ${data.from_height}; source at block ${data.at_height}.`, `Stake iadesi kayıtları ${data.from_height}. bloktan başlıyor. Veriler ${data.at_height}. bloğa göre.`);
   }
   // A list's status texts. Payouts are the default; stake releases (returned stake, not a
   // reward — explorer /api/releases and the releases list of /api/rewards) pass their own.
   const payoutTexts = {
     loading: t('Loading payouts…', 'Ödemeler yükleniyor…'),
     more: t('Load more payouts', 'Daha fazla ödeme göster'),
-    unexpected: t('Unexpected payout response.', 'Beklenmeyen ödeme yanıtı.'),
-    changed: t('Payout records changed. Refresh to load current history.', 'Ödeme kayıtları değişti. Güncel geçmişi yüklemek için yenile.'),
-    cursor: t('Unexpected payout cursor.', 'Ödeme listesinin devamı için geçersiz bir kayıt konumu alındı.'),
-    unavailable: t('Payout data unavailable. ', 'Ödeme verisi alınamıyor. ')
+    unexpected: t('Unexpected payout response.', 'Ödemeler için beklenmeyen bir cevap geldi.'),
+    changed: t('Payout records changed. Refresh to load current history.', 'Ödeme kayıtları değişti. Güncel halini görmek için sayfayı yenile.'),
+    cursor: t('Unexpected payout cursor.', 'Ödeme listesinin devamı yüklenemedi.'),
+    unavailable: t('Payout data unavailable. ', 'Ödeme bilgisi alınamıyor. ')
   };
   const releaseTexts = {
     loading: t('Loading stake releases…', 'Stake iadeleri yükleniyor…'),
     more: t('Load more stake releases', 'Daha fazla stake iadesi göster'),
-    unexpected: t('Unexpected stake release response.', 'Stake iadeleri için beklenmeyen bir yanıt alındı.'),
-    changed: t('Stake release records changed. Refresh to load current history.', 'Stake iadesi kayıtları değişti. Güncel geçmişi görmek için sayfayı yenile.'),
-    cursor: t('Unexpected stake release cursor.', 'Stake iadesi listesinin devamı için geçersiz bir kayıt konumu alındı.'),
-    unavailable: t('Stake release data unavailable. ', 'Stake iadesi verileri alınamıyor. ')
+    unexpected: t('Unexpected stake release response.', 'Stake iadeleri için beklenmeyen bir cevap geldi.'),
+    changed: t('Stake release records changed. Refresh to load current history.', 'Stake iadesi kayıtları değişti. Güncel halini görmek için sayfayı yenile.'),
+    cursor: t('Unexpected stake release cursor.', 'Stake iadesi listesinin devamı yüklenemedi.'),
+    unavailable: t('Stake release data unavailable. ', 'Stake iadesi bilgisi alınamıyor. ')
   };
   // Every payout list owns its cursor and in-flight request. Loading block transactions or
   // address transactions cannot alter it, and refreshing invalidates an older page request.
@@ -227,29 +227,29 @@
   function loadBlockPayouts(height, content) {
     const view = payoutSection('block-payouts', t('Reward payouts', 'Ödül ödemeleri'), [t('Recipient address', 'Alıcı adresi'), t('Amount', 'Tutar')]);
     content.append(view.section);
-    return payoutPager({ ...view, columns: 2, empty: t('No payouts recorded for this block.', 'Bu blok için kaydedilmiş ödeme yok.'),
+    return payoutPager({ ...view, columns: 2, empty: t('No payouts recorded for this block.', 'Bu blokta ödeme yapılmamış.'),
       path: from => '/payday/' + height + '?limit=100' + (from === null ? '' : '&from=' + apiValue(from)),
       validate: data => rewardCoverage(data) && data.height === height && rawMoney(data.total) && nonnegativeInteger(data.recipients) && Array.isArray(data.payouts) && data.payouts.every(payoutRecipient) && (data.next_from === null || nonnegativeInteger(data.next_from)),
       items: data => data.payouts, cursor: data => data.next_from,
       render: item => row([hash(item.address, 'address.html?fp=' + encodeURIComponent(item.address)), money(item.amount)]),
       summary: data => {
-        view.summary.replaceChildren(fields([[t('Total paid', 'Ödenen toplam'), money(data.total)], [t('Recipients', 'Alıcı sayısı'), data.recipients]]));
+        view.summary.replaceChildren(fields([[t('Total paid', 'Toplam ödeme'), money(data.total)], [t('Recipients', 'Alıcı sayısı'), data.recipients]]));
         view.coverage.textContent = coverageText(data);
       }
     }).load();
   }
   function loadAddressRewards(content) {
     const view = payoutSection('address-rewards', t('Rewards', 'Ödüller'), [t('Payout block', 'Ödeme bloğu'), t('Time', 'Zaman'), t('Amount', 'Tutar')]);
-    view.summary.replaceChildren(fields([[t('Recorded payouts', 'Kaydedilmiş ödemeler'), '—'], [t('Pending next payout', 'Sonraki ödeme için biriken'), '—']]));
-    view.section.append(el('p', t('Recorded payouts cover the history shown here, not lifetime earnings or the current balance. Paid rewards are already included in your balance while unspent; pending rewards are not spendable yet.', 'Bu toplam yalnızca burada gösterilen dönemin ödemelerini kapsar; toplam kazancını veya güncel bakiyeni göstermez. Ödenmiş ve henüz harcanmamış ödüller zaten bakiyene dahildir. Biriken ödülleri ise ödeme yapılana kadar harcayamazsın.'), 'scan-explanation'));
+    view.summary.replaceChildren(fields([[t('Recorded payouts', 'Yapılan ödemeler'), '—'], [t('Pending next payout', 'Sonraki ödemeyi bekleyen'), '—']]));
+    view.section.append(el('p', t('Recorded payouts cover the history shown here, not lifetime earnings or the current balance. Paid rewards are already included in your balance while unspent; pending rewards are not spendable yet.', 'Bu tutar yalnızca burada görünen dönemin ödemelerini kapsar; bugüne kadarki bütün kazanç ya da bugünkü bakiye değildir. Ödenmiş ve harcanmamış ödüller zaten bakiyenin içindedir. Bekleyen ödüller ise ödeme gününe kadar harcanamaz.'), 'scan-explanation'));
     content.append(view.section);
-    return payoutPager({ ...view, columns: 3, empty: t('No payouts for this address in the recorded period.', 'Kayıtlı dönemde bu adres için ödeme yok.'),
+    return payoutPager({ ...view, columns: 3, empty: t('No payouts for this address in the recorded period.', 'Gösterilen dönemde bu adrese ödeme yapılmamış.'),
       path: before => '/rewards/' + apiValue(identifier) + '?limit=25' + (before === null ? '' : '&before=' + apiValue(before)),
       validate: data => rewardCoverage(data) && data.address === identifier && rawMoney(data.paid_total) && rawMoney(data.pending) && Array.isArray(data.items) && data.items.every(rewardItem) && rewardCursor(data.next_before),
       items: data => data.items, cursor: data => data.next_before,
       render: item => row([link('block.html?h=' + encodeURIComponent(item.height), item.height), time(item.time), money(item.amount)]),
       summary: data => {
-        view.summary.replaceChildren(fields([[t('Recorded payouts', 'Kaydedilmiş ödemeler'), money(data.paid_total)], [t('Pending next payout', 'Sonraki ödeme için biriken'), money(data.pending)]]));
+        view.summary.replaceChildren(fields([[t('Recorded payouts', 'Yapılan ödemeler'), money(data.paid_total)], [t('Pending next payout', 'Sonraki ödemeyi bekleyen'), money(data.pending)]]));
         view.coverage.textContent = coverageText(data, true);
       }
     }).load();
@@ -257,12 +257,12 @@
   // Stake releases (explorer /api/releases/<height>): the validator bonds and delegations the
   // chain returned at an epoch boundary (a multiple of 720 blocks). The node records both under
   // one kind, so the two are not told apart here. Returned stake, not a reward.
-  const releaseNote = () => el('p', t('A stake release returns a witness bond or a delegation to its owner at an epoch boundary. It is the owner’s own stake coming back, not a reward, and is not counted in payouts.', 'Witness stake’i veya delegasyon tutarı, epoch sınırında sahibine iade edilir. Bu, daha önce yatırılan tutarın geri ödenmesidir; ödül değildir ve ödül ödemelerinin toplamına dahil edilmez.'), 'scan-explanation');
+  const releaseNote = () => el('p', t('A stake release returns a witness bond or a delegation to its owner at an epoch boundary. It is the owner’s own stake coming back, not a reward, and is not counted in payouts.', 'Stake iadesi, bir witness teminatının ya da delege edilmiş bir tutarın epoch bitince sahibine geri dönmesidir. Geri gelen, sahibinin kendi parasıdır; ödül değildir ve ödemelere katılmaz.'), 'scan-explanation');
   function loadBlockReleases(height, content) {
     const view = payoutSection('block-releases', t('Stake released', 'İade edilen stake'), [t('Owner address', 'Sahibinin adresi'), t('Amount', 'Tutar')], releaseTexts);
     view.section.append(releaseNote());
     content.append(view.section);
-    return payoutPager({ ...view, columns: 2, texts: releaseTexts, empty: t('No stake released at this block.', 'Bu blokta stake iadesi yok.'),
+    return payoutPager({ ...view, columns: 2, texts: releaseTexts, empty: t('No stake released at this block.', 'Bu blokta stake iadesi yapılmamış.'),
       path: from => '/releases/' + height + '?limit=100' + (from === null ? '' : '&from=' + apiValue(from)),
       validate: data => rewardCoverage(data) && data.height === height && rawMoney(data.total) && nonnegativeInteger(data.count) && Array.isArray(data.releases) && data.releases.every(payoutRecipient) && (data.next_from === null || nonnegativeInteger(data.next_from)),
       items: data => data.releases, cursor: data => data.next_from,
@@ -356,15 +356,15 @@
     // and burned coins are not itemised here): the rest is stated, not named.
     const listed = parts.every(([, v]) => v !== null) ? parts.reduce((sum, [, v]) => sum + v, 0n) : null;
     const rest = listed !== null && total !== null && total > listed ? share(total - listed, total) : null;
-    $('supply-rest').textContent = rest === null || rest === 0n ? '' : t(`The other ${percent(rest)} of the total supply is not itemised on this page.`, `Toplam arzın bu sayfada ayrıntılandırılmayan payı: ${percent(rest)}.`);
+    $('supply-rest').textContent = rest === null || rest === 0n ? '' : t(`The other ${percent(rest)} of the total supply is not itemised on this page.`, `Toplam arzın kalan ${percent(rest)} kadarı bu sayfada ayrıca gösterilmiyor.`);
   }
   function displayStats(stats) {
     const indexed = stats.indexed_height, tip = stats.tip_height;
     const known = Number.isSafeInteger(indexed) && Number.isSafeInteger(tip);
     const behind = known && tip > indexed;
     const banner = $('staleness-banner'); banner.classList.toggle('hidden', !behind);
-    banner.textContent = behind ? t(`Index catching up: ${indexed} of ${tip} blocks indexed.`, `Scan zincire yetişiyor: ${tip} bloktan ${indexed} tanesi işlendi.`) : '';
-    $('api-status').textContent = known ? (behind ? t('Index catching up', 'Scan verileri güncelleniyor') : t('Index matches the last reported tip', 'Scan, bildirilen son bloğa kadar güncel')) : t('Index connected · synchronization status unknown', 'Bağlantı kuruldu · verilerin güncelliği bilinmiyor');
+    banner.textContent = behind ? t(`Index catching up: ${indexed} of ${tip} blocks indexed.`, `Scan zinciri yakalıyor: ${tip} bloğun ${indexed} tanesi işlendi.`) : '';
+    $('api-status').textContent = known ? (behind ? t('Index catching up', 'Scan zinciri yakalıyor') : t('Index matches the last reported tip', 'Scan, bildirilen son blokla aynı noktada')) : t('Index connected · synchronization status unknown', 'Bağlantı var · verilerin güncel olup olmadığı bilinmiyor');
     if (!$('stats-cards')) return;
     displaySupply(stats);
     displayStaking(stats.staking);
@@ -397,7 +397,7 @@
     if ($('stake-bar')) shareBar($('stake-bar'), [['sw-self', self], ['sw-delegated', delegated]], both);
   }
   function statsUnavailable() {
-    $('api-status').textContent = t('Index unavailable', 'Scan verilerine erişilemiyor');
+    $('api-status').textContent = t('Index unavailable', 'Zincir verilerine ulaşılamıyor');
     $('staleness-banner').classList.add('hidden');
     if ($('stats-cards')) displaySupply({});
     displayStaking(null);
@@ -417,7 +417,7 @@
     const svg = document.createElementNS(ns, 'svg');
     const attrs = (node, values) => { for (const [k, v] of Object.entries(values)) node.setAttribute(k, String(v)); return node; };
     attrs(svg, { viewBox: `0 0 ${history.length * barWidth} ${height}`, width: '100%', height, preserveAspectRatio: 'none', role: 'img' });
-    svg.setAttribute('aria-label', t(`Transactions per second in each of the last ${history.length} hours, oldest first. Peak ${peakBucket.tps} TPS at ${hourLabel(peakBucket.start_ms)}.`, `Son ${history.length} saatin her birinde saniyedeki işlem sayısı, en eskiden başlayarak. En yüksek ${peakBucket.tps} TPS, ${hourLabel(peakBucket.start_ms)}.`));
+    svg.setAttribute('aria-label', t(`Transactions per second in each of the last ${history.length} hours, oldest first. Peak ${peakBucket.tps} TPS at ${hourLabel(peakBucket.start_ms)}.`, `Son ${history.length} saatin her biri için saniyedeki işlem sayısı, eskiden yeniye. En yüksek: ${peakBucket.tps} TPS, ${hourLabel(peakBucket.start_ms)}.`));
     const lime = cssColor('--lime', '#d5f998'), line = cssColor('--line', '#353a30');
     history.forEach((b, i) => {
       // A zero hour is a 1-unit baseline tick so every hour keeps its tooltip.
@@ -443,7 +443,7 @@
   // current block pace, counted from the newest indexed block's time.
   function paydayText(p, nowMs) {
     if (!p || !Number.isSafeInteger(p.height)) return '—';
-    if (!Number.isSafeInteger(p.est_ms) || p.est_ms < nowMs) return t(`block ${p.height} — no block pace yet`, `${p.height}. blok — blok hızı henüz hesaplanamadı`);
+    if (!Number.isSafeInteger(p.est_ms) || p.est_ms < nowMs) return t(`block ${p.height} — no block pace yet`, `${p.height}. blok — blok hızı henüz belli değil`);
     const date = new Date(p.est_ms).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
     const left = duration((p.est_ms - nowMs) / 1000);
     return t(`block ${p.height} — est. ${date} (≈ ${left})`, `${p.height}. blok — tahmini ${date} (≈ ${left})`);
@@ -457,7 +457,7 @@
     if (!known) { value.textContent = '—'; eta.textContent = '—'; return; }
     const left = groupDigits(String(p.blocks_left));
     value.textContent = t(`${left} ${p.blocks_left === 1 ? 'block' : 'blocks'}`, `${left} blok`);
-    if (!Number.isSafeInteger(p.est_ms) || p.est_ms < nowMs) { eta.textContent = t('No block pace yet', 'Blok hızı henüz hesaplanamadı'); return; }
+    if (!Number.isSafeInteger(p.est_ms) || p.est_ms < nowMs) { eta.textContent = t('No block pace yet', 'Blok hızı henüz belli değil'); return; }
     const date = new Date(p.est_ms).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
     eta.textContent = t(`est. ${date} (≈ ${duration((p.est_ms - nowMs) / 1000)})`, `tahmini ${date} (≈ ${duration((p.est_ms - nowMs) / 1000)})`);
   }
@@ -484,9 +484,9 @@
     if (!$('tps-cards')) return;
     try {
       const data = await api('/tps');
-      if (data.now_ms === null) { tpsUnavailable(t('No blocks indexed yet.', 'Henüz indekslenmiş blok yok.')); return; }
+      if (data.now_ms === null) { tpsUnavailable(t('No blocks indexed yet.', 'Dizinde henüz blok yok.')); return; }
       const minute = tpsText(data.last_minute?.tps), hour = tpsText(data.last_hour?.tps);
-      if (minute === null || hour === null || !Number.isSafeInteger(data.now_ms) || !Array.isArray(data.history) || !data.history.length || !data.history.every(validBucket)) throw new Error(t('Unexpected index response.', 'Beklenmeyen indeks yanıtı.'));
+      if (minute === null || hour === null || !Number.isSafeInteger(data.now_ms) || !Array.isArray(data.history) || !data.history.length || !data.history.every(validBucket)) throw new Error(t('Unexpected index response.', 'Sunucudan beklenmeyen bir cevap geldi.'));
       $('tps-minute').textContent = minute + ' TPS';
       $('tps-hour').textContent = hour + ' TPS';
       $('tps-chart').replaceChildren(tpsChart(data.history));
@@ -503,23 +503,23 @@
         if (current !== blockRequest) return;
         displayStats(stats);
         if (stats.indexed_height === null || stats.indexed_height === undefined) {
-          messageRow(body, t('No blocks indexed yet.', 'Henüz indekslenmiş blok yok.'), 4);
+          messageRow(body, t('No blocks indexed yet.', 'Dizinde henüz blok yok.'), 4);
           $('blocks-pager').classList.add('hidden'); return;
         }
         if (!Number.isSafeInteger(stats.indexed_height) || stats.indexed_height < 0) {
-          messageRow(body, t('Indexed height is not available yet.', 'İndeks yüksekliği henüz bilinmiyor.'), 4);
+          messageRow(body, t('Indexed height is not available yet.', 'Hangi bloğa kadar gelindiği henüz bilinmiyor.'), 4);
           $('blocks-pager').classList.add('hidden'); return;
         }
         snapshotTip = stats.indexed_height;
       }
       if (snapshotTip === 0) {
-        messageRow(body, t('No blocks indexed yet.', 'Henüz indekslenmiş blok yok.'), 4); $('blocks-pager').classList.add('hidden'); return;
+        messageRow(body, t('No blocks indexed yet.', 'Dizinde henüz blok yok.'), 4); $('blocks-pager').classList.add('hidden'); return;
       }
       lastPage = Math.max(1, Math.ceil(snapshotTip / 25));
       const target = Math.min(Math.max(1, requested), lastPage);
       const data = await api('/blocks?before=' + (snapshotTip - (target - 1) * 25 + 1) + '&limit=25');
       if (current !== blockRequest) return;
-      if (!Array.isArray(data.blocks)) throw new Error(t('Unexpected block response.', 'Beklenmeyen blok yanıtı.'));
+      if (!Array.isArray(data.blocks)) throw new Error(t('Unexpected block response.', 'Blok için beklenmeyen bir cevap geldi.'));
       body.replaceChildren(...data.blocks.map(b => row([link('block.html?h=' + encodeURIComponent(b.height), b.height), hash(b.block_id, b.block_id ? 'block.html?h=' + encodeURIComponent(b.block_id) : null), time(b.time), itemCount(b.n_items)])));
       if (!data.blocks.length) messageRow(body, t('No blocks on this page.', 'Bu sayfada blok yok.'), 4);
       pageNumber = target;
@@ -534,17 +534,17 @@
   }
   const itemRow = item => row([link(txHref(item), position(item)), opBadges(item), money(item.fee), hash(item.wire_id, item.wire_id ? 'tx.html?hash=' + encodeURIComponent(item.wire_id) : null)]);
   const historyRow = item => row([link(txHref(item), position(item)), opBadges(item), link('block.html?h=' + encodeURIComponent(item.height), item.height), time(item.time), money(item.fee)]);
-  const assetAmount = io => io.token_id === zeroToken ? money(io.amount) : (io.amount === null || io.amount === undefined ? '—' : String(io.amount) + t(' base units', ' temel birim'));
-  const addressCell = io => typeof io.address === 'string' ? hash(io.address, 'address.html?fp=' + encodeURIComponent(io.address)) : el('span', t('Not in the index', 'İndekste yok'), 'muted');
+  const assetAmount = io => io.token_id === zeroToken ? money(io.amount) : (io.amount === null || io.amount === undefined ? '—' : String(io.amount) + t(' base units', ' en küçük birim'));
+  const addressCell = io => typeof io.address === 'string' ? hash(io.address, 'address.html?fp=' + encodeURIComponent(io.address)) : el('span', t('Not in the index', 'Dizinde yok'), 'muted');
   const inputRow = io => row([el('span', short(io.coin_id ?? '—'), 'mono'), addressCell(io), assetAmount(io), io.token_id ? token(io.token_id) : el('span', '—', 'muted')]);
-  const outputRow = io => row([el('span', short(io.coin_id ?? '—'), 'mono'), addressCell(io), assetAmount(io), token(io.token_id), io.unlock_block ? io.unlock_block : t('Unlocked', 'Kilitsiz')]);
+  const outputRow = io => row([el('span', short(io.coin_id ?? '—'), 'mono'), addressCell(io), assetAmount(io), token(io.token_id), io.unlock_block ? io.unlock_block : t('Unlocked', 'Kilidi açık')]);
   function renderBlock(data, content) {
-    if (!data.block || !Array.isArray(data.items)) throw new Error(t('Unexpected block response.', 'Beklenmeyen blok yanıtı.'));
+    if (!data.block || !Array.isArray(data.items)) throw new Error(t('Unexpected block response.', 'Blok için beklenmeyen bir cevap geldi.'));
     const b = data.block;
     const previous = Number(b.height) > 1 ? link('block.html?h=' + encodeURIComponent(Number(b.height) - 1), short(b.prev_id ?? '—')) : hash(b.prev_id);
     content.replaceChildren(fields([
       [t('Height','Yükseklik'), b.height], [t('Block ID','Blok kimliği'), hash(b.block_id)], [t('Previous block','Önceki blok'), previous],
-      [t('Timestamp','Zaman damgası'), time(b.time)], [t('Proposer','Bloğu öneren'), hash(b.proposer)], [t('State root','State root'), hash(b.global_root)],
+      [t('Timestamp','Zamanı'), time(b.time)], [t('Proposer','Bloğu öneren'), hash(b.proposer)], [t('State root','State root'), hash(b.global_root)],
       [t('Applied transactions','Uygulanan işlemler'), b.applied_count], [t('Items in block','Bloktaki kayıtlar'), itemCount(b.n_items)]
     ]));
     const payouts = nonnegativeInteger(b.height) && b.height > 0 && b.height % 17280 === 0 ? loadBlockPayouts(b.height, content) : Promise.resolve();
@@ -555,82 +555,82 @@
     content.append(...moreButton(() => loadMore('/block/' + apiValue(identifier) + '?from=', 'block-items-tbody', 'items', itemRow, d => Number.isSafeInteger(d.next_from) ? d.next_from : null)));
     return Promise.all([payouts, releases]);
   }
-  const recordNames = { stake: t('Stake','Stake'), delegate: t('Delegation','Delegasyon'), unstake: t('Unstake','Stake çekme'), undelegate: t('Undelegation','Delegasyonu geri alma'), validator_update: t('Witness update','Witness güncellemesi'), chain_config: t('Chain configuration','Zincir yapılandırması') };
+  const recordNames = { stake: t('Stake','Stake'), delegate: t('Delegation','Delege etme'), unstake: t('Unstake','Stake’i çekme'), undelegate: t('Undelegation','Delege edileni geri çekme'), validator_update: t('Witness update','Witness güncellemesi'), chain_config: t('Chain configuration','Zincir ayarı') };
   function renderRecord(record) {
     const entries = [[t('Record','Kayıt'), recordNames[record.kind] ?? String(record.kind)]];
     const fp = (label, value) => { if (typeof value === 'string') entries.push([label, hash(value, 'address.html?fp=' + encodeURIComponent(value))]); };
     fp(t('Witness','Witness'), record.validator); fp(t('Delegator','Delege eden'), record.delegator); fp(t('Destination','Hedef'), record.destination);
-    if (record.kind === 'chain_config') entries.push([t('Parameter','Parametre'), record.param_id], [t('New value','Yeni değer'), record.new_value], [t('Effective height','Devreye girdiği blok'), record.effective_height]);
+    if (record.kind === 'chain_config') entries.push([t('Parameter','Ayar'), record.param_id], [t('New value','Yeni değer'), record.new_value], [t('Effective height','Geçerli olduğu blok'), record.effective_height]);
     else { entries.push([t('Amount','Tutar'), money(record.amount)]); if (record.kind === 'validator_update' || record.kind === 'stake') entries.push([t('Commission','Komisyon'), (Number(record.commission_bps) / 100) + ' %']); }
     return fields(entries);
   }
   // Nodus EVM (explorer /api/tx "evm"): what an applied EVM transaction did, as the node's stored
   // receipt says. A failed one is still applied: its fee is paid and its nonce used.
   const evmAddressLink = a => isEvmAddress(a) ? hash(a, 'address.html?fp=' + encodeURIComponent(a)) : el('span', '—', 'muted');
-  const evmOpNames = { evm_call: t('Contract call','Kontrat çağrısı'), evm_create: t('Contract creation','Kontrat oluşturma'), evm_deposit: t('Deposit into the EVM','EVM’e yatırma'), evm_withdraw: t('Withdrawal from the EVM','EVM’den çekme'), evm_redeem: t('Ticket redemption','Çekim ticket’ını kullanma') };
+  const evmOpNames = { evm_call: t('Contract call','Sözleşme çağrısı'), evm_create: t('Contract creation','Sözleşme yayınlama'), evm_deposit: t('Deposit into the EVM','EVM’e yatırma'), evm_withdraw: t('Withdrawal from the EVM','EVM’den çekme'), evm_redeem: t('Ticket redemption','Çekim fişini kullanma') };
   function renderEvm(evm, op) {
     const entries = [[t('Action','İşlem'), evmOpNames[op] ?? (typeof op === 'string' ? op : '—')],
-      [t('Result','Sonuç'), evm.status === 'success' ? t('Succeeded','Başarılı') : t('Failed — the fee was still paid','Başarısız — ücret yine de ödendi')],
-      [t('Gas used','Kullanılan gas'), Number.isSafeInteger(evm.gas_used) ? evm.gas_used : '—'],
+      [t('Result','Sonuç'), evm.status === 'success' ? t('Succeeded','Başarılı') : t('Failed — the fee was still paid','Başarısız — ücreti yine de ödendi')],
+      [t('Gas used','Harcanan gas'), Number.isSafeInteger(evm.gas_used) ? evm.gas_used : '—'],
       [t('From (EVM address)','Gönderen (EVM adresi)'), evmAddressLink(evm.from)]];
     if (evm.to !== null && evm.to !== undefined) entries.push([t('To (EVM address)','Alıcı (EVM adresi)'), evmAddressLink(evm.to)]);
-    if (evm.created !== null && evm.created !== undefined) entries.push([t('Contract created','Oluşturulan kontrat'), evmAddressLink(evm.created)]);
+    if (evm.created !== null && evm.created !== undefined) entries.push([t('Contract created','Oluşturulan sözleşme'), evmAddressLink(evm.created)]);
     if (evm.value_wei !== null && evm.value_wei !== undefined) entries.push([t('Value sent','Gönderilen tutar'), weiDetail(evm.value_wei)]);
     if (typeof evm.recipient === 'string') entries.push([t('Paid out to','Ödendiği adres'), hash(evm.recipient, 'address.html?fp=' + encodeURIComponent(evm.recipient))]);
     if (evm.reserve_in !== null && evm.reserve_in !== undefined) entries.push([t('Moved into the EVM','EVM’e aktarılan'), money(evm.reserve_in)]);
     if (evm.reserve_out !== null && evm.reserve_out !== undefined) entries.push([t('Moved out of the EVM','EVM’den çıkan'), money(evm.reserve_out)]);
-    entries.push([t('Events (logs)','Olaylar (log)'), Number.isSafeInteger(evm.logs) ? evm.logs : '—']);
+    entries.push([t('Events (logs)','Olay kayıtları (log)'), Number.isSafeInteger(evm.logs) ? evm.logs : '—']);
     if (typeof evm.wei_destroyed === 'string' && evm.wei_destroyed !== '0') entries.push([t('Value lost','Kaybedilen tutar'), weiDetail(evm.wei_destroyed)]);
     entries.push([t('Receipt digest','Makbuz özeti'), hash(evm.receipt_digest)]);
     const out = [fields(entries)];
     const tickets = Array.isArray(evm.tickets) ? evm.tickets.filter(x => typeof x === 'string') : [];
     if (tickets.length) {
-      out.push(el('h3', t('Withdrawal tickets opened','Oluşturulan çekim ticket’ları') + ' (' + tickets.length + (evm.tickets_more === true ? '+' : '') + ')'),
-        table([t('Ticket','Ticket')], tickets.map(x => row([hash(x)])), t('None','Yok')));
-      if (evm.tickets_more === true) out.push(el('p', t('More tickets were opened than are listed here.','Oluşturulan ticket’ların tamamı burada gösterilmiyor.'), 'muted'));
+      out.push(el('h3', t('Withdrawal tickets opened','Açılan çekim fişleri') + ' (' + tickets.length + (evm.tickets_more === true ? '+' : '') + ')'),
+        table([t('Fiş','Fiş')], tickets.map(x => row([hash(x)])), t('None','Yok')));
+      if (evm.tickets_more === true) out.push(el('p', t('More tickets were opened than are listed here.','Açılan fişlerin hepsi burada görünmüyor.'), 'muted'));
     }
-    out.push(el('p', t('The inputs and outputs below are the NODUS coins that paid for this transaction (and, for a withdrawal, the coin paid out).','Aşağıdaki girdiler ve çıktılar, bu işlemde kullanılan NODUS coin’lerini gösterir. Çekim işleminde, hesaba ödenen coin de burada yer alır.'), 'muted'));
+    out.push(el('p', t('The inputs and outputs below are the NODUS coins that paid for this transaction (and, for a withdrawal, the coin paid out).','Aşağıdaki girdiler ve çıktılar, bu işlemin parasını ödeyen NODUS coin’leridir. Çekim işlemlerinde ödenen coin de burada görünür.'), 'muted'));
     return out;
   }
   function renderTx(data, content) {
-    if (!data.tx || !Array.isArray(data.inputs) || !Array.isArray(data.outputs)) throw new Error(t('Unexpected transaction response.', 'Beklenmeyen işlem yanıtı.'));
+    if (!data.tx || !Array.isArray(data.inputs) || !Array.isArray(data.outputs)) throw new Error(t('Unexpected transaction response.', 'İşlem için beklenmeyen bir cevap geldi.'));
     const tx = data.tx;
-    const entries = [[t('Position','Konum'), position(tx)], [t('Block height','Blok yüksekliği'), link('block.html?h=' + encodeURIComponent(tx.height), tx.height)], [t('Timestamp','Zaman damgası'), time(tx.time)],
-      [t('Status','Durum'), tx.refused ? t('Refused by the chain (code ','Zincir tarafından reddedildi (kod ') + tx.code + ')' : t('Applied','Uygulandı')],
-      [t('Wire ID','Wire ID'), tx.wire_id ? hash(tx.wire_id) : el('span', t('Not assigned','Atanmadı'), 'muted')], [t('Intent ID','Intent ID'), tx.intent_id ? hash(tx.intent_id) : el('span', '—', 'muted')],
+    const entries = [[t('Position','Konum'), position(tx)], [t('Block height','Blok yüksekliği'), link('block.html?h=' + encodeURIComponent(tx.height), tx.height)], [t('Timestamp','Zamanı'), time(tx.time)],
+      [t('Status','Durum'), tx.refused ? t('Refused by the chain (code ','Zincir reddetti (kod ') + tx.code + ')' : t('Applied','Uygulandı')],
+      [t('Wire ID','Wire ID'), tx.wire_id ? hash(tx.wire_id) : el('span', t('Not assigned','Yok'), 'muted')], [t('Intent ID','Intent ID'), tx.intent_id ? hash(tx.intent_id) : el('span', '—', 'muted')],
       [t('Fee','Ücret'), money(tx.fee)]];
     if (tx.burned !== null && tx.burned !== undefined) entries.push([t('Burned','Yakılan'), money(tx.burned)]);
     // HF-4 name registration (explorer item name / name_price / name_owner): the price goes to
     // the reward pool — it is not a burn. The owner is shown in full beside the name (look-alikes).
     if (typeof tx.name === 'string' && tx.name) {
-      entries.push([t('Name registered','Kaydedilen isim'), el('strong', tx.name)], [t('Name price (to the reward pool)','İsim ücreti (ödül havuzuna)'), money(tx.name_price)],
-        [t('Name owner','İsim sahibi'), typeof tx.name_owner === 'string' ? hash(tx.name_owner, 'address.html?fp=' + encodeURIComponent(tx.name_owner)) : el('span', t('Not in the index', 'İndekste yok'), 'muted')]);
+      entries.push([t('Name registered','Kaydedilen isim'), el('strong', tx.name)], [t('Name price (to the reward pool)','İsmin fiyatı (ödül havuzuna gider)'), money(tx.name_price)],
+        [t('Name owner','İsmin sahibi'), typeof tx.name_owner === 'string' ? hash(tx.name_owner, 'address.html?fp=' + encodeURIComponent(tx.name_owner)) : el('span', t('Not in the index', 'Dizinde yok'), 'muted')]);
     }
     content.replaceChildren(opBadges(tx), fields(entries));
-    if (tx.refused) content.append(el('p', t('A refused transaction stays in the block but changes nothing: no coins are spent or created.', 'Reddedilen işlem blokta kayıtlı kalır, ancak zincirin durumunu değiştirmez. Coin harcanmaz veya oluşturulmaz.'), 'muted'));
+    if (tx.refused) content.append(el('p', t('A refused transaction stays in the block but changes nothing: no coins are spent or created.', 'Reddedilen işlem blokta kalır ama hiçbir şeyi değiştirmez: ne bir coin harcanır ne de yenisi oluşur.'), 'muted'));
     if (tx.record) content.append(el('h2', t('Recorded change','Kaydedilen değişiklik')), renderRecord(tx.record));
-    if (data.evm && typeof data.evm === 'object') content.append(el('h2', t('Smart contract (EVM)','Akıllı kontrat (EVM)')), ...renderEvm(data.evm, tx.op));
+    if (data.evm && typeof data.evm === 'object') content.append(el('h2', t('Smart contract (EVM)','Akıllı sözleşme (EVM)')), ...renderEvm(data.evm, tx.op));
     content.append(el('h2', t('Inputs','Girdiler') + ' (' + data.inputs.length + ')'), table([t('Coin','Coin'),t('Address','Adres'),t('Amount','Tutar'),t('Token','Token')], data.inputs.map(inputRow), t('None','Yok')));
-    content.append(el('h2', t('Outputs','Çıktılar') + ' (' + data.outputs.length + ')'), table([t('Coin','Coin'),t('Address','Adres'),t('Amount','Tutar'),t('Token','Token'),t('Unlock block','Kilit açılış bloğu')], data.outputs.map(outputRow), t('None','Yok')));
+    content.append(el('h2', t('Outputs','Çıktılar') + ' (' + data.outputs.length + ')'), table([t('Coin','Coin'),t('Address','Adres'),t('Amount','Tutar'),t('Token','Token'),t('Unlock block','Kilidinin açılacağı blok')], data.outputs.map(outputRow), t('None','Yok')));
   }
   // Balances come from the network (the node's dnac_balance, transparent coins only): per token the
   // total, the part spendable in the next block (locked coins excluded) and the coin count.
   // "unavailable" is shown as such — never as a zero.
   const balanceRow = b => row([token(b.token_id), assetAmount({ token_id: b.token_id, amount: b.total }), assetAmount({ token_id: b.token_id, amount: b.spendable }), Number.isSafeInteger(b.coins) ? b.coins : '—']);
   function balanceSummary(data) {
-    if (data.balance_status !== 'ok' || !Array.isArray(data.balances)) return el('span', t('Unavailable right now — the network did not answer. Try refreshing shortly.', 'Ağ yanıt vermediği için bakiye alınamadı. Biraz sonra sayfayı yenile.'), 'muted');
+    if (data.balance_status !== 'ok' || !Array.isArray(data.balances)) return el('span', t('Unavailable right now — the network did not answer. Try refreshing shortly.', 'Ağ cevap vermediği için şu anda gösterilemiyor. Biraz sonra sayfayı yenile.'), 'muted');
     const native = data.balances.find(b => b && b.token_id === zeroToken);
     return money(native ? native.total : '0');
   }
   function renderAddress(data, content) {
-    if (!Array.isArray(data.items)) throw new Error(t('Unexpected address response.', 'Beklenmeyen adres yanıtı.'));
+    if (!Array.isArray(data.items)) throw new Error(t('Unexpected address response.', 'Adres için beklenmeyen bir cevap geldi.'));
     content.replaceChildren(fields([[t('Address','Adres'),hash(identifier)],[t('Balance','Bakiye'),balanceSummary(data)]]));
     if (data.balance_status === 'ok' && Array.isArray(data.balances)) {
-      content.append(el('h2', t('Balances by token', 'Token bazında bakiyeler')), table([t('Token','Token'),t('Total','Toplam'),t('Spendable now','Şu an harcanabilir'),t('Coins','Coin sayısı')], data.balances.filter(b => b && typeof b === 'object').map(balanceRow), t('This address holds no coins.', 'Bu adreste coin yok.')));
+      content.append(el('h2', t('Balances by token', 'Token’lara göre bakiyeler')), table([t('Token','Token'),t('Total','Toplam'),t('Spendable now','Şu an harcanabilir'),t('Coins','Coin sayısı')], data.balances.filter(b => b && typeof b === 'object').map(balanceRow), t('This address holds no coins.', 'Bu adreste coin yok.')));
     }
     const rewards = loadAddressRewards(content), releases = loadAddressReleases(content);
     nextCursor = typeof data.next_before === 'string' ? data.next_before : null;
-    content.append(el('h2',t('Transaction history','İşlem geçmişi')),table([t('Position','Konum'),t('Type','Tür'),t('Height','Yükseklik'),t('Time','Zaman'),t('Fee','Ücret')],data.items.map(historyRow),t('No transactions for this address.','Bu adres için işlem yok.'),'address-history-tbody'));
+    content.append(el('h2',t('Transaction history','İşlem geçmişi')),table([t('Position','Konum'),t('Type','Tür'),t('Height','Yükseklik'),t('Time','Zaman'),t('Fee','Ücret')],data.items.map(historyRow),t('No transactions for this address.','Bu adresin işlemi yok.'),'address-history-tbody'));
     content.append(...moreButton(() => loadMore('/address/' + apiValue(identifier) + '?limit=25&before=', 'address-history-tbody', 'items', historyRow, d => typeof d.next_before === 'string' ? d.next_before : null)));
     return Promise.all([rewards, releases]);
   }
@@ -640,26 +640,26 @@
   // transactions naming the address.
   const logRow = g => row([link('block.html?h=' + encodeURIComponent(g.height), g.height), Array.isArray(g.topics) && g.topics.length ? el('span', short(String(g.topics[0])), 'mono') : el('span', '—', 'muted'), el('span', typeof g.data === 'string' && g.data ? short(g.data) : '—', 'mono'), typeof g.intent_id === 'string' ? hash(g.intent_id, 'tx.html?hash=' + encodeURIComponent(g.intent_id)) : '—']);
   function renderEvmAddress(data, content) {
-    if (!Array.isArray(data.items)) throw new Error(t('Unexpected address response.', 'Beklenmeyen adres yanıtı.'));
+    if (!Array.isArray(data.items)) throw new Error(t('Unexpected address response.', 'Adres için beklenmeyen bir cevap geldi.'));
     const acct = data.account_status === 'ok' && data.account && typeof data.account === 'object' ? data.account : null;
     const isContract = (acct && Number(acct.code_size) > 0) || (data.created_by && typeof data.created_by === 'object');
-    const entries = [[t('EVM address','EVM adresi'), hash(identifier)], [t('Kind','Tür'), isContract ? t('Smart contract','Akıllı kontrat') : t('Account','Hesap')]];
+    const entries = [[t('EVM address','EVM adresi'), hash(identifier)], [t('Kind','Tür'), isContract ? t('Smart contract','Akıllı sözleşme') : t('Account','Hesap')]];
     if (acct) {
       entries.push([t('Balance','Bakiye'), weiDetail(acct.balance_wei)], [t('Transactions sent (nonce)','Gönderilen işlem (nonce)'), Number.isSafeInteger(acct.nonce) ? acct.nonce : '—'],
-        [t('Code size','Kod boyutu'), Number.isSafeInteger(acct.code_size) ? acct.code_size + t(' bytes',' bayt') : '—'], [t('As of block','Verilerin ait olduğu blok'), Number.isSafeInteger(acct.height) ? acct.height : '—']);
+        [t('Code size','Kod boyutu'), Number.isSafeInteger(acct.code_size) ? acct.code_size + t(' bytes',' bayt') : '—'], [t('As of block','Hangi bloğa göre'), Number.isSafeInteger(acct.height) ? acct.height : '—']);
     } else {
-      entries.push([t('Balance','Bakiye'), el('span', t('Unavailable right now — the network did not answer. Try refreshing shortly.', 'Ağ yanıt vermediği için bakiye alınamadı. Biraz sonra sayfayı yenile.'), 'muted')]);
+      entries.push([t('Balance','Bakiye'), el('span', t('Unavailable right now — the network did not answer. Try refreshing shortly.', 'Ağ cevap vermediği için şu anda gösterilemiyor. Biraz sonra sayfayı yenile.'), 'muted')]);
     }
-    if (data.created_by && typeof data.created_by === 'object') entries.push([t('Created in','Oluşturulduğu işlem'), link(txHref(data.created_by), position(data.created_by))]);
+    if (data.created_by && typeof data.created_by === 'object') entries.push([t('Created in','Oluşturan işlem'), link(txHref(data.created_by), position(data.created_by))]);
     content.replaceChildren(fields(entries));
     if (isContract && data.logs && typeof data.logs === 'object' && Array.isArray(data.logs.items)) {
       const logs = data.logs.items.filter(g => g && typeof g === 'object').slice().reverse();   // newest first
-      content.append(el('h2', t('Recent events','Son olaylar')),
+      content.append(el('h2', t('Recent events','Son olay kayıtları')),
         el('p', t(`Events of blocks ${data.logs.from_height}–${data.logs.to_height}` + (data.logs.more === true ? ' (only the first 100 of that span are listed)' : ''), `${data.logs.from_height}–${data.logs.to_height} bloklarındaki olaylar` + (data.logs.more === true ? ' (o aralığın yalnız ilk 100’ü listelenir)' : '')), 'muted'),
-        table([t('Block','Blok'), t('First topic','İlk topic'), t('Data','Veri'), t('Transaction','İşlem')], logs.map(logRow), t('No events in this span.', 'Bu aralıkta olay yok.')));
+        table([t('Block','Blok'), t('First topic','İlk konu (topic)'), t('Data','Veri'), t('Transaction','İşlem')], logs.map(logRow), t('No events in this span.', 'Bu aralıkta olay kaydı yok.')));
     }
     nextCursor = typeof data.next_before === 'string' ? data.next_before : null;
-    content.append(el('h2', t('EVM transactions','EVM işlemleri')), table([t('Position','Konum'),t('Type','Tür'),t('Height','Yükseklik'),t('Time','Zaman'),t('Fee','Ücret')], data.items.map(historyRow), t('No EVM transactions for this address.','Bu adres için EVM işlemi yok.'), 'address-history-tbody'));
+    content.append(el('h2', t('EVM transactions','EVM işlemleri')), table([t('Position','Konum'),t('Type','Tür'),t('Height','Yükseklik'),t('Time','Zaman'),t('Fee','Ücret')], data.items.map(historyRow), t('No EVM transactions for this address.','Bu adresin EVM işlemi yok.'), 'address-history-tbody'));
     content.append(...moreButton(() => loadMore('/evm/contract/' + apiValue(identifier) + '?limit=25&before=', 'address-history-tbody', 'items', historyRow, d => typeof d.next_before === 'string' ? d.next_before : null)));
   }
   async function loadMore(prefix, tbodyId, key, render, cursorOf) {
@@ -667,7 +667,7 @@
     historyLoading=true;const button=$('load-more-btn');button.disabled=true;$('history-error').replaceChildren();
     try {
       const data=await api(prefix+apiValue(nextCursor));
-      if (!Array.isArray(data[key])) throw new Error(t('Unexpected index response.','Beklenmeyen indeks yanıtı.'));
+      if (!Array.isArray(data[key])) throw new Error(t('Unexpected index response.','Sunucudan beklenmeyen bir cevap geldi.'));
       $(tbodyId).append(...data[key].map(render));
       nextCursor=cursorOf(data);
       button.hidden=nextCursor===null;
@@ -677,7 +677,7 @@
   async function loadDetail() {
     const content=$(page+'-content');
     const valid = identifier && (page==='block' ? /^(?:[1-9]\d*|[a-f0-9]{128})$/.test(identifier) : page==='tx' ? /^(?:[a-f0-9]{128}|[1-9]\d*:\d+)$/.test(identifier) : /^(?:[a-f0-9]{128}|[a-f0-9]{64})$/.test(identifier));
-    if (!valid) {errorBox(content,new Error(t('Use the search above to choose a valid record.','Geçerli bir kayıt seçmek için yukarıdaki aramayı kullan.')));return;}
+    if (!valid) {errorBox(content,new Error(t('Use the search above to choose a valid record.','Yukarıdaki aramayı kullanarak geçerli bir kayıt seç.')));return;}
     content.replaceChildren(el('div',t('Loading…','Yükleniyor…'),'loading'));
     try {
       // Nodus EVM: a 64-hex address is an EVM account or contract (explorer /api/evm/contract)
@@ -693,23 +693,29 @@
   // so it is a fixed row here. Every other param is an ordinary governance change.
   const hardForks = [
     { fork: 'HF-1', param: 5, genesisValue: '121', name: t('Gas price', 'Gas fiyatı'),
-      rule: t('A transaction with a non-system part pays at least its declared gas units × the gas price, never less than the flat minimum fee.', 'Sistem işlemleri dışında bir bölüm içeren işlemin ücreti, en az beyan edilen gas miktarı × gas fiyatı kadardır. Ücret hiçbir durumda sabit alt sınırın altına düşmez.') },
-    { fork: 'HF-2', param: 7, name: t('Governance by stake weight', 'Stake ağırlıklı yönetişim'),
-      rule: t('Governance approvals are weighed by witness voting power (more than 2/3), not by seat count; a block that leaves a touched domain unchanged still applies.', 'Yönetişimde onay için witness sayısına değil, toplam oy gücünün 2/3’ünden fazlasına bakılır. Bir blok, işlem yaptığı domain’in durumunu değiştirmese de uygulanabilir.') },
-    { fork: 'HF-3', param: 8, name: t('Consensus-only block bounds', 'Konsensüs motorunun blok sınırları'),
-      rule: t('Blocks are bounded by the consensus engine’s limits only (the 2 MiB / 2 097 152-unit bound is removed); proposals are checked for gas price, committed replay and units ≤ INT64_MAX.', '2 MiB / 2 097 152 birim sınırı kaldırılır; yalnızca konsensüs motorunun blok sınırları geçerli olur. Önerilen bloklarda gas fiyatı, daha önce uygulanmış işlemlerin tekrarı ve birim sayısının INT64_MAX değerini aşmaması kontrol edilir.') },
-    { fork: 'HF-4', param: 9, name: t('Rule-set generation 2 + on-chain names', 'Kural seti nesil 2 + zincir üstü isimler'),
-      rule: t('The rule registry switches to generation 2 at the end of the block before activation; on-chain name registration and the name-price parameters 10–13 are in force from activation.', 'Geçiş bloğundan bir önceki bloğun sonunda kural kaydı 2. nesle geçer. Geçiş bloğuyla birlikte zincirde isim kaydı ve isim ücretini belirleyen 10–13 numaralı parametreler devreye girer.') },
-    { fork: 'HF-5', param: 14, name: t('Rule-set generation 3 + Nodus EVM', 'Kural seti nesil 3 + Nodus EVM'),
-      rule: t('The rule registry switches to generation 3 at the end of the block before activation and the EVM domain becomes active; smart contracts, the NODUS bridge to EVM accounts and the EVM block gas limit (parameter 15) are in force from activation.', 'Geçiş bloğundan bir önceki bloğun sonunda kural kaydı 3. nesle geçer ve EVM domain’i etkinleşir. Geçiş bloğuyla birlikte akıllı kontratlar, EVM hesaplarına NODUS aktarma köprüsü ve blok başına EVM gas sınırı (15. parametre) devreye girer.') },
-    { fork: 'HF-6', param: 18, paramName: 'RULESET_GEN_ROLES', name: t('Rule-set generation 4: node owners + storage nodes', 'Kural seti nesil 4: düğüm sahipleri + storage düğümleri'),
-      rule: t('The rule registry switches to generation 4 at the end of the block before activation and the witnesses are migrated (each bond becomes a 2,000,000 NODUS bond plus a self-delegation); from activation a witness or storage node is registered by its owner wallet with the node’s consent, the witness bond is at least 2,000,000 NODUS, voting power per witness is capped (30%), and storage nodes with a 1,000,000 NODUS bond are paid from the Storage pool for keeping the block archive.', 'Geçiş bloğundan bir önceki bloğun sonunda kural kaydı 4. nesle geçer. Mevcut witness stake’lerinin 2.000.000 NODUS’u stake olarak kalır, geri kalanı aynı witness’a delege edilir. Geçişten sonra witness ve storage düğümlerini, düğümün onayıyla sahibinin cüzdanı kaydeder. Witness için en az 2.000.000 NODUS stake gerekir ve oy gücü %30 ile sınırlanır. 1.000.000 NODUS stake yatıran storage düğümleri, blok arşivini sakladıkları için Storage havuzundan ödül alır.') },
-    { fork: 'HF-7', param: 22, paramName: 'RULESET_GEN_ROOTS', name: t('Rule-set generation 5: the roots generation (full state root + replay protection)', 'Kural seti nesil 5: roots nesli (tam state root + tekrar koruması)'),
-      rule: t('The rule registry switches to generation 5 at the end of the block before activation; from activation every table a block’s execution reads is covered by the state root, a transaction must carry an expiry no more than 720 blocks ahead, a transaction already applied cannot be applied again while it is unexpired, and transactions signed before activation are no longer valid.', 'Geçiş bloğundan bir önceki bloğun sonunda kural kaydı 5. nesle geçer. Ardından blok işlenirken okunan tüm tablolar state root kapsamına alınır. Her işlem, en fazla 720 blok ilerisi için bir geçerlilik sınırı taşımalıdır. Daha önce uygulanmış bir işlem, süresi dolmadan yeniden uygulanamaz. Geçişten önce imzalanan işlemler geçerliliğini kaybeder.') },
-    { fork: 'HF-8', param: 17, paramName: 'DELEGATE_NAME_REQUIRED', name: t('Delegating needs a chain name', 'Delege etmek için zincir adı gerekir'),
-      rule: t('From activation a new delegation, or adding to one, needs the delegating address to own a chain name, except a witness’s owner delegating to that witness; a witness stake under rule-set generation 4 needs the staker’s chain name too, and a shared vault can register a name, paid from its own coins. Existing delegations and their rewards are not affected.', 'Geçişten sonra yeni delegasyon yapmak veya mevcut delegasyona eklemek için adresin zincirde kayıtlı bir ismi olması gerekir. Witness sahibinin kendi witness’ına yaptığı delegasyon bu şarttan muaftır. 4. nesil kural setinde witness stake’i yatıran adresin de kayıtlı ismi olmalıdır. Ortak kasalar (vault) kendi coin’leriyle ücret ödeyerek isim kaydedebilir. Mevcut delegasyonlar ve ödülleri değişmez.') },
-    { fork: 'HF EVM-ML-DSA', param: 23, paramName: 'MLDSA_ACTIVE', name: t('ML-DSA-87 signature verification in Nodus EVM', 'Nodus EVM’de ML-DSA-87 imza doğrulaması'),
-      rule: t('From activation an EVM call to the precompile’s fixed address verifies an ML-DSA-87 signature (fixed context “nodus.evm.attest.v1”) and returns the signer’s 32-byte address, or empty output if the signature is invalid; gas is 25,000 plus 12 per 32-byte message word, and the message is at most 65,536 bytes. Before activation the address is an ordinary account.', 'Etkinleşmeden itibaren precompile’ın sabit adresine yapılan bir EVM çağrısı bir ML-DSA-87 imzasını (sabit bağlam “nodus.evm.attest.v1”) doğrular ve imzalayanın 32 baytlık adresini döndürür; imza geçersizse çıktı boştur. Gas 25.000 artı mesajın her 32 baytlık sözcüğü için 12’dir; mesaj en fazla 65.536 bayttır. Etkinleşmeden önce bu adres sıradan bir hesaptır.') }
+      rule: t('A transaction with a non-system part pays at least its declared gas units × the gas price, never less than the flat minimum fee.', 'Sistem işlemi olmayan bir bölüm içeren her işlem, en az bildirdiği gas × gas fiyatı kadar ücret öder; ücret hiçbir zaman sabit alt sınırın altına inmez.') },
+    { fork: 'HF-2', param: 7, name: t('Governance by stake weight', 'Kararlar oy gücüyle'),
+      rule: t('Governance approvals are weighed by witness voting power (more than 2/3), not by seat count; a block that leaves a touched domain unchanged still applies.', 'Yönetim kararlarında witness sayısına değil oy gücüne bakılır: 2/3’ten fazlası gerekir. Bir blok, dokunduğu alanda hiçbir şeyi değiştirmese de uygulanır.') },
+    { fork: 'HF-3', param: 8, name: t('Consensus-only block bounds', 'Blok sınırını yalnızca mutabakat belirler'),
+      rule: t('Blocks are bounded by the consensus engine’s limits only (the 2 MiB / 2 097 152-unit bound is removed); proposals are checked for gas price, committed replay and units ≤ INT64_MAX.', 'Bloklar için yalnızca mutabakat motorunun sınırları geçerlidir (2 MiB / 2 097 152 birimlik sınır kalktı). Önerilen bloklarda gas fiyatına, işlemin daha önce uygulanıp uygulanmadığına ve birim sayısının INT64_MAX’ı geçmediğine bakılır.') },
+    { fork: 'HF-4', param: 9, name: t('Rule-set generation 2 + on-chain names', '2. nesil kurallar + zincirde isimler'),
+      rule: t('The rule registry switches to generation 2 at the end of the block before activation; on-chain name registration and the name-price parameters 10–13 are in force from activation.', 'Kurallar, geçiş bloğundan önceki bloğun sonunda 2. nesle geçer. Geçiş bloğundan itibaren zincirde isim kaydı ve isim fiyatını belirleyen 10–13 numaralı ayarlar geçerlidir.') },
+    { fork: 'HF-5', param: 14, name: t('Rule-set generation 3 + Nodus EVM', '3. nesil kurallar + Nodus EVM'),
+      rule: t('The rule registry switches to generation 3 at the end of the block before activation and the EVM domain becomes active; smart contracts, the NODUS bridge to EVM accounts and the EVM block gas limit (parameter 15) are in force from activation.', 'Kurallar, geçiş bloğundan önceki bloğun sonunda 3. nesle geçer ve EVM alanı açılır. Geçiş bloğundan itibaren akıllı sözleşmeler, EVM hesaplarına NODUS aktarma köprüsü ve bloğun EVM gas sınırı (15 numaralı ayar) geçerlidir.') },
+    { fork: 'HF-6', param: 18, paramName: 'RULESET_GEN_ROLES', name: t('Rule-set generation 4: node owners + storage nodes', '4. nesil kurallar: node sahipleri + depolama node’ları'),
+      rule: t('The rule registry switches to generation 4 at the end of the block before activation and the witnesses are migrated (each bond becomes a 2,000,000 NODUS bond plus a self-delegation); from activation a witness or storage node is registered by its owner wallet with the node’s consent, the witness bond is at least 2,000,000 NODUS, voting power per witness is capped (30%), and storage nodes with a 1,000,000 NODUS bond are paid from the Storage pool for keeping the block archive.', 'Kurallar, geçiş bloğundan önceki bloğun sonunda 4. nesle geçer ve mevcut witness’lar yeni düzene taşınır: teminatlarının 2.000.000 NODUS’u teminat olarak kalır, gerisi kendilerine delege edilmiş sayılır. Geçiş bloğundan itibaren witness’ı ya da depolama node’unu, node’un onayıyla, sahibinin cüzdanı kaydeder. Witness teminatı en az 2.000.000 NODUS’tur, tek bir witness’ın oy gücü en fazla %30 sayılır. 1.000.000 NODUS teminat yatıran depolama node’ları, blok arşivini sakladıkları için depolama havuzundan ödeme alır.') },
+    { fork: 'HF-7', param: 22, paramName: 'RULESET_GEN_ROOTS', name: t('Rule-set generation 5: the roots generation (full state root + replay protection)', '5. nesil kurallar: eksiksiz durum özeti (state root) + tekrar koruması'),
+      rule: t('The rule registry switches to generation 5 at the end of the block before activation; from activation every table a block’s execution reads is covered by the state root, a transaction must carry an expiry no more than 720 blocks ahead, a transaction already applied cannot be applied again while it is unexpired, and transactions signed before activation are no longer valid.', 'Kurallar, geçiş bloğundan önceki bloğun sonunda 5. nesle geçer. Geçiş bloğundan itibaren bir bloğun okuduğu bütün tablolar durum özetine (state root) girer. Her işlem, en fazla 720 blok sonrasını gösteren bir son geçerlilik bloğu taşımalıdır. Uygulanmış bir işlem bu süre dolmadan ikinci kez uygulanamaz. Geçişten önce imzalanan işlemler artık geçersizdir.') },
+    { fork: 'HF-8', param: 17, paramName: 'DELEGATE_NAME_REQUIRED', name: t('Delegating needs a chain name', 'Delege etmek için zincirde isim gerekiyor'),
+      rule: t('From activation a new delegation, or adding to one, needs the delegating address to own a chain name, except a witness’s owner delegating to that witness; a witness stake under rule-set generation 4 needs the staker’s chain name too, and a shared vault can register a name, paid from its own coins. Existing delegations and their rewards are not affected.', 'Geçiş bloğundan itibaren yeni delege edenin de var olana ekleyenin de adresinin zincirde kayıtlı bir ismi olmalıdır; tek istisna, kendi witness’ına delege eden sahibidir. 4. nesil kurallarla witness teminatı yatıran adresin de ismi olmalıdır. Ortak kasalar da isim alabilir, parası kasanın coin’lerinden ödenir. Önceden delege edilmiş olanlar ve ödülleri etkilenmez.') },
+    { fork: 'HF EVM-ML-DSA', param: 23, paramName: 'MLDSA_ACTIVE', name: t('ML-DSA-87 signature verification in Nodus EVM', 'Nodus EVM’de ML-DSA-87 imzası doğrulama'),
+      rule: t('From activation an EVM call to the precompile’s fixed address verifies an ML-DSA-87 signature (fixed context “nodus.evm.attest.v1”) and returns the signer’s 32-byte address, or empty output if the signature is invalid; gas is 25,000 plus 12 per 32-byte message word, and the message is at most 65,536 bytes. Before activation the address is an ordinary account.', 'Geçiş bloğundan itibaren sabit bir adrese (precompile) yapılan EVM çağrısı, ML-DSA-87 imzasını doğrular (bağlamı “nodus.evm.attest.v1” olarak sabittir) ve imzalayanın 32 baytlık adresini döndürür; imza geçersizse çıktı boştur. Ücreti 25.000 gas, artı mesajın her 32 baytlık parçası için 12 gas’tır; mesaj en fazla 65.536 bayt olabilir. Geçişten önce bu adres sıradan bir hesaptı.') },
+    { fork: 'HF-9', param: 24, paramName: 'RULESET_GEN_TRIE', name: t('One keyed tree for the chain’s state', 'Zincirin bütün durumu tek ağaçta'),
+      rule: t('From activation coins, tokens, names, claims, the storage registry and segment list, witness-set snapshots and attendance are kept in keyed trees updated block by block, so a light client or a storage node can prove a single record without downloading whole lists; storage segments are assigned by rendezvous hashing.', 'Geçiş bloğundan itibaren coin’ler, token’lar, isimler, talepler, depolama kayıtları ve bölüm listesi, witness listeleri ve katılım kayıtları her blokta güncellenen anahtarlı ağaçlarda tutulur. Böylece bir light client ya da depolama node’u, listelerin tamamını indirmeden tek bir kaydı ispatlayabilir. Arşiv bölümleri node’lara “rendezvous hashing” yöntemiyle paylaştırılır.') },
+    { fork: 'HF-10', param: 26, paramName: 'RULESET_GEN_SLASH', name: t('Penalties for witnesses that sign twice', 'İki kez imzalayan witness’a ceza'),
+      rule: t('From activation a witness that signs two different blocks at the same height loses 1% of its own stake plus a correlation cut that grows with how much voting power did the same, and leaves the witness set at the epoch boundary; the cut stays in the pool and nothing is burned. Delegators’ stake is never cut.', 'Geçiş bloğundan itibaren aynı yükseklikte iki ayrı bloğu imzalayan witness, kendi stake’inin %1’ini kaybeder; aynı şeyi yapan oy gücü ne kadar büyükse buna eklenen kesinti de o kadar büyür. Epoch bitince witness’lıktan çıkarılır. Kesilen tutar havuzda kalır, yakılmaz. Delege edenlerin stake’ine hiçbir zaman dokunulmaz.') },
+    { fork: 'HF-11', param: 27, paramName: 'RULESET_GEN_GOV', name: t('Governance by the witnesses’ stake', 'Yönetim, witness’ların stake’iyle'),
+      rule: t('From activation later hard forks and parameter changes are proposed and voted on chain, weighed by stake; the block time follows the CometBFT v0.38.27 median rule.', 'Geçiş bloğundan itibaren yeni hard fork’lar ve ayar değişiklikleri zincirde önerilip oylanır, her oy stake’i kadar sayılır. Blok zamanı, CometBFT v0.38.27’nin ortanca (medyan) kuralıyla belirlenir.') }
   ];
   const idleBlockSeconds = 60;
   function duration(seconds) {
@@ -725,22 +731,22 @@
   function forkStatus(effective, tip) {
     if (!Number.isSafeInteger(effective)) return el('span', '—', 'muted');
     if (!Number.isSafeInteger(tip)) return el('span', t('Unknown — tip not reported', 'Bilinmiyor — son blok bildirilmedi'), 'muted');
-    if (tip >= effective) return el('span', t('Active', 'Etkin'), 'badge');
+    if (tip >= effective) return el('span', t('Active', 'Geçerli'), 'badge');
     const left = effective - tip, wrap = el('span');
-    wrap.append(el('span', t('Pending', 'Bekliyor'), 'badge'), document.createTextNode(' ' + left + t(' blocks to go (~', ' blok kaldı (~') + duration(left * idleBlockSeconds) + t(' at ~60 s per idle block — estimate)', '; boş bloklar için ~60 sn aralıkla hesaplanan tahmin)')));
+    wrap.append(el('span', t('Pending', 'Bekliyor'), 'badge'), document.createTextNode(' ' + left + t(' blocks to go (~', ' blok kaldı (~') + duration(left * idleBlockSeconds) + t(' at ~60 s per idle block — estimate)', '; blok başına ~60 sn’lik boş zincir hızına göre tahmin)')));
     return wrap;
   }
   const recordValue = r => typeof r.new_value === 'string' && /^\d+$/.test(r.new_value) ? r.new_value : '—';
-  const recordParam = r => (typeof r.param_name === 'string' && r.param_name ? r.param_name + ' (' + r.param_id + ')' : t('Parameter ', 'Parametre ') + r.param_id);
+  const recordParam = r => (typeof r.param_name === 'string' && r.param_name ? r.param_name + ' (' + r.param_id + ')' : t('Parameter ', 'Ayar ') + r.param_id);
   const voteCell = r => Number.isSafeInteger(r.height) ? link(txHref(r), r.height) : el('span', '—', 'muted');
   function renderGovernance(data, content) {
-    if (!Array.isArray(data.records)) throw new Error(t('Unexpected index response.', 'Beklenmeyen indeks yanıtı.'));
+    if (!Array.isArray(data.records)) throw new Error(t('Unexpected index response.', 'Sunucudan beklenmeyen bir cevap geldi.'));
     const tip = data.tip, records = data.records.filter(r => r && typeof r === 'object' && Number.isSafeInteger(r.param_id));
     const forkParams = new Set(hardForks.filter(f => !f.genesisValue).map(f => f.param));
     const forkRows = [];
     for (const f of hardForks) {
       if (f.genesisValue) {
-        forkRows.push(row([f.fork + ' · ' + f.name, f.rule, recordParam({ param_id: f.param, param_name: 'GAS_PRICE_RAW_PER_UNIT' }) + ' = ' + f.genesisValue, el('span', t('Genesis document', 'Genesis belgesi'), 'muted'), 0, forkStatus(0, tip)]));
+        forkRows.push(row([f.fork + ' · ' + f.name, f.rule, recordParam({ param_id: f.param, param_name: 'GAS_PRICE_RAW_PER_UNIT' }) + ' = ' + f.genesisValue, el('span', t('Genesis document', 'Başlangıç belgesi (genesis)'), 'muted'), 0, forkStatus(0, tip)]));
         continue;
       }
       const votes = records.filter(r => r.param_id === f.param);
@@ -750,13 +756,13 @@
     }
     const other = records.filter(r => !forkParams.has(r.param_id)).map(r => row([recordParam(r), recordValue(r), voteCell(r), time(r.time), Number.isSafeInteger(r.effective_height) ? r.effective_height : '—', forkStatus(r.effective_height, tip)]));
     content.replaceChildren(
-      el('p', t('Hard forks on Nodus Chain activate at a block height after a witness vote; every node switches at the same block.', 'Nodus Chain’de hard fork’lar witness oylamasıyla kabul edilir ve belirlenen blokta devreye girer. Tüm düğümler aynı blokta yeni kurallara geçer.'), 'scan-explanation'),
+      el('p', t('Hard forks on Nodus Chain activate at a block height after a witness vote; every node switches at the same block.', 'Nodus Chain’de hard fork’lar witness’ların oylamasından sonra belirli bir blokta devreye girer; bütün node’lar aynı blokta geçiş yapar.'), 'scan-explanation'),
       el('p', t('Last reported tip: ', 'Son bildirilen blok: ') + (Number.isSafeInteger(tip) ? tip : '—'), 'muted'),
       el('h2', t('Hard forks', 'Hard fork’lar')),
-      table([t('Fork', 'Fork'), t('What it changes', 'Getirdiği değişiklik'), t('Parameter', 'Parametre'), t('Voted in block', 'Oylandığı blok'), t('Effective block', 'Devreye girdiği blok'), t('Status', 'Durum')], forkRows, t('None', 'Yok')),
-      el('h2', t('Other governance changes', 'Diğer yönetişim değişiklikleri')),
-      table([t('Parameter', 'Parametre'), t('New value', 'Yeni değer'), t('Voted in block', 'Oylandığı blok'), t('Time', 'Zaman'), t('Effective block', 'Devreye girdiği blok'), t('Status', 'Durum')], other, t('No other governance changes.', 'Başka yönetişim değişikliği yok.')));
-    if (data.truncated === true) content.append(el('p', t('Only the first 1000 governance records are shown.', 'Yalnız ilk 1000 yönetişim kaydı gösteriliyor.'), 'muted'));
+      table([t('Fork', 'Fork'), t('What it changes', 'Getirdiği değişiklik'), t('Parameter', 'Ayar'), t('Voted in block', 'Oylandığı blok'), t('Effective block', 'Geçerli olduğu blok'), t('Status', 'Durum')], forkRows, t('None', 'Yok')),
+      el('h2', t('Other governance changes', 'Diğer yönetim kararları')),
+      table([t('Parameter', 'Ayar'), t('New value', 'Yeni değer'), t('Voted in block', 'Oylandığı blok'), t('Time', 'Zaman'), t('Effective block', 'Geçerli olduğu blok'), t('Status', 'Durum')], other, t('No other governance changes.', 'Başka yönetim kararı yok.')));
+    if (data.truncated === true) content.append(el('p', t('Only the first 1000 governance records are shown.', 'Yalnızca ilk 1000 yönetim kaydı gösteriliyor.'), 'muted'));
   }
   async function loadGovernance() {
     const content = $('hardforks-content');
@@ -785,13 +791,13 @@
     const current=++searchRequest,results=$('search-results');results.replaceChildren(el('div',t('Searching…','Aranıyor…'),'loading'));
     try{
       const data=await api('/search?q='+apiValue(term));if(current!==searchRequest)return;
-      if(!Array.isArray(data.matches))throw new Error(t('Unexpected search response.','Beklenmeyen arama yanıtı.'));
+      if(!Array.isArray(data.matches))throw new Error(t('Unexpected search response.','Arama için beklenmeyen bir cevap geldi.'));
       const matches=data.matches.filter(m=>['tx','block','address','name'].includes(m.type)&&typeof m.target==='string');
       // A "name" match (HF-4) targets the registering transaction's position.
       const href=m=>(m.type==='name'?'tx':m.type)+'.html?'+(m.type==='tx'||m.type==='name'?'hash':m.type==='block'?'h':'fp')+'='+encodeURIComponent(m.target);
       if(matches.length===1){location.assign(window.nodusLink(href(matches[0])));return;}
-      results.replaceChildren();if(!matches.length){results.append(el('p',t('No matching records.','Eşleşen kayıt yok.'),'search-empty'));return;}
-      const label=m=>m.type==='block'?t('Block','Blok'):m.type==='tx'?t('Transaction','İşlem'):m.type==='name'?t('Chain name','Zincir ismi'):t('Address','Adres');
+      results.replaceChildren();if(!matches.length){results.append(el('p',t('No matching records.','Uyan bir kayıt bulunamadı.'),'search-empty'));return;}
+      const label=m=>m.type==='block'?t('Block','Blok'):m.type==='tx'?t('Transaction','İşlem'):m.type==='name'?t('Chain name','Zincirdeki isim'):t('Address','Adres');
       const list=el('ul',undefined,'search-list');for(const match of matches){const li=el('li');li.append(el('span',label(match),'search-type'),hash(match.target,href(match)));list.append(li);}results.append(list);
     }catch(error){if(current===searchRequest)errorBox(results,error);}
   });
